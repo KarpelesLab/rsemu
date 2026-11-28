@@ -1331,3 +1331,36 @@ fn the_gate_pins_are_in_the_schema() {
         );
     }
 }
+
+#[test]
+fn a_prompt_controller_serves_a_standing_request_before_a_register_read() {
+    // `prompt = true`: a core polling NDTR sees the beat a request asked for
+    // without waiting for the controller's next run; a debug read moves
+    // nothing, and without `prompt` a read moves nothing either.
+    let rig = Rig::stream();
+    let periph = RAM_BASE + 0x20;
+    let mem = RAM_BASE + 0x100;
+    rig.put(periph, Width::U8, 0x5a);
+    arm_p2m(&rig, periph, mem, 4, 0);
+    rig.dma.set_request(0, Level::High);
+    assert_eq!(rig.peek(s_ndtr(0)), 4, "not prompt: nothing moved");
+    rig.dma.shared.prompt.store(true, Ordering::Relaxed);
+    let mut bytes = [0u8; 4];
+    rig.regs
+        .read(s_ndtr(0), &mut bytes, MemAttrs::DEBUG)
+        .expect("a word read is legal");
+    assert_eq!(u32::from_le_bytes(bytes), 4, "a debug read moves nothing");
+    assert_eq!(
+        rig.peek(s_ndtr(0)),
+        0,
+        "the request was served before the read"
+    );
+    assert_eq!(rig.byte(mem + 3), 0x5a);
+    assert!(
+        Dma::new(&Props::new().with("prompt", Value::from(true)))
+            .unwrap()
+            .shared
+            .prompt
+            .load(Ordering::Relaxed)
+    );
+}

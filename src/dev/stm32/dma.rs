@@ -550,6 +550,9 @@ const fn size_width(code: u32) -> Option<Width> {
 struct Shared {
     variant: Variant,
     units: usize,
+    /// `prompt = true`: a guest read of the register file first serves every
+    /// request standing ([`Shared::serve_requests`]).
+    prompt: AtomicBool,
     /// Every register, at `DEVICE` rank. **Never held across a bus access, a
     /// wire change or a call into a peripheral** (`CLAUDE.md`, re-entrancy).
     state: Mutex<State>,
@@ -599,6 +602,7 @@ impl Shared {
             irq: core::array::from_fn(|_| Mutex::with_rank(LockRank::WIRE, None)),
             bus: Mutex::with_rank(LockRank::LEAF, None),
             gate: ClockGate::new(),
+            prompt: AtomicBool::new(false),
         }
     }
 
@@ -1177,6 +1181,39 @@ impl Shared {
     /// release, touch the bus, retake the lock to commit, release, and only
     /// then drive a wire.
     fn step(&self, bus: &AddressSpace, attrs: MemAttrs) -> bool {
+        self.step_from(bus, attrs, false)
+    }
+
+    /// Serve every peripheral request standing now, and nothing else.
+    ///
+    /// On the part a request is answered within a few bus cycles of being
+    /// raised (RM0091 §10.3.2, RM0434 §13.4.3: the arbiter grants the
+    /// highest-priority request and the beat follows). Here a controller moves
+    /// beats when the scheduler runs it, once a round, so a register read in
+    /// between — a core polling `CNDTR` for a receive ring's fill level, which
+    /// is how every Cube UART driver and Ledger's MCU firmwares read their
+    /// links — would see a transfer the part has long since made. A memory-
+    /// to-memory transfer has no request and keeps moving on the controller's
+    /// own clock.
+    ///
+    /// Opt-in (`prompt = true`): a board whose firmware never polls a
+    /// controller's counters loses nothing without it, and this module's
+    /// tests drive a request held high and look at the registers between
+    /// runs.
+    fn serve_requests(&self) {
+        let Some((bus, requester)) = self.bus() else {
+            return;
+        };
+        let attrs = MemAttrs::DEFAULT.with_requester(requester);
+        let mut beats = 0;
+        while beats < MAX_BEATS_PER_RUN && self.step_from(&bus, attrs, true) {
+            beats += 1;
+        }
+    }
+
+    /// One beat, as [`Shared::step`]; with `requested_only`, only for a unit
+    /// whose peripheral is requesting.
+    fn step_from(&self, bus: &AddressSpace, attrs: MemAttrs, requested_only: bool) -> bool {
         if !self.gate.live() {
             // No `DMAxEN`, or `DMAxRST` standing: the engine has no clock to
             // arbitrate or move a beat on. Every unit keeps `NDTR` and its
@@ -1189,6 +1226,9 @@ impl Shared {
         };
         let mut chosen = None;
         for cand in &cands[..len] {
+            if requested_only && !cand.needs_request {
+                continue;
+            }
             if !cand.needs_request || self.requesting(cand.unit, cand.sel) {
                 chosen = Some(*cand);
                 break;
@@ -1331,7 +1371,7 @@ struct Registers {
 }
 
 impl MemOps for Registers {
-    fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
         let [a, b, c, d] = dst else {
             return Err(BusError::BadAccess);
         };
@@ -1341,6 +1381,12 @@ impl MemOps for Registers {
             // guest one ([`gate`](super::gate)).
             (*a, *b, *c, *d) = (0, 0, 0, 0);
             return Ok(());
+        }
+        if !attrs.debug && self.shared.prompt.load(Ordering::Relaxed) {
+            // A request raised since the controller last ran has, on the
+            // part, been served by now (`Shared::serve_requests`). Nothing of
+            // ours is held across it.
+            self.shared.serve_requests();
         }
         // Nothing here has a read side effect — the status registers are
         // cleared through `IFCR` and `NDTR` only counts down as beats move —
@@ -1407,6 +1453,7 @@ impl Dma {
             _ => Variant::Stream,
         };
         let mux = r.or("mux", false)?;
+        let prompt = r.or("prompt", false)?;
         r.finish()?;
         if mux {
             return Err(Error::Config {
@@ -1419,7 +1466,9 @@ impl Dma {
                 ),
             });
         }
-        Ok(Dma::with_variant(variant))
+        let dma = Dma::with_variant(variant);
+        dma.shared.prompt.store(prompt, Ordering::Relaxed);
+        Ok(dma)
     }
 
     /// Build one directly — the route a test takes.
@@ -1720,6 +1769,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "route requests through a DMAMUX — refused: `st.dmamux` is its own class",
         },
+        PropertySpec {
+            name: "prompt",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "a guest read of the registers first serves every standing request, as the part's few-cycle request latency would have (default false)",
+        },
     ],
     construct: |props| Ok(Box::new(Dma::new(props)?)),
 };
@@ -1751,6 +1806,7 @@ pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
         .prop(PropSchema::new("variant", ValueKind::Str).values(&["stream", "channel"]))
         .prop(PropSchema::new("mux", ValueKind::Bool))
+        .prop(PropSchema::new("prompt", ValueKind::Bool))
         .region("")
         .region("regs");
     for unit in 0..MAX_UNITS {
