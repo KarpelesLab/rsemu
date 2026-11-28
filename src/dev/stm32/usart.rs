@@ -117,13 +117,48 @@
 //!
 //! # Baud rate
 //!
-//! `BRR` is stored and reported and **does not change the byte rate**. The
-//! device moves at most one byte per tick of its clock domain, and a machine
-//! file sets that domain to the character rate it wants. Modelling `BRR`
-//! properly would mean a device recomputing its own event period from a
-//! divisor, which is a real thing to want and is not what makes a console
-//! work; [`Usart::baud_divisor`] reports the programmed value so a board that
-//! cares can act on it.
+//! Two models, chosen by the construction property `timing`.
+//!
+//! **`"tick"`** (the default): `BRR` is stored and reported and **does not
+//! change the byte rate**. The device moves at most one byte per tick of its
+//! clock domain, and a machine file sets that domain to the character rate it
+//! wants. That is what makes a console work, and it is all a console needs;
+//! [`Usart::baud_divisor`] reports the programmed value.
+//!
+//! **`"brr"`**: the clock domain is the USART's **kernel clock** (`fCK`, the
+//! one `RCC_CCIPR.USARTxSEL` picks — `PCLK2` for an STM32WB's USART1 out of
+//! reset) and a character takes the time the programmed frame takes on the
+//! wire:
+//!
+//! * one bit is `USARTDIV` kernel clocks when oversampling by 16 and
+//!   `USARTDIV / 2` by 8, where `USARTDIV` is `BRR` by 16 and `BRR[15:4]`
+//!   with `BRR[2:0]` shifted left one by 8 (RM0434 §36.5.7, "USART baud rate
+//!   generation"); an LPUART's bit is `256 × fCK / LPUARTDIV`; `PRESC`
+//!   divides the kernel clock first on a `u5` (§36.8.12). On the `"f4"`
+//!   layout `OVER8` "is forced to '0' by hardware" in Smartcard, IrDA and LIN
+//!   modes (RM0090 §30.3.4), so it is ignored there; the later USART honours
+//!   it — Ledger's STM32WB55 and STM32F042 firmwares run their Smartcard link
+//!   with `OVER8` set, and only the oversampling-by-8 reading of their `BRR`
+//!   gives the bit rate the card at the far end is programmed for.
+//! * a frame is a start bit, `M` data bits (7, 8 or 9, the parity bit
+//!   included: `CR1.M1:M0`), and `CR2.STOP` stop bits (1, 0.5, 2 or 1.5);
+//!   in Smartcard mode (`CR3.SCEN`) the transmitter adds the guard time,
+//!   `GTPR.GT` bit times, before `TC` sets (§36.5.16).
+//!
+//! The device is then **lazily advanced** ([`Device::is_lazy`]): every guest
+//! access catches it up to the instant of the access, and the end of the frame
+//! in flight is its next event, which bounds the scheduler's round — so `TC`
+//! sets, a received byte lands in `RDR` and its DMA request rises at the tick
+//! the wire says, not at a round boundary. The transmitter has its holding
+//! register (`TDR`, or the `u5` FIFO) and a shift register: a write while the
+//! shifter is idle moves straight to it and leaves `TXE` set, as on the part,
+//! and the byte reaches the host port when its last stop bit (and guard time)
+//! has gone. The receiver takes a byte from the host when the line is free and
+//! there is room for it, and it arrives one frame time after the line became
+//! free or after the device was last brought up to date, whichever is later:
+//! the host port has no notion of when its bytes were sent, and that is the
+//! earliest instant this device can know about one. `IDLE` sets one frame time
+//! after the last frame with nothing behind it.
 //!
 //! # Sources
 //!
@@ -147,10 +182,11 @@ use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKi
 use crate::core::error::BusError;
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
+use crate::core::sched::{AccessKind, LazyHandle};
 use crate::core::sched::{Budget, Consumed};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
@@ -236,6 +272,20 @@ const CR1_PEIE: u32 = 1 << 8;
 const CR1_UE_F4: u32 = 1 << 13;
 /// `CR1.UE` on the F7: bit 0.
 const CR1_UE_F7: u32 = 1 << 0;
+/// `CR1.M0`, the low bit of the word length (`M` on the F4).
+const CR1_M0: u32 = 1 << 12;
+/// `CR1.OVER8`: oversampling by 8 (bit 15 in every layout).
+const CR1_OVER8: u32 = 1 << 15;
+/// `CR1.M1`, the high bit of the word length (F7/U5 only; reserved on the F4).
+const CR1_M1: u32 = 1 << 28;
+/// `CR2.STOP[13:12]`: 1, 0.5, 2 or 1.5 stop bits.
+const CR2_STOP_SHIFT: u32 = 12;
+/// `CR2.LINEN`.
+const CR2_LINEN: u32 = 1 << 14;
+/// `CR3.IREN`.
+const CR3_IREN: u32 = 1 << 1;
+/// `CR3.SCEN`: Smartcard mode.
+const CR3_SCEN: u32 = 1 << 5;
 /// `CR3.EIE` — the error interrupt, which is what makes `ORE` raise one.
 const CR3_EIE: u32 = 1 << 0;
 /// `CR3.HDSEL`: single-wire half-duplex, TX and RX connected inside the
@@ -378,6 +428,84 @@ impl Fifo {
 // State
 // ---------------------------------------------------------------------------
 
+/// "Nothing scheduled", as a tick.
+const NO_EVENT: u64 = u64::MAX;
+
+/// The wire, under `timing = "brr"`: where the device has got to in its
+/// kernel clock domain, and the frame in flight each way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Line {
+    /// Kernel-clock ticks simulated.
+    ticks: u64,
+    /// The byte the transmit shift register holds, and the tick its frame
+    /// (stop bits and Smartcard guard time included) ends on.
+    tx: Option<(u8, u64)>,
+    /// The byte arriving at the receiver: `(byte, start, end)`. Past its end
+    /// it waits in the shift register for room in `RDR` (see
+    /// [`Registers::land_waiting`]).
+    rx: Option<(u8, u64, u64)>,
+    /// Where the receive line went quiet: the end of the last frame.
+    rx_free: u64,
+    /// The last tick the host port was seen empty: a byte found in it since
+    /// started on the wire no earlier.
+    rx_seen: u64,
+    /// The tick `IDLE` sets on if no frame arrives first, or [`NO_EVENT`].
+    idle_at: u64,
+}
+
+impl Default for Line {
+    fn default() -> Line {
+        Line {
+            ticks: 0,
+            tx: None,
+            rx: None,
+            rx_free: 0,
+            rx_seen: 0,
+            idle_at: NO_EVENT,
+        }
+    }
+}
+
+impl Line {
+    /// The line after a reset: the frames are gone, the domain's position is
+    /// not (`Machine::reset` does not rewind a clock domain).
+    fn reset(&self) -> Line {
+        Line {
+            ticks: self.ticks,
+            rx_free: self.ticks,
+            rx_seen: self.ticks,
+            ..Line::default()
+        }
+    }
+
+    /// The next tick something happens on, or [`NO_EVENT`].
+    fn next_event(&self) -> u64 {
+        let mut next = NO_EVENT;
+        if let Some((_, end)) = self.tx {
+            next = next.min(end);
+        }
+        match self.rx {
+            Some((_, start, end)) => {
+                // A frame already ended waits for room, which only a read of
+                // `RDR` makes: not an event of the device's own.
+                if end > self.ticks {
+                    next = next.min(end);
+                }
+                if self.idle_at < start {
+                    next = next.min(self.idle_at);
+                }
+            }
+            None => next = next.min(self.idle_at),
+        }
+        if next == NO_EVENT {
+            NO_EVENT
+        } else {
+            // A reported event is strictly in the future, or catch-up stalls.
+            next.max(self.ticks.saturating_add(1))
+        }
+    }
+}
+
 /// Everything the guest can see or change.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct State {
@@ -413,6 +541,8 @@ struct State {
     /// A character reached the receiver during the current character time.
     /// Transient — cleared every tick — so not in the snapshot.
     heard: bool,
+    /// The wire, under `timing = "brr"`.
+    line: Line,
 }
 
 impl State {
@@ -446,6 +576,15 @@ struct Registers {
     /// `RCC_APB1ENR.USART2EN` and `RCC_APB1RSTR.USART2RST`, as a board's wires
     /// deliver them.
     gate: ClockGate,
+    /// `timing = "brr"`: characters take their frame time in the kernel
+    /// clock domain, and the device is lazily advanced.
+    timed: bool,
+    /// [`Line::ticks`], for the scheduler's lock-free question.
+    ticks: AtomicU64,
+    /// [`Line::next_event`], likewise.
+    next_event: AtomicU64,
+    /// The handle that catches this device up before an access.
+    lazy: Mutex<Option<LazyHandle>>,
 }
 
 impl fmt::Debug for Registers {
@@ -560,6 +699,289 @@ impl Registers {
             FIFO_DEPTH
         } else {
             1
+        }
+    }
+
+    // -- timing = "brr" ------------------------------------------------------
+
+    /// How many kernel-clock ticks one frame of the programmed format takes:
+    /// what is on the wire from the start bit to the end of the stop bits,
+    /// plus the Smartcard guard time when `with_guard` (the transmitter's
+    /// `TC` waits for it, RM0434 §36.5.16). See the module documentation.
+    fn frame_ticks(&self, state: &State, with_guard: bool) -> u64 {
+        let brr = u64::from(state.brr);
+        // One bit, in quarter kernel clocks.
+        let bit_q = if self.lpuart {
+            // "LPUARTDIV = 256 × fCK / baud" (RM0434 §37.4.7).
+            brr * 4 / 256
+        } else {
+            let smartcard = state.cr3 & CR3_SCEN != 0;
+            let forced16 = self.variant == Variant::F4
+                && (smartcard || state.cr3 & CR3_IREN != 0 || state.cr2 & CR2_LINEN != 0);
+            if state.cr1 & CR1_OVER8 != 0 && !forced16 {
+                // USARTDIV = BRR[15:4] : BRR[2:0] << 1, and a bit is half of it.
+                let div = (brr & !0xf) | ((brr & 0x7) << 1);
+                div * 2
+            } else {
+                brr * 4
+            }
+        }
+        .max(4);
+        let data: u64 = match (
+            self.variant != Variant::F4 && state.cr1 & CR1_M1 != 0,
+            state.cr1 & CR1_M0 != 0,
+        ) {
+            (false, false) => 8,
+            (false, true) => 9,
+            (true, _) => 7,
+        };
+        // STOP: 00 = 1, 01 = 0.5, 10 = 2, 11 = 1.5 stop bits, in half bits.
+        let stop_half: u64 = match (state.cr2 >> CR2_STOP_SHIFT) & 3 {
+            0 => 2,
+            1 => 1,
+            2 => 4,
+            _ => 3,
+        };
+        let mut half_bits = 2 * (1 + data) + stop_half;
+        if with_guard && state.cr3 & CR3_SCEN != 0 && !self.lpuart {
+            half_bits += 2 * u64::from((state.gtpr >> 8) & 0xff);
+        }
+        let presc = if self.variant == Variant::U5 {
+            // PRESCALER: /1 /2 /4 /6 /8 /10 /12 /16 /32 /64 /128 /256.
+            const DIV: [u64; 12] = [1, 2, 4, 6, 8, 10, 12, 16, 32, 64, 128, 256];
+            DIV.get(state.presc as usize).copied().unwrap_or(256)
+        } else {
+            1
+        };
+        (half_bits * bit_q * presc / 8).max(1)
+    }
+
+    /// Move the next byte waiting to be sent into the idle transmit shift
+    /// register, starting its frame now. `TXE` sets as it leaves the holding
+    /// register.
+    fn kick_tx(&self, state: &mut State) {
+        if !self.timed || state.line.tx.is_some() {
+            return;
+        }
+        let byte = if self.variant == Variant::U5 {
+            let Some(byte) = state.txq.pop() else { return };
+            Registers::sync_fifo_flags(state);
+            byte
+        } else {
+            if state.sr & SR_TXE != 0 {
+                return;
+            }
+            state.sr |= SR_TXE;
+            state.tdr
+        };
+        let end = state
+            .line
+            .ticks
+            .saturating_add(self.frame_ticks(state, true));
+        state.line.tx = Some((byte, end));
+    }
+
+    /// Republish what the scheduler reads without a lock.
+    fn publish(&self, state: &State) {
+        self.ticks.store(state.line.ticks, Ordering::Relaxed);
+        self.next_event
+            .store(state.line.next_event(), Ordering::Relaxed);
+    }
+
+    /// Catch the device up to the present before an access. A debug access
+    /// advances nothing (`ROADMAP.md` §15, invariant 5).
+    fn sync(&self, attrs: MemAttrs) {
+        if !self.timed {
+            return;
+        }
+        let handle = self.lazy.lock().clone();
+        let Some(handle) = handle else { return };
+        let kind = if attrs.debug {
+            AccessKind::Debug
+        } else {
+            AccessKind::Guest
+        };
+        // A refusal means catch-up is already running further up the stack —
+        // a DMA answering the request this device just raised — and the
+        // device already stands at the present.
+        let _ = handle.sync(kind);
+        if attrs.debug {
+            return;
+        }
+        // On a crystal another runnable also drives — the DMA beside the core,
+        // on every STM32 board — the scheduler gives catch-up no live view and
+        // the device stands where the round began (`Scheduler::arm_live_cursors`,
+        // *Not on a shared crystal*). A core polling `TC` after each byte
+        // would then see one frame end per round, whatever the baud rate.
+        // So the access is applied where the accessor stands
+        // (`LazyHandle::writer_tick`): the wire is brought to that tick, and
+        // its frames end, start and land there. What that concedes is the
+        // rule's reason — the other runnable could meet this device a little
+        // in its future — and here the other runnable is the DMA, whose
+        // accesses to this device are the transfers this device requests.
+        if let Some(at) = handle.writer_tick(attrs.requester.0) {
+            self.advance_timed(at);
+        }
+    }
+
+    /// Simulate the wire forward to `target` kernel-clock ticks, one event
+    /// at a time: a frame leaving the transmitter, one arriving at the
+    /// receiver, the line going idle. Each event's outward effect — the
+    /// interrupt and DMA request levels — is driven with no lock held.
+    fn advance_timed(&self, target: u64) {
+        if !self.gate.live() {
+            // No kernel clock, no bit time: the frames in flight slide with
+            // the domain and finish as many ticks after the clock comes back
+            // as they had left ([`gate`](super::gate)).
+            let mut state = self.state.lock();
+            let delta = target.saturating_sub(state.line.ticks);
+            let line = &mut state.line;
+            line.ticks = line.ticks.max(target);
+            if let Some((_, end)) = &mut line.tx {
+                *end = end.saturating_add(delta);
+            }
+            if let Some((_, start, end)) = &mut line.rx {
+                *start = start.saturating_add(delta);
+                *end = end.saturating_add(delta);
+            }
+            line.rx_free = line.rx_free.saturating_add(delta);
+            line.rx_seen = line.rx_seen.saturating_add(delta);
+            if line.idle_at != NO_EVENT {
+                line.idle_at = line.idle_at.saturating_add(delta);
+            }
+            self.publish(&state);
+            return;
+        }
+        loop {
+            let (landed, more) = {
+                let mut state = self.state.lock();
+                self.start_reception(&mut state);
+                // A byte found in the port may have ended already (it was sent
+                // before the device last looked): it lands now, room allowing.
+                let landed = self.land_waiting(&mut state);
+                let next = state.line.next_event();
+                if next > target {
+                    state.line.ticks = state.line.ticks.max(target);
+                    self.publish(&state);
+                    (landed, false)
+                } else {
+                    state.line.ticks = next;
+                    self.complete_due(&mut state, next);
+                    self.publish(&state);
+                    (landed, true)
+                }
+            };
+            if landed || more {
+                self.refresh_irq();
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+
+    /// Take the host's next byte onto the receive line, if the line is free.
+    ///
+    /// The host port has no notion of when its bytes were sent, so a byte
+    /// starts where the line went free or where the port was last seen
+    /// empty, whichever is later — the earliest instant it can have been
+    /// sent.
+    fn start_reception(&self, state: &mut State) {
+        if state.line.rx.is_some() || !self.enabled(state) || state.cr1 & CR1_RE == 0 {
+            return;
+        }
+        // The port's lock is a leaf; taking it under this device's is the
+        // ranked order.
+        let Some(byte) = self.port.read_byte() else {
+            state.line.rx_seen = state.line.ticks;
+            return;
+        };
+        let start = state.line.rx_free.max(state.line.rx_seen);
+        let end = start.saturating_add(self.frame_ticks(state, false));
+        state.line.rx = Some((byte, start, end));
+    }
+
+    /// Whether the receiver has room for a byte: `RDR` empty, or the `u5`
+    /// FIFO not full.
+    fn rx_room(&self, state: &State) -> bool {
+        if self.variant == Variant::U5 {
+            state.rxq.len() < Registers::depth(state)
+        } else {
+            state.sr & SR_RXNE == 0
+        }
+    }
+
+    /// Land the frame waiting in the shift register, if it has ended and
+    /// there is room, and put the host's next byte on the line.
+    ///
+    /// A byte whose frame ends while `RDR` is still full **waits** rather
+    /// than overrunning: on the part the DMA or the core has emptied `RDR`
+    /// within a frame, and here a DMA answers its request when the scheduler
+    /// next runs it, which can be later than that — an overrun would be this
+    /// model's latency, not the firmware's. It lands the moment `RDR` is read
+    /// ([`Registers::read_data`]), at the tick of the read.
+    fn land_waiting(&self, state: &mut State) -> bool {
+        let now = state.line.ticks;
+        let Some((byte, _, end)) = state.line.rx else {
+            return false;
+        };
+        if end <= now && self.rx_room(state) {
+            state.line.rx = None;
+            state.line.rx_free = end;
+            self.receive_frame(state, byte);
+            state.line.idle_at = now.max(end).saturating_add(self.frame_ticks(state, false));
+            self.start_reception(state);
+            return true;
+        }
+        false
+    }
+
+    /// Everything whose instant is `now`: a transmitted frame's end, a
+    /// received frame's end, the idle line.
+    fn complete_due(&self, state: &mut State, now: u64) {
+        if let Some((byte, end)) = state.line.tx
+            && end <= now
+        {
+            if self.port.write_byte(byte) {
+                state.line.tx = None;
+                // In half-duplex the receiver hears it (see `echo`).
+                if state.cr3 & CR3_HDSEL != 0 && state.cr1 & CR1_RE != 0 && self.enabled(state) {
+                    self.receive_frame(state, byte);
+                    state.line.idle_at = now.saturating_add(self.frame_ticks(state, false));
+                }
+                self.kick_tx(state);
+                let empty = if self.variant == Variant::U5 {
+                    state.txq.len() == 0
+                } else {
+                    state.sr & SR_TXE != 0
+                };
+                if state.line.tx.is_none() && empty {
+                    state.sr |= SR_TC;
+                }
+            } else {
+                // The host will not take it: hold the line one more frame
+                // and offer it again — back pressure, not a lost byte.
+                state.line.tx = Some((byte, now.saturating_add(self.frame_ticks(state, true))));
+            }
+        }
+        if let Some((_, start, end)) = state.line.rx {
+            if end <= now {
+                // Lands now if there is room, or waits for a read of `RDR`.
+                let _ = self.land_waiting(state);
+            } else if state.line.idle_at <= now && state.line.idle_at < start {
+                self.idle_due(state);
+            }
+        } else if state.line.idle_at <= now {
+            self.idle_due(state);
+        }
+    }
+
+    /// The line has been quiet for a frame since the last one arrived.
+    fn idle_due(&self, state: &mut State) {
+        state.line.idle_at = NO_EVENT;
+        if state.idle_armed && self.enabled(state) && state.cr1 & CR1_RE != 0 {
+            state.idle_armed = false;
+            state.sr |= SR_IDLE;
         }
     }
 
@@ -755,6 +1177,9 @@ impl Registers {
                 state.rdr = byte;
             }
             Registers::sync_fifo_flags(state);
+            if self.timed {
+                let _ = self.land_waiting(state);
+            }
             return u32::from(state.rdr);
         }
         if debug {
@@ -762,7 +1187,11 @@ impl Registers {
         }
         state.sr &= !SR_RXNE;
         Registers::clear_after_data_access(state);
-        u32::from(state.rdr)
+        let byte = state.rdr;
+        if self.timed {
+            let _ = self.land_waiting(state);
+        }
+        u32::from(byte)
     }
 
     /// Write the data register: the byte is latched and `TXE` goes clear.
@@ -781,11 +1210,13 @@ impl Registers {
                 state.sr &= !SR_TC;
             }
             Registers::sync_fifo_flags(state);
+            self.kick_tx(state);
             return;
         }
         state.tdr = value as u8;
         state.sr &= !(SR_TXE | SR_TC);
         Registers::clear_after_data_access(state);
+        self.kick_tx(state);
     }
 
     /// Read one register. Returns the value.
@@ -863,6 +1294,9 @@ impl Registers {
                     state.txq.clear();
                     state.rxq.clear();
                     state.sr = SR_RESET;
+                    state.line.tx = None;
+                    state.line.rx = None;
+                    state.line.idle_at = NO_EVENT;
                 }
                 Registers::sync_fifo_flags(&mut state);
             }
@@ -906,7 +1340,13 @@ impl Gated for Registers {
         // `RCC_APB1RSTR.USART2RST`: the register file goes back to its reset
         // values. The host port's queues do not — what a user has typed is the
         // host's state and not the machine's, exactly as at `Device::reset`.
-        *self.state.lock() = State::reset();
+        {
+            let mut state = self.state.lock();
+            let line = state.line.reset();
+            *state = State::reset();
+            state.line = line;
+            self.publish(&state);
+        }
         self.refresh_irq();
     }
 }
@@ -924,7 +1364,11 @@ impl MemOps for Registers {
             dst.fill(0);
             return Ok(());
         }
-        if !attrs.debug {
+        if self.timed {
+            // Up to the instant of the access: a frame that has ended by now
+            // has landed, and one that has not, has not.
+            self.sync(attrs);
+        } else if !attrs.debug {
             // A byte the host has delivered should be visible the instant
             // firmware looks, not one scheduler tick later.
             self.poll_receiver();
@@ -957,6 +1401,8 @@ impl MemOps for Registers {
             // peripheral is lost, so this one reaches no chardev.
             return Ok(());
         }
+        // A byte written now starts its frame now.
+        self.sync(attrs);
         // The bridge duplicates a narrow write's data on every lane and makes
         // it a word write (RM0434 §13.4.6): a byte `0xB0` is `0xB0B0B0B0`.
         let value = match *src {
@@ -966,6 +1412,11 @@ impl MemOps for Registers {
             _ => return Err(BusError::BadAccess),
         };
         self.write_register(offset & !3, value);
+        if self.timed {
+            // A frame may have started: the scheduler bounds its round by it.
+            let state = self.state.lock();
+            self.publish(&state);
+        }
         self.refresh_irq();
         Ok(())
     }
@@ -1014,6 +1465,7 @@ impl Usart {
             _ => Variant::F4,
         };
         let lpuart = r.or("lpuart", false)?;
+        let timed = r.or_enum("timing", "tick", &["tick", "brr"])? == "brr";
         r.finish()?;
         if lpuart && variant != Variant::U5 {
             return Err(Error::Property(
@@ -1022,7 +1474,11 @@ impl Usart {
             ));
         }
         let port = ports::attach(props, &port_name)?;
-        Ok(Usart::build(port, port_name, variant, lpuart))
+        let usart = Usart::build(port, port_name, variant, lpuart);
+        if timed {
+            return Ok(usart.timed());
+        }
+        Ok(usart)
     }
 
     /// Build an LPUART against a character device the caller already has: the
@@ -1062,6 +1518,10 @@ impl Usart {
             dma_rx: Mutex::with_rank(LockRank::WIRE, None),
             dma_tx: Mutex::with_rank(LockRank::WIRE, None),
             gate: ClockGate::new(),
+            timed: false,
+            ticks: AtomicU64::new(0),
+            next_event: AtomicU64::new(NO_EVENT),
+            lazy: Mutex::with_rank(LockRank::WIRE, None),
         });
         let region = Arc::new(Region::io(
             "usart",
@@ -1069,6 +1529,32 @@ impl Usart {
             Arc::clone(&regs) as Arc<dyn MemOps>,
         ));
         Usart { regs, region }
+    }
+
+    /// The same USART under `timing = "brr"`: its clock domain is its kernel
+    /// clock and a character takes its frame time (see the module
+    /// documentation). Only before the device is registered with a machine.
+    #[must_use]
+    pub fn timed(self) -> Usart {
+        let Usart { regs, region } = self;
+        drop(region);
+        let Ok(mut regs) = Arc::try_unwrap(regs) else {
+            unreachable!("the register block is shared only once realized");
+        };
+        regs.timed = true;
+        let regs = Arc::new(regs);
+        let region = Arc::new(Region::io(
+            "usart",
+            regs.variant.register_bytes(),
+            Arc::clone(&regs) as Arc<dyn MemOps>,
+        ));
+        Usart { regs, region }
+    }
+
+    /// Whether characters take their `BRR` frame time (`timing = "brr"`).
+    #[must_use]
+    pub fn is_timed(&self) -> bool {
+        self.regs.timed
     }
 
     /// Which register layout this instance has.
@@ -1112,7 +1598,13 @@ impl Device for Usart {
         // Both kinds of reset on an STM32 pull the peripheral's reset line.
         // The port's queues are not touched: what the user has typed is the
         // host's state, not the machine's.
-        *self.regs.state.lock() = State::reset();
+        {
+            let mut state = self.regs.state.lock();
+            let line = state.line.reset();
+            *state = State::reset();
+            state.line = line;
+            self.regs.publish(&state);
+        }
         self.regs.refresh_irq();
     }
 
@@ -1140,6 +1632,26 @@ impl Device for Usart {
                     w.write_u8(byte)?;
                 }
             }
+        }
+        // The wire follows under `timing = "brr"` only, a construction
+        // property like the variant, so the `"tick"` encoding is unchanged.
+        if self.regs.timed {
+            let line = state.line;
+            w.write_u64(line.ticks)?;
+            let (tx_on, tx_byte, tx_end) = line.tx.map_or((false, 0, 0), |(b, e)| (true, b, e));
+            w.write_bool(tx_on)?;
+            w.write_u8(tx_byte)?;
+            w.write_u64(tx_end)?;
+            let (rx_on, rx_byte, rx_start, rx_end) = line
+                .rx
+                .map_or((false, 0, 0, 0), |(b, s, e)| (true, b, s, e));
+            w.write_bool(rx_on)?;
+            w.write_u8(rx_byte)?;
+            w.write_u64(rx_start)?;
+            w.write_u64(rx_end)?;
+            w.write_u64(line.rx_free)?;
+            w.write_u64(line.rx_seen)?;
+            w.write_u64(line.idle_at)?;
         }
         Ok(())
         // The port's queues are deliberately absent: what a user has typed and
@@ -1177,7 +1689,29 @@ impl Device for Usart {
                 }
             }
         }
-        *self.regs.state.lock() = state;
+        if self.regs.timed {
+            let line = &mut state.line;
+            line.ticks = r.read_u64()?;
+            let tx_on = r.read_bool()?;
+            let tx_byte = r.read_u8()?;
+            let tx_end = r.read_u64()?;
+            line.tx = tx_on.then_some((tx_byte, tx_end));
+            let rx_on = r.read_bool()?;
+            let rx_byte = r.read_u8()?;
+            let rx_start = r.read_u64()?;
+            let rx_end = r.read_u64()?;
+            line.rx = rx_on.then_some((rx_byte, rx_start, rx_end));
+            line.rx_free = r.read_u64()?;
+            line.rx_seen = r.read_u64()?;
+            line.idle_at = r.read_u64()?;
+        }
+        {
+            let mut guard = self.regs.state.lock();
+            *guard = state;
+            if self.regs.timed {
+                self.regs.publish(&guard);
+            }
+        }
         self.regs.refresh_irq();
         Ok(())
     }
@@ -1218,6 +1752,10 @@ impl Device for Usart {
     }
 
     fn is_runnable(&self) -> bool {
+        // Under `timing = "brr"` the device is lazily advanced instead.
+        if self.regs.timed {
+            return false;
+        }
         // Not because it executes anything, but because a character time is
         // real: the receiver has to be filled from the host and a refused
         // transmission has to be retried, and the scheduler is the only thing
@@ -1241,6 +1779,41 @@ impl Device for Usart {
             self.regs.refresh_irq();
         }
         Consumed::new(budget.ticks)
+    }
+
+    // -- lazily advanced, under `timing = "brr"` (`ROADMAP.md` §4.2) --------
+
+    /// Under `timing = "brr"`: a frame takes real time, firmware polls `TC`
+    /// and `RXNE` (or a DMA waits on the request) to find out when it is
+    /// done, and the answer has to be the one at the cycle of the poll.
+    fn is_lazy(&self) -> bool {
+        self.regs.timed
+    }
+
+    fn current_tick(&self) -> u64 {
+        self.regs.ticks.load(Ordering::Relaxed)
+    }
+
+    fn advance_to(&self, tick: u64) {
+        if self.regs.timed {
+            self.regs.advance_timed(tick);
+        }
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        match self.regs.next_event.load(Ordering::Relaxed) {
+            NO_EVENT => None,
+            tick => Some(tick),
+        }
+    }
+
+    fn attach_lazy(&self, handle: LazyHandle) {
+        if self.regs.timed {
+            // So that an access can be placed where its maker stands
+            // (`Registers::sync`).
+            handle.read_at_readers();
+        }
+        *self.regs.lazy.lock() = Some(handle);
     }
 }
 
@@ -1269,6 +1842,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Bool,
             required: false,
             summary: "an LPUART (20-bit BRR, no GTPR/RTOR); u5 only (default false)",
+        },
+        PropertySpec {
+            name: "timing",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "\"tick\": one character per tick of the clock domain (default); \"brr\": the domain is the kernel clock and a character takes its BRR frame time",
         },
     ],
     construct: |props| Ok(Box::new(Usart::new(props)?)),
@@ -1299,6 +1878,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("port", ValueKind::Str))
         .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "f7", "u5"]))
         .prop(PropSchema::new("lpuart", ValueKind::Bool))
+        .prop(PropSchema::new("timing", ValueKind::Str).values(&["tick", "brr"]))
         .region("")
         .region("regs")
         // An M-profile board wires this straight to the core: `wire
@@ -2286,5 +2866,154 @@ mod tests {
     fn dummy_source() -> WireSource {
         let id = WireId::new(9);
         WireSource::new(Wire::builder().source(id).build_shared(), id)
+    }
+    // -- timing = "brr" ------------------------------------------------------
+
+    /// A `timing = "brr"` USART with the far end of its port in hand.
+    fn timed(variant: Variant) -> (Usart, Arc<CharPort>, &'static Map) {
+        let (usart, port, map) = wired(variant);
+        let usart = usart.timed();
+        assert!(usart.is_timed());
+        assert!(Device::is_lazy(&usart));
+        assert!(!Device::is_runnable(&usart));
+        (usart, port, map)
+    }
+
+    fn at(usart: &Usart, tick: u64) {
+        Device::advance_to(usart, tick);
+        assert_eq!(Device::current_tick(usart), tick);
+    }
+
+    #[test]
+    fn a_timed_character_leaves_after_its_frame_time() {
+        // BRR = 16 by 16: sixteen kernel clocks a bit, 8N1 is ten bits.
+        let (usart, port, map) = timed(Variant::F7);
+        poke(&usart, map.brr, 16);
+        enable(&usart, map);
+        poke(&usart, map.tdr, u32::from(b'A'));
+        // The idle shifter took it at once: TXE is back, TC is not.
+        assert_eq!(peek(&usart, map.sr) & (SR_TXE | SR_TC), SR_TXE);
+        assert_eq!(Device::next_event_tick(&usart), Some(160));
+        poke(&usart, map.tdr, u32::from(b'B'));
+        assert_eq!(peek(&usart, map.sr) & SR_TXE, 0, "B waits behind A");
+        at(&usart, 159);
+        assert!(port.drain().is_empty());
+        at(&usart, 160);
+        assert_eq!(port.drain(), b"A");
+        assert_eq!(
+            peek(&usart, map.sr) & (SR_TXE | SR_TC),
+            SR_TXE,
+            "B is shifting"
+        );
+        at(&usart, 320);
+        assert_eq!(port.drain(), b"B");
+        assert_eq!(peek(&usart, map.sr) & SR_TC, SR_TC);
+        assert_eq!(Device::next_event_tick(&usart), None);
+    }
+
+    #[test]
+    fn a_timed_receiver_takes_one_frame_a_byte() {
+        let (usart, port, map) = timed(Variant::F7);
+        poke(&usart, map.brr, 16);
+        enable(&usart, map);
+        port.feed(b"xy");
+        at(&usart, 100);
+        // Seen at 0 (where the device stood), so it lands at 160.
+        assert_eq!(peek(&usart, map.sr) & SR_RXNE, 0);
+        assert_eq!(Device::next_event_tick(&usart), Some(160));
+        at(&usart, 160);
+        assert_eq!(peek(&usart, map.sr) & SR_RXNE, SR_RXNE);
+        // `y` follows on the wire, and its frame ends at 320 with `x`
+        // still unread: it waits in the shift register rather than
+        // overrunning, and the line was never idle.
+        at(&usart, 400);
+        assert_eq!(peek(&usart, map.sr) & (SR_IDLE | SR_ORE), 0);
+        assert_eq!(Device::next_event_tick(&usart), None);
+        // Reading `x` lands `y` at the tick of the read.
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'x'));
+        assert_eq!(peek(&usart, map.sr) & SR_RXNE, SR_RXNE);
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'y'));
+        // A frame after it landed, with nothing behind it, the line is idle.
+        at(&usart, 559);
+        assert_eq!(peek(&usart, map.sr) & SR_IDLE, 0);
+        at(&usart, 560);
+        assert_eq!(peek(&usart, map.sr) & SR_IDLE, SR_IDLE);
+        // A byte queued now starts no earlier than where the port was last
+        // seen empty.
+        port.feed(b"z");
+        at(&usart, 600);
+        assert_eq!(Device::next_event_tick(&usart), Some(560 + 160));
+    }
+
+    #[test]
+    fn a_smartcard_frame_counts_parity_stop_bits_guard_time_and_over8() {
+        // The STM32WB55 Nano X link: OVER8, M0 (eight data bits and parity),
+        // 1.5 stop bits, Smartcard mode, BRR = 0x40: a bit is 32 kernel
+        // clocks, a frame 11.5 bits, 368 clocks; a guard time of two bits
+        // makes the transmitter's 432.
+        let (usart, port, map) = timed(Variant::U5);
+        poke(&usart, map.brr, 0x40);
+        poke(&usart, 0x04, 3 << CR2_STOP_SHIFT);
+        poke(&usart, 0x10, 2 << 8);
+        poke(&usart, map.cr3, CR3_SCEN);
+        poke(
+            &usart,
+            map.cr1,
+            CR1_UE_F7 | CR1_TE | CR1_RE | CR1_M0 | CR1_OVER8,
+        );
+        poke(&usart, map.tdr, 0x3b);
+        assert_eq!(Device::next_event_tick(&usart), Some(432));
+        at(&usart, 432);
+        assert_eq!(port.drain(), [0x3b]);
+        port.feed(&[0x55]);
+        at(&usart, 500);
+        assert_eq!(Device::next_event_tick(&usart), Some(432 + 368));
+        // F4: OVER8 is forced to 0 in Smartcard mode (RM0090 §30.3.4).
+        let (f4, _port, map) = timed(Variant::F4);
+        poke(&f4, map.brr, 0x40);
+        poke(&f4, map.cr3, CR3_SCEN);
+        poke(&f4, map.cr1, CR1_UE_F4 | CR1_TE | CR1_RE | CR1_OVER8);
+        poke(&f4, map.tdr, 0x3b);
+        assert_eq!(Device::next_event_tick(&f4), Some(10 * 64));
+    }
+
+    #[test]
+    fn a_timed_snapshot_round_trips_to_identical_state() {
+        let (saved, port, map) = timed(Variant::U5);
+        poke(&saved, map.brr, 16);
+        enable(&saved, map);
+        poke(&saved, map.tdr, u32::from(b'T'));
+        port.feed(b"R");
+        at(&saved, 50);
+
+        let mut shape = MachineShape::new();
+        shape.add_device("usart", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("usart", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(&saved, &mut chunk).unwrap();
+        }
+        let bytes = w.to_vec().unwrap();
+
+        let (restored, other, _) = timed(Variant::U5);
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("usart", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        Device::load(&restored, &mut chunk.reader()).unwrap();
+        let a = *saved.regs.state.lock();
+        let b = *restored.regs.state.lock();
+        assert_eq!(a, b);
+        assert_eq!(Device::current_tick(&restored), 50);
+        assert_eq!(
+            Device::next_event_tick(&restored),
+            Device::next_event_tick(&saved)
+        );
+        // Both finish the same frames at the same ticks.
+        at(&saved, 160);
+        at(&restored, 160);
+        assert_eq!(port.drain(), b"T");
+        assert_eq!(other.drain(), b"T");
+        assert_eq!(peek(&restored, map.rdr), u32::from(b'R'));
     }
 }
