@@ -589,6 +589,20 @@ impl<'a> Exec<'a> {
         if source == Source::Nmi {
             self.lines.take_nmi_pending();
         }
+        // The `exc` channel's one count per sequence, here where the vector
+        // is chosen; reset has its own sequence and is never counted. An
+        // ABORT is counted when its sequence runs, not when the aborted
+        // instruction finishes, so an abort a reset overtakes is not one.
+        self.lines.count_sequence(
+            match source {
+                Source::Brk => Lines::EXC_BRK,
+                Source::Cop => Lines::EXC_COP,
+                Source::Irq => Lines::EXC_IRQ,
+                Source::Nmi => Lines::EXC_NMI,
+                Source::Abort => Lines::EXC_ABORT,
+            },
+            e,
+        );
         let lo = self.read(u32::from(v), Pins::VDA | Pins::VPB);
         let hi = self.read(u32::from(v.wrapping_add(1)), Pins::VDA | Pins::VPB);
         self.state.regs.pc = u16::from_le_bytes([lo, hi]);

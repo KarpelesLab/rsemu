@@ -242,6 +242,66 @@ fn abort_rolls_back_the_registers_and_returns_to_the_aborted_opcode() {
     m.cpu.set_abort(false);
 }
 
+/// The `exc` trace channel counts each interrupt sequence once, under its
+/// source, and keeps the emulation-mode ones apart. The reset is not counted.
+#[test]
+fn every_interrupt_sequence_is_counted_once_by_source_and_mode_for_the_exc_channel() {
+    let _exc = crate::core::trace::counting_exceptions();
+    // BRK in emulation mode; its handler is a COP; that handler goes native
+    // and waits on NOPs for an IRQ, an NMI and an ABORT in turn.
+    let m = Machine::new(&[0x00, 0x00]);
+    m.load(0xfffe, &[0x00, 0x90]); // emulation IRQ/BRK
+    m.load(0xfff4, &[0x00, 0xa0]); // emulation COP
+    m.load(0xffee, &[0x00, 0xb0]); // native IRQ
+    m.load(0xffea, &[0x00, 0xc0]); // native NMI
+    m.load(0xffe8, &[0x00, 0xd0]); // native ABORT
+    m.load(0x9000, &[0x02, 0x00]); // COP
+    m.load(0xa000, &[0x18, 0xfb, 0x58, 0xea]); // CLC; XCE; CLI; NOP
+    m.load(0xb000, &[0xea; 4]);
+    m.load(0xc000, &[0xea; 4]);
+    m.cpu.set_regs(Regs {
+        s: 0x01ff,
+        ..Regs::new()
+    });
+    m.run(2); // reset, BRK, COP
+    assert_eq!(m.cpu.regs().pc, 0xa000);
+    m.run(2); // CLC, XCE, CLI
+    m.cpu.set_irq(true);
+    m.run(1); // NOP latches, then the IRQ
+    assert_eq!(m.cpu.regs().pc, 0xb000);
+    m.cpu.set_irq(false);
+    m.cpu.set_nmi(true);
+    m.run(1); // NOP sees the edge, then the NMI
+    assert_eq!(m.cpu.regs().pc, 0xc000);
+    m.cpu.set_nmi(false);
+    m.cpu.set_abort(true);
+    m.run(1); // NOP aborted, then the ABORT
+    assert_eq!(m.cpu.regs().pc, 0xd000);
+    m.cpu.set_abort(false);
+
+    let rows: Vec<_> = m
+        .cpu
+        .exceptions()
+        .expect("a 65C816 counts")
+        .into_iter()
+        .map(|r| (r.name, r.asynchronous, r.count))
+        .collect();
+    if cfg!(feature = "trace") {
+        assert_eq!(
+            rows,
+            [
+                ("irq".into(), true, 1),
+                ("nmi".into(), true, 1),
+                ("abort".into(), true, 1),
+                ("brk.emulation".into(), false, 1),
+                ("cop.emulation".into(), false, 1),
+            ]
+        );
+    } else {
+        assert!(rows.is_empty(), "no counters compiled in");
+    }
+}
+
 #[test]
 fn xce_into_emulation_forces_the_widths_and_the_stack_page() {
     // CLC; XCE; REP #$30; LDX #$1234; LDA #$5678; TCS; SEC; XCE

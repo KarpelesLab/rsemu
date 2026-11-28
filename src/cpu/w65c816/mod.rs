@@ -351,7 +351,7 @@ pub struct TimingPort(pub Arc<dyn AccessTiming>);
 /// The interrupt and reset inputs, kept outside the execution lock for the
 /// same reason `cpu::mos6502` keeps its own there: a device asserting a line
 /// from inside an access the CPU made must not re-enter the CPU's lock.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Lines {
     irq: AtomicBool,
     nmi_level: AtomicBool,
@@ -361,9 +361,85 @@ pub(crate) struct Lines {
     abort_sampled: AtomicBool,
     abort_latch: AtomicBool,
     reset_req: AtomicBool,
+    /// Interrupt sequences run, for the `exc` trace channel
+    /// ([`Lines::count_sequence`]).
+    ///
+    /// Here rather than in the execution state because these lines are the
+    /// one piece of wiring every `Exec` already borrows, so counting threads
+    /// nothing new through the hot path — and because it is not guest state:
+    /// [`Lines::snapshot`] and [`Lines::restore`] leave it alone, so it is in
+    /// no snapshot, not in the state hash, and survives a reset.
+    exceptions: crate::core::trace::Exceptions,
+}
+
+impl Default for Lines {
+    fn default() -> Lines {
+        Lines {
+            irq: AtomicBool::new(false),
+            nmi_level: AtomicBool::new(false),
+            nmi_sampled: AtomicBool::new(false),
+            nmi_latch: AtomicBool::new(false),
+            abort_level: AtomicBool::new(false),
+            abort_sampled: AtomicBool::new(false),
+            abort_latch: AtomicBool::new(false),
+            reset_req: AtomicBool::new(false),
+            exceptions: crate::core::trace::Exceptions::new(2 * Lines::EXC_SOURCES),
+        }
+    }
 }
 
 impl Lines {
+    /// `exc` codes, one per thing that enters the interrupt sequence; the
+    /// emulation-mode sequence is the same code plus [`Lines::EXC_SOURCES`].
+    pub(super) const EXC_BRK: u32 = 0;
+    /// `COP`.
+    pub(super) const EXC_COP: u32 = 1;
+    /// The `IRQB` pin.
+    pub(super) const EXC_IRQ: u32 = 2;
+    /// The `NMIB` pin.
+    pub(super) const EXC_NMI: u32 = 3;
+    /// The `ABORTB` pin.
+    pub(super) const EXC_ABORT: u32 = 4;
+    /// How many sources there are, and so the offset of the emulation half.
+    const EXC_SOURCES: u32 = 5;
+
+    /// An interrupt sequence chose its vector: count it once, in the mode it
+    /// was taken in.
+    ///
+    /// The mode split is free — the vector table is already split that way
+    /// (datasheet table 6-1), and the sequence already knows `E` — and it
+    /// answers something a single total would hide: a native-mode program
+    /// that keeps landing on the emulation vectors has dropped into
+    /// emulation mode by accident.
+    #[inline]
+    pub(super) fn count_sequence(&self, source: u32, emulation: bool) {
+        self.exceptions.count(if emulation {
+            source + Lines::EXC_SOURCES
+        } else {
+            source
+        });
+    }
+
+    /// Every sequence run so far: `brk`, `cop`, `irq`, `nmi`, `abort` for
+    /// native mode, the same with `.emulation` after them for emulation mode.
+    fn exception_report(&self) -> Vec<crate::core::trace::ExceptionCount> {
+        self.exceptions.report(|code| {
+            let (name, asynchronous) = match code % Lines::EXC_SOURCES {
+                Lines::EXC_BRK => ("brk", false),
+                Lines::EXC_COP => ("cop", false),
+                Lines::EXC_IRQ => ("irq", true),
+                Lines::EXC_NMI => ("nmi", true),
+                _ => ("abort", true),
+            };
+            let name = if code >= Lines::EXC_SOURCES {
+                alloc::format!("{name}.emulation")
+            } else {
+                String::from(name)
+            };
+            (name, asynchronous)
+        })
+    }
+
     fn irq_asserted(&self) -> bool {
         self.irq.load(Ordering::Acquire)
     }
@@ -840,6 +916,10 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
 impl Device for W65c816 {
     fn class(&self) -> &'static DeviceClass {
         &CLASS
+    }
+
+    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+        Some(self.lines.exception_report())
     }
 
     fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
