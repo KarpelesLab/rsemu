@@ -599,6 +599,18 @@ impl<'a> Exec<'a> {
         } else {
             IRQ_VECTOR
         };
+        // The `exc` channel counts what the sequence vectored through, decided
+        // here and nowhere else, so a hijacked BRK or IRQ is one `nmi` — the
+        // handler that runs is the NMI handler, and the BRK or IRQ it stole
+        // from is never serviced as such. Reset has its own sequence and is
+        // not counted.
+        self.lines.count_vector(if vector == NMI_VECTOR {
+            Lines::EXC_NMI
+        } else if source == Source::Brk {
+            Lines::EXC_BRK
+        } else {
+            Lines::EXC_IRQ
+        });
         self.set_flag(flags::I, true);
         if self.cmos {
             // The CMOS part clears D on entering an interrupt, so a handler no

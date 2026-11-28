@@ -364,15 +364,41 @@ fn the_exc_channel_counts_each_trap_once_by_name() {
     let _ = std::fs::remove_file(&fw);
 }
 
+/// A counting core that took nothing reports zeroes, not the note.
+///
+/// The apple1's 6502 counts its interrupt sequences, and Wozmon sitting at its
+/// prompt takes none: so the rows are there and read 0. "Zero interrupts" is
+/// the true answer for this board; "nothing here counts" would now be false.
+#[test]
+fn a_board_whose_processor_counts_but_took_nothing_reports_zero() {
+    let (ok, stdout, err) = run(&[
+        "run",
+        "apple1",
+        "--for",
+        "10ms",
+        "--headless",
+        "--trace",
+        "exc",
+    ]);
+    assert!(ok, "{err}");
+    assert!(
+        !stdout.contains("no processor in this machine counts exceptions"),
+        "{stdout}"
+    );
+    assert_eq!(row(&stdout, "exc.cpu.total"), 0, "{stdout}");
+    assert_eq!(row(&stdout, "exc.total"), 0, "{stdout}");
+}
+
 /// A board none of whose processors counts exceptions says so in a sentence.
 ///
-/// The apple1 is that board for as long as the 6502 is not taught to count;
-/// when it is, this test moves to whichever board is left, or goes.
+/// `oled-spi` has no processor at all — an SPI controller and a panel — so it
+/// stays that board whichever cores learn to count.
+#[cfg(feature = "machine-oled-spi")]
 #[test]
 fn a_board_whose_processors_do_not_count_exceptions_says_so() {
     let (ok, stdout, err) = run(&[
         "run",
-        "apple1",
+        "oled-spi",
         "--for",
         "10ms",
         "--headless",

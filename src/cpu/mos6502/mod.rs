@@ -390,7 +390,7 @@ impl Default for Config {
 /// panic under `single`. The re-entrancy contract says mutate your own state
 /// in a short critical section and act outward afterwards; a pin that is one
 /// atomic store needs no critical section at all (`ROADMAP.md` §4.7).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Lines {
     /// IRQ is level-sensitive: it is taken whenever it is asserted and **I**
     /// is clear.
@@ -419,9 +419,55 @@ pub(crate) struct Lines {
     /// deadlock. [`Mos6502::step`] moves it into the execution state on its
     /// way past.
     reset_req: AtomicBool,
+    /// Interrupts and BRKs taken, for the `exc` trace channel
+    /// ([`Lines::count_vector`]).
+    ///
+    /// Here rather than in the execution state because this is the one piece
+    /// of wiring every [`Exec`](exec::Exec) already borrows, so counting needs
+    /// nothing new threaded through it — and because it is not guest state:
+    /// [`Lines::snapshot`] and [`Lines::restore`] leave it alone, so it is in
+    /// no snapshot, not in the state hash, and survives a reset.
+    exceptions: crate::core::trace::Exceptions,
+}
+
+impl Default for Lines {
+    fn default() -> Lines {
+        Lines {
+            irq: AtomicBool::new(false),
+            nmi_level: AtomicBool::new(false),
+            nmi_sampled: AtomicBool::new(false),
+            nmi_latch: AtomicBool::new(false),
+            reset_req: AtomicBool::new(false),
+            exceptions: crate::core::trace::Exceptions::new(Lines::EXC_CODES),
+        }
+    }
 }
 
 impl Lines {
+    /// `exc` code for a sequence that fetched the NMI vector.
+    pub(super) const EXC_NMI: u32 = 0;
+    /// `exc` code for a hardware IRQ that fetched the IRQ/BRK vector.
+    pub(super) const EXC_IRQ: u32 = 1;
+    /// `exc` code for a BRK that fetched the IRQ/BRK vector.
+    pub(super) const EXC_BRK: u32 = 2;
+    /// The width of the `exc` code space.
+    const EXC_CODES: u32 = 3;
+
+    /// An interrupt sequence finished choosing its vector: count it once.
+    #[inline]
+    pub(super) fn count_vector(&self, code: u32) {
+        self.exceptions.count(code);
+    }
+
+    /// Every interrupt sequence run so far, by what it vectored through.
+    fn exception_report(&self) -> Vec<crate::core::trace::ExceptionCount> {
+        self.exceptions.report(|code| match code {
+            Lines::EXC_NMI => (String::from("nmi"), true),
+            Lines::EXC_IRQ => (String::from("irq"), true),
+            _ => (String::from("brk"), false),
+        })
+    }
+
     fn set_irq(&self, asserted: bool) {
         self.irq.store(asserted, Ordering::Release);
     }
@@ -1048,6 +1094,10 @@ impl Device for Mos6502 {
         // realize runs *before* the machine binds one — that check belongs to
         // `Instance::bind`, which is where the space arrives.
         Ok(())
+    }
+
+    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+        Some(self.lines.exception_report())
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {

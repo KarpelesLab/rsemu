@@ -723,6 +723,57 @@ fn an_nmi_is_edge_triggered_and_latches_until_serviced() {
     h.cpu.set_nmi(false);
 }
 
+/// The `exc` trace channel counts each interrupt sequence once, by the vector
+/// it fetched: a BRK, an IRQ, an NMI, and a BRK an NMI hijacked — which is an
+/// `nmi`, because that is the handler that ran. The reset is not counted.
+#[test]
+fn every_interrupt_sequence_is_counted_once_by_its_vector_for_the_exc_channel() {
+    let _exc = crate::core::trace::counting_exceptions();
+    let h = Harness::running(&[0x00, 0xff]); // BRK
+    h.bus.poke(0xfffa, &[0x00, 0xf0]); // NMI vector
+    h.bus.poke(0xfffe, &[0x00, 0xe0]); // IRQ/BRK vector
+    h.bus.poke(0xe000, &[0x58, 0xea, 0xea]); // CLI; NOP; NOP
+    h.bus.poke(0xf000, &[0xea, 0xea]);
+
+    assert_eq!(h.step(), 7, "the BRK");
+    h.cpu.set_irq(true);
+    h.step(); // CLI: its effect is one instruction late
+    h.step(); // NOP polls the IRQ
+    assert_eq!(h.step(), 7, "the IRQ");
+    assert_eq!(h.regs().pc, 0xe000);
+    h.cpu.set_irq(false);
+
+    h.cpu.pulse_nmi();
+    h.step(); // CLI polls the NMI latch
+    assert_eq!(h.step(), 7, "the NMI");
+    assert_eq!(h.regs().pc, 0xf000);
+
+    h.set_regs(|r| r.pc = 0xc000);
+    h.cpu.set_nmi(true);
+    assert_eq!(h.step(), 7, "the hijacked BRK");
+    assert_eq!(h.regs().pc, 0xf000);
+
+    let rows: Vec<_> = h
+        .cpu
+        .exceptions()
+        .expect("a 6502 counts")
+        .into_iter()
+        .map(|r| (r.name, r.asynchronous, r.count))
+        .collect();
+    if cfg!(feature = "trace") {
+        assert_eq!(
+            rows,
+            [
+                ("nmi".into(), true, 2),
+                ("irq".into(), true, 1),
+                ("brk".into(), false, 1),
+            ]
+        );
+    } else {
+        assert!(rows.is_empty(), "no counters compiled in");
+    }
+}
+
 #[test]
 fn an_nmi_outranks_a_simultaneous_irq() {
     let h = Harness::running(&[0xea, 0xea]);
