@@ -3252,6 +3252,13 @@ impl MemOps for Guarded {
         self.shared.read_array(offset, dst, attrs)
     }
 
+    fn steady_read(&self, offset: u64, len: u64) -> bool {
+        // The array, as memory: only a protected area's read has a side
+        // effect (it raises `RDERR`); the cells change only by a program or
+        // an erase, which a store starts.
+        !self.shared.secure_hit(offset, len) && !self.shared.pcrop_hit(offset, len)
+    }
+
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         // Unreachable through the container, whose write winner is `Program`;
         // implemented so that mapping this region alone still obeys `CR`.

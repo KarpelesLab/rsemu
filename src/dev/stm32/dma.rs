@@ -1211,6 +1211,18 @@ impl Shared {
         }
     }
 
+    /// Whether a unit is enabled with its peripheral requesting — what
+    /// [`Shared::serve_requests`] would move a beat for.
+    fn request_standing(&self) -> bool {
+        let (cands, len) = {
+            let state = self.state.lock();
+            self.candidates(&state)
+        };
+        cands[..len]
+            .iter()
+            .any(|cand| cand.needs_request && self.requesting(cand.unit, cand.sel))
+    }
+
     /// One beat, as [`Shared::step`]; with `requested_only`, only for a unit
     /// whose peripheral is requesting.
     fn step_from(&self, bus: &AddressSpace, attrs: MemAttrs, requested_only: bool) -> bool {
@@ -1394,6 +1406,17 @@ impl MemOps for Registers {
         let bytes = self.shared.read_register(offset & !3).to_le_bytes();
         (*a, *b, *c, *d) = (bytes[0], bytes[1], bytes[2], bytes[3]);
         Ok(())
+    }
+
+    fn steady_read(&self, _offset: u64, len: u64) -> bool {
+        // Reads have no side effect of their own (see `read`); with
+        // `prompt`, one serves the requests standing, which is a transfer —
+        // steady only while none stands. Requests rise and beats move at
+        // events, never with time alone.
+        len == 4
+            && (!self.shared.gate.live()
+                || !self.shared.prompt.load(Ordering::Relaxed)
+                || !self.shared.request_standing())
     }
 
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {

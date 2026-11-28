@@ -1404,6 +1404,39 @@ impl MemOps for Registers {
         Ok(())
     }
 
+    fn steady_read(&self, offset: u64, len: u64) -> bool {
+        // Every register but the data register reads without a side effect —
+        // and the F4's `SR`, whose read arms the read-`SR`-then-`DR` clear.
+        // What a status register says moves only at a frame's end or an idle
+        // line, which a timed USART schedules as its own events, or when the
+        // host delivers a byte, which it does between runs: steady between
+        // events either way.
+        //
+        // But a read first brings the device up to date (and, untimed, polls
+        // the host port): that takes a byte the host has delivered, and under
+        // `timing = "brr"` a status register changes *during* a frame in
+        // flight, at its end, an instant no event announced to the core that
+        // started it. So a read is steady only on a quiet line: nothing being
+        // sent or received, no `IDLE` to come, nothing in the port.
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        if !self.lane_access(offset, len)
+            || matches!(
+                (self.variant, offset & !3),
+                (Variant::F4, 0x00 | 0x04) | (Variant::F7 | Variant::U5, 0x24)
+            )
+        {
+            return false;
+        }
+        if self.port.input_pending() != Some(false) {
+            return false;
+        }
+        let state = self.state.lock();
+        state.line.tx.is_none()
+            && state.line.rx.is_none()
+            && state.line.idle_at == NO_EVENT
+            && state.txq.len() == 0
+    }
+
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         if !self.lane_access(offset, src.len()) {
             return Err(BusError::BadAccess);

@@ -818,6 +818,16 @@ impl MemOps for Registers {
         Ok(())
     }
 
+    fn steady_read(&self, offset: u64, len: u64) -> bool {
+        // Nothing clears on read (see `read`), and a line latches only when
+        // its input moves, which another device or the host does.
+        if self.variant == Variant::Wb {
+            (offset & 3) + len <= 4 && len > 0
+        } else {
+            len == 4
+        }
+    }
+
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         if attrs.debug {
             // A debug write to `PR` would drop an interrupt the guest has not

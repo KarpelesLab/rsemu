@@ -706,6 +706,13 @@ impl MemOps for Registers {
         Ok(())
     }
 
+    fn steady_read(&self, offset: u64, len: u64) -> bool {
+        // Only `LCKR`'s read has a side effect (it commits the key
+        // sequence); `IDR` follows pads other devices and the host drive,
+        // which move at events and between runs.
+        len == 4 && offset & !3 != 0x1c
+    }
+
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         let [a, b, c, d] = src else {
             return Err(BusError::BadAccess);
