@@ -579,6 +579,9 @@ struct Registers {
     /// `timing = "brr"`: characters take their frame time in the kernel
     /// clock domain, and the device is lazily advanced.
     timed: bool,
+    /// `smartcard-echo = true`: in Smartcard mode the receiver hears the
+    /// transmitter, as in half-duplex.
+    smartcard_echo: bool,
     /// [`Line::ticks`], for the scheduler's lock-free question.
     ticks: AtomicU64,
     /// [`Line::next_event`], likewise.
@@ -944,8 +947,9 @@ impl Registers {
         {
             if self.port.write_byte(byte) {
                 state.line.tx = None;
-                // In half-duplex the receiver hears it (see `echo`).
-                if state.cr3 & CR3_HDSEL != 0 && state.cr1 & CR1_RE != 0 && self.enabled(state) {
+                // In half-duplex (and Smartcard mode, with
+                // `smartcard-echo`) the receiver hears it (see `echo`).
+                if self.hears_itself(state) {
                     self.receive_frame(state, byte);
                     state.line.idle_at = now.saturating_add(self.frame_ticks(state, false));
                 }
@@ -1102,11 +1106,26 @@ impl Registers {
 
     /// In single-wire half-duplex the receiver hears the transmitter: "the TX
     /// and RX lines are internally connected" (RM0434 §36.5.15).
+    ///
+    /// With `smartcard-echo`, Smartcard mode (`CR3.SCEN`) does too: the
+    /// card's one I/O line is the USART's `TX` pin, driven open-drain and
+    /// sampled by the receiver (RM0091 §27.5.13), so with `RE` set every
+    /// frame sent comes back. Whether a given part delivers that to `RDR` is
+    /// the board's to say (see [`Registers::hears_itself`]).
     fn echo(&self, byte: u8) {
         let mut state = self.state.lock();
-        if state.cr3 & CR3_HDSEL != 0 && state.cr1 & CR1_RE != 0 && self.enabled(&state) {
+        if self.hears_itself(&state) {
             self.receive_frame(&mut state, byte);
         }
+    }
+
+    /// Whether the receiver hears this device's own frames now: in
+    /// half-duplex, or in Smartcard mode with `smartcard-echo`, while `RE`
+    /// is set and the USART enabled.
+    fn hears_itself(&self, state: &State) -> bool {
+        let single_wire =
+            state.cr3 & CR3_HDSEL != 0 || (self.smartcard_echo && state.cr3 & CR3_SCEN != 0);
+        single_wire && state.cr1 & CR1_RE != 0 && self.enabled(state)
     }
 
     /// Hand the byte the transmitter is holding to the host.
@@ -1466,6 +1485,7 @@ impl Usart {
         };
         let lpuart = r.or("lpuart", false)?;
         let timed = r.or_enum("timing", "tick", &["tick", "brr"])? == "brr";
+        let smartcard_echo = r.or("smartcard-echo", false)?;
         r.finish()?;
         if lpuart && variant != Variant::U5 {
             return Err(Error::Property(
@@ -1475,10 +1495,12 @@ impl Usart {
         }
         let port = ports::attach(props, &port_name)?;
         let usart = Usart::build(port, port_name, variant, lpuart);
-        if timed {
-            return Ok(usart.timed());
-        }
-        Ok(usart)
+        let usart = if timed { usart.timed() } else { usart };
+        Ok(if smartcard_echo {
+            usart.with_smartcard_echo()
+        } else {
+            usart
+        })
     }
 
     /// Build an LPUART against a character device the caller already has: the
@@ -1519,6 +1541,7 @@ impl Usart {
             dma_tx: Mutex::with_rank(LockRank::WIRE, None),
             gate: ClockGate::new(),
             timed: false,
+            smartcard_echo: false,
             ticks: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
@@ -1542,6 +1565,31 @@ impl Usart {
             unreachable!("the register block is shared only once realized");
         };
         regs.timed = true;
+        let regs = Arc::new(regs);
+        let region = Arc::new(Region::io(
+            "usart",
+            regs.variant.register_bytes(),
+            Arc::clone(&regs) as Arc<dyn MemOps>,
+        ));
+        Usart { regs, region }
+    }
+
+    /// The same USART with `smartcard-echo`: in Smartcard mode, with `RE`
+    /// set, the receiver hears every frame the transmitter sends — the
+    /// card's I/O is one open-drain line, the `TX` pin, which the receiver
+    /// samples (RM0091 §27.5.13). Ledger's Nano S MCU firmware counts on it:
+    /// after each transmit it waits for its own bytes in its receive ring and
+    /// drops them (MCU 1.12 `0x0800_4a92`). Off by default — a part that
+    /// does not deliver its own frames to `RDR` keeps the half-duplex rule
+    /// alone — and only before the device is registered with a machine.
+    #[must_use]
+    pub fn with_smartcard_echo(self) -> Usart {
+        let Usart { regs, region } = self;
+        drop(region);
+        let Ok(mut regs) = Arc::try_unwrap(regs) else {
+            unreachable!("the register block is shared only once realized");
+        };
+        regs.smartcard_echo = true;
         let regs = Arc::new(regs);
         let region = Arc::new(Region::io(
             "usart",
@@ -1849,6 +1897,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "\"tick\": one character per tick of the clock domain (default); \"brr\": the domain is the kernel clock and a character takes its BRR frame time",
         },
+        PropertySpec {
+            name: "smartcard-echo",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "in Smartcard mode with RE set, the receiver hears every frame sent, as in half-duplex (default false)",
+        },
     ],
     construct: |props| Ok(Box::new(Usart::new(props)?)),
 };
@@ -1879,6 +1933,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "f7", "u5"]))
         .prop(PropSchema::new("lpuart", ValueKind::Bool))
         .prop(PropSchema::new("timing", ValueKind::Str).values(&["tick", "brr"]))
+        .prop(PropSchema::new("smartcard-echo", ValueKind::Bool))
         .region("")
         .region("regs")
         // An M-profile board wires this straight to the core: `wire
@@ -2332,6 +2387,30 @@ mod tests {
             tick(&usart);
         }
         assert_eq!(peek_debug(&usart, map.sr) & (SR_IDLE | SR_RXNE), 0);
+    }
+
+    #[test]
+    fn smartcard_echo_hears_its_own_frames_only_when_the_board_says_so() {
+        // `smartcard-echo`: Smartcard mode is the one I/O line, so the
+        // receiver hears what the transmitter sends.
+        let (usart, port, map) = wired(Variant::U5);
+        let usart = usart.with_smartcard_echo();
+        enable(&usart, map);
+        poke(&usart, map.cr3, CR3_SCEN);
+        for byte in b"ok" {
+            poke(&usart, map.tdr, u32::from(*byte));
+            tick(&usart);
+            assert_eq!(peek(&usart, map.rdr) & 0xff, u32::from(*byte), "the echo");
+        }
+        assert_eq!(port.drain(), b"ok", "and it still went out");
+
+        // Without it, Smartcard mode alone hears nothing of its own.
+        let (usart, _port, map) = wired(Variant::U5);
+        enable(&usart, map);
+        poke(&usart, map.cr3, CR3_SCEN);
+        poke(&usart, map.tdr, u32::from(b'z'));
+        tick(&usart);
+        assert_eq!(peek_debug(&usart, map.sr) & SR_RXNE, 0);
     }
 
     #[test]
