@@ -418,11 +418,17 @@ impl<'a> Exec<'a> {
         self.push8((pc >> 8) as u8);
         let pending = self.pending();
         self.push8(pc as u8);
+        // The `exc` channel counts what was serviced, decided here: the bit
+        // the second sample picked, or — when a push onto `IE` withdrew it —
+        // the `$0000` dispatch, as `cancelled`, which is still a dispatch the
+        // guest took and one a test like `ie_push` makes on purpose.
         let target = if pending == 0 {
+            self.lines.count_dispatch(Lines::EXC_CANCELLED);
             0x0000
         } else {
             let bit = pending.trailing_zeros() as u8;
             self.lines.clear_request(bit);
+            self.lines.count_dispatch(u32::from(bit));
             VECTORS[bit as usize]
         };
         self.state.regs.pc = target;

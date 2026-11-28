@@ -710,6 +710,86 @@ fn a_push_that_leaves_nothing_enabled_dispatches_to_zero() {
     assert_eq!(cpu.regs().pc, 0x0000);
 }
 
+/// The `exc` trace channel counts each dispatch once under its Pan Docs
+/// source, a dispatch a push onto `IE` cancelled as `cancelled`, and an `RST`
+/// — an instruction — not at all. A reset does not clear the counts.
+#[test]
+fn every_dispatch_is_counted_once_by_source_for_the_exc_channel() {
+    let _exc = crate::core::trace::counting_exceptions();
+    let ram = Arc::new(RamStore::new(0x1_0000));
+    let space = Arc::new(AddressSpace::new("cpu", 16));
+    space
+        .topology()
+        .map(Region::ram("ram", Arc::clone(&ram)), 0)
+        .expect("maps");
+    let cpu = Arc::new(Sm83::new(Config::default()));
+    cpu.attach_space(Arc::clone(&space));
+    Device::reset(cpu.as_ref(), ResetKind::Cold);
+    space
+        .topology()
+        .map(
+            Device::region(cpu.as_ref(), super::IE_REGION).expect("IE"),
+            super::IE_ADDRESS,
+        )
+        .expect("maps");
+    ram.write_u8(0x0100, 0xff).expect("in range"); // RST 38
+    let mut regs = Regs::post_boot_dmg();
+    regs.sp = 0xc010;
+    cpu.set_regs(regs);
+    step(&cpu);
+    assert_eq!(cpu.regs().pc, 0x0038, "the RST ran");
+
+    for (bit, n) in [
+        (interrupt::VBLANK, 2),
+        (interrupt::STAT, 1),
+        (interrupt::TIMER, 1),
+        (interrupt::SERIAL, 1),
+        (interrupt::JOYPAD, 1),
+    ] {
+        for _ in 0..n {
+            cpu.set_regs(regs);
+            cpu.set_ime(true);
+            cpu.set_interrupt_enable(0x1f);
+            cpu.request_interrupt(bit);
+            step(&cpu);
+            assert_eq!(cpu.regs().pc, super::exec::VECTORS[usize::from(bit)]);
+        }
+    }
+    Device::reset(cpu.as_ref(), ResetKind::Warm);
+
+    // `PC` high byte $00 lands on `$FFFF`, disabling everything.
+    regs.pc = 0x0020;
+    regs.sp = 0x0000;
+    cpu.set_regs(regs);
+    cpu.set_ime(true);
+    cpu.set_interrupt_enable(0x1f);
+    cpu.request_interrupt(interrupt::VBLANK);
+    step(&cpu);
+    assert_eq!(cpu.regs().pc, 0x0000);
+
+    let rows: Vec<_> = cpu
+        .exceptions()
+        .expect("an SM83 counts")
+        .into_iter()
+        .map(|r| (r.name, r.asynchronous, r.count))
+        .collect();
+    if cfg!(feature = "trace") {
+        assert_eq!(
+            rows,
+            [
+                ("vblank".into(), true, 2),
+                ("stat".into(), true, 1),
+                ("timer".into(), true, 1),
+                ("serial".into(), true, 1),
+                ("joypad".into(), true, 1),
+                ("cancelled".into(), true, 1),
+            ]
+        );
+    } else {
+        assert!(rows.is_empty(), "no counters compiled in");
+    }
+}
+
 #[test]
 fn halt_stops_the_core_but_not_its_clock() {
     let (cpu, _ram) = cpu_with(&[0x76, 0x00]);

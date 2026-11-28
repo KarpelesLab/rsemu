@@ -461,7 +461,7 @@ impl Default for Config {
 /// panic under `single`. The re-entrancy contract says mutate your own state in
 /// a short critical section and act outward afterwards; a request that is one
 /// atomic OR needs no critical section at all (`ROADMAP.md` §4.7).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Lines {
     /// `IF` (`$FF0F`): which interrupts are requested. Only the low five bits
     /// have storage.
@@ -480,9 +480,55 @@ pub(crate) struct Lines {
     /// not a device: a snapshot has to carry it, or the level re-announced
     /// after a load reads as an edge that never happened.
     levels: AtomicU8,
+    /// Interrupts dispatched, for the `exc` trace channel
+    /// ([`Lines::count_dispatch`]).
+    ///
+    /// Here rather than in the execution state because these lines are the
+    /// one piece of wiring every `Exec` already borrows, so counting threads
+    /// nothing new through the hot path. Unlike `levels` it is not
+    /// architectural: no snapshot carries it, it is not in the state hash,
+    /// and it survives a reset.
+    exceptions: crate::core::trace::Exceptions,
+}
+
+impl Default for Lines {
+    fn default() -> Lines {
+        Lines {
+            request: AtomicU8::new(0),
+            enable: AtomicU8::new(0),
+            joypad_active: AtomicBool::new(false),
+            reset_req: AtomicBool::new(false),
+            levels: AtomicU8::new(0),
+            exceptions: crate::core::trace::Exceptions::new(Lines::EXC_CODES),
+        }
+    }
 }
 
 impl Lines {
+    /// `exc` code for a dispatch whose second sample of `IE & IF` found
+    /// nothing, so it went to `$0000`; codes `0..5` are the interrupt bits.
+    pub(super) const EXC_CANCELLED: u32 = 5;
+    /// The width of the `exc` code space.
+    const EXC_CODES: u32 = 6;
+
+    /// A dispatch sequence loaded `PC`: `code` is the interrupt bit it
+    /// serviced, or [`Lines::EXC_CANCELLED`].
+    #[inline]
+    pub(super) fn count_dispatch(&self, code: u32) {
+        self.exceptions.count(code);
+    }
+
+    /// Every dispatch so far, by the Pan Docs name of its source.
+    fn exception_report(&self) -> Vec<crate::core::trace::ExceptionCount> {
+        self.exceptions.report(|code| {
+            let name = interrupt::PINS
+                .get(code as usize)
+                .copied()
+                .unwrap_or("cancelled");
+            (String::from(name), true)
+        })
+    }
+
     /// Which interrupts are both requested and enabled.
     fn pending(&self) -> u8 {
         self.request.load(Ordering::Acquire) & self.enable.load(Ordering::Acquire) & interrupt::MASK
@@ -1079,6 +1125,10 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
 impl Device for Sm83 {
     fn class(&self) -> &'static DeviceClass {
         &CLASS
+    }
+
+    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+        Some(self.lines.exception_report())
     }
 
     fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
