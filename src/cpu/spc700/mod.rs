@@ -70,6 +70,59 @@ use crate::core::value::Width;
 
 pub use exec::{Bus, Core, Mode};
 
+/// The software vectors an SPC700 took, for the `exc` trace channel.
+///
+/// The SPC700 has no interrupt the SNES drives (`flags::I` is a flag with
+/// nothing behind it), so everything here is synchronous: `TCALL 0`–`15`,
+/// which call through the table at `$FFC0`–`$FFDF`, and `BRK`, which calls
+/// through `TCALL 0`'s slot at `$FFDE` but pushes `PSW` and sets **B** — told
+/// apart because a `brk` row in a sound driver is a crash and a `tcall.0` row
+/// is a subroutine call (SNESdev wiki, *SPC-700 instruction set*). `PCALL`
+/// takes no vector and is not counted; nor is the reset.
+///
+/// Kept beside a [`Core`] rather than in it: the core is `Copy` architectural
+/// state that is snapshotted and replaced wholesale on reset, and this is
+/// wiring that must be neither. The owner hands it to the interpreter through
+/// [`Bus::vectored`].
+#[derive(Debug)]
+pub struct Vectors(crate::core::trace::Exceptions);
+
+impl Default for Vectors {
+    fn default() -> Vectors {
+        Vectors::new()
+    }
+}
+
+impl Vectors {
+    /// The code `BRK` counts under; `TCALL n` counts under `n`.
+    pub const BRK: u32 = 16;
+
+    /// Counters for every vector, all zero.
+    #[must_use]
+    pub fn new() -> Vectors {
+        Vectors(crate::core::trace::Exceptions::new(Vectors::BRK + 1))
+    }
+
+    /// Vector `code` was taken (see [`Bus::vectored`]).
+    #[inline]
+    pub fn count(&self, code: u32) {
+        self.0.count(code);
+    }
+
+    /// Every vector taken so far: `tcall.0`…`tcall.15`, then `brk`.
+    #[must_use]
+    pub fn report(&self) -> Vec<crate::core::trace::ExceptionCount> {
+        self.0.report(|code| {
+            let name = if code == Vectors::BRK {
+                String::from("brk")
+            } else {
+                alloc::format!("tcall.{code}")
+            };
+            (name, false)
+        })
+    }
+}
+
 /// The eight bits of `PSW`.
 pub mod flags {
     /// Negative.
@@ -262,6 +315,7 @@ struct SpaceBus<'a> {
     faults: &'a mut u64,
     cursor: Option<&'a TickCursor>,
     cycles: u64,
+    vectors: &'a Vectors,
 }
 
 impl SpaceBus<'_> {
@@ -301,6 +355,11 @@ impl Bus for SpaceBus<'_> {
     fn idle(&mut self) {
         self.tick();
     }
+
+    #[inline]
+    fn vectored(&mut self, code: u32) {
+        self.vectors.count(code);
+    }
 }
 
 #[derive(Debug)]
@@ -319,6 +378,9 @@ struct Session {
 pub struct Spc700 {
     session: sync::Mutex<Session>,
     requester: AtomicU32,
+    /// `TCALL`s and `BRK`s taken: wiring, outside the session and its
+    /// snapshot (see [`Vectors`]).
+    vectors: Vectors,
 }
 
 impl Default for Spc700 {
@@ -344,6 +406,7 @@ impl Spc700 {
                 },
             ),
             requester: AtomicU32::new(RequesterId::ANONYMOUS.0),
+            vectors: Vectors::new(),
         }
     }
 
@@ -440,6 +503,7 @@ impl Spc700 {
             faults,
             cursor: cursor.as_ref(),
             cycles: core.cycles,
+            vectors: &self.vectors,
         };
         core.step(&mut bus)
     }
@@ -535,6 +599,10 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
 impl Device for Spc700 {
     fn class(&self) -> &'static DeviceClass {
         &CLASS
+    }
+
+    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+        Some(self.vectors.report())
     }
 
     fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {

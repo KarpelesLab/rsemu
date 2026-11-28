@@ -146,3 +146,41 @@ fn the_disassembler_reads_without_side_effects() {
     let out = cpu.disassemble(0x0200, 1);
     assert_eq!(alloc::format!("{}", out[0]), "MOV $f4,#$aa");
 }
+
+/// The `exc` trace channel counts each `TCALL` under its number and a `BRK`
+/// apart from `TCALL 0`, whose vector it shares. The reset is not counted.
+#[test]
+fn every_software_vector_is_counted_once_for_the_exc_channel() {
+    let _exc = crate::core::trace::counting_exceptions();
+    // TCALL 0 to $0300, TCALL 3 to $0400, BRK to $0300, TCALL 3 again.
+    let (cpu, ram) = cpu_with(&[0x01]);
+    ram.write_u8(0x0300, 0x31).unwrap();
+    ram.write_u8(0x0400, 0x0f).unwrap();
+    for (at, to) in [(0xffde_u64, 0x0300_u16), (0xffd8, 0x0400)] {
+        ram.write_u8(at, to as u8).unwrap();
+        ram.write_u8(at + 1, (to >> 8) as u8).unwrap();
+    }
+    for _ in 0..5 {
+        cpu.step();
+    }
+    assert_eq!(cpu.regs().pc, 0x0400);
+
+    let rows: Vec<_> = cpu
+        .exceptions()
+        .expect("an SPC700 counts")
+        .into_iter()
+        .map(|r| (r.name, r.asynchronous, r.count))
+        .collect();
+    if cfg!(feature = "trace") {
+        assert_eq!(
+            rows,
+            [
+                ("tcall.0".into(), false, 1),
+                ("tcall.3".into(), false, 2),
+                ("brk".into(), false, 1),
+            ]
+        );
+    } else {
+        assert!(rows.is_empty(), "no counters compiled in");
+    }
+}

@@ -49,6 +49,20 @@ pub trait Bus {
     fn write(&mut self, addr: u16, value: u8);
     /// One internal cycle: no address the traces can see.
     fn idle(&mut self);
+
+    /// The core just loaded `PC` from a software vector — `TCALL n` (code
+    /// `n`) or `BRK` ([`Vectors::BRK`](super::Vectors::BRK)) — for the `exc`
+    /// trace channel. **Not a cycle**, and not something the guest can see.
+    ///
+    /// On the bus because the bus is the only wiring both owners hand the
+    /// interpreter: [`Core`] is plain `Copy` architectural state, which a
+    /// counter must not be (it is in no snapshot and survives a reset), so
+    /// each owner keeps a [`Vectors`](super::Vectors) beside its core and
+    /// forwards here. Defaulted to nothing, so a test bus need not care.
+    #[inline]
+    fn vectored(&mut self, code: u32) {
+        let _ = code;
+    }
 }
 
 /// What the core is doing between instructions.
@@ -738,6 +752,7 @@ impl<B: Bus + ?Sized> Exec<'_, B> {
                 let lo = self.read(v);
                 let hi = self.read(v + 1);
                 self.r.pc = u16::from_le_bytes([lo, hi]);
+                self.bus.vectored(u32::from(n));
             }
             Op::BRK => {
                 self.dummy();
@@ -747,6 +762,8 @@ impl<B: Bus + ?Sized> Exec<'_, B> {
                 let lo = self.read(0xffde);
                 let hi = self.read(0xffdf);
                 self.r.pc = u16::from_le_bytes([lo, hi]);
+                // Through TCALL 0's vector, but a BRK: counted as itself.
+                self.bus.vectored(super::Vectors::BRK);
                 self.set_flag(flags::B, true);
                 self.set_flag(flags::I, false);
             }

@@ -306,6 +306,7 @@ struct SmpBus<'a> {
     ipl: &'a [u8; 64],
     ring: &'a Mutex<VecDeque<(i16, i16)>>,
     recording: bool,
+    vectors: &'a spc700::Vectors,
 }
 
 impl SmpBus<'_> {
@@ -412,6 +413,11 @@ impl Bus for SmpBus<'_> {
     fn idle(&mut self) {
         self.clock();
     }
+
+    #[inline]
+    fn vectored(&mut self, code: u32) {
+        self.vectors.count(code);
+    }
 }
 
 /// The S-CPU's side of the ports.
@@ -478,6 +484,10 @@ pub struct SnesApu {
     recording: AtomicBool,
     cpuio: RegionRef,
     aram_region: RegionRef,
+    /// The SPC700's `TCALL`s and `BRK`s, for the `exc` trace channel. Beside
+    /// `inner` rather than in it: `inner.core` is snapshotted and replaced on
+    /// reset, and this is wiring that must be neither (`spc700::Vectors`).
+    vectors: spc700::Vectors,
 }
 
 impl fmt::Debug for SnesApu {
@@ -531,6 +541,7 @@ impl SnesApu {
             recording: AtomicBool::new(false),
             cpuio,
             aram_region,
+            vectors: spc700::Vectors::new(),
         }
     }
 
@@ -643,6 +654,7 @@ impl SnesApu {
             ipl: &self.ipl,
             ring: &self.ring,
             recording: self.recording.load(Ordering::Relaxed),
+            vectors: &self.vectors,
         };
         f(&mut bus)
     }
@@ -665,6 +677,7 @@ impl SnesApu {
             ipl: &self.ipl,
             ring: &self.ring,
             recording: self.recording.load(Ordering::Relaxed),
+            vectors: &self.vectors,
         };
         core.step(&mut bus)
     }
@@ -765,6 +778,12 @@ impl crate::machine::Instance for SnesApu {}
 impl Device for SnesApu {
     fn class(&self) -> &'static DeviceClass {
         &CLASS
+    }
+
+    /// The S-SMP's processor is the one thing here that takes vectors, and
+    /// this device is the instance path it has on a SNES.
+    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+        Some(self.vectors.report())
     }
 
     fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
@@ -1194,5 +1213,35 @@ mod tests {
         Device::reset(&apu, ResetKind::Cold);
         assert_eq!(apu.aram(0x0300), 0);
         until(&apu, "the signature again", |a| a.cpu_read(0) == 0xaa);
+    }
+
+    /// The S-SMP reports its SPC700's software vectors for the `exc` trace
+    /// channel, and a reset does not clear them.
+    #[test]
+    fn the_smp_counts_its_brks_for_the_exc_channel() {
+        let _exc = crate::core::trace::counting_exceptions();
+        // An IPL that is one BRK at $FFC0 whose vector ($FFDE, inside the
+        // IPL overlay) points straight back at it.
+        let mut ipl = [0u8; 64];
+        ipl[0] = 0x0f;
+        ipl[0x1e..0x20].copy_from_slice(&[0xc0, 0xff]);
+        ipl[0x3e..0x40].copy_from_slice(&[0xc0, 0xff]);
+        let apu = SnesApu::with_ipl(Box::new(NullDsp::default()), ipl);
+        for _ in 0..4 {
+            apu.step(); // the reset, then three BRKs
+        }
+        Device::reset(&apu, ResetKind::Warm);
+        apu.step(); // the reset again: not counted
+        let rows: Vec<_> = apu
+            .exceptions()
+            .expect("the S-SMP counts")
+            .into_iter()
+            .map(|r| (r.name, r.asynchronous, r.count))
+            .collect();
+        if cfg!(feature = "trace") {
+            assert_eq!(rows, [("brk".into(), false, 3)]);
+        } else {
+            assert!(rows.is_empty(), "no counters compiled in");
+        }
     }
 }
