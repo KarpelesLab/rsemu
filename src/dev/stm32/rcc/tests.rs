@@ -443,6 +443,25 @@ fn the_bank_pin_names_cannot_collide() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn a_crystal_the_board_does_not_fit_never_comes_ready() {
+    // `lse = 0`, `hse = 0`: nothing on the pins, so LSEON and HSEON start
+    // nothing, and the internal oscillators are unaffected.
+    let freq = Frequencies {
+        hse: 0,
+        lse: 0,
+        ..Frequencies::default()
+    };
+    let rcc = Rcc::with_config(Variant::F4, freq, DELAY);
+    rcc.set_dbp(true);
+    poke(&rcc, BDCR, 1);
+    poke(&rcc, CR, peek(&rcc, CR) | (1 << 16));
+    tick(&rcc, 100 * DELAY);
+    assert_eq!(peek(&rcc, BDCR) & 0b10, 0, "no LSERDY");
+    assert_eq!(peek(&rcc, CR) & (1 << 17), 0, "no HSERDY");
+    assert_ne!(peek(&rcc, CR) & (1 << 1), 0, "HSIRDY as ever");
+}
+
+#[test]
 fn bdcr_is_read_only_until_pwr_dbp_is_set() {
     let rcc = f4();
     rcc.set_dbp(false);

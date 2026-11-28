@@ -1865,6 +1865,19 @@ impl Registers {
         )
     }
 
+    /// Whether the board fits the crystal behind `osc`. A board declares a
+    /// crystal it does not populate with a frequency of zero (`hse = 0`,
+    /// `lse = 0`): switching its oscillator on then never brings its ready
+    /// bit, as with nothing on `OSC_IN`, and firmware that waits for it
+    /// meets its own timeout. The internal oscillators are always there.
+    fn fitted(&self, osc: Osc) -> bool {
+        match osc {
+            Osc::Hse => self.freq.hse != 0,
+            Osc::Lse => self.freq.lse != 0,
+            _ => true,
+        }
+    }
+
     /// The rate of one source, in hertz, or zero when it is not running.
     fn source_hz(&self, state: &State, osc: Osc) -> Rational {
         if !self.osc_ready(state, osc) {
@@ -2544,7 +2557,7 @@ impl Registers {
             }
             let was_on = before & (1 << bit.on) != 0;
             let is_on = after & (1 << bit.on) != 0;
-            if is_on && !was_on {
+            if is_on && !was_on && self.fitted(bit.osc) {
                 state.ready_at[i] = now.saturating_add(self.ready_delay);
             } else if !is_on && was_on {
                 // "cleared by hardware when the oscillator is switched off."
