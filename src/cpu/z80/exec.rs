@@ -633,6 +633,7 @@ impl<'a> Exec<'a> {
     /// Eleven T-states.
     fn nmi_sequence(&mut self) {
         self.enter_interrupt();
+        self.lines.count_interrupt(true, 0);
         let pc = self.state.regs.pc;
         // The acknowledge is an ordinary M1 whose opcode is thrown away, with
         // one extra T-state.
@@ -648,6 +649,10 @@ impl<'a> Exec<'a> {
     /// A maskable interrupt, in whichever mode is selected.
     fn irq_sequence(&mut self) {
         self.enter_interrupt();
+        // The `exc` channel's one count per accepted interrupt, by the mode
+        // it was accepted in — not by what the acknowledge byte turns out to
+        // be: a mode 0 interrupt is one whether the byte is an `RST` or not.
+        self.lines.count_interrupt(false, self.state.im);
         self.state.iff1 = false;
         self.state.iff2 = false;
         let vector = self.int_ack();

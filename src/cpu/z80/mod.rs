@@ -662,6 +662,15 @@ pub(crate) struct Lines {
     /// would close a cycle nothing could drop (§4.3), and the peripheral is
     /// free to take its own locks.
     acks: IntAckHandlers,
+    /// Interrupts accepted, for the `exc` trace channel
+    /// ([`Lines::count_interrupt`]).
+    ///
+    /// Here rather than in the execution state because these lines are the
+    /// one piece of wiring every `Exec` already borrows, so counting threads
+    /// nothing new through the hot path — and because it is not guest state:
+    /// [`Lines::snapshot`] and [`Lines::restore`] leave it alone, so it is in
+    /// no snapshot, not in the state hash, and survives a reset.
+    exceptions: crate::core::trace::Exceptions,
 }
 
 impl Default for Lines {
@@ -675,11 +684,53 @@ impl Default for Lines {
             vector: AtomicU8::new(0xff),
             reset: AtomicBool::new(false),
             acks: IntAckHandlers::new(),
+            exceptions: crate::core::trace::Exceptions::new(Lines::EXC_CODES),
         }
     }
 }
 
 impl Lines {
+    /// `exc` code for an accepted `NMI`.
+    pub(super) const EXC_NMI: u32 = 0;
+    /// `exc` code for an `INT` accepted in mode 0; modes 1 and 2 follow it.
+    pub(super) const EXC_INT: u32 = 1;
+    /// The width of the `exc` code space.
+    const EXC_CODES: u32 = 4;
+
+    /// An interrupt was accepted: `NMI`, or `INT` in interrupt mode `mode`.
+    ///
+    /// Split by mode because the three are different mechanisms with
+    /// different costs (UM0080, "Interrupt Response"): mode 0 executes what
+    /// the peripheral drives, mode 1 is a fixed `RST 38h`, mode 2 reads a
+    /// vector table — and which one a guest is in is the first thing worth
+    /// knowing about its interrupts.
+    ///
+    /// `RST n` is *not* counted, though mode 0 usually runs one: executed from
+    /// the instruction stream it is an ordinary one-byte call that happens to
+    /// have a fixed target, no different in kind from `CALL`, and counting it
+    /// would file every BIOS-call idiom under "exceptions".
+    #[inline]
+    pub(super) fn count_interrupt(&self, nmi: bool, mode: u8) {
+        self.exceptions.count(if nmi {
+            Lines::EXC_NMI
+        } else {
+            Lines::EXC_INT + u32::from(mode.min(2))
+        });
+    }
+
+    /// Every interrupt accepted so far: `nmi`, `int.im0`, `int.im1`,
+    /// `int.im2`, all asynchronous.
+    fn exception_report(&self) -> Vec<crate::core::trace::ExceptionCount> {
+        self.exceptions.report(|code| {
+            let name = if code == Lines::EXC_NMI {
+                String::from("nmi")
+            } else {
+                alloc::format!("int.im{}", code - Lines::EXC_INT)
+            };
+            (name, true)
+        })
+    }
+
     fn set_int(&self, asserted: bool) {
         self.int.store(asserted, Ordering::Release);
     }
@@ -1313,6 +1364,10 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
 impl Device for Z80 {
     fn class(&self) -> &'static DeviceClass {
         &CLASS
+    }
+
+    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+        Some(self.lines.exception_report())
     }
 
     fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {

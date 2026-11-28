@@ -539,6 +539,62 @@ fn mode_0_executes_the_restart_the_device_put_on_the_bus() {
     assert_eq!(m.cpu.regs().pc, 0x0008);
 }
 
+/// The `exc` trace channel counts each accepted interrupt once: `NMI` apart,
+/// `INT` by the mode it was accepted in. An `RST` executed as an instruction
+/// is not counted, and nor is the reset.
+#[test]
+fn every_accepted_interrupt_is_counted_once_by_mode_for_the_exc_channel() {
+    let _exc = crate::core::trace::counting_exceptions();
+    let m = Machine::new();
+    m.load(0x1000, &[0xff]); // RST 38: an instruction, not an interrupt
+    m.load(0x8040, &[0x00, 0x10]); // the mode 2 table entry
+    m.start(0x1000);
+    m.cpu.step();
+    assert_eq!(m.cpu.regs().pc, 0x0038);
+
+    m.cpu.pulse_nmi();
+    m.cpu.step();
+    assert_eq!(m.cpu.regs().pc, 0x0066);
+
+    m.cpu.set_reg(Reg::I, 0x80);
+    m.cpu.set_interrupt_vector(0x40);
+    m.cpu.set_int(true);
+    for (mode, to) in [(0, 0x0038), (1, 0x0038), (2, 0x1000), (2, 0x1000)] {
+        m.cpu.set_reg(Reg::Pc, 0x1000);
+        m.cpu.set_iff(true, true);
+        m.cpu.set_interrupt_mode(mode).expect("the mode exists");
+        if mode == 0 {
+            m.cpu.set_interrupt_vector(0xff); // RST 38 on the bus
+        } else {
+            m.cpu.set_interrupt_vector(0x40);
+        }
+        m.cpu.step();
+        assert_eq!(m.cpu.regs().pc, to, "mode {mode}");
+    }
+    m.cpu.set_int(false);
+
+    let rows: Vec<_> = m
+        .cpu
+        .exceptions()
+        .expect("a Z80 counts")
+        .into_iter()
+        .map(|r| (r.name, r.asynchronous, r.count))
+        .collect();
+    if cfg!(feature = "trace") {
+        assert_eq!(
+            rows,
+            [
+                ("nmi".into(), true, 1),
+                ("int.im0".into(), true, 1),
+                ("int.im1".into(), true, 1),
+                ("int.im2".into(), true, 2),
+            ]
+        );
+    } else {
+        assert!(rows.is_empty(), "no counters compiled in");
+    }
+}
+
 #[test]
 fn an_interrupt_during_ld_a_i_clears_the_parity_it_had_just_copied() {
     let m = Machine::new();
