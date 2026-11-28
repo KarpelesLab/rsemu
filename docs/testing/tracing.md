@@ -262,8 +262,27 @@ survives a reset. Counting costs one relaxed load of the channel mask per
 exception taken, plus a relaxed `fetch_add` when `exc` is on; without the
 `trace` feature `Exceptions` is zero-sized and the call is empty.
 
-The cores that count today: RISC-V (every engine: the translated ones deliver
-through the interpreter's `enter_trap`).
+Every processor core in the tree counts, each at the one place it enters a
+handler, and on every engine it has — a translated block's fault is always
+delivered through the interpreter's entry path. What each calls a vector, and
+the decisions behind the names, is documented on the core's own counter; the
+ones a reader trips over are:
+
+| Core | Code space | Worth knowing |
+| --- | --- | --- |
+| RISC-V | `mcause`, interrupts at 64 + cause | `ecall-m`, `load-page-fault`, `machine-timer` |
+| x86 | exceptions 0–255, `INT n` as `int-0xNN`, `INTR` as `intr-0xNN`, `nmi` | kept apart because a real-mode PC's timer arrives on vector 8, the double fault's. A `#PF` that escalates counts as one `double-fault`; a triple fault counts nothing |
+| AArch64 | `ESR_ELx.EC`, then `irq`/`fiq`/`serror` | no target-EL prefix while only EL0/EL1 exist |
+| A-profile AArch32 | vector offset ÷ 4 | `BKPT` is the `prefetch-abort` it takes |
+| v7-M / v8-M | exception number, external as `irq.N` | tail-chains count; an escalated fault counts only as `hardfault`; lockup counts nothing |
+| m68k | vector, plus 256 when reached by interrupt acknowledge | a traced `TRAP` is two exceptions |
+| MIPS | `Cause.ExcCode`, interrupts by line as `int.ipN` | |
+| SH-4A | `EXPEVT` ÷ 0x20, `INTEVT` in a second half | an exception with `SR.BL` set counts as the `manual-reset` it becomes |
+| 6502 | `irq`, `nmi`, `brk` | an NMI that hijacks a `BRK` counts as `nmi` |
+| 65C816 | as the 6502 plus `abort`, `cop` | emulation-mode vectors suffixed `.emulation` |
+| SPC700 | `tcall.N`, `brk` | `TCALL` loads a vector, so it counts; `PCALL` does not |
+| Z80 | `nmi`, `int.im0`/`im1`/`im2` | `RST` is a call, not an exception, and is not counted |
+| SM83 | the five interrupt sources, plus `cancelled` | the dispatch to `$0000` when the `IE` push withdraws the request |
 
 ### What was considered and left out
 
