@@ -257,15 +257,23 @@ chore: bump the fuzz corpus
   `sched`, `wire`, `device`, `props`, `state`, `sync`, `registry`), `machine`, a
   CPU (`cpu-6502`, `cpu-arm`, …), a device (`dev-ppu`, `dev-apu`, `dev-cart`),
   or `wasm`. Optional, but a changelog line without one rarely says enough.
-- **Breaking changes take `!`** — `feat(space)!: topology moves behind a guard`.
-  Pre-1.0 that is a minor bump, not a major one, which is exactly why it must be
-  marked: nothing else distinguishes it.
+- **Do not flag a breaking change yourself.** No `!` after the type or scope,
+  no `BREAKING CHANGE:` footer, no "Breaking:" line in the body, and do not
+  describe a change as breaking in a report either. Whether a release breaks
+  anyone is the release tooling's and the owner's call, not the author's: the
+  crate is 0.0.x, where every release may break and that is deliberate
+  (`release-plz.toml`). A `!` written on inference lands in the published
+  changelog as `[**breaking**]` and stays there — it happened in 0.0.16, twice.
+  Say what changed in the API as a plain fact in the body ("`take()` now
+  returns `Option<ResetKind>`") and leave the label off. This holds for agent
+  briefs too: say it in the brief, because an agent will otherwise mark one.
 - The subject is a sentence fragment in the imperative, lower case after the
   colon, no trailing period. The body explains *why*, as always.
 - `chore: release vX.Y.Z` belongs to release-plz. Don't write it by hand.
 
-The version bump follows: `feat` → minor, `fix` → patch, `!` → major (minor
-while pre-1.0). A defect fixed under a `chore:` prefix ships silently.
+The version bump is release-plz's to pick from the types: `feat` and `fix` are
+what it reads, and it is not ours to steer with a `!`. A defect fixed under a
+`chore:` prefix ships silently.
 
 ## Style
 
