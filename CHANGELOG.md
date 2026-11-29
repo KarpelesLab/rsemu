@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.14](https://github.com/KarpelesLab/rsemu/compare/v0.0.13...v0.0.14) - 2026-11-29
+
+### Added
+
+- *(core)* idle skipping across stack frames, system calls and budgets
+- *(core)* exact idle skipping — core::idle, MemOps::steady_read, ARMv7-M run_budget
+- *(dev-stm32)* st.usart smartcard-echo = true hears its own Smartcard frames
+- *(dev-stm32)* st.rcc treats a zero-hertz crystal as not fitted
+- *(dev-stm32)* st.dma prompt = true serves standing requests before a register read
+- *(dev-stm32)* st.usart timing = "brr" moves characters at their frame time
+- *(cpu-arm)* an ARMv7-M core takes the requester id its machine assigns
+- *(cpu-arm-v8m)* MPUs with up to sixteen regions
+- *(cpu-sm83)* count interrupt dispatches for the `exc` trace channel
+- *(cpu-z80)* count accepted interrupts for the `exc` trace channel
+- *(cpu-spc700)* count TCALLs and BRKs for the `exc` trace channel
+- *(cpu-65816)* count interrupt sequences for the `exc` trace channel
+- *(cpu-6502)* count interrupt sequences for the `exc` trace channel
+- *(cpu-arm)* count exceptions taken for the `exc` trace channel
+- *(cpu-arm-a64)* count exceptions taken for the `exc` trace channel
+- *(cpu-m68k)* count exceptions and interrupts for the `exc` trace channel
+- *(cpu-x86)* count exceptions and interrupts for the exc trace channel
+- *(cpu-sh4a)* count exceptions and interrupts for the `exc` trace channel
+- *(cpu-mips)* count exceptions and interrupts for the `exc` trace channel
+- *(cpu-arm-v7m)* count exceptions taken for the `exc` trace channel
+- *(cli)* refuse `--trace exc` under `--accel`, as `cpu` is refused
+- *(trace)* an `exc` channel counting exceptions per processor and vector
+- *(cpu-arm-v8m)* model a Secure-only Security Extension option
+
+### Fixed
+
+- *(core)* put the idle-skipping commits back under CI
+- *(cpu-arm-v7m)* reset the System Control Space on every reset
+
+### Other
+
+- *(trace)* every core counts exceptions; say what each calls a vector
+- *(trace)* a shared switch for tests that assert exception counts
+
 ## [0.0.13](https://github.com/KarpelesLab/rsemu/compare/v0.0.12...v0.0.13) - 2026-11-28
 
 ### Added
