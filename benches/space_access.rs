@@ -17,6 +17,10 @@
 //!   after its translation.
 //! * `cpu::arm::a64` reads through its own [`ReadCache`] (fetches and loads)
 //!   and stores through `space.write`.
+//! * The `access cache` cases are the same accesses through a master's own
+//!   [`AccessCache`], which is what a core adopts to stop paying the topology
+//!   guard on its plain memory: `cache.read(space, ..)` for
+//!   `space.read(..)` and `cache.write(space, ..)` for `space.write(..)`.
 //!
 //! # The two topologies
 //!
@@ -55,8 +59,8 @@ use std::time::Instant;
 
 use rsemu::core::BusError;
 use rsemu::core::space::{
-    AccessPurpose, AddressSpace, Mapping, MemAttrs, MemOps, MemResult, Perms, RamStore, ReadCache,
-    Region, RegionRef, RequesterId,
+    AccessCache, AccessPurpose, AddressSpace, Mapping, MemAttrs, MemOps, MemResult, Perms,
+    RamStore, ReadCache, Region, RegionRef, RequesterId,
 };
 use rsemu::core::value::Width;
 
@@ -522,6 +526,178 @@ fn cases<'a>(
             sum
         }),
     ));
+    // The page cache's worst case, which an MCU hits by construction: flash
+    // and RAM both start on a 256 KiB boundary, so a program counter in the
+    // first page of one and a stack in the first page of the other want the
+    // same direct-mapped slot.
+    let mut cache = ReadCache::new();
+    v.push((
+        "cached fetch32 + load, 1 slot",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = code + ((i * 4) & 0xfff);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(pc), Width::U32, fetch)));
+                let a = data + ((i * 8) & 0xff8);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    // Its other one, which every Thumb and A64 program hits: a literal pool
+    // is *loaded* from the page the instructions beside it are *fetched*
+    // from, and a slot remembers which of the two it was filled for.
+    let mut cache = ReadCache::new();
+    v.push((
+        "cached fetch32 + literal load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = code + ((i * 4) & 0x7fc);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(pc), Width::U32, fetch)));
+                let a = code + 0x800 + ((i * 8) & 0x7f8);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+
+    // A master's own `AccessCache` in front: no guard on plain memory.
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: fetch16",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = code + ((i * 2) & 0xffff);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), Width::U16, fetch)));
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: fetch32",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = code + ((i * 4) & 0xffff);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), Width::U32, fetch)));
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    let r = rnd.clone();
+    v.push((
+        "access cache: ram load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    let r = rnd.clone();
+    v.push((
+        "access cache: ram store",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + r[(i & 4095) as usize];
+                sum += u64::from(cache.write(space, black_box(a), wide, i, attrs).is_ok());
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    let r = rnd.clone();
+    v.push((
+        "access cache: fetch16 + load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = code + ((i * 2) & 0xffff);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(pc), Width::U16, fetch)));
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    let r = rnd.clone();
+    v.push((
+        "access cache: fetch16 + store",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = code + ((i * 2) & 0xffff);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(pc), Width::U16, fetch)));
+                let a = data + r[(i & 4095) as usize];
+                sum += u64::from(cache.write(space, black_box(a), wide, i, attrs).is_ok());
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: fetch + load, pg 0",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = code + ((i * 4) & 0xfff);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(pc), Width::U32, fetch)));
+                let a = data + ((i * 8) & 0xff8);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: fetch + literal",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = code + ((i * 4) & 0x7fc);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(pc), Width::U32, fetch)));
+                let a = code + 0x800 + ((i * 8) & 0x7f8);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    // What the cache costs an access it cannot serve: the compare and a
+    // failed lookup in front of the same `space.read`.
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: mmio load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = mmio + ((i * 4) & 0x7c);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), Width::U32, attrs)));
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: mmio store",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = mmio + ((i * 4) & 0x7c);
+                let res = cache.write(space, black_box(a), Width::U32, i, attrs);
+                sum += u64::from(res.is_ok());
+            }
+            sum
+        }),
+    ));
     v
 }
 
@@ -531,7 +707,7 @@ fn bench(title: &str, mut cases: Vec<Case<'_>>, runs: usize, iters: u64, case: O
     }
     println!("{title}");
     println!(
-        "  {:<28} {:>8} {:>8} {:>8}   ns per access, {runs} run(s) of {iters}",
+        "  {:<32} {:>8} {:>8} {:>8}   ns per access, {runs} run(s) of {iters}",
         "case", "median", "min", "max"
     );
     let mut samples: Vec<Vec<f64>> = vec![Vec::new(); cases.len()];
@@ -554,7 +730,7 @@ fn bench(title: &str, mut cases: Vec<Case<'_>>, runs: usize, iters: u64, case: O
         let s = &mut samples[k];
         s.sort_by(f64::total_cmp);
         println!(
-            "  {:<28} {:>8.2} {:>8.2} {:>8.2}   [{:016x}]",
+            "  {:<32} {:>8.2} {:>8.2} {:>8.2}   [{:016x}]",
             name,
             s[s.len() / 2],
             s[0],
