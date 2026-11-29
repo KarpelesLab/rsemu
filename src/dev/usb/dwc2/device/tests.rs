@@ -1016,52 +1016,461 @@ use super::super::{GRSTCTL, RSTCTL_TXFFLSH, RSTCTL_TXFNUM_SHIFT};
 
 #[test]
 fn a_tx_fifo_flush_in_device_mode_empties_the_in_endpoints_fifo() {
-    let g = gadget();
-    g.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
-    g.write(GNPTXFSIZ, (64 << 16) | 128);
-    g.write(DIEPTXF_BASE, (64 << 16) | 192);
-    g.push(0, &DESCRIPTOR);
-    g.push(1, &DESCRIPTOR);
-    assert_eq!(
-        g.read(diep(0) + 0x18),
-        64 - 5,
-        "eighteen bytes are five words"
-    );
-    assert_eq!(g.read(diep(1) + 0x18), 64 - 5);
-    // TXFNUM = 1: endpoint 1's FIFO and no other.
-    g.write(GRSTCTL, RSTCTL_TXFFLSH | (1 << RSTCTL_TXFNUM_SHIFT));
-    assert_eq!(g.read(GRSTCTL) & RSTCTL_TXFFLSH, 0, "self-clearing");
-    assert_eq!(g.read(diep(1) + 0x18), 64);
-    assert_eq!(g.read(diep(0) + 0x18), 64 - 5, "FIFO 0 was not named");
-    // TXFNUM = 0x10: all of them.
-    g.push(1, &DESCRIPTOR);
-    g.write(GRSTCTL, RSTCTL_TXFFLSH | (0x10 << RSTCTL_TXFNUM_SHIFT));
-    assert_eq!(g.read(diep(0) + 0x18), 64);
-    assert_eq!(g.read(diep(1) + 0x18), 64);
+    for g in [gadget(), l4()] {
+        g.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
+        g.write(GNPTXFSIZ, (64 << 16) | 128);
+        g.write(DIEPTXF_BASE, (64 << 16) | 192);
+        g.push(0, &DESCRIPTOR);
+        g.push(1, &DESCRIPTOR);
+        assert_eq!(
+            g.read(diep(0) + 0x18),
+            64 - 5,
+            "eighteen bytes are five words"
+        );
+        assert_eq!(g.read(diep(1) + 0x18), 64 - 5);
+        // TXFNUM = 1: endpoint 1's FIFO and no other.
+        g.write(GRSTCTL, RSTCTL_TXFFLSH | (1 << RSTCTL_TXFNUM_SHIFT));
+        assert_eq!(g.read(GRSTCTL) & RSTCTL_TXFFLSH, 0, "self-clearing");
+        assert_eq!(g.read(diep(1) + 0x18), 64);
+        assert_eq!(g.read(diep(0) + 0x18), 64 - 5, "FIFO 0 was not named");
+        // TXFNUM = 0x10: all of them.
+        g.push(1, &DESCRIPTOR);
+        g.write(GRSTCTL, RSTCTL_TXFFLSH | (0x10 << RSTCTL_TXFNUM_SHIFT));
+        assert_eq!(g.read(diep(0) + 0x18), 64);
+        assert_eq!(g.read(diep(1) + 0x18), 64);
+    }
 }
 
 #[test]
 fn a_packet_takes_the_padding_of_its_last_word_out_of_the_fifo_with_it() {
+    for g in [gadget(), l4()] {
+        if g.controller.core().variant() == Variant::L4 {
+            g.bring_up_l4();
+        } else {
+            g.bring_up();
+        }
+        g.plug_in();
+        let mut buf = [0u8; 64];
+
+        // Eighteen bytes are pushed as five words: twenty bytes in the FIFO.
+        g.arm_ep0_in(&DESCRIPTOR);
+        assert_eq!(g.read(diep(0) + 0x18), 64 - 5, "DTXFSTS0");
+        let got = g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf);
+        assert_eq!((got.status, got.len), (Status::Ack, 18));
+        assert_eq!(&buf[..18], &DESCRIPTOR);
+        // All five words went with the packet.
+        assert_eq!(g.read(diep(0) + 0x18), 64, "the FIFO is empty again");
+        assert_ne!(g.read(diep(0) + 0x08) & DIEPINT_TXFE, 0, "and TXFE says so");
+
+        // So the next packet starts with its own first byte.
+        let next = [9u8, 2, 32, 0, 1, 1, 0, 0xc0, 50];
+        g.arm_ep0_in(&next);
+        let got = g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf);
+        assert_eq!((got.status, got.len), (Status::Ack, 9));
+        assert_eq!(&buf[..9], &next);
+        assert_eq!(g.read(diep(0) + 0x18), 64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The STM32L47x/L48x block (`variant = "l4"`, RM0351 Rev 11 §47)
+// ---------------------------------------------------------------------------
+
+use super::super::{
+    CCFG_L4_PWRDWN, CCFG_L4_VBDEN, CID, GCCFG, GOTGCTL, OTGCTL_BSVLD, OTGCTL_BVALOEN,
+    OTGCTL_BVALOVAL, OTGCTL_CIDSTS, PCGCCTL, RSTCTL_AHBIDL, RSTCTL_CSRST, USBCFG_PHYSEL,
+    USBCFG_RESET_VALUE_L4, USBCFG_SRPCAP,
+};
+
+/// An L476's OTG_FS: 12 host channels, 6 endpoints, 1.25 KiB of FIFO RAM and
+/// a `CID` of `0x0000_2000` (RM0351 §47.2.2, Table 322, §47.2.1, §47.15.16).
+fn l4() -> Fixture {
+    let bus = Arc::new(UsbBus::new(1));
+    let controller = Dwc2Controller::with_variant(
+        Arc::clone(&bus),
+        Params {
+            channels: 12,
+            endpoints: 6,
+            fifo_words: 320,
+            phy_ticks: 1,
+            max_speed: Speed::Full,
+            cid: 0x2000,
+        },
+        ROOT_PORT,
+        Variant::L4,
+    );
+    let region = controller.region("").expect("the register block");
+    let ops = match region.kind() {
+        RegionKind::Io(ops) => Arc::clone(ops),
+        other => panic!("expected an io region, got {other:?}"),
+    };
+    Fixture {
+        controller,
+        bus,
+        ops,
+    }
+}
+
+impl Fixture {
+    /// What ST's `USB_CoreInit`, `USB_SetCurrentMode`, `USB_DevInit` and
+    /// `USB_DevConnect` write on an L4 with V<sub>BUS</sub> sensing off, in
+    /// their order (`stm32l4xx_ll_usb.c`, read for the sequence).
+    fn bring_up_l4(&self) {
+        self.write(GRSTCTL, RSTCTL_CSRST);
+        self.write(GCCFG, CCFG_L4_PWRDWN);
+        self.write(GUSBCFG, USBCFG_RESET_VALUE_L4 | USBCFG_FDMOD);
+        self.write(GOTGCTL, OTGCTL_BVALOEN | OTGCTL_BVALOVAL);
+        self.write(DCFG, DSPD_FULL_FS_PHY);
+        self.write(GRXFSIZ, 128);
+        self.write(GNPTXFSIZ, (64 << 16) | 128);
+        self.write(GAHBCFG, AHBCFG_GINTMSK);
+        self.write(DCTL, 0);
+    }
+}
+
+#[test]
+fn an_l4_comes_out_of_reset_with_rm0351s_values() {
+    let g = l4();
+    assert_eq!(
+        g.read(GUSBCFG),
+        0x0000_1440,
+        "§47.15.4: 0b0X00 0000 0000 0000 0001 0100 0100 0000"
+    );
+    assert_ne!(g.read(GUSBCFG) & USBCFG_PHYSEL, 0, "always 1, read-only");
+    assert_eq!(g.read(GRSTCTL), RSTCTL_AHBIDL, "§47.15.5: 0x8000 0000");
+    assert_eq!(g.read(GRXFSIZ), 0x0000_0200, "§47.15.12");
+    assert_eq!(g.read(GNPTXFSIZ), 0x0200_0200, "§47.15.13");
+    assert_eq!(g.read(GCCFG) & 0xffff_0000, 0, "§47.15.15: 0x0000 XXXX");
+    assert_eq!(g.read(CID), 0x0000_2000, "§47.15.16, through `cid`");
+    assert_eq!(g.read(HPTXFSIZ), 0x0200_0400, "§47.15.20");
+    for (x, want) in [
+        0x0200_0400u32,
+        0x0200_0600,
+        0x0200_0800,
+        0x0200_0a00,
+        0x0200_0c00,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            g.read(DIEPTXF_BASE + 4 * x as u64),
+            want,
+            "§47.15.21: DIEPTXF{}",
+            x + 1
+        );
+    }
+    assert_eq!(
+        g.read(DIEPTXF_BASE + 4 * 5),
+        0,
+        "six endpoints, so five of these and no sixth"
+    );
+    // And the F4 keeps what it had.
+    let f4 = gadget();
+    assert_eq!(f4.read(GUSBCFG), USBCFG_RESET_VALUE);
+    assert_eq!(f4.read(HPTXFSIZ), 0x0200_0600);
+    assert_eq!(f4.read(DIEPTXF_BASE + 4), 0x0200_0400);
+}
+
+#[test]
+fn an_l4_has_six_endpoints_and_twelve_channels() {
+    let g = l4();
+    g.write(GUSBCFG, USBCFG_RESET_VALUE_L4 | USBCFG_FDMOD);
+    // Endpoint 5 is there and endpoint 6 is not (Table 322: "Device
+    // bidirectional endpoints (including EP0): 6").
+    g.write(diep(5), 64 | EPCTL_USBAEP);
+    assert_eq!(g.read(diep(5)) & 0x7ff, 64);
+    g.write(diep(6), 64 | EPCTL_USBAEP);
+    assert_eq!(g.read(diep(6)), 0);
+    // Channel 11 is there and channel 12 is not (§47.2.2: "Up to 12 host
+    // channels").
+    g.write(GUSBCFG, USBCFG_RESET_VALUE_L4);
+    g.write(hcchar(11) + 0x0c, 0x7ff);
+    assert_eq!(g.read(hcchar(11) + 0x0c), 0x7ff);
+    g.write(hcchar(12) + 0x0c, 0x7ff);
+    assert_eq!(g.read(hcchar(12) + 0x0c), 0);
+}
+
+#[test]
+fn an_l4_keeps_only_the_gccfg_and_gotgctl_bits_rm0351_defines() {
+    let g = l4();
+    g.write(GCCFG, 0xffff_ffff);
+    assert_eq!(
+        g.read(GCCFG),
+        0x003f_0000,
+        "VBDEN, SDEN, PDEN, DCDEN, BCDEN and PWRDWN; the detection results read zero"
+    );
+    g.write(GUSBCFG, USBCFG_RESET_VALUE_L4 | USBCFG_FDMOD);
+    g.write(GOTGCTL, 0xffff_ffff);
+    assert_eq!(
+        g.read(GOTGCTL),
+        // The rw bits of §47.15.1's layout — 1, 7:2, 11:9, 12 and 20 — plus
+        // the two status bits device mode reports.
+        0x0010_1efe | OTGCTL_CIDSTS | OTGCTL_BSVLD,
+    );
+    // An F4's `GOTGCTL` has no override bits and its `GCCFG` is storage.
+    let f4 = gadget();
+    f4.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
+    f4.write(GOTGCTL, OTGCTL_BVALOEN | OTGCTL_BVALOVAL);
+    assert_eq!(f4.read(GOTGCTL) & (OTGCTL_BVALOEN | OTGCTL_BVALOVAL), 0);
+    f4.write(GCCFG, 0xffff_ffff);
+    assert_eq!(f4.read(GCCFG), 0xffff_ffff);
+}
+
+#[test]
+fn an_l4_is_off_the_bus_until_its_phy_is_powered_and_a_b_session_is_valid() {
+    let g = l4();
+    g.write(GUSBCFG, USBCFG_RESET_VALUE_L4 | USBCFG_FDMOD);
+    g.write(DCTL, 0);
+    assert!(
+        !g.bus.connected(ROOT_PORT),
+        "soft connect alone is not enough: the PHY is in power-down"
+    );
+    g.write(GCCFG, CCFG_L4_PWRDWN);
+    assert!(
+        !g.bus.connected(ROOT_PORT),
+        "nor is the PHY alone: nothing senses VBUS and nothing overrides it"
+    );
+    assert_eq!(g.read(GOTGCTL) & OTGCTL_BSVLD, 0, "BSVLD says so");
+
+    // The override, which is what ST's stack sets with VBUS sensing off.
+    g.write(GOTGCTL, OTGCTL_BVALOEN | OTGCTL_BVALOVAL);
+    assert_ne!(g.read(GOTGCTL) & OTGCTL_BSVLD, 0);
+    assert!(g.bus.connected(ROOT_PORT), "PHY on, B-session forced valid");
+    // "0: Bvalid value is '0' when BVALOEN = 1".
+    g.write(GOTGCTL, OTGCTL_BVALOEN);
+    assert!(
+        !g.bus.connected(ROOT_PORT),
+        "forced invalid is a disconnect"
+    );
+    assert_eq!(g.read(GOTGCTL) & OTGCTL_BSVLD, 0);
+
+    // The comparators instead: VBDEN, with a cable assumed.
+    g.write(GOTGCTL, 0);
+    g.write(GCCFG, CCFG_L4_PWRDWN | CCFG_L4_VBDEN);
+    assert!(g.bus.connected(ROOT_PORT), "VBDEN senses the assumed VBUS");
+    // An override that says no wins over comparators that say yes.
+    g.write(GOTGCTL, OTGCTL_BVALOEN);
+    assert!(!g.bus.connected(ROOT_PORT));
+    g.write(GOTGCTL, 0);
+    assert!(g.bus.connected(ROOT_PORT));
+
+    // "If HNP and/or SRP support is enabled, VBUS comparators are
+    // automatically enabled independently of VBDEN value."
+    g.write(GCCFG, CCFG_L4_PWRDWN);
+    assert!(!g.bus.connected(ROOT_PORT));
+    g.write(
+        GUSBCFG,
+        USBCFG_RESET_VALUE_L4 | USBCFG_FDMOD | USBCFG_SRPCAP,
+    );
+    assert!(g.bus.connected(ROOT_PORT));
+
+    // And the PHY going back into power-down takes the device off.
+    g.write(GCCFG, 0);
+    assert!(!g.bus.connected(ROOT_PORT));
+    assert!(!g.controller.core().is_attached());
+}
+
+#[test]
+fn an_f4_connects_on_soft_connect_alone_as_it_always_did() {
+    let g = gadget();
+    g.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
+    g.write(DCTL, 0);
+    assert!(g.bus.connected(ROOT_PORT));
+    assert_ne!(g.read(GOTGCTL) & OTGCTL_BSVLD, 0);
+}
+
+#[test]
+fn an_l4_core_reset_keeps_what_rm0351_says_it_keeps() {
+    let g = l4();
+    g.write(GCCFG, CCFG_L4_PWRDWN | CCFG_L4_VBDEN);
+    g.write(PCGCCTL, 0x3);
+    g.write(HCFG, 1);
+    g.write(GUSBCFG, USBCFG_RESET_VALUE_L4 | USBCFG_FDMOD);
+    g.write(DCFG, DSPD_FULL_FS_PHY | (5 << 4));
+    g.write(DCTL, 0);
+    g.write(GINTMSK, 0xffff_ffff);
+    g.write(GRXFSIZ, 64);
+    assert!(g.bus.connected(ROOT_PORT));
+
+    g.write(GRSTCTL, RSTCTL_CSRST);
+    assert_eq!(g.read(GRSTCTL), RSTCTL_AHBIDL, "CSRST self-clears");
+    assert_eq!(g.read(GCCFG), CCFG_L4_PWRDWN | CCFG_L4_VBDEN, "OTG_GCCFG");
+    assert_eq!(g.read(PCGCCTL), 0x3, "GATEHCLK and STPPCLK");
+    assert_eq!(g.read(HCFG) & 0x3, 1, "FSLSPCS");
+    // Everything else is back, the role select included.
+    assert_eq!(g.read(GUSBCFG), 0x0000_1440);
+    assert_eq!(g.read(GINTMSK), 0);
+    assert_eq!(g.read(GRXFSIZ), 0x0000_0200);
+    assert!(
+        !g.bus.connected(ROOT_PORT),
+        "FDMOD is gone, so the device half is off the bus"
+    );
+    g.write(GUSBCFG, USBCFG_RESET_VALUE_L4 | USBCFG_FDMOD);
+    assert_eq!(g.read(DCFG), DSPD_FULL_FS_PHY, "DSPD kept, DAD cleared");
+    assert_eq!(g.read(DCTL) & DCTL_SDIS, 0, "SDIS kept as it was: clear");
+    assert!(g.bus.connected(ROOT_PORT), "and so it is back on the bus");
+
+    // An F4 core reset clears all of it, as before.
+    let f4 = gadget();
+    f4.write(GCCFG, 1 << 16);
+    f4.write(GRSTCTL, RSTCTL_CSRST);
+    assert_eq!(f4.read(GCCFG), 0);
+}
+
+#[test]
+fn an_l4_answers_a_get_descriptor_after_sts_bring_up_sequence() {
+    let g = l4();
+    g.bring_up_l4();
+    g.plug_in();
+    g.arm_ep0_out();
+
+    let mut xfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    assert_eq!(
+        xfer.step(&g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    let (kind, endpoint, bytes) = g.pop().expect("the setup data");
+    assert_eq!((kind, endpoint), (PKTSTS_SETUP_DATA, 0));
+    assert_eq!(bytes, [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00]);
+    while g.pop().is_some() {}
+    g.arm_ep0_in(&DESCRIPTOR);
+    assert_eq!(
+        xfer.step(&g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    g.arm_ep0_out();
+    assert_eq!(
+        xfer.step(&g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Done
+    );
+    assert_eq!(xfer.data(), &DESCRIPTOR);
+}
+
+#[test]
+fn an_l4_snapshot_round_trips_and_comes_back_onto_the_bus() {
+    let g = l4();
+    g.bring_up_l4();
+    g.plug_in();
+    g.arm_ep0_out();
+    g.arm_ep0_in(&DESCRIPTOR);
+    let saved = snapshot(&g);
+
+    let fresh = l4();
+    restore(&fresh, &saved);
+    assert_eq!(snapshot(&fresh), saved, "the L4's state did not round trip");
+    assert_eq!(fresh.read(GCCFG), CCFG_L4_PWRDWN);
+    assert_ne!(fresh.read(GOTGCTL) & OTGCTL_BVALOEN, 0);
+    assert!(
+        fresh.bus.connected(ROOT_PORT),
+        "attachment is derived from GCCFG, GOTGCTL, GUSBCFG and DCTL, never saved"
+    );
+}
+#[test]
+fn a_variant_is_f4_unless_a_board_says_l4() {
+    assert_eq!(Variant::from_name("l4"), Some(Variant::L4));
+    assert_eq!(Variant::from_name("f4"), Some(Variant::F4));
+    assert_eq!(Variant::from_name("h7"), None);
+    assert_eq!(Variant::default(), Variant::F4);
+    assert_eq!(gadget().controller.core().variant(), Variant::F4);
+    assert_eq!(l4().controller.core().variant(), Variant::L4);
+}
+
+// ---------------------------------------------------------------------------
+// SET_ADDRESS on an L4: the address moves after the status stage
+// ---------------------------------------------------------------------------
+
+/// `SET_ADDRESS(address)`: host to device, standard, to the device, no data
+/// stage (USB 2.0 §9.4.6).
+fn set_address(address: u16) -> SetupPacket {
+    SetupPacket {
+        request_type: 0x00,
+        request: 0x05,
+        value: address,
+        index: 0,
+        length: 0,
+    }
+}
+
+#[test]
+fn an_l4_answers_at_its_old_address_until_the_status_stage_has_gone_out() {
+    let g = l4();
+    g.bring_up_l4();
+    g.plug_in();
+    let mut buf = [0u8; 64];
+
+    assert_eq!(
+        g.bus.setup(DeviceAddress::DEFAULT, 0, set_address(5)),
+        Status::Ack
+    );
+    while g.pop().is_some() {}
+    // RM0351 §47.16.5, step 1: "Program the OTG_DCFG register with the
+    // device address received in the SetAddress command".
+    g.write(DCFG, DSPD_FULL_FS_PHY | (5 << 4));
+    assert_eq!((g.read(DCFG) >> 4) & 0x7f, 5, "DAD reads back at once");
+    assert_eq!(
+        g.bus.read(DeviceAddress(5), 0, &mut buf).status,
+        Status::NoDevice,
+        "but nothing answers there yet"
+    );
+    assert_eq!(
+        g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf).status,
+        Status::Nak,
+        "the device is still at address zero, with no status packet armed"
+    );
+
+    // A snapshot between the two steps carries the difference.
+    let saved = snapshot(&g);
+    let fresh = l4();
+    restore(&fresh, &saved);
+    assert_eq!(snapshot(&fresh), saved);
+    fresh.bus.set_enabled(ROOT_PORT, true);
+    assert_eq!(
+        fresh.bus.read(DeviceAddress::DEFAULT, 0, &mut buf).status,
+        Status::Nak,
+        "restored still at zero, DAD = 5 pending"
+    );
+
+    // Step 2: "Program the core to send out a status IN packet".
+    g.arm_ep0_in(&[]);
+    let status = g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf);
+    assert_eq!((status.status, status.len), (Status::Ack, 0));
+    // USB 2.0 §9.4.6: "… until after the Status stage of this request is
+    // completed successfully."
+    assert_eq!(
+        g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf).status,
+        Status::NoDevice,
+        "address zero is vacated"
+    );
+    assert_eq!(
+        g.bus.read(DeviceAddress(5), 0, &mut buf).status,
+        Status::Nak,
+        "and the device answers at five"
+    );
+
+    // A bus reset returns it to the default address.
+    g.bus.reset_port(ROOT_PORT);
+    g.bus.set_enabled(ROOT_PORT, true);
+    assert_eq!((g.read(DCFG) >> 4) & 0x7f, 0);
+    assert_eq!(
+        g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf).status,
+        Status::Nak
+    );
+}
+
+#[test]
+fn an_f4_moves_to_a_new_address_at_the_register_write_as_before() {
     let g = gadget();
     g.bring_up();
     g.plug_in();
     let mut buf = [0u8; 64];
-
-    // Eighteen bytes are pushed as five words: twenty bytes in the FIFO.
-    g.arm_ep0_in(&DESCRIPTOR);
-    assert_eq!(g.read(diep(0) + 0x18), 64 - 5, "DTXFSTS0");
-    let got = g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf);
-    assert_eq!((got.status, got.len), (Status::Ack, 18));
-    assert_eq!(&buf[..18], &DESCRIPTOR);
-    // All five words went with the packet.
-    assert_eq!(g.read(diep(0) + 0x18), 64, "the FIFO is empty again");
-    assert_ne!(g.read(diep(0) + 0x08) & DIEPINT_TXFE, 0, "and TXFE says so");
-
-    // So the next packet starts with its own first byte.
-    let next = [9u8, 2, 32, 0, 1, 1, 0, 0xc0, 50];
-    g.arm_ep0_in(&next);
-    let got = g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf);
-    assert_eq!((got.status, got.len), (Status::Ack, 9));
-    assert_eq!(&buf[..9], &next);
-    assert_eq!(g.read(diep(0) + 0x18), 64);
+    g.write(DCFG, DSPD_FULL_FS_PHY | (5 << 4));
+    assert_eq!(
+        g.bus.read(DeviceAddress(5), 0, &mut buf).status,
+        Status::Nak
+    );
+    assert_eq!(
+        g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf).status,
+        Status::NoDevice
+    );
 }

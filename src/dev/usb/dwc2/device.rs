@@ -110,7 +110,7 @@ use alloc::sync::Weak;
 
 use super::{
     DPID_DATA0, Dwc2, PKTSTS_IN_COMPLETE, PKTSTS_IN_DATA, RXSTS_BCNT_SHIFT, RXSTS_DPID_SHIFT,
-    RXSTS_PKTSTS_SHIFT, RxPacket, State, words_of,
+    RXSTS_PKTSTS_SHIFT, RxPacket, State, Variant, words_of,
 };
 
 // ---------------------------------------------------------------------------
@@ -387,6 +387,9 @@ pub(super) struct DeviceState {
     dieptxf: [u32; MAX_ENDPOINTS],
     /// `DSTS.FNSOF`: the frame number of the last start-of-frame seen.
     fnsof: u32,
+    /// The address the device half is *answering at*, which is not always
+    /// `DCFG.DAD`: see [`DeviceState::latch_address`].
+    address: u8,
     /// Sixteen always, whatever the configured endpoint count is — the same
     /// argument the host channels make: a snapshot's shape must not depend on a
     /// construction property.
@@ -408,9 +411,26 @@ impl DeviceState {
             diepempmsk: 0,
             dieptxf: [0x0200_0400; MAX_ENDPOINTS],
             fnsof: 0,
+            address: 0,
             din: core::array::from_fn(|_| InEndpoint::default()),
             dout: core::array::from_fn(|_| OutEndpoint::default()),
         }
+    }
+
+    /// The documented reset state of `variant`'s block.
+    pub(super) fn reset_for(variant: Variant) -> DeviceState {
+        let mut dev = DeviceState::reset();
+        if variant == Variant::L4 {
+            // RM0351 §47.15.21: "Reset value: Block 1: 0x0200 0400 … Block 2:
+            // 0x0200 0600 … Block 3: 0x0200 0800 … Block 4: 0x0200 0A00 …
+            // Block 5: 0x0200 0C00" — each FIFO starts where the one before
+            // it ends. The part has five; the rest keep the F4's value and
+            // are out of reach of a six-endpoint core.
+            for (x, slot) in dev.dieptxf.iter_mut().enumerate().take(6).skip(1) {
+                *slot = 0x0200_0000 | (0x0200 * (x as u32 + 1));
+            }
+        }
+        dev
     }
 
     /// What a **bus** reset does, as opposed to a core reset (USB 2.0 §9.1.1.3).
@@ -434,12 +454,44 @@ impl DeviceState {
             ep.tsiz = 0;
         }
         self.fnsof = 0;
+        self.address = 0;
     }
 
-    /// The address the guest's firmware has told the core to answer to.
+    /// The address the core is answering at.
     fn address(&self) -> DeviceAddress {
-        DeviceAddress(((self.dcfg >> DCFG_DAD_SHIFT) & DCFG_DAD_MASK) as u8)
+        DeviceAddress(self.address)
     }
+
+    /// Start answering at `DCFG.DAD`.
+    ///
+    /// **When** this happens is the variant's. On [`Variant::F4`] it is the
+    /// `DCFG` write itself, as this model has always had it. On
+    /// [`Variant::L4`] it is the end of the next `IN` transfer on endpoint
+    /// zero, because that is the order RM0351 §47.16.5 gives firmware —
+    /// "Endpoint initialization on SetAddress command: 1. Program the
+    /// OTG_DCFG register with the device address received in the SetAddress
+    /// command 2. Program the core to send out a status IN packet" — and USB
+    /// 2.0 §9.4.6 says what the bus then requires: "The USB device does not
+    /// change its device address until after the Status stage of this request
+    /// is completed successfully." A core that moved at step 1 would leave
+    /// the host's status `IN`, still addressed to the old address, unanswered;
+    /// ST's stack (`USB_SetDevAddress` from the setup handler, then a
+    /// zero-length `IN`) depends on it not doing so.
+    ///
+    /// What silicon does with a `DAD` written when *no* status stage follows
+    /// is not in the manual; here it waits for the next endpoint-zero `IN`
+    /// like any other.
+    fn latch_address(&mut self) {
+        self.address = ((self.dcfg >> DCFG_DAD_SHIFT) & DCFG_DAD_MASK) as u8;
+    }
+}
+
+/// Carry over what an STM32L47x/L48x core soft reset leaves alone in the
+/// device block: "DSPD bit in OTG_DCFG" and "SDIS bit in OTG_DCTL" (RM0351
+/// §47.15.5).
+pub(super) fn keep_across_core_reset(fresh: &mut DeviceState, old: &DeviceState) {
+    fresh.dcfg = (fresh.dcfg & !DCFG_DSPD_MASK) | (old.dcfg & DCFG_DSPD_MASK);
+    fresh.dctl = (fresh.dctl & !DCTL_SDIS) | (old.dctl & DCTL_SDIS);
 }
 
 /// `GRSTCTL.TXFFLSH` in device mode: empty transmit FIFO `which`, or every
@@ -596,7 +648,12 @@ pub(super) fn write(core: &Dwc2, state: &mut State, offset: u64, value: u32) -> 
 
     let dev = &mut state.dev;
     match offset {
-        DCFG => dev.dcfg = value & DCFG_WRITABLE,
+        DCFG => {
+            dev.dcfg = value & DCFG_WRITABLE;
+            if core.variant() == Variant::F4 {
+                dev.latch_address();
+            }
+        }
         DCTL => {
             let was = dev.dctl;
             dev.dctl = (dev.dctl & (DCTL_GINSTS | DCTL_GONSTS)) | (value & DCTL_WRITABLE);
@@ -898,6 +955,8 @@ pub(super) fn save<S: Sink + ?Sized>(dev: &DeviceState, w: &mut S) -> Result<()>
         w.write_u32(ep.int)?;
         w.write_u32(ep.tsiz)?;
     }
+    // Version 3.
+    w.write_u32(u32::from(dev.address))?;
     Ok(())
 }
 
@@ -917,6 +976,7 @@ pub(super) fn load<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<DeviceState>
         dvbuspulse: r.read_u32()?,
         diepempmsk: r.read_u32()?,
         fnsof: r.read_u32()?,
+        address: 0,
         dieptxf: [0; MAX_ENDPOINTS],
         din: core::array::from_fn(|_| InEndpoint::default()),
         dout: core::array::from_fn(|_| OutEndpoint::default()),
@@ -956,6 +1016,9 @@ pub(super) fn load<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<DeviceState>
         ep.int = r.read_u32()?;
         ep.tsiz = r.read_u32()?;
     }
+    // Seven bits on the wire (USB 2.0 §8.3.2.1), so seven here whatever the
+    // chunk says.
+    dev.address = (r.read_u32()? & DCFG_DAD_MASK) as u8;
     Ok(dev)
 }
 
@@ -1092,9 +1155,13 @@ impl UsbDevice for Dwc2Gadget {
 }
 
 /// Whether the device half is on the bus at all: device mode selected, and soft
-/// connect asserted.
-pub(super) fn soft_connected(state: &State) -> bool {
-    !Dwc2::host_mode(state) && state.dev.dctl & DCTL_SDIS == 0
+/// connect asserted — and, on a part that has them, the transceiver powered
+/// and a B-session valid ([`Variant::L4`]).
+pub(super) fn soft_connected(core: &Dwc2, state: &State) -> bool {
+    !Dwc2::host_mode(state)
+        && state.dev.dctl & DCTL_SDIS == 0
+        && core.phy_powered(state)
+        && core.b_session_valid(state)
 }
 
 /// A `SETUP` transaction arrived.
@@ -1104,7 +1171,7 @@ pub(super) fn soft_connected(state: &State) -> bool {
 /// packet the core simply cannot take, and is reported the only way this fabric
 /// can report it.
 fn accept_setup(core: &Dwc2, state: &mut State, endpoint: u8, packet: SetupPacket) -> Status {
-    if !soft_connected(state) {
+    if !soft_connected(core, state) {
         return Status::NoDevice;
     }
     let index = usize::from(endpoint & 0x0f);
@@ -1164,7 +1231,7 @@ fn answer_in(
     dst: &mut [u8],
     commit: bool,
 ) -> Completion {
-    if !soft_connected(state) {
+    if !soft_connected(core, state) {
         return Completion::absent();
     }
     let index = usize::from(endpoint & 0x0f);
@@ -1232,13 +1299,19 @@ fn answer_in(
     if packets == 0 {
         ep.ctl &= !EPCTL_EPENA;
         ep.int |= DIEPINT_XFRC;
+        if index == 0 {
+            // The status stage of a `SET_ADDRESS`, if that is what this was;
+            // for any other transfer `DAD` has not moved and neither does
+            // the address.
+            state.dev.latch_address();
+        }
     }
     Completion::ack(want as u64)
 }
 
 /// An `OUT` transaction arrived: the host is handing over bytes.
 fn accept_out(core: &Dwc2, state: &mut State, endpoint: u8, src: &[u8]) -> Completion {
-    if !soft_connected(state) {
+    if !soft_connected(core, state) {
         return Completion::absent();
     }
     let index = usize::from(endpoint & 0x0f);

@@ -172,6 +172,16 @@
 //! * The device half has its own list, in [`device`]: back-to-back setup
 //!   packets, suspend and remote wakeup, and the frame-parity selectors.
 //!
+//! # Variants
+//!
+//! The register map above is the STM32F4's. ST's later parts instantiate a
+//! newer revision of the same core and move the vendor's own bits, so
+//! `variant = "l4"` selects the **STM32L47x/L48x** block as RM0351 Rev 11 §47
+//! describes it. What that changes, each with the line it rests on, is in
+//! [`Variant::L4`]; the register-by-register comparison is the table in
+//! `docs/platforms/stm32l4.md`. Everything not listed there is the F4 model
+//! unchanged, and `variant = "f4"` — the default — is this file as it was.
+//!
 //! # Sources
 //!
 //! ST's **RM0090** (STM32F405/415/407/417/427/437/429/439 reference manual),
@@ -186,6 +196,16 @@
 //! framework. No emulator source was consulted, and no driver: the Linux dwc2
 //! driver is GPLv2 and ST's HAL is vendor-licensed, and neither was opened
 //! (`ROADMAP.md` §1).
+//!
+//! [`Variant::L4`] is from ST's **RM0351** Rev 11 (the
+//! STM32L47x/L48x/L49x/L4Ax reference manual), §47 *USB on-the-go full-speed
+//! (OTG_FS)*, each difference quoted where it is implemented, with bit
+//! positions from ST's CMSIS header `stm32l476xx.h` (cmsis-device-l4 v1.7.5,
+//! Apache-2.0). For that variant ST's L4 low-level USB driver —
+//! `stm32l4xx_ll_usb.c` and `stm32l4xx_hal_pcd.c`, stm32l4xx-hal-driver
+//! v1.13.6, BSD-3-Clause — *was* read, to learn the order firmware writes the
+//! registers in and which flags it polls; none of its code is here. The
+//! Linux driver still was not opened, and no emulator's.
 
 pub mod device;
 
@@ -221,8 +241,10 @@ const CLASS_NAME: &str = "usb.dwc2";
 /// The snapshot chunk version. Bump with the encoding, never on its own.
 ///
 /// Version 2 appended the device-mode register file: `DCFG`, `DCTL`, the two
-/// endpoint arrays and their transmit staging.
-pub const STATE_VERSION: u32 = 2;
+/// endpoint arrays and their transmit staging. Version 3 appended the address
+/// the device half is answering at, which on [`Variant::L4`] trails
+/// `DCFG.DAD` until a `SET_ADDRESS`'s status stage has gone out.
+pub const STATE_VERSION: u32 = 3;
 
 pub use device::{Dwc2Gadget, MAX_ENDPOINTS};
 
@@ -348,6 +370,18 @@ const OTGCTL_ASVLD: u32 = 1 << 18;
 const OTGCTL_BSVLD: u32 = 1 << 19;
 /// The bits software may set: the session and HNP requests and their enables.
 const OTGCTL_WRITABLE: u32 = (1 << 1) | (1 << 9) | (1 << 10) | (1 << 11);
+/// `BVALOEN`, [`Variant::L4`]: "B-peripheral session valid override enable"
+/// (RM0351 §47.15.1, bit 6; `USB_OTG_GOTGCTL_BVALOEN_Pos` in ST's
+/// `stm32l476xx.h`).
+const OTGCTL_BVALOEN: u32 = 1 << 6;
+/// `BVALOVAL`, [`Variant::L4`]: the value `BVALOEN` overrides Bvalid with
+/// (RM0351 §47.15.1, bit 7).
+const OTGCTL_BVALOVAL: u32 = 1 << 7;
+/// What software may set on [`Variant::L4`]: the F4's four, the six
+/// session-valid override bits at 7:2 (`VBVALOEN`, `VBVALOVAL`, `AVALOEN`,
+/// `AVALOVAL`, `BVALOEN`, `BVALOVAL`), `EHEN` at 12 and `OTGVER` at 20 —
+/// every bit RM0351 §47.15.1's layout marks `rw`.
+const OTGCTL_WRITABLE_L4: u32 = OTGCTL_WRITABLE | (0x3f << 2) | (1 << 12) | (1 << 20);
 
 // -- GAHBCFG ----------------------------------------------------------------
 
@@ -377,6 +411,25 @@ const USBCFG_WRITABLE: u32 = 0x7
 /// `GUSBCFG` out of reset: the turnaround-time default, with the FS PHY
 /// selected.
 const USBCFG_RESET_VALUE: u32 = 0x0000_0a00 | USBCFG_PHYSEL;
+/// `GUSBCFG` out of reset on [`Variant::L4`]: RM0351 §47.15.4, "Reset value:
+/// 0b0X00 0000 0000 0000 0001 0100 0100 0000" — `TRDT` is 5 rather than 2.
+const USBCFG_RESET_VALUE_L4: u32 = 0x0000_1400 | USBCFG_PHYSEL;
+/// `SRPCAP`, bit 8.
+const USBCFG_SRPCAP: u32 = 1 << 8;
+/// `HNPCAP`, bit 9.
+const USBCFG_HNPCAP: u32 = 1 << 9;
+
+// -- GCCFG, as the STM32L47x/L48x lay it out (RM0351 §47.15.15) ---------------
+
+/// `PWRDWN`, bit 16: "0 = USB FS PHY disabled, 1 = USB FS PHY enabled".
+const CCFG_L4_PWRDWN: u32 = 1 << 16;
+/// `VBDEN`, bit 21: "USB VBUS detection enable".
+const CCFG_L4_VBDEN: u32 = 1 << 21;
+/// What software may set there: `PWRDWN`, the four battery-charging-detector
+/// mode bits (`BCDEN`, `DCDEN`, `PDEN`, `SDEN`) and `VBDEN`, bits 21:16. The
+/// four detection *results* at 3:0 are read-only and read zero — there is no
+/// charger on a modelled bus.
+const CCFG_L4_WRITABLE: u32 = 0x3f << 16;
 
 // -- GRSTCTL ----------------------------------------------------------------
 
@@ -644,6 +697,86 @@ impl Params {
     }
 }
 
+/// Which part's instance of the core this is.
+///
+/// Not a field of [`Params`]: those are the numbers a core is *synthesised*
+/// with, and this is which revision of the register map the vendor wrapped
+/// round it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Variant {
+    /// The STM32F4's OTG_FS, from RM0090 §34 — the block this file was
+    /// written from, and the default.
+    #[default]
+    F4,
+    /// The STM32L47x/L48x's OTG_FS, from **RM0351 Rev 11 §47**. It differs
+    /// from [`Variant::F4`] in exactly these ways:
+    ///
+    /// * **`GCCFG` is laid out differently and `PWRDWN` is acted on.**
+    ///   §47.15.15: "Bit 16 PWRDWN: Power down control of FS PHY. Used to
+    ///   activate the FS PHY in transmission/reception. When reset, the PHY is
+    ///   kept in power-down … 0 = USB FS PHY disabled, 1 = USB FS PHY
+    ///   enabled". Bits 21:16 store (`VBDEN`, `SDEN`, `PDEN`, `DCDEN`,
+    ///   `BCDEN`, `PWRDWN`); the detection results at 3:0 read zero. With
+    ///   `PWRDWN` clear the device half is not on the bus whatever
+    ///   `DCTL.SDIS` says.
+    /// * **There is no `NOVBUSSENS`; a B-session is sensed or overridden.**
+    ///   §47.4.4: "As a peripheral, it enables the DP pull-up resistor to
+    ///   signal full-speed peripheral connections as soon as VBUS is sensed
+    ///   to be at a valid level (B-session valid)". §47.15.1: "Bit 6 BVALOEN
+    ///   … 1: Internally Bvalid received from the PHY is overridden with
+    ///   BVALOVAL bit value". §47.15.15: "Bit 21 VBDEN … Enables VBUS sensing
+    ///   comparators to detect VBUS valid levels on the VBUS PAD … If HNP
+    ///   and/or SRP support is enabled, VBUS comparators are automatically
+    ///   enabled independently of VBDEN value". So the device half connects
+    ///   only when `BVALOEN` is set with `BVALOVAL`, or — with no override —
+    ///   when the comparators are on (`VBDEN`, `SRPCAP` or `HNPCAP`).
+    ///   **A cable with V<sub>BUS</sub> on it is assumed**: this fabric has
+    ///   no V<sub>BUS</sub> wire, so comparators that are enabled always see
+    ///   a valid level. That comparators which are *disabled* report no
+    ///   session is this model's reading of "0 = VBUS detection disabled",
+    ///   not a sentence of the manual's. `GOTGCTL.BSVLD` reads the result.
+    /// * **`GOTGCTL`'s override bits store and read back**: every bit
+    ///   §47.15.1's layout marks `rw`. Only the B-session pair is acted on.
+    /// * **`GUSBCFG` resets to `0x0000_1440`** (§47.15.4: "Reset value:
+    ///   0b0X00 0000 0000 0000 0001 0100 0100 0000"), not `0x0000_0a40`.
+    /// * **`HPTXFSIZ` resets to `0x0200_0400`** (§47.15.20) and **`DIEPTXFx`
+    ///   to `0x0200_0400`, `0x0200_0600`, `0x0200_0800`, `0x0200_0A00`,
+    ///   `0x0200_0C00`** for *x* = 1 to 5 (§47.15.21, "Reset value: Block 1"
+    ///   to "Block 5").
+    /// * **A core soft reset keeps what §47.15.5 says it keeps**: "Clears the
+    ///   interrupts and all the CSR register bits except for the following
+    ///   bits: GATEHCLK bit in OTG_PCGCCTL, STPPCLK bit in OTG_PCGCCTL,
+    ///   FSLSPCS bits in OTG_HCFG, DSPD bit in OTG_DCFG, SDIS bit in OTG_DCTL,
+    ///   OTG_GCCFG register, OTG_GPWRDN register, OTG_GADPCTL register". (The
+    ///   last two are not modelled.)
+    /// * **A new `DCFG.DAD` is answered at only once the status stage has
+    ///   gone out.** §47.16.5 has firmware "1. Program the OTG_DCFG register
+    ///   with the device address received in the SetAddress command 2.
+    ///   Program the core to send out a status IN packet", in that order, and
+    ///   USB 2.0 §9.4.6 has the device keep its old address "until after the
+    ///   Status stage of this request is completed successfully". So the
+    ///   address moves when the next `IN` transfer on endpoint zero
+    ///   completes, not at the register write — the F4 model's behaviour,
+    ///   under which ST's own sequence leaves the status `IN` unanswered.
+    ///
+    /// The part's *counts* are properties, not this: an L476's OTG_FS has 12
+    /// host channels, 6 endpoints and 1.25 KiB of FIFO RAM (§47.2.2, Table
+    /// 322, §47.2.1), and `CID` resets to `0x0000_2000` (§47.15.16).
+    L4,
+}
+
+impl Variant {
+    /// The variant a machine description names, or `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Variant> {
+        match name {
+            "f4" => Some(Variant::F4),
+            "l4" => Some(Variant::L4),
+            _ => None,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -884,6 +1017,18 @@ struct State {
 }
 
 impl State {
+    /// The documented reset state of `variant`'s block.
+    fn reset_for(params: Params, variant: Variant) -> State {
+        let mut state = State::reset(params);
+        if variant == Variant::L4 {
+            state.gusbcfg = USBCFG_RESET_VALUE_L4;
+            // RM0351 §47.15.20: "Reset value: 0x0200 0400".
+            state.hptxfsiz = 0x0200_0400;
+        }
+        state.dev = device::DeviceState::reset_for(variant);
+        state
+    }
+
     fn reset(params: Params) -> State {
         State {
             ticks: 0,
@@ -1038,6 +1183,8 @@ impl Job {
 pub struct Dwc2 {
     bus: Arc<UsbBus>,
     params: Params,
+    /// Which part's register map this is. Construction-time, never state.
+    variant: Variant,
     state: Mutex<State>,
     /// Domain ticks simulated, published for the scheduler's lock-free
     /// question. Mirrors `State::ticks`.
@@ -1083,11 +1230,23 @@ impl Dwc2 {
     /// rather than handing out an `Arc` afterwards.
     #[must_use]
     pub fn new(bus: Arc<UsbBus>, params: Params, gadget_port: u8) -> Arc<Dwc2> {
+        Dwc2::with_variant(bus, params, gadget_port, Variant::default())
+    }
+
+    /// The same, as `variant`'s instance of the core.
+    #[must_use]
+    pub fn with_variant(
+        bus: Arc<UsbBus>,
+        params: Params,
+        gadget_port: u8,
+        variant: Variant,
+    ) -> Arc<Dwc2> {
         let params = params.clamped();
         Arc::new_cyclic(|me| Dwc2 {
             bus,
             params,
-            state: Mutex::with_rank(HCD_RANK, State::reset(params)),
+            variant,
+            state: Mutex::with_rank(HCD_RANK, State::reset_for(params, variant)),
             ticks: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             irq: Mutex::with_rank(LockRank::WIRE, None),
@@ -1125,7 +1284,7 @@ impl Dwc2 {
     pub fn settle_gadget(&self) {
         let want = {
             let state = self.state.lock();
-            device::soft_connected(&state)
+            device::soft_connected(self, &state)
         };
         if want {
             if self
@@ -1154,6 +1313,45 @@ impl Dwc2 {
     #[must_use]
     pub fn params(&self) -> Params {
         self.params
+    }
+
+    /// Which part's register map this is.
+    #[must_use]
+    pub fn variant(&self) -> Variant {
+        self.variant
+    }
+
+    /// Whether the transceiver is switched on.
+    ///
+    /// Always, on [`Variant::F4`], where `GCCFG` is storage. On
+    /// [`Variant::L4`] it is `GCCFG.PWRDWN`: "When reset, the PHY is kept in
+    /// power-down" (RM0351 §47.15.15).
+    fn phy_powered(&self, state: &State) -> bool {
+        match self.variant {
+            Variant::F4 => true,
+            Variant::L4 => state.gccfg & CCFG_L4_PWRDWN != 0,
+        }
+    }
+
+    /// Whether the core sees a valid B-session, which is what lets the device
+    /// half pull D+ up (RM0351 §47.4.4).
+    ///
+    /// Always, on [`Variant::F4`]: that model has no V<sub>BUS</sub> and never
+    /// had. On [`Variant::L4`] it is the override when `BVALOEN` is set, and
+    /// otherwise whether the comparators are enabled at all — see the variant
+    /// for the quotations and for what is assumed about the cable.
+    fn b_session_valid(&self, state: &State) -> bool {
+        match self.variant {
+            Variant::F4 => true,
+            Variant::L4 => {
+                if state.gotgctl & OTGCTL_BVALOEN != 0 {
+                    state.gotgctl & OTGCTL_BVALOVAL != 0
+                } else {
+                    state.gccfg & CCFG_L4_VBDEN != 0
+                        || state.gusbcfg & (USBCFG_SRPCAP | USBCFG_HNPCAP) != 0
+                }
+            }
+        }
     }
 
     /// The bus it drives.
@@ -1869,11 +2067,14 @@ impl Dwc2 {
 
         match offset {
             GOTGCTL => {
-                let mut value = state.gotgctl & OTGCTL_WRITABLE;
+                let mut value = state.gotgctl & self.otgctl_writable();
                 if Dwc2::host_mode(&state) {
                     value |= OTGCTL_SRQSCS | OTGCTL_ASVLD;
                 } else {
-                    value |= OTGCTL_CIDSTS | OTGCTL_BSVLD;
+                    value |= OTGCTL_CIDSTS;
+                    if self.b_session_valid(&state) {
+                        value |= OTGCTL_BSVLD;
+                    }
                 }
                 value
             }
@@ -2034,7 +2235,12 @@ impl Dwc2 {
         }
 
         match offset {
-            GOTGCTL => state.gotgctl = value & OTGCTL_WRITABLE,
+            GOTGCTL => {
+                state.gotgctl = value & self.otgctl_writable();
+                // On an L4 the B-session override decides whether the device
+                // half is on the bus.
+                after = self.after_session_write();
+            }
             GOTGINT => state.gotgint &= !value,
             GAHBCFG => state.gahbcfg = value & AHBCFG_WRITABLE,
             GUSBCFG => {
@@ -2043,6 +2249,9 @@ impl Dwc2 {
                 if Dwc2::host_mode(&state) != was_host {
                     state.gintsts |= GINT_CIDSCHG;
                     after = After::Port;
+                } else {
+                    // `SRPCAP`/`HNPCAP` switch an L4's comparators on.
+                    after = self.after_session_write();
                 }
             }
             GRSTCTL => {
@@ -2089,7 +2298,15 @@ impl Dwc2 {
             GINTMSK => state.gintmsk = value,
             GRXFSIZ => state.grxfsiz = value & FIFO_DEPTH_MASK,
             GNPTXFSIZ => state.gnptxfsiz = value,
-            GCCFG => state.gccfg = value,
+            GCCFG => match self.variant {
+                Variant::F4 => state.gccfg = value,
+                Variant::L4 => {
+                    state.gccfg = value & CCFG_L4_WRITABLE;
+                    // `PWRDWN` and `VBDEN` both decide whether the device half
+                    // is on the bus.
+                    after = self.after_session_write();
+                }
+            },
             CID => state.cid = value,
             HPTXFSIZ => state.hptxfsiz = value,
             HCFG => state.hcfg = value & HCFG_FSLSPCS_MASK,
@@ -2126,6 +2343,25 @@ impl Dwc2 {
         after
     }
 
+    /// `GOTGCTL`'s writable bits on this variant.
+    fn otgctl_writable(&self) -> u32 {
+        match self.variant {
+            Variant::F4 => OTGCTL_WRITABLE,
+            Variant::L4 => OTGCTL_WRITABLE_L4,
+        }
+    }
+
+    /// What a write to a register that feeds [`Dwc2::b_session_valid`] or
+    /// [`Dwc2::phy_powered`] asks for: on an L4, a second look at whether the
+    /// device half belongs on the bus. Nothing on an F4, where neither is a
+    /// condition.
+    fn after_session_write(&self) -> After {
+        match self.variant {
+            Variant::F4 => After::Nothing,
+            Variant::L4 => After::Gadget,
+        }
+    }
+
     /// Do what a register write asked for, with no register lock held.
     pub fn act(&self, after: After) {
         match after {
@@ -2153,14 +2389,25 @@ impl Dwc2 {
     /// core reset resets the core; the same reading settled the equivalent
     /// question for [`crate::dev::usb::chipidea`], and here it costs nothing
     /// because a dwc2 with no `FDMOD` is a host anyway.
+    ///
+    /// On [`Variant::L4`] a handful of bits survive, because RM0351 §47.15.5
+    /// lists them — see the variant.
     fn core_reset(&self) {
         {
             let mut state = self.state.lock();
             let ticks = state.ticks;
-            *state = State {
+            let mut fresh = State {
                 ticks,
-                ..State::reset(self.params)
+                ..State::reset_for(self.params, self.variant)
             };
+            if self.variant == Variant::L4 {
+                fresh.gccfg = state.gccfg;
+                // `STPPCLK` and `GATEHCLK`.
+                fresh.pcgcctl = state.pcgcctl & 0x3;
+                fresh.hcfg = state.hcfg & HCFG_FSLSPCS_MASK;
+                device::keep_across_core_reset(&mut fresh.dev, &state.dev);
+            }
+            *state = fresh;
             self.publish(&state);
         }
         self.bus.set_enabled(ROOT_PORT, false);
@@ -2186,7 +2433,7 @@ impl Dwc2 {
             let ticks = state.ticks;
             *state = State {
                 ticks,
-                ..State::reset(self.params)
+                ..State::reset_for(self.params, self.variant)
             };
             self.publish(&state);
         }
@@ -2377,6 +2624,8 @@ impl Dwc2Controller {
     ///   behind a high-speed PHY.
     /// * `cid` — what the vendor's user-ID register reads. Defaults to zero,
     ///   because the value belongs to the part rather than to the core.
+    /// * `variant` — whose instance of the core: `"f4"` (default) or `"l4"`.
+    ///   See [`Variant`].
     ///
     /// # Errors
     ///
@@ -2393,7 +2642,18 @@ impl Dwc2Controller {
         let phyclock = r.or_range("phyclock", 1u64, 1..=u64::from(u32::MAX))?;
         let speed = r.or_str("speed", "full")?.to_string();
         let cid = r.or_range("cid", 0u64, 0..=u64::from(u32::MAX))?;
+        let variant = r.or_str("variant", "f4")?.to_string();
         r.finish()?;
+
+        let Some(variant) = Variant::from_name(&variant) else {
+            return Err(Error::Config {
+                at: String::from(CLASS_NAME),
+                message: alloc::format!(
+                    "`variant` is whose instance of the core this is, so it is `f4` or `l4`, \
+                     not `{variant}`"
+                ),
+            });
+        };
 
         let max_speed = match speed.as_str() {
             "full" => Speed::Full,
@@ -2413,7 +2673,7 @@ impl Dwc2Controller {
         // a hub this tree does not model. A board that wires this core as a
         // *device* asks for a port past that, and the bus grows to hold it.
         let bus = buses::attach(props, &bus_name, (port as u8).saturating_add(1))?;
-        Ok(Dwc2Controller::with_bus_at(
+        Ok(Dwc2Controller::with_variant(
             bus,
             Params {
                 channels: channels as u8,
@@ -2424,6 +2684,7 @@ impl Dwc2Controller {
                 cid: cid as u32,
             },
             port as u8,
+            variant,
         ))
     }
 
@@ -2437,7 +2698,18 @@ impl Dwc2Controller {
     /// The same, with the device half on a named port.
     #[must_use]
     pub fn with_bus_at(bus: Arc<UsbBus>, params: Params, gadget_port: u8) -> Dwc2Controller {
-        let core = Dwc2::new(bus, params, gadget_port);
+        Dwc2Controller::with_variant(bus, params, gadget_port, Variant::default())
+    }
+
+    /// The same, as `variant`'s instance of the core.
+    #[must_use]
+    pub fn with_variant(
+        bus: Arc<UsbBus>,
+        params: Params,
+        gadget_port: u8,
+        variant: Variant,
+    ) -> Dwc2Controller {
+        let core = Dwc2::with_variant(bus, params, gadget_port, variant);
         let port = Arc::new(Dwc2Port {
             core: Arc::clone(&core),
         });
@@ -2676,6 +2948,12 @@ static DWC2_PROPERTIES: &[PropertySpec] = &[
         required: false,
         summary: "what the vendor's user-ID register reads (default 0)",
     },
+    PropertySpec {
+        name: "variant",
+        kind: ValueKind::Str,
+        required: false,
+        summary: "whose instance of the core: `f4` (default, RM0090) or `l4` (RM0351)",
+    },
 ];
 
 /// Add [`DWC2_CLASS`] to a registry.
@@ -2711,6 +2989,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("phyclock", ValueKind::Uint).range(1, u64::from(u32::MAX)))
         .prop(PropSchema::new("speed", ValueKind::Str).values(&["full", "high"]))
         .prop(PropSchema::new("cid", ValueKind::Uint).range(0, u64::from(u32::MAX)))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4"]))
         .port(pin::IRQ, PortDir::Out)
         .region("")
         .region("regs")
