@@ -4233,3 +4233,18 @@ required-features = ["machine-mac-plus", "machine-mac-classic", "machine-m68k-mi
 # `harness = false` for the reason the others give.
 name    = "space_access"
 harness = false
+
+[[bench]]
+# Whether a whole Cortex-M board runs in real time: catalog `stm32wb55` (at the
+# 64 MHz its firmware switches the PLL to) and `stm32f407`, each under a busy
+# loop, a SysTick, a hardware timer's interrupt and a status-register poll,
+# reported as guest cycles per wall second and as a multiple of real time. The
+# interpreter benchmarks time a bare core against a RAM; this is the one that
+# times what a board puts around it -- scheduler rounds, the clock forest,
+# every lazily-advanced peripheral -- and `--census` prints the accounting a
+# profile of it has to be divided by: rounds per virtual second, what ended
+# them, and the budgets the core was handed. `harness = false` for the reason
+# the others give.
+name             = "board_realtime"
+harness          = false
+required-features = ["machine-stm32wb55", "machine-stm32f407"]
