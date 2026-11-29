@@ -554,8 +554,8 @@ fn an_l4_snapshot_round_trips_to_identical_state() {
         assert_eq!(peek(&saved, offset), peek(&restored, offset), "{offset:#x}");
         assert_ne!(peek(&restored, offset), 0, "{offset:#x} came across");
     }
-    // Kept across a warm reset, cleared by a cold one, as on the other
-    // variants; RM0351 was not read for this.
+    // "System reset: not affected"; "Power on reset (POR): 0x0000 0000"
+    // (RM0351 Rev 11 §48.16.6).
     Device::reset(&restored, ResetKind::Warm);
     assert_eq!(peek(&restored, 0x10), WRITE_MASK_L4[3]);
     Device::reset(&restored, ResetKind::Cold);
