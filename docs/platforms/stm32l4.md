@@ -26,7 +26,7 @@ script's `PARTS` table.
 | Source | Covers | Access |
 | --- | --- | --- |
 | **RM0351** Rev 11 (April 2026) — the STM32L47x/L48x/L49x/L4Ax reference manual | the memory map (Figure 3, Table 1), flash organisation (Table 8), boot (§2.6.1, §9.2.1), the vector table (Table 61), EXTI (Table 62, §14.5), the DMA request map (Tables 46, 47), GPIO (§8.4.6, §8.5), RCC reset values (§6.4), the LPUART (§41.7), DBGMCU (§48.6.1, §48.16) | st.com |
-| **DS10198** Rev 11 (July 2024) — the STM32L476xx datasheet | memory sizes (§3.5, Table 134), the LQFP64 pinout (Figure 16), device counts (Table 2), the LSI (Table 61) | st.com |
+| **DS10198** Rev 11 (July 2024) — the STM32L476xx datasheet | memory sizes (§3.5, Table 134), the LQFP64 pinout (Figure 16), device counts and which packages bond out the FMC (Table 2), the LSI (Table 61) | st.com |
 | **`stm32l476xx.h`** — ST's CMSIS device header, cmsis-device-l4 **v1.7.5** (commit `dc04e41a`), **Apache-2.0** | every base address, register offset, bit position, `IRQn_Type` and `RCC_*ENR_*EN_Pos` / `RCC_*RSTR_*RST_Pos` on the board | github.com/STMicroelectronics/cmsis-device-l4 |
 | **ST STM32L4 HAL and LL drivers**, stm32l4xx-hal-driver **v1.13.6**, **BSD-3-Clause** — read, not copied | the package code (`LL_UTILS_PACKAGETYPE_LQFP64`); `HSE_VALUE`; that `HAL_GPIO_Init` writes `ASCR`; `LPUART_BRR_MASK` | github.com/STMicroelectronics/stm32l4xx-hal-driver |
 
@@ -83,6 +83,7 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 | SDMMC1 | `0x40012800` | `stm32.sdio`, empty slot `sd0` | 49 | APB2ENR 10 |
 | DMA1, DMA2 | `0x40020000`, `0x40020400` | `st.dma`, `variant = "channel"`; U(S)ART, I2C and SDMMC1 requests wired per `CSELR` | 11–17; 56–60, 68, 69 | AHB1ENR 0, 1 |
 | DBGMCU | `0xE0042000` | `st.dbgmcu`, `variant = "l4"` | — | none |
+| FMC, NOR/PSRAM controller | registers `0xA0000000`; bank 1 memory `0x60000000`, 4 × 64 MiB (NE1–NE4) | `st.fmc` (`regs`, `bank1`), `bus = "fmcbus"` | 48 | AHB3ENR 0 |
 | FIREWALL | `0x40011C00` | **not placed** (`st.firewall` exists) | — | APB2ENR 7 |
 | USB OTG FS | `0x50000000` | `usb.dwc2`, `variant = "l4"`, 12 channels, 6 endpoints, on the USB bus `usb` | 67 | AHB2ENR 12 |
 | ADC1, ADC2, ADC3 | `0x50040000` | no class | 18, 47 | AHB2ENR 13 |
@@ -97,7 +98,7 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 | DFSDM1 | `0x40016000` | no class | 42, 61–63 | APB2ENR 24 |
 | TSC | `0x40024000` | no class | 77 | AHB1ENR 16 |
 | QUADSPI | `0xA0001000` (memory at `0x90000000`) | no class | 71 | AHB3ENR 8 |
-| FMC | `0xA0000000` (memory at `0x60000000`) | no class | 48 | AHB3ENR 0 |
+| FMC, NAND bank 3 memory | `0x80000000` | not mapped (`st.fmc` stores the NAND registers only) | 48 | AHB3ENR 0 |
 
 ### What the device changes were
 
@@ -117,6 +118,66 @@ Five, each as small as the board needed, each with a unit test beside it:
 - **`st.rcc`, `variant = "l4"`** — `AHB1ENR` resets to `0x0000_0100` and the
   six `xxxSMENR` registers to their STM32L47x/L48x values (RM0351 §6.4.16,
   §6.4.22–§6.4.27). They used to reset to zero.
+
+## The FMC, and where a parallel LCD goes
+
+`st.fmc` (`src/dev/stm32/fmc.rs`, feature `dev-stm32-fmc`) is the flexible
+memory controller, which firmware uses for external static memory and for
+parallel (Intel-8080 style) LCD modules. Two addresses are involved and they
+are easy to confuse:
+
+| What | Where | The manual's words |
+| --- | --- | --- |
+| The registers (`BCRx`, `BTRx`, `BWTRx`, the NAND block) | `0xA0000000` | RM0351 Figure 3 ("Memory map for STM32L47x/L48x devices"): "FMC registers" at "0xA000 0000", "QUADSPI registers" at "0xA000 1000"; `FMC_R_BASE`. Table 1 has no FMC row — it stops at the RNG — and the "0xA000 0000 - 0xA000 03FF 1 KB FMC" row is Table 2's, the L49x/L4Ax's |
+| Bank 1's memory — what a panel or an SRAM answers at | `0x60000000`–`0x6FFFFFFF` | RM0351 Figure 37: "0x6000 0000 … Bank 1 4 x 64 Mbyte NOR/PSRAM/SRAM"; §16.5.1: "HADDR[27:26] bits are used to select one of the four memory banks"; `FMC_BASE`, `FMC_BANK1_1`…`FMC_BANK1_4` |
+| Bank 3's memory (NAND) | `0x80000000`–`0x8FFFFFFF` | Figure 37: "0x8000 0000 … Bank 3 NAND flash memory" |
+
+A panel is therefore never "at `0xA0000000`": its command and data ports are
+two addresses inside `0x60000000` + 64 MiB × (chip select − 1), told apart by
+whichever address line drives its D/CX pin.
+
+The board declares the external bus as an address space, `fmcbus` (28 bits:
+NE1's device at 0, NE2's at `0x04000000`, NE3's at `0x08000000`, NE4's at
+`0x0C000000`), and leaves it empty. An access the controller lets out is
+forwarded there at its offset within bank 1 — HADDR, a byte address, so on a
+sixteen-bit device pin `FMC_A[n]` is bit `n + 1` (Table 67). An embedder
+holding the built machine maps its own device into that space and sees every
+cycle, in order:
+
+```rust
+let bus = machine.space("fmcbus").expect("the FMC's external bus");
+bus.topology().map(Region::io("panel", 1 << 26, Arc::new(panel)), 0)?; // NE1
+```
+
+A machine file does the same with `map fmcbus 0 size … = some.region`. The
+module documentation of `src/dev/stm32/fmc.rs` has the worked example, the
+access rules (a disabled sub-bank, a write with `WREN` clear and a NOR bank
+without `FACCEN` are bus errors — RM0351 §16.4, §16.6.6 — while a width that
+does not match `MWID` is split or narrowed, §16.4.1) and the list of what is
+not modelled.
+
+Three things a reader should not assume:
+
+- **The LQFP64 has no FMC pins.** DS10198 Table 2, "External memory
+  controller for static memories": "Yes" for the L476Zx and L476Qx, "Yes(1)"
+  for the L476VxT ("For the LQFP100 package, only FMC Bank1 is available.
+  Bank1 can only support a multiplexed NOR/PSRAM memory using the NE1 Chip
+  Select"), and "No" for the L476VxY, Mx, Jx and **Rx**. The controller is on
+  every L476 die and its registers answer on any package, which is why it is
+  on this board; hardware with a parallel LCD on the FMC is a 100-, 132- or
+  144-pin part, and what this board gives such firmware is the die, not the
+  NUCLEO-L476RG.
+- **Sub-bank 1 is enabled out of reset.** `BCR1` resets to `0x000030DB`
+  ("After reset Bank1 is enabled, all others are disabled"), so once
+  `RCC_AHB3ENR.FMCEN` is set an access to `0x60000000` goes out on the bus
+  before any firmware has programmed anything.
+- **Without the clock the window faults.** The manual does not say what an
+  access to bank 1 does while `FMCEN` is clear; the model refuses it rather
+  than forward it.
+
+`SYSCFG_MEMRMP.MEM_MODE` = 010 ("FMC bank 1 (NOR/PSRAM 1 and 2) mapped at
+0x00000000") is still listed as "no such memory" in the board's
+`boot-sources`: nothing is on the bus to boot from.
 
 ## Why the firewall is not on the board
 
@@ -325,6 +386,11 @@ host here is the test putting tokens on the bus.
 ## What is not modelled, stated plainly
 
 - **Every "no class" row above.** An access is a BusFault.
+- **The FMC's NAND controller, timing and burst mode.** `st.fmc` stores
+  `PCR`/`SR`/`PMEM`/`PATT` and maps no bank-3 memory; `BTRx`/`BWTRx` are
+  stored and an access takes no time; synchronous access, `NWAIT` and the
+  write FIFO do not exist. Nothing is attached to the external bus, so an
+  enabled sub-bank reads zero.
 - **Timer and SPI DMA requests.** The U(S)ARTs', the I2Cs' and SDMMC1's
   requests reach the channels RM0351 Tables 46 and 47 give them, gated by
   `CSELR`. The timers' are not wired — those rows of the two tables span
@@ -377,7 +443,7 @@ they answered, with the line relied on, and what changed.
 | RCC reset values | RM0351 §6.4.16: `RCC_AHB1ENR` "Reset value: 0x0000 0100"; §6.4.22–§6.4.27 for the six `SMENR` words | `st.rcc`'s `l4` variant now resets to them. (Rev 11 titles §6.4.22 "Backup domain control register (RCC_BDCR)"; its offset, `0x68`, and its bits are `AHB1SMENR`'s) |
 | The LSI | DS10198 Table 61: `fLSI` 31.04 to 32.96 kHz at 3.0 V, 30 °C | none: 32 kHz |
 | The LPUART | RM0351 §41.7 lists `CR1`, `CR2`, `CR3`, `BRR`, `RQR`, `ISR`, `ICR`, `RDR`, `TDR`; §41.7.4: "Bits 19:0 BRR[19:0]" | none: as modelled |
-| Base addresses | RM0351 Table 1 has a row for every placed peripheral, and each base agrees with the header (e.g. "0x4000 0000 - 0x4000 03FF 1 KB TIM2", "0x4000 5C00- 0x4000 5FFF 1 KB I2C3") | none |
+| Base addresses | RM0351 Table 1 has a row for every placed peripheral, and each base agrees with the header (e.g. "0x4000 0000 - 0x4000 03FF 1 KB TIM2", "0x4000 5C00- 0x4000 5FFF 1 KB I2C3"). The FMC, placed later, is the exception: Figure 3 gives its address and Table 1 has no row for it | none |
 | The vector table | RM0351 Table 61 agrees with `IRQn_Type` at every position the board wires; position 79 is "AES" (the L48x's) | none |
 
 ## Not verified against the manual
@@ -436,8 +502,11 @@ corresponding section being read:
   TIM2 counting twenty times faster afterwards; a pin edge through SYSCFG's
   `EXTICR` into EXTI; DMA1 copying from SRAM1 to SRAM2; USART2 receiving
   into a circular DMA ring on DMA1 channel 6, and only once `CSELR` selects
-  request 2; and I2C1–3, SPI1–3, SDMMC1 and LPUART1 gated and taking an
-  init.
+  request 2; I2C1–3, SPI1–3, SDMMC1 and LPUART1 gated and taking an
+  init; and the FMC gated, at its reset values, then driving an 8080-style
+  panel mapped behind NE1 — a command write, parameter and pixel writes at
+  the address with the D/CX line set, and a read strobe, asserted cycle for
+  cycle, with the same writes refused before `FMCEN` and before `MBKEN`.
 - `machine::catalog`'s `every_shipped_machine_realizes` and
   `every_shipped_machine_resumes_from_its_own_snapshot` include the board.
 - `tests/stm32l4_board.rs`, module `otg_fs` — five more, also corpus-free:
