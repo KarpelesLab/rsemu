@@ -249,7 +249,9 @@ monitor, 1 and 2 the CIS links to the base-board sub-CPUs, which raise GPIO
   OpenVG userspace, and the DU display/compositing pipeline are documented in
   [alphard-navi-gpu.md](alphard-navi-gpu.md).
 * The SCAC security chip (`sammc` polls its status and times out every few
-  seconds).
+  seconds) — the hardware security coprocessor at `0x18300000`; what it is and
+  what the system uses it for is documented in
+  [alphard-navi-scac.md](alphard-navi-scac.md).
 * The CIS peers on HSPI channels 1 and 2.
 * Behaviour behind the I2C stand-ins the full system checks (the decoders'
   status registers, the RTC's time, the EEPROM's contents).
