@@ -275,6 +275,99 @@ fn a_software_reset_resets_the_chip_and_says_why_in_rcc_csr() {
     }
 }
 
+/// Firmware that records `RCC_CSR` as it found it, then shuts down with
+/// `WKUP1` (PA0) enabled:
+///
+/// ```text
+/// 08: ldr  r0, =0x58000094   ; RCC_CSR
+/// 0a: ldr  r1, [r0]
+/// 0c: ldr  r2, =0x20000100
+/// 0e: str  r1, [r2, #4]      ; SRAM1 + 0x104 = RCC_CSR at boot
+/// 10: ldr  r3, =0xa5a5a5a5
+/// 12: str  r3, [r2]          ; SRAM1 + 0x100 = "I ran"
+/// 14: ldr  r0, =0x58000400   ; PWR
+/// 16: ldr  r1, [r0, #8]
+/// 18: movs r3, #1
+/// 1a: orrs r1, r3
+/// 1c: str  r1, [r0, #8]      ; CR3 |= EWUP1
+/// 1e: movs r1, #0x1f
+/// 20: str  r1, [r0, #0x18]   ; SCR = CWUF1..5
+/// 22: movs r1, #4
+/// 24: ldr  r3, [r0]
+/// 26: orrs r3, r1
+/// 28: str  r3, [r0]          ; CR1.LPMS = 1xx, Shutdown
+/// 2a: adds r0, #0x80
+/// 2c: str  r1, [r0]          ; C2CR1.LPMS = 1xx
+/// 2e: ldr  r0, =0xe000ed10   ; SCB->SCR
+/// 30: str  r1, [r0]          ; SLEEPDEEP
+/// 32: wfi
+/// 34: b    .
+/// ```
+const SHUT_DOWN: [u8; 76] = [
+    0x00, 0x80, 0x00, 0x20, 0x09, 0x00, 0x00, 0x08, //
+    0x0b, 0x48, 0x01, 0x68, 0x0b, 0x4a, 0x51, 0x60, //
+    0x0b, 0x4b, 0x13, 0x60, 0x0b, 0x48, 0x81, 0x68, //
+    0x01, 0x23, 0x19, 0x43, 0x81, 0x60, 0x1f, 0x21, //
+    0x81, 0x61, 0x04, 0x21, 0x03, 0x68, 0x0b, 0x43, //
+    0x03, 0x60, 0x80, 0x30, 0x01, 0x60, 0x06, 0x48, //
+    0x01, 0x60, 0x30, 0xbf, 0xfe, 0xe7, 0x00, 0xbf, //
+    0x94, 0x00, 0x00, 0x58, 0x00, 0x01, 0x00, 0x20, //
+    0xa5, 0xa5, 0xa5, 0xa5, 0x00, 0x04, 0x00, 0x58, //
+    0x10, 0xed, 0x00, 0xe0, //
+];
+
+/// Drive the WKUP1 pad's net from outside the chip, as the button or the
+/// PMIC on the other end of PA0 does. On a board that part is one more
+/// source on the net `gpioa.p0` is on; here the test is that source.
+fn drive_wkup1(m: &Machine, high: bool) {
+    use rsemu::core::wire::{Level, WireId};
+    let src = WireId::new(0x7000);
+    let pwr = m.device("pwr").expect("the power controller").device();
+    let pad = pwr.sink("wkup1", &[src]).expect("the WKUP1 input");
+    pad.sink.set_level(src, pad.line, Level::from_bool(high));
+}
+
+/// Shutdown and back, on the board (RM0434 §5.4.11). `WFI` with `SLEEPDEEP`
+/// set and `LPMS` = 1xx from both CPUs powers the core domain off; a rising
+/// edge on PA0, `WKUP1`, ends it with a power-on reset. What firmware finds
+/// on the way back up is a chip that lost its RAM and whose `RCC_CSR` reads
+/// `BORRSTF | PINRSTF` — and no `WUF1`, which went with the power.
+#[test]
+fn shutdown_powers_the_core_off_until_a_wake_up_pin_powers_it_back_on() {
+    const RCC_CSR: u64 = 0x5800_0094;
+    const PWR_SR1: u64 = 0x5800_0410;
+    const RAN: u64 = 0x2000_0100;
+    const CSR_AT_BOOT: u64 = 0x2000_0104;
+    const SCRATCH: u64 = 0x2000_0200;
+    for board in ["stm32wb55", "stm32wb35"] {
+        let (mut m, _console) = boot_image(board, &SHUT_DOWN);
+        run_ms(&mut m, 5);
+        assert_eq!(rd(&m, RAN), 0xa5a5_a5a5, "{board}: it ran");
+        assert_eq!(rd(&m, CSR_AT_BOOT) >> 24, 0x0c, "{board}: a power-on");
+
+        // Off. Whatever the bus is told now, the core is not there to see:
+        // clear its marker and the reset flags, and leave something in RAM.
+        wr(&m, RAN, 0);
+        wr(&m, RCC_CSR, rd(&m, RCC_CSR) | 1 << 23);
+        assert_eq!(rd(&m, RCC_CSR) >> 24, 0, "{board}: RMVF");
+        wr(&m, SCRATCH, 0xdead_beef);
+        run_ms(&mut m, 50);
+        assert_eq!(rd(&m, RAN), 0, "{board}: held — nothing ran");
+        assert_eq!(rd(&m, SCRATCH), 0xdead_beef);
+
+        drive_wkup1(&m, true);
+        run_ms(&mut m, 5);
+        assert_eq!(rd(&m, RAN), 0xa5a5_a5a5, "{board}: it booted again");
+        assert_eq!(
+            rd(&m, CSR_AT_BOOT) >> 24,
+            0x0c,
+            "{board}: and found BORRSTF | PINRSTF"
+        );
+        assert_eq!(rd(&m, SCRATCH), 0, "{board}: SRAM went with the power");
+        assert_eq!(rd(&m, PWR_SR1) & 0x1f, 0, "{board}: no WUF survives");
+    }
+}
+
 #[test]
 fn the_ble_stack_answers_through_the_mailbox() {
     let mut m = bring_up("stm32wb55");

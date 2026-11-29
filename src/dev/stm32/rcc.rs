@@ -38,6 +38,12 @@
 //! for the F0, and the circuit is the family's. The F4's and the U5's
 //! manuals were not re-read for this, which is said here rather than cited.
 //!
+//! `borrst` is the one that takes flags away. A brown-out reset is the supply
+//! returning, and `CSR`'s flags are "reset … by POR only" (RM0434 §6.4.31),
+//! so it leaves `BORRSTF | PINRSTF` and nothing else — the register's reset
+//! value. A WB's PWR pulses it on the way out of Shutdown, which is a
+//! power-on reset (§5.4.11).
+//!
 //! With **`system-reset = true`** the pulse also does what it does on the
 //! part: it resets the whole machine, warm, at the next quantum boundary
 //! ([`MachineReset`](crate::core::device::MachineReset)) — every peripheral
@@ -2742,10 +2748,22 @@ impl WireSink for InputPin {
                     .iter()
                     .find(|c| c.pin == "pinrst")
                     .map_or(0, |c| 1 << c.bit);
+                let causes = self.regs.variant.causes();
+                // A brown-out is the supply coming back, and the flags are
+                // "reset … by POR only" (RM0434 §6.4.31): whatever an
+                // earlier reset recorded went with the power. So it leaves
+                // exactly `BORRSTF | PINRSTF` — the register's reset value —
+                // which is what the power-on out of Shutdown reads back.
+                let lost = if causes.iter().any(|c| c.pin == "borrst" && c.bit == bit) {
+                    causes.iter().fold(0, |all, c| all | 1 << c.bit)
+                } else {
+                    0
+                };
                 {
                     let mut state = self.regs.state.lock();
                     let csr = self.regs.layout.csr;
-                    *state.word_mut(csr) |= 1 << bit | pin;
+                    let word = state.word_mut(csr);
+                    *word = *word & !lost | 1 << bit | pin;
                 }
                 // The outward half, with the state lock released.
                 let machine = self.regs.machine.lock().clone();
