@@ -4222,3 +4222,14 @@ required-features = ["machine-pc64", "cpu-x86-lift", "jit"]
 name             = "m68k_mac_boot"
 harness          = false
 required-features = ["machine-mac-plus", "machine-mac-classic", "machine-m68k-mini", "cpu-m68k-lift", "jit"]
+
+[[bench]]
+# What one guest memory access costs in `core::space`, alone: a fetch, a RAM
+# load and store, an MMIO access, a miss and the debug path, in the call shapes
+# the ARM interpreters issue them, over an STM32WB55-shaped map and an arm64
+# `virt`-shaped one. Every core pays this on every fetch and every data access,
+# so it is the denominator under the other benchmarks, and it needs no feature
+# because `core/` is never gated -- there is always a space to measure.
+# `harness = false` for the reason the others give.
+name    = "space_access"
+harness = false

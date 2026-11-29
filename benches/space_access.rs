@@ -1,0 +1,583 @@
+//! What one guest memory access costs in `core::space`, in nanoseconds, in the
+//! shapes the interpreters actually issue them.
+//!
+//! Every CPU core in the tree pays `AddressSpace::read` on every fetch and
+//! every load and `AddressSpace::write` on every store, so this path is the
+//! denominator under all of them. The other benchmarks time a whole core, where
+//! the bus is one term among several; this one times the bus alone, so that a
+//! change to it can be priced before any core is asked to care.
+//!
+//! # The call shapes, and where they come from
+//!
+//! * `cpu::arm::v7m::exec` fetches with `space.read(addr, U16, attrs)` carrying
+//!   [`AccessPurpose::FETCH`], loads with `space.read(addr, width, attrs)` and
+//!   stores with `space.write(..)`, all on the `&AddressSpace` itself — one
+//!   topology read guard per access — with a requester id and the privileged
+//!   bit set in the attributes. `cpu::arm::aprofile::exec` is the same shape
+//!   after its translation.
+//! * `cpu::arm::a64` reads through its own [`ReadCache`] (fetches and loads)
+//!   and stores through `space.write`.
+//!
+//! # The two topologies
+//!
+//! * **`stm32`** — `machines/stm32wb55.machine`'s map: a 1 MiB flash array as a
+//!   *directed* entry (reads and fetches land on a store, writes on a device,
+//!   which is how `dev::stm32::flash` builds it), three RAMs, two of them
+//!   mapped a second time at the CPU1 mirror, and some forty small MMIO
+//!   apertures spread over five bus bases. No dense dispatch table, as on the
+//!   board.
+//! * **`virt`** — an arm64 `virt`-shaped map: a boot flash, a GIC, a UART, a
+//!   run of thirty-two virtio-mmio transports, and one large RAM.
+//!
+//! # Reading the numbers
+//!
+//! Each case is timed `--runs` times (default 7) and reported as the median
+//! with the minimum and maximum beside it; the cases are interleaved run by
+//! run so that a noisy neighbour lands on all of them rather than one. The
+//! random cases walk a precomputed table of addresses confined to a few
+//! hundred kilobytes, so that what is measured is the dispatch and not the
+//! host's cache hierarchy.
+//!
+//! ```text
+//! cargo bench --bench space_access
+//! cargo bench --bench space_access -- --runs 9 --only stm32
+//! cargo bench --bench space_access -- --smoke        # CI: does it still work
+//! ```
+//!
+//! **`cargo bench` only**: under `cargo test` the lock-rank tracker is in every
+//! guard and the numbers mean nothing.
+
+use std::hint::black_box;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
+
+use rsemu::core::BusError;
+use rsemu::core::space::{
+    AccessPurpose, AddressSpace, Mapping, MemAttrs, MemOps, MemResult, Perms, RamStore, ReadCache,
+    Region, RegionRef, RequesterId,
+};
+use rsemu::core::value::Width;
+
+/// A register block that behaves the way `CLAUDE.md` requires of one: a debug
+/// read changes nothing, an ordinary read counts.
+#[derive(Debug, Default)]
+struct Regs {
+    reads: AtomicU32,
+    last: AtomicU32,
+}
+
+impl MemOps for Regs {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        if !attrs.debug {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        let v = self.last.load(Ordering::Relaxed) ^ offset as u32;
+        for (i, b) in dst.iter_mut().enumerate() {
+            *b = (v >> (8 * (i & 3))) as u8;
+        }
+        Ok(())
+    }
+
+    fn write(&self, _offset: u64, src: &[u8], _attrs: MemAttrs) -> MemResult {
+        self.last.store(
+            u32::from(src.first().copied().unwrap_or(0)),
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+}
+
+fn io(name: &str, len: u64) -> RegionRef {
+    Arc::new(Region::io(
+        name,
+        len,
+        Arc::new(Regs::default()) as Arc<dyn MemOps>,
+    ))
+}
+
+fn ram(name: &str, len: u64) -> (RegionRef, Arc<RamStore>) {
+    let store = Arc::new(RamStore::new(len));
+    (Arc::new(Region::ram(name, Arc::clone(&store))), store)
+}
+
+const FLASH: u64 = 0x0800_0000;
+const SRAM1: u64 = 0x2000_0000;
+const MIRROR: u64 = 0x1000_0000;
+const RCC: u64 = 0x5800_0000;
+const HOLE: u64 = 0x6000_0000;
+
+/// `machines/stm32wb55.machine`'s memory map.
+fn stm32() -> AddressSpace {
+    let space = AddressSpace::new("mem", 32);
+    {
+        let mut t = space.topology();
+        // The boot alias at zero is a device on the board (`st.syscfg`).
+        t.map(io("boot", 1 << 20), 0).unwrap();
+        // The flash array: `dev::stm32::flash`'s directed split.
+        let (array, store) = ram("flash.array", 1 << 20);
+        for i in 0..(1u64 << 20) {
+            store.write_u8(i, (i as u8).wrapping_mul(31)).unwrap();
+        }
+        let flash: RegionRef = Arc::new(Region::container(
+            "flash",
+            1 << 20,
+            vec![
+                Mapping::new(array, 0).with_perms(Perms::RX),
+                Mapping::new(io("flash.program", 1 << 20), 0).with_perms(Perms::WRITE),
+            ],
+        ));
+        t.map(flash, FLASH).unwrap();
+        let (sram1, _) = ram("sram1", 192 << 10);
+        let (sram2a, _) = ram("sram2a", 32 << 10);
+        let (sram2b, _) = ram("sram2b", 32 << 10);
+        t.map(sram1, SRAM1).unwrap();
+        t.map(Arc::clone(&sram2a), 0x2003_0000).unwrap();
+        t.map(Arc::clone(&sram2b), 0x2003_8000).unwrap();
+        t.map(sram2a, MIRROR).unwrap();
+        t.map(sram2b, MIRROR + 0x8000).unwrap();
+        t.map(io("otp", 0x400), 0x1fff_7000).unwrap();
+        t.map(io("devinfo", 0xe2), 0x1fff_7500).unwrap();
+        // The peripherals, at the board's own offsets and sizes.
+        let blocks: [(u64, &[(u64, u64)]); 5] = [
+            (
+                0x4000_0000,
+                &[
+                    (0x0000, 0x64),
+                    (0x2800, 0xd0),
+                    (0x2c00, 0x0c),
+                    (0x3000, 0x14),
+                    (0x3800, 0x400),
+                    (0x5400, 0x2c),
+                    (0x5c00, 0x2c),
+                    (0x6800, 0x60),
+                    (0x6c00, 0x400),
+                    (0x8000, 0x34),
+                ],
+            ),
+            (
+                0x4001_0000,
+                &[
+                    (0x0000, 0x114),
+                    (0x2c00, 0x64),
+                    (0x3000, 0x400),
+                    (0x3800, 0x34),
+                    (0x4400, 0x64),
+                    (0x4800, 0x64),
+                ],
+            ),
+            (
+                0x4002_0000,
+                &[
+                    (0x0000, 0xac),
+                    (0x0400, 0xac),
+                    (0x0800, 0x148),
+                    (0x3000, 0x18),
+                ],
+            ),
+            (
+                0x4800_0000,
+                &[
+                    (0x0000, 0x2c),
+                    (0x0400, 0x2c),
+                    (0x0800, 0x2c),
+                    (0x0c00, 0x2c),
+                    (0x1000, 0x2c),
+                    (0x1c00, 0x2c),
+                ],
+            ),
+            (
+                RCC,
+                &[
+                    (0x0000, 0x188),
+                    (0x0400, 0x8c),
+                    (0x0800, 0x400),
+                    (0x0c00, 0x400),
+                    (0x1000, 0x0c),
+                    (0x1400, 0x400),
+                    (0x4000, 0x88),
+                ],
+            ),
+        ];
+        for (base, regs) in blocks {
+            for (off, len) in regs {
+                t.map(io("periph", *len), base + off).unwrap();
+            }
+        }
+        t.map(io("dbgmcu", 0x54), 0xe004_2000).unwrap();
+    }
+    space
+}
+
+const VIRT_RAM: u64 = 0x4000_0000;
+const VIRT_UART: u64 = 0x0900_0000;
+const VIRT_HOLE: u64 = 0x2000_0000;
+
+/// An arm64 `virt`-shaped map: little I/O, one large RAM.
+fn virt() -> AddressSpace {
+    let space = AddressSpace::new("mem", 48);
+    {
+        let mut t = space.topology();
+        let (flash, _) = ram("flash", 64 << 20);
+        t.map(flash, 0).unwrap();
+        t.map(io("gic.dist", 0x1_0000), 0x0800_0000).unwrap();
+        t.map(io("gic.redist", 0x20_0000), 0x080a_0000).unwrap();
+        t.map(io("uart", 0x1000), VIRT_UART).unwrap();
+        t.map(io("rtc", 0x1000), 0x0901_0000).unwrap();
+        t.map(io("fw-cfg", 0x18), 0x0902_0000).unwrap();
+        for i in 0..32u64 {
+            t.map(io("virtio", 0x200), 0x0a00_0000 + i * 0x200).unwrap();
+        }
+        t.map(io("ecam", 0x1000_0000), 0x10_0000_0000).unwrap();
+        let (dram, _) = ram("dram", 256 << 20);
+        t.map(dram, VIRT_RAM).unwrap();
+    }
+    space
+}
+
+/// Word-aligned offsets inside `span` bytes, deterministic.
+fn offsets(span: u64, seed: u64) -> Vec<u64> {
+    let mut x = seed | 1;
+    (0..4096)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % span) & !7
+        })
+        .collect()
+}
+
+type Case<'a> = (&'static str, Box<dyn FnMut(u64) -> u64 + 'a>);
+
+/// The attributes `cpu::arm::v7m::exec` carries: a requester, privileged.
+fn data_attrs() -> MemAttrs {
+    MemAttrs::DEFAULT
+        .with_requester(RequesterId(1))
+        .with_privileged(true)
+}
+
+fn ok(r: MemResult<u64>) -> u64 {
+    match r {
+        Ok(v) => v,
+        Err(BusError::Unassigned) => 1,
+        Err(_) => 2,
+    }
+}
+
+/// The cases over one topology. `code`, `data` and `mmio` are the bases of an
+/// executable store, a RAM and a register block; `hole` is unmapped.
+#[allow(clippy::too_many_lines)]
+fn cases<'a>(
+    space: &'a AddressSpace,
+    code: u64,
+    data: u64,
+    alt: u64,
+    mmio: u64,
+    hole: u64,
+    wide: Width,
+) -> Vec<Case<'a>> {
+    let rnd = offsets(128 << 10, 0x9e37_79b9_7f4a_7c15);
+    let rnd2 = offsets(16 << 10, 0xdead_beef_cafe_f00d);
+    let fetch = data_attrs().with_purpose(AccessPurpose::FETCH);
+    let attrs = data_attrs();
+    let debug = MemAttrs::DEBUG;
+    let mut v: Vec<Case<'a>> = Vec::new();
+
+    v.push((
+        "fetch16 sequential",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = code + ((i * 2) & 0xffff);
+                sum = sum.wrapping_add(ok(space.read(black_box(a), Width::U16, fetch)));
+            }
+            sum
+        }),
+    ));
+    v.push((
+        "fetch32 sequential",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = code + ((i * 4) & 0xffff);
+                sum = sum.wrapping_add(ok(space.read(black_box(a), Width::U32, fetch)));
+            }
+            sum
+        }),
+    ));
+    let r = rnd.clone();
+    v.push((
+        "ram load random",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(space.read(black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    let r = rnd.clone();
+    v.push((
+        "ram store random",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + r[(i & 4095) as usize];
+                sum += u64::from(space.write(black_box(a), wide, i, attrs).is_ok());
+            }
+            sum
+        }),
+    ));
+    let r = rnd2.clone();
+    v.push((
+        "ram load, second ram",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = alt + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(space.read(black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    let r = rnd.clone();
+    v.push((
+        "fetch16 + ram load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = code + ((i * 2) & 0xffff);
+                sum = sum.wrapping_add(ok(space.read(black_box(pc), Width::U16, fetch)));
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(space.read(black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    let r = rnd.clone();
+    v.push((
+        "fetch16 + ram store",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = code + ((i * 2) & 0xffff);
+                sum = sum.wrapping_add(ok(space.read(black_box(pc), Width::U16, fetch)));
+                let a = data + r[(i & 4095) as usize];
+                sum += u64::from(space.write(black_box(a), wide, i, attrs).is_ok());
+            }
+            sum
+        }),
+    ));
+    v.push((
+        "mmio load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = mmio + ((i * 4) & 0x7c);
+                sum = sum.wrapping_add(ok(space.read(black_box(a), Width::U32, attrs)));
+            }
+            sum
+        }),
+    ));
+    v.push((
+        "mmio store",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = mmio + ((i * 4) & 0x7c);
+                sum += u64::from(space.write(black_box(a), Width::U32, i, attrs).is_ok());
+            }
+            sum
+        }),
+    ));
+    let r = rnd.clone();
+    v.push((
+        "ram load / mmio load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(space.read(black_box(a), wide, attrs)));
+                let m = mmio + ((i * 4) & 0x7c);
+                sum = sum.wrapping_add(ok(space.read(black_box(m), Width::U32, attrs)));
+            }
+            sum
+        }),
+    ));
+    v.push((
+        "miss (bus fault)",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = hole + ((i * 4) & 0xffff);
+                sum = sum.wrapping_add(ok(space.read(black_box(a), Width::U32, attrs)));
+            }
+            sum
+        }),
+    ));
+    let r = rnd.clone();
+    v.push((
+        "debug ram load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(space.read(black_box(a), wide, debug)));
+            }
+            sum
+        }),
+    ));
+    v.push((
+        "debug mmio load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = mmio + ((i * 4) & 0x7c);
+                sum = sum.wrapping_add(ok(space.read(black_box(a), Width::U32, debug)));
+            }
+            sum
+        }),
+    ));
+    // `cpu::arm::a64`'s read shape: the master's own page cache in front.
+    let mut cache = ReadCache::new();
+    v.push((
+        "cached fetch32 sequential",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = code + ((i * 4) & 0xffff);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), Width::U32, fetch)));
+            }
+            sum
+        }),
+    ));
+    let mut cache = ReadCache::new();
+    let r = rnd.clone();
+    v.push((
+        "cached ram load random",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    let mut cache = ReadCache::new();
+    let r = rnd.clone();
+    v.push((
+        "cached fetch32 + ram load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = code + ((i * 4) & 0xffff);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(pc), Width::U32, fetch)));
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    v
+}
+
+fn bench(title: &str, mut cases: Vec<Case<'_>>, runs: usize, iters: u64) {
+    println!("{title}");
+    println!(
+        "  {:<28} {:>8} {:>8} {:>8}   ns per access, {runs} run(s) of {iters}",
+        "case", "median", "min", "max"
+    );
+    let mut samples: Vec<Vec<f64>> = vec![Vec::new(); cases.len()];
+    let mut sums = vec![0u64; cases.len()];
+    // One untimed pass, so the first timed run is not the one that faults the
+    // stores in.
+    for (_, f) in &mut cases {
+        black_box(f(iters.min(1 << 16)));
+    }
+    for _ in 0..runs {
+        for (k, (_, f)) in cases.iter_mut().enumerate() {
+            let t = Instant::now();
+            let sum = f(iters);
+            let ns = t.elapsed().as_nanos() as f64;
+            sums[k] = black_box(sum);
+            samples[k].push(ns / iters as f64);
+        }
+    }
+    for (k, (name, _)) in cases.iter().enumerate() {
+        let s = &mut samples[k];
+        s.sort_by(f64::total_cmp);
+        println!(
+            "  {:<28} {:>8.2} {:>8.2} {:>8.2}   [{:016x}]",
+            name,
+            s[s.len() / 2],
+            s[0],
+            s[s.len() - 1],
+            sums[k]
+        );
+    }
+    println!();
+}
+
+fn main() {
+    let mut runs = 7usize;
+    let mut iters = 1u64 << 22;
+    let mut only: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--runs" => runs = args.next().and_then(|v| v.parse().ok()).unwrap_or(runs),
+            "--iters" => iters = args.next().and_then(|v| v.parse().ok()).unwrap_or(iters),
+            "--only" => only = args.next(),
+            "--smoke" => {
+                runs = 1;
+                iters = 1 << 12;
+            }
+            // `cargo bench` passes `--bench`; nothing else is recognised.
+            _ => {}
+        }
+    }
+    let runs = runs.max(1);
+    println!("rsemu address-space access benchmark");
+    println!(
+        "  profile   {}",
+        if cfg!(debug_assertions) {
+            "debug assertions ON: these numbers mean nothing"
+        } else {
+            "optimised, debug assertions off"
+        }
+    );
+    println!();
+
+    let want = |name: &str| only.as_deref().is_none_or(|o| o == name);
+    if want("stm32") {
+        let space = stm32();
+        let c = cases(&space, FLASH, SRAM1, MIRROR, RCC, HOLE, Width::U32);
+        bench(
+            "stm32 (stm32wb55 map: directed flash, 3 RAMs + mirror, ~40 MMIO apertures)",
+            c,
+            runs,
+            iters,
+        );
+    }
+    if want("virt") {
+        let space = virt();
+        let c = cases(
+            &space,
+            VIRT_RAM + (32 << 20),
+            VIRT_RAM + (64 << 20),
+            VIRT_RAM + (128 << 20),
+            VIRT_UART,
+            VIRT_HOLE,
+            Width::U64,
+        );
+        bench(
+            "virt (arm64 virt-shaped map: one large RAM, ~40 MMIO apertures)",
+            c,
+            runs,
+            iters,
+        );
+    }
+}
