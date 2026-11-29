@@ -1251,7 +1251,7 @@ impl Device for A9MpCore {
                 cpu.timer.at = tick;
                 cpu.watchdog.at = tick;
             }
-            if kind != ResetKind::Cold {
+            if !kind.is_power_on() {
                 for (cpu, kept) in state.cpus.iter_mut().zip(kept) {
                     cpu.wd_reset = kept;
                 }

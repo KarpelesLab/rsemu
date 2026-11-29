@@ -50,6 +50,10 @@ pub const RSEMU_RESET_WARM: i32 = 1;
 /// A bus-level reset, affecting only the devices on that bus.
 pub const RSEMU_RESET_BUS: i32 = 2;
 
+/// The main supply returning after a powered-down low-power state: as a
+/// power-on, except that battery-backed and always-on state survives.
+pub const RSEMU_RESET_WAKE: i32 = 3;
+
 /// The result of a C ABI call. `0` is success; every failure is negative.
 ///
 /// The numeric values are part of the ABI and do not change. The first three
@@ -624,6 +628,7 @@ pub extern "C" fn rsemu_machine_reset(machine: RsemuHandle, kind: i32) -> RsemuS
         RSEMU_RESET_COLD => ResetKind::Cold,
         RSEMU_RESET_WARM => ResetKind::Warm,
         RSEMU_RESET_BUS => ResetKind::Bus,
+        RSEMU_RESET_WAKE => ResetKind::Wake,
         _ => return RsemuStatus::InvalidInput,
     };
     with_machine(machine, |m| {

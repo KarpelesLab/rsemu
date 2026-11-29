@@ -309,7 +309,7 @@ impl Device for Ak77xx {
 
     fn reset(&self, kind: ResetKind) {
         let mut s = self.target.state.lock();
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             *s = State::default();
         } else {
             s.writing = false;

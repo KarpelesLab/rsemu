@@ -1284,7 +1284,7 @@ impl Device for MacAdb {
         // The transceiver is a computer of its own and is powered for as long
         // as the Macintosh is; only a power cycle restarts it. A bus reset is
         // the protocol's own path and not this one.
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             self.adb.power_on();
         }
     }

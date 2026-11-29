@@ -586,7 +586,7 @@ impl Device for SnesCart {
     fn reset(&self, kind: ResetKind) {
         // A battery keeps SRAM through anything; without one, a cold start
         // is a power cycle and the cells come up cleared.
-        if kind == ResetKind::Cold
+        if kind.is_power_on()
             && !self.image.header.battery
             && let Some(sram) = &self.sram
         {

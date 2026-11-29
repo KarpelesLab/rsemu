@@ -1665,12 +1665,12 @@ impl Device for Agnus {
                 // A cold start puts the beam at the top of a field; a reset
                 // pulse leaves the counters running, because nothing in the
                 // manual says the reset line stops the video.
-                beam: if kind == ResetKind::Cold {
+                beam: if kind.is_power_on() {
                     Beam::power_on()
                 } else {
                     st.beam
                 },
-                field: if kind == ResetKind::Cold { 0 } else { st.field },
+                field: if kind.is_power_on() { 0 } else { st.field },
                 ..State::for_part(self.shared.rev, self.shared.std)
             };
             *st = fresh;

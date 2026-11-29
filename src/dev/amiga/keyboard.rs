@@ -992,7 +992,7 @@ impl Device for AmigaKeyboard {
     fn reset(&self, kind: ResetKind) {
         // The keyboard is its own computer on the end of a cable and is powered
         // for as long as the Amiga is: only a power cycle restarts it.
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             self.keyboard.power_on();
         }
     }

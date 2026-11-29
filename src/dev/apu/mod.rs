@@ -377,7 +377,7 @@ impl Core {
 
     fn reset(&mut self, kind: ResetKind, region: Region, halt_ultrasonic: bool) {
         match kind {
-            ResetKind::Cold => {
+            ResetKind::Cold | ResetKind::Wake => {
                 let phase = self.phase;
                 let capacity = self.samples.capacity();
                 *self = Core::new(region, phase, halt_ultrasonic, capacity);

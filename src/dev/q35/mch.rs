@@ -905,7 +905,7 @@ impl Device for Mch {
         *self.regs.config.lock() = Registers::fresh_config(self.device_id, self.revision);
         *self.regs.pciexbar.lock() = self.reset_pciexbar;
         self.ports.reset();
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             // Power clears memory; a reset line does not.
             let _ = self.regs.dram.fill(0, SHADOW_LEN, 0);
         }

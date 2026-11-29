@@ -1175,7 +1175,7 @@ impl Device for Sm83 {
 
     fn reset(&self, kind: ResetKind) {
         let mut session = self.session.lock();
-        session.state = if kind == ResetKind::Cold {
+        session.state = if kind.is_power_on() {
             State::new()
         } else {
             session.state.warm_reset()
@@ -1184,7 +1184,7 @@ impl Device for Sm83 {
             session.state.regs = Regs::post_boot_dmg();
         }
         drop(session);
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             self.lines.restore((0, 0, false, false));
         } else {
             // The input *levels* belong to whatever drives them; only the

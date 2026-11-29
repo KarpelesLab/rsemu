@@ -974,7 +974,7 @@ impl Device for MacKeyboard {
         // for as long as the Macintosh is: only a power cycle restarts it. A
         // Model Number command resets it too, which is the protocol's own path
         // and not this one.
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             self.keyboard.power_on();
         }
     }

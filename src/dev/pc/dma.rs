@@ -1059,7 +1059,7 @@ impl Device for Dma8237 {
         {
             let mut state = self.shared.state.lock();
             state.master_clear();
-            if kind == ResetKind::Cold {
+            if kind.is_power_on() {
                 // The data sheet leaves the address and count registers
                 // undefined until software programs them. Zero is the
                 // deterministic choice, and determinism is not optional

@@ -811,7 +811,7 @@ impl Device for Dbgmcu {
         // debugger sets `DBG_IWDG_STOP` once and it survives every reset it
         // then steps the firmware through — including the watchdog reset the
         // bit exists to prevent.
-        if kind != ResetKind::Cold {
+        if !kind.is_power_on() {
             return;
         }
         *self.regs.state.lock() = State::default();

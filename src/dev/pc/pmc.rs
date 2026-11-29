@@ -818,7 +818,7 @@ impl Device for Pmc {
         // state firmware expects to find at its reset vector.
         *self.regs.config.lock() = Registers::fresh_config(self.revision);
         self.ports.reset();
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             // Power clears memory; a reset line does not — the same rule the
             // `ram` object follows, and what makes a "did we come from
             // power-on?" check in a guest work.
