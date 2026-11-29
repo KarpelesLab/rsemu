@@ -4313,6 +4313,19 @@ name    = "space_access"
 harness = false
 
 [[bench]]
+# What guest RAM itself costs, below the address space: `RamStore`'s value
+# reads and writes at every width, aligned and not, a 64-byte burst copy, the
+# same loads through a `DirectSpan`, and `fill` of 1 MiB and 64 MiB over fresh,
+# unchanged and changing memory. `space_access` prices an access with the
+# guard, the dispatch and the checks around it; this prices the cells alone, so
+# a change to how the bytes are held can be measured before a core is asked to
+# show it. Its `--count` mode runs one case an exact number of times for an
+# instruction count under callgrind. Needs no feature, for the reason
+# `space_access` gives, and `harness = false` for the reason the others give.
+name    = "ram_cells"
+harness = false
+
+[[bench]]
 # Whether a whole Cortex-M board runs in real time: catalog `stm32wb55` (at the
 # 64 MHz its firmware switches the PLL to) and `stm32f407`, each under a busy
 # loop, a SysTick, a hardware timer's interrupt and a status-register poll,
