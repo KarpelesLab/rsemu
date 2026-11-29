@@ -600,13 +600,20 @@ unsafe extern "sysv64" fn flush_thunk<H: IrHost + FastMem>(
             // range whose marks are consecutive, so the lookup cannot fail
             // and the boundary ahead of the last is the record ahead of it;
             // a range it somehow could fail for is walked instead.
-            let marks = block.marks();
-            let at = last as usize;
-            let Some(mark) = marks.get(at) else {
+            //
+            // One bounds test for the two records rather than a test each:
+            // everything up to and including `last` is taken as one slice,
+            // whose length is then `last + 1` by construction, so the last
+            // record is there because the slice is and the one ahead of it is
+            // there exactly when `last` is not zero.
+            let Some(head) = block.marks().get(..=last as usize) else {
+                break 'whole;
+            };
+            let [.., mark] = head else {
                 break 'whole;
             };
             let earlier = if count > 1 {
-                let Some(earlier) = marks.get(at.wrapping_sub(1)) else {
+                let [.., earlier, _] = head else {
                     break 'whole;
                 };
                 Some(earlier)
