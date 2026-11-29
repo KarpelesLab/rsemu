@@ -52,9 +52,10 @@
 //! same two differences. The 20-bit `BRR` and its `256 × fCK / baud` are
 //! `LPUART_BRR_MASK` (`0x000FFFFF`) and `LPUART_LPUARTDIV_FREQ_MUL` (256) in
 //! ST's L4 LL driver (`stm32l4xx_ll_lpuart.h` v1.13.6, BSD-3-Clause), whose
-//! code is not reproduced. That an L4's LPUART has no `GTPR` is carried over
-//! from the WB's (RM0434 §37), not read from RM0351, which was not available
-//! when this was written.
+//! code is not reproduced. RM0351 Rev 11 §41.7.4 agrees — "Bits 19:0
+//! `BRR[19:0]`: LPUART baud rate" — and §41.7, the LPUART's register list, runs
+//! `CR1`, `CR2`, `CR3`, `BRR`, `RQR`, `ISR`, `ICR`, `RDR`, `TDR` with no
+//! `GTPR` and no `RTOR`.
 //!
 //! The default is `"f4"`, because [`machines/stm32f407.machine`] is an F407
 //! and a property whose default matches the board it ships with is one fewer

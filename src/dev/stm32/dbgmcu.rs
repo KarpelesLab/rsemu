@@ -105,17 +105,16 @@
 //!
 //! The watchdog bits keep their F4 positions in the register at the F4's
 //! `APB1_FZ` offset, so `wire dbgmcu.iwdg -> iwdg.freeze` is the same line
-//! again. **The header is the whole source for this variant**: RM0351 was
-//! not available when it was written, so three things are carried over from
-//! the other variants rather than read — that the registers survive a system
-//! reset and are cleared by a power-on reset alone (RM0090 §38.16.2 and
-//! RM0434 §41.8 both say so for their parts), and the two identifiers. The
-//! default `DEV_ID` is `0x415`, which is ST's own example value in the L4 LL
-//! driver ("ex: device ID is 0x6415" under `LL_DBGMCU_GetDeviceID`,
-//! `stm32l4xx_ll_system.h` v1.13.6, BSD-3-Clause) masked to `DEV_ID`'s twelve
-//! bits — an example in a comment, not a table of parts — and the default
-//! `REV_ID` is the F4's `0x1000`, which is a placeholder. A board that knows
-//! better says `dev-id` and `rev-id`.
+//! again. The variant was written from the header and then checked against
+//! RM0351 Rev 11 §48.16.3–§48.16.6, whose bit lists agree with it bit for
+//! bit (the manual adds `DBG_CAN2_STOP` at `APB1FZR1` 26 and `DBG_I2C4_STOP`
+//! at `APB1FZR2` 1, both for the L49x/L4Ax only, which this variant does not
+//! decode). Each of the four registers is "Power on reset (POR): 0x0000 0000"
+//! and "System reset: not affected", which is the rule the other variants
+//! follow. §48.6.1 gives the identifiers: "0x415 for STM32L47x/L48x devices",
+//! the `l4` default `DEV_ID`, and `REV_ID` "0x1000: Rev 1", "0x1001: Rev 2",
+//! "0x1003: Rev 3", "0x1007: Rev 4" — the default is Rev 1, and a board that
+//! models a later die says `rev-id`.
 //!
 //! # The freeze pins
 //!
@@ -223,8 +222,8 @@ const OFFSETS_L4: [u64; 4] = [0x04, 0x08, 0x0c, 0x10];
 /// the register, ORed together.
 const WRITE_MASK_L4: [u32; 4] = [0x0000_00e7, 0x82e0_1c3f, 0x0000_0020, 0x0007_2800];
 
-/// The `l4` default `DEV_ID`. See the module documentation for how little
-/// stands behind it.
+/// The `l4` default `DEV_ID`: "0x415 for STM32L47x/L48x devices" (RM0351
+/// Rev 11 §48.6.1).
 const L4_DEV_ID: u64 = 0x415;
 
 /// `DEV_ID` of a WB55 or WB35 (RM0434 §41.8.1).
@@ -981,7 +980,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "IDCODE.DEV_ID, twelve bits: 0x413 on an F405/407/415/417 (the f4 default), \
                       0x482 on a U575/U585 (the u5 default), 0x495 on a WB55/WB35 (the wb \
-                      default); the l4 default, 0x415, is unverified",
+                      default), 0x415 on an L47x/L48x (the l4 default)",
         },
         PropertySpec {
             name: "rev-id",
@@ -995,7 +994,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "register file: f4 (default; RM0090, at 0xE0042000), u5 (RM0456, at \
-                      0xE0044000), wb (RM0434, at 0xE0042000) or l4 (stm32l476xx.h, at \
+                      0xE0044000), wb (RM0434, at 0xE0042000) or l4 (RM0351, at \
                       0xE0042000)",
         },
     ],

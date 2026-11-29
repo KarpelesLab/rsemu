@@ -66,10 +66,16 @@
 //! `HAL_GPIO_Init` for every pin it puts in analog mode on these parts and
 //! clears it in `HAL_GPIO_DeInit` (`stm32l4xx_hal_gpio.c` v1.13.6,
 //! BSD-3-Clause), so a port without it takes a BusFault from an ordinary
-//! `GPIO_MODE_ANALOG` init. It is not frozen by `LCKR` here. **RM0351 was not
-//! available when this was written**: that `LCKR` leaves it alone, and its
-//! reset value of zero (ST's `STM32L4x6.svd`), are unchecked against the
-//! manual.
+//! `GPIO_MODE_ANALOG` init. RM0351 Rev 11 §8.5.12 has it at "Address offset:
+//! 0x2C", "Reset value: 0x0000 0000", with the footnote "This register is only
+//! applicable to STM32L47x/L48x devices". It is not frozen by `LCKR`: §8.4.6
+//! lists what is — "The frozen registers are GPIOx_MODER, GPIOx_OTYPER,
+//! GPIOx_OSPEEDR, GPIOx_PUPDR, GPIOx_AFRL and GPIOx_AFRH."
+//!
+//! The ports' reset values are the board's, from RM0351 Rev 11 §8.5.1–§8.5.4:
+//! `MODER` `0xABFF_FFFF` (A), `0xFFFF_FEBF` (B), `0xFFFF_FFFF` (C–G) and
+//! `0x0000_000F` (H, "On STM32L47x/L48x"); `OSPEEDR` `0x0C00_0000` (A);
+//! `PUPDR` `0x6400_0000` (A), `0x0000_0100` (B); zero elsewhere.
 //!
 //! `BSRR` is the interesting one and the reason the port is usable from an
 //! interrupt handler: a write of `1 << n` sets pin *n*, a write of
