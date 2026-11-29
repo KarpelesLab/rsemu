@@ -153,13 +153,12 @@ fn the_board_realizes_with_the_memory_map_the_header_gives_it() {
     assert!(try_rd(&m, 0xE004_2014).is_none());
 
     // What has no class is not mapped, so firmware that needs it finds out:
-    // ADC1, CAN1, LPTIM1, QUADSPI, the OTG FS core and the firewall.
+    // ADC1, CAN1, LPTIM1, QUADSPI and the firewall.
     for (addr, what) in [
         (0x5004_0000u64, "ADC1"),
         (0x4000_6400, "CAN1"),
         (0x4000_7C00, "LPTIM1"),
         (0xA000_1000, "QUADSPI"),
-        (0x5000_0000, "USB OTG FS"),
         (0x4001_1C00, "FIREWALL"),
     ] {
         assert!(try_rd(&m, addr).is_none(), "{what} at {addr:#x}");
@@ -659,4 +658,784 @@ fn the_serial_buses_and_the_card_host_are_placed_gated_and_take_an_init() {
     // LPUART1's BRR is twenty bits wide: 256 × 80 MHz / 115200 fits.
     wr(&m, LPUART1 + 0x0C, 177_778);
     assert_eq!(rd(&m, LPUART1 + 0x0C), 177_778);
+}
+
+// ---------------------------------------------------------------------------
+// USB OTG FS (RM0351 Rev 11 §47)
+// ---------------------------------------------------------------------------
+
+/// The OTG_FS block as a guest device stack drives it, and the host on the
+/// other end of the cable.
+///
+/// There is no firmware image here: the device side is played over the
+/// board's bus, one ordinary register access at a time, and what it writes is
+/// what ST's low-level driver writes — `USB_CoreInit`, `USB_SetCurrentMode`,
+/// `USB_DevInit`, `USB_DevConnect`, the `USBRST` and `ENUMDNE` branches of
+/// `HAL_PCD_IRQHandler`, `USB_EP0_OutStart`, `USB_EPStartXfer`,
+/// `PCD_WriteEmptyTxFifo` and `USB_SetDevAddress` (stm32l4xx-hal-driver
+/// v1.13.6, BSD-3-Clause; read for the sequence, not copied) — in the order
+/// RM0351 §47.16.3 and §47.16.5 give. The host side is the named USB bus
+/// `usb`, which the test opens and puts tokens on.
+///
+/// Offsets are `USB_OTG_GlobalTypeDef`'s and the `USB_OTG_*_BASE` definitions
+/// of `stm32l476xx.h`; bit positions are its `USB_OTG_*_Pos`.
+mod otg_fs {
+    use super::*;
+    use rsemu::bus::usb::{DeviceAddress, SetupPacket, Status, UsbBus, buses};
+
+    /// `USB_OTG_FS_PERIPH_BASE`.
+    const OTG: u64 = 0x5000_0000;
+    const GOTGCTL: u64 = OTG;
+    const GAHBCFG: u64 = OTG + 0x008;
+    const GUSBCFG: u64 = OTG + 0x00C;
+    const GRSTCTL: u64 = OTG + 0x010;
+    const GINTSTS: u64 = OTG + 0x014;
+    const GINTMSK: u64 = OTG + 0x018;
+    const GRXSTSP: u64 = OTG + 0x020;
+    const GRXFSIZ: u64 = OTG + 0x024;
+    const DIEPTXF0: u64 = OTG + 0x028;
+    const GCCFG: u64 = OTG + 0x038;
+    const CID: u64 = OTG + 0x03C;
+    const HPTXFSIZ: u64 = OTG + 0x100;
+    const DIEPTXF1: u64 = OTG + 0x104;
+    /// `USB_OTG_DEVICE_BASE`.
+    const DCFG: u64 = OTG + 0x800;
+    const DCTL: u64 = OTG + 0x804;
+    const DSTS: u64 = OTG + 0x808;
+    const DIEPMSK: u64 = OTG + 0x810;
+    const DOEPMSK: u64 = OTG + 0x814;
+    const DAINT: u64 = OTG + 0x818;
+    const DAINTMSK: u64 = OTG + 0x81C;
+    const DIEPEMPMSK: u64 = OTG + 0x834;
+    /// `USB_OTG_IN_ENDPOINT_BASE` and `USB_OTG_OUT_ENDPOINT_BASE`; endpoint
+    /// *n* is `0x20 * n` further on.
+    const DIEPCTL0: u64 = OTG + 0x900;
+    const DIEPINT0: u64 = OTG + 0x908;
+    const DIEPTSIZ0: u64 = OTG + 0x910;
+    const DTXFSTS0: u64 = OTG + 0x918;
+    const DOEPCTL0: u64 = OTG + 0xB00;
+    const DOEPINT0: u64 = OTG + 0xB08;
+    const DOEPTSIZ0: u64 = OTG + 0xB10;
+    /// `USB_OTG_PCGCCTL_BASE`.
+    const PCGCCTL: u64 = OTG + 0xE00;
+    /// `USB_OTG_FIFO_BASE`: endpoint zero's push and pop window.
+    const FIFO0: u64 = OTG + 0x1000;
+
+    const PHYSEL: u64 = 1 << 6;
+    const FHMOD: u64 = 1 << 29;
+    const FDMOD: u64 = 1 << 30;
+    const CSRST: u64 = 1;
+    const RXFFLSH: u64 = 1 << 4;
+    const TXFFLSH: u64 = 1 << 5;
+    const AHBIDL: u64 = 1 << 31;
+    const PWRDWN: u64 = 1 << 16;
+    const VBDEN: u64 = 1 << 21;
+    const BVALOEN: u64 = 1 << 6;
+    const BVALOVAL: u64 = 1 << 7;
+    const BSVLD: u64 = 1 << 19;
+    /// `GOTGCTL.ASVLD`: "A-session valid … Only accessible in host mode"
+    /// (RM0351 §47.15.1).
+    const ASVLD: u64 = 1 << 18;
+    /// `GINTSTS.SRQINT`: "In device mode, this interrupt is asserted when
+    /// VBUS is in the valid range for a B-peripheral device" (§47.15.6).
+    const SRQINT: u64 = 1 << 30;
+    /// `GINTSTS.OTGINT`, and `GOTGINT` with its `SEDET`: "Session end
+    /// detected" (§47.15.2).
+    const OTGINT: u64 = 1 << 2;
+    const GOTGINT: u64 = OTG + 0x004;
+    const SEDET: u64 = 1 << 2;
+    const SDIS: u64 = 1 << 1;
+    const CGINAK: u64 = 1 << 8;
+    const CMOD: u64 = 1;
+    const MMIS: u64 = 1 << 1;
+    const RXFLVL: u64 = 1 << 4;
+    const USBRST: u64 = 1 << 12;
+    const ENUMDNE: u64 = 1 << 13;
+    const IEPINT: u64 = 1 << 18;
+    const OEPINT: u64 = 1 << 19;
+    const XFRC: u64 = 1;
+    const STUP: u64 = 1 << 3;
+    const TXFE: u64 = 1 << 7;
+    const STALL: u64 = 1 << 21;
+    const CNAK: u64 = 1 << 26;
+    const SNAK: u64 = 1 << 27;
+    const EPENA: u64 = 1 << 31;
+    /// `GRXSTSP.PKTSTS` (RM0351 §47.15.10): "0011: OUT transfer completed",
+    /// "0100: SETUP transaction completed", "0110: SETUP data packet
+    /// received".
+    const STS_OUT_DONE: u64 = 0b0011;
+    const STS_SETUP_DONE: u64 = 0b0100;
+    const STS_SETUP_DATA: u64 = 0b0110;
+
+    /// `RCC_AHB2RSTR`.
+    const RCC_AHB2RSTR: u64 = RCC + 0x2C;
+    /// `RCC_AHB2ENR_OTGFSEN_Pos` and `RCC_AHB2RSTR_OTGFSRST_Pos`.
+    const OTGFS_BIT: u64 = 1 << 12;
+    /// `PWR_CR2`, and `PWR_CR2_USV_Pos`.
+    const PWR_CR2: u64 = 0x4000_7004;
+    const USV: u64 = 1 << 10;
+
+    /// The device descriptor **the firmware** answers with. Nothing in the
+    /// emulator knows these bytes: they go out because the test, playing the
+    /// firmware, pushed them into endpoint zero's FIFO.
+    const DEVICE: [u8; 18] = [
+        18, 0x01, 0x00, 0x02, 0x02, 0x00, 0x00, 64, 0x83, 0x04, 0x40, 0x57, 0x00, 0x02, 1, 2, 3, 1,
+    ];
+    /// The first nine bytes of its configuration descriptor: one interface,
+    /// self-powered, 100 mA.
+    const CONFIG: [u8; 9] = [9, 0x02, 32, 0, 1, 1, 0, 0xC0, 50];
+
+    /// The board idling, and the far end of its USB cable.
+    fn board() -> (Machine, Arc<UsbBus>) {
+        board_running(&IDLE)
+    }
+
+    /// The board running `image`, and the far end of its USB cable.
+    fn board_running(image: &[u8]) -> (Machine, Arc<UsbBus>) {
+        let entry = catalog::machine(BOARD).expect("this build ships the board");
+        let mut options = catalog::build_options().expect("the catalog agrees with itself");
+        options.realize.media.insert("firmware", image.to_vec());
+        let registry = catalog::registry().expect("a registry");
+        let m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
+            .unwrap_or_else(|e| panic!("{BOARD} does not realize: {e}"));
+        let bus = buses::get(&options.realize.hosts, "usb")
+            .expect("the host table")
+            .expect("the board opened the `usb` bus");
+        (m, bus)
+    }
+
+    fn set(m: &Machine, addr: u64, bits: u64) {
+        wr(m, addr, rd(m, addr) | bits);
+    }
+
+    fn clear(m: &Machine, addr: u64, bits: u64) {
+        wr(m, addr, rd(m, addr) & !bits);
+    }
+
+    /// What a board's `HAL_PCD_MspInit` does before the block is touched:
+    /// the VDDUSB supply-valid bit, then the block's clock.
+    fn power_and_clock(m: &Machine) {
+        set(m, RCC_APB1ENR1, 1 << 28); // PWREN
+        set(m, PWR_CR2, USV);
+        set(m, RCC_AHB2ENR, OTGFS_BIT);
+    }
+
+    /// `USB_FlushTxFifo(num)`.
+    fn flush_tx(m: &Machine, num: u64) {
+        assert_ne!(rd(m, GRSTCTL) & AHBIDL, 0, "the AHB master is idle");
+        wr(m, GRSTCTL, TXFFLSH | num << 6);
+        assert_eq!(rd(m, GRSTCTL) & TXFFLSH, 0, "TXFFLSH self-clears");
+    }
+
+    /// `USB_CoreInit`, `USB_SetCurrentMode(USB_DEVICE_MODE)`, `USB_DevInit`
+    /// with V<sub>BUS</sub> sensing off and six endpoints, the FIFO sizing of
+    /// `HAL_PCDEx_SetRxFiFo`/`SetTxFiFo`, and everything of `HAL_PCD_Start`
+    /// but the connect.
+    fn init(m: &Machine) {
+        // USB_CoreInit: select the FS PHY, core soft reset, PHY out of
+        // power-down.
+        set(m, GUSBCFG, PHYSEL);
+        assert_ne!(rd(m, GRSTCTL) & AHBIDL, 0);
+        set(m, GRSTCTL, CSRST);
+        assert_eq!(rd(m, GRSTCTL) & CSRST, 0, "CSRST self-clears");
+        set(m, GCCFG, PWRDWN);
+        // USB_SetCurrentMode: force device mode and wait for it.
+        clear(m, GUSBCFG, FHMOD | FDMOD);
+        set(m, GUSBCFG, FDMOD);
+        assert_eq!(rd(m, GINTSTS) & CMOD, 0, "CMOD: device mode");
+        // USB_DevInit.
+        for i in 0..15 {
+            wr(m, DIEPTXF1 + 4 * i, 0);
+        }
+        set(m, DCTL, SDIS);
+        clear(m, GCCFG, VBDEN);
+        set(m, GOTGCTL, BVALOEN);
+        set(m, GOTGCTL, BVALOVAL);
+        wr(m, PCGCCTL, 0);
+        set(m, DCFG, 3); // USB_SetDevSpeed(USB_OTG_SPEED_FULL)
+        flush_tx(m, 0x10);
+        wr(m, GRSTCTL, RXFFLSH);
+        assert_eq!(rd(m, GRSTCTL) & RXFFLSH, 0, "RXFFLSH self-clears");
+        wr(m, DIEPMSK, 0);
+        wr(m, DOEPMSK, 0);
+        wr(m, DAINTMSK, 0);
+        for ep in 0..6 {
+            assert_eq!(rd(m, DIEPCTL0 + 0x20 * ep) & EPENA, 0);
+            wr(m, DIEPCTL0 + 0x20 * ep, 0);
+            wr(m, DIEPTSIZ0 + 0x20 * ep, 0);
+            wr(m, DIEPINT0 + 0x20 * ep, 0xFB7F);
+            assert_eq!(rd(m, DOEPCTL0 + 0x20 * ep) & EPENA, 0);
+            wr(m, DOEPCTL0 + 0x20 * ep, 0);
+            wr(m, DOEPTSIZ0 + 0x20 * ep, 0);
+            wr(m, DOEPINT0 + 0x20 * ep, 0xFB7F);
+        }
+        wr(m, GINTMSK, 0);
+        wr(m, GINTSTS, 0xBFFF_FFFF);
+        // RXFLVLM; then USBSUSPM, USBRST, ENUMDNEM, IEPINT, OEPINT,
+        // IISOIXFRM, PXFRM_IISOOXFRM and WUIM.
+        set(m, GINTMSK, RXFLVL);
+        set(
+            m,
+            GINTMSK,
+            1 << 11 | USBRST | ENUMDNE | IEPINT | OEPINT | 1 << 20 | 1 << 21 | 1 << 31,
+        );
+        // HAL_PCDEx_SetRxFiFo(0x80), HAL_PCDEx_SetTxFiFo(0, 0x40).
+        wr(m, GRXFSIZ, 0x80);
+        wr(m, DIEPTXF0, 0x40 << 16 | 0x80);
+        // __HAL_PCD_ENABLE: GAHBCFG.GINT.
+        set(m, GAHBCFG, 1);
+    }
+
+    /// `USB_DevConnect`.
+    fn connect(m: &Machine) {
+        clear(m, PCGCCTL, 0x3);
+        clear(m, DCTL, SDIS);
+    }
+
+    /// `USB_EP0_OutStart`: one packet, 24 bytes, three setup packets.
+    fn ep0_out_start(m: &Machine) {
+        wr(m, DOEPTSIZ0, 0);
+        set(m, DOEPTSIZ0, 1 << 19);
+        set(m, DOEPTSIZ0, 3 * 8);
+        set(m, DOEPTSIZ0, 3 << 29);
+    }
+
+    /// The `USBRST` and `ENUMDNE` branches of `HAL_PCD_IRQHandler`.
+    fn on_reset(m: &Machine) {
+        let pending = rd(m, GINTSTS);
+        assert_ne!(pending & USBRST, 0, "GINTSTS.USBRST");
+        assert_ne!(pending & ENUMDNE, 0, "GINTSTS.ENUMDNE");
+        clear(m, DCTL, 1); // RWUSIG
+        flush_tx(m, 0x10);
+        for ep in 0..6 {
+            wr(m, DIEPINT0 + 0x20 * ep, 0xFB7F);
+            clear(m, DIEPCTL0 + 0x20 * ep, STALL);
+            wr(m, DOEPINT0 + 0x20 * ep, 0xFB7F);
+            clear(m, DOEPCTL0 + 0x20 * ep, STALL);
+            set(m, DOEPCTL0 + 0x20 * ep, SNAK);
+        }
+        set(m, DAINTMSK, 0x10001);
+        // STUPM, XFRCM, EPDM, OTEPSPRM, NAKM; then TOM, XFRCM, EPDM.
+        set(m, DOEPMSK, STUP | XFRC | 1 << 1 | 1 << 5 | 1 << 13);
+        set(m, DIEPMSK, 1 << 3 | XFRC | 1 << 1);
+        clear(m, DCFG, 0x7f << 4);
+        ep0_out_start(m);
+        wr(m, GINTSTS, USBRST);
+        // ENUMDNE: USB_ActivateSetup, then the speed.
+        clear(m, DIEPCTL0, 0x7ff);
+        set(m, DCTL, CGINAK);
+        assert_eq!(
+            rd(m, DSTS) >> 1 & 3,
+            3,
+            "DSTS.ENUMSPD: \"11: Full speed using embedded FS PHY\" (§47.15.37)"
+        );
+        wr(m, GINTSTS, ENUMDNE);
+    }
+
+    /// The `RXFLVL` branch: one status word, and the bytes behind it.
+    fn pop(m: &Machine) -> Option<(u64, u64, Vec<u8>)> {
+        if rd(m, GINTSTS) & RXFLVL == 0 {
+            return None;
+        }
+        let status = rd(m, GRXSTSP);
+        let count = (status >> 4 & 0x7ff) as usize;
+        let mut bytes = Vec::new();
+        for _ in 0..count.div_ceil(4) {
+            bytes.extend_from_slice(&(rd(m, FIFO0) as u32).to_le_bytes());
+        }
+        bytes.truncate(count);
+        Some((status >> 17 & 0xf, status & 0xf, bytes))
+    }
+
+    /// A setup packet, the way the handler takes one: the data word, the
+    /// "setup stage done" word, then `DOEPINT0.STUP` through `DAINT`.
+    fn take_setup(m: &Machine) -> Vec<u8> {
+        let (kind, ep, bytes) = pop(m).expect("RXFLVL: the setup packet");
+        assert_eq!((kind, ep), (STS_SETUP_DATA, 0));
+        let (kind, ep, rest) = pop(m).expect("RXFLVL: setup stage done");
+        assert_eq!((kind, ep, rest.len()), (STS_SETUP_DONE, 0, 0));
+        assert_ne!(rd(m, GINTSTS) & OEPINT, 0, "GINTSTS.OEPINT");
+        assert_ne!(rd(m, DAINT) & 1 << 16, 0, "DAINT: OUT endpoint 0");
+        assert_ne!(rd(m, DOEPINT0) & STUP, 0, "DOEPINT0.STUP");
+        wr(m, DOEPINT0, STUP);
+        assert_eq!(
+            rd(m, GINTSTS) & OEPINT,
+            0,
+            "and clearing it clears the tree"
+        );
+        bytes
+    }
+
+    /// `USB_EPStartXfer` for an `IN` on endpoint zero, and — for a transfer
+    /// with bytes in it — `PCD_WriteEmptyTxFifo` from the `TXFE` interrupt.
+    fn ep0_send(m: &Machine, bytes: &[u8]) {
+        clear(m, DIEPTSIZ0, 0x7_ffff);
+        clear(m, DIEPTSIZ0, 0x3ff << 19);
+        set(m, DIEPTSIZ0, 1 << 19);
+        set(m, DIEPTSIZ0, bytes.len() as u64);
+        set(m, DIEPCTL0, CNAK | EPENA);
+        if bytes.is_empty() {
+            return;
+        }
+        set(m, DIEPEMPMSK, 1);
+        assert_ne!(rd(m, GINTSTS) & IEPINT, 0, "GINTSTS.IEPINT, from TXFE");
+        assert_ne!(rd(m, DIEPINT0) & TXFE, 0, "DIEPINT0.TXFE");
+        assert!(rd(m, DTXFSTS0) & 0xffff >= bytes.len().div_ceil(4) as u64);
+        for word in bytes.chunks(4) {
+            let mut full = [0u8; 4];
+            full[..word.len()].copy_from_slice(word);
+            wr(m, FIFO0, u64::from(u32::from_le_bytes(full)));
+        }
+        clear(m, DIEPEMPMSK, 1);
+    }
+
+    /// The `IEPINT` branch once the host has taken the packet.
+    fn ep0_sent(m: &Machine) {
+        assert_ne!(rd(m, GINTSTS) & IEPINT, 0, "GINTSTS.IEPINT");
+        assert_ne!(rd(m, DAINT) & 1, 0, "DAINT: IN endpoint 0");
+        assert_ne!(rd(m, DIEPINT0) & XFRC, 0, "DIEPINT0.XFRC");
+        wr(m, DIEPINT0, XFRC);
+        assert_eq!(rd(m, DIEPCTL0) & EPENA, 0, "the core cleared EPENA");
+    }
+
+    /// `USB_EPStartXfer` for the zero-length status `OUT` of a control read.
+    fn ep0_expect_status(m: &Machine) {
+        clear(m, DOEPTSIZ0, 0x7_ffff);
+        clear(m, DOEPTSIZ0, 0x3ff << 19);
+        set(m, DOEPTSIZ0, 64);
+        set(m, DOEPTSIZ0, 1 << 19);
+        set(m, DOEPCTL0, CNAK | EPENA);
+    }
+
+    /// The status stage arrived: drain the FIFO, acknowledge `XFRC`, and get
+    /// ready for the next setup packet.
+    fn ep0_status_done(m: &Machine) {
+        let mut done = false;
+        while let Some((kind, ep, bytes)) = pop(m) {
+            assert_eq!((ep, bytes.len()), (0, 0));
+            done |= kind == STS_OUT_DONE;
+        }
+        assert!(done, "GRXSTSP: OUT transfer completed");
+        assert_ne!(rd(m, DOEPINT0) & XFRC, 0, "DOEPINT0.XFRC");
+        wr(m, DOEPINT0, XFRC);
+        ep0_out_start(m);
+    }
+
+    /// A standard device-to-host `GET_DESCRIPTOR` (USB 2.0 §9.4.3).
+    fn get_descriptor(kind: u8, length: u16) -> SetupPacket {
+        SetupPacket {
+            request_type: 0x80,
+            request: 0x06,
+            value: u16::from(kind) << 8,
+            index: 0,
+            length,
+        }
+    }
+
+    /// One control read, both ends: the host's three stages and the
+    /// firmware's answer to each. Returns what the host received.
+    fn control_read(
+        m: &Machine,
+        bus: &UsbBus,
+        at: DeviceAddress,
+        request: SetupPacket,
+        reply: &[u8],
+    ) -> Vec<u8> {
+        assert_eq!(bus.setup(at, 0, request), Status::Ack, "SETUP is ACKed");
+        assert_eq!(take_setup(m), request.encode(), "the firmware read it");
+        let mut data = [0u8; 64];
+        assert_eq!(
+            bus.read(at, 0, &mut data).status,
+            Status::Nak,
+            "IN before the firmware has answered: NAK"
+        );
+        ep0_send(m, reply);
+        let got = bus.read(at, 0, &mut data);
+        assert_eq!(got.status, Status::Ack, "IN: the data stage");
+        ep0_sent(m);
+        ep0_expect_status(m);
+        assert_eq!(bus.write(at, 0, &[]).status, Status::Ack, "OUT: status");
+        ep0_status_done(m);
+        data[..got.len as usize].to_vec()
+    }
+
+    #[test]
+    fn the_otg_fs_is_placed_gated_and_resets_as_rm0351_says() {
+        let (m, _bus) = board();
+        // RM0351 Table 1: "0x5000 0000 - 0x5003 FFFF 256 KB OTG_FS". Nothing
+        // has a class at the ADC's 0x5004 0000, the next thing up.
+        assert!(try_rd(&m, OTG).is_some(), "it no longer BusFaults");
+        assert!(try_rd(&m, OTG + 0x3_FFFC).is_some(), "its last word");
+        assert!(try_rd(&m, OTG + 0x4_0000).is_none());
+
+        // RCC_AHB2ENR.OTGFSEN resets clear: the block reads zero and keeps
+        // nothing.
+        assert_eq!(rd(&m, GUSBCFG), 0, "gated");
+        wr(&m, GINTMSK, 0xFFFF_FFFF);
+        set(&m, RCC_AHB2ENR, OTGFS_BIT);
+        assert_eq!(rd(&m, GINTMSK), 0, "the gated write was lost");
+
+        // The reset values, each from its register's section of §47.15.
+        for (name, addr, value) in [
+            ("GUSBCFG", GUSBCFG, 0x0000_1440),
+            ("GRSTCTL", GRSTCTL, 0x8000_0000),
+            ("GRXFSIZ", GRXFSIZ, 0x0000_0200),
+            ("DIEPTXF0", DIEPTXF0, 0x0200_0200),
+            ("CID", CID, 0x0000_2000),
+            ("HPTXFSIZ", HPTXFSIZ, 0x0200_0400),
+            ("DIEPTXF1", DIEPTXF1, 0x0200_0400),
+            ("DIEPTXF5", DIEPTXF1 + 16, 0x0200_0C00),
+            ("GCCFG", GCCFG, 0),
+        ] {
+            assert_eq!(rd(&m, addr), value, "{name}");
+        }
+        // No role forced: this model comes up a host (the ID pin is not
+        // modelled), so the device block is the other role's until FDMOD.
+        assert_eq!(rd(&m, GINTSTS) & CMOD, CMOD);
+        set(&m, GUSBCFG, FDMOD);
+        assert_eq!(rd(&m, DCTL), 0x0000_0002, "DCTL: soft-disconnected");
+        // Six endpoints (Table 322): endpoint 5 keeps a packet size, and
+        // there is no endpoint 6.
+        wr(&m, DIEPCTL0 + 0x20 * 5, 64);
+        assert_eq!(rd(&m, DIEPCTL0 + 0x20 * 5), 64);
+        wr(&m, DIEPCTL0 + 0x20 * 6, 64);
+        assert_eq!(rd(&m, DIEPCTL0 + 0x20 * 6), 0);
+
+        // PWR_CR2.USV is stored (RM0351 §5.4.2), and gates nothing here.
+        set(&m, RCC_APB1ENR1, 1 << 28);
+        set(&m, PWR_CR2, USV);
+        assert_eq!(rd(&m, PWR_CR2) & USV, USV);
+
+        // RCC_AHB2RSTR.OTGFSRST: the register file goes back, and the block
+        // is deaf while the bit stands.
+        wr(&m, GINTMSK, 0x0000_3000);
+        set(&m, RCC_AHB2RSTR, OTGFS_BIT);
+        assert_eq!(rd(&m, GUSBCFG), 0, "held in reset");
+        clear(&m, RCC_AHB2RSTR, OTGFS_BIT);
+        assert_eq!(rd(&m, GINTMSK), 0);
+        assert_eq!(rd(&m, GUSBCFG), 0x0000_1440);
+    }
+
+    #[test]
+    fn the_otg_fs_stays_off_the_bus_without_its_phy_or_a_b_session() {
+        let (m, bus) = board();
+        power_and_clock(&m);
+        set(&m, GUSBCFG, FDMOD);
+        clear(&m, DCTL, SDIS);
+        assert!(!bus.connected(0), "GCCFG.PWRDWN is clear: no transceiver");
+        set(&m, GCCFG, PWRDWN);
+        assert!(!bus.connected(0), "no VBDEN and no override: no B-session");
+        assert_eq!(rd(&m, GOTGCTL) & (BSVLD | ASVLD), 0, "no session valid");
+        assert_eq!(rd(&m, GINTSTS) & SRQINT, 0, "and none announced");
+        // A host resetting the port reaches nobody: no USBRST.
+        bus.reset_port(0);
+        bus.set_enabled(0, true);
+        assert_eq!(rd(&m, GINTSTS) & (USBRST | ENUMDNE), 0);
+
+        set(&m, GOTGCTL, BVALOEN | BVALOVAL);
+        assert_eq!(rd(&m, GOTGCTL) & BSVLD, BSVLD);
+        assert_eq!(rd(&m, GINTSTS) & SRQINT, SRQINT, "GINTSTS.SRQINT");
+        assert!(bus.connected(0));
+        wr(&m, GINTSTS, SRQINT);
+        // The other route: the comparators, with a cable assumed.
+        wr(&m, GOTGCTL, 0);
+        assert!(!bus.connected(0));
+        assert_eq!(rd(&m, GOTGINT) & SEDET, SEDET, "GOTGINT.SEDET");
+        assert_eq!(rd(&m, GINTSTS) & OTGINT, OTGINT, "GINTSTS.OTGINT");
+        set(&m, GCCFG, VBDEN);
+        assert!(bus.connected(0));
+        assert_eq!(rd(&m, GINTSTS) & SRQINT, SRQINT);
+        // And now the host's reset arrives.
+        bus.reset_port(0);
+        assert_eq!(rd(&m, GINTSTS) & (USBRST | ENUMDNE), USBRST | ENUMDNE);
+        // Pulling the block's reset is a disconnect the host sees.
+        set(&m, RCC_AHB2RSTR, OTGFS_BIT);
+        assert!(!bus.connected(0));
+    }
+
+    #[test]
+    fn the_otg_fs_enumerates_as_a_full_speed_device() {
+        let (m, bus) = board();
+        assert!(!bus.connected(0), "nothing on the bus out of reset");
+        power_and_clock(&m);
+        init(&m);
+        assert!(!bus.connected(0), "initialised, soft-disconnected");
+        connect(&m);
+        assert!(bus.connected(0), "DCTL.SDIS clear: the pull-up is on");
+        assert_eq!(
+            bus.speed(0),
+            Some(rsemu::bus::usb::Speed::Full),
+            "a full-speed device"
+        );
+
+        // The host resets the port and enables it.
+        bus.reset_port(0);
+        bus.set_enabled(0, true);
+        on_reset(&m);
+
+        // GET_DESCRIPTOR(DEVICE), 64 bytes asked for, at the default address.
+        let zero = DeviceAddress::DEFAULT;
+        let got = control_read(&m, &bus, zero, get_descriptor(1, 64), &DEVICE);
+        assert_eq!(got, DEVICE, "the eighteen bytes the firmware pushed");
+
+        // SET_ADDRESS(5): no data stage; the status stage is an IN.
+        let five = DeviceAddress(5);
+        let request = SetupPacket {
+            request_type: 0x00,
+            request: 0x05,
+            value: 5,
+            index: 0,
+            length: 0,
+        };
+        assert_eq!(bus.setup(zero, 0, request), Status::Ack);
+        assert_eq!(take_setup(&m), [0x00, 0x05, 0x05, 0x00, 0, 0, 0, 0]);
+        // USB_SetDevAddress, then the zero-length status packet (RM0351
+        // §47.16.5, "Endpoint initialization on SetAddress command").
+        clear(&m, DCFG, 0x7f << 4);
+        set(&m, DCFG, 5 << 4);
+        ep0_send(&m, &[]);
+        let mut none = [0u8; 64];
+        assert_eq!(
+            bus.read(five, 0, &mut none).status,
+            Status::NoDevice,
+            "not at 5 until the status stage has gone out"
+        );
+        let status = bus.read(zero, 0, &mut none);
+        assert_eq!((status.status, status.len), (Status::Ack, 0));
+        ep0_sent(&m);
+        ep0_out_start(&m);
+        assert_eq!(
+            bus.setup(zero, 0, get_descriptor(1, 18)),
+            Status::NoDevice,
+            "address zero is vacated"
+        );
+
+        // One more control read, at the new address.
+        let got = control_read(&m, &bus, five, get_descriptor(2, 9), &CONFIG);
+        assert_eq!(got, CONFIG);
+        // And the device descriptor again, as a host does once addressed.
+        let got = control_read(&m, &bus, five, get_descriptor(1, 18), &DEVICE);
+        assert_eq!(got, DEVICE);
+
+        assert_eq!(
+            rd(&m, GINTSTS) & MMIS,
+            0,
+            "none of that touched a host-mode register"
+        );
+    }
+
+    /// Enables `OTG_FS_IRQn` in the NVIC and waits; the handler records what
+    /// `OTG_GINTSTS` held, masks the block's interrupts so that the level
+    /// drops, and counts.
+    ///
+    /// ```text
+    /// 160: 4802  reset: ldr r0, =0xe000e108   @ NVIC_ISER2: interrupts 64 to 95
+    /// 162: 2108       movs  r1, #8
+    /// 164: 6001       str   r1, [r0, #0]      @ enable interrupt 67, OTG_FS_IRQn
+    /// 166: bf30  idle: wfi
+    /// 168: e7fd       b     idle
+    /// 16c: literal pool
+    ///
+    /// 180: 4804  otg: ldr   r0, =0x50000014   @ OTG_GINTSTS
+    /// 182: 6801       ldr   r1, [r0, #0]
+    /// 184: 4a04       ldr   r2, =0x20000100
+    /// 186: 6051       str   r1, [r2, #4]      @ SRAM1 + 0x104: what was pending
+    /// 188: 2100       movs  r1, #0
+    /// 18a: 6041       str   r1, [r0, #4]      @ OTG_GINTMSK = 0: the line drops
+    /// 18c: 6811       ldr   r1, [r2, #0]
+    /// 18e: 3101       adds  r1, #1
+    /// 190: 6011       str   r1, [r2, #0]      @ SRAM1 + 0x100: how many times
+    /// 192: 4770       bx    lr
+    /// 194: literal pool
+    /// ```
+    const OTG_IRQ_CODE: [u8; 60] = [
+        0x02, 0x48, 0x08, 0x21, 0x01, 0x60, 0x30, 0xbf, 0xfd, 0xe7, 0x00, 0xbf, //
+        0x08, 0xe1, 0x00, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x48, 0x01, 0x68, //
+        0x04, 0x4a, 0x51, 0x60, 0x00, 0x21, 0x41, 0x60, 0x11, 0x68, 0x01, 0x31, //
+        0x11, 0x60, 0x70, 0x47, 0x14, 0x00, 0x00, 0x50, 0x00, 0x01, 0x00, 0x20, //
+    ];
+
+    /// [`OTG_IRQ_CODE`] at `0x160` under its vector table: SP, reset, and the
+    /// handler at exception 16 + `OTG_FS_IRQn` (67) — offset `0x14C`, where
+    /// RM0351 Table 61 puts "OTG_FS global interrupt".
+    fn otg_irq_image() -> Vec<u8> {
+        let mut image = vec![0u8; 0x160];
+        let mut vector = |n: usize, value: u32| {
+            image[4 * n..4 * n + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        vector(0, STACK);
+        vector(1, 0x0800_0161);
+        vector(16 + 67, 0x0800_0181);
+        image.extend_from_slice(&OTG_IRQ_CODE);
+        image
+    }
+
+    #[test]
+    fn a_usb_reset_interrupts_the_core_on_vector_67() {
+        const COUNT: u64 = 0x2000_0100;
+        const SEEN: u64 = 0x2000_0104;
+        let (mut m, bus) = board_running(&otg_irq_image());
+        power_and_clock(&m);
+        init(&m);
+        connect(&m);
+        run_ms(&mut m, 5);
+        assert_eq!(rd(&m, COUNT), 0, "connected, and nothing to report yet");
+
+        bus.reset_port(0);
+        run_ms(&mut m, 5);
+        assert_eq!(rd(&m, COUNT), 1, "the handler at 0x14C ran, once");
+        assert_eq!(
+            rd(&m, SEEN) & (USBRST | ENUMDNE),
+            USBRST | ENUMDNE,
+            "and found USBRST and ENUMDNE in OTG_GINTSTS"
+        );
+        assert_eq!(rd(&m, GINTMSK), 0, "it masked the block");
+
+        // GAHBCFG.GINT is the gate on the line: with it clear a second reset
+        // interrupts nobody, however the mask stands.
+        clear(&m, GAHBCFG, 1);
+        wr(&m, GINTMSK, USBRST | ENUMDNE);
+        bus.reset_port(0);
+        run_ms(&mut m, 5);
+        assert_eq!(rd(&m, COUNT), 1);
+    }
+
+    /// The other bring-up: V<sub>BUS</sub> sensing **on**, which is
+    /// `USB_DevInit` with `vbus_sensing_enable` set and what a downstream
+    /// STM32L476 firmware was traced doing. The values are that trace's;
+    /// what each bit is, is RM0351's:
+    ///
+    /// | Write | RM0351 |
+    /// | --- | --- |
+    /// | `GUSBCFG` \|= `0x40` | §47.15.4: "Bit 6 PHYSEL: Full Speed serial transceiver mode select. This bit is always 1 with read-only access" |
+    /// | `GRSTCTL` \|= 1, polled | §47.15.5: "Bit 0 CSRST: Core soft reset … This is a self-clearing bit"; "Bit 31 AHBIDL: AHB master idle" |
+    /// | `GCCFG` \|= `0x1_0000` | §47.15.15: "Bit 16 PWRDWN … 1 = USB FS PHY enabled" |
+    /// | `GUSBCFG` \|= `0x4000_0000` | §47.15.4: "Bit 30 FDMOD: Force device mode" |
+    /// | `DIEPTXFx` = 0, `+0x104`…`+0x120` | §47.15.21 has five, to `+0x114`; the three beyond are reserved |
+    /// | `GCCFG` \|= `0x20_0000` | §47.15.15: "Bit 21 VBDEN: USB VBUS detection enable" |
+    /// | `PCGCCTL` = 0 | §47.15.56: `STPPCLK` and `GATEHCLK` clear |
+    /// | `DCFG` \|= 3 | §47.15.35: "11: Full speed (USB 1.1 transceiver clock is 48 MHz)" |
+    /// | `GRSTCTL` = `0x420` | §47.15.5: `TXFFLSH` (5) with `TXFNUM` (10:6) = "10000: Flush all the transmit FIFOs in device or host mode" |
+    /// | `GRSTCTL` = `0x10` | §47.15.5: "Bit 4 RXFFLSH: Rx FIFO flush" |
+    /// | `DAINTMSK` = `0xFFFF_FFFF` | §47.15.41: every `OEPM` and `IEPM` bit |
+    /// | `DIEPINTn`, `DOEPINTn` = `0xFF` | §47.15.47, §47.15.52: the `rc_w1` bits of the low byte |
+    ///
+    /// The `GUSBCFG` and `GCCFG` writes are taken to be bit *sets*, as ST's
+    /// driver makes them. Written as whole-register values the second
+    /// `GCCFG` write would clear `PWRDWN`, and the end of this test shows
+    /// what that does: no transceiver, so no device on the bus.
+    ///
+    /// With `VBDEN` set and no override, whether there is a B-session is
+    /// what the comparators see. Nothing drives V<sub>BUS</sub> in this
+    /// fabric, so the rule is: **enabled comparators see a cable** — the
+    /// device connects, and a host that opens the bus finds it.
+    #[test]
+    fn the_otg_fs_comes_up_with_vbus_sensing_and_answers_a_host() {
+        let (m, bus) = board();
+        power_and_clock(&m);
+
+        clear(&m, GAHBCFG, 1);
+        set(&m, GUSBCFG, 0x40);
+        assert_ne!(rd(&m, GRSTCTL) & AHBIDL, 0, "AHBIDL before the reset");
+        set(&m, GRSTCTL, CSRST);
+        assert_eq!(rd(&m, GRSTCTL) & CSRST, 0, "CSRST has cleared");
+        assert_ne!(rd(&m, GRSTCTL) & AHBIDL, 0, "AHBIDL after it");
+        set(&m, GCCFG, 0x1_0000);
+        set(&m, GUSBCFG, 0x4000_0000);
+        assert_eq!(
+            rd(&m, GINTSTS) & CMOD,
+            0,
+            "CMOD reads device mode at the next read: the model has no 25 ms"
+        );
+        // Eight of them, to +0x120: three more than the part has. None is
+        // a BusFault — `wr` would panic — and the three keep nothing.
+        for x in 0..8 {
+            wr(&m, DIEPTXF1 + 4 * x, 0);
+        }
+        assert_eq!(rd(&m, DIEPTXF1 + 4 * 7), 0);
+        assert_eq!(rd(&m, GOTGCTL) & BSVLD, 0, "before VBDEN: no session");
+        assert_eq!(rd(&m, GINTSTS) & SRQINT, 0);
+        set(&m, GCCFG, 0x20_0000);
+        // The firmware reads GOTGCTL twice during its init: B-session valid
+        // both times, A-session not (a host-mode bit), and SRQINT standing.
+        for _ in 0..2 {
+            assert_eq!(rd(&m, GOTGCTL) & (BSVLD | ASVLD), BSVLD);
+        }
+        assert_eq!(rd(&m, GINTSTS) & SRQINT, SRQINT, "GINTSTS.SRQINT");
+        wr(&m, PCGCCTL, 0);
+        set(&m, DCFG, 3);
+        wr(&m, GRSTCTL, 0x420);
+        assert_eq!(rd(&m, GRSTCTL), 0x8000_0000, "TXFFLSH cleared, AHBIDL");
+        wr(&m, GRSTCTL, 0x10);
+        assert_eq!(rd(&m, GRSTCTL), 0x8000_0000, "RXFFLSH cleared, AHBIDL");
+        wr(&m, DIEPMSK, 0);
+        wr(&m, DOEPMSK, 0);
+        wr(&m, DAINTMSK, 0xFFFF_FFFF);
+        assert_eq!(rd(&m, DAINTMSK), 0xFFFF_FFFF);
+        // Every endpoint slot the register map has room for, the ten past
+        // the part's six included: stride 0x20 from +0x900 and +0xB00.
+        for ep in 0..16 {
+            wr(&m, DIEPCTL0 + 0x20 * ep, 0);
+            wr(&m, DIEPINT0 + 0x20 * ep, 0xFF);
+            wr(&m, DOEPCTL0 + 0x20 * ep, 0);
+            wr(&m, DOEPINT0 + 0x20 * ep, 0xFF);
+        }
+        // The registers of the block this model does not implement take a
+        // write without complaint too: GLPMCFG, GPWRDN, GADPCTL.
+        for unimplemented in [OTG + 0x054, OTG + 0x058, OTG + 0x060] {
+            wr(&m, unimplemented, 0);
+            assert_eq!(rd(&m, unimplemented), 0);
+        }
+        wr(&m, GRXFSIZ, 0x80);
+        wr(&m, DIEPTXF0, 0x40 << 16 | 0x80);
+        assert!(!bus.connected(0), "DCTL.SDIS is still set");
+        clear(&m, DCTL, SDIS);
+
+        // VBDEN, no override, a cable assumed: a B-session, and a connect.
+        assert_eq!(rd(&m, GOTGCTL) & (BVALOEN | BVALOVAL), 0);
+        assert_eq!(rd(&m, GOTGCTL) & BSVLD, BSVLD, "GOTGCTL.BSVLD");
+        assert!(bus.connected(0), "the host finds a device on the bus");
+
+        // The super-loop polls GINTSTS for the host's reset.
+        assert_eq!(rd(&m, GINTSTS) & (USBRST | ENUMDNE), 0);
+        bus.reset_port(0);
+        bus.set_enabled(0, true);
+        assert_eq!(
+            rd(&m, GINTSTS) & (USBRST | ENUMDNE),
+            USBRST | ENUMDNE,
+            "GINTSTS: USBRST and ENUMDNE"
+        );
+        wr(&m, GINTSTS, USBRST | ENUMDNE);
+        ep0_out_start(&m);
+
+        // GET_DESCRIPTOR(DEVICE) arrives through RXFLVL and GRXSTSP.
+        let request = get_descriptor(1, 18);
+        assert_eq!(rd(&m, GINTSTS) & RXFLVL, 0);
+        assert_eq!(bus.setup(DeviceAddress::DEFAULT, 0, request), Status::Ack);
+        let (kind, ep, bytes) = pop(&m).expect("GINTSTS.RXFLVL");
+        assert_eq!((kind, ep), (STS_SETUP_DATA, 0));
+        assert_eq!(bytes, [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]);
+        let (kind, ep, _) = pop(&m).expect("the setup-stage-done word");
+        assert_eq!((kind, ep), (STS_SETUP_DONE, 0));
+        // DOEPMSK is zero in this sequence, so STUP is in DOEPINT0 and not
+        // in GINTSTS.OEPINT: a polling firmware reads it where it is.
+        assert_ne!(rd(&m, DOEPINT0) & STUP, 0, "DOEPINT0.STUP");
+        assert_eq!(rd(&m, GINTSTS) & OEPINT, 0, "masked by DOEPMSK = 0");
+        wr(&m, DOEPINT0, 0xFF);
+
+        // And the IN response.
+        ep0_send(&m, &DEVICE);
+        let mut data = [0u8; 64];
+        let got = bus.read(DeviceAddress::DEFAULT, 0, &mut data);
+        assert_eq!((got.status, got.len), (Status::Ack, 18));
+        assert_eq!(&data[..18], &DEVICE);
+
+        // GCCFG *written* 0x20_0000 rather than OR-ed loses PWRDWN, and
+        // with it the transceiver.
+        wr(&m, GCCFG, 0x20_0000);
+        assert!(!bus.connected(0), "VBDEN alone: the PHY is in power-down");
+        wr(&m, GCCFG, 0x21_0000);
+        assert!(bus.connected(0));
+    }
 }
