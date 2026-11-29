@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.15](https://github.com/KarpelesLab/rsemu/compare/v0.0.14...v0.0.15) - 2026-11-29
+
+### Fixed
+
+- *(cpu-arm-a64)* name `Vec` through alloc in the block-fault count test
+
+### Other
+
+- describe the alphard-navi SCAC security coprocessor
+
 ## [0.0.14](https://github.com/KarpelesLab/rsemu/compare/v0.0.13...v0.0.14) - 2026-11-29
 
 ### Added
