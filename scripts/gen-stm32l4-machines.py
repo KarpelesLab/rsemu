@@ -88,7 +88,7 @@ def header(name, p):
 # ---------------------------------------------------------------------------
 #
 # ADC1–3, DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LCD, LPTIM1/2, SWPMI1,
-# SAI1/2, DFSDM1, TSC, QUADSPI and the FMC: none has a class in the tree, and
+# SAI1/2, DFSDM1, TSC and QUADSPI: none has a class in the tree, and
 # an access to any of their addresses is a BusFault. The USB OTG FS is
 # placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its
 # 48 MHz clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The
@@ -99,6 +99,9 @@ def header(name, p):
 # empty card slot. The U(S)ARTs', the I2Cs' and SDMMC1's DMA requests are
 # wired; the timers' are not (Tables 46 and 47's timer rows do not survive
 # text extraction legibly) and the SPI model has no request outputs.
+#
+# The FMC is placed, as its NOR/PSRAM controller: the NAND bank's memory
+# (0x80000000) is not mapped, and nothing is attached to the external bus.
 """
 
 
@@ -234,8 +237,9 @@ def body(name, p):
     w("  # MEM_MODE (RM0351 §9.2.1): 000 main flash, 001 system flash, 010 FMC")
     w("  # bank 1, 011 SRAM1, 110 QUADSPI. It resets to what BOOT0 and nBOOT1")
     w("  # select (Table 4); this board always boots from main flash, BOOT0 = 0.")
-    w("  # There is no system-memory image, FMC or QUADSPI here, so those are 0")
-    w("  # (\"no such memory\") and a fetch through them faults.")
+    w("  # There is no system-memory image or QUADSPI here and FMC bank 1 is")
+    w("  # not offered as a boot source, so those are 0 (\"no such memory\")")
+    w("  # and a fetch through them faults.")
     w("  object syscfg \"st.syscfg\" {")
     w("    variant      = \"l4\"")
     w(f"    ports        = {len(ALL_PORTS)}")
@@ -326,6 +330,22 @@ def body(name, p):
     w("  object dma1 \"st.dma\" { clock = hclk, space = mem, variant = \"channel\" }")
     w("  object dma2 \"st.dma\" { clock = hclk, space = mem, variant = \"channel\" }")
     w("")
+    w("  # The FMC. Its registers are at `FMC_R_BASE`, 0xA0000000 (RM0351 Figure")
+    w("  # 3: \"FMC registers\" at \"0xA000 0000\"), and bank 1's memory at")
+    w("  # `FMC_BASE`, 0x60000000 (Figure 37: \"Bank 1 4 x 64 Mbyte\"), one 64 MiB")
+    w("  # sub-bank per chip select NE1-NE4. `fmcbus` is the external bus: what a")
+    w("  # board solders to the FMC's pins is mapped into it, NE1's device at 0,")
+    w("  # NE2's at 0x04000000, NE3's at 0x08000000 and NE4's at 0x0C000000, by")
+    w("  # HADDR (a byte address: on a 16-bit device pin FMC_A[n] is bit n + 1).")
+    w("  # Nothing is mapped here, so an enabled sub-bank reads zero and drops")
+    w("  # writes; the manual cannot say what floating pins read. The LQFP64 bonds")
+    w("  # out none of these pins (DS10198 Table 2: \"External memory controller")
+    w("  # for static memories\" is \"No\" for the L476Rx) -- the controller is on")
+    w("  # the die all the same, and this is where an embedder attaches a")
+    w("  # parallel LCD or a memory (src/dev/stm32/fmc.rs has the example).")
+    w("  space fmcbus { width = 28, unassigned = read-as-zeros }")
+    w("  object fmc \"st.fmc\" { bus = \"fmcbus\" }")
+    w("")
     w("  # ---------------------------------------------------------------------")
     w("  # The map")
     w("  # ---------------------------------------------------------------------")
@@ -385,6 +405,8 @@ def body(name, p):
             w(f"  map mem ahb2-base + 0x{0x400 * i:04x} size 0x30  = gpio{c}")
     w("  map mem ahb2-base + 0x08060800 size 0x0c = rng   # RNG_BASE, 0x50060800")
     w("  map mem dbgmcu-base        size 0x14  = dbgmcu")
+    w("  map mem 0xA0000000         size 0x120 = fmc         # FMC_R_BASE")
+    w("  map mem 0x60000000         size 256M  = fmc.bank1   # FMC_BASE: NE1-NE4")
     w("")
     w("  # ---------------------------------------------------------------------")
     w("  # Interrupts: `IRQn_Type` in stm32l476xx.h, interrupt n -> cpu.irq{n}")
@@ -433,6 +455,7 @@ def body(name, p):
         ("tim8.irq-up", 44, "TIM8_UP"),
         ("tim8.irq-trg", 45, "TIM8_TRG_COM"),
         ("tim8.irq-cc", 46, "TIM8_CC"),
+        ("fmc.irq", 48, "FMC"),
         ("sdmmc1.irq", 49, "SDMMC1"),
         ("tim5.irq", 50, "TIM5"),
         ("spi3.irq", 51, "SPI3"),
@@ -517,6 +540,8 @@ def body(name, p):
             gates.append(("ahb2", i, f"gpio{c}", True))
     gates += [
         ("ahb2", 18, "rng", True),
+        # RCC_AHB3ENR.FMCEN and RCC_AHB3RSTR.FMCRST, both bit 0.
+        ("ahb3", 0, "fmc", True),
         ("apb1", 0, "tim2", True),
         ("apb1", 1, "tim3", True),
         ("apb1", 2, "tim4", True),

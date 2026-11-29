@@ -2635,6 +2635,9 @@ machine-stm32l476 = [
     # The USB OTG FS: `usb.dwc2` with `variant = "l4"`. It brings `bus-usb`;
     # the device half is on the named bus `usb` once firmware connects it.
     "dev-usb-dwc2",
+    # The FMC: its registers at 0xA0000000 and bank 1 at 0x60000000, with an
+    # empty external bus (`fmcbus`) for an embedder's parallel LCD or memory.
+    "dev-stm32-fmc",
 ]
 
 # The Zilog Z80 core (src/cpu/z80): a cycle-accurate interpreter covering the

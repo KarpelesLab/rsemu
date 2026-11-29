@@ -36,7 +36,7 @@
 # ---------------------------------------------------------------------------
 #
 # ADC1–3, DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LCD, LPTIM1/2, SWPMI1,
-# SAI1/2, DFSDM1, TSC, QUADSPI and the FMC: none has a class in the tree, and
+# SAI1/2, DFSDM1, TSC and QUADSPI: none has a class in the tree, and
 # an access to any of their addresses is a BusFault. The USB OTG FS is
 # placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its
 # 48 MHz clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The
@@ -47,6 +47,9 @@
 # empty card slot. The U(S)ARTs', the I2Cs' and SDMMC1's DMA requests are
 # wired; the timers' are not (Tables 46 and 47's timer rows do not survive
 # text extraction legibly) and the SPI model has no request outputs.
+#
+# The FMC is placed, as its NOR/PSRAM controller: the NAND bank's memory
+# (0x80000000) is not mapped, and nothing is attached to the external bus.
 
 machine "stm32l476" {
   param console = "console"     # USART2 — the ST-LINK virtual COM port
@@ -125,8 +128,9 @@ machine "stm32l476" {
   # MEM_MODE (RM0351 §9.2.1): 000 main flash, 001 system flash, 010 FMC
   # bank 1, 011 SRAM1, 110 QUADSPI. It resets to what BOOT0 and nBOOT1
   # select (Table 4); this board always boots from main flash, BOOT0 = 0.
-  # There is no system-memory image, FMC or QUADSPI here, so those are 0
-  # ("no such memory") and a fetch through them faults.
+  # There is no system-memory image or QUADSPI here and FMC bank 1 is
+  # not offered as a boot source, so those are 0 ("no such memory")
+  # and a fetch through them faults.
   object syscfg "st.syscfg" {
     variant      = "l4"
     ports        = 8
@@ -224,6 +228,22 @@ machine "stm32l476" {
   object dma1 "st.dma" { clock = hclk, space = mem, variant = "channel" }
   object dma2 "st.dma" { clock = hclk, space = mem, variant = "channel" }
 
+  # The FMC. Its registers are at `FMC_R_BASE`, 0xA0000000 (RM0351 Figure
+  # 3: "FMC registers" at "0xA000 0000"), and bank 1's memory at
+  # `FMC_BASE`, 0x60000000 (Figure 37: "Bank 1 4 x 64 Mbyte"), one 64 MiB
+  # sub-bank per chip select NE1-NE4. `fmcbus` is the external bus: what a
+  # board solders to the FMC's pins is mapped into it, NE1's device at 0,
+  # NE2's at 0x04000000, NE3's at 0x08000000 and NE4's at 0x0C000000, by
+  # HADDR (a byte address: on a 16-bit device pin FMC_A[n] is bit n + 1).
+  # Nothing is mapped here, so an enabled sub-bank reads zero and drops
+  # writes; the manual cannot say what floating pins read. The LQFP64 bonds
+  # out none of these pins (DS10198 Table 2: "External memory controller
+  # for static memories" is "No" for the L476Rx) -- the controller is on
+  # the die all the same, and this is where an embedder attaches a
+  # parallel LCD or a memory (src/dev/stm32/fmc.rs has the example).
+  space fmcbus { width = 28, unassigned = read-as-zeros }
+  object fmc "st.fmc" { bus = "fmcbus" }
+
   # ---------------------------------------------------------------------
   # The map
   # ---------------------------------------------------------------------
@@ -279,6 +299,8 @@ machine "stm32l476" {
   map mem ahb2-base + 0x1c00 size 0x30  = gpioh
   map mem ahb2-base + 0x08060800 size 0x0c = rng   # RNG_BASE, 0x50060800
   map mem dbgmcu-base        size 0x14  = dbgmcu
+  map mem 0xA0000000         size 0x120 = fmc         # FMC_R_BASE
+  map mem 0x60000000         size 256M  = fmc.bank1   # FMC_BASE: NE1-NE4
 
   # ---------------------------------------------------------------------
   # Interrupts: `IRQn_Type` in stm32l476xx.h, interrupt n -> cpu.irq{n}
@@ -344,6 +366,7 @@ machine "stm32l476" {
   wire tim8.irq-up   -> cpu.irq44  # TIM8_UP
   wire tim8.irq-trg  -> cpu.irq45  # TIM8_TRG_COM
   wire tim8.irq-cc   -> cpu.irq46  # TIM8_CC
+  wire fmc.irq       -> cpu.irq48  # FMC
   wire sdmmc1.irq    -> cpu.irq49  # SDMMC1
   wire tim5.irq      -> cpu.irq50  # TIM5
   wire spi3.irq      -> cpu.irq51  # SPI3
@@ -440,6 +463,8 @@ machine "stm32l476" {
   wire rcc.ahb2rst7 -> gpioh.reset
   wire rcc.ahb2en18 -> rng.enable
   wire rcc.ahb2rst18 -> rng.reset
+  wire rcc.ahb3en0 -> fmc.enable
+  wire rcc.ahb3rst0 -> fmc.reset
   wire rcc.apb1en0 -> tim2.enable
   wire rcc.apb1rst0 -> tim2.reset
   wire rcc.apb1en1 -> tim3.enable
