@@ -172,9 +172,8 @@
 //! after Shutdown and is untouched after Standby ("not reset by wake-up
 //! from Standby", §6.4.31). After Shutdown `SR1` reads zero: the flag that
 //! woke the part went with the power, and firmware has only `RCC_CSR` to go
-//! by. That is the manual's "All registers … are reset" taken at its word;
-//! the downstream that asked for this reports the same of the silicon, and
-//! that report was not checked here.
+//! by. That is the manual's "All registers … are reset" taken at its word,
+//! and it has not been checked against a part here.
 //!
 //! ```text
 //! wire cpu.sleepdeep -> pwr.c1stop

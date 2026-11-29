@@ -1302,9 +1302,8 @@ mod otg_fs {
     }
 
     /// The other bring-up: V<sub>BUS</sub> sensing **on**, which is
-    /// `USB_DevInit` with `vbus_sensing_enable` set and what a downstream
-    /// STM32L476 firmware was traced doing. The values are that trace's;
-    /// what each bit is, is RM0351's:
+    /// `USB_DevInit` with `vbus_sensing_enable` set. What each bit is, is
+    /// RM0351's:
     ///
     /// | Write | RM0351 |
     /// | --- | --- |
