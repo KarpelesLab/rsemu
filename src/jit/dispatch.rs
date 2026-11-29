@@ -535,8 +535,6 @@ pub struct Chain<'a, F: ?Sized, H: ?Sized> {
     remaining: usize,
     /// The block currently executing.
     id: BlockId,
-    /// The predecessor of the next link.
-    from: Option<BlockId>,
     /// Blocks this chain executed.
     blocks: usize,
     /// What they retired.
@@ -653,12 +651,18 @@ where
         // question a store into translated code is the one thing that changes.
         // A flush is the other way a block goes, and that clears `from`
         // itself, below.
-        if hit == 0 {
-            self.from = Some(self.id);
+        //
+        // A local, and not a field of the chain. It is decided afresh at the
+        // top of every step and read by nothing outside one, so as a field it
+        // was three stores here and a reload after `Frontend::enter` — a call
+        // the compiler has to assume can reach anything behind a pointer —
+        // to carry a value from one statement of this function to another.
+        let mut from = if hit == 0 {
+            Some(self.id)
         } else {
             self.stats.smc += hit as u64;
-            self.from = self.cache.block(self.id).is_some().then_some(self.id);
-        }
+            self.cache.block(self.id).is_some().then_some(self.id)
+        };
 
         let Some(pc) = next else {
             return Step::Leave;
@@ -677,7 +681,7 @@ where
         }
         if self.cache.sync(self.front.epoch()) {
             self.stats.resyncs += 1;
-            self.from = None;
+            from = None;
         }
         match self.front.enter(pc, host) {
             Ok(Entry::Ready) => {}
@@ -699,7 +703,7 @@ where
         // block behind it in the same visit to its slot
         // ([`BlockCache::follow_resident`]). A miss falls back to the hash
         // lookup and patches the predecessor, exactly as the loop does.
-        let (id, chained) = if let Some(f) = self.from
+        let (id, chained) = if let Some(f) = from
             && let Some((id, block, code)) = self.cache.follow_resident(f, pc, key)
         {
             self.stats.chained += 1;
@@ -720,7 +724,7 @@ where
             (id, true)
         } else if let Some(id) = self.cache.lookup(pc, key) {
             self.stats.looked_up += 1;
-            if let Some(f) = self.from {
+            if let Some(f) = from {
                 self.cache.link(f, pc, id);
             }
             // Compiled, in the generation this engine is serving — a
@@ -756,7 +760,7 @@ where
             self.resumed = Some(Resumed {
                 pc,
                 key,
-                from: self.from,
+                from,
                 found: None,
             });
             return Step::Leave;
@@ -764,7 +768,7 @@ where
         self.resumed = Some(Resumed {
             pc,
             key,
-            from: self.from,
+            from,
             found: Some((id, chained)),
         });
         Step::Leave
@@ -1255,7 +1259,6 @@ impl Dispatcher {
                         pc_slot,
                         remaining: remaining.max(1),
                         id,
-                        from: None,
                         blocks: 0,
                         insns: 0,
                         resumed: None,
