@@ -252,7 +252,7 @@ silicon it would wait for V<sub>BUS</sub>; here it connects at once. A
 V<sub>BUS</sub> to drive.
 
 `the_otg_fs_comes_up_with_vbus_sensing_and_answers_a_host` is this path,
-with the register values a downstream L476 firmware was traced writing
+with the register values a device-mode bring-up with sensing enabled writes
 (`GUSBCFG` `0x40` then `0x4000_0000`, `GCCFG` `0x1_0000` then `0x20_0000`,
 `GRSTCTL` `0x420` and `0x10`, `DAINTMSK` `0xFFFF_FFFF`, `0xFF` to each
 `DIEPINTn`/`DOEPINTn`). Each bit was checked against §47.15 and is quoted in
