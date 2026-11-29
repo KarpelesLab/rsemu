@@ -18,7 +18,40 @@
 //! | gating | every `xxENR` and `xxRSTR` bit is an output pin, and [`gate`](super::gate) is the input a peripheral receives it on |
 //! | interrupts | a ready bit coming true with its `xxRDYIE` set raises `CIR`/`CIFR`'s flag and the `irq` output, which an F4 or a WB board wires to NVIC position 5 and a U5 board to position 9 (`RCC_IRQn`) |
 //! | the backup domain | `BDCR` is write-protected until `PWR_CR.DBP` arrives on the `dbp` input, and `BDRST` clears the domain |
-//! | reset causes | `CSR`'s `xxRSTF` flags are set by a pulse on the matching input pin and cleared by `RMVF` |
+//! | reset causes | `CSR`'s `xxRSTF` flags are set by a pulse on the matching input pin and cleared by `RMVF`; every one of them sets `PINRSTF` as well, and with `system-reset` the pulse resets the machine — see below |
+//!
+//! # The reset controller
+//!
+//! The first two letters of RCC. Every source of a system reset is an input
+//! pin here — `sftrst` for the core's `SYSRESETREQ`, `iwdgrst`, `wwdgrst`,
+//! `oblrst`, `borrst`, `pinrst` for the NRST pad itself, and so on per
+//! family — and a rising edge on one latches its flag in `CSR`.
+//!
+//! It latches **`PINRSTF` too**, whichever source it was. RM0434 §6.1.2:
+//! "These sources act on the NRST pin, always kept low during the delay
+//! phase", and Figure 13 shows why — every internal source feeds the pulse
+//! generator that pulls NRST low, and the system reset is taken from the pad.
+//! So firmware reading `CSR` after `NVIC_SystemReset()` finds
+//! `SFTRSTF | PINRSTF`, not `SFTRSTF` alone, and code that tells a software
+//! reset from a power-on by that pair depends on it. It is applied to every
+//! variant: RM0091's reset chapter has the same sentence and the same figure
+//! for the F0, and the circuit is the family's. The F4's and the U5's
+//! manuals were not re-read for this, which is said here rather than cited.
+//!
+//! With **`system-reset = true`** the pulse also does what it does on the
+//! part: it resets the whole machine, warm, at the next quantum boundary
+//! ([`MachineReset`](crate::core::device::MachineReset)) — every peripheral
+//! back to its reset state with the core, RAM and the backup domain kept,
+//! and the cause still in `CSR` when the firmware comes back up. Without it
+//! the pin only latches, and resetting is whatever the board wired the same
+//! source to; that is the default because a board that pulses `cpu.reset`
+//! from a watchdog already has a reset, of the core alone.
+//!
+//! ```text
+//! object rcc "st.rcc" { variant = "wb", system-reset = true, … }
+//! wire cpu.sysresetreq -> rcc.sftrst
+//! wire iwdg.reset      -> rcc.iwdgrst
+//! ```
 //!
 //! # Time, and why there is no sleeping
 //!
@@ -1716,6 +1749,12 @@ struct Registers {
     /// The clock-control seam, or `None` for an instance nobody registered —
     /// a unit test holding the device directly.
     control: Mutex<Option<Arc<ClockControl>>>,
+    /// `system-reset`: a reset cause resets the machine. Set once, by
+    /// [`Rcc::new`], before anything can pulse a pin.
+    system_reset: AtomicU32,
+    /// The machine's reset request, taken at realize when `system-reset` is
+    /// on.
+    machine: Mutex<Option<Arc<crate::core::device::MachineReset>>>,
 }
 
 impl fmt::Debug for Registers {
@@ -2674,6 +2713,7 @@ impl InputPin {
 
 impl WireSink for InputPin {
     fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        let was = self.inputs.resolve(Resolve::Or).is_high();
         self.inputs.set(src, level);
         let high = self.inputs.resolve(Resolve::Or).is_high();
         match self.kind {
@@ -2688,15 +2728,30 @@ impl WireSink for InputPin {
                 self.regs.smpsen.store(u32::from(high), Ordering::Relaxed);
             }
             InputKind::Cause(bit) => {
-                if !high {
+                if !high || was {
                     return;
                 }
                 // The flag is latched on the rising edge and stays until
                 // `RMVF`; the pulse's width is not modelled and does not
-                // matter.
-                let mut state = self.regs.state.lock();
-                let csr = self.regs.layout.csr;
-                *state.word_mut(csr) |= 1 << bit;
+                // matter. `PINRSTF` goes with it: every source resets the
+                // part through the NRST pad (RM0434 §6.1.2, Figure 13).
+                let pin = self
+                    .regs
+                    .variant
+                    .causes()
+                    .iter()
+                    .find(|c| c.pin == "pinrst")
+                    .map_or(0, |c| 1 << c.bit);
+                {
+                    let mut state = self.regs.state.lock();
+                    let csr = self.regs.layout.csr;
+                    *state.word_mut(csr) |= 1 << bit | pin;
+                }
+                // The outward half, with the state lock released.
+                let machine = self.regs.machine.lock().clone();
+                if let Some(machine) = machine {
+                    machine.request();
+                }
             }
         }
     }
@@ -2744,8 +2799,13 @@ impl Rcc {
                 named.push((*out, String::from(name)));
             }
         }
+        let system_reset = r.or("system-reset", false)?;
         r.finish()?;
-        Ok(Rcc::with_outputs(variant, freq, ready_delay, named))
+        let rcc = Rcc::with_outputs(variant, freq, ready_delay, named);
+        rcc.regs
+            .system_reset
+            .store(u32::from(system_reset), Ordering::Relaxed);
+        Ok(rcc)
     }
 
     /// Build one directly — the route a test takes.
@@ -2785,6 +2845,8 @@ impl Rcc {
             named,
             domains: Mutex::with_rank(LockRank::LEAF, Vec::new()),
             control: Mutex::with_rank(LockRank::LEAF, None),
+            system_reset: AtomicU32::new(0),
+            machine: Mutex::with_rank(LockRank::LEAF, None),
         });
         regs.recompute();
         let region = Arc::new(Region::io(
@@ -2873,9 +2935,13 @@ impl Device for Rcc {
         &CLASS
     }
 
-    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+    fn realize(&self, ctx: &mut RealizeCtx<'_>) -> Result<()> {
         // Nothing outward: a `map` statement places the region and `wire`
-        // statements bring the pins.
+        // statements bring the pins. The one thing taken is the machine's
+        // reset request, by a controller asked to be one.
+        if self.regs.system_reset.load(Ordering::Relaxed) != 0 {
+            *self.regs.machine.lock() = Some(ctx.machine_reset()?);
+        }
         Ok(())
     }
 
@@ -3110,6 +3176,13 @@ pub static CLASS: DeviceClass = DeviceClass {
                       become ready (default 16)",
         },
         PropertySpec {
+            name: "system-reset",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "a pulse on a reset-cause pin resets the whole machine, warm, as well as \
+                      latching its `CSR` flag (default false)",
+        },
+        PropertySpec {
             name: "sysclk",
             kind: ValueKind::Str,
             required: false,
@@ -3201,6 +3274,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("lse", ValueKind::Uint))
         .prop(PropSchema::new("lsi", ValueKind::Uint))
         .prop(PropSchema::new("ready-delay", ValueKind::Uint))
+        .prop(PropSchema::new("system-reset", ValueKind::Bool))
         .region("")
         .region("regs")
         .port(RTCEN_PIN, PortDir::Out)

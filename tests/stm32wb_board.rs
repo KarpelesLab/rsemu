@@ -68,9 +68,14 @@ fn boot(board: &str) -> Machine {
 
 /// The board and the far end of USART1, the console.
 fn boot_with_console(board: &str) -> (Machine, Arc<CharPort>) {
+    boot_image(board, &IDLE)
+}
+
+/// The board running `image` from the start of flash.
+fn boot_image(board: &str, image: &[u8]) -> (Machine, Arc<CharPort>) {
     let entry = catalog::machine(board).expect("this build ships the board");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
-    options.realize.media.insert("firmware", IDLE.to_vec());
+    options.realize.media.insert("firmware", image.to_vec());
     let registry = catalog::registry().expect("a registry");
     let m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
         .unwrap_or_else(|e| panic!("{board} does not realize: {e}"));
@@ -220,6 +225,53 @@ fn a_system_reset_holds_cpu2_until_c2boot_is_set_again() {
         wr(&m, PWR_CR4, rd(&m, PWR_CR4) | 1 << 15);
         run_ms(&mut m, 20);
         assert!(pop(&m, SYS_QUEUE).is_some(), "{board}: READY after C2BOOT");
+    }
+}
+
+/// Firmware that resets itself once: unless `RCC_CSR.SFTRSTF` says it
+/// already has, it sets `PWR_CR4.C2BOOT` and writes `AIRCR.SYSRESETREQ`.
+///
+/// ```text
+/// 08: ldr  r0, =0x58000094   ; RCC_CSR
+/// 0a: ldr  r1, [r0]
+/// 0c: lsls r1, r1, #3        ; SFTRSTF (28) into N
+/// 0e: bmi  done
+/// 10: ldr  r0, =0x5800040c   ; PWR_CR4
+/// 12: movs r1, #1
+/// 14: lsls r1, r1, #15       ; C2BOOT
+/// 16: str  r1, [r0]
+/// 18: ldr  r0, =0xe000ed0c   ; AIRCR
+/// 1a: ldr  r1, =0x05fa0004   ; VECTKEY | SYSRESETREQ
+/// 1c: str  r1, [r0]
+/// 1e: b    .                 ; done
+/// ```
+const RESET_ONCE: [u8; 48] = [
+    0x00, 0x80, 0x00, 0x20, 0x09, 0x00, 0x00, 0x08, // SP, PC
+    0x05, 0x48, 0x01, 0x68, 0xc9, 0x00, 0x06, 0xd4, //
+    0x04, 0x48, 0x01, 0x21, 0xc9, 0x03, 0x01, 0x60, //
+    0x03, 0x48, 0x04, 0x49, 0x01, 0x60, 0xfe, 0xe7, //
+    0x94, 0x00, 0x00, 0x58, 0x0c, 0x04, 0x00, 0x58, //
+    0x0c, 0xed, 0x00, 0xe0, 0x04, 0x00, 0xfa, 0x05, //
+];
+
+/// `NVIC_SystemReset()` on the board: the core's `sysresetreq` reaches
+/// `rcc.sftrst`, the RCC latches the cause and resets the chip. Firmware
+/// comes back up reading `SFTRSTF | PINRSTF` (RM0434 §6.1.2: every source
+/// acts on the NRST pin) on top of the power-on `BORRSTF`, and finds the
+/// peripherals reset with it — `C2BOOT`, which it had set, reads clear.
+#[test]
+fn a_software_reset_resets_the_chip_and_says_why_in_rcc_csr() {
+    const RCC_CSR: u64 = 0x5800_0094;
+    for board in ["stm32wb55", "stm32wb35"] {
+        let (mut m, _console) = boot_image(board, &RESET_ONCE);
+        assert_eq!(rd(&m, RCC_CSR) >> 24, 0x0c, "{board}: BORRSTF | PINRSTF");
+        run_ms(&mut m, 5);
+        assert_eq!(
+            rd(&m, RCC_CSR) >> 24,
+            0x1c,
+            "{board}: SFTRSTF joins them, once"
+        );
+        assert_eq!(rd(&m, PWR_CR4) & 1 << 15, 0, "{board}: PWR was reset too");
     }
 }
 

@@ -77,7 +77,7 @@ read. No emulator source of any licence was consulted (`ROADMAP.md` §1).
 | HSEM | `st.hsem` | 32 semaphores, 2-step and 1-step locks, the free interrupt at 46 |
 | Flash, 4 KiB pages | `st.flash`, `variant = "wb"` | double-word programming, `CFGBSY`/`PESD`, the secure area behind `SFR` |
 | SRAM1, SRAM2a, SRAM2b | `ram` | SRAM2 is mirrored at `0x10000000` |
-| RCC | `st.rcc`, `variant = "wb"` | MSI 4 MHz out of reset; HSE32 with `HSEPRE`; the WB `HPRE` table; `HPREF`/`C2HPREF`/`SHDHPREF` handshakes; HCLK2 and HCLK4 drive their own domains; CPU2's gate banks OR onto CPU1's |
+| RCC | `st.rcc`, `variant = "wb"` | MSI 4 MHz out of reset; HSE32 with `HSEPRE`; the WB `HPRE` table; `HPREF`/`C2HPREF`/`SHDHPREF` handshakes; HCLK2 and HCLK4 drive their own domains; CPU2's gate banks OR onto CPU1's; `system-reset = true`, so it is the chip's reset controller — `SYSRESETREQ` (`cpu.sysresetreq -> rcc.sftrst`), IWDG, WWDG and `OBL_LAUNCH` each latch their flag in `RCC_CSR` with `PINRSTF` (RM0434 §6.1.2) and reset the whole machine, warm |
 | PWR | `st.pwr`, `variant = "wb"` | `C2BOOT`, `VOSF`, the SMPS flags, `DBP` |
 | EXTI | `st.exti`, `variant = "wb"` | 49 lines, a mask bank per CPU; direct lines have no EXTI interrupt |
 | SYSCFG | `st.syscfg`, `variant = "wb"` | the boot alias, `EXTICR` with port H at 7, the keyed SRAM2 erase |
