@@ -1617,3 +1617,51 @@ fn a_gated_device_stays_connected_and_answers_no_token() {
         "with its clock back it answers again"
     );
 }
+
+// ---------------------------------------------------------------------------
+// SRQINT and SEDET on an L4: the B-session coming and going
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_l4_raises_srqint_as_its_b_session_becomes_valid_and_sedet_as_it_ends() {
+    const SRQINT: u32 = 1 << 30;
+    const OTGINT: u32 = 1 << 2;
+    const SEDET: u32 = 1 << 2;
+    const GOTGINT: u64 = 0x004;
+    let g = l4();
+    g.write(GCCFG, CCFG_L4_PWRDWN);
+    g.write(GUSBCFG, USBCFG_RESET_VALUE_L4 | USBCFG_FDMOD);
+    assert_eq!(g.read(GINTSTS) & SRQINT, 0, "device mode, no session yet");
+
+    // RM0351 §47.6.2: "generates the session request interrupt (SRQINT bit
+    // in OTG_GINTSTS) to notify the powered state".
+    g.write(GCCFG, CCFG_L4_PWRDWN | CCFG_L4_VBDEN);
+    assert_ne!(g.read(GOTGCTL) & OTGCTL_BSVLD, 0);
+    assert_ne!(g.read(GINTSTS) & SRQINT, 0, "SRQINT with the session");
+    g.write(GINTSTS, SRQINT);
+    assert_eq!(g.read(GINTSTS) & SRQINT, 0, "rc_w1");
+    g.write(GCCFG, CCFG_L4_PWRDWN | CCFG_L4_VBDEN);
+    assert_eq!(g.read(GINTSTS) & SRQINT, 0, "a level, not every write");
+
+    // "… the session end detected (SEDET bit in OTG_GOTGINT) interrupt is
+    // generated", and OTGINT with it.
+    g.write(DCTL, 0);
+    assert!(g.bus.connected(ROOT_PORT));
+    g.write(GCCFG, CCFG_L4_PWRDWN);
+    assert!(!g.bus.connected(ROOT_PORT), "it disconnects");
+    assert_eq!(g.read(GOTGCTL) & OTGCTL_BSVLD, 0);
+    assert_ne!(g.read(GOTGINT) & SEDET, 0, "GOTGINT.SEDET");
+    assert_ne!(g.read(GINTSTS) & OTGINT, 0, "GINTSTS.OTGINT");
+    g.write(GOTGINT, SEDET);
+    assert_eq!(g.read(GINTSTS) & OTGINT, 0);
+
+    // The override raises them too.
+    g.write(GOTGCTL, OTGCTL_BVALOEN | OTGCTL_BVALOVAL);
+    assert_ne!(g.read(GINTSTS) & SRQINT, 0);
+
+    // An F4 has neither a sensed session nor these events.
+    let f4 = gadget();
+    f4.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
+    f4.write(GCCFG, 0x003f_0000);
+    assert_eq!(f4.read(GINTSTS) & SRQINT, 0);
+}

@@ -389,6 +389,8 @@ const OTGCTL_BVALOEN: u32 = 1 << 6;
 /// `BVALOVAL`, [`Variant::L4`]: the value `BVALOEN` overrides Bvalid with
 /// (RM0351 §47.15.1, bit 7).
 const OTGCTL_BVALOVAL: u32 = 1 << 7;
+/// `GOTGINT.SEDET`, bit 2: "Session end detected" (RM0351 §47.15.2).
+const OTGINT_SEDET: u32 = 1 << 2;
 /// What software may set on [`Variant::L4`]: the F4's four, the six
 /// session-valid override bits at 7:2 (`VBVALOEN`, `VBVALOVAL`, `AVALOEN`,
 /// `AVALOVAL`, `BVALOEN`, `BVALOVAL`), `EHEN` at 12 and `OTGVER` at 20 —
@@ -749,6 +751,17 @@ pub enum Variant {
     ///   not a sentence of the manual's. `GOTGCTL.BSVLD` reads the result.
     /// * **`GOTGCTL`'s override bits store and read back**: every bit
     ///   §47.15.1's layout marks `rw`. Only the B-session pair is acted on.
+    /// * **`SRQINT` and `SEDET` follow the B-session in device mode.**
+    ///   §47.6.2: "The VBUS input detects the B-session valid voltage … The
+    ///   OTG_FS then automatically connects the DP pull-up resistor … and
+    ///   generates the session request interrupt (SRQINT bit in
+    ///   OTG_GINTSTS) to notify the powered state"; "If a drop in VBUS below
+    ///   B-session valid happens to be detected … the OTG_FS automatically
+    ///   disconnects and the session end detected (SEDET bit in OTG_GOTGINT)
+    ///   interrupt is generated". Here the session comes and goes with the
+    ///   register writes that decide it, so those are what raise the two —
+    ///   the override included, which is this model's extension of a
+    ///   sentence written about the V<sub>BUS</sub> pin.
     /// * **`GUSBCFG` resets to `0x0000_1440`** (§47.15.4: "Reset value:
     ///   0b0X00 0000 0000 0000 0001 0100 0100 0000"), not `0x0000_0a40`.
     /// * **`HPTXFSIZ` resets to `0x0200_0400`** (§47.15.20) and **`DIEPTXFx`
@@ -2223,6 +2236,7 @@ impl Dwc2 {
         }
 
         let mut after = After::Nothing;
+        let session = self.device_session(&state);
 
         if (DEVICE_BASE..DEVICE_END).contains(&offset) {
             let connect = device::write(self, &mut state, offset, value);
@@ -2373,8 +2387,23 @@ impl Dwc2 {
             _ => {}
         }
 
+        if self.variant == Variant::L4 && after != After::CoreReset {
+            // RM0351 §47.6.2: `SRQINT` as the B-session becomes valid in
+            // device mode, `SEDET` as it is lost.
+            match (session, self.device_session(&state)) {
+                (false, true) => state.gintsts |= GINT_SRQINT,
+                (true, false) => state.gotgint |= OTGINT_SEDET,
+                _ => {}
+            }
+        }
+
         self.publish(&state);
         after
+    }
+
+    /// Whether the core is a device with a valid B-session.
+    fn device_session(&self, state: &State) -> bool {
+        !Dwc2::host_mode(state) && self.b_session_valid(state)
     }
 
     /// `GOTGCTL`'s writable bits on this variant.
