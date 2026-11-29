@@ -53,6 +53,24 @@
 //! `0x0C00_0000` (A), `0x0000_00C0` (B); `PUPDR` `0x6400_0000` (A),
 //! `0x0000_0100` (B); zero elsewhere.
 //!
+//! The **`l4`** variant (STM32L47x/L48x; `GPIO_TypeDef` in ST CMSIS
+//! `stm32l476xx.h` v1.7.5, Apache-2.0) is the `wb` file plus one register,
+//! for forty-eight bytes:
+//!
+//! | Offset | Register | What it does |
+//! | --- | --- | --- |
+//! | `0x2C` | `ASCR` | one bit per pin (`GPIO_ASCR_ASC0`…`ASC15`): the analog switch that connects the pad to the ADC |
+//!
+//! `ASCR` is stored and read back and changes no level: there is no ADC in
+//! this tree for the switch to connect a pad to. ST's L4 HAL writes it from
+//! `HAL_GPIO_Init` for every pin it puts in analog mode on these parts and
+//! clears it in `HAL_GPIO_DeInit` (`stm32l4xx_hal_gpio.c` v1.13.6,
+//! BSD-3-Clause), so a port without it takes a BusFault from an ordinary
+//! `GPIO_MODE_ANALOG` init. It is not frozen by `LCKR` here. **RM0351 was not
+//! available when this was written**: that `LCKR` leaves it alone, and its
+//! reset value of zero (ST's `STM32L4x6.svd`), are unchecked against the
+//! manual.
+//!
 //! `BSRR` is the interesting one and the reason the port is usable from an
 //! interrupt handler: a write of `1 << n` sets pin *n*, a write of
 //! `1 << (n + 16)` clears it, and neither is a read-modify-write, so two
@@ -187,6 +205,9 @@ pub const REGISTER_BYTES_U5: u64 = 0x34;
 /// How many bytes the `wb` variant's eleven registers occupy: through `BRR`.
 pub const REGISTER_BYTES_WB: u64 = 0x2c;
 
+/// How many bytes the `l4` variant's twelve registers occupy: through `ASCR`.
+pub const REGISTER_BYTES_L4: u64 = 0x30;
+
 /// `SECCFGR`'s reset value on the U5: every pin secure (RM0456, `GPIOx_SECCFGR`).
 const SECCFGR_RESET: u32 = 0xffff;
 
@@ -200,6 +221,9 @@ pub enum Variant {
     U5,
     /// The STM32WB port: the same ten plus `BRR` (RM0434 §10.5).
     Wb,
+    /// The STM32L47x/L48x port: the WB's eleven plus `ASCR`
+    /// (`GPIO_TypeDef`, ST CMSIS `stm32l476xx.h`).
+    L4,
 }
 
 impl Variant {
@@ -210,12 +234,13 @@ impl Variant {
             Variant::F4 => REGISTER_BYTES,
             Variant::U5 => REGISTER_BYTES_U5,
             Variant::Wb => REGISTER_BYTES_WB,
+            Variant::L4 => REGISTER_BYTES_L4,
         }
     }
 
     /// Whether the port has `BRR` at `+0x28`.
     fn has_brr(self) -> bool {
-        matches!(self, Variant::U5 | Variant::Wb)
+        matches!(self, Variant::U5 | Variant::Wb | Variant::L4)
     }
 }
 
@@ -259,6 +284,8 @@ struct State {
     locked: bool,
     /// `HSLVR` (`u5` only).
     hslvr: u32,
+    /// `l4`: `ASCR`, the analog switch control register. Stored only.
+    ascr: u32,
     /// `SECCFGR` (`u5` only).
     seccfgr: u32,
 }
@@ -294,6 +321,7 @@ impl State {
             lock_step: None,
             locked: false,
             hslvr: 0,
+            ascr: 0,
             seccfgr: SECCFGR_RESET,
         }
     }
@@ -620,6 +648,7 @@ impl Registers {
             // `BRR` is write-only and reads zero, like `BSRR`.
             0x28 if self.variant.has_brr() => 0,
             0x2c if self.variant == Variant::U5 => state.hslvr,
+            0x2c if self.variant == Variant::L4 => state.ascr,
             0x30 if self.variant == Variant::U5 => state.seccfgr,
             _ => 0,
         };
@@ -658,6 +687,11 @@ impl Registers {
             }
             0x30 if self.variant == Variant::U5 => {
                 state.seccfgr = value & 0xffff;
+                return false;
+            }
+            // `ASCR`: sixteen `ASCy` bits, stored. No pin moves.
+            0x2c if self.variant == Variant::L4 => {
+                state.ascr = value & 0xffff;
                 return false;
             }
             _ => return false,
@@ -773,7 +807,8 @@ impl Gpio {
         let moder = r.or_range("moder-reset", 0u64, 0..=u64::from(u32::MAX))? as u32;
         let ospeedr = r.or_range("ospeedr-reset", 0u64, 0..=u64::from(u32::MAX))? as u32;
         let pupdr = r.or_range("pupdr-reset", 0u64, 0..=u64::from(u32::MAX))? as u32;
-        let variant = match r.or_enum("variant", "f4", &["f4", "u5", "wb"])? {
+        let variant = match r.or_enum("variant", "f4", &["f4", "l4", "u5", "wb"])? {
+            "l4" => Variant::L4,
             "u5" => Variant::U5,
             "wb" => Variant::Wb,
             _ => Variant::F4,
@@ -918,6 +953,10 @@ impl Device for Gpio {
             w.write_u32(state.hslvr)?;
             w.write_u32(state.seccfgr)?;
         }
+        // And the `l4`'s one, on an `l4` alone, for the same reason.
+        if self.regs.variant == Variant::L4 {
+            w.write_u32(state.ascr)?;
+        }
         Ok(())
         // The pad levels are deliberately absent: they are the levels *other*
         // devices are driving, and each will restore its own and drive them
@@ -948,6 +987,9 @@ impl Device for Gpio {
         if self.regs.variant == Variant::U5 {
             state.hslvr = r.read_u32()? & 0xffff;
             state.seccfgr = r.read_u32()? & 0xffff;
+        }
+        if self.regs.variant == Variant::L4 {
+            state.ascr = r.read_u32()? & 0xffff;
         }
         *self.regs.state.lock() = state;
         self.regs.refresh_pins();
@@ -1018,8 +1060,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "variant",
             kind: ValueKind::Str,
             required: false,
-            summary: "register file: f4 (default, to AFRH), u5 (adds BRR, HSLVR, SECCFGR) or wb \
-                      (adds BRR)",
+            summary: "register file: f4 (default, to AFRH), u5 (adds BRR, HSLVR, SECCFGR), wb \
+                      (adds BRR) or l4 (adds BRR, ASCR)",
         },
     ],
     construct: |props| Ok(Box::new(Gpio::new(props)?)),
@@ -1050,7 +1092,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("moder-reset", ValueKind::Uint).range(0, u64::from(u32::MAX)))
         .prop(PropSchema::new("ospeedr-reset", ValueKind::Uint).range(0, u64::from(u32::MAX)))
         .prop(PropSchema::new("pupdr-reset", ValueKind::Uint).range(0, u64::from(u32::MAX)))
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "u5", "wb"]))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "u5", "wb"]))
         .region("")
         .region("regs")
         // `p{n}` is the pin; `in{n}` is what drives it from outside when the
@@ -1568,7 +1610,7 @@ mod tests {
         assert_eq!(gpio.region.len(), REGISTER_BYTES);
         let props = Props::new().with("variant", Value::from("u5"));
         assert_eq!(Gpio::new(&props).unwrap().variant(), Variant::U5);
-        assert!(Gpio::new(&Props::new().with("variant", Value::from("l4"))).is_err());
+        assert!(Gpio::new(&Props::new().with("variant", Value::from("f7"))).is_err());
     }
 
     #[test]
@@ -1608,6 +1650,52 @@ mod tests {
         for offset in (0..0x28).step_by(4) {
             assert_eq!(peek(&gpio, offset), peek(&restored, offset), "{offset:#x}");
         }
+    }
+
+    #[test]
+    fn an_l4_port_has_brr_and_ascr_and_its_snapshot_round_trips() {
+        // `GPIO_TypeDef` in `stm32l476xx.h`: BRR at 0x28, ASCR at 0x2C.
+        let saved = Gpio::new(&Props::new().with("variant", Value::from("l4"))).unwrap();
+        assert_eq!(saved.variant(), Variant::L4);
+        assert_eq!(saved.region.len(), REGISTER_BYTES_L4);
+        poke(&saved, 0x14, 0x00ff);
+        poke(&saved, 0x28, 0x0003);
+        assert_eq!(peek(&saved, 0x14), 0x00fc, "BRR clears");
+        assert_eq!(peek(&saved, 0x28), 0, "write-only");
+        assert_eq!(peek(&saved, 0x2c), 0, "ASCR resets to zero");
+        // The lock does not freeze it, and only sixteen bits exist.
+        poke(&saved, 0x1c, LCKK | 0xffff);
+        poke(&saved, 0x1c, 0xffff);
+        poke(&saved, 0x1c, LCKK | 0xffff);
+        assert_eq!(peek(&saved, 0x1c) & LCKK, LCKK);
+        poke(&saved, 0x2c, 0x1_8021);
+        assert_eq!(peek(&saved, 0x2c), 0x8021);
+        // A WB port has nothing there.
+        let wb = Gpio::with_variant(ResetValues::default(), Variant::Wb);
+        poke(&wb, 0x2c, 0xffff);
+        assert_eq!(peek(&wb, 0x2c), 0);
+
+        let mut shape = MachineShape::new();
+        shape.add_device("gpio", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("gpio", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(&saved, &mut chunk).unwrap();
+        }
+        let bytes = w.to_vec().unwrap();
+        let restored = Gpio::with_variant(ResetValues::default(), Variant::L4);
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("gpio", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        Device::load(&restored, &mut chunk.reader()).unwrap();
+        let before: Vec<u32> = (0..12).map(|i| peek_debug(&saved, i * 4)).collect();
+        let after: Vec<u32> = (0..12).map(|i| peek_debug(&restored, i * 4)).collect();
+        assert_eq!(before, after);
+        assert_eq!(after[11], 0x8021);
+        // A cold reset puts it back.
+        Device::reset(&restored, ResetKind::Cold);
+        assert_eq!(peek(&restored, 0x2c), 0);
     }
 
     #[test]
