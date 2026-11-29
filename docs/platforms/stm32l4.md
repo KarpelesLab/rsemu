@@ -84,7 +84,7 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 | DMA1, DMA2 | `0x40020000`, `0x40020400` | `st.dma`, `variant = "channel"`; U(S)ART, I2C and SDMMC1 requests wired per `CSELR` | 11–17; 56–60, 68, 69 | AHB1ENR 0, 1 |
 | DBGMCU | `0xE0042000` | `st.dbgmcu`, `variant = "l4"` | — | none |
 | FIREWALL | `0x40011C00` | **not placed** (`st.firewall` exists) | — | APB2ENR 7 |
-| USB OTG FS | `0x50000000` | **not placed** (`usb.dwc2` exists) | 67 | AHB2ENR 12 |
+| USB OTG FS | `0x50000000` | `usb.dwc2`, `variant = "l4"`, 12 channels, 6 endpoints, on the USB bus `usb` | 67 | AHB2ENR 12 |
 | ADC1, ADC2, ADC3 | `0x50040000` | no class | 18, 47 | AHB2ENR 13 |
 | DAC1 | `0x40007400` | no class | 54 | APB1ENR1 29 |
 | OPAMP1, OPAMP2 | `0x40007800` | no class | — | APB1ENR1 30 |
@@ -135,6 +135,193 @@ Putting it on a board is four statements; a board for firewall work should
 be a second machine or a parameter, and that is a decision for whoever needs
 it.
 
+## The USB OTG FS
+
+`usb.dwc2` was written from the F4's manual (RM0090 §34). This is what
+RM0351 Rev 11 §47 says about the L47x/L48x block, register by register,
+against what the class does with `variant = "l4"` — the variant this board
+selects, which exists because of the rows marked **closed**. Bit positions
+are `stm32l476xx.h`'s `USB_OTG_*_Pos`. Quotations are RM0351's. ST's
+low-level USB driver (`stm32l4xx_ll_usb.c` and `stm32l4xx_hal_pcd.c`,
+stm32l4xx-hal-driver v1.13.6, the BSD-3-Clause package of the Sources table)
+was read for the order firmware writes these registers in and which flags it
+polls; none of it is copied. The Linux `dwc2` driver is GPL and was not
+opened, and no emulator's source was.
+
+**How it is placed.** `0x5000 0000`, 256 KiB (Table 1: "0x5000 0000 - 0x5003
+FFFF 256 KB OTG_FS"); `wire otgfs.irq -> cpu.irq67` (Table 61, position 67:
+"OTG_FS global interrupt", vector `0x0000 014C`); `rcc.ahb2en12` and
+`rcc.ahb2rst12` to its `enable` and `reset` (§6.4.17: "Bit 12 OTGFSEN: OTG
+full speed clock enable"; §6.4.11: "Bit 12 OTGFSRST: USB OTG FS reset"); the
+device half on port 0 of the named USB bus `usb`. Its clock is a fixed 48 MHz
+domain, `hse * 6`.
+
+**What is and is not modelled around it.**
+
+- **`RCC_CCIPR.CLK48SEL` is not modelled.** §6.4.28: "00: HSI48 clock
+  selected as 48 MHz clock (only for STM32L49x/L4Ax devices, otherwise no
+  clock selected) 01: PLLSAI1 “Q” clock (PLL48M2CLK) … 10: PLL “Q” clock
+  (PLL48M1CLK) … 11: MSI clock selected as 48 MHz clock". On silicon the
+  block has no 48 MHz clock at `CCIPR`'s reset value and only an exact one if
+  firmware set the PLL up for it. Here it has 48 MHz always, so firmware that
+  forgets `CLK48SEL`, or programs a PLL that does not give 48 MHz, enumerates
+  here and would not on a board. Only the host role counts that clock (`HFIR`);
+  the device role has no timer in the model.
+- **`PWR_CR2.USV` is stored and gates nothing.** §5.4.2: "Bit 10 USV: VDDUSB
+  USB supply valid … Setting this bit is mandatory to use the USB OTG_FS
+  peripheral". `st.pwr`'s `l4` variant keeps the bit and reads it back; there
+  is no wire from it to the block, so firmware that forgets it enumerates here
+  too.
+- **The pins.** PA11/PA12 as AF10 are not checked: the block is on the bus
+  `usb` whatever `GPIOA_MODER` holds. The ID pin and V<sub>BUS</sub> are not
+  modelled (see `GOTGCTL` and `GCCFG` below).
+- **A gated block answers nothing.** With `OTGFSEN` clear the registers read
+  zero and drop writes, no frame runs, and the device half answers no token.
+  The first two are ST's rule for every gated peripheral; the last is the
+  model's own choice (`src/dev/usb/dwc2/gate.rs` says why), not the manual's.
+- **The wake-up.** EXTI's direct line 17 ("OTG FS wakeup", Table 62) has no
+  driver; there is no suspend and no wake-up from Stop.
+
+### Register by register
+
+"Closed" means the `l4` variant was written for it; the F4 behaviour is
+unchanged under `variant = "f4"`, the default.
+
+| Register | What RM0351 says | What the model does | |
+| --- | --- | --- | --- |
+| The instance | "Up to 12 host channels" (§47.2.2); Table 322: "Device bidirectional endpoints (including EP0) 6", "Host mode channels 12", "Size of dedicated SRAM 1.2 KB"; "a dedicated RAM of 1.25 Kbytes" (§47.2.1) | `channels = 12`, `endpoints = 6`, `fifo = 320` words. Every FIFO depth is clamped to 320; that the partitions fit in the RAM together, or do not overlap, is not checked | matches; overlap not modelled |
+| Access width | "The OTG_FS registers must be accessed by words (32 bits)" (§47.14) | a write must be 32 bits; a read may be 1, 2 or 4 bytes | differs (reads) |
+| `GOTGCTL` `0x000` | "Reset value: 0b0000 0XXX XX00 X001 0000 0000 XX00 0000". `BVALOEN` (6): "1: Internally Bvalid received from the PHY is overridden with BVALOVAL bit value"; `BSVLD` (19): "Indicates the device mode transceiver status"; `CIDSTS` (16): "1: The OTG_FS controller is in B-device mode". `CURMOD` (21) is L49x/L4Ax only (Table 322) | bits 1, 7:2, 11:9, 12 and 20 store. `BSVLD` is `BVALOVAL` when `BVALOEN` is set, otherwise whether the comparators are on (`GCCFG.VBDEN`, or `GUSBCFG.SRPCAP`/`HNPCAP`), and gates the connect. The A-session and V<sub>BUS</sub> overrides store and do nothing. No SRP, no HNP: `HNGSCS` and `DBCT` read 0, and in host mode `ASVLD` and `SRQSCS` simply read 1 | **closed** (the B-session override); the rest not modelled |
+| — the ID pin | "The host or peripheral (the default) role is assumed depending on the ID input pin" (§47.5.1); the reset value has `CIDSTS` = 1 | there is no ID pin: with no role forced the core is a host (`CMOD` = 1, `CIDSTS` = 0) until `FDMOD`. ST's stack forces the mode and is unaffected | differs |
+| `GOTGINT` `0x004` | `SEDET` (2): "Session end detected"; `SRSSCHG`, `HNSSCHG`, `HNGDET`, `ADTOCHG`, `DBCDNE`; all `rc_w1`. §47.6.2: "If a drop in VBUS below B-session valid happens to be detected … the OTG_FS automatically disconnects and the session end detected (SEDET bit in OTG_GOTGINT) interrupt is generated" | `SEDET` is set when a device-mode B-session stops being valid, and `GINTSTS.OTGINT` with it. The other five are never set | **closed** (`SEDET`); the rest not modelled |
+| `GAHBCFG` `0x008` | "Reset value: 0x0000 0000"; `GINTMSK` (0), `TXFELVL` (7), `PTXFELVL` (8) | `GINTMSK` gates the interrupt line. `TXFELVL` stores; `TXFE` always means completely empty. Bits 4:1 store too (the F4's) | matches (`GINTMSK`); differs (`TXFELVL`) |
+| `GUSBCFG` `0x00C` | "Reset value: 0b0X00 0000 0000 0000 0001 0100 0100 0000"; `PHYSEL` (6): "This bit is always 1 with read-only access"; `FDMOD`: "After setting the force bit, the application must wait at least 25 ms before the change takes effect" | resets to `0x0000_1440`; `PHYSEL` reads 1; `TOCAL`, `SRPCAP`, `HNPCAP`, `TRDT` store. `FDMOD`/`FHMOD` take effect at the write. Bit 31 stores (reserved here) | **closed** (the reset value); differs (no 25 ms) |
+| `GRSTCTL` `0x010` | "Reset value: 0x8000 0000". `CSRST`: "Clears the interrupts and all the CSR register bits except for the following bits: GATEHCLK bit in OTG_PCGCCTL, STPPCLK bit in OTG_PCGCCTL, FSLSPCS bits in OTG_HCFG, DSPD bit in OTG_DCFG, SDIS bit in OTG_DCTL, OTG_GCCFG register, OTG_GPWRDN register, OTG_GADPCTL register". `TXFNUM`: "00000: … Tx FIFO 0 flush in device mode … 10000: Flush all the transmit FIFOs in device or host mode". `PSRST` is L49x/L4Ax only | `AHBIDL` always reads 1. `CSRST`, `TXFFLSH`, `RXFFLSH` and `FCRST` complete inside the write, so they never read back set. `CSRST` keeps the listed bits. `TXFFLSH` in device mode empties the named `IN` endpoint's FIFO — it used to touch only the host channels', on either variant | **closed** (what `CSRST` keeps; the device-mode flush); differs (no duration) |
+| `GINTSTS` `0x014` | "Reset value: 0b0X0X 0100 0000 0000 0000 0000 0010 0000". `USBRST` (12), `ENUMDNE` (13): "The core sets this bit to indicate that speed enumeration is complete"; `NPTXFE` (5): "Accessible in host mode only" | device mode raises `MMIS`, `SOF` (when a host sends one), `RXFLVL`, `GINAKEFF`, `GONAKEFF`, `USBRST`, `ENUMDNE`, `IEPINT`, `OEPINT`, `CIDSCHG`. `USBRST` and `ENUMDNE` are raised together: a bus reset has no duration here. `NPTXFE` follows endpoint 0's FIFO in device mode. `SRQINT` (30: "In device mode, this interrupt is asserted when VBUS is in the valid range for a B-peripheral device") is raised when a device-mode B-session becomes valid — at the register write that makes it so, the override included. `ESUSP`, `USBSUSP`, `EOPF`, `ISOODRP`, `IISOIXFR`, `RSTDET`, `LPMINT` and `WKUPINT` are never raised | matches for what enumeration uses; **closed** (`SRQINT`); differs (`ENUMDNE` timing, `NPTXFE`); suspend and LPM not modelled |
+| `GINTMSK` `0x018` | one mask bit per `GINTSTS` bit | all 32 bits store | matches |
+| `GRXSTSR`/`GRXSTSP` `0x01C`/`0x020` | device mode `PKTSTS`: "0001: Global OUT NAK … 0010: OUT data packet received 0011: OUT transfer completed … 0100: SETUP transaction completed … 0110: SETUP data packet received"; `BCNT` 14:4, `EPNUM` 3:0, `DPID` 16:15, `FRMNUM` 24:21. `STSPHST` (27) is L49x/L4Ax only | `0010`, `0011`, `0100` and `0110` with `BCNT` and `EPNUM`; `FRMNUM` from the last SOF. `DPID` is always `00`. No `0001` entry. A zero-length `OUT` produces only the "transfer completed" word, not a data word with `BCNT` = 0 | matches for control transfers; differs (`DPID`, zero-length `OUT`) |
+| `GRXFSIZ` `0x024` | "Reset value: 0x0000 0200"; "Minimum value is 16" | resets to it; 16 bits store; no minimum enforced | matches |
+| `DIEPTXF0` `0x028` | "Reset value: 0x0200 0200"; depth 31:16, start address 15:0 | resets to it; the depth is used, the start address stored | matches |
+| `HNPTXSTS` `0x02C` | "Reset value: 0x0008 0200"; "In device mode, this register is not valid" | free words (clamped to 320, so `0x0008_0140` at reset) and a queue of 8; in device mode it reports endpoint 0's FIFO | differs |
+| `GCCFG` `0x038` | "Reset value: 0x0000 XXXX". `PWRDWN` (16): "When reset, the PHY is kept in power-down … 0 = USB FS PHY disabled 1 = USB FS PHY enabled"; `VBDEN` (21): "Enables VBUS sensing comparators to detect VBUS valid levels on the VBUS PAD … If HNP and/or SRP support is enabled, VBUS comparators are automatically enabled independently of VBDEN value"; `BCDEN`, `DCDEN`, `PDEN`, `SDEN` (20:17); results at 3:0. No `NOVBUSSENS` | bits 21:16 store; 3:0 read 0. With `PWRDWN` clear the device half is off the bus. `VBDEN` (or `SRPCAP`/`HNPCAP`) with no override is a valid B-session — **a cable with V<sub>BUS</sub> is assumed**; with neither, there is no session and no connect, which is this model's reading of "0 = VBUS detection disabled" rather than a sentence of the manual's. Battery-charging detection is not modelled, and `BCDEN` does not take the PHY away. `PWRDWN` does not gate the host role | **closed** (`PWRDWN`, `VBDEN`); BCD not modelled |
+| `CID` `0x03C` | "Reset value: 0x0000 2000"; "Application-programmable ID field" | `cid = 0x2000`; read-write | matches |
+| `GSNPSID`, `GHWCFG1`–`3` `0x040`–`0x04C` | not in RM0351; the header's `USB_OTG_GlobalTypeDef` has them | read 0. ST's `USB_EP0_OutStart` and `PCD_EP_OutXfrComplete_int` compare `GSNPSID` with `USB_OTG_CORE_ID_300A`/`310A` and so take their older-core path here | not modelled; the part's value unknown |
+| `GLPMCFG` `0x054`, `GPWRDN` `0x058`, `GADPCTL` `0x060` | "Reset value: 0x0000 0000", "0x0000 0010", "0x0000 0000"; Table 322 marks LPM, ADP and BCD supported | read 0, writes dropped | not modelled |
+| `HPTXFSIZ` `0x100` | "Reset value: 0x0200 0400" | resets to it | **closed** |
+| `DIEPTXFx` `0x104`… | "(x = 1 to 5) Reset value: Block 1: 0x0200 0400 … Block 2: 0x0200 0600 … Block 3: 0x0200 0800 … Block 4: 0x0200 0A00 … Block 5: 0x0200 0C00" | five registers, resetting to those; depth used, start address stored | **closed** |
+| `HCFG` `0x400`, `HFIR` `0x404`, `HFNUM` `0x408`, `HPTXSTS` `0x410`, `HAINT` `0x414`, `HAINTMSK` `0x418`, `HPRT` `0x440` | reset values `0`, `0x0000 EA60`, `0x0000 3FFF`, `0x0008 0100`, `0`, `0`; `HFIR.RLDCTRL` (16) | the same offsets; the same reset values except `HPTXSTS`, which reads `0x0008_0140` (free words clamped to the RAM). `RLDCTRL` is not stored. Bit layouts not compared | offsets and resets match but one; not verified further |
+| `HCCHARx`, `HCINTx`, `HCINTMSKx`, `HCTSIZx` `0x500 + 0x20·x` | "(x = 0 to 11)", all reset 0 | twelve channels, a thirteenth reads 0. Bit layouts not compared | count matches; not verified further |
+| `DCFG` `0x800` | "Reset value: 0x0220 0000"; `DSPD` 1:0: "11: Full speed (USB 1.1 transceiver clock is 48 MHz)", the rest reserved; `NZLSOHSK` (2); `DAD` 10:4: "The application must program this field after every SetAddress control command"; `PFIVL` 12:11. `ERRATIM` is L49x/L4Ax only | resets to 0 (bits 25 and 21, reserved in the layout, read 0). `DSPD`, `NZLSOHSK`, `DAD`, `PFIVL` store; `NZLSOHSK` and `PFIVL` do nothing. See "SET_ADDRESS" below for when `DAD` takes effect | **closed** (`DAD` timing); differs (reset value) |
+| `DCTL` `0x804` | "Reset value: 0x0000 0002"; `SDIS` (1): "0: Normal operation. When this bit is cleared after a soft disconnect, the core generates a device connect event to the USB host"; `SGINAK`/`CGINAK`/`SGONAK`/`CGONAK`, `GINSTS`, `GONSTS`; `RWUSIG`, `TCTL`, `POPRGDNE`; `DSBESLRJCT` (18) | resets to 2. `SDIS` connects and disconnects (with `PWRDWN` and a B-session, above). The four NAK controls drive `GINSTS`/`GONSTS` and are honoured. `RWUSIG`, `TCTL`, `POPRGDNE` store. `DSBESLRJCT` is not stored | matches; LPM bit not modelled |
+| `DSTS` `0x808` | "Reset value: 0x0000 0010"; `ENUMSPD` 2:1: "11: Full speed using embedded FS PHY"; `FNSOF` 21:8; `SUSPSTS` (0); `EERR` (3); `DEVLNSTS` 23:22 | `ENUMSPD` reads `11` — so the register reads `0x6` at reset, not `0x10` — and `FNSOF` the last SOF's frame number. `SUSPSTS`, `EERR` and `DEVLNSTS` read 0 | matches (`ENUMSPD`, `FNSOF`); differs (reset value); suspend not modelled |
+| `DIEPMSK` `0x810` | `XFRCM` (0), `EPDM` (1), `TOM` (3), `ITTXFEMSK` (4), `INEPNMM` (5), `INEPNEM` (6), `NAKM` (13) | bits 0, 1, 3, 4, 6 and 7 store; 5 and 13 are dropped, and the interrupts they would unmask are never raised | matches for what is raised |
+| `DOEPMSK` `0x814` | `XFRCM` (0), `EPDM` (1), `STUPM` (3), `OTEPDM` (4), `STSPHSRXM` (5), `OUTPKTERRM` (8), `BERRM` (12), `NAKMSK` (13) | bits 0, 1, 3, 4 and 6 store (6 is the F4's `B2BSTUP`, reserved here); 5, 8, 12, 13 are dropped — ST's reset handler writes `OTEPSPRM` and `NAKM` and loses nothing by it | matches for what is raised |
+| `DAINT` `0x818`, `DAINTMSK` `0x81C` | "Bit 16 for OUT endpoint 0 …", "Bit 0 for IN endpoint 0 …" | as described, for six endpoints | matches |
+| `DVBUSDIS` `0x828`, `DVBUSPULSE` `0x82C` | "Reset value: 0x0000 17D7", "0x0000 05B8" | reset to those, store, do nothing; `DVBUSPULSE` keeps 12 bits of the 16 | matches (inert) |
+| `DIEPEMPMSK` `0x834` | "TXFE interrupt one bit per IN endpoint" | masks `TXFE` per endpoint, which is how ST's stack is told to fill a FIFO | matches |
+| `DIEPCTL0` `0x900` | `MPSIZ` 1:0: "00: 64 bytes 01: 32 bytes 10: 16 bytes 11: 8 bytes"; `USBAEP` "always set to 1"; `STALL`: "the core clears it when a SETUP token is received"; `EPENA`: "The core clears this bit before setting … Transfer completed"; `SNAK`/`CNAK`/`NAKSTS`. §47.16.5: "The core internally sets the IN NAK and OUT NAK bits for the control IN/OUT endpoints on which the SETUP packet was received" | `MPSIZ`, `USBAEP`, `STALL`, `EPENA`, `SNAK`/`CNAK`/`NAKSTS` as described. The core does **not** set `NAKSTS` when a `SETUP` arrives, so firmware that re-arms with `EPENA` and no `CNAK` works here and would not on silicon; ST's writes `CNAK` with it. `TXFNUM` stores and is not followed: FIFO *n* is endpoint *n*'s | matches; differs (no NAK on `SETUP`) |
+| `DIEPCTLx` `0x900 + 0x20·x` | "(x = 1 to 5)"; `USBAEP`: "The core clears this bit for all endpoints (other than EP 0) after detecting a USB reset"; `SD0PID`/`SODDFRM`, `EONUM`/`DPID` | type, packet size, `STALL`, `EPENA`/`EPDIS`, `SNAK`/`CNAK` work. `USBAEP` is **not** cleared by a bus reset. No data toggle: `SD0PID`/`SODDFRM` are dropped and `DPID` reads 0 | matches for bulk and interrupt data; differs (`USBAEP`, toggle) |
+| `DIEPINTx` `0x908 + 0x20·x` | "Reset value: 0x0000 0080"; `XFRC` (0), `EPDISD` (1), `TOC` (3), `ITTXFE` (4), `INEPNM` (5), `INEPNE` (6), `TXFE` (7), `PKTDRPSTS` (11), `NAK` (13) | reads `0x80` at reset (`TXFE`, derived from the FIFO). `XFRC`, `EPDISD`, `ITTXFE`, `TXFE` are raised; the others never | matches for what is raised |
+| `DIEPTSIZ0` `0x910` | `PKTCNT[1:0]` 20:19, `XFRSIZ[6:0]` | `PKTCNT` is one bit, 19; `XFRSIZ` seven. ST's stack programs one packet at a time on endpoint 0 | differs (`PKTCNT` width) |
+| `DTXFSTSx` `0x918 + 0x20·x` | "Reset value: 0x0000 0200"; "IN endpoint Tx FIFO space available … in terms of 32-bit words" | free words of the endpoint's FIFO, clamped to 320 — `0x140` at reset. A packet leaves the FIFO in whole words (§47.4.3: "writing 32-bit words to dedicated OTG locations (push registers)"); the model used to take only the bytes and leave a packet's padding at the head of the next one | **closed** (word accounting); differs (reset value) |
+| `DIEPTSIZx` | `MCNT` 30:29, `PKTCNT` 28:19, `XFRSIZ` 18:0 | `PKTCNT` and `XFRSIZ` count down; `MCNT` stores | matches |
+| `DOEPCTL0` `0xB00` | "Reset value: 0x0000 8000"; `EPDIS`: "The application cannot disable control OUT endpoint 0"; `MPSIZ`: "the same as what is programmed in control IN endpoint 0" | reads `0x8000` at reset; `EPDIS` ignored; `MPSIZ` mirrors `DIEPCTL0`; `SNPM` stores | matches |
+| `DOEPINTx` `0xB08 + 0x20·x` | "Reset value: 0x0000 0080"; `XFRC` (0), `EPDISD` (1), `STUP` (3), `OTEPDIS` (4), `STSPHSRX` (5), `BERR` (12), `NAK` (13); bit 6 reserved. §47.16.5: "When the application pops the setup stage done word from the receive FIFO, the core interrupts the application with an STUP interrupt" | reads 0 at reset. `XFRC`, `EPDISD`, `STUP`, `OTEPDIS` are raised; `STSPHSRX`, `BERR`, `NAK` never. `STUP` (and an `OUT`'s `XFRC`) is raised when the packet *arrives*, not when its "done" word is popped — a handler that takes `RXFLVL` first, as ST's does, cannot tell | matches for what is raised; differs (reset value, `STUP` timing) |
+| `DOEPTSIZ0` `0xB10` | `STUPCNT` 30:29, `PKTCNT` (19), `XFRSIZ[6:0]`. "the core receives SETUP packets and writes them to the receive FIFO, irrespective of the NAK status and EPENA bit setting"; "The STUPCNT field is decremented every time the control endpoint receives a SETUP packet" | as described: a `SETUP` is taken whatever `NAKSTS` and `EPENA` say, and `STUPCNT` counts down to zero. `B2BSTUP` and back-to-back setups are not modelled | matches |
+| `DOEPCTLx`, `DOEPTSIZx` | "(x = 1 to 5)"; `SD0PID`/`SD1PID`, `RXDPID` | as `DIEPCTLx`; a short packet ends the transfer; no toggle | matches for bulk and interrupt data; differs (toggle) |
+| `PCGCCTL` `0xE00` | "Reset value: 0x200B 8000"; `STPPCLK` (0), `GATEHCLK` (1), `ENL1GTG` (5) `rw`; `PHYSUSP` (4), `PHYSLEEP` (6), `SUSP` (7) read-only | resets to 0 and stores all 32 bits. `STPPCLK` stops the host's frames; nothing else is acted on, and the device half keeps answering with `STPPCLK` set | differs |
+
+### V<sub>BUS</sub>: the rule this board follows
+
+The L476 has no `NOVBUSSENS`. Firmware either overrides the session
+(`GOTGCTL.BVALOEN` with `BVALOVAL`, what ST's `USB_DevInit` writes with
+V<sub>BUS</sub> sensing off) or leaves it to the comparators (`GCCFG.VBDEN`,
+what it writes with sensing on). The fabric has no V<sub>BUS</sub> wire and
+a bus cannot be asked whether a host has opened it, so the rule is:
+**comparators that are enabled see a cable.** With `PWRDWN` and `VBDEN` set
+and `DCTL.SDIS` clear the device is on the bus `usb`, `GOTGCTL.BSVLD` reads
+1, `GINTSTS.SRQINT` has been raised, and a host that opens the bus and
+resets the port is seen as `USBRST` and `ENUMDNE`. With neither `VBDEN` nor
+an override there is no session: `BSVLD` reads 0, the device is not on the
+bus, and a host's reset reaches nobody. `ASVLD` is a host-mode bit ("Only
+accessible in host mode", §47.15.1) and reads 0 in device mode.
+
+What that rule cannot express is a board with sensing on and *no* cable: on
+silicon it would wait for V<sub>BUS</sub>; here it connects at once. A
+`vbus` input on the class is what would fix it, when something has a
+V<sub>BUS</sub> to drive.
+
+`the_otg_fs_comes_up_with_vbus_sensing_and_answers_a_host` is this path,
+with the register values a downstream L476 firmware was traced writing
+(`GUSBCFG` `0x40` then `0x4000_0000`, `GCCFG` `0x1_0000` then `0x20_0000`,
+`GRSTCTL` `0x420` and `0x10`, `DAINTMSK` `0xFFFF_FFFF`, `0xFF` to each
+`DIEPINTn`/`DOEPINTn`). Each bit was checked against §47.15 and is quoted in
+the test's doc comment. The two `GCCFG` values are taken as bits set one
+after the other: written as whole-register values the second would clear
+`PWRDWN`, and the test ends by showing that this takes the device off the
+bus. `CSRST`, `TXFFLSH` and `RXFFLSH` read back clear at the first read with
+`AHBIDL` set (§47.15.5: "Reset value: 0x8000 0000"), so a loop that polls
+them does not spin — and does not wait either: the "at least 3 PHY clocks"
+after `CSRST` and the 25 ms after `FDMOD` are not modelled.
+
+### SET_ADDRESS
+
+The one difference that stopped enumeration outright. §47.16.5 gives firmware
+the order — "Endpoint initialization on SetAddress command: 1. Program the
+OTG_DCFG register with the device address received in the SetAddress command
+2. Program the core to send out a status IN packet" — and ST's stack follows
+it (`USB_SetDevAddress` from the setup handler, then a zero-length `IN`). USB
+2.0 §9.4.6: "The USB device does not change its device address until after the
+Status stage of this request is completed successfully." The F4 model moved to
+the new address at the `DCFG` write, so the host's status `IN`, still sent to
+address 0, found nobody. With `variant = "l4"` the address the core answers at
+trails `DCFG.DAD` until the next `IN` transfer on endpoint 0 completes. What
+silicon does with a `DAD` written when no status stage follows is not in the
+manual; the model waits for the next endpoint-0 `IN` regardless.
+
+**`variant = "f4"` still has the old behaviour**, and the two all-variant
+fixes above (the device-mode FIFO flush, a packet leaving in whole words) are
+the only changes it saw. Whether RM0090 words the SetAddress sequence the same
+way was not checked — that manual was not to hand — so an F4 board that places
+the class should expect ST's stack to fail at `SET_ADDRESS` until someone
+reads it.
+
+### How far enumeration gets
+
+All the way through what was asked: bus reset, `GET_DESCRIPTOR(DEVICE)`,
+`SET_ADDRESS`, and two more control reads at the new address.
+`tests/stm32l4_board.rs`'s `the_otg_fs_enumerates_as_a_full_speed_device`
+plays the device side over the board's bus with the register writes of ST's
+low-level driver, and the host side on the bus `usb`:
+
+| Step | Host puts on the bus | Device answers |
+| --- | --- | --- |
+| reset | port reset | `GINTSTS` = `USBRST \| ENUMDNE`; `DSTS.ENUMSPD` = `11` |
+| 1 | `SETUP` to address 0: `80 06 00 01 00 00 40 00` | ACK |
+| | `IN` before the firmware has armed endpoint 0 | NAK |
+| | `IN` | `12 01 00 02 02 00 00 40 83 04 40 57 00 02 01 02 03 01` (18 bytes) |
+| | `OUT`, zero length | ACK |
+| 2 | `SETUP` to address 0: `00 05 05 00 00 00 00 00` | ACK |
+| | `IN` to address 5, after `DCFG.DAD` = 5 | nothing: not there yet |
+| | `IN` to address 0 | zero-length packet, ACK |
+| | `SETUP` to address 0 | nothing: vacated |
+| 3 | `SETUP` to address 5: `80 06 00 02 00 00 09 00` | ACK |
+| | `IN` | `09 02 20 00 01 01 00 C0 32` (9 bytes) |
+| | `OUT`, zero length | ACK |
+| 4 | `SETUP` to address 5: `80 06 00 01 00 00 12 00` | ACK |
+| | `IN` | the 18 bytes of step 1 |
+| | `OUT`, zero length | ACK |
+
+The descriptor bytes are the test's, pushed into endpoint 0's FIFO a word at
+a time; the emulator holds no descriptor. What this does **not** prove:
+`SET_CONFIGURATION` and anything on endpoints 1 to 5 (bulk and interrupt
+endpoints are covered by `usb.dwc2`'s own tests, on the F4 variant, not on
+this board); ST's USB device library, which was not read — it is a separate
+package from the HAL and its licence was not checked — and whose callbacks
+decide *when* the driver functions above are called, so the order here is the
+manual's (§47.16.3, §47.16.5); and a host controller on the other end — the
+host here is the test putting tokens on the bus.
+
 ## What is not modelled, stated plainly
 
 - **Every "no class" row above.** An access is a BusFault.
@@ -158,8 +345,9 @@ it.
   are not modelled. `MEM_MODE` = 011 aliases SRAM1.
 - **The option bytes' memory image** at `0x1FFF7800` (RM0351 Table 8) is not
   mapped; `st.flash` holds the option words behind its registers.
-- **The USB OTG FS** (`usb.dwc2` was written from the F4's manual) and **the
-  firewall** (above).
+- **The firewall** (above).
+- **Parts of the USB OTG FS**: the "differs" and "not modelled" rows of the
+  table in "The USB OTG FS" below, and `RCC_CCIPR.CLK48SEL`.
 - **I2C1–3, SPI1–3** are placed with nothing on their buses; **SDMMC1** with
   an empty card slot (`sd0`), which answers every command with a timeout
   until a host opens it.
@@ -216,8 +404,19 @@ corresponding section being read:
 - **The HSE.** 8 MHz is `HSE_VALUE` in ST's HAL template. The range the part
   accepts (DS10198) and what the Nucleo feeds it with (its user manual) were
   not read.
-- **The USB OTG FS instance.** RM0351's OTG chapter was not read against
-  `usb.dwc2`, which is why it is not placed.
+- **The USB OTG FS's host role, bit by bit.** §47.15.23–§47.15.33 were read
+  for offsets, reset values and the channel count, which the table below
+  records; the bit layouts of `HCFG`, `HPRT`, `HCCHARx`, `HCINTx` and
+  `HCTSIZx` were not compared with the model's, and nothing on this board
+  exercises them. The host programming model (§47.16.4), the OTG programming
+  model (§47.16.7), LPM, ADP and battery-charging detection were not read
+  beyond their register headings.
+- **The OTG_FS register map table** (Table 333): every bit is on a line of
+  its own in the extract and it was not used; each reset value in the table
+  below is from its own register section instead.
+- **`GSNPSID` and `GHWCFG1`–`3`.** `stm32l476xx.h` has them at `0x040`–`0x04C`
+  and RM0351 does not describe them, so what an L476 reads there is not known
+  here. The model reads zero.
 - **`SYSCFG_CFGR1` and the other SYSCFG reset values**, `PWR`'s, and the
   flash option bytes' factory values: the models' own.
 - **The package code.** `0` for LQFP64 is `LL_UTILS_PACKAGETYPE_LQFP64`; the
@@ -241,6 +440,13 @@ corresponding section being read:
   init.
 - `machine::catalog`'s `every_shipped_machine_realizes` and
   `every_shipped_machine_resumes_from_its_own_snapshot` include the board.
+- `tests/stm32l4_board.rs`, module `otg_fs` — five more, also corpus-free:
+  the block at `0x50000000` gated by `AHB2ENR.OTGFSEN`, reset by
+  `AHB2RSTR.OTGFSRST`, with RM0351's reset values and `PWR_CR2.USV` reading
+  back; off the bus until `GCCFG.PWRDWN` and a B-session, with `SRQINT` and
+  `SEDET`; the enumeration above; the V<sub>BUS</sub>-sensing bring-up; and
+  a hand-assembled handler at vector 67 taking the `USBRST` interrupt. `src/dev/usb/dwc2/device/tests.rs` has the `l4` variant's unit
+  tests and its snapshot round trip.
 - There is **no vendor-HAL test yet**, which the U5 and WB boards have. ST's
   L4 HAL built for this part and run to a checked console line is the next
   proof worth having.
