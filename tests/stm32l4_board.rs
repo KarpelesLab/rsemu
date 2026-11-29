@@ -454,6 +454,124 @@ fn tim2_updates_arrive_at_the_programmed_rate_from_reset() {
     }
 }
 
+/// TIM2 counts its first period from the instruction that sets `CEN`, not
+/// from where the scheduler round that instruction ran in began.
+///
+/// A register write lands at the tick the device was last caught up to. With
+/// a second runnable on the processor's crystal — and `st.dma` is one, on
+/// every STM32 board — no device is caught up inside a round, so the write
+/// landed at the round's start and the timer's first update came 1 000 clocks
+/// after *that*: about forty core clocks early here, and up to a whole round
+/// early for a timer enabled late in one. With no DMA channel enabled the
+/// controllers are idle and do not count (`Runnable::idle`), the processor
+/// has the crystal to itself, and the write lands on the cycle it is made on.
+///
+/// Measured against a second machine stepped one core clock at a time, which
+/// is how the cycle of the enabling `str` is found without trusting the
+/// arithmetic under test.
+#[test]
+fn tim2_counts_its_first_period_from_the_instruction_that_enables_it() {
+    const CR1: u64 = TIM2;
+    const SR: u64 = TIM2 + 0x10;
+    let peek = |m: &Machine, addr: u64| {
+        m.space("mem")
+            .expect("the memory space")
+            .read(addr, Width::U32, MemAttrs::DEBUG)
+            .expect("TIM2 answers")
+    };
+    let core_clocks = |m: &Machine| {
+        let cpu = m
+            .device("cpu")
+            .and_then(|d| d.domain())
+            .expect("the core has a clock domain");
+        m.clocks().ticks(cpu).expect("a tick count")
+    };
+
+    // The reset MSI is 4 MHz, so a core clock is 250 ns.
+    let (mut fine, _console) = boot(&irq_image());
+    let mut enabled_at = None;
+    for clock in 1..=400u64 {
+        fine.step_until(GlobalTime::from_nanos(clock * 250))
+            .expect("it steps");
+        if peek(&fine, CR1) & 1 != 0 {
+            enabled_at = Some(core_clocks(&fine));
+            break;
+        }
+    }
+    let enabled_at = enabled_at.expect("the firmware sets CEN within 100 µs");
+    assert!(enabled_at > 20, "well inside the first round: {enabled_at}");
+
+    // One whole round, which ends on TIM2's first update.
+    let (mut m, _console) = boot(&irq_image());
+    m.run_quantum().expect("a round");
+    assert_ne!(peek(&m, SR) & 1, 0, "UIF: the round ended on the update");
+    let period = core_clocks(&m) - enabled_at;
+    // ARR is 999 and TIM2's kernel clock is the core's: 1 000 core clocks.
+    // The slack is the `str` itself — the stepped machine sees `CEN` from the
+    // clock the instruction began on, and the access is its second.
+    assert!(
+        (1_000..=1_003).contains(&period),
+        "the first update came {period} core clocks after CEN was set at {enabled_at}"
+    );
+}
+
+/// Firmware that starts a memory-to-memory DMA transfer by itself, a few
+/// instructions after reset — in the middle of the first scheduler round:
+///
+/// ```text
+/// 08: 4c06       ldr  r4, =0x40021000   @ RCC
+/// 0a: 2001       movs r0, #1
+/// 0c: 64a0       str  r0, [r4, #0x48]   @ AHB1ENR = DMA1EN
+/// 0e: 4d06       ldr  r5, =0x40020000   @ DMA1
+/// 10: 4906       ldr  r1, =0x20000200
+/// 12: 6129       str  r1, [r5, #0x10]   @ CPAR1: the source, in SRAM1
+/// 14: 4906       ldr  r1, =0x10000200
+/// 16: 6169       str  r1, [r5, #0x14]   @ CMAR1: the destination, in SRAM2
+/// 18: 2104       movs r1, #4
+/// 1a: 60e9       str  r1, [r5, #0x0c]   @ CNDTR1: four words
+/// 1c: 4905       ldr  r1, =0x00004ac1   @ MEM2MEM, 32-bit both sides, MINC, PINC, EN
+/// 1e: 60a9       str  r1, [r5, #0x08]   @ CCR1
+/// 20: e7fe       b    .
+/// 22: bf00       nop
+/// 24: literal pool
+/// ```
+const DMA_START: [u8; 0x38] = [
+    0x00, 0x80, 0x01, 0x20, 0x09, 0x00, 0x00, 0x08, //
+    0x06, 0x4c, 0x01, 0x20, 0xa0, 0x64, 0x06, 0x4d, 0x06, 0x49, 0x29, 0x61, //
+    0x06, 0x49, 0x69, 0x61, 0x04, 0x21, 0xe9, 0x60, 0x05, 0x49, 0xa9, 0x60, //
+    0xfe, 0xe7, 0x00, 0xbf, //
+    0x00, 0x10, 0x02, 0x40, 0x00, 0x00, 0x02, 0x40, 0x00, 0x02, 0x00, 0x20, //
+    0x00, 0x02, 0x00, 0x10, 0xc1, 0x4a, 0x00, 0x00, //
+];
+
+/// A DMA channel the firmware enables in the middle of a round still copies
+/// what it was told to.
+///
+/// The controller was idle when the round began, so it sits that round out
+/// (`Runnable::idle`): the scheduler asked it once, before the processor ran,
+/// and does not ask again when the processor sets `EN`. The transfer starts
+/// with the next round and runs to its end.
+#[test]
+fn a_dma_transfer_the_firmware_starts_mid_round_still_completes() {
+    const DMA1: u64 = 0x4002_0000;
+    const ISR: u64 = DMA1;
+    const CCR1: u64 = DMA1 + 0x08;
+    const CNDTR1: u64 = DMA1 + 0x0C;
+    const SRC: u64 = 0x2000_0200;
+    const DST: u64 = 0x1000_0200;
+    let (mut m, _console) = boot(&DMA_START);
+    for k in 0..4 {
+        wr(&m, SRC + 4 * k, 0xc0de_0000 + k);
+    }
+    run_ms(&mut m, 3);
+    assert_eq!(rd(&m, CCR1) & 0x4ac0, 0x4ac0, "the firmware configured it");
+    for k in 0..4 {
+        assert_eq!(rd(&m, DST + 4 * k), 0xc0de_0000 + k, "word {k}");
+    }
+    assert_eq!(rd(&m, CNDTR1), 0);
+    assert_ne!(rd(&m, ISR) & 1 << 1, 0, "TCIF1");
+}
+
 /// A run cut inside the round TIM2 is enabled in reaches the state of the
 /// same run taken whole.
 ///

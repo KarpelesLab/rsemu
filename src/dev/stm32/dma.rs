@@ -1748,6 +1748,21 @@ impl Device for Dma {
         true
     }
 
+    fn run_idle(&self) -> bool {
+        // No channel enabled: nothing is armed, so nothing can move a beat,
+        // and `run` would consume its budget having done nothing. `EN` goes
+        // 0 -> 1 only through a write to `CCRx`/`SxCR` — a request line, a
+        // clock gate and a reset can each stop a channel and none can start
+        // one — so this stays true until the guest writes here, which is the
+        // contract (`Runnable::idle`). It is what keeps a board's processor
+        // from sharing its crystal with a controller that is switched off,
+        // which is every round of firmware that does not use DMA.
+        let state = self.shared.state.lock();
+        state.unit[..self.shared.units]
+            .iter()
+            .all(|u| u.cr & CR_EN == 0)
+    }
+
     fn run(&self, budget: Budget) -> Consumed {
         let cap = budget.ticks.min(MAX_BEATS_PER_RUN);
         let moved = self.pump(cap);
