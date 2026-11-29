@@ -35,12 +35,13 @@
 //! with the minimum and maximum beside it; the cases are interleaved run by
 //! run so that a noisy neighbour lands on all of them rather than one. The
 //! random cases walk a precomputed table of addresses confined to a few
-//! hundred kilobytes, so that what is measured is the dispatch and not the
-//! host's cache hierarchy.
+//! tens of kilobytes -- inside the host's first-level cache -- so that what is
+//! measured is the dispatch and not the host's cache hierarchy.
 //!
 //! ```text
 //! cargo bench --bench space_access
 //! cargo bench --bench space_access -- --runs 9 --only stm32
+//! cargo bench --bench space_access -- --case "ram store"   # cases by substring
 //! cargo bench --bench space_access -- --smoke        # CI: does it still work
 //! ```
 //!
@@ -277,7 +278,7 @@ fn cases<'a>(
     hole: u64,
     wide: Width,
 ) -> Vec<Case<'a>> {
-    let rnd = offsets(128 << 10, 0x9e37_79b9_7f4a_7c15);
+    let rnd = offsets(32 << 10, 0x9e37_79b9_7f4a_7c15);
     let rnd2 = offsets(16 << 10, 0xdead_beef_cafe_f00d);
     let fetch = data_attrs().with_purpose(AccessPurpose::FETCH);
     let attrs = data_attrs();
@@ -440,6 +441,46 @@ fn cases<'a>(
             sum
         }),
     ));
+    // A burst under one guard — a DMA transfer, a debugger dump — which is
+    // the access path with the lock taken out of it.
+    v.push((
+        "held view: fetch16",
+        Box::new(move |n| {
+            let view = space.view();
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = code + ((i * 2) & 0xffff);
+                sum = sum.wrapping_add(ok(view.read(black_box(a), Width::U16, fetch)));
+            }
+            sum
+        }),
+    ));
+    let r = rnd.clone();
+    v.push((
+        "held view: ram load",
+        Box::new(move |n| {
+            let view = space.view();
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(view.read(black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    let r = rnd.clone();
+    v.push((
+        "held view: ram store",
+        Box::new(move |n| {
+            let view = space.view();
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + r[(i & 4095) as usize];
+                sum += u64::from(view.write(black_box(a), wide, i, attrs).is_ok());
+            }
+            sum
+        }),
+    ));
     // `cpu::arm::a64`'s read shape: the master's own page cache in front.
     let mut cache = ReadCache::new();
     v.push((
@@ -484,7 +525,10 @@ fn cases<'a>(
     v
 }
 
-fn bench(title: &str, mut cases: Vec<Case<'_>>, runs: usize, iters: u64) {
+fn bench(title: &str, mut cases: Vec<Case<'_>>, runs: usize, iters: u64, case: Option<&str>) {
+    if let Some(want) = case {
+        cases.retain(|(name, _)| name.contains(want));
+    }
     println!("{title}");
     println!(
         "  {:<28} {:>8} {:>8} {:>8}   ns per access, {runs} run(s) of {iters}",
@@ -525,12 +569,14 @@ fn main() {
     let mut runs = 7usize;
     let mut iters = 1u64 << 22;
     let mut only: Option<String> = None;
+    let mut case: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--runs" => runs = args.next().and_then(|v| v.parse().ok()).unwrap_or(runs),
             "--iters" => iters = args.next().and_then(|v| v.parse().ok()).unwrap_or(iters),
             "--only" => only = args.next(),
+            "--case" => case = args.next(),
             "--smoke" => {
                 runs = 1;
                 iters = 1 << 12;
@@ -560,6 +606,7 @@ fn main() {
             c,
             runs,
             iters,
+            case.as_deref(),
         );
     }
     if want("virt") {
@@ -578,6 +625,7 @@ fn main() {
             c,
             runs,
             iters,
+            case.as_deref(),
         );
     }
 }
