@@ -2149,3 +2149,23 @@ fn with_system_reset_a_cause_resets_the_machine_once_an_edge() {
     assert_eq!(machine.take(), None, "holding it high asks once");
     assert_ne!(peek(&rcc, wb::CSR) & (1 << 28), 0, "and SFTRSTF is latched");
 }
+
+/// RM0434 §6.4.31: the flags are "reset … by POR only". A brown-out is the
+/// supply returning, so it leaves the register's reset value and nothing an
+/// earlier reset recorded — what firmware reads after leaving Shutdown.
+#[test]
+fn a_brown_out_leaves_borrstf_and_pinrstf_alone() {
+    let rcc = wb::rcc();
+    let src = WireId::new(1);
+    let sft = Device::sink(&rcc, "sftrst", &[src]).expect("sftrst");
+    sft.sink.set_level(src, sft.line, Level::High);
+    sft.sink.set_level(src, sft.line, Level::Low);
+    assert_eq!(peek(&rcc, wb::CSR) >> 24, 0x1c, "BOR | PIN | SFT");
+    let bor = Device::sink(&rcc, "borrst", &[WireId::new(2)]).expect("borrst");
+    bor.sink.set_level(WireId::new(2), bor.line, Level::High);
+    bor.sink.set_level(WireId::new(2), bor.line, Level::Low);
+    assert_eq!(peek(&rcc, wb::CSR) >> 24, 0x0c, "BORRSTF | PINRSTF");
+    // And the wake reset that follows keeps it.
+    Device::reset(&rcc, ResetKind::Wake);
+    assert_eq!(peek(&rcc, wb::CSR) >> 24, 0x0c);
+}

@@ -940,3 +940,315 @@ fn smpsen_follows_cr5_at_once_for_the_rcc() {
         Some(PortDir::Out)
     );
 }
+
+// ---------------------------------------------------------------------------
+// The WB's low-power modes (RM0434 §5.4)
+// ---------------------------------------------------------------------------
+
+/// A WB PWR with every low-power pin connected: the inputs as handles to
+/// drive, the outputs on probes, and a machine reset request to read.
+struct LowPower {
+    pwr: Pwr,
+    off: Arc<Probe>,
+    por: Arc<Pulses>,
+    machine: Arc<MachineReset>,
+}
+
+/// Counts the rising edges of a pulsed output.
+#[derive(Debug, Default)]
+struct Pulses {
+    rises: crate::core::sync::AtomicU32,
+}
+
+impl crate::core::wire::WireSink for Pulses {
+    fn set_level(&self, _src: crate::core::wire::WireId, _line: u32, level: Level) {
+        if level.is_high() {
+            self.rises.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl LowPower {
+    fn new() -> LowPower {
+        let pwr = pwr(Variant::WB);
+        let ids = WireIdAllocator::new();
+        let off = Arc::new(Probe::default());
+        let por = Arc::new(Pulses::default());
+        for (pin, sink) in [
+            (
+                OFF_PIN,
+                Arc::clone(&off) as Arc<dyn crate::core::wire::WireSink>,
+            ),
+            (
+                POR_PIN,
+                Arc::clone(&por) as Arc<dyn crate::core::wire::WireSink>,
+            ),
+        ] {
+            let id = ids.alloc();
+            let wire = Wire::builder().source(id).sink(sink, 0).build_shared();
+            Device::connect(&pwr, pin, WireSource::new(wire, id)).expect("a WB output");
+        }
+        let machine = Arc::new(MachineReset::default());
+        *pwr.regs.machine.lock() = Some(Arc::clone(&machine));
+        LowPower {
+            pwr,
+            off,
+            por,
+            machine,
+        }
+    }
+
+    /// Drive an input pin.
+    fn set(&self, pin: &str, high: bool) {
+        let src = crate::core::wire::WireId::new(7);
+        let sink = Device::sink(&self.pwr, pin, &[src]).expect("a WB input");
+        sink.sink.set_level(src, sink.line, Level::from_bool(high));
+    }
+
+    /// `WFI` with `SLEEPDEEP` set, having asked both CPUs for `lpms`.
+    fn deep_sleep(&self, cr1_lpms: u32, c2cr1_lpms: u32) {
+        poke(&self.pwr, CR, peek(&self.pwr, CR) & !WB_LPMS | cr1_lpms);
+        poke(&self.pwr, WB_C2CR1, c2cr1_lpms);
+        self.set(C1STOP_PIN, true);
+    }
+
+    fn por_pulses(&self) -> u32 {
+        self.por.rises.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn a_wake_up_pin_sets_its_flag_when_enabled_at_its_polarity() {
+    let lp = LowPower::new();
+    // Not enabled: an edge is nothing.
+    lp.set("wkup1", true);
+    assert_eq!(peek(&lp.pwr, L4_SR1) & WB_WKUP, 0);
+    lp.set("wkup1", false);
+    // EWUP1, rising (WP1 = 0).
+    poke(&lp.pwr, L4_CR3, peek(&lp.pwr, L4_CR3) | 1);
+    lp.set("wkup1", true);
+    assert_eq!(peek(&lp.pwr, L4_SR1) & WB_WKUP, 1, "WUF1");
+    // It is a latch: the pin going back down leaves it, CWUF1 clears it.
+    lp.set("wkup1", false);
+    assert_eq!(peek(&lp.pwr, L4_SR1) & WB_WKUP, 1);
+    poke(&lp.pwr, L4_SCR, 1);
+    assert_eq!(peek(&lp.pwr, L4_SR1) & WB_WKUP, 0);
+
+    // WKUP4 on its falling edge (WP4 = 1): the pin is PA2.
+    lp.set("wkup4", true);
+    poke(&lp.pwr, WB_CR4, 1 << 3);
+    poke(&lp.pwr, L4_CR3, peek(&lp.pwr, L4_CR3) | 1 << 3);
+    assert_eq!(peek(&lp.pwr, L4_SR1) & WB_WKUP, 0, "high is idle now");
+    lp.set("wkup4", false);
+    assert_eq!(peek(&lp.pwr, L4_SR1) & WB_WKUP, 1 << 3, "WUF4");
+    poke(&lp.pwr, L4_SCR, 1 << 3);
+
+    // Enabling a pin that already sits at its active level is an event too.
+    lp.set("wkup2", true);
+    poke(&lp.pwr, L4_CR3, peek(&lp.pwr, L4_CR3) | 1 << 1);
+    assert_eq!(peek(&lp.pwr, L4_SR1) & WB_WKUP, 1 << 1, "WUF2");
+    // None of this is a wake-up while the system runs.
+    assert_eq!(lp.machine.take(), None);
+    assert_eq!(lp.pwr.power_mode(), "run");
+}
+
+#[test]
+fn deep_sleep_with_a_stop_lpms_is_stop_and_ends_with_the_core_waking() {
+    for lpms in 0..=2 {
+        let lp = LowPower::new();
+        assert_eq!(peek(&lp.pwr, WB_EXTSCR), 0);
+        lp.deep_sleep(lpms, lpms);
+        assert_eq!(lp.pwr.power_mode(), "stop");
+        assert!(!lp.off.is_high(), "nothing is powered off in Stop");
+        assert_ne!(peek(&lp.pwr, WB_EXTSCR) & WB_EXTSCR_C1DS, 0, "C1DS");
+        lp.set(C1STOP_PIN, false);
+        assert_eq!(lp.pwr.power_mode(), "run");
+        assert_eq!(
+            peek(&lp.pwr, WB_EXTSCR),
+            WB_EXTSCR_STOPF,
+            "C1STOPF and C2STOPF, and C1DS gone"
+        );
+        poke(&lp.pwr, WB_EXTSCR, 1);
+        assert_eq!(peek(&lp.pwr, WB_EXTSCR), 1 << 11, "C1CSSF clears CPU1's");
+        assert_eq!(lp.machine.take(), None, "Stop is left without a reset");
+    }
+}
+
+/// Tables 31 and 32: the deeper modes want the request from *both* CPUs, so
+/// one LPMS left at its reset value keeps the system in Stop. This is the
+/// firmware that sets `PWR_CR1` and forgets `LL_C2_PWR_SetPowerMode`.
+#[test]
+fn the_system_mode_is_the_shallower_of_the_two_lpms_requests() {
+    for (cr1, c2cr1, mode) in [
+        (0b100, 0b000, "stop"),
+        (0b000, 0b100, "stop"),
+        (0b011, 0b010, "stop"),
+        (0b011, 0b011, "standby"),
+        (0b100, 0b011, "standby"),
+        (0b011, 0b111, "standby"),
+        (0b100, 0b100, "shutdown"),
+        (0b111, 0b101, "shutdown"),
+    ] {
+        let lp = LowPower::new();
+        lp.deep_sleep(cr1, c2cr1);
+        assert_eq!(lp.pwr.power_mode(), mode, "CR1 {cr1:03b} C2CR1 {c2cr1:03b}");
+        assert_eq!(lp.off.is_high(), mode != "stop");
+    }
+}
+
+#[test]
+fn shutdown_ends_in_a_power_on_reset_that_keeps_nothing() {
+    let lp = LowPower::new();
+    poke(&lp.pwr, L4_CR3, peek(&lp.pwr, L4_CR3) | 1); // EWUP1
+    poke(&lp.pwr, WB_CR4, WB_CR4_C2BOOT);
+    lp.deep_sleep(0b100, 0b100);
+    assert_eq!(lp.pwr.power_mode(), "shutdown");
+    assert!(lp.off.is_high(), "the core domain is off");
+    assert_eq!(lp.machine.take(), None);
+
+    // The core cannot wake itself: only the reset releases it.
+    lp.set(C1STOP_PIN, false);
+    assert_eq!(lp.pwr.power_mode(), "shutdown");
+    lp.set(C1STOP_PIN, true);
+
+    lp.set("wkup1", true);
+    assert_eq!(lp.por_pulses(), 1, "a power-on reset");
+    assert_eq!(lp.machine.take(), Some(ResetKind::Wake));
+    assert!(lp.off.is_high(), "held until that reset arrives");
+    // A second edge before it does asks for nothing more.
+    lp.set("wkup1", false);
+    lp.set("wkup1", true);
+    assert_eq!(lp.por_pulses(), 1);
+    assert_eq!(lp.machine.take(), None);
+
+    Device::reset(&lp.pwr, ResetKind::Wake);
+    lp.set(C1STOP_PIN, false); // the core's own reset
+    assert_eq!(lp.pwr.power_mode(), "run");
+    assert!(!lp.off.is_high());
+    assert_eq!(
+        peek(&lp.pwr, L4_SR1),
+        0,
+        "§5.4.11: WUF1 went with the power"
+    );
+    assert_eq!(peek(&lp.pwr, WB_EXTSCR), 0, "and there is no Shutdown flag");
+    assert_eq!(peek(&lp.pwr, L4_CR3), 0x8000);
+    assert_eq!(peek(&lp.pwr, WB_CR4), 0, "C2BOOT with it");
+    assert_eq!(peek(&lp.pwr, CR), 0x200);
+    assert_eq!(peek(&lp.pwr, WB_C2CR1), 0);
+}
+
+#[test]
+fn standby_ends_in_a_reset_that_keeps_what_the_manual_says_it_keeps() {
+    let lp = LowPower::new();
+    poke(&lp.pwr, L4_CR3, 0x8000 | 1 << 9 | 1 << 3); // RRS, EWUP4
+    poke(&lp.pwr, WB_CR4, WB_CR4_C2BOOT | 1 << 3); // WP4: falling
+    poke(&lp.pwr, WB_CR5, peek(&lp.pwr, WB_CR5) | WB_CR5_SMPSEN);
+    lp.set("wkup4", true);
+    poke(&lp.pwr, L4_SCR, WB_WKUP);
+    lp.deep_sleep(0b011, 0b011);
+    assert_eq!(lp.pwr.power_mode(), "standby");
+    assert!(lp.off.is_high());
+
+    lp.set("wkup4", false);
+    assert_eq!(lp.por_pulses(), 0, "Standby is not a power-on reset");
+    assert_eq!(lp.machine.take(), Some(ResetKind::Wake));
+
+    Device::reset(&lp.pwr, ResetKind::Wake);
+    lp.set(C1STOP_PIN, false);
+    assert_eq!(lp.pwr.power_mode(), "run");
+    assert!(!lp.off.is_high());
+    // §5.6.3, §5.6.4, §5.6.5: "not reset when exiting Standby modes".
+    assert_eq!(peek(&lp.pwr, L4_CR3), 0x8000 | 1 << 9 | 1 << 3);
+    assert_eq!(peek(&lp.pwr, WB_CR4), WB_CR4_C2BOOT | 1 << 3);
+    assert_eq!(
+        peek(&lp.pwr, L4_SR1) & WB_WKUP,
+        1 << 3,
+        "WUF4 says which pin"
+    );
+    // §5.6.1, §5.6.21: reset "except for bits [2:0]".
+    assert_eq!(peek(&lp.pwr, CR), 0x200 | 0b011);
+    assert_eq!(peek(&lp.pwr, WB_C2CR1), 0b011);
+    // Everything else is reset.
+    assert_eq!(peek(&lp.pwr, WB_CR5) & WB_CR5_SMPSEN, 0);
+    assert_eq!(peek(&lp.pwr, WB_EXTSCR), WB_EXTSCR_SBF, "C1SBF and C2SBF");
+
+    // §5.6.23: the Standby flags are "cleared only by a POR reset or by
+    // setting C1CSSF" — a system reset leaves them, and clears the rest.
+    Device::reset(&lp.pwr, ResetKind::Warm);
+    assert_eq!(peek(&lp.pwr, WB_EXTSCR), WB_EXTSCR_SBF);
+    assert_eq!(peek(&lp.pwr, L4_SR1), 0);
+    assert_eq!(peek(&lp.pwr, WB_CR4), 0);
+    poke(&lp.pwr, WB_EXTSCR, 0b11);
+    assert_eq!(peek(&lp.pwr, WB_EXTSCR), 0);
+}
+
+#[test]
+fn a_pending_wake_up_flag_or_rtc_event_ends_the_mode_as_it_is_entered() {
+    // WUF1 left set: the entry is followed at once by the exit.
+    let lp = LowPower::new();
+    poke(&lp.pwr, L4_CR3, peek(&lp.pwr, L4_CR3) | 1);
+    lp.set("wkup1", true);
+    assert_eq!(peek(&lp.pwr, L4_SR1) & 1, 1);
+    lp.deep_sleep(0b100, 0b100);
+    assert_eq!(lp.machine.take(), Some(ResetKind::Wake));
+    assert_eq!(lp.por_pulses(), 1);
+
+    // The RTC's line, from Standby: no wake-up pin involved.
+    let lp = LowPower::new();
+    lp.deep_sleep(0b011, 0b011);
+    assert_eq!(lp.machine.take(), None);
+    lp.set(RTC_PIN, true);
+    assert_eq!(lp.machine.take(), Some(ResetKind::Wake));
+    assert_eq!(lp.por_pulses(), 0);
+
+    // In Stop it is the interrupt that wakes the core, not this device.
+    let lp = LowPower::new();
+    lp.deep_sleep(0, 0);
+    lp.set(RTC_PIN, true);
+    assert_eq!(lp.machine.take(), None);
+}
+
+#[test]
+fn a_wb_snapshot_taken_in_shutdown_resumes_there() {
+    let saved = LowPower::new();
+    poke(&saved.pwr, L4_CR3, peek(&saved.pwr, L4_CR3) | 1);
+    saved.deep_sleep(0b100, 0b100);
+    let mut shape = MachineShape::new();
+    shape.add_device("pwr", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("pwr", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved.pwr, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let restored = LowPower::new();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("pwr", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored.pwr, &mut chunk.reader()).unwrap();
+    let held = *saved.pwr.regs.state.lock();
+    assert_eq!(held, *restored.pwr.regs.state.lock());
+    assert_eq!(restored.pwr.power_mode(), "shutdown");
+    assert!(restored.off.is_high(), "the load republished `off`");
+    restored.set("wkup1", true);
+    assert_eq!(restored.machine.take(), Some(ResetKind::Wake));
+}
+
+#[test]
+fn only_a_wb_has_the_low_power_pins() {
+    let src = crate::core::wire::WireId::new(1);
+    let l4 = pwr(Variant::L4);
+    for pin in [C1STOP_PIN, RTC_PIN, "wkup1"] {
+        assert!(Device::sink(&l4, pin, &[src]).is_none(), "{pin}");
+    }
+    let wb = pwr(Variant::WB);
+    for pin in ["wkup0", "wkup6", "off", "por"] {
+        assert!(Device::sink(&wb, pin, &[src]).is_none(), "{pin}");
+    }
+    let schema = schema();
+    for pin in [C1STOP_PIN, RTC_PIN, "wkup1", "wkup5", OFF_PIN, POR_PIN] {
+        assert!(schema.port_named(pin).is_some(), "{pin}");
+    }
+    assert!(schema.port_named("wkup0").is_none());
+}

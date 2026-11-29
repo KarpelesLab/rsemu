@@ -128,13 +128,61 @@
 //! `SR1` is read-only and `SCR` clears it (write one; bits 0–4 and 7–14),
 //! reading as zero. `EXTSCR`'s CPU1/CPU2 stop and standby flags (8–11) and
 //! `CRPF` (13) are read-only and cleared by `C1CSSF` (0), `C2CSSF` (1) and
-//! `CCRPF` (2), which read as zero; `C1DS`/`C2DS` read zero, because nothing
-//! here sleeps. `CR2`, `CR3`, `CR4`'s other bits, `CR5`'s SMPS trims, the
-//! pull registers and CPU2's **`C2CR1`/`C2CR3`** (its low-power mode and
-//! wake-up enables) are storage. Out of reset (RM0434 §5.6, agreeing with
+//! `CCRPF` (2), which read as zero; `C1DS` (14) is the `c1stop` input as it
+//! stands. `CR2`, `CR5`'s SMPS trims, the pull registers and CPU2's `C2CR3`
+//! (its wake-up enables) are storage; `CR3`, `CR4` and both `LPMS` fields
+//! are what the low-power modes below read. Out of reset (RM0434 §5.6, agreeing with
 //! ST's `STM32WB55_CM4.svd`): `CR1` = `0x200` (range 1), `CR3` = `C2CR3` =
 //! `0x8000` (`EIWUL`), `CR5` = `0x427X` with the factory `SMPSVOS` trim read
 //! as zero.
+//!
+//! ## Low-power modes
+//!
+//! RM0434 §5.4. The CPU enters CStop by executing `WFI`/`WFE` with
+//! `SCR.SLEEPDEEP` set; the core says so on its `sleepdeep` output, which a
+//! board wires to **`c1stop`**. The system mode is then the *shallower* of
+//! what `CR1.LPMS` and `C2CR1.LPMS` ask for — "The system low power mode to
+//! enter depends on the allowed mode selected by both CPUs … This is also
+//! valid when CPU2 is kept in hold by C2BOOT" (§5.4), and Tables 31 and 32
+//! want `011`-or-higher, respectively `1XX`, from both. So firmware that
+//! writes `CR1` and not `C2CR1` (ST's `LL_C2_PWR_SetPowerMode`) gets Stop,
+//! as on the part. CPU2 is taken to be in CStop whenever CPU1 is: the model
+//! of it has no radio activity to keep the system awake.
+//!
+//! | mode | `LPMS` | what happens | how it ends |
+//! | --- | --- | --- | --- |
+//! | Stop 0/1/2 | `000`–`010` | `EXTSCR.C1STOPF`/`C2STOPF` set; nothing is lost | the interrupt that wakes the core (`c1stop` falls) |
+//! | Standby | `011` | **`off`** goes high and holds the core | a wake-up event → [`ResetKind::Wake`]; `C1SBF`/`C2SBF` set, and `CR3`, `CR4` (so `C2BOOT`), `SR1` and both `LPMS` survive (§5.6.1, .3, .4, .5, .21: "not reset when exiting Standby") |
+//! | Shutdown | `1xx` | the same | a wake-up event → a pulse on **`por`**, then [`ResetKind::Wake`]; every register is reset (§5.4.11: "A power-on reset occurs when exiting from Shutdown mode") |
+//!
+//! A wake-up event is a `SR1.WUFx` flag or the **`rtc`** input (the RTC's
+//! alarm, wake-up and timestamp lines, wire-ORed). `WUFx` is latched from
+//! pin **`wkup<x>`** when `CR3.EWUPx` is set and the pin reaches the level
+//! `CR4.WPx` calls active (0: high, 1: low) — by the pin moving, or by the
+//! enable or the polarity being written under it. It latches in every mode;
+//! only in Standby and Shutdown does it end one. Entering either with an
+//! event already there (a `WUFx` firmware did not clear, the RTC's line
+//! still up) ends it at once, which is why the HAL's entry sequence clears
+//! the flags first.
+//!
+//! The reset is the machine's ([`MachineReset::request_wake`]), taken at
+//! realize: RAM and every main-domain register go, the backup domain — the
+//! RTC that may have been the wake-up source — stays. `por` is what an
+//! `st.rcc` takes on `borrst`, and why `RCC_CSR` reads `BORRSTF | PINRSTF`
+//! after Shutdown and is untouched after Standby ("not reset by wake-up
+//! from Standby", §6.4.31). After Shutdown `SR1` reads zero: the flag that
+//! woke the part went with the power, and firmware has only `RCC_CSR` to go
+//! by. That is the manual's "All registers … are reset" taken at its word;
+//! the downstream that asked for this reports the same of the silicon, and
+//! that report was not checked here.
+//!
+//! ```text
+//! wire cpu.sleepdeep -> pwr.c1stop
+//! wire pwr.off       -> cpu.hold
+//! wire pwr.por       -> rcc.borrst
+//! wire rtc.alarm     -> pwr.rtc
+//! wire gpioa.p0      -> pwr.wkup1     # WKUP1 is PA0, WKUP4 is PA2
+//! ```
 //!
 //! ## `c2boot`
 //!
@@ -151,7 +199,8 @@
 //! what was written, as the hardware's does, and one wire carries the whole
 //! fact. A system reset clears `C2BOOT`, and with it
 //! the level, which is right: CPU2 is held again until firmware sets it.
-//! (`C2BOOT` is retained in Standby, §2.4; Standby is not modelled.)
+//! `C2BOOT` is retained in Standby (§2.4), so after that wake the level is
+//! still high when the reset is over and CPU2 boots again.
 //!
 //! A WB's PWR has no clock-enable bit (`APB1ENR1` has no `PWREN`), so a WB
 //! board draws neither `enable` nor `reset` and the controller is always
@@ -177,14 +226,38 @@
 //!   read off the polling loops of ST's WB HAL and LL
 //!   (`stm32wbxx_hal_pwr_ex.c`, `stm32wbxx_ll_pwr.h`, BSD-3-Clause), whose
 //!   code is not reproduced.
+//!   §5.4 (Tables 21, 25, 31 and 32) for the low-power modes, and ST
+//!   **DS11929** rev 18, Table 16, for which pad each `WKUPx` is.
 //!
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 //!
 //! # Known deviations
 //!
-//! * `LPMS`, `SLEEPDEEP` and the standby/stop entry paths are storage only:
-//!   the core's `WFI` does not consult this device yet, and the issue that
-//!   asked for this one said that half could come later.
+//! * **Low-power modes are the WB's only.** On every other variant `LPMS`
+//!   and the standby/stop entry paths are still storage: the core's `WFI`
+//!   does not consult the device.
+//! * **Stop stops nothing.** The WB's Stop modes set their flags and are
+//!   left by the waking interrupt, but the clocks §5.4.7–§5.4.9 switch off
+//!   keep running: a timer or SysTick that the part would have frozen still
+//!   counts, and can be the interrupt that ends the Stop. `SYSCLK` is not
+//!   moved to MSI or HSI16 on the way out, of Stop or of Standby (§5.4, "The
+//!   system clock, when exiting Standby modes, is HSI16").
+//! * **Standby loses SRAM2a.** `CR3.RRS` is stored and not honoured: the
+//!   wake reset clears every `ram`, which is right for SRAM1 and SRAM2b and
+//!   wrong for a retained SRAM2a (§5.4.10).
+//! * **The wake-up pins raise no interrupt.** `EWUPx` is described as
+//!   triggering "an interrupt and wake-up" (§5.6.3); `WUFx` is latched and
+//!   nothing is driven to the NVIC.
+//! * **`WUFI` is never set**, and `EIWUL` is not consulted: the `rtc` input
+//!   ends Standby and Shutdown whenever it is high.
+//! * **A pending event at entry is taken to end the mode at once.** Tables
+//!   31 and 32 list "WUFx bits are cleared" among the entry conditions and
+//!   do not say what the part does otherwise; an immediate exit is this
+//!   model's reading of ST's entry sequences clearing the flags first, not a
+//!   sentence of the manual.
+//! * **No low-power security reset.** The option bytes' `nRST_STOP`,
+//!   `nRST_STDBY` and `nRST_SHDW` (§6.1.2) are not read, and `LPWRRSTF` is
+//!   never raised from here.
 //! * The `PUCRx`/`PDCRx` pull-up and pull-down registers read back and change
 //!   no pad: a pull resistor is an analogue property of a net this tree does
 //!   not model, exactly as in [`gpio`](super::gpio).
@@ -204,16 +277,19 @@
 //!   model's state, and the register's reset value is `0`.
 //! * **WB radio and CPU2 events are never raised**: `SR1`'s BLE/802.15.4
 //!   activity and wake-up flags, `C2HF`, `CRPEF`, `BORHF` and `SMPSFBF`, and
-//!   `EXTSCR`'s `CRPF` and `C2STOPF`/`C2SBF`, have no source. They read zero
+//!   `EXTSCR`'s `CRPF`, have no source. They read zero
 //!   and their clear bits work.
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::ToString;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{
+    Device, DeviceClass, MachineReset, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{AccessKind, LazyHandle};
@@ -221,7 +297,7 @@ use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region,
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
-use crate::core::wire::{Level, WireId, WireSource};
+use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
@@ -232,7 +308,7 @@ const CLASS_NAME: &str = "st.pwr";
 /// The snapshot chunk version. Bump it with the encoding, never on its own.
 ///
 /// Version 2 widened the register file to the U5's thirty-eight words.
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 
 /// How many 32-bit words the widest layout occupies: the U5 map ends at
 /// `PDCRI` (`+0x94`), so thirty-eight words covers every variant and the
@@ -437,8 +513,44 @@ const WB_SCR_CLEARS: u32 = 0x7f9f;
 /// `C1DS`/`C2DS` (14, 15).
 const WB_EXTSCR_FLAGS: u32 = 0xef00;
 
+/// `EXTSCR.C1SBF` and `C2SBF`: the system has been in Standby.
+const WB_EXTSCR_SBF: u32 = 1 << 8 | 1 << 10;
+/// `EXTSCR.C1STOPF` and `C2STOPF`: the system has been in Stop.
+const WB_EXTSCR_STOPF: u32 = 1 << 9 | 1 << 11;
+/// `EXTSCR.C1DS`: CPU1 is in deepsleep.
+const WB_EXTSCR_C1DS: u32 = 1 << 14;
+/// WB: `PWR_C2CR1`, CPU2's `LPMS`.
+const WB_C2CR1: u64 = 0x80;
+/// `CR1.LPMS` and `C2CR1.LPMS`.
+const WB_LPMS: u32 = 0b111;
+/// `CR3.EWUP1`…`EWUP5`, `CR4.WP1`…`WP5` and `SR1.WUF1`…`WUF5`: one bit a
+/// wake-up pin, at the same position in all three.
+const WB_WKUP: u32 = 0x1f;
+
+/// The system's power mode, as [`State::mode`] holds it.
+const MODE_RUN: u8 = 0;
+/// Stop0, Stop1 or Stop2: nothing is lost and they differ only in current.
+const MODE_STOP: u8 = 1;
+const MODE_STANDBY: u8 = 2;
+const MODE_SHUTDOWN: u8 = 3;
+
+/// [`State::pins`]: `wkup1`…`wkup5` are bits 0–4, as `WB_WKUP` has them.
+const PIN_RTC: u8 = 1 << 5;
+const PIN_C1STOP: u8 = 1 << 6;
+
 /// The name of the WB's CPU2 boot output (`CR4.C2BOOT`).
 pub const C2BOOT_PIN: &str = "c2boot";
+
+/// The WB's CPU1 deep-sleep input: the core's `sleepdeep`.
+pub const C1STOP_PIN: &str = "c1stop";
+/// The WB's internal wake-up line input: the RTC's events.
+pub const RTC_PIN: &str = "rtc";
+/// The WB's wake-up pin inputs, `WKUP1`…`WKUP5`.
+pub const WKUP_PINS: [&str; 5] = ["wkup1", "wkup2", "wkup3", "wkup4", "wkup5"];
+/// The WB's "the core domain is powered off" output: Standby and Shutdown.
+pub const OFF_PIN: &str = "off";
+/// The WB's power-on-reset pulse output, raised on the way out of Shutdown.
+pub const POR_PIN: &str = "por";
 
 /// The name of the WB's `CR5.SMPSEN` output, which the RCC's
 /// `SMPSCR.SMPSSWS` reports through (RM0434 §6.4.9).
@@ -492,9 +604,121 @@ struct State {
     odsw_at: u64,
     /// The tick this device has been advanced to.
     tick: u64,
+    /// WB: the system power mode, one of `MODE_*`.
+    mode: u8,
+    /// WB: the powered-down mode a wake-up event is ending — set when the
+    /// event arrives, read by the reset that carries it out. `MODE_RUN` for
+    /// none.
+    leaving: u8,
+    /// WB: the input pins' resolved levels, `wkup1`…`wkup5` at bits 0–4 then
+    /// `PIN_RTC` and `PIN_C1STOP`. State, because an edge is a comparison
+    /// with the level before it.
+    pins: u8,
+}
+
+/// What a change of an input asks of the world once the lock is released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Woke {
+    No,
+    /// Leaving Standby: a wake reset.
+    Standby,
+    /// Leaving Shutdown: a power-on reset pulse, then the wake reset.
+    Shutdown,
 }
 
 impl State {
+    /// The wake-up pins that are enabled and at their active level: `EWUPx`
+    /// set and the pin high with `WPx` clear, or low with it set (RM0434
+    /// §5.6.3, §5.6.4).
+    fn wkup_asserted(&self) -> u32 {
+        let enabled = self.word(L4_CR3) & WB_WKUP;
+        let polarity = self.word(WB_CR4) & WB_WKUP;
+        enabled & (u32::from(self.pins) ^ polarity) & WB_WKUP
+    }
+
+    /// Latch `WUFx` for every wake-up pin that has just become asserted —
+    /// by the pin moving, or by `EWUPx`/`WPx` being written under it.
+    fn latch_wkup(&mut self, asserted_before: u32) {
+        let rose = self.wkup_asserted() & !asserted_before;
+        *self.word_mut(L4_SR1) |= rose;
+    }
+
+    /// CPU1 has entered CStop: pick the system mode `LPMS` allows.
+    ///
+    /// RM0434 §5.4: "The system low power mode to enter depends on the
+    /// allowed mode selected by both CPUs in the LPMS bits of PWR control
+    /// register 1 (PWR_CR1) and PWR CPU2 control register 1 (PWR_C2CR1). This
+    /// is also valid when CPU2 is kept in hold by C2BOOT." Tables 31 and 32:
+    /// Standby wants `011` or higher in both, Shutdown `1XX` in both — so
+    /// the mode is the shallower of the two requests.
+    fn enter_cstop(&mut self) {
+        if self.mode != MODE_RUN {
+            return;
+        }
+        let rank = |lpms: u32| (lpms & WB_LPMS).min(0b100);
+        self.mode = match rank(self.word(CR)).min(rank(self.word(WB_C2CR1))) {
+            0b100 => MODE_SHUTDOWN,
+            0b011 => MODE_STANDBY,
+            _ => {
+                // "System has been in Stop mode", for both CPUs (Table 25).
+                *self.word_mut(WB_EXTSCR) |= WB_EXTSCR_STOPF;
+                MODE_STOP
+            }
+        };
+    }
+
+    /// Whether a powered-down mode has a wake-up event waiting: a `WUFx`
+    /// flag, or the RTC's line. Taken once — the reset it asks for is what
+    /// ends the mode.
+    fn wake_due(&mut self) -> Woke {
+        if self.mode < MODE_STANDBY || self.leaving != MODE_RUN {
+            return Woke::No;
+        }
+        if self.word(L4_SR1) & WB_WKUP == 0 && self.pins & PIN_RTC == 0 {
+            return Woke::No;
+        }
+        self.leaving = self.mode;
+        if self.mode == MODE_SHUTDOWN {
+            Woke::Shutdown
+        } else {
+            Woke::Standby
+        }
+    }
+
+    /// A WB's register file after a reset of `kind`, from the state before.
+    ///
+    /// * A power-on, and the power-on that ends Shutdown (§5.4.11: "A
+    ///   power-on reset occurs when exiting from Shutdown mode. All registers
+    ///   (except for the ones in the Backup domain) are reset"): everything.
+    /// * Leaving Standby (§5.4.10: "All registers are reset after wake-up
+    ///   from Standby except for PWR control register 3"; and the register
+    ///   descriptions add `CR4`, `SR1` and both `LPMS` fields, each "not
+    ///   reset when exiting Standby"): those survive, and `C1SBF`/`C2SBF`
+    ///   say where the system has been.
+    /// * A system reset: everything but the Standby flags, "cleared only by
+    ///   a POR reset or by setting C1CSSF" (§5.6.23).
+    fn wb_reset(before: &State, kind: ResetKind) -> State {
+        let mut state = State::reset(Variant::WB);
+        state.tick = before.tick;
+        state.pins = before.pins;
+        let sbf = before.word(WB_EXTSCR) & WB_EXTSCR_SBF;
+        match kind {
+            ResetKind::Cold => {}
+            ResetKind::Wake if before.leaving == MODE_STANDBY => {
+                for reg in [L4_CR3, WB_CR4, L4_SR1] {
+                    *state.word_mut(reg) = before.word(reg);
+                }
+                for reg in [CR, WB_C2CR1] {
+                    *state.word_mut(reg) |= before.word(reg) & WB_LPMS;
+                }
+                *state.word_mut(WB_EXTSCR) = sbf | WB_EXTSCR_SBF;
+            }
+            ResetKind::Wake => {}
+            ResetKind::Warm | ResetKind::Bus => *state.word_mut(WB_EXTSCR) = sbf,
+        }
+        state
+    }
+
     fn reset(variant: Variant) -> State {
         let mut words = [0u32; WORDS];
         words[(CR / 4) as usize] = variant.cr_reset();
@@ -534,6 +758,9 @@ impl State {
             od_at: NO_DEADLINE,
             odsw_at: NO_DEADLINE,
             tick: 0,
+            mode: MODE_RUN,
+            leaving: MODE_RUN,
+            pins: 0,
         }
     }
 
@@ -563,6 +790,12 @@ struct Registers {
     c2boot: Mutex<Option<WireSource>>,
     /// A WB's `smpsen` output, likewise.
     smpsen: Mutex<Option<WireSource>>,
+    /// A WB's `off` and `por` outputs, likewise.
+    off: Mutex<Option<WireSource>>,
+    por: Mutex<Option<WireSource>>,
+    /// The machine's reset request, taken at realize by a WB: how leaving
+    /// Standby or Shutdown becomes the reset it is.
+    machine: Mutex<Option<Arc<MachineReset>>>,
     /// The lock-free half of the lazy contract.
     tick: AtomicU64,
     next_event: AtomicU64,
@@ -601,9 +834,10 @@ impl Gated for Registers {
         // Both are the lines `Device::reset` draws, for the same reasons.
         {
             let mut state = self.state.lock();
-            let tick = state.tick;
+            let (tick, pins) = (state.tick, state.pins);
             *state = State::reset(self.variant);
             state.tick = tick;
+            state.pins = pins;
             self.republish(&state);
         }
         self.refresh_dbp();
@@ -662,18 +896,66 @@ impl Registers {
         if self.variant != Variant::WB {
             return;
         }
-        let (boot, smps) = {
+        let (boot, smps, off) = {
             let state = self.state.lock();
             (
                 Level::from_bool(state.word(WB_CR4) & WB_CR4_C2BOOT != 0),
                 Level::from_bool(state.word(WB_CR5) & WB_CR5_SMPSEN != 0),
+                Level::from_bool(state.mode >= MODE_STANDBY),
             )
         };
-        for (pin, level) in [(&self.c2boot, boot), (&self.smpsen, smps)] {
+        for (pin, level) in [(&self.c2boot, boot), (&self.smpsen, smps), (&self.off, off)] {
             let source = pin.lock().clone();
             if let Some(source) = source {
                 source.set(level);
             }
+        }
+    }
+
+    /// An input pin of a WB moved to `high`.
+    ///
+    /// The state changes in one critical section; what it asks of the rest
+    /// of the machine — `off`, the power-on pulse, the wake reset — happens
+    /// after it, with no lock held.
+    fn input(&self, bit: u8, high: bool) {
+        let woke = {
+            let mut state = self.state.lock();
+            if (state.pins & bit != 0) == high {
+                return;
+            }
+            let asserted = state.wkup_asserted();
+            state.pins = if high {
+                state.pins | bit
+            } else {
+                state.pins & !bit
+            };
+            match bit {
+                PIN_C1STOP if high => state.enter_cstop(),
+                // Awake again: Stop ends with the interrupt that woke the
+                // core. Standby and Shutdown do not end this way — the core
+                // is held, and only the wake reset releases it.
+                PIN_C1STOP if state.mode == MODE_STOP => state.mode = MODE_RUN,
+                PIN_C1STOP | PIN_RTC => {}
+                _ => state.latch_wkup(asserted),
+            }
+            state.wake_due()
+        };
+        self.refresh_wb_outputs();
+        if woke == Woke::No {
+            return;
+        }
+        if woke == Woke::Shutdown {
+            // The supply comes back: a power-on reset, which is what the
+            // RCC records (`RCC_CSR` reads `BORRSTF | PINRSTF` afterwards).
+            let source = self.por.lock().clone();
+            if let Some(source) = source {
+                source.set(Level::High);
+                source.set(Level::Low);
+            }
+        }
+        let machine = self.machine.lock().clone();
+        if let Some(machine) = machine {
+            machine.request_wake();
         }
     }
 
@@ -793,8 +1075,14 @@ impl Registers {
             return 0;
         }
         if self.variant == Variant::WB && offset == WB_EXTSCR {
-            // The three clear bits are write-only.
-            return state.word(WB_EXTSCR) & WB_EXTSCR_FLAGS;
+            // The three clear bits are write-only, and `C1DS` is the core's
+            // deep sleep as it stands (§5.6.23).
+            let c1ds = if state.pins & PIN_C1STOP != 0 {
+                WB_EXTSCR_C1DS
+            } else {
+                0
+            };
+            return state.word(WB_EXTSCR) & WB_EXTSCR_FLAGS | c1ds;
         }
         if !self.variant.is_f4() && self.variant != Variant::U5 && offset == L4_SCR {
             // "This register is write-only": the clear register reads as zero.
@@ -974,9 +1262,18 @@ impl Registers {
             L4_SR1 | L4_SR2 => {
                 // Hardware-owned through and through.
             }
+            L4_CR3 | WB_CR4 => {
+                // `EWUPx` and `WPx`: enabling a pin that already sits at its
+                // active level, or turning the polarity round under it, is
+                // an event on that pin like any other, and sets `WUFx`.
+                // (`C2BOOT` the caller republishes on `c2boot`.)
+                let asserted = state.wkup_asserted();
+                *state.word_mut(offset) = value;
+                state.latch_wkup(asserted);
+            }
             _ => {
-                // `CR2`, `CR3`, `CR4` (whose `C2BOOT` the caller republishes
-                // on `c2boot`), the pulls, `C2CR1`, `C2CR3`: storage.
+                // `CR2`, the pulls, `C2CR1`, `C2CR3`: storage. `LPMS` is read
+                // when the core next enters deep sleep.
                 *state.word_mut(offset) = value;
             }
         }
@@ -1075,6 +1372,27 @@ impl MemOps for Registers {
 pub struct Pwr {
     regs: Arc<Registers>,
     region: RegionRef,
+    /// A WB's input pins. A net holds only a weak reference.
+    pins: Mutex<Vec<Arc<InputPin>>>,
+}
+
+/// One of a WB's input pins — `c1stop`, `rtc`, `wkup1`…`wkup5` — as
+/// something a wire can drive. Holds the register block rather than the
+/// [`Pwr`], which owns the pin.
+#[derive(Debug)]
+pub struct InputPin {
+    regs: Arc<Registers>,
+    /// The pin's bit in [`State::pins`].
+    bit: u8,
+    inputs: FanIn,
+}
+
+impl WireSink for InputPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.inputs.set(src, level);
+        self.regs
+            .input(self.bit, self.inputs.resolve(Resolve::Or).is_high());
+    }
 }
 
 impl Pwr {
@@ -1110,6 +1428,9 @@ impl Pwr {
             dbp: Mutex::with_rank(LockRank::WIRE, None),
             c2boot: Mutex::with_rank(LockRank::WIRE, None),
             smpsen: Mutex::with_rank(LockRank::WIRE, None),
+            off: Mutex::with_rank(LockRank::WIRE, None),
+            por: Mutex::with_rank(LockRank::WIRE, None),
+            machine: Mutex::with_rank(LockRank::LEAF, None),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
             lazy: Mutex::with_rank(LockRank::LEAF, None),
@@ -1120,7 +1441,23 @@ impl Pwr {
             variant.register_bytes(),
             Arc::clone(&regs) as Arc<dyn MemOps>,
         ));
-        Pwr { regs, region }
+        Pwr {
+            regs,
+            region,
+            pins: Mutex::with_rank(LockRank::DEVICE, Vec::new()),
+        }
+    }
+
+    /// A WB's system power mode, for a test or a monitor: `"run"`, `"stop"`,
+    /// `"standby"` or `"shutdown"`. Always `"run"` on another variant.
+    #[must_use]
+    pub fn power_mode(&self) -> &'static str {
+        match self.regs.state.lock().mode {
+            MODE_STOP => "stop",
+            MODE_STANDBY => "standby",
+            MODE_SHUTDOWN => "shutdown",
+            _ => "run",
+        }
     }
 
     /// Which register layout this instance has.
@@ -1171,16 +1508,25 @@ impl Device for Pwr {
         &CLASS
     }
 
-    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+    fn realize(&self, ctx: &mut RealizeCtx<'_>) -> Result<()> {
+        if self.regs.variant == Variant::WB {
+            // Leaving Standby or Shutdown is a reset of the machine.
+            *self.regs.machine.lock() = Some(ctx.machine_reset()?);
+        }
         Ok(())
     }
 
-    fn reset(&self, _kind: ResetKind) {
+    fn reset(&self, kind: ResetKind) {
         {
             let mut state = self.regs.state.lock();
-            let tick = state.tick;
-            *state = State::reset(self.regs.variant);
-            state.tick = tick;
+            *state = if self.regs.variant == Variant::WB {
+                State::wb_reset(&state, kind)
+            } else {
+                let tick = state.tick;
+                let mut fresh = State::reset(self.regs.variant);
+                fresh.tick = tick;
+                fresh
+            };
             self.regs.republish(&state);
         }
         self.regs.refresh_dbp();
@@ -1194,7 +1540,10 @@ impl Device for Pwr {
         w.write_u64(state.vos_at)?;
         w.write_u64(state.od_at)?;
         w.write_u64(state.odsw_at)?;
-        w.write_u64(state.tick)
+        w.write_u64(state.tick)?;
+        w.write_u8(state.mode)?;
+        w.write_u8(state.leaving)?;
+        w.write_u8(state.pins)
         // The wire handle is the machine's wiring, not the chip's state.
     }
 
@@ -1207,6 +1556,15 @@ impl Device for Pwr {
         state.od_at = r.read_u64()?;
         state.odsw_at = r.read_u64()?;
         state.tick = r.read_u64()?;
+        state.mode = r.read_u8()?;
+        state.leaving = r.read_u8()?;
+        state.pins = r.read_u8()?;
+        if state.mode > MODE_SHUTDOWN || state.leaving > MODE_SHUTDOWN {
+            return Err(Error::State(format!(
+                "st.pwr: power mode {}/{} is not one of run, stop, standby, shutdown",
+                state.mode, state.leaving
+            )));
+        }
         {
             let mut held = self.regs.state.lock();
             *held = state;
@@ -1231,13 +1589,24 @@ impl Device for Pwr {
                 *self.regs.smpsen.lock() = Some(source);
                 self.regs.refresh_wb_outputs();
             }
+            OFF_PIN if self.regs.variant == Variant::WB => {
+                *self.regs.off.lock() = Some(source);
+                self.regs.refresh_wb_outputs();
+            }
+            // A pulse: there is no level to publish.
+            POR_PIN if self.regs.variant == Variant::WB => {
+                *self.regs.por.lock() = Some(source);
+            }
             _ => {
                 let message = if self.regs.variant == Variant::WB {
-                    format!("a WB PWR drives `{DBP_PIN}`, `{C2BOOT_PIN}` and `{SMPSEN_PIN}`")
+                    format!(
+                        "a WB PWR drives `{DBP_PIN}`, `{C2BOOT_PIN}`, `{SMPSEN_PIN}`, \
+                         `{OFF_PIN}` and `{POR_PIN}`"
+                    )
                 } else {
                     format!(
-                        "an `{}` PWR drives one pin, `{DBP_PIN}`; `{C2BOOT_PIN}` and \
-                         `{SMPSEN_PIN}` are a WB's",
+                        "an `{}` PWR drives one pin, `{DBP_PIN}`; `{C2BOOT_PIN}`, \
+                         `{SMPSEN_PIN}`, `{OFF_PIN}` and `{POR_PIN}` are a WB's",
                         self.regs.variant.as_str()
                     )
                 };
@@ -1251,13 +1620,30 @@ impl Device for Pwr {
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
-        // `enable` and `reset`, and a PWR has no other input: `dbp` is the one
-        // pin it had and it is an output, so neither name is taken.
-        gate::sink(&self.regs, port, sources)
+        // `enable` and `reset` on every variant; a WB adds the core's deep
+        // sleep, the RTC's wake-up line and the five wake-up pins.
+        if let Some(pin) = gate::sink(&self.regs, port, sources) {
+            return Some(pin);
+        }
+        if self.regs.variant != Variant::WB {
+            return None;
+        }
+        let bit = match port {
+            C1STOP_PIN => PIN_C1STOP,
+            RTC_PIN => PIN_RTC,
+            _ => 1 << WKUP_PINS.iter().position(|name| *name == port)?,
+        };
+        let pin = Arc::new(InputPin {
+            regs: Arc::clone(&self.regs),
+            bit,
+            inputs: FanIn::new(sources),
+        });
+        self.pins.lock().push(Arc::clone(&pin));
+        Some(SinkPin { sink: pin, line: 0 })
     }
 
     fn announce(&self, port: &str) {
-        if port == DBP_PIN || port == C2BOOT_PIN || port == SMPSEN_PIN {
+        if port == DBP_PIN || port == C2BOOT_PIN || port == SMPSEN_PIN || port == OFF_PIN {
             self.regs.refresh_dbp();
         }
     }
@@ -1295,7 +1681,8 @@ pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
     summary: "STM32 power control: DBP, the voltage-scaling ready flags, the F42x over-drive, \
-              the U5's EPOD booster and SMPS/LDO switch, and the WB's SMPS and CPU2 boot",
+              the U5's EPOD booster and SMPS/LDO switch, and the WB's SMPS, CPU2 boot, wake-up \
+              pins and Stop/Standby/Shutdown",
     properties: &[
         PropertySpec {
             name: "variant",
@@ -1354,7 +1741,19 @@ pub fn schema() -> ClassSchema {
         .port(C2BOOT_PIN, PortDir::Out)
         // `wire pwr.smpsen -> rcc.smpsen` on a WB: `CR5.SMPSEN`, without
         // which the RCC's `SMPSSWS` reads "no clock".
-        .port(SMPSEN_PIN, PortDir::Out);
+        .port(SMPSEN_PIN, PortDir::Out)
+        // A WB's low-power modes. `wire cpu.sleepdeep -> pwr.c1stop` is how
+        // a `WFI` with `SLEEPDEEP` set enters one; `pwr.off -> cpu.hold`
+        // powers the core down in Standby and Shutdown; `pwr.por ->
+        // rcc.borrst` is the power-on reset that ends Shutdown; the RTC's
+        // events and the wake-up pads are what end either.
+        .port(C1STOP_PIN, PortDir::In)
+        .port(RTC_PIN, PortDir::In)
+        .port(OFF_PIN, PortDir::Out)
+        .port(POR_PIN, PortDir::Out);
+    let schema = WKUP_PINS
+        .iter()
+        .fold(schema, |schema, pin| schema.port(*pin, PortDir::In));
     // `RCC_APB1ENR.PWREN` and `RCC_APB1RSTR.PWRRST`.
     gate::ports(schema)
 }
