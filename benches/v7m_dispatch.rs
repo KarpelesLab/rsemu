@@ -36,6 +36,15 @@
 //! * **`fp`** — three single-precision operations, a `VLDR` and a `VSTR`
 //!   (with `cpu-arm-v7m-fp`).
 //!
+//! The board table runs three firmwares on a `stm32wb55` clocked at 64 MHz
+//! with a 1 kHz SysTick: `busy` (RAM and arithmetic, no peripheral), `poll`
+//! (the same with a `GPIOA_IDR` read every iteration), and `busy-ram`, which
+//! is `busy` executing from SRAM1 rather than flash. That last row is there
+//! to price one thing: on this board the flash array's read side is a device
+//! (`dev::stm32::flash` judges every read when the part has a secure area),
+//! so every instruction fetched from flash is a call into a device model,
+//! and the gap between `busy` and `busy-ram` is what that costs.
+//!
 //! Idle skipping (`core::idle`) is off throughout: it is a different
 //! mechanism, and a benchmark that let it fire would be timing how long it
 //! takes to not run the guest.
@@ -478,17 +487,22 @@ mod board {
         0xe7f7, // b .-14
     ];
 
-    /// A flash image: sixteen vectors, the start-up and `main` at `0x40`, the
-    /// SysTick handler at `0x100` and a `B .` for everything else at `0x120`.
-    fn image(main: &[u16]) -> Vec<u8> {
+    /// Where the `ram` row's code runs from: SRAM1, clear of the two counters
+    /// and of the stack.
+    const RAM_CODE: u32 = 0x2000_1000;
+
+    /// An image linked at `base`: sixteen vectors, the start-up and `main`
+    /// at `0x40`, the SysTick handler at `0x100` and a `B .` for everything
+    /// else at `0x120`.
+    fn image(main: &[u16], base: u32) -> Vec<u8> {
         let mut image = vec![0u8; 0x140];
         let mut word = |at: usize, v: u32| image[at..at + 4].copy_from_slice(&v.to_le_bytes());
         word(0, 0x2000_8000);
-        word(4, FLASH + 0x41);
+        word(4, base + 0x41);
         for n in 2..16 {
-            word(n * 4, FLASH + 0x121);
+            word(n * 4, base + 0x121);
         }
-        word(15 * 4, FLASH + 0x101);
+        word(15 * 4, base + 0x101);
         let mut code = |at: usize, halves: &[u16]| {
             for (i, half) in halves.iter().enumerate() {
                 image[at + 2 * i..at + 2 * i + 2].copy_from_slice(&half.to_le_bytes());
@@ -523,13 +537,25 @@ mod board {
     /// to the PLL at 64 MHz the way `SystemClock_Config` does: MSI ÷ 1 × 32
     /// ÷ 2 (`stm32wb55xx.h`'s `RCC_PLLCFGR_*` fields, as `dev::stm32::rcc`
     /// reads them), played from the host over the board's own bus.
-    fn boot(main: &[u16]) -> Machine {
+    ///
+    /// With `in_ram` the same code is linked at [`RAM_CODE`] and copied
+    /// there, and the vector table in flash points at it: the core then
+    /// fetches from a RAM store rather than through the flash interface.
+    fn boot(main: &[u16], in_ram: bool) -> Machine {
         let entry = catalog::machine("stm32wb55").expect("this build ships the board");
         let mut options = catalog::build_options().expect("the catalog agrees with itself");
-        options.realize.media.insert("firmware", image(main));
+        let base = if in_ram { RAM_CODE } else { FLASH };
+        let image = image(main, base);
+        options.realize.media.insert("firmware", image.clone());
         let registry = catalog::registry().expect("a registry");
         let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
             .unwrap_or_else(|e| panic!("stm32wb55 does not realize: {e}"));
+        if in_ram {
+            for (i, word) in image.as_chunks::<4>().0.iter().enumerate() {
+                let word = u32::from_le_bytes(*word);
+                wr(&m, u64::from(RAM_CODE) + 4 * i as u64, u64::from(word));
+            }
+        }
         wr(&m, RCC_AHB2ENR, rd(&m, RCC_AHB2ENR) | 1);
         wr(&m, RCC_PLLCFGR, 1 | (32 << 8) | (1 << 28) | (1 << 29));
         wr(&m, RCC_CR, rd(&m, RCC_CR) | (1 << 24));
@@ -559,13 +585,20 @@ mod board {
             "{:<8} {:>9} {:>28} {:>6} {:>22}  ticks/loops",
             "firmware", "core MHz", "Mcycle/s", "x70M", "x real time"
         );
-        for (name, main) in [("busy", BUSY), ("poll", POLL)] {
+        // `busy-ram` is `busy` fetched from SRAM1 instead of flash. The
+        // difference between the two rows is what the flash interface costs
+        // an instruction fetch on this board.
+        for (name, main, in_ram) in [
+            ("busy", BUSY, false),
+            ("poll", POLL, false),
+            ("busy-ram", BUSY, true),
+        ] {
             let mut rate = Vec::new();
             let mut real = Vec::new();
             let mut hz = 0.0;
             let mut counts = (0, 0);
             for _ in 0..args.reps {
-                let mut m = boot(main);
+                let mut m = boot(main, in_ram);
                 let (before, _) = clock(&m);
                 let t = Instant::now();
                 m.run_for(ms(args.board_ms)).expect("runs");
@@ -600,7 +633,7 @@ mod board {
     /// scheduler hands the core is the whole of what `run_budget` can
     /// amortise over.
     fn rounds(args: &Args) {
-        let mut m = boot(POLL);
+        let mut m = boot(POLL, false);
         let (before, _) = clock(&m);
         let from = m.now();
         let until = GlobalTime::from_raw(from.raw() + ms(args.board_ms).raw());
