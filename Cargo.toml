@@ -2584,9 +2584,10 @@ machine-stm32wb35 = ["machine-stm32wb55"]
 # the MSI at 4 MHz through the alias at zero, RCC gates every peripheral clock
 # and is the reset controller, and what has no class (the ADCs, CAN, the LCD,
 # the low-power timers, QUADSPI and more) is left unmapped. Written from ST's
-# CMSIS header for the part; the reference manual was not to hand, and
-# docs/platforms/stm32l4.md lists what is waiting on it. Every feature below
-# names a class the board file instantiates. Adds no dependencies.
+# CMSIS header for the part and checked against RM0351 and DS10198;
+# docs/platforms/stm32l4.md has the account and what was not verified. Every
+# feature below names a class the board file instantiates. Adds no
+# dependencies.
 machine-stm32l476 = [
     "cpu-arm-v7m",
     # FPv4-SP-D16: `part = "cortex-m4f"`, which firmware built
