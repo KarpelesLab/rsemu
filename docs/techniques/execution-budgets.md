@@ -19,7 +19,10 @@ a literal constant in the code for a long time and should not have been.
 A round has a **target**, and the target is a pure function of virtual time and
 machine state: the next point on the quantum grid, or the next queued event, or
 the next event a lazily-advanced device has of its own, whichever is soonest
-(`Scheduler::natural_target`). Everything else follows from it.
+(`Scheduler::natural_target`). Everything else follows from it. That is the
+end a round is *planned* with; a device that takes on an event while the round
+is running can pull it in, which is *[An event that appears mid-round ends the
+round](#an-event-that-appears-mid-round-ends-the-round)* below.
 
 For each runnable, in turn:
 
@@ -349,7 +352,7 @@ the same answer wherever it is evaluated.
 | `riscv-virt-smp` | CLINT `mtimecmp` | absolute against `mtime` | **no**: never fired early, and `tests/smp_counter_resolution.rs` measures a mid-round arm landing on its own tick |
 | `arm64-virt-smp` | generic timer `TVAL`/`CVAL` | relative, but `CNTPCT_EL0` is the core's own tick counter | **no**: the comparator lives inside the core and is evaluated against the core's own count, so an arm is at the writer's position by construction and no shared-crystal device is involved |
 
-One bound is unchanged and is worth stating, because it is a property of rounds
+One bound was left standing by all of that, because it is a property of rounds
 rather than of writes: **an interval that expires inside the round it was armed
 in is delivered when that round closes**, on one processor as on two. The
 round's target was fixed before the write, a device may not be caught up past a
@@ -357,6 +360,12 @@ runnable that has not reached the instant, and no core publishes a position
 while it spins without touching the bus. `tests/smp_counter_resolution.rs` has
 said so since the read view landed, and the alarm tests arm intervals that
 cross a round boundary for that reason.
+
+That bound now depends on the core. One that asks the scheduler after its
+accesses ends the round on the new event instead — *[An event that appears
+mid-round ends the round](#an-event-that-appears-mid-round-ends-the-round)* —
+and `cpu.arm.v7m` does. `cpu.riscv` and `cpu.x86` do not ask yet, so the
+paragraph above is still exactly true of every board in those tables.
 
 What a Linux guest made of it. **Every figure names its kernel and how the
 machine was driven**, because both change the answer and a figure without them
@@ -700,6 +709,271 @@ stands at the slowest runnable on it — exactly as a tree with one runnable has
 always stood wherever that runnable stopped. Every core here consumes its whole
 budget when halted, waiting for an interrupt or switched off, so what this
 takes is a core that returns nothing for ever.
+
+## An event that appears mid-round ends the round
+
+A round's target is fixed before any runnable executes, from the events the
+machine's devices have at that moment. A guest write that *starts* something —
+`CR1.CEN` on a timer, a comparator, a frame — gives a device an event the round
+was not bounded by, and a lazily advanced device is delivered its own events at
+a round's end. So the event waited for the end of the round it was created in.
+
+Measured on `stm32l476`, whose firmware in `tests/stm32l4_board.rs` enables
+TIM2 for an update every 250 µs about ten microseconds after reset, inside the
+first one-millisecond round — update interrupts handled, counted from reset,
+with the machine run to each instant by `Machine::run_until`:
+
+| after | an update every 250 µs from the write | before | now |
+| --- | --- | --- | --- |
+| 1 ms | 3 | **0** | 3 |
+| 2 ms | 7 | **4** | 7 |
+| 3 ms | 11 | **8** | 11 |
+| each ms after | +4 | +4 | +4 |
+
+Zero in the first millisecond because TIM2 was first caught up when the round
+ended, and three short for ever after because the four periods that had
+elapsed by then arrived as *one* update: a timer's flag is a level, and four
+overflows set it once. The rate was right from the second millisecond, since
+by then each update was an event the scheduler knew about before the round
+began; the count never recovered. Any lazily advanced device armed in the
+middle of a round behaved this way, on every board.
+
+(The same firmware driven a millisecond at a time by `Machine::run_for` read
+0, 3, 7, 11 before. That is the same defect seen a quarter of a millisecond
+earlier: a span is rounded to the timeline's unit before it is added, so the
+*n*-th call's deadline falls a few units short of the *n*-th grid point and
+declines the round that ends on it.)
+
+### The mechanism: a stop the core honours through its budget
+
+One rule: **an event that comes into existence during a round becomes that
+round's end**, and it gets there through the one thing every engine of a core
+already agrees on.
+
+1. A guest access to a lazily advanced device sets that device's bit in a
+   **touch mark** (`LazyHandle::sync`). A device whose event moves without an
+   access to it — a clock gate another device's register opened — sets its own
+   (`LazyHandle::event_moved`).
+2. After every access that left for the address space, the core asks
+   **`TickCursor::settle`** — or, as `cpu.arm.v7m` does, the `Stops` it took
+   from `TickCursor::stops` at the top of the `run` call, which is the same
+   question without finding the view again each time. With the mark clear,
+   which is every RAM access, that is two loads and a branch. Otherwise the
+   touched devices are asked for their next event, each one that has moved
+   since it was last looked at is converted into the core's own ticks through
+   a **stop view** — the lines a read view carries, the core's own position
+   expressed in each device's ticks, read backwards and rounded up — and the
+   earliest one that falls inside the budget is the answer.
+3. The core **lowers its allowance** to that tick and carries on. It stops at
+   the first instruction boundary at or past it, exactly as at a budget's end:
+   it reports the stop as consumed and carries the overrun as debt.
+   (`cpu.arm.v7m` keeps the allowance in the step itself, `Exec::room`, so
+   that the rare path can lower it and the stretch loop tests nothing new.)
+4. The scheduler sees a runnable that was told to stop and did, and **moves
+   the round's target in** to the instant that runnable stands on
+   (`Scheduler::run_quantum_deterministic`). The target only ever moves in and
+   never below the stopping runnable's position. The round closes there and
+   the event is delivered where every round delivers one.
+
+**The budget test is what stops the core, and that is the whole point.** An
+earlier attempt re-read the cached deadline from inside `TickCursor::set` after
+an access, so the device was caught up from the cursor at the new instant. It
+fixed the timer and broke `tests/engine_longrun.rs`: an interpreter publishes
+its position at every fetch and a translated block never fetches, so where the
+re-read landed was not the same instruction in each. Every engine compares its
+allowance at guest instruction boundaries — it is the pattern
+`cpu::arm::a64::engine` uses for its timer edge, and the invariant
+`cpu::x86::exec` states for a deadline: it is engine-safe only because the
+round ends no later than it. So the *access* is where the stop is computed and
+the *budget* is what acts on it.
+
+A core that never calls `TickCursor::stop_at_new_events` is given no stop
+view, `settle` answers `None`, and it is scheduled exactly as it was. That is
+`cpu.riscv` and `cpu.x86` today, and every other core in the tree.
+
+### Two runnables on one crystal
+
+The stop view is built on a shared crystal too, where there is no live view,
+and that is where it matters most: such a crystal's devices are caught up only
+at round boundaries, so a round boundary is the only place an event can be
+delivered on time. What it cannot do is un-run a runnable. Two runnables take
+turns, each executing the round from its own position, so the one whose turn
+came *before* the processor that created the event has already run to the end
+the round was planned with. It keeps that lead in its own domain — it is
+offered nothing until the machine reaches it — and it sees the event late.
+That is inherent in taking turns and bounded by one round;
+`core::sched`'s `a_timer_started_on_a_shared_crystal_ends_the_round_in_either_order`
+holds both rotation orders.
+
+`ThreadingMode::Parallel` is unchanged: every runnable is already in flight
+towards the planned target, there is no instant to pull the others in to that
+some have not passed, and no stop view is built. An event that appears
+mid-round is delivered at the round's close there, as it was in both modes.
+
+### `reached`: a round can end before an instant virtual time is already at
+
+`Machine::run_until` declines a round its deadline falls inside (*[A declined
+round ages nobody](#a-declined-round-ages-nobody)*): virtual time moves to the
+deadline and nothing executes. When that round then runs and ends early, it
+closes *before* the instant virtual time already stands at. Virtual time does
+not go back — a caller was told it had got there — but the machine's clocks
+stand at the round's end, and a device's event between the two instants is
+still ahead of every runnable.
+
+So the scheduler keeps **`reached`**, the instant the last executed round ran
+to, beside `now`: a round's close sets `reached` to its target and `now` to the
+later of the two, and what is *due* — `Scheduler::lazy_deadline`, the delivery
+`sync_lazy_devices` makes — is measured against `reached`. A declined round
+brings `reached` up to `now` with it, which loses nothing: no event lies in the
+interval a decline skips, or the round would have ended there. That is what
+makes a run cut at 300 µs, inside the round TIM2 starts in, reach the state
+hash of the same run taken whole
+(`a_run_cut_inside_the_round_tim2_starts_in_is_the_run_taken_whole`).
+
+Two consequences, both handled and both worth knowing:
+
+* **Snapshots.** `reached` is written to the scheduler chunk only when it
+  differs from `now`, the way a lead is written to the clock chunk only when
+  there is one, so every snapshot taken anywhere else keeps its bytes and its
+  hash. Stops, stop views and the touch mark exist only inside a `run` call and
+  are in no snapshot.
+* **Record/replay.** An input is stamped with virtual time and replayed at the
+  first round top that has reached its stamp, and while `reached` catches up
+  several round tops stand on one instant. The machine therefore drains the
+  recorder **once per instant** (`Machine::pump_inputs`): input posted during
+  those rounds waits for the first top at which virtual time has moved, less
+  than a quantum on. A recording made before this, on a board whose core now
+  stops mid-round, describes rounds that no longer exist and will not replay.
+
+### An idle runnable does not share its crystal
+
+Stopping on the event fixes *when it is delivered*. On an STM32 board it did
+not yet fix *where the timer started counting from*, and the reason is the
+section above this one: `st.dma` is a bus master and therefore a runnable, on
+the processor's crystal, so every STM32 board had two or three runnables on
+one crystal and no live view of anything. A register write landed at the tick
+the device was last caught up to — the round's start — and `st.tim` counted
+its period from there, up to a round early against the instruction that set
+`CEN`.
+
+A DMA controller with no channel enabled is not a second processor. It reads
+nothing, and nothing but a write to its own `CCRx`/`SxCR` can change that. So
+a runnable may say it is idle (`Runnable::idle`, `Device::run_idle`): the
+deterministic round asks once, before anything executes, leaves such a runnable
+out of the crystals it counts as shared, and moves its domain on by its whole
+budget without calling it — which is what its `run` reported anyway. Sampled
+once and held: a processor that sets `EN` part-way through a round finds the
+controller at work from the next round on, whichever of them the round-robin
+ran first.
+
+With no channel enabled the processor has its crystal to itself, its accesses
+catch each device up to the cycle they happen on, and TIM2's first update on
+`stm32l476` lands 1 000 timer clocks after the `str` that enabled it rather
+than 1 000 after the round began
+(`tim2_counts_its_first_period_from_the_instruction_that_enables_it`). While a
+channel *is* enabled — a circular receive buffer under a UART, say — the board
+is back on a shared crystal for as long as it stays enabled, with the arming
+phase that implies; `LazyHandle::writer_tick` is the route out of that, and
+`st.tim` does not take it yet.
+
+### What it cost
+
+Measured against the tree before any of it, on `benches/board_realtime` and
+`benches/v7m_dispatch`, release builds, both binaries kept and run side by
+side.
+
+**Host instructions, under callgrind** — the number that does not depend on
+what else the host is doing. For the board rows it is taken *by difference*:
+the run at 130 ms of virtual time less the run at 30 ms, so start-up and
+warm-up cancel and what is left is 100 ms of steady state. That matters here
+more than usual, because these boards now boot differently: over the first
+50 ms a `stm32wb55` row retires about 6 % more guest instructions than before
+— every function of the interpreter grows by the same 6.1 % — which is what
+the firmware's clock switches each landing a round earlier would look like,
+`st.rcc`'s oscillator and PLL deadlines being events it takes on mid-round.
+That cause is inferred from the profile and was not isolated. Either way a
+whole-run count would have charged it to the scheduler.
+
+| row | before | after | |
+| --- | --- | --- | --- |
+| `stm32f407` `busy` | 4 260 019 524 | 4 299 802 841 | **+0.93 %** |
+| `stm32wb55` `systick` | 1 746 111 624 | 1 761 492 889 | **+0.88 %** |
+| `stm32wb55` `tim` | 1 763 484 334 | 1 789 300 966 | **+1.46 %** |
+| `stm32wb55` `poll` | 2 214 707 858 | 2 370 263 592 | **+7.02 %** |
+| `stm32f407` `poll` | 5 731 702 675 | 6 135 858 312 | **+7.05 %** |
+| `stm32wb55` `busy-msi`, per 1 000 ms (1 100 less 100) | 1 063 766 566 | 1 079 523 900 | **+1.48 %** |
+
+The bare core, with no scheduler behind it and so nothing to ask
+(`v7m_dispatch --guest … --insns`, 3 M less 1 M, both doors together): `alu`
++0.46 %, `mem` +0.46 %, `call` +0.55 %, `mmio` +0.50 %, `systick` +0.45 %,
+`fp` +0.26 %.
+
+So a row that reaches no device pays about one per cent, which is the two
+loads and a branch after each data access — and one and a half on the 4 MHz
+`busy-msi` row, where a round is sixteen times fewer guest cycles and the
+view built for it each round is a larger share. **The `poll` rows pay seven**, and
+that is the mechanism rather than an accident of it: the loop is two device
+reads, and after each one the device is asked for its next event under its
+slot's lock (`Stops::settle_touched` 2.4 % of the run, `LazySlot::next_event_tick`
+1.3 %, the core's own out-of-line half 0.6 %). Nothing is converted — the
+event has not moved, and the view remembers that — but the question has to be
+put, because a read is allowed to move it.
+
+**Wall clock**, `board_realtime --runs 5 --millis 500`, three interleaved
+passes of each binary: the median of the three pass medians, in millions of
+guest cycles a wall second, with the lowest and highest of all fifteen runs.
+The host was shared, and the spread says so; read these beside the table
+above, not instead of it.
+
+| row | before | after | |
+| --- | --- | --- | --- |
+| `stm32wb55` `busy-msi` | 90.57 (88.55–91.02), 22.64× | 82.12 (52.51–85.22), 20.53× | −9.3 % |
+| `stm32wb55` `busy` | 94.70 (90.93–95.53), 1.480× | 95.38 (92.71–96.41), 1.490× | +0.7 % |
+| `stm32wb55` `systick` | 94.48 (93.85–98.73), 1.476× | 93.88 (90.44–96.64), 1.467× | −0.6 % |
+| `stm32wb55` `tim` | 91.33 (90.79–92.82), 1.427× | 90.95 (85.89–93.21), 1.421× | −0.4 % |
+| `stm32wb55` `poll` | 47.22 (44.27–47.58), 0.738× | 43.54 (41.79–44.31), 0.680× | **−7.8 %** |
+| `stm32f407` `busy` | 104.07 (95.88–104.67), 0.619× | 101.01 (96.83–102.63), 0.601× | −2.9 % |
+| `stm32f407` `systick` | 99.40 (95.05–101.93), 0.592× | 97.02 (94.53–99.52), 0.578× | −2.4 % |
+| `stm32f407` `tim` | 99.14 (97.81–100.01), 0.590× | 94.85 (85.00–96.33), 0.565× | −4.3 % |
+| `stm32f407` `poll` | 46.97 (45.91–47.10), 0.280× | 42.38 (41.52–43.60), 0.252× | **−9.8 %** |
+
+Against the bar — a 64 MHz `stm32wb55` at or above real time — `busy`,
+`systick` and `tim` are where they were, about 1.4–1.5×. `poll` was below it
+and is further below it: 0.74× to 0.68×.
+
+**`busy-msi` is slower by more than its instructions say, and why was not
+found.** The row is a 4 MHz core, so a round is 4 000 guest cycles rather than
+64 000 and whatever a round costs is sixteen times the share. Its instruction
+count moved by 1.5 %. Its wall clock, measured again on that row alone — ten
+alternating passes of `--runs 3 --millis 3000`, the ten medians of each
+binary — read 89.10–95.82 before (median 93.8) and 83.59–88.63 after (median
+86.8): **−7.5 %**, some three microseconds a round. A build with everything
+but the last of the changes above (the stop view taken once per call) read
+79.79–91.83, median 89.4. So part of it arrived with the live view — a round
+on this board now arms and disarms seventeen lazily advanced devices, each
+under its own lock, where before it armed none, and lock-prefixed operations
+weigh more in time than in a count of instructions — and part of it with a
+change that *removed* instructions, which a count cannot explain at all.
+Code placement is the usual suspect for the second and was not shown to be
+it. At 22× real time the row is nowhere near the bar; it is recorded because
+it is the row a board with many short rounds would resemble.
+
+**The `tim` row changed character, slightly.** Its rounds were bounded by
+TIM2's updates before and are now; what moved is their phase. `--census`, over
+200 ms:
+
+| | rounds per virtual second | ended by the grid | ended by TIM2 | smallest core budget |
+| --- | --- | --- | --- | --- |
+| before | 10 845 | 200 | 1 969 | 0 ticks |
+| after | 11 000 | 200 | 2 000 | 632 ticks |
+
+Before, the timer counted from the start of the round it was enabled in, so
+its updates sat on the scheduler's own grid: every tenth one fell on a grid
+point and shared its round, and a round was now and then issued with nothing
+in it. Now it counts from the instruction that set `CEN`, its updates fall
+between grid points, and each of the 2 000 in 200 ms ends a round of its own
+— 155 more rounds a virtual second, which with a stop view and a live view to
+build for seventeen lazily advanced devices each round is the row's 1.5 %.
 
 ## The job the cap was never doing
 

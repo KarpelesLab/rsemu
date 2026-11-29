@@ -494,7 +494,14 @@ corresponding section being read:
   programs, each listed in a doc comment: one enables USART2's clock and
   prints `L4!` on the console (and prints nothing when the clock enable is
   replaced by a NOP); one counts SysTicks and TIM2 updates from their
-  handlers and toggles PA5 on each update; one calls for `SYSRESETREQ` once
+  handlers and toggles PA5 on each update — counted **from reset**: 3, 7, 11
+  updates after one, two and three milliseconds, where the same program used
+  to read 0, 4, 8 because a timer enabled inside a scheduler round was first
+  looked at when the round ended, and the periods that had gone by arrived
+  as one update
+  ([`execution-budgets.md`](../techniques/execution-budgets.md#an-event-that-appears-mid-round-ends-the-round)),
+  and the first update 1 000 timer clocks after the `str` that sets `CEN`; one
+  calls for `SYSRESETREQ` once
   and comes back up to find `RCC_CSR` reading `SFTRSTF | PINRSTF`. From the
   host, over the board's bus: the memory map and the factory signature; a
   GPIO port deaf until `AHB2ENR` clocks it, then `BSRR`/`BRR`/`ASCR`, and

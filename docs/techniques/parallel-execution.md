@@ -525,5 +525,17 @@ Named, so that nothing here reads as finished.
   the same move; the atomicity half has not been made.
 * **One oscillator, two processors** — see above. Every shipped `-smp` board is
   in this configuration.
+* **An event a device takes on mid-round waits for the round's end.** The
+  deterministic round lets the runnable whose write created the event end the
+  round on it (`TickCursor::settle`,
+  [`execution-budgets.md`](execution-budgets.md#an-event-that-appears-mid-round-ends-the-round)).
+  The dispatched round does not: every runnable is already in flight towards
+  the target the round was planned with, so there is no instant to pull the
+  others in to that some of them have not passed. No stop view is built,
+  `settle` answers `None`, and a timer enabled inside a round is first caught
+  up at that round's close — up to one quantum late, which is what both modes
+  did before. The dispatched round does not skip an idle runnable
+  (`Runnable::idle`) either; its rule for a tree driven by more than one
+  runnable is `arm_parallel_cursors`'s own and was left alone.
 * **No `parallel` board is in the frame-hash regression**, and cannot be: the
   goldens are state hashes.
