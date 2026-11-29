@@ -457,9 +457,10 @@ has the account.
 NUCLEO-L476RG's part, a Cortex-M4F that boots on its 4 MHz MSI and runs up to
 80 MHz off the PLL, with USART2 on the terminal, RCC gating every peripheral
 clock and acting as the reset controller. It was written from ST's CMSIS
-header rather than the reference manual, which was not to hand, so
-`docs/platforms/stm32l4.md` carries two lists instead of one: what is not
-there, and what is there but still waiting on the manual to confirm.
+header first and checked against RM0351 and the datasheet afterwards, so
+`docs/platforms/stm32l4.md` carries a table the other pages do not: each
+thing the manual settled, with the line it was settled by, and a short list
+of what was not checked.
 `rsemu run stm32l476 --media firmware=app.bin`.
 
 `amiga-a500` is the one that boots a **desktop**. A
