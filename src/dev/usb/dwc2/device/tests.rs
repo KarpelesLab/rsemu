@@ -1474,3 +1474,146 @@ fn an_f4_moves_to_a_new_address_at_the_register_write_as_before() {
         Status::NoDevice
     );
 }
+
+// ---------------------------------------------------------------------------
+// The clock gate (`enable`, `reset`)
+// ---------------------------------------------------------------------------
+
+use super::super::gate;
+use crate::core::wire::WireId;
+
+#[test]
+fn an_undrawn_enable_leaves_the_block_clocked() {
+    // Every test above, and every machine that wires no clock controller.
+    let g = gadget();
+    assert!(g.controller.core().clock_gate().live());
+    assert_eq!(g.read(GUSBCFG), USBCFG_RESET_VALUE);
+}
+
+#[test]
+fn a_gated_block_reads_zero_drops_writes_and_keeps_its_state() {
+    let g = l4();
+    let id = WireId::new(1);
+    let pin = Device::sink(&g.controller, gate::ENABLE_PIN, &[id]).expect("`enable`");
+    // Drawing the wire is the assertion, and an enable bit resets low.
+    assert_eq!(g.read(GUSBCFG), 0, "no clock: the block reads zero");
+    assert_eq!(g.read_debug(GUSBCFG), 0, "to a debugger too");
+    g.write(GINTMSK, 0xffff_ffff);
+    pin.sink.set_level(id, 0, Level::High);
+    assert_eq!(g.read(GUSBCFG), 0x0000_1440, "clocked: it answers");
+    assert_eq!(g.read(GINTMSK), 0, "and the gated write was lost");
+
+    g.write(GINTMSK, 0x1234_0000);
+    pin.sink.set_level(id, 0, Level::Low);
+    assert_eq!(g.read(GINTMSK), 0);
+    pin.sink.set_level(id, 0, Level::High);
+    assert_eq!(
+        g.read(GINTMSK),
+        0x1234_0000,
+        "removing a clock is not a reset"
+    );
+}
+
+#[test]
+fn the_reset_pin_puts_the_register_file_back_and_unplugs_the_device() {
+    let g = l4();
+    let id = WireId::new(2);
+    let pin = Device::sink(&g.controller, gate::RESET_PIN, &[id]).expect("`reset`");
+    g.bring_up_l4();
+    assert!(g.bus.connected(ROOT_PORT));
+
+    pin.sink.set_level(id, 0, Level::High);
+    assert!(!g.bus.connected(ROOT_PORT), "a block reset is a disconnect");
+    assert_eq!(g.read(GUSBCFG), 0, "and it is deaf while reset is held");
+    g.write(GINTMSK, 0xffff_ffff);
+    pin.sink.set_level(id, 0, Level::Low);
+    assert_eq!(g.read(GUSBCFG), 0x0000_1440, "back at its reset value");
+    assert_eq!(g.read(GCCFG), 0, "unlike a core soft reset, GCCFG went too");
+    assert_eq!(g.read(GINTMSK), 0);
+}
+
+#[test]
+fn the_gate_pins_are_the_only_inputs() {
+    let g = gadget();
+    assert!(Device::sink(&g.controller, "irq", &[WireId::new(3)]).is_none());
+    assert!(Device::sink(&g.controller, "clken", &[WireId::new(3)]).is_none());
+    assert!(Device::sink(&g.controller, gate::ENABLE_PIN, &[WireId::new(3)]).is_some());
+    assert!(Device::sink(&g.controller, gate::RESET_PIN, &[WireId::new(4)]).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// A gated core counts nothing and answers nothing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_gated_host_runs_no_frames_and_asks_for_no_event() {
+    let g = l4();
+    let id = WireId::new(5);
+    let pin = Device::sink(&g.controller, gate::ENABLE_PIN, &[id]).expect("`enable`");
+    // Out of reset the core is a host with nothing forcing a role, and with
+    // its clock it would start a frame every `HFIR.FRIVL` PHY clocks.
+    assert_eq!(
+        g.controller.core().next_event_tick(),
+        None,
+        "no clock, no frame to wait for"
+    );
+    g.advance(100);
+    pin.sink.set_level(id, 0, Level::High);
+    assert_eq!(g.read(GINTSTS) & GINT_SOF, 0, "and none happened");
+    assert!(
+        g.controller.core().next_event_tick().is_some(),
+        "the clock arriving is what schedules the first one"
+    );
+    g.advance(100);
+    assert_ne!(g.read(GINTSTS) & GINT_SOF, 0);
+
+    pin.sink.set_level(id, 0, Level::Low);
+    assert_eq!(g.controller.core().next_event_tick(), None);
+}
+
+#[test]
+fn a_gated_device_stays_connected_and_answers_no_token() {
+    let g = l4();
+    let id = WireId::new(6);
+    let pin = Device::sink(&g.controller, gate::ENABLE_PIN, &[id]).expect("`enable`");
+    pin.sink.set_level(id, 0, Level::High);
+    g.bring_up_l4();
+    g.plug_in();
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf).status,
+        Status::Nak,
+        "clocked, with nothing armed: a NAK"
+    );
+
+    pin.sink.set_level(id, 0, Level::Low);
+    assert!(
+        g.bus.connected(ROOT_PORT),
+        "the pull-up is the transceiver's: still connected"
+    );
+    assert_eq!(
+        g.bus.setup(DeviceAddress::DEFAULT, 0, set_address(5)),
+        Status::NoDevice,
+        "but a core with no clock answers nothing, a SETUP included"
+    );
+    assert_eq!(
+        g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf).status,
+        Status::NoDevice
+    );
+    assert_eq!(
+        g.bus.write(DeviceAddress::DEFAULT, 0, &[]).status,
+        Status::NoDevice
+    );
+    // A bus reset it cannot latch either.
+    g.bus.reset_port(ROOT_PORT);
+    g.bus.set_enabled(ROOT_PORT, true);
+
+    pin.sink.set_level(id, 0, Level::High);
+    assert_eq!(g.read(GINTSTS) & GINT_USBRST, 0, "the reset went unseen");
+    assert_eq!(g.read(GINTSTS) & GINT_RXFLVL, 0, "and so did the SETUP");
+    assert_eq!(
+        g.bus.setup(DeviceAddress::DEFAULT, 0, set_address(5)),
+        Status::Ack,
+        "with its clock back it answers again"
+    );
+}
