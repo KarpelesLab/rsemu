@@ -711,7 +711,7 @@ impl Device for NesPpu {
 
     fn reset(&self, kind: ResetKind) {
         self.shared.with_engine(|e| match kind {
-            ResetKind::Cold => e.reset_cold(),
+            ResetKind::Cold | ResetKind::Wake => e.reset_cold(),
             // A bus reset does not reach the PPU on a NES: it hangs off the CPU
             // directly, not off a bus that can be reset independently.
             ResetKind::Warm | ResetKind::Bus => e.reset_warm(),

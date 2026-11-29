@@ -2382,7 +2382,7 @@ impl Device for M68k {
 
     fn reset(&self, kind: ResetKind) {
         let mut session = self.session.lock();
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             // A cold start has no defined register contents on real hardware;
             // zeroing them is the reproducible choice, and determinism is a
             // first-class mode (`ROADMAP.md` §0).
@@ -2405,7 +2405,7 @@ impl Device for M68k {
         drop(session);
         // The sequence the machine just asked for is the one the pin owed.
         self.lines.take_reset_request();
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             self.lines.restore((0, NO_VECTOR, false, 0));
         }
     }

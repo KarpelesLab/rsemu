@@ -848,10 +848,14 @@ mod tests {
         *psc.reset.machine.lock() = Some(Arc::clone(&machine));
         let pin = psc.sink(RESET_REQ_PIN, &[]).unwrap().sink;
         pin.set_level(WireId(0), 0, Level::Low);
-        assert!(!machine.take(), "low is quiet");
+        assert_eq!(machine.take(), None, "low is quiet");
         pin.set_level(WireId(0), 0, Level::High);
-        assert!(machine.take(), "the rising edge asks");
+        assert_eq!(
+            machine.take(),
+            Some(ResetKind::Warm),
+            "the rising edge asks"
+        );
         pin.set_level(WireId(0), 0, Level::High);
-        assert!(!machine.take(), "holding it high asks once");
+        assert_eq!(machine.take(), None, "holding it high asks once");
     }
 }

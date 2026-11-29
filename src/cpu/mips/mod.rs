@@ -960,7 +960,7 @@ impl Device for Cpu {
         let mut session = self.session.lock();
         session.state = State::new(&cfg);
         drop(session);
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             // A cold start has nothing driving the interrupt pins yet. A warm
             // one does, and clearing them would make the reset lie about the
             // machine.

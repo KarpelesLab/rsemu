@@ -713,7 +713,7 @@ impl Device for Gary {
         self.overlay.ovl.store(true, Ordering::Relaxed);
         // Power clears the card's RAM and a reset line does not, as for any
         // other `ram` (`machine::builtin`).
-        if kind == ResetKind::Cold
+        if kind.is_power_on()
             && let Some(slow) = &self.slow
         {
             let _ = slow.fill(0, slow.len(), 0);

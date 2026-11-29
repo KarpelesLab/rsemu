@@ -92,6 +92,12 @@ typedef uint64_t rsemu_handle;
 #define RSEMU_RESET_BUS ((int32_t)2)
 
 /*
+ * The main supply returning after a powered-down low-power state: as a
+ * power-on, except that battery-backed and always-on state survives.
+ */
+#define RSEMU_RESET_WAKE ((int32_t)3)
+
+/*
  * The result of a C ABI call. `0` is success; every failure is negative.
  *
  * The numeric values are part of the ABI and do not change. The first three

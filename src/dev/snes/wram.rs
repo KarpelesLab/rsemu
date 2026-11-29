@@ -217,7 +217,7 @@ impl Device for Wram {
     fn reset(&self, kind: ResetKind) {
         // The reset button reaches WMADD's flip-flops, not the RAM cells.
         self.port.addr.store(0, Ordering::Relaxed);
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             let _ = self.port.ram.fill(0, WRAM_SIZE, 0);
         }
     }

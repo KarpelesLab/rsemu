@@ -1151,7 +1151,7 @@ impl Device for Mos6502 {
 
     fn reset(&self, kind: ResetKind) {
         let mut session = self.session.lock();
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             // A cold start has no defined register contents on real hardware;
             // zeroing them is the reproducible choice, and determinism is a
             // first-class mode (`ROADMAP.md` §0).
@@ -1165,7 +1165,7 @@ impl Device for Mos6502 {
             session.state.pending = None;
         }
         drop(session);
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             self.lines.restore((false, false, false, false));
         } else {
             // The input *levels* belong to whatever drives them, not to the

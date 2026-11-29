@@ -1015,7 +1015,7 @@ impl Device for GbCart {
         );
         self.shared.republish(&banks);
         drop(banks);
-        if kind == ResetKind::Cold
+        if kind.is_power_on()
             && let Some(ram) = &self.shared.ram
         {
             let _ = ram.fill(0, ram.len(), 0);

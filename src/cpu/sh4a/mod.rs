@@ -914,7 +914,7 @@ impl Device for Cpu {
         drop(session);
         self.lines.take_reset_request();
         self.lines.take_nmi();
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             // A cold start has nothing driving the request yet.
             self.lines.set_request(0, 0);
         }

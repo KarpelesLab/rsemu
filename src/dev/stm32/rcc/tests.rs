@@ -2138,10 +2138,14 @@ fn with_system_reset_a_cause_resets_the_machine_once_an_edge() {
     let src = WireId::new(1);
     let sink = Device::sink(&rcc, "sftrst", &[src]).expect("sftrst");
     sink.sink.set_level(src, sink.line, Level::Low);
-    assert!(!machine.take(), "low is quiet");
+    assert_eq!(machine.take(), None, "low is quiet");
     sink.sink.set_level(src, sink.line, Level::High);
-    assert!(machine.take(), "the rising edge asks");
+    assert_eq!(
+        machine.take(),
+        Some(ResetKind::Warm),
+        "the rising edge asks"
+    );
     sink.sink.set_level(src, sink.line, Level::High);
-    assert!(!machine.take(), "holding it high asks once");
+    assert_eq!(machine.take(), None, "holding it high asks once");
     assert_ne!(peek(&rcc, wb::CSR) & (1 << 28), 0, "and SFTRSTF is latched");
 }

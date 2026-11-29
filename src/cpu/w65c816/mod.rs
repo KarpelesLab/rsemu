@@ -957,7 +957,7 @@ impl Device for W65c816 {
 
     fn reset(&self, kind: ResetKind) {
         let mut session = self.session.lock();
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             session.state = State::new();
         } else {
             let s = &mut session.state;
@@ -967,7 +967,7 @@ impl Device for W65c816 {
             s.pending = None;
         }
         drop(session);
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             self.lines.restore([false; 6]);
         } else {
             self.lines.nmi_latch.store(false, Ordering::Release);

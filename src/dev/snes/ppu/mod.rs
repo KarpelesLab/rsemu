@@ -739,8 +739,7 @@ impl Device for SnesPpu {
     }
 
     fn reset(&self, kind: ResetKind) {
-        self.shared
-            .with_engine(|e| e.reset(kind == ResetKind::Cold));
+        self.shared.with_engine(|e| e.reset(kind.is_power_on()));
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {

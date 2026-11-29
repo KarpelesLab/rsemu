@@ -807,7 +807,7 @@ impl Device for SnesApu {
     }
 
     fn reset(&self, kind: ResetKind) {
-        self.reset_inner(kind == ResetKind::Cold);
+        self.reset_inner(kind.is_power_on());
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {

@@ -245,7 +245,7 @@ impl Device for RegFile {
 
     fn reset(&self, kind: ResetKind) {
         let mut s = self.target.state.lock();
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             *s = fresh(&self.addresses);
         } else {
             s.current = None;

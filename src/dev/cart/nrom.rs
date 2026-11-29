@@ -547,7 +547,7 @@ impl Device for Nrom {
         // the volatile stores rather than leaving them at whatever the last run
         // left, because "undefined at power-on" and "deterministic" cannot both
         // be true and determinism is the non-negotiable one (`ROADMAP.md` §0).
-        if kind != ResetKind::Cold {
+        if !kind.is_power_on() {
             return;
         }
         if let Some(chr) = self.cart.chr().as_ram() {

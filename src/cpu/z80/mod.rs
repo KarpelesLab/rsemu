@@ -1432,7 +1432,7 @@ impl Device for Z80 {
 
     fn reset(&self, kind: ResetKind) {
         let mut session = self.session.lock();
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             session.state = State::new();
         } else {
             // A warm reset is a pulse on the RESET pin: the sequence itself
@@ -1442,7 +1442,7 @@ impl Device for Z80 {
             session.state.halted = false;
         }
         drop(session);
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             self.lines.restore((false, false, false, 0xff));
         } else {
             // The input *levels* belong to whatever drives them, not to the

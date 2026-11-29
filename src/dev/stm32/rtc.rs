@@ -1763,8 +1763,11 @@ impl Device for Rtc {
             // registers are in the backup domain (RM0351 §37.3.2), which is
             // exactly why firmware parks a reset reason in `BKP0R` and expects
             // to find it on the way back up. Only `BDCR.BDRST` clears it, and
-            // that arrives on the `bdrst` pin.
-            ResetKind::Warm | ResetKind::Bus => {}
+            // that arrives on the `bdrst` pin. Leaving Standby or Shutdown
+            // changes nothing either: the backup domain is the part of the
+            // chip those modes keep powered (RM0434 §5.4.10, §5.4.11), which
+            // is how an RTC alarm can be what ends them.
+            ResetKind::Warm | ResetKind::Bus | ResetKind::Wake => {}
         }
     }
 
