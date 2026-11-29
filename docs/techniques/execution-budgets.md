@@ -907,7 +907,13 @@ whole-run count would have charged it to the scheduler.
 The bare core, with no scheduler behind it and so nothing to ask
 (`v7m_dispatch --guest … --insns`, 3 M less 1 M, both doors together): `alu`
 +0.46 %, `mem` +0.46 %, `call` +0.55 %, `mmio` +0.50 %, `systick` +0.45 %,
-`fp` +0.26 %.
+`fp` +0.26 %. That benchmark's three `stm32wb55` rows together, 130 ms less
+30 ms: 8 044 216 341 → 7 992 410 959, **−0.64 %** — its `poll` reads a GPIO
+port, which is not lazily advanced and so is never asked about, and the two
+DMA controllers are no longer called. By wall clock, five alternating passes
+of five runs, the medians: `busy` 91.29 → 90.59 M cycles a second, `poll`
+75.47 → 74.84, `busy-ram` 91.63 → 90.45, about one per cent each with the
+ranges overlapping.
 
 So a row that reaches no device pays about one per cent, which is the two
 loads and a branch after each data access — and one and a half on the 4 MHz
@@ -945,19 +951,26 @@ and is further below it: 0.74× to 0.68×.
 **`busy-msi` is slower by more than its instructions say, and why was not
 found.** The row is a 4 MHz core, so a round is 4 000 guest cycles rather than
 64 000 and whatever a round costs is sixteen times the share. Its instruction
-count moved by 1.5 %. Its wall clock, measured again on that row alone — ten
-alternating passes of `--runs 3 --millis 3000`, the ten medians of each
-binary — read 89.10–95.82 before (median 93.8) and 83.59–88.63 after (median
-86.8): **−7.5 %**, some three microseconds a round. A build with everything
-but the last of the changes above (the stop view taken once per call) read
-79.79–91.83, median 89.4. So part of it arrived with the live view — a round
-on this board now arms and disarms seventeen lazily advanced devices, each
-under its own lock, where before it armed none, and lock-prefixed operations
-weigh more in time than in a count of instructions — and part of it with a
-change that *removed* instructions, which a count cannot explain at all.
-Code placement is the usual suspect for the second and was not shown to be
-it. At 22× real time the row is nowhere near the bar; it is recorded because
-it is the row a board with many short rounds would resemble.
+count moved by 1.5 %, which is some 15 800 host instructions a round. Its
+wall clock, measured on that row alone — ten alternating passes of
+`--runs 3 --millis 3000`, the ten medians of each binary, taken twice an hour
+apart — read 89.10–95.82 and 93.63–98.86 before (medians 93.8 and 97.8) and
+83.59–88.63 and 85.53–91.45 after (medians 86.8 and 89.9): **−7.5 % and
+−8.1 %**, some three and a half microseconds a round.
+
+A build with everything but the last of the changes above (the stop view
+taken once per call) sat between them both times: 79.79–91.83 and
+90.62–94.04, medians 89.4 and 93.1. Its instruction count for the row was
+*higher* than the final one — +3.98 % over the base against +1.48 % — so the
+last change removed 2.4 % of the row's instructions and cost it three per
+cent of its speed. Part of the whole, then, arrived with the live view: a
+round on this board now arms and disarms seventeen lazily advanced devices,
+each under its own lock, where before it armed none, and lock-prefixed
+operations weigh more in time than in a count of instructions. The part that
+arrived with a change which removed instructions a count cannot explain at
+all; code placement is the usual suspect and was not shown to be it. At 22×
+real time the row is nowhere near the bar; it is recorded because it is the
+row a board with many short rounds would resemble.
 
 **The `tim` row changed character, slightly.** Its rounds were bounded by
 TIM2's updates before and are now; what moved is their phase. `--census`, over
