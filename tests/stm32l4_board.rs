@@ -374,18 +374,12 @@ fn systick_and_tim2_interrupt_the_core_and_their_handlers_run() {
     const TIM2_UPDATES: u64 = 0x2000_0104;
     let (mut m, _console) = boot(&irq_image());
     assert_eq!((rd(&m, SYSTICKS), rd(&m, TIM2_UPDATES)), (0, 0));
-    // Measured over a window, not from reset: counted from reset TIM2 comes
-    // up three or four updates short in the first two milliseconds and runs
-    // at the programmed rate from then on. The rate is what the wiring
-    // decides.
-    run_ms(&mut m, 5);
-    let (ticks0, updates0) = (rd(&m, SYSTICKS), rd(&m, TIM2_UPDATES));
-    assert!(ticks0 > 0 && updates0 > 0, "both handlers have run");
     run_ms(&mut m, 10);
     // The core and TIM2 both run at the reset 4 MHz: a SysTick every 4000
     // clocks is one a millisecond, and an update every 1000 counts is four.
-    let ticks = rd(&m, SYSTICKS) - ticks0;
-    let updates = rd(&m, TIM2_UPDATES) - updates0;
+    // Counted from reset, so the last of each is the one still on its way.
+    let ticks = rd(&m, SYSTICKS);
+    let updates = rd(&m, TIM2_UPDATES);
     assert!((9..=11).contains(&ticks), "{ticks} SysTicks in 10 ms");
     assert!(
         (39..=41).contains(&updates),
@@ -428,6 +422,95 @@ const RESET_ONCE: [u8; 48] = [
 /// comes back up reading `SFTRSTF | PINRSTF` — `st.rcc` documents why the
 /// pin flag comes with every cause — on top of the power-on `BORRSTF`, and
 /// finds the peripherals reset with it: the enable bit it had set reads clear.
+/// TIM2 keeps its programmed rate from the instruction that enables it, not
+/// from the first scheduler round that happens to end after it.
+///
+/// The firmware sets `CR1.CEN` a few microseconds after reset, inside the
+/// first one-millisecond round, and that round's end was fixed while TIM2
+/// still had no event. The timer was then first caught up when the round
+/// ended, so every period that had elapsed arrived as a single update
+/// interrupt, and the three it swallowed were never made up: counted from
+/// reset this read 0, 4, 8, 12 where the hardware gives 3, 7, 11, 15 — an
+/// update every 250 µs, the fourth of each millisecond landing just after
+/// the millisecond is over.
+///
+/// Run to absolute instants rather than a millisecond at a time. A span of
+/// `run_for` is rounded to the timeline's unit before it is added, so eight
+/// of them stop a few units short of the eighth millisecond's grid point and
+/// decline the round that ends on it; the count would then be the one a
+/// quarter of a millisecond earlier.
+#[test]
+fn tim2_updates_arrive_at_the_programmed_rate_from_reset() {
+    const TIM2_UPDATES: u64 = 0x2000_0104;
+    let (mut m, _console) = boot(&irq_image());
+    for ms in 1..=8u64 {
+        m.run_until(GlobalTime::from_nanos(ms * 1_000_000))
+            .expect("it runs");
+        assert_eq!(
+            rd(&m, TIM2_UPDATES),
+            4 * ms - 1,
+            "TIM2 updates after {ms} ms"
+        );
+    }
+}
+
+/// A run cut inside the round TIM2 is enabled in reaches the state of the
+/// same run taken whole.
+///
+/// The first call stops 300 µs in, which is inside the first round and so
+/// declines it: virtual time is at 300 µs and nothing has executed. The
+/// round then runs and ends on TIM2's first update, 250 µs in — before the
+/// instant virtual time already stands at. The updates between there and
+/// 300 µs' worth of later calls have to end rounds of their own exactly as
+/// they do when nobody stopped in between (`Scheduler::reached`).
+#[test]
+fn a_run_cut_inside_the_round_tim2_starts_in_is_the_run_taken_whole() {
+    let us = |n: u64| GlobalTime::from_nanos(n * 1_000);
+    let (mut whole, _console) = boot(&irq_image());
+    whole.run_until(us(3_100)).expect("it runs");
+
+    let (mut cut, _console) = boot(&irq_image());
+    for at in [300, 450, 1_050, 2_600, 3_100] {
+        cut.run_until(us(at)).expect("it runs");
+    }
+    assert_eq!(cut.now(), whole.now());
+    assert_eq!(cut.scheduler().reached(), whole.scheduler().reached());
+    assert_eq!(
+        cut.state_hash().expect("a hash"),
+        whole.state_hash().expect("a hash")
+    );
+}
+
+/// A snapshot taken while the machine stands behind virtual time restores to
+/// a machine that goes on exactly as the saved one does.
+#[test]
+fn a_snapshot_taken_behind_virtual_time_round_trips_on_the_board() {
+    let us = |n: u64| GlobalTime::from_nanos(n * 1_000);
+    let (mut m, _console) = boot(&irq_image());
+    // Declined at 300 µs, and then one round by hand: it ends on TIM2's
+    // first update, behind where virtual time stands.
+    m.run_for(us(300)).expect("it runs");
+    m.run_quantum().expect("a round");
+    assert_eq!(m.now(), us(300));
+    assert!(
+        m.scheduler().reached() < m.now(),
+        "the round ended early, behind virtual time"
+    );
+    let saved = m.save().expect("a snapshot");
+
+    let (mut restored, _console) = boot(&irq_image());
+    restored.load(&saved).expect("it loads");
+    assert_eq!(restored.scheduler().reached(), m.scheduler().reached());
+    assert_eq!(restored.save().expect("a snapshot"), saved);
+
+    m.run_for(us(2_000)).expect("it runs");
+    restored.run_for(us(2_000)).expect("it runs");
+    assert_eq!(
+        restored.state_hash().expect("a hash"),
+        m.state_hash().expect("a hash")
+    );
+}
+
 #[test]
 fn a_software_reset_resets_the_chip_and_says_why_in_rcc_csr() {
     let (mut m, _console) = boot(&RESET_ONCE);
