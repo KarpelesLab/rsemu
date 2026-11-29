@@ -1007,3 +1007,61 @@ fn a_device_core_that_soft_disconnects_is_a_disconnect_the_host_sees() {
         "the port disables when the device stops pulling up D+"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The transmit FIFOs in device mode: flushed by number, emptied by the word
+// ---------------------------------------------------------------------------
+
+use super::super::{GRSTCTL, RSTCTL_TXFFLSH, RSTCTL_TXFNUM_SHIFT};
+
+#[test]
+fn a_tx_fifo_flush_in_device_mode_empties_the_in_endpoints_fifo() {
+    let g = gadget();
+    g.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
+    g.write(GNPTXFSIZ, (64 << 16) | 128);
+    g.write(DIEPTXF_BASE, (64 << 16) | 192);
+    g.push(0, &DESCRIPTOR);
+    g.push(1, &DESCRIPTOR);
+    assert_eq!(
+        g.read(diep(0) + 0x18),
+        64 - 5,
+        "eighteen bytes are five words"
+    );
+    assert_eq!(g.read(diep(1) + 0x18), 64 - 5);
+    // TXFNUM = 1: endpoint 1's FIFO and no other.
+    g.write(GRSTCTL, RSTCTL_TXFFLSH | (1 << RSTCTL_TXFNUM_SHIFT));
+    assert_eq!(g.read(GRSTCTL) & RSTCTL_TXFFLSH, 0, "self-clearing");
+    assert_eq!(g.read(diep(1) + 0x18), 64);
+    assert_eq!(g.read(diep(0) + 0x18), 64 - 5, "FIFO 0 was not named");
+    // TXFNUM = 0x10: all of them.
+    g.push(1, &DESCRIPTOR);
+    g.write(GRSTCTL, RSTCTL_TXFFLSH | (0x10 << RSTCTL_TXFNUM_SHIFT));
+    assert_eq!(g.read(diep(0) + 0x18), 64);
+    assert_eq!(g.read(diep(1) + 0x18), 64);
+}
+
+#[test]
+fn a_packet_takes_the_padding_of_its_last_word_out_of_the_fifo_with_it() {
+    let g = gadget();
+    g.bring_up();
+    g.plug_in();
+    let mut buf = [0u8; 64];
+
+    // Eighteen bytes are pushed as five words: twenty bytes in the FIFO.
+    g.arm_ep0_in(&DESCRIPTOR);
+    assert_eq!(g.read(diep(0) + 0x18), 64 - 5, "DTXFSTS0");
+    let got = g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf);
+    assert_eq!((got.status, got.len), (Status::Ack, 18));
+    assert_eq!(&buf[..18], &DESCRIPTOR);
+    // All five words went with the packet.
+    assert_eq!(g.read(diep(0) + 0x18), 64, "the FIFO is empty again");
+    assert_ne!(g.read(diep(0) + 0x08) & DIEPINT_TXFE, 0, "and TXFE says so");
+
+    // So the next packet starts with its own first byte.
+    let next = [9u8, 2, 32, 0, 1, 1, 0, 0xc0, 50];
+    g.arm_ep0_in(&next);
+    let got = g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf);
+    assert_eq!((got.status, got.len), (Status::Ack, 9));
+    assert_eq!(&buf[..9], &next);
+    assert_eq!(g.read(diep(0) + 0x18), 64);
+}

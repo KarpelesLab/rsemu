@@ -2052,7 +2052,13 @@ impl Dwc2 {
                     if value & RSTCTL_RXFFLSH != 0 {
                         state.rx.clear();
                     }
-                    if value & RSTCTL_TXFFLSH != 0 {
+                    if value & RSTCTL_TXFFLSH != 0 && !Dwc2::host_mode(&state) {
+                        // In device mode `TXFNUM` names an `IN` endpoint's
+                        // transmit FIFO: "00000: … Tx FIFO 0 flush in device
+                        // mode … 10000: Flush all the transmit FIFOs in device
+                        // or host mode" (RM0351 §47.15.5).
+                        device::flush_tx(&mut state, (value >> RSTCTL_TXFNUM_SHIFT) & 0x1f);
+                    } else if value & RSTCTL_TXFFLSH != 0 {
                         // In host mode `TXFNUM` names a FIFO, not a channel:
                         // zero is the non-periodic one, one is the periodic one,
                         // and 0x10 is all of them.

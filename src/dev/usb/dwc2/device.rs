@@ -442,6 +442,22 @@ impl DeviceState {
     }
 }
 
+/// `GRSTCTL.TXFFLSH` in device mode: empty transmit FIFO `which`, or every
+/// one of them for `0x10` (RM0351 §47.15.5, `TXFNUM`).
+///
+/// A FIFO number is an endpoint number here: this model stages each `IN`
+/// endpoint's bytes behind its own access window and does not follow
+/// `DIEPCTLn.TXFNUM`, which firmware sets to the endpoint's own number.
+pub(super) fn flush_tx(state: &mut State, which: u32) {
+    if which == 0x10 {
+        for ep in &mut state.dev.din {
+            ep.tx.clear();
+        }
+    } else if let Some(ep) = state.dev.din.get_mut(which as usize) {
+        ep.tx.clear();
+    }
+}
+
 /// `DIEPCTL0.MPSIZ` is an *encoding*, not a number (RM0090): `00b` is 64 bytes,
 /// and each step down halves it.
 fn ep0_packet_size(ctl: u32) -> u32 {
@@ -1199,7 +1215,15 @@ fn answer_in(
     }
 
     let ep = &mut state.dev.din[index];
-    for _ in 0..want {
+    // A packet leaves the FIFO in whole words. The FIFO is written in "32-bit
+    // words" through its push register (RM0351 §47.4.3) and a driver pushes
+    // each packet rounded up — ST's `USB_WritePacket` writes `(len + 3) / 4`
+    // of them — so the bytes that pad a packet's last word go with it. Left
+    // behind, they would be the first bytes of the next packet: an 18-byte
+    // device descriptor would put two stray bytes in front of whatever the
+    // endpoint sends next, and `TXFE` would never report the FIFO empty.
+    let taken = (words_of(want) as usize * 4).min(ep.tx.len());
+    for _ in 0..taken {
         ep.tx.pop_front();
     }
     let left = remaining.saturating_sub(want as u32);
