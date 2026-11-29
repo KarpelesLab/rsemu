@@ -49,6 +49,10 @@
 //! cargo bench --bench space_access -- --smoke        # CI: does it still work
 //! ```
 //!
+//! After each table comes one line for the other half of the price of any
+//! lookup structure: what a retopology costs, since that is what rebuilds
+//! them.
+//!
 //! **`cargo bench` only**: under `cargo test` the lock-rank tracker is in every
 //! guard and the numbers mean nothing.
 
@@ -741,11 +745,39 @@ fn bench(title: &str, mut cases: Vec<Case<'_>>, runs: usize, iters: u64, case: O
     println!();
 }
 
+/// What a retopology costs: one small region mapped and unmapped again, each
+/// under its own guard, so each pays one flatten and one rebuild of every
+/// index derived from it. The other half of every lookup structure's price —
+/// a faster access bought with a slower remap is a trade, and this is where
+/// it would show.
+fn retopology(title: &str, space: &AddressSpace, at: u64, runs: usize, smoke: bool) {
+    let rounds = if smoke { 8 } else { 2000 };
+    let mut samples = Vec::new();
+    for _ in 0..runs {
+        let t = Instant::now();
+        for _ in 0..rounds {
+            let id = space.topology().map(io("hotplug", 0x100), at).unwrap();
+            space.topology().unmap(id).unwrap();
+        }
+        samples.push(t.elapsed().as_nanos() as f64 / f64::from(rounds * 2));
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "  {title}: retopology {:.0} ns each (min {:.0}, max {:.0}), {} entries",
+        samples[samples.len() / 2],
+        samples[0],
+        samples[samples.len() - 1],
+        space.view().flat_view().len()
+    );
+    println!();
+}
+
 fn main() {
     let mut runs = 7usize;
     let mut iters = 1u64 << 22;
     let mut only: Option<String> = None;
     let mut case: Option<String> = None;
+    let mut smoke = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -754,6 +786,7 @@ fn main() {
             "--only" => only = args.next(),
             "--case" => case = args.next(),
             "--smoke" => {
+                smoke = true;
                 runs = 1;
                 iters = 1 << 12;
             }
@@ -784,6 +817,9 @@ fn main() {
             iters,
             case.as_deref(),
         );
+        if case.is_none() {
+            retopology("stm32", &space, HOLE, runs, smoke);
+        }
     }
     if want("virt") {
         let space = virt();
@@ -803,5 +839,8 @@ fn main() {
             iters,
             case.as_deref(),
         );
+        if case.is_none() {
+            retopology("virt", &space, VIRT_HOLE, runs, smoke);
+        }
     }
 }
