@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.17](https://github.com/KarpelesLab/rsemu/compare/v0.0.16...v0.0.17) - 2026-11-29
+
+### Added
+
+- *(dev-exti)* make an l4's mask reset values read-write
+- *(machine)* add the stm32l476 board
+- *(dev-usart)* let an f7-layout USART be an LPUART
+- *(dev-dbgmcu)* an l4 variant with its three freeze registers
+- *(dev-gpio)* an l4 variant with the analog switch register
+- *(machine)* count the resets a device asked for, so an embedder can see one happen
+
+### Fixed
+
+- *(machine)* bring the stm32l476 board in line with RM0351 and DS10198
+- *(dev-rcc)* reset an l4's AHB1ENR and SMENR words to the manual's values
+- *(cpu-arm-a64)* count a chained entry trap that charged nothing as a tick
+- *(cpu-arm-a64)* leave a block where an asserting timer output falls
+
+### Other
+
+- work off the stm32l476's open questions against the manual
+- *(machine)* assert the stm32l476's manual reset values and DMA routing
+- *(dev-stm32)* cite RM0351 for the three l4 variants
+- describe the stm32l476 board and what is waiting on RM0351
+- *(machine)* run the stm32l476 board end to end with no corpus
+- *(dev-flash)* serve a WB's flash below the secure area from the store
+- *(cpu-arm-a64)* do not link decode's private helpers from its public docs
+- *(cpu-arm-a64)* say what the dispatch bench's third table is
+- *(cpu-arm-a64)* inline the TLB hit and move the walk out of line
+- *(cpu-arm-a64)* do not work out the count for a timer that cannot assert
+- *(cpu-arm-a64)* read translation-table descriptors through a remembered store
+- *(cpu-arm-a64)* keep the decode memo's hit inline and its miss out of line
+- *(cpu-arm-a64)* run a budget under one acquisition of the execution lock
+- *(cpu-arm-a64)* remember what a word decodes to
+- *(cpu-arm-a64)* bench guests for calls, paging, SIMD&FP, SVC and the timer
+- *(cpu-arm)* price the flash interface in the M-profile board benchmark
+- *(cpu-arm)* two things the instruction loop recomputed to get a constant
+- *(cpu-arm)* one loop behind both of the M-profile core's doors
+- *(cpu-arm)* fetch both halfwords of an instruction from one page lookup
+- *(cpu-arm)* work out a fetch's attributes once, and its privilege only for an MPU
+- *(cpu-arm)* do not evaluate a condition outside an IT block
+- *(cpu-arm)* sample the M-profile inputs only when one has been written
+- *(cpu-arm)* one Exec for a whole locked stretch of the M-profile run loop
+- *(cpu-arm)* two ways to a set in the M-profile decode memo
+- *(cpu-arm)* memoise the M-profile decoder on the encoding
+- *(cpu-arm)* one data-read cache per region of the M-profile address map
+- *(cpu-arm)* hold the M-profile session lock across a budget, not a step
+- *(cpu-arm)* read RAM and ROM through the space's ReadCache on the M profile
+- *(cpu-arm)* answer "nothing is pending" without walking the bitmap
+- *(cpu-arm)* ask whether the MPU is on before working out the priority
+- *(cpu-arm)* a throughput benchmark for the M-profile interpreter
+- *(dev-usart)* do not re-drive three pins on every register read
+- *(dev-tim)* do not re-drive pins that are where the last drive left them
+- *(sched)* disarm only the live views a round actually armed
+- *(dev-rcc)* leave the pins and the rates alone when no deadline came due
+- *(clock)* build a forest lookup's error only when the lookup fails
+- *(machine)* a benchmark for whole-board real-time speed on Cortex-M
+- cut the README to a page and move the rest under docs/
+- leave release-plz's semver check at its default
+- do not flag breaking changes by hand in commit messages
+
 ## [0.0.16](https://github.com/KarpelesLab/rsemu/compare/v0.0.15...v0.0.16) - 2026-11-29
 
 ### Added
