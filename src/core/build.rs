@@ -165,6 +165,7 @@ features! {
     "machine-stm32u585",
     "machine-stm32wb55",
     "machine-stm32wb35",
+    "machine-stm32l476",
     "cpu-z80",
     "machine-z80-mini",
     "machine-usb-mini",

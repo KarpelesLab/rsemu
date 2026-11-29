@@ -596,6 +596,19 @@ pub static STM32WB35: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32wb35.machine"),
 };
 
+/// An STM32L476RG, as on ST's NUCLEO-L476RG: a Cortex-M4F that boots on the
+/// 4 MHz MSI through the alias at zero, with USART2 — that board's ST-LINK
+/// virtual COM port — as the console. The `firmware` slot takes the flash
+/// image.
+#[cfg(feature = "machine-stm32l476")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32l476")))]
+pub static STM32L476: CatalogEntry = CatalogEntry {
+    name: "stm32l476",
+    summary: "STM32L476RG: Cortex-M4F up to 80 MHz, 1 MiB flash, 96 + 32 KiB SRAM, GPIO A-H, USART2",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32l476.machine"),
+};
+
 /// A minimal Z80 board, when this build has a Z80.
 ///
 /// A synthetic board rather than a product: ROM at the reset vector, RAM above
@@ -1150,6 +1163,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32WB55);
     #[cfg(feature = "machine-stm32wb35")]
     out.push(&STM32WB35);
+    #[cfg(feature = "machine-stm32l476")]
+    out.push(&STM32L476);
     #[cfg(feature = "machine-usb-mini")]
     out.push(&USB_MINI);
     #[cfg(feature = "machine-xhci-mini")]
@@ -2875,6 +2890,15 @@ mod tests {
             #[cfg(feature = "machine-stm32wb55")]
             ("stm32wb55" | "stm32wb35", "firmware") => &[
                 0x00, 0x80, 0x00, 0x20, // SP = 0x20008000
+                0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            // And for an L476, which boots through the alias at zero like the
+            // WB; the stack is the top of SRAM1's 96 KiB.
+            // `tests/stm32l4_board.rs` has the programs that do something.
+            #[cfg(feature = "machine-stm32l476")]
+            ("stm32l476", "firmware") => &[
+                0x00, 0x80, 0x01, 0x20, // SP = 0x20018000
                 0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
                 0xfe, 0xe7, // b .
             ],
