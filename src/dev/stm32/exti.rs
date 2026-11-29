@@ -28,6 +28,15 @@
 //! decodes only when that is more than 32; an F4 (23 lines) therefore answers
 //! `0x00`…`0x17` and nothing above it, which is what the part does.
 //!
+//! `variant = "l4"` differs from `"f4"` in one thing, which is what
+//! `imr-reset` and `imr2-reset` mean. RM0351 Rev 11 §14.5.1 and §14.5.7 give
+//! `EXTI_IMR1` "Reset value: 0xFF82 0000" and `EXTI_IMR2` "0x0000 0087 for
+//! STM32L47x/L48x devices", and mark every `IMx` bit `rw`: the direct lines
+//! (Table 62) come out of reset unmasked, and software may mask them. So on
+//! `"l4"` the two properties are **reset values of ordinary read-write
+//! bits**. On `"f4"` and `"u5"` they keep their older meaning, bits that
+//! read back as ones however they are written.
+//!
 //! # What a line is
 //!
 //! A line is a *level* in and an interrupt request out. Lines 0–15 are the
@@ -389,6 +398,9 @@ struct Registers {
     /// Bits `IMR` reads back as ones however it is written — an L4 reserves
     /// some of its `IMR1` that way (RM0351 §13.5.1).
     imr_ones: [u32; 2],
+    /// `l4`: `imr_ones` is only `IMR`'s reset value, and its bits are
+    /// read-write (RM0351 Rev 11 §14.5.1, §14.5.7).
+    imr_rw: bool,
     /// How many lines the part has.
     lines: u32,
     /// U5: how many GPIO ports `EXTICR` can select. Zero on the classic map.
@@ -577,6 +589,7 @@ impl Registers {
         let mut state = self.state.lock();
         match reg {
             // The reserved ones read back as ones whatever is written to them.
+            0x00 if self.imr_rw => state.imr[bank] = value & valid,
             0x00 => state.imr[bank] = (value & valid) | self.imr_ones[bank],
             0x04 => state.emr[bank] = value & valid,
             0x08 => state.rtsr[bank] = value & valid,
@@ -900,7 +913,9 @@ impl Exti {
     /// on the classic map, which has no mux.
     pub fn new(props: &Props) -> Result<Exti> {
         let mut r = props.reader();
-        let variant = match r.or_enum("variant", "f4", &["f4", "l4", "u5", "wb"])? {
+        let name = r.or_enum("variant", "f4", &["f4", "l4", "u5", "wb"])?;
+        let l4 = name == "l4";
+        let variant = match name {
             "u5" => Variant::U5,
             "wb" => Variant::Wb,
             _ => Variant::Classic,
@@ -970,7 +985,11 @@ impl Exti {
                         ),
                     });
                 }
-                Ok(Exti::with_lines(lines, [imr0, imr1]))
+                if l4 {
+                    Ok(Exti::l4(lines, [imr0, imr1]))
+                } else {
+                    Ok(Exti::with_lines(lines, [imr0, imr1]))
+                }
             }
             Variant::U5 => Ok(Exti::u5(lines, ports.map_or(U5_PORTS, |p| p as u32), imr0)),
             Variant::Wb => {
@@ -1016,6 +1035,20 @@ impl Exti {
         )
     }
 
+    /// Build an L4 controller: the classic map, with `imr_reset` as the reset
+    /// value of read-write mask bits rather than as reserved ones.
+    #[must_use]
+    pub fn l4(lines: u32, imr_reset: [u32; 2]) -> Exti {
+        Exti::build_with(
+            Variant::Classic,
+            lines.clamp(1, MAX_LINES),
+            0,
+            imr_reset,
+            [0, 0],
+            true,
+        )
+    }
+
     /// Build a U5 controller with `lines` lines and `ports` GPIO ports behind
     /// its `EXTICR` mux.
     #[must_use]
@@ -1036,6 +1069,17 @@ impl Exti {
         imr_ones: [u32; 2],
         direct: [u32; 2],
     ) -> Exti {
+        Exti::build_with(variant, lines, ports, imr_ones, direct, false)
+    }
+
+    fn build_with(
+        variant: Variant,
+        lines: u32,
+        ports: u32,
+        imr_ones: [u32; 2],
+        direct: [u32; 2],
+        imr_rw: bool,
+    ) -> Exti {
         // A WB's lines are not a prefix: the reserved ones (26, 27, 32, 34,
         // 35, 47, and 43 on a WB35) have no register bit and no pin.
         let valid = if variant == Variant::Wb {
@@ -1050,6 +1094,7 @@ impl Exti {
             // A reserved one outside the lines the part has would read back as
             // a line that does not exist.
             imr_ones: [imr_ones[0] & valid[0], imr_ones[1] & valid[1]],
+            imr_rw,
             lines,
             ports,
             irq: Mutex::with_rank(LockRank::WIRE, alloc::vec![None; lines as usize]),
@@ -1447,7 +1492,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "imr-reset",
             kind: ValueKind::Uint,
             required: false,
-            summary: "IMR1 bits that read back as ones however they are written",
+            summary: "IMR1 bits that read back as ones however they are written; on `l4`, \
+                      IMR1's reset value, read-write",
         },
         PropertySpec {
             name: "imr2-reset",
@@ -1800,6 +1846,34 @@ mod tests {
         assert!(e.irq_asserted(35));
         // …and the first bank is untouched by any of it.
         assert_eq!(peek(&e, 0x14), 0);
+    }
+
+    #[test]
+    fn an_l4_s_masks_reset_to_the_direct_lines_and_stay_writable() {
+        // RM0351 Rev 11 §14.5.1: "Reset value: 0xFF82 0000", every IMx `rw`;
+        // §14.5.7: "0x0000 0087 for STM32L47x/L48x devices".
+        let props = Props::new()
+            .with("variant", Value::from("l4"))
+            .with("lines", Value::from(40u64))
+            .with("imr-reset", Value::from(0xff82_0000u64))
+            .with("imr2-reset", Value::from(0x87u64));
+        let e = Exti::new(&props).unwrap();
+        assert_eq!(peek(&e, 0x00), 0xff82_0000);
+        assert_eq!(peek(&e, 0x20), 0x87);
+        poke(&e, 0x00, 0x0000_2000);
+        poke(&e, 0x20, 0);
+        assert_eq!(peek(&e, 0x00), 0x0000_2000, "software may mask them");
+        assert_eq!(peek(&e, 0x20), 0);
+        Device::reset(&e, ResetKind::Warm);
+        assert_eq!(peek(&e, 0x00), 0xff82_0000, "and reset puts them back");
+        assert_eq!(peek(&e, 0x20), 0x87);
+        // The same properties on `f4` keep the older meaning.
+        let props = Props::new()
+            .with("lines", Value::from(40u64))
+            .with("imr-reset", Value::from(0xc0u64));
+        let e = Exti::new(&props).unwrap();
+        poke(&e, 0x00, 0);
+        assert_eq!(peek(&e, 0x00), 0xc0);
     }
 
     #[test]
