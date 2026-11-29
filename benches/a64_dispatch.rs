@@ -247,6 +247,13 @@ fn ladder(args: &Args) {
 // Table two: the quantum
 // ---------------------------------------------------------------------------
 
+/// The three engines a core can be built on, by the name a machine file uses.
+const ENGINES: [(&str, Engine); 3] = [
+    ("interp", Engine::Interp),
+    ("jit", Engine::Jit),
+    ("jit-host", Engine::JitHost),
+];
+
 /// The scheduler budgets swept, in bus accesses.
 ///
 /// `machines/arm64-virt.machine` runs on **10 000**, which is the column that
@@ -270,11 +277,10 @@ fn quantum(args: &Args) {
         print!(" {budget:>11}");
     }
     println!();
-    for (name, engine) in [
-        ("interp", Engine::Interp),
-        ("jit", Engine::Jit),
-        ("jit-host", Engine::JitHost),
-    ] {
+    for (name, engine) in ENGINES {
+        if !args.engine(name) {
+            continue;
+        }
         for w in workloads().into_iter().filter(|w| args.wants(w.name)) {
             print!("{name:<12} {:>10}", w.name);
             for budget in BUDGETS {
@@ -328,7 +334,11 @@ fn core(args: &Args) {
             w.name,
             retired as f64 / args.insns as f64
         );
-        for engine in [Engine::Interp, Engine::Jit, Engine::JitHost] {
+        for (name, engine) in ENGINES {
+            if !args.engine(name) {
+                print!(" {:>12}", "-");
+                continue;
+            }
             let took = best(args.reps, || {
                 let (took, got) = run_core(&w, args.insns, engine, CORE_BUDGET);
                 assert_eq!(
@@ -1135,6 +1145,9 @@ struct Args {
     only: Vec<String>,
     /// `--tables ladder,quantum,core`. Empty means all of them.
     tables: Vec<String>,
+    /// `--engines interp,jit,jit-host`, for the two core tables. Empty means
+    /// all of them.
+    engines: Vec<String>,
 }
 
 impl Args {
@@ -1144,6 +1157,7 @@ impl Args {
             reps: 3,
             only: Vec::new(),
             tables: Vec::new(),
+            engines: Vec::new(),
         };
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
@@ -1168,6 +1182,11 @@ impl Args {
                         out.tables = v.split(',').map(str::to_owned).collect();
                     }
                 }
+                "--engines" => {
+                    if let Some(v) = args.next() {
+                        out.engines = v.split(',').map(str::to_owned).collect();
+                    }
+                }
                 "--smoke" => out.insns = 20_000,
                 _ => {}
             }
@@ -1177,6 +1196,10 @@ impl Args {
 
     fn wants(&self, workload: &str) -> bool {
         self.only.is_empty() || self.only.iter().any(|w| w == workload)
+    }
+
+    fn engine(&self, name: &str) -> bool {
+        self.engines.is_empty() || self.engines.iter().any(|e| e == name)
     }
 
     fn table(&self, name: &str) -> bool {
