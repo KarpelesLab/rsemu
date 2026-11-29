@@ -4,6 +4,18 @@ This directory is a **register of primary sources** — the specifications,
 datasheets and hardware documentation rsemu is implemented *from*. It is an
 annotated bibliography, not a copy of the documents.
 
+## About rsemu itself
+
+Not sources but accounts of the project, moved here from the top-level README:
+
+| | |
+| --- | --- |
+| [`status.md`](status.md) | conformance results per CPU core, and the machine list |
+| [`boards.md`](boards.md) | the boards that boot software this project did not write, and where each one stops |
+| [`execution.md`](execution.md) | the three ways to execute a guest: interpreter, translation IR and JIT, acceleration |
+| [`design.md`](design.md) | the design principles, in full |
+| [`building.md`](building.md) | gates, fuzzing, WebAssembly, the C ABI, and what the crate is built on |
+
 ## Why an index and not the documents themselves
 
 Almost every specification here is copyrighted by its publisher and cannot be

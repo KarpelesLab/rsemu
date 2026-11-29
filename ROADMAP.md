@@ -68,7 +68,7 @@ something a person can actually run (§2).
 > as the one board they are: ten 680x0 — eight Amigas on Kickstart and
 > Workbench, and the two compact Macintoshes on Apple's own ROM — five x86
 > (`pc-at`, `q35`, `pc64`, `q35-linux`, `q35-uefi`), plus `riscv-virt` and
-> `arm64-virt`. `README.md` has the breakdown and
+> `arm64-virt`. `docs/boards.md` has the breakdown and
 > `docs/README.md` the comparison table. Each has a page under
 > `docs/platforms/` that is a ledger of what is still in the way rather than a
 > success report. None of those boots is in CI: each needs a kernel or a
