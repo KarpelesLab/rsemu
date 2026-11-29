@@ -322,6 +322,13 @@ impl DirtyPages {
 
 impl StoreLog for DirtyPages {
     fn drain_dirty(&mut self, sink: &mut dyn FnMut(u64)) {
+        // Said first, because it is the answer at most block boundaries: a
+        // block that stored nothing has nothing to drain, and a `Drain` over
+        // an empty vector is still a `Drain` — a struct built, a length
+        // zeroed and a destructor run, once per block, to visit no pages.
+        if self.pages.is_empty() {
+            return;
+        }
         for page in self.pages.drain(..) {
             sink(page);
         }
@@ -540,6 +547,9 @@ pub struct Chain<'a, F: ?Sized, H: ?Sized> {
     stopped: Option<(Stop, u64)>,
     /// What [`Frontend::enter`] said, when it said an error.
     err: Option<Error>,
+    /// The block the last [`Step::Go`] named, as the cache held it when that
+    /// step returned. See [`Chain::entered`].
+    entered: *const Block,
     _host: PhantomData<*mut H>,
 }
 
@@ -588,6 +598,26 @@ where
         self.cache.block(id)
     }
 
+    /// The block the last [`Step::Go`] named, where the cache holds it.
+    ///
+    /// [`Chain::block`] with the visit to the slot already made:
+    /// [`Chain::step`] had the block in hand when it decided to go there, and
+    /// a backend that asks again pays for a second bounds test, vacancy test
+    /// and stamp compare to be told what the step already knew.
+    ///
+    /// A raw pointer because the borrow it came from ended with the step.
+    /// It names a live [`Block`] from the moment a step answers
+    /// [`Step::Go`] until the next call to [`Chain::step`] — nothing else
+    /// reaches the cache while a chain is running, a step never inserts, and
+    /// the only thing that removes a block is the drain at the top of the
+    /// *next* step. Null before the first `Go`, and stale — not to be read —
+    /// after any step that answered [`Step::Leave`].
+    #[inline]
+    #[must_use]
+    pub fn entered(&self) -> *const Block {
+        self.entered
+    }
+
     /// One block boundary, reached inside generated code.
     ///
     /// `next` is where the guest is going, or `None` when the block did not
@@ -609,11 +639,26 @@ where
         let cache = &mut *self.cache;
         let mut hit = 0usize;
         host.drain_dirty(&mut |page| hit += cache.note_write(page, 1));
-        self.stats.smc += hit as u64;
         // A block that wrote into its own page is gone, and the id that named
         // it may already have been reused, so it cannot be a link's
         // predecessor.
-        self.from = self.cache.block(self.id).is_some().then_some(self.id);
+        //
+        // Asked only when the drain removed something, because that is the
+        // only time the answer can be *no*. The block this chain is standing
+        // on was resident when it was entered — `Engine::run_chained` and the
+        // `Step::Go` arm below both had it in hand — and between there and
+        // here the only code that ran was the block's own, which cannot reach
+        // the cache. So with nothing invalidated it is resident still, and
+        // looking it up to be told so was a visit to the slot per block for a
+        // question a store into translated code is the one thing that changes.
+        // A flush is the other way a block goes, and that clears `from`
+        // itself, below.
+        if hit == 0 {
+            self.from = Some(self.id);
+        } else {
+            self.stats.smc += hit as u64;
+            self.from = self.cache.block(self.id).is_some().then_some(self.id);
+        }
 
         let Some(pc) = next else {
             return Step::Leave;
@@ -650,14 +695,63 @@ where
             }
         }
         let key = self.front.key();
-        let found = match self.from.and_then(|f| self.cache.follow(f, pc, key)) {
-            Some(id) => Some((id, true)),
-            None => self.cache.lookup(pc, key).map(|id| {
-                self.stats.looked_up += 1;
-                (id, false)
-            }),
-        };
-        let Some((id, chained)) = found else {
+        // The patched exit first, and everything the link needs from the
+        // block behind it in the same visit to its slot
+        // ([`BlockCache::follow_resident`]). A miss falls back to the hash
+        // lookup and patches the predecessor, exactly as the loop does.
+        let (id, chained) = if let Some(f) = self.from
+            && let Some((id, block, code)) = self.cache.follow_resident(f, pc, key)
+        {
+            self.stats.chained += 1;
+            if let Some(code) = code
+                && code.generation == self.link.generation
+                && block.temp_count() <= self.link.temps
+            {
+                self.stats.compiled += 1;
+                self.stats.linked += 1;
+                self.id = id;
+                self.entered = core::ptr::from_ref(block);
+                return Step::Go {
+                    id,
+                    code,
+                    entry: self.link.base.wrapping_add(code.chain),
+                };
+            }
+            (id, true)
+        } else if let Some(id) = self.cache.lookup(pc, key) {
+            self.stats.looked_up += 1;
+            if let Some(f) = self.from {
+                self.cache.link(f, pc, id);
+            }
+            // Compiled, in the generation this engine is serving — a
+            // reference from before a code-buffer reset names whatever took
+            // its place, and the engine cannot be asked, because it is
+            // running. And short enough for the frame every block of a chain
+            // shares, which cannot be grown from here: growing it moves it,
+            // and the running code holds its address in a register.
+            //
+            // Spelled as `if`s rather than as a chain of `Option` combinators
+            // because a closure that captures `self` is not inlined into a
+            // thunk generated code enters through a function pointer: as
+            // `Option::filter` this cost 27 host instructions per block entry
+            // on an AArch64 Linux boot, against the compares it is. The arm
+            // above makes the same three tests for the same three reasons.
+            if let Some((block, Some(code))) = self.cache.resident(id)
+                && code.generation == self.link.generation
+                && block.temp_count() <= self.link.temps
+            {
+                self.stats.compiled += 1;
+                self.stats.linked += 1;
+                self.id = id;
+                self.entered = core::ptr::from_ref(block);
+                return Step::Go {
+                    id,
+                    code,
+                    entry: self.link.base.wrapping_add(code.chain),
+                };
+            }
+            (id, false)
+        } else {
             // Nothing cached: lifting is the loop's job, not this one's.
             self.resumed = Some(Resumed {
                 pc,
@@ -667,37 +761,6 @@ where
             });
             return Step::Leave;
         };
-        if chained {
-            self.stats.chained += 1;
-        } else if let Some(f) = self.from {
-            self.cache.link(f, pc, id);
-        }
-        // Compiled, in the generation this engine is serving — a reference
-        // from before a code-buffer reset names whatever took its place, and
-        // the engine cannot be asked, because it is running. And short enough
-        // for the frame every block of a chain shares, which cannot be grown
-        // from here: growing it moves it, and the running code holds its
-        // address in a register.
-        //
-        // Spelled as three `if`s rather than as a chain of `Option` combinators
-        // because a closure that captures `self` is not inlined into a thunk
-        // generated code enters through a function pointer: as
-        // `Option::filter` this cost 27 host instructions per block entry on
-        // an AArch64 Linux boot, against the four compares it is.
-        if let Some(code) = self.cache.code(id)
-            && code.generation == self.link.generation
-            && let Some(block) = self.cache.block(id)
-            && block.temp_count() <= self.link.temps
-        {
-            self.stats.compiled += 1;
-            self.stats.linked += 1;
-            self.id = id;
-            return Step::Go {
-                id,
-                code,
-                entry: self.link.base.wrapping_add(code.chain),
-            };
-        }
         self.resumed = Some(Resumed {
             pc,
             key,
@@ -1198,6 +1261,7 @@ impl Dispatcher {
                         resumed: None,
                         stopped: None,
                         err: None,
+                        entered: core::ptr::null(),
                         _host: PhantomData,
                     };
                     if let Some(outcome) = engine.run_chained(id, code, host, &mut chain) {
@@ -2320,6 +2384,80 @@ mod tests {
         // The other edge is linkable and was linked, so this is not a run in
         // which linking simply never happened.
         assert!(d.stats().linked > 0, "nothing was linked");
+        assert_eq!(d.cache_stats().stale_links, 0);
+        d.cache().check().expect("consistent");
+    }
+
+    /// The other self-modifying shape: a block that writes into its **own**
+    /// page, so the block a chain is standing on is the one the drain removes.
+    ///
+    /// [`Chain::step`] asks whether its predecessor survived only when the
+    /// drain invalidated something, and this is the run in which it always
+    /// did: the first block of the loop is gone at every boundary it reaches,
+    /// its id is dead, and nothing may be patched from it or followed out of
+    /// it. The chain has to agree with the interpreter block for block anyway
+    /// — and leave the cache with no link pointing at a reused slot, which is
+    /// what a predecessor wrongly kept would eventually produce.
+    #[cfg(any(
+        all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_block_that_writes_into_its_own_page_is_never_a_links_predecessor() {
+        struct Own {
+            translated: usize,
+        }
+        impl<H: ?Sized> Frontend<H> for Own {
+            fn epoch(&mut self) -> Epoch {
+                Epoch::default()
+            }
+            fn key(&mut self) -> u64 {
+                0
+            }
+            fn pc_slot(&self) -> RegSlot {
+                PC
+            }
+            fn translate(&mut self, pc: u64) -> Result<Translation> {
+                self.translated += 1;
+                // The block at 0x1000 stores into 0x1000's page — its own —
+                // and the one at 0x2000 stores where nothing was lifted from.
+                let (next, at) = if pc == 0x1000 {
+                    (0x2000, 0x1008)
+                } else {
+                    (0x1000, 0x9000)
+                };
+                Ok(Translation {
+                    block: writer(pc, next, at),
+                    page: pc & !PAGE_MASK,
+                    insns: 1,
+                })
+            }
+        }
+
+        let mut interpreted = Dispatcher::with_cache(BlockCache::with_capacity(64));
+        let mut fi = Own { translated: 0 };
+        let mut hi = Host::default();
+        let a = interpreted.run(&mut fi, &mut hi, 0x1000, 12).expect("runs");
+
+        let mut d = Dispatcher::with_cache(BlockCache::with_capacity(64))
+            .with_backend(crate::jit::host::Engine::new().expect("a W^X code buffer"));
+        let mut f = Own { translated: 0 };
+        let mut h = Host::default();
+        let b = d.run(&mut f, &mut h, 0x1000, 12).expect("runs");
+
+        assert_eq!(a, b, "a linked chain saw what the interpreter saw");
+        assert_eq!(hi.slots, h.slots);
+        assert_eq!(hi.ticks, h.ticks);
+        // Six passes, and the self-writing block is lifted afresh on each: it
+        // invalidates itself every time it runs.
+        assert_eq!(d.stats().smc, 6, "the writer was invalidated each pass");
+        assert_eq!(d.stats().smc, interpreted.stats().smc);
+        assert_eq!(f.translated, fi.translated);
+        assert_eq!(f.translated, 7);
+        // Nothing was ever patched *from* the block that kills itself: the
+        // only edge that survives a pass is the one out of the other block,
+        // and that one is re-made each time its target is lifted again.
+        assert_eq!(d.cache_stats().links, interpreted.cache_stats().links);
         assert_eq!(d.cache_stats().stale_links, 0);
         d.cache().check().expect("consistent");
     }

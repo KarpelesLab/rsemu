@@ -626,6 +626,67 @@ impl BlockCache {
         Some(id)
     }
 
+    /// [`BlockCache::follow`], and everything a direct link then asks about
+    /// the block it reached — in **one** visit to the slot.
+    ///
+    /// A chained boundary used to make five visits: one to ask whether its
+    /// predecessor survived, two inside `follow`, one for
+    /// [`BlockCache::code`] and [`BlockCache::block`], and one more for the
+    /// backend to point its context at the block. Each is a bounds test, a
+    /// vacancy test and a stamp compare — seven host instructions — on the
+    /// path a guest takes once per block, and four of the five were asking a
+    /// slot this function had already found. The answer is the same three
+    /// values those calls return, read while the slot is in hand.
+    ///
+    /// Counts exactly what `follow` counts, in the same cases, so the two are
+    /// interchangeable to everything that reads [`CacheStats`].
+    #[inline(always)]
+    pub fn follow_resident(
+        &mut self,
+        from: BlockId,
+        pc: u64,
+        key: u64,
+    ) -> Option<(BlockId, &Block, Option<CodeRef>)> {
+        let link = *self
+            .slot(from)?
+            .exits
+            .iter()
+            .find(|l| l.target != NONE && l.pc == pc)?;
+        let id = BlockId {
+            slot: link.target,
+            stamp: link.stamp,
+        };
+        // The verdict first and the borrow the answer is made from second,
+        // because the miss arm needs `&mut self` to count a stale link and a
+        // reference that outlives the `match` would forbid it. Both read the
+        // same slot with nothing written to the table in between, so the
+        // second is the first's loads again and the compiler keeps one.
+        match self.slots.get(link.target as usize) {
+            Some(Some(live)) if live.stamp == link.stamp => {
+                if live.pc != pc || live.key != key {
+                    return None;
+                }
+            }
+            _ => {
+                self.dead_link(link.target);
+                return None;
+            }
+        }
+        self.stats.chained += 1;
+        let live = self.slots.get(link.target as usize)?.as_ref()?;
+        Some((id, &live.block, live.code))
+    }
+
+    /// The block an id names and the code attached to it, in one visit.
+    ///
+    /// [`BlockCache::block`] and [`BlockCache::code`] together, for the path
+    /// that wants both.
+    #[inline]
+    #[must_use]
+    pub fn resident(&self, id: BlockId) -> Option<(&Block, Option<CodeRef>)> {
+        self.slot(id).map(|s| (&s.block, s.code))
+    }
+
     /// A link whose target is gone: count it if the slot was reused, and say
     /// *not here* either way.
     ///
@@ -963,6 +1024,51 @@ mod tests {
         assert_eq!(c.follow(a, 0x1004, 0), Some(b));
         assert_eq!(c.stats().chained, 1);
         assert_eq!(c.follow(a, 0x2000, 0), None, "an unpatched exit");
+        c.check().expect("consistent");
+    }
+
+    #[test]
+    fn following_to_a_resident_block_answers_what_three_calls_would_have() {
+        // `follow_resident` is `follow`, `block` and `code` in one visit, so
+        // it has to give each of their answers and count what `follow` counts
+        // — in the hit, in the miss, and in the two cases that are neither.
+        let mut c = cache();
+        let a = c.insert(0x1000, 0, 0x1000, 1, block(0x1000));
+        let b = c.insert(0x1004, 0, 0x1000, 1, block(0x1004));
+        c.link(a, 0x1004, b);
+        let code = CodeRef {
+            index: 3,
+            generation: 9,
+            chain: 0x40,
+            events: 0,
+            event_count: 0,
+        };
+
+        let (id, found, none) = c.follow_resident(a, 0x1004, 0).expect("a patched exit");
+        assert_eq!((id, found.entry_pc, none), (b, 0x1004, None));
+        assert_eq!(
+            c.resident(b).map(|(blk, code)| (blk.entry_pc, code)),
+            Some((0x1004, None))
+        );
+        c.set_code(b, code);
+        let (id, found, got) = c.follow_resident(a, 0x1004, 0).expect("still patched");
+        assert_eq!((id, found.entry_pc, got), (b, 0x1004, Some(code)));
+        assert_eq!(c.resident(b).map(|(_, code)| code), Some(Some(code)));
+        assert_eq!(c.stats().chained, 2);
+
+        // An unpatched exit, and a patched one under the wrong key: neither
+        // is a hit and neither is counted as one.
+        assert!(c.follow_resident(a, 0x2000, 0).is_none());
+        assert!(c.follow_resident(a, 0x1004, 1).is_none());
+        assert_eq!(c.stats().chained, 2);
+        assert_eq!(c.follow(a, 0x1004, 0), Some(b), "and `follow` agrees");
+
+        // The target gone: the back edge cleared the link, so there is
+        // nothing to follow and nothing stale to count.
+        assert_eq!(c.note_write(0x1004, 1), 2);
+        assert!(c.follow_resident(a, 0x1004, 0).is_none());
+        assert!(c.resident(b).is_none());
+        assert_eq!(c.stats().stale_links, 0);
         c.check().expect("consistent");
     }
 

@@ -881,16 +881,16 @@ where
             // block's own status is what the run reports.
             _ => None,
         };
-        let Step::Go { id, code, entry } = chain.step(next, retired, host_of::<H>(c)) else {
+        let Step::Go { code, entry, .. } = chain.step(next, retired, host_of::<H>(c)) else {
             return 0;
         };
-        let Some(block) = chain.block(id) else {
-            // `Chain::step` only hands back a resident block, so this is
-            // unreachable rather than a case — and leaving is the answer that
-            // cannot be wrong.
-            return 0;
-        };
-        c.block = core::ptr::from_ref(block);
+        // The block that step chose, where the cache holds it — the pointer
+        // rather than a second lookup by id, which would re-derive what the
+        // step had in hand one statement ago. `Chain::entered` is live from a
+        // `Step::Go` until the next step: nothing reaches the cache in
+        // between, here or in the block about to run.
+        c.block = chain.entered();
+        let block = &*c.block;
         c.events = code.events as *const Event;
         c.event_count = u64::from(code.event_count);
         // Everything `Engine::run` sets afresh for a block, set afresh. The
