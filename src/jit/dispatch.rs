@@ -1222,6 +1222,24 @@ impl Dispatcher {
                         } else {
                             crate::jit::host::Slots::Called
                         });
+                        // And for how it lets an exit leave them: a host that
+                        // promises a slot write is a store into its array is
+                        // compiled exits that make the store themselves,
+                        // rather than a call per guest register the block
+                        // wrote. The x86-64 backend's alone for now, which is
+                        // why this is spelled against it and not against
+                        // `jit::host`.
+                        #[cfg(all(
+                            feature = "jit-x86",
+                            target_os = "linux",
+                            target_arch = "x86_64"
+                        ))]
+                        engine.set_exits(match host.slot_store_plan() {
+                            Some(plan) => crate::jit::x86::Exits::Stored {
+                                slots: u32::try_from(plan.len).unwrap_or(u32::MAX),
+                            },
+                            None => crate::jit::x86::Exits::Published,
+                        });
                         match engine.compile(block) {
                             Ok(code) => Some(code),
                             // A refusal is not an error — the block is
@@ -2463,6 +2481,100 @@ mod tests {
         assert_eq!(d.cache_stats().links, interpreted.cache_stats().links);
         assert_eq!(d.cache_stats().stale_links, 0);
         d.cache().check().expect("consistent");
+    }
+
+    /// A host that lets a block store its own slots at an exit
+    /// ([`FastMem::slot_store_plan`]), under a chain.
+    ///
+    /// The dispatcher compiles for the host it is about to run against, so
+    /// against this one every exit of every block stores the PC slot itself
+    /// and the chain thunk's publish finds the boundary already published.
+    /// What a chain then reads the successor's PC out of is that slot — so a
+    /// link that followed a stale one would go to the wrong block, and the
+    /// run would not agree with the interpreter about where it stopped.
+    #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_chain_whose_exits_store_their_own_slots_goes_where_the_interpreter_goes() {
+        /// [`Host`], with its slots offered for writing, counting the writes
+        /// that still arrive as calls.
+        #[derive(Default)]
+        struct Direct {
+            inner: Host,
+            calls: u64,
+        }
+        impl IrHost for Direct {
+            fn read_slot(&mut self, slot: RegSlot) -> u128 {
+                self.inner.read_slot(slot)
+            }
+            fn write_slot(&mut self, slot: RegSlot, value: u128) {
+                self.calls += 1;
+                self.inner.write_slot(slot, value);
+            }
+            fn load(&mut self, mem: &MemOp, addr: u64) -> MemResult<u64> {
+                self.inner.load(mem, addr)
+            }
+            fn store(&mut self, mem: &MemOp, addr: u64, value: u64) -> MemResult {
+                self.inner.store(mem, addr, value)
+            }
+            fn charge(&mut self, ticks: u64) {
+                self.inner.charge(ticks);
+            }
+            fn insn_start(&mut self, mark: &InsnStart) {
+                self.inner.insn_start(mark);
+            }
+            fn spent(&self) -> bool {
+                self.inner.spent()
+            }
+        }
+        impl StoreLog for Direct {
+            fn drain_dirty(&mut self, sink: &mut dyn FnMut(u64)) {
+                self.inner.drain_dirty(sink);
+            }
+        }
+        impl FastMem for Direct {
+            fn slot_plan(&mut self) -> Option<crate::jit::SlotPlan> {
+                Some(crate::jit::SlotPlan {
+                    base: self.inner.slots.as_ptr(),
+                })
+            }
+            fn slot_store_plan(&mut self) -> Option<crate::jit::SlotStorePlan> {
+                Some(crate::jit::SlotStorePlan {
+                    base: self.inner.slots.as_mut_ptr(),
+                    len: self.inner.slots.len(),
+                })
+            }
+        }
+
+        for allowance in [None, Some(5), Some(17)] {
+            let fresh = || Host {
+                allowance,
+                ..Host::default()
+            };
+            let mut interpreted = Dispatcher::with_cache(BlockCache::with_capacity(64));
+            let mut fi = chain(4, 0x1010);
+            let mut hi = fresh();
+            let a = interpreted.run(&mut fi, &mut hi, 0x1000, 64).expect("runs");
+
+            let mut d = Dispatcher::with_cache(BlockCache::with_capacity(64))
+                .with_backend(crate::jit::host::Engine::new().expect("a W^X code buffer"));
+            let mut f = chain(4, 0x1010);
+            let mut h = Direct {
+                inner: fresh(),
+                calls: 0,
+            };
+            let b = d.run(&mut f, &mut h, 0x1000, 64).expect("runs");
+
+            assert_eq!(a, b, "allowance {allowance:?}");
+            assert_eq!(hi.slots, h.inner.slots, "allowance {allowance:?}");
+            assert_eq!(hi.ticks, h.inner.ticks, "allowance {allowance:?}");
+            assert!(d.stats().compiled > 0, "nothing was compiled");
+            assert!(d.stats().linked > 0, "nothing was linked");
+            // Every one of these blocks leaves through a terminator whose
+            // boundary binds the PC, and every one of those stored it itself.
+            assert_eq!(h.calls, 0, "an exit still published through the call");
+            assert_eq!(d.cache_stats().stale_links, 0);
+            d.cache().check().expect("consistent");
+        }
     }
 
     /// A code buffer small enough to fill and be thrown away under a running

@@ -33,9 +33,9 @@ use crate::ir::{
     AccessKind, Block, BlockBuilder, Cond, Const, InsnStart, Interp, IrHost, MemOp, Opcode,
     Outcome, RegSlot, Sign, Stretch, Temp, Type, bitfield_aux, verify,
 };
-use crate::jit::{Context, FastMem, MemPlan, SlotPlan, Tlb};
+use crate::jit::{Context, FastMem, MemPlan, SlotPlan, SlotStorePlan, Tlb};
 
-use super::compile::{Regs, Slots};
+use super::compile::{Exits, Regs, Slots};
 use super::rt::Engine;
 
 /// Where the test machine's RAM lives.
@@ -128,6 +128,17 @@ struct Scratch {
     planned: bool,
     /// How many times [`IrHost::read_slot`] was called.
     reads: u64,
+    /// Whether [`Scratch::mirror`] is offered to the backend **for writing**
+    /// ([`FastMem::slot_store_plan`]), all of it.
+    ///
+    /// The promise that method asks for is that a `write_slot` is the cell
+    /// changing and nothing else, and this host does more — it keeps
+    /// [`Scratch::slots`] and logs the call. That is deliberate: the two
+    /// things it does besides are exactly what a backend that stores for
+    /// itself leaves undone, so a run with this set shows *which* writes
+    /// stopped being calls, and the mirror — which both kinds of write reach
+    /// — is what such a run is compared on.
+    stored: bool,
 }
 
 /// How many slots [`Scratch::mirror`] covers: more than any block in this file
@@ -192,6 +203,7 @@ impl Scratch {
                 .collect(),
             planned: false,
             reads: 0,
+            stored: false,
         }
     }
 
@@ -341,6 +353,13 @@ impl FastMem for Scratch {
     fn slot_plan(&mut self) -> Option<SlotPlan> {
         self.planned.then_some(SlotPlan {
             base: self.mirror.as_ptr(),
+        })
+    }
+
+    fn slot_store_plan(&mut self) -> Option<SlotStorePlan> {
+        self.stored.then_some(SlotStorePlan {
+            base: self.mirror.as_mut_ptr(),
+            len: self.mirror.len(),
         })
     }
 
@@ -718,6 +737,104 @@ fn agree_under(block: &Block, inline: bool, regs: Regs, allowance: Option<u64>) 
             && (!placed_reads(block)
                 || placed.run(block, in_place, &mut scratch(inline)).is_none()),
         "code that reads a slot in place ran against a host with nowhere to read it\n{block}"
+    );
+
+    // ---- nor on who stored an exit's slots ---------------------------------
+    //
+    // A third compile, for a host that also lets a block write its slots
+    // (`FastMem::slot_store_plan`): an exit whose boundary is known where it
+    // is emitted stores that boundary's live mapping into the host's array
+    // itself, and the run-time's publish finds nothing left to do. That is
+    // different code again at every such exit, and what the guest can see
+    // has to come out the same: the same outcome at the same boundary with
+    // the same ticks, the same memory, and the same slots — read off the
+    // array, which is where both kinds of write land. The run-time still
+    // publishes every way out that is not such an exit, so this is checked
+    // on the blocks that fault and the runs that leave early too.
+    let mut direct = Engine::with_capacity(1 << 18).expect("a code buffer");
+    direct.set_regs(regs);
+    direct.set_slots(Slots::InPlace);
+    direct.set_exits(Exits::Stored {
+        slots: u32::from(MIRROR),
+    });
+    let storing = direct
+        .compile(block)
+        .expect("a block that compiled publishing through the call compiles storing for itself");
+    direct.seed_frame(POISON, block.temp_count());
+    let mut written = Scratch {
+        batched: true,
+        planned: true,
+        stored: true,
+        ..scratch(inline)
+    };
+    let stored = direct
+        .run(block, storing, &mut written)
+        .expect("the code was compiled in this generation");
+    match (&read, &stored) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "the outcome moved with storing at the exit\n{block}"),
+        (Err(a), Err(b)) => assert_eq!(
+            alloc::format!("{a}"),
+            alloc::format!("{b}"),
+            "the error moved with storing at the exit\n{block}"
+        ),
+        _ => panic!("storing at the exit decided whether the block failed\n{block}"),
+    }
+    assert_eq!(
+        arrayed.mirror, written.mirror,
+        "guest state moved with storing at the exit\n{block}"
+    );
+    assert_eq!(
+        arrayed.standing(),
+        written.standing(),
+        "the ticks, or the boundary the host is standing at, moved with storing at the exit\n{block}"
+    );
+    assert_eq!(
+        arrayed.bytes(),
+        written.bytes(),
+        "guest memory moved with storing at the exit\n{block}"
+    );
+    assert_eq!(
+        arrayed.inlined_stores, written.inlined_stores,
+        "the inlined stores moved with storing at the exit\n{block}"
+    );
+    assert_eq!(
+        (ticks, boundaries, mark),
+        (direct.ticks(), direct.boundaries(), direct.mark()),
+        "the charged column, the retired count or the boundary moved with storing at the exit\n{block}"
+    );
+    // Every write the block did not make for itself is still a call, in the
+    // order it always was: what the run-time published is what it published
+    // before with some of it missing, never something else.
+    let (mut before, after) = (arrayed.published().into_iter(), written.published());
+    assert!(
+        after.iter().all(|e| before.any(|b| b == *e)),
+        "storing at the exit published something the call never did, or out of order\n{block}"
+    );
+    // And code that stores a slot is not entered against a host that gave it
+    // nowhere to store one.
+    let stores = super::compile::compile_under(
+        block,
+        regs,
+        Slots::InPlace,
+        Exits::Stored {
+            slots: u32::from(MIRROR),
+        },
+    )
+    .expect("compiles")
+    .stores_slots();
+    assert!(
+        stores == 0
+            || direct
+                .run(
+                    block,
+                    storing,
+                    &mut Scratch {
+                        planned: true,
+                        ..scratch(inline)
+                    }
+                )
+                .is_none(),
+        "code that stores a slot in place ran against a host with nowhere to store it\n{block}"
     );
 
     for (t, was) in kept.iter().enumerate() {
@@ -1693,6 +1810,304 @@ fn a_slot_is_read_in_place_unless_the_read_could_publish() {
     assert_eq!(in_place.slots[&6], bumped + 3 * 0x1111 + 7);
 }
 
+/// Compile `block` for a host that lets an exit store `slots` of its slots,
+/// run it against one that does, and hand back the host and how many slots
+/// the code stores for itself.
+fn run_storing(block: &Block, slots: u32) -> (Scratch, u32) {
+    let mut engine = Engine::with_capacity(1 << 18).expect("a code buffer");
+    engine.set_slots(Slots::InPlace);
+    engine.set_exits(Exits::Stored { slots });
+    let code = engine.compile(block).expect("compiles");
+    let stores =
+        super::compile::compile_under(block, Regs::Scan, Slots::InPlace, Exits::Stored { slots })
+            .expect("compiles")
+            .stores_slots();
+    let mut host = Scratch {
+        planned: true,
+        stored: true,
+        ..Scratch::new(true)
+    };
+    engine
+        .run(block, code, &mut host)
+        .expect("live")
+        .expect("runs");
+    (host, stores)
+}
+
+/// The same block against the interpreter, for the slots it should end with.
+fn interpreted(block: &Block) -> Scratch {
+    let mut host = Scratch::new(true);
+    Interp::new().run(block, &mut host).expect("runs");
+    host
+}
+
+#[test]
+fn an_exit_stores_its_own_boundary_and_the_run_time_publishes_nothing() {
+    // Two guest instructions, two registers written, one exit. Published
+    // through the call that exit is two `write_slot`s; stored by the block it
+    // is none, and the array holds the same two values.
+    let mut b = BlockBuilder::new(BASE, 0);
+    b.insn_start(InsnStart {
+        pc: BASE,
+        next_pc: BASE + 4,
+        ticks: 0,
+        live: Vec::new(),
+    });
+    b.charge(1);
+    let first = b.get_slot(Type::I64, RegSlot(2));
+    let one = b.imm(Type::I64, Const::Int(1));
+    let bumped = b.binary(Opcode::ADD, Type::I64, first, one);
+    b.insn_start(InsnStart {
+        pc: BASE + 4,
+        next_pc: BASE + 8,
+        ticks: 1,
+        live: vec![(RegSlot(5), bumped)],
+    });
+    b.charge(1);
+    let twice = b.binary(Opcode::ADD, Type::I64, bumped, bumped);
+    b.insn_start(InsnStart {
+        pc: BASE + 8,
+        next_pc: BASE + 8,
+        ticks: 2,
+        live: vec![(RegSlot(5), bumped), (RegSlot(6), twice)],
+    });
+    b.exit_tb();
+    let block = b.finish();
+    verify(&block).expect("well formed");
+    assert!(agree(&block, true), "{block}");
+
+    let oracle = interpreted(&block);
+    assert_eq!(oracle.published().len(), 2, "the call publishes both");
+
+    let (host, stores) = run_storing(&block, u32::from(MIRROR));
+    assert_eq!(stores, 7, "slots 5 and 6, so seven from zero");
+    assert_eq!(host.published(), [], "nothing was left for the run-time");
+    assert_eq!(host.mirror, oracle.mirror);
+    let bumped = 2 * 0x1111 + 7 + 1;
+    assert_eq!(host.mirror[5], bumped);
+    assert_eq!(host.mirror[6], 2 * bumped);
+    // The boundaries and the ticks are the flush's, and that did not move.
+    assert_eq!(host.standing(), oracle.standing());
+}
+
+#[test]
+fn an_exit_naming_a_slot_the_host_did_not_cover_publishes_through_the_call() {
+    // The same shape with the host's promise stopping at slot 6: the exit
+    // names slot 6, so none of it is stored by the block — a boundary is
+    // published whole or not at all, because the run-time's publish is one
+    // flag and has no way to be told *which* of a mapping is still owed.
+    let mut b = BlockBuilder::new(BASE, 0);
+    b.insn_start(InsnStart {
+        pc: BASE,
+        next_pc: BASE + 4,
+        ticks: 0,
+        live: Vec::new(),
+    });
+    b.charge(1);
+    let five = b.imm(Type::I64, Const::Int(55));
+    let six = b.imm(Type::I64, Const::Int(66));
+    b.insn_start(InsnStart {
+        pc: BASE + 4,
+        next_pc: BASE + 4,
+        ticks: 1,
+        live: vec![(RegSlot(5), five), (RegSlot(6), six)],
+    });
+    b.exit_tb();
+    let block = b.finish();
+    verify(&block).expect("well formed");
+
+    let oracle = interpreted(&block);
+    let (short, stores) = run_storing(&block, 6);
+    assert_eq!(stores, 0, "slot 6 is past a promise of six slots");
+    assert_eq!(short.published(), oracle.published());
+    assert_eq!(short.mirror, oracle.mirror);
+
+    // One slot more and the whole boundary is the block's.
+    let (enough, stores) = run_storing(&block, 7);
+    assert_eq!(stores, 7);
+    assert_eq!(enough.published(), []);
+    assert_eq!(enough.mirror, oracle.mirror);
+}
+
+#[test]
+fn an_exit_a_branch_lands_on_publishes_through_the_call() {
+    // The condition that is not about the host. A `brcond` lands *after* the
+    // flush at its target, so a run that arrives at this terminator by the
+    // branch never replayed the boundary in the terminator's own range — its
+    // pending boundary is the first one, which binds slot 5 to `early`. An
+    // exit that stored the range's boundary regardless would write `late`
+    // there, a value the taken path never computed a meaning for.
+    for take in [false, true] {
+        let mut b = BlockBuilder::new(BASE, 0);
+        let early = b.imm(Type::I64, Const::Int(0x1111));
+        let late = b.imm(Type::I64, Const::Int(0x2222));
+        b.insn_start(InsnStart {
+            pc: BASE,
+            next_pc: BASE + 4,
+            ticks: 0,
+            live: vec![(RegSlot(5), early)],
+        });
+        b.charge(1);
+        // `x < x` never holds; `x == x` always does.
+        let cond = if take { Cond::Eq } else { Cond::LtU };
+        let sel = b.setcond(cond, Type::I64, early, early);
+        let over = b.emit_raw(Opcode::BRCOND, Type::I64, None, None, &[sel], None, None, 0);
+        b.insn_start(InsnStart {
+            pc: BASE + 4,
+            next_pc: BASE + 4,
+            ticks: 1,
+            live: vec![(RegSlot(5), late)],
+        });
+        // The branch lands on the terminator itself.
+        b.patch_aux(over, b.next_index() as u32);
+        b.exit_tb();
+        let block = b.finish();
+        verify(&block).expect("well formed");
+
+        // Non-vacuity: the branch really does target the terminator, and the
+        // terminator really does have a boundary in its own range.
+        let insts = block.insts();
+        let brcond = insts
+            .iter()
+            .position(|i| i.op == Opcode::BRCOND)
+            .expect("a branch");
+        assert_eq!(insts[insts[brcond].aux as usize].op, Opcode::EXIT_TB);
+
+        assert!(agree(&block, true), "{block}");
+        let oracle = interpreted(&block);
+        assert_eq!(
+            oracle.mirror[5],
+            if take { 0x1111 } else { 0x2222 },
+            "the two paths leave different values, or this shows nothing"
+        );
+        let (host, stores) = run_storing(&block, u32::from(MIRROR));
+        assert_eq!(stores, 0, "a terminator a branch lands on stores nothing");
+        assert_eq!(host.mirror, oracle.mirror, "take = {take}\n{block}");
+        assert_eq!(host.published(), oracle.published());
+    }
+}
+
+#[test]
+fn code_that_stores_a_slot_is_not_run_against_a_host_that_cannot_take_it() {
+    let mut b = BlockBuilder::new(BASE, 0);
+    b.insn_start(InsnStart {
+        pc: BASE,
+        next_pc: BASE + 4,
+        ticks: 0,
+        live: Vec::new(),
+    });
+    b.charge(1);
+    let value = b.imm(Type::I64, Const::Int(9));
+    b.insn_start(InsnStart {
+        pc: BASE + 4,
+        next_pc: BASE + 4,
+        ticks: 1,
+        live: vec![(RegSlot(7), value)],
+    });
+    b.exit_tb();
+    let block = b.finish();
+    verify(&block).expect("well formed");
+
+    let mut engine = Engine::with_capacity(1 << 18).expect("a code buffer");
+    engine.set_exits(Exits::Stored { slots: 8 });
+    let code = engine.compile(&block).expect("compiles");
+
+    // No promise at all, and a promise that stops short of slot 7: neither is
+    // a host this code may write into, and both are answered the way stale
+    // code is — the caller interprets the block.
+    assert!(
+        engine.run(&block, code, &mut Scratch::new(true)).is_none(),
+        "no store plan"
+    );
+    struct Short(Scratch);
+    impl IrHost for Short {
+        fn read_slot(&mut self, slot: RegSlot) -> u128 {
+            self.0.read_slot(slot)
+        }
+        fn write_slot(&mut self, slot: RegSlot, value: u128) {
+            self.0.write_slot(slot, value);
+        }
+        fn load(&mut self, mem: &MemOp, addr: u64) -> MemResult<u64> {
+            self.0.load(mem, addr)
+        }
+        fn store(&mut self, mem: &MemOp, addr: u64, value: u64) -> MemResult {
+            self.0.store(mem, addr, value)
+        }
+        fn charge(&mut self, ticks: u64) {
+            self.0.charge(ticks);
+        }
+        fn insn_start(&mut self, mark: &InsnStart) {
+            self.0.insn_start(mark);
+        }
+    }
+    impl FastMem for Short {
+        fn slot_store_plan(&mut self) -> Option<SlotStorePlan> {
+            Some(SlotStorePlan {
+                base: self.0.mirror.as_mut_ptr(),
+                len: 7,
+            })
+        }
+    }
+    let mut short = Short(Scratch::new(true));
+    assert!(engine.run(&block, code, &mut short).is_none(), "too short");
+    assert_eq!(short.0.mirror[7], 7 * 0x1111 + 7, "and nothing was written");
+
+    // A host that published its slots for reading out of one array and for
+    // writing into another is not one either: the block has one pointer.
+    struct Split(Scratch, Vec<u64>);
+    impl IrHost for Split {
+        fn read_slot(&mut self, slot: RegSlot) -> u128 {
+            self.0.read_slot(slot)
+        }
+        fn write_slot(&mut self, slot: RegSlot, value: u128) {
+            self.0.write_slot(slot, value);
+        }
+        fn load(&mut self, mem: &MemOp, addr: u64) -> MemResult<u64> {
+            self.0.load(mem, addr)
+        }
+        fn store(&mut self, mem: &MemOp, addr: u64, value: u64) -> MemResult {
+            self.0.store(mem, addr, value)
+        }
+        fn charge(&mut self, ticks: u64) {
+            self.0.charge(ticks);
+        }
+        fn insn_start(&mut self, mark: &InsnStart) {
+            self.0.insn_start(mark);
+        }
+    }
+    impl FastMem for Split {
+        fn slot_plan(&mut self) -> Option<SlotPlan> {
+            Some(SlotPlan {
+                base: self.0.mirror.as_ptr(),
+            })
+        }
+        fn slot_store_plan(&mut self) -> Option<SlotStorePlan> {
+            Some(SlotStorePlan {
+                base: self.1.as_mut_ptr(),
+                len: self.1.len(),
+            })
+        }
+    }
+    let mut split = Split(Scratch::new(true), vec![0; usize::from(MIRROR)]);
+    assert!(engine.run(&block, code, &mut split).is_none(), "two arrays");
+    assert_eq!(split.1[7], 0, "and nothing was written");
+
+    // And one that covers it is.
+    let mut host = Scratch {
+        stored: true,
+        ..Scratch::new(true)
+    };
+    assert_eq!(
+        engine
+            .run(&block, code, &mut host)
+            .expect("entered")
+            .expect("runs"),
+        Outcome::Exit
+    );
+    assert_eq!(host.mirror[7], 9);
+    assert_eq!(host.published(), []);
+}
+
 #[test]
 fn a_charge_of_zero_is_never_fused_because_the_call_still_happens() {
     use super::rt::Event;
@@ -2485,6 +2900,7 @@ fn a_barrier_is_ordered_against_the_bookkeeping_it_follows() {
 fn a_thousand_random_blocks_agree_with_the_interpreter() {
     let mut compiled = 0;
     let mut fenced = 0;
+    let mut storing = 0;
     for seed in 0..1000u64 {
         let block = random_block(seed, 6 + (seed % 11) as usize);
         if block.insts().iter().any(|i| i.op == Opcode::FENCE) {
@@ -2493,10 +2909,29 @@ fn a_thousand_random_blocks_agree_with_the_interpreter() {
         if agree(&block, true) {
             compiled += 1;
         }
+        let stores = super::compile::compile_under(
+            &block,
+            Regs::Scan,
+            Slots::InPlace,
+            Exits::Stored {
+                slots: u32::from(MIRROR),
+            },
+        )
+        .is_ok_and(|c| c.stores_slots() != 0);
+        if stores {
+            storing += 1;
+        }
     }
     assert_eq!(
         compiled, 1000,
         "every generated block is within the backend"
+    );
+    // `agree_under` compares a run whose exits store their own slots against
+    // one whose exits publish through the call, and that says nothing about
+    // a corpus in which no exit qualifies.
+    assert!(
+        storing > 500,
+        "only {storing} of 1000 blocks had an exit that stores its own slots"
     );
     // The generator's coverage of the ops it is *supposed* to reach, asserted
     // for the one whose whole contribution is a shape rather than a value: a

@@ -94,6 +94,14 @@
 //! `fast_hits` and `fast_writes`. That is the whole of a guest instruction's
 //! per-instruction cost now: nothing.
 //!
+//! A fourth is per *exit* rather than per instruction, and only against a
+//! host that asked for it: under [`Exits::Stored`] a terminator stores its
+//! boundary's live mapping into the host's own slot array and sets
+//! `published`, which is `rt`'s `publish` emitted where it would have been
+//! called. `Compiler::publish_exit` has the three conditions under which the
+//! boundary is known well enough to do that, and what happens otherwise —
+//! the call, exactly as before.
+//!
 //! ### The flush answers, and generated code has to listen
 //!
 //! One thing has been added back, and it is per *region* rather than per guest
@@ -411,9 +419,22 @@ pub struct Compiled {
     chain: u64,
     /// Whether any slot read in this code is made in place.
     in_place: bool,
+    /// One more than the highest slot any exit of this code stores for
+    /// itself, or zero when none does. See [`Exits::Stored`].
+    stored: u32,
 }
 
 impl Compiled {
+    /// How many of the host's slots, from zero, this code may write in place
+    /// at an exit — so it may only be run against a host whose
+    /// [`FastMem::slot_store_plan`](crate::jit::FastMem::slot_store_plan)
+    /// covers that many. Zero for code that publishes through the call.
+    #[inline]
+    #[must_use]
+    pub fn stores_slots(&self) -> u32 {
+        self.stored
+    }
+
     /// Whether this code reads a guest state slot out of the host's own
     /// array, and so may only be run against a host that published one.
     #[inline]
@@ -542,6 +563,45 @@ pub enum Slots {
     InPlace,
 }
 
+/// How a compiled block materializes guest state when it is left through a
+/// terminator.
+///
+/// A property of the **host**, like [`Slots`], and decided before the block
+/// is compiled for the same reason: it changes what the block's exits *are*.
+///
+/// Leaving a block publishes the exit boundary's live mapping — every guest
+/// register the block wrote is still in a temporary, and has to reach the
+/// host before anything can look. `rt`'s `publish` does that in Rust, one
+/// [`IrHost::write_slot`](crate::ir::IrHost::write_slot) per register, from a
+/// loop over the boundary's record. Under [`Exits::Stored`] the block does it
+/// itself, in the same order, with a load from the temporary frame and a
+/// store into the host's array per register, and marks the boundary published
+/// so the run-time's own publish finds nothing left to do.
+///
+/// Only an exit whose boundary is known where the code is emitted, and only
+/// where every slot it names is one the host covered — see
+/// `Compiler::publish_exit`. Every other way out of a block, and every other
+/// exit, publishes through the call exactly as before: a fault, a spent
+/// allowance, a terminator a branch lands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Exits {
+    /// The run-time publishes, through the call. Always correct, and the only
+    /// choice for a host with no
+    /// [`FastMem::slot_store_plan`](crate::jit::FastMem::slot_store_plan).
+    #[default]
+    Published,
+    /// An exit stores its boundary's live mapping into the array the host
+    /// published. Code compiled this way **must not be run against a host
+    /// whose array is shorter than the slots it stores**;
+    /// [`Engine`](super::rt::Engine) refuses to.
+    Stored {
+        /// How many slots, from zero, the host's promise covers —
+        /// [`SlotStorePlan::len`](crate::jit::SlotStorePlan::len). An exit
+        /// naming a slot at or past this publishes through the call.
+        slots: u32,
+    },
+}
+
 /// Compile `block`, or say why not.
 ///
 /// # Errors
@@ -566,7 +626,24 @@ pub fn compile_with(block: &Block, regs: Regs) -> Result<Compiled, Refusal> {
 ///
 /// [`Refusal`], naming the op, type or shape that stopped it.
 pub fn compile_for(block: &Block, regs: Regs, slots: Slots) -> Result<Compiled, Refusal> {
-    Compiler::new(block, regs, slots)?.run()
+    compile_under(block, regs, slots, Exits::Published)
+}
+
+/// The same, for a host whose slots are read as `slots` says and written at
+/// an exit as `exits` says.
+///
+/// # Errors
+///
+/// [`Refusal`], naming the op, type or shape that stopped it.
+pub fn compile_under(
+    block: &Block,
+    regs: Regs,
+    slots: Slots,
+    exits: Exits,
+) -> Result<Compiled, Refusal> {
+    let mut compiler = Compiler::new(block, regs, slots)?;
+    compiler.exit_policy = exits;
+    compiler.run()
 }
 
 /// The host registers a temporary may live in, by [`Reg`] number.
@@ -907,9 +984,11 @@ fn summary(range: &[Event]) -> Option<Event> {
 /// the host cannot observe it, and the value it produces is the one the call
 /// would have returned at the same point — the array is written only by
 /// [`IrHost::write_slot`](crate::ir::IrHost::write_slot), which runs inside a
-/// thunk, and by the host inside an access, and both are where they were. So
-/// `plan` does not end a region at one, and the allocator is not told it is a
-/// call.
+/// thunk, by the host inside an access, and by an exit that stores its own
+/// boundary ([`Exits::Stored`]), after which no instruction of the block
+/// runs; the first two are where they were and the third is past every read.
+/// So `plan` does not end a region at one, and the allocator is not told it
+/// is a call.
 fn reads_in_place(block: &Block, slots: Slots) -> Vec<bool> {
     let insts = block.insts();
     let mut out = vec![false; insts.len()];
@@ -1054,6 +1133,10 @@ struct Compiler<'a> {
     spent: Vec<Fixup>,
     /// Where the chain entry ended up — set once, by [`Compiler::run`].
     chain: u64,
+    /// How this block's exits materialize guest state.
+    exit_policy: Exits,
+    /// One more than the highest slot an exit emitted so far stores in place.
+    stored: u32,
 }
 
 /// The stack this backend reserves below its saved registers.
@@ -1168,6 +1251,8 @@ impl<'a> Compiler<'a> {
             exits: Vec::new(),
             spent: Vec::new(),
             chain: 0,
+            exit_policy: Exits::Published,
+            stored: 0,
         })
     }
 
@@ -1204,6 +1289,7 @@ impl<'a> Compiler<'a> {
             offset: 0,
             chain: self.chain,
             in_place: self.in_place.contains(&true),
+            stored: self.stored,
         })
     }
 
@@ -1280,6 +1366,80 @@ impl<'a> Compiler<'a> {
         self.asm.bind(off_);
         self.asm.bind(end);
         self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::OUT_STATUS);
+    }
+
+    /// Materialize the exit boundary's live mapping from the block's own
+    /// code, where that boundary is known here — [`Exits::Stored`].
+    ///
+    /// Called at the top of a terminator's lowering, which is *after* the
+    /// flush `run` emitted in the gap ahead of it. That flush replayed events
+    /// `lo .. hi`, and the last boundary among them is the one the context
+    /// now names as pending and unpublished — the one `rt`'s `publish` would
+    /// materialize the moment this block is left. So this emits that publish:
+    /// the same slots, from the same frame cells, in the same order, and then
+    /// the same `published = 1`, after which the run-time's own publish is a
+    /// test and a return.
+    ///
+    /// **Three conditions, and each is a case that publishes through the call
+    /// instead.** None is an optimisation waived; each is a place the
+    /// argument above does not hold.
+    ///
+    /// * *The terminator has a flush of its own with a boundary in it.* With
+    ///   no flush here, or one of nothing but charges, the pending boundary
+    ///   was announced by an earlier flush, and which one depends on the path
+    ///   taken to get here.
+    /// * *No branch lands on the terminator.* A `brcond` lands **after** the
+    ///   flush at its target (the module docs), so a run arriving that way
+    ///   never replayed `lo .. hi` and its pending boundary is not the one in
+    ///   that range. Branches are forward only, so every one that could land
+    ///   here has been emitted by now and is in [`Compiler::branches`].
+    /// * *Every slot the boundary names is below the host's limit, and every
+    ///   temporary it names is frame-backed.* The first is the host's promise
+    ///   and nothing here may write past it; the second is what
+    ///   [`Allocation::frame_backed`] guarantees for a boundary's temporaries,
+    ///   asked rather than assumed because a register home may have been
+    ///   handed to another value since the temporary's last reader ran, and
+    ///   the frame cell is the one copy that is still right.
+    ///
+    /// A flush that answers *spent* never gets here: its `jcc` leaves for the
+    /// pad first, with the boundary it stopped at unpublished, and the
+    /// run-time publishes that one.
+    fn publish_exit(&mut self, at: usize) {
+        let Exits::Stored { slots: limit } = self.exit_policy else {
+            return;
+        };
+        let Some((lo, hi)) = self.plan.at[at] else {
+            return;
+        };
+        if self.branches.iter().any(|&(_, target)| target == at) {
+            return;
+        }
+        let pending = self.plan.events[lo as usize..hi as usize]
+            .iter()
+            .rev()
+            .find_map(|event| match *event {
+                Event::Boundary { mark, .. } => Some(mark),
+                _ => None,
+            });
+        let Some(record) = pending.and_then(|mark| self.block.marks().get(mark as usize)) else {
+            return;
+        };
+        let temps = self.block.temp_count();
+        if record.live.iter().any(|&(slot, temp)| {
+            u32::from(slot.0) >= limit || temp.index() >= temps || !self.alloc.frame_backed(temp)
+        }) {
+            return;
+        }
+        if !record.live.is_empty() {
+            self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::SLOTS);
+        }
+        for &(slot, temp) in &record.live {
+            // The frame cell rather than `load_temp`: see the third condition.
+            self.asm.mov_rm(Reg::Rax, Reg::R12, Self::frame(temp));
+            self.asm.mov_mr(Reg::Rsi, i32::from(slot.0) * 8, Reg::Rax);
+            self.stored = self.stored.max(u32::from(slot.0) + 1);
+        }
+        self.asm.mov_mi(Reg::Rbx, off::PUBLISHED, 1);
     }
 
     /// Leave the block with `code` in `rax`.
@@ -1956,13 +2116,18 @@ impl<'a> Compiler<'a> {
                     .imm
                     .ok_or(Refusal::Shape("a goto_tb needs its successor's PC"))?
                     .bits() as u64;
+                self.publish_exit(at);
                 self.asm.mov_ri(Reg::Rax, pc);
                 self.asm.mov_mr(Reg::Rbx, off::OUT_PC, Reg::Rax);
                 self.leave(status::GOTO);
             }
-            Opcode::EXIT_TB => self.leave(status::EXIT),
+            Opcode::EXIT_TB => {
+                self.publish_exit(at);
+                self.leave(status::EXIT);
+            }
             Opcode::LOOKUP_AND_GOTO => {
                 let s = self.src(at, 0)?;
+                self.publish_exit(at);
                 self.load_temp(Reg::Rax, s);
                 self.asm.mov_mr(Reg::Rbx, off::OUT_PC, Reg::Rax);
                 self.leave(status::LOOKUP);

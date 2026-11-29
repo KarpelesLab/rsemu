@@ -39,7 +39,9 @@
 //! * Guest state is materialized **lazily**, at exactly the three points the
 //!   interpreter lists: on the way out of a run, before a helper (which this
 //!   backend refuses to compile), and before a [`Opcode::GET_SLOT`] that reads
-//!   a slot the pending boundary shadows.
+//!   a slot the pending boundary shadows. The first of those is made by the
+//!   block itself where the host lets it ([`Exits::Stored`]) — the same
+//!   slots, the same values, the same moment, without the calls.
 //! * A [`BusError::Retry`] after a commit is rejected rather than delivered.
 //!
 //! The first two are **deferred, not batched**, and the distinction is the
@@ -69,7 +71,7 @@ use crate::jit::dispatch::{Chain, Frontend, Step, StoreLog};
 use crate::jit::{BlockId, CodeRef, FastMem};
 
 use super::buf::{CodeBuf, DEFAULT_CAPACITY};
-use super::compile::{Compiled, Refusal, Regs, Slots, compile_for};
+use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_under};
 
 /// Why a compiled block stopped, as generated code reports it in `rax`.
 ///
@@ -311,17 +313,28 @@ pub struct Ctx {
     /// reads slot `n` at `slots + 8 × n` and never writes through it, and
     /// only code compiled under [`Slots::InPlace`] names it at all — which
     /// [`Engine::run`] does not enter while this is null.
+    ///
+    /// **Written through as well**, by code compiled under
+    /// [`Exits::Stored`], and then it is not `slot_plan`'s pointer that is
+    /// here but [`FastMem::slot_store_plan`]'s: the same array — a host that
+    /// publishes both publishes one, and [`Engine::run`] enters nothing that
+    /// stores against a host where they differ — reached through the pointer
+    /// that was handed over for writing. `*const` is the field's type and not
+    /// a claim about that pointer. One field for the two rather than one
+    /// each, so the layout a second backend mirrors does not move.
     pub slots: *const u64,
 }
 
 /// Byte offsets into [`Ctx`], as generated code bakes them in.
 ///
-/// Six fields have no entry, and their absence is the shape of this backend
+/// Five fields have no entry, and their absence is the shape of this backend
 /// rather than an oversight: [`Ctx::ticks`], [`Ctx::retired`],
-/// [`Ctx::boundaries`], [`Ctx::boundary_pc`], [`Ctx::mark`] and
-/// [`Ctx::published`] are written only by `flush_thunk`, in Rust, through
-/// the struct. Generated code stopped naming them when the bookkeeping moved
-/// there.
+/// [`Ctx::boundaries`], [`Ctx::boundary_pc`] and [`Ctx::mark`] are written
+/// only by `flush_thunk`, in Rust, through the struct. Generated code stopped
+/// naming them when the bookkeeping moved there. [`Ctx::published`] was a
+/// sixth until an exit could store its own boundary ([`Exits::Stored`]): it
+/// is still cleared only by a flush, and set by the run-time's publish or by
+/// the exit that did the publishing itself.
 pub mod off {
     /// [`Ctx::temps`](super::Ctx::temps).
     pub const TEMPS: i32 = 0;
@@ -341,6 +354,8 @@ pub mod off {
     pub const FAULT_ERROR: i32 = 112;
     /// [`Ctx::committed`](super::Ctx::committed).
     pub const COMMITTED: i32 = 120;
+    /// [`Ctx::published`](super::Ctx::published).
+    pub const PUBLISHED: i32 = 128;
     /// [`Ctx::fast_hits`](super::Ctx::fast_hits).
     pub const FAST_HITS: i32 = 136;
     /// [`Ctx::st_base`](super::Ctx::st_base).
@@ -494,6 +509,11 @@ unsafe fn temps_of<'a>(c: &Ctx, len: usize) -> &'a [u64] {
 /// `ir::interp`'s `publish`, in the shape a thunk can call: idempotent, a no-op
 /// when nothing is pending, and reading the temporaries out of the frame rather
 /// than out of an interpreter.
+///
+/// *Nothing pending* includes a boundary the block published for itself: an
+/// exit compiled under [`Exits::Stored`] stores this same mapping from these
+/// same frame cells and sets [`Ctx::published`], so by the time this is
+/// reached there is nothing left to write and the first test says so.
 fn publish<H: IrHost + ?Sized>(c: &mut Ctx, block: &Block, temps: &[u64], host: &mut H) {
     if c.published != 0 {
         return;
@@ -920,11 +940,12 @@ where
         c.mark = -1;
         c.committed = 0;
         c.blocks_run = c.blocks_run.wrapping_add(1);
-        // Four of `Engine::run`'s twenty-eight fields are deliberately not
-        // reset. `out_pc`, `fault_at` and `fault_error` are written by the
-        // path that reads them and by no other — a terminator and the fault
-        // sequence — so a leftover is never read; and `published` is already
-        // one, because the publish above set it.
+        // Four of `Engine::run`'s fields are deliberately not reset.
+        // `out_pc`, `fault_at` and `fault_error` are written by the path that
+        // reads them and by no other — a terminator and the fault sequence —
+        // so a leftover is never read; and `published` is already one,
+        // because the publish above set it or the exit that got here had
+        // stored its own boundary and said so.
         entry
     }
 }
@@ -989,6 +1010,12 @@ pub struct Engine {
     /// Whether any block in the buffer was compiled under
     /// [`Slots::InPlace`]. Cleared with the buffer.
     in_place: bool,
+    /// How blocks compiled from now on materialize guest state at an exit.
+    exits: Exits,
+    /// How many of a host's slots, from zero, some block in the buffer
+    /// stores in place at an exit — the largest
+    /// [`Compiled::stores_slots`] among them. Cleared with the buffer.
+    stored: u32,
     ticks: u64,
     boundaries: u64,
     mark: Option<u32>,
@@ -1014,6 +1041,8 @@ impl Engine {
             regs: Regs::default(),
             slots: Slots::default(),
             in_place: false,
+            exits: Exits::default(),
+            stored: 0,
             ticks: 0,
             boundaries: 0,
             mark: None,
@@ -1050,6 +1079,20 @@ impl Engine {
     /// the caller interprets the block.
     pub fn set_slots(&mut self, slots: Slots) {
         self.slots = slots;
+    }
+
+    /// How blocks compiled from now on materialize guest state at an exit.
+    ///
+    /// [`Exits::Stored`] is for a host that publishes a
+    /// [`FastMem::slot_store_plan`], and
+    /// [`Dispatcher`](crate::jit::Dispatcher) sets it from the host it is
+    /// about to compile for, exactly as it sets [`Engine::set_slots`]. Blocks
+    /// already compiled keep what they were compiled under, and this engine
+    /// will not enter one that stores a slot in place against a host whose
+    /// array does not reach it: [`Engine::run`] answers `None`, as for stale
+    /// code, and the caller interprets the block.
+    pub fn set_exits(&mut self, exits: Exits) {
+        self.exits = exits;
     }
 
     /// Fill the temporary frame with `value`, for a differential that needs to
@@ -1153,7 +1196,7 @@ impl Engine {
     ///
     /// [`Refusal`], naming the op or the shape that stopped it.
     pub fn compile(&mut self, block: &Block) -> core::result::Result<CodeRef, Refusal> {
-        let compiled = match compile_for(block, self.regs, self.slots) {
+        let compiled = match compile_under(block, self.regs, self.slots, self.exits) {
             Ok(c) => c,
             Err(e) => {
                 self.stats.refused += 1;
@@ -1166,6 +1209,7 @@ impl Engine {
                 self.buf.reset();
                 self.arena.clear();
                 self.in_place = false;
+                self.stored = 0;
                 self.stats.resets += 1;
                 self.buf
                     .push(compiled.code())
@@ -1174,6 +1218,7 @@ impl Engine {
         };
         let index = u32::try_from(self.arena.len()).map_err(|_| Refusal::CodeBufferFull)?;
         self.in_place |= compiled.reads_slots_in_place();
+        self.stored = self.stored.max(compiled.stores_slots());
         let placed = compiled.at(offset);
         let chain = placed.chain_entry();
         self.arena.push(placed);
@@ -1325,9 +1370,34 @@ impl Engine {
         // this is a mismatch only a caller mixing hosts on one engine can
         // produce, and the answer to it is the interpreter rather than a
         // wild read.
-        let slots = host.slot_plan().map_or(core::ptr::null(), |p| p.base);
+        let mut slots = host.slot_plan().map_or(core::ptr::null(), |p| p.base);
         if self.in_place && slots.is_null() {
             return None;
+        }
+        // And the array an exit stores into, on the same argument one level
+        // stronger: a store past the end of somebody's array is not a wrong
+        // read. Any block in the buffer may be reached by a chain, so if one
+        // of them stores slot `n` at an exit, this host's promise has to
+        // cover `n` or none of them is run. It also has to be the array the
+        // reads come out of, where the host published one for reading: the
+        // context carries one pointer for both, and a host with two arrays is
+        // not one this code was compiled for. Not asked at all while no block
+        // stores anything, so a host that makes no such promise is not asked
+        // a question on its way into every run.
+        if self.stored != 0 {
+            match host.slot_store_plan() {
+                Some(plan)
+                    if plan.len >= self.stored as usize
+                        && (slots.is_null() || core::ptr::eq(slots, plan.base)) =>
+                {
+                    // The pointer handed over for writing, in place of the
+                    // one handed over for reading: generated code stores
+                    // through this field, and it is this one that may be
+                    // stored through.
+                    slots = plan.base.cast_const();
+                }
+                _ => return None,
+            }
         }
         // SAFETY: the caller's obligation, stated above. Nothing has run yet,
         // so this is the reference the caller handed over. It is read out
@@ -1428,6 +1498,17 @@ impl Engine {
         // does not move; generated code only reads it, and never while a
         // thunk holds the `&mut H` it reconstitutes — one thread, and the
         // block is not running while a thunk is.
+        //
+        // And where a block stores a slot at an exit, it *writes* that array
+        // through the same field: whole `u64` cells, at indices below the
+        // `len` of the host's `slot_store_plan` — the guard above refused to
+        // get here otherwise, since `self.stored` bounds every index any
+        // block in the buffer stores at — through the pointer that plan
+        // carried, which the host derived for writing.
+        // The cells are in `*host`, borrowed mutably by this function for the
+        // whole call, so nothing else reads or writes them meanwhile, and
+        // the host's promise is that such a store is all its own
+        // `write_slot` would have done.
         let entry = unsafe { self.buf.entry(offset) }?;
         // SAFETY: as above. `ctx` is a live, initialized `Ctx` and the pointer
         // does not escape the call.
@@ -1554,9 +1635,9 @@ mod tests {
         );
         assert_eq!(core::mem::offset_of!(Ctx, slots) as i32, off::SLOTS);
 
-        // The six the bookkeeping took back are still where a displacement
+        // The five the bookkeeping took back are still where a displacement
         // *would* have reached them. They are asserted anyway, and not out of
-        // symmetry: `committed` and `fast_hits` sit past all six, so a field
+        // symmetry: `committed` and `fast_hits` sit past all five, so a field
         // that moved would move those two with it, and the arithmetic that
         // says it does not belongs somewhere a reader can check it.
         assert_eq!(core::mem::offset_of!(Ctx, ticks), 64);
@@ -1564,7 +1645,8 @@ mod tests {
         assert_eq!(core::mem::offset_of!(Ctx, boundaries), 80);
         assert_eq!(core::mem::offset_of!(Ctx, boundary_pc), 88);
         assert_eq!(core::mem::offset_of!(Ctx, mark), 96);
-        assert_eq!(core::mem::offset_of!(Ctx, published), 128);
+        // And the one an exit that stores its own boundary writes.
+        assert_eq!(core::mem::offset_of!(Ctx, published) as i32, off::PUBLISHED);
     }
 
     #[test]

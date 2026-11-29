@@ -5,7 +5,7 @@
 //! attaches to a mechanism rather than to a release — and, in the last column,
 //! the one they were all waiting for: the **x86-64 host code generator**.
 //!
-//! # The seven configurations
+//! # The nine configurations
 //!
 //! | | translation | block shape | memory | engine |
 //! | --- | --- | --- | --- | --- |
@@ -17,6 +17,8 @@
 //! | `+superblock` | block cache, exits chained | direct branches merged, with side exits | `jit::Tlb` | `ir::Interp` |
 //! | `+compiled` | " | " | `jit::Tlb`, **inlined** | `jit::x86`, temporaries in a frame |
 //! | `+allocated` | " | " | " | `jit::x86`, **linear scan** |
+//! | `+slots` | " | " | " | " — and guest registers **read in place** |
+//! | `+exits` | " | " | " | " — and **stored in place** at a block's exit |
 //!
 //! The last two columns are `ROADMAP.md` §9's first backend, and `+compiled`
 //! is also where the TLB finally does what §9.1 asks of it — *"the fast path
@@ -28,6 +30,20 @@
 //! because `jit::x86::Regs::Frame` is still a supported policy and is what the
 //! backend's differential runs as its control, so the two are measurable
 //! against each other rather than against a number in a commit message.
+//!
+//! **`+slots` and `+exits` are the host's two promises about its register
+//! file**, each switched on alone. Every earlier compiled column reaches a
+//! guest register through a call — [`IrHost::read_slot`] to read one,
+//! [`IrHost::write_slot`] to materialize one when a block is left. A host
+//! that keeps its registers in an array may say so:
+//! [`FastMem::slot_plan`] makes a read two `mov`s, and
+//! [`FastMem::slot_store_plan`] makes a block's exit store what it wrote
+//! itself rather than hand each register to the run-time. The second is the
+//! one a block-to-block transition pays for — on an AArch64 Linux boot the
+//! loop that publishes an exit was 107 of the 423 host instructions a chained
+//! transition cost — so `chain`, which is all transitions, is the row to read
+//! it on. Where the backend is not the x86-64 one the last column repeats the
+//! one before it.
 //!
 //! It is only a column where there is a backend to run it: `jit-x86` is
 //! `cfg`-gated to an x86-64 Linux host, and elsewhere it repeats
@@ -113,8 +129,8 @@ use rsemu::cpu::riscv::lift::{self, Origin, PC, SLOT_COUNT, Shape, Smc, x_slot};
 use rsemu::cpu::riscv::{Config, Hart};
 use rsemu::ir::{AccessKind, Align, InsnStart, IrHost, MemOp, RegSlot};
 use rsemu::jit::{
-    BlockCache, Context, DirtyPages, Dispatcher, Epoch, FastMem, Frontend, MemPlan, StoreLog, Tlb,
-    Translation,
+    BlockCache, Context, DirtyPages, Dispatcher, Epoch, FastMem, Frontend, MemPlan, SlotPlan,
+    SlotStorePlan, StoreLog, Tlb, Translation,
 };
 
 /// Where the program is loaded and RAM is mapped.
@@ -131,7 +147,7 @@ fn main() {
         args.insns, args.reps
     );
     println!(
-        "{:<12} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}",
+        "{:<12} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}",
         "workload",
         "interpreter",
         "lift-each",
@@ -141,6 +157,8 @@ fn main() {
         "+superblock",
         "+compiled",
         "+allocated",
+        "+slots",
+        "+exits",
     );
     for w in workloads() {
         let basic = Shape::BasicBlock;
@@ -166,8 +184,14 @@ fn main() {
         let scan = best(args.reps, || {
             run_translated(&w, args.insns, true, true, Shape::Trace, Engine::Scan)
         });
+        let slots = best(args.reps, || {
+            run_translated(&w, args.insns, true, true, Shape::Trace, Engine::Slots)
+        });
+        let exits = best(args.reps, || {
+            run_translated(&w, args.insns, true, true, Shape::Trace, Engine::Exits)
+        });
         println!(
-            "{:<12} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}",
+            "{:<12} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}",
             w.name,
             mips(args.insns, interp),
             mips(args.insns, cold),
@@ -177,9 +201,11 @@ fn main() {
             mips(args.insns, trace),
             mips(args.insns, jit),
             mips(args.insns, scan),
+            mips(args.insns, slots),
+            mips(args.insns, exits),
         );
         println!(
-            "{:<12} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}",
+            "{:<12} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}",
             "",
             "1.00x",
             ratio(interp, cold),
@@ -189,12 +215,21 @@ fn main() {
             ratio(interp, trace),
             ratio(interp, jit),
             ratio(interp, scan),
+            ratio(interp, slots),
+            ratio(interp, exits),
         );
         println!(
             "{:<12} {:>83} {:>11}",
             "",
             "the allocator against the frame:",
             ratio(jit, scan),
+        );
+        println!(
+            "{:<12} {:>83} {:>11} {:>11}",
+            "",
+            "the register file in place, against the calls:",
+            ratio(scan, slots),
+            ratio(scan, exits),
         );
     }
     println!(
@@ -488,6 +523,24 @@ enum Engine {
     Frame,
     /// The host code generator with linear-scan register allocation.
     Scan,
+    /// [`Engine::Scan`], against a host that publishes its register file for
+    /// reading ([`FastMem::slot_plan`]).
+    Slots,
+    /// [`Engine::Slots`], against a host that publishes it for writing too
+    /// ([`FastMem::slot_store_plan`]).
+    Exits,
+}
+
+/// How much of its register file a [`BenchHost`] lets a backend reach
+/// without a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Direct {
+    /// None of it: every read and every write is a call.
+    Called,
+    /// A read is a load out of the array.
+    Read,
+    /// And a block's exit stores into it.
+    ReadWrite,
 }
 
 /// The translated path, with the cache and the TLB switched independently.
@@ -506,6 +559,11 @@ fn run_translated(
     let (space, _ram) = machine(w);
     let mut front = Lifter::new(Arc::clone(&space), shape);
     let mut host = BenchHost::new(w, space, tlb);
+    host.direct = match engine {
+        Engine::Slots => Direct::Read,
+        Engine::Exits => Direct::ReadWrite,
+        _ => Direct::Called,
+    };
     // "No cache" is one block per call plus a flush between, which also
     // removes chaining — a translator that re-lifts has no predecessor to
     // patch. Running many blocks per call and flushing afterwards would leave
@@ -513,7 +571,7 @@ fn run_translated(
     // sized to one block so that the flush itself is not what is being timed.
     let mut disp = Dispatcher::with_cache(BlockCache::with_capacity(if cache { 1024 } else { 1 }));
     if engine != Engine::Interp {
-        disp = with_backend(disp, engine == Engine::Scan);
+        disp = with_backend(disp, engine != Engine::Frame);
     }
     let mut budget = if cache { BLOCK_BUDGET } else { 1 };
 
@@ -694,6 +752,8 @@ struct BenchHost {
     /// [`SMC`]'s obligation. Monotone, which is what [`IrHost::spent`]
     /// requires, and never set by any workload in this file.
     smc: bool,
+    /// How much of [`BenchHost::slots`] is published to the backend.
+    direct: Direct,
 }
 
 impl BenchHost {
@@ -710,6 +770,7 @@ impl BenchHost {
             space,
             dirty: DirtyPages::new(),
             smc: false,
+            direct: Direct::Called,
         }
     }
 
@@ -835,6 +896,23 @@ impl FastMem for BenchHost {
             tlb.note_fast_store(addr, bytes);
         }
         self.note_store(addr, bytes);
+    }
+
+    /// `read_slot` above is an index into this array and nothing else, which
+    /// is the promise.
+    fn slot_plan(&mut self) -> Option<SlotPlan> {
+        (self.direct >= Direct::Read).then_some(SlotPlan {
+            base: self.slots.as_ptr(),
+        })
+    }
+
+    /// And `write_slot` is a store into it and nothing else, for every slot
+    /// it has.
+    fn slot_store_plan(&mut self) -> Option<SlotStorePlan> {
+        (self.direct >= Direct::ReadWrite).then_some(SlotStorePlan {
+            base: self.slots.as_mut_ptr(),
+            len: self.slots.len(),
+        })
     }
 }
 

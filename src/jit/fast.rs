@@ -100,6 +100,28 @@ pub struct SlotPlan {
     pub base: *const u64,
 }
 
+/// A host's guest state slots, as a backend may **write** them in place.
+///
+/// What [`FastMem::slot_store_plan`] answers. The counterpart of
+/// [`SlotPlan`], and a separate type rather than a flag on that one because
+/// it is a separate promise — about [`IrHost::write_slot`] rather than
+/// `read_slot` — which a host may be able to make for fewer slots than it can
+/// read in place, or for none.
+///
+/// [`IrHost::write_slot`]: crate::ir::IrHost::write_slot
+#[derive(Debug, Clone, Copy)]
+pub struct SlotStorePlan {
+    /// The address of slot zero, **with write provenance** — taken with
+    /// `as_mut_ptr`, not `as_ptr`. Slot `n` is the `u64` at `base + 8 × n`.
+    pub base: *mut u64,
+    /// How many slots, from zero, the promise covers.
+    ///
+    /// A backend writes no slot at or past this — a boundary naming one is
+    /// published by the call, whole — so a host with one slot that is not a
+    /// plain cell puts it last and stops short of it.
+    pub len: usize,
+}
+
 /// A host whose accesses a backend may serve without calling it.
 ///
 /// Every method is defaulted to *no*, which is always correct — and the
@@ -169,6 +191,40 @@ pub trait FastMem {
     /// The array must stay where it is for as long as the host is borrowed by
     /// the run that asked — which a field of the host does.
     fn slot_plan(&mut self) -> Option<SlotPlan> {
+        None
+    }
+
+    /// Where a backend may **write** a guest state slot without calling
+    /// [`IrHost::write_slot`](crate::ir::IrHost::write_slot).
+    ///
+    /// What it is for is a block's exit. Leaving a block materializes the
+    /// exit boundary's live mapping — every guest register the block wrote —
+    /// and through the call that is one `write_slot` per register, made from
+    /// a loop over the boundary's record that costs eleven host instructions
+    /// a register: on an AArch64 Linux boot, 107 of the 423 a block-to-block
+    /// transition spent. A backend handed this array stores each value where
+    /// it belongs from the block's own code, which is two.
+    ///
+    /// Returning `Some` is a promise about that method: for every slot below
+    /// [`SlotStorePlan::len`], `write_slot(slot, value)` stores `value`,
+    /// truncated to sixty-four bits, in the `u64` at
+    /// [`SlotStorePlan::base`]` + 8 × slot` — and does **nothing else**. No
+    /// flag raised, no second copy kept, no slot refused, no count taken: a
+    /// host for which a write is anything more than the cell changing cannot
+    /// tell a backend that skipped the call from one that made it, and that
+    /// indistinguishability is the whole of what is being promised. A host
+    /// that keeps a slot anywhere else, narrows one, or guards one answers
+    /// `None` — the default — or stops [`SlotStorePlan::len`] short of it.
+    ///
+    /// It is the same array [`FastMem::slot_plan`] names, where the host
+    /// publishes both — the same base address — because a value stored here
+    /// is what an in-place read of that slot then loads. A backend declines
+    /// to run code that stores against a host whose two plans name two
+    /// arrays, rather than guess which one is the truth.
+    ///
+    /// The array must stay where it is for as long as the host is borrowed by
+    /// the run that asked — which a field of the host does.
+    fn slot_store_plan(&mut self) -> Option<SlotStorePlan> {
         None
     }
 
