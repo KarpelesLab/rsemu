@@ -25,10 +25,11 @@ something a person can actually run (§2).
 > a host JIT backend, phase 5b has its gate, phase 6a is met and 6b is close,
 > and phase 7 has a working KVM backend. ~444k lines of Rust across 418 files,
 > **5,335 tests** green under `--all-features`, one crate in `cargo tree`, and
-> `unsafe` in **five of the seven** sanctioned sites: `core::sync`'s `single`
+> `unsafe` in **six of the seven** sanctioned sites: `core::sync`'s `single`
 > backend, the C and wasm ABIs, the raw-syscall KVM backend, the JIT's code
-> buffer, and the host signal disposition. The RAM host-pointer fast path and
-> per-CPU execution state have still not needed theirs.
+> buffer, the host signal disposition, and the RAM host-pointer fast path
+> (`core::space::store`'s `wide`: an aligned group of byte cells seen as one
+> wider atomic). Per-CPU execution state has still not needed its own.
 >
 > **Ten CPU cores.** Where a public corpus exists the number is measured, not
 > asserted: MOS 6502 **2,560,000/2,560,000** with full bus traces, W65C02S

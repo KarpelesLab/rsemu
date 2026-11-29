@@ -66,7 +66,7 @@ leg is for.
 
 ## Where this stands today, measured
 
-Four things are kept and two are not. Everything below is reachable **only**
+Five things are kept and one is not. Everything below is reachable **only**
 under `ThreadingMode::Parallel`, which is opt-in (`--threading parallel`, or a
 `threading` statement in a machine file); no board in `machines/` selects it,
 `Deterministic` is the default, and `usermode`'s `ThreadSet` runs every guest
@@ -149,41 +149,38 @@ the reason is worth keeping: a lost update is not a reordering. It is a value
 no interleaving could have produced, so no amount of host strength hides it and
 the assertion can be an equality rather than a printed count.
 
-**Not kept: single-copy atomicity.** `RamStore` is a `Vec<AtomicU8>` and every
-access to it is a byte loop, so a naturally aligned four-byte load racing a
-naturally aligned four-byte store can return a mixture of the old and the new
-word — a value all three architectures forbid (*Intel SDM* volume 3 §9.1.1, ARM
-DDI 0487 B2.2.1, RISC-V Unprivileged ISA §1.4).
-`tests/smp_single_copy_atomicity.rs` catches it 117–361 times in sixty thousand
-loads, and catches the read half of a `LOCK XADD` torn the same way 90–138 times
-with the bus lock held throughout. That second form is x86's; the tearing itself
-belongs to every architecture here, because an ordinary aligned load has no
-backstop on any of them.
+**Kept, as of this round: single-copy atomicity, for a naturally aligned
+access.** `RamStore` is a `Vec<AtomicU8>`, and for as long as every access to it
+was a byte loop a naturally aligned four-byte load racing a naturally aligned
+four-byte store could return a mixture of the old and the new word — a value all
+three architectures forbid (*Intel SDM* volume 3 §9.1.1, ARM DDI 0487 B2.2.1,
+RISC-V Unprivileged ISA §1.4). `tests/smp_single_copy_atomicity.rs` caught it
+117–361 times in sixty thousand loads, and caught the read half of a `LOCK XADD`
+torn the same way 90–138 times with the bus lock held throughout. Both counts
+are **zero** now, with eight to nine thousand of the loads seeing the other
+value to show the cores really overlapped.
 
-It follows the **store**, and it is narrower than "engine-dependent". An earlier
-version of this paragraph said "a store the JIT inlines is one host instruction
-of the guest's width and does not tear", which is true and misleads twice. A
-*load* the JIT inlines still comes back torn if the racing store went through
-the byte loop, because no reader can un-tear a store made in four pieces — so
-the guarantee follows whichever core is storing. And `jit::x86` is the *host*
-backend: inlining happens only where a core publishes `FastMem::store_plan`,
-which AArch64 and RISC-V do unconditionally and **x86 does only in long mode**
-(`cpu::x86::lift::Lifter::flat`, and `docs/platforms/pc64.md`'s "The inlined
-memory path" for what it refuses). So an x86 guest's stores tear wherever a plan
-does not reach — below long mode, through `FS` or `GS`, in a read-modify-write,
-and in the interpreter, which is the configuration
-`tests/smp_single_copy_atomicity.rs` builds its cores in.
+It followed the **store** — no reader can un-tear a store made in four pieces —
+so that is where it was closed: a naturally aligned store of two, four or eight
+bytes is one host store of that width (`RamStore::write_value`, and `write_at`
+handed exactly that many bytes), and the loads take the same one access. That is
+what a store the JIT inlines has always been, which used to make the guarantee
+depend on the engine, on the guest architecture (inlining happens only where a
+core publishes `FastMem::store_plan`, which AArch64 and RISC-V do unconditionally
+and x86 does only in long mode) and on whether the block had ended one
+instruction earlier. It no longer does.
+`core::space::store::tests::an_aligned_store_is_never_seen_in_pieces` gates it at
+the store, as an equality.
 
-`core::space::store`'s "What per-byte atomicity is not" has three candidate
-shapes, all re-derivable from `tests/memory_model_costs.rs`, and why none was
-taken. The one correction worth repeating here is the price: "+12% of the store
-path" divided by `SpaceView::write_span` (≈19 ns when that was written, ≈25
-before it, and ≈12 since the span loop stopped being inlined into every value
-store), which is a sixth of an interpreted store instruction (≈117 ns) rather
-than a path a guest executes. The
-byte loop is ~1% of that instruction and full conformance costs +2–3% of it.
-Both fixes are affordable at that denominator; the question is the memory model,
-not the nanoseconds.
+What is still not kept is narrower, and `core::space::store`'s "Single-copy
+atomicity, and where it stops" lists it: an access that is **not** naturally
+aligned is still a byte loop, which ARM and RISC-V permit and x86 does not when
+the access fits inside one cache line; and an eight-byte store on a 32-bit host
+without a 64-bit store is two halves. The same section has what the wide access
+rests on — one scoped `unsafe` reborrow in the sanctioned RAM fast path — and
+the one thing about it the language model declines to define: a *racing* pair of
+accesses of different sizes to the same bytes, which is the pair the JIT's
+inlined stores have always made against these cells.
 
 **Not kept: a plain store against another master's atomic.** This is the
 authoritative account; `core::space::BusLock`, `core::space::ExclusiveMonitor`
