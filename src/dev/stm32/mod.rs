@@ -23,6 +23,7 @@
 //! | [`syscfg`] | `st.syscfg` | `MEMRMP`'s boot alias and `EXTICR`, the pin multiplexer that decides which port drives each EXTI line |
 //! | [`firewall`] | `st.firewall` | the L0/L4 Firewall: three fenced segments, one call gate, and a reset for anything else |
 //! | [`flash`] | `st.flash` | the embedded flash interface: wait states, the unlock keys, and a programmable array |
+//! | [`fmc`] | `st.fmc` | the flexible memory controller: the NOR/PSRAM bank registers and the bank-1 window, forwarded to an external parallel bus that is an address space of its own |
 //! | [`crc`] | `st.crc` | the CRC calculation unit, fixed on an F4 and programmable from the F0/F3/F7/L4 on |
 //! | [`usbfs`] | `st.usbfs` | the USB full-speed **device** peripheral (the STM32F0x2 and STM32WB `USB` block), on the USB bus |
 //! | [`hash`] | `st.hash` | the hash processor: SHA-1/MD5 (plus SHA-224/256 on `v2`), HMAC, and the `CSR` context swap |
@@ -128,6 +129,10 @@ pub mod firewall;
 #[cfg(feature = "dev-stm32-crc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-crc")))]
 pub mod crc;
+
+#[cfg(feature = "dev-stm32-fmc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-fmc")))]
+pub mod fmc;
 
 #[cfg(feature = "dev-stm32-usbfs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-usbfs")))]
@@ -246,6 +251,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     firewall::register(registry)?;
     #[cfg(feature = "dev-stm32-crc")]
     crc::register(registry)?;
+    #[cfg(feature = "dev-stm32-fmc")]
+    fmc::register(registry)?;
     #[cfg(feature = "dev-stm32-usbfs")]
     usbfs::register(registry)?;
     #[cfg(feature = "dev-stm32-hash")]
@@ -315,6 +322,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     firewall::bind(bindings)?;
     #[cfg(feature = "dev-stm32-crc")]
     crc::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-fmc")]
+    fmc::bind(bindings)?;
     #[cfg(feature = "dev-stm32-usbfs")]
     usbfs::bind(bindings)?;
     #[cfg(feature = "dev-stm32-hash")]
@@ -383,6 +392,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(firewall::schema());
     #[cfg(feature = "dev-stm32-crc")]
     out.extend([crc::schema()]);
+    #[cfg(feature = "dev-stm32-fmc")]
+    out.push(fmc::schema());
     #[cfg(feature = "dev-stm32-usbfs")]
     out.push(usbfs::schema());
     #[cfg(feature = "dev-stm32-hash")]

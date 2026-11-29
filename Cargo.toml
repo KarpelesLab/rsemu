@@ -260,6 +260,7 @@ full = [
     "dev-stm32-wdg",
     "dev-stm32-dbgmcu",
     "dev-stm32-crc",
+    "dev-stm32-fmc",
     "dev-stm32-usbfs",
     "dev-stm32-hash",
     "dev-stm32-flash",
@@ -2239,6 +2240,26 @@ dev-stm32-dbgmcu = []
 # ST RM0351 S14; no emulator source was consulted (ROADMAP.md S1).
 # `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-crc = []
+
+# The STM32 flexible memory controller (src/dev/stm32/fmc.rs): one class,
+# `st.fmc`, the FMC ("FSMC") an STM32 drives static memories and parallel
+# (Intel-8080 style) LCD modules through. Two regions: the register file a
+# board maps at 0xA0000000 -- BCR1-4, BTR1-4 and BWTR1-4 with the manual's
+# reset values (BCR1 resets *enabled*, as a 16-bit NOR flash), and the NAND
+# controller's PCR/SR/PMEM/PATT/ECCR as storage -- and `bank1`, the 256 MiB
+# NOR/PSRAM window at 0x60000000, four 64 MiB sub-banks selected by NE1-NE4.
+# An access to a sub-bank whose MBKEN is clear, a write with WREN clear, and
+# a NOR bank without FACCEN are bus errors, as RM0351 S16.4 says; an access
+# wider than MWID is split into consecutive cycles and a byte access to a
+# 16-bit device uses the byte lanes. What is on the far side of the pins is
+# an **address space** the board declares and names in `bus`, so `map` puts a
+# RAM, a ROM or a panel behind a chip select and an embedder maps its own
+# `MemOps` there to see every cycle in order. Timing fields are stored and
+# cost no time; bank 3 (NAND), burst access and the write FIFO are not
+# modelled. Written from ST RM0351 Rev 11 S16, DS10198 Rev 11 and ST's CMSIS
+# `stm32l476xx.h` (Apache-2.0); no emulator source was consulted (ROADMAP.md
+# S1). `no_std + alloc`, no `unsafe`, no dependencies.
+dev-stm32-fmc = []
 
 # The STM32 USB full-speed device peripheral (src/dev/stm32/usbfs.rs): one
 # class, `st.usbfs`, the USB_FS block the F0x2/F1/F3/L0 carry — eight endpoint

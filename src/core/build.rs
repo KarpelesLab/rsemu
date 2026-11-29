@@ -149,6 +149,7 @@ features! {
     "dev-stm32-wdg",
     "dev-stm32-dbgmcu",
     "dev-stm32-crc",
+    "dev-stm32-fmc",
     "dev-stm32-usbfs",
     "dev-stm32-hash",
     "dev-stm32-flash",

@@ -216,6 +216,7 @@ pub mod sms;
     feature = "dev-stm32-wdg",
     feature = "dev-stm32-dbgmcu",
     feature = "dev-stm32-crc",
+    feature = "dev-stm32-fmc",
     feature = "dev-stm32-usbfs",
     feature = "dev-stm32-hash",
     feature = "dev-stm32-flash",
