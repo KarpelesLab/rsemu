@@ -91,6 +91,7 @@ the question never arises.
 | [`platforms/snes.md`](platforms/snes.md) | The `snes-ntsc` and `snes-pal` boards: the 5A22, S-PPU, the audio unit and a LoROM/HiROM/ExHiROM cartridge; the clean-room boot ROM; what is not modelled |
 | [`platforms/stm32wb.md`](platforms/stm32wb.md) | The `stm32wb55` and `stm32wb35` boards: a Cortex-M4F and a BLE coprocessor modelled as ST's wireless stack behind the IPCC mailbox, with no radio; ST's own HAL as the test |
 | [`platforms/stm32wb-inventory.md`](platforms/stm32wb-inventory.md) | Every STM32WB peripheral's base, size, class, vector and RCC bit, and the exact WB35-vs-WB55 diff the board generator is drawn from |
+| [`platforms/stm32l4.md`](platforms/stm32l4.md) | The `stm32l476` board, the first STM32L4: what stands at every address the CMSIS header defines, what has no class, and the open questions waiting on RM0351 and the datasheet |
 
 #### Which board boots what, and how far
 

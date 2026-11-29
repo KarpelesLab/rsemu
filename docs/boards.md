@@ -453,6 +453,15 @@ The test is ST's own STM32WB HAL plus a mailbox client of ours, fetched and
 built by `scripts/fetch-testdata.sh stm32wb-ble`. `docs/platforms/stm32wb.md`
 has the account.
 
+`stm32l476` is the first of the low-power L4 line: an **STM32L476RG**, the
+NUCLEO-L476RG's part, a Cortex-M4F that boots on its 4 MHz MSI and runs up to
+80 MHz off the PLL, with USART2 on the terminal, RCC gating every peripheral
+clock and acting as the reset controller. It was written from ST's CMSIS
+header rather than the reference manual, which was not to hand, so
+`docs/platforms/stm32l4.md` carries two lists instead of one: what is not
+there, and what is there but still waiting on the manual to confirm.
+`rsemu run stm32l476 --media firmware=app.bin`.
+
 `amiga-a500` is the one that boots a **desktop**. A
 68000, the full custom chipset — Agnus with the copper, the blitter and the
 beam, Denise, Paula, two 8520s, Gary's address decode — and a 3.5-inch drive on
