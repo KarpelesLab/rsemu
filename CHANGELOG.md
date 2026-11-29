@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.16](https://github.com/KarpelesLab/rsemu/compare/v0.0.15...v0.0.16) - 2026-11-29
+
+### Added
+
+- *(space)* AccessCache, a master's guard-free path to its plain memory
+- *(dev-pwr)* the WB's wake-up pins and Stop, Standby and Shutdown
+- *(device)* [**breaking**] ResetKind::Wake, a power-on that keeps the always-on domain
+- *(cpu-arm)* sysresetreq and sleepdeep outputs and a hold input on the M-profile core
+
+### Fixed
+
+- *(core)* [**breaking**] stop idle skipping from costing more than the loop it skips
+- *(dev-stm32)* latch the reset cause in RCC_CSR and reset the whole WB chip
+- *(dev-stm32)* hold st.wb-cpu2 across a system reset that clears C2BOOT
+
+### Other
+
+- *(space)* build the bucket index from its entries, not from its buckets
+- *(space)* bench what a retopology costs, since that is what rebuilds an index
+- *(space)* say what an access costs and which master should not pay it
+- *(space)* name alloc::format in the quick-store oracle so it builds no_std
+- *(space)* unroll the value store per width, as the value read already is
+- *(space)* scan a short bucket run instead of searching it
+- *(space)* answer a load or store on a plain store without the general path
+- *(space)* bench a burst under one guard, and keep random accesses in L1
+- *(space)* find a flat entry through a bucket index, not a full search
+- *(space)* a benchmark of the guest memory access path alone
+- *(cpu-arm)* do not link the A-profile condition table's private items from public docs
+- *(cpu-arm)* reach the common A32 and Thumb-2 instructions without execute_insn's frame
+- *(cpu-arm)* make an A-profile TLB hit one multiply and no call
+- *(cpu-arm)* inline the A-profile fetch and the VFP-space test into their callers
+- *(cpu-arm)* test an ARM condition with a table, not a sixteen-way branch
+- *(cpu-arm)* build the A-profile interpreter once per budget
+- *(cpu-arm)* remember A32 and Thumb-2 decodes by encoding
+- *(cpu-arm)* serve A-profile fetches and loads from core::space's ReadCache
+- *(cpu-arm)* take the A-profile session lock once per budget, not per instruction
+- *(cpu-arm)* a benchmark for the A-profile interpreter, by kind of guest work
+
 ## [0.0.15](https://github.com/KarpelesLab/rsemu/compare/v0.0.14...v0.0.15) - 2026-11-29
 
 ### Fixed
