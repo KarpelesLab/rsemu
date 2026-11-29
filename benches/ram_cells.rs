@@ -51,11 +51,13 @@
 //! contains the text — for exactly `n` operations, untimed, and exits. Run it
 //! under callgrind at two values of `n` and divide the difference in `Ir` by
 //! the difference in `n`: the set-up cancels and what is left is the host
-//! instructions one operation costs, loop overhead included.
+//! instructions one operation costs, loop overhead included. For a fill, `n`
+//! is how many fills follow one set-up, so the difference is whole fills.
 //!
 //! ```text
+//! cargo bench --bench ram_cells --no-run        # prints the executable's path
 //! valgrind --tool=callgrind --callgrind-out-file=/dev/null \
-//!     target/release/deps/ram_cells-* --count "read 4 aligned rand" --ops 1000000
+//!     <that path> --count "read 4 aligned rand" --ops 1000000
 //! ```
 //!
 //! **`cargo bench` only**: a debug build measures the bounds checks.
