@@ -2457,6 +2457,57 @@ mod tests {
     }
 
     #[test]
+    fn a_read_drives_the_pins_and_the_lock_free_copy_matches_the_record() {
+        // A read takes the host's byte, answers and settles the pins in one
+        // critical section, and skips the drive when `driven_word` says the
+        // pins already agree. So after every access the copy has to say what
+        // `Driven::levels` says, and the pin what the registers imply — a
+        // stale copy would be a read that left the interrupt where it was.
+        for variant in [Variant::F4, Variant::F7, Variant::U5] {
+            let (usart, port, map) = wired(variant);
+            let irq = probe_pin(&usart, IRQ_PIN);
+            let check = |what: &str, want: bool| {
+                let record = usart.regs.driven.lock().levels;
+                assert_eq!(
+                    usart.regs.driven_word.load(Ordering::Relaxed),
+                    record.map_or(Driven::UNKNOWN, Driven::word),
+                    "{variant:?}: {what}: the copy"
+                );
+                assert_eq!(irq.high(), want, "{variant:?}: {what}: the pin");
+                assert_eq!(
+                    usart.regs.state.lock().irq,
+                    want,
+                    "{variant:?}: {what}: the state"
+                );
+            };
+            check("connected", false);
+            poke(&usart, map.cr1, map.ue | CR1_TE | CR1_RE | CR1_RXNEIE);
+            check("enabled, nothing received", false);
+            // Polling the status register with nothing arriving changes
+            // nothing, however often.
+            for _ in 0..3 {
+                assert_eq!(peek(&usart, map.sr) & SR_RXNE, 0);
+                check("polled, idle", false);
+            }
+            // The host delivers a byte: the read that finds it raises the
+            // interrupt itself.
+            port.feed(b"k");
+            assert_eq!(peek(&usart, map.sr) & SR_RXNE, SR_RXNE, "{variant:?}");
+            check("a byte arrived under a status read", true);
+            // A debug read takes nothing and drives nothing.
+            port.feed(b"l");
+            let _ = peek_debug(&usart, map.rdr);
+            check("debug read of the data register", true);
+            // Taking the character lowers it again — unless the second byte
+            // moved in behind it, which the next read brings.
+            assert_eq!(peek(&usart, map.rdr) & 0xff, u32::from(b'k'));
+            assert_eq!(peek(&usart, map.rdr) & 0xff, u32::from(b'l'));
+            assert_eq!(peek(&usart, map.sr) & SR_RXNE, 0, "{variant:?}");
+            check("both characters taken", false);
+        }
+    }
+
+    #[test]
     fn the_dma_requests_follow_the_data_flags_and_their_cr3_enables() {
         for variant in [Variant::F4, Variant::F7, Variant::U5] {
             let (usart, port, map) = wired(variant);
