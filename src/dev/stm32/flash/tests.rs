@@ -2381,3 +2381,141 @@ fn a_wb_snapshot_round_trips_a_suspended_operation_and_a_half_double_word() {
     assert_eq!(word(&restored, 0x800), 0x0102_0304);
     assert_eq!(word(&restored, 0x804), 0x0506_0708);
 }
+
+// ---------------------------------------------------------------------------
+// The WB's read side: the store below CPU2's secure area, the guard over it
+// ---------------------------------------------------------------------------
+
+/// The names and extents of what answers reads, in order.
+fn read_layout(flash: &Flash) -> alloc::vec::Vec<(String, u64, u64)> {
+    let region = Device::region(flash, "array").expect("the array region");
+    let read = &region.as_container().expect("a container").children()[0].region;
+    match read.as_container() {
+        Some(inner) => inner
+            .children()
+            .iter()
+            .map(|m| (String::from(m.region.name()), m.base, m.region.len()))
+            .collect(),
+        None => alloc::vec![(String::from(read.name()), 0, read.len())],
+    }
+}
+
+/// A WB's CPU1 code is fetched from below `SFSA`, and that is every
+/// instruction the core runs — so that part of the array is the store, where
+/// a fetch never calls this device, and only the secure area is judged.
+#[test]
+fn a_wb_serves_everything_below_its_secure_area_from_the_store() {
+    let secure = 0xd0 * WB_PAGE;
+    assert_eq!(
+        read_layout(&wb()),
+        [
+            (String::from("flash.array"), 0, secure),
+            (String::from("flash.guarded"), secure, WB_SIZE - secure),
+        ]
+    );
+    // No secure area: nothing to judge, the whole array is the store.
+    assert_eq!(
+        read_layout(&wb_open()),
+        [(String::from("flash.array"), 0, WB_SIZE)]
+    );
+    // Something that reaches below the area buys the guard throughout: a
+    // PCROP range in the option bytes, or a board that says its firmware arms
+    // one at run time.
+    let base = || {
+        Props::new()
+            .with("variant", Value::Str(String::from("wb")))
+            .with("size", Value::Uint(WB_SIZE))
+    };
+    for props in [
+        base().with("read-guard", Value::Bool(true)),
+        base()
+            .with("pcrop1sr", Value::Uint(2))
+            .with("pcrop1er", Value::Uint(3)),
+    ] {
+        assert_eq!(
+            read_layout(&Flash::new(&props).expect("a WB")),
+            [(String::from("flash.guarded"), 0, WB_SIZE)]
+        );
+    }
+}
+
+/// The line between the two sides is `SFSA` to the byte, and each side
+/// answers its own half of a read laid across it.
+#[test]
+fn the_wb_read_split_is_exact_at_the_secure_boundary() {
+    let flash = wb();
+    let secure = 0xd0 * WB_PAGE;
+    flash
+        .load_image(
+            secure - 4,
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+        )
+        .unwrap();
+    let space = mapped(&flash);
+    let read = |offset: u64, width, attrs| space.read(0x0800_0000 + offset, width, attrs);
+
+    // The last word below the line is CPU1's, and reading it sets nothing.
+    assert_eq!(
+        read(secure - 4, Width::U32, MemAttrs::DEFAULT),
+        Ok(0x4433_2211)
+    );
+    assert_eq!(read(secure - 1, Width::U8, fetch()), Ok(0x44));
+    assert_eq!(sr(&flash) & L4_SR_RDERR, 0);
+    // The first byte above it is CPU2's: zero, and RDERR.
+    assert_eq!(read(secure, Width::U8, MemAttrs::DEFAULT), Ok(0));
+    assert_ne!(sr(&flash) & L4_SR_RDERR, 0);
+    clear_sr(&flash);
+    // Across it, CPU1's bytes are CPU1's and the rest read as zero.
+    assert_eq!(
+        read(secure - 2, Width::U32, MemAttrs::DEFAULT),
+        Ok(0x0000_4433)
+    );
+    assert_ne!(
+        sr(&flash) & L4_SR_RDERR,
+        0,
+        "the secure half was a read error"
+    );
+    clear_sr(&flash);
+    // A debugger is refused the secure side and moves no flag; below the
+    // line it reads the store like anything else.
+    assert_eq!(
+        read(secure, Width::U32, MemAttrs::DEBUG),
+        Err(BusError::Protected)
+    );
+    assert_eq!(
+        read(secure - 4, Width::U32, MemAttrs::DEBUG),
+        Ok(0x4433_2211)
+    );
+    assert_eq!(sr(&flash) & L4_SR_RDERR, 0);
+}
+
+/// The tree is built around where this board's secure area starts, so a
+/// snapshot that puts it lower would leave secure pages readable. It is
+/// another board's snapshot and is refused, with the array untouched.
+#[test]
+fn a_wb_refuses_a_snapshot_whose_secure_area_starts_lower() {
+    let lower = Flash::new(
+        &Props::new()
+            .with("variant", Value::Str(String::from("wb")))
+            .with("size", Value::Uint(WB_SIZE))
+            .with("sfr", Value::Uint(0x1080)),
+    )
+    .expect("a WB whose secure area starts at page 0x80");
+    lower.load_image(0, &0xdead_beefu32.to_le_bytes()).unwrap();
+    let bytes = save(&lower);
+
+    let flash = wb();
+    flash.load_image(0, &0x2000_8000u32.to_le_bytes()).unwrap();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("flash", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    let refused = Device::load(&flash, &mut chunk.reader()).unwrap_err();
+    assert!(refused.to_string().contains("secure area"), "{refused}");
+    assert_eq!(word(&flash, 0), 0x2000_8000, "nothing was loaded");
+
+    // The same board's own snapshot, and one with a *smaller* secure area,
+    // load: the guard still covers everything the area can reach.
+    restore(&flash, &save(&wb()));
+    restore(&lower, &save(&wb()));
+}

@@ -140,6 +140,23 @@
 //! so this cannot be decided later, and a machine that never mentions
 //! protection pays exactly nothing — which is the point.
 //!
+//! A **WB is the case in between**. Its option bytes always describe a
+//! protected area — CPU2's, from `SFR.SFSA` to the end of the array — so
+//! under the rule above every WB judged every read, and a part whose CPU1
+//! code is nowhere near that area paid a device call for each instruction it
+//! fetched: a 64 MHz WB55 board ran at three quarters of real time from flash
+//! and well above it from RAM. But the area is only the *top* of the array,
+//! and where it starts cannot move while the machine runs: `SFR` "can only be
+//! written by the CPU2" (RM0434 §3.10.18), and nothing here writes it. So a
+//! WB with nothing else to judge gets the read side in two pieces — the store
+//! from the bottom of the array up to `SFSA`, and the guard over the secure
+//! area alone — and a fetch of CPU1's code never calls this device. What that
+//! gives up is what the L4 already gives up: a `PCROP` area or an `RDP` level
+//! that *firmware* arms at run time is not judged below `SFSA` unless the
+//! board says `read-guard = true`, which puts the guard back over all of it.
+//! A snapshot whose secure area starts lower than the one the tree was built
+//! for is refused rather than loaded with secure pages left readable.
+//!
 //! One consequence, stated rather than left to be found: protection is
 //! enforced from the **live** option registers (`PCROP`, `WRP`) and from the
 //! **stored** option byte (`RDP`), not from a third copy that only an
@@ -1276,6 +1293,12 @@ struct Shared {
     /// WB: the byte offset CPU2's secure area starts at, likewise published;
     /// `size` when there is none.
     secure: AtomicU64,
+    /// How many bytes at the bottom of the array the region tree serves
+    /// straight from the store, with no [`Guarded`] in the way: `size` for a
+    /// part with nothing to judge, `0` for one judged throughout, and the
+    /// start of CPU2's secure area for a WB that has only that to protect.
+    /// Fixed at construction, because a region tree is.
+    plain: u64,
     /// Whether a debugger has the core stopped ([`Device::debug_halt`]).
     ///
     /// Not guest state and not in the snapshot: it belongs to whatever is
@@ -3245,24 +3268,29 @@ impl MemOps for Registers {
 #[derive(Debug)]
 struct Guarded {
     shared: Arc<Shared>,
+    /// Where in the array this region starts: `0` when it stands for the
+    /// whole of it, the start of CPU2's secure area when it stands for only
+    /// that ([`Shared::plain`]).
+    base: u64,
 }
 
 impl MemOps for Guarded {
     fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
-        self.shared.read_array(offset, dst, attrs)
+        self.shared.read_array(self.base + offset, dst, attrs)
     }
 
     fn steady_read(&self, offset: u64, len: u64) -> bool {
         // The array, as memory: only a protected area's read has a side
         // effect (it raises `RDERR`); the cells change only by a program or
         // an erase, which a store starts.
+        let offset = self.base + offset;
         !self.shared.secure_hit(offset, len) && !self.shared.pcrop_hit(offset, len)
     }
 
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         // Unreachable through the container, whose write winner is `Program`;
         // implemented so that mapping this region alone still obeys `CR`.
-        self.shared.program(offset, src, attrs)
+        self.shared.program(self.base + offset, src, attrs)
     }
 
     fn constraints(&self) -> AccessConstraints {
@@ -3520,13 +3548,23 @@ impl Flash {
                 && [(L4_PCROP1SR, L4_PCROP1ER), (L4_PCROP2SR, L4_PCROP2ER)]
                     .into_iter()
                     .any(|(sr, er)| pcrop_area(state.word(sr), state.word(er)).1 != 0))
-            // A WB with a secure area judges every read, because CPU1 may not
-            // read it; so does one whose option bytes arm a PCROP area.
+            // A WB whose option bytes arm a PCROP area judges every read.
             || (variant.is_wb()
-                && (state.word(WB_SFR) & WB_SFR_FSD == 0
-                    || [(WB_PCROP1ASR, WB_PCROP1AER), (WB_PCROP1BSR, WB_PCROP1BER)]
-                        .into_iter()
-                        .any(|(sr, er)| wb_pcrop_area(state.word(sr), state.word(er), size).1 != 0)));
+                && [(WB_PCROP1ASR, WB_PCROP1AER), (WB_PCROP1BSR, WB_PCROP1BER)]
+                    .into_iter()
+                    .any(|(sr, er)| wb_pcrop_area(state.word(sr), state.word(er), size).1 != 0));
+        // What the tree serves from the store: nothing when every read is
+        // judged, and otherwise everything below CPU2's secure area — which
+        // is all of it on a part that has none. `SFR` is CPU2's to write and
+        // nothing here writes it, so where that area starts is as fixed as
+        // the tree is; see "What the read side costs, and when".
+        let plain = if guard {
+            0
+        } else if variant.is_wb() && state.word(WB_SFR) & WB_SFR_FSD == 0 {
+            (u64::from(state.word(WB_SFR) & WB_SFR_SFSA) * WB_PAGE).min(size)
+        } else {
+            size
+        };
 
         let shared = Arc::new(Shared {
             state: Mutex::with_rank(LockRank::DEVICE, state),
@@ -3542,6 +3580,7 @@ impl Flash {
             pcrop: [AtomicU64::new(0), AtomicU64::new(0)],
             rdp: AtomicU32::new(0),
             secure: AtomicU64::new(size),
+            plain,
             halted: AtomicBool::new(false),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
@@ -3569,16 +3608,36 @@ impl Flash {
         // device. `core::space::flat` resolves reads and writes separately, so
         // a fetch never calls into a device and a store never reaches the array
         // without passing through `CR`.
-        let read_side: RegionRef = if guard {
+        let guarded = |base: u64| -> RegionRef {
             Arc::new(Region::io(
                 "flash.guarded",
-                size,
+                size - base,
                 Arc::new(Guarded {
                     shared: Arc::clone(&shared),
+                    base,
                 }) as Arc<dyn MemOps>,
             ))
-        } else {
+        };
+        let read_side: RegionRef = if plain == 0 {
+            guarded(0)
+        } else if plain == size {
             Arc::new(Region::ram("flash.array", array_store))
+        } else {
+            // A WB with only CPU2's secure area to protect: the store below
+            // it, where CPU1's code is and every fetch lands, and the guard
+            // over the area itself. A read that straddles the line is split
+            // by the space, each half answered by its own side.
+            Arc::new(Region::container(
+                "flash.read",
+                size,
+                alloc::vec![
+                    Mapping::new(
+                        Arc::new(Region::ram("flash.array", array_store).with_len(plain)),
+                        0
+                    ),
+                    Mapping::new(guarded(plain), plain),
+                ],
+            ))
         };
         let write_side: RegionRef = Arc::new(Region::io(
             "flash.program",
@@ -3869,6 +3928,17 @@ impl Device for Flash {
             state.suspended = r.read_u64()?;
         }
 
+        // The tree was built around where this board's secure area starts. A
+        // snapshot that puts it lower would leave secure pages on the store,
+        // readable — so it is another board's snapshot, and refused.
+        let secure = self.shared.secure_start(&state);
+        if secure < self.shared.plain {
+            return Err(Error::State(format!(
+                "st.flash: the snapshot's secure area starts at {secure:#x}, below the \
+                 {:#x} this board's flash was built with",
+                self.shared.plain
+            )));
+        }
         self.shared
             .array
             .write_at(0, bytes)
