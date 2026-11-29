@@ -823,7 +823,8 @@ still ahead of every runnable.
 So the scheduler keeps **`reached`**, the instant the last executed round ran
 to, beside `now`: a round's close sets `reached` to its target and `now` to the
 later of the two, and what is *due* — `Scheduler::lazy_deadline`, the delivery
-`sync_lazy_devices` makes — is measured against `reached`. A declined round
+`sync_lazy_devices` makes, the queued events a round's close pops — is
+measured against `reached`. A declined round
 brings `reached` up to `now` with it, which loses nothing: no event lies in the
 interval a decline skips, or the round would have ended there. That is what
 makes a run cut at 300 µs, inside the round TIM2 starts in, reach the state
