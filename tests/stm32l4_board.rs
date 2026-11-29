@@ -5,8 +5,8 @@
 //! the host over the board's own bus — every access an ordinary, non-debug
 //! one, so the clock gates see exactly what firmware would do:
 //!
-//! * the board realizes out of the catalog, and its memory map is the one
-//!   ST's CMSIS header `stm32l476xx.h` gives the part;
+//! * the board realizes out of the catalog, and its memory map is RM0351's
+//!   Table 1 and Figure 3;
 //! * firmware runs from flash through the boot alias at zero and prints on
 //!   USART2, the console — once `RCC_APB1ENR1.USART2EN` is set, and not
 //!   before;
@@ -19,12 +19,15 @@
 //! * the clock tree follows the PLL sequence ST's HAL programs, from the
 //!   4 MHz MSI to 80 MHz;
 //! * a pin's edge crosses the SYSCFG mux into EXTI;
-//! * DMA1 copies memory to memory, and the serial buses, the card host and
-//!   LPUART1 take the init a HAL gives them.
+//! * DMA1 copies memory to memory, and USART2's receive request reaches DMA1
+//!   channel 6 only when `CSELR` selects it (RM0351 Table 46);
+//! * the serial buses, the card host and LPUART1 take the init a HAL gives
+//!   them.
 //!
 //! Every address and bit number below is `stm32l476xx.h`'s (cmsis-device-l4
-//! v1.7.5, Apache-2.0). The firmware listings are `GNU as` output with the
-//! source alongside.
+//! v1.7.5, Apache-2.0); reset values and tables are RM0351 Rev 11's, cited
+//! where they are asserted. The firmware listings are `GNU as` output with
+//! the source alongside.
 
 #![cfg(feature = "machine-stm32l476")]
 
@@ -131,9 +134,19 @@ fn the_board_realizes_with_the_memory_map_the_header_gives_it() {
     let uid: Vec<u64> = (0..3).map(|k| rd(&m, 0x1FFF_7590 + 4 * k)).collect();
     assert_ne!(uid, vec![0, 0, 0], "UID_BASE: drawn from the seed");
 
-    // RCC out of reset: MSI on and ready at range 6, and SYSCLK on it.
+    // The OTP area reads blank (RM0351 Table 8: 0x1FFF 7000 - 0x1FFF 73FF).
+    assert_eq!(rd(&m, 0x1FFF_7000), 0xFFFF_FFFF);
+    assert_eq!(rd(&m, 0x1FFF_73FC), 0xFFFF_FFFF, "its last word");
+    assert!(try_rd(&m, 0x1FFF_7400).is_none());
+
+    // RCC out of reset: MSI on and ready at range 6, and SYSCLK on it; the
+    // flash interface clocked (§6.4.16: "Reset value: 0x0000 0100").
     assert_eq!(rd(&m, RCC_CR) & 0xff, 0x63, "MSION | MSIRDY, MSIRANGE 6");
     assert_eq!(rd(&m, RCC_CFGR) & 0xc, 0, "SWS = MSI");
+    assert_eq!(rd(&m, RCC + 0x48), 0x100, "AHB1ENR: FLASHEN");
+    // EXTI's masks reset with the direct lines enabled (§14.5.1, §14.5.7).
+    assert_eq!(rd(&m, 0x4001_0400), 0xFF82_0000, "EXTI_IMR1");
+    assert_eq!(rd(&m, 0x4001_0420), 0x87, "EXTI_IMR2");
     // DBGMCU is at 0xE0042000 with the L4's five words.
     assert_eq!(rd(&m, 0xE004_2000) & 0xfff, 0x415);
     assert!(try_rd(&m, 0xE004_2010).is_some(), "APB2FZ");
@@ -232,7 +245,11 @@ fn a_gpio_port_is_deaf_until_rcc_clocks_it_and_then_a_write_moves_the_pin() {
     assert_eq!(rd(&m, ODR), 0);
     wr(&m, RCC_AHB2ENR, rd(&m, RCC_AHB2ENR) | 1);
     assert_eq!(rd(&m, ODR), 0, "the gated write was dropped, not queued");
-    assert_eq!(rd(&m, MODER), 0xabff_ffff, "the board's reset value");
+    // RM0351 §8.5.1, §8.5.3 and §8.5.4, port A: the debug pins, the rest
+    // analog.
+    assert_eq!(rd(&m, MODER), 0xabff_ffff, "GPIOA_MODER");
+    assert_eq!(rd(&m, GPIOA + 0x08), 0x0c00_0000, "GPIOA_OSPEEDR");
+    assert_eq!(rd(&m, GPIOA + 0x0C), 0x6400_0000, "GPIOA_PUPDR");
 
     // PA5 as an output, set through BSRR and cleared through BRR.
     wr(&m, MODER, 0xabff_f7ff);
@@ -251,6 +268,17 @@ fn a_gpio_port_is_deaf_until_rcc_clocks_it_and_then_a_write_moves_the_pin() {
     wr(&m, RCC + 0x2C, 0);
     assert_eq!(rd(&m, MODER), 0xabff_ffff);
     assert_eq!(rd(&m, ASCR), 0);
+
+    // The other ports' reset values (§8.5.1): B has its two debug pins, C to
+    // G are all analog, and H is "0x0000 000F", the two pins it has.
+    wr(&m, RCC_AHB2ENR, 0xff);
+    let moder = |n: u64| rd(&m, GPIOA + 0x400 * n);
+    assert_eq!(moder(1), 0xffff_febf, "GPIOB_MODER");
+    assert_eq!(rd(&m, GPIOA + 0x400 + 0x0C), 0x0000_0100, "GPIOB_PUPDR");
+    for n in 2..7 {
+        assert_eq!(moder(n), 0xffff_ffff, "port {n}");
+    }
+    assert_eq!(moder(7), 0x0000_000f, "GPIOH_MODER");
 }
 
 /// Where the reset handler of [`irq_image`] starts.
@@ -546,6 +574,52 @@ fn dma1_copies_memory_to_memory_once_it_has_its_clock() {
     }
     assert_eq!(rd(&m, CNDTR1), 0);
     assert_ne!(rd(&m, ISR) & 1 << 1, 0, "TCIF1");
+}
+
+/// The circular-buffer reception every Cube UART driver uses, on the console.
+/// RM0351 Table 46 puts `USART2_RX` on DMA1 channel 6 under `CxS` = 0010, so
+/// the ring fills only once `CSELR`'s sixth nibble says 2.
+#[test]
+fn usart2_receives_into_a_circular_dma_ring_once_cselr_selects_it() {
+    const AHB1ENR: u64 = RCC + 0x48;
+    const DMA1: u64 = 0x4002_0000;
+    const CCR6: u64 = DMA1 + 0x08 + 0x14 * 5;
+    const CNDTR6: u64 = CCR6 + 0x04;
+    const CPAR6: u64 = CCR6 + 0x08;
+    const CMAR6: u64 = CCR6 + 0x0C;
+    const CSELR: u64 = DMA1 + 0xA8;
+    const USART2: u64 = 0x4000_4400;
+    const RING: u64 = 0x2000_1000;
+    let (mut m, port) = boot(&IDLE);
+    wr(&m, AHB1ENR, rd(&m, AHB1ENR) | 1);
+    wr(&m, RCC_APB1ENR1, rd(&m, RCC_APB1ENR1) | 1 << 17);
+    // Peripheral-to-memory, bytes, MINC, CIRC, 8 entries, from RDR.
+    wr(&m, CPAR6, USART2 + 0x24);
+    wr(&m, CMAR6, RING);
+    wr(&m, CNDTR6, 8);
+    wr(&m, CCR6, 1 << 7 | 1 << 5 | 1);
+    // USART2: CR3.DMAR, then UE | RE | TE.
+    wr(&m, USART2 + 0x08, 1 << 6);
+    wr(&m, USART2, 1 | 1 << 2 | 1 << 3);
+
+    // CSELR resets to zero, which on channel 6 is DFSDM1_FLT2: not us.
+    port.feed(b"h");
+    run_ms(&mut m, 20);
+    assert_eq!(rd(&m, CNDTR6), 8, "channel 6 is listening to request 0");
+    // C6S = 0010.
+    wr(&m, CSELR, 2 << 20);
+    port.feed(b"ello");
+    run_ms(&mut m, 20);
+    let ring: Vec<u8> = (0..5)
+        .map(|i| {
+            m.space("mem")
+                .unwrap()
+                .read(RING + i, Width::U8, MemAttrs::DEFAULT)
+                .unwrap() as u8
+        })
+        .collect();
+    assert_eq!(ring, b"hello");
+    assert_eq!(rd(&m, CNDTR6), 3, "five of eight taken");
 }
 
 #[test]
