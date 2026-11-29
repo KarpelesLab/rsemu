@@ -276,10 +276,15 @@
 //! # Known deviations
 //!
 //! * The `*LPENR` (F4) and `*SMENR` (L4) low-power gate registers are storage
-//!   that reads back, and they reset to **zero** rather than to the manual's
-//!   "every implemented peripheral enabled" constants. Those constants were
-//!   not to hand to check, and a number transcribed from memory is worse than
-//!   a stated gap. Nothing in a startup path reads them.
+//!   that reads back. The F4's reset to **zero** rather than to the manual's
+//!   "every implemented peripheral enabled" constants: those were not to hand
+//!   to check, and a number transcribed from memory is worse than a stated
+//!   gap. The L4's reset to the STM32L47x/L48x values of RM0351 Rev 11
+//!   §6.4.22–§6.4.27, as does `AHB1ENR` (`0x0000_0100`, `FLASHEN`; §6.4.16).
+//!   (Rev 11 titles §6.4.22 "Backup domain control register (RCC_BDCR)", but
+//!   its "Address offset: 0x68" and its `xxxSMEN` bits are `AHB1SMENR`'s, as
+//!   `RCC_TypeDef` in ST CMSIS `stm32l476xx.h` has it.) Nothing in a startup
+//!   path reads them.
 //! * **The clock security system raises nothing.** `CSSON` is stored, and a
 //!   failing HSE — the event that sets `CSSF` and takes the NMI — is not
 //!   modelled, so that one flag of `CIR`/`CIFR` is the only one no path sets.
@@ -1178,6 +1183,22 @@ static L4_RESET_VALUES: &[(u64, u32)] = &[
     (0x0c, 0x0000_1000),
     (0x10, 0x0000_1000),
     (0x14, 0x0000_1000),
+    // `AHB1ENR`: the flash interface's clock is on out of reset — "Reset
+    // value: 0x0000 0100", `FLASHEN` (RM0351 Rev 11 §6.4.16).
+    (0x48, 0x0000_0100),
+    // The six `xxxSMENR` registers reset with every implemented bit set: a
+    // peripheral's clock stays on in Sleep unless software says otherwise.
+    // RM0351 Rev 11 §6.4.22–§6.4.27 (§6.4.22 is `AHB1SMENR` under a wrong
+    // title: see the module notes), the STM32L47x/L48x values: `AHB1SMENR`
+    // 0x0001 1303, `AHB2SMENR` 0x0005 32FF, `AHB3SMENR` 0x0000 0101,
+    // `APB1SMENR1` 0xF2FE CA3F, `APB1SMENR2` 0x0000 0025, `APB2SMENR`
+    // 0x0167 7C01. They are storage here (see the module notes).
+    (0x68, 0x0001_1303),
+    (0x6c, 0x0005_32ff),
+    (0x70, 0x0000_0101),
+    (0x78, 0xf2fe_ca3f),
+    (0x7c, 0x0000_0025),
+    (0x80, 0x0167_7c01),
     // `CSR`: MSISRANGE = 4 MHz, and a power-on sets the BOR and pin flags
     // (§6.4.29).
     (0x94, 0x0c00_0600),
