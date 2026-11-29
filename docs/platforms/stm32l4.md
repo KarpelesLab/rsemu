@@ -21,35 +21,26 @@ script and rerun it (`python3 scripts/gen-stm32l4-machines.py machines`); do
 not edit the file by hand. A second L4x5/L4x6 part is a second entry in that
 script's `PARTS` table.
 
-## Read this first: what this board was written from
-
-**Not the reference manual.** RM0351 (the STM32L4x5/L4x6 reference manual)
-and DS10198 (the STM32L476xx datasheet) were not available when this board
-was written, and st.com does not serve them to a script. Nothing in the
-machine file, the generator, the tests or this page cites a section, table or
-figure of either. What the board *is* written from:
+## Sources
 
 | Source | Covers | Access |
 | --- | --- | --- |
+| **RM0351** Rev 11 (April 2026) — the STM32L47x/L48x/L49x/L4Ax reference manual | the memory map (Figure 3, Table 1), flash organisation (Table 8), boot (§2.6.1, §9.2.1), the vector table (Table 61), EXTI (Table 62, §14.5), the DMA request map (Tables 46, 47), GPIO (§8.4.6, §8.5), RCC reset values (§6.4), the LPUART (§41.7), DBGMCU (§48.6.1, §48.16) | st.com |
+| **DS10198** Rev 11 (July 2024) — the STM32L476xx datasheet | memory sizes (§3.5, Table 134), the LQFP64 pinout (Figure 16), device counts (Table 2), the LSI (Table 61) | st.com |
 | **`stm32l476xx.h`** — ST's CMSIS device header, cmsis-device-l4 **v1.7.5** (commit `dc04e41a`), **Apache-2.0** | every base address, register offset, bit position, `IRQn_Type` and `RCC_*ENR_*EN_Pos` / `RCC_*RSTR_*RST_Pos` on the board | github.com/STMicroelectronics/cmsis-device-l4 |
-| **ST STM32L4 HAL and LL drivers**, stm32l4xx-hal-driver **v1.13.6**, **BSD-3-Clause** — read, not copied | `MEM_MODE`'s encodings (`LL_SYSCFG_REMAP_*`, `stm32l4xx_ll_system.h`); the package code (`LL_UTILS_PACKAGETYPE_LQFP64`, `stm32l4xx_ll_utils.h`); the RTC's EXTI lines (`RTC_EXTI_LINE_*`, `stm32l4xx_hal_rtc.h`, `stm32l4xx_hal_rtc_ex.h`); the LPUART's 20-bit `BRR` (`LPUART_BRR_MASK`, `stm32l4xx_ll_lpuart.h`); the oscillator values (`stm32l4xx_hal_conf_template.h`); that `HAL_GPIO_Init` writes `ASCR` and `HAL_GPIO_DeInit` leaves a pin analog (`stm32l4xx_hal_gpio.c`) | github.com/STMicroelectronics/stm32l4xx-hal-driver |
-| **ST `STM32L4x6.svd`** v1.5, as mirrored in cmsis-svd-data (commit `c65f8551`) | which pins are in alternate-function mode at reset, and their `OSPEEDR`/`PUPDR`; consulted for other reset values and *not* trusted alone (below) | github.com/cmsis-svd/cmsis-svd-data |
+| **ST STM32L4 HAL and LL drivers**, stm32l4xx-hal-driver **v1.13.6**, **BSD-3-Clause** — read, not copied | the package code (`LL_UTILS_PACKAGETYPE_LQFP64`); `HSE_VALUE`; that `HAL_GPIO_Init` writes `ASCR`; `LPUART_BRR_MASK` | github.com/STMicroelectronics/stm32l4xx-hal-driver |
 
-The header and the drivers are permissive. **The SVD's licence is not what
-the other platform pages say of ST's SVDs**: the copy read sits beside ST's
-"End User License Agreement (Version 1.0)" in that repository, not an
-Apache-2.0 notice. It is vendor documentation of the hardware, not an
-emulator, and the debug pins' reset configuration (facts about the part) is
-all that was taken from it; but if the project wants only the Apache-2.0 SVD
-from ST's CMSIS packs, that is the thing to re-check against it.
+The board was first written from the header and the drivers alone, before
+the manual and datasheet were to hand, and then checked against both. The
+section "What the manual settled" below records each fact with the line
+relied on, and "Not verified against the manual" is what is left. ST's
+`STM32L4x6.svd` was consulted during the first pass and nothing on the board
+now rests on it; the copy read (cmsis-svd-data, commit `c65f8551`) sits
+beside ST's "End User License Agreement (Version 1.0)", not an Apache-2.0
+notice, which is worth knowing before anyone leans on that mirror.
 
-Where a device model's own documentation cites RM0351 — `st.rcc`, `st.pwr`,
-`st.syscfg`, `st.exti`, `st.flash`, `st.rtc`, `st.dma`, `st.firewall` and
-others were written against it before this board existed — that is that
-model's author's reading, and this page relies on it without having repeated
-it. That USART2 is the NUCLEO-L476RG's ST-LINK virtual COM port, and the
-part's 80 MHz ceiling, come from this board's brief; the Nucleo's user manual
-was not read either.
+That USART2 is the NUCLEO-L476RG's ST-LINK virtual COM port comes from this
+board's brief; the Nucleo's user manual was not read.
 
 No emulator source of any licence was consulted (`ROADMAP.md` §1).
 
@@ -62,14 +53,15 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 | --- | --- | --- | --- | --- |
 | Cortex-M4F, NVIC (4 priority bits), SysTick, SCB, MPU | — | `cpu.arm.v7m`, `part = "cortex-m4f"` | — | — |
 | Flash array, 1 MiB | `0x08000000` | `st.flash`, `variant = "l4"` (`array`) | — | — |
-| Flash interface | `0x40022000` | `st.flash` (`regs`) | 4 | not gated (`AHB1ENR.FLASHEN` is not modelled) |
+| Flash interface | `0x40022000` | `st.flash` (`regs`) | 4 | not gated (`AHB1ENR.FLASHEN` resets set and gates nothing) |
 | SRAM1, 96 KiB | `0x20000000` | `ram` | — | — |
 | SRAM2, 32 KiB | `0x10000000` | `ram` | — | — |
+| OTP area, 1 KiB | `0x1FFF7000` | `rom`, `fill = 0xff` | — | — |
 | Device signature | `0x1FFF7500` | `st.devinfo` | — | — |
 | RCC | `0x40021000` | `st.rcc`, `variant = "l4"`, `system-reset = true` | 5 | — |
 | PWR | `0x40007000` | `st.pwr`, `variant = "l4"` | — | APB1ENR1 28 |
 | SYSCFG | `0x40010000` | `st.syscfg`, `variant = "l4"`, eight ports | — | APB2ENR 0 |
-| EXTI | `0x40010400` | `st.exti`, `variant = "l4"`, `lines = 40` | 6–10, 23, 40; RTC 41, 2, 3 | none |
+| EXTI | `0x40010400` | `st.exti`, `variant = "l4"`, `lines = 40`, masks reset `0xFF820000` / `0x87` | 6–10, 23, 40; RTC 41, 2, 3 | none |
 | GPIOA–GPIOH | `0x48000000` + `0x400`·n | `st.gpio`, `variant = "l4"` | — | AHB2ENR 0–7 |
 | USART1 | `0x40013800` | `st.usart`, `variant = "f7"` | 37 | APB2ENR 14 |
 | USART2 (the console) | `0x40004400` | `st.usart`, `variant = "f7"` | 38 | APB1ENR1 17 |
@@ -89,7 +81,7 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 | SPI1 | `0x40013000` | `stm32.spi`, `variant = "f7"`, `link = "wired"` | 35 | APB2ENR 12 |
 | SPI2, SPI3 | `0x40003800`, `0x40003C00` | `stm32.spi`, `variant = "f7"`, `link = "wired"` | 36, 51 | APB1ENR1 14, 15 |
 | SDMMC1 | `0x40012800` | `stm32.sdio`, empty slot `sd0` | 49 | APB2ENR 10 |
-| DMA1, DMA2 | `0x40020000`, `0x40020400` | `st.dma`, `variant = "channel"` | 11–17; 56–60, 68, 69 | AHB1ENR 0, 1 |
+| DMA1, DMA2 | `0x40020000`, `0x40020400` | `st.dma`, `variant = "channel"`; U(S)ART, I2C and SDMMC1 requests wired per `CSELR` | 11–17; 56–60, 68, 69 | AHB1ENR 0, 1 |
 | DBGMCU | `0xE0042000` | `st.dbgmcu`, `variant = "l4"` | — | none |
 | FIREWALL | `0x40011C00` | **not placed** (`st.firewall` exists) | — | APB2ENR 7 |
 | USB OTG FS | `0x50000000` | **not placed** (`usb.dwc2` exists) | 67 | AHB2ENR 12 |
@@ -109,15 +101,22 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 
 ### What the device changes were
 
-Three, each as small as the board needed, each with a unit test beside it:
+Five, each as small as the board needed, each with a unit test beside it:
 
 - **`st.gpio`, `variant = "l4"`** — the WB's register file plus `ASCR` at
-  `+0x2C` (`GPIO_TypeDef`). Stored and read back; there is no ADC for the
+  `+0x2C` (RM0351 §8.5.12). Stored and read back; there is no ADC for the
   switch to connect. Without it `HAL_GPIO_Init` of an analog pin BusFaults.
 - **`st.dbgmcu`, `variant = "l4"`** — `CR`, `APB1FZR1`, `APB1FZR2`, `APB2FZ`
-  at `0x04`–`0x10` and their freeze bits (`DBGMCU_TypeDef`, `DBGMCU_*_Pos`).
+  at `0x04`–`0x10` and their freeze bits (RM0351 §48.16.3–§48.16.6), with
+  `DEV_ID` `0x415` (§48.6.1).
 - **`st.usart`, `lpuart = true` with `variant = "f7"`** — the pre-FIFO
-  LPUART: a 20-bit `BRR` (`LPUART_BRR_MASK`) and no `GTPR`.
+  LPUART: a 20-bit `BRR` and no `GTPR` (RM0351 §41.7).
+- **`st.exti`, `variant = "l4"`** — `imr-reset`/`imr2-reset` are reset values
+  of read-write bits there, as RM0351 §14.5.1 and §14.5.7 have them, rather
+  than bits stuck at one.
+- **`st.rcc`, `variant = "l4"`** — `AHB1ENR` resets to `0x0000_0100` and the
+  six `xxxSMENR` registers to their STM32L47x/L48x values (RM0351 §6.4.16,
+  §6.4.22–§6.4.27). They used to reset to zero.
 
 ## Why the firewall is not on the board
 
@@ -139,98 +138,90 @@ it.
 ## What is not modelled, stated plainly
 
 - **Every "no class" row above.** An access is a BusFault.
-- **DMA requests.** DMA1 and DMA2 are placed, take a HAL init and move memory
-  to memory. No peripheral's request line is wired to them — not the USARTs',
-  the I2Cs', the timers' or SDMMC1's — because which request is on which
-  channel under which `CSELR` value is a table of RM0351. A channel armed for
-  a peripheral request never moves.
+- **Timer and SPI DMA requests.** The U(S)ARTs', the I2Cs' and SDMMC1's
+  requests reach the channels RM0351 Tables 46 and 47 give them, gated by
+  `CSELR`. The timers' are not wired — those rows of the two tables span
+  several text lines each in the extract read and could not be assigned to
+  channels with confidence — and `stm32.spi` has no request outputs.
 - **Low-power modes.** `st.pwr`'s `l4` variant stores `LPMS` and the wake-up
   enables; `WFI` with `SLEEPDEEP` set is an ordinary `WFI`. The wake-up pins
   are not wired.
+- **The direct EXTI lines.** Lines 17 and 23–34 and 39 (RM0351 Table 62: the
+  OTG, I2C, U(S)ART, LPUART, LPTIM, SWPMI and LCD wake-ups) are unmasked at
+  reset as the manual says, and nothing drives them: no model here raises a
+  wake-up from Stop. Line 16 (PVD) and 35–38 (PVM) have no source either.
 - **Baud rates.** As on the other STM32 boards a USART's domain ticks once per
   character time at 115200 baud whatever `BRR` holds.
-- **The USB OTG FS** (`usb.dwc2` was written from the F4's manual; see below),
-  **the firewall** (above), **the system bootloader** and **the OTP area**
-  (neither is in the header, so neither has an address here).
+- **Boot from anything but main flash.** `MEM_MODE` resets to 000 (BOOT0 low,
+  RM0351 Table 4). The system memory at `0x1FFF0000` is not present, so
+  `MEM_MODE` = 001 has nothing behind it; `FB_MODE` and the `BFB2` bank swap
+  are not modelled. `MEM_MODE` = 011 aliases SRAM1.
+- **The option bytes' memory image** at `0x1FFF7800` (RM0351 Table 8) is not
+  mapped; `st.flash` holds the option words behind its registers.
+- **The USB OTG FS** (`usb.dwc2` was written from the F4's manual) and **the
+  firewall** (above).
 - **I2C1–3, SPI1–3** are placed with nothing on their buses; **SDMMC1** with
   an empty card slot (`sd0`), which answers every command with a timeout
   until a host opens it.
-- **`AHB1ENR.FLASHEN`, the `xxxSMENR` registers and `ICSCR`** are storage in
-  `st.rcc`'s `l4` variant and reset to zero there. ST's SVD gives non-zero
-  reset values for them; see the list below.
+- **Unbonded pins.** All sixteen pins of all eight ports exist; the LQFP64
+  bonds PA0–15, PB0–15, PC0–15, PD2, PH0 and PH1 (DS10198 Figure 16), and
+  the rest are pads nothing can be attached to on a real board.
+- **`ICSCR`'s factory trim** reads zero (RM0351 §6.4.2: "0x10XX 00XX where X
+  is factory-programmed").
 - **`TIMx_OR1`/`OR2`** are not modelled by `st.tim`, and `OR3` (`+0x64` on
   TIM1 and TIM8) is past the end of the 100-byte block the class decodes.
 
-## Waiting on RM0351 / DS10198
+## What the manual settled
 
-Each of these is implemented as far as the header (or the named driver)
-supports and no further. The question is what the manual has to answer; the
-place to change is given where it is one line.
+The first pass left fifteen questions for RM0351 and DS10198. This is what
+they answered, with the line relied on, and what changed.
 
-1. **GPIO reset values.** The generator gives every pin analog (`MODER` =
-   `0xFFFFFFFF`) except PA13–15 and PB3–4, alternate function: `MODER`
-   `0xABFFFFFF` (A), `0xFFFFFEBF` (B); `OSPEEDR` `0x000000C0` (B); `PUPDR`
-   `0x64000000` (A), `0x00000100` (B). The sources disagree. ST's SVD says
-   `0xA8000000`, `0x00000280` and zero — the F4's values, floating inputs —
-   and the L4 HAL's introductory comment says "input floating mode"; but that
-   HAL's `HAL_GPIO_DeInit` puts a pin back to analog, and the WB, whose GPIO
-   block `st.gpio` documents from RM0434 §10.5, resets analog with exactly
-   these debug-pin values. *What are the reset values of `GPIOx_MODER`,
-   `OSPEEDR` and `PUPDR` for ports A through H, and does `GPIOA_OSPEEDR`
-   reset to `0x0C000000` as the WB's does?* (`GPIO_RESET` in the generator.)
-2. **`GPIOx_ASCR`.** *Its reset value (the SVD says zero), and whether
-   `LCKR` freezes it.* The model does not lock it.
-3. **Which pins the LQFP64 package bonds.** All sixteen pins of all eight
-   ports are present here. *Which of ports D–H exist on the 64-pin package,
-   and do the unbonded ports' registers still answer?* (`ports` in `PARTS`.)
-4. **The memory map's reserved holes and aliases.** Only what the header
-   names is mapped. *Is SRAM2 also visible directly above SRAM1, at
-   `0x20018000`? Where are the system memory, the OTP area and the option
-   bytes, and how large is each?*
-5. **EXTI lines 16–39.** Only the RTC's three are wired, on the HAL's word
-   (18 alarm, 19 tamper/timestamp, 20 wake-up). *What is on each of lines
-   16–39, which are direct lines with no edge selection, and what are the
-   reset values of `IMR1` and `IMR2`?* The SVD says `0xFF820000` and `0x87`
-   in the implemented bits; `st.exti`'s `imr-reset`/`imr2-reset` mean "reads
-   as one however written", which is a different claim, so the board sets
-   neither and both masks reset to zero.
-6. **The DMA request map.** *For each of DMA1's and DMA2's seven channels,
-   which request does each `CSELR` value 0–7 select?* With that table the
-   generator can wire `usart2.dma-rx -> dma1.req6c2` and its fellows, as
-   `st.dma`'s selector-qualified pins are built for.
-7. **Boot configuration.** `MEMRMP` resets to main flash (`MEM_MODE` = 0).
-   *How do BOOT0, `nBOOT1` and the empty-flash check choose the boot memory,
-   and what does `MEMRMP` read after each?* Only main-flash boot exists here;
-   `MEM_MODE` 1 (system flash), 2 (FMC) and 6 (QUADSPI) have no memory behind
-   them and 3 is SRAM1, per `LL_SYSCFG_REMAP_*`.
-8. **`DBGMCU_IDCODE`.** *The `DEV_ID` of an L47x/L48x and the `REV_ID` of each
-   silicon revision.* The `l4` variant defaults to `0x415` — the example
-   value in an LL driver comment, masked — and to the F4's `0x1000`.
-   (`dev-id`/`rev-id` on the `dbgmcu` object.) *And are the DBGMCU registers
-   kept across a system reset, as on the F4 and the WB?* The model keeps them.
-9. **RCC reset values the SVD and the model disagree on.** *The reset values
-   of `AHB1ENR` (the SVD: `0x00000100`, `FLASHEN` set), `ICSCR`, and the six
-   `xxxSMENR` registers.* On the WB the manual overruled the SVD's `AHB1ENR`
-   (`docs/devices/stm32-clock-power.md`), so the SVD alone was not followed.
-10. **The oscillators.** 8 MHz HSE, 32 kHz LSI and 32.768 kHz LSE are the
-    HAL configuration template's values. *What does DS10198 give for the LSI,
-    and which HSE range does the part accept?* What the Nucleo actually feeds
-    HSE with is in its user manual, which was not read.
-11. **The LPUART.** *Does an L4's LPUART1 lack `GTPR` and `RTOR`, as the
-    WB's does?* The `f7` LPUART reads `GTPR` as zero on that assumption.
-12. **The wake-up pins.** *Which pad is each of `WKUP1`…`WKUP5`?* (DS10198.)
-    Not wired; and `st.pwr`'s low-power modes are the WB variant's alone.
-13. **The USB OTG FS instance.** `usb.dwc2` documents the F4's block from
-    RM0090 §34. The header shows an L4 `GCCFG` with battery-charging
-    detection and `VBDEN`, which the F4's has not. *How many endpoints and
-    host channels, how deep a FIFO, and which core ID does the L476's
-    instance have?* Then it can be placed at `0x50000000` on vector 67.
-14. **TIM15–17's shape.** They are `advanced` timers with two and one
-    channels because `TIM_TypeDef` gives every timer `RCR` and `BDTR`, as the
-    WB board reasons for TIM16/17. *Which of the advanced timer's features
-    does each really have, and what do `OR1`/`OR2`/`OR3` select?*
-15. **The vector table.** The 82 positions are `IRQn_Type`'s. *Does RM0351's
-    vector table agree, and is position 79 reserved on an L476?*
+| Question | Answer, and where | Change |
+| --- | --- | --- |
+| GPIO reset values | RM0351 §8.5.1: "Reset value: 0xABFF FFFF (for port A)", "0xFFFF FEBF (for port B)", "On STM32L47x/L48x: Reset value: 0xFFFF FFFF (for ports C..G)", "0x0000 000F (for port H)". §8.5.3: "0x0C00 0000 (for port A)", "0x0000 0000 (for the other ports)". §8.5.4: "0x6400 0000 (for port A)", "0x0000 0100 (for port B)" | The first pass had `GPIOA_OSPEEDR` zero, `GPIOB_OSPEEDR` `0xC0` (the SVD's) and port H all analog: all three were wrong and are fixed. The SVD's floating-input `MODER` values are not the manual's |
+| `ASCR` | §8.5.12: "Address offset: 0x2C", "Reset value: 0x0000 0000"; §8.4.6: "The frozen registers are GPIOx_MODER, GPIOx_OTYPER, GPIOx_OSPEEDR, GPIOx_PUPDR, GPIOx_AFRL and GPIOx_AFRH" | none: as modelled |
+| Pins on the LQFP64 | DS10198 Figure 16 ("STM32L476Rx LQFP64 pinout"): PA0–15, PB0–15, PC0–15, PD2, PH0, PH1 — 51, Table 2's GPIO count for the L476Rx | none; documented |
+| Memory map | RM0351 Figure 3: SRAM2 at `0x1000 0000`–`0x1000 8000` only (the `0x2004 0000` alias is "On STM32L49x/L4Ax devices"); Table 8: system memory "0x1FFF 0000 - 0x1FFF 6FFF 28 K", "0x1FFF 7000 - 0x1FFF 73FF 1K OTP area", option bytes "0x1FFF 7800 - 0x1FFF 780F". DS10198 §3.5: "96 Kbyte mapped at address 0x2000 0000 (SRAM1)", "32 Kbyte located at address 0x1000 0000 with hardware parity check (SRAM2)"; Table 134: "G = 1 MB of flash memory" | the OTP area is now mapped, blank |
+| EXTI lines 16–39 | RM0351 Table 62: 16 PVD, 17 OTG FS wakeup (direct), 18 "RTC alarms", 19 "RTC tamper or timestamp or CSS_LSE", 20 "RTC wakeup timer", 21/22 COMP1/2, 23–25 I2C1–3 wakeup (direct), 26–30 USART1–3 and UART4/5 wakeup (direct), 31 LPUART1, 32/33 LPTIM1/2, 34 SWPMI1 (direct), 35–38 PVM1–4, 39 LCD (direct). §14.5.1: `EXTI_IMR1` "Reset value: 0xFF82 0000", every bit `rw`; §14.5.7: "0x0000 0087 for STM32L47x/L48x devices" | the masks now reset to those values and stay writable (a `st.exti` change); the RTC wiring was right |
+| DMA request map | RM0351 Table 46 (DMA1), `CxS` 0010: "USART3_TX USART3_RX USART1_TX USART1_RX USART2_RX USART2_TX" on channels 2–7; 0011: "I2C3_TX I2C3_RX I2C2_TX I2C2_RX I2C1_TX I2C1_RX". Table 47 (DMA2), 0010: UART5_TX, UART5_RX, UART4_TX, –, UART4_RX, USART1_TX, USART1_RX; 0100: LPUART1 TX/RX on 6/7; 0101: I2C1_RX/TX on 6/7; 0111: SDMMC1 on 4 and 5 | 24 request wires added; timers left out (above) |
+| Boot and `MEM_MODE` | RM0351 Table 4: BOOT0 = 0 "Main Flash memory is selected as boot area"; §9.2.1: "000: Main Flash memory", "001: System Flash memory", "010: FMC bank 1", "011: SRAM1", "110: QUADSPI memory", and `MEMRMP` "Reset value: 0x0000 000X (X is the memory mode selected by the BOOT0 pin and BOOT1" | none: the LL driver's encodings were the manual's |
+| `DBGMCU_IDCODE` and reset | RM0351 §48.6.1: "0x415 for STM32L47x/L48x devices"; `REV_ID` "0x1000: Rev 1", "0x1001: Rev 2", "0x1003: Rev 3", "0x1007: Rev 4". §48.16.3–6: "Power on reset (POR): 0x0000 0000", "System reset: not affected" | none: the guesses were right, and are now citations |
+| RCC reset values | RM0351 §6.4.16: `RCC_AHB1ENR` "Reset value: 0x0000 0100"; §6.4.22–§6.4.27 for the six `SMENR` words | `st.rcc`'s `l4` variant now resets to them. (Rev 11 titles §6.4.22 "Backup domain control register (RCC_BDCR)"; its offset, `0x68`, and its bits are `AHB1SMENR`'s) |
+| The LSI | DS10198 Table 61: `fLSI` 31.04 to 32.96 kHz at 3.0 V, 30 °C | none: 32 kHz |
+| The LPUART | RM0351 §41.7 lists `CR1`, `CR2`, `CR3`, `BRR`, `RQR`, `ISR`, `ICR`, `RDR`, `TDR`; §41.7.4: "Bits 19:0 BRR[19:0]" | none: as modelled |
+| Base addresses | RM0351 Table 1 has a row for every placed peripheral, and each base agrees with the header (e.g. "0x4000 0000 - 0x4000 03FF 1 KB TIM2", "0x4000 5C00- 0x4000 5FFF 1 KB I2C3") | none |
+| The vector table | RM0351 Table 61 agrees with `IRQn_Type` at every position the board wires; position 79 is "AES" (the L48x's) | none |
+
+## Not verified against the manual
+
+Taken from the header, a driver or an existing model without the
+corresponding section being read:
+
+- **Every register layout inside a placed peripheral.** The check above was
+  of the board — where things are, what resets to what, which line goes
+  where. The classes' own register maps (`st.tim`, `st.usart`, `st.i2c-v2`,
+  `stm32.spi`, `stm32.sdio`, `st.rtc`, `st.iwdg`, `st.wwdg`, `st.crc`,
+  `st.rng`, `st.flash`, `st.pwr`, `st.syscfg`, `st.dma`) rest on their
+  authors' reading, mostly of RM0351 rev 9, and were not re-read against
+  Rev 11.
+- **TIM15, TIM16 and TIM17's feature sets** and the `OR1`/`OR2`/`OR3`
+  registers: the timer chapters were not read. They are `advanced` timers
+  with two and one channels because `TIM_TypeDef` gives every timer `RCR`
+  and `BDTR`.
+- **The timer rows of Tables 46 and 47** (see "not modelled").
+- **The wake-up pins.** DS10198 Table 16 gives `WKUP1` on PA0 legibly; the
+  pads of `WKUP2`…`WKUP5` could not be read reliably from the extract.
+  Nothing is wired to them, since `st.pwr`'s `l4` variant has no wake-up
+  inputs.
+- **The HSE.** 8 MHz is `HSE_VALUE` in ST's HAL template. The range the part
+  accepts (DS10198) and what the Nucleo feeds it with (its user manual) were
+  not read.
+- **The USB OTG FS instance.** RM0351's OTG chapter was not read against
+  `usb.dwc2`, which is why it is not placed.
+- **`SYSCFG_CFGR1` and the other SYSCFG reset values**, `PWR`'s, and the
+  flash option bytes' factory values: the models' own.
+- **The package code.** `0` for LQFP64 is `LL_UTILS_PACKAGETYPE_LQFP64`; the
+  manual's package data register section was not read.
 
 ## Proof
 
@@ -241,14 +232,15 @@ place to change is given where it is one line.
   handlers and toggles PA5 on each update; one calls for `SYSRESETREQ` once
   and comes back up to find `RCC_CSR` reading `SFTRSTF | PINRSTF`. From the
   host, over the board's bus: the memory map and the factory signature; a
-  GPIO port deaf until `AHB2ENR` clocks it, then `BSRR`/`BRR`/`ASCR`; the
-  IWDG's reset reaching `RCC_CSR`; the HSI16 → PLL → 80 MHz switch, with
+  GPIO port deaf until `AHB2ENR` clocks it, then `BSRR`/`BRR`/`ASCR`, and
+  every port's reset values; the IWDG's reset reaching `RCC_CSR`; the HSI16 → PLL → 80 MHz switch, with
   TIM2 counting twenty times faster afterwards; a pin edge through SYSCFG's
-  `EXTICR` into EXTI; DMA1 copying from SRAM1 to SRAM2; and I2C1–3, SPI1–3,
-  SDMMC1 and LPUART1 gated and taking an init.
+  `EXTICR` into EXTI; DMA1 copying from SRAM1 to SRAM2; USART2 receiving
+  into a circular DMA ring on DMA1 channel 6, and only once `CSELR` selects
+  request 2; and I2C1–3, SPI1–3, SDMMC1 and LPUART1 gated and taking an
+  init.
 - `machine::catalog`'s `every_shipped_machine_realizes` and
   `every_shipped_machine_resumes_from_its_own_snapshot` include the board.
 - There is **no vendor-HAL test yet**, which the U5 and WB boards have. ST's
   L4 HAL built for this part and run to a checked console line is the next
-  proof worth having, and the one most likely to find what the list above
-  has wrong.
+  proof worth having.
