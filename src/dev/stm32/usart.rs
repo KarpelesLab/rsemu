@@ -196,7 +196,7 @@ use crate::core::sched::{AccessKind, LazyHandle};
 use crate::core::sched::{Budget, Consumed};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicU8, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
@@ -586,6 +586,20 @@ struct Driven {
     driving: u32,
 }
 
+impl Driven {
+    /// [`Driven::word`] for levels that are not known.
+    const UNKNOWN: u8 = 0x80;
+
+    /// `levels` as one byte, a bit per pin, for [`Registers::driven_word`].
+    /// Never [`Driven::UNKNOWN`].
+    fn word(levels: [Level; 3]) -> u8 {
+        levels
+            .iter()
+            .enumerate()
+            .fold(0, |word, (n, level)| word | u8::from(level.is_high()) << n)
+    }
+}
+
 /// The register block, as something an address space can dispatch to.
 struct Registers {
     state: Mutex<State>,
@@ -604,6 +618,9 @@ struct Registers {
     /// What the three pins above were last driven to. A leaf: held across a
     /// comparison and a store, never across a `set`.
     driven: Mutex<Driven>,
+    /// [`Driven::levels`] again, for the refresh that has nothing to say
+    /// ([`Driven::word`]): written only with `driven` held, read without it.
+    driven_word: AtomicU8,
     /// `RCC_APB1ENR.USART2EN` and `RCC_APB1RSTR.USART2RST`, as a board's wires
     /// deliver them.
     gate: ClockGate,
@@ -1067,14 +1084,36 @@ impl Registers {
     fn drive_pins(&self, force: bool) {
         let levels = {
             let mut state = self.state.lock();
-            state.irq = self.irq_pending(&state);
-            let (rx, tx) = self.dma_requests(&state);
-            [
-                Level::from_bool(state.irq),
-                Level::from_bool(rx),
-                Level::from_bool(tx),
-            ]
+            self.pin_levels(&mut state)
         };
+        self.drive(levels, force);
+    }
+
+    /// What the three output pins should be at — interrupt, receive request,
+    /// transmit request — recording the first in [`State::irq`]. The half of a
+    /// refresh that belongs inside the critical section.
+    fn pin_levels(&self, state: &mut State) -> [Level; 3] {
+        state.irq = self.irq_pending(state);
+        let (rx, tx) = self.dma_requests(state);
+        [
+            Level::from_bool(state.irq),
+            Level::from_bool(rx),
+            Level::from_bool(tx),
+        ]
+    }
+
+    /// Put `levels` on the pins, unless they are there already and `force`
+    /// does not insist. The half of a refresh that is an outward call:
+    /// **no lock held**.
+    fn drive(&self, levels: [Level; 3], force: bool) {
+        // The same question the locked test below asks, of a copy that is
+        // only ever written under that lock: it is equal exactly when
+        // `driven.levels == Some(levels)` at some instant `driven` was free,
+        // which is an instant this call could have taken the lock at. A
+        // polling loop's refresh therefore costs a load, not a lock.
+        if !force && self.driven_word.load(Ordering::Relaxed) == Driven::word(levels) {
+            return;
+        }
         let (generation, alone) = {
             let mut driven = self.driven.lock();
             if !force && driven.levels == Some(levels) {
@@ -1087,6 +1126,7 @@ impl Registers {
             // pins hold afterwards, so neither records it and the next
             // refresh is whole.
             driven.levels = None;
+            self.driven_word.store(Driven::UNKNOWN, Ordering::Relaxed);
             driven.generation = driven.generation.wrapping_add(1);
             let alone = driven.driving == 0;
             driven.driving += 1;
@@ -1105,6 +1145,26 @@ impl Registers {
         driven.driving -= 1;
         if alone && driven.generation == generation {
             driven.levels = Some(levels);
+            self.driven_word
+                .store(Driven::word(levels), Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the receiver would take a byte from the host: it is enabled
+    /// and has room.
+    fn receiver_free(&self, state: &State) -> bool {
+        if !self.enabled(state) || state.cr1 & CR1_RE == 0 {
+            return false;
+        }
+        if self.variant == Variant::U5 {
+            // Full: the byte stays on the host's side, as below.
+            state.rxq.len() < Registers::depth(state)
+        } else {
+            // While the register is still full the byte stays on the host's
+            // side of the seam rather than being taken and dropped. An
+            // overrun is what happens to a byte the *line* delivered, and
+            // the host queue is not the line.
+            state.sr & SR_RXNE == 0
         }
     }
 
@@ -1112,23 +1172,8 @@ impl Registers {
     ///
     /// Returns whether anything moved.
     fn poll_receiver(&self) -> bool {
-        {
-            let state = self.state.lock();
-            if !self.enabled(&state) || state.cr1 & CR1_RE == 0 {
-                return false;
-            }
-            if self.variant == Variant::U5 {
-                if state.rxq.len() >= Registers::depth(&state) {
-                    // Full: the byte stays on the host's side, as below.
-                    return false;
-                }
-            } else if state.sr & SR_RXNE != 0 {
-                // The register is still full, so the byte stays on the host's
-                // side of the seam rather than being taken and dropped. An
-                // overrun is what happens to a byte the *line* delivered, and
-                // the host queue is not the line.
-                return false;
-            }
+        if !self.receiver_free(&self.state.lock()) {
+            return false;
         }
         // The port's lock is a leaf and this device's is `LockRank::DEVICE`,
         // so taking one inside the other would be the ranked order — but it
@@ -1318,8 +1363,7 @@ impl Registers {
     }
 
     /// Read one register. Returns the value.
-    fn read_register(&self, offset: u64, debug: bool) -> u32 {
-        let mut state = self.state.lock();
+    fn read_register(&self, state: &mut State, offset: u64, debug: bool) -> u32 {
         match (self.variant, offset) {
             (Variant::F4, 0x00) => {
                 let sr = state.sr;
@@ -1330,7 +1374,7 @@ impl Registers {
                 }
                 sr
             }
-            (Variant::F4, 0x04) => self.read_data(&mut state, debug),
+            (Variant::F4, 0x04) => self.read_data(state, debug),
             (Variant::F4, 0x08) => state.brr,
             (Variant::F4, 0x0c) => state.cr1,
             (Variant::F4, 0x10) => state.cr2,
@@ -1345,7 +1389,7 @@ impl Registers {
             (Variant::U5, 0x14) => state.rtor,
             // `RQR` is write-only.
             (Variant::U5, 0x18) => 0,
-            (Variant::U5, 0x1c) => self.isr(&state),
+            (Variant::U5, 0x1c) => self.isr(state),
             (Variant::U5, 0x2c) => state.presc,
             (Variant::U5, 0x30) => state.autocr,
 
@@ -1360,7 +1404,7 @@ impl Registers {
             // "The USART_ICR register should be written only …"; it reads as
             // zero.
             (Variant::F7 | Variant::U5, 0x20) => 0,
-            (Variant::F7 | Variant::U5, 0x24) => self.read_data(&mut state, debug),
+            (Variant::F7 | Variant::U5, 0x24) => self.read_data(state, debug),
             // `TDR` is write-only in effect; a read returns what was last put
             // there, which is what the part does and what nothing relies on.
             (Variant::F7 | Variant::U5, 0x28) => u32::from(state.tdr),
@@ -1470,19 +1514,36 @@ impl MemOps for Registers {
             // Up to the instant of the access: a frame that has ended by now
             // has landed, and one that has not, has not.
             self.sync(attrs);
-        } else if !attrs.debug {
-            // A byte the host has delivered should be visible the instant
-            // firmware looks, not one scheduler tick later.
-            self.poll_receiver();
         }
-        // A narrow read is a word read at the APB side, side effects and all
-        // (a byte read of `RDR` consumes the character); the access gets its
-        // own lanes of it.
-        let value = self.read_register(offset & !3, attrs.debug);
+        // One critical section for the three things a read does to the
+        // registers — take what the host has delivered, read, and work out
+        // what the pins should now say — where each used to take the lock for
+        // itself. Nothing ran between them that this excludes: the port is
+        // still asked with the lock released, and the pins are still driven
+        // after it.
+        let (value, levels) = {
+            let mut state = self.state.lock();
+            if !self.timed && !attrs.debug && self.receiver_free(&state) {
+                // A byte the host has delivered should be visible the instant
+                // firmware looks, not one scheduler tick later.
+                drop(state);
+                let byte = self.port.read_byte();
+                state = self.state.lock();
+                if let Some(byte) = byte {
+                    self.receive_frame(&mut state, byte);
+                }
+            }
+            // A narrow read is a word read at the APB side, side effects and
+            // all (a byte read of `RDR` consumes the character); the access
+            // gets its own lanes of it.
+            let value = self.read_register(&mut state, offset & !3, attrs.debug);
+            let levels = (!attrs.debug).then(|| self.pin_levels(&mut state));
+            (value, levels)
+        };
         let lane = (offset & 3) as usize;
         dst.copy_from_slice(&value.to_le_bytes()[lane..lane + dst.len()]);
-        if !attrs.debug {
-            self.refresh_irq();
+        if let Some(levels) = levels {
+            self.drive(levels, false);
         }
         Ok(())
     }
@@ -1657,6 +1718,7 @@ impl Usart {
             dma_rx: Mutex::with_rank(LockRank::WIRE, None),
             dma_tx: Mutex::with_rank(LockRank::WIRE, None),
             driven: Mutex::new(Driven::default()),
+            driven_word: AtomicU8::new(Driven::UNKNOWN),
             gate: ClockGate::new(),
             timed: false,
             smartcard_echo: false,
