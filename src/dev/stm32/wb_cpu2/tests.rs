@@ -345,6 +345,44 @@ fn clearing_c2boot_does_not_stop_cpu2_but_a_reset_does() {
     assert_eq!(rig.cpu2.run_state(), Run::Running);
 }
 
+/// The board declares `cpu2` before `pwr`, so a system reset reaches CPU2
+/// while `boot` still carries the previous boot's `C2BOOT`; the PWR's own
+/// reset drops it a moment later. CPU2 must stay held: booting here reads the
+/// last boot's reference table, and the firmware has not rebuilt its lists.
+#[test]
+fn a_reset_does_not_boot_cpu2_from_a_c2boot_the_same_reset_clears() {
+    let rig = Rig::new();
+    rig.boot();
+    assert_eq!(rig.cpu2.run_state(), Run::Running);
+    Device::reset(&rig.cpu2, ResetKind::Warm);
+    rig.cpu2.set_boot(false); // the PWR's reset, later in the same pass
+    rig.run(10 * BOOT);
+    assert_eq!(
+        rig.cpu2.run_state(),
+        Run::Halted,
+        "RM0434 §5.3: held until CPU1 sets C2BOOT again"
+    );
+    rig.cpu2.set_boot(true);
+    rig.run(BOOT);
+    assert_eq!(rig.cpu2.run_state(), Run::Running);
+}
+
+/// The other order, and a `boot` nothing clears: still high once the reset
+/// is over, so CPU2 boots at once.
+#[test]
+fn a_reset_boots_cpu2_when_boot_is_still_high_afterwards() {
+    let rig = Rig::new();
+    rig.boot();
+    Device::reset(&rig.cpu2, ResetKind::Warm);
+    assert_eq!(rig.cpu2.run_state(), Run::Halted);
+    rig.run(BOOT);
+    assert_eq!(rig.cpu2.run_state(), Run::Running);
+    // A fall after that boot was taken withdraws nothing.
+    rig.cpu2.set_boot(false);
+    rig.run(BOOT);
+    assert_eq!(rig.cpu2.run_state(), Run::Running);
+}
+
 // ---------------------------------------------------------------------------
 // The system channel
 // ---------------------------------------------------------------------------
