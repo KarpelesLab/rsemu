@@ -1810,6 +1810,9 @@ impl Registers {
 
     /// Simulate forward to `tick`: ready bits come true, `SWS` catches up.
     fn advance_to(&self, tick: u64) {
+        // Whether a deadline was reached, which is the only way this changes a
+        // register: everything else below moves `tick` and nothing more.
+        let mut fired = false;
         {
             let mut state = self.state.lock();
             if tick <= state.tick {
@@ -1818,6 +1821,7 @@ impl Registers {
             state.tick = tick;
             for (i, bit) in self.layout.ready.iter().enumerate() {
                 if state.ready_at[i] <= tick {
+                    fired = true;
                     state.ready_at[i] = NO_DEADLINE;
                     *state.word_mut(bit.reg) |= 1 << bit.rdy;
                     // The oscillator arriving is what raises the interrupt, so
@@ -1827,6 +1831,7 @@ impl Registers {
                 }
             }
             if state.switch_at <= tick {
+                fired = true;
                 state.switch_at = NO_DEADLINE;
                 let sws = state.switch_to;
                 let cfgr = state.word_mut(self.layout.cfgr);
@@ -1836,11 +1841,24 @@ impl Registers {
                 // "Set by hardware when the prescaler value is applied": every
                 // flag a write cleared comes back together. Setting a flag
                 // that was never cleared changes nothing.
+                fired = true;
                 state.presc_at = NO_DEADLINE;
                 *state.word_mut(WB_CFGR) |= WB_CFGR_FLAGS;
                 *state.word_mut(WB_EXTCFGR) |= WB_EXTCFGR_FLAGS;
             }
             self.republish(&state);
+        }
+        if !fired {
+            // Time passed and no register moved. Every pin and every rate is
+            // a function of the register file alone (`refresh_outputs`,
+            // `rates`), and whoever last changed it — a write, a reset, a
+            // load, an earlier deadline — refreshed both before returning, so
+            // doing it again would drive every net to the level it is at and
+            // publish the rates already published. The scheduler catches
+            // every lazily-advanced device up at the end of every round, and
+            // on a board with a hundred gate pins this was the largest single
+            // thing a round did.
+            return;
         }
         // Outward, after the critical section: the rates may have moved and a
         // consumer of `Clocks` is a stranger (`CLAUDE.md`, re-entrancy). So may
