@@ -47,6 +47,15 @@
 //! An LPUART has the same register file with a 20-bit `BRR` and no `GTPR` or
 //! `RTOR`; `lpuart = true` (with `variant = "u5"`) gives it exactly that.
 //!
+//! `lpuart = true` with `variant = "f7"` is the LPUART of the generation
+//! before the FIFO, an STM32L4x5/L4x6's `LPUART1`: the `f7` file with the
+//! same two differences. The 20-bit `BRR` and its `256 × fCK / baud` are
+//! `LPUART_BRR_MASK` (`0x000FFFFF`) and `LPUART_LPUARTDIV_FREQ_MUL` (256) in
+//! ST's L4 LL driver (`stm32l4xx_ll_lpuart.h` v1.13.6, BSD-3-Clause), whose
+//! code is not reproduced. That an L4's LPUART has no `GTPR` is carried over
+//! from the WB's (RM0434 §37), not read from RM0351, which was not available
+//! when this was written.
+//!
 //! The default is `"f4"`, because [`machines/stm32f407.machine`] is an F407
 //! and a property whose default matches the board it ships with is one fewer
 //! line in the file.
@@ -1329,6 +1338,9 @@ impl Registers {
 
             // The `u5` additions first; it shares the rest with the F7.
             (Variant::U5, 0x10 | 0x14) if self.lpuart => 0,
+            // An `f7` LPUART has no `GTPR` either (the `f7` file models no
+            // `RTOR` for anyone).
+            (Variant::F7, 0x10) if self.lpuart => 0,
             (Variant::U5, 0x14) => state.rtor,
             // `RQR` is write-only.
             (Variant::U5, 0x18) => 0,
@@ -1388,8 +1400,9 @@ impl Registers {
                 }
                 Registers::sync_fifo_flags(&mut state);
             }
-            (Variant::U5, 0x0c) if self.lpuart => state.brr = value & 0xf_ffff,
+            (Variant::F7 | Variant::U5, 0x0c) if self.lpuart => state.brr = value & 0xf_ffff,
             (Variant::U5, 0x10 | 0x14) if self.lpuart => {}
+            (Variant::F7, 0x10) if self.lpuart => {}
             (Variant::U5, 0x14) => state.rtor = value,
             (Variant::U5, 0x18) => {
                 if value & RQR_RXFRQ != 0 {
@@ -1589,9 +1602,10 @@ impl Usart {
         let timed = r.or_enum("timing", "tick", &["tick", "brr"])? == "brr";
         let smartcard_echo = r.or("smartcard-echo", false)?;
         r.finish()?;
-        if lpuart && variant != Variant::U5 {
+        if lpuart && variant == Variant::F4 {
             return Err(Error::Property(
-                "`lpuart` needs `variant = \"u5\"`: an LPUART is modelled on that register file only"
+                "`lpuart` needs `variant = \"f7\"` or `\"u5\"`: no part with the `f4` register \
+                 file has an LPUART"
                     .to_string(),
             ));
         }
@@ -1999,7 +2013,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "lpuart",
             kind: ValueKind::Bool,
             required: false,
-            summary: "an LPUART (20-bit BRR, no GTPR/RTOR); u5 only (default false)",
+            summary: "an LPUART (20-bit BRR, no GTPR/RTOR); f7 or u5 only (default false)",
         },
         PropertySpec {
             name: "timing",
@@ -3007,7 +3021,26 @@ mod tests {
             .with("lpuart", Value::from(true));
         assert!(Usart::new(&props).unwrap().is_lpuart());
         let props = Props::new().with("lpuart", Value::from(true));
-        assert!(Usart::new(&props).is_err(), "an LPUART is a u5");
+        assert!(Usart::new(&props).is_err(), "no f4 part has an LPUART");
+
+        // An L4's LPUART1: the `f7` file, `LPUART_BRR_MASK` wide, no `GTPR`.
+        let props = Props::new()
+            .with("variant", Value::from("f7"))
+            .with("lpuart", Value::from(true));
+        let lp = Usart::new(&props).unwrap();
+        assert!(lp.is_lpuart());
+        assert_eq!(lp.variant(), Variant::F7);
+        let f7 = &F7_MAP;
+        poke(&lp, f7.brr, 0xfff_ffff);
+        poke(&lp, GTPR, 0xffff);
+        assert_eq!(peek(&lp, f7.brr), 0xf_ffff, "twenty bits");
+        assert_eq!(peek(&lp, GTPR), 0);
+        // And a plain `f7` USART keeps sixteen and its `GTPR`.
+        let (plain, _port, _map) = wired(Variant::F7);
+        poke(&plain, f7.brr, 0xfff_ffff);
+        poke(&plain, GTPR, 0x1234);
+        assert_eq!(peek(&plain, f7.brr), 0xffff);
+        assert_eq!(peek(&plain, GTPR), 0x1234);
     }
 
     #[test]
