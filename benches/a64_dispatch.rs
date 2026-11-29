@@ -7,7 +7,7 @@
 //! because libtest's bench harness is nightly-only and this project is stable,
 //! and no `criterion` because the dependency policy is absolute.
 //!
-//! # Two tables, and the second one is why this file was written
+//! # Three tables, and the second one is why this file was written
 //!
 //! **The ladder** is what the other two cores measure — a dispatcher, a
 //! frontend and a host, driven directly, with the cache, the software TLB, the
@@ -30,6 +30,12 @@
 //! makes that visible rather than described — throughput against budget, per
 //! engine — and the flat left-hand end is the result. It is the row that would
 //! have caught the defect, which is the argument for it staying here.
+//!
+//! **The whole core** is the same route — `Cpu::run_budget`, every engine —
+//! at one budget and in the other unit: guest *instructions* per second,
+//! which is what `ROADMAP.md`'s phase-5 gate is written in and what the
+//! quantum table's bus accesses are not. It is also the only table every
+//! workload below appears in.
 //!
 //! # The ladder's configurations
 //!
@@ -119,6 +125,7 @@
 //! ```text
 //! cargo bench --features jit-x86,cpu-arm-a64-lift --bench a64_dispatch
 //! cargo bench --features jit-x86,cpu-arm-a64-lift --bench a64_dispatch -- --only paged,svc --tables core
+//! cargo bench --features jit-x86,cpu-arm-a64-lift --bench a64_dispatch -- --tables core --engines interp
 //! cargo bench --features jit-x86,cpu-arm-a64-lift --bench a64_dispatch -- --insns 20000000
 //! cargo bench --features jit-x86,cpu-arm-a64-lift --bench a64_dispatch -- --smoke
 //! ```
