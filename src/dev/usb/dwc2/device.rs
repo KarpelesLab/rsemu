@@ -1086,6 +1086,10 @@ impl UsbDevice for Dwc2Gadget {
         let Some(core) = self.core.upgrade() else {
             return;
         };
+        if !core.clock_gate().live() {
+            // No clock: nothing in the block can latch the event.
+            return;
+        }
         {
             let mut state = core.state.lock();
             state.dev.bus_reset();
@@ -1099,6 +1103,9 @@ impl UsbDevice for Dwc2Gadget {
         let Some(core) = self.core.upgrade() else {
             return;
         };
+        if !core.clock_gate().live() {
+            return;
+        }
         {
             let mut state = core.state.lock();
             state.dev.fnsof = u32::from(frame) & 0x3fff;
@@ -1111,6 +1118,10 @@ impl UsbDevice for Dwc2Gadget {
         let Some(core) = self.core.upgrade() else {
             return Status::NoDevice;
         };
+        if !core.clock_gate().live() {
+            // A core with no clock answers no token: the host sees silence.
+            return Status::NoDevice;
+        }
         let status = {
             let mut state = core.state.lock();
             accept_setup(&core, &mut state, endpoint, packet)
@@ -1123,6 +1134,9 @@ impl UsbDevice for Dwc2Gadget {
         let Some(core) = self.core.upgrade() else {
             return Completion::absent();
         };
+        if !core.clock_gate().live() {
+            return Completion::absent();
+        }
         let completion = {
             let mut state = core.state.lock();
             answer_in(&core, &mut state, endpoint, dst, true)
@@ -1135,6 +1149,9 @@ impl UsbDevice for Dwc2Gadget {
         let Some(core) = self.core.upgrade() else {
             return Completion::absent();
         };
+        if !core.clock_gate().live() {
+            return Completion::absent();
+        }
         let completion = {
             let mut state = core.state.lock();
             accept_out(&core, &mut state, endpoint, src)
@@ -1149,6 +1166,9 @@ impl UsbDevice for Dwc2Gadget {
         let Some(core) = self.core.upgrade() else {
             return Completion::absent();
         };
+        if !core.clock_gate().live() {
+            return Completion::absent();
+        }
         let mut state = core.state.lock();
         answer_in(&core, &mut state, endpoint, dst, false)
     }

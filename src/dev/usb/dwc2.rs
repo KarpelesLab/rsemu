@@ -182,6 +182,17 @@
 //! `docs/platforms/stm32l4.md`. Everything not listed there is the F4 model
 //! unchanged, and `variant = "f4"` — the default — is this file as it was.
 //!
+//! # The clock gate
+//!
+//! `enable` and `reset` are the two inputs a reset-and-clock controller
+//! drives: `RCC_AHB2ENR.OTGFSEN` and `RCC_AHB2RSTR.OTGFSRST` on an STM32. They
+//! follow the rules the STM32 peripherals' clock gate wrote down — an undrawn
+//! `enable` leaves the block clocked, a gated block reads zero, drops writes
+//! and counts nothing, `reset`'s rising edge puts the register file back —
+//! and are spelled out again in [`gate`] rather than imported, because that
+//! module lives behind the `dev-stm32-*` features and this controller is not
+//! an ST part.
+//!
 //! # Sources
 //!
 //! ST's **RM0090** (STM32F405/415/407/417/427/437/429/439 reference manual),
@@ -208,6 +219,7 @@
 //! Linux driver still was not opened, and no emulator's.
 
 pub mod device;
+pub mod gate;
 
 #[cfg(test)]
 mod tests;
@@ -224,7 +236,7 @@ use crate::bus::usb::{
     Completion, DeviceAddress, HCD_RANK, SetupPacket, Speed, Status, TransferType, UsbBus,
     UsbDevice, buses,
 };
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{AccessKind, LazyHandle};
@@ -232,7 +244,7 @@ use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region,
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::Width;
-use crate::core::wire::{Level, WireSource};
+use crate::core::wire::{Level, WireId, WireSource};
 use crate::machine::realize::Instance;
 
 /// The class name a machine description writes.
@@ -1185,6 +1197,8 @@ pub struct Dwc2 {
     params: Params,
     /// Which part's register map this is. Construction-time, never state.
     variant: Variant,
+    /// The `enable` and `reset` inputs. Wiring, not chip state.
+    gate: gate::ClockGate,
     state: Mutex<State>,
     /// Domain ticks simulated, published for the scheduler's lock-free
     /// question. Mirrors `State::ticks`.
@@ -1246,6 +1260,7 @@ impl Dwc2 {
             bus,
             params,
             variant,
+            gate: gate::ClockGate::new(),
             state: Mutex::with_rank(HCD_RANK, State::reset_for(params, variant)),
             ticks: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
@@ -1319,6 +1334,12 @@ impl Dwc2 {
     #[must_use]
     pub fn variant(&self) -> Variant {
         self.variant
+    }
+
+    /// The `enable` and `reset` inputs.
+    #[must_use]
+    pub fn clock_gate(&self) -> &gate::ClockGate {
+        &self.gate
     }
 
     /// Whether the transceiver is switched on.
@@ -1419,9 +1440,22 @@ impl Dwc2 {
         state.gusbcfg & USBCFG_FDMOD == 0
     }
 
-    /// Whether frames are happening at all.
+    /// Whether frames are happening at all, as far as the registers go.
     fn running(state: &State) -> bool {
         Dwc2::host_mode(state) && state.pcgcctl & 1 == 0
+    }
+
+    /// Whether frames are happening: the registers say so *and* the block has
+    /// its clock. A gated block counts nothing ([`gate`]).
+    fn ticking(&self, state: &State) -> bool {
+        Dwc2::running(state) && self.gate.live()
+    }
+
+    /// The gate moved: tell the scheduler whether there is a frame to wait
+    /// for. Called by [`gate`] with no lock held.
+    pub(crate) fn regate(&self) {
+        let state = self.state.lock();
+        self.publish(&state);
     }
 
     /// How many domain ticks one frame takes.
@@ -1435,7 +1469,7 @@ impl Dwc2 {
     /// Publish what the scheduler may ask for without taking a lock.
     fn publish(&self, state: &State) {
         self.ticks.store(state.ticks, Ordering::Relaxed);
-        let next = if Dwc2::running(state) {
+        let next = if self.ticking(state) {
             let ft = self.frame_ticks(state);
             (state.ticks / ft + 1).saturating_mul(ft)
         } else {
@@ -1479,7 +1513,7 @@ impl Dwc2 {
         loop {
             {
                 let mut state = self.state.lock();
-                if !Dwc2::running(&state) {
+                if !self.ticking(&state) {
                     state.ticks = state.ticks.max(target);
                     self.publish(&state);
                     return;
@@ -2745,6 +2779,11 @@ impl fmt::Debug for Dwc2Port {
 
 impl MemOps for Dwc2Port {
     fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        if !self.core.clock_gate().live() {
+            // No bus clock, or held in reset: the block answers, with nothing
+            // ([`gate`]). A debug read sees the same nothing.
+            return narrow_read(offset, 0, dst);
+        }
         self.core.sync_for(attrs);
         let value = self.core.read(offset, attrs.debug);
         if !attrs.debug {
@@ -2766,6 +2805,10 @@ impl MemOps for Dwc2Port {
         let Some(value) = word_write(src) else {
             return Err(BusError::BadAccess);
         };
+        if !self.core.clock_gate().live() {
+            // "Accesses are not effective": the write is lost ([`gate`]).
+            return Ok(());
+        }
         self.core.sync_for(attrs);
         let after = self.core.write(offset, value);
         self.core.act(after);
@@ -2851,6 +2894,12 @@ impl Device for Dwc2Controller {
 
     fn announce(&self, _port: &str) {
         self.core.refresh_irq();
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        // `enable` and `reset`; `irq` is an output and the block has no other
+        // input.
+        gate::sink(&self.core, port, sources)
     }
 
     // -- lazily advanced (`ROADMAP.md` §4.2) ---------------------------------
@@ -2991,6 +3040,8 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("cid", ValueKind::Uint).range(0, u64::from(u32::MAX)))
         .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4"]))
         .port(pin::IRQ, PortDir::Out)
+        .port(gate::ENABLE_PIN, PortDir::In)
+        .port(gate::RESET_PIN, PortDir::In)
         .region("")
         .region("regs")
 }
