@@ -1304,6 +1304,34 @@ fn the_u5_variant_is_a_property() {
     );
 }
 
+#[test]
+fn an_l4_resets_with_the_flash_clock_on_and_every_sleep_enable_set() {
+    // RM0351 Rev 11 §6.4.16: `RCC_AHB1ENR` "Reset value: 0x0000 0100";
+    // §6.4.22–§6.4.27 for the STM32L47x/L48x `xxxSMENR` reset values.
+    let rcc = l4();
+    assert_eq!(peek(&rcc, 0x48), 0x0000_0100, "AHB1ENR: FLASHEN");
+    for (offset, value) in [
+        (0x68, 0x0001_1303),
+        (0x6c, 0x0005_32ff),
+        (0x70, 0x0000_0101),
+        (0x78, 0xf2fe_ca3f),
+        (0x7c, 0x0000_0025),
+        (0x80, 0x0167_7c01),
+    ] {
+        assert_eq!(peek(&rcc, offset), value, "SMENR at {offset:#x}");
+    }
+    // The other enable words reset clear, and a system reset puts all of it
+    // back.
+    for offset in [0x4c, 0x50, 0x58, 0x5c, 0x60] {
+        assert_eq!(peek(&rcc, offset), 0, "{offset:#x}");
+    }
+    poke(&rcc, 0x48, 0);
+    poke(&rcc, 0x68, 0);
+    Device::reset(&rcc, ResetKind::Warm);
+    assert_eq!(peek(&rcc, 0x48), 0x0000_0100);
+    assert_eq!(peek(&rcc, 0x68), 0x0001_1303);
+}
+
 // ---------------------------------------------------------------------------
 // The WB (RM0434; ST CMSIS `stm32wb55xx.h`, `RCC_TypeDef`; reset values from
 // ST's `STM32WB55_CM4.svd`)
