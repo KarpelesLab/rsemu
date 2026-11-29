@@ -558,6 +558,24 @@ impl State {
 // The register block
 // ---------------------------------------------------------------------------
 
+/// What [`Registers::refresh_irq`] knows about the three output pins.
+///
+/// Derived state: it describes the nets, not the USART, and is never
+/// serialized.
+#[derive(Debug, Default)]
+struct Driven {
+    /// The interrupt, receive-request and transmit-request levels the last
+    /// refresh to run alone left on the pins, or `None` when that is not
+    /// known — nothing has been driven yet, a refresh is in flight, or two
+    /// overlapped.
+    levels: Option<[Level; 3]>,
+    /// Counts refreshes that reached the pins, so one that was overtaken by
+    /// another can tell.
+    generation: u64,
+    /// Refreshes currently between their first `set` and their last.
+    driving: u32,
+}
+
 /// The register block, as something an address space can dispatch to.
 struct Registers {
     state: Mutex<State>,
@@ -573,6 +591,9 @@ struct Registers {
     dma_rx: Mutex<Option<WireSource>>,
     /// The transmit DMA request output, if a board wired one.
     dma_tx: Mutex<Option<WireSource>>,
+    /// What the three pins above were last driven to. A leaf: held across a
+    /// comparison and a store, never across a `set`.
+    driven: Mutex<Driven>,
     /// `RCC_APB1ENR.USART2EN` and `RCC_APB1RSTR.USART2RST`, as a board's wires
     /// deliver them.
     gate: ClockGate,
@@ -1010,22 +1031,70 @@ impl Registers {
     /// Called with **no lock held**: a sink is free to call back into this
     /// device, and the re-entrancy contract is that outward calls happen after
     /// the critical section rather than inside it.
+    ///
+    /// # When there is nothing to say
+    ///
+    /// A pin already at its level is not delivered ([`Wire::set`] returns
+    /// before touching a sink), so a refresh that finds all three levels
+    /// where the last one left them changes nothing — and that is nearly
+    /// every call, because every guest read of a register ends in one and a
+    /// firmware that polls a status flag reads it in a loop. Those return
+    /// before a pin's lock is taken.
+    ///
+    /// [`Wire::set`]: crate::core::wire::Wire::set
     fn refresh_irq(&self) {
-        let (level, rx, tx) = {
+        self.drive_pins(false);
+    }
+
+    /// [`Registers::refresh_irq`] without the shortcut: for a caller that
+    /// knows something this device does not about what its nets hold — a pin
+    /// just connected, a realize sweep, a snapshot whose wire levels are
+    /// restored behind its back.
+    fn redrive(&self) {
+        self.drive_pins(true);
+    }
+
+    fn drive_pins(&self, force: bool) {
+        let levels = {
             let mut state = self.state.lock();
             state.irq = self.irq_pending(&state);
             let (rx, tx) = self.dma_requests(&state);
-            (
+            [
                 Level::from_bool(state.irq),
                 Level::from_bool(rx),
                 Level::from_bool(tx),
-            )
+            ]
         };
-        for (pin, level) in [(&self.irq, level), (&self.dma_rx, rx), (&self.dma_tx, tx)] {
+        let (generation, alone) = {
+            let mut driven = self.driven.lock();
+            if !force && driven.levels == Some(levels) {
+                return;
+            }
+            // Unknown from the first `set` below until this refresh has
+            // finished by itself. A sink may call back in and drive newer
+            // levels half way through this one, which then goes on to write
+            // its older ones over the rest; neither of the two knows what the
+            // pins hold afterwards, so neither records it and the next
+            // refresh is whole.
+            driven.levels = None;
+            driven.generation = driven.generation.wrapping_add(1);
+            let alone = driven.driving == 0;
+            driven.driving += 1;
+            (driven.generation, alone)
+        };
+        for (pin, level) in [&self.irq, &self.dma_rx, &self.dma_tx]
+            .into_iter()
+            .zip(levels)
+        {
             let source = pin.lock().clone();
             if let Some(source) = source {
                 source.set(level);
             }
+        }
+        let mut driven = self.driven.lock();
+        driven.driving -= 1;
+        if alone && driven.generation == generation {
+            driven.levels = Some(levels);
         }
     }
 
@@ -1572,6 +1641,7 @@ impl Usart {
             irq: Mutex::with_rank(LockRank::WIRE, None),
             dma_rx: Mutex::with_rank(LockRank::WIRE, None),
             dma_tx: Mutex::with_rank(LockRank::WIRE, None),
+            driven: Mutex::new(Driven::default()),
             gate: ClockGate::new(),
             timed: false,
             smartcard_echo: false,
@@ -1661,7 +1731,8 @@ impl Usart {
     /// Connect the interrupt output.
     pub fn connect_irq(&self, source: WireSource) {
         *self.regs.irq.lock() = Some(source);
-        self.regs.refresh_irq();
+        // Whole: the pin just connected has never been driven.
+        self.regs.redrive();
     }
 }
 
@@ -1793,7 +1864,9 @@ impl Device for Usart {
                 self.regs.publish(&guard);
             }
         }
-        self.regs.refresh_irq();
+        // Whole: the machine restores the nets' own levels after the devices,
+        // and what this device last drove says nothing about a snapshot's.
+        self.regs.redrive();
         Ok(())
     }
 
@@ -1816,13 +1889,17 @@ impl Device for Usart {
             }
         };
         *pin.lock() = Some(source);
-        self.regs.refresh_irq();
+        // Whole: the pin just connected has never been driven.
+        self.regs.redrive();
         Ok(())
     }
 
     fn announce(&self, port: &str) {
         if matches!(port, IRQ_PIN | DMA_RX_PIN | DMA_TX_PIN) {
-            self.regs.refresh_irq();
+            // Whole: the realize sweep runs after a snapshot has put the
+            // nets' levels back, which is exactly when what this device last
+            // drove is not what they hold.
+            self.regs.redrive();
         }
     }
 
