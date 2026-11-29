@@ -4147,6 +4147,20 @@ harness          = false
 required-features = ["cpu-arm-aprofile"]
 
 [[bench]]
+# How fast the M-profile interpreter runs -- the core behind every STM32 board
+# -- in guest instructions and guest cycles per wall second, through both of its
+# doors (`ArmV7m::step` and the scheduler's `run_budget`), and then inside a
+# whole `stm32wb55` where the scheduler and the device models are in the loop
+# too (that table needs `machine-stm32wb55`, and is left out without it). There
+# is no mechanism ladder because there is no IR frontend for this core; the
+# line it is measured against is real time for a 60-70 MHz part, 70 M guest
+# cycles a second. `harness = false` for the reason the other dispatch
+# benchmarks give.
+name             = "v7m_dispatch"
+harness          = false
+required-features = ["std", "cpu-arm-v7m"]
+
+[[bench]]
 # What the software TLB and the block cache bought, measured one mechanism at a
 # time (ROADMAP.md §9.1). `harness = false` for the same reason the frame-time
 # benchmark gives — libtest's bench harness is nightly-only and this project is
