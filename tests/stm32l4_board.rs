@@ -22,7 +22,11 @@
 //! * DMA1 copies memory to memory, and USART2's receive request reaches DMA1
 //!   channel 6 only when `CSELR` selects it (RM0351 Table 46);
 //! * the serial buses, the card host and LPUART1 take the init a HAL gives
-//!   them.
+//!   them;
+//! * the FMC's registers are at `0xA0000000` and its bank 1 at `0x60000000`,
+//!   and an 8080-style panel an embedder maps behind NE1 sees exactly the
+//!   command and data cycles the firmware makes — after `FMCEN` and `MBKEN`,
+//!   and not before (RM0351 §16).
 //!
 //! Every address and bit number below is `stm32l476xx.h`'s (cmsis-device-l4
 //! v1.7.5, Apache-2.0); reset values and tables are RM0351 Rev 11's, cited
@@ -1437,4 +1441,222 @@ mod otg_fs {
         wr(&m, GCCFG, 0x21_0000);
         assert!(bus.connected(0));
     }
+}
+
+// ---------------------------------------------------------------------------
+// The FMC: registers at 0xA0000000, bank 1 at 0x60000000, and an 8080-style
+// panel on the far side of NE1.
+// ---------------------------------------------------------------------------
+
+/// One cycle on the FMC's external bus, as the device on it saw it: the
+/// offset within bank 1 (HADDR[27:0]), the width in bytes, and the data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FmcCycle {
+    Read { at: u64, len: usize },
+    Write { at: u64, len: usize, value: u64 },
+}
+
+/// What an embedder maps into `fmcbus`: here, a recorder that answers every
+/// read with `0x9488`.
+#[derive(Debug, Default)]
+struct FmcFarEnd {
+    seen: std::sync::Mutex<Vec<FmcCycle>>,
+}
+
+impl FmcFarEnd {
+    fn take(&self) -> Vec<FmcCycle> {
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+}
+
+impl rsemu::core::space::MemOps for FmcFarEnd {
+    fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> rsemu::core::space::MemResult {
+        self.seen.lock().unwrap().push(FmcCycle::Read {
+            at: offset,
+            len: dst.len(),
+        });
+        for (slot, byte) in dst.iter_mut().zip(0x9488u16.to_le_bytes()) {
+            *slot = byte;
+        }
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, src: &[u8], _attrs: MemAttrs) -> rsemu::core::space::MemResult {
+        let mut bytes = [0u8; 8];
+        bytes[..src.len()].copy_from_slice(src);
+        self.seen.lock().unwrap().push(FmcCycle::Write {
+            at: offset,
+            len: src.len(),
+            value: u64::from_le_bytes(bytes),
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn the_fmc_drives_an_8080_panel_on_ne1_once_it_is_clocked_and_enabled() {
+    use rsemu::core::error::BusError;
+    use rsemu::core::space::Region;
+
+    // RM0351 §6.4.18: "Address offset: 0x50", "Bit 0 FMCEN".
+    const RCC_AHB3ENR: u64 = RCC + 0x50;
+    // Figure 3: "FMC registers" at "0xA000 0000"; `FMC_R_BASE`.
+    const FMC_BCR1: u64 = 0xA000_0000;
+    const FMC_BTR1: u64 = 0xA000_0004;
+    const FMC_BCR2: u64 = 0xA000_0008;
+    const FMC_BWTR1: u64 = 0xA000_0104;
+    // Figure 37: bank 1 at "0x6000 0000"; `FMC_BANK1_1`, `FMC_BANK1_2`.
+    const NE1: u64 = 0x6000_0000;
+    const NE2: u64 = 0x6400_0000;
+    // The panel's D/CX on FMC_A16. Sixteen data lines, so the pin is HADDR
+    // bit 17 (Table 67: "HADDR[25:1] >> 1").
+    const LCD_CMD: u64 = NE1;
+    const LCD_DATA: u64 = NE1 + 0x0002_0000;
+
+    let (m, _console) = boot(&IDLE);
+    let mem = m.space("mem").expect("the memory space");
+    let rd16 = |addr: u64| mem.read(addr, Width::U16, MemAttrs::DEFAULT);
+    let wr16 = |addr: u64, value: u64| mem.write(addr, Width::U16, value, MemAttrs::DEFAULT);
+
+    // The embedder's half: its own device on the external bus, behind NE1.
+    let panel = Arc::new(FmcFarEnd::default());
+    m.space("fmcbus")
+        .expect("the board declares the FMC's external bus")
+        .topology()
+        .map(
+            Region::io(
+                "panel",
+                1 << 26,
+                Arc::clone(&panel) as Arc<dyn rsemu::core::space::MemOps>,
+            ),
+            0,
+        )
+        .expect("the panel maps at NE1");
+
+    // No `RCC_AHB3ENR.FMCEN`: the registers read zero and keep nothing, and
+    // the window is shut (this model's choice; the manual is silent).
+    assert_eq!(rd(&m, FMC_BCR1), 0, "the FMC is gated");
+    wr(&m, FMC_BCR1, 0x1011);
+    assert!(wr16(LCD_CMD, 0x2c).is_err());
+    assert!(panel.take().is_empty());
+
+    wr(&m, RCC_AHB3ENR, rd(&m, RCC_AHB3ENR) | 1);
+    // RM0351 §16.6.6: "Reset value: 0x0000 30DB, 0x0000 30D2, …" and BTRx,
+    // BWTRx "0x0FFF FFFF".
+    assert_eq!(rd(&m, FMC_BCR1), 0x0000_30DB, "the gated write was lost");
+    assert_eq!(rd(&m, FMC_BCR2), 0x0000_30D2);
+    assert_eq!(rd(&m, FMC_BTR1), 0x0FFF_FFFF);
+    assert_eq!(rd(&m, FMC_BWTR1), 0x0FFF_FFFF);
+    assert!(try_rd(&m, 0xA000_0120).is_none(), "past BWTR4");
+    assert!(try_rd(&m, 0x8000_0000).is_none(), "bank 3 is not mapped");
+
+    // "After reset Bank1 is enabled, all others are disabled. Accessing a
+    // disabled bank causes an ERROR on AHB bus."
+    assert_eq!(wr16(NE2, 0x2c), Err(BusError::Unassigned));
+    assert_eq!(rd16(NE2), Err(BusError::Unassigned));
+    assert!(panel.take().is_empty());
+
+    // What `FMC_NORSRAM_Init` does first: the bank off while it is set up.
+    // The same command write now goes nowhere and faults.
+    wr(&m, FMC_BCR1, rd(&m, FMC_BCR1) & !1);
+    assert_eq!(wr16(LCD_CMD, 0x2c), Err(BusError::Unassigned));
+    assert_eq!(wr16(LCD_DATA, 0xf800), Err(BusError::Unassigned));
+    assert!(panel.take().is_empty(), "nothing reached the panel");
+
+    // An SRAM-type bank, sixteen data lines, writes enabled, still off:
+    // MTYP = 00, MWID = 01, WREN. Then the timing — ADDSET 1, DATAST 5,
+    // BUSTURN 0 — which is stored and costs no time, and BWTR left alone
+    // because EXTMOD is clear.
+    wr(&m, FMC_BCR1, 1 << 4 | 1 << 12);
+    wr(&m, FMC_BTR1, 0x0000_0501);
+    assert_eq!(rd(&m, FMC_BTR1), 0x0000_0501);
+    // `__FMC_NORSRAM_ENABLE`: MBKEN. Reserved bit 7 keeps its reset one.
+    wr(&m, FMC_BCR1, rd(&m, FMC_BCR1) | 1);
+    assert_eq!(rd(&m, FMC_BCR1), 0x0000_1091);
+
+    // Column address set, four parameters; memory write, three pixels.
+    wr16(LCD_CMD, 0x2a).expect("a command");
+    for parameter in [0x00, 0x00, 0x01, 0x3f] {
+        wr16(LCD_DATA, parameter).expect("a parameter");
+    }
+    wr16(LCD_CMD, 0x2c).expect("a command");
+    for pixel in [0xf800, 0x07e0, 0x001f] {
+        wr16(LCD_DATA, pixel).expect("a pixel");
+    }
+    // Read display ID: a command, then a read strobe at the data address.
+    wr16(LCD_CMD, 0x04).expect("a command");
+    assert_eq!(rd16(LCD_DATA), Ok(0x9488));
+
+    let command = |value| FmcCycle::Write {
+        at: 0,
+        len: 2,
+        value,
+    };
+    let data = |value| FmcCycle::Write {
+        at: 0x0002_0000,
+        len: 2,
+        value,
+    };
+    assert_eq!(
+        panel.take(),
+        [
+            command(0x2a),
+            data(0x00),
+            data(0x00),
+            data(0x01),
+            data(0x3f),
+            command(0x2c),
+            data(0xf800),
+            data(0x07e0),
+            data(0x001f),
+            command(0x04),
+            FmcCycle::Read {
+                at: 0x0002_0000,
+                len: 2
+            },
+        ],
+        "exactly the cycles the firmware made, in order"
+    );
+
+    // A 32-bit store is two cycles on a sixteen-bit bus, low half first.
+    wr(&m, LCD_DATA, 0x1234_5678);
+    assert_eq!(
+        panel.take(),
+        [
+            FmcCycle::Write {
+                at: 0x0002_0000,
+                len: 2,
+                value: 0x5678
+            },
+            FmcCycle::Write {
+                at: 0x0002_0002,
+                len: 2,
+                value: 0x1234
+            },
+        ]
+    );
+
+    // `FMC_NORSRAM_WriteOperation_Disable`: WREN clear, and a write is an
+    // error ("an AHB error is reported") while a read still goes out.
+    wr(&m, FMC_BCR1, rd(&m, FMC_BCR1) & !(1 << 12));
+    assert_eq!(wr16(LCD_DATA, 0xffff), Err(BusError::Protected));
+    assert_eq!(rd16(LCD_DATA), Ok(0x9488));
+    assert_eq!(panel.take().len(), 1);
+
+    // NE2, enabled, has nothing on it on this board: it reads zero.
+    wr(&m, FMC_BCR2, 1 | 1 << 4 | 1 << 12);
+    assert_eq!(rd16(NE2), Ok(0));
+    wr16(NE2, 0xffff).expect("a write to an empty bus is dropped");
+    assert!(
+        panel.take().is_empty(),
+        "NE2 is not the panel's chip select"
+    );
+
+    // `RCC_AHB3RSTR.FMCRST` (§6.4.12, "Address offset: 0x30", bit 0) puts
+    // the register file back.
+    wr(&m, RCC + 0x30, 1);
+    wr(&m, RCC + 0x30, 0);
+    assert_eq!(rd(&m, FMC_BCR1), 0x0000_30DB);
+    assert_eq!(rd(&m, FMC_BCR2), 0x0000_30D2);
+    assert_eq!(rd(&m, FMC_BTR1), 0x0FFF_FFFF);
 }
