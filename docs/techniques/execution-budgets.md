@@ -719,8 +719,8 @@ was not bounded by, and a lazily advanced device is delivered its own events at
 a round's end. So the event waited for the end of the round it was created in.
 
 Measured on `stm32l476`, whose firmware in `tests/stm32l4_board.rs` enables
-TIM2 for an update every 250 µs about ten microseconds after reset, inside the
-first one-millisecond round — update interrupts handled, counted from reset,
+TIM2 for an update every 250 µs six microseconds after reset — its
+twenty-fourth core clock at 4 MHz — inside the first one-millisecond round — update interrupts handled, counted from reset,
 with the machine run to each instant by `Machine::run_until`:
 
 | after | an update every 250 µs from the write | before | now |
@@ -968,13 +968,15 @@ TIM2's updates before and are now; what moved is their phase. `--census`, over
 | before | 10 845 | 200 | 1 969 | 0 ticks |
 | after | 11 000 | 200 | 2 000 | 632 ticks |
 
-Before, the timer counted from the start of the round it was enabled in, so
-its updates sat on the scheduler's own grid: every tenth one fell on a grid
-point and shared its round, and a round was now and then issued with nothing
-in it. Now it counts from the instruction that set `CEN`, its updates fall
-between grid points, and each of the 2 000 in 200 ms ends a round of its own
-— 155 more rounds a virtual second, which with a stop view and a live view to
-build for seventeen lazily advanced devices each round is the row's 1.5 %.
+TIM2 is programmed for 10 kHz, so 2 000 updates fall in the window. Before,
+1 969 of them ended a round and some rounds were issued with an empty budget;
+now every one of the 2 000 ends a round of its own and the smallest budget is
+632 ticks — 155 more rounds a virtual second. What the timer counts from
+moved, from the start of the round it was enabled in to the instruction that
+set `CEN`, and with it where its updates fall against the scheduler's grid;
+which of those accounts for the 31 was not worked out. The extra rounds, and
+the views now built for each round, are where the row's 1.5 % is expected to
+be; it was not broken down further.
 
 ## The job the cap was never doing
 
