@@ -37,10 +37,10 @@
 #
 # ADC1–3, DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LCD, LPTIM1/2, SWPMI1,
 # SAI1/2, DFSDM1, TSC, QUADSPI and the FMC: none has a class in the tree, and
-# an access to any of their addresses is a BusFault. The USB OTG FS has a
-# class (`usb.dwc2`) written from the F4's manual; it is not placed, because
-# RM0351's OTG chapter has not been read against that model. The firewall
-# has a class (`st.firewall`) too and is not placed either: it sits in the
+# an access to any of their addresses is a BusFault. The USB OTG FS is
+# placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its
+# 48 MHz clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The
+# firewall has a class (`st.firewall`) and is not placed: it sits in the
 # core's bus, and docs/platforms/stm32l4.md says why this board leaves it
 # out. The system memory (the ST bootloader, 0x1FFF0000) is not present.
 # I2C1–3 and SPI1–3 are placed with nothing on their buses, SDMMC1 with an
@@ -513,4 +513,46 @@ machine "stm32l476" {
   # DBG_IWDG_STOP and DBG_WWDG_STOP: a breakpoint does not reset the part.
   wire dbgmcu.iwdg -> iwdg.freeze
   wire dbgmcu.wwdg -> wwdg.freeze
+
+  # ---------------------------------------------------------------------
+  # USB OTG FS (RM0351 Rev 11 §47; docs/platforms/stm32l4.md has the
+  # register-by-register comparison with the model)
+  # ---------------------------------------------------------------------
+  # The part's instance of the core: "Up to 12 host channels" (§47.2.2),
+  # "Device bidirectional endpoints (including EP0): 6" (Table 322), "a
+  # dedicated RAM of 1.25 Kbytes" (§47.2.1) — 320 words — and OTG_CID's
+  # "Reset value: 0x0000 2000" (§47.15.16). It plugs its device half into
+  # port 0 of the named USB bus `usb`; a host, or a test, opens the same
+  # name to be the other end of the cable.
+  #
+  # Its clock is the 48 MHz domain (§47.4.3: "The USB OTG_FS receives the
+  # 48 MHz clock from the reset and clock controller"), here hse * 6. It
+  # is a fixed domain: RCC_CCIPR.CLK48SEL — which of PLLSAI1 "Q", PLL "Q"
+  # or the MSI supplies it, and "no clock selected" at its reset value
+  # (§6.4.28) — is not modelled, so the block has its 48 MHz whatever
+  # CCIPR holds and whether or not the selected source is running. Only
+  # the host role counts it (HFIR's frame interval); the device role has
+  # no timer in this model.
+  object otgfs "usb.dwc2" {
+    clock     = hse * 6
+    bus       = "usb"
+    variant   = "l4"
+    channels  = 12
+    endpoints = 6
+    fifo      = 320
+    cid       = 0x2000
+  }
+  # `USB_OTG_FS_PERIPH_BASE`, 0x50000000; RM0351 Table 1: "0x5000 0000 -
+  # 0x5003 FFFF 256 KB OTG_FS".
+  map mem ahb2-base + 0x08000000 size 256K = otgfs
+  # `OTG_FS_IRQn`; RM0351 Table 61, position 67: "OTG_FS global
+  # interrupt". The wake-up is EXTI's direct line 17 (Table 62), which
+  # nothing drives: the model raises no wake-up from Stop.
+  wire otgfs.irq -> cpu.irq67
+  # `RCC_AHB2ENR_OTGFSEN_Pos` and `RCC_AHB2RSTR_OTGFSRST_Pos`, both 12.
+  # PWR_CR2.USV ("Setting this bit is mandatory to use the USB OTG_FS
+  # peripheral", RM0351 §5.4.2) is stored by `st.pwr` and gates nothing
+  # here: the VDDUSB isolation is not modelled.
+  wire rcc.ahb2en12 -> otgfs.enable
+  wire rcc.ahb2rst12 -> otgfs.reset
 }

@@ -2611,6 +2611,9 @@ machine-stm32l476 = [
     # SDMMC1, which is the older SDIO block under another name. It brings
     # `dev-sd-card`; the slot is empty until a host opens it.
     "dev-stm32-sdio",
+    # The USB OTG FS: `usb.dwc2` with `variant = "l4"`. It brings `bus-usb`;
+    # the device half is on the named bus `usb` once firmware connects it.
+    "dev-usb-dwc2",
 ]
 
 # The Zilog Z80 core (src/cpu/z80): a cycle-accurate interpreter covering the
