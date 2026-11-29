@@ -1008,6 +1008,16 @@ struct Links {
     dma_up: Option<WireSource>,
     dma_ch: [Option<WireSource>; MAX_CHANNELS],
     dma_trg: Option<WireSource>,
+    /// The levels the last [`Shared::drive`] to run alone left on every pin
+    /// above, or `None` when that is not known — nothing has been driven yet,
+    /// a drive is in flight, or two overlapped. Derived state: it describes
+    /// the nets, not the timer, and is never serialized.
+    driven: Option<Levels>,
+    /// Counts drives that reached the pins, so one that was overtaken by
+    /// another can tell.
+    generation: u64,
+    /// Drives currently between their first `set` and their last.
+    driving: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -1836,14 +1846,52 @@ impl Shared {
 
     /// Drive every pin, with **no lock of this device held** — the re-entrancy
     /// contract (`ROADMAP.md` §4.4): a sink may call straight back in.
+    ///
+    /// # When there is nothing to say
+    ///
+    /// A pin already at its level is not delivered ([`Wire::set`] returns
+    /// before touching a sink), so a drive that finds every level where the
+    /// last one left it, with no pulse to send, changes nothing — and that is
+    /// almost every call: the scheduler catches each timer up at the end of
+    /// every round, a board has a dozen of them, and most are not even
+    /// enabled. Those return here, before the links are cloned.
+    ///
+    /// [`Wire::set`]: crate::core::wire::Wire::set
     fn drive(&self) {
+        self.drive_pins(false);
+    }
+
+    /// [`Shared::drive`] without the shortcut: for a caller that knows
+    /// something this device does not about what its nets hold — a pin just
+    /// connected, a realize sweep, a snapshot whose wire levels are restored
+    /// behind its back.
+    fn redrive(&self) {
+        self.drive_pins(true);
+    }
+
+    fn drive_pins(&self, force: bool) {
         let (levels, trgo_pulses, dma) = {
             let mut regs = self.regs.lock();
             let trgo = core::mem::take(&mut regs.trgo_pulses);
             let dma = core::mem::take(&mut regs.dma_pending);
             (self.levels(&regs), trgo, dma)
         };
-        let links = self.links.lock().clone();
+        let (links, generation, alone) = {
+            let mut links = self.links.lock();
+            if !force && trgo_pulses == 0 && dma == 0 && links.driven == Some(levels) {
+                return;
+            }
+            // Unknown from the first `set` below until this drive has finished
+            // by itself. A sink may call back in and drive newer levels half
+            // way through this one, which then goes on to write its older ones
+            // over the rest; neither of the two knows what the pins hold
+            // afterwards, so neither records it and the next drive is whole.
+            links.driven = None;
+            links.generation = links.generation.wrapping_add(1);
+            let alone = links.driving == 0;
+            links.driving += 1;
+            (links.clone(), links.generation, alone)
+        };
         if let Some(src) = &links.irq {
             src.set(Level::from_bool(levels.irq));
         }
@@ -1893,6 +1941,14 @@ impl Shared {
                 }
             }
             self.depth.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        // A pulse ends on the level it started from, so every pin is now at
+        // `levels` — provided nothing else drove them meanwhile.
+        let mut held = self.links.lock();
+        held.driving -= 1;
+        if alone && held.generation == generation {
+            held.driven = Some(levels);
         }
     }
 
@@ -2610,7 +2666,9 @@ impl Device for Tim {
             self.shared.tick.store(tick, Ordering::Relaxed);
             self.shared.publish(&regs, tick);
         }
-        self.shared.drive();
+        // Whole: the machine restores the nets' own levels after the devices,
+        // and what this device last drove says nothing about a snapshot's.
+        self.shared.redrive();
         Ok(())
     }
 
@@ -2669,7 +2727,8 @@ impl Device for Tim {
                 },
             }
         }
-        self.shared.drive();
+        // Whole: the pin just connected has never been driven.
+        self.shared.redrive();
         Ok(())
     }
 
@@ -2700,7 +2759,10 @@ impl Device for Tim {
     }
 
     fn announce(&self, _port: &str) {
-        self.shared.drive();
+        // Whole: the realize sweep runs after a snapshot has put the nets'
+        // levels back, which is exactly when what this device last drove is
+        // not what they hold.
+        self.shared.redrive();
     }
 
     // -- lazily advanced (`ROADMAP.md` §4.2) --------------------------------
