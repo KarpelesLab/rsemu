@@ -198,6 +198,31 @@ fn c2boot_brings_cpu2_up_and_its_ready_event_arrives_on_channel_2() {
     }
 }
 
+/// A system reset clears `C2BOOT` (RM0434 §5.6.4), so CPU2 is held again
+/// until firmware sets it — whatever order the board lists `cpu2` and `pwr`
+/// in. Both boards list `cpu2` first, which is the order that used to restart
+/// CPU2 on the previous boot's `boot` level and the previous boot's tables.
+#[test]
+fn a_system_reset_holds_cpu2_until_c2boot_is_set_again() {
+    for board in ["stm32wb55", "stm32wb35"] {
+        let mut m = bring_up(board);
+        assert!(pop(&m, SYS_QUEUE).is_some(), "{board}: the first READY");
+        m.reset(rsemu::core::device::ResetKind::Warm);
+        assert_eq!(rd(&m, PWR_CR4) & 1 << 15, 0, "{board}: C2BOOT cleared");
+        // What firmware does on the way back up, short of releasing CPU2.
+        wr(&m, RCC_AHB3ENR, rd(&m, RCC_AHB3ENR) | 1 << 20);
+        mailbox(&m);
+        wr(&m, C1CR, 1 | 1 << 16);
+        wr(&m, C1MR, 0x003F_003F & !0b11);
+        run_ms(&mut m, 40);
+        assert!(pop(&m, SYS_QUEUE).is_none(), "{board}: CPU2 is held");
+        assert_eq!(rd(&m, C2TOC1SR) & 0b10, 0, "{board}: nothing posted");
+        wr(&m, PWR_CR4, rd(&m, PWR_CR4) | 1 << 15);
+        run_ms(&mut m, 20);
+        assert!(pop(&m, SYS_QUEUE).is_some(), "{board}: READY after C2BOOT");
+    }
+}
+
 #[test]
 fn the_ble_stack_answers_through_the_mailbox() {
     let mut m = bring_up("stm32wb55");

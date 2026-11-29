@@ -108,7 +108,17 @@
 //! wake; clearing it does not stop a CPU2 that is running. So a falling edge
 //! does nothing, and what stops CPU2 is a system reset ([`Device::reset`]),
 //! after which it boots again only when `boot` rises — or at once, if it is
-//! still high.
+//! still high once the reset is over.
+//!
+//! "Once the reset is over" is the part that needs care. A system reset
+//! clears `C2BOOT` (RM0434 §5.6.4 gives `PWR_CR4` a reset value with the bit
+//! clear), so the level this device holds when its own `reset` runs is only
+//! as good as the order the board declared its devices in: with `cpu2` before
+//! `pwr`, the level is still the previous boot's. So the boot `reset` arms
+//! from a high level is **provisional** — a fall before the first service
+//! pass withdraws it, and that is what the PWR's own reset delivers. Without
+//! this CPU2 restarted on the last boot's mailbox tables, and wrote into list
+//! nodes the firmware had not yet re-initialised.
 //!
 //! The device information table has two layouts. While the wireless stack
 //! runs it is AN5289 §4.10's seven words (safe boot version, FUS version, FUS
@@ -1223,6 +1233,11 @@ struct Shared {
     boot_level: AtomicBool,
     /// The tick of a rising edge not yet seen by the engine, or `u64::MAX`.
     boot_rise: AtomicU64,
+    /// Whether `boot_rise` was armed by a reset from a level that may be
+    /// stale, so a fall withdraws it (see "Booting" in the module docs).
+    /// Not saved: it lives only between this device's `reset` and the end of
+    /// the same reset pass, where no snapshot is taken.
+    boot_provisional: AtomicBool,
     latency: u64,
     /// The seed before the path is mixed in.
     board_seed: u64,
@@ -1255,9 +1270,16 @@ impl Shared {
     fn set_boot(&self, high: bool) {
         let was = self.boot_level.swap(high, Ordering::Relaxed);
         if high && !was {
+            // A real edge: whatever the reset armed, this one stands.
+            self.boot_provisional.store(false, Ordering::Relaxed);
             let now = self.now();
             self.boot_rise.fetch_min(now, Ordering::Relaxed);
             self.wake_at(now);
+        } else if !high && was && self.boot_provisional.swap(false, Ordering::Relaxed) {
+            // The level the reset saw was the previous boot's `C2BOOT`, and
+            // the PWR's reset has just cleared it: CPU2 stays held. The wake
+            // is left standing; a pass with nothing to do is harmless.
+            self.boot_rise.store(u64::MAX, Ordering::Relaxed);
         }
     }
 
@@ -1296,6 +1318,7 @@ impl Shared {
         let (notes, next, retry) = {
             let mut engine = self.engine.lock();
             let rise = self.boot_rise.swap(u64::MAX, Ordering::Relaxed);
+            self.boot_provisional.store(false, Ordering::Relaxed);
             if rise != u64::MAX {
                 engine.boot_edge(rise);
             }
@@ -1442,6 +1465,7 @@ impl WbCpu2 {
                 wake: AtomicU64::new(u64::MAX),
                 boot_level: AtomicBool::new(false),
                 boot_rise: AtomicU64::new(u64::MAX),
+                boot_provisional: AtomicBool::new(false),
                 latency: s.cfg.latency,
                 board_seed: s.seed,
             }),
@@ -1660,9 +1684,13 @@ impl Device for WbCpu2 {
         self.shared.engine.lock().halt();
         self.shared.boot_rise.store(u64::MAX, Ordering::Relaxed);
         self.shared.wake.store(u64::MAX, Ordering::Relaxed);
+        self.shared.boot_provisional.store(false, Ordering::Relaxed);
         if self.shared.boot_level.load(Ordering::Relaxed) {
-            // RM0434 §6: CPU2 boots after reset once C2BOOT is set.
+            // RM0434 §6: CPU2 boots after reset once C2BOOT is set — if it
+            // still is when every device has been reset. The PWR may not
+            // have had its turn yet, so a fall withdraws this.
             let now = self.shared.tick.load(Ordering::Relaxed);
+            self.shared.boot_provisional.store(true, Ordering::Relaxed);
             self.shared.boot_rise.store(now, Ordering::Relaxed);
             self.shared.wake_at(now);
         }
