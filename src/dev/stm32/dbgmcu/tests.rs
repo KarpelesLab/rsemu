@@ -470,3 +470,94 @@ fn a_wb_snapshot_round_trips_to_identical_state() {
     Device::reset(&restored, ResetKind::Cold);
     assert_eq!(peek(&restored, 0x50), 0);
 }
+
+// ---------------------------------------------------------------------------
+// The l4 variant (ST CMSIS `stm32l476xx.h`, `DBGMCU_TypeDef`, `DBGMCU_*_Pos`)
+// ---------------------------------------------------------------------------
+
+fn l4() -> Dbgmcu {
+    Dbgmcu::new(&Props::new().with("variant", Value::from("l4"))).unwrap()
+}
+
+#[test]
+fn the_l4_decodes_its_three_freeze_words_where_the_header_puts_them() {
+    let d = l4();
+    assert_eq!(d.variant(), Variant::L4);
+    assert_eq!(d.idcode() & 0xfff, 0x415);
+    assert_eq!(d.region.len(), REGISTER_BYTES_L4);
+    for (offset, mask) in OFFSETS_L4.iter().zip(WRITE_MASK_L4) {
+        poke(&d, *offset, 0xffff_ffff);
+        assert_eq!(peek(&d, *offset), mask, "offset {offset:#x}");
+    }
+    // The header's masks, bit by bit, for the two that are easy to get wrong:
+    // APB1FZR1 is TIM2–7, RTC, WWDG, IWDG, I2C1–3, CAN and LPTIM1; APB2FZ is
+    // TIM1, TIM8 and TIM15–17 at 11, 13 and 16–18 — not the F4's 0, 1, 16–18.
+    let apb1 = 0x3f | 1 << 10 | 1 << 11 | 1 << 12 | 7 << 21 | 1 << 25 | 1 << 31;
+    assert_eq!(WRITE_MASK_L4[1], apb1);
+    assert_eq!(WRITE_MASK_L4[3], 1 << 11 | 1 << 13 | 7 << 16);
+    // IDCODE is read-only, and a board may say which part and revision.
+    poke(&d, 0x00, 0);
+    assert_eq!(peek(&d, 0x00), d.idcode());
+    let named = Dbgmcu::new(
+        &Props::new()
+            .with("variant", Value::from("l4"))
+            .with("dev-id", Value::from(0x461u64))
+            .with("rev-id", Value::from(0x2000u64)),
+    )
+    .unwrap();
+    assert_eq!(named.idcode(), 0x2000_0461);
+}
+
+#[test]
+fn the_l4_freeze_pins_follow_their_bits_while_the_core_is_halted() {
+    let d = l4();
+    let iwdg = watch(&d, "iwdg");
+    let tim15 = watch(&d, "tim15");
+    let lptim2 = watch(&d, "lptim2");
+    poke(&d, 0x08, 1 << 12);
+    poke(&d, 0x10, 1 << 16);
+    poke(&d, 0x0c, 1 << 5);
+    assert!(!iwdg.is_high(), "nothing freezes while the core runs");
+    d.set_halted(true);
+    assert!(iwdg.is_high());
+    assert!(tim15.is_high());
+    assert!(lptim2.is_high());
+    d.set_halted(false);
+    assert!(!tim15.is_high());
+    // TIM12 is an F4 timer and TIM9 another; an L476 has neither.
+    assert!(Device::connect(&d, "tim12", dummy_source()).is_err());
+    assert!(Device::connect(&d, "tim9", dummy_source()).is_err());
+    assert!(Device::connect(&d, "can1", dummy_source()).is_ok());
+}
+
+#[test]
+fn an_l4_snapshot_round_trips_to_identical_state() {
+    let saved = l4();
+    for (offset, mask) in OFFSETS_L4.iter().zip(WRITE_MASK_L4) {
+        poke(&saved, *offset, mask);
+    }
+    let mut shape = MachineShape::new();
+    shape.add_device("dbgmcu", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("dbgmcu", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let restored = l4();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("dbgmcu", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    for offset in OFFSETS_L4 {
+        assert_eq!(peek(&saved, offset), peek(&restored, offset), "{offset:#x}");
+        assert_ne!(peek(&restored, offset), 0, "{offset:#x} came across");
+    }
+    // Kept across a warm reset, cleared by a cold one, as on the other
+    // variants; RM0351 was not read for this.
+    Device::reset(&restored, ResetKind::Warm);
+    assert_eq!(peek(&restored, 0x10), WRITE_MASK_L4[3]);
+    Device::reset(&restored, ResetKind::Cold);
+    assert_eq!(peek(&restored, 0x10), 0);
+}

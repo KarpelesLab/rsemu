@@ -32,13 +32,10 @@
 //!
 //! # Which part
 //!
-//! This is **RM0090's** `DBGMCU`, which is the F2/F4/F7 one. An L4's debug
-//! block (RM0351 §44.9) is a different register map — `APB1FZR1` at `0x08`,
-//! a second `APB1FZR2` at `0x0c` and `APB2FZR` at `0x10` — and it wants its
-//! own bit table, not a fudge of this one. It is not written here because no
-//! board in this tree is an L4 and a bit table nobody can check against a
-//! board is worse than no bit table: the freeze bits below are each one line
-//! of RM0090 §38.16.3 and §38.16.4.
+//! The default (`variant = "f4"`) is **RM0090's** `DBGMCU`, which is the
+//! F2/F4/F7 one: the freeze bits below are each one line of RM0090 §38.16.3
+//! and §38.16.4. An L4's debug block is a different register map with its own
+//! bit table — see "The `l4` variant".
 //!
 //! # The `u5` variant
 //!
@@ -90,6 +87,35 @@
 //! misplaces `C2APB2FZR` at `0x48`; the CMSIS header and RM0434 Table 279 put
 //! it at `0x50`.) As on the F4, "the DBGMCU registers are not reset by a
 //! system reset, only by a power on reset" (RM0434 §41.8).
+//!
+//! # The `l4` variant
+//!
+//! The STM32L47x/L48x block (`variant = "l4"`) is at the F4's `0xE004_2000`
+//! with the freeze bits spread over three registers, per `DBGMCU_TypeDef` and
+//! the `DBGMCU_*_Pos` definitions in ST CMSIS `stm32l476xx.h` v1.7.5
+//! (Apache-2.0):
+//!
+//! | Offset | Register | Freeze pins |
+//! | --- | --- | --- |
+//! | `0x00` | `IDCODE` | — |
+//! | `0x04` | `CR` | — (`DBG_SLEEP` 0, `DBG_STOP` 1, `DBG_STANDBY` 2, `TRACE_IOEN` 5, `TRACE_MODE` 6–7) |
+//! | `0x08` | `APB1FZR1` | `tim2`…`tim7` 0–5, `rtc` 10, `wwdg` 11, `iwdg` 12, `i2c1` 21, `i2c2` 22, `i2c3` 23, `can1` 25, `lptim1` 31 |
+//! | `0x0C` | `APB1FZR2` | `lptim2` 5 |
+//! | `0x10` | `APB2FZ` | `tim1` 11, `tim8` 13, `tim15` 16, `tim16` 17, `tim17` 18 |
+//!
+//! The watchdog bits keep their F4 positions in the register at the F4's
+//! `APB1_FZ` offset, so `wire dbgmcu.iwdg -> iwdg.freeze` is the same line
+//! again. **The header is the whole source for this variant**: RM0351 was
+//! not available when it was written, so three things are carried over from
+//! the other variants rather than read — that the registers survive a system
+//! reset and are cleared by a power-on reset alone (RM0090 §38.16.2 and
+//! RM0434 §41.8 both say so for their parts), and the two identifiers. The
+//! default `DEV_ID` is `0x415`, which is ST's own example value in the L4 LL
+//! driver ("ex: device ID is 0x6415" under `LL_DBGMCU_GetDeviceID`,
+//! `stm32l4xx_ll_system.h` v1.13.6, BSD-3-Clause) masked to `DEV_ID`'s twelve
+//! bits — an example in a comment, not a table of parts — and the default
+//! `REV_ID` is the F4's `0x1000`, which is a placeholder. A board that knows
+//! better says `dev-id` and `rev-id`.
 //!
 //! # The freeze pins
 //!
@@ -186,6 +212,21 @@ const WRITE_MASK_WB: [u32; MAX_WORDS] = [
     0x0006_0800,
 ];
 
+/// How many bytes the `l4` variant decodes: through `APB2FZ` at `0x10`.
+pub const REGISTER_BYTES_L4: u64 = 0x14;
+
+/// The `l4` variant's writable words: `CR`, `APB1FZR1`, `APB1FZR2`, `APB2FZ`
+/// (`DBGMCU_TypeDef`, ST CMSIS `stm32l476xx.h`).
+const OFFSETS_L4: [u64; 4] = [0x04, 0x08, 0x0c, 0x10];
+
+/// The implemented bits of each: every `DBGMCU_*_Msk` the header defines for
+/// the register, ORed together.
+const WRITE_MASK_L4: [u32; 4] = [0x0000_00e7, 0x82e0_1c3f, 0x0000_0020, 0x0007_2800];
+
+/// The `l4` default `DEV_ID`. See the module documentation for how little
+/// stands behind it.
+const L4_DEV_ID: u64 = 0x415;
+
 /// `DEV_ID` of a WB55 or WB35 (RM0434 §41.8.1).
 const WB_DEV_ID: u64 = 0x495;
 
@@ -253,6 +294,8 @@ pub enum Variant {
     U5,
     /// RM0434's STM32WB block at `0xE004_2000`, with CPU2's freeze registers.
     Wb,
+    /// The STM32L47x/L48x block: `APB1FZR1`, `APB1FZR2` and `APB2FZ`.
+    L4,
 }
 
 /// One variant's register file, as data.
@@ -292,12 +335,21 @@ static LAYOUT_WB: Layout = Layout {
     bytes: REGISTER_BYTES_WB,
 };
 
+/// The L4's register file.
+static LAYOUT_L4: Layout = Layout {
+    offsets: &OFFSETS_L4,
+    masks: &WRITE_MASK_L4,
+    freeze: FREEZE_L4,
+    bytes: REGISTER_BYTES_L4,
+};
+
 impl Variant {
     fn layout(self) -> &'static Layout {
         match self {
             Variant::F4 => &LAYOUT_F4,
             Variant::U5 => &LAYOUT_U5,
             Variant::Wb => &LAYOUT_WB,
+            Variant::L4 => &LAYOUT_L4,
         }
     }
 
@@ -308,6 +360,7 @@ impl Variant {
             Variant::F4 => DEFAULT_DEV_ID,
             Variant::U5 => 0x482,
             Variant::Wb => WB_DEV_ID,
+            Variant::L4 => L4_DEV_ID,
         }
     }
 
@@ -315,7 +368,7 @@ impl Variant {
     /// WB55 rev Y / WB35 rev A code, `0x2001`.
     fn default_rev_id(self) -> u64 {
         match self {
-            Variant::F4 | Variant::U5 => DEFAULT_REV_ID,
+            Variant::F4 | Variant::U5 | Variant::L4 => DEFAULT_REV_ID,
             Variant::Wb => WB_REV_ID,
         }
     }
@@ -455,6 +508,34 @@ static FREEZE: &[Freeze] = &[
         reg: APB2_FZ,
         bit: 18,
     },
+];
+
+/// Every freeze bit ST CMSIS `stm32l476xx.h` gives the L47x/L48x. `reg`
+/// indexes [`OFFSETS_L4`].
+static FREEZE_L4: &[Freeze] = &[
+    // APB1FZR1.
+    fz("tim2", 1, 0),
+    fz("tim3", 1, 1),
+    fz("tim4", 1, 2),
+    fz("tim5", 1, 3),
+    fz("tim6", 1, 4),
+    fz("tim7", 1, 5),
+    fz("rtc", 1, 10),
+    fz("wwdg", 1, 11),
+    fz("iwdg", 1, 12),
+    fz("i2c1", 1, 21),
+    fz("i2c2", 1, 22),
+    fz("i2c3", 1, 23),
+    fz("can1", 1, 25),
+    fz("lptim1", 1, 31),
+    // APB1FZR2.
+    fz("lptim2", 2, 5),
+    // APB2FZ.
+    fz("tim1", 3, 11),
+    fz("tim8", 3, 13),
+    fz("tim15", 3, 16),
+    fz("tim16", 3, 17),
+    fz("tim17", 3, 18),
 ];
 
 /// Every CPU1 freeze bit ST CMSIS `stm32wb55xx.h` gives the WB. `reg`
@@ -718,7 +799,8 @@ impl Dbgmcu {
     /// one this class does not know was given.
     pub fn new(props: &Props) -> Result<Dbgmcu> {
         let mut r = props.reader();
-        let variant = match r.or_enum("variant", "f4", &["f4", "u5", "wb"])? {
+        let variant = match r.or_enum("variant", "f4", &["f4", "l4", "u5", "wb"])? {
+            "l4" => Variant::L4,
             "u5" => Variant::U5,
             "wb" => Variant::Wb,
             _ => Variant::F4,
@@ -899,7 +981,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "IDCODE.DEV_ID, twelve bits: 0x413 on an F405/407/415/417 (the f4 default), \
                       0x482 on a U575/U585 (the u5 default), 0x495 on a WB55/WB35 (the wb \
-                      default)",
+                      default); the l4 default, 0x415, is unverified",
         },
         PropertySpec {
             name: "rev-id",
@@ -913,7 +995,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "register file: f4 (default; RM0090, at 0xE0042000), u5 (RM0456, at \
-                      0xE0044000) or wb (RM0434, at 0xE0042000)",
+                      0xE0044000), wb (RM0434, at 0xE0042000) or l4 (stm32l476xx.h, at \
+                      0xE0042000)",
         },
     ],
     construct: |props| Ok(Box::new(Dbgmcu::new(props)?)),
@@ -943,13 +1026,18 @@ pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
         .prop(PropSchema::new("dev-id", ValueKind::Uint).range(0, 0xfff))
         .prop(PropSchema::new("rev-id", ValueKind::Uint).range(0, 0xffff))
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "u5", "wb"]))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "u5", "wb"]))
         .region("")
         .region("regs");
     // Both variants' pins: the schema does not know which one a board names,
     // and `connect` refuses a pin the chosen variant does not have.
     let mut seen: Vec<&str> = Vec::new();
-    for bit in FREEZE.iter().chain(FREEZE_U5).chain(FREEZE_WB) {
+    for bit in FREEZE
+        .iter()
+        .chain(FREEZE_U5)
+        .chain(FREEZE_WB)
+        .chain(FREEZE_L4)
+    {
         if !seen.contains(&bit.pin) {
             seen.push(bit.pin);
             schema = schema.port(bit.pin, PortDir::Out);
