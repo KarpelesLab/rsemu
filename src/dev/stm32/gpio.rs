@@ -397,6 +397,22 @@ impl State {
     }
 }
 
+/// One bit per pin, all sixteen.
+const PIN_MASK: u32 = (1 << PINS) - 1;
+
+/// One bit per pin whose two-bit `MODER` field is `mode`.
+fn mode_mask(moder: u32, mode: u32) -> u32 {
+    // A field equal to `mode` is `0b11` once the two are XNORed, so ANDing
+    // each field's two bits leaves a one in its even position; the rest packs
+    // the sixteen even bits into the low half.
+    let same = !(moder ^ (mode * 0x5555_5555));
+    let mut x = same & (same >> 1) & 0x5555_5555;
+    x = (x | (x >> 1)) & 0x3333_3333;
+    x = (x | (x >> 2)) & 0x0f0f_0f0f;
+    x = (x | (x >> 4)) & 0x00ff_00ff;
+    (x | (x >> 8)) & PIN_MASK
+}
+
 // ---------------------------------------------------------------------------
 // The register block
 // ---------------------------------------------------------------------------
@@ -418,6 +434,11 @@ struct Registers {
     pads: Pads,
     /// The sixteen pin outputs, connected at realize time.
     out: Mutex<[Option<WireSource>; PINS as usize]>,
+    /// One bit per pin whose output is on a net that resolves itself — the
+    /// pins [`Registers::pin_levels`] has to ask `out` about. Derived from
+    /// `out` and written with it, under its lock; a wire's mode never changes
+    /// once it is built.
+    resolved: AtomicU32,
     /// This port's `RCC_AHB1ENR` and `RCC_AHB1RSTR` bits, as a board's wires
     /// deliver them.
     gate: ClockGate,
@@ -485,33 +506,41 @@ impl Registers {
     ///
     /// Analogue mode reads zero either way: §8.3.12 disconnects the Schmitt
     /// trigger, and "read access to the input data register gets the value 0".
+    ///
+    /// # How it is computed
+    ///
+    /// Sixteen pins at once for the older rule, which is three masks of
+    /// `MODER` ([`mode_mask`]) selecting between three words, and then one
+    /// pin at a time for those on a resolved net — of which most boards have
+    /// none, so an `IDR` read usually takes no lock but the caller's and asks
+    /// no wire anything. `resolved` says which pins those are without taking
+    /// `out`; a pin it names is still asked through `out`, under its lock, by
+    /// the same test as before.
     fn pin_levels(&self, state: &State) -> u32 {
         let external = self.pads.get(PadKind::External);
         let alternate = self.pads.get(PadKind::Alternate);
-        // Rank WIRE nests under rank DEVICE, which the caller holds; nothing
-        // outward is called from here, only atomics are read.
-        let out = self.out.lock();
-        let mut levels = 0u32;
-        for n in 0..PINS {
-            let bit = 1u32 << n;
-            if state.mode(n) == MODE_ANALOG {
-                continue;
-            }
-            let resolved = out[n as usize]
-                .as_ref()
-                .filter(|source| source.wire().mode().is_resolved())
-                .map(WireSource::net_level);
-            let high = match resolved {
-                Some(level) => level.is_high(),
-                None => match state.mode(n) {
-                    MODE_OUTPUT => state.odr & bit != 0,
-                    MODE_ALTERNATE => alternate & bit != 0,
-                    // Input: the pin is whatever the outside world has it at.
-                    _ => external & bit != 0,
-                },
-            };
-            if high {
-                levels |= bit;
+        let output = mode_mask(state.moder, MODE_OUTPUT);
+        let function = mode_mask(state.moder, MODE_ALTERNATE);
+        let analog = mode_mask(state.moder, MODE_ANALOG);
+        // Input: the pin is whatever the outside world has it at.
+        let input = !(output | function | analog) & PIN_MASK;
+        let mut levels = (state.odr & output) | (alternate & function) | (external & input);
+        let mut resolved = self.resolved.load(Ordering::Relaxed) & !analog;
+        if resolved != 0 {
+            // Rank WIRE nests under rank DEVICE, which the caller holds;
+            // nothing outward is called from here, only atomics are read.
+            let out = self.out.lock();
+            while resolved != 0 {
+                let n = resolved.trailing_zeros();
+                resolved &= resolved - 1;
+                let level = out[n as usize]
+                    .as_ref()
+                    .filter(|source| source.wire().mode().is_resolved())
+                    .map(WireSource::net_level);
+                if let Some(level) = level {
+                    let bit = 1u32 << n;
+                    levels = (levels & !bit) | if level.is_high() { bit } else { 0 };
+                }
             }
         }
         levels
@@ -846,6 +875,7 @@ impl Gpio {
             variant,
             pads: Pads::default(),
             out: Mutex::with_rank(LockRank::WIRE, [const { None }; PINS as usize]),
+            resolved: AtomicU32::new(0),
             gate: ClockGate::new(),
         });
         let region = Arc::new(Region::io(
@@ -1011,7 +1041,16 @@ impl Device for Gpio {
             at: port.to_string(),
             message: format!("a GPIO port drives `p0`…`p{}`", PINS - 1),
         })?;
-        self.regs.out.lock()[n as usize] = Some(source);
+        {
+            let resolved = source.wire().mode().is_resolved();
+            let mut out = self.regs.out.lock();
+            out[n as usize] = Some(source);
+            if resolved {
+                self.regs.resolved.fetch_or(1 << n, Ordering::Relaxed);
+            } else {
+                self.regs.resolved.fetch_and(!(1 << n), Ordering::Relaxed);
+            }
+        }
         self.regs.refresh_pins();
         Ok(())
     }
@@ -1178,6 +1217,25 @@ impl WireSink for PadPin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mode_mask_names_exactly_the_pins_in_that_mode() {
+        // `pin_levels` picks sixteen pins' sources with these masks where it
+        // used to ask `State::mode` pin by pin; the two have to agree for
+        // every `MODER`, so walk a generator over a few thousand of them.
+        let mut state = State::reset(&ResetValues::default());
+        let mut moder = 0xa800_0000u32;
+        for _ in 0..4096 {
+            state.moder = moder;
+            for mode in 0..4 {
+                let want = (0..PINS)
+                    .filter(|n| state.mode(*n) == mode)
+                    .fold(0, |mask, n| mask | 1 << n);
+                assert_eq!(mode_mask(moder, mode), want, "{moder:#010x} mode {mode}");
+            }
+            moder = moder.wrapping_mul(0x9e37_79b9).wrapping_add(0x7f4a_7c15);
+        }
+    }
     use crate::core::props::Value;
     use crate::core::registry::Registry;
     use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
