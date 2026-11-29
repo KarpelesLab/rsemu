@@ -88,8 +88,37 @@
 //! * **`chain`** — four blocks in a cycle, so exits are patched in four
 //!   directions and a chained edge is a real edge rather than a self-loop.
 //!
+//! Five more exist for the **whole core** — the second and third tables —
+//! and four of them run there only, because each needs something the ladder's
+//! bare host does not model: a translation regime, the SIMD&FP register file,
+//! or an exception entry.
+//!
+//! * **`call-ret`** — `BL`/`RET` pairs two deep with a frame pushed and popped
+//!   by `STP`/`LDP`. Every return is an *indirect* branch, so this is the row
+//!   that prices a block exit the chain cannot patch. Bare and integer-only,
+//!   so the ladder runs it too.
+//! * **`paged`** — the MMU on, 4 KiB pages, and a load, a store and a byte
+//!   load on a different page each iteration, sixty-four pages round. The data
+//!   is mapped away from its physical address, so a translation that is
+//!   skipped reads the wrong page rather than the right one by accident.
+//! * **`simd-fp`** — scalar double arithmetic, a fused multiply-add, an
+//!   integer conversion and two vector operations. None of it is in the lifted
+//!   subset, so under either translating engine this row is the cost of
+//!   *reaching* the interpreter from the run loop.
+//! * **`svc`** — an `SVC` and its `ERET`: a synchronous exception entry and
+//!   return every three instructions.
+//! * **`timer-irq`** — an arithmetic loop interrupted by the generic timer
+//!   every sixty-four ticks, the handler re-arming it through
+//!   `CNTP_TVAL_EL0`. The row that prices interrupt sampling, and the one
+//!   where a block must leave on exactly the instruction the interpreter would
+//!   have taken the interrupt after.
+//!
+//! Every cell of the core tables is checked against the interpreter engine's
+//! final state at the same budget before it is reported.
+//!
 //! ```text
 //! cargo bench --features jit-x86,cpu-arm-a64-lift --bench a64_dispatch
+//! cargo bench --features jit-x86,cpu-arm-a64-lift --bench a64_dispatch -- --only paged,svc --tables core
 //! cargo bench --features jit-x86,cpu-arm-a64-lift --bench a64_dispatch -- --insns 20000000
 //! cargo bench --features jit-x86,cpu-arm-a64-lift --bench a64_dispatch -- --smoke
 //! ```
@@ -101,7 +130,7 @@ use rsemu::core::error::Result;
 use rsemu::core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region, UnassignedPolicy};
 use rsemu::core::value::Width;
 use rsemu::cpu::arm::a64::lift::{self, Origin, PC, SLOT_COUNT, Shape, Smc, World, x_slot};
-use rsemu::cpu::arm::a64::{Config, Cpu};
+use rsemu::cpu::arm::a64::{Config, Cpu, Engine};
 use rsemu::ir::{AccessKind, Align, InsnStart, IrHost, MemOp, RegSlot};
 use rsemu::jit::{
     BlockCache, Context, DirtyPages, Dispatcher, Epoch, FastMem, Frontend, MemPlan, StoreLog, Tlb,
@@ -112,8 +141,9 @@ use rsemu::jit::{
 /// runs bare — `Origin::Bare` makes the guest PC the physical address, and a
 /// block's own PC arithmetic then means what it says.
 const BASE: u64 = 0;
-/// Sixteen pages: one of code, the rest for the copy loop to work in.
-const RAM_SIZE: u64 = 16 * 4096;
+/// Two mebibytes: a page of code, the copy loop's window after it, and room
+/// above for `paged`'s translation tables and its working set.
+const RAM_SIZE: u64 = 0x20_0000;
 /// Where the data window starts.
 const DATA: u64 = 4096;
 
@@ -123,9 +153,17 @@ fn main() {
         "rsemu a64 dispatch benchmark — {} guest instructions per run, best of {}\n",
         args.insns, args.reps
     );
-    ladder(&args);
-    println!();
-    quantum(&args);
+    if args.table("ladder") {
+        ladder(&args);
+        println!();
+    }
+    if args.table("quantum") {
+        quantum(&args);
+        println!();
+    }
+    if args.table("core") {
+        core(&args);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -145,7 +183,10 @@ fn ladder(args: &Args) {
         "+guard",
         "+compiled",
     );
-    for w in workloads() {
+    for w in workloads()
+        .into_iter()
+        .filter(|w| w.ladder && args.wants(w.name))
+    {
         let basic = Shape::BasicBlock;
         let ends = Smc::EndBlock;
         let guarded = Smc::HostGuard;
@@ -230,14 +271,23 @@ fn quantum(args: &Args) {
     }
     println!();
     for (name, engine) in [
-        ("interp", rsemu::cpu::arm::a64::Engine::Interp),
-        ("jit", rsemu::cpu::arm::a64::Engine::Jit),
-        ("jit-host", rsemu::cpu::arm::a64::Engine::JitHost),
+        ("interp", Engine::Interp),
+        ("jit", Engine::Jit),
+        ("jit-host", Engine::JitHost),
     ] {
-        for w in workloads() {
+        for w in workloads().into_iter().filter(|w| args.wants(w.name)) {
             print!("{name:<12} {:>10}", w.name);
             for budget in BUDGETS {
-                let took = best(args.reps, || run_core(&w, args.insns, engine, budget));
+                let want = run_core(&w, args.insns, Engine::Interp, budget).1;
+                let took = best(args.reps, || {
+                    let (took, got) = run_core(&w, args.insns, engine, budget);
+                    assert_eq!(
+                        got, want,
+                        "{}: {engine:?} and the interpreter disagree at budget {budget}",
+                        w.name
+                    );
+                    took
+                });
                 print!(" {:>11}", mts(args.insns, took));
             }
             println!();
@@ -250,17 +300,105 @@ fn quantum(args: &Args) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Table three: the whole core, in guest instructions
+// ---------------------------------------------------------------------------
+
+/// The budget the third table runs on: `BUDGETS`' own `arm64-virt` column.
+const CORE_BUDGET: u64 = 10_000;
+
+/// Every workload through `Cpu::run_budget`, per engine, in guest
+/// **instructions** per second — the unit `ROADMAP.md`'s phase-5 gate is
+/// written in, which the quantum table's bus accesses are not.
+fn core(args: &Args) {
+    println!(
+        "the whole core: guest instructions per second through `Cpu::run_budget`, \
+         budget {CORE_BUDGET}\n"
+    );
+    println!(
+        "{:<12} {:>12} {:>12} {:>12} {:>12}",
+        "workload", "insns/tick", "interp", "jit", "jit-host"
+    );
+    for w in workloads().into_iter().filter(|w| args.wants(w.name)) {
+        // How many instructions `args.insns` ticks are, counted by the oracle.
+        let retired = count_insns(&w, args.insns);
+        let want = run_core(&w, args.insns, Engine::Interp, CORE_BUDGET).1;
+        print!(
+            "{:<12} {:>12.3}",
+            w.name,
+            retired as f64 / args.insns as f64
+        );
+        for engine in [Engine::Interp, Engine::Jit, Engine::JitHost] {
+            let took = best(args.reps, || {
+                let (took, got) = run_core(&w, args.insns, engine, CORE_BUDGET);
+                assert_eq!(
+                    got, want,
+                    "{}: {engine:?} and the interpreter disagree",
+                    w.name
+                );
+                took
+            });
+            print!(" {:>12}", mips(retired, took));
+        }
+        println!();
+    }
+    println!(
+        "\nEvery cell reached the interpreter engine's final state before it was \
+         reported."
+    );
+}
+
+/// How many steps the interpreter takes to charge `ticks` bus accesses.
+///
+/// A step is an instruction or an exception entry; the entries in the two
+/// workloads that take any are counted as instructions, which overstates
+/// `svc` by a third of a step per iteration, `timer-irq` by under two percent,
+/// and no other row at all.
+fn count_insns(w: &Workload, ticks: u64) -> u64 {
+    let (space, _ram) = machine(w);
+    let cpu = seeded_cpu(w, space, Engine::Interp);
+    let mut steps = 0u64;
+    let mut used = 0u64;
+    while used < ticks {
+        used += cpu.step();
+        steps += 1;
+    }
+    steps
+}
+
+/// Everything a run leaves behind that an engine could get wrong, folded into
+/// one word: the general registers, `SP`, `PC`, the access count, the first
+/// eight vector registers and the exception syndrome registers.
+fn digest(cpu: &Cpu) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+    };
+    for n in 0..31 {
+        mix(cpu.x(n));
+    }
+    mix(cpu.sp());
+    mix(cpu.pc());
+    mix(cpu.cycles());
+    for n in 0..8 {
+        let v = cpu.v(n);
+        mix(v as u64);
+        mix((v >> 64) as u64);
+    }
+    let sys = cpu.sysregs();
+    mix(sys.esr_el1);
+    mix(sys.elr_el1);
+    mix(sys.spsr_el1);
+    mix(sys.cntp_cval);
+    h
+}
+
 /// Run one workload through a whole core, in quanta of `budget` ticks.
 ///
 /// Ticks rather than instructions, because that is the currency the scheduler
 /// and the seam both speak; the loop stops on the instruction count so that
 /// every cell of the table does the same guest work.
-fn run_core(
-    w: &Workload,
-    insns: u64,
-    engine: rsemu::cpu::arm::a64::Engine,
-    budget: u64,
-) -> Duration {
+fn run_core(w: &Workload, insns: u64, engine: Engine, budget: u64) -> (Duration, u64) {
     let (space, _ram) = machine(w);
     let cpu = seeded_cpu(w, space, engine);
     // Exactly `insns` ticks, however they are cut into quanta — `run_budget`
@@ -276,13 +414,12 @@ fn run_core(
         left -= ticks;
     }
     let took = start.elapsed();
-    assert_eq!(
-        cpu.sysregs().esr_el1,
-        0,
+    assert!(
+        w.traps || cpu.sysregs().esr_el1 == 0,
         "{}: the guest trapped under {engine:?}",
         w.name
     );
-    took
+    (took, digest(&cpu))
 }
 
 // ---------------------------------------------------------------------------
@@ -329,6 +466,116 @@ struct Workload {
     name: &'static str,
     program: Vec<u32>,
     regs: [u64; 31],
+    /// Whether the ladder's bare host can run it: integer only, translation
+    /// off, and nothing that traps.
+    ladder: bool,
+    /// Whether the guest takes synchronous exceptions on purpose, which leaves
+    /// a syndrome behind that is not a failure.
+    traps: bool,
+    /// Code that lives away from the program — an exception vector.
+    extra: Vec<(u64, Vec<u32>)>,
+    /// What a boot loader would have left in the system registers and in
+    /// memory: the stack pointer, page tables, a vector base.
+    setup: fn(&Cpu),
+}
+
+impl Workload {
+    /// A workload the ladder can run: bare, integer, trap-free.
+    fn bare(name: &'static str, program: Vec<u32>, regs: [u64; 31]) -> Workload {
+        Workload {
+            name,
+            program,
+            regs,
+            ladder: true,
+            traps: false,
+            extra: Vec::new(),
+            setup: |_| {},
+        }
+    }
+}
+
+/// Where `call-ret`'s stack starts, growing down inside the data window.
+const STACK_TOP: u64 = BASE + DATA + 0x800;
+/// `VBAR_EL1` for the two workloads that take exceptions.
+const VBAR: u64 = 0x800;
+/// Synchronous, from the current level with `SP_ELx` (DDI 0487 D1.10.2).
+const VECTOR_SYNC: u64 = VBAR + 0x200;
+/// IRQ, from the current level with `SP_ELx`.
+const VECTOR_IRQ: u64 = VBAR + 0x280;
+/// The translation tables `paged` runs on: level 1, level 2, and two level-3
+/// tables — one identity-mapping the first two mebibytes, one mapping the
+/// working set.
+const TABLES: u64 = 0x8_0000;
+/// The virtual address of `paged`'s working set: level-2 entry 2.
+const PAGED_VA: u64 = 0x40_0000;
+/// And the physical one — deliberately not the same number.
+const PAGED_PA: u64 = 0x10_0000;
+/// How many pages the working set is. A quarter of the core's TLB, so it is
+/// all hits once warm; the row measures the hit path, which is what a real
+/// guest spends its time on.
+const PAGED_PAGES: u64 = 64;
+
+fn setup_stack(cpu: &Cpu) {
+    cpu.set_sp(STACK_TOP);
+}
+
+fn setup_paged(cpu: &Cpu) {
+    // DDI 0487 D8.3: descriptor bit 0 is valid, bit 1 is table-or-page, bit 10
+    // is the access flag.
+    const VALID: u64 = 1;
+    const TABLE: u64 = 1 << 1;
+    const AF: u64 = 1 << 10;
+    let (l1, l2, l3_code, l3_data) = (TABLES, TABLES + 0x1000, TABLES + 0x2000, TABLES + 0x3000);
+    let space = cpu.space().expect("the core has its space");
+    let put = |addr: u64, value: u64| {
+        space
+            .write(addr, Width::U64, value, MemAttrs::DEFAULT)
+            .expect("inside RAM");
+    };
+    put(l1, l2 | VALID | TABLE);
+    put(l2, l3_code | VALID | TABLE);
+    put(l2 + 2 * 8, l3_data | VALID | TABLE);
+    for i in 0..512u64 {
+        put(l3_code + i * 8, (i << 12) | VALID | TABLE | AF);
+    }
+    for i in 0..PAGED_PAGES {
+        put(l3_data + i * 8, (PAGED_PA + (i << 12)) | VALID | TABLE | AF);
+    }
+    let mut sys = cpu.sysregs();
+    sys.ttbr0 = l1;
+    // T0SZ = T1SZ = 25 (39-bit halves), TG0 = 0b00 and TG1 = 0b10: the 4 KiB
+    // granule in both halves.
+    sys.tcr = 25 | (25 << 16) | (0b10 << 30);
+    // SCTLR_EL1.M.
+    sys.sctlr |= 1;
+    cpu.set_sysregs(sys);
+}
+
+fn setup_simd(cpu: &Cpu) {
+    let mut sys = cpu.sysregs();
+    // CPACR_EL1.FPEN = 0b11: no trap on the SIMD&FP register file.
+    sys.cpacr |= 3 << 20;
+    cpu.set_sysregs(sys);
+    cpu.set_v(0, u128::from(2.0f64.to_bits()));
+    cpu.set_v(1, u128::from(1.5f64.to_bits()));
+    cpu.set_v(6, 0x0000_0001_0000_0001_0000_0001_0000_0001);
+}
+
+fn setup_vectors(cpu: &Cpu) {
+    let mut sys = cpu.sysregs();
+    sys.vbar_el1 = VBAR;
+    cpu.set_sysregs(sys);
+}
+
+fn setup_timer(cpu: &Cpu) {
+    let mut sys = cpu.sysregs();
+    sys.vbar_el1 = VBAR;
+    // Interrupts unmasked, and the physical timer enabled with a comparator
+    // already behind the count, so the first instruction boundary takes it.
+    sys.daif = 0;
+    sys.cntp_ctl = 1;
+    sys.cntp_cval = 0;
+    cpu.set_sysregs(sys);
 }
 
 fn workloads() -> Vec<Workload> {
@@ -345,10 +592,17 @@ fn workloads() -> Vec<Workload> {
     load_regs[2] = BASE + DATA + 0x1000;
     load_regs[3] = BASE + DATA + 0x2000;
     load_regs[4] = BASE + DATA + 0x3000;
+    // x1 walks the working set a page at a time; x20 is its base.
+    let mut paged_regs = [0u64; 31];
+    paged_regs[1] = PAGED_VA;
+    paged_regs[20] = PAGED_VA;
+    // x9 is what the handler re-arms the timer with: sixty-four counts on.
+    let mut timer_regs = [0u64; 31];
+    timer_regs[9] = 64;
     vec![
-        Workload {
-            name: "alu-loop",
-            program: vec![
+        Workload::bare(
+            "alu-loop",
+            vec![
                 0x9100_054a, // add  x10, x10, #1
                 0x9100_0d4b, // add  x11, x10, #3
                 0x8b0a_016c, // add  x12, x11, x10
@@ -357,13 +611,13 @@ fn workloads() -> Vec<Workload> {
                 0xcb0a_01cf, // sub  x15, x14, x10
                 0x17ff_fffa, // b    .-24
             ],
-            regs: [0; 31],
-        },
-        Workload {
+            [0; 31],
+        ),
+        Workload::bare(
             // A byte copy that wraps its pointers back inside the window, so
             // it runs forever without leaving RAM.
-            name: "memcpy",
-            program: vec![
+            "memcpy",
+            vec![
                 0x3940_0025, // ldrb w5, [x1]
                 0x3900_0045, // strb w5, [x2]
                 0x9100_0421, // add  x1, x1, #1
@@ -374,24 +628,24 @@ fn workloads() -> Vec<Workload> {
                 0x8b15_0042, // add  x2, x2, x21
                 0x17ff_fff8, // b    .-32
             ],
-            regs: memcpy_regs,
-        },
-        Workload {
-            name: "load-heavy",
-            program: vec![
+            memcpy_regs,
+        ),
+        Workload::bare(
+            "load-heavy",
+            vec![
                 0x3940_0025, // ldrb w5, [x1]
                 0x3940_0046, // ldrb w6, [x2]
                 0x3940_0067, // ldrb w7, [x3]
                 0x3940_0088, // ldrb w8, [x4]
                 0x17ff_fffc, // b    .-16
             ],
-            regs: load_regs,
-        },
-        Workload {
+            load_regs,
+        ),
+        Workload::bare(
             // Four blocks in a cycle: each `B` ends a block under the two
             // non-merging shapes, so the exits are patched four ways.
-            name: "chain",
-            program: vec![
+            "chain",
+            vec![
                 0x9100_054a, // add  x10, x10, #1
                 0x1400_0002, // b    .+8
                 0x9100_056b, // add  x11, x11, #1   ; never reached
@@ -401,7 +655,109 @@ fn workloads() -> Vec<Workload> {
                 0x9100_05ce, // add  x14, x14, #1
                 0x17ff_fffa, // b    .-24
             ],
-            regs: [0; 31],
+            [0; 31],
+        ),
+        Workload {
+            // Two calls an iteration, one of them through a frame. Runs in
+            // the ladder too: it is bare and integer-only.
+            setup: setup_stack,
+            ..Workload::bare(
+                "call-ret",
+                vec![
+                    0x9400_0004, // bl   f
+                    0x9400_0005, // bl   g
+                    0x9100_054a, // add  x10, x10, #1
+                    0x17ff_fffd, // b    .-12
+                    0x8b0a_016b, // f: add x11, x11, x10
+                    0xd65f_03c0, // ret
+                    0xa9bf_7bfd, // g: stp x29, x30, [sp, #-16]!
+                    0x9100_03fd, // mov  x29, sp
+                    0x97ff_fffc, // bl   f
+                    0xa8c1_7bfd, // ldp  x29, x30, [sp], #16
+                    0xd65f_03c0, // ret
+                ],
+                [0; 31],
+            )
+        },
+        Workload {
+            ladder: false,
+            setup: setup_paged,
+            ..Workload::bare(
+                "paged",
+                vec![
+                    0xf940_0025, // ldr  x5, [x1]
+                    0x9100_04a5, // add  x5, x5, #1
+                    0xf900_0425, // str  x5, [x1, #8]
+                    0x3940_4426, // ldrb w6, [x1, #17]
+                    0x9140_0421, // add  x1, x1, #1, lsl #12
+                    0x9240_4421, // and  x1, x1, #0x3ffff
+                    0x8b14_0021, // add  x1, x1, x20
+                    0x17ff_fff9, // b    .-28
+                ],
+                paged_regs,
+            )
+        },
+        Workload {
+            ladder: false,
+            setup: setup_simd,
+            ..Workload::bare(
+                "simd-fp",
+                vec![
+                    0x1e61_2800, // fadd  d0, d0, d1
+                    0x1e61_0802, // fmul  d2, d0, d1
+                    0x1f41_0043, // fmadd d3, d2, d1, d0
+                    0x9e62_0144, // scvtf d4, x10
+                    0x4ea6_84a5, // add   v5.4s, v5.4s, v6.4s
+                    0x6e25_1ce7, // eor   v7.16b, v7.16b, v5.16b
+                    0x1e61_3800, // fsub  d0, d0, d1
+                    0x9100_054a, // add   x10, x10, #1
+                    0x17ff_fff8, // b     .-32
+                ],
+                [0; 31],
+            )
+        },
+        Workload {
+            ladder: false,
+            traps: true,
+            setup: setup_vectors,
+            extra: vec![(
+                VECTOR_SYNC,
+                vec![
+                    0x9100_056b, // add  x11, x11, #1
+                    0xd69f_03e0, // eret
+                ],
+            )],
+            ..Workload::bare(
+                "svc",
+                vec![
+                    0x9100_054a, // add  x10, x10, #1
+                    0xd400_0001, // svc  #0
+                    0x17ff_fffe, // b    .-8
+                ],
+                [0; 31],
+            )
+        },
+        Workload {
+            ladder: false,
+            setup: setup_timer,
+            extra: vec![(
+                VECTOR_IRQ,
+                vec![
+                    0xd51b_e209, // msr  cntp_tval_el0, x9
+                    0x9100_05ad, // add  x13, x13, #1
+                    0xd69f_03e0, // eret
+                ],
+            )],
+            ..Workload::bare(
+                "timer-irq",
+                vec![
+                    0x9100_054a, // add  x10, x10, #1
+                    0x8b0a_016b, // add  x11, x11, x10
+                    0xca0b_018c, // eor  x12, x12, x11
+                    0x17ff_fffd, // b    .-12
+                ],
+                timer_regs,
+            )
         },
     ]
 }
@@ -415,6 +771,14 @@ fn machine(w: &Workload) -> (Arc<AddressSpace>, Arc<RamStore>) {
     for (n, word) in w.program.iter().enumerate() {
         for (k, byte) in word.to_le_bytes().iter().enumerate() {
             ram.write_u8(n as u64 * 4 + k as u64, *byte).expect("fits");
+        }
+    }
+    for (at, words) in &w.extra {
+        for (n, word) in words.iter().enumerate() {
+            for (k, byte) in word.to_le_bytes().iter().enumerate() {
+                ram.write_u8(at + n as u64 * 4 + k as u64, *byte)
+                    .expect("fits");
+            }
         }
     }
     // Something for the copy loop to move.
@@ -433,18 +797,19 @@ fn config() -> Config {
     Config::cortex_a53().with_reset_vector(BASE)
 }
 
-fn seeded_cpu(w: &Workload, space: Arc<AddressSpace>, engine: rsemu::cpu::arm::a64::Engine) -> Cpu {
+fn seeded_cpu(w: &Workload, space: Arc<AddressSpace>, engine: Engine) -> Cpu {
     let cpu = Cpu::new(config()).with_engine(engine);
     cpu.attach_space(space);
     for (n, value) in w.regs.iter().enumerate().skip(1) {
         cpu.set_x(n as u32, *value);
     }
+    (w.setup)(&cpu);
     cpu
 }
 
 fn run_interpreter(w: &Workload, insns: u64) -> Duration {
     let (space, _ram) = machine(w);
-    let cpu = seeded_cpu(w, space, rsemu::cpu::arm::a64::Engine::Interp);
+    let cpu = seeded_cpu(w, space, Engine::Interp);
     let start = Instant::now();
     for _ in 0..insns {
         cpu.step();
@@ -520,7 +885,7 @@ fn run_translated(
     // The check. `done` is at least `insns`, so the oracle runs the same
     // number the translated path actually retired.
     let (oracle_space, _oracle_ram) = machine(w);
-    let cpu = seeded_cpu(w, oracle_space, rsemu::cpu::arm::a64::Engine::Interp);
+    let cpu = seeded_cpu(w, oracle_space, Engine::Interp);
     for _ in 0..done {
         cpu.step();
     }
@@ -644,6 +1009,8 @@ impl BenchHost {
         for (n, value) in w.regs.iter().enumerate().skip(1) {
             slots[x_slot(n as u32).0 as usize] = *value;
         }
+        // The one piece of `Workload::setup` the ladder's workloads use.
+        slots[lift::SP.0 as usize] = STACK_TOP;
         BenchHost {
             slots,
             tlb: tlb.then(|| Tlb::new(Arc::clone(&space))),
@@ -764,6 +1131,10 @@ impl FastMem for BenchHost {
 struct Args {
     insns: u64,
     reps: usize,
+    /// `--only a,b`: the workloads to run. Empty means all of them.
+    only: Vec<String>,
+    /// `--tables ladder,quantum,core`. Empty means all of them.
+    tables: Vec<String>,
 }
 
 impl Args {
@@ -771,6 +1142,8 @@ impl Args {
         let mut out = Args {
             insns: 5_000_000,
             reps: 3,
+            only: Vec::new(),
+            tables: Vec::new(),
         };
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
@@ -785,10 +1158,28 @@ impl Args {
                         out.reps = v;
                     }
                 }
+                "--only" => {
+                    if let Some(v) = args.next() {
+                        out.only = v.split(',').map(str::to_owned).collect();
+                    }
+                }
+                "--tables" => {
+                    if let Some(v) = args.next() {
+                        out.tables = v.split(',').map(str::to_owned).collect();
+                    }
+                }
                 "--smoke" => out.insns = 20_000,
                 _ => {}
             }
         }
         out
+    }
+
+    fn wants(&self, workload: &str) -> bool {
+        self.only.is_empty() || self.only.iter().any(|w| w == workload)
+    }
+
+    fn table(&self, name: &str) -> bool {
+        self.tables.is_empty() || self.tables.iter().any(|t| t == name)
     }
 }
