@@ -72,7 +72,7 @@
 //!
 //! # The workloads
 //!
-//! Four A64 programs, written here rather than fetched, because a commercial
+//! Five A64 programs, written here rather than fetched, because a commercial
 //! ROM cannot be committed (CLAUDE.md, "Testing"). Every encoding below was
 //! assembled with `llvm-mc -triple=aarch64` and is named in the comment beside
 //! it.
@@ -91,6 +91,11 @@
 //!   different pages. Under the basic-block shape that is one guest
 //!   instruction per block: the TLB's best case and the cache's worst, which
 //!   are the same fact, and the row `+extended` was written for.
+//! * **`literal`** — two PC-relative loads from the literal pool that follows
+//!   the loop, which is how compiled A64 code reaches most of its constants
+//!   and addresses. The page being fetched from is the page being loaded
+//!   from, on alternate accesses: the row that prices whatever the core
+//!   remembers about a page per *kind* of access.
 //! * **`chain`** — four blocks in a cycle, so exits are patched in four
 //!   directions and a chained edge is a real edge rather than a self-loop.
 //!
@@ -657,6 +662,22 @@ fn workloads() -> Vec<Workload> {
                 0x17ff_fffc, // b    .-16
             ],
             load_regs,
+        ),
+        Workload::bare(
+            // Two loads from the literal pool that follows the loop, so every
+            // instruction is a fetch from a page the next one loads from.
+            "literal",
+            vec![
+                0x5800_00c5, // ldr  x5, lit
+                0x8b05_014a, // add  x10, x10, x5
+                0x1800_0086, // ldr  w6, lit
+                0xca06_016b, // eor  x11, x11, x6
+                0x17ff_fffc, // b    .-16
+                0xd503_201f, // .p2align 3
+                0x1234_5678, // lit: .quad 0x9abcdef012345678
+                0x9abc_def0,
+            ],
+            [0; 31],
         ),
         Workload::bare(
             // Four blocks in a cycle: each `B` ends a block under the two
