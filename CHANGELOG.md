@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.18](https://github.com/KarpelesLab/rsemu/compare/v0.0.17...v0.0.18) - 2026-11-29
+
+### Added
+
+- *(machine)* put the USB OTG FS on the stm32l476 and enumerate through it
+- *(dev-usb)* raise SRQINT and SEDET as an l4 dwc2's B-session moves
+- *(dev-usb)* give dwc2 the enable and reset inputs of a clock gate
+- *(dev-usb)* an l4 variant of dwc2, from RM0351's OTG_FS chapter
+
+### Fixed
+
+- *(dev-usb)* flush and drain the dwc2's IN endpoint FIFOs as FIFOs
+
+### Other
+
+- describe the L4 USB bring-up test and the PWR note by what they are
+- compare the stm32l476's OTG_FS with usb.dwc2, register by register
+
 ## [0.0.17](https://github.com/KarpelesLab/rsemu/compare/v0.0.16...v0.0.17) - 2026-11-29
 
 ### Added
