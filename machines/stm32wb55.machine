@@ -123,6 +123,8 @@ machine "stm32wb55" {
     sysclk  = "sysclk", hclk = "hclk", hclk2 = "hclk2", hclk4 = "hclk4"
     pclk1   = "pclk1", pclk2 = "pclk2"
     timclk1 = "timclk1", timclk2 = "timclk2"
+    # The reset controller: a cause resets the whole chip, not the core alone.
+    system-reset = true
   }
   object pwr "st.pwr" { clock = hse, variant = "wb" }
 
@@ -446,17 +448,17 @@ machine "stm32wb55" {
   wire pwr.dbp    -> rcc.dbp
   wire pwr.smpsen -> rcc.smpsen
 
-  # Resets. Each watchdog latches its own cause in RCC_CSR; they meet at a
-  # wire.or so firmware can still tell which one rebooted it.
-  # OBL_LAUNCH reloads the option bytes, which is a reset too.
-  object sysreset "wire.or" { inputs = 3 }
-  wire iwdg.reset   -> rcc.iwdgrst
-  wire iwdg.reset   -> sysreset.in0
-  wire wwdg.reset   -> rcc.wwdgrst
-  wire wwdg.reset   -> sysreset.in1
-  wire eflash.reset -> rcc.oblrst
-  wire eflash.reset -> sysreset.in2
-  wire sysreset.out -> cpu.reset
+  # Resets. Every source of a system reset goes to the RCC, which latches
+  # its cause in RCC_CSR — with PINRSTF, since each one resets the part
+  # through the NRST pad (RM0434 §6.1.2) — and resets the machine, warm:
+  # every peripheral back to its reset state with the core, PWR_CR4.C2BOOT
+  # and so CPU2 included, RAM and the backup domain kept. SYSRESETREQ is
+  # the software reset; OBL_LAUNCH reloads the option bytes, which is a
+  # reset too.
+  wire cpu.sysresetreq -> rcc.sftrst
+  wire iwdg.reset      -> rcc.iwdgrst
+  wire wwdg.reset      -> rcc.wwdgrst
+  wire eflash.reset    -> rcc.oblrst
   wire dbgmcu.iwdg  -> iwdg.freeze
   wire dbgmcu.wwdg  -> wwdg.freeze
 }

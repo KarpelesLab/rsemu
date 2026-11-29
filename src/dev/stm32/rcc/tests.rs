@@ -2097,3 +2097,51 @@ fn the_wb_variant_is_a_property() {
     );
     assert_eq!(rcc.regs.named.len(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// The reset controller
+// ---------------------------------------------------------------------------
+
+/// RM0434 §6.1.2: every internal source resets the part through the NRST
+/// pad, so its flag never comes alone.
+#[test]
+fn every_reset_cause_latches_pinrstf_with_its_own_flag() {
+    let src = WireId::new(1);
+    for (pin, bit) in [("sftrst", 28), ("iwdgrst", 29), ("wwdgrst", 30)] {
+        let rcc = wb::rcc();
+        // Out of reset `CSR` reads BORRSTF | PINRSTF; firmware clears them.
+        poke(&rcc, wb::CSR, 1 << 23);
+        assert_eq!(peek(&rcc, wb::CSR) & 0xff00_0000, 0);
+        let sink = Device::sink(&rcc, pin, &[src]).expect("a reset cause");
+        sink.sink.set_level(src, sink.line, Level::High);
+        sink.sink.set_level(src, sink.line, Level::Low);
+        assert_eq!(
+            peek(&rcc, wb::CSR) & 0xff00_0000,
+            1 << bit | 1 << 26,
+            "{pin}: its flag and PINRSTF"
+        );
+        // The system reset that follows keeps the record of why.
+        Device::reset(&rcc, ResetKind::Warm);
+        assert_eq!(peek(&rcc, wb::CSR) & 0xff00_0000, 1 << bit | 1 << 26);
+    }
+}
+
+#[test]
+fn with_system_reset_a_cause_resets_the_machine_once_an_edge() {
+    use crate::core::device::MachineReset;
+    let props = Props::new()
+        .with("variant", Value::from("wb"))
+        .with("system-reset", Value::from(true));
+    let rcc = Rcc::new(&props).expect("the property is known");
+    let machine = Arc::new(MachineReset::default());
+    *rcc.regs.machine.lock() = Some(Arc::clone(&machine));
+    let src = WireId::new(1);
+    let sink = Device::sink(&rcc, "sftrst", &[src]).expect("sftrst");
+    sink.sink.set_level(src, sink.line, Level::Low);
+    assert!(!machine.take(), "low is quiet");
+    sink.sink.set_level(src, sink.line, Level::High);
+    assert!(machine.take(), "the rising edge asks");
+    sink.sink.set_level(src, sink.line, Level::High);
+    assert!(!machine.take(), "holding it high asks once");
+    assert_ne!(peek(&rcc, wb::CSR) & (1 << 28), 0, "and SFTRSTF is latched");
+}
