@@ -125,6 +125,32 @@
 //! monitor is six instructions of a store when nothing is reserved, and a
 //! device has no dirty bit to set.
 //!
+//! Those tables are the path as it was, and were taken with a device that
+//! stored its answer a byte at a time (61 instructions; it is 10 now that it
+//! stores the register whole). What became of the two totals, the device and
+//! the loop left out as before:
+//!
+//! | | load | store |
+//! | --- | ---: | ---: |
+//! | `AddressSpace::read` / `write`, as profiled above | 260 | 227 |
+//! | the same call now | 212 | 222 |
+//! | through an `AccessCache`, then: the space's and the cache's in front | 288 | 243 |
+//! | through an `AccessCache` now, a seat on the device | 152 | 142 |
+//!
+//! The space's own path lost the byte loop and little else: the search is
+//! still there, because nothing shared can remember where an access went. A
+//! master's cache can, and a seated access is the guard (16), the entry by
+//! its index, the device's checks made once each, and the call.
+//!
+//! **The count is not the clock here.** The first replacement for the byte
+//! loop read the whole eight-byte buffer back in one load, was 52
+//! instructions shorter, and was *slower*: 17.4 ns to 18.7 for `mmio load`,
+//! a load that could not be forwarded from the four-byte store the device
+//! had just made. Reading back at the width took it to 16.5. And of what a
+//! device access costs on the clock most is two things no count shows: the
+//! locked pair that takes and releases the topology guard, and whatever the
+//! device does under its own.
+//!
 //! After each table comes one line for the other half of the price of any
 //! lookup structure: what a retopology costs, since that is what rebuilds
 //! them.
