@@ -830,6 +830,26 @@ impl Tlb {
         }
     }
 
+    /// [`Tlb::plan`] for the load set and for the store set, in that order.
+    ///
+    /// One context and one stamp, so one tag: the two plans differ only in
+    /// which set they name.
+    #[inline]
+    #[must_use]
+    pub fn plans(&self, ctx: Context) -> (super::MemPlan, super::MemPlan) {
+        let tag = self.tag_bits(ctx);
+        (
+            super::MemPlan {
+                set: self.fast_set(AccessKind::Load),
+                tag,
+            },
+            super::MemPlan {
+                set: self.fast_set(AccessKind::Store),
+                tag,
+            },
+        )
+    }
+
     /// How many entries each set holds.
     ///
     /// Published because a caller that keeps this table in lockstep with

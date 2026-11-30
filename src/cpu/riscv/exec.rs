@@ -797,6 +797,33 @@ impl<'a> Exec<'a> {
         Some(shadow.plan(set, ctx))
     }
 
+    /// [`Exec::mem_plan`] for a load and for a store, in that order, with the
+    /// one resynchronisation the pair needs rather than the two it was
+    /// getting.
+    ///
+    /// One context for both, and that is `effective_priv`'s doing rather than
+    /// an assumption made here: it distinguishes a fetch from everything
+    /// else and nothing finer, so under `MPRV` a load and a store are
+    /// redirected to the same privilege.
+    #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
+    pub(super) fn mem_plans(&mut self) -> Option<(crate::jit::MemPlan, crate::jit::MemPlan)> {
+        let mode = self.effective_priv(Access::Load);
+        debug_assert_eq!(mode, self.effective_priv(Access::Store));
+        let translating = mmu::translation_active(&self.st.csrs, mode);
+        let ctx = crate::jit::Context {
+            level: mode.bits() as u8,
+            translating,
+        };
+        let Exec { st, tlb, .. } = self;
+        let shadow = tlb.shadow_mut()?;
+        let epoch = crate::jit::Epoch {
+            topology: shadow.topology_generation(),
+            translation: st.csrs.translation_gen,
+        };
+        shadow.sync(epoch);
+        Some(shadow.plans(ctx))
+    }
+
     /// Pay what a store the backend served itself still owes.
     ///
     /// `jit::x86` moved `bytes` bytes into guest RAM through the host address

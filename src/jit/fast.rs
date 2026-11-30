@@ -171,6 +171,22 @@ pub trait FastMem {
         None
     }
 
+    /// [`FastMem::load_plan`] and [`FastMem::store_plan`], asked together.
+    ///
+    /// A backend takes both at every block boundary, back to back, and a
+    /// host that answers each separately derives the same context and
+    /// resynchronises the same table twice to do it. Returning anything but
+    /// exactly what the two calls would have returned, in that order, is a
+    /// broken host: this is one question asked more cheaply, not a third
+    /// plan.
+    ///
+    /// The default asks one and then the other, so a host with nothing to
+    /// share between them implements nothing.
+    #[inline]
+    fn mem_plans(&mut self) -> (Option<MemPlan>, Option<MemPlan>) {
+        (self.load_plan(), self.store_plan())
+    }
+
     /// Where this host keeps its guest state slots, if a backend may read one
     /// without calling [`IrHost::read_slot`](crate::ir::IrHost::read_slot).
     ///

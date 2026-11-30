@@ -1852,6 +1852,16 @@ impl FastMem for Host<'_, '_> {
         self.exec.mem_plan(Access::Store)
     }
 
+    /// Both, from one synchronisation of the shadow: the level, the
+    /// generation and the epoch are read once rather than once per plan.
+    #[inline]
+    fn mem_plans(&mut self) -> (Option<MemPlan>, Option<MemPlan>) {
+        match self.exec.mem_plans() {
+            Some((loads, stores)) => (Some(loads), Some(stores)),
+            None => (None, None),
+        }
+    }
+
     /// The slot array, which is all [`IrHost::read_slot`] reads: a pure index
     /// into it, whatever has been charged or announced.
     fn slot_plan(&mut self) -> Option<crate::jit::SlotPlan> {
@@ -4351,6 +4361,100 @@ mod tests {
             hits + misses,
             stats.blocks
         );
+    }
+
+    /// Whether two plans name the same set under the same tag.
+    fn same_plan(a: Option<MemPlan>, b: Option<MemPlan>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                core::ptr::eq(a.set.base, b.set.base) && a.set.mask == b.set.mask && a.tag == b.tag
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn both_plans_at_once_are_the_two_plans_asked_one_at_a_time() {
+        // `FastMem::mem_plans` is the pair a backend used to take with two
+        // calls, and "exactly what the two calls would have returned" is the
+        // whole of its contract — so it is held against them in every world
+        // that changes an answer: no shadow at all, bare and paged, `MPRV`
+        // redirecting a machine-mode access to supervisor's address space,
+        // and a translation generation that has moved since the shadow last
+        // synchronised, which is the one case where the first of the two
+        // calls does something the second does not.
+        use crate::cpu::riscv::csr::status;
+        let worlds: [(&str, fn() -> Bench); 3] = [
+            ("bare", || Bench::new(&FAR_LOOP)),
+            ("paged", || Bench::paged(&FAR_LOOP)),
+            ("mprv", || {
+                let mut b = Bench::paged(&FAR_LOOP);
+                b.state.csrs.priv_mode = Priv::Machine;
+                b.state.csrs.mstatus |= status::MPRV | (1 << status::MPP_SHIFT);
+                b
+            }),
+        ];
+        for (name, world) in worlds {
+            for shadow in [false, true] {
+                for bump in [0u64, 1, 1 << crate::jit::STAMP_BITS] {
+                    let what = format!("{name}, shadow {shadow}, bump {bump}");
+                    let build = || {
+                        let mut b = world();
+                        if shadow {
+                            b.tlb.attach_shadow(Arc::clone(&b.space));
+                        }
+                        b
+                    };
+                    let ask = |b: &mut Bench, together: bool| {
+                        let Bench {
+                            space,
+                            cfg,
+                            state,
+                            tlb,
+                            lines,
+                            ..
+                        } = b;
+                        let mut exec =
+                            Exec::new(state, tlb, space, cfg, lines, ExitMask::NONE, None);
+                        // One access each way, so the shadow has been
+                        // synchronised once and holds something.
+                        let _ = exec.load(0x100, 8);
+                        let _ = exec.store(0x100, 8, 0);
+                        for _ in 0..bump {
+                            exec.st.csrs.bump_translation();
+                        }
+                        let mut host = Host::new(&mut exec, 0, 1000, 0);
+                        if together {
+                            let (loads, stores) = host.mem_plans();
+                            // Asked again one at a time on the same table:
+                            // the same sets as well as the same tags.
+                            assert!(same_plan(loads, host.load_plan()));
+                            assert!(same_plan(stores, host.store_plan()));
+                            if let (Some(l), Some(s)) = (loads, stores) {
+                                assert!(
+                                    !core::ptr::eq(l.set.base, s.set.base),
+                                    "one set was published as both"
+                                );
+                            }
+                            (loads, stores)
+                        } else {
+                            (host.load_plan(), host.store_plan())
+                        }
+                    };
+                    // Two tables, so that neither question is answered from a
+                    // shadow the other has already synchronised.
+                    let (loads, stores) = ask(&mut build(), true);
+                    let (load, store) = ask(&mut build(), false);
+                    assert_eq!(loads.is_some(), shadow, "{what}");
+                    assert_eq!(stores.is_some(), shadow, "{what}");
+                    assert_eq!(loads.map(|p| p.tag), load.map(|p| p.tag), "{what}");
+                    assert_eq!(stores.map(|p| p.tag), store.map(|p| p.tag), "{what}");
+                    assert_eq!(loads.map(|p| p.set.mask), load.map(|p| p.set.mask));
+                    assert_eq!(stores.map(|p| p.set.mask), store.map(|p| p.set.mask));
+                }
+            }
+        }
     }
 
     /// What [`FastMem::slot_store_plan`] promises, asked of the method it is

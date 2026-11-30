@@ -925,8 +925,7 @@ where
         // which are the engine's own statistics and are folded in once when
         // the chain ends.
         let host = host_of::<H>(c);
-        let plan = host.load_plan();
-        let stores = host.store_plan();
+        let (plan, stores) = host.mem_plans();
         c.tlb_base = plan.map_or(core::ptr::null(), |p| p.set.base);
         c.tlb_mask = plan.map_or(0, |p| p.set.mask);
         c.tag_bits = plan.map_or(0, |p| p.tag);
@@ -1434,8 +1433,7 @@ impl Engine {
         // The inlined fast path's parameters, taken once per block. The
         // pointer is valid until the TLB is flushed, and a flush happens at a
         // block boundary (`Tlb::sync`) — never inside one.
-        let plan = host.load_plan();
-        let stores = host.store_plan();
+        let (plan, stores) = host.mem_plans();
         let vt = Vtable::of::<H>();
         let mut ctx = Ctx {
             temps: self.temps.as_mut_ptr(),
