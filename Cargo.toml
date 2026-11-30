@@ -571,6 +571,9 @@ display-png = ["std", "dep:oxideav-png"]
 # disk image *and* a firmware and have nothing to look at either way.
 demo = [
     "wasm",
+    # Guest RAM a word at a time, as the desktop binary has it: the page runs
+    # an interpreter in a tab and this is the path every fetch and load takes.
+    "ram-wide",
     "machine-nes",
     "dev-nes-ppu",
     "dev-nes-apu",
