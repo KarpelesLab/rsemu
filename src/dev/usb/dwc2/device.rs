@@ -1329,6 +1329,28 @@ fn answer_in(
     Completion::ack(want as u64)
 }
 
+/// The guest popped `status` off `GRXSTSP` (device mode).
+///
+/// An OUT endpoint's "transfer completed" word raises its `XFRC` only once it
+/// leaves the FIFO, after the data words in front of it have been read:
+/// RM0090 §34.17.6 (RM0402 the same), "OUT transfer completed pattern … After
+/// this entry is popped from the receive FIFO, the core asserts a Transfer
+/// Completed interrupt on the specified OUT endpoint". A driver that serves
+/// `OEPINT` before `RXFLVL` — ST's HAL checks `OEPINT` first in its IRQ
+/// handler — otherwise sees `XFRC` with the packet still in the FIFO and
+/// reports a zero-length transfer. (The manual's "setup stage done" word
+/// works the same way for `STUP`; this model still raises `STUP` as the
+/// `SETUP` lands, which no driver here has been seen to mind.)
+pub(super) fn status_popped(state: &mut State, status: u32) {
+    let index = (status & 0xf) as usize;
+    let Some(ep) = state.dev.dout.get_mut(index) else {
+        return;
+    };
+    if (status >> RXSTS_PKTSTS_SHIFT) & 0xf == PKTSTS_OUT_COMPLETE {
+        ep.int |= DOEPINT_XFRC;
+    }
+}
+
 /// An `OUT` transaction arrived: the host is handing over bytes.
 fn accept_out(core: &Dwc2, state: &mut State, endpoint: u8, src: &[u8]) -> Completion {
     if !soft_connected(core, state) {
@@ -1391,8 +1413,9 @@ fn accept_out(core: &Dwc2, state: &mut State, endpoint: u8, src: &[u8]) -> Compl
     // §5.8.3: a short packet ends the transfer whether or not the count ran
     // out, which is how a host tells a device it has finished.
     if packets == 0 || short {
+        // The endpoint stops taking packets now; `XFRC` follows the
+        // "transfer completed" word out of the FIFO ([`status_popped`]).
         ep.ctl &= !EPCTL_EPENA;
-        ep.int |= DOEPINT_XFRC;
         state.rx.queue.push_back(RxPacket {
             status: (index as u32)
                 | (DPID_DATA0 << RXSTS_DPID_SHIFT)

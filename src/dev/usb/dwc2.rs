@@ -2146,7 +2146,11 @@ impl Dwc2 {
                 if debug {
                     state.rx.peek_status()
                 } else {
-                    state.rx.pop_status()
+                    let status = state.rx.pop_status();
+                    if !Dwc2::host_mode(&state) {
+                        device::status_popped(&mut state, status);
+                    }
+                    status
                 }
             }
             GRXFSIZ => state.grxfsiz,

@@ -496,6 +496,44 @@ fn an_unarmed_out_endpoint_naks_rather_than_swallowing_the_packet() {
 }
 
 #[test]
+fn an_out_transfer_completes_once_its_completion_word_is_popped() {
+    // RM0090 §34.17.6, "OUT transfer completed pattern": "After this entry is
+    // popped from the receive FIFO, the core asserts a Transfer Completed
+    // interrupt on the specified OUT endpoint." A driver that serves `OEPINT`
+    // first must not see `XFRC` while the data is still in the FIFO.
+    let g = gadget();
+    g.bring_up();
+    g.plug_in();
+    g.write(doep(2) + 0x10, (1 << 19) | 64);
+    g.write(doep(2), 64 | EPCTL_EPENA | EPCTL_CNAK);
+    let report: Vec<u8> = (0..64).collect();
+    assert_eq!(
+        g.bus.write(DeviceAddress::DEFAULT, 2, &report).status,
+        Status::Ack
+    );
+    assert_eq!(
+        g.read(doep(2) + 0x08) & DOEPINT_XFRC,
+        0,
+        "no XFRC while the packet is still in the FIFO"
+    );
+    let (kind, endpoint, bytes) = g.pop().expect("the data word");
+    assert_eq!((kind, endpoint), (PKTSTS_OUT_DATA, 2));
+    assert_eq!(bytes, report);
+    assert_eq!(
+        g.read(doep(2) + 0x08) & DOEPINT_XFRC,
+        0,
+        "nor after the data"
+    );
+    let (kind, endpoint, _) = g.pop().expect("the completion word");
+    assert_eq!((kind, endpoint), (PKTSTS_OUT_COMPLETE, 2));
+    assert_ne!(
+        g.read(doep(2) + 0x08) & DOEPINT_XFRC,
+        0,
+        "XFRC once the completion word is popped"
+    );
+}
+
+#[test]
 fn an_in_endpoint_with_nothing_staged_naks_and_says_why() {
     let g = gadget();
     g.bring_up();
@@ -980,6 +1018,8 @@ fn a_dwc2_host_enumerates_a_dwc2_device_over_one_bus() {
 
     device_core.arm_ep0_out();
     host_core.host_out_status(0);
+    // `XFRC` follows the "transfer completed" word out of the receive FIFO.
+    while device_core.pop().is_some() {}
     assert_ne!(
         device_core.read(doep(0) + 0x08) & DOEPINT_XFRC,
         0,
