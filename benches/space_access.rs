@@ -66,6 +66,61 @@
 //! difference in instructions by the difference in accesses: the set-up and
 //! the untimed first pass cancel, and what is left is the case's loop.
 //!
+//! # Where an access to a device goes
+//!
+//! `mmio load` and `mmio store` on the `stm32` map, four bytes, under
+//! callgrind with `--dump-instr=yes`, every instruction of the three
+//! functions between the caller and the device's own `MemOps` method put
+//! against the source line it came from. The device and the benchmark's loop
+//! are not in these numbers (61 and 26 instructions of the load's 347).
+//!
+//! | a four-byte load: 260 | host instructions |
+//! | --- | ---: |
+//! | `AddressSpace::read`: frame, seven registers saved and restored | 18 |
+//! | the topology read guard, taken and released | 16 |
+//! | "is there a dense table": there is not | 6 |
+//! | `Buckets::find`: a crowded bucket, so its second table, then a scan | 53 |
+//! | the entry, and the distance into it | 7 |
+//! | `quick_load`, which a device declines: the entry's kind, `read_perm` | 13 |
+//! | `read_run_len`: the kind again, the period, two clamps, the width's length | 14 |
+//! | the call to `FlatEntry::read_value` | 6 |
+//! | its frame, five registers | 15 |
+//! | the kind a third time, `read_perm` a second, the permission | 12 |
+//! | `offset_of`: the period a second time | 6 |
+//! | `AccessConstraints::check` | 12 |
+//! | which target | 3 |
+//! | the `trace` counting hook, off | 7 |
+//! | the width's length again, the buffer | 4 |
+//! | the device: its address inside the `Arc<dyn MemOps>`, four arguments, the call, the result | 15 |
+//! | the call to `Endian::load` | 7 |
+//! | `Endian::load`: the length a third time, a bounds check, a byte loop with a variable shift | 46 |
+//!
+//! | a four-byte store: 227 | host instructions |
+//! | --- | ---: |
+//! | `AddressSpace::write`: frame | 20 |
+//! | the guard | 16 |
+//! | the width's length, "is there a dense table" | 9 |
+//! | `Buckets::find` | 55 |
+//! | the entry, and the distance into it | 7 |
+//! | `quick_store`, declined | 4 |
+//! | `write_run_len`: the write side, the kind, the period, two clamps | 17 |
+//! | not a debug access, the exclusive monitor before and after: nothing outstanding | 10 |
+//! | values kept across the call, the call to `FlatEntry::write_value` | 15 |
+//! | its frame | 13 |
+//! | the write side and the kind again, the permission | 9 |
+//! | `offset_of`, `AccessConstraints::check`, which target | 19 |
+//! | the `trace` hook, off | 7 |
+//! | the bytes: byte order, and the width through a jump table | 10 |
+//! | the device: its address, four arguments, the call | 13 |
+//!
+//! So a fifth of each is finding the entry, which only a memo in front of the
+//! space removes; a sixth of the load is turning four bytes into a value; and
+//! most of the rest is one question asked two or three times because three
+//! functions each need the answer — the entry's kind, the period, the
+//! permission, the width's length — and the frames those functions cost. The
+//! monitor is six instructions of a store when nothing is reserved, and a
+//! device has no dirty bit to set.
+//!
 //! After each table comes one line for the other half of the price of any
 //! lookup structure: what a retopology costs, since that is what rebuilds
 //! them.
