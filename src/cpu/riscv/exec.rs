@@ -747,6 +747,22 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// Whether PMP lets this hart fetch the two bytes at physical `phys`.
+    ///
+    /// The last thing [`Exec::translate`] asks about an instruction fetch,
+    /// alone: the same call, through the same span memo, for the parcel's
+    /// width and the current privilege mode — a fetch is never subject to
+    /// `MPRV`. What `engine`'s shortcut for a block boundary on an
+    /// already-translated page still owes, because PMP is decided per access
+    /// rather than per page.
+    #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
+    #[inline]
+    pub(super) fn pmp_allows_fetch(&mut self, phys: u64) -> bool {
+        let mode = self.st.csrs.priv_mode;
+        self.tlb
+            .pmp_allows(&self.st.csrs, phys, 2, Access::Fetch, mode)
+    }
+
     /// The world this hart's accesses happen in, as the shadow tags them.
     ///
     /// Read at a block boundary by `engine::Host::load_plan` and

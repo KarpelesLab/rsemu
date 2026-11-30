@@ -297,7 +297,7 @@ use crate::jit::{
 };
 
 use super::Config;
-use super::csr::{Lines, cause};
+use super::csr::{Lines, Priv, cause};
 use super::exec::{Exec, State, Trap};
 use super::lift::{self, Origin, PC, Shape, Smc};
 use super::mmu::{self, Access};
@@ -758,6 +758,11 @@ struct Admitted {
     /// page-table walk lives in it — see [`admit`]'s own docs for why this
     /// answer is only ever computed when a walk actually happened.
     leave: bool,
+    /// The privilege mode and `Csrs::translation_gen` the entry translation
+    /// was made under: with [`Admitted::page`], everything that tags the
+    /// fetch entry it hit or filled. What [`again`] compares.
+    mode: Priv,
+    generation: u64,
 }
 
 /// Whether a block may run at `pc`.
@@ -845,6 +850,7 @@ fn admit(cfg: &Config, unlifted: &Unlifted, exec: &mut Exec<'_>, pc: u64) -> Adm
         return Admit::Interpret;
     }
     let mode = exec.st.csrs.priv_mode;
+    let generation = exec.st.csrs.translation_gen;
     let translating = mmu::translation_active(&exec.st.csrs, mode);
     let charged = exec.used;
     let phys = match exec.translate(pc, Access::Fetch, 2) {
@@ -869,7 +875,95 @@ fn admit(cfg: &Config, unlifted: &Unlifted, exec: &mut Exec<'_>, pc: u64) -> Adm
         page: pc & !PAGE_MASK,
         base: phys & !PAGE_MASK,
         leave,
+        mode,
+        generation,
     })
+}
+
+/// What [`again`] says about a chained boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// [`admit`] would answer [`Admit::Ready`] with the [`Admitted`] this
+    /// run already holds, and would charge nothing to say so.
+    Same,
+    /// [`admit`] would answer [`Admit::Interpret`], and would charge nothing
+    /// to say so.
+    Interpret,
+    /// Not decided here: ask [`admit`].
+    Ask,
+}
+
+/// [`admit`], for a boundary that changed nothing it reads — answered without
+/// the translation, the key and the record.
+///
+/// The successor of a direct branch is usually on the page its predecessor was
+/// fetched from, and then everything [`admit`] computes is what it computed
+/// one block ago. This is that observation with every input it depends on
+/// compared rather than assumed, so that it is an **equality with [`admit`]**
+/// and not an approximation of it — a test below holds the two against each
+/// other, and one more per condition shows that condition alone defeats it.
+///
+/// `at` must be what [`admit`] answered **earlier in this same run**, with
+/// nothing but blocks executed since. What each comparison is for:
+///
+/// * **The page.** A different page is a different translation.
+/// * **The privilege mode and the translation generation.** With the page
+///   they are the whole tag of the fetch entry `at`'s translation hit or
+///   filled — `mmu::Tlb::lookup` compares the page, the mode, the generation
+///   and the ASID, and the ASID is a field of `satp`, a write to which moves
+///   the generation. The same counter covers `SFENCE.VMA`, `mstatus`,
+///   `sstatus`, an `xRET` and every PMP write (`Csrs::bump_pmp`), and the mode
+///   and `satp` between them decide whether translation is on at all. Nothing
+///   a block does moves either — every CSR access, `xRET` and `SFENCE.VMA`
+///   is outside the lifted subset — so on today's frontend both compares
+///   always pass; they are here so that the shortcut's correctness does not
+///   rest on that list staying as it is.
+/// * **A pending interrupt and a stalled `WFI`**, asked exactly as [`admit`]
+///   asks them and before anything else it would do.
+/// * **PMP**, which `Exec::translate` asks about the two bytes at the PC
+///   rather than about the page, because a region may be smaller than one.
+///   The same page is therefore not the same answer, and it is asked again —
+///   through the span memo `Exec::translate` asks through, so on the same
+///   span it is a compare and a bit test. A refusal is [`admit`]'s to raise.
+/// * **The unliftable table**, under the key `at` carries, because the PC is
+///   new even though the page is not.
+///
+/// # Why the translation it skips would have hit
+///
+/// A hit charges nothing and changes nothing but `mmu::Tlb`'s hit counter,
+/// which is a statistic; so skipping one is unobservable, and skipping a
+/// *miss* would not be — the walk is ticks, and on a board with a page table
+/// over a device it is a device read. The entry is there because `at`'s
+/// translation put it there or found it there, and between that moment and
+/// this one **no other fetch translation has run**: within a run the only
+/// caller of `Exec::translate` for a fetch is [`admit`], every `admit` that
+/// answers [`Admit::Ready`] replaces `at`, and one that answers anything else
+/// ends the run. A block's own accesses are loads and stores, which
+/// `mmu::Tlb` keeps in two other sets, and nothing flushes a TLB from inside
+/// a run. With translation off there is no entry and no walk either: the
+/// fetch translation is the identity and PMP is the whole of it.
+///
+/// So [`Admitted::leave`] is `false` for this boundary whatever it was for
+/// the last one — only a walk can set it — and the caller has nothing to
+/// hand back.
+#[inline]
+fn again(at: &Admitted, unlifted: &Unlifted, exec: &mut Exec<'_>, pc: u64) -> Again {
+    if pc & !PAGE_MASK != at.page
+        || exec.st.csrs.priv_mode != at.mode
+        || exec.st.csrs.translation_gen != at.generation
+    {
+        return Again::Ask;
+    }
+    if exec.pending_interrupt().is_some() || exec.st.wfi {
+        return Again::Interpret;
+    }
+    if !exec.pmp_allows_fetch(at.base | (pc & PAGE_MASK)) {
+        return Again::Ask;
+    }
+    if unlifted.holds(pc, at.key) {
+        return Again::Interpret;
+    }
+    Again::Same
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,13 +1311,23 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         if core::mem::take(&mut self.admitted) {
             return Ok(Entry::Ready);
         }
+        host.topology = host.exec.topology();
+        // The boundary that changed nothing, which is most of them: the same
+        // page under the same translation, so the same block key, the same
+        // code page for the store guard, and no walk to have raised anything.
+        match again(&self.at, self.unlifted, host.exec, pc) {
+            Again::Same => return Ok(Entry::Ready),
+            // The run ends here, so the code page the store guard compares
+            // against is not read again and is left as it stands.
+            Again::Interpret => return Ok(Entry::Leave),
+            Again::Ask => {}
+        }
         // Whatever this boundary resolves to, the block that runs after it is
         // a different block on a different page, so the code page the store
         // guard compares against is replaced rather than kept. Set before
         // `admit` can decline, because a declined boundary interprets and an
         // interpreted store is drained by [`drain`] rather than by this host.
         host.code_page = u64::MAX;
-        host.topology = host.exec.topology();
         // Registers live in the host's slots between the blocks of a chain and
         // are written back only when the run ends. Nothing `admit` reads is
         // one of them — it reads the CSR file, the hart's TLB and the tick
@@ -3979,6 +4083,273 @@ mod tests {
             !sibling.holds(),
             "an inlined store named its virtual address to the global monitor, \
              which is keyed on the physical one"
+        );
+    }
+
+    /// Ask [`again`] and then [`admit`] about a boundary at `pc`, in a run
+    /// whose first block [`admit`] has just admitted at the bench's own PC
+    /// and in which `change` then happened.
+    ///
+    /// Each test below changes **one** thing a boundary can find changed, and
+    /// this holds the two answers together — so a shortcut that answered where
+    /// it should have asked is caught by the oracle rather than by a
+    /// hand-written expectation. Returns what [`again`] said and how many
+    /// ticks [`admit`] charged to answer the same question.
+    fn boundary(
+        b: &mut Bench,
+        pc: u64,
+        change: impl FnOnce(&mut State, &Lines, &mut Unlifted, u64),
+    ) -> (Again, u64) {
+        let Bench {
+            space,
+            cfg,
+            state,
+            tlb,
+            lines,
+            jit,
+        } = b;
+        let entry = state.pc;
+        let mut exec = Exec::new(state, tlb, space, cfg, lines, ExitMask::NONE, None);
+        let Admit::Ready(at) = admit(cfg, &jit.unlifted, &mut exec, entry) else {
+            panic!("the fixture's entry is a block");
+        };
+        change(exec.st, lines, &mut jit.unlifted, at.key);
+
+        let said = again(&at, &jit.unlifted, &mut exec, pc);
+        let before = exec.used;
+        let full = admit(cfg, &jit.unlifted, &mut exec, pc);
+        let charged = exec.used - before;
+        match said {
+            Again::Same => {
+                let Admit::Ready(now) = full else {
+                    panic!("the shortcut admitted a boundary `admit` answers {full:?} for");
+                };
+                assert_eq!(
+                    (
+                        now.origin,
+                        now.key,
+                        now.page,
+                        now.base,
+                        now.mode,
+                        now.generation
+                    ),
+                    (at.origin, at.key, at.page, at.base, at.mode, at.generation),
+                    "the shortcut kept an `Admitted` that `admit` would have replaced"
+                );
+                assert!(!now.leave, "and `admit` would have handed the run back");
+                assert_eq!(
+                    charged, 0,
+                    "the shortcut skipped a translation that charges"
+                );
+            }
+            Again::Interpret => {
+                assert!(
+                    matches!(full, Admit::Interpret),
+                    "the shortcut declined a boundary `admit` answers {full:?} for"
+                );
+                assert_eq!(
+                    charged, 0,
+                    "the shortcut skipped a translation that charges"
+                );
+            }
+            Again::Ask => {}
+        }
+        (said, charged)
+    }
+
+    /// [`Bench::paged`] with a second virtual page mapped, so a boundary onto
+    /// it is a cold walk rather than a fault.
+    fn two_pages() -> Bench {
+        use super::super::mmu::pte;
+        let b = Bench::paged(&FAR_LOOP);
+        b.poke(
+            0x3008,
+            ((0x5000 >> 12) << 10) | pte::V | pte::R | pte::X | pte::A,
+        );
+        b
+    }
+
+    #[test]
+    fn a_boundary_that_changed_nothing_is_answered_without_admit() {
+        // Every PC on the entry's page, the entry itself included — a loop's
+        // back edge is a boundary onto its own first instruction — under
+        // translation and without it.
+        for fixture in [two_pages, || Bench::new(&FAR_LOOP)] {
+            for pc in (0..0x1000).step_by(2) {
+                let (said, _) = boundary(&mut fixture(), pc, |_, _, _, _| {});
+                assert_eq!(said, Again::Same, "pc {pc:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_boundary_on_another_page_defeats_the_shortcut() {
+        // The page after, its last halfword, and a page far enough away to
+        // share the entry's slot in a direct-mapped set.
+        for pc in [0x1000, 0x1ffe, (mmu::TLB_ENTRIES as u64) << 12] {
+            let (said, _) = boundary(&mut two_pages(), pc, |_, _, _, _| {});
+            assert_eq!(said, Again::Ask, "pc {pc:#x}");
+        }
+        // And it is not a formality: the page after is cold, so `admit`
+        // walks for it and charges the walk.
+        let (_, charged) = boundary(&mut two_pages(), 0x1000, |_, _, _, _| {});
+        assert_ne!(
+            charged, 0,
+            "the cold page's walk is ticks the shortcut would have lost"
+        );
+    }
+
+    #[test]
+    fn a_change_of_privilege_defeats_the_shortcut() {
+        // The mode is part of a fetch entry's tag, so the entry the first
+        // block's translation left does not answer for another mode. From
+        // supervisor to machine the translation stops being a translation at
+        // all: the same PC names a different physical page.
+        let (said, _) = boundary(&mut two_pages(), 0, |st, _, _, _| {
+            st.csrs.priv_mode = Priv::Machine;
+        });
+        assert_eq!(said, Again::Ask);
+        // And to user mode it is a walk, which is ticks.
+        let (said, charged) = boundary(&mut two_pages(), 0, |st, _, _, _| {
+            st.csrs.priv_mode = Priv::User;
+        });
+        assert_eq!(said, Again::Ask);
+        assert_ne!(charged, 0, "user mode's translation of the same page walks");
+    }
+
+    #[test]
+    fn a_new_translation_generation_defeats_the_shortcut() {
+        // What `SFENCE.VMA` does, and a write to `satp`, `mstatus` or
+        // `sstatus`, an `xRET`, and a PMP write: every cached translation is
+        // stale, so the same PC on the same page in the same mode walks again.
+        let (said, charged) = boundary(&mut two_pages(), 0, |st, _, _, _| {
+            st.csrs.bump_translation();
+        });
+        assert_eq!(said, Again::Ask);
+        assert_ne!(charged, 0, "the walk after an `SFENCE.VMA` is ticks");
+    }
+
+    #[test]
+    fn a_pending_interrupt_defeats_the_shortcut() {
+        use crate::cpu::riscv::csr::{irq, status};
+        let (said, _) = boundary(&mut Bench::new(&FAR_LOOP), 0, |st, lines, _, _| {
+            st.csrs.mie |= irq::MTI;
+            st.csrs.mstatus |= status::MIE;
+            lines.set_pending(irq::MTI, true);
+        });
+        assert_eq!(said, Again::Interpret);
+        // Raised and not enabled, it is not pending, and the boundary is an
+        // ordinary one again.
+        let (said, _) = boundary(&mut Bench::new(&FAR_LOOP), 0, |_, lines, _, _| {
+            lines.set_pending(irq::MTI, true);
+        });
+        assert_eq!(said, Again::Same);
+    }
+
+    #[test]
+    fn a_stalled_wfi_defeats_the_shortcut() {
+        let (said, _) = boundary(&mut two_pages(), 0, |st, _, _, _| st.wfi = true);
+        assert_eq!(said, Again::Interpret);
+    }
+
+    #[test]
+    fn a_pc_known_to_be_unliftable_defeats_the_shortcut() {
+        let (said, _) = boundary(&mut two_pages(), 4, |_, _, unlifted, key| {
+            unlifted.note(4, key);
+        });
+        assert_eq!(said, Again::Interpret);
+        // An answer for another PC, or under another block key, is not that.
+        let (said, _) = boundary(&mut two_pages(), 4, |_, _, unlifted, key| {
+            unlifted.note(8, key);
+        });
+        assert_eq!(said, Again::Same);
+        let (said, _) = boundary(&mut two_pages(), 4, |_, _, unlifted, key| {
+            unlifted.note(4, key ^ 1);
+        });
+        assert_eq!(said, Again::Same);
+    }
+
+    /// A machine-mode bench whose code page PMP splits: the first half may be
+    /// executed and the second may not.
+    ///
+    /// Two top-of-range entries, both **locked** — an unlocked entry does not
+    /// constrain machine mode at all — so the page is one translation (the
+    /// identity) and two answers.
+    fn split_pmp() -> Bench {
+        const LOCK: u8 = 0x80;
+        const TOR: u8 = 1 << 3;
+        let mut b = Bench::new(&FAR_LOOP);
+        b.state.csrs.pmpaddr[0] = 0x800 >> 2;
+        b.state.csrs.pmpcfg[0] = LOCK | TOR | 0b111;
+        b.state.csrs.pmpaddr[1] = 0x1000 >> 2;
+        b.state.csrs.pmpcfg[1] = LOCK | TOR | 0b011;
+        b.state.csrs.bump_pmp();
+        b
+    }
+
+    #[test]
+    fn a_pmp_region_that_ends_inside_the_page_defeats_the_shortcut() {
+        // PMP is asked about the bytes at the PC, not about the page, so the
+        // same page under the same translation is two answers here.
+        for pc in [0u64, 0x7fc, 0x7fe] {
+            let (said, _) = boundary(&mut split_pmp(), pc, |_, _, _, _| {});
+            assert_eq!(said, Again::Same, "pc {pc:#x} is in the executable half");
+        }
+        for pc in [0x800u64, 0x802, 0xffe] {
+            let mut b = split_pmp();
+            let (said, _) = boundary(&mut b, pc, |_, _, _, _| {});
+            assert_eq!(said, Again::Ask, "pc {pc:#x} is in the half PMP refuses");
+            b.state.pc = pc;
+            assert!(
+                matches!(b.admit(), Admit::Trap(_)),
+                "and `admit` raises the access fault there"
+            );
+        }
+    }
+
+    /// A loop of blocks that never leaves its page: two computed jumps, which
+    /// a trace cannot merge and which are inside the lifted subset.
+    const SAME_PAGE: [u32; 6] = [
+        0x0100_0493, // addi  x9, x0, 16
+        0x0180_0513, // addi  x10, x0, 24
+        0x0004_8067, // jalr  x0, 0(x9)     ; 0x08 -> 0x10
+        0x0000_0013, // nop
+        0x0012_8293, // addi  x5, x5, 1     ; 0x10
+        0x0005_0067, // jalr  x0, 0(x10)    ; 0x14 -> 0x18
+    ];
+
+    #[test]
+    fn a_chain_that_stays_on_its_page_translates_its_entry_once_a_run() {
+        // The mechanism, as distinct from the agreement: without the shortcut
+        // every block boundary is one lookup in `mmu::Tlb`, and with it only
+        // a run's first is. The program makes no load and no store, so every
+        // lookup the hart counts is an entry translation.
+        let mut program = SAME_PAGE.to_vec();
+        program.push(0xff1f_f06f); // jal x0, -16      ; 0x18 -> 0x08
+        let mut b = Bench::paged(&program);
+        let mut oracle = Bench::paged(&program);
+        // One `advance` is one chain of at most `CHAIN` blocks, whatever the
+        // budget, so the run is counted in calls.
+        for n in 0..12 {
+            let used = b.advance(997);
+            let mut stepped = 0;
+            while stepped < used {
+                stepped += oracle.step();
+            }
+            assert_eq!(
+                (used, b.state.pc, b.state.x),
+                (stepped, oracle.state.pc, oracle.state.x),
+                "quantum {n}"
+            );
+        }
+        let stats = b.jit.disp.stats();
+        let (hits, misses) = b.tlb.stats();
+        assert!(stats.blocks > 100, "the loop ran as blocks: {stats:?}");
+        assert!(
+            (hits + misses) * 4 < stats.blocks,
+            "{} lookups for {} blocks: every boundary still translates its entry",
+            hits + misses,
+            stats.blocks
         );
     }
 
