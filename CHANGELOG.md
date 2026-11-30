@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.19](https://github.com/KarpelesLab/rsemu/compare/v0.0.18...v0.0.19) - 2026-11-30
+
+### Added
+
+- *(wasm)* turn ram-wide on in the browser demo
+- *(space)* put the word-at-a-time RAM store behind a `ram-wide` feature
+- *(sched)* let a runnable end its round at an event that appears mid-round
+- *(jit)* a block's exit stores its own slots where the host allows it
+- *(machine)* place the FMC on the stm32l476
+- *(dev-fmc)* the STM32 flexible memory controller as st.fmc
+
+### Fixed
+
+- *(sched)* a queued event behind virtual time waits for the machine
+- *(sched)* an idle runnable does not share its crystal
+- *(cpu-arm)* end a v7-M budget at an event a device takes on mid-round
+
+### Other
+
+- *(space)* point ram_cells' callgrind recipe at the path cargo prints
+- *(space)* say which unsafe the fallible allocation would still need
+- *(space)* keep a 32-bit host build of the RAM fast path warning-free
+- *(space)* bound a RAM value access once
+- *(space)* keep the dirty bit's rare half off the store path
+- *(space)* move a burst through guest RAM a machine word at a time
+- *(space)* fill guest RAM a machine word at a time
+- *(space)* make a naturally aligned RAM access one host access
+- *(space)* benchmark guest RAM cells alone
+- re-measure the two rows the first numbers left in doubt
+- state the tim row's census as measured
+- an event that appears mid-round ends the round
+- *(sched)* take the stop view once per run call
+- record what a block-to-block transition costs and whose cost it is
+- *(jit)* keep a chain step's predecessor in a local
+- *(jit)* one bounds test for a summarised flush's two boundary records
+- *(jit)* resolve a chained transition's link in one visit to its slot
+- *(cpu-arm-a64)* pass the Copy config by value in the store-pair helper
+- *(cpu-arm)* give a racing writer time before calling a stamp broken
+- *(cpu-arm-a64)* skip the shadow fill a core without a shadow cannot owe
+- *(cpu-arm-a64)* fetch through an inlined word read
+- *(cpu-arm)* take the abort snapshot only for instructions that can abort
+- *(cpu-arm)* ask the MMU for its regime only when its stamp has moved
+- *(cpu-arm-a64)* give instruction fetches a read cache of their own
+- *(cpu-arm-a64)* store to plain RAM through an AccessCache
+- *(cpu-arm)* store to plain RAM through an AccessCache
+- *(dev-usart)* hold the lock-free pin copy to the driven record
+- *(space)* give a crowded bucket a second table instead of a search
+- *(dev-gpio)* read IDR sixteen pins at a time
+- *(dev-usart)* read a register in one critical section
+- *(space)* lay a device store out without the per-byte loop
+- record the FMC on the stm32l476 and where a parallel LCD goes
+- *(machine)* drive an 8080 panel through the stm32l476's FMC
+
 ## [0.0.18](https://github.com/KarpelesLab/rsemu/compare/v0.0.17...v0.0.18) - 2026-11-29
 
 ### Added
