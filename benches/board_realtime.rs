@@ -64,25 +64,41 @@
 //! `valgrind --tool=callgrind` on `--only stm32wb55/wait --runs 1 --millis 30`:
 //! host instructions per read of a `TIM2` register, of which the loop makes
 //! two in four guest instructions, so each read carries one of the other two
-//! with it. 799 846 reads in the profile, 1 931 108 642 instructions in all.
+//! with it. 799 846 reads in the profile. *Before* is the timer caught up
+//! through its slot by stepping, 1 931 108 642 instructions in all; *now* it
+//! takes itself to the tick of the access by arithmetic
+//! (`LazyLink::sync_with`, `st.tim`'s `glide`), 1 138 435 115.
 //!
-//! | where | instructions per read |
-//! | --- | ---: |
-//! | the core: `run_steps` (227 an instruction, two of them), `execute`, `load_store`, `read_mem`, the `adds` and the `b` | 818 |
-//! | the address space: `AddressSpace::read`, `FlatEntry::read_value`, `Endian::load` | 265 |
-//! | `st.tim`'s own `MemOps::read` and `read_register` | 135 |
-//! | reaching the device to catch it up: `LazyLink::sync_slow`, `LazySlot::sync_linked`, `freshen`, five virtual calls | 326 |
-//! | the catch-up itself, `Tim::advance_to` | 843 |
+//! | where | before | now |
+//! | --- | ---: | ---: |
+//! | the core: `run_steps` (227 an instruction, two of them), `execute`, `load_store`, `read_mem`, the `adds` and the `b` | 818 | 818 |
+//! | the address space: `AddressSpace::read`, `FlatEntry::read_value`, `Endian::load` | 265 | 265 |
+//! | `st.tim`'s own `MemOps::read` and `read_register` | 135 | 115 |
+//! | finding the tick: the link, the slot and five virtual calls before; the link's copy of the slot's numbers now | 326 | 113 |
+//! | getting there: `Tim::advance_to` before, `glide` and `step` now | 843 | 82 |
+//! | a read, all told | 2 387 | 1 393 |
 //!
-//! And inside that last line: the stepping loop (`advance_locked`,
-//! `run_counter`, `clocks_to_event`) 235, `drive_pins` 261 to learn that no
-//! pin moved, `publish` 115 to recompute a next event that did not move
+//! What the 843 were: the stepping loop 235, `drive_pins` 261 to learn that
+//! no pin moved, `publish` 115 to recompute a next event that had not moved
 //! either, `settle_outputs` 89, `settle_filters` 64, `settle_matches` 62,
 //! `step` 17. A timer on the core's own clock has a new tick to reach on
-//! every access, so none of it is skipped by being *caught up*.
+//! every access, so none of it was skipped by being *caught up*.
 //!
-//! The `poll` row beside it is the floor the first two lines set: 1 238
-//! instructions a read with both devices answering in 100 to 200.
+//! The first two lines are the floor for any register, and the `poll` row is
+//! what it looks like: 1 238 instructions a read with both devices answering
+//! in 100 to 200. The wall clock moved further than the count — 0.50x to
+//! 1.03x of real time — because most of what went was locked instructions.
+//!
+//! # What the other rows say about the other devices
+//!
+//! `stm32.spi`, `st.i2c`, `st.i2c-v2`, `st.usart`, `st.usbfs`, `st.flash`
+//! and `st.wb-cpu2` still keep their catch-up handle behind a lock, which an
+//! access to one of them takes. In the `poll`, `systick` and `tim` rows that
+//! costs nothing, because no firmware here touches them: an untimed USART
+//! returns before the lock, and what is left of them is the catch-up at the
+//! end of each round, under 0.1 % of the `tim` row (USB 0.39 M, I2C 0.19 M
+//! and SPI 0.13 M instructions of 851 M) and less of the others. A row that
+//! polls one of them is what would show a link paying for it.
 //!
 //! # What it does not have
 //!
