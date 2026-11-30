@@ -40,6 +40,17 @@
 //! numbers and `atmel.atecc`'s serial do ([`crate::core::rand`]): two runs of
 //! one board see one ID, `-p seed=…` deals another, and nothing reads the host.
 //!
+//! # The ADC's calibration word
+//!
+//! `vrefint-cal-offset` places **VREFINT_CAL**, the factory's 12-bit
+//! conversion of the internal reference at VDDA = 3.0 V, which firmware
+//! divides by to learn VDDA (ST's LL ADC driver: `VREFINT_CAL_ADDR`,
+//! `VREFINT_CAL_VREF` 3000 mV; on an L4 at `0x1FFF75AA`, offset `0xaa` in the
+//! block at `0x1FFF7500`). `vrefint-cal` is its value, by default `0x0676`:
+//! VREFINT's typical 1.212 V read at 3.0 V (1.212 / 3.0 × 4095). Firmware
+//! that measures a battery against VDDA reads a flat supply when the word
+//! is zero.
+//!
 //! # Everything else
 //!
 //! Reads anywhere else in the block return zero — the factory area holds more
@@ -80,6 +91,10 @@ const STATE_VERSION: u32 = 1;
 /// ST's company ID, the top 24 bits of a WB UID64's second word (RM0434
 /// §3.5: "the 24-bit ST company ID returns 0x00 80 E1").
 const ST_COMPANY_ID: u32 = 0x0000_80e1;
+
+/// VREFINT_CAL's default: the typical 1.212 V reference converted at
+/// VDDA = 3.0 V, 12-bit (1.212 / 3.0 × 4095, rounded).
+const VREFINT_CAL_TYPICAL: u16 = 0x0676;
 
 /// The bytes the block answers with, laid out at their offsets.
 ///
@@ -149,6 +164,9 @@ impl Devinfo {
         let seed: u64 = r.or("seed", 0)?;
         let uid64_at: Option<u64> = r.optional("uid64-offset")?;
         let uid64_device = r.or_range("uid64-device", 0x26u64, 0..=0xff)? as u32;
+        let vrefint_at: Option<u64> = r.optional("vrefint-cal-offset")?;
+        let vrefint_cal =
+            r.or_range("vrefint-cal", u64::from(VREFINT_CAL_TYPICAL), 0..=0xfff)? as u16;
         r.finish()?;
 
         let mut bytes = alloc::vec![0u8; size];
@@ -170,6 +188,7 @@ impl Devinfo {
         let mut uid64 = [0u8; 8];
         uid64[4..].copy_from_slice(&((ST_COMPANY_ID << 8) | uid64_device).to_le_bytes());
         let uid64_offset = place("uid64-offset", uid64_at, &uid64)?;
+        place("vrefint-cal-offset", vrefint_at, &vrefint_cal.to_le_bytes())?;
 
         let contents = Arc::new(Contents {
             bytes: Mutex::with_rank(LockRank::DEVICE, bytes),
@@ -320,6 +339,18 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "WB: UID64's device ID byte (0x26 by default; 0x27 for rev X)",
         },
+        PropertySpec {
+            name: "vrefint-cal-offset",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "where the ADC's VREFINT_CAL halfword is (0xaa in an L4's block at 0x1FFF7500)",
+        },
+        PropertySpec {
+            name: "vrefint-cal",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "VREFINT_CAL's value (0x0676 by default: 1.212 V read at VDDA = 3.0 V)",
+        },
     ],
     construct: |props| Ok(Box::new(Devinfo::new(props)?)),
 };
@@ -355,6 +386,8 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("package", ValueKind::Uint).range(0, 0xffff))
         .prop(PropSchema::new("uid64-offset", ValueKind::Uint))
         .prop(PropSchema::new("uid64-device", ValueKind::Uint).range(0, 0xff))
+        .prop(PropSchema::new("vrefint-cal-offset", ValueKind::Uint))
+        .prop(PropSchema::new("vrefint-cal", ValueKind::Uint).range(0, 0xfff))
         .region("")
         .region("regs")
 }
@@ -392,6 +425,26 @@ mod tests {
         assert_eq!(read(&d, 0x2a0, 2), 2048);
         assert_eq!(read(&d, 0, 2), 0x11);
         assert_eq!(read(&d, 0x100, 4), 0, "everything else reads zero");
+    }
+
+    #[test]
+    fn an_l4_block_carries_vrefint_cal_where_the_ll_driver_reads_it() {
+        let props = Props::new()
+            .with("size", Value::Size(0xe2))
+            .with("flash-kb", Value::Uint(1024))
+            .with("flash-size-offset", Value::Uint(0xe0))
+            .with("vrefint-cal-offset", Value::Uint(0xaa));
+        let d = Devinfo::new(&props).expect("a valid L4 block");
+        // `*VREFINT_CAL_ADDR`, a halfword at 0x1FFF75AA.
+        assert_eq!(read(&d, 0xaa, 2), 0x0676);
+        let props = props.with("vrefint-cal", Value::Uint(0x0680));
+        assert_eq!(read(&Devinfo::new(&props).unwrap(), 0xaa, 2), 0x0680);
+        let none = Props::new().with("size", Value::Size(0xe2));
+        assert_eq!(
+            read(&Devinfo::new(&none).unwrap(), 0xaa, 2),
+            0,
+            "absent unless placed"
+        );
     }
 
     #[test]

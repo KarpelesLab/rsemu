@@ -147,10 +147,12 @@ machine "stm32l476" {
 
   # The factory signature at `PACKAGE_BASE` 0x1FFF7500: the package code
   # (+0), the 96-bit UID at `UID_BASE` (+0x90) and the flash size in KiB at
-  # `FLASHSIZE_BASE` (+0xE0). The UID is drawn from `seed`.
+  # `FLASHSIZE_BASE` (+0xE0). The UID is drawn from `seed`. The ADC's
+  # VREFINT_CAL at 0x1FFF75AA (+0xAA, ST's LL ADC `VREFINT_CAL_ADDR`), its
+  # typical value.
   object devinfo "st.devinfo" {
     size = 0xe2, flash-kb = 1024, seed = seed, package = 0x00
-    package-offset = 0x0, uid-offset = 0x90, flash-size-offset = 0xe0
+    package-offset = 0x0, uid-offset = 0x90, flash-size-offset = 0xe0, vrefint-cal-offset = 0xaa
   }
   # DEV_ID 0x415, REV_ID 0x1000 ("Rev 1"): RM0351 §48.6.1, the defaults.
   object dbgmcu "st.dbgmcu" { variant = "l4" }
