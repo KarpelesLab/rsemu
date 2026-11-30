@@ -176,7 +176,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -516,6 +516,10 @@ struct Registers {
     /// `RCC_APB2ENR.SYSCFGEN` and `RCC_APB2RSTR.SYSCFGRST`, as a board's wires
     /// deliver them.
     gate: ClockGate,
+    /// Every `p{x}{n}` input handed out, so a pin with more than one can be
+    /// wired-OR across them (see [`PortPin`]). Weak: the device keeps the
+    /// strong references, and a pin holds these registers.
+    port_pins: Mutex<Vec<Weak<PortPin>>>,
 }
 
 impl fmt::Debug for Registers {
@@ -945,6 +949,7 @@ impl Syscfg {
             boot: Arc::clone(&boot),
             fwdis_out: Mutex::with_rank(LockRank::WIRE, None),
             gate: ClockGate::new(),
+            port_pins: Mutex::with_rank(LockRank::LEAF, Vec::new()),
         });
         *regs.state.lock() = regs.reset_state();
         boot.select(regs.state.lock().memrmp & MEM_MODE_MASK);
@@ -1260,6 +1265,7 @@ impl Device for Syscfg {
             inputs: FanIn::new(sources),
         });
         self.pins.lock().push(Arc::clone(&sink));
+        self.regs.port_pins.lock().push(Arc::downgrade(&sink));
         Some(SinkPin { sink, line: pin })
     }
 }
@@ -1372,6 +1378,14 @@ pub fn schema() -> ClassSchema {
 /// Keeps a [`FanIn`] and wire-ORs its sources, because a wire hands each sink
 /// the level of the *driver that changed* rather than the resolved level of
 /// the net (`ROADMAP.md` §4.3).
+///
+/// A pin can be handed out more than once — the port's own wire, and the
+/// copper of something outside the chip a board drives into the mux (a button
+/// on a GPIO input: the port's wire carries the pin's *drive*, which for an
+/// input is nothing) — and the pin is the wired-OR of all of them. Each
+/// input recording only its own level and writing it outright made the last
+/// writer win: a port re-publishing its pin dropped a button held since power
+/// on, and the release then made no edge at the EXTI.
 #[derive(Debug)]
 pub struct PortPin {
     regs: Arc<Registers>,
@@ -1403,8 +1417,24 @@ impl PortPin {
 impl WireSink for PortPin {
     fn set_level(&self, src: WireId, _line: u32, level: Level) {
         self.inputs.set(src, level);
-        let high = self.inputs.resolve(Resolve::Or).is_high();
+        let high = self.inputs.resolve(Resolve::Or).is_high() || self.regs.pin_held(self);
         self.regs.set_pin(self.port, self.pin, high);
+    }
+}
+
+impl Registers {
+    /// Whether another input on `pin`'s port pin is holding it high.
+    fn pin_held(&self, pin: &PortPin) -> bool {
+        self.port_pins
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|other| {
+                !core::ptr::eq(other.as_ref(), pin)
+                    && other.port == pin.port
+                    && other.pin == pin.pin
+                    && other.inputs.resolve(Resolve::Or).is_high()
+            })
     }
 }
 
@@ -1944,6 +1974,26 @@ mod tests {
         assert_eq!(peek(&s, 0x04), 0x0004_0000);
         select(&s, 4, 2);
         assert_eq!(s.selected_port(4), Some(2), "and now the clock is running");
+    }
+
+    #[test]
+    fn a_pin_handed_out_twice_is_the_wired_or_of_both() {
+        // The port's own wire and a button's copper on one GPIO input: the
+        // port re-publishing its pin (nothing, for an input) must not drop
+        // the button, or its release makes no edge.
+        let s = syscfg();
+        let line2 = watch(&s, "exti2");
+        let (port, button) = (WireId::new(1), WireId::new(2));
+        let from_port = Device::sink(&s, "pa2", &[port]).expect("pa2");
+        let from_button = Device::sink(&s, "pa2", &[button]).expect("pa2 again");
+        from_button.sink.set_level(button, 2, Level::High);
+        assert!(high(&line2), "pressed");
+        from_port.sink.set_level(port, 2, Level::Low);
+        assert!(high(&line2), "the port's low does not overrule the button");
+        from_button.sink.set_level(button, 2, Level::Low);
+        assert!(!high(&line2), "released");
+        from_port.sink.set_level(port, 2, Level::High);
+        assert!(high(&line2), "either input alone raises it");
     }
 
     #[test]
