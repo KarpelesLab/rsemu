@@ -719,6 +719,22 @@ fn cases<'a>(
             sum
         }),
     ));
+    // The same through an `AccessCache`'s span, which starts at the address.
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: span fetch 2x16",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = black_box(code + ((i * 4) & 0xffff));
+                if let Some(span) = cache.span_at(space, pc, Perms::EXEC) {
+                    sum = sum.wrapping_add(span.read_value(0, Width::U16).unwrap_or(1));
+                    sum = sum.wrapping_add(span.read_value(2, Width::U16).unwrap_or(1));
+                }
+            }
+            sum
+        }),
+    ));
     // What the cache costs an access it cannot serve: the compare and a
     // failed lookup in front of the same `space.read`.
     let mut cache = AccessCache::new();
