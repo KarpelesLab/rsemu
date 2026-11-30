@@ -58,7 +58,7 @@
 //! stack-frame formats, and §8 for instruction timing. `docs/cpu/m68k.md`
 //! records where to find both. No copyleft emulator was consulted.
 
-use crate::core::space::{AddressSpace, MemAttrs, MemResult, ReadCache};
+use crate::core::space::{AccessCache, AddressSpace, MemAttrs, MemResult, ReadCache};
 use crate::core::value::Width;
 
 use super::fpu::{self, Fpu, bits as fpbits};
@@ -581,6 +581,28 @@ pub(super) struct Derived {
     /// `ReadCache` rather than `AccessCache`, by measurement: 969 host
     /// instructions per instruction of the memory loop against 1001.
     data: ReadCache,
+    /// This core's way to the plain RAM it stores into, without the
+    /// topology guard.
+    ///
+    /// A store through it is the store [`AddressSpace::write`] would have
+    /// made: the same bytes in the same store, the same dirty page, and the
+    /// exclusive monitor told on both sides of it, because the map behind it
+    /// holds only what the space's own quick path answers from the leaf
+    /// alone and makes the same final call (`core::space::cache`,
+    /// "Exactness"). ROM is not writable through it, a device is never in
+    /// it, and neither is a banked window or a mirror — so a write to a
+    /// register is still one call to the device, at the point in the
+    /// instruction where the instruction makes it.
+    ///
+    /// It checks the generation and the identity of the space on every
+    /// access, so a retopology and a move to another space are both noticed
+    /// by the cache itself; [`Derived::forget_space`] clears it anyway, so a
+    /// core that has left a space does not keep its stores alive.
+    ///
+    /// What the translated engine has to hear about a store — the page, for
+    /// its block cache — it still hears from `Exec::note_write`, which runs
+    /// after the store whichever way the store was made.
+    stores: AccessCache,
     /// Send every access to the address space, as if nothing here existed.
     ///
     /// Test builds only: it is what gives `tests_derived` an oracle, a core
@@ -596,6 +618,7 @@ impl Derived {
             decode: DecodeMemo::new(cfg.model, copro_of(cfg)),
             fetch: ReadCache::new(),
             data: ReadCache::new(),
+            stores: AccessCache::new(),
             #[cfg(test)]
             bypass: false,
         }
@@ -611,6 +634,7 @@ impl Derived {
     pub(super) fn forget_space(&mut self) {
         self.fetch.clear();
         self.data.clear();
+        self.stores.clear();
     }
 
     /// Whether every access must go to the address space. Never, outside a
@@ -1387,16 +1411,28 @@ impl<'a> Exec<'a> {
             return Err(self.bus_fault(addr, false, fc, 1, u32::from(value)));
         };
         self.internal(4);
-        match self
-            .space
-            .write(at, Width::U8, u64::from(value), self.attrs())
-        {
+        match self.store(at, Width::U8, u64::from(value)) {
             Ok(()) => {
                 self.note_write(at);
                 Ok(())
             }
             Err(_) => Err(self.bus_fault(addr, false, fc, 1, u32::from(value))),
         }
+    }
+
+    /// One write bus cycle, at a bus address.
+    ///
+    /// [`AddressSpace::write`], through the cache that remembers where plain
+    /// RAM is — see [`Derived::stores`] for why that is the same store.
+    #[inline]
+    fn store(&mut self, at: u64, width: Width, value: u64) -> MemResult {
+        let attrs = self.attrs();
+        if self.derived.bypassed() {
+            return self.space.write(at, width, value, attrs);
+        }
+        self.derived
+            .stores
+            .write(self.space, at, width, value, attrs)
     }
 
     /// One word write, faulting on an odd address — except on a 68020, which
@@ -1423,10 +1459,7 @@ impl<'a> Exec<'a> {
             return Err(self.bus_fault(addr, false, fc, 2, u32::from(value)));
         };
         self.internal(4);
-        match self
-            .space
-            .write(at, Width::U16, u64::from(value), self.attrs())
-        {
+        match self.store(at, Width::U16, u64::from(value)) {
             Ok(()) => {
                 self.note_write(at);
                 Ok(())

@@ -366,6 +366,151 @@ fn a_load_from_a_device_reaches_the_device_every_time() {
     assert_eq!(device.log(), alloc::vec![(false, 0, 2, 0); 50]);
 }
 
+/// `ADDQ.W #1,D0`, `MOVE.W D0,addr.L` and a `BRA` back: a loop that stores a
+/// count at `addr`. Thirty clocks an iteration — four, sixteen and ten.
+fn storer(addr: u32) -> [u16; 5] {
+    [0x5240, 0x33c0, (addr >> 16) as u16, addr as u16, 0x60f6]
+}
+
+/// Run [`storer`] for `n` more iterations.
+fn store_times(cpu: &M68k, n: u64) {
+    assert_eq!(cpu.run(30 * n), 30 * n);
+}
+
+fn peek_word(store: &RamStore, at: u64) -> u16 {
+    let mut bytes = [0u8; 2];
+    store.read_at(at, &mut bytes).unwrap();
+    u16::from_be_bytes(bytes)
+}
+
+#[test]
+fn a_store_lands_in_the_store_and_marks_its_page() {
+    let ram = program(&storer(0x9000));
+    let space = space_over(&ram);
+    let cpu = core_on(&space);
+    ram.clear_dirty();
+    store_times(&cpu, 10);
+    assert_eq!(peek_word(&ram, 0x9000), 10);
+    assert_eq!(space.read(0x9000, Width::U16, MemAttrs::DEFAULT), Ok(10));
+    // The dirty bitmap is how a snapshot and a display find what changed; a
+    // store that skipped it would be a store nobody redraws.
+    let mut dirty = Vec::new();
+    ram.for_each_dirty_page(|page| dirty.push(page));
+    assert_eq!(dirty.len(), 1, "one page was written: {dirty:?}");
+}
+
+#[test]
+fn a_store_follows_a_remap() {
+    let ram = program(&storer(0x9000));
+    let space = space_over(&ram);
+    let cpu = core_on(&space);
+    store_times(&cpu, 10);
+    let over = Arc::new(RamStore::new(PAGE));
+    space
+        .topology()
+        .map_with_priority(
+            Region::ram("over", over.clone()).with_endian(Endian::Big),
+            0x9000,
+            1,
+        )
+        .unwrap();
+    store_times(&cpu, 5);
+    assert_eq!(peek_word(&over, 0), 15, "the store missed the new mapping");
+    assert_eq!(peek_word(&ram, 0x9000), 10, "and went on into the old one");
+}
+
+#[test]
+fn a_core_moved_to_another_space_stores_into_it() {
+    let (a, b) = (program(&storer(0x9000)), program(&storer(0x9000)));
+    let (first, second) = (space_over(&a), space_over(&b));
+    assert_eq!(first.generation(), second.generation());
+    let cpu = core_on(&first);
+    store_times(&cpu, 10);
+    cpu.attach_space(second);
+    store_times(&cpu, 5);
+    assert_eq!(peek_word(&b, 0x9000), 15);
+    assert_eq!(
+        peek_word(&a, 0x9000),
+        10,
+        "a store reached the space it left"
+    );
+}
+
+#[test]
+fn a_store_through_a_bank_switched_window_follows_the_bank() {
+    let ram = program(&storer(0x2_0000));
+    let banks = Arc::new(RamStore::new(2 * PAGE));
+    let space = space_over(&ram);
+    let store: RegionRef = Region::ram("banks", banks.clone())
+        .with_endian(Endian::Big)
+        .into();
+    let window: RegionRef = Region::alias("bank", store.clone(), 0, PAGE)
+        .unwrap()
+        .into();
+    {
+        let mut topology = space.topology();
+        topology.map(store, 0x4_0000).unwrap();
+        topology.map(window.clone(), 0x2_0000).unwrap();
+    }
+    let cpu = core_on(&space);
+    store_times(&cpu, 10);
+    space.rebase(&window, PAGE).unwrap();
+    store_times(&cpu, 5);
+    assert_eq!(peek_word(&banks, PAGE), 15, "the store missed the new bank");
+    assert_eq!(peek_word(&banks, 0), 10, "and went on into the old one");
+}
+
+#[test]
+fn a_store_to_a_device_reaches_the_device_every_time() {
+    // A write to a register is an event: fifty of them are fifty calls, with
+    // the data each one carried, in order.
+    let ram = program(&storer(0x2_0000));
+    let space = space_over(&ram);
+    let device = Recorder::new(None);
+    space
+        .topology()
+        .map(
+            Region::io("device", PAGE, device.clone() as Arc<dyn MemOps>).with_endian(Endian::Big),
+            0x2_0000,
+        )
+        .unwrap();
+    let cpu = core_on(&space);
+    store_times(&cpu, 50);
+    let expected: Vec<_> = (1..=50u64).map(|n| (true, 0, 2, n)).collect();
+    assert_eq!(device.log(), expected);
+}
+
+#[test]
+fn a_store_to_rom_is_what_the_rom_makes_of_it() {
+    // ROM is plain memory to read and not to write: a store has to reach
+    // the space, which swallows it or refuses it as the region says.
+    for (on_write, faults) in [(RomWrite::Ignore, false), (RomWrite::Fault, true)] {
+        let ram = program(&storer(0x2_0000));
+        // A bus error parks on a `BRA` to itself.
+        poke_long(&ram, 2 * 4, 0x600);
+        poke_word(&ram, 0x600, 0x60fe);
+        let space = space_over(&ram);
+        let image = alloc::vec![0xa5u8; PAGE as usize];
+        space
+            .topology()
+            .map(
+                Region::rom("rom", Arc::new(RomStore::new(image)), on_write)
+                    .with_endian(Endian::Big),
+                0x2_0000,
+            )
+            .unwrap();
+        let cpu = core_on(&space);
+        cpu.run(30 * 10);
+        assert_eq!(
+            space.read(0x2_0000, Width::U16, MemAttrs::DEFAULT),
+            Ok(0xa5a5),
+            "{on_write:?}: the ROM changed"
+        );
+        assert_eq!(cpu.bus_faults().0 != 0, faults, "{on_write:?}");
+        assert_eq!(cpu.regs().pc == 0x600, faults, "{on_write:?}");
+    }
+}
+
 /// A space with one of everything a core's access can land on, and the
 /// handles a test needs to move it and to see what reached the device.
 struct Mixed {
@@ -497,6 +642,13 @@ fn image(store: &RamStore) -> Vec<u8> {
     bytes
 }
 
+/// The pages of `store` that have been written since it was made.
+fn dirty(store: &RamStore) -> Vec<u64> {
+    let mut pages = Vec::new();
+    store.for_each_dirty_page(|page| pages.push(page));
+    pages
+}
+
 /// The oracle. One core with everything it remembers switched off, so every
 /// access is [`AddressSpace::read`] or [`AddressSpace::write`]; one as
 /// shipped. Random code, on every processor, over a space with RAM, ROM, a
@@ -572,6 +724,11 @@ fn a_core_that_remembers_is_a_core_that_asks() {
             assert!(
                 image(&remembers.banks) == image(&asks.banks),
                 "{cfg:?} seed {seed:#x}: the two cores left different banks"
+            );
+            assert_eq!(
+                (dirty(&remembers.ram), dirty(&remembers.banks)),
+                (dirty(&asks.ram), dirty(&asks.banks)),
+                "{cfg:?} seed {seed:#x}: the two cores dirtied different pages"
             );
             let log = remembers.device.log();
             assert_eq!(
