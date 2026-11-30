@@ -4318,6 +4318,22 @@ harness          = false
 required-features = ["machine-mac-plus", "machine-mac-classic", "machine-m68k-mini", "cpu-m68k-lift", "jit"]
 
 [[bench]]
+# How fast the 680x0 interpreter runs on its own -- the core behind the Amigas
+# and the compact Macintoshes -- in guest instructions and guest cycles per wall
+# second, through both of its doors (`M68k::step` and the scheduler's
+# `run_budget`), on guests written in the bench: register arithmetic, memory in
+# four addressing modes, calls and returns, a device poll, an interrupt every
+# quantum, the 68020's extension-word modes and a 68881. `m68k_mac_boot` above
+# needs a ROM and times a board; this needs nothing and times the core. Every
+# `run_budget` run is checked against a stepped run brought to the same
+# instruction, on a fingerprint of the registers, the cycle count and every
+# byte of RAM, so a change that moved behaviour fails here before it is timed.
+# `harness = false` for the reason the other dispatch benchmarks give.
+name             = "m68k_dispatch"
+harness          = false
+required-features = ["std", "cpu-m68k"]
+
+[[bench]]
 # What one guest memory access costs in `core::space`, alone: a fetch, a RAM
 # load and store, an MMIO access, a miss and the debug path, in the call shapes
 # the ARM interpreters issue them, over an STM32WB55-shaped map and an arm64
