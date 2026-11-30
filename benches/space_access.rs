@@ -681,6 +681,44 @@ fn cases<'a>(
             sum
         }),
     ));
+    // The pattern that moves the load memo: an instruction, a literal from
+    // the pool beside it, and a load from RAM, so that consecutive loads are
+    // in different regions.
+    let mut cache = AccessCache::new();
+    let r = rnd.clone();
+    v.push((
+        "access cache: fetch+literal+load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 3 {
+                let pc = code + ((i * 4) & 0x7fc);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(pc), Width::U32, fetch)));
+                let a = code + 0x800 + ((i * 8) & 0x7f8);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+            }
+            sum
+        }),
+    ));
+    // `cpu::arm::v7m`'s fetch: both halfwords of an instruction out of one
+    // lookup of the page, through the span the page cache hands out.
+    let mut cache = ReadCache::new();
+    v.push((
+        "cached span: fetch 2x16",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = black_box(code + ((i * 4) & 0xffff));
+                let at = pc & (ReadCache::PAGE - 1);
+                if let Some(span) = cache.span_at(space, pc, Perms::EXEC) {
+                    sum = sum.wrapping_add(span.read_value(at, Width::U16).unwrap_or(1));
+                    sum = sum.wrapping_add(span.read_value(at + 2, Width::U16).unwrap_or(1));
+                }
+            }
+            sum
+        }),
+    ));
     // What the cache costs an access it cannot serve: the compare and a
     // failed lookup in front of the same `space.read`.
     let mut cache = AccessCache::new();
