@@ -421,6 +421,8 @@ mod tests_68030;
 #[cfg(test)]
 mod tests_68040;
 #[cfg(test)]
+mod tests_derived;
+#[cfg(test)]
 mod tests_fpu;
 #[cfg(test)]
 mod tests_transcend;
@@ -1755,6 +1757,9 @@ impl M68k {
     pub fn attach_space(&self, space: Arc<AddressSpace>) {
         let mut session = self.session.lock();
         session.space = Some(space);
+        // What the interpreter remembered of the old space's pages is checked
+        // against a topology generation, and the new space's may equal it.
+        session.derived.forget_space();
         // Every translation was lifted through the *old* space, and the
         // dispatcher's staleness counters cannot see a space replaced under
         // it: a topology generation belongs to one space and a store filter

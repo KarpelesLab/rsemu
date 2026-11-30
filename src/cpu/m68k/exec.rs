@@ -58,7 +58,7 @@
 //! stack-frame formats, and §8 for instruction timing. `docs/cpu/m68k.md`
 //! records where to find both. No copyleft emulator was consulted.
 
-use crate::core::space::{AddressSpace, MemAttrs};
+use crate::core::space::{AddressSpace, MemAttrs, ReadCache};
 use crate::core::value::Width;
 
 use super::fpu::{self, Fpu, bits as fpbits};
@@ -546,6 +546,33 @@ pub(super) struct Derived {
     /// What each opcode word decodes to on this processor. See
     /// [`DecodeMemo`] for why it never needs invalidating.
     decode: DecodeMemo,
+    /// The pages the instruction stream has lately been fetched from,
+    /// resolved to the store behind each.
+    ///
+    /// A fetch through it is the fetch [`AddressSpace::read`] would have made
+    /// — the same word or the same refusal — because a page is answered from
+    /// here only when it is plain RAM or ROM with nothing left to decide
+    /// (`core::space::direct`), and every other page is handed to the space
+    /// unchanged. No device is ever behind a remembered page, so no device
+    /// sees one access fewer, and the four clocks a bus cycle costs are
+    /// charged before the cache is asked, not by it.
+    ///
+    /// The bytes are read live, never copied, so a store into the code —
+    /// this core's or another master's — needs no invalidation. What can
+    /// make a slot stale is a retopology, which the slot's own generation
+    /// test notices, and a move to another space, which
+    /// [`Derived::forget_space`] is for.
+    ///
+    /// Its own cache rather than one shared with data: the table is
+    /// direct-mapped on the page number, and code and the data it works on
+    /// would otherwise evict each other whenever their pages share an index.
+    fetch: ReadCache,
+    /// Send every access to the address space, as if nothing here existed.
+    ///
+    /// Test builds only: it is what gives `tests_derived` an oracle, a core
+    /// with none of the caches, to hold a core with all of them to.
+    #[cfg(test)]
+    pub(super) bypass: bool,
 }
 
 impl Derived {
@@ -553,6 +580,34 @@ impl Derived {
     pub(super) const fn new(cfg: &Config) -> Derived {
         Derived {
             decode: DecodeMemo::new(cfg.model, copro_of(cfg)),
+            fetch: ReadCache::new(),
+            #[cfg(test)]
+            bypass: false,
+        }
+    }
+
+    /// Forget everything that was learned from the address space, because
+    /// the core is being attached to another one.
+    ///
+    /// A slot is checked against the generation of whichever space it is
+    /// used with, and two spaces can be at the same generation — so nothing
+    /// but this stands between a core that changed spaces and words read out
+    /// of the one it left.
+    pub(super) fn forget_space(&mut self) {
+        self.fetch.clear();
+    }
+
+    /// Whether every access must go to the address space. Never, outside a
+    /// test build, where it is a constant the compiler removes.
+    #[inline]
+    const fn bypassed(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.bypass
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 }
@@ -1253,7 +1308,13 @@ impl<'a> Exec<'a> {
             return Err(self.bus_fault(addr, true, fc, 2, 0));
         };
         self.internal(4);
-        match self.space.read(at, Width::U16, self.attrs()) {
+        let attrs = self.attrs();
+        let read = if program && !self.derived.bypassed() {
+            self.derived.fetch.read(self.space, at, Width::U16, attrs)
+        } else {
+            self.space.read(at, Width::U16, attrs)
+        };
+        match read {
             Ok(v) => Ok(v as u16),
             Err(_) => Err(self.bus_fault(addr, true, fc, 2, 0)),
         }
