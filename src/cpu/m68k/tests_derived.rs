@@ -238,6 +238,134 @@ fn code_behind_a_device_is_fetched_from_the_device_every_time() {
     }
 }
 
+/// `MOVE.W addr.L,D0` and a `BRA` back: a loop that says what a load from
+/// `addr` currently returns. Twenty-six clocks an iteration — sixteen for
+/// the move, three fetches and the load, and ten for the branch.
+fn loader(addr: u32) -> [u16; 4] {
+    [0x3039, (addr >> 16) as u16, addr as u16, 0x60f8]
+}
+
+/// The low word of `D0`: what [`loader`] last loaded.
+fn loaded(cpu: &M68k) -> u16 {
+    cpu.regs().d[0] as u16
+}
+
+#[test]
+fn a_load_sees_a_store_another_master_made() {
+    let ram = program(&loader(0x9000));
+    poke_word(&ram, 0x9000, 0x1111);
+    let space = space_over(&ram);
+    let cpu = core_on(&space);
+    cpu.run(4_000);
+    assert_eq!(loaded(&cpu), 0x1111);
+    space
+        .write(0x9000, Width::U16, 0x2222, MemAttrs::DEFAULT)
+        .unwrap();
+    cpu.run(400);
+    assert_eq!(
+        loaded(&cpu),
+        0x2222,
+        "a store through the space was not seen"
+    );
+    poke_word(&ram, 0x9000, 0x3333);
+    cpu.run(400);
+    assert_eq!(loaded(&cpu), 0x3333, "a store into the store was not seen");
+}
+
+#[test]
+fn a_load_follows_a_remap() {
+    let ram = program(&loader(0x9000));
+    poke_word(&ram, 0x9000, 0x1111);
+    let space = space_over(&ram);
+    let cpu = core_on(&space);
+    cpu.run(4_000);
+    assert_eq!(loaded(&cpu), 0x1111);
+    // Other memory over the data page alone; the code stays where it was.
+    let over = Arc::new(RamStore::new(PAGE));
+    poke_word(&over, 0, 0x9999);
+    space
+        .topology()
+        .map_with_priority(
+            Region::ram("over", over).with_endian(Endian::Big),
+            0x9000,
+            1,
+        )
+        .unwrap();
+    cpu.run(400);
+    assert_eq!(
+        loaded(&cpu),
+        0x9999,
+        "the core went on loading the old page"
+    );
+}
+
+#[test]
+fn a_core_moved_to_another_space_loads_from_it() {
+    let (a, b) = (program(&loader(0x9000)), program(&loader(0x9000)));
+    poke_word(&a, 0x9000, 0x1111);
+    poke_word(&b, 0x9000, 0x5555);
+    let (first, second) = (space_over(&a), space_over(&b));
+    assert_eq!(first.generation(), second.generation());
+    let cpu = core_on(&first);
+    cpu.run(4_000);
+    assert_eq!(loaded(&cpu), 0x1111);
+    cpu.attach_space(second);
+    cpu.run(400);
+    assert_eq!(
+        loaded(&cpu),
+        0x5555,
+        "the core is still reading the old space"
+    );
+}
+
+#[test]
+fn a_load_through_a_bank_switched_window_follows_the_bank() {
+    let ram = program(&loader(0x2_0000));
+    let banks = Arc::new(RamStore::new(2 * PAGE));
+    poke_word(&banks, 0, 0x1111);
+    poke_word(&banks, PAGE, 0x2222);
+    let space = space_over(&ram);
+    let store: RegionRef = Region::ram("banks", banks).with_endian(Endian::Big).into();
+    let window: RegionRef = Region::alias("bank", store.clone(), 0, PAGE)
+        .unwrap()
+        .into();
+    {
+        let mut topology = space.topology();
+        topology.map(store, 0x4_0000).unwrap();
+        topology.map(window.clone(), 0x2_0000).unwrap();
+    }
+    let cpu = core_on(&space);
+    cpu.run(4_000);
+    assert_eq!(loaded(&cpu), 0x1111);
+    space.rebase(&window, PAGE).unwrap();
+    cpu.run(400);
+    assert_eq!(
+        loaded(&cpu),
+        0x2222,
+        "the window slid and the core did not see"
+    );
+}
+
+#[test]
+fn a_load_from_a_device_reaches_the_device_every_time() {
+    // The read of a status register is an event the device counts: a loop
+    // that polls one fifty times must have asked it fifty times.
+    let ram = program(&loader(0x2_0000));
+    let space = space_over(&ram);
+    let device = Recorder::new(Some(0xbeef));
+    space
+        .topology()
+        .map(
+            Region::io("device", PAGE, device.clone() as Arc<dyn MemOps>).with_endian(Endian::Big),
+            0x2_0000,
+        )
+        .unwrap();
+    let cpu = core_on(&space);
+    assert_eq!(cpu.run(26 * 50), 26 * 50);
+    assert_eq!(loaded(&cpu), 0xbeef);
+    assert_eq!(device.log(), alloc::vec![(false, 0, 2, 0); 50]);
+}
+
 /// A space with one of everything a core's access can land on, and the
 /// handles a test needs to move it and to see what reached the device.
 struct Mixed {

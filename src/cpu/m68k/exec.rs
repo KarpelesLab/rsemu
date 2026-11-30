@@ -58,7 +58,7 @@
 //! stack-frame formats, and §8 for instruction timing. `docs/cpu/m68k.md`
 //! records where to find both. No copyleft emulator was consulted.
 
-use crate::core::space::{AddressSpace, MemAttrs, ReadCache};
+use crate::core::space::{AddressSpace, MemAttrs, MemResult, ReadCache};
 use crate::core::value::Width;
 
 use super::fpu::{self, Fpu, bits as fpbits};
@@ -567,6 +567,20 @@ pub(super) struct Derived {
     /// direct-mapped on the page number, and code and the data it works on
     /// would otherwise evict each other whenever their pages share an index.
     fetch: ReadCache,
+    /// The same for operand reads: the pages this core has lately loaded
+    /// from, each resolved to its store, under the same conditions and with
+    /// the same two things that can make a slot stale.
+    ///
+    /// A load from a device, a banked window, a mirror or a hole is not one
+    /// of those pages and reaches [`AddressSpace::read`] exactly as it did —
+    /// so a status register is read once per read, a FIFO pops once per pop,
+    /// and the order a device sees its accesses in is the order the
+    /// instruction made them. A load that follows this core's own store to
+    /// the same RAM sees it, because nothing is copied.
+    ///
+    /// `ReadCache` rather than `AccessCache`, by measurement: 969 host
+    /// instructions per instruction of the memory loop against 1001.
+    data: ReadCache,
     /// Send every access to the address space, as if nothing here existed.
     ///
     /// Test builds only: it is what gives `tests_derived` an oracle, a core
@@ -581,6 +595,7 @@ impl Derived {
         Derived {
             decode: DecodeMemo::new(cfg.model, copro_of(cfg)),
             fetch: ReadCache::new(),
+            data: ReadCache::new(),
             #[cfg(test)]
             bypass: false,
         }
@@ -595,6 +610,7 @@ impl Derived {
     /// of the one it left.
     pub(super) fn forget_space(&mut self) {
         self.fetch.clear();
+        self.data.clear();
     }
 
     /// Whether every access must go to the address space. Never, outside a
@@ -1258,10 +1274,34 @@ impl<'a> Exec<'a> {
             return Err(self.bus_fault(addr, true, fc, 1, 0));
         };
         self.internal(4);
-        match self.space.read(at, Width::U8, self.attrs()) {
+        match self.load(at, Width::U8) {
             Ok(v) => Ok(v as u8),
             Err(_) => Err(self.bus_fault(addr, true, fc, 1, 0)),
         }
+    }
+
+    /// One read bus cycle for an operand, at a bus address.
+    ///
+    /// [`AddressSpace::read`], through the cache that remembers where plain
+    /// memory is — see [`Derived::data`] for why that is the same access.
+    #[inline]
+    fn load(&mut self, at: u64, width: Width) -> MemResult<u64> {
+        let attrs = self.attrs();
+        if self.derived.bypassed() {
+            return self.space.read(at, width, attrs);
+        }
+        self.derived.data.read(self.space, at, width, attrs)
+    }
+
+    /// One read bus cycle for an instruction word, at a bus address. See
+    /// [`Derived::fetch`].
+    #[inline]
+    fn fetch_word(&mut self, at: u64) -> MemResult<u64> {
+        let attrs = self.attrs();
+        if self.derived.bypassed() {
+            return self.space.read(at, Width::U16, attrs);
+        }
+        self.derived.fetch.read(self.space, at, Width::U16, attrs)
     }
 
     /// One word read, faulting on an odd address.
@@ -1308,11 +1348,10 @@ impl<'a> Exec<'a> {
             return Err(self.bus_fault(addr, true, fc, 2, 0));
         };
         self.internal(4);
-        let attrs = self.attrs();
-        let read = if program && !self.derived.bypassed() {
-            self.derived.fetch.read(self.space, at, Width::U16, attrs)
+        let read = if program {
+            self.fetch_word(at)
         } else {
-            self.space.read(at, Width::U16, attrs)
+            self.load(at, Width::U16)
         };
         match read {
             Ok(v) => Ok(v as u16),
