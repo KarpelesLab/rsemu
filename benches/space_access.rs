@@ -681,6 +681,21 @@ fn cases<'a>(
             sum
         }),
     ));
+    // Stores the way a stack takes them: a few hundred bytes, written over
+    // and over. The random case above spreads its stores over eight pages,
+    // which is a heap's shape rather than a frame's.
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: store, one page",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + 0x800 + ((i * 8) & 0xf8);
+                sum += u64::from(cache.write(space, black_box(a), wide, i, attrs).is_ok());
+            }
+            sum
+        }),
+    ));
     // The pattern that moves the load memo: an instruction, a literal from
     // the pool beside it, and a load from RAM, so that consecutive loads are
     // in different regions.
