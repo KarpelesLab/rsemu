@@ -2113,50 +2113,105 @@ impl M68k {
     /// allowance, so a block leaves at the same guest instruction an
     /// interpreted core would have stopped at.
     pub fn step(&self) -> u64 {
-        self.step_within(u64::MAX)
+        self.run_units(&mut self.session.lock(), u64::MAX, true).0
     }
 
-    /// One unit of the configured engine, bounded by `allowance` ticks.
-    fn step_within(&self, allowance: u64) -> u64 {
-        // Read by the translated engine alone: the interpreter cannot be
-        // stopped mid-instruction, so an allowance is nothing it can act on.
-        let _ = allowance;
-        let reset = self.lines.take_reset_request();
+    /// Run units of the configured engine under the session lock until
+    /// `allowance` ticks have been charged — or exactly one unit when `one` —
+    /// and report the ticks charged and whether the last unit charged nothing
+    /// (halted, or no address space), which a caller must not retry.
+    ///
+    /// # One lock and one borrow for the whole stretch
+    ///
+    /// This used to be a function that ran one unit, called in a loop: it took
+    /// the session lock, built an [`Exec`], stepped it once and let both go.
+    /// An uncontended lock is still two locked read-modify-writes, and at a
+    /// pair per guest instruction they were most of what the loop itself
+    /// cost. Now the caller holds the lock across the stretch and one
+    /// [`Exec`] serves every step of it.
+    ///
+    /// Nothing a guest or a device can observe moves:
+    ///
+    /// - The lock was already held across every outward call a step makes —
+    ///   a bus master holds `BUS` while it calls into devices, which is why
+    ///   the pins are atomics — so no call that worked from inside an access
+    ///   now meets a lock it did not meet before. What changes is only how
+    ///   long *another thread* waits for [`regs`](M68k::regs): a budget
+    ///   instead of an instruction.
+    /// - The `reset` latch is still taken before every unit, and the
+    ///   interrupt pins still sampled inside each one, because a device may
+    ///   move either from inside an access the unit before made.
+    /// - An [`Exec`] reused for a second step starts it exactly as a fresh
+    ///   one would: `Exec::begin` is the one definition of what a step starts
+    ///   with and `Exec::new` calls it too.
+    /// - The requester id is read once per stretch instead of once per unit.
+    ///   It is assigned when the machine is bound, before anything runs.
+    fn run_units(&self, session: &mut Session, allowance: u64, one: bool) -> (u64, bool) {
         let cfg = self.config();
-        let mut session = self.session.lock();
-        #[cfg(all(feature = "cpu-m68k-lift", feature = "jit"))]
-        let translates = self.engine != Engine::Interp;
         let Session {
             state,
             space,
             derived,
             #[cfg(all(feature = "cpu-m68k-lift", feature = "jit"))]
             runtime,
-        } = &mut *session;
-        // The `reset` pin latches outside the lock; this is where the latch
-        // becomes execution state, before the step, so a pulse is honoured at
-        // the very next instruction boundary.
-        state.reset_pending |= reset;
+        } = session;
         // Borrowed out of the session, not cloned: the lock is held for the
-        // whole step, so the space cannot be detached underneath it, and a
-        // clone here was a reference-count round trip -- two locked
-        // read-modify-writes -- per guest instruction.
+        // whole stretch, so the space cannot be detached underneath it.
         let Some(space) = space.as_deref() else {
-            return 0;
+            // The `reset` pin latches outside the lock, and a unit that
+            // cannot run still folds the latch into the execution state.
+            state.reset_pending |= self.lines.take_reset_request();
+            return (0, true);
         };
+        let mut used = 0u64;
         #[cfg(all(feature = "cpu-m68k-lift", feature = "jit"))]
-        if translates {
-            // A reset re-reads vectors 0 and 1 and can remap the world, so the
-            // translations it invalidates are thrown away here rather than
-            // being re-validated one entry at a time.
+        if self.engine != Engine::Interp {
             let engine = self.engine;
             let rt = runtime.get_or_insert_with(|| Box::new(engine::Runtime::new(engine)));
-            if state.reset_pending {
-                rt.flush();
+            while used < allowance {
+                state.reset_pending |= self.lines.take_reset_request();
+                // A reset re-reads vectors 0 and 1 and can remap the world, so
+                // the translations it invalidates are thrown away here rather
+                // than being checked again one entry at a time.
+                if state.reset_pending {
+                    rt.flush();
+                }
+                // The *remaining* allowance rather than the whole of it: that
+                // is what makes a block leave at the same guest instruction
+                // an interpreted core would have stopped at.
+                let left = allowance - used;
+                let n = engine::advance(rt, state, space, &cfg, &self.lines, left, derived);
+                if n == 0 {
+                    return (used, true);
+                }
+                used += n;
+                if one {
+                    break;
+                }
             }
-            return engine::advance(rt, state, space, &cfg, &self.lines, allowance, derived);
+            return (used, false);
         }
-        Exec::new(state, space, &cfg, &self.lines, derived).step()
+        let mut exec = Exec::new(state, space, &cfg, &self.lines, derived);
+        // The interpreter cannot be stopped mid-instruction, so the allowance
+        // is only ever the loop's condition: the instruction that runs past
+        // it completes, and the caller accounts for the overshoot.
+        while used < allowance {
+            // This is where the latch becomes execution state: before the
+            // step, so a pulse is honoured at the very next instruction
+            // boundary.
+            if self.lines.take_reset_request() {
+                exec.latch_reset();
+            }
+            let n = exec.step();
+            if n == 0 {
+                return (used, true);
+            }
+            used += n;
+            if one {
+                break;
+            }
+        }
+        (used, false)
     }
 
     /// Execute until at least `budget` cycles have been charged.
@@ -2169,18 +2224,7 @@ impl M68k {
     /// [`run_budget`](M68k::run_budget) is the same loop with the overshoot
     /// carried forward instead, which is what the scheduler needs.
     pub fn run(&self, budget: u64) -> u64 {
-        let mut used = 0;
-        while used < budget {
-            // The *remaining* allowance rather than the whole budget: on
-            // `Engine::Ir` that is what makes a block leave at the same guest
-            // instruction an interpreted core would have stopped at.
-            let n = self.step_within(budget - used);
-            if n == 0 {
-                break;
-            }
-            used += n;
-        }
-        used
+        self.run_units(&mut self.session.lock(), budget, false).0
     }
 
     /// Execute for at most `ticks`, carrying any overshoot into the next call.
@@ -2194,25 +2238,19 @@ impl M68k {
     /// budget: the clock keeps running, and a domain that freezes there falls
     /// behind the reset that would restart it.
     pub fn run_budget(&self, ticks: u64) -> u64 {
-        let owed = self.session.lock().state.debt;
+        let mut session = self.session.lock();
+        let owed = session.state.debt;
         if owed >= ticks {
             // The last instruction was longer than this whole budget: charge
             // the budget against the debt and execute nothing.
-            self.session.lock().state.debt = owed - ticks;
+            session.state.debt = owed - ticks;
             return ticks;
         }
         let allowance = ticks - owed;
-        let mut used = 0u64;
-        while used < allowance {
-            let n = self.step_within(allowance - used);
-            if n == 0 {
-                // Halted, stopped, or no address space. Retrying would spin.
-                self.session.lock().state.debt = 0;
-                return ticks;
-            }
-            used += n;
-        }
-        self.session.lock().state.debt = used - allowance;
+        let (used, stalled) = self.run_units(&mut session, allowance, false);
+        // Halted, or no address space: nothing is owed, and retrying would
+        // spin. Otherwise what ran past the allowance is the next budget's.
+        session.state.debt = if stalled { 0 } else { used - allowance };
         ticks
     }
 

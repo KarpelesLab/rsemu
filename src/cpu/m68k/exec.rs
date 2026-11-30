@@ -676,7 +676,13 @@ pub(super) struct Exec<'a> {
 pub(super) const WRITE_PAGE: u32 = 4096;
 
 impl<'a> Exec<'a> {
-    /// Borrow a core for one step.
+    /// Borrow a core, for as many steps as the borrow lasts.
+    ///
+    /// Everything here is either borrowed or fixed for the life of the core —
+    /// the processor, its address pins, its coprocessor. Everything that
+    /// belongs to *one* step is set by [`Exec::begin`], which
+    /// [`step`](Exec::step) runs first; the values those fields are given
+    /// below are placeholders that nothing reads.
     pub(super) fn new(
         state: &'a mut State,
         space: &'a AddressSpace,
@@ -685,14 +691,12 @@ impl<'a> Exec<'a> {
         derived: &'a mut Derived,
     ) -> Exec<'a> {
         let model = state.model;
-        let state_enables_mmu = state.mmu.enabled();
-        let state_enables_mmu040 = state.mmu040.active();
         let copro = copro_of(cfg);
         // The memo answers for one processor. A core's never changes, so this
         // is two compares that never differ — but it is what makes handing
         // the wrong memo to a core a slow first decode instead of a wrong one.
         derived.decode.bind(model, copro);
-        Exec {
+        let mut exec = Exec {
             state,
             space,
             cfg,
@@ -713,8 +717,8 @@ impl<'a> Exec<'a> {
             source_was_memory: false,
             deferred_postincrement: None,
             copro,
-            mmu_on: model.has_mmu() && state_enables_mmu,
-            mmu040_on: model.has_040() && state_enables_mmu040,
+            mmu_on: false,
+            mmu040_on: false,
             atc_fault: false,
             fault_alternate: false,
             fp_last_address: 0,
@@ -725,7 +729,58 @@ impl<'a> Exec<'a> {
             wrote_n: 0,
             #[cfg(all(feature = "cpu-m68k-lift", feature = "jit"))]
             wrote_all: false,
+        };
+        exec.begin();
+        exec
+    }
+
+    /// Put every field that belongs to one step back to what a step starts
+    /// with.
+    ///
+    /// This is the **only** definition of that: [`Exec::new`] calls it rather
+    /// than repeating the values, so a borrow reused for a second step starts
+    /// it exactly as a fresh borrow would, by construction rather than by two
+    /// lists agreeing. A field added to [`Exec`] that one instruction can
+    /// leave set for the next belongs here.
+    ///
+    /// The two translation switches are read back out of the registers rather
+    /// than carried over, as a fresh borrow read them: an instruction that
+    /// changes `TC` updates its own copy, and this is what makes that an
+    /// optimisation within the instruction rather than something the next one
+    /// depends on.
+    #[inline]
+    fn begin(&mut self) {
+        self.opcode = 0;
+        self.pc0 = 0;
+        self.snap = Snap::default();
+        self.flow = false;
+        self.fc_override = None;
+        self.facts = timing::Facts::default();
+        self.table = 0;
+        self.interrupting = false;
+        self.used = 0;
+        self.prologue = 4;
+        self.source_was_memory = false;
+        self.deferred_postincrement = None;
+        self.mmu_on = self.model.has_mmu() && self.state.mmu.enabled();
+        self.mmu040_on = self.model.has_040() && self.state.mmu040.active();
+        self.atc_fault = false;
+        self.fault_alternate = false;
+        self.fp_last_address = 0;
+        self.deferred_slides = 0;
+        #[cfg(all(feature = "cpu-m68k-lift", feature = "jit"))]
+        {
+            self.wrote = [0; 4];
+            self.wrote_n = 0;
+            self.wrote_all = false;
         }
+    }
+
+    /// Fold a reset the `reset` pin latched into the execution state, so the
+    /// next [`step`](Exec::step) runs the reset sequence.
+    #[inline]
+    pub(super) fn latch_reset(&mut self) {
+        self.state.reset_pending = true;
     }
 
     /// The pages this step wrote, and whether there were more than fit.
@@ -772,6 +827,7 @@ impl<'a> Exec<'a> {
     /// Returns the cycles charged; zero only when the core is halted, which a
     /// scheduler must notice rather than spin on.
     pub(super) fn step(&mut self) -> u64 {
+        self.begin();
         let before = self.state.cycles;
         let used = self.step_inner();
         if self.table != 0 {

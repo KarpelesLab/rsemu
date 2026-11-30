@@ -1680,3 +1680,155 @@ fn a_vectored_interrupt_is_counted_as_asynchronous_under_its_number() {
         assert!(rows.is_empty());
     }
 }
+
+/// One core over 64 KiB of RAM filled from `seed`, vectors and all, in the
+/// address space its model's pins make.
+fn random_board(cfg: Config, seed: u64) -> Board {
+    let ram = Arc::new(RamStore::new(0x1_0000));
+    let bits = if cfg.model.address_mask() == 0x00ff_ffff {
+        24
+    } else {
+        32
+    };
+    let space = AddressSpace::new("cpu", bits).with_endian(Endian::Big);
+    space
+        .topology()
+        .map(Region::ram("ram", ram.clone()).with_endian(Endian::Big), 0)
+        .expect("64 KiB fits");
+    let cpu = Arc::new(M68k::new(cfg));
+    cpu.attach_space(Arc::new(space));
+    let board = Board { cpu, ram };
+    // xorshift64: every word of RAM is some opcode or other, so the core
+    // meets whatever the seed makes of the instruction set — illegal words,
+    // privileged ones, odd addresses, stops, and the handlers for all of
+    // them, which are more of the same.
+    let mut x = seed | 1;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for at in (0x400..0x1_0000u64).step_by(2) {
+        board.poke_word(at, next() as u16);
+    }
+    // The vectors land on even addresses inside RAM, so an exception runs
+    // more of the same rather than double faulting at once.
+    for vector in 0..256u64 {
+        board.poke_long(vector * 4, 0x400 + (next() as u32 & 0xfbfe));
+    }
+    board.poke_long(0, 0x8000 + (next() as u32 & 0x3ffe));
+    board
+}
+
+/// Everything about the core that two runs of the same guest must agree on.
+fn core_state(board: &Board) -> (Regs, u64, bool, bool, bool, (u64, u32), u8) {
+    (
+        board.cpu.regs(),
+        board.cpu.cycles(),
+        board.cpu.is_halted(),
+        board.cpu.is_stopped(),
+        board.cpu.reset_pending(),
+        board.cpu.bus_faults(),
+        board.cpu.ipl(),
+    )
+}
+
+/// Every byte of a board's RAM.
+fn ram_image(board: &Board) -> Vec<u8> {
+    let mut ram = alloc::vec![0u8; 0x1_0000];
+    board.ram.read_at(0, &mut ram).unwrap();
+    ram
+}
+
+/// `run_budget` holds the session lock and one execution borrow across the
+/// whole budget; `step` takes both afresh for every instruction. The two must
+/// leave the same machine at every budget's end, on every processor, whatever
+/// the instructions are — which is the claim that a borrow reused for a
+/// second step starts it as a fresh one would.
+///
+/// The reference is `run_budget` as it was written before it held the lock:
+/// step until the allowance is used, carry the overshoot as debt.
+#[test]
+fn a_budget_run_is_the_stepped_run_on_every_processor() {
+    use super::Coprocessor;
+    let mut configs: Vec<Config> = isa::Model::ALL
+        .iter()
+        .map(|model| Config::MC68000.with_model(*model))
+        .collect();
+    configs.push(Config::MC68020.with_fpu(Coprocessor::M68881));
+    configs.push(Config::MC68030.with_fpu(Coprocessor::M68882));
+    configs.push(Config::MC68040);
+    let mut instructions = 0u64;
+    for cfg in configs {
+        for seed in 1..=64u64 {
+            let seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let stepped = random_board(cfg, seed);
+            let budgeted = random_board(cfg, seed);
+            let mut debt = 0u64;
+            let mut x = seed ^ 0x5555;
+            for round in 0..48 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let ticks = 1 + (x >> 8) % 300;
+                // The pins move between budgets, as a device's would, and a
+                // reset arrives now and then: by the method, and by the pin's
+                // latch, which the run loop folds in before each step.
+                let level = if round % 5 == 3 {
+                    (x >> 20) as u8 & 7
+                } else {
+                    0
+                };
+                for board in [&stepped, &budgeted] {
+                    board.cpu.set_ipl(level);
+                    match round % 34 {
+                        11 => board.cpu.request_reset(),
+                        28 => board.cpu.lines.request_reset_pin(),
+                        _ => {}
+                    }
+                }
+
+                if debt >= ticks {
+                    debt -= ticks;
+                } else {
+                    let allowance = ticks - debt;
+                    let mut used = 0;
+                    debt = loop {
+                        if used >= allowance {
+                            break used - allowance;
+                        }
+                        let n = stepped.cpu.step();
+                        if n == 0 {
+                            break 0;
+                        }
+                        instructions += 1;
+                        used += n;
+                    };
+                }
+                assert_eq!(budgeted.cpu.run_budget(ticks), ticks);
+
+                assert_eq!(
+                    budgeted.cpu.cycle_debt(),
+                    debt,
+                    "{cfg:?} seed {seed:#x} round {round}: debt"
+                );
+                assert_eq!(
+                    core_state(&budgeted),
+                    core_state(&stepped),
+                    "{cfg:?} seed {seed:#x} round {round}: budget run against stepped run"
+                );
+            }
+            assert!(
+                ram_image(&budgeted) == ram_image(&stepped),
+                "{cfg:?} seed {seed:#x}: the two runs left different memory"
+            );
+        }
+    }
+    // A test that compared two cores which both halted on their first
+    // instruction would pass and prove nothing.
+    assert!(
+        instructions > 100_000,
+        "only {instructions} instructions were compared"
+    );
+}
