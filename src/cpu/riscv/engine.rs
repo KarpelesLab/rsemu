@@ -1910,6 +1910,7 @@ mod tests {
     use super::*;
     use crate::core::space::{Mapping, MonitorSlot, Perms, RamStore, Region};
     use crate::cpu::riscv::{Engine, Hart};
+    use alloc::format;
 
     /// How much RAM a test hart gets, at address zero.
     const RAM: u64 = 0x1_0000;
