@@ -1034,8 +1034,21 @@ impl<'a> Exec<'a> {
     /// 68030 translates each bus cycle rather than each operand. On any other
     /// model, and on a 68030 with `TC`'s **E** bit clear, this is the
     /// identity and costs one predictable branch.
-    #[inline]
+    #[inline(always)]
     fn bus_addr(&mut self, addr: u32, fc: u8, write: bool) -> Result<u64, ()> {
+        // `inline(always)`, which CLAUDE.md asks a reason for: with a plain
+        // `#[inline]` the compiler kept this a call from each of the five
+        // leaf accesses, twenty-five host instructions to mask an address.
+        // Only the test is inlined; a translation is still a call.
+        if !self.mmu040_on && !self.mmu_on {
+            return Ok(u64::from(addr & self.mask));
+        }
+        self.translated(addr, fc, write)
+    }
+
+    /// [`Exec::bus_addr`] with a memory management unit switched on.
+    #[inline(never)]
+    fn translated(&mut self, addr: u32, fc: u8, write: bool) -> Result<u64, ()> {
         if self.mmu040_on {
             return self
                 .translate_040(addr, fc, write)
@@ -1542,10 +1555,35 @@ impl<'a> Exec<'a> {
     /// once, since no bus cycle is attempted (MC68020UM §6.1.3).
     fn fetch(&mut self, addr: u32) -> Result<Option<u16>, Trap> {
         let fc = self.program_fc();
-        match self.read_word_fc(addr, fc) {
-            Ok(word) => Ok(Some(word)),
-            Err(Trap::Bus { .. }) if self.model.has_020() => Ok(None),
-            Err(trap) => Err(trap),
+        // `read_word_fc` for a program-space word, written out: the replay
+        // check it makes never applies to a fetch, and an odd address is an
+        // address error on every model.
+        if addr & 1 != 0 {
+            return Err(Trap::Address {
+                addr,
+                read: true,
+                fc,
+                width: 2,
+                data: 0,
+            });
+        }
+        let read = match self.bus_addr(addr, fc, false) {
+            Ok(at) => {
+                self.internal(4);
+                self.fetch_word(at)
+            }
+            Err(()) => Err(crate::core::error::BusError::BadAccess),
+        };
+        match read {
+            Ok(word) => Ok(Some(word as u16)),
+            Err(_) => {
+                let trap = self.bus_fault(addr, true, fc, 2, 0);
+                if self.model.has_020() {
+                    Ok(None)
+                } else {
+                    Err(trap)
+                }
+            }
         }
     }
 
