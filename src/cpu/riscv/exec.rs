@@ -1096,6 +1096,17 @@ impl<'a> Exec<'a> {
         self.space.generation()
     }
 
+    /// Whether the reset pin has latched a request nobody has folded into
+    /// the state yet.
+    ///
+    /// The interpreter folds it in before every instruction and a translated
+    /// run once, before its chain, so an access that pulsed the pin has to
+    /// end the run: see `engine`'s `IrHost::store`.
+    #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
+    pub(super) fn reset_requested(&self) -> bool {
+        self.lines.reset_requested()
+    }
+
     /// Remember the guest-physical page a write landed on.
     ///
     /// De-duplicated against what is already there, because a misaligned store
