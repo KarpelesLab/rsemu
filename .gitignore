@@ -21,3 +21,7 @@ web/dist/
 # builds into its own, so a shared one cannot make an agent run another's binary.
 /target-agent/
 target-agent/
+
+# Private build directories of parallel agents (`CARGO_TARGET_DIR=$PWD/target-<tag>`):
+# never source, and `git add -A` would otherwise sweep them into a commit.
+/target-*/
