@@ -83,7 +83,7 @@ use core::fmt;
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
-use crate::core::sched::{AccessKind, LazyHandle};
+use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
@@ -274,7 +274,7 @@ struct Registers {
     /// The lock-free half of the lazy contract.
     tick: AtomicU64,
     next_event: AtomicU64,
-    lazy: Mutex<Option<LazyHandle>>,
+    lazy: LazyLink,
     /// The RCC enable/reset inputs. Wiring, not chip state.
     gate: ClockGate,
 }
@@ -312,14 +312,28 @@ impl Gated for Registers {
 impl Registers {
     /// Catch the device up before answering an access. No lock held.
     fn sync(&self, attrs: MemAttrs) {
-        let handle = self.lazy.lock().clone();
-        let Some(handle) = handle else { return };
-        let kind = if attrs.debug {
-            AccessKind::Debug
-        } else {
-            AccessKind::Guest
-        };
-        let _ = handle.sync(kind);
+        if attrs.debug {
+            // A debug access advances nothing (`ROADMAP.md` §15, invariant 5).
+            return;
+        }
+        // A refusal means catch-up for this device is already running further
+        // up the stack; the access is answered from where the device stands.
+        self.lazy.sync(self.tick.load(Ordering::Relaxed));
+    }
+
+    /// The other half of [`Registers::sync`], at the end of the access it was for:
+    /// whoever made the access ends its round at this device's next event
+    /// if that is a new one (`LazyLink::settle`).
+    fn settle(&self) {
+        self.lazy.settle(self.next_event_tick());
+    }
+
+    /// The absolute tick of the next event, as the scheduler is told it.
+    fn next_event_tick(&self) -> Option<u64> {
+        match self.next_event.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            at => Some(at),
+        }
     }
 
     /// Republish what the lock-free lazy surface reads.
@@ -469,8 +483,9 @@ impl Registers {
     }
 }
 
-impl MemOps for Registers {
-    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+impl Registers {
+    /// [`MemOps::read`], less the note that ends it.
+    fn read_access(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
         let [a, b, c, d] = dst else {
             return Err(BusError::BadAccess);
         };
@@ -488,7 +503,8 @@ impl MemOps for Registers {
         Ok(())
     }
 
-    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+    /// [`MemOps::write`], less the note that ends it.
+    fn write_access(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         let [a, b, c, d] = src else {
             return Err(BusError::BadAccess);
         };
@@ -503,6 +519,20 @@ impl MemOps for Registers {
         self.sync(attrs);
         self.write_register(offset & !3, u32::from_le_bytes([*a, *b, *c, *d]));
         Ok(())
+    }
+}
+
+impl MemOps for Registers {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        let res = self.read_access(offset, dst, attrs);
+        self.settle();
+        res
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        let res = self.write_access(offset, src, attrs);
+        self.settle();
+        res
     }
 
     fn constraints(&self) -> AccessConstraints {
@@ -549,7 +579,7 @@ impl Icache {
             irq: Mutex::with_rank(LockRank::WIRE, None),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
-            lazy: Mutex::with_rank(LockRank::LEAF, None),
+            lazy: LazyLink::new(),
             gate: ClockGate::new(),
         });
         let region = Arc::new(Region::io(
@@ -656,14 +686,11 @@ impl Device for Icache {
     }
 
     fn next_event_tick(&self) -> Option<u64> {
-        match self.regs.next_event.load(Ordering::Relaxed) {
-            u64::MAX => None,
-            at => Some(at),
-        }
+        self.regs.next_event_tick()
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
-        *self.regs.lazy.lock() = Some(handle);
+        self.regs.lazy.attach(handle);
     }
 }
 

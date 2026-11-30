@@ -193,7 +193,7 @@ use core::fmt;
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
-use crate::core::sched::{AccessKind, LazyHandle};
+use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
@@ -1029,7 +1029,7 @@ struct Shared {
     cfg: Config,
     regs: Mutex<Regs>,
     links: Mutex<Links>,
-    lazy: Mutex<Option<LazyHandle>>,
+    lazy: LazyLink,
     /// The tick reached, republished on every advance.
     ///
     /// The scheduler asks a lazily-advanced device where it is with its slot
@@ -1459,7 +1459,7 @@ impl Shared {
     fn input_changed(&self, which: Input, level: bool) {
         // Catch the counter up first: a capture latches `CNT` as it is at the
         // instant of the edge, not as it was when the last quantum ended.
-        self.sync(MemAttrs::DEFAULT);
+        self.sync_marked();
         {
             let mut regs = self.regs.lock();
             let now = self.tick.load(Ordering::Relaxed);
@@ -1954,16 +1954,38 @@ impl Shared {
 
     /// Catch up before answering an access.
     fn sync(&self, attrs: MemAttrs) {
-        let handle = self.lazy.lock().clone();
-        let Some(handle) = handle else {
+        if attrs.debug {
+            // A debug access advances nothing (`ROADMAP.md` §15, invariant 5).
             return;
-        };
-        let kind = if attrs.debug {
-            AccessKind::Debug
-        } else {
-            AccessKind::Guest
-        };
-        let _ = handle.sync(kind);
+        }
+        // A refusal means catch-up for this device is already running further
+        // up the stack; the access is answered from where the device stands.
+        self.lazy.sync(self.tick.load(Ordering::Relaxed));
+    }
+
+    /// The other half of [`Shared::sync`], at the end of the access it was for:
+    /// whoever made the access ends its round at this device's next event
+    /// if that is a new one (`LazyLink::settle`).
+    fn settle(&self) {
+        self.lazy.settle(self.next_event_tick());
+    }
+
+    /// [`Shared::sync`] for a caller that is not an access with an end to
+    /// settle at — a wire's sink: the catch-up and its note in one.
+    fn sync_marked(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
+    /// The absolute tick of the next event, as the scheduler is told it.
+    fn next_event_tick(&self) -> Option<u64> {
+        if !self.gate.clocked() {
+            // Gated: see [`Tim::next_event`].
+            return None;
+        }
+        match self.next_event.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            at => Some(at),
+        }
     }
 
     // -- registers -----------------------------------------------------------
@@ -2421,7 +2443,7 @@ impl Tim {
             cfg,
             regs: Mutex::with_rank(LockRank::DEVICE, regs),
             links: Mutex::with_rank(LockRank::WIRE, Links::default()),
-            lazy: Mutex::new(None),
+            lazy: LazyLink::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
             depth: AtomicU32::new(0),
@@ -2477,13 +2499,7 @@ impl Tim {
     /// clock returns.
     #[must_use]
     pub fn next_event(&self) -> Option<u64> {
-        if !self.shared.gate.clocked() {
-            return None;
-        }
-        match self.shared.next_event.load(Ordering::Relaxed) {
-            u64::MAX => None,
-            tick => Some(tick),
-        }
+        self.shared.next_event_tick()
     }
 
     /// Advance to `target` ticks of this device's clock domain.
@@ -2504,7 +2520,7 @@ impl Tim {
 
     /// Connect the catch-up handle the register block syncs through.
     pub fn attach_lazy(&self, handle: LazyHandle) {
-        *self.shared.lazy.lock() = Some(handle);
+        self.shared.lazy.attach(handle);
     }
 }
 
@@ -2818,8 +2834,9 @@ impl Gated for Shared {
     }
 }
 
-impl MemOps for Shared {
-    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+impl Shared {
+    /// [`MemOps::read`], less the note that ends it.
+    fn read_access(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
         if !self.gate.live() {
             // No `TIMxEN`, or `TIMxRST` standing: the block is not readable and
             // zero is what the bus returns, for a debug read as much as for a
@@ -2879,7 +2896,8 @@ impl MemOps for Shared {
         }
     }
 
-    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+    /// [`MemOps::write`], less the note that ends it.
+    fn write_access(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         if attrs.debug {
             return Err(BusError::BadAccess);
         }
@@ -2920,6 +2938,20 @@ impl MemOps for Shared {
         }
         self.drive();
         Ok(())
+    }
+}
+
+impl MemOps for Shared {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        let res = self.read_access(offset, dst, attrs);
+        self.settle();
+        res
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        let res = self.write_access(offset, src, attrs);
+        self.settle();
+        res
     }
 
     fn constraints(&self) -> AccessConstraints {

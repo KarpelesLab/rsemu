@@ -116,7 +116,7 @@ use core::fmt;
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
-use crate::core::sched::{AccessKind, LazyHandle};
+use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
@@ -377,7 +377,7 @@ struct Registers {
     /// The reset output, pulsed on expiry.
     reset_out: Mutex<Option<WireSource>>,
     /// The catch-up handle the read and write paths sync through (§4.2).
-    lazy: Mutex<Option<LazyHandle>>,
+    lazy: LazyLink,
     /// [`State::tick`], republished on every change: the scheduler asks
     /// [`Device::current_tick`] with its slot held at
     /// [`LockRank::LEAF`](crate::core::sync::LockRank::LEAF), so that call may
@@ -495,23 +495,40 @@ impl Registers {
     /// A debug access advances nothing (`ROADMAP.md` §15, invariant 5).
     fn sync(&self, attrs: MemAttrs) {
         if attrs.debug {
+            // A debug access advances nothing (`ROADMAP.md` §15, invariant 5).
             return;
         }
-        let handle = self.lazy.lock().clone();
-        let Some(handle) = handle else {
-            return;
-        };
         // A refusal means catch-up for this device is already running further
-        // up the stack; the access still has to be answered from where the
-        // counter stands.
-        let _ = handle.sync(AccessKind::Guest);
+        // up the stack; the access is answered from where the device stands.
+        self.lazy.sync(self.tick.load(Ordering::Relaxed));
+    }
+
+    /// The other half of [`Registers::sync`], at the end of the access it was for:
+    /// whoever made the access ends its round at this device's next event
+    /// if that is a new one (`LazyLink::settle`).
+    fn settle(&self) {
+        self.lazy.settle(self.next_event_tick());
+    }
+
+    /// [`Registers::sync`] for a caller that is not an access with an end to
+    /// settle at — a wire's sink: the catch-up and its note in one.
+    fn sync_marked(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
+    /// The absolute tick of the next event, as the scheduler is told it.
+    fn next_event_tick(&self) -> Option<u64> {
+        match self.next_event.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            at => Some(at),
+        }
     }
 
     /// The debug unit changed its mind about freezing.
     fn set_frozen(&self, frozen: bool) {
         // Catch up on the old setting first, or the ticks either side of the
         // change are counted under the wrong one.
-        self.sync(MemAttrs::DEFAULT);
+        self.sync_marked();
         self.frozen.store(frozen, Ordering::Release);
         let state = self.state.lock();
         self.publish(&state);
@@ -627,8 +644,9 @@ impl Registers {
     }
 }
 
-impl MemOps for Registers {
-    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+impl Registers {
+    /// [`MemOps::read`], less the note that ends it.
+    fn read_access(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
         let [a, b, c, d] = dst else {
             return Err(BusError::BadAccess);
         };
@@ -640,7 +658,8 @@ impl MemOps for Registers {
         Ok(())
     }
 
-    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+    /// [`MemOps::write`], less the note that ends it.
+    fn write_access(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         let [a, b, c, d] = src else {
             return Err(BusError::BadAccess);
         };
@@ -661,6 +680,20 @@ impl MemOps for Registers {
             self.pulse_reset();
         }
         Ok(())
+    }
+}
+
+impl MemOps for Registers {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        let res = self.read_access(offset, dst, attrs);
+        self.settle();
+        res
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        let res = self.write_access(offset, src, attrs);
+        self.settle();
+        res
     }
 
     fn constraints(&self) -> AccessConstraints {
@@ -724,7 +757,7 @@ impl Iwdg {
             irq_out: Mutex::with_rank(LockRank::WIRE, None),
             frozen: AtomicBool::new(false),
             reset_out: Mutex::with_rank(LockRank::WIRE, None),
-            lazy: Mutex::with_rank(LockRank::LEAF, None),
+            lazy: LazyLink::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
         });
@@ -967,14 +1000,11 @@ impl Device for Iwdg {
     }
 
     fn next_event_tick(&self) -> Option<u64> {
-        match self.regs.next_event.load(Ordering::Relaxed) {
-            u64::MAX => None,
-            at => Some(at),
-        }
+        self.regs.next_event_tick()
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
-        *self.regs.lazy.lock() = Some(handle);
+        self.regs.lazy.attach(handle);
     }
 }
 

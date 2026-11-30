@@ -178,7 +178,7 @@ use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKi
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
-use crate::core::sched::{AccessKind, LazyHandle};
+use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
@@ -380,7 +380,7 @@ struct Registers {
     /// The interrupt output, taken at realize.
     irq: Mutex<Option<WireSource>>,
     /// The catch-up handle the access paths sync through (§4.2).
-    lazy: Mutex<Option<LazyHandle>>,
+    lazy: LazyLink,
     /// [`State::tick`], republished on every change: the scheduler asks
     /// [`Device::current_tick`] with its slot held at
     /// [`LockRank::LEAF`](crate::core::sync::LockRank::LEAF), so that call may
@@ -487,16 +487,27 @@ impl Registers {
     /// A debug access advances nothing (`ROADMAP.md` §15, invariant 5).
     fn sync(&self, attrs: MemAttrs) {
         if attrs.debug {
+            // A debug access advances nothing (`ROADMAP.md` §15, invariant 5).
             return;
         }
-        let handle = self.lazy.lock().clone();
-        let Some(handle) = handle else {
-            return;
-        };
         // A refusal means catch-up for this device is already running further
-        // up the stack; the access still has to be answered from where the
-        // block stands.
-        let _ = handle.sync(AccessKind::Guest);
+        // up the stack; the access is answered from where the device stands.
+        self.lazy.sync(self.tick.load(Ordering::Relaxed));
+    }
+
+    /// The other half of [`Registers::sync`], at the end of the access it was for:
+    /// whoever made the access ends its round at this device's next event
+    /// if that is a new one (`LazyLink::settle`).
+    fn settle(&self) {
+        self.lazy.settle(self.next_event_tick());
+    }
+
+    /// The absolute tick of the next event, as the scheduler is told it.
+    fn next_event_tick(&self) -> Option<u64> {
+        match self.next_event.load(Ordering::Relaxed) {
+            NO_DEADLINE => None,
+            at => Some(at),
+        }
     }
 
     /// What `CR` reads back: the bits this part implements, and zero elsewhere.
@@ -657,8 +668,9 @@ impl Gated for Registers {
     }
 }
 
-impl MemOps for Registers {
-    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+impl Registers {
+    /// [`MemOps::read`], less the note that ends it.
+    fn read_access(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
         if offset >= self.register_bytes() {
             return Err(BusError::BadAccess);
         }
@@ -685,7 +697,8 @@ impl MemOps for Registers {
         Ok(())
     }
 
-    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+    /// [`MemOps::write`], less the note that ends it.
+    fn write_access(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         if offset >= self.register_bytes() {
             return Err(BusError::BadAccess);
         }
@@ -710,6 +723,20 @@ impl MemOps for Registers {
         // Outside the critical section, as the re-entrancy contract requires.
         self.refresh_irq();
         Ok(())
+    }
+}
+
+impl MemOps for Registers {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        let res = self.read_access(offset, dst, attrs);
+        self.settle();
+        res
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        let res = self.write_access(offset, src, attrs);
+        self.settle();
+        res
     }
 
     fn constraints(&self) -> AccessConstraints {
@@ -786,7 +813,7 @@ impl Rng {
             variant,
             fault,
             irq: Mutex::with_rank(LockRank::WIRE, None),
-            lazy: Mutex::with_rank(LockRank::LEAF, None),
+            lazy: LazyLink::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_DEADLINE),
             gate: ClockGate::new(),
@@ -1002,14 +1029,11 @@ impl Device for Rng {
     }
 
     fn next_event_tick(&self) -> Option<u64> {
-        match self.regs.next_event.load(Ordering::Relaxed) {
-            NO_DEADLINE => None,
-            at => Some(at),
-        }
+        self.regs.next_event_tick()
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
-        *self.regs.lazy.lock() = Some(handle);
+        self.regs.lazy.attach(handle);
     }
 }
 
