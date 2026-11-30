@@ -24,9 +24,11 @@
 //!   guard on its plain memory: `cache.read(space, ..)` for
 //!   `space.read(..)` and `cache.write(space, ..)` for `space.write(..)`.
 //!   One cache serves all three kinds of access, and the mixed cases are
-//!   there to show that they do not disturb one another. The two
-//!   `opaque` cases are a load and a span with the attributes or the
-//!   permission read at run time, as a core reads them out of its own state.
+//!   there to show that they do not disturb one another. The `typed` and
+//!   `fetch_span` cases are the entry points that are told the kind
+//!   (`cache.load`, `cache.fetch_span`), beside an `opaque` case each: the
+//!   untyped call with its attributes or its permission read at run time, as
+//!   a core reads them out of its own state.
 //! * The two `span` cases read both halfwords of an instruction out of one
 //!   lookup, as `cpu::arm::v7m` does: through [`ReadCache::span_at`] and
 //!   through [`AccessCache::span_at`].
@@ -939,9 +941,9 @@ fn cases<'a>(
             sum
         }),
     ));
-    // A load and a span with the attributes and the permission as a core
-    // has them, in a field it reads at run time, so that nothing about the
-    // kind of access folds away.
+    // The two the typed entry points are measured against: the attributes
+    // and the permission as a core has them, in a field it reads at run
+    // time, so that nothing about the kind of access folds away.
     let mut cache = AccessCache::new();
     let r = rnd.clone();
     v.push((
@@ -986,6 +988,36 @@ fn cases<'a>(
                 sum += u64::from(cache.write(space, black_box(a), wide, i, attrs).is_ok());
                 let b = alt + r2[(i & 4095) as usize];
                 sum += u64::from(cache.write(space, black_box(b), wide, i, attrs).is_ok());
+            }
+            sum
+        }),
+    ));
+    // The same two through the entry points that are told the kind.
+    let mut cache = AccessCache::new();
+    let r = rnd.clone();
+    v.push((
+        "access cache: typed load, opaque",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + r[(i & 4095) as usize];
+                let at = black_box(attrs);
+                sum = sum.wrapping_add(ok(cache.load(space, black_box(a), wide, at)));
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: fetch_span 2x16",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = black_box(code + ((i * 4) & 0xffff));
+                if let Some(span) = cache.fetch_span(space, pc) {
+                    sum = sum.wrapping_add(span.read_value(0, Width::U16).unwrap_or(1));
+                    sum = sum.wrapping_add(span.read_value(2, Width::U16).unwrap_or(1));
+                }
             }
             sum
         }),
