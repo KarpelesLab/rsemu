@@ -141,7 +141,7 @@ use std::time::{Duration, Instant};
 use rsemu::core::error::Result;
 use rsemu::core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region, UnassignedPolicy};
 use rsemu::core::value::Width;
-use rsemu::cpu::arm::a64::lift::{self, Origin, PC, SLOT_COUNT, Shape, Smc, World, x_slot};
+use rsemu::cpu::arm::a64::lift::{self, Mode, Origin, PC, SLOT_COUNT, Shape, Smc, World, x_slot};
 use rsemu::cpu::arm::a64::{Config, Cpu, Engine};
 use rsemu::ir::{AccessKind, Align, InsnStart, IrHost, MemOp, RegSlot};
 use rsemu::jit::{
@@ -981,6 +981,9 @@ impl Lifter {
                 features: config().features,
                 origin: Origin::Bare,
                 strict_align: false,
+                // This host keeps no system registers, so no `MRS` is lifted
+                // for it: the workloads read none.
+                mode: Mode::Unstated,
             },
             shape,
             smc,
