@@ -24,7 +24,9 @@
 //!   guard on its plain memory: `cache.read(space, ..)` for
 //!   `space.read(..)` and `cache.write(space, ..)` for `space.write(..)`.
 //!   One cache serves all three kinds of access, and the mixed cases are
-//!   there to show that they do not disturb one another.
+//!   there to show that they do not disturb one another. The two
+//!   `opaque` cases are a load and a span with the attributes or the
+//!   permission read at run time, as a core reads them out of its own state.
 //! * The two `span` cases read both halfwords of an instruction out of one
 //!   lookup, as `cpu::arm::v7m` does: through [`ReadCache::span_at`] and
 //!   through [`AccessCache::span_at`].
@@ -154,8 +156,14 @@ impl MemOps for Regs {
             self.reads.fetch_add(1, Ordering::Relaxed);
         }
         let v = self.last.load(Ordering::Relaxed) ^ offset as u32;
-        for (i, b) in dst.iter_mut().enumerate() {
-            *b = (v >> (8 * (i & 3))) as u8;
+        // The register in one store when it is asked for whole, which is
+        // how a register block answers and what the bus then reads back.
+        if let Ok(word) = <&mut [u8; 4]>::try_from(&mut *dst) {
+            *word = v.to_le_bytes();
+        } else {
+            for (i, b) in dst.iter_mut().enumerate() {
+                *b = (v >> (8 * (i & 3))) as u8;
+            }
         }
         Ok(())
     }
@@ -186,6 +194,8 @@ const FLASH: u64 = 0x0800_0000;
 const SRAM1: u64 = 0x2000_0000;
 const MIRROR: u64 = 0x1000_0000;
 const RCC: u64 = 0x5800_0000;
+/// The boot aperture: a megabyte of device at zero, below every memory.
+const BOOT: u64 = 0;
 const HOLE: u64 = 0x6000_0000;
 
 /// `machines/stm32wb55.machine`'s memory map.
@@ -194,7 +204,7 @@ fn stm32() -> AddressSpace {
     {
         let mut t = space.topology();
         // The boot alias at zero is a device on the board (`st.syscfg`).
-        t.map(io("boot", 1 << 20), 0).unwrap();
+        t.map(io("boot", 1 << 20), BOOT).unwrap();
         // The flash array: `dev::stm32::flash`'s directed split.
         let (array, store) = ram("flash.array", 1 << 20);
         for i in 0..(1u64 << 20) {
@@ -292,6 +302,7 @@ fn stm32() -> AddressSpace {
 
 const MAC_ROM: u64 = 0x0040_0000;
 const MAC_VIA: u64 = 0x00ef_e000;
+const MAC_SCC: u64 = 0x009f_f000;
 const MAC_HOLE: u64 = 0x00a0_0000;
 
 /// A compact 68000 machine's map, where nothing is mapped plainly: one
@@ -318,7 +329,7 @@ fn mac() -> AddressSpace {
             Perms::RX,
         )
         .unwrap();
-        t.map(io("scc", 0x1000), 0x009f_f000).unwrap();
+        t.map(io("scc", 0x1000), MAC_SCC).unwrap();
         t.map(io("iwm", 0x1000), 0x00df_f000).unwrap();
         t.map(io("via", 0x2000), MAC_VIA).unwrap();
     }
@@ -327,6 +338,7 @@ fn mac() -> AddressSpace {
 
 const VIRT_RAM: u64 = 0x4000_0000;
 const VIRT_UART: u64 = 0x0900_0000;
+const VIRT_GIC: u64 = 0x0800_0000;
 const VIRT_HOLE: u64 = 0x2000_0000;
 
 /// An arm64 `virt`-shaped map: little I/O, one large RAM.
@@ -336,7 +348,7 @@ fn virt() -> AddressSpace {
         let mut t = space.topology();
         let (flash, _) = ram("flash", 64 << 20);
         t.map(flash, 0).unwrap();
-        t.map(io("gic.dist", 0x1_0000), 0x0800_0000).unwrap();
+        t.map(io("gic.dist", 0x1_0000), VIRT_GIC).unwrap();
         t.map(io("gic.redist", 0x20_0000), 0x080a_0000).unwrap();
         t.map(io("uart", 0x1000), VIRT_UART).unwrap();
         t.map(io("rtc", 0x1000), 0x0901_0000).unwrap();
@@ -382,14 +394,15 @@ fn ok(r: MemResult<u64>) -> u64 {
 }
 
 /// The cases over one topology. `code`, `data` and `mmio` are the bases of an
-/// executable store, a RAM and a register block; `hole` is unmapped.
+/// executable store, a RAM and a register block; `dev` is a second device
+/// elsewhere in the map; `hole` is unmapped.
 #[allow(clippy::too_many_lines)]
 fn cases<'a>(
     space: &'a AddressSpace,
     code: u64,
     data: u64,
     alt: u64,
-    mmio: u64,
+    [mmio, dev]: [u64; 2],
     hole: u64,
     wide: Width,
 ) -> Vec<Case<'a>> {
@@ -878,6 +891,121 @@ fn cases<'a>(
             sum
         }),
     ));
+    // A firmware's poll loop: a variable from RAM, then a status register.
+    let mut cache = AccessCache::new();
+    let r = rnd.clone();
+    v.push((
+        "access cache: ram + mmio load",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let a = data + r[(i & 4095) as usize];
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, attrs)));
+                let m = mmio + ((i * 4) & 0x7c);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(m), Width::U32, attrs)));
+            }
+            sum
+        }),
+    ));
+    // Two devices by turns.
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: mmio load, 2 devs",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let a = mmio + ((i * 4) & 0x7c);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), Width::U32, attrs)));
+                let b = dev + ((i * 4) & 0x7c);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(b), Width::U32, attrs)));
+            }
+            sum
+        }),
+    ));
+    // Code that is itself behind a device -- a flash whose read side is a
+    // model -- polling a peripheral: a fetch and a load, neither plain
+    // memory, in different parts of the map.
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: dev fetch + mmio",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = dev + ((i * 2) & 0x7e);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(pc), Width::U16, fetch)));
+                let m = mmio + ((i * 4) & 0x7c);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(m), Width::U32, attrs)));
+            }
+            sum
+        }),
+    ));
+    // A load and a span with the attributes and the permission as a core
+    // has them, in a field it reads at run time, so that nothing about the
+    // kind of access folds away.
+    let mut cache = AccessCache::new();
+    let r = rnd.clone();
+    v.push((
+        "access cache: load, attrs opaque",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n {
+                let a = data + r[(i & 4095) as usize];
+                let at = black_box(attrs);
+                sum = sum.wrapping_add(ok(cache.read(space, black_box(a), wide, at)));
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: span 2x16, opaque",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let pc = black_box(code + ((i * 4) & 0xffff));
+                if let Some(span) = cache.span_at(space, pc, black_box(Perms::EXEC)) {
+                    sum = sum.wrapping_add(span.read_value(0, Width::U16).unwrap_or(1));
+                    sum = sum.wrapping_add(span.read_value(2, Width::U16).unwrap_or(1));
+                }
+            }
+            sum
+        }),
+    ));
+    // Stores to two RAMs by turns: one store memo, so each is found in the
+    // map again. What the path behind a memo that missed costs when the
+    // address is plain memory after all.
+    let mut cache = AccessCache::new();
+    let r = rnd.clone();
+    let r2 = rnd2.clone();
+    v.push((
+        "access cache: store, 2 rams",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let a = data + r[(i & 4095) as usize];
+                sum += u64::from(cache.write(space, black_box(a), wide, i, attrs).is_ok());
+                let b = alt + r2[(i & 4095) as usize];
+                sum += u64::from(cache.write(space, black_box(b), wide, i, attrs).is_ok());
+            }
+            sum
+        }),
+    ));
+    let mut cache = AccessCache::new();
+    v.push((
+        "access cache: mmio store, 2 devs",
+        Box::new(move |n| {
+            let mut sum = 0u64;
+            for i in 0..n / 2 {
+                let a = mmio + ((i * 4) & 0x7c);
+                let res = cache.write(space, black_box(a), Width::U32, i, attrs);
+                sum += u64::from(res.is_ok());
+                let b = dev + ((i * 4) & 0x7c);
+                let res = cache.write(space, black_box(b), Width::U32, i, attrs);
+                sum += u64::from(res.is_ok());
+            }
+            sum
+        }),
+    ));
     v
 }
 
@@ -991,7 +1119,7 @@ fn main() {
     let want = |name: &str| only.as_deref().is_none_or(|o| o == name);
     if want("stm32") {
         let space = stm32();
-        let c = cases(&space, FLASH, SRAM1, MIRROR, RCC, HOLE, Width::U32);
+        let c = cases(&space, FLASH, SRAM1, MIRROR, [RCC, BOOT], HOLE, Width::U32);
         bench(
             "stm32 (stm32wb55 map: directed flash, 3 RAMs + mirror, ~40 MMIO apertures)",
             c,
@@ -1012,7 +1140,7 @@ fn main() {
             MAC_ROM + (128 << 10),
             2 << 20,
             64 << 10,
-            MAC_VIA,
+            [MAC_VIA, MAC_SCC],
             MAC_HOLE,
             Width::U16,
         );
@@ -1034,7 +1162,7 @@ fn main() {
             VIRT_RAM + (32 << 20),
             VIRT_RAM + (64 << 20),
             VIRT_RAM + (128 << 20),
-            VIRT_UART,
+            [VIRT_UART, VIRT_GIC],
             VIRT_HOLE,
             Width::U64,
         );
