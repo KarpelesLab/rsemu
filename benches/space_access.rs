@@ -46,8 +46,14 @@
 //! cargo bench --bench space_access
 //! cargo bench --bench space_access -- --runs 9 --only stm32
 //! cargo bench --bench space_access -- --case "ram store"   # cases by substring
+//! cargo bench --bench space_access -- --case "=mmio load"  # exactly that one
 //! cargo bench --bench space_access -- --smoke        # CI: does it still work
 //! ```
+//!
+//! For host instructions rather than nanoseconds, run one case under
+//! `valgrind --tool=callgrind` at two `--iters` with `--runs 1` and divide the
+//! difference in instructions by the difference in accesses: the set-up and
+//! the untimed first pass cancel, and what is left is the case's loop.
 //!
 //! After each table comes one line for the other half of the price of any
 //! lookup structure: what a retopology costs, since that is what rebuilds
@@ -707,7 +713,13 @@ fn cases<'a>(
 
 fn bench(title: &str, mut cases: Vec<Case<'_>>, runs: usize, iters: u64, case: Option<&str>) {
     if let Some(want) = case {
-        cases.retain(|(name, _)| name.contains(want));
+        // `=name` is that one case and nothing else, which is what an
+        // instruction count under callgrind wants: several of the names are
+        // prefixes of others.
+        match want.strip_prefix('=') {
+            Some(exact) => cases.retain(|(name, _)| *name == exact),
+            None => cases.retain(|(name, _)| name.contains(want)),
+        }
     }
     println!("{title}");
     println!(
