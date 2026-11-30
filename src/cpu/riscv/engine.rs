@@ -1756,6 +1756,23 @@ impl FastMem for Host<'_, '_> {
         })
     }
 
+    /// The same array, for writing: [`IrHost::write_slot`] on this host is
+    /// the cell changing and nothing else — no flag raised, no slot refused
+    /// or narrowed, no count taken — for every slot the frontend names, so a
+    /// block's exit may store its own live registers instead of calling once
+    /// per register.
+    ///
+    /// The promise is about that method's body, and it is three lines above:
+    /// a host that ever makes a slot write do more has to withdraw this or
+    /// stop [`SlotStorePlan::len`](crate::jit::SlotStorePlan::len) short of
+    /// the slot.
+    fn slot_store_plan(&mut self) -> Option<crate::jit::SlotStorePlan> {
+        Some(crate::jit::SlotStorePlan {
+            base: self.slots.as_mut_ptr(),
+            len: self.slots.len(),
+        })
+    }
+
     fn note_fast_store(&mut self, addr: u64, bytes: u64) {
         // `Exec::write_once` minus the bytes — the tick, the live position and
         // the global monitor — and then the same move of `Exec::wrote` into
@@ -3963,6 +3980,47 @@ mod tests {
             "an inlined store named its virtual address to the global monitor, \
              which is keyed on the physical one"
         );
+    }
+
+    /// What [`FastMem::slot_store_plan`] promises, asked of the method it is
+    /// a promise about: for every slot — `x0`'s included, which the frontend
+    /// never writes and this host does not guard — a `write_slot` is the cell
+    /// at `base + 8 × slot` changing, and the array is the one an in-place
+    /// read comes out of.
+    #[test]
+    fn a_slot_write_is_a_store_into_the_published_array_and_nothing_else() {
+        let mut b = Bench::new(&[]);
+        let Bench {
+            space,
+            cfg,
+            state,
+            tlb,
+            lines,
+            ..
+        } = &mut b;
+        let mut exec = Exec::new(state, tlb, space, cfg, lines, ExitMask::NONE, None);
+        let mut host = Host::new(&mut exec, 0, 1000, 0);
+        let plan = host.slot_store_plan().expect("this host publishes one");
+        assert_eq!(plan.len, lift::SLOT_COUNT as usize, "every slot is a cell");
+        let read = host.slot_plan().expect("and reads in place").base;
+        assert!(
+            core::ptr::eq(read, plan.base.cast_const()),
+            "the two plans name two arrays, and the backend runs no storing block"
+        );
+        let (used, allowance) = (host.exec.used, host.allowance);
+        for slot in 0..lift::SLOT_COUNT {
+            let value = 0xdead_beef_0000_0000 | u64::from(slot);
+            // The high half is what "truncated to sixty-four bits" is about.
+            host.write_slot(RegSlot(slot), (u128::from(slot) << 64) | u128::from(value));
+            assert_eq!(host.slots[slot as usize], value, "slot {slot}");
+            assert_eq!(host.read_slot(RegSlot(slot)), u128::from(value));
+        }
+        assert_eq!(
+            (host.exec.used, host.allowance),
+            (used, allowance),
+            "a slot write charged or retired something"
+        );
+        assert!(host.trap.is_none() && host.mark.is_none() && host.dirty.is_empty());
     }
 
     #[test]
