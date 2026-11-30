@@ -176,8 +176,14 @@
 //!
 //! `--interp` prints a different table — the interpreter alone, in three
 //! worlds — and is described at `interpreter_table`.
+//!
+//! `--apic` wires a local APIC to every whole core a table builds (`wire_apic`),
+//! which is what `pc64`, `q35` and the multiprocessor boards run with and what
+//! none of these workloads otherwise has. The guest never touches it; the row
+//! measures what its being there costs an instruction.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rsemu::core::error::{BusError, Result};
@@ -532,10 +538,44 @@ fn quantum(reps: usize, insns: u64) {
     }
 }
 
+/// Set by `--apic`: every whole core is built with a local APIC wired to it.
+static APIC: AtomicBool = AtomicBool::new(false);
+
+/// What keeps a wired local APIC alive for the length of a run: the core holds
+/// only a weak reference to its controller.
+type Keep = Option<Arc<dyn rsemu::core::wire::LocalController>>;
+
+/// Under `--apic`, give `cpu` a local APIC the way a machine's realizer does:
+/// the controller the APIC offers on the pin it drives, handed to the core on
+/// its `intr` port.
+///
+/// A bootstrap processor's APIC out of reset, which no workload here writes to
+/// — so it never has an INIT or a Start-Up for its processor, and the whole of
+/// what it adds to a run is the processor asking.
+fn wire_apic(cpu: &rsemu::cpu::x86::X86) -> Keep {
+    if !APIC.load(Ordering::Relaxed) {
+        return None;
+    }
+    #[cfg(feature = "dev-pc-apic")]
+    {
+        use rsemu::core::device::Device;
+        let apic = rsemu::dev::pc::apic::LocalApic::default_device();
+        let intc = apic.local_controller("intr").expect("offered on `intr`");
+        cpu.attach_local_controller("intr", Arc::downgrade(&intc));
+        Some(intc)
+    }
+    #[cfg(not(feature = "dev-pc-apic"))]
+    {
+        let _ = cpu;
+        panic!("--apic needs a build with the `dev-pc-apic` feature");
+    }
+}
+
 /// Run one workload through a whole core, in quanta of `budget` ticks.
 fn run_core(w: &Workload, insns: u64, engine: rsemu::cpu::x86::Engine, budget: u64) -> Duration {
     let (space, _ram) = differential::machine(&w.case);
     let cpu = differential::oracle(&w.case, space).with_engine(engine);
+    let _apic = wire_apic(&cpu);
     let start = Instant::now();
     let mut left = insns;
     while left > 0 {
@@ -767,6 +807,7 @@ fn workloads() -> Vec<Workload> {
 fn run_interpreter(w: &Workload, insns: u64) -> Duration {
     let (space, _ram) = differential::machine(&w.case);
     let cpu = differential::oracle(&w.case, space);
+    let _apic = wire_apic(&cpu);
     let start = Instant::now();
     for _ in 0..insns {
         cpu.step();
@@ -1089,6 +1130,7 @@ impl Args {
                 }
                 "--smoke" => out.insns = 20_000,
                 "--interp" => out.interp = true,
+                "--apic" => APIC.store(true, Ordering::Relaxed),
                 "--only" => out.only = args.next(),
                 "--path" => {
                     out.path = match args.next().as_deref() {
