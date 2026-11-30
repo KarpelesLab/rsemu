@@ -1575,6 +1575,15 @@ pub fn decode_for(model: Model, opcode: u16) -> Insn {
 #[inline]
 #[must_use]
 pub fn decode_with(model: Model, copro: Copro, opcode: u16) -> Insn {
+    match decode_row(model, copro, opcode) {
+        Some(row) => TABLE[row].insn,
+        None => Insn::ILLEGAL,
+    }
+}
+
+/// [`decode_with`], as the index of the [`TABLE`] row it answers with, or
+/// `None` for [`Insn::ILLEGAL`].
+fn decode_row(model: Model, copro: Copro, opcode: u16) -> Option<usize> {
     let (start, end) = NIBBLE[(opcode >> 12) as usize];
     let mut i = start as usize;
     while i < end as usize {
@@ -1583,16 +1592,110 @@ pub fn decode_with(model: Model, copro: Copro, opcode: u16) -> Insn {
             && pattern.insn.models.contains(model)
             && pattern.matches(opcode)
         {
-            let insn = pattern.insn;
-            return if legal(insn, opcode) {
-                insn
-            } else {
-                Insn::ILLEGAL
-            };
+            return legal(pattern.insn, opcode).then_some(i);
         }
         i += 1;
     }
-    Insn::ILLEGAL
+    None
+}
+
+/// One core's memo of [`decode_with`]: the row each opcode word decoded to.
+///
+/// [`decode_with`] scans the opcode's nibble of [`TABLE`] and then checks the
+/// row's size field and addressing modes, which is a pure function of the
+/// processor, its coprocessor and the sixteen-bit opcode word — and the first
+/// two are fixed when a core is built. So the answer is remembered per opcode
+/// word, and **nothing can make an entry stale**: no store to guest memory,
+/// no remap and no register write changes what an opcode word *means*, only
+/// which word comes next. The memo is keyed on the word the core took out of
+/// its prefetch queue, never on an address.
+///
+/// A byte per opcode — the row's index, not the row — so the whole memo is
+/// 64 KiB and a program's working set of it is a few cache lines. It is
+/// allocated on the first decode, so building a core allocates nothing.
+///
+/// Derived state (`CLAUDE.md`, *Devices*): never serialized and rebuilt on
+/// demand. `the_memo_is_decode_with` holds it to [`decode_with`] for every
+/// opcode word of every processor, filling and then answering.
+#[derive(Debug, Clone)]
+pub(super) struct DecodeMemo {
+    model: Model,
+    copro: Copro,
+    /// Per opcode word: [`DecodeMemo::UNKNOWN`], [`DecodeMemo::ILLEGAL`], or
+    /// a [`TABLE`] index plus [`DecodeMemo::FIRST_ROW`]. Empty until the
+    /// first decode.
+    rows: alloc::vec::Vec<u8>,
+}
+
+// Every row must have a code of its own in a byte.
+const _: () = assert!(TABLE.len() + (DecodeMemo::FIRST_ROW as usize) <= 256);
+
+impl DecodeMemo {
+    /// Not decoded yet.
+    const UNKNOWN: u8 = 0;
+    /// Decoded, to [`Insn::ILLEGAL`].
+    const ILLEGAL: u8 = 1;
+    /// The code of [`TABLE`]'s first row.
+    const FIRST_ROW: u8 = 2;
+
+    /// An empty memo for one processor and its coprocessors.
+    pub(super) const fn new(model: Model, copro: Copro) -> DecodeMemo {
+        DecodeMemo {
+            model,
+            copro,
+            rows: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// Make this the memo of `model` with `copro`, forgetting everything if
+    /// it was some other processor's.
+    ///
+    /// The one thing that can make an entry wrong is a different processor,
+    /// and a core never becomes one; this is here so that a memo handed to
+    /// the wrong core costs a decode rather than answering with another
+    /// part's opcode map.
+    #[inline]
+    pub(super) fn bind(&mut self, model: Model, copro: Copro) {
+        if self.model != model || self.copro != copro {
+            *self = DecodeMemo::new(model, copro);
+        }
+    }
+
+    /// [`decode_with`] for this memo's processor.
+    #[inline]
+    pub(super) fn decode(&mut self, opcode: u16) -> Insn {
+        match self.rows.get(usize::from(opcode)) {
+            Some(&Self::ILLEGAL) => Insn::ILLEGAL,
+            Some(&code) if code != Self::UNKNOWN => {
+                match TABLE.get(usize::from(code - Self::FIRST_ROW)) {
+                    Some(pattern) => pattern.insn,
+                    None => Insn::ILLEGAL,
+                }
+            }
+            _ => self.fill(opcode),
+        }
+    }
+
+    /// The miss: decode the long way and remember the row. Out of line, so
+    /// the scan is not in the hit's code.
+    #[inline(never)]
+    fn fill(&mut self, opcode: u16) -> Insn {
+        if self.rows.is_empty() {
+            self.rows.resize(1 << 16, Self::UNKNOWN);
+        }
+        let row = decode_row(self.model, self.copro, opcode);
+        if let Some(slot) = self.rows.get_mut(usize::from(opcode)) {
+            *slot = match row {
+                // In range by the assertion above.
+                Some(row) => row as u8 + Self::FIRST_ROW,
+                None => Self::ILLEGAL,
+            };
+        }
+        match row {
+            Some(row) => TABLE[row].insn,
+            None => Insn::ILLEGAL,
+        }
+    }
 }
 
 /// Whether a matched row's operands are actually encodable for this opcode.
@@ -3019,6 +3122,77 @@ mod tests {
                 "{op:?} is in the table but no encoding reaches it"
             );
         }
+    }
+
+    #[test]
+    fn the_memo_is_decode_with() {
+        // Every opcode word of every processor, with and without a
+        // coprocessor: once to fill the memo and once to be answered from it.
+        // In descending order the second time, so an entry that had been
+        // written to its neighbour's slot would be read back as the wrong row.
+        for model in Model::ALL {
+            for copro in [Copro::NONE, Copro::FPU] {
+                let mut memo = DecodeMemo::new(model, copro);
+                assert!(memo.rows.is_empty(), "nothing is allocated until used");
+                for opcode in 0..=u16::MAX {
+                    assert_eq!(
+                        memo.decode(opcode),
+                        decode_with(model, copro, opcode),
+                        "{model} {opcode:04x} on the miss"
+                    );
+                }
+                assert!(
+                    memo.rows.iter().all(|code| *code != DecodeMemo::UNKNOWN),
+                    "{model}: every word was remembered"
+                );
+                for opcode in (0..=u16::MAX).rev() {
+                    assert_eq!(
+                        memo.decode(opcode),
+                        decode_with(model, copro, opcode),
+                        "{model} {opcode:04x} on the hit"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_memo_answers_for_its_own_processor_only() {
+        // $49C0 is EXTB.L on a 68020 and illegal on a 68000; a memo that
+        // forgot which processor it was built for would give one of them the
+        // other's row.
+        let mut old = DecodeMemo::new(Model::M68000, Copro::NONE);
+        let mut new = DecodeMemo::new(Model::M68020, Copro::NONE);
+        for _ in 0..2 {
+            assert_eq!(old.decode(0x49c0).op, Op::Illegal);
+            assert_eq!(new.decode(0x49c0).op, Op::Extb);
+        }
+        // And $F200 is the line-F exception until a coprocessor answers it.
+        let mut bare = DecodeMemo::new(Model::M68020, Copro::NONE);
+        let mut fitted = DecodeMemo::new(Model::M68020, Copro::FPU);
+        for _ in 0..2 {
+            assert_eq!(bare.decode(0xf200).op, Op::LineF);
+            assert_eq!(fitted.decode(0xf200).op, Op::Fpgen);
+        }
+    }
+
+    #[test]
+    fn rebinding_a_memo_to_another_processor_forgets_it() {
+        let mut memo = DecodeMemo::new(Model::M68000, Copro::NONE);
+        assert_eq!(memo.decode(0x49c0).op, Op::Illegal);
+        assert_eq!(memo.decode(0xf200).op, Op::LineF);
+        // The same processor: nothing is thrown away.
+        memo.bind(Model::M68000, Copro::NONE);
+        assert_eq!(memo.rows.len(), 1 << 16);
+        // Another one: the remembered rows were the 68000's.
+        memo.bind(Model::M68020, Copro::NONE);
+        assert!(memo.rows.is_empty());
+        assert_eq!(memo.decode(0x49c0).op, Op::Extb);
+        assert_eq!(memo.decode(0xf200).op, Op::LineF);
+        // And a coprocessor is part of which processor it is.
+        memo.bind(Model::M68020, Copro::FPU);
+        assert!(memo.rows.is_empty());
+        assert_eq!(memo.decode(0xf200).op, Op::Fpgen);
     }
 
     #[test]

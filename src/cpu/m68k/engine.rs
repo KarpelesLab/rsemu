@@ -164,7 +164,7 @@ use crate::jit::{
     Translation,
 };
 
-use super::exec::{Exec, State};
+use super::exec::{Derived, Exec, State};
 use super::isa::Model;
 use super::lift::{self, Decline, Declined, SLOT_COUNT};
 use super::{Config, Engine, Lines, flags};
@@ -637,6 +637,7 @@ pub(super) fn advance(
     cfg: &Config,
     lines: &Lines,
     allowance: u64,
+    derived: &mut Derived,
 ) -> u64 {
     let Runtime {
         disp,
@@ -665,14 +666,14 @@ pub(super) fn advance(
     let pc = state.pc;
     if let Some(cause) = unliftable_at(state, cfg, lines, pc) {
         states[cause] += 1;
-        return interpret(local, disp, unlifted, state, space, cfg, lines);
+        return interpret(local, disp, unlifted, state, space, cfg, lines, derived);
     }
     let key = cache_key(cfg.model, state.prefetch);
     if let Some(row) = unlifted.holds(pc, key) {
         if let Some(row) = declines.get_mut(row as usize) {
             row.count += 1;
         }
-        return interpret(local, disp, unlifted, state, space, cfg, lines);
+        return interpret(local, disp, unlifted, state, space, cfg, lines, derived);
     }
 
     let mut front = Lifter {
@@ -732,7 +733,7 @@ pub(super) fn advance(
             if let Some(row) = declined_row.and_then(|r| declines.get_mut(r as usize)) {
                 row.count += 1;
             }
-            return interpret(local, disp, unlifted, state, space, cfg, lines);
+            return interpret(local, disp, unlifted, state, space, cfg, lines, derived);
         }
     };
 
@@ -767,7 +768,7 @@ pub(super) fn advance(
             // the block published it from the boundary's live mapping, or
             // never touched it, and either way it is what this instruction's
             // own fetches left.
-            let mut exec = Exec::new(state, space, cfg, lines);
+            let mut exec = Exec::new(state, space, cfg, lines, derived);
             let again = exec.step();
             drain(local, disp, unlifted, &exec);
             retired.wrapping_add(again).max(1)
@@ -802,10 +803,11 @@ fn interpret(
     space: &AddressSpace,
     cfg: &Config,
     lines: &Lines,
+    derived: &mut Derived,
 ) -> u64 {
     local.interpreted += 1;
     local.steps += 1;
-    let mut exec = Exec::new(state, space, cfg, lines);
+    let mut exec = Exec::new(state, space, cfg, lines, derived);
     let used = exec.step();
     drain(local, disp, unlifted, &exec);
     used

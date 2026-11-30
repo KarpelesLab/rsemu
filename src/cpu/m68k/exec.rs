@@ -65,8 +65,8 @@ use super::fpu::{self, Fpu, bits as fpbits};
 use super::isa::fp::{self, Fmt, Forced, FpOp, ListMode, Pred};
 use super::isa::pmmu;
 use super::isa::{
-    Arg, Cond, Copro, EaSet, FieldSpec, FullExt, Indirect, Insn, Mode, Model, Op, Size, ctrl,
-    decode_for, decode_with, ea_of, is_full_format,
+    Arg, Cond, Copro, DecodeMemo, EaSet, FieldSpec, FullExt, Indirect, Insn, Mode, Model, Op, Size,
+    ctrl, decode_for, ea_of, is_full_format,
 };
 use super::mmu::{self, Entry, Mmu, mmusr, tc, tt};
 use super::mmu040::{self, Regs040 as Mmu040, mmusr as mmusr040, tcr, ttr};
@@ -535,12 +535,44 @@ struct Snap {
     sp: [u32; 3],
 }
 
+/// What a core keeps only to go faster, and could rebuild from nothing.
+///
+/// Derived state (`CLAUDE.md`, *Devices*): beside [`State`] under the same
+/// lock and never part of it, so it is in no snapshot, no state hash and no
+/// comparison of two cores. Each member says what could make it stale and
+/// what notices.
+#[derive(Debug)]
+pub(super) struct Derived {
+    /// What each opcode word decodes to on this processor. See
+    /// [`DecodeMemo`] for why it never needs invalidating.
+    decode: DecodeMemo,
+}
+
+impl Derived {
+    /// Nothing remembered yet, for the processor `cfg` describes.
+    pub(super) const fn new(cfg: &Config) -> Derived {
+        Derived {
+            decode: DecodeMemo::new(cfg.model, copro_of(cfg)),
+        }
+    }
+}
+
+/// Which coprocessors answer the F line on the board `cfg` describes.
+const fn copro_of(cfg: &Config) -> Copro {
+    if cfg.fpu.present() {
+        Copro::FPU
+    } else {
+        Copro::NONE
+    }
+}
+
 /// One instruction's worth of execution, borrowing everything it needs.
 pub(super) struct Exec<'a> {
     state: &'a mut State,
     space: &'a AddressSpace,
     cfg: &'a Config,
     lines: &'a Lines,
+    derived: &'a mut Derived,
     /// Which processor, copied out of the configuration because nearly every
     /// path asks.
     model: Model,
@@ -650,15 +682,22 @@ impl<'a> Exec<'a> {
         space: &'a AddressSpace,
         cfg: &'a Config,
         lines: &'a Lines,
+        derived: &'a mut Derived,
     ) -> Exec<'a> {
         let model = state.model;
         let state_enables_mmu = state.mmu.enabled();
         let state_enables_mmu040 = state.mmu040.active();
+        let copro = copro_of(cfg);
+        // The memo answers for one processor. A core's never changes, so this
+        // is two compares that never differ — but it is what makes handing
+        // the wrong memo to a core a slow first decode instead of a wrong one.
+        derived.decode.bind(model, copro);
         Exec {
             state,
             space,
             cfg,
             lines,
+            derived,
             model,
             mask: model.address_mask(),
             opcode: 0,
@@ -673,11 +712,7 @@ impl<'a> Exec<'a> {
             prologue: 4,
             source_was_memory: false,
             deferred_postincrement: None,
-            copro: if cfg.fpu.present() {
-                Copro::FPU
-            } else {
-                Copro::NONE
-            },
+            copro,
             mmu_on: model.has_mmu() && state_enables_mmu,
             mmu040_on: model.has_040() && state_enables_mmu040,
             atc_fault: false,
@@ -2156,7 +2191,7 @@ impl<'a> Exec<'a> {
             self.fault_at_boundary(addr);
             return;
         }
-        let insn = decode_with(self.model, self.copro, self.opcode);
+        let insn = self.derived.decode.decode(self.opcode);
         let restarted = self.state.replay.is_some();
         self.facts = timing::Facts::default();
 

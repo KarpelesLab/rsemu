@@ -452,7 +452,7 @@ use crate::core::wire::{
 };
 use crate::float::x87::F80;
 
-use exec::{Bank, Exec, State};
+use exec::{Bank, Derived, Exec, State};
 
 pub use fpu::Coprocessor;
 pub use isa::Model;
@@ -1523,6 +1523,9 @@ pub enum Engine {
 struct Session {
     state: State,
     space: Option<Arc<AddressSpace>>,
+    /// What the interpreter remembers to go faster. **Derived state**: never
+    /// snapshotted, and each member of [`Derived`] says what invalidates it.
+    derived: Derived,
     /// The dispatcher and the backend that runs its blocks, on a core whose
     /// engine is [`Engine::Jit`] or [`Engine::JitHost`].
     ///
@@ -1604,6 +1607,7 @@ impl M68k {
                 Session {
                     state: State::new(cfg.model),
                     space: None,
+                    derived: Derived::new(&cfg),
                     #[cfg(all(feature = "cpu-m68k-lift", feature = "jit"))]
                     runtime: None,
                 },
@@ -2125,6 +2129,7 @@ impl M68k {
         let Session {
             state,
             space,
+            derived,
             #[cfg(all(feature = "cpu-m68k-lift", feature = "jit"))]
             runtime,
         } = &mut *session;
@@ -2149,9 +2154,9 @@ impl M68k {
             if state.reset_pending {
                 rt.flush();
             }
-            return engine::advance(rt, state, space, &cfg, &self.lines, allowance);
+            return engine::advance(rt, state, space, &cfg, &self.lines, allowance, derived);
         }
-        Exec::new(state, space, &cfg, &self.lines).step()
+        Exec::new(state, space, &cfg, &self.lines, derived).step()
     }
 
     /// Execute until at least `budget` cycles have been charged.
