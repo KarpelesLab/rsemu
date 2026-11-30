@@ -162,6 +162,7 @@ default = ["std", "cli", "full"]
 # choice), `usermode` (a test harness), and the JITs and `accel-kvm`, which
 # change *how* guests execute and stay something a run opts into.
 full = [
+    "ram-wide",
     "gdb",
     "vnc",
     "window",
@@ -374,6 +375,18 @@ full = [
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
 std = []
+
+# Guest RAM read, written and cleared a machine word at a time
+# (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
+# access instead of a loop over byte cells, a fill or a burst copy goes by
+# words, and under `ThreadingMode::Parallel` an aligned store is never seen in
+# pieces. It is the one use of the RAM fast path's `unsafe` allowance — two
+# reborrows of the byte cells as wider atomics, in one private module — so it
+# is a labelled feature rather than a silent one: on in the binary's defaults,
+# off in the library's baseline, where the store is the safe byte loop and
+# costs roughly twice as much per aligned access. `core/` still always
+# compiles; this gates an implementation inside it, not the module.
+ram-wide = []
 
 # The `rsemu` binary. Needs `std`.
 cli = ["std"]

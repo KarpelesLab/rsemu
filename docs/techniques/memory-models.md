@@ -149,6 +149,11 @@ the reason is worth keeping: a lost update is not a reordering. It is a value
 no interleaving could have produced, so no amount of host strength hides it and
 the assertion can be an equality rather than a printed count.
 
+**This paragraph is about a build with the `ram-wide` feature**, which the
+binary's defaults turn on and the library's baseline leaves off. Without it the
+store is the byte loop throughout and an aligned store can be seen in pieces
+by another host thread, as it could before.
+
 **Kept, as of this round: single-copy atomicity, for a naturally aligned
 access.** `RamStore` is a `Vec<AtomicU8>`, and for as long as every access to it
 was a byte loop a naturally aligned four-byte load racing a naturally aligned

@@ -56,7 +56,9 @@ Roadmap §1 has the long form. When in doubt, ask **before** reading.
   bus (`bus-pci`), one per board (`machine-nes`). A NES build links a 6502 and
   nothing else.
 - `src/core/` is never feature-gated — it is the framework and it always
-  compiles. Everything else lives under `cpu/`, `dev/`, `boards/`, `ir/`,
+  compiles. A feature may still choose an *implementation* inside it:
+  `ram-wide` picks the word-at-a-time RAM store over the byte loop, and the
+  module, its API and its tests are there either way. Everything else lives under `cpu/`, `dev/`, `boards/`, `ir/`,
   `jit/`, `accel/`, `machine/`, `host/`.
 - `src/lib.rs` contains feature-gated re-exports and nothing else.
 - Features are declared in `Cargo.toml` **with a comment explaining what the
@@ -81,7 +83,10 @@ Roadmap §1 has the long form. When in doubt, ask **before** reading.
   macOS Hypervisor.framework and Windows WHPX are opt-in; the `window`
   feature's `minifb` (the one GUI crate, allowed by the owner for a native
   display window) is in the binary's defaults and out of the library's
-  baseline. A second GUI or graphics crate is a new decision for the owner,
+  baseline. `ram-wide` is the same shape for `unsafe` rather than for a
+  dependency: the RAM store's two wide-atomic reborrows are in the binary's
+  defaults and out of the library's baseline, where guest RAM is safe code
+  and about half as fast on aligned accesses. A second GUI or graphics crate is a new decision for the owner,
   not a precedent this one sets.
 
 ## `no_std`

@@ -40,6 +40,7 @@ macro_rules! features {
 features! {
     "full",
     "std",
+    "ram-wide",
     "cli",
     "ffi",
     "gdb",
