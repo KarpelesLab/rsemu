@@ -2161,15 +2161,36 @@ impl Shared {
         }
     }
 
-    /// Catch up before answering an access.
-    fn sync(&self, attrs: MemAttrs) {
+    /// Catch up before answering an access. Hands back the registers when
+    /// catching up left them open ([`Shared::glide`]), so that a read which
+    /// follows takes the lock once and not twice.
+    fn sync(&self, attrs: MemAttrs) -> Option<MutexGuard<'_, Regs>> {
         if attrs.debug {
             // A debug access advances nothing (`ROADMAP.md` §15, invariant 5).
-            return;
+            return None;
         }
         // A refusal means catch-up for this device is already running further
         // up the stack; the access is answered from where the device stands.
-        self.lazy.sync(self.tick.load(Ordering::Relaxed));
+        //
+        // A timer on the core's own clock has a new tick to reach on every
+        // access, so it is never *caught up* — but nearly every access finds
+        // it between two events, where it can take itself to the tick its
+        // slot would have walked it to. The slot does the rest: the tick an
+        // event falls on, a timer with no clock, pins that are owed a drive.
+        let mut open = None;
+        self.lazy
+            .sync_with(self.tick.load(Ordering::Relaxed), |target| {
+                // Go to `target` if that is plain arithmetic, or say no and
+                // change nothing — and let go of the lock, which the slot's
+                // own catch-up is about to want.
+                let mut regs = self.regs.quiet();
+                let went = self.glide(&mut regs, target);
+                if went {
+                    open = Some(regs);
+                }
+                went
+            });
+        open
     }
 
     /// The other half of [`Shared::sync`], at the end of the access it was for:
@@ -3065,12 +3086,12 @@ impl Shared {
             dst.fill(0);
             return Ok(());
         }
-        self.sync(attrs);
+        let open = self.sync(attrs);
         let reg = self.cfg.internal(offset & !3);
         let basic = matches!(self.cfg.variant, Variant::Basic);
         let (value, changed) = {
             // Counted below, when the read turns out to change something.
-            let mut regs = self.regs.quiet();
+            let mut regs = open.unwrap_or_else(|| self.regs.quiet());
             if reg == OFF_DMAR && !basic {
                 // A debug read may look through the window without moving the
                 // burst index along, which is the whole of invariant 5 here.
@@ -3134,7 +3155,8 @@ impl Shared {
             }
             return Ok(());
         }
-        self.sync(attrs);
+        // Let go of and taken again: a write counts ([`RegsCell::write`]).
+        drop(self.sync(attrs));
         let reg = self.cfg.internal(offset & !3);
         {
             let mut regs = self.regs.write();

@@ -2654,3 +2654,152 @@ fn a_restored_timer_glides_from_where_the_saved_one_stood() {
         assert_eq!(saved.next_event(), restored.next_event());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Coasting inside a round (`LazyLink::sync_with`)
+// ---------------------------------------------------------------------------
+
+/// The timer as a scheduler holds it, counting the times its slot walked it.
+struct Slotted {
+    tim: Arc<Tim>,
+    walked: Arc<AtomicU32>,
+}
+
+impl crate::core::sched::LazyDevice for Slotted {
+    fn current_tick(&self) -> u64 {
+        Device::current_tick(&*self.tim)
+    }
+    fn advance_to(&mut self, tick: u64) {
+        self.walked.fetch_add(1, Ordering::Relaxed);
+        Device::advance_to(&*self.tim, tick);
+    }
+    fn next_event_tick(&self) -> Option<u64> {
+        Device::next_event_tick(&*self.tim)
+    }
+}
+
+/// What one cycle of [`Reader`] saw: `CNT`, `SR`, and the interrupt pin.
+type Seen = (u32, u32, bool);
+
+/// A core of one-cycle instructions on the timer's own clock. Each cycle
+/// reads `CNT` and `SR` and notes them with the interrupt pin's level; on
+/// cycle `clear_at` it then writes `SR` to zero.
+struct Reader {
+    cursor: Arc<Mutex<Option<crate::core::sched::TickCursor>>>,
+    tim: Arc<Tim>,
+    irq: WireSource,
+    cycles: u64,
+    clear_at: u64,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl crate::core::sched::Runnable for Reader {
+    fn run(&mut self, budget: crate::core::sched::Budget) -> crate::core::sched::Consumed {
+        let cursor = self.cursor.lock().clone().expect("wired");
+        let anchor = cursor.anchor();
+        let mut allowance = budget.ticks;
+        let mut used = 0;
+        while used < allowance {
+            used += 1;
+            self.cycles += 1;
+            cursor.set(anchor + used);
+            let cnt = peek(&self.tim, OFF_CNT);
+            let sr = peek(&self.tim, OFF_SR);
+            let seen = (cnt, sr, self.irq.level() == Level::High);
+            self.seen.lock().push(seen);
+            if self.cycles == self.clear_at {
+                poke(&self.tim, OFF_SR, 0);
+            }
+            if let Some(stop) = cursor.settle(anchor + used) {
+                allowance = allowance.min(stop - anchor);
+            }
+        }
+        crate::core::sched::Consumed::new(used)
+    }
+}
+
+#[test]
+fn a_counter_read_inside_a_round_is_where_the_core_is_without_a_walk_through_the_slot() {
+    use crate::core::clock::{ClockForest, GlobalTime, Rational};
+    use crate::core::sched::{Scheduler, SchedulerConfig};
+
+    // The core and the timer on one clock, tick for tick: the arrangement in
+    // which the timer has a new tick to reach on every access.
+    let mut forest = ClockForest::new();
+    let osc = forest
+        .add_oscillator("osc", Rational::integer(1_000_000))
+        .unwrap();
+    let core = forest.add_domain("cpu", osc, 1, 1).unwrap();
+    let timer = forest.add_domain("tim", osc, 1, 1).unwrap();
+    let mut sched = Scheduler::new(forest, SchedulerConfig::default());
+
+    let tim = Arc::new(general());
+    let irq = wire(&tim, IRQ_PIN, 400);
+    let walked = Arc::new(AtomicU32::new(0));
+    let id = sched.add_lazy_device(
+        timer,
+        alloc::boxed::Box::new(Slotted {
+            tim: Arc::clone(&tim),
+            walked: Arc::clone(&walked),
+        }),
+    );
+    tim.attach_lazy(sched.lazy_handle(id).unwrap());
+
+    // An update every 300 ticks: `CK_INT / 3`, a hundred counter clocks.
+    poke(&tim, OFF_PSC, 2);
+    poke(&tim, OFF_ARR, 99);
+    poke(&tim, OFF_EGR, EGR_UG);
+    poke(&tim, OFF_SR, 0);
+    poke(&tim, OFF_DIER, DIER_UIE);
+    start(&tim);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let cursor = Arc::new(Mutex::new(None));
+    let cpu = sched.add_runnable(
+        core,
+        alloc::boxed::Box::new(Reader {
+            cursor: Arc::clone(&cursor),
+            tim: Arc::clone(&tim),
+            irq: irq.clone(),
+            cycles: 0,
+            clear_at: 450,
+            seen: Arc::clone(&seen),
+        }),
+    );
+    let live = sched.runnable_cursor(cpu).unwrap();
+    live.stop_at_new_events();
+    *cursor.lock() = Some(live);
+
+    let end = GlobalTime::from_nanos(3_000_000);
+    let mut rounds = 0;
+    while sched.now() < end {
+        sched.run_quantum_until(end).unwrap();
+        sched.sync_lazy_devices().unwrap();
+        rounds += 1;
+        assert!(rounds < 1_000, "no progress");
+    }
+
+    let seen = seen.lock().clone();
+    assert_eq!(seen.len(), 3_000, "a cycle a microsecond");
+    for (i, &(cnt, sr, irq)) in seen.iter().enumerate() {
+        // The read on cycle `n` finds the timer on tick `n`.
+        let n = i as u32 + 1;
+        assert_eq!(cnt, (n / 3) % 100, "CNT on cycle {n}");
+        // `UIF` rises on the tick of the first overflow, is cleared by the
+        // write that follows the reads of cycle 450, and rises again on the
+        // next overflow. The pin is the flag, `UIE` being set.
+        let uif = (300..=450).contains(&n) || n >= 600;
+        assert_eq!(sr & SR_UIF != 0, uif, "UIF on cycle {n}");
+        assert_eq!(irq, uif, "the interrupt pin on cycle {n}");
+    }
+    assert_eq!(Device::current_tick(&*tim), 3_000);
+
+    // Six thousand reads, and the slot walked the timer for its ten
+    // overflows and at the ends of its rounds and no more.
+    let walked = walked.load(Ordering::Relaxed);
+    assert!(
+        walked >= 10,
+        "{walked}: the overflows are the slot's to deliver"
+    );
+    assert!(walked < 100, "{walked} walks for {} reads", 2 * seen.len());
+}
