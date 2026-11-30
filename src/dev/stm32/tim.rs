@@ -196,7 +196,7 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, MutexGuard, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
@@ -1024,11 +1024,99 @@ struct Links {
 // Shared
 // ---------------------------------------------------------------------------
 
+/// The registers behind their lock, and a count of the times the lock was
+/// taken to change something a pin's level can depend on.
+///
+/// The count is what lets an advance that crosses no event skip the drive
+/// that used to follow every one ([`Shared::glide`]): the pins are known to
+/// hold what the registers say exactly when nothing has opened the registers
+/// for writing since the drive that last said so ([`Shared::settled`]). So
+/// the lock is not reachable directly. [`RegsCell::write`] counts,
+/// [`RegsCell::read`] cannot change anything, and [`RegsCell::quiet`] is for
+/// the three callers that change only what no pin depends on, or say so
+/// themselves with [`RegsCell::changed`].
+///
+/// Derived state: the count is in no snapshot, and a restore goes through
+/// [`RegsCell::write`] like every other change.
+struct RegsCell {
+    regs: Mutex<Regs>,
+    epoch: AtomicU64,
+}
+
+/// [`RegsCell::read`]'s guard: the registers, to look at.
+struct Reading<'a>(MutexGuard<'a, Regs>);
+
+impl core::ops::Deref for Reading<'_> {
+    type Target = Regs;
+
+    fn deref(&self) -> &Regs {
+        &self.0
+    }
+}
+
+impl RegsCell {
+    fn new(regs: Regs) -> RegsCell {
+        RegsCell {
+            regs: Mutex::with_rank(LockRank::DEVICE, regs),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    /// The registers, to change. Whatever the pins were known to hold, they
+    /// are not known to hold it any more.
+    fn write(&self) -> MutexGuard<'_, Regs> {
+        let guard = self.regs.lock();
+        self.changed();
+        guard
+    }
+
+    /// The registers, to look at.
+    fn read(&self) -> Reading<'_> {
+        Reading(self.regs.lock())
+    }
+
+    /// [`RegsCell::read`] without waiting, for `Debug`.
+    fn try_read(&self) -> Option<Reading<'_>> {
+        self.regs.try_lock().map(Reading)
+    }
+
+    /// The registers, to change **without** counting it: for a caller that
+    /// moves only the counter and the prescaler's phase between two events
+    /// ([`Shared::glide`]), that takes the pulses a drive is about to send
+    /// ([`Shared::drive_pins`]), or that calls [`RegsCell::changed`] itself
+    /// once it knows it changed something (a register read, which usually
+    /// does not).
+    fn quiet(&self) -> MutexGuard<'_, Regs> {
+        self.regs.lock()
+    }
+
+    /// Count a change. Called with the lock held, which is what makes a load
+    /// and a store enough.
+    fn changed(&self) {
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        self.epoch.store(epoch.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// How many changes there have been. Read with the lock held.
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+}
+
+/// [`Shared::settled`] when the pins are not known to hold anything.
+const UNSETTLED: u64 = u64::MAX;
+
 /// What the register block and the device share.
 struct Shared {
     cfg: Config,
-    regs: Mutex<Regs>,
+    regs: RegsCell,
     links: Mutex<Links>,
+    /// The [`RegsCell`] count at which every pin was last known to stand at
+    /// the level the registers give it with no pulse left to send, or
+    /// [`UNSETTLED`]. While it equals the cell's count a [`Shared::drive`]
+    /// would return without touching a pin. Written with `links` held.
+    /// Derived state, never serialized.
+    settled: AtomicU64,
     lazy: LazyLink,
     /// The tick reached, republished on every advance.
     ///
@@ -1049,7 +1137,7 @@ impl fmt::Debug for Shared {
         let mut s = f.debug_struct("Shared");
         s.field("cfg", &self.cfg)
             .field("tick", &self.tick.load(Ordering::Relaxed));
-        match self.regs.try_lock() {
+        match self.regs.try_read() {
             Some(regs) => s.field("regs", &*regs),
             None => s.field("regs", &"<locked>"),
         };
@@ -1461,7 +1549,7 @@ impl Shared {
         // instant of the edge, not as it was when the last quantum ended.
         self.sync_marked();
         {
-            let mut regs = self.regs.lock();
+            let mut regs = self.regs.write();
             let now = self.tick.load(Ordering::Relaxed);
             match which {
                 Input::Ti(i) => {
@@ -1695,7 +1783,15 @@ impl Shared {
     /// consumes the whole remaining span without reaching one. Either way the
     /// counter ends where the hardware's would.
     fn advance_locked(&self, regs: &mut Regs, target: u64) {
-        let mut now = self.tick.load(Ordering::Relaxed);
+        let now = self.tick.load(Ordering::Relaxed);
+        let now = self.advance_regs(regs, now, target);
+        self.tick.store(now, Ordering::Relaxed);
+        self.publish(regs, now);
+    }
+
+    /// [`Shared::advance_locked`]'s arithmetic: take `regs` from `now` to
+    /// `target` and return the tick reached. It touches nothing but `regs`.
+    fn advance_regs(&self, regs: &mut Regs, mut now: u64, target: u64) -> u64 {
         self.settle_filters(regs, now);
         while now < target {
             // A filter's hold time is an instant in its own right: an input
@@ -1705,8 +1801,113 @@ impl Shared {
             now = self.run_counter(regs, now, bound);
             self.settle_filters(regs, now);
         }
-        self.tick.store(now, Ordering::Relaxed);
-        self.publish(regs, now);
+        now
+    }
+
+    /// Advance to `target` when it lies **before the next event**, in one
+    /// step of arithmetic and with nothing to drive afterwards. Returns
+    /// whether it did; a caller told no advances the long way.
+    ///
+    /// # Why it is the same advance
+    ///
+    /// [`Shared::next_event`] is the first tick at which anything but the
+    /// counter and the prescaler's phase can change — the next overflow,
+    /// underflow or compare match, and the next filter sample
+    /// ([`Shared::compute_next_event`]) — and it is an absolute tick that does
+    /// not move while the counter runs towards it. Short of it,
+    /// [`Shared::run_counter`] takes one step of fewer counter clocks than
+    /// [`Shared::clocks_to_event`], which wraps nothing and lands on no
+    /// compare value, so the three settles after it find nothing: no flag, no
+    /// `OCxREF` (PWM compares `CNT` against `CCRx`, and reaching `CCRx` is an
+    /// event), no pulse, no request. What is left is
+    ///
+    /// ```text
+    ///   clocks    = (psc_count + ticks) / (PSC + 1)
+    ///   psc_count = (psc_count + ticks) % (PSC + 1)
+    ///   CNT       = CNT ± clocks
+    /// ```
+    ///
+    /// and that is all this does. A timer that is not counting — `CEN`
+    /// clear, `ARR` zero, clocked from a pin — moves nothing at all. One
+    /// that would count but has no `TIMxEN` is left to the long way, because
+    /// its event moves with every tick it stands still for.
+    ///
+    /// # Why there is nothing to drive
+    ///
+    /// Every pin's level is a function of registers this does not touch
+    /// ([`Shared::levels`] reads neither `CNT` nor the prescaler), so the
+    /// drive that follows an advance would find them where the last drive
+    /// left them — provided the last drive finished, and nothing has changed
+    /// the registers since. [`Shared::settled`] is exactly that, and without
+    /// it this declines.
+    ///
+    /// A debug build checks all of it against the long way on a copy, every
+    /// time ([`Shared::check_glide`]).
+    #[inline]
+    fn glide(&self, regs: &mut Regs, target: u64) -> bool {
+        let now = self.tick.load(Ordering::Relaxed);
+        if target <= now
+            || target >= self.next_event.load(Ordering::Relaxed)
+            || self.settled.load(Ordering::Relaxed) != self.regs.epoch()
+        {
+            return false;
+        }
+        let armed = self.armed(regs);
+        if armed && !self.gate.clocked() {
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        let before = *regs;
+        if armed {
+            let total = u64::from(regs.psc_count) + (target - now);
+            let per = u64::from(regs.psc_shadow) + 1;
+            // An undivided timer is the common one, and a division is the
+            // most expensive thing here.
+            let (clocks, phase) = if per == 1 {
+                (total, 0)
+            } else {
+                (total / per, total % per)
+            };
+            regs.psc_count = phase as u32;
+            if clocks != 0 {
+                self.step(regs, clocks);
+            }
+        }
+        self.tick.store(target, Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        self.check_glide(&before, regs, now, target);
+        true
+    }
+
+    /// What [`Shared::glide`] claims, checked: the long way from the same
+    /// registers reaches the same registers, the next event has not moved,
+    /// and a drive would have had nothing to do.
+    #[cfg(debug_assertions)]
+    fn check_glide(&self, before: &Regs, after: &Regs, now: u64, target: u64) {
+        let mut long = *before;
+        let reached = self.advance_regs(&mut long, now, target);
+        assert_eq!(
+            reached, target,
+            "the long way stops where the short one does"
+        );
+        assert_eq!(
+            long, *after,
+            "from {now} to {target}, starting at {before:?}"
+        );
+        assert_eq!(
+            self.compute_next_event(after, target),
+            self.next_event.load(Ordering::Relaxed),
+            "the next event moved between {now} and {target}"
+        );
+        // `WIRE` nests under `DEVICE`, and `settled` is only written with
+        // the links held: a drive on another thread that has just made it
+        // unknown is not this advance's mistake.
+        let links = self.links.lock();
+        if self.settled.load(Ordering::Relaxed) == self.regs.epoch() {
+            assert_eq!(after.trgo_pulses, 0);
+            assert_eq!(after.dma_pending, 0);
+            assert_eq!(links.driven, Some(self.levels(after)));
+        }
     }
 
     /// Run the counter from `now` to `target`, and return `target`.
@@ -1870,17 +2071,24 @@ impl Shared {
     }
 
     fn drive_pins(&self, force: bool) {
-        let (levels, trgo_pulses, dma) = {
-            let mut regs = self.regs.lock();
+        let (levels, trgo_pulses, dma, epoch) = {
+            // Not counted: no level depends on a pulse that is about to be
+            // sent, and with them taken the registers say there is none.
+            let mut regs = self.regs.quiet();
             let trgo = core::mem::take(&mut regs.trgo_pulses);
             let dma = core::mem::take(&mut regs.dma_pending);
-            (self.levels(&regs), trgo, dma)
+            (self.levels(&regs), trgo, dma, self.regs.epoch())
         };
         let (links, generation, alone) = {
             let mut links = self.links.lock();
             if !force && trgo_pulses == 0 && dma == 0 && links.driven == Some(levels) {
+                // The pins hold what the registers said at `epoch`. If they
+                // have been changed since, the counts differ and this says
+                // nothing.
+                self.settled.store(epoch, Ordering::Relaxed);
                 return;
             }
+            self.settled.store(UNSETTLED, Ordering::Relaxed);
             // Unknown from the first `set` below until this drive has finished
             // by itself. A sink may call back in and drive newer levels half
             // way through this one, which then goes on to write its older ones
@@ -1949,6 +2157,7 @@ impl Shared {
         held.driving -= 1;
         if alone && held.generation == generation {
             held.driven = Some(levels);
+            self.settled.store(epoch, Ordering::Relaxed);
         }
     }
 
@@ -2441,8 +2650,9 @@ impl Tim {
         let regs = Regs::reset(&cfg);
         let shared = Arc::new(Shared {
             cfg,
-            regs: Mutex::with_rank(LockRank::DEVICE, regs),
+            regs: RegsCell::new(regs),
             links: Mutex::with_rank(LockRank::WIRE, Links::default()),
+            settled: AtomicU64::new(UNSETTLED),
             lazy: LazyLink::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
@@ -2450,7 +2660,7 @@ impl Tim {
             gate: ClockGate::new(),
         });
         {
-            let regs = shared.regs.lock();
+            let regs = shared.regs.read();
             shared.publish(&regs, 0);
         }
         let region = Arc::new(Region::io(
@@ -2486,7 +2696,7 @@ impl Tim {
     /// The counter, as the guest would read `CNT`.
     #[must_use]
     pub fn counter(&self) -> u32 {
-        self.shared.regs.lock().cnt
+        self.shared.regs.read().cnt
     }
 
     /// The tick this device's own next observable change falls on, if it has
@@ -2505,7 +2715,11 @@ impl Tim {
     /// Advance to `target` ticks of this device's clock domain.
     pub fn advance_to(&self, target: u64) {
         {
-            let mut regs = self.shared.regs.lock();
+            let mut regs = self.shared.regs.quiet();
+            if self.shared.glide(&mut regs, target) {
+                return;
+            }
+            self.shared.regs.changed();
             self.shared.advance_locked(&mut regs, target);
         }
         // The re-entrancy contract: the lock is released before anything
@@ -2542,7 +2756,7 @@ impl Device for Tim {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
-        let regs = *self.shared.regs.lock();
+        let regs = *self.shared.regs.read();
         for value in [
             regs.cr1,
             regs.cr2,
@@ -2677,7 +2891,7 @@ impl Device for Tim {
             )));
         }
         {
-            let mut slot = self.shared.regs.lock();
+            let mut slot = self.shared.regs.write();
             *slot = regs;
             self.shared.tick.store(tick, Ordering::Relaxed);
             self.shared.publish(&regs, tick);
@@ -2696,6 +2910,9 @@ impl Device for Tim {
         let cfg = self.shared.cfg;
         {
             let mut links = self.shared.links.lock();
+            // A pin is about to exist that no drive has reached.
+            links.driven = None;
+            self.shared.settled.store(UNSETTLED, Ordering::Relaxed);
             match port {
                 IRQ_PIN => links.irq = Some(source),
                 IRQ_UP_PIN | IRQ_CC_PIN if !cfg.advanced() => {
@@ -2811,7 +3028,7 @@ impl Gated for Shared {
 
     fn gate_reset(&self) {
         {
-            let mut regs = self.regs.lock();
+            let mut regs = self.regs.write();
             let raw_ti = regs.ti_raw;
             let raw_etr = regs.etr_raw;
             let itr = regs.itr;
@@ -2852,7 +3069,8 @@ impl Shared {
         let reg = self.cfg.internal(offset & !3);
         let basic = matches!(self.cfg.variant, Variant::Basic);
         let (value, changed) = {
-            let mut regs = self.regs.lock();
+            // Counted below, when the read turns out to change something.
+            let mut regs = self.regs.quiet();
             if reg == OFF_DMAR && !basic {
                 // A debug read may look through the window without moving the
                 // burst index along, which is the whole of invariant 5 here.
@@ -2872,10 +3090,17 @@ impl Shared {
                 // burst that walks a captured `CCRx` clears its `CCxIF` exactly
                 // as a direct read would.
                 let changed = !attrs.debug && self.read_side_effects(&mut regs, target);
+                if !attrs.debug {
+                    // The burst index moved, whatever else did.
+                    self.regs.changed();
+                }
                 (value, changed)
             } else {
                 let value = self.read_register(&regs, reg);
                 let changed = !attrs.debug && self.read_side_effects(&mut regs, reg);
+                if changed {
+                    self.regs.changed();
+                }
                 (value, changed)
             }
         };
@@ -2912,7 +3137,7 @@ impl Shared {
         self.sync(attrs);
         let reg = self.cfg.internal(offset & !3);
         {
-            let mut regs = self.regs.lock();
+            let mut regs = self.regs.write();
             let value = match src.len() {
                 2 => {
                     let current = self.read_register(&regs, reg);

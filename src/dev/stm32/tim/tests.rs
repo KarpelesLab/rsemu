@@ -818,8 +818,8 @@ fn advancing_in_one_jump_matches_advancing_tick_by_tick() {
     assert_eq!(one.next_event(), many.next_event());
     // One lock at a time: `core::sync` ranks them, and two of the same rank
     // held at once is a violation whoever owns them.
-    let one_regs = *one.shared.regs.lock();
-    let many_regs = *many.shared.regs.lock();
+    let one_regs = *one.shared.regs.read();
+    let many_regs = *many.shared.regs.read();
     assert_eq!(
         one_regs.ocref, many_regs.ocref,
         "the toggle latch took the same number of matches either way"
@@ -1068,8 +1068,8 @@ fn a_snapshot_round_trips_to_identical_state() {
     let regs: Vec<u32> = (0..26).map(|i| peek_debug(&saved, i * 4)).collect();
     let after: Vec<u32> = (0..26).map(|i| peek_debug(&restored, i * 4)).collect();
     assert_eq!(regs, after);
-    let saved_regs = *saved.shared.regs.lock();
-    let restored_regs = *restored.shared.regs.lock();
+    let saved_regs = *saved.shared.regs.read();
+    let restored_regs = *restored.shared.regs.read();
     assert_eq!(saved_regs, restored_regs);
     assert_eq!(saved.current_tick(), restored.current_tick());
     assert_eq!(saved.next_event(), restored.next_event());
@@ -1079,8 +1079,8 @@ fn a_snapshot_round_trips_to_identical_state() {
     // including the capture the filter is about to make.
     saved.advance_by(500);
     restored.advance_by(500);
-    let saved_regs = *saved.shared.regs.lock();
-    let restored_regs = *restored.shared.regs.lock();
+    let saved_regs = *saved.shared.regs.read();
+    let restored_regs = *restored.shared.regs.read();
     assert_eq!(saved_regs, restored_regs);
     assert_eq!(saved.next_event(), restored.next_event());
 }
@@ -2197,8 +2197,8 @@ fn a_u5_snapshot_round_trips_to_identical_state() {
         .load("tim1", CLASS_NAME, STATE_VERSION, &Migrations::new())
         .unwrap();
     Device::load(&restored, &mut chunk.reader()).unwrap();
-    let before = *saved.shared.regs.lock();
-    let after = *restored.shared.regs.lock();
+    let before = *saved.shared.regs.read();
+    let after = *restored.shared.regs.read();
     assert_eq!(after, before);
 }
 
@@ -2273,4 +2273,384 @@ fn a_snapshot_with_a_prescaler_phase_past_its_division_is_refused() {
     bad[CNT..CNT + 4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
     let e = load_payload(&bad).expect_err("a counter wider than the timer");
     assert!(format!("{e}").contains("counter"), "{e}");
+}
+
+// ---------------------------------------------------------------------------
+// The advance between two events (`Shared::glide`)
+// ---------------------------------------------------------------------------
+
+/// Take `tim` to `target` the long way, whatever [`Shared::glide`] would say.
+fn advance_the_long_way(tim: &Tim, target: u64) {
+    {
+        let mut regs = tim.shared.regs.write();
+        tim.shared.advance_locked(&mut regs, target);
+    }
+    tim.shared.drive();
+}
+
+/// Offer `target` to [`Shared::glide`] and say whether it took it.
+fn glides(tim: &Tim, target: u64) -> bool {
+    let mut regs = tim.shared.regs.quiet();
+    tim.shared.glide(&mut regs, target)
+}
+
+/// How many times the registers have been opened to change them.
+fn epoch(tim: &Tim) -> u64 {
+    let _regs = tim.shared.regs.read();
+    tim.shared.regs.epoch()
+}
+
+/// Whether the pins are known to hold what the registers say.
+fn settled(tim: &Tim) -> bool {
+    tim.shared.settled.load(Ordering::Relaxed) == epoch(tim)
+}
+
+/// A timer's set-up, by name.
+type Shape = (&'static str, fn(&Tim));
+
+/// The counting shapes the comparison below is run over: each sets a timer up
+/// and starts it.
+fn counting_shapes() -> Vec<Shape> {
+    fn load(tim: &Tim, arr: u32, psc: u32) {
+        poke(tim, OFF_ARR, arr);
+        poke(tim, OFF_PSC, psc);
+        poke(tim, OFF_EGR, EGR_UG);
+        poke(tim, OFF_SR, 0);
+        poke(tim, OFF_DIER, DIER_UIE | DIER_CC1IE);
+    }
+    alloc::vec![
+        ("up, undivided, PWM and toggle", |tim| {
+            load(tim, 37, 0);
+            configure_channel(tim, 0, OCM_PWM1, 11, false);
+            configure_channel(tim, 1, OCM_TOGGLE, 20, false);
+            start(tim);
+        }),
+        ("up, divided by four, a preloaded compare", |tim| {
+            load(tim, 9, 3);
+            configure_channel(tim, 0, OCM_PWM2, 4, true);
+            poke(tim, OFF_CCR1, 6);
+            start(tim);
+        }),
+        ("down, divided by three", |tim| {
+            load(tim, 23, 2);
+            configure_channel(tim, 0, OCM_PWM1, 7, false);
+            poke(tim, OFF_CR1, CR1_DIR);
+            start(tim);
+        }),
+        ("center-aligned mode 1, divided by two", |tim| {
+            load(tim, 13, 1);
+            configure_channel(tim, 0, OCM_PWM1, 5, false);
+            poke(tim, OFF_CR1, 1 << CR1_CMS_SHIFT);
+            start(tim);
+        }),
+        ("center-aligned mode 3, undivided", |tim| {
+            load(tim, 6, 0);
+            configure_channel(tim, 2, OCM_ACTIVE, 3, false);
+            poke(tim, OFF_CR1, 3 << CR1_CMS_SHIFT);
+            start(tim);
+        }),
+        ("one pulse", |tim| {
+            load(tim, 29, 1);
+            poke(tim, OFF_CR1, CR1_OPM);
+            start(tim);
+        }),
+        ("a counter left above ARR", |tim| {
+            load(tim, 0xffff, 0);
+            start(tim);
+            tim.advance_by(65_000);
+            poke(tim, OFF_ARR, 17);
+        }),
+        ("never started", |tim| {
+            load(tim, 50, 0);
+        }),
+    ]
+}
+
+#[test]
+fn an_advance_between_two_events_is_the_same_advance_in_one_step() {
+    // Two timers set up alike. One is advanced as the device advances — by
+    // arithmetic when the target is short of its next event — and the other
+    // only ever the long way. Uneven strides, so the prescaler is caught at
+    // every phase and the counter at every distance from a boundary.
+    let strides = [1u64, 2, 5, 3, 7, 11, 1, 1, 4, 13];
+    for (name, set_up) in counting_shapes() {
+        let short = general();
+        let long = general();
+        let pins: Vec<[WireSource; 2]> = [&short, &long]
+            .iter()
+            .enumerate()
+            .map(|(n, tim)| {
+                let base = 100 * (n as u64 + 1);
+                let pins = [wire(tim, IRQ_PIN, base), wire(tim, "ch1", base + 1)];
+                set_up(tim);
+                pins
+            })
+            .collect();
+        let (mut taken, mut refused) = (0u32, 0u32);
+        let mut target = short.current_tick();
+        assert_eq!(target, long.current_tick());
+        for stride in strides.iter().cycle().take(400) {
+            target += stride;
+            if glides(&short, target) {
+                taken += 1;
+            } else {
+                refused += 1;
+                short.advance_to(target);
+            }
+            advance_the_long_way(&long, target);
+
+            let short_regs = *short.shared.regs.read();
+            let long_regs = *long.shared.regs.read();
+            assert_eq!(short_regs, long_regs, "{name}: at tick {target}");
+            assert_eq!(short.current_tick(), target, "{name}");
+            assert_eq!(short.next_event(), long.next_event(), "{name}: at {target}");
+            for (a, b) in pins[0].iter().zip(&pins[1]) {
+                assert_eq!(a.level(), b.level(), "{name}: a pin at tick {target}");
+            }
+        }
+        assert!(taken > 50, "{name}: only {taken} advances were arithmetic");
+        if name != "never started" && name != "one pulse" {
+            assert!(refused > 10, "{name}: only {refused} advances met an event");
+        }
+    }
+}
+
+#[test]
+fn an_advance_onto_the_next_event_is_never_arithmetic() {
+    let tim = general();
+    let irq = wire(&tim, IRQ_PIN, 300);
+    poke(&tim, OFF_ARR, 9);
+    poke(&tim, OFF_DIER, DIER_UIE);
+    start(&tim);
+    assert_eq!(tim.next_event(), Some(10));
+
+    assert!(glides(&tim, 9), "the tick before the overflow");
+    assert_eq!(tim.counter(), 9);
+    assert_eq!(irq.level(), Level::Low);
+    assert!(!glides(&tim, 10), "the overflow itself");
+    assert_eq!(tim.current_tick(), 9, "a refusal moves nothing");
+    assert!(!glides(&tim, 9), "nor is standing still an advance");
+
+    tim.advance_to(10);
+    assert_eq!(tim.counter(), 0);
+    assert_eq!(peek_debug(&tim, OFF_SR) & SR_UIF, SR_UIF);
+    assert_eq!(irq.level(), Level::High, "and the event drove its pin");
+    assert!(
+        glides(&tim, 11),
+        "then the counter is between two events again"
+    );
+}
+
+#[test]
+fn nothing_glides_until_a_drive_has_said_what_the_pins_hold() {
+    let tim = general();
+    assert_eq!(tim.shared.settled.load(Ordering::Relaxed), UNSETTLED);
+    assert!(!glides(&tim, 1), "no drive has run yet");
+    tim.advance_to(1);
+    assert!(settled(&tim), "the long way ends in a drive");
+    assert!(glides(&tim, 2));
+}
+
+#[test]
+fn a_change_to_the_registers_is_driven_by_the_next_advance() {
+    // What `settled` is for. Something changes the registers and does not
+    // drive — here by hand, since every path in the device does — and the
+    // advance that follows crosses no event. It may not be arithmetic: the
+    // drive it would skip is the one that moves the pin.
+    let tim = general();
+    let irq = wire(&tim, IRQ_PIN, 310);
+    poke(&tim, OFF_ARR, 999);
+    start(&tim);
+    tim.advance_to(5);
+    assert!(glides(&tim, 6));
+
+    {
+        let mut regs = tim.shared.regs.write();
+        regs.sr |= SR_UIF;
+        regs.dier |= DIER_UIE;
+    }
+    assert_eq!(irq.level(), Level::Low, "nothing has driven it yet");
+    assert!(!glides(&tim, 7), "the pins are not known to be settled");
+    tim.advance_to(7);
+    assert_eq!(irq.level(), Level::High);
+    assert_eq!(tim.counter(), 7);
+    assert!(glides(&tim, 8), "and they are known again");
+}
+
+#[test]
+fn a_pulse_waiting_to_be_sent_is_sent_by_the_next_advance() {
+    let tim = general();
+    let trgo = watch(&tim, TRGO_PIN, 320);
+    poke(&tim, OFF_ARR, 999);
+    start(&tim);
+    tim.advance_to(5);
+    {
+        let mut regs = tim.shared.regs.write();
+        regs.trgo_pulses = 2;
+    }
+    assert!(!glides(&tim, 6));
+    tim.advance_to(6);
+    assert_eq!(trgo.get(), 2);
+}
+
+#[test]
+fn a_plain_read_leaves_the_pins_settled_and_a_read_that_changes_something_does_not() {
+    let tim = general();
+    let ti1 = drive_input(&tim, "ti1", 330);
+    poke(&tim, OFF_ARR, 999);
+    configure_capture(&tim, 0, 0, 0, 0);
+    start(&tim);
+    tim.advance_to(5);
+
+    let before = epoch(&tim);
+    for offset in [OFF_CNT, OFF_SR, OFF_CR1, OFF_CCR1, OFF_ARR] {
+        peek(&tim, offset);
+    }
+    assert_eq!(epoch(&tim), before, "no read changed anything");
+    assert!(glides(&tim, 6));
+
+    ti1.set(Level::High);
+    assert_eq!(peek_debug(&tim, OFF_SR) & SR_CC1IF, SR_CC1IF);
+    let before = epoch(&tim);
+    peek_debug(&tim, OFF_CCR1);
+    assert_eq!(epoch(&tim), before, "a debug read clears nothing");
+    peek(&tim, OFF_CCR1);
+    assert_ne!(epoch(&tim), before, "reading the capture cleared CC1IF");
+    assert_eq!(peek_debug(&tim, OFF_SR) & SR_CC1IF, 0);
+
+    // `DMAR` moves the burst index, which is a change as well.
+    poke(&tim, OFF_DCR, 2 << 8);
+    let before = epoch(&tim);
+    peek_debug(&tim, OFF_DMAR);
+    assert_eq!(epoch(&tim), before);
+    peek(&tim, OFF_DMAR);
+    assert_ne!(epoch(&tim), before);
+}
+
+/// A sink that notes, each time its pin is driven, whether the timer thought
+/// its pins were settled at that moment.
+#[derive(Debug, Default)]
+struct Unsettled {
+    of: Mutex<Option<Arc<Shared>>>,
+    seen: Mutex<Vec<bool>>,
+}
+
+impl WireSink for Unsettled {
+    fn set_level(&self, _src: WireId, _line: u32, _level: Level) {
+        let shared = self.of.lock().clone();
+        if let Some(shared) = shared {
+            let unsettled = shared.settled.load(Ordering::Relaxed) == UNSETTLED;
+            self.seen.lock().push(unsettled);
+        }
+    }
+}
+
+#[test]
+fn the_pins_are_unknown_for_as_long_as_a_drive_is_under_way() {
+    let tim = general();
+    let probe = Arc::new(Unsettled::default());
+    let wire_id = WireId::new(340);
+    let wire = Wire::builder()
+        .source(wire_id)
+        .sink(Arc::clone(&probe) as Arc<dyn WireSink>, 0)
+        .build_shared();
+    Device::connect(&tim, IRQ_PIN, WireSource::new(wire, wire_id)).expect("the pin exists");
+    poke(&tim, OFF_ARR, 9);
+    poke(&tim, OFF_DIER, DIER_UIE);
+    start(&tim);
+    tim.advance_to(5);
+    assert!(settled(&tim));
+
+    *probe.of.lock() = Some(Arc::clone(&tim.shared));
+    tim.advance_to(10);
+    let seen = probe.seen.lock().clone();
+    assert!(!seen.is_empty(), "the overflow drove the interrupt pin");
+    assert!(seen.iter().all(|&unsettled| unsettled), "{seen:?}");
+    // The probe holds the timer that holds the probe's wire.
+    *probe.of.lock() = None;
+    assert!(settled(&tim), "and known again once it has finished");
+}
+
+#[test]
+fn a_pin_connected_to_a_settled_timer_is_driven_and_recorded() {
+    let tim = advanced();
+    poke(&tim, OFF_ARR, 99);
+    poke(&tim, OFF_CR2, 1 << CR2_OIS_SHIFT); // `OIS1`: channel 1 idles high
+    start(&tim);
+    tim.advance_to(5);
+    assert!(glides(&tim, 6));
+    // `connect` drives the new pin itself; what it must not leave behind is a
+    // record that says the pins were where they belonged before it did.
+    let ch1 = wire(&tim, "ch1", 350);
+    assert_eq!(ch1.level(), Level::High);
+    let levels = tim.shared.levels(&tim.shared.regs.read());
+    assert_eq!(tim.shared.links.lock().driven, Some(levels));
+    assert!(settled(&tim));
+}
+
+#[test]
+fn a_timer_without_its_clock_takes_the_long_way_and_an_idle_one_only_moves_its_tick() {
+    let tim = general();
+    poke(&tim, OFF_ARR, 99);
+    tim.advance_to(3);
+    let idle = *tim.shared.regs.read();
+    assert!(glides(&tim, 50), "nothing is counting: only the tick moves");
+    assert_eq!(*tim.shared.regs.read(), idle);
+    assert_eq!(tim.current_tick(), 50);
+    assert_eq!(tim.next_event(), None);
+
+    start(&tim);
+    tim.advance_to(60);
+    assert_eq!(tim.counter(), 10);
+    let enable = draw_enable(&tim, 360);
+    // Armed and unclocked: the event it was heading for recedes with every
+    // tick it stands still for, which arithmetic on the counter cannot say.
+    assert!(!glides(&tim, 61));
+    tim.advance_to(80);
+    assert_eq!(tim.counter(), 10);
+    enable.set(Level::High);
+    assert_eq!(tim.next_event(), Some(80 + 90));
+    assert!(glides(&tim, 85));
+    assert_eq!(tim.counter(), 15);
+}
+
+#[test]
+fn a_restored_timer_glides_from_where_the_saved_one_stood() {
+    let saved = general();
+    poke(&saved, OFF_ARR, 40);
+    poke(&saved, OFF_PSC, 2);
+    poke(&saved, OFF_EGR, EGR_UG);
+    configure_channel(&saved, 0, OCM_PWM1, 17, false);
+    start(&saved);
+    saved.advance_to(20);
+    assert!(glides(&saved, 22), "mid-division, between two events");
+
+    let mut shape = MachineShape::new();
+    shape.add_device("tim3", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("tim3", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let restored = general();
+    restored.advance_to(7);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("tim3", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    assert!(
+        settled(&restored),
+        "the load ends in a whole drive of what it loaded"
+    );
+
+    for target in [23u64, 29, 30, 50, 51, 52, 122, 123, 124, 200] {
+        saved.advance_to(target);
+        restored.advance_to(target);
+        let a = *saved.shared.regs.read();
+        let b = *restored.shared.regs.read();
+        assert_eq!(a, b, "at tick {target}");
+        assert_eq!(saved.next_event(), restored.next_event());
+    }
 }
