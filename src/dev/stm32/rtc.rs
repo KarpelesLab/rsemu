@@ -162,7 +162,7 @@ use core::fmt;
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
-use crate::core::sched::{AccessKind, LazyHandle};
+use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
@@ -1180,7 +1180,7 @@ struct Registers {
     /// The timestamp/tamper interrupt output.
     stamp_out: Mutex<Option<WireSource>>,
     /// The catch-up handle the read and write paths sync through (§4.2).
-    lazy: Mutex<Option<LazyHandle>>,
+    lazy: LazyLink,
     /// [`State::tick`], republished for the lock-free scheduler surface: the
     /// scheduler asks [`Device::current_tick`] with its slot held at
     /// [`LockRank::LEAF`], so that call may not take a lock.
@@ -1277,14 +1277,25 @@ impl Registers {
         if attrs.debug {
             return;
         }
-        let handle = self.lazy.lock().clone();
-        let Some(handle) = handle else {
-            return;
-        };
         // A refusal means catch-up for this device is already running further
         // up the stack; the access still has to be answered from where the
         // calendar stands.
-        let _ = handle.sync(AccessKind::Guest);
+        self.lazy.sync(self.tick.load(Ordering::Relaxed));
+    }
+
+    /// The other half of [`Registers::sync`], once what it was for is done:
+    /// whoever caused this ends its round at the RTC's next event if that
+    /// is a new one (`LazyLink::settle`).
+    fn settle(&self) {
+        self.lazy.settle(self.next_event_tick());
+    }
+
+    /// The absolute tick of the next event, as the scheduler is told it.
+    fn next_event_tick(&self) -> Option<u64> {
+        match self.next_event.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            at => Some(at),
+        }
     }
 
     /// RCC moved `BDCR.RTCEN`.
@@ -1294,8 +1305,11 @@ impl Registers {
         self.sync(MemAttrs::DEFAULT);
         self.rtcen_wired.store(1, Ordering::Relaxed);
         self.rtcen.store(u32::from(high), Ordering::Relaxed);
-        let state = self.state.lock();
-        self.publish(&state);
+        {
+            let state = self.state.lock();
+            self.publish(&state);
+        }
+        self.settle();
     }
 
     /// RCC asserted `BDCR.BDRST`: the whole backup domain goes.
@@ -1341,6 +1355,7 @@ impl Registers {
             state.outputs()
         };
         self.drive(out);
+        self.settle();
     }
 
     /// Read one register.
@@ -1610,6 +1625,9 @@ impl MemOps for Registers {
         self.sync(attrs);
         let bytes = self.read_register(offset & !3, attrs.debug).to_le_bytes();
         (*a, *b, *c, *d) = (bytes[0], bytes[1], bytes[2], bytes[3]);
+        if !attrs.debug {
+            self.settle();
+        }
         Ok(())
     }
 
@@ -1628,6 +1646,7 @@ impl MemOps for Registers {
         let out = self.write_register(offset & !3, value);
         // Outside the critical section, as `drive` requires.
         self.drive(out);
+        self.settle();
         Ok(())
     }
 
@@ -1680,7 +1699,7 @@ impl Rtc {
             alarm_out: Mutex::with_rank(LockRank::WIRE, None),
             wakeup_out: Mutex::with_rank(LockRank::WIRE, None),
             stamp_out: Mutex::with_rank(LockRank::WIRE, None),
-            lazy: Mutex::with_rank(LockRank::LEAF, None),
+            lazy: LazyLink::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
         });
@@ -2021,14 +2040,11 @@ impl Device for Rtc {
     }
 
     fn next_event_tick(&self) -> Option<u64> {
-        match self.regs.next_event.load(Ordering::Relaxed) {
-            u64::MAX => None,
-            at => Some(at),
-        }
+        self.regs.next_event_tick()
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
-        *self.regs.lazy.lock() = Some(handle);
+        self.regs.lazy.attach(handle);
     }
 }
 
