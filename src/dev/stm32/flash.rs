@@ -2644,7 +2644,11 @@ impl Shared {
         if value & CR_LOCK != 0 {
             next |= CR_LOCK;
         }
-        if value & L4_CR_OPTLOCK != 0 {
+        // A write of `OPTLOCK` while it is already set changes nothing: the
+        // bit is set-only, and ST's HAL rewrites it on every read-modify-write
+        // of `CR` after unlocking `LOCK` alone (`HAL_FLASH_Unlock`), so taking
+        // that write as a fresh lock relocked the array before a page erase.
+        if value & L4_CR_OPTLOCK != 0 && !opt_locked {
             next |= L4_CR_OPTLOCK | CR_LOCK;
         }
         // `STRT`, `OPTSTRT` and `OBL_LAUNCH` are strobes, not storage.

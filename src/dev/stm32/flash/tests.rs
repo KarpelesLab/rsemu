@@ -452,6 +452,35 @@ fn an_f4_programs_at_the_width_psize_selects_and_only_clears_bits() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn a_hal_read_modify_write_of_cr_keeps_it_unlocked() {
+    // ST's HAL unlocks `LOCK` alone and then changes `CR` by read-modify-
+    // write, writing back the `OPTLOCK` it reads: that is not a lock.
+    let flash = l4();
+    let stamp = alloc::vec![0x5au8; 2 * 2048];
+    flash.load_image(0, &stamp).unwrap();
+    unlock(&flash);
+    let cr = flash.peek(L4_CR);
+    assert_eq!(cr, L4_CR_OPTLOCK, "LOCK clear, OPTLOCK still set");
+    flash.poke(L4_CR, cr | (1 << 3)).unwrap();
+    flash.poke(L4_CR, flash.peek(L4_CR) | L4_CR_PER).unwrap();
+    assert_eq!(flash.peek(L4_CR) & CR_LOCK, 0, "still unlocked");
+    flash.poke(L4_CR, flash.peek(L4_CR) | CR_STRT).unwrap();
+    settle(&flash);
+    assert!(
+        flash.contents()[2048..4096].iter().all(|&b| b == 0xff),
+        "the page erased"
+    );
+    // Setting `OPTLOCK` from clear still locks both.
+    opt_unlock(&flash);
+    assert_eq!(flash.peek(L4_CR) & L4_CR_OPTLOCK, 0);
+    flash.poke(L4_CR, L4_CR_OPTLOCK).unwrap();
+    assert_eq!(
+        flash.peek(L4_CR) & (CR_LOCK | L4_CR_OPTLOCK),
+        CR_LOCK | L4_CR_OPTLOCK
+    );
+}
+
+#[test]
 fn a_page_erase_leaves_2048_bytes_of_ones_and_only_those() {
     let flash = l4();
     // Stamp the first three pages so the edges are visible.

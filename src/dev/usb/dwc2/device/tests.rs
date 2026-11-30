@@ -654,6 +654,12 @@ fn the_device_interrupt_is_doepint_then_daint_then_gintsts_then_the_pin() {
             .setup(DeviceAddress::DEFAULT, 0, host::set_configuration(1)),
         Status::Ack
     );
+    assert_eq!(
+        g.read(doep(0) + 0x08) & DOEPINT_STUP,
+        0,
+        "STUP waits for the setup-done word to leave the FIFO"
+    );
+    while g.pop().is_some() {}
     assert_ne!(g.read(doep(0) + 0x08) & DOEPINT_STUP, 0);
     assert_eq!(
         g.read(DAINT) & (1 << 16),

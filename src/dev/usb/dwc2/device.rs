@@ -1224,8 +1224,9 @@ fn accept_setup(core: &Dwc2, state: &mut State, endpoint: u8, packet: SetupPacke
         data: Vec::new(),
     });
 
+    // `STUP` follows the "setup stage done" word out of the FIFO
+    // ([`status_popped`]).
     let ep = &mut state.dev.dout[index];
-    ep.int |= DOEPINT_STUP;
     // `STUPCNT` counts down as setup packets land, and stops at zero.
     let stupcnt = (ep.tsiz >> DTSIZ0_STUPCNT_SHIFT) & 0x3;
     ep.tsiz = (ep.tsiz & !(0x3 << DTSIZ0_STUPCNT_SHIFT))
@@ -1338,16 +1339,21 @@ fn answer_in(
 /// Completed interrupt on the specified OUT endpoint". A driver that serves
 /// `OEPINT` before `RXFLVL` — ST's HAL checks `OEPINT` first in its IRQ
 /// handler — otherwise sees `XFRC` with the packet still in the FIFO and
-/// reports a zero-length transfer. (The manual's "setup stage done" word
-/// works the same way for `STUP`; this model still raises `STUP` as the
-/// `SETUP` lands, which no driver here has been seen to mind.)
+/// reports a zero-length transfer. The "setup stage done" word works the same
+/// way for `STUP` ("After this entry is popped from the receive FIFO, the
+/// core asserts a Setup interrupt on the specified control OUT endpoint"):
+/// raised early, the same handler served each `SETUP` with the previous
+/// request's eight bytes (Ledger Blue bootloaders: `GET_DESCRIPTOR` answered as
+/// the `SET_ADDRESS` before it).
 pub(super) fn status_popped(state: &mut State, status: u32) {
     let index = (status & 0xf) as usize;
     let Some(ep) = state.dev.dout.get_mut(index) else {
         return;
     };
-    if (status >> RXSTS_PKTSTS_SHIFT) & 0xf == PKTSTS_OUT_COMPLETE {
-        ep.int |= DOEPINT_XFRC;
+    match (status >> RXSTS_PKTSTS_SHIFT) & 0xf {
+        PKTSTS_OUT_COMPLETE => ep.int |= DOEPINT_XFRC,
+        PKTSTS_SETUP_COMPLETE => ep.int |= DOEPINT_STUP,
+        _ => {}
     }
 }
 
