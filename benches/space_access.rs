@@ -29,7 +29,7 @@
 //!   lookup, as `cpu::arm::v7m` does: through [`ReadCache::span_at`] and
 //!   through [`AccessCache::span_at`].
 //!
-//! # The two topologies
+//! # The three topologies
 //!
 //! * **`stm32`** — `machines/stm32wb55.machine`'s map: a 1 MiB flash array as a
 //!   *directed* entry (reads and fetches land on a store, writes on a device,
@@ -37,6 +37,10 @@
 //!   mapped a second time at the CPU1 mirror, and some forty small MMIO
 //!   apertures spread over five bus bases. No dense dispatch table, as on the
 //!   board.
+//! * **`mac`** — a compact 68000 machine's map: RAM and ROM that are both
+//!   smaller than the windows their selects decode, so both *repeat*, and a
+//!   few devices. What a per-master cache is worth where nothing is mapped
+//!   plainly.
 //! * **`virt`** — an arm64 `virt`-shaped map: a boot flash, a GIC, a UART, a
 //!   run of thirty-two virtio-mmio transports, and one large RAM.
 //!
@@ -227,6 +231,41 @@ fn stm32() -> AddressSpace {
             }
         }
         t.map(io("dbgmcu", 0x54), 0xe004_2000).unwrap();
+    }
+    space
+}
+
+const MAC_ROM: u64 = 0x0040_0000;
+const MAC_VIA: u64 = 0x00ef_e000;
+const MAC_HOLE: u64 = 0x00a0_0000;
+
+/// A compact 68000 machine's map, where nothing is mapped plainly: one
+/// megabyte of RAM answering through the four its select decodes, and a
+/// 128 KiB ROM answering through the four of its own — each a repeating
+/// window, because the part gets only the address lines its depth needs.
+fn mac() -> AddressSpace {
+    let space = AddressSpace::new("mem", 24);
+    {
+        let mut t = space.topology();
+        let (dram, _) = ram("dram", 1 << 20);
+        t.map(
+            Arc::new(Region::mirror("dram-mirror", dram, 4 << 20).unwrap()),
+            0,
+        )
+        .unwrap();
+        let (rom, store) = ram("rom", 128 << 10);
+        for i in 0..(128u64 << 10) {
+            store.write_u8(i, (i as u8).wrapping_mul(17)).unwrap();
+        }
+        t.map_with_perms(
+            Arc::new(Region::mirror("rom-mirror", rom, 4 << 20).unwrap()),
+            MAC_ROM,
+            Perms::RX,
+        )
+        .unwrap();
+        t.map(io("scc", 0x1000), 0x009f_f000).unwrap();
+        t.map(io("iwm", 0x1000), 0x00df_f000).unwrap();
+        t.map(io("via", 0x2000), MAC_VIA).unwrap();
     }
     space
 }
@@ -907,6 +946,30 @@ fn main() {
         );
         if case.is_none() {
             retopology("stm32", &space, HOLE, runs, smoke);
+        }
+    }
+    if want("mac") {
+        let space = mac();
+        // Code in the ROM's second copy and data in the RAM's third, as a
+        // program that was linked for the top of each would have them.
+        let c = cases(
+            &space,
+            MAC_ROM + (128 << 10),
+            2 << 20,
+            64 << 10,
+            MAC_VIA,
+            MAC_HOLE,
+            Width::U16,
+        );
+        bench(
+            "mac (68000 map: 1 MiB RAM and a 128 KiB ROM, each repeating through 4 MiB)",
+            c,
+            runs,
+            iters,
+            case.as_deref(),
+        );
+        if case.is_none() {
+            retopology("mac", &space, MAC_HOLE, runs, smoke);
         }
     }
     if want("virt") {
