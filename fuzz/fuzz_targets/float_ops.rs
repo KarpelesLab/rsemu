@@ -50,12 +50,16 @@ fn word(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-/// A flag set no operation may deliver.
-fn flags_are_coherent(f: Flags) {
+/// A flag set no operation may deliver under `env`.
+fn flags_are_coherent(f: Flags, env: Env) {
     // §7.5: underflow is signalled only together with inexact, because the
-    // default exception handling defines it as "tiny *and* inexact".
+    // default exception handling defines it as "tiny *and* inexact". The one
+    // way round that is a profile whose flush-to-zero returns its zero before
+    // the rounding that would have set inexact (`Env::flush_inexact`, ARM's
+    // `FPCR.FZ`): there a flushed result raises underflow alone.
+    let flush_alone = env.flush_outputs && !env.flush_inexact;
     assert!(
-        !f.contains(Flags::UNDERFLOW) || f.contains(Flags::INEXACT),
+        flush_alone || !f.contains(Flags::UNDERFLOW) || f.contains(Flags::INEXACT),
         "underflow without inexact: {f:?}"
     );
     // §7.4: an overflowed result is always inexact too.
@@ -112,7 +116,7 @@ fuzz_target!(|data: &[u8]| {
         rsemu::float::max::<B64>(a, b, env),
         rsemu::float::convert::<B32, B64>(a, env),
     ] {
-        flags_are_coherent(flags);
+        flags_are_coherent(flags, env);
         encoding_is_canonical::<B64>(bits);
     }
     for (bits, flags) in [
@@ -123,16 +127,16 @@ fuzz_target!(|data: &[u8]| {
         rsemu::float::fma::<B32>(a, b, c, env),
         rsemu::float::convert::<B64, B32>(a, env),
     ] {
-        flags_are_coherent(flags);
+        flags_are_coherent(flags, env);
         encoding_is_canonical::<B32>(bits);
     }
     for width in [8u32, 16, 32, 64] {
         let (_, f) = rsemu::float::to_signed::<B64>(a, width, env);
-        flags_are_coherent(f);
+        flags_are_coherent(f, env);
         let (_, f) = rsemu::float::to_unsigned::<B64>(a, width, env);
-        flags_are_coherent(f);
+        flags_are_coherent(f, env);
         let (bits, f) = rsemu::float::from_signed::<B32>(a as i64, width, env);
-        flags_are_coherent(f);
+        flags_are_coherent(f, env);
         encoding_is_canonical::<B32>(bits);
     }
 
@@ -202,7 +206,7 @@ fuzz_target!(|data: &[u8]| {
             x87::div(wa, wb, pc, x87_env),
             x87::sqrt(wa, pc, x87_env),
         ] {
-            flags_are_coherent(f);
+            flags_are_coherent(f, x87_env);
             // Every encoding this arithmetic produces must be one the decoder
             // accepts: no unnormal, no pseudo-NaN, no pseudo-infinity.
             assert!(
@@ -228,7 +232,7 @@ fuzz_target!(|data: &[u8]| {
             x87::div(ra, rb, pc, x87_env),
             x87::sqrt(ra, pc, x87_env),
         ] {
-            flags_are_coherent(f);
+            flags_are_coherent(f, x87_env);
             assert!(!matches!(x87::classify(v), x87::X87Class::Unsupported));
         }
     }
