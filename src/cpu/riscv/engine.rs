@@ -4385,7 +4385,8 @@ mod tests {
         // synchronised, which is the one case where the first of the two
         // calls does something the second does not.
         use crate::cpu::riscv::csr::status;
-        let worlds: [(&str, fn() -> Bench); 3] = [
+        type World = (&'static str, fn() -> Bench);
+        let worlds: [World; 3] = [
             ("bare", || Bench::new(&FAR_LOOP)),
             ("paged", || Bench::paged(&FAR_LOOP)),
             ("mprv", || {
