@@ -1832,3 +1832,37 @@ fn a_budget_run_is_the_stepped_run_on_every_processor() {
         "only {instructions} instructions were compared"
     );
 }
+
+/// The two latches are read before they are swapped, so asking costs nothing
+/// when nothing is latched. What they answer must be what a swap answers: no
+/// until something is latched, yes exactly once, and no again — however
+/// often they are asked in between.
+#[test]
+fn a_latch_is_taken_exactly_once_however_often_it_is_asked() {
+    let lines = super::Lines::default();
+    for _ in 0..3 {
+        assert!(!lines.take_level_seven());
+        assert!(!lines.take_reset_request());
+    }
+    // A transition to seven latches; holding seven does not latch again.
+    lines.set_ipl(7);
+    lines.set_ipl(7);
+    assert!(lines.take_level_seven());
+    assert!(!lines.take_level_seven());
+    // Letting go and coming back is a second edge, and it survives the level
+    // dropping before anybody asks.
+    lines.set_ipl(0);
+    lines.set_ipl(7);
+    lines.set_ipl(0);
+    assert!(lines.take_level_seven());
+    assert!(!lines.take_level_seven());
+
+    lines.request_reset_pin();
+    lines.request_reset_pin();
+    assert!(lines.take_reset_request());
+    assert!(!lines.take_reset_request());
+    // One latch does not answer for the other.
+    lines.request_reset_pin();
+    assert!(!lines.take_level_seven());
+    assert!(lines.take_reset_request());
+}

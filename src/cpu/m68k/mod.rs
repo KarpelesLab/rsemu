@@ -1357,8 +1357,24 @@ impl Lines {
 
     /// Consume a latched transition to level seven, reporting whether there
     /// was one.
+    ///
+    /// # Read first, and write only what was set
+    ///
+    /// This is asked at every instruction boundary and the answer is nearly
+    /// always no. An unconditional swap made that a locked read-modify-write
+    /// per guest instruction — on the latch's cache line, which a device
+    /// asserting the pin from another thread also wants. So the latch is
+    /// read, and swapped only when the read found it set.
+    ///
+    /// The answer is the swap's. Read clear, the swap would have returned
+    /// clear and stored clear, changing nothing; an assertion that lands after
+    /// the read is one the swap would equally have missed had it run at that
+    /// instant, and it is found at the next boundary either way. Read set,
+    /// the swap is made, and it is the swap that decides — so with one
+    /// consumer, which is what a core is, an edge is delivered exactly once.
+    #[inline]
     pub(crate) fn take_level_seven(&self) -> bool {
-        self.level_seven.swap(false, Ordering::AcqRel)
+        self.level_seven.load(Ordering::Acquire) && self.level_seven.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn ipl(&self) -> u8 {
@@ -1404,8 +1420,13 @@ impl Lines {
     }
 
     /// Consume that latch, reporting whether a reset was owed.
+    ///
+    /// Read first and swapped only when set, for the reason and by the
+    /// argument [`take_level_seven`](Lines::take_level_seven) gives: the run
+    /// loop asks before every instruction.
+    #[inline]
     fn take_reset_request(&self) -> bool {
-        self.reset.swap(false, Ordering::AcqRel)
+        self.reset.load(Ordering::Acquire) && self.reset.swap(false, Ordering::AcqRel)
     }
 
     /// Add a controller to those that answer the interrupt-acknowledge cycle.
