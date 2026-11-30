@@ -20,6 +20,7 @@
 //! | `systick` | the same, with SysTick at 1 kHz and a counting handler |
 //! | `tim` | the same, plus TIM2 at 10 kHz with its update interrupt |
 //! | `poll` | a loop reading a USART's and the RTC's status registers |
+//! | `wait` | a loop reading a running TIM2's counter and status register |
 //!
 //! On `stm32wb55` every workload first switches the clock tree to the 64 MHz
 //! the part runs at with its radio on — HSE, PLL ×8 ÷2 ÷2, `SW = PLL` — and
@@ -142,6 +143,11 @@ enum Workload {
     Tim,
     /// A loop reading two peripherals' status registers.
     Poll,
+    /// A loop reading a free-running timer's counter and its status
+    /// register: what a firmware's delay loop is made of. The timer ticks
+    /// at the core's own rate or half of it, so unlike the RTC it has
+    /// somewhere new to be on every access.
+    Wait,
 }
 
 impl Workload {
@@ -152,6 +158,7 @@ impl Workload {
             Workload::SysTick => "systick",
             Workload::Tim => "tim",
             Workload::Poll => "poll",
+            Workload::Wait => "wait",
         }
     }
 
@@ -285,6 +292,27 @@ impl Asm {
 ///          ldr  r2, [r5]
 ///          adds r0, #1
 ///          b    poll
+///                                   ; -- `wait`
+///          mov32 r0, tim2en
+///          ldr  r1, [r0]
+///          orr  r1, r1, #1
+///          str  r1, [r0]
+///          mov32 r0, TIM2
+///          mov32 r1, 0xffffffff
+///          str  r1, [r0, #0x2c]     ; TIM2_ARR
+///          movs r1, #1
+///          str  r1, [r0, #0x14]     ; TIM2_EGR.UG: load it
+///          movs r1, #0
+///          str  r1, [r0, #0x10]     ; TIM2_SR
+///          movs r1, #1
+///          str  r1, [r0]            ; TIM2_CR1.CEN
+///          mov32 r4, TIM2 + 0x24    ; TIM2_CNT
+///          mov32 r5, TIM2 + 0x10    ; TIM2_SR
+///          movs r0, #0
+/// wait:    ldr  r1, [r4]
+///          ldr  r2, [r5]
+///          adds r0, #1
+///          b    wait
 ///                                   ; -- every other workload
 ///          mov32 r2, COUNTERS + 8
 ///          movs r0, #0
@@ -354,6 +382,15 @@ fn image(board: &Board, workload: Workload) -> Vec<u8> {
         code.code(&[0x4311, 0x6001]);
         code.mov32(4, board.status[0]);
         code.mov32(5, board.status[1]);
+        code.code(&[0x2000, 0x6821, 0x682a, 0x3001, 0xe7fb]);
+    } else if workload == Workload::Wait {
+        code.mov32(0, board.tim2en);
+        code.code(&[0x6801, 0xf041, 0x0101, 0x6001]);
+        code.mov32(0, TIM2);
+        code.mov32(1, 0xffff_ffff);
+        code.code(&[0x62c1, 0x2101, 0x6141, 0x2100, 0x6101, 0x2101, 0x6001]);
+        code.mov32(4, TIM2 + 0x24);
+        code.mov32(5, TIM2 + 0x10);
         code.code(&[0x2000, 0x6821, 0x682a, 0x3001, 0xe7fb]);
     } else {
         code.mov32(2, COUNTERS + 8);
@@ -463,7 +500,13 @@ fn check_guest(board: &Board, workload: Workload, m: &Machine, before: [u64; 3],
             "{label}: {got} TIM2 updates, not {want}"
         );
     }
-    if workload != Workload::Poll {
+    if workload == Workload::Wait {
+        // The counter the loop reads is running: a debug read finds it where
+        // the last round left it, a whole warm-up and more from zero.
+        let cnt = word(m, TIM2 + 0x24);
+        let least = WARM_UP_MS * board.timclk / 2000;
+        assert!(cnt >= least, "{label}: TIM2_CNT at {cnt}, not past {least}");
+    } else if workload != Workload::Poll {
         assert_ne!(now[2], before[2], "{label}: the busy loop did not run");
     }
 }
@@ -674,6 +717,7 @@ fn workloads(board: &Board) -> Vec<Workload> {
         Workload::SysTick,
         Workload::Tim,
         Workload::Poll,
+        Workload::Wait,
     ]);
     all
 }
