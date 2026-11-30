@@ -296,9 +296,12 @@ fn main() {
 /// `step` run charged for its instructions are counted first and `run_budget`
 /// is then handed exactly that many, which is the same instructions.
 ///
-/// Median of `--reps` runs with the range beside it; `--only <substring>`
-/// keeps the rows whose `world/workload` name contains it, which is what makes
-/// one row cheap enough to put under `valgrind --tool=callgrind`.
+/// Median of `--reps` runs with the range beside it. `--only <substring>`
+/// keeps the rows whose `world/workload` name contains it and `--path step` or
+/// `--path budget` one of the two columns, which is what makes one cell cheap
+/// enough to put under `valgrind --tool=callgrind` and nothing else in the
+/// profile: a cell is one warm-up and `--reps` runs, so the host instructions
+/// per guest instruction are the total over `(reps + 1) * insns`.
 fn interpreter_table(args: &Args) {
     println!(
         "rsemu x86 interpreter — {} guest instructions (or ticks) per run, median of {} (min–max)\n",
@@ -323,25 +326,56 @@ fn interpreter_table(args: &Args) {
             continue;
         }
         let w = Workload { name: "", case };
-        let step = spread(args.reps, || run_interpreter(&w, args.insns));
-        let clocks = clocks_for(&w, args.insns);
-        let budget = spread(args.reps, || {
-            run_core(&w, clocks, rsemu::cpu::x86::Engine::Interp, 10_000)
+        let step = args.path.step().then(|| {
+            let took = spread(args.reps, || run_interpreter(&w, args.insns));
+            spread_mips(args.insns, took)
+        });
+        let budget = args.path.budget().then(|| {
+            let clocks = clocks_for(&w, args.insns);
+            let took = spread(args.reps, || {
+                run_core(&w, clocks, rsemu::cpu::x86::Engine::Interp, 10_000)
+            });
+            spread_mips(args.insns, took)
         });
         println!(
             "{:<22} {:>28} {:>28}",
             name,
-            spread_mips(args.insns, step),
-            spread_mips(args.insns, budget)
+            step.unwrap_or_else(|| "-".to_string()),
+            budget.unwrap_or_else(|| "-".to_string())
         );
     }
 }
 
 /// How many clocks the interpreter charges for `insns` instructions of `w`.
+///
+/// Counted over a sample and scaled, so that a profile of the `run_budget`
+/// column is not one third `step`: every workload is a loop of a dozen
+/// instructions at most, so twelve thousand of them is a thousand periods and
+/// the scaling is good to a part in a thousand.
 fn clocks_for(w: &Workload, insns: u64) -> u64 {
+    const SAMPLE: u64 = 12_000;
     let (space, _ram) = differential::machine(&w.case);
     let cpu = differential::oracle(&w.case, space);
-    (0..insns).map(|_| cpu.step()).sum()
+    let sample = SAMPLE.min(insns);
+    let clocks: u64 = (0..sample).map(|_| cpu.step()).sum();
+    (u128::from(clocks) * u128::from(insns) / u128::from(sample.max(1))) as u64
+}
+
+/// Which of [`interpreter_table`]'s two columns to run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Path {
+    Both,
+    Step,
+    Budget,
+}
+
+impl Path {
+    fn step(self) -> bool {
+        self != Path::Budget
+    }
+    fn budget(self) -> bool {
+        self != Path::Step
+    }
 }
 
 /// The median, the fastest and the slowest of `reps` timed runs after one
@@ -1027,6 +1061,8 @@ struct Args {
     interp: bool,
     /// With `--interp`, keep only the rows whose name contains this.
     only: Option<String>,
+    /// With `--interp`, which column to run.
+    path: Path,
 }
 
 impl Args {
@@ -1036,6 +1072,7 @@ impl Args {
             reps: 3,
             interp: false,
             only: None,
+            path: Path::Both,
         };
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
@@ -1053,6 +1090,13 @@ impl Args {
                 "--smoke" => out.insns = 20_000,
                 "--interp" => out.interp = true,
                 "--only" => out.only = args.next(),
+                "--path" => {
+                    out.path = match args.next().as_deref() {
+                        Some("step") => Path::Step,
+                        Some("budget") => Path::Budget,
+                        _ => Path::Both,
+                    };
+                }
                 _ => {}
             }
         }
