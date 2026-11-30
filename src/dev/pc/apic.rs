@@ -78,8 +78,8 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{
-    FanIn, IntAck, IntAckCycle, IntAckResponse, Level, LocalController, Resolve, Startup, WireId,
-    WireSink, WireSource,
+    FanIn, IntAck, IntAckCycle, IntAckResponse, Level, LocalController, Notice, Resolve, Startup,
+    WireId, WireSink, WireSource,
 };
 use crate::machine::realize::{BindCtx, Instance};
 use crate::machine::validate::ClassSchema;
@@ -1039,6 +1039,14 @@ struct Registers {
     /// The absolute tick of the next timer expiry, or [`u64::MAX`] for none.
     /// Same no-lock rule.
     next_event: AtomicU64,
+    /// The notices of whoever asked to be told when [`LocalController::take_startup`]'s
+    /// answer moves — this APIC's processor, in practice exactly one.
+    ///
+    /// At [`LockRank::LEAF`] and taken *inside* the state lock, which is the
+    /// order `extint_ack` already uses: a notice has to be up before the
+    /// critical section that changed the answer is left
+    /// ([`LocalController::watch`]). Wiring, not state — never serialized.
+    watchers: Mutex<Vec<Arc<Notice>>>,
 }
 
 /// The pins this APIC drives, once the machine has built them.
@@ -1080,6 +1088,16 @@ struct Pending {
 }
 
 impl Registers {
+    /// Tell the processor that what [`LocalController::take_startup`] reports
+    /// may have changed. Called **with the state lock held**, by every path
+    /// that writes [`State::init_pending`], [`State::init_asserted`] or
+    /// [`State::startup`] — a message, a reset, a snapshot load.
+    fn notify_startup(&self) {
+        for notice in self.watchers.lock().iter() {
+            notice.raise();
+        }
+    }
+
     /// Republish the two lock-free numbers. Called with the state lock held.
     fn publish(&self, state: &State) {
         self.tick.store(state.tick, Ordering::Relaxed);
@@ -1440,6 +1458,7 @@ impl Registers {
                         // here for it to do but drop the line.
                         state.init_asserted = false;
                     }
+                    self.notify_startup();
                 }
                 // "If the processor is not in the wait-for-SIPI state the
                 // Start-Up IPI is ignored" — MP specification §B.4, and the
@@ -1447,6 +1466,7 @@ impl Registers {
                 Delivery::STARTUP if state.wait_for_sipi => {
                     state.wait_for_sipi = false;
                     state.startup = Some(message.vector);
+                    self.notify_startup();
                 }
                 // SMI has no system management mode to enter here and `ExtINT`
                 // by message is not supported on any processor this models
@@ -1554,6 +1574,19 @@ impl LocalController for Registers {
             held: state.init_asserted,
             page: state.startup.take(),
         }
+    }
+
+    fn watch(&self, notice: &Arc<Notice>) -> bool {
+        // Under the state lock, so no change can fall between the notice being
+        // listed and its first raise; and raised here, so whatever happened
+        // before it was listed is asked about once.
+        let _state = self.state.lock();
+        let mut watchers = self.watchers.lock();
+        if !watchers.iter().any(|known| Arc::ptr_eq(known, notice)) {
+            watchers.push(Arc::clone(notice));
+        }
+        notice.raise();
+        true
     }
 
     fn base_register(&self) -> u64 {
@@ -1824,6 +1857,7 @@ impl LocalApic {
             bus,
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
+            watchers: Mutex::with_rank(LockRank::LEAF, Vec::new()),
         });
         let region: RegionRef = Arc::new(Region::io(
             CLASS_NAME,
@@ -2053,6 +2087,9 @@ impl Device for LocalApic {
                 state.wait_for_sipi = true;
                 state.init_pending = true;
             }
+            // Both roles: the bootstrap processor's INIT line and Start-Up
+            // latch were just cleared, which is a change too.
+            self.regs.notify_startup();
             self.regs.publish(&state);
             Pending {
                 intr: state.intr(),
@@ -2276,6 +2313,9 @@ impl Device for LocalApic {
         {
             let mut current = self.regs.state.lock();
             *current = state;
+            // The notice is derived and was not in the snapshot: whatever the
+            // processor last heard is about a state that no longer exists.
+            self.regs.notify_startup();
             self.regs.publish(&current);
         }
         self.regs.refresh();
@@ -2983,6 +3023,206 @@ mod tests {
             "an INIT with no line behind it: run the sequence and wait"
         );
         assert_eq!(link.take_startup(), Startup::NONE);
+    }
+
+    /// An APIC with a processor's notice handed to it and already taken, the
+    /// way a core that has asked once holds it.
+    fn watched(b: &Bench) -> Arc<Notice> {
+        let notice = Arc::new(Notice::new());
+        let link = b.apic.local_controller("intr").expect("offered on `intr`");
+        assert!(link.watch(&notice), "a local APIC makes the promise");
+        assert!(notice.take(), "and being listed is itself worth one ask");
+        assert!(!notice.is_raised());
+        notice
+    }
+
+    /// The three interrupt command register values of the MP specification's
+    /// startup algorithm, addressed by whatever `REG_ICR_HIGH` holds.
+    const ICR_INIT_ASSERT: u32 = ((Delivery::INIT.0 as u32) << 8) | (1 << 14) | (1 << 15);
+    const ICR_INIT_DEASSERT: u32 = ICR_INIT_ASSERT & !(1 << 14);
+    const ICR_STARTUP: u32 = ((Delivery::STARTUP.0 as u32) << 8) | 0x08;
+
+    #[test]
+    fn an_init_raises_the_processors_notice() {
+        let bus = Arc::new(ApicBus::new());
+        let bsp = bench_on(&bus, 0, true);
+        let ap = bench_on(&bus, 1, false);
+        let notice = watched(&ap);
+        bsp.poke(REG_ICR_HIGH, 1 << 24);
+        bsp.poke(REG_ICR_LOW, ICR_INIT_ASSERT);
+        assert!(notice.take(), "an INIT accepted is something to ask about");
+        let link = ap.apic.local_controller("intr").unwrap();
+        assert_eq!(
+            link.take_startup(),
+            Startup {
+                init: true,
+                held: true,
+                page: None
+            }
+        );
+        assert!(!notice.is_raised(), "and being asked raises nothing");
+    }
+
+    #[test]
+    fn the_init_line_dropping_raises_the_processors_notice() {
+        // The half a processor that only listened for *arrivals* would miss:
+        // it is holding itself in reset on the level it was last told, and
+        // nothing but another ask tells it the level has gone.
+        let bus = Arc::new(ApicBus::new());
+        let bsp = bench_on(&bus, 0, true);
+        let ap = bench_on(&bus, 1, false);
+        let notice = watched(&ap);
+        let link = ap.apic.local_controller("intr").unwrap();
+        bsp.poke(REG_ICR_HIGH, 1 << 24);
+        bsp.poke(REG_ICR_LOW, ICR_INIT_ASSERT);
+        assert!(notice.take());
+        assert!(link.take_startup().held);
+        bsp.poke(REG_ICR_LOW, ICR_INIT_DEASSERT);
+        assert!(notice.take(), "the de-assert is a change too");
+        assert_eq!(link.take_startup(), Startup::NONE);
+    }
+
+    #[test]
+    fn a_start_up_raises_the_processors_notice() {
+        let bus = Arc::new(ApicBus::new());
+        let bsp = bench_on(&bus, 0, true);
+        let ap = bench_on(&bus, 1, false);
+        let notice = watched(&ap);
+        let link = ap.apic.local_controller("intr").unwrap();
+        bsp.poke(REG_ICR_HIGH, 1 << 24);
+        bsp.poke(REG_ICR_LOW, ICR_INIT_ASSERT);
+        bsp.poke(REG_ICR_LOW, ICR_INIT_DEASSERT);
+        assert!(notice.take());
+        link.take_startup();
+        bsp.poke(REG_ICR_LOW, ICR_STARTUP);
+        assert!(
+            notice.take(),
+            "a Start-Up latched is something to ask about"
+        );
+        assert_eq!(
+            link.take_startup(),
+            Startup {
+                init: false,
+                held: false,
+                page: Some(0x08)
+            }
+        );
+        // The second Start-Up of the algorithm is ignored by an APIC that is
+        // no longer waiting, changes no answer, and so need raise nothing.
+        bsp.poke(REG_ICR_LOW, ICR_STARTUP);
+        assert_eq!(link.take_startup(), Startup::NONE);
+    }
+
+    #[test]
+    fn a_reset_raises_the_processors_notice_on_either_kind_of_processor() {
+        let bus = Arc::new(ApicBus::new());
+        let bsp = bench_on(&bus, 0, true);
+        let ap = bench_on(&bus, 1, false);
+        // The application processor is parked by a reset, which it has to be
+        // told about; the bootstrap one has an INIT line and a Start-Up latch
+        // cleared by it, which it has to be told about as well.
+        let parked = watched(&ap);
+        ap.apic.reset(ResetKind::Cold);
+        assert!(parked.take());
+        assert!(
+            ap.apic
+                .local_controller("intr")
+                .unwrap()
+                .take_startup()
+                .init
+        );
+
+        let running = watched(&bsp);
+        let link = bsp.apic.local_controller("intr").unwrap();
+        bsp.poke(REG_ICR_HIGH, 0);
+        bsp.poke(REG_ICR_LOW, ICR_INIT_ASSERT);
+        assert!(running.take());
+        assert!(link.take_startup().held, "held by its own INIT");
+        bsp.apic.reset(ResetKind::Cold);
+        assert!(running.take(), "the reset dropped the line");
+        assert_eq!(link.take_startup(), Startup::NONE);
+    }
+
+    #[test]
+    fn a_snapshot_load_raises_the_processors_notice() {
+        // The notice is derived and is not in the chunk. What the processor
+        // last heard was about the state the load has just replaced, so the
+        // load is what says "ask again" -- here an APIC that was idle when its
+        // processor last asked and comes back holding a Start-Up.
+        let bus = Arc::new(ApicBus::new());
+        let bsp = bench_on(&bus, 0, true);
+        let saved = bench_on(&bus, 1, false);
+        bsp.poke(REG_ICR_HIGH, 1 << 24);
+        bsp.poke(REG_ICR_LOW, ICR_INIT_ASSERT);
+        bsp.poke(REG_ICR_LOW, ICR_INIT_DEASSERT);
+        bsp.poke(REG_ICR_LOW, ICR_STARTUP);
+        let mut shape = MachineShape::new();
+        shape.add_device("lapic", CLASS.name).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("lapic", CLASS.name, CLASS.version).unwrap();
+            saved.apic.save(&mut chunk).unwrap();
+        }
+        let bytes = w.to_vec().unwrap();
+
+        let restored = bench_on(&Arc::new(ApicBus::new()), 1, true);
+        let notice = watched(&restored);
+        let link = restored.apic.local_controller("intr").unwrap();
+        assert_eq!(link.take_startup(), Startup::NONE, "idle before the load");
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("lapic", CLASS.name, CLASS.version, &Migrations::new())
+            .unwrap();
+        restored.apic.load(&mut chunk.reader()).unwrap();
+        assert!(notice.take(), "the load re-derived it");
+        assert_eq!(
+            link.take_startup(),
+            Startup {
+                init: true,
+                held: false,
+                page: Some(0x08)
+            }
+        );
+    }
+
+    #[test]
+    fn an_ordinary_interrupt_leaves_the_notice_alone() {
+        // What makes the notice worth having: the events a running guest
+        // produces by the thousand reach the processor on its `INTR` and `NMI`
+        // pins, which it reads for itself, and none of them is an INIT or a
+        // Start-Up. A notice they raised would be asked about every time.
+        let b = bench();
+        b.enable();
+        let notice = watched(&b);
+        b.poke(REG_LVT_TIMER, u32::from(TIMER_VECTOR));
+        b.poke(REG_TIMER_INIT, 10);
+        b.apic.advance_to(100);
+        assert!(b.intr.high(), "the timer interrupted");
+        assert_eq!(b.ack(), IntAckResponse::Vector(u32::from(TIMER_VECTOR)));
+        b.poke(REG_TPR, 0x20);
+        b.poke(REG_EOI, 0);
+        b.poke(REG_ICR_HIGH, 0);
+        b.poke(REG_ICR_LOW, 0x41);
+        b.poke(REG_ICR_LOW, u32::from(Delivery::NMI.0) << 8);
+        b.poke(REG_LVT_LINT0, 0x39);
+        b.drive_lint(0, Level::High);
+        b.drive_lint(0, Level::Low);
+        assert!(!notice.is_raised());
+    }
+
+    #[test]
+    fn a_processor_listed_twice_is_kept_once_and_freed_with_the_apic() {
+        let b = bench();
+        let notice = Arc::new(Notice::new());
+        let link = b.apic.local_controller("intr").unwrap();
+        assert!(link.watch(&notice));
+        assert!(link.watch(&notice), "two nets, one processor");
+        assert_eq!(Arc::strong_count(&notice), 2, "one reference, not two");
+        // And the reference runs one way: the notice names nothing, so the
+        // APIC going away is all it takes to give it back.
+        drop(link);
+        drop(b);
+        assert_eq!(Arc::strong_count(&notice), 1);
     }
 
     #[test]
