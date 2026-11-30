@@ -171,7 +171,11 @@
 //! ```text
 //! cargo bench --features jit-x86,cpu-x86-lift --bench x86_dispatch
 //! cargo bench --features jit-x86,cpu-x86-lift --bench x86_dispatch -- --insns 20000000
+//! cargo bench --features jit-x86,cpu-x86-lift --bench x86_dispatch -- --interp --reps 5
 //! ```
+//!
+//! `--interp` prints a different table — the interpreter alone, in three
+//! worlds — and is described at `interpreter_table`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -192,6 +196,10 @@ use rsemu::jit::{
 
 fn main() {
     let args = Args::parse(std::env::args().skip(1));
+    if args.interp {
+        interpreter_table(&args);
+        return;
+    }
     println!(
         "rsemu x86 jit benchmark — {} guest instructions per run, best of {}\n",
         args.insns, args.reps
@@ -263,6 +271,184 @@ fn main() {
     );
     println!();
     quantum(args.reps, args.insns);
+}
+
+// ---------------------------------------------------------------------------
+// `--interp`: the interpreter alone, in every world it runs in
+// ---------------------------------------------------------------------------
+
+/// The interpreter tier and nothing else: `X86::step` and `X86::run_budget`
+/// under [`Engine::Interp`](rsemu::cpu::x86::Engine::Interp), per workload and
+/// per **world**.
+///
+/// The main table's workloads are all unpaged 32-bit protected mode, which is
+/// the one world a real 64-bit guest spends none of its time in. So each of
+/// them is run a second time under legacy paging ([`Case::paged`]), and a
+/// second set written for 64-bit mode ([`Case::long`]) is run under IA-32e
+/// paging with its data window at `differential::HIGH` — where a load is a
+/// segment-free linear address, a data-TLB probe and a physical read, which is
+/// what the interpreter's memory path is on such a guest.
+///
+/// Two columns, because they are two entry points with different overheads:
+/// `step` is one call per guest instruction, and `run_budget` is the
+/// scheduler's, at `machines/pc64.machine`'s ten thousand ticks. **Both are in
+/// guest instructions per second**: a budget is in clocks, so the clocks the
+/// `step` run charged for its instructions are counted first and `run_budget`
+/// is then handed exactly that many, which is the same instructions.
+///
+/// Median of `--reps` runs with the range beside it; `--only <substring>`
+/// keeps the rows whose `world/workload` name contains it, which is what makes
+/// one row cheap enough to put under `valgrind --tool=callgrind`.
+fn interpreter_table(args: &Args) {
+    println!(
+        "rsemu x86 interpreter — {} guest instructions (or ticks) per run, median of {} (min–max)\n",
+        args.insns, args.reps
+    );
+    println!(
+        "{:<22} {:>28} {:>28}",
+        "world/workload", "step, Mi/s", "run_budget(10000), Mi/s"
+    );
+    let mut rows: Vec<(String, Case)> = Vec::new();
+    for w in workloads() {
+        rows.push((format!("prot32/{}", w.name), w.case.clone()));
+    }
+    for w in workloads() {
+        rows.push((format!("paged32/{}", w.name), w.case.paged()));
+    }
+    for w in workloads64() {
+        rows.push((format!("long64/{}", w.name), w.case));
+    }
+    for (name, case) in rows {
+        if args.only.as_ref().is_some_and(|only| !name.contains(only)) {
+            continue;
+        }
+        let w = Workload { name: "", case };
+        let step = spread(args.reps, || run_interpreter(&w, args.insns));
+        let clocks = clocks_for(&w, args.insns);
+        let budget = spread(args.reps, || {
+            run_core(&w, clocks, rsemu::cpu::x86::Engine::Interp, 10_000)
+        });
+        println!(
+            "{:<22} {:>28} {:>28}",
+            name,
+            spread_mips(args.insns, step),
+            spread_mips(args.insns, budget)
+        );
+    }
+}
+
+/// How many clocks the interpreter charges for `insns` instructions of `w`.
+fn clocks_for(w: &Workload, insns: u64) -> u64 {
+    let (space, _ram) = differential::machine(&w.case);
+    let cpu = differential::oracle(&w.case, space);
+    (0..insns).map(|_| cpu.step()).sum()
+}
+
+/// The median, the fastest and the slowest of `reps` timed runs after one
+/// warm-up.
+fn spread(reps: usize, mut f: impl FnMut() -> Duration) -> (Duration, Duration, Duration) {
+    f();
+    let mut times: Vec<Duration> = (0..reps.max(1)).map(|_| f()).collect();
+    times.sort();
+    (times[times.len() / 2], times[0], times[times.len() - 1])
+}
+
+fn spread_mips(insns: u64, (median, fastest, slowest): (Duration, Duration, Duration)) -> String {
+    let rate = |d: Duration| insns as f64 / d.as_secs_f64() / 1e6;
+    format!(
+        "{:.1} ({:.1}–{:.1})",
+        rate(median),
+        rate(slowest),
+        rate(fastest)
+    )
+}
+
+/// The 64-bit workloads `--interp` adds: the same five shapes as
+/// [`workloads`], re-encoded where 64-bit mode changes the encoding (`40`-`4f`
+/// are `REX` prefixes there, not `INC`/`DEC`), plus a call-and-return loop,
+/// because a stack access is the commonest memory operand real code has.
+///
+/// Pointer registers hold offsets into the data window and are marked in
+/// [`Case::pointers`], so the harness rebases them to `differential::HIGH`.
+fn workloads64() -> Vec<Workload> {
+    let pointer = |case: Case, n: usize, offset: u64| {
+        let mut case = case.with_reg(n, offset);
+        case.pointers |= 1 << n;
+        case
+    };
+
+    let mut alu = Vec::new();
+    alu.extend_from_slice(&[0x48, 0x01, 0xc8]); // add rax, rcx
+    alu.extend_from_slice(&[0x48, 0x29, 0xd3]); // sub rbx, rdx
+    alu.extend_from_slice(&[0x4c, 0x31, 0xc7]); // xor rdi, r8
+    alu.extend_from_slice(&[0x48, 0x21, 0xc5]); // and rbp, rax
+    alu.extend_from_slice(&[0x49, 0x09, 0xd9]); // or  r9, rbx
+    alu.extend_from_slice(&[0x48, 0x83, 0xc0, 0x03]); // add rax, 3
+    let back = -(alu.len() as i32 + 2) as i8;
+    alu.extend_from_slice(&jmp_back(back));
+
+    let mut copy = Vec::new();
+    copy.extend_from_slice(&[0x8a, 0x04, 0x1e]); // mov al, [rsi+rbx]
+    copy.extend_from_slice(&[0x88, 0x04, 0x1f]); // mov [rdi+rbx], al
+    copy.extend_from_slice(&[0xff, 0xc3]); // inc ebx
+    copy.extend_from_slice(&alu_imm(4, 3, 0x7ff)); // and ebx, 0x7ff
+    let back = -(copy.len() as i32 + 2) as i8;
+    copy.extend_from_slice(&jmp_back(back));
+
+    let mut loads = Vec::new();
+    loads.extend_from_slice(&[0x48, 0x8b, 0x2b]); // mov rbp, [rbx]
+    loads.extend_from_slice(&[0x48, 0x8b, 0x29]); // mov rbp, [rcx]
+    loads.extend_from_slice(&[0x48, 0x8b, 0x2a]); // mov rbp, [rdx]
+    loads.extend_from_slice(&[0x48, 0x8b, 0x2e]); // mov rbp, [rsi]
+    let back = -(loads.len() as i32 + 2) as i8;
+    loads.extend_from_slice(&jmp_back(back));
+
+    let mut branchy = Vec::new();
+    branchy.extend_from_slice(&[0x39, 0xc8]); // cmp eax, ecx
+    branchy.extend_from_slice(&[0x7c, 0x04]); // jl +4
+    branchy.extend_from_slice(&[0xff, 0xc0, 0xff, 0xc0]); // inc eax ; inc eax
+    branchy.extend_from_slice(&[0x39, 0xda]); // cmp edx, ebx
+    branchy.extend_from_slice(&[0x75, 0x02]); // jne +2
+    branchy.extend_from_slice(&[0xff, 0xc3]); // inc ebx
+    branchy.extend_from_slice(&[0x83, 0xc0, 0x01]); // add eax, 1
+    let back = -(branchy.len() as i32 + 2) as i8;
+    branchy.extend_from_slice(&jmp_back(back));
+
+    // push, pop, call and ret: 0: push rax / 1: pop rcx / 2: call 9 /
+    // 7: jmp 0 / 9: ret.
+    let calls = vec![0x50, 0x59, 0xe8, 0x02, 0x00, 0x00, 0x00, 0xeb, 0xf7, 0xc3];
+
+    vec![
+        Workload {
+            name: "alu-loop",
+            case: Case::seeded(alu).long(),
+        },
+        Workload {
+            name: "memcpy",
+            case: pointer(pointer(Case::new(copy), 6, DATA), 7, DATA + 0x0800).long(),
+        },
+        Workload {
+            name: "load-heavy",
+            case: pointer(
+                pointer(
+                    pointer(pointer(Case::new(loads), 3, DATA + 0x10), 1, DATA + 0x400),
+                    2,
+                    DATA + 0x1000,
+                ),
+                6,
+                DATA + 0x1800,
+            )
+            .long(),
+        },
+        Workload {
+            name: "branchy",
+            case: Case::seeded(branchy).long(),
+        },
+        Workload {
+            name: "call-ret",
+            case: Case::new(calls).long(),
+        },
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -837,6 +1023,10 @@ impl FastMem for BenchHost {}
 struct Args {
     insns: u64,
     reps: usize,
+    /// Print [`interpreter_table`] and nothing else.
+    interp: bool,
+    /// With `--interp`, keep only the rows whose name contains this.
+    only: Option<String>,
 }
 
 impl Args {
@@ -844,6 +1034,8 @@ impl Args {
         let mut out = Args {
             insns: 5_000_000,
             reps: 3,
+            interp: false,
+            only: None,
         };
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
@@ -859,6 +1051,8 @@ impl Args {
                     }
                 }
                 "--smoke" => out.insns = 20_000,
+                "--interp" => out.interp = true,
+                "--only" => out.only = args.next(),
                 _ => {}
             }
         }
