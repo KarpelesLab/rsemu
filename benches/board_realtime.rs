@@ -59,6 +59,31 @@
 //! firmware that fell into its fault handler is a `b .`, which is the fastest
 //! workload there is, and would read as a speed-up.
 //!
+//! # Where a `wait` access goes
+//!
+//! `valgrind --tool=callgrind` on `--only stm32wb55/wait --runs 1 --millis 30`:
+//! host instructions per read of a `TIM2` register, of which the loop makes
+//! two in four guest instructions, so each read carries one of the other two
+//! with it. 799 846 reads in the profile, 1 931 108 642 instructions in all.
+//!
+//! | where | instructions per read |
+//! | --- | ---: |
+//! | the core: `run_steps` (227 an instruction, two of them), `execute`, `load_store`, `read_mem`, the `adds` and the `b` | 818 |
+//! | the address space: `AddressSpace::read`, `FlatEntry::read_value`, `Endian::load` | 265 |
+//! | `st.tim`'s own `MemOps::read` and `read_register` | 135 |
+//! | reaching the device to catch it up: `LazyLink::sync_slow`, `LazySlot::sync_linked`, `freshen`, five virtual calls | 326 |
+//! | the catch-up itself, `Tim::advance_to` | 843 |
+//!
+//! And inside that last line: the stepping loop (`advance_locked`,
+//! `run_counter`, `clocks_to_event`) 235, `drive_pins` 261 to learn that no
+//! pin moved, `publish` 115 to recompute a next event that did not move
+//! either, `settle_outputs` 89, `settle_filters` 64, `settle_matches` 62,
+//! `step` 17. A timer on the core's own clock has a new tick to reach on
+//! every access, so none of it is skipped by being *caught up*.
+//!
+//! The `poll` row beside it is the floor the first two lines set: 1 238
+//! instructions a read with both devices answering in 100 to 200.
+//!
 //! # What it does not have
 //!
 //! No row with idle skipping (`core::idle`) on: the switch is
