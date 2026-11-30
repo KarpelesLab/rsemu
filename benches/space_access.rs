@@ -15,12 +15,19 @@
 //!   topology read guard per access — with a requester id and the privileged
 //!   bit set in the attributes. `cpu::arm::aprofile::exec` is the same shape
 //!   after its translation.
-//! * `cpu::arm::a64` reads through its own [`ReadCache`] (fetches and loads)
-//!   and stores through `space.write`.
+//! * `cpu::arm::a64` reads through its own [`ReadCache`]s (fetches and
+//!   loads) and stores through an [`AccessCache`]; the `cached` cases are the
+//!   first of those, the two patterns that used to refill a slot on every
+//!   access among them.
 //! * The `access cache` cases are the same accesses through a master's own
 //!   [`AccessCache`], which is what a core adopts to stop paying the topology
 //!   guard on its plain memory: `cache.read(space, ..)` for
 //!   `space.read(..)` and `cache.write(space, ..)` for `space.write(..)`.
+//!   One cache serves all three kinds of access, and the mixed cases are
+//!   there to show that they do not disturb one another.
+//! * The two `span` cases read both halfwords of an instruction out of one
+//!   lookup, as `cpu::arm::v7m` does: through [`ReadCache::span_at`] and
+//!   through [`AccessCache::span_at`].
 //!
 //! # The two topologies
 //!
