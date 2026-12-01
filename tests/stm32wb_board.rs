@@ -600,3 +600,36 @@ fn the_usb_frame_timer_runs_on_machine_time_and_a_host_resume_wakes_it() {
         assert_eq!(rd(&m, FNR) >> 14, 0b01, "{board}: a root resume");
     }
 }
+
+/// A machine restored from a snapshot saves the same bytes back.
+///
+/// The MSI oscillator is re-rated after some time has passed, so its tree
+/// carries a conversion anchor that is not zero, which the clock chunk
+/// records; a restore has to put it back, or the restored machine's chunk is
+/// shorter than the one it was loaded from and the two are not the same
+/// machine.
+#[test]
+fn a_restored_machine_saves_what_it_was_loaded_from() {
+    const RCC_CR: u64 = 0x5800_0000;
+    for board in ["stm32wb55", "stm32wb35"] {
+        let mut m = boot(board);
+        run_ms(&mut m, 3);
+        // MSIRANGE (7:4) from its reset 4 MHz (0110) to 16 MHz (1000): the
+        // MSI oscillator itself is re-rated, three milliseconds in.
+        let before = m.save().expect("it saves").len();
+        wr(&m, RCC_CR, rd(&m, RCC_CR) & !(0xf << 4) | 8 << 4);
+        run_ms(&mut m, 5);
+        assert_eq!(rd(&m, RCC_CR) >> 4 & 0xf, 8, "{board}: MSIRANGE");
+        assert!(
+            m.save().expect("it saves").len() > before,
+            "{board}: the clock chunk records the re-rating"
+        );
+
+        let saved = m.save().expect("it saves");
+        let mut fresh = boot(board);
+        fresh.load(&saved).expect("it loads");
+        let again = fresh.save().expect("it saves again");
+        assert_eq!(saved.len(), again.len(), "{board}: the snapshot's length");
+        assert!(saved == again, "{board}: the snapshot's bytes");
+    }
+}
