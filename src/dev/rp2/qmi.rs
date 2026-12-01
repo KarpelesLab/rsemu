@@ -87,21 +87,100 @@
 //! # Speed
 //!
 //! A window is a device call per access: one reader lock, a translation and
-//! a store read. A board that wants the interpreter's and the JIT's direct
-//! memory path for the image can map **`xip-direct`** at `0x10000000`
-//! instead of (or with higher priority over the start of) `xip`: it is chip
-//! select 0's array as read-only memory, the size of the part. It bypasses
-//! `ATRANS0..3`, the direct-mode fault and the read-format check, and a store
-//! to it faults rather than being dropped, so it is right only for an image
-//! at flash offset 0 with identity translation — which is how the boot ROM
-//! launches an image that is not in a partition.
+//! a store read. That is every instruction fetch of every firmware image, and
+//! it was most of what running from flash cost. So where it can the device
+//! presents the flash **as plain memory**, which a processor reads through
+//! its own caches without coming here at all — and it can exactly where a
+//! read could not tell the difference.
+//!
+//! ## When a stretch of a window is plain memory
+//!
+//! Per 4 MiB pane of chip select 0, in the translated, uncached and
+//! untranslated windows, when **all** of these hold (`Xip::layout`):
+//!
+//! * `DIRECT_CSR.EN` is clear — otherwise an access is a bus fault;
+//! * there is an array on chip select 0 and `M0_RFMT`/`M0_RCMD` describe a
+//!   read it answers — otherwise the read is all-ones;
+//! * `XIP_CTRL` has not closed that window (`NO_UNCACHED_SEC`,
+//!   `NO_UNTRANSLATED_SEC`);
+//! * `CTR_ACC` is not counting (below);
+//! * the pane's `ATRANSn` puts its first `SIZE` sectors on one stretch of
+//!   the array. Identity is not required: a translated pane is mapped onto
+//!   the array at its translated offset, which is how an image in a
+//!   partition runs. What is mapped is that stretch and no more — past
+//!   `SIZE`, where an access faults, and past the end of a part smaller than
+//!   the stretch, where it repeats, the device still answers.
+//!
+//! The mapping never grants a write, so a store falls through to the window
+//! and is dropped or lands in a PSRAM as before. Chip select 1 is always the
+//! device's. A flash programmed or erased through direct mode needs nothing:
+//! the mapping *is* the part's array, and no processor in the tree keeps a
+//! copy of what it fetched from it.
+//!
+//! ## When it stops being
+//!
+//! At the register write that changes any of the conditions, **before the
+//! next instruction**. A write handler cannot remap the space it was called
+//! through ([`core::space`](crate::core::space), "A remap from a write
+//! handler"), so the device is lazily advanced on a clock for one purpose:
+//! the write marks the mapping stale and gives the device an event at once,
+//! the processor that wrote stops at its next instruction boundary
+//! (`TickCursor::settle`), the round ends there, and the scheduler calls
+//! `advance_to` with nothing in flight, where the retopology is made. Going
+//! the other way — direct mode switched off again — is the same mechanism,
+//! so what is mapped is a function of the registers at every instruction
+//! boundary, a snapshot does not carry it, and a restored machine works it
+//! out again.
+//!
+//! That needs three things, and without any of them nothing is ever mapped
+//! and every access is the device's, as it always was:
+//!
+//! * the object is given `space =` (the space the windows are mapped in) and
+//!   `clock =` in the machine file;
+//! * the scheduler ends a round at a device's new event
+//!   ([`LazyHandle::ends_runs`]): the deterministic mode. Under
+//!   `--threading parallel` a round runs to its end whatever happens in it,
+//!   so a stale mapping would be read for up to a round — a changed
+//!   `ATRANS` among them — and the device does not map;
+//! * the processor honours the stop. `cpu.arm.v7m` does. A board that drives
+//!   this device from a core which does not ask (`TickCursor::settle`) must
+//!   not give it a space.
+//!
+//! The other processor on a two-core board sees the change where the round
+//! ends, as it sees everything else the first one does.
+//!
+//! ## `CTR_ACC`
+//!
+//! Counting every access is the one effect a window read has, and it costs
+//! the whole of the above. Firmware almost never looks: pico-sdk 2.2.0 and
+//! the boot ROM define `CTR_ACC` and `CTR_HIT` and use them nowhere. So the
+//! counter runs **from the first guest access to either register** — a write, which is how a measurement is
+//! started (they are write-to-clear), or a read — until the device is reset:
+//!
+//! * before that it reads zero and no access is counted, by either path;
+//! * from then on every window access is counted exactly, which makes every
+//!   one the device's to answer: nothing is mapped while it counts.
+//!
+//! So a measurement — clear, run, read; or read, run, read and subtract — is
+//! exact. What is not is the absolute value at the first look, which on
+//! silicon is every cache access since reset and here is zero.
+//!
+//! ## `xip-direct`
+//!
+//! The older, unconditional form: chip select 0's array as read-only memory,
+//! the size of the part, for a board to map over the start of `xip` itself.
+//! It bypasses `ATRANS0..3`, the direct-mode fault, the read-format check and
+//! the counter, and a store to it faults rather than being dropped, so it is
+//! right only for an image at flash offset 0 that never reprograms the part.
+//! No shipped machine uses it; give the object a space instead.
 //!
 //! # Not modelled
 //!
 //! * **The XIP cache.** Both views are one array, so there is nothing to be
 //!   incoherent with. Maintenance writes do nothing; reading the maintenance
 //!   window returns zero (the datasheet does not say). `CTR_ACC` counts
-//!   window accesses; `CTR_HIT` stays zero. Pinned lines as SRAM
+//!   window accesses once firmware has looked at it ("Speed"); `CTR_HIT`
+//!   stays zero. Pinned lines as SRAM
 //!   (`0x13ffc000`, the upper half of the 26-bit space) do not exist: that
 //!   half faults.
 //! * **Security.** Every access is treated as Secure: `NO_UNCACHED_SEC` and
@@ -121,26 +200,28 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::ToString;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::bus::spi::{ChipSelect, Lines, MemoryArray, SpiBus, buses};
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::sched::LazyHandle;
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{
-    AccessConstraints, Mapping, MemAttrs, MemOps, MemResult, Perms, Region, RegionRef,
+    AccessConstraints, AddressSpace, Mapping, MappingId, MemAttrs, MemOps, MemResult, Perms,
+    RamStore, Region, RegionRef,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering, RwLock};
+use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering, RwLock};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
-use crate::machine::Instance;
+use crate::machine::{BindCtx, Instance};
 use crate::machine::validate::{ClassSchema, PropSchema};
 
 const CLASS_NAME: &str = "rp.qmi";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// How many bytes one XIP window decodes: a 26-bit space.
 pub const WINDOW_BYTES: u64 = 0x0400_0000;
@@ -252,9 +333,26 @@ struct Xip {
     ctrl: u32,
     /// A copy of `DIRECT_CSR.EN`: the windows fault while it is set.
     direct: bool,
+    /// Whether `CTR_ACC` is counting: set by the first guest access to
+    /// `CTR_ACC` or `CTR_HIT`, cleared by a reset. See "Speed".
+    counting: bool,
     /// The array on each chip select, resolved at realize.
     mem: [Option<MemoryArray>; 2],
 }
+
+/// The windows that can present the flash as plain memory, as indices into
+/// [`WINDOWS`]: every one but the maintenance window.
+const FAST_WINDOWS: [usize; 3] = [0, 1, 3];
+
+/// What one 4 MiB pane of chip select 0 presents as plain memory from its
+/// first byte: this many bytes of the array, from this offset in it. `None`
+/// for a pane the device answers.
+type Span = Option<(u64, u64)>;
+
+/// A [`Span`] for each pane of each of [`FAST_WINDOWS`].
+type Layout = [[Span; 4]; 3];
+
+const NO_LAYOUT: Layout = [[None; 4]; 3];
 
 impl Xip {
     fn reset(&mut self) {
@@ -262,6 +360,67 @@ impl Xip {
         self.atrans = core::array::from_fn(atrans_reset);
         self.ctrl = CTRL_RESET;
         self.direct = false;
+        self.counting = false;
+    }
+
+    /// Which stretches of the windows are, as the registers stand, **exactly**
+    /// chip select 0's array: a read anywhere in one returns what
+    /// [`Xip::read`] would, cannot fault, and has no effect.
+    ///
+    /// Every condition is one [`WindowOps::read`] or [`Xip::read`] tests on
+    /// the way to the store, taken for a whole pane at once:
+    ///
+    /// * direct mode is off, or the read faults;
+    /// * `CTR_ACC` is not counting, or the read is counted;
+    /// * there is an array on chip select 0 and `M0_RFMT`/`M0_RCMD` describe
+    ///   a read it answers, or the read is all-ones;
+    /// * the window is not closed to Secure accesses by `XIP_CTRL`;
+    /// * the pane's `ATRANSn` — none for the untranslated window — lands its
+    ///   first `SIZE` sectors on one stretch of the array without wrapping
+    ///   at 16 MiB. A part smaller than that stretch repeats; the first
+    ///   repeat is the span and the device answers the rest. Past `SIZE` an
+    ///   access faults, and the device answers that too.
+    fn layout(&self) -> Layout {
+        let mut layout = NO_LAYOUT;
+        let Some(mem) = self.mem[0]
+            .as_ref()
+            .filter(|_| read_honoured(self.m[0][RFMT], self.m[0][RCMD]))
+        else {
+            return layout;
+        };
+        if self.direct || self.counting {
+            return layout;
+        }
+        let len = mem.store.len();
+        for (panes, which) in layout.iter_mut().zip(FAST_WINDOWS) {
+            let window = WINDOWS[which].1;
+            let blocked = match window {
+                Window::Uncached => self.ctrl & CTRL_NO_UNCACHED_SEC != 0,
+                Window::Untranslated => self.ctrl & CTRL_NO_UNTRANSLATED_SEC != 0,
+                _ => false,
+            };
+            if blocked {
+                continue;
+            }
+            for (pane, span) in panes.iter_mut().enumerate() {
+                let (first, open) = if window == Window::Untranslated {
+                    (pane as u64 * PANE_BYTES, PANE_BYTES)
+                } else {
+                    let atrans = self.atrans[pane];
+                    let size = u64::from((atrans >> 16) & 0x7ff) << 12;
+                    (u64::from(atrans & 0xfff) << 12, size.min(PANE_BYTES))
+                };
+                if len == 0 || first + open > CS_BYTES {
+                    continue;
+                }
+                let at = first % len;
+                let run = open.min(len - at);
+                if run != 0 {
+                    *span = Some((at, run));
+                }
+            }
+        }
+        layout
     }
 
     /// Where a window offset lands: the chip select and the address the part
@@ -406,6 +565,37 @@ struct Shared {
     direct: Mutex<Direct>,
     /// `CTR_ACC`. Wider than the register so it saturates rather than wraps.
     accesses: AtomicU64,
+    /// The plain-memory presentation of the windows; see "Speed".
+    fast: Mutex<Fast>,
+    /// Whether [`Fast::space`] is set, where a register write can ask
+    /// without a lock.
+    bound: AtomicBool,
+    /// Set while what is mapped is not what the registers call for, because
+    /// the change was made from inside an access and has to wait for the
+    /// scheduler. Never serialized: it is cleared by the retopology it asks
+    /// for, and a restored machine maps from its registers.
+    stale: AtomicBool,
+    /// The tick of this device's clock domain it was last advanced to.
+    tick: AtomicU64,
+}
+
+/// The windows as plain memory: derived state, a function of the registers
+/// and of what is on chip select 0, never serialized.
+#[derive(Debug, Default)]
+struct Fast {
+    /// The space the windows are mapped in, from the machine layer.
+    space: Option<Arc<AddressSpace>>,
+    /// How the scheduler is told a change is owed.
+    handle: Option<LazyHandle>,
+    /// The windows of [`FAST_WINDOWS`], to find where the board put them.
+    /// Weak: a window holds this device.
+    windows: [Weak<Region>; 3],
+    /// What is mapped now.
+    layout: Layout,
+    ids: [[Option<MappingId>; 4]; 3],
+    /// The array `layout` is spans of, and a region of it to alias.
+    store: Option<Arc<RamStore>>,
+    array: Option<RegionRef>,
 }
 
 impl fmt::Debug for Shared {
@@ -419,6 +609,144 @@ impl fmt::Debug for Shared {
 }
 
 impl Shared {
+    /// What the windows should present as plain memory, and of which array.
+    ///
+    /// Nothing unless a change can be made before the next instruction: the
+    /// device has been given its space and a scheduler whose rounds end at a
+    /// device's new event ([`LazyHandle::ends_runs`]).
+    fn wanted(&self) -> (Layout, Option<Arc<RamStore>>) {
+        let prompt = {
+            let fast = self.fast.lock();
+            fast.space.is_some() && fast.handle.as_ref().is_some_and(LazyHandle::ends_runs)
+        };
+        let xip = self.xip.read();
+        let store = xip.mem[0].as_ref().map(|mem| Arc::clone(&mem.store));
+        if prompt {
+            (xip.layout(), store)
+        } else {
+            (NO_LAYOUT, store)
+        }
+    }
+
+    /// Bring the mappings into line with the registers, now if the space
+    /// can be retopologised from here and otherwise at the next instruction
+    /// boundary. Called, with no lock held, after anything [`Xip::layout`]
+    /// reads has changed.
+    ///
+    /// From inside a register write the space is held by that very access,
+    /// so the change is owed instead: `stale` is set, the scheduler is told
+    /// this device has an event, the processor whose write it was stops at
+    /// its next instruction boundary (`TickCursor::settle`), and
+    /// [`Device::advance_to`] runs this again with nothing in flight.
+    fn refresh(&self) {
+        if !self.bound.load(Ordering::Relaxed) {
+            return;
+        }
+        let (layout, store) = self.wanted();
+        let (space, handle, current) = {
+            let fast = self.fast.lock();
+            let same = fast.layout == layout
+                && (layout == NO_LAYOUT || same_store(fast.store.as_ref(), store.as_ref()));
+            (fast.space.clone(), fast.handle.clone(), same)
+        };
+        if current {
+            self.stale.store(false, Ordering::Relaxed);
+            return;
+        }
+        let Some(space) = space else {
+            return;
+        };
+        if self.remap(&space, layout, store) {
+            self.stale.store(false, Ordering::Relaxed);
+        } else {
+            self.stale.store(true, Ordering::Relaxed);
+            if let Some(handle) = handle {
+                handle.event_moved();
+            }
+        }
+    }
+
+    /// Replace the mappings with `layout`. **Retopology**, by the try-lock:
+    /// false when the space is in use, which from a register write it is.
+    fn remap(
+        &self,
+        space: &Arc<AddressSpace>,
+        layout: Layout,
+        store: Option<Arc<RamStore>>,
+    ) -> bool {
+        // Cloned out and the lock released: nothing of this device's is held
+        // while the space is retopologised (`CLAUDE.md`, re-entrancy).
+        let (windows, old, mut ids, mut array) = {
+            let fast = self.fast.lock();
+            let keep = same_store(fast.store.as_ref(), store.as_ref());
+            (
+                fast.windows.clone(),
+                if keep { fast.layout } else { NO_LAYOUT },
+                fast.ids,
+                fast.array.clone().filter(|_| keep),
+            )
+        };
+        let Some(mut topo) = space.try_topology() else {
+            return false;
+        };
+        for (w, window) in windows.iter().enumerate() {
+            // Where the board put this window, and on what terms: the spans
+            // go over it, one priority up, and never grant a write — a store
+            // is the window's to drop.
+            let placed = window.upgrade().and_then(|region| {
+                topo.mappings()
+                    .find(|(_, m)| Arc::ptr_eq(&m.region, &region))
+                    .map(|(_, m)| (m.base, m.priority, m.perms))
+            });
+            for pane in 0..4 {
+                let wanted = layout[w][pane];
+                if old[w][pane] == wanted && (ids[w][pane].is_some() || wanted.is_none()) {
+                    continue;
+                }
+                if let Some(id) = ids[w][pane].take() {
+                    // The only error is "not a mapping of this space", and
+                    // the id came from this space.
+                    let _ = topo.unmap(id);
+                }
+                let (Some((at, run)), Some((base, priority, perms)), Some(store)) =
+                    (wanted, placed, store.as_ref())
+                else {
+                    continue;
+                };
+                let target = array.get_or_insert_with(|| {
+                    // A container, so that a window onto it is a fixed one:
+                    // an alias straight onto the store could be slid without
+                    // a retopology, and no cache may keep its offset.
+                    Arc::new(Region::container(
+                        "xip-fast.array",
+                        store.len(),
+                        vec![Mapping::new(
+                            Arc::new(Region::ram("xip-fast.store", Arc::clone(store))),
+                            0,
+                        )],
+                    ))
+                });
+                let Ok(span) = Region::alias("xip-fast", Arc::clone(target), at, run) else {
+                    continue;
+                };
+                ids[w][pane] = topo
+                    .map_with(
+                        Mapping::new(Arc::new(span), base + pane as u64 * PANE_BYTES)
+                            .with_priority(priority.saturating_add(1))
+                            .with_perms(perms.without(Perms::WRITE)),
+                    )
+                    .ok();
+            }
+        }
+        drop(topo);
+        let mut fast = self.fast.lock();
+        fast.layout = layout;
+        fast.ids = ids;
+        fast.store = store;
+        fast.array = array;
+        true
+    }
+
     /// Clock out whatever direct mode has queued, then leave the chip
     /// selects where `DIRECT_CSR` puts them.
     ///
@@ -506,6 +834,15 @@ impl Shared {
     }
 }
 
+/// Whether two arrays are the one store.
+fn same_store(a: Option<&Arc<RamStore>>, b: Option<&Arc<RamStore>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // the register blocks
 // ---------------------------------------------------------------------------
@@ -536,7 +873,15 @@ impl RegBlock for QmiRegs {
                     direct.csr = op.apply(direct.csr, wdata) & CSR_RW;
                     direct.csr & CSR_EN != 0
                 };
-                self.0.xip.write().direct = enabled;
+                let changed = {
+                    let mut xip = self.0.xip.write();
+                    core::mem::replace(&mut xip.direct, enabled) != enabled
+                };
+                if changed {
+                    // Before the frame goes out: nothing of the windows may
+                    // be plain memory while direct mode has the pins.
+                    self.0.refresh();
+                }
                 self.0.pump();
             }
             // A FIFO push is the write data itself, whichever alias.
@@ -544,13 +889,19 @@ impl RegBlock for QmiRegs {
             M0..ATRANS0 => {
                 let index = (offset - M0) / 4;
                 let (cs, reg) = ((index / 5) as usize, (index % 5) as usize);
-                let mut xip = self.0.xip.write();
-                xip.m[cs][reg] = op.apply(xip.m[cs][reg], wdata) & M_MASK[reg];
+                {
+                    let mut xip = self.0.xip.write();
+                    xip.m[cs][reg] = op.apply(xip.m[cs][reg], wdata) & M_MASK[reg];
+                }
+                self.0.refresh();
             }
             ATRANS0..=ATRANS7 => {
                 let n = ((offset - ATRANS0) / 4) as usize;
-                let mut xip = self.0.xip.write();
-                xip.atrans[n] = op.apply(xip.atrans[n], wdata) & ATRANS_MASK;
+                {
+                    let mut xip = self.0.xip.write();
+                    xip.atrans[n] = op.apply(xip.atrans[n], wdata) & ATRANS_MASK;
+                }
+                self.0.refresh();
             }
             _ => {}
         }
@@ -561,8 +912,24 @@ impl RegBlock for QmiRegs {
 #[derive(Debug)]
 struct CtrlRegs(Arc<Shared>);
 
+impl CtrlRegs {
+    /// A guest access to `CTR_ACC` or `CTR_HIT`: somebody is measuring, so
+    /// from here every window access is counted — which means every one is
+    /// the device's to answer.
+    fn start_counting(&self, attrs: MemAttrs) {
+        if attrs.debug || self.0.xip.read().counting {
+            return;
+        }
+        self.0.xip.write().counting = true;
+        self.0.refresh();
+    }
+}
+
 impl RegBlock for CtrlRegs {
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
+        if matches!(offset, CTR_ACC | CTR_HIT) {
+            self.start_counting(attrs);
+        }
         Ok(match offset {
             CTRL => self.0.xip.read().ctrl,
             STAT => {
@@ -584,16 +951,22 @@ impl RegBlock for CtrlRegs {
         })
     }
 
-    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
+    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
+        if matches!(offset, CTR_ACC | CTR_HIT) {
+            self.start_counting(attrs);
+        }
         match offset {
             CTRL => {
-                let mut xip = self.0.xip.write();
-                let mut value = op.apply(xip.ctrl, wdata) & CTRL_MASK;
-                if value & CTRL_POWER_DOWN != 0 {
-                    // "The cache cannot be enabled when powered down."
-                    value &= !CTRL_EN;
+                {
+                    let mut xip = self.0.xip.write();
+                    let mut value = op.apply(xip.ctrl, wdata) & CTRL_MASK;
+                    if value & CTRL_POWER_DOWN != 0 {
+                        // "The cache cannot be enabled when powered down."
+                        value &= !CTRL_EN;
+                    }
+                    xip.ctrl = value;
                 }
-                xip.ctrl = value;
+                self.0.refresh();
             }
             // "Write any value to clear."
             CTR_ACC => self.0.accesses.store(0, Ordering::Relaxed),
@@ -683,7 +1056,9 @@ impl MemOps for WindowOps {
                 // direct serial mode is enabled."
                 return Err(BusError::Protected);
             }
-            self.shared.accesses.fetch_add(1, Ordering::Relaxed);
+            if xip.counting {
+                self.shared.accesses.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let window = self.window;
         if (offset & 0xfff) as usize + dst.len() <= 0x1000 {
@@ -704,7 +1079,7 @@ impl MemOps for WindowOps {
         if xip.direct && !attrs.debug {
             return Err(BusError::Protected);
         }
-        if !attrs.debug {
+        if !attrs.debug && xip.counting {
             self.shared.accesses.fetch_add(1, Ordering::Relaxed);
         }
         let window = self.window;
@@ -716,6 +1091,14 @@ impl MemOps for WindowOps {
     fn constraints(&self) -> AccessConstraints {
         // Memory to its masters: any width, and a loader may burst.
         AccessConstraints::ANY
+    }
+
+    fn steady_read(&self, _offset: u64, _len: u64) -> bool {
+        // A window read pops nothing and what it returns moves only with a
+        // register write or a frame through direct mode, both of them writes
+        // on the bus — unless it is being counted, or faults.
+        let xip = self.shared.xip.read();
+        !xip.counting && !xip.direct
     }
 }
 
@@ -766,6 +1149,7 @@ impl Qmi {
             atrans: [0; 8],
             ctrl: 0,
             direct: false,
+            counting: false,
             mem: [None, None],
         };
         xip.reset();
@@ -774,6 +1158,10 @@ impl Qmi {
             xip: RwLock::with_rank(LockRank::DEVICE, xip),
             direct: Mutex::with_rank(LockRank::DEVICE, Direct::reset()),
             accesses: AtomicU64::new(0),
+            fast: Mutex::with_rank(LockRank::LEAF, Fast::default()),
+            bound: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
+            tick: AtomicU64::new(0),
         });
         let regs = Arc::new(Region::io(
             "qmi",
@@ -801,6 +1189,7 @@ impl Qmi {
                 }),
             )) as RegionRef
         });
+        shared.fast.lock().windows = FAST_WINDOWS.map(|which| Arc::downgrade(&windows[which]));
         Qmi {
             shared,
             regs,
@@ -817,6 +1206,20 @@ impl Qmi {
     pub fn attach_memories(&self) {
         let found = [0u8, 1].map(|cs| self.shared.bus.slave(ChipSelect(cs)).and_then(|s| s.memory()));
         self.shared.xip.write().mem = found;
+        self.shared.refresh();
+    }
+
+    /// Give the device the space its windows are mapped in, so that it can
+    /// present the flash there as plain memory ("Speed"). What
+    /// [`Instance::bind`] does for an object that says `space =`.
+    ///
+    /// Nothing is mapped until a scheduler has also handed the device its
+    /// [`LazyHandle`]: without one a change of mapping owed from inside a
+    /// register write would have nowhere to land.
+    pub fn attach_space(&self, space: &Arc<AddressSpace>) {
+        self.shared.fast.lock().space = Some(Arc::clone(space));
+        self.shared.bound.store(true, Ordering::Relaxed);
+        self.shared.refresh();
     }
 }
 
@@ -836,16 +1239,55 @@ impl Device for Qmi {
         self.shared.accesses.store(0, Ordering::Relaxed);
         // The chip selects go back high; a frame cut short is not executed.
         self.shared.bus.select(None);
+        self.shared.refresh();
+    }
+
+    // A moment with no access in flight, which is what a retopology needs
+    // and a register write does not have (`dev::q35::mch` has the long form
+    // of the argument). The device counts nothing; it is lazily advanced so
+    // that a change of mapping owed by a write is an *event*, at once: the
+    // processor that wrote stops at its next instruction boundary, the round
+    // ends there, and the scheduler calls `advance_to` before anything
+    // executes again. `next_event_tick` is `None` unless something is owed,
+    // so an idle QMI costs the scheduler nothing.
+
+    fn is_lazy(&self) -> bool {
+        self.shared.bound.load(Ordering::Relaxed)
+    }
+
+    fn current_tick(&self) -> u64 {
+        self.shared.tick.load(Ordering::Relaxed)
+    }
+
+    fn advance_to(&self, tick: u64) {
+        self.shared.tick.fetch_max(tick, Ordering::Relaxed);
+        if self.shared.stale.load(Ordering::Relaxed) {
+            self.shared.refresh();
+        }
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        // Plain atomic loads: the scheduler asks under its own leaf lock.
+        self.shared
+            .stale
+            .load(Ordering::Relaxed)
+            .then(|| self.shared.tick.load(Ordering::Relaxed) + 1)
+    }
+
+    fn attach_lazy(&self, handle: LazyHandle) {
+        self.shared.fast.lock().handle = Some(handle);
+        self.shared.refresh();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
-        {
+        let counting = {
             let xip = self.shared.xip.read();
             for word in xip.m.iter().flatten().chain(&xip.atrans) {
                 w.write_u32(*word)?;
             }
             w.write_u32(xip.ctrl)?;
-        }
+            xip.counting
+        };
         let direct = self.shared.direct.lock();
         w.write_u32(direct.csr)?;
         w.write_u8(direct.tx.len() as u8)?;
@@ -858,8 +1300,11 @@ impl Device for Qmi {
         }
         w.write_u32(direct.stream_addr)?;
         w.write_u32(direct.stream_ctr)?;
-        w.write_u64(self.shared.accesses.load(Ordering::Relaxed))
-        // The arrays belong to the parts on the bus, which save them.
+        w.write_u64(self.shared.accesses.load(Ordering::Relaxed))?;
+        w.write_u8(u8::from(counting))
+        // The arrays belong to the parts on the bus, which save them. What
+        // is mapped as plain memory is derived from the above, and is not
+        // here.
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -890,6 +1335,7 @@ impl Device for Qmi {
         direct.stream_addr = r.read_u32()? & !3;
         direct.stream_ctr = r.read_u32()? & STREAM_CTR_MASK;
         self.shared.accesses.store(r.read_u64()?, Ordering::Relaxed);
+        let counting = r.read_u8()? != 0;
         let held = direct.selected(false);
         {
             let mut xip = self.shared.xip.write();
@@ -897,12 +1343,16 @@ impl Device for Qmi {
             xip.atrans = atrans;
             xip.ctrl = ctrl;
             xip.direct = direct.csr & CSR_EN != 0;
+            xip.counting = counting;
         }
         *self.shared.direct.lock() = direct;
         // A claim only, and no edge: the part restores its own frame.
         if held.is_some() {
             self.shared.bus.restore_select(held);
         }
+        // The mappings are a function of the registers, so they are rebuilt
+        // rather than saved (`CLAUDE.md`: derived state is never serialized).
+        self.shared.refresh();
         Ok(())
     }
 
@@ -933,7 +1383,16 @@ impl Device for Qmi {
     }
 }
 
-impl Instance for Qmi {}
+impl Instance for Qmi {
+    fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
+        // Optional: without `space =` the windows are the device's to answer
+        // every time, as they were before the device could map anything.
+        if let Some(space) = ctx.space() {
+            self.attach_space(space);
+        }
+        Ok(())
+    }
+}
 
 /// The `rp.qmi` device class.
 pub static CLASS: DeviceClass = DeviceClass {
@@ -1389,8 +1848,11 @@ mod tests {
         assert_eq!(rd(STAT), STAT_FIFO_EMPTY);
         assert_eq!(rd(STREAM_CTR), 0);
         assert_eq!(rd(STREAM_ADDR), 0x1000_010c);
-        // Window accesses are counted, and any write clears the count.
+        // Window accesses are counted from the first look at the counter,
+        // and any write clears the count.
+        xip(&qmi, 0, 0).unwrap();
         let before = rd(CTR_ACC);
+        assert_eq!(before, 0, "nobody had asked");
         xip(&qmi, 0, 0).unwrap();
         assert_eq!(rd(CTR_ACC), before + 1);
         wr(CTR_ACC, 0x1234);
@@ -1518,6 +1980,298 @@ machine "rp2350-flash" {
         assert_eq!(rd(0x4013_4000 + 4 * 0xf81, Width::U32), Ok(0x0015_1515));
     }
 
+    /// A board that gives the QMI what it needs to map the flash: its space
+    /// and a clock. No processor — the registers are written through the
+    /// space, as one would write them, and the scheduler is run a
+    /// microsecond for the change to land.
+    const MAPPING_BOARD: &str = r#"
+machine "rp2350-xip-mapped" {
+  osc xosc = 12000000 Hz
+  space mem { width = 32 }
+  @THREADING@
+
+  object flash "flash.spinor" { size = @SIZE@, bus = "qspi", cs = 0, image = "firmware" }
+  object qmi "rp.qmi" { bus = "qspi", clock = xosc, space = mem }
+
+  map mem 0x10000000 size 0x04000000 = qmi.xip
+  map mem 0x14000000 size 0x04000000 = qmi.xip-nocache
+  map mem 0x18000000 size 0x04000000 = qmi.xip-maint
+  map mem 0x1c000000 size 0x04000000 = qmi.xip-notrans
+  map mem 0x400c8000 size 0x4000     = qmi.xip-ctrl
+  map mem 0x400d0000 size 0x4000     = qmi
+}
+"#;
+
+    const REGS: u64 = 0x400d_0000;
+    const XIP_CTRL: u64 = 0x400c_8000;
+    const CACHED: u64 = 0x1000_0000;
+    const UNCACHED: u64 = 0x1400_0000;
+    const UNTRANSLATED: u64 = 0x1c00_0000;
+
+    struct Mapped {
+        machine: crate::machine::Machine,
+        space: Arc<crate::core::space::AddressSpace>,
+    }
+
+    impl Mapped {
+        fn new(size: &str, threading: &str) -> Mapped {
+            let image: Vec<u8> = (0..0x1_0000u32).map(pattern).collect();
+            let options = crate::machine::BuildOptions::new()
+                .with_bindings(crate::machine::catalog::bindings().expect("bindings"))
+                .with_classes(crate::machine::catalog::classes())
+                .with_media("firmware", image);
+            let source = MAPPING_BOARD
+                .replace("@SIZE@", size)
+                .replace("@THREADING@", threading);
+            let machine = match crate::machine::build(
+                "rp2350-xip-mapped.machine",
+                &source,
+                &crate::machine::catalog::registry().expect("registry"),
+                &options,
+            ) {
+                Ok(m) => m,
+                Err(e) => panic!("{e}"),
+            };
+            let space = Arc::clone(machine.space("mem").expect("mem"));
+            Mapped { machine, space }
+        }
+
+        /// A register write as firmware makes it, and the moment with
+        /// nothing in flight that a processor's stop would have provided.
+        fn set(&mut self, addr: u64, value: u32) {
+            use crate::core::value::Width;
+            self.space
+                .write(addr, Width::U32, u64::from(value), MemAttrs::DEFAULT)
+                .expect("a register");
+            self.settle();
+        }
+
+        fn settle(&mut self) {
+            self.machine
+                .run_for(crate::core::clock::GlobalTime::from_nanos(1_000))
+                .expect("it runs");
+        }
+
+        fn get(&self, addr: u64) -> core::result::Result<u32, BusError> {
+            use crate::core::value::Width;
+            self.space
+                .read(addr, Width::U32, MemAttrs::DEFAULT)
+                .map(|v| v as u32)
+        }
+
+        /// Whether the page at `addr` is plain memory to a reader.
+        fn plain(&self, addr: u64) -> bool {
+            self.space.direct_span(addr, 0x1000, Perms::EXEC).is_some()
+        }
+
+        /// `flash_put_get` through the space: one frame, nothing read back.
+        fn frame(&mut self, bytes: &[u8]) {
+            self.set(REGS + 0x1000 + DIRECT_CSR, 0x5);
+            for byte in bytes {
+                self.set(REGS + DIRECT_TX, TX_NOPUSH | u32::from(*byte));
+            }
+            self.set(REGS + 0x1000 + DIRECT_CSR, 0x5);
+        }
+    }
+
+    #[test]
+    fn the_layout_is_the_translation_a_pane_at_a_time() {
+        let (qmi, _nor) = board();
+        let layout = |qmi: &Qmi| qmi.shared.xip.read().layout();
+        // Out of reset every pane of a 4 MiB part is the whole part: the
+        // translation is the identity and the part repeats.
+        let whole = Some((0, FLASH));
+        assert_eq!(layout(&qmi), [[whole; 4]; 3]);
+        // The ROM's rolling window, and a pane closed.
+        set(&qmi, ATRANS0, (0x100 << 16) | 0x002);
+        set(&qmi, ATRANS0 + 4, 0);
+        let got = layout(&qmi);
+        assert_eq!(got[0], [Some((0x2000, 0x10_0000)), None, whole, whole]);
+        assert_eq!(got[1], got[0], "the uncached window is translated too");
+        assert_eq!(got[2], [whole; 4], "and the untranslated one is not");
+        // A stretch that runs off the end of the part is mapped up to the
+        // end; one that wraps at 16 MiB is not mapped at all.
+        set(&qmi, ATRANS0, (0x400 << 16) | 0x3ff);
+        set(&qmi, ATRANS0 + 8, (0x400 << 16) | 0xfff);
+        let got = layout(&qmi);
+        assert_eq!(got[0][0], Some((0x3f_f000, 0x1000)));
+        assert_eq!(got[0][2], None);
+        // SIZE has eleven bits and a pane has room for 0x400 sectors.
+        set(&qmi, ATRANS0, 0x07ff_0000);
+        assert_eq!(layout(&qmi)[0][0], whole);
+        // Each of the things a read tests on its way to the array.
+        set(&qmi, DIRECT_CSR, CSR_EN);
+        assert_eq!(layout(&qmi), NO_LAYOUT);
+        set(&qmi, DIRECT_CSR, 0);
+        set(&qmi, M0 + 8, 0x02);
+        assert_eq!(layout(&qmi), NO_LAYOUT);
+        set(&qmi, M0 + 8, 0xeb);
+        let ctrl = CtrlRegs(Arc::clone(&qmi.shared));
+        let wr = |offset, value| {
+            ctrl.write_reg(offset, value, AliasOp::Write, MemAttrs::DEFAULT)
+                .unwrap();
+        };
+        wr(CTRL, CTRL_RESET | CTRL_NO_UNCACHED_SEC);
+        assert_eq!(layout(&qmi)[1], [None; 4]);
+        assert_ne!(layout(&qmi)[0], [None; 4]);
+        wr(CTRL, CTRL_RESET | CTRL_NO_UNTRANSLATED_SEC);
+        assert_eq!(layout(&qmi)[2], [None; 4]);
+        assert_ne!(layout(&qmi)[1], [None; 4]);
+        wr(CTRL, CTRL_RESET);
+        // A debugger's look at the counter starts nothing; firmware's does.
+        ctrl.read_reg(CTR_ACC, MemAttrs::DEBUG).unwrap();
+        assert_ne!(layout(&qmi), NO_LAYOUT);
+        ctrl.read_reg(CTR_HIT, MemAttrs::DEFAULT).unwrap();
+        assert_eq!(layout(&qmi), NO_LAYOUT);
+        Device::reset(&qmi, ResetKind::Cold);
+        assert_eq!(layout(&qmi), [[whole; 4]; 3]);
+        // Nothing on chip select 0, nothing to map.
+        let empty = Qmi::with_bus(Arc::new(SpiBus::new()));
+        empty.attach_memories();
+        assert_eq!(layout(&empty), NO_LAYOUT);
+    }
+
+    #[test]
+    fn a_device_with_no_scheduler_maps_nothing() {
+        use crate::core::space::AddressSpace;
+
+        // A space, but nothing that could end a round at a register write:
+        // a stale mapping would have nowhere to be dropped.
+        let (qmi, _nor) = board();
+        let space = Arc::new(AddressSpace::new("mem", 32));
+        space
+            .topology()
+            .map(qmi.region("xip").unwrap(), CACHED)
+            .unwrap();
+        qmi.attach_space(&space);
+        assert!(!Device::is_lazy(&Qmi::with_bus(Arc::new(SpiBus::new()))));
+        assert!(Device::is_lazy(&qmi));
+        assert!(space.direct_span(CACHED, 0x1000, Perms::READ).is_none());
+        assert_eq!(Device::next_event_tick(&qmi), None);
+    }
+
+    #[test]
+    fn the_flash_is_plain_memory_exactly_while_the_registers_allow_it() {
+        let mut b = Mapped::new("4M", "");
+        let everywhere = [CACHED, UNCACHED, UNTRANSLATED];
+        for base in everywhere {
+            // Every pane of chip select 0, and nothing of chip select 1.
+            for pane in 0..4u64 {
+                assert!(b.plain(base + pane * PANE_BYTES), "{base:#x} pane {pane}");
+                assert!(b.plain(base + pane * PANE_BYTES + PANE_BYTES - 0x1000));
+                assert_eq!(b.get(base + pane * PANE_BYTES + 0x100), Ok(expect(0x100)));
+            }
+            assert!(!b.plain(base + CS_BYTES));
+            assert_eq!(b.get(base + CS_BYTES), Ok(0xffff_ffff));
+        }
+        assert!(!b.plain(0x1800_0000), "the maintenance window is not memory");
+
+        // A store is the window's to drop, mapped or not.
+        use crate::core::value::Width;
+        b.space
+            .write(CACHED + 0x100, Width::U32, 0, MemAttrs::DEFAULT)
+            .expect("dropped, not refused");
+        assert_eq!(b.get(CACHED + 0x100), Ok(expect(0x100)));
+
+        // Direct mode: every window faults, and comes back.
+        b.set(REGS + DIRECT_CSR, CSR_EN);
+        for base in everywhere {
+            assert!(!b.plain(base));
+            assert_eq!(b.get(base), Err(BusError::Protected));
+        }
+        b.set(REGS + DIRECT_CSR, 0);
+        for base in everywhere {
+            assert!(b.plain(base));
+            assert_eq!(b.get(base + 0x100), Ok(expect(0x100)));
+        }
+
+        // A translation: mapped where it lands, the device's past SIZE.
+        b.set(REGS + ATRANS0, (0x004 << 16) | 0x002);
+        assert!(b.plain(CACHED) && b.plain(CACHED + 0x3000));
+        assert_eq!(b.get(CACHED + 0x10), Ok(expect(0x2010)));
+        assert_eq!(b.get(UNCACHED + 0x3ffc), Ok(expect(0x5ffc)));
+        assert!(!b.plain(CACHED + 0x4000));
+        assert_eq!(b.get(CACHED + 0x4000), Err(BusError::Unassigned));
+        assert_eq!(b.get(UNTRANSLATED + 0x10), Ok(expect(0x10)));
+        assert!(b.plain(UNTRANSLATED));
+        // One that wraps at 16 MiB is the device's, and still right.
+        b.set(REGS + ATRANS0, (0x400 << 16) | 0xfff);
+        assert!(!b.plain(CACHED));
+        assert_eq!(b.get(CACHED + 0x1010), Ok(expect(0x10)));
+        b.set(REGS + ATRANS0, atrans_reset(0));
+
+        // A read command no flash answers.
+        b.set(REGS + M0 + 8, 0x02);
+        assert!(everywhere.iter().all(|base| !b.plain(*base)));
+        assert_eq!(b.get(CACHED + 0x100), Ok(0xffff_ffff));
+        b.set(REGS + M0 + 8, 0xeb);
+        assert!(everywhere.iter().all(|base| b.plain(*base)));
+
+        // A window closed to Secure accesses.
+        b.set(XIP_CTRL + CTRL, CTRL_RESET | CTRL_NO_UNCACHED_SEC);
+        assert!(b.plain(CACHED) && !b.plain(UNCACHED) && b.plain(UNTRANSLATED));
+        assert_eq!(b.get(UNCACHED), Err(BusError::Protected));
+        b.set(XIP_CTRL + CTRL, CTRL_RESET | CTRL_NO_UNTRANSLATED_SEC);
+        assert!(b.plain(CACHED) && b.plain(UNCACHED) && !b.plain(UNTRANSLATED));
+        assert_eq!(b.get(UNTRANSLATED), Err(BusError::Protected));
+        b.set(XIP_CTRL + CTRL, CTRL_RESET);
+        assert!(everywhere.iter().all(|base| b.plain(*base)));
+
+        // Erase and program through direct mode: the mapping is the array.
+        b.frame(&[0x06]);
+        b.frame(&[0x20, 0x00, 0x10, 0x00]);
+        b.frame(&[0x06]);
+        b.frame(&[0x02, 0x00, 0x10, 0x10, 0xde, 0xc0, 0xad, 0x0b]);
+        assert!(b.plain(CACHED + 0x1000));
+        assert_eq!(b.get(CACHED + 0x1000), Ok(0xffff_ffff));
+        assert_eq!(b.get(CACHED + 0x1010), Ok(0x0bad_c0de));
+        assert_eq!(b.get(UNTRANSLATED + 0x1010), Ok(0x0bad_c0de));
+
+        // The counter: zero and not counting until somebody looks, then
+        // every access, which makes every access the device's.
+        let debug = |b: &Mapped| {
+            b.space
+                .read(XIP_CTRL + CTR_ACC, Width::U32, MemAttrs::DEBUG)
+                .unwrap()
+        };
+        assert_eq!(debug(&b), 0);
+        assert!(b.plain(CACHED), "a debugger's look starts nothing");
+        b.set(XIP_CTRL + CTR_ACC, 0);
+        assert!(everywhere.iter().all(|base| !b.plain(*base)));
+        for base in everywhere {
+            assert_eq!(b.get(base + 0x100), Ok(expect(0x100)));
+        }
+        assert_eq!(b.get(XIP_CTRL + CTR_ACC), Ok(3));
+        // Until the device is reset.
+        b.machine.reset(ResetKind::Cold);
+        assert_eq!(debug(&b), 0);
+        assert!(everywhere.iter().all(|base| b.plain(*base)));
+    }
+
+    #[test]
+    fn a_part_smaller_than_a_pane_is_mapped_once_and_repeats_through_the_device() {
+        let b = Mapped::new("64K", "");
+        assert!(b.plain(CACHED) && b.plain(CACHED + 0xf000));
+        assert!(!b.plain(CACHED + 0x1_0000));
+        assert_eq!(b.get(CACHED + 0x1_0100), Ok(expect(0x100)));
+        assert_eq!(b.get(CACHED + 0xfffe), Ok(u32::from_le_bytes([
+            pattern(0xfffe),
+            pattern(0xffff),
+            pattern(0),
+            pattern(1),
+        ])));
+    }
+
+    #[test]
+    fn a_scheduler_that_cannot_end_a_round_at_a_write_gets_no_mapping() {
+        let mut b = Mapped::new("4M", "threading parallel");
+        assert!(!b.plain(CACHED) && !b.plain(UNTRANSLATED));
+        assert_eq!(b.get(CACHED + 0x100), Ok(expect(0x100)));
+        // And the device's own path is all there is, as before.
+        b.set(REGS + DIRECT_CSR, CSR_EN);
+        assert_eq!(b.get(CACHED), Err(BusError::Protected));
+    }
+
     #[test]
     fn a_snapshot_round_trips_to_identical_state() {
         let (saved, _nor) = board();
@@ -1535,6 +2289,13 @@ machine "rp2350-flash" {
         CtrlRegs(Arc::clone(&saved.shared))
             .write_reg(STREAM_CTR, 9, AliasOp::Write, MemAttrs::DEFAULT)
             .unwrap();
+        // Somebody is measuring: three accesses since the clear.
+        CtrlRegs(Arc::clone(&saved.shared))
+            .write_reg(CTR_ACC, 0, AliasOp::Write, MemAttrs::DEFAULT)
+            .unwrap();
+        for _ in 0..3 {
+            xip(&saved, 0, 0).unwrap();
+        }
 
         let (restored, _other) = board();
         crate::dev::rp2::round_trip(&saved, &restored);
@@ -1551,7 +2312,9 @@ machine "rp2350-flash" {
         let xip = restored.shared.xip.read();
         assert_eq!((m, atrans, ctrl), (xip.m, xip.atrans, xip.ctrl));
         assert!(!xip.direct);
+        assert!(xip.counting, "and still measuring");
         drop(xip);
+        assert_eq!(restored.shared.accesses.load(Ordering::Relaxed), 3);
         // The claim on the chip select came back without an edge.
         assert_eq!(restored.shared.bus.selected(), Some(ChipSelect(0)));
         Device::reset(&restored, ResetKind::Cold);

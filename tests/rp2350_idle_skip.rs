@@ -32,8 +32,10 @@
 //!   or in its loop;
 //! * a loop polling a flag in RAM that an interrupt handler clears — a
 //!   confirmed idle loop rather than a sleep — and `b .`;
-//! * the same kind of loop executed from the flash window, whose every
-//!   fetch a device counts: not a fixed point, and never skipped.
+//! * the same kind of loop executed from the flash window — skipped, whether
+//!   the QMI answers each fetch itself or has mapped the flash as plain
+//!   memory — and the same loop once firmware has touched `CTR_ACC`, when
+//!   every fetch is counted: not a fixed point, and never skipped.
 //!
 //! The machine is written inline: it is a statement about the seam, not a
 //! board. The programs are assembled by hand (Armv8-M Architecture Reference
@@ -74,10 +76,11 @@ machine "rp2350-idle-skip" {
   map mem 0x00000000 size 64K    = sram
   map mem 0x400b0000 size 0x4000 = timer0
 
-  # Flash behind the QSPI memory interface, as on the chip: every access to
-  # the window is a device's to answer, and it counts them (`CTR_ACC`).
+  # Flash behind the QSPI memory interface, as on the chip. Without a space
+  # every access to the window is the device's to answer; with one it maps
+  # the flash as plain memory while nobody could tell (`rp.qmi`, "Speed").
   object flash "flash.spinor" { size = 64K, bus = "qspi", cs = 0, image = "firmware" }
-  object qmi   "rp.qmi"       { bus = "qspi" }
+  object qmi   "rp.qmi"       { bus = "qspi"@QMI@ }
   map mem 0x10000000 size 0x04000000 = qmi.xip
   map mem 0x400c8000 size 0x4000     = qmi.xip-ctrl
 
@@ -238,11 +241,26 @@ fn word(cpu: &ArmV7m, addr: u32, value: u32) {
         .expect("RAM");
 }
 
+/// How the flash is reached and whether its accesses are being counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Flash {
+    /// The QMI has its space and a clock, and maps the flash as plain
+    /// memory whenever a read could not tell.
+    mapped: bool,
+    /// Firmware has written `CTR_ACC`, so every window access is counted.
+    counted: bool,
+}
+
+/// [`board_with`], the QMI answering every access and nothing counted.
+fn board(programs: &[Program], skip: bool, systick: u32) -> Board {
+    board_with(programs, skip, systick, Flash::default())
+}
+
 /// The board with `programs` on its cores — one or two of them — and idle
 /// skipping `skip` on every core, booted to the first instruction of each
 /// program. `systick` is each core's `SYST_RVR`: SysTick runs on the
 /// processor clock and interrupts as often as that says.
-fn board(programs: &[Program], skip: bool, systick: u32) -> Board {
+fn board_with(programs: &[Program], skip: bool, systick: u32, flash: Flash) -> Board {
     let cores: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
     let kept = Arc::clone(&cores);
     let mut bindings = catalog::bindings().expect("this build's bindings");
@@ -264,6 +282,14 @@ fn board(programs: &[Program], skip: bool, systick: u32) -> Board {
     let registry = catalog::registry().expect("a registry");
     let two = programs.len() == 2;
     let source = BOARD
+        .replace(
+            "@QMI@",
+            if flash.mapped {
+                ", clock = clk_sys, space = mem"
+            } else {
+                ""
+            },
+        )
         .replace("@SECOND_CORE@", if two { SECOND_CORE } else { "" })
         .replace("@SECOND_WIRES@", if two { SECOND_WIRES } else { "" });
     let machine = rsemu::machine::build("rp2350-idle-skip.machine", &source, &registry, &options)
@@ -325,6 +351,14 @@ fn board(programs: &[Program], skip: bool, systick: u32) -> Board {
         .expect("mem")
         .write(TIMER_INTE, Width::U32, inte, MemAttrs::DEFAULT)
         .expect("INTE");
+    if flash.counted {
+        // "Write any value to clear": how firmware starts a measurement.
+        machine
+            .space("mem")
+            .expect("mem")
+            .write(QMI_CTR_ACC, Width::U32, 0, MemAttrs::DEFAULT)
+            .expect("CTR_ACC");
+    }
     Board { machine, cpus }
 }
 
@@ -339,8 +373,13 @@ const SLICE_NS: [u64; 4] = [271_000, 1_000, 1_733_000, 97_300];
 /// two machines to agree after every slice. Returns each core's count of
 /// finished waits (`r4`) and of skips made, from the skipping machine.
 fn agree(programs: &[Program], systick: u32) -> Vec<(u32, u64)> {
-    let mut off = board(programs, false, systick);
-    let mut on = board(programs, true, systick);
+    agree_with(programs, systick, Flash::default())
+}
+
+/// [`agree`] on a board whose flash is reached as `flash` says.
+fn agree_with(programs: &[Program], systick: u32, flash: Flash) -> Vec<(u32, u64)> {
+    let mut off = board_with(programs, false, systick, flash);
+    let mut on = board_with(programs, true, systick, flash);
     let mut at = 0u64;
     for n in 0..SLICES {
         let slice = SLICE_NS[n % SLICE_NS.len()];
@@ -457,38 +496,90 @@ fn a_loop_on_a_flag_in_ram() {
     }
 }
 
-/// A loop that reads nothing but RAM is still not idle when **fetching** it
-/// has an effect: the RP2350's flash window counts every access in
-/// `CTR_ACC`, which firmware can read. Skipped, the loop left that count
-/// short by one for every instruction not fetched — the one difference the
-/// `timing` fixture's state hash showed between a run with idle skipping
-/// and a run without.
+/// The programs a loop in flash is tried beside.
+const BESIDE_FLASH: [&[Program]; 3] = [
+    &[Program::FlashLoop],
+    &[Program::FlashLoop, Program::Asleep],
+    &[Program::FlashLoop, Program::Sleeper(333)],
+];
+
+/// `CTR_ACC` after a millisecond of `programs`, read as a debugger reads it.
+fn counted_after_1ms(programs: &[Program], flash: Flash) -> u64 {
+    let mut b = board_with(programs, true, SYSTICKS[1], flash);
+    b.machine
+        .run_for(GlobalTime::from_nanos(1_000_000))
+        .expect("it runs");
+    b.machine
+        .space("mem")
+        .expect("mem")
+        .read(QMI_CTR_ACC, Width::U32, MemAttrs::DEBUG)
+        .expect("CTR_ACC")
+}
+
+/// A loop executed from the flash window is as idle as the same loop in RAM
+/// while nobody is counting its fetches — whether the QMI answers each one
+/// or has mapped the flash as plain memory — and skipping it changes
+/// nothing: `agree` compares the whole machine after every slice.
 #[test]
-fn a_loop_fetched_through_a_counting_device_is_not_skipped() {
-    for programs in [
-        &[Program::FlashLoop][..],
-        &[Program::FlashLoop, Program::Asleep],
-        &[Program::FlashLoop, Program::Sleeper(333)],
-    ] {
-        let got = agree(programs, SYSTICKS[1]);
-        assert_eq!(got[0].1, 0, "{programs:?}: skips on the core in flash");
-        if let Some(other) = got.get(1) {
-            assert!(other.1 > 0, "{programs:?}: the other core still skips");
+fn a_loop_in_flash_is_skipped() {
+    for mapped in [false, true] {
+        let flash = Flash {
+            mapped,
+            counted: false,
+        };
+        for programs in BESIDE_FLASH {
+            for systick in SYSTICKS {
+                let got = agree_with(programs, systick, flash);
+                assert!(
+                    got.iter().all(|core| core.1 > 0),
+                    "{flash:?} {programs:?}: {got:?}"
+                );
+            }
+            // Nobody asked, so nothing was counted.
+            assert_eq!(
+                counted_after_1ms(programs, flash),
+                0,
+                "{flash:?} {programs:?}"
+            );
         }
-        // And the count is what makes the difference: it is in the hash
-        // `agree` compared, and it moved.
-        let mut b = board(programs, true, SYSTICKS[1]);
-        b.machine
-            .run_for(GlobalTime::from_nanos(1_000_000))
-            .expect("it runs");
-        let counted = b
-            .machine
-            .space("mem")
-            .expect("mem")
-            .read(QMI_CTR_ACC, Width::U32, MemAttrs::DEBUG)
-            .expect("CTR_ACC");
-        // 150 000 cycles of a three-instruction loop, each instruction a
-        // fetch: tens of thousands of accesses.
-        assert!(counted > 30_000, "{programs:?}: CTR_ACC = {counted}");
+    }
+}
+
+/// A loop that reads nothing but RAM is still not idle when **fetching** it
+/// has an effect: once firmware has touched `CTR_ACC` the RP2350's flash
+/// window counts every access in it, which firmware can read. Skipped, the
+/// loop left that count short by one for every instruction not fetched —
+/// the one difference the `timing` fixture's state hash showed between a
+/// run with idle skipping and a run without, when the window always
+/// counted.
+#[test]
+fn a_loop_whose_fetches_are_counted_is_not_skipped() {
+    for mapped in [false, true] {
+        let flash = Flash {
+            mapped,
+            counted: true,
+        };
+        for programs in BESIDE_FLASH {
+            let got = agree_with(programs, SYSTICKS[1], flash);
+            assert_eq!(
+                got[0].1, 0,
+                "{flash:?} {programs:?}: skips on the core in flash"
+            );
+            if let Some(other) = got.get(1) {
+                assert!(
+                    other.1 > 0,
+                    "{flash:?} {programs:?}: the other core still skips"
+                );
+            }
+            // And the count is what makes the difference: it is in the hash
+            // `agree` compared, and it moved. 150 000 cycles of a
+            // three-instruction loop, each instruction a fetch: tens of
+            // thousands of accesses.
+            let counted = counted_after_1ms(programs, flash);
+            assert!(
+                counted > 30_000,
+                "{flash:?} {programs:?}: CTR_ACC = {counted}"
+            );
+        }
     }
 }
