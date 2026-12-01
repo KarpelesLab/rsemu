@@ -170,6 +170,16 @@
 //! earliest instant this device can know about one. `IDLE` sets one frame time
 //! after the last frame with nothing behind it.
 //!
+//! **A reconfiguration takes nothing from the host's queue.** A frame that
+//! has not ended when the receiver stops listening (`UE` or `RE` cleared, a
+//! reset) or when `BRR` changes has not arrived: it goes back to the head of
+//! the host's input and starts again when the receiver is listening, no
+//! earlier than that instant and at the bit time programmed then. What had
+//! arrived — a byte in `RDR`, one waiting behind it — is discarded with `UE`
+//! as RM0351 §40.8.1 says ("current operations are discarded … all the status
+//! flags, in the USART_ISR are set to their default values"). `Line::hold_back`
+//! has why the frame in flight is not the part's frame in flight.
+//!
 //! # Sources
 //!
 //! ST **RM0090** rev 21 §30 ("Universal synchronous asynchronous receiver
@@ -452,7 +462,9 @@ struct Line {
     tx: Option<(u8, u64)>,
     /// The byte arriving at the receiver: `(byte, start, end)`. Past its end
     /// it waits in the shift register for room in `RDR` (see
-    /// [`Registers::land_waiting`]).
+    /// [`Registers::land_waiting`]). With both instants at [`NO_EVENT`] it is
+    /// **held**: taken off the host port and not on the wire, waiting for a
+    /// receiver that can listen (see [`Line::hold_back`]).
     rx: Option<(u8, u64, u64)>,
     /// Where the receive line went quiet: the end of the last frame.
     rx_free: u64,
@@ -479,12 +491,55 @@ impl Default for Line {
 impl Line {
     /// The line after a reset: the frames are gone, the domain's position is
     /// not (`Machine::reset` does not rewind a clock domain).
+    ///
+    /// A byte still on its way in is the host's, like the rest of its queue
+    /// (`Device::reset`: "the port's queues are not touched"), and is kept
+    /// for the receiver that comes back ([`Line::hold_back`]).
     fn reset(&self) -> Line {
+        let mut held = *self;
+        held.hold_back();
         Line {
             ticks: self.ticks,
+            rx: held.rx.filter(|&(_, start, _)| start == NO_EVENT),
             rx_free: self.ticks,
             rx_seen: self.ticks,
             ..Line::default()
+        }
+    }
+
+    /// Take the frame in flight back off the wire, if it has not ended: the
+    /// receiver stopped listening or its bit time changed under it.
+    ///
+    /// # Why it is not simply dropped
+    ///
+    /// On the part the frame is lost — "when this bit is cleared, the USART
+    /// prescalers and outputs are stopped immediately, and current operations
+    /// are discarded" (RM0351 Rev 11 §40.8.1, `UE`), and `BRR` "should not be
+    /// changed during communication" (§40.5.4). But *that* frame was on a
+    /// wire at an instant its sender chose. This one is on the wire only
+    /// because the device happened to look at its host port: the port "has
+    /// no notion of when its bytes were sent" (the module documentation), so
+    /// the start of a frame is the first instant this device learns of the
+    /// byte — and the catch-up that runs before the very write that switches
+    /// the receiver off is such an instant. Dropping the frame then makes
+    /// every reconfiguring write eat one byte of whatever the host had
+    /// queued, with no time passing at all: a driver that clears `UE` five
+    /// times while it sets up loses a five-byte message whole, and what it
+    /// loses depends on how often the scheduler looked.
+    ///
+    /// So a frame that has not ended has not arrived, and goes back to the
+    /// head of the host's input: it starts again, at the bit time programmed
+    /// then, when the receiver is next "enabled and begins searching for a
+    /// start bit" (§40.8.1, `RE`) and no earlier than this instant. A frame
+    /// that *has* ended — in `RDR`, or waiting in the shift register for room
+    /// — arrived while the receiver was listening, and what the guest does
+    /// to it is the guest's business.
+    fn hold_back(&mut self) {
+        if let Some((byte, _, end)) = self.rx
+            && end > self.ticks
+        {
+            self.rx = Some((byte, NO_EVENT, NO_EVENT));
+            self.rx_seen = self.ticks;
         }
     }
 
@@ -913,6 +968,18 @@ impl Registers {
                 let next = state.line.next_event();
                 if next > target {
                     state.line.ticks = state.line.ticks.max(target);
+                    if state.line.rx.is_none() && self.enabled(&state) && state.cr1 & CR1_RE != 0 {
+                        // `start_reception` found the port empty just now,
+                        // and *now* is where this catch-up leaves the
+                        // device, not where it began: a byte the host queues
+                        // after this call was not on the wire before
+                        // `target`. Stamped where the catch-up began it
+                        // would be a whole scheduler round early on a quiet
+                        // line — far enough, at a millisecond's quantum, for
+                        // several frames to have "ended" before the guest
+                        // could have seen the first start.
+                        state.line.rx_seen = state.line.ticks;
+                    }
                     self.publish(&state);
                     (landed, false)
                 } else {
@@ -936,16 +1003,29 @@ impl Registers {
     /// The host port has no notion of when its bytes were sent, so a byte
     /// starts where the line went free or where the port was last seen
     /// empty, whichever is later — the earliest instant it can have been
-    /// sent.
+    /// sent. A receiver that was not listening saw no start bit, so the
+    /// instant it was switched back on counts as the port seen empty
+    /// ([`Registers::write_register`]): what the host queued meanwhile arrives
+    /// a frame at a time from there, at the bit time programmed then.
+    ///
+    /// A byte held back from an earlier reconfiguration ([`Line::hold_back`])
+    /// goes first: it was at the head of the host's input when it was taken.
     fn start_reception(&self, state: &mut State) {
-        if state.line.rx.is_some() || !self.enabled(state) || state.cr1 & CR1_RE == 0 {
+        if !self.enabled(state) || state.cr1 & CR1_RE == 0 {
             return;
         }
-        // The port's lock is a leaf; taking it under this device's is the
-        // ranked order.
-        let Some(byte) = self.port.read_byte() else {
-            state.line.rx_seen = state.line.ticks;
-            return;
+        let byte = match state.line.rx {
+            Some((byte, NO_EVENT, _)) => byte,
+            Some(_) => return,
+            // The port's lock is a leaf; taking it under this device's is the
+            // ranked order.
+            None => match self.port.read_byte() {
+                Some(byte) => byte,
+                None => {
+                    state.line.rx_seen = state.line.ticks;
+                    return;
+                }
+            },
         };
         let start = state.line.rx_free.max(state.line.rx_seen);
         let end = start.saturating_add(self.frame_ticks(state, false));
@@ -1417,13 +1497,36 @@ impl Registers {
     /// Write one register.
     fn write_register(&self, offset: u64, value: u32) {
         let mut state = self.state.lock();
+        let brr = state.brr;
+        let was_listening = self.enabled(&state) && state.cr1 & CR1_RE != 0;
+        self.store_register(&mut state, offset, value);
+        // A frame the receiver can no longer finish as it began — it stopped
+        // listening, or its bit time moved — has not arrived.
+        let listening = self.enabled(&state) && state.cr1 & CR1_RE != 0;
+        if !listening || state.brr != brr {
+            state.line.hold_back();
+        }
+        if listening && !was_listening {
+            // "Receiver is enabled and begins searching for a start bit"
+            // (RM0351 Rev 11 §40.8.1, `RE`): from here, and no earlier.
+            state.line.rx_seen = state.line.rx_seen.max(state.line.ticks);
+        }
+        if self.timed && listening {
+            // The frame that starts here ends at an instant the scheduler
+            // has to hear of now, not at the next catch-up.
+            self.start_reception(&mut state);
+        }
+    }
+
+    /// [`Registers::write_register`]'s decode.
+    fn store_register(&self, state: &mut State, offset: u64, value: u32) {
         match (self.variant, offset) {
             (Variant::F4, 0x00) => {
                 // "The software sequence … TC bit can also be cleared by
                 // writing a '0' to it." Only the two writable flags.
                 state.sr &= value | !(SR_TC | SR_RXNE);
             }
-            (Variant::F4, 0x04) => self.write_data(&mut state, value),
+            (Variant::F4, 0x04) => self.write_data(state, value),
             (Variant::F4, 0x08) => state.brr = value & 0xffff,
             (Variant::F4, 0x0c) => state.cr1 = value,
             (Variant::F4, 0x10) => state.cr2 = value,
@@ -1431,19 +1534,23 @@ impl Registers {
             (Variant::F4, 0x18) => state.gtpr = value & 0xffff,
 
             (Variant::U5, 0x00) => {
-                let was_enabled = self.enabled(&state);
+                let was_enabled = self.enabled(state);
                 state.cr1 = value;
-                if was_enabled && !self.enabled(&state) {
+                if was_enabled && !self.enabled(state) {
                     // "When UE = 0 … all current operations are discarded …
                     // all the USART_ISR status flags are reset" (RM0456).
                     state.txq.clear();
                     state.rxq.clear();
                     state.sr = SR_RESET;
                     state.line.tx = None;
-                    state.line.rx = None;
+                    // A frame that ended and was waiting for room goes with
+                    // `RDR`. One that has not ended has not arrived, and
+                    // `write_register` holds it back (`Line::hold_back`).
+                    let now = state.line.ticks;
+                    state.line.rx = state.line.rx.filter(|&(_, _, end)| end > now);
                     state.line.idle_at = NO_EVENT;
                 }
-                Registers::sync_fifo_flags(&mut state);
+                Registers::sync_fifo_flags(state);
             }
             (Variant::F7 | Variant::U5, 0x0c) if self.lpuart => state.brr = value & 0xf_ffff,
             (Variant::U5, 0x10 | 0x14) if self.lpuart => {}
@@ -1457,7 +1564,7 @@ impl Registers {
                     state.txq.clear();
                     state.sr |= SR_TC;
                 }
-                Registers::sync_fifo_flags(&mut state);
+                Registers::sync_fifo_flags(state);
             }
             (Variant::U5, 0x2c) => state.presc = value & PRESC_MASK,
             (Variant::U5, 0x30) => state.autocr = value & AUTOCR_MASK,
@@ -1471,7 +1578,7 @@ impl Registers {
             (Variant::F7 | Variant::U5, 0x1c) => {}
             (Variant::F7 | Variant::U5, 0x20) => state.sr &= !(value & ICR_MASK),
             (Variant::F7 | Variant::U5, 0x24) => {}
-            (Variant::F7 | Variant::U5, 0x28) => self.write_data(&mut state, value),
+            (Variant::F7 | Variant::U5, 0x28) => self.write_data(state, value),
             _ => {}
         }
     }
@@ -3351,5 +3458,130 @@ mod tests {
         assert_eq!(port.drain(), b"T");
         assert_eq!(other.drain(), b"T");
         assert_eq!(peek(&restored, map.rdr), u32::from(b'R'));
+    }
+
+    /// Save `usart` and load the chunk into a second one of the same kind.
+    fn reloaded(usart: &Usart, variant: Variant) -> (Usart, Arc<CharPort>) {
+        let mut shape = MachineShape::new();
+        shape.add_device("usart", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("usart", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(usart, &mut chunk).unwrap();
+        }
+        let bytes = w.to_vec().unwrap();
+        let (restored, port, _) = timed(variant);
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("usart", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        Device::load(&restored, &mut chunk.reader()).unwrap();
+        (restored, port)
+    }
+
+    #[test]
+    fn a_frame_in_flight_when_the_receiver_stops_listening_starts_again_when_it_is_back() {
+        // What switches the receiver off, by layout: `UE` and `RE` each.
+        for (variant, off) in [
+            (Variant::U5, 0),
+            (Variant::U5, CR1_UE_F7 | CR1_TE),
+            (Variant::F7, 0),
+            (Variant::F7, CR1_UE_F7 | CR1_TE),
+            (Variant::F4, CR1_UE_F4 | CR1_TE),
+        ] {
+            let (usart, port, map) = timed(variant);
+            poke(&usart, map.brr, 16);
+            enable(&usart, map);
+            port.feed(b"abc");
+            at(&usart, 100);
+            assert_eq!(
+                Device::next_event_tick(&usart),
+                Some(160),
+                "`a` is on the wire"
+            );
+            // The frame has not ended, so it has not arrived: nothing lands,
+            // and nothing more is taken from the host while nobody listens.
+            poke(&usart, map.cr1, off);
+            assert_eq!(Device::next_event_tick(&usart), None);
+            at(&usart, 400);
+            assert_eq!(peek(&usart, map.sr) & (SR_RXNE | SR_IDLE | SR_ORE), 0);
+            assert_eq!(port.pending_input(), 2);
+            // A snapshot carries the byte being held.
+            let (restored, _) = reloaded(&usart, variant);
+            let saved = *usart.regs.state.lock();
+            let loaded = *restored.regs.state.lock();
+            assert_eq!(saved, loaded);
+            // Back on at half the rate: `a` starts where the receiver began
+            // listening and takes a frame of the bit time programmed now.
+            poke(&usart, map.brr, 32);
+            enable(&usart, map);
+            assert_eq!(Device::next_event_tick(&usart), Some(400 + 320));
+            at(&usart, 719);
+            assert_eq!(peek(&usart, map.sr) & SR_RXNE, 0);
+            for (n, byte) in (1..).zip(*b"abc") {
+                at(&usart, 400 + 320 * n);
+                assert_eq!(peek(&usart, map.sr) & SR_RXNE, SR_RXNE);
+                assert_eq!(peek(&usart, map.rdr), u32::from(byte));
+            }
+            at(&usart, 400 + 320 * 4);
+            assert_eq!(peek(&usart, map.sr) & SR_IDLE, SR_IDLE);
+        }
+    }
+
+    #[test]
+    fn a_frame_in_flight_when_brr_is_rewritten_starts_again_at_the_new_bit_time() {
+        let (usart, port, map) = timed(Variant::U5);
+        poke(&usart, map.brr, 16);
+        enable(&usart, map);
+        port.feed(b"ab");
+        at(&usart, 100);
+        assert_eq!(Device::next_event_tick(&usart), Some(160));
+        // The same value moves nothing.
+        poke(&usart, map.brr, 16);
+        assert_eq!(Device::next_event_tick(&usart), Some(160));
+        poke(&usart, map.brr, 32);
+        assert_eq!(Device::next_event_tick(&usart), Some(100 + 320));
+        at(&usart, 420);
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'a'));
+        at(&usart, 740);
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'b'));
+    }
+
+    #[test]
+    fn switching_the_usart_off_discards_what_arrived_and_only_that() {
+        let (usart, port, map) = timed(Variant::U5);
+        poke(&usart, map.brr, 16);
+        enable(&usart, map);
+        port.feed(b"abc");
+        // `a` is in `RDR`, `b` ended at 320 and waits for room, `c` is the
+        // host's still.
+        at(&usart, 400);
+        assert_eq!(peek(&usart, map.sr) & SR_RXNE, SR_RXNE);
+        assert_eq!(port.pending_input(), 1);
+        poke(&usart, map.cr1, 0);
+        enable(&usart, map);
+        assert_eq!(peek(&usart, map.sr) & SR_RXNE, 0, "`a` went with the flags");
+        // `c` is the next to arrive, a frame after the receiver came back.
+        assert_eq!(Device::next_event_tick(&usart), Some(400 + 160));
+        at(&usart, 560);
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'c'));
+    }
+
+    #[test]
+    fn a_reset_keeps_the_byte_that_had_not_arrived() {
+        let (usart, port, map) = timed(Variant::U5);
+        poke(&usart, map.brr, 16);
+        enable(&usart, map);
+        port.feed(b"a");
+        at(&usart, 100);
+        Device::reset(&usart, ResetKind::Warm);
+        assert_eq!(Device::next_event_tick(&usart), None);
+        assert_eq!(port.pending_input(), 0);
+        at(&usart, 300);
+        poke(&usart, map.brr, 16);
+        enable(&usart, map);
+        assert_eq!(Device::next_event_tick(&usart), Some(300 + 160));
+        at(&usart, 460);
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'a'));
     }
 }
