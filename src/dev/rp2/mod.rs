@@ -10,6 +10,7 @@
 //! | [`clksrc`] | — | how the four clock blocks share their output rates |
 //! | [`clocks`] | `rp.clocks` | the clock generators: muxes, dividers, `SELECTED`, the frequency counter; re-rates the machine's `clock` objects |
 //! | [`pll`] | `rp.pll` | `PLL_SYS` / `PLL_USB`: dividers, power, `LOCK` |
+//! | [`bootram`] | `rp.bootram` | the boot RAM: 1 kB of RAM with the atomic aliases, `WRITE_ONCE0/1`, the boot locks |
 //! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE` |
 //! | [`tickin`] | — | the `enable` input a tick consumer counts under |
 //! | [`ticks`] | `rp.ticks` | the six tick generators: re-rate and gate each consumer's tick |
@@ -87,6 +88,7 @@ macro_rules! classes {
 
 classes! {
     powman,
+    bootram,
     resets,
     ticks,
     timer,
