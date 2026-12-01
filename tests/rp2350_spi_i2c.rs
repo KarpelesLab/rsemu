@@ -148,6 +148,7 @@ const SPI0: u64 = 0x4008_0000;
 const SPI1: u64 = 0x4008_8000;
 const I2C0: u64 = 0x4009_0000;
 const I2C1: u64 = 0x4009_8000;
+const RESETS: u64 = 0x4002_0000;
 const SET: u64 = 0x2000;
 const CLR: u64 = 0x3000;
 
@@ -158,6 +159,10 @@ fn the_controllers_are_mapped_and_reset_as_the_datasheet_says() {
     let stock = catalog::machine("rp2350a").expect("the board").source;
     for source in [stock.to_string(), source_with_targets()] {
         let b = board(&source, vec![0; 32 * 1024], Vec::new());
+        // No ROM and no SDK ran, so all four are still held in reset and
+        // read zero: release them, as `spi_init` and `i2c_init` would.
+        assert_eq!(b.rd(SPI0 + 0xfe0), 0, "held in reset at power-on");
+        b.wr(RESETS + CLR, (3 << 4) | (3 << 18));
         for spi in [SPI0, SPI1] {
             assert_eq!(b.rd(spi + 0x0c), 0x3, "SSPSR: TFE | TNF");
             assert_eq!(b.rd(spi + 0x18), 0x8, "SSPRIS: TXRIS");

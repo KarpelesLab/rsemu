@@ -212,6 +212,7 @@ impl Tap {
     }
 }
 
+const RESETS: u64 = 0x4002_0000;
 const IO_BANK0: u64 = 0x4002_8000;
 const PADS_BANK0: u64 = 0x4003_8000;
 const SIO_GPIO_IN: u64 = 0xd000_0004;
@@ -238,6 +239,11 @@ const IRQ0_INTS: u64 = 0x178;
 #[test]
 fn the_blocks_are_mapped_joined_and_muxed_to_the_pins() {
     let b = board(vec![0; 32 * 1024], Vec::new());
+    // No ROM and no SDK ran, so nothing has released a reset: every block is
+    // still held, and reads zero. `unreset_block_wait` for IO_BANK0,
+    // PADS_BANK0 and the three PIOs, as `runtime_init_early_resets` does.
+    assert_eq!(b.rd(PIO[0] + DBG_CFGINFO), 0, "held in reset at power-on");
+    b.wr(RESETS + CLR, (1 << 6) | (1 << 9) | (7 << 11));
     for base in PIO {
         assert_eq!(b.rd(base + DBG_CFGINFO), 0x1020_0404);
         assert_eq!(b.rd(base + FSTAT), 0x0f00_0f00);

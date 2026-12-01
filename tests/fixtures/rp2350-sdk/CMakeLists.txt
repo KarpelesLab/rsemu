@@ -48,6 +48,16 @@ pico_enable_stdio_uart(dma_pwm_adc 1)
 pico_enable_stdio_usb(dma_pwm_adc 0)
 pico_add_extra_outputs(dma_pwm_adc)
 
+# tests/rp2350_resets.rs: every peripheral reset through RESETS and brought
+# back, then a watchdog reboot. GPIO goes through the SIO registers.
+add_executable(resets resets.c)
+target_compile_definitions(resets PRIVATE PICO_USE_GPIO_COPROCESSOR=0)
+target_link_libraries(resets pico_stdlib hardware_adc hardware_i2c hardware_pwm
+    hardware_resets hardware_spi hardware_uart hardware_watchdog)
+pico_enable_stdio_uart(resets 1)
+pico_enable_stdio_usb(resets 0)
+pico_add_extra_outputs(resets)
+
 # tests/rp2350_pio.rs. The programs in pio.pio go through the SDK's own
 # pioasm. Like `bus`, GPIO setup goes through the SIO registers.
 add_executable(pio pio.c)
