@@ -235,16 +235,16 @@ fn receiver(signal: Signal, waiting: Waiting) -> Vec<u16> {
     }
 }
 
-/// Run `signal` from core `from` to the other, and return the latency of
-/// each of the `ROUNDS` signals in cycles, with the machine as it ended.
-fn run(
+/// The board with both programs loaded and both cores about to start:
+/// core `from` signalling the other `ROUNDS` times, `burn` iterations apart.
+fn start(
     signal: Signal,
     waiting: Waiting,
     from: usize,
     burn: u32,
     setup: Setup,
-) -> (Vec<u32>, Machine) {
-    let (mut machine, cpus) = board(setup);
+) -> (Machine, [Arc<ArmV7m>; 2]) {
+    let (machine, cpus) = board(setup);
     let (tx, rx) = (&cpus[from], &cpus[1 - from]);
     let cpu0 = &cpus[0];
     word(cpu0, 0, 0x8000);
@@ -297,6 +297,20 @@ fn run(
         Signal::Fifo => rx.with_sys(|s| assert!(s.write_word(NVIC_ISER0, 1 << 25))),
         Signal::Sev | Signal::Flag => {}
     }
+    (machine, cpus)
+}
+
+/// Run `signal` from core `from` to the other, and return the latency of
+/// each of the `ROUNDS` signals in cycles, with the machine as it ended.
+fn run(
+    signal: Signal,
+    waiting: Waiting,
+    from: usize,
+    burn: u32,
+    setup: Setup,
+) -> (Vec<u32>, Machine) {
+    let (mut machine, cpus) = start(signal, waiting, from, burn, setup);
+    let tx = &cpus[from];
     // Each round is at most four cycles an iteration of the burn.
     let nanos = u64::from(ROUNDS + 1) * u64::from(burn) * 4 * 1_000 / 150 + 3_000_000;
     machine
@@ -507,6 +521,62 @@ fn a_coupled_run_is_deterministic_and_skipping_does_not_change_it() {
                 hash(&c),
                 "{signal:?} {waiting:?} from {from}: skipping changed the machine"
             );
+        }
+    }
+}
+
+/// A machine restored from a snapshot goes on exactly as the one it was
+/// saved from, wherever the snapshot was taken: every decision a coupled
+/// round makes — who is asleep, who goes first, where it ends — is made
+/// from state a snapshot carries, and what is held back or told to stop
+/// lasts no longer than the round it happened in.
+///
+/// The snapshots fall at instants a few tens of microseconds apart that
+/// drift across the rounds: with both cores awake and a slice apart, with
+/// one asleep, in the rounds a signal or a core going to sleep cut short,
+/// with a wake-up let go at the last close and not yet taken. After each,
+/// the restored machine and the one never stopped are compared at every
+/// slice for a millisecond and a half.
+#[test]
+fn a_coupled_machine_resumes_from_a_snapshot_taken_anywhere() {
+    let hash = |m: &Machine| m.state_hash().expect("deterministic");
+    for (signal, waiting, from) in [
+        (Signal::Sev, Waiting::Asleep, 0),
+        (Signal::Sev, Waiting::Asleep, 1),
+        (Signal::Fifo, Waiting::Asleep, 1),
+        (Signal::Fifo, Waiting::Busy, 0),
+        (Signal::Timer, Waiting::Busy, 1),
+        (Signal::Flag, Waiting::Busy, 0),
+    ] {
+        // A signal every 47 µs or so, so that every snapshot has some near.
+        let burn = 2_357;
+        let (mut straight, cpus) = start(signal, waiting, from, burn, COUPLED);
+        if waiting == Waiting::Asleep && signal == Signal::Sev && from == 1 {
+            // This receiver sets its own Event Register and sleeps in `wfi`
+            // instead: a `SEV` then latches an edge that does not wake it,
+            // which a snapshot writes as taken and a restored core never
+            // had. (The scheduler is told the same of both — `parked` in
+            // `cpu::arm::v7m` — but nothing on this board turns a round's
+            // length into state, so this covers the path, not that rule.)
+            //   sev ; wfi ; b 1
+            load(&cpus[0], RECEIVER, &[0xbf40, 0xbf30, b(2, 1)]);
+        }
+        for n in 0..24u64 {
+            let what = format!("{signal:?} to one {waiting:?} from core {from}, snapshot {n}");
+            straight
+                .run_for(GlobalTime::from_nanos(31_000 + 7_300 * n))
+                .expect("it runs");
+            let (mut resumed, _cpus) = board(COUPLED);
+            resumed
+                .load(&straight.save().expect("it saves"))
+                .expect("it loads");
+            assert_eq!(hash(&straight), hash(&resumed), "{what}: as saved");
+            for later in 0..8 {
+                for m in [&mut straight, &mut resumed] {
+                    m.run_for(GlobalTime::from_nanos(187_300)).expect("it runs");
+                }
+                assert_eq!(hash(&straight), hash(&resumed), "{what}: {later} slices on");
+            }
         }
     }
 }

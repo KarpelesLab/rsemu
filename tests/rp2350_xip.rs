@@ -456,7 +456,16 @@ fn the_catalog_board_resumes_from_a_snapshot_taken_anywhere() {
             .unwrap_or_else(|e| panic!("rp2350a does not realize: {e}"))
     };
     let hash = |m: &Machine| m.state_hash().expect("deterministic");
-    for name in ["hello", "timing", "perf_busy", "system", "resets"] {
+    for name in [
+        "hello",
+        "timing",
+        "perf_busy",
+        "system",
+        "resets",
+        "multicore",
+        "perf_dual",
+        "perf_pingpong",
+    ] {
         let firmware = std::fs::read(dir.join(format!("build-sdk/{name}.bin"))).expect(name);
         let mut straight = build(&firmware);
         // Slices that fall inside rounds, for half a second.
