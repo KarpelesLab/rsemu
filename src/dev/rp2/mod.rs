@@ -33,6 +33,7 @@
 //! | [`trng`] | `rp.trng` | the TRNG: timed 192-bit collections from a seeded generator, `BUSY`/`VALID`/`ISR`, the interrupt |
 //! | [`uart`] | `rp.uart` | UART0/UART1: the PL011 model (`dev::arm::pl011`) behind the bus interposer that turns alias writes into read-modify-writes |
 //! | [`spi`] | `rp.spi` | SPI0/SPI1: a PL022 master on an SPI bus, with timed frames, GPIO or `SSPFSS` chip select and DMA requests |
+//! | [`i2c`] | `rp.i2c` | I2C0/I2C1: a DW_apb_i2c master on an I2C bus, with the command FIFO, transmit aborts and DMA requests |
 //! | [`rosc`] | `rp.rosc` | the ring oscillator: divider, range, `RANDOMBIT`, `COUNT` |
 //! | [`xosc`] | `rp.xosc` | the crystal oscillator: enable, startup delay, `STABLE`, `COUNT` |
 //! | [`sio`] | `rp.sio` | the single-cycle IO block: `CPUID`, the GPIO registers, the inter-core mailboxes, spinlocks, doorbells and interpolators |
@@ -52,7 +53,8 @@
 //! `dev-arm` for the one block that is not Raspberry Pi's own design: the
 //! UARTs are PL011s, and [`uart`] wraps that model rather than copying it.
 //! `no_std + alloc`, no `unsafe`, no dependencies. [`qmi`] and [`spi`] are
-//! masters on [`crate::bus::spi`], which is why the feature brings `bus-spi`.
+//! masters on [`crate::bus::spi`] and [`i2c`] on [`crate::bus::i2c`], which is
+//! why the feature brings `bus-spi` and `bus-i2c`.
 
 pub mod alias;
 pub mod clksrc;
@@ -121,6 +123,7 @@ classes! {
     trng,
     uart,
     spi,
+    i2c,
     clocks,
     pll,
     rosc,

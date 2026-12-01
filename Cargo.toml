@@ -2666,8 +2666,10 @@ machine-stm32l476 = [
 # ARM PL011 behind a bus interposer, so `rp.uart` wraps `dev::arm::pl011`
 # rather than carrying a second copy of it. Needs `bus-spi`: the QMI (`rp.qmi`)
 # is an SPI master, and the flash it executes from is whatever serial memory a
-# board puts on that bus (`dev-flash-spinor`, which a machine feature names).
-dev-rp2350 = ["dev-arm", "bus-spi"]
+# board puts on that bus (`dev-flash-spinor`, which a machine feature names);
+# the two PL022s (`rp.spi`) are masters on buses of their own. Needs `bus-i2c`
+# for the two DW_apb_i2c controllers (`rp.i2c`), likewise.
+dev-rp2350 = ["dev-arm", "bus-spi", "bus-i2c"]
 
 # The RP2350A board (machines/rp2350a.machine plus the classes it names): a
 # Raspberry Pi RP2350A as a Pico 2 carries it -- two Cortex-M33 cores with
