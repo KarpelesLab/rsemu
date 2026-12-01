@@ -1,0 +1,78 @@
+; The PIO programs of tests/rp2350_pio.rs, written for this fixture.
+; Assembled by the SDK's own pioasm (pico_generate_pio_header).
+
+; ---------------------------------------------------------------------------
+; A square wave: four state machine cycles a period, two high and two low.
+.program square
+.wrap_target
+    set pins, 1 [1]
+    set pins, 0 [1]
+.wrap
+
+; ---------------------------------------------------------------------------
+; 8N1 UART transmit, eight cycles a bit. OUT and side-set share the TX pin:
+; the side-set drives the start and stop bits, OUT the data, LSB first.
+.program uart_tx
+.side_set 1 opt
+    pull       side 1 [7]   ; stop bit, or idle; stalls here with the line high
+    set x, 7   side 0 [7]   ; start bit
+bitloop:
+    out pins, 1
+    jmp x-- bitloop   [6]
+
+; ---------------------------------------------------------------------------
+; A clocked serial link, both ends in PIO. `shift_out` puts each bit of its
+; word on the data pin while the clock is low and raises the clock two cycles
+; later; `shift_in` waits for the clock, samples, and waits for it to fall.
+; Autopull and autopush at 32 bits.
+.program shift_out
+.side_set 1
+.wrap_target
+    out pins, 1 side 0 [1]
+    nop         side 1 [1]
+.wrap
+
+.program shift_in
+.wrap_target
+    wait 1 pin 1
+    in pins, 1
+    wait 0 pin 1
+.wrap
+
+; ---------------------------------------------------------------------------
+; Five interrupts and then nothing: each `irq wait` holds the state machine
+; until the handler has cleared the flag.
+.program five_irqs
+    set x, 4
+again:
+    irq wait 0
+    jmp x-- again
+halt:
+    jmp halt
+
+; ---------------------------------------------------------------------------
+; Returns the complement of each word it is given. Autopull, autopush.
+.program complement
+.wrap_target
+    out x, 32
+    mov y, ~x
+    in y, 32
+.wrap
+
+; ---------------------------------------------------------------------------
+; WS2812, ten cycles a bit: high for three (a zero) or six (a one). Autopull
+; at 24 bits, shifting left: the word is GRB in its top three bytes.
+.program ws2812
+.side_set 1
+.define public T1 3
+.define public T2 3
+.define public T3 4
+.wrap_target
+bitloop:
+    out x, 1       side 0 [T3 - 1]
+    jmp !x do_zero side 1 [T1 - 1]
+do_one:
+    jmp bitloop    side 1 [T2 - 1]
+do_zero:
+    nop            side 0 [T2 - 1]
+.wrap
