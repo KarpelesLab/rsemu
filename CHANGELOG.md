@@ -7,6 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.21](https://github.com/KarpelesLab/rsemu/compare/v0.0.20...v0.0.21) - 2026-12-01
+
+### Added
+
+- *(machine)* wire the subsystem resets on rp2350a
+- *(dev-rp2350)* give every resettable block a reset input
+- *(dev-rp2350)* drive a reset line per RESETS.RESET bit
+- *(machine)* wire the PIO DMA requests on rp2350a
+- *(machine)* place the three PIO blocks on rp2350a
+- *(dev-rp2350)* add rp.pio, the three PIO blocks as one cycle-exact group
+- *(dev-rp2350)* let a peripheral function drive and watch the pins
+- *(machine)* wire the SPI and I2C DMA requests on rp2350a
+- *(machine)* put the DMA controller, the PWM block and the ADC on rp2350a
+- *(dev-rp2350)* add rp.dma, and DMA request outputs on rp.uart
+- *(dev-rp2350)* add rp.pwm, twelve slices and their wrap interrupts
+- *(dev-rp2350)* add rp.adc, the ADC and temperature sensor
+- *(machine)* give rp2350a its GPIO and double-precision coprocessors
+- *(dev-rp2350)* add rp.gpioc, the GPIO coprocessor
+- *(dev-rp2350)* the double-precision coprocessor, as an integer datapath
+- *(machine)* place both SPIs and both I2Cs on rp2350a
+- *(dev-rp2350)* add rp.i2c, the DW_apb_i2c as a bus master
+- *(dev-rp2350)* add rp.spi, the PL022 behind the bus interposer
+- *(machine)* add rp2350a, a Raspberry Pi RP2350A that boots the real mask ROM
+- *(dev-rp2350)* add rp.absent, a block that answers and does nothing
+- *(dev-rp2350)* the redundancy coprocessor, and a stub of the double-precision one
+- *(cpu-arm-v7m)* a coprocessor interface, SAU and IDAU for TT, and SEV between cores
+- *(dev-rp2350)* the SIO block — CPUID, GPIO, mailboxes, spinlocks, interpolators
+- *(dev-rp2350)* the pins — IO_BANK0, IO_QSPI and the two pad blocks
+- *(dev-rp2350)* add the QMI with direct mode, the XIP windows and XIP_CTRL
+- *(bus-spi)* let a serial memory hand a mapping controller its array
+- *(dev-rp2350)* add the OTP with ECC, page locks, critical flags and SBPI programming
+- *(dev-rp2350)* add the boot RAM with its aliases, write-once bits and boot locks
+- *(dev-rp2350)* add the clock generators and make their frequencies drive the scheduler
+- *(dev-rp2350)* add the XOSC, ROSC and PLL blocks with published output rates
+- *(dev-rp2350)* add the UART as the PL011 behind the bus interposer
+- *(dev-rp2350)* add the TRNG
+- *(dev-rp2350)* add the SHA-256 accelerator
+- *(dev-rp2350)* add SYSINFO, SYSCFG and the small system-control blocks
+- *(dev-rp2350)* the power manager and its always-on timer
+- *(dev-rp2350)* tick generators, the system timers and the watchdog
+- *(dev-rp2350)* start the RP2350 block family with RESETS and the atomic aliases
+
+### Fixed
+
+- *(dev-rp2350)* read the timer where the reading processor stands
+- *(dev-usart)* a receiver with no baud rate programmed receives nothing
+- *(dev-usart)* a reconfiguration takes nothing from the host's queue under timing = "brr"
+- *(dev-spi)* start a frame at the instruction that wrote DR on a shared crystal
+- *(sched)* do not end a shared round at an event armed from the round's start
+- *(dev-gpio)* a pin held from outside overrules its pull on the pin's wire
+
+### Other
+
+- *(dev-rp2350)* drop link targets rustdoc calls redundant
+- record the wired reset lines on rp2350a
+- *(dev-rp2350)* reset every peripheral from pico-sdk firmware and find it at reset
+- record how exact time is on rp2350a, and where it is not
+- *(machine)* measure pico-sdk's sleeps and alarms on rp2350a
+- *(dev-rp2350)* run pico-sdk PIO programs and time their pins
+- record the GPIO and double-precision coprocessors on rp2350a
+- record SPI and I2C on rp2350a and how to attach a target
+- *(machine)* run core 1, flash programming and a watchdog reboot on rp2350a
+- *(dev-rp2350)* drop a redundant link target in the boot RAM docs
+- *(dev-rp2350)* join the pin-facing blocks through a machine file
+- *(dev-rp2350)* drop two redundant link targets rustdoc warns about
+- *(dev-spi)* wake the scheduler once for a transactional frame, at its end
+- *(space)* put the device path's totals beside the profile they started from
+- *(space)* remember which entry a master's last device access landed in
+- *(space)* let a master tell its access cache what kind of read it is making
+- *(space)* read a device's bytes back at the width it stored them
+- *(space)* bench the access cache against devices as a firmware uses them
+- *(space)* keep a device store's bracket out of the store to RAM
+- *(space)* turn a device's bytes into a value without a loop
+- *(space)* record where an access to a device spends its instructions
+
 ## [0.0.20](https://github.com/KarpelesLab/rsemu/compare/v0.0.19...v0.0.20) - 2026-12-01
 
 ### Added
