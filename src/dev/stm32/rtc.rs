@@ -59,6 +59,21 @@
 //! a different run, and record/replay, snapshot round-trips and the state hash
 //! all stop meaning anything.
 //!
+//! # Where an access happens
+//!
+//! As [`st.tim`](super::tim), and for its reason. While the core shares its
+//! crystal with another runnable — an `st.dma` with a stream enabled — the
+//! scheduler catches nothing up inside a round, and the calendar stands
+//! where the round began while the core accessing it may be most of a
+//! millisecond further on. `SSR` read there is the sub-second count as of
+//! the round's start, and a wakeup timer or an alarm written there was armed
+//! from it.
+//!
+//! So a guest access is applied where its maker stands
+//! ([`LazyLink::accessor_tick`]): the calendar is brought to that tick first,
+//! and the access reads and writes it there. On a crystal the core has to
+//! itself catch-up already does that, and this costs two loads.
+//!
 //! # Where the time starts
 //!
 //! `epoch` is the calendar the backup domain comes up with, written
@@ -1277,10 +1292,18 @@ impl Registers {
         if attrs.debug {
             return;
         }
+        // Asked first, with no lock held: where the accessor stands, when
+        // that is not where catch-up puts the calendar (the module's
+        // *Where an access happens*). `None` on a crystal the core has to
+        // itself.
+        let at = self.lazy.accessor_tick(attrs.requester.0);
         // A refusal means catch-up for this device is already running further
         // up the stack; the access still has to be answered from where the
         // calendar stands.
         self.lazy.sync(self.tick.load(Ordering::Relaxed));
+        if let Some(at) = at {
+            self.advance_to(at);
+        }
     }
 
     /// The other half of [`Registers::sync`], once what it was for is done:
@@ -2044,6 +2067,9 @@ impl Device for Rtc {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access can be placed where its maker stands
+        // (`Registers::sync`).
+        handle.read_at_readers();
         self.regs.lazy.attach(handle);
     }
 }

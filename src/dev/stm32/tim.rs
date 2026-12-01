@@ -133,6 +133,39 @@
 //! prescaler's phase (`psc_counter`) is part of the snapshot, so a restore
 //! resumes mid-division rather than rounding to the next counter clock.
 //!
+//! # Where an access happens
+//!
+//! Catch-up brings the timer to the position the scheduler last published
+//! for its domain, or to the executing core's own position when the core has
+//! its crystal to itself. It does not when the core **shares** the crystal
+//! with another runnable — an `st.dma` with a stream enabled, on every STM32
+//! board that has one: the timer then stands where the scheduling round
+//! began (`Scheduler::arm_live_cursors`, "Not on a shared crystal") while the
+//! core reading it may be most of a round, a millisecond, further on. Read
+//! there, `CNT` is a staircase with a one-round tread: a delay loop on it
+//! ends at the first round boundary past its target, a compare armed from
+//! such a reading is not looked at until the round closes, and a counter
+//! enabled in the middle of a round has been counting since the round began.
+//!
+//! So a guest access is applied **where its maker stands**
+//! ([`LazyLink::accessor_tick`]): the timer is brought to that tick first —
+//! by the same arithmetic as any other catch-up — and the access reads and
+//! writes it there. Asking for that ([`LazyHandle::read_at_readers`]) is also
+//! what lets the core that armed an event end its round on it
+//! (`TickCursor::settle`), so the interrupt rises on the event's tick.
+//!
+//! What that concedes is the rule's own reason: the other runnable on the
+//! crystal could meet the timer a little in its future, by less than a
+//! round. Here the other runnable is the DMA controller, whose accesses to a
+//! timer are the transfers the timer itself requests, and it is the
+//! concession `st.usart` and `stm32.spi` make on the same boards for the
+//! same reason. A board with two *processors* on one crystal polling one
+//! timer would want the counter answered without moving it instead, as
+//! `rp.timer` does; no STM32 this models is built that way.
+//!
+//! On a crystal the core has to itself none of this happens and nothing is
+//! paid for it: the link answers from two flags it already keeps.
+//!
 //! # The clock input
 //!
 //! The machine file binds the domain, exactly as it does for [`super::i2c`]:
@@ -2177,6 +2210,11 @@ impl Shared {
         // it between two events, where it can take itself to the tick its
         // slot would have walked it to. The slot does the rest: the tick an
         // event falls on, a timer with no clock, pins that are owed a drive.
+        //
+        // Asked first, with no lock held: where the accessor stands, when
+        // that is not where catch-up puts the timer (the module's *Where an
+        // access happens*). `None` on a crystal the core has to itself.
+        let at = self.lazy.accessor_tick(attrs.requester.0);
         let mut open = None;
         self.lazy
             .sync_with(self.tick.load(Ordering::Relaxed), |target| {
@@ -2190,7 +2228,36 @@ impl Shared {
                 }
                 went
             });
-        open
+        match at {
+            Some(at) => self.place(open, at),
+            None => open,
+        }
+    }
+
+    /// Bring the timer to `at`, the tick its accessor stands on, when it is
+    /// short of it. Takes and gives back what [`Shared::sync`] gives back.
+    #[cold]
+    #[inline(never)]
+    fn place<'a>(
+        &'a self,
+        open: Option<MutexGuard<'a, Regs>>,
+        at: u64,
+    ) -> Option<MutexGuard<'a, Regs>> {
+        if at <= self.tick.load(Ordering::Relaxed) {
+            return open;
+        }
+        let mut regs = open.unwrap_or_else(|| self.regs.quiet());
+        if self.glide(&mut regs, at) {
+            return Some(regs);
+        }
+        // An event lies on the way — the round was planned to end on it and
+        // the core overran by an instruction — or the pins are owed a drive:
+        // the long way, as `Tim::advance_to` goes it.
+        self.regs.changed();
+        self.advance_locked(&mut regs, at);
+        drop(regs);
+        self.drive();
+        None
     }
 
     /// The other half of [`Shared::sync`], at the end of the access it was for:
@@ -2755,6 +2822,10 @@ impl Tim {
 
     /// Connect the catch-up handle the register block syncs through.
     pub fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access can be placed where its maker stands, and so
+        // that an event armed in the middle of a round ends the round of
+        // the core that armed it (`Shared::sync`).
+        handle.read_at_readers();
         self.shared.lazy.attach(handle);
     }
 }

@@ -61,6 +61,22 @@
 //! [`next_event_tick`](crate::core::Device::next_event_tick); there is no loop
 //! and no host clock anywhere in this file.
 //!
+//! # Where an access happens
+//!
+//! As [`st.tim`](super::tim), and for its reason. While the core shares its
+//! crystal with another runnable — an `st.dma` with a stream enabled — the
+//! scheduler catches nothing up inside a round, and the watchdog stands
+//! where the round began while the core accessing it may be most of a
+//! millisecond further on. `CR.T` read there is the count as of the round's
+//! start, and — the part that can reset a correct program — a refresh was
+//! compared with the window at that count, so one written just inside the
+//! window could be taken as too early.
+//!
+//! So a guest access is applied where its maker stands
+//! ([`LazyLink::accessor_tick`]): the watchdog is brought to that tick first,
+//! and the access reads and writes it there. On a crystal the core has to
+//! itself catch-up already does that, and this costs two loads.
+//!
 //! # Freezing
 //!
 //! `DBGMCU_APB1_FZ.DBG_WWDG_STOP` stops the counter while a debugger has the
@@ -444,9 +460,17 @@ impl Registers {
             // A debug access advances nothing (`ROADMAP.md` §15, invariant 5).
             return;
         }
+        // Asked first, with no lock held: where the accessor stands, when
+        // that is not where catch-up puts the watchdog (the module's
+        // *Where an access happens*). `None` on a crystal the core has to
+        // itself.
+        let at = self.lazy.accessor_tick(attrs.requester.0);
         // A refusal means catch-up for this device is already running further
         // up the stack; the access is answered from where the device stands.
         self.lazy.sync(self.tick.load(Ordering::Relaxed));
+        if let Some(at) = at {
+            self.advance_to(at);
+        }
     }
 
     /// The other half of [`Registers::sync`], at the end of the access it was for:
@@ -901,6 +925,9 @@ impl Device for Wwdg {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access can be placed where its maker stands
+        // (`Registers::sync`).
+        handle.read_at_readers();
         self.regs.lazy.attach(handle);
     }
 }
