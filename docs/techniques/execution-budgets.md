@@ -1118,37 +1118,70 @@ load; twenty-six adds exception entry. A round is 150 000.
 
 A round for every hand-off, and a round a slice while two coupled
 processors are both awake. `benches/rp2350_realtime.rs`, host seconds for
-ten seconds of guest time, idle skipping on, before and after `rp2350a`
-was coupled:
+ten seconds of guest time, idle skipping on, the board with its flash
+mapped (`rp.qmi`'s fast path), uncoupled (`--interleave 0`) and as shipped:
 
 | row | uncoupled | coupled at 300 |
 | --- | --- | --- |
-| `hello`, both cores asleep | 0.036 | 0.034 |
-| `system` | 0.047 | 0.045 |
-| `timing`, core 1 in `sleep_us(700)` bursts | 0.84 | 1.47 |
-| `perf_sleep` | 0.19 | 0.22 |
-| `perf_pwm`, a 10 kHz interrupt on core 0 | 0.25 | 0.31 |
-| `perf_busy` | 39.1 | 38.3 |
-| `perf_compute`, core 1 never launched | 43.0 | 42.6 |
-| `perf_dual`, both cores computing | 83.1 | 90.8 |
-| `perf_pingpong`, a word round the FIFO for ever | 0.047, for 7 500 trips | 237, for 30 million |
+| `hello`, both cores asleep | 0.031 | 0.031 |
+| `system` | 0.042 | 0.043 |
+| `timing`, core 1 in `sleep_us(700)` bursts | 0.37 | 0.82 |
+| `perf_sleep` | 0.11 | 0.15 |
+| `perf_pwm`, a 10 kHz interrupt on core 0 | 0.22 | 0.28 |
+| `perf_busy` | 20.8 | 20.7 |
+| `perf_compute`, core 1 never launched | 14.2 | 14.3 |
+| `perf_dual`, both cores computing | 27.9 | 34.8 |
+| `perf_pingpong`, a word round the FIFO for ever | 0.037, for 7 500 trips | 218, for 30 million |
 
-The rows that sleep pay for the rounds their hand-offs now end — `timing`,
-whose core 1 goes through core 0's alarm pool and back seven hundred times
-a second, the most — and stay several times faster than the hardware. The
-slice is what `perf_dual` pays for: against the uncoupled board, a slice of
-1 500 cycles measured +4 %, 300 between nothing and +9 % across runs on a
-shared host (the table's is the worst of them), and 150 +21 %. What the slice buys is the `queue_t`
-row of the first table — 2 705 ns an item at 1 500, 1 123 at 300, 927 at
-150, converging on what lock-step would say — and the lock hand-offs, which
-at 1 500 read up to 5 µs *before* the release and at 300 read zero.
+(`perf_busy` and `perf_compute` are from runs taken back to back, three
+seconds each, scaled; a shared host moved single runs of them by a tenth.)
+
+A core computing beside one that sleeps pays nothing. The rows that sleep
+pay for the rounds their hand-offs now end — `timing`, whose core 1 goes
+through core 0's alarm pool and back seven hundred times a second, the most
+— and stay many times faster than the hardware.
+
+**The slice is what `perf_dual` pays for, and it is a quarter of that row.**
+A round costs about two microseconds of host time on this board whatever
+the interpreter does with it, and two cores at 150 MHz in 300-cycle slices
+are half a million rounds a guest second. Against the uncoupled board, over
+three seconds: a slice of 1 500 cycles +9 %, 600 +11 %, 300 +23 % (+25 %
+over ten), 150 +49 %. Before the flash was mapped the interpreter was a
+third as fast and the same rounds were a third of the share — 300 measured
+under a tenth. What the slice buys is the `queue_t` row of the first table
+— 2 705 ns an item at 1 500, 1 123 at 300, 927 at 150, converging on what
+lock-step would say — and the lock hand-offs, which at 1 500 read up to
+5 µs *before* the release and at 300 read zero. It is one number in the
+machine file, and firmware whose cores both compute and seldom meet can
+have it larger.
 
 `perf_pingpong` is not the same program in its two columns: uncoupled it
 made a trip every 1.33 ms and slept in between; coupled it makes one every
 47 cycles, three million a guest second, each of them four scheduling
-rounds. That row is what a round costs — about two microseconds on this
-board, most of it the per-device bookkeeping every round does for some
-forty lazily advanced devices — and it is the place to look next.
+rounds. That row is what a round costs, most of it the per-device
+bookkeeping every round does for some forty lazily advanced devices, and it
+is the place to look next: it is `perf_dual`'s quarter too.
+
+### What a snapshot needed
+
+Nothing of coupling's own: what is held back, who was told to stop and who
+waits for a turn last no longer than the round they happen in, a round is
+never cut by a caller, and who goes first is the round-robin position the
+scheduler chunk already carried. `tests/rp2350_crosscore.rs` restores the
+inline board from snapshots taken every few microseconds across rounds of
+every kind and compares it with the machine that was never stopped.
+
+What coupling did was **end rounds where nothing had ended one before**,
+and that found a hole in the clock chunk. pico-sdk enables the timer's tick
+generator early in its start-up; uncoupled, the round that happens in ends
+on the millisecond grid, a whole number of microsecond ticks, and coupled
+it ends where one core signalled the other — 3 600 units into a 7 200-unit
+tick. A domain re-rated or ungated part-way through a tick counts from
+there, the chunk carried only the count, and a restored board's timer was
+82 processor cycles early from then on. The chunk now carries a domain's
+phase when it has one of its own (`ClockForest::tick_phase`,
+`machine::machine`'s `save_clocks`), absent otherwise, so no other
+machine's bytes or hash moved.
 
 ### What it does not do
 
