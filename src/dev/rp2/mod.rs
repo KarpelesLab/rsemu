@@ -7,6 +7,8 @@
 //! | Module | Class | Covers |
 //! | --- | --- | --- |
 //! | [`alias`] | — | the atomic XOR/SET/CLR register aliases and narrow-access rules every block shares |
+//! | [`clksrc`] | — | how the four clock blocks share their output rates |
+//! | [`pll`] | `rp.pll` | `PLL_SYS` / `PLL_USB`: dividers, power, `LOCK` |
 //! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE` |
 //! | [`tickin`] | — | the `enable` input a tick consumer counts under |
 //! | [`ticks`] | `rp.ticks` | the six tick generators: re-rate and gate each consumer's tick |
@@ -19,6 +21,8 @@
 //! | [`sysinfo`] | `rp.sysinfo` | `CHIP_ID`, `PACKAGE_SEL`, `PLATFORM`, `GITREF_RP2350` |
 //! | [`trng`] | `rp.trng` | the TRNG: timed 192-bit collections from a seeded generator, `BUSY`/`VALID`/`ISR`, the interrupt |
 //! | [`uart`] | `rp.uart` | UART0/UART1: the PL011 model (`dev::arm::pl011`) behind the bus interposer that turns alias writes into read-modify-writes |
+//! | [`rosc`] | `rp.rosc` | the ring oscillator: divider, range, `RANDOMBIT`, `COUNT` |
+//! | [`xosc`] | `rp.xosc` | the crystal oscillator: enable, startup delay, `STABLE`, `COUNT` |
 //!
 //! # Sources
 //!
@@ -37,6 +41,7 @@
 
 pub mod alias;
 pub mod tickin;
+pub mod clksrc;
 
 use alloc::vec::Vec;
 
@@ -91,6 +96,10 @@ classes! {
     sysinfo,
     trng,
     uart,
+    pll,
+    resets,
+    rosc,
+    xosc,
 }
 
 /// What every block's snapshot test does: save `saved`, load it into
