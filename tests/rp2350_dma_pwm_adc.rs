@@ -136,20 +136,21 @@ fn pico_sdk_firmware_drives_the_dma_the_pwm_and_the_adc() {
     assert!((30..=31).contains(&midway), "{midway} left after 2 ms");
 
     // 150 MHz / 100 / 15000 is a wrap every 10 ms: ten in the 105 ms the
-    // firmware slept, and the counter where the rest of that window puts
-    // it at 1.5 counts a microsecond. (The window is measured with the
-    // system timer, which on this two-processor board is read to within a
-    // scheduling round of where the processor stands: hence the margin.)
+    // firmware slept, and the counter half way through the eleventh period
+    // at 1.5 counts a microsecond. The sleep is the length asked for to
+    // within what `tests/rp2350_timing.rs` allows any sleep, and the counter
+    // agrees with the timer to within the few instructions between enabling
+    // the slice and reading the time, at either end.
     assert_eq!(field(&out, "pwm slice=1", "wraps"), 10, "{out:?}");
     let us = field(&out, "pwm slice=1", "us");
     assert!(
-        (105_000..=105_600).contains(&us),
+        (105_000..=105_020).contains(&us),
         "sleep_ms(105) took {us} us"
     );
     let ctr = field(&out, "pwm slice=1", "ctr");
     let expected = (us - 100_000) * 3 / 2;
     assert!(
-        ctr.abs_diff(expected) <= 100,
+        ctr.abs_diff(expected) <= 6,
         "counter at {ctr}, {us} us after the slice was enabled"
     );
     // Phase-correct, five.
