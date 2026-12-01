@@ -42,6 +42,33 @@
 //! alarm is published as its next event, so the interrupt rises on the tick
 //! of the compare and nothing polls.
 //!
+//! # Where an access happens
+//!
+//! Catch-up brings the block to the position the scheduler last published
+//! for its domain. On a board whose two processors share a crystal — every
+//! RP2350 — that is where the round *began* (`Scheduler::arm_live_cursors`,
+//! "Not on a shared crystal"), while the processor making the access may be
+//! most of a round further on: a millisecond, at the default quantum. Read
+//! there, the counter is a staircase with a one-round tread. `busy_wait_until`
+//! — a loop on `TIMERAWH`/`TIMERAWL`, and the tail of every `sleep_until` —
+//! then ends at the first round boundary past its target instead of on it,
+//! and an alarm armed from such a reading is not looked at until the round
+//! closes either, so a `sleep_us(50)` lasted a whole round.
+//!
+//! So the counter is read **where the reading processor stands**
+//! ([`LazyHandle::reader_tick`]): `TIMELR`, `TIMERAWH` and `TIMERAWL` return
+//! the count as of the instruction that read them, without moving the block.
+//! Asking for that ([`LazyHandle::read_at_readers`]) is also what lets the
+//! processor that armed an alarm end its round on it (`TickCursor::settle`),
+//! so the interrupt rises on the alarm's tick however long the round was
+//! planned to be.
+//!
+//! An alarm compares the counter with an absolute value, so the tick it
+//! fires on does not depend on where the write that armed it is placed, and
+//! every write lands where the block stands. One consequence is visible, and
+//! is listed under the assumptions below: an alarm written with a value the
+//! writer's own counter has already passed.
+//!
 //! # Write-one-to-clear and the aliases
 //!
 //! `INTR` and `ARMED` clear the bits written as one, through whichever alias
@@ -59,6 +86,19 @@
 //!   a locked timer can still be used.
 //! * An alarm armed with a value equal to the current low word fires inside
 //!   the write, which is the literal reading of "fires when `ALARM == TIMELR`".
+//! * An alarm armed with a value that the writing processor has already read
+//!   past, but that the block — standing where the round began — has not
+//!   reached, fires when the block gets there: at once, as far as the writer
+//!   can tell, where the hardware would wait for the low word to come round
+//!   again (71 minutes). pico-sdk checks for exactly this after arming
+//!   (`timer_hardware_alarm_set_target`, the alarm pool's handler loop) and
+//!   treats the alarm as missed whether or not the interrupt arrives, so the
+//!   difference is one interrupt that finds nothing to do. An alarm equal to
+//!   where the *block* stands, armed by a writer that is past it, does wait
+//!   the whole wrap.
+//! * `TIMEHW` and `PAUSE` are applied where the block stands, which on a
+//!   shared crystal is up to a round before the instruction that wrote them.
+//!   pico-sdk writes neither.
 //! * The RESETS line is not wired ([`resets`](super::resets)): only a machine
 //!   reset puts the counter back to zero.
 //!
@@ -227,6 +267,38 @@ impl Registers {
         self.tick_in.running() && !state.pause
     }
 
+    /// How many counts past `state.time` the counter is for a processor
+    /// standing at tick `at` of this device's domain.
+    fn ahead(&self, state: &State, at: u64) -> u64 {
+        if self.counting(state) {
+            at.saturating_sub(state.tick)
+        } else {
+            0
+        }
+    }
+
+    /// Where the processor making an access stands in this device's domain;
+    /// zero, which is behind everything, for a debug access or with no
+    /// scheduler. Called with **no lock held**: it takes leaf locks of its
+    /// own.
+    fn reader(&self, attrs: MemAttrs) -> u64 {
+        match self.lazy.handle() {
+            Some(handle) if !attrs.debug => handle.reader_tick(attrs.requester.0),
+            _ => 0,
+        }
+    }
+
+    /// [`Registers::reader`] for a write: zero as well when catch-up has
+    /// already put the device where its writer stands
+    /// ([`LazyHandle::writer_tick`]), which is every board with one
+    /// processor.
+    fn writer(&self, attrs: MemAttrs) -> u64 {
+        self.lazy
+            .handle()
+            .and_then(|handle| handle.writer_tick(attrs.requester.0))
+            .unwrap_or(0)
+    }
+
     /// Republish what the lock-free lazy surface reads.
     fn republish(&self, state: &State) {
         self.tick.store(state.tick, Ordering::Relaxed);
@@ -290,20 +362,26 @@ impl Registers {
         self.lazy.settle(self.next_event_tick());
     }
 
-    fn read_register(&self, offset: u64, attrs: MemAttrs) -> u32 {
+    /// Read one register for a processor standing at tick `at` of this
+    /// device's domain.
+    fn read_register(&self, offset: u64, attrs: MemAttrs, at: u64) -> u32 {
         let mut state = self.state.lock();
+        // The counter as the reader sees it. The device stays where it is:
+        // an alarm fires at the device's own event, never because somebody
+        // read the counter.
+        let time = state.time.wrapping_add(self.ahead(&state, at));
         match offset {
             TIMEHR => state.latch_hi,
             TIMELR => {
                 if !attrs.debug {
-                    state.latch_hi = (state.time >> 32) as u32;
+                    state.latch_hi = (time >> 32) as u32;
                 }
-                state.time as u32
+                time as u32
             }
             ALARM0..=ALARM3 => state.alarm[((offset - ALARM0) / 4) as usize],
             ARMED => state.armed,
-            TIMERAWH => (state.time >> 32) as u32,
-            TIMERAWL => state.time as u32,
+            TIMERAWH => (time >> 32) as u32,
+            TIMERAWL => time as u32,
             DBGPAUSE => state.dbgpause | 1,
             PAUSE => u32::from(state.pause),
             LOCKED => u32::from(state.locked),
@@ -317,9 +395,12 @@ impl Registers {
         }
     }
 
-    fn write_register(&self, offset: u64, wdata: u32, op: AliasOp) {
+    /// Write one register, from a processor standing at tick `at` of this
+    /// device's domain.
+    fn write_register(&self, offset: u64, wdata: u32, op: AliasOp, at: u64) {
         let mut state = self.state.lock();
         let locked = state.locked;
+        let ahead = self.ahead(&state, at);
         match offset {
             TIMELW if !locked => state.write_lo = op.apply(state.write_lo, wdata),
             TIMEHW if !locked => {
@@ -331,7 +412,14 @@ impl Registers {
                 let i = ((offset - ALARM0) / 4) as usize;
                 state.alarm[i] = op.apply(state.alarm[i], wdata);
                 state.armed |= 1 << i;
-                state.match_now();
+                // "Fires inside the write" is about the counter the writer
+                // sees. A writer ahead of the device has already watched the
+                // device's present value go by, so a match on it is one the
+                // hardware would make a whole wrap from now — which is what
+                // `until` answers for a distance of zero.
+                if ahead == 0 {
+                    state.match_now();
+                }
             }
             // Write-one-to-clear: the written ones themselves, not a merge.
             ARMED => state.armed &= !(wdata & ALARM_MASK),
@@ -367,7 +455,8 @@ impl Ticked for Registers {
 impl RegBlock for Registers {
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         self.sync(attrs);
-        let value = self.read_register(offset, attrs);
+        let at = self.reader(attrs);
+        let value = self.read_register(offset, attrs, at);
         self.settle();
         Ok(value)
     }
@@ -379,7 +468,8 @@ impl RegBlock for Registers {
             return Err(BusError::BadAccess);
         }
         self.sync(attrs);
-        self.write_register(offset, wdata, op);
+        let at = self.writer(attrs);
+        self.write_register(offset, wdata, op, at);
         self.refresh_irq();
         self.settle();
         Ok(())
@@ -540,6 +630,9 @@ impl Device for Timer {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // So that the counter can be read where its reader stands, and so
+        // that an alarm ends the round of the processor that armed it.
+        handle.read_at_readers();
         self.regs.lazy.attach(handle);
     }
 }
@@ -633,6 +726,103 @@ mod tests {
         assert_eq!(read(&dev, TIMERAWL), 0, "no tick, no count");
         tickin::drive(&*dev.regs, true);
         dev
+    }
+
+    /// A read from a processor `lead` ticks past where the device stands.
+    fn read_ahead(dev: &Timer, offset: u64, lead: u64) -> u32 {
+        let at = Device::current_tick(dev) + lead;
+        dev.regs.read_register(offset, MemAttrs::DEFAULT, at)
+    }
+
+    #[test]
+    fn the_counter_is_read_where_its_reader_stands() {
+        let dev = started();
+        let (_w0, irq0) = watch(&dev, "irq0");
+        run(&dev, 1000);
+        write(&dev, 0x2000 + INTE, 1);
+        write(&dev, ALARM0, 1100);
+
+        // A processor 40 ticks into the round reads 40 more, both ways, and
+        // one at or behind the device reads what the device holds.
+        assert_eq!(read_ahead(&dev, TIMERAWL, 40), 1040);
+        assert_eq!(read_ahead(&dev, TIMELR, 40), 1040);
+        assert_eq!(read_ahead(&dev, TIMERAWL, 0), 1000);
+        assert_eq!(dev.regs.read_register(TIMERAWL, MemAttrs::DEFAULT, 0), 1000);
+
+        // Nothing moved: the device is where it was, and a reader that
+        // looked past the alarm did not fire it.
+        assert_eq!(read_ahead(&dev, TIMERAWL, 100), 1100);
+        assert_eq!(peek(&dev, TIMERAWL), 1000);
+        assert_eq!(read(&dev, ARMED), 1);
+        assert!(!irq0.is_high());
+        assert_eq!(
+            Device::next_event_tick(&dev),
+            Some(Device::current_tick(&dev) + 100)
+        );
+        run(&dev, 100);
+        assert!(irq0.is_high(), "on the device's own tick");
+
+        // The carry into the high word is the reader's too, and `TIMELR`
+        // latches the high word that goes with the low word it returned.
+        write(&dev, TIMELW, 0xffff_fff0);
+        write(&dev, TIMEHW, 0);
+        assert_eq!(read_ahead(&dev, TIMERAWH, 0x20), 1);
+        assert_eq!(read_ahead(&dev, TIMELR, 0x20), 0x10);
+        assert_eq!(read(&dev, TIMEHR), 1);
+        assert_eq!(read(&dev, TIMELR), 0xffff_fff0);
+        assert_eq!(read(&dev, TIMEHR), 0);
+    }
+
+    #[test]
+    fn a_stopped_counter_reads_the_same_from_anywhere() {
+        let dev = started();
+        run(&dev, 500);
+        write(&dev, PAUSE, 1);
+        assert_eq!(read_ahead(&dev, TIMERAWL, 300), 500, "paused");
+        write(&dev, PAUSE, 0);
+        assert_eq!(read_ahead(&dev, TIMERAWL, 300), 800);
+        tickin::drive(&*dev.regs, false);
+        assert_eq!(read_ahead(&dev, TIMERAWL, 300), 500, "no tick");
+    }
+
+    #[test]
+    fn an_alarm_armed_from_ahead_matches_what_the_writer_has_not_passed() {
+        let dev = started();
+        let (_w0, irq0) = watch(&dev, "irq0");
+        let (_w1, irq1) = watch(&dev, "irq1");
+        run(&dev, 1000);
+        write(&dev, 0x2000 + INTE, 0b11);
+        let at = Device::current_tick(&dev) + 40;
+
+        // The writer stands at 1040. An alarm for 1050 fires ten ticks
+        // after the writer, wherever the device was when it was armed.
+        dev.regs
+            .write_register(ALARM0, 1050, AliasOp::Write, at);
+        // The device's own present value has gone by for this writer: it
+        // is not a match inside the write, and comes round a wrap later.
+        dev.regs
+            .write_register(ALARM0 + 4, 1000, AliasOp::Write, at);
+        dev.regs.refresh_irq();
+        assert_eq!(read(&dev, ARMED), 0b11);
+        assert!(!irq0.is_high() && !irq1.is_high());
+        assert_eq!(
+            Device::next_event_tick(&dev),
+            Some(Device::current_tick(&dev) + 50)
+        );
+        run(&dev, 49);
+        assert!(!irq0.is_high(), "one tick short");
+        run(&dev, 1);
+        assert!(irq0.is_high());
+        assert!(!irq1.is_high());
+        assert_eq!(read(&dev, ARMED), 0b10);
+        assert_eq!(
+            Device::next_event_tick(&dev),
+            Some(Device::current_tick(&dev) + (1 << 32) - 50)
+        );
+
+        // From where the device stands, the same value fires in the write.
+        write(&dev, ALARM0 + 4, 1050);
+        assert!(irq1.is_high());
     }
 
     #[test]

@@ -50,6 +50,20 @@
 //! wire ticks.watchdog -> watchdog.enable
 //! ```
 //!
+//! # Where an access happens
+//!
+//! As [`rp.timer`](super::timer), and for its reason: on a crystal two
+//! processors share the block stands where the round began, and the
+//! processor writing `LOAD` may be most of a round further on. A countdown
+//! starts at the instruction that started it, so the three accesses that
+//! are about *when* are placed where their processor stands
+//! ([`LazyHandle::reader_tick`], `writer_tick`), without moving the block:
+//! `CTRL.TIME` reads the count as of the read, and a `LOAD`, or a `CTRL`
+//! write that sets or clears `ENABLE`, begins or ends the countdown at the
+//! write — the distance from the block to the writer is folded into the
+//! count, so the reset is `LOAD` ticks after the instruction that wrote it
+//! rather than up to a round sooner.
+//!
 //! # Not modelled, and assumptions
 //!
 //! * **Selective reset.** `PSM.WDSEL`, `RESETS.WDSEL` and `POWMAN.WDSEL`
@@ -172,6 +186,38 @@ impl Registers {
         self.tick_in.running() && state.ctrl & CTRL_ENABLE != 0 && !state.fired
     }
 
+    /// How many ticks a processor standing at tick `at` of this device's
+    /// domain is past the device, while the counter moves.
+    fn ahead(&self, state: &State, at: u64) -> u32 {
+        if self.counting(state) {
+            u32::try_from(at.saturating_sub(state.tick)).unwrap_or(u32::MAX)
+        } else {
+            0
+        }
+    }
+
+    /// Where the processor making an access stands in this device's domain;
+    /// zero, which is behind everything, for a debug access or with no
+    /// scheduler. Called with **no lock held**: it takes leaf locks of its
+    /// own.
+    fn reader(&self, attrs: MemAttrs) -> u64 {
+        match self.lazy.handle() {
+            Some(handle) if !attrs.debug => handle.reader_tick(attrs.requester.0),
+            _ => 0,
+        }
+    }
+
+    /// [`Registers::reader`] for a write: zero as well when catch-up has
+    /// already put the device where its writer stands
+    /// ([`LazyHandle::writer_tick`]), which is every board with one
+    /// processor.
+    fn writer(&self, attrs: MemAttrs) -> u64 {
+        self.lazy
+            .handle()
+            .and_then(|handle| handle.writer_tick(attrs.requester.0))
+            .unwrap_or(0)
+    }
+
     fn republish(&self, state: &State) {
         self.tick.store(state.tick, Ordering::Relaxed);
         let next = if self.counting(state) {
@@ -240,10 +286,18 @@ impl Registers {
         self.lazy.settle(self.next_event_tick());
     }
 
-    fn read_register(&self, offset: u64) -> u32 {
+    /// Read one register for a processor standing at tick `at` of this
+    /// device's domain.
+    fn read_register(&self, offset: u64, at: u64) -> u32 {
         let state = self.state.lock();
         match offset {
-            CTRL => state.ctrl | state.count,
+            // The count as the reader sees it; the device stays where it is.
+            // (The count itself may be above the field while a writer's
+            // lead is folded into it, hence the clamp.)
+            CTRL => {
+                let count = state.count.saturating_sub(self.ahead(&state, at));
+                state.ctrl | count.min(CTRL_TIME)
+            }
             REASON => state.reason,
             SCRATCH0..=SCRATCH7 => state.scratch[((offset - SCRATCH0) / 4) as usize],
             // `LOAD` is write-only; the rest is a hole.
@@ -251,13 +305,21 @@ impl Registers {
         }
     }
 
-    /// Write one register. Returns whether the machine is to be reset.
-    fn write_register(&self, offset: u64, wdata: u32, op: AliasOp) -> bool {
+    /// Write one register, from a processor standing at tick `at` of this
+    /// device's domain. Returns whether the machine is to be reset.
+    fn write_register(&self, offset: u64, wdata: u32, op: AliasOp, at: u64) -> bool {
         let mut state = self.state.lock();
         let mut trigger = false;
         match offset {
             CTRL => {
+                // The counter stops where the writer stands, having counted
+                // that far, and starts there, with that far still to go
+                // before the device's own ticks begin to count.
+                let was = self.ahead(&state, at);
+                state.count = state.count.saturating_sub(was);
                 state.ctrl = op.apply(state.ctrl, wdata) & (CTRL_PAUSE | CTRL_ENABLE);
+                let now = self.ahead(&state, at);
+                state.count = state.count.saturating_add(now);
                 // A self-clearing strobe: it acts when the write leaves it
                 // set, and never reads back. The SDK sets it through the SET
                 // alias.
@@ -266,7 +328,11 @@ impl Registers {
                     trigger = true;
                 }
             }
-            LOAD => state.count = op.apply(0, wdata) & CTRL_TIME,
+            // Loaded where the writer stands: that many ticks from there.
+            LOAD => {
+                let ahead = self.ahead(&state, at);
+                state.count = (op.apply(0, wdata) & CTRL_TIME).saturating_add(ahead);
+            }
             SCRATCH0..=SCRATCH7 => {
                 let i = ((offset - SCRATCH0) / 4) as usize;
                 state.scratch[i] = op.apply(state.scratch[i], wdata);
@@ -297,7 +363,8 @@ impl RegBlock for Registers {
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         // No read has a side effect, so a debug read only skips the catch-up.
         self.sync(attrs);
-        let value = self.read_register(offset);
+        let at = self.reader(attrs);
+        let value = self.read_register(offset, at);
         self.settle();
         Ok(value)
     }
@@ -308,7 +375,8 @@ impl RegBlock for Registers {
             return Err(BusError::BadAccess);
         }
         self.sync(attrs);
-        let trigger = self.write_register(offset, wdata, op);
+        let at = self.writer(attrs);
+        let trigger = self.write_register(offset, wdata, op, at);
         if trigger {
             self.reset_machine();
         }
@@ -448,6 +516,8 @@ impl Device for Watchdog {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access can be placed where its processor stands.
+        handle.read_at_readers();
         self.regs.lazy.attach(handle);
     }
 }
@@ -574,6 +644,42 @@ mod tests {
         assert_eq!(Device::next_event_tick(&dev), None);
         run(&dev, 5000);
         assert_eq!(reset.rises(), 1);
+    }
+
+    #[test]
+    fn a_countdown_starts_where_its_writer_stands() {
+        let (dev, machine) = realized();
+        sdk_enable(&dev, 2);
+        run(&dev, 100);
+        let regs = &dev.regs;
+        let at = Device::current_tick(&dev) + 300;
+
+        // A processor 300 ticks into the round sees 300 fewer left.
+        assert_eq!(regs.read_register(CTRL, at) & CTRL_TIME, 1600);
+        assert_eq!(read(&dev, CTRL) & CTRL_TIME, 1900, "the device did not move");
+
+        // Its kick lasts 2000 ticks from where *it* stands, and it reads
+        // the whole count back.
+        assert!(!regs.write_register(LOAD, 2000, AliasOp::Write, at));
+        assert_eq!(regs.read_register(CTRL, at) & CTRL_TIME, 2000);
+        assert_eq!(Device::next_event_tick(&dev), Some(at + 2000));
+
+        // Disabled there, the counter holds what was left there; enabled
+        // again further on, it counts from there.
+        run(&dev, 300);
+        let at = Device::current_tick(&dev) + 50;
+        assert!(!regs.write_register(CTRL, CTRL_ENABLE, AliasOp::Clear, at));
+        assert_eq!(read(&dev, CTRL) & CTRL_TIME, 1950);
+        assert_eq!(Device::next_event_tick(&dev), None);
+        run(&dev, 1000);
+        let at = Device::current_tick(&dev) + 70;
+        assert!(!regs.write_register(CTRL, CTRL_ENABLE, AliasOp::Set, at));
+        assert_eq!(regs.read_register(CTRL, at) & CTRL_TIME, 1950);
+        assert_eq!(Device::next_event_tick(&dev), Some(at + 1950));
+        run(&dev, 70 + 1949);
+        assert!(machine.take().is_none(), "one tick short");
+        run(&dev, 1);
+        assert_eq!(machine.take(), Some(ResetKind::Warm));
     }
 
     #[test]

@@ -94,6 +94,14 @@
 //! rate does not change. LPOSC is the source out of power-on. The device is
 //! lazily advanced and an enabled alarm in the future is its next event.
 //!
+//! `READ_TIME_UPPER`/`LOWER` return the count **where the reading processor
+//! stands** ([`LazyHandle::reader_tick`]) rather than where the block was
+//! last caught up to, as [`rp.timer`](super::timer) does and for its reason.
+//! With a tick as long as the default scheduling round the two are the same
+//! millisecond; on a longer round they are not. Writes land where the block
+//! stands: a `RUN` or `CLEAR` is placed to within a round, which is to
+//! within a tick.
+//!
 //! # Resets
 //!
 //! This block is on the always-on supply. Only a power-on
@@ -528,19 +536,39 @@ impl Registers {
         self.lazy.settle(self.next_event_tick());
     }
 
-    fn read_register(&self, offset: u64) -> u32 {
+    /// Where the processor making an access stands in this device's domain;
+    /// zero, which is behind everything, for a debug access or with no
+    /// scheduler. Called with **no lock held**: it takes leaf locks of its
+    /// own.
+    fn reader(&self, attrs: MemAttrs) -> u64 {
+        match self.lazy.handle() {
+            Some(handle) if !attrs.debug => handle.reader_tick(attrs.requester.0),
+            _ => 0,
+        }
+    }
+
+    /// Read one register for a processor standing at tick `at` of this
+    /// device's domain.
+    fn read_register(&self, offset: u64, at: u64) -> u32 {
         if offset >= REGISTER_BYTES {
             return 0;
         }
         let state = self.state.lock();
+        // The count as the reader sees it; the device stays where it is, and
+        // its alarm rings at its own event.
+        let time = if state.running() {
+            state.time.wrapping_add(at.saturating_sub(state.tick))
+        } else {
+            state.time
+        };
         match offset {
             BADPASSWD => u32::from(state.badpasswd),
             VREG_STS => VREG_STS_VOUT_OK,
             CHIP_RESET => state.chip_reset,
             SEQ_CFG => state.word(SEQ_CFG) | SEQ_CFG_USING_FAST_POWCK,
             STATE => state.state_reg(),
-            READ_TIME_UPPER => (state.time >> 32) as u32,
-            READ_TIME_LOWER => state.time as u32,
+            READ_TIME_UPPER => (time >> 32) as u32,
+            READ_TIME_LOWER => time as u32,
             TIMER => state.timer_reg(),
             BOOTDIS => state.bootdis,
             INTR => state.intr(),
@@ -614,7 +642,8 @@ impl RegBlock for Registers {
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         // No read has a side effect, so a debug read only skips the catch-up.
         self.sync(attrs);
-        let value = self.read_register(offset);
+        let at = self.reader(attrs);
+        let value = self.read_register(offset, at);
         self.settle();
         Ok(value)
     }
@@ -782,6 +811,8 @@ impl Device for Powman {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // So that the count can be read where its reader stands.
+        handle.read_at_readers();
         self.regs.lazy.attach(handle);
     }
 }
@@ -886,6 +917,32 @@ mod tests {
         }
         write(dev, CLR + TIMER, KEY | TIMER_ALARM);
         write(dev, SET + TIMER, KEY | TIMER_ALARM_ENAB);
+    }
+
+    #[test]
+    fn the_time_is_read_where_its_reader_stands() {
+        let dev = Powman::default();
+        let (_w, irq) = watch(&dev, IRQ_TIMER_PIN);
+        set_ms(&dev, 0xffff_fffe);
+        write(&dev, SET + TIMER, KEY | TIMER_RUN);
+        enable_alarm_at(&dev, 0x1_0000_0002);
+        let regs = &dev.regs;
+        let at = Device::current_tick(&dev) + 3;
+
+        // Three ticks into the round: three more, carry included.
+        assert_eq!(regs.read_register(READ_TIME_LOWER, at), 1);
+        assert_eq!(regs.read_register(READ_TIME_UPPER, at), 1);
+        assert_eq!(get_ms(&dev), 0xffff_fffe, "the device did not move");
+        // Looking past the alarm does not ring it.
+        assert_eq!(regs.read_register(READ_TIME_LOWER, at + 2), 3);
+        assert!(!irq.is_high());
+        run(&dev, 4);
+        assert!(irq.is_high(), "on the device's own tick");
+
+        // A stopped timer reads the same from anywhere.
+        write(&dev, CLR + TIMER, KEY | TIMER_RUN);
+        let at = Device::current_tick(&dev) + 3;
+        assert_eq!(regs.read_register(READ_TIME_LOWER, at), 2);
     }
 
     #[test]
