@@ -432,11 +432,12 @@ fn a_restored_machine_maps_what_its_registers_say() {
 /// mapped is not in the snapshot, so this is the registers being enough to
 /// work it out from.
 ///
-/// `system` and `resets` are not in the list: restored some 90 ms in, each
-/// goes on differently from the machine that was never stopped, and did so
-/// before the QMI mapped anything (the same test on the commit before that
-/// fails at the same slice). That is a defect of its own, whose cause has
-/// not been looked for, and not this test's subject.
+/// `system` and `resets` were once left out of the list: restored some 90 ms
+/// in — after their watchdog reboot — each went on differently from the
+/// machine that was never stopped. That was the clock tree and nothing to do
+/// with the flash (`tests/rp2350_resume.rs`, which holds every fixture to
+/// this at every instant and says what it was); they are here because
+/// `system` is the one that programs the flash through direct mode.
 #[cfg(feature = "machine-rp2350a")]
 #[test]
 fn the_catalog_board_resumes_from_a_snapshot_taken_anywhere() {
@@ -455,7 +456,7 @@ fn the_catalog_board_resumes_from_a_snapshot_taken_anywhere() {
             .unwrap_or_else(|e| panic!("rp2350a does not realize: {e}"))
     };
     let hash = |m: &Machine| m.state_hash().expect("deterministic");
-    for name in ["hello", "timing", "perf_busy"] {
+    for name in ["hello", "timing", "perf_busy", "system", "resets"] {
         let firmware = std::fs::read(dir.join(format!("build-sdk/{name}.bin"))).expect(name);
         let mut straight = build(&firmware);
         // Slices that fall inside rounds, for half a second.
