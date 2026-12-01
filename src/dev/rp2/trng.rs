@@ -63,6 +63,16 @@
 //! run, and a reset of the device starts it again. `TRNG_SW_RESET` does not
 //! reseed it. **Nothing here is random**, and nothing reads the host.
 //!
+//! # The `RESETS` line
+//!
+//! `reset` is the input for `RESETS.RESET.TRNG` (bit 25;
+//! [`resetin`](super::resetin)), which the boot ROM pulses before its first
+//! collection. Its rising edge does what `TRNG_SW_RESET` does — every
+//! register back to its reset value, a collection in progress abandoned,
+//! the EHR cleared, `irq` dropped — and like it does **not** rewind the
+//! generator, which stands in for a noise source no reset of the block
+//! reaches. A held block reads zero and drops writes.
+//!
 //! # Not modelled
 //!
 //! * The entropy tests. No collection ever fails: `AUTOCORR_ERR`,
@@ -86,15 +96,18 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::{Level, WireSource};
+use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
@@ -249,6 +262,8 @@ struct Registers {
     tick: AtomicU64,
     next_event: AtomicU64,
     lazy: LazyLink,
+    /// The `RESETS` line.
+    reset: ResetInput,
 }
 
 impl fmt::Debug for Registers {
@@ -414,7 +429,34 @@ impl Registers {
     }
 }
 
+impl Resettable for Registers {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn before_reset_change(&self) {
+        // A collection that completed before this instant completed.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
+    fn line_reset(&self) {
+        // What `TRNG_SW_RESET` does, and for the same reason: the
+        // generator's position stands in for the noise source, which is not
+        // a register and which no reset of the block rewinds.
+        {
+            let mut state = self.state.lock();
+            state.sw_reset();
+            self.republish(&state);
+        }
+        self.refresh_irq();
+    }
+}
+
 impl RegBlock for Registers {
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
+    }
+
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         self.sync(attrs);
         let value = {
@@ -481,6 +523,7 @@ impl Trng {
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
             lazy: LazyLink::new(),
+            reset: ResetInput::new(),
         });
         let region = Arc::new(Region::io(
             "trng",
@@ -568,6 +611,10 @@ impl Device for Trng {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        resetin::sink(&self.regs, port, sources)
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
@@ -666,7 +713,8 @@ pub fn schemas() -> Vec<ClassSchema> {
             .prop(PropSchema::new("bit-ticks", ValueKind::Uint))
             .region("")
             .region("regs")
-            .port(IRQ_PIN, PortDir::Out),
+            .port(IRQ_PIN, PortDir::Out)
+            .port(resetin::RESET_PIN, PortDir::In),
     ]
 }
 
@@ -994,5 +1042,45 @@ mod tests {
         let mut expect = State::power_on(11);
         expect.tick = saved.regs.state.lock().tick;
         assert_eq!(*saved.regs.state.lock(), expect);
+    }
+
+
+    #[test]
+    fn the_resets_line_resets_the_registers_and_not_the_generator() {
+        use crate::dev::rp2::resetin::testkit as line;
+        use crate::dev::rp2::tickin::probe::watch;
+
+        let collect = |dev: &Trng| -> Vec<u32> {
+            write(dev, RND_SOURCE_ENABLE, 1);
+            (0..6).map(|i| read(dev, EHR_DATA0 + 4 * i)).collect()
+        };
+        let dev = Trng::with_config(7, 0);
+        let (_w, irq) = watch(&dev, IRQ_PIN);
+        let pin = line::released(&dev);
+        let first = collect(&dev);
+        write(&dev, SAMPLE_CNT1, 17);
+        write(&dev, TRNG_CONFIG, 3);
+        write(&dev, RNG_IMR, 0);
+        assert!(irq.is_high(), "EHR_VALID, unmasked");
+
+        // What the boot ROM does first: SET then CLR of RESETS.RESET.TRNG.
+        line::set(&pin, true);
+        assert!(!irq.is_high());
+        assert_eq!(line::rd(&dev, SAMPLE_CNT1), 0, "a held block reads zero");
+        line::wr(&dev, RND_SOURCE_ENABLE, 1);
+        line::set(&pin, false);
+        line::assert_reset_registers(&dev, &Trng::with_config(7, 0));
+        assert_eq!(read(&dev, SAMPLE_CNT1), 0xffff);
+        assert_eq!(read(&dev, RNG_IMR), 0xf);
+        assert_eq!(read(&dev, TRNG_BUSY), 0, "the held write started nothing");
+
+        // The noise source is not a register: the next collection is the
+        // generator's next, exactly as after `TRNG_SW_RESET`.
+        let second = collect(&dev);
+        assert_ne!(first, second);
+        let reference = Trng::with_config(7, 0);
+        assert_eq!(collect(&reference), first);
+        write(&reference, TRNG_SW_RESET, 1);
+        assert_eq!(collect(&reference), second);
     }
 }

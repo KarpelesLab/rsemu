@@ -211,7 +211,18 @@
 //!   For a peripheral DREQ, `DBG_CTDREQ` reads the level, as 0 or 1.
 //! * `DATA_SIZE` 3 is reserved and moves words.
 //! * Unaligned addresses are passed to the bus as they are.
-//! * The RESETS line is not wired ([`resets`](super::resets)).
+//!
+//! # The `RESETS` line
+//!
+//! `reset` is the input for `RESETS.RESET.DMA` (bit 2;
+//! [`resetin`](super::resetin)). Its rising edge is made after the
+//! controller has caught up — a transfer due before that instant is made —
+//! and then stops every channel where it is and puts every register back to
+//! its reset value: the channels, the interrupt registers, the pacing
+//! timers, the sniffer and the MPU. The interrupts drop. A held controller
+//! reads zero, drops writes and, having no busy channel, masters nothing.
+//! The request *levels* are the peripherals' to drive and are not touched,
+//! nor is the bus the controller masters.
 //!
 //! Sources: the RP2350 datasheet §12.6; pico-sdk `hardware/regs/dma.h`,
 //! `hardware/regs/dreq.h` and `hardware_dma` (BSD-3-Clause). The plan /
@@ -236,6 +247,7 @@ use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::Width;
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::realize::{BindCtx, Instance};
 use crate::machine::validate::{self, ClassSchema, PortDir, PropSchema};
 
@@ -719,6 +731,8 @@ struct Shared {
     /// The next cycle a round has to end on. Derived.
     next_event: AtomicU64,
     lazy: LazyLink,
+    /// The `RESETS` line.
+    reset: ResetInput,
 }
 
 impl fmt::Debug for Shared {
@@ -746,6 +760,7 @@ impl Shared {
             standing: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
+            reset: ResetInput::new(),
         }
     }
 
@@ -1199,7 +1214,40 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Every register back to its reset value, for a machine reset or the
+    /// `RESETS` line. Called with no lock held.
+    fn reset_registers(&self) {
+        // The request levels are the peripherals' to drive, and stay.
+        // So is the tick: the controller's place in its domain.
+        *self.state.lock() = State::RESET;
+        self.hold.store(0, Ordering::Relaxed);
+        self.standing.store(0, Ordering::Relaxed);
+        self.next_event.store(NO_EVENT, Ordering::Relaxed);
+        self.refresh_irq();
+    }
+}
+
+impl Resettable for Shared {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn before_reset_change(&self) {
+        // Whatever the block was doing up to this instant, it did.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
+    fn line_reset(&self) {
+        self.reset_registers();
+    }
+}
+
 impl RegBlock for Shared {
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
+    }
+
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         // No read here has a side effect; a debugger's just does not catch
         // the controller up first.
@@ -1354,13 +1402,7 @@ impl Device for Dma {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        // The request levels are the peripherals' to drive, and stay.
-        // So is the tick: the controller's place in its domain.
-        *self.shared.state.lock() = State::RESET;
-        self.shared.hold.store(0, Ordering::Relaxed);
-        self.shared.standing.store(0, Ordering::Relaxed);
-        self.shared.next_event.store(NO_EVENT, Ordering::Relaxed);
-        self.shared.refresh_irq();
+        self.shared.reset_registers();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -1478,6 +1520,9 @@ impl Device for Dma {
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        if let Some(pin) = resetin::sink(&self.shared, port, sources) {
+            return Some(pin);
+        }
         let index = validate::port_index(port, DREQ_PREFIX, DREQS)? as usize;
         let pin = Arc::new(DreqPin {
             shared: Arc::clone(&self.shared),
@@ -1568,7 +1613,8 @@ pub fn schemas() -> Vec<ClassSchema> {
         .prop(PropSchema::new("tied-high", ValueKind::List))
         .region("")
         .region("regs")
-        .port_bank(DREQ_PREFIX, PortDir::In, DREQS);
+        .port_bank(DREQ_PREFIX, PortDir::In, DREQS)
+        .port(resetin::RESET_PIN, PortDir::In);
     for pin in IRQ_PINS {
         schema = schema.port(pin, PortDir::Out);
     }

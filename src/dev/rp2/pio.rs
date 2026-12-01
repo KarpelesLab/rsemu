@@ -163,12 +163,24 @@
 //!   GPIO 0–31, which is all an RP2350A has.
 //! * The Non-secure restrictions (§11.1.1): every block sees every GPIO and
 //!   its neighbours.
-//! * The RESETS line: only a machine reset puts a block back to power-on.
 //! * DREQ as a handshake: `tx-dreq`/`rx-dreq` are the levels "not full" and
 //!   "not empty".
 //! * A net that resolves itself and has no wire back into the pin
 //!   ([`pins`](super::pins)): the bank learns of its level only when asked,
 //!   so a state machine waiting on such a pin is not woken by it.
+//!
+//! # The `RESETS` line
+//!
+//! Each block has a `reset` input for its own bit of `RESETS.RESET` (`PIO0`
+//! 11, `PIO1` 12, `PIO2` 13; [`resetin`](super::resetin)). Its rising edge
+//! is made after the group has caught up, and then puts **that block alone**
+//! back to power-on: its four state machines stopped and cleared, its
+//! instruction memory zeroed, its FIFOs emptied, its IRQ flags, `CTRL`,
+//! `FDEBUG`, `INPUT_SYNC_BYPASS`, `GPIOBASE` and interrupt enables at their
+//! reset values. Its pad outputs go to nothing driven, its interrupts and
+//! DMA requests to what an empty block presents. The other two blocks of the
+//! group run on untouched. A held block reads zero and drops writes. The
+//! group's cursor in its domain and the pins' levels are not the block's.
 //!
 //! Sources: the RP2350 datasheet chapter 11 (§11.2 the programmer's model,
 //! §11.4 the instruction set, §11.5 functional details, §11.7 the registers);
@@ -191,7 +203,7 @@ use core::any::Any;
 use core::fmt;
 
 use crate::core::device::{
-    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
@@ -199,8 +211,9 @@ use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::{Level, WireSource};
+use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::dev::rp2::pins::{PIN_BANK, PinBank, PinClient, PinFunction};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
 use crate::machine::{BindCtx, Instance};
@@ -640,6 +653,8 @@ impl PinClient for Group {
 struct Window {
     group: Mutex<Arc<Group>>,
     index: usize,
+    /// This block's `RESETS` line.
+    reset: ResetInput,
 }
 
 impl fmt::Debug for Window {
@@ -656,7 +671,46 @@ impl Window {
     }
 }
 
+impl Window {
+    /// Put this block back to power-on, for a machine reset or its `RESETS`
+    /// line. Called with no lock held.
+    fn reset_block(&self) {
+        // The tick is the group's cursor in its domain, the pin levels are
+        // the outside world's, and both stay.
+        let group = self.group();
+        {
+            let mut g = group.state.lock();
+            g.core.reset_block(self.index);
+            g.invalidate();
+            group.republish(&mut g);
+        }
+        group.deliver();
+    }
+}
+
+impl Resettable for Window {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn before_reset_change(&self) {
+        // What the state machines did up to this instant, they did, and
+        // the pads show it.
+        let group = self.group();
+        group.lazy.sync_marked(group.current_tick());
+        group.deliver();
+    }
+
+    fn line_reset(&self) {
+        self.reset_block();
+    }
+}
+
 impl RegBlock for Window {
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
+    }
+
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         Ok(self.group().read(self.index, offset, attrs))
     }
@@ -719,6 +773,7 @@ impl Pio {
         let window = Arc::new(Window {
             group: Mutex::with_rank(LockRank::LEAF, Arc::clone(&group)),
             index,
+            reset: ResetInput::new(),
         });
         let region = Arc::new(Region::io(
             "pio",
@@ -783,17 +838,8 @@ impl Device for Pio {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        // Every kind. The tick is the group's cursor in its domain, the pin
-        // levels are the outside world's, and both stay.
-        let group = self.window.group();
-        let b = self.window.index;
-        {
-            let mut g = group.state.lock();
-            g.core.reset_block(b);
-            g.invalidate();
-            group.republish(&mut g);
-        }
-        group.deliver();
+        // Every kind.
+        self.window.reset_block();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -823,6 +869,10 @@ impl Device for Pio {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        resetin::sink(&self.window, port, sources)
     }
 
     fn export(&self, which: ExportId) -> Option<Export> {
@@ -983,7 +1033,8 @@ pub fn schemas() -> Vec<ClassSchema> {
         .region("")
         .region("regs")
         .port_bank(TX_DREQ_PREFIX, PortDir::Out, SMS as u32)
-        .port_bank(RX_DREQ_PREFIX, PortDir::Out, SMS as u32);
+        .port_bank(RX_DREQ_PREFIX, PortDir::Out, SMS as u32)
+        .port(resetin::RESET_PIN, PortDir::In);
     for pin in IRQ_PINS {
         schema = schema.port(pin, PortDir::Out);
     }

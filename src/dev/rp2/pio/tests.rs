@@ -1507,3 +1507,57 @@ fn an_irq_wait_loop_is_an_event_each_time_round() {
     assert_eq!(irq0.rises(), 5);
     assert_eq!(sm(&dev, 0).pc, 3);
 }
+
+
+#[test]
+fn the_resets_line_resets_one_block_and_leaves_its_neighbours_running() {
+    use crate::dev::rp2::resetin::testkit as line;
+
+    let io = io_bank0::with_pins(30);
+    let pio0 = Pio::with_index(0);
+    let pio1 = Pio::with_index(1);
+    assert!(pio1.join(&pio0.group()));
+    assert!(pio0.attach(io.bank()));
+    mux(&io, 7, FUNCSEL_PIO0);
+    let pin = line::released(&pio0);
+    let (_w, irq0) = watch(&pio0, "irq0");
+
+    // PIO0 drives GPIO7 high and raises its flag 0; PIO1 counts.
+    let program = [set(S_PINDIRS, 1), set(PINS, 1), irq_set(0), jmp(ALWAYS, 3)];
+    let start = |dev: &Pio| {
+        load(dev, &program);
+        wr(dev, sm_reg(0, SM_PINCTRL), pinctrl(0, 0, 7, 1));
+        wr(dev, SET_ALIAS + IRQ0_INTE, 1 << 8);
+        enable(dev, 1);
+    };
+    start(&pio0);
+    load(&pio1, &[jmp(X_DEC, 0)]);
+    enable(&pio1, 1);
+    tx(&pio0, 2, 0xdead_beef);
+    run(&pio0, 10);
+    assert!(io.bank().pin_level(7) && irq0.is_high());
+    assert_eq!(rd(&pio0, FLEVEL), 1 << 16);
+    let counted = sm(&pio1, 0).x;
+
+    // `reset_block(RESET_PIO0)`.
+    line::set(&pin, true);
+    assert!(!io.bank().pin_level(7), "the pad output is gone");
+    assert!(!irq0.is_high());
+    assert_eq!(line::rd(&pio0, FSTAT), 0, "a held block reads zero");
+    line::wr(&pio0, SET_ALIAS + CTRL, 1);
+    run(&pio0, 10);
+    assert_eq!(sm(&pio0, 0).pc, 0, "and runs nothing");
+    // The block next door is in the same group and a different reset.
+    assert_eq!(sm(&pio1, 0).x, counted.wrapping_sub(10));
+    assert_eq!(rd(&pio1, CTRL), 1);
+
+    line::set(&pin, false);
+    line::assert_reset_registers(&pio0, &Pio::with_index(0));
+    assert_eq!(rd(&pio0, CTRL), 0);
+    assert_eq!(rd(&pio0, FSTAT), 0x0f00_0f00);
+    assert_eq!(rd(&pio0, sm_reg(0, SM_INSTR)), 0, "the program is gone");
+    // The pin binding survived: the same program drives the pin again.
+    start(&pio0);
+    run(&pio0, 3);
+    assert!(io.bank().pin_level(7) && irq0.is_high());
+}

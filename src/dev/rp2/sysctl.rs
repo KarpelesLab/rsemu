@@ -14,6 +14,12 @@
 //! ([`alias`](super::alias)); a hole inside a block reads zero and ignores a
 //! write.
 //!
+//! `rp.busctrl` and `rp.tbman` have a `reset` input for their `RESETS` bits
+//! (1 and 22; [`resetin`](super::resetin)): the line's rising edge puts the
+//! register file back to its reset values, and a held block reads zero —
+//! `TBMAN.PLATFORM` included. The other three have no bit in `RESETS` and
+//! no pin.
+//!
 //! # `rp.psm`
 //!
 //! One bit per power-on stage, `PROC_COLD` (0) to `PROC1` (24). Every stage
@@ -80,13 +86,15 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind};
+use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Result};
 use crate::core::props::Props;
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
+use crate::core::wire::WireId;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
 use crate::machine::validate::ClassSchema;
 
@@ -198,6 +206,11 @@ impl Kind {
             Kind::Tbman => 0,
             Kind::GlitchDetector => idx(GD_TRIG_STATUS) + 1,
         }
+    }
+
+    /// Whether `RESETS.RESET` has a bit for the block.
+    fn resettable(self) -> bool {
+        matches!(self, Kind::Busctrl | Kind::Tbman)
     }
 
     /// The register file out of reset.
@@ -330,6 +343,18 @@ impl Kind {
 struct Registers {
     kind: Kind,
     words: Mutex<Words>,
+    /// The `RESETS` line, for the two kinds that have one.
+    reset: ResetInput,
+}
+
+impl Resettable for Registers {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn line_reset(&self) {
+        *self.words.lock() = self.kind.power_on();
+    }
 }
 
 impl RegBlock for Registers {
@@ -339,6 +364,10 @@ impl RegBlock for Registers {
 
     fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
         self.kind.write(&mut self.words.lock(), offset, wdata, op)
+    }
+
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
     }
 }
 
@@ -375,6 +404,7 @@ impl Sysctl {
         let regs = Arc::new(Registers {
             kind,
             words: Mutex::with_rank(LockRank::DEVICE, kind.power_on()),
+            reset: ResetInput::new(),
         });
         let region = Arc::new(Region::io(
             name,
@@ -428,6 +458,15 @@ impl Device for Sysctl {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        // RESETS has a bit for BUSCTRL (1) and TBMAN (22) and none for the
+        // other three.
+        if !self.regs.kind.resettable() {
+            return None;
+        }
+        resetin::sink(&self.regs, port, sources)
     }
 }
 
@@ -523,8 +562,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     vec![
         ClassSchema::new(PSM.name).region("").region("regs"),
         ClassSchema::new(ACCESSCTRL.name).region("").region("regs"),
-        ClassSchema::new(BUSCTRL.name).region("").region("regs"),
-        ClassSchema::new(TBMAN.name).region("").region("regs"),
+        resetin::port(ClassSchema::new(BUSCTRL.name).region("").region("regs")),
+        resetin::port(ClassSchema::new(TBMAN.name).region("").region("regs")),
         ClassSchema::new(GLITCH_DETECTOR.name)
             .region("")
             .region("regs"),
@@ -535,6 +574,46 @@ pub fn schemas() -> Vec<ClassSchema> {
 mod tests {
     use super::*;
     use crate::core::space::MemOps;
+    use crate::dev::rp2::resetin::testkit as line;
+
+    #[test]
+    fn the_resets_line_reaches_busctrl_and_tbman_and_no_other_kind() {
+        for kind in [Kind::Psm, Kind::Accessctrl, Kind::GlitchDetector] {
+            assert!(Sysctl::with_kind(kind).sink("reset", &[]).is_none());
+        }
+        let rd = |dev: &Sysctl, offset: u64| {
+            let mut word = [0u8; 4];
+            Aliased(Arc::clone(&dev.regs))
+                .read(offset, &mut word, MemAttrs::DEFAULT)
+                .unwrap();
+            u32::from_le_bytes(word)
+        };
+        let wr = |dev: &Sysctl, offset: u64, value: u32| {
+            Aliased(Arc::clone(&dev.regs))
+                .write(offset, &value.to_le_bytes(), MemAttrs::DEFAULT)
+                .unwrap();
+        };
+
+        let bus = Sysctl::with_kind(Kind::Busctrl);
+        wr(&bus, BUS_PRIORITY, 0x1111);
+        let pin = line::wire(&bus);
+        // Held: deaf, and the registers are already back.
+        assert_eq!(rd(&bus, BUS_PRIORITY_ACK), 0);
+        wr(&bus, BUS_PRIORITY, 0x0101);
+        line::set(&pin, false);
+        assert_eq!(rd(&bus, BUS_PRIORITY), 0);
+        assert_eq!(rd(&bus, BUS_PRIORITY_ACK), 1);
+        assert_eq!(rd(&bus, BUS_PERFCTR0 + 4), BUS_PERFSEL_RESET);
+        wr(&bus, BUS_PRIORITY, 0x0101);
+        line::pulse(&pin);
+        assert_eq!(rd(&bus, BUS_PRIORITY), 0);
+
+        let tbman = Sysctl::with_kind(Kind::Tbman);
+        let pin = line::wire(&tbman);
+        assert_eq!(rd(&tbman, TBMAN_PLATFORM), 0, "held in reset");
+        line::set(&pin, false);
+        assert_eq!(rd(&tbman, TBMAN_PLATFORM), TBMAN_PLATFORM_ASIC);
+    }
 
     const XOR: u64 = 0x1000;
     const SET: u64 = 0x2000;

@@ -78,7 +78,16 @@
 //!   equation.
 //! * `RROBIN` advances `AINSEL` to the next set bit above it, wrapping
 //!   (§12.4.3.3's worked example).
-//! * The pads' digital input-enable and the RESETS line have no effect.
+//! * The pads' digital input-enable has no effect.
+//!
+//! # The `RESETS` line
+//!
+//! `reset` is the input for `RESETS.RESET.ADC` (bit 0;
+//! [`resetin`](super::resetin)), which `adc_init` pulses. Its rising edge
+//! puts `CS`, `FCS`, `DIV`, `INTE` and `INTF` back to their reset values,
+//! empties the FIFO, abandons a conversion in progress and drops `irq` and
+//! `dreq`; a held block reads zero and drops writes. What the inputs and the
+//! temperature sensor *read* is the outside world's and is not touched.
 //!
 //! Sources: the RP2350 datasheet §12.4; pico-sdk `hardware/regs/adc.h` and
 //! `hardware_adc` (BSD-3-Clause). No emulator source of any licence was
@@ -92,15 +101,18 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::{Level, WireSource};
+use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
@@ -383,6 +395,8 @@ struct Registers {
     tick: AtomicU64,
     next_event: AtomicU64,
     lazy: LazyLink,
+    /// The `RESETS` line.
+    reset: ResetInput,
 }
 
 impl fmt::Debug for Registers {
@@ -545,7 +559,45 @@ impl Registers {
     }
 }
 
+impl Registers {
+    /// Every register back to its reset value, for a machine reset or the
+    /// `RESETS` line. Called with no lock held.
+    fn reset_registers(&self) {
+        // The cursor is this device's place in its domain, not chip state;
+        // the levels are the outside world's, and a reset does not move them.
+        {
+            let mut state = self.state.lock();
+            let (tick, mv, temp_mc) = (state.tick, state.mv, state.temp_mc);
+            *state = State::power_on(&self.config);
+            state.tick = tick;
+            state.mv = mv;
+            state.temp_mc = temp_mc;
+            self.republish(&state);
+        }
+        self.refresh_outputs();
+    }
+}
+
+impl Resettable for Registers {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn before_reset_change(&self) {
+        // Whatever the block was doing up to this instant, it did.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
+    fn line_reset(&self) {
+        self.reset_registers();
+    }
+}
+
 impl RegBlock for Registers {
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
+    }
+
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         self.sync(attrs);
         let value = self.read_register(offset, attrs);
@@ -622,6 +674,7 @@ impl Adc {
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
+            reset: ResetInput::new(),
         });
         let region = Arc::new(Region::io(
             "adc",
@@ -674,18 +727,7 @@ impl Device for Adc {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        // The cursor is this device's place in its domain, not chip state;
-        // the levels are the outside world's, and a reset does not move them.
-        {
-            let mut state = self.regs.state.lock();
-            let (tick, mv, temp_mc) = (state.tick, state.mv, state.temp_mc);
-            *state = State::power_on(&self.regs.config);
-            state.tick = tick;
-            state.mv = mv;
-            state.temp_mc = temp_mc;
-            self.regs.republish(&state);
-        }
-        self.regs.refresh_outputs();
+        self.regs.reset_registers();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -766,6 +808,10 @@ impl Device for Adc {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        resetin::sink(&self.regs, port, sources)
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
@@ -920,7 +966,8 @@ pub fn schemas() -> Vec<ClassSchema> {
         .region("")
         .region("regs")
         .port(IRQ_PIN, PortDir::Out)
-        .port(DREQ_PIN, PortDir::Out);
+        .port(DREQ_PIN, PortDir::Out)
+        .port(resetin::RESET_PIN, PortDir::In);
     for n in 0..MAX_CHANNELS {
         schema = schema
             .prop(PropSchema::new(format!("channel{n}-mv"), ValueKind::Uint).range(0, 100_000));
@@ -1147,5 +1194,38 @@ mod tests {
         let schema = &schemas()[0];
         assert_eq!(schema.port_named(DREQ_PIN).map(|p| p.dir), Some(PortDir::Out));
         assert_eq!(schema.port_named(IRQ_PIN).map(|p| p.dir), Some(PortDir::Out));
+    }
+
+
+    #[test]
+    fn the_resets_line_restores_the_registers_and_spares_the_levels() {
+        use crate::dev::rp2::resetin::testkit as line;
+
+        let dev = Adc::new(&Props::new().with("channel0-mv", 1650u64)).unwrap();
+        let (_w, irq) = watch(&dev, IRQ_PIN);
+        let pin = line::released(&dev);
+        write(&dev, CS, CS_EN);
+        write(&dev, DIV, 0x1234);
+        write(&dev, FCS, FCS_EN);
+        write(&dev, INTE, 1);
+        write(&dev, INTF, 1);
+        write(&dev, SET + CS, CS_START_ONCE);
+        run(&dev, 10);
+        assert!(irq.is_high());
+
+        // `reset_block(RESET_ADC)`, in the middle of a conversion.
+        line::set(&pin, true);
+        assert!(!irq.is_high());
+        assert_eq!(Device::next_event_tick(&dev), None, "nothing converting");
+        assert_eq!(line::rd(&dev, CS), 0, "a held block reads zero");
+        line::wr(&dev, CS, CS_EN);
+        run(&dev, 2 * CONVERSION_CYCLES);
+
+        line::set(&pin, false);
+        line::assert_reset_registers(&dev, &Adc::default());
+        // The input is the outside world's, and the ADC works again.
+        assert_eq!(dev.millivolts(0), Some(1650));
+        write(&dev, CS, CS_EN);
+        assert_eq!(adc_read(&dev), (2048, CONVERSION_CYCLES));
     }
 }

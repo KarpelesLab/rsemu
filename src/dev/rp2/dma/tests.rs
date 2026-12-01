@@ -697,3 +697,45 @@ fn the_class_is_registrable_and_agrees_with_its_schema() {
     assert_eq!(schema.port_named("irq3").map(|p| p.dir), Some(PortDir::Out));
     assert!(schema.port_named("irq4").is_none());
 }
+
+
+#[test]
+fn the_resets_line_stops_every_channel_and_restores_the_registers() {
+    use crate::dev::rp2::resetin::testkit as line;
+
+    let rig = Rig::new();
+    let (_w, irq0) = watch(&rig.dma, "irq0");
+    let pin = line::released(&rig.dma);
+    rig.fill(RAM, &[7; 64]);
+    rig.dma.set_request(3, Level::High);
+    rig.w(TIMER0, (1 << 16) | 4);
+    rig.w(INTE0, 1 << 1);
+    rig.w(INTF0, 1 << 1);
+    rig.w(SNIFF_CTRL, SNIFF_EN);
+    rig.w(SECCFG_MISC, 0x155);
+    rig.start(0, ctrl(0, TREQ_PERMANENT, 0) | INCR, RAM + 0x100, RAM, 32);
+    rig.dma.pump(10);
+    assert!(rig.busy(0) && irq0.is_high());
+    assert_eq!(rig.bytes(RAM + 0x100, 12), [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 0, 0]);
+
+    // `reset_block(RESET_DMA)`, ten transfers into thirty-two.
+    line::set(&pin, true);
+    assert!(!irq0.is_high());
+    assert_eq!(Device::next_event_tick(&rig.dma), None, "no channel is busy");
+    assert_eq!(line::rd(&rig.dma, N_CHANNELS), 0, "a held block reads zero");
+    line::wr(&rig.dma, ch(0, CTRL_TRIG), ctrl(0, TREQ_PERMANENT, 0) | INCR);
+    rig.dma.pump(100);
+    assert_eq!(rig.bytes(RAM + 0x10a, 4), [0; 4], "and masters nothing");
+
+    line::set(&pin, false);
+    assert_eq!(*rig.dma.shared.state.lock(), State::RESET);
+    line::assert_reset_registers(&rig.dma, &Dma::default());
+    assert_eq!(rig.r(N_CHANNELS), 16);
+    assert_eq!(rig.r(SECCFG_MISC), 0x3ff);
+    // The request levels are the peripherals', and the bus is still there.
+    assert!(rig.dma.shared.dreq[3].load(Ordering::Relaxed));
+    rig.start(5, ctrl(0, TREQ_PERMANENT, 5) | INCR, RAM + 0x200, RAM, 8);
+    rig.dma.pump(8);
+    assert!(!rig.busy(5));
+    assert_eq!(rig.bytes(RAM + 0x200, 8), [7; 8]);
+}

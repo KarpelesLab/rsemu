@@ -32,9 +32,17 @@
 //!   set by themselves; `INTF` is the only way to raise the interrupt.
 //! * A post divider of zero is undefined on the part and gives no output
 //!   here. `PWR.DSMPD` is storage.
-//! * The `RESETS` line is not wired (see [`resets`](crate::dev::rp2::resets)):
-//!   `pll_init` resets the block and then writes every register it relies
-//!   on, so nothing it does depends on that.
+//!
+//! # The `RESETS` line
+//!
+//! `reset` is the input for `RESETS.RESET.PLL_SYS`/`PLL_USB` (bits 14 and
+//! 15; [`resetin`](crate::dev::rp2::resetin)), which `pll_init` pulses before
+//! it programs anything. Its rising edge puts every register back to its
+//! reset value — powered down, so **the output stops** and the clock
+//! generators are told so — and drops `irq`; a held block reads zero (so
+//! `CS.LOCK` reads clear, which is what `pll_init`'s "already configured?"
+//! check sees on a first boot) and drops writes. A generator still running
+//! from a PLL that is reset loses its clock, as it does on the part.
 //!
 //! Sources: the RP2350 datasheet §8.6; pico-sdk `hardware/regs/pll.h` and
 //! `hardware_pll/pll.c` (BSD-3-Clause) for the masks and for what firmware
@@ -46,14 +54,17 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::core::clock::Rational;
-use crate::core::device::{Device, DeviceClass, Export, ExportId, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, RealizeCtx, ResetKind, SinkPin,
+};
 use crate::core::error::{BusError, Result};
 use crate::core::props::Props;
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
-use crate::core::wire::WireSource;
+use crate::core::wire::{WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::dev::rp2::clksrc::{self, ClockSource, IRQ_PIN, IrqOut, STOPPED};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir};
@@ -151,6 +162,19 @@ struct Registers {
     state: Mutex<State>,
     source: Arc<ClockSource>,
     irq: IrqOut,
+    /// The `RESETS` line.
+    reset: ResetInput,
+}
+
+impl Resettable for Registers {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn line_reset(&self) {
+        *self.state.lock() = State::POWER_ON;
+        self.refresh();
+    }
 }
 
 impl Registers {
@@ -163,6 +187,10 @@ impl Registers {
 }
 
 impl RegBlock for Registers {
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
+    }
+
     fn read_reg(&self, offset: u64, _attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         let state = *self.state.lock();
         Ok(match offset {
@@ -234,6 +262,7 @@ impl Default for Pll {
             state: Mutex::with_rank(LockRank::DEVICE, State::POWER_ON),
             source: ClockSource::new(STOPPED),
             irq: IrqOut::new(),
+            reset: ResetInput::new(),
         });
         let region = Arc::new(Region::io(
             "pll",
@@ -285,6 +314,10 @@ impl Device for Pll {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        resetin::sink(&self.regs, port, sources)
     }
 
     fn export(&self, which: ExportId) -> Option<Export> {
@@ -342,7 +375,8 @@ pub fn schemas() -> Vec<ClassSchema> {
         ClassSchema::new(CLASS_NAME)
             .region("")
             .region("regs")
-            .port(IRQ_PIN, PortDir::Out),
+            .port(IRQ_PIN, PortDir::Out)
+            .port(resetin::RESET_PIN, PortDir::In),
     ]
 }
 
@@ -450,5 +484,40 @@ pub(crate) mod tests {
         Device::reset(&pll, ResetKind::Cold);
         assert_eq!(*pll.regs.state.lock(), State::POWER_ON);
         assert!(pll.source().rate().is_zero());
+    }
+
+
+    #[test]
+    fn the_resets_line_powers_the_pll_down_and_stops_its_output() {
+        use crate::dev::rp2::resetin::testkit as line;
+
+        let pll = Pll::default();
+        let (_wire, irq) = watch_irq(&pll);
+        // Held from the first cycle, as on the chip: `pll_init` reads `CS`
+        // to see whether the PLL is already configured, and gets zero.
+        let pin = line::wire(&pll);
+        assert_eq!(line::rd(&pll, CS), 0);
+        line::wr(&pll, FBDIV_INT, 125);
+        line::set(&pin, false);
+        assert_eq!(read(&pll, FBDIV_INT), 0, "the held write was dropped");
+        assert_eq!(read(&pll, CS), 1);
+
+        sdk_pll_init(&pll, 1, 125, 5, 2);
+        write(&pll, INTE, 1, AliasOp::Write);
+        write(&pll, INTF, 1, AliasOp::Write);
+        assert!(irq.is_high());
+        assert_eq!(pll.source().rate(), Rational::new(25, 2).unwrap());
+
+        // `reset_block(RESET_PLL_SYS)`.
+        line::set(&pin, true);
+        assert!(!irq.is_high());
+        assert!(pll.source().rate().is_zero(), "no output from a PLL in reset");
+        line::set(&pin, false);
+        line::assert_reset_registers(&pll, &Pll::default());
+        assert_eq!(read(&pll, PWR), 0x2d);
+        assert_eq!(read(&pll, PRIM), 0x0007_7000);
+        // And `pll_init` brings it back.
+        sdk_pll_init(&pll, 1, 100, 5, 5);
+        assert_eq!(pll.source().rate(), Rational::integer(4));
     }
 }

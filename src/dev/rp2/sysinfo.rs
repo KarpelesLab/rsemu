@@ -11,6 +11,16 @@
 //!
 //! Every write is ignored, through any alias.
 //!
+//! # Held in reset
+//!
+//! The block has a `reset` input for `RESETS.RESET.SYSINFO` (bit 21;
+//! [`resetin`](super::resetin)). There is no register state for it to reset,
+//! but a held block **reads zero**, which is exactly what erratum RP2350-E23
+//! describes: the A2 boot ROM never releases SYSINFO (its release mask is
+//! TRNG and SHA256; A3 added SYSINFO), so `PACKAGE_SEL` read through the A2
+//! ROM's PICOBOOT `GET_INFO` is zero. With the line wired, an A2 ROM here
+//! sees the same until firmware releases the block.
+//!
 //! # Which revision
 //!
 //! `CHIP_ID.REVISION` pairs with the boot ROM the machine loads: A2 silicon
@@ -33,12 +43,16 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
 use crate::core::error::{BusError, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter};
+use crate::core::wire::WireId;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PropSchema};
 
@@ -58,11 +72,23 @@ const REVISION_SHIFT: u32 = 28;
 const PLATFORM_ASIC: u32 = 1 << 1;
 
 /// What the block reports. Fixed at construction; there is no state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 struct Registers {
     chip_id: u32,
     package_sel: u32,
     gitref: u32,
+    /// The `RESETS` line.
+    reset: ResetInput,
+}
+
+impl Resettable for Registers {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn line_reset(&self) {
+        // Nothing to put back: every register is a constant.
+    }
 }
 
 impl RegBlock for Registers {
@@ -79,6 +105,10 @@ impl RegBlock for Registers {
     fn write_reg(&self, _offset: u64, _wdata: u32, _op: AliasOp, _attrs: MemAttrs) -> MemResult {
         // Every register is read-only.
         Ok(())
+    }
+
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
     }
 }
 
@@ -129,6 +159,7 @@ impl Sysinfo {
             chip_id,
             package_sel: package_sel & 1,
             gitref,
+            reset: ResetInput::new(),
         });
         let region = Arc::new(Region::io(
             "sysinfo",
@@ -168,6 +199,10 @@ impl Device for Sysinfo {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        resetin::sink(&self.regs, port, sources)
     }
 }
 
@@ -228,7 +263,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.sysinfo`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    vec![
+    vec![resetin::port(
         ClassSchema::new(CLASS_NAME)
             .prop(PropSchema::new("chip-id", ValueKind::Uint).range(0, u64::from(u32::MAX)))
             .prop(PropSchema::new("revision", ValueKind::Uint).range(0, 15))
@@ -236,7 +271,7 @@ pub fn schemas() -> Vec<ClassSchema> {
             .prop(PropSchema::new("gitref", ValueKind::Uint).range(0, u64::from(u32::MAX)))
             .region("")
             .region("regs"),
-    ]
+    )]
 }
 
 #[cfg(test)]
@@ -295,6 +330,28 @@ mod tests {
         let saved = Sysinfo::with_values(0x3000_4927, 1, 7);
         let restored = Sysinfo::with_values(0x3000_4927, 1, 7);
         crate::dev::rp2::round_trip(&saved, &restored);
-        assert_eq!(*saved.regs, *restored.regs);
+        assert_eq!(saved.chip_id(), restored.chip_id());
+        assert_eq!(read(&restored, GITREF_RP2350), 7);
+    }
+
+    #[test]
+    fn a_block_held_in_reset_reads_zero() {
+        use crate::dev::rp2::resetin::testkit as line;
+
+        // RP2350-E23: PACKAGE_SEL "is read as zero" while SYSINFO is in reset.
+        let dev = Sysinfo::new(&Props::new()).unwrap();
+        let ops = Aliased(Arc::clone(&dev.regs));
+        let rd = |offset: u64| {
+            let mut word = [0u8; 4];
+            ops.read(offset, &mut word, MemAttrs::DEFAULT).unwrap();
+            u32::from_le_bytes(word)
+        };
+        assert_eq!(rd(PACKAGE_SEL), 1, "no wire, no reset");
+        let pin = line::wire(&dev);
+        assert_eq!(rd(PACKAGE_SEL), 0);
+        assert_eq!(rd(CHIP_ID), 0);
+        line::set(&pin, false);
+        assert_eq!(rd(PACKAGE_SEL), 1);
+        assert_eq!(rd(CHIP_ID), 0x2000_4927);
     }
 }

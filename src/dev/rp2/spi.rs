@@ -114,10 +114,20 @@
 //!   Motorola format and `SSPFSS` behaves as with `SPH` clear.
 //! * In loopback (`LBM`) the transmit shifter feeds the receive shifter and
 //!   nothing reaches the bus or `SSPFSS`.
-//! * The RESETS line is not wired (see [`resets`](super::resets)):
-//!   `spi_init`'s reset/unreset leaves the registers as they were.
 //! * Clearing `SSE` mid-frame lets that frame finish and starts no other;
 //!   the FIFOs keep their contents.
+//!
+//! # The `RESETS` line
+//!
+//! `reset` is the input for `RESETS.RESET.SPI0`/`SPI1` (bits 18 and 19;
+//! [`resetin`](super::resetin)), which `spi_init` pulses before it programs
+//! anything. Its rising edge is made after the controller has caught up, and
+//! then puts every register back to its reset value, empties both FIFOs,
+//! abandons a frame in flight, releases `SSPFSS` if it was asserted (the
+//! target sees its chip select go high) and drops `irq` and both DMA
+//! requests; a held block reads zero and drops writes. The bus binding and
+//! the targets on it are not the block's, and the `csnN` levels are other
+//! devices' outputs: all stay.
 //!
 //! Sources: Arm DDI 0194 (PrimeCell SSP PL022 TRM) and the RP2350 datasheet
 //! §12.3, which reproduces its register descriptions, and §2.1.3 for the
@@ -144,6 +154,7 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
 
@@ -484,6 +495,8 @@ struct Shared {
     tick: AtomicU64,
     next_event: AtomicU64,
     lazy: LazyLink,
+    /// The `RESETS` line.
+    reset: ResetInput,
 }
 
 impl fmt::Debug for Shared {
@@ -620,7 +633,49 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Every register back to its reset value, for a machine reset or the
+    /// `RESETS` line. Called with no lock held.
+    fn reset_registers(&self) {
+        let held = {
+            let mut state = self.state.lock();
+            let held = state.fss_low;
+            // The chip-select inputs are levels other devices drive.
+            *state = State {
+                tick: state.tick,
+                csn_low: state.csn_low,
+                ..State::power_on()
+            };
+            self.republish(&state);
+            held
+        };
+        if held {
+            self.release_fss();
+        }
+        self.refresh_outputs();
+    }
+}
+
+impl Resettable for Shared {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn before_reset_change(&self) {
+        // Whatever the block was doing up to this instant, it did.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
+    fn line_reset(&self) {
+        self.reset_registers();
+    }
+}
+
 impl RegBlock for Shared {
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
+    }
+
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         if attrs.debug {
             // Answered from where the device stands; a debug read changes
@@ -722,6 +777,7 @@ impl Spi {
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NEVER),
             lazy: LazyLink::new(),
+            reset: ResetInput::new(),
         });
         let region = Arc::new(Region::io(
             "spi",
@@ -748,22 +804,7 @@ impl Device for Spi {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        let held = {
-            let mut state = self.shared.state.lock();
-            let held = state.fss_low;
-            // The chip-select inputs are levels other devices drive.
-            *state = State {
-                tick: state.tick,
-                csn_low: state.csn_low,
-                ..State::power_on()
-            };
-            self.shared.republish(&state);
-            held
-        };
-        if held {
-            self.shared.release_fss();
-        }
-        self.shared.refresh_outputs();
+        self.shared.reset_registers();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -852,6 +893,9 @@ impl Device for Spi {
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        if let Some(pin) = resetin::sink(&self.shared, port, sources) {
+            return Some(pin);
+        }
         let index = port_index(port, CSN_PREFIX, MAX_CHIP_SELECTS as u32)?;
         let pin = Arc::new(CsPin {
             owner: Arc::downgrade(&self.shared),
@@ -967,7 +1011,8 @@ pub fn schemas() -> Vec<ClassSchema> {
             .port(IRQ_PIN, PortDir::Out)
             .port(TX_DREQ_PIN, PortDir::Out)
             .port(RX_DREQ_PIN, PortDir::Out)
-            .port_bank(CSN_PREFIX, PortDir::In, MAX_CHIP_SELECTS as u32),
+            .port_bank(CSN_PREFIX, PortDir::In, MAX_CHIP_SELECTS as u32)
+            .port(resetin::RESET_PIN, PortDir::In),
     ]
 }
 
@@ -1393,5 +1438,48 @@ mod tests {
         Device::reset(&restored, ResetKind::Cold);
         assert_eq!(rd(&restored, SSPSR), 0x3);
         assert_eq!(rd(&restored, SSPCR1), 0);
+    }
+
+
+    #[test]
+    fn the_resets_line_abandons_the_frame_and_restores_the_registers() {
+        use crate::dev::rp2::resetin::testkit as line;
+
+        let (dev, echo) = board(Some(0));
+        let (_wi, irq) = watch(&dev, IRQ_PIN);
+        let (_wt, tx) = watch(&dev, TX_DREQ_PIN);
+        let pin = line::released(&dev);
+        spi_init(&dev, 2, 3);
+        wr(&dev, SSPIMSC, 0x8);
+        wr(&dev, SSPDR, 0x11);
+        wr(&dev, SSPDR, 0x22);
+        tick(&dev, FRAME / 2);
+        assert_eq!(echo.take(), [Event::Select(true), Event::Word(0x11)]);
+        assert!(irq.is_high() && tx.is_high());
+
+        // `reset_block(RESET_SPI0)`, half-way through a frame.
+        line::set(&pin, true);
+        assert_eq!(echo.take(), [Event::Select(false)], "SSPFSS is released");
+        assert!(!irq.is_high() && !tx.is_high());
+        assert_eq!(Device::next_event_tick(&dev), None, "no frame in flight");
+        assert_eq!(line::rd(&dev, SSPSR), 0, "a held block reads zero");
+        assert_eq!(line::rd(&dev, 0xfe0), 0, "the identification too");
+        line::wr(&dev, SSPDR, 0x33);
+        tick(&dev, 4 * FRAME);
+        assert_eq!(echo.take(), [], "and sends nothing");
+
+        line::set(&pin, false);
+        line::assert_reset_registers(&dev, &board(None).0);
+        assert_eq!(rd(&dev, SSPSR), 0x3);
+        assert_eq!(rd(&dev, SSPCPSR), 0);
+        // The bus and its target are still there: `spi_init` and a transfer.
+        spi_init(&dev, 2, 3);
+        wr(&dev, SSPDR, 0x44);
+        tick(&dev, FRAME);
+        assert_eq!(
+            echo.take(),
+            [Event::Select(true), Event::Word(0x44), Event::Select(false)]
+        );
+        assert_eq!(rd(&dev, SSPDR), 0xee, "what the target held: !0x11");
     }
 }

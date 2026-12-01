@@ -61,9 +61,19 @@
 //! * The transmit interrupt is a level — FIFO at or below its trigger — where
 //!   hardware raises it on the *transition*. Enabling `TXIM` on an idle UART
 //!   interrupts at once.
-//! * The RESETS line is not wired (see [`resets`](super::resets)):
-//!   `uart_init`'s reset/unreset leaves the registers as they were.
 //! * No modem lines, no break, parity or framing errors.
+//!
+//! # The `RESETS` line
+//!
+//! `reset` is the input for `RESETS.RESET.UART0`/`UART1` (bits 26 and 27;
+//! [`resetin`](super::resetin)), which `uart_init` pulses before it programs
+//! anything. Its rising edge is the PL011's own reset: every register back
+//! to its reset value, both FIFOs emptied — a byte the host had not yet
+//! taken is lost with them — and `irq` and both DMA requests dropped. While
+//! the line is high the block reads zero, drops writes and **takes nothing
+//! from the host**: a character that arrives waits in the port for the
+//! receiver to exist again. The character port itself is the host's and is
+//! not touched.
 //!
 //! # DMA requests
 //!
@@ -94,16 +104,19 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{Budget, Consumed};
 use crate::core::space::{MemAttrs, MemOps, MemResult, Region, RegionKind, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter};
 use crate::core::sync::{LockRank, Mutex};
-use crate::core::wire::{Level, WireSource};
+use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::arm::pl011::Pl011;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::host::chardev::CharDevice;
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
@@ -138,7 +151,11 @@ const PERIPHID2_R1P5: u32 = 0x34;
 /// The interposer: whole-register accesses forwarded to the PL011's own
 /// register file, with an alias write turned into a read-modify-write.
 struct Interposer {
+    /// The PL011 itself, for the reset line to reset.
+    dev: Arc<Pl011>,
     pl011: Arc<dyn MemOps>,
+    /// The `RESETS` line.
+    reset: ResetInput,
     /// `tx-dreq` and `rx-dreq`, at `WIRE` rank so they nest under anything.
     dreq: Mutex<[Option<WireSource>; 2]>,
 }
@@ -211,12 +228,29 @@ impl RegBlock for Interposer {
         self.refresh_dreq();
         Ok(())
     }
+
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
+    }
+}
+
+impl Resettable for Interposer {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn line_reset(&self) {
+        // The PL011's reset is its registers and FIFOs and nothing of the
+        // host's: exactly what the line reaches.
+        self.dev.reset(ResetKind::Cold);
+        self.refresh_dreq();
+    }
 }
 
 /// An RP2350 UART: a [`Pl011`] behind the atomic-alias bus interposer.
 #[derive(Debug)]
 pub struct Uart {
-    pl011: Pl011,
+    pl011: Arc<Pl011>,
     interposer: Arc<Interposer>,
     region: RegionRef,
 }
@@ -258,8 +292,11 @@ impl Uart {
                 });
             }
         };
+        let pl011 = Arc::new(pl011);
         let interposer = Arc::new(Interposer {
+            dev: Arc::clone(&pl011),
             pl011: ops,
+            reset: ResetInput::new(),
             dreq: Mutex::with_rank(LockRank::WIRE, [const { None }; 2]),
         });
         let region = Arc::new(Region::io(
@@ -334,7 +371,16 @@ impl Device for Uart {
         self.pl011.is_runnable()
     }
 
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        resetin::sink(&self.interposer, port, sources)
+    }
+
     fn run(&self, budget: Budget) -> Consumed {
+        if self.interposer.reset.held() {
+            // A UART held in reset has no receiver to fill and nothing to
+            // retry: what the host sent waits in the port.
+            return Consumed::new(budget.ticks);
+        }
         let consumed = self.pl011.run(budget);
         // The host may have delivered a byte, or taken one that was held.
         self.interposer.refresh_dreq();
@@ -396,7 +442,8 @@ pub fn schemas() -> Vec<ClassSchema> {
             .region("regs")
             .port(IRQ_PIN, PortDir::Out)
             .port(TX_DREQ_PIN, PortDir::Out)
-            .port(RX_DREQ_PIN, PortDir::Out),
+            .port(RX_DREQ_PIN, PortDir::Out)
+            .port(resetin::RESET_PIN, PortDir::In),
     ]
 }
 
@@ -688,5 +735,59 @@ mod tests {
         Device::reset(&restored, ResetKind::Cold);
         assert_eq!(peek(&restored, UARTCR), 0x300);
         assert_eq!(peek(&restored, UARTIBRD), 0);
+    }
+
+    #[test]
+    fn the_resets_line_is_the_pl011s_reset_and_holds_the_receiver_off() {
+        use crate::dev::rp2::resetin::testkit as line;
+        use crate::dev::rp2::tickin::probe::watch;
+
+        let (uart, port) = wired();
+        let (_wi, irq) = watch(&uart, IRQ_PIN);
+        let (_wt, tx) = watch(&uart, TX_DREQ_PIN);
+        let pin = line::released(&uart);
+        uart_init(&uart);
+        // RXIM | RTIM, as `uart_set_irqs_enabled` sets them.
+        poke(&uart, SET + UARTIMSC, (1 << 4) | (1 << 6));
+        port.feed(b"abc");
+        Device::run(&uart, Budget::of(1));
+        assert!(irq.is_high() && tx.is_high());
+
+        // `reset_block(RESET_UART1)`.
+        line::set(&pin, true);
+        assert!(!irq.is_high() && !tx.is_high(), "its outputs drop");
+        assert_eq!(peek(&uart, UARTCR), 0, "a held block reads zero");
+        assert_eq!(peek(&uart, UARTPERIPHID2), 0, "all of it");
+        poke(&uart, UARTIBRD, 99);
+        poke(&uart, UARTDR, u32::from(b'!'));
+        // The host's bytes wait in the port: there is no receiver.
+        port.feed(b"de");
+        Device::run(&uart, Budget::of(1));
+        assert_eq!(port.pending_input(), 2);
+        assert_eq!(port.drain(), b"".to_vec(), "and nothing was sent");
+
+        // `unreset_block_wait`.
+        line::set(&pin, false);
+        for (offset, reset) in [
+            (UARTFR, 0x90),
+            (UARTIBRD, 0),
+            (UARTFBRD, 0),
+            (UARTLCR_H, 0),
+            (UARTCR, 0x300),
+            (UARTIFLS, 0x12),
+            (UARTIMSC, 0),
+            // The PL011 model's level-triggered TXRIS: an empty FIFO.
+            (UARTRIS, 0x20),
+            (UARTMIS, 0),
+            (UARTDMACR, 0),
+        ] {
+            assert_eq!(peek(&uart, offset), reset, "reset of {offset:#x}");
+        }
+        // The port survived, and the UART works again.
+        uart_init(&uart);
+        poke(&uart, UARTDR, u32::from(b'k'));
+        assert_eq!(port.drain(), b"k".to_vec());
+        Device::run(&uart, Budget::of(1));
+        assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'd'));
     }
 }

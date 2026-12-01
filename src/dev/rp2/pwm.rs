@@ -96,7 +96,15 @@
 //!   `TOP` counts on to `0xffff`, through zero and up to `TOP` before it
 //!   wraps: the wrap is an equality with `TOP`.
 //! * The divider's phase is kept across `EN` being cleared and set.
-//! * The RESETS line is not wired ([`resets`](super::resets)).
+//!
+//! # The `RESETS` line
+//!
+//! `reset` is the input for `RESETS.RESET.PWM` (bit 16;
+//! [`resetin`](super::resetin)). Its rising edge stops all twelve slices and
+//! puts every `CSR`, `DIV`, `CTR`, `CC` and `TOP`, `EN`, `INTR` and both
+//! `IRQn_INTE`/`INTF` back to their reset values, the latched `TOP`/`CC` and
+//! the dividers' phase with them, and drops both interrupts; a held block
+//! reads zero and drops writes.
 //!
 //! Sources: the RP2350 datasheet §12.5; pico-sdk `hardware/regs/pwm.h` and
 //! `hardware_pwm` (BSD-3-Clause). No emulator source of any licence was
@@ -110,15 +118,16 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind};
+use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::Props;
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::{Level, WireSource};
+use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir};
 
@@ -366,6 +375,8 @@ struct Registers {
     tick: AtomicU64,
     next_event: AtomicU64,
     lazy: LazyLink,
+    /// The `RESETS` line.
+    reset: ResetInput,
 }
 
 impl fmt::Debug for Registers {
@@ -562,7 +573,42 @@ impl Registers {
     }
 }
 
+impl Registers {
+    /// Every register back to its reset value, for a machine reset or the
+    /// `RESETS` line. Called with no lock held.
+    fn reset_registers(&self) {
+        // The cursor is this device's place in its domain, not chip state.
+        {
+            let mut state = self.state.lock();
+            let tick = state.tick;
+            *state = State::RESET;
+            state.tick = tick;
+            self.republish(&state);
+        }
+        self.refresh_irq();
+    }
+}
+
+impl Resettable for Registers {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn before_reset_change(&self) {
+        // Whatever the block was doing up to this instant, it did.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
+    fn line_reset(&self) {
+        self.reset_registers();
+    }
+}
+
 impl RegBlock for Registers {
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
+    }
+
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         self.sync(attrs);
         // Before the state lock: it takes leaf locks of its own.
@@ -670,6 +716,7 @@ impl Default for Pwm {
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
+            reset: ResetInput::new(),
         });
         let region = Arc::new(Region::io(
             "pwm",
@@ -690,15 +737,7 @@ impl Device for Pwm {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        // The cursor is this device's place in its domain, not chip state.
-        {
-            let mut state = self.regs.state.lock();
-            let tick = state.tick;
-            *state = State::RESET;
-            state.tick = tick;
-            self.regs.republish(&state);
-        }
-        self.regs.refresh_irq();
+        self.regs.reset_registers();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -761,6 +800,10 @@ impl Device for Pwm {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        resetin::sink(&self.regs, port, sources)
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
@@ -837,7 +880,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.pwm`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    let mut schema = ClassSchema::new(CLASS_NAME).region("").region("regs");
+    let mut schema = resetin::port(ClassSchema::new(CLASS_NAME).region("").region("regs"));
     for pin in IRQ_PINS {
         schema = schema.port(pin, PortDir::Out);
     }
@@ -1089,5 +1132,48 @@ mod tests {
         let schema = &schemas()[0];
         assert_eq!(schema.port_named("irq1").map(|p| p.dir), Some(PortDir::Out));
         assert!(schema.port_named("irq2").is_none());
+    }
+
+
+    #[test]
+    fn the_resets_line_stops_every_slice_and_restores_the_registers() {
+        use crate::dev::rp2::resetin::testkit as line;
+
+        let dev = Pwm::default();
+        let (_w0, irq0) = watch(&dev, "irq0");
+        let pin = line::released(&dev);
+        let setup = |dev: &Pwm| {
+            write(dev, slice(1, DIV), 100 << 4);
+            write(dev, slice(1, TOP), 14999);
+            write(dev, slice(1, CC), 7500);
+            write(dev, SET + IRQ0_INTE, 1 << 1);
+            write(dev, SET + slice(1, CSR), CSR_EN);
+        };
+        setup(&dev);
+        write(&dev, slice(7, CTR), 0x1234);
+        run(&dev, 1_500_000);
+        assert!(irq0.is_high());
+        assert_eq!(dev.wraps(1), Some(1));
+
+        // `reset_block(RESET_PWM)`.
+        line::set(&pin, true);
+        assert!(!irq0.is_high());
+        assert_eq!(Device::next_event_tick(&dev), None, "nothing counting");
+        assert_eq!(line::rd(&dev, slice(1, TOP)), 0, "a held block reads zero");
+        line::wr(&dev, SET + slice(1, CSR), CSR_EN);
+        run(&dev, 3_000_000);
+
+        line::set(&pin, false);
+        line::assert_reset_registers(&dev, &Pwm::default());
+        assert_eq!(read(&dev, slice(1, TOP)), 0xffff);
+        assert_eq!(read(&dev, slice(1, DIV)), 1 << 4);
+        assert_eq!(read(&dev, EN), 0);
+        assert_eq!(dev.wraps(1), Some(0));
+        // And it counts again, from the top.
+        setup(&dev);
+        run(&dev, 1_500_000 - 1);
+        assert!(!irq0.is_high());
+        run(&dev, 1);
+        assert!(irq0.is_high());
     }
 }

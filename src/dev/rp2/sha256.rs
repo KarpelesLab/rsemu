@@ -45,6 +45,15 @@
 //! undefined when `SUM_VLD` is 0"): it gets the hash as of the last completed
 //! block.
 //!
+//! # The `RESETS` line
+//!
+//! `reset` is the input for `RESETS.RESET.SHA256` (bit 17;
+//! [`resetin`](super::resetin)), which the boot ROM pulses before it hashes
+//! anything. Its rising edge puts `CSR` back to its reset value and clears
+//! the working hash, the block being assembled and the narrow-write shift
+//! register, so `SUM0-7` read zero until the next `START`; a held block
+//! reads zero and drops writes.
+//!
 //! # Not modelled
 //!
 //! * **The DREQ.** `DMA_SIZE` is storage. A DMA channel paced by
@@ -68,13 +77,15 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind};
+use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::Props;
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
+use crate::core::wire::WireId;
 use crate::dev::rp2::alias::{AliasOp, BLOCK_BYTES};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
 use crate::machine::validate::ClassSchema;
 
@@ -292,6 +303,18 @@ impl State {
 #[derive(Debug)]
 struct Registers {
     state: Mutex<State>,
+    /// The `RESETS` line.
+    reset: ResetInput,
+}
+
+impl Resettable for Registers {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn line_reset(&self) {
+        *self.state.lock() = State::POWER_ON;
+    }
 }
 
 impl MemOps for Registers {
@@ -300,6 +323,11 @@ impl MemOps for Registers {
         let lane = (offset & 3) as usize;
         if lane + dst.len() > 4 {
             return Err(BusError::BadAccess);
+        }
+        if self.reset.held() {
+            // Held in reset: every register reads zero (`resetin`).
+            dst.fill(0);
+            return Ok(());
         }
         let (reg, _) = AliasOp::split(offset & !3);
         let state = self.state.lock();
@@ -316,6 +344,10 @@ impl MemOps for Registers {
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         if !matches!(src.len(), 1 | 2 | 4) || (offset & 3) as usize + src.len() > 4 {
             return Err(BusError::BadAccess);
+        }
+        if self.reset.held() {
+            // Held in reset: the write is dropped.
+            return Ok(());
         }
         if attrs.debug {
             // A debug write here would start a hash or feed one; neither can
@@ -384,6 +416,7 @@ impl Default for Sha256 {
     fn default() -> Sha256 {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::POWER_ON),
+            reset: ResetInput::new(),
         });
         let region = Arc::new(Region::io(
             "sha256",
@@ -441,6 +474,10 @@ impl Device for Sha256 {
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
     }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        resetin::sink(&self.regs, port, sources)
+    }
 }
 
 impl Instance for Sha256 {}
@@ -476,7 +513,9 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.sha256`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    vec![ClassSchema::new(CLASS_NAME).region("").region("regs")]
+    vec![resetin::port(
+        ClassSchema::new(CLASS_NAME).region("").region("regs"),
+    )]
 }
 
 #[cfg(test)]
@@ -674,5 +713,33 @@ mod tests {
         assert_eq!(sums(&restored), TWO_BLOCK);
         Device::reset(&saved, ResetKind::Cold);
         assert_eq!(*saved.regs.state.lock(), State::POWER_ON);
+    }
+
+
+    #[test]
+    fn the_resets_line_clears_the_hash_and_holds_the_block_deaf() {
+        use crate::dev::rp2::resetin::testkit as line;
+
+        let dev = Sha256::default();
+        let pin = line::released(&dev);
+        assert_eq!(digest_le_words(&dev, b"abc"), ABC);
+        write(&dev, CLR + CSR, CSR_BSWAP);
+        // Half a word of the next message in the shift register.
+        dev.regs.write(WDATA, &[1, 2], MemAttrs::DEFAULT).unwrap();
+
+        // What the boot ROM does first: SET then CLR of RESETS.RESET.SHA256.
+        line::set(&pin, true);
+        assert_eq!(read(&dev, CSR), 0, "a held block reads zero");
+        assert_eq!(sums(&dev), [0; 8]);
+        write(&dev, SET + CSR, CSR_START);
+        write(&dev, WDATA, 0x6162_6380);
+        // A debug write is refused by a live block; a held one drops it too.
+        assert!(dev.regs.write(WDATA, &[0; 4], MemAttrs::DEBUG).is_ok());
+
+        line::set(&pin, false);
+        assert_eq!(read(&dev, CSR), 0x1206);
+        assert_eq!(sums(&dev), [0; 8], "SUM resets to zero, not to H0");
+        // And it hashes again, from a clean shift register.
+        assert_eq!(digest_le_words(&dev, TWO_BLOCK_MESSAGE), TWO_BLOCK);
     }
 }

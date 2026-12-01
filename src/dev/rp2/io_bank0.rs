@@ -40,6 +40,12 @@
 //! wire button.col0 -> io_bank0.gpio15
 //! ```
 //!
+//! `reset` is the input for `RESETS.RESET.IO_BANK0` (bit 6): its rising edge
+//! returns every `GPIOn_CTRL` to `0x1f` and clears the interrupt enables,
+//! forces and latched edges, so every pin stops being driven by a function;
+//! the pads, the SIO's output words and the pins' outside levels are not
+//! this block's and stay. [`pins`](super::pins), "The `RESETS` lines".
+//!
 //! Sources: the RP2350 datasheet §9; pico-sdk `hardware/regs/io_bank0.h`
 //! (BSD-3-Clause). No emulator source of any licence was consulted.
 
@@ -51,6 +57,7 @@ use crate::core::device::{DeviceClass, PropertySpec};
 use crate::core::error::Result;
 use crate::core::props::{Props, ValueKind};
 use crate::dev::rp2::pins::{IoBank, MAX_PINS, PinBank, PinNames, boxed};
+use crate::dev::rp2::resetin;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 const CLASS_NAME: &str = "rp.io-bank0";
@@ -113,12 +120,12 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.io-bank0`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    vec![
+    vec![resetin::port(
         ClassSchema::new(CLASS_NAME)
             .prop(PropSchema::new("pins", ValueKind::Uint).range(1, MAX_PINS as u64))
             .region("")
             .region("regs")
             .port_bank("gpio", PortDir::InOut, MAX_PINS as u32)
             .port_bank("irq", PortDir::Out, 2),
-    ]
+    )]
 }

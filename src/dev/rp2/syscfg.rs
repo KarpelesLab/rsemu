@@ -19,6 +19,12 @@
 //!   contents and stays readable.
 //! * The synchroniser bypass and `AUXCTRL` bits change nothing observable.
 //!
+//! The block has a `reset` input for `RESETS.RESET.SYSCFG` (bit 20;
+//! [`resetin`](super::resetin)): the rising edge puts every register back to
+//! the reset value above, and a held block reads zero and drops writes.
+//! pico-sdk never pulses it — `runtime_init_early_resets` leaves SYSCFG
+//! alone — and only releases it with everything else.
+//!
 //! Sources: the RP2350 datasheet §12.15.2; pico-sdk `hardware/regs/syscfg.h`
 //! (BSD-3-Clause) for the masks and reset values.
 
@@ -27,13 +33,15 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind};
+use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Result};
 use crate::core::props::Props;
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
+use crate::core::wire::WireId;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
 use crate::machine::validate::ClassSchema;
 
@@ -60,6 +68,18 @@ fn power_on() -> Words {
 #[derive(Debug)]
 struct Registers {
     words: Mutex<Words>,
+    /// The `RESETS` line.
+    reset: ResetInput,
+}
+
+impl Resettable for Registers {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn line_reset(&self) {
+        *self.words.lock() = power_on();
+    }
 }
 
 impl RegBlock for Registers {
@@ -77,6 +97,10 @@ impl RegBlock for Registers {
             words[i] = op.apply(words[i], wdata) & REGS[i].1;
         }
         Ok(())
+    }
+
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
     }
 }
 
@@ -104,6 +128,7 @@ impl Default for Syscfg {
     fn default() -> Syscfg {
         let regs = Arc::new(Registers {
             words: Mutex::with_rank(LockRank::DEVICE, power_on()),
+            reset: ResetInput::new(),
         });
         let region = Arc::new(Region::io(
             "syscfg",
@@ -147,6 +172,10 @@ impl Device for Syscfg {
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
     }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        resetin::sink(&self.regs, port, sources)
+    }
 }
 
 impl Instance for Syscfg {}
@@ -182,7 +211,9 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.syscfg`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    vec![ClassSchema::new(CLASS_NAME).region("").region("regs")]
+    vec![resetin::port(
+        ClassSchema::new(CLASS_NAME).region("").region("regs"),
+    )]
 }
 
 #[cfg(test)]
@@ -217,6 +248,32 @@ mod tests {
         assert_eq!(read(&dev, 0x10), 0x1fff);
         assert_eq!(read(&dev, 0x14), 0xff);
         assert_eq!(read(&dev, 0x18), 0);
+    }
+
+    fn bus_read(dev: &Syscfg, offset: u64) -> u32 {
+        let mut word = [0u8; 4];
+        Aliased(Arc::clone(&dev.regs))
+            .read(offset, &mut word, MemAttrs::DEFAULT)
+            .unwrap();
+        u32::from_le_bytes(word)
+    }
+
+    #[test]
+    fn the_resets_line_restores_the_reset_values_and_holds_the_block_deaf() {
+        use crate::dev::rp2::resetin::testkit as line;
+
+        let dev = Syscfg::default();
+        write(&dev, 0x14, 0x5a);
+        write(&dev, 0x0c, 0x8);
+        let pin = line::wire(&dev);
+        assert_eq!(bus_read(&dev, 0x0c), 0, "a held block reads zero");
+        write(&dev, 0x14, 0xff);
+        line::set(&pin, false);
+        assert_eq!(bus_read(&dev, 0x0c), 6);
+        assert_eq!(bus_read(&dev, 0x14), 0, "and the write was dropped");
+        write(&dev, 0x10, 0x1fff);
+        line::pulse(&pin);
+        assert_eq!(bus_read(&dev, 0x10), 0);
     }
 
     #[test]

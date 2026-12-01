@@ -116,8 +116,38 @@
 //! * Drive strength, slew rate, the Schmitt trigger and `VOLTAGE_SELECT`:
 //!   stored, and without effect on a two-valued wire.
 //! * Erratum RP2350-E9 (the pull-down that latches high).
-//! * A reset distinction: the isolation latches and `ISO` bits survive some
-//!   resets on silicon (§9.7); here every reset is the power-on one.
+//! * A reset distinction among *machine* resets: the isolation latches and
+//!   `ISO` bits survive a watchdog or system reset on silicon (§9.7); here
+//!   every machine reset is the power-on one. The `RESETS` lines, below, do
+//!   make the distinction.
+//!
+//! # The `RESETS` lines
+//!
+//! One bank holds the state of two resettable blocks, and each has its own
+//! bit in `RESETS.RESET` and its own entry point here. Neither is the
+//! power-on reset [`PinBank::reset`] is.
+//!
+//! | Line | Entry point | Returns to reset | Spares |
+//! | --- | --- | --- | --- |
+//! | `IO_BANK0` / `IO_QSPI` (the IO block's `reset` input) | [`PinBank::reset_io`] | every `GPIOn_CTRL` (`FUNCSEL` = NULL, no override), `INTE`/`INTF` for all three destinations, the latched edge bits of `INTR` | the pad registers, the SIO's `GPIO_OUT`/`GPIO_OE` (the SIO has no bit in `RESETS`), what the outside world holds the pins at, the peripheral functions' own outputs |
+//! | `PADS_BANK0` / `PADS_QSPI` (`rp.pads`' `reset` input) | [`PinBank::reset_pads`] | every pad register's pulls, input enable, output disable, drive, Schmitt and slew bits | **`ISO`**, and with it the isolation latch of every isolated pad |
+//!
+//! §9.7 is explicit about the second row: "The ISO control bits are not reset
+//! by the PADS register block reset driven by the RESETS control registers:
+//! resetting the PADS register block returns non-isolated pads to their reset
+//! state, but has no effect on isolated pads." So a Bank 0 pad firmware had
+//! un-isolated reads `0x016` after `reset_block(RESET_PADS_BANK0)`, not the
+//! `0x116` of power-on, and its pin goes to the reset pull-down; an isolated
+//! pad's register goes back to its reset value and its pin does not move.
+//! This is what the boot ROM relies on when it sets `ISO` on every Bank 0 pad
+//! and *then* resets the pads and the IO mux, "to not disturb any external
+//! hardware".
+//!
+//! Resetting the IO block makes every pin select no function, so a pin that
+//! is not isolated stops being driven and falls to its pull. While the line
+//! is high the IO block's registers read zero and ignore writes
+//! ([`resetin`](super::resetin)); the pins go on being sampled, and the SIO
+//! still reads them.
 //!
 //! # Sources
 //!
@@ -145,6 +175,7 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Drive, FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
 use crate::machine::validate::port_index;
 
@@ -544,6 +575,8 @@ pub struct PinBank {
     outside: Outside,
     /// The peripherals watching the pins. Cloned out before any is called.
     watches: Mutex<Vec<Watch>>,
+    /// The IO block's `RESETS` line. The pads' line is `rp.pads`' own.
+    io_reset: ResetInput,
 }
 
 impl fmt::Debug for PinBank {
@@ -586,6 +619,7 @@ impl PinBank {
             irq: Mutex::with_rank(LockRank::LEAF, [None, None]),
             outside: Outside::default(),
             watches: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            io_reset: ResetInput::new(),
         });
         // So a pin reads its pull from the first access: QSPI CSn is high at
         // power-on, and nothing has made an edge of it.
@@ -1002,6 +1036,56 @@ impl PinBank {
         }
     }
 
+    /// The IO block's `RESETS` line went high: the function mux and the
+    /// interrupt registers return to their reset values. The pad registers,
+    /// the SIO's words and the outside world are not this block's and stay
+    /// (see the module documentation, "The `RESETS` lines").
+    ///
+    /// Called with **no lock held**. A pin that falls to its pull because
+    /// its function went away does not latch an edge: the detectors are in
+    /// the block being reset.
+    pub fn reset_io(&self) {
+        let watchers = self.watchers();
+        for watch in &watchers {
+            if let Some(client) = watch.client.upgrade() {
+                client.before_mux_change();
+            }
+        }
+        {
+            let mut inner = self.inner.lock();
+            let state = &mut inner.state;
+            state.ctrl = [FUNCSEL_NULL; MAX_PINS];
+            state.edge_low = 0;
+            state.edge_high = 0;
+            state.inte = [[0; MAX_GROUPS]; 3];
+            state.intf = [[0; MAX_GROUPS]; 3];
+            inner.reselect(self.pins);
+        }
+        self.refresh(false);
+        for watch in &watchers {
+            if let Some(client) = watch.client.upgrade() {
+                client.after_mux_change();
+            }
+        }
+    }
+
+    /// The pads' `RESETS` line went high: every pad register returns to its
+    /// reset value **except `ISO`** (§9.7), so an isolated pad's pin keeps
+    /// what its latch holds and a transparent one takes its reset pulls.
+    ///
+    /// Called with **no lock held**. A pin that moves is an edge to the IO
+    /// block, which is a different block and is not being reset.
+    pub fn reset_pads(&self) {
+        {
+            let mut inner = self.inner.lock();
+            let iso = PAD_ISO as u16;
+            for (pad, reset) in inner.state.pad.iter_mut().zip(&self.pad_reset) {
+                *pad = (*reset & !iso) | (*pad & iso);
+            }
+        }
+        self.refresh(true);
+    }
+
     /// Write the bank's state to a snapshot chunk.
     ///
     /// # Errors
@@ -1256,6 +1340,21 @@ impl RegBlock for PinBank {
         self.refresh(true);
         Ok(())
     }
+
+    fn held_in_reset(&self) -> bool {
+        self.io_reset.held()
+    }
+}
+
+/// The IO block's `RESETS` line.
+impl Resettable for PinBank {
+    fn reset_input(&self) -> &ResetInput {
+        &self.io_reset
+    }
+
+    fn line_reset(&self) {
+        self.reset_io();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1377,6 +1476,9 @@ impl Device for IoBank {
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        if let Some(pin) = resetin::sink(&self.bank, port, sources) {
+            return Some(pin);
+        }
         let n = self.pin(port)?;
         let pin = Arc::new(PinSink {
             bank: Arc::clone(&self.bank),
@@ -1606,6 +1708,93 @@ mod tests {
     fn set(bank: &PinBank, word: SioWord, n: usize, on: bool) {
         let op = if on { AliasOp::Set } else { AliasOp::Clear };
         bank.sio_write(word, op, u64::MAX, 1 << n);
+    }
+
+    #[test]
+    fn the_io_reset_line_returns_the_mux_and_the_interrupts_and_nothing_else() {
+        use crate::dev::rp2::resetin::testkit as line;
+
+        let io = io_bank0::with_pins(30);
+        let bank = io.bank();
+        let ops = Aliased(Arc::clone(bank));
+        let bus = |offset: u64| {
+            let mut word = [0u8; 4];
+            crate::core::space::MemOps::read(&ops, offset, &mut word, A).unwrap();
+            u32::from_le_bytes(word)
+        };
+        let (led, irq0) = (probe(&io, "gpio2"), probe(&io, "irq0"));
+        let recorder = Arc::new(Recorder::default());
+        bank.watch(Arc::downgrade(&recorder) as Weak<dyn PinClient>, 0);
+
+        // GPIO2 an SIO output driving high; GPIO15 an input with a latched
+        // rising edge enabled for core 0.
+        let pin = line::released(&io);
+        sio_pin(bank, 2);
+        set(bank, SioWord::Oe, 2, true);
+        set(bank, SioWord::Out, 2, true);
+        sio_pin(bank, 15);
+        let events = 0b1000u32 << (4 * (15 % 8));
+        alias(&**bank, PROC0_INTE0 + 4, AliasOp::Set, events);
+        bank.set_external(15, Some(true));
+        assert!(led.high() && irq0.high());
+        recorder.mux.lock().clear();
+
+        line::set(&pin, true);
+        // The pin stops being driven the moment the mux has no function,
+        // and the interrupt goes with its enable.
+        assert!(!led.high(), "FUNCSEL is NULL: nothing drives the pad");
+        assert!(!irq0.high());
+        assert_eq!(*recorder.mux.lock(), ["before", "after"]);
+        // Held: the block reads zero and drops writes.
+        assert_eq!(bus(2 * 8 + CTRL), 0);
+        crate::core::space::MemOps::write(&ops, 2 * 8 + CTRL, &5u32.to_le_bytes(), A).unwrap();
+        // The SIO is not in RESETS and still reads the pins.
+        assert_eq!(bank.inputs(A) & (1 << 15), 1 << 15);
+
+        line::set(&pin, false);
+        assert_eq!(bus(2 * 8 + CTRL), FUNCSEL_NULL, "the write was dropped");
+        assert_eq!(bus(15 * 8 + CTRL), FUNCSEL_NULL);
+        assert_eq!(bus(PROC0_INTE0 + 4), 0);
+        assert_eq!(bus(INTR0 + 4) >> 28, 0b0010, "no latched edge; level high");
+        // What the line spares: the pad registers, the SIO's words, the
+        // outside world.
+        assert_eq!(bank.pad(2) & PAD_ISO, 0);
+        assert_ne!(bank.pad(2), u32::from(PAD_RESET_BANK0));
+        assert_eq!(bank.sio_out() & 4, 4);
+        assert_eq!(bank.sio_oe() & 4, 4);
+        // So selecting the SIO again is all it takes.
+        wr(&**bank, 2 * 8 + CTRL, FUNCSEL_SIO);
+        assert!(led.high());
+    }
+
+    #[test]
+    fn the_pads_reset_line_spares_iso_and_what_an_isolated_pad_holds() {
+        let io = io_bank0::with_pins(30);
+        let bank = io.bank();
+        let (held, free) = (probe(&io, "gpio2"), probe(&io, "gpio3"));
+        for n in [2, 3] {
+            sio_pin(bank, n);
+            set(bank, SioWord::Oe, n, true);
+            set(bank, SioWord::Out, n, true);
+        }
+        // What the boot ROM does before it resets the pads: isolate.
+        bank.pad_write(2, AliasOp::Set, PAD_ISO);
+        assert!(held.high() && free.high());
+
+        bank.reset_pads();
+        // §9.7: "returns non-isolated pads to their reset state, but has no
+        // effect on isolated pads". The reset value has the output stage
+        // enabled (OD clear), so the transparent pad goes on driving.
+        assert_eq!(bank.pad(2), 0x116, "isolated: ISO stays set");
+        assert_eq!(bank.pad(3), 0x016, "not isolated: ISO stays clear");
+        assert!(held.high(), "the latch holds the pin");
+        assert!(free.high());
+        // And the IO reset on top: the isolated pin still does not move.
+        bank.reset_io();
+        assert!(held.high(), "isolated through both resets");
+        assert!(!free.high(), "no function, so the reset pull-down");
+        bank.pad_write(2, AliasOp::Clear, PAD_ISO);
+        assert!(!held.high(), "transparent again: nothing is driving");
     }
 
     #[test]

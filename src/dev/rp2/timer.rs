@@ -99,8 +99,16 @@
 //! * `TIMEHW` and `PAUSE` are applied where the block stands, which on a
 //!   shared crystal is up to a round before the instruction that wrote them.
 //!   pico-sdk writes neither.
-//! * The RESETS line is not wired ([`resets`](super::resets)): only a machine
-//!   reset puts the counter back to zero.
+//!
+//! # The `RESETS` line
+//!
+//! `reset` is the input for `RESETS.RESET.TIMER0`/`TIMER1` (bits 23 and 24;
+//! [`resetin`](super::resetin)). Its rising edge puts the counter back to
+//! zero and every register to its reset value, disarming the alarms and
+//! dropping the interrupts; while it is high the block reads zero, drops
+//! writes and **does not count**, so the counter starts from zero at the
+//! release and not at the assertion. The tick generator's `enable` level and
+//! the device's cursor in its domain are not the block's and stay.
 //!
 //! Sources: the RP2350 datasheet §12.8; pico-sdk `hardware/regs/timer.h` and
 //! `hardware_timer/timer.c` (BSD-3-Clause). No emulator source of any licence
@@ -123,6 +131,7 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::dev::rp2::tickin::{self, TickInput, Ticked};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir};
@@ -243,6 +252,8 @@ struct Registers {
     state: Mutex<State>,
     /// The tick generator's `ENABLE`, as the wire delivers it.
     tick_in: TickInput,
+    /// The `RESETS` line.
+    reset: ResetInput,
     irqs: Mutex<[Option<WireSource>; ALARMS]>,
     /// The lock-free half of the lazy contract.
     tick: AtomicU64,
@@ -264,7 +275,7 @@ impl fmt::Debug for Registers {
 impl Registers {
     /// Whether the counter moves.
     fn counting(&self, state: &State) -> bool {
-        self.tick_in.running() && !state.pause
+        self.tick_in.running() && !state.pause && !self.reset.held()
     }
 
     /// How many counts past `state.time` the counter is for a processor
@@ -474,6 +485,40 @@ impl RegBlock for Registers {
         self.settle();
         Ok(())
     }
+
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
+    }
+}
+
+impl Resettable for Registers {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn before_reset_change(&self) {
+        // Whether the counter moves depends on the level: catch up under
+        // the old one, as for the tick's `enable`.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
+    fn line_reset(&self) {
+        // The register half of `Device::reset`: the cursor stays.
+        {
+            let mut state = self.state.lock();
+            let tick = state.tick;
+            *state = State::RESET;
+            state.tick = tick;
+            self.republish(&state);
+        }
+        self.refresh_irq();
+    }
+
+    fn line_released(&self) {
+        // The counter moves again: nothing is armed, but say so.
+        let state = self.state.lock();
+        self.republish(&state);
+    }
 }
 
 /// An RP2350 system timer.
@@ -500,6 +545,7 @@ impl Default for Timer {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::RESET),
             tick_in: TickInput::new(),
+            reset: ResetInput::new(),
             irqs: Mutex::with_rank(LockRank::WIRE, [const { None }; ALARMS]),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
@@ -611,6 +657,7 @@ impl Device for Timer {
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
         tickin::sink(&self.regs, port, sources)
+            .or_else(|| resetin::sink(&self.regs, port, sources))
     }
 
     fn is_lazy(&self) -> bool {
@@ -672,7 +719,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = ClassSchema::new(CLASS_NAME)
         .region("")
         .region("regs")
-        .port(tickin::ENABLE_PIN, PortDir::In);
+        .port(tickin::ENABLE_PIN, PortDir::In)
+        .port(resetin::RESET_PIN, PortDir::In);
     for pin in IRQ_PINS {
         schema = schema.port(pin, PortDir::Out);
     }
@@ -1072,6 +1120,68 @@ mod tests {
             .build_shared();
         assert!(dev.connect("irq4", WireSource::new(wire, ids.alloc())).is_err());
         assert!(dev.sink("enable", &[ids.alloc()]).is_some());
-        assert!(dev.sink("reset", &[]).is_none());
+        assert!(dev.sink("reset", &[ids.alloc()]).is_some());
+        assert!(dev.sink("clock", &[]).is_none());
+    }
+
+    #[test]
+    fn the_resets_line_zeroes_the_timer_and_holds_it_still() {
+        use crate::dev::rp2::resetin::testkit as line;
+
+        let dev = started();
+        let (_w, irq0) = watch(&dev, "irq0");
+        let pin = line::released(&dev);
+        run(&dev, 100);
+        write(&dev, INTE, 1);
+        write(&dev, ALARM0 + 4, 5000);
+        write(&dev, ALARM0, 105);
+        write(&dev, PAUSE, 0);
+        run(&dev, 5);
+        assert!(irq0.is_high());
+        assert_eq!(read(&dev, ARMED), 0b10);
+
+        // `reset_block(RESET_TIMER0)`.
+        line::set(&pin, true);
+        assert!(!irq0.is_high(), "the interrupt goes with its enable");
+        assert_eq!(Device::next_event_tick(&dev), None);
+        // Held: deaf, and not counting.
+        write(&dev, ALARM0, 3);
+        write(&dev, INTF, 1);
+        let mut word = [0xffu8; 4];
+        Aliased(Arc::clone(&dev.regs))
+            .read(DBGPAUSE, &mut word, MemAttrs::DEFAULT)
+            .unwrap();
+        assert_eq!(word, [0; 4], "a held block reads zero");
+        run(&dev, 1000);
+        assert!(!irq0.is_high());
+
+        // `unreset_block_wait`: every register at its reset value, and the
+        // counter starts from zero at the release.
+        line::set(&pin, false);
+        assert_eq!(time_us_64(&dev), 0);
+        for (offset, reset) in [
+            (ALARM0, 0),
+            (ALARM0 + 4, 0),
+            (ARMED, 0),
+            (DBGPAUSE, 7),
+            (PAUSE, 0),
+            (INTR, 0),
+            (INTE, 0),
+            (INTF, 0),
+            (INTS, 0),
+        ] {
+            assert_eq!(read(&dev, offset), reset, "reset of {offset:#x}");
+        }
+        run(&dev, 40);
+        assert_eq!(time_us_64(&dev), 40);
+        // What the line spares: the tick's `enable` (it is still running),
+        // and the cursor in the domain.
+        assert!(dev.regs.tick_in.running());
+        assert_eq!(Device::current_tick(&dev), 50 + 100 + 5 + 1000 + 40);
+        // And it works again.
+        write(&dev, INTE, 1);
+        write(&dev, ALARM0, 45);
+        run(&dev, 5);
+        assert!(irq0.is_high());
     }
 }

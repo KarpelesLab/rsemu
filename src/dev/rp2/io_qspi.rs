@@ -20,7 +20,9 @@
 //! | `0x228` | `PROC1_INTE`, `INTF`, `INTS` |
 //! | `0x234` | `DORMANT_WAKE_INTE`, `INTF`, `INTS` |
 //!
-//! `irq0`/`irq1` are `IO_IRQ_QSPI` to each processor (NVIC line 23).
+//! `irq0`/`irq1` are `IO_IRQ_QSPI` to each processor (NVIC line 23). `reset`
+//! is the input for `RESETS.RESET.IO_QSPI` (bit 7), exactly as
+//! [`io_bank0`](super::io_bank0)'s is for its own bit.
 //!
 //! **The flash is not behind these pins.** Function 0 here is the XIP
 //! interface (QMI), and like every function but the SIO's it is not routed
@@ -118,5 +120,5 @@ pub fn schemas() -> Vec<ClassSchema> {
     for name in PIN_NAMES {
         schema = schema.port(name, PortDir::InOut);
     }
-    vec![schema]
+    vec![crate::dev::rp2::resetin::port(schema)]
 }

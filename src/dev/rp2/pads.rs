@@ -41,6 +41,19 @@
 //! carries the pad registers either way; restoring it beside the IO block's
 //! writes the same values twice.
 //!
+//! # The `RESETS` line
+//!
+//! The block has a `reset` input for `RESETS.RESET.PADS_BANK0` (bit 9) or
+//! `PADS_QSPI` (bit 10) ([`resetin`](super::resetin)). Its rising edge puts
+//! `VOLTAGE_SELECT`, `SWCLK`, `SWD` and every pad register back to the reset
+//! values above **except the `ISO` bits**, which §9.7 says this reset does
+//! not reach: a pad firmware had un-isolated reads `0x016`, not `0x116`,
+//! after `reset_block(RESET_PADS_BANK0)`, and an isolated pad's pin does not
+//! move. [`PinBank::reset_pads`] has the rest. While the line is high the
+//! block reads zero and drops writes — the boot ROM's `ISO` writes to pads
+//! still in reset on a first boot among them, which its own comment calls
+//! harmless.
+//!
 //! ```text
 //! object pads_bank0 "rp.pads" { bank = "bank0", io = io_bank0 }
 //! object pads_qspi  "rp.pads" { bank = "qspi",  io = io_qspi }
@@ -59,14 +72,18 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
+use crate::core::wire::WireId;
 use crate::dev::rp2::pins::{PAD_MASK, PIN_BANK, PinBank};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::validate::{ClassSchema, PropSchema};
 use crate::machine::{BindCtx, Instance};
 
@@ -148,6 +165,19 @@ struct Registers {
     /// The bank the pad registers live in. A leaf: it is cloned out and
     /// released before the bank is called.
     bank: Mutex<Arc<PinBank>>,
+    /// The `RESETS` line.
+    reset: ResetInput,
+}
+
+impl Resettable for Registers {
+    fn reset_input(&self) -> &ResetInput {
+        &self.reset
+    }
+
+    fn line_reset(&self) {
+        *self.own.lock() = Own::POWER_ON;
+        self.bank().reset_pads();
+    }
 }
 
 impl Registers {
@@ -183,6 +213,10 @@ impl RegBlock for Registers {
             _ => {}
         }
         Ok(())
+    }
+
+    fn held_in_reset(&self) -> bool {
+        self.reset.held()
     }
 }
 
@@ -222,6 +256,7 @@ impl Pads {
             variant,
             own: Mutex::with_rank(LockRank::DEVICE, Own::POWER_ON),
             bank: Mutex::with_rank(LockRank::LEAF, variant.detached()),
+            reset: ResetInput::new(),
         });
         let name = match variant {
             Variant::Bank0 => "pads_bank0",
@@ -303,6 +338,10 @@ impl Device for Pads {
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
     }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        resetin::sink(&self.regs, port, sources)
+    }
 }
 
 impl Instance for Pads {
@@ -377,13 +416,13 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.pads`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    vec![
+    vec![resetin::port(
         ClassSchema::new(CLASS_NAME)
             .prop(PropSchema::new("bank", ValueKind::Str).values(&["bank0", "qspi"]))
             .prop(PropSchema::new("io", ValueKind::Link))
             .region("")
             .region("regs"),
-    ]
+    )]
 }
 
 #[cfg(test)]
@@ -498,6 +537,53 @@ mod tests {
             assert_eq!(rd(&*restored.regs, VOLTAGE_SELECT), 0);
             assert_ne!(rd(&*restored.regs, 0x18), 0x1a5);
         }
+    }
+
+    #[test]
+    fn the_resets_line_restores_every_pad_but_its_iso_bit() {
+        use crate::dev::rp2::resetin::testkit as line;
+
+        let io = io_bank0::with_pins(30);
+        let pads = Pads::build(Variant::Bank0);
+        assert!(pads.attach(Arc::clone(io.bank())));
+        let ops = pads.mem();
+        let bus = |offset: u64| {
+            let mut word = [0u8; 4];
+            ops.read(offset, &mut word, A).unwrap();
+            u32::from_le_bytes(word)
+        };
+        let pin = line::wire(&pads);
+        // Held, as at power-on: the boot ROM's ISO writes are dropped, which
+        // its own comment calls harmless.
+        assert_eq!(bus(0x04), 0);
+        ops.write(0x2004, &0x100u32.to_le_bytes(), A).unwrap();
+        ops.write(SWD, &0x033u32.to_le_bytes(), A).unwrap();
+        line::set(&pin, false);
+        assert_eq!(bus(0x04), 0x116);
+        assert_eq!(bus(SWD), 0x05a);
+
+        // gpio_init on GPIO6: input on, isolation off; a pull-up on GPIO7,
+        // left isolated; and the block's own registers.
+        wr(&*pads.regs, 4 + 4 * 6, 0x05a);
+        wr(&*pads.regs, 4 + 4 * 7, 0x1cb);
+        wr(&*pads.regs, VOLTAGE_SELECT, 1);
+        wr(&*pads.regs, SWCLK, 0x033);
+        assert_eq!(io.bank().inputs(A) & (1 << 6), 1 << 6, "pulled up");
+        line::pulse(&pin);
+        assert_eq!(bus(4 + 4 * 6), 0x016, "reset value, ISO still clear");
+        assert_eq!(bus(4 + 4 * 7), 0x116, "reset value, ISO still set");
+        assert_eq!(bus(VOLTAGE_SELECT), 0);
+        assert_eq!(bus(SWCLK), 0x05a);
+        assert_eq!(io.bank().inputs(A) & (1 << 6), 0, "input off, pulled down");
+
+        // PADS_QSPI: the same rule, on its own reset values.
+        let qspi = Pads::build(Variant::Qspi);
+        let pin = line::released(&qspi);
+        alias(&*qspi.regs, 0x18, AliasOp::Clear, PAD_ISO);
+        wr(&*qspi.regs, 0x04, 0x1ff);
+        line::pulse(&pin);
+        assert_eq!(rd(&*qspi.regs, 0x18), 0x05a, "SS");
+        assert_eq!(rd(&*qspi.regs, 0x04), 0x156, "SCLK");
     }
 
     #[test]
