@@ -57,6 +57,7 @@ target_compile_definitions(pio PRIVATE PICO_USE_GPIO_COPROCESSOR=0)
 pico_enable_stdio_uart(pio 1)
 pico_enable_stdio_usb(pio 0)
 pico_add_extra_outputs(pio)
+
 # tests/rp2350_timing.rs: how long the SDK's sleeps and alarms really take.
 # The baud rate is only so that the results do not take long to send.
 add_executable(timing timing.c)
