@@ -77,16 +77,25 @@ pico_enable_stdio_uart(timing 1)
 pico_enable_stdio_usb(timing 0)
 pico_add_extra_outputs(timing)
 
+# tests/rp2350_multicore.rs: what one core does to the other, and how long
+# it takes to get there.
+add_executable(multicore multicore.c)
+target_compile_definitions(multicore PRIVATE PICO_DEFAULT_UART_BAUD_RATE=921600)
+target_link_libraries(multicore pico_stdlib pico_multicore pico_sync pico_util)
+pico_enable_stdio_uart(multicore 1)
+pico_enable_stdio_usb(multicore 0)
+pico_add_extra_outputs(multicore)
+
 # benches/rp2350_realtime.rs: one executable per firmware shape it times
 # (perf.c says which is which).
-foreach(shape sleep:1 pwm:2 busy:3 compute:4)
+foreach(shape sleep:1 pwm:2 busy:3 compute:4 pingpong:5 dual:6)
     string(REPLACE ":" ";" pair ${shape})
     list(GET pair 0 name)
     list(GET pair 1 number)
     add_executable(perf_${name} perf.c)
     target_compile_definitions(perf_${name} PRIVATE PERF_SHAPE=${number}
         PICO_USE_GPIO_COPROCESSOR=0)
-    target_link_libraries(perf_${name} pico_stdlib hardware_pwm)
+    target_link_libraries(perf_${name} pico_stdlib pico_multicore hardware_pwm)
     pico_enable_stdio_uart(perf_${name} 1)
     pico_enable_stdio_usb(perf_${name} 0)
     pico_add_extra_outputs(perf_${name})

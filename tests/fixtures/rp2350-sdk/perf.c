@@ -4,6 +4,7 @@
 // does its one thing for ever; nothing here is a test of behaviour.
 #include <stdio.h>
 #include "pico/stdlib.h"
+#include "pico/multicore.h"
 #include "hardware/irq.h"
 #include "hardware/pwm.h"
 #include "hardware/sync.h"
@@ -12,6 +13,8 @@
 #define SHAPE_PWM 2      // asleep in WFI, woken at 10 kHz by a PWM wrap interrupt
 #define SHAPE_BUSY 3     // busy_wait_us(1000) in a loop: a real loop on the timer
 #define SHAPE_COMPUTE 4  // arithmetic flat out; core 1 never launched
+#define SHAPE_PINGPONG 5 // a word round the inter-core FIFO for ever, both ends blocking
+#define SHAPE_DUAL 6     // arithmetic flat out on both cores
 
 static volatile uint32_t events;
 
@@ -29,6 +32,39 @@ static uint pwm_slice;
 static void pwm_irq(void) {
     pwm_clear_irq(pwm_slice);
     events++;
+}
+#endif
+
+#if PERF_SHAPE == SHAPE_COMPUTE || PERF_SHAPE == SHAPE_DUAL
+// A xorshift and a multiply-accumulate: registers only, and a store every
+// few thousand iterations so that the loop is plainly not idle.
+static void compute(volatile uint32_t *out) {
+    uint32_t x = 0x2545f491, acc = 0;
+    for (;;) {
+        for (uint i = 0; i < 4096; i++) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            acc = acc * 31 + x;
+        }
+        *out = acc;
+    }
+}
+#endif
+
+#if PERF_SHAPE == SHAPE_PINGPONG
+static void echo(void) {
+    for (;;) {
+        multicore_fifo_push_blocking(multicore_fifo_pop_blocking() + 1);
+    }
+}
+#endif
+
+#if PERF_SHAPE == SHAPE_DUAL
+static volatile uint32_t events1;
+
+static void compute1(void) {
+    compute(&events1);
 }
 #endif
 
@@ -60,18 +96,18 @@ int main(void) {
         busy_wait_us(1000);
         events++;
     }
-#else
-    // A xorshift and a multiply-accumulate: registers only, and a store
-    // every few thousand iterations so that the loop is plainly not idle.
-    uint32_t x = 0x2545f491, acc = 0;
+#elif PERF_SHAPE == SHAPE_PINGPONG
+    multicore_launch_core1(echo);
+    uint32_t value = 0;
     for (;;) {
-        for (uint i = 0; i < 4096; i++) {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            acc = acc * 31 + x;
-        }
-        events = acc;
+        multicore_fifo_push_blocking(value);
+        value = multicore_fifo_pop_blocking();
+        events = value;
     }
+#elif PERF_SHAPE == SHAPE_DUAL
+    multicore_launch_core1(compute1);
+    compute(&events);
+#else
+    compute(&events);
 #endif
 }

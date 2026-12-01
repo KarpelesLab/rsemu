@@ -23,6 +23,8 @@
 //! | `perf_pwm` | core 0 in `wfi`, woken at 10 kHz by a PWM wrap interrupt |
 //! | `perf_busy` | core 0 in `busy_wait_us`: a real loop reading the timer |
 //! | `perf_compute` | core 0 computing flat out, core 1 never launched |
+//! | `perf_pingpong` | a word going round the inter-core FIFO, each core asleep in `wfe` until the other answers |
+//! | `perf_dual` | both cores computing flat out |
 //!
 //! # What it reports
 //!
@@ -41,7 +43,14 @@
 //! RSEMU_RP2350_DIR=testdata/rp2350 cargo bench --bench rp2350_realtime -- --millis 2000 --only timing
 //! RSEMU_RP2350_DIR=testdata/rp2350 cargo bench --bench rp2350_realtime -- --skip on
 //! RSEMU_RP2350_DIR=testdata/rp2350 cargo bench --bench rp2350_realtime -- --smoke
+//! RSEMU_RP2350_DIR=testdata/rp2350 cargo bench --bench rp2350_realtime -- --interleave 0
 //! ```
+//!
+//! `--interleave <cycles>` sets both cores' `interleave` property whatever
+//! the machine file says — zero uncouples them — which is how the cost of
+//! coupling, and of a slice, is measured (`core::sched::TickCursor::couple`).
+//! It changes what the firmware sees, so hashes are comparable only between
+//! runs at one setting.
 //!
 //! **`cargo bench` only**, for the reason `benches/frame_time.rs` gives.
 
@@ -56,7 +65,7 @@ use rsemu::host::chardev::{CharPort, ports};
 use rsemu::machine::{Machine, catalog};
 
 /// The fixtures, in the order of the table above.
-const ROWS: [&str; 7] = [
+const ROWS: [&str; 9] = [
     "hello",
     "system",
     "timing",
@@ -64,6 +73,8 @@ const ROWS: [&str; 7] = [
     "perf_pwm",
     "perf_busy",
     "perf_compute",
+    "perf_pingpong",
+    "perf_dual",
 ];
 
 struct Board {
@@ -73,14 +84,19 @@ struct Board {
 }
 
 /// The catalog's `rp2350a` around `rom` and a flash holding `firmware`, with
-/// idle skipping set to `skip` on both cores whatever the machine file says.
-fn board(rom: Vec<u8>, firmware: Vec<u8>, skip: bool) -> Board {
+/// idle skipping set to `skip` on both cores whatever the machine file says,
+/// and `interleave` too when one is given.
+fn board(rom: Vec<u8>, firmware: Vec<u8>, skip: bool, interleave: Option<u64>) -> Board {
     let entry = catalog::machine("rp2350a").expect("this build ships the board");
     let cores: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
     let kept = Arc::clone(&cores);
     let mut bindings = catalog::bindings().expect("this build's bindings");
     bindings.replace("cpu.arm.v7m", move |props| {
-        let cpu = Arc::new(ArmV7m::from_props(props)?);
+        let mut cpu = ArmV7m::from_props(props)?;
+        if let Some(cycles) = interleave {
+            cpu.set_interleave(cycles);
+        }
+        let cpu = Arc::new(cpu);
         cpu.set_idle_skip(skip);
         kept.push(&cpu);
         Ok(cpu)
@@ -114,8 +130,8 @@ struct Outcome {
     cycles_per_insn: f64,
 }
 
-fn run(rom: &[u8], firmware: &[u8], skip: bool, millis: u64) -> Outcome {
-    let mut b = board(rom.to_vec(), firmware.to_vec(), skip);
+fn run(rom: &[u8], firmware: &[u8], skip: bool, millis: u64, interleave: Option<u64>) -> Outcome {
+    let mut b = board(rom.to_vec(), firmware.to_vec(), skip, interleave);
     let started = Instant::now();
     b.machine
         .run_for(GlobalTime::from_nanos(millis * 1_000_000))
@@ -208,6 +224,8 @@ fn main() {
     let only = value("--only");
     // `--skip on` or `--skip off` times one of the two and compares nothing.
     let mode = value("--skip");
+    let interleave: Option<u64> =
+        value("--interleave").map(|v| v.parse().expect("--interleave takes a number"));
 
     let Some(dir) = std::env::var_os("RSEMU_RP2350_DIR").map(PathBuf::from) else {
         println!("RSEMU_RP2350_DIR is not set: nothing to run (scripts/fetch-testdata.sh rp2350)");
@@ -242,7 +260,7 @@ fn main() {
         };
         let runs: Vec<Outcome> = modes
             .iter()
-            .map(|&(skip, _)| run(&rom, &firmware, skip, millis))
+            .map(|&(skip, _)| run(&rom, &firmware, skip, millis, interleave))
             .collect();
         for (&(_, skip), o) in modes.iter().zip(&runs) {
             let core = |n: usize| {

@@ -88,6 +88,23 @@ machine "rp2350a" {
   # it is what a board with a core parked in the ROM costs nothing for:
   # pico-sdk firmware asleep runs at a few hundred times real time with it
   # and somewhat below real time without.
+  #
+  # `interleave` couples the two cores (`core::sched::TickCursor::couple`).
+  # The scheduler gives each core one turn a round, a millisecond, so what
+  # one does to the other — `SEV` through the crossed `txev`/`rxev` wires
+  # below, the SIO's FIFO and doorbell interrupts, any interrupt a write
+  # raises on the other's NVIC — would land at an end of the round: early,
+  # or up to a millisecond late. Coupled, a core asleep in `wfe`/`wfi` is
+  # woken on the cycle of the instruction that woke it, and while both are
+  # awake neither runs more than 300 cycles — two microseconds at 150 MHz —
+  # ahead of the other, which is what bounds a signal to a core that is
+  # executing and everything the two see of each other through memory. It
+  # costs a scheduling round for each hand-off and, while both cores are
+  # executing, a round every 300 cycles: a few per cent of two cores
+  # computing flat out, nothing while one sleeps and nobody signals.
+  # tests/rp2350_crosscore.rs measures it in cycles and
+  # tests/rp2350_multicore.rs through pico-sdk. Deterministic threading
+  # only: `--threading parallel` is as it was.
   object rcp   "rp.rcp"   { processors = [cpu0, cpu1] }
   object dcp0  "rp.dcp"   { }
   object dcp1  "rp.dcp"   { }
@@ -98,7 +115,7 @@ machine "rp2350a" {
     idau = "rp2350", sau-regions = 8, mpu-regions = 8
     priority-bits = 4, vtor = 0
     cp0 = gpioc, cp4 = dcp0, cp5 = dcp0, cp7 = rcp
-    idle-skip = true
+    idle-skip = true, interleave = 300
   }
   object cpu1 "cpu.arm.v7m" {
     clock = clk_sys, space = mem
@@ -106,7 +123,7 @@ machine "rp2350a" {
     idau = "rp2350", sau-regions = 8, mpu-regions = 8
     priority-bits = 4, vtor = 0
     cp0 = gpioc, cp4 = dcp1, cp5 = dcp1, cp7 = rcp
-    idle-skip = true
+    idle-skip = true, interleave = 300
   }
 
   # ---------------------------------------------------------------------

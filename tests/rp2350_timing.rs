@@ -44,9 +44,6 @@ use rsemu::machine::catalog;
 /// to back, and a thirtieth of the smallest error the defect produced.
 const SLACK_US: u64 = 20;
 
-/// The longest scheduling round, in microseconds: the default quantum.
-const ROUND_US: u64 = 1000;
-
 /// The sets the fixture measures, in order.
 const SETS: [&str; 6] = [
     "alone",
@@ -166,25 +163,25 @@ fn pico_sdk_sleeps_and_alarms_keep_time_whatever_else_is_running() {
     assert!((1565..=1575).contains(&wraps), "{wraps} wraps at 10 kHz");
     assert!(count(&out, "core1 spins", "spins") > 100_000);
 
-    // Core 1's own 700 µs sleeps, while core 0 was measuring. These are
-    // **not** within the slack, and the bound says why: core 1's alarm goes
-    // through the default alarm pool, which is core 0's — an interrupt
-    // forced on core 0 to add it, and `SEV` back to end core 1's `WFE` when
-    // it fires. Each of those two hops is one runnable waking another, and
-    // the scheduler runs the cores of a round one after the other: a core
-    // that slept through its turn before the other one sent the wake takes
-    // it when the next round starts (`Scheduler::arm_live_cursors`, "that is
-    // what taking turns costs, and it is bounded by one round"). So a sleep
-    // on the core that does not own the pool can be two rounds late, where
-    // hardware takes microseconds. Never short, and never lost.
+    // Core 1's own 700 µs sleeps, while core 0 was measuring. Core 1's
+    // alarm goes through the default alarm pool, which is core 0's — an
+    // interrupt forced on core 0 to add it, and `SEV` back to end core 1's
+    // `WFE` when it fires. Each of those two hops is one core waking the
+    // other, and the scheduler runs the cores of a round one after the
+    // other, so each used to land on a round boundary and these sleeps ran
+    // up to 1300 µs over. The board's cores are coupled now (`interleave`,
+    // `core::sched::TickCursor::couple`): a wake-up reaches a sleeping core
+    // on its own cycle, and these are held to what core 0's are.
     let sleeps = count(&out, "core1 sleeps", "sleeps");
     let worst = count(&out, "core1 sleeps", "worst");
+    // A set is 156.6 ms of waits and the calls between them; the count is
+    // read a moment after it ends.
     assert!(
-        (156_600 / (700 + 2 * ROUND_US)..=156_600 / 700).contains(&sleeps),
+        (156_600 / (700 + SLACK_US)..=156_600 / 700 + 2).contains(&sleeps),
         "core 1 slept {sleeps} times"
     );
     assert!(
-        worst <= 2 * ROUND_US + SLACK_US,
+        worst <= SLACK_US,
         "core 1's worst sleep_us(700) was {worst} us over"
     );
 }
