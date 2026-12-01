@@ -207,6 +207,19 @@ machine "rp2350a" {
     temperature-mc = temperature-mc
   }
 
+  # The three PIO blocks are one piece of logic — a state machine can raise
+  # an IRQ flag in the block next door and have it seen on the next cycle —
+  # so they run as one group: `pio0` owns it and is the one on clk_sys, and
+  # the other two join it. `index` is the block's number, which is also its
+  # pin function (FUNCSEL 6, 7, 8): `gpio_set_function(pin, GPIO_FUNC_PIO0)`
+  # puts PIO0's pad output on `io_bank0.gpioN`, edge for edge on the clk_sys
+  # tick it happens at, and every block reads every GPIO whatever is selected.
+  # Each also has `tx-dreq0`..`3` and `rx-dreq0`..`3` for a DMA controller.
+  # See src/dev/rp2/pio.rs.
+  object pio0 "rp.pio" { clock = clk_sys, io = io_bank0, index = 0 }
+  object pio1 "rp.pio" { index = 1, group = pio0 }
+  object pio2 "rp.pio" { index = 2, group = pio0 }
+
   # The USB controller is not modelled, and nothing else is mapped where a
   # missing peripheral would be. Its register block is the exception because
   # pico-sdk reads it on every boot (`runtime_init_usb_power_down`), to see
@@ -266,6 +279,9 @@ machine "rp2350a" {
   map mem 0x50000000 size 0x4000 = dma
   map mem 0x50100000 size 4K     = usb_dpram
   map mem 0x50110000 size 0x4000 = usbctrl
+  map mem 0x50200000 size 0x4000 = pio0
+  map mem 0x50300000 size 0x4000 = pio1
+  map mem 0x50400000 size 0x4000 = pio2
   map mem 0x50500000 size 0x4000 = qmi.xip-aux
   map mem 0xd0000000 size 0x20000 = sio
 
@@ -324,6 +340,18 @@ machine "rp2350a" {
     wire dma.irq${n} -> cpu0.irq${n + 10}   # DMA_IRQ_0 … DMA_IRQ_3
     wire dma.irq${n} -> cpu1.irq${n + 10}
   }
+  wire pio0.irq0 -> cpu0.irq15       # PIO0_IRQ_0
+  wire pio0.irq0 -> cpu1.irq15
+  wire pio0.irq1 -> cpu0.irq16       # PIO0_IRQ_1
+  wire pio0.irq1 -> cpu1.irq16
+  wire pio1.irq0 -> cpu0.irq17       # PIO1_IRQ_0
+  wire pio1.irq0 -> cpu1.irq17
+  wire pio1.irq1 -> cpu0.irq18       # PIO1_IRQ_1
+  wire pio1.irq1 -> cpu1.irq18
+  wire pio2.irq0 -> cpu0.irq19       # PIO2_IRQ_0
+  wire pio2.irq0 -> cpu1.irq19
+  wire pio2.irq1 -> cpu0.irq20       # PIO2_IRQ_1
+  wire pio2.irq1 -> cpu1.irq20
   wire io_bank0.irq0 -> cpu0.irq21   # IO_IRQ_BANK0
   wire io_bank0.irq1 -> cpu1.irq21
   wire io_qspi.irq0  -> cpu0.irq23   # IO_IRQ_QSPI
