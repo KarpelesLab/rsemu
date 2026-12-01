@@ -13,6 +13,7 @@
 //! | [`timer`] | `rp.timer` | a system timer: the 64-bit microsecond counter and four alarms |
 //! | [`watchdog`] | `rp.watchdog` | the watchdog: countdown, `REASON`, and scratch that survives its reset |
 //! | [`powman`] | `rp.powman` | the power manager: password-protected registers and the always-on millisecond timer |
+//! | [`sha256`] | `rp.sha256` | the SHA-256 accelerator: a real compression function over software-padded blocks |
 //! | [`syscfg`] | `rp.syscfg` | system configuration: sync bypass, `DBGFORCE`, `MEMPOWERDOWN`, `AUXCTRL` as storage |
 //! | [`sysctl`] | `rp.psm`, `rp.accessctrl`, `rp.busctrl`, `rp.tbman`, `rp.glitch-detector` | the small system-control blocks: storage with masks, the ACCESSCTRL password, a PSM `DONE` that follows `FRCE_OFF` |
 //! | [`sysinfo`] | `rp.sysinfo` | `CHIP_ID`, `PACKAGE_SEL`, `PLATFORM`, `GITREF_RP2350` |
@@ -80,6 +81,7 @@ classes! {
     ticks,
     timer,
     watchdog,
+    sha256,
     syscfg,
     sysctl,
     sysinfo,
