@@ -21,11 +21,17 @@
 //! | `tim` | the same, plus TIM2 at 10 kHz with its update interrupt |
 //! | `poll` | a loop reading a USART's and the RTC's status registers |
 //! | `wait` | a loop reading a running TIM2's counter and status register |
+//! | `wait-dma` | the same with a DMA stream enabled and waiting for a request |
 //!
 //! On `stm32wb55` every workload first switches the clock tree to the 64 MHz
 //! the part runs at with its radio on — HSE, PLL ×8 ÷2 ÷2, `SW = PLL` — and
 //! `busy-msi` is the same busy loop left on the reset 4 MHz MSI, for the
 //! contrast. `stm32f407` declares a fixed 168 MHz core.
+//!
+//! `wait-dma` is the `wait` loop on a crystal the core **shares**: an enabled
+//! `st.dma` stream is a second runnable on it, so the scheduler gives the
+//! core no live view and the timer is placed where its reader stands by the
+//! link's other path (`LazyLink::accessor_tick`).
 //!
 //! # What it reports
 //!
@@ -146,6 +152,10 @@ struct Board {
     usart_en: (u32, u32),
     /// That USART's status register, and the RTC's.
     status: [u32; 2],
+    /// The RCC register and bit that clock a DMA controller on the core's
+    /// crystal, and that controller's first stream or channel — `CR`,
+    /// `NDTR`, `PAR` and `M0AR` at 0, 4, 8 and 12 from it.
+    dma: Option<(u32, u32, u32)>,
 }
 
 const BOARDS: &[Board] = &[
@@ -155,9 +165,10 @@ const BOARDS: &[Board] = &[
         hclk: 64_000_000,
         timclk: 64_000_000,
         pll: true,
-        tim2en: 0x5800_0058,                // RCC_APB1ENR1
-        usart_en: (0x5800_0060, 1 << 14),   // RCC_APB2ENR.USART1EN
-        status: [0x4001_381c, 0x4000_280c], // USART1_ISR, RTC_ISR
+        tim2en: 0x5800_0058,                           // RCC_APB1ENR1
+        usart_en: (0x5800_0060, 1 << 14),              // RCC_APB2ENR.USART1EN
+        status: [0x4001_381c, 0x4000_280c],            // USART1_ISR, RTC_ISR
+        dma: Some((0x5800_0048, 1 << 0, 0x4002_0008)), // AHB1ENR.DMA1EN, DMA1_CCR1
     },
     Board {
         name: "stm32f407",
@@ -165,9 +176,10 @@ const BOARDS: &[Board] = &[
         hclk: 168_000_000,
         timclk: 84_000_000,
         pll: false,
-        tim2en: 0x4002_3840,                // RCC_APB1ENR
-        usart_en: (0x4002_3840, 1 << 17),   // RCC_APB1ENR.USART2EN
-        status: [0x4000_4400, 0x4000_280c], // USART2_SR, RTC_ISR
+        tim2en: 0x4002_3840,                            // RCC_APB1ENR
+        usart_en: (0x4002_3840, 1 << 17),               // RCC_APB1ENR.USART2EN
+        status: [0x4000_4400, 0x4000_280c],             // USART2_SR, RTC_ISR
+        dma: Some((0x4002_3830, 1 << 21, 0x4002_6010)), // AHB1ENR.DMA1EN, DMA1_S0CR
     },
 ];
 
@@ -189,6 +201,9 @@ enum Workload {
     /// at the core's own rate or half of it, so unlike the RTC it has
     /// somewhere new to be on every access.
     Wait,
+    /// [`Workload::Wait`] beside an enabled DMA stream that never gets its
+    /// request: a second runnable on the core's crystal.
+    WaitDma,
 }
 
 impl Workload {
@@ -200,6 +215,7 @@ impl Workload {
             Workload::Tim => "tim",
             Workload::Poll => "poll",
             Workload::Wait => "wait",
+            Workload::WaitDma => "wait-dma",
         }
     }
 
@@ -333,6 +349,21 @@ impl Asm {
 ///          ldr  r2, [r5]
 ///          adds r0, #1
 ///          b    poll
+///                                   ; -- `wait-dma`, then as `wait`
+///          mov32 r0, dma.0
+///          ldr  r1, [r0]
+///          mov32 r2, dma.1
+///          orrs r1, r2
+///          str  r1, [r0]
+///          mov32 r0, dma.2
+///          movs r1, #1
+///          str  r1, [r0, #4]        ; NDTR = 1
+///          mov32 r1, COUNTERS + 0x1000
+///          str  r1, [r0, #12]       ; M0AR
+///          mov32 r1, TIM2 + 0x34
+///          str  r1, [r0, #8]        ; PAR
+///          movs r1, #1
+///          str  r1, [r0]            ; CR.EN, peripheral to memory
 ///                                   ; -- `wait`
 ///          mov32 r0, tim2en
 ///          ldr  r1, [r0]
@@ -424,7 +455,20 @@ fn image(board: &Board, workload: Workload) -> Vec<u8> {
         code.mov32(4, board.status[0]);
         code.mov32(5, board.status[1]);
         code.code(&[0x2000, 0x6821, 0x682a, 0x3001, 0xe7fb]);
-    } else if workload == Workload::Wait {
+    } else if matches!(workload, Workload::Wait | Workload::WaitDma) {
+        if workload == Workload::WaitDma {
+            let (en, bit, unit) = board.dma.expect("a row only where there is a controller");
+            code.mov32(0, en);
+            code.code(&[0x6801]);
+            code.mov32(2, bit);
+            code.code(&[0x4311, 0x6001]);
+            code.mov32(0, unit);
+            code.code(&[0x2101, 0x6041]);
+            code.mov32(1, COUNTERS + 0x1000);
+            code.code(&[0x60c1]);
+            code.mov32(1, TIM2 + 0x34);
+            code.code(&[0x6081, 0x2101, 0x6001]);
+        }
         code.mov32(0, board.tim2en);
         code.code(&[0x6801, 0xf041, 0x0101, 0x6001]);
         code.mov32(0, TIM2);
@@ -541,7 +585,10 @@ fn check_guest(board: &Board, workload: Workload, m: &Machine, before: [u64; 3],
             "{label}: {got} TIM2 updates, not {want}"
         );
     }
-    if workload == Workload::Wait {
+    if let (Workload::WaitDma, Some((_, _, unit))) = (workload, board.dma) {
+        assert_eq!(word(m, unit) & 1, 1, "{label}: the stream is not enabled");
+    }
+    if matches!(workload, Workload::Wait | Workload::WaitDma) {
         // The counter the loop reads is running: a debug read finds it where
         // the last round left it, a whole warm-up and more from zero.
         let cnt = word(m, TIM2 + 0x24);
@@ -760,6 +807,9 @@ fn workloads(board: &Board) -> Vec<Workload> {
         Workload::Poll,
         Workload::Wait,
     ]);
+    if board.dma.is_some() {
+        all.push(Workload::WaitDma);
+    }
     all
 }
 
