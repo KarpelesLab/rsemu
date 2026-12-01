@@ -1,0 +1,95 @@
+//! Raspberry Pi RP2350 peripherals.
+//!
+//! The blocks an RP2350 is built from, as separate device classes a
+//! `.machine` file places at the addresses the datasheet gives them. Nothing
+//! here knows what board it is on: every address is a `map` statement.
+//!
+//! | Module | Class | Covers |
+//! | --- | --- | --- |
+//! | [`alias`] | — | the atomic XOR/SET/CLR register aliases and narrow-access rules every block shares |
+//! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE` |
+//!
+//! # Sources
+//!
+//! * The **RP2350 datasheet** (Raspberry Pi Ltd, build 2025) for behaviour;
+//!   each module cites its section.
+//! * **pico-sdk** (BSD-3-Clause), `src/rp2350/hardware_regs`, for register
+//!   offsets, field masks and reset values.
+//! * **pico-bootrom-rp2350** (BSD-3-Clause) for what the boot ROM requires of
+//!   each block. None of its code is reproduced.
+//!
+//! No emulator source of any licence was consulted (`ROADMAP.md` §1).
+//!
+//! `no_std + alloc`, no `unsafe`, no dependencies.
+
+pub mod alias;
+
+use alloc::vec::Vec;
+
+use crate::core::error::Result;
+use crate::machine::validate::ClassSchema;
+
+/// Declare the class modules and the three aggregators over them. One name
+/// per line, so that two changes adding a block each touch different lines.
+macro_rules! classes {
+    ($($module:ident,)*) => {
+        $(pub mod $module;)*
+
+        /// Add every class in this module to a registry.
+        ///
+        /// # Errors
+        ///
+        /// If something already claimed one of the names.
+        pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+            $($module::register(registry)?;)*
+            Ok(())
+        }
+
+        /// Bind every class in this module into the machine graph.
+        ///
+        /// # Errors
+        ///
+        /// If one of the classes is already bound.
+        pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+            $($module::bind(bindings)?;)*
+            Ok(())
+        }
+
+        /// What the validator should know about every class here.
+        #[must_use]
+        pub fn schemas() -> Vec<ClassSchema> {
+            let mut out = Vec::new();
+            $(out.extend($module::schemas());)*
+            out
+        }
+    };
+}
+
+classes! {
+    resets,
+}
+
+/// What every block's snapshot test does: save `saved`, load it into
+/// `restored`. The caller then compares the two.
+#[cfg(test)]
+pub(crate) fn round_trip(
+    saved: &dyn crate::core::device::Device,
+    restored: &dyn crate::core::device::Device,
+) {
+    use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+
+    let class = saved.class();
+    let mut shape = MachineShape::new();
+    shape.add_device("dev", class.name).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("dev", class.name, class.version).unwrap();
+        saved.save(&mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("dev", class.name, class.version, &Migrations::new())
+        .unwrap();
+    restored.load(&mut chunk.reader()).unwrap();
+}

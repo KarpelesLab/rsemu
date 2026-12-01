@@ -233,6 +233,10 @@ pub mod sms;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32")))]
 pub mod stm32;
 
+#[cfg(feature = "dev-rp2350")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-rp2350")))]
+pub mod rp2;
+
 #[cfg(feature = "dev-q35")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-q35")))]
 pub mod q35;

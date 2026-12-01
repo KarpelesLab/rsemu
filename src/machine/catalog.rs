@@ -1487,6 +1487,8 @@ pub fn registry() -> Result<Registry> {
         feature = "machine-spi-flash"
     ))]
     crate::dev::stm32::register(&mut reg)?;
+    #[cfg(feature = "dev-rp2350")]
+    crate::dev::rp2::register(&mut reg)?;
     #[cfg(feature = "dev-lcdc")]
     crate::dev::lcd::register(&mut reg)?;
     #[cfg(any(
@@ -1678,6 +1680,8 @@ pub fn bindings() -> Result<Bindings> {
         feature = "machine-spi-flash"
     ))]
     crate::dev::stm32::bind(&mut b)?;
+    #[cfg(feature = "dev-rp2350")]
+    crate::dev::rp2::bind(&mut b)?;
     #[cfg(feature = "dev-lcdc")]
     crate::dev::lcd::bind(&mut b)?;
     #[cfg(any(
@@ -1886,6 +1890,10 @@ pub fn classes() -> ClassTable {
         feature = "machine-spi-flash"
     ))]
     for schema in crate::dev::stm32::schemas() {
+        table.insert(schema);
+    }
+    #[cfg(feature = "dev-rp2350")]
+    for schema in crate::dev::rp2::schemas() {
         table.insert(schema);
     }
     #[cfg(feature = "cpu-x86")]
