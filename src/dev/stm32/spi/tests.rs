@@ -302,6 +302,132 @@ fn a_frame_costs_the_baud_rate_the_prescaler_names() {
     }
 }
 
+impl Harness {
+    /// Let `ticks` pass the way the scheduler's catch-up lets them pass —
+    /// never through the peripheral's own next event, so each one is an
+    /// `advance_to` of its own — and say how many events that took.
+    fn walk(&self, ticks: u64) -> u32 {
+        let target = self.now.get() + ticks;
+        let mut events = 0;
+        loop {
+            let at = Device::current_tick(&self.spi);
+            let next = Device::next_event_tick(&self.spi).unwrap_or(u64::MAX);
+            let stop = target.min(next);
+            if stop <= at {
+                break;
+            }
+            if next <= target {
+                events += 1;
+            }
+            self.spi.advance_to(stop);
+        }
+        self.now.set(target);
+        events
+    }
+
+    /// Queue one frame of `bits`: a byte access up to eight, a half-word
+    /// above, which is what makes it one frame on the FIFO block.
+    fn send_frame(&self, bits: u8, word: u16) {
+        if bits <= 8 {
+            self.write_wide(0x0c, &[word as u8]);
+        } else {
+            self.write(0x0c, word);
+        }
+    }
+}
+
+/// A transactional frame is one event: its end.
+///
+/// Nothing a guest or the bus can observe moves between the tick a frame
+/// begins on and the tick it ends on, so there is nothing for the scheduler
+/// to be woken for in between. The event used to be computed from the edge
+/// count whichever link was in use, and only the wired link advances that
+/// count: after the first half period the peripheral reported *the next
+/// tick*, every tick, until the frame was over — `bits x 2^(BR+1) - 2^BR`
+/// wake-ups, 136 of them for nine bits at `BR` = 3, and each one a scheduler
+/// round of its own.
+#[test]
+fn a_transactional_frame_is_one_scheduler_event_whatever_br_and_ds_are() {
+    for br in [0u16, 1, 3, 5, 7] {
+        for bits in [4u8, 8, 9, 16] {
+            let (h, echo) = fifo_with_echo(bits);
+            h.set_ds(bits);
+            h.enable_master(br << CR1_BR_SHIFT);
+            let frame = u64::from(bits) * (1u64 << (br + 1));
+            let what = alloc::format!("BR={br}, {bits} bits");
+
+            // One word, and the flags at the two ticks either side of its end.
+            h.send_frame(bits, 0x0a);
+            assert_eq!(Device::next_event_tick(&h.spi), Some(frame), "{what}");
+            assert_eq!(h.walk(frame - 1), 0, "{what}: nothing before the end");
+            assert_eq!(h.read(0x08) & SR_BSY, SR_BSY, "{what}: still shifting");
+            assert_eq!(h.frlvl(), 0, "{what}: and nothing received yet");
+            assert_eq!(h.walk(1), 1, "{what}: the end is the one event");
+            assert_eq!(h.read(0x08) & SR_BSY, 0, "{what}: done on the tick");
+            assert_ne!(h.frlvl(), 0, "{what}: with the word in the Rx FIFO");
+            assert_eq!(Device::next_event_tick(&h.spi), None, "{what}: idle");
+            assert_eq!(h.walk(4 * frame), 0, "{what}: and idle is silent");
+            while h.frlvl() != 0 {
+                h.read_dr_byte();
+            }
+
+            // Two queued behind each other: the second starts on the tick
+            // the first ends on, and that is still one event a word.
+            h.send_frame(bits, 0x05);
+            h.send_frame(bits, 0x03);
+            assert_eq!(h.walk(2 * frame - 1), 1, "{what}: the first of two");
+            assert_eq!(h.read(0x08) & SR_BSY, SR_BSY, "{what}: second in flight");
+            assert_eq!(h.walk(1), 1, "{what}: the second, a frame after it");
+            assert_eq!(h.read(0x08) & SR_BSY, 0, "{what}: both gone");
+            assert_eq!(echo.seen(), [0x0a, 0x05, 0x03], "{what}");
+        }
+    }
+}
+
+/// The same count on the block without a FIFO, eight bits and sixteen.
+#[test]
+fn a_transactional_frame_is_one_scheduler_event_on_the_f4_block_too() {
+    for br in [0u16, 3, 7] {
+        for wide in [false, true] {
+            let h = harness(Link::Transactional);
+            let bits = if wide { 16 } else { 8 };
+            let echo = Echo::new(Format::new(Mode::Mode0, bits, BitOrder::MsbFirst));
+            h.bus
+                .attach(ChipSelect(0), echo as Arc<dyn SpiSlave>)
+                .expect("cs0 is free");
+            h.bus.select(Some(ChipSelect(0)));
+            h.enable_master(br << CR1_BR_SHIFT | if wide { CR1_DFF } else { 0 });
+            let frame = u64::from(bits) * (1u64 << (br + 1));
+            // One in the shift register and one in the buffer behind it.
+            h.write(0x0c, 0x11);
+            h.write(0x0c, 0x22);
+            assert_eq!(h.walk(frame - 1), 0, "BR={br}, {bits} bits");
+            assert_eq!(h.walk(1), 1, "BR={br}, {bits} bits: the first");
+            assert_eq!(h.read(0x08) & SR_BSY, SR_BSY, "the second is shifting");
+            assert_eq!(h.read(0x08) & SR_TXE, SR_TXE, "out of an empty buffer");
+            assert_eq!(h.walk(frame), 1, "BR={br}, {bits} bits: the second");
+            assert_eq!(h.read(0x08) & SR_BSY, 0, "BR={br}, {bits} bits");
+        }
+    }
+}
+
+/// On the wire the edges are the events, two a bit, because something on the
+/// other end of `SCK` is watching them.
+#[test]
+fn a_wired_frame_keeps_an_event_for_every_edge() {
+    for br in [0u16, 3] {
+        for bits in [8u8, 9] {
+            let h = harness_with(Variant::Fifo, Link::Wired);
+            h.set_ds(bits);
+            h.enable_master(br << CR1_BR_SHIFT);
+            let frame = u64::from(bits) * (1u64 << (br + 1));
+            h.send_frame(bits, 0x0a);
+            assert_eq!(h.walk(frame), 2 * u32::from(bits), "BR={br}, {bits} bits");
+            assert_eq!(h.read(0x08) & SR_BSY, 0, "BR={br}, {bits} bits");
+        }
+    }
+}
+
 #[test]
 fn sixteen_bit_frames_carry_sixteen_bits() {
     let h = harness(Link::Transactional);
@@ -603,7 +729,9 @@ fn crc_next_sends_the_accumulator_and_checks_what_comes_back() {
     h.write(0x00, h.read(0x00) | CR1_CRCNEXT);
     h.write(0x0c, 0x00);
     h.wait(64);
-    assert_eq!(echo.seen().last().copied(), Some(u32::from(txcrc)));
+    // The word written to `DR` waits in the buffer behind it and goes out on
+    // the tick the CRC ends, with `BSY` standing across both.
+    assert_eq!(echo.seen(), [0x31, u32::from(txcrc), 0x00]);
     assert_eq!(h.read(0x00) & CR1_CRCNEXT, 0, "and it cleared itself");
     // The echo did not answer with the CRC we calculated, so the comparison
     // fails — which is the flag doing its job.

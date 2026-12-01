@@ -1271,7 +1271,7 @@ impl Shared {
         state.refresh();
         self.ticks.store(state.ticks, Ordering::Relaxed);
         self.next_event
-            .store(Shared::next_event(state), Ordering::Relaxed);
+            .store(self.next_event(state), Ordering::Relaxed);
     }
 
     /// Whether a master has a frame it could start on the next tick.
@@ -1289,17 +1289,28 @@ impl Shared {
     }
 
     /// The tick the next thing happens on, or [`NO_EVENT`].
-    fn next_event(state: &State) -> u64 {
+    ///
+    /// On a wire that is the next `SCK` edge, because something outside is
+    /// watching the line. A transactional frame has no edges in time at all:
+    /// nothing the guest or the bus can see moves between the tick a frame
+    /// begins on and the tick it ends on, so the end is the only event and a
+    /// word costs the scheduler one wake-up whatever `BR` and `DS` are.
+    /// Counting edges here regardless reported the first half period and
+    /// then, since nothing on this link advances the edge count, *the next
+    /// tick* for the rest of the frame — a scheduler round per `PCLK` tick.
+    fn next_event(&self, state: &State) -> u64 {
         if !state.busy {
             if Shared::pending(state) {
                 return state.ticks.saturating_add(1);
             }
             return NO_EVENT;
         }
-        let half = state.half_period();
-        let next = state
-            .started
-            .saturating_add((u64::from(state.edges) + 1) * half);
+        let next = match self.link {
+            Link::Transactional => state.end_tick(),
+            Link::Wired => state
+                .started
+                .saturating_add((u64::from(state.edges) + 1) * state.half_period()),
+        };
         next.max(state.ticks.saturating_add(1))
     }
 
@@ -1584,8 +1595,19 @@ impl Shared {
                 let mut state = self.state.lock();
                 if !state.busy {
                     // A receive-only master starts the next frame the instant
-                    // the previous one ends, for as long as `SPE` stands.
-                    if state.ticks < target && Shared::begin(&mut state) {
+                    // the previous one ends, for as long as `SPE` stands, and
+                    // so does a master with a frame waiting behind the one
+                    // that just went. On the tick the last one ended, not on
+                    // the first advance past it: a frame that waited for that
+                    // advance was a second wake-up a word, and for the tick in
+                    // between the block read as idle in the middle of a
+                    // continuous transfer. RM0351 §42.4.10: "When the next
+                    // transmission can be handled immediately by the master
+                    // (e.g. if the master is in Receive-only mode or its
+                    // Transmit FIFO is not empty), communication is continuous
+                    // and the BSY flag remains set to '1' between transfers on
+                    // the master side."
+                    if Shared::begin(&mut state) {
                         self.publish(&mut state);
                         Step::Present
                     } else {
