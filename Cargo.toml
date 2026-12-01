@@ -4404,3 +4404,16 @@ harness = false
 name             = "board_realtime"
 harness          = false
 required-features = ["machine-stm32wb55", "machine-stm32f407"]
+
+[[bench]]
+# What ten seconds of an `rp2350a` cost the host under each shape of pico-sdk
+# firmware -- both cores asleep, sleeps beside a repeating timer, a 10 kHz
+# interrupt, a busy wait on the timer, one core computing flat out -- with
+# idle skipping (`core::idle`) off and on, and a check that the two runs end
+# in the same console output and state hash. Runs only when
+# `RSEMU_RP2350_DIR` names the fetched corpus (the boot ROM and the built
+# fixtures are not in the repository). `harness = false` for the reason the
+# others give.
+name             = "rp2350_realtime"
+harness          = false
+required-features = ["machine-rp2350a"]

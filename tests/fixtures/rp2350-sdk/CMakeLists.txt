@@ -76,3 +76,18 @@ target_link_libraries(timing pico_stdlib pico_multicore hardware_pwm)
 pico_enable_stdio_uart(timing 1)
 pico_enable_stdio_usb(timing 0)
 pico_add_extra_outputs(timing)
+
+# benches/rp2350_realtime.rs: one executable per firmware shape it times
+# (perf.c says which is which).
+foreach(shape sleep:1 pwm:2 busy:3 compute:4)
+    string(REPLACE ":" ";" pair ${shape})
+    list(GET pair 0 name)
+    list(GET pair 1 number)
+    add_executable(perf_${name} perf.c)
+    target_compile_definitions(perf_${name} PRIVATE PERF_SHAPE=${number}
+        PICO_USE_GPIO_COPROCESSOR=0)
+    target_link_libraries(perf_${name} pico_stdlib hardware_pwm)
+    pico_enable_stdio_uart(perf_${name} 1)
+    pico_enable_stdio_usb(perf_${name} 0)
+    pico_add_extra_outputs(perf_${name})
+endforeach()

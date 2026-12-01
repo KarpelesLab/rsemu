@@ -79,6 +79,15 @@ machine "rp2350a" {
   #      Non-secure instances, the second of which Secure code reaches as 5;
   #   0  the GPIO coprocessor, pico-sdk's default route to the SIO's GPIO
   #      registers — one object, because the registers are shared.
+  #
+  # `idle-skip` passes the time a core spends asleep in `wfi`/`wfe`, and the
+  # iterations of a loop that provably changes nothing, in one step each
+  # instead of a cycle at a time (`core::idle`). It is exact — the machine
+  # is in the same state with it off, at every instant; tests/
+  # rp2350_idle_skip.rs and benches/rp2350_realtime.rs hold it to that — and
+  # it is what a board with a core parked in the ROM costs nothing for:
+  # pico-sdk firmware asleep runs at a few hundred times real time with it
+  # and somewhat below real time without.
   object rcp   "rp.rcp"   { processors = [cpu0, cpu1] }
   object dcp0  "rp.dcp"   { }
   object dcp1  "rp.dcp"   { }
@@ -89,6 +98,7 @@ machine "rp2350a" {
     idau = "rp2350", sau-regions = 8, mpu-regions = 8
     priority-bits = 4, vtor = 0
     cp0 = gpioc, cp4 = dcp0, cp5 = dcp0, cp7 = rcp
+    idle-skip = true
   }
   object cpu1 "cpu.arm.v7m" {
     clock = clk_sys, space = mem
@@ -96,6 +106,7 @@ machine "rp2350a" {
     idau = "rp2350", sau-regions = 8, mpu-regions = 8
     priority-bits = 4, vtor = 0
     cp0 = gpioc, cp4 = dcp1, cp5 = dcp1, cp7 = rcp
+    idle-skip = true
   }
 
   # ---------------------------------------------------------------------
