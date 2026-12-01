@@ -99,6 +99,31 @@
 //!   pin is muxed to the block: toggling a pin nobody selected is the
 //!   previous case.
 //!
+//! # The look-ahead is in the snapshot
+//!
+//! The copy run ahead is derived from the state — but *how far* it was run
+//! is not, and decides things a snapshot has to reproduce. The bound a
+//! look-ahead is given depends on how many came before it undisturbed, and
+//! the tick it stops on is published as the group's next event: the
+//! scheduler ends the processors' round there and brings the group up to it,
+//! so both where the group stands at a given instant (which its chunk
+//! records) and how the machine's time is cut into rounds follow from a
+//! number that is in no register.
+//!
+//! For a while a restored group started over — no copy, the smallest bound,
+//! every stalled state machine looked at again — and went on correctly and
+//! *differently*: a board restored while PIO was running stood 10 752 ticks
+//! further on than the board that was never stopped, 100 µs later, at an
+//! instant when both were otherwise identical. So each block's chunk carries
+//! the bound, and how many executed cycles the copy stands beyond the state
+//! (if there is a copy); and each state machine's carries whether it is
+//! parked on a stall, because looking at it again is a cycle of the bound.
+//! The copy itself is then run again from the restored state for exactly
+//! those cycles, which stops where it stopped before for the reason it
+//! stopped — once every block of the group and the pins are back
+//! ([`Device::after_load`]), since the group's state arrives in as many
+//! chunks as it has blocks.
+//!
 //! # Two processors on one crystal
 //!
 //! A register access is answered with the group advanced to the tick the
@@ -209,7 +234,7 @@ use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
-use crate::core::state::{ChunkReader, ChunkWriter};
+use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
@@ -222,7 +247,10 @@ use engine::{BLOCKS, Block, Core, LINE_IRQ, LINE_RX_DREQ, LINE_TX_DREQ, NEVER, O
 
 const CLASS_NAME: &str = "rp.pio";
 /// 2: the chunk begins with whether the block is held in reset
-/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)), and carries the
+/// look-ahead: its bound and how far the copy stands beyond the state, after
+/// the group's tick and pins, and each state machine's `blocked` flag at its
+/// end. See the module documentation, "The look-ahead is in the snapshot".
 const STATE_VERSION: u32 = 2;
 
 /// The handle a block publishes for its neighbours to join: its [`Group`],
@@ -259,6 +287,19 @@ struct Ahead {
     wake: bool,
     /// Whether the budget ran out.
     spent: bool,
+    /// How many cycles the copy has executed that `Guarded::core` has not:
+    /// what it would take to run the one to the other again, and so all a
+    /// snapshot needs of the copy.
+    beyond: u32,
+}
+
+/// The look-ahead as a snapshot has it.
+#[derive(Debug, Clone, Copy)]
+struct Lookahead {
+    /// `Guarded::budget`.
+    budget: u32,
+    /// `Ahead::beyond`, if there was a copy.
+    beyond: Option<u32>,
 }
 
 /// What the group's lock guards.
@@ -270,6 +311,10 @@ struct Guarded {
     ahead: Option<Box<Ahead>>,
     /// How many cycles the next look-ahead may execute.
     budget: u32,
+    /// The look-ahead a snapshot was taken with, from [`Device::load`] until
+    /// [`Device::after_load`] rebuilds `ahead` from it; nothing looks ahead
+    /// in between.
+    restoring: Option<Lookahead>,
     /// What each block's outputs were last told; `None` forces a drive.
     driven: [Option<Outputs>; BLOCKS],
     /// Each block's pin function, for the pins that select it.
@@ -324,6 +369,7 @@ impl Group {
                     core: Core::new(),
                     ahead: None,
                     budget: LOOKAHEAD_MIN,
+                    restoring: None,
                     driven: [None; BLOCKS],
                     ports: [const { None }; BLOCKS],
                 },
@@ -350,28 +396,58 @@ impl Group {
     /// ahead of itself first if nothing says where it is going.
     fn republish(&self, g: &mut Guarded) {
         self.tick.store(g.core.tick, Ordering::Relaxed);
-        if g.ahead.is_none() && g.core.next_action() != NEVER {
-            for b in 0..BLOCKS {
-                g.core.visible[b] = g.ports[b].as_ref().map_or(0, |p| p.selected() as u32);
-            }
-            let mut ahead = Box::new(Ahead {
-                core: g.core.clone(),
-                wake: true,
-                spent: false,
-            });
-            let mut budget = g.budget;
-            match ahead.core.run(NEVER, &mut budget) {
-                Stop::Idle => ahead.wake = false,
-                Stop::Budget => ahead.spent = true,
-                Stop::Event | Stop::Reached => {}
-            }
-            g.ahead = Some(ahead);
+        if g.restoring.is_none() && g.ahead.is_none() && g.core.next_action() != NEVER {
+            let budget = g.budget;
+            g.ahead = Some(Group::look(g, budget));
         }
         let next = match &g.ahead {
             Some(ahead) if ahead.wake => ahead.core.tick,
             _ => NEVER,
         };
         self.next_event.store(next, Ordering::Relaxed);
+    }
+
+    /// A copy of the group run ahead of itself for at most `budget` executed
+    /// cycles.
+    fn look(g: &mut Guarded, budget: u32) -> Box<Ahead> {
+        for b in 0..BLOCKS {
+            g.core.visible[b] = g.ports[b].as_ref().map_or(0, |p| p.selected() as u32);
+        }
+        let mut ahead = Box::new(Ahead {
+            core: g.core.clone(),
+            wake: true,
+            spent: false,
+            beyond: 0,
+        });
+        let mut left = budget;
+        match ahead.core.run(NEVER, &mut left) {
+            Stop::Idle => ahead.wake = false,
+            Stop::Budget => ahead.spent = true,
+            Stop::Event | Stop::Reached => {}
+        }
+        ahead.beyond = budget - left;
+        ahead
+    }
+
+    /// The machine around the group is restored ([`Device::after_load`]):
+    /// put the look-ahead back as the snapshot had it. Every block of the
+    /// group calls this and the first does the work. See the module
+    /// documentation, "The look-ahead is in the snapshot".
+    fn after_load(&self) {
+        {
+            let mut g = self.state.lock();
+            let Some(saved) = g.restoring.take() else {
+                return;
+            };
+            g.budget = saved.budget.clamp(LOOKAHEAD_MIN, LOOKAHEAD_MAX);
+            // The same cycles from the same state stop in the same place for
+            // the same reason: the copy the saved machine was holding.
+            g.ahead = saved
+                .beyond
+                .map(|beyond| Group::look(&mut g, beyond.min(LOOKAHEAD_MAX)));
+            self.republish(&mut g);
+        }
+        self.deliver();
     }
 
     /// Simulate to `tick`, driving every output change on the tick it
@@ -403,11 +479,13 @@ impl Group {
                     // Somebody is looking in the middle: run the real state
                     // up to where they are looking. Nothing visible happens
                     // on the way, or the look-ahead would have stopped there.
-                    Some(ahead) => {
+                    Some(mut ahead) => {
                         let mut unbounded = u32::MAX;
                         if g.core.run(tick, &mut unbounded) == Stop::Idle {
                             g.core.tick = tick;
                         }
+                        // Cycles the copy is no longer ahead by.
+                        ahead.beyond = ahead.beyond.saturating_sub(u32::MAX - unbounded);
                         g.ahead = Some(ahead);
                     }
                 }
@@ -849,9 +927,16 @@ impl Device for Pio {
         self.window.reset.save(w)?;
         let group = self.window.group();
         let g = group.state.lock();
-        // The tick and the pins are the group's, and every block saves them:
-        // load order is nobody's to depend on.
+        // The tick, the pins and the look-ahead are the group's, and every
+        // block saves them: load order is nobody's to depend on.
         g.core.save_shared(w)?;
+        let look = g.restoring.unwrap_or(Lookahead {
+            budget: g.budget,
+            beyond: g.ahead.as_ref().map(|ahead| ahead.beyond),
+        });
+        w.write_u32(look.budget)?;
+        w.write_bool(look.beyond.is_some())?;
+        w.write_u32(look.beyond.unwrap_or(0))?;
         g.core.blocks[self.window.index].save(w)
     }
 
@@ -862,14 +947,27 @@ impl Device for Pio {
         {
             let mut g = group.state.lock();
             g.core.load_shared(r)?;
+            let budget = r.read_u32()?;
+            let ahead = r.read_bool()?;
+            let beyond = r.read_u32()?;
             g.core.blocks[b] = Block::load(r)?;
-            g.core.wake_all();
             g.driven[b] = None;
-            g.invalidate();
+            // No look-ahead until the whole group and its pins are back
+            // (`after_load`): one made now would be of a group whose other
+            // blocks are still the old machine's.
+            g.ahead = None;
+            g.restoring = Some(Lookahead {
+                budget,
+                beyond: ahead.then_some(beyond),
+            });
             group.republish(&mut g);
         }
         group.deliver();
         Ok(())
+    }
+
+    fn after_load(&self) {
+        self.window.group().after_load();
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {

@@ -268,9 +268,12 @@ pub(super) struct Sm {
     stalled: bool,
     /// An `IRQ WAIT` has raised its flag and is waiting for it to clear.
     irq_waiting: bool,
-    /// Stalled on something only an outside event can change. Derived: not
-    /// in a snapshot, and a restored machine simply retries once.
-    blocked: bool,
+    /// Stalled on something only an outside event can change, and not
+    /// looked at since. It follows from the rest, but it is in a snapshot:
+    /// a restored machine that retried once would spend a cycle of the
+    /// look-ahead's bound doing it, and stop one cycle short of where the
+    /// saved one did (`rp.pio`, "The look-ahead is in the snapshot").
+    pub(super) blocked: bool,
     /// The most recent `OUT`/`SET` pin write, which `OUT_STICKY` keeps
     /// asserted (`STICKY_*`, mask, data).
     sticky_kind: u8,
@@ -895,7 +898,13 @@ impl Sm {
         w.write_u8(self.div_acc)?;
         w.write_u64(self.skip_tick)?;
         self.tx.save(w)?;
-        self.rx.save(w)
+        self.rx.save(w)?;
+        // Whether it is stalled on something outside itself and has not been
+        // looked at since: not what the state machine is, but what the
+        // engine has and has not done about it, and a cycle spent looking
+        // again is a cycle of the look-ahead's budget (`rp.pio`, "The
+        // look-ahead is in the snapshot").
+        w.write_bool(self.blocked)
     }
 
     fn load(r: &mut ChunkReader<'_>) -> Result<Sm> {
@@ -924,6 +933,7 @@ impl Sm {
         sm.skip_tick = r.read_u64()?;
         sm.tx = Fifo::load(r)?;
         sm.rx = Fifo::load(r)?;
+        sm.blocked = r.read_bool()?;
         Ok(sm)
     }
 }
@@ -1005,7 +1015,9 @@ impl Block {
         }
     }
 
-    /// Without the derived `blocked` flags: what a snapshot holds.
+    /// Without the `blocked` flags, which say what the engine has looked at
+    /// and not what the block is: for comparing two runs of one program
+    /// that were advanced in different steps.
     #[cfg(test)]
     pub(super) fn normalised(mut self) -> Block {
         for sm in &mut self.sm {

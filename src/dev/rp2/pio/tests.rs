@@ -1481,6 +1481,75 @@ fn a_snapshot_mid_program_resumes_identically() {
     assert_eq!(now(&restored), 3000);
 }
 
+/// What the scheduler does with a lazily advanced device: take it to the
+/// tick it asked to be woken at. Returns that tick.
+fn wake(dev: &Pio) -> u64 {
+    let next = Device::next_event_tick(dev).expect("a running program asks to be woken");
+    Device::advance_to(dev, next);
+    next
+}
+
+/// Where a running group asks to be woken is not in its registers: it is how
+/// far the look-ahead got, which depends on how many look-aheads came before
+/// it undisturbed. The scheduler ends a round there and brings the group up
+/// to it, so a restored group that started its look-ahead over stood on a
+/// different tick from the saved one at the same instant, and cut the
+/// machine's time into different rounds.
+///
+/// The test above could not see it. It moves both devices to ticks of its
+/// own choosing and writes a register between each, which starts every
+/// look-ahead over on both sides; and it compares the blocks, not where the
+/// group stands or when it next wants to run.
+#[test]
+fn a_restored_group_asks_to_be_woken_where_the_saved_one_does() {
+    // State machine 0 spins flat out and shows nothing; state machine 1 is
+    // parked on an empty TX FIFO.
+    let build = || {
+        let dev = Pio::with_index(0);
+        load(&dev, &[jmp(ALWAYS, 0), pull(false, true), jmp(ALWAYS, 1)]);
+        dev
+    };
+    let saved = build();
+    wr(&saved, sm_reg(1, SM_INSTR), u32::from(jmp(ALWAYS, 1)));
+    enable(&saved, 0b11);
+    // Undisturbed, the bound grows: each wake-up is further off than the last.
+    let first = wake(&saved);
+    let second = wake(&saved);
+    let third = wake(&saved);
+    assert!(third - second > second - first, "{first} {second} {third}");
+    // Somebody catches the group up part of the way to the next one, which
+    // the copy run ahead survives.
+    let next = Device::next_event_tick(&saved).expect("still running");
+    let mid = third + (next - third) / 3;
+    Device::advance_to(&saved, mid);
+    assert_eq!(Device::next_event_tick(&saved), Some(next));
+    assert!(sm(&saved, 1).blocked, "parked");
+
+    let restored = build();
+    crate::dev::rp2::round_trip(&saved, &restored);
+    assert_eq!(now(&restored), mid);
+    assert_eq!(block(&restored), block(&saved));
+    assert!(sm(&restored, 1).blocked, "and not looked at again");
+    assert_eq!(
+        Device::next_event_tick(&restored),
+        Some(next),
+        "the look-ahead the saved group was holding, not a new one from here"
+    );
+    for n in 0..6 {
+        assert_eq!(wake(&restored), wake(&saved), "wake-up {n}");
+        assert_eq!(now(&restored), now(&saved));
+        assert_eq!(block(&restored), block(&saved), "wake-up {n}");
+    }
+    // A second snapshot, taken right on a wake-up, where there is no copy
+    // part-way through: the bound alone has to come back.
+    let again = build();
+    crate::dev::rp2::round_trip(&saved, &again);
+    for n in 0..4 {
+        assert_eq!(wake(&again), wake(&saved), "wake-up {n} of the second");
+    }
+    assert_eq!(block(&again), block(&saved));
+}
+
 #[test]
 fn an_irq_wait_loop_is_an_event_each_time_round() {
     // set x, 4 / again: irq wait 0 / jmp x-- again / halt: jmp halt, at a
