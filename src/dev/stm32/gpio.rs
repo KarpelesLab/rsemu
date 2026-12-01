@@ -376,8 +376,18 @@ impl State {
     /// One [`Drive`] covers all three because a pull resistor only matters when
     /// the stage is not driving: a push-pull output overrules the resistor
     /// beside it in hardware, and [`Drive`]'s strength ordering says so.
-    fn pad_drive(&self, n: u32, alternate: u32) -> Drive {
+    ///
+    /// `held` is the outside world's hand on the pin, where an embedder has
+    /// put one there: a driver strong enough to overrule the pull resistor,
+    /// so a pin the port is not driving presents that level rather than its
+    /// resistor's. Everything listening to the pin's net (the `SYSCFG` mux
+    /// ahead of the EXTI, above all) then sees the level `IDR` reads.
+    fn pad_drive(&self, n: u32, alternate: u32, held: Option<Level>) -> Drive {
         let bit = 1u32 << n;
+        let released = |state: &State| match held {
+            Some(level) if state.mode(n) != MODE_ANALOG => Drive::strong(level),
+            _ => state.pull(n),
+        };
         let driven = match self.mode(n) {
             MODE_OUTPUT => Some(Level::from_bool(self.odr & bit != 0)),
             MODE_ALTERNATE => Some(Level::from_bool(alternate & bit != 0)),
@@ -388,11 +398,11 @@ impl State {
             Some(level) if self.open_drain(n) => match Drive::open_drain(level) {
                 // Asked for a one, so the stage is off and the resistor is all
                 // that is left.
-                Drive::HiZ => self.pull(n),
-                held => held,
+                Drive::HiZ => released(self),
+                stage => stage,
             },
             Some(level) => Drive::strong(level),
-            None => self.pull(n),
+            None => released(self),
         }
     }
 }
@@ -452,6 +462,12 @@ struct Pads {
     /// One bit per pin: the level the alternate-function peripheral is
     /// driving.
     alternate: AtomicU32,
+    /// One bit per pin an embedder has taken hold of with
+    /// [`Gpio::set_external`]: something outside the chip is driving that
+    /// pin hard, at the level `external` holds. A level that arrives on an
+    /// `in{n}` wire does not set it; a board's wires describe their own
+    /// drivers.
+    held: AtomicU32,
 }
 
 impl Pads {
@@ -549,9 +565,13 @@ impl Registers {
     /// What each pad presents to its net, one [`Drive`] per pin.
     fn pin_drives(&self, state: &State) -> [Drive; PINS as usize] {
         let alternate = self.pads.get(PadKind::Alternate);
+        let external = self.pads.get(PadKind::External);
+        let held = self.pads.held.load(Ordering::Acquire);
         let mut out = [Drive::HiZ; PINS as usize];
         for (n, slot) in out.iter_mut().enumerate() {
-            *slot = state.pad_drive(n as u32, alternate);
+            let bit = 1u32 << n;
+            let hand = (held & bit != 0).then(|| Level::from_bool(external & bit != 0));
+            *slot = state.pad_drive(n as u32, alternate, hand);
         }
         out
     }
@@ -908,10 +928,17 @@ impl Gpio {
     /// Ignored where `MODER` has made the pin an output — a port driving a pin
     /// wins over whatever is on the other end of it, which is what a short
     /// circuit is and what this model does not have.
+    ///
+    /// From the first call on, the pin's own wire (`p{n}`) carries this level
+    /// as a strong drive wherever the port is not driving the pin itself, so
+    /// it overrules a pull resistor there as it does in `IDR`. This is the
+    /// one call an embedder needs for a button or an interrupt line: what
+    /// the board wires to `p{n}` follows it.
     pub fn set_external(&self, n: u32, level: bool) {
         if n >= PINS {
             return;
         }
+        self.regs.pads.held.fetch_or(1 << n, Ordering::Release);
         self.regs.pads.set(PadKind::External, n, level);
         self.regs.refresh_pins();
     }
@@ -1361,6 +1388,64 @@ mod tests {
         assert_eq!(level(), 1);
         poke(&gpio, 0x18, 1 << (13 + 16));
         assert_eq!(level(), 0);
+    }
+
+    /// A pin an embedder holds presents that level on its own wire, pull
+    /// resistor or not.
+    ///
+    /// The wire is what a board runs to the `SYSCFG` mux ahead of the EXTI.
+    /// An input with its pull-up on used to present the resistor alone, so a
+    /// line the outside world pulled low stayed high there while `IDR` read
+    /// low, and the falling edge an interrupt line exists to make never
+    /// reached the EXTI.
+    #[test]
+    fn a_pin_held_from_outside_overrules_its_pull_on_the_wire() {
+        #[derive(Debug, Default)]
+        struct Probe {
+            level: crate::core::sync::AtomicU32,
+        }
+        impl WireSink for Probe {
+            fn set_level(&self, _src: WireId, _line: u32, level: Level) {
+                self.level.store(
+                    u32::from(level.is_high()),
+                    crate::core::sync::Ordering::Relaxed,
+                );
+            }
+        }
+
+        let gpio = port();
+        let ids = WireIdAllocator::new();
+        let id = ids.alloc();
+        let probe = Arc::new(Probe::default());
+        let wire = Wire::builder()
+            .source(id)
+            .sink(Arc::clone(&probe) as Arc<dyn WireSink>, 0)
+            .build_shared();
+        Device::connect(&gpio, "p11", WireSource::new(wire, id)).expect("a port drives p11");
+        let level = || probe.level.load(crate::core::sync::Ordering::Relaxed);
+
+        // Input (the reset mode of this fixture), pull-up on pin 11.
+        poke(&gpio, 0x00, 0);
+        poke(&gpio, 0x0c, 0b01 << (11 * 2));
+        assert_eq!(level(), 1, "nobody holds the pin: the resistor has it");
+
+        gpio.set_external(11, false);
+        assert_eq!(peek(&gpio, 0x10) & (1 << 11), 0, "IDR reads the hand");
+        assert_eq!(level(), 0, "and so does the wire");
+        gpio.set_external(11, true);
+        assert_eq!(level(), 1);
+        gpio.set_external(11, false);
+        assert_eq!(level(), 0);
+
+        // The port driving the pin itself still wins.
+        as_output(&gpio, 11);
+        poke(&gpio, 0x18, 1 << 11);
+        assert_eq!(level(), 1, "an output stage overrules the hand");
+        // An analogue pin presents nothing.
+        poke(&gpio, 0x18, 1 << (11 + 16));
+        poke(&gpio, 0x00, 0b11 << (11 * 2));
+        gpio.set_external(11, true);
+        assert_eq!(level(), 0, "the analogue switch is open");
     }
 
     #[test]
