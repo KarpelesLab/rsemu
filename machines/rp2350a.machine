@@ -26,6 +26,14 @@ machine "rp2350a" {
   # SYSINFO.CHIP_ID's revision nibble: 2 is silicon A2, 3 is A4 (sic). It has
   # to match the boot ROM image supplied.
   param revision = 2
+  # What the ADC's inputs read, in millivolts against a 3.3 V reference
+  # (GP26-GP29 are channels 0-3), and the die temperature the fifth channel
+  # reports, in milli-degrees.
+  param adc0-mv = 0
+  param adc1-mv = 0
+  param adc2-mv = 0
+  param adc3-mv = 0
+  param temperature-mc = 27000
 
   # The one crystal. Every other source — the ring oscillator, both PLLs —
   # is an exact ratio of it (docs/techniques/clock-control.md, "It does not
@@ -184,6 +192,20 @@ machine "rp2350a" {
   object spi1 "rp.spi" { clock = clk_peri, bus = "spi1" }
   object i2c0 "rp.i2c" { clock = clk_sys, bus = "i2c0" }
   object i2c1 "rp.i2c" { clock = clk_sys, bus = "i2c1" }
+  # The DMA controller masters the bus, one transfer per clk_sys cycle,
+  # made when it is caught up: it takes no budget of its own.
+  # DREQ_SHA256 (54) is tied high: `rp.sha256` hashes inside the write and
+  # is always ready for more.
+  object dma "rp.dma" { clock = clk_sys, space = mem, tied-high = [54] }
+  # Twelve PWM slices; no pin is driven (src/dev/rp2/pwm.rs).
+  object pwm "rp.pwm" { clock = clk_sys }
+  # A conversion is 96 cycles of clk_adc.
+  object adc "rp.adc" {
+    clock = clk_adc
+    channel0-mv = adc0-mv, channel1-mv = adc1-mv
+    channel2-mv = adc2-mv, channel3-mv = adc3-mv
+    temperature-mc = temperature-mc
+  }
 
   # The USB controller is not modelled, and nothing else is mapped where a
   # missing peripheral would be. Its register block is the exception because
@@ -221,6 +243,8 @@ machine "rp2350a" {
   map mem 0x40088000 size 0x4000 = spi1
   map mem 0x40090000 size 0x4000 = i2c0
   map mem 0x40098000 size 0x4000 = i2c1
+  map mem 0x400a0000 size 0x4000 = adc
+  map mem 0x400a8000 size 0x4000 = pwm
   map mem 0x400b0000 size 0x4000 = timer0
   map mem 0x400b8000 size 0x4000 = timer1
   map mem 0x400c8000 size 0x4000 = qmi.xip-ctrl
@@ -239,6 +263,7 @@ machine "rp2350a" {
   map mem 0x4013c000 size 0x4000 = otp.raw-guarded
   map mem 0x40158000 size 0x4000 = glitch
   map mem 0x40160000 size 0x4000 = tbman
+  map mem 0x50000000 size 0x4000 = dma
   map mem 0x50100000 size 4K     = usb_dpram
   map mem 0x50110000 size 0x4000 = usbctrl
   map mem 0x50500000 size 0x4000 = qmi.xip-aux
@@ -264,6 +289,25 @@ machine "rp2350a" {
   wire ticks.watchdog -> watchdog.enable
 
   # ---------------------------------------------------------------------
+  # DMA requests (datasheet §12.6.4.1; dreq.h). High means one more
+  # transfer to or from the peripheral is good now.
+  # ---------------------------------------------------------------------
+  wire uart0.tx-dreq -> dma.dreq28   # DREQ_UART0_TX
+  wire uart0.rx-dreq -> dma.dreq29   # DREQ_UART0_RX
+  wire uart1.tx-dreq -> dma.dreq30   # DREQ_UART1_TX
+  wire uart1.rx-dreq -> dma.dreq31   # DREQ_UART1_RX
+  wire adc.dreq      -> dma.dreq48   # DREQ_ADC
+  # For the SPI and I2C controllers, when they are placed:
+  #   wire spi0.tx-dreq -> dma.dreq24   # DREQ_SPI0_TX
+  #   wire spi0.rx-dreq -> dma.dreq25   # DREQ_SPI0_RX
+  #   wire spi1.tx-dreq -> dma.dreq26   # DREQ_SPI1_TX
+  #   wire spi1.rx-dreq -> dma.dreq27   # DREQ_SPI1_RX
+  #   wire i2c0.tx-dreq -> dma.dreq44   # DREQ_I2C0_TX
+  #   wire i2c0.rx-dreq -> dma.dreq45   # DREQ_I2C0_RX
+  #   wire i2c1.tx-dreq -> dma.dreq46   # DREQ_I2C1_TX
+  #   wire i2c1.rx-dreq -> dma.dreq47   # DREQ_I2C1_RX
+
+  # ---------------------------------------------------------------------
   # Interrupts (datasheet §3.2; intctrl.h). A system interrupt reaches both
   # cores' NVICs; the per-core ones go to their own.
   # ---------------------------------------------------------------------
@@ -272,6 +316,14 @@ machine "rp2350a" {
     wire timer0.irq${n} -> cpu1.irq${n}
     wire timer1.irq${n} -> cpu0.irq${n + 4}
     wire timer1.irq${n} -> cpu1.irq${n + 4}
+  }
+  for n in 0..2 {
+    wire pwm.irq${n} -> cpu0.irq${n + 8}    # PWM_IRQ_WRAP_0, _1
+    wire pwm.irq${n} -> cpu1.irq${n + 8}
+  }
+  for n in 0..4 {
+    wire dma.irq${n} -> cpu0.irq${n + 10}   # DMA_IRQ_0 … DMA_IRQ_3
+    wire dma.irq${n} -> cpu1.irq${n + 10}
   }
   wire io_bank0.irq0 -> cpu0.irq21   # IO_IRQ_BANK0
   wire io_bank0.irq1 -> cpu1.irq21
@@ -297,6 +349,8 @@ machine "rp2350a" {
   wire i2c0.irq    -> cpu1.irq36
   wire i2c1.irq    -> cpu0.irq37     # I2C1_IRQ
   wire i2c1.irq    -> cpu1.irq37
+  wire adc.irq     -> cpu0.irq35     # ADC_IRQ_FIFO
+  wire adc.irq     -> cpu1.irq35
   wire otp.irq     -> cpu0.irq38     # OTP_IRQ
   wire otp.irq     -> cpu1.irq38
   wire trng.irq    -> cpu0.irq39     # TRNG_IRQ
