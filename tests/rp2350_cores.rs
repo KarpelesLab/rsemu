@@ -254,7 +254,7 @@ fn an_rcp_fault_on_core_1_is_an_nmi_on_both() {
 }
 
 #[test]
-fn tt_and_the_dcp_stub_answer_through_the_machine_file_too() {
+fn tt_and_the_dcp_answer_through_the_machine_file_too() {
     let (_machine, cpu0, cpu1) = board();
     //      tt r0, r1 ; mrc p4, #0, r2, c0, c0, #1 ; b .
     load(&cpu0, CORE0, &[0xe841_f000, 0xee10_2430, 0xe7fe]);

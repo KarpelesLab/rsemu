@@ -1,12 +1,13 @@
-//! The RP2350's coprocessors: the **redundancy coprocessor** (`rp.rcp`,
-//! coprocessor 7 of each Cortex-M33), and a stub of the double-precision
-//! coprocessor (`rp.dcp`, coprocessors 4 and 5).
+//! The RP2350's **redundancy coprocessor** (`rp.rcp`, coprocessor 7 of each
+//! Cortex-M33). Its siblings are [`dcp`](super::dcp) (coprocessors 4 and 5)
+//! and [`gpioc`](super::gpioc) (coprocessor 0), which borrow this module's
+//! [`Encoding`].
 //!
-//! Neither is memory-mapped. Each is reached by coprocessor instructions and
+//! It is not memory-mapped. It is reached by coprocessor instructions and
 //! attaches to a core through `cpu::arm::v7m::coproc` — `cp7 = rcp` on the
-//! core's object — so the `Coprocessor` implementations here exist only in a
-//! build with `cpu-arm-v7m`; without it the classes still build, and nothing
-//! can issue them an instruction.
+//! core's object — so the `Coprocessor` implementation here exists only in a
+//! build with `cpu-arm-v7m`; without it the class still builds, and nothing
+//! can issue it an instruction.
 //!
 //! # The redundancy coprocessor
 //!
@@ -112,26 +113,11 @@
 //! Security Extension presents every instruction as Non-secure, so the RCP
 //! belongs on a `security = "secure-only"` part.
 //!
-//! # The double-precision coprocessor: a stub
-//!
-//! `rp.dcp` answers **one** instruction: `MRC p4, #0, Rt, c0, c0, #1`
-//! (`RCMP`, "read processed status", and its non-delaying twin `PCMP`),
-//! which pico-sdk's `runtime_init_per_core_enable_coprocessors` executes
-//! once per core at start-up to clear the "engaged" flag, discarding the
-//! result. It returns zero. The datasheet (§3.6.2) names the instruction and
-//! does not give the format of the processed status, so zero is a
-//! placeholder for a value nothing reads, not a claim about hardware.
-//! Everything else on coprocessors 4 and 5 is UNDEFINED: there is no
-//! arithmetic here, and firmware built to use the DCP for `double` maths
-//! takes a UsageFault at its first operation rather than computing garbage.
-//! It has no state.
-//!
 //! # Sources
 //!
-//! RP2350 datasheet §3.6.2 (DCP) and §3.6.3 (RCP); pico-sdk (BSD-3-Clause)
-//! `hardware_rcp/include/hardware/rcp.h` and `hardware_dcp` for the
-//! encodings, and `pico_runtime_init/runtime_init.c` for the one DCP
-//! instruction; pico-bootrom-rp2350 (BSD-3-Clause) for the order the boot
+//! RP2350 datasheet §3.6.3; pico-sdk (BSD-3-Clause)
+//! `hardware_rcp/include/hardware/rcp.h` for the encodings;
+//! pico-bootrom-rp2350 (BSD-3-Clause) for the order the boot
 //! ROM uses them in. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
@@ -153,7 +139,6 @@ use crate::machine::realize::{BindCtx, Instance};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 const RCP_CLASS: &str = "rp.rcp";
-const DCP_CLASS: &str = "rp.dcp";
 const STATE_VERSION: u32 = 1;
 
 /// How many processors, and so RCP instances, an RP2350 has.
@@ -859,7 +844,7 @@ impl Instance for Rcp {
 mod port {
     //! The cores' side: `cpu::arm::v7m::coproc`.
 
-    use super::{Dcp, Encoding, Form, Outcome, Shared};
+    use super::{Encoding, Form, Outcome, Shared};
     use crate::cpu::arm::v7m::coproc::{Coprocessor, CpAccess, CpInsn, CpKind, CpResult};
 
     fn encoding(insn: &CpInsn) -> Encoding {
@@ -899,62 +884,7 @@ mod port {
         }
     }
 
-    impl Coprocessor for Dcp {
-        fn execute(&self, access: &CpAccess) -> CpResult {
-            if Dcp::is_rcmp(encoding(&access.insn)) {
-                CpResult::Done(0)
-            } else {
-                CpResult::Undefined
-            }
-        }
-    }
 }
-
-/// The `rp.dcp` device: a stub of one core's double-precision coprocessor.
-/// See the module documentation for the one instruction it answers.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Dcp;
-
-impl Dcp {
-    /// Build one from machine-description properties: it takes none.
-    ///
-    /// # Errors
-    ///
-    /// If any property was given.
-    pub fn new(props: &Props) -> Result<Dcp> {
-        props.reader().finish()?;
-        Ok(Dcp)
-    }
-
-    /// Whether an instruction is `RCMP`/`PCMP`: `MRC p4, #0, Rt, c0, c0, #1`.
-    #[must_use]
-    pub const fn is_rcmp(e: Encoding) -> bool {
-        matches!(e.form, Form::Mrc) && e.opc1 == 0 && e.crn == 0 && e.crm == 0 && e.opc2 == 1
-    }
-}
-
-impl Device for Dcp {
-    fn class(&self) -> &'static DeviceClass {
-        &DCP
-    }
-
-    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
-        Ok(())
-    }
-
-    fn reset(&self, _kind: ResetKind) {}
-
-    #[cfg(feature = "cpu-arm-v7m")]
-    fn export(&self, which: crate::core::device::ExportId) -> Option<crate::core::device::Export> {
-        use crate::cpu::arm::v7m::coproc::{COPROCESSOR, Coprocessor, CoprocessorPort};
-        (which == COPROCESSOR).then(|| {
-            let port = Arc::new(*self) as Arc<dyn Coprocessor>;
-            crate::core::device::Export::Opaque(Arc::new(CoprocessorPort(port)))
-        })
-    }
-}
-
-impl Instance for Dcp {}
 
 /// The `rp.rcp` device class.
 pub static RCP: DeviceClass = DeviceClass {
@@ -970,36 +900,25 @@ pub static RCP: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(Rcp::new(props)?)),
 };
 
-/// The `rp.dcp` device class.
-pub static DCP: DeviceClass = DeviceClass {
-    name: DCP_CLASS,
-    version: STATE_VERSION,
-    summary: "RP2350 double-precision coprocessor (CP4/CP5), stub: answers the SDK's start-up RCMP and nothing else",
-    properties: &[],
-    construct: |props| Ok(Box::new(Dcp::new(props)?)),
-};
-
-/// Add both classes to a registry.
+/// Add [`RCP`] to a registry.
 ///
 /// # Errors
 ///
-/// If something already claimed one of the names.
+/// If something already claimed the name.
 pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
-    registry.add(&RCP)?;
-    registry.add(&DCP)
+    registry.add(&RCP)
 }
 
-/// Bind both classes into the machine graph.
+/// Bind [`RCP`] into the machine graph.
 ///
 /// # Errors
 ///
-/// If one of them is already bound.
+/// If the class is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
-    bindings.bind(RCP_CLASS, |props| Ok(Arc::new(Rcp::new(props)?)))?;
-    bindings.bind(DCP_CLASS, |props| Ok(Arc::new(Dcp::new(props)?)))
+    bindings.bind(RCP_CLASS, |props| Ok(Arc::new(Rcp::new(props)?)))
 }
 
-/// What the validator should know about `rp.rcp` and `rp.dcp`.
+/// What the validator should know about `rp.rcp`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
     vec![
@@ -1008,7 +927,6 @@ pub fn schemas() -> Vec<ClassSchema> {
             .port("nmi0", PortDir::Out)
             .port("nmi1", PortDir::Out)
             .port("reset", PortDir::In),
-        ClassSchema::new(DCP_CLASS),
     ]
 }
 
@@ -1414,18 +1332,10 @@ mod tests {
     }
 
     #[test]
-    fn the_dcp_stub_knows_one_instruction() {
-        assert!(Dcp::is_rcmp(mrc(0, 0, 1)));
-        assert!(!Dcp::is_rcmp(mrc(0, 0, 0)));
-        assert!(!Dcp::is_rcmp(mcr(0, 0, 1)));
-        assert!(!Dcp::is_rcmp(PANIC));
-    }
-
-    #[test]
     fn the_classes_register_and_validate() {
         let mut registry = crate::core::Registry::new();
         register(&mut registry).unwrap();
-        assert_eq!(schemas().len(), 2);
+        assert_eq!(schemas().len(), 1);
         assert!(Rcp::new(&Props::new().with("bogus", 1u64)).is_err());
     }
 }
