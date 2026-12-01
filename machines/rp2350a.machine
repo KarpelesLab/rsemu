@@ -297,15 +297,14 @@ machine "rp2350a" {
   wire uart1.tx-dreq -> dma.dreq30   # DREQ_UART1_TX
   wire uart1.rx-dreq -> dma.dreq31   # DREQ_UART1_RX
   wire adc.dreq      -> dma.dreq48   # DREQ_ADC
-  # For the SPI and I2C controllers, when they are placed:
-  #   wire spi0.tx-dreq -> dma.dreq24   # DREQ_SPI0_TX
-  #   wire spi0.rx-dreq -> dma.dreq25   # DREQ_SPI0_RX
-  #   wire spi1.tx-dreq -> dma.dreq26   # DREQ_SPI1_TX
-  #   wire spi1.rx-dreq -> dma.dreq27   # DREQ_SPI1_RX
-  #   wire i2c0.tx-dreq -> dma.dreq44   # DREQ_I2C0_TX
-  #   wire i2c0.rx-dreq -> dma.dreq45   # DREQ_I2C0_RX
-  #   wire i2c1.tx-dreq -> dma.dreq46   # DREQ_I2C1_TX
-  #   wire i2c1.rx-dreq -> dma.dreq47   # DREQ_I2C1_RX
+  wire spi0.tx-dreq -> dma.dreq24   # DREQ_SPI0_TX
+  wire spi0.rx-dreq -> dma.dreq25   # DREQ_SPI0_RX
+  wire spi1.tx-dreq -> dma.dreq26   # DREQ_SPI1_TX
+  wire spi1.rx-dreq -> dma.dreq27   # DREQ_SPI1_RX
+  wire i2c0.tx-dreq -> dma.dreq44   # DREQ_I2C0_TX
+  wire i2c0.rx-dreq -> dma.dreq45   # DREQ_I2C0_RX
+  wire i2c1.tx-dreq -> dma.dreq46   # DREQ_I2C1_TX
+  wire i2c1.rx-dreq -> dma.dreq47   # DREQ_I2C1_RX
 
   # ---------------------------------------------------------------------
   # Interrupts (datasheet §3.2; intctrl.h). A system interrupt reaches both

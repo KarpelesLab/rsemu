@@ -38,6 +38,7 @@ target_compile_definitions(gpio_dcp PRIVATE PICO_DEFAULT_UART_BAUD_RATE=921600)
 pico_enable_stdio_uart(gpio_dcp 1)
 pico_enable_stdio_usb(gpio_dcp 0)
 pico_add_extra_outputs(gpio_dcp)
+
 # tests/rp2350_dma_pwm_adc.rs. The GPIO coprocessor is switched off so that
 # nothing here depends on CP0.
 add_executable(dma_pwm_adc dma_pwm_adc.c)
