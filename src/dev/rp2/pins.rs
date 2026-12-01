@@ -172,7 +172,7 @@ use crate::core::device::{Device, DeviceClass, Export, ExportId, RealizeCtx, Res
 use crate::core::error::{BusError, Error, Result};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Drive, FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
@@ -577,6 +577,10 @@ pub struct PinBank {
     watches: Mutex<Vec<Watch>>,
     /// The IO block's `RESETS` line. The pads' line is `rp.pads`' own.
     io_reset: ResetInput,
+    /// Set from [`PinBank::load`] to [`PinBank::after_load`]: the pins are
+    /// not sampled while the machine around the bank is being restored. See
+    /// [`PinBank::load`].
+    restoring: AtomicBool,
 }
 
 impl fmt::Debug for PinBank {
@@ -620,6 +624,7 @@ impl PinBank {
             outside: Outside::default(),
             watches: Mutex::with_rank(LockRank::LEAF, Vec::new()),
             io_reset: ResetInput::new(),
+            restoring: AtomicBool::new(false),
         });
         // So a pin reads its pull from the first access: QSPI CSn is high at
         // power-on, and nothing has made an edge of it.
@@ -703,6 +708,11 @@ impl PinBank {
     /// Read the pins back, latch any edge, and drive the interrupt outputs.
     /// Called with no lock held.
     fn sample(&self, detect: bool) {
+        if self.restoring.load(Ordering::Acquire) {
+            // What is on the pins is not yet the restored machine's
+            // (`PinBank::load`).
+            return;
+        }
         // The nets first, and outside the state lock: a net's level is its
         // drivers' atomics, so nothing is called outward here.
         let resolved = self.resolved.load(Ordering::Acquire);
@@ -1125,14 +1135,26 @@ impl PinBank {
     /// Replace the bank's state from a snapshot chunk.
     ///
     /// The wires are driven again from the restored state. The pins are
-    /// **not** sampled: the levels the snapshot recorded stand, so that a
-    /// neighbour which has not been restored yet cannot make an edge out of
-    /// the difference. Each drives its wire again when it is.
+    /// **not** sampled, here or by anything else until
+    /// [`PinBank::after_load`]: the levels the snapshot recorded stand, so
+    /// that a neighbour which has not been restored yet cannot make an edge
+    /// out of the difference. Each drives its wire again when it is.
+    ///
+    /// That has to cover more than this call. What a pin reads is derived
+    /// from the wires, and the wires are the last thing a machine restores:
+    /// until then a pin's input is whatever the machine being replaced last
+    /// delivered. Driving this bank's own pins below already delivers to any
+    /// pin jumpered to another, and each delivery samples *every* pin — so
+    /// GP2 coming back onto GP3 found GP12 still at the old machine's level,
+    /// against a restored `irq_levels` that said otherwise, and latched an
+    /// edge that never happened into `INTR`. A sibling restored after the
+    /// bank does the same through its own outputs.
     ///
     /// # Errors
     ///
     /// Whatever the reader reports.
     pub fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.begin_load();
         self.io_reset.load(r)?;
         let mut state = State::power_on(&self.pad_reset);
         let (decoded, groups) = (self.shape.decoded, self.shape.groups);
@@ -1185,6 +1207,29 @@ impl PinBank {
             }
         }
         Ok(())
+    }
+
+    /// A restore of the machine around the bank has begun: stop sampling the
+    /// pins until [`PinBank::after_load`]. [`PinBank::load`] does this
+    /// itself; it is public for the pads block, which writes its registers
+    /// into the bank from a chunk of its own and may be restored first.
+    pub fn begin_load(&self) {
+        self.restoring.store(true, Ordering::Release);
+    }
+
+    /// The machine around the bank is restored
+    /// ([`Device::after_load`]): the pins read what the saved machine's
+    /// wires put on them, and are sampled again from the next thing that
+    /// moves one.
+    ///
+    /// Nothing is sampled here. The restored state already says what was on
+    /// every pin, and where the wires agree with it — which is everywhere,
+    /// in a machine restored whole — a sample would change nothing. Where
+    /// they do not, it is because something that is *not* in a snapshot has
+    /// gone: a hand on a pin ([`PinBank::set_external`]). Letting go is then
+    /// an edge like any other, on the first sample that sees it.
+    pub fn after_load(&self) {
+        self.restoring.store(false, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1443,6 +1488,10 @@ impl Device for IoBank {
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         self.bank.load(r)
+    }
+
+    fn after_load(&self) {
+        self.bank.after_load();
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -2084,6 +2133,90 @@ mod tests {
             assert!(!restored.bank().snapshot_eq(build().bank()));
             assert!(pin.high(), "the restored edge is driven out again");
         }
+    }
+
+    /// `wire io_bank0.<from> -> io_bank0.<to>`.
+    fn jumper(io: &IoBank, ids: &crate::core::wire::WireIdAllocator, from: &str, to: &str) {
+        let id = ids.alloc();
+        let back = Device::sink(io, to, &[id]).expect("a pin is an input");
+        let wire = crate::core::wire::Wire::builder()
+            .source(id)
+            .sink(back.sink, back.line)
+            .build_shared();
+        Device::connect(io, from, WireSource::new(wire, id)).expect("and an output");
+    }
+
+    /// What a pin reads is derived from the wires, and while a machine is
+    /// being restored the wires are still the old machine's. Restoring the
+    /// bank drives its own pins again, each drive reaches any pin jumpered
+    /// to it, and each delivery samples every pin: GP2 arriving on GP3 found
+    /// GP12 at the level the *restoring* machine had there, against restored
+    /// state that said otherwise, and latched a falling edge into `INTR`
+    /// that the saved machine never saw.
+    ///
+    /// The round-trip test above did not see it because neither of its
+    /// banks has a pin wired back into itself: nothing is delivered to the
+    /// bank while it loads.
+    #[test]
+    fn a_snapshot_restores_over_jumpered_pins_without_making_edges() {
+        let ids = crate::core::wire::WireIdAllocator::new();
+        let build = || {
+            let io = io_bank0::with_pins(30);
+            jumper(&io, &ids, "gpio2", "gpio3");
+            jumper(&io, &ids, "gpio6", "gpio12");
+            for n in [2, 3, 6, 12] {
+                sio_pin(io.bank(), n);
+            }
+            io
+        };
+        let intr = IRQ_BASE + Shape::BANK0.summary_words as u64 * 24;
+        let edges =
+            |io: &IoBank| [0u64, 4, 8, 12].map(|g| rd(&**io.bank(), intr + g) & 0xcccc_cccc);
+
+        let saved = build();
+        let bank = saved.bank();
+        for n in [2, 6] {
+            set(bank, SioWord::Oe, n, true);
+            set(bank, SioWord::Out, n, true);
+        }
+        assert!(bank.pin_level(3) && bank.pin_level(12));
+        // The rising edges that made, acknowledged.
+        for g in [0u64, 4, 8, 12] {
+            wr(&**bank, intr + g, 0xffff_ffff);
+        }
+        assert_eq!(edges(&saved), [0; 4]);
+
+        // Into a bank whose jumpered pins are all low.
+        let restored = build();
+        assert!(!restored.bank().pin_level(12));
+        crate::dev::rp2::round_trip(&saved, &restored);
+        assert_eq!(edges(&restored), [0; 4], "no edge happened");
+        assert!(saved.bank().snapshot_eq(restored.bank()));
+        assert!(restored.bank().pin_level(3) && restored.bank().pin_level(12));
+
+        // And it is sampling again: an edge now is an edge.
+        set(restored.bank(), SioWord::Out, 6, false);
+        assert!(!restored.bank().pin_level(12));
+        assert_eq!(
+            edges(&restored),
+            [0x0400_0000, 0x0004_0000, 0, 0],
+            "GP6 fell, and GP12 with it"
+        );
+
+        // The same with the pads block restored first, which writes its
+        // registers into the bank before the bank's own state arrives.
+        let pads_of = |io: &IoBank| {
+            use crate::dev::rp2::pads::{Pads, Variant};
+            let pads = Pads::build(Variant::Bank0);
+            assert!(pads.attach(Arc::clone(io.bank())));
+            pads
+        };
+        let (saved_pads, again) = (pads_of(&saved), build());
+        let again_pads = pads_of(&again);
+        crate::dev::rp2::round_trip(&saved_pads, &again_pads);
+        crate::dev::rp2::round_trip(&saved, &again);
+        assert_eq!(edges(&again), [0; 4], "nor in this order");
+        assert!(saved.bank().snapshot_eq(again.bank()));
     }
 
     #[test]

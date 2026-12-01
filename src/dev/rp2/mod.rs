@@ -168,4 +168,5 @@ pub(crate) fn round_trip(
         .load("dev", class.name, class.version, &Migrations::new())
         .unwrap();
     restored.load(&mut chunk.reader()).unwrap();
+    restored.after_load();
 }

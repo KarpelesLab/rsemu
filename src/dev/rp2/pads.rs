@@ -334,10 +334,17 @@ impl Device for Pads {
         };
         *self.regs.own.lock() = own;
         let bank = self.regs.bank();
+        // Whichever of this block and the IO block is restored first: a pad
+        // register written here must not sample the pins (`PinBank::load`).
+        bank.begin_load();
         for n in self.regs.variant.pins() {
             bank.pad_write(n, AliasOp::Write, u32::from(r.read_u16()?));
         }
         Ok(())
+    }
+
+    fn after_load(&self) {
+        self.regs.bank().after_load();
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
