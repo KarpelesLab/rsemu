@@ -537,5 +537,12 @@ Named, so that nothing here reads as finished.
   did before. The dispatched round does not skip an idle runnable
   (`Runnable::idle`) either; its rule for a tree driven by more than one
   runnable is `arm_parallel_cursors`'s own and was left alone.
+* **Coupling is the deterministic round's alone.** A processor that asked to
+  be coupled (`TickCursor::couple`, `interleave` on `cpu.arm.v7m`,
+  [`execution-budgets.md`](execution-budgets.md#what-one-processor-does-to-another))
+  has its inputs held back and its turns ordered only where one runnable
+  executes at a time. In the dispatched round nothing waits for a turn, so
+  nothing is held: what one processor does to another's interrupt line lands
+  when the host's threads say, as it always did there.
 * **No `parallel` board is in the frame-hash regression**, and cannot be: the
   goldens are state hashes.

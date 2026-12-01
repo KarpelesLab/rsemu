@@ -803,7 +803,9 @@ the round was planned with. It keeps that lead in its own domain — it is
 offered nothing until the machine reaches it — and it sees the event late.
 That is inherent in taking turns and bounded by one round;
 `core::sched`'s `a_timer_started_on_a_shared_crystal_ends_the_round_in_either_order`
-holds both rotation orders.
+holds both rotation orders. (Two processors that are *coupled* are bounded
+by a slice instead — *[What one processor does to
+another](#what-one-processor-does-to-another)*.)
 
 `ThreadingMode::Parallel` is unchanged: every runnable is already in flight
 towards the planned target, there is no instant to pull the others in to that
@@ -990,6 +992,181 @@ set `CEN`, and with it where its updates fall against the scheduler's grid;
 which of those accounts for the 31 was not worked out. The extra rounds, and
 the views now built for each round, are where the row's 1.5 % is expected to
 be; it was not broken down further.
+
+## What one processor does to another
+
+Everything above is about a processor and a *device*. Between two
+**processors** on one board the round had nothing to say, and what happened
+followed from taking turns: each runnable executes a round in one turn, from
+its own position, one after the other. A wire is not a lazily advanced
+device — it is delivered the moment it is driven — so when processor A
+raises an interrupt line of processor B a third of the way into a round,
+
+* B, if its turn comes **after** A's, finds the line raised from the first
+  instruction of a turn that starts where the round did: a third of a round
+  *before* A raised it;
+* B, if its turn came **first**, has already executed to the round's end and
+  finds it there: two thirds of a round *late*.
+
+Which of the two alternates with the round-robin. That is how every
+multiprocessor board here delivers an inter-processor interrupt — a GIC SGI
+on `arm64-virt-smp` and `alphard-navi`, a local-APIC IPI on the x86 boards,
+a CLINT `MSIP` on `riscv-virt-smp` — and a kernel boots on all of them,
+because an operating system's IPIs are asynchronous requests with no
+deadline a millisecond could miss. Firmware on a two-core microcontroller is
+different: an RP2350's cores hand work to each other through an inter-core
+FIFO, wake each other with `SEV` after every unlock, and time what comes
+back. Measured on `rp2350a`, pico-sdk 2.2.0, a millisecond round
+(`tests/fixtures/rp2350-sdk/multicore.c`):
+
+| | uncoupled | coupled, a 300-cycle slice |
+| --- | --- | --- |
+| a round trip through the inter-core FIFO | 1 331 840 ns | 312 ns |
+| an item through a `queue_t`, blocking at both ends | 333 478 ns | 1 123 ns |
+| a semaphore released to a core blocked on it | −1 to 73 µs | 0 µs |
+| a mutex, the same | −1 to 36 µs | 0 µs |
+| `multicore_lockout_start_blocking`, victim asleep | 1 800 µs | 3 µs |
+| the same, victim executing | 673 µs | 3 µs |
+| core 1's `sleep_us(700)`, worst overrun | 1 300 µs | 0 µs |
+
+(The last row is two hops: core 1's alarm lives in core 0's pool, so it
+forces an interrupt on core 0 to arm it and is woken by core 0's `SEV` when
+it fires. A negative time is a waiter that read the clock before, on the
+releaser's clock, the lock was released.)
+
+### Coupling
+
+A runnable asks to be **coupled** at realize (`TickCursor::couple`), and the
+deterministic round then applies four rules to the ones that asked. A
+machine none of whose runnables asks is scheduled exactly as before.
+
+1. **An input another runnable changes is held back, and the round ends
+   there.** While a coupled runnable waits for its turn, its input pins ask
+   before they apply a change (`TickCursor::hold_input`). The answer is
+   *hold*: the change is kept aside, and the runnable that drove the wire is
+   told to end its turn — through the stop it already honours, a bit in the
+   touch mark that `Stops::settle` reads after every access, so a core pays
+   nothing new for the question. The round's target moves in to where it
+   stopped, the waiting runnable executes up to that instant on the inputs
+   it had, and the held ones are let go as the round closes. It finds them
+   at its first instruction after: where the hardware shows them.
+2. **A sleeper takes its turn last** (`Runnable::parked`). A processor in
+   `WFI`/`WFE` with nothing pending executes nothing until an input changes,
+   so running it after everybody else means every change to its inputs comes
+   out of a turn that is over, and rule 1 delivers each on its own cycle. A
+   sleeper says when it will wake of its own accord — SysTick's interrupt —
+   and that bounds the round, so a runnable asleep at the top of a round is
+   asleep for all of it. A change that cannot wake it (an interrupt it has
+   not enabled, a line falling) is held without ending anybody's turn: it is
+   let go with whatever does wake it, at the same close.
+3. **Going to sleep ends the round, if somebody awake has yet to run**
+   (`Stops::park`). Otherwise the processor would sleep on to the round's
+   target, past the instant at which the one waiting for its turn is about
+   to wake it. From the next round on it is a sleeper and rule 2 applies.
+4. **Two coupled runnables awake on one crystal are at most a slice apart.**
+   The round ends a slice past the hindmost of them. This is the rule that
+   costs something, and it is there for what the first three cannot reach.
+   A signal to a processor that is executing and has already had its turn
+   arrives a slice late at most. And memory is not an input: a spin lock, a
+   queue's read pointer, a flag one core stores and the other polls are seen
+   by whichever core's turn comes second as they will be up to a slice into
+   its own future. Two processors that both execute can be made exact only
+   by running them in lock-step, and a slice is how near to that is paid
+   for.
+
+Two refinements that are not rules of their own. A runnable that has just
+signalled another **goes first in the next round**, in place of the
+round-robin's choice: what a processor does after waking another is, nearly
+always, wait for the answer, and run first it goes to sleep within a few
+instructions (rule 3) and is then woken exactly (rule 2); run second it
+would read the answer out of memory before, on its own clock, it had been
+given. The round-robin's position is the one piece of turn-taking state a
+snapshot carries, so a resumed run takes the same turns. And what is held
+back is where each input **stands**, not the writes that got it there
+(`cpu::arm::v7m::Gate`): a device is not held back with its wire, so the
+waiting core may pop the FIFO whose interrupt was on its way, and a queued
+"raise" replayed after that would leave the line high with nothing driving
+it.
+
+None of this needs a rollback, and none of it is a guess. Every decision is
+a function of machine state at the top of a round or at a guest instruction
+boundary, so the same inputs give the same rounds and the same state hash —
+with idle skipping on or off, because `parked` is asked about the core's
+state and not about how it gets through a sleep
+(`tests/rp2350_crosscore.rs`, which holds all of it on an inline two-core
+board; `benches/rp2350_realtime.rs` on the real one).
+
+### What it achieves, in cycles
+
+`tests/rp2350_crosscore.rs`, two Cortex-M33 cores at 150 MHz whose SysTicks
+were started together, the sender logging its own just before it signals and
+the receiver its own as soon as it notices; 48 signals each, from either
+core, at phases all over a round:
+
+| | uncoupled | coupled |
+| --- | --- | --- |
+| `SEV` to a core in `WFE` | 5 925 – 281 961, or before it was sent | 5, every time |
+| FIFO write to the handler of a core in `WFI` | the same spread | 26, every time |
+| `TIMER.INTF` written by one core, handled by the other | the same spread | 27, every time |
+| either interrupt, to a core that is executing | the same spread | 26 – 317 |
+| a word in RAM, to a core polling it | | 270 before to 302 after |
+
+Five cycles is the sender's `stmia` and `sev` and the receiver's wake and
+load; twenty-six adds exception entry. A round is 150 000.
+
+### What it costs
+
+A round for every hand-off, and a round a slice while two coupled
+processors are both awake. `benches/rp2350_realtime.rs`, host seconds for
+ten seconds of guest time, idle skipping on, before and after `rp2350a`
+was coupled:
+
+| row | uncoupled | coupled at 300 |
+| --- | --- | --- |
+| `hello`, both cores asleep | 0.036 | 0.034 |
+| `system` | 0.047 | 0.045 |
+| `timing`, core 1 in `sleep_us(700)` bursts | 0.84 | 1.47 |
+| `perf_sleep` | 0.19 | 0.22 |
+| `perf_pwm`, a 10 kHz interrupt on core 0 | 0.25 | 0.31 |
+| `perf_busy` | 39.1 | 38.3 |
+| `perf_compute`, core 1 never launched | 43.0 | 42.6 |
+| `perf_dual`, both cores computing | 83.1 | 90.8 |
+| `perf_pingpong`, a word round the FIFO for ever | 0.047, for 7 500 trips | 237, for 30 million |
+
+The rows that sleep pay for the rounds their hand-offs now end — `timing`,
+whose core 1 goes through core 0's alarm pool and back seven hundred times
+a second, the most — and stay several times faster than the hardware. The
+slice is what `perf_dual` pays for: against the uncoupled board, a slice of
+1 500 cycles measured +4 %, 300 between nothing and +9 % across runs on a
+shared host (the table's is the worst of them), and 150 +21 %. What the slice buys is the `queue_t`
+row of the first table — 2 705 ns an item at 1 500, 1 123 at 300, 927 at
+150, converging on what lock-step would say — and the lock hand-offs, which
+at 1 500 read up to 5 µs *before* the release and at 300 read zero.
+
+`perf_pingpong` is not the same program in its two columns: uncoupled it
+made a trip every 1.33 ms and slept in between; coupled it makes one every
+47 cycles, three million a guest second, each of them four scheduling
+rounds. That row is what a round costs — about two microseconds on this
+board, most of it the per-device bookkeeping every round does for some
+forty lazily advanced devices — and it is the place to look next.
+
+### What it does not do
+
+* **Two processors both executing are a slice apart, not zero.** Above.
+* **A sender that cannot be told to stop is not waited for.** Ending a turn
+  goes through the stop view, which only a core that calls
+  `TickCursor::stop_at_new_events` has. An input changed by any other
+  runnable — a DMA engine, a core that never asked — is applied as it
+  always was, at once.
+* **A pulse shorter than a hold is seen as its ends.** What is held is the
+  level, so a line that rises and falls while its receiver's inputs are held
+  back never shows it high. A latch (`rxev`, a reset request) is kept.
+* **Only `cpu.arm.v7m` asks**, through its `interleave` property, and only
+  `rp2350a` sets it. The seam is the scheduler's and any core can use it:
+  hold its input pins through `hold_input`, answer `parked`, call `park`
+  where it goes to sleep.
+* **`ThreadingMode::Parallel` is unchanged**
+  ([`parallel-execution.md`](parallel-execution.md#what-does-not-work-yet)).
 
 ## The job the cap was never doing
 
