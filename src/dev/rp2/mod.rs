@@ -53,8 +53,8 @@
 
 pub mod alias;
 pub mod clksrc;
-pub mod tickin;
 pub mod pins;
+pub mod tickin;
 
 use alloc::vec::Vec;
 
