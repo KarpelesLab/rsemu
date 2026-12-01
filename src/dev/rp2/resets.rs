@@ -7,34 +7,71 @@
 //! | `0x8` | `RESET_DONE` | read-only: the peripheral has come out of reset |
 //!
 //! A peripheral leaves reset in the cycle its bit clears, so `RESET_DONE` is
-//! the complement of `RESET`. That is the whole contract firmware has with
-//! this block: the boot ROM and the SDK's `unreset_block_wait` both clear
-//! bits through the CLR alias and spin until the same bits read back set in
-//! `RESET_DONE`.
+//! the complement of `RESET`. The boot ROM and the SDK's `unreset_block_wait`
+//! both clear bits through the CLR alias and spin until the same bits read
+//! back set in `RESET_DONE`.
 //!
-//! **The reset lines themselves are not wired.** A block whose bit is set
-//! here still answers and keeps its state; pulling a bit does not put the
-//! peripheral back to its reset values. Firmware that resets a block and
-//! relies on the registers reading their defaults afterwards will see stale
-//! values.
+//! # The reset lines
+//!
+//! Each bit of `RESET` is a level output pin, **named after its field in the
+//! register, lower-cased** ([`NAMES`]): `adc` (bit 0), `busctrl`, `dma`,
+//! `hstx`, `i2c0`, `i2c1`, `io_bank0`, `io_qspi`, `jtag`, `pads_bank0`,
+//! `pads_qspi`, `pio0`, `pio1`, `pio2`, `pll_sys`, `pll_usb`, `pwm`,
+//! `sha256`, `spi0`, `spi1`, `syscfg`, `sysinfo`, `tbman`, `timer0`,
+//! `timer1`, `trng`, `uart0`, `uart1`, `usbctrl` (bit 28). High means the
+//! block is held in reset. A board wires each to the `reset` input of the
+//! block it names ([`resetin`](super::resetin) is that end, and says what a
+//! held block does):
+//!
+//! ```text
+//! wire resets.uart0 -> uart0.reset
+//! wire resets.io_bank0 -> io_bank0.reset
+//! ```
+//!
+//! A pin moves on every change of its bit — a plain write or one through the
+//! XOR, SET or CLR alias — and is driven **after** this block's own critical
+//! section, in ascending bit order, so a sink may take its device lock. At
+//! power-on and after any reset of this block every line is high: `RESET`
+//! resets to all ones. A pin nothing is wired to costs nothing, which is
+//! what `hstx`, `jtag` and `usbctrl` are on a machine that models none of
+//! the three.
+//!
+//! The pins are **not** driven from `load`: a restored machine delivers
+//! every wire's level again once all its devices are back, and driving them
+//! earlier would reset a neighbour half-way through its own restore.
+//!
+//! # Not modelled
+//!
+//! * `WDSEL` is storage. On hardware it chooses which blocks a watchdog
+//!   event resets when the watchdog is *not* also restarting the power-on
+//!   state machine; here [`rp.watchdog`](super::watchdog) resets the whole
+//!   machine, this block included, so every line goes high whatever `WDSEL`
+//!   holds — which is what the SDK's `watchdog_reboot` (it sets `PSM.WDSEL`
+//!   to everything) gets on hardware too.
+//! * `RESET_DONE` has no delay: it is the complement of `RESET` in the same
+//!   access.
 //!
 //! Sources: the RP2350 datasheet §7.5; pico-sdk `hardware/regs/resets.h`
-//! (BSD-3-Clause) for the masks.
+//! (BSD-3-Clause) for the masks and the bit order. No emulator source of any
+//! licence was consulted.
 
 use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind};
-use crate::core::error::{BusError, Result};
+use crate::core::error::{BusError, Error, Result};
 use crate::core::props::Props;
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
+use crate::core::wire::{Level, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::machine::Instance;
-use crate::machine::validate::ClassSchema;
+use crate::machine::validate::{ClassSchema, PortDir};
 
 const CLASS_NAME: &str = "rp.resets";
 const STATE_VERSION: u32 = 1;
@@ -43,8 +80,45 @@ const RESET: u64 = 0x0;
 const WDSEL: u64 = 0x4;
 const RESET_DONE: u64 = 0x8;
 
+/// How many reset lines there are: one per bit of `RESET`.
+pub const LINES: usize = 29;
+
+/// The reset lines in bit order, ADC (0) to USBCTRL (28): the name of each
+/// one's output pin, which is its `RESETS_RESET_*` field name in lower case.
+pub const NAMES: [&str; LINES] = [
+    "adc",
+    "busctrl",
+    "dma",
+    "hstx",
+    "i2c0",
+    "i2c1",
+    "io_bank0",
+    "io_qspi",
+    "jtag",
+    "pads_bank0",
+    "pads_qspi",
+    "pio0",
+    "pio1",
+    "pio2",
+    "pll_sys",
+    "pll_usb",
+    "pwm",
+    "sha256",
+    "spi0",
+    "spi1",
+    "syscfg",
+    "sysinfo",
+    "tbman",
+    "timer0",
+    "timer1",
+    "trng",
+    "uart0",
+    "uart1",
+    "usbctrl",
+];
+
 /// The implemented bits: `RESETS_RESET_BITS`, ADC (0) to USBCTRL (28).
-const MASK: u32 = 0x1fff_ffff;
+const MASK: u32 = (1 << LINES) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct State {
@@ -62,6 +136,27 @@ impl State {
 #[derive(Debug)]
 struct Registers {
     state: Mutex<State>,
+    /// The per-bit output pins.
+    outs: Mutex<[Option<WireSource>; LINES]>,
+}
+
+impl Registers {
+    /// Drive the lines in `which` to what `RESET` says. Called with **no
+    /// lock held**: a sink resets its block, which takes that block's lock.
+    fn publish(&self, which: u32) {
+        if which == 0 {
+            return;
+        }
+        let reset = self.state.lock().reset;
+        let outs = self.outs.lock().clone();
+        for (bit, out) in outs.iter().enumerate() {
+            if which & (1 << bit) != 0
+                && let Some(out) = out
+            {
+                out.set(Level::from_bool(reset & (1 << bit) != 0));
+            }
+        }
+    }
 }
 
 impl RegBlock for Registers {
@@ -76,12 +171,23 @@ impl RegBlock for Registers {
     }
 
     fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
-        let mut state = self.state.lock();
-        match offset {
-            RESET => state.reset = op.apply(state.reset, wdata) & MASK,
-            WDSEL => state.wdsel = op.apply(state.wdsel, wdata) & MASK,
-            _ => {}
-        }
+        let moved = {
+            let mut state = self.state.lock();
+            match offset {
+                RESET => {
+                    let old = state.reset;
+                    state.reset = op.apply(old, wdata) & MASK;
+                    old ^ state.reset
+                }
+                WDSEL => {
+                    state.wdsel = op.apply(state.wdsel, wdata) & MASK;
+                    0
+                }
+                _ => 0,
+            }
+        };
+        // Outward, after the critical section.
+        self.publish(moved);
         Ok(())
     }
 }
@@ -110,6 +216,7 @@ impl Default for Resets {
     fn default() -> Resets {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::POWER_ON),
+            outs: Mutex::with_rank(LockRank::WIRE, [const { None }; LINES]),
         });
         let region = Arc::new(Region::io(
             "resets",
@@ -130,7 +237,11 @@ impl Device for Resets {
     }
 
     fn reset(&self, _kind: ResetKind) {
+        // Every kind: the block is on the switched core, and a watchdog
+        // reset that restarts the power-on state machine reaches it. Every
+        // line goes high, so every wired block is reset with it.
         *self.regs.state.lock() = State::POWER_ON;
+        self.regs.publish(MASK);
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -145,11 +256,33 @@ impl Device for Resets {
             wdsel: r.read_u32()? & MASK,
         };
         *self.regs.state.lock() = state;
+        // The pins are not driven here: see the module documentation.
         Ok(())
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn connect(&self, port: &str, source: WireSource) -> Result<()> {
+        let Some(bit) = NAMES.iter().position(|n| *n == port) else {
+            return Err(Error::Config {
+                at: port.to_string(),
+                message: format!(
+                    "the reset controller drives one line per RESET bit: {}",
+                    NAMES.join(", ")
+                ),
+            });
+        };
+        self.regs.outs.lock()[bit] = Some(source);
+        self.regs.publish(1 << bit);
+        Ok(())
+    }
+
+    fn announce(&self, port: &str) {
+        if let Some(bit) = NAMES.iter().position(|n| *n == port) {
+            self.regs.publish(1 << bit);
+        }
     }
 }
 
@@ -159,7 +292,8 @@ impl Instance for Resets {}
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "RP2350 subsystem reset controller: RESET, WDSEL and a RESET_DONE that follows",
+    summary: "RP2350 subsystem reset controller: RESET, WDSEL, a RESET_DONE that follows, and a \
+              reset line per bit",
     properties: &[],
     construct: |props| Ok(Box::new(Resets::new(props)?)),
 };
@@ -185,13 +319,18 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.resets`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    vec![ClassSchema::new(CLASS_NAME).region("").region("regs")]
+    let mut schema = ClassSchema::new(CLASS_NAME).region("").region("regs");
+    for name in NAMES {
+        schema = schema.port(name, PortDir::Out);
+    }
+    vec![schema]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::space::MemOps;
+    use crate::dev::rp2::tickin::probe::watch;
 
     fn read(dev: &Resets, offset: u64) -> u32 {
         dev.regs.read_reg(offset, MemAttrs::DEFAULT).unwrap()
@@ -244,5 +383,84 @@ mod tests {
             .unwrap();
         Device::reset(&dev, ResetKind::Cold);
         assert_eq!(*dev.regs.state.lock(), State::POWER_ON);
+    }
+
+    #[test]
+    fn the_names_are_the_headers_bit_order() {
+        // `RESETS_RESET_*_LSB` in pico-sdk's `resets.h`.
+        for (name, bit) in [
+            ("adc", 0),
+            ("busctrl", 1),
+            ("dma", 2),
+            ("hstx", 3),
+            ("i2c0", 4),
+            ("io_bank0", 6),
+            ("jtag", 8),
+            ("pads_bank0", 9),
+            ("pio0", 11),
+            ("pll_sys", 14),
+            ("pwm", 16),
+            ("sha256", 17),
+            ("spi0", 18),
+            ("syscfg", 20),
+            ("sysinfo", 21),
+            ("tbman", 22),
+            ("timer0", 23),
+            ("trng", 25),
+            ("uart0", 26),
+            ("usbctrl", 28),
+        ] {
+            assert_eq!(NAMES[bit], name);
+        }
+        assert_eq!(MASK, 0x1fff_ffff);
+    }
+
+    #[test]
+    fn a_line_follows_its_bit_through_every_alias_and_a_reset() {
+        let dev = Resets::default();
+        let (_w0, uart1) = watch(&dev, "uart1");
+        let (_w1, adc) = watch(&dev, "adc");
+        assert!(uart1.is_high(), "every line starts asserted");
+        assert!(adc.is_high());
+
+        let ops = Aliased(Arc::clone(&dev.regs));
+        let w = |offset: u64, value: u32| {
+            ops.write(offset, &value.to_le_bytes(), MemAttrs::DEFAULT)
+                .unwrap();
+        };
+        w(0x3000, 1 << 27); // CLR
+        assert!(!uart1.is_high());
+        assert!(adc.is_high(), "and no other line moved");
+        w(0x2000, 1 << 27); // SET
+        assert!(uart1.is_high());
+        assert_eq!(uart1.rises(), 2);
+        w(0x1000, (1 << 27) | 1); // XOR
+        assert!(!uart1.is_high());
+        assert!(!adc.is_high());
+        w(RESET, 1); // a plain write
+        assert!(adc.is_high());
+        w(WDSEL, MASK);
+        assert!(!uart1.is_high(), "WDSEL is storage");
+
+        Device::reset(&dev, ResetKind::Warm);
+        assert!(uart1.is_high(), "RESET resets to all ones");
+        assert_eq!(uart1.rises(), 3);
+    }
+
+    #[test]
+    fn a_load_does_not_drive_the_lines() {
+        let saved = Resets::default();
+        saved
+            .regs
+            .write_reg(RESET, 0, AliasOp::Write, MemAttrs::DEFAULT)
+            .unwrap();
+        let restored = Resets::default();
+        let (_wire, line) = watch(&restored, "dma");
+        crate::dev::rp2::round_trip(&saved, &restored);
+        assert_eq!(read(&restored, RESET), 0);
+        assert!(line.is_high(), "the machine redelivers the wires");
+        // Which is an announce of each source.
+        restored.announce("dma");
+        assert!(!line.is_high());
     }
 }

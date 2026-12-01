@@ -29,6 +29,12 @@
 //!
 //! [`Aliased`] is both rules as a [`MemOps`], so a block implements
 //! [`RegBlock`] over word offsets below 4 kB and nothing else.
+//!
+//! # A block held in reset
+//!
+//! [`Aliased`] is also where a block whose `RESETS` line is high goes deaf:
+//! a read returns zero and a write is dropped, without the block's register
+//! code being reached ([`resetin`](super::resetin)).
 
 use alloc::sync::Arc;
 use core::fmt;
@@ -100,6 +106,16 @@ pub trait RegBlock: fmt::Debug + Send + Sync {
     ///
     /// A [`BusError`] if the block faults the access.
     fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult;
+
+    /// Whether the block's `RESETS` line is high. While it is, [`Aliased`]
+    /// answers every read with zero and drops every write, and neither
+    /// method above is called ([`resetin`](super::resetin) has the why).
+    ///
+    /// The default is a block with no reset line.
+    #[inline]
+    fn held_in_reset(&self) -> bool {
+        false
+    }
 }
 
 /// A [`RegBlock`] behind the four aliases and the narrow-access rules: what a
@@ -119,6 +135,10 @@ impl<T: RegBlock> MemOps for Aliased<T> {
         if lane + dst.len() > 4 {
             return Err(BusError::BadAccess);
         }
+        if self.0.held_in_reset() {
+            dst.fill(0);
+            return Ok(());
+        }
         let (reg, _) = AliasOp::split(offset & !3);
         let bytes = self.0.read_reg(reg, attrs)?.to_le_bytes();
         dst.copy_from_slice(&bytes[lane..lane + dst.len()]);
@@ -133,6 +153,9 @@ impl<T: RegBlock> MemOps for Aliased<T> {
             [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
             _ => return Err(BusError::BadAccess),
         };
+        if self.0.held_in_reset() {
+            return Ok(());
+        }
         let (reg, op) = AliasOp::split(offset & !3);
         self.0.write_reg(reg, wdata, op, attrs)
     }

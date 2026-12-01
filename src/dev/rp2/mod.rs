@@ -25,7 +25,8 @@
 //! | [`rcp`] | `rp.rcp` | the redundancy coprocessor (CP7) of both cores |
 //! | [`dcp`] | `rp.dcp` | one core's double-precision coprocessor (CP4/CP5): the integer datapath pico-sdk's `double` arithmetic runs on |
 //! | [`gpioc`] | `rp.gpioc` | the GPIO coprocessor (CP0): single-instruction access to the SIO's GPIO registers |
-//! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE` |
+//! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE`, and one reset line per bit |
+//! | [`resetin`] | — | the `reset` input a block is held in reset through, and what a held block answers |
 //! | [`tickin`] | — | the `enable` input a tick consumer counts under |
 //! | [`ticks`] | `rp.ticks` | the six tick generators: re-rate and gate each consumer's tick |
 //! | [`timer`] | `rp.timer` | a system timer: the 64-bit microsecond counter and four alarms |
@@ -65,6 +66,7 @@
 pub mod alias;
 pub mod clksrc;
 pub mod pins;
+pub mod resetin;
 pub mod tickin;
 
 use alloc::vec::Vec;
