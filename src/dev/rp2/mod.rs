@@ -38,6 +38,7 @@
 //! | [`trng`] | `rp.trng` | the TRNG: timed 192-bit collections from a seeded generator, `BUSY`/`VALID`/`ISR`, the interrupt |
 //! | [`uart`] | `rp.uart` | UART0/UART1: the PL011 model (`dev::arm::pl011`) behind the bus interposer that turns alias writes into read-modify-writes |
 //! | [`spi`] | `rp.spi` | SPI0/SPI1: a PL022 master on an SPI bus, with timed frames, GPIO or `SSPFSS` chip select and DMA requests |
+//! | [`pio`] | `rp.pio` | PIO0–PIO2: twelve cycle-exact state machines in one lazily advanced group, their FIFOs and IRQ flags, driving and reading the pins through the function mux |
 //! | [`i2c`] | `rp.i2c` | I2C0/I2C1: a DW_apb_i2c master on an I2C bus, with the command FIFO, transmit aborts and DMA requests |
 //! | [`rosc`] | `rp.rosc` | the ring oscillator: divider, range, `RANDOMBIT`, `COUNT` |
 //! | [`xosc`] | `rp.xosc` | the crystal oscillator: enable, startup delay, `STABLE`, `COUNT` |
@@ -134,6 +135,7 @@ classes! {
     uart,
     spi,
     i2c,
+    pio,
     clocks,
     pll,
     rosc,
