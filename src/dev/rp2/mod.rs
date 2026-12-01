@@ -18,6 +18,7 @@
 //! | [`io_bank0`] | `rp.io-bank0` | the user GPIO bank and its pins `gpio0`…: `GPIOn_STATUS`/`CTRL`, `INTR`, `PROCn_INTE/INTF/INTS` |
 //! | [`io_qspi`] | `rp.io-qspi` | the same for USB DP/DM and the six QSPI pins |
 //! | [`pads`] | `rp.pads` | `PADS_BANK0` and `PADS_QSPI`: pulls, input enable, output disable, isolation |
+//! | [`rcp`] | `rp.rcp`, `rp.dcp` | the redundancy coprocessor (CP7) of both cores, and a stub of the double-precision coprocessor (CP4/CP5) |
 //! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE` |
 //! | [`tickin`] | — | the `enable` input a tick consumer counts under |
 //! | [`ticks`] | `rp.ticks` | the six tick generators: re-rate and gate each consumer's tick |
@@ -105,6 +106,7 @@ classes! {
     io_bank0,
     io_qspi,
     pads,
+    rcp,
     resets,
     ticks,
     timer,
