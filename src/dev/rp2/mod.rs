@@ -12,6 +12,7 @@
 //! | [`ticks`] | `rp.ticks` | the six tick generators: re-rate and gate each consumer's tick |
 //! | [`timer`] | `rp.timer` | a system timer: the 64-bit microsecond counter and four alarms |
 //! | [`watchdog`] | `rp.watchdog` | the watchdog: countdown, `REASON`, and scratch that survives its reset |
+//! | [`powman`] | `rp.powman` | the power manager: password-protected registers and the always-on millisecond timer |
 //!
 //! # Sources
 //!
@@ -71,6 +72,7 @@ macro_rules! classes {
 }
 
 classes! {
+    powman,
     resets,
     ticks,
     timer,
