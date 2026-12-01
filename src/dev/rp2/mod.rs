@@ -8,6 +8,7 @@
 //! | --- | --- | --- |
 //! | [`alias`] | — | the atomic XOR/SET/CLR register aliases and narrow-access rules every block shares |
 //! | [`clksrc`] | — | how the four clock blocks share their output rates |
+//! | [`clocks`] | `rp.clocks` | the clock generators: muxes, dividers, `SELECTED`, the frequency counter; re-rates the machine's `clock` objects |
 //! | [`pll`] | `rp.pll` | `PLL_SYS` / `PLL_USB`: dividers, power, `LOCK` |
 //! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE` |
 //! | [`tickin`] | — | the `enable` input a tick consumer counts under |
@@ -40,8 +41,8 @@
 //! UARTs are PL011s, and [`uart`] wraps that model rather than copying it.
 
 pub mod alias;
-pub mod tickin;
 pub mod clksrc;
+pub mod tickin;
 
 use alloc::vec::Vec;
 
@@ -96,8 +97,8 @@ classes! {
     sysinfo,
     trng,
     uart,
+    clocks,
     pll,
-    resets,
     rosc,
     xosc,
 }
