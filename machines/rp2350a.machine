@@ -128,7 +128,11 @@ machine "rp2350a" {
     size = flash-size, bus = "qspi", cs = 0, image = "firmware"
     unique-id = 0xe6614c775b8a4b00 + seed
   }
-  object qmi   "rp.qmi"       { bus = "qspi" }
+  # `space` lets the QMI present the flash in its windows as plain memory
+  # for as long as a read could not tell, which is what makes executing from
+  # flash fast; `clock` is how a register write that ends that reaches the
+  # scheduler before the next instruction. See src/dev/rp2/qmi.rs, "Speed".
+  object qmi   "rp.qmi"       { bus = "qspi", clock = clk_sys, space = mem }
   object bootram "rp.bootram" { }
   object otp     "rp.otp"     { seed = seed, gpios = 30 }
 
