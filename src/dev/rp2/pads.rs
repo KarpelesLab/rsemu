@@ -1,0 +1,511 @@
+//! The RP2350 pad control blocks (`PADS_BANK0` and `PADS_QSPI`, datasheet
+//! §9.11.3 and §9.11.4).
+//!
+//! One class, `rp.pads`, instantiated twice; `bank` says which register file
+//! it is.
+//!
+//! | `bank = "bank0"` | | `bank = "qspi"` | |
+//! | --- | --- | --- | --- |
+//! | `0x00` | `VOLTAGE_SELECT` | `0x00` | `VOLTAGE_SELECT` |
+//! | `0x04 + 4n` | `GPIOn`, n = 0–47 | `0x04` | `GPIO_QSPI_SCLK` |
+//! | `0xc4` | `SWCLK` | `0x08`–`0x14` | `GPIO_QSPI_SD0`–`SD3` |
+//! | `0xc8` | `SWD` | `0x18` | `GPIO_QSPI_SS` |
+//!
+//! Every pad register has the same nine bits:
+//!
+//! | Bit | Field | In this model |
+//! | --- | --- | --- |
+//! | 8 | `ISO` | the isolation latch: while set, the pad keeps the controls it had |
+//! | 7 | `OD` | output disable: the pad's stage is off whatever the function says |
+//! | 6 | `IE` | input enable: without it the pin reads 0 |
+//! | 5:4 | `DRIVE` | stored |
+//! | 3 | `PUE` | pull-up; with `PDE`, the bus keeper |
+//! | 2 | `PDE` | pull-down |
+//! | 1 | `SCHMITT` | stored |
+//! | 0 | `SLEWFAST` | stored |
+//!
+//! Reset values, from the datasheet's tables: `0x116` for every Bank 0 pad
+//! (isolated, input off, pulled down), `0x156` for QSPI `SCLK`, `SD0` and
+//! `SD1` (isolated, input on, pulled down), `0x15a` for `SD2`, `SD3` and
+//! `SS` (the same, pulled up), `0x05a` for `SWCLK` and `SWD`.
+//!
+//! **This class is a view.** The pad controls of a pin belong to the pin, so
+//! they live in the [`PinBank`] of the IO block that
+//! owns the pins, which `io = <object>` names; a register here reads and
+//! writes that bank. [`pins`](super::pins) says what each bit does to a pin
+//! and what is not modelled. `VOLTAGE_SELECT`, `SWCLK` and `SWD` are this
+//! block's own and are storage: there is no pin behind the debug pads.
+//!
+//! Without `io` the block keeps a bank of its own, so it still reads and
+//! writes like the hardware — and moves no pin anyone can see. Its snapshot
+//! carries the pad registers either way; restoring it beside the IO block's
+//! writes the same values twice.
+//!
+//! ```text
+//! object pads_bank0 "rp.pads" { bank = "bank0", io = io_bank0 }
+//! object pads_qspi  "rp.pads" { bank = "qspi",  io = io_qspi }
+//! map mem 0x40038000 size 0x4000 = pads_bank0
+//! map mem 0x40040000 size 0x4000 = pads_qspi
+//! ```
+//!
+//! Sources: the RP2350 datasheet §9.6, §9.7, §9.11.3, §9.11.4; pico-sdk
+//! `hardware/regs/pads_bank0.h`, `pads_qspi.h` (BSD-3-Clause). No emulator
+//! source of any licence was consulted.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::error::{BusError, Error, Result};
+use crate::core::props::{Props, ValueKind};
+use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
+use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use crate::core::sync::{LockRank, Mutex};
+use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::pins::{PAD_MASK, PIN_BANK, PinBank};
+use crate::machine::validate::{ClassSchema, PropSchema};
+use crate::machine::{BindCtx, Instance};
+
+const CLASS_NAME: &str = "rp.pads";
+const STATE_VERSION: u32 = 1;
+
+const VOLTAGE_SELECT: u64 = 0x00;
+const SWCLK: u64 = 0xc4;
+const SWD: u64 = 0xc8;
+
+/// `SWCLK` and `SWD` at reset: input enabled, 4 mA, pulled up, Schmitt on,
+/// not isolated.
+const DEBUG_PAD_RESET: u32 = 0x05a;
+
+/// Which pad register file this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Variant {
+    /// `PADS_BANK0`: the 48 user pads, `SWCLK` and `SWD`.
+    Bank0,
+    /// `PADS_QSPI`: the six QSPI pads.
+    Qspi,
+}
+
+impl Variant {
+    /// Which pin of the bank the pad register at `offset` controls.
+    fn pin(self, offset: u64) -> Option<usize> {
+        match self {
+            Variant::Bank0 => (0x04..=0xc0).contains(&offset).then(|| (offset as usize - 4) / 4),
+            // The register order is SCLK, SD0–SD3, SS; the pin order is
+            // DP, DM, SCLK, SS, SD0–SD3.
+            Variant::Qspi => match offset {
+                0x04 => Some(2),
+                0x08 => Some(4),
+                0x0c => Some(5),
+                0x10 => Some(6),
+                0x14 => Some(7),
+                0x18 => Some(3),
+                _ => None,
+            },
+        }
+    }
+
+    /// The pins whose pad registers this block has, in snapshot order.
+    fn pins(self) -> core::ops::Range<usize> {
+        match self {
+            Variant::Bank0 => 0..48,
+            Variant::Qspi => 2..8,
+        }
+    }
+
+    fn detached(self) -> Arc<PinBank> {
+        match self {
+            Variant::Bank0 => PinBank::bank0(48),
+            Variant::Qspi => PinBank::qspi(),
+        }
+    }
+}
+
+/// The registers that are this block's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Own {
+    voltage_select: u32,
+    swclk: u32,
+    swd: u32,
+}
+
+impl Own {
+    const POWER_ON: Own = Own {
+        voltage_select: 0,
+        swclk: DEBUG_PAD_RESET,
+        swd: DEBUG_PAD_RESET,
+    };
+}
+
+#[derive(Debug)]
+struct Registers {
+    variant: Variant,
+    own: Mutex<Own>,
+    /// The bank the pad registers live in. A leaf: it is cloned out and
+    /// released before the bank is called.
+    bank: Mutex<Arc<PinBank>>,
+}
+
+impl Registers {
+    fn bank(&self) -> Arc<PinBank> {
+        Arc::clone(&self.bank.lock())
+    }
+}
+
+impl RegBlock for Registers {
+    fn read_reg(&self, offset: u64, _attrs: MemAttrs) -> core::result::Result<u32, BusError> {
+        if let Some(n) = self.variant.pin(offset) {
+            return Ok(self.bank().pad(n));
+        }
+        let own = *self.own.lock();
+        Ok(match (self.variant, offset) {
+            (_, VOLTAGE_SELECT) => own.voltage_select,
+            (Variant::Bank0, SWCLK) => own.swclk,
+            (Variant::Bank0, SWD) => own.swd,
+            _ => 0,
+        })
+    }
+
+    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
+        if let Some(n) = self.variant.pin(offset) {
+            self.bank().pad_write(n, op, wdata);
+            return Ok(());
+        }
+        let mut own = self.own.lock();
+        match (self.variant, offset) {
+            (_, VOLTAGE_SELECT) => own.voltage_select = op.apply(own.voltage_select, wdata) & 1,
+            (Variant::Bank0, SWCLK) => own.swclk = op.apply(own.swclk, wdata) & PAD_MASK,
+            (Variant::Bank0, SWD) => own.swd = op.apply(own.swd, wdata) & PAD_MASK,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// An RP2350 pad control block.
+#[derive(Debug)]
+pub struct Pads {
+    regs: Arc<Registers>,
+    region: RegionRef,
+    /// The machine-file path of the IO block whose pins these pads are.
+    io: Option<String>,
+}
+
+impl Pads {
+    /// Validate `props` and build the device.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Property`] for a `bank` that is neither `bank0` nor `qspi`,
+    /// or a property this class does not know.
+    pub fn new(props: &Props) -> Result<Pads> {
+        let mut r = props.reader();
+        let variant = match r.or_enum("bank", "bank0", &["bank0", "qspi"])? {
+            "qspi" => Variant::Qspi,
+            _ => Variant::Bank0,
+        };
+        let io = r.optional_link("io")?.map(|l| String::from(l.as_str()));
+        r.finish()?;
+        let mut pads = Pads::build(variant);
+        pads.io = io;
+        Ok(pads)
+    }
+
+    /// Build one with a bank of its own; [`Pads::attach`] gives it a real one.
+    #[must_use]
+    pub fn build(variant: Variant) -> Pads {
+        let regs = Arc::new(Registers {
+            variant,
+            own: Mutex::with_rank(LockRank::DEVICE, Own::POWER_ON),
+            bank: Mutex::with_rank(LockRank::LEAF, variant.detached()),
+        });
+        let name = match variant {
+            Variant::Bank0 => "pads_bank0",
+            Variant::Qspi => "pads_qspi",
+        };
+        let region = Arc::new(Region::io(
+            name,
+            BLOCK_BYTES,
+            Arc::new(Aliased(Arc::clone(&regs))),
+        ));
+        Pads {
+            regs,
+            region,
+            io: None,
+        }
+    }
+
+    /// The register block behind its aliases, as the region dispatches to it.
+    #[cfg(test)]
+    pub(crate) fn mem(&self) -> impl crate::core::space::MemOps {
+        Aliased(Arc::clone(&self.regs))
+    }
+
+    /// Make these the pads of `bank`'s pins. Returns `false`, changing
+    /// nothing, for a bank of the other shape.
+    pub fn attach(&self, bank: Arc<PinBank>) -> bool {
+        if bank.shape().decoded != self.regs.variant.detached().shape().decoded {
+            return false;
+        }
+        *self.regs.bank.lock() = bank;
+        true
+    }
+}
+
+impl Device for Pads {
+    fn class(&self) -> &'static DeviceClass {
+        &CLASS
+    }
+
+    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn reset(&self, _kind: ResetKind) {
+        *self.regs.own.lock() = Own::POWER_ON;
+        // The pad registers are the bank's, and its owner resets them. A
+        // block with a bank of its own is that owner.
+        if self.io.is_none() {
+            self.regs.bank().reset();
+        }
+    }
+
+    fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        let own = *self.regs.own.lock();
+        w.write_u32(own.voltage_select)?;
+        w.write_u32(own.swclk)?;
+        w.write_u32(own.swd)?;
+        let bank = self.regs.bank();
+        for n in self.regs.variant.pins() {
+            w.write_u16(bank.pad(n) as u16)?;
+        }
+        Ok(())
+    }
+
+    fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        let own = Own {
+            voltage_select: r.read_u32()? & 1,
+            swclk: r.read_u32()? & PAD_MASK,
+            swd: r.read_u32()? & PAD_MASK,
+        };
+        *self.regs.own.lock() = own;
+        let bank = self.regs.bank();
+        for n in self.regs.variant.pins() {
+            bank.pad_write(n, AliasOp::Write, u32::from(r.read_u16()?));
+        }
+        Ok(())
+    }
+
+    fn region(&self, name: &str) -> Option<RegionRef> {
+        matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+}
+
+impl Instance for Pads {
+    /// Fetch the bank of the IO block `io` names.
+    ///
+    /// # Errors
+    ///
+    /// If `io` names something that publishes no pin bank, or the bank of
+    /// the other IO block.
+    fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
+        let Some(path) = &self.io else {
+            return Ok(());
+        };
+        let bank = ctx.export_as::<PinBank>(path, PIN_BANK)?;
+        if !self.attach(bank) {
+            return Err(Error::Config {
+                at: String::from(ctx.path()),
+                message: format!(
+                    "`io` names `{path}`, whose pins are not the ones a `bank = \"{}\"` pad \
+                     block controls",
+                    match self.regs.variant {
+                        Variant::Bank0 => "bank0",
+                        Variant::Qspi => "qspi",
+                    }
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The `rp.pads` device class.
+pub static CLASS: DeviceClass = DeviceClass {
+    name: CLASS_NAME,
+    version: STATE_VERSION,
+    summary: "RP2350 pad control (PADS_BANK0 or PADS_QSPI): pulls, input enable, output disable, isolation",
+    properties: &[
+        PropertySpec {
+            name: "bank",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "which register file: bank0 (default; 48 pads, SWCLK, SWD) or qspi (6 pads)",
+        },
+        PropertySpec {
+            name: "io",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.io-bank0 or rp.io-qspi object whose pins these pads are",
+        },
+    ],
+    construct: |props| Ok(Box::new(Pads::new(props)?)),
+};
+
+/// Add [`CLASS`] to a registry.
+///
+/// # Errors
+///
+/// If something already claimed the name.
+pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+    registry.add(&CLASS)
+}
+
+/// Bind [`CLASS`] into the machine graph.
+///
+/// # Errors
+///
+/// If the class is already bound.
+pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+    bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Pads::new(props)?)))
+}
+
+/// What the validator should know about `rp.pads`.
+#[must_use]
+pub fn schemas() -> Vec<ClassSchema> {
+    vec![
+        ClassSchema::new(CLASS_NAME)
+            .prop(PropSchema::new("bank", ValueKind::Str).values(&["bank0", "qspi"]))
+            .prop(PropSchema::new("io", ValueKind::Link))
+            .region("")
+            .region("regs"),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::space::MemOps;
+    use crate::dev::rp2::io_bank0;
+    use crate::dev::rp2::pins::testkit::*;
+    use crate::dev::rp2::pins::{PAD_IE, PAD_ISO, PAD_OD, PAD_PDE, PAD_PUE};
+
+    #[test]
+    fn the_pads_come_up_at_the_datasheets_reset_values() {
+        let bank0 = Pads::build(Variant::Bank0);
+        assert_eq!(rd(&*bank0.regs, VOLTAGE_SELECT), 0);
+        for n in 0..48 {
+            assert_eq!(rd(&*bank0.regs, 4 + 4 * n), 0x116, "GPIO{n}");
+        }
+        assert_eq!(rd(&*bank0.regs, SWCLK), 0x05a);
+        assert_eq!(rd(&*bank0.regs, SWD), 0x05a);
+        assert_eq!(rd(&*bank0.regs, 0xcc), 0);
+
+        let qspi = Pads::build(Variant::Qspi);
+        let resets = [0x156, 0x156, 0x156, 0x15a, 0x15a, 0x15a];
+        for (i, reset) in resets.into_iter().enumerate() {
+            assert_eq!(rd(&*qspi.regs, 4 + 4 * i as u64), reset, "SCLK, SD0-3, SS");
+        }
+        assert_eq!(rd(&*qspi.regs, 0x1c), 0);
+        assert_eq!(rd(&*qspi.regs, SWCLK), 0, "the QSPI block has no debug pads");
+    }
+
+    #[test]
+    fn the_boot_rom_isolates_bank0_and_releases_qspi_through_the_aliases() {
+        // NOTES-bootrom §1.3 step 11: 0x100 to the SET alias of all 48 Bank 0
+        // pads, then to the CLR alias of the six QSPI pads.
+        let bank0 = Pads::build(Variant::Bank0);
+        let ops = Aliased(Arc::clone(&bank0.regs));
+        for n in 0..48u64 {
+            ops.write(0x2004 + 4 * n, &0x100u32.to_le_bytes(), A).unwrap();
+            assert_eq!(rd(&*bank0.regs, 4 + 4 * n), 0x116);
+        }
+        let qspi = Pads::build(Variant::Qspi);
+        let ops = Aliased(Arc::clone(&qspi.regs));
+        for n in 0..6u64 {
+            // A halfword store, as the ROM's `strh` is: replicated on the bus.
+            ops.write(0x3004 + 4 * n, &0x100u16.to_le_bytes(), A).unwrap();
+            assert_eq!(rd(&*qspi.regs, 4 + 4 * n) & PAD_ISO, 0);
+        }
+        assert_eq!(rd(&*qspi.regs, 0x18), 0x05a, "SS: still pulled up, input on");
+    }
+
+    #[test]
+    fn the_registers_store_their_nine_bits() {
+        let pads = Pads::build(Variant::Bank0);
+        for offset in [0x04, 0xc0, SWCLK, SWD] {
+            wr(&*pads.regs, offset, 0xffff_ffff);
+            assert_eq!(rd(&*pads.regs, offset), 0x1ff);
+            alias(&*pads.regs, offset, AliasOp::Clear, PAD_OD | PAD_ISO);
+            assert_eq!(rd(&*pads.regs, offset), 0x07f);
+        }
+        wr(&*pads.regs, VOLTAGE_SELECT, 0xffff_ffff);
+        assert_eq!(rd(&*pads.regs, VOLTAGE_SELECT), 1);
+        // hw_write_masked, as gpio_set_pulls spells it.
+        write_masked(&*pads.regs, 0x08, PAD_PUE, PAD_PUE | PAD_PDE);
+        assert_eq!(rd(&*pads.regs, 0x08), 0x11a);
+    }
+
+    #[test]
+    fn attached_pads_are_the_io_blocks_pins() {
+        let io = io_bank0::with_pins(30);
+        let pads = Pads::build(Variant::Bank0);
+        assert!(pads.attach(Arc::clone(io.bank())));
+        assert!(!Pads::build(Variant::Qspi).attach(Arc::clone(io.bank())));
+        // Input on, isolation off, pull-up instead of pull-down: GPIO6 floats
+        // high, and the IO block's own registers say so.
+        let pad = 4 + 4 * 6;
+        write_masked(&*pads.regs, pad, PAD_IE, PAD_IE | PAD_OD);
+        alias(&*pads.regs, pad, AliasOp::Clear, PAD_ISO);
+        assert_eq!(io.bank().inputs(A), 0);
+        write_masked(&*pads.regs, pad, PAD_PUE, PAD_PUE | PAD_PDE);
+        assert_eq!(io.bank().inputs(A), 1 << 6);
+        assert_eq!(io.bank().pad(6), rd(&*pads.regs, pad));
+    }
+
+    #[test]
+    fn the_qspi_registers_map_onto_the_banks_pin_order() {
+        let pads = Pads::build(Variant::Qspi);
+        let bank = pads.regs.bank();
+        // SS is the last register and the fourth pin.
+        wr(&*pads.regs, 0x18, 0x040);
+        assert_eq!(bank.pad(3), 0x040);
+        assert_eq!(bank.inputs(A) & (1 << 3), 0, "its pull-up is gone");
+        wr(&*pads.regs, 0x08, 0x048);
+        assert_eq!(bank.pad(4), 0x048, "SD0");
+        assert_eq!(bank.pad(0), 0x040, "USB DP has no register here");
+    }
+
+    #[test]
+    fn a_snapshot_round_trips_to_identical_state() {
+        for variant in [Variant::Bank0, Variant::Qspi] {
+            let saved = Pads::build(variant);
+            wr(&*saved.regs, VOLTAGE_SELECT, 1);
+            wr(&*saved.regs, 0x04, 0x0cb);
+            wr(&*saved.regs, 0x18, 0x1a5);
+            wr(&*saved.regs, SWD, 0x033);
+            let restored = Pads::build(variant);
+            crate::dev::rp2::round_trip(&saved, &restored);
+            for offset in (0..0xd0).step_by(4) {
+                assert_eq!(rd(&*saved.regs, offset), rd(&*restored.regs, offset));
+            }
+            assert_eq!(rd(&*restored.regs, 0x18), 0x1a5);
+            Device::reset(&restored, ResetKind::Cold);
+            assert_eq!(rd(&*restored.regs, VOLTAGE_SELECT), 0);
+            assert_ne!(rd(&*restored.regs, 0x18), 0x1a5);
+        }
+    }
+
+    #[test]
+    fn the_class_takes_bank_and_io_and_nothing_else() {
+        let qspi = Pads::new(&Props::new().with("bank", "qspi")).unwrap();
+        assert_eq!(qspi.regs.variant, Variant::Qspi);
+        assert_eq!(Device::region(&qspi, "").unwrap().len(), BLOCK_BYTES);
+        assert!(Pads::new(&Props::new().with("bank", "bank1")).is_err());
+        assert!(Pads::new(&Props::new().with("pins", 30u64)).is_err());
+    }
+}

@@ -13,6 +13,10 @@
 //! | [`bootram`] | `rp.bootram` | the boot RAM: 1 kB of RAM with the atomic aliases, `WRITE_ONCE0/1`, the boot locks |
 //! | [`otp`] | `rp.otp` | the OTP fuses: ECC and raw read aliases, page locks, critical flags, SBPI programming |
 //! | [`qmi`] | `rp.qmi` | the QSPI memory interface: direct mode on an SPI bus, the XIP windows and `ATRANS`, `XIP_CTRL`, `XIP_AUX` |
+//! | [`pins`] | — | one bank of pins: the pads, the function mux, the isolation latches and the GPIO interrupts, shared by the three classes below |
+//! | [`io_bank0`] | `rp.io-bank0` | the user GPIO bank and its pins `gpio0`…: `GPIOn_STATUS`/`CTRL`, `INTR`, `PROCn_INTE/INTF/INTS` |
+//! | [`io_qspi`] | `rp.io-qspi` | the same for USB DP/DM and the six QSPI pins |
+//! | [`pads`] | `rp.pads` | `PADS_BANK0` and `PADS_QSPI`: pulls, input enable, output disable, isolation |
 //! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE` |
 //! | [`tickin`] | — | the `enable` input a tick consumer counts under |
 //! | [`ticks`] | `rp.ticks` | the six tick generators: re-rate and gate each consumer's tick |
@@ -48,6 +52,7 @@
 pub mod alias;
 pub mod clksrc;
 pub mod tickin;
+pub mod pins;
 
 use alloc::vec::Vec;
 
@@ -95,6 +100,9 @@ classes! {
     bootram,
     otp,
     qmi,
+    io_bank0,
+    io_qspi,
+    pads,
     resets,
     ticks,
     timer,
