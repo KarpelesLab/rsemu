@@ -96,7 +96,13 @@ machine "rp2350a" {
   # scan, so the memory has to be there.
   object usb_dpram "ram" { size = 4K }
 
-  object flash "flash.spinor" { size = flash-size, bus = "qspi", cs = 0, image = "firmware" }
+  # The 64-bit unique ID (4Bh) is what pico-sdk's `pico_unique_id` reports as
+  # the board's serial number: an RP2350 has no other software-visible one
+  # outside OTP.
+  object flash "flash.spinor" {
+    size = flash-size, bus = "qspi", cs = 0, image = "firmware"
+    unique-id = 0xe6614c775b8a4b00 + seed
+  }
   object qmi   "rp.qmi"       { bus = "qspi" }
   object bootram "rp.bootram" { }
   object otp     "rp.otp"     { seed = seed, gpios = 30 }
