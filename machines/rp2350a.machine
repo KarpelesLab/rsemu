@@ -156,6 +156,29 @@ machine "rp2350a" {
   object uart0 "rp.uart" { clock = uartclk, port = console }
   object uart1 "rp.uart" { clock = uartclk, port = "uart1" }
 
+  # The two SPIs (PL022, on clk_peri) and the two I2Cs (DW_apb_i2c, on
+  # clk_sys), each the master of a bus of its own with nothing on it: a bare
+  # Pico 2 has nothing there, so an SPI transfer reads the pull-up and every
+  # I2C address is a NACK. A board built on this one attaches a target by
+  # naming the bus, and for SPI by saying what asserts its chip select —
+  # which on a Pico is nearly always a GPIO the firmware drives itself:
+  #
+  #   object eeprom "atmel.at24c" { clock = clk_sys, bus = "i2c0", chip = 0 }
+  #   object nor    "flash.spinor" { size = 1M, bus = "spi0", cs = 0 }
+  #   wire io_bank0.gpio17 -> spi0.csn0 { pull = "up" }
+  #
+  # `csnN` is active low and selects chip select N of that controller's bus;
+  # the pull-up is the one a board fits so the part stays deselected until
+  # firmware drives the pin. A board that muxes the PL022's own frame output
+  # (the SPIn CSn pin function) to the part writes `cs = N` on the `rp.spi`
+  # object instead. No SPI or I2C signal is routed through `io_bank0`:
+  # `gpio_set_function(pin, GPIO_FUNC_SPI)` is storage. See
+  # src/dev/rp2/spi.rs and src/dev/rp2/i2c.rs.
+  object spi0 "rp.spi" { clock = clk_peri, bus = "spi0" }
+  object spi1 "rp.spi" { clock = clk_peri, bus = "spi1" }
+  object i2c0 "rp.i2c" { clock = clk_sys, bus = "i2c0" }
+  object i2c1 "rp.i2c" { clock = clk_sys, bus = "i2c1" }
+
   # The USB controller is not modelled, and nothing else is mapped where a
   # missing peripheral would be. Its register block is the exception because
   # pico-sdk reads it on every boot (`runtime_init_usb_power_down`), to see
@@ -188,6 +211,10 @@ machine "rp2350a" {
   map mem 0x40068000 size 0x4000 = busctrl
   map mem 0x40070000 size 0x4000 = uart0
   map mem 0x40078000 size 0x4000 = uart1
+  map mem 0x40080000 size 0x4000 = spi0
+  map mem 0x40088000 size 0x4000 = spi1
+  map mem 0x40090000 size 0x4000 = i2c0
+  map mem 0x40098000 size 0x4000 = i2c1
   map mem 0x400b0000 size 0x4000 = timer0
   map mem 0x400b8000 size 0x4000 = timer1
   map mem 0x400c8000 size 0x4000 = qmi.xip-ctrl
@@ -252,10 +279,18 @@ machine "rp2350a" {
   wire sio.mtimecmp_irq1 -> cpu1.irq29
   wire clocks.irq  -> cpu0.irq30     # CLOCKS_IRQ
   wire clocks.irq  -> cpu1.irq30
+  wire spi0.irq    -> cpu0.irq31     # SPI0_IRQ
+  wire spi0.irq    -> cpu1.irq31
+  wire spi1.irq    -> cpu0.irq32     # SPI1_IRQ
+  wire spi1.irq    -> cpu1.irq32
   wire uart0.irq   -> cpu0.irq33     # UART0_IRQ
   wire uart0.irq   -> cpu1.irq33
   wire uart1.irq   -> cpu0.irq34     # UART1_IRQ
   wire uart1.irq   -> cpu1.irq34
+  wire i2c0.irq    -> cpu0.irq36     # I2C0_IRQ
+  wire i2c0.irq    -> cpu1.irq36
+  wire i2c1.irq    -> cpu0.irq37     # I2C1_IRQ
+  wire i2c1.irq    -> cpu1.irq37
   wire otp.irq     -> cpu0.irq38     # OTP_IRQ
   wire otp.irq     -> cpu1.irq38
   wire trng.irq    -> cpu0.irq39     # TRNG_IRQ
