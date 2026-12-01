@@ -88,7 +88,9 @@ use crate::machine::validate::{ClassSchema, PropSchema};
 use crate::machine::{BindCtx, Instance};
 
 const CLASS_NAME: &str = "rp.pads";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 const VOLTAGE_SELECT: u64 = 0x00;
 const SWCLK: u64 = 0xc4;
@@ -310,6 +312,8 @@ impl Device for Pads {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.regs.reset.save(w)?;
         let own = *self.regs.own.lock();
         w.write_u32(own.voltage_select)?;
         w.write_u32(own.swclk)?;
@@ -322,6 +326,7 @@ impl Device for Pads {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.regs.reset.load(r)?;
         let own = Own {
             voltage_select: r.read_u32()? & 1,
             swclk: r.read_u32()? & PAD_MASK,

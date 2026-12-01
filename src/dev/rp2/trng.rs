@@ -112,7 +112,9 @@ use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 const CLASS_NAME: &str = "rp.trng";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// The name of the interrupt output.
 pub const IRQ_PIN: &str = "irq";
@@ -555,6 +557,8 @@ impl Device for Trng {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.regs.reset.save(w)?;
         let state = *self.regs.state.lock();
         for word in [
             state.imr,
@@ -579,6 +583,7 @@ impl Device for Trng {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.regs.reset.load(r)?;
         let mut state = State::power_on(self.regs.seed);
         state.imr = r.read_u32()? & INT_MASK;
         state.isr = r.read_u32()? & INT_MASK;

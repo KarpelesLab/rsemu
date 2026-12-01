@@ -160,7 +160,9 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
 
 const CLASS_NAME: &str = "rp.spi";
 
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// The name of the interrupt output, `SSPINTR`.
 pub const IRQ_PIN: &str = "irq";
@@ -808,6 +810,8 @@ impl Device for Spi {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.shared.reset.save(w)?;
         let state = self.shared.state.lock().clone();
         for word in [state.cr0, state.cr1, state.cpsr, state.imsc, state.dmacr] {
             w.write_u32(word)?;
@@ -836,6 +840,7 @@ impl Device for Spi {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.shared.reset.load(r)?;
         let mut state = State::power_on();
         state.cr0 = r.read_u32()? & 0xffff;
         state.cr1 = r.read_u32()? & 0xf;

@@ -98,7 +98,9 @@ use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
 use crate::machine::validate::ClassSchema;
 
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// The largest register file here, in words: ACCESSCTRL, through `XIP_AUX`.
 const MAX_WORDS: usize = 0xec / 4;
@@ -439,6 +441,8 @@ impl Device for Sysctl {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.regs.reset.save(w)?;
         let words = *self.regs.words.lock();
         for word in &words[..self.regs.kind.words()] {
             w.write_u32(*word)?;
@@ -447,6 +451,7 @@ impl Device for Sysctl {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.regs.reset.load(r)?;
         let kind = self.regs.kind;
         let mut words = kind.power_on();
         for (i, word) in words[..kind.words()].iter_mut().enumerate() {

@@ -57,7 +57,9 @@ use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PropSchema};
 
 const CLASS_NAME: &str = "rp.sysinfo";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 const CHIP_ID: u64 = 0x00;
 const PACKAGE_SEL: u64 = 0x04;
@@ -187,13 +189,16 @@ impl Device for Sysinfo {
 
     fn reset(&self, _kind: ResetKind) {}
 
-    fn save(&self, _w: &mut ChunkWriter<'_>) -> Result<()> {
-        // Nothing here changes after construction: the values are the
+    fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.regs.reset.save(w)?;
+        // Nothing else here changes after construction: the values are the
         // machine description's, not the machine's state.
         Ok(())
     }
 
-    fn load(&self, _r: &mut ChunkReader<'_>) -> Result<()> {
+    fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.regs.reset.load(r)?;
         Ok(())
     }
 

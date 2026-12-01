@@ -70,7 +70,9 @@ use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir};
 
 const CLASS_NAME: &str = "rp.pll";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 const CS: u64 = 0x00;
 const PWR: u64 = 0x04;
@@ -288,6 +290,8 @@ impl Device for Pll {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.regs.reset.save(w)?;
         let state = *self.regs.state.lock();
         w.write_u32(state.cs)?;
         w.write_u32(state.pwr)?;
@@ -299,6 +303,7 @@ impl Device for Pll {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.regs.reset.load(r)?;
         let state = State {
             cs: r.read_u32()? & (CS_RW | CS_LOCK_N),
             pwr: r.read_u32()? & PWR_MASK,

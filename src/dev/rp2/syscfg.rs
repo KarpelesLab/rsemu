@@ -46,7 +46,9 @@ use crate::machine::Instance;
 use crate::machine::validate::ClassSchema;
 
 const CLASS_NAME: &str = "rp.syscfg";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// The writable registers, as `(offset, writable mask, reset value)`, in the
 /// order the snapshot holds them. `PROC_CONFIG` at `0x00` is read-only and
@@ -153,6 +155,8 @@ impl Device for Syscfg {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.regs.reset.save(w)?;
         let words = *self.regs.words.lock();
         for word in words {
             w.write_u32(word)?;
@@ -161,6 +165,7 @@ impl Device for Syscfg {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.regs.reset.load(r)?;
         let mut words = power_on();
         for (word, (_, mask, _)) in words.iter_mut().zip(REGS) {
             *word = r.read_u32()? & mask;

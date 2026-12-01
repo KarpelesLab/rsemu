@@ -124,7 +124,9 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 const CLASS_NAME: &str = "rp.uart";
 
 /// The snapshot is the PL011's, so this moves with that encoding.
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// The name of the interrupt output.
 pub const IRQ_PIN: &str = "irq";
@@ -334,10 +336,13 @@ impl Device for Uart {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.interposer.reset.save(w)?;
         self.pl011.save(w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.interposer.reset.load(r)?;
         self.pl011.load(r)?;
         self.interposer.refresh_dreq();
         Ok(())

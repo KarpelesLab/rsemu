@@ -330,6 +330,82 @@ fn a_snapshot_and_a_machine_reset_leave_the_blocks_agreeing_with_reset() {
     }
 }
 
+/// A machine that has been running and is rewound is **in the saved state**
+/// the moment the load returns — not after its blocks have been reset and
+/// released again, which is all the test above asks.
+///
+/// That one loads into a machine that stands somewhere else, but neither of
+/// its machines has run, and that hid a defect: whether a block is held was
+/// left out of the snapshot and worked out from the wires `Machine::load`
+/// delivers again, so a block released in the running machine and held in
+/// the snapshot saw its line rise at the end of the load and was reset *at
+/// the instant of the load* — over the state that had just been restored.
+/// At time zero that is the state it had. Later it is not: a PIO state
+/// machine's divider restarts at the tick of its reset.
+#[test]
+fn a_machine_that_has_run_is_in_the_saved_state_when_it_is_rewound() {
+    let run = |m: &mut Machine, micros: u64| {
+        m.run_for(GlobalTime::from_nanos(micros * 1_000))
+            .expect("it runs");
+    };
+    // A ROM with something to execute, so that the cores' clock moves: a
+    // vector table and `b .` (Armv8-M ARM, DDI 0553, B3.30 for the table).
+    let spinning = || {
+        let mut rom = vec![0u8; 32 * 1024];
+        rom[..4].copy_from_slice(&0x2000_1000u32.to_le_bytes());
+        rom[4..8].copy_from_slice(&0x0000_0009u32.to_le_bytes());
+        rom[8..10].copy_from_slice(&0xe7feu16.to_le_bytes());
+        board(rom, vec![0xff; 4096], 2).machine
+    };
+    let mut m = spinning();
+    run(&mut m, 2_100);
+    // Everything held, two milliseconds in: long enough that "now" is not
+    // the tick everything was reset on.
+    let held = m.save().expect("it saves");
+
+    wr(&m, RESETS + CLR, ALL);
+    for p in &PROBES {
+        wr(&m, p.reg, p.write);
+    }
+    run(&mut m, 1_000);
+    // Everything released and written to, a millisecond later.
+    let released = m.save().expect("it saves");
+
+    // Back: every line rises on the way.
+    m.load(&held).expect("it loads");
+    assert!(
+        m.save().expect("it saves") == held,
+        "rewound over released blocks, the machine is not the one that was saved"
+    );
+    for p in &PROBES {
+        assert_eq!(rd(&m, p.reg), 0, "{}: held again", p.name);
+    }
+    // And it goes on as a machine that was built for the snapshot does.
+    let mut fresh = spinning();
+    fresh.load(&held).expect("it loads");
+    for b in [&mut m, &mut fresh] {
+        run(b, 700);
+        wr(b, RESETS + CLR, ALL);
+        run(b, 300);
+    }
+    assert_eq!(
+        m.state_hash().expect("a hash"),
+        fresh.state_hash().expect("a hash")
+    );
+
+    // Forward: every line falls on the way, into blocks that were held.
+    let mut other = spinning();
+    run(&mut other, 300);
+    other.load(&released).expect("it loads");
+    assert!(
+        other.save().expect("it saves") == released,
+        "loaded over held blocks, the machine is not the one that was saved"
+    );
+    for p in &PROBES {
+        assert_eq!(rd(&other, p.reg), p.reads, "{}: with its state", p.name);
+    }
+}
+
 /// The pins: IO_BANK0 and PADS_BANK0 reset separately, and neither reaches
 /// the SIO or a pad's `ISO` bit (datasheet §9.7).
 #[test]

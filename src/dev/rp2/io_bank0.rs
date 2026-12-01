@@ -61,7 +61,9 @@ use crate::dev::rp2::resetin;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 const CLASS_NAME: &str = "rp.io-bank0";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// How many user GPIOs an RP2350A (QFN-60) bonds out.
 pub const RP2350A_PINS: usize = 30;

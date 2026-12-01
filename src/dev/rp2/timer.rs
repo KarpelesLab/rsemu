@@ -137,7 +137,9 @@ use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir};
 
 const CLASS_NAME: &str = "rp.timer";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// How many alarms a timer has.
 pub const ALARMS: usize = 4;
@@ -585,6 +587,8 @@ impl Device for Timer {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.regs.reset.save(w)?;
         let state = *self.regs.state.lock();
         w.write_u64(state.time)?;
         w.write_u32(state.latch_hi)?;
@@ -607,6 +611,7 @@ impl Device for Timer {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.regs.reset.load(r)?;
         let mut state = State::RESET;
         state.time = r.read_u64()?;
         state.latch_hi = r.read_u32()?;

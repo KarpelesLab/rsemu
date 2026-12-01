@@ -117,7 +117,9 @@ use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 const CLASS_NAME: &str = "rp.adc";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// The interrupt output (`ADC_IRQ_FIFO`).
 pub const IRQ_PIN: &str = "irq";
@@ -731,6 +733,8 @@ impl Device for Adc {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.regs.reset.save(w)?;
         let state = *self.regs.state.lock();
         w.write_u32(state.cs)?;
         w.write_u16(state.result)?;
@@ -761,6 +765,7 @@ impl Device for Adc {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.regs.reset.load(r)?;
         let mut state = State::power_on(&self.regs.config);
         state.cs = r.read_u32()? & CS_RW;
         state.result = r.read_u16()? & 0xfff;

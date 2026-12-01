@@ -1092,6 +1092,8 @@ impl PinBank {
     ///
     /// Whatever the writer reports.
     pub fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.io_reset.save(w)?;
         let state = self.inner.lock().state;
         let (decoded, groups) = (self.shape.decoded, self.shape.groups);
         for n in 0..decoded {
@@ -1131,6 +1133,7 @@ impl PinBank {
     ///
     /// Whatever the reader reports.
     pub fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.io_reset.load(r)?;
         let mut state = State::power_on(&self.pad_reset);
         let (decoded, groups) = (self.shape.decoded, self.shape.groups);
         let mask = self.pin_mask();

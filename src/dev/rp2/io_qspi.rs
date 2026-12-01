@@ -58,7 +58,9 @@ use crate::dev::rp2::pins::{IoBank, PinBank, PinNames, boxed};
 use crate::machine::validate::{ClassSchema, PortDir};
 
 const CLASS_NAME: &str = "rp.io-qspi";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// The pins' port names, in pin order.
 pub const PIN_NAMES: [&str; 8] = ["dp", "dm", "sclk", "ss", "sd0", "sd1", "sd2", "sd3"];

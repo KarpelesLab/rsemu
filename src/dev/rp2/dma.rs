@@ -252,7 +252,9 @@ use crate::machine::realize::{BindCtx, Instance};
 use crate::machine::validate::{self, ClassSchema, PortDir, PropSchema};
 
 const CLASS_NAME: &str = "rp.dma";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// How many channels the RP2350's controller has.
 pub const CHANNELS: usize = 16;
@@ -1406,6 +1408,8 @@ impl Device for Dma {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.shared.reset.save(w)?;
         let state = *self.shared.state.lock();
         for c in &state.ch {
             w.write_u32(c.read_addr)?;
@@ -1448,6 +1452,7 @@ impl Device for Dma {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.shared.reset.load(r)?;
         let mut state = State::RESET;
         for c in &mut state.ch {
             c.read_addr = r.read_u32()?;

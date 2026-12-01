@@ -132,7 +132,9 @@ use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir};
 
 const CLASS_NAME: &str = "rp.pwm";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// How many slices an RP2350 has.
 pub const SLICES: usize = 12;
@@ -741,6 +743,8 @@ impl Device for Pwm {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.regs.reset.save(w)?;
         let state = *self.regs.state.lock();
         for slice in &state.slice {
             w.write_u32(slice.csr)?;
@@ -763,6 +767,7 @@ impl Device for Pwm {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.regs.reset.load(r)?;
         let mut state = State::RESET;
         for slice in &mut state.slice {
             slice.csr = r.read_u32()? & CSR_RW;

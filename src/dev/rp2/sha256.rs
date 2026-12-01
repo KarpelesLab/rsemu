@@ -90,7 +90,9 @@ use crate::machine::Instance;
 use crate::machine::validate::ClassSchema;
 
 const CLASS_NAME: &str = "rp.sha256";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 const CSR: u64 = 0x00;
 const WDATA: u64 = 0x04;
@@ -441,6 +443,8 @@ impl Device for Sha256 {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.regs.reset.save(w)?;
         let state = *self.regs.state.lock();
         w.write_u32(state.config)?;
         for word in state.h.iter().chain(&state.block) {
@@ -452,6 +456,7 @@ impl Device for Sha256 {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.regs.reset.load(r)?;
         let mut state = State::POWER_ON;
         state.config = r.read_u32()? & CSR_CONFIG;
         for word in state.h.iter_mut().chain(&mut state.block) {

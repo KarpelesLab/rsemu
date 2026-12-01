@@ -221,7 +221,9 @@ use crate::machine::{BindCtx, Instance};
 use engine::{BLOCKS, Block, Core, LINE_IRQ, LINE_RX_DREQ, LINE_TX_DREQ, NEVER, Outputs, SMS, Stop};
 
 const CLASS_NAME: &str = "rp.pio";
-const STATE_VERSION: u32 = 1;
+/// 2: the chunk begins with whether the block is held in reset
+/// ([`ResetInput::save`](super::resetin::ResetInput::save)).
+const STATE_VERSION: u32 = 2;
 
 /// The handle a block publishes for its neighbours to join: its [`Group`],
 /// as an [`Export::Opaque`]. An id of this module's own, outside the range
@@ -843,6 +845,8 @@ impl Device for Pio {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // First, so that everything `load` derives sees it (`resetin`).
+        self.window.reset.save(w)?;
         let group = self.window.group();
         let g = group.state.lock();
         // The tick and the pins are the group's, and every block saves them:
@@ -852,6 +856,7 @@ impl Device for Pio {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.window.reset.load(r)?;
         let group = self.window.group();
         let b = self.window.index;
         {
