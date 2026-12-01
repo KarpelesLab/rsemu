@@ -108,7 +108,7 @@
 //!
 //! # What it does not have
 //!
-//! No row with idle skipping (`core::idle`) on: the switch is
+//! No row with idle skipping (`core::idle`) on (a board file can now ask for it with `idle-skip = true`; these do not): the switch is
 //! `ArmV7m::set_idle_skip`, on the concrete core, and a catalog board hands
 //! out `dyn Device`. None of these loops is one it would skip anyway — each
 //! moves a register every iteration.
