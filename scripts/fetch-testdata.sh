@@ -3264,7 +3264,10 @@ fetch_rp2350() {
 	cmake --build "$build" --parallel >"${build}/build.log" 2>&1 ||
 		die "the build failed; see ${build}/build.log"
 	[ -f "${build}/hello.bin" ] || die "no hello.bin; see ${build}/build.log"
-	ok "hello.bin ($(wc -c <"${build}/hello.bin" | tr -d ' ') bytes)"
+	local bin
+	for bin in "${build}"/*.bin; do
+		ok "$(basename -- "$bin") ($(wc -c <"$bin" | tr -d ' ') bytes)"
+	done
 	write_notice "$dest" "rp2350 — Raspberry Pi's RP2350 boot ROM and a pico-sdk smoke firmware
 The app: tests/fixtures/rp2350-sdk (rsemu, MIT).
 ${RP2350_ROM_URL}/{A2,A4}/bootrom-combined.bin (pico-bootrom-rp2350, BSD-3-Clause)
