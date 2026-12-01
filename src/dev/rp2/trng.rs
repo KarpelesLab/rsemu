@@ -66,7 +66,7 @@
 //! # The `RESETS` line
 //!
 //! `reset` is the input for `RESETS.RESET.TRNG` (bit 25;
-//! [`resetin`](super::resetin)), which the boot ROM pulses before its first
+//! [`resetin`]), which the boot ROM pulses before its first
 //! collection. Its rising edge does what `TRNG_SW_RESET` does — every
 //! register back to its reset value, a collection in progress abandoned,
 //! the EHR cleared, `irq` dropped — and like it does **not** rewind the

@@ -36,7 +36,7 @@
 //! # The `RESETS` line
 //!
 //! `reset` is the input for `RESETS.RESET.PLL_SYS`/`PLL_USB` (bits 14 and
-//! 15; [`resetin`](crate::dev::rp2::resetin)), which `pll_init` pulses before
+//! 15; [`resetin`]), which `pll_init` pulses before
 //! it programs anything. Its rising edge puts every register back to its
 //! reset value — powered down, so **the output stops** and the clock
 //! generators are told so — and drops `irq`; a held block reads zero (so

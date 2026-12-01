@@ -146,7 +146,7 @@
 //! Resetting the IO block makes every pin select no function, so a pin that
 //! is not isolated stops being driven and falls to its pull. While the line
 //! is high the IO block's registers read zero and ignore writes
-//! ([`resetin`](super::resetin)); the pins go on being sampled, and the SIO
+//! ([`resetin`]); the pins go on being sampled, and the SIO
 //! still reads them.
 //!
 //! # Sources

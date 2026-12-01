@@ -44,7 +44,7 @@
 //! # The `RESETS` line
 //!
 //! The block has a `reset` input for `RESETS.RESET.PADS_BANK0` (bit 9) or
-//! `PADS_QSPI` (bit 10) ([`resetin`](super::resetin)). Its rising edge puts
+//! `PADS_QSPI` (bit 10) ([`resetin`]). Its rising edge puts
 //! `VOLTAGE_SELECT`, `SWCLK`, `SWD` and every pad register back to the reset
 //! values above **except the `ISO` bits**, which §9.7 says this reset does
 //! not reach: a pad firmware had un-isolated reads `0x016`, not `0x116`,

@@ -172,7 +172,7 @@
 //! # The `RESETS` line
 //!
 //! Each block has a `reset` input for its own bit of `RESETS.RESET` (`PIO0`
-//! 11, `PIO1` 12, `PIO2` 13; [`resetin`](super::resetin)). Its rising edge
+//! 11, `PIO1` 12, `PIO2` 13; [`resetin`]). Its rising edge
 //! is made after the group has caught up, and then puts **that block alone**
 //! back to power-on: its four state machines stopped and cleared, its
 //! instruction memory zeroed, its FIFOs emptied, its IRQ flags, `CTRL`,

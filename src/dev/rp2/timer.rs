@@ -103,7 +103,7 @@
 //! # The `RESETS` line
 //!
 //! `reset` is the input for `RESETS.RESET.TIMER0`/`TIMER1` (bits 23 and 24;
-//! [`resetin`](super::resetin)). Its rising edge puts the counter back to
+//! [`resetin`]). Its rising edge puts the counter back to
 //! zero and every register to its reset value, disarming the alarms and
 //! dropping the interrupts; while it is high the block reads zero, drops
 //! writes and **does not count**, so the counter starts from zero at the

@@ -66,7 +66,7 @@
 //! # The `RESETS` line
 //!
 //! `reset` is the input for `RESETS.RESET.UART0`/`UART1` (bits 26 and 27;
-//! [`resetin`](super::resetin)), which `uart_init` pulses before it programs
+//! [`resetin`]), which `uart_init` pulses before it programs
 //! anything. Its rising edge is the PL011's own reset: every register back
 //! to its reset value, both FIFOs emptied — a byte the host had not yet
 //! taken is lost with them — and `irq` and both DMA requests dropped. While

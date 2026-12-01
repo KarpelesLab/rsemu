@@ -20,7 +20,7 @@
 //! * The synchroniser bypass and `AUXCTRL` bits change nothing observable.
 //!
 //! The block has a `reset` input for `RESETS.RESET.SYSCFG` (bit 20;
-//! [`resetin`](super::resetin)): the rising edge puts every register back to
+//! [`resetin`]): the rising edge puts every register back to
 //! the reset value above, and a held block reads zero and drops writes.
 //! pico-sdk never pulses it — `runtime_init_early_resets` leaves SYSCFG
 //! alone — and only releases it with everything else.

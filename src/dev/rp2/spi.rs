@@ -120,7 +120,7 @@
 //! # The `RESETS` line
 //!
 //! `reset` is the input for `RESETS.RESET.SPI0`/`SPI1` (bits 18 and 19;
-//! [`resetin`](super::resetin)), which `spi_init` pulses before it programs
+//! [`resetin`]), which `spi_init` pulses before it programs
 //! anything. Its rising edge is made after the controller has caught up, and
 //! then puts every register back to its reset value, empties both FIFOs,
 //! abandons a frame in flight, releases `SSPFSS` if it was asserted (the

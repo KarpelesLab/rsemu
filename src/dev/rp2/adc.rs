@@ -83,7 +83,7 @@
 //! # The `RESETS` line
 //!
 //! `reset` is the input for `RESETS.RESET.ADC` (bit 0;
-//! [`resetin`](super::resetin)), which `adc_init` pulses. Its rising edge
+//! [`resetin`]), which `adc_init` pulses. Its rising edge
 //! puts `CS`, `FCS`, `DIV`, `INTE` and `INTF` back to their reset values,
 //! empties the FIFO, abandons a conversion in progress and drops `irq` and
 //! `dreq`; a held block reads zero and drops writes. What the inputs and the

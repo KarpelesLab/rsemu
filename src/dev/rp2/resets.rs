@@ -204,7 +204,7 @@ impl Resets {
     ///
     /// # Errors
     ///
-    /// [`Error::Property`](crate::core::error::Error::Property) if a property
+    /// [`Error::Property`] if a property
     /// was given: this class takes none.
     pub fn new(props: &Props) -> Result<Resets> {
         props.reader().finish()?;

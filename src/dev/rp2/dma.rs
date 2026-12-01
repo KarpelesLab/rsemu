@@ -215,7 +215,7 @@
 //! # The `RESETS` line
 //!
 //! `reset` is the input for `RESETS.RESET.DMA` (bit 2;
-//! [`resetin`](super::resetin)). Its rising edge is made after the
+//! [`resetin`]). Its rising edge is made after the
 //! controller has caught up — a transfer due before that instant is made —
 //! and then stops every channel where it is and puts every register back to
 //! its reset value: the channels, the interrupt registers, the pacing

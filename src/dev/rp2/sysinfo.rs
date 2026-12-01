@@ -14,7 +14,7 @@
 //! # Held in reset
 //!
 //! The block has a `reset` input for `RESETS.RESET.SYSINFO` (bit 21;
-//! [`resetin`](super::resetin)). There is no register state for it to reset,
+//! [`resetin`]). There is no register state for it to reset,
 //! but a held block **reads zero**, which is exactly what erratum RP2350-E23
 //! describes: the A2 boot ROM never releases SYSINFO (its release mask is
 //! TRNG and SHA256; A3 added SYSINFO), so `PACKAGE_SEL` read through the A2

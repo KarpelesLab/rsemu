@@ -102,7 +102,7 @@
 //! # The `RESETS` line
 //!
 //! `reset` is the input for `RESETS.RESET.I2C0`/`I2C1` (bits 4 and 5;
-//! [`resetin`](super::resetin)), which `i2c_init` pulses before it programs
+//! [`resetin`]), which `i2c_init` pulses before it programs
 //! anything. Its rising edge is made after the controller has caught up, and
 //! then puts every register back to its reset value, empties both FIFOs,
 //! abandons a command in progress — the lines are released, which the

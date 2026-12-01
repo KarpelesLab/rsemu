@@ -15,7 +15,7 @@
 //! write.
 //!
 //! `rp.busctrl` and `rp.tbman` have a `reset` input for their `RESETS` bits
-//! (1 and 22; [`resetin`](super::resetin)): the line's rising edge puts the
+//! (1 and 22; [`resetin`]): the line's rising edge puts the
 //! register file back to its reset values, and a held block reads zero —
 //! `TBMAN.PLATFORM` included. The other three have no bit in `RESETS` and
 //! no pin.

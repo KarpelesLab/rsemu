@@ -48,7 +48,7 @@
 //! # The `RESETS` line
 //!
 //! `reset` is the input for `RESETS.RESET.SHA256` (bit 17;
-//! [`resetin`](super::resetin)), which the boot ROM pulses before it hashes
+//! [`resetin`]), which the boot ROM pulses before it hashes
 //! anything. Its rising edge puts `CSR` back to its reset value and clears
 //! the working hash, the block being assembled and the narrow-write shift
 //! register, so `SUM0-7` read zero until the next `START`; a held block

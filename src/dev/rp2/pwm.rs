@@ -100,7 +100,7 @@
 //! # The `RESETS` line
 //!
 //! `reset` is the input for `RESETS.RESET.PWM` (bit 16;
-//! [`resetin`](super::resetin)). Its rising edge stops all twelve slices and
+//! [`resetin`]). Its rising edge stops all twelve slices and
 //! puts every `CSR`, `DIV`, `CTR`, `CC` and `TOP`, `EN`, `INTR` and both
 //! `IRQn_INTE`/`INTF` back to their reset values, the latched `TOP`/`CC` and
 //! the dividers' phase with them, and drops both interrupts; a held block
