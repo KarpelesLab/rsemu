@@ -28,3 +28,12 @@ target_compile_definitions(bus PRIVATE PICO_USE_GPIO_COPROCESSOR=0)
 pico_enable_stdio_uart(bus 1)
 pico_enable_stdio_usb(bus 0)
 pico_add_extra_outputs(bus)
+# tests/rp2350_coproc.rs: the GPIO coprocessor and the double-precision
+# coprocessor, both of which pico-sdk uses by default on Arm. The baud rate is
+# only so that a few thousand lines of results do not take seconds to send.
+add_executable(gpio_dcp gpio_dcp.c)
+target_link_libraries(gpio_dcp pico_stdlib)
+target_compile_definitions(gpio_dcp PRIVATE PICO_DEFAULT_UART_BAUD_RATE=921600)
+pico_enable_stdio_uart(gpio_dcp 1)
+pico_enable_stdio_usb(gpio_dcp 0)
+pico_add_extra_outputs(gpio_dcp)
