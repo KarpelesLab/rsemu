@@ -63,7 +63,25 @@
 //!   interrupts at once.
 //! * The RESETS line is not wired (see [`resets`](super::resets)):
 //!   `uart_init`'s reset/unreset leaves the registers as they were.
-//! * No DMA requests, no modem lines, no break, parity or framing errors.
+//! * No modem lines, no break, parity or framing errors.
+//!
+//! # DMA requests
+//!
+//! The PL011 model stores `UARTDMACR` and does nothing with it, so the two
+//! request lines are made here, from what the PL011 already reports:
+//!
+//! * `tx-dreq` — `UARTDMACR.TXDMAE` and the transmit FIFO not full
+//!   (`UARTFR.TXFF` clear);
+//! * `rx-dreq` — `UARTDMACR.RXDMAE` and the receive FIFO not empty
+//!   (`UARTFR.RXFE` clear).
+//!
+//! Both are levels in the sense [`dma`](super::dma) defines — high means one
+//! more transfer is good now — and are recomputed after every register
+//! access and every scheduler call, so a DMA write that fills the FIFO drops
+//! `tx-dreq` inside that write. They go to `dreq28`/`dreq29` (UART0) and
+//! `dreq30`/`dreq31` (UART1). Hardware requests on the FIFO *watermarks*
+//! and in single or burst form; with a FIFO that cannot be overrun that
+//! difference is not observable. A line nobody wired costs nothing.
 //!
 //! Sources: the RP2350 datasheet §2.1.3 and §12.1; pico-sdk
 //! `hardware_uart/uart.c` (BSD-3-Clause) for what firmware does with the
@@ -82,7 +100,8 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{Budget, Consumed};
 use crate::core::space::{MemAttrs, MemOps, MemResult, Region, RegionKind, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter};
-use crate::core::wire::WireSource;
+use crate::core::sync::{LockRank, Mutex};
+use crate::core::wire::{Level, WireSource};
 use crate::dev::arm::pl011::Pl011;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::host::chardev::CharDevice;
@@ -97,6 +116,20 @@ const STATE_VERSION: u32 = 1;
 /// The name of the interrupt output.
 pub const IRQ_PIN: &str = "irq";
 
+/// The transmit DMA request output (`DREQ_UARTn_TX`).
+pub const TX_DREQ_PIN: &str = "tx-dreq";
+/// The receive DMA request output (`DREQ_UARTn_RX`).
+pub const RX_DREQ_PIN: &str = "rx-dreq";
+
+/// `UARTFR` and its two FIFO flags.
+const UARTFR: u64 = 0x018;
+const FR_RXFE: u32 = 1 << 4;
+const FR_TXFF: u32 = 1 << 5;
+/// `UARTDMACR` and its two enables.
+const UARTDMACR: u64 = 0x048;
+const DMACR_RXDMAE: u32 = 1 << 0;
+const DMACR_TXDMAE: u32 = 1 << 1;
+
 /// `UARTPERIPHID2`.
 const UARTPERIPHID2: u64 = 0xfe8;
 /// What it reads on an RP2350: revision 3 (r1p5), designer nibble 4.
@@ -106,6 +139,8 @@ const PERIPHID2_R1P5: u32 = 0x34;
 /// register file, with an alias write turned into a read-modify-write.
 struct Interposer {
     pl011: Arc<dyn MemOps>,
+    /// `tx-dreq` and `rx-dreq`, at `WIRE` rank so they nest under anything.
+    dreq: Mutex<[Option<WireSource>; 2]>,
 }
 
 impl fmt::Debug for Interposer {
@@ -120,6 +155,29 @@ impl Interposer {
         self.pl011.read(offset, &mut word, attrs)?;
         Ok(u32::from_le_bytes(word))
     }
+
+    /// Drive the DMA request lines from the PL011's flags. Called with no
+    /// lock held; does nothing, and reads nothing, when neither is wired.
+    fn refresh_dreq(&self) {
+        let lines = self.dreq.lock().clone();
+        if lines.iter().all(Option::is_none) {
+            return;
+        }
+        let peek = MemAttrs::DEBUG;
+        let (Ok(fr), Ok(dmacr)) = (self.read_word(UARTFR, peek), self.read_word(UARTDMACR, peek))
+        else {
+            return;
+        };
+        let levels = [
+            dmacr & DMACR_TXDMAE != 0 && fr & FR_TXFF == 0,
+            dmacr & DMACR_RXDMAE != 0 && fr & FR_RXFE == 0,
+        ];
+        for (line, level) in lines.iter().zip(levels) {
+            if let Some(line) = line {
+                line.set(Level::from_bool(level));
+            }
+        }
+    }
 }
 
 impl RegBlock for Interposer {
@@ -127,7 +185,12 @@ impl RegBlock for Interposer {
         if offset == UARTPERIPHID2 {
             return Ok(PERIPHID2_R1P5);
         }
-        self.read_word(offset, attrs)
+        let value = self.read_word(offset, attrs)?;
+        if !attrs.debug {
+            // A read of `UARTDR` may have emptied the receive FIFO.
+            self.refresh_dreq();
+        }
+        Ok(value)
     }
 
     fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
@@ -144,7 +207,9 @@ impl RegBlock for Interposer {
                 op.apply(self.read_word(offset, peek)?, wdata)
             }
         };
-        self.pl011.write(offset, &value.to_le_bytes(), attrs)
+        self.pl011.write(offset, &value.to_le_bytes(), attrs)?;
+        self.refresh_dreq();
+        Ok(())
     }
 }
 
@@ -152,6 +217,7 @@ impl RegBlock for Interposer {
 #[derive(Debug)]
 pub struct Uart {
     pl011: Pl011,
+    interposer: Arc<Interposer>,
     region: RegionRef,
 }
 
@@ -192,12 +258,20 @@ impl Uart {
                 });
             }
         };
+        let interposer = Arc::new(Interposer {
+            pl011: ops,
+            dreq: Mutex::with_rank(LockRank::WIRE, [const { None }; 2]),
+        });
         let region = Arc::new(Region::io(
             "uart",
             BLOCK_BYTES,
-            Arc::new(Aliased(Arc::new(Interposer { pl011: ops }))),
+            Arc::new(Aliased(Arc::clone(&interposer))),
         ));
-        Ok(Uart { pl011, region })
+        Ok(Uart {
+            pl011,
+            interposer,
+            region,
+        })
     }
 
     /// The PL011 inside.
@@ -219,6 +293,7 @@ impl Device for Uart {
 
     fn reset(&self, kind: ResetKind) {
         self.pl011.reset(kind);
+        self.interposer.refresh_dreq();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -226,7 +301,9 @@ impl Device for Uart {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
-        self.pl011.load(r)
+        self.pl011.load(r)?;
+        self.interposer.refresh_dreq();
+        Ok(())
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -234,11 +311,21 @@ impl Device for Uart {
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
-        self.pl011.connect(port, source)
+        let line = match port {
+            TX_DREQ_PIN => 0,
+            RX_DREQ_PIN => 1,
+            _ => return self.pl011.connect(port, source),
+        };
+        self.interposer.dreq.lock()[line] = Some(source);
+        self.interposer.refresh_dreq();
+        Ok(())
     }
 
     fn announce(&self, port: &str) {
-        self.pl011.announce(port);
+        match port {
+            TX_DREQ_PIN | RX_DREQ_PIN => self.interposer.refresh_dreq(),
+            _ => self.pl011.announce(port),
+        }
     }
 
     fn is_runnable(&self) -> bool {
@@ -248,7 +335,10 @@ impl Device for Uart {
     }
 
     fn run(&self, budget: Budget) -> Consumed {
-        self.pl011.run(budget)
+        let consumed = self.pl011.run(budget);
+        // The host may have delivered a byte, or taken one that was held.
+        self.interposer.refresh_dreq();
+        consumed
     }
 }
 
@@ -304,7 +394,9 @@ pub fn schemas() -> Vec<ClassSchema> {
             .prop(PropSchema::new("clock-hz", ValueKind::Uint).range(1, u64::from(u32::MAX)))
             .region("")
             .region("regs")
-            .port(IRQ_PIN, PortDir::Out),
+            .port(IRQ_PIN, PortDir::Out)
+            .port(TX_DREQ_PIN, PortDir::Out)
+            .port(RX_DREQ_PIN, PortDir::Out),
     ]
 }
 
@@ -527,6 +619,48 @@ mod tests {
         // UARTICR through the SET alias clears what it is given.
         poke(&uart, SET + UARTICR, 0x7ff);
         assert_eq!(peek(&uart, UARTRIS) & (1 << 10), 0);
+    }
+
+    #[test]
+    fn the_dma_requests_follow_the_enables_and_the_fifos() {
+        use crate::dev::rp2::tickin::probe::watch;
+
+        let (uart, port) = wired();
+        let (_wt, tx) = watch(&uart, TX_DREQ_PIN);
+        let (_wr, rx) = watch(&uart, RX_DREQ_PIN);
+        assert!(!tx.is_high() && !rx.is_high(), "UARTDMACR resets to zero");
+        // `uart_init` sets both enables: there is room to transmit and
+        // nothing to receive.
+        uart_init(&uart);
+        assert!(tx.is_high() && !rx.is_high());
+        // A byte from the host arrives when the scheduler runs the UART.
+        port.feed(b"hi");
+        Device::run(&uart, Budget::of(1));
+        assert!(rx.is_high());
+        assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'h'));
+        assert!(rx.is_high(), "one left");
+        // A debugger's read takes nothing and moves nothing.
+        let mut w = [0u8; 4];
+        ops(&uart).read(UARTDR, &mut w, MemAttrs::DEBUG).unwrap();
+        assert!(rx.is_high());
+        assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'i'));
+        assert!(!rx.is_high(), "the read that emptied the FIFO dropped it");
+        // `hw_clear_bits(&uart_hw->dmacr, TXDMAE)`.
+        poke(&uart, CLR + UARTDMACR, 0x2);
+        assert!(!tx.is_high());
+        poke(&uart, SET + UARTDMACR, 0x2);
+        assert!(tx.is_high());
+        Device::reset(&uart, ResetKind::Cold);
+        assert!(!tx.is_high() && !rx.is_high());
+        let schema = &schemas()[0];
+        assert_eq!(
+            schema.port_named(TX_DREQ_PIN).map(|p| p.dir),
+            Some(PortDir::Out)
+        );
+        assert_eq!(
+            schema.port_named(RX_DREQ_PIN).map(|p| p.dir),
+            Some(PortDir::Out)
+        );
     }
 
     #[test]
