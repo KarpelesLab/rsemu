@@ -14,6 +14,7 @@
 //! | [`otp`] | `rp.otp` | the OTP fuses: ECC and raw read aliases, page locks, critical flags, SBPI programming |
 //! | [`qmi`] | `rp.qmi` | the QSPI memory interface: direct mode on an SPI bus, the XIP windows and `ATRANS`, `XIP_CTRL`, `XIP_AUX` |
 //! | [`pins`] | — | one bank of pins: the pads, the function mux, the isolation latches and the GPIO interrupts, shared by the three classes below |
+//! | [`pins`] | — | one bank of pins: the pads, the function mux, the isolation latches and the GPIO interrupts, shared by the three classes below and `rp.sio` |
 //! | [`io_bank0`] | `rp.io-bank0` | the user GPIO bank and its pins `gpio0`…: `GPIOn_STATUS`/`CTRL`, `INTR`, `PROCn_INTE/INTF/INTS` |
 //! | [`io_qspi`] | `rp.io-qspi` | the same for USB DP/DM and the six QSPI pins |
 //! | [`pads`] | `rp.pads` | `PADS_BANK0` and `PADS_QSPI`: pulls, input enable, output disable, isolation |
@@ -31,6 +32,7 @@
 //! | [`uart`] | `rp.uart` | UART0/UART1: the PL011 model (`dev::arm::pl011`) behind the bus interposer that turns alias writes into read-modify-writes |
 //! | [`rosc`] | `rp.rosc` | the ring oscillator: divider, range, `RANDOMBIT`, `COUNT` |
 //! | [`xosc`] | `rp.xosc` | the crystal oscillator: enable, startup delay, `STABLE`, `COUNT` |
+//! | [`sio`] | `rp.sio` | the single-cycle IO block: `CPUID`, the GPIO registers, the inter-core mailboxes, spinlocks, doorbells and interpolators |
 //!
 //! # Sources
 //!
@@ -117,6 +119,7 @@ classes! {
     pll,
     rosc,
     xosc,
+    sio,
 }
 
 /// What every block's snapshot test does: save `saved`, load it into
