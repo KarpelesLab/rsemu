@@ -48,7 +48,7 @@ Early, but it runs things. A machine is a `.machine` file under
 | Apple Macintosh | `mac-plus`, `mac-classic` | boot Apple's ROM and System software |
 | PC | `pc-at`, `pc64`, `q35`, `q35-linux`, `q35-uefi` | FreeDOS on `pc-at`; Linux on `q35-linux`, also SMP |
 | RISC-V and AArch64 | `riscv-virt`, `arm64-virt` (and `-smp`) | boot Linux, single and dual processor |
-| ARM embedded | `stm32f407`, `stm32l476`, `stm32u575`, `stm32u585`, `stm32wb55`, `stm32wb35`, `arm926` | run vendor HAL firmware; the WB boards include a model of the BLE coprocessor |
+| ARM embedded | `stm32f407`, `stm32l476`, `stm32u575`, `stm32u585`, `stm32wb55`, `stm32wb35`, `rp2350a`, `arm926` | run vendor HAL firmware; the WB boards include a model of the BLE coprocessor; `rp2350a` boots Raspberry Pi's own mask ROM into pico-sdk firmware |
 
 Plus a set of small synthetic boards that give one subsystem somewhere to run
 (`nvme-mini`, `xhci-mini`, `usb-mini`, …).

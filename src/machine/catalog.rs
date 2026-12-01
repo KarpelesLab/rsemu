@@ -560,6 +560,21 @@ pub static STM32U575: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32u575.machine"),
 };
 
+/// A Raspberry Pi RP2350A with a Pico 2's crystal and flash around it.
+///
+/// Two Cortex-M33 cores that boot Raspberry Pi's mask ROM from the `bootrom`
+/// slot — the real image, BSD-3-Clause, fetched by
+/// `scripts/fetch-testdata.sh rp2350` rather than shipped here — which then
+/// finds the `firmware` image (the raw flash contents) and launches it.
+#[cfg(feature = "machine-rp2350a")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-rp2350a")))]
+pub static RP2350A: CatalogEntry = CatalogEntry {
+    name: "rp2350a",
+    summary: "Raspberry Pi RP2350A (Pico 2): two Cortex-M33, 520 KiB SRAM, 4 MiB QSPI flash, boots the real mask ROM",
+    media: &["bootrom", "firmware"],
+    source: include_str!("../../machines/rp2350a.machine"),
+};
+
 /// An STM32U585AII6Q microcontroller: the U575 plus the HASH processor, as on
 /// the B-U585I-IOT02A Discovery kit.
 #[cfg(feature = "machine-stm32u585")]
@@ -1165,6 +1180,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32WB35);
     #[cfg(feature = "machine-stm32l476")]
     out.push(&STM32L476);
+    #[cfg(feature = "machine-rp2350a")]
+    out.push(&RP2350A);
     #[cfg(feature = "machine-usb-mini")]
     out.push(&USB_MINI);
     #[cfg(feature = "machine-xhci-mini")]
@@ -2913,6 +2930,17 @@ mod tests {
                 0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
                 0xfe, 0xe7, // b .
             ],
+            // An RP2350 boots a mask ROM at zero. The real one is not ours to
+            // ship, so this is a vector table and `b .` standing in for it,
+            // and a blank flash. `tests/rp2350_sdk.rs` runs the real ROM.
+            #[cfg(feature = "machine-rp2350a")]
+            ("rp2350a", "bootrom") => &[
+                0x00, 0x20, 0x08, 0x20, // SP = 0x20082000, the top of SRAM
+                0x09, 0x00, 0x00, 0x00, // PC = 0x00000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            #[cfg(feature = "machine-rp2350a")]
+            ("rp2350a", "firmware") => &[],
             // `jal x0, 0` — the RV32 jump-to-itself, which is the whole
             // four-byte program needed to prove the board realizes and the hart
             // fetches. `tests/usb_msd.rs` supplies the one that enumerates a

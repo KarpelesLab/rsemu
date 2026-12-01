@@ -1,0 +1,265 @@
+# rp2350a — a Raspberry Pi RP2350A (QFN-60) with the parts a Pico 2 puts
+# around it: a 12 MHz crystal and 4 MiB of QSPI flash.
+#
+#   rsemu run rp2350a --media bootrom=bootrom-combined.bin --media firmware=app.bin
+#
+# Two Cortex-M33 cores with FPv5-SP-D16, 520 KiB of SRAM, 30 user GPIOs. The
+# machine boots the way the silicon does: both cores come out of reset in the
+# mask ROM at address zero, which is Raspberry Pi's own boot ROM — a
+# BSD-3-Clause image that is *not* in this repository; `scripts/
+# fetch-testdata.sh rp2350` downloads the released binary. The ROM finds the
+# image in flash (`firmware` is the raw flash contents from offset 0: a
+# `.bin`, not a `.uf2`), and core 1 waits in the ROM for core 0's launch
+# handshake.
+#
+# Sources: the **RP2350 datasheet** for the memory map (§2.2), the interrupt
+# table (§3.2) and every block placed below; pico-sdk's `addressmap.h` and
+# `intctrl.h` (BSD-3-Clause) for the same numbers in machine-readable form;
+# the boot ROM source (pico-bootrom-rp2350, BSD-3-Clause) for what it needs
+# mapped. No emulator source of any licence was consulted (ROADMAP.md §1).
+# docs/platforms/rp2350.md has the full account, including what is missing.
+
+machine "rp2350a" {
+  param console = "console"     # UART0 — GP0/GP1, pico-sdk's default stdio
+  param flash-size = 4M         # the Pico 2's W25Q32
+  param seed    = 1
+  # SYSINFO.CHIP_ID's revision nibble: 2 is silicon A2, 3 is A4 (sic). It has
+  # to match the boot ROM image supplied.
+  param revision = 2
+
+  # The one crystal. Every other source — the ring oscillator, both PLLs —
+  # is an exact ratio of it (docs/techniques/clock-control.md, "It does not
+  # reparent"); the ROSC's independence of the crystal is not modelled.
+  osc xtal = 12000000 Hz
+  # One tick of a UART's domain is one character time.
+  osc uartclk = 11520 Hz
+
+  # The clock generators' outputs at their power-on rates: everything on the
+  # ROSC at a nominal 11 MHz. `rp.clocks` re-rates them as firmware programs
+  # the muxes, dividers and PLLs — 150 MHz for clk_sys under pico-sdk.
+  object clk_ref  "clock" { clock = xtal * 11 / 12 }
+  object clk_sys  "clock" { clock = xtal * 11 / 12 }
+  object clk_peri "clock" { clock = xtal * 11 / 12 }
+  object clk_hstx "clock" { clock = xtal * 11 / 12 }
+  object clk_usb  "clock" { clock = xtal * 4 }
+  object clk_adc  "clock" { clock = xtal * 4 }
+
+  # The tick generators' outputs: clk_ref / CYCLES, a microsecond once the
+  # SDK has put clk_ref on the crystal and written CYCLES = 12. `rp.ticks`
+  # re-rates them and gates their consumers through the `enable` wires.
+  object tick_timer0   "clock" { clock = clk_ref / 12 }
+  object tick_timer1   "clock" { clock = clk_ref / 12 }
+  object tick_watchdog "clock" { clock = clk_ref / 12 }
+
+  space mem { width = 32 }
+
+  # ---------------------------------------------------------------------
+  # The processors
+  # ---------------------------------------------------------------------
+  # Armv8-M Mainline with the Security Extension, modelled as far as a
+  # Secure image needs: the PE never leaves Secure state. Both cores reset
+  # into the ROM's vector table at zero.
+  #
+  # `idau` is the SoC's fixed attribution map and `sau-regions` the SAU the
+  # ROM programs; neither is enforced, but the ROM checks both through `TT`
+  # before it does anything else. The coprocessors are Raspberry Pi's: the
+  # redundancy coprocessor (7), which the ROM's hardening runs on — one
+  # object, because core 0 writes core 1's salt — and a per-core
+  # double-precision coprocessor (4) that is a stub.
+  object rcp  "rp.rcp" { processors = [cpu0, cpu1] }
+  object dcp0 "rp.dcp" { }
+  object dcp1 "rp.dcp" { }
+  object cpu0 "cpu.arm.v7m" {
+    clock = clk_sys, space = mem
+    part = "cortex-m33f", security = "secure-only"
+    idau = "rp2350", sau-regions = 8, mpu-regions = 8
+    priority-bits = 4, vtor = 0
+    cp4 = dcp0, cp7 = rcp
+  }
+  object cpu1 "cpu.arm.v7m" {
+    clock = clk_sys, space = mem
+    part = "cortex-m33f", security = "secure-only"
+    idau = "rp2350", sau-regions = 8, mpu-regions = 8
+    priority-bits = 4, vtor = 0
+    cp4 = dcp1, cp7 = rcp
+  }
+
+  # ---------------------------------------------------------------------
+  # Memory
+  # ---------------------------------------------------------------------
+  object rom  "rom" { size = 32K, image = "bootrom" }
+  # SRAM0-7 (8 x 64 KiB, striped pairs) and SRAM8/9 (2 x 4 KiB): one
+  # contiguous 520 KiB as far as software can tell.
+  object sram "ram" { size = 520K }
+  # The USB controller's dual-port RAM. The controller itself is not
+  # modelled, but the boot ROM uses these 4 KiB as scratch for its flash
+  # scan, so the memory has to be there.
+  object usb_dpram "ram" { size = 4K }
+
+  object flash "flash.spinor" { size = flash-size, bus = "qspi", cs = 0, image = "firmware" }
+  object qmi   "rp.qmi"       { bus = "qspi" }
+  object bootram "rp.bootram" { }
+  object otp     "rp.otp"     { seed = seed, gpios = 30 }
+
+  # ---------------------------------------------------------------------
+  # Clocks, resets, power
+  # ---------------------------------------------------------------------
+  object xosc    "rp.xosc" { clock = xtal }
+  object rosc    "rp.rosc" { clock = xtal, seed = seed }
+  object pll_sys "rp.pll"  { }
+  object pll_usb "rp.pll"  { }
+  object clocks  "rp.clocks" {
+    xosc = "xosc", rosc = "rosc", pll-sys = "pll_sys", pll-usb = "pll_usb"
+    clk-ref = "clk_ref", clk-sys = "clk_sys", clk-peri = "clk_peri"
+    clk-hstx = "clk_hstx", clk-usb = "clk_usb", clk-adc = "clk_adc"
+  }
+  object resets  "rp.resets" { }
+  object psm     "rp.psm" { }
+  # The always-on domain counts milliseconds off the crystal.
+  object powman  "rp.powman" { clock = xtal / 12000 }
+
+  object ticks    "rp.ticks" { timer0 = "tick_timer0", timer1 = "tick_timer1", watchdog = "tick_watchdog" }
+  object timer0   "rp.timer"    { clock = tick_timer0 }
+  object timer1   "rp.timer"    { clock = tick_timer1 }
+  object watchdog "rp.watchdog" { clock = tick_watchdog }
+
+  # ---------------------------------------------------------------------
+  # System control
+  # ---------------------------------------------------------------------
+  object sysinfo    "rp.sysinfo" { revision = revision, package-sel = 1 }
+  object syscfg     "rp.syscfg" { }
+  object accessctrl "rp.accessctrl" { }
+  object busctrl    "rp.busctrl" { }
+  object tbman      "rp.tbman" { }
+  object glitch     "rp.glitch-detector" { }
+  object trng       "rp.trng" { clock = clk_sys, seed = seed }
+  object sha256     "rp.sha256" { }
+
+  # ---------------------------------------------------------------------
+  # Pins and the single-cycle IO block
+  # ---------------------------------------------------------------------
+  object io_bank0   "rp.io-bank0" { pins = 30 }
+  object io_qspi    "rp.io-qspi"  { }
+  object pads_bank0 "rp.pads"     { bank = "bank0", io = io_bank0 }
+  object pads_qspi  "rp.pads"     { bank = "qspi",  io = io_qspi }
+  object sio        "rp.sio"      { processors = [cpu0, cpu1], bank0 = io_bank0, qspi = io_qspi }
+
+  # A PL011 takes its budget in character times, and the baud rate firmware
+  # programs is not modelled: 115200 baud, ten bits a character, as its own
+  # reference rather than a ratio of clk_peri.
+  object uart0 "rp.uart" { clock = uartclk, port = console }
+  object uart1 "rp.uart" { clock = uartclk, port = "uart1" }
+
+  # The USB controller is not modelled, and nothing else is mapped where a
+  # missing peripheral would be. Its register block is the exception because
+  # pico-sdk reads it on every boot (`runtime_init_usb_power_down`), to see
+  # whether the ROM left the transceiver on. See src/dev/rp2/absent.rs.
+  object usbctrl "rp.absent" { }
+
+  # ---------------------------------------------------------------------
+  # The map (datasheet §2.2; pico-sdk addressmap.h)
+  # ---------------------------------------------------------------------
+  map mem 0x00000000 size 32K        = rom
+  map mem 0x10000000 size 0x04000000 = qmi.xip
+  map mem 0x14000000 size 0x04000000 = qmi.xip-nocache
+  map mem 0x18000000 size 0x04000000 = qmi.xip-maint
+  map mem 0x1c000000 size 0x04000000 = qmi.xip-notrans
+  map mem 0x20000000 size 520K       = sram
+
+  map mem 0x40000000 size 0x4000 = sysinfo
+  map mem 0x40008000 size 0x4000 = syscfg
+  map mem 0x40010000 size 0x4000 = clocks
+  map mem 0x40018000 size 0x4000 = psm
+  map mem 0x40020000 size 0x4000 = resets
+  map mem 0x40028000 size 0x4000 = io_bank0
+  map mem 0x40030000 size 0x4000 = io_qspi
+  map mem 0x40038000 size 0x4000 = pads_bank0
+  map mem 0x40040000 size 0x4000 = pads_qspi
+  map mem 0x40048000 size 0x4000 = xosc
+  map mem 0x40050000 size 0x4000 = pll_sys
+  map mem 0x40058000 size 0x4000 = pll_usb
+  map mem 0x40060000 size 0x4000 = accessctrl
+  map mem 0x40068000 size 0x4000 = busctrl
+  map mem 0x40070000 size 0x4000 = uart0
+  map mem 0x40078000 size 0x4000 = uart1
+  map mem 0x400b0000 size 0x4000 = timer0
+  map mem 0x400b8000 size 0x4000 = timer1
+  map mem 0x400c8000 size 0x4000 = qmi.xip-ctrl
+  map mem 0x400d0000 size 0x4000 = qmi
+  map mem 0x400d8000 size 0x4000 = watchdog
+  map mem 0x400e0000 size 0x4000 = bootram
+  map mem 0x400e8000 size 0x4000 = rosc
+  map mem 0x400f0000 size 0x4000 = trng
+  map mem 0x400f8000 size 0x4000 = sha256
+  map mem 0x40100000 size 0x4000 = powman
+  map mem 0x40108000 size 0x4000 = ticks
+  map mem 0x40120000 size 0x4000 = otp
+  map mem 0x40130000 size 0x4000 = otp.ecc
+  map mem 0x40134000 size 0x4000 = otp.raw
+  map mem 0x40138000 size 0x4000 = otp.ecc-guarded
+  map mem 0x4013c000 size 0x4000 = otp.raw-guarded
+  map mem 0x40158000 size 0x4000 = glitch
+  map mem 0x40160000 size 0x4000 = tbman
+  map mem 0x50100000 size 4K     = usb_dpram
+  map mem 0x50110000 size 0x4000 = usbctrl
+  map mem 0x50500000 size 0x4000 = qmi.xip-aux
+  map mem 0xd0000000 size 0x20000 = sio
+
+  # ---------------------------------------------------------------------
+  # Between the cores
+  # ---------------------------------------------------------------------
+  # SEV on one core is an event on the other: core 1 sleeps in WFE in the
+  # ROM until core 0 has salted its redundancy coprocessor.
+  wire cpu0.txev -> cpu1.rxev
+  wire cpu1.txev -> cpu0.rxev
+  # A failed redundancy check is an NMI, which the ROM vectors to its
+  # dead-end; `rp.rcp` records what failed.
+  wire rcp.nmi0 -> cpu0.nmi
+  wire rcp.nmi1 -> cpu1.nmi
+
+  # ---------------------------------------------------------------------
+  # Tick enables
+  # ---------------------------------------------------------------------
+  wire ticks.timer0   -> timer0.enable
+  wire ticks.timer1   -> timer1.enable
+  wire ticks.watchdog -> watchdog.enable
+
+  # ---------------------------------------------------------------------
+  # Interrupts (datasheet §3.2; intctrl.h). A system interrupt reaches both
+  # cores' NVICs; the per-core ones go to their own.
+  # ---------------------------------------------------------------------
+  for n in 0..4 {
+    wire timer0.irq${n} -> cpu0.irq${n}
+    wire timer0.irq${n} -> cpu1.irq${n}
+    wire timer1.irq${n} -> cpu0.irq${n + 4}
+    wire timer1.irq${n} -> cpu1.irq${n + 4}
+  }
+  wire io_bank0.irq0 -> cpu0.irq21   # IO_IRQ_BANK0
+  wire io_bank0.irq1 -> cpu1.irq21
+  wire io_qspi.irq0  -> cpu0.irq23   # IO_IRQ_QSPI
+  wire io_qspi.irq1  -> cpu1.irq23
+  wire sio.fifo_irq0 -> cpu0.irq25   # SIO_IRQ_FIFO
+  wire sio.fifo_irq1 -> cpu1.irq25
+  wire sio.bell_irq0 -> cpu0.irq26   # SIO_IRQ_BELL
+  wire sio.bell_irq1 -> cpu1.irq26
+  wire sio.mtimecmp_irq0 -> cpu0.irq29   # SIO_IRQ_MTIMECMP
+  wire sio.mtimecmp_irq1 -> cpu1.irq29
+  wire clocks.irq  -> cpu0.irq30     # CLOCKS_IRQ
+  wire clocks.irq  -> cpu1.irq30
+  wire uart0.irq   -> cpu0.irq33     # UART0_IRQ
+  wire uart0.irq   -> cpu1.irq33
+  wire uart1.irq   -> cpu0.irq34     # UART1_IRQ
+  wire uart1.irq   -> cpu1.irq34
+  wire otp.irq     -> cpu0.irq38     # OTP_IRQ
+  wire otp.irq     -> cpu1.irq38
+  wire trng.irq    -> cpu0.irq39     # TRNG_IRQ
+  wire trng.irq    -> cpu1.irq39
+  wire pll_sys.irq -> cpu0.irq42     # PLL_SYS_IRQ
+  wire pll_sys.irq -> cpu1.irq42
+  wire pll_usb.irq -> cpu0.irq43     # PLL_USB_IRQ
+  wire pll_usb.irq -> cpu1.irq43
+  wire powman.irq_pow   -> cpu0.irq44   # POWMAN_IRQ_POW
+  wire powman.irq_pow   -> cpu1.irq44
+  wire powman.irq_timer -> cpu0.irq45   # POWMAN_IRQ_TIMER
+  wire powman.irq_timer -> cpu1.irq45
+}

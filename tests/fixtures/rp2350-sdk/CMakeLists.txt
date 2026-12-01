@@ -1,0 +1,15 @@
+# The pico-sdk fixture for tests/rp2350_sdk.rs. Built by
+# `scripts/fetch-testdata.sh rp2350-sdk` against a pinned pico-sdk; nothing
+# here is compiled by `cargo test`.
+cmake_minimum_required(VERSION 3.13)
+set(PICO_PLATFORM rp2350-arm-s)
+set(PICO_BOARD pico2)
+include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
+project(rsemu_rp2350_fixture C CXX ASM)
+pico_sdk_init()
+
+add_executable(hello hello.c)
+target_link_libraries(hello pico_stdlib)
+pico_enable_stdio_uart(hello 1)
+pico_enable_stdio_usb(hello 0)
+pico_add_extra_outputs(hello)

@@ -3209,6 +3209,81 @@ Consumed by RSEMU_STM32U5_HAL_DIR in tests/stm32u5_hal.rs."
 }
 
 # ---------------------------------------------------------------------------
+# rp2350: Raspberry Pi's boot ROM and a pico-sdk program, for the rp2350a board
+# ---------------------------------------------------------------------------
+#
+# Two things an RP2350 runs that are not ours:
+#
+#   * the mask ROM -- pico-bootrom-rp2350, BSD-3-Clause. The released images
+#     for silicon A2 and A4 are downloaded by checksum. The board boots it for
+#     real: there is no stand-in for its API, because stock firmware calls into
+#     it from its first instructions.
+#   * pico-sdk -- BSD-3-Clause, at a pinned tag. Our app
+#     (tests/fixtures/rp2350-sdk, MIT) is BUILT against it with CMake, which
+#     also fetches and builds picotool (BSD-3-Clause) to seal the image.
+#
+# Unlike the STM32 fixtures this one needs a C library: pico-sdk links newlib.
+# Homebrew's arm-none-eabi-gcc ships without one; point PICO_TOOLCHAIN_PATH at
+# an Arm GNU Toolchain release (developer.arm.com) if the one on PATH has none.
+readonly RP2350_SDK_REPO="https://github.com/raspberrypi/pico-sdk"
+readonly RP2350_SDK_REV="a1438dff1d38bd9c65dbd693f0e5db4b9ae91779"   # 2.2.0
+readonly RP2350_ROM_URL="https://github.com/raspberrypi/pico-bootrom-rp2350/releases/download"
+readonly RP2350_ROM_A2_SHA256="196c503fbb17b2ad21a1f496574786af698f9376af9a5f79e5e75293c9e12191"
+readonly RP2350_ROM_A4_SHA256="c5f9c48c6539f043c423344a53ceaea3774dd1e4c337af49da741a5d259c84bc"
+
+fetch_rp2350() {
+	need git
+	need cmake
+	local dest="${DEST_ROOT}/rp2350"
+	local fixture="${REPO_ROOT}/tests/fixtures/rp2350-sdk"
+	fetch_verified "${RP2350_ROM_URL}/A2/bootrom-combined.bin" \
+		"${dest}/bootrom-a2/bootrom-combined.bin" "$RP2350_ROM_A2_SHA256" fatal
+	fetch_verified "${RP2350_ROM_URL}/A4/bootrom-combined.bin" \
+		"${dest}/bootrom-a4/bootrom-combined.bin" "$RP2350_ROM_A4_SHA256" fatal
+
+	local gcc="arm-none-eabi-gcc"
+	if [ -n "${PICO_TOOLCHAIN_PATH:-}" ]; then
+		gcc="${PICO_TOOLCHAIN_PATH%/}/bin/arm-none-eabi-gcc"
+	fi
+	command -v "$gcc" >/dev/null 2>&1 || die "$gcc not found (set PICO_TOOLCHAIN_PATH)"
+	# `-print-file-name` echoes the bare name back when the file is not there.
+	if [ "$("$gcc" -print-file-name=nosys.specs)" = "nosys.specs" ]; then
+		die "$gcc has no newlib (no nosys.specs); pico-sdk needs one. Set
+      PICO_TOOLCHAIN_PATH to an Arm GNU Toolchain (arm-none-eabi) release."
+	fi
+
+	git_at "$RP2350_SDK_REPO" "$RP2350_SDK_REV" "${dest}/pico-sdk"
+	ok "pico-sdk at ${dest}/pico-sdk"
+	local build="${dest}/build-sdk"
+	rm -rf "$build"
+	mkdir -p "$build"
+	note "  building tests/fixtures/rp2350-sdk (this also builds picotool) ..."
+	PICO_SDK_PATH="${dest}/pico-sdk" cmake -S "$fixture" -B "$build" \
+		-DCMAKE_BUILD_TYPE=Release >"${build}/cmake.log" 2>&1 ||
+		die "cmake failed; see ${build}/cmake.log"
+	cmake --build "$build" --parallel >"${build}/build.log" 2>&1 ||
+		die "the build failed; see ${build}/build.log"
+	[ -f "${build}/hello.bin" ] || die "no hello.bin; see ${build}/build.log"
+	ok "hello.bin ($(wc -c <"${build}/hello.bin" | tr -d ' ') bytes)"
+	write_notice "$dest" "rp2350 — Raspberry Pi's RP2350 boot ROM and a pico-sdk smoke firmware
+The app: tests/fixtures/rp2350-sdk (rsemu, MIT).
+${RP2350_ROM_URL}/{A2,A4}/bootrom-combined.bin (pico-bootrom-rp2350, BSD-3-Clause)
+${RP2350_SDK_REPO} @ ${RP2350_SDK_REV} (BSD-3-Clause)
+picotool, fetched and built by pico-sdk's CMake (BSD-3-Clause)
+
+All permissive. Fetched rather than committed because they are someone
+else's; the binaries carry Raspberry Pi's code under those licences.
+
+Consumed by RSEMU_RP2350_DIR in tests/rp2350_sdk.rs."
+	note ""
+	note "  Run it:"
+	note "      RSEMU_RP2350_DIR=${dest} \\"
+	note "          cargo test --release --test rp2350_sdk -- --nocapture"
+	note "      rsemu run rp2350a --media bootrom=${dest}/bootrom-a2/bootrom-combined.bin \\"
+	note "          --media firmware=${build}/hello.bin"
+}
+
+# ---------------------------------------------------------------------------
 # stm32wb-ble: ST's WB HAL plus our BLE mailbox client, for the WB boards
 # ---------------------------------------------------------------------------
 #
@@ -3366,6 +3441,11 @@ Suites:
                  BUILT with our BLE mailbox client into a smoke firmware for
                  the stm32wb55/stm32wb35 boards, from tests/fixtures/stm32wb-ble.
                  Needs arm-none-eabi-gcc (no C library required)
+  rp2350         Raspberry Pi's RP2350 boot ROM images for silicon A2 and A4
+                 (BSD-3-Clause, by checksum) and pico-sdk (BSD-3-Clause) at a
+                 pinned tag, BUILT with tests/fixtures/rp2350-sdk into the
+                 firmware the rp2350a board boots. Needs cmake and an
+                 arm-none-eabi-gcc WITH newlib (PICO_TOOLCHAIN_PATH selects one)
   linux          riscv64 Linux Image to boot on it (GPL-2.0, FETCH-ONLY)
   initramfs      a busybox root filesystem for that kernel, built here around
                  Debian's riscv64 busybox-static (GPL-2.0, FETCH-ONLY)
@@ -3419,7 +3499,7 @@ list_present() {
 	fi
 	local suite
 	for suite in sst-65x02 sst-65816 sst-spc700 mips-r3000 nestest accuracycoin gb-blargg gb-mooneye \
-		sms-zexall apple1 riscv riscv-arch-test a64-tests arm64 freedos x86 stm32u5-hal stm32wb-ble; do
+		sms-zexall apple1 riscv riscv-arch-test a64-tests arm64 freedos x86 stm32u5-hal stm32wb-ble rp2350; do
 		if [ -d "${DEST_ROOT}/${suite}" ]; then
 			printf '  %-14s %s\n' "$suite" \
 				"$(du -sh "${DEST_ROOT}/${suite}" 2>/dev/null | cut -f1) present"
@@ -3491,6 +3571,7 @@ for suite in "${SUITES[@]}"; do
 		initramfs-x86|x86) fetch_initramfs_x86 ;;
 		stm32u5-hal|u5) fetch_stm32u5_hal ;;
 		stm32wb-ble|wb) fetch_stm32wb_ble ;;
+		rp2350|pico2) fetch_rp2350 ;;
 		*) die "unknown suite $suite (try --help)" ;;
 	esac
 done

@@ -280,6 +280,7 @@ full = [
     "machine-stm32wb35",
     "machine-stm32l476",
     "dev-rp2350",
+    "machine-rp2350a",
     "dev-snes-cart",
     "dev-snes-scpu",
     "machine-snes",
@@ -2667,6 +2668,24 @@ machine-stm32l476 = [
 # is an SPI master, and the flash it executes from is whatever serial memory a
 # board puts on that bus (`dev-flash-spinor`, which a machine feature names).
 dev-rp2350 = ["dev-arm", "bus-spi"]
+
+# The RP2350A board (machines/rp2350a.machine plus the classes it names): a
+# Raspberry Pi RP2350A as a Pico 2 carries it -- two Cortex-M33 cores with
+# FPv5-SP-D16, 520 KiB of SRAM, a 12 MHz crystal and 4 MiB of QSPI flash. It
+# boots Raspberry Pi's own mask ROM (a BSD-3-Clause image the `bootrom` slot
+# takes; it is not in this repository), which finds the `firmware` image in
+# flash. docs/platforms/rp2350.md has the account. Adds no dependencies.
+machine-rp2350a = [
+    "cpu-arm-v7m",
+    # Armv8-M Mainline: the Security Extension as far as a Secure image
+    # needs it, the stack limits, PMSAv8.
+    "cpu-arm-v8m",
+    # FPv5-SP-D16, which pico-sdk enables in its runtime init.
+    "cpu-arm-v7m-fp",
+    "dev-rp2350",
+    # The W25Q-class serial flash the QMI executes from.
+    "dev-flash-spinor",
+]
 
 # The Zilog Z80 core (src/cpu/z80): a cycle-accurate interpreter covering the
 # base, CB, ED, DD/FD and DDCB/FDCB pages, the undocumented IX/IY halves, SLL
