@@ -1,0 +1,1561 @@
+//! The RP2350 QSPI memory interface and execute-in-place windows (`QMI`,
+//! datasheet §12.14; `XIP_CTRL` and `XIP_AUX`, §4.4).
+//!
+//! One device, because the three register blocks and the address windows are
+//! one mechanism: `XIP_CTRL` decides whether a window is writable, the QMI's
+//! `ATRANSn` translate it, and direct mode takes the pins away from it.
+//!
+//! | Region | RP2350 address | What |
+//! | --- | --- | --- |
+//! | `regs` (or unnamed) | `0x400d0000` | the QMI registers, with the atomic aliases |
+//! | `xip-ctrl` | `0x400c8000` | `XIP_CTRL`, with the atomic aliases |
+//! | `xip-aux` | `0x50500000` | `XIP_AUX`: the stream FIFO and the direct-mode FIFOs again |
+//! | `xip` | `0x10000000` | the translated window (the cached one on silicon) |
+//! | `xip-nocache` | `0x14000000` | the same, bypassing the cache — identical here |
+//! | `xip-maint` | `0x18000000` | cache maintenance: writes are accepted and do nothing |
+//! | `xip-notrans` | `0x1c000000` | untranslated: `ATRANSn` are bypassed |
+//! | `xip-direct` | — | chip select 0's array as plain read-only memory; see "Speed" |
+//!
+//! Each window is 64 MiB (a 26-bit space): chip select 0 in the first 16 MiB,
+//! chip select 1 in the next 16, and the upper half reserved, where an access
+//! faults.
+//!
+//! # The memories are on an SPI bus
+//!
+//! The QMI is a master on a named [`bus::spi`](crate::bus::spi) bus; the
+//! flash ([`flash.spinor`](crate::dev::flash::spinor)) sits on chip select 0
+//! and a board may put a [`psram.qspi`](crate::dev::psram) on chip select 1.
+//!
+//! **Direct mode really drives the bus.** Each `DIRECT_TX` entry is clocked
+//! to whichever chip select `DIRECT_CSR` asserts, at the entry's width, and
+//! the byte that came back is pushed to `DIRECT_RX` unless `NOPUSH`. That is
+//! how the boot ROM leaves XIP, and how its and the SDK's flash helpers
+//! identify, erase and program the part: the flash model's own rules decide
+//! what those frames do, and the result is in the array the windows read.
+//!
+//! * A transfer takes no time: `BUSY` reads set only while the interface is
+//!   stalled on a full RX FIFO, as the datasheet has it stall rather than
+//!   drop. `CLKDIV` and `RXDELAY` are storage.
+//! * Entries pushed with `EN` clear wait in the TX FIFO and go out when it
+//!   is set, which the ROM relies on.
+//! * The FIFOs are four entries deep (`TXLEVEL`/`RXLEVEL` are three bits; the
+//!   datasheet does not state the depth).
+//! * The bus has one chip select at a time. With both asserted, chip select
+//!   0 wins.
+//! * Because a transfer is instantaneous, `AUTO_CSxN` holds the chip select
+//!   low for exactly the entries that were queued when the interface started
+//!   shifting: entries pushed one at a time with `EN` set are one frame
+//!   each, where on silicon a quick enough second push would extend the
+//!   first. Queue a frame before setting `EN`, or use `ASSERT_CSxN` as the
+//!   ROM and the SDK do.
+//!
+//! # A window read is the array, not a frame
+//!
+//! [`stm32.octospi`](crate::dev::stm32::octospi) serves its window by
+//! clocking a whole read frame per access. This is the instruction-fetch
+//! path of every firmware image, so a window read here goes straight to the
+//! part's array through [`SpiSlave::memory`](crate::bus::spi::SpiSlave::memory)
+//! — after checking what a frame would have depended on:
+//!
+//! * `DIRECT_CSR.EN` is clear. While direct mode is on, a window access is a
+//!   bus fault, as on silicon.
+//! * The window's `Mx_RFMT`/`Mx_RCMD` describe a read a serial memory
+//!   honours: an 8-bit prefix that is one of `03h`, `0Bh`, `3Bh`, `BBh`,
+//!   `6Bh`, `EBh`. Anything else reads all-ones, as an undriven bus would.
+//!   A format with **no prefix** (continuous read) is accepted on trust.
+//!
+//! What is *not* checked: that the widths, suffix and dummy length match the
+//! opcode, that the flash's `QE` bit allows a quad read, or that the part is
+//! awake and idle. So the boot ROM's read-mode search locks onto the first
+//! mode it tries (`EBh`, divisor 3) where a real board with `QE` clear would
+//! fall back to `BBh`; either is a working configuration for the image.
+//! Nothing is mapped on an empty chip select: it reads all-ones.
+//!
+//! A write to a window is dropped unless `XIP_CTRL.WRITABLE_Mx` is set — the
+//! silicon downgrades it to a read — and then lands only in a part whose
+//! array is writable (a PSRAM) with a write prefix of `02h` or `38h` in
+//! `Mx_WCMD`. A flash never changes through a window.
+//!
+//! # Address translation (§12.14.4)
+//!
+//! Each 16 MiB chip-select window is four 4 MiB panes, one `ATRANSn` each:
+//! the offset within the pane must be below `SIZE` 4 kB sectors or the access
+//! faults, and `BASE` sectors are added, wrapping at 16 MiB. The part itself
+//! ignores address bits above its size, so a 4 MiB flash repeats through the
+//! window. `xip-notrans` skips all of it.
+//!
+//! # Speed
+//!
+//! A window is a device call per access: one reader lock, a translation and
+//! a store read. A board that wants the interpreter's and the JIT's direct
+//! memory path for the image can map **`xip-direct`** at `0x10000000`
+//! instead of (or with higher priority over the start of) `xip`: it is chip
+//! select 0's array as read-only memory, the size of the part. It bypasses
+//! `ATRANS0..3`, the direct-mode fault and the read-format check, and a store
+//! to it faults rather than being dropped, so it is right only for an image
+//! at flash offset 0 with identity translation — which is how the boot ROM
+//! launches an image that is not in a partition.
+//!
+//! # Not modelled
+//!
+//! * **The XIP cache.** Both views are one array, so there is nothing to be
+//!   incoherent with. Maintenance writes do nothing; reading the maintenance
+//!   window returns zero (the datasheet does not say). `CTR_ACC` counts
+//!   window accesses; `CTR_HIT` stays zero. Pinned lines as SRAM
+//!   (`0x13ffc000`, the upper half of the 26-bit space) do not exist: that
+//!   half faults.
+//! * **Security.** Every access is treated as Secure: `NO_UNCACHED_SEC` and
+//!   `NO_UNTRANSLATED_SEC` fault their windows, the `*_NONSEC` bits and
+//!   `MAINT_NONSEC` are storage.
+//! * **Timing.** `Mx_TIMING` is storage. The stream (`STREAM_ADDR/CTR/FIFO`)
+//!   is lazy: while `STREAM_CTR` is non-zero the FIFO reads as holding data
+//!   and each pop fetches the next word through the translated window.
+//!   `STREAM_ADDR` is taken as an address within the 26-bit XIP space.
+//!
+//! Sources: the RP2350 datasheet §12.14 and §4.4; pico-sdk
+//! `hardware/regs/qmi.h`, `xip.h`, `xip_aux.h` and `hardware_flash/flash.c`
+//! (BSD-3-Clause); pico-bootrom-rp2350 `varm_generic_flash.c` and
+//! `native_generic_flash.c` (BSD-3-Clause) for the direct-mode sequences.
+//! No emulator source of any licence was consulted.
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::string::ToString;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::bus::spi::{ChipSelect, Lines, MemoryArray, SpiBus, buses};
+use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::error::{BusError, Error, Result};
+use crate::core::props::{Props, ValueKind};
+use crate::core::space::{
+    AccessConstraints, Mapping, MemAttrs, MemOps, MemResult, Perms, Region, RegionRef,
+};
+use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering, RwLock};
+use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::machine::Instance;
+use crate::machine::validate::{ClassSchema, PropSchema};
+
+const CLASS_NAME: &str = "rp.qmi";
+const STATE_VERSION: u32 = 1;
+
+/// How many bytes one XIP window decodes: a 26-bit space.
+pub const WINDOW_BYTES: u64 = 0x0400_0000;
+/// How much of it a chip select answers in.
+const CS_BYTES: u64 = 0x0100_0000;
+const PANE_BYTES: u64 = 0x0040_0000;
+/// Depth of the direct-mode FIFOs.
+const FIFO_DEPTH: usize = 4;
+
+// -- QMI registers -----------------------------------------------------------
+
+const DIRECT_CSR: u64 = 0x00;
+const DIRECT_TX: u64 = 0x04;
+const DIRECT_RX: u64 = 0x08;
+/// `M0_TIMING`; the five per-window registers repeat at `M1_TIMING`.
+const M0: u64 = 0x0c;
+const ATRANS0: u64 = 0x34;
+const ATRANS7: u64 = 0x50;
+
+const CSR_EN: u32 = 1 << 0;
+const CSR_BUSY: u32 = 1 << 1;
+const CSR_ASSERT_SHIFT: u32 = 2;
+const CSR_AUTO_SHIFT: u32 = 6;
+const CSR_TXFULL: u32 = 1 << 10;
+const CSR_TXEMPTY: u32 = 1 << 11;
+const CSR_TXLEVEL_SHIFT: u32 = 12;
+const CSR_RXEMPTY: u32 = 1 << 16;
+const CSR_RXFULL: u32 = 1 << 17;
+const CSR_RXLEVEL_SHIFT: u32 = 18;
+/// The software-writable part of `DIRECT_CSR`.
+const CSR_RW: u32 = 0xffc0_00cd;
+const CSR_RESET: u32 = 0x0180_0000;
+
+const TX_MASK: u32 = 0x001f_ffff;
+const TX_NOPUSH: u32 = 1 << 20;
+const TX_DWIDTH: u32 = 1 << 18;
+
+/// The per-window registers, in offset order: masks and reset values.
+const M_MASK: [u32; 5] = [0xf3ff_f7ff, 0x1007_d3ff, 0xffff, 0x1007_d3ff, 0xffff];
+const M_RESET: [u32; 5] = [0x4000_0004, 0x1000, 0xa003, 0x1000, 0xa002];
+const RFMT: usize = 1;
+const RCMD: usize = 2;
+const WFMT: usize = 3;
+const WCMD: usize = 4;
+/// `PREFIX_LEN` in `RFMT`/`WFMT`.
+const FMT_PREFIX: u32 = 1 << 12;
+
+const ATRANS_MASK: u32 = 0x07ff_0fff;
+
+const fn atrans_reset(n: usize) -> u32 {
+    0x0400_0000 | ((n as u32 & 3) << 10)
+}
+
+// -- XIP_CTRL registers ------------------------------------------------------
+
+const CTRL: u64 = 0x00;
+const STAT: u64 = 0x08;
+const CTR_HIT: u64 = 0x0c;
+const CTR_ACC: u64 = 0x10;
+const STREAM_ADDR: u64 = 0x14;
+const STREAM_CTR: u64 = 0x18;
+const STREAM_FIFO: u64 = 0x1c;
+
+const CTRL_MASK: u32 = 0xffb;
+const CTRL_RESET: u32 = 0x83;
+const CTRL_EN: u32 = 0b11;
+const CTRL_POWER_DOWN: u32 = 1 << 3;
+const CTRL_NO_UNCACHED_SEC: u32 = 1 << 4;
+const CTRL_NO_UNTRANSLATED_SEC: u32 = 1 << 6;
+const CTRL_WRITABLE_SHIFT: u32 = 10;
+const STAT_FIFO_EMPTY: u32 = 1 << 1;
+const STAT_FIFO_FULL: u32 = 1 << 2;
+const STREAM_CTR_MASK: u32 = 0x003f_ffff;
+
+// -- XIP_AUX registers -------------------------------------------------------
+
+const AUX_STREAM: u64 = 0x0;
+const AUX_DIRECT_TX: u64 = 0x4;
+const AUX_DIRECT_RX: u64 = 0x8;
+
+/// Whether a read format describes a read a serial memory answers.
+fn read_honoured(rfmt: u32, rcmd: u32) -> bool {
+    // Without a prefix the part is assumed to be in a continuous-read state
+    // somebody put it in; there is nothing here to check that against.
+    rfmt & FMT_PREFIX == 0 || matches!(rcmd as u8, 0x03 | 0x0b | 0x3b | 0xbb | 0x6b | 0xeb)
+}
+
+/// Whether a write format describes a write a serial RAM answers.
+fn write_honoured(wfmt: u32, wcmd: u32) -> bool {
+    wfmt & FMT_PREFIX != 0 && matches!(wcmd as u8, 0x02 | 0x38)
+}
+
+/// Which of the four windows an access came through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Window {
+    Cached,
+    Uncached,
+    Maintenance,
+    Untranslated,
+}
+
+/// Everything a window access consults, behind a reader lock so that two
+/// cores fetching from flash do not serialise on each other.
+#[derive(Debug, Clone)]
+struct Xip {
+    /// `Mx_TIMING`, `RFMT`, `RCMD`, `WFMT`, `WCMD` for each chip select.
+    m: [[u32; 5]; 2],
+    atrans: [u32; 8],
+    ctrl: u32,
+    /// A copy of `DIRECT_CSR.EN`: the windows fault while it is set.
+    direct: bool,
+    /// The array on each chip select, resolved at realize.
+    mem: [Option<MemoryArray>; 2],
+}
+
+impl Xip {
+    fn reset(&mut self) {
+        self.m = [M_RESET; 2];
+        self.atrans = core::array::from_fn(atrans_reset);
+        self.ctrl = CTRL_RESET;
+        self.direct = false;
+    }
+
+    /// Where a window offset lands: the chip select and the address the part
+    /// would be sent.
+    fn resolve(&self, window: Window, offset: u64) -> core::result::Result<(usize, u64), BusError> {
+        let blocked = match window {
+            Window::Uncached => self.ctrl & CTRL_NO_UNCACHED_SEC != 0,
+            Window::Untranslated => self.ctrl & CTRL_NO_UNTRANSLATED_SEC != 0,
+            _ => false,
+        };
+        if blocked {
+            return Err(BusError::Protected);
+        }
+        if offset >= 2 * CS_BYTES {
+            // The half of the 26-bit space that only pinned cache lines
+            // would populate.
+            return Err(BusError::Unassigned);
+        }
+        let cs = (offset / CS_BYTES) as usize;
+        let va = offset % CS_BYTES;
+        if window == Window::Untranslated {
+            return Ok((cs, va));
+        }
+        let atrans = self.atrans[cs * 4 + (va / PANE_BYTES) as usize];
+        let within = va % PANE_BYTES;
+        let size = u64::from((atrans >> 16) & 0x7ff);
+        if within >> 12 >= size {
+            return Err(BusError::Unassigned);
+        }
+        let base = u64::from(atrans & 0xfff) << 12;
+        Ok((cs, (within + base) % CS_BYTES))
+    }
+
+    /// Read `dst.len()` bytes that do not cross a 4 kB sector.
+    fn read(&self, window: Window, offset: u64, dst: &mut [u8]) -> MemResult {
+        let (cs, addr) = self.resolve(window, offset)?;
+        let Some(mem) = self.mem[cs]
+            .as_ref()
+            .filter(|_| read_honoured(self.m[cs][RFMT], self.m[cs][RCMD]))
+        else {
+            dst.fill(0xff);
+            return Ok(());
+        };
+        let len = mem.store.len();
+        let at = addr % len;
+        if at + dst.len() as u64 <= len {
+            return mem.store.read_at(at, dst);
+        }
+        for (i, byte) in dst.iter_mut().enumerate() {
+            *byte = mem.store.read_u8((at + i as u64) % len)?;
+        }
+        Ok(())
+    }
+
+    fn write(&self, window: Window, offset: u64, src: &[u8]) -> MemResult {
+        // A write to a read-only window is downgraded to a read: it faults
+        // where the read would and otherwise does nothing.
+        let (cs, addr) = self.resolve(window, offset)?;
+        if self.ctrl & (1 << (CTRL_WRITABLE_SHIFT + cs as u32)) == 0 {
+            return Ok(());
+        }
+        let Some(mem) = self.mem[cs]
+            .as_ref()
+            .filter(|mem| mem.writable && write_honoured(self.m[cs][WFMT], self.m[cs][WCMD]))
+        else {
+            return Ok(());
+        };
+        let len = mem.store.len();
+        for (i, byte) in src.iter().enumerate() {
+            mem.store.write_u8((addr + i as u64) % len, *byte)?;
+        }
+        Ok(())
+    }
+}
+
+/// Direct mode and the stream: what only register accesses touch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Direct {
+    /// The writable bits of `DIRECT_CSR`.
+    csr: u32,
+    tx: VecDeque<u32>,
+    rx: VecDeque<u16>,
+    stream_addr: u32,
+    stream_ctr: u32,
+}
+
+impl Direct {
+    fn reset() -> Direct {
+        Direct {
+            csr: CSR_RESET,
+            tx: VecDeque::new(),
+            rx: VecDeque::new(),
+            stream_addr: 0,
+            stream_ctr: 0,
+        }
+    }
+
+    /// Shifting, or would be if the RX FIFO had room.
+    fn busy(&self) -> bool {
+        self.csr & CSR_EN != 0 && !self.tx.is_empty()
+    }
+
+    fn status(&self) -> u32 {
+        let mut value = self.csr;
+        if self.busy() {
+            value |= CSR_BUSY;
+        }
+        if self.tx.is_empty() {
+            value |= CSR_TXEMPTY;
+        }
+        if self.tx.len() >= FIFO_DEPTH {
+            value |= CSR_TXFULL;
+        }
+        value |= (self.tx.len() as u32) << CSR_TXLEVEL_SHIFT;
+        if self.rx.is_empty() {
+            value |= CSR_RXEMPTY;
+        }
+        if self.rx.len() >= FIFO_DEPTH {
+            value |= CSR_RXFULL;
+        }
+        value | ((self.rx.len() as u32) << CSR_RXLEVEL_SHIFT)
+    }
+
+    /// Which chip select the pins hold low. `ASSERT_CSxN` applies whatever
+    /// `EN` says; `AUTO_CSxN` follows `BUSY`, or `shifting`.
+    fn selected(&self, shifting: bool) -> Option<ChipSelect> {
+        let mut lines = (self.csr >> CSR_ASSERT_SHIFT) & 3;
+        if shifting || self.busy() {
+            lines |= (self.csr >> CSR_AUTO_SHIFT) & 3;
+        }
+        match lines {
+            0 => None,
+            l if l & 1 != 0 => Some(ChipSelect(0)),
+            _ => Some(ChipSelect(1)),
+        }
+    }
+}
+
+struct Shared {
+    bus: Arc<SpiBus>,
+    xip: RwLock<Xip>,
+    direct: Mutex<Direct>,
+    /// `CTR_ACC`. Wider than the register so it saturates rather than wraps.
+    accesses: AtomicU64,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Qmi");
+        match self.direct.try_lock() {
+            Some(direct) => s.field("direct", &*direct).finish(),
+            None => s.field("direct", &"<in use>").finish(),
+        }
+    }
+}
+
+impl Shared {
+    /// Clock out whatever direct mode has queued, then leave the chip
+    /// selects where `DIRECT_CSR` puts them.
+    ///
+    /// The bus is reached with no lock of this device held: a slave commits
+    /// a command from inside `select`.
+    fn pump(&self) {
+        loop {
+            let (entry, cs) = {
+                let mut direct = self.direct.lock();
+                let stalled = direct.rx.len() >= FIFO_DEPTH
+                    && direct.tx.front().is_some_and(|e| e & TX_NOPUSH == 0);
+                if direct.csr & CSR_EN == 0 || stalled {
+                    break;
+                }
+                let Some(entry) = direct.tx.pop_front() else {
+                    break;
+                };
+                (entry, direct.selected(true))
+            };
+            self.bus.select(cs);
+            let lines = match (entry >> 16) & 3 {
+                0 => Lines::SINGLE,
+                1 => Lines::DUAL,
+                _ => Lines::QUAD,
+            };
+            // "For 16-bit data, the least-significant byte is transmitted
+            // first", and the first byte received is the least significant.
+            let mut received = self.bus.transfer_wide(entry & 0xff, lines) & 0xff;
+            if entry & TX_DWIDTH != 0 {
+                received |= (self.bus.transfer_wide((entry >> 8) & 0xff, lines) & 0xff) << 8;
+            }
+            if entry & TX_NOPUSH == 0 {
+                self.direct.lock().rx.push_back(received as u16);
+            }
+        }
+        let cs = self.direct.lock().selected(false);
+        self.bus.select(cs);
+    }
+
+    fn push_tx(&self, wdata: u32) {
+        {
+            let mut direct = self.direct.lock();
+            // "If the processor tries to write more data, that data will be
+            // ignored."
+            if direct.tx.len() < FIFO_DEPTH {
+                direct.tx.push_back(wdata & TX_MASK);
+            }
+        }
+        self.pump();
+    }
+
+    fn pop_rx(&self, debug: bool) -> u32 {
+        if debug {
+            return u32::from(self.direct.lock().rx.front().copied().unwrap_or(0));
+        }
+        // An empty FIFO is not disturbed; the value is undefined, zero here.
+        let value = self.direct.lock().rx.pop_front().unwrap_or(0);
+        // Room in the FIFO releases a stalled interface.
+        self.pump();
+        u32::from(value)
+    }
+
+    /// The next word of the stream, as `STREAM_FIFO` and `XIP_AUX.STREAM`
+    /// pop it.
+    fn pop_stream(&self, debug: bool) -> u32 {
+        let addr = {
+            let mut direct = self.direct.lock();
+            if direct.stream_ctr == 0 {
+                return 0;
+            }
+            let addr = direct.stream_addr;
+            if !debug {
+                direct.stream_addr = addr.wrapping_add(4);
+                direct.stream_ctr -= 1;
+            }
+            addr
+        };
+        let mut word = [0xffu8; 4];
+        let _ = self.xip.read().read(
+            Window::Cached,
+            u64::from(addr) % WINDOW_BYTES,
+            &mut word,
+        );
+        u32::from_le_bytes(word)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the register blocks
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct QmiRegs(Arc<Shared>);
+
+impl RegBlock for QmiRegs {
+    fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
+        Ok(match offset {
+            DIRECT_CSR => self.0.direct.lock().status(),
+            DIRECT_RX => self.0.pop_rx(attrs.debug),
+            M0..ATRANS0 => {
+                let index = (offset - M0) / 4;
+                self.0.xip.read().m[(index / 5) as usize][(index % 5) as usize]
+            }
+            ATRANS0..=ATRANS7 => self.0.xip.read().atrans[((offset - ATRANS0) / 4) as usize],
+            // DIRECT_TX is write-only.
+            _ => 0,
+        })
+    }
+
+    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
+        match offset {
+            DIRECT_CSR => {
+                let enabled = {
+                    let mut direct = self.0.direct.lock();
+                    direct.csr = op.apply(direct.csr, wdata) & CSR_RW;
+                    direct.csr & CSR_EN != 0
+                };
+                self.0.xip.write().direct = enabled;
+                self.0.pump();
+            }
+            // A FIFO push is the write data itself, whichever alias.
+            DIRECT_TX => self.0.push_tx(wdata),
+            M0..ATRANS0 => {
+                let index = (offset - M0) / 4;
+                let (cs, reg) = ((index / 5) as usize, (index % 5) as usize);
+                let mut xip = self.0.xip.write();
+                xip.m[cs][reg] = op.apply(xip.m[cs][reg], wdata) & M_MASK[reg];
+            }
+            ATRANS0..=ATRANS7 => {
+                let n = ((offset - ATRANS0) / 4) as usize;
+                let mut xip = self.0.xip.write();
+                xip.atrans[n] = op.apply(xip.atrans[n], wdata) & ATRANS_MASK;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct CtrlRegs(Arc<Shared>);
+
+impl RegBlock for CtrlRegs {
+    fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
+        Ok(match offset {
+            CTRL => self.0.xip.read().ctrl,
+            STAT => {
+                // The stream FIFO is two entries deep and filled lazily: it
+                // holds as much of what is left as fits.
+                match self.0.direct.lock().stream_ctr {
+                    0 => STAT_FIFO_EMPTY,
+                    1 => 0,
+                    _ => STAT_FIFO_FULL,
+                }
+            }
+            CTR_ACC => self.0.accesses.load(Ordering::Relaxed).min(u64::from(u32::MAX)) as u32,
+            STREAM_ADDR => self.0.direct.lock().stream_addr,
+            STREAM_CTR => self.0.direct.lock().stream_ctr,
+            STREAM_FIFO => self.0.pop_stream(attrs.debug),
+            // There is no cache to hit.
+            CTR_HIT => 0,
+            _ => 0,
+        })
+    }
+
+    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
+        match offset {
+            CTRL => {
+                let mut xip = self.0.xip.write();
+                let mut value = op.apply(xip.ctrl, wdata) & CTRL_MASK;
+                if value & CTRL_POWER_DOWN != 0 {
+                    // "The cache cannot be enabled when powered down."
+                    value &= !CTRL_EN;
+                }
+                xip.ctrl = value;
+            }
+            // "Write any value to clear."
+            CTR_ACC => self.0.accesses.store(0, Ordering::Relaxed),
+            STREAM_ADDR => {
+                let mut direct = self.0.direct.lock();
+                direct.stream_addr = op.apply(direct.stream_addr, wdata) & !3;
+            }
+            STREAM_CTR => {
+                let mut direct = self.0.direct.lock();
+                direct.stream_ctr = op.apply(direct.stream_ctr, wdata) & STREAM_CTR_MASK;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// `XIP_AUX`: an AHB port onto three FIFOs. No atomic aliases.
+#[derive(Debug)]
+struct Aux(Arc<Shared>);
+
+impl MemOps for Aux {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        let lane = (offset & 3) as usize;
+        if lane + dst.len() > 4 {
+            return Err(BusError::BadAccess);
+        }
+        let word = match offset & !3 {
+            AUX_STREAM => self.0.pop_stream(attrs.debug),
+            AUX_DIRECT_RX => self.0.pop_rx(attrs.debug),
+            _ => 0,
+        };
+        dst.copy_from_slice(&word.to_le_bytes()[lane..lane + dst.len()]);
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, src: &[u8], _attrs: MemAttrs) -> MemResult {
+        let lane = (offset & 3) as usize;
+        if lane + src.len() > 4 {
+            return Err(BusError::BadAccess);
+        }
+        if offset & !3 == AUX_DIRECT_TX {
+            let mut word = [0u8; 4];
+            word[lane..lane + src.len()].copy_from_slice(src);
+            self.0.push_tx(u32::from_le_bytes(word));
+        }
+        Ok(())
+    }
+
+    fn constraints(&self) -> AccessConstraints {
+        AccessConstraints::IO
+    }
+}
+
+/// One of the four XIP windows.
+#[derive(Debug)]
+struct WindowOps {
+    shared: Arc<Shared>,
+    window: Window,
+}
+
+/// Split an access at 4 kB sector boundaries, where the translation may
+/// change, and hand each piece to `each` with its offset.
+fn by_sector(offset: u64, len: usize, mut each: impl FnMut(u64, usize, usize) -> MemResult) -> MemResult {
+    let mut done = 0;
+    while done < len {
+        let at = offset + done as u64;
+        let room = (0x1000 - (at & 0xfff)) as usize;
+        let piece = room.min(len - done);
+        each(at, done, piece)?;
+        done += piece;
+    }
+    Ok(())
+}
+
+impl MemOps for WindowOps {
+    #[inline]
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        if self.window == Window::Maintenance {
+            dst.fill(0);
+            return Ok(());
+        }
+        let xip = self.shared.xip.read();
+        if !attrs.debug {
+            if xip.direct {
+                // "Memory-mapped accesses will generate bus errors when
+                // direct serial mode is enabled."
+                return Err(BusError::Protected);
+            }
+            self.shared.accesses.fetch_add(1, Ordering::Relaxed);
+        }
+        let window = self.window;
+        if (offset & 0xfff) as usize + dst.len() <= 0x1000 {
+            return xip.read(window, offset, dst);
+        }
+        by_sector(offset, dst.len(), |at, done, piece| {
+            xip.read(window, at, &mut dst[done..done + piece])
+        })
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        if self.window == Window::Maintenance {
+            // The data is ignored and the low address bits pick an operation
+            // on a cache that is not there.
+            return Ok(());
+        }
+        let xip = self.shared.xip.read();
+        if xip.direct && !attrs.debug {
+            return Err(BusError::Protected);
+        }
+        if !attrs.debug {
+            self.shared.accesses.fetch_add(1, Ordering::Relaxed);
+        }
+        let window = self.window;
+        by_sector(offset, src.len(), |at, done, piece| {
+            xip.write(window, at, &src[done..done + piece])
+        })
+    }
+
+    fn constraints(&self) -> AccessConstraints {
+        // Memory to its masters: any width, and a loader may burst.
+        AccessConstraints::ANY
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the device
+// ---------------------------------------------------------------------------
+
+const WINDOWS: [(&str, Window); 4] = [
+    ("xip", Window::Cached),
+    ("xip-nocache", Window::Uncached),
+    ("xip-maint", Window::Maintenance),
+    ("xip-notrans", Window::Untranslated),
+];
+
+/// The RP2350 QMI with its XIP windows.
+#[derive(Debug)]
+pub struct Qmi {
+    shared: Arc<Shared>,
+    regs: RegionRef,
+    ctrl: RegionRef,
+    aux: RegionRef,
+    windows: [RegionRef; 4],
+}
+
+impl Qmi {
+    /// Validate `props` and build the device.
+    ///
+    /// Properties:
+    ///
+    /// * `bus` — the named SPI bus the flash (chip select 0) and an optional
+    ///   second memory (chip select 1) are on. Required.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Property`] for an unknown or missing property.
+    pub fn new(props: &Props) -> Result<Qmi> {
+        let mut r = props.reader();
+        let bus_name = r.require_str("bus")?.to_string();
+        r.finish()?;
+        Ok(Qmi::with_bus(buses::attach(props, &bus_name)?))
+    }
+
+    /// A QMI on a bus the caller already holds.
+    #[must_use]
+    pub fn with_bus(bus: Arc<SpiBus>) -> Qmi {
+        let mut xip = Xip {
+            m: [M_RESET; 2],
+            atrans: [0; 8],
+            ctrl: 0,
+            direct: false,
+            mem: [None, None],
+        };
+        xip.reset();
+        let shared = Arc::new(Shared {
+            bus,
+            xip: RwLock::with_rank(LockRank::DEVICE, xip),
+            direct: Mutex::with_rank(LockRank::DEVICE, Direct::reset()),
+            accesses: AtomicU64::new(0),
+        });
+        let regs = Arc::new(Region::io(
+            "qmi",
+            BLOCK_BYTES,
+            Arc::new(Aliased(Arc::new(QmiRegs(Arc::clone(&shared))))),
+        ));
+        let ctrl = Arc::new(Region::io(
+            "xip-ctrl",
+            BLOCK_BYTES,
+            Arc::new(Aliased(Arc::new(CtrlRegs(Arc::clone(&shared))))),
+        ));
+        let aux = Arc::new(Region::io(
+            "xip-aux",
+            BLOCK_BYTES,
+            Arc::new(Aux(Arc::clone(&shared))),
+        ));
+        let windows = core::array::from_fn(|i| {
+            let (name, window) = WINDOWS[i];
+            Arc::new(Region::io(
+                name,
+                WINDOW_BYTES,
+                Arc::new(WindowOps {
+                    shared: Arc::clone(&shared),
+                    window,
+                }),
+            )) as RegionRef
+        });
+        Qmi {
+            shared,
+            regs,
+            ctrl,
+            aux,
+            windows,
+        }
+    }
+
+    /// Find the memories on chip selects 0 and 1.
+    ///
+    /// Done at realize, when every part has been constructed and attached;
+    /// an embedder that attaches a part to the bus later calls it again.
+    pub fn attach_memories(&self) {
+        let found = [0u8, 1].map(|cs| self.shared.bus.slave(ChipSelect(cs)).and_then(|s| s.memory()));
+        self.shared.xip.write().mem = found;
+    }
+}
+
+impl Device for Qmi {
+    fn class(&self) -> &'static DeviceClass {
+        &CLASS
+    }
+
+    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+        self.attach_memories();
+        Ok(())
+    }
+
+    fn reset(&self, _kind: ResetKind) {
+        self.shared.xip.write().reset();
+        *self.shared.direct.lock() = Direct::reset();
+        self.shared.accesses.store(0, Ordering::Relaxed);
+        // The chip selects go back high; a frame cut short is not executed.
+        self.shared.bus.select(None);
+    }
+
+    fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        {
+            let xip = self.shared.xip.read();
+            for word in xip.m.iter().flatten().chain(&xip.atrans) {
+                w.write_u32(*word)?;
+            }
+            w.write_u32(xip.ctrl)?;
+        }
+        let direct = self.shared.direct.lock();
+        w.write_u32(direct.csr)?;
+        w.write_u8(direct.tx.len() as u8)?;
+        for entry in &direct.tx {
+            w.write_u32(*entry)?;
+        }
+        w.write_u8(direct.rx.len() as u8)?;
+        for entry in &direct.rx {
+            w.write_u16(*entry)?;
+        }
+        w.write_u32(direct.stream_addr)?;
+        w.write_u32(direct.stream_ctr)?;
+        w.write_u64(self.shared.accesses.load(Ordering::Relaxed))
+        // The arrays belong to the parts on the bus, which save them.
+    }
+
+    fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        let mut m = [[0u32; 5]; 2];
+        for (i, word) in m.iter_mut().flatten().enumerate() {
+            *word = r.read_u32()? & M_MASK[i % 5];
+        }
+        let mut atrans = [0u32; 8];
+        for word in &mut atrans {
+            *word = r.read_u32()? & ATRANS_MASK;
+        }
+        let ctrl = r.read_u32()? & CTRL_MASK;
+        let mut direct = Direct::reset();
+        direct.csr = r.read_u32()? & CSR_RW;
+        let fifo = |len: u8| {
+            if usize::from(len) > FIFO_DEPTH {
+                Err(Error::State("a QMI snapshot overfills a direct-mode FIFO".into()))
+            } else {
+                Ok(len)
+            }
+        };
+        for _ in 0..fifo(r.read_u8()?)? {
+            direct.tx.push_back(r.read_u32()? & TX_MASK);
+        }
+        for _ in 0..fifo(r.read_u8()?)? {
+            direct.rx.push_back(r.read_u16()?);
+        }
+        direct.stream_addr = r.read_u32()? & !3;
+        direct.stream_ctr = r.read_u32()? & STREAM_CTR_MASK;
+        self.shared.accesses.store(r.read_u64()?, Ordering::Relaxed);
+        let held = direct.selected(false);
+        {
+            let mut xip = self.shared.xip.write();
+            xip.m = m;
+            xip.atrans = atrans;
+            xip.ctrl = ctrl;
+            xip.direct = direct.csr & CSR_EN != 0;
+        }
+        *self.shared.direct.lock() = direct;
+        // A claim only, and no edge: the part restores its own frame.
+        if held.is_some() {
+            self.shared.bus.restore_select(held);
+        }
+        Ok(())
+    }
+
+    fn region(&self, name: &str) -> Option<RegionRef> {
+        match name {
+            "" | "regs" => Some(Arc::clone(&self.regs)),
+            "xip-ctrl" => Some(Arc::clone(&self.ctrl)),
+            "xip-aux" => Some(Arc::clone(&self.aux)),
+            "xip-direct" => {
+                let store = Arc::clone(&self.shared.xip.read().mem[0].as_ref()?.store);
+                let len = store.len();
+                // Read-only whatever the board's `map` says: the array
+                // changes through the part's program and erase frames.
+                Some(Arc::new(Region::container(
+                    "xip-direct",
+                    len,
+                    vec![
+                        Mapping::new(Arc::new(Region::ram("xip-direct.array", store)), 0)
+                            .with_perms(Perms::RX),
+                    ],
+                )))
+            }
+            _ => WINDOWS
+                .iter()
+                .position(|(n, _)| *n == name)
+                .map(|i| Arc::clone(&self.windows[i])),
+        }
+    }
+}
+
+impl Instance for Qmi {}
+
+/// The `rp.qmi` device class.
+pub static CLASS: DeviceClass = DeviceClass {
+    name: CLASS_NAME,
+    version: STATE_VERSION,
+    summary: "RP2350 QSPI memory interface: direct mode on an SPI bus, the four XIP windows with \
+              address translation, XIP_CTRL and XIP_AUX",
+    properties: &[PropertySpec {
+        name: "bus",
+        kind: ValueKind::Str,
+        required: true,
+        summary: "the named SPI bus the flash (cs 0) and an optional PSRAM (cs 1) are on",
+    }],
+    construct: |props| Ok(Box::new(Qmi::new(props)?)),
+};
+
+/// Add [`CLASS`] to a registry.
+///
+/// # Errors
+///
+/// If something already claimed the name.
+pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+    registry.add(&CLASS)
+}
+
+/// Bind [`CLASS`] into the machine graph.
+///
+/// # Errors
+///
+/// If the class is already bound.
+pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+    bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Qmi::new(props)?)))
+}
+
+/// What the validator should know about `rp.qmi`.
+#[must_use]
+pub fn schemas() -> Vec<ClassSchema> {
+    let mut schema = ClassSchema::new(CLASS_NAME)
+        .prop(PropSchema::new("bus", ValueKind::Str).required())
+        .region("")
+        .region("regs")
+        .region("xip-ctrl")
+        .region("xip-aux")
+        .region("xip-direct");
+    for (name, _) in WINDOWS {
+        schema = schema.region(name);
+    }
+    vec![schema]
+}
+
+#[cfg(all(test, feature = "dev-flash-spinor"))]
+mod tests {
+    use super::*;
+    use crate::core::props::{Media, Value};
+    use crate::dev::flash::spinor::SpiNor;
+
+    const FLASH: u64 = 4 * 1024 * 1024;
+    const M1: u64 = 0x20;
+
+    /// A QMI and a 4 MiB W25Q32 on chip select 0 whose byte at `n` is a
+    /// function of `n`.
+    fn board() -> (Qmi, SpiNor) {
+        let bus = Arc::new(SpiBus::new());
+        let image: Vec<u8> = (0..0x3000u32).map(pattern).collect();
+        let nor = SpiNor::new(
+            &Props::new()
+                .with("size", Value::Uint(FLASH))
+                .with("image", Value::Media(Media::new("fw", image))),
+        )
+        .unwrap();
+        bus.attach(ChipSelect(0), nor.slave()).unwrap();
+        let qmi = Qmi::with_bus(bus);
+        qmi.attach_memories();
+        (qmi, nor)
+    }
+
+    fn pattern(n: u32) -> u8 {
+        (n ^ (n >> 8) ^ 0x5a) as u8
+    }
+
+    fn regs(qmi: &Qmi) -> Aliased<QmiRegs> {
+        Aliased(Arc::new(QmiRegs(Arc::clone(&qmi.shared))))
+    }
+
+    fn reg(qmi: &Qmi, offset: u64) -> u32 {
+        QmiRegs(Arc::clone(&qmi.shared))
+            .read_reg(offset, MemAttrs::DEFAULT)
+            .unwrap()
+    }
+
+    fn set(qmi: &Qmi, offset: u64, value: u32) {
+        regs(qmi)
+            .write(offset, &value.to_le_bytes(), MemAttrs::DEFAULT)
+            .unwrap();
+    }
+
+    fn window(qmi: &Qmi, which: usize) -> WindowOps {
+        WindowOps {
+            shared: Arc::clone(&qmi.shared),
+            window: WINDOWS[which].1,
+        }
+    }
+
+    fn xip(qmi: &Qmi, which: usize, offset: u64) -> core::result::Result<u32, BusError> {
+        let mut word = [0u8; 4];
+        window(qmi, which).read(offset, &mut word, MemAttrs::DEFAULT)?;
+        Ok(u32::from_le_bytes(word))
+    }
+
+    fn expect(n: u32) -> u32 {
+        u32::from_le_bytes([pattern(n), pattern(n + 1), pattern(n + 2), pattern(n + 3)])
+    }
+
+    /// The ROM's `flash_put_get`: toggle `EN | ASSERT_CS0N` through the XOR
+    /// alias around a frame of `tx`, popping one byte per byte pushed.
+    fn frame(qmi: &Qmi, prefix: &[u8], tx: &[u8]) -> Vec<u8> {
+        // Command and address are queued first, as the ROM does; what does
+        // not fit in the FIFO follows once the interface is running.
+        let (queued, rest) = prefix.split_at(prefix.len().min(FIFO_DEPTH));
+        for byte in queued {
+            set(qmi, DIRECT_TX, TX_NOPUSH | u32::from(*byte));
+        }
+        set(qmi, 0x1000 + DIRECT_CSR, 0x5);
+        for byte in rest {
+            set(qmi, DIRECT_TX, TX_NOPUSH | u32::from(*byte));
+        }
+        let mut rx = Vec::new();
+        let mut sent = 0;
+        while rx.len() < tx.len() {
+            let status = reg(qmi, DIRECT_CSR);
+            if sent < tx.len() && status & CSR_TXFULL == 0 {
+                set(qmi, DIRECT_TX, u32::from(tx[sent]));
+                sent += 1;
+            }
+            if status & CSR_RXEMPTY == 0 {
+                rx.push(reg(qmi, DIRECT_RX) as u8);
+            }
+        }
+        assert_eq!(reg(qmi, DIRECT_CSR) & CSR_BUSY, 0);
+        set(qmi, 0x1000 + DIRECT_CSR, 0x5);
+        rx
+    }
+
+    fn wait_idle(qmi: &Qmi) {
+        loop {
+            let status = frame(qmi, &[0x05], &[0])[0];
+            if status & 1 == 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn the_registers_reset_as_the_header_says() {
+        let (qmi, _nor) = board();
+        assert_eq!(reg(&qmi, DIRECT_CSR), CSR_RESET | CSR_TXEMPTY | CSR_RXEMPTY);
+        assert_eq!(reg(&qmi, M0), 0x4000_0004);
+        assert_eq!(reg(&qmi, M0 + 4), 0x1000);
+        assert_eq!(reg(&qmi, M0 + 8), 0xa003);
+        assert_eq!(reg(&qmi, M1 + 16), 0xa002);
+        for n in 0..8u64 {
+            assert_eq!(reg(&qmi, ATRANS0 + 4 * n), 0x0400_0000 | ((n as u32 & 3) << 10));
+        }
+        let ctrl = CtrlRegs(Arc::clone(&qmi.shared));
+        assert_eq!(ctrl.read_reg(CTRL, MemAttrs::DEFAULT).unwrap(), 0x83);
+        assert_eq!(ctrl.read_reg(STAT, MemAttrs::DEFAULT).unwrap(), 2);
+    }
+
+    #[test]
+    fn the_roms_exit_xip_sequence_leaves_the_bus_idle() {
+        let (qmi, _nor) = board();
+        let busy_clear = |qmi: &Qmi| {
+            assert_eq!(reg(qmi, DIRECT_CSR) & CSR_BUSY, 0);
+        };
+        // 0. select_xip_read_mode(0, 12).
+        set(&qmi, DIRECT_CSR, 0x0300_0000);
+        // 1. Enable, drain, disable.
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x1);
+        assert_eq!(reg(&qmi, DIRECT_CSR) & 0x0001_0002, 0x0001_0000);
+        assert_eq!(xip(&qmi, 0, 0), Err(BusError::Protected), "direct mode owns the pins");
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x1);
+        // 2. 32 clocks with the chip select high.
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x1);
+        set(&qmi, DIRECT_TX, 0x0014_ffff);
+        set(&qmi, DIRECT_TX, 0x0014_ffff);
+        busy_clear(&qmi);
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x1);
+        // 3. 32 clocks with it low.
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x5);
+        assert_eq!(qmi.shared.bus.selected(), Some(ChipSelect(0)));
+        set(&qmi, DIRECT_TX, 0x0014_ffff);
+        set(&qmi, DIRECT_TX, 0x0014_ffff);
+        busy_clear(&qmi);
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x5);
+        assert_eq!(qmi.shared.bus.selected(), None);
+        // 4-6. Queue while disabled, then enable: F5h quad, FFh FFh, FFh quad.
+        for word in [0x001a_00f5, 0x0014_ffff, 0x001a_00ff] {
+            set(&qmi, DIRECT_TX, word);
+            assert_eq!(reg(&qmi, DIRECT_CSR) & CSR_TXEMPTY, 0, "held until EN");
+            set(&qmi, 0x1000 + DIRECT_CSR, 0x5);
+            busy_clear(&qmi);
+            set(&qmi, 0x1000 + DIRECT_CSR, 0x5);
+        }
+        // Nothing was pushed, nothing is selected, and the windows are back.
+        let status = reg(&qmi, DIRECT_CSR);
+        assert_eq!(status & (CSR_RXEMPTY | CSR_BUSY | CSR_EN), CSR_RXEMPTY);
+        assert_eq!(status & CSR_TXEMPTY, CSR_TXEMPTY);
+        assert_eq!(qmi.shared.bus.selected(), None);
+        assert_eq!(xip(&qmi, 3, 0), Ok(expect(0)));
+        // And the flash still understands a command.
+        assert_eq!(frame(&qmi, &[0x9f], &[0; 3]), [0xef, 0x40, 0x16]);
+    }
+
+    #[test]
+    fn direct_mode_reads_the_chips_id_and_status() {
+        let (qmi, nor) = board();
+        assert_eq!(frame(&qmi, &[0x9f], &[0; 3]), nor.jedec_id());
+        assert_eq!(frame(&qmi, &[0x05], &[0]), [0x00]);
+        frame(&qmi, &[0x06], &[]);
+        assert_eq!(frame(&qmi, &[0x05], &[0, 0]), [0x02, 0x02], "WEL after 06h");
+        // The SDK's flash_do_cmd shape: every byte pushed is popped.
+        assert_eq!(frame(&qmi, &[], &[0x9f, 0, 0, 0]), [0xff, 0xef, 0x40, 0x16]);
+        // A 16-bit entry is two bytes, least significant first.
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x5);
+        set(&qmi, DIRECT_TX, TX_NOPUSH | 0x9f);
+        set(&qmi, DIRECT_TX, TX_DWIDTH);
+        assert_eq!(reg(&qmi, DIRECT_RX), 0x40ef);
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x5);
+        // Nothing on chip select 1: the bus floats high.
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x9);
+        set(&qmi, DIRECT_TX, 0x9f);
+        set(&qmi, DIRECT_TX, 0);
+        assert_eq!(reg(&qmi, DIRECT_RX), 0xff);
+        assert_eq!(reg(&qmi, DIRECT_RX), 0xff);
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x9);
+    }
+
+    #[test]
+    fn a_full_rx_fifo_stalls_the_interface_instead_of_dropping() {
+        let (qmi, _nor) = board();
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x5);
+        set(&qmi, DIRECT_TX, TX_NOPUSH | 0x9f);
+        for _ in 0..FIFO_DEPTH {
+            set(&qmi, DIRECT_TX, 0);
+        }
+        let status = reg(&qmi, DIRECT_CSR);
+        assert_eq!(status & (CSR_RXFULL | CSR_BUSY), CSR_RXFULL);
+        assert_eq!((status >> CSR_RXLEVEL_SHIFT) & 7, 4);
+        // A fifth byte has nowhere to go: BUSY, and it waits in TX.
+        set(&qmi, DIRECT_TX, 0);
+        let status = reg(&qmi, DIRECT_CSR);
+        assert_eq!(status & CSR_BUSY, CSR_BUSY);
+        assert_eq!((status >> CSR_TXLEVEL_SHIFT) & 7, 1);
+        // A debugger's look pops nothing.
+        let peek = QmiRegs(Arc::clone(&qmi.shared))
+            .read_reg(DIRECT_RX, MemAttrs::DEBUG)
+            .unwrap();
+        assert_eq!(peek, 0xef);
+        assert_eq!(reg(&qmi, DIRECT_CSR) & CSR_BUSY, CSR_BUSY);
+        // Popping one lets it through. The id repeats: EF 40 16 EF 40.
+        assert_eq!(reg(&qmi, DIRECT_RX), 0xef);
+        assert_eq!(reg(&qmi, DIRECT_CSR) & (CSR_BUSY | CSR_RXFULL), CSR_RXFULL);
+        let rest: Vec<u32> = (0..4).map(|_| reg(&qmi, DIRECT_RX)).collect();
+        assert_eq!(rest, [0x40, 0x16, 0xef, 0x40]);
+        set(&qmi, 0x1000 + DIRECT_CSR, 0x5);
+    }
+
+    #[test]
+    fn auto_chip_select_frames_what_was_queued() {
+        let (qmi, _nor) = board();
+        // EN | AUTO_CS0N: no manual assert at all.
+        set(&qmi, DIRECT_CSR, CSR_RESET | CSR_EN | (1 << CSR_AUTO_SHIFT));
+        set(&qmi, DIRECT_TX, 0x9f);
+        assert_eq!(qmi.shared.bus.selected(), None, "released when not busy");
+        assert_eq!(reg(&qmi, DIRECT_RX), 0xff);
+        // The select rose in between, so this is a new frame, not the id.
+        set(&qmi, DIRECT_TX, 0x05);
+        set(&qmi, DIRECT_TX, 0x00);
+        assert_eq!(reg(&qmi, DIRECT_RX), 0xff);
+        assert_eq!(reg(&qmi, DIRECT_RX), 0xff);
+    }
+
+    #[test]
+    fn program_and_erase_through_direct_mode_show_in_the_windows() {
+        let (qmi, nor) = board();
+        assert_eq!(xip(&qmi, 0, 0x1000), Ok(expect(0x1000)));
+        // Sector erase 0x1000.
+        frame(&qmi, &[0x06], &[]);
+        frame(&qmi, &[0x20, 0x00, 0x10, 0x00], &[]);
+        wait_idle(&qmi);
+        assert_eq!(xip(&qmi, 0, 0x1000), Ok(0xffff_ffff));
+        assert_eq!(xip(&qmi, 0, 0x1ffc), Ok(0xffff_ffff));
+        assert_eq!(xip(&qmi, 0, 0x0ffc), Ok(expect(0x0ffc)), "the sector below");
+        assert_eq!(xip(&qmi, 0, 0x2000), Ok(expect(0x2000)), "and above");
+        // Page program at 0x1010.
+        frame(&qmi, &[0x06], &[]);
+        let mut page = vec![0x02, 0x00, 0x10, 0x10];
+        page.extend_from_slice(&[0xde, 0xc0, 0xad, 0x0b]);
+        frame(&qmi, &page, &[]);
+        wait_idle(&qmi);
+        for which in [0, 1, 3] {
+            assert_eq!(xip(&qmi, which, 0x1010), Ok(0x0bad_c0de));
+        }
+        // It is the flash's own array, so it is what the part saves.
+        let mut stored = [0u8; 4];
+        nor.read_contents(0x1010, &mut stored).unwrap();
+        assert_eq!(stored, [0xde, 0xc0, 0xad, 0x0b]);
+        // Without a write enable the part refuses, as the part would.
+        frame(&qmi, &[0x02, 0x00, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00], &[]);
+        assert_eq!(xip(&qmi, 0, 0x1010), Ok(0x0bad_c0de));
+        // A program only clears bits.
+        frame(&qmi, &[0x06], &[]);
+        frame(&qmi, &[0x02, 0x00, 0x10, 0x10, 0x0f], &[]);
+        assert_eq!(xip(&qmi, 0, 0x1010), Ok(0x0bad_c00e));
+    }
+
+    #[test]
+    fn atrans_translates_the_cached_window_and_not_the_untranslated_one() {
+        let (qmi, _nor) = board();
+        // The ROM's rolling window: 1 MiB of pane 0 from flash offset 0x2000.
+        set(&qmi, ATRANS0, (0x100 << 16) | 0x002);
+        assert_eq!(reg(&qmi, ATRANS0), 0x0100_0002);
+        assert_eq!(xip(&qmi, 0, 0), Ok(expect(0x2000)));
+        assert_eq!(xip(&qmi, 1, 0x0ffc), Ok(expect(0x2ffc)));
+        assert_eq!(xip(&qmi, 3, 0), Ok(expect(0)), "0x1c000000 is untranslated");
+        assert_eq!(xip(&qmi, 3, 0x2000), Ok(expect(0x2000)));
+        // Past SIZE: a bus error, and nothing downstream.
+        assert_eq!(xip(&qmi, 0, 0x000f_fffc), Ok(0xffff_ffff));
+        assert_eq!(xip(&qmi, 0, 0x0010_0000), Err(BusError::Unassigned));
+        assert_eq!(xip(&qmi, 3, 0x0010_0000), Ok(0xffff_ffff));
+        // SIZE 0 closes a pane; the next pane is its own register.
+        set(&qmi, ATRANS0 + 4, 0);
+        assert_eq!(xip(&qmi, 0, 0x0040_0000), Err(BusError::Unassigned));
+        assert_eq!(xip(&qmi, 0, 0x0080_0000), Ok(expect(0)), "a 4 MiB part repeats");
+        // BASE wraps at 16 MiB.
+        set(&qmi, ATRANS0 + 8, (0x400 << 16) | 0xfff);
+        assert_eq!(xip(&qmi, 0, 0x0080_1000), Ok(expect(0)));
+        // An unaligned read across a sector boundary is translated per side.
+        set(&qmi, ATRANS0, (0x001 << 16) | 0x001);
+        assert_eq!(xip(&qmi, 0, 0x0ffe), Err(BusError::Unassigned));
+        set(&qmi, ATRANS0, (0x002 << 16) | 0x001);
+        assert_eq!(xip(&qmi, 0, 0x0ffe), Ok(expect(0x1ffe)));
+        // Chip select 1 is empty, and the top half of the space is not there.
+        assert_eq!(xip(&qmi, 0, 0x0100_0000), Ok(0xffff_ffff));
+        assert_eq!(xip(&qmi, 0, 0x0200_0000), Err(BusError::Unassigned));
+        assert_eq!(xip(&qmi, 0, 0x03ff_c000), Err(BusError::Unassigned));
+    }
+
+    #[test]
+    fn a_read_command_no_flash_answers_reads_a_floating_bus() {
+        let (qmi, _nor) = board();
+        // The ROM's four modes all read the array.
+        for (rfmt, rcmd) in [
+            (0x0004_92a8, 0xeb),
+            (0x0000_9154, 0xbb),
+            (0x0002_1000, 0x0b),
+            (0x0000_1000, 0x03),
+        ] {
+            set(&qmi, M0 + 4, rfmt);
+            set(&qmi, M0 + 8, rcmd);
+            assert_eq!(xip(&qmi, 3, 0x100), Ok(expect(0x100)));
+        }
+        // A page program opcode in the read slot is a bug, and looks like one.
+        set(&qmi, M0 + 8, 0x02);
+        assert_eq!(xip(&qmi, 3, 0x100), Ok(0xffff_ffff));
+        assert_eq!(xip(&qmi, 0, 0x100), Ok(0xffff_ffff));
+        // Prefix-less continuous read is taken on trust.
+        set(&qmi, M0 + 4, 0x0004_82a8);
+        assert_eq!(xip(&qmi, 0, 0x100), Ok(expect(0x100)));
+    }
+
+    #[test]
+    fn the_maintenance_window_accepts_byte_writes() {
+        let (qmi, _nor) = board();
+        let maint = window(&qmi, 2);
+        // flash_flush_cache: strb to 0x1bffc000 + 8k, and the pin op at +7.
+        for k in 0..2048u64 {
+            maint
+                .write(0x03ff_c000 + 8 * k, &[k as u8], MemAttrs::DEFAULT)
+                .unwrap();
+        }
+        maint.write(0x03ff_c007, &[0], MemAttrs::DEFAULT).unwrap();
+        maint.write(0, &[0; 4], MemAttrs::DEFAULT).unwrap();
+        // Even in direct mode: it is not a QSPI access.
+        set(&qmi, DIRECT_CSR, CSR_EN);
+        maint.write(0x10, &[0], MemAttrs::DEFAULT).unwrap();
+        set(&qmi, DIRECT_CSR, 0);
+        assert_eq!(xip(&qmi, 0, 0), Ok(expect(0)));
+    }
+
+    #[test]
+    fn a_window_write_never_changes_a_flash() {
+        let (qmi, _nor) = board();
+        let cached = window(&qmi, 0);
+        cached.write(0, &[0; 4], MemAttrs::DEFAULT).unwrap();
+        assert_eq!(xip(&qmi, 0, 0), Ok(expect(0)));
+        // Even with the window declared writable.
+        let ctrl = Aliased(Arc::new(CtrlRegs(Arc::clone(&qmi.shared))));
+        ctrl.write(0x2000 + CTRL, &(1u32 << 10).to_le_bytes(), MemAttrs::DEFAULT)
+            .unwrap();
+        cached.write(0, &[0; 4], MemAttrs::DEFAULT).unwrap();
+        assert_eq!(xip(&qmi, 0, 0), Ok(expect(0)));
+        // A downgraded write still faults where the read would.
+        set(&qmi, ATRANS0, 0);
+        assert!(cached.write(0, &[0; 4], MemAttrs::DEFAULT).is_err());
+    }
+
+    #[cfg(feature = "dev-psram-qspi")]
+    #[test]
+    fn a_psram_on_chip_select_1_is_written_through_its_window() {
+        use crate::dev::psram::Psram;
+
+        let (qmi, _nor) = board();
+        let ram = Psram::new(&Props::new().with("size", Value::Uint(1024 * 1024))).unwrap();
+        qmi.shared.bus.attach(ChipSelect(1), ram.slave()).unwrap();
+        qmi.attach_memories();
+        let cached = window(&qmi, 0);
+        let word = 0x1234_5678u32.to_le_bytes();
+        // Read-only until XIP_CTRL says otherwise.
+        cached.write(0x0100_0040, &word, MemAttrs::DEFAULT).unwrap();
+        assert_ne!(xip(&qmi, 0, 0x0100_0040), Ok(0x1234_5678));
+        let ctrl = Aliased(Arc::new(CtrlRegs(Arc::clone(&qmi.shared))));
+        ctrl.write(0x2000 + CTRL, &(1u32 << 11).to_le_bytes(), MemAttrs::DEFAULT)
+            .unwrap();
+        cached.write(0x0100_0040, &word, MemAttrs::DEFAULT).unwrap();
+        assert_eq!(xip(&qmi, 0, 0x0100_0040), Ok(0x1234_5678));
+        assert_eq!(xip(&qmi, 3, 0x0100_0040), Ok(0x1234_5678));
+        // The flash window next door is untouched.
+        assert_eq!(xip(&qmi, 0, 0x40), Ok(expect(0x40)));
+    }
+
+    #[test]
+    fn the_stream_reads_words_through_the_translated_window() {
+        let (qmi, _nor) = board();
+        let ctrl = CtrlRegs(Arc::clone(&qmi.shared));
+        let rd = |offset| ctrl.read_reg(offset, MemAttrs::DEFAULT).unwrap();
+        let wr = |offset, value| {
+            ctrl.write_reg(offset, value, AliasOp::Write, MemAttrs::DEFAULT)
+                .unwrap();
+        };
+        wr(STREAM_ADDR, 0x1000_0100);
+        wr(STREAM_CTR, 3);
+        assert_eq!(rd(STAT), STAT_FIFO_FULL);
+        assert_eq!(rd(STREAM_FIFO), expect(0x100));
+        assert_eq!(rd(STREAM_FIFO), expect(0x104));
+        assert_eq!(rd(STAT), 0);
+        // The last word through XIP_AUX.
+        let mut word = [0u8; 4];
+        Aux(Arc::clone(&qmi.shared))
+            .read(AUX_STREAM, &mut word, MemAttrs::DEFAULT)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(word), expect(0x108));
+        assert_eq!(rd(STAT), STAT_FIFO_EMPTY);
+        assert_eq!(rd(STREAM_CTR), 0);
+        assert_eq!(rd(STREAM_ADDR), 0x1000_010c);
+        // Window accesses are counted, and any write clears the count.
+        let before = rd(CTR_ACC);
+        xip(&qmi, 0, 0).unwrap();
+        assert_eq!(rd(CTR_ACC), before + 1);
+        wr(CTR_ACC, 0x1234);
+        assert_eq!(rd(CTR_ACC), 0);
+        assert_eq!(rd(CTR_HIT), 0);
+        // Powering the cache down disables it.
+        wr(CTRL, 0x8b);
+        assert_eq!(rd(CTRL), 0x88);
+    }
+
+    #[test]
+    fn xip_direct_is_the_flash_as_read_only_memory() {
+        use crate::core::space::AddressSpace;
+        use crate::core::value::Width;
+
+        let (qmi, _nor) = board();
+        let space = AddressSpace::new("mem", 32);
+        space
+            .topology()
+            .map(qmi.region("xip-direct").unwrap(), 0x1000_0000)
+            .unwrap();
+        assert_eq!(
+            space.read(0x1000_0200, Width::U32, MemAttrs::DEFAULT),
+            Ok(u64::from(expect(0x200)))
+        );
+        assert!(space.direct_span(0x1000_0000, 0x1000, Perms::READ).is_some());
+        assert!(
+            space
+                .write(0x1000_0200, Width::U32, 0, MemAttrs::DEFAULT)
+                .is_err()
+        );
+        // Programmed bytes show up: it is the same array.
+        frame(&qmi, &[0x06], &[]);
+        frame(&qmi, &[0x02, 0x00, 0x02, 0x00, 0x00], &[]);
+        let low = space.read(0x1000_0200, Width::U8, MemAttrs::DEFAULT);
+        assert_eq!(low, Ok(0));
+    }
+
+    /// The flash path of an RP2350 board as a machine file writes it.
+    const BOARD: &str = r#"
+machine "rp2350-flash" {
+  space mem { width = 32 }
+
+  object flash "flash.spinor" { size = 4M, bus = "qspi", cs = 0, image = "firmware" }
+  object qmi "rp.qmi" { bus = "qspi" }
+  object bootram "rp.bootram" { }
+  object otp "rp.otp" { seed = 42 }
+
+  map mem 0x10000000 size 0x04000000 = qmi.xip
+  map mem 0x10000000 size 4M         = qmi.xip-direct { priority = 1, perms = "r-x" }
+  map mem 0x14000000 size 0x04000000 = qmi.xip-nocache
+  map mem 0x18000000 size 0x04000000 = qmi.xip-maint
+  map mem 0x1c000000 size 0x04000000 = qmi.xip-notrans
+  map mem 0x400c8000 size 0x4000     = qmi.xip-ctrl
+  map mem 0x400d0000 size 0x4000     = qmi
+  map mem 0x400e0000 size 0x4000     = bootram
+  map mem 0x40120000 size 0x4000     = otp
+  map mem 0x40130000 size 0x4000     = otp.ecc
+  map mem 0x40134000 size 0x4000     = otp.raw
+  map mem 0x40138000 size 0x4000     = otp.ecc-guarded
+  map mem 0x4013c000 size 0x4000     = otp.raw-guarded
+  map mem 0x50500000 size 0x4000     = qmi.xip-aux
+}
+"#;
+
+    #[test]
+    fn a_board_file_puts_the_flash_path_together() {
+        use crate::core::value::Width;
+
+        let image: Vec<u8> = (0..0x2000u32).map(pattern).collect();
+        let options = crate::machine::BuildOptions::new()
+            .with_bindings(crate::machine::catalog::bindings().expect("bindings"))
+            .with_classes(crate::machine::catalog::classes())
+            .with_media("firmware", image);
+        let machine = match crate::machine::build(
+            "rp2350-flash.machine",
+            BOARD,
+            &crate::machine::catalog::registry().expect("registry"),
+            &options,
+        ) {
+            Ok(m) => m,
+            Err(e) => panic!("{e}"),
+        };
+        let space = Arc::clone(machine.space("mem").expect("mem"));
+        let rd = |addr: u64, width| space.read(addr, width, MemAttrs::DEFAULT);
+        let wr = |addr: u64, value: u64| {
+            space
+                .write(addr, Width::U32, value, MemAttrs::DEFAULT)
+                .expect("mapped");
+        };
+        // The image, where the ROM scans it and where it is launched.
+        assert_eq!(rd(0x1c00_0100, Width::U32), Ok(u64::from(expect(0x100))));
+        assert_eq!(rd(0x1000_0100, Width::U32), Ok(u64::from(expect(0x100))));
+        assert_eq!(rd(0x1400_0100, Width::U32), Ok(u64::from(expect(0x100))));
+        // The fetch path at 0x10000000 is memory, and the pane beyond the
+        // part still answers through the device.
+        assert!(space.direct_span(0x1000_0000, 0x1000, Perms::READ).is_some());
+        assert_eq!(rd(0x1040_0100, Width::U32), Ok(u64::from(expect(0x100))));
+        // flash_flush_cache.
+        space
+            .write(0x1bff_c000, Width::U8, 0, MemAttrs::DEFAULT)
+            .expect("maintenance");
+        // A JEDEC id through the XOR alias and the FIFOs.
+        wr(0x400d_0004, u64::from(TX_NOPUSH | 0x9f));
+        wr(0x400d_1000, 0x5);
+        let mut id = [0u64; 3];
+        for byte in &mut id {
+            wr(0x400d_0004, 0);
+            *byte = rd(0x400d_0008, Width::U32).unwrap();
+        }
+        assert_eq!(id, [0xef, 0x40, 0x16]);
+        // Direct mode owns the pins: the windows fault, the fast path cannot.
+        assert!(rd(0x1c00_0000, Width::U32).is_err());
+        wr(0x400d_1000, 0x5);
+        assert_eq!(rd(0x400d_0000, Width::U32).unwrap() & 0x0001_0003, 0x0001_0000);
+        assert_eq!(rd(0x400c_8000, Width::U32), Ok(0x83));
+        // The boot RAM's SET alias, by halfword; the OTP's CHIPID and flags.
+        space
+            .write(0x400e_235c, Width::U16, 0x4000, MemAttrs::DEFAULT)
+            .expect("boot RAM alias");
+        assert_eq!(rd(0x400e_035c, Width::U32), Ok(0x4000));
+        assert_ne!(rd(0x4013_0000, Width::U32), Ok(0));
+        assert_eq!(rd(0x4013_c100, Width::U32), Ok(0));
+        assert_eq!(rd(0x4012_0148, Width::U32), Ok(0));
+        assert_eq!(rd(0x4013_4000 + 4 * 0xf81, Width::U32), Ok(0x0015_1515));
+    }
+
+    #[test]
+    fn a_snapshot_round_trips_to_identical_state() {
+        let (saved, _nor) = board();
+        set(&saved, M0 + 4, 0x0004_92a8);
+        set(&saved, M0 + 8, 0xeb);
+        set(&saved, M1, 0x6000_7203);
+        set(&saved, ATRANS0 + 12, 0x0123_0456);
+        // Mid-frame: chip select held, a byte waiting in each FIFO.
+        set(&saved, DIRECT_CSR, 0x00c0_0004);
+        set(&saved, DIRECT_TX, TX_NOPUSH | 0x9f);
+        set(&saved, 0x1000 + DIRECT_CSR, CSR_EN);
+        set(&saved, DIRECT_TX, 0);
+        set(&saved, 0x1000 + DIRECT_CSR, CSR_EN);
+        set(&saved, DIRECT_TX, 0x55);
+        CtrlRegs(Arc::clone(&saved.shared))
+            .write_reg(STREAM_CTR, 9, AliasOp::Write, MemAttrs::DEFAULT)
+            .unwrap();
+
+        let (restored, _other) = board();
+        crate::dev::rp2::round_trip(&saved, &restored);
+        // One lock at a time: all are DEVICE rank.
+        let direct = saved.shared.direct.lock().clone();
+        assert_eq!(direct, *restored.shared.direct.lock());
+        assert_ne!(direct, Direct::reset());
+        assert_eq!(direct.tx.len(), 1);
+        assert_eq!(direct.rx.len(), 1);
+        let (m, atrans, ctrl) = {
+            let xip = saved.shared.xip.read();
+            (xip.m, xip.atrans, xip.ctrl)
+        };
+        let xip = restored.shared.xip.read();
+        assert_eq!((m, atrans, ctrl), (xip.m, xip.atrans, xip.ctrl));
+        assert!(!xip.direct);
+        drop(xip);
+        // The claim on the chip select came back without an edge.
+        assert_eq!(restored.shared.bus.selected(), Some(ChipSelect(0)));
+        Device::reset(&restored, ResetKind::Cold);
+        assert_eq!(restored.shared.bus.selected(), None);
+        assert_eq!(reg(&restored, DIRECT_CSR), CSR_RESET | CSR_TXEMPTY | CSR_RXEMPTY);
+    }
+}

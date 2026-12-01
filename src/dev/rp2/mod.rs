@@ -12,6 +12,7 @@
 //! | [`pll`] | `rp.pll` | `PLL_SYS` / `PLL_USB`: dividers, power, `LOCK` |
 //! | [`bootram`] | `rp.bootram` | the boot RAM: 1 kB of RAM with the atomic aliases, `WRITE_ONCE0/1`, the boot locks |
 //! | [`otp`] | `rp.otp` | the OTP fuses: ECC and raw read aliases, page locks, critical flags, SBPI programming |
+//! | [`qmi`] | `rp.qmi` | the QSPI memory interface: direct mode on an SPI bus, the XIP windows and `ATRANS`, `XIP_CTRL`, `XIP_AUX` |
 //! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE` |
 //! | [`tickin`] | — | the `enable` input a tick consumer counts under |
 //! | [`ticks`] | `rp.ticks` | the six tick generators: re-rate and gate each consumer's tick |
@@ -41,6 +42,8 @@
 //! `no_std + alloc`, no `unsafe`, no dependencies. The feature pulls
 //! `dev-arm` for the one block that is not Raspberry Pi's own design: the
 //! UARTs are PL011s, and [`uart`] wraps that model rather than copying it.
+//! `no_std + alloc`, no `unsafe`, no dependencies. [`qmi`] is a master on
+//! [`crate::bus::spi`], which is why the feature brings `bus-spi`.
 
 pub mod alias;
 pub mod clksrc;
@@ -91,6 +94,7 @@ classes! {
     powman,
     bootram,
     otp,
+    qmi,
     resets,
     ticks,
     timer,
