@@ -27,7 +27,7 @@
 //! **One tick of this device's clock domain is one count.** On an RP2350 the
 //! machine file puts the timer on the domain of its tick generator, which
 //! [`rp.ticks`](super::ticks) re-rates to `clk_ref ÷ CYCLES`, and wires the
-//! generator's pin to this device's `enable` input ([`tickin`](super::tickin)):
+//! generator's pin to this device's `enable` input ([`tickin`]):
 //!
 //! ```text
 //! object tick_timer0 "clock" { clock = clk_ref / 12 }

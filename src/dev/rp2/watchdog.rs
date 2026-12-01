@@ -41,7 +41,7 @@
 //!
 //! One tick of this device's clock domain is one count: the machine file
 //! puts it on the WATCHDOG tick generator's domain and wires that generator's
-//! pin to `enable` ([`tickin`](super::tickin)).
+//! pin to `enable` ([`tickin`]).
 //!
 //! ```text
 //! object tick_watchdog "clock" { clock = clk_ref / 12 }
