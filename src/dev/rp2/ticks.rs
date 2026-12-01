@@ -282,7 +282,9 @@ impl Device for Ticks {
             state.cycles[g] = r.read_u32()? & CYCLES_MASK;
         }
         *self.regs.state.lock() = state;
-        // The pins and the ratings are derived: say them again.
+        // The pins and the ratings are derived: say them again. (A rating
+        // nothing here asks for any more — `CYCLES` back at zero — is the
+        // machine's clock chunk's to restore, and it does.)
         self.regs.publish_all();
         Ok(())
     }

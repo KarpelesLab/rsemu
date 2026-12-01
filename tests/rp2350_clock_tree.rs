@@ -143,6 +143,143 @@ fn clock_configure(m: &mut Machine, clock: u64, glitchless: bool, src: u64, auxs
     poke(m, clock + DIV, 1 << 16);
 }
 
+/// What the boot ROM and then pico-sdk's `runtime_init_clocks` do to a part
+/// out of reset: clk_sys and clk_peri end on PLL_SYS at 150 MHz.
+fn bring_up(m: &mut Machine) {
+    // The boot ROM: CLK_REF_DIV = 4, ROSC.DIV = 2, if ROSC.CTRL is at reset.
+    assert_eq!(peek(m, ROSC), 0x00fa_baa0);
+    poke(m, CLK_REF + DIV, 0x5404_0000);
+    poke(m, ROSC + 0x14, 0x0fab_aa02);
+    run(m, 10);
+    assert_eq!(hz(m, "clk_sys"), mhz(44));
+    assert_eq!(hz(m, "clk_ref"), mhz(11));
+
+    // `xosc_init`: the wait for STABLE is 47 × 6 × 256 crystal cycles, 6 ms.
+    poke(m, XOSC, 0xaa0);
+    poke(m, XOSC + 0x0c, 47 * 6);
+    poke(m, XOSC + SET, 0xfab << 12);
+    assert_eq!(peek(m, XOSC + 0x04) & (1 << 31), 0);
+    run(m, 6_000);
+    assert_eq!(peek(m, XOSC + 0x04) & (1 << 31), 0, "stable early");
+    run(m, 100);
+    assert_ne!(peek(m, XOSC + 0x04) & (1 << 31), 0, "never stable");
+
+    // Both glitchless muxes back to their first input.
+    poke(m, CLK_SYS + CLR, 1);
+    assert_eq!(peek(m, CLK_SYS + SELECTED), 1);
+    poke(m, CLK_REF + CLR, 3);
+    assert_eq!(peek(m, CLK_REF + SELECTED), 1);
+
+    pll_init(m, PLL_SYS, 125, 5, 2);
+    pll_init(m, PLL_USB, 100, 5, 5);
+
+    clock_configure(m, CLK_REF, true, 2, 0);
+    clock_configure(m, CLK_SYS, true, 1, 0);
+    clock_configure(m, CLK_USB, false, 0, 0);
+    clock_configure(m, CLK_ADC, false, 0, 0);
+    clock_configure(m, CLK_PERI, false, 0, 0);
+    clock_configure(m, CLK_HSTX, false, 0, 0);
+    run(m, 10);
+}
+
+/// A machine restored from `snapshot`, which must then be in that state.
+fn restored(snapshot: &[u8]) -> Machine {
+    let mut m = machine();
+    m.load(snapshot).expect("it loads");
+    assert!(m.save().expect("it saves") == snapshot, "as saved");
+    m
+}
+
+/// Both machines run on, in slices that end inside rounds, and stay one.
+fn assert_they_run_alike(a: &mut Machine, b: &mut Machine, what: &str) {
+    for n in 0..40 {
+        for m in [&mut *a, &mut *b] {
+            m.run_for(GlobalTime::from_nanos(33_331 + 7 * n))
+                .expect("runs");
+        }
+        let osc = a.clocks().oscillators().next().expect("the crystal");
+        assert_eq!(
+            a.clocks().unit_position(osc).expect("a position"),
+            b.clocks().unit_position(osc).expect("a position"),
+            "{what}: the crystal, slice {n}"
+        );
+        assert_eq!(
+            a.state_hash().expect("a hash"),
+            b.state_hash().expect("a hash"),
+            "{what}: slice {n}"
+        );
+    }
+}
+
+/// The clock tree a snapshot is taken with is not all in `rp.clocks`'s
+/// registers, and a restored machine has to get the rest from the snapshot.
+///
+/// Three things were left to chance, and a watchdog reboot — here
+/// `Machine::reset`, which is what the watchdog asks for — loses all three:
+///
+/// * the crystal's tree counts in the finest unit any rating it has **ever**
+///   had needs, so after the reboot it is still on the unit of 150 MHz while
+///   a freshly built board is not, and the saved position was read in the
+///   wrong one;
+/// * a generator that is switched off asks for no rating and its domain
+///   keeps the last one: clk_peri is at 150 MHz after the reboot with
+///   `CLK_PERI_CTRL` back at zero, and nothing in any device chunk says so;
+/// * a domain re-rated mid-run starts its ticks from where the tree stood,
+///   not from the tree's origin.
+///
+/// Each restore here gave a machine whose snapshot was byte for byte the
+/// saved one and which then ran differently.
+#[test]
+fn a_restored_machine_has_the_clock_tree_the_saved_one_had() {
+    let mut m = machine();
+    run(&mut m, 137);
+    let at_power_on = m.save().expect("it saves");
+
+    bring_up(&mut m);
+    run(&mut m, 1_234);
+    assert_eq!(hz(&m, "clk_peri"), mhz(150));
+    // At 150 MHz: a restore re-rates a fresh tree in one step where this one
+    // took several, and has to land on the same unit and the same phases.
+    let fast = m.save().expect("it saves");
+    let mut resumed = restored(&fast);
+    assert_eq!(hz(&resumed, "clk_sys"), mhz(150));
+    assert_they_run_alike(&mut m, &mut resumed, "at 150 MHz");
+
+    // The reboot: every register back at its power-on value.
+    m.reset(rsemu::core::device::ResetKind::Cold);
+    run(&mut m, 517);
+    assert_eq!(hz(&m, "clk_sys"), mhz(11));
+    assert_eq!(
+        hz(&m, "clk_peri"),
+        mhz(150),
+        "switched off, and still rated as it last ran"
+    );
+    let osc = m.clocks().oscillators().next().expect("the crystal");
+    let unit = m.clocks().unit_rate(osc).expect("a rate");
+    assert_ne!(
+        unit,
+        machine().clocks().unit_rate(osc).expect("a rate"),
+        "the tree is on a finer unit than a board that has never run faster"
+    );
+    let rebooted = m.save().expect("it saves");
+    let mut resumed = restored(&rebooted);
+    assert_eq!(hz(&resumed, "clk_peri"), mhz(150));
+    assert_eq!(resumed.clocks().unit_rate(osc).expect("a rate"), unit);
+    assert_they_run_alike(&mut m, &mut resumed, "after the reboot");
+
+    // And backwards, which is a rewind: the machine that has been through
+    // all of that takes the snapshot from before any of it.
+    let mut fresh = restored(&at_power_on);
+    m.load(&at_power_on).expect("it loads");
+    assert!(m.save().expect("it saves") == at_power_on, "as saved");
+    assert_eq!(hz(&m, "clk_peri"), mhz(11), "the declared rating again");
+    assert_eq!(
+        m.clocks().unit_rate(osc).expect("a rate"),
+        fresh.clocks().unit_rate(osc).expect("a rate")
+    );
+    assert_they_run_alike(&mut fresh, &mut m, "rewound to power-on");
+}
+
 #[test]
 fn the_boot_rom_and_the_sdk_re_rate_the_scheduler() {
     let mut m = machine();
@@ -152,40 +289,7 @@ fn the_boot_rom_and_the_sdk_re_rate_the_scheduler() {
     assert_eq!(hz(&m, "clk_ref"), mhz(11));
     assert_eq!(hz(&m, "clk_sys"), mhz(11));
 
-    // The boot ROM: CLK_REF_DIV = 4, ROSC.DIV = 2, if ROSC.CTRL is at reset.
-    assert_eq!(peek(&m, ROSC), 0x00fa_baa0);
-    poke(&m, CLK_REF + DIV, 0x5404_0000);
-    poke(&m, ROSC + 0x14, 0x0fab_aa02);
-    run(&mut m, 10);
-    assert_eq!(hz(&m, "clk_sys"), mhz(44));
-    assert_eq!(hz(&m, "clk_ref"), mhz(11));
-
-    // `xosc_init`: the wait for STABLE is 47 × 6 × 256 crystal cycles, 6 ms.
-    poke(&m, XOSC, 0xaa0);
-    poke(&m, XOSC + 0x0c, 47 * 6);
-    poke(&m, XOSC + SET, 0xfab << 12);
-    assert_eq!(peek(&m, XOSC + 0x04) & (1 << 31), 0);
-    run(&mut m, 6_000);
-    assert_eq!(peek(&m, XOSC + 0x04) & (1 << 31), 0, "stable early");
-    run(&mut m, 100);
-    assert_ne!(peek(&m, XOSC + 0x04) & (1 << 31), 0, "never stable");
-
-    // Both glitchless muxes back to their first input.
-    poke(&m, CLK_SYS + CLR, 1);
-    assert_eq!(peek(&m, CLK_SYS + SELECTED), 1);
-    poke(&m, CLK_REF + CLR, 3);
-    assert_eq!(peek(&m, CLK_REF + SELECTED), 1);
-
-    pll_init(&mut m, PLL_SYS, 125, 5, 2);
-    pll_init(&mut m, PLL_USB, 100, 5, 5);
-
-    clock_configure(&mut m, CLK_REF, true, 2, 0);
-    clock_configure(&mut m, CLK_SYS, true, 1, 0);
-    clock_configure(&mut m, CLK_USB, false, 0, 0);
-    clock_configure(&mut m, CLK_ADC, false, 0, 0);
-    clock_configure(&mut m, CLK_PERI, false, 0, 0);
-    clock_configure(&mut m, CLK_HSTX, false, 0, 0);
-    run(&mut m, 10);
+    bring_up(&mut m);
 
     assert_eq!(hz(&m, "clk_ref"), mhz(12));
     assert_eq!(hz(&m, "clk_sys"), mhz(150));

@@ -86,7 +86,11 @@
 //! * **`ENABLE`/`ENABLED`**: `CTRL.ENABLED` follows `ENABLE` (and not
 //!   `KILL`) at once. A generator that is not enabled has a rate of zero —
 //!   which leaves its clock domain at the rate it had: the seam re-rates, it
-//!   does not gate. pico-sdk does not poll `ENABLED`; it waits a few cycles.
+//!   does not gate. That rate is then in none of this block's registers —
+//!   after a watchdog reboot `clk_peri` is still rated as it last ran, with
+//!   `CLK_PERI_CTRL` back at zero — so it is the machine's clock chunk, not
+//!   this block's, that carries a domain's rating through a snapshot
+//!   (`machine::machine`, `save_clocks`). pico-sdk does not poll `ENABLED`; it waits a few cycles.
 //! * **`FC0`**: a write to `FC0_SRC` measures and finishes within the write,
 //!   so `FC0_STATUS.RUNNING` never reads set and `DONE` reads set from then
 //!   on. `FC0_RESULT` is what the counter would settle on —
