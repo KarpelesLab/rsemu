@@ -48,6 +48,8 @@ const USART1: u32 = 0x4001_3800;
 const CR1: u32 = USART1;
 const CR3: u32 = USART1 + 0x08;
 const BRR: u32 = USART1 + 0x0c;
+/// `USART_RQR` (RM0351 §40.8.7): `RXFRQ` flushes the receive data.
+const RQR: u32 = USART1 + 0x18;
 const GTPR: u32 = USART1 + 0x10;
 const ISR: u32 = USART1 + 0x1c;
 const RDR: u32 = USART1 + 0x24;
@@ -281,6 +283,27 @@ fn reconfigurations() -> Vec<(&'static str, Vec<(u32, u32)>)> {
             vec![off, slow, on, off, slow, on],
         ),
         ("BRR rewritten twice with UE set", vec![slow, slow]),
+        // A driver that brings the block up before it has programmed a rate,
+        // flushes and reads `RDR` there, and only then sets the rate: with
+        // `BRR` at zero there is no sampling clock (RM0351 §40.5.4,
+        // "USARTDIV must be greater than or equal to 16d"), so the flushes
+        // find nothing.
+        (
+            "enabled with BRR at zero and flushed, then the rate",
+            vec![
+                off,
+                (BRR, 0),
+                on,
+                (RQR, 0xffff_ffff),
+                off,
+                on,
+                (RQR, 0xffff_ffff),
+                (RQR, 0xffff_ffff),
+                off,
+                slow,
+                on,
+            ],
+        ),
         (
             "RE toggled five times",
             [deaf, on].repeat(5).into_iter().chain([slow]).collect(),

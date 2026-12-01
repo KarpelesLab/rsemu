@@ -862,6 +862,32 @@ impl Registers {
         (half_bits * bit_q * presc / 8).max(1)
     }
 
+    /// Whether the baud-rate generator can clock a bit in at all.
+    ///
+    /// "In case of oversampling by 16 or 8, USARTDIV must be greater than or
+    /// equal to 16d" (RM0351 Rev 11 §40.5.4), and "It is forbidden to write
+    /// values less than 0x300 in the LPUART_BRR register" (§41.4.4 note). A
+    /// divider below that, the reset value of zero above all, is a receiver
+    /// with no sampling clock: it finds no start bit, so nothing the host
+    /// queued arrives until the guest has programmed a rate. The F4 block
+    /// has no such sentence in what this model was written from, so there
+    /// only a zero divider counts as stopped.
+    fn baud_runs(&self, state: &State) -> bool {
+        if self.lpuart {
+            state.brr >= 0x300
+        } else if self.variant == Variant::F4 {
+            state.brr != 0
+        } else {
+            state.brr >= 16
+        }
+    }
+
+    /// Whether the receiver is searching for a start bit: the block and the
+    /// receiver enabled, and a baud rate to sample at.
+    fn listening(&self, state: &State) -> bool {
+        self.enabled(state) && state.cr1 & CR1_RE != 0 && self.baud_runs(state)
+    }
+
     /// Move the next byte waiting to be sent into the idle transmit shift
     /// register, starting its frame now. `TXE` sets as it leaves the holding
     /// register.
@@ -1011,7 +1037,7 @@ impl Registers {
     /// A byte held back from an earlier reconfiguration ([`Line::hold_back`])
     /// goes first: it was at the head of the host's input when it was taken.
     fn start_reception(&self, state: &mut State) {
-        if !self.enabled(state) || state.cr1 & CR1_RE == 0 {
+        if !self.listening(state) {
             return;
         }
         let byte = match state.line.rx {
@@ -1498,11 +1524,11 @@ impl Registers {
     fn write_register(&self, offset: u64, value: u32) {
         let mut state = self.state.lock();
         let brr = state.brr;
-        let was_listening = self.enabled(&state) && state.cr1 & CR1_RE != 0;
+        let was_listening = self.listening(&state);
         self.store_register(&mut state, offset, value);
         // A frame the receiver can no longer finish as it began — it stopped
         // listening, or its bit time moved — has not arrived.
-        let listening = self.enabled(&state) && state.cr1 & CR1_RE != 0;
+        let listening = self.listening(&state);
         if !listening || state.brr != brr {
             state.line.hold_back();
         }
@@ -3545,6 +3571,33 @@ mod tests {
         assert_eq!(peek(&usart, map.rdr), u32::from(b'a'));
         at(&usart, 740);
         assert_eq!(peek(&usart, map.rdr), u32::from(b'b'));
+    }
+
+    /// A receiver enabled with no baud rate programmed has no sampling
+    /// clock: it receives nothing, however long it is left on, and the
+    /// host's bytes arrive once a rate has been written.
+    #[test]
+    fn a_receiver_with_no_baud_rate_receives_nothing() {
+        for brr in [0, 15] {
+            let (usart, port, map) = timed(Variant::U5);
+            poke(&usart, map.brr, brr);
+            enable(&usart, map);
+            port.feed(b"ab");
+            at(&usart, 10_000);
+            assert_eq!(peek(&usart, map.sr) & SR_RXNE, 0, "BRR = {brr}");
+            assert_eq!(port.pending_input(), 2, "BRR = {brr}: the host keeps them");
+            assert_eq!(Device::next_event_tick(&usart), None, "BRR = {brr}");
+            // The guest's flush finds nothing to throw away.
+            poke(&usart, map.cr1, 0);
+            assert_eq!(port.pending_input(), 2, "BRR = {brr}");
+            poke(&usart, map.brr, 16);
+            enable(&usart, map);
+            assert_eq!(Device::next_event_tick(&usart), Some(10_000 + 160));
+            at(&usart, 10_160);
+            assert_eq!(peek(&usart, map.rdr), u32::from(b'a'));
+            at(&usart, 10_320);
+            assert_eq!(peek(&usart, map.rdr), u32::from(b'b'));
+        }
     }
 
     #[test]
