@@ -45,9 +45,10 @@
 //! path.
 //!
 //! **The GPIO coprocessor is not here.** pico-sdk on Arm reaches these same
-//! registers through coprocessor 0 by default (`PICO_USE_GPIO_COPROCESSOR`),
-//! which is the processor's business; [`Sio::gpio_read`] and
-//! [`Sio::gpio_write`] are what such a coprocessor would call.
+//! registers through coprocessor 0 by default (`PICO_USE_GPIO_COPROCESSOR`).
+//! That is `rp.gpioc` ([`gpioc`](super::gpioc)), which names this block with
+//! `sio = <rp.sio>` and is handed a [`GpioPort`] — the [`SIO_GPIO`] export —
+//! onto the same three words.
 //!
 //! # The mailboxes (§3.1.5)
 //!
@@ -108,7 +109,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
+};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{
@@ -128,6 +131,59 @@ const STATE_VERSION: u32 = 1;
 /// How much the Secure SIO decodes: up to the Non-secure mirror at
 /// `0xd0020000`. The registers end at `0x1e8`; the rest reads zero.
 pub const REGION_BYTES: u64 = 0x2_0000;
+
+/// The export an `rp.sio` publishes its GPIO registers under: an
+/// [`Export::Opaque`] holding a [`GpioPort`]. The GPIO coprocessor is the
+/// consumer.
+pub const SIO_GPIO: ExportId = ExportId(0x5211);
+
+/// A second door onto an SIO's `GPIO_OUT`, `GPIO_OE` and `GPIO_IN`, each as
+/// one 64-bit word with `GPIO_HI_*` in the top half — the shape the GPIO
+/// coprocessor works in.
+///
+/// It holds no lock of its own; every call is one critical section in a pin
+/// bank, taken and released inside the call.
+#[derive(Debug, Clone)]
+pub struct GpioPort {
+    regs: Arc<Registers>,
+}
+
+impl GpioPort {
+    /// `GPIO_OUT` (`oe` false) or `GPIO_OE` (true).
+    #[must_use]
+    pub fn read(&self, oe: bool) -> u64 {
+        let word = if oe { SioWord::Oe } else { SioWord::Out };
+        u64::from(self.regs.gpio_word(word, false))
+            | u64::from(self.regs.gpio_word(word, true)) << 32
+    }
+
+    /// Write the bits of `GPIO_OUT` or `GPIO_OE` that `mask` selects through
+    /// `op`. A half `mask` leaves alone is not written at all, so a plain
+    /// write of the low word does not clear the high one.
+    pub fn write(&self, oe: bool, op: AliasOp, mask: u64, value: u64) {
+        let word = if oe { SioWord::Oe } else { SioWord::Out };
+        if mask as u32 != 0 {
+            self.regs
+                .gpio_write_masked(word, false, op, (value & mask) as u32, mask as u32);
+        }
+        if (mask >> 32) as u32 != 0 {
+            self.regs.gpio_write_masked(
+                word,
+                true,
+                op,
+                ((value & mask) >> 32) as u32,
+                (mask >> 32) as u32,
+            );
+        }
+    }
+
+    /// `GPIO_IN` and `GPIO_HI_IN`.
+    #[must_use]
+    pub fn inputs(&self) -> u64 {
+        u64::from(self.regs.gpio_in(false, MemAttrs::DEFAULT))
+            | u64::from(self.regs.gpio_in(true, MemAttrs::DEFAULT)) << 32
+    }
+}
 
 const CPUID: u64 = 0x000;
 const GPIO_IN: u64 = 0x004;
@@ -578,22 +634,35 @@ impl Registers {
     }
 
     fn gpio_write(&self, word: SioWord, hi: bool, op: AliasOp, value: u32) {
+        self.gpio_write_masked(word, hi, op, value, u32::MAX);
+    }
+
+    /// [`gpio_write`](Self::gpio_write) confined to the bits in `mask`.
+    fn gpio_write_masked(&self, word: SioWord, hi: bool, op: AliasOp, value: u32, mask: u32) {
         let banks = self.banks();
         if hi {
-            let value = value & GPIO_HI_MASK;
-            banks
-                .bank0
-                .sio_write(word, op, 0xffff << 32, u64::from(value & 0xffff) << 32);
-            banks.qspi.sio_write(
-                word,
-                op,
-                0xff,
-                u64::from(value >> GPIO_HI_QSPI_LSB),
-            );
+            let mask = mask & GPIO_HI_MASK;
+            let value = value & mask;
+            if mask & 0xffff != 0 {
+                banks.bank0.sio_write(
+                    word,
+                    op,
+                    u64::from(mask & 0xffff) << 32,
+                    u64::from(value & 0xffff) << 32,
+                );
+            }
+            if mask >> GPIO_HI_QSPI_LSB != 0 {
+                banks.qspi.sio_write(
+                    word,
+                    op,
+                    u64::from(mask >> GPIO_HI_QSPI_LSB),
+                    u64::from(value >> GPIO_HI_QSPI_LSB),
+                );
+            }
         } else {
             banks
                 .bank0
-                .sio_write(word, op, 0xffff_ffff, u64::from(value));
+                .sio_write(word, op, u64::from(mask), u64::from(value & mask));
         }
     }
 
@@ -854,6 +923,15 @@ impl Sio {
             | u64::from(self.regs.gpio_in(true, MemAttrs::DEFAULT)) << 32
     }
 
+    /// The GPIO registers as the GPIO coprocessor reaches them: what this
+    /// block publishes as [`SIO_GPIO`].
+    #[must_use]
+    pub fn gpio_port(&self) -> GpioPort {
+        GpioPort {
+            regs: Arc::clone(&self.regs),
+        }
+    }
+
     /// Which output a port name is: `fifo_irq<n>`, `bell_irq<n>` or
     /// `mtimecmp_irq<n>`.
     fn pin(port: &str) -> Option<usize> {
@@ -1000,6 +1078,10 @@ impl Device for Sio {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        (which == SIO_GPIO).then(|| Export::Opaque(Arc::new(self.gpio_port())))
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {

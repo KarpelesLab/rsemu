@@ -21,6 +21,7 @@
 //! | [`pads`] | `rp.pads` | `PADS_BANK0` and `PADS_QSPI`: pulls, input enable, output disable, isolation |
 //! | [`rcp`] | `rp.rcp` | the redundancy coprocessor (CP7) of both cores |
 //! | [`dcp`] | `rp.dcp` | one core's double-precision coprocessor (CP4/CP5): the integer datapath pico-sdk's `double` arithmetic runs on |
+//! | [`gpioc`] | `rp.gpioc` | the GPIO coprocessor (CP0): single-instruction access to the SIO's GPIO registers |
 //! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE` |
 //! | [`tickin`] | — | the `enable` input a tick consumer counts under |
 //! | [`ticks`] | `rp.ticks` | the six tick generators: re-rate and gate each consumer's tick |
@@ -114,6 +115,7 @@ classes! {
     pads,
     rcp,
     dcp,
+    gpioc,
     resets,
     ticks,
     timer,
