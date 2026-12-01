@@ -251,11 +251,6 @@ struct Flash {
     counted: bool,
 }
 
-/// [`board_with`], the QMI answering every access and nothing counted.
-fn board(programs: &[Program], skip: bool, systick: u32) -> Board {
-    board_with(programs, skip, systick, Flash::default())
-}
-
 /// The board with `programs` on its cores — one or two of them — and idle
 /// skipping `skip` on every core, booted to the first instruction of each
 /// program. `systick` is each core's `SYST_RVR`: SysTick runs on the
