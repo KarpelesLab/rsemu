@@ -103,6 +103,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::core::space::RamStore;
 use crate::core::sync::{AtomicBool, AtomicU32, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSink, WireSource};
 
@@ -514,6 +515,35 @@ pub trait SpiSlave: Send + Sync + fmt::Debug {
         let _ = (bits, received);
         None
     }
+
+    /// The array behind this part, if it is a memory and lets a controller
+    /// that maps it into the address space read the array directly.
+    ///
+    /// An execute-in-place controller turns every instruction fetch into a
+    /// read frame. Clocking that frame through [`transfer`](SpiSlave::transfer)
+    /// is exact and is what [`crate::dev::stm32::octospi`] does; it is also a
+    /// dozen calls and locks per fetch. A controller on the fetch path of all
+    /// firmware (the RP2350's QMI) takes this door instead: it checks for
+    /// itself that the read command it was programmed with is one a serial
+    /// memory honours, and then reads the bytes the frame would have
+    /// returned. Programming and erasing still go through the frames, so the
+    /// part's own rules are untouched and both views are one array.
+    ///
+    /// `None`, the default, is every part that is not a memory.
+    fn memory(&self) -> Option<MemoryArray> {
+        None
+    }
+}
+
+/// A serial memory's array, as [`SpiSlave::memory`] hands it out.
+#[derive(Debug, Clone)]
+pub struct MemoryArray {
+    /// The bytes. A part ignores address bits above its size, so a reader
+    /// wraps at the store's length.
+    pub store: Arc<RamStore>,
+    /// Whether a plain write frame changes the array: true for a RAM, false
+    /// for a flash, whose array moves only through program and erase.
+    pub writable: bool,
 }
 
 /// One word through `slave`, honouring a mid-word turnaround.

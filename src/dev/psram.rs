@@ -109,8 +109,8 @@ use alloc::sync::Arc;
 use core::fmt;
 
 use crate::bus::spi::{
-    BitOrder, ChipSelect, Format, Lines, MAX_CHIP_SELECTS, Mode, SlavePins, SpiSlave, buses,
-    pin as spi_pin,
+    BitOrder, ChipSelect, Format, Lines, MAX_CHIP_SELECTS, MemoryArray, Mode, SlavePins, SpiSlave,
+    buses, pin as spi_pin,
 };
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{Error, Result};
@@ -750,6 +750,15 @@ impl SpiSlave for Shared {
 
     fn peek(&self) -> u32 {
         u32::from(self.state.lock().out)
+    }
+
+    fn memory(&self) -> Option<MemoryArray> {
+        // A mapper that takes this door skips the frame, and with it the
+        // mode and tCEM rules this part applies to one.
+        Some(MemoryArray {
+            store: Arc::clone(&self.array),
+            writable: true,
+        })
     }
 }
 

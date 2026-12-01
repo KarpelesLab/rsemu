@@ -132,7 +132,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::bus::spi::{
-    BitOrder, ChipSelect, Format, MAX_CHIP_SELECTS, Mode, SlavePins, SpiSlave, buses,
+    BitOrder, ChipSelect, Format, MAX_CHIP_SELECTS, MemoryArray, Mode, SlavePins, SpiSlave, buses,
     pin as spi_pin,
 };
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
@@ -1058,6 +1058,15 @@ impl SpiSlave for Shared {
 
     fn peek(&self) -> u32 {
         u32::from(self.state.lock().out)
+    }
+
+    fn memory(&self) -> Option<MemoryArray> {
+        // Read-only to a mapper: the array changes through a program or an
+        // erase frame and nothing else.
+        Some(MemoryArray {
+            store: Arc::clone(&self.array),
+            writable: false,
+        })
     }
 }
 
