@@ -8,6 +8,10 @@
 //! | --- | --- | --- |
 //! | [`alias`] | — | the atomic XOR/SET/CLR register aliases and narrow-access rules every block shares |
 //! | [`resets`] | `rp.resets` | the subsystem reset controller: `RESET`, `WDSEL`, `RESET_DONE` |
+//! | [`tickin`] | — | the `enable` input a tick consumer counts under |
+//! | [`ticks`] | `rp.ticks` | the six tick generators: re-rate and gate each consumer's tick |
+//! | [`timer`] | `rp.timer` | a system timer: the 64-bit microsecond counter and four alarms |
+//! | [`watchdog`] | `rp.watchdog` | the watchdog: countdown, `REASON`, and scratch that survives its reset |
 //!
 //! # Sources
 //!
@@ -23,6 +27,7 @@
 //! `no_std + alloc`, no `unsafe`, no dependencies.
 
 pub mod alias;
+pub mod tickin;
 
 use alloc::vec::Vec;
 
@@ -67,6 +72,9 @@ macro_rules! classes {
 
 classes! {
     resets,
+    ticks,
+    timer,
+    watchdog,
 }
 
 /// What every block's snapshot test does: save `saved`, load it into
