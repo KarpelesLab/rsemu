@@ -2661,8 +2661,10 @@ machine-stm32l476 = [
 # RESETS first, the rest of the SoC as they land -- and the atomic
 # XOR/SET/CLR register aliases every one of them decodes. From the RP2350
 # datasheet and pico-sdk's BSD-3-Clause register headers. `no_std + alloc`, no
-# `unsafe`, no dependencies.
-dev-rp2350 = []
+# `unsafe`, no dependencies. Pulls `dev-arm` for one type: an RP2350 UART is an
+# ARM PL011 behind a bus interposer, so `rp.uart` wraps `dev::arm::pl011`
+# rather than carrying a second copy of it.
+dev-rp2350 = ["dev-arm"]
 
 # The Zilog Z80 core (src/cpu/z80): a cycle-accurate interpreter covering the
 # base, CB, ED, DD/FD and DDCB/FDCB pages, the undocumented IX/IY halves, SLL

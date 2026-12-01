@@ -18,6 +18,7 @@
 //! | [`sysctl`] | `rp.psm`, `rp.accessctrl`, `rp.busctrl`, `rp.tbman`, `rp.glitch-detector` | the small system-control blocks: storage with masks, the ACCESSCTRL password, a PSM `DONE` that follows `FRCE_OFF` |
 //! | [`sysinfo`] | `rp.sysinfo` | `CHIP_ID`, `PACKAGE_SEL`, `PLATFORM`, `GITREF_RP2350` |
 //! | [`trng`] | `rp.trng` | the TRNG: timed 192-bit collections from a seeded generator, `BUSY`/`VALID`/`ISR`, the interrupt |
+//! | [`uart`] | `rp.uart` | UART0/UART1: the PL011 model (`dev::arm::pl011`) behind the bus interposer that turns alias writes into read-modify-writes |
 //!
 //! # Sources
 //!
@@ -30,7 +31,9 @@
 //!
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 //!
-//! `no_std + alloc`, no `unsafe`, no dependencies.
+//! `no_std + alloc`, no `unsafe`, no dependencies. The feature pulls
+//! `dev-arm` for the one block that is not Raspberry Pi's own design: the
+//! UARTs are PL011s, and [`uart`] wraps that model rather than copying it.
 
 pub mod alias;
 pub mod tickin;
@@ -87,6 +90,7 @@ classes! {
     sysctl,
     sysinfo,
     trng,
+    uart,
 }
 
 /// What every block's snapshot test does: save `saved`, load it into
