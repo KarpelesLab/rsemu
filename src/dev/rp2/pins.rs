@@ -23,7 +23,10 @@
 //!   controls ([`PinBank::pad`], [`PinBank::pad_write`]);
 //! * `rp.sio` ([`sio`](super::sio)) is a register view of the bank's SIO
 //!   output and output-enable words ([`PinBank::sio_write`]) and of the
-//!   resolved inputs ([`PinBank::inputs`]).
+//!   resolved inputs ([`PinBank::inputs`]);
+//! * a peripheral whose signals leave through the mux — `rp.pio`
+//!   ([`pio`](super::pio)) is the first — holds a [`PinFunction`] and is a
+//!   [`PinClient`]: see "Peripheral functions" below.
 //!
 //! The two views fetch the bank at bind time, by the object name a property
 //! gives them, through [`BindCtx::export_as`](crate::machine::BindCtx::export_as)
@@ -39,10 +42,11 @@
 //! Figure 45 and §9.7):
 //!
 //! 1. **The function.** `FUNCSEL` = 5 selects the SIO, whose `GPIO_OUT` and
-//!    `GPIO_OE` bits are the output and output enable. Every other function
-//!    presents nothing: **no peripheral is routed through a pin in this
-//!    model**, so a pin handed to a UART or a PWM slice is simply not driven.
-//!    `PinBank::mux` is the one place that changes when one is.
+//!    `GPIO_OE` bits are the output and output enable. A function some device
+//!    has claimed ([`PinBank::function`]) presents that device's level and
+//!    output enable for the pin. Every other function presents nothing, so a
+//!    pin handed to a peripheral that does not route itself here — a UART, a
+//!    PWM slice — is simply not driven.
 //! 2. **The overrides.** `OUTOVER` and `OEOVER` invert or force the two;
 //!    `GPIOn_STATUS.OUTTOPAD`/`OETOPAD` report the result.
 //! 3. **The pad.** `OD` disables the output stage whatever the mux says.
@@ -76,9 +80,34 @@
 //! (`INTS = (INTR & INTE) | INTF`). `irq0` and `irq1` are the OR of each
 //! processor's `INTS`.
 //!
+//! # Peripheral functions
+//!
+//! The seam a peripheral uses to reach the pins, in three parts:
+//!
+//! * **Driving.** [`PinBank::function`] hands out the [`PinFunction`] for a
+//!   `FUNCSEL` value: one output word and one output-enable word, a bit per
+//!   pin, which the mux presents on every pin whose `FUNCSEL` names that
+//!   function. [`PinBank::drive_function`] updates the bits in a mask — so two
+//!   devices that share a function number on different pins (both UARTs are
+//!   function 2) each own their bits — and propagates only when a pin that
+//!   currently selects the function changed, so a peripheral toggling a
+//!   signal nobody has muxed out costs two atomic stores. The words are the
+//!   peripheral's output, not the bank's state: they are not in the bank's
+//!   snapshot and survive its reset, and the peripheral drives them again
+//!   when it is restored.
+//! * **Reading.** [`PinBank::inputs_now`] is every pin's input after
+//!   `INOVER` — what a peripheral sees whatever function is selected (§9.8).
+//! * **Watching.** A [`PinClient`] registered with [`PinBank::watch`] is told
+//!   when an input in its mask changed level, so nothing polls, and is told
+//!   before and after a `GPIOn_CTRL` write (the mux may have moved a pin to
+//!   or from its function: [`PinFunction::selected`] says which pins it has)
+//!   so that a lazily advanced peripheral can catch up before its output is
+//!   switched through. Every hook is called with **no lock of the bank's
+//!   held**; a client may call back into the bank.
+//!
 //! # Not modelled
 //!
-//! * Peripheral functions through a pin, as above.
+//! * Peripheral functions that have not claimed theirs, as above.
 //! * The Non-secure half: `IRQSUMMARY_*_NONSECURE` read zero and every pin
 //!   reports in the Secure summary, as with `ACCESSCTRL.GPIO_NSMASK` at its
 //!   reset value. There are no `*_NS` interrupt outputs.
@@ -104,7 +133,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::ToString;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
@@ -225,6 +254,68 @@ pub enum SioWord {
     Oe,
 }
 
+/// One peripheral function's outputs to the mux: the level and the output
+/// enable it presents on each pin, and which pins currently select it. See
+/// the module documentation, "Peripheral functions".
+#[derive(Debug)]
+pub struct PinFunction {
+    funcsel: u32,
+    out: AtomicU64,
+    oe: AtomicU64,
+    selected: AtomicU64,
+}
+
+impl PinFunction {
+    /// The `FUNCSEL` value that routes this function to a pin.
+    #[must_use]
+    pub fn funcsel(&self) -> u32 {
+        self.funcsel
+    }
+
+    /// One bit per pin whose `GPIOn_CTRL.FUNCSEL` names this function: the
+    /// pins on which a change of its output is visible. Lock-free.
+    #[inline]
+    #[must_use]
+    pub fn selected(&self) -> u64 {
+        self.selected.load(Ordering::Acquire)
+    }
+
+    /// The output levels and output enables last driven, one bit per pin.
+    #[must_use]
+    pub fn levels(&self) -> (u64, u64) {
+        (
+            self.out.load(Ordering::Acquire),
+            self.oe.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// What a peripheral that watches the pins is told. See the module
+/// documentation, "Peripheral functions". Every method is called with no
+/// lock of the bank's held.
+pub trait PinClient: fmt::Debug + Send + Sync {
+    /// An input in the client's mask changed level. `inputs` is every pin's
+    /// input after `INOVER` and `changed` the pins that differ from the
+    /// last sample; a client that can be re-entered from its own drive
+    /// should prefer [`PinBank::inputs_now`] to `inputs`, which may be older.
+    fn inputs_changed(&self, inputs: u64, changed: u64);
+
+    /// A `GPIOn_CTRL` is about to be written: bring every function output
+    /// up to date, because the mux may be about to switch it through.
+    fn before_mux_change(&self) {}
+
+    /// The write, or a reset, has happened: [`PinFunction::selected`] is
+    /// current again.
+    fn after_mux_change(&self) {}
+}
+
+/// One registered [`PinClient`] and the inputs it watches.
+#[derive(Debug, Clone)]
+struct Watch {
+    client: Weak<dyn PinClient>,
+    mask: u64,
+}
+
 /// Apply a two-bit override field to a signal: pass, invert, force low, force
 /// high.
 #[inline]
@@ -288,13 +379,18 @@ impl State {
     /// The output level and output enable the mux presents to pad `n`, after
     /// the overrides.
     ///
-    /// **The seam for peripheral functions.** Only the SIO's function is
-    /// routed; a `FUNCSEL` naming anything else presents an idle peripheral.
-    fn mux(&self, n: usize) -> (bool, bool) {
+    /// **The seam for peripheral functions.** The SIO's function is the
+    /// bank's own; any other is routed when a device has claimed it
+    /// (`ports`), and presents an idle peripheral otherwise.
+    fn mux(&self, n: usize, ports: &[Arc<PinFunction>]) -> (bool, bool) {
         let ctrl = self.ctrl[n];
         let bit = 1u64 << n;
-        let (out, oe) = if ctrl & 0x1f == FUNCSEL_SIO {
+        let funcsel = ctrl & 0x1f;
+        let (out, oe) = if funcsel == FUNCSEL_SIO {
             (self.sio_out & bit != 0, self.sio_oe & bit != 0)
+        } else if let Some(port) = ports.iter().find(|p| p.funcsel == funcsel) {
+            let (out, oe) = port.levels();
+            (out & bit != 0, oe & bit != 0)
         } else {
             (false, false)
         };
@@ -305,13 +401,13 @@ impl State {
     }
 
     /// Let every transparent latch follow what the core presents.
-    fn update_latches(&mut self, pins: usize) {
+    fn update_latches(&mut self, pins: usize, ports: &[Arc<PinFunction>]) {
         for n in 0..pins {
             let pad = u32::from(self.pad[n]);
             if pad & PAD_ISO != 0 {
                 continue;
             }
-            let (out, oe) = self.mux(n);
+            let (out, oe) = self.mux(n, ports);
             let mut latch = (pad as u8) & L_PAD;
             if oe && pad & PAD_OD == 0 {
                 latch |= L_OE;
@@ -398,6 +494,24 @@ struct Inner {
     dirty: u64,
     /// What each interrupt output was last told; `None` forces a drive.
     irq_driven: [Option<bool>; 2],
+    /// The peripheral functions devices have claimed. Their words are those
+    /// devices' outputs, so this is not guest state of the bank's.
+    ports: Vec<Arc<PinFunction>>,
+}
+
+impl Inner {
+    /// Tell every claimed function which pins select it.
+    fn reselect(&self, pins: usize) {
+        for port in &self.ports {
+            let mut mask = 0u64;
+            for n in 0..pins {
+                if self.state.ctrl[n] & 0x1f == port.funcsel {
+                    mask |= 1 << n;
+                }
+            }
+            port.selected.store(mask, Ordering::Release);
+        }
+    }
 }
 
 /// What is arriving on the pins from outside the chip. **Not guest state**:
@@ -428,6 +542,8 @@ pub struct PinBank {
     /// `irq0`, `irq1`.
     irq: Mutex<[Option<WireSource>; 2]>,
     outside: Outside,
+    /// The peripherals watching the pins. Cloned out before any is called.
+    watches: Mutex<Vec<Watch>>,
 }
 
 impl fmt::Debug for PinBank {
@@ -462,12 +578,14 @@ impl PinBank {
                     driven: [Drive::HiZ; MAX_PINS],
                     dirty: u64::MAX,
                     irq_driven: [None; 2],
+                    ports: Vec::new(),
                 },
             ),
             out: Mutex::with_rank(LockRank::WIRE, (0..MAX_PINS).map(|_| None).collect()),
             resolved: AtomicU64::new(0),
             irq: Mutex::with_rank(LockRank::LEAF, [None, None]),
             outside: Outside::default(),
+            watches: Mutex::with_rank(LockRank::LEAF, Vec::new()),
         });
         // So a pin reads its pull from the first access: QSPI CSn is high at
         // power-on, and nothing has made an edge of it.
@@ -518,8 +636,9 @@ impl PinBank {
         let held = self.outside.held.load(Ordering::Acquire);
         let held_level = self.outside.held_level.load(Ordering::Acquire);
         let (changed, drives) = {
-            let mut inner = self.inner.lock();
-            inner.state.update_latches(self.pins);
+            let mut guard = self.inner.lock();
+            let inner = &mut *guard;
+            inner.state.update_latches(self.pins, &inner.ports);
             let mut changed = core::mem::take(&mut inner.dirty) & self.pin_mask();
             for n in 0..self.pins {
                 let bit = 1u64 << n;
@@ -571,9 +690,10 @@ impl PinBank {
         let wire_level = self.outside.level.load(Ordering::Acquire);
 
         let mut todo: [Option<bool>; 2] = [None; 2];
-        {
+        let (inputs, moved) = {
             let mut inner = self.inner.lock();
             let state = &mut inner.state;
+            let before = state.to_peri;
             for n in 0..self.pins {
                 let bit = 1u64 << n;
                 let latch = state.latch[n];
@@ -622,7 +742,8 @@ impl PinBank {
                     todo[cpu] = Some(line);
                 }
             }
-        }
+            (inner.state.to_peri, inner.state.to_peri ^ before)
+        };
         if todo.iter().any(Option::is_some) {
             let irq = self.irq.lock().clone();
             for (source, line) in irq.iter().zip(todo) {
@@ -631,6 +752,78 @@ impl PinBank {
                 }
             }
         }
+        if moved != 0 {
+            for watch in self.watchers() {
+                if watch.mask & moved != 0
+                    && let Some(client) = watch.client.upgrade()
+                {
+                    client.inputs_changed(inputs, moved);
+                }
+            }
+        }
+    }
+
+    // -- peripheral functions ----------------------------------------------
+
+    /// The registered watchers, cloned out so that none is called under a
+    /// lock. Almost always empty, and then this allocates nothing.
+    fn watchers(&self) -> Vec<Watch> {
+        self.watches.lock().clone()
+    }
+
+    /// The function `FUNCSEL` = `funcsel` routes to a pin, claimed on first
+    /// use. Two devices that share a function number get the same handle and
+    /// drive disjoint pins of it. `funcsel` 5 is the SIO's and is the bank's
+    /// own: the handle returned for it is never consulted.
+    #[must_use]
+    pub fn function(&self, funcsel: u32) -> Arc<PinFunction> {
+        let funcsel = funcsel & 0x1f;
+        let mut inner = self.inner.lock();
+        if let Some(port) = inner.ports.iter().find(|p| p.funcsel == funcsel) {
+            return Arc::clone(port);
+        }
+        let port = Arc::new(PinFunction {
+            funcsel,
+            out: AtomicU64::new(0),
+            oe: AtomicU64::new(0),
+            selected: AtomicU64::new(0),
+        });
+        inner.ports.push(Arc::clone(&port));
+        inner.reselect(self.pins);
+        port
+    }
+
+    /// Present `out` and `oe` on the pins in `mask` of `function`: the level
+    /// and the output enable the peripheral drives, before the overrides.
+    ///
+    /// Called with **no lock held**. Propagates to the pads and the wires
+    /// only if a pin that selects the function changed.
+    pub fn drive_function(&self, function: &PinFunction, mask: u64, out: u64, oe: u64) {
+        let old_out = function.out.load(Ordering::Acquire);
+        let old_oe = function.oe.load(Ordering::Acquire);
+        let new_out = (old_out & !mask) | (out & mask);
+        let new_oe = (old_oe & !mask) | (oe & mask);
+        function.out.store(new_out, Ordering::Release);
+        function.oe.store(new_oe, Ordering::Release);
+        if ((old_out ^ new_out) | (old_oe ^ new_oe)) & function.selected() != 0 {
+            self.refresh(true);
+        }
+    }
+
+    /// Register `client` to be told when an input in `mask` changes level,
+    /// and around every change of the function mux. The bank keeps it
+    /// weakly.
+    pub fn watch(&self, client: Weak<dyn PinClient>, mask: u64) {
+        self.watches.lock().push(Watch { client, mask });
+    }
+
+    /// Every pin's input after its input enable and `INOVER`, as last
+    /// sampled: what a peripheral function reads. Unlike
+    /// [`PinBank::inputs`] this never samples, so it is safe from inside a
+    /// [`PinClient`] hook.
+    #[must_use]
+    pub fn inputs_now(&self) -> u64 {
+        self.inner.lock().state.to_peri
     }
 
     /// Before a guest read of anything a pin's level shows through: a net
@@ -799,8 +992,14 @@ impl PinBank {
             inner.state = State::power_on(&self.pad_reset);
             inner.dirty = u64::MAX;
             inner.irq_driven = [None; 2];
+            inner.reselect(self.pins);
         }
         self.refresh(false);
+        for watch in self.watchers() {
+            if let Some(client) = watch.client.upgrade() {
+                client.after_mux_change();
+            }
+        }
     }
 
     /// Write the bank's state to a snapshot chunk.
@@ -875,6 +1074,7 @@ impl PinBank {
         let (drives, lines) = {
             let mut inner = self.inner.lock();
             inner.state = state;
+            inner.reselect(self.pins);
             for n in 0..self.pins {
                 let bit = 1u64 << n;
                 let hand = (held & bit != 0).then_some(held_level & bit != 0);
@@ -927,7 +1127,7 @@ impl RegBlock for PinBank {
             self.poll(attrs);
             let inner = self.inner.lock();
             let state = &inner.state;
-            let (out, oe) = state.mux(n);
+            let (out, oe) = state.mux(n, &inner.ports);
             let bit = 1u64 << n;
             let mut status = 0;
             if out {
@@ -983,16 +1183,36 @@ impl RegBlock for PinBank {
             self.shape.groups,
             self.shape.summary_words,
         );
+        if offset < (decoded as u64) * 8 {
+            if offset.is_multiple_of(8) {
+                return Ok(());
+            }
+            // The mux may move a pin between functions: let whoever drives
+            // one bring its output up to date first, and tell it afterwards.
+            let watchers = self.watchers();
+            for watch in &watchers {
+                if let Some(client) = watch.client.upgrade() {
+                    client.before_mux_change();
+                }
+            }
+            {
+                let mut inner = self.inner.lock();
+                let n = (offset / 8) as usize;
+                inner.state.ctrl[n] = op.apply(inner.state.ctrl[n], wdata) & CTRL_MASK;
+                inner.reselect(self.pins);
+            }
+            self.refresh(true);
+            for watch in &watchers {
+                if let Some(client) = watch.client.upgrade() {
+                    client.after_mux_change();
+                }
+            }
+            return Ok(());
+        }
         {
             let mut inner = self.inner.lock();
             let state = &mut inner.state;
-            if offset < (decoded as u64) * 8 {
-                if offset.is_multiple_of(8) {
-                    return Ok(());
-                }
-                let n = (offset / 8) as usize;
-                state.ctrl[n] = op.apply(state.ctrl[n], wdata) & CTRL_MASK;
-            } else if offset >= IRQ_BASE {
+            if offset >= IRQ_BASE {
                 let index = ((offset - IRQ_BASE) / 4) as usize;
                 let Some(index) = index.checked_sub(3 * 2 * words) else {
                     return Ok(());
@@ -1284,6 +1504,88 @@ mod tests {
     use super::*;
     use crate::core::wire::Pull;
     use crate::dev::rp2::{io_bank0, io_qspi};
+
+    /// A peripheral that writes down what the bank tells it.
+    #[derive(Debug, Default)]
+    struct Recorder {
+        inputs: Mutex<Vec<(u64, u64)>>,
+        mux: Mutex<Vec<&'static str>>,
+    }
+
+    impl PinClient for Recorder {
+        fn inputs_changed(&self, inputs: u64, changed: u64) {
+            self.inputs.lock().push((inputs, changed));
+        }
+        fn before_mux_change(&self) {
+            self.mux.lock().push("before");
+        }
+        fn after_mux_change(&self) {
+            self.mux.lock().push("after");
+        }
+    }
+
+    #[test]
+    fn a_claimed_function_drives_the_pins_that_select_it() {
+        let io = io_bank0::with_pins(30);
+        let bank = io.bank();
+        let pin2 = probe(&io, "gpio2");
+        let uart = bank.function(2);
+        assert_eq!(uart.funcsel(), 2);
+        assert!(
+            Arc::ptr_eq(&uart, &bank.function(2)),
+            "one handle a function"
+        );
+        // Driven, but selected nowhere: nothing shows.
+        bank.drive_function(&uart, 0b1100, 0b0100, 0b1100);
+        assert_eq!(uart.selected(), 0);
+        assert!(!pin2.high());
+        // gpio_set_function(2, GPIO_FUNC_UART): the level is switched through.
+        sio_pin(bank, 2);
+        wr(&**bank, 2 * 8 + CTRL, 2);
+        assert_eq!(uart.selected(), 1 << 2);
+        assert!(pin2.high() && bank.pin_level(2));
+        assert_eq!(rd(&**bank, 2 * 8) & (1 << 9 | 1 << 13), 1 << 9 | 1 << 13);
+        // A second owner of the same function number keeps its own pins.
+        bank.drive_function(&uart, 0b1_0000, 0b1_0000, 0b1_0000);
+        assert_eq!(uart.levels(), (0b1_0100, 0b1_1100));
+        bank.drive_function(&uart, 0b0100, 0, 0b0100);
+        assert!(!pin2.high());
+        // The overrides still stand between the function and the pad.
+        alias(&**bank, 2 * 8 + CTRL, AliasOp::Set, 3 << CTRL_OUTOVER_LSB);
+        assert!(pin2.high());
+        // Back to the SIO: the function's word no longer reaches the pin.
+        wr(&**bank, 2 * 8 + CTRL, FUNCSEL_SIO);
+        assert_eq!(uart.selected(), 0);
+        assert!(!pin2.high());
+        // The words are the peripheral's, and outlive the bank's reset.
+        bank.reset();
+        assert_eq!(uart.levels(), (0b1_0000, 0b1_1100));
+    }
+
+    #[test]
+    fn a_watcher_hears_of_the_inputs_it_asked_about_and_of_the_mux() {
+        let io = io_bank0::with_pins(30);
+        let bank = io.bank();
+        let recorder = Arc::new(Recorder::default());
+        let client: Weak<dyn PinClient> = Arc::downgrade(&recorder) as Weak<dyn PinClient>;
+        bank.watch(client, 1 << 5);
+        sio_pin(bank, 5);
+        sio_pin(bank, 6);
+        assert_eq!(*recorder.mux.lock(), ["before", "after", "before", "after"]);
+        assert!(recorder.inputs.lock().is_empty());
+        // Not the pin it watches.
+        bank.set_external(6, Some(true));
+        assert!(recorder.inputs.lock().is_empty());
+        bank.set_external(5, Some(true));
+        assert_eq!(*recorder.inputs.lock(), [(0b110_0000, 1 << 5)]);
+        assert_eq!(bank.inputs_now(), 0b110_0000);
+        // INOVER is in front of what a peripheral sees.
+        alias(&**bank, 5 * 8 + CTRL, AliasOp::Set, 1 << CTRL_INOVER_LSB);
+        assert_eq!(recorder.inputs.lock().last(), Some(&(0b100_0000, 1 << 5)));
+        // A watcher that has gone away is simply not called.
+        drop(recorder);
+        bank.set_external(5, Some(false));
+    }
 
     const CTRL: u64 = 4;
     const INTR0: u64 = 0x230;
