@@ -133,6 +133,10 @@ machine "rp2350a" {
     clk-ref = "clk_ref", clk-sys = "clk_sys", clk-peri = "clk_peri"
     clk-hstx = "clk_hstx", clk-usb = "clk_usb", clk-adc = "clk_adc"
   }
+  # One reset line per bit of RESETS.RESET, wired below to the block it
+  # names. Every line starts high: a block is deaf until firmware releases
+  # it, which the boot ROM does for the few it needs and pico-sdk's
+  # `runtime_init_early_resets` for the rest.
   object resets  "rp.resets" { }
   object psm     "rp.psm" { }
   # The always-on domain counts milliseconds off the crystal.
@@ -303,6 +307,45 @@ machine "rp2350a" {
   wire ticks.timer0   -> timer0.enable
   wire ticks.timer1   -> timer1.enable
   wire ticks.watchdog -> watchdog.enable
+
+  # ---------------------------------------------------------------------
+  # Subsystem resets (datasheet §7.5; resets.h). `resets.<field>` is the
+  # RESETS.RESET bit of that name, high while the block is held in reset: its
+  # registers go back to their reset values on the rising edge, and until the
+  # line falls the block reads zero and ignores writes (src/dev/rp2/
+  # resetin.rs). Three bits have nothing to reset here and are left
+  # unconnected: `hstx` and `jtag`, which are not modelled, and `usbctrl`,
+  # whose registers are an `rp.absent`. Blocks with no bit in RESETS — the
+  # clock generators and oscillators, PSM, the watchdog, POWMAN, TICKS, the
+  # SIO, QMI, boot RAM, OTP, ACCESSCTRL and the coprocessors — have no
+  # `reset` input at all.
+  # ---------------------------------------------------------------------
+  wire resets.adc        -> adc.reset          # bit 0
+  wire resets.busctrl    -> busctrl.reset      # bit 1
+  wire resets.dma        -> dma.reset          # bit 2
+  wire resets.io_bank0   -> io_bank0.reset     # bit 6
+  wire resets.io_qspi    -> io_qspi.reset      # bit 7
+  # The pad resets spare the ISO bits (datasheet §9.7), so an isolated pin
+  # holds its level through them.
+  wire resets.pads_bank0 -> pads_bank0.reset   # bit 9
+  wire resets.pads_qspi  -> pads_qspi.reset    # bit 10
+  wire resets.pll_sys    -> pll_sys.reset      # bit 14
+  wire resets.pll_usb    -> pll_usb.reset      # bit 15
+  wire resets.pwm        -> pwm.reset          # bit 16
+  wire resets.sha256     -> sha256.reset       # bit 17
+  wire resets.syscfg     -> syscfg.reset       # bit 20
+  wire resets.sysinfo    -> sysinfo.reset      # bit 21
+  wire resets.tbman      -> tbman.reset        # bit 22
+  wire resets.trng       -> trng.reset         # bit 25
+  for n in 0..2 {
+    wire resets.i2c${n}   -> i2c${n}.reset       # bits 4, 5
+    wire resets.spi${n}   -> spi${n}.reset       # bits 18, 19
+    wire resets.timer${n} -> timer${n}.reset     # bits 23, 24
+    wire resets.uart${n}  -> uart${n}.reset      # bits 26, 27
+  }
+  for n in 0..3 {
+    wire resets.pio${n}   -> pio${n}.reset       # bits 11, 12, 13
+  }
 
   # ---------------------------------------------------------------------
   # DMA requests (datasheet §12.6.4.1; dreq.h). High means one more
