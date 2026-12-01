@@ -19,6 +19,7 @@ target_link_libraries(system pico_stdlib pico_multicore hardware_flash hardware_
 pico_enable_stdio_uart(system 1)
 pico_enable_stdio_usb(system 0)
 pico_add_extra_outputs(system)
+
 # tests/rp2350_spi_i2c.rs. GPIO goes through the SIO registers rather than
 # coprocessor 0, so the chip-select pin needs nothing but `rp.sio`.
 add_executable(bus bus.c)
