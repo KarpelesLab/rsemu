@@ -1331,6 +1331,27 @@ impl Shared {
         // answering from where the peripheral stands is the only defined thing
         // to do.
         let _ = handle.sync(kind);
+        if attrs.debug {
+            return;
+        }
+        // On a crystal another runnable also drives — the DMA beside the
+        // core, as soon as one of its channels is enabled — the scheduler
+        // gives catch-up no live view and the peripheral stands where the
+        // round began (`Scheduler::arm_live_cursors`, *Not on a shared
+        // crystal*). A `DR` write then started its frame at the round's
+        // start rather than at the instruction that made it, and since the
+        // round ends on the frame's end, the frame was over early by however
+        // far into the round the core had got: a loop polling `BSY` saw a
+        // word take less than its bit times. So the access is applied where
+        // the accessor stands (`LazyHandle::writer_tick`): the frames that
+        // end before that tick end, and the one this access starts, starts
+        // there. What that concedes is the rule's reason — the other
+        // runnable could meet this peripheral a little in its future — and
+        // it is the concession `st.usart` makes on the same boards for the
+        // same reason.
+        if let Some(at) = handle.writer_tick(attrs.requester.0) {
+            self.advance_to(at);
+        }
     }
 
     fn emit(&self, action: Emit) {
@@ -2571,6 +2592,9 @@ impl Device for Stm32Spi {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access can be placed where its maker stands
+        // (`Shared::sync`).
+        handle.read_at_readers();
         *self.shared.lazy.lock() = Some(handle);
     }
 }
