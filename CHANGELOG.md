@@ -7,6 +7,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.20](https://github.com/KarpelesLab/rsemu/compare/v0.0.19...v0.0.20) - 2026-12-01
+
+### Added
+
+- *(wire)* a notice a local controller raises when its answer has moved
+- *(cpu-arm-a64)* lift cache maintenance at EL1, which this core retires as a no-op
+- *(cpu-arm-a64)* lift MRS of the ten hot system registers
+- *(dev-stm32-devinfo)* place the ADC's VREFINT_CAL word, on the L4 at 0x1FFF75AA
+- *(space)* hand out the span an AccessCache found, for several reads of one region
+
+### Fixed
+
+- *(cpu-arm-a64)* take a reset a block's own store pulsed where the interpreter takes it
+- *(cpu-riscv)* take a reset a block's own store pulsed where the interpreter takes it
+- *(cpu-x86)* take a reset a block's own store pulsed where the interpreter takes it
+- *(cpu-x86)* take an INIT a block's own store caused where the interpreter takes it
+- *(sched)* free the lazy slots when the scheduler is dropped
+- *(cpu-x86)* build without the translated engines
+- *(dev-stm32-syscfg)* a port pin handed out twice is the wired-OR of its inputs
+- *(dev-usb-dwc2)* raise STUP when the setup-done word is popped; fix(dev-stm32-flash): an OPTLOCK write-back does not relock CR
+- *(dev-usb-dwc2)* raise an OUT endpoint's XFRC when its completion word is popped
+- *(clock)* a restored tree keeps its conversion anchor
+
+### Other
+
+- *(cpu-arm-a64)* fetch through an access cache
+- *(cpu-arm-a64)* let the interpreter's caches see what kind of access they are handed
+- *(cpu-arm-a64)* load from plain memory through the access cache the stores use
+- *(cpu-arm)* let the A-profile caches see what kind of access they are handed
+- *(cpu-arm)* fetch through an access cache on the A-profile core
+- *(cpu-arm)* load from plain memory through the A-profile core's access cache
+- *(cpu-arm-v7m)* make the common load and store without the frame of the full one
+- *(cpu-arm-v7m)* load from plain memory through the access cache the stores use
+- *(bench)* what a timer read costs now, and why no other device was moved
+- *(dev-tim)* let a running timer take itself to the tick an access is at
+- *(sched)* tell a device where a catch-up would put it, and let it go there itself
+- *(dev-tim)* advance between two events by arithmetic, and drive nothing
+- *(bench)* say where a read of a running timer's counter goes
+- *(jit)* name the alloc items the engine tests use without std
+- *(cpu-x86)* run a budget under one lock on a core with a local APIC
+- *(cpu-x86)* measure what a wired local APIC costs an interpreted instruction
+- *(cpu-arm-a64)* state what the boundary shortcut measured, and where DCZID_EL0 stands at EL0
+- *(cpu-riscv)* name the fixture type the two-plans test iterates over
+- *(jit)* take the load plan and the store plan in one call
+- *(jit)* answer a block boundary that changed nothing without admitting it again
+- *(jit)* let a compiled exit store its own registers on the a64 and riscv hosts
+- *(float)* let the fuzz target accept ARM's flushed underflow
+- *(cpu-x86)* do not link a private item from Tlb::data_hit
+- *(cpu-x86)* send an integer instruction straight to the integer match
+- *(cpu-x86)* make an operand load and an operand store one body each
+- *(cpu-x86)* let a remembered decode carry what follows from it
+- *(cpu-x86)* load the NMI latch before swapping it
+- *(cpu-x86)* store into plain RAM through an AccessCache
+- *(cpu-x86)* answer a data-TLB hit from an inlined probe
+- *(cpu-x86)* remember decodes, keyed on the instruction's own bytes
+- *(cpu-x86)* interpret a whole budget under one lock and one Exec
+- *(cpu-x86)* let x86_dispatch --interp run one column at a time
+- *(cpu-x86)* give x86_dispatch an interpreter-only table over three worlds
+- ignore the per-agent target-* build directories
+- *(space)* serve a repeating window through AccessCache, a period at a time
+- *(space)* resolve a direct span inside one period of a repeating window
+- *(space)* say that one AccessCache serves a core's fetches, loads and stores
+- *(space)* remember the stretch between spans an AccessCache was last turned away from
+- *(space)* record who reads the dirty log and what a per-master page memo measured
+- *(space)* put ReadCache's slots in sets of two
+- *(space)* key a ReadCache slot on its page, not on who asked first
+- *(space)* give AccessCache a second load memo, for loads from two regions by turns
+- *(space)* remember the span each kind of access hit last in AccessCache
+- *(space)* select one bench case exactly, for an instruction count
+- *(dev-stm32)* move seven more devices onto the lazy link
+- *(bench)* time a loop that reads a running timer
+- *(cpu-arm-v7m)* store to plain RAM through the core's own access cache
+- *(sched)* let a caught-up device answer an access without a lock
+- *(cpu-m68k)* mask a bus address inline and fetch without the operand checks
+- *(cpu-m68k)* swap the reset and level-seven latches only when one is set
+- *(cpu-m68k)* store to plain RAM through the space's AccessCache
+- *(cpu-m68k)* load operands through a second ReadCache
+- *(cpu-m68k)* fetch the instruction stream through the space's ReadCache
+- *(cpu-m68k)* hold the session lock and one Exec across a budget
+- *(cpu-m68k)* memoise the 680x0 decoder on the opcode word
+- *(cpu-m68k)* a throughput benchmark for the 680x0 interpreter
+
 ## [0.0.19](https://github.com/KarpelesLab/rsemu/compare/v0.0.18...v0.0.19) - 2026-11-30
 
 ### Added
