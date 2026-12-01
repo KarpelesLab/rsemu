@@ -423,3 +423,64 @@ fn a_restored_machine_maps_what_its_registers_say() {
         );
     }
 }
+
+/// The catalog board under the real boot ROM and pico-sdk firmware, where the
+/// corpus has been fetched (`RSEMU_RP2350_DIR`): a machine restored from a
+/// snapshot taken anywhere — in the ROM's flash probing, where direct mode
+/// comes and goes, in the image's start, in its loops — is in the state that
+/// was saved and goes on exactly as the one that was never stopped. What is
+/// mapped is not in the snapshot, so this is the registers being enough to
+/// work it out from.
+///
+/// `system` and `resets` are not in the list: restored some 90 ms in, each
+/// goes on differently from the machine that was never stopped, and did so
+/// before the QMI mapped anything (the same test on the commit before that
+/// fails at the same slice). That is a defect of its own, whose cause has
+/// not been looked for, and not this test's subject.
+#[cfg(feature = "machine-rp2350a")]
+#[test]
+fn the_catalog_board_resumes_from_a_snapshot_taken_anywhere() {
+    let Some(dir) = std::env::var_os("RSEMU_RP2350_DIR").map(std::path::PathBuf::from) else {
+        eprintln!("RSEMU_RP2350_DIR is not set: skipped");
+        return;
+    };
+    let rom = std::fs::read(dir.join("bootrom-a2/bootrom-combined.bin")).expect("the A2 ROM");
+    let build = |firmware: &[u8]| -> Machine {
+        let entry = catalog::machine("rp2350a").expect("this build ships the board");
+        let mut options = catalog::build_options().expect("the catalog agrees with itself");
+        options.realize.media.insert("bootrom", rom.clone());
+        options.realize.media.insert("firmware", firmware.to_vec());
+        let registry = catalog::registry().expect("a registry");
+        rsemu::machine::build(entry.name, entry.source, &registry, &options)
+            .unwrap_or_else(|e| panic!("rp2350a does not realize: {e}"))
+    };
+    let hash = |m: &Machine| m.state_hash().expect("deterministic");
+    for name in ["hello", "timing", "perf_busy"] {
+        let firmware = std::fs::read(dir.join(format!("build-sdk/{name}.bin"))).expect(name);
+        let mut straight = build(&firmware);
+        // Slices that fall inside rounds, for half a second.
+        for n in 0..40u64 {
+            straight
+                .run_for(GlobalTime::from_nanos(9_870_000 + 1_000 * n))
+                .expect("it runs");
+            let mut resumed = build(&firmware);
+            resumed
+                .load(&straight.save().expect("it saves"))
+                .expect("it loads");
+            assert_eq!(
+                hash(&straight),
+                hash(&resumed),
+                "{name}: as saved, slice {n}"
+            );
+            for m in [&mut straight, &mut resumed] {
+                m.run_for(GlobalTime::from_nanos(3_333_000))
+                    .expect("it runs");
+            }
+            assert_eq!(
+                hash(&straight),
+                hash(&resumed),
+                "{name}: 3 ms on, slice {n}"
+            );
+        }
+    }
+}
