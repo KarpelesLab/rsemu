@@ -8,6 +8,7 @@
 //! | --- | --- | --- |
 //! | [`absent`] | `rp.absent` | a block on the die and not in this model: reads zero, ignores writes |
 //! | [`adc`] | `rp.adc` | the ADC: 96-cycle conversions of host-set levels, free-running pacing, the sample FIFO, its interrupt and DREQ, the temperature sensor |
+//! | [`pwm`] | `rp.pwm` | the PWM block: 12 slices counting clk_sys through their fractional dividers, phase-correct mode, the wrap interrupts |
 //! | [`alias`] | — | the atomic XOR/SET/CLR register aliases and narrow-access rules every block shares |
 //! | [`clksrc`] | — | how the four clock blocks share their output rates |
 //! | [`clocks`] | `rp.clocks` | the clock generators: muxes, dividers, `SELECTED`, the frequency counter; re-rates the machine's `clock` objects |
@@ -108,6 +109,7 @@ macro_rules! classes {
 classes! {
     absent,
     adc,
+    pwm,
     powman,
     bootram,
     otp,
