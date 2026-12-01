@@ -47,6 +47,7 @@ target_link_libraries(dma_pwm_adc pico_stdlib hardware_dma hardware_pwm hardware
 pico_enable_stdio_uart(dma_pwm_adc 1)
 pico_enable_stdio_usb(dma_pwm_adc 0)
 pico_add_extra_outputs(dma_pwm_adc)
+
 # tests/rp2350_pio.rs. The programs in pio.pio go through the SDK's own
 # pioasm. Like `bus`, GPIO setup goes through the SIO registers.
 add_executable(pio pio.c)

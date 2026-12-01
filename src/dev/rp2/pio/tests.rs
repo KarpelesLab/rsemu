@@ -858,8 +858,8 @@ fn neighbouring_blocks_share_flags_and_start_together() {
     load(&pio0, &[irq_set(IRQ_NEXT | 3), irq_set(IRQ_PREV | 5), jmp(ALWAYS, 2)]);
     // PIO1 waits for its own flag 3; PIO2 waits for PIO0's flag 0 ("next",
     // wrapping) and then reads PIO1's flag ("prev") through STATUS.
-    load(&pio1, &[wait(1, W_IRQ, 3), set(X, 1), irq_set(IRQ_PREV | 0), jmp(ALWAYS, 3)]);
-    load(&pio2, &[wait(1, W_IRQ, IRQ_NEXT | 0), set(X, 2), jmp(ALWAYS, 2)]);
+    load(&pio1, &[wait(1, W_IRQ, 3), set(X, 1), irq_set(IRQ_PREV), jmp(ALWAYS, 3)]);
+    load(&pio2, &[wait(1, W_IRQ, IRQ_NEXT), set(X, 2), jmp(ALWAYS, 2)]);
     // One write to PIO1's CTRL starts SM0 of all three on the same cycle.
     wr(&pio1, CTRL, 1 | (1 << 16) | (1 << 20) | (1 << 24) | (1 << 26));
     assert_eq!((rd(&pio0, CTRL), rd(&pio1, CTRL), rd(&pio2, CTRL)), (1, 1, 1));

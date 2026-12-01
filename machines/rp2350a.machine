@@ -313,6 +313,15 @@ machine "rp2350a" {
   wire uart1.tx-dreq -> dma.dreq30   # DREQ_UART1_TX
   wire uart1.rx-dreq -> dma.dreq31   # DREQ_UART1_RX
   wire adc.dreq      -> dma.dreq48   # DREQ_ADC
+  # DREQ_PIO0_TX0..3 = 0..3, DREQ_PIO0_RX0..3 = 4..7, then PIO1 and PIO2.
+  for n in 0..4 {
+    wire pio0.tx-dreq${n} -> dma.dreq${n}
+    wire pio0.rx-dreq${n} -> dma.dreq${n + 4}
+    wire pio1.tx-dreq${n} -> dma.dreq${n + 8}
+    wire pio1.rx-dreq${n} -> dma.dreq${n + 12}
+    wire pio2.tx-dreq${n} -> dma.dreq${n + 16}
+    wire pio2.rx-dreq${n} -> dma.dreq${n + 20}
+  }
   wire spi0.tx-dreq -> dma.dreq24   # DREQ_SPI0_TX
   wire spi0.rx-dreq -> dma.dreq25   # DREQ_SPI0_RX
   wire spi1.tx-dreq -> dma.dreq26   # DREQ_SPI1_TX
