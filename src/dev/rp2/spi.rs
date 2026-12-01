@@ -1,0 +1,1397 @@
+//! An RP2350 SPI controller (`SPI0`, `SPI1`; datasheet §12.3).
+//!
+//! The RP2350's SPI is an ARM PrimeCell Synchronous Serial Port, PL022 —
+//! the block Arm DDI 0194 describes — behind the same bus interposer the
+//! UARTs sit behind. This is that block as a master on [`crate::bus::spi`].
+//!
+//! # Registers
+//!
+//! | Offset | Name | Reset | |
+//! | --- | --- | --- | --- |
+//! | `0x000` | `SSPCR0` | `0` | `DSS` (frame bits − 1), `FRF`, `SPO`, `SPH`, `SCR` |
+//! | `0x004` | `SSPCR1` | `0` | `LBM`, `SSE`, `MS`, `SOD` |
+//! | `0x008` | `SSPDR` | — | a write pushes the TX FIFO, a read pops the RX FIFO |
+//! | `0x00c` | `SSPSR` | `0x3` | `TFE`, `TNF`, `RNE`, `RFF`, `BSY` |
+//! | `0x010` | `SSPCPSR` | `0` | `CPSDVSR`; bit 0 reads zero |
+//! | `0x014` | `SSPIMSC` | `0` | `RORIM`, `RTIM`, `RXIM`, `TXIM` |
+//! | `0x018` | `SSPRIS` | `0x8` | the same four, raw |
+//! | `0x01c` | `SSPMIS` | `0` | `SSPRIS & SSPIMSC` |
+//! | `0x020` | `SSPICR` | `0` | write one to clear `RORIC`, `RTIC` |
+//! | `0x024` | `SSPDMACR` | `0` | `RXDMAE`, `TXDMAE` |
+//! | `0xfe0`… | `SSPPERIPHID0-3`, `SSPPCELLID0-3` | | `0x22 0x10 0x34 0x00`, `0x0d 0xf0 0x05 0xb1` |
+//!
+//! Both FIFOs are eight frames deep. Every other offset reads zero and
+//! ignores writes.
+//!
+//! # The bus interposer (datasheet §2.1.3)
+//!
+//! As for [`uart`](super::uart): an XOR/SET/CLR alias write is a read of the
+//! register, the operation, and a write back, and the read half is made
+//! without side effects — an alias write to `SSPDR` does not pop the receive
+//! FIFO on its way to transmitting. `SSPICR` reads zero, so the SET alias
+//! clears the interrupts written and the CLR alias clears none. pico-sdk
+//! reaches `SSPCR0`, `SSPCR1` and `SSPDMACR` through aliases
+//! (`hw_set_bits`/`hw_clear_bits`/`hw_write_masked`), where the sequence is
+//! exact.
+//!
+//! # Time
+//!
+//! The object's `clock` is clk_peri, and a frame costs
+//! `(DSS + 1) × CPSDVSR × (1 + SCR)` of its ticks — the PL022's bit rate is
+//! `SSPCLK / (CPSDVSR × (1 + SCR))`. The link to the targets is
+//! transactional: **the whole word is exchanged with the selected target at
+//! the moment its frame starts shifting, and the received word enters the RX
+//! FIFO one frame time later.** Between the two `BSY` is set, and the next
+//! frame starts exactly where the last one ended for as long as the TX FIFO
+//! supplies one.
+//!
+//! That is the choice `stm32.spi` (`dev::stm32::spi`) makes and for its
+//! reason: firmware polls `BSY`/`TNF`/`RNE`, a FIFO only fills up if frames
+//! take time, the receive timeout is a number of bit periods, and the frame
+//! output below is a function of whether frames are back to back. An
+//! instantaneous model answers the blocking SDK calls and gets all four of
+//! those wrong. `CPSDVSR` below 2 — its reset value is zero, where the
+//! hardware has no bit clock at all — is counted as 2 so that a frame always
+//! ends.
+//!
+//! No `SCK`/`MOSI`/`MISO` wires exist ([`Link::Wired`](crate::bus::spi::Link)
+//! is not offered), and nothing is routed through `rp.io-bank0`:
+//! `gpio_set_function(pin, GPIO_FUNC_SPI)` stores `FUNCSEL` and that is all.
+//! Which pins the bus is on is not something this model knows.
+//!
+//! # Chip select, both ways
+//!
+//! A target is an object on the same named bus (`bus = "spi0"`) with a chip
+//! select number of its own (`cs = N`). What asserts that chip select is a
+//! board's decision, and a board file says it in one of two ways:
+//!
+//! * **A GPIO**, which is what nearly all pico-sdk code does: the controller
+//!   has eight inputs `csn0`…`csn7`, active low as the pin on the part is,
+//!   and a wire into `csnN` selects chip select `N` of this controller's bus
+//!   while it is low.
+//!
+//!   ```text
+//!   object nor "flash.spinor" { size = 1M, bus = "spi0", cs = 0 }
+//!   wire io_bank0.gpio17 -> spi0.csn0 { pull = "up" }
+//!   ```
+//!
+//!   The pull-up is the resistor a board fits for the same reason: until
+//!   firmware drives the pin it floats, and a floating wire reads low.
+//!
+//! * **`SSPFSS`**, the PL022's own frame output, when a pin has the SPI CSn
+//!   function: `cs = N` on the controller names the chip select it drives.
+//!   In Motorola format with `SPH` clear it is low for each frame and
+//!   *pulsed high between consecutive frames*; with `SPH` set it stays low
+//!   while frames are back to back and rises when the TX FIFO runs dry
+//!   (DDI 0194 §2.4.6–2.4.9). The first is why most parts cannot be driven
+//!   by it in mode 0, and it is modelled as it is. Without `cs` the frame
+//!   output goes nowhere, as on a board that has not muxed it to a pin.
+//!
+//! A bus has one chip select asserted at a time, so the two must not be
+//! mixed within one transfer; on different transfers they coexist.
+//!
+//! A frame is one bus word of `DSS + 1` bits whatever the target's own
+//! format says; `SPO`/`SPH` are not checked against it.
+//!
+//! # Interrupts and DMA requests
+//!
+//! `irq` is `SSPMIS != 0`. `TXRIS` is the TX FIFO at or below half full —
+//! set at reset — and `RXRIS` the RX FIFO at or above it. `RORRIS` latches
+//! when a frame completes into a full RX FIFO (the frame is dropped, the
+//! FIFO keeps what it had); `RTRIS` rises when the RX FIFO has held data for
+//! 32 bit periods with no frame in flight and falls when the FIFO is emptied
+//! or a new frame arrives.
+//!
+//! `tx-dreq` is high while `TXDMAE` is set and the TX FIFO has room;
+//! `rx-dreq` while `RXDMAE` is set and the RX FIFO holds a frame. Both are
+//! levels.
+//!
+//! # Not modelled
+//!
+//! * **Slave mode** (`SSPCR1.MS`): the registers hold what is written and no
+//!   frame ever starts or arrives; `SOD` is storage.
+//! * The TI and Microwire frame formats (`FRF` ≠ 0): frames move as in
+//!   Motorola format and `SSPFSS` behaves as with `SPH` clear.
+//! * In loopback (`LBM`) the transmit shifter feeds the receive shifter and
+//!   nothing reaches the bus or `SSPFSS`.
+//! * The RESETS line is not wired (see [`resets`](super::resets)):
+//!   `spi_init`'s reset/unreset leaves the registers as they were.
+//! * Clearing `SSE` mid-frame lets that frame finish and starts no other;
+//!   the FIFOs keep their contents.
+//!
+//! Sources: Arm DDI 0194 (PrimeCell SSP PL022 TRM) and the RP2350 datasheet
+//! §12.3, which reproduces its register descriptions, and §2.1.3 for the
+//! interposer; pico-sdk `hardware/regs/spi.h` and `hardware_spi/spi.c`
+//! (BSD-3-Clause) for the reset values and for what firmware polls. No
+//! emulator source of any licence was consulted.
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::ToString;
+use alloc::sync::{Arc, Weak};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::bus::spi::{ChipSelect, MAX_CHIP_SELECTS, SpiBus, buses};
+use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::core::error::{BusError, Error, Result};
+use crate::core::props::{Props, ValueKind};
+use crate::core::sched::{LazyHandle, LazyLink};
+use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
+use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
+use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
+use crate::machine::Instance;
+use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
+
+const CLASS_NAME: &str = "rp.spi";
+
+const STATE_VERSION: u32 = 1;
+
+/// The name of the interrupt output, `SSPINTR`.
+pub const IRQ_PIN: &str = "irq";
+/// The name of the transmit DMA request output: `TXDMAE` and room in the TX
+/// FIFO.
+pub const TX_DREQ_PIN: &str = "tx-dreq";
+/// The name of the receive DMA request output: `RXDMAE` and a frame in the
+/// RX FIFO.
+pub const RX_DREQ_PIN: &str = "rx-dreq";
+/// The prefix of the eight active-low chip-select inputs, `csn0`…`csn7`.
+pub const CSN_PREFIX: &str = "csn";
+
+const SSPCR0: u64 = 0x000;
+const SSPCR1: u64 = 0x004;
+const SSPDR: u64 = 0x008;
+const SSPSR: u64 = 0x00c;
+const SSPCPSR: u64 = 0x010;
+const SSPIMSC: u64 = 0x014;
+const SSPRIS: u64 = 0x018;
+const SSPMIS: u64 = 0x01c;
+const SSPICR: u64 = 0x020;
+const SSPDMACR: u64 = 0x024;
+const SSPPERIPHID0: u64 = 0xfe0;
+
+/// `SSPPERIPHID0-3` then `SSPPCELLID0-3`, as the RP2350 listing gives them.
+const IDS: [u32; 8] = [0x22, 0x10, 0x34, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
+
+const CR0_FRF_SHIFT: u32 = 4;
+const CR0_SPH: u32 = 1 << 7;
+const CR0_SCR_SHIFT: u32 = 8;
+
+const CR1_LBM: u32 = 1 << 0;
+const CR1_SSE: u32 = 1 << 1;
+const CR1_MS: u32 = 1 << 2;
+
+const SR_TFE: u32 = 1 << 0;
+const SR_TNF: u32 = 1 << 1;
+const SR_RNE: u32 = 1 << 2;
+const SR_RFF: u32 = 1 << 3;
+const SR_BSY: u32 = 1 << 4;
+
+const INT_ROR: u32 = 1 << 0;
+const INT_RT: u32 = 1 << 1;
+const INT_RX: u32 = 1 << 2;
+const INT_TX: u32 = 1 << 3;
+
+const DMACR_RXDMAE: u32 = 1 << 0;
+const DMACR_TXDMAE: u32 = 1 << 1;
+
+/// Both FIFOs' depth, in frames.
+const FIFO_DEPTH: usize = 8;
+/// The level `TXRIS` and `RXRIS` trip at: half.
+const FIFO_HALF: usize = FIFO_DEPTH / 2;
+/// How many bit periods of idleness raise the receive timeout.
+const TIMEOUT_BITS: u64 = 32;
+
+/// "No deadline".
+const NEVER: u64 = u64::MAX;
+
+/// A frame being shifted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frame {
+    /// The tick its last bit is sampled on.
+    done_at: u64,
+    /// What came back, once the exchange with the bus has been made.
+    miso: Option<u16>,
+}
+
+/// Everything the guest can see or change, plus the device's place in time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct State {
+    cr0: u32,
+    cr1: u32,
+    cpsr: u32,
+    imsc: u32,
+    dmacr: u32,
+    /// `RORRIS`.
+    ror: bool,
+    /// `RTRIS`.
+    rt: bool,
+    tx: VecDeque<u16>,
+    rx: VecDeque<u16>,
+    frame: Option<Frame>,
+    /// When the receive timeout expires, or [`NEVER`].
+    rt_at: u64,
+    /// Whether `SSPFSS` is asserted.
+    fss_low: bool,
+    /// Which `csnN` inputs are low.
+    csn_low: u8,
+    /// Where the frame that follows a completed one starts. Only ever set
+    /// inside one catch-up, so it is not in a snapshot.
+    chain_at: Option<u64>,
+    /// The tick this device has been advanced to.
+    tick: u64,
+}
+
+/// What the engine needs done outside the state lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Nothing more can happen at this tick.
+    Idle,
+    /// A frame started: exchange `mosi` with the bus, asserting `SSPFSS`
+    /// first if `select`.
+    Begin { mosi: u16, mask: u16, select: bool },
+    /// `SSPFSS` rose.
+    Release,
+}
+
+impl State {
+    fn power_on() -> State {
+        State {
+            cr0: 0,
+            cr1: 0,
+            cpsr: 0,
+            imsc: 0,
+            dmacr: 0,
+            ror: false,
+            rt: false,
+            tx: VecDeque::with_capacity(FIFO_DEPTH),
+            rx: VecDeque::with_capacity(FIFO_DEPTH),
+            frame: None,
+            rt_at: NEVER,
+            fss_low: false,
+            csn_low: 0,
+            chain_at: None,
+            tick: 0,
+        }
+    }
+
+    /// Bits in a frame: `DSS + 1`.
+    fn bits(&self) -> u32 {
+        (self.cr0 & 0xf) + 1
+    }
+
+    fn mask(&self) -> u16 {
+        ((1u32 << self.bits()) - 1) as u16
+    }
+
+    /// One bit period in ticks of clk_peri: `CPSDVSR × (1 + SCR)`.
+    fn bit_ticks(&self) -> u64 {
+        let prescale = u64::from(self.cpsr).max(2);
+        prescale * (1 + u64::from((self.cr0 >> CR0_SCR_SHIFT) & 0xff))
+    }
+
+    /// Enabled, and a master.
+    fn running(&self) -> bool {
+        self.cr1 & CR1_SSE != 0 && self.cr1 & CR1_MS == 0
+    }
+
+    /// Whether `SSPFSS` stays low between back-to-back frames: Motorola
+    /// format with `SPH` set.
+    fn continuous(&self) -> bool {
+        (self.cr0 >> CR0_FRF_SHIFT) & 3 == 0 && self.cr0 & CR0_SPH != 0
+    }
+
+    fn ris(&self) -> u32 {
+        let mut ris = 0;
+        if self.ror {
+            ris |= INT_ROR;
+        }
+        if self.rt {
+            ris |= INT_RT;
+        }
+        if self.rx.len() >= FIFO_HALF {
+            ris |= INT_RX;
+        }
+        if self.tx.len() <= FIFO_HALF {
+            ris |= INT_TX;
+        }
+        ris
+    }
+
+    fn sr(&self) -> u32 {
+        let mut sr = 0;
+        if self.tx.is_empty() {
+            sr |= SR_TFE;
+        }
+        if self.tx.len() < FIFO_DEPTH {
+            sr |= SR_TNF;
+        }
+        if !self.rx.is_empty() {
+            sr |= SR_RNE;
+        }
+        if self.rx.len() == FIFO_DEPTH {
+            sr |= SR_RFF;
+        }
+        // DDI 0194: "transmitting and/or receiving a frame or the transmit
+        // FIFO is not empty".
+        if self.frame.is_some() || !self.tx.is_empty() {
+            sr |= SR_BSY;
+        }
+        sr
+    }
+
+    /// Run the engine as far as it goes at `self.tick` without an outward
+    /// call. `has_fss` is whether `SSPFSS` reaches a chip select.
+    fn step(&mut self, has_fss: bool) -> Step {
+        loop {
+            if let Some(frame) = self.frame {
+                let Some(miso) = frame.miso else {
+                    // The exchange for this frame is being made elsewhere.
+                    return Step::Idle;
+                };
+                if frame.done_at > self.tick {
+                    return Step::Idle;
+                }
+                self.frame = None;
+                if self.rx.len() < FIFO_DEPTH {
+                    self.rx.push_back(miso);
+                } else {
+                    self.ror = true;
+                }
+                // New data restarts the timeout.
+                self.rt = false;
+                self.rt_at = frame
+                    .done_at
+                    .saturating_add(TIMEOUT_BITS * self.bit_ticks());
+                self.chain_at = Some(frame.done_at);
+            }
+            let more = self.running() && !self.tx.is_empty();
+            if self.fss_low && !(more && self.continuous()) {
+                self.fss_low = false;
+                return Step::Release;
+            }
+            if !more {
+                self.chain_at = None;
+                return Step::Idle;
+            }
+            let start = self.chain_at.take().unwrap_or(self.tick);
+            let mask = self.mask();
+            let mosi = self.tx.pop_front().unwrap_or(0) & mask;
+            let done_at = start.saturating_add(u64::from(self.bits()) * self.bit_ticks());
+            if self.cr1 & CR1_LBM != 0 {
+                self.frame = Some(Frame {
+                    done_at,
+                    miso: Some(mosi),
+                });
+                continue;
+            }
+            self.frame = Some(Frame {
+                done_at,
+                miso: None,
+            });
+            let select = has_fss && !self.fss_low;
+            self.fss_low = has_fss;
+            return Step::Begin { mosi, mask, select };
+        }
+    }
+
+    /// The receive timeout, if its moment has come.
+    fn check_timeout(&mut self) {
+        if self.rt_at <= self.tick {
+            if !self.rx.is_empty() && self.frame.is_none() {
+                self.rt = true;
+            }
+            self.rt_at = NEVER;
+        }
+    }
+
+    fn read(&mut self, offset: u64, debug: bool) -> u32 {
+        match offset {
+            SSPCR0 => self.cr0,
+            SSPCR1 => self.cr1,
+            SSPDR => {
+                if debug {
+                    return u32::from(self.rx.front().copied().unwrap_or(0));
+                }
+                let word = self.rx.pop_front().unwrap_or(0);
+                if self.rx.is_empty() {
+                    self.rt = false;
+                    self.rt_at = NEVER;
+                }
+                u32::from(word)
+            }
+            SSPSR => self.sr(),
+            SSPCPSR => self.cpsr,
+            SSPIMSC => self.imsc,
+            SSPRIS => self.ris(),
+            SSPMIS => self.ris() & self.imsc,
+            SSPDMACR => self.dmacr,
+            SSPPERIPHID0..=0xffc => IDS[((offset - SSPPERIPHID0) / 4) as usize],
+            // SSPICR is write-only; the rest are holes and the test registers.
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, offset: u64, value: u32) {
+        match offset {
+            SSPCR0 => self.cr0 = value & 0xffff,
+            SSPCR1 => self.cr1 = value & 0xf,
+            SSPDR => {
+                // A write to a full FIFO is ignored.
+                if self.tx.len() < FIFO_DEPTH {
+                    self.tx.push_back(value as u16);
+                }
+            }
+            // "The least significant bit always returns zero on reads."
+            SSPCPSR => self.cpsr = value & 0xfe,
+            SSPIMSC => self.imsc = value & 0xf,
+            SSPICR => {
+                if value & INT_ROR != 0 {
+                    self.ror = false;
+                }
+                if value & INT_RT != 0 {
+                    self.rt = false;
+                }
+            }
+            SSPDMACR => self.dmacr = value & 0x3,
+            _ => {}
+        }
+    }
+}
+
+/// The three outputs, once a board connects them.
+#[derive(Debug, Default)]
+struct Outputs {
+    irq: Option<WireSource>,
+    tx_dreq: Option<WireSource>,
+    rx_dreq: Option<WireSource>,
+}
+
+/// The register block and the engine behind it.
+struct Shared {
+    state: Mutex<State>,
+    bus: Arc<SpiBus>,
+    /// The chip select `SSPFSS` asserts, if a board gave it one.
+    cs: Option<ChipSelect>,
+    outputs: Mutex<Outputs>,
+    /// The `csnN` pins handed out; a net holds its sinks weakly.
+    pins: Mutex<Vec<Arc<CsPin>>>,
+    /// The lock-free half of the lazy contract.
+    tick: AtomicU64,
+    next_event: AtomicU64,
+    lazy: LazyLink,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Shared");
+        s.field("cs", &self.cs);
+        match self.state.try_lock() {
+            Some(state) => s.field("state", &*state),
+            None => s.field("state", &"<locked>"),
+        };
+        s.finish()
+    }
+}
+
+impl Shared {
+    fn next_event_tick(&self) -> Option<u64> {
+        match self.next_event.load(Ordering::Relaxed) {
+            NEVER => None,
+            at => Some(at),
+        }
+    }
+
+    /// Republish what the lock-free lazy surface reads.
+    fn republish(&self, state: &State) {
+        self.tick.store(state.tick, Ordering::Relaxed);
+        let frame = state
+            .frame
+            .filter(|f| f.miso.is_some())
+            .map_or(NEVER, |f| f.done_at);
+        let next = frame.min(state.rt_at);
+        self.next_event.store(
+            if next > state.tick { next } else { NEVER },
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Drive the three outputs from the state. **No lock held.**
+    fn refresh_outputs(&self) {
+        let (irq, tx, rx) = {
+            let state = self.state.lock();
+            (
+                state.ris() & state.imsc != 0,
+                state.dmacr & DMACR_TXDMAE != 0 && state.tx.len() < FIFO_DEPTH,
+                state.dmacr & DMACR_RXDMAE != 0 && !state.rx.is_empty(),
+            )
+        };
+        let (irq_pin, tx_pin, rx_pin) = {
+            let outputs = self.outputs.lock();
+            (
+                outputs.irq.clone(),
+                outputs.tx_dreq.clone(),
+                outputs.rx_dreq.clone(),
+            )
+        };
+        for (pin, level) in [(irq_pin, irq), (tx_pin, tx), (rx_pin, rx)] {
+            if let Some(pin) = pin {
+                pin.set(Level::from_bool(level));
+            }
+        }
+    }
+
+    /// `SSPFSS` rose: let go of the chip select if it is still ours.
+    fn release_fss(&self) {
+        if self.cs.is_some() && self.bus.selected() == self.cs {
+            self.bus.select(None);
+        }
+    }
+
+    /// Run the engine up to the tick the state stands at. **No lock held**:
+    /// the exchange with the bus is an outward call.
+    fn pump(&self) {
+        loop {
+            let step = self.state.lock().step(self.cs.is_some());
+            match step {
+                Step::Idle => break,
+                Step::Release => self.release_fss(),
+                Step::Begin { mosi, mask, select } => {
+                    if select {
+                        self.bus.select(self.cs);
+                    }
+                    let miso = self.bus.transfer(u32::from(mosi)) as u16 & mask;
+                    let mut state = self.state.lock();
+                    if let Some(frame) = &mut state.frame
+                        && frame.miso.is_none()
+                    {
+                        frame.miso = Some(miso);
+                    }
+                }
+            }
+        }
+        {
+            let mut state = self.state.lock();
+            state.check_timeout();
+            self.republish(&state);
+        }
+        self.refresh_outputs();
+    }
+
+    fn advance_to(&self, tick: u64) {
+        {
+            let mut state = self.state.lock();
+            if tick <= state.tick {
+                return;
+            }
+            state.tick = tick;
+        }
+        self.pump();
+    }
+
+    /// A `csnN` input moved.
+    fn chip_select(&self, index: u8, low: bool) {
+        // Frames that were due to start before this edge start first.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        let moved = {
+            let mut state = self.state.lock();
+            let bit = 1u8 << index;
+            let was = state.csn_low & bit != 0;
+            if low {
+                state.csn_low |= bit;
+            } else {
+                state.csn_low &= !bit;
+            }
+            was != low
+        };
+        if !moved {
+            return;
+        }
+        let cs = ChipSelect(index);
+        if low {
+            self.bus.select(Some(cs));
+        } else if self.bus.selected() == Some(cs) {
+            self.bus.select(None);
+        }
+    }
+}
+
+impl RegBlock for Shared {
+    fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
+        if attrs.debug {
+            // Answered from where the device stands; a debug read changes
+            // nothing.
+            return Ok(self.state.lock().read(offset, true));
+        }
+        self.lazy.sync(self.tick.load(Ordering::Relaxed));
+        let value = {
+            let mut state = self.state.lock();
+            let value = state.read(offset, false);
+            self.republish(&state);
+            value
+        };
+        self.refresh_outputs();
+        self.lazy.settle(self.next_event_tick());
+        Ok(value)
+    }
+
+    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
+        if attrs.debug {
+            // A debug write could start a frame; refused rather than guessed.
+            return Err(BusError::BadAccess);
+        }
+        self.lazy.sync(self.tick.load(Ordering::Relaxed));
+        {
+            let mut state = self.state.lock();
+            let value = match op {
+                AliasOp::Write => wdata,
+                // The interposer's read-modify-write, its read half without
+                // side effects: see the module docs.
+                _ => op.apply(state.read(offset, true), wdata),
+            };
+            state.write(offset, value);
+        }
+        self.pump();
+        self.lazy.settle(self.next_event_tick());
+        Ok(())
+    }
+}
+
+/// One `csnN` input, as something a wire can drive. Holds its device weakly:
+/// the device owns the pin.
+#[derive(Debug)]
+struct CsPin {
+    owner: Weak<Shared>,
+    index: u8,
+    inputs: FanIn,
+}
+
+impl WireSink for CsPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.inputs.set(src, level);
+        let low = self.inputs.resolve(Resolve::Or).is_low();
+        if let Some(owner) = self.owner.upgrade() {
+            owner.chip_select(self.index, low);
+        }
+    }
+}
+
+/// An RP2350 SPI controller: a PL022 master on a named SPI bus.
+#[derive(Debug)]
+pub struct Spi {
+    shared: Arc<Shared>,
+    region: RegionRef,
+}
+
+impl Spi {
+    /// Validate `props` and build the device.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Property`] for an unknown, missing or out-of-range property.
+    pub fn new(props: &Props) -> Result<Spi> {
+        let mut r = props.reader();
+        let bus_name = r.require_str("bus")?.to_string();
+        let cs = match r.optional::<u64>("cs")? {
+            None => None,
+            Some(n) if n < MAX_CHIP_SELECTS as u64 => Some(ChipSelect(n as u8)),
+            Some(n) => {
+                return Err(Error::Property(format!(
+                    "`cs` is {n}; an SPI bus routes {MAX_CHIP_SELECTS} chip selects"
+                )));
+            }
+        };
+        r.finish()?;
+        Ok(Spi::with_bus(buses::attach(props, &bus_name)?, cs))
+    }
+
+    /// A controller on a bus the caller already holds, with `SSPFSS` on
+    /// chip select `cs` if there is one.
+    #[must_use]
+    pub fn with_bus(bus: Arc<SpiBus>, cs: Option<ChipSelect>) -> Spi {
+        let shared = Arc::new(Shared {
+            state: Mutex::with_rank(LockRank::DEVICE, State::power_on()),
+            bus,
+            cs,
+            outputs: Mutex::with_rank(LockRank::WIRE, Outputs::default()),
+            pins: Mutex::with_rank(LockRank::WIRE, Vec::new()),
+            tick: AtomicU64::new(0),
+            next_event: AtomicU64::new(NEVER),
+            lazy: LazyLink::new(),
+        });
+        let region = Arc::new(Region::io(
+            "spi",
+            BLOCK_BYTES,
+            Arc::new(Aliased(Arc::clone(&shared))),
+        ));
+        Spi { shared, region }
+    }
+
+    /// The bus this controller is the master of.
+    #[must_use]
+    pub fn bus(&self) -> &Arc<SpiBus> {
+        &self.shared.bus
+    }
+}
+
+impl Device for Spi {
+    fn class(&self) -> &'static DeviceClass {
+        &CLASS
+    }
+
+    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn reset(&self, _kind: ResetKind) {
+        let held = {
+            let mut state = self.shared.state.lock();
+            let held = state.fss_low;
+            // The chip-select inputs are levels other devices drive.
+            *state = State {
+                tick: state.tick,
+                csn_low: state.csn_low,
+                ..State::power_on()
+            };
+            self.shared.republish(&state);
+            held
+        };
+        if held {
+            self.shared.release_fss();
+        }
+        self.shared.refresh_outputs();
+    }
+
+    fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        let state = self.shared.state.lock().clone();
+        for word in [state.cr0, state.cr1, state.cpsr, state.imsc, state.dmacr] {
+            w.write_u32(word)?;
+        }
+        w.write_bool(state.ror)?;
+        w.write_bool(state.rt)?;
+        for fifo in [&state.tx, &state.rx] {
+            w.write_u8(fifo.len() as u8)?;
+            for word in fifo {
+                w.write_u16(*word)?;
+            }
+        }
+        w.write_bool(state.frame.is_some())?;
+        let frame = state.frame.unwrap_or(Frame {
+            done_at: NEVER,
+            miso: None,
+        });
+        w.write_u64(frame.done_at)?;
+        w.write_bool(frame.miso.is_some())?;
+        w.write_u16(frame.miso.unwrap_or(0))?;
+        w.write_u64(state.rt_at)?;
+        w.write_bool(state.fss_low)?;
+        w.write_u8(state.csn_low)?;
+        w.write_u64(state.tick)
+        // The output wires are wiring, not chip state.
+    }
+
+    fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        let mut state = State::power_on();
+        state.cr0 = r.read_u32()? & 0xffff;
+        state.cr1 = r.read_u32()? & 0xf;
+        state.cpsr = r.read_u32()? & 0xfe;
+        state.imsc = r.read_u32()? & 0xf;
+        state.dmacr = r.read_u32()? & 0x3;
+        state.ror = r.read_bool()?;
+        state.rt = r.read_bool()?;
+        for fifo in [&mut state.tx, &mut state.rx] {
+            let len = usize::from(r.read_u8()?);
+            if len > FIFO_DEPTH {
+                return Err(Error::State("an SPI snapshot overfills a FIFO".to_string()));
+            }
+            for _ in 0..len {
+                fifo.push_back(r.read_u16()?);
+            }
+        }
+        let in_flight = r.read_bool()?;
+        let done_at = r.read_u64()?;
+        let exchanged = r.read_bool()?;
+        let miso = r.read_u16()?;
+        // A frame whose exchange was never recorded cannot be resumed; it
+        // completes with the pull-up, as on a bus nothing answers.
+        state.frame = in_flight.then_some(Frame {
+            done_at,
+            miso: Some(if exchanged { miso } else { u16::MAX }),
+        });
+        state.rt_at = r.read_u64()?;
+        state.fss_low = r.read_bool()?;
+        state.csn_low = r.read_u8()?;
+        state.tick = r.read_u64()?;
+        // A chip select is a line this master drives: re-establish it on the
+        // bus, as a level and not an edge (`SpiBus::restore_select`).
+        let select = if state.fss_low {
+            self.shared.cs
+        } else if state.csn_low != 0 {
+            Some(ChipSelect(state.csn_low.trailing_zeros() as u8))
+        } else {
+            None
+        };
+        {
+            let mut held = self.shared.state.lock();
+            *held = state;
+            self.shared.republish(&held);
+        }
+        if select.is_some() {
+            self.shared.bus.restore_select(select);
+        }
+        self.shared.refresh_outputs();
+        Ok(())
+    }
+
+    fn region(&self, name: &str) -> Option<RegionRef> {
+        matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        let index = port_index(port, CSN_PREFIX, MAX_CHIP_SELECTS as u32)?;
+        let pin = Arc::new(CsPin {
+            owner: Arc::downgrade(&self.shared),
+            index: index as u8,
+            inputs: FanIn::new(sources),
+        });
+        self.shared.pins.lock().push(Arc::clone(&pin));
+        Some(SinkPin { sink: pin, line: 0 })
+    }
+
+    fn connect(&self, port: &str, source: WireSource) -> Result<()> {
+        {
+            let mut outputs = self.shared.outputs.lock();
+            match port {
+                IRQ_PIN => outputs.irq = Some(source),
+                TX_DREQ_PIN => outputs.tx_dreq = Some(source),
+                RX_DREQ_PIN => outputs.rx_dreq = Some(source),
+                _ => {
+                    return Err(Error::Config {
+                        at: port.to_string(),
+                        message: format!(
+                            "the SPI drives `{IRQ_PIN}`, `{TX_DREQ_PIN}` and `{RX_DREQ_PIN}`"
+                        ),
+                    });
+                }
+            }
+        }
+        self.shared.refresh_outputs();
+        Ok(())
+    }
+
+    fn announce(&self, port: &str) {
+        if matches!(port, IRQ_PIN | TX_DREQ_PIN | RX_DREQ_PIN) {
+            self.shared.refresh_outputs();
+        }
+    }
+
+    fn is_lazy(&self) -> bool {
+        // A frame ends at a tick, and the guest's poll of `BSY` is what has
+        // to see it end.
+        true
+    }
+
+    fn current_tick(&self) -> u64 {
+        self.shared.tick.load(Ordering::Relaxed)
+    }
+
+    fn advance_to(&self, tick: u64) {
+        self.shared.advance_to(tick);
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        self.shared.next_event_tick()
+    }
+
+    fn attach_lazy(&self, handle: LazyHandle) {
+        self.shared.lazy.attach(handle);
+    }
+}
+
+impl Instance for Spi {}
+
+/// The `rp.spi` device class.
+pub static CLASS: DeviceClass = DeviceClass {
+    name: CLASS_NAME,
+    version: STATE_VERSION,
+    summary: "RP2350 SPI: a PL022 master on a named SPI bus behind the atomic-alias interposer, \
+              with timed frames, GPIO or SSPFSS chip select, the interrupt and DMA requests",
+    properties: &[
+        PropertySpec {
+            name: "bus",
+            kind: ValueKind::Str,
+            required: true,
+            summary: "the named SPI bus this controller is the master of",
+        },
+        PropertySpec {
+            name: "cs",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the chip select SSPFSS asserts, 0 to 7 (default: SSPFSS reaches no pin)",
+        },
+    ],
+    construct: |props| Ok(Box::new(Spi::new(props)?)),
+};
+
+/// Add [`CLASS`] to a registry.
+///
+/// # Errors
+///
+/// If something already claimed the name.
+pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+    registry.add(&CLASS)
+}
+
+/// Bind [`CLASS`] into the machine graph.
+///
+/// # Errors
+///
+/// If the class is already bound.
+pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+    bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Spi::new(props)?)))
+}
+
+/// What the validator should know about `rp.spi`.
+#[must_use]
+pub fn schemas() -> Vec<ClassSchema> {
+    vec![
+        ClassSchema::new(CLASS_NAME)
+            .prop(PropSchema::new("bus", ValueKind::Str).required())
+            .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
+            .region("")
+            .region("regs")
+            .port(IRQ_PIN, PortDir::Out)
+            .port(TX_DREQ_PIN, PortDir::Out)
+            .port(RX_DREQ_PIN, PortDir::Out)
+            .port_bank(CSN_PREFIX, PortDir::In, MAX_CHIP_SELECTS as u32),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::spi::{Format, SpiSlave};
+    use crate::dev::rp2::tickin::probe::watch;
+
+    const XOR: u64 = 0x1000;
+    const SET: u64 = 0x2000;
+    const CLR: u64 = 0x3000;
+
+    /// A target that answers each byte with its complement of the previous
+    /// one and logs what happened to it.
+    #[derive(Debug)]
+    struct Echo {
+        log: Mutex<Vec<Event>>,
+        last: Mutex<u32>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Event {
+        Select(bool),
+        Word(u32),
+    }
+
+    impl Echo {
+        fn new() -> Arc<Echo> {
+            Arc::new(Echo {
+                log: Mutex::with_rank(LockRank::DEVICE, Vec::new()),
+                last: Mutex::with_rank(LockRank::DEVICE, 0xa5),
+            })
+        }
+
+        fn take(&self) -> Vec<Event> {
+            core::mem::take(&mut *self.log.lock())
+        }
+    }
+
+    impl SpiSlave for Echo {
+        fn format(&self) -> Format {
+            Format::DEFAULT
+        }
+        fn select(&self, selected: bool) {
+            self.log.lock().push(Event::Select(selected));
+        }
+        fn transfer(&self, mosi: u32) -> u32 {
+            self.log.lock().push(Event::Word(mosi));
+            core::mem::replace(&mut *self.last.lock(), !mosi & 0xff)
+        }
+    }
+
+    fn board(cs: Option<u8>) -> (Spi, Arc<Echo>) {
+        let bus = Arc::new(SpiBus::new());
+        let echo = Echo::new();
+        bus.attach(ChipSelect(0), Arc::clone(&echo) as Arc<dyn SpiSlave>)
+            .unwrap();
+        (Spi::with_bus(bus, cs.map(ChipSelect)), echo)
+    }
+
+    fn rd(dev: &Spi, offset: u64) -> u32 {
+        dev.shared.read_reg(offset, MemAttrs::DEFAULT).unwrap()
+    }
+
+    fn wr(dev: &Spi, offset: u64, value: u32) {
+        let (reg, op) = AliasOp::split(offset);
+        dev.shared
+            .write_reg(reg, value, op, MemAttrs::DEFAULT)
+            .unwrap();
+    }
+
+    fn tick(dev: &Spi, ticks: u64) {
+        let now = Device::current_tick(dev);
+        Device::advance_to(dev, now + ticks);
+    }
+
+    /// `spi_init(spi, baud)`, register for register, less the RESETS cycle:
+    /// `CPSDVSR` = `prescale`, `SCR` = `postdiv - 1`, 8-bit mode 0, both
+    /// DREQs, `SSE`.
+    fn spi_init(dev: &Spi, prescale: u32, postdiv: u32) {
+        let sse = rd(dev, SSPCR1) & CR1_SSE;
+        wr(dev, CLR + SSPCR1, CR1_SSE);
+        wr(dev, SSPCPSR, prescale);
+        // hw_write_masked(cr0, (postdiv - 1) << 8, SCR)
+        wr(
+            dev,
+            XOR + SSPCR0,
+            (rd(dev, SSPCR0) ^ ((postdiv - 1) << 8)) & 0xff00,
+        );
+        wr(dev, SET + SSPCR1, sse);
+        // spi_set_format(8, 0, 0)
+        wr(dev, XOR + SSPCR0, (rd(dev, SSPCR0) ^ 7) & 0xcf);
+        wr(dev, SET + SSPDMACR, 3);
+        wr(dev, SET + SSPCR1, CR1_SSE);
+    }
+
+    /// One frame at the rate `spi_init(dev, 2, 3)` sets: 8 × 2 × 3.
+    const FRAME: u64 = 48;
+
+    fn select(dev: &Spi, index: u32, low: bool) -> SinkPin {
+        let id = crate::core::wire::WireIdAllocator::new().alloc();
+        let pin = Device::sink(dev, &format!("csn{index}"), &[id]).unwrap();
+        pin.sink.set_level(id, pin.line, Level::from_bool(!low));
+        pin
+    }
+
+    #[test]
+    fn reset_values_and_the_identification_registers() {
+        let (dev, _echo) = board(None);
+        for (offset, value) in [
+            (SSPCR0, 0),
+            (SSPCR1, 0),
+            (SSPDR, 0),
+            (SSPSR, 0x3),
+            (SSPCPSR, 0),
+            (SSPIMSC, 0),
+            (SSPRIS, 0x8),
+            (SSPMIS, 0),
+            (SSPICR, 0),
+            (SSPDMACR, 0),
+            (0x028, 0),
+            (0x080, 0),
+        ] {
+            assert_eq!(rd(&dev, offset), value, "reset of {offset:#x}");
+        }
+        let ids: Vec<u32> = (0..8).map(|i| rd(&dev, 0xfe0 + 4 * i)).collect();
+        assert_eq!(ids, IDS);
+    }
+
+    #[test]
+    fn the_sdk_init_sequence_reads_back() {
+        let (dev, _echo) = board(None);
+        // 150 MHz / (2 * 75) = 1 MHz.
+        spi_init(&dev, 2, 75);
+        assert_eq!(rd(&dev, SSPCPSR), 2);
+        assert_eq!(rd(&dev, SSPCR0), (74 << 8) | 7);
+        assert_eq!(rd(&dev, SSPCR1), CR1_SSE);
+        assert_eq!(rd(&dev, SSPDMACR), 3);
+        // spi_set_baudrate again, enabled: SSE is put back.
+        spi_init(&dev, 4, 10);
+        assert_eq!(rd(&dev, SSPCR0), (9 << 8) | 7);
+        assert_eq!(rd(&dev, SSPCR1), CR1_SSE);
+        // Masks, and the prescaler's dead low bit.
+        wr(&dev, SSPCPSR, 0xffff_ffff);
+        assert_eq!(rd(&dev, SSPCPSR), 0xfe);
+        wr(&dev, SSPCR1, 0xffff_ffff);
+        assert_eq!(rd(&dev, SSPCR1), 0xf);
+        wr(&dev, SSPIMSC, 0xffff_ffff);
+        assert_eq!(rd(&dev, SSPIMSC), 0xf);
+    }
+
+    #[test]
+    fn a_frame_takes_its_bit_times_and_the_next_follows_it() {
+        let (dev, echo) = board(None);
+        spi_init(&dev, 2, 3);
+        let _pin = select(&dev, 0, true);
+        assert_eq!(echo.take(), [Event::Select(true)]);
+        wr(&dev, SSPDR, 0x11);
+        wr(&dev, SSPDR, 0x22);
+        // The first is shifting, the second waits.
+        assert_eq!(echo.take(), [Event::Word(0x11)]);
+        assert_eq!(rd(&dev, SSPSR), SR_BSY | SR_TNF);
+        assert_eq!(Device::next_event_tick(&dev), Some(FRAME));
+        tick(&dev, FRAME - 1);
+        assert_eq!(rd(&dev, SSPSR) & SR_RNE, 0);
+        tick(&dev, 1);
+        assert_eq!(echo.take(), [Event::Word(0x22)]);
+        assert_eq!(rd(&dev, SSPSR), SR_BSY | SR_RNE | SR_TNF | SR_TFE);
+        assert_eq!(Device::next_event_tick(&dev), Some(2 * FRAME));
+        // Catching up late does not stretch the second frame.
+        tick(&dev, FRAME + 5);
+        assert_eq!(rd(&dev, SSPSR), SR_RNE | SR_TNF | SR_TFE);
+        assert_eq!(rd(&dev, SSPDR), 0xa5, "what the target held before");
+        assert_eq!(rd(&dev, SSPDR), 0xee, "!0x11");
+        assert_eq!(rd(&dev, SSPSR), SR_TNF | SR_TFE);
+        assert_eq!(echo.take(), []);
+    }
+
+    #[test]
+    fn the_tx_fifo_fills_and_a_write_to_a_full_one_is_dropped() {
+        let (dev, _echo) = board(None);
+        spi_init(&dev, 2, 3);
+        // One shifting and eight queued.
+        for n in 0..9 {
+            assert_ne!(rd(&dev, SSPSR) & SR_TNF, 0);
+            wr(&dev, SSPDR, n);
+        }
+        assert_eq!(rd(&dev, SSPSR) & SR_TNF, 0);
+        wr(&dev, SSPDR, 0x99);
+        // Nine frames in, nothing read: eight kept, one overrun.
+        tick(&dev, 9 * FRAME);
+        assert_eq!(rd(&dev, SSPSR), SR_RFF | SR_RNE | SR_TNF | SR_TFE);
+        assert_eq!(rd(&dev, SSPRIS) & INT_ROR, INT_ROR);
+        tick(&dev, FRAME);
+        assert_eq!(rd(&dev, SSPSR) & SR_BSY, 0, "the tenth was never queued");
+        // spi_write_blocking's epilogue.
+        while rd(&dev, SSPSR) & SR_RNE != 0 {
+            rd(&dev, SSPDR);
+        }
+        wr(&dev, SSPICR, INT_ROR);
+        assert_eq!(rd(&dev, SSPRIS), INT_TX);
+    }
+
+    #[test]
+    fn loopback_returns_what_was_sent_and_touches_no_target() {
+        let (dev, echo) = board(Some(0));
+        spi_init(&dev, 2, 3);
+        wr(&dev, SET + SSPCR1, CR1_LBM);
+        // 12-bit frames: the word is masked to the frame.
+        wr(&dev, XOR + SSPCR0, (rd(&dev, SSPCR0) ^ 11) & 0xf);
+        for word in [0x0abc, 0xf123] {
+            wr(&dev, SSPDR, word);
+        }
+        tick(&dev, 2 * 12 * 6);
+        assert_eq!(rd(&dev, SSPDR), 0xabc);
+        assert_eq!(rd(&dev, SSPDR), 0x123);
+        assert_eq!(echo.take(), []);
+    }
+
+    #[test]
+    fn a_gpio_chip_select_frames_a_transfer() {
+        let (dev, echo) = board(None);
+        spi_init(&dev, 2, 3);
+        let id = crate::core::wire::WireIdAllocator::new().alloc();
+        let pin = Device::sink(&dev, "csn0", &[id]).unwrap();
+        assert!(Device::sink(&dev, "csn8", &[id]).is_none());
+        pin.sink.set_level(id, pin.line, Level::High);
+        assert_eq!(echo.take(), []);
+        pin.sink.set_level(id, pin.line, Level::Low);
+        wr(&dev, SSPDR, 0x9f);
+        wr(&dev, SSPDR, 0x00);
+        tick(&dev, 2 * FRAME);
+        pin.sink.set_level(id, pin.line, Level::High);
+        assert_eq!(
+            echo.take(),
+            [
+                Event::Select(true),
+                Event::Word(0x9f),
+                Event::Word(0x00),
+                Event::Select(false)
+            ]
+        );
+        // Deselected, the bus answers with the pull-up.
+        wr(&dev, SSPDR, 0x55);
+        tick(&dev, FRAME);
+        rd(&dev, SSPDR);
+        rd(&dev, SSPDR);
+        assert_eq!(rd(&dev, SSPDR), 0xff);
+        assert_eq!(echo.take(), []);
+    }
+
+    #[test]
+    fn sspfss_pulses_between_frames_unless_sph_is_set() {
+        let (dev, echo) = board(Some(0));
+        spi_init(&dev, 2, 3);
+        wr(&dev, SSPDR, 1);
+        wr(&dev, SSPDR, 2);
+        tick(&dev, 2 * FRAME);
+        assert_eq!(
+            echo.take(),
+            [
+                Event::Select(true),
+                Event::Word(1),
+                Event::Select(false),
+                Event::Select(true),
+                Event::Word(2),
+                Event::Select(false),
+            ]
+        );
+        wr(&dev, SET + SSPCR0, CR0_SPH);
+        wr(&dev, SSPDR, 3);
+        wr(&dev, SSPDR, 4);
+        tick(&dev, FRAME);
+        assert_eq!(
+            echo.take(),
+            [Event::Select(true), Event::Word(3), Event::Word(4)]
+        );
+        tick(&dev, FRAME);
+        assert_eq!(echo.take(), [Event::Select(false)]);
+    }
+
+    #[test]
+    fn interrupts_follow_the_fifos_and_the_receive_timeout() {
+        let (dev, _echo) = board(None);
+        let (_wire, irq) = watch(&dev, IRQ_PIN);
+        spi_init(&dev, 2, 3);
+        assert!(!irq.is_high());
+        wr(&dev, SSPIMSC, INT_RX | INT_RT | INT_ROR);
+        for n in 0..3 {
+            wr(&dev, SSPDR, n);
+        }
+        tick(&dev, 3 * FRAME);
+        assert_eq!(rd(&dev, SSPRIS), INT_TX);
+        assert!(!irq.is_high());
+        // 32 bit periods of nothing with data waiting.
+        assert_eq!(Device::next_event_tick(&dev), Some(3 * FRAME + 32 * 6));
+        tick(&dev, 32 * 6);
+        assert_eq!(rd(&dev, SSPMIS), INT_RT);
+        assert!(irq.is_high());
+        wr(&dev, SSPICR, INT_RT);
+        assert!(!irq.is_high());
+        // A fourth frame reaches half full.
+        wr(&dev, SSPDR, 3);
+        tick(&dev, FRAME);
+        assert_eq!(rd(&dev, SSPMIS), INT_RX);
+        assert!(irq.is_high());
+        rd(&dev, SSPDR);
+        assert!(!irq.is_high());
+        // The timeout again, cleared this time by emptying the FIFO.
+        tick(&dev, 32 * 6);
+        assert_eq!(rd(&dev, SSPMIS), INT_RT);
+        for _ in 0..3 {
+            rd(&dev, SSPDR);
+        }
+        assert_eq!(rd(&dev, SSPRIS), INT_TX);
+        // TXIM on an idle controller interrupts at once; five queued frames
+        // put the FIFO above half.
+        wr(&dev, SSPIMSC, INT_TX);
+        assert!(irq.is_high());
+        for n in 0..6 {
+            wr(&dev, SSPDR, n);
+        }
+        assert!(!irq.is_high());
+        tick(&dev, FRAME);
+        assert!(irq.is_high());
+    }
+
+    #[test]
+    fn the_dma_requests_are_levels_gated_by_sspdmacr() {
+        let (dev, _echo) = board(None);
+        let (_tx_wire, tx) = watch(&dev, TX_DREQ_PIN);
+        let (_rx_wire, rx) = watch(&dev, RX_DREQ_PIN);
+        assert!(!tx.is_high() && !rx.is_high());
+        spi_init(&dev, 2, 3);
+        assert!(tx.is_high() && !rx.is_high());
+        for n in 0..9 {
+            wr(&dev, SSPDR, n);
+        }
+        assert!(!tx.is_high(), "the TX FIFO is full");
+        tick(&dev, FRAME);
+        assert!(tx.is_high() && rx.is_high());
+        wr(&dev, CLR + SSPDMACR, DMACR_RXDMAE);
+        assert!(!rx.is_high());
+        wr(&dev, SET + SSPDMACR, DMACR_RXDMAE);
+        rd(&dev, SSPDR);
+        assert!(!rx.is_high());
+    }
+
+    #[test]
+    fn debug_and_alias_accesses_do_not_pop_the_receive_fifo() {
+        let (dev, _echo) = board(None);
+        spi_init(&dev, 2, 3);
+        wr(&dev, SET + SSPCR1, CR1_LBM);
+        wr(&dev, SSPDR, 0x42);
+        tick(&dev, FRAME);
+        assert_eq!(dev.shared.read_reg(SSPDR, MemAttrs::DEBUG).unwrap(), 0x42);
+        assert_ne!(rd(&dev, SSPSR) & SR_RNE, 0);
+        // The interposer reads SSPDR before it writes it; that read peeks.
+        wr(&dev, SET + SSPDR, 0x01);
+        tick(&dev, FRAME);
+        assert_eq!(rd(&dev, SSPDR), 0x42);
+        assert_eq!(rd(&dev, SSPDR), 0x43, "0x42 | 0x01 went out");
+        assert_eq!(
+            dev.shared
+                .write_reg(SSPCR1, 0, AliasOp::Write, MemAttrs::DEBUG),
+            Err(BusError::BadAccess)
+        );
+        assert_eq!(rd(&dev, SSPCR1), CR1_SSE | CR1_LBM);
+        // SSPICR through SET clears; through CLR it clears nothing.
+        for n in 0..10 {
+            wr(&dev, SSPDR, n);
+        }
+        tick(&dev, 10 * FRAME);
+        assert_ne!(rd(&dev, SSPRIS) & INT_ROR, 0);
+        wr(&dev, CLR + SSPICR, INT_ROR);
+        assert_ne!(rd(&dev, SSPRIS) & INT_ROR, 0);
+        wr(&dev, SET + SSPICR, INT_ROR);
+        assert_eq!(rd(&dev, SSPRIS) & INT_ROR, 0);
+    }
+
+    #[test]
+    fn slave_mode_and_a_disabled_port_start_nothing() {
+        let (dev, echo) = board(Some(0));
+        spi_init(&dev, 2, 3);
+        wr(&dev, CLR + SSPCR1, CR1_SSE);
+        wr(&dev, SSPDR, 1);
+        tick(&dev, 10 * FRAME);
+        assert_eq!(rd(&dev, SSPSR), SR_BSY | SR_TNF, "queued, not sent");
+        wr(&dev, SSPCR1, CR1_SSE | CR1_MS);
+        tick(&dev, 10 * FRAME);
+        assert_eq!(echo.take(), []);
+        wr(&dev, SSPCR1, CR1_SSE);
+        assert_eq!(echo.take(), [Event::Select(true), Event::Word(1)]);
+    }
+
+    #[test]
+    fn a_snapshot_round_trips_mid_frame() {
+        let (saved, _echo) = board(None);
+        spi_init(&saved, 2, 3);
+        let _pin = select(&saved, 0, true);
+        wr(&saved, SSPIMSC, INT_RX);
+        for n in 0..4 {
+            wr(&saved, SSPDR, 0x10 + n);
+        }
+        tick(&saved, FRAME + 7);
+        let (restored, echo) = board(None);
+        crate::dev::rp2::round_trip(&saved, &restored);
+        let before = saved.shared.state.lock().clone();
+        let after = restored.shared.state.lock().clone();
+        assert_eq!(before, after, "identical state");
+        assert_eq!(restored.bus().selected(), Some(ChipSelect(0)));
+        assert_eq!(echo.take(), [], "a restored select is not an edge");
+        assert_eq!(
+            Device::next_event_tick(&restored),
+            Device::next_event_tick(&saved)
+        );
+        for dev in [&saved, &restored] {
+            tick(dev, 3 * FRAME);
+            assert_eq!(rd(dev, SSPSR), SR_RNE | SR_TNF | SR_TFE);
+            assert_eq!(rd(dev, SSPDR), 0xa5);
+        }
+        Device::reset(&restored, ResetKind::Cold);
+        assert_eq!(rd(&restored, SSPSR), 0x3);
+        assert_eq!(rd(&restored, SSPCR1), 0);
+    }
+}

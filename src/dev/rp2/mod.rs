@@ -32,6 +32,7 @@
 //! | [`sysinfo`] | `rp.sysinfo` | `CHIP_ID`, `PACKAGE_SEL`, `PLATFORM`, `GITREF_RP2350` |
 //! | [`trng`] | `rp.trng` | the TRNG: timed 192-bit collections from a seeded generator, `BUSY`/`VALID`/`ISR`, the interrupt |
 //! | [`uart`] | `rp.uart` | UART0/UART1: the PL011 model (`dev::arm::pl011`) behind the bus interposer that turns alias writes into read-modify-writes |
+//! | [`spi`] | `rp.spi` | SPI0/SPI1: a PL022 master on an SPI bus, with timed frames, GPIO or `SSPFSS` chip select and DMA requests |
 //! | [`rosc`] | `rp.rosc` | the ring oscillator: divider, range, `RANDOMBIT`, `COUNT` |
 //! | [`xosc`] | `rp.xosc` | the crystal oscillator: enable, startup delay, `STABLE`, `COUNT` |
 //! | [`sio`] | `rp.sio` | the single-cycle IO block: `CPUID`, the GPIO registers, the inter-core mailboxes, spinlocks, doorbells and interpolators |
@@ -50,8 +51,8 @@
 //! `no_std + alloc`, no `unsafe`, no dependencies. The feature pulls
 //! `dev-arm` for the one block that is not Raspberry Pi's own design: the
 //! UARTs are PL011s, and [`uart`] wraps that model rather than copying it.
-//! `no_std + alloc`, no `unsafe`, no dependencies. [`qmi`] is a master on
-//! [`crate::bus::spi`], which is why the feature brings `bus-spi`.
+//! `no_std + alloc`, no `unsafe`, no dependencies. [`qmi`] and [`spi`] are
+//! masters on [`crate::bus::spi`], which is why the feature brings `bus-spi`.
 
 pub mod alias;
 pub mod clksrc;
@@ -119,6 +120,7 @@ classes! {
     sysinfo,
     trng,
     uart,
+    spi,
     clocks,
     pll,
     rosc,
