@@ -53,7 +53,7 @@ fn run(dev: &Hstx, ticks: u64) {
 }
 
 fn state(dev: &Hstx) -> State {
-    dev.core.inner.lock().state
+    dev.core.enter().state
 }
 
 fn outputs(dev: &Hstx, half: u32) -> u8 {

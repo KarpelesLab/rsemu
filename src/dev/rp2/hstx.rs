@@ -827,6 +827,9 @@ struct Pins {
 struct Inner {
     state: State,
     ahead: Option<Ahead>,
+    /// The last catch-up found nothing left that time alone could change,
+    /// and nothing has been written since.
+    idle: bool,
 }
 
 struct Core {
@@ -842,6 +845,10 @@ struct Core {
     /// The lock-free half of the lazy contract.
     tick: AtomicU64,
     next_event: AtomicU64,
+    /// Time passing changes nothing — disabled, or stalled on an empty FIFO
+    /// — so a catch-up is a store. The state's own tick then lags `tick`,
+    /// and [`Core::enter`] brings it up.
+    quiet: AtomicBool,
     lazy: LazyLink,
     reset: ResetInput,
 }
@@ -876,10 +883,23 @@ impl Core {
         }
     }
 
+    /// Take the lock, with the state standing where the device does: while
+    /// it was quiet, catch-ups moved only the published tick.
+    fn enter(&self) -> crate::core::sync::MutexGuard<'_, Inner> {
+        let mut inner = self.inner.lock();
+        let tick = self.tick.load(Ordering::Relaxed);
+        if tick > inner.state.tick {
+            inner.state.tick = tick;
+        }
+        inner
+    }
+
     /// Publish the tick and the next event, running the stream ahead to find
     /// the latter if nothing has yet. Called under the lock.
     fn republish(&self, inner: &mut Inner) {
         self.tick.store(inner.state.tick, Ordering::Relaxed);
+        self.quiet
+            .store(inner.idle || !inner.state.enabled(), Ordering::Release);
         let state = &inner.state;
         if state.requesting || !state.enabled() || !self.dreq_wired.load(Ordering::Acquire) {
             inner.ahead = None;
@@ -920,7 +940,8 @@ impl Core {
         let budget = tick - inner.state.tick;
         if budget > 0 {
             let out = collecting.then_some(&mut outcome.runs);
-            let _ = inner.state.run(budget, self.low, out, false);
+            let (_, stop) = inner.state.run(budget, self.low, out, false);
+            inner.idle = stop == Stop::Idle;
             inner.state.tick = tick;
         }
     }
@@ -956,9 +977,16 @@ impl Core {
 
     /// Simulate to `tick`. Called with **no lock held**.
     fn advance_to(&self, tick: u64) {
+        if self.quiet.load(Ordering::Acquire) {
+            // Nothing to simulate: the cycles simply pass.
+            if tick > self.tick.load(Ordering::Relaxed) {
+                self.tick.store(tick, Ordering::Relaxed);
+            }
+            return;
+        }
         let mut outcome = Outcome::default();
         {
-            let mut inner = self.inner.lock();
+            let mut inner = self.enter();
             if tick <= inner.state.tick {
                 return;
             }
@@ -1065,11 +1093,12 @@ impl Core {
 
     fn reset_registers(&self) {
         {
-            let mut inner = self.inner.lock();
+            let mut inner = self.enter();
             let tick = inner.state.tick;
             inner.state = State::power_on();
             inner.state.tick = tick;
             inner.ahead = None;
+            inner.idle = false;
             self.republish(&mut inner);
         }
         for sink in self.hub.sinks() {
@@ -1094,8 +1123,9 @@ impl Core {
     fn write_ctrl(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) {
         self.sync(attrs);
         let stopped = {
-            let mut inner = self.inner.lock();
+            let mut inner = self.enter();
             inner.ahead = None;
+            inner.idle = false;
             let state = &mut inner.state;
             let mut stopped = false;
             match offset {
@@ -1167,7 +1197,7 @@ impl Core {
     fn write_fifo(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) {
         self.sync(attrs);
         {
-            let mut inner = self.inner.lock();
+            let mut inner = self.enter();
             match offset {
                 STAT => {
                     // Write one to clear; a CLR-alias write of the bit
@@ -1178,6 +1208,7 @@ impl Core {
                 }
                 FIFO => {
                     inner.ahead = None;
+                    inner.idle = false;
                     inner.state.push(wdata, self.low);
                 }
                 _ => {}
@@ -1325,6 +1356,7 @@ impl Hstx {
                 Inner {
                     state: State::power_on(),
                     ahead: None,
+                    idle: false,
                 },
             ),
             dreq: Mutex::with_rank(LockRank::WIRE, None),
@@ -1334,6 +1366,7 @@ impl Hstx {
             pins: Mutex::with_rank(LockRank::LEAF, None),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
+            quiet: AtomicBool::new(true),
             lazy: LazyLink::new(),
             reset: ResetInput::new(),
         });
@@ -1407,7 +1440,7 @@ impl Device for Hstx {
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         // First, so that everything `load` derives sees it (`resetin`).
         self.core.reset.save(w)?;
-        let state = self.core.inner.lock().state;
+        let state = self.core.enter().state;
         w.write_u32(state.csr)?;
         for bit in state.bit {
             w.write_u32(bit)?;
@@ -1485,6 +1518,7 @@ impl Device for Hstx {
             let mut inner = self.core.inner.lock();
             inner.state = state;
             inner.ahead = None;
+            inner.idle = false;
             self.core.republish(&mut inner);
         }
         self.core.dreq_driven.store(state.requesting, Ordering::Release);
@@ -1519,7 +1553,7 @@ impl Device for Hstx {
         *self.core.dreq.lock() = Some(source);
         self.core.dreq_wired.store(true, Ordering::Release);
         let level = {
-            let mut inner = self.core.inner.lock();
+            let mut inner = self.core.enter();
             self.core.republish(&mut inner);
             inner.state.requesting
         };
