@@ -511,13 +511,13 @@ impl State {
         let ahead = tick.saturating_sub(self.tick);
         let at = tick.max(self.tick);
         let (mut out, mut oe, mut next) = (0u64, 0u64, NO_EVENT);
-        for n in 0..SLICES {
+        for (n, slice) in self.slice.iter().enumerate() {
             let a = pwm_pins(n, false) & pins;
             let mut b = pwm_pins(n, true) & pins;
             if a | b == 0 {
                 continue;
             }
-            let mut slice = self.slice[n];
+            let mut slice = *slice;
             slice.advance(ahead);
             if slice.divmode() != 0 {
                 // B is an input: nothing is driven on it.

@@ -1270,10 +1270,15 @@ impl<'a> Lifter<'a> {
         // The subset is the base integer set. Anything else is a whole
         // extension away and ends the block; a core built without the
         // extension would raise illegal-instruction anyway.
-        if !matches!(row.ext, isa::Ext::I) {
+        // Hazard3's two sleep hints are `slt x0, x0, x0/x1` under another
+        // name, and a core without Xh3power executes them as that `slt`
+        // (`isa::TABLE` says so beside their rows): here too.
+        let hint = matches!(row.op, Op::H3Block | Op::H3Unblock) && !self.cfg.ext.xh3power;
+        if !matches!(row.ext, isa::Ext::I) && !hint {
             return Flow::Rejected;
         }
-        let Some(plan) = classify(self.cfg, row.op, word, pc) else {
+        let op = if hint { Op::Slt } else { row.op };
+        let Some(plan) = classify(self.cfg, op, word, pc) else {
             return Flow::Rejected;
         };
 
