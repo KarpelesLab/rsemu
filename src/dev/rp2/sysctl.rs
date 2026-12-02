@@ -30,6 +30,19 @@
 //! Forcing a stage off does **not** reset or stop anything; `FRCE_ON` and
 //! `WDSEL` are storage.
 //!
+//! **`WDSEL` survives a warm reset** and is cleared by a power-on one. It is
+//! the register that says where a watchdog reset restarts the sequence from
+//! (§7.4.3), so that restart cannot be what clears it, and the boot ROM
+//! reads it back *after* a watchdog reset to learn how deep the reset went:
+//! `varm_boot_path.c` will not start its USB bootloader with
+//! `WATCHDOG.REASON` set unless `WDSEL` still names `ROSC` or an earlier
+//! stage, and reboots through its own `reboot` — which writes
+//! `WDSEL = ~PROC_COLD` — to get there. With the register cleared by the
+//! reset it selects, that is a loop: BOOTSEL asked for by firmware, or by
+//! the button after any watchdog reboot, never arrived. `FRCE_ON` and
+//! `FRCE_OFF` go back to zero either way; nothing documents theirs, and the
+//! ROM leaves both clear.
+//!
 //! # `rp.accessctrl`
 //!
 //! `LOCK`, `FORCE_CORE_NS`, `CFGRESET`, `GPIO_NSMASK0/1` and the 54 bus
@@ -488,8 +501,15 @@ impl Device for Sysctl {
         Ok(())
     }
 
-    fn reset(&self, _kind: ResetKind) {
-        *self.regs.words.lock() = self.regs.kind.power_on();
+    fn reset(&self, kind: ResetKind) {
+        let mut words = self.regs.words.lock();
+        // The PSM is what a watchdog reset restarts, from the stage `WDSEL`
+        // selects: the selection outlives the restart (module docs).
+        let wdsel = words[idx(PSM_WDSEL)];
+        *words = self.regs.kind.power_on();
+        if self.regs.kind == Kind::Psm && !kind.is_power_on() {
+            words[idx(PSM_WDSEL)] = wdsel;
+        }
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -719,6 +739,25 @@ mod tests {
         assert_eq!(read(&dev, PSM_FRCE_ON), PSM_MASK);
         assert_eq!(read(&dev, PSM_WDSEL), PSM_MASK);
         assert_eq!(read(&dev, PSM_DONE), 0);
+    }
+
+    /// The boot ROM's `reboot` writes `WDSEL = ~PROC_COLD` and, on the far
+    /// side of the watchdog reset, tests it for `ROSC` or earlier before it
+    /// will start the USB bootloader (`varm_boot_path.c`).
+    #[test]
+    fn psm_wdsel_survives_the_reset_it_selects_and_not_a_power_on() {
+        let dev = Sysctl::with_kind(Kind::Psm);
+        write(&dev, PSM_WDSEL, !1);
+        write(&dev, PSM_FRCE_OFF, 1 << 24);
+        Device::reset(&dev, ResetKind::Warm);
+        assert_eq!(read(&dev, PSM_WDSEL), PSM_MASK & !1);
+        assert_ne!(read(&dev, PSM_WDSEL) & 0x7, 0, "ROSC or earlier");
+        assert_eq!(read(&dev, PSM_FRCE_OFF), 0);
+        Device::reset(&dev, ResetKind::Cold);
+        assert_eq!(read(&dev, PSM_WDSEL), 0);
+        write(&dev, PSM_WDSEL, PSM_MASK);
+        Device::reset(&dev, ResetKind::Wake);
+        assert_eq!(read(&dev, PSM_WDSEL), 0);
     }
 
     #[test]
