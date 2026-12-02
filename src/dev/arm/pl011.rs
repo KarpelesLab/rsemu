@@ -172,12 +172,16 @@ const INT_TX: u32 = 1 << 5;
 const INT_RT: u32 = 1 << 6;
 /// Framing error.
 const INT_FE: u32 = 1 << 7;
+/// Parity error.
+const INT_PE: u32 = 1 << 8;
 /// Break error.
 const INT_BE: u32 = 1 << 9;
 /// Overrun error.
 const INT_OE: u32 = 1 << 10;
 /// `UARTRSR`: framing error.
 const RSR_FE: u32 = 1 << 0;
+/// `UARTRSR`: parity error.
+const RSR_PE: u32 = 1 << 1;
 /// `UARTRSR`: break error.
 const RSR_BE: u32 = 1 << 2;
 /// Every bit the eleven-bit interrupt registers implement.
@@ -379,6 +383,31 @@ impl Pl011 {
             Registers::receive(&mut state, 0);
             state.rsr |= RSR_FE | RSR_BE;
             state.ris |= INT_FE | INT_BE;
+        }
+        self.regs.refresh();
+    }
+
+    /// A character arrived on the receive pin itself — for a wrapper whose
+    /// receiver decodes a waveform rather than reading a character port.
+    /// `byte` enters the receive FIFO; `framing` says its stop bit was not
+    /// a one and `parity` that its parity bit was wrong, each setting its
+    /// `UARTRSR` bit and latching its interrupt (`FERIS`, `PERIS`). Nothing
+    /// is received while `UARTCR.RXE` is clear. Called with no lock held.
+    pub fn receive_framed(&self, byte: u8, framing: bool, parity: bool) {
+        {
+            let mut state = self.regs.state.lock();
+            if state.cr & CR_RXE == 0 {
+                return;
+            }
+            Registers::receive(&mut state, byte);
+            if framing {
+                state.rsr |= RSR_FE;
+                state.ris |= INT_FE;
+            }
+            if parity {
+                state.rsr |= RSR_PE;
+                state.ris |= INT_PE;
+            }
         }
         self.regs.refresh();
     }

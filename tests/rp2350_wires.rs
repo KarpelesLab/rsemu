@@ -1,0 +1,119 @@
+//! Peripherals on the `rp2350a` board talking to each other over jumper
+//! wires, bit by bit, under pico-sdk firmware
+//! (`tests/fixtures/rp2350-sdk/wires.c`) started by the real boot ROM.
+//!
+//! The board is the catalog's plus one jumper: GP4, UART1's TX, to GP1,
+//! UART0's RX. What UART0 receives is then decoded from UART1's waveform at
+//! UART0's own bit rate, so the test can ask for what a real pair of UARTs
+//! does when the rates agree and when they do not: the characters; wrong
+//! characters and a framing error from a transmitter at half the rate;
+//! nothing from one three times too fast; a break; a parity error; and a
+//! receive interrupt nine and a half bit times after the start bit.
+//!
+//! Neither the ROM nor the built fixture is in this repository; the test
+//! runs when `RSEMU_RP2350_DIR` names the directory
+//! `scripts/fetch-testdata.sh rp2350` left behind:
+//!
+//! ```sh
+//! RSEMU_RP2350_DIR=testdata/rp2350 cargo test --release --test rp2350_wires -- --nocapture
+//! ```
+
+#![cfg(feature = "machine-rp2350a")]
+
+use std::path::PathBuf;
+
+use rsemu::core::clock::GlobalTime;
+use rsemu::host::chardev::ports;
+use rsemu::machine::catalog;
+
+/// The board this file is about, and where its firmware was built.
+const BOARD: &str = "rp2350a";
+const BUILD: &str = "build-sdk";
+
+/// What the breadboard adds.
+const BREADBOARD: &str = r#"
+  wire io_bank0.gpio4 -> io_bank0.gpio1
+}
+"#;
+
+fn source() -> String {
+    let entry = catalog::machine(BOARD).expect("this build ships the board");
+    let body = entry
+        .source
+        .trim_end()
+        .strip_suffix('}')
+        .expect("a machine block ends with a brace");
+    format!("{body}{BREADBOARD}")
+}
+
+/// The corpus directory, or `None` (with a note) when it was not fetched.
+fn corpus() -> Option<PathBuf> {
+    let Some(dir) = std::env::var_os("RSEMU_RP2350_DIR") else {
+        eprintln!("RSEMU_RP2350_DIR is not set: skipping (scripts/fetch-testdata.sh rp2350)");
+        return None;
+    };
+    let dir = PathBuf::from(dir);
+    if !dir.join(BUILD).join("wires.bin").is_file() {
+        eprintln!(
+            "{} has no {BUILD}/wires.bin: skipping (scripts/fetch-testdata.sh rp2350 builds it)",
+            dir.display()
+        );
+        return None;
+    }
+    Some(dir)
+}
+
+#[test]
+fn a_uart_receives_the_other_uarts_waveform_over_a_jumper() {
+    let Some(dir) = corpus() else { return };
+    let firmware = std::fs::read(dir.join(BUILD).join("wires.bin")).expect("the built fixture");
+    let rom =
+        std::fs::read(dir.join("bootrom-a2/bootrom-combined.bin")).expect("the boot ROM image");
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options.realize.media.insert("bootrom", rom);
+    options.realize.media.insert("firmware", firmware);
+    let registry = catalog::registry().expect("a registry");
+    let mut machine = rsemu::machine::build(BOARD, &source(), &registry, &options)
+        .unwrap_or_else(|e| panic!("{BOARD} does not realize: {e}"));
+    let console = ports::open(&options.realize.hosts, "console").expect("UART0 opened it");
+
+    let mut out = String::new();
+    for _ in 0..3000 {
+        machine
+            .run_for(GlobalTime::from_nanos(1_000_000))
+            .expect("it runs");
+        out.push_str(&String::from_utf8_lossy(&console.drain()));
+        if out.contains("done\r\n") {
+            break;
+        }
+    }
+    println!("{out}");
+    assert!(out.contains("done\r\n"), "it did not finish: {out:?}");
+    let has = |line: &str| {
+        assert!(out.lines().any(|l| l == line), "missing {line:?} in {out}");
+    };
+
+    // The same rate at both ends: "jumper!", clean.
+    has("same n=7: 06a 075 06d 070 065 072 021");
+    // 0x55 at half the rate is 0 1010 1010 1 with every bit doubled: a
+    // first frame of 0 0110 0110 whose stop bit is low, and from the next
+    // falling edge a second of 0 0110 0111 with a good one. The framing
+    // error stands in UARTRSR, which is where this PL011's UARTDR gets its
+    // error bits, until it is cleared.
+    has("slow n=2: 166 1e6");
+    has("slow ris=080");
+    // Three times too fast, a start bit is over before its middle.
+    has("fast n=0:");
+    // Two milliseconds of low is one break, once.
+    has("break n=1: 500");
+    // 'p' with an even parity bit read as odd, 'q' with both ends agreeing.
+    has("parity n=2: 270 071");
+    // The receive interrupt, nine and a half bit times of 8.68 us after
+    // the character was written.
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("irq char=7a us="))
+        .unwrap_or_else(|| panic!("no interrupt line in {out}"));
+    let us: u64 = line["irq char=7a us=".len()..].parse().expect("a number");
+    assert!((82..=90).contains(&us), "the interrupt came after {us} us");
+}

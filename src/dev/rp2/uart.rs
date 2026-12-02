@@ -62,11 +62,9 @@
 //! * **RX.** Characters are taken from the port only while some pin selects
 //!   this UART's RX with its input buffer enabled; otherwise they wait in
 //!   the port, as they do while the block is held in reset. A selected RX
-//!   pin that something outside the chip holds low for a character time is
-//!   a **break**: one zero character with `BE` and `FE`, `BERIS`/`FERIS`,
-//!   and nothing more is received until the line is let go (recognised at
-//!   the next register read or scheduler call after the character time, not
-//!   on its exact cycle).
+//!   pin that something outside the chip *drives* — a wire into it, a level
+//!   held on it — is a line the receiver decodes bit by bit: see "The RX
+//!   waveform" below.
 //! * **CTS, RTS.** `UARTFR.CTS` is the complement of the `nUARTCTS` pin — set
 //!   with no pin selected, the OR of no inputs being zero (§9.4) — a change
 //!   latches `CTSMRIS`, and with `UARTCR.CTSEN` set nothing is transmitted
@@ -91,11 +89,34 @@
 //!   and clk_sys rates turn the divisor into bank ticks; without it the two
 //!   are taken as equal.
 //!
-//! Not modelled on the pins: a *receiver* that decodes a waveform — a UART
-//!   RX pin jumpered to a TX pin or driven by PIO receives no characters,
-//!   only the break above; `OUTOVER` inversion as an inverted character
+//! **The RX waveform.** A selected RX pin with something outside the chip
+//!   driving it — a jumper from the other UART's TX, a PIO transmitter on
+//!   another pin, a level held from the host side — is received the way a
+//!   PL011 receives (DDI 0183 §2.4.3, without its sixteen-times
+//!   oversampling): a falling edge on an idle line starts a frame, and the
+//!   line is sampled in the middle of each bit time of *this* UART's own
+//!   divisor — start bit, `WLEN` data bits, parity if `PEN`, the first stop
+//!   bit. A start bit that is high at its middle is a glitch and no frame;
+//!   a stop bit that is low is a framing error (`FE`, `FERIS`); a wrong
+//!   parity bit a parity error (`PE`, `PERIS`); and a line still low a whole
+//!   frame time after it fell is a **break** — one zero character with `BE`
+//!   and `FE`, and nothing more until the line goes high again. So a
+//!   transmitter at the wrong baud rate delivers what it would on the part:
+//!   wrong characters and framing errors. The character enters the FIFO at
+//!   the middle of its stop bit, on that cycle when anything on the bank is
+//!   observed edge by edge (a jumper is), otherwise at the next register
+//!   read or scheduler call after it. Characters from the port still arrive
+//!   while the line idles high. The error bits a read of `UARTDR` returns
+//!   are `UARTRSR`'s, as this PL011 model has always had them: they stand
+//!   until `UARTECR` is written rather than travelling with each character.
+//!
+//! Not modelled on the pins: `OUTOVER` inversion as an inverted character
 //!   stream (the pin shows the inverted waveform and the port gets nothing);
-//!   the UART functions of the QSPI bank's pins (Table 679).
+//!   the receiver's oversampling, so a glitch shorter than half a bit that
+//!   misses the middle of a bit is not seen; a second start bit is looked
+//!   for only at a falling edge, so a line that is low at the end of a
+//!   frame with a framing error waits for its next edge; the UART functions
+//!   of the QSPI bank's pins (Table 679).
 //!
 //! Without `io` the UART is as it was before pins existed: wired straight
 //! to its port.
@@ -192,7 +213,8 @@ const CLASS_NAME: &str = "rp.uart";
 /// ([`ResetInput::save`](super::resetin::ResetInput::save)).
 /// 3: the chunk ends with the transmit line — the frame on the wire, if a
 /// TX pin was being observed — and the receive line's break detector.
-const STATE_VERSION: u32 = 3;
+/// 4: and the frame the receiver is in the middle of.
+const STATE_VERSION: u32 = 4;
 
 /// The name of the interrupt output.
 pub const IRQ_PIN: &str = "irq";
@@ -316,19 +338,74 @@ impl Config {
         let mut pattern = data << 1;
         let mut at = 1 + width;
         if self.lcr_h & LCRH_PEN != 0 {
-            let even = self.lcr_h & LCRH_EPS != 0;
-            let parity = if self.lcr_h & LCRH_SPS != 0 {
-                // Stick parity: the complement of EPS.
-                !even
-            } else {
-                // Even parity makes the number of ones even.
-                (data.count_ones() % 2 == 1) == even
-            };
-            pattern |= u32::from(parity) << at;
+            pattern |= u32::from(self.parity(data)) << at;
             at += 1;
         }
         // The stop bits are ones.
         pattern | (0b11 << at)
+    }
+
+    /// The parity bit that goes with `data`, as `EPS` and `SPS` say.
+    fn parity(&self, data: u32) -> bool {
+        let even = self.lcr_h & LCRH_EPS != 0;
+        if self.lcr_h & LCRH_SPS != 0 {
+            // Stick parity: the complement of EPS.
+            !even
+        } else {
+            // Even parity makes the number of ones even.
+            (data.count_ones() % 2 == 1) == even
+        }
+    }
+}
+
+/// One character arriving on the RX pin: where its start bit fell, this
+/// UART's bit time when it did, and the levels sampled so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RxFrame {
+    /// The bank tick of the falling edge.
+    start: u64,
+    /// A bit lasts `num / den` bank ticks.
+    num: u128,
+    den: u128,
+    /// `UARTLCR_H` as the frame began: its shape.
+    lcr_h: u32,
+    /// The samples taken, the start bit's in bit 0, and how many.
+    samples: u32,
+    taken: u32,
+    /// The line's level since the last edge.
+    level: bool,
+}
+
+impl RxFrame {
+    /// Which sample is the first stop bit's: after the start bit, the data
+    /// and the parity.
+    fn stop(&self) -> u32 {
+        1 + 5 + ((self.lcr_h >> 5) & 3) + u32::from(self.lcr_h & LCRH_PEN != 0)
+    }
+
+    /// The tick sample `k` is taken on: the middle of bit `k`.
+    fn sample_time(&self, k: u32) -> u64 {
+        self.start
+            .saturating_add((u128::from(2 * k + 1) * self.num / (2 * self.den)) as u64)
+    }
+
+    /// The tick the frame is complete on: the middle of its stop bit.
+    fn end(&self) -> u64 {
+        self.sample_time(self.stop())
+    }
+
+    /// Take every sample due by `now` at the level the line has had, then
+    /// note that it is at `level` from here.
+    fn advance(&mut self, now: u64, level: bool) {
+        while self.taken <= self.stop() && self.sample_time(self.taken) <= now {
+            self.samples |= u32::from(self.level) << self.taken;
+            self.taken += 1;
+        }
+        self.level = level;
+    }
+
+    fn complete(&self) -> bool {
+        self.taken > self.stop()
     }
 }
 
@@ -352,6 +429,14 @@ struct Line {
     rx_low_since: Option<u64>,
     /// That low has already been received as a break.
     broke: bool,
+    /// The character the receiver is in the middle of.
+    rx: Option<RxFrame>,
+    /// The RX line was last seen low: the next start bit needs an edge.
+    rx_space: bool,
+    /// A frame of nothing but zeros, stop bit included, has been sampled
+    /// and not yet delivered: a break if the line stays low to the end of
+    /// the frame time, a zero with a framing error if it rises first.
+    rx_zeros: bool,
 }
 
 /// Where a UART's signals are: the bank, its two pin functions and the pins
@@ -430,6 +515,8 @@ struct Tap {
     cts_high: AtomicBool,
     /// A selected RX pin is held low from outside.
     rx_low: AtomicBool,
+    /// `line.rx` is set: a character is arriving.
+    rx_busy: AtomicBool,
     /// No character can arrive: no pin carries RX in, or one is held low.
     rx_closed: AtomicBool,
     /// A frame began or ended and the bank has not been told.
@@ -454,6 +541,7 @@ impl Tap {
             busy: AtomicBool::new(false),
             cts_high: AtomicBool::new(false),
             rx_low: AtomicBool::new(false),
+            rx_busy: AtomicBool::new(false),
             rx_closed: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             begun: AtomicBool::new(false),
@@ -729,12 +817,63 @@ impl Interposer {
             let low = listening != 0
                 && inputs & listening == 0
                 && listening & pins.bank.outside_driven() != 0;
-            let mut line = self.tap.line.lock();
-            if !low {
-                line.rx_low_since = None;
-                line.broke = false;
-            } else if line.rx_low_since.is_none() {
-                line.rx_low_since = Some(pins.bank.tick());
+            let now = pins.bank.tick();
+            let (mut done, mut zero, mut moved) = (None, None, false);
+            {
+                let mut line = self.tap.line.lock();
+                if let Some(frame) = &mut line.rx {
+                    frame.advance(now, !low);
+                    if frame.complete() {
+                        done = line.rx.take();
+                        moved = true;
+                    }
+                }
+                if !low {
+                    line.rx_low_since = None;
+                    line.broke = false;
+                    if core::mem::take(&mut line.rx_zeros) {
+                        // Low for a frame's samples and not for a frame:
+                        // a zero whose stop bit was missing.
+                        zero = Some(line.cfg);
+                    }
+                } else if line.rx_low_since.is_none() {
+                    line.rx_low_since = Some(now);
+                }
+                // A falling edge on an idle line is a start bit.
+                let enabled = line.cfg.cr & CR_UARTEN != 0;
+                if low && !line.rx_space && line.rx.is_none() && done.is_none() && enabled {
+                    let cfg = line.cfg;
+                    drop(line);
+                    let period = pins.period(cfg);
+                    line = self.tap.line.lock();
+                    if let Some((num, den)) = period {
+                        line.rx = Some(RxFrame {
+                            start: now,
+                            num,
+                            den,
+                            lcr_h: cfg.lcr_h,
+                            samples: 0,
+                            taken: 0,
+                            level: false,
+                        });
+                        moved = true;
+                    }
+                }
+                line.rx_space = low;
+                self.tap.rx_busy.store(line.rx.is_some(), Ordering::Release);
+            }
+            if let Some(frame) = done {
+                self.rx_finish(frame);
+            }
+            if let Some(cfg) = zero {
+                self.dev
+                    .receive_framed(0, true, cfg.lcr_h & LCRH_PEN != 0 && cfg.parity(0));
+                self.refresh_dreq();
+            }
+            if moved {
+                // The receiver's next instant — the middle of a stop bit,
+                // the end of a break — is the bank's to wake it at.
+                pins.bank.wave_changed();
             }
         }
         let low = self.tap.line.lock().rx_low_since.is_some();
@@ -780,6 +919,85 @@ impl Interposer {
         self.refresh_dreq();
     }
 
+    /// A character whose samples are all in goes to the receive FIFO, with
+    /// what its parity and stop bits said. Called with no lock held.
+    fn rx_finish(&self, frame: RxFrame) {
+        if frame.samples & 1 != 0 {
+            // High in the middle of its start bit: a glitch, not a frame.
+            return;
+        }
+        if frame.samples == 0 {
+            // Not one high sample, stop bit included: a break in the
+            // making, or a zero with a framing error. The line decides.
+            self.tap.line.lock().rx_zeros = true;
+            return;
+        }
+        let cfg = Config {
+            lcr_h: frame.lcr_h,
+            ..Config::default()
+        };
+        let width = 5 + ((frame.lcr_h >> 5) & 3);
+        let data = (frame.samples >> 1) & ((1 << width) - 1);
+        let parity = frame.lcr_h & LCRH_PEN != 0
+            && ((frame.samples >> (1 + width)) & 1 != 0) != cfg.parity(data);
+        let stop = (frame.samples >> frame.stop()) & 1 != 0;
+        self.dev.receive_framed(data as u8, !stop, parity);
+        self.refresh_dreq();
+    }
+
+    /// Whatever the RX line owes by `now`: a character whose stop bit has
+    /// been sampled, a break. Called with no lock held; costs two loads
+    /// when the line is idle.
+    fn rx_due(&self, pins: &Pins, now: u64) {
+        if self.tap.rx_busy.load(Ordering::Acquire) {
+            let done = {
+                let mut line = self.tap.line.lock();
+                match &mut line.rx {
+                    Some(frame) if frame.end() <= now => {
+                        let level = frame.level;
+                        frame.advance(now, level);
+                        let done = line.rx.take();
+                        self.tap.rx_busy.store(false, Ordering::Release);
+                        done
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(frame) = done {
+                self.rx_finish(frame);
+            }
+        }
+        if self.tap.rx_low.load(Ordering::Acquire) {
+            self.check_break(pins, now);
+        }
+    }
+
+    /// The next tick the RX line needs looking at with no edge to prompt
+    /// it: the middle of the stop bit of the character arriving, or the end
+    /// of the frame time a low line becomes a break at.
+    fn rx_deadline(&self, pins: &Pins) -> Option<u64> {
+        if !self.tap.rx_busy.load(Ordering::Acquire) && !self.tap.rx_low.load(Ordering::Acquire) {
+            return None;
+        }
+        let (cfg, frame, since, broke) = {
+            let line = self.tap.line.lock();
+            (line.cfg, line.rx, line.rx_low_since, line.broke)
+        };
+        let ends = frame.map(|f| f.end());
+        let breaks = match (since, broke) {
+            (Some(since), false) if cfg.cr & CR_UARTEN != 0 => {
+                pins.period(cfg).map(|(num, den)| {
+                    since.saturating_add((u128::from(cfg.frame_bits()) * num / den) as u64)
+                })
+            }
+            _ => None,
+        };
+        match (ends, breaks) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// A selected RX pin held low for a whole character is a break.
     fn check_break(&self, pins: &Pins, now: u64) {
         if !self.tap.rx_low.load(Ordering::Acquire) || pins.rx_listening() == 0 {
@@ -796,8 +1014,14 @@ impl Interposer {
             (u128::from(cfg.frame_bits()) * num / den) as u64
         });
         if cfg.cr & CR_UARTEN != 0 && now >= since.saturating_add(frame) {
-            self.tap.line.lock().broke = true;
+            {
+                let mut line = self.tap.line.lock();
+                line.broke = true;
+                // The zeros it sampled on the way were this break.
+                line.rx_zeros = false;
+            }
             self.dev.receive_break();
+            self.refresh_dreq();
         }
     }
 
@@ -806,12 +1030,15 @@ impl Interposer {
         {
             let mut line = self.tap.line.lock();
             let since = line.rx_low_since;
+            let space = line.rx_space;
             *line = Line {
                 rx_low_since: since,
+                rx_space: space,
                 ..Line::default()
             };
         }
         self.tap.busy.store(false, Ordering::Release);
+        self.tap.rx_busy.store(false, Ordering::Release);
         if let Some(pins) = self.tap.pins() {
             self.reconfigure(&pins, true);
             if pins.tx_watched() {
@@ -824,8 +1051,13 @@ impl Interposer {
 impl PinWave for Interposer {
     fn wave(&self, tick: u64, asked: u64) -> Option<u64> {
         let pins = self.tap.pins()?;
+        // The receive line keeps its time on the bank's clock too: nothing
+        // on a pin changes at the middle of a stop bit, and it is still the
+        // instant the character exists from.
+        self.rx_due(&pins, tick);
+        let rx = self.rx_deadline(&pins);
         if asked & pins.tx_selected() == 0 {
-            return None;
+            return rx;
         }
         if self.tap.due(tick) {
             // A frame ended: the host gets its character and the next one
@@ -840,7 +1072,10 @@ impl PinWave for Interposer {
         let out = if level { u64::MAX } else { 0 };
         pins.bank.present(&pins.main, pins.tx[0], out, u64::MAX);
         pins.bank.present(&pins.aux, pins.tx[1], out, u64::MAX);
-        next.filter(|_| pins.tx_watched())
+        match (next.filter(|_| pins.tx_watched()), rx) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -866,10 +1101,11 @@ impl RegBlock for Interposer {
             return Ok(PERIPHID2_R1P5);
         }
         if !attrs.debug
-            && self.tap.rx_low.load(Ordering::Acquire)
+            && (self.tap.rx_low.load(Ordering::Acquire)
+                || self.tap.rx_busy.load(Ordering::Acquire))
             && let Some(pins) = self.tap.pins()
         {
-            self.check_break(&pins, pins.bank.now(attrs.requester.0));
+            self.rx_due(&pins, pins.bank.now(attrs.requester.0));
         }
         let mut value = self.read_word(offset, attrs)?;
         if offset == UARTFR
@@ -1111,7 +1347,28 @@ impl Device for Uart {
         w.write_bool(line.owed)?;
         w.write_bool(line.rx_low_since.is_some())?;
         w.write_u64(line.rx_low_since.unwrap_or(0))?;
-        w.write_bool(line.broke)
+        w.write_bool(line.broke)?;
+        let rx = line.rx.unwrap_or(RxFrame {
+            start: 0,
+            num: 0,
+            den: 1,
+            lcr_h: 0,
+            samples: 0,
+            taken: 0,
+            level: false,
+        });
+        w.write_bool(line.rx.is_some())?;
+        w.write_u64(rx.start)?;
+        for part in [rx.num, rx.den] {
+            w.write_u64((part >> 64) as u64)?;
+            w.write_u64(part as u64)?;
+        }
+        w.write_u32(rx.lcr_h)?;
+        w.write_u32(rx.samples)?;
+        w.write_u32(rx.taken)?;
+        w.write_bool(rx.level)?;
+        w.write_bool(line.rx_space)?;
+        w.write_bool(line.rx_zeros)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -1129,6 +1386,23 @@ impl Device for Uart {
         let low = r.read_bool()?;
         let since = r.read_u64()?;
         let broke = r.read_bool()?;
+        let receiving = r.read_bool()?;
+        let rx_start = r.read_u64()?;
+        let mut wide = || -> Result<u128> {
+            Ok((u128::from(r.read_u64()?) << 64) | u128::from(r.read_u64()?))
+        };
+        let (rx_num, rx_den) = (wide()?, wide()?.max(1));
+        let rx = RxFrame {
+            start: rx_start,
+            num: rx_num,
+            den: rx_den,
+            lcr_h: r.read_u32()? & 0xff,
+            samples: r.read_u32()?,
+            taken: r.read_u32()?.min(32),
+            level: r.read_bool()?,
+        };
+        let rx_space = r.read_bool()?;
+        let rx_zeros = r.read_bool()?;
         let tap = &self.interposer.tap;
         *tap.line.lock() = Line {
             frame: framed.then_some(Frame {
@@ -1141,9 +1415,13 @@ impl Device for Uart {
             owed,
             rx_low_since: low.then_some(since),
             broke,
+            rx: receiving.then_some(rx),
+            rx_space,
+            rx_zeros,
             ..Line::default()
         };
         tap.busy.store(framed || owed, Ordering::Release);
+        tap.rx_busy.store(receiving, Ordering::Release);
         if let Some(pins) = tap.pins() {
             // Only what the registers say; the levels on the mux are in the
             // bank's snapshot.
@@ -1201,10 +1479,10 @@ impl Device for Uart {
         // Called every scheduler round, so nothing here takes a lock unless
         // a line needs attention.
         let tap = &self.interposer.tap;
-        if tap.rx_low.load(Ordering::Acquire)
+        if (tap.rx_low.load(Ordering::Acquire) || tap.rx_busy.load(Ordering::Acquire))
             && let Some(pins) = tap.pins()
         {
-            self.interposer.check_break(&pins, pins.bank.now(0));
+            self.interposer.rx_due(&pins, pins.bank.now(0));
         }
         let consumed = self.pl011.run(budget);
         tap.end();
@@ -1554,6 +1832,195 @@ mod tests {
         bank.set_external(1, Some(true));
         uart.pl011().pump();
         assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'q'));
+    }
+
+    /// A jumper: `from`'s level into `to`.
+    fn jumper(io: &IoBank, from: &str, to: &str) -> Arc<Wire> {
+        let ids = WireIdAllocator::new();
+        let id = ids.alloc();
+        let back = io.sink(to, &[id]).expect("a pin is an input");
+        let wire = Wire::builder()
+            .source(id)
+            .sink(back.sink, back.line)
+            .build_shared();
+        io.connect(from, WireSource::new(Arc::clone(&wire), id))
+            .expect("a pin is an output");
+        wire
+    }
+
+    /// Advance the bank to `target` the way the scheduler does: stopping at
+    /// each of its events on the way.
+    fn run_to(io: &IoBank, target: u64) {
+        while let Some(at) = Device::next_event_tick(io) {
+            if at > target {
+                break;
+            }
+            Device::advance_to(io, at);
+        }
+        Device::advance_to(io, target);
+    }
+
+    /// UART0 and UART1 on one bank, UART0's TX on GP0 jumpered to UART1's
+    /// RX on GP5.
+    fn jumpered() -> (Uart, Uart, IoBank, Arc<Wire>) {
+        let io = io_bank0::with_pins(30);
+        let (tx, _) = wired();
+        let (rx, _) = wired();
+        assert!(tx.attach(io.bank(), 0, None));
+        assert!(rx.attach(io.bank(), 1, None));
+        uart_init(&tx);
+        uart_init(&rx);
+        mux(io.bank(), 0, FUNCSEL_UART);
+        mux(io.bank(), 5, FUNCSEL_UART);
+        let wire = jumper(&io, "gpio0", "gpio5");
+        (tx, rx, io, wire)
+    }
+
+    const UARTECR: u64 = 0x004;
+    const RIS_FE: u32 = 1 << 7;
+    const RIS_PE: u32 = 1 << 8;
+    const RIS_BE: u32 = 1 << 9;
+
+    #[test]
+    fn a_jumpered_receiver_decodes_the_other_uarts_frames() {
+        let (tx, rx, io, _wire) = jumpered();
+        run_to(&io, 1000);
+        assert_ne!(peek(&rx, UARTFR) & FR_RXFE, 0);
+        poke(&tx, UARTDR, u32::from(b'H'));
+        poke(&tx, UARTDR, u32::from(b'i'));
+        // The character exists from the middle of its stop bit, on that
+        // cycle: nine and a half bit times after the start bit fell.
+        run_to(&io, 1000 + 9 * BIT + BIT / 2 - 1);
+        assert_ne!(peek(&rx, UARTFR) & FR_RXFE, 0);
+        run_to(&io, 1000 + 9 * BIT + BIT / 2);
+        assert_eq!(peek(&rx, UARTFR) & FR_RXFE, 0);
+        assert_eq!(peek(&rx, UARTDR), u32::from(b'H'));
+        // The second follows back to back.
+        run_to(&io, 1000 + 19 * BIT + BIT / 2 - 1);
+        assert_ne!(peek(&rx, UARTFR) & FR_RXFE, 0);
+        run_to(&io, 1000 + 19 * BIT + BIT / 2);
+        assert_eq!(peek(&rx, UARTDR), u32::from(b'i'));
+        assert_eq!(peek(&rx, UARTRIS) & (RIS_FE | RIS_PE | RIS_BE), 0);
+        run_to(&io, 1000 + 40 * BIT);
+        assert_ne!(peek(&rx, UARTFR) & FR_RXFE, 0, "and nothing else");
+        assert_eq!(Device::next_event_tick(&io), None, "an idle line asks for nothing");
+    }
+
+    #[test]
+    fn the_wrong_baud_rate_is_wrong_characters_and_framing_errors() {
+        let (tx, rx, io, _wire) = jumpered();
+        // The receiver at twice the transmitter's rate: every bit sent is
+        // two bits received.
+        poke(&rx, UARTIBRD, 40);
+        poke(&rx, UARTFBRD, 44);
+        write_masked(&rx, UARTLCR_H, 0, 0);
+        run_to(&io, 1000);
+        // 0x55 on the wire is 0 1010 1010 1: doubled, the receiver's first
+        // frame is 0 0110 0110 and a stop bit that is low; its second
+        // starts at the next falling edge and reads 0 0110 0111 and a stop.
+        poke(&tx, UARTDR, 0x55);
+        run_to(&io, 1000 + 20 * BIT);
+        assert_eq!(peek(&rx, UARTRIS) & (RIS_FE | RIS_BE), RIS_FE);
+        assert_eq!(peek(&rx, UARTDR), 0x100 | 0x66, "with FE");
+        assert_eq!(peek(&rx, UARTDR) & 0xff, 0xe6);
+        assert_ne!(peek(&rx, UARTFR) & FR_RXFE, 0);
+
+        // A zero is nine bit times of low: eighteen of the receiver's, which
+        // is longer than its whole frame — a break, once.
+        poke(&rx, UARTICR, 0x7ff);
+        poke(&tx, UARTDR, 0x00);
+        run_to(&io, 1000 + 40 * BIT);
+        assert_eq!(peek(&rx, UARTRIS) & (RIS_FE | RIS_BE), RIS_FE | RIS_BE);
+        assert_eq!(peek(&rx, UARTDR), 0x500);
+        assert_ne!(peek(&rx, UARTFR) & FR_RXFE, 0);
+
+        // The receiver at a third of the rate: a start bit is over before
+        // its middle comes, and is no start bit at all.
+        poke(&rx, UARTIBRD, 244);
+        poke(&rx, UARTFBRD, 8);
+        write_masked(&rx, UARTLCR_H, 0, 0);
+        poke(&rx, UARTICR, 0x7ff);
+        poke(&tx, UARTDR, 0xff);
+        run_to(&io, 1000 + 80 * BIT);
+        assert_ne!(peek(&rx, UARTFR) & FR_RXFE, 0);
+        assert_eq!(peek(&rx, UARTRIS) & (RIS_FE | RIS_BE), 0);
+    }
+
+    #[test]
+    fn a_parity_bit_of_the_wrong_sense_is_a_parity_error() {
+        let (tx, rx, io, _wire) = jumpered();
+        // Even out, odd in.
+        write_masked(&tx, UARTLCR_H, (3 << 5) | (1 << 4) | 0b0110, 0xfe);
+        write_masked(&rx, UARTLCR_H, (3 << 5) | (1 << 4) | 0b0010, 0xfe);
+        run_to(&io, 1000);
+        poke(&tx, UARTDR, 0x41);
+        run_to(&io, 1000 + 12 * BIT);
+        assert_eq!(peek(&rx, UARTRIS) & (RIS_FE | RIS_PE | RIS_BE), RIS_PE);
+        assert_eq!(peek(&rx, UARTDR), 0x200 | 0x41);
+        // Agreeing, it is clean. (This PL011's error bits in `UARTDR` are
+        // `UARTRSR`'s, which stand until `UARTECR` is written.)
+        write_masked(&rx, UARTLCR_H, (3 << 5) | (1 << 4) | 0b0110, 0xfe);
+        poke(&rx, UARTICR, 0x7ff);
+        poke(&rx, UARTECR, 0);
+        poke(&tx, UARTDR, 0x42);
+        run_to(&io, 1000 + 30 * BIT);
+        assert_eq!(peek(&rx, UARTRIS) & (RIS_FE | RIS_PE | RIS_BE), 0);
+        assert_eq!(peek(&rx, UARTDR), 0x42);
+    }
+
+    #[test]
+    fn a_break_sent_is_a_break_received_and_a_short_one_a_framing_error() {
+        let (tx, rx, io, _wire) = jumpered();
+        run_to(&io, 1000);
+        // `uart_set_break(uart, true)`.
+        poke(&tx, SET + UARTLCR_H, LCRH_BRK);
+        run_to(&io, 1000 + 10 * BIT - 1);
+        assert_eq!(peek(&rx, UARTRIS) & RIS_BE, 0, "not a whole frame yet");
+        run_to(&io, 1000 + 10 * BIT);
+        assert_eq!(peek(&rx, UARTRIS) & (RIS_FE | RIS_BE), RIS_FE | RIS_BE);
+        run_to(&io, 1000 + 50 * BIT);
+        assert_eq!(peek(&rx, UARTDR), 0x500);
+        assert_ne!(peek(&rx, UARTFR) & FR_RXFE, 0, "one break a low");
+        poke(&tx, CLR + UARTLCR_H, LCRH_BRK);
+        // And the line works again.
+        poke(&rx, UARTICR, 0x7ff);
+        poke(&rx, UARTECR, 0);
+        poke(&tx, UARTDR, u32::from(b'k'));
+        run_to(&io, 1000 + 70 * BIT);
+        assert_eq!(peek(&rx, UARTDR), u32::from(b'k'));
+
+        // Low past the stop bit's middle and high before the frame's end:
+        // a zero that had no stop bit.
+        let start = 1000 + 100 * BIT;
+        run_to(&io, start);
+        poke(&tx, SET + UARTLCR_H, LCRH_BRK);
+        run_to(&io, start + 9 * BIT + 3 * BIT / 4);
+        assert_ne!(peek(&rx, UARTFR) & FR_RXFE, 0);
+        poke(&tx, CLR + UARTLCR_H, LCRH_BRK);
+        assert_eq!(peek(&rx, UARTRIS) & (RIS_FE | RIS_BE), RIS_FE);
+        assert_eq!(peek(&rx, UARTDR), 0x100);
+    }
+
+    #[test]
+    fn a_snapshot_resumes_a_character_half_received() {
+        let (tx, rx, io, _wire) = jumpered();
+        run_to(&io, 1000);
+        poke(&tx, UARTDR, 0xa5);
+        run_to(&io, 1000 + 4 * BIT);
+        let line = *rx.interposer.tap.line.lock();
+        let frame = line.rx.expect("a character is arriving");
+        // The edge at four bit times took the four samples before it.
+        assert_eq!((frame.start, frame.taken), (1000, 4));
+
+        let (restored, _) = wired();
+        crate::dev::rp2::round_trip(&rx, &restored);
+        let got = *restored.interposer.tap.line.lock();
+        assert_eq!(got.rx, line.rx);
+        assert_eq!((got.rx_space, got.rx_zeros), (line.rx_space, line.rx_zeros));
+        assert!(restored.interposer.tap.rx_busy.load(Ordering::Acquire));
+        // The original finishes it.
+        run_to(&io, 1000 + 10 * BIT);
+        assert_eq!(peek(&rx, UARTDR), 0xa5);
     }
 
     #[test]

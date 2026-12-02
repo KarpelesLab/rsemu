@@ -82,6 +82,15 @@ pico_enable_stdio_uart(hstx 1)
 pico_enable_stdio_usb(hstx 0)
 pico_add_extra_outputs(hstx)
 
+# tests/rp2350_wires.rs: one peripheral receiving what another sends, bit by
+# bit over a jumper.
+add_executable(wires wires.c)
+target_compile_definitions(wires PRIVATE PICO_USE_GPIO_COPROCESSOR=0)
+target_link_libraries(wires pico_stdlib hardware_uart)
+pico_enable_stdio_uart(wires 1)
+pico_enable_stdio_usb(wires 0)
+pico_add_extra_outputs(wires)
+
 # tests/rp2350_timing.rs: how long the SDK's sleeps and alarms really take.
 # The baud rate is only so that the results do not take long to send.
 add_executable(timing timing.c)
