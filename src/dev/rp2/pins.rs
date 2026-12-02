@@ -1247,6 +1247,19 @@ impl PinBank {
         self.tick.load(Ordering::Relaxed)
     }
 
+    /// Where the scheduler last published the bank's clock domain: the same
+    /// instant as every other lazily advanced device's
+    /// [`LazyHandle::present_tick`], which is what lets a waveform source on
+    /// a different clock relate its ticks to the bank's. The bank's own
+    /// position when it is on no clock.
+    #[must_use]
+    pub fn present_tick(&self) -> u64 {
+        match self.lazy.handle() {
+            Some(handle) => handle.present_tick(),
+            None => self.tick.load(Ordering::Relaxed),
+        }
+    }
+
     /// The future of a waveform on a watched pin changed — a slice was
     /// reprogrammed, a character entered the shift register: catch the bank
     /// up, ask every source again and publish the next edge. Called with

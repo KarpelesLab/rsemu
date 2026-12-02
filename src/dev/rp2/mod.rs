@@ -9,6 +9,8 @@
 //! | [`absent`] | `rp.absent` | a block on the die and not in this model: reads zero, ignores writes |
 //! | [`adc`] | `rp.adc` | the ADC: 96-cycle conversions of host-set levels, free-running pacing, the sample FIFO, its interrupt and DREQ, the temperature sensor |
 //! | [`dma`] | `rp.dma` | the DMA controller: 16 channels mastering the bus, DREQ and timer pacing, chaining, the four interrupts, the CRC sniffer |
+//! | [`hstx`] | `rp.hstx` | the high-speed serial transmitter: the FIFO, the command expander and its TMDS encoder, the output shifter, bit crossbar and clock generator on GPIO 12–19, DREQ, and the word stream a display consumes |
+//! | [`dvi`] | `rp.dvi-sink` | not a block of the chip: a DVI monitor on the HSTX's word stream, decoding TMDS into frames |
 //! | [`pwm`] | `rp.pwm` | the PWM block: 12 slices counting clk_sys through their fractional dividers, phase-correct mode, the wrap interrupts, the A/B outputs and the B input on the pins |
 //! | [`alias`] | — | the atomic XOR/SET/CLR register aliases and narrow-access rules every block shares |
 //! | [`clksrc`] | — | how the four clock blocks share their output rates |
@@ -116,6 +118,8 @@ classes! {
     absent,
     adc,
     dma,
+    dvi,
+    hstx,
     pwm,
     powman,
     bootram,

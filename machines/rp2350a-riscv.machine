@@ -68,6 +68,13 @@ machine "rp2350a-riscv" {
   param adc2-mv = 0
   param adc3-mv = 0
   param temperature-mc = 27000
+  # A DVI monitor on the HSTX pins, GPIO 12-19, wired as a Pico DVI Sock
+  # wires them (pico-examples' dvi_out_hstx_encoder):
+  #
+  #   rsemu run rp2350a-riscv ... -p dvi=true
+  #
+  # Off by default: nothing is plugged in, and the stream is not decoded.
+  param dvi = false
 
   # The one crystal. Every other source — the ring oscillator, both PLLs —
   # is an exact ratio of it (docs/techniques/clock-control.md, "It does not
@@ -248,6 +255,20 @@ machine "rp2350a-riscv" {
   object spi1 "rp.spi" { clock = clk_peri, bus = "spi1", io = io_bank0, index = 1 }
   object i2c0 "rp.i2c" { clock = clk_sys, bus = "i2c0", io = io_bank0, index = 0 }
   object i2c1 "rp.i2c" { clock = clk_sys, bus = "i2c1", io = io_bank0, index = 1 }
+  # The high-speed transmitter: one tick is one cycle of clk_hstx. Its eight
+  # outputs are function 0 of GPIO 12-19, a waveform evaluated only when
+  # somebody looks; its FIFO drains at the rate the stream consumes it,
+  # worked out on demand. `dreq-level` is where its DMA request rises: 4 asks
+  # for a burst when the FIFO is half empty, 7 is the silicon's "not full"
+  # and a scheduling round per word. It stands before the DMA controller
+  # on purpose: lazily advanced devices are caught up in this order, and a
+  # request raised at the transmitter's own event is then answered in the
+  # same pass, before the FIFO has drained any further. See
+  # src/dev/rp2/hstx.rs.
+  object hstx "rp.hstx" { clock = clk_hstx, io = io_bank0, clocks = clocks }
+  # The monitor `dvi` plugs in: it decodes the transmitter's word stream as
+  # TMDS and assembles frames from the sync in it. See src/dev/rp2/dvi.rs.
+  object monitor "rp.dvi-sink" { source = hstx, enabled = dvi }
   # The DMA controller masters the bus, one transfer per clk_sys cycle,
   # made when it is caught up: it takes no budget of its own.
   # DREQ_SHA256 (54) is tied high: `rp.sha256` hashes inside the write and
@@ -343,6 +364,7 @@ machine "rp2350a-riscv" {
   map mem 0x400a8000 size 0x4000 = pwm
   map mem 0x400b0000 size 0x4000 = timer0
   map mem 0x400b8000 size 0x4000 = timer1
+  map mem 0x400c0000 size 0x4000 = hstx.ctrl
   map mem 0x400c8000 size 0x4000 = qmi.xip-ctrl
   map mem 0x400d0000 size 0x4000 = qmi
   map mem 0x400d8000 size 0x4000 = watchdog
@@ -366,6 +388,7 @@ machine "rp2350a-riscv" {
   map mem 0x50300000 size 0x4000 = pio1
   map mem 0x50400000 size 0x4000 = pio2
   map mem 0x50500000 size 0x4000 = qmi.xip-aux
+  map mem 0x50600000 size 0x4000 = hstx.fifo
   map mem 0xd0000000 size 0x20000 = sio
 
   # ---------------------------------------------------------------------
@@ -400,14 +423,15 @@ machine "rp2350a-riscv" {
   # RESETS.RESET bit of that name, high while the block is held in reset: its
   # registers go back to their reset values on the rising edge, and until the
   # line falls the block reads zero and ignores writes (src/dev/rp2/
-  # resetin.rs). Two bits have nothing to reset here and are left
-  # unconnected: `hstx` and `jtag`, which are not modelled. Blocks with no bit in RESETS — the
+  # resetin.rs). One bit has nothing to reset here and is left
+  # unconnected: `jtag`, which is not modelled. Blocks with no bit in RESETS — the
   # clock generators and oscillators, PSM, the watchdog, POWMAN, TICKS, the
   # SIO, QMI, boot RAM, OTP and ACCESSCTRL — have no `reset` input at all.
   # ---------------------------------------------------------------------
   wire resets.adc        -> adc.reset          # bit 0
   wire resets.busctrl    -> busctrl.reset      # bit 1
   wire resets.dma        -> dma.reset          # bit 2
+  wire resets.hstx       -> hstx.reset         # bit 3
   wire resets.io_bank0   -> io_bank0.reset     # bit 6
   wire resets.io_qspi    -> io_qspi.reset      # bit 7
   # The pad resets spare the ISO bits (datasheet §9.7), so an isolated pin
@@ -443,6 +467,7 @@ machine "rp2350a-riscv" {
   wire uart1.tx-dreq -> dma.dreq30   # DREQ_UART1_TX
   wire uart1.rx-dreq -> dma.dreq31   # DREQ_UART1_RX
   wire adc.dreq      -> dma.dreq48   # DREQ_ADC
+  wire hstx.dreq     -> dma.dreq52   # DREQ_HSTX
   # DREQ_PIO0_TX0..3 = 0..3, DREQ_PIO0_RX0..3 = 4..7, then PIO1 and PIO2.
   for n in 0..4 {
     wire pio0.tx-dreq${n} -> dma.dreq${n}

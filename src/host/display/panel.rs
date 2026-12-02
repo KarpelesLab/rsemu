@@ -180,6 +180,8 @@ pub mod capture {
             crate::dev::solomon::ssd1306::SSD1306_PANEL,
             #[cfg(feature = "dev-st77xx")]
             crate::dev::sitronix::st77xx::ST77XX_PANEL,
+            #[cfg(feature = "dev-rp2350")]
+            crate::dev::rp2::dvi::DVI_PANEL,
         ]
     }
 

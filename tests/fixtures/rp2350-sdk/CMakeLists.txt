@@ -72,6 +72,16 @@ pico_enable_stdio_uart(pio 1)
 pico_enable_stdio_usb(pio 0)
 pico_add_extra_outputs(pio)
 
+# tests/rp2350_hstx.rs: the HSTX polled, and as pico-examples'
+# dvi_out_hstx_encoder drives it. GPIO goes through the SIO registers.
+add_executable(hstx hstx.c)
+target_compile_definitions(hstx PRIVATE PICO_USE_GPIO_COPROCESSOR=0
+    PICO_DEFAULT_UART_BAUD_RATE=921600)
+target_link_libraries(hstx pico_stdlib hardware_dma hardware_resets)
+pico_enable_stdio_uart(hstx 1)
+pico_enable_stdio_usb(hstx 0)
+pico_add_extra_outputs(hstx)
+
 # tests/rp2350_timing.rs: how long the SDK's sleeps and alarms really take.
 # The baud rate is only so that the results do not take long to send.
 add_executable(timing timing.c)
