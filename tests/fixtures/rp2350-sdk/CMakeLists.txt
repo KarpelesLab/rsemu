@@ -173,6 +173,65 @@ if(NOT PICO_PLATFORM STREQUAL "rp2350-riscv")
     pico_add_extra_outputs(trustzone)
 endif()
 
+# tests/rp2350_secure_boot.rs: images the boot ROM has to *verify* — hashed,
+# signed with a secp256k1 key whose SHA-256 goes into OTP, and a pair at two
+# versions for the A and B partitions of secure_pt.json. Arm only: secure
+# boot forces the Arm cores (datasheet §5.10.1).
+#
+# picotool seals an image with Mbed TLS, which it finds in the SDK's
+# lib/mbedtls submodule; `scripts/fetch-testdata.sh rp2350` checks that out.
+# Without it there is no `picotool seal` and these targets are left out.
+#
+# The signing key is made here, into the build directory, so that no private
+# key is in this repository; the OTP rows that go with it are written beside
+# the image as secure_signed.otp.json, which is what the test programs.
+if(NOT PICO_PLATFORM STREQUAL "rp2350-riscv" AND EXISTS ${PICO_SDK_PATH}/lib/mbedtls/library)
+    set(SECURE_KEY ${CMAKE_BINARY_DIR}/secure-test-key.pem)
+    if(NOT EXISTS ${SECURE_KEY})
+        find_program(OPENSSL_EXECUTABLE openssl REQUIRED)
+        execute_process(
+            COMMAND ${OPENSSL_EXECUTABLE} ecparam -name secp256k1 -genkey -noout -out ${SECURE_KEY}
+            RESULT_VARIABLE secure_key_result)
+        if(secure_key_result)
+            message(FATAL_ERROR "openssl could not make a secp256k1 key for the secure-boot fixture")
+        endif()
+    endif()
+
+    add_executable(secure_signed secure.c)
+    target_link_libraries(secure_signed pico_stdlib)
+    pico_enable_stdio_uart(secure_signed 1)
+    pico_enable_stdio_usb(secure_signed 0)
+    pico_sign_binary(secure_signed ${SECURE_KEY})
+    pico_hash_binary(secure_signed)
+    pico_set_otp_key_output_file(secure_signed ${CMAKE_BINARY_DIR}/secure_signed.otp.json)
+    pico_add_extra_outputs(secure_signed)
+
+    add_executable(secure_hashed secure.c)
+    target_link_libraries(secure_hashed pico_stdlib)
+    pico_enable_stdio_uart(secure_hashed 1)
+    pico_enable_stdio_usb(secure_hashed 0)
+    pico_hash_binary(secure_hashed)
+    pico_add_extra_outputs(secure_hashed)
+
+    foreach(version 1 2)
+        add_executable(secure_v${version} secure.c)
+        target_compile_definitions(secure_v${version} PRIVATE FIXTURE_VERSION=${version})
+        target_link_libraries(secure_v${version} pico_stdlib)
+        pico_enable_stdio_uart(secure_v${version} 1)
+        pico_enable_stdio_usb(secure_v${version} 0)
+        pico_set_binary_version(secure_v${version} MAJOR ${version} MINOR 0)
+        pico_hash_binary(secure_v${version})
+        pico_add_extra_outputs(secure_v${version})
+    endforeach()
+
+    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/secure_pt.bin
+        COMMAND picotool partition create --quiet
+            ${CMAKE_CURRENT_LIST_DIR}/secure_pt.json ${CMAKE_BINARY_DIR}/secure_pt.bin
+        DEPENDS picotool ${CMAKE_CURRENT_LIST_DIR}/secure_pt.json
+        VERBATIM)
+    add_custom_target(secure_pt ALL DEPENDS ${CMAKE_BINARY_DIR}/secure_pt.bin)
+endif()
+
 # tests/rp2350_pinmux.rs: the UART, PWM, SPI and I2C signals on the pins.
 # pinmux.pio carries pico-examples' uart_rx (BSD-3-Clause).
 add_executable(pinmux pinmux.c)

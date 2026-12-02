@@ -3314,6 +3314,18 @@ fetch_rp2350() {
 	# `usb_cdc` fixture's stdio over USB links it. The SDK pins the commit.
 	git -C "${dest}/pico-sdk" submodule update --init --depth 1 lib/tinyusb ||
 		die "could not fetch pico-sdk's lib/tinyusb submodule"
+	# Mbed TLS (Apache-2.0) is what picotool hashes and signs images with:
+	# without the submodule it is built with no `seal` command and the
+	# secure-boot fixtures (tests/rp2350_secure_boot.rs) are left out. From
+	# 3.6 its own `framework` submodule is part of its build.
+	git -C "${dest}/pico-sdk" submodule update --init --depth 1 lib/mbedtls ||
+		die "could not fetch pico-sdk's lib/mbedtls submodule"
+	if [ -f "${dest}/pico-sdk/lib/mbedtls/.gitmodules" ]; then
+		git -C "${dest}/pico-sdk/lib/mbedtls" submodule update --init --depth 1 ||
+			die "could not fetch Mbed TLS's own submodules"
+	fi
+	# The fixture's CMake makes a throwaway secp256k1 signing key with it.
+	need openssl
 	ok "pico-sdk at ${dest}/pico-sdk"
 	local build="${dest}/build-sdk"
 	rm -rf "$build"
@@ -3359,7 +3371,10 @@ fetch_rp2350() {
 The app: tests/fixtures/rp2350-sdk (rsemu, MIT).
 ${RP2350_ROM_URL}/{A2,A4}/bootrom-combined.bin (pico-bootrom-rp2350, BSD-3-Clause)
 ${RP2350_SDK_REPO} @ ${RP2350_SDK_REV} (BSD-3-Clause)
-picotool, fetched and built by pico-sdk's CMake (BSD-3-Clause)
+picotool, fetched and built by pico-sdk's CMake (BSD-3-Clause), with
+Mbed TLS from pico-sdk's lib/mbedtls submodule (Apache-2.0) to hash and
+sign the secure_* images; build-sdk/secure-test-key.pem is a throwaway
+signing key made by that build, and secure_signed.otp.json its OTP rows
 build-sdk-riscv/: the same app built for the Hazard3 cores with
 ${RP2350_RISCV_GCC_URL}/riscv-toolchain-15-* (GCC, GPL -- a tool that was
 run; the images link its newlib (BSD) and libgcc (GPL with the runtime
