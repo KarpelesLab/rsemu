@@ -118,3 +118,14 @@ foreach(shape sleep:1 pwm:2 busy:3 compute:4 pingpong:5 dual:6)
     pico_enable_stdio_usb(perf_${name} 0)
     pico_add_extra_outputs(perf_${name})
 endforeach()
+
+# tests/rp2350_trustzone.rs: a Secure image that sets up and calls a
+# Non-secure world. `-mcmse` is what gives `cmse_nonsecure_entry` its `SG`
+# veneer and `cmse_nonsecure_call` its `BLXNS`; the Non-secure half is an
+# assembly blob the Secure side copies into Non-secure RAM.
+add_executable(trustzone trustzone.c trustzone_ns.S)
+target_compile_options(trustzone PRIVATE -mcmse)
+target_link_libraries(trustzone pico_stdlib hardware_exception)
+pico_enable_stdio_uart(trustzone 1)
+pico_enable_stdio_usb(trustzone 0)
+pico_add_extra_outputs(trustzone)

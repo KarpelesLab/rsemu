@@ -64,13 +64,15 @@ machine "rp2350a" {
   # ---------------------------------------------------------------------
   # The processors
   # ---------------------------------------------------------------------
-  # Armv8-M Mainline with the Security Extension, modelled as far as a
-  # Secure image needs: the PE never leaves Secure state. Both cores reset
-  # into the ROM's vector table at zero.
+  # Armv8-M Mainline with the whole Security Extension: both security
+  # states, each with its own stacks, MPU, SysTick and vector table. Both
+  # cores reset Secure into the ROM's vector table at zero; a normal image
+  # stays Secure, and the ROM's own USB bootloader runs Non-secure.
   #
   # `idau` is the SoC's fixed attribution map and `sau-regions` the SAU the
-  # ROM programs; neither is enforced, but the ROM checks both through `TT`
-  # before it does anything else. The coprocessors are Raspberry Pi's:
+  # ROM programs; both are enforced, and every access carries the security
+  # state and privilege it was made with. The coprocessors are Raspberry
+  # Pi's:
   #
   #   7  the redundancy coprocessor, which the ROM's hardening runs on — one
   #      object, because core 0 writes core 1's salt;
@@ -111,7 +113,7 @@ machine "rp2350a" {
   object gpioc "rp.gpioc" { sio = sio }
   object cpu0 "cpu.arm.v7m" {
     clock = clk_sys, space = mem
-    part = "cortex-m33f", security = "secure-only"
+    part = "cortex-m33f", security = "trustzone"
     idau = "rp2350", sau-regions = 8, mpu-regions = 8
     priority-bits = 4, vtor = 0
     cp0 = gpioc, cp4 = dcp0, cp5 = dcp0, cp7 = rcp
@@ -119,7 +121,7 @@ machine "rp2350a" {
   }
   object cpu1 "cpu.arm.v7m" {
     clock = clk_sys, space = mem
-    part = "cortex-m33f", security = "secure-only"
+    part = "cortex-m33f", security = "trustzone"
     idau = "rp2350", sau-regions = 8, mpu-regions = 8
     priority-bits = 4, vtor = 0
     cp0 = gpioc, cp4 = dcp1, cp5 = dcp1, cp7 = rcp
@@ -179,7 +181,7 @@ machine "rp2350a" {
   # ---------------------------------------------------------------------
   object sysinfo    "rp.sysinfo" { revision = revision, package-sel = 1 }
   object syscfg     "rp.syscfg" { }
-  object accessctrl "rp.accessctrl" { }
+  object accessctrl "rp.accessctrl" { enforce = true }
   object busctrl    "rp.busctrl" { }
   object tbman      "rp.tbman" { }
   object glitch     "rp.glitch-detector" { }
