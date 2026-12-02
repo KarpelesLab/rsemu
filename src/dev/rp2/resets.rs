@@ -42,7 +42,7 @@
 //!
 //! # The watchdog, and the power-on state machine
 //!
-//! Two pulsed inputs ([`resetin::Strobed`]), for the reset tree
+//! Two pulsed inputs ([`Strobed`]), for the reset tree
 //! [`rp.psm`](super::psm) describes:
 //!
 //! | | |

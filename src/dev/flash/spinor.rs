@@ -108,7 +108,7 @@
 //!   the guest programs stays in the session (and in a machine snapshot) and
 //!   the file is never touched — the default, and the safe one;
 //! * `--drive firmware=flash.bin` installs the file as a
-//!   [`Medium`](crate::dev::medium::Medium). The array is filled from it, and
+//!   [`Medium`]. The array is filled from it, and
 //!   [`Device::flush`] — what a run ends with — writes the array back if a
 //!   program or an erase changed it. The file is the whole part, so it has to
 //!   be exactly the part's size (`,new=4M` creates one); a file opened `,ro`
