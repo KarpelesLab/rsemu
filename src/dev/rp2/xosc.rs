@@ -64,6 +64,7 @@ use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::clksrc::{ClockSource, STOPPED};
 use crate::machine::Instance;
@@ -197,6 +198,9 @@ impl State {
 
 #[derive(Debug)]
 struct Registers {
+    /// The `restart` input: the power-on state machine's stage for this
+    /// block ([`Strobed`]).
+    strobes: Strobes,
     state: Mutex<State>,
     hz: u64,
     source: Arc<ClockSource>,
@@ -344,6 +348,7 @@ impl Xosc {
     #[must_use]
     pub fn with_hz(hz: u64) -> Xosc {
         let regs = Arc::new(Registers {
+            strobes: Strobes::new(),
             state: Mutex::with_rank(LockRank::DEVICE, State::POWER_ON),
             hz,
             source: ClockSource::new(STOPPED),
@@ -369,6 +374,22 @@ impl Xosc {
 impl Default for Xosc {
     fn default() -> Xosc {
         Xosc::with_hz(DEFAULT_HZ)
+    }
+}
+
+impl Strobed for Registers {
+    /// The block's stage of the power-on state machine restarted: what a
+    /// warm reset does to it.
+    fn strobe(&self, _which: u32) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        {
+            let mut state = self.state.lock();
+            let tick = state.tick;
+            *state = State::POWER_ON;
+            state.tick = tick;
+            self.republish(&state);
+        }
+        self.refresh();
     }
 }
 
@@ -427,6 +448,14 @@ impl Device for Xosc {
         }
         self.regs.refresh();
         Ok(())
+    }
+
+    fn sink(
+        &self,
+        port: &str,
+        sources: &[crate::core::wire::WireId],
+    ) -> Option<crate::core::device::SinkPin> {
+        (port == RESTART_PIN).then(|| self.regs.strobes.sink(&self.regs, 0, sources))
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -502,6 +531,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schemas() -> Vec<ClassSchema> {
     vec![
         ClassSchema::new(CLASS_NAME)
+        .port(RESTART_PIN, crate::machine::validate::PortDir::In)
             .prop(PropSchema::new("hz", ValueKind::Uint))
             .region("")
             .region("regs"),

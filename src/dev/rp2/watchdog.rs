@@ -13,23 +13,52 @@
 //!
 //! # The reset, and what survives it
 //!
-//! The reset is the whole machine's: the device takes
-//! [`RealizeCtx::machine_reset`] and asks for a warm reset, which the machine
-//! performs at the next quantum boundary, calling [`Device::reset`] on every
-//! device with [`ResetKind::Warm`] — this one included. A `reset` output pin
-//! is pulsed too, for a board that wants the event on a wire. Both happen
-//! **after** the state lock is released, since the reset calls back in here.
+//! The watchdog does not reset anything itself. It **pulses its `reset`
+//! output**, and the chip's three reset controllers each decide from their
+//! own `WDSEL` what that restarts ([`rp.psm`](super::psm) has the tree):
 //!
-//! | | watchdog reset | any other warm reset | power-on ([`ResetKind::is_power_on`]) |
-//! | --- | --- | --- | --- |
-//! | `REASON` | `TIMER` or `FORCE` | 0 | 0 |
-//! | `SCRATCH0`…`7` | kept | kept | 0 |
-//! | `CTRL`, the counter | reset | reset | reset |
+//! ```text
+//! wire watchdog.reset    -> psm.watchdog       # system resets, stage by stage
+//! wire watchdog.reset    -> resets.watchdog    # subsystem resets, block by block
+//! wire powman.chip-reset -> watchdog.chip-reset
+//! wire cpu0.sysresetreq  -> watchdog.core-reset
+//! ```
 //!
-//! The middle column is the datasheet's "a debugger warm reset of either
-//! core (SYSRESETREQ) will also clear the watchdog reason register". The
-//! device tells its own reset from someone else's by remembering that it
-//! fired; that flag is in the snapshot.
+//! So a watchdog event with nothing selected resets nothing but this block,
+//! one with only `RESETS.WDSEL` bits resets those peripherals under running
+//! processors, and pico-sdk's `watchdog_reboot` (`PSM.WDSEL` = everything
+//! but the oscillators) is the reboot it is on the part. The pulse is made
+//! **after** the state lock is released, since a chip-level reset calls back
+//! in here.
+//!
+//! | | this watchdog firing | `chip-reset` | `core-reset` | power-on |
+//! | --- | --- | --- | --- | --- |
+//! | `REASON` | `TIMER` or `FORCE` | 0 | 0 | 0 |
+//! | `SCRATCH0`…`7` | kept | 0 | kept | 0 |
+//! | `CTRL`, the counter | reset | reset | kept | reset |
+//!
+//! `chip-reset` is §7.3.1: "All chip-level reset sources … also reset the
+//! system watchdog peripheral. This includes watchdog scratch registers" —
+//! which is how a watchdog event that POWMAN's `WDSEL` turns into a
+//! chip-level reset loses the scratch a PSM-level one keeps (§7.2's note).
+//! `core-reset` is the datasheet's "a debugger warm reset of either core
+//! (SYSRESETREQ or hartreset) will also clear the watchdog reason register".
+//!
+//! The first column's last row is this model's reading: nothing documents
+//! what a watchdog event that restarts no chip-level domain does to `CTRL`,
+//! and a counter left enabled at zero would fire for ever. pico-examples'
+//! `hello_watchdog` returns from `main` after a timeout reboot without
+//! touching the watchdog and is not reset again, so the block comes back
+//! disabled.
+//!
+//! ## A board with no reset tree
+//!
+//! With nothing wired to `reset` the device asks for a warm reset of the
+//! whole machine instead ([`RealizeCtx::machine_reset`]), performed at the
+//! next quantum boundary by calling [`Device::reset`] on every device with
+//! [`ResetKind::Warm`] — this one included, which keeps `REASON` through it
+//! by remembering that it fired; that flag is in the snapshot. Any other
+//! warm reset of the machine clears `REASON` and keeps the scratch.
 //!
 //! This is what the boot ROM's watchdog boot vector rests on: it reads
 //! `REASON` first thing (zero means a cold boot, and it wipes its own state),
@@ -66,17 +95,11 @@
 //!
 //! # Not modelled, and assumptions
 //!
-//! * **Selective reset.** `PSM.WDSEL`, `RESETS.WDSEL` and `POWMAN.WDSEL`
-//!   choose what a watchdog event resets, down to nothing at all. Here it
-//!   always resets the whole machine as a warm reset, which is what the SDK
-//!   and the boot ROM select (`PSM.WDSEL` = everything but the oscillators).
-//!   A chip-level watchdog reset (`POWMAN.WDSEL`), which would clear the
-//!   scratch registers, is therefore not available.
 //! * `PAUSE_*` are storage: a debug halt does not stop the counter.
 //! * A counter that is enabled at zero fires on the next tick, not inside
 //!   the write. `LOAD = n` fires `n` ticks later. (RP2040's erratum E1, two
 //!   decrements per tick, does not apply to RP2350.)
-//! * Having fired, the counter stops until the reset arrives.
+//! * Having fired, the block is disabled (above).
 //!
 //! Sources: the RP2350 datasheet §12.9 and §5.2.4; pico-sdk
 //! `hardware/regs/watchdog.h` and `hardware_watchdog/watchdog.c`
@@ -97,9 +120,10 @@ use crate::core::props::Props;
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::{Level, WireId, WireSource};
+use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::wire::{WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, Strobed, Strobes};
 use crate::dev::rp2::tickin::{self, TickInput, Ticked};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir};
@@ -107,8 +131,16 @@ use crate::machine::validate::{ClassSchema, PortDir};
 const CLASS_NAME: &str = "rp.watchdog";
 const STATE_VERSION: u32 = 1;
 
-/// The output pulsed when the watchdog resets the machine.
+/// The output pulsed when the watchdog fires.
 pub const RESET_PIN: &str = "reset";
+/// The input a chip-level reset arrives on: everything here is cleared.
+pub const CHIP_RESET_PIN: &str = "chip-reset";
+/// The input a core's own warm reset (`SYSRESETREQ`, `hartreset`) arrives
+/// on: `REASON` is cleared.
+pub const CORE_RESET_PIN: &str = "core-reset";
+
+const STROBE_CHIP_RESET: u32 = 0;
+const STROBE_CORE_RESET: u32 = 1;
 
 const CTRL: u64 = 0x00;
 const LOAD: u64 = 0x04;
@@ -150,11 +182,19 @@ impl State {
         tick: 0,
     };
 
-    /// Record why, and stop.
-    fn fire(&mut self, reason: u32) {
-        if !self.fired {
+    /// Record why, and stop. With a reset tree (`wired`) the block is back
+    /// at its reset state at once, less `REASON` and the scratch; without
+    /// one it waits for the machine's reset, which does the same.
+    fn fire(&mut self, reason: u32, wired: bool) {
+        if self.fired {
+            return;
+        }
+        self.reason = reason;
+        if wired {
+            self.ctrl = State::POWER_ON.ctrl;
+            self.count = 0;
+        } else {
             self.fired = true;
-            self.reason = reason;
         }
     }
 }
@@ -165,6 +205,9 @@ struct Registers {
     /// The machine's reset request, taken at realize.
     machine: Mutex<Option<Arc<MachineReset>>>,
     reset_out: Mutex<Option<WireSource>>,
+    /// Whether `reset` is connected: the board has a reset tree.
+    wired: AtomicBool,
+    strobes: Strobes,
     tick: AtomicU64,
     next_event: AtomicU64,
     lazy: LazyLink,
@@ -236,17 +279,23 @@ impl Registers {
         }
     }
 
-    /// Reset the machine. **Never called with the state lock held**: the
-    /// reset reaches every device, this one included.
+    /// Say that the watchdog fired: to the reset tree if the board has one,
+    /// and otherwise to the machine. **Never called with the state lock
+    /// held**: a reset reaches this device too.
     fn reset_machine(&self) {
+        let out = self.reset_out.lock().clone();
+        if let Some(out) = out {
+            resetin::pulse(&out);
+            return;
+        }
         let machine = self.machine.lock().clone();
         if let Some(machine) = machine {
             machine.request();
         }
-        let out = self.reset_out.lock().clone();
-        if let Some(out) = out {
-            out.pulse(Level::High);
-        }
+    }
+
+    fn wired(&self) -> bool {
+        self.wired.load(Ordering::Relaxed)
     }
 
     fn advance_to(&self, tick: u64) {
@@ -261,7 +310,7 @@ impl Registers {
             if self.counting(&state) {
                 if elapsed >= u64::from(state.count.max(1)) {
                     state.count = 0;
-                    state.fire(REASON_TIMER);
+                    state.fire(REASON_TIMER, self.wired());
                     fired = true;
                 } else {
                     // `elapsed < count`, so it fits.
@@ -324,7 +373,7 @@ impl Registers {
                 // set, and never reads back. The SDK sets it through the SET
                 // alias.
                 if op.apply(0, wdata) & CTRL_TRIGGER != 0 && !state.fired {
-                    state.fire(REASON_FORCE);
+                    state.fire(REASON_FORCE, self.wired());
                     trigger = true;
                 }
             }
@@ -341,6 +390,25 @@ impl Registers {
         }
         self.republish(&state);
         trigger
+    }
+}
+
+impl Strobed for Registers {
+    fn strobe(&self, which: u32) {
+        // Dropped if this is the watchdog's own event coming back round the
+        // tree, where the catch-up is already running.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        let mut state = self.state.lock();
+        match which {
+            STROBE_CHIP_RESET => {
+                let tick = state.tick;
+                *state = State::POWER_ON;
+                state.tick = tick;
+            }
+            STROBE_CORE_RESET => state.reason = 0,
+            _ => {}
+        }
+        self.republish(&state);
     }
 }
 
@@ -411,6 +479,8 @@ impl Default for Watchdog {
             tick_in: TickInput::new(),
             machine: Mutex::with_rank(LockRank::LEAF, None),
             reset_out: Mutex::with_rank(LockRank::WIRE, None),
+            wired: AtomicBool::new(false),
+            strobes: Strobes::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
@@ -492,11 +562,17 @@ impl Device for Watchdog {
             });
         }
         *self.regs.reset_out.lock() = Some(source);
+        self.regs.wired.store(true, Ordering::Relaxed);
         Ok(())
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
-        tickin::sink(&self.regs, port, sources)
+        let which = match port {
+            CHIP_RESET_PIN => STROBE_CHIP_RESET,
+            CORE_RESET_PIN => STROBE_CORE_RESET,
+            _ => return tickin::sink(&self.regs, port, sources),
+        };
+        Some(self.regs.strobes.sink(&self.regs, which, sources))
     }
 
     fn is_lazy(&self) -> bool {
@@ -560,6 +636,8 @@ pub fn schemas() -> Vec<ClassSchema> {
             .region("")
             .region("regs")
             .port(tickin::ENABLE_PIN, PortDir::In)
+            .port(CHIP_RESET_PIN, PortDir::In)
+            .port(CORE_RESET_PIN, PortDir::In)
             .port(RESET_PIN, PortDir::Out),
     ]
 }
@@ -638,12 +716,45 @@ mod tests {
 
         run(&dev, 1);
         assert_eq!(reset.rises(), 1);
-        assert_eq!(machine.take(), Some(ResetKind::Warm));
+        assert!(
+            machine.take().is_none(),
+            "a board with a reset tree decides for itself what restarts"
+        );
         assert_eq!(read(&dev, REASON), REASON_TIMER);
-        // It does not fire again while the reset is on its way.
+        // Having fired it is disabled: it does not fire again.
+        assert_eq!(read(&dev, CTRL), CTRL_PAUSE);
         assert_eq!(Device::next_event_tick(&dev), None);
         run(&dev, 5000);
         assert_eq!(reset.rises(), 1);
+    }
+
+    use crate::dev::rp2::resetin::testkit::strobe;
+
+    #[test]
+    fn a_chip_level_reset_clears_what_a_core_reset_and_its_own_event_keep() {
+        let (dev, _machine) = realized();
+        let (_w, reset) = watch(&dev, RESET_PIN);
+        write(&dev, SCRATCH0, 0x1234_5678);
+        write(&dev, 0x2000 + CTRL, CTRL_TRIGGER);
+        assert_eq!(reset.rises(), 1);
+        assert_eq!(read(&dev, REASON), REASON_FORCE);
+        assert_eq!(read(&dev, SCRATCH0), 0x1234_5678, "scratch survives the event");
+
+        // SYSRESETREQ on a core: the reason goes, the scratch stays.
+        strobe(&dev, CORE_RESET_PIN);
+        assert_eq!(read(&dev, REASON), 0);
+        assert_eq!(read(&dev, SCRATCH0), 0x1234_5678);
+
+        // A chip-level reset: everything goes, a running countdown too.
+        sdk_enable(&dev, 5);
+        write(&dev, 0x2000 + CTRL, CTRL_TRIGGER);
+        assert_eq!(read(&dev, REASON), REASON_FORCE);
+        sdk_enable(&dev, 5);
+        strobe(&dev, CHIP_RESET_PIN);
+        assert_eq!(read(&dev, REASON), 0);
+        assert_eq!(read(&dev, SCRATCH0), 0);
+        assert_eq!(read(&dev, CTRL), CTRL_PAUSE);
+        assert_eq!(Device::next_event_tick(&dev), None);
     }
 
     #[test]

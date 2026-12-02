@@ -230,6 +230,109 @@ pub fn port(schema: ClassSchema) -> ClassSchema {
     schema.port(RESET_PIN, PortDir::In)
 }
 
+// ---------------------------------------------------------------------------
+// Strobes: the reset tree above `RESETS`
+// ---------------------------------------------------------------------------
+
+/// The name of the input a power-on state machine stage restarts a block
+/// through.
+pub const RESTART_PIN: &str = "restart";
+
+/// A block with pulsed inputs: the lines of the reset tree *above* the
+/// `RESETS` controller.
+///
+/// The watchdog firing, a stage of the power-on state machine restarting
+/// ([`rp.psm`](super::psm)), a chip-level reset from POWMAN and a core's
+/// `SYSRESETREQ` are all events, not levels: the datasheet's sequencer
+/// (§7.4) asserts a stage's reset and releases it again by itself, with no
+/// software in between to see the block held. So these inputs are **edge**
+/// inputs. A rising edge calls [`Strobed::strobe`] with the number the block
+/// gave the pin; nothing happens on the falling edge and nothing is held.
+///
+/// That also makes them stateless, where [`ResetInput`] is not. A strobe
+/// line idles low and is back low before the access that pulsed it returns,
+/// so a snapshot never finds one high, the levels a restored machine
+/// re-delivers are all low, and a pin that starts out low sees no edge in
+/// them — which is the hazard `ResetInput` keeps its level in the snapshot
+/// to avoid.
+///
+/// Implemented on the shared inner struct, the one behind the `Arc` the
+/// device's region holds. Called with **no lock of the driver's held**; the
+/// block takes its own.
+pub trait Strobed: Send + Sync {
+    /// Input `which` rose.
+    fn strobe(&self, which: u32);
+}
+
+/// The pins built for a block's strobe inputs; a net holds its sinks weakly,
+/// so the block keeps them alive here.
+#[derive(Debug)]
+pub struct Strobes {
+    pins: Mutex<Vec<Arc<StrobePin>>>,
+}
+
+impl Default for Strobes {
+    fn default() -> Strobes {
+        Strobes::new()
+    }
+}
+
+impl Strobes {
+    /// No pins yet.
+    #[must_use]
+    pub fn new() -> Strobes {
+        Strobes {
+            pins: Mutex::with_rank(LockRank::WIRE, Vec::new()),
+        }
+    }
+
+    /// Build input `which` of `owner` as something a wire can drive.
+    #[must_use]
+    pub fn sink<T>(&self, owner: &Arc<T>, which: u32, sources: &[WireId]) -> SinkPin
+    where
+        T: Strobed + 'static,
+    {
+        let pin = Arc::new(StrobePin {
+            owner: Arc::downgrade(owner) as Weak<dyn Strobed>,
+            which,
+            inputs: FanIn::new(sources),
+            high: AtomicBool::new(false),
+        });
+        self.pins.lock().push(Arc::clone(&pin));
+        SinkPin { sink: pin, line: 0 }
+    }
+}
+
+/// One strobe input. Holds its device weakly: the device owns the pin
+/// through its [`Strobes`].
+#[derive(Debug)]
+pub struct StrobePin {
+    owner: Weak<dyn Strobed>,
+    which: u32,
+    inputs: FanIn,
+    /// The resolved level last seen, so that only an edge acts.
+    high: AtomicBool,
+}
+
+impl WireSink for StrobePin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.inputs.set(src, level);
+        let high = self.inputs.resolve(Resolve::Or).is_high();
+        if self.high.swap(high, Ordering::Relaxed) == high || !high {
+            return;
+        }
+        if let Some(owner) = self.owner.upgrade() {
+            owner.strobe(self.which);
+        }
+    }
+}
+
+/// Pulse an output: high, then low. Called with **no lock held**.
+pub fn pulse(out: &crate::core::wire::WireSource) {
+    out.set(Level::High);
+    out.set(Level::Low);
+}
+
 /// What the tests of this family pulse a block's reset with.
 #[cfg(test)]
 pub(crate) mod testkit {
@@ -280,6 +383,16 @@ pub(crate) mod testkit {
                 "register {offset:#x} is not at its reset value"
             );
         }
+    }
+
+    /// Pulse the strobe input `port` of `dev`: high, then low.
+    pub(crate) fn strobe(dev: &dyn Device, port: &str) {
+        let id = WireId::new(0x57b);
+        let pin = dev
+            .sink(port, &[id])
+            .unwrap_or_else(|| panic!("no `{port}` input"));
+        pin.sink.set_level(id, pin.line, Level::High);
+        pin.sink.set_level(id, pin.line, Level::Low);
     }
 
     /// Draw a `reset` wire into `dev` and return the pin with the id that

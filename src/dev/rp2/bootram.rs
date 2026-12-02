@@ -73,6 +73,7 @@ use crate::core::space::{
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
+use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::machine::Instance;
 use crate::machine::validate::ClassSchema;
@@ -98,6 +99,9 @@ struct State {
 
 #[derive(Debug)]
 struct Registers {
+    /// The `restart` input: the power-on state machine's stage for this
+    /// block ([`Strobed`]).
+    strobes: Strobes,
     state: Mutex<State>,
 }
 
@@ -200,6 +204,7 @@ impl BootRam {
         props.reader().finish()?;
         let ram = Arc::new(RamStore::try_new(RAM_BYTES)?);
         let regs = Arc::new(Registers {
+            strobes: Strobes::new(),
             state: Mutex::with_rank(LockRank::DEVICE, State::default()),
         });
         let aperture = Region::io(
@@ -222,6 +227,14 @@ impl BootRam {
             ],
         ));
         Ok(BootRam { ram, regs, region })
+    }
+}
+
+impl Strobed for Registers {
+    /// The block's stage of the power-on state machine restarted: what a
+    /// warm reset does to it.
+    fn strobe(&self, _which: u32) {
+        *self.state.lock() = State::default();
     }
 }
 
@@ -270,6 +283,14 @@ impl Device for BootRam {
         Ok(())
     }
 
+    fn sink(
+        &self,
+        port: &str,
+        sources: &[crate::core::wire::WireId],
+    ) -> Option<crate::core::device::SinkPin> {
+        (port == RESTART_PIN).then(|| self.regs.strobes.sink(&self.regs, 0, sources))
+    }
+
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
     }
@@ -307,7 +328,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.bootram`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    vec![ClassSchema::new(CLASS_NAME).region("").region("regs")]
+    vec![ClassSchema::new(CLASS_NAME)
+        .port(RESTART_PIN, crate::machine::validate::PortDir::In).region("").region("regs")]
 }
 
 #[cfg(test)]

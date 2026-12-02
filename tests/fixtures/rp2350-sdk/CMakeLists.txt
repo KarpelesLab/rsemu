@@ -135,6 +135,15 @@ pico_enable_stdio_uart(usb_host 1)
 pico_enable_stdio_usb(usb_host 0)
 pico_add_extra_outputs(usb_host)
 
+# tests/rp2350_reboot.rs: each kind of reset the chip gives itself — watchdog
+# timeout and reboot, a WDSEL subset, POWMAN's chip-level resets, SYSRESETREQ
+# — and what survives it.
+add_executable(reboot reboot.c)
+target_link_libraries(reboot pico_stdlib hardware_pwm hardware_watchdog)
+pico_enable_stdio_uart(reboot 1)
+pico_enable_stdio_usb(reboot 0)
+pico_add_extra_outputs(reboot)
+
 # benches/rp2350_realtime.rs: one executable per firmware shape it times
 # (perf.c says which is which).
 foreach(shape sleep:1 pwm:2 busy:3 compute:4 pingpong:5 dual:6)

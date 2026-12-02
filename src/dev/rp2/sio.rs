@@ -120,6 +120,7 @@ use crate::core::space::{
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU32, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireSource};
+use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::AliasOp;
 use crate::dev::rp2::pins::{PIN_BANK, PinBank, SioWord};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
@@ -569,6 +570,9 @@ struct Banks {
 }
 
 struct Registers {
+    /// The `restart` input: the power-on state machine's stage for this
+    /// block ([`Strobed`]).
+    strobes: Strobes,
     inner: Mutex<Inner>,
     outs: Mutex<[Option<WireSource>; OUTPUTS]>,
     /// Which requester each core answers for.
@@ -960,6 +964,7 @@ impl Sio {
 impl Default for Sio {
     fn default() -> Sio {
         let regs = Arc::new(Registers {
+            strobes: Strobes::new(),
             inner: Mutex::with_rank(
                 LockRank::DEVICE,
                 Inner {
@@ -991,6 +996,19 @@ impl Default for Sio {
             processors: Vec::new(),
             bank0: None,
             qspi: None,
+        }
+    }
+}
+
+impl Strobed for Registers {
+    /// The block's stage of the power-on state machine restarted: what a
+    /// warm reset does to it.
+    fn strobe(&self, _which: u32) {
+        self.with(|s| *s = State::power_on());
+        for word in [SioWord::Out, SioWord::Oe] {
+            for hi in [false, true] {
+                self.gpio_write(word, hi, AliasOp::Write, 0);
+            }
         }
     }
 }
@@ -1089,6 +1107,14 @@ impl Device for Sio {
         self.gpio_write(false, AliasOp::Write, out);
         self.gpio_write(true, AliasOp::Write, oe);
         Ok(())
+    }
+
+    fn sink(
+        &self,
+        port: &str,
+        sources: &[crate::core::wire::WireId],
+    ) -> Option<crate::core::device::SinkPin> {
+        (port == RESTART_PIN).then(|| self.regs.strobes.sink(&self.regs, 0, sources))
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -1207,6 +1233,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = ClassSchema::new(CLASS_NAME)
+        .port(RESTART_PIN, crate::machine::validate::PortDir::In)
         .prop(PropSchema::new("processors", ValueKind::List))
         .prop(PropSchema::new("bank0", ValueKind::Link))
         .prop(PropSchema::new("qspi", ValueKind::Link))

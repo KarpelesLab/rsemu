@@ -614,7 +614,11 @@ const EXPECTED: &[&str] = &[
     "adc rebooted: cs=00000000 fcs=00000100 div=000000 inte=0",
     "pio0 rebooted: ctrl=0 clkdiv=00010000 pinctrl=14000000 fstat=0f000f00 addr=0 inte=0",
     "timer1 rebooted: armed=0 inte=0 intr=0 alarm2=0",
-    "pads rebooted: out=116 func=116",
+    // Both pads had been taken out of isolation, and a watchdog reboot does
+    // not put them back: the pad registers are reset through `RESETS`, which
+    // spares `ISO` (datasheet §9.7). Only the switched core losing power, or
+    // a power-on, isolates a pad again.
+    "pads rebooted: out=016 func=016",
     "io rebooted: out=1f func=1f",
     "done",
 ];

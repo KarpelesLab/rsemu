@@ -25,7 +25,8 @@
 //! | | |
 //! | --- | --- |
 //! | `BADPASSWD` | set by a protected write without the password; write-one-to-clear (with the password) |
-//! | `CHIP_RESET` | `HAD_POR` after power-on. `RESCUE_FLAG` always reads 0, so the boot ROM never parks in its rescue halt. `DOUBLE_TAP` is storage |
+//! | `CHIP_RESET` | which chip-level reset was the last: `HAD_POR` after power-on, one of the four `HAD_WATCHDOG_RESET_*` after a watchdog event `WDSEL` made one (below). `RESCUE_FLAG` always reads 0, so the boot ROM never parks in its rescue halt. `DOUBLE_TAP` is storage |
+//! | `WDSEL` | what a watchdog event does at chip level, see "Resets" |
 //! | `STATE` | see below |
 //! | `TIMER`, `SET_TIME_*`, `READ_TIME_*`, `ALARM_TIME_*` | the always-on timer, see below |
 //! | `BOOTDIS` | `NOW` is write-one-to-clear, `NEXT` can be set but not cleared |
@@ -33,7 +34,7 @@
 //! | `VREG_STS` | reads `VOUT_OK`: the regulator is in regulation and has started |
 //! | `INTR`/`INTE`/`INTF`/`INTS` | `INTR.TIMER` follows `TIMER.ALARM`. `irq_timer` is `INTS.TIMER`; `irq_pow` is the other three |
 //!
-//! Everything else — `VREG*`, `BOD*`, `LPOSC`, `WDSEL`, `SEQ_CFG`,
+//! Everything else — `VREG*`, `BOD*`, `LPOSC`, `SEQ_CFG`,
 //! `POW_FASTDIV`, `POW_DELAY`, `EXT_CTRL0/1`, `EXT_TIME_REF`, the
 //! `*_FREQ_KHZ_*` pairs, `PWRUP0`…`3`, `DBG_PWRCFG`, `DBGCONFIG`, `SCRATCH*`,
 //! `BOOT*` — is **storage** with the datasheet's masks and reset values.
@@ -111,14 +112,51 @@
 //! table under `CHIP_RESET` ("timer no, powman no") and is why `SCRATCH*` and
 //! `BOOT*` here outlive what the watchdog's scratch registers do not.
 //!
+//! ## The watchdog's chip-level resets
+//!
+//! The block is also where a watchdog event becomes a *chip-level* reset
+//! (§7.3). The `watchdog` input is pulsed by [`rp.psm`](super::psm) when the
+//! watchdog fired with `PSM.WDSEL` selecting `CLOCKS` or an earlier stage —
+//! "powman ignores watchdog resets that do not select at least the CLOCKS
+//! stage" (`WDSEL`'s description) — and the deepest reset `WDSEL` selects is
+//! the one that happens:
+//!
+//! | `WDSEL` bit | `CHIP_RESET` reads | POWMAN | `isolate` | `chip-reset` |
+//! | --- | --- | --- | --- | --- |
+//! | `RESET_POWMAN_ASYNC` (0) | `HAD_WATCHDOG_RESET_POWMAN_ASYNC` | defaults, timer cleared | pulsed | pulsed |
+//! | `RESET_POWMAN` (4) | `HAD_WATCHDOG_RESET_POWMAN` | defaults, timer cleared | pulsed | pulsed |
+//! | `RESET_SWCORE` (8) | `HAD_WATCHDOG_RESET_SWCORE` | untouched | pulsed | pulsed |
+//! | `RESET_RSM` (12) | `HAD_WATCHDOG_RESET_RSM` | untouched | — | pulsed |
+//! | none | unchanged | untouched | — | — |
+//!
+//! `chip-reset` goes to the power-on state machine, which restarts every
+//! stage and clears its own registers, and to the watchdog, which loses its
+//! scratch registers and its `REASON` (§7.3.1). `isolate` is the switched
+//! core's isolation signal, which sets every pad's `ISO` bit (§9.7; the
+//! pads' `isolate` input). `SCRATCH0`…`7`, `BOOT0`…`3` and `DOUBLE_TAP`
+//! survive all four: §7.3.1's table marks them reset only by a power-on, a
+//! brown-out or the `RUN` pin. `CHIP_RESET` holds one `HAD_*` flag, the last
+//! reset's — the field descriptions all begin "Last reset was".
+//!
+//! ```text
+//! wire psm.chip-watchdog -> powman.watchdog
+//! wire powman.chip-reset -> psm.chip-reset
+//! wire powman.chip-reset -> watchdog.chip-reset
+//! wire powman.isolate    -> pads_bank0.isolate
+//! ```
+//!
+//! The datasheet calls the first row a hard reset of POWMAN and the second
+//! a soft one without saying what differs; they are the same here.
+//!
 //! # Not modelled
 //!
 //! * Switching a domain off, the wake-up that follows, and with them
 //!   `PWRUPn` events, `PWRUP_ON_ALARM`, `LAST_SWCORE_PWRUP`, the
 //!   `BOOTDIS.NEXT` → `NOW` transfer, and the `STATE.REQ_IGNORED` /
 //!   `PWRUP_WHILE_WAITING` flags (never set).
-//! * Chip-level reset sources other than power-on: no `HAD_*` flag but
-//!   `HAD_POR` is ever set, and `WDSEL` selects nothing.
+//! * Chip-level reset sources other than power-on and the watchdog: the
+//!   `RUN` pin, a brown-out, the glitch detector and the debugger's resets
+//!   never happen, so their `HAD_*` flags never set.
 //! * The regulator and brown-out detector: `INTR.VREG_OUTPUT_LOW` never
 //!   sets.
 //! * GPIO time references: `USE_GPIO_1KHZ` keeps counting the device's own
@@ -142,15 +180,16 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind};
+use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::Props;
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::{Level, WireSource};
+use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{self, Strobed, Strobes};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir};
 
@@ -161,6 +200,17 @@ const STATE_VERSION: u32 = 1;
 pub const IRQ_POW_PIN: &str = "irq_pow";
 /// The always-on timer's interrupt output (NVIC 45).
 pub const IRQ_TIMER_PIN: &str = "irq_timer";
+/// The output pulsed for a chip-level reset: the power-on state machine and
+/// the watchdog take it.
+pub const CHIP_RESET_PIN: &str = "chip-reset";
+/// The output pulsed when the switched core is reset or powered down: the
+/// isolation signal the pads' `ISO` bits are set by (datasheet §9.7).
+pub const ISOLATE_PIN: &str = "isolate";
+/// The input the power-on state machine pulses when the watchdog fired and
+/// selected `CLOCKS` or an earlier stage.
+pub const WATCHDOG_PIN: &str = "watchdog";
+
+const STROBE_WATCHDOG: u32 = 0;
 
 /// What bits 31:16 of a protected write must be.
 const PASSWORD: u32 = 0x5afe;
@@ -171,6 +221,7 @@ const BADPASSWD: u64 = 0x00;
 const VREG_CTRL: u64 = 0x04;
 const VREG_STS: u64 = 0x08;
 const CHIP_RESET: u64 = 0x2c;
+const WDSEL: u64 = 0x30;
 const SEQ_CFG: u64 = 0x34;
 const STATE: u64 = 0x38;
 const SET_TIME_63TO48: u64 = 0x60;
@@ -235,6 +286,15 @@ const VREG_CTRL_UNLOCK: u32 = 1 << 13;
 const VREG_STS_VOUT_OK: u32 = 1 << 4;
 const CHIP_RESET_DOUBLE_TAP: u32 = 1 << 0;
 const CHIP_RESET_HAD_POR: u32 = 1 << 16;
+const CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN_ASYNC: u32 = 1 << 22;
+const CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN: u32 = 1 << 23;
+const CHIP_RESET_HAD_WATCHDOG_RESET_SWCORE: u32 = 1 << 24;
+const CHIP_RESET_HAD_WATCHDOG_RESET_RSM: u32 = 1 << 28;
+
+const WDSEL_RESET_POWMAN_ASYNC: u32 = 1 << 0;
+const WDSEL_RESET_POWMAN: u32 = 1 << 4;
+const WDSEL_RESET_SWCORE: u32 = 1 << 8;
+const WDSEL_RESET_RSM: u32 = 1 << 12;
 const SEQ_CFG_USING_FAST_POWCK: u32 = 1 << 20;
 
 const STATE_REQ_LSB: u32 = 4;
@@ -456,6 +516,9 @@ struct Registers {
     state: Mutex<State>,
     irq_pow: Mutex<Option<WireSource>>,
     irq_timer: Mutex<Option<WireSource>>,
+    chip_reset_out: Mutex<Option<WireSource>>,
+    isolate_out: Mutex<Option<WireSource>>,
+    strobes: Strobes,
     tick: AtomicU64,
     next_event: AtomicU64,
     lazy: LazyLink,
@@ -662,6 +725,71 @@ impl RegBlock for Registers {
     }
 }
 
+impl Registers {
+    /// A chip-level reset that leaves the always-on domain's supply up: the
+    /// switched core is isolated first if it is reset (`isolate`), then
+    /// everything under the power-on state machine restarts. Called with
+    /// **no lock held**.
+    fn chip_reset(&self, isolate: bool) {
+        if isolate {
+            let out = self.isolate_out.lock().clone();
+            if let Some(out) = out {
+                resetin::pulse(&out);
+            }
+        }
+        let out = self.chip_reset_out.lock().clone();
+        if let Some(out) = out {
+            resetin::pulse(&out);
+        }
+    }
+}
+
+impl Strobed for Registers {
+    /// The watchdog fired, and `PSM.WDSEL` selected `CLOCKS` or an earlier
+    /// stage — the only kind of watchdog event `WDSEL` here applies to
+    /// (its register description).
+    fn strobe(&self, _which: u32) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        let isolate = {
+            let mut state = self.state.lock();
+            let wdsel = state.word(WDSEL);
+            // The deepest reset selected is the one that happened.
+            let (flag, powman, swcore) = if wdsel & WDSEL_RESET_POWMAN_ASYNC != 0 {
+                (CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN_ASYNC, true, true)
+            } else if wdsel & WDSEL_RESET_POWMAN != 0 {
+                (CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN, true, true)
+            } else if wdsel & WDSEL_RESET_SWCORE != 0 {
+                (CHIP_RESET_HAD_WATCHDOG_RESET_SWCORE, false, true)
+            } else if wdsel & WDSEL_RESET_RSM != 0 {
+                (CHIP_RESET_HAD_WATCHDOG_RESET_RSM, false, false)
+            } else {
+                return;
+            };
+            let double_tap = state.chip_reset & CHIP_RESET_DOUBLE_TAP;
+            if powman {
+                // "Restore powman defaults, reset the timer": everything
+                // but the scratch and boot registers and the double-tap
+                // flag, which §7.3.1's table says no watchdog reset loses.
+                let mut next = State::power_on();
+                next.tick = state.tick;
+                let keep = (SCRATCH0 / 4) as usize..=(BOOT3 / 4) as usize;
+                next.words[keep.clone()].copy_from_slice(&state.words[keep]);
+                *state = next;
+            }
+            // `CHIP_RESET` says what the *last* reset was.
+            state.chip_reset = flag | double_tap;
+            // Every one of these ends in power state P0.0.
+            state.req = 0;
+            state.current = 0;
+            state.waiting = false;
+            self.republish(&state);
+            swcore
+        };
+        self.refresh_irq();
+        self.chip_reset(isolate);
+    }
+}
+
 /// The RP2350 power manager.
 #[derive(Debug)]
 pub struct Powman {
@@ -687,6 +815,9 @@ impl Default for Powman {
             state: Mutex::with_rank(LockRank::DEVICE, State::power_on()),
             irq_pow: Mutex::with_rank(LockRank::WIRE, None),
             irq_timer: Mutex::with_rank(LockRank::WIRE, None),
+            chip_reset_out: Mutex::with_rank(LockRank::WIRE, None),
+            isolate_out: Mutex::with_rank(LockRank::WIRE, None),
+            strobes: Strobes::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
@@ -775,17 +906,31 @@ impl Device for Powman {
         match port {
             IRQ_POW_PIN => *self.regs.irq_pow.lock() = Some(source),
             IRQ_TIMER_PIN => *self.regs.irq_timer.lock() = Some(source),
+            CHIP_RESET_PIN => {
+                source.set(Level::Low);
+                *self.regs.chip_reset_out.lock() = Some(source);
+            }
+            ISOLATE_PIN => {
+                source.set(Level::Low);
+                *self.regs.isolate_out.lock() = Some(source);
+            }
             _ => {
                 return Err(Error::Config {
                     at: port.to_string(),
                     message: format!(
-                        "the power manager drives `{IRQ_POW_PIN}` and `{IRQ_TIMER_PIN}`"
+                        "the power manager drives `{IRQ_POW_PIN}`, `{IRQ_TIMER_PIN}`, \
+                         `{CHIP_RESET_PIN}` and `{ISOLATE_PIN}`"
                     ),
                 });
             }
         }
         self.regs.refresh_irq();
         Ok(())
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        (port == WATCHDOG_PIN)
+            .then(|| self.regs.strobes.sink(&self.regs, STROBE_WATCHDOG, sources))
     }
 
     fn announce(&self, port: &str) {
@@ -855,7 +1000,10 @@ pub fn schemas() -> Vec<ClassSchema> {
             .region("")
             .region("regs")
             .port(IRQ_POW_PIN, PortDir::Out)
-            .port(IRQ_TIMER_PIN, PortDir::Out),
+            .port(IRQ_TIMER_PIN, PortDir::Out)
+            .port(CHIP_RESET_PIN, PortDir::Out)
+            .port(ISOLATE_PIN, PortDir::Out)
+            .port(WATCHDOG_PIN, PortDir::In),
     ]
 }
 
@@ -943,6 +1091,63 @@ mod tests {
         write(&dev, CLR + TIMER, KEY | TIMER_RUN);
         let at = Device::current_tick(&dev) + 3;
         assert_eq!(regs.read_register(READ_TIME_LOWER, at), 2);
+    }
+
+    /// §7.3.1's table, for the four chip-level resets a watchdog event can
+    /// be: what `CHIP_RESET` records, what POWMAN keeps, and which of the two
+    /// outputs is pulsed.
+    #[test]
+    fn a_watchdog_event_is_the_chip_level_reset_wdsel_selects() {
+        use crate::dev::rp2::resetin::testkit::strobe;
+
+        let dev = Powman::default();
+        let (_w1, chip) = watch(&dev, CHIP_RESET_PIN);
+        let (_w2, isolate) = watch(&dev, ISOLATE_PIN);
+        write(&dev, SCRATCH0, 0x1234_5678);
+        write(&dev, BOOT0, 0xb007_c0d3);
+        // Not a reset value: a POWMAN reset puts it back.
+        write(&dev, 0x3c, KEY | 0x123);
+        write(&dev, TIMER, KEY | TIMER_RUN);
+        run(&dev, 7);
+
+        // Nothing selected: the event is not POWMAN's business.
+        strobe(&dev, WATCHDOG_PIN);
+        assert_eq!(read(&dev, CHIP_RESET), CHIP_RESET_HAD_POR);
+        assert_eq!((chip.rises(), isolate.rises()), (0, 0));
+
+        // The power-on state machine alone.
+        write(&dev, WDSEL, KEY | WDSEL_RESET_RSM);
+        strobe(&dev, WATCHDOG_PIN);
+        assert_eq!(read(&dev, CHIP_RESET), CHIP_RESET_HAD_WATCHDOG_RESET_RSM);
+        assert_eq!((chip.rises(), isolate.rises()), (1, 0));
+        assert_eq!(read(&dev, 0x3c), 0x123, "POWMAN itself is untouched");
+        assert_eq!(get_ms(&dev), 7);
+
+        // The switched core: the pads are isolated first.
+        write(&dev, WDSEL, KEY | WDSEL_RESET_SWCORE);
+        strobe(&dev, WATCHDOG_PIN);
+        assert_eq!(read(&dev, CHIP_RESET), CHIP_RESET_HAD_WATCHDOG_RESET_SWCORE);
+        assert_eq!((chip.rises(), isolate.rises()), (2, 1));
+        assert_eq!(read(&dev, 0x3c), 0x123);
+
+        // POWMAN too: its defaults and its timer, but not the scratch.
+        write(&dev, WDSEL, KEY | WDSEL_RESET_POWMAN | WDSEL_RESET_RSM);
+        strobe(&dev, WATCHDOG_PIN);
+        assert_eq!(read(&dev, CHIP_RESET), CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN);
+        assert_eq!((chip.rises(), isolate.rises()), (3, 2));
+        assert_eq!(read(&dev, 0x3c), 0x40, "POW_FASTDIV is back at reset");
+        assert_eq!(read(&dev, WDSEL), 0);
+        assert_eq!(read(&dev, TIMER) & TIMER_RUN, 0);
+        assert_eq!(read(&dev, SCRATCH0), 0x1234_5678);
+        assert_eq!(read(&dev, BOOT0), 0xb007_c0d3);
+
+        write(&dev, WDSEL, KEY | WDSEL_RESET_POWMAN_ASYNC);
+        strobe(&dev, WATCHDOG_PIN);
+        assert_eq!(
+            read(&dev, CHIP_RESET),
+            CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN_ASYNC
+        );
+        assert_eq!(read(&dev, SCRATCH0), 0x1234_5678);
     }
 
     #[test]

@@ -1,15 +1,14 @@
-//! The RP2350's small system-control blocks: five register files firmware
+//! The RP2350's small system-control blocks: four register files firmware
 //! writes on the way up and never waits on.
 //!
 //! | Class | Base | Datasheet | What it is here |
 //! | --- | --- | --- | --- |
-//! | `rp.psm` | `0x4001_8000` | §7.4, power-on state machine | `FRCE_ON`, `FRCE_OFF`, `WDSEL` as storage; `DONE` follows `FRCE_OFF` |
 //! | `rp.accessctrl` | `0x4006_0000` | §10.6, access control | every register with its reset value, the `0xacce` write password, `CFGRESET`, `LOCK`, who may write the block (`enforce`) and, given the machine's address space, **the bus filters** |
 //! | `rp.busctrl` | `0x4006_8000` | §12.15.4, bus control | `BUS_PRIORITY` as storage, `BUS_PRIORITY_ACK` = 1, performance counters that stay zero |
 //! | `rp.tbman` | `0x4016_0000` | §12.15.3, testbench manager | `PLATFORM` = `ASIC` |
 //! | `rp.glitch-detector` | `0x4015_8000` | §10.9, glitch detector | storage with the `LOCK` rule; no detector ever fires on its own |
 //!
-//! All five are **storage with the right masks and reset values** unless a
+//! All four are **storage with the right masks and reset values** unless a
 //! row below says otherwise. Each decodes the four atomic aliases
 //! ([`alias`](super::alias)); a hole inside a block reads zero and ignores a
 //! write.
@@ -17,31 +16,15 @@
 //! `rp.busctrl` and `rp.tbman` have a `reset` input for their `RESETS` bits
 //! (1 and 22; [`resetin`]): the line's rising edge puts the
 //! register file back to its reset values, and a held block reads zero —
-//! `TBMAN.PLATFORM` included. The other three have no bit in `RESETS` and
-//! no pin.
+//! `TBMAN.PLATFORM` included. The other two have no bit in `RESETS` and
+//! no such pin.
 //!
-//! # `rp.psm`
+//! The power-on state machine, which used to be a fifth, is
+//! [`rp.psm`](super::psm).
 //!
-//! One bit per power-on stage, `PROC_COLD` (0) to `PROC1` (24). Every stage
-//! is up from the first instruction, so `DONE` reads all ones — less any
-//! stage `FRCE_OFF` holds down, which is the one thing the boot ROM checks:
-//! with secure boot enabled it sets `FRCE_OFF.PROC1` through the SET alias,
-//! requires the bit to read back, and clears it through the CLR alias.
-//! Forcing a stage off does **not** reset or stop anything; `FRCE_ON` and
-//! `WDSEL` are storage.
-//!
-//! **`WDSEL` survives a warm reset** and is cleared by a power-on one. It is
-//! the register that says where a watchdog reset restarts the sequence from
-//! (§7.4.3), so that restart cannot be what clears it, and the boot ROM
-//! reads it back *after* a watchdog reset to learn how deep the reset went:
-//! `varm_boot_path.c` will not start its USB bootloader with
-//! `WATCHDOG.REASON` set unless `WDSEL` still names `ROSC` or an earlier
-//! stage, and reboots through its own `reboot` — which writes
-//! `WDSEL = ~PROC_COLD` — to get there. With the register cleared by the
-//! reset it selects, that is a loop: BOOTSEL asked for by firmware, or by
-//! the button after any watchdog reboot, never arrived. `FRCE_ON` and
-//! `FRCE_OFF` go back to zero either way; nothing documents theirs, and the
-//! ROM leaves both clear.
+//! `rp.accessctrl` is restarted by the state machine's `ACCESSCTRL` stage
+//! through a `restart` input ([`resetin::Strobed`]): every register returns
+//! to its reset value, `LOCK` included.
 //!
 //! # `rp.accessctrl`
 //!
@@ -190,8 +173,8 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::WireId;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
-use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
-use crate::machine::validate::{ClassSchema, PropSchema};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable, Strobed, Strobes};
+use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 use crate::machine::{BindCtx, Instance};
 
 /// 2: the chunk begins with whether the block is held in reset
@@ -202,15 +185,6 @@ const STATE_VERSION: u32 = 2;
 const MAX_WORDS: usize = 0xec / 4;
 
 type Words = [u32; MAX_WORDS];
-
-// -- PSM ---------------------------------------------------------------------
-
-const PSM_FRCE_ON: u64 = 0x0;
-const PSM_FRCE_OFF: u64 = 0x4;
-const PSM_WDSEL: u64 = 0x8;
-const PSM_DONE: u64 = 0xc;
-/// `PSM_*_BITS`: `PROC_COLD` (0) to `PROC1` (24).
-const PSM_MASK: u32 = 0x01ff_ffff;
 
 // -- ACCESSCTRL ----------------------------------------------------------------
 
@@ -413,11 +387,9 @@ fn idx(offset: u64) -> usize {
     (offset / 4) as usize
 }
 
-/// Which of the five blocks an instance is.
+/// Which of the four blocks an instance is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// `rp.psm`.
-    Psm,
     /// `rp.accessctrl`.
     Accessctrl,
     /// `rp.busctrl`.
@@ -432,7 +404,6 @@ impl Kind {
     /// How many words the block's register file (and its snapshot) holds.
     fn words(self) -> usize {
         match self {
-            Kind::Psm => 3,
             Kind::Accessctrl => MAX_WORDS,
             Kind::Busctrl => idx(BUS_PERFSEL3) + 1,
             Kind::Tbman => 0,
@@ -449,7 +420,7 @@ impl Kind {
     fn power_on(self) -> Words {
         let mut words = [0u32; MAX_WORDS];
         match self {
-            Kind::Psm | Kind::Tbman => {}
+            Kind::Tbman => {}
             Kind::Accessctrl => {
                 words[idx(AC_LOCK)] = AC_LOCK_DMA;
                 Self::accessctrl_config_reset(&mut words);
@@ -481,7 +452,6 @@ impl Kind {
     /// that must not smuggle in a value the register could never hold.
     fn mask(self, offset: u64) -> u32 {
         match (self, offset) {
-            (Kind::Psm, _) => PSM_MASK,
             (Kind::Accessctrl, AC_LOCK) => 0xf,
             (Kind::Accessctrl, AC_FORCE_CORE_NS) => 0x2,
             (Kind::Accessctrl, AC_CFGRESET) => 0,
@@ -506,9 +476,7 @@ impl Kind {
         }
         let stored = words[idx(offset)];
         match (self, offset) {
-            (Kind::Psm, PSM_FRCE_ON | PSM_FRCE_OFF | PSM_WDSEL) => stored,
             // Everything is powered up, except what is being held off.
-            (Kind::Psm, PSM_DONE) => PSM_MASK & !words[idx(PSM_FRCE_OFF)],
             (Kind::Accessctrl, AC_LOCK) => stored | AC_LOCK_DMA,
             (Kind::Accessctrl, o) if o <= AC_LAST => stored,
             (Kind::Busctrl, BUS_PRIORITY_ACK) => 1,
@@ -527,7 +495,6 @@ impl Kind {
         // An ordinary read/write field.
         let plain = op.apply(old, wdata) & self.mask(offset);
         match (self, offset) {
-            (Kind::Psm, PSM_FRCE_ON | PSM_FRCE_OFF | PSM_WDSEL) => words[idx(offset)] = plain,
             (Kind::Accessctrl, AC_GPIO_NSMASK0 | AC_GPIO_NSMASK1) => words[idx(offset)] = plain,
             (Kind::Accessctrl, o) if o <= AC_LAST => {
                 if wdata >> 16 != AC_PASSWORD {
@@ -580,6 +547,8 @@ struct Registers {
     words: Mutex<Words>,
     /// The `RESETS` line, for the two kinds that have one.
     reset: ResetInput,
+    /// ACCESSCTRL's `restart` input.
+    strobes: Strobes,
     /// ACCESSCTRL's bus filters. A leaf: taken under `words` to read `who`,
     /// and never held across the space.
     filters: Mutex<Filters>,
@@ -762,6 +731,14 @@ impl Resettable for Registers {
     }
 }
 
+impl Strobed for Registers {
+    /// The power-on state machine restarted the block's stage.
+    fn strobe(&self, _which: u32) {
+        *self.words.lock() = self.kind.power_on();
+        self.refresh(None);
+    }
+}
+
 impl RegBlock for Registers {
     fn read_reg(&self, offset: u64, _attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         Ok(self.kind.read(&self.words.lock(), offset))
@@ -874,7 +851,6 @@ impl Sysctl {
 
     fn build(kind: Kind, enforce: bool) -> Sysctl {
         let (class, name): (&'static DeviceClass, _) = match kind {
-            Kind::Psm => (&PSM, "psm"),
             Kind::Accessctrl => (&ACCESSCTRL, "accessctrl"),
             Kind::Busctrl => (&BUSCTRL, "busctrl"),
             Kind::Tbman => (&TBMAN, "tbman"),
@@ -885,6 +861,7 @@ impl Sysctl {
             enforce,
             words: Mutex::with_rank(LockRank::DEVICE, kind.power_on()),
             reset: ResetInput::new(),
+            strobes: Strobes::new(),
             filters: Mutex::with_rank(LockRank::LEAF, Filters::default()),
             bound: AtomicBool::new(false),
             stale: AtomicBool::new(false),
@@ -921,16 +898,8 @@ impl Device for Sysctl {
         Ok(())
     }
 
-    fn reset(&self, kind: ResetKind) {
-        let mut words = self.regs.words.lock();
-        // The PSM is what a watchdog reset restarts, from the stage `WDSEL`
-        // selects: the selection outlives the restart (module docs).
-        let wdsel = words[idx(PSM_WDSEL)];
-        *words = self.regs.kind.power_on();
-        if self.regs.kind == Kind::Psm && !kind.is_power_on() {
-            words[idx(PSM_WDSEL)] = wdsel;
-        }
-        drop(words);
+    fn reset(&self, _kind: ResetKind) {
+        *self.regs.words.lock() = self.regs.kind.power_on();
         self.regs.refresh(None);
     }
 
@@ -1006,8 +975,12 @@ impl Device for Sysctl {
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        // The power-on state machine has a stage for ACCESSCTRL.
+        if self.regs.kind == Kind::Accessctrl && port == resetin::RESTART_PIN {
+            return Some(self.regs.strobes.sink(&self.regs, 0, sources));
+        }
         // RESETS has a bit for BUSCTRL (1) and TBMAN (22) and none for the
-        // other three.
+        // other two.
         if !self.regs.kind.resettable() {
             return None;
         }
@@ -1038,16 +1011,6 @@ impl Instance for Sysctl {
         Ok(())
     }
 }
-
-/// The `rp.psm` device class.
-pub static PSM: DeviceClass = DeviceClass {
-    name: "rp.psm",
-    version: STATE_VERSION,
-    summary: "RP2350 power-on state machine: FRCE_ON/FRCE_OFF/WDSEL storage and a DONE that \
-              reads everything up except what FRCE_OFF holds",
-    properties: &[],
-    construct: |props| Ok(Box::new(Sysctl::new(Kind::Psm, props)?)),
-};
 
 /// The `rp.accessctrl` device class.
 pub static ACCESSCTRL: DeviceClass = DeviceClass {
@@ -1110,27 +1073,24 @@ pub static GLITCH_DETECTOR: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(Sysctl::new(Kind::GlitchDetector, props)?)),
 };
 
-/// Add the five classes to a registry.
+/// Add the four classes to a registry.
 ///
 /// # Errors
 ///
 /// If something already claimed one of the names.
 pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
-    for class in [&PSM, &ACCESSCTRL, &BUSCTRL, &TBMAN, &GLITCH_DETECTOR] {
+    for class in [&ACCESSCTRL, &BUSCTRL, &TBMAN, &GLITCH_DETECTOR] {
         registry.add(class)?;
     }
     Ok(())
 }
 
-/// Bind the five classes into the machine graph.
+/// Bind the four classes into the machine graph.
 ///
 /// # Errors
 ///
 /// If one of the classes is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
-    bindings.bind(PSM.name, |props| {
-        Ok(Arc::new(Sysctl::new(Kind::Psm, props)?))
-    })?;
     bindings.bind(ACCESSCTRL.name, |props| {
         Ok(Arc::new(Sysctl::new(Kind::Accessctrl, props)?))
     })?;
@@ -1145,14 +1105,14 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     })
 }
 
-/// What the validator should know about the five classes.
+/// What the validator should know about the four classes.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
     vec![
-        ClassSchema::new(PSM.name).region("").region("regs"),
         ClassSchema::new(ACCESSCTRL.name)
             .region("")
             .region("regs")
+            .port(resetin::RESTART_PIN, PortDir::In)
             .prop(PropSchema::new("enforce", ValueKind::Bool))
             .prop(PropSchema::new("processors", ValueKind::List))
             .prop(PropSchema::new("dma", ValueKind::Link)),
@@ -1172,7 +1132,7 @@ mod tests {
 
     #[test]
     fn the_resets_line_reaches_busctrl_and_tbman_and_no_other_kind() {
-        for kind in [Kind::Psm, Kind::Accessctrl, Kind::GlitchDetector] {
+        for kind in [Kind::Accessctrl, Kind::GlitchDetector] {
             assert!(Sysctl::with_kind(kind).sink("reset", &[]).is_none());
         }
         let rd = |dev: &Sysctl, offset: u64| {
@@ -1223,49 +1183,6 @@ mod tests {
 
     fn write(dev: &Sysctl, offset: u64, value: u32) {
         try_write(dev, offset, value).unwrap();
-    }
-
-    #[test]
-    fn psm_done_reflects_frce_off_as_the_boot_rom_checks_it() {
-        let dev = Sysctl::with_kind(Kind::Psm);
-        assert_eq!(read(&dev, PSM_FRCE_ON), 0);
-        assert_eq!(read(&dev, PSM_FRCE_OFF), 0);
-        assert_eq!(read(&dev, PSM_WDSEL), 0);
-        assert_eq!(read(&dev, PSM_DONE), PSM_MASK);
-        // Steps 6c and 7: SET alias (0x4001a004) with PROC1, read back, CLR.
-        let proc1 = 1 << 24;
-        write(&dev, SET + PSM_FRCE_OFF, proc1);
-        assert_eq!(read(&dev, PSM_FRCE_OFF) & proc1, proc1);
-        assert_eq!(read(&dev, PSM_DONE), PSM_MASK & !proc1);
-        write(&dev, CLR + PSM_FRCE_OFF, proc1);
-        assert_eq!(read(&dev, PSM_FRCE_OFF), 0);
-        assert_eq!(read(&dev, PSM_DONE), PSM_MASK);
-        // The masks; DONE is read-only.
-        for offset in [PSM_FRCE_ON, PSM_FRCE_OFF, PSM_WDSEL, PSM_DONE] {
-            write(&dev, offset, 0xffff_ffff);
-        }
-        assert_eq!(read(&dev, PSM_FRCE_ON), PSM_MASK);
-        assert_eq!(read(&dev, PSM_WDSEL), PSM_MASK);
-        assert_eq!(read(&dev, PSM_DONE), 0);
-    }
-
-    /// The boot ROM's `reboot` writes `WDSEL = ~PROC_COLD` and, on the far
-    /// side of the watchdog reset, tests it for `ROSC` or earlier before it
-    /// will start the USB bootloader (`varm_boot_path.c`).
-    #[test]
-    fn psm_wdsel_survives_the_reset_it_selects_and_not_a_power_on() {
-        let dev = Sysctl::with_kind(Kind::Psm);
-        write(&dev, PSM_WDSEL, !1);
-        write(&dev, PSM_FRCE_OFF, 1 << 24);
-        Device::reset(&dev, ResetKind::Warm);
-        assert_eq!(read(&dev, PSM_WDSEL), PSM_MASK & !1);
-        assert_ne!(read(&dev, PSM_WDSEL) & 0x7, 0, "ROSC or earlier");
-        assert_eq!(read(&dev, PSM_FRCE_OFF), 0);
-        Device::reset(&dev, ResetKind::Cold);
-        assert_eq!(read(&dev, PSM_WDSEL), 0);
-        write(&dev, PSM_WDSEL, PSM_MASK);
-        Device::reset(&dev, ResetKind::Wake);
-        assert_eq!(read(&dev, PSM_WDSEL), 0);
     }
 
     #[test]
@@ -1473,7 +1390,6 @@ mod tests {
     #[test]
     fn snapshots_round_trip_to_identical_state() {
         for kind in [
-            Kind::Psm,
             Kind::Accessctrl,
             Kind::Busctrl,
             Kind::Tbman,
@@ -1774,10 +1690,10 @@ mod tests {
         assert!(!Device::is_lazy(&dev));
         write(&dev, AC_UART0, 0xacce_0000);
         assert_eq!(Device::next_event_tick(&dev), None);
-        // And the other four blocks never are.
+        // And the other three blocks never are.
         let space = Arc::new(AddressSpace::new("mem", 32));
-        let psm = Sysctl::with_kind(Kind::Psm);
-        psm.attach_space(&space);
-        assert!(!Device::is_lazy(&psm));
+        let other = Sysctl::with_kind(Kind::Busctrl);
+        other.attach_space(&space);
+        assert!(!Device::is_lazy(&other));
     }
 }

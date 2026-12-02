@@ -167,6 +167,7 @@ use crate::core::props::Props;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
 use crate::dev::rp2::rcp::{Encoding, Form};
+use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::machine::realize::Instance;
 use crate::machine::validate::ClassSchema;
 
@@ -967,6 +968,9 @@ impl Engine {
 /// One core's two instances.
 #[derive(Debug)]
 struct Shared {
+    /// The `restart` input: the power-on state machine's stage for this
+    /// block ([`Strobed`]).
+    strobes: Strobes,
     /// Index 0 is the Secure instance, 1 the Non-secure.
     engines: Mutex<[Engine; 2]>,
 }
@@ -1046,6 +1050,7 @@ impl Dcp {
         props.reader().finish()?;
         Ok(Dcp {
             shared: Arc::new(Shared {
+            strobes: Strobes::new(),
                 engines: Mutex::with_rank(LockRank::DEVICE, [Engine::default(); 2]),
             }),
         })
@@ -1073,6 +1078,14 @@ impl Dcp {
     }
 }
 
+impl Strobed for Shared {
+    /// The block's stage of the power-on state machine restarted: what a
+    /// warm reset does to it.
+    fn strobe(&self, _which: u32) {
+        *self.engines.lock() = [Engine::default(); 2];
+    }
+}
+
 impl Device for Dcp {
     fn class(&self) -> &'static DeviceClass {
         &CLASS
@@ -1084,6 +1097,14 @@ impl Device for Dcp {
 
     fn reset(&self, _kind: ResetKind) {
         *self.shared.engines.lock() = [Engine::default(); 2];
+    }
+
+    fn sink(
+        &self,
+        port: &str,
+        sources: &[crate::core::wire::WireId],
+    ) -> Option<crate::core::device::SinkPin> {
+        (port == RESTART_PIN).then(|| self.shared.strobes.sink(&self.shared, 0, sources))
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -1165,7 +1186,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.dcp`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    vec![ClassSchema::new(CLASS_NAME)]
+    vec![ClassSchema::new(CLASS_NAME)
+        .port(RESTART_PIN, crate::machine::validate::PortDir::In)]
 }
 
 #[cfg(test)]

@@ -54,6 +54,22 @@
 //! still in reset on a first boot among them, which its own comment calls
 //! harmless.
 //!
+//! # The switched core's isolation signal
+//!
+//! "The `ISO` control bits … are reset by the top-level switched core domain
+//! isolation signal, which is asserted by POWMAN before powering down the
+//! switched core domain and de-asserted after it is powered up" (§9.7). That
+//! signal is the `isolate` input, a pulse ([`resetin::Strobed`]) that
+//! [`rp.powman`](super::powman) drives when the switched core is powered
+//! down or reset: every `ISO` bit is set — so every pin keeps the output
+//! enable, level and pulls it had — and then the rest of each pad register
+//! returns to its reset value behind the latch. Firmware coming back up finds
+//! every pad isolated and its pins unmoved until it clears `ISO` pad by pad.
+//!
+//! ```text
+//! wire powman.isolate -> pads_bank0.isolate
+//! ```
+//!
 //! ```text
 //! object pads_bank0 "rp.pads" { bank = "bank0", io = io_bank0 }
 //! object pads_qspi  "rp.pads" { bank = "qspi",  io = io_qspi }
@@ -82,9 +98,9 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
 use crate::core::wire::WireId;
-use crate::dev::rp2::pins::{PAD_MASK, PIN_BANK, PinBank};
-use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
-use crate::machine::validate::{ClassSchema, PropSchema};
+use crate::dev::rp2::pins::{PAD_ISO, PAD_MASK, PIN_BANK, PinBank};
+use crate::dev::rp2::resetin::{self, ResetInput, Resettable, Strobed, Strobes};
+use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 use crate::machine::{BindCtx, Instance};
 
 const CLASS_NAME: &str = "rp.pads";
@@ -169,6 +185,23 @@ struct Registers {
     bank: Mutex<Arc<PinBank>>,
     /// The `RESETS` line.
     reset: ResetInput,
+    /// The `isolate` input.
+    strobes: Strobes,
+}
+
+/// The input POWMAN's switched-core isolation signal arrives on.
+pub const ISOLATE_PIN: &str = "isolate";
+
+impl Strobed for Registers {
+    fn strobe(&self, _which: u32) {
+        let bank = self.bank();
+        for n in self.variant.pins() {
+            bank.pad_write(n, AliasOp::Set, PAD_ISO);
+        }
+        *self.own.lock() = Own::POWER_ON;
+        // Everything but `ISO`, which is now set: no pin moves.
+        bank.reset_pads();
+    }
 }
 
 impl Resettable for Registers {
@@ -259,6 +292,7 @@ impl Pads {
             own: Mutex::with_rank(LockRank::DEVICE, Own::POWER_ON),
             bank: Mutex::with_rank(LockRank::LEAF, variant.detached()),
             reset: ResetInput::new(),
+            strobes: Strobes::new(),
         });
         let name = match variant {
             Variant::Bank0 => "pads_bank0",
@@ -352,6 +386,9 @@ impl Device for Pads {
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        if port == ISOLATE_PIN {
+            return Some(self.regs.strobes.sink(&self.regs, 0, sources));
+        }
         resetin::sink(&self.regs, port, sources)
     }
 }
@@ -433,7 +470,8 @@ pub fn schemas() -> Vec<ClassSchema> {
             .prop(PropSchema::new("bank", ValueKind::Str).values(&["bank0", "qspi"]))
             .prop(PropSchema::new("io", ValueKind::Link))
             .region("")
-            .region("regs"),
+            .region("regs")
+            .port(ISOLATE_PIN, PortDir::In),
     )]
 }
 
@@ -443,7 +481,7 @@ mod tests {
     use crate::core::space::MemOps;
     use crate::dev::rp2::io_bank0;
     use crate::dev::rp2::pins::testkit::*;
-    use crate::dev::rp2::pins::{PAD_IE, PAD_ISO, PAD_OD, PAD_PDE, PAD_PUE};
+    use crate::dev::rp2::pins::{PAD_IE, PAD_OD, PAD_PDE, PAD_PUE};
 
     #[test]
     fn the_pads_come_up_at_the_datasheets_reset_values() {
@@ -596,6 +634,40 @@ mod tests {
         line::pulse(&pin);
         assert_eq!(rd(&*qspi.regs, 0x18), 0x05a, "SS");
         assert_eq!(rd(&*qspi.regs, 0x04), 0x156, "SCLK");
+    }
+
+    /// §9.7: the switched core's isolation signal sets every `ISO` bit, so a
+    /// pad that was driving keeps driving while its register goes back to
+    /// its reset value behind the latch.
+    #[test]
+    fn the_isolation_signal_isolates_every_pad_and_moves_no_pin() {
+        use crate::dev::rp2::pins::SioWord;
+        use crate::dev::rp2::resetin::testkit::strobe;
+
+        let io = io_bank0::with_pins(30);
+        let pads = Pads::build(Variant::Bank0);
+        assert!(pads.attach(Arc::clone(io.bank())));
+        let bank = io.bank();
+        // Pin 3: SIO function, driven high, pad transparent with input on.
+        mux(bank, 3, 5);
+        bank.sio_write(SioWord::Out, AliasOp::Set, 1 << 3, 1 << 3);
+        bank.sio_write(SioWord::Oe, AliasOp::Set, 1 << 3, 1 << 3);
+        wr(&*pads.regs, 0x04 + 4 * 3, 0x056);
+        assert!(bank.pin_level(3));
+
+        strobe(&pads, ISOLATE_PIN);
+        for n in 0..30 {
+            assert_eq!(rd(&*pads.regs, 0x04 + 4 * n), 0x116, "pad {n}");
+        }
+        assert!(bank.pin_level(3), "the latch holds what the pad was driving");
+
+        // The SIO going blank behind it changes nothing either.
+        bank.sio_write(SioWord::Out, AliasOp::Write, u64::MAX, 0);
+        bank.sio_write(SioWord::Oe, AliasOp::Write, u64::MAX, 0);
+        assert!(bank.pin_level(3));
+        // Until software lifts the isolation.
+        alias(&*pads.regs, 0x04 + 4 * 3, AliasOp::Clear, PAD_ISO);
+        assert!(!bank.pin_level(3));
     }
 
     #[test]

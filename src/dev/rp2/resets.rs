@@ -3,7 +3,7 @@
 //! | Offset | Register | |
 //! | --- | --- | --- |
 //! | `0x0` | `RESET` | one bit per peripheral; set holds it in reset. Resets to all ones |
-//! | `0x4` | `WDSEL` | which peripherals a watchdog reset also resets. Storage |
+//! | `0x4` | `WDSEL` | which peripherals a watchdog event resets |
 //! | `0x8` | `RESET_DONE` | read-only: the peripheral has come out of reset |
 //!
 //! A peripheral leaves reset in the cycle its bit clears, so `RESET_DONE` is
@@ -40,14 +40,23 @@
 //! every wire's level again once all its devices are back, and driving them
 //! earlier would reset a neighbour half-way through its own restore.
 //!
+//! # The watchdog, and the power-on state machine
+//!
+//! Two pulsed inputs ([`resetin::Strobed`]), for the reset tree
+//! [`rp.psm`](super::psm) describes:
+//!
+//! | | |
+//! | --- | --- |
+//! | `watchdog` | the watchdog fired: every bit set in `WDSEL` is set in `RESET`, so those blocks are reset and stay held until software releases them — under processors that keep running, unless the state machine restarts those too. `WDSEL` itself is unchanged |
+//! | `restart` | the state machine's `RESETS` stage restarted: the block returns to its reset state, `RESET` all ones and `WDSEL` zero (§7.5.2: "If you reset the power-on state machine, the entire reset controller will reset, which includes every component") |
+//!
+//! ```text
+//! wire watchdog.reset -> resets.watchdog
+//! wire psm.resets     -> resets.restart
+//! ```
+//!
 //! # Not modelled
 //!
-//! * `WDSEL` is storage. On hardware it chooses which blocks a watchdog
-//!   event resets when the watchdog is *not* also restarting the power-on
-//!   state machine; here [`rp.watchdog`](super::watchdog) resets the whole
-//!   machine, this block included, so every line goes high whatever `WDSEL`
-//!   holds — which is what the SDK's `watchdog_reboot` (it sets `PSM.WDSEL`
-//!   to everything) gets on hardware too.
 //! * `RESET_DONE` has no delay: it is the complement of `RESET` in the same
 //!   access.
 //!
@@ -62,14 +71,15 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind};
+use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::Props;
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
-use crate::core::wire::{Level, WireSource};
+use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir};
 
@@ -138,6 +148,31 @@ struct Registers {
     state: Mutex<State>,
     /// The per-bit output pins.
     outs: Mutex<[Option<WireSource>; LINES]>,
+    /// The `restart` and `watchdog` inputs.
+    strobes: Strobes,
+}
+
+/// The input the watchdog's `reset` output drives.
+pub const WATCHDOG_PIN: &str = "watchdog";
+
+const STROBE_RESTART: u32 = 0;
+const STROBE_WATCHDOG: u32 = 1;
+
+impl Strobed for Registers {
+    fn strobe(&self, which: u32) {
+        let moved = {
+            let mut state = self.state.lock();
+            let old = state.reset;
+            match which {
+                STROBE_RESTART => *state = State::POWER_ON,
+                STROBE_WATCHDOG => state.reset |= state.wdsel,
+                _ => {}
+            }
+            old ^ state.reset
+        };
+        // Outward, after the critical section.
+        self.publish(moved);
+    }
 }
 
 impl Registers {
@@ -217,6 +252,7 @@ impl Default for Resets {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::POWER_ON),
             outs: Mutex::with_rank(LockRank::WIRE, [const { None }; LINES]),
+            strobes: Strobes::new(),
         });
         let region = Arc::new(Region::io(
             "resets",
@@ -237,11 +273,19 @@ impl Device for Resets {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        // Every kind: the block is on the switched core, and a watchdog
-        // reset that restarts the power-on state machine reaches it. Every
-        // line goes high, so every wired block is reset with it.
+        // Every kind: the block is on the switched core. Every line goes
+        // high, so every wired block is reset with it.
         *self.regs.state.lock() = State::POWER_ON;
         self.regs.publish(MASK);
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        let which = match port {
+            RESTART_PIN => STROBE_RESTART,
+            WATCHDOG_PIN => STROBE_WATCHDOG,
+            _ => return None,
+        };
+        Some(self.regs.strobes.sink(&self.regs, which, sources))
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -319,7 +363,11 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.resets`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    let mut schema = ClassSchema::new(CLASS_NAME).region("").region("regs");
+    let mut schema = ClassSchema::new(CLASS_NAME)
+        .region("")
+        .region("regs")
+        .port(RESTART_PIN, PortDir::In)
+        .port(WATCHDOG_PIN, PortDir::In);
     for name in NAMES {
         schema = schema.port(name, PortDir::Out);
     }
@@ -354,6 +402,37 @@ mod tests {
         ops.write(RESET, &[0xff; 4], MemAttrs::DEFAULT).unwrap();
         assert_eq!(read(&dev, RESET), MASK);
         assert_eq!(read(&dev, RESET_DONE), 0);
+    }
+
+    #[test]
+    fn the_watchdog_asserts_what_wdsel_names_and_a_restart_asserts_everything() {
+        use crate::dev::rp2::resetin::testkit::strobe;
+
+        let dev = Resets::default();
+        let (_w1, pwm) = watch(&dev, "pwm");
+        let (_w2, uart0) = watch(&dev, "uart0");
+        let ops = Aliased(Arc::clone(&dev.regs));
+        // Everything released, as `runtime_init` leaves it.
+        ops.write(RESET, &0u32.to_le_bytes(), MemAttrs::DEFAULT).unwrap();
+        assert!(!pwm.is_high() && !uart0.is_high());
+
+        // Nothing selected: a watchdog event resets no peripheral.
+        strobe(&dev, WATCHDOG_PIN);
+        assert_eq!(read(&dev, RESET), 0);
+
+        // PWM (bit 16) selected: it is reset and held; UART0 carries on.
+        ops.write(WDSEL, &(1u32 << 16).to_le_bytes(), MemAttrs::DEFAULT)
+            .unwrap();
+        strobe(&dev, WATCHDOG_PIN);
+        assert_eq!(read(&dev, RESET), 1 << 16);
+        assert!(pwm.is_high() && !uart0.is_high());
+        assert_eq!(read(&dev, WDSEL), 1 << 16, "the selection is not consumed");
+
+        // The power-on state machine's RESETS stage: the whole block.
+        strobe(&dev, RESTART_PIN);
+        assert_eq!(read(&dev, RESET), MASK);
+        assert_eq!(read(&dev, WDSEL), 0);
+        assert!(pwm.is_high() && uart0.is_high());
     }
 
     #[test]

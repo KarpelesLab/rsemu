@@ -133,6 +133,7 @@ use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region,
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
 use crate::core::wire::{Level, WireSource};
+use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
@@ -715,6 +716,9 @@ impl State {
 
 #[derive(Debug)]
 struct Shared {
+    /// The `restart` input: the power-on state machine's stage for this
+    /// block ([`Strobed`]).
+    strobes: Strobes,
     state: Mutex<State>,
     irq: Mutex<Option<WireSource>>,
     /// Honour [`MemAttrs::secure`] rather than treating every access as Secure.
@@ -980,6 +984,7 @@ impl Otp {
 
     fn with_rows(rows: Vec<u32>, trustzone: bool, riscv: bool) -> Otp {
         let shared = Arc::new(Shared {
+            strobes: Strobes::new(),
             state: Mutex::with_rank(LockRank::DEVICE, State::new(rows, riscv)),
             irq: Mutex::with_rank(LockRank::WIRE, None),
             trustzone,
@@ -1015,6 +1020,15 @@ impl Otp {
     #[must_use]
     pub fn row(&self, row: usize) -> u32 {
         self.shared.state.lock().rows[row]
+    }
+}
+
+impl Strobed for Shared {
+    /// The block's stage of the power-on state machine restarted: what a
+    /// warm reset does to it.
+    fn strobe(&self, _which: u32) {
+        self.state.lock().reset(ResetKind::Warm);
+        self.refresh_irq();
     }
 }
 
@@ -1125,6 +1139,14 @@ impl Device for Otp {
         Ok(())
     }
 
+    fn sink(
+        &self,
+        port: &str,
+        sources: &[crate::core::wire::WireId],
+    ) -> Option<crate::core::device::SinkPin> {
+        (port == RESTART_PIN).then(|| self.shared.strobes.sink(&self.shared, 0, sources))
+    }
+
     fn region(&self, name: &str) -> Option<RegionRef> {
         if matches!(name, "" | "regs") {
             return Some(Arc::clone(&self.regs));
@@ -1219,6 +1241,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = ClassSchema::new(CLASS_NAME)
+        .port(RESTART_PIN, crate::machine::validate::PortDir::In)
         .prop(PropSchema::new("seed", ValueKind::Uint))
         .prop(PropSchema::new("gpios", ValueKind::Uint))
         .prop(PropSchema::new("image", ValueKind::Media))

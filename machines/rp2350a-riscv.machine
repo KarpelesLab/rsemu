@@ -423,14 +423,58 @@ machine "rp2350a-riscv" {
   wire ticks.watchdog -> watchdog.enable
 
   # ---------------------------------------------------------------------
+  # The reset tree (datasheet chapter 7; src/dev/rp2/psm.rs). The watchdog
+  # resets nothing itself: it pulses `reset`, and each of the chip's three
+  # reset controllers restarts what its own WDSEL names. PSM has an output a
+  # stage, pulsed when that stage restarts, and the block behind it takes
+  # the pulse on `restart` — its registers back at their reset values, as a
+  # warm reset of the machine would leave them. So pico-sdk's
+  # `watchdog_reboot` (PSM.WDSEL = everything but ROSC and XOSC) is a reboot
+  # with the oscillators left running, a watchdog with only RESETS.WDSEL
+  # bits resets those peripherals under processors that carry on, and one
+  # that selects nothing resets nothing.
+  #
+  # Stages with nothing behind them here are left unconnected: `proc_cold`
+  # (the debug logic), `psm_ready`, `busfabric`, `rom` and the SRAMs, whose
+  # contents survive any reset short of losing power. The tick generators
+  # have no stage and no RESETS bit; they restart with the clock generators
+  # whose clk_ref they divide. The flash is another chip and is not reset by
+  # anything here: the ROM brings it out of whatever mode it was left in.
+  # ---------------------------------------------------------------------
+  wire watchdog.reset -> psm.watchdog
+  wire watchdog.reset -> resets.watchdog
+  wire psm.otp        -> otp.restart
+  wire psm.rosc       -> rosc.restart
+  wire psm.xosc       -> xosc.restart
+  wire psm.resets     -> resets.restart   # every RESETS line goes high
+  wire psm.clocks     -> clocks.restart
+  wire psm.clocks     -> ticks.restart
+  wire psm.bootram    -> bootram.restart
+  wire psm.xip        -> qmi.restart
+  wire psm.sio        -> sio.restart
+  wire psm.accessctrl -> accessctrl.restart
+  # A processor stage resets its hart.
+  wire psm.proc0 -> cpu0.reset
+  wire psm.proc1 -> cpu1.reset
+  # A chip-level reset — a watchdog event POWMAN.WDSEL makes one — restarts
+  # every stage, clears PSM's own registers and the watchdog's, scratch
+  # included; POWMAN's scratch and BOOT registers are what outlives it. One
+  # that resets the switched core raises the isolation signal first, so
+  # every pad comes back isolated with its pin where it was (§9.7).
+  wire psm.chip-watchdog -> powman.watchdog
+  wire powman.chip-reset -> psm.chip-reset
+  wire powman.chip-reset -> watchdog.chip-reset
+  wire powman.isolate    -> pads_bank0.isolate
+  wire powman.isolate    -> pads_qspi.isolate
+
+  # ---------------------------------------------------------------------
   # Subsystem resets (datasheet §7.5; resets.h). `resets.<field>` is the
   # RESETS.RESET bit of that name, high while the block is held in reset: its
   # registers go back to their reset values on the rising edge, and until the
   # line falls the block reads zero and ignores writes (src/dev/rp2/
   # resetin.rs). One bit has nothing to reset here and is left
   # unconnected: `jtag`, which is not modelled. Blocks with no bit in RESETS — the
-  # clock generators and oscillators, PSM, the watchdog, POWMAN, TICKS, the
-  # SIO, QMI, boot RAM, OTP and ACCESSCTRL — have no `reset` input at all.
+  # clock generators and oscillators, the watchdog, POWMAN, TICKS, the
   # ---------------------------------------------------------------------
   wire resets.adc        -> adc.reset          # bit 0
   wire resets.busctrl    -> busctrl.reset      # bit 1

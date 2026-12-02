@@ -77,6 +77,7 @@ use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
 use crate::core::wire::{Level, WireSource};
+use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
@@ -118,6 +119,9 @@ impl State {
 
 #[derive(Debug)]
 struct Registers {
+    /// The `restart` input: the power-on state machine's stage for this
+    /// block ([`Strobed`]).
+    strobes: Strobes,
     state: Mutex<State>,
     /// Which object the machine file named for each generator. Wiring.
     named: Vec<(usize, String)>,
@@ -229,6 +233,7 @@ impl Ticks {
 
     fn with_named(named: Vec<(usize, String)>) -> Ticks {
         let regs = Arc::new(Registers {
+            strobes: Strobes::new(),
             state: Mutex::with_rank(LockRank::DEVICE, State::POWER_ON),
             named,
             domains: Mutex::with_rank(LockRank::LEAF, Vec::new()),
@@ -247,6 +252,15 @@ impl Ticks {
 impl Default for Ticks {
     fn default() -> Ticks {
         Ticks::with_named(Vec::new())
+    }
+}
+
+impl Strobed for Registers {
+    /// The block's stage of the power-on state machine restarted: what a
+    /// warm reset does to it.
+    fn strobe(&self, _which: u32) {
+        *self.state.lock() = State::POWER_ON;
+        self.publish_all();
     }
 }
 
@@ -287,6 +301,14 @@ impl Device for Ticks {
         // machine's clock chunk's to restore, and it does.)
         self.regs.publish_all();
         Ok(())
+    }
+
+    fn sink(
+        &self,
+        port: &str,
+        sources: &[crate::core::wire::WireId],
+    ) -> Option<crate::core::device::SinkPin> {
+        (port == RESTART_PIN).then(|| self.regs.strobes.sink(&self.regs, 0, sources))
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -405,7 +427,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.ticks`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    let mut schema = ClassSchema::new(CLASS_NAME).region("").region("regs");
+    let mut schema = ClassSchema::new(CLASS_NAME)
+        .port(RESTART_PIN, crate::machine::validate::PortDir::In).region("").region("regs");
     for name in NAMES {
         schema = schema
             .prop(PropSchema::new(name, ValueKind::Str))

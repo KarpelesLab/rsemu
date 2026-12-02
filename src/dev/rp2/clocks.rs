@@ -141,6 +141,7 @@ use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::WireSource;
+use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::clksrc::{ClockSource, IRQ_PIN, IrqOut, STOPPED, SourceListener};
 use crate::dev::rp2::xosc::DEFAULT_HZ as DEFAULT_REFERENCE;
@@ -610,6 +611,9 @@ impl State {
 
 #[derive(Debug)]
 struct Registers {
+    /// The `restart` input: the power-on state machine's stage for this
+    /// block ([`Strobed`]).
+    strobes: Strobes,
     state: Mutex<State>,
     config: Config,
     rates: Arc<Rates>,
@@ -836,6 +840,7 @@ impl Clocks {
         named: Vec<(Clock, String)>,
     ) -> Clocks {
         let regs = Arc::new(Registers {
+            strobes: Strobes::new(),
             state: Mutex::with_rank(LockRank::DEVICE, State::power_on()),
             config,
             rates: Arc::new(Rates::new()),
@@ -897,6 +902,15 @@ impl Default for Clocks {
             [None, None, None, None],
             Vec::new(),
         )
+    }
+}
+
+impl Strobed for Registers {
+    /// The block's stage of the power-on state machine restarted: what a
+    /// warm reset does to it.
+    fn strobe(&self, _which: u32) {
+        *self.state.lock() = State::power_on();
+        self.refresh();
     }
 }
 
@@ -971,6 +985,14 @@ impl Device for Clocks {
         *self.regs.state.lock() = state;
         self.regs.refresh();
         Ok(())
+    }
+
+    fn sink(
+        &self,
+        port: &str,
+        sources: &[crate::core::wire::WireId],
+    ) -> Option<crate::core::device::SinkPin> {
+        (port == RESTART_PIN).then(|| self.regs.strobes.sink(&self.regs, 0, sources))
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -1176,6 +1198,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = ClassSchema::new(CLASS_NAME)
+        .port(RESTART_PIN, crate::machine::validate::PortDir::In)
         .prop(PropSchema::new("reference", ValueKind::Uint))
         .prop(PropSchema::new("lposc", ValueKind::Uint))
         .prop(PropSchema::new("gpin0", ValueKind::Uint))

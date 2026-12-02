@@ -220,6 +220,7 @@ use crate::core::space::{
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering, RwLock};
+use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::machine::{BindCtx, Instance};
 use crate::machine::validate::{ClassSchema, PropSchema};
@@ -570,6 +571,9 @@ impl Direct {
 }
 
 struct Shared {
+    /// The `restart` input: the power-on state machine's stage for this
+    /// block ([`Strobed`]).
+    strobes: Strobes,
     bus: Arc<SpiBus>,
     xip: RwLock<Xip>,
     direct: Mutex<Direct>,
@@ -1187,6 +1191,7 @@ impl Qmi {
         };
         xip.reset();
         let shared = Arc::new(Shared {
+            strobes: Strobes::new(),
             bus,
             xip: RwLock::with_rank(LockRank::DEVICE, xip),
             direct: Mutex::with_rank(LockRank::DEVICE, Direct::reset()),
@@ -1254,6 +1259,20 @@ impl Qmi {
         self.shared.fast.lock().space = Some(Arc::downgrade(space));
         self.shared.bound.store(true, Ordering::Relaxed);
         self.shared.refresh();
+    }
+}
+
+impl Strobed for Shared {
+    /// The block's stage of the power-on state machine restarted: what a
+    /// warm reset does to it.
+    fn strobe(&self, _which: u32) {
+        self.xip.write().reset();
+        *self.direct.lock() = Direct::reset();
+        self.accesses.store(0, Ordering::Relaxed);
+        self.pinned.lock().clear();
+        // The chip selects go back high; a frame cut short is not executed.
+        self.bus.select(None);
+        self.refresh();
     }
 }
 
@@ -1397,6 +1416,14 @@ impl Device for Qmi {
         Ok(())
     }
 
+    fn sink(
+        &self,
+        port: &str,
+        sources: &[crate::core::wire::WireId],
+    ) -> Option<crate::core::device::SinkPin> {
+        (port == RESTART_PIN).then(|| self.shared.strobes.sink(&self.shared, 0, sources))
+    }
+
     fn region(&self, name: &str) -> Option<RegionRef> {
         match name {
             "" | "regs" => Some(Arc::clone(&self.regs)),
@@ -1472,6 +1499,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = ClassSchema::new(CLASS_NAME)
+        .port(RESTART_PIN, crate::machine::validate::PortDir::In)
         .prop(PropSchema::new("bus", ValueKind::Str).required())
         .region("")
         .region("regs")

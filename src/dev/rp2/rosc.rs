@@ -84,6 +84,7 @@ use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::clksrc::{self, ClockSource, STOPPED};
 use crate::dev::rp2::xosc::{DEFAULT_HZ as DEFAULT_REFERENCE, DORMANT_COMA, DORMANT_WAKE};
@@ -247,6 +248,9 @@ impl State {
 
 #[derive(Debug)]
 struct Registers {
+    /// The `restart` input: the power-on state machine's stage for this
+    /// block ([`Strobed`]).
+    strobes: Strobes,
     state: Mutex<State>,
     hz: u64,
     reference: u64,
@@ -406,6 +410,7 @@ impl Rosc {
     pub fn with_config(hz: u64, reference: u64, seed: u64) -> Rosc {
         let state = State::power_on(seed);
         let regs = Arc::new(Registers {
+            strobes: Strobes::new(),
             source: ClockSource::new(state.rate(hz)),
             state: Mutex::with_rank(LockRank::DEVICE, state),
             hz,
@@ -432,6 +437,21 @@ impl Rosc {
 impl Default for Rosc {
     fn default() -> Rosc {
         Rosc::with_config(DEFAULT_HZ, DEFAULT_REFERENCE, 0)
+    }
+}
+
+impl Strobed for Registers {
+    /// The block's stage of the power-on state machine restarted: what a
+    /// warm reset does to it.
+    fn strobe(&self, _which: u32) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        {
+            let mut state = self.state.lock();
+            let tick = state.tick;
+            *state = State::power_on(self.seed);
+            state.tick = tick;
+        }
+        self.refresh();
     }
 }
 
@@ -492,6 +512,14 @@ impl Device for Rosc {
         self.regs.tick.store(state.tick, Ordering::Relaxed);
         self.regs.refresh();
         Ok(())
+    }
+
+    fn sink(
+        &self,
+        port: &str,
+        sources: &[crate::core::wire::WireId],
+    ) -> Option<crate::core::device::SinkPin> {
+        (port == RESTART_PIN).then(|| self.regs.strobes.sink(&self.regs, 0, sources))
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -581,6 +609,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schemas() -> Vec<ClassSchema> {
     vec![
         ClassSchema::new(CLASS_NAME)
+        .port(RESTART_PIN, crate::machine::validate::PortDir::In)
             .prop(PropSchema::new("hz", ValueKind::Uint))
             .prop(PropSchema::new("reference", ValueKind::Uint))
             .prop(PropSchema::new("seed", ValueKind::Uint))
