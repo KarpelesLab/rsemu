@@ -575,6 +575,19 @@ pub static RP2350A: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/rp2350a.machine"),
 };
 
+/// The same RP2350A running on its two Hazard3 RISC-V cores: the chip with
+/// `ARCHSEL` selecting RISC-V, as the boot ROM leaves it for an image built
+/// with `PICO_PLATFORM=rp2350-riscv`. The same mask ROM image boots it, from
+/// its RISC-V entry point.
+#[cfg(feature = "machine-rp2350a-riscv")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-rp2350a-riscv")))]
+pub static RP2350A_RISCV: CatalogEntry = CatalogEntry {
+    name: "rp2350a-riscv",
+    summary: "Raspberry Pi RP2350A (Pico 2) on its RISC-V cores: two Hazard3, 520 KiB SRAM, 4 MiB QSPI flash, boots the real mask ROM",
+    media: &["bootrom", "firmware"],
+    source: include_str!("../../machines/rp2350a-riscv.machine"),
+};
+
 /// An STM32U585AII6Q microcontroller: the U575 plus the HASH processor, as on
 /// the B-U585I-IOT02A Discovery kit.
 #[cfg(feature = "machine-stm32u585")]
@@ -1182,6 +1195,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32L476);
     #[cfg(feature = "machine-rp2350a")]
     out.push(&RP2350A);
+    #[cfg(feature = "machine-rp2350a-riscv")]
+    out.push(&RP2350A_RISCV);
     #[cfg(feature = "machine-usb-mini")]
     out.push(&USB_MINI);
     #[cfg(feature = "machine-xhci-mini")]
@@ -2941,6 +2956,13 @@ mod tests {
             ],
             #[cfg(feature = "machine-rp2350a")]
             ("rp2350a", "firmware") => &[],
+            // The Hazard3 pair resets to 0x7dfc, the last word of the ROM's
+            // RISC-V half. With no ROM that is a fetch of nothing, an
+            // illegal instruction, and a trap to `mtvec` — more of the same —
+            // which is all it takes to prove the board realizes and both
+            // harts run. `tests/rp2350_riscv.rs` runs the real ROM.
+            #[cfg(feature = "machine-rp2350a-riscv")]
+            ("rp2350a-riscv", "bootrom" | "firmware") => &[],
             // `jal x0, 0` — the RV32 jump-to-itself, which is the whole
             // four-byte program needed to prove the board realizes and the hart
             // fetches. `tests/usb_msd.rs` supplies the one that enumerates a

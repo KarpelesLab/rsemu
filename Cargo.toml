@@ -281,6 +281,7 @@ full = [
     "machine-stm32l476",
     "dev-rp2350",
     "machine-rp2350a",
+    "machine-rp2350a-riscv",
     "dev-snes-cart",
     "dev-snes-scpu",
     "machine-snes",
@@ -2687,6 +2688,24 @@ machine-rp2350a = [
     "cpu-arm-v8m",
     # FPv5-SP-D16, which pico-sdk enables in its runtime init.
     "cpu-arm-v7m-fp",
+    "dev-rp2350",
+    # The W25Q-class serial flash the QMI executes from.
+    "dev-flash-spinor",
+]
+
+# The same RP2350A on its other pair of processors
+# (machines/rp2350a-riscv.machine): two Hazard3 RISC-V cores -- RV32IMAC with
+# Zba, Zbb, Zbs, Zbkb, Zcb and Zcmp, Raspberry Pi's four custom extensions,
+# the Xh3irq interrupt controller and the datasheet's instruction timings --
+# in place of the two Cortex-M33, around the same peripherals. It is the chip
+# as the boot ROM leaves it for an image built with
+# `PICO_PLATFORM=rp2350-riscv`, and it boots the same mask ROM image from its
+# RISC-V entry point. A separate board rather than a mode of `rp2350a`
+# because a machine has one set of runnables: both pairs at once would cost
+# the Arm board two idle processors it never uses. Adds no dependencies.
+machine-rp2350a-riscv = [
+    # `part = "hazard3"`.
+    "cpu-riscv",
     "dev-rp2350",
     # The W25Q-class serial flash the QMI executes from.
     "dev-flash-spinor",

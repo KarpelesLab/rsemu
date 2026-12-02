@@ -3225,11 +3225,68 @@ Consumed by RSEMU_STM32U5_HAL_DIR in tests/stm32u5_hal.rs."
 # Unlike the STM32 fixtures this one needs a C library: pico-sdk links newlib.
 # Homebrew's arm-none-eabi-gcc ships without one; point PICO_TOOLCHAIN_PATH at
 # an Arm GNU Toolchain release (developer.arm.com) if the one on PATH has none.
+#
+# The same fixture is then built a second time for the chip's other pair of
+# processors -- the two Hazard3 RISC-V cores, `PICO_PLATFORM=rp2350-riscv` --
+# into `build-sdk-riscv/`, which is what the `rp2350a-riscv` board runs
+# (tests/rp2350_riscv*.rs). That needs a bare-metal RISC-V GCC with newlib and
+# the rv32imac_zicsr_zifencei_zba_zbb_zbs_zbkb multilib, which distributions
+# do not package. pico-sdk's own answer is the one used here: Raspberry Pi's
+# pico-sdk-tools release publishes a prebuilt one (GCC 15.2, GPL -- a tool we
+# run, like the Arm compiler; nothing of it reaches the repository). It is
+# downloaded by checksum into `toolchains/` unless PICO_RISCV_TOOLCHAIN_PATH
+# names one already. There is no prebuilt for a host this list does not name:
+# set the variable, or the RISC-V half is skipped with a note.
 readonly RP2350_SDK_REPO="https://github.com/raspberrypi/pico-sdk"
 readonly RP2350_SDK_REV="a1438dff1d38bd9c65dbd693f0e5db4b9ae91779"   # 2.2.0
 readonly RP2350_ROM_URL="https://github.com/raspberrypi/pico-bootrom-rp2350/releases/download"
 readonly RP2350_ROM_A2_SHA256="196c503fbb17b2ad21a1f496574786af698f9376af9a5f79e5e75293c9e12191"
 readonly RP2350_ROM_A4_SHA256="c5f9c48c6539f043c423344a53ceaea3774dd1e4c337af49da741a5d259c84bc"
+readonly RP2350_RISCV_GCC_URL="https://github.com/raspberrypi/pico-sdk-tools/releases/download/v2.2.0-4"
+readonly RP2350_RISCV_GCC_MAC_SHA256="3d7df2452e66899747c72a9135706dd928df90d08bab6c45c9f1ba4f71c35eb8"
+readonly RP2350_RISCV_GCC_LINUX_X86_64_SHA256="813baded4ac345e169d8d1c7e242e38f28ebf95a8b9b386539fa023835d55589"
+readonly RP2350_RISCV_GCC_LINUX_AARCH64_SHA256="2128e1b44a6259ce8c241255784a026a25c58ab64b9b2d2e567fb473e00c705f"
+
+# rp2350_riscv_toolchain
+#
+# Print the directory of a RISC-V toolchain pico-sdk can build
+# `rp2350-riscv` with (the one holding `bin/riscv32-unknown-elf-gcc`), fetching
+# Raspberry Pi's prebuilt one if PICO_RISCV_TOOLCHAIN_PATH does not name one.
+# Prints nothing, and returns 1, on a host there is no prebuilt for.
+rp2350_riscv_toolchain() {
+	if [ -n "${PICO_RISCV_TOOLCHAIN_PATH:-}" ]; then
+		[ -x "${PICO_RISCV_TOOLCHAIN_PATH%/}/bin/riscv32-unknown-elf-gcc" ] ||
+			die "PICO_RISCV_TOOLCHAIN_PATH has no bin/riscv32-unknown-elf-gcc"
+		printf '%s\n' "${PICO_RISCV_TOOLCHAIN_PATH%/}"
+		return 0
+	fi
+	local asset sum
+	case "$(uname -s)-$(uname -m)" in
+		Darwin-*) asset="riscv-toolchain-15-mac.zip" sum="$RP2350_RISCV_GCC_MAC_SHA256" ;;
+		Linux-x86_64) asset="riscv-toolchain-15-x86_64-lin.tar.gz" sum="$RP2350_RISCV_GCC_LINUX_X86_64_SHA256" ;;
+		Linux-aarch64) asset="riscv-toolchain-15-aarch64-lin.tar.gz" sum="$RP2350_RISCV_GCC_LINUX_AARCH64_SHA256" ;;
+		*) return 1 ;;
+	esac
+	local root="${DEST_ROOT}/toolchains"
+	local dir="${root}/riscv-toolchain-15"
+	if [ "$FORCE" = 0 ] && [ -x "${dir}/bin/riscv32-unknown-elf-gcc" ]; then
+		printf '%s\n' "$dir"
+		return 0
+	fi
+	# Everything this says goes to stderr: stdout is the answer.
+	fetch_verified "${RP2350_RISCV_GCC_URL}/${asset}" "${root}/dl-riscv/${asset}" "$sum" fatal >&2
+	rm -rf "$dir"
+	mkdir -p "$dir"
+	case "$asset" in
+		*.zip)
+			need unzip
+			unzip -q -o "${root}/dl-riscv/${asset}" -d "$dir" >&2 || die "could not unpack ${asset}"
+			;;
+		*) tar -xzf "${root}/dl-riscv/${asset}" -C "$dir" >&2 || die "could not unpack ${asset}" ;;
+	esac
+	[ -x "${dir}/bin/riscv32-unknown-elf-gcc" ] || die "${asset} holds no bin/riscv32-unknown-elf-gcc"
+	printf '%s\n' "$dir"
+}
 
 fetch_rp2350() {
 	need git
@@ -3272,22 +3329,54 @@ fetch_rp2350() {
 	for bin in "${build}"/*.bin; do
 		ok "$(basename -- "$bin") ($(wc -c <"$bin" | tr -d ' ') bytes)"
 	done
+
+	# The same sources for the Hazard3 cores, in a directory of their own so
+	# the Arm corpus above is exactly what it was. picotool is the one the
+	# first build made.
+	local riscv_gcc riscv_build="${dest}/build-sdk-riscv"
+	if riscv_gcc="$(rp2350_riscv_toolchain)"; then
+		ok "RISC-V toolchain at ${riscv_gcc}"
+		rm -rf "$riscv_build"
+		mkdir -p "$riscv_build"
+		note "  building tests/fixtures/rp2350-sdk for rp2350-riscv ..."
+		PICO_SDK_PATH="${dest}/pico-sdk" PICO_TOOLCHAIN_PATH="$riscv_gcc" \
+			cmake -S "$fixture" -B "$riscv_build" -DCMAKE_BUILD_TYPE=Release \
+			-DPICO_PLATFORM=rp2350-riscv \
+			-Dpicotool_DIR="${build}/_deps/picotool" >"${riscv_build}/cmake.log" 2>&1 ||
+			die "cmake failed; see ${riscv_build}/cmake.log"
+		cmake --build "$riscv_build" --parallel >"${riscv_build}/build.log" 2>&1 ||
+			die "the RISC-V build failed; see ${riscv_build}/build.log"
+		[ -f "${riscv_build}/hello.bin" ] || die "no hello.bin; see ${riscv_build}/build.log"
+		for bin in "${riscv_build}"/*.bin; do
+			ok "riscv $(basename -- "$bin") ($(wc -c <"$bin" | tr -d ' ') bytes)"
+		done
+	else
+		note "  no prebuilt RISC-V toolchain for $(uname -s)-$(uname -m): skipping build-sdk-riscv"
+		note "  (set PICO_RISCV_TOOLCHAIN_PATH to one with newlib and the"
+		note "   rv32imac_zicsr_zifencei_zba_zbb_zbs_zbkb multilib to build it)"
+	fi
 	write_notice "$dest" "rp2350 — Raspberry Pi's RP2350 boot ROM and a pico-sdk smoke firmware
 The app: tests/fixtures/rp2350-sdk (rsemu, MIT).
 ${RP2350_ROM_URL}/{A2,A4}/bootrom-combined.bin (pico-bootrom-rp2350, BSD-3-Clause)
 ${RP2350_SDK_REPO} @ ${RP2350_SDK_REV} (BSD-3-Clause)
 picotool, fetched and built by pico-sdk's CMake (BSD-3-Clause)
+build-sdk-riscv/: the same app built for the Hazard3 cores with
+${RP2350_RISCV_GCC_URL}/riscv-toolchain-15-* (GCC, GPL -- a tool that was
+run; the images link its newlib (BSD) and libgcc (GPL with the runtime
+library exception), as the Arm ones do theirs)
 
 All permissive. Fetched rather than committed because they are someone
 else's; the binaries carry Raspberry Pi's code under those licences.
 
-Consumed by RSEMU_RP2350_DIR in tests/rp2350_sdk.rs."
+Consumed by RSEMU_RP2350_DIR in tests/rp2350_sdk.rs and tests/rp2350_riscv*.rs."
 	note ""
 	note "  Run it:"
 	note "      RSEMU_RP2350_DIR=${dest} \\"
 	note "          cargo test --release --test rp2350_sdk -- --nocapture"
 	note "      rsemu run rp2350a --media bootrom=${dest}/bootrom-a2/bootrom-combined.bin \\"
 	note "          --media firmware=${build}/hello.bin"
+	note "      rsemu run rp2350a-riscv --media bootrom=${dest}/bootrom-a2/bootrom-combined.bin \\"
+	note "          --media firmware=${riscv_build}/hello.bin"
 }
 
 # ---------------------------------------------------------------------------

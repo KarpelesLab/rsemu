@@ -2,7 +2,11 @@
 # `scripts/fetch-testdata.sh rp2350-sdk` against a pinned pico-sdk; nothing
 # here is compiled by `cargo test`.
 cmake_minimum_required(VERSION 3.13)
-set(PICO_PLATFORM rp2350-arm-s)
+# `-DPICO_PLATFORM=rp2350-riscv` builds the same sources for the Hazard3 cores
+# (the `rp2350a-riscv` board; tests/rp2350_riscv.rs).
+if(NOT DEFINED PICO_PLATFORM)
+  set(PICO_PLATFORM rp2350-arm-s)
+endif()
 set(PICO_BOARD pico2)
 include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 project(rsemu_rp2350_fixture C CXX ASM)

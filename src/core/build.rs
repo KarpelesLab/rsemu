@@ -170,6 +170,7 @@ features! {
     "machine-stm32l476",
     "dev-rp2350",
     "machine-rp2350a",
+    "machine-rp2350a-riscv",
     "cpu-z80",
     "machine-z80-mini",
     "machine-usb-mini",
