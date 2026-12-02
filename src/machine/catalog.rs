@@ -1528,6 +1528,7 @@ pub fn registry() -> Result<Registry> {
         feature = "dev-usb-chipidea",
         feature = "dev-usb-dwc2",
         feature = "dev-usb-hid",
+        feature = "dev-usb-cdc-host",
         feature = "dev-usb-msd",
         feature = "dev-usb-hub",
         feature = "dev-usb-xhci"
@@ -1721,6 +1722,7 @@ pub fn bindings() -> Result<Bindings> {
         feature = "dev-usb-chipidea",
         feature = "dev-usb-dwc2",
         feature = "dev-usb-hid",
+        feature = "dev-usb-cdc-host",
         feature = "dev-usb-msd",
         feature = "dev-usb-hub",
         feature = "dev-usb-xhci"
@@ -1953,6 +1955,7 @@ pub fn classes() -> ClassTable {
         feature = "dev-usb-chipidea",
         feature = "dev-usb-dwc2",
         feature = "dev-usb-hid",
+        feature = "dev-usb-cdc-host",
         feature = "dev-usb-msd",
         feature = "dev-usb-hub",
         feature = "dev-usb-xhci"

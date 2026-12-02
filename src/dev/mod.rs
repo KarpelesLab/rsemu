@@ -314,6 +314,7 @@ pub mod virtio;
     feature = "dev-usb-chipidea",
     feature = "dev-usb-dwc2",
     feature = "dev-usb-hid",
+    feature = "dev-usb-cdc-host",
     feature = "dev-usb-msd",
     feature = "dev-usb-hub",
     feature = "dev-usb-xhci"
@@ -325,6 +326,7 @@ pub mod virtio;
         feature = "dev-usb-chipidea",
         feature = "dev-usb-dwc2",
         feature = "dev-usb-hid",
+        feature = "dev-usb-cdc-host",
         feature = "dev-usb-msd",
         feature = "dev-usb-hub",
         feature = "dev-usb-xhci"

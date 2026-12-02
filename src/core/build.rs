@@ -74,6 +74,7 @@ features! {
     "dev-usb-chipidea",
     "dev-usb-dwc2",
     "dev-usb-hid",
+    "dev-usb-cdc-host",
     "dev-usb-hub",
     "dev-usb-msd",
     "dev-usb-xhci",

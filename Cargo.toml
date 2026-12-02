@@ -191,6 +191,7 @@ full = [
     "dev-usb-chipidea",
     "dev-usb-dwc2",
     "dev-usb-hid",
+    "dev-usb-cdc-host",
     "dev-usb-hub",
     "dev-usb-msd",
     "dev-usb-xhci",
@@ -917,6 +918,20 @@ dev-usb-dwc2 = ["bus-usb"]
 # behind either would be a device that never enumerated. Written from USB 2.0 §9,
 # HID 1.11 and the HID Usage Tables. Needs `bus-usb`.
 dev-usb-hid = ["bus-usb"]
+
+# A USB host for one port that wants the device's serial port
+# (src/dev/usb/cdc_host.rs): `usb.cdc-host` waits for something to be plugged
+# in, resets and enumerates it, finds a CDC-ACM data interface in the
+# configuration descriptor it is handed, sets the line coding, raises DTR, and
+# from then on carries the bulk endpoints to and from a named **character
+# port** — the seam a UART model writes to, which `--console` reads. It is what
+# gives firmware that prints over USB (pico-sdk's `stdio_usb`, TinyUSB's CDC
+# class) a console. Not a host controller: it has no registers and no guest
+# drives it; it is the far end of the cable of a board whose own controller is
+# a device. An empty socket costs ten events a second, an attached device one
+# frame a millisecond. Written from USB 2.0 chapters 8 and 9 and the CDC 1.2
+# and PSTN 1.2 class documents. Needs `bus-usb`.
+dev-usb-cdc-host = ["bus-usb"]
 
 # A USB 2.0 hub (src/dev/usb/hub.rs): **the device that makes the bus a tree**.
 # Downstream ports with the state machine of USB 2.0 §11.5, the nine class
@@ -2691,6 +2706,8 @@ machine-rp2350a = [
     "dev-rp2350",
     # The W25Q-class serial flash the QMI executes from.
     "dev-flash-spinor",
+    # The far end of the board's USB cable, for `-p usb-console=true`.
+    "dev-usb-cdc-host",
 ]
 
 # The same RP2350A on its other pair of processors
