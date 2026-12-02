@@ -192,6 +192,9 @@ pub(super) struct Exec<'a> {
     /// Set instead of vectoring, when a trap is named in `exits`.
     exit: Option<Exit>,
     attrs: MemAttrs,
+    /// What a load or a store carries, where that differs from a fetch: on a
+    /// Hazard3 under `mstatus.MPRV` ([`Exec::present_privilege`]).
+    data_attrs: MemAttrs,
     /// Cycles charged by this step.
     pub(super) used: u64,
     /// Where execution continues, unless a jump overrides it.
@@ -355,6 +358,7 @@ impl<'a> Exec<'a> {
             exits,
             exit: None,
             attrs,
+            data_attrs: attrs,
             spin: None,
             monitor,
             used: 0,
@@ -612,6 +616,9 @@ impl<'a> Exec<'a> {
         }
 
         self.paid = false;
+        if self.h3 {
+            self.present_privilege();
+        }
         self.this_pc = self.st.pc;
         self.next_pc = self.st.pc;
         match self.execute() {
@@ -637,6 +644,22 @@ impl<'a> Exec<'a> {
             },
         }
         self.used.max(1)
+    }
+
+    /// Put this instruction's privilege on the bus, as an RP2350's Hazard3
+    /// does: "SIO has internal banking over Secure/Non-secure bus
+    /// attribution, which is mapped onto Machine and User modes" (datasheet
+    /// §3.8.8.1, §10.6.2) — an M-mode access is Secure and privileged, a
+    /// U-mode one neither, which is what `rp.accessctrl` judges a write by.
+    /// A load or store under `mstatus.MPRV` carries `MPP`'s ("the privilege
+    /// level asserted on the system bus alongside the load/store address",
+    /// `MSTATUS`); a fetch never does.
+    #[inline]
+    fn present_privilege(&mut self) {
+        let fetch = self.st.csrs.priv_mode == Priv::Machine;
+        let data = self.effective_priv(Access::Load) == Priv::Machine;
+        self.attrs = self.attrs.with_secure(fetch).with_privileged(fetch);
+        self.data_attrs = self.attrs.with_secure(data).with_privileged(data);
     }
 
     /// An `h3.block` stops stalling. The unblock latch goes with it whatever
@@ -1120,7 +1143,7 @@ impl<'a> Exec<'a> {
         // mapping without `Perms::EXEC` refuses a fetch and answers a load.
         let attrs = match kind {
             Access::Fetch => self.attrs.with_purpose(AccessPurpose::FETCH),
-            _ => self.attrs,
+            _ => self.data_attrs,
         };
         let read = self.tlb.read_phys(self.space, phys, width, attrs);
         self.settle();
@@ -1147,7 +1170,7 @@ impl<'a> Exec<'a> {
             self.charge();
         }
         self.publish_position();
-        let wrote = self.space.write(phys, width, value, self.attrs);
+        let wrote = self.space.write(phys, width, value, self.data_attrs);
         self.settle();
         match wrote {
             Ok(()) => {
