@@ -42,7 +42,11 @@
 //! Manual, DDI 0553, for the encodings; the RP2350 datasheet §12.8 for the
 //! timer). No emulator source of any licence was consulted.
 
-#![cfg(all(feature = "cpu-arm-v8m", feature = "dev-rp2350"))]
+#![cfg(all(
+    feature = "cpu-arm-v8m",
+    feature = "dev-rp2350",
+    feature = "dev-flash-spinor"
+))]
 
 use std::sync::Arc;
 
