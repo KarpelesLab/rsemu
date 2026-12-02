@@ -19,7 +19,7 @@
 //! | Pin | |
 //! | --- | --- |
 //! | `irq` | out: `INTS != 0`, level |
-//! | `reset` | in: the `RESETS` line ([`resetin`](super::resetin)) |
+//! | `reset` | in: the `RESETS` line ([`super::resetin`]) |
 //! | `vbus-detect` | in: the controller's VBUS detect input. Unwired reads low, which is a Pico 2: its VBUS sense is on a GPIO the controller does not see, and firmware forces the signal through `USB_PWR` |
 //!
 //! `bus` and `port` name the port of a [`UsbBus`] that is this board's USB
@@ -27,7 +27,7 @@
 //! pull-up is on, and whatever calls the bus's transaction methods — a host
 //! controller, a test, [`bus::usb::host`](crate::bus::usb::host) — is the
 //! host. In host mode it is that port's host, and drives whatever a machine
-//! file or a test put there ([`host`] has that half). With nothing else on
+//! file or a test put there (the `host` submodule has that half). With nothing else on
 //! the bus the firmware sees what an unplugged board sees: no bus reset, no
 //! `SOF`, and the suspend that an idle bus is — or, as a host, an empty
 //! socket.
