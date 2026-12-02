@@ -176,7 +176,16 @@ machine "rp2350a-riscv" {
   # ---------------------------------------------------------------------
   # Pins and the single-cycle IO block
   # ---------------------------------------------------------------------
-  object io_bank0   "rp.io-bank0" { pins = 30 }
+  # The pins are where every peripheral below meets the outside: a UART,
+  # an SPI, an I2C or a PWM slice named with `io = io_bank0` reaches its
+  # port, its bus or a wire only through a pin whose FUNCSEL selects it
+  # (datasheet Table 677) and whose pad lets the signal through. The bank is
+  # on clk_sys so that a waveform — a PWM output, a UART's TX — can put each
+  # edge on its own cycle, which it does only for a pin somebody observes: a
+  # `wire` on it (`wire io_bank0.gpio2 -> io_bank0.gpio3` is a jumper), an
+  # enabled GPIO interrupt, a PIO program that samples it. Nothing is
+  # scheduled otherwise. See src/dev/rp2/pins.rs, "Waveforms".
+  object io_bank0   "rp.io-bank0" { clock = clk_sys, pins = 30 }
   object io_qspi    "rp.io-qspi"  { }
   object pads_bank0 "rp.pads"     { bank = "bank0", io = io_bank0 }
   object pads_qspi  "rp.pads"     { bank = "qspi",  io = io_qspi }
@@ -185,8 +194,10 @@ machine "rp2350a-riscv" {
   # A PL011 takes its budget in character times, and the baud rate firmware
   # programs is not modelled: 115200 baud, ten bits a character, as its own
   # reference rather than a ratio of clk_peri.
-  object uart0 "rp.uart" { clock = uartclk, port = console }
-  object uart1 "rp.uart" { clock = uartclk, port = "uart1" }
+  # The port is the far end of whichever pins the firmware muxes to the
+  # UART: GP0/GP1 for UART0 under pico-sdk's defaults.
+  object uart0 "rp.uart" { clock = uartclk, port = console, io = io_bank0, index = 0, clocks = clocks }
+  object uart1 "rp.uart" { clock = uartclk, port = "uart1", io = io_bank0, index = 1, clocks = clocks }
 
   # The two SPIs (PL022, on clk_peri) and the two I2Cs (DW_apb_i2c, on
   # clk_sys), each the master of a bus of its own with nothing on it: a bare
@@ -203,20 +214,24 @@ machine "rp2350a-riscv" {
   # the pull-up is the one a board fits so the part stays deselected until
   # firmware drives the pin. A board that muxes the PL022's own frame output
   # (the SPIn CSn pin function) to the part writes `cs = N` on the `rp.spi`
-  # object instead. No SPI or I2C signal is routed through `io_bank0`:
-  # `gpio_set_function(pin, GPIO_FUNC_SPI)` is storage. See
+  # object instead. The targets stay on the named bus; the pins decide
+  # whether the controller is connected to it: no SCK pin muxed and nothing
+  # is clocked, no SCL pin muxed and the I2C controller waits for ever. An
+  # I2C bus with a target on it brings its pull-up resistors to whichever
+  # pins are muxed to it; one with none has only the pads' own. See
   # src/dev/rp2/spi.rs and src/dev/rp2/i2c.rs.
-  object spi0 "rp.spi" { clock = clk_peri, bus = "spi0" }
-  object spi1 "rp.spi" { clock = clk_peri, bus = "spi1" }
-  object i2c0 "rp.i2c" { clock = clk_sys, bus = "i2c0" }
-  object i2c1 "rp.i2c" { clock = clk_sys, bus = "i2c1" }
+  object spi0 "rp.spi" { clock = clk_peri, bus = "spi0", io = io_bank0, index = 0 }
+  object spi1 "rp.spi" { clock = clk_peri, bus = "spi1", io = io_bank0, index = 1 }
+  object i2c0 "rp.i2c" { clock = clk_sys, bus = "i2c0", io = io_bank0, index = 0 }
+  object i2c1 "rp.i2c" { clock = clk_sys, bus = "i2c1", io = io_bank0, index = 1 }
   # The DMA controller masters the bus, one transfer per clk_sys cycle,
   # made when it is caught up: it takes no budget of its own.
   # DREQ_SHA256 (54) is tied high: `rp.sha256` hashes inside the write and
   # is always ready for more.
   object dma "rp.dma" { clock = clk_sys, space = mem, tied-high = [54] }
-  # Twelve PWM slices; no pin is driven (src/dev/rp2/pwm.rs).
-  object pwm "rp.pwm" { clock = clk_sys }
+  # Twelve PWM slices, eight of them on the pins: outputs A and B, and B as
+  # the input of the gated and edge-counting modes (src/dev/rp2/pwm.rs).
+  object pwm "rp.pwm" { clock = clk_sys, io = io_bank0 }
   # A conversion is 96 cycles of clk_adc.
   object adc "rp.adc" {
     clock = clk_adc
