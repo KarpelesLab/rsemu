@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.22](https://github.com/KarpelesLab/rsemu/compare/v0.0.21...v0.0.22) - 2026-12-02
+
+### Added
+
+- *(machine)* couple the two cores of rp2350a
+- *(cpu-arm-v7m)* add an interleave property that couples a core to its neighbours
+- *(sched)* let coupled runnables reach each other at the instant of a signal
+- *(sched)* let a lazily advanced device ask whether its event can end a run
+- *(sched)* let a device's link say where its accessor stands
+- *(cpu-arm-v7m)* add an idle-skip property
+
+### Fixed
+
+- *(dev-rp2350)* build the DCP tests without std, and two loops clippy rejects
+- *(dev-rp2350)* hold the QMI's space weakly so rp2350a is freed when dropped
+- *(cpu-arm-v7m)* answer the scheduler alike with an rxev edge latched or taken
+- *(dev-rp2350)* keep the PIO look-ahead in the snapshot
+- *(dev-rp2350)* do not sample the pins while the machine around them is being restored
+- *(dev-rp2350)* keep whether a block is held in reset in its snapshot
+- *(clock)* restore the unit, the ratings and the phases a re-rated tree was saved with
+- *(cpu-arm-v7m)* a fetch a device answers keeps a loop from being idle
+- *(sched)* bound an idle skip at a reader-positioned device's event, not at now
+- *(dev-stm32)* place a timer access where the accessing core stands
+
+### Other
+
+- record cross-core coupling and exact snapshot resume on rp2350a
+- re-measure coupling on the mapped flash, and record what a snapshot needed
+- *(machine)* resume coupled machines from snapshots taken anywhere
+- record how coupled processors reach each other, and what it costs
+- *(dev-rp2350)* resume every fixture in the corpus from a snapshot taken at every boundary
+- record the flash fast path on rp2350a and what the XIP counters promise
+- *(dev-rp2350)* resume the catalog board from snapshots taken through a boot
+- *(dev-rp2350)* drop a helper the flash-loop cases no longer call
+- *(machine)* let the QMI map the flash on rp2350a
+- *(dev-rp2350)* present the flash in the XIP windows as plain memory while a read cannot tell
+- *(machine-stm32wb55)* a machine restored after a re-rating saves the same bytes
+- record what idle skipping buys on rp2350a and what running from flash costs
+- *(machine)* turn idle skipping on for both rp2350a cores, and measure it
+- *(cpu-arm-v7m)* idle skipping on and off reach the same state on two cores
+- *(cpu-arm-v7m)* do not walk pending interrupts none of which is enabled
+- *(cpu-arm-v7m)* do not ask again at once for an idle skip just refused
+- *(bench)* add a wait row on a crystal the core shares
+
 ## [0.0.21](https://github.com/KarpelesLab/rsemu/compare/v0.0.20...v0.0.21) - 2026-12-01
 
 ### Added
