@@ -34,7 +34,7 @@
 //! | [`powman`] | `rp.powman` | the power manager: password-protected registers and the always-on millisecond timer |
 //! | [`sha256`] | `rp.sha256` | the SHA-256 accelerator: a real compression function over software-padded blocks |
 //! | [`syscfg`] | `rp.syscfg` | system configuration: sync bypass, `DBGFORCE`, `MEMPOWERDOWN`, `AUXCTRL` as storage |
-//! | [`sysctl`] | `rp.psm`, `rp.accessctrl`, `rp.busctrl`, `rp.tbman`, `rp.glitch-detector` | the small system-control blocks: storage with masks, the ACCESSCTRL password, a PSM `DONE` that follows `FRCE_OFF` |
+//! | [`sysctl`] | `rp.psm`, `rp.accessctrl`, `rp.busctrl`, `rp.tbman`, `rp.glitch-detector` | the small system-control blocks: storage with masks, a PSM `DONE` that follows `FRCE_OFF`, and ACCESSCTRL with its bus filters |
 //! | [`sysinfo`] | `rp.sysinfo` | `CHIP_ID`, `PACKAGE_SEL`, `PLATFORM`, `GITREF_RP2350` |
 //! | [`trng`] | `rp.trng` | the TRNG: timed 192-bit collections from a seeded generator, `BUSY`/`VALID`/`ISR`, the interrupt |
 //! | [`usb`] | `rp.usb` | the USB controller: a full-speed device on a USB bus or the host of one, its dual-port RAM, double buffering, the host's `EPX` and interrupt endpoints, suspend and every interrupt source |

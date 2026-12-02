@@ -128,7 +128,8 @@
 //!   are storage. `TO_EXTPHY`/`TO_DIGITAL_PAD` route nowhere: only the
 //!   internal PHY reaches the bus.
 //! * DP/DM as GPIO (`USBPHY_AS_GPIO` only takes the controller off the bus).
-//! * The fetch restriction on the RAM, and `ACCESSCTRL`.
+//! * The fetch restriction on the RAM. `ACCESSCTRL` filters the registers
+//!   (`sysctl`); the dual-port RAM is never filtered, being RAM.
 //! * A change of `clk_usb` or of the reset line is seen at the next register
 //!   write, token or reset, not at the instant.
 //!

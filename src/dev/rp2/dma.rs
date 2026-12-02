@@ -191,8 +191,13 @@
 //!
 //! * **Security.** `SECCFG_*` and `MPU_*` hold what is written (with
 //!   `SECCFG_CHn.LOCK` setting on the first write to the channel, and
-//!   freezing the register) and enforce nothing: every access is Secure and
-//!   Privileged, and the processors never leave Secure state.
+//!   freezing the register). One thing is acted on: **a channel's transfers
+//!   carry its `SECCFG_CHn` level on the bus** (§12.6.6.1 — `S` and `P`,
+//!   both set out of reset), as `MemAttrs::secure` and `privileged`, so that
+//!   a bus filter such as ACCESSCTRL's sees a DMA access for what it is and
+//!   a refused one is the channel's bus error. Nothing else is enforced:
+//!   who may write a channel's registers, the interrupt and miscellaneous
+//!   levels, and the built-in MPU that is checked *before* the bus.
 //! * **The pipeline.** A transfer's read and write happen together, so
 //!   `FIFO_LEVELS` reads zero, `CHAN_ABORT` reads zero at once, and after a
 //!   bus error both addresses are exactly one item past the fault.
@@ -339,6 +344,10 @@ const SNIFF_OUT_INV: u32 = 1 << 11;
 
 const SECCFG_CH_RESET: u32 = 0x3;
 const SECCFG_CH_LOCK: u32 = 0x4;
+/// `SECCFG_CHn.S`: the channel is Secure.
+const SECCFG_CH_S: u32 = 0x2;
+/// `SECCFG_CHn.P`: the channel is privileged.
+const SECCFG_CH_P: u32 = 0x1;
 const SECCFG_IRQ_RESET: u32 = 0x3;
 const SECCFG_MISC_RESET: u32 = 0x3ff;
 const MPU_CTRL_MASK: u32 = 0xe;
@@ -666,6 +675,8 @@ struct Beat {
     dst: u64,
     width: Width,
     bswap: bool,
+    /// `SECCFG_CHn`'s `S` and `P`: the level the transfer is made at.
+    level: u32,
 }
 
 /// How a transfer ended.
@@ -894,6 +905,7 @@ impl Shared {
                 _ => Width::U32,
             },
             bswap: c.ctrl & CTRL_BSWAP != 0,
+            level: state.seccfg_ch[n],
         })
     }
 
@@ -958,6 +970,9 @@ impl Shared {
         let Some(beat) = planned else {
             return false;
         };
+        let attrs = attrs
+            .with_secure(beat.level & SECCFG_CH_S != 0)
+            .with_privileged(beat.level & SECCFG_CH_P != 0);
         let outcome = match bus.read(beat.src, beat.width, attrs) {
             Err(_) => Outcome::ReadFault,
             Ok(value) => {
