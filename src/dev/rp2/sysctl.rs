@@ -4,7 +4,7 @@
 //! | Class | Base | Datasheet | What it is here |
 //! | --- | --- | --- | --- |
 //! | `rp.psm` | `0x4001_8000` | §7.4, power-on state machine | `FRCE_ON`, `FRCE_OFF`, `WDSEL` as storage; `DONE` follows `FRCE_OFF` |
-//! | `rp.accessctrl` | `0x4006_0000` | §10.6, access control | every register with its reset value, the `0xacce` write password, `CFGRESET`; **nothing is enforced** |
+//! | `rp.accessctrl` | `0x4006_0000` | §10.6, access control | every register with its reset value, the `0xacce` write password, `CFGRESET`, and (`enforce`) who may write the block; **the bus filters are not there** |
 //! | `rp.busctrl` | `0x4006_8000` | §12.15.4, bus control | `BUS_PRIORITY` as storage, `BUS_PRIORITY_ACK` = 1, performance counters that stay zero |
 //! | `rp.tbman` | `0x4016_0000` | §12.15.3, testbench manager | `PLATFORM` = `ASIC` |
 //! | `rp.glitch-detector` | `0x4015_8000` | §10.9, glitch detector | storage with the `LOCK` rule; no detector ever fires on its own |
@@ -46,13 +46,30 @@
 //! * `LOCK` bits are write-one-once: set, they stay set until the block is
 //!   reset. `LOCK.DMA` is read-only 1.
 //!
-//! **No permission is enforced.** The bus this block filters does not exist
-//! here: an access carries neither which core made it nor a Non-secure state
-//! that could be refused, so the access registers and `GPIO_NSMASK` restrict
-//! nothing, `FORCE_CORE_NS` forces nothing, and a set `LOCK` bit — which on
-//! hardware silences further writes *from that master* — silences nobody.
-//! The Non-secure-writable `NSU` exception and the bus fault for an
-//! unprivileged or DMA write are likewise absent.
+//! **Who may write the block** is enforced when the object is given
+//! `enforce = true`, which a board whose processors present their security
+//! state and privilege on the bus does (`MemAttrs::secure`,
+//! `MemAttrs::privileged`; the `rp2350a` machine). Datasheet §10.6: the
+//! registers are "always fully readable by the processors in any security
+//! or privilege state"; "Unprivileged writes ... return a bus fault";
+//! "Writes from a Non-secure, Privileged (NSP) context are generally
+//! ignored, with the sole exception of the Non-secure, Unprivileged (NSU)
+//! bits in bus access control registers. The NSU bits are
+//! Non-secure-writable if and only if the NSP bit is set." Without the
+//! property every write is taken, as before — a board whose processor says
+//! nothing about its state would otherwise lock itself out.
+//!
+//! **The bus filters themselves are not modelled.** A bus access register
+//! restricts nothing: an access the register forbids still reaches its
+//! peripheral. Each block is a region of its own in the address space and
+//! the space has no per-region filter a device can move at run time —
+//! `AccessConstraints` is fixed when a region is built — so enforcing this
+//! needs a seam in `core::space` (a deny mask a mapping's owner can
+//! replace, checked on the device path only) that this block does not add.
+//! `GPIO_NSMASK` hides nothing from the SIO, `FORCE_CORE_NS` forces
+//! nothing, and a set `LOCK` bit — which on hardware silences further
+//! writes *from that master* — silences nobody: an access does not say
+//! which core made it in a way this block is told about.
 //!
 //! # `rp.busctrl`
 //!
@@ -86,9 +103,9 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Result};
-use crate::core::props::Props;
+use crate::core::props::{Props, ValueKind};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
@@ -96,7 +113,7 @@ use crate::core::wire::WireId;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::Instance;
-use crate::machine::validate::ClassSchema;
+use crate::machine::validate::{ClassSchema, PropSchema};
 
 /// 2: the chunk begins with whether the block is held in reset
 /// ([`ResetInput::save`](super::resetin::ResetInput::save)).
@@ -129,6 +146,10 @@ const AC_FIRST: u64 = 0x14;
 const AC_LAST: u64 = 0xe8;
 /// What the top half of a write must be.
 const AC_PASSWORD: u32 = 0xacce;
+/// A bus access register's `NSU` bit: Non-secure, unprivileged.
+const AC_NSU: u32 = 1 << 0;
+/// Its `NSP` bit: Non-secure, privileged.
+const AC_NSP: u32 = 1 << 1;
 /// `LOCK.DMA`: read-only 1.
 const AC_LOCK_DMA: u32 = 1 << 2;
 /// `LOCK.DEBUG | CORE1 | CORE0`: the bits software can set.
@@ -344,6 +365,9 @@ impl Kind {
 #[derive(Debug)]
 struct Registers {
     kind: Kind,
+    /// ACCESSCTRL only: hold writes to the datasheet's rules about who may
+    /// make them (§10.6).
+    enforce: bool,
     words: Mutex<Words>,
     /// The `RESETS` line, for the two kinds that have one.
     reset: ResetInput,
@@ -364,8 +388,29 @@ impl RegBlock for Registers {
         Ok(self.kind.read(&self.words.lock(), offset))
     }
 
-    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
-        self.kind.write(&mut self.words.lock(), offset, wdata, op)
+    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
+        let mut words = self.words.lock();
+        if !self.enforce || attrs.debug || (attrs.secure && attrs.privileged) {
+            return self.kind.write(&mut words, offset, wdata, op);
+        }
+        // §10.6: an unprivileged write is a bus fault.
+        if !attrs.privileged {
+            return Err(BusError::BadAccess);
+        }
+        // Non-secure, privileged: ignored, but for the `NSU` bit of a bus
+        // access register whose `NSP` bit is set. The password still has
+        // to be there.
+        if (AC_FIRST..=AC_LAST).contains(&offset) {
+            if wdata >> 16 != AC_PASSWORD {
+                return Err(BusError::BadAccess);
+            }
+            let old = words[idx(offset)];
+            if old & AC_NSP != 0 {
+                let new = op.apply(old, wdata);
+                words[idx(offset)] = (old & !AC_NSU) | (new & AC_NSU);
+            }
+        }
+        Ok(())
     }
 
     fn held_in_reset(&self) -> bool {
@@ -389,13 +434,19 @@ impl Sysctl {
     /// [`Error::Property`](crate::core::error::Error::Property) if a property
     /// was given: none of these classes takes one.
     pub fn new(kind: Kind, props: &Props) -> Result<Sysctl> {
-        props.reader().finish()?;
-        Ok(Sysctl::with_kind(kind))
+        let mut r = props.reader();
+        let enforce = kind == Kind::Accessctrl && r.or("enforce", false)?;
+        r.finish()?;
+        Ok(Sysctl::build(kind, enforce))
     }
 
     /// Build the `kind` block directly — the route a test takes.
     #[must_use]
     pub fn with_kind(kind: Kind) -> Sysctl {
+        Sysctl::build(kind, false)
+    }
+
+    fn build(kind: Kind, enforce: bool) -> Sysctl {
         let (class, name): (&'static DeviceClass, _) = match kind {
             Kind::Psm => (&PSM, "psm"),
             Kind::Accessctrl => (&ACCESSCTRL, "accessctrl"),
@@ -405,6 +456,7 @@ impl Sysctl {
         };
         let regs = Arc::new(Registers {
             kind,
+            enforce,
             words: Mutex::with_rank(LockRank::DEVICE, kind.power_on()),
             reset: ResetInput::new(),
         });
@@ -491,9 +543,15 @@ pub static PSM: DeviceClass = DeviceClass {
 pub static ACCESSCTRL: DeviceClass = DeviceClass {
     name: "rp.accessctrl",
     version: STATE_VERSION,
-    summary: "RP2350 access control registers: reset values, the 0xacce write password and \
-              CFGRESET; no permission is enforced",
-    properties: &[],
+    summary: "RP2350 access control registers: reset values, the 0xacce write password, \
+              CFGRESET and who may write them; the bus filters are not modelled",
+    properties: &[PropertySpec {
+        name: "enforce",
+        kind: ValueKind::Bool,
+        required: false,
+        summary: "hold writes to the block to the datasheet's rules: Secure privileged only, \
+                  but for NSU bits from Non-secure privileged code (default false)",
+    }],
     construct: |props| Ok(Box::new(Sysctl::new(Kind::Accessctrl, props)?)),
 };
 
@@ -566,7 +624,10 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schemas() -> Vec<ClassSchema> {
     vec![
         ClassSchema::new(PSM.name).region("").region("regs"),
-        ClassSchema::new(ACCESSCTRL.name).region("").region("regs"),
+        ClassSchema::new(ACCESSCTRL.name)
+            .region("")
+            .region("regs")
+            .prop(PropSchema::new("enforce", ValueKind::Bool)),
         resetin::port(ClassSchema::new(BUSCTRL.name).region("").region("regs")),
         resetin::port(ClassSchema::new(TBMAN.name).region("").region("regs")),
         ClassSchema::new(GLITCH_DETECTOR.name)
@@ -724,6 +785,43 @@ mod tests {
         assert_eq!(read(&dev, AC_GPIO_NSMASK1), 0xff00_ffff);
         write(&dev, AC_FORCE_CORE_NS, 0xacce_ffff);
         assert_eq!(read(&dev, AC_FORCE_CORE_NS), 0x2);
+    }
+
+    /// Datasheet §10.6, with `enforce`: who may write the block.
+    #[test]
+    fn accessctrl_writes_are_for_secure_privileged_code() {
+        let dev = Sysctl::build(Kind::Accessctrl, true);
+        let block = Aliased(Arc::clone(&dev.regs));
+        let put = |offset: u64, value: u32, secure: bool, privileged: bool| {
+            let attrs = MemAttrs::DEFAULT
+                .with_secure(secure)
+                .with_privileged(privileged);
+            block.write(offset, &value.to_le_bytes(), attrs)
+        };
+        // Secure, privileged: as ever.
+        assert_eq!(put(0xa0, 0xacce_00fe, true, true), Ok(()));
+        assert_eq!(read(&dev, 0xa0), 0xfe);
+        // Unprivileged, in either state: a bus fault and no change.
+        assert_eq!(put(0xa0, 0xacce_0000, true, false), Err(BusError::BadAccess));
+        assert_eq!(put(0xa0, 0xacce_0000, false, false), Err(BusError::BadAccess));
+        assert_eq!(read(&dev, 0xa0), 0xfe);
+        // Non-secure, privileged: only NSU moves, because NSP is set.
+        assert_eq!(put(0xa0, 0xacce_0001, false, true), Ok(()));
+        assert_eq!(read(&dev, 0xa0), 0xff);
+        assert_eq!(put(0xa0, 0xacce_0000, false, true), Ok(()));
+        assert_eq!(read(&dev, 0xa0), 0xfe);
+        // With NSP clear it does not.
+        assert_eq!(put(0xa4, 0xacce_0001, false, true), Ok(()));
+        assert_eq!(read(&dev, 0xa4), 0xfc);
+        // And nothing else is Non-secure-writable.
+        assert_eq!(put(AC_GPIO_NSMASK0, 0xffff_ffff, false, true), Ok(()));
+        assert_eq!(read(&dev, AC_GPIO_NSMASK0), 0);
+        assert_eq!(put(AC_CFGRESET, 0xacce_0001, false, true), Ok(()));
+        assert_eq!(read(&dev, 0xa0), 0xfe);
+        // Reads are open to everyone.
+        let mut buf = [0u8; 4];
+        assert_eq!(block.read(0xa0, &mut buf, MemAttrs::DEFAULT), Ok(()));
+        assert_eq!(u32::from_le_bytes(buf), 0xfe);
     }
 
     #[test]

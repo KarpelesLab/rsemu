@@ -180,9 +180,13 @@
 //!   incoherent with. Maintenance writes do nothing; reading the maintenance
 //!   window returns zero (the datasheet does not say). `CTR_ACC` counts
 //!   window accesses once firmware has looked at it ("Speed"); `CTR_HIT`
-//!   stays zero. Pinned lines as SRAM
-//!   (`0x13ffc000`, the upper half of the 26-bit space) do not exist: that
-//!   half faults.
+//!   stays zero.
+//! * **Pinning.** The last 16 kB of the cached window (`0x13ffc000`) are
+//!   the cache's lines used as SRAM once pinned (§4.4.1): the boot ROM pins
+//!   them and keeps its USB bootloader's data there. They are 16 kB of
+//!   storage **whether or not** a maintenance write pinned them — an
+//!   unpinned line would miss into flash that is not there — and answer in
+//!   direct mode too, as a pinned line does. The rest of that half faults.
 //! * **Security.** Every access is treated as Secure: `NO_UNCACHED_SEC` and
 //!   `NO_UNTRANSLATED_SEC` fault their windows, the `*_NONSEC` bits and
 //!   `MAINT_NONSEC` are storage.
@@ -221,7 +225,13 @@ use crate::machine::{BindCtx, Instance};
 use crate::machine::validate::{ClassSchema, PropSchema};
 
 const CLASS_NAME: &str = "rp.qmi";
-const STATE_VERSION: u32 = 2;
+/// 3: the chunk ends with the 16 kB of pinned cache lines.
+const STATE_VERSION: u32 = 3;
+
+/// Where, in the cached window, the cache's lines appear as SRAM when
+/// pinned, and how many bytes of them there are.
+const PINNED_BASE: u64 = 0x03ff_c000;
+const PINNED_BYTES: usize = 0x4000;
 
 /// How many bytes one XIP window decodes: a 26-bit space.
 pub const WINDOW_BYTES: u64 = 0x0400_0000;
@@ -565,6 +575,8 @@ struct Shared {
     direct: Mutex<Direct>,
     /// `CTR_ACC`. Wider than the register so it saturates rather than wraps.
     accesses: AtomicU64,
+    /// The cache lines as SRAM ([`PINNED_BASE`]); empty until first written.
+    pinned: Mutex<Vec<u8>>,
     /// The plain-memory presentation of the windows; see "Speed".
     fast: Mutex<Fast>,
     /// Whether [`Fast::space`] is set, where a register write can ask
@@ -1050,6 +1062,14 @@ impl MemOps for WindowOps {
             dst.fill(0);
             return Ok(());
         }
+        if offset >= PINNED_BASE && self.window == Window::Cached {
+            let at = (offset - PINNED_BASE) as usize;
+            let pinned = self.shared.pinned.lock();
+            for (k, byte) in dst.iter_mut().enumerate() {
+                *byte = pinned.get(at + k).copied().unwrap_or(0);
+            }
+            return Ok(());
+        }
         let xip = self.shared.xip.read();
         if !attrs.debug {
             if xip.direct {
@@ -1074,6 +1094,18 @@ impl MemOps for WindowOps {
         if self.window == Window::Maintenance {
             // The data is ignored and the low address bits pick an operation
             // on a cache that is not there.
+            return Ok(());
+        }
+        if offset >= PINNED_BASE && self.window == Window::Cached {
+            let at = (offset - PINNED_BASE) as usize;
+            let mut pinned = self.shared.pinned.lock();
+            if pinned.is_empty() {
+                pinned.resize(PINNED_BYTES, 0);
+            }
+            let end = (at + src.len()).min(PINNED_BYTES);
+            if at < end {
+                pinned[at..end].copy_from_slice(&src[..end - at]);
+            }
             return Ok(());
         }
         let xip = self.shared.xip.read();
@@ -1159,6 +1191,7 @@ impl Qmi {
             xip: RwLock::with_rank(LockRank::DEVICE, xip),
             direct: Mutex::with_rank(LockRank::DEVICE, Direct::reset()),
             accesses: AtomicU64::new(0),
+            pinned: Mutex::with_rank(LockRank::LEAF, Vec::new()),
             fast: Mutex::with_rank(LockRank::LEAF, Fast::default()),
             bound: AtomicBool::new(false),
             stale: AtomicBool::new(false),
@@ -1238,6 +1271,7 @@ impl Device for Qmi {
         self.shared.xip.write().reset();
         *self.shared.direct.lock() = Direct::reset();
         self.shared.accesses.store(0, Ordering::Relaxed);
+        self.shared.pinned.lock().clear();
         // The chip selects go back high; a frame cut short is not executed.
         self.shared.bus.select(None);
         self.shared.refresh();
@@ -1302,7 +1336,8 @@ impl Device for Qmi {
         w.write_u32(direct.stream_addr)?;
         w.write_u32(direct.stream_ctr)?;
         w.write_u64(self.shared.accesses.load(Ordering::Relaxed))?;
-        w.write_u8(u8::from(counting))
+        w.write_u8(u8::from(counting))?;
+        w.write_bytes(&self.shared.pinned.lock())
         // The arrays belong to the parts on the bus, which save them. What
         // is mapped as plain memory is derived from the above, and is not
         // here.
@@ -1337,6 +1372,11 @@ impl Device for Qmi {
         direct.stream_ctr = r.read_u32()? & STREAM_CTR_MASK;
         self.shared.accesses.store(r.read_u64()?, Ordering::Relaxed);
         let counting = r.read_u8()? != 0;
+        let pinned = r.read_bytes()?;
+        if !pinned.is_empty() && pinned.len() != PINNED_BYTES {
+            return Err(Error::State("a QMI snapshot's pinned cache is not 16 kB".into()));
+        }
+        *self.shared.pinned.lock() = pinned.to_vec();
         let held = direct.selected(false);
         {
             let mut xip = self.shared.xip.write();
@@ -1739,7 +1779,32 @@ mod tests {
         // Chip select 1 is empty, and the top half of the space is not there.
         assert_eq!(xip(&qmi, 0, 0x0100_0000), Ok(0xffff_ffff));
         assert_eq!(xip(&qmi, 0, 0x0200_0000), Err(BusError::Unassigned));
-        assert_eq!(xip(&qmi, 0, 0x03ff_c000), Err(BusError::Unassigned));
+        assert_eq!(xip(&qmi, 0, 0x03ff_bffc), Err(BusError::Unassigned));
+        assert_eq!(xip(&qmi, 1, 0x03ff_c000), Err(BusError::Unassigned));
+    }
+
+    /// The cache's lines as SRAM: the last 16 kB of the cached window is
+    /// storage, in direct mode too, and it is in the snapshot.
+    #[test]
+    fn the_pinned_cache_lines_are_sixteen_kilobytes_of_ram() {
+        let (qmi, _nor) = board();
+        let cached = window(&qmi, 0);
+        assert_eq!(xip(&qmi, 0, 0x03ff_c000), Ok(0));
+        cached
+            .write(0x03ff_c000, &0x1234_5678u32.to_le_bytes(), MemAttrs::DEFAULT)
+            .unwrap();
+        cached
+            .write(0x03ff_fffc, &0x9abc_def0u32.to_le_bytes(), MemAttrs::DEFAULT)
+            .unwrap();
+        set(&qmi, DIRECT_CSR, CSR_EN);
+        assert_eq!(xip(&qmi, 0, 0x03ff_c000), Ok(0x1234_5678));
+        assert_eq!(xip(&qmi, 0, 0x03ff_fffc), Ok(0x9abc_def0));
+        set(&qmi, DIRECT_CSR, 0);
+        let (other, _nor2) = board();
+        crate::dev::rp2::round_trip(&qmi, &other);
+        assert_eq!(xip(&other, 0, 0x03ff_c000), Ok(0x1234_5678));
+        Device::reset(&qmi, ResetKind::Cold);
+        assert_eq!(xip(&qmi, 0, 0x03ff_c000), Ok(0));
     }
 
     #[test]
