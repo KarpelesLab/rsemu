@@ -1169,13 +1169,13 @@ impl Shared {
             SNIFF_CTRL => state.sniff_ctrl = op.apply(state.sniff_ctrl, wdata) & SNIFF_CTRL_MASK,
             SNIFF_DATA => state.sniff_data = op.apply(state.sniff_data, wdata),
             CHAN_ABORT => {
-                for n in 0..CHANNELS {
+                for (n, ch) in state.ch.iter_mut().enumerate() {
                     if strobe & (1 << n) != 0 {
                         // "This clears the transfer counter and forces the
                         // channel into an inactive state."
-                        state.ch[n].busy = false;
-                        state.ch[n].count = 0;
-                        state.ch[n].credit = 0;
+                        ch.busy = false;
+                        ch.count = 0;
+                        ch.credit = 0;
                     }
                 }
             }

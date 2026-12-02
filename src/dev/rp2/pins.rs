@@ -535,8 +535,8 @@ impl Inner {
     fn reselect(&self, pins: usize) {
         for port in &self.ports {
             let mut mask = 0u64;
-            for n in 0..pins {
-                if self.state.ctrl[n] & 0x1f == port.funcsel {
+            for (n, ctrl) in self.state.ctrl.iter().enumerate().take(pins) {
+                if ctrl & 0x1f == port.funcsel {
                     mask |= 1 << n;
                 }
             }

@@ -405,10 +405,14 @@ mod canned {
 /// How many random cases a test runs: `n`, times `RSEMU_DCP_STRESS` when
 /// that is set (the tables were chosen against a run at 1000).
 fn rounds(n: u64) -> u64 {
+    // The environment is `std`'s; a `no_std` test build runs the base count.
+    #[cfg(feature = "std")]
     let factor = std::env::var("RSEMU_DCP_STRESS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
+    #[cfg(not(feature = "std"))]
+    let factor = 1;
     n * factor
 }
 
