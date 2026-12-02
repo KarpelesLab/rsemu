@@ -1223,7 +1223,9 @@ mod tests {
 
             let restored = bench();
             round_trip(&saved.host, &restored.host);
-            assert_eq!(*restored.host.state.lock(), *saved.host.state.lock());
+            // One device lock at a time: the lock-rank check refuses two.
+            let was = alloc::format!("{:?}", *saved.host.state.lock());
+            assert_eq!(alloc::format!("{:?}", *restored.host.state.lock()), was);
             assert_eq!(
                 Device::next_event_tick(&restored.host),
                 Device::next_event_tick(&saved.host)

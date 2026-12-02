@@ -88,7 +88,7 @@
 //! That is what happens here when the object is given the address space the
 //! peripherals are mapped in (`space = mem`, with a `clock`): each bus
 //! access register becomes the [`Masters`] of the mappings at its
-//! destination's addresses ([`TopologyGuard::admit`]), so the space itself
+//! destination's addresses ([`TopologyGuard::admit`](crate::core::space::TopologyGuard::admit)), so the space itself
 //! refuses the access, on the path every device access takes already. A
 //! peripheral model knows nothing of it.
 //!
@@ -805,7 +805,7 @@ impl Sysctl {
     ///
     /// # Errors
     ///
-    /// [`Error::Property`](crate::core::error::Error::Property) if a property
+    /// [`Error::Property`] if a property
     /// the class does not take was given — only `rp.accessctrl` takes any —
     /// or `processors` does not name exactly two.
     pub fn new(kind: Kind, props: &Props) -> Result<Sysctl> {

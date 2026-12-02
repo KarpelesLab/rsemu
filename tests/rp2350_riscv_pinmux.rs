@@ -194,12 +194,21 @@ fn a_pwm_output_clocks_another_slice_over_a_jumper() {
     let space = Arc::clone(b.machine.space("mem").expect("the memory space"));
     let wr = |addr: u64, value: u32| {
         space
-            .write(addr, Width::U32, u64::from(value), MemAttrs::DEFAULT)
+            .write(
+                addr,
+                Width::U32,
+                u64::from(value),
+                MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+            )
             .unwrap_or_else(|e| panic!("{addr:#x}: {e:?}"));
     };
     let rd = |addr: u64| {
         space
-            .read(addr, Width::U32, MemAttrs::DEFAULT)
+            .read(
+                addr,
+                Width::U32,
+                MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+            )
             .unwrap_or_else(|e| panic!("{addr:#x}: {e:?}")) as u32
     };
     // Out of reset: IO_BANK0, PADS_BANK0, PWM.

@@ -2726,6 +2726,8 @@ machine-rp2350a-riscv = [
     "dev-rp2350",
     # The W25Q-class serial flash the QMI executes from.
     "dev-flash-spinor",
+    # The far end of the board's USB cable, for `-p usb-console=true`.
+    "dev-usb-cdc-host",
 ]
 
 # The Zilog Z80 core (src/cpu/z80): a cycle-accurate interpreter covering the
