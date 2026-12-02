@@ -55,9 +55,35 @@
 //! ends.
 //!
 //! No `SCK`/`MOSI`/`MISO` wires exist ([`Link::Wired`](crate::bus::spi::Link)
-//! is not offered), and nothing is routed through `rp.io-bank0`:
-//! `gpio_set_function(pin, GPIO_FUNC_SPI)` stores `FUNCSEL` and that is all.
-//! Which pins the bus is on is not something this model knows.
+//! is not offered): the targets stay on the named bus. What the pins decide
+//! is whether the controller is connected to it.
+//!
+//! # The pins (datasheet §9.4, Table 677)
+//!
+//! `io` names the `rp.io-bank0` the controller's signals are on and `index`
+//! says which SPI this is; pin function 1 then carries RX, CSn, SCK and TX
+//! on the four pins of a group. With `io` given, a frame reaches the bus
+//! only through muxed pins:
+//!
+//! * **SCK.** With no pin carrying the clock out — none selects it, or its
+//!   pad is isolated or has its output disabled
+//!   ([`PinFunction::carried`]) — the target is never clocked: no word is
+//!   exchanged, and the frame still takes its time and fills the RX FIFO,
+//!   as the PL022 neither knows nor cares.
+//! * **TX.** With SCK out and no pin carrying TX, the target is clocked and
+//!   shifts in zeros.
+//! * **RX.** The received word is the target's only if some pin selects RX
+//!   with its input buffer enabled. With none it is all zeros — the OR of
+//!   no inputs (§9.4) — and with one but no clock it is that pin's own
+//!   level in every bit.
+//! * **CSn.** `SSPFSS` selects the `cs` target only while a pin carries it.
+//!
+//! The pins show the static levels: SCK at its idle polarity (`SPO`), TX
+//! low, CSn following `SSPFSS` frame by frame, all three released in slave
+//! mode. **The bit-level SCK/TX waveform is not generated**: something
+//! watching those pins sees the idle levels and the chip-select strokes.
+//! A firmware that forgets `gpio_set_function` reads zeros, as on the part.
+//! Without `io` the controller is always connected, as before pins existed.
 //!
 //! # Chip select, both ways
 //!
@@ -138,7 +164,7 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -152,11 +178,13 @@ use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::dev::rp2::pins::table::{self, Spi as Signal};
+use crate::dev::rp2::pins::{FUNCSEL_SPI, PIN_BANK, PinBank, PinFunction};
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
-use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
+use crate::machine::{BindCtx, Instance};
 
 const CLASS_NAME: &str = "rp.spi";
 
@@ -191,6 +219,7 @@ const SSPPERIPHID0: u64 = 0xfe0;
 const IDS: [u32; 8] = [0x22, 0x10, 0x34, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 
 const CR0_FRF_SHIFT: u32 = 4;
+const CR0_SPO: u32 = 1 << 6;
 const CR0_SPH: u32 = 1 << 7;
 const CR0_SCR_SHIFT: u32 = 8;
 
@@ -499,6 +528,20 @@ struct Shared {
     lazy: LazyLink,
     /// The `RESETS` line.
     reset: ResetInput,
+    /// The pins, once a board has said which bank they are in.
+    io: Mutex<Option<Arc<Pins>>>,
+}
+
+/// Where the controller's signals are: the bank, pin function 1 on it and
+/// the pins each signal is on.
+#[derive(Debug)]
+struct Pins {
+    bank: Arc<PinBank>,
+    function: Arc<PinFunction>,
+    rx: u64,
+    csn: u64,
+    sck: u64,
+    tx: u64,
 }
 
 impl fmt::Debug for Shared {
@@ -560,6 +603,72 @@ impl Shared {
         }
     }
 
+    fn io(&self) -> Option<Arc<Pins>> {
+        self.io.lock().clone()
+    }
+
+    /// Whether `SSPFSS` reaches a chip select: a board gave it one, and a
+    /// pin carries it there.
+    fn has_fss(&self) -> bool {
+        self.cs.is_some()
+            && self
+                .io()
+                .is_none_or(|pins| pins.function.carried() & pins.csn != 0)
+    }
+
+    /// One frame's exchange with the bus, through whichever pins are muxed.
+    /// **No lock held.**
+    fn exchange(&self, mosi: u16, select: bool) -> u16 {
+        let Some(pins) = self.io() else {
+            if select {
+                self.bus.select(self.cs);
+            }
+            return self.bus.transfer(u32::from(mosi)) as u16;
+        };
+        let carried = pins.function.carried();
+        let listening = pins.function.listening() & pins.rx;
+        let clocked = carried & pins.sck != 0;
+        let miso = if clocked {
+            if select {
+                self.bus.select(self.cs);
+            }
+            let mosi = if carried & pins.tx != 0 { mosi } else { 0 };
+            self.bus.transfer(u32::from(mosi)) as u16
+        } else if pins.bank.inputs_now() & listening != 0 {
+            // No clock left the chip: RX is whatever its pin sits at.
+            u16::MAX
+        } else {
+            0
+        };
+        if listening != 0 { miso } else { 0 }
+    }
+
+    /// Put the static levels on the mux: SCK idle, TX low, CSn following
+    /// `SSPFSS`; nothing driven in slave mode. **No lock held.**
+    fn drive_pins(&self) {
+        let Some(pins) = self.io() else {
+            return;
+        };
+        let (spo, fss_low, master) = {
+            let state = self.state.lock();
+            (
+                state.cr0 & CR0_SPO != 0,
+                state.fss_low,
+                state.cr1 & CR1_MS == 0,
+            )
+        };
+        let all = pins.sck | pins.tx | pins.csn;
+        let mut out = 0;
+        if spo {
+            out |= pins.sck;
+        }
+        if !fss_low {
+            out |= pins.csn;
+        }
+        pins.bank
+            .drive_function(&pins.function, all, out, if master { all } else { 0 });
+    }
+
     /// `SSPFSS` rose: let go of the chip select if it is still ours.
     fn release_fss(&self) {
         if self.cs.is_some() && self.bus.selected() == self.cs {
@@ -571,15 +680,13 @@ impl Shared {
     /// the exchange with the bus is an outward call.
     fn pump(&self) {
         loop {
-            let step = self.state.lock().step(self.cs.is_some());
+            let has_fss = self.has_fss();
+            let step = self.state.lock().step(has_fss);
             match step {
                 Step::Idle => break,
                 Step::Release => self.release_fss(),
                 Step::Begin { mosi, mask, select } => {
-                    if select {
-                        self.bus.select(self.cs);
-                    }
-                    let miso = self.bus.transfer(u32::from(mosi)) as u16 & mask;
+                    let miso = self.exchange(mosi, select) & mask;
                     let mut state = self.state.lock();
                     if let Some(frame) = &mut state.frame
                         && frame.miso.is_none()
@@ -595,6 +702,7 @@ impl Shared {
             self.republish(&state);
         }
         self.refresh_outputs();
+        self.drive_pins();
     }
 
     fn advance_to(&self, tick: u64) {
@@ -655,6 +763,7 @@ impl Shared {
             self.release_fss();
         }
         self.refresh_outputs();
+        self.drive_pins();
     }
 }
 
@@ -742,6 +851,10 @@ impl WireSink for CsPin {
 pub struct Spi {
     shared: Arc<Shared>,
     region: RegionRef,
+    /// The `io` property: the object whose pins the signals are on.
+    io: Option<String>,
+    /// The `index` property: which SPI this is.
+    index: u32,
 }
 
 impl Spi {
@@ -762,8 +875,37 @@ impl Spi {
                 )));
             }
         };
+        let io = r.optional_link("io")?.map(|l| String::from(l.as_str()));
+        let index = r.or_range("index", 0u64, 0..=1)?;
         r.finish()?;
-        Ok(Spi::with_bus(buses::attach(props, &bus_name)?, cs))
+        let mut spi = Spi::with_bus(buses::attach(props, &bus_name)?, cs);
+        spi.io = io;
+        spi.index = index as u32;
+        Ok(spi)
+    }
+
+    /// Put SPI `unit`'s signals on `bank`'s pins (function 1). From then on
+    /// the bus is reached only through muxed pins. `false` if the signals
+    /// already are on a bank.
+    pub fn attach(&self, bank: &Arc<PinBank>, unit: u32) -> bool {
+        // Claimed before the leaf lock: the bank's own is a device lock.
+        let pins = Arc::new(Pins {
+            bank: Arc::clone(bank),
+            function: bank.function(FUNCSEL_SPI),
+            rx: table::spi(unit, Signal::Rx),
+            csn: table::spi(unit, Signal::Csn),
+            sck: table::spi(unit, Signal::Sck),
+            tx: table::spi(unit, Signal::Tx),
+        });
+        {
+            let mut io = self.shared.io.lock();
+            if io.is_some() {
+                return false;
+            }
+            *io = Some(pins);
+        }
+        self.shared.drive_pins();
+        true
     }
 
     /// A controller on a bus the caller already holds, with `SSPFSS` on
@@ -780,13 +922,19 @@ impl Spi {
             next_event: AtomicU64::new(NEVER),
             lazy: LazyLink::new(),
             reset: ResetInput::new(),
+            io: Mutex::with_rank(LockRank::LEAF, None),
         });
         let region = Arc::new(Region::io(
             "spi",
             BLOCK_BYTES,
             Arc::new(Aliased(Arc::clone(&shared))),
         ));
-        Spi { shared, region }
+        Spi {
+            shared,
+            region,
+            io: None,
+            index: 0,
+        }
     }
 
     /// The bus this controller is the master of.
@@ -961,7 +1109,20 @@ impl Device for Spi {
     }
 }
 
-impl Instance for Spi {}
+impl Instance for Spi {
+    /// Resolve `io` to the bank it names.
+    ///
+    /// # Errors
+    ///
+    /// If `io` names something that publishes no pin bank.
+    fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
+        if let Some(path) = &self.io {
+            let bank = ctx.export_as::<PinBank>(path, PIN_BANK)?;
+            self.attach(&bank, self.index);
+        }
+        Ok(())
+    }
+}
 
 /// The `rp.spi` device class.
 pub static CLASS: DeviceClass = DeviceClass {
@@ -981,6 +1142,19 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Uint,
             required: false,
             summary: "the chip select SSPFSS asserts, 0 to 7 (default: SSPFSS reaches no pin)",
+        },
+        PropertySpec {
+            name: "io",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.io-bank0 object whose pins carry the signals (default: none — the \
+                      controller is always connected to its bus)",
+        },
+        PropertySpec {
+            name: "index",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "which SPI this is, 0 (default) or 1: decides which pins are its own",
         },
     ],
     construct: |props| Ok(Box::new(Spi::new(props)?)),
@@ -1011,6 +1185,8 @@ pub fn schemas() -> Vec<ClassSchema> {
         ClassSchema::new(CLASS_NAME)
             .prop(PropSchema::new("bus", ValueKind::Str).required())
             .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
+            .prop(PropSchema::new("io", ValueKind::Link))
+            .prop(PropSchema::new("index", ValueKind::Uint).range(0, 1))
             .region("")
             .region("regs")
             .port(IRQ_PIN, PortDir::Out)
@@ -1236,6 +1412,94 @@ mod tests {
         assert_eq!(rd(&dev, SSPDR), 0xabc);
         assert_eq!(rd(&dev, SSPDR), 0x123);
         assert_eq!(echo.take(), []);
+    }
+
+    use crate::dev::rp2::io_bank0;
+    use crate::dev::rp2::pins::IoBank;
+    use crate::dev::rp2::pins::testkit::{A, mux};
+
+    /// SPI0 on a bank: RX on GP16, CSn GP17, SCK GP18, TX GP19.
+    fn on_pins(cs: Option<u8>) -> (Spi, Arc<Echo>, IoBank) {
+        let io = io_bank0::with_pins(30);
+        let (dev, echo) = board(cs);
+        assert!(dev.attach(io.bank(), 0));
+        assert!(!dev.attach(io.bank(), 0), "once");
+        spi_init(&dev, 2, 3);
+        (dev, echo, io)
+    }
+
+    fn exchange(dev: &Spi, word: u32) -> u32 {
+        wr(dev, SSPDR, word);
+        tick(dev, FRAME);
+        rd(dev, SSPDR)
+    }
+
+    #[test]
+    fn a_frame_reaches_the_bus_only_through_muxed_pins() {
+        let (dev, echo, io) = on_pins(None);
+        let bank = io.bank();
+        let _cs = select(&dev, 0, true);
+        echo.take();
+        // Nothing muxed: the target is never clocked and RX is the OR of no
+        // pins. The frame still takes its time.
+        assert_eq!(exchange(&dev, 0x9f), 0);
+        assert_eq!(echo.take(), []);
+        for pin in [16, 18, 19] {
+            mux(bank, pin, FUNCSEL_SPI);
+        }
+        assert_eq!(exchange(&dev, 0x9f), 0xa5);
+        assert_eq!(echo.take(), [Event::Word(0x9f)]);
+        // TX on no pin: the target is clocked and shifts in zeros.
+        mux(bank, 19, 5);
+        assert_eq!(exchange(&dev, 0x12), 0x60);
+        assert_eq!(echo.take(), [Event::Word(0)]);
+        mux(bank, 19, FUNCSEL_SPI);
+        // RX on no pin: the target answers and nobody hears it.
+        mux(bank, 16, 5);
+        assert_eq!(exchange(&dev, 0x34), 0);
+        assert_eq!(echo.take(), [Event::Word(0x34)]);
+        // RX with its input buffer off is no pin either.
+        mux(bank, 16, FUNCSEL_SPI);
+        bank.pad_write(16, AliasOp::Clear, crate::dev::rp2::pins::PAD_IE);
+        assert_eq!(exchange(&dev, 0x56), 0);
+        bank.pad_write(16, AliasOp::Set, crate::dev::rp2::pins::PAD_IE);
+        echo.take();
+        // SCK on no pin — here with its pad's output disabled: nothing is
+        // exchanged and RX reads its own pin, pulled down or held up.
+        bank.pad_write(18, AliasOp::Set, crate::dev::rp2::pins::PAD_OD);
+        assert_eq!(exchange(&dev, 0x78), 0);
+        bank.set_external(16, Some(true));
+        assert_eq!(exchange(&dev, 0x78), 0xff);
+        assert_eq!(echo.take(), []);
+    }
+
+    #[test]
+    fn the_pins_show_the_idle_levels_and_sspfss() {
+        let (dev, echo, io) = on_pins(Some(0));
+        let bank = io.bank();
+        for pin in [16, 18, 19] {
+            mux(bank, pin, FUNCSEL_SPI);
+        }
+        let level = |pin: u32| bank.inputs(A) & (1 << pin) != 0;
+        // SSPFSS on no pin selects nothing.
+        assert_eq!(exchange(&dev, 0x9f), 0xff);
+        assert_eq!(echo.take(), []);
+        mux(bank, 17, FUNCSEL_SPI);
+        assert!(level(17) && !level(18) && !level(19), "CSn high, SCK and TX low");
+        wr(&dev, SSPDR, 0x9f);
+        assert!(!level(17), "low for the frame");
+        tick(&dev, FRAME);
+        assert!(level(17));
+        assert_eq!(
+            echo.take(),
+            [Event::Select(true), Event::Word(0x9f), Event::Select(false)]
+        );
+        // Clock polarity is on the pin.
+        wr(&dev, SET + SSPCR0, CR0_SPO);
+        assert!(level(18));
+        // A slave drives none of them.
+        wr(&dev, SET + SSPCR1, CR1_MS);
+        assert!(!level(17) && !level(18), "released to the pull-downs");
     }
 
     #[test]

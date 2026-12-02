@@ -54,9 +54,44 @@
 //! registers when that time has passed.** `START_DET` and `ACTIVITY` rise at
 //! the pop.
 //!
-//! No SCL/SDA wires exist, so a target cannot stretch the clock and nothing
-//! is routed through `rp.io-bank0`: `gpio_set_function(pin, GPIO_FUNC_I2C)`
-//! stores `FUNCSEL` and that is all.
+//! No SCL/SDA wires exist, so a target cannot stretch the clock: the
+//! targets stay on the named bus. What the pins decide is whether the
+//! controller is connected to it.
+//!
+//! # The pins (datasheet §9.4, Table 677)
+//!
+//! `io` names the `rp.io-bank0` the controller's lines are on and `index`
+//! says which I2C this is; pin function 3 then carries SDA and SCL on
+//! alternate pins. Both are open-drain: the controller only ever pulls a
+//! line low, so what a line *rests* at is the pad's pull-up, a board's, or
+//! nothing. With `io` given, each command is put on the bus only if both
+//! lines are there and idle high, each being the OR of the pins that select
+//! it with their input buffers enabled (§9.4):
+//!
+//! * **SCL not high** — no pin selects it, its input is disabled, something
+//!   outside holds it low, or nothing pulls it up (a pad's reset pull is
+//!   *down*). The controller cannot tell that from a target stretching the
+//!   clock, and waits: the command stays in the TX FIFO, `TX_EMPTY` never
+//!   rises, nothing aborts. pico-sdk's `i2c_write_blocking` hangs and its
+//!   `_timeout_us` variants return `PICO_ERROR_TIMEOUT`. The command goes
+//!   out when the line comes up.
+//! * **SDA not high, SCL high** — the controller sends a one and reads a
+//!   zero back: `TX_ABRT` with `ARB_LOST` in `IC_TX_ABRT_SOURCE`.
+//!
+//! **What pulls a line up.** The pad's own pull-up, if firmware enabled it
+//! (`gpio_pull_up`) — and, on a bus that has a target on it, the board's:
+//! every I2C part is wired with pull-up resistors, a board file that names a
+//! bus has no other way to say so, and firmware written for such a board
+//! rightly leaves the pads' alone. So the pins muxed to a bus with at least
+//! one target are marked as pulled up
+//! ([`PinBank::set_board_pull_ups`]): they read high in `GPIO_IN` too. A
+//! bus with nothing on it has no resistors, and there firmware that forgets
+//! `gpio_pull_up` finds the lines stuck low, as on a bare Pico.
+//!
+//! The pins show only the idle state — both lines released, at their pulls.
+//! **The bit-level SCL/SDA waveform is not generated**, and a level held on
+//! a pin from outside matters only as "not idle". Without `io` the
+//! controller is always connected, as before pins existed.
 //!
 //! # Registers
 //!
@@ -120,8 +155,8 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
-use alloc::string::ToString;
-use alloc::sync::Arc;
+use alloc::string::{String, ToString};
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -138,18 +173,20 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
+use crate::dev::rp2::pins::{FUNCSEL_I2C, PIN_BANK, PinBank, PinClient, PinFunction, table};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
-use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
+use crate::machine::{BindCtx, Instance};
 
 const CLASS_NAME: &str = "rp.i2c";
 
 /// 2: the chunk begins with whether the block is held in reset
 /// ([`ResetInput::save`](super::resetin::ResetInput::save)).
-const STATE_VERSION: u32 = 2;
+/// 3: the chunk ends with whether a command is waiting for the clock line.
+const STATE_VERSION: u32 = 3;
 
 /// The name of the interrupt output, `ic_intr`.
 pub const IRQ_PIN: &str = "irq";
@@ -258,6 +295,7 @@ const ABRT_10ADDR2_NOACK: u32 = 1 << 2;
 const ABRT_TXDATA_NOACK: u32 = 1 << 3;
 const ABRT_GCALL_NOACK: u32 = 1 << 4;
 const ABRT_GCALL_READ: u32 = 1 << 5;
+const ABRT_ARB_LOST: u32 = 1 << 12;
 const ABRT_USER_ABRT: u32 = 1 << 16;
 const ABRT_FLUSH_CNT_SHIFT: u32 = 23;
 /// Everything in `IC_TX_ABRT_SOURCE` but `TX_FLUSH_CNT`.
@@ -512,8 +550,9 @@ impl State {
     }
 
     /// Run the engine as far as it goes at `self.tick` without an outward
-    /// call: `Some` is a command to put on the bus.
-    fn step(&mut self) -> Option<Plan> {
+    /// call: `Some` is a command to put on the bus. `scl` and `sda` are
+    /// whether each line is there and idle high.
+    fn step(&mut self, scl: bool, sda: bool) -> Option<Plan> {
         if let Some(flight) = self.flight {
             let outcome = flight.outcome?;
             if flight.done_at > self.tick {
@@ -542,6 +581,9 @@ impl State {
         } else if ready
             && self.raw & INT_TX_ABRT == 0
             && self.enable & ENABLE_TX_CMD_BLOCK == 0
+            // A clock line that is not high is a clock being stretched: the
+            // command waits in the FIFO for it.
+            && scl
             && let Some(cmd) = self.tx.pop_front()
         {
             let read = cmd & CMD_READ != 0;
@@ -551,7 +593,14 @@ impl State {
                 || self.need_start
                 || cmd & CMD_RESTART != 0
                 || self.open_read != read;
-            if read && target == Target::GeneralCall {
+            if !sda {
+                // A one sent and a zero read back.
+                Plan {
+                    stop: self.open,
+                    abort: ABRT_ARB_LOST,
+                    ..base
+                }
+            } else if read && target == Target::GeneralCall {
                 Plan {
                     stop: self.open,
                     abort: ABRT_GCALL_READ,
@@ -767,6 +816,20 @@ struct Shared {
     lazy: LazyLink,
     /// The `RESETS` line.
     reset: ResetInput,
+    /// The pins, once a board has said which bank they are in.
+    io: Mutex<Option<Arc<Pins>>>,
+    /// A command is waiting for a line: a pin moving is worth a look.
+    waiting: AtomicBool,
+}
+
+/// Where the controller's lines are: the bank, pin function 3 on it and the
+/// pins each line is on.
+#[derive(Debug)]
+struct Pins {
+    bank: Arc<PinBank>,
+    function: Arc<PinFunction>,
+    sda: u64,
+    scl: u64,
 }
 
 impl fmt::Debug for Shared {
@@ -913,11 +976,32 @@ impl Shared {
         (out, half)
     }
 
+    fn io(&self) -> Option<Arc<Pins>> {
+        self.io.lock().clone()
+    }
+
+    /// Whether SCL and SDA are each on a pin and idle high. **No lock
+    /// held.**
+    fn lines(&self) -> (bool, bool) {
+        let Some(pins) = self.io() else {
+            return (true, true);
+        };
+        let high = pins.bank.inputs_now() & pins.function.listening();
+        (high & pins.scl != 0, high & pins.sda != 0)
+    }
+
     /// Run the engine up to the tick the state stands at. **No lock held**:
     /// the bus is an outward call.
     fn pump(&self) {
+        let (scl, sda) = self.lines();
         loop {
-            let plan = self.state.lock().step();
+            let plan = {
+                let mut state = self.state.lock();
+                let plan = state.step(scl, sda);
+                let waiting = !scl && plan.is_none() && !state.tx.is_empty();
+                self.waiting.store(waiting, Ordering::Release);
+                plan
+            };
             let Some(plan) = plan else { break };
             let (outcome, half) = self.run(plan);
             let mut state = self.state.lock();
@@ -962,11 +1046,49 @@ impl Shared {
             self.republish(&state);
             open
         };
+        self.waiting.store(false, Ordering::Release);
         if open {
             // The lines are released, which the targets see as a STOP.
             self.bus.stop();
         }
         self.refresh_outputs();
+    }
+}
+
+impl Shared {
+    /// Mark the pins muxed to this bus as pulled up by the board, if the bus
+    /// has a target on it (module documentation, "What pulls a line up").
+    /// Called with no lock held.
+    fn board_pull_ups(&self) {
+        let Some(pins) = self.io() else {
+            return;
+        };
+        let lines = pins.sda | pins.scl;
+        let on = if self.bus.is_empty() {
+            0
+        } else {
+            pins.function.selected() & lines
+        };
+        pins.bank.set_board_pull_ups(lines, on);
+    }
+
+    /// A line may have come up: let a command that was waiting for it go.
+    fn lines_moved(&self) {
+        if self.waiting.load(Ordering::Acquire) {
+            self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+            self.pump();
+        }
+    }
+}
+
+impl PinClient for Shared {
+    fn inputs_changed(&self, _inputs: u64, _changed: u64) {
+        self.lines_moved();
+    }
+
+    fn after_mux_change(&self) {
+        self.board_pull_ups();
+        self.lines_moved();
     }
 }
 
@@ -1033,6 +1155,10 @@ impl RegBlock for Shared {
 pub struct I2c {
     shared: Arc<Shared>,
     region: RegionRef,
+    /// The `io` property: the object whose pins the lines are on.
+    io: Option<String>,
+    /// The `index` property: which I2C this is.
+    index: u32,
 }
 
 impl I2c {
@@ -1044,8 +1170,40 @@ impl I2c {
     pub fn new(props: &Props) -> Result<I2c> {
         let mut r = props.reader();
         let bus_name = r.require_str("bus")?.to_string();
+        let io = r.optional_link("io")?.map(|l| String::from(l.as_str()));
+        let index = r.or_range("index", 0u64, 0..=1)?;
         r.finish()?;
-        Ok(I2c::with_bus(buses::attach(props, &bus_name)?))
+        let mut i2c = I2c::with_bus(buses::attach(props, &bus_name)?);
+        i2c.io = io;
+        i2c.index = index as u32;
+        Ok(i2c)
+    }
+
+    /// Put I2C `unit`'s lines on `bank`'s pins (function 3). From then on
+    /// the bus is reached only through muxed, pulled-up pins. `false` if
+    /// the lines already are on a bank.
+    pub fn attach(&self, bank: &Arc<PinBank>, unit: u32) -> bool {
+        let (sda, scl) = (table::i2c(unit, false), table::i2c(unit, true));
+        // Claimed before the leaf lock: the bank's own is a device lock.
+        let pins = Arc::new(Pins {
+            bank: Arc::clone(bank),
+            function: bank.function(FUNCSEL_I2C),
+            sda,
+            scl,
+        });
+        {
+            let mut io = self.shared.io.lock();
+            if io.is_some() {
+                return false;
+            }
+            *io = Some(pins);
+        }
+        bank.watch(
+            Arc::downgrade(&self.shared) as Weak<dyn PinClient>,
+            sda | scl,
+        );
+        self.shared.board_pull_ups();
+        true
     }
 
     /// A controller on a bus the caller already holds.
@@ -1059,13 +1217,20 @@ impl I2c {
             next_event: AtomicU64::new(NEVER),
             lazy: LazyLink::new(),
             reset: ResetInput::new(),
+            io: Mutex::with_rank(LockRank::LEAF, None),
+            waiting: AtomicBool::new(false),
         });
         let region = Arc::new(Region::io(
             "i2c",
             BLOCK_BYTES,
             Arc::new(Aliased(Arc::clone(&shared))),
         ));
-        I2c { shared, region }
+        I2c {
+            shared,
+            region,
+            io: None,
+            index: 0,
+        }
     }
 
     /// The bus this controller is the master of.
@@ -1148,7 +1313,10 @@ impl Device for I2c {
         w.write_u64(state.tick)?;
         // Which targets took the open transfer is routing the fabric holds
         // and no device's chunk does (`I2cBus::restore_transaction`).
-        Transaction::save(self.shared.bus.transaction(), w)
+        Transaction::save(self.shared.bus.transaction(), w)?;
+        // Not a register, and not derivable: it says what the last look at
+        // the lines found, and decides whether the next pin edge is one.
+        w.write_bool(self.shared.waiting.load(Ordering::Acquire))
         // The output wires are wiring, not chip state.
     }
 
@@ -1209,6 +1377,7 @@ impl Device for I2c {
         state.abort_req = r.read_bool()?;
         state.tick = r.read_u64()?;
         let transaction = Transaction::load(r)?;
+        self.shared.waiting.store(r.read_bool()?, Ordering::Release);
         {
             let mut held = self.shared.state.lock();
             *held = state;
@@ -1219,6 +1388,12 @@ impl Device for I2c {
         }
         self.shared.refresh_outputs();
         Ok(())
+    }
+
+    fn after_load(&self) {
+        // Derived from the restored mux; the levels it gives are the ones
+        // the bank's snapshot already has.
+        self.shared.board_pull_ups();
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -1279,7 +1454,20 @@ impl Device for I2c {
     }
 }
 
-impl Instance for I2c {}
+impl Instance for I2c {
+    /// Resolve `io` to the bank it names.
+    ///
+    /// # Errors
+    ///
+    /// If `io` names something that publishes no pin bank.
+    fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
+        if let Some(path) = &self.io {
+            let bank = ctx.export_as::<PinBank>(path, PIN_BANK)?;
+            self.attach(&bank, self.index);
+        }
+        Ok(())
+    }
+}
 
 /// The `rp.i2c` device class.
 pub static CLASS: DeviceClass = DeviceClass {
@@ -1288,12 +1476,27 @@ pub static CLASS: DeviceClass = DeviceClass {
     summary: "RP2350 I2C: a DW_apb_i2c master on a named I2C bus behind the atomic-alias \
               interposer, with the command FIFO, timed bytes, transmit aborts, the interrupt \
               and DMA requests",
-    properties: &[PropertySpec {
-        name: "bus",
-        kind: ValueKind::Str,
-        required: true,
-        summary: "the named I2C bus this controller is the master of",
-    }],
+    properties: &[
+        PropertySpec {
+            name: "bus",
+            kind: ValueKind::Str,
+            required: true,
+            summary: "the named I2C bus this controller is the master of",
+        },
+        PropertySpec {
+            name: "io",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.io-bank0 object whose pins carry SDA and SCL (default: none — the \
+                      controller is always connected to its bus)",
+        },
+        PropertySpec {
+            name: "index",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "which I2C this is, 0 (default) or 1: decides which pins are its own",
+        },
+    ],
     construct: |props| Ok(Box::new(I2c::new(props)?)),
 };
 
@@ -1321,6 +1524,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     vec![
         ClassSchema::new(CLASS_NAME)
             .prop(PropSchema::new("bus", ValueKind::Str).required())
+            .prop(PropSchema::new("io", ValueKind::Link))
+            .prop(PropSchema::new("index", ValueKind::Uint).range(0, 1))
             .region("")
             .region("regs")
             .port(IRQ_PIN, PortDir::Out)
@@ -1675,6 +1880,121 @@ mod tests {
         );
         wait_raw(&dev, INT_STOP_DET);
         assert_eq!(rd(&dev, IC_STATUS), STATUS_TFE | STATUS_TFNF);
+    }
+
+    use crate::dev::rp2::io_bank0;
+    use crate::dev::rp2::pins::IoBank;
+    use crate::dev::rp2::pins::testkit::{A, mux, pull_up};
+
+    /// I2C0 on a bank: SDA on GP4, SCL on GP5. `target` says whether the bus
+    /// has a part on it.
+    fn on_pins(target: bool) -> (I2c, IoBank) {
+        let io = io_bank0::with_pins(30);
+        let dev = if target {
+            board().0
+        } else {
+            I2c::with_bus(Arc::new(I2cBus::new()))
+        };
+        assert!(dev.attach(io.bank(), 0));
+        assert!(!dev.attach(io.bank(), 0), "once");
+        i2c_init(&dev);
+        (dev, io)
+    }
+
+    /// One read command with STOP to the target's address, and time for it.
+    fn read_one(dev: &I2c) -> bool {
+        wr(dev, IC_ENABLE, 0);
+        wr(dev, IC_TAR, ADDR.into());
+        wr(dev, IC_ENABLE, 1);
+        wr(dev, IC_DATA_CMD, u32::from(CMD_READ | CMD_STOP));
+        tick(dev, 100_000);
+        rd(dev, IC_RXFLR) == 1
+    }
+
+    #[test]
+    fn a_bus_with_a_target_is_reached_once_its_pins_are_muxed() {
+        let (dev, io) = on_pins(true);
+        let bank = io.bank();
+        // No pin selects either line: SCL is the OR of nothing, which the
+        // controller takes for a stretched clock.
+        assert!(!read_one(&dev));
+        assert_eq!(rd(&dev, IC_TXFLR), 1, "the command is still in the FIFO");
+        assert_eq!(rd(&dev, IC_RAW_INTR_STAT) & (INT_TX_ABRT | INT_TX_EMPTY), 0);
+        // gpio_set_function, SDA first. The part's board has the pull-ups,
+        // so the pads' own pull-downs lose and the pins read high — and the
+        // waiting command goes out with nobody writing a register.
+        mux(bank, 4, FUNCSEL_I2C);
+        assert_eq!(rd(&dev, IC_TXFLR), 1);
+        mux(bank, 5, FUNCSEL_I2C);
+        assert_eq!(bank.inputs(A) >> 4 & 3, 3);
+        tick(&dev, 100_000);
+        assert_eq!((rd(&dev, IC_TXFLR), rd(&dev, IC_RXFLR)), (0, 1));
+        assert!(read_one(&dev));
+        // The clock line muxed away again: its pin is the pad's once more.
+        mux(bank, 5, 5);
+        assert_eq!(bank.inputs(A) >> 4 & 3, 1);
+        assert!(!read_one(&dev));
+        // Back, but held down from outside.
+        mux(bank, 5, FUNCSEL_I2C);
+        bank.set_external(5, Some(false));
+        assert!(!read_one(&dev));
+        bank.set_external(5, None);
+        assert!(read_one(&dev));
+        // With its input buffer off a pin is not listened to.
+        bank.pad_write(5, AliasOp::Clear, crate::dev::rp2::pins::PAD_IE);
+        assert!(!read_one(&dev));
+    }
+
+    #[test]
+    fn an_empty_bus_has_no_pull_ups_but_the_pads() {
+        let (dev, io) = on_pins(false);
+        let bank = io.bank();
+        mux(bank, 4, FUNCSEL_I2C);
+        mux(bank, 5, FUNCSEL_I2C);
+        // On their reset pull-downs: stuck low, and nothing aborts.
+        assert_eq!(bank.inputs(A) >> 4 & 3, 0);
+        assert!(!read_one(&dev));
+        assert_eq!(rd(&dev, IC_TXFLR), 1);
+        assert_eq!(rd(&dev, IC_RAW_INTR_STAT) & INT_TX_ABRT, 0);
+        // gpio_pull_up on both: the command goes out, to nobody.
+        pull_up(bank, 4);
+        pull_up(bank, 5);
+        tick(&dev, 100_000);
+        assert_eq!(rd(&dev, IC_TXFLR), 0);
+        assert_eq!(
+            rd(&dev, IC_TX_ABRT_SOURCE) & ABRT_SOURCES,
+            ABRT_7B_ADDR_NOACK
+        );
+    }
+
+    #[test]
+    fn a_snapshot_keeps_a_command_waiting_for_its_clock() {
+        let (saved, _io) = on_pins(true);
+        assert!(!read_one(&saved));
+        let (restored, io) = on_pins(true);
+        crate::dev::rp2::round_trip(&saved, &restored);
+        assert_eq!(rd(&restored, IC_TXFLR), 1);
+        // The restored controller is still listening for the line.
+        mux(io.bank(), 4, FUNCSEL_I2C);
+        mux(io.bank(), 5, FUNCSEL_I2C);
+        tick(&restored, 100_000);
+        assert_eq!((rd(&restored, IC_TXFLR), rd(&restored, IC_RXFLR)), (0, 1));
+    }
+
+    #[test]
+    fn a_data_line_stuck_low_loses_arbitration() {
+        let (dev, io) = on_pins(true);
+        let bank = io.bank();
+        mux(bank, 4, FUNCSEL_I2C);
+        mux(bank, 5, FUNCSEL_I2C);
+        // SCL is up and something holds SDA down.
+        bank.set_external(4, Some(false));
+        assert!(!read_one(&dev));
+        assert_ne!(rd(&dev, IC_RAW_INTR_STAT) & INT_TX_ABRT, 0);
+        assert_eq!(rd(&dev, IC_TX_ABRT_SOURCE) & ABRT_SOURCES, ABRT_ARB_LOST);
+        rd(&dev, IC_CLR_TX_ABRT);
+        bank.set_external(4, None);
+        assert!(read_one(&dev));
     }
 
     #[test]
