@@ -127,12 +127,15 @@ endforeach()
 # Non-secure world. `-mcmse` is what gives `cmse_nonsecure_entry` its `SG`
 # veneer and `cmse_nonsecure_call` its `BLXNS`; the Non-secure half is an
 # assembly blob the Secure side copies into Non-secure RAM.
-add_executable(trustzone trustzone.c trustzone_ns.S)
-target_compile_options(trustzone PRIVATE -mcmse)
-target_link_libraries(trustzone pico_stdlib hardware_exception)
-pico_enable_stdio_uart(trustzone 1)
-pico_enable_stdio_usb(trustzone 0)
-pico_add_extra_outputs(trustzone)
+# Arm only: a Hazard3 has no security states.
+if(NOT PICO_PLATFORM STREQUAL "rp2350-riscv")
+    add_executable(trustzone trustzone.c trustzone_ns.S)
+    target_compile_options(trustzone PRIVATE -mcmse)
+    target_link_libraries(trustzone pico_stdlib hardware_exception)
+    pico_enable_stdio_uart(trustzone 1)
+    pico_enable_stdio_usb(trustzone 0)
+    pico_add_extra_outputs(trustzone)
+endif()
 
 # tests/rp2350_pinmux.rs: the UART, PWM, SPI and I2C signals on the pins.
 # pinmux.pio carries pico-examples' uart_rx (BSD-3-Clause).

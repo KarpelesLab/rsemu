@@ -164,7 +164,9 @@ machine "rp2350a-riscv" {
   # ---------------------------------------------------------------------
   object sysinfo    "rp.sysinfo" { revision = revision, package-sel = 1 }
   object syscfg     "rp.syscfg" { }
-  object accessctrl "rp.accessctrl" { }
+  # `enforce`: only a Secure, privileged access may write the block — on
+  # this pair of processors, one from M-mode (datasheet §10.6.2).
+  object accessctrl "rp.accessctrl" { enforce = true }
   object busctrl    "rp.busctrl" { }
   object tbman      "rp.tbman" { }
   object glitch     "rp.glitch-detector" { }

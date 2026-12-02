@@ -465,7 +465,12 @@ fn double_arithmetic_in_software_is_correctly_rounded() {
         assert_eq!(hex(l[7]), want, "comparisons of {at}");
     }
 
-    // -- fma: one rounding, of the exact x*y + z ------------------------------
+    // -- fma: on this platform, a multiply and then an add --------------------
+    // Not a fused one. pico-sdk supplies its own `fma` on Arm (the
+    // coprocessor's); on RISC-V the image links newlib's generic one, which
+    // is `__muldf3` then `__adddf3` — two roundings (see `<fma>` in
+    // `build-sdk-riscv/gpio_dcp.dis`). So that is what the host computes
+    // here: the test is of the processor, not of newlib's choice.
     let fused = of("f");
     assert_eq!(fused.len(), FMA_OPERANDS.len() * FMA_OPERANDS.len());
     for l in fused {
@@ -477,7 +482,7 @@ fn double_arithmetic_in_software_is_correctly_rounded() {
         for (k, z) in FMA_OPERANDS.iter().map(|&z| f64::from_bits(z)).enumerate() {
             same(
                 hex(l[3 + k]),
-                x.mul_add(y, z),
+                x * y + z,
                 &format!("fma({x:e}, {y:e}, {z:e})"),
             );
         }
