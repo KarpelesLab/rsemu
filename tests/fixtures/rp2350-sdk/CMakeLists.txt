@@ -129,3 +129,13 @@ target_link_libraries(trustzone pico_stdlib hardware_exception)
 pico_enable_stdio_uart(trustzone 1)
 pico_enable_stdio_usb(trustzone 0)
 pico_add_extra_outputs(trustzone)
+
+# tests/rp2350_pinmux.rs: the UART, PWM, SPI and I2C signals on the pins.
+# pinmux.pio carries pico-examples' uart_rx (BSD-3-Clause).
+add_executable(pinmux pinmux.c)
+pico_generate_pio_header(pinmux ${CMAKE_CURRENT_LIST_DIR}/pinmux.pio)
+target_link_libraries(pinmux pico_stdlib hardware_pio hardware_pwm hardware_i2c
+    hardware_spi hardware_uart)
+pico_enable_stdio_uart(pinmux 1)
+pico_enable_stdio_usb(pinmux 0)
+pico_add_extra_outputs(pinmux)

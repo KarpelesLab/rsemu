@@ -168,6 +168,8 @@ int main(void) {
     pulse(RESETS_RESET_UART1_BITS);
     show_uart1("after");
     uart_init(uart1, 115200);
+    // UART1's TX on GP8: with no pin muxed the characters go nowhere.
+    gpio_set_function(8, GPIO_FUNC_UART);
     uart_puts(uart1, "uart1 alive\n");
     uart_tx_wait_blocking(uart1);
     show_uart1("again");
@@ -181,6 +183,11 @@ int main(void) {
     unreset_block_wait(RESETS_RESET_SPI0_BITS);
     show_spi0("after");
     spi_init(spi0, 1000 * 1000);
+    // SPI0 on GP4 (RX), GP22 (SCK) and GP23 (TX). Nothing is on the bus,
+    // which then reads its pull-up; with no RX pin it would read zero.
+    gpio_set_function(4, GPIO_FUNC_SPI);
+    gpio_set_function(22, GPIO_FUNC_SPI);
+    gpio_set_function(23, GPIO_FUNC_SPI);
     uint8_t tx = 0x9f, rx = 0;
     spi_write_read_blocking(spi0, &tx, &rx, 1);
     printf("spi0 again: rx=%02x periphid0=%02lx\n", rx, (unsigned long)*SSPPERIPHID0);
@@ -189,6 +196,13 @@ int main(void) {
     pulse(RESETS_RESET_I2C0_BITS);
     show_i2c0("after");
     i2c_init(i2c0, 100 * 1000);
+    // I2C0 on GP24/GP25, pulled up by their pads: the bus has no part on it
+    // to bring resistors, and without a clock line that rises the blocking
+    // read below would wait for ever, as it does on the part.
+    gpio_set_function(24, GPIO_FUNC_I2C);
+    gpio_set_function(25, GPIO_FUNC_I2C);
+    gpio_pull_up(24);
+    gpio_pull_up(25);
     uint8_t byte;
     printf("i2c0 again: read=%s\n",
            i2c_read_blocking(i2c0, 0x50, &byte, 1, false) < 0 ? "nack" : "ack");
