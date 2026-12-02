@@ -352,8 +352,6 @@ struct Line {
     rx_low_since: Option<u64>,
     /// That low has already been received as a break.
     broke: bool,
-    /// The line's future changed and the bank has not been told.
-    dirty: bool,
 }
 
 /// Where a UART's signals are: the bank, its two pin functions and the pins
@@ -422,12 +420,22 @@ struct Tap {
     port: Arc<dyn CharDevice>,
     pins: Mutex<Option<Arc<Pins>>>,
     line: Mutex<Line>,
+    // What the paths taken every scheduler round and every `UARTFR` poll
+    // need, as atomics: neither takes a lock of the tap's.
+    /// The signals are on a bank's pins (`pins` is set).
+    attached: AtomicBool,
     /// `line.frame` or `line.owed` is set.
     busy: AtomicBool,
     /// `nUARTCTS` is high: not clear to send.
     cts_high: AtomicBool,
     /// A selected RX pin is held low from outside.
     rx_low: AtomicBool,
+    /// No character can arrive: no pin carries RX in, or one is held low.
+    rx_closed: AtomicBool,
+    /// A frame began or ended and the bank has not been told.
+    dirty: AtomicBool,
+    /// `line.now` and `line.period` were set for the pump under way.
+    begun: AtomicBool,
 }
 
 impl fmt::Debug for Tap {
@@ -442,9 +450,13 @@ impl Tap {
             port,
             pins: Mutex::with_rank(LockRank::LEAF, None),
             line: Mutex::with_rank(LockRank::LEAF, Line::default()),
+            attached: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             cts_high: AtomicBool::new(false),
             rx_low: AtomicBool::new(false),
+            rx_closed: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            begun: AtomicBool::new(false),
         }
     }
 
@@ -458,10 +470,9 @@ impl Tap {
 
     /// Whether characters can arrive: no pins at all (the UART is wired to
     /// its port), or some pin carries RX in and nothing holds it low.
+    #[inline]
     fn rx_open(&self) -> bool {
-        self.pins().is_none_or(|pins| {
-            pins.rx_listening() != 0 && !self.rx_low.load(Ordering::Acquire)
-        })
+        !self.rx_closed.load(Ordering::Acquire)
     }
 
     /// A pump is about to run with the bank's clock at `now`. Called with
@@ -473,6 +484,13 @@ impl Tap {
         line.now = now;
         line.chain = None;
         line.period = period;
+        self.begun.store(true, Ordering::Release);
+    }
+
+    /// The pump [`Tap::begin`] prepared is over.
+    #[inline]
+    fn end(&self) {
+        self.begun.store(false, Ordering::Release);
     }
 
     /// Whether a pump at `tick` would have something to finish.
@@ -481,8 +499,9 @@ impl Tap {
         line.owed || line.frame.is_some_and(|f| f.end() <= tick)
     }
 
+    #[inline]
     fn take_dirty(&self) -> bool {
-        core::mem::take(&mut self.line.lock().dirty)
+        self.dirty.load(Ordering::Acquire) && self.dirty.swap(false, Ordering::AcqRel)
     }
 
     /// The TX level at `tick` and when it is next worth asking.
@@ -524,15 +543,33 @@ impl Tap {
                 let end = frame.end().min(line.now.max(frame.start));
                 line.frame = None;
                 line.chain = Some(end);
-                line.dirty = true;
                 line.owed = true;
+                self.dirty.store(true, Ordering::Release);
                 continue;
             }
             if line.cfg.cr & CR_CTSEN != 0 && self.cts_high.load(Ordering::Acquire) {
                 return false;
             }
-            let Some((num, den)) = line.period.filter(|_| watched) else {
+            if !watched {
                 // Nobody is watching the pin: the character is simply sent.
+                drop(line);
+                return self.deliver(pins, byte);
+            }
+            if !self.begun.load(Ordering::Acquire) {
+                // A pump nobody prepared — the scheduler's, finding a
+                // character that had been held back: it starts where the
+                // bank stands.
+                let cfg = line.cfg;
+                drop(line);
+                let period = pins.period(cfg);
+                let mut line = self.line.lock();
+                line.now = line.now.max(pins.bank.tick());
+                line.period = period;
+                self.begun.store(true, Ordering::Release);
+                continue;
+            }
+            let Some((num, den)) = line.period else {
+                // No bit clock to time a frame with.
                 drop(line);
                 return self.deliver(pins, byte);
             };
@@ -544,7 +581,7 @@ impl Tap {
                 den,
             };
             line.frame = Some(frame);
-            line.dirty = true;
+            self.dirty.store(true, Ordering::Release);
             self.busy.store(true, Ordering::Release);
             if frame.end() > line.now {
                 return false;
@@ -692,7 +729,6 @@ impl Interposer {
             let low = listening != 0
                 && inputs & listening == 0
                 && listening & pins.bank.outside_driven() != 0;
-            self.tap.rx_low.store(low, Ordering::Release);
             let mut line = self.tap.line.lock();
             if !low {
                 line.rx_low_since = None;
@@ -700,10 +736,12 @@ impl Interposer {
             } else if line.rx_low_since.is_none() {
                 line.rx_low_since = Some(pins.bank.tick());
             }
-        } else {
-            let low = self.tap.line.lock().rx_low_since.is_some();
-            self.tap.rx_low.store(low, Ordering::Release);
         }
+        let low = self.tap.line.lock().rx_low_since.is_some();
+        self.tap.rx_low.store(low, Ordering::Release);
+        self.tap
+            .rx_closed
+            .store(low || pins.rx_listening() == 0, Ordering::Release);
         let cts_high = inputs & pins.main.listening() & pins.cts != 0;
         if self.tap.cts_high.swap(cts_high, Ordering::AcqRel) != cts_high && live {
             self.dev.raise(INT_CTSM);
@@ -737,6 +775,7 @@ impl Interposer {
     fn pump(&self, pins: &Pins, now: u64) {
         self.tap.begin(pins, now);
         self.dev.pump();
+        self.tap.end();
         self.line_changed(pins);
         self.refresh_dreq();
     }
@@ -793,6 +832,7 @@ impl PinWave for Interposer {
             // in the FIFO starts where this one stopped.
             self.tap.begin(&pins, tick);
             self.dev.pump();
+            self.tap.end();
             self.refresh_dreq();
         }
         let (level, next) = self.tap.level(tick);
@@ -825,15 +865,17 @@ impl RegBlock for Interposer {
         if offset == UARTPERIPHID2 {
             return Ok(PERIPHID2_R1P5);
         }
-        let pins = self.tap.pins();
-        if let Some(pins) = &pins
-            && !attrs.debug
+        if !attrs.debug
             && self.tap.rx_low.load(Ordering::Acquire)
+            && let Some(pins) = self.tap.pins()
         {
-            self.check_break(pins, pins.bank.now(attrs.requester.0));
+            self.check_break(&pins, pins.bank.now(attrs.requester.0));
         }
         let mut value = self.read_word(offset, attrs)?;
-        if offset == UARTFR && pins.is_some() && !self.tap.cts_high.load(Ordering::Acquire) {
+        if offset == UARTFR
+            && self.tap.attached.load(Ordering::Acquire)
+            && !self.tap.cts_high.load(Ordering::Acquire)
+        {
             // The complement of the nUARTCTS pin.
             value |= FR_CTS;
         }
@@ -872,7 +914,9 @@ impl RegBlock for Interposer {
             }
             self.tap.begin(pins, now);
         }
-        self.pl011.write(offset, &value.to_le_bytes(), attrs)?;
+        let written = self.pl011.write(offset, &value.to_le_bytes(), attrs);
+        self.tap.end();
+        written?;
         if let Some(pins) = &pins {
             if offset != UARTDR {
                 self.reconfigure(pins, true);
@@ -976,6 +1020,7 @@ impl Uart {
             }
             *held = Some(Arc::clone(&pins));
         }
+        self.interposer.tap.attached.store(true, Ordering::Release);
         bank.wave_source(Arc::downgrade(&self.interposer) as Weak<dyn PinWave>);
         bank.watch(
             Arc::downgrade(&self.interposer) as Weak<dyn PinClient>,
@@ -1153,19 +1198,20 @@ impl Device for Uart {
             // retry: what the host sent waits in the port.
             return Consumed::new(budget.ticks);
         }
-        let pins = self.interposer.tap.pins();
-        if let Some(pins) = &pins
-            && (self.interposer.tap.busy()
-                || self.interposer.tap.rx_low.load(Ordering::Acquire)
-                || pins.tx_watched())
+        // Called every scheduler round, so nothing here takes a lock unless
+        // a line needs attention.
+        let tap = &self.interposer.tap;
+        if tap.rx_low.load(Ordering::Acquire)
+            && let Some(pins) = tap.pins()
         {
-            let now = pins.bank.now(0);
-            self.interposer.check_break(pins, now);
-            self.interposer.tap.begin(pins, now);
+            self.interposer.check_break(&pins, pins.bank.now(0));
         }
         let consumed = self.pl011.run(budget);
-        if let Some(pins) = &pins {
-            self.interposer.line_changed(pins);
+        tap.end();
+        if tap.dirty.load(Ordering::Acquire)
+            && let Some(pins) = tap.pins()
+        {
+            self.interposer.line_changed(&pins);
         }
         // The host may have delivered a byte, or taken one that was held.
         self.interposer.refresh_dreq();
@@ -1281,7 +1327,6 @@ impl Line {
             now: other.now,
             chain: other.chain,
             period: other.period,
-            dirty: other.dirty,
             cfg: other.cfg,
             ..self
         }
