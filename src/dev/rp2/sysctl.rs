@@ -590,7 +590,7 @@ impl Registers {
     /// again with nothing in flight. [`qmi`](super::qmi) has the long form.
     ///
     /// `writer` is the master whose write this follows, when there is one:
-    /// the change is owed one tick after where *it* stands
+    /// the change is owed where *it* stands
     /// ([`LazyHandle::writer_tick`]), which is where the scheduler ends its
     /// round. The block's own tick is where the round began, and an event
     /// there is one the writer has already passed.
@@ -618,13 +618,17 @@ impl Registers {
             self.filters.lock().applied = wanted;
             self.stale.store(false, Ordering::Relaxed);
         } else {
+            // Where the writer stands and no later — a tick past that lets
+            // it run one more instruction under the old filters before its
+            // round ends (`rp.qmi` has the case that showed it) — but never
+            // at or behind the block's own tick.
             let here = self.tick.load(Ordering::Relaxed);
             let at = handle
                 .as_ref()
                 .zip(writer)
                 .and_then(|(handle, writer)| handle.writer_tick(writer.0))
-                .map_or(here, |tick| tick.max(here));
-            self.owed_at.store(at.saturating_add(1), Ordering::Relaxed);
+                .map_or(here + 1, |tick| tick.max(here + 1));
+            self.owed_at.store(at, Ordering::Relaxed);
             self.stale.store(true, Ordering::Relaxed);
             if let Some(handle) = handle {
                 handle.event_moved();

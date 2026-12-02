@@ -50,6 +50,7 @@ machine "rp2350-xip" {
     idau = "rp2350", sau-regions = 8, mpu-regions = 8
   }
 
+@CPU1@
   object sram  "ram"          { size = 64K }
   object flash "flash.spinor" { size = 64K, bus = "qspi", cs = 0, image = "firmware" }
   object qmi   "rp.qmi"       { bus = "qspi"@QMI@ }
@@ -126,6 +127,22 @@ impl Board {
 /// QMI's registers, `r2` their XOR alias, `r4` the table, `r6` the function
 /// in flash and `r3` as given. `fast` is whether the QMI may map the flash.
 fn board(fast: bool, program: &[u16], table: &[u32], r3: u32) -> Board {
+    board_with(fast, false, program, table, r3)
+}
+
+/// A second core on the same crystal, as an RP2350 has. It spins at the
+/// fault handler's `b .` and touches nothing; what it changes is the
+/// scheduler's round, which two processors on one clock share.
+const SECOND_CORE: &str = r#"
+  object cpu1 "cpu.arm.v7m" {
+    clock = clk_sys, space = mem
+    part = "cortex-m33", security = "secure-only"
+    idau = "rp2350", sau-regions = 8, mpu-regions = 8
+  }
+"#;
+
+/// [`board`], with or without [`SECOND_CORE`].
+fn board_with(fast: bool, second: bool, program: &[u16], table: &[u32], r3: u32) -> Board {
     let cores: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
     let kept = Arc::clone(&cores);
     let mut bindings = catalog::bindings().expect("this build's bindings");
@@ -139,17 +156,21 @@ fn board(fast: bool, program: &[u16], table: &[u32], r3: u32) -> Board {
         .with_bindings(bindings);
     options.realize.media.insert("firmware", image());
     let registry = catalog::registry().expect("a registry");
-    let source = BOARD.replace(
-        "@QMI@",
-        if fast {
-            ", clock = clk_sys, space = mem"
-        } else {
-            ""
-        },
-    );
+    let source = BOARD
+        .replace(
+            "@QMI@",
+            if fast {
+                ", clock = clk_sys, space = mem"
+            } else {
+                ""
+            },
+        )
+        .replace("@CPU1@", if second { SECOND_CORE } else { "" });
     let machine = rsemu::machine::build("rp2350-xip.machine", &source, &registry, &options)
         .unwrap_or_else(|e| panic!("the fixture does not realize: {e}"));
-    let cpu = cores.all().remove(0);
+    let mut all = cores.all();
+    let cpu = all.remove(0);
+    let other = all.pop();
     let space = cpu.space().expect("a bound core has a space");
     let word = |addr: u32, value: u32| {
         space
@@ -179,6 +200,10 @@ fn board(fast: bool, program: &[u16], table: &[u32], r3: u32) -> Board {
         .expect("RAM");
     for (i, value) in table.iter().enumerate() {
         word(TABLE + 4 * i as u32, *value);
+    }
+    if let Some(other) = other {
+        other.step();
+        other.set_pc(FAULT);
     }
     cpu.step();
     cpu.set_pc(CODE);
@@ -260,6 +285,40 @@ fn a_changed_atrans_is_what_the_next_instruction_reads() {
     // The untranslated window is not translated, mapped or not.
     assert!(b.mapped(0x1c00_0000));
     assert_eq!(b.peek(0x1c00_0008), u64::from(flash_word(8)));
+}
+
+/// The boot ROM launching an image from a partition: it writes `ATRANS0` to
+/// roll the partition to the start of the window and reads the image's
+/// vector table through it. On a board with two processors on one crystal
+/// the scheduler ends the writer's round at an event only if the event is
+/// placed where the *writer* stands, and this device's used to be placed
+/// where the round began: the write ran on to the end of the round with the
+/// old pane still mapped, and the ROM loaded a stack pointer from the
+/// partition table at the start of the flash.
+#[test]
+fn a_changed_atrans_is_what_the_next_instruction_reads_beside_a_second_core() {
+    //     ldr  r5, [r0]
+    //     str  r3, [r1, #0x34]     ; ATRANS0
+    //     ldr  r7, [r0]
+    //     ldr  r6, [r0, #4]
+    let program = [0x6805, 0x634b, 0x6807, 0x6846];
+    let r3 = (0x010 << 16) | 0x002;
+    let mut slow = board_with(false, true, &program, &[], r3);
+    let mut fast = board_with(true, true, &program, &[], r3);
+    for b in [&mut slow, &mut fast] {
+        b.run(1_000_000);
+    }
+    for b in [&slow, &fast] {
+        assert_eq!(b.cpu.pc(), end_of(&program));
+        assert_eq!(b.cpu.reg(5), 0x4770_2501, "the function, before");
+        assert_eq!(
+            b.cpu.reg(7),
+            flash_word(0x2000),
+            "translated, one instruction on"
+        );
+        assert_eq!(b.cpu.reg(6), flash_word(0x2004));
+    }
+    assert_eq!(slow.cpu.cycles(), fast.cpu.cycles(), "the cycle count");
 }
 
 #[test]

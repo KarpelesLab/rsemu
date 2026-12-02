@@ -216,7 +216,7 @@ use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{
     AccessConstraints, AddressSpace, Mapping, MappingId, MemAttrs, MemOps, MemResult, Perms,
-    RamStore, Region, RegionRef,
+    RamStore, Region, RegionRef, RequesterId,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering, RwLock};
@@ -591,6 +591,9 @@ struct Shared {
     /// scheduler. Never serialized: it is cleared by the retopology it asks
     /// for, and a restored machine maps from its registers.
     stale: AtomicBool,
+    /// The tick the change is owed at: the next one after the write that
+    /// made it, where its writer stood.
+    owed_at: AtomicU64,
     /// The tick of this device's clock domain it was last advanced to.
     tick: AtomicU64,
 }
@@ -656,6 +659,21 @@ impl Shared {
     /// its next instruction boundary (`TickCursor::settle`), and
     /// [`Device::advance_to`] runs this again with nothing in flight.
     fn refresh(&self) {
+        self.refresh_from(None);
+    }
+
+    /// [`Shared::refresh`] for a register write by `writer`.
+    ///
+    /// The change is owed where the *writer* stands
+    /// ([`LazyHandle::writer_tick`]), which is where the scheduler ends its
+    /// round. The device's own tick is where the round began, and on a board
+    /// whose processors share a crystal an event there is one the writer has
+    /// already passed and does not stop for: the boot ROM's four `ATRANS`
+    /// writes for an image in a partition then ran on, with the first pane
+    /// still the untranslated one, to the vector table it launches the image
+    /// through — which it read from the start of the flash, where the
+    /// partition table is.
+    fn refresh_from(&self, writer: Option<RequesterId>) {
         if !self.bound.load(Ordering::Relaxed) {
             return;
         }
@@ -676,6 +694,17 @@ impl Shared {
         if self.remap(&space, layout, store) {
             self.stale.store(false, Ordering::Relaxed);
         } else {
+            // Where the writer stands, and no later: an event a tick past
+            // that would let it run one more instruction — the very load
+            // the remap is for — before its round ended. Only never at or
+            // behind the device's own tick, which an event may not be.
+            let here = self.tick.load(Ordering::Relaxed);
+            let at = handle
+                .as_ref()
+                .zip(writer)
+                .and_then(|(handle, writer)| handle.writer_tick(writer.0))
+                .map_or(here + 1, |tick| tick.max(here + 1));
+            self.owed_at.store(at, Ordering::Relaxed);
             self.stale.store(true, Ordering::Relaxed);
             if let Some(handle) = handle {
                 handle.event_moved();
@@ -882,7 +911,10 @@ impl RegBlock for QmiRegs {
         })
     }
 
-    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
+    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
+        // Whose write a change of mapping is owed to; nobody's, for a
+        // debugger.
+        let writer = (!attrs.debug).then_some(attrs.requester);
         match offset {
             DIRECT_CSR => {
                 let enabled = {
@@ -897,7 +929,7 @@ impl RegBlock for QmiRegs {
                 if changed {
                     // Before the frame goes out: nothing of the windows may
                     // be plain memory while direct mode has the pins.
-                    self.0.refresh();
+                    self.0.refresh_from(writer);
                 }
                 self.0.pump();
             }
@@ -910,7 +942,7 @@ impl RegBlock for QmiRegs {
                     let mut xip = self.0.xip.write();
                     xip.m[cs][reg] = op.apply(xip.m[cs][reg], wdata) & M_MASK[reg];
                 }
-                self.0.refresh();
+                self.0.refresh_from(writer);
             }
             ATRANS0..=ATRANS7 => {
                 let n = ((offset - ATRANS0) / 4) as usize;
@@ -918,7 +950,7 @@ impl RegBlock for QmiRegs {
                     let mut xip = self.0.xip.write();
                     xip.atrans[n] = op.apply(xip.atrans[n], wdata) & ATRANS_MASK;
                 }
-                self.0.refresh();
+                self.0.refresh_from(writer);
             }
             _ => {}
         }
@@ -938,7 +970,7 @@ impl CtrlRegs {
             return;
         }
         self.0.xip.write().counting = true;
-        self.0.refresh();
+        self.0.refresh_from(Some(attrs.requester));
     }
 }
 
@@ -983,7 +1015,7 @@ impl RegBlock for CtrlRegs {
                     }
                     xip.ctrl = value;
                 }
-                self.0.refresh();
+                self.0.refresh_from((!attrs.debug).then_some(attrs.requester));
             }
             // "Write any value to clear."
             CTR_ACC => self.0.accesses.store(0, Ordering::Relaxed),
@@ -1200,6 +1232,7 @@ impl Qmi {
             fast: Mutex::with_rank(LockRank::LEAF, Fast::default()),
             bound: AtomicBool::new(false),
             stale: AtomicBool::new(false),
+            owed_at: AtomicU64::new(0),
             tick: AtomicU64::new(0),
         });
         let regs = Arc::new(Region::io(
@@ -1322,13 +1355,22 @@ impl Device for Qmi {
 
     fn next_event_tick(&self) -> Option<u64> {
         // Plain atomic loads: the scheduler asks under its own leaf lock.
-        self.shared
-            .stale
-            .load(Ordering::Relaxed)
-            .then(|| self.shared.tick.load(Ordering::Relaxed) + 1)
+        // Never at or behind the device's own tick, which is the one thing
+        // an event tick may not be.
+        self.shared.stale.load(Ordering::Relaxed).then(|| {
+            let tick = self.shared.tick.load(Ordering::Relaxed);
+            self.shared.owed_at.load(Ordering::Relaxed).max(tick + 1)
+        })
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // A line in every processor's view of the round, which is what lets
+        // an event this device takes on in the middle of one end the round
+        // of the processor whose write it was: on a board whose two cores
+        // share a crystal nothing else places the event at its writer
+        // (`core::sched`, `LazySlot::places_writes_for`; `rp.accessctrl`
+        // does the same, for the same reason).
+        handle.read_at_readers();
         self.shared.fast.lock().handle = Some(handle);
         self.shared.refresh();
     }
