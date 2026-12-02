@@ -1186,9 +1186,7 @@ impl<'a> Exec<'a> {
         // mapping without `Perms::EXEC` refuses a fetch and answers a load.
         let read = match kind {
             Access::Fetch => self.read_fetched(phys, width),
-            _ => self
-                .tlb
-                .read_phys(self.space, phys, width, self.data_attrs),
+            _ => self.tlb.read_phys(self.space, phys, width, self.data_attrs),
         };
         self.settle();
         match read {
