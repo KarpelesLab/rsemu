@@ -165,18 +165,24 @@ const CLR: u64 = 0x3000;
 /// observes, costs no event and still reads as a waveform. (A read made from
 /// out here, by no processor, is answered where the pins last stood — the
 /// last edge delivered — which is why GP14 is on a period of its own.)
+/// What a register access from ordinary firmware presents: Secure and
+/// privileged, which is what ACCESSCTRL's bus filters admit to every block
+/// out of reset. A bare `MemAttrs::DEFAULT` is Non-secure, unprivileged code,
+/// and is refused.
+const FIRMWARE: MemAttrs = MemAttrs::DEFAULT.with_secure(true).with_privileged(true);
+
 #[test]
 fn a_pwm_output_clocks_another_slice_over_a_jumper() {
     let mut b = board(vec![0; 32 * 1024], Vec::new());
     let space = Arc::clone(b.machine.space("mem").expect("the memory space"));
     let wr = |addr: u64, value: u32| {
         space
-            .write(addr, Width::U32, u64::from(value), MemAttrs::DEFAULT)
+            .write(addr, Width::U32, u64::from(value), FIRMWARE)
             .unwrap_or_else(|e| panic!("{addr:#x}: {e:?}"));
     };
     let rd = |addr: u64| {
         space
-            .read(addr, Width::U32, MemAttrs::DEFAULT)
+            .read(addr, Width::U32, FIRMWARE)
             .unwrap_or_else(|e| panic!("{addr:#x}: {e:?}")) as u32
     };
     // Out of reset: IO_BANK0, PADS_BANK0, PWM.
