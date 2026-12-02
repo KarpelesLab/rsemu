@@ -9,7 +9,7 @@
 //! | [`absent`] | `rp.absent` | a block on the die and not in this model: reads zero, ignores writes |
 //! | [`adc`] | `rp.adc` | the ADC: 96-cycle conversions of host-set levels, free-running pacing, the sample FIFO, its interrupt and DREQ, the temperature sensor |
 //! | [`dma`] | `rp.dma` | the DMA controller: 16 channels mastering the bus, DREQ and timer pacing, chaining, the four interrupts, the CRC sniffer |
-//! | [`pwm`] | `rp.pwm` | the PWM block: 12 slices counting clk_sys through their fractional dividers, phase-correct mode, the wrap interrupts |
+//! | [`pwm`] | `rp.pwm` | the PWM block: 12 slices counting clk_sys through their fractional dividers, phase-correct mode, the wrap interrupts, the A/B outputs and the B input on the pins |
 //! | [`alias`] | — | the atomic XOR/SET/CLR register aliases and narrow-access rules every block shares |
 //! | [`clksrc`] | — | how the four clock blocks share their output rates |
 //! | [`clocks`] | `rp.clocks` | the clock generators: muxes, dividers, `SELECTED`, the frequency counter; re-rates the machine's `clock` objects |
@@ -38,7 +38,7 @@
 //! | [`sysinfo`] | `rp.sysinfo` | `CHIP_ID`, `PACKAGE_SEL`, `PLATFORM`, `GITREF_RP2350` |
 //! | [`trng`] | `rp.trng` | the TRNG: timed 192-bit collections from a seeded generator, `BUSY`/`VALID`/`ISR`, the interrupt |
 //! | [`usb`] | `rp.usb` | the USB controller: a full-speed device on a USB bus or the host of one, its dual-port RAM, double buffering, the host's `EPX` and interrupt endpoints, suspend and every interrupt source |
-//! | [`uart`] | `rp.uart` | UART0/UART1: the PL011 model (`dev::arm::pl011`) behind the bus interposer that turns alias writes into read-modify-writes |
+//! | [`uart`] | `rp.uart` | UART0/UART1: the PL011 model (`dev::arm::pl011`) behind the bus interposer that turns alias writes into read-modify-writes, reaching its port through the pins muxed to it |
 //! | [`spi`] | `rp.spi` | SPI0/SPI1: a PL022 master on an SPI bus, with timed frames, GPIO or `SSPFSS` chip select and DMA requests |
 //! | [`pio`] | `rp.pio` | PIO0–PIO2: twelve cycle-exact state machines in one lazily advanced group, their FIFOs and IRQ flags, driving and reading the pins through the function mux |
 //! | [`i2c`] | `rp.i2c` | I2C0/I2C1: a DW_apb_i2c master on an I2C bus, with the command FIFO, transmit aborts and DMA requests |

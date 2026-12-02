@@ -170,8 +170,16 @@ const INT_RX: u32 = 1 << 4;
 const INT_TX: u32 = 1 << 5;
 /// Receive timeout: there is data in the receive FIFO and no more is coming.
 const INT_RT: u32 = 1 << 6;
+/// Framing error.
+const INT_FE: u32 = 1 << 7;
+/// Break error.
+const INT_BE: u32 = 1 << 9;
 /// Overrun error.
 const INT_OE: u32 = 1 << 10;
+/// `UARTRSR`: framing error.
+const RSR_FE: u32 = 1 << 0;
+/// `UARTRSR`: break error.
+const RSR_BE: u32 = 1 << 2;
 /// Every bit the eleven-bit interrupt registers implement.
 const INT_MASK: u32 = 0x7ff;
 
@@ -344,6 +352,35 @@ impl Pl011 {
     pub fn irq_asserted(&self) -> bool {
         let state = self.regs.state.lock();
         Registers::raw(&state) & state.imsc != 0
+    }
+
+    /// Latch `bits` of `UARTRIS` — the sticky ones, as a wrapper that models
+    /// a line this one does not (the modem inputs, say) raises them — and
+    /// drive the interrupt output. Called with no lock held.
+    pub fn raise(&self, bits: u32) {
+        self.regs.state.lock().ris |= bits & INT_MASK & !(INT_RX | INT_TX | INT_RT);
+        self.regs.refresh();
+    }
+
+    /// The receive line was held low for longer than a character: a break
+    /// (`UARTDR.BE` in the register descriptions: "only one 0 character is
+    /// loaded into the FIFO" — read here from the RP2350 datasheet's
+    /// reproduction of them, §12.1.8). One zero character enters the receive
+    /// FIFO with the break and framing errors set — a break has no stop bit
+    /// either — and `BERIS` and `FERIS` latch. For a
+    /// wrapper that knows what is on the receive pin; this model reads a
+    /// character port and never sees one itself. Called with no lock held.
+    pub fn receive_break(&self) {
+        {
+            let mut state = self.regs.state.lock();
+            if state.cr & CR_RXE == 0 {
+                return;
+            }
+            Registers::receive(&mut state, 0);
+            state.rsr |= RSR_FE | RSR_BE;
+            state.ris |= INT_FE | INT_BE;
+        }
+        self.regs.refresh();
     }
 }
 

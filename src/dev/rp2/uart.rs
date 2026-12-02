@@ -42,9 +42,68 @@
 //! `console` on a Pico 2), the same `irq` output is the combined `UARTINTR`
 //! (NVIC 33 for UART0, 34 for UART1), and the snapshot is the PL011's own.
 //!
+//! # The pins (datasheet §9.4, Table 677)
+//!
+//! `io` names the `rp.io-bank0` the UART's signals are on and `index` says
+//! which UART this is, which is what decides the pins: function 2 carries
+//! TX, RX, CTS and RTS on the four pins of a group, and function 11
+//! (`UART_AUX`, new on the RP2350) TX and RX again on the group's last two.
+//! With `io` given, the character port is what is connected to the far end
+//! of whichever pins are muxed, and the UART reaches it **only through
+//! them**:
+//!
+//! * **TX.** A character is offered to the port only if some pin selects
+//!   this UART's TX and its pad passes the signal on — not isolated, output
+//!   not disabled, no override in the way ([`PinFunction::carried`]). With
+//!   no such pin the character is shifted out into nothing: `TXFF` and
+//!   `BUSY` behave as ever and the port sees no byte. Firmware that forgets
+//!   `gpio_set_function` gets silence, as on the part. The pin idles high
+//!   and goes low for `UARTLCR_H.BRK`.
+//! * **RX.** Characters are taken from the port only while some pin selects
+//!   this UART's RX with its input buffer enabled; otherwise they wait in
+//!   the port, as they do while the block is held in reset. A selected RX
+//!   pin that something outside the chip holds low for a character time is
+//!   a **break**: one zero character with `BE` and `FE`, `BERIS`/`FERIS`,
+//!   and nothing more is received until the line is let go (recognised at
+//!   the next register read or scheduler call after the character time, not
+//!   on its exact cycle).
+//! * **CTS, RTS.** `UARTFR.CTS` is the complement of the `nUARTCTS` pin — set
+//!   with no pin selected, the OR of no inputs being zero (§9.4) — a change
+//!   latches `CTSMRIS`, and with `UARTCR.CTSEN` set nothing is transmitted
+//!   while the pin is high. `nUARTRTS` is driven low for `UARTCR.RTS` or
+//!   `RTSEN` (the receive FIFO never fills against a port, so the automatic
+//!   level is the asserted one).
+//!
+//! **The TX waveform, when somebody is watching.** A PL011 here has no baud
+//!   timing (below), and a UART nobody watches at bit level stays that way:
+//!   its TX pin shows the idle level and costs nothing. But while a TX pin
+//!   is *observed* — a wire on it (a jumper to another pin), an enabled GPIO
+//!   interrupt, a PIO state machine that samples it; see
+//!   [`pins`](super::pins), "Waveforms" — the transmitter becomes a real
+//!   shift register on that pin: start bit, `WLEN` data bits LSB first,
+//!   parity as `PEN`/`EPS`/`SPS` say, one or two stop bits, each
+//!   `(64 × IBRD + FBRD) / 4` cycles of clk_peri long, frames back to back
+//!   while the FIFO supplies them. Every edge is an event on its own clk_sys
+//!   cycle, a character stays in the FIFO (and `BUSY` stays set) until its
+//!   last stop bit, and the port is given it then. That is exact enough for
+//!   pico-examples' `uart_rx.pio` or a GPIO-interrupt receiver on a
+//!   jumpered pin to decode. `clocks` names the `rp.clocks` whose clk_peri
+//!   and clk_sys rates turn the divisor into bank ticks; without it the two
+//!   are taken as equal.
+//!
+//! Not modelled on the pins: a *receiver* that decodes a waveform — a UART
+//!   RX pin jumpered to a TX pin or driven by PIO receives no characters,
+//!   only the break above; `OUTOVER` inversion as an inverted character
+//!   stream (the pin shows the inverted waveform and the port gets nothing);
+//!   the UART functions of the QSPI bank's pins (Table 679).
+//!
+//! Without `io` the UART is as it was before pins existed: wired straight
+//! to its port.
+//!
 //! # What that model does and does not do for pico-sdk
 //!
-//! * **No baud timing.** `UARTIBRD`/`UARTFBRD` are stored and read back, and
+//! * **No baud timing** (unless a TX pin is observed, above).
+//!   `UARTIBRD`/`UARTFBRD` are stored and read back, and
 //!   a byte is offered to the host the moment it is written. `clock-hz` is
 //!   only what the PL011 would report to a device tree, so it is irrelevant
 //!   here: clk_peri moving from the ROSC to 150 MHz changes nothing, and the
@@ -61,7 +120,7 @@
 //! * The transmit interrupt is a level — FIFO at or below its trigger — where
 //!   hardware raises it on the *transition*. Enabling `TXIM` on an idle UART
 //!   interrupts at once.
-//! * No modem lines, no break, parity or framing errors.
+//! * No parity or framing errors, and no modem lines but CTS and RTS.
 //!
 //! # The `RESETS` line
 //!
@@ -99,34 +158,41 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::core::device::{
-    Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+    Device, DeviceClass, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{Budget, Consumed};
 use crate::core::space::{MemAttrs, MemOps, MemResult, Region, RegionKind, RegionRef};
-use crate::core::state::{ChunkReader, ChunkWriter};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use crate::core::sync::{AtomicBool, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::arm::pl011::Pl011;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::clocks::{Clock, Rates};
+use crate::dev::rp2::pins::table::{self, Uart as Signal};
+use crate::dev::rp2::pins::{
+    FUNCSEL_UART, FUNCSEL_UART_AUX, PIN_BANK, PinBank, PinClient, PinFunction, PinWave,
+};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
-use crate::host::chardev::CharDevice;
-use crate::machine::Instance;
+use crate::host::chardev::{CharDevice, ports};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
+use crate::machine::{BindCtx, Instance};
 
 const CLASS_NAME: &str = "rp.uart";
 
 /// The snapshot is the PL011's, so this moves with that encoding.
 /// 2: the chunk begins with whether the block is held in reset
 /// ([`ResetInput::save`](super::resetin::ResetInput::save)).
-const STATE_VERSION: u32 = 2;
+/// 3: the chunk ends with the transmit line — the frame on the wire, if a
+/// TX pin was being observed — and the receive line's break detector.
+const STATE_VERSION: u32 = 3;
 
 /// The name of the interrupt output.
 pub const IRQ_PIN: &str = "irq";
@@ -136,10 +202,30 @@ pub const TX_DREQ_PIN: &str = "tx-dreq";
 /// The receive DMA request output (`DREQ_UARTn_RX`).
 pub const RX_DREQ_PIN: &str = "rx-dreq";
 
+/// `UARTDR`.
+const UARTDR: u64 = 0x000;
 /// `UARTFR` and its two FIFO flags.
 const UARTFR: u64 = 0x018;
+const FR_CTS: u32 = 1 << 0;
 const FR_RXFE: u32 = 1 << 4;
 const FR_TXFF: u32 = 1 << 5;
+const UARTIBRD: u64 = 0x024;
+const UARTFBRD: u64 = 0x028;
+/// `UARTLCR_H` and the fields that shape a frame.
+const UARTLCR_H: u64 = 0x02c;
+const LCRH_BRK: u32 = 1 << 0;
+const LCRH_PEN: u32 = 1 << 1;
+const LCRH_EPS: u32 = 1 << 2;
+const LCRH_STP2: u32 = 1 << 3;
+const LCRH_SPS: u32 = 1 << 7;
+/// `UARTCR` and the bits the pins care about.
+const UARTCR: u64 = 0x030;
+const CR_UARTEN: u32 = 1 << 0;
+const CR_RTS: u32 = 1 << 11;
+const CR_RTSEN: u32 = 1 << 14;
+const CR_CTSEN: u32 = 1 << 15;
+/// `CTSMRIS`: the nUARTCTS modem interrupt.
+const INT_CTSM: u32 = 1 << 1;
 /// `UARTDMACR` and its two enables.
 const UARTDMACR: u64 = 0x048;
 const DMACR_RXDMAE: u32 = 1 << 0;
@@ -150,9 +236,364 @@ const UARTPERIPHID2: u64 = 0xfe8;
 /// What it reads on an RP2350: revision 3 (r1p5), designer nibble 4.
 const PERIPHID2_R1P5: u32 = 0x34;
 
+/// One character on the TX pin: its bits in wire order — start, data LSB
+/// first, parity, stop — and when each begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frame {
+    pattern: u32,
+    nbits: u32,
+    /// The bank tick the start bit falls on.
+    start: u64,
+    /// A bit lasts `num / den` bank ticks.
+    num: u128,
+    den: u128,
+}
+
+impl Frame {
+    /// The tick bit `k` begins on; `nbits` is the end of the frame.
+    fn time(&self, k: u32) -> u64 {
+        self.start
+            .saturating_add((u128::from(k) * self.num / self.den) as u64)
+    }
+
+    fn end(&self) -> u64 {
+        self.time(self.nbits)
+    }
+
+    fn bit(&self, k: u32) -> bool {
+        k >= self.nbits || (self.pattern >> k) & 1 != 0
+    }
+
+    /// The line level at `tick`, and the tick it is next worth looking at:
+    /// the next edge, or the end of the frame.
+    fn at(&self, tick: u64) -> (bool, Option<u64>) {
+        if tick < self.start {
+            return (true, Some(self.start));
+        }
+        let guess = u128::from(tick - self.start) * self.den / self.num.max(1);
+        let mut k = guess.min(u128::from(self.nbits)) as u32;
+        while k < self.nbits && self.time(k + 1) <= tick {
+            k += 1;
+        }
+        while k > 0 && self.time(k) > tick {
+            k -= 1;
+        }
+        if k >= self.nbits {
+            return (true, None);
+        }
+        let level = self.bit(k);
+        let mut next = k + 1;
+        while next < self.nbits && self.bit(next) == level {
+            next += 1;
+        }
+        (level, Some(self.time(next)))
+    }
+}
+
+/// The registers that shape what is on the pins, as last written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Config {
+    lcr_h: u32,
+    cr: u32,
+    ibrd: u32,
+    fbrd: u32,
+}
+
+impl Config {
+    /// How many bits a frame is, start and stop included.
+    fn frame_bits(&self) -> u32 {
+        1 + 5
+            + ((self.lcr_h >> 5) & 3)
+            + u32::from(self.lcr_h & LCRH_PEN != 0)
+            + if self.lcr_h & LCRH_STP2 != 0 { 2 } else { 1 }
+    }
+
+    /// `byte` as its bits on the wire, first bit in bit 0.
+    fn pattern(&self, byte: u8) -> u32 {
+        let width = 5 + ((self.lcr_h >> 5) & 3);
+        let data = u32::from(byte) & ((1 << width) - 1);
+        // The start bit is the zero in bit 0.
+        let mut pattern = data << 1;
+        let mut at = 1 + width;
+        if self.lcr_h & LCRH_PEN != 0 {
+            let even = self.lcr_h & LCRH_EPS != 0;
+            let parity = if self.lcr_h & LCRH_SPS != 0 {
+                // Stick parity: the complement of EPS.
+                !even
+            } else {
+                // Even parity makes the number of ones even.
+                (data.count_ones() % 2 == 1) == even
+            };
+            pattern |= u32::from(parity) << at;
+            at += 1;
+        }
+        // The stop bits are ones.
+        pattern | (0b11 << at)
+    }
+}
+
+/// The transmit and receive lines, as the pins have them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Line {
+    /// Where the pump under way stands on the bank's clock.
+    now: u64,
+    /// The end of a frame that completed during the pump under way: the
+    /// next character was already waiting, and starts there.
+    chain: Option<u64>,
+    /// The character on the TX pin, while a TX pin is observed.
+    frame: Option<Frame>,
+    /// The character at the head of the FIFO has been on the wire and the
+    /// host has not taken it yet.
+    owed: bool,
+    cfg: Config,
+    /// A bit time in bank ticks, as a fraction. Derived.
+    period: Option<(u128, u128)>,
+    /// Since when a selected RX pin has been held low from outside.
+    rx_low_since: Option<u64>,
+    /// That low has already been received as a break.
+    broke: bool,
+    /// The line's future changed and the bank has not been told.
+    dirty: bool,
+}
+
+/// Where a UART's signals are: the bank, its two pin functions and the pins
+/// each signal is on in them (`[function 2, function 11]`).
+#[derive(Debug)]
+struct Pins {
+    bank: Arc<PinBank>,
+    main: Arc<PinFunction>,
+    aux: Arc<PinFunction>,
+    tx: [u64; 2],
+    rx: [u64; 2],
+    cts: u64,
+    rts: u64,
+    rates: Option<Arc<Rates>>,
+}
+
+impl Pins {
+    /// Whether a pad carries TX to the outside.
+    fn tx_carried(&self) -> bool {
+        (self.main.carried() & self.tx[0]) | (self.aux.carried() & self.tx[1]) != 0
+    }
+
+    /// Whether somebody observes a TX pin edge by edge.
+    fn tx_watched(&self) -> bool {
+        (self.main.watched() & self.tx[0]) | (self.aux.watched() & self.tx[1]) != 0
+    }
+
+    fn tx_selected(&self) -> u64 {
+        (self.main.selected() & self.tx[0]) | (self.aux.selected() & self.tx[1])
+    }
+
+    /// The pins RX is the OR of.
+    fn rx_listening(&self) -> u64 {
+        (self.main.listening() & self.rx[0]) | (self.aux.listening() & self.rx[1])
+    }
+
+    /// One bit time in bank ticks — clk_sys cycles — as a fraction:
+    /// `(64 × IBRD + FBRD) / 4` cycles of clk_peri (the PL011 oversamples
+    /// sixteen times a divisor in sixty-fourths).
+    fn period(&self, cfg: Config) -> Option<(u128, u128)> {
+        let divisor = u128::from(cfg.ibrd) * 64 + u128::from(cfg.fbrd);
+        let (sys, peri) = match &self.rates {
+            Some(rates) => {
+                let (sys, peri) = (rates.hz(Clock::SYS), rates.hz(Clock::PERI));
+                (
+                    (u128::from(sys.num()), u128::from(sys.den())),
+                    (u128::from(peri.num()), u128::from(peri.den())),
+                )
+            }
+            None => ((1, 1), (1, 1)),
+        };
+        let num = divisor * sys.0 * peri.1;
+        let den = 4 * sys.1 * peri.0;
+        (num != 0 && den != 0).then_some((num, den))
+    }
+}
+
+/// What stands between the PL011 and its character port: the pins.
+///
+/// The PL011 offers every character to its port and takes every character
+/// from it; this is the port it is given, and it passes each on only if the
+/// mux says the signal gets that far. Called by the PL011 **with the
+/// PL011's lock held**, so nothing here calls into the bank: it reads the
+/// functions' lock-free masks and what the pin hooks last stored.
+struct Tap {
+    port: Arc<dyn CharDevice>,
+    pins: Mutex<Option<Arc<Pins>>>,
+    line: Mutex<Line>,
+    /// `line.frame` or `line.owed` is set.
+    busy: AtomicBool,
+    /// `nUARTCTS` is high: not clear to send.
+    cts_high: AtomicBool,
+    /// A selected RX pin is held low from outside.
+    rx_low: AtomicBool,
+}
+
+impl fmt::Debug for Tap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tap").finish_non_exhaustive()
+    }
+}
+
+impl Tap {
+    fn new(port: Arc<dyn CharDevice>) -> Tap {
+        Tap {
+            port,
+            pins: Mutex::with_rank(LockRank::LEAF, None),
+            line: Mutex::with_rank(LockRank::LEAF, Line::default()),
+            busy: AtomicBool::new(false),
+            cts_high: AtomicBool::new(false),
+            rx_low: AtomicBool::new(false),
+        }
+    }
+
+    fn pins(&self) -> Option<Arc<Pins>> {
+        self.pins.lock().clone()
+    }
+
+    fn busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
+    /// Whether characters can arrive: no pins at all (the UART is wired to
+    /// its port), or some pin carries RX in and nothing holds it low.
+    fn rx_open(&self) -> bool {
+        self.pins().is_none_or(|pins| {
+            pins.rx_listening() != 0 && !self.rx_low.load(Ordering::Acquire)
+        })
+    }
+
+    /// A pump is about to run with the bank's clock at `now`. Called with
+    /// no lock held.
+    fn begin(&self, pins: &Pins, now: u64) {
+        let cfg = self.line.lock().cfg;
+        let period = pins.period(cfg);
+        let mut line = self.line.lock();
+        line.now = now;
+        line.chain = None;
+        line.period = period;
+    }
+
+    /// Whether a pump at `tick` would have something to finish.
+    fn due(&self, tick: u64) -> bool {
+        let line = self.line.lock();
+        line.owed || line.frame.is_some_and(|f| f.end() <= tick)
+    }
+
+    fn take_dirty(&self) -> bool {
+        core::mem::take(&mut self.line.lock().dirty)
+    }
+
+    /// The TX level at `tick` and when it is next worth asking.
+    fn level(&self, tick: u64) -> (bool, Option<u64>) {
+        let line = self.line.lock();
+        let (level, next) = line.frame.map_or((true, None), |f| f.at(tick));
+        (level && line.cfg.lcr_h & LCRH_BRK == 0, next)
+    }
+
+    /// Hand a character that has left the pin to the host — if a pad
+    /// carries it anywhere.
+    fn deliver(&self, pins: &Pins, byte: u8) -> bool {
+        !pins.tx_carried() || self.port.write_byte(byte)
+    }
+
+    /// The PL011 offers the character at the head of its FIFO. `false`
+    /// keeps it there: still on the wire, held by flow control, or refused
+    /// by the host.
+    fn transmit(&self, pins: &Pins, byte: u8) -> bool {
+        let watched = pins.tx_watched();
+        loop {
+            let mut line = self.line.lock();
+            if line.owed {
+                drop(line);
+                if !self.deliver(pins, byte) {
+                    return false;
+                }
+                let mut line = self.line.lock();
+                line.owed = false;
+                self.busy.store(line.frame.is_some(), Ordering::Release);
+                return true;
+            }
+            if let Some(frame) = line.frame {
+                if watched && line.now < frame.end() {
+                    return false;
+                }
+                // Its last stop bit is out — or nobody is looking any more,
+                // and the rest of it is not worth an event.
+                let end = frame.end().min(line.now.max(frame.start));
+                line.frame = None;
+                line.chain = Some(end);
+                line.dirty = true;
+                line.owed = true;
+                continue;
+            }
+            if line.cfg.cr & CR_CTSEN != 0 && self.cts_high.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some((num, den)) = line.period.filter(|_| watched) else {
+                // Nobody is watching the pin: the character is simply sent.
+                drop(line);
+                return self.deliver(pins, byte);
+            };
+            let frame = Frame {
+                pattern: line.cfg.pattern(byte),
+                nbits: line.cfg.frame_bits(),
+                start: line.chain.take().unwrap_or(line.now),
+                num,
+                den,
+            };
+            line.frame = Some(frame);
+            line.dirty = true;
+            self.busy.store(true, Ordering::Release);
+            if frame.end() > line.now {
+                return false;
+            }
+            // A pump that came late: the frame is already over.
+        }
+    }
+}
+
+impl CharDevice for Tap {
+    fn read(&self, dst: &mut [u8]) -> usize {
+        if !self.rx_open() {
+            return 0;
+        }
+        self.port.read(dst)
+    }
+
+    fn write(&self, src: &[u8]) -> usize {
+        src.iter().take_while(|byte| self.write_byte(**byte)).count()
+    }
+
+    fn writable(&self) -> bool {
+        self.port.writable()
+    }
+
+    fn flush(&self) {
+        self.port.flush();
+    }
+
+    fn input_pending(&self) -> Option<bool> {
+        if !self.rx_open() {
+            return Some(false);
+        }
+        self.port.input_pending()
+    }
+
+    fn write_byte(&self, byte: u8) -> bool {
+        match self.pins() {
+            Some(pins) => self.transmit(&pins, byte),
+            None => self.port.write_byte(byte),
+        }
+    }
+}
+
 /// The interposer: whole-register accesses forwarded to the PL011's own
 /// register file, with an alias write turned into a read-modify-write.
 struct Interposer {
+    /// The pins between the PL011 and its port.
+    tap: Arc<Tap>,
     /// The PL011 itself, for the reset line to reset.
     dev: Arc<Pl011>,
     pl011: Arc<dyn MemOps>,
@@ -199,12 +640,203 @@ impl Interposer {
     }
 }
 
+impl Interposer {
+    /// Copy the registers that shape the pins out of the PL011 and, if
+    /// `live`, put the static levels on the mux: TX idle or breaking,
+    /// `nUARTRTS`. Not live is a restore, where what the mux was last
+    /// presented with is the bank's to put back. Called with no lock held.
+    fn reconfigure(&self, pins: &Pins, live: bool) {
+        let peek = MemAttrs::DEBUG;
+        let cfg = Config {
+            lcr_h: self.read_word(UARTLCR_H, peek).unwrap_or(0),
+            cr: self.read_word(UARTCR, peek).unwrap_or(0),
+            ibrd: self.read_word(UARTIBRD, peek).unwrap_or(0),
+            fbrd: self.read_word(UARTFBRD, peek).unwrap_or(0),
+        };
+        let changed = {
+            let mut line = self.tap.line.lock();
+            let changed = line.cfg != cfg;
+            line.cfg = cfg;
+            changed
+        };
+        if !live {
+            return;
+        }
+        // A frame on the wire is the waveform's to present.
+        let tx = if self.tap.busy() { [0, 0] } else { pins.tx };
+        let idle = cfg.lcr_h & LCRH_BRK == 0;
+        let rts_high = cfg.cr & (CR_RTS | CR_RTSEN) == 0;
+        let level = |high: bool, mask: u64| if high { mask } else { 0 };
+        let main = tx[0] | pins.rts;
+        let main_out = level(idle, tx[0]) | level(rts_high, pins.rts);
+        let aux_out = level(idle, tx[1]);
+        pins.bank.drive_function(&pins.main, main, main_out, main);
+        pins.bank.drive_function(&pins.aux, tx[1], aux_out, tx[1]);
+        if changed && pins.tx_watched() {
+            pins.bank.wave_changed();
+        }
+    }
+
+    /// Read RX and CTS off the pins. `live` says whether a change is an
+    /// event — a modem interrupt, a transmitter let go, a break beginning —
+    /// or only the state being put back after a restore, when what the
+    /// break detector knew is in the snapshot and is not to be re-derived
+    /// from pins whose drivers may not all be back. Called with no lock
+    /// held.
+    fn inputs(&self, pins: &Pins, live: bool) {
+        let inputs = pins.bank.inputs_now();
+        if live {
+            let listening = pins.rx_listening();
+            // Low and *held* there: a pin that merely floats on its pull is
+            // an idle line, the far end being the character port.
+            let low = listening != 0
+                && inputs & listening == 0
+                && listening & pins.bank.outside_driven() != 0;
+            self.tap.rx_low.store(low, Ordering::Release);
+            let mut line = self.tap.line.lock();
+            if !low {
+                line.rx_low_since = None;
+                line.broke = false;
+            } else if line.rx_low_since.is_none() {
+                line.rx_low_since = Some(pins.bank.tick());
+            }
+        } else {
+            let low = self.tap.line.lock().rx_low_since.is_some();
+            self.tap.rx_low.store(low, Ordering::Release);
+        }
+        let cts_high = inputs & pins.main.listening() & pins.cts != 0;
+        if self.tap.cts_high.swap(cts_high, Ordering::AcqRel) != cts_high && live {
+            self.dev.raise(INT_CTSM);
+            if !cts_high {
+                // Clear to send again: what was held goes out.
+                self.pump(pins, pins.bank.tick());
+            }
+        }
+    }
+
+    /// If a frame began or ended on the TX line, tell the bank: the line's
+    /// future changed. A line no frame is left on goes back to its idle
+    /// level here, because a pin that has stopped being observed is not one
+    /// the bank will ask about. Called with no lock held.
+    fn line_changed(&self, pins: &Pins) {
+        if !self.tap.take_dirty() {
+            return;
+        }
+        if !self.tap.busy() {
+            let idle = self.tap.line.lock().cfg.lcr_h & LCRH_BRK == 0;
+            for (function, tx) in [(&pins.main, pins.tx[0]), (&pins.aux, pins.tx[1])] {
+                pins.bank
+                    .drive_function(function, tx, if idle { tx } else { 0 }, tx);
+            }
+        }
+        pins.bank.wave_changed();
+    }
+
+    /// Pump the PL011 with the bank's clock at `now`, and tell the bank if
+    /// the TX line's future changed. Called with no lock held.
+    fn pump(&self, pins: &Pins, now: u64) {
+        self.tap.begin(pins, now);
+        self.dev.pump();
+        self.line_changed(pins);
+        self.refresh_dreq();
+    }
+
+    /// A selected RX pin held low for a whole character is a break.
+    fn check_break(&self, pins: &Pins, now: u64) {
+        if !self.tap.rx_low.load(Ordering::Acquire) || pins.rx_listening() == 0 {
+            return;
+        }
+        let (cfg, since, broke) = {
+            let line = self.tap.line.lock();
+            (line.cfg, line.rx_low_since, line.broke)
+        };
+        let (Some(since), false) = (since, broke) else {
+            return;
+        };
+        let frame = pins.period(cfg).map_or(0, |(num, den)| {
+            (u128::from(cfg.frame_bits()) * num / den) as u64
+        });
+        if cfg.cr & CR_UARTEN != 0 && now >= since.saturating_add(frame) {
+            self.tap.line.lock().broke = true;
+            self.dev.receive_break();
+        }
+    }
+
+    /// Forget the lines, for a reset of the block.
+    fn reset_lines(&self) {
+        {
+            let mut line = self.tap.line.lock();
+            let since = line.rx_low_since;
+            *line = Line {
+                rx_low_since: since,
+                ..Line::default()
+            };
+        }
+        self.tap.busy.store(false, Ordering::Release);
+        if let Some(pins) = self.tap.pins() {
+            self.reconfigure(&pins, true);
+            if pins.tx_watched() {
+                pins.bank.wave_changed();
+            }
+        }
+    }
+}
+
+impl PinWave for Interposer {
+    fn wave(&self, tick: u64, asked: u64) -> Option<u64> {
+        let pins = self.tap.pins()?;
+        if asked & pins.tx_selected() == 0 {
+            return None;
+        }
+        if self.tap.due(tick) {
+            // A frame ended: the host gets its character and the next one
+            // in the FIFO starts where this one stopped.
+            self.tap.begin(&pins, tick);
+            self.dev.pump();
+            self.refresh_dreq();
+        }
+        let (level, next) = self.tap.level(tick);
+        let _ = self.tap.take_dirty();
+        let out = if level { u64::MAX } else { 0 };
+        pins.bank.present(&pins.main, pins.tx[0], out, u64::MAX);
+        pins.bank.present(&pins.aux, pins.tx[1], out, u64::MAX);
+        next.filter(|_| pins.tx_watched())
+    }
+}
+
+impl PinClient for Interposer {
+    fn inputs_changed(&self, _inputs: u64, changed: u64) {
+        if let Some(pins) = self.tap.pins()
+            && changed & (pins.rx[0] | pins.rx[1] | pins.cts) != 0
+        {
+            self.inputs(&pins, true);
+        }
+    }
+
+    fn after_mux_change(&self) {
+        if let Some(pins) = self.tap.pins() {
+            self.inputs(&pins, true);
+        }
+    }
+}
+
 impl RegBlock for Interposer {
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         if offset == UARTPERIPHID2 {
             return Ok(PERIPHID2_R1P5);
         }
-        let value = self.read_word(offset, attrs)?;
+        let pins = self.tap.pins();
+        if let Some(pins) = &pins
+            && !attrs.debug
+            && self.tap.rx_low.load(Ordering::Acquire)
+        {
+            self.check_break(pins, pins.bank.now(attrs.requester.0));
+        }
+        let mut value = self.read_word(offset, attrs)?;
+        if offset == UARTFR && pins.is_some() && !self.tap.cts_high.load(Ordering::Acquire) {
+            // The complement of the nUARTCTS pin.
+            value |= FR_CTS;
+        }
         if !attrs.debug {
             // A read of `UARTDR` may have emptied the receive FIFO.
             self.refresh_dreq();
@@ -226,7 +858,27 @@ impl RegBlock for Interposer {
                 op.apply(self.read_word(offset, peek)?, wdata)
             }
         };
+        let pins = self.tap.pins();
+        if let Some(pins) = &pins
+            && offset == UARTDR
+            && (self.tap.busy() || pins.tx_watched())
+        {
+            // The character enters the FIFO at the writer's own instant:
+            // first whatever the line owed up to then, then the write.
+            let now = pins.bank.now(attrs.requester.0);
+            if self.tap.busy() {
+                self.tap.begin(pins, now);
+                self.dev.pump();
+            }
+            self.tap.begin(pins, now);
+        }
         self.pl011.write(offset, &value.to_le_bytes(), attrs)?;
+        if let Some(pins) = &pins {
+            if offset != UARTDR {
+                self.reconfigure(pins, true);
+            }
+            self.line_changed(pins);
+        }
         self.refresh_dreq();
         Ok(())
     }
@@ -245,6 +897,7 @@ impl Resettable for Interposer {
         // The PL011's reset is its registers and FIFOs and nothing of the
         // host's: exactly what the line reaches.
         self.dev.reset(ResetKind::Cold);
+        self.reset_lines();
         self.refresh_dreq();
     }
 }
@@ -255,6 +908,12 @@ pub struct Uart {
     pl011: Arc<Pl011>,
     interposer: Arc<Interposer>,
     region: RegionRef,
+    /// The `io` property: the object whose pins the signals are on.
+    io: Option<String>,
+    /// The `clocks` property: the object that says what clk_peri is.
+    clocks: Option<String>,
+    /// The `index` property: which UART this is.
+    index: u32,
 }
 
 impl Uart {
@@ -265,26 +924,70 @@ impl Uart {
     /// [`Error::Property`] if a property is of the wrong kind, or is one
     /// this class does not know — the PL011's own validation.
     pub fn new(props: &Props) -> Result<Uart> {
-        Uart::wrap(Pl011::new(props)?)
+        let mut r = props.reader();
+        let port_name = r.or("port", String::from("console"))?;
+        // Accepted for the PL011 inside, which only reports it to a device
+        // tree nothing here publishes.
+        let _ = r.or_range("clock-hz", 1u64, 1..=u64::from(u32::MAX))?;
+        let io = r.optional_link("io")?.map(|l| String::from(l.as_str()));
+        let clocks = r.optional_link("clocks")?.map(|l| String::from(l.as_str()));
+        let index = r.or_range("index", 0u64, 0..=1)?;
+        r.finish()?;
+        let port = ports::attach(props, &port_name)? as Arc<dyn CharDevice>;
+        let mut uart = Uart::with_port(port, port_name)?;
+        uart.io = io;
+        uart.clocks = clocks;
+        uart.index = index as u32;
+        Ok(uart)
     }
 
     /// Build one against a character device the caller already has.
     ///
     /// # Errors
     ///
-    /// As [`Uart::wrap`].
-    pub fn with_port(port: Arc<dyn CharDevice>, port_name: String) -> Result<Uart> {
-        // The clock rate is only ever reported to a device tree.
-        Uart::wrap(Pl011::with_port(port, port_name, 1))
-    }
-
-    /// Put the interposer in front of `pl011`.
-    ///
-    /// # Errors
-    ///
     /// [`Error::Config`] if the PL011 does not expose its register block as
     /// an I/O region, which would be a change in that model.
-    pub fn wrap(pl011: Pl011) -> Result<Uart> {
+    pub fn with_port(port: Arc<dyn CharDevice>, port_name: String) -> Result<Uart> {
+        let tap = Arc::new(Tap::new(port));
+        // The clock rate is only ever reported to a device tree.
+        let pl011 = Pl011::with_port(Arc::clone(&tap) as Arc<dyn CharDevice>, port_name, 1);
+        Uart::wrap(pl011, tap)
+    }
+
+    /// Put UART `unit`'s signals on `bank`'s pins (functions 2 and 11), with
+    /// `rates` saying what clk_peri and clk_sys are. From then on the port
+    /// is reached only through a muxed pin. `false` if the signals already
+    /// are on a bank.
+    pub fn attach(&self, bank: &Arc<PinBank>, unit: u32, rates: Option<Arc<Rates>>) -> bool {
+        let pins = Arc::new(Pins {
+            bank: Arc::clone(bank),
+            main: bank.function(FUNCSEL_UART),
+            aux: bank.function(FUNCSEL_UART_AUX),
+            tx: [table::uart(unit, Signal::Tx), table::uart_aux(unit, Signal::Tx)],
+            rx: [table::uart(unit, Signal::Rx), table::uart_aux(unit, Signal::Rx)],
+            cts: table::uart(unit, Signal::Cts),
+            rts: table::uart(unit, Signal::Rts),
+            rates,
+        });
+        {
+            let mut held = self.interposer.tap.pins.lock();
+            if held.is_some() {
+                return false;
+            }
+            *held = Some(Arc::clone(&pins));
+        }
+        bank.wave_source(Arc::downgrade(&self.interposer) as Weak<dyn PinWave>);
+        bank.watch(
+            Arc::downgrade(&self.interposer) as Weak<dyn PinClient>,
+            pins.rx[0] | pins.rx[1] | pins.cts,
+        );
+        self.interposer.reconfigure(&pins, true);
+        self.interposer.inputs(&pins, false);
+        true
+    }
+
+    /// Put the interposer in front of `pl011`, whose port is `tap`.
+    fn wrap(pl011: Pl011, tap: Arc<Tap>) -> Result<Uart> {
         let ops = match pl011.region("").as_deref().map(Region::kind) {
             Some(RegionKind::Io(ops)) => Arc::clone(ops),
             _ => {
@@ -296,6 +999,7 @@ impl Uart {
         };
         let pl011 = Arc::new(pl011);
         let interposer = Arc::new(Interposer {
+            tap,
             dev: Arc::clone(&pl011),
             pl011: ops,
             reset: ResetInput::new(),
@@ -310,6 +1014,9 @@ impl Uart {
             pl011,
             interposer,
             region,
+            io: None,
+            clocks: None,
+            index: 0,
         })
     }
 
@@ -332,20 +1039,80 @@ impl Device for Uart {
 
     fn reset(&self, kind: ResetKind) {
         self.pl011.reset(kind);
+        self.interposer.reset_lines();
         self.interposer.refresh_dreq();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         // First, so that everything `load` derives sees it (`resetin`).
         self.interposer.reset.save(w)?;
-        self.pl011.save(w)
+        self.pl011.save(w)?;
+        let line = *self.interposer.tap.line.lock();
+        let frame = line.frame.unwrap_or(Frame {
+            pattern: 0,
+            nbits: 0,
+            start: 0,
+            num: 0,
+            den: 1,
+        });
+        w.write_bool(line.frame.is_some())?;
+        w.write_u32(frame.pattern)?;
+        w.write_u32(frame.nbits)?;
+        w.write_u64(frame.start)?;
+        for part in [frame.num, frame.den] {
+            w.write_u64((part >> 64) as u64)?;
+            w.write_u64(part as u64)?;
+        }
+        w.write_bool(line.owed)?;
+        w.write_bool(line.rx_low_since.is_some())?;
+        w.write_u64(line.rx_low_since.unwrap_or(0))?;
+        w.write_bool(line.broke)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         self.interposer.reset.load(r)?;
         self.pl011.load(r)?;
+        let framed = r.read_bool()?;
+        let pattern = r.read_u32()?;
+        let nbits = r.read_u32()?.min(32);
+        let start = r.read_u64()?;
+        let mut wide = || -> Result<u128> {
+            Ok((u128::from(r.read_u64()?) << 64) | u128::from(r.read_u64()?))
+        };
+        let (num, den) = (wide()?, wide()?.max(1));
+        let owed = r.read_bool()?;
+        let low = r.read_bool()?;
+        let since = r.read_u64()?;
+        let broke = r.read_bool()?;
+        let tap = &self.interposer.tap;
+        *tap.line.lock() = Line {
+            frame: framed.then_some(Frame {
+                pattern,
+                nbits,
+                start,
+                num,
+                den,
+            }),
+            owed,
+            rx_low_since: low.then_some(since),
+            broke,
+            ..Line::default()
+        };
+        tap.busy.store(framed || owed, Ordering::Release);
+        if let Some(pins) = tap.pins() {
+            // Only what the registers say; the levels on the mux are in the
+            // bank's snapshot.
+            self.interposer.reconfigure(&pins, false);
+        }
         self.interposer.refresh_dreq();
         Ok(())
+    }
+
+    fn after_load(&self) {
+        // What the pins deliver is the restored bank's to say.
+        if let Some(pins) = self.interposer.tap.pins() {
+            self.interposer.inputs(&pins, false);
+        }
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -386,14 +1153,46 @@ impl Device for Uart {
             // retry: what the host sent waits in the port.
             return Consumed::new(budget.ticks);
         }
+        let pins = self.interposer.tap.pins();
+        if let Some(pins) = &pins
+            && (self.interposer.tap.busy()
+                || self.interposer.tap.rx_low.load(Ordering::Acquire)
+                || pins.tx_watched())
+        {
+            let now = pins.bank.now(0);
+            self.interposer.check_break(pins, now);
+            self.interposer.tap.begin(pins, now);
+        }
         let consumed = self.pl011.run(budget);
+        if let Some(pins) = &pins {
+            self.interposer.line_changed(pins);
+        }
         // The host may have delivered a byte, or taken one that was held.
         self.interposer.refresh_dreq();
         consumed
     }
 }
 
-impl Instance for Uart {}
+impl Instance for Uart {
+    /// Resolve `io` and `clocks` to the objects they name.
+    ///
+    /// # Errors
+    ///
+    /// If `io` names something that publishes no pin bank, or `clocks`
+    /// something that publishes no clock rates.
+    fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
+        let Some(path) = &self.io else {
+            return Ok(());
+        };
+        let bank = ctx.export_as::<PinBank>(path, PIN_BANK)?;
+        let rates = match &self.clocks {
+            Some(path) => Some(ctx.export_as::<Rates>(path, ExportId::CLOCK_TREE)?),
+            None => None,
+        };
+        self.attach(&bank, self.index, rates);
+        Ok(())
+    }
+}
 
 /// The `rp.uart` device class.
 pub static CLASS: DeviceClass = DeviceClass {
@@ -413,6 +1212,25 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Uint,
             required: false,
             summary: "accepted for the PL011 inside and unused: nothing here times a baud rate",
+        },
+        PropertySpec {
+            name: "io",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.io-bank0 object whose pins carry the signals (default: none — the \
+                      UART is wired straight to its port)",
+        },
+        PropertySpec {
+            name: "index",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "which UART this is, 0 (default) or 1: decides which pins are its own",
+        },
+        PropertySpec {
+            name: "clocks",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.clocks object whose clk_peri times the bits of an observed TX pin",
         },
     ],
     construct: |props| Ok(Box::new(Uart::new(props)?)),
@@ -443,6 +1261,9 @@ pub fn schemas() -> Vec<ClassSchema> {
         ClassSchema::new(CLASS_NAME)
             .prop(PropSchema::new("port", ValueKind::Str))
             .prop(PropSchema::new("clock-hz", ValueKind::Uint).range(1, u64::from(u32::MAX)))
+            .prop(PropSchema::new("io", ValueKind::Link))
+            .prop(PropSchema::new("index", ValueKind::Uint).range(0, 1))
+            .prop(PropSchema::new("clocks", ValueKind::Link))
             .region("")
             .region("regs")
             .port(IRQ_PIN, PortDir::Out)
@@ -450,6 +1271,21 @@ pub fn schemas() -> Vec<ClassSchema> {
             .port(RX_DREQ_PIN, PortDir::Out)
             .port(resetin::RESET_PIN, PortDir::In),
     ]
+}
+
+#[cfg(test)]
+impl Line {
+    /// `self` with the fields a snapshot does not carry taken from `other`.
+    fn with_derived(self, other: &Line) -> Line {
+        Line {
+            now: other.now,
+            chain: other.chain,
+            period: other.period,
+            dirty: other.dirty,
+            cfg: other.cfg,
+            ..self
+        }
+    }
 }
 
 #[cfg(test)]
@@ -562,6 +1398,290 @@ mod tests {
         }
         assert_eq!(peek(&uart, UARTFR) & FR_BUSY, 0);
         assert_eq!(port.drain(), b"Hello\r\n".to_vec());
+    }
+
+    use crate::dev::rp2::io_bank0;
+    use crate::dev::rp2::pins::IoBank;
+    use crate::dev::rp2::pins::testkit::{mux, probe};
+    use crate::dev::rp2::pins::{PAD_IE, PAD_ISO, PAD_OD};
+    use crate::dev::rp2::alias::AliasOp;
+
+    /// UART `unit` on a bank, initialised as the SDK does it.
+    fn on_pins(unit: u32) -> (Uart, Arc<CharPort>, IoBank) {
+        let io = io_bank0::with_pins(30);
+        let (uart, port) = wired();
+        assert!(uart.attach(io.bank(), unit, None));
+        assert!(!uart.attach(io.bank(), unit, None), "once");
+        uart_init(&uart);
+        (uart, port, io)
+    }
+
+    /// One bit at the divisor [`uart_init`] programs, with clk_peri taken
+    /// as clk_sys: `(64 × 81 + 24) / 4` cycles.
+    const BIT: u64 = 1302;
+
+    #[test]
+    fn a_character_reaches_the_port_only_through_a_muxed_tx_pin() {
+        let (uart, port, io) = on_pins(0);
+        let bank = io.bank();
+        let sent = |byte: u8| {
+            poke(&uart, UARTDR, u32::from(byte));
+            // Shifted out either way: the FIFO does not back up.
+            assert_eq!(peek(&uart, UARTFR) & (FR_BUSY | FR_TXFF), 0);
+            port.drain()
+        };
+        // No pin selects UART0 TX.
+        assert_eq!(sent(b'a'), b"");
+        // gpio_set_function(0, GPIO_FUNC_UART).
+        mux(bank, 0, FUNCSEL_UART);
+        assert_eq!(sent(b'b'), b"b");
+        assert!(bank.pin_level(0), "TX idles high");
+        // GP1 is UART0's RX and GP4 is UART1's TX: neither carries it.
+        mux(bank, 0, 5);
+        mux(bank, 1, FUNCSEL_UART);
+        mux(bank, 4, FUNCSEL_UART);
+        assert_eq!(sent(b'c'), b"");
+        // UART_AUX puts TX on GP2, where function 2 has CTS.
+        mux(bank, 2, FUNCSEL_UART);
+        assert_eq!(sent(b'd'), b"");
+        mux(bank, 2, FUNCSEL_UART_AUX);
+        assert_eq!(sent(b'e'), b"e");
+        mux(bank, 2, 5);
+        // Any of UART0's TX pins will do, and the pad has to let it out.
+        mux(bank, 12, FUNCSEL_UART);
+        assert_eq!(sent(b'f'), b"f");
+        bank.pad_write(12, AliasOp::Set, PAD_OD);
+        assert_eq!(sent(b'g'), b"");
+        bank.pad_write(12, AliasOp::Xor, PAD_OD | PAD_ISO);
+        assert_eq!(sent(b'h'), b"");
+        bank.pad_write(12, AliasOp::Clear, PAD_ISO);
+        assert_eq!(sent(b'i'), b"i");
+        // UARTLCR_H.BRK holds the pin low.
+        poke(&uart, SET + UARTLCR_H, 1);
+        assert!(!bank.pin_level(12));
+        poke(&uart, CLR + UARTLCR_H, 1);
+        assert!(bank.pin_level(12));
+    }
+
+    #[test]
+    fn characters_arrive_only_through_a_muxed_rx_pin() {
+        let (uart, port, io) = on_pins(0);
+        let bank = io.bank();
+        port.feed(b"xy");
+        uart.pl011().pump();
+        assert_ne!(peek(&uart, UARTFR) & FR_RXFE, 0, "RX is on no pin");
+        // gpio_set_function(1, GPIO_FUNC_UART): what was sent was waiting.
+        mux(bank, 1, FUNCSEL_UART);
+        uart.pl011().pump();
+        assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'x'));
+        assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'y'));
+        // With the input buffer off the pin is not listened to.
+        bank.pad_write(1, AliasOp::Clear, PAD_IE);
+        port.feed(b"z");
+        uart.pl011().pump();
+        assert_ne!(peek(&uart, UARTFR) & FR_RXFE, 0);
+        // UART_AUX's RX on GP3.
+        mux(bank, 3, FUNCSEL_UART_AUX);
+        uart.pl011().pump();
+        assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'z'));
+    }
+
+    #[test]
+    fn an_rx_pin_held_low_for_a_character_is_a_break() {
+        let (uart, port, io) = on_pins(0);
+        let bank = io.bank();
+        mux(bank, 1, FUNCSEL_UART);
+        // On its pull-down with nothing outside driving it, the line is the
+        // port's and idle.
+        Device::advance_to(&io, 20 * BIT);
+        assert_eq!(peek(&uart, UARTRIS) & (1 << 9), 0);
+        bank.set_external(1, Some(false));
+        Device::advance_to(&io, 30 * BIT - 1);
+        assert_eq!(peek(&uart, UARTRIS) & (1 << 9), 0, "not a whole character yet");
+        Device::advance_to(&io, 30 * BIT);
+        assert_eq!(peek(&uart, UARTRIS) & (1 << 9 | 1 << 7), 1 << 9 | 1 << 7);
+        assert_eq!(peek(&uart, UARTDR), 0x500, "a zero with BE and FE");
+        // One break a low, and nothing is received while it lasts.
+        port.feed(b"q");
+        Device::advance_to(&io, 60 * BIT);
+        uart.pl011().pump();
+        assert_ne!(peek(&uart, UARTFR) & FR_RXFE, 0);
+        bank.set_external(1, Some(true));
+        uart.pl011().pump();
+        assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'q'));
+    }
+
+    #[test]
+    fn cts_holds_the_transmitter_and_rts_is_on_its_pin() {
+        let (uart, port, io) = on_pins(0);
+        let bank = io.bank();
+        mux(bank, 0, FUNCSEL_UART);
+        // No pin selects nUARTCTS: the OR of nothing is low, which is clear
+        // to send.
+        assert_eq!(peek(&uart, UARTFR) & 1, 1);
+        mux(bank, 2, FUNCSEL_UART);
+        assert_eq!(peek(&uart, UARTFR) & 1, 1, "on its pull-down");
+        bank.set_external(2, Some(true));
+        assert_eq!(peek(&uart, UARTFR) & 1, 0);
+        assert_eq!(peek(&uart, UARTRIS) & (1 << 1), 1 << 1, "CTSMRIS");
+        poke(&uart, UARTICR, 1 << 1);
+        // Without CTSEN the pin is only reported.
+        poke(&uart, UARTDR, u32::from(b'a'));
+        assert_eq!(port.drain(), b"a");
+        poke(&uart, SET + UARTCR, 1 << 15);
+        poke(&uart, UARTDR, u32::from(b'b'));
+        assert_eq!(port.drain(), b"");
+        assert_ne!(peek(&uart, UARTFR) & FR_BUSY, 0, "held in the FIFO");
+        bank.set_external(2, Some(false));
+        assert_eq!(port.drain(), b"b");
+        assert_eq!(peek(&uart, UARTRIS) & (1 << 1), 1 << 1);
+        // nUARTRTS: high until UARTCR.RTS asserts it.
+        mux(bank, 3, FUNCSEL_UART);
+        assert!(bank.pin_level(3));
+        poke(&uart, SET + UARTCR, 1 << 11);
+        assert!(!bank.pin_level(3));
+    }
+
+    #[test]
+    fn a_frame_is_its_bits_in_wire_order() {
+        let n81 = Config {
+            lcr_h: 3 << 5,
+            ..Config::default()
+        };
+        assert_eq!(n81.frame_bits(), 10);
+        // Start, 0x55 LSB first, stop.
+        assert_eq!(n81.pattern(0x55) & 0x3ff, 1 << 9 | 0x55 << 1);
+        // 7 bits, even parity, two stops: 0x41 has two ones.
+        let e72 = Config {
+            lcr_h: (2 << 5) | LCRH_PEN | LCRH_EPS | LCRH_STP2,
+            ..Config::default()
+        };
+        assert_eq!(e72.frame_bits(), 11);
+        assert_eq!(e72.pattern(0xc1) & 0x7ff, 0b11 << 9 | 0x41 << 1);
+        let odd = Config {
+            lcr_h: (3 << 5) | LCRH_PEN,
+            ..Config::default()
+        };
+        assert_eq!(odd.pattern(0x03) & 0x7ff, 1 << 10 | 1 << 9 | 0x03 << 1);
+        let stick = Config {
+            lcr_h: (3 << 5) | LCRH_PEN | LCRH_EPS | LCRH_SPS,
+            ..Config::default()
+        };
+        assert_eq!(stick.pattern(0xff) & 0x7ff, 1 << 10 | 0xff << 1);
+    }
+
+    /// The levels `pin` shows over the ten bit times from `start`, sampled
+    /// one cycle before and on each bit boundary.
+    fn bits(io: &IoBank, pin: &crate::dev::rp2::pins::testkit::Probe, start: u64) -> u32 {
+        let mut seen = 0;
+        for k in 0..10 {
+            Device::advance_to(io, start + k * BIT);
+            let level = pin.high();
+            Device::advance_to(io, start + (k + 1) * BIT - 1);
+            assert_eq!(pin.high(), level, "bit {k} holds for its whole time");
+            seen |= u32::from(level) << k;
+        }
+        seen
+    }
+
+    #[test]
+    fn an_observed_tx_pin_carries_the_waveform_and_the_fifo_keeps_time() {
+        let (uart, port, io) = on_pins(0);
+        let bank = io.bank();
+        mux(bank, 0, FUNCSEL_UART);
+        // Unobserved, a character is simply sent.
+        poke(&uart, UARTDR, 0x41);
+        assert_eq!(port.drain(), [0x41]);
+        assert_eq!(Device::next_event_tick(&io), None);
+
+        // A wire on the pin: from here on it is a shift register.
+        let pin = probe(&io, "gpio0");
+        assert!(pin.high());
+        Device::advance_to(&io, 1000);
+        poke(&uart, UARTDR, 0x55);
+        poke(&uart, UARTDR, 0xa3);
+        assert!(!pin.high(), "the start bit, at the write");
+        assert_ne!(peek(&uart, UARTFR) & FR_BUSY, 0);
+        assert_eq!(port.drain(), b"", "not until its stop bit");
+        assert_eq!(bits(&io, &pin, 1000), 1 << 9 | 0x55 << 1);
+        assert_eq!(port.drain(), b"");
+        // The second follows the first's stop bit exactly, and the port is
+        // given the first there.
+        assert_eq!(bits(&io, &pin, 1000 + 10 * BIT), 1 << 9 | 0xa3 << 1);
+        assert_eq!(port.drain(), [0x55]);
+        assert_ne!(peek(&uart, UARTFR) & FR_BUSY, 0);
+        Device::advance_to(&io, 1000 + 20 * BIT);
+        assert_eq!(port.drain(), [0xa3]);
+        assert_eq!(peek(&uart, UARTFR) & FR_BUSY, 0);
+        assert!(pin.high());
+        assert_eq!(Device::next_event_tick(&io), None, "idle again");
+
+        // Half the rate, even parity and two stop bits: twelve bits of two.
+        poke(&uart, UARTIBRD, 162);
+        poke(&uart, UARTFBRD, 48);
+        write_masked(&uart, UARTLCR_H, (3 << 5) | (1 << 4) | 0b1110, 0xfe);
+        let start = 1000 + 30 * BIT;
+        Device::advance_to(&io, start);
+        poke(&uart, UARTDR, 0x0f);
+        let mut seen = 0u32;
+        for k in 0..12 {
+            Device::advance_to(&io, start + k * 2 * BIT + BIT);
+            seen |= u32::from(pin.high()) << k;
+        }
+        // Start, 0x0f, a parity bit of zero, two stops.
+        assert_eq!(seen, 0b11 << 10 | 0x0f << 1);
+        Device::advance_to(&io, start + 24 * BIT - 1);
+        assert_eq!(port.drain(), b"");
+        Device::advance_to(&io, start + 24 * BIT);
+        assert_eq!(port.drain(), [0x0f]);
+
+        // Muxed away mid-frame, the rest of the character goes nowhere, and
+        // the line is idle again by the time a pin selects it.
+        poke(&uart, UARTDR, 0x00);
+        assert!(!pin.high());
+        mux(bank, 0, 5);
+        poke(&uart, UARTDR, 0x41);
+        assert_eq!(peek(&uart, UARTFR) & FR_BUSY, 0);
+        assert_eq!(port.drain(), b"");
+        mux(bank, 0, FUNCSEL_UART);
+        assert!(pin.high());
+        assert_eq!(Device::next_event_tick(&io), None);
+    }
+
+    #[test]
+    fn a_snapshot_resumes_a_frame_on_the_wire() {
+        let build = || {
+            let (uart, port, io) = on_pins(0);
+            mux(io.bank(), 0, FUNCSEL_UART);
+            let pin = probe(&io, "gpio0");
+            (uart, port, io, pin)
+        };
+        let (saved, _port, saved_io, _pin) = build();
+        Device::advance_to(&saved_io, 500);
+        poke(&saved, UARTDR, 0x5a);
+        poke(&saved, UARTDR, 0x33);
+        Device::advance_to(&saved_io, 500 + 3 * BIT);
+
+        let (restored, port, io, pin) = build();
+        crate::dev::rp2::round_trip(&saved_io, &io);
+        crate::dev::rp2::round_trip(&saved, &restored);
+        Device::after_load(&io);
+        Device::after_load(&restored);
+        // All but what is derived, which the next pump works out again.
+        let before = *saved.interposer.tap.line.lock();
+        let after = *restored.interposer.tap.line.lock();
+        assert_eq!(before, after.with_derived(&before));
+        assert!(after.frame.is_some());
+        assert_eq!(Device::next_event_tick(&io), Device::next_event_tick(&saved_io));
+        // The rest of the first frame, then the second, bit for bit.
+        let rest = (3..10).fold(0u32, |seen, k| {
+            Device::advance_to(&io, 500 + k * BIT);
+            seen | u32::from(pin.high()) << k
+        });
+        assert_eq!(rest, (1 << 9 | 0x5a << 1) & !0b111);
+        assert_eq!(bits(&io, &pin, 500 + 10 * BIT), 1 << 9 | 0x33 << 1);
+        Device::advance_to(&io, 500 + 20 * BIT);
+        assert_eq!(port.drain(), [0x5a, 0x33]);
     }
 
     #[test]
