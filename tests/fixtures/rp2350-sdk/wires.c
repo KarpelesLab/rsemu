@@ -1,9 +1,17 @@
 // Peripherals talking to each other over jumper wires, bit by bit, for
 // tests/rp2350_wires.rs.
 //
-// The board is a Pico 2 with one jumper: GP4 (UART1 TX) to GP1 (UART0 RX).
+// The board is a Pico 2 with five jumpers:
+//
+//   GP4  (UART1 TX)  -> GP1  (UART0 RX)
+//   GP18 (SPI0 SCK)  -> GP14 (SPI1 SCK)
+//   GP17 (SPI0 CSn)  -> GP13 (SPI1 CSn)
+//   GP19 (SPI0 TX)   -> GP12 (SPI1 RX)
+//   GP15 (SPI1 TX)   -> GP16 (SPI0 RX)
+//
 // UART0's TX on GP0 is the console as ever; what UART0 *receives* is
-// whatever UART1 puts on the wire.
+// whatever UART1 puts on the wire. SPI0 is a master and SPI1 a slave, as
+// in pico-examples' spi/spi_master_slave with both halves on one chip.
 //
 // Everything is on UART0; the last line is `done`.
 
@@ -11,6 +19,7 @@
 
 #include "hardware/gpio.h"
 #include "hardware/irq.h"
+#include "hardware/spi.h"
 #include "hardware/timer.h"
 #include "hardware/uart.h"
 #include "pico/stdlib.h"
@@ -43,6 +52,74 @@ static volatile uint rx_char;
 static void on_uart0_rx(void) {
     rx_at = time_us_64();
     rx_char = uart_get_hw(uart0)->dr;
+}
+
+static volatile uint sck_edges;
+
+static void on_sck(uint gpio, uint32_t events) {
+    (void)gpio;
+    (void)events;
+    ++sck_edges;
+}
+
+// Eight bytes each way between SPI0 (master) and SPI1 (slave).
+static void spi_exchange(const char *what, uint8_t seed) {
+    uint8_t out[8], in[8], answer[8], heard[8];
+    for (uint i = 0; i < 8; ++i) {
+        out[i] = (uint8_t)(seed + i);
+        answer[i] = (uint8_t)(seed * 3 + i * 5);
+        in[i] = heard[i] = 0xee;
+    }
+    // What the slave will say, queued before it is asked: its FIFO is
+    // eight deep.
+    for (uint i = 0; i < 8; ++i)
+        spi_get_hw(spi1)->dr = answer[i];
+    uint64_t t0 = time_us_64();
+    spi_write_read_blocking(spi0, out, in, 8);
+    uint64_t t1 = time_us_64();
+    uint n = 0;
+    while (spi_is_readable(spi1) && n < 8)
+        heard[n++] = (uint8_t)spi_get_hw(spi1)->dr;
+    bool ok = n == 8;
+    for (uint i = 0; i < 8; ++i)
+        ok = ok && in[i] == answer[i] && heard[i] == out[i];
+    printf("%s %s master=%02x..%02x slave=%02x..%02x n=%u us=%lu\n", what,
+           ok ? "ok" : "BAD", in[0], in[7], heard[0], heard[7], n, (uint32_t)(t1 - t0));
+}
+
+static void spi_pair(void) {
+    spi_init(spi0, 1000 * 1000);
+    spi_init(spi1, 1000 * 1000);
+    spi_set_slave(spi1, true);
+    for (uint pin = 12; pin <= 19; ++pin)
+        gpio_set_function(pin, GPIO_FUNC_SPI);
+    spi_exchange("spi mode0", 0xa0);
+    // Mode 3 at both ends.
+    spi_set_format(spi0, 8, SPI_CPOL_1, SPI_CPHA_1, SPI_MSB_FIRST);
+    spi_set_format(spi1, 8, SPI_CPOL_1, SPI_CPHA_1, SPI_MSB_FIRST);
+    spi_exchange("spi mode3", 0x31);
+
+    // Nothing queued: the slave sends zeros and still hears. And the clock
+    // as the slave's pin sees it, counted by a GPIO interrupt — at 50 kHz,
+    // slowly enough for a handler to take each edge.
+    spi_set_baudrate(spi0, 50 * 1000);
+    gpio_set_irq_enabled_with_callback(14, GPIO_IRQ_EDGE_RISE, true, on_sck);
+    uint8_t in = 0xee;
+    uint8_t out = 0x5a;
+    sck_edges = 0;
+    uint64_t t0 = time_us_64();
+    spi_write_read_blocking(spi0, &out, &in, 1);
+    uint64_t t1 = time_us_64();
+    printf("spi empty master=%02x slave=%02lx edges=%u us=%lu\n", in,
+           spi_get_hw(spi1)->dr & 0xff, sck_edges, (uint32_t)(t1 - t0));
+
+    // With its pins muxed away the slave hears nothing, and the master
+    // reads its own undriven RX pin.
+    gpio_set_function(14, GPIO_FUNC_SIO);
+    spi_get_hw(spi1)->dr = 0x99;
+    spi_write_read_blocking(spi0, &out, &in, 1);
+    printf("spi unmuxed master=%02x readable=%d\n", in, spi_is_readable(spi1));
+    gpio_set_irq_enabled(14, GPIO_IRQ_EDGE_RISE, false);
 }
 
 int main(void) {
@@ -125,6 +202,8 @@ int main(void) {
     irq_set_enabled(UART0_IRQ, false);
     uart_set_fifo_enabled(uart0, true);
     printf("irq char=%02x us=%lu\n", rx_char & 0xff, (uint32_t)(rx_at - t0));
+
+    spi_pair();
 
     printf("done\n");
     while (1)

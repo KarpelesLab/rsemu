@@ -44,11 +44,11 @@
 //! 1. **The function.** `FUNCSEL` = 5 selects the SIO, whose `GPIO_OUT` and
 //!    `GPIO_OE` bits are the output and output enable. A function some device
 //!    has claimed ([`PinBank::function`]) presents that device's level and
-//!    output enable for the pin: the UARTs (2 and 11), the SPIs (1), the
-//!    I2Cs (3), the PWM slices (4) and the PIO blocks (6–8) all do on the
-//!    catalog board. Every other function — HSTX, the clock inputs and
-//!    outputs, trace, the USB power signals — presents nothing, so a pin
-//!    handed to one is simply not driven.
+//!    output enable for the pin: the HSTX (0), the SPIs (1), the UARTs (2
+//!    and 11), the I2Cs (3), the PWM slices (4) and the PIO blocks (6–8)
+//!    all do on the catalog board. Every other function — the clock inputs
+//!    and outputs, trace, the USB power signals — presents nothing, so a
+//!    pin handed to one is simply not driven.
 //! 2. **The overrides.** `OUTOVER` and `OEOVER` invert or force the two;
 //!    `GPIOn_STATUS.OUTTOPAD`/`OETOPAD` report the result.
 //! 3. **The pad.** `OD` disables the output stage whatever the mux says.
@@ -123,7 +123,8 @@
 //! # Waveforms
 //!
 //! Some outputs move without anybody writing a register: a PWM slice's
-//! compare outputs, a UART's shift register. Driving each edge as it happens
+//! compare outputs, a UART's shift register, an SPI frame, the HSTX's
+//! stream. Driving each edge as it happens
 //! would be an event per edge — up to 75 million a second for a PWM slice —
 //! for a signal that, on most boards most of the time, nothing looks at. So
 //! such a peripheral is a [`PinWave`]: it does not drive, it *answers* "what

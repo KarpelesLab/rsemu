@@ -249,10 +249,14 @@ machine "rp2350a-riscv" {
   # whether the controller is connected to it: no SCK pin muxed and nothing
   # is clocked, no SCL pin muxed and the I2C controller waits for ever. An
   # I2C bus with a target on it brings its pull-up resistors to whichever
-  # pins are muxed to it; one with none has only the pads' own. See
+  # pins are muxed to it; one with none has only the pads' own. An SPI
+  # frame is a bit-level waveform on SCK and TX while somebody observes
+  # those pins — a jumper, a GPIO interrupt, a PIO program — and a
+  # controller made a slave (`spi_set_slave`) is clocked by what arrives on
+  # its own: the two jumpered together talk bit for bit. See
   # src/dev/rp2/spi.rs and src/dev/rp2/i2c.rs.
-  object spi0 "rp.spi" { clock = clk_peri, bus = "spi0", io = io_bank0, index = 0 }
-  object spi1 "rp.spi" { clock = clk_peri, bus = "spi1", io = io_bank0, index = 1 }
+  object spi0 "rp.spi" { clock = clk_peri, bus = "spi0", io = io_bank0, index = 0, clocks = clocks }
+  object spi1 "rp.spi" { clock = clk_peri, bus = "spi1", io = io_bank0, index = 1, clocks = clocks }
   object i2c0 "rp.i2c" { clock = clk_sys, bus = "i2c0", io = io_bank0, index = 0 }
   object i2c1 "rp.i2c" { clock = clk_sys, bus = "i2c1", io = io_bank0, index = 1 }
   # The high-speed transmitter: one tick is one cycle of clk_hstx. Its eight

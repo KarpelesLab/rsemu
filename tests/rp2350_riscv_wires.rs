@@ -10,13 +10,21 @@
 //! wires, bit by bit, under pico-sdk firmware
 //! (`tests/fixtures/rp2350-sdk/wires.c`) started by the real boot ROM.
 //!
-//! The board is the catalog's plus one jumper: GP4, UART1's TX, to GP1,
-//! UART0's RX. What UART0 receives is then decoded from UART1's waveform at
-//! UART0's own bit rate, so the test can ask for what a real pair of UARTs
-//! does when the rates agree and when they do not: the characters; wrong
-//! characters and a framing error from a transmitter at half the rate;
-//! nothing from one three times too fast; a break; a parity error; and a
-//! receive interrupt nine and a half bit times after the start bit.
+//! The board is the catalog's plus five jumpers.
+//!
+//! GP4, UART1's TX, goes to GP1, UART0's RX. What UART0 receives is then
+//! decoded from UART1's waveform at UART0's own bit rate, so the test can
+//! ask for what a real pair of UARTs does when the rates agree and when they
+//! do not: the characters; wrong characters and a framing error from a
+//! transmitter at half the rate; nothing from one three times too fast; a
+//! break; a parity error; and a receive interrupt nine and a half bit times
+//! after the start bit.
+//!
+//! SPI0's SCK, CSn and TX go to SPI1's, and SPI1's TX back to SPI0's RX:
+//! pico-examples' `spi/spi_master_slave` with both halves on one chip. SPI1
+//! is made a slave with `spi_set_slave` and answers SPI0 bit for bit, in
+//! mode 0 and mode 3, and a GPIO interrupt on the slave's clock pin counts
+//! the edges of a slower byte.
 //!
 //! Neither the ROM nor the built fixture is in this repository; the test
 //! runs when `RSEMU_RP2350_DIR` names the directory
@@ -40,7 +48,11 @@ const BUILD: &str = "build-sdk-riscv";
 
 /// What the breadboard adds.
 const BREADBOARD: &str = r#"
-  wire io_bank0.gpio4 -> io_bank0.gpio1
+  wire io_bank0.gpio4  -> io_bank0.gpio1
+  wire io_bank0.gpio18 -> io_bank0.gpio14
+  wire io_bank0.gpio17 -> io_bank0.gpio13
+  wire io_bank0.gpio19 -> io_bank0.gpio12
+  wire io_bank0.gpio15 -> io_bank0.gpio16
 }
 "#;
 
@@ -72,7 +84,7 @@ fn corpus() -> Option<PathBuf> {
 }
 
 #[test]
-fn a_uart_receives_the_other_uarts_waveform_over_a_jumper() {
+fn peripherals_talk_to_each_other_over_jumpers() {
     let Some(dir) = corpus() else { return };
     let firmware = std::fs::read(dir.join(BUILD).join("wires.bin")).expect("the built fixture");
     let rom =
@@ -124,4 +136,36 @@ fn a_uart_receives_the_other_uarts_waveform_over_a_jumper() {
         .unwrap_or_else(|| panic!("no interrupt line in {out}"));
     let us: u64 = line["irq char=7a us=".len()..].parse().expect("a number");
     assert!((82..=90).contains(&us), "the interrupt came after {us} us");
+
+    // SPI0 to SPI1 and back, eight bytes each way: the master read what
+    // the slave had queued (seed × 3 + 5i) and the slave heard what the
+    // master sent (seed + i). Eight bytes at 1 MHz are 64 us.
+    for (mode, master, slave) in [
+        ("spi mode0", "e0..03", "a0..a7"),
+        ("spi mode3", "93..b6", "31..38"),
+    ] {
+        let line = out
+            .lines()
+            .find(|l| l.starts_with(mode))
+            .unwrap_or_else(|| panic!("no `{mode}` line in {out}"));
+        let want = format!("{mode} ok master={master} slave={slave} n=8 us=");
+        assert!(line.starts_with(&want), "{line:?} is not {want:?}…");
+        let us: u64 = line[want.len()..].parse().expect("a number");
+        assert!((64..=80).contains(&us), "{mode}: eight bytes took {us} us");
+    }
+    // An empty slave sends zeros and still hears; and a GPIO interrupt on
+    // the slave's clock pin took each of the eight rising edges of a byte
+    // sent at 50 kHz, which is 160 us of it.
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("spi empty "))
+        .unwrap_or_else(|| panic!("no `spi empty` line in {out}"));
+    let want = "spi empty master=00 slave=5a edges=8 us=";
+    assert!(line.starts_with(want), "{line:?} is not {want:?}…");
+    let us: u64 = line[want.len()..].parse().expect("a number");
+    assert!((160..=175).contains(&us), "a byte at 50 kHz took {us} us");
+    // Its clock pin muxed away, it hears nothing, and the master reads
+    // eight times over the one bit the selected slave put on its TX pin:
+    // the top bit of 0x99.
+    has("spi unmuxed master=ff readable=0");
 }

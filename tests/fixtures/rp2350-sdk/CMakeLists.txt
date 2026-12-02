@@ -86,7 +86,7 @@ pico_add_extra_outputs(hstx)
 # bit over a jumper.
 add_executable(wires wires.c)
 target_compile_definitions(wires PRIVATE PICO_USE_GPIO_COPROCESSOR=0)
-target_link_libraries(wires pico_stdlib hardware_uart)
+target_link_libraries(wires pico_stdlib hardware_uart hardware_spi)
 pico_enable_stdio_uart(wires 1)
 pico_enable_stdio_usb(wires 0)
 pico_add_extra_outputs(wires)
