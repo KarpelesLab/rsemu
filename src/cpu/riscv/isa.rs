@@ -40,6 +40,15 @@
 //! Privileged Architecture* for `ECALL`/`EBREAK`/`MRET`/`SRET`/`WFI` and
 //! `SFENCE.VMA`. Field positions and immediate scrambles are transcribed from
 //! the instruction-format figures in Volume I.
+//!
+//! The bit-manipulation rows are from *RISC-V Bit-Manipulation ISA-extensions*
+//! 1.0.0 (Zba, Zbb, Zbs) and *RISC-V Cryptography Extensions Volume I: Scalar
+//! & Entropy Source Instructions* 1.0.1 (Zbkb); the `Zcb` and `Zcmp` encodings
+//! from *RISC-V Code Size Reduction* (Zc) 1.0.4 — all CC-BY-4.0. The two
+//! Hazard3 custom extensions are from the **RP2350 datasheet**, §3.8.6.3
+//! (Xh3power) and §3.8.6.4 (Xh3bextm), which give the encodings bit by bit.
+//! Every new encoding's unit test compares against what GNU `as` assembles
+//! for the mnemonic — a black-box use of the tool.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -142,6 +151,26 @@ pub enum Ext {
     Zifencei,
     /// The privileged architecture: traps, returns and fences.
     Priv,
+    /// Address generation: the shift-and-add family.
+    Zba,
+    /// Basic bit manipulation.
+    Zbb,
+    /// The instructions `Zbb` and `Zbkb` both contain — `andn`, `orn`,
+    /// `xnor`, the rotates, `rev8` — and `zext.h`, which is `pack` with a
+    /// zero second operand. Present when either extension is.
+    ZbbZbkb,
+    /// Single-bit manipulation.
+    Zbs,
+    /// Bit manipulation for cryptography: what `Zbb` does not already hold.
+    Zbkb,
+    /// Compressed push, pop and double move. These rows are reachable only
+    /// as the expansion of a 16-bit encoding ([`expand_with`]); see
+    /// [`ZCMP_OPCODE`].
+    Zcmp,
+    /// Hazard3's bit-extract-multiple (RP2350 datasheet §3.8.6.4).
+    Xh3bextm,
+    /// Hazard3's `h3.block`/`h3.unblock` hints (RP2350 datasheet §3.8.6.3).
+    Xh3power,
 }
 
 impl Ext {
@@ -158,6 +187,14 @@ impl Ext {
             Ext::Zicsr => "zicsr",
             Ext::Zifencei => "zifencei",
             Ext::Priv => "priv",
+            Ext::Zba => "zba",
+            Ext::Zbb => "zbb",
+            Ext::ZbbZbkb => "zbb/zbkb",
+            Ext::Zbs => "zbs",
+            Ext::Zbkb => "zbkb",
+            Ext::Zcmp => "zcmp",
+            Ext::Xh3bextm => "xh3bextm",
+            Ext::Xh3power => "xh3power",
         }
     }
 }
@@ -239,6 +276,16 @@ pub enum Fmt {
     FpToInt,
     /// `fd, rs1` — a move or convert into the float registers.
     FpFromInt,
+    /// `rd, rs1` — a one-operand bit manipulation (`clz`, `rev8`, `sext.b`).
+    Unary,
+    /// `{ra, s0-sN}, ±adj` — a `Zcmp` push or pop.
+    CmPush,
+    /// `r1s', r2s'` — a `Zcmp` double move.
+    CmMv,
+    /// `rd, rs1, rs2, nbits` — Hazard3's `h3.bextm`.
+    Bextm,
+    /// `rd, rs1, shamt, nbits` — Hazard3's `h3.bextmi`.
+    Bextmi,
 }
 
 /// One row of the instruction description.
@@ -335,6 +382,28 @@ isa! {
     0xfc00707f 0x40005013 Srai  "srai"  Shift I Any   "shift right arithmetic by an immediate";
     0x0000707f 0x00006013 Ori   "ori"   I     I Any   "OR with an immediate";
     0x0000707f 0x00007013 Andi  "andi"  I     I Any   "AND with an immediate";
+    // Zbb, Zbs and Zbkb share OP-IMM's two shift `funct3` values, told apart
+    // by the bits above the shift amount.
+    0xfff0707f 0x60001013 Clz    "clz"    Unary Zbb     Any  "count leading zero bits";
+    0xfff0707f 0x60101013 Ctz    "ctz"    Unary Zbb     Any  "count trailing zero bits";
+    0xfff0707f 0x60201013 Cpop   "cpop"   Unary Zbb     Any  "count set bits";
+    0xfff0707f 0x60401013 SextB  "sext.b" Unary Zbb     Any  "sign-extend the low byte";
+    0xfff0707f 0x60501013 SextH  "sext.h" Unary Zbb     Any  "sign-extend the low halfword";
+    0xfff0707f 0x28705013 OrcB   "orc.b"  Unary Zbb     Any  "set every byte that has a bit set";
+    0xfff0707f 0x69805013 Rev8   "rev8"   Unary ZbbZbkb Rv32 "reverse the byte order";
+    0xfff0707f 0x6b805013 Rev8D  "rev8"   Unary ZbbZbkb Rv64 "reverse the byte order of a doubleword";
+    0xfff0707f 0x68705013 Brev8  "brev8"  Unary Zbkb    Any  "reverse the bits in each byte";
+    0xfff0707f 0x08f01013 Zip    "zip"    Unary Zbkb    Rv32 "interleave the two halves bit by bit";
+    0xfff0707f 0x08f05013 Unzip  "unzip"  Unary Zbkb    Rv32 "separate the odd and the even bits";
+    0xfc00707f 0x60005013 Rori   "rori"   Shift ZbbZbkb Any  "rotate right by an immediate";
+    0xfc00707f 0x48001013 Bclri  "bclri"  Shift Zbs     Any  "clear the bit an immediate names";
+    0xfc00707f 0x48005013 Bexti  "bexti"  Shift Zbs     Any  "extract the bit an immediate names";
+    0xfc00707f 0x68001013 Binvi  "binvi"  Shift Zbs     Any  "invert the bit an immediate names";
+    0xfc00707f 0x28001013 Bseti  "bseti"  Shift Zbs     Any  "set the bit an immediate names";
+
+    // -- custom-0: Hazard3's Xh3bextm (RP2350 datasheet §3.8.6.4) ------------
+    0xe200707f 0x0000000b H3Bextm  "h3.bextm"  Bextm  Xh3bextm Any "extract up to eight bits at a register's position";
+    0xe200707f 0x0000400b H3Bextmi "h3.bextmi" Bextmi Xh3bextm Any "extract up to eight bits at an immediate position";
 
     // -- AUIPC --------------------------------------------------------------
     0x0000007f 0x00000017 Auipc "auipc" U     I Any   "add an upper immediate to the PC";
@@ -344,6 +413,11 @@ isa! {
     0xfe00707f 0x0000101b Slliw "slliw" Shift I Rv64  "shift a word left logical by an immediate";
     0xfe00707f 0x0000501b Srliw "srliw" Shift I Rv64  "shift a word right logical by an immediate";
     0xfe00707f 0x4000501b Sraiw "sraiw" Shift I Rv64  "shift a word right arithmetic by an immediate";
+    0xfff0707f 0x6000101b Clzw   "clzw"    Unary Zbb     Rv64 "count leading zero bits of a word";
+    0xfff0707f 0x6010101b Ctzw   "ctzw"    Unary Zbb     Rv64 "count trailing zero bits of a word";
+    0xfff0707f 0x6020101b Cpopw  "cpopw"   Unary Zbb     Rv64 "count set bits of a word";
+    0xfe00707f 0x6000501b Roriw  "roriw"   Shift ZbbZbkb Rv64 "rotate a word right by an immediate";
+    0xfc00707f 0x0800101b SlliUw "slli.uw" Shift Zba     Rv64 "shift a zero-extended word left by an immediate";
 
     // -- STORE --------------------------------------------------------------
     0x0000707f 0x00000023 Sb    "sb"    Store I Any   "store a byte";
@@ -380,6 +454,11 @@ isa! {
     0xf800707f 0xe000302f AmomaxuD "amomaxu.d" Amo     A Rv64 "atomic unsigned maximum, doubleword";
 
     // -- OP -----------------------------------------------------------------
+    // Hazard3's two hints are `slt x0, x0, x0` and `slt x0, x0, x1`: exact
+    // encodings, so they sit ahead of the row they are special cases of. A
+    // core without Xh3power executes them as that `slt`, which writes `x0`.
+    0xffffffff 0x00002033 H3Block   "h3.block"   None Xh3power Any "sleep until an unblock signal or an interrupt";
+    0xffffffff 0x00102033 H3Unblock "h3.unblock" None Xh3power Any "post an unblock signal to the other processors";
     0xfe00707f 0x00000033 Add    "add"    R I Any "add";
     0xfe00707f 0x40000033 Sub    "sub"    R I Any "subtract";
     0xfe00707f 0x00001033 Sll    "sll"    R I Any "shift left logical";
@@ -398,6 +477,27 @@ isa! {
     0xfe00707f 0x02005033 Divu   "divu"   R M Any "divide, unsigned";
     0xfe00707f 0x02006033 Rem    "rem"    R M Any "remainder, signed";
     0xfe00707f 0x02007033 Remu   "remu"   R M Any "remainder, unsigned";
+    0xfe00707f 0x20002033 Sh1add "sh1add" R Zba     Any "shift left by one and add";
+    0xfe00707f 0x20004033 Sh2add "sh2add" R Zba     Any "shift left by two and add";
+    0xfe00707f 0x20006033 Sh3add "sh3add" R Zba     Any "shift left by three and add";
+    0xfe00707f 0x40007033 Andn   "andn"   R ZbbZbkb Any "AND with the complement of the second operand";
+    0xfe00707f 0x40006033 Orn    "orn"    R ZbbZbkb Any "OR with the complement of the second operand";
+    0xfe00707f 0x40004033 Xnor   "xnor"   R ZbbZbkb Any "exclusive-NOR";
+    0xfe00707f 0x0a006033 Max    "max"    R Zbb     Any "maximum, signed";
+    0xfe00707f 0x0a007033 Maxu   "maxu"   R Zbb     Any "maximum, unsigned";
+    0xfe00707f 0x0a004033 Min    "min"    R Zbb     Any "minimum, signed";
+    0xfe00707f 0x0a005033 Minu   "minu"   R Zbb     Any "minimum, unsigned";
+    0xfe00707f 0x60001033 Rol    "rol"    R ZbbZbkb Any "rotate left";
+    0xfe00707f 0x60005033 Ror    "ror"    R ZbbZbkb Any "rotate right";
+    0xfe00707f 0x48001033 Bclr   "bclr"   R Zbs     Any "clear the bit a register names";
+    0xfe00707f 0x48005033 Bext   "bext"   R Zbs     Any "extract the bit a register names";
+    0xfe00707f 0x68001033 Binv   "binv"   R Zbs     Any "invert the bit a register names";
+    0xfe00707f 0x28001033 Bset   "bset"   R Zbs     Any "set the bit a register names";
+    // `zext.h` is `pack rd, rs1, x0` on RV32, so it is in both extensions and
+    // ahead of the row it is a special case of.
+    0xfff0707f 0x08004033 ZextH  "zext.h" Unary ZbbZbkb Rv32 "zero-extend the low halfword";
+    0xfe00707f 0x08004033 Pack   "pack"   R Zbkb    Any "pack the low halves of two registers";
+    0xfe00707f 0x08007033 Packh  "packh"  R Zbkb    Any "pack the low bytes of two registers";
 
     // -- LUI ----------------------------------------------------------------
     0x0000007f 0x00000037 Lui   "lui"   U I Any "load an upper immediate";
@@ -413,6 +513,15 @@ isa! {
     0xfe00707f 0x0200503b Divuw "divuw" R M Rv64 "divide words, unsigned";
     0xfe00707f 0x0200603b Remw  "remw"  R M Rv64 "remainder of words, signed";
     0xfe00707f 0x0200703b Remuw "remuw" R M Rv64 "remainder of words, unsigned";
+    0xfe00707f 0x0800003b AddUw    "add.uw"    R Zba     Rv64 "add a zero-extended word";
+    0xfe00707f 0x2000203b Sh1addUw "sh1add.uw" R Zba     Rv64 "shift a zero-extended word left by one and add";
+    0xfe00707f 0x2000403b Sh2addUw "sh2add.uw" R Zba     Rv64 "shift a zero-extended word left by two and add";
+    0xfe00707f 0x2000603b Sh3addUw "sh3add.uw" R Zba     Rv64 "shift a zero-extended word left by three and add";
+    0xfe00707f 0x6000103b Rolw     "rolw"      R ZbbZbkb Rv64 "rotate a word left";
+    0xfe00707f 0x6000503b Rorw     "rorw"      R ZbbZbkb Rv64 "rotate a word right";
+    // `zext.h` on RV64 is `packw rd, rs1, x0`.
+    0xfff0707f 0x0800403b ZextHW   "zext.h"    Unary ZbbZbkb Rv64 "zero-extend the low halfword of a word";
+    0xfe00707f 0x0800403b Packw    "packw"     R Zbkb    Rv64 "pack the low halfwords of two registers into a word";
 
     // -- fused multiply-add -------------------------------------------------
     0x0600007f 0x00000043 FmaddS  "fmadd.s"  FpR4 F Any "fused multiply-add, single";
@@ -501,7 +610,31 @@ isa! {
     0x0000707f 0x00005073 Csrrwi "csrrwi" CsrImm Zicsr Any "read a CSR and write an immediate into it";
     0x0000707f 0x00006073 Csrrsi "csrrsi" CsrImm Zicsr Any "read a CSR and set the bits an immediate names";
     0x0000707f 0x00007073 Csrrci "csrrci" CsrImm Zicsr Any "read a CSR and clear the bits an immediate names";
+
+    // -- Zcmp, as the expansion of its 16-bit encodings ----------------------
+    // Not 32-bit instructions: see `ZCMP_OPCODE`. The halfword is in the top
+    // sixteen bits, so the masks are the Zc specification's shifted up.
+    0xff03007f 0xb802007f CmPush    "cm.push"    CmPush Zcmp Any "push ra and saved registers, and move the stack pointer down";
+    0xff03007f 0xba02007f CmPop     "cm.pop"     CmPush Zcmp Any "pop ra and saved registers, and move the stack pointer up";
+    0xff03007f 0xbc02007f CmPopretz "cm.popretz" CmPush Zcmp Any "pop, move the stack pointer up, zero a0 and return";
+    0xff03007f 0xbe02007f CmPopret  "cm.popret"  CmPush Zcmp Any "pop, move the stack pointer up and return";
+    0xfc63007f 0xac22007f CmMvsa01  "cm.mvsa01"  CmMv   Zcmp Any "copy a0 and a1 into two saved registers";
+    0xfc63007f 0xac62007f CmMva01s  "cm.mva01s"  CmMv   Zcmp Any "copy two saved registers into a0 and a1";
 }
+
+/// The opcode field of the pseudo-encoding a `Zcmp` instruction expands to.
+///
+/// Every other compressed instruction is an alias for one 32-bit instruction,
+/// which is what lets [`expand`] be the whole of `C`. A push or a pop is not:
+/// it is a sequence. So [`expand_with`] turns one into a word that no 32-bit
+/// instruction can be — the halfword in the top sixteen bits over the all-ones
+/// opcode, which Volume I reserves for encodings of 80 bits and more — and
+/// [`TABLE`] has rows for it, which is how the disassembler and the interpreter
+/// both get these from the one description like everything else.
+///
+/// [`decode`] refuses such a word, because one that was *fetched* as 32 bits
+/// is not an instruction; [`decode_expanded`] is the lookup that admits them.
+pub const ZCMP_OPCODE: u32 = 0x7f;
 
 /// Where each seven-bit opcode's rows start and end in [`TABLE`].
 ///
@@ -541,6 +674,16 @@ const fn build_index(table: &[Insn]) -> [(u16, u16); 128] {
 /// later, because on RV32 those encodings are simply not instructions.
 #[must_use]
 pub fn decode(word: u32, xlen: Xlen) -> Option<&'static Insn> {
+    if word & 0x7f == ZCMP_OPCODE {
+        return None;
+    }
+    decode_expanded(word, xlen)
+}
+
+/// [`decode`], for a word that may be what [`expand_with`] made of a
+/// compressed instruction: the `Zcmp` rows are admitted ([`ZCMP_OPCODE`]).
+#[must_use]
+pub fn decode_expanded(word: u32, xlen: Xlen) -> Option<&'static Insn> {
     let (first, last) = INDEX[(word & 0x7f) as usize];
     let mut i = first as usize;
     while i < last as usize {
@@ -601,8 +744,9 @@ struct Decoded {
 #[derive(Debug, Default)]
 pub struct DecodeCache {
     slots: Vec<Decoded>,
-    /// The width the remembered answers were computed for.
-    xlen: Option<Xlen>,
+    /// The width and the `Zc` selection the remembered answers were computed
+    /// for.
+    profile: Option<(Xlen, Zc)>,
 }
 
 impl DecodeCache {
@@ -615,15 +759,16 @@ impl DecodeCache {
     pub const fn new() -> DecodeCache {
         DecodeCache {
             slots: Vec::new(),
-            xlen: None,
+            profile: None,
         }
     }
 
-    /// The slot an encoding lives in, with the memo made ready for `xlen`.
+    /// The slot an encoding lives in, with the memo made ready for `xlen`
+    /// and `zc`.
     #[inline]
-    fn slot(&mut self, raw: u32, xlen: Xlen) -> &mut Decoded {
-        if self.xlen != Some(xlen) || self.slots.is_empty() {
-            self.reset(xlen);
+    fn slot(&mut self, raw: u32, xlen: Xlen, zc: Zc) -> &mut Decoded {
+        if self.profile != Some((xlen, zc)) || self.slots.is_empty() {
+            self.reset(xlen, zc);
         }
         // A multiplicative hash, so that the opcode and the register fields —
         // the bits that vary least and most — both reach the index.
@@ -631,7 +776,7 @@ impl DecodeCache {
         &mut self.slots[index]
     }
 
-    fn reset(&mut self, xlen: Xlen) {
+    fn reset(&mut self, xlen: Xlen, zc: Zc) {
         self.slots.clear();
         self.slots.resize(
             Self::SLOTS,
@@ -642,19 +787,35 @@ impl DecodeCache {
                 insn: None,
             },
         );
-        self.xlen = Some(xlen);
+        self.profile = Some((xlen, zc));
     }
 
     /// [`decode`], remembered.
     #[inline]
     pub fn decode(&mut self, word: u32, xlen: Xlen) -> Option<&'static Insn> {
-        let slot = self.slot(word, xlen);
+        if word & 0x7f == ZCMP_OPCODE {
+            return None;
+        }
+        self.decode_expanded(word, xlen)
+    }
+
+    /// [`decode_expanded`], remembered.
+    ///
+    /// A row does not depend on the `Zc` selection, so the memo is asked with
+    /// whichever one it already holds answers for.
+    #[inline]
+    pub fn decode_expanded(&mut self, word: u32, xlen: Xlen) -> Option<&'static Insn> {
+        let zc = match self.profile {
+            Some((_, zc)) => zc,
+            None => Zc::NONE,
+        };
+        let slot = self.slot(word, xlen, zc);
         if !(slot.asked == Asked::Word && slot.raw == word) {
             *slot = Decoded {
                 raw: word,
                 asked: Asked::Word,
                 word: None,
-                insn: decode(word, xlen),
+                insn: decode_expanded(word, xlen),
             };
         }
         slot.insn
@@ -663,13 +824,19 @@ impl DecodeCache {
     /// [`expand`], remembered.
     #[inline]
     pub fn expand(&mut self, half: u16, xlen: Xlen) -> Option<u32> {
+        self.expand_with(half, xlen, Zc::NONE)
+    }
+
+    /// [`expand_with`], remembered.
+    #[inline]
+    pub fn expand_with(&mut self, half: u16, xlen: Xlen, zc: Zc) -> Option<u32> {
         let raw = u32::from(half);
-        let slot = self.slot(raw, xlen);
+        let slot = self.slot(raw, xlen, zc);
         if !(slot.asked == Asked::Half && slot.raw == raw) {
             *slot = Decoded {
                 raw,
                 asked: Asked::Half,
-                word: expand(half, xlen),
+                word: expand_with(half, xlen, zc),
                 insn: None,
             };
         }
@@ -728,6 +895,15 @@ pub const fn shamt(word: u32) -> u32 {
 #[must_use]
 pub const fn csr(word: u32) -> u32 {
     word >> 20
+}
+
+/// How many bits a Hazard3 `h3.bextm`/`h3.bextmi` extracts: one to eight,
+/// from the three-bit size field at bits 28:26 (RP2350 datasheet, tables 379
+/// and 380).
+#[inline]
+#[must_use]
+pub const fn h3_nbits(word: u32) -> u32 {
+    ((word >> 26) & 7) + 1
 }
 
 /// The `aq` (acquire) ordering bit of an atomic.
@@ -814,11 +990,76 @@ pub struct CInsn {
     pub bits: u16,
     /// Which register widths it exists on.
     pub width: Width,
+    /// Which of the compressed extensions it belongs to.
+    pub ext: CExt,
+}
+
+/// Which extension a 16-bit encoding belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CExt {
+    /// The `C` extension proper (`Zca`, and the float loads and stores).
+    C,
+    /// `Zcb`: byte and halfword loads and stores, extensions, `not`, `mul`.
+    Zcb,
+    /// `Zcmp`: push, pop and double move. It takes the encodings `C` gives
+    /// the stack-relative double-precision store, so a core has one or the
+    /// other.
+    Zcmp,
+}
+
+impl CExt {
+    /// The name as an ISA string spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            CExt::C => "c",
+            CExt::Zcb => "zcb",
+            CExt::Zcmp => "zcmp",
+        }
+    }
+}
+
+/// Which of the `Zc` extensions beyond `C` a core decodes.
+///
+/// What [`expand_with`] and [`decode_compressed_with`] need to know and
+/// [`expand`] does not: the same sixteen bits are `c.fsdsp` on a core with
+/// `C` and `D` and `cm.push` on one with `Zcmp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Zc {
+    /// `Zcb` is implemented.
+    pub zcb: bool,
+    /// `Zcmp` is implemented.
+    pub zcmp: bool,
+}
+
+impl Zc {
+    /// `C` alone.
+    pub const NONE: Zc = Zc {
+        zcb: false,
+        zcmp: false,
+    };
+
+    /// Both: what a Hazard3 decodes.
+    pub const ALL: Zc = Zc {
+        zcb: true,
+        zcmp: true,
+    };
+
+    /// Whether a row of `ext` decodes under this selection.
+    #[inline]
+    #[must_use]
+    pub const fn allows(self, ext: CExt) -> bool {
+        match ext {
+            CExt::C => true,
+            CExt::Zcb => self.zcb,
+            CExt::Zcmp => self.zcmp,
+        }
+    }
 }
 
 /// Declare the compressed operation enum and its table from one list of rows.
 macro_rules! rvc {
-    ($($mask:literal $bits:literal $op:ident $mn:literal $width:ident $summary:literal;)*) => {
+    ($($mask:literal $bits:literal $op:ident $mn:literal $width:ident $ext:ident $summary:literal;)*) => {
         /// One compressed operation.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[non_exhaustive]
@@ -851,65 +1092,103 @@ macro_rules! rvc {
         /// Order is load-bearing where two rows overlap: `c.addi16sp` is
         /// `c.lui` with `rd = x2`, and `c.jr`/`c.jalr` are `c.mv`/`c.add` with
         /// `rs2 = x0`, so the specific row is written first and [`decode_compressed`]
-        /// takes the first match.
+        /// takes the first match. The `Zcb` and `Zcmp` rows come first for the
+        /// same reason: where one overlaps a `C` row it is the one a core
+        /// that implements it decodes, and a core that does not skips it.
         pub static CTABLE: &[CInsn] = &[
-            $(CInsn { op: COp::$op, mask: $mask, bits: $bits, width: Width::$width },)*
+            $(CInsn {
+                op: COp::$op,
+                mask: $mask,
+                bits: $bits,
+                width: Width::$width,
+                ext: CExt::$ext,
+            },)*
         ];
     };
 }
 
 rvc! {
+    // -- Zcb (Zc 1.0.4, "Zcb") ------------------------------------------------
+    0xfc03 0x8000 CLbu      "c.lbu"      Any  Zcb "load a zero-extended byte";
+    0xfc43 0x8400 CLhu      "c.lhu"      Any  Zcb "load a zero-extended halfword";
+    0xfc43 0x8440 CLh       "c.lh"       Any  Zcb "load a sign-extended halfword";
+    0xfc03 0x8800 CSb       "c.sb"       Any  Zcb "store a byte";
+    0xfc43 0x8c00 CSh       "c.sh"       Any  Zcb "store a halfword";
+    0xfc7f 0x9c61 CZextB    "c.zext.b"   Any  Zcb "zero-extend the low byte in place";
+    0xfc7f 0x9c65 CSextB    "c.sext.b"   Any  Zcb "sign-extend the low byte in place";
+    0xfc7f 0x9c69 CZextH    "c.zext.h"   Any  Zcb "zero-extend the low halfword in place";
+    0xfc7f 0x9c6d CSextH    "c.sext.h"   Any  Zcb "sign-extend the low halfword in place";
+    0xfc7f 0x9c71 CZextW    "c.zext.w"   Rv64 Zcb "zero-extend the low word in place";
+    0xfc7f 0x9c75 CNot      "c.not"      Any  Zcb "complement in place";
+    0xfc63 0x9c41 CMul      "c.mul"      Any  Zcb "multiply in place";
+
+    // -- Zcmp (Zc 1.0.4, "Zcmp") ----------------------------------------------
+    0xff03 0xb802 CmPush    "cm.push"    Any  Zcmp "push ra and saved registers";
+    0xff03 0xba02 CmPop     "cm.pop"     Any  Zcmp "pop ra and saved registers";
+    0xff03 0xbc02 CmPopretz "cm.popretz" Any  Zcmp "pop, zero a0 and return";
+    0xff03 0xbe02 CmPopret  "cm.popret"  Any  Zcmp "pop and return";
+    0xfc63 0xac22 CmMvsa01  "cm.mvsa01"  Any  Zcmp "copy a0 and a1 into two saved registers";
+    0xfc63 0xac62 CmMva01s  "cm.mva01s"  Any  Zcmp "copy two saved registers into a0 and a1";
+
     // -- quadrant 0 ---------------------------------------------------------
-    0xe003 0x0000 CAddi4spn "c.addi4spn" Any  "add a scaled immediate to the stack pointer";
-    0xe003 0x2000 CFld      "c.fld"      Any  "load a double";
-    0xe003 0x4000 CLw       "c.lw"       Any  "load a word";
-    0xe003 0x6000 CFlw      "c.flw"      Rv32 "load a single";
-    0xe003 0x6000 CLd       "c.ld"       Rv64 "load a doubleword";
-    0xe003 0xa000 CFsd      "c.fsd"      Any  "store a double";
-    0xe003 0xc000 CSw       "c.sw"       Any  "store a word";
-    0xe003 0xe000 CFsw      "c.fsw"      Rv32 "store a single";
-    0xe003 0xe000 CSd       "c.sd"       Rv64 "store a doubleword";
+    0xe003 0x0000 CAddi4spn "c.addi4spn" Any  C "add a scaled immediate to the stack pointer";
+    0xe003 0x2000 CFld      "c.fld"      Any  C "load a double";
+    0xe003 0x4000 CLw       "c.lw"       Any  C "load a word";
+    0xe003 0x6000 CFlw      "c.flw"      Rv32 C "load a single";
+    0xe003 0x6000 CLd       "c.ld"       Rv64 C "load a doubleword";
+    0xe003 0xa000 CFsd      "c.fsd"      Any  C "store a double";
+    0xe003 0xc000 CSw       "c.sw"       Any  C "store a word";
+    0xe003 0xe000 CFsw      "c.fsw"      Rv32 C "store a single";
+    0xe003 0xe000 CSd       "c.sd"       Rv64 C "store a doubleword";
 
     // -- quadrant 1 ---------------------------------------------------------
-    0xe003 0x0001 CAddi     "c.addi"     Any  "add an immediate in place";
-    0xe003 0x2001 CJal      "c.jal"      Rv32 "jump and link to x1";
-    0xe003 0x2001 CAddiw    "c.addiw"    Rv64 "add an immediate to a word in place";
-    0xe003 0x4001 CLi       "c.li"       Any  "load an immediate";
-    0xef83 0x6101 CAddi16sp "c.addi16sp" Any  "add a scaled immediate to the stack pointer in place";
-    0xe003 0x6001 CLui      "c.lui"      Any  "load an upper immediate";
-    0xec03 0x8001 CSrli     "c.srli"     Any  "shift right logical in place";
-    0xec03 0x8401 CSrai     "c.srai"     Any  "shift right arithmetic in place";
-    0xec03 0x8801 CAndi     "c.andi"     Any  "AND with an immediate in place";
-    0xfc63 0x8c01 CSub      "c.sub"      Any  "subtract in place";
-    0xfc63 0x8c21 CXor      "c.xor"      Any  "exclusive-OR in place";
-    0xfc63 0x8c41 COr       "c.or"       Any  "OR in place";
-    0xfc63 0x8c61 CAnd      "c.and"      Any  "AND in place";
-    0xfc63 0x9c01 CSubw     "c.subw"     Rv64 "subtract words in place";
-    0xfc63 0x9c21 CAddw     "c.addw"     Rv64 "add words in place";
-    0xe003 0xa001 CJ        "c.j"        Any  "jump";
-    0xe003 0xc001 CBeqz     "c.beqz"     Any  "branch if zero";
-    0xe003 0xe001 CBnez     "c.bnez"     Any  "branch if not zero";
+    0xe003 0x0001 CAddi     "c.addi"     Any  C "add an immediate in place";
+    0xe003 0x2001 CJal      "c.jal"      Rv32 C "jump and link to x1";
+    0xe003 0x2001 CAddiw    "c.addiw"    Rv64 C "add an immediate to a word in place";
+    0xe003 0x4001 CLi       "c.li"       Any  C "load an immediate";
+    0xef83 0x6101 CAddi16sp "c.addi16sp" Any  C "add a scaled immediate to the stack pointer in place";
+    0xe003 0x6001 CLui      "c.lui"      Any  C "load an upper immediate";
+    0xec03 0x8001 CSrli     "c.srli"     Any  C "shift right logical in place";
+    0xec03 0x8401 CSrai     "c.srai"     Any  C "shift right arithmetic in place";
+    0xec03 0x8801 CAndi     "c.andi"     Any  C "AND with an immediate in place";
+    0xfc63 0x8c01 CSub      "c.sub"      Any  C "subtract in place";
+    0xfc63 0x8c21 CXor      "c.xor"      Any  C "exclusive-OR in place";
+    0xfc63 0x8c41 COr       "c.or"       Any  C "OR in place";
+    0xfc63 0x8c61 CAnd      "c.and"      Any  C "AND in place";
+    0xfc63 0x9c01 CSubw     "c.subw"     Rv64 C "subtract words in place";
+    0xfc63 0x9c21 CAddw     "c.addw"     Rv64 C "add words in place";
+    0xe003 0xa001 CJ        "c.j"        Any  C "jump";
+    0xe003 0xc001 CBeqz     "c.beqz"     Any  C "branch if zero";
+    0xe003 0xe001 CBnez     "c.bnez"     Any  C "branch if not zero";
 
     // -- quadrant 2 ---------------------------------------------------------
-    0xe003 0x0002 CSlli     "c.slli"     Any  "shift left logical in place";
-    0xe003 0x2002 CFldsp    "c.fldsp"    Any  "load a double from the stack";
-    0xe003 0x4002 CLwsp     "c.lwsp"     Any  "load a word from the stack";
-    0xe003 0x6002 CFlwsp    "c.flwsp"    Rv32 "load a single from the stack";
-    0xe003 0x6002 CLdsp     "c.ldsp"     Rv64 "load a doubleword from the stack";
-    0xf07f 0x8002 CJr       "c.jr"       Any  "jump to a register";
-    0xf003 0x8002 CMv       "c.mv"       Any  "copy a register";
-    0xffff 0x9002 CEbreak   "c.ebreak"   Any  "return control to the debugger";
-    0xf07f 0x9002 CJalr     "c.jalr"     Any  "jump to a register and link to x1";
-    0xf003 0x9002 CAdd      "c.add"      Any  "add in place";
-    0xe003 0xa002 CFsdsp    "c.fsdsp"    Any  "store a double to the stack";
-    0xe003 0xc002 CSwsp     "c.swsp"     Any  "store a word to the stack";
-    0xe003 0xe002 CFswsp    "c.fswsp"    Rv32 "store a single to the stack";
-    0xe003 0xe002 CSdsp     "c.sdsp"     Rv64 "store a doubleword to the stack";
+    0xe003 0x0002 CSlli     "c.slli"     Any  C "shift left logical in place";
+    0xe003 0x2002 CFldsp    "c.fldsp"    Any  C "load a double from the stack";
+    0xe003 0x4002 CLwsp     "c.lwsp"     Any  C "load a word from the stack";
+    0xe003 0x6002 CFlwsp    "c.flwsp"    Rv32 C "load a single from the stack";
+    0xe003 0x6002 CLdsp     "c.ldsp"     Rv64 C "load a doubleword from the stack";
+    0xf07f 0x8002 CJr       "c.jr"       Any  C "jump to a register";
+    0xf003 0x8002 CMv       "c.mv"       Any  C "copy a register";
+    0xffff 0x9002 CEbreak   "c.ebreak"   Any  C "return control to the debugger";
+    0xf07f 0x9002 CJalr     "c.jalr"     Any  C "jump to a register and link to x1";
+    0xf003 0x9002 CAdd      "c.add"      Any  C "add in place";
+    0xe003 0xa002 CFsdsp    "c.fsdsp"    Any  C "store a double to the stack";
+    0xe003 0xc002 CSwsp     "c.swsp"     Any  C "store a word to the stack";
+    0xe003 0xe002 CFswsp    "c.fswsp"    Rv32 C "store a single to the stack";
+    0xe003 0xe002 CSdsp     "c.sdsp"     Rv64 C "store a doubleword to the stack";
 }
 
-/// Decode a compressed instruction, or `None` if nothing matches.
+/// Decode a compressed instruction of the `C` extension, or `None` if nothing
+/// matches.
 #[must_use]
 pub fn decode_compressed(half: u16, xlen: Xlen) -> Option<&'static CInsn> {
+    decode_compressed_with(half, xlen, Zc::NONE)
+}
+
+/// Decode a compressed instruction on a core that implements `zc` as well as
+/// `C`, or `None` if nothing matches.
+#[must_use]
+pub fn decode_compressed_with(half: u16, xlen: Xlen, zc: Zc) -> Option<&'static CInsn> {
     // The all-zero halfword is defined as permanently illegal, which is what
     // makes a run into zeroed memory stop rather than execute.
     if half == 0 {
@@ -917,7 +1196,73 @@ pub fn decode_compressed(half: u16, xlen: Xlen) -> Option<&'static CInsn> {
     }
     CTABLE
         .iter()
-        .find(|c| half & c.mask == c.bits && c.width.allows(xlen))
+        .find(|c| half & c.mask == c.bits && c.width.allows(xlen) && zc.allows(c.ext))
+}
+
+/// The registers a `Zcmp` push or pop names, lowest-numbered first, for the
+/// four-bit `rlist` field — or `None` for the reserved values below 4.
+///
+/// Zc 1.0.4, "Zcmp": 4 is `{ra}`, 5 `{ra, s0}`, and each value above adds the
+/// next saved register, except that 15 adds both `s10` and `s11` — there is no
+/// encoding for `{ra, s0-s10}`.
+#[must_use]
+pub const fn zcmp_registers(rlist: u32) -> Option<&'static [u8]> {
+    /// `ra`, then `s0`..`s11` by register number.
+    const LIST: [u8; 13] = [1, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
+    let n = match rlist {
+        4..=14 => rlist as usize - 3,
+        15 => 13,
+        _ => return None,
+    };
+    Some(LIST.split_at(n).0)
+}
+
+/// How far a `Zcmp` push or pop moves the stack pointer, in bytes: the
+/// frame the register list needs rounded up to sixteen, plus sixteen times
+/// the two-bit `spimm` field.
+///
+/// Zc 1.0.4's `stack_adj_base` table, which is that rounding written out:
+/// 16, 32, 48 or 64 on RV32 and 16 to 112 on RV64.
+#[must_use]
+pub const fn zcmp_stack_adj(rlist: u32, spimm: u32, xlen: Xlen) -> u64 {
+    let count: u64 = match rlist {
+        15 => 13,
+        n => n.saturating_sub(3) as u64,
+    };
+    let bytes: u64 = match xlen {
+        Xlen::Rv32 => 4,
+        Xlen::Rv64 => 8,
+    };
+    (count * bytes).div_ceil(16) * 16 + (spimm as u64 & 3) * 16
+}
+
+/// The `rlist` field of an expanded `Zcmp` push or pop ([`ZCMP_OPCODE`]).
+#[inline]
+#[must_use]
+pub const fn zcmp_rlist(word: u32) -> u32 {
+    (word >> 20) & 15
+}
+
+/// The `spimm` field of an expanded `Zcmp` push or pop.
+#[inline]
+#[must_use]
+pub const fn zcmp_spimm(word: u32) -> u32 {
+    (word >> 18) & 3
+}
+
+/// The two saved registers an expanded `cm.mvsa01` or `cm.mva01s` names, as
+/// register numbers: `r1s'` and `r2s'`.
+///
+/// The three-bit fields count `s0`, `s1`, then `s2`..`s7`, which are not
+/// consecutive register numbers.
+#[inline]
+#[must_use]
+pub const fn zcmp_sregs(word: u32) -> (u32, u32) {
+    const fn sreg(field: u32) -> u32 {
+        let field = field & 7;
+        if field < 2 { field + 8 } else { field + 16 }
+    }
+    (sreg(word >> 23), sreg(word >> 18))
 }
 
 /// A three-bit compressed register field, which names `x8`..`x15`.
@@ -1021,7 +1366,18 @@ const fn make_u(opcode: u32, rd: u32, imm: i64) -> u32 {
 /// which raise an illegal-instruction exception.
 #[must_use]
 pub fn expand(half: u16, xlen: Xlen) -> Option<u32> {
-    let insn = decode_compressed(half, xlen)?;
+    expand_with(half, xlen, Zc::NONE)
+}
+
+/// [`expand`], on a core that implements `zc` as well as `C`.
+///
+/// A `Zcb` instruction expands to the base, `M` or `Zbb` instruction it
+/// aliases, so the extension that instruction needs is checked where every
+/// other is. A `Zcmp` instruction expands to its own row under
+/// [`ZCMP_OPCODE`], because it aliases nothing.
+#[must_use]
+pub fn expand_with(half: u16, xlen: Xlen, zc: Zc) -> Option<u32> {
+    let insn = decode_compressed_with(half, xlen, zc)?;
     let h = half as u32;
     // Immediate scrambles, transcribed from the RVC format figures. Each one
     // is named for the instruction group that uses it.
@@ -1029,6 +1385,54 @@ pub fn expand(half: u16, xlen: Xlen) -> Option<u32> {
     let bits = |hi: u32, lo: u32| (h >> lo) & ((1 << (hi - lo + 1)) - 1);
 
     let word = match insn.op {
+        // Zc 1.0.4: `uimm[0|1]` at bits 6:5 for the byte forms, `uimm[1]` at
+        // bit 5 for the halfword ones.
+        COp::CLbu => {
+            let imm = (bit(5) << 1) | bit(6);
+            make_i(0x03, crs2(half), 4, crs1(half), i64::from(imm))
+        }
+        COp::CLhu | COp::CLh => {
+            let funct3 = if insn.op == COp::CLhu { 5 } else { 1 };
+            make_i(0x03, crs2(half), funct3, crs1(half), i64::from(bit(5) << 1))
+        }
+        COp::CSb => {
+            let imm = (bit(5) << 1) | bit(6);
+            make_s(0x23, 0, crs1(half), crs2(half), i64::from(imm))
+        }
+        COp::CSh => make_s(0x23, 1, crs1(half), crs2(half), i64::from(bit(5) << 1)),
+        COp::CZextB => make_i(0x13, crs1(half), 7, crs1(half), 0xff),
+        // `sext.b`, `sext.h` (Zbb): funct12 in the immediate field.
+        COp::CSextB => make_i(0x13, crs1(half), 1, crs1(half), 0x604),
+        COp::CSextH => make_i(0x13, crs1(half), 1, crs1(half), 0x605),
+        // `zext.h` (Zbb) is `pack`/`packw` with a zero second operand.
+        COp::CZextH => {
+            let opcode = if matches!(xlen, Xlen::Rv32) {
+                0x33
+            } else {
+                0x3b
+            };
+            make_r(opcode, crs1(half), 4, crs1(half), 0, 0x04)
+        }
+        // `add.uw rd, rd, x0` (Zba).
+        COp::CZextW => make_r(0x3b, crs1(half), 0, crs1(half), 0, 0x04),
+        COp::CNot => make_i(0x13, crs1(half), 4, crs1(half), -1),
+        COp::CMul => make_r(0x33, crs1(half), 0, crs1(half), crs2(half), 0x01),
+        COp::CmPush | COp::CmPop | COp::CmPopretz | COp::CmPopret => {
+            // `rlist` values below 4 are reserved (on RV32E-less cores, all
+            // of them).
+            if bits(7, 4) < 4 {
+                return None;
+            }
+            (h << 16) | ZCMP_OPCODE
+        }
+        COp::CmMvsa01 | COp::CmMva01s => {
+            // Zc 1.0.4: `cm.mvsa01` with `r1s' == r2s'` is reserved, as the
+            // two copies would land in one register.
+            if insn.op == COp::CmMvsa01 && bits(9, 7) == bits(4, 2) {
+                return None;
+            }
+            (h << 16) | ZCMP_OPCODE
+        }
         COp::CAddi4spn => {
             let imm = (bits(12, 11) << 4) | (bits(10, 7) << 6) | (bit(6) << 2) | (bit(5) << 3);
             if imm == 0 {
@@ -1279,11 +1683,19 @@ mod tests {
 
     #[test]
     fn mnemonics_are_unique() {
-        let mut seen: Vec<&str> = Op::ALL.iter().map(|o| o.mnemonic()).collect();
-        seen.sort_unstable();
-        let before = seen.len();
-        seen.dedup();
-        assert_eq!(before, seen.len(), "a mnemonic is used twice");
+        // At one width: `rev8` and `zext.h` are each one mnemonic with a
+        // different encoding on RV32 and on RV64, which is two rows.
+        for xlen in [Xlen::Rv32, Xlen::Rv64] {
+            let mut seen: Vec<&str> = TABLE
+                .iter()
+                .filter(|i| i.width.allows(xlen))
+                .map(|i| i.op.mnemonic())
+                .collect();
+            seen.sort_unstable();
+            let before = seen.len();
+            seen.dedup();
+            assert_eq!(before, seen.len(), "a mnemonic is used twice on {xlen}");
+        }
     }
 
     #[test]

@@ -25,11 +25,26 @@
 //! section, which is a deadlock under `native-std` and a panic under `single`
 //! (`ROADMAP.md` §4.7). The 6502's interrupt pins are the same shape for the
 //! same reason.
+//!
+//! # Hazard3
+//!
+//! [`Part::Hazard3`] is the processor Raspberry Pi puts in the RP2350, and it
+//! differs from the generic hart in implementation-defined corners only: which
+//! bits of which register hold a value, the identification registers, a PMP
+//! with a 32-byte granule and three hardwired regions, and four custom
+//! extensions. The sources are the **RP2350 datasheet**, §3.8 — §3.8.9 lists
+//! every CSR with its fields and reset values, §3.8.6 the custom extensions —
+//! and, where the datasheet does not say, the **Hazard3 RTL** (Luke Wren,
+//! Apache-2.0, github.com/Wren6991/Hazard3: `hazard3_csr.v`,
+//! `hazard3_irq_ctrl.v`, `hazard3_pmp.v`, `hazard3_power_ctrl.v`), read as
+//! hardware documentation: nothing of it is transcribed. Each rule taken from
+//! the RTL rather than the datasheet says so where it is applied.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::core::sync::{AtomicBool, AtomicU64, Ordering};
+use crate::core::sched::TickCursor;
+use crate::core::sync::{self, AtomicBool, AtomicU64, LockRank, Ordering};
 
 use super::isa::Xlen;
 
@@ -346,6 +361,25 @@ pub mod num {
     pub const MIMPID: u32 = 0xf13;
     /// Hart identity.
     pub const MHARTID: u32 = 0xf14;
+    /// Pointer to the configuration data structure.
+    pub const MCONFIGPTR: u32 = 0xf15;
+
+    /// Hazard3 Xh3pmpm: which PMP regions apply to M-mode without a lock.
+    pub const PMPCFGM0: u32 = 0xbd0;
+    /// Hazard3 Xh3irq: the external interrupt enable array.
+    pub const MEIEA: u32 = 0xbe0;
+    /// Hazard3 Xh3irq: the external interrupt pending array.
+    pub const MEIPA: u32 = 0xbe1;
+    /// Hazard3 Xh3irq: the external interrupt force array.
+    pub const MEIFA: u32 = 0xbe2;
+    /// Hazard3 Xh3irq: the external interrupt priority array.
+    pub const MEIPRA: u32 = 0xbe3;
+    /// Hazard3 Xh3irq: the next external interrupt.
+    pub const MEINEXT: u32 = 0xbe4;
+    /// Hazard3 Xh3irq: the external interrupt context.
+    pub const MEICONTEXT: u32 = 0xbe5;
+    /// Hazard3 Xh3power: sleep control.
+    pub const MSLEEP: u32 = 0xbf0;
 }
 
 /// The canonical name of a CSR number, for the disassembler and the monitor.
@@ -410,6 +444,15 @@ pub fn csr_name(number: u32) -> Option<&'static str> {
         num::MARCHID => "marchid",
         num::MIMPID => "mimpid",
         num::MHARTID => "mhartid",
+        num::MCONFIGPTR => "mconfigptr",
+        num::PMPCFGM0 => "pmpcfgm0",
+        num::MEIEA => "meiea",
+        num::MEIPA => "meipa",
+        num::MEIFA => "meifa",
+        num::MEIPRA => "meipra",
+        num::MEINEXT => "meinext",
+        num::MEICONTEXT => "meicontext",
+        num::MSLEEP => "msleep",
         _ => return None,
     };
     Some(name)
@@ -439,6 +482,43 @@ pub struct MipWrite {
     pub bits: u64,
 }
 
+/// A coupled hart's way to the scheduler, and the inputs it is holding back.
+///
+/// The same arrangement as `cpu::arm::v7m`'s input lines, for the same
+/// reason, and `core::sched::TickCursor::couple` has the rules: the
+/// deterministic scheduler runs one runnable at a time, so a wire another
+/// hart drives part-way through *its* turn would reach this one — whose turn
+/// comes next, from where the round began — before, in guest time, it was
+/// driven. While this hart waits for its turn the scheduler says *hold*; the
+/// write goes to [`Held`], the driving hart ends the round at that
+/// instruction, and the held levels are let go as the round closes
+/// ([`Lines::release`]).
+///
+/// What is held is where each input *stands*, not the writes that got it
+/// there: the waiting hart may, in the turn it then takes, read the register
+/// that lowers the line again, and a queued "raise" replayed after that would
+/// leave the input high with nothing driving it.
+#[derive(Debug, Default)]
+struct Gate {
+    cursor: Option<TickCursor>,
+    held: Option<Held>,
+}
+
+/// The inputs as their drivers have them, while what the hart samples is
+/// behind ([`Gate`]).
+#[derive(Debug)]
+struct Held {
+    /// The stored `mip` word, controller's supervisor line and all.
+    mip: u64,
+    /// The external interrupt levels.
+    irq: u64,
+    /// An unblock pulse to latch. The latch is the hart's to take, so only
+    /// the edge is kept.
+    unblock: bool,
+    /// A reset request to latch, likewise.
+    reset: bool,
+}
+
 /// The interrupt and reset inputs, kept outside the execution lock.
 ///
 /// Atomics rather than fields under the mutex, for the reason `core::device`'s
@@ -454,6 +534,30 @@ pub struct Lines {
     mip: AtomicU64,
     /// A reset assertion nobody has acted on yet.
     reset_req: AtomicBool,
+    /// The levels of the external interrupt inputs of an Xh3irq controller,
+    /// one bit per line ([`Lines::set_irq`]). Unused by a hart without one.
+    irq: AtomicU64,
+    /// An `h3.unblock` pulse that arrived on the unblock input and has not
+    /// been taken yet ([`Lines::set_unblock`]).
+    unblock: AtomicBool,
+    /// How many times an input above has been written, modulo 2⁶⁴: what lets
+    /// a run loop that holds a sample know it still stands
+    /// ([`Lines::version`]).
+    version: AtomicU64,
+    /// Whether the hart is coupled to the other runnables on its board
+    /// ([`Lines::couple`]): one load on every write, and all an uncoupled
+    /// hart pays.
+    coupled: AtomicBool,
+    /// What a coupled hart's inputs are being held back with.
+    gate: sync::Mutex<Gate>,
+    /// For a coupled hart that is asleep: the `mip` bits whose rising would
+    /// wake it, as of the last time the scheduler asked
+    /// ([`Lines::set_wakes`]).
+    wake_mip: AtomicU64,
+    /// Likewise the external interrupt inputs whose rising would.
+    wake_irq: AtomicU64,
+    /// Likewise whether an unblock signal would: the hart is in `h3.block`.
+    wake_unblock: AtomicBool,
     /// Traps taken, for the `exc` trace channel ([`Lines::count_trap`]).
     ///
     /// Here rather than on the hart because this is the one piece of wiring
@@ -470,6 +574,14 @@ impl Default for Lines {
         Lines {
             mip: AtomicU64::new(0),
             reset_req: AtomicBool::new(false),
+            irq: AtomicU64::new(0),
+            unblock: AtomicBool::new(false),
+            version: AtomicU64::new(0),
+            coupled: AtomicBool::new(false),
+            gate: sync::Mutex::with_rank(LockRank::LEAF, Gate::default()),
+            wake_mip: AtomicU64::new(0),
+            wake_irq: AtomicU64::new(0),
+            wake_unblock: AtomicBool::new(false),
             exceptions: crate::core::trace::Exceptions::new(Lines::TRAP_CODES),
         }
     }
@@ -563,12 +675,177 @@ impl Lines {
     /// For `SEI` that is the controller's line, not the software-writable
     /// bit; for every other bit the two are the same thing.
     pub fn set_pending(&self, mask: u64, asserted: bool) {
+        let wakes = asserted && mask & self.wake_mip.load(Ordering::Relaxed) != 0;
         let mask = (mask & !irq::SEI) | ((mask & irq::SEI) << Self::SEIP_LINE_SHIFT);
+        if self.defer(wakes, |held| {
+            if asserted {
+                held.mip |= mask;
+            } else {
+                held.mip &= !mask;
+            }
+        }) {
+            return;
+        }
         if asserted {
             self.mip.fetch_or(mask, Ordering::AcqRel);
         } else {
             self.mip.fetch_and(!mask, Ordering::AcqRel);
         }
+        self.touch();
+    }
+
+    /// Couple these inputs to the scheduler through `cursor`: from here on a
+    /// write is held back whenever `cursor` says so ([`Gate`]).
+    pub(super) fn couple(&self, cursor: &TickCursor) {
+        self.gate.lock().cursor = Some(cursor.clone());
+        self.coupled.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a write to an input is to be kept from the hart for now, and
+    /// if there is a [`Held`] to keep it in — one already there, or one begun
+    /// because the scheduler says to hold — put it there with `apply`.
+    ///
+    /// `false` means the caller applies the write to what the hart samples,
+    /// which it does for every write of an uncoupled hart and for a coupled
+    /// one's whenever the scheduler is not holding its inputs back.
+    ///
+    /// `wakes` is whether the write could end the hart's sleep
+    /// (`TickCursor::hold_input`).
+    #[inline]
+    fn defer(&self, wakes: bool, apply: impl FnOnce(&mut Held)) -> bool {
+        if !self.coupled.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.defer_coupled(wakes, apply)
+    }
+
+    fn defer_coupled(&self, wakes: bool, apply: impl FnOnce(&mut Held)) -> bool {
+        let mut gate = self.gate.lock();
+        let hold = gate.cursor.as_ref().is_some_and(|c| c.hold_input(wakes));
+        if gate.held.is_none() {
+            if !hold {
+                return false;
+            }
+            gate.held = Some(Held {
+                mip: self.mip.load(Ordering::Acquire),
+                irq: self.irq.load(Ordering::Acquire),
+                unblock: false,
+                reset: false,
+            });
+        }
+        if let Some(held) = gate.held.as_mut() {
+            apply(held);
+        }
+        hold
+    }
+
+    /// Show the hart the inputs that were held back ([`Gate`]): the
+    /// scheduler's call, as the round they were held in closes.
+    pub(super) fn release(&self) {
+        let Some(held) = self.gate.lock().held.take() else {
+            return;
+        };
+        self.mip.store(held.mip, Ordering::Release);
+        self.irq.store(held.irq, Ordering::Release);
+        if held.unblock {
+            self.unblock.store(true, Ordering::Release);
+        }
+        if held.reset {
+            self.reset_req.store(true, Ordering::Release);
+        }
+        self.touch();
+    }
+
+    /// Record that an input was written. Always after the write, so that a
+    /// reader who sees the new count sees the new value too.
+    #[inline]
+    fn touch(&self) {
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// The count of writes to the inputs: unchanged since a sample means the
+    /// sample still stands. On one thread, which is the deterministic
+    /// scheduler, that is exact; `cpu::arm::v7m::Lines::version` has the
+    /// argument for the other case.
+    #[inline]
+    pub(super) fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// Drive external interrupt input `line` of an Xh3irq controller.
+    ///
+    /// A level, as every RP2350 interrupt is: `meipa` shows it for as long as
+    /// the peripheral asserts it (RP2350 datasheet §3.8.6.1.2).
+    pub fn set_irq(&self, line: u32, asserted: bool) {
+        if line >= 64 {
+            return;
+        }
+        let bit = 1u64 << line;
+        let wakes = asserted && self.wake_irq.load(Ordering::Relaxed) & bit != 0;
+        if self.defer(wakes, |held| {
+            if asserted {
+                held.irq |= bit;
+            } else {
+                held.irq &= !bit;
+            }
+        }) {
+            return;
+        }
+        if asserted {
+            self.irq.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            self.irq.fetch_and(!bit, Ordering::AcqRel);
+        }
+        self.touch();
+    }
+
+    /// The external interrupt input levels, one bit per line.
+    #[inline]
+    #[must_use]
+    pub fn irq(&self) -> u64 {
+        self.irq.load(Ordering::Acquire)
+    }
+
+    /// Replace the external interrupt levels: a snapshot restore.
+    pub(super) fn set_all_irq(&self, levels: u64) {
+        self.irq.store(levels, Ordering::Release);
+        self.touch();
+    }
+
+    /// Latch a pulse on the unblock input (RP2350 datasheet §3.4): the
+    /// other processor, or this one, executed `h3.unblock`.
+    pub fn set_unblock(&self) {
+        let wakes = self.wake_unblock.load(Ordering::Relaxed);
+        if self.defer(wakes, |held| held.unblock = true) {
+            return;
+        }
+        self.unblock.store(true, Ordering::Release);
+        self.touch();
+    }
+
+    /// Whether an unblock pulse is waiting to be taken, without taking it.
+    #[inline]
+    #[must_use]
+    pub fn unblock_pending(&self) -> bool {
+        self.unblock.load(Ordering::Acquire)
+    }
+
+    /// Take the latched unblock pulse, if there is one. A load before the
+    /// read-modify-write, because the answer is nearly always "no".
+    #[inline]
+    pub(super) fn take_unblock(&self) -> bool {
+        self.unblock.load(Ordering::Acquire) && self.unblock.swap(false, Ordering::AcqRel)
+    }
+
+    /// Tell the inputs which of them would wake the hart, for a coupled hart
+    /// that is asleep: the `mip` bits and the external interrupt lines whose
+    /// rising ends the sleep, and whether an unblock signal does. A write to
+    /// any other is held back without ending anybody's turn
+    /// (`TickCursor::hold_input`).
+    pub(super) fn set_wakes(&self, mip: u64, irq: u64, unblock: bool) {
+        self.wake_mip.store(mip, Ordering::Relaxed);
+        self.wake_irq.store(irq, Ordering::Relaxed);
+        self.wake_unblock.store(unblock, Ordering::Relaxed);
     }
 
     /// The whole interrupt-pending register, as a read of `mip` returns it:
@@ -602,8 +879,14 @@ impl Lines {
     /// controller's line had a bit of its own carries the OR in `SEIP`, and
     /// restores as it always did.
     pub fn set_all_pending(&self, value: u64) {
+        // The inputs are being replaced wholesale, and nothing held back from
+        // the ones they replace survives that.
+        if self.coupled.load(Ordering::Relaxed) {
+            self.gate.lock().held = None;
+        }
         self.mip
             .store(value & (irq::ALL | Self::SEIP_LINE), Ordering::Release);
+        self.touch();
     }
 
     /// Apply a guest write to `mip` or `sip`: replace the bits `write.mask`
@@ -623,11 +906,16 @@ impl Lines {
         let mask = write.mask & irq::ALL;
         self.mip.fetch_or(write.bits & mask, Ordering::AcqRel);
         self.mip.fetch_and(!(mask & !write.bits), Ordering::AcqRel);
+        self.touch();
     }
 
     /// Latch a reset request. Idempotent: two pulses are one reset.
     pub fn request_reset(&self) {
+        if self.defer(true, |held| held.reset = true) {
+            return;
+        }
         self.reset_req.store(true, Ordering::Release);
+        self.touch();
     }
 
     /// Consume the reset request, reporting whether there was one.
@@ -660,6 +948,27 @@ pub struct Extensions {
     pub s: bool,
     /// User mode.
     pub u: bool,
+    /// Zba: address generation.
+    pub zba: bool,
+    /// Zbb: basic bit manipulation.
+    pub zbb: bool,
+    /// Zbs: single-bit manipulation.
+    pub zbs: bool,
+    /// Zbkb: bit manipulation for cryptography.
+    pub zbkb: bool,
+    /// Zcb: the additional compressed loads, stores and extensions.
+    pub zcb: bool,
+    /// Zcmp: compressed push, pop and double move. Not with `d`: it takes the
+    /// compressed double-precision stack store's encodings.
+    pub zcmp: bool,
+    /// Hazard3's Xh3bextm: bit-extract-multiple.
+    pub xh3bextm: bool,
+    /// Hazard3's Xh3power: `h3.block`, `h3.unblock` and `msleep`.
+    pub xh3power: bool,
+    /// Hazard3's Xh3irq: the external interrupt controller behind `meip`.
+    pub xh3irq: bool,
+    /// Hazard3's Xh3pmpm: `pmpcfgm0`.
+    pub xh3pmpm: bool,
 }
 
 impl Extensions {
@@ -673,6 +982,7 @@ impl Extensions {
         c: true,
         s: true,
         u: true,
+        ..Extensions::I
     };
 
     /// The bare integer core: no extensions beyond `I`, machine mode only.
@@ -684,7 +994,51 @@ impl Extensions {
         c: false,
         s: false,
         u: false,
+        zba: false,
+        zbb: false,
+        zbs: false,
+        zbkb: false,
+        zcb: false,
+        zcmp: false,
+        xh3bextm: false,
+        xh3power: false,
+        xh3irq: false,
+        xh3pmpm: false,
     };
+
+    /// What the RP2350 configures its Hazard3 cores with (RP2350 datasheet
+    /// §3.8, table 387): RV32IMAC, Zba, Zbb, Zbs, Zbkb, Zcb, Zcmp, machine and
+    /// user mode, and all four custom extensions.
+    pub const HAZARD3: Extensions = Extensions {
+        m: true,
+        a: true,
+        f: false,
+        d: false,
+        c: true,
+        s: false,
+        u: true,
+        zba: true,
+        zbb: true,
+        zbs: true,
+        zbkb: true,
+        zcb: true,
+        zcmp: true,
+        xh3bextm: true,
+        xh3power: true,
+        xh3irq: true,
+        xh3pmpm: true,
+    };
+
+    /// Which of the `Zc` extensions beyond `C` are present, as the decoder
+    /// wants them.
+    #[inline]
+    #[must_use]
+    pub const fn zc(self) -> super::isa::Zc {
+        super::isa::Zc {
+            zcb: self.zcb,
+            zcmp: self.zcmp,
+        }
+    }
 
     /// The extension bitmap `misa` reports, one bit per letter from `A`.
     #[must_use]
@@ -711,8 +1065,85 @@ impl Extensions {
         if self.u {
             bits |= 1 << 20;
         }
+        // `X`: non-standard extensions are present. `B` is deliberately not
+        // derived from Zba, Zbb and Zbs: the letter was defined after the
+        // only part here that has all three taped out, and that part reads
+        // zero there (RP2350 datasheet, `MISA`).
+        if self.xh3bextm || self.xh3power || self.xh3irq || self.xh3pmpm {
+            bits |= 1 << 23;
+        }
         bits
     }
+}
+
+/// Whose implementation-defined corners a hart has.
+///
+/// A construction property like [`Extensions`]: what is left of the
+/// difference between two RISC-V processors once the extension list is
+/// taken out — which WARL bits hold a value, what the identification
+/// registers read, how the PMP is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Part {
+    /// No particular processor: the choices the specification leaves open are
+    /// made the way this core has always made them.
+    #[default]
+    Generic,
+    /// Hazard3 v1.0-rc1 as the RP2350 configures it (RP2350 datasheet §3.8).
+    Hazard3,
+}
+
+impl Part {
+    /// The name a machine file uses.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Part::Generic => "generic",
+            Part::Hazard3 => "hazard3",
+        }
+    }
+}
+
+/// How many external interrupt lines the RP2350's Xh3irq controller has
+/// (`NUM_IRQS`, RP2350 datasheet table 387).
+pub const H3_IRQS: u32 = 52;
+
+/// A mask of the implemented external interrupt lines.
+const H3_IRQ_MASK: u64 = (1 << H3_IRQS) - 1;
+
+/// How many of a Hazard3's PMP regions software configures; the three above
+/// them are hardwired (RP2350 datasheet §3.8.8.1).
+const H3_PMP_DYNAMIC: usize = 8;
+
+/// `meicontext` fields (RP2350 datasheet, table 432).
+pub mod meicontext {
+    /// `MRETEIRQ`: restore the preemption priority stack on the next `mret`.
+    pub const MRETEIRQ: u32 = 1 << 0;
+    /// `CLEARTS`: write-one, clears `mie.mtie` and `mie.msie`.
+    pub const CLEARTS: u32 = 1 << 1;
+    /// `MSIESAVE`.
+    pub const MSIESAVE: u32 = 1 << 2;
+    /// `MTIESAVE`.
+    pub const MTIESAVE: u32 = 1 << 3;
+    /// `IRQ`: the current interrupt number, nine bits at bit 4.
+    pub const IRQ_SHIFT: u32 = 4;
+    /// The `IRQ` field's mask, in place.
+    pub const IRQ: u32 = 0x1ff << IRQ_SHIFT;
+    /// `NOIRQ`: not in an interrupt.
+    pub const NOIRQ: u32 = 1 << 15;
+    /// `PREEMPT`: five bits at bit 16.
+    pub const PREEMPT_SHIFT: u32 = 16;
+    /// The `PREEMPT` field's mask, in place.
+    pub const PREEMPT: u32 = 0x1f << PREEMPT_SHIFT;
+    /// `PPREEMPT`: four bits at bit 24.
+    pub const PPREEMPT_SHIFT: u32 = 24;
+    /// The `PPREEMPT` field's mask, in place.
+    pub const PPREEMPT: u32 = 0xf << PPREEMPT_SHIFT;
+    /// `PPPREEMPT`: four bits at bit 28.
+    pub const PPPREEMPT_SHIFT: u32 = 28;
+    /// The `PPPREEMPT` field's mask, in place.
+    pub const PPPREEMPT: u32 = 0xf << PPPREEMPT_SHIFT;
+    /// Every bit the register stores.
+    pub const STORED: u32 = PPPREEMPT | PPREEMPT | PREEMPT | NOIRQ | IRQ | MRETEIRQ;
 }
 
 /// The control and status registers of one hart.
@@ -794,6 +1225,26 @@ pub struct Csrs {
     /// PMP address registers.
     pub pmpaddr: [u64; PMP_ENTRIES],
 
+    /// Whose implementation-defined corners this hart has.
+    pub part: Part,
+    /// Hazard3 Xh3pmpm, `pmpcfgm0`: one bit per PMP region, which makes the
+    /// region apply to M-mode as its lock bit would, without locking it.
+    /// Always zero on a hart without the extension.
+    pub pmpcfgm0: u16,
+    /// Hazard3 Xh3power, `msleep`: three bits of storage. How deep the core
+    /// sleeps changes its power and its wake-up latency, neither of which is
+    /// modelled.
+    pub msleep: u8,
+    /// Hazard3 Xh3irq, `meiea`: the external interrupt enable array.
+    pub meiea: u64,
+    /// Hazard3 Xh3irq, `meifa`: the external interrupt force array.
+    pub meifa: u64,
+    /// Hazard3 Xh3irq, `meipra`: four bits of priority per interrupt, sixteen
+    /// interrupts a word.
+    pub meipra: [u64; 4],
+    /// Hazard3 Xh3irq, `meicontext`: the stored fields ([`meicontext`]).
+    pub meicontext: u32,
+
     /// Bumped whenever a write invalidates address translation, so the
     /// software TLB can be tagged rather than flushed by hand at each site.
     pub translation_gen: u64,
@@ -821,6 +1272,54 @@ impl Csrs {
     /// which is the reproducible choice (`ROADMAP.md` §0).
     #[must_use]
     pub fn new(xlen: Xlen, ext: Extensions, hartid: u64, pmp_count: usize) -> Csrs {
+        Csrs::for_part(Part::Generic, xlen, ext, hartid, pmp_count)
+    }
+
+    /// The reset state of a particular processor.
+    ///
+    /// For [`Part::Hazard3`] the values are the RP2350 datasheet's (§3.8.9):
+    /// `mstatus.mpp` at machine mode, `mtvec` at `0x7ffc`, both counters
+    /// inhibited, `meicontext.noirq` set,
+    /// and PMP regions 8 to 10 hardwired to give U-mode the ROM, the
+    /// peripherals and the SIO (§3.8.8.1). `pmp_count` is ignored: the part
+    /// has eleven regions.
+    #[must_use]
+    pub fn for_part(
+        part: Part,
+        xlen: Xlen,
+        ext: Extensions,
+        hartid: u64,
+        pmp_count: usize,
+    ) -> Csrs {
+        let mut csrs = Csrs::generic(xlen, ext, hartid, pmp_count);
+        csrs.part = part;
+        if part == Part::Hazard3 {
+            // `MPP` resets to machine mode on this part, user mode or no
+            // (RP2350 datasheet, `MSTATUS`).
+            csrs.mstatus |= status::MPP;
+            csrs.mtvec = 0x7ffc;
+            csrs.mcountinhibit = 0b101;
+            csrs.meicontext = meicontext::NOIRQ;
+            csrs.pmp_count = H3_PMP_DYNAMIC + 3;
+            // Granule 32: the two low bits are ones in every register
+            // (`hazard3_pmp.v`; they read as zero while a region is off).
+            for addr in &mut csrs.pmpaddr[..H3_PMP_DYNAMIC] {
+                *addr = 0b11;
+            }
+            // 0x0000_0000..0x0fff_ffff, 0x4000_0000..0x5fff_ffff and
+            // 0xd000_0000..0xdfff_ffff, NAPOT, with R, W and X.
+            csrs.pmpaddr[8] = 0x01ff_ffff;
+            csrs.pmpaddr[9] = 0x13ff_ffff;
+            csrs.pmpaddr[10] = 0x35ff_ffff;
+            for cfg in &mut csrs.pmpcfg[8..11] {
+                *cfg = 0x1f;
+            }
+        }
+        csrs
+    }
+
+    /// The reset state of a generic hart.
+    fn generic(xlen: Xlen, ext: Extensions, hartid: u64, pmp_count: usize) -> Csrs {
         let mut mstatus = 0u64;
         if xlen == Xlen::Rv64 {
             // UXL and SXL report 64-bit and are read-only: this core does not
@@ -872,9 +1371,260 @@ impl Csrs {
             pmp_count: pmp_count.min(PMP_ENTRIES),
             pmpcfg: [0; PMP_ENTRIES],
             pmpaddr: [0; PMP_ENTRIES],
+            part: Part::Generic,
+            pmpcfgm0: 0,
+            msleep: 0,
+            meiea: 0,
+            meifa: 0,
+            meipra: [0; 4],
+            meicontext: 0,
             translation_gen: 1,
             pmp_gen: 1,
         }
+    }
+
+    /// Whether this is a Hazard3.
+    #[inline]
+    #[must_use]
+    pub const fn is_hazard3(&self) -> bool {
+        matches!(self.part, Part::Hazard3)
+    }
+
+    // -----------------------------------------------------------------
+    // Xh3irq (RP2350 datasheet §3.8.6.1; `hazard3_irq_ctrl.v`)
+    // -----------------------------------------------------------------
+
+    /// The priority `meipra` gives external interrupt `line`.
+    #[inline]
+    #[must_use]
+    pub const fn irq_priority(&self, line: u32) -> u32 {
+        ((self.meipra[(line as usize / 16) & 3] >> (4 * (line % 16))) & 0xf) as u32
+    }
+
+    /// The external interrupts that are pending and enabled, given the input
+    /// `levels`: `meipa` filtered by `meiea`.
+    #[inline]
+    #[must_use]
+    pub const fn irq_active(&self, levels: u64) -> u64 {
+        (levels | self.meifa) & self.meiea & H3_IRQ_MASK
+    }
+
+    /// The subset of `active` whose priority is at least `threshold`.
+    #[must_use]
+    pub fn irq_at_or_above(&self, active: u64, threshold: u32) -> u64 {
+        if threshold == 0 {
+            return active;
+        }
+        let mut out = 0;
+        let mut left = active;
+        while left != 0 {
+            let line = left.trailing_zeros();
+            left &= left - 1;
+            if self.irq_priority(line) >= threshold {
+                out |= 1 << line;
+            }
+        }
+        out
+    }
+
+    /// Whether the controller asserts `mip.meip` for these input `levels`: an
+    /// interrupt is pending, enabled, and of priority at least
+    /// `meicontext.preempt`.
+    #[inline]
+    #[must_use]
+    pub fn meip(&self, levels: u64) -> bool {
+        let active = self.irq_active(levels);
+        if active == 0 {
+            return false;
+        }
+        let preempt = (self.meicontext & meicontext::PREEMPT) >> meicontext::PREEMPT_SHIFT;
+        preempt == 0 || self.irq_at_or_above(active, preempt) != 0
+    }
+
+    /// What `meinext` shows for these input `levels`: the highest-priority
+    /// interrupt that is pending, enabled and of priority at least
+    /// `meicontext.ppreempt` — the lowest-numbered of them when several share
+    /// it — or `None` when there is none (`NOIRQ`).
+    #[must_use]
+    pub fn meinext(&self, levels: u64) -> Option<u32> {
+        let ppreempt = (self.meicontext & meicontext::PPREEMPT) >> meicontext::PPREEMPT_SHIFT;
+        let mut left = self.irq_at_or_above(self.irq_active(levels), ppreempt);
+        let mut best: Option<(u32, u32)> = None;
+        while left != 0 {
+            let line = left.trailing_zeros();
+            left &= left - 1;
+            let priority = self.irq_priority(line);
+            if best.is_none_or(|(_, p)| priority > p) {
+                best = Some((line, priority));
+            }
+        }
+        best.map(|(line, _)| line)
+    }
+
+    /// `meicontext.preempt` as hardware sets it for the interrupt `meinext`
+    /// shows: one above its priority, or `0x10` — above every priority —
+    /// when there is none.
+    fn preempt_for(&self, next: Option<u32>) -> u32 {
+        next.map_or(0x10, |line| self.irq_priority(line) + 1)
+    }
+
+    /// The `meicontext` half of entering a trap: an entry to the external
+    /// interrupt vector pushes the preemption priority stack and sets
+    /// `MRETEIRQ`; any other trap clears `MRETEIRQ`.
+    pub fn meicontext_enter(&mut self, external: bool, levels: u64) {
+        use meicontext as f;
+        if !external {
+            self.meicontext &= !f::MRETEIRQ;
+            return;
+        }
+        let ppreempt = (self.meicontext & f::PPREEMPT) >> f::PPREEMPT_SHIFT;
+        // Four bits of `preempt` are saved: with the fifth set nothing can
+        // preempt, so this entry would not be happening.
+        let preempt = (self.meicontext & f::PREEMPT) >> f::PREEMPT_SHIFT & 0xf;
+        let next = self.preempt_for(self.meinext(levels));
+        self.meicontext = (self.meicontext & (f::NOIRQ | f::IRQ))
+            | (ppreempt << f::PPPREEMPT_SHIFT)
+            | (preempt << f::PPREEMPT_SHIFT)
+            | (next << f::PREEMPT_SHIFT)
+            | f::MRETEIRQ;
+    }
+
+    /// The `meicontext` half of `mret`: `MRETEIRQ` is cleared, and if it was
+    /// set the preemption priority stack is popped.
+    pub fn meicontext_exit(&mut self) {
+        use meicontext as f;
+        if self.meicontext & f::MRETEIRQ == 0 {
+            return;
+        }
+        let pppreempt = (self.meicontext & f::PPPREEMPT) >> f::PPPREEMPT_SHIFT;
+        let ppreempt = (self.meicontext & f::PPREEMPT) >> f::PPREEMPT_SHIFT;
+        self.meicontext = (self.meicontext & (f::NOIRQ | f::IRQ))
+            | (pppreempt << f::PPREEMPT_SHIFT)
+            | (ppreempt << f::PREEMPT_SHIFT);
+    }
+
+    /// One access to an Xh3irq register: `raw` is the instruction's operand
+    /// (the register or the immediate, zero when it writes nothing), `value`
+    /// what it writes if `write`, and `levels` the interrupt inputs. Returns
+    /// what the instruction reads.
+    ///
+    /// The array registers are windows: the low bits of the **operand**
+    /// select sixteen bits of the array, which appear in the top half of the
+    /// value read and are what the top half of the value written replaces
+    /// (§3.8.6.1.1). The RTL indexes by the raw operand and not by the value
+    /// a set or a clear computes from it, which is what makes
+    /// `csrs meiea, index | mask << 16` set bits of the window it names.
+    ///
+    /// `read` is whether the instruction reads the register at all: a
+    /// `meinext` that is read clears the force bit of the interrupt it shows.
+    /// `clear` is whether the instruction is a `csrrc`/`csrrci`, which
+    /// `meicontext.clearts` is not taken from.
+    #[allow(clippy::too_many_arguments)]
+    pub fn h3_irq_access(
+        &mut self,
+        num: u32,
+        raw: u64,
+        compute: impl FnOnce(u64) -> u64,
+        write: bool,
+        read: bool,
+        clear: bool,
+        levels: u64,
+    ) -> u64 {
+        use meicontext as f;
+        let window = |array: u64, index: u64| (array >> (16 * (index & 3))) & 0xffff;
+        let index = raw & 0x1f;
+        // Sixty-four interrupts fit one word; windows 4 to 31 are of the
+        // lines this part does not have and read zero.
+        let bits = |array: u64| if index < 4 { window(array, index) } else { 0 };
+        let next = self.meinext(levels);
+        let clearts = write && !clear && num == num::MEICONTEXT && raw & 2 != 0;
+        let old = match num {
+            num::MEIEA => bits(self.meiea) << 16,
+            num::MEIPA => bits((levels | self.meifa) & H3_IRQ_MASK) << 16,
+            num::MEIFA => bits(self.meifa) << 16,
+            num::MEIPRA => {
+                let index = raw & 0x7f;
+                let word = (index / 4) as usize;
+                if word < 4 {
+                    window(self.meipra[word], index) << 16
+                } else {
+                    0
+                }
+            }
+            num::MEINEXT => match next {
+                Some(line) => u64::from(line) << 2,
+                None => 1 << 31,
+            },
+            _ => {
+                let mut v = u64::from(self.meicontext & f::STORED);
+                if clearts {
+                    if self.mie & irq::MTI != 0 {
+                        v |= u64::from(f::MTIESAVE);
+                    }
+                    if self.mie & irq::MSI != 0 {
+                        v |= u64::from(f::MSIESAVE);
+                    }
+                }
+                v
+            }
+        };
+        if read
+            && num == num::MEINEXT
+            && let Some(line) = next
+        {
+            // Sampled, so no longer forced: a forced interrupt is taken once.
+            self.meifa &= !(1 << line);
+        }
+        if !write {
+            return old;
+        }
+        let value = compute(old) & 0xffff_ffff;
+        let top = (value >> 16) & 0xffff;
+        let put = |array: u64| {
+            let shift = 16 * (index & 3);
+            ((array & !(0xffff << shift)) | (top << shift)) & H3_IRQ_MASK
+        };
+        match num {
+            num::MEIEA if index < 4 => self.meiea = put(self.meiea),
+            num::MEIFA if index < 4 => self.meifa = put(self.meifa),
+            num::MEIPRA => {
+                let index = raw & 0x7f;
+                let word = (index / 4) as usize;
+                if word < 4 {
+                    let shift = 16 * (index & 3);
+                    self.meipra[word] = (self.meipra[word] & !(0xffff << shift)) | (top << shift);
+                    // Lines 52 to 63 do not exist.
+                    self.meipra[3] &= 0xffff;
+                }
+            }
+            num::MEINEXT => {
+                if value & 1 != 0 {
+                    // `UPDATE`: the context takes the interrupt shown.
+                    let preempt = self.preempt_for(next);
+                    self.meicontext = (self.meicontext & !(f::PREEMPT | f::NOIRQ | f::IRQ))
+                        | (preempt << f::PREEMPT_SHIFT)
+                        | match next {
+                            Some(line) => line << f::IRQ_SHIFT,
+                            None => f::NOIRQ,
+                        };
+                }
+            }
+            num::MEICONTEXT => {
+                let value = value as u32;
+                self.meicontext = value & f::STORED;
+                // `mtiesave`/`msiesave` written back are ORed into `mie`, and
+                // `clearts` wins over both.
+                for (save, bit) in [(f::MTIESAVE, irq::MTI), (f::MSIESAVE, irq::MSI)] {
+                    if clearts {
+                        self.mie &= !bit;
+                    } else if value & save != 0 {
+                        self.mie |= bit;
+                    }
+                }
+            }
+            _ => {}
+        }
+        old
     }
 
     /// A mask of every bit a CSR of this width holds.
@@ -1065,6 +1815,9 @@ impl Csrs {
                 self.mstatus >> 32
             }
             num::MISA => self.misa(),
+            // "In harts without S-mode, the medeleg and mideleg registers
+            // should not exist" (Volume II), and on a Hazard3 they do not.
+            num::MEDELEG | num::MIDELEG if self.is_hazard3() => return None,
             num::MEDELEG => self.medeleg,
             num::MIDELEG => self.mideleg,
             num::MIE => self.mie,
@@ -1090,6 +1843,9 @@ impl Csrs {
                 }
                 self.mcycle
             }
+            // A Hazard3 has no `time`: `mcounteren.TM` is there for M-mode
+            // software that emulates one (RP2350 datasheet, `MCOUNTEREN`).
+            num::TIME | num::TIMEH if self.is_hazard3() => return None,
             num::TIME => {
                 if !self.counter_enabled(1) {
                     return None;
@@ -1138,18 +1894,34 @@ impl Csrs {
             // supported.
             num::TINFO => 1,
 
+            // RP2350 datasheet, `MVENDORID`, `MARCHID`, `MIMPID`: Raspberry
+            // Pi's JEP106 code, Hazard3's architecture id, and the v1.0-rc1
+            // release.
+            num::MVENDORID if self.is_hazard3() => 0x493,
+            num::MARCHID if self.is_hazard3() => 0x1b,
+            num::MIMPID if self.is_hazard3() => 0x86fc_4e3f,
             num::MVENDORID | num::MARCHID | num::MIMPID => 0,
             num::MHARTID => self.hartid,
+            // No configuration structure: Volume II lets it read zero.
+            num::MCONFIGPTR => 0,
 
             num::PMPCFG0..=num::PMPCFG15 => self.read_pmpcfg(num - num::PMPCFG0)?,
             num::PMPADDR0..=num::PMPADDR63 => {
                 let i = (num - num::PMPADDR0) as usize;
                 if i >= self.pmp_count {
                     0
+                } else if self.is_hazard3() && i < H3_PMP_DYNAMIC && self.pmpcfg[i] & 0x10 == 0 {
+                    // Granule 32: the low three bits read zero while the
+                    // region is off (`hazard3_pmp.v`, and Volume II's rule for
+                    // a granule above the minimum).
+                    self.pmpaddr[i] & !0b111
                 } else {
                     self.pmpaddr[i]
                 }
             }
+
+            num::PMPCFGM0 if self.ext.xh3pmpm => u64::from(self.pmpcfgm0),
+            num::MSLEEP if self.ext.xh3power => u64::from(self.msleep),
 
             // The hardware performance monitors are architecturally required
             // to exist and are allowed to be hard-wired to zero. Linux reads
@@ -1250,6 +2022,24 @@ impl Csrs {
             let mut byte = ((value >> (8 * i)) & 0xff) as u8;
             // Bits 6:5 are reserved and read as zero.
             byte &= 0x9f;
+            if self.is_hazard3() {
+                // Regions 8 and up are hardwired and ignore writes. Below
+                // them the address-matching field holds OFF or NAPOT:
+                // "Writing an unsupported value (TOR) will set the region to
+                // OFF", and NA4 is one too under a 32-byte granule (RP2350
+                // datasheet §3.8.3.1, `hazard3_pmp.v`). The permission bits
+                // are stored as written — on this part in the order R, W, X
+                // from bit 2 down (erratum RP2350-E6), which
+                // `mmu::pmp_perms` undoes.
+                if entry >= H3_PMP_DYNAMIC {
+                    continue;
+                }
+                if byte & 0x18 != 0x18 {
+                    byte &= !0x18;
+                }
+                self.pmpcfg[entry] = byte;
+                continue;
+            }
             // W without R is reserved; the specification says such an encoding
             // must not be produced, so it is cleared rather than honoured.
             if byte & 0b11 == 0b10 {
@@ -1378,7 +2168,14 @@ impl Csrs {
             }
 
             num::MSTATUS => {
-                self.mstatus = (self.mstatus & !status::M_WRITABLE) | (value & status::M_WRITABLE);
+                // A Hazard3 holds `MIE`, `MPIE`, `MPP`, `MPRV` and `TW`, and
+                // nothing else (RP2350 datasheet, `MSTATUS`).
+                let writable = if self.is_hazard3() {
+                    status::MIE | status::MPIE | status::MPP | status::MPRV | status::TW
+                } else {
+                    status::M_WRITABLE
+                };
+                self.mstatus = (self.mstatus & !writable) | (value & writable);
                 // Volume II: "xPP fields are WARL fields that can hold only
                 // privilege mode x and any implemented privilege mode lower
                 // than x." The reserved encoding and a mode this hart was
@@ -1444,10 +2241,17 @@ impl Csrs {
                 }
                 self.mideleg = value & irq::S_MASK;
             }
+            // The three machine bits are all a Hazard3's `mie` has.
+            num::MIE if self.is_hazard3() => self.mie = value & (irq::MEI | irq::MTI | irq::MSI),
             num::MIE => self.mie = value & irq::ALL,
             num::MTVEC => self.mtvec = value & !2,
+            // `CY`, `TM` and `IR`; `IR` and `CY` (RP2350 datasheet).
+            num::MCOUNTEREN if self.is_hazard3() => self.mcounteren = value & 0b111,
+            num::MCOUNTINHIBIT if self.is_hazard3() => self.mcountinhibit = value & 0b101,
             num::MCOUNTEREN => self.mcounteren = value & 0xffff_ffff,
             num::MCOUNTINHIBIT => self.mcountinhibit = value & 0xffff_fffd,
+            // `FIOM` is hardwired to zero on a Hazard3.
+            num::MENVCFG if self.is_hazard3() => {}
             num::MENVCFG => self.menvcfg = value,
             num::MENVCFGH => {
                 if self.xlen != Xlen::Rv32 {
@@ -1456,8 +2260,15 @@ impl Csrs {
             }
             num::MSCRATCH => self.mscratch = value,
             num::MEPC => self.mepc = self.align_epc(value),
+            // The interrupt bit and a four-bit code are all that is stored.
+            num::MCAUSE if self.is_hazard3() => self.mcause = value & 0x8000_000f,
             num::MCAUSE => self.mcause = value,
+            // "Hazard3 hardwires mtval to zero" (RP2350 datasheet §3.8.4.1).
+            num::MTVAL if self.is_hazard3() => {}
             num::MTVAL => self.mtval = value,
+            // Entirely read-only on a Hazard3: there are no supervisor bits
+            // for software to own.
+            num::MIP if self.is_hazard3() => {}
             num::MIP => {
                 // MSIP, MTIP and MEIP are driven by the platform, not by
                 // software; only the supervisor bits are writable here.
@@ -1486,6 +2297,21 @@ impl Csrs {
                 self.write_pmpcfg(num - num::PMPCFG0, value)?;
                 self.bump_pmp();
             }
+            num::PMPADDR0..=num::PMPADDR63 if self.is_hazard3() => {
+                let i = (num - num::PMPADDR0) as usize;
+                // Thirty bits — the address space is 4 GiB — with the two
+                // low ones hardwired to one by the 32-byte granule.
+                if i < H3_PMP_DYNAMIC && self.pmpcfg[i] & 0x80 == 0 {
+                    self.pmpaddr[i] = (value & 0x3fff_ffff) | 0b11;
+                    self.bump_pmp();
+                }
+            }
+            num::PMPCFGM0 if self.ext.xh3pmpm => {
+                // The hardwired regions have no bit (`hazard3_pmp.v`).
+                self.pmpcfgm0 = (value & ((1 << H3_PMP_DYNAMIC) - 1)) as u16;
+                self.bump_pmp();
+            }
+            num::MSLEEP if self.ext.xh3power => self.msleep = (value & 0b111) as u8,
             num::PMPADDR0..=num::PMPADDR63 => {
                 let i = (num - num::PMPADDR0) as usize;
                 if i < self.pmp_count {

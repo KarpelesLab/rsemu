@@ -1,0 +1,529 @@
+//! What a hart is to the scheduler, beyond a thing that consumes a budget:
+//! a *stretch* — many instructions under one lock, with the end of the budget
+//! free to move in — sleep that is stepped over, coupling to the hart beside
+//! it, and the pins an RP2350's Hazard3 has that a generic hart does not.
+//!
+//! # When a hart runs this way
+//!
+//! [`Hart::stretches`]: an interpreted hart that asked for idle skipping
+//! (`idle-skip = true`), for coupling (`interleave = N`), or that is a
+//! Hazard3. Every other hart is scheduled by `Hart::run_budget`'s original
+//! loop, exactly as it was before this file existed — one step a lock, and no
+//! question asked of the scheduler — which is what keeps the boards that
+//! compare an interpreter against a translator instruction for instruction
+//! (`riscv-virt`) on the path they were measured on.
+//!
+//! # What a stretch does differently
+//!
+//! * **One lock, one borrow.** `Hart::step_to_exit` takes the session lock,
+//!   copies the configuration and builds an [`Exec`] for every instruction.
+//!   A stretch does each once per budget and re-arms the borrow between steps
+//!   ([`Exec::rearm`]). `cpu::arm::v7m` measured the lock alone at a fifth of
+//!   its interpreter's time.
+//! * **The end of the budget can move in.** A write that starts a timer gives
+//!   that device an event the round was not bounded by; the hart asks after
+//!   every access that reached a device ([`Exec::settle`]) and stops at the
+//!   event (`core::sched::TickCursor::settle`).
+//! * **Sleep is stepped over.** A hart stalled in `wfi` or `h3.block` with
+//!   nothing in sight to wake it does the same thing every cycle — nothing —
+//!   so the cycles up to the next thing that could change that are charged in
+//!   one step ([`Hart::skip_sleep`]). Exact: cycle counts and state are what
+//!   stepping would have left.
+//! * **Coupling.** `core::sched::TickCursor::couple` has the rules; the
+//!   hart's half is [`Hart::parked`], [`csr::Lines`]' gate, and the question
+//!   it asks as it goes to sleep (`Exec::park`).
+//!
+//! This is the RISC-V counterpart of what `cpu::arm::v7m` does for the
+//! RP2350's other pair of cores, through the same scheduler interface
+//! (`core::sched::Stops`, `TickCursor::couple`, `Device::run_parked`). The
+//! two cores share that interface rather than code: what a stretch *is* —
+//! which inputs are sampled when, what a sleep is, what an output is — is the
+//! architecture's.
+//!
+//! # Sources
+//!
+//! The RP2350 datasheet: §3.4 for the unblock signals and how the two
+//! processors' are cross-connected, §3.8.6.1 for the external interrupt
+//! inputs, §3.8.6.3 for `h3.block` and `h3.unblock`. No emulator source of
+//! any licence was consulted.
+
+use alloc::sync::Arc;
+
+use crate::core::exec::ExitingCore;
+use crate::core::sched::TickCursor;
+use crate::core::sync::{self, AtomicBool, LockRank, Ordering};
+use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
+
+use super::csr::{self, Lines, Part, irq, meicontext};
+use super::exec::{Exec, State};
+use super::{Engine, Hart, Session};
+
+/// How long not to ask about a sleep skip again after one was refused, at
+/// most, in cycles. A skip is refused when the next device event is too close
+/// to be worth one, and asking costs a walk of the machine's lazily advanced
+/// devices; the wait doubles up to this.
+const SKIP_BACKOFF_MAX: u64 = 64;
+
+/// The hart's one output: `unblock-out`, pulsed by `h3.unblock`.
+#[derive(Debug)]
+pub(super) struct Outputs {
+    unblock: sync::Mutex<Option<WireSource>>,
+    /// Whether anything is connected: an `h3.unblock` is otherwise nobody's
+    /// business.
+    wired: AtomicBool,
+}
+
+impl Outputs {
+    pub(super) fn new() -> Outputs {
+        Outputs {
+            unblock: sync::Mutex::with_rank(LockRank::WIRE, None),
+            wired: AtomicBool::new(false),
+        }
+    }
+
+    /// Take the source for `unblock-out`.
+    pub(super) fn connect(&self, source: WireSource) {
+        *self.unblock.lock() = Some(source);
+        self.wired.store(true, Ordering::Relaxed);
+    }
+
+    /// Pulse `unblock-out`: the far end latches the rising edge. Called with
+    /// the session lock released, as every output of a core is driven
+    /// (`core::device`'s re-entrancy contract).
+    pub(super) fn pulse_unblock(&self) {
+        if !self.wired.load(Ordering::Relaxed) {
+            return;
+        }
+        let source = self.unblock.lock().clone();
+        if let Some(source) = source {
+            source.set(Level::High);
+            source.set(Level::Low);
+        }
+    }
+}
+
+/// One external interrupt input of an Xh3irq controller, as something a wire
+/// can drive: `irq0`…`irq51` on an RP2350, numbered as the system interrupts
+/// are (RP2350 datasheet §3.2, the same on both architectures).
+///
+/// A level. Several drivers wire-OR, as on [`super::InterruptPin`].
+#[derive(Debug)]
+pub struct IrqPin {
+    lines: Arc<Lines>,
+    line: u32,
+    inputs: FanIn,
+}
+
+impl IrqPin {
+    /// Connect input `line` to a net driven by `sources`.
+    #[must_use]
+    pub fn new(lines: Arc<Lines>, line: u32, sources: &[WireId]) -> IrqPin {
+        IrqPin {
+            lines,
+            line,
+            inputs: FanIn::new(sources),
+        }
+    }
+}
+
+impl WireSink for IrqPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.inputs.set(src, level);
+        self.lines
+            .set_irq(self.line, self.inputs.resolve(Resolve::Or).is_high());
+    }
+}
+
+/// The `unblock-in` input: a rising edge is an unblock signal, which ends an
+/// `h3.block` or lets the next one fall through.
+///
+/// On an RP2350 each processor's `unblock-out` goes to the other's input and
+/// back to its own (datasheet §3.4). A latch, not a level: the signal is
+/// taken once, at the next instruction boundary.
+#[derive(Debug)]
+pub struct UnblockPin {
+    lines: Arc<Lines>,
+    inputs: FanIn,
+}
+
+impl UnblockPin {
+    /// Connect the input to a net driven by `sources`.
+    #[must_use]
+    pub fn new(lines: Arc<Lines>, sources: &[WireId]) -> UnblockPin {
+        UnblockPin {
+            lines,
+            inputs: FanIn::new(sources),
+        }
+    }
+}
+
+impl WireSink for UnblockPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        // Only a driver going high is a signal; one releasing the line while
+        // another still holds it is not a second one.
+        let was = self.inputs.resolve(Resolve::Or).is_high();
+        self.inputs.set(src, level);
+        if !was && self.inputs.resolve(Resolve::Or).is_high() {
+            self.lines.set_unblock();
+        }
+    }
+}
+
+/// Why a run of steps under one borrow ended.
+enum Paused {
+    /// The allowance is used up.
+    Spent,
+    /// Nowhere to run, or nothing more to do: the stretch is over.
+    Stop,
+    /// The reset input latched a request: the state is replaced, and the
+    /// stretch carries on from the reset vector.
+    Reset,
+    /// The step posted an unblock signal, to be pulsed with the lock
+    /// released.
+    Pulse,
+    /// The hart is asleep with nothing in sight to wake it.
+    Asleep,
+}
+
+impl Hart {
+    /// Whether this hart runs its budgets as stretches (see the module
+    /// documentation).
+    pub(super) fn stretches(&self) -> bool {
+        matches!(self.engine, Engine::Interp)
+            && (self.idle_skip || self.interleave != 0 || matches!(self.cfg.part, Part::Hazard3))
+    }
+
+    /// Turn sleep skipping on or off. Before the machine starts the hart.
+    pub fn set_idle_skip(&mut self, on: bool) {
+        self.idle_skip = on;
+    }
+
+    /// Couple this hart to the other runnables on its board that ask the
+    /// same, at a slice of `cycles`; zero, the default, leaves it as it was
+    /// (`core::sched::TickCursor::couple`). Before the machine layer attaches
+    /// the scheduler's cursor, which is when it takes effect.
+    pub fn set_interleave(&mut self, cycles: u64) {
+        self.interleave = cycles;
+    }
+
+    /// Whether the hart is stalled in `wfi` or in `h3.block`.
+    #[must_use]
+    pub fn is_asleep(&self) -> bool {
+        let session = self.session.lock();
+        session.state.wfi || session.state.blocked
+    }
+
+    /// How many cycles asleep have been stepped over, since the hart was
+    /// built: a diagnostic, and no part of its state.
+    #[must_use]
+    pub fn sleep_skipped(&self) -> u64 {
+        self.session.lock().skipped
+    }
+
+    /// The scheduler's cursor has arrived: a coupled hart hands it the means
+    /// to hold its inputs back and to let them go.
+    pub(super) fn couple(&self, cursor: &TickCursor) {
+        if !self.stretches() {
+            return;
+        }
+        // This hart ends a budget at an event a device takes on while it
+        // runs, so the scheduler builds it the means to ask.
+        cursor.stop_at_new_events();
+        if self.interleave != 0 {
+            // Weak, because the cursor is kept by the inputs it lets go of.
+            let lines = Arc::downgrade(&self.lines);
+            cursor.couple(
+                self.interleave,
+                Arc::new(move || {
+                    if let Some(lines) = lines.upgrade() {
+                        lines.release();
+                    }
+                }),
+            );
+            self.lines.couple(cursor);
+        }
+    }
+
+    /// Whether the hart is asleep with nothing to wake it but an input, and
+    /// for how many cycles (`core::sched::Runnable::parked`).
+    ///
+    /// Asleep in `wfi` or `h3.block`, and nothing the next step would take or
+    /// wake on: no reset latched, no interrupt both pending and enabled, and
+    /// for an `h3.block` no unblock signal — latched in the state or still on
+    /// the input, which have to answer alike because a snapshot folds the
+    /// second into the first.
+    ///
+    /// A hart has no timer of its own — the platform timer is a device, and
+    /// its comparator reaches the hart as an input — so the answer is good
+    /// for ever. As it answers, it tells its inputs which of them would end
+    /// the sleep ([`Lines::set_wakes`]).
+    pub(super) fn parked(&self) -> Option<u64> {
+        let session = self.session.lock();
+        let st = &session.state;
+        if !(st.wfi || st.blocked) || self.lines.reset_requested() {
+            return None;
+        }
+        let csrs = &st.csrs;
+        let xh3irq = self.cfg.ext.xh3irq;
+        let levels = self.lines.irq();
+        let mut mip = self.lines.pending();
+        if xh3irq {
+            mip &= !irq::MEI;
+            if csrs.meip(levels) {
+                mip |= irq::MEI;
+            }
+        }
+        if mip & csrs.mie != 0 {
+            return None;
+        }
+        if st.blocked && (st.unblocked || self.lines.unblock_pending()) {
+            return None;
+        }
+        let (wake_mip, wake_irq) = if xh3irq {
+            // An external interrupt wakes the hart when `meip` is enabled and
+            // the line is, at a priority that reaches it.
+            let lines = if csrs.mie & irq::MEI != 0 {
+                let preempt = (csrs.meicontext & meicontext::PREEMPT) >> meicontext::PREEMPT_SHIFT;
+                csrs.irq_at_or_above(csrs.meiea, preempt)
+            } else {
+                0
+            };
+            (csrs.mie & !irq::MEI, lines)
+        } else {
+            (csrs.mie, 0)
+        };
+        self.lines.set_wakes(wake_mip, wake_irq, st.blocked);
+        Some(u64::MAX)
+    }
+
+    /// Run a scheduler budget as a stretch, reporting exactly what was
+    /// consumed. `Hart::run_budget`'s contract: an overshoot is carried as
+    /// debt, and a stretch that stopped at an event a device took on reports
+    /// the lowered allowance.
+    pub(super) fn run_budget_stretch(&self, ticks: u64) -> u64 {
+        let owed = {
+            let mut session = self.session.lock();
+            session.spin.refresh();
+            let owed = session.state.debt;
+            // Where this hart stands in its own domain is where the forest
+            // says the call began, plus the cycles it has already run that
+            // this budget still owes. Re-anchored every call, so that a reset
+            // — which zeroes the cycle count — cannot take the published
+            // position back with it.
+            let cycles = session.state.cycles;
+            session.offset = session
+                .timing
+                .cursor
+                .as_ref()
+                .map(|c| c.anchor().wrapping_add(owed).wrapping_sub(cycles));
+            session.stops = session.timing.cursor.as_ref().and_then(TickCursor::stops);
+            owed
+        };
+        if owed >= ticks {
+            let mut session = self.session.lock();
+            session.state.debt = owed - ticks;
+            session.offset = None;
+            session.stops = None;
+            return ticks;
+        }
+        let (used, allowance) = self.run_stretch(ticks - owed);
+        let mut session = self.session.lock();
+        // The platform-timer cache, brought level as `Hart::run_budget`
+        // brings it and for its reason: computed from this hart's own
+        // position where there is a counter to ask.
+        let sampled = match (
+            &session.timing.counter,
+            &session.timing.cursor,
+            session.offset,
+        ) {
+            (Some(counter), Some(cursor), Some(offset)) => {
+                Some(counter.read_at(cursor, offset.wrapping_add(session.state.cycles)))
+            }
+            _ => session
+                .time_src
+                .as_ref()
+                .map(|timer| timer.load(Ordering::Relaxed)),
+        };
+        if let Some(now) = sampled {
+            session.state.csrs.mtime = now;
+        }
+        session.offset = None;
+        session.stops = None;
+        if used >= allowance {
+            session.state.debt = used - allowance;
+            owed + allowance
+        } else {
+            // Stopped early — no address space. Nothing is owed.
+            session.state.debt = 0;
+            owed + used
+        }
+    }
+
+    /// Step until `allowance` cycles have been charged; returns the cycles
+    /// charged and the allowance it ended with, which is lower than the one
+    /// it was given when the scheduler moved the end of the budget in.
+    fn run_stretch(&self, mut allowance: u64) -> (u64, u64) {
+        let cfg = self.effective_config();
+        let exits = self.exit_mask();
+        let mut used = 0u64;
+        // When a skip was last refused, and for how long not to ask again.
+        let mut ask_from = 0u64;
+        let mut backoff = 1u64;
+        let mut session = self.session.lock();
+        while used < allowance {
+            let paused = {
+                let Session {
+                    state,
+                    tlb,
+                    space,
+                    monitor,
+                    time_src,
+                    timing,
+                    spin,
+                    decode,
+                    offset,
+                    stops,
+                    ..
+                } = &mut *session;
+                let Some(space) = space.as_deref() else {
+                    break;
+                };
+                let mut exec = Exec::new(
+                    state,
+                    tlb,
+                    space,
+                    &cfg,
+                    &self.lines,
+                    exits,
+                    monitor.as_ref(),
+                )
+                .with_timing(timing)
+                .with_spin(spin)
+                .with_decode(decode)
+                .with_stretch(offset.unwrap_or(0), stops.as_ref(), allowance, used);
+                // The latches are taken when the inputs have been written
+                // since they were last looked at, and not otherwise: between
+                // two instructions they have almost never moved.
+                let mut seen = None;
+                let paused = loop {
+                    if used >= exec.room() {
+                        break Paused::Spent;
+                    }
+                    let version = self.lines.version();
+                    if seen != Some(version) {
+                        seen = Some(version);
+                        if self.lines.take_reset_request() {
+                            break Paused::Reset;
+                        }
+                        if self.lines.take_unblock() {
+                            exec.st.unblocked = true;
+                        }
+                    }
+                    if let Some(timer) = time_src {
+                        exec.st.csrs.mtime = timer.load(Ordering::Relaxed);
+                    }
+                    exec.rearm();
+                    let n = exec.step();
+                    used += n;
+                    if n == 0 {
+                        break Paused::Stop;
+                    }
+                    if exec.unblock {
+                        break Paused::Pulse;
+                    }
+                    if self.idle_skip
+                        && (exec.st.wfi || exec.st.blocked)
+                        && used >= ask_from
+                        && exec.sleeping()
+                    {
+                        break Paused::Asleep;
+                    }
+                };
+                allowance = exec.room();
+                paused
+            };
+            match paused {
+                Paused::Spent => {}
+                Paused::Stop => break,
+                Paused::Reset => {
+                    // The cycle count starts again from zero and the hart's
+                    // place in its clock domain does not.
+                    let cycles = session.state.cycles;
+                    session.offset = session.offset.map(|o| o.wrapping_add(cycles));
+                    session.state = State::new(&cfg);
+                    session.tlb.flush();
+                }
+                Paused::Pulse => {
+                    drop(session);
+                    self.outs.pulse_unblock();
+                    session = self.session.lock();
+                    // The pulse is another hart's input: if that hart is
+                    // coupled and has yet to take its turn, this one's ends
+                    // here (`TickCursor::hold_input`).
+                    if let (Some(stops), Some(offset)) = (&session.stops, session.offset)
+                        && stops.touched()
+                    {
+                        let here = offset.wrapping_add(session.state.cycles);
+                        if let Some(at) = stops.settle_touched(here) {
+                            allowance = allowance.min(used.saturating_add(at.saturating_sub(here)));
+                        }
+                    }
+                }
+                Paused::Asleep => {
+                    let n = Self::skip_sleep(&mut session, allowance.saturating_sub(used));
+                    used += n;
+                    if n == 0 {
+                        ask_from = used.saturating_add(backoff);
+                        backoff = (backoff * 2).min(SKIP_BACKOFF_MAX);
+                    } else {
+                        backoff = 1;
+                    }
+                }
+            }
+        }
+        (used, allowance)
+    }
+
+    /// Step over the cycles of a sleep in which nothing can happen: up to
+    /// `max_cycles`, and short of the next tick at which a lazily advanced
+    /// device has an event of its own — the only thing, inside one budget,
+    /// that can change an input of a hart that is asleep. Returns the cycles
+    /// skipped.
+    ///
+    /// The caller has checked that the hart is asleep with nothing pending
+    /// ([`Exec::sleeping`]). The last cycle before the bound is always
+    /// stepped, not skipped, so the event that ends the budget finds the hart
+    /// having just looked at its inputs, as stepping would have left it.
+    fn skip_sleep(session: &mut Session, max_cycles: u64) -> u64 {
+        let mut room = max_cycles;
+        if let (Some(cursor), Some(offset)) = (&session.timing.cursor, session.offset) {
+            let at = offset.wrapping_add(session.state.cycles);
+            let deadline = cursor.next_device_event(at);
+            if deadline != u64::MAX {
+                room = room.min(deadline.saturating_sub(at).saturating_sub(1));
+            }
+        }
+        let n = room.saturating_sub(1);
+        if n == 0 {
+            return 0;
+        }
+        session.skipped = session.skipped.wrapping_add(n);
+        let st = &mut session.state;
+        // What `Exec::charge_n` does, for the cycles a stalled step charges
+        // one at a time.
+        st.cycles = st.cycles.wrapping_add(n);
+        if st.csrs.mcountinhibit & 1 == 0 {
+            st.csrs.mcycle = st.csrs.mcycle.wrapping_add(n);
+        }
+        n
+    }
+}
+
+/// Which `mip` bit or external interrupt line a hart's input port names:
+/// `None` for a port this configuration does not have.
+pub(super) fn irq_line(port: &str, xh3irq: bool) -> Option<u32> {
+    if !xh3irq {
+        return None;
+    }
+    crate::machine::validate::port_index(port, "irq", csr::H3_IRQS)
+}

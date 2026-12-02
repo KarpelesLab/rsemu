@@ -439,7 +439,6 @@ pub fn pmp_allows(csrs: &Csrs, addr: u64, len: u64, kind: Access, mode: Priv) ->
     let last = addr.wrapping_add(len.saturating_sub(1));
     let mut matched = None;
     for i in 0..csrs.pmp_count {
-        let cfg = csrs.pmpcfg[i];
         let Some((lo, hi)) = pmp_range(csrs, i) else {
             continue;
         };
@@ -450,7 +449,7 @@ pub fn pmp_allows(csrs: &Csrs, addr: u64, len: u64, kind: Access, mode: Priv) ->
             if last >= hi {
                 return false;
             }
-            matched = Some(cfg);
+            matched = Some(i);
             break;
         }
         if last >= lo && last < hi {
@@ -458,21 +457,35 @@ pub fn pmp_allows(csrs: &Csrs, addr: u64, len: u64, kind: Access, mode: Priv) ->
         }
     }
     match matched {
-        Some(cfg) => {
-            let locked = cfg & 0x80 != 0;
-            if mode == Priv::Machine && !locked {
-                return true;
-            }
-            let bit = match kind {
-                Access::Load => 0b001,
-                Access::Store => 0b010,
-                Access::Fetch => 0b100,
-            };
-            cfg & bit != 0
-        }
+        Some(i) => pmp_perms(csrs, i, mode) & pmp_bit(kind) != 0,
         // No entry matched: machine mode may do anything, and so may everyone
         // else if PMP is not implemented at all.
         None => mode == Priv::Machine || csrs.pmp_count == 0,
+    }
+}
+
+/// What entry `i` permits an access from `mode`, one bit per [`Access`] as
+/// [`pmp_bit`] numbers them.
+///
+/// An M-mode access is constrained by an entry only when the entry is locked
+/// — or, on a Hazard3, when its bit in `pmpcfgm0` is set, which is the whole
+/// of the Xh3pmpm extension (RP2350 datasheet §3.8.6.2). `pmpcfgm0` is zero
+/// on every other hart.
+///
+/// On the RP2350 the three permission bits are stored transposed: R, W, X from
+/// bit 2 down rather than X, W, R (erratum RP2350-E6, datasheet §3.8.3.2 and
+/// the `PMPCFG0` field table). Firmware writes them in that order, so this is
+/// where they are put back.
+#[inline]
+fn pmp_perms(csrs: &Csrs, i: usize, mode: Priv) -> u8 {
+    let cfg = csrs.pmpcfg[i];
+    let enforced = mode != Priv::Machine || cfg & 0x80 != 0 || (csrs.pmpcfgm0 >> i) & 1 != 0;
+    if !enforced {
+        0b111
+    } else if csrs.is_hazard3() {
+        ((cfg & 0b001) << 2) | (cfg & 0b010) | ((cfg & 0b100) >> 2)
+    } else {
+        cfg & 0b111
     }
 }
 
@@ -560,7 +573,7 @@ fn pmp_span(csrs: &Csrs, addr: u64, mode: Priv) -> PmpSpan {
             continue;
         };
         if addr >= l && addr < h {
-            matched = Some(csrs.pmpcfg[i]);
+            matched = Some(i);
             lo = lo.max(l);
             hi = hi.min(h);
             break;
@@ -576,14 +589,7 @@ fn pmp_span(csrs: &Csrs, addr: u64, mode: Priv) -> PmpSpan {
         }
     }
     let perms = match matched {
-        Some(cfg) => {
-            let locked = cfg & 0x80 != 0;
-            if mode == Priv::Machine && !locked {
-                0b111
-            } else {
-                cfg & 0b111
-            }
-        }
+        Some(i) => pmp_perms(csrs, i, mode),
         None if mode == Priv::Machine || csrs.pmp_count == 0 => 0b111,
         None => 0,
     };

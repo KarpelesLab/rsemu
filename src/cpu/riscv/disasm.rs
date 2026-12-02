@@ -10,6 +10,11 @@
 //! Compressed instructions print their own mnemonic — a reader wants to see
 //! that the encoding was 16 bits — followed by the operands of the 32-bit
 //! instruction they expand to, which is the same instruction spelled in full.
+//!
+//! Which 16-bit encodings exist depends on the core: `Zcmp` takes the
+//! encodings of `C`'s stack-relative double store. The plain entry points list
+//! what a core with `C` alone decodes; the `_with` ones take an [`isa::Zc`],
+//! which is what a hart hands over for its own listings.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -170,11 +175,21 @@ pub fn format_word(word: u32, pc: u64, xlen: Xlen) -> String {
     let Some(insn) = isa::decode(word, xlen) else {
         return format!(".word 0x{word:08x}");
     };
-    format_decoded(insn.op, insn.fmt, insn.op.mnemonic(), word, pc)
+    format_decoded(insn.op, insn.fmt, insn.op.mnemonic(), word, pc, xlen)
+}
+
+/// The register list of a `Zcmp` push or pop, as an assembler spells it.
+fn zcmp_list(rlist: u32) -> String {
+    match isa::zcmp_registers(rlist).map_or(0, <[u8]>::len) {
+        0 => String::from("{<reserved>}"),
+        1 => String::from("{ra}"),
+        2 => String::from("{ra, s0}"),
+        n => format!("{{ra, s0-s{}}}", n - 2),
+    }
 }
 
 /// Format an instruction whose row is already known.
-fn format_decoded(op: Op, fmt: Fmt, mnemonic: &str, word: u32, pc: u64) -> String {
+fn format_decoded(op: Op, fmt: Fmt, mnemonic: &str, word: u32, pc: u64, xlen: Xlen) -> String {
     let rd = isa::rd(word);
     let rs1 = isa::rs1(word);
     let rs2 = isa::rs2(word);
@@ -293,6 +308,32 @@ fn format_decoded(op: Op, fmt: Fmt, mnemonic: &str, word: u32, pc: u64) -> Strin
             };
             format!("{mnemonic} {}, {}{suffix}", fnm(rd), xn(rs1))
         }
+        Fmt::Unary => format!("{mnemonic} {}, {}", xn(rd), xn(rs1)),
+        Fmt::CmPush => {
+            let rlist = isa::zcmp_rlist(word);
+            let adj = isa::zcmp_stack_adj(rlist, isa::zcmp_spimm(word), xlen);
+            // A push moves the stack pointer down and is written negative.
+            let sign = if op == Op::CmPush { "-" } else { "" };
+            format!("{mnemonic} {}, {sign}{adj}", zcmp_list(rlist))
+        }
+        Fmt::CmMv => {
+            let (r1, r2) = isa::zcmp_sregs(word);
+            format!("{mnemonic} {}, {}", xn(r1), xn(r2))
+        }
+        Fmt::Bextm => format!(
+            "{mnemonic} {}, {}, {}, {}",
+            xn(rd),
+            xn(rs1),
+            xn(rs2),
+            isa::h3_nbits(word)
+        ),
+        Fmt::Bextmi => format!(
+            "{mnemonic} {}, {}, {}, {}",
+            xn(rd),
+            xn(rs1),
+            rs2,
+            isa::h3_nbits(word)
+        ),
     }
 }
 
@@ -337,16 +378,27 @@ pub fn disassemble_one(
     xlen: Xlen,
     read: &mut impl FnMut(u64) -> Option<u16>,
 ) -> Option<Disassembled> {
+    disassemble_one_with(addr, xlen, isa::Zc::NONE, read)
+}
+
+/// [`disassemble_one`], for a core that implements `zc` as well as `C`.
+#[must_use]
+pub fn disassemble_one_with(
+    addr: u64,
+    xlen: Xlen,
+    zc: isa::Zc,
+    read: &mut impl FnMut(u64) -> Option<u16>,
+) -> Option<Disassembled> {
     let low = read(addr)?;
     if !isa::is_32bit(low) {
-        let text = match isa::decode_compressed(low, xlen) {
-            Some(c) => match isa::expand(low, xlen) {
+        let text = match isa::decode_compressed_with(low, xlen, zc) {
+            Some(c) => match isa::expand_with(low, xlen, zc) {
                 Some(word) => {
                     // The compressed mnemonic with the expanded operands: the
                     // reader sees both that it was 16 bits and what it does.
-                    match isa::decode(word, xlen) {
+                    match isa::decode_expanded(word, xlen) {
                         Some(insn) => {
-                            format_decoded(insn.op, insn.fmt, c.op.mnemonic(), word, addr)
+                            format_decoded(insn.op, insn.fmt, c.op.mnemonic(), word, addr, xlen)
                         }
                         None => c.op.mnemonic().to_string(),
                     }
@@ -388,6 +440,18 @@ pub fn disassemble_run(
     addr: u64,
     count: usize,
     xlen: Xlen,
+    read: impl FnMut(u64) -> Result<u16, Missing>,
+) -> Vec<Disassembled> {
+    disassemble_run_with(addr, count, xlen, isa::Zc::NONE, read)
+}
+
+/// [`disassemble_run`], for a core that implements `zc` as well as `C`.
+#[must_use]
+pub fn disassemble_run_with(
+    addr: u64,
+    count: usize,
+    xlen: Xlen,
+    zc: isa::Zc,
     mut read: impl FnMut(u64) -> Result<u16, Missing>,
 ) -> Vec<Disassembled> {
     let mut out = Vec::with_capacity(count);
@@ -395,7 +459,7 @@ pub fn disassemble_run(
     for _ in 0..count {
         // The first refusal in this instruction is the one the hole reports.
         let mut why = None;
-        let one = disassemble_one(at, xlen, &mut |a| match read(a) {
+        let one = disassemble_one_with(at, xlen, zc, &mut |a| match read(a) {
             Ok(half) => Some(half),
             Err(reason) => {
                 why = why.or(Some(reason));
@@ -546,7 +610,12 @@ mod tests {
         // row and make sure the formatter has an arm for its layout.
         for insn in isa::TABLE {
             let word = insn.bits;
-            let text = format_decoded(insn.op, insn.fmt, insn.op.mnemonic(), word, 0);
+            let xlen = if insn.width.allows(Xlen::Rv64) {
+                Xlen::Rv64
+            } else {
+                Xlen::Rv32
+            };
+            let text = format_decoded(insn.op, insn.fmt, insn.op.mnemonic(), word, 0, xlen);
             assert!(
                 text.starts_with(insn.op.mnemonic()),
                 "{} formatted as {text}",

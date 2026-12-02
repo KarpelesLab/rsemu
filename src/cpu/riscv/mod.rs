@@ -16,13 +16,25 @@
 //! | the interpreter | `exec` |
 //! | CSRs, privilege modes, trap causes, interrupt lines | [`csr`] |
 //! | Sv39/Sv32 walk, PMP, the software TLB | [`mmu`] |
+//! | stretches, sleep skipping, coupling, the Hazard3's pins | `sched` |
 //! | software IEEE-754 binary32 and binary64 | [`crate::float`] |
 //! | the `riscv-tests` runner and its ELF loader | `conformance`, [`elf`] |
 //!
 //! **RV64I and RV32I are the same core**, selected by [`Config::xlen`] — a
 //! construction property, never a `#[cfg]`, so one build of rsemu runs an RV64
 //! Linux machine and an RV32 microcontroller (`ROADMAP.md` §6). `M`, `A`, `F`,
-//! `D` and `C` are individually selectable for the same reason.
+//! `D` and `C` are individually selectable for the same reason, and so are
+//! `Zba`, `Zbb`, `Zbs`, `Zbkb`, `Zcb` and `Zcmp`.
+//!
+//! # A particular processor
+//!
+//! `part = "hazard3"` is the one this core knows: the processor of the
+//! RP2350, as that chip configures it ([`Config::hazard3`]). It is the same
+//! interpreter with [`csr::Part::Hazard3`] selected, which changes the
+//! corners the specification leaves to an implementation — and adds the
+//! part's four custom extensions, its external interrupt controller, its
+//! `unblock` pins and its published instruction timings. `csr` and `exec`
+//! say what each is taken from.
 //!
 //! # Floating point is software, and that is the point
 //!
@@ -80,6 +92,9 @@ pub mod disasm;
 pub mod elf;
 mod exec;
 pub mod isa;
+mod sched;
+
+pub use sched::{IrqPin, UnblockPin};
 
 // The IR frontend needs both this core and `src/ir`, so it has its own feature
 // rather than riding on either (ROADMAP.md §9).
@@ -102,6 +117,8 @@ pub use engine::Stats as JitStats;
 pub mod mmu;
 
 #[cfg(test)]
+mod h3tests;
+#[cfg(test)]
 mod tests;
 
 // The conformance runner reads a downloaded corpus off the filesystem, so it
@@ -122,15 +139,15 @@ use crate::core::error::{Error, Result};
 use crate::core::exec::{Exit, ExitMask, ExitingCore, Run};
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
-use crate::core::sched::{Budget, Consumed, ExitFlag, LiveCounter, TickCursor};
+use crate::core::sched::{Budget, Consumed, ExitFlag, LiveCounter, Stops, TickCursor};
 use crate::core::space::{AddressSpace, MemAttrs, MonitorSlot, RequesterId};
 use crate::core::spin;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{self, AtomicU32, AtomicU64, LockRank, Ordering};
 use crate::core::value::Width;
-use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink};
+use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 
-use csr::{Csrs, Extensions, Lines, Priv, irq};
+use csr::{Csrs, Extensions, Lines, Part, Priv, irq};
 use exec::{Exec, State};
 use isa::Xlen;
 use mmu::Tlb;
@@ -213,6 +230,10 @@ pub struct Config {
     pub misaligned: bool,
     /// This hart's identity in `MemAttrs::requester`.
     pub requester: RequesterId,
+    /// Whose implementation-defined corners this hart has, and — for a
+    /// processor whose timings are published — whose pipeline it is charged
+    /// by.
+    pub part: Part,
 }
 
 impl Config {
@@ -229,6 +250,28 @@ impl Config {
             pmp_count: csr::PMP_ENTRIES,
             misaligned: true,
             requester: RequesterId::ANONYMOUS,
+            part: Part::Generic,
+        }
+    }
+
+    /// A Hazard3 as the RP2350 configures it (RP2350 datasheet §3.8):
+    /// RV32IMAC with Zba, Zbb, Zbs, Zbkb, Zcb and Zcmp, machine and user
+    /// mode, the four Hazard3 custom extensions, eight PMP regions and three
+    /// hardwired ones, and a misaligned load or store raising its exception.
+    ///
+    /// The reset vector is the RP2350's: the last word of the RISC-V half of
+    /// its boot ROM (datasheet §5.4.1, table 465, "RISC-V Entry Point").
+    #[must_use]
+    pub const fn hazard3() -> Config {
+        Config {
+            xlen: Xlen::Rv32,
+            ext: Extensions::HAZARD3,
+            hartid: 0,
+            reset_vector: 0x7dfc,
+            pmp_count: 11,
+            misaligned: false,
+            requester: RequesterId::ANONYMOUS,
+            part: Part::Hazard3,
         }
     }
 
@@ -295,6 +338,23 @@ impl Config {
         ] {
             if present {
                 s.push(letter);
+            }
+        }
+        for (present, name) in [
+            (self.ext.zba, "zba"),
+            (self.ext.zbb, "zbb"),
+            (self.ext.zbs, "zbs"),
+            (self.ext.zbkb, "zbkb"),
+            (self.ext.zcb, "zcb"),
+            (self.ext.zcmp, "zcmp"),
+            (self.ext.xh3bextm, "xh3bextm"),
+            (self.ext.xh3irq, "xh3irq"),
+            (self.ext.xh3pmpm, "xh3pmpm"),
+            (self.ext.xh3power, "xh3power"),
+        ] {
+            if present {
+                s.push('_');
+                s.push_str(name);
             }
         }
         s
@@ -461,6 +521,13 @@ struct Session {
     /// no address space and no guest state at all, so nothing ever has to
     /// flush it.
     decode: isa::DecodeCache,
+    /// What to add to the cycle count to get this hart's position in its
+    /// clock domain, while a scheduled stretch is under way (`sched`).
+    offset: Option<u64>,
+    /// What to ask whether an access moved the end of the stretch under way.
+    stops: Option<Stops>,
+    /// Cycles asleep that were stepped over: a diagnostic, not state.
+    skipped: u64,
     /// The translation runtime, on a hart configured for it.
     ///
     /// Built on the first run rather than in `new`, because `new` performs no
@@ -519,6 +586,12 @@ pub struct Hart {
     /// A leaf-ranked lock read once per budget rather than per instruction, and
     /// wiring rather than state, so it is not snapshotted.
     exit: sync::Mutex<Option<ExitFlag>>,
+    /// Whether time asleep in `wfi` or `h3.block` is stepped over (`sched`).
+    idle_skip: bool,
+    /// The slice this hart asks to be coupled at, or zero (`sched`).
+    interleave: u64,
+    /// The `unblock-out` output.
+    outs: sched::Outputs,
 }
 
 /// The sinks this hart has published, one per input pin.
@@ -526,6 +599,8 @@ pub struct Hart {
 struct Pins {
     interrupts: Vec<(u64, Arc<InterruptPin>)>,
     reset: Option<Arc<ResetPin>>,
+    irqs: Vec<Arc<IrqPin>>,
+    unblock: Option<Arc<UnblockPin>>,
 }
 
 impl Hart {
@@ -555,6 +630,9 @@ impl Hart {
                     monitor: None,
                     time_src: None,
                     decode: isa::DecodeCache::new(),
+                    offset: None,
+                    stops: None,
+                    skipped: 0,
                     timing: Timing::default(),
                     spin: spin::Watch::new(cfg.requester),
                     #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
@@ -565,6 +643,9 @@ impl Hart {
             requester: AtomicU32::new(cfg.requester.0),
             pins: sync::Mutex::new(Pins::default()),
             exit: sync::Mutex::new(None),
+            idle_skip: false,
+            interleave: 0,
+            outs: sched::Outputs::new(),
             cfg,
         }
     }
@@ -578,17 +659,40 @@ impl Hart {
     /// silently ignored is an afternoon lost.
     pub fn from_props(props: &Props) -> Result<Hart> {
         let mut r = props.reader();
+        // A part is a whole configuration: it fixes the width, the extension
+        // list, the privilege modes, the PMP and the alignment rule, so a
+        // machine file that names one may not also set those.
+        let part = match r.or_enum("part", "generic", PARTS)? {
+            "hazard3" => Part::Hazard3,
+            _ => Part::Generic,
+        };
+        let preset = match part {
+            Part::Hazard3 => Some(Config::hazard3()),
+            Part::Generic => None,
+        };
+        if preset.is_some() {
+            for fixed in ["xlen", "isa", "pmp", "misaligned", "supervisor", "user"] {
+                if props.contains(fixed) {
+                    return Err(Error::Property(alloc::format!(
+                        "`{fixed}` cannot be given with `part = \"{}\"`, which fixes it",
+                        part.name()
+                    )));
+                }
+            }
+        }
         let xlen = match r.or_enum("xlen", "rv64", &["rv32", "rv64"])? {
             "rv32" => Xlen::Rv32,
             _ => Xlen::Rv64,
         };
         let isa = r.or("isa", String::from("imafdc"))?;
         let hartid = r.or("hartid", 0u64)?;
-        let reset_vector = r.or("reset", 0x8000_0000u64)?;
+        let reset_vector = r.or("reset", preset.map_or(0x8000_0000u64, |p| p.reset_vector))?;
         let pmp_count = r.or_range("pmp", csr::PMP_ENTRIES as u64, 0..=csr::PMP_ENTRIES as u64)?;
         let misaligned = r.or("misaligned", true)?;
         let supervisor = r.or("supervisor", true)?;
         let user = r.or("user", true)?;
+        let idle_skip = r.or("idle-skip", false)?;
+        let interleave = r.or_range("interleave", 0u64, 0..=u64::MAX)?;
         // Both values are named in every build, so a machine file validates
         // the same everywhere and a build that cannot run one says *why*
         // rather than "expected one of `interp`".
@@ -604,15 +708,15 @@ impl Hart {
         r.finish()?;
 
         let mut ext = Extensions {
-            m: false,
-            a: false,
-            f: false,
-            d: false,
-            c: false,
             s: supervisor,
             u: user,
+            ..Extensions::I
         };
-        for letter in isa.chars() {
+        // The single-letter extensions, then the multi-letter ones separated
+        // by underscores, as an ISA string spells them:
+        // `imac_zba_zbb_zbs_zbkb_zcb_zcmp`.
+        let mut names = isa.split('_');
+        for letter in names.next().unwrap_or("").chars() {
             match letter {
                 'i' => {}
                 'm' => ext.m = true,
@@ -629,10 +733,42 @@ impl Hart {
                 other => {
                     return Err(Error::Property(alloc::format!(
                         "`isa` names extension `{other}`, which this core does not \
-                         implement; it understands i, m, a, f, d, c and g"
+                         implement; it understands i, m, a, f, d, c and g, and after \
+                         an underscore zba, zbb, zbs, zbkb, zcb and zcmp"
                     )));
                 }
             }
+        }
+        for name in names {
+            match name {
+                // Always there.
+                "zicsr" | "zifencei" => {}
+                "zba" => ext.zba = true,
+                "zbb" => ext.zbb = true,
+                "zbs" => ext.zbs = true,
+                "zbkb" => ext.zbkb = true,
+                "zcb" => ext.zcb = true,
+                "zcmp" => ext.zcmp = true,
+                other => {
+                    return Err(Error::Property(alloc::format!(
+                        "`isa` names extension `{other}`, which this core does not \
+                         implement; after an underscore it understands zba, zbb, zbs, \
+                         zbkb, zcb and zcmp"
+                    )));
+                }
+            }
+        }
+        if (ext.zcb || ext.zcmp) && !ext.c {
+            return Err(Error::Property(String::from(
+                "`isa` names zcb or zcmp without c: both are extensions of the \
+                 compressed encodings",
+            )));
+        }
+        if ext.zcmp && ext.d {
+            return Err(Error::Property(String::from(
+                "`isa` names both zcmp and d: Zcmp takes the encodings the compressed \
+                 double-precision stack store has (Zc 1.0.4, \"Zcmp\")",
+            )));
         }
         #[cfg(not(all(feature = "cpu-riscv-lift", feature = "jit")))]
         if want_jit {
@@ -663,17 +799,35 @@ impl Hart {
         #[cfg(not(all(feature = "cpu-riscv-lift", feature = "jit")))]
         let engine = Engine::Interp;
 
-        let mut hart = Hart::new(Config {
-            xlen,
-            ext,
-            hartid,
-            reset_vector,
-            pmp_count: pmp_count as usize,
-            misaligned,
-            requester: RequesterId::ANONYMOUS,
-        });
+        let cfg = match preset {
+            Some(preset) => Config {
+                hartid,
+                reset_vector,
+                ..preset
+            },
+            None => Config {
+                xlen,
+                ext,
+                hartid,
+                reset_vector,
+                pmp_count: pmp_count as usize,
+                misaligned,
+                requester: RequesterId::ANONYMOUS,
+                part,
+            },
+        };
+        if want_jit && preset.is_some() {
+            return Err(Error::Property(alloc::format!(
+                "`part = \"{}\"` runs on the interpreter only: the part is charged \
+                 by its pipeline, which the translated engines do not model",
+                part.name()
+            )));
+        }
+        let mut hart = Hart::new(cfg);
         hart.engine = engine;
         hart.timer = timer;
+        hart.idle_skip = idle_skip;
+        hart.interleave = interleave;
         Ok(hart)
     }
 
@@ -1005,6 +1159,9 @@ impl Hart {
         let Some(space) = space.as_deref() else {
             return (0, None);
         };
+        if cfg.ext.xh3power && self.lines.take_unblock() {
+            state.unblocked = true;
+        }
         let mut exec = Exec::new(
             state,
             tlb,
@@ -1018,7 +1175,14 @@ impl Hart {
         .with_spin(spin)
         .with_decode(decode);
         let used = exec.step();
-        (used, exec.take_exit())
+        let exit = exec.take_exit();
+        let unblock = exec.unblock;
+        drop(session);
+        if unblock {
+            // With the lock released, as every output is driven.
+            self.outs.pulse_unblock();
+        }
+        (used, exit)
     }
 
     /// Advance the hart by one *unit of the configured engine*: one
@@ -1179,6 +1343,9 @@ impl Hart {
     /// sample's only consumer is the snapshot, which is exactly what it is
     /// for.
     pub fn run_budget(&self, ticks: u64) -> u64 {
+        if self.stretches() {
+            return self.run_budget_stretch(ticks);
+        }
         let owed = {
             let mut session = self.session.lock();
             // Once per scheduler round, which is the granularity a change of
@@ -1261,6 +1428,7 @@ impl Hart {
     /// the reproduction.
     pub fn attach_cursor(&self, cursor: &TickCursor) {
         *self.exit.lock() = Some(cursor.exit_flag());
+        self.couple(cursor);
         self.session.lock().timing.cursor = Some(cursor.clone());
     }
 
@@ -1351,7 +1519,7 @@ impl Hart {
         };
         let xlen = self.cfg.xlen;
         let attrs = MemAttrs::DEBUG.with_requester(self.effective_config().requester);
-        disasm::disassemble_run(pc, count, xlen, |addr| {
+        disasm::disassemble_run_with(pc, count, xlen, self.cfg.ext.zc(), |addr| {
             let phys = self
                 .translate_debug(addr)
                 .ok_or(disasm::Missing::Untranslated)?;
@@ -1376,7 +1544,7 @@ impl Hart {
         };
         let xlen = self.cfg.xlen;
         let attrs = MemAttrs::DEBUG.with_requester(self.effective_config().requester);
-        disasm::disassemble_run(addr, count, xlen, |at| {
+        disasm::disassemble_run_with(addr, count, xlen, self.cfg.ext.zc(), |at| {
             space
                 .read(at, Width::U16, attrs)
                 .map(|v| v as u16)
@@ -1385,12 +1553,37 @@ impl Hart {
     }
 }
 
+/// The processors `part = …` names.
+const PARTS: &[&str] = &["generic", "hazard3"];
+
 /// The `cpu.riscv` device class.
 pub static CLASS: DeviceClass = DeviceClass {
     name: "cpu.riscv",
     version: 1,
     summary: "RISC-V RV64GC / RV32 hart with M/S/U modes, Sv39 paging and software IEEE-754",
     properties: &[
+        PropertySpec {
+            name: "part",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "a particular processor: `hazard3` is the RP2350's, with its extensions, \
+                      CSRs, interrupt controller and instruction timings (default `generic`)",
+        },
+        PropertySpec {
+            name: "idle-skip",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "step over the time a hart spends asleep in `wfi` or `h3.block` \
+                      (default false)",
+        },
+        PropertySpec {
+            name: "interleave",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "couple this hart to the others on its board that ask the same, so a \
+                      signal between them lands at the instruction that sent it; the value \
+                      is how many cycles two awake harts may run apart (default 0: off)",
+        },
         PropertySpec {
             name: "xlen",
             kind: ValueKind::Str,
@@ -1401,7 +1594,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "isa",
             kind: ValueKind::Str,
             required: false,
-            summary: "extension letters beyond I: any of `mafdc`, or `g` for `imafd`",
+            summary: "extension letters beyond I: any of `mafdc`, or `g` for `imafd`; then \
+                      any of `_zba`, `_zbb`, `_zbs`, `_zbkb`, `_zcb`, `_zcmp`",
         },
         PropertySpec {
             name: "hartid",
@@ -1526,6 +1720,21 @@ impl Device for Hart {
             pins.reset = Some(Arc::clone(&pin));
             return Some(SinkPin { sink: pin, line: 0 });
         }
+        if port == "unblock-in" && self.cfg.ext.xh3power {
+            let pin = Arc::new(UnblockPin::new(Arc::clone(&self.lines), sources));
+            pins.unblock = Some(Arc::clone(&pin));
+            return Some(SinkPin { sink: pin, line: 0 });
+        }
+        if let Some(line) = sched::irq_line(port, self.cfg.ext.xh3irq) {
+            let pin = Arc::new(IrqPin::new(Arc::clone(&self.lines), line, sources));
+            pins.irqs.push(Arc::clone(&pin));
+            return Some(SinkPin { sink: pin, line });
+        }
+        // On a hart with an Xh3irq controller `meip` is the controller's
+        // output, not a pin.
+        if port == "meip" && self.cfg.ext.xh3irq {
+            return None;
+        }
         let mask = pin_mask(port)?;
         let pin = Arc::new(InterruptPin::new(Arc::clone(&self.lines), mask, sources));
         pins.interrupts.push((mask, Arc::clone(&pin)));
@@ -1535,8 +1744,25 @@ impl Device for Hart {
         })
     }
 
+    fn connect(&self, port: &str, source: WireSource) -> Result<()> {
+        if port == "unblock-out" && self.cfg.ext.xh3power {
+            self.outs.connect(source);
+            return Ok(());
+        }
+        Err(Error::Config {
+            at: port.to_string(),
+            message: "a RISC-V hart drives `unblock-out`, and only one with Xh3power \
+                      (`part = \"hazard3\"`)"
+                .to_string(),
+        })
+    }
+
     fn is_runnable(&self) -> bool {
         true
+    }
+
+    fn run_parked(&self) -> Option<u64> {
+        self.parked()
     }
 
     fn run(&self, budget: Budget) -> Consumed {
@@ -1569,6 +1795,8 @@ impl Device for Hart {
             // one does, and clearing them would make the reset lie about the
             // machine.
             self.lines.set_all_pending(0);
+            self.lines.set_all_irq(0);
+            self.lines.take_unblock();
         }
     }
 
@@ -1635,6 +1863,28 @@ impl Device for Hart {
         // the controller's supervisor line and the software `SEIP` bit come
         // back as the two things they are.
         w.write_u64(self.lines.raw())?;
+        if self.cfg.part == Part::Hazard3 {
+            // What a Hazard3 has that a generic hart does not, after
+            // everything the two share so that a generic hart's chunk is
+            // what it always was.
+            w.write_bool(s.blocked)?;
+            // An unblock signal still on the input is written as taken, so
+            // that a restored hart needs no latch of its own to be the hart
+            // that was saved (`Hart::parked` answers alike for both).
+            w.write_bool(s.unblocked || self.lines.unblock_pending())?;
+            w.write_u64(s.btb)?;
+            w.write_u8(s.load_rd)?;
+            w.write_bool(s.jumped)?;
+            w.write_u16(c.pmpcfgm0)?;
+            w.write_u8(c.msleep)?;
+            w.write_u64(c.meiea)?;
+            w.write_u64(c.meifa)?;
+            for word in c.meipra {
+                w.write_u64(word)?;
+            }
+            w.write_u32(c.meicontext)?;
+            w.write_u64(self.lines.irq())?;
+        }
         Ok(())
     }
 
@@ -1699,6 +1949,24 @@ impl Device for Hart {
             *slot = r.read_u64()?;
         }
         let pending = r.read_u64()?;
+        let mut levels = 0;
+        if self.cfg.part == Part::Hazard3 {
+            s.blocked = r.read_bool()?;
+            s.unblocked = r.read_bool()?;
+            s.btb = r.read_u64()?;
+            s.load_rd = r.read_u8()?;
+            s.jumped = r.read_bool()?;
+            let c = &mut s.csrs;
+            c.pmpcfgm0 = r.read_u16()?;
+            c.msleep = r.read_u8()? & 0b111;
+            c.meiea = r.read_u64()?;
+            c.meifa = r.read_u64()?;
+            for word in &mut c.meipra {
+                *word = r.read_u64()?;
+            }
+            c.meicontext = r.read_u32()? & csr::meicontext::STORED;
+            levels = r.read_u64()?;
+        }
         let mut session = self.session.lock();
         session.state = s;
         // The *global* half of the reservation is derived and is not in the
@@ -1723,6 +1991,8 @@ impl Device for Hart {
         }
         drop(session);
         self.lines.set_all_pending(pending);
+        self.lines.set_all_irq(levels);
+        self.lines.take_unblock();
         Ok(())
     }
 }
@@ -1811,6 +2081,9 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schema() -> crate::machine::validate::ClassSchema {
     use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
     ClassSchema::new(CLASS.name)
+        .prop(PropSchema::new("part", ValueKind::Str).values(PARTS))
+        .prop(PropSchema::new("idle-skip", ValueKind::Bool))
+        .prop(PropSchema::new("interleave", ValueKind::Uint))
         .prop(PropSchema::new("xlen", ValueKind::Str).values(&["rv32", "rv64"]))
         .prop(PropSchema::new("isa", ValueKind::Str))
         .prop(PropSchema::new("hartid", ValueKind::Uint))
@@ -1831,6 +2104,13 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .port("seip", PortDir::In)
         .port("stip", PortDir::In)
         .port("reset", PortDir::In)
+        // A Hazard3's: the external interrupt controller's inputs, and the
+        // unblock signal `h3.unblock` posts and `h3.block` waits for —
+        // cross-wire two harts' and feed each back into its own input, as
+        // the RP2350 does.
+        .port_bank("irq", PortDir::In, csr::H3_IRQS)
+        .port("unblock-in", PortDir::In)
+        .port("unblock-out", PortDir::Out)
 }
 
 /// One of the hart's interrupt inputs, as something a wire can drive.
@@ -1959,7 +2239,7 @@ pub fn describe_isa() -> String {
             insn.bits,
             insn.mask,
             insn.op.mnemonic(),
-            "c",
+            insn.ext.name(),
             insn.op.summary()
         );
     }

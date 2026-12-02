@@ -12,12 +12,36 @@
 //! about the machine being modelled rather than an invention, and it is what
 //! `ROADMAP.md` §6 asks for: accounting driven through the bus.
 //!
+//! # A Hazard3 counts its pipeline instead
+//!
+//! The paragraph above is the rule for a hart that is no particular
+//! processor. [`Part::Hazard3`] *is* one, its manufacturer publishes what
+//! each instruction costs (RP2350 datasheet §3.8.7, "Instruction cycle
+//! counts"), and firmware on the part measures time by it — so that hart is
+//! charged by that table: one cycle an instruction, at its fetch, and then
+//! the stalls the table names. A jump is two; a branch one when the
+//! single-entry predictor has it right and two when not (§3.8.7.10, with the
+//! delay-loop caveat of §3.8.7.10.1); a load one, or two when the next
+//! instruction needs its result a stage early (footnote 2); a divide 18 or
+//! 19; an AMO four; a `Zcmp` push or pop one and one for each register;
+//! `mret` two, an exception three, `wfi` at least two; and one more for a
+//! jump to a 32-bit instruction that is not 32-bit aligned (footnote 1).
+//! The data accesses themselves are free, because they are in the pipeline
+//! stages already counted. [`Exec::h3_stall`] has what is inferred.
+//!
+//! Not counted, because the datasheet gives no number: bus stalls (a flash
+//! cache miss, an APB bridge), and the wake-up latency of the deeper sleep
+//! states `msleep` selects.
+//!
 //! # The compressed extension has no code here
 //!
 //! Volume I defines every 16-bit encoding as an alias for exactly one 32-bit
 //! instruction, so [`isa::expand`] turns a compressed instruction into its
 //! base form and the rest of this file never learns that `C` exists. One
-//! implementation, not two that can disagree.
+//! implementation, not two that can disagree. `Zcb` is the same again. `Zcmp`
+//! is not — a push is a sequence, not an alias — so its six instructions are
+//! rows of their own that a compressed encoding expands to
+//! ([`isa::ZCMP_OPCODE`]), executed in [`Exec::zcmp`].
 //!
 //! # Sources
 //!
@@ -30,13 +54,14 @@
 
 use super::Timing;
 use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
+use crate::core::sched::Stops;
 use crate::core::space::{AccessPurpose, AddressSpace, BusLockGuard, MemAttrs, MonitorSlot};
 use crate::core::spin::Watch;
 use crate::core::sync;
 use crate::core::value::Width;
 
-use super::csr::{self, Csrs, Lines, Priv, cause, irq, status};
-use super::isa::{self, Op, Xlen};
+use super::csr::{self, Csrs, Lines, Part, Priv, cause, irq, status};
+use super::isa::{self, Fmt, Op, Xlen};
 use super::mmu::{self, Access, Tlb};
 use super::{Config, PAGE_MASK};
 use crate::float::{self, B32, B64, Env, Flags, Format, Round};
@@ -108,7 +133,28 @@ pub(super) struct State {
     pub wfi: bool,
     /// How many accesses the address space refused.
     pub faults: u64,
+    /// Whether an `h3.block` is stalling the hart (Xh3power): like `wfi`,
+    /// and ended by an unblock signal as well.
+    pub blocked: bool,
+    /// The unblock latch: an unblock signal has arrived since the last
+    /// `h3.block` finished, so the next one falls through (RP2350 datasheet
+    /// §3.4, "sticky").
+    pub unblocked: bool,
+    /// Hazard3's branch target buffer: the address of the last taken
+    /// backward branch, or [`NO_BRANCH`]. Part of the state because it
+    /// decides what the next branch costs.
+    pub btb: u64,
+    /// The register the previous instruction loaded, for Hazard3's load-use
+    /// stall, or zero; bit 7 marks an `lr`/`sc`.
+    pub load_rd: u8,
+    /// The previous instruction redirected the fetch, so a misaligned 32-bit
+    /// instruction here costs Hazard3 a second bus cycle.
+    pub jumped: bool,
 }
+
+/// [`State::btb`] when the predictor holds nothing: no instruction is at an
+/// odd address.
+pub(super) const NO_BRANCH: u64 = u64::MAX;
 
 impl State {
     /// The reset state for a given configuration.
@@ -117,12 +163,17 @@ impl State {
             x: [0; 32],
             f: [0; 32],
             pc: cfg.xlen.trunc(cfg.reset_vector),
-            csrs: Csrs::new(cfg.xlen, cfg.ext, cfg.hartid, cfg.pmp_count),
+            csrs: Csrs::for_part(cfg.part, cfg.xlen, cfg.ext, cfg.hartid, cfg.pmp_count),
             reservation: None,
             cycles: 0,
             debt: 0,
             wfi: false,
             faults: 0,
+            blocked: false,
+            unblocked: false,
+            btb: NO_BRANCH,
+            load_rd: 0,
+            jumped: false,
         }
     }
 }
@@ -197,6 +248,30 @@ pub(super) struct Exec<'a> {
     /// only an instruction that reads `time` consults ([`Exec::csr_access`]).
     /// One borrow for both: see [`Timing`].
     timing: &'a Timing,
+    /// Whether this hart is a Hazard3, which is charged by its pipeline
+    /// rather than by its bus accesses (see the module documentation).
+    h3: bool,
+    /// Set once a Hazard3 instruction has paid for its fetch: the accesses
+    /// after it are in pipeline stages already counted.
+    paid: bool,
+    /// What to add to [`State::cycles`] to get this hart's position in its
+    /// clock domain, as [`TickCursor::set`](crate::core::sched::TickCursor::set)
+    /// wants it. Zero for a hart driven a step at a time, whose cycle count
+    /// *is* its position; a scheduled stretch re-anchors it every call
+    /// (`Hart::run_stretch`), so that a reset — which zeroes the count —
+    /// does not take the published position back with it.
+    offset: u64,
+    /// What to ask whether an access has moved the end of the stretch
+    /// ([`Exec::settle`]), when the stretch has one.
+    stops: Option<&'a Stops>,
+    /// The stretch's allowance, which an access may lower.
+    room: u64,
+    /// What to add to [`State::cycles`] to get the cycles this stretch has
+    /// used.
+    spent: u64,
+    /// The instruction posted an unblock signal (`h3.unblock`): the caller
+    /// pulses the `unblock` output once the step is over.
+    pub(super) unblock: bool,
 }
 
 /// Physical memory as the page-table walker sees it.
@@ -290,7 +365,129 @@ impl<'a> Exec<'a> {
             wrote_instret: false,
             timing: &NOTHING_SCHEDULED,
             decode: None,
+            h3: matches!(cfg.part, Part::Hazard3),
+            paid: false,
+            offset: 0,
+            stops: None,
+            room: u64::MAX,
+            spent: 0,
+            unblock: false,
         }
+    }
+
+    /// Make this borrow ready for another step: what [`Exec::new`] sets up
+    /// that a step uses up. A stretch builds one borrow and steps it many
+    /// times (`Hart::run_stretch`), because building one moves a dozen
+    /// references into place and that was being done per instruction.
+    #[inline]
+    pub(super) fn rearm(&mut self) {
+        self.used = 0;
+        self.wrote_n = 0;
+        self.wrote_instret = false;
+        self.unblock = false;
+    }
+
+    /// Give this borrow a scheduled stretch: `offset` turns the cycle count
+    /// into a position in the hart's clock domain, and the stretch has
+    /// `room` cycles of which `used` are already charged, which an access
+    /// may lower through `stops` ([`Exec::settle`]).
+    pub(super) fn with_stretch(
+        mut self,
+        offset: u64,
+        stops: Option<&'a Stops>,
+        room: u64,
+        used: u64,
+    ) -> Exec<'a> {
+        self.offset = offset;
+        self.stops = stops;
+        self.room = room;
+        self.spent = used.wrapping_sub(self.st.cycles);
+        self
+    }
+
+    /// The stretch's allowance as it now stands: what it was given, or less
+    /// if an access has moved the end of the budget in.
+    #[inline]
+    pub(super) fn room(&self) -> u64 {
+        self.room
+    }
+
+    /// This hart's position in its clock domain.
+    #[inline]
+    fn here(&self) -> u64 {
+        self.offset.wrapping_add(self.st.cycles)
+    }
+
+    /// Ask the scheduler whether the access just made moved where this
+    /// stretch has to end (`core::sched::TickCursor::settle`): a write that
+    /// starts a timer gives it an event the round was not bounded by, and so
+    /// does one that raises an input of a coupled hart waiting for its turn.
+    /// Two loads and a branch when the access was served by plain memory.
+    #[inline]
+    fn settle(&mut self) {
+        if let Some(stops) = self.stops
+            && stops.touched()
+        {
+            self.settle_touched(stops);
+        }
+    }
+
+    /// The rare half of [`Exec::settle`]: the access reached a lazily
+    /// advanced device, or something asked this hart to end its turn.
+    #[cold]
+    #[inline(never)]
+    fn settle_touched(&mut self, stops: &Stops) {
+        let here = self.here();
+        if let Some(at) = stops.settle_touched(here) {
+            let used = self.spent.wrapping_add(self.st.cycles);
+            self.room = self.room.min(used.saturating_add(at.saturating_sub(here)));
+        }
+    }
+
+    /// The hart has just gone to sleep: ask the scheduler whether this
+    /// stretch has to end here (`core::sched::Stops::park`), which it does
+    /// when a coupled hart that could wake this one has yet to take its turn.
+    #[cold]
+    #[inline(never)]
+    fn park(&mut self) {
+        let Some(stops) = self.stops else {
+            return;
+        };
+        let here = self.here();
+        if let Some(at) = stops.park(here) {
+            let used = self.spent.wrapping_add(self.st.cycles);
+            self.room = self.room.min(used.saturating_add(at.saturating_sub(here)));
+        }
+    }
+
+    /// The interrupt-pending register as this hart computes it.
+    ///
+    /// The lines' word, except that on a hart with an Xh3irq controller
+    /// `meip` is the controller's output rather than a wire: asserted while
+    /// an external interrupt is pending, enabled, and of priority at least
+    /// `meicontext.preempt` (RP2350 datasheet, `MIP`).
+    #[inline]
+    pub(super) fn mip(&self) -> u64 {
+        let pending = self.lines.pending();
+        if !self.cfg.ext.xh3irq {
+            return pending;
+        }
+        let pending = pending & !irq::MEI;
+        if self.st.csrs.meip(self.lines.irq()) {
+            pending | irq::MEI
+        } else {
+            pending
+        }
+    }
+
+    /// Whether the hart is asleep with nothing in sight that ends the sleep:
+    /// no interrupt both pending and enabled, and for an `h3.block` no
+    /// unblock latched.
+    #[inline]
+    pub(super) fn sleeping(&self) -> bool {
+        (self.st.wfi || self.st.blocked)
+            && self.mip() & self.st.csrs.mie == 0
+            && !(self.st.blocked && self.st.unblocked)
     }
 
     /// Lend this borrow the hart's decode memo ([`isa::DecodeCache`]).
@@ -375,7 +572,7 @@ impl<'a> Exec<'a> {
     #[inline]
     pub(super) fn publish_position(&self) {
         if let Some(cursor) = &self.timing.cursor {
-            cursor.set(self.st.cycles);
+            cursor.set(self.here());
         }
     }
 
@@ -384,7 +581,8 @@ impl<'a> Exec<'a> {
     /// Returns the bus accesses charged, which is never zero: even a stalled
     /// `WFI` charges one, so a scheduler always makes progress.
     pub(super) fn step(&mut self) -> u64 {
-        if let Some(code) = self.pending_interrupt() {
+        let mip = self.mip();
+        if let Some(code) = self.interrupt_in(mip) {
             // Taking the trap *is* the end of a `WFI`: Volume II, "Wait for
             // Interrupt", "the interrupt trap will be taken on the following
             // instruction, i.e., execution resumes in the trap handler". Left
@@ -393,22 +591,27 @@ impl<'a> Exec<'a> {
             // asleep on one PLIC source, and the other claimed it) put the
             // hart back to sleep *inside its handler*.
             self.st.wfi = false;
+            self.end_block();
+            self.this_pc = self.st.pc;
             self.enter_trap(Trap::bare(code), true);
             self.st.pc = self.next_pc;
             return self.used.max(1);
         }
-        if self.st.wfi {
+        if self.st.wfi || self.st.blocked {
             // Volume II: the stall ends when an enabled interrupt becomes
             // pending. It is also architecturally legal to wake for any other
             // reason, but waking only on an interrupt is the behaviour a guest
-            // can actually reason about.
-            if self.lines.pending() & self.st.csrs.mie == 0 {
+            // can actually reason about. An `h3.block` ends on an unblock
+            // signal as well.
+            if mip & self.st.csrs.mie == 0 && !(self.st.blocked && self.st.unblocked) {
                 self.charge();
                 return self.used;
             }
             self.st.wfi = false;
+            self.end_block();
         }
 
+        self.paid = false;
         self.this_pc = self.st.pc;
         self.next_pc = self.st.pc;
         match self.execute() {
@@ -434,6 +637,18 @@ impl<'a> Exec<'a> {
             },
         }
         self.used.max(1)
+    }
+
+    /// An `h3.block` stops stalling. The unblock latch goes with it whatever
+    /// ended the stall: it is cleared as the stall is released, so that the
+    /// signal which woke a block does not also let the next one through
+    /// (`hazard3_power_ctrl.v`).
+    #[inline]
+    fn end_block(&mut self) {
+        if self.st.blocked {
+            self.st.blocked = false;
+            self.st.unblocked = false;
+        }
     }
 
     /// Take the exit this step produced, if it produced one.
@@ -894,7 +1109,12 @@ impl<'a> Exec<'a> {
     /// collide. Translating a second time instead would charge a second walk
     /// on a TLB miss.
     fn read_at(&mut self, vaddr: u64, phys: u64, width: Width, kind: Access) -> Result<u64, Trap> {
-        self.charge();
+        if !self.paid {
+            self.charge();
+            // A Hazard3 instruction's one cycle is its fetch; what it reads
+            // and writes after that is free (see the module documentation).
+            self.paid = self.h3;
+        }
         self.publish_position();
         // The bus is told which of the two reasons for reading this is, so a
         // mapping without `Perms::EXEC` refuses a fetch and answers a load.
@@ -902,7 +1122,9 @@ impl<'a> Exec<'a> {
             Access::Fetch => self.attrs.with_purpose(AccessPurpose::FETCH),
             _ => self.attrs,
         };
-        match self.tlb.read_phys(self.space, phys, width, attrs) {
+        let read = self.tlb.read_phys(self.space, phys, width, attrs);
+        self.settle();
+        match read {
             Ok(v) => Ok(v),
             Err(_) => {
                 // A refused access is a bus fault, which RISC-V *does* have a
@@ -921,9 +1143,13 @@ impl<'a> Exec<'a> {
     /// One write that does not cross a page boundary.
     fn write_once(&mut self, vaddr: u64, width: Width, value: u64) -> Result<(), Trap> {
         let phys = self.translate(vaddr, Access::Store, width.bytes())?;
-        self.charge();
+        if !self.paid {
+            self.charge();
+        }
         self.publish_position();
-        match self.space.write(phys, width, value, self.attrs) {
+        let wrote = self.space.write(phys, width, value, self.attrs);
+        self.settle();
+        match wrote {
             Ok(()) => {
                 self.note_write(phys);
                 Ok(())
@@ -1213,14 +1439,23 @@ impl<'a> Exec<'a> {
         // Without C, an instruction address with bit 1 set is misaligned; the
         // check belongs on the *jump*, so by the time a fetch happens the
         // address is already known good.
-        let low = self.read_once(pc, Width::U16, Access::Fetch)? as u16;
+        let (low, word) = match self.fetch_word(pc) {
+            Some(word) => (word as u16, Some(word)),
+            None => (self.read_once(pc, Width::U16, Access::Fetch)? as u16, None),
+        };
+        if let Some(word) = word
+            && isa::is_32bit(low)
+        {
+            return Ok((word, u64::from(word), 4));
+        }
         if !isa::is_32bit(low) {
             if !self.cfg.ext.c {
                 return Err(Trap::illegal(u64::from(low)));
             }
+            let zc = self.cfg.ext.zc();
             let expanded = match self.decode.as_deref_mut() {
-                Some(memo) => memo.expand(low, self.cfg.xlen),
-                None => isa::expand(low, self.cfg.xlen),
+                Some(memo) => memo.expand_with(low, self.cfg.xlen, zc),
+                None => isa::expand_with(low, self.cfg.xlen, zc),
             };
             let word = expanded.ok_or(Trap::illegal(u64::from(low)))?;
             return Ok((word, u64::from(low), 2));
@@ -1233,6 +1468,36 @@ impl<'a> Exec<'a> {
         Ok((word, u64::from(word), 4))
     }
 
+    /// A Hazard3's fetch of the word at a 32-bit-aligned `pc`, as one bus
+    /// access: what the hardware's fetch is ("the instruction fetch is
+    /// cracked into two naturally-aligned bus accesses" only when it is not
+    /// aligned, datasheet §3.8.7.4), and half the work of two halfword reads
+    /// on the path every instruction takes.
+    ///
+    /// `None` wherever that is not certainly the same as reading the
+    /// halfwords one at a time, and the caller then does exactly that: a hart
+    /// that counts bus accesses (the two halves are two cycles there, and the
+    /// translated engines count them so), a `pc` that is 2 mod 4, and a word
+    /// that PMP or the bus refuses whole — the instruction may be sixteen
+    /// bits at the very end of what may be fetched. Nothing is charged twice:
+    /// a Hazard3 pays for its fetch once ([`Exec::read_at`]).
+    #[inline]
+    fn fetch_word(&mut self, pc: u64) -> Option<u32> {
+        if !self.h3 || pc & 3 != 0 {
+            return None;
+        }
+        let phys = self.translate(pc, Access::Fetch, 4).ok()?;
+        if !self.paid {
+            self.charge();
+            self.paid = true;
+        }
+        self.publish_position();
+        let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
+        let read = self.tlb.read_phys(self.space, phys, Width::U32, attrs);
+        self.settle();
+        read.ok().map(|word| word as u32)
+    }
+
     /// Whether an instruction's extension is present in this configuration.
     fn has(&self, ext: isa::Ext) -> bool {
         match ext {
@@ -1242,6 +1507,17 @@ impl<'a> Exec<'a> {
             isa::Ext::F => self.cfg.ext.f,
             isa::Ext::D => self.cfg.ext.d,
             isa::Ext::C => self.cfg.ext.c,
+            isa::Ext::Zba => self.cfg.ext.zba,
+            isa::Ext::Zbb => self.cfg.ext.zbb,
+            isa::Ext::ZbbZbkb => self.cfg.ext.zbb || self.cfg.ext.zbkb,
+            isa::Ext::Zbs => self.cfg.ext.zbs,
+            isa::Ext::Zbkb => self.cfg.ext.zbkb,
+            isa::Ext::Zcmp => self.cfg.ext.zcmp,
+            isa::Ext::Xh3bextm => self.cfg.ext.xh3bextm,
+            // Always decoded: without the extension the two hints are the
+            // `slt x0, x0, …` they are encoded as, which the instruction
+            // itself sees to.
+            isa::Ext::Xh3power => true,
         }
     }
 
@@ -1257,8 +1533,17 @@ impl<'a> Exec<'a> {
     /// one is always taken, one destined for the current privilege is taken
     /// only if that privilege's global enable is set, and one destined for a
     /// lower privilege is never taken.
+    #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
     pub(super) fn pending_interrupt(&self) -> Option<u64> {
-        let ready = self.lines.pending() & self.st.csrs.mie;
+        self.interrupt_in(self.mip())
+    }
+
+    /// The highest-priority interrupt that may be taken right now, given the
+    /// pending register: the rule above, which a step applies to the `mip` it
+    /// has already computed.
+    #[inline]
+    fn interrupt_in(&self, mip: u64) -> Option<u64> {
+        let ready = mip & self.st.csrs.mie;
         if ready == 0 {
             return None;
         }
@@ -1309,6 +1594,27 @@ impl<'a> Exec<'a> {
         // to the host never reaches it, so this is exactly one count per trap
         // the guest saw (`core::trace::Exceptions`).
         self.lines.count_trap(trap.cause, interrupt);
+        let mut trap = trap;
+        if self.h3 {
+            // "Hazard3 hardwires mtval to zero" (RP2350 datasheet §3.8.4.1).
+            trap.tval = 0;
+            // An exception is three cycles, "for jumping to mtvec" (§3.8.7.5,
+            // `ecall`), of which the fetch was one. What an interrupt's entry
+            // costs the datasheet does not say; it is the one cycle every
+            // step charges.
+            if !interrupt {
+                self.charge_n(2);
+            }
+            self.st.jumped = true;
+            self.st.load_rd = 0;
+        }
+        if self.cfg.ext.xh3irq {
+            // Entering the external interrupt vector pushes the preemption
+            // priority stack; any other trap clears `MRETEIRQ` (§3.8.6.1.5).
+            let external = interrupt && trap.cause == cause::IRQ_M_EXT;
+            let levels = self.lines.irq();
+            self.st.csrs.meicontext_enter(external, levels);
+        }
         let csrs = &mut self.st.csrs;
         let bit = 1u64 << trap.cause;
         let delegated = if interrupt {
@@ -1375,6 +1681,9 @@ impl<'a> Exec<'a> {
     /// clear `MPRV` unless returning to machine mode.
     fn trap_return(&mut self, machine: bool) {
         let csrs = &mut self.st.csrs;
+        if machine && csrs.ext.xh3irq {
+            csrs.meicontext_exit();
+        }
         let lowest = if csrs.ext.u {
             Priv::User
         } else {
@@ -1478,13 +1787,20 @@ impl<'a> Exec<'a> {
         let (word, encoding, len) = self.fetch()?;
         self.next_pc = self.this_pc.wrapping_add(len);
 
-        let insn = match self.decode.as_deref_mut() {
-            Some(memo) => memo.decode(word, self.cfg.xlen),
-            None => isa::decode(word, self.cfg.xlen),
+        // A word that was expanded from sixteen bits may be one of the
+        // `Zcmp` rows; one that was fetched as thirty-two may not.
+        let insn = match (self.decode.as_deref_mut(), len) {
+            (Some(memo), 2) => memo.decode_expanded(word, self.cfg.xlen),
+            (Some(memo), _) => memo.decode(word, self.cfg.xlen),
+            (None, 2) => isa::decode_expanded(word, self.cfg.xlen),
+            (None, _) => isa::decode(word, self.cfg.xlen),
         }
         .ok_or(Trap::illegal(encoding))?;
         if !self.has(insn.ext) {
             return Err(Trap::illegal(encoding));
+        }
+        if self.h3 {
+            self.h3_stall(insn, word, len);
         }
         // Every F and D instruction — including a plain load or store of a
         // float — is illegal while mstatus.FS says the unit is off.
@@ -1594,6 +1910,14 @@ impl<'a> Exec<'a> {
                 self.set_x(rd, v);
             }
             Op::Div | Op::Divu | Op::Rem | Op::Remu => {
+                if self.h3 {
+                    // Eighteen cycles, and one more when the sequential
+                    // divider has to negate a negative dividend first
+                    // ("18 or 19, depending on sign correction", §3.8.7.2;
+                    // which operand it is, from `hazard3_muldiv_seq.v`).
+                    let negate = matches!(insn.op, Op::Div | Op::Rem) && (a as i64) < 0;
+                    self.charge_n(17 + u64::from(negate));
+                }
                 let v = self.divide(insn.op, a, b, self.cfg.xlen.bits());
                 self.set_x(rd, v);
             }
@@ -1626,6 +1950,7 @@ impl<'a> Exec<'a> {
                 self.check_target(target)?;
                 self.set_x(rd, self.next_pc);
                 self.next_pc = target;
+                self.h3_jump();
             }
             Op::Jalr => {
                 // The low bit of the computed target is cleared, not checked:
@@ -1636,6 +1961,7 @@ impl<'a> Exec<'a> {
                 let link = self.next_pc;
                 self.next_pc = target;
                 self.set_x(rd, link);
+                self.h3_jump();
             }
             Op::Beq | Op::Bne | Op::Blt | Op::Bge | Op::Bltu | Op::Bgeu => {
                 let taken = match insn.op {
@@ -1646,13 +1972,16 @@ impl<'a> Exec<'a> {
                     Op::Bltu => a < b,
                     _ => a >= b,
                 };
+                let target = self
+                    .cfg
+                    .xlen
+                    .trunc(self.this_pc.wrapping_add(isa::imm_b(word) as u64));
                 if taken {
-                    let target = self
-                        .cfg
-                        .xlen
-                        .trunc(self.this_pc.wrapping_add(isa::imm_b(word) as u64));
                     self.check_target(target)?;
                     self.next_pc = target;
+                }
+                if self.h3 {
+                    self.h3_branch(taken, target);
                 }
             }
 
@@ -1675,6 +2004,7 @@ impl<'a> Exec<'a> {
                     raw
                 };
                 self.set_x(rd, v);
+                self.st.load_rd = rd as u8;
             }
             Op::Sb | Op::Sh | Op::Sw | Op::Sd => {
                 let addr = self.cfg.xlen.trunc(a.wrapping_add(isa::imm_s(word) as u64));
@@ -1765,6 +2095,7 @@ impl<'a> Exec<'a> {
                 // argument, and neither half is enough on its own.
                 let v = self.reserve_then_read(a, width)?;
                 self.set_x(rd, sign_extend(v, bytes * 8));
+                self.st.load_rd = rd as u8 | 0x80;
             }
             Op::ScW | Op::ScD => {
                 // Consulting the reservation and storing are two acts, and the
@@ -1802,6 +2133,7 @@ impl<'a> Exec<'a> {
                 } else {
                     self.set_x(rd, 1);
                 }
+                self.st.load_rd = rd as u8 | 0x80;
             }
             Op::AmoswapW
             | Op::AmoaddW
@@ -1821,6 +2153,11 @@ impl<'a> Exec<'a> {
             | Op::AmomaxD
             | Op::AmominuD
             | Op::AmomaxuD => {
+                if self.h3 {
+                    // Four cycles an attempt (§3.8.7.3); this model's AMO
+                    // never loses its reservation, so there is one.
+                    self.charge_n(3);
+                }
                 self.amo(insn.op, rd, self.cfg.xlen.trunc(a), b)?;
             }
 
@@ -1844,6 +2181,7 @@ impl<'a> Exec<'a> {
                     return Err(Trap::illegal(encoding));
                 }
                 self.trap_return(true);
+                self.h3_jump();
             }
             Op::Sret => {
                 if self.st.csrs.priv_mode < Priv::Supervisor || !self.cfg.ext.s {
@@ -1864,6 +2202,7 @@ impl<'a> Exec<'a> {
                     return Err(Trap::illegal(encoding));
                 }
                 self.st.wfi = true;
+                self.h3_sleep();
             }
             Op::SfenceVma => {
                 if self.st.csrs.priv_mode == Priv::User
@@ -1882,9 +2221,366 @@ impl<'a> Exec<'a> {
                 self.csr_access(insn.op, word, encoding)?;
             }
 
-            // -- F and D ---------------------------------------------------
-            _ => self.float(insn.op, word, encoding)?,
+            // -- Hazard3: Xh3power (RP2350 datasheet §3.8.6.3) -------------
+            Op::H3Block | Op::H3Unblock => {
+                // Without the extension these are `slt x0, x0, …`, which
+                // does nothing.
+                if self.cfg.ext.xh3power {
+                    // "If mstatus.tw is set, attempting to execute this
+                    // instruction in privilege modes lower than M-mode will
+                    // generate an illegal instruction exception."
+                    if self.st.csrs.priv_mode != Priv::Machine
+                        && self.st.csrs.mstatus & status::TW != 0
+                    {
+                        return Err(Trap::illegal(encoding));
+                    }
+                    if insn.op == Op::H3Block {
+                        // Asleep until an unblock signal or an interrupt
+                        // that would end a `wfi`. One already latched ends
+                        // it at the next step, after the one cycle the
+                        // stall always takes.
+                        self.st.blocked = true;
+                        self.h3_sleep();
+                    } else {
+                        self.unblock = true;
+                    }
+                }
+            }
+
+            // -- Hazard3: Xh3bextm (§3.8.6.4) ------------------------------
+            // `rd = (rs1 >> shamt) & ~(-1 << nbits)`, the shift amount from
+            // `rs2[4:0]` or from the immediate in the same field.
+            Op::H3Bextm | Op::H3Bextmi => {
+                let sh = if insn.op == Op::H3Bextm {
+                    (b & 31) as u32
+                } else {
+                    rs2
+                };
+                let mask = (1u64 << isa::h3_nbits(word)) - 1;
+                self.set_x(rd, (self.cfg.xlen.trunc(a) >> sh) & mask);
+            }
+
+            // -- Zcmp ------------------------------------------------------
+            Op::CmPush | Op::CmPop | Op::CmPopret | Op::CmPopretz => {
+                self.zcmp(insn.op, word, encoding)?;
+            }
+            Op::CmMvsa01 | Op::CmMva01s => {
+                let (r1, r2) = isa::zcmp_sregs(word);
+                if insn.op == Op::CmMvsa01 {
+                    let (a0, a1) = (self.x(10), self.x(11));
+                    self.set_x(r1, a0);
+                    self.set_x(r2, a1);
+                } else {
+                    let (s1, s2) = (self.x(r1), self.x(r2));
+                    self.set_x(10, s1);
+                    self.set_x(11, s2);
+                }
+                if self.h3 {
+                    self.charge();
+                }
+            }
+
+            // -- F and D, and the bit-manipulation extensions ---------------
+            op => {
+                if matches!(insn.ext, isa::Ext::F | isa::Ext::D) {
+                    self.float(op, word, encoding)?;
+                } else {
+                    self.bitmanip(op, word, encoding)?;
+                }
+            }
         }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // Hazard3's pipeline (RP2350 datasheet §3.8.7)
+    // -----------------------------------------------------------------
+
+    /// The stalls an instruction pays before it executes, on a Hazard3: the
+    /// second bus cycle of a misaligned 32-bit instruction that was jumped
+    /// to (footnote 1), and the bubble after a load whose result this
+    /// instruction needs in stage 2 (footnote 2).
+    ///
+    /// # What is inferred
+    ///
+    /// The datasheet states the rule and three examples: a load followed by
+    /// an instruction that uses its result stalls; "a load data -> store data
+    /// dependency is not an example of this", "load data -> load address
+    /// would qualify, as would e.g. `sc.w` -> `beqz`". So a dependency is any
+    /// register the next instruction *reads* — the fields [`Fmt`] says it has
+    /// — except a store's data register. An `lr.w` or `sc.w` followed by
+    /// another atomic stalls whatever the registers (footnote 4).
+    #[inline]
+    fn h3_stall(&mut self, insn: &isa::Insn, word: u32, len: u64) {
+        if self.st.jumped {
+            self.st.jumped = false;
+            if len == 4 && self.this_pc & 2 != 0 {
+                self.charge();
+            }
+        }
+        let loaded = self.st.load_rd;
+        if loaded == 0 {
+            return;
+        }
+        self.st.load_rd = 0;
+        let reg = u32::from(loaded & 31);
+        let (first, second) = match insn.fmt {
+            Fmt::R | Fmt::Branch | Fmt::Amo | Fmt::Bextm => (true, true),
+            Fmt::I
+            | Fmt::Shift
+            | Fmt::Load
+            | Fmt::Store
+            | Fmt::Csr
+            | Fmt::AmoLoad
+            | Fmt::Unary
+            | Fmt::Bextmi => (true, false),
+            _ => (false, false),
+        };
+        let depends =
+            reg != 0 && ((first && isa::rs1(word) == reg) || (second && isa::rs2(word) == reg));
+        let exclusive = loaded & 0x80 != 0 && matches!(insn.ext, isa::Ext::A);
+        if depends || exclusive {
+            self.charge();
+        }
+    }
+
+    /// A jump was taken: its second cycle, on a Hazard3, and the note that
+    /// the next fetch is not sequential.
+    #[inline]
+    fn h3_jump(&mut self) {
+        if self.h3 {
+            self.charge();
+            self.st.jumped = true;
+        }
+    }
+
+    /// `wfi` and `h3.block` "always stall for one cycle" (§3.8.7.5), and a
+    /// hart going to sleep may have to end a coupled stretch
+    /// ([`Exec::park`]).
+    #[inline]
+    fn h3_sleep(&mut self) {
+        if self.h3 {
+            self.charge();
+        }
+        if self.stops.is_some() && self.sleeping() {
+            self.park();
+        }
+    }
+
+    /// What a conditional branch costs a Hazard3, and what it does to the
+    /// predictor (§3.8.7.10): the single-entry branch target buffer
+    /// remembers the last taken backward branch and predicts it taken; every
+    /// other branch is predicted not taken; a predicted branch that is not
+    /// taken clears the buffer. Right is free and wrong is one cycle.
+    ///
+    /// §3.8.7.10.1's caveat is here too: a loop whose body is one 16-bit
+    /// instruction at a 32-bit-aligned address never gets predicted, because
+    /// the fetch counter never holds the loop's address. The datasheet adds
+    /// that such a loop does speed up once a fetch stalls; bus stalls are not
+    /// modelled, so here it never does.
+    fn h3_branch(&mut self, taken: bool, target: u64) {
+        let pc = self.this_pc;
+        let predicted = self.st.btb == pc;
+        if taken == predicted {
+            return;
+        }
+        self.charge();
+        self.st.jumped = true;
+        if !taken {
+            self.st.btb = NO_BRANCH;
+        } else if target < pc && !(target.wrapping_add(2) == pc && target & 3 == 0) {
+            self.st.btb = pc;
+        }
+    }
+
+    /// A `Zcmp` push or pop (Zc 1.0.4, "Zcmp").
+    ///
+    /// The registers `rlist` names are stored below the stack pointer,
+    /// highest-numbered at the highest address, and the stack pointer then
+    /// moves down by the adjustment; a pop is the reverse, and the two
+    /// `popret` forms end with a return through the `ra` just loaded. Nothing
+    /// but memory changes until every access has succeeded, so one that
+    /// faults leaves the instruction to be run again from the start, which
+    /// is what the specification asks.
+    fn zcmp(&mut self, op: Op, word: u32, encoding: u64) -> Result<(), Trap> {
+        let xlen = self.cfg.xlen;
+        let rlist = isa::zcmp_rlist(word);
+        let regs = isa::zcmp_registers(rlist).ok_or(Trap::illegal(encoding))?;
+        let adj = isa::zcmp_stack_adj(rlist, isa::zcmp_spimm(word), xlen);
+        let bytes = u64::from(xlen.bits() / 8);
+        let sp = self.x(2);
+        let n = regs.len() as u64;
+        if op == Op::CmPush {
+            let mut addr = sp;
+            for &reg in regs.iter().rev() {
+                addr = xlen.trunc(addr.wrapping_sub(bytes));
+                let value = self.x(u32::from(reg));
+                self.store(addr, bytes, value)?;
+            }
+            self.set_x(2, sp.wrapping_sub(adj));
+            if self.h3 {
+                // One cycle and one for each register (§3.8.7.8).
+                self.charge_n(n);
+            }
+            return Ok(());
+        }
+        let top = sp.wrapping_add(adj);
+        let mut values = [0u64; 13];
+        let mut addr = top;
+        for (slot, _) in values.iter_mut().zip(regs.iter()).rev() {
+            addr = xlen.trunc(addr.wrapping_sub(bytes));
+            *slot = sign_extend(self.load(addr, bytes)?, bytes * 8);
+        }
+        for (&reg, &value) in regs.iter().zip(values.iter()) {
+            self.set_x(u32::from(reg), value);
+        }
+        self.set_x(2, top);
+        // The loads above are not what the next instruction can depend on a
+        // stage early: the stall inside a `popret` is in its own count.
+        self.st.load_rd = 0;
+        let extra = match op {
+            Op::CmPop => n,
+            // "4 (n = 1) or 2 + n (n >= 2)" and "5 (n = 1) or 3 + n":
+            // the one-register forms take as long as the two-register ones.
+            Op::CmPopret => n.max(2) + 1,
+            _ => n.max(2) + 2,
+        };
+        if self.h3 {
+            self.charge_n(extra);
+        }
+        if op != Op::CmPop {
+            if op == Op::CmPopretz {
+                self.set_x(10, 0);
+            }
+            let target = xlen.trunc(self.x(1)) & !1;
+            self.check_target(target)?;
+            self.next_pc = target;
+            if self.h3 {
+                self.st.jumped = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Zba, Zbb, Zbs and Zbkb.
+    ///
+    /// *RISC-V Bit-Manipulation ISA-extensions* 1.0.0 and, for `pack`,
+    /// `packh`, `brev8`, `zip` and `unzip`, *RISC-V Cryptography Extensions
+    /// Volume I* 1.0.1. Each is a pure function of its operands; the register
+    /// values arrive sign-extended on RV32, so anything that looks at bit
+    /// positions takes the value in the guest's width first.
+    #[allow(clippy::too_many_lines)]
+    fn bitmanip(&mut self, op: Op, word: u32, encoding: u64) -> Result<(), Trap> {
+        let xlen = self.cfg.xlen;
+        let bits = xlen.bits();
+        let rd = isa::rd(word);
+        let a = self.x(isa::rs1(word));
+        let b = self.x(isa::rs2(word));
+        // The operand as an unsigned number of the guest's width.
+        let u = xlen.trunc(a);
+        let w = a as u32;
+        // A register shift amount or bit index, and an immediate one, which
+        // must fit the width.
+        let index = (b & u64::from(bits - 1)) as u32;
+        let shamt = isa::shamt(word);
+        let imm_index = |trap: Trap| if shamt < bits { Ok(shamt) } else { Err(trap) };
+        let illegal = Trap::illegal(encoding);
+        let rotr = |v: u64, n: u32| match xlen {
+            Xlen::Rv32 => u64::from((v as u32).rotate_right(n)),
+            Xlen::Rv64 => v.rotate_right(n),
+        };
+        let v = match op {
+            Op::Sh1add => (a << 1).wrapping_add(b),
+            Op::Sh2add => (a << 2).wrapping_add(b),
+            Op::Sh3add => (a << 3).wrapping_add(b),
+            Op::AddUw => u64::from(w).wrapping_add(b),
+            Op::Sh1addUw => (u64::from(w) << 1).wrapping_add(b),
+            Op::Sh2addUw => (u64::from(w) << 2).wrapping_add(b),
+            Op::Sh3addUw => (u64::from(w) << 3).wrapping_add(b),
+            Op::SlliUw => u64::from(w) << imm_index(illegal)?,
+
+            Op::Andn => a & !b,
+            Op::Orn => a | !b,
+            Op::Xnor => !(a ^ b),
+            Op::Clz => u64::from(u.leading_zeros() - (64 - bits)),
+            Op::Ctz => u64::from(u.trailing_zeros().min(bits)),
+            Op::Cpop => u64::from(u.count_ones()),
+            Op::Clzw => u64::from(w.leading_zeros()),
+            Op::Ctzw => u64::from(w.trailing_zeros()),
+            Op::Cpopw => u64::from(w.count_ones()),
+            Op::Max => (a as i64).max(b as i64) as u64,
+            Op::Min => (a as i64).min(b as i64) as u64,
+            // Unsigned comparison of two sign-extended values orders them as
+            // the originals (`Xlen::sext`).
+            Op::Maxu => a.max(b),
+            Op::Minu => a.min(b),
+            Op::SextB => a as i8 as u64,
+            Op::SextH => a as i16 as u64,
+            Op::ZextH | Op::ZextHW => a & 0xffff,
+            Op::Rol => rotr(u, (bits - index) % bits),
+            Op::Ror => rotr(u, index),
+            Op::Rori => rotr(u, imm_index(illegal)?),
+            Op::Rolw => w.rotate_left(index & 31) as i32 as u64,
+            Op::Rorw => w.rotate_right(index & 31) as i32 as u64,
+            Op::Roriw => w.rotate_right(shamt & 31) as i32 as u64,
+            Op::OrcB => {
+                let mut out = 0u64;
+                for byte in 0..bits / 8 {
+                    if (u >> (8 * byte)) & 0xff != 0 {
+                        out |= 0xff << (8 * byte);
+                    }
+                }
+                out
+            }
+            Op::Rev8 => u64::from(w.swap_bytes()),
+            Op::Rev8D => a.swap_bytes(),
+
+            Op::Bclr => a & !(1 << index),
+            Op::Bext => (u >> index) & 1,
+            Op::Binv => a ^ (1 << index),
+            Op::Bset => a | (1 << index),
+            Op::Bclri => a & !(1 << imm_index(illegal)?),
+            Op::Bexti => (u >> imm_index(illegal)?) & 1,
+            Op::Binvi => a ^ (1 << imm_index(illegal)?),
+            Op::Bseti => a | (1 << imm_index(illegal)?),
+
+            // The low halves of the two operands, side by side.
+            Op::Pack => {
+                let half = bits / 2;
+                let low = (1u64 << half) - 1;
+                (u & low) | ((b & low) << half)
+            }
+            Op::Packh => (a & 0xff) | ((b & 0xff) << 8),
+            Op::Packw => (((a & 0xffff) | ((b & 0xffff) << 16)) as u32) as i32 as u64,
+            Op::Brev8 => {
+                let mut out = 0u64;
+                for byte in 0..bits / 8 {
+                    let v = ((u >> (8 * byte)) as u8).reverse_bits();
+                    out |= u64::from(v) << (8 * byte);
+                }
+                out
+            }
+            // RV32 only: bit `i` of the low half goes to bit `2i`, bit `i`
+            // of the high half to bit `2i + 1`; `unzip` is the inverse.
+            Op::Zip => {
+                let mut out = 0u32;
+                for i in 0..16 {
+                    out |= ((w >> i) & 1) << (2 * i);
+                    out |= ((w >> (i + 16)) & 1) << (2 * i + 1);
+                }
+                u64::from(out)
+            }
+            Op::Unzip => {
+                let mut out = 0u32;
+                for i in 0..16 {
+                    out |= ((w >> (2 * i)) & 1) << i;
+                    out |= ((w >> (2 * i + 1)) & 1) << (i + 16);
+                }
+                u64::from(out)
+            }
+            _ => return Err(illegal),
+        };
+        self.set_x(rd, v);
         Ok(())
     }
 
@@ -2061,7 +2757,7 @@ impl<'a> Exec<'a> {
     /// an earlier read.
     fn refresh_time(&mut self) {
         if let (Some(counter), Some(cursor)) = (&self.timing.counter, &self.timing.cursor) {
-            self.st.csrs.mtime = counter.read_at(cursor, self.st.cycles);
+            self.st.csrs.mtime = counter.read_at(cursor, self.here());
         }
     }
 
@@ -2112,10 +2808,40 @@ impl<'a> Exec<'a> {
         let will_write = write_form || rs1 != 0;
         let will_read = !write_form || rd != 0;
 
+        if self.cfg.ext.xh3irq && (csr::num::MEIEA..=csr::num::MEICONTEXT).contains(&num) {
+            // Machine-mode registers with side effects of their own, and
+            // array registers indexed by the operand rather than by the
+            // value written (`Csrs::h3_irq_access`).
+            if self.st.csrs.priv_mode != Priv::Machine {
+                return Err(Trap::illegal(encoding));
+            }
+            let levels = self.lines.irq();
+            let clear = matches!(op, Op::Csrrc | Op::Csrrci);
+            // The operand is zero when the instruction writes nothing: it is
+            // `x0`, or a zero immediate.
+            let old = self.st.csrs.h3_irq_access(
+                num,
+                source,
+                |old| match op {
+                    Op::Csrrw | Op::Csrrwi => source,
+                    Op::Csrrs | Op::Csrrsi => old | source,
+                    _ => old & !source,
+                },
+                will_write,
+                will_read,
+                clear,
+                levels,
+            );
+            if will_read {
+                self.set_x(rd, old);
+            }
+            return Ok(());
+        }
+
         if will_read && matches!(num, csr::num::TIME | csr::num::TIMEH) {
             self.refresh_time();
         }
-        let pending = self.lines.pending();
+        let pending = self.mip();
         let old = if will_read {
             Some(
                 self.st
