@@ -583,8 +583,9 @@ struct Shared {
 /// and of what is on chip select 0, never serialized.
 #[derive(Debug, Default)]
 struct Fast {
-    /// The space the windows are mapped in, from the machine layer.
-    space: Option<Arc<AddressSpace>>,
+    /// The space the windows are mapped in, from the machine layer. Weak:
+    /// the space holds the windows, and a window holds this device.
+    space: Option<Weak<AddressSpace>>,
     /// How the scheduler is told a change is owed.
     handle: Option<LazyHandle>,
     /// The windows of [`FAST_WINDOWS`], to find where the board put them.
@@ -647,7 +648,7 @@ impl Shared {
             let fast = self.fast.lock();
             let same = fast.layout == layout
                 && (layout == NO_LAYOUT || same_store(fast.store.as_ref(), store.as_ref()));
-            (fast.space.clone(), fast.handle.clone(), same)
+            (fast.space.as_ref().and_then(Weak::upgrade), fast.handle.clone(), same)
         };
         if current {
             self.stale.store(false, Ordering::Relaxed);
@@ -1217,7 +1218,7 @@ impl Qmi {
     /// [`LazyHandle`]: without one a change of mapping owed from inside a
     /// register write would have nowhere to land.
     pub fn attach_space(&self, space: &Arc<AddressSpace>) {
-        self.shared.fast.lock().space = Some(Arc::clone(space));
+        self.shared.fast.lock().space = Some(Arc::downgrade(space));
         self.shared.bound.store(true, Ordering::Relaxed);
         self.shared.refresh();
     }
