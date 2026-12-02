@@ -69,19 +69,50 @@
 //! * `irq0`, `irq1` — `IRQn_INTS != 0`, where `INTS = (INTR | INTF) & INTE`
 //!   (NVIC 8 and 9).
 //!
-//! **The pins are not driven.** A PWM output toggles up to 75 million times a
-//! second, and an event per edge would dominate the machine for a signal
-//! nothing in the tree can yet consume. What a test, an embedder or a future
-//! pin seam can ask instead is exact and free: [`Pwm::output`] is the level a
-//! pin would have this cycle, [`Pwm::compare`] and [`Pwm::period_sixteenths`]
-//! give the duty and the period, and [`Pwm::wraps`] counts periods. `A_INV`
-//! and `B_INV` are applied by [`Pwm::output`].
+//! # Pins
+//!
+//! `io` names the `rp.io-bank0` whose pins the slices are on, through pin
+//! function 4 (datasheet Table 677 and Table 1183: slice `(GPIO / 2) % 8`,
+//! channel A on the even pin and B on the odd one; slices 8–11 are on
+//! GPIO 32–47, which an RP2350A does not have).
+//!
+//! **Outputs.** A channel is high while the counter is below its latched
+//! compare value, inverted by `A_INV`/`B_INV`, whether or not the slice is
+//! enabled — a stopped slice holds the level it stopped at. The block is a
+//! [`PinWave`]: it does not schedule its edges, it answers the bank's
+//! question "what is on these pins at tick *t*, and when does that next
+//! change" by arithmetic. So a PWM output toggles up to 75 million times a
+//! second and costs nothing until something looks: a read of `GPIO_IN` gets
+//! the level of the instant it was made, and only a pin somebody *observes*
+//! — a wire on it (a jumper to another pin, a board's LED), an enabled GPIO
+//! interrupt, a PIO state machine that samples it — is given an event per
+//! edge, on the exact clk_sys cycle (see [`pins`](super::pins),
+//! "Waveforms"). Measured on the catalog board in a release build, with the
+//! output jumpered to a second slice's B pin that counts it: about 3.5 µs of
+//! host time an observed edge, so a 10 kHz output costs 70 host milliseconds
+//! a guest second and a 1 MHz one seven seconds.
+//!
+//! **The B input** (§12.5.2.5). In any `DIVMODE` but free-running the B pin
+//! is an input — its output enable is off and `CC_B` is ignored — and the
+//! slice sees the OR of every pin that selects it with its input buffer
+//! enabled. Level-sensitive (`DIVMODE` 1), the divider runs while the input
+//! is high; edge-sensitive (2, 3), each rising or falling edge is one enable
+//! into the divider, so "at maximum division the counter only advances once
+//! per 256 edges". An edge is applied on the tick the bank delivered it at,
+//! which for an observed waveform is its own cycle: pico-examples'
+//! `measure_duty_cycle` over a jumper measures the duty programmed.
+//!
+//! Without `io` no pin exists: the outputs can still be asked for
+//! ([`Pwm::output`], [`Pwm::compare`], [`Pwm::period_sixteenths`],
+//! [`Pwm::wraps`]) and a gated slice never counts.
 //!
 //! # Not modelled, and assumptions
 //!
-//! * **`DIVMODE` 1–3** (level-gated, rising- and falling-edge counting of the
-//!   B pin, §12.5.2.5) are stored and stop the counter: there is no pin
-//!   input, so the gate is never open and no edge arrives.
+//! * The two-flipflop synchroniser and the edge detector's one-cycle
+//!   minimum on the B input: an edge counts on the cycle it arrives.
+//! * An edge on the B pin that no waveform event carried — the SIO moving
+//!   it — lands where the bank stands, which with two cores on one crystal
+//!   is the start of the scheduling round.
 //! * **The per-slice DREQs** (`DREQ_PWM_WRAP0`…`11`, a pulse per wrap) are
 //!   not exported. A DMA channel paced by one never gets a request.
 //! * While a slice is disabled its latched `TOP` and `CC` follow the
@@ -112,29 +143,31 @@
 
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::ToString;
-use alloc::sync::Arc;
+use alloc::string::{String, ToString};
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
-use crate::core::props::Props;
+use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::pins::{FUNCSEL_PWM, PIN_BANK, PinBank, PinClient, PinFunction, PinWave};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
-use crate::machine::Instance;
-use crate::machine::validate::{ClassSchema, PortDir};
+use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
+use crate::machine::{BindCtx, Instance};
 
 const CLASS_NAME: &str = "rp.pwm";
 /// 2: the chunk begins with whether the block is held in reset
 /// ([`ResetInput::save`](super::resetin::ResetInput::save)).
-const STATE_VERSION: u32 = 2;
+/// 3: each slice carries the level of its B input.
+const STATE_VERSION: u32 = 3;
 
 /// How many slices an RP2350 has.
 pub const SLICES: usize = 12;
@@ -176,6 +209,21 @@ const SLICE_MASK: u32 = (1 << SLICES) - 1;
 /// "No event": no wrap anybody is waiting for.
 const NO_EVENT: u64 = u64::MAX;
 
+/// The pins function 4 puts channel A (`b` false) or B of `slice` on, one
+/// bit per GPIO: [`pins::table::pwm`](super::pins::table::pwm), as a
+/// constant.
+const fn pwm_pins(slice: usize, b: bool) -> u64 {
+    let base = if slice < 8 {
+        (1u64 << (2 * slice)) | (1u64 << (2 * slice + 16))
+    } else {
+        (1u64 << (32 + 2 * (slice - 8))) | (1u64 << (40 + 2 * (slice - 8)))
+    };
+    if b { base << 1 } else { base }
+}
+
+/// Every B pin: the ones a slice can take its input from.
+const B_PINS: u64 = 0xaaaa_aaaa_aaaa;
+
 /// One of a slice's two compare channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
@@ -203,6 +251,9 @@ struct Slice {
     acc: i64,
     /// How many times the counter has wrapped since reset.
     wraps: u64,
+    /// The B input: the OR of the pins that select it, as last delivered.
+    /// A pin's level rather than a register, so a block reset leaves it.
+    gate: bool,
 }
 
 impl Slice {
@@ -217,16 +268,98 @@ impl Slice {
         top_latched: 0xffff,
         acc: 0,
         wraps: 0,
+        gate: false,
     };
 
     fn enabled(&self) -> bool {
         self.csr & CSR_EN != 0
     }
 
-    /// Whether the counter moves: enabled and free-running. The gated and
-    /// edge-counting modes wait on a pin this model does not have.
+    fn divmode(&self) -> u32 {
+        (self.csr & CSR_DIVMODE) >> 4
+    }
+
+    /// Whether the divider runs off clk_sys: enabled, and free-running or
+    /// level-sensitive with the B input high. The edge-sensitive modes are
+    /// clocked by the pin instead ([`Slice::event`]).
     fn counting(&self) -> bool {
-        self.enabled() && self.csr & CSR_DIVMODE == 0
+        self.enabled()
+            && match self.divmode() {
+                0 => true,
+                1 => self.gate,
+                _ => false,
+            }
+    }
+
+    /// One enable into the divider from an edge of the B input, in the
+    /// edge-sensitive modes. Returns whether the counter wrapped.
+    fn event(&mut self) -> bool {
+        let divisor = self.divisor();
+        let total = self.acc + 16;
+        self.acc = total.rem_euclid(divisor);
+        match total.div_euclid(divisor) {
+            pulses if pulses > 0 => self.count(pulses as u64),
+            _ => false,
+        }
+    }
+
+    /// The latched compare value of channel A or B.
+    fn compare(&self, b: bool) -> u16 {
+        if b {
+            (self.cc_latched >> 16) as u16
+        } else {
+            self.cc_latched as u16
+        }
+    }
+
+    /// The level channel A or B drives: high while the counter is below the
+    /// compare value, through `A_INV`/`B_INV`.
+    fn level(&self, b: bool) -> bool {
+        let inv = self.csr & if b { CSR_B_INV } else { CSR_A_INV } != 0;
+        (self.ctr < self.compare(b)) != inv
+    }
+
+    /// Counts until the counter next crosses `cc` within this period.
+    fn crossing(&self, cc: u16) -> Option<u64> {
+        let (ctr, top) = (self.ctr, self.top_latched);
+        if !self.phase_correct() || !self.down {
+            if ctr < cc {
+                // Up to `cc`, if it is reached before the turn.
+                (cc <= top).then(|| u64::from(cc - ctr))
+            } else if self.phase_correct() && cc != 0 {
+                // To TOP, the dwell, and down to `cc - 1`.
+                Some(u64::from(top - ctr) + 1 + u64::from(top - (cc - 1)))
+            } else {
+                None
+            }
+        } else if ctr >= cc && cc != 0 {
+            Some(u64::from(ctr - (cc - 1)))
+        } else {
+            None
+        }
+    }
+
+    /// Counts until the comparison with `cc` next changes its answer, or a
+    /// point at which to ask again; `None` if it never will as programmed.
+    fn counts_to_edge(&self, cc: u16) -> Option<u64> {
+        let wrap = self.counts_to_wrap();
+        let top = self.top_latched;
+        if self.cc != self.cc_latched || self.top != top || self.ctr > top {
+            // The wrap changes what is being compared: look again there.
+            return Some(self.crossing(cc).map_or(wrap, |c| c.min(wrap)));
+        }
+        if let Some(counts) = self.crossing(cc) {
+            return Some(counts);
+        }
+        if cc == 0 || cc > top {
+            // Always low, or always high.
+            None
+        } else if self.phase_correct() {
+            // High through the wrap and up to `cc` again.
+            Some(wrap + u64::from(cc))
+        } else {
+            Some(wrap)
+        }
     }
 
     fn phase_correct(&self) -> bool {
@@ -357,6 +490,62 @@ impl State {
         (0..SLICES).fold(0, |bits, n| bits | (u32::from(self.slice[n].enabled()) << n))
     }
 
+    /// The pins a slice's output is moving on by itself.
+    fn live(&self) -> u64 {
+        let mut live = 0u64;
+        for (n, slice) in self.slice.iter().enumerate() {
+            if slice.counting() {
+                live |= pwm_pins(n, false);
+                if slice.divmode() == 0 {
+                    live |= pwm_pins(n, true);
+                }
+            }
+        }
+        live
+    }
+
+    /// What the slices put on `pins` at `tick` — the output level and the
+    /// output enable, a bit per pin — and the tick at which the first of
+    /// those in `watched` next changes.
+    fn levels(&self, tick: u64, pins: u64, watched: u64) -> (u64, u64, Option<u64>) {
+        let ahead = tick.saturating_sub(self.tick);
+        let at = tick.max(self.tick);
+        let (mut out, mut oe, mut next) = (0u64, 0u64, NO_EVENT);
+        for n in 0..SLICES {
+            let a = pwm_pins(n, false) & pins;
+            let mut b = pwm_pins(n, true) & pins;
+            if a | b == 0 {
+                continue;
+            }
+            let mut slice = self.slice[n];
+            slice.advance(ahead);
+            if slice.divmode() != 0 {
+                // B is an input: nothing is driven on it.
+                b = 0;
+            }
+            oe |= a | b;
+            if slice.level(false) {
+                out |= a;
+            }
+            if slice.level(true) {
+                out |= b;
+            }
+            if !slice.counting() {
+                continue;
+            }
+            for (channel, mask) in [(false, a), (true, b)] {
+                if mask & watched == 0 {
+                    continue;
+                }
+                if let Some(counts) = slice.counts_to_edge(slice.compare(channel)) {
+                    let need = counts as i64 * slice.divisor() - slice.acc;
+                    next = next.min(at.saturating_add((need.max(1) as u64).div_ceil(16)));
+                }
+            }
+        }
+        (out, oe, (next != NO_EVENT).then_some(next))
+    }
+
     /// The next wrap that would raise a line.
     fn next_event(&self) -> u64 {
         let watched = (self.inte[0] | self.inte[1]) & !self.intr;
@@ -379,6 +568,18 @@ struct Registers {
     lazy: LazyLink,
     /// The `RESETS` line.
     reset: ResetInput,
+    /// The pins, once a board has said which bank they are in.
+    io: Mutex<Option<Io>>,
+    /// The pins last reported as carrying a moving output
+    /// ([`PinBank::set_live`]).
+    live: AtomicU64,
+}
+
+/// The bank the slices' pins are in, and pin function 4 on it.
+#[derive(Debug, Clone)]
+struct Io {
+    bank: Arc<PinBank>,
+    function: Arc<PinFunction>,
 }
 
 impl fmt::Debug for Registers {
@@ -444,6 +645,84 @@ impl Registers {
     fn sync(&self, attrs: MemAttrs) {
         if !attrs.debug {
             self.lazy.sync(self.tick.load(Ordering::Relaxed));
+        }
+    }
+
+    fn io(&self) -> Option<Io> {
+        self.io.lock().clone()
+    }
+
+    /// The outputs on the pins in `affected` may have changed, or their
+    /// future has: put the levels of those nobody observes on the mux as
+    /// they are now, and have the bank ask again about the ones somebody
+    /// does. Called with **no lock held**.
+    fn kick(&self, affected: u64) {
+        let Some(io) = self.io() else {
+            return;
+        };
+        let watched = io.function.watched();
+        let quiet = io.function.selected() & !watched & affected;
+        let (live, out, oe) = {
+            let state = self.state.lock();
+            let (out, oe, _) = state.levels(state.tick, quiet, 0);
+            (state.live(), out, oe)
+        };
+        if self.live.swap(live, Ordering::AcqRel) != live {
+            io.bank.set_live(&io.function, u64::MAX, live);
+        }
+        io.bank.drive_function(&io.function, quiet, out, oe);
+        if watched & affected != 0 {
+            io.bank.wave_changed();
+        }
+    }
+
+    /// Take the B inputs from the pins: the OR, per slice, of the pins that
+    /// select function 4 with their input enabled. Called with **no lock
+    /// held**.
+    fn regate(&self) {
+        let Some(io) = self.io() else {
+            return;
+        };
+        let high = io.bank.inputs_now() & io.function.listening();
+        // An edge happens where the bank that delivered it stands.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        self.advance_to(io.bank.tick());
+        let (moved, fired) = {
+            let mut state = self.state.lock();
+            let intr = state.intr;
+            // The pins of the slices whose outputs this changes.
+            let mut moved = 0u64;
+            for n in 0..SLICES {
+                let gate = high & pwm_pins(n, true) != 0;
+                let slice = &mut state.slice[n];
+                if slice.gate == gate {
+                    continue;
+                }
+                slice.gate = gate;
+                // A free-running slice drives its B pin and takes nothing
+                // from it; a gated one starts or stops; an edge-counting
+                // one moves only on the edge it counts.
+                let counted = match slice.divmode() {
+                    0 => continue,
+                    1 => false,
+                    2 => gate,
+                    _ => !gate,
+                };
+                if counted || slice.divmode() == 1 {
+                    moved |= pwm_pins(n, false);
+                }
+                if counted && slice.enabled() && slice.event() {
+                    state.intr |= 1 << n;
+                }
+            }
+            self.republish(&state);
+            (moved, state.intr != intr)
+        };
+        if fired {
+            self.refresh_irq();
+        }
+        if moved != 0 {
+            self.kick(moved);
         }
     }
 
@@ -583,11 +862,63 @@ impl Registers {
         {
             let mut state = self.state.lock();
             let tick = state.tick;
+            let gates = state.slice.map(|s| s.gate);
             *state = State::RESET;
             state.tick = tick;
+            // The B inputs are the pins', not the block's.
+            for (slice, gate) in state.slice.iter_mut().zip(gates) {
+                slice.gate = gate;
+            }
             self.republish(&state);
         }
         self.refresh_irq();
+        self.kick(u64::MAX);
+    }
+}
+
+impl PinWave for Registers {
+    fn wave(&self, tick: u64, pins: u64) -> Option<u64> {
+        let io = self.io()?;
+        let pins = pins & io.function.selected();
+        if pins == 0 {
+            return None;
+        }
+        let (out, oe, next) = {
+            let state = self.state.lock();
+            state.levels(tick, pins, io.function.watched())
+        };
+        io.bank.present(&io.function, pins, out, oe);
+        next
+    }
+}
+
+impl PinClient for Registers {
+    fn inputs_changed(&self, _inputs: u64, changed: u64) {
+        let Some(io) = self.io() else {
+            return;
+        };
+        if changed & io.function.listening() & B_PINS != 0 {
+            self.regate();
+        }
+    }
+
+    fn before_mux_change(&self) {
+        // A pin about to select the function must find the level of this
+        // instant there, not the one of the last time anybody asked.
+        let Some(io) = self.io() else {
+            return;
+        };
+        let (out, oe) = {
+            let state = self.state.lock();
+            let (out, oe, _) = state.levels(state.tick, u64::MAX, 0);
+            (out, oe)
+        };
+        io.bank.present(&io.function, u64::MAX, out, oe);
+    }
+
+    fn after_mux_change(&self) {
+        self.regate();
+        self.kick(u64::MAX);
     }
 }
 
@@ -637,6 +968,13 @@ impl RegBlock for Registers {
         let tick = self.tick.load(Ordering::Relaxed);
         self.write_register(offset, wdata, op, writer.map_or(tick, |w| w.max(tick)));
         self.refresh_irq();
+        // The interrupt registers move no output.
+        if offset < SLICES_END {
+            let n = (offset / SLICE_BYTES) as usize;
+            self.kick(pwm_pins(n, false) | pwm_pins(n, true));
+        } else if offset == EN {
+            self.kick(u64::MAX);
+        }
         self.settle();
         Ok(())
     }
@@ -647,6 +985,8 @@ impl RegBlock for Registers {
 pub struct Pwm {
     regs: Arc<Registers>,
     region: RegionRef,
+    /// The `io` property: the object whose pins the slices are on.
+    io: Option<String>,
 }
 
 impl Pwm {
@@ -656,8 +996,35 @@ impl Pwm {
     ///
     /// [`Error::Property`] if a property was given: this class takes none.
     pub fn new(props: &Props) -> Result<Pwm> {
-        props.reader().finish()?;
-        Ok(Pwm::default())
+        let mut r = props.reader();
+        let io = r.optional_link("io")?.map(|l| String::from(l.as_str()));
+        r.finish()?;
+        Ok(Pwm {
+            io,
+            ..Pwm::default()
+        })
+    }
+
+    /// Put the slices on `bank`'s pins, through pin function 4. `false` if
+    /// they already are on a bank.
+    pub fn attach(&self, bank: &Arc<PinBank>) -> bool {
+        // Claimed before the leaf lock: the bank's own is a device lock.
+        let claimed = Io {
+            bank: Arc::clone(bank),
+            function: bank.function(FUNCSEL_PWM),
+        };
+        {
+            let mut io = self.regs.io.lock();
+            if io.is_some() {
+                return false;
+            }
+            *io = Some(claimed);
+        }
+        bank.wave_source(Arc::downgrade(&self.regs) as Weak<dyn PinWave>);
+        bank.watch(Arc::downgrade(&self.regs) as Weak<dyn PinClient>, B_PINS);
+        self.regs.regate();
+        self.regs.kick(u64::MAX);
+        true
     }
 
     /// Catch up to now and look at slice `slice`.
@@ -719,13 +1086,19 @@ impl Default for Pwm {
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
             reset: ResetInput::new(),
+            io: Mutex::with_rank(LockRank::LEAF, None),
+            live: AtomicU64::new(0),
         });
         let region = Arc::new(Region::io(
             "pwm",
             BLOCK_BYTES,
             Arc::new(Aliased(Arc::clone(&regs))),
         ));
-        Pwm { regs, region }
+        Pwm {
+            regs,
+            region,
+            io: None,
+        }
     }
 }
 
@@ -757,6 +1130,7 @@ impl Device for Pwm {
             w.write_u16(slice.top_latched)?;
             w.write_u64(slice.acc as u64)?;
             w.write_u64(slice.wraps)?;
+            w.write_bool(slice.gate)?;
         }
         w.write_u32(state.intr)?;
         for n in 0..2 {
@@ -780,6 +1154,7 @@ impl Device for Pwm {
             slice.top_latched = r.read_u16()?;
             slice.acc = r.read_u64()? as i64;
             slice.wraps = r.read_u64()?;
+            slice.gate = r.read_bool()?;
             let divisor = slice.divisor();
             if slice.acc >= divisor {
                 return Err(Error::State(format!(
@@ -800,6 +1175,14 @@ impl Device for Pwm {
             self.regs.republish(&held);
         }
         self.regs.refresh_irq();
+        // Which outputs are moving follows from the registers. What is on
+        // the pins does not — a level nobody observes is as of the last look
+        // at it — and is the bank's to restore.
+        if let Some(io) = self.regs.io() {
+            let live = self.regs.state.lock().live();
+            self.regs.live.store(live, Ordering::Release);
+            io.bank.set_live(&io.function, u64::MAX, live);
+        }
         Ok(())
     }
 
@@ -852,15 +1235,34 @@ impl Device for Pwm {
     }
 }
 
-impl Instance for Pwm {}
+impl Instance for Pwm {
+    /// Resolve `io` to the bank it names.
+    ///
+    /// # Errors
+    ///
+    /// If `io` names something that publishes no pin bank.
+    fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
+        if let Some(path) = &self.io {
+            let bank = ctx.export_as::<PinBank>(path, PIN_BANK)?;
+            self.attach(&bank);
+        }
+        Ok(())
+    }
+}
 
 /// The `rp.pwm` device class.
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
     summary: "RP2350 PWM: twelve slices counting clk_sys through 8.4 fractional dividers, \
-              phase-correct mode, double-buffered TOP/CC, two wrap interrupts",
-    properties: &[],
+              phase-correct mode, double-buffered TOP/CC, two wrap interrupts, the A/B outputs \
+              and the B input on the pins",
+    properties: &[PropertySpec {
+        name: "io",
+        kind: ValueKind::Link,
+        required: false,
+        summary: "the rp.io-bank0 object whose pins the slices are on (default: no pins)",
+    }],
     construct: |props| Ok(Box::new(Pwm::new(props)?)),
 };
 
@@ -885,7 +1287,12 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `rp.pwm`.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    let mut schema = resetin::port(ClassSchema::new(CLASS_NAME).region("").region("regs"));
+    let mut schema = resetin::port(
+        ClassSchema::new(CLASS_NAME)
+            .prop(PropSchema::new("io", ValueKind::Link))
+            .region("")
+            .region("regs"),
+    );
     for pin in IRQ_PINS {
         schema = schema.port(pin, PortDir::Out);
     }
@@ -1085,6 +1492,191 @@ mod tests {
                 .is_err()
         );
         assert_eq!(read(&dev, 0x110), 0, "a hole");
+    }
+
+    use crate::dev::rp2::io_bank0;
+    use crate::dev::rp2::pins::IoBank;
+    use crate::dev::rp2::pins::testkit::{A, mux, probe};
+
+    fn on_pins() -> (Pwm, IoBank) {
+        let io = io_bank0::with_pins(30);
+        let dev = Pwm::default();
+        assert!(dev.attach(io.bank()));
+        assert!(!dev.attach(io.bank()), "once");
+        (dev, io)
+    }
+
+    /// Slice 5 — GP10 is its A, GP11 its B — with a period of 100 counts,
+    /// A high for 25 of them and B for 75.
+    fn quarter(dev: &Pwm, csr: u32) {
+        write(dev, slice(5, TOP), 99);
+        write(dev, slice(5, CC), (75 << 16) | 25);
+        write(dev, slice(5, CSR), csr);
+    }
+
+    #[test]
+    fn an_unobserved_output_is_the_level_of_the_instant_it_is_read() {
+        let (dev, io) = on_pins();
+        let bank = io.bank();
+        quarter(&dev, 0);
+        mux(bank, 10, FUNCSEL_PWM);
+        mux(bank, 11, FUNCSEL_PWM);
+        let pins = |io: &IoBank| (io.bank().inputs(A) >> 10) & 3;
+        // Stopped at zero, below both compare values.
+        assert_eq!(pins(&io), 0b11);
+        write(&dev, SET + slice(5, CSR), CSR_EN);
+        for (ticks, level) in [(24, 0b11), (1, 0b10), (49, 0b10), (1, 0b00), (25, 0b11)] {
+            run(&dev, ticks);
+            assert_eq!(pins(&io), level, "at {}", Device::current_tick(&dev));
+        }
+        // Nothing was scheduled for it: nobody is watching the pins.
+        assert_eq!(Device::next_event_tick(&io), None);
+        // Inverted, and a stopped slice holds where it stopped.
+        write(&dev, SET + slice(5, CSR), CSR_A_INV);
+        assert_eq!(pins(&io), 0b10);
+        run(&dev, 30);
+        write(&dev, CLR + slice(5, CSR), CSR_EN);
+        run(&dev, 500);
+        assert_eq!(read(&dev, slice(5, CTR)), 30);
+        assert_eq!(pins(&io), 0b11, "A inverted and past its compare; B below its");
+        // Only a pin that selects the function shows it.
+        mux(bank, 10, 5);
+        assert_eq!(pins(&io), 0b10);
+    }
+
+    #[test]
+    fn an_observed_output_gets_each_edge_on_its_own_cycle() {
+        let (dev, io) = on_pins();
+        let bank = io.bank();
+        mux(bank, 10, FUNCSEL_PWM);
+        let pin = probe(&io, "gpio10");
+        quarter(&dev, CSR_EN);
+        assert!(pin.high());
+        // Free-running at a divisor of 1: down at 25, up at the wrap.
+        for edge in [25u64, 100, 125, 200] {
+            assert_eq!(Device::next_event_tick(&io), Some(edge));
+            Device::advance_to(&io, edge - 1);
+            let before = pin.high();
+            Device::advance_to(&io, edge);
+            assert_ne!(pin.high(), before, "an edge at {edge}");
+        }
+        assert!(pin.high());
+        // A divisor of 2.5: 25 counts are 62.5 cycles, so the edge is on
+        // the 63rd.
+        write(&dev, slice(5, CSR), 0);
+        write(&dev, slice(5, CTR), 0);
+        write(&dev, slice(5, DIV), (2 << 4) | 8);
+        Device::advance_to(&dev, 200);
+        write(&dev, slice(5, CSR), CSR_EN);
+        assert_eq!(Device::next_event_tick(&io), Some(263));
+        // Phase-correct: down at 25 on the way up, up again at 24 on the way
+        // down, which is 150 counts later.
+        write(&dev, slice(5, CSR), 0);
+        write(&dev, slice(5, CTR), 0);
+        write(&dev, slice(5, DIV), 1 << 4);
+        write(&dev, slice(5, CSR), CSR_EN | CSR_PH_CORRECT);
+        let start = Device::current_tick(&io).max(Device::current_tick(&dev));
+        assert!(pin.high());
+        for (edge, level) in [(25, false), (175, true), (225, false), (375, true)] {
+            assert_eq!(Device::next_event_tick(&io), Some(start + edge));
+            Device::advance_to(&io, start + edge);
+            assert_eq!(pin.high(), level, "at {edge}");
+        }
+        // A compare value of zero never rises: no event is owed.
+        write(&dev, slice(5, CSR), 0);
+        write(&dev, slice(5, CC), 0);
+        write(&dev, slice(5, CSR), CSR_EN);
+        assert!(!pin.high());
+        assert_eq!(Device::next_event_tick(&io), None);
+    }
+
+    #[test]
+    fn the_b_pin_gates_and_clocks_the_counter() {
+        let (dev, io) = on_pins();
+        let bank = io.bank();
+        // Slice 6's B is on GP13 and on GP29.
+        mux(bank, 13, FUNCSEL_PWM);
+        mux(bank, 29, FUNCSEL_PWM);
+        // Level-sensitive: the divider runs while B is high.
+        write(&dev, slice(6, CSR), CSR_EN | (1 << 4));
+        run(&dev, 1000);
+        assert_eq!(read(&dev, slice(6, CTR)), 0, "B is low");
+        assert_eq!(bank.function(FUNCSEL_PWM).levels().1 & (1 << 13), 0, "B is an input");
+        bank.set_external(13, Some(true));
+        run(&dev, 1000);
+        assert_eq!(read(&dev, slice(6, CTR)), 1000);
+        // The OR of the pins that select it.
+        bank.set_external(29, Some(true));
+        bank.set_external(13, Some(false));
+        run(&dev, 500);
+        assert_eq!(read(&dev, slice(6, CTR)), 1500);
+        bank.set_external(29, Some(false));
+        run(&dev, 500);
+        assert_eq!(read(&dev, slice(6, CTR)), 1500);
+        // pico-examples' measure_duty_cycle: a divisor of 100.
+        write(&dev, slice(6, CSR), 0);
+        write(&dev, slice(6, CTR), 0);
+        write(&dev, slice(6, DIV), 100 << 4);
+        write(&dev, slice(6, CSR), CSR_EN | (1 << 4));
+        for _ in 0..10 {
+            bank.set_external(13, Some(true));
+            run(&dev, 2500);
+            bank.set_external(13, Some(false));
+            run(&dev, 7500);
+        }
+        assert_eq!(read(&dev, slice(6, CTR)), 250);
+
+        // Edge-sensitive: one count an edge, through the divider.
+        let pulse = |n: u32| {
+            for _ in 0..n {
+                bank.set_external(13, Some(true));
+                bank.set_external(13, Some(false));
+            }
+        };
+        for (mode, div, edges, counted) in [(2u32, 1u32, 7u32, 7u32), (3, 1, 5, 5), (2, 2, 7, 3)] {
+            write(&dev, slice(6, CSR), 0);
+            write(&dev, slice(6, CTR), 0);
+            write(&dev, slice(6, DIV), div << 4);
+            write(&dev, slice(6, CSR), CSR_EN | (mode << 4));
+            pulse(edges);
+            run(&dev, 10_000);
+            assert_eq!(read(&dev, slice(6, CTR)), counted, "mode {mode} / {div}");
+        }
+        // An edge that wraps the counter raises the interrupt.
+        let (_w, irq0) = watch(&dev, "irq0");
+        write(&dev, slice(6, CSR), 0);
+        write(&dev, slice(6, CTR), 0);
+        write(&dev, slice(6, DIV), 1 << 4);
+        write(&dev, slice(6, TOP), 2);
+        write(&dev, IRQ0_INTE, 1 << 6);
+        write(&dev, slice(6, CSR), CSR_EN | (2 << 4));
+        pulse(2);
+        assert!(!irq0.is_high());
+        pulse(1);
+        assert!(irq0.is_high());
+        // A pin whose input buffer is off is not listened to.
+        write(&dev, slice(6, CSR), 0);
+        write(&dev, slice(6, CTR), 0);
+        write(&dev, slice(6, TOP), 0xffff);
+        write(&dev, slice(6, CSR), CSR_EN | (2 << 4));
+        bank.pad_write(13, AliasOp::Clear, crate::dev::rp2::pins::PAD_IE);
+        pulse(3);
+        assert_eq!(read(&dev, slice(6, CTR)), 0);
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_b_input() {
+        let (saved, io) = on_pins();
+        mux(io.bank(), 13, FUNCSEL_PWM);
+        io.bank().set_external(13, Some(true));
+        write(&saved, slice(6, CSR), CSR_EN | (1 << 4));
+        run(&saved, 100);
+        let restored = Pwm::default();
+        crate::dev::rp2::round_trip(&saved, &restored);
+        let before = *saved.regs.state.lock();
+        assert_eq!(before, *restored.regs.state.lock());
+        run(&restored, 50);
+        assert_eq!(read(&restored, slice(6, CTR)), 150, "still gated open");
     }
 
     #[test]
