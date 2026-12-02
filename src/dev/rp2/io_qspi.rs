@@ -33,6 +33,16 @@
 //! with a BOOTSEL button wires it to `ss`; `sd1` is the one the ROM reads to
 //! choose UART over USB boot.
 //!
+//! `bootsel = true` is that button held down, for a board with no net to
+//! build one from: `ss` is driven low from outside the chip
+//! ([`PinBank::set_external`]) for as long as the object lives. A Pico's
+//! button grounds CSn through a resistor, which overrules the pad's pull-up
+//! and nothing else — and nothing else is modelled on this pin, because the
+//! flash is not behind it. Datasheet §5.2.8 has the ROM enter BOOTSEL when
+//! it finds QSPI CSn low as it boots. It is a property rather than state: a
+//! snapshot does not carry it, and a machine built with it holds the pin
+//! whatever it is restored from.
+//!
 //! USB DP and DM have no pad control register; their pads are modelled with
 //! the input enabled, no pull and no isolation.
 //!
@@ -51,11 +61,11 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::DeviceClass;
+use crate::core::device::{DeviceClass, PropertySpec};
 use crate::core::error::Result;
-use crate::core::props::Props;
+use crate::core::props::{Props, ValueKind};
 use crate::dev::rp2::pins::{IoBank, PinBank, PinNames, boxed};
-use crate::machine::validate::{ClassSchema, PortDir};
+use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 const CLASS_NAME: &str = "rp.io-qspi";
 /// 2: the chunk begins with whether the block is held in reset
@@ -76,11 +86,18 @@ pub const PIN_SS: usize = 3;
 ///
 /// # Errors
 ///
-/// [`Error::Property`](crate::core::error::Error::Property) if a property
-/// was given: this class takes none.
+/// [`Error::Property`](crate::core::error::Error::Property) if `bootsel` is
+/// not a boolean, or a property this class does not know was given.
 pub fn new(props: &Props) -> Result<IoBank> {
-    props.reader().finish()?;
-    Ok(build())
+    let mut r = props.reader();
+    let bootsel = r.or("bootsel", false)?;
+    r.finish()?;
+    let io = build();
+    if bootsel {
+        // No wire is connected yet, so this moves nothing outside the bank.
+        io.bank().set_external(PIN_SS, Some(false));
+    }
+    Ok(io)
 }
 
 /// Build the block.
@@ -94,7 +111,12 @@ pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
     summary: "RP2350 IO_QSPI: the USB DP/DM and QSPI pins, their function mux and interrupts",
-    properties: &[],
+    properties: &[PropertySpec {
+        name: "bootsel",
+        kind: ValueKind::Bool,
+        required: false,
+        summary: "the BOOTSEL button is held: QSPI CSn is pulled low from outside (default false)",
+    }],
     construct: |props| boxed(new(props)),
 };
 
@@ -122,9 +144,41 @@ pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = ClassSchema::new(CLASS_NAME)
         .region("")
         .region("regs")
+        .prop(PropSchema::new("bootsel", ValueKind::Bool))
         .port_bank("irq", PortDir::Out, 2);
     for name in PIN_NAMES {
         schema = schema.port(name, PortDir::InOut);
     }
     vec![crate::dev::rp2::resetin::port(schema)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::device::{Device, ResetKind};
+    use crate::core::space::MemAttrs;
+
+    fn with(bootsel: bool) -> IoBank {
+        new(&Props::new().with("bootsel", bootsel)).unwrap()
+    }
+
+    /// CSn reads high off its reset pull-up, and low while the button holds
+    /// it — through a reset too, because a button is not the chip's state.
+    #[test]
+    fn the_bootsel_button_holds_chip_select_low() {
+        let ss = 1u64 << PIN_SS;
+        let free = with(false);
+        let idle = free.bank().inputs(MemAttrs::DEFAULT);
+        assert_ne!(idle & ss, 0);
+
+        let held = with(true);
+        assert_eq!(held.bank().inputs(MemAttrs::DEFAULT), idle & !ss);
+        held.reset(ResetKind::Cold);
+        assert_eq!(held.bank().inputs(MemAttrs::DEFAULT), idle & !ss);
+    }
+
+    #[test]
+    fn an_unknown_property_is_refused() {
+        assert!(new(&Props::new().with("button", true)).is_err());
+    }
 }

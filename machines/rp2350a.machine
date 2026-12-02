@@ -26,6 +26,12 @@ machine "rp2350a" {
   # SYSINFO.CHIP_ID's revision nibble: 2 is silicon A2, 3 is A4 (sic). It has
   # to match the boot ROM image supplied.
   param revision = 2
+  # The BOOTSEL button, held down: QSPI CSn pulled low from outside. The ROM
+  # samples the pin as it boots and, finding it low, runs its USB bootloader
+  # instead of the image in flash (datasheet §5.2.8) — for as long as the
+  # button is held, across reboots, so `-p bootsel=true` is a board that
+  # always comes up as the `RP2350` drive. A blank flash gets there unaided.
+  param bootsel = false
   # What the ADC's inputs read, in millivolts against a 3.3 V reference
   # (GP26-GP29 are channels 0-3), and the die temperature the fifth channel
   # reports, in milli-degrees.
@@ -201,7 +207,7 @@ machine "rp2350a" {
   # enabled GPIO interrupt, a PIO program that samples it. Nothing is
   # scheduled otherwise. See src/dev/rp2/pins.rs, "Waveforms".
   object io_bank0   "rp.io-bank0" { clock = clk_sys, pins = 30 }
-  object io_qspi    "rp.io-qspi"  { }
+  object io_qspi    "rp.io-qspi"  { bootsel = bootsel }
   object pads_bank0 "rp.pads"     { bank = "bank0", io = io_bank0 }
   object pads_qspi  "rp.pads"     { bank = "qspi",  io = io_qspi }
   object sio        "rp.sio"      { processors = [cpu0, cpu1], bank0 = io_bank0, qspi = io_qspi }
