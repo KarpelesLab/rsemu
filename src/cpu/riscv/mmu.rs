@@ -959,6 +959,25 @@ impl Tlb {
         }
     }
 
+    /// The span around physical address `addr` over which PMP lets `mode`
+    /// fetch, if the memo holds one: `[lo, hi)`, every access wholly inside
+    /// which [`Tlb::pmp_allows`] answers `true` for [`Access::Fetch`] while
+    /// [`Csrs::pmp_gen`] stands where it does now (see the private
+    /// `PmpSpan` for why a span's answer is uniform).
+    ///
+    /// `None` when the memo has no span for this configuration and mode that
+    /// holds `addr`, or the span refuses a fetch. It only reads the memo, so
+    /// a caller asks it after the check that fills it.
+    #[must_use]
+    pub fn pmp_fetch_span(&self, csrs: &Csrs, addr: u64, mode: Priv) -> Option<(u64, u64)> {
+        if self.pmp.generation != csrs.pmp_gen {
+            return None;
+        }
+        let span = self.pmp.spans[(mode.bits() & 3) as usize];
+        (span.covers(addr, addr) && span.perms & pmp_bit(Access::Fetch) != 0)
+            .then_some((span.lo, span.hi))
+    }
+
     /// The ASID and privilege mode of an entry, as one word.
     ///
     /// The fields are **kept**, not hashed: a hit has to mean the same page

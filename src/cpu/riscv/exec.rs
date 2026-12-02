@@ -287,6 +287,20 @@ pub(super) struct Exec<'a> {
     /// is no page's address, when there is none.
     fetch_page: u64,
     fetch_span: Option<DirectSpan>,
+    /// The program counters an instruction may be fetched from with nothing
+    /// asked, as `[lo, hi)`: translation is off, so the address is its own
+    /// physical address, and PMP lets this privilege mode fetch every byte
+    /// of the range ([`Tlb::pmp_fetch_span`]). Good while `fetch_key` is
+    /// still what the hart's CSRs say; empty (`lo == hi`) until a fetch has
+    /// established one. See [`Exec::translate_fetch`].
+    fetch_window: (u64, u64),
+    /// What `fetch_window` was established under: the PMP generation,
+    /// `satp`, and the privilege mode.
+    fetch_key: (u64, u64, Priv),
+    /// What [`Exec::present_privilege`] last worked the bus attributes out
+    /// from: the privilege mode with `mstatus.MPRV` and `MPP`, as one word,
+    /// or `u64::MAX` before the first.
+    presented: u64,
 }
 
 /// Physical memory as the page-table walker sees it.
@@ -390,6 +404,9 @@ impl<'a> Exec<'a> {
             unblock: false,
             fetch_page: u64::MAX,
             fetch_span: None,
+            fetch_window: (0, 0),
+            fetch_key: (0, 0, Priv::Machine),
+            presented: u64::MAX,
         }
     }
 
@@ -668,8 +685,20 @@ impl<'a> Exec<'a> {
     /// A load or store under `mstatus.MPRV` carries `MPP`'s ("the privilege
     /// level asserted on the system bus alongside the load/store address",
     /// `MSTATUS`); a fetch never does.
+    ///
+    /// The attributes are a function of the privilege mode and of
+    /// `mstatus.MPRV` and `MPP`, which almost never move between two
+    /// instructions, so they are worked out when those have changed and
+    /// otherwise left as they stand.
     #[inline]
     fn present_privilege(&mut self) {
+        // `MPRV` and `MPP` are bits 17 and 12:11; the mode takes bits 1:0.
+        let key =
+            (self.st.csrs.mstatus & (status::MPRV | status::MPP)) | self.st.csrs.priv_mode.bits();
+        if key == self.presented {
+            return;
+        }
+        self.presented = key;
         let fetch = self.st.csrs.priv_mode == Priv::Machine;
         let data = self.effective_priv(Access::Load) == Priv::Machine;
         self.attrs = self.attrs.with_secure(fetch).with_privileged(fetch);
@@ -1155,11 +1184,12 @@ impl<'a> Exec<'a> {
         self.publish_position();
         // The bus is told which of the two reasons for reading this is, so a
         // mapping without `Perms::EXEC` refuses a fetch and answers a load.
-        let attrs = match kind {
-            Access::Fetch => self.attrs.with_purpose(AccessPurpose::FETCH),
-            _ => self.data_attrs,
+        let read = match kind {
+            Access::Fetch => self.read_fetched(phys, width),
+            _ => self
+                .tlb
+                .read_phys(self.space, phys, width, self.data_attrs),
         };
-        let read = self.tlb.read_phys(self.space, phys, width, attrs);
         self.settle();
         match read {
             Ok(v) => Ok(v),
@@ -1483,7 +1513,7 @@ impl<'a> Exec<'a> {
         // address is already known good.
         let (low, word) = match self.fetch_word(pc) {
             Some(word) => (word as u16, Some(word)),
-            None => (self.read_once(pc, Width::U16, Access::Fetch)? as u16, None),
+            None => (self.fetch_half(pc)? as u16, None),
         };
         if let Some(word) = word
             && isa::is_32bit(low)
@@ -1512,7 +1542,7 @@ impl<'a> Exec<'a> {
         // The second half is two bytes on in the guest's address space,
         // which on RV32 wraps at 4 GiB (see `load`).
         let next = self.cfg.xlen.trunc(pc.wrapping_add(2));
-        let high = self.read_once(next, Width::U16, Access::Fetch)? as u16;
+        let high = self.fetch_half(next)? as u16;
         let word = u32::from(low) | (u32::from(high) << 16);
         Ok((word, u64::from(word), 4, None))
     }
@@ -1535,37 +1565,97 @@ impl<'a> Exec<'a> {
         if !self.h3 || pc & 3 != 0 {
             return None;
         }
-        let phys = self.translate(pc, Access::Fetch, 4).ok()?;
+        let phys = self.translate_fetch(pc, 4).ok()?;
         if !self.paid {
             self.charge();
             self.paid = true;
         }
         self.publish_position();
-        // The page the last fetch came from is nearly always the page this
-        // one comes from: then the store is read where it was found, which
-        // is the read the cache would have made and the value it would have
-        // returned.
-        let kept = if phys & !PAGE_MASK == self.fetch_page
-            && let Some(span) = &self.fetch_span
-            && span.generation() == self.space.generation()
-        {
-            span.read_value(phys & PAGE_MASK, Width::U32)
-        } else {
-            None
-        };
-        let read = match kept {
-            Some(word) => Ok(word),
-            None => self.fetch_word_paged(phys),
-        };
+        let read = self.read_fetched(phys, Width::U32);
         self.settle();
         read.ok().map(|word| word as u32)
     }
 
-    /// The read of [`Exec::fetch_word`] from a page other than the last
-    /// one's, or under a new topology: through the hart's read cache, whose
-    /// answer for the page is kept for the fetches that follow.
+    /// One instruction halfword at `pc`: [`Exec::read_once`] for a fetch,
+    /// with the translation asked the short way where it can be.
+    #[inline]
+    fn fetch_half(&mut self, pc: u64) -> Result<u64, Trap> {
+        let phys = self.translate_fetch(pc, 2)?;
+        self.read_at(pc, phys, Width::U16, Access::Fetch)
+    }
+
+    /// [`Exec::translate`] of the `len` bytes at `pc` for a fetch.
+    ///
+    /// With translation off — every Hazard3, and M-mode everywhere — a
+    /// fetch's translation is the address itself and one question to PMP,
+    /// whose answer is the same for every access inside one span of its
+    /// memo. That span is kept (`Exec::fetch_window`) with what it depends
+    /// on (`Exec::fetch_key`), and a fetch inside it under the same PMP
+    /// generation, `satp` and privilege mode is answered here: the address,
+    /// which is what `translate` would have returned after finding the same
+    /// span in the same memo. Anything else is `translate`'s to answer, and
+    /// it re-establishes the window when it can.
+    #[inline]
+    fn translate_fetch(&mut self, pc: u64, len: u64) -> Result<u64, Trap> {
+        let csrs = &self.st.csrs;
+        let (lo, hi) = self.fetch_window;
+        if pc >= lo
+            && pc.saturating_add(len - 1) < hi
+            && self.fetch_key == (csrs.pmp_gen, csrs.satp, csrs.priv_mode)
+        {
+            return Ok(pc);
+        }
+        self.translate_fetch_slow(pc, len)
+    }
+
+    /// [`Exec::translate_fetch`] outside the window.
     #[inline(never)]
-    fn fetch_word_paged(&mut self, phys: u64) -> crate::core::space::MemResult<u64> {
+    fn translate_fetch_slow(&mut self, pc: u64, len: u64) -> Result<u64, Trap> {
+        self.fetch_window = (0, 0);
+        let phys = self.translate(pc, Access::Fetch, len)?;
+        let csrs = &self.st.csrs;
+        let mode = csrs.priv_mode;
+        if !mmu::translation_active(csrs, mode)
+            && let Some(window) = self.tlb.pmp_fetch_span(csrs, phys, mode)
+        {
+            self.fetch_window = window;
+            self.fetch_key = (csrs.pmp_gen, csrs.satp, mode);
+        }
+        Ok(phys)
+    }
+
+    /// The read of an instruction's bytes at physical `phys`:
+    /// [`Tlb::read_phys`] with the fetch attributes.
+    ///
+    /// The page the last fetch came from is nearly always the page this one
+    /// comes from: then the store is read where it was found
+    /// (`Exec::fetch_span`), which is the read the cache would have made and
+    /// the value it would have returned.
+    #[inline]
+    fn read_fetched(&mut self, phys: u64, width: Width) -> crate::core::space::MemResult<u64> {
+        let kept = if phys & !PAGE_MASK == self.fetch_page
+            && let Some(span) = &self.fetch_span
+            && span.generation() == self.space.generation()
+        {
+            span.read_value(phys & PAGE_MASK, width)
+        } else {
+            None
+        };
+        match kept {
+            Some(value) => Ok(value),
+            None => self.read_fetched_paged(phys, width),
+        }
+    }
+
+    /// [`Exec::read_fetched`] from a page other than the last one's, under a
+    /// new topology, or across the end of the page: through the hart's read
+    /// cache, whose answer for the page is kept for the fetches that follow.
+    #[inline(never)]
+    fn read_fetched_paged(
+        &mut self,
+        phys: u64,
+        width: Width,
+    ) -> crate::core::space::MemResult<u64> {
         let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
         self.fetch_span = self.tlb.span_phys(self.space, phys, attrs);
         self.fetch_page = if self.fetch_span.is_some() {
@@ -1573,7 +1663,7 @@ impl<'a> Exec<'a> {
         } else {
             u64::MAX
         };
-        self.tlb.read_phys(self.space, phys, Width::U32, attrs)
+        self.tlb.read_phys(self.space, phys, width, attrs)
     }
 
     /// Whether an instruction's extension is present in this configuration.
