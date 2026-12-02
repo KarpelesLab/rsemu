@@ -89,10 +89,29 @@
 //!
 //! The `image` media slot replaces all of that with a raw dump: **row *n* is
 //! the little-endian 32-bit word at byte `4n`**, 24 bits used, up to 4096
-//! rows (16384 bytes); a shorter image leaves the remaining rows zero. Like
-//! `flash.spinor`'s `image`, the slot is read once at construction: bits
-//! programmed afterwards live in the snapshot and are not written back to
-//! the host file.
+//! rows (16384 bytes); a shorter image leaves the remaining rows zero.
+//! [`factory_image`] is the dump of a blank chip, for a host that wants one
+//! to add keys and flags to.
+//!
+//! ## Keeping what was programmed
+//!
+//! As `flash.spinor`, and through the same seam
+//! ([`dev::medium`](crate::dev::medium)). With nothing given, fuses blown by
+//! firmware live in the session and its snapshots only. `drive = "otp"`
+//! names the slot a host medium is looked for under, which is what
+//! `rsemu run … --drive otp=otp.bin` installs (and what a test installs with
+//! [`medium::install`]): that file is the array. The rows are read from it,
+//! and [`Device::flush`], which a run ends with, writes back every row that
+//! changed — unless it was opened `,ro`, when a run that blew a fuse ends
+//! with an error instead of losing it silently. The file is the whole array,
+//! 16384 bytes (`,new=16K` makes one); one that is all zeroes is a part
+//! nobody has programmed, factory rows included, so it is given this chip's
+//! factory contents and they are written back with the rest. Fuses are
+//! one-time on the host too: nothing here clears a bit in the file.
+//!
+//! It is a property of its own rather than the `image` slot's name because a
+//! media slot a machine file names must be bound by every run, and a board's
+//! OTP file is something most runs do not have.
 //!
 //! # Not modelled
 //!
@@ -126,6 +145,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::dev::medium::{self, Medium};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
@@ -337,6 +357,22 @@ fn crc32(bytes: impl Iterator<Item = u8>) -> u32 {
 }
 
 /// What the factory leaves in an otherwise blank chip.
+/// The raw dump of a blank chip, in the `image` media slot's format: what
+/// the factory programs into a part with this `seed` and `gpios`
+/// (`NUM_GPIOS`), four little-endian bytes a row.
+#[must_use]
+pub fn factory_image(seed: u64, gpios: u16) -> Vec<u8> {
+    rows_to_image(&factory_rows(seed, gpios))
+}
+
+fn rows_to_image(rows: &[u32]) -> Vec<u8> {
+    let mut image = Vec::with_capacity(IMAGE_BYTES);
+    for row in rows {
+        image.extend_from_slice(&row.to_le_bytes());
+    }
+    image
+}
+
 fn factory_rows(seed: u64, gpios: u16) -> Vec<u32> {
     let mut rows = vec![0u32; ROWS];
     let mut ids = Stream::new(derive_seed(seed, "rp.otp.ids"));
@@ -723,6 +759,10 @@ struct Shared {
     irq: Mutex<Option<WireSource>>,
     /// Honour [`MemAttrs::secure`] rather than treating every access as Secure.
     trustzone: bool,
+    /// The host file the rows came from and go back to, if the run installed
+    /// one, and the rows it holds now. A leaf: never held with `state`.
+    media: Option<Arc<dyn Medium>>,
+    on_medium: Mutex<Vec<u32>>,
 }
 
 impl Shared {
@@ -939,6 +979,8 @@ impl Otp {
     /// * `gpios` — `NUM_GPIOS`: 30 (the QFN-60 RP2350A, the default) or 48.
     /// * `image` — a media slot holding a raw dump that replaces the factory
     ///   contents: row *n* is the little-endian word at byte `4n`.
+    /// * `drive` — the name a host medium holding the array is looked for
+    ///   under; it wins over `image`, and is written back.
     /// * `trustzone` — honour the access's Secure attribute (default: every
     ///   access is Secure).
     /// * `arch` — which processors the machine has: `"arm"` (the default) or
@@ -955,9 +997,46 @@ impl Otp {
         let image = r
             .optional_media("image")?
             .map(crate::core::props::Media::to_bytes);
+        let slot = r.optional_str("drive")?;
         let trustzone = r.or("trustzone", false)?;
         let riscv = r.or_enum("arch", "arm", ARCHES)? == "riscv";
         r.finish()?;
+
+        // A file the *host* installed under the drive's name wins over the
+        // media table's bytes, as it does for a drive.
+        let supplied = match (props.hosts(), slot) {
+            (Some(hosts), Some(name)) => medium::get(hosts, name)?.and_then(|slot| slot.take()),
+            _ => None,
+        };
+        if let Some(medium) = supplied {
+            if medium.capacity() != IMAGE_BYTES as u64 {
+                return Err(Error::Config {
+                    at: CLASS_NAME.to_string(),
+                    message: alloc::format!(
+                        "the medium bound to the OTP holds {} byte(s); the array is \
+                         {IMAGE_BYTES}, 4 bytes a row, and its backing file is all of it",
+                        medium.capacity()
+                    ),
+                });
+            }
+            let mut image = vec![0u8; IMAGE_BYTES];
+            medium
+                .read_at(0, &mut image)
+                .map_err(|e| medium::error_at(0, e))?;
+            let on_medium: Vec<u32> = image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w) & ROW_MASK)
+                .collect();
+            // Never programmed at all: fresh from the factory.
+            let rows = if on_medium.iter().all(|row| *row == 0) {
+                factory_rows(seed, gpios as u16)
+            } else {
+                on_medium.clone()
+            };
+            return Ok(Otp::build(rows, trustzone, riscv, Some(medium), on_medium));
+        }
 
         let rows = match image {
             None => factory_rows(seed, gpios as u16),
@@ -983,11 +1062,23 @@ impl Otp {
     }
 
     fn with_rows(rows: Vec<u32>, trustzone: bool, riscv: bool) -> Otp {
+        Otp::build(rows, trustzone, riscv, None, Vec::new())
+    }
+
+    fn build(
+        rows: Vec<u32>,
+        trustzone: bool,
+        riscv: bool,
+        media: Option<Arc<dyn Medium>>,
+        on_medium: Vec<u32>,
+    ) -> Otp {
         let shared = Arc::new(Shared {
             strobes: Strobes::new(),
             state: Mutex::with_rank(LockRank::DEVICE, State::new(rows, riscv)),
             irq: Mutex::with_rank(LockRank::WIRE, None),
             trustzone,
+            media,
+            on_medium: Mutex::with_rank(LockRank::LEAF, on_medium),
         });
         let regs = Arc::new(Region::io(
             "otp",
@@ -1021,6 +1112,43 @@ impl Otp {
     pub fn row(&self, row: usize) -> u32 {
         self.shared.state.lock().rows[row]
     }
+
+    /// Write every row that differs from the host file back to it, if the
+    /// run installed one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] if the medium is read only and a fuse was blown, or
+    /// it refused a write or the flush.
+    pub fn write_back(&self) -> Result<()> {
+        let Some(media) = &self.shared.media else {
+            return Ok(());
+        };
+        // Each lock alone, and neither across the medium: a host file has
+        // locks of its own.
+        let rows = self.shared.state.lock().rows.clone();
+        let held = self.shared.on_medium.lock().clone();
+        if held == rows {
+            return Ok(());
+        }
+        if media.is_read_only() {
+            return Err(Error::State(alloc::format!(
+                "the OTP's medium ({}) is read only and the guest programmed it",
+                media.describe()
+            )));
+        }
+        for (n, (row, held)) in rows.iter().zip(&held).enumerate() {
+            if row != held {
+                let at = 4 * n as u64;
+                media
+                    .write_at(at, &row.to_le_bytes())
+                    .map_err(|e| medium::error_at(at, e))?;
+            }
+        }
+        media.flush().map_err(|e| medium::error_at(0, e))?;
+        *self.shared.on_medium.lock() = rows;
+        Ok(())
+    }
 }
 
 impl Strobed for Shared {
@@ -1046,13 +1174,18 @@ impl Device for Otp {
         self.shared.refresh_irq();
     }
 
+    fn flush(&self) -> Result<()> {
+        // What a run ends with: nothing else will blow these fuses in the
+        // file they came from.
+        self.write_back()
+    }
+
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // The rows are always in the snapshot, file behind them or not: the
+        // array is 16 kB, and a snapshot that did not carry it could not be
+        // restored beside a file somebody has since programmed further.
         let state = self.shared.state.lock();
-        let mut rows = Vec::with_capacity(IMAGE_BYTES);
-        for row in &state.rows {
-            rows.extend_from_slice(&row.to_le_bytes());
-        }
-        w.write_bytes(&rows)?;
+        w.write_bytes(&rows_to_image(&state.rows))?;
         w.write_bytes(&state.sw_lock)?;
         w.write_bytes(&state.key_cfg)?;
         for key in state.keys {
@@ -1203,6 +1336,14 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "a raw dump replacing the factory contents: 4 little-endian bytes a row",
         },
         PropertySpec {
+            name: "drive",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the name a host medium holding the whole array is looked for under \
+                      (`--drive <name>=otp.bin`); read at construction, written back at the \
+                      end of a run",
+        },
+        PropertySpec {
             name: "trustzone",
             kind: ValueKind::Bool,
             required: false,
@@ -1245,6 +1386,7 @@ pub fn schemas() -> Vec<ClassSchema> {
         .prop(PropSchema::new("seed", ValueKind::Uint))
         .prop(PropSchema::new("gpios", ValueKind::Uint))
         .prop(PropSchema::new("image", ValueKind::Media))
+        .prop(PropSchema::new("drive", ValueKind::Str))
         .prop(PropSchema::new("trustzone", ValueKind::Bool))
         .prop(PropSchema::new("arch", ValueKind::Str).values(ARCHES))
         .region("")
@@ -1477,6 +1619,66 @@ mod tests {
         );
         // Past the populated 8 kB of an ECC alias.
         assert_eq!(data(&dev, ECC + 0x2000), Err(BusError::Unassigned));
+    }
+
+    /// An OTP whose `image` slot has a host medium installed under it.
+    fn backed(medium: Arc<dyn Medium>) -> Result<Otp> {
+        use crate::core::hosts::HostObjects;
+
+        let hosts = Arc::new(HostObjects::new());
+        medium::install(&hosts, "otp", medium).expect("nothing else claimed the slot");
+        Otp::new(
+            &Props::new()
+                .with("seed", Value::Uint(0x1234))
+                .with("drive", "otp")
+                .with_hosts(hosts),
+        )
+    }
+
+    #[test]
+    fn a_blank_file_becomes_a_factory_part_and_flush_writes_back_what_was_blown() {
+        use crate::core::space::RamStore;
+
+        let store = Arc::new(RamStore::new(IMAGE_BYTES as u64));
+        let medium: Arc<dyn Medium> = store.clone();
+        let dev = backed(Arc::clone(&medium)).unwrap();
+        let row = |n: usize| {
+            let mut word = [0u8; 4];
+            medium.read_at(4 * n as u64, &mut word).unwrap();
+            u32::from_le_bytes(word)
+        };
+        // All zeroes is nobody's part: it was given this chip's factory rows,
+        // and the file has them after the first flush.
+        assert_eq!(dev.row(ROW_NUM_GPIOS), blank().row(ROW_NUM_GPIOS));
+        assert_eq!(row(ROW_NUM_GPIOS), 0);
+        Device::flush(&dev).unwrap();
+        assert_eq!(row(ROW_NUM_GPIOS), blank().row(ROW_NUM_GPIOS));
+        assert_eq!(factory_image(0x1234, 30), {
+            let mut all = vec![0u8; IMAGE_BYTES];
+            medium.read_at(0, &mut all).unwrap();
+            all
+        });
+
+        // A fuse blown by firmware reaches the file at the next flush.
+        program(&dev, 0x100, 0x00a5_5a5a);
+        assert_eq!(row(0x100), 0);
+        Device::flush(&dev).unwrap();
+        assert_eq!(row(0x100), 0x00a5_5a5a);
+
+        // And a part built on that file comes up with it.
+        let again = backed(medium).unwrap();
+        assert_eq!(again.row(0x100), 0x00a5_5a5a);
+        assert_eq!(again.row(ROW_NUM_GPIOS), dev.row(ROW_NUM_GPIOS));
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_whole_array_is_refused() {
+        use crate::core::space::RamStore;
+
+        let e = backed(Arc::new(RamStore::new(4096)))
+            .expect_err("a quarter of the rows")
+            .to_string();
+        assert!(e.contains("16384"), "{e}");
     }
 
     #[test]

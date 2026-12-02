@@ -99,6 +99,25 @@
 //! The status register still reports what a real part would, and a guest that
 //! needs a real busy window should say so and this device will grow a domain.
 //!
+//! # Where the bytes live between runs
+//!
+//! As [`super::cfi`], and through the same seam. The machine file names a
+//! media slot (`image = "firmware"`) and the run decides what is behind it:
+//!
+//! * `--media firmware=app.bin` copies the file's bytes into the array. What
+//!   the guest programs stays in the session (and in a machine snapshot) and
+//!   the file is never touched — the default, and the safe one;
+//! * `--drive firmware=flash.bin` installs the file as a
+//!   [`Medium`](crate::dev::medium::Medium). The array is filled from it, and
+//!   [`Device::flush`] — what a run ends with — writes the array back if a
+//!   program or an erase changed it. The file is the whole part, so it has to
+//!   be exactly the part's size (`,new=4M` creates one); a file opened `,ro`
+//!   that the guest then programs is an error at the end of the run rather
+//!   than a silent loss.
+//!
+//! The array stays a [`RamStore`] either way, because a controller may map
+//! it as memory ([`SpiSlave::memory`]) and execute from it.
+//!
 //! # Sources
 //!
 //! * **Winbond W25Q128JV** *3V 128M-bit serial flash memory with dual/quad SPI*,
@@ -140,8 +159,9 @@ use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::RamStore;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicBool, LockRank, Mutex, Ordering};
 use crate::core::wire::{WireId, WireSource};
+use crate::dev::medium::{self, Medium, Snapshot};
 use crate::machine::realize::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
@@ -652,6 +672,12 @@ struct Shared {
     /// slice, so it can live in a `SharedArrayBuffer`.
     array: Arc<RamStore>,
     size: u64,
+    /// The host medium the contents came from and go back to, if the run
+    /// installed one (module docs, "Where the bytes live between runs").
+    media: Option<Arc<dyn Medium>>,
+    /// A program or an erase has changed the array since it last agreed
+    /// with the medium.
+    dirty: AtomicBool,
     /// How this part frames a word on the wire.
     format: Format,
     /// Manufacturer, memory type, capacity — what `9Fh` answers with.
@@ -1091,6 +1117,7 @@ impl Shared {
                         // clears bits and never sets one.
                         let _ = self.array.write_u8(at, old & state.page.data[i]);
                     }
+                    self.dirty.store(true, Ordering::Relaxed);
                 }
                 state.sr1 &= !SR1_WEL;
                 state.page.reset(0);
@@ -1098,6 +1125,7 @@ impl Shared {
             Staged::Erase { base, span } => {
                 if self.writable(state, base, span) {
                     let _ = self.array.fill(base, span.min(self.size - base), 0xff);
+                    self.dirty.store(true, Ordering::Relaxed);
                 }
                 state.sr1 &= !SR1_WEL;
             }
@@ -1217,9 +1245,9 @@ impl SpiNor {
     pub fn new(props: &Props) -> Result<SpiNor> {
         let mut r = props.reader();
         let size = r.or_size("size", DEFAULT_SIZE)?;
-        let image = r
-            .optional_media("image")?
-            .map(crate::core::props::Media::to_bytes);
+        let media = r.optional_media("image")?;
+        let slot = media.map(crate::core::props::Media::name);
+        let image = media.map(crate::core::props::Media::to_bytes);
         let bus_name = r.optional_str("bus")?.map(String::from);
         let cs = r.or_range("cs", 0u64, 0..=(MAX_CHIP_SELECTS as u64 - 1))?;
         let mode = r.or_range("mode", 0u64, 0..=3)?;
@@ -1271,7 +1299,25 @@ impl SpiNor {
         array
             .fill(0, size, 0xff)
             .map_err(|_| config(String::from("the flash array could not be erased")))?;
-        if let Some(image) = image {
+        // A medium the *host* installed under this part's media slot name —
+        // `--drive firmware=flash.bin`. It wins over the media table's bytes,
+        // as it does for a drive: a run that named a file meant it.
+        let supplied = match (props.hosts(), slot) {
+            (Some(hosts), Some(name)) => medium::get(hosts, name)?.and_then(|slot| slot.take()),
+            _ => None,
+        };
+        if let Some(medium) = &supplied {
+            // Exactly the part's size: `flush` writes the whole array back,
+            // and a shorter file would silently keep a prefix of it.
+            if medium.capacity() != size {
+                return Err(config(format!(
+                    "the medium bound to this flash holds {} byte(s) and the part is {size}; a \
+                     part and its backing file are the same size or it cannot be written back",
+                    medium.capacity()
+                )));
+            }
+            copy_from(medium, &array, size).map_err(|e| config(format!("{e}")))?;
+        } else if let Some(image) = image {
             array
                 .write_at(0, &image)
                 .map_err(|_| config(String::from("the flash refused its initial image")))?;
@@ -1282,6 +1328,8 @@ impl SpiNor {
         let shared = Arc::new(Shared {
             array,
             size,
+            media: supplied,
+            dirty: AtomicBool::new(false),
             format: Format::new(
                 // Mode 0 and mode 3 both sample on the rising edge; they
                 // differ only in where SCK rests between frames.
@@ -1389,6 +1437,48 @@ impl SpiNor {
         })
     }
 
+    /// The medium the contents came from, if the run installed one.
+    #[must_use]
+    pub fn medium(&self) -> Option<&Arc<dyn Medium>> {
+        self.shared.media.as_ref()
+    }
+
+    /// Write the array back to its medium, if it has one and a program or an
+    /// erase changed it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] if the medium is read only, or refused a write or
+    /// the flush.
+    pub fn write_back(&self) -> Result<()> {
+        let Some(media) = &self.shared.media else {
+            return Ok(());
+        };
+        if !self.shared.dirty.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if media.is_read_only() {
+            return Err(Error::State(format!(
+                "this flash's medium ({}) is read only and the guest programmed it",
+                media.describe()
+            )));
+        }
+        let size = self.shared.size;
+        let mut chunk = alloc::vec![0u8; COPY_CHUNK.min(size) as usize];
+        let mut at = 0u64;
+        while at < size {
+            let take = COPY_CHUNK.min(size - at) as usize;
+            self.read_contents(at, &mut chunk[..take])?;
+            media
+                .write_at(at, &chunk[..take])
+                .map_err(|e| medium::error_at(at, e))?;
+            at += take as u64;
+        }
+        media.flush().map_err(|e| medium::error_at(0, e))?;
+        self.shared.dirty.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Status register 1, 2 or 3, for a test.
     #[must_use]
     pub fn status(&self, which: u8) -> u8 {
@@ -1400,6 +1490,26 @@ impl SpiNor {
             _ => 0,
         }
     }
+}
+
+/// How many bytes move between the array and a medium at a time.
+const COPY_CHUNK: u64 = 64 * 1024;
+
+/// Fill `array` from the first `size` bytes of `medium`.
+fn copy_from(medium: &Arc<dyn Medium>, array: &RamStore, size: u64) -> Result<()> {
+    let mut chunk = alloc::vec![0u8; COPY_CHUNK.min(size) as usize];
+    let mut at = 0u64;
+    while at < size {
+        let take = COPY_CHUNK.min(size - at) as usize;
+        medium
+            .read_at(at, &mut chunk[..take])
+            .map_err(|e| medium::error_at(at, e))?;
+        array
+            .write_at(at, &chunk[..take])
+            .map_err(|_| Error::State(format!("{at:#x} is outside this flash")))?;
+        at += take as u64;
+    }
+    Ok(())
 }
 
 /// The base-two logarithm of a power of two, saturating at 63.
@@ -1429,8 +1539,35 @@ impl Device for SpiNor {
         self.pins.reset();
     }
 
+    fn flush(&self) -> Result<()> {
+        // What a run ends with: nothing else is going to write these bytes
+        // to the file they came from.
+        self.write_back()
+    }
+
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
-        w.write_bytes(&self.contents())?;
+        // What the contents chunk *is* belongs to the medium, as in
+        // `flash.cfi`: bytes behind a media slot are captured, a host file
+        // is referenced — and brought up to date first, so that the
+        // reference means what the guest had programmed by now.
+        let policy = self
+            .shared
+            .media
+            .as_ref()
+            .map_or(Snapshot::Capture, |m| m.snapshot());
+        match (policy, &self.shared.media) {
+            (Snapshot::Reference, Some(media)) => {
+                self.write_back()?;
+                w.write_bytes(media.describe().as_bytes())?;
+            }
+            (Snapshot::Refuse, Some(media)) => {
+                return Err(Error::State(format!(
+                    "this flash's medium ({}) refuses to be snapshotted",
+                    media.describe()
+                )));
+            }
+            _ => w.write_bytes(&self.contents())?,
+        }
         // The shifter first, though it is written last: its lock ranks *above*
         // a device's own state (`bus::spi::SHIFTER_RANK` against
         // `LockRank::DEVICE`), so taking it while holding the state lock would
@@ -1505,17 +1642,48 @@ impl Device for SpiNor {
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         let bytes: &[u8] = r.read_bytes()?;
-        if bytes.len() as u64 != self.shared.size {
-            return Err(Error::State(format!(
-                "snapshot has {} byte(s) of flash, this part has {}",
-                bytes.len(),
-                self.shared.size
-            )));
+        let policy = self
+            .shared
+            .media
+            .as_ref()
+            .map_or(Snapshot::Capture, |m| m.snapshot());
+        match (policy, &self.shared.media) {
+            (Snapshot::Reference, Some(media)) => {
+                // The chunk says *which* medium, and the bytes are still in
+                // it.
+                let want = media.describe();
+                if bytes != want.as_bytes() {
+                    return Err(Error::State(format!(
+                        "the snapshot references a different medium: it names `{}` and this \
+                         flash holds `{want}`",
+                        String::from_utf8_lossy(&bytes[..bytes.len().min(120)])
+                    )));
+                }
+                copy_from(media, &self.shared.array, self.shared.size)?;
+                self.shared.dirty.store(false, Ordering::Relaxed);
+            }
+            (Snapshot::Refuse, Some(media)) => {
+                return Err(Error::State(format!(
+                    "this flash's medium ({}) refuses to be snapshotted",
+                    media.describe()
+                )));
+            }
+            _ => {
+                if bytes.len() as u64 != self.shared.size {
+                    return Err(Error::State(format!(
+                        "snapshot has {} byte(s) of flash, this part has {}",
+                        bytes.len(),
+                        self.shared.size
+                    )));
+                }
+                self.shared.array.write_at(0, bytes).map_err(|_| {
+                    Error::State(String::from("the flash array refused the snapshot"))
+                })?;
+                // A captured snapshot restored over a file-backed part: the
+                // file no longer holds what the array does.
+                self.shared.dirty.store(true, Ordering::Relaxed);
+            }
         }
-        self.shared
-            .array
-            .write_at(0, bytes)
-            .map_err(|_| Error::State(String::from("the flash array refused the snapshot")))?;
         let phase = Phase::from_tag(r.read_u8()?)?;
         let stream_tag = r.read_u8()?;
         let which = r.read_u8()?;

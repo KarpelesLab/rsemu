@@ -1836,7 +1836,12 @@ dev-stm32-sdio = ["dev-sd-card"]
 # program can only clear bits, an erase costs a whole granule, and an
 # instruction cut short by the chip select is not executed at all. Written from
 # the Winbond W25Q128JV datasheet. Needs `bus-spi`.
-dev-flash-spinor = ["bus-spi"]
+#
+# `dev-medium` for the reason `dev-flash-cfi` has it: what a guest programs
+# into the part can be backed by a host file (`--drive firmware=flash.bin`)
+# and `Device::flush` writes it back at the end of a run. That feature is
+# empty -- no dependency, one `no_std` module.
+dev-flash-spinor = ["bus-spi", "dev-medium"]
 # QSPI pseudo-static RAM (src/dev/psram.rs): an AP Memory **APS6404L**-class
 # part -- the two to eight megabytes of RAM a microcontroller board hangs off
 # its OCTOSPI when the die's own SRAM runs out. Read (03h), fast read (0Bh),
@@ -2688,7 +2693,10 @@ machine-stm32l476 = [
 # USB controller (`rp.usb`): in device mode it is a device on that fabric, which
 # is what a host -- a modelled controller, a test -- enumerates it through, and
 # in host mode it drives whatever device a board puts on the same bus.
-dev-rp2350 = ["dev-arm", "bus-spi", "bus-i2c", "bus-usb"]
+# `dev-medium` because the OTP (`rp.otp`) is storage a guest writes: its fuse
+# array can be a host file (`--drive otp=otp.bin`), through the seam every
+# drive uses. That feature is empty -- no dependency, one `no_std` module.
+dev-rp2350 = ["dev-arm", "bus-spi", "bus-i2c", "bus-usb", "dev-medium"]
 
 # The RP2350A board (machines/rp2350a.machine plus the classes it names): a
 # Raspberry Pi RP2350A as a Pico 2 carries it -- two Cortex-M33 cores with

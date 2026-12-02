@@ -9,6 +9,7 @@ use crate::bus::spi::{SpiBus, exchange, pin as spi_pin};
 use crate::core::props::Value;
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 use crate::core::wire::Level;
+use crate::dev::medium::{self, Medium};
 
 /// A 1 MiB part, which is small enough to erase in a test and still a power of
 /// two with a plausible capacity byte.
@@ -913,4 +914,87 @@ fn a_bound_image_is_the_initial_contents_and_the_rest_stays_erased() {
     );
     assert_eq!(read(&part, 0, 8), [0xa5; 8]);
     assert_eq!(read(&part, 8, 1), [0xff]);
+}
+
+// ---------------------------------------------------------------------------
+// the medium
+// ---------------------------------------------------------------------------
+//
+// As `flash.cfi`'s: the contents come out of a medium the host installed,
+// `Device::flush` puts back what the guest programmed, and a file that cannot
+// take it says so.
+
+/// A part whose media slot has `medium` installed under it.
+fn backed(medium: Arc<dyn Medium>, size: u64) -> Result<SpiNor> {
+    use crate::core::hosts::HostObjects;
+    use crate::core::props::Media;
+
+    let hosts = Arc::new(HostObjects::new());
+    medium::install(&hosts, "firmware", medium).expect("nothing else claimed the slot");
+    SpiNor::new(
+        &Props::new()
+            .with("size", Value::Size(size))
+            .with("image", Value::Media(Media::new("firmware", Vec::new())))
+            .with_hosts(hosts),
+    )
+}
+
+#[test]
+fn the_contents_come_out_of_a_bound_medium_and_flush_puts_them_back() {
+    let store = Arc::new(RamStore::new(SIZE));
+    store.fill(0, SIZE, 0xff).expect("erased");
+    store.write_at(0, b"image").expect("inside");
+    let medium: Arc<dyn Medium> = store.clone();
+    let part = backed(Arc::clone(&medium), SIZE).expect("a part the size of its medium");
+    assert_eq!(read(&part, 0, 5), b"image");
+
+    // Nothing programmed: a flush writes nothing, so a read-only file that
+    // is only ever read is never an error.
+    Device::flush(&part).expect("a clean part flushes to nothing");
+    let mut back = [0u8; 5];
+
+    // A program and an erase, as a guest makes them, reach the medium at
+    // the flush and not before.
+    program(&part, 0x1000, &[0x12, 0x34]);
+    erase(&part, CMD_SECTOR_ERASE, 0);
+    medium.read_at(0, &mut back).expect("inside");
+    assert_eq!(&back, b"image", "not yet");
+    Device::flush(&part).expect("the medium takes it");
+    medium.read_at(0, &mut back).expect("inside");
+    assert_eq!(back, [0xff; 5], "the erase");
+    medium.read_at(0x1000, &mut back[..2]).expect("inside");
+    assert_eq!(back[..2], [0x12, 0x34], "the program");
+}
+
+#[test]
+fn a_medium_that_is_not_the_parts_size_is_refused_at_construction() {
+    let store: Arc<dyn Medium> = Arc::new(RamStore::new(SIZE / 2));
+    let e = backed(store, SIZE)
+        .expect_err("half a part cannot receive a whole one")
+        .to_string();
+    assert!(e.contains("same size"), "{e}");
+}
+
+#[test]
+fn a_captured_snapshot_round_trips_beside_a_medium() {
+    // A `RamStore` medium's policy is capture: the contents are in the chunk.
+    let store = Arc::new(RamStore::new(SIZE));
+    store.fill(0, SIZE, 0xff).expect("erased");
+    let saved = backed(store, SIZE).expect("a part");
+    program(&saved, 0, &[0xa5]);
+    let restored = new_part();
+    let mut shape = MachineShape::new();
+    shape.add_device("flash", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("flash", CLASS_NAME, STATE_VERSION).unwrap();
+        saved.save(&mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("flash", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    restored.load(&mut chunk.reader()).unwrap();
+    assert_eq!(restored.contents(), saved.contents());
 }

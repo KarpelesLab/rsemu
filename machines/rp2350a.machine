@@ -171,7 +171,14 @@ machine "rp2350a" {
   # scheduler before the next instruction. See src/dev/rp2/qmi.rs, "Speed".
   object qmi   "rp.qmi"       { bus = "qspi", clock = clk_sys, space = mem }
   object bootram "rp.bootram" { }
-  object otp     "rp.otp"     { seed = seed, gpios = 30 }
+  # The fuses are in the machine snapshot and nowhere else unless the run
+  # gives them a file: `--drive otp=otp.bin` (16384 bytes, four a row;
+  # `,new=16K` makes a blank part) is read as the array and written back with
+  # whatever the firmware or the ROM programmed. Likewise the flash above:
+  # `--media firmware=app.bin` never touches app.bin, `--drive
+  # firmware=flash.bin` (the whole part, so `flash-size` bytes) keeps what
+  # was programmed. See src/dev/rp2/otp.rs and src/dev/flash/spinor.rs.
+  object otp     "rp.otp"     { seed = seed, gpios = 30, drive = "otp" }
 
   # ---------------------------------------------------------------------
   # Clocks, resets, power
