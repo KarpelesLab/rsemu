@@ -14,7 +14,7 @@
 //! | `0x100 + 4n` | `SPINLOCKn` | read claims (`1 << n`, or 0 if held); any write releases |
 //! | `0x180`–`0x18c` | `DOORBELL_OUT_SET/CLR`, `DOORBELL_IN_SET/CLR` | eight doorbell flags each way |
 //! | `0x190` | `PERI_NONSEC` | storage |
-//! | `0x1a0` | `RISCV_SOFTIRQ` | set/clear flags; drive nothing (there is no Hazard3 here) |
+//! | `0x1a0` | `RISCV_SOFTIRQ` | set/clear flags, one per core, each driving `softirq<n>` — a Hazard3's `mip.msip` |
 //! | `0x1a4`–`0x1bc` | `MTIME_CTRL`, `MTIME`, `MTIMEH`, `MTIMECMP`, `MTIMECMPH` | see below |
 //! | `0x1c0`–`0x1e4` | `TMDS_CTRL`, `TMDS_WDATA`, `TMDS_PEEK_*`, `TMDS_POP_*` | `TMDS_CTRL` is storage; the rest read zero |
 //!
@@ -253,7 +253,7 @@ const CTRL_OVERF: u32 = 1 << 25;
 const CTRL_LANE_MASK: u32 = 0x001f_ffff;
 
 /// The output pins, in `outs` order.
-const PIN_NAMES: [&str; 3] = ["fifo_irq", "bell_irq", "mtimecmp_irq"];
+const PIN_NAMES: [&str; 4] = ["fifo_irq", "bell_irq", "mtimecmp_irq", "softirq"];
 const OUTPUTS: usize = PIN_NAMES.len() * 2;
 
 /// One mailbox: four words, first in first out.
@@ -539,13 +539,16 @@ impl State {
         st
     }
 
-    /// The six outputs, in `outs` order: each kind for core 0, then core 1.
+    /// The eight outputs, in `outs` order: each kind for core 0, then core 1.
     fn levels(&self) -> [bool; OUTPUTS] {
         let mut levels = [false; OUTPUTS];
         for cpu in 0..2 {
             levels[cpu] = self.fifo_st(cpu) & (FIFO_ST_VLD | FIFO_ST_WOF | FIFO_ST_ROE) != 0;
             levels[2 + cpu] = self.doorbell[cpu] != 0;
             levels[4 + cpu] = self.mtime >= self.mtimecmp[cpu];
+            // "The register has a single bit per hart, which asserts the soft
+            // IRQ interrupt to that hart" (datasheet §3.8.4.2.1).
+            levels[6 + cpu] = self.softirq & (1 << cpu) != 0;
         }
         levels
     }
@@ -944,8 +947,8 @@ impl Sio {
         }
     }
 
-    /// Which output a port name is: `fifo_irq<n>`, `bell_irq<n>` or
-    /// `mtimecmp_irq<n>`.
+    /// Which output a port name is: `fifo_irq<n>`, `bell_irq<n>`,
+    /// `mtimecmp_irq<n>` or `softirq<n>`.
     fn pin(port: &str) -> Option<usize> {
         PIN_NAMES
             .iter()
@@ -1100,8 +1103,8 @@ impl Device for Sio {
         let pin = Sio::pin(port).ok_or_else(|| Error::Config {
             at: port.to_string(),
             message: format!(
-                "an SIO drives `fifo_irq<n>`, `bell_irq<n>` and `mtimecmp_irq<n>` for cores 0 \
-                 and 1; `{port}` is none of them"
+                "an SIO drives `fifo_irq<n>`, `bell_irq<n>`, `mtimecmp_irq<n>` and \
+                 `softirq<n>` for cores 0 and 1; `{port}` is none of them"
             ),
         })?;
         self.regs.outs.lock()[pin] = Some(source);

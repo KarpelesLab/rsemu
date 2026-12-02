@@ -98,7 +98,12 @@
 //!
 //! * The debug and architecture consequences of the flags: `DEBUGEN`,
 //!   `DEBUGEN_LOCK` and `ARCHSEL` are storage with their write rules, and a
-//!   non-zero `ARCHSEL_STATUS` does not turn a core into a Hazard3.
+//!   non-zero `ARCHSEL_STATUS` does not turn a core into a Hazard3. A machine
+//!   has one pair of processors and says which with `arch`: on one built
+//!   around Hazard3 cores (`arch = "riscv"`) `ARCHSEL` comes up selecting
+//!   RISC-V and `ARCHSEL_STATUS` always reads RISC-V for both sockets,
+//!   whatever is written — the state of a part the boot ROM has switched
+//!   over (§3.9.1), with nothing to switch it back to.
 //! * The guarded aliases' power-transient consistency check (it never
 //!   fails), `BIST` (storage; the counters read zero), `DBG` (reads "PSM
 //!   done"), the PMC's read, BIST and boot functions, and the analogue RQ
@@ -396,11 +401,15 @@ struct State {
     intr: u32,
     inte: u32,
     intf: u32,
+    /// The machine's processors are Hazard3s (`arch = "riscv"`).
+    /// Configuration, so no part of a snapshot.
+    riscv: bool,
 }
 
 impl State {
-    fn new(rows: Vec<u32>) -> State {
+    fn new(rows: Vec<u32>, riscv: bool) -> State {
         let mut state = State {
+            riscv,
             rows,
             sw_lock: [0; PAGES],
             key_cfg: [0; PAGES],
@@ -507,6 +516,13 @@ impl State {
         }
         self.archsel &= self.archsel_mask();
         self.archsel_status = self.archsel;
+        if self.riscv {
+            // The sockets hold Hazard3s and nothing can change that.
+            if kind.is_power_on() {
+                self.archsel = 3;
+            }
+            self.archsel_status = 3;
+        }
     }
 
     /// Which `ARCHSEL` bits the critical flags leave writable.
@@ -907,6 +923,9 @@ pub struct Otp {
 
 const DATA_NAMES: [&str; 5] = ["data", "ecc", "raw", "ecc-guarded", "raw-guarded"];
 
+/// What `arch` may be.
+const ARCHES: &[&str] = &["arm", "riscv"];
+
 impl Otp {
     /// Validate `props` and build the device.
     ///
@@ -918,6 +937,8 @@ impl Otp {
     ///   contents: row *n* is the little-endian word at byte `4n`.
     /// * `trustzone` — honour the access's Secure attribute (default: every
     ///   access is Secure).
+    /// * `arch` — which processors the machine has: `"arm"` (the default) or
+    ///   `"riscv"`, which is what `ARCHSEL_STATUS` then reports.
     ///
     /// # Errors
     ///
@@ -931,6 +952,7 @@ impl Otp {
             .optional_media("image")?
             .map(crate::core::props::Media::to_bytes);
         let trustzone = r.or("trustzone", false)?;
+        let riscv = r.or_enum("arch", "arm", ARCHES)? == "riscv";
         r.finish()?;
 
         let rows = match image {
@@ -953,12 +975,12 @@ impl Otp {
                 rows
             }
         };
-        Ok(Otp::with_rows(rows, trustzone))
+        Ok(Otp::with_rows(rows, trustzone, riscv))
     }
 
-    fn with_rows(rows: Vec<u32>, trustzone: bool) -> Otp {
+    fn with_rows(rows: Vec<u32>, trustzone: bool, riscv: bool) -> Otp {
         let shared = Arc::new(Shared {
-            state: Mutex::with_rank(LockRank::DEVICE, State::new(rows)),
+            state: Mutex::with_rank(LockRank::DEVICE, State::new(rows, riscv)),
             irq: Mutex::with_rank(LockRank::WIRE, None),
             trustzone,
         });
@@ -1066,7 +1088,8 @@ impl Device for Otp {
             .iter()
             .map(|w| u32::from_le_bytes(*w) & ROW_MASK)
             .collect();
-        let mut state = State::new(rows);
+        let riscv = self.shared.state.lock().riscv;
+        let mut state = State::new(rows, riscv);
         state.sw_lock = fixed(r.read_bytes()?)?;
         state.key_cfg = fixed(r.read_bytes()?)?;
         for key in &mut state.keys {
@@ -1163,6 +1186,13 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "honour an access's Secure attribute (default false: all are Secure)",
         },
+        PropertySpec {
+            name: "arch",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "which processors the machine has, as ARCHSEL_STATUS reports them: \
+                      `arm` (default) or `riscv`",
+        },
     ],
     construct: |props| Ok(Box::new(Otp::new(props)?)),
 };
@@ -1193,6 +1223,7 @@ pub fn schemas() -> Vec<ClassSchema> {
         .prop(PropSchema::new("gpios", ValueKind::Uint))
         .prop(PropSchema::new("image", ValueKind::Media))
         .prop(PropSchema::new("trustzone", ValueKind::Bool))
+        .prop(PropSchema::new("arch", ValueKind::Str).values(ARCHES))
         .region("")
         .region("regs")
         .port(IRQ_PIN, PortDir::Out);
@@ -1502,7 +1533,7 @@ mod tests {
 
     #[test]
     fn trustzone_applies_the_non_secure_locks() {
-        let dev = Otp::with_rows(factory_rows(1, 30), true);
+        let dev = Otp::with_rows(factory_rows(1, 30), true, false);
         let ns = MemAttrs::DEFAULT;
         let s = MemAttrs::DEFAULT.with_secure(true);
         let ops = ops(&dev, RAW_GUARDED);
@@ -1590,6 +1621,6 @@ mod tests {
         // One lock at a time: both are DEVICE rank.
         let before = saved.shared.state.lock().clone();
         assert_eq!(before, *restored.shared.state.lock());
-        assert_ne!(before, State::new(factory_rows(0x1234, 30)));
+        assert_ne!(before, State::new(factory_rows(0x1234, 30), false));
     }
 }
