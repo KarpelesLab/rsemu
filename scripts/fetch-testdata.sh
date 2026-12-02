@@ -3253,6 +3253,10 @@ fetch_rp2350() {
 	fi
 
 	git_at "$RP2350_SDK_REPO" "$RP2350_SDK_REV" "${dest}/pico-sdk"
+	# TinyUSB (MIT) is the SDK's USB stack and a submodule of it: the
+	# `usb_cdc` fixture's stdio over USB links it. The SDK pins the commit.
+	git -C "${dest}/pico-sdk" submodule update --init --depth 1 lib/tinyusb ||
+		die "could not fetch pico-sdk's lib/tinyusb submodule"
 	ok "pico-sdk at ${dest}/pico-sdk"
 	local build="${dest}/build-sdk"
 	rm -rf "$build"

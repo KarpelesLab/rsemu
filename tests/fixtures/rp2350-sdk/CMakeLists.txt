@@ -86,6 +86,15 @@ pico_enable_stdio_uart(multicore 1)
 pico_enable_stdio_usb(multicore 0)
 pico_add_extra_outputs(multicore)
 
+# tests/rp2350_usb.rs: stdio over USB — TinyUSB's CDC-ACM device (MIT, the
+# SDK's lib/tinyusb submodule) on the RP2350's USB controller, enumerated and
+# talked to by a host the test plays. UART0 carries the same text.
+add_executable(usb_cdc usb_cdc.c)
+target_link_libraries(usb_cdc pico_stdlib)
+pico_enable_stdio_uart(usb_cdc 1)
+pico_enable_stdio_usb(usb_cdc 1)
+pico_add_extra_outputs(usb_cdc)
+
 # benches/rp2350_realtime.rs: one executable per firmware shape it times
 # (perf.c says which is which).
 foreach(shape sleep:1 pwm:2 busy:3 compute:4 pingpong:5 dual:6)

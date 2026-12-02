@@ -455,7 +455,7 @@ mod tests {
         use crate::core::props::Props;
         let mut registry = crate::core::Registry::new();
         crate::dev::rp2::register(&mut registry).unwrap();
-        let classes: [(&str, Props); 21] = [
+        let classes: [(&str, Props); 22] = [
             ("rp.adc", Props::new()),
             ("rp.dma", Props::new()),
             ("rp.i2c", Props::new().with("bus", "i2c")),
@@ -475,6 +475,7 @@ mod tests {
             ("rp.timer", Props::new()),
             ("rp.trng", Props::new()),
             ("rp.uart", Props::new()),
+            ("rp.usb", Props::new().with("bus", "usb")),
             ("rp.io-bank0", Props::new()),
             ("rp.io-qspi", Props::new()),
         ];

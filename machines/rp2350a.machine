@@ -133,11 +133,6 @@ machine "rp2350a" {
   # SRAM0-7 (8 x 64 KiB, striped pairs) and SRAM8/9 (2 x 4 KiB): one
   # contiguous 520 KiB as far as software can tell.
   object sram "ram" { size = 520K }
-  # The USB controller's dual-port RAM. The controller itself is not
-  # modelled, but the boot ROM uses these 4 KiB as scratch for its flash
-  # scan, so the memory has to be there.
-  object usb_dpram "ram" { size = 4K }
-
   # The 64-bit unique ID (4Bh) is what pico-sdk's `pico_unique_id` reports as
   # the board's serial number: an RP2350 has no other software-visible one
   # outside OTP.
@@ -256,11 +251,20 @@ machine "rp2350a" {
   object pio1 "rp.pio" { index = 1, group = pio0 }
   object pio2 "rp.pio" { index = 2, group = pio0 }
 
-  # The USB controller is not modelled, and nothing else is mapped where a
-  # missing peripheral would be. Its register block is the exception because
-  # pico-sdk reads it on every boot (`runtime_init_usb_power_down`), to see
-  # whether the ROM left the transceiver on. See src/dev/rp2/absent.rs.
-  object usbctrl "rp.absent" { }
+  # The USB controller and its 4 KiB of dual-port RAM, which the boot ROM
+  # also uses as scratch for its flash scan. One tick is one cycle of clk_usb,
+  # and `clocks` is how it knows that clock is running: until firmware has
+  # locked PLL_USB and enabled clk_usb the block answers nothing on the bus.
+  #
+  # `bus`/`port` is the board's micro-USB socket: port 0 of the USB bus named
+  # `usb`. The controller plugs itself into it as a full-speed device when
+  # firmware turns its pull-up on, and whatever drives that bus is the host —
+  # tests/rp2350_usb.rs opens the same name and enumerates the board. Nothing
+  # else is on the bus here, so firmware sees an unplugged Pico 2: no bus
+  # reset, and the suspend an idle bus is. `vbus-detect` is left unwired, as
+  # on the board: firmware forces VBUS detect through USB_PWR.
+  # See src/dev/rp2/usb.rs.
+  object usbctrl "rp.usb" { clock = clk_usb, clocks = "clocks", bus = "usb", port = 0 }
 
   # ---------------------------------------------------------------------
   # The map (datasheet §2.2; pico-sdk addressmap.h)
@@ -313,7 +317,7 @@ machine "rp2350a" {
   map mem 0x40158000 size 0x4000 = glitch
   map mem 0x40160000 size 0x4000 = tbman
   map mem 0x50000000 size 0x4000 = dma
-  map mem 0x50100000 size 4K     = usb_dpram
+  map mem 0x50100000 size 4K     = usbctrl.dpram
   map mem 0x50110000 size 0x4000 = usbctrl
   map mem 0x50200000 size 0x4000 = pio0
   map mem 0x50300000 size 0x4000 = pio1
@@ -345,9 +349,8 @@ machine "rp2350a" {
   # RESETS.RESET bit of that name, high while the block is held in reset: its
   # registers go back to their reset values on the rising edge, and until the
   # line falls the block reads zero and ignores writes (src/dev/rp2/
-  # resetin.rs). Three bits have nothing to reset here and are left
-  # unconnected: `hstx` and `jtag`, which are not modelled, and `usbctrl`,
-  # whose registers are an `rp.absent`. Blocks with no bit in RESETS — the
+  # resetin.rs). Two bits have nothing to reset here and are left
+  # unconnected: `hstx` and `jtag`, which are not modelled. Blocks with no bit in RESETS — the
   # clock generators and oscillators, PSM, the watchdog, POWMAN, TICKS, the
   # SIO, QMI, boot RAM, OTP, ACCESSCTRL and the coprocessors — have no
   # `reset` input at all.
@@ -369,6 +372,8 @@ machine "rp2350a" {
   wire resets.sysinfo    -> sysinfo.reset      # bit 21
   wire resets.tbman      -> tbman.reset        # bit 22
   wire resets.trng       -> trng.reset         # bit 25
+  # The controller's registers; its dual-port RAM answers either way.
+  wire resets.usbctrl    -> usbctrl.reset      # bit 28
   for n in 0..2 {
     wire resets.i2c${n}   -> i2c${n}.reset       # bits 4, 5
     wire resets.spi${n}   -> spi${n}.reset       # bits 18, 19
@@ -424,6 +429,8 @@ machine "rp2350a" {
     wire dma.irq${n} -> cpu0.irq${n + 10}   # DMA_IRQ_0 … DMA_IRQ_3
     wire dma.irq${n} -> cpu1.irq${n + 10}
   }
+  wire usbctrl.irq -> cpu0.irq14     # USBCTRL_IRQ
+  wire usbctrl.irq -> cpu1.irq14
   wire pio0.irq0 -> cpu0.irq15       # PIO0_IRQ_0
   wire pio0.irq0 -> cpu1.irq15
   wire pio0.irq1 -> cpu0.irq16       # PIO0_IRQ_1
