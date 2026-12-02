@@ -104,9 +104,22 @@ fn a_secure_image_calls_a_non_secure_world_and_back() {
         let hello = at("ns: hello ns_caller=1");
         let irq = at("ns: timer irq 1234");
         let back = at("s: back 1234 calls=2");
+        // ACCESSCTRL: TIMER0 was opened and the Non-secure program used it;
+        // TIMER1 was not, and its read never reached the timer — a precise
+        // BusFault at that address, taken in Secure state, which resumed the
+        // Non-secure code past the load.
+        let granted = at("s: accessctrl timer0=ff timer1=fc");
+        let denied = at("s: denied dead cfsr=00008200 bfar=400b8028");
+        let secure = at("s: timer1 readable");
         let fault = at("s: securefault sfsr=00000048 sfar=20000100");
         assert!(
-            start < hello && hello < irq && irq < back && back < fault,
+            start < granted
+                && granted < hello
+                && hello < irq
+                && irq < back
+                && back < denied
+                && denied < secure
+                && secure < fault,
             "{out:?}"
         );
         assert!(!out.contains("no fault"), "{out:?}");

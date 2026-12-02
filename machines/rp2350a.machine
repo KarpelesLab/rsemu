@@ -32,6 +32,16 @@ machine "rp2350a" {
   # button is held, across reboots, so `-p bootsel=true` is a board that
   # always comes up as the `RP2350` drive. A blank flash gets there unaided.
   param bootsel = false
+  # A host on the other end of the USB cable that opens the firmware's serial
+  # port — pico-sdk's stdio_usb — and carries it to the character port named
+  # by `usb-console-port`:
+  #
+  #   rsemu run rp2350a ... -p usb-console=true --console usb-console
+  #
+  # Off by default: the board is then an unplugged Pico 2, and the socket is
+  # free for a test or an embedder to be the host of.
+  param usb-console = false
+  param usb-console-port = "usb-console"
   # What the ADC's inputs read, in millivolts against a 3.3 V reference
   # (GP26-GP29 are channels 0-3), and the die temperature the fifth channel
   # reports, in milli-degrees.
@@ -187,7 +197,17 @@ machine "rp2350a" {
   # ---------------------------------------------------------------------
   object sysinfo    "rp.sysinfo" { revision = revision, package-sel = 1 }
   object syscfg     "rp.syscfg" { }
-  object accessctrl "rp.accessctrl" { enforce = true }
+  # ACCESSCTRL filters the bus: each of its bus access registers decides
+  # which security states, privilege levels and masters reach the block it
+  # names, and a refused access is a bus fault that never arrives
+  # (datasheet §10.6.2). `space` is where it finds those blocks; `clock` is
+  # how a register write that moves a filter reaches the scheduler before
+  # the next instruction; `processors` and `dma` say whose accesses the
+  # CORE0, CORE1 and DMA bits are about. See src/dev/rp2/sysctl.rs.
+  object accessctrl "rp.accessctrl" {
+    enforce = true, clock = clk_sys, space = mem
+    processors = [cpu0, cpu1], dma = dma
+  }
   object busctrl    "rp.busctrl" { }
   object tbman      "rp.tbman" { }
   object glitch     "rp.glitch-detector" { }
@@ -296,6 +316,15 @@ machine "rp2350a" {
   # reads as an empty socket. tests/rp2350_usb_host.rs plugs one in.
   # See src/dev/rp2/usb.rs and src/dev/rp2/usb/host.rs.
   object usbctrl "rp.usb" { clock = clk_usb, clocks = "clocks", bus = "usb", port = 0 }
+  # The far end of the cable, when `usb-console` asks for one: a host that
+  # enumerates whatever the firmware makes of the controller and bridges a
+  # CDC-ACM serial port to a character port. One tick is one frame, a
+  # millisecond. Disabled it asks nothing of the bus and costs nothing. See
+  # src/dev/usb/cdc_host.rs.
+  object usbhost "usb.cdc-host" {
+    clock = xtal / 12000, bus = "usb", port = 0
+    chardev = usb-console-port, enabled = usb-console
+  }
 
   # ---------------------------------------------------------------------
   # The map (datasheet §2.2; pico-sdk addressmap.h)

@@ -21,7 +21,7 @@
 //! RSEMU_RP2350_DIR=testdata/rp2350 cargo test --release --test rp2350_usb -- --nocapture
 //! ```
 
-#![cfg(feature = "machine-rp2350a")]
+#![cfg(all(feature = "machine-rp2350a", feature = "dev-usb-cdc-host"))]
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -466,6 +466,118 @@ fn a_snapshot_taken_mid_conversation_resumes_on_a_fresh_board() {
         rig.bulk_out(cdc.data_out, b"line\n");
         rig.read_until(cdc.data_in, &mut echo, "line\r\n", 1_000);
         assert_eq!(echo, "echo 11: half a line\r\n");
+    }
+    assert_eq!(
+        first.machine.save().expect("it saves"),
+        second.machine.save().expect("it saves"),
+        "and the two machines are still the same one"
+    );
+}
+
+/// The board with a host of its own on the cable (`-p usb-console=true`):
+/// what `rsemu run rp2350a --console usb-console` is.
+struct Console {
+    machine: Machine,
+    usb: Arc<CharPort>,
+    text: String,
+}
+
+fn console(name: &str) -> Option<Console> {
+    let dir = corpus()?;
+    let firmware = std::fs::read(dir.join(format!("build-sdk/{name}.bin"))).expect("the fixture");
+    let rom = std::fs::read(dir.join("bootrom-a2/bootrom-combined.bin")).expect("the ROM image");
+    let entry = catalog::machine("rp2350a").expect("this build ships the board");
+    let mut options = catalog::build_options()
+        .expect("the catalog agrees with itself")
+        .with_param("usb-console", "true");
+    options.realize.media.insert("bootrom", rom);
+    options.realize.media.insert("firmware", firmware);
+    let registry = catalog::registry().expect("a registry");
+    let machine = rsemu::machine::build(entry.name, entry.source, &registry, &options)
+        .unwrap_or_else(|e| panic!("rp2350a does not realize: {e}"));
+    let usb = ports::open(&options.realize.hosts, "usb-console").expect("the USB console");
+    Some(Console {
+        machine,
+        usb,
+        text: String::new(),
+    })
+}
+
+impl Console {
+    /// Run until the USB console has printed `needle` or `ms` have passed.
+    fn until(&mut self, needle: &str, ms: u64) -> bool {
+        for _ in 0..ms {
+            if self.text.contains(needle) {
+                return true;
+            }
+            self.machine
+                .run_for(GlobalTime::from_nanos(1_000_000))
+                .expect("it runs");
+            self.text
+                .push_str(&String::from_utf8_lossy(&self.usb.drain()));
+        }
+        self.text.contains(needle)
+    }
+}
+
+/// `usb.cdc-host` on the board's socket: nobody plays host here. The
+/// firmware's stdio comes out of the character port and what is typed into
+/// it reaches the firmware.
+#[test]
+fn the_usb_console_carries_stdio_usb_both_ways() {
+    let Some(mut c) = console("usb_cdc") else {
+        return;
+    };
+    assert!(c.until("ready\r\n", 3_000), "usb: {:?}", c.text);
+    assert!(
+        c.text.starts_with("rp2350: hello over usb\r\n"),
+        "{:?}",
+        c.text
+    );
+    let long = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(3);
+    assert!(
+        c.text.contains(&long),
+        "the 187-byte line, whole: {:?}",
+        c.text
+    );
+
+    c.usb.feed(b"hello world\n");
+    assert!(c.until("echo 11: hello world\r\n", 1_000), "{:?}", c.text);
+    let line = "abcdefghij".repeat(15);
+    c.usb.feed(format!("{line}\n").as_bytes());
+    assert!(
+        c.until(&format!("echo 150: {line}\r\n"), 1_000),
+        "{:?}",
+        c.text
+    );
+    c.usb.feed(b"quit\n");
+    assert!(c.until("done\r\n", 1_000), "{:?}", c.text);
+}
+
+/// A snapshot taken with the console open resumes on a fresh board, host and
+/// all: the two carry on identically.
+#[test]
+fn the_usb_console_resumes_from_a_snapshot() {
+    let Some(mut first) = console("usb_cdc") else {
+        return;
+    };
+    assert!(first.until("ready\r\n", 3_000), "usb: {:?}", first.text);
+    first.usb.feed(b"half a ");
+    first.until("never", 5);
+    let snapshot = first.machine.save().expect("it saves");
+
+    let mut second = console("usb_cdc").unwrap();
+    second.machine.load(&snapshot).expect("it loads");
+    assert_eq!(
+        second.machine.save().expect("it saves"),
+        snapshot,
+        "a loaded machine saves what it was given"
+    );
+    first.text.clear();
+    for c in [&mut first, &mut second] {
+        c.usb.feed(b"line\n");
+        assert!(c.until("line\r\n", 1_000), "{:?}", c.text);
+        assert_eq!(c.text, "echo 11: half a line\r\n");
     }
     assert_eq!(
         first.machine.save().expect("it saves"),

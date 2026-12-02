@@ -5,6 +5,7 @@
 #define NS_BASE 0x20040000
 #define NS(label) (NS_BASE + (label - ns_blob))
 #define TIMER0 0x400b0000
+#define TIMER1 0x400b8000
 
         .syntax unified
         .cpu cortex-m33
@@ -12,7 +13,7 @@
 
         .section .rodata.ns_blob, "a"
         .balign 32
-        .global ns_blob, ns_blob_end, ns_main_offset, ns_fault_offset
+        .global ns_blob, ns_blob_end, ns_main_offset, ns_denied_offset, ns_fault_offset
 ns_blob:
         @ The Non-secure vector table.
         .word NS_BASE + 0x8000          @ MSP_NS
@@ -58,6 +59,15 @@ ns_timer_irq:
         ldr r0, ns_flag_address
         movw r1, #0x1234
         str r1, [r0]
+        bx lr
+
+        @ uint32_t ns_denied(uint32_t): read a peripheral ACCESSCTRL keeps
+        @ Secure. The load is the 16-bit encoding: the Secure BusFault
+        @ handler steps over two bytes and leaves its marker in r0.
+ns_denied:
+        ldr r0, =TIMER1
+        adds r0, #0x28                  @ TIMERAWL
+        ldr r0, [r0]
         bx lr
 
         @ uint32_t ns_fault(uint32_t): read Secure memory.
@@ -106,5 +116,7 @@ secure_log_entry:
         .balign 4
 ns_main_offset:
         .word ns_main - ns_blob
+ns_denied_offset:
+        .word ns_denied - ns_blob
 ns_fault_offset:
         .word ns_fault - ns_blob

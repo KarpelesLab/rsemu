@@ -116,11 +116,17 @@ impl Board {
             .join("\n")
     }
 
+    /// What a register access from ordinary firmware presents: Secure and
+    /// privileged, which is what ACCESSCTRL's bus filters admit to every
+    /// block out of reset. A bare `MemAttrs::DEFAULT` is Non-secure,
+    /// unprivileged code, and is refused.
+    const FIRMWARE: MemAttrs = MemAttrs::DEFAULT.with_secure(true).with_privileged(true);
+
     fn rd(&self, addr: u64) -> u32 {
         self.machine
             .space("mem")
             .expect("the memory space")
-            .read(addr, Width::U32, MemAttrs::DEFAULT)
+            .read(addr, Width::U32, Self::FIRMWARE)
             .unwrap_or_else(|e| panic!("{addr:#x}: {e:?}")) as u32
     }
 
@@ -128,7 +134,7 @@ impl Board {
         self.machine
             .space("mem")
             .expect("the memory space")
-            .write(addr, Width::U32, u64::from(value), MemAttrs::DEFAULT)
+            .write(addr, Width::U32, u64::from(value), Self::FIRMWARE)
             .unwrap_or_else(|e| panic!("{addr:#x}: {e:?}"));
     }
 
