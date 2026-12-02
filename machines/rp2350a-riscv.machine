@@ -476,6 +476,24 @@ machine "rp2350a-riscv" {
   wire powman.isolate    -> pads_qspi.isolate
 
   # ---------------------------------------------------------------------
+  # Low power (datasheet §6.2, §6.5). An oscillator put into the DORMANT
+  # state stops until a GPIO bank's dormant-wake interrupt or the always-on
+  # timer's alarm restarts it; `clocks.dormant` is high while that has taken
+  # clk_sys away, and stops the tick generators — so the timers and the
+  # watchdog stand still, as everything on a stopped clock does.
+  # ---------------------------------------------------------------------
+  wire io_bank0.dormant_wake -> xosc.wake
+  wire io_bank0.dormant_wake -> rosc.wake
+  wire io_qspi.dormant_wake  -> xosc.wake
+  wire io_qspi.dormant_wake  -> rosc.wake
+  wire powman.alarm          -> xosc.wake
+  wire powman.alarm          -> rosc.wake
+  wire clocks.dormant        -> ticks.stop
+  # The Hazard3 model has no `hold` input, so nothing here stops the harts:
+  # firmware that goes dormant spins in pico-sdk's wait for the oscillator
+  # to be stable again — which ends when it would have woken — and a request
+  # to power the switched core down is left waiting (src/dev/rp2/powman.rs).
+  # ---------------------------------------------------------------------
   # Subsystem resets (datasheet §7.5; resets.h). `resets.<field>` is the
   # RESETS.RESET bit of that name, high while the block is held in reset: its
   # registers go back to their reset values on the rising edge, and until the

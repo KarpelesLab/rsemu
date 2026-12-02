@@ -145,7 +145,8 @@ pub fn schemas() -> Vec<ClassSchema> {
         .region("")
         .region("regs")
         .prop(PropSchema::new("bootsel", ValueKind::Bool))
-        .port_bank("irq", PortDir::Out, 2);
+        .port_bank("irq", PortDir::Out, 2)
+        .port(crate::dev::rp2::pins::DORMANT_WAKE_PIN, PortDir::Out);
     for name in PIN_NAMES {
         schema = schema.port(name, PortDir::InOut);
     }

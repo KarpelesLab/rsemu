@@ -141,6 +141,7 @@ pub fn schemas() -> Vec<ClassSchema> {
             .region("")
             .region("regs")
             .port_bank("gpio", PortDir::InOut, MAX_PINS as u32)
-            .port_bank("irq", PortDir::Out, 2),
+            .port_bank("irq", PortDir::Out, 2)
+            .port(crate::dev::rp2::pins::DORMANT_WAKE_PIN, PortDir::Out),
     )]
 }

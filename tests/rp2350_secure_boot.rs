@@ -315,7 +315,7 @@ fn a_hashed_image_is_verified_without_secure_boot() {
 /// partition.
 fn partitioned(a: &[u8], b: &[u8]) -> Vec<u8> {
     let mut flash = vec![0xff; FLASH_BYTES];
-    let table = fixture("secure_pt.bin");
+    let table = fixture("secure_pt.img");
     flash[..table.len()].copy_from_slice(&table);
     flash[PARTITION_A..PARTITION_A + a.len()].copy_from_slice(a);
     flash[PARTITION_B..PARTITION_B + b.len()].copy_from_slice(b);

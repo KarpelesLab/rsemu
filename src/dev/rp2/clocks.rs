@@ -102,11 +102,37 @@
 //!   change nothing.
 //! * The `irq` output is `INTS`.
 //!
+//! # The DORMANT state
+//!
+//! An oscillator whose `DORMANT` register holds `"coma"` has stopped
+//! ([`rp.xosc`](super::xosc), [`rp.rosc`](super::rosc)), and if nothing else
+//! is left to run `clk_sys` from, the chip is in the DORMANT state
+//! (datasheet §6.5.3): "all clocks (and all oscillators) are disabled" and
+//! code execution resumes where it stopped when a GPIO event or the
+//! always-on timer's alarm restarts the oscillator. The block's `dormant`
+//! output is high for as long as that lasts, and the machine file gives it
+//! to whatever has to stand still:
+//!
+//! ```text
+//! wire clocks.dormant -> cpu0.hold
+//! wire clocks.dormant -> cpu1.hold
+//! wire clocks.dormant -> ticks.stop
+//! ```
+//!
+//! A held core executes nothing, so a dormant board costs the host what
+//! one asleep in `wfi` does. The line is high only when an
+//! oscillator *says* it is dormant: `clk_sys` selecting a source that was
+//! never started is firmware's mistake, and stops nothing here.
+//!
 //! # What is not
 //!
 //! * **Resus.** `CLK_SYS_RESUS_CTRL` is storage: no timeout runs, `FRCE`
 //!   forces nothing, `RESUSSED` and `INTR` stay zero. `INTF` is the only
 //!   way to raise the interrupt.
+//! * **Peripherals in the DORMANT state.** `dormant` (below) stops the
+//!   processors and, through `rp.ticks`, the timers and the watchdog. The
+//!   other blocks' clock domains keep the rate they had — a PWM slice left
+//!   running counts on — which nothing can observe until the chip wakes.
 //! * **Clock gating.** `WAKE_EN`/`SLEEP_EN` are storage and `ENABLED0/1`
 //!   reads `WAKE_EN`: no peripheral loses its clock, and SLEEP changes
 //!   nothing.
@@ -149,6 +175,11 @@ use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 const CLASS_NAME: &str = "rp.clocks";
+
+/// The output that is high while `clk_sys` is stopped by a dormant
+/// oscillator: what a board holds its processors and stops its tick
+/// generators with.
+pub const DORMANT_PIN: &str = "dormant";
 const STATE_VERSION: u32 = 1;
 
 /// The low-power oscillator's nominal rate (datasheet §8.4).
@@ -618,6 +649,9 @@ struct Registers {
     config: Config,
     rates: Arc<Rates>,
     irq: IrqOut,
+    /// The `dormant` output: `clk_sys` has stopped because the oscillator
+    /// behind it is in the DORMANT state.
+    dormant: Mutex<Option<WireSource>>,
     /// The producers' names, as the machine file gave them: `xosc`, `rosc`,
     /// `pll-sys`, `pll-usb`.
     source_names: [Option<String>; 4],
@@ -663,6 +697,23 @@ impl Registers {
         let rates = state.rates(&inputs);
         if self.rates.publish(rates) {
             self.drive_domains(&rates);
+        }
+        // The DORMANT state (§6.5.3): an oscillator was put to sleep and
+        // took the processors' clock with it. Not merely "clk_sys reads
+        // stopped" — firmware that selects a source it has not started gets
+        // a glitchless mux that waits, not a chip that stops — so the
+        // oscillator has to say that it is dormant.
+        let asleep = {
+            let sources = self.sources.lock();
+            [&sources.xosc, &sources.rosc]
+                .into_iter()
+                .flatten()
+                .any(|source| source.dormant())
+        };
+        let stopped = asleep && rates[usize::from(Clock::SYS.0)].is_zero();
+        let out = self.dormant.lock().clone();
+        if let Some(out) = out {
+            out.set(crate::core::wire::Level::from_bool(stopped));
         }
     }
 
@@ -845,6 +896,7 @@ impl Clocks {
             config,
             rates: Arc::new(Rates::new()),
             irq: IrqOut::new(),
+            dormant: Mutex::with_rank(LockRank::WIRE, None),
             source_names,
             sources: Mutex::with_rank(LockRank::LEAF, Sources::default()),
             named,
@@ -1005,13 +1057,17 @@ impl Device for Clocks {
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
-        self.regs.irq.connect(port, source)?;
+        if port == DORMANT_PIN {
+            *self.regs.dormant.lock() = Some(source);
+        } else {
+            self.regs.irq.connect(port, source)?;
+        }
         self.regs.refresh();
         Ok(())
     }
 
     fn announce(&self, port: &str) {
-        if port == IRQ_PIN {
+        if matches!(port, IRQ_PIN | DORMANT_PIN) {
             self.regs.refresh();
         }
     }
@@ -1205,7 +1261,8 @@ pub fn schemas() -> Vec<ClassSchema> {
         .prop(PropSchema::new("gpin1", ValueKind::Uint))
         .region("")
         .region("regs")
-        .port(IRQ_PIN, PortDir::Out);
+        .port(IRQ_PIN, PortDir::Out)
+        .port(DORMANT_PIN, PortDir::Out);
     for prop in SOURCE_PROPS {
         schema = schema.prop(PropSchema::new(prop, ValueKind::Str));
     }
@@ -1375,6 +1432,65 @@ mod tests {
         for request in batch {
             assert_eq!(request.ratio(), Rational::new(11, 12).unwrap());
         }
+    }
+
+    /// `dormant` is the DORMANT state and nothing less: the oscillator
+    /// behind `clk_sys` asleep. Another oscillator asleep, or a source that
+    /// was never started, stops no processor.
+    #[test]
+    fn dormant_is_high_only_while_a_sleeping_oscillator_has_taken_clk_sys() {
+        use crate::core::device::Device;
+        use crate::core::wire::{Level, WireId};
+        use crate::dev::rp2::tickin::probe::watch;
+        use crate::dev::rp2::xosc::WAKE_PIN;
+
+        const XOSC_DORMANT: u64 = 0x08;
+        const COMA: u32 = 0x636f_6d61;
+        let b = board();
+        let c = &b.clocks;
+        let (_wire, dormant) = watch(c, DORMANT_PIN);
+        let coma = |dev: &dyn Device| {
+            let region = dev.region("").expect("registers");
+            let crate::core::space::RegionKind::Io(ops) = region.kind() else {
+                unreachable!("a register block");
+            };
+            ops.write(XOSC_DORMANT, &COMA.to_le_bytes(), MemAttrs::DEFAULT)
+                .expect("a word write");
+        };
+        sdk_xosc_init(&b.xosc);
+
+        assert!(!dormant.is_high(), "a crystal starting up beside the ROSC");
+
+        // The crystal asleep under a chip running from the ring oscillator:
+        // nothing stops.
+        coma(&b.xosc);
+        assert!(b.xosc.source().dormant());
+        assert!(!dormant.is_high());
+        let id = WireId::new(9);
+        let wake = Device::sink(&b.xosc, WAKE_PIN, &[id]).expect("wake");
+        wake.sink.set_level(id, wake.line, Level::High);
+        wake.sink.set_level(id, wake.line, Level::Low);
+        let now = Device::current_tick(&b.xosc);
+        Device::advance_to(&b.xosc, now + 1_000_000);
+        assert_eq!(b.xosc.source().rate(), Rational::integer(12 * MHZ));
+
+        // pico_sleep's arrangement: clk_ref on the crystal, clk_sys on
+        // clk_ref. Now the crystal going dormant is the chip going dormant.
+        sdk_clock_configure_undivided(c, Clock::REF, 2, 0);
+        sdk_clock_configure_undivided(c, Clock::SYS, 0, 0);
+        assert_eq!(hz(c, Clock::SYS), Rational::integer(12 * MHZ));
+        assert!(!dormant.is_high());
+        coma(&b.xosc);
+        assert!(hz(c, Clock::SYS).is_zero());
+        assert!(dormant.is_high());
+
+        // Awake, but not until the crystal is stable again.
+        wake.sink.set_level(id, wake.line, Level::High);
+        assert!(dormant.is_high(), "restarting, not running");
+        let now = Device::current_tick(&b.xosc);
+        Device::advance_to(&b.xosc, now + 1_000_000);
+        assert!(!dormant.is_high());
+        assert_eq!(hz(c, Clock::SYS), Rational::integer(12 * MHZ));
     }
 
     /// The A4 boot ROM's clock writes, then pico-sdk 2.2.0's

@@ -52,7 +52,7 @@
 //! `powman_get_power_state` reads `~STATE & 0xf` as the set of powered
 //! domains.)
 //!
-//! No domain is ever switched off. A write of `REQ`:
+//! A write of `REQ`:
 //!
 //! * a request that mixes power-ups and power-downs, or leaves SWCORE on
 //!   with XIP off, sets `BAD_SW_REQ` and performs only its power-ups, as the
@@ -61,9 +61,35 @@
 //!   `CURRENT` becomes `REQ` and `CHANGING` is never seen set. Nothing is
 //!   actually unpowered — an SRAM bank "switched off" keeps its contents;
 //! * a valid request to power SWCORE down sets `WAITING`, which on hardware
-//!   lasts until the processors halt. It stays set here: the core is never
-//!   powered down and no wake-up reset follows. `powman_set_power_state`
-//!   returns success and its caller's `wfi` simply waits for an interrupt.
+//!   lasts until the processors halt, and is then carried out — see below.
+//!
+//! ## Powering the switched core down
+//!
+//! On a board that wires `swcore-off` (to its processors' `hold`), a
+//! waiting power-down happens on this device's next tick, up to a
+//! millisecond after the request: pico-sdk's `powman_set_power_state`
+//! returns and its caller reaches the `wfi` it is told to follow with.
+//! (The model does not look at whether the processors are asleep; firmware
+//! that asks for the core to be switched off and then works on for more
+//! than a millisecond is cut off where it stands.) Then:
+//!
+//! 1. `isolate` is pulsed — every pad's `ISO` bit is set, so each pin keeps
+//!    the level it was driving (§9.7) — and `swcore-off` goes high, which
+//!    stops the processors. `CURRENT` reads the requested state.
+//! 2. Nothing runs but the always-on timer.
+//! 3. When the alarm fires with `TIMER.PWRUP_ON_ALARM` set, the core comes
+//!    back: `swcore-off` falls, `chip-reset` restarts everything under the
+//!    power-on state machine, and the processors boot from the ROM with
+//!    `CHIP_RESET.HAD_SWCORE_PD`, `LAST_SWCORE_PWRUP` naming the alarm,
+//!    `STATE` back at P0.0, and `SCRATCH`/`BOOT` — and the time — intact.
+//!    The ROM then takes the `BOOT0`…`3` vector if firmware left one.
+//!
+//! Without the wire (a board whose processors have no `hold`) `WAITING`
+//! stays set and nothing is powered down, as before.
+//!
+//! Memory is not unpowered: the SRAM a state switches off keeps its
+//! contents through it, which firmware that asked for it to be lost cannot
+//! tell from the garbage it would otherwise find.
 //!
 //! `CHANGING` therefore always reads 0, which is what the boot ROM polls for
 //! before and after it writes `STATE = 0x5afe0000`.
@@ -150,10 +176,14 @@
 //!
 //! # Not modelled
 //!
-//! * Switching a domain off, the wake-up that follows, and with them
-//!   `PWRUPn` events, `PWRUP_ON_ALARM`, `LAST_SWCORE_PWRUP`, the
-//!   `BOOTDIS.NEXT` → `NOW` transfer, and the `STATE.REQ_IGNORED` /
-//!   `PWRUP_WHILE_WAITING` flags (never set).
+//! * The GPIO power-up sources: `PWRUP0`…`3` are storage, so a powered-down
+//!   core comes back by the alarm or not at all. With them the
+//!   `BOOTDIS.NEXT` → `NOW` transfer on power-up and the
+//!   `STATE.REQ_IGNORED` / `PWRUP_WHILE_WAITING` flags (never set).
+//! * The DORMANT state is the oscillators' ([`rp.xosc`](super::xosc)); this
+//!   block's part in it is the `alarm` output, pulsed when `TIMER.ALARM`
+//!   asserts, which wakes them. The timer keeps counting whichever tick
+//!   source firmware selected, though one on XOSC would stop with it.
 //! * Chip-level reset sources other than power-on and the watchdog: the
 //!   `RUN` pin, a brown-out, the glitch detector and the debugger's resets
 //!   never happen, so their `HAD_*` flags never set.
@@ -186,7 +216,7 @@ use crate::core::props::Props;
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::resetin::{self, Strobed, Strobes};
@@ -209,6 +239,13 @@ pub const ISOLATE_PIN: &str = "isolate";
 /// The input the power-on state machine pulses when the watchdog fired and
 /// selected `CLOCKS` or an earlier stage.
 pub const WATCHDOG_PIN: &str = "watchdog";
+
+/// The output pulsed when the always-on timer's alarm fires: what wakes a
+/// dormant oscillator (datasheet §6.5.3.1).
+pub const ALARM_PIN: &str = "alarm";
+/// The output that is high while the switched core is powered down: what a
+/// board holds its processors with.
+pub const SWCORE_OFF_PIN: &str = "swcore-off";
 
 const STROBE_WATCHDOG: u32 = 0;
 
@@ -289,7 +326,12 @@ const CHIP_RESET_HAD_POR: u32 = 1 << 16;
 const CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN_ASYNC: u32 = 1 << 22;
 const CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN: u32 = 1 << 23;
 const CHIP_RESET_HAD_WATCHDOG_RESET_SWCORE: u32 = 1 << 24;
+const CHIP_RESET_HAD_SWCORE_PD: u32 = 1 << 25;
 const CHIP_RESET_HAD_WATCHDOG_RESET_RSM: u32 = 1 << 28;
+/// `LAST_SWCORE_PWRUP`, read-only: which power-up source ended the last
+/// power-down. Bit 6 is the timer's alarm.
+const LAST_SWCORE_PWRUP: u64 = 0xa0;
+const PWRUP_ALARM: u32 = 1 << 6;
 
 const WDSEL_RESET_POWMAN_ASYNC: u32 = 1 << 0;
 const WDSEL_RESET_POWMAN: u32 = 1 << 4;
@@ -311,6 +353,7 @@ const TIMER_RW: u32 = 0x2033;
 const TIMER_RUN: u32 = 1 << 1;
 const TIMER_CLEAR: u32 = 1 << 2;
 const TIMER_ALARM_ENAB: u32 = 1 << 4;
+const TIMER_PWRUP_ON_ALARM: u32 = 1 << 5;
 const TIMER_ALARM: u32 = 1 << 6;
 const TIMER_USE_LPOSC: u32 = 1 << 8;
 const TIMER_USE_XOSC: u32 = 1 << 9;
@@ -518,6 +561,11 @@ struct Registers {
     irq_timer: Mutex<Option<WireSource>>,
     chip_reset_out: Mutex<Option<WireSource>>,
     isolate_out: Mutex<Option<WireSource>>,
+    alarm_out: Mutex<Option<WireSource>>,
+    swcore_off_out: Mutex<Option<WireSource>>,
+    /// Whether `swcore-off` is connected: the board can stop its processors,
+    /// so a request to power the switched core down is carried out.
+    can_power_down: AtomicBool,
     strobes: Strobes,
     tick: AtomicU64,
     next_event: AtomicU64,
@@ -545,7 +593,20 @@ impl Registers {
                 next = state.tick.saturating_add(at - state.time);
             }
         }
+        // A power-down that is waiting is carried out on the next tick.
+        if state.waiting && self.can_power_down.load(Ordering::Relaxed) {
+            next = next.min(state.tick.saturating_add(1));
+        }
         self.next_event.store(next, Ordering::Relaxed);
+    }
+
+    /// Drive `swcore-off` to what `STATE.CURRENT` says. **No lock held.**
+    fn publish_power(&self) {
+        let off = self.state.lock().current & DOMAIN_SWCORE != 0;
+        let out = self.swcore_off_out.lock().clone();
+        if let Some(out) = out {
+            out.set(Level::from_bool(off));
+        }
     }
 
     fn next_event_tick(&self) -> Option<u64> {
@@ -569,7 +630,7 @@ impl Registers {
     }
 
     fn advance_to(&self, tick: u64) {
-        let rang = {
+        let (rang, down, up) = {
             let mut state = self.state.lock();
             if tick <= state.tick {
                 return;
@@ -581,11 +642,51 @@ impl Registers {
                 state.time = state.time.wrapping_add(elapsed);
                 state.compare();
             }
+            let rang = state.alarm != alarm;
+            // The power-down sequence the last `STATE` write asked for.
+            let down = state.waiting && self.can_power_down.load(Ordering::Relaxed);
+            if down {
+                state.current = state.req;
+                state.waiting = false;
+            }
+            // And the way back: the alarm, if it is a power-up source. A
+            // level — an alarm that had already fired when the core went
+            // down brings it straight back up.
+            let up = state.current & DOMAIN_SWCORE != 0
+                && state.alarm
+                && state.timer & TIMER_PWRUP_ON_ALARM != 0;
+            if up {
+                let double_tap = state.chip_reset & CHIP_RESET_DOUBLE_TAP;
+                state.chip_reset = CHIP_RESET_HAD_SWCORE_PD | double_tap;
+                state.words[(LAST_SWCORE_PWRUP / 4) as usize] = PWRUP_ALARM;
+                // Everything comes back: power state P0.0.
+                state.current = 0;
+                state.req = 0;
+            }
             self.republish(&state);
-            state.alarm != alarm
+            (rang, down, up)
         };
         if rang {
             self.refresh_irq();
+            let out = self.alarm_out.lock().clone();
+            if let Some(out) = out {
+                resetin::pulse(&out);
+            }
+        }
+        if down {
+            // Isolate the pads while the core's outputs are still what they
+            // were, then take the power away.
+            let out = self.isolate_out.lock().clone();
+            if let Some(out) = out {
+                resetin::pulse(&out);
+            }
+            self.publish_power();
+        }
+        if up {
+            // Power, then the reset every power-up is: the processors are
+            // released into a full power-on state machine sequence.
+            self.publish_power();
+            self.chip_reset(false);
         }
     }
 
@@ -776,8 +877,10 @@ impl Strobed for Registers {
                 next.words[keep.clone()].copy_from_slice(&state.words[keep]);
                 *state = next;
             }
-            // `CHIP_RESET` says what the *last* reset was.
+            // `CHIP_RESET` says what the *last* reset was, and
+            // `LAST_SWCORE_PWRUP` that it was a reset and not a power-up.
             state.chip_reset = flag | double_tap;
+            state.words[(LAST_SWCORE_PWRUP / 4) as usize] = 0;
             // Every one of these ends in power state P0.0.
             state.req = 0;
             state.current = 0;
@@ -817,6 +920,9 @@ impl Default for Powman {
             irq_timer: Mutex::with_rank(LockRank::WIRE, None),
             chip_reset_out: Mutex::with_rank(LockRank::WIRE, None),
             isolate_out: Mutex::with_rank(LockRank::WIRE, None),
+            alarm_out: Mutex::with_rank(LockRank::WIRE, None),
+            swcore_off_out: Mutex::with_rank(LockRank::WIRE, None),
+            can_power_down: AtomicBool::new(false),
             strobes: Strobes::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
@@ -851,6 +957,7 @@ impl Device for Powman {
             self.regs.republish(&state);
         }
         self.regs.refresh_irq();
+        self.regs.publish_power();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -914,12 +1021,22 @@ impl Device for Powman {
                 source.set(Level::Low);
                 *self.regs.isolate_out.lock() = Some(source);
             }
+            ALARM_PIN => {
+                source.set(Level::Low);
+                *self.regs.alarm_out.lock() = Some(source);
+            }
+            SWCORE_OFF_PIN => {
+                *self.regs.swcore_off_out.lock() = Some(source);
+                self.regs.can_power_down.store(true, Ordering::Relaxed);
+                self.regs.publish_power();
+            }
             _ => {
                 return Err(Error::Config {
                     at: port.to_string(),
                     message: format!(
                         "the power manager drives `{IRQ_POW_PIN}`, `{IRQ_TIMER_PIN}`, \
-                         `{CHIP_RESET_PIN}` and `{ISOLATE_PIN}`"
+                         `{CHIP_RESET_PIN}`, `{ISOLATE_PIN}`, `{ALARM_PIN}` and \
+                         `{SWCORE_OFF_PIN}`"
                     ),
                 });
             }
@@ -934,8 +1051,10 @@ impl Device for Powman {
     }
 
     fn announce(&self, port: &str) {
-        if matches!(port, IRQ_POW_PIN | IRQ_TIMER_PIN) {
-            self.regs.refresh_irq();
+        match port {
+            IRQ_POW_PIN | IRQ_TIMER_PIN => self.regs.refresh_irq(),
+            SWCORE_OFF_PIN => self.regs.publish_power(),
+            _ => {}
         }
     }
 
@@ -968,8 +1087,9 @@ impl Instance for Powman {}
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "RP2350 power manager: password-protected registers, the power-state request \
-              that settles at once, and the always-on millisecond timer with its alarm",
+    summary: "RP2350 power manager: password-protected registers, the power states (a \
+              switched core powered down until the alarm), the chip-level resets a watchdog \
+              event can be, and the always-on millisecond timer with its alarm",
     properties: &[],
     construct: |props| Ok(Box::new(Powman::new(props)?)),
 };
@@ -1003,6 +1123,8 @@ pub fn schemas() -> Vec<ClassSchema> {
             .port(IRQ_TIMER_PIN, PortDir::Out)
             .port(CHIP_RESET_PIN, PortDir::Out)
             .port(ISOLATE_PIN, PortDir::Out)
+            .port(ALARM_PIN, PortDir::Out)
+            .port(SWCORE_OFF_PIN, PortDir::Out)
             .port(WATCHDOG_PIN, PortDir::In),
     ]
 }
@@ -1148,6 +1270,74 @@ mod tests {
             CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN_ASYNC
         );
         assert_eq!(read(&dev, SCRATCH0), 0x1234_5678);
+    }
+
+    /// pico-sdk's `powman_enable_alarm_wakeup_at_ms` and
+    /// `powman_set_power_state(POWMAN_POWER_STATE_NONE)`, then nothing until
+    /// the alarm.
+    #[test]
+    fn a_powered_down_core_comes_back_on_the_alarm_through_a_chip_reset() {
+        let dev = Powman::default();
+        let (_w1, off) = watch(&dev, SWCORE_OFF_PIN);
+        let (_w2, isolate) = watch(&dev, ISOLATE_PIN);
+        let (_w3, chip) = watch(&dev, CHIP_RESET_PIN);
+        let (_w4, alarm) = watch(&dev, ALARM_PIN);
+        write(&dev, SCRATCH0, 0x5ca1_ab1e);
+        write(&dev, TIMER, KEY | TIMER_RUN);
+        run(&dev, 10);
+        write(&dev, 0x84, KEY | 50); // ALARM_TIME_15TO0
+        write(&dev, SET + TIMER, KEY | TIMER_ALARM_ENAB | TIMER_PWRUP_ON_ALARM);
+
+        // Everything off: 1 means powered down.
+        write(&dev, STATE, KEY | 0xf0);
+        assert_ne!(read(&dev, STATE) & STATE_WAITING, 0, "the SDK polls for this");
+        assert!(!off.is_high(), "not inside the write");
+        run(&dev, 1);
+        assert!(off.is_high());
+        assert_eq!(isolate.rises(), 1);
+        assert_eq!(read(&dev, STATE) & 0xf, 0xf);
+        assert_eq!(read(&dev, STATE) & STATE_WAITING, 0);
+
+        run(&dev, 38);
+        assert!(off.is_high(), "one tick short of the alarm");
+        assert_eq!(chip.rises(), 0);
+        run(&dev, 1);
+        assert!(!off.is_high());
+        assert_eq!((chip.rises(), alarm.rises()), (1, 1));
+        assert_eq!(read(&dev, CHIP_RESET), CHIP_RESET_HAD_SWCORE_PD);
+        assert_eq!(read(&dev, LAST_SWCORE_PWRUP), PWRUP_ALARM);
+        assert_eq!(read(&dev, STATE) & 0xff, 0, "P0.0");
+        assert_eq!(read(&dev, SCRATCH0), 0x5ca1_ab1e);
+        assert_eq!(get_ms(&dev), 50, "the clock ran through it");
+    }
+
+    /// A board that cannot stop its processors: the request waits for ever,
+    /// as it did before there was anything to wire.
+    #[test]
+    fn without_a_hold_to_drive_a_power_down_stays_waiting() {
+        let dev = Powman::default();
+        write(&dev, STATE, KEY | 0xf0);
+        run(&dev, 100);
+        assert_ne!(read(&dev, STATE) & STATE_WAITING, 0);
+        assert_eq!(read(&dev, STATE) & 0xf, 0);
+    }
+
+    /// The DORMANT state's wake: the alarm *event*, with no interrupt
+    /// enabled (§6.5.3.1).
+    #[test]
+    fn the_alarm_pulses_its_output_once_when_it_fires() {
+        let dev = Powman::default();
+        let (_w, alarm) = watch(&dev, ALARM_PIN);
+        write(&dev, TIMER, KEY | TIMER_RUN);
+        write(&dev, 0x84, KEY | 5);
+        write(&dev, SET + TIMER, KEY | TIMER_ALARM_ENAB);
+        run(&dev, 4);
+        assert_eq!(alarm.rises(), 0);
+        run(&dev, 1);
+        assert_eq!(alarm.rises(), 1);
+        assert!(!alarm.is_high(), "a pulse");
+        run(&dev, 100);
+        assert_eq!(alarm.rises(), 1);
     }
 
     #[test]

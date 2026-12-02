@@ -63,6 +63,14 @@
 //! so the interrupt rises on the alarm's tick however long the round was
 //! planned to be.
 //!
+//! When the tick stops — `TICKS.ENABLE` cleared, or the DORMANT state taking
+//! `clk_ref` away — the counter stops **where its last reader stood** and
+//! not where the block did: a processor that reads the time, stops the
+//! clock and reads again when it is back must never find the second value
+//! below the first, and the block is up to a scheduling round behind what
+//! it showed. The counts in between are counted, alarms and all, as the
+//! line falls.
+//!
 //! An alarm compares the counter with an absolute value, so the tick it
 //! fires on does not depend on where the write that armed it is placed, and
 //! every write lands where the block stands. One consequence is visible, and
@@ -261,6 +269,11 @@ struct Registers {
     tick: AtomicU64,
     next_event: AtomicU64,
     lazy: LazyLink,
+    /// The furthest tick of this device's domain a read of the counter has
+    /// been answered at ([`Registers::reader`]). Derived, never saved: it is
+    /// only ever ahead of the device inside a round, and a snapshot is taken
+    /// between rounds.
+    shown: AtomicU64,
 }
 
 impl fmt::Debug for Registers {
@@ -457,6 +470,26 @@ impl Ticked for Registers {
 
     fn before_tick_change(&self) {
         self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        // The tick is about to stop, and it stops where its last reader
+        // stood rather than where the round began. A processor reads the
+        // counter at its own instant, ahead of the block; one that then
+        // stops the tick — the DORMANT state, which stops everything — and
+        // reads again when it is back must not find the counter earlier
+        // than it was. So the block counts up to what it has shown.
+        let fired = {
+            let mut state = self.state.lock();
+            let shown = self.shown.load(Ordering::Relaxed);
+            let extra = shown.saturating_sub(state.tick);
+            if extra == 0 || !self.counting(&state) {
+                return;
+            }
+            let intr = state.intr;
+            state.count(extra);
+            state.intr != intr
+        };
+        if fired {
+            self.refresh_irq();
+        }
     }
 
     fn after_tick_change(&self) {
@@ -469,6 +502,7 @@ impl RegBlock for Registers {
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         self.sync(attrs);
         let at = self.reader(attrs);
+        self.shown.fetch_max(at, Ordering::Relaxed);
         let value = self.read_register(offset, attrs, at);
         self.settle();
         Ok(value)
@@ -513,6 +547,7 @@ impl Resettable for Registers {
             state.tick = tick;
             self.republish(&state);
         }
+        self.shown.store(0, Ordering::Relaxed);
         self.refresh_irq();
     }
 
@@ -552,6 +587,7 @@ impl Default for Timer {
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
+            shown: AtomicU64::new(0),
         });
         let region = Arc::new(Region::io(
             "timer",
@@ -583,6 +619,7 @@ impl Device for Timer {
             state.tick = tick;
             self.regs.republish(&state);
         }
+        self.regs.shown.store(0, Ordering::Relaxed);
         self.regs.refresh_irq();
     }
 
@@ -612,6 +649,8 @@ impl Device for Timer {
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         self.regs.reset.load(r)?;
+        // What a reader was shown belongs to the run being replaced.
+        self.regs.shown.store(0, Ordering::Relaxed);
         let mut state = State::RESET;
         state.time = r.read_u64()?;
         state.latch_hi = r.read_u32()?;

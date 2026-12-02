@@ -604,8 +604,8 @@ impl Instance for Watchdog {}
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "RP2350 watchdog: a countdown that resets the machine, REASON, and scratch \
-              registers that survive it",
+    summary: "RP2350 watchdog: a countdown that pulses the reset tree (or resets the \
+              machine, with none wired), REASON, and scratch registers that survive it",
     properties: &[],
     construct: |props| Ok(Box::new(Watchdog::new(props)?)),
 };

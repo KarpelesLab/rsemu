@@ -81,7 +81,8 @@
 //! write-one-to-clear. Each destination — processor 0, processor 1 and
 //! dormant wake — has an enable (`INTE`), a force (`INTF`) and a status
 //! (`INTS = (INTR & INTE) | INTF`). `irq0` and `irq1` are the OR of each
-//! processor's `INTS`.
+//! processor's `INTS`, and `dormant_wake` the OR of the third's: the line
+//! that restarts a dormant oscillator (`rp.xosc`, `rp.rosc`).
 //!
 //! # Peripheral functions
 //!
@@ -165,8 +166,6 @@
 //! * The Non-secure half: `IRQSUMMARY_*_NONSECURE` read zero and every pin
 //!   reports in the Secure summary, as with `ACCESSCTRL.GPIO_NSMASK` at its
 //!   reset value. There are no `*_NS` interrupt outputs.
-//! * Dormant wake: `DORMANT_WAKE_INTE/INTF/INTS` behave as registers and wake
-//!   nothing.
 //! * Drive strength, slew rate, the Schmitt trigger and `VOLTAGE_SELECT`:
 //!   stored, and without effect on a two-valued wire.
 //! * Erratum RP2350-E9 (the pull-down that latches high).
@@ -369,6 +368,12 @@ pub const PAD_PUE: u32 = 1 << 3;
 pub const PAD_IE: u32 = 1 << 6;
 /// Pad control: output disable.
 pub const PAD_OD: u32 = 1 << 7;
+/// The third interrupt output of an IO block: the OR of its
+/// `DORMANT_WAKE_INTS` registers, which is what restarts a dormant
+/// oscillator (datasheet §6.5.3.1). Wired to `rp.xosc`'s and `rp.rosc`'s
+/// `wake`.
+pub const DORMANT_WAKE_PIN: &str = "dormant_wake";
+
 /// Pad control: isolation.
 pub const PAD_ISO: u32 = 1 << 8;
 /// Pad control: every implemented bit.
@@ -734,8 +739,9 @@ impl State {
         pending
     }
 
-    fn irq_lines(&self, groups: usize, pins: usize) -> [bool; 2] {
-        [0, 1].map(|dest| (0..groups).any(|g| self.ints(dest, g, pins) != 0))
+    /// The three interrupt outputs: processor 0, processor 1, dormant wake.
+    fn irq_lines(&self, groups: usize, pins: usize) -> [bool; 3] {
+        [0, 1, 2].map(|dest| (0..groups).any(|g| self.ints(dest, g, pins) != 0))
     }
 }
 
@@ -749,7 +755,7 @@ struct Inner {
     /// connected, or announced.
     dirty: u64,
     /// What each interrupt output was last told; `None` forces a drive.
-    irq_driven: [Option<bool>; 2],
+    irq_driven: [Option<bool>; 3],
     /// The peripheral functions devices have claimed. Their words are those
     /// devices' outputs, so this is not guest state of the bank's.
     ports: Vec<Arc<PinFunction>>,
@@ -835,8 +841,8 @@ pub struct PinBank {
     out: Mutex<Vec<Option<WireSource>>>,
     /// One bit per pin whose wire is a net that resolves itself.
     resolved: AtomicU64,
-    /// `irq0`, `irq1`.
-    irq: Mutex<[Option<WireSource>; 2]>,
+    /// `irq0`, `irq1`, `dormant_wake`.
+    irq: Mutex<[Option<WireSource>; 3]>,
     outside: Outside,
     /// The peripherals watching the pins. Cloned out before any is called.
     watches: Mutex<Vec<Watch>>,
@@ -897,13 +903,13 @@ impl PinBank {
                     state: State::power_on(&resets),
                     driven: [Drive::HiZ; MAX_PINS],
                     dirty: u64::MAX,
-                    irq_driven: [None; 2],
+                    irq_driven: [None; 3],
                     ports: Vec::new(),
                 },
             ),
             out: Mutex::with_rank(LockRank::WIRE, (0..MAX_PINS).map(|_| None).collect()),
             resolved: AtomicU64::new(0),
-            irq: Mutex::with_rank(LockRank::LEAF, [None, None]),
+            irq: Mutex::with_rank(LockRank::LEAF, [None, None, None]),
             outside: Outside::default(),
             watches: Mutex::with_rank(LockRank::LEAF, Vec::new()),
             io_reset: ResetInput::new(),
@@ -1027,7 +1033,7 @@ impl PinBank {
         let wire_level = self.outside.level.load(Ordering::Acquire);
         let pulled_up = self.outside.pulled_up.load(Ordering::Acquire);
 
-        let mut todo: [Option<bool>; 2] = [None; 2];
+        let mut todo: [Option<bool>; 3] = [None; 3];
         let (inputs, moved) = {
             let mut inner = self.inner.lock();
             let state = &mut inner.state;
@@ -1588,7 +1594,7 @@ impl PinBank {
             let mut inner = self.inner.lock();
             inner.state = State::power_on(&self.pad_reset);
             inner.dirty = u64::MAX;
-            inner.irq_driven = [None; 2];
+            inner.irq_driven = [None; 3];
             self.reselect(&inner);
         }
         self.reobserve();
@@ -2110,6 +2116,9 @@ impl IoBank {
     }
 
     fn irq(port: &str) -> Option<usize> {
+        if port == DORMANT_WAKE_PIN {
+            return Some(2);
+        }
         port_index(port, "irq", 2).map(|n| n as usize)
     }
 }

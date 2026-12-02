@@ -262,6 +262,13 @@ pub const RESTART_PIN: &str = "restart";
 pub trait Strobed: Send + Sync {
     /// Input `which` rose.
     fn strobe(&self, which: u32);
+
+    /// Input `which` fell. Nothing, for an input that is a pulse; a block
+    /// with a *level* among these inputs — a wake request, a stopped clock —
+    /// acts here and on [`Strobed::strobe`], and asks [`Strobes::high`] for
+    /// the level in between. Such a level is its driver's state and is
+    /// delivered again after a restore, so the block keeps none of it.
+    fn released(&self, _which: u32) {}
 }
 
 /// The pins built for a block's strobe inputs; a net holds its sinks weakly,
@@ -301,6 +308,15 @@ impl Strobes {
         self.pins.lock().push(Arc::clone(&pin));
         SinkPin { sink: pin, line: 0 }
     }
+
+    /// Whether input `which` is high now: any wire into it.
+    #[must_use]
+    pub fn high(&self, which: u32) -> bool {
+        self.pins
+            .lock()
+            .iter()
+            .any(|pin| pin.which == which && pin.high.load(Ordering::Relaxed))
+    }
 }
 
 /// One strobe input. Holds its device weakly: the device owns the pin
@@ -318,11 +334,15 @@ impl WireSink for StrobePin {
     fn set_level(&self, src: WireId, _line: u32, level: Level) {
         self.inputs.set(src, level);
         let high = self.inputs.resolve(Resolve::Or).is_high();
-        if self.high.swap(high, Ordering::Relaxed) == high || !high {
+        if self.high.swap(high, Ordering::Relaxed) == high {
             return;
         }
         if let Some(owner) = self.owner.upgrade() {
-            owner.strobe(self.which);
+            if high {
+                owner.strobe(self.which);
+            } else {
+                owner.released(self.which);
+            }
         }
     }
 }

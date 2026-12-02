@@ -38,7 +38,7 @@ use core::fmt;
 
 use crate::core::clock::Rational;
 use crate::core::error::{Error, Result};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicBool, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireSource};
 
 /// Told when a [`ClockSource`] it listens to changes.
@@ -50,6 +50,8 @@ pub trait SourceListener: Send + Sync {
 /// One producer's current output, shared between it and `rp.clocks`.
 pub struct ClockSource {
     rate: Mutex<Rational>,
+    /// Stopped by the producer's `DORMANT` register.
+    dormant: AtomicBool,
     listener: Mutex<Option<Weak<dyn SourceListener>>>,
 }
 
@@ -67,6 +69,7 @@ impl ClockSource {
     pub fn new(rate: Rational) -> Arc<ClockSource> {
         Arc::new(ClockSource {
             rate: Mutex::with_rank(LockRank::LEAF, rate),
+            dormant: AtomicBool::new(false),
             listener: Mutex::with_rank(LockRank::LEAF, None),
         })
     }
@@ -93,6 +96,28 @@ impl ClockSource {
         if let Some(listener) = listener.and_then(|l| l.upgrade()) {
             listener.source_changed();
         }
+    }
+
+    /// Say whether the producer is an oscillator stopped by its `DORMANT`
+    /// register (or starting up again after it), and tell the listener if
+    /// that changed. A dormant source's
+    /// rate is zero; what this adds is *why*, which is what tells a chip in
+    /// the DORMANT state from one whose firmware selected a clock it had
+    /// not started.
+    pub fn set_dormant(&self, dormant: bool) {
+        if self.dormant.swap(dormant, Ordering::Relaxed) == dormant {
+            return;
+        }
+        let listener = self.listener.lock().clone();
+        if let Some(listener) = listener.and_then(|l| l.upgrade()) {
+            listener.source_changed();
+        }
+    }
+
+    /// Whether the producer is dormant.
+    #[must_use]
+    pub fn dormant(&self) -> bool {
+        self.dormant.load(Ordering::Relaxed)
     }
 
     /// Name who is told about a change. One listener: the last call wins.

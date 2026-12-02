@@ -5,7 +5,7 @@
 //! | `0x00` | `CTRL` | `ENABLE` (only `0xd1e` disables) and `FREQ_RANGE`; reads `0x00fabaa0` at power-on |
 //! | `0x04`, `0x08` | `FREQA`, `FREQB` | drive strengths behind a `0x9696` password. Storage |
 //! | `0x0c` | `RANDOM` | the randomiser's LFSR seed. Storage |
-//! | `0x10` | `DORMANT` | storage: `"coma"` / `"wake"` |
+//! | `0x10` | `DORMANT` | `"coma"` stops the oscillator until `wake`; `"wake"` otherwise |
 //! | `0x14` | `DIV` | `0xaa00 + div`: the output divider |
 //! | `0x18` | `PHASE` | storage |
 //! | `0x1c` | `STATUS` | `STABLE`, `DIV_RUNNING`, `ENABLED`, write-one-to-clear `BADWRITE` |
@@ -57,7 +57,9 @@
 //!
 //! # What is not
 //!
-//! * **`DORMANT` stops nothing**, as in [`xosc`](crate::dev::rp2::xosc).
+//! * `DORMANT` stops the oscillator until its `wake` input is high, as in
+//!   [`xosc`](crate::dev::rp2::xosc) and with the same wiring — except that
+//!   a ring oscillator has no start-up delay: it is `STABLE` again at once.
 //! * **Disabling the ROSC stops nothing that runs from it**: its published
 //!   rate goes to zero, and a clock domain whose source has stopped keeps the
 //!   rate it had (the clock-control seam does not gate).
@@ -87,7 +89,9 @@ use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::clksrc::{self, ClockSource, STOPPED};
-use crate::dev::rp2::xosc::{DEFAULT_HZ as DEFAULT_REFERENCE, DORMANT_COMA, DORMANT_WAKE};
+use crate::dev::rp2::xosc::{
+    DEFAULT_HZ as DEFAULT_REFERENCE, DORMANT_COMA, DORMANT_WAKE, WAKE_PIN,
+};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PropSchema};
 
@@ -188,9 +192,14 @@ impl State {
         }
     }
 
+    /// Stopped by `DORMANT`: the register holds `"coma"` until a wake.
+    fn asleep(&self) -> bool {
+        self.dormant == DORMANT_COMA
+    }
+
     /// The output in hertz for a ring of `ring` Hz in the `LOW` range.
     fn rate(&self, ring: u64) -> Rational {
-        if !self.enabled() {
+        if !self.enabled() || self.asleep() {
             return STOPPED;
         }
         let (mul, div) = match self.ctrl & 0xfff {
@@ -206,7 +215,9 @@ impl State {
     }
 
     fn status(&self) -> u32 {
-        (if self.enabled() {
+        (if self.asleep() {
+            0
+        } else if self.enabled() {
             STATUS_STABLE | STATUS_DIV_RUNNING | STATUS_ENABLED
         } else {
             0
@@ -272,8 +283,25 @@ impl Registers {
 
     /// Publish the output. No lock held on entry.
     fn refresh(&self) {
-        let rate = self.state.lock().rate(self.hz);
+        let (rate, asleep) = {
+            let state = self.state.lock();
+            (state.rate(self.hz), state.asleep())
+        };
         self.source.publish(rate);
+        self.source.set_dormant(asleep);
+    }
+
+    /// The `wake` input is high: leave the DORMANT state.
+    fn wake(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        {
+            let mut state = self.state.lock();
+            if !state.asleep() {
+                return;
+            }
+            state.dormant = DORMANT_WAKE;
+        }
+        self.refresh();
     }
 
     fn advance_to(&self, tick: u64) {
@@ -312,7 +340,11 @@ impl Registers {
                 RANDOM => state.random = op.apply(state.random, wdata),
                 DORMANT => {
                     let value = op.apply(state.dormant, wdata);
-                    if matches!(value, DORMANT_COMA | DORMANT_WAKE) {
+                    if value == DORMANT_COMA && self.strobes.high(0) {
+                        // A wake source is already asserted: the ring never
+                        // stops.
+                        state.dormant = DORMANT_WAKE;
+                    } else if matches!(value, DORMANT_COMA | DORMANT_WAKE) {
                         state.dormant = value;
                     } else {
                         state.dormant = DORMANT_WAKE;
@@ -441,9 +473,13 @@ impl Default for Rosc {
 }
 
 impl Strobed for Registers {
-    /// The block's stage of the power-on state machine restarted: what a
-    /// warm reset does to it.
-    fn strobe(&self, _which: u32) {
+    /// Input 0 is `wake`. Input 1 is `restart` — the block's stage of the
+    /// power-on state machine restarted: what a warm reset does to it.
+    fn strobe(&self, which: u32) {
+        if which == 0 {
+            self.wake();
+            return;
+        }
         self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
         {
             let mut state = self.state.lock();
@@ -519,7 +555,12 @@ impl Device for Rosc {
         port: &str,
         sources: &[crate::core::wire::WireId],
     ) -> Option<crate::core::device::SinkPin> {
-        (port == RESTART_PIN).then(|| self.regs.strobes.sink(&self.regs, 0, sources))
+        let which = match port {
+            WAKE_PIN => 0,
+            RESTART_PIN => 1,
+            _ => return None,
+        };
+        Some(self.regs.strobes.sink(&self.regs, which, sources))
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -610,6 +651,7 @@ pub fn schemas() -> Vec<ClassSchema> {
     vec![
         ClassSchema::new(CLASS_NAME)
         .port(RESTART_PIN, crate::machine::validate::PortDir::In)
+            .port(WAKE_PIN, crate::machine::validate::PortDir::In)
             .prop(PropSchema::new("hz", ValueKind::Uint))
             .prop(PropSchema::new("reference", ValueKind::Uint))
             .prop(PropSchema::new("seed", ValueKind::Uint))

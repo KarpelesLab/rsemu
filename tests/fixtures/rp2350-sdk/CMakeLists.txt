@@ -173,6 +173,15 @@ if(NOT PICO_PLATFORM STREQUAL "rp2350-riscv")
     pico_add_extra_outputs(trustzone)
 endif()
 
+# tests/rp2350_lowpower.rs: the DORMANT state on either oscillator, woken by
+# a pin or by the always-on timer, and the switched core powered down and
+# brought back by the alarm.
+add_executable(lowpower lowpower.c)
+target_link_libraries(lowpower pico_stdlib hardware_powman hardware_xosc hardware_pll)
+pico_enable_stdio_uart(lowpower 1)
+pico_enable_stdio_usb(lowpower 0)
+pico_add_extra_outputs(lowpower)
+
 # tests/rp2350_secure_boot.rs: images the boot ROM has to *verify* — hashed,
 # signed with a secp256k1 key whose SHA-256 goes into OTP, and a pair at two
 # versions for the A and B partitions of secure_pt.json. Arm only: secure
@@ -224,12 +233,14 @@ if(NOT PICO_PLATFORM STREQUAL "rp2350-riscv" AND EXISTS ${PICO_SDK_PATH}/lib/mbe
         pico_add_extra_outputs(secure_v${version})
     endforeach()
 
-    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/secure_pt.bin
+    # Not `.bin`: every `.bin` here is a firmware image to the tests that
+    # run them all (tests/rp2350_resume.rs), and this is a partition table.
+    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/secure_pt.img
         COMMAND picotool partition create --quiet
-            ${CMAKE_CURRENT_LIST_DIR}/secure_pt.json ${CMAKE_BINARY_DIR}/secure_pt.bin
+            ${CMAKE_CURRENT_LIST_DIR}/secure_pt.json ${CMAKE_BINARY_DIR}/secure_pt.img -t bin
         DEPENDS picotool ${CMAKE_CURRENT_LIST_DIR}/secure_pt.json
         VERBATIM)
-    add_custom_target(secure_pt ALL DEPENDS ${CMAKE_BINARY_DIR}/secure_pt.bin)
+    add_custom_target(secure_pt ALL DEPENDS ${CMAKE_BINARY_DIR}/secure_pt.img)
 endif()
 
 # tests/rp2350_pinmux.rs: the UART, PWM, SPI and I2C signals on the pins.

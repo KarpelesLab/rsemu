@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | `0x00` | `CTRL` | `ENABLE` (`0xfab` on, `0xd1e` off) and `FREQ_RANGE` (`0xaa0`–`0xaa3`), both magic-coded |
 //! | `0x04` | `STATUS` | `STABLE`, `ENABLED`, the range in use, write-one-to-clear `BADWRITE` |
-//! | `0x08` | `DORMANT` | storage: `"coma"` / `"wake"` |
+//! | `0x08` | `DORMANT` | `"coma"` stops the oscillator until `wake`; `"wake"` otherwise |
 //! | `0x0c` | `STARTUP` | `DELAY` in units of 256 crystal cycles, and `X4` |
 //! | `0x10` | `COUNT` | a down-counter at the crystal frequency |
 //!
@@ -37,12 +37,31 @@
 //! one tick of its domain is taken to be one crystal cycle. `hz` has to agree
 //! with that `osc`.
 //!
+//! # `DORMANT`
+//!
+//! Writing `"coma"` stops the oscillator (§6.5.3): its output is gone,
+//! `STABLE` reads 0 and the source says it is dormant
+//! ([`ClockSource::dormant`]), from which [`rp.clocks`](super::clocks) works
+//! out whether the processors' clock has stopped. It stays that way until
+//! the `wake` input is high — the GPIO banks' dormant-wake interrupts and
+//! the always-on timer's alarm, in the machine file:
+//!
+//! ```text
+//! wire io_bank0.dormant_wake -> xosc.wake
+//! wire powman.alarm          -> xosc.wake
+//! ```
+//!
+//! Waking writes `"wake"` back into the register and restarts the
+//! oscillator as enabling it does: `STABLE` returns after the `STARTUP`
+//! delay — six milliseconds under pico-sdk — and the source goes on saying
+//! it is dormant until then, so a chip clocked by it resumes when the
+//! crystal is running, which is where pico-sdk's `xosc_dormant` picks up. A request made while `wake` is already high — a level
+//! interrupt that is already asserted — wakes at once: the oscillator
+//! restarts without ever having been seen stopped for longer than its
+//! start-up.
+//!
 //! # What is not
 //!
-//! * **`DORMANT` stops nothing.** The value is kept (an invalid one selects
-//!   `WAKE` and sets `BADWRITE`), the oscillator keeps running and `STABLE`
-//!   stays set, so `xosc_dormant` returns at once instead of sleeping until
-//!   an interrupt.
 //! * `FREQ_RANGE` is a setting and nothing more.
 //! * The two register-clock cycles `COUNT` loses to synchronisation.
 //!
@@ -92,6 +111,10 @@ const STATUS_STABLE: u32 = 1 << 31;
 const STATUS_BADWRITE: u32 = 1 << 24;
 const STATUS_ENABLED: u32 = 1 << 12;
 
+/// The input that ends the DORMANT state while it is high: a GPIO bank's
+/// dormant-wake interrupt, the always-on timer's alarm.
+pub const WAKE_PIN: &str = "wake";
+
 pub(crate) const DORMANT_COMA: u32 = 0x636f_6d61;
 pub(crate) const DORMANT_WAKE: u32 = 0x7761_6b65;
 
@@ -137,6 +160,23 @@ impl State {
         tick: 0,
     };
 
+    /// Stopped by `DORMANT`: the register holds `"coma"` until a wake.
+    fn asleep(&self) -> bool {
+        self.dormant == DORMANT_COMA
+    }
+
+    /// Leave the DORMANT state: the oscillator starts again from cold.
+    fn wake(&mut self) {
+        if !self.asleep() {
+            return;
+        }
+        self.dormant = DORMANT_WAKE;
+        if self.enabled {
+            self.stable = false;
+            self.startup_left = self.startup_ticks();
+        }
+    }
+
     fn status(&self) -> u32 {
         (if self.stable { STATUS_STABLE } else { 0 })
             | (if self.badwrite { STATUS_BADWRITE } else { 0 })
@@ -179,7 +219,7 @@ impl State {
 
     /// Let `elapsed` crystal cycles pass.
     fn run(&mut self, elapsed: u64) {
-        if !self.enabled {
+        if !self.enabled || self.asleep() {
             return;
         }
         if !self.stable {
@@ -245,6 +285,29 @@ impl Registers {
         } else {
             STOPPED
         });
+        // Dormant, or on its way back from it: the crystal has no output
+        // until it is stable again, and a chip whose only clock that is
+        // stays stopped through the start-up delay.
+        self.source
+            .set_dormant(state.asleep() || (state.enabled && !state.stable));
+    }
+
+    /// The `wake` input is high: leave the DORMANT state.
+    fn wake(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        {
+            let mut state = self.state.lock();
+            if !state.asleep() {
+                return;
+            }
+            state.wake();
+            self.republish(&state);
+        }
+        self.refresh();
+        // The restart's end is an event the scheduler has not heard of.
+        if let Some(handle) = self.lazy.handle() {
+            handle.event_moved();
+        }
     }
 
     fn advance_to(&self, tick: u64) {
@@ -275,15 +338,22 @@ impl Registers {
                         state.badwrite = false;
                     }
                 }
-                DORMANT => {
-                    let value = op.apply(state.dormant, wdata);
-                    if matches!(value, DORMANT_COMA | DORMANT_WAKE) {
-                        state.dormant = value;
-                    } else {
-                        state.dormant = DORMANT_WAKE;
+                DORMANT => match op.apply(state.dormant, wdata) {
+                    DORMANT_COMA => {
+                        state.dormant = DORMANT_COMA;
+                        state.stable = false;
+                        // A wake source that is already asserted: the
+                        // oscillator goes straight into its restart.
+                        if self.strobes.high(0) {
+                            state.wake();
+                        }
+                    }
+                    DORMANT_WAKE => state.wake(),
+                    _ => {
+                        state.wake();
                         state.badwrite = true;
                     }
-                }
+                },
                 STARTUP => state.startup = op.apply(state.startup, wdata) & STARTUP_MASK,
                 COUNT => {
                     let value = op.apply(state.count, wdata) & COUNT_MASK;
@@ -378,9 +448,13 @@ impl Default for Xosc {
 }
 
 impl Strobed for Registers {
-    /// The block's stage of the power-on state machine restarted: what a
-    /// warm reset does to it.
-    fn strobe(&self, _which: u32) {
+    /// Input 0 is `wake`. Input 1 is `restart` — the block's stage of the
+    /// power-on state machine restarted: what a warm reset does to it.
+    fn strobe(&self, which: u32) {
+        if which == 0 {
+            self.wake();
+            return;
+        }
         self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
         {
             let mut state = self.state.lock();
@@ -455,7 +529,12 @@ impl Device for Xosc {
         port: &str,
         sources: &[crate::core::wire::WireId],
     ) -> Option<crate::core::device::SinkPin> {
-        (port == RESTART_PIN).then(|| self.regs.strobes.sink(&self.regs, 0, sources))
+        let which = match port {
+            WAKE_PIN => 0,
+            RESTART_PIN => 1,
+            _ => return None,
+        };
+        Some(self.regs.strobes.sink(&self.regs, which, sources))
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -532,6 +611,7 @@ pub fn schemas() -> Vec<ClassSchema> {
     vec![
         ClassSchema::new(CLASS_NAME)
         .port(RESTART_PIN, crate::machine::validate::PortDir::In)
+            .port(WAKE_PIN, crate::machine::validate::PortDir::In)
             .prop(PropSchema::new("hz", ValueKind::Uint))
             .region("")
             .region("regs"),
@@ -607,6 +687,53 @@ pub(crate) mod tests {
         assert_eq!(read(dev, STATUS) & STATUS_STABLE, 0);
         tick(dev, 1);
         assert_ne!(read(dev, STATUS) & STATUS_STABLE, 0);
+    }
+
+    /// pico-sdk's `xosc_dormant`: write `"coma"`, then spin on `STABLE`.
+    #[test]
+    fn dormant_stops_the_crystal_until_wake_and_then_it_starts_up_again() {
+        use crate::core::wire::Level;
+
+        let xosc = Xosc::default();
+        sdk_xosc_init(&xosc);
+        let id = crate::core::wire::WireId::new(7);
+        let wake = Device::sink(&xosc, WAKE_PIN, &[id]).expect("the wake input");
+
+        write(&xosc, DORMANT, DORMANT_COMA, AliasOp::Write);
+        assert_eq!(read(&xosc, DORMANT), DORMANT_COMA);
+        assert_eq!(read(&xosc, STATUS) & STATUS_STABLE, 0);
+        assert!(xosc.source().rate().is_zero());
+        assert!(xosc.source().dormant());
+        // For as long as nothing wakes it.
+        tick(&xosc, 10_000_000);
+        assert_eq!(read(&xosc, STATUS) & STATUS_STABLE, 0);
+
+        // A wake restarts it as enabling does: stable after `STARTUP`.
+        wake.sink.set_level(id, wake.line, Level::High);
+        assert_eq!(read(&xosc, DORMANT), DORMANT_WAKE);
+        assert_eq!(read(&xosc, STATUS) & STATUS_STABLE, 0, "not yet");
+        assert!(xosc.source().dormant(), "nor is there a clock yet");
+        let startup = u64::from(read(&xosc, STARTUP) & STARTUP_DELAY) * 256;
+        tick(&xosc, startup - 1);
+        assert_eq!(read(&xosc, STATUS) & STATUS_STABLE, 0, "one cycle short");
+        tick(&xosc, 1);
+        assert_ne!(read(&xosc, STATUS) & STATUS_STABLE, 0);
+        assert_eq!(xosc.source().rate(), Rational::integer(12_000_000));
+        assert!(!xosc.source().dormant());
+
+        // With the wake source still asserted — a level interrupt — the
+        // crystal goes straight into its restart: the register never reads
+        // dormant, and the clock is back a start-up later.
+        write(&xosc, DORMANT, DORMANT_COMA, AliasOp::Write);
+        assert_eq!(read(&xosc, DORMANT), DORMANT_WAKE);
+        tick(&xosc, startup);
+        assert_ne!(read(&xosc, STATUS) & STATUS_STABLE, 0);
+        assert!(!xosc.source().dormant());
+
+        // And once it is released, dormant is dormant again.
+        wake.sink.set_level(id, wake.line, Level::Low);
+        write(&xosc, DORMANT, DORMANT_COMA, AliasOp::Write);
+        assert!(xosc.source().dormant());
     }
 
     #[test]

@@ -47,6 +47,24 @@
 //! downstream counts until firmware starts its tick, and the domain keeps the
 //! rate the machine file declared until `CYCLES` is written.
 //!
+//! # A stopped reference
+//!
+//! The generators divide `clk_ref`, and a board says when that clock is not
+//! running at all with the `stop` input — `rp.clocks`' `dormant`, high while
+//! the chip is in the DORMANT state (datasheet §6.5.3). While it is high
+//! every output is low whatever the registers say, so the timers and the
+//! watchdog stand still with everything else, and they go on from where
+//! they were when it falls. The registers are not touched: `RUNNING` still
+//! reads set, which nothing can read while the processors' clock is stopped
+//! too. The other input, `restart`, is the power-on state machine's
+//! ([`resetin::Strobed`](super::resetin::Strobed)): the generators restart
+//! with the clock generators.
+//!
+//! ```text
+//! wire clocks.dormant -> ticks.stop
+//! wire psm.clocks     -> ticks.restart
+//! ```
+//!
 //! # Not modelled
 //!
 //! * `COUNT` has no live phase: it reads `CYCLES` while the generator runs
@@ -133,6 +151,13 @@ struct Registers {
     outs: Mutex<[Option<WireSource>; GENERATORS]>,
 }
 
+/// The input that stops every tick while it is high: `clk_ref`, which the
+/// generators divide, is not running (`rp.clocks`' `dormant`).
+pub const STOP_PIN: &str = "stop";
+
+const STROBE_RESTART: u32 = 0;
+const STROBE_STOP: u32 = 1;
+
 impl Registers {
     /// Make generator `g`'s rate and pin agree with the registers. Called
     /// with **no lock held**.
@@ -155,6 +180,9 @@ impl Registers {
                 control.request(domain, 1, u64::from(cycles));
             }
         }
+        // A generator with no reference clock produces nothing, whatever
+        // its registers say.
+        let ticking = ticking && !self.strobes.high(STROBE_STOP);
         let out = self.outs.lock()[g].clone();
         if let Some(out) = out {
             out.set(Level::from_bool(ticking));
@@ -256,10 +284,17 @@ impl Default for Ticks {
 }
 
 impl Strobed for Registers {
-    /// The block's stage of the power-on state machine restarted: what a
-    /// warm reset does to it.
-    fn strobe(&self, _which: u32) {
-        *self.state.lock() = State::POWER_ON;
+    /// `restart` — the block's stage of the power-on state machine
+    /// restarted: what a warm reset does to it — or `stop` going high.
+    fn strobe(&self, which: u32) {
+        if which == STROBE_RESTART {
+            *self.state.lock() = State::POWER_ON;
+        }
+        self.publish_all();
+    }
+
+    /// `stop` fell: the reference clock is back and the ticks with it.
+    fn released(&self, _which: u32) {
         self.publish_all();
     }
 }
@@ -308,7 +343,12 @@ impl Device for Ticks {
         port: &str,
         sources: &[crate::core::wire::WireId],
     ) -> Option<crate::core::device::SinkPin> {
-        (port == RESTART_PIN).then(|| self.regs.strobes.sink(&self.regs, 0, sources))
+        let which = match port {
+            RESTART_PIN => STROBE_RESTART,
+            STOP_PIN => STROBE_STOP,
+            _ => return None,
+        };
+        Some(self.regs.strobes.sink(&self.regs, which, sources))
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -428,7 +468,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = ClassSchema::new(CLASS_NAME)
-        .port(RESTART_PIN, crate::machine::validate::PortDir::In).region("").region("regs");
+        .port(RESTART_PIN, crate::machine::validate::PortDir::In)
+        .port(STOP_PIN, crate::machine::validate::PortDir::In).region("").region("regs");
     for name in NAMES {
         schema = schema
             .prop(PropSchema::new(name, ValueKind::Str))
