@@ -44,9 +44,11 @@
 //! 1. **The function.** `FUNCSEL` = 5 selects the SIO, whose `GPIO_OUT` and
 //!    `GPIO_OE` bits are the output and output enable. A function some device
 //!    has claimed ([`PinBank::function`]) presents that device's level and
-//!    output enable for the pin. Every other function presents nothing, so a
-//!    pin handed to a peripheral that does not route itself here — a UART, a
-//!    PWM slice — is simply not driven.
+//!    output enable for the pin: the UARTs (2 and 11), the SPIs (1), the
+//!    I2Cs (3), the PWM slices (4) and the PIO blocks (6–8) all do on the
+//!    catalog board. Every other function — HSTX, the clock inputs and
+//!    outputs, trace, the USB power signals — presents nothing, so a pin
+//!    handed to one is simply not driven.
 //! 2. **The overrides.** `OUTOVER` and `OEOVER` invert or force the two;
 //!    `GPIOn_STATUS.OUTTOPAD`/`OETOPAD` report the result.
 //! 3. **The pad.** `OD` disables the output stage whatever the mux says.
@@ -61,7 +63,8 @@
 //!    QSPI `CSn` (reset: pull-up, input enabled) reads 1 from the first cycle.
 //!    The input path is not isolated.
 //! 5. **The wire.** The pad presents a [`Drive`]: a strong level, a weak one
-//!    for a pull, or Hi-Z. On a net that resolves itself
+//!    for a pull — the pad's own, or a board's pull-up where a peripheral
+//!    says there is one ([`PinBank::set_board_pull_ups`]) — or Hi-Z. On a net that resolves itself
 //!    ([`NetMode::Resolved`](crate::core::wire::NetMode)) the pin reads the
 //!    net back, so an external driver, a board pull-up and the pad's own
 //!    resistor all combine as they do in copper. Elsewhere the pin reads its
@@ -92,11 +95,14 @@
 //!   function 2) each own their bits — and propagates only when a pin that
 //!   currently selects the function changed, so a peripheral toggling a
 //!   signal nobody has muxed out costs two atomic stores. The words are the
-//!   peripheral's output, not the bank's state: they are not in the bank's
-//!   snapshot and survive its reset, and the peripheral drives them again
-//!   when it is restored.
+//!   peripheral's output, not the bank's registers, and survive its reset.
+//!   They are in its snapshot all the same: a waveform's word is its level
+//!   as of the last time anybody looked ("Waveforms", below), which nothing
+//!   in its source says, and the pads were last computed from exactly it.
 //! * **Reading.** [`PinBank::inputs_now`] is every pin's input after
-//!   `INOVER` — what a peripheral sees whatever function is selected (§9.8).
+//!   `INOVER` — what PIO and the SIO see whatever function is selected
+//!   (§9.8), and what a peripheral input is the OR of over the pins that
+//!   select it.
 //! * **Watching.** A [`PinClient`] registered with [`PinBank::watch`] is told
 //!   when an input in its mask changed level, so nothing polls, and is told
 //!   before and after a `GPIOn_CTRL` write (the mux may have moved a pin to
@@ -105,9 +111,56 @@
 //!   switched through. Every hook is called with **no lock of the bank's
 //!   held**; a client may call back into the bank.
 //!
+//! * **Connected or not.** A peripheral reaches the outside only through a
+//!   pin. [`PinFunction::carried`] is the pins whose pad passes the
+//!   function's output on, and [`PinFunction::listening`] the pins whose
+//!   input buffer feeds it; a UART whose TX is carried nowhere transmits to
+//!   nobody, and a peripheral input is the OR of the pins listening for it —
+//!   zero for none (§9.4). Both are lock-free masks kept current by every
+//!   `GPIOn_CTRL` and pad write, so asking costs a load. [`table`] is Table
+//!   677: which pin carries which signal.
+//!
+//! # Waveforms
+//!
+//! Some outputs move without anybody writing a register: a PWM slice's
+//! compare outputs, a UART's shift register. Driving each edge as it happens
+//! would be an event per edge — up to 75 million a second for a PWM slice —
+//! for a signal that, on most boards most of the time, nothing looks at. So
+//! such a peripheral is a [`PinWave`]: it does not drive, it *answers* "what
+//! is on these pins at tick *t*, and when does that next change", and the
+//! bank asks only as often as somebody can tell:
+//!
+//! * **A pin nobody observes** costs nothing until it is read. A read of
+//!   `GPIO_IN` or `GPIOn_STATUS` asks the source for the level at the
+//!   instant of the read — the reading processor's own position
+//!   ([`PinBank::now`]) — so software polling a PWM pin sees the waveform,
+//!   exactly, with no event ever scheduled.
+//! * **A pin somebody observes** gets every edge as an event on its own
+//!   clk_sys cycle. *Observed* ([`PinFunction::watched`]) means one of three
+//!   things: a wire is connected to the pin (a board's jumper to another
+//!   pin, an LED, a test's probe); a GPIO interrupt is enabled on it, for
+//!   any destination; or a [`PinClient`] says it samples the pin on its own
+//!   clock ([`PinClient::observed`] — a PIO block, for the pins its enabled
+//!   programs read). The bank is then a lazily advanced device on clk_sys
+//!   whose next event is the earliest such edge; at it the sources are asked
+//!   again, the pads recomputed, the wires driven, edges latched into `INTR`
+//!   and the clients told — all standing on the tick of the edge.
+//!
+//! A few microseconds of host time an observed edge — each is a scheduling
+//! round of its own, like a PIO pad change (`rp.pwm` has the measurement);
+//! nothing otherwise. The
+//! IO block needs `clock = clk_sys` for any of it: without a clock the bank
+//! carries levels only and a waveform shows as of the last register access.
+//!
+//! One approximation: `INTR`'s raw edge bits for a pin with **no** interrupt
+//! enabled and nothing else observing it latch only if the level differs
+//! between two reads, so software polling the raw latch of an unobserved
+//! waveform (instead of enabling the interrupt) can miss a pulse.
+//!
 //! # Not modelled
 //!
-//! * Peripheral functions that have not claimed theirs, as above.
+//! * Peripheral functions that have not claimed theirs, as above, and the
+//!   peripheral functions of the QSPI bank's pins (Table 679).
 //! * The Non-secure half: `IRQSUMMARY_*_NONSECURE` read zero and every pin
 //!   reports in the Secure summary, as with `ACCESSCTRL.GPIO_NSMASK` at its
 //!   reset value. There are no `*_NS` interrupt outputs.
@@ -170,14 +223,15 @@ use core::fmt;
 
 use crate::core::device::{Device, DeviceClass, Export, ExportId, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
+use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Drive, FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
-use crate::machine::Instance;
 use crate::machine::validate::port_index;
+use crate::machine::{BindCtx, Instance};
 
 /// The handle an IO block publishes for `rp.pads` and `rp.sio` to hold: its
 /// [`PinBank`], as an [`Export::Opaque`]. An id of this module's own, outside
@@ -190,8 +244,106 @@ pub const MAX_PINS: usize = 48;
 /// The most `INTR`/`INTE`/`INTF`/`INTS` words a bank has: eight pins a word.
 const MAX_GROUPS: usize = MAX_PINS / 8;
 
+/// `FUNCSEL` for the SPIs (Table 677, F1).
+pub const FUNCSEL_SPI: u32 = 1;
+/// `FUNCSEL` for the UARTs (F2).
+pub const FUNCSEL_UART: u32 = 2;
+/// `FUNCSEL` for the I2Cs (F3).
+pub const FUNCSEL_I2C: u32 = 3;
+/// `FUNCSEL` for the PWM slices (F4).
+pub const FUNCSEL_PWM: u32 = 4;
+/// `FUNCSEL` for the UARTs' second set of TX/RX pins (F11, `UART_AUX`).
+pub const FUNCSEL_UART_AUX: u32 = 11;
 /// `FUNCSEL` for the SIO.
 pub const FUNCSEL_SIO: u32 = 5;
+
+/// "No event": a bank with no waveform edge anybody is waiting for.
+const NEVER: u64 = u64::MAX;
+
+/// Which Bank 0 pins carry which peripheral signal: datasheet Table 677, as
+/// arithmetic. Every function returns one bit per GPIO 0–47; a bank with
+/// fewer pins simply never selects the rest.
+pub mod table {
+    /// A UART signal, in the order the pins of a group of four carry them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Uart {
+        /// `UARTTXD`.
+        Tx = 0,
+        /// `UARTRXD`.
+        Rx = 1,
+        /// `nUARTCTS`.
+        Cts = 2,
+        /// `nUARTRTS`.
+        Rts = 3,
+    }
+
+    /// An SPI signal, in the order the pins of a group of four carry them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Spi {
+        /// `SSPRXD`.
+        Rx = 0,
+        /// `SSPFSS`, the frame output or (slave) input.
+        Csn = 1,
+        /// `SSPCLK`.
+        Sck = 2,
+        /// `SSPTXD`.
+        Tx = 3,
+    }
+
+    fn collect(f: impl Fn(u32) -> bool) -> u64 {
+        (0..48).filter(|&n| f(n)).fold(0, |m, n| m | (1u64 << n))
+    }
+
+    /// Which UART the pins of group `pin / 4` belong to: 0, 1, 1, 0, …
+    fn uart_unit(pin: u32) -> u32 {
+        (pin / 4).div_ceil(2) % 2
+    }
+
+    /// The pins on which F2 carries `signal` of UART `unit`.
+    #[must_use]
+    pub fn uart(unit: u32, signal: Uart) -> u64 {
+        collect(|n| uart_unit(n) == unit && n % 4 == signal as u32)
+    }
+
+    /// The pins on which F11 (`UART_AUX`) carries `signal` of UART `unit`:
+    /// TX where F2 has CTS, RX where it has RTS. Nothing for the other two.
+    #[must_use]
+    pub fn uart_aux(unit: u32, signal: Uart) -> u64 {
+        match signal {
+            Uart::Tx => uart(unit, Uart::Cts),
+            Uart::Rx => uart(unit, Uart::Rts),
+            _ => 0,
+        }
+    }
+
+    /// The pins on which F1 carries `signal` of SPI `unit`.
+    #[must_use]
+    pub fn spi(unit: u32, signal: Spi) -> u64 {
+        collect(|n| (n / 8) % 2 == unit && n % 4 == signal as u32)
+    }
+
+    /// The pins on which F3 carries SDA (`scl` false) or SCL of I2C `unit`.
+    #[must_use]
+    pub fn i2c(unit: u32, scl: bool) -> u64 {
+        collect(|n| (n / 2) % 2 == unit && (n % 2 == 1) == scl)
+    }
+
+    /// The PWM slice F4 puts on `pin`; its channel is `pin % 2` (A, B).
+    #[must_use]
+    pub fn pwm_slice(pin: u32) -> u32 {
+        if pin < 32 {
+            (pin / 2) % 8
+        } else {
+            8 + ((pin - 32) / 2) % 4
+        }
+    }
+
+    /// The pins on which F4 carries channel A (`b` false) or B of `slice`.
+    #[must_use]
+    pub fn pwm(slice: u32, b: bool) -> u64 {
+        collect(|n| pwm_slice(n) == slice && (n % 2 == 1) == b)
+    }
+}
 /// `FUNCSEL` at reset: no function.
 pub const FUNCSEL_NULL: u32 = 0x1f;
 
@@ -294,9 +446,55 @@ pub struct PinFunction {
     out: AtomicU64,
     oe: AtomicU64,
     selected: AtomicU64,
+    carried: AtomicU64,
+    listening: AtomicU64,
+    watched: AtomicU64,
+    live: AtomicU64,
 }
 
 impl PinFunction {
+    fn new(funcsel: u32) -> PinFunction {
+        PinFunction {
+            funcsel,
+            out: AtomicU64::new(0),
+            oe: AtomicU64::new(0),
+            selected: AtomicU64::new(0),
+            carried: AtomicU64::new(0),
+            listening: AtomicU64::new(0),
+            watched: AtomicU64::new(0),
+            live: AtomicU64::new(0),
+        }
+    }
+
+    /// The selecting pins whose pad passes this function's output on as it
+    /// is: not isolated, output not disabled, `OEOVER` not turning the stage
+    /// off and `OUTOVER` not replacing or inverting the level. A peripheral
+    /// whose signal is on none of these is not connected to anything.
+    /// Lock-free.
+    #[inline]
+    #[must_use]
+    pub fn carried(&self) -> u64 {
+        self.carried.load(Ordering::Acquire)
+    }
+
+    /// The selecting pins whose input buffer is enabled: the ones a
+    /// peripheral input of this function is the OR of (§9.4). Lock-free.
+    #[inline]
+    #[must_use]
+    pub fn listening(&self) -> u64 {
+        self.listening.load(Ordering::Acquire)
+    }
+
+    /// The selecting pins somebody observes edge by edge — a wire is
+    /// connected, a GPIO interrupt is enabled, a [`PinClient`] samples them
+    /// ([`PinClient::observed`]). Only on these is a waveform worth an event
+    /// per edge. Lock-free.
+    #[inline]
+    #[must_use]
+    pub fn watched(&self) -> u64 {
+        self.watched.load(Ordering::Acquire)
+    }
+
     /// The `FUNCSEL` value that routes this function to a pin.
     #[must_use]
     pub fn funcsel(&self) -> u32 {
@@ -336,8 +534,30 @@ pub trait PinClient: fmt::Debug + Send + Sync {
     fn before_mux_change(&self) {}
 
     /// The write, or a reset, has happened: [`PinFunction::selected`] is
-    /// current again.
+    /// current again. Also called, on its own, after a pad write that
+    /// changed what a function is connected to
+    /// ([`PinFunction::carried`], [`PinFunction::listening`]).
     fn after_mux_change(&self) {}
+
+    /// The pins this client samples on its own clock, whose every edge it
+    /// therefore has to be told of when it happens: one bit per pin. Must
+    /// take no lock that the client holds while calling the bank; a client
+    /// whose answer changes says so with [`PinBank::observation_changed`].
+    fn observed(&self) -> u64 {
+        0
+    }
+}
+
+/// A peripheral whose output on the pins is a function of time: a PWM
+/// slice's compare outputs, a UART's shift register. See the module
+/// documentation, "Waveforms".
+pub trait PinWave: fmt::Debug + Send + Sync {
+    /// Present, with [`PinBank::present`], the level each of `pins` has at
+    /// `tick` of the bank's clock, and say when the earliest of them next
+    /// changes — `None` if none will until the source says otherwise
+    /// ([`PinBank::wave_changed`]). Pins outside `pins` are left as they
+    /// are. Called with no lock of the bank's held.
+    fn wave(&self, tick: u64, pins: u64) -> Option<u64>;
 }
 
 /// One registered [`PinClient`] and the inputs it watches.
@@ -451,13 +671,17 @@ impl State {
     }
 
     /// What pad `n` presents to its net.
-    fn drive(&self, n: usize, held: Option<bool>) -> Drive {
+    fn drive(&self, n: usize, held: Option<bool>, board_pull_up: bool) -> Drive {
         let latch = self.latch[n];
         if latch & L_OE != 0 {
             return Drive::strong(Level::from_bool(latch & L_OUT != 0));
         }
         if let Some(level) = held {
             return Drive::strong(Level::from_bool(level));
+        }
+        if board_pull_up {
+            // A few kilohms to the rail against a pad's tens.
+            return Drive::WeakHigh;
         }
         match (latch & L_PUE != 0, latch & L_PDE != 0) {
             (true, false) => Drive::WeakHigh,
@@ -531,17 +755,54 @@ struct Inner {
 }
 
 impl Inner {
-    /// Tell every claimed function which pins select it.
-    fn reselect(&self, pins: usize) {
+    /// Tell every claimed function which pins select it, which of those
+    /// carry its output and its input, and which are `observed`. Returns the
+    /// pins a live waveform is on that nobody observes: the ones a read has
+    /// to ask after.
+    fn reselect(&self, pins: usize, observed: u64) -> u64 {
+        let mut lazy = 0u64;
         for port in &self.ports {
-            let mut mask = 0u64;
+            let (mut selected, mut carried, mut listening) = (0u64, 0u64, 0u64);
             for (n, ctrl) in self.state.ctrl.iter().enumerate().take(pins) {
-                if ctrl & 0x1f == port.funcsel {
-                    mask |= 1 << n;
+                if ctrl & 0x1f != port.funcsel {
+                    continue;
+                }
+                let bit = 1u64 << n;
+                let pad = u32::from(self.state.pad[n]);
+                selected |= bit;
+                let outover = (ctrl >> CTRL_OUTOVER_LSB) & 3;
+                let oeover = (ctrl >> CTRL_OEOVER_LSB) & 3;
+                if outover == 0 && matches!(oeover, 0 | 3) && pad & (PAD_ISO | PAD_OD) == 0 {
+                    carried |= bit;
+                }
+                if pad & PAD_IE != 0 {
+                    listening |= bit;
                 }
             }
-            port.selected.store(mask, Ordering::Release);
+            port.selected.store(selected, Ordering::Release);
+            port.carried.store(carried, Ordering::Release);
+            port.listening.store(listening, Ordering::Release);
+            port.watched.store(selected & observed, Ordering::Release);
+            lazy |= port.live.load(Ordering::Acquire) & selected & !observed;
         }
+        lazy
+    }
+
+    /// One bit per pin with any interrupt enabled, for any destination.
+    fn inte_any(&self, pins: usize) -> u64 {
+        let mut mask = 0u64;
+        for n in 0..pins {
+            let (group, shift) = (n / 8, (n % 8) * 4);
+            if self
+                .state
+                .inte
+                .iter()
+                .any(|d| (d[group] >> shift) & 0xf != 0)
+            {
+                mask |= 1 << n;
+            }
+        }
+        mask
     }
 }
 
@@ -557,6 +818,9 @@ struct Outside {
     held: AtomicU64,
     /// The level it holds them at.
     held_level: AtomicU64,
+    /// Pins a board's pull-up resistor is on
+    /// ([`PinBank::set_board_pull_ups`]).
+    pulled_up: AtomicU64,
 }
 
 /// One bank of pins: pads, mux, isolation latches and interrupt logic. See
@@ -581,6 +845,24 @@ pub struct PinBank {
     /// not sampled while the machine around the bank is being restored. See
     /// [`PinBank::load`].
     restoring: AtomicBool,
+    /// The peripherals whose outputs are waveforms. Cloned out before any
+    /// is called.
+    waves: Mutex<Vec<Weak<dyn PinWave>>>,
+    /// One bit per pin somebody observes edge by edge
+    /// ([`PinFunction::watched`]).
+    observed: AtomicU64,
+    /// One bit per pin a live waveform is on that nobody observes.
+    lazy_pins: AtomicU64,
+    /// Where the bank stands in its clock domain, and the next waveform edge
+    /// on an observed pin: the lock-free half of the lazy contract.
+    tick: AtomicU64,
+    next_event: AtomicU64,
+    lazy: LazyLink,
+    /// Whether a machine put the bank on a clock ([`IoBank`]'s `bind`).
+    timed: AtomicBool,
+    /// [`PinBank::rewave`] is running, and was asked for again meanwhile.
+    rewaving: AtomicBool,
+    rewave_again: AtomicBool,
 }
 
 impl fmt::Debug for PinBank {
@@ -625,6 +907,15 @@ impl PinBank {
             watches: Mutex::with_rank(LockRank::LEAF, Vec::new()),
             io_reset: ResetInput::new(),
             restoring: AtomicBool::new(false),
+            waves: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            observed: AtomicU64::new(0),
+            lazy_pins: AtomicU64::new(0),
+            tick: AtomicU64::new(0),
+            next_event: AtomicU64::new(NEVER),
+            lazy: LazyLink::new(),
+            timed: AtomicBool::new(false),
+            rewaving: AtomicBool::new(false),
+            rewave_again: AtomicBool::new(false),
         });
         // So a pin reads its pull from the first access: QSPI CSn is high at
         // power-on, and nothing has made an edge of it.
@@ -674,6 +965,7 @@ impl PinBank {
     pub fn refresh(&self, detect: bool) {
         let held = self.outside.held.load(Ordering::Acquire);
         let held_level = self.outside.held_level.load(Ordering::Acquire);
+        let pulled_up = self.outside.pulled_up.load(Ordering::Acquire);
         let (changed, drives) = {
             let mut guard = self.inner.lock();
             let inner = &mut *guard;
@@ -682,7 +974,7 @@ impl PinBank {
             for n in 0..self.pins {
                 let bit = 1u64 << n;
                 let hand = (held & bit != 0).then_some(held_level & bit != 0);
-                let drive = inner.state.drive(n, hand);
+                let drive = inner.state.drive(n, hand, pulled_up & bit != 0);
                 if drive != inner.driven[n] {
                     inner.driven[n] = drive;
                     changed |= bit;
@@ -732,6 +1024,7 @@ impl PinBank {
         let held_level = self.outside.held_level.load(Ordering::Acquire);
         let wired = self.outside.wired.load(Ordering::Acquire);
         let wire_level = self.outside.level.load(Ordering::Acquire);
+        let pulled_up = self.outside.pulled_up.load(Ordering::Acquire);
 
         let mut todo: [Option<bool>; 2] = [None; 2];
         let (inputs, moved) = {
@@ -749,6 +1042,8 @@ impl PinBank {
                     held_level & bit != 0
                 } else if wired & bit != 0 {
                     wire_level & bit != 0
+                } else if pulled_up & bit != 0 {
+                    true
                 } else {
                     match (latch & L_PUE != 0, latch & L_PDE != 0) {
                         (true, false) => true,
@@ -826,14 +1121,9 @@ impl PinBank {
         if let Some(port) = inner.ports.iter().find(|p| p.funcsel == funcsel) {
             return Arc::clone(port);
         }
-        let port = Arc::new(PinFunction {
-            funcsel,
-            out: AtomicU64::new(0),
-            oe: AtomicU64::new(0),
-            selected: AtomicU64::new(0),
-        });
+        let port = Arc::new(PinFunction::new(funcsel));
         inner.ports.push(Arc::clone(&port));
-        inner.reselect(self.pins);
+        self.reselect(&inner);
         port
     }
 
@@ -861,6 +1151,180 @@ impl PinBank {
         self.watches.lock().push(Watch { client, mask });
     }
 
+    /// [`Inner::reselect`] with what is observed now, publishing the pins a
+    /// read has to ask a waveform about. Called under the state lock.
+    fn reselect(&self, inner: &Inner) {
+        let lazy = inner.reselect(self.pins, self.observed.load(Ordering::Acquire));
+        self.lazy_pins.store(lazy, Ordering::Release);
+    }
+
+    /// Work out again which pins are observed edge by edge — a wire is
+    /// connected, an interrupt is enabled, a client samples them — and what
+    /// follows from it for every function. Called with **no lock held**,
+    /// after anything that could have changed one of the three.
+    fn reobserve(&self) {
+        let mut observed = 0u64;
+        {
+            let out = self.out.lock();
+            for n in 0..self.pins {
+                if out[n].is_some() {
+                    observed |= 1 << n;
+                }
+            }
+        }
+        for watch in self.watchers() {
+            if let Some(client) = watch.client.upgrade() {
+                observed |= client.observed();
+            }
+        }
+        let inner = self.inner.lock();
+        observed = (observed | inner.inte_any(self.pins)) & self.pin_mask();
+        self.observed.store(observed, Ordering::Release);
+        self.reselect(&inner);
+    }
+
+    /// A client's [`PinClient::observed`] changed. Called with **no lock
+    /// held**.
+    pub fn observation_changed(&self) {
+        self.reobserve();
+        self.observed_now();
+    }
+
+    /// Register a waveform source. The bank keeps it weakly.
+    pub fn wave_source(&self, source: Weak<dyn PinWave>) {
+        self.waves.lock().push(source);
+    }
+
+    fn wave_sources(&self) -> Vec<Weak<dyn PinWave>> {
+        self.waves.lock().clone()
+    }
+
+    /// Store `out` and `oe` on the pins in `mask` of `function` **without
+    /// propagating**: what a [`PinWave`] calls from inside
+    /// [`PinWave::wave`], where the bank propagates once every source has
+    /// answered.
+    pub fn present(&self, function: &PinFunction, mask: u64, out: u64, oe: u64) {
+        let old_out = function.out.load(Ordering::Acquire);
+        let old_oe = function.oe.load(Ordering::Acquire);
+        function
+            .out
+            .store((old_out & !mask) | (out & mask), Ordering::Release);
+        function
+            .oe
+            .store((old_oe & !mask) | (oe & mask), Ordering::Release);
+    }
+
+    /// Say on which pins in `mask` of `function` the output is currently a
+    /// waveform — moving without anybody writing a register. A read of such
+    /// a pin that nobody observes asks the source for its level at the
+    /// instant of the read. Called with **no lock held**.
+    pub fn set_live(&self, function: &PinFunction, mask: u64, live: u64) {
+        let old = function.live.load(Ordering::Acquire);
+        let new = (old & !mask) | (live & mask);
+        if new != old {
+            function.live.store(new, Ordering::Release);
+            let inner = self.inner.lock();
+            self.reselect(&inner);
+        }
+    }
+
+    /// Where the processor whose accesses carry `requester` stands on the
+    /// bank's clock, without moving the bank: the instant a register write
+    /// that starts a waveform happens at. The bank's own position when
+    /// nobody can say (no clock, an anonymous access).
+    #[must_use]
+    pub fn now(&self, requester: u32) -> u64 {
+        let tick = self.tick.load(Ordering::Relaxed);
+        match self.lazy.handle() {
+            Some(handle) => handle.reader_tick(requester).max(tick),
+            None => tick,
+        }
+    }
+
+    /// Where the bank stands on its clock.
+    #[must_use]
+    pub fn tick(&self) -> u64 {
+        self.tick.load(Ordering::Relaxed)
+    }
+
+    /// The future of a waveform on a watched pin changed — a slice was
+    /// reprogrammed, a character entered the shift register: catch the bank
+    /// up, ask every source again and publish the next edge. Called with
+    /// **no lock held**; cheap when nothing is watched.
+    pub fn wave_changed(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        self.rewave(Some(true));
+    }
+
+    /// [`PinBank::wave_changed`] for a pin that has just become observed.
+    fn observed_now(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        self.rewave(Some(false));
+    }
+
+    /// Ask every source for its watched pins' levels where the bank stands,
+    /// propagate them — as edges (`Some(true)`), without latching any
+    /// (`Some(false)`) or not at all (`None`) — and publish the next edge.
+    ///
+    /// *Without latching* is for the instant a pin starts being observed.
+    /// Until then its level was only as fresh as the last read of it, and
+    /// the step from that to the present is not an edge that happened now:
+    /// pico-sdk clears a pin's stale events and then enables its interrupt,
+    /// and must not be interrupted by the act of enabling.
+    fn rewave(&self, refresh: Option<bool>) {
+        if self.rewaving.swap(true, Ordering::AcqRel) {
+            // Reached from inside itself — a level this drove came back
+            // through a client: the pass under way goes round again.
+            self.rewave_again.store(true, Ordering::Release);
+            return;
+        }
+        loop {
+            self.rewave_again.store(false, Ordering::Release);
+            let tick = self.tick.load(Ordering::Relaxed);
+            let observed = self.observed.load(Ordering::Acquire);
+            let mut next = NEVER;
+            if observed != 0 {
+                for source in self.wave_sources() {
+                    if let Some(source) = source.upgrade()
+                        && let Some(at) = source.wave(tick, observed)
+                    {
+                        next = next.min(at.max(tick.saturating_add(1)));
+                    }
+                }
+            }
+            self.next_event.store(next, Ordering::Relaxed);
+            if let Some(detect) = refresh
+                && observed != 0
+            {
+                self.refresh(detect);
+            }
+            if !self.rewave_again.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        self.rewaving.store(false, Ordering::Release);
+    }
+
+    /// Simulate to `tick` of the bank's clock: nothing happens between two
+    /// waveform edges, so this is the edge that was due. Called with **no
+    /// lock held**.
+    pub fn advance_to(&self, tick: u64) {
+        if tick <= self.tick.load(Ordering::Relaxed) {
+            return;
+        }
+        self.tick.store(tick, Ordering::Relaxed);
+        if self.next_event.load(Ordering::Relaxed) <= tick {
+            self.rewave(Some(true));
+        }
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        match self.next_event.load(Ordering::Relaxed) {
+            NEVER => None,
+            at => Some(at),
+        }
+    }
+
     /// Every pin's input after its input enable and `INOVER`, as last
     /// sampled: what a peripheral function reads. Unlike
     /// [`PinBank::inputs`] this never samples, so it is safe from inside a
@@ -874,7 +1338,21 @@ impl PinBank {
     /// that resolves itself can move without this bank being told, when no
     /// wire runs back into the pin.
     fn poll(&self, attrs: MemAttrs) {
-        if !attrs.debug && self.resolved.load(Ordering::Acquire) != 0 {
+        if attrs.debug {
+            return;
+        }
+        let lazy = self.lazy_pins.load(Ordering::Acquire);
+        if lazy != 0 {
+            // A waveform nobody is told the edges of: its level at the
+            // instant of this read.
+            let at = self.now(attrs.requester.0);
+            for source in self.wave_sources() {
+                if let Some(source) = source.upgrade() {
+                    let _ = source.wave(at, lazy);
+                }
+            }
+            self.refresh(true);
+        } else if self.resolved.load(Ordering::Acquire) != 0 {
             self.sample(true);
         }
     }
@@ -942,12 +1420,30 @@ impl PinBank {
         if n >= self.shape.decoded {
             return;
         }
-        {
+        let connects = {
             let mut inner = self.inner.lock();
             let old = u32::from(inner.state.pad[n]);
-            inner.state.pad[n] = (op.apply(old, wdata) & PAD_MASK) as u16;
-        }
+            let new = op.apply(old, wdata) & PAD_MASK;
+            inner.state.pad[n] = new as u16;
+            self.reselect(&inner);
+            (old ^ new) & (PAD_IE | PAD_OD | PAD_ISO) != 0
+        };
         self.refresh(true);
+        if connects {
+            self.connections_changed();
+        }
+    }
+
+    /// What a function carries or listens on changed without the mux
+    /// moving — a pad's input enable, output disable or isolation — and
+    /// possibly without any level moving either: tell the clients, as after
+    /// a mux write. Called with **no lock held**.
+    fn connections_changed(&self) {
+        for watch in self.watchers() {
+            if let Some(client) = watch.client.upgrade() {
+                client.after_mux_change();
+            }
+        }
     }
 
     // -- the outside world -------------------------------------------------
@@ -976,7 +1472,48 @@ impl PinBank {
                 self.outside.held.fetch_and(!bit, Ordering::AcqRel);
             }
         }
+        let before = self.inputs_now() & bit;
         self.refresh(true);
+        let inputs = self.inputs_now();
+        if inputs & bit != before {
+            return;
+        }
+        // Taking hold of a pin at the level its pull already had it at moves
+        // nothing, and is still news to a peripheral that tells a driven
+        // line from a floating one ([`PinBank::outside_driven`]).
+        for watch in self.watchers() {
+            if watch.mask & bit != 0
+                && let Some(client) = watch.client.upgrade()
+            {
+                client.inputs_changed(inputs, bit);
+            }
+        }
+    }
+
+    /// Say which of the pins in `mask` have a board's pull-up resistor on
+    /// them: an undriven pin so marked reads high whatever its pad's own
+    /// pulls say, and presents a weak high to its wire. What an I2C
+    /// controller does for the pins muxed to a bus that has targets on it —
+    /// the resistors are on the bus, and so on whichever pins are.
+    ///
+    /// Called with **no lock held**.
+    pub fn set_board_pull_ups(&self, mask: u64, pins: u64) {
+        let old = self.outside.pulled_up.load(Ordering::Acquire);
+        let new = (old & !mask) | (pins & mask);
+        if new != old {
+            self.outside.pulled_up.store(new, Ordering::Release);
+            self.refresh(true);
+        }
+    }
+
+    /// One bit per pin something outside the chip is driving: held with
+    /// [`PinBank::set_external`], at the end of a wire into the pin, or on a
+    /// net that resolves itself. Lock-free.
+    #[must_use]
+    pub fn outside_driven(&self) -> u64 {
+        self.outside.held.load(Ordering::Acquire)
+            | self.outside.wired.load(Ordering::Acquire)
+            | self.resolved.load(Ordering::Acquire)
     }
 
     /// The level at pad `n`, as last sampled.
@@ -1008,7 +1545,9 @@ impl PinBank {
             }
             out[n] = Some(source);
         }
+        self.reobserve();
         self.announce_pin(n);
+        self.observed_now();
     }
 
     fn announce_pin(&self, n: usize) {
@@ -1036,14 +1575,16 @@ impl PinBank {
             inner.state = State::power_on(&self.pad_reset);
             inner.dirty = u64::MAX;
             inner.irq_driven = [None; 2];
-            inner.reselect(self.pins);
+            self.reselect(&inner);
         }
+        self.reobserve();
         self.refresh(false);
         for watch in self.watchers() {
             if let Some(client) = watch.client.upgrade() {
                 client.after_mux_change();
             }
         }
+        self.rewave(None);
     }
 
     /// The IO block's `RESETS` line went high: the function mux and the
@@ -1069,14 +1610,16 @@ impl PinBank {
             state.edge_high = 0;
             state.inte = [[0; MAX_GROUPS]; 3];
             state.intf = [[0; MAX_GROUPS]; 3];
-            inner.reselect(self.pins);
+            self.reselect(&inner);
         }
+        self.reobserve();
         self.refresh(false);
         for watch in &watchers {
             if let Some(client) = watch.client.upgrade() {
                 client.after_mux_change();
             }
         }
+        self.rewave(None);
     }
 
     /// The pads' `RESETS` line went high: every pad register returns to its
@@ -1092,8 +1635,10 @@ impl PinBank {
             for (pad, reset) in inner.state.pad.iter_mut().zip(&self.pad_reset) {
                 *pad = (*reset & !iso) | (*pad & iso);
             }
+            self.reselect(&inner);
         }
         self.refresh(true);
+        self.connections_changed();
     }
 
     /// Write the bank's state to a snapshot chunk.
@@ -1128,6 +1673,38 @@ impl PinBank {
                 w.write_u32(state.inte[dest][group])?;
                 w.write_u32(state.intf[dest][group])?;
             }
+        }
+        // What an embedder holds the pins at: the snapshot is of a board
+        // somebody has a finger on, and the restored one has it too.
+        w.write_u64(self.outside.held.load(Ordering::Acquire))?;
+        w.write_u64(self.outside.held_level.load(Ordering::Acquire))?;
+        // Where a board's pull-ups are follows from the mux and the board,
+        // and whoever said so says so again — but a pin must not be sampled
+        // without them in between, in whatever order the machine is put
+        // back.
+        w.write_u64(self.outside.pulled_up.load(Ordering::Acquire))?;
+        w.write_u64(self.tick.load(Ordering::Relaxed))?;
+        // What each function last presented. For a waveform that is "as of
+        // the last time anybody looked" — no function of its source's state
+        // — and the latches above were made from exactly these words: a
+        // restored source that presented anything else would have the next
+        // refresh move a pin that never moved.
+        let words: Vec<(u32, u64, u64)> = {
+            let inner = self.inner.lock();
+            inner
+                .ports
+                .iter()
+                .map(|port| {
+                    let (out, oe) = port.levels();
+                    (port.funcsel, out, oe)
+                })
+                .collect()
+        };
+        w.write_seq_len(words.len() as u64)?;
+        for (funcsel, out, oe) in words {
+            w.write_u32(funcsel)?;
+            w.write_u64(out)?;
+            w.write_u64(oe)?;
         }
         Ok(())
     }
@@ -1178,16 +1755,33 @@ impl PinBank {
                 state.intf[dest][group] = r.read_u32()?;
             }
         }
-        let held = self.outside.held.load(Ordering::Acquire);
-        let held_level = self.outside.held_level.load(Ordering::Acquire);
+        let held = r.read_u64()? & mask;
+        let held_level = r.read_u64()? & mask;
+        self.outside.held.store(held, Ordering::Release);
+        self.outside.held_level.store(held_level, Ordering::Release);
+        let pulled_up = r.read_u64()? & mask;
+        self.outside.pulled_up.store(pulled_up, Ordering::Release);
+        self.tick.store(r.read_u64()?, Ordering::Relaxed);
+        self.next_event.store(NEVER, Ordering::Relaxed);
+        let mut words = Vec::new();
+        for _ in 0..r.read_seq_len(20)? {
+            words.push((r.read_u32()?, r.read_u64()?, r.read_u64()?));
+        }
         let (drives, lines) = {
             let mut inner = self.inner.lock();
             inner.state = state;
-            inner.reselect(self.pins);
+            // A function nobody has claimed here has nobody to present it.
+            for (funcsel, out, oe) in words {
+                if let Some(port) = inner.ports.iter().find(|p| p.funcsel == funcsel) {
+                    port.out.store(out, Ordering::Release);
+                    port.oe.store(oe, Ordering::Release);
+                }
+            }
+            self.reselect(&inner);
             for n in 0..self.pins {
                 let bit = 1u64 << n;
                 let hand = (held & bit != 0).then_some(held_level & bit != 0);
-                inner.driven[n] = inner.state.drive(n, hand);
+                inner.driven[n] = inner.state.drive(n, hand, pulled_up & bit != 0);
             }
             inner.dirty = 0;
             let lines = inner.state.irq_lines(groups, self.pins);
@@ -1229,6 +1823,10 @@ impl PinBank {
     /// gone: a hand on a pin ([`PinBank::set_external`]). Letting go is then
     /// an edge like any other, on the first sample that sees it.
     pub fn after_load(&self) {
+        // Which pins are observed, and the next waveform edge on one, are
+        // derived: every source is back, so ask them — without sampling.
+        self.reobserve();
+        self.rewave(None);
         self.restoring.store(false, Ordering::Release);
     }
 
@@ -1243,6 +1841,30 @@ impl PinBank {
 /// The IO block's register file.
 impl RegBlock for PinBank {
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
+        if !attrs.debug {
+            self.lazy.sync(self.tick.load(Ordering::Relaxed));
+        }
+        let value = self.read_register(offset, attrs);
+        self.lazy.settle(self.next_event_tick());
+        value
+    }
+
+    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
+        if !attrs.debug {
+            self.lazy.sync(self.tick.load(Ordering::Relaxed));
+        }
+        let result = self.write_register(offset, wdata, op);
+        self.lazy.settle(self.next_event_tick());
+        result
+    }
+
+    fn held_in_reset(&self) -> bool {
+        self.io_reset.held()
+    }
+}
+
+impl PinBank {
+    fn read_register(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         let (decoded, groups, words) = (
             self.shape.decoded,
             self.shape.groups,
@@ -1309,7 +1931,7 @@ impl RegBlock for PinBank {
         })
     }
 
-    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
+    fn write_register(&self, offset: u64, wdata: u32, op: AliasOp) -> MemResult {
         let (decoded, groups, words) = (
             self.shape.decoded,
             self.shape.groups,
@@ -1331,7 +1953,7 @@ impl RegBlock for PinBank {
                 let mut inner = self.inner.lock();
                 let n = (offset / 8) as usize;
                 inner.state.ctrl[n] = op.apply(inner.state.ctrl[n], wdata) & CTRL_MASK;
-                inner.reselect(self.pins);
+                self.reselect(&inner);
             }
             self.refresh(true);
             for watch in &watchers {
@@ -1339,8 +1961,11 @@ impl RegBlock for PinBank {
                     client.after_mux_change();
                 }
             }
+            // A waveform the mux has just switched through, or away.
+            self.rewave(Some(true));
             return Ok(());
         }
+        let mut enables = false;
         {
             let mut inner = self.inner.lock();
             let state = &mut inner.state;
@@ -1379,18 +2004,24 @@ impl RegBlock for PinBank {
                         1 => &mut state.intf[dest][group],
                         _ => return Ok(()),
                     };
+                    let old = *slot;
                     *slot = op.apply(*slot, wdata);
+                    enables = rest / groups == 0 && *slot != old;
                 }
             } else {
                 return Ok(());
             }
         }
+        if enables {
+            // An enabled interrupt is somebody watching the pin's edges.
+            let before = self.observed.load(Ordering::Acquire);
+            self.reobserve();
+            if self.observed.load(Ordering::Acquire) != before {
+                self.rewave(Some(false));
+            }
+        }
         self.refresh(true);
         Ok(())
-    }
-
-    fn held_in_reset(&self) -> bool {
-        self.io_reset.held()
     }
 }
 
@@ -1494,6 +2125,32 @@ impl Device for IoBank {
         self.bank.after_load();
     }
 
+    fn is_lazy(&self) -> bool {
+        // Only on a board that gave the block a clock: without one there is
+        // no instant for a waveform's edge to happen at, and the pins carry
+        // levels only.
+        self.bank.timed.load(Ordering::Acquire)
+    }
+
+    fn current_tick(&self) -> u64 {
+        self.bank.tick.load(Ordering::Relaxed)
+    }
+
+    fn advance_to(&self, tick: u64) {
+        self.bank.advance_to(tick);
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        self.bank.next_event_tick()
+    }
+
+    fn attach_lazy(&self, handle: LazyHandle) {
+        // So that a write which starts a waveform can be placed where its
+        // processor stands ([`PinBank::now`]).
+        handle.read_at_readers();
+        self.bank.lazy.attach(handle);
+    }
+
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
     }
@@ -1545,7 +2202,14 @@ impl Device for IoBank {
     }
 }
 
-impl Instance for IoBank {}
+impl Instance for IoBank {
+    fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
+        self.bank
+            .timed
+            .store(ctx.domain().is_some(), Ordering::Release);
+        Ok(())
+    }
+}
 
 /// The constructor both classes' `DeviceClass::construct` want.
 pub(crate) fn boxed(io: Result<IoBank>) -> Result<Box<dyn Device>> {
@@ -1632,6 +2296,23 @@ pub(crate) mod testkit {
     }
 
     pub(crate) const A: MemAttrs = MemAttrs::DEFAULT;
+
+    /// `gpio_set_function(n, funcsel)`: input enabled, output not disabled,
+    /// the function selected, isolation off.
+    pub(crate) fn mux(bank: &PinBank, n: usize, funcsel: u32) {
+        bank.pad_write(n, AliasOp::Xor, (bank.pad(n) ^ PAD_IE) & (PAD_IE | PAD_OD));
+        wr(bank, n as u64 * 8 + 4, funcsel);
+        bank.pad_write(n, AliasOp::Clear, PAD_ISO);
+    }
+
+    /// `gpio_pull_up(n)`.
+    pub(crate) fn pull_up(bank: &PinBank, n: usize) {
+        bank.pad_write(
+            n,
+            AliasOp::Xor,
+            (bank.pad(n) ^ PAD_PUE) & (PAD_PUE | PAD_PDE),
+        );
+    }
 
     pub(crate) fn rd(block: &impl RegBlock, offset: u64) -> u32 {
         block.read_reg(offset, A).unwrap()
@@ -1725,7 +2406,9 @@ mod tests {
         bank.watch(client, 1 << 5);
         sio_pin(bank, 5);
         sio_pin(bank, 6);
-        assert_eq!(*recorder.mux.lock(), ["before", "after", "before", "after"]);
+        // For each pin: the pad's input enable, the mux, the isolation.
+        let one = ["after", "before", "after", "after"];
+        assert_eq!(*recorder.mux.lock(), [one, one].concat());
         assert!(recorder.inputs.lock().is_empty());
         // Not the pin it watches.
         bank.set_external(6, Some(true));
@@ -1739,6 +2422,235 @@ mod tests {
         // A watcher that has gone away is simply not called.
         drop(recorder);
         bank.set_external(5, Some(false));
+    }
+
+    #[test]
+    fn the_function_table_is_the_datasheets() {
+        use super::table::{Spi, Uart};
+        // Table 677, a row at a time.
+        assert_eq!(
+            table::uart(0, Uart::Tx) & 0x3fff_ffff,
+            1 | 1 << 12 | 1 << 16 | 1 << 28
+        );
+        assert_eq!(
+            table::uart(0, Uart::Rx) & 0x3fff_ffff,
+            1 << 1 | 1 << 13 | 1 << 17 | 1 << 29
+        );
+        assert_eq!(
+            table::uart(1, Uart::Tx) & 0x3fff_ffff,
+            1 << 4 | 1 << 8 | 1 << 20 | 1 << 24
+        );
+        assert_eq!(table::uart(1, Uart::Cts) & 0xffff, 1 << 6 | 1 << 10);
+        assert_eq!(table::uart(0, Uart::Rts) & 0xffff, 1 << 3 | 1 << 15);
+        // GPIO 44–47 are UART0 again.
+        assert_ne!(table::uart(0, Uart::Tx) & (1 << 44), 0);
+        // UART_AUX: TX where F2 has CTS, RX where it has RTS.
+        assert_eq!(table::uart_aux(0, Uart::Tx) & 0xffff, 1 << 2 | 1 << 14);
+        assert_eq!(table::uart_aux(1, Uart::Rx) & 0xffff, 1 << 7 | 1 << 11);
+        assert_eq!(table::uart_aux(0, Uart::Cts), 0);
+        assert_eq!(
+            table::spi(0, Spi::Rx) & 0x3fff_ffff,
+            1 | 1 << 4 | 1 << 16 | 1 << 20
+        );
+        assert_eq!(table::spi(0, Spi::Sck) & 0xff, 1 << 2 | 1 << 6);
+        assert_eq!(table::spi(1, Spi::Csn) & 0xffff, 1 << 9 | 1 << 13);
+        assert_eq!(table::spi(1, Spi::Tx) & 0xffff, 1 << 11 | 1 << 15);
+        assert_eq!(table::i2c(0, false) & 0xff, 1 | 1 << 4);
+        assert_eq!(table::i2c(0, true) & 0xff, 1 << 1 | 1 << 5);
+        assert_eq!(table::i2c(1, false) & 0xff, 1 << 2 | 1 << 6);
+        assert_eq!(table::i2c(1, true) & 0xff, 1 << 3 | 1 << 7);
+        assert_eq!(table::pwm_slice(0), 0);
+        assert_eq!(table::pwm_slice(13), 6);
+        assert_eq!(table::pwm_slice(16), 0);
+        assert_eq!(table::pwm_slice(33), 8);
+        assert_eq!(table::pwm_slice(47), 11);
+        assert_eq!(table::pwm(5, false), 1 << 10 | 1 << 26);
+        assert_eq!(table::pwm(5, true), 1 << 11 | 1 << 27);
+        assert_eq!(table::pwm(9, true), 1 << 35 | 1 << 43);
+    }
+
+    #[test]
+    fn carried_and_listening_follow_the_mux_and_the_pad() {
+        let io = io_bank0::with_pins(30);
+        let bank = io.bank();
+        let uart = bank.function(FUNCSEL_UART);
+        // Selected, but the pad is still as power-on left it: isolated and
+        // deaf.
+        wr(&**bank, CTRL, FUNCSEL_UART);
+        assert_eq!(
+            (uart.selected(), uart.carried(), uart.listening()),
+            (1, 0, 0)
+        );
+        mux(bank, 0, FUNCSEL_UART);
+        assert_eq!((uart.carried(), uart.listening()), (1, 1));
+        // Output disable, either override that takes the signal away, and
+        // isolation each disconnect the output; only IE the input.
+        bank.pad_write(0, AliasOp::Set, PAD_OD);
+        assert_eq!((uart.carried(), uart.listening()), (0, 1));
+        bank.pad_write(0, AliasOp::Clear, PAD_OD | PAD_IE);
+        assert_eq!((uart.carried(), uart.listening()), (1, 0));
+        for (lsb, value, carried) in [
+            (CTRL_OEOVER_LSB, 2, 0),
+            (CTRL_OEOVER_LSB, 3, 1),
+            (CTRL_OEOVER_LSB, 1, 0),
+            (CTRL_OUTOVER_LSB, 1, 0),
+            (CTRL_OUTOVER_LSB, 3, 0),
+        ] {
+            wr(&**bank, CTRL, FUNCSEL_UART | value << lsb);
+            assert_eq!(uart.carried(), carried, "field at {lsb} = {value}");
+        }
+        wr(&**bank, CTRL, FUNCSEL_UART);
+        bank.pad_write(0, AliasOp::Set, PAD_ISO);
+        assert_eq!(uart.carried(), 0);
+        // The pads' reset line spares ISO; the IO block's takes the mux.
+        bank.reset_io();
+        assert_eq!(
+            (uart.selected(), uart.carried(), uart.listening()),
+            (0, 0, 0)
+        );
+    }
+
+    /// A square wave of half-period `half` on the pins in `pins` of one
+    /// function, that counts how often it was asked.
+    #[derive(Debug)]
+    struct Square {
+        bank: Arc<PinBank>,
+        function: Arc<PinFunction>,
+        pins: u64,
+        half: u64,
+        asked: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl PinWave for Square {
+        fn wave(&self, tick: u64, pins: u64) -> Option<u64> {
+            let pins = pins & self.pins & self.function.selected();
+            if pins == 0 {
+                return None;
+            }
+            self.asked.lock().push((tick, pins));
+            let high = (tick / self.half) % 2 == 1;
+            self.bank
+                .present(&self.function, pins, if high { pins } else { 0 }, pins);
+            (pins & self.function.watched() != 0).then(|| (tick / self.half + 1) * self.half)
+        }
+    }
+
+    fn square(io: &IoBank, pins: u64, half: u64) -> Arc<Square> {
+        let bank = io.bank();
+        let function = bank.function(FUNCSEL_PWM);
+        let wave = Arc::new(Square {
+            bank: Arc::clone(bank),
+            function: Arc::clone(&function),
+            pins,
+            half,
+            asked: Mutex::new(Vec::new()),
+        });
+        bank.wave_source(Arc::downgrade(&wave) as Weak<dyn PinWave>);
+        bank.set_live(&function, pins, pins);
+        wave
+    }
+
+    #[test]
+    fn an_unobserved_waveform_is_asked_for_only_when_it_is_read() {
+        let io = io_bank0::with_pins(30);
+        let bank = io.bank();
+        let wave = square(&io, 1 << 4, 100);
+        mux(bank, 4, FUNCSEL_PWM);
+        wave.asked.lock().clear();
+        // Time passes and nothing is scheduled or asked.
+        assert_eq!(Device::next_event_tick(&io), None);
+        Device::advance_to(&io, 150);
+        assert!(wave.asked.lock().is_empty());
+        // A read gets the level of its own instant; a debug read asks
+        // nothing and changes nothing.
+        assert_eq!(bank.inputs(MemAttrs::DEBUG) & (1 << 4), 0);
+        assert!(wave.asked.lock().is_empty());
+        assert_eq!(bank.inputs(A) & (1 << 4), 1 << 4);
+        assert_eq!(*wave.asked.lock(), [(150, 1 << 4)]);
+        Device::advance_to(&io, 210);
+        assert_eq!(rd(&**bank, 4 * 8) & STATUS_INFROMPAD, 0);
+        assert_eq!(Device::next_event_tick(&io), None);
+    }
+
+    #[test]
+    fn an_observed_waveform_delivers_each_edge_on_its_tick() {
+        // A wire on the pin, an enabled interrupt and a client that samples
+        // it each make the pin observed.
+        #[derive(Debug, Default)]
+        struct Sampler(AtomicU64);
+        impl PinClient for Sampler {
+            fn inputs_changed(&self, _inputs: u64, _changed: u64) {}
+            fn observed(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        let io = io_bank0::with_pins(30);
+        let bank = io.bank();
+        let wave = square(&io, 1 << 4 | 1 << 6 | 1 << 8, 100);
+        for n in [4, 6, 8] {
+            mux(bank, n, FUNCSEL_PWM);
+        }
+        let function = bank.function(FUNCSEL_PWM);
+        assert_eq!(function.watched(), 0);
+
+        let pin4 = probe(&io, "gpio4");
+        assert_eq!(function.watched(), 1 << 4);
+        assert_eq!(Device::next_event_tick(&io), Some(100));
+        Device::advance_to(&io, 99);
+        assert!(!pin4.high());
+        Device::advance_to(&io, 100);
+        assert!(pin4.high());
+        assert_eq!(Device::next_event_tick(&io), Some(200));
+
+        // An interrupt enabled on GP6: its edges latch as they happen.
+        let irq0 = probe(&io, "irq0");
+        wr(&**bank, PROC0_INTE0, 0b1000 << 24);
+        assert_eq!(function.watched(), 1 << 4 | 1 << 6);
+        assert!(!irq0.high(), "GP6 was low and is: no edge yet");
+        Device::advance_to(&io, 200);
+        assert!(!pin4.high() && !irq0.high());
+        Device::advance_to(&io, 300);
+        assert!(irq0.high(), "the rising edge at 300");
+        assert_eq!(rd(&**bank, INTR0) & (0b1000 << 24), 0b1000 << 24);
+        wr(&**bank, PROC0_INTE0, 0);
+        assert_eq!(function.watched(), 1 << 4);
+
+        // A client that starts sampling GP8.
+        let sampler = Arc::new(Sampler::default());
+        bank.watch(Arc::downgrade(&sampler) as Weak<dyn PinClient>, 1 << 8);
+        sampler.0.store(1 << 8, Ordering::Relaxed);
+        bank.observation_changed();
+        assert_eq!(function.watched(), 1 << 4 | 1 << 8);
+        wave.asked.lock().clear();
+        Device::advance_to(&io, 400);
+        assert_eq!(*wave.asked.lock(), [(400, 1 << 4 | 1 << 8)]);
+        assert_eq!(bank.inputs_now() & (1 << 8), 0);
+
+        // Muxed away, the pin is no longer the wave's and no event is owed.
+        wr(&**bank, 4 * 8 + CTRL, FUNCSEL_NULL);
+        sampler.0.store(0, Ordering::Relaxed);
+        bank.observation_changed();
+        assert_eq!(Device::next_event_tick(&io), None);
+    }
+
+    #[test]
+    fn a_held_pin_and_the_banks_place_in_time_are_in_the_snapshot() {
+        let saved = io_bank0::with_pins(30);
+        sio_pin(saved.bank(), 7);
+        saved.bank().set_external(7, Some(true));
+        Device::advance_to(&saved, 1234);
+        let restored = io_bank0::with_pins(30);
+        crate::dev::rp2::round_trip(&saved, &restored);
+        assert_eq!(Device::current_tick(&restored), 1234);
+        // Still held: the pull-down does not win it back, and nothing about
+        // being restored is an edge.
+        wr(&**restored.bank(), INTR0, 0xcccc_cccc);
+        restored.bank().refresh(true);
+        assert_eq!(restored.bank().inputs(A) & (1 << 7), 1 << 7);
+        assert_eq!(rd(&**restored.bank(), INTR0) & 0xcccc_cccc, 0);
+        restored.bank().set_external(7, None);
+        assert_eq!(restored.bank().inputs(A) & (1 << 7), 0);
     }
 
     const CTRL: u64 = 4;

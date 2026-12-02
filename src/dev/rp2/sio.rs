@@ -180,8 +180,20 @@ impl GpioPort {
     /// `GPIO_IN` and `GPIO_HI_IN`.
     #[must_use]
     pub fn inputs(&self) -> u64 {
-        u64::from(self.regs.gpio_in(false, MemAttrs::DEFAULT))
-            | u64::from(self.regs.gpio_in(true, MemAttrs::DEFAULT)) << 32
+        self.inputs_as(RequesterId::ANONYMOUS)
+    }
+
+    /// `GPIO_IN` and `GPIO_HI_IN`, as the processor whose accesses carry
+    /// `requester` reads them: a pin with a waveform on it that nobody
+    /// observes is read at that processor's own instant
+    /// ([`pins`](super::pins), "Waveforms").
+    #[must_use]
+    pub fn inputs_as(&self, requester: RequesterId) -> u64 {
+        let attrs = MemAttrs {
+            requester,
+            ..MemAttrs::DEFAULT
+        };
+        u64::from(self.regs.gpio_in(false, attrs)) | u64::from(self.regs.gpio_in(true, attrs)) << 32
     }
 }
 

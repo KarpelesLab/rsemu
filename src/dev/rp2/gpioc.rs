@@ -85,6 +85,7 @@ use alloc::vec::Vec;
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
 use crate::core::error::Result;
 use crate::core::props::{Props, ValueKind};
+use crate::core::space::RequesterId;
 use crate::core::sync::{LockRank, Mutex};
 use crate::dev::rp2::alias::AliasOp;
 use crate::dev::rp2::rcp::{Encoding, Form};
@@ -214,6 +215,19 @@ impl Shared {
     /// Execute one instruction. `data` is `Rt`, with `Rt2` in the high word
     /// for the two-register forms. `None` is UNDEFINED.
     fn execute(&self, e: Encoding, plain: bool, data: u64, secure: bool) -> Option<u64> {
+        self.execute_as(e, plain, data, secure, RequesterId::ANONYMOUS)
+    }
+
+    /// [`Shared::execute`] for the processor whose accesses carry
+    /// `requester`, which is where a read of the pins is made from.
+    fn execute_as(
+        &self,
+        e: Encoding,
+        plain: bool,
+        data: u64,
+        secure: bool,
+        requester: RequesterId,
+    ) -> Option<u64> {
         if !plain {
             return None;
         }
@@ -267,7 +281,7 @@ impl Shared {
                 let word = match group {
                     0 => port.read(false),
                     1 => port.read(true),
-                    _ => port.inputs(),
+                    _ => port.inputs_as(requester),
                 };
                 match select {
                     Select::Lo => word & LO,
@@ -303,7 +317,13 @@ mod port {
                 crm: insn.crm,
                 crd: insn.crd,
             };
-            match Shared::execute(self, encoding, !insn.two, access.data, access.secure) {
+            match self.execute_as(
+                encoding,
+                !insn.two,
+                access.data,
+                access.secure,
+                access.requester,
+            ) {
                 Some(value) => CpResult::Done(value),
                 None => CpResult::Undefined,
             }

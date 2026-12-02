@@ -190,6 +190,13 @@
 //!   its neighbours.
 //! * DREQ as a handshake: `tx-dreq`/`rx-dreq` are the levels "not full" and
 //!   "not empty".
+//! * Which pins a program samples is read off its instructions
+//!   (`Core::sampled_pins`): those are the pins on which another
+//!   peripheral's waveform — a PWM output, a UART's TX — is delivered edge
+//!   by edge, each on its own clk_sys cycle, while a state machine is
+//!   enabled ([`PinClient::observed`]). An instruction that reaches a state
+//!   machine by `OUT EXEC`, `MOV EXEC` or `SMx_INSTR` is not in the memory
+//!   to be read, and samples such a waveform as of its last delivered edge.
 //! * A net that resolves itself and has no wire back into the pin
 //!   ([`pins`](super::pins)): the bank learns of its level only when asked,
 //!   so a state machine waiting on such a pin is not woken by it.
@@ -243,7 +250,9 @@ use crate::dev::rp2::pins::{PIN_BANK, PinBank, PinClient, PinFunction};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
 use crate::machine::{BindCtx, Instance};
 
-use engine::{BLOCKS, Block, Core, LINE_IRQ, LINE_RX_DREQ, LINE_TX_DREQ, NEVER, Outputs, SMS, Stop};
+use engine::{
+    BLOCKS, Block, Core, LINE_IRQ, LINE_RX_DREQ, LINE_TX_DREQ, NEVER, Outputs, SMS, Stop, TXF0,
+};
 
 const CLASS_NAME: &str = "rp.pio";
 /// 2: the chunk begins with whether the block is held in reset
@@ -347,6 +356,9 @@ pub struct Group {
     /// At [`LockRank::LEAF`]: held to clone a handle out, never across a
     /// drive.
     io: Mutex<Io>,
+    /// The pins the enabled programs sample (`Core::sampled_pins`), as last
+    /// worked out. Derived.
+    sampled: AtomicU64,
 }
 
 impl fmt::Debug for Group {
@@ -378,6 +390,7 @@ impl Group {
             next_event: AtomicU64::new(NEVER),
             lazy: LazyLink::new(),
             io: Mutex::with_rank(LockRank::LEAF, Io::default()),
+            sampled: AtomicU64::new(0),
         })
     }
 
@@ -389,6 +402,22 @@ impl Group {
         match self.next_event.load(Ordering::Relaxed) {
             NEVER => None,
             at => Some(at),
+        }
+    }
+
+    /// Work out again which pins the enabled programs sample. Returns
+    /// whether that changed: the bank is then owed a
+    /// [`PinBank::observation_changed`], once the lock is released.
+    fn resample(&self, g: &Guarded) -> bool {
+        let sampled = u64::from(g.core.sampled_pins());
+        self.sampled.swap(sampled, Ordering::AcqRel) != sampled
+    }
+
+    /// Tell the bank the sampled pins changed. Called with **no lock held**.
+    fn reobserve(&self) {
+        let bank = self.io.lock().bank.clone();
+        if let Some(bank) = bank {
+            bank.observation_changed();
         }
     }
 
@@ -604,13 +633,18 @@ impl Group {
 
     fn write(&self, b: usize, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) {
         self.sync(attrs);
-        {
+        let resampled = {
             let mut g = self.state.lock();
             g.core.write(b, offset, wdata, op);
             g.invalidate();
             self.republish(&mut g);
-        }
+            // A FIFO push changes no program; everything else might.
+            !(TXF0..TXF0 + 4 * SMS as u64).contains(&offset) && self.resample(&g)
+        };
         self.deliver();
+        if resampled {
+            self.reobserve();
+        }
         self.settle();
     }
 
@@ -727,6 +761,10 @@ impl PinClient for Group {
         g.invalidate();
         self.republish(&mut g);
     }
+
+    fn observed(&self) -> u64 {
+        self.sampled.load(Ordering::Acquire)
+    }
 }
 
 /// One block's register window onto whichever group it is in.
@@ -758,13 +796,17 @@ impl Window {
         // The tick is the group's cursor in its domain, the pin levels are
         // the outside world's, and both stay.
         let group = self.group();
-        {
+        let resampled = {
             let mut g = group.state.lock();
             g.core.reset_block(self.index);
             g.invalidate();
             group.republish(&mut g);
-        }
+            group.resample(&g)
+        };
         group.deliver();
+        if resampled {
+            group.reobserve();
+        }
     }
 }
 
@@ -961,6 +1003,8 @@ impl Device for Pio {
                 beyond: ahead.then_some(beyond),
             });
             group.republish(&mut g);
+            // Derived, and asked for by the bank once every block is back.
+            let _ = group.resample(&g);
         }
         group.deliver();
         Ok(())

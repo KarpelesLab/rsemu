@@ -60,7 +60,11 @@ use crate::machine::validate::{ClassSchema, PortDir};
 const CLASS_NAME: &str = "rp.io-qspi";
 /// 2: the chunk begins with whether the block is held in reset
 /// ([`ResetInput::save`](super::resetin::ResetInput::save)).
-const STATE_VERSION: u32 = 2;
+/// 3: the chunk ends with the pins an embedder holds and the levels it holds
+/// them at ([`PinBank::set_external`]), the pins a board pulls up, the
+/// bank's place in its clock domain, and what each peripheral function last
+/// presented to the mux.
+const STATE_VERSION: u32 = 3;
 
 /// The pins' port names, in pin order.
 pub const PIN_NAMES: [&str; 8] = ["dp", "dm", "sclk", "ss", "sd0", "sd1", "sd2", "sd3"];

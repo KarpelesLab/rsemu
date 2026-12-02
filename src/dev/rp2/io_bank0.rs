@@ -22,11 +22,20 @@
 //! says what is not modelled; `rp.pads` and `rp.sio` reach this bank by
 //! naming this object.
 //!
+//! Given a clock — clk_sys — the block is also where the *time* of a pin is
+//! kept: a peripheral whose output is a waveform (a PWM slice, a UART's TX)
+//! has each edge put on its own cycle for as long as something observes the
+//! pin, which a `wire` on it is one way of doing ([`pins`](super::pins),
+//! "Waveforms"). Without a clock the pins carry levels only.
+//!
 //! ```text
-//! object io_bank0 "rp.io-bank0" { }
+//! object io_bank0 "rp.io-bank0" { clock = clk_sys }
 //! map mem 0x40028000 size 0x4000 = io_bank0
 //! wire io_bank0.irq0 -> cpu0.irq21
 //! wire io_bank0.irq1 -> cpu1.irq21
+//!
+//! # A jumper: what GP2 drives, GP3 reads.
+//! wire io_bank0.gpio2 -> io_bank0.gpio3
 //!
 //! # An LED, or anything else that only listens: the pin drives.
 //! wire io_bank0.gpio25 -> led.in
@@ -63,7 +72,11 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 const CLASS_NAME: &str = "rp.io-bank0";
 /// 2: the chunk begins with whether the block is held in reset
 /// ([`ResetInput::save`](super::resetin::ResetInput::save)).
-const STATE_VERSION: u32 = 2;
+/// 3: the chunk ends with the pins an embedder holds and the levels it holds
+/// them at ([`PinBank::set_external`]), the pins a board pulls up, the
+/// bank's place in its clock domain, and what each peripheral function last
+/// presented to the mux.
+const STATE_VERSION: u32 = 3;
 
 /// How many user GPIOs an RP2350A (QFN-60) bonds out.
 pub const RP2350A_PINS: usize = 30;

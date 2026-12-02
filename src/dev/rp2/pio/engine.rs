@@ -1177,6 +1177,67 @@ impl Core {
         }
     }
 
+    /// The GPIOs an enabled state machine's program can sample: one bit per
+    /// pin named by a `JMP PIN`, a `WAIT` on a GPIO or a mapped pin, an
+    /// `IN PINS` or a `MOV` from `PINS` anywhere in its block's instruction
+    /// memory, through that state machine's `IN_BASE`, `IN_COUNT` and
+    /// `JMP_PIN`. A superset — the whole memory is read for each enabled
+    /// state machine, since nothing says which words are whose — and it
+    /// misses only an instruction that arrives by `OUT EXEC`/`MOV EXEC` or
+    /// through `SMx_INSTR`, which samples the pins as they were last told.
+    ///
+    /// These are the pins whose edges the group has to be given one by one
+    /// ([`PinClient::observed`](crate::dev::rp2::pins::PinClient::observed)).
+    pub(super) fn sampled_pins(&self) -> u32 {
+        let mut pins = 0u32;
+        for block in &self.blocks {
+            if !block.present || block.enable == 0 {
+                continue;
+            }
+            for (n, sm) in block.sm.iter().enumerate() {
+                if block.enable & (1 << n) == 0 {
+                    continue;
+                }
+                let base = (sm.pinctrl >> 15) & 0x1f;
+                let count = match sm.shiftctrl & 0x1f {
+                    0 => 32,
+                    count => count,
+                };
+                // The first `bits` IN-mapped pins.
+                let mapped = |bits: u32| -> u32 {
+                    let low = match bits.min(count) {
+                        32 => u32::MAX,
+                        bits => (1u32 << bits) - 1,
+                    };
+                    low.rotate_left(base)
+                };
+                for instr in block.instr {
+                    let instr = u32::from(instr);
+                    let index = instr & 0x1f;
+                    match instr >> 13 {
+                        // JMP PIN.
+                        0b000 if (instr >> 5) & 7 == 0b110 => pins |= 1 << sm.jmp_pin(),
+                        // WAIT GPIO, PIN, JMPPIN.
+                        0b001 => match (instr >> 5) & 3 {
+                            0b00 => pins |= 1 << index,
+                            0b01 => pins |= 1u32.rotate_left(base + index),
+                            0b11 => pins |= 1u32.rotate_left(sm.jmp_pin() + (index & 3)),
+                            _ => {}
+                        },
+                        // IN PINS, n.
+                        0b010 if (instr >> 5) & 7 == 0 => {
+                            pins |= mapped(if index == 0 { 32 } else { index });
+                        }
+                        // MOV dst, PINS.
+                        0b101 if instr & 7 == 0 => pins |= mapped(32),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        pins
+    }
+
     // -- inputs -------------------------------------------------------------
 
     /// The pins are at `raw`, and have been for long enough to be through
