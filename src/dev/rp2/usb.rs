@@ -26,10 +26,11 @@
 //! socket. In device mode the block **plugs itself into that port** while its
 //! pull-up is on, and whatever calls the bus's transaction methods — a host
 //! controller, a test, [`bus::usb::host`](crate::bus::usb::host) — is the
-//! host. **Host mode is not built yet** ([`host`]): selecting it takes the
-//! device off the bus and nothing more. With nothing else on the bus the
-//! firmware sees what an unplugged board sees: no bus reset, no `SOF`, and
-//! the suspend that an idle bus is.
+//! host. In host mode it is that port's host, and drives whatever a machine
+//! file or a test put there ([`host`] has that half). With nothing else on
+//! the bus the firmware sees what an unplugged board sees: no bus reset, no
+//! `SOF`, and the suspend that an idle bus is — or, as a host, an empty
+//! socket.
 //!
 //! # The dual-port RAM
 //!
@@ -45,7 +46,9 @@
 //!
 //! Offsets `0x100`–`0xfff` are therefore a real RAM region laid over the
 //! aperture — a load or store there is a memory access, not a device call —
-//! and only the first 256 bytes, the control words, are calls.
+//! and only the first 256 bytes, the control words, are calls. That is also
+//! what lets host mode send the next packet of a transfer on the write that
+//! arms its buffer, with nothing polling.
 //!
 //! # Device mode
 //!
@@ -117,8 +120,6 @@
 //!
 //! # Not modelled
 //!
-//! * **Host mode.** `SIE_CTRL.START_TRANS`, `INT_EP_CTRL`, `ADDR_ENDPn`,
-//!   `NAK_POLL` and `SOF_WR` are storage, and `SIE_STATUS.SPEED` reads zero.
 //! * Line-level faults: `RX_TIMEOUT`, `RX_OVERFLOW`, `BIT_STUFF_ERROR`,
 //!   `CRC_ERROR` and `EP_TX_ERROR` never set in device mode, and
 //!   `DEV_SM_WATCHDOG` never fires. `SM_STATE` reads idle.
@@ -168,7 +169,8 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 mod host;
 
 const CLASS_NAME: &str = "rp.usb";
-const STATE_VERSION: u32 = 1;
+/// 2: the host engine's state follows the device side's.
+const STATE_VERSION: u32 = 2;
 
 /// How many bytes of dual-port RAM there are.
 pub const DPRAM_BYTES: u64 = 0x1000;
@@ -1828,8 +1830,8 @@ impl Instance for Usb {
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "RP2350 USB controller: a full-speed device on a USB bus, with its dual-port RAM, \
-              double buffering, suspend and every interrupt source",
+    summary: "RP2350 USB controller: a full-speed device on a USB bus or the host of one, with \
+              its dual-port RAM, double buffering, suspend and every interrupt source",
     properties: &[
         PropertySpec {
             name: "bus",
@@ -1888,5 +1890,7 @@ pub fn schemas() -> Vec<ClassSchema> {
     ]
 }
 
+#[cfg(test)]
+mod host_tests;
 #[cfg(test)]
 mod tests;

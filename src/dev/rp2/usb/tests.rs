@@ -920,3 +920,36 @@ fn the_class_builds_from_properties_and_refuses_what_it_does_not_know() {
             .is_err()
     );
 }
+
+/// The whole RAM through an address space, as the CPU reaches it: the boot
+/// ROM's 16-bit accesses to one half of a buffer control word, and the
+/// buffers as memory.
+#[test]
+fn the_ram_through_an_address_space_is_control_words_and_plain_memory() {
+    use crate::core::space::{AddressSpace, Perms};
+    use crate::core::value::Width;
+    const BASE: u64 = 0x5010_0000;
+    let dev = dev();
+    let space = AddressSpace::new("mem", 32);
+    space.topology().map(ram(&dev), BASE).unwrap();
+    let rd = |addr: u64, width| space.read(addr, width, MemAttrs::DEFAULT).unwrap();
+    let wr = |addr: u64, width, value: u64| {
+        space.write(addr, width, value, MemAttrs::DEFAULT).unwrap();
+    };
+    // `_usb_buf_ctrl_narrow`: the upper half of endpoint 1's OUT word.
+    wr(BASE + 0x8c, Width::U32, 0x1111_2222);
+    wr(BASE + 0x8e, Width::U16, 0xabcd);
+    assert_eq!(rd(BASE + 0x8c, Width::U32), 0xabcd_2222);
+    assert_eq!(ctl(&dev, 0x8c), 0xabcd_2222);
+    assert_eq!(rd(BASE + 0x8d, Width::U8), 0x22);
+    // The buffers are memory: the ROM's stack and workspace are not calls.
+    wr(BASE + 0xffc, Width::U32, 0xdead_beef);
+    assert_eq!(rd(BASE + 0xffe, Width::U16), 0xdead);
+    assert_eq!(buffer(&dev, 0xffc, 4), 0xdead_beefu32.to_le_bytes());
+    assert!(
+        space
+            .direct_span(BASE + 0x100, 0xf00, Perms::READ)
+            .is_some()
+    );
+    assert!(space.direct_span(BASE, 0x100, Perms::READ).is_none());
+}

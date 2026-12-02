@@ -95,6 +95,15 @@ pico_enable_stdio_uart(usb_cdc 1)
 pico_enable_stdio_usb(usb_cdc 1)
 pico_add_extra_outputs(usb_cdc)
 
+# tests/rp2350_usb_host.rs: the same controller as a host — TinyUSB's host
+# stack and its HID class driver, configured by usb_host/tusb_config.h.
+add_executable(usb_host usb_host.c)
+target_include_directories(usb_host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/usb_host)
+target_link_libraries(usb_host pico_stdlib tinyusb_host)
+pico_enable_stdio_uart(usb_host 1)
+pico_enable_stdio_usb(usb_host 0)
+pico_add_extra_outputs(usb_host)
+
 # benches/rp2350_realtime.rs: one executable per firmware shape it times
 # (perf.c says which is which).
 foreach(shape sleep:1 pwm:2 busy:3 compute:4 pingpong:5 dual:6)

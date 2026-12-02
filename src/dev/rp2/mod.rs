@@ -37,7 +37,7 @@
 //! | [`sysctl`] | `rp.psm`, `rp.accessctrl`, `rp.busctrl`, `rp.tbman`, `rp.glitch-detector` | the small system-control blocks: storage with masks, the ACCESSCTRL password, a PSM `DONE` that follows `FRCE_OFF` |
 //! | [`sysinfo`] | `rp.sysinfo` | `CHIP_ID`, `PACKAGE_SEL`, `PLATFORM`, `GITREF_RP2350` |
 //! | [`trng`] | `rp.trng` | the TRNG: timed 192-bit collections from a seeded generator, `BUSY`/`VALID`/`ISR`, the interrupt |
-//! | [`usb`] | `rp.usb` | the USB controller: a full-speed device on a USB bus, its dual-port RAM, double buffering, suspend and every interrupt source |
+//! | [`usb`] | `rp.usb` | the USB controller: a full-speed device on a USB bus or the host of one, its dual-port RAM, double buffering, the host's `EPX` and interrupt endpoints, suspend and every interrupt source |
 //! | [`uart`] | `rp.uart` | UART0/UART1: the PL011 model (`dev::arm::pl011`) behind the bus interposer that turns alias writes into read-modify-writes |
 //! | [`spi`] | `rp.spi` | SPI0/SPI1: a PL022 master on an SPI bus, with timed frames, GPIO or `SSPFSS` chip select and DMA requests |
 //! | [`pio`] | `rp.pio` | PIO0–PIO2: twelve cycle-exact state machines in one lazily advanced group, their FIFOs and IRQ flags, driving and reading the pins through the function mux |
@@ -63,7 +63,7 @@
 //! `no_std + alloc`, no `unsafe`, no dependencies. [`qmi`] and [`spi`] are
 //! masters on [`crate::bus::spi`] and [`i2c`] on [`crate::bus::i2c`], which is
 //! why the feature brings `bus-spi` and `bus-i2c`; [`usb`] is a device on
-//! [`crate::bus::usb`], which is why it brings `bus-usb`.
+//! [`crate::bus::usb`], or its host, which is why it brings `bus-usb`.
 
 pub mod alias;
 pub mod clksrc;

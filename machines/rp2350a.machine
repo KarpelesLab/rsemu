@@ -263,7 +263,15 @@ machine "rp2350a" {
   # else is on the bus here, so firmware sees an unplugged Pico 2: no bus
   # reset, and the suspend an idle bus is. `vbus-detect` is left unwired, as
   # on the board: firmware forces VBUS detect through USB_PWR.
-  # See src/dev/rp2/usb.rs.
+  #
+  # Firmware that makes the controller a host (TinyUSB's host stack) drives
+  # the same port, and a board built on this one plugs a device into it:
+  #
+  #   object mouse "usb.mouse" { bus = "usb", port = 0, speed = "full" }
+  #
+  # Full or low speed only: the PHY is USB 1.1, and a high-speed-only device
+  # reads as an empty socket. tests/rp2350_usb_host.rs plugs one in.
+  # See src/dev/rp2/usb.rs and src/dev/rp2/usb/host.rs.
   object usbctrl "rp.usb" { clock = clk_usb, clocks = "clocks", bus = "usb", port = 0 }
 
   # ---------------------------------------------------------------------
