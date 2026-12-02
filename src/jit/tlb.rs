@@ -1044,11 +1044,7 @@ pub fn executable_run(space: &AddressSpace, phys: u64) -> Option<(u64, u64)> {
 /// narrower takes the slow path, where the real check lives.
 #[inline]
 fn permissive(c: AccessConstraints) -> bool {
-    c.min == Width::U8
-        && c.max == Width::U64
-        && !c.natural_alignment
-        && !c.secure_only
-        && !c.privileged_only
+    c.min == Width::U8 && c.max == Width::U64 && !c.natural_alignment && c.any_master()
 }
 
 #[cfg(test)]

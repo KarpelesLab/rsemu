@@ -672,8 +672,7 @@ impl MemOps for Registers {
             natural_alignment: true,
             endian: Endian::Little,
             allow_bulk: false,
-            secure_only: false,
-            privileged_only: false,
+            masters: crate::core::space::Masters::ALL,
             drives_data_bus: true,
         }
     }
