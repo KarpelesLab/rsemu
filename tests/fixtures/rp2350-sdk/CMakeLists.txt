@@ -99,6 +99,14 @@ pico_enable_stdio_uart(usb_cdc 1)
 pico_enable_stdio_usb(usb_cdc 1)
 pico_add_extra_outputs(usb_cdc)
 
+# tests/rp2350_bootsel.rs: firmware that reboots into the ROM's USB
+# bootloader through the ROM's `reboot` function.
+add_executable(bootsel bootsel.c)
+target_link_libraries(bootsel pico_stdlib)
+pico_enable_stdio_uart(bootsel 1)
+pico_enable_stdio_usb(bootsel 0)
+pico_add_extra_outputs(bootsel)
+
 # tests/rp2350_usb_host.rs: the same controller as a host — TinyUSB's host
 # stack and its HID class driver, configured by usb_host/tusb_config.h.
 add_executable(usb_host usb_host.c)
