@@ -25,7 +25,7 @@
 //! permission. One shared array would need the permission bits re-checked on
 //! every hit, which is most of the walk's cost back again.
 
-use crate::core::space::{AddressSpace, MemAttrs, MemResult, ReadCache};
+use crate::core::space::{AddressSpace, DirectSpan, MemAttrs, MemResult, ReadCache};
 use crate::core::value::Width;
 
 use super::csr::{Csrs, Priv, status};
@@ -804,6 +804,24 @@ impl Tlb {
         attrs: MemAttrs,
     ) -> MemResult<u64> {
         self.reads.read(space, phys, width, attrs)
+    }
+
+    /// The store behind the page holding physical address `phys`, as
+    /// [`Tlb::read_phys`] would resolve it for a read carrying `attrs`, or
+    /// `None` where that read goes to the space.
+    ///
+    /// A copy for a caller that reads the same page many times in a row and
+    /// would rather keep the answer than ask for it each time. It is good
+    /// for as long as the space's topology generation is the span's own
+    /// ([`DirectSpan::generation`]), which the caller checks before each
+    /// use, exactly as the cache does.
+    pub fn span_phys(
+        &mut self,
+        space: &AddressSpace,
+        phys: u64,
+        attrs: MemAttrs,
+    ) -> Option<DirectSpan> {
+        self.reads.span_at(space, phys, attrs.read_perm()).cloned()
     }
 
     /// Throw everything away.

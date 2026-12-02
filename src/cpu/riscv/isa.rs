@@ -724,6 +724,9 @@ struct Decoded {
     /// For a halfword, what [`expand`] made of it; `None` is "reserved".
     word: Option<u32>,
     /// For a word, the row [`decode`] found; `None` is "not an instruction".
+    /// For a halfword, the row [`decode_expanded`] finds for `word`, so that
+    /// an interpreter which asks about the halfword and then about what it
+    /// expanded to finds both answers in the one slot.
     insn: Option<&'static Insn>,
 }
 
@@ -830,17 +833,43 @@ impl DecodeCache {
     /// [`expand_with`], remembered.
     #[inline]
     pub fn expand_with(&mut self, half: u16, xlen: Xlen, zc: Zc) -> Option<u32> {
+        self.expand_decoded(half, xlen, zc).map(|(word, _)| word)
+    }
+
+    /// [`expand_with`], and [`decode_expanded`] of the word it makes,
+    /// remembered together: what a compressed instruction is, in one look.
+    ///
+    /// `None` for a reserved halfword; otherwise the expansion and the row
+    /// it decodes to, which is `None` when the expansion is no instruction
+    /// this width has. The pair is exactly what the two functions return one
+    /// after the other — both are pure, and the second is asked about what
+    /// the first answered — so remembering them in the halfword's slot
+    /// saves the second slot the word would have been looked up in.
+    #[inline]
+    pub fn expand_decoded(
+        &mut self,
+        half: u16,
+        xlen: Xlen,
+        zc: Zc,
+    ) -> Option<(u32, Option<&'static Insn>)> {
         let raw = u32::from(half);
         let slot = self.slot(raw, xlen, zc);
         if !(slot.asked == Asked::Half && slot.raw == raw) {
+            let word = expand_with(half, xlen, zc);
             *slot = Decoded {
                 raw,
                 asked: Asked::Half,
-                word: expand_with(half, xlen, zc),
-                insn: None,
+                word,
+                insn: match word {
+                    Some(word) => decode_expanded(word, xlen),
+                    None => None,
+                },
             };
         }
-        slot.word
+        match slot.word {
+            Some(word) => Some((word, slot.insn)),
+            None => None,
+        }
     }
 }
 

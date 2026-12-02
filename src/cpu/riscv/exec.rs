@@ -55,7 +55,9 @@
 use super::Timing;
 use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
 use crate::core::sched::Stops;
-use crate::core::space::{AccessPurpose, AddressSpace, BusLockGuard, MemAttrs, MonitorSlot};
+use crate::core::space::{
+    AccessPurpose, AddressSpace, BusLockGuard, DirectSpan, MemAttrs, MonitorSlot,
+};
 use crate::core::spin::Watch;
 use crate::core::sync;
 use crate::core::value::Width;
@@ -275,6 +277,16 @@ pub(super) struct Exec<'a> {
     /// The instruction posted an unblock signal (`h3.unblock`): the caller
     /// pulses the `unblock` output once the step is over.
     pub(super) unblock: bool,
+    /// The physical page the last word-at-a-time fetch came from, and the
+    /// store behind it as the read cache resolved it ([`Tlb::span_phys`]): a
+    /// copy of the cache's answer, so that the instructions which follow on
+    /// the same page read the store without asking the cache which of its
+    /// pages this is. Good for as long as the cache's own entry would be —
+    /// while the space's topology generation is the span's — and for a
+    /// fetch only, since the span was resolved for one. `u64::MAX`, which
+    /// is no page's address, when there is none.
+    fetch_page: u64,
+    fetch_span: Option<DirectSpan>,
 }
 
 /// Physical memory as the page-table walker sees it.
@@ -376,6 +388,8 @@ impl<'a> Exec<'a> {
             room: u64::MAX,
             spent: 0,
             unblock: false,
+            fetch_page: u64::MAX,
+            fetch_span: None,
         }
     }
 
@@ -1457,7 +1471,12 @@ impl<'a> Exec<'a> {
     /// instruction's length. The two halves are fetched separately because
     /// they may lie on different pages and the second one may be the half that
     /// faults.
-    fn fetch(&mut self) -> Result<(u32, u64, u64), Trap> {
+    ///
+    /// The fourth part is the row the word decodes to, when fetching it
+    /// already found that out: a compressed instruction's expansion and its
+    /// decode are remembered together ([`isa::DecodeCache::expand_decoded`]).
+    #[allow(clippy::type_complexity)]
+    fn fetch(&mut self) -> Result<(u32, u64, u64, Option<Option<&'static isa::Insn>>), Trap> {
         let pc = self.st.pc;
         // Without C, an instruction address with bit 1 set is misaligned; the
         // check belongs on the *jump*, so by the time a fetch happens the
@@ -1469,26 +1488,33 @@ impl<'a> Exec<'a> {
         if let Some(word) = word
             && isa::is_32bit(low)
         {
-            return Ok((word, u64::from(word), 4));
+            return Ok((word, u64::from(word), 4, None));
         }
         if !isa::is_32bit(low) {
             if !self.cfg.ext.c {
                 return Err(Trap::illegal(u64::from(low)));
             }
             let zc = self.cfg.ext.zc();
-            let expanded = match self.decode.as_deref_mut() {
-                Some(memo) => memo.expand_with(low, self.cfg.xlen, zc),
-                None => isa::expand_with(low, self.cfg.xlen, zc),
+            return match self.decode.as_deref_mut() {
+                Some(memo) => {
+                    let (word, insn) = memo
+                        .expand_decoded(low, self.cfg.xlen, zc)
+                        .ok_or(Trap::illegal(u64::from(low)))?;
+                    Ok((word, u64::from(low), 2, Some(insn)))
+                }
+                None => {
+                    let word = isa::expand_with(low, self.cfg.xlen, zc)
+                        .ok_or(Trap::illegal(u64::from(low)))?;
+                    Ok((word, u64::from(low), 2, None))
+                }
             };
-            let word = expanded.ok_or(Trap::illegal(u64::from(low)))?;
-            return Ok((word, u64::from(low), 2));
         }
         // The second half is two bytes on in the guest's address space,
         // which on RV32 wraps at 4 GiB (see `load`).
         let next = self.cfg.xlen.trunc(pc.wrapping_add(2));
         let high = self.read_once(next, Width::U16, Access::Fetch)? as u16;
         let word = u32::from(low) | (u32::from(high) << 16);
-        Ok((word, u64::from(word), 4))
+        Ok((word, u64::from(word), 4, None))
     }
 
     /// A Hazard3's fetch of the word at a 32-bit-aligned `pc`, as one bus
@@ -1515,10 +1541,39 @@ impl<'a> Exec<'a> {
             self.paid = true;
         }
         self.publish_position();
-        let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
-        let read = self.tlb.read_phys(self.space, phys, Width::U32, attrs);
+        // The page the last fetch came from is nearly always the page this
+        // one comes from: then the store is read where it was found, which
+        // is the read the cache would have made and the value it would have
+        // returned.
+        let kept = if phys & !PAGE_MASK == self.fetch_page
+            && let Some(span) = &self.fetch_span
+            && span.generation() == self.space.generation()
+        {
+            span.read_value(phys & PAGE_MASK, Width::U32)
+        } else {
+            None
+        };
+        let read = match kept {
+            Some(word) => Ok(word),
+            None => self.fetch_word_paged(phys),
+        };
         self.settle();
         read.ok().map(|word| word as u32)
+    }
+
+    /// The read of [`Exec::fetch_word`] from a page other than the last
+    /// one's, or under a new topology: through the hart's read cache, whose
+    /// answer for the page is kept for the fetches that follow.
+    #[inline(never)]
+    fn fetch_word_paged(&mut self, phys: u64) -> crate::core::space::MemResult<u64> {
+        let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
+        self.fetch_span = self.tlb.span_phys(self.space, phys, attrs);
+        self.fetch_page = if self.fetch_span.is_some() {
+            phys & !PAGE_MASK
+        } else {
+            u64::MAX
+        };
+        self.tlb.read_phys(self.space, phys, Width::U32, attrs)
     }
 
     /// Whether an instruction's extension is present in this configuration.
@@ -1807,16 +1862,20 @@ impl<'a> Exec<'a> {
     /// Fetch, decode and execute one instruction.
     #[allow(clippy::too_many_lines)]
     fn execute(&mut self) -> Result<(), Trap> {
-        let (word, encoding, len) = self.fetch()?;
+        let (word, encoding, len, decoded) = self.fetch()?;
         self.next_pc = self.this_pc.wrapping_add(len);
 
         // A word that was expanded from sixteen bits may be one of the
-        // `Zcmp` rows; one that was fetched as thirty-two may not.
-        let insn = match (self.decode.as_deref_mut(), len) {
-            (Some(memo), 2) => memo.decode_expanded(word, self.cfg.xlen),
-            (Some(memo), _) => memo.decode(word, self.cfg.xlen),
-            (None, 2) => isa::decode_expanded(word, self.cfg.xlen),
-            (None, _) => isa::decode(word, self.cfg.xlen),
+        // `Zcmp` rows; one that was fetched as thirty-two may not. The
+        // fetch of a sixteen-bit one has usually decoded it already.
+        let insn = match decoded {
+            Some(insn) => insn,
+            None => match (self.decode.as_deref_mut(), len) {
+                (Some(memo), 2) => memo.decode_expanded(word, self.cfg.xlen),
+                (Some(memo), _) => memo.decode(word, self.cfg.xlen),
+                (None, 2) => isa::decode_expanded(word, self.cfg.xlen),
+                (None, _) => isa::decode(word, self.cfg.xlen),
+            },
         }
         .ok_or(Trap::illegal(encoding))?;
         if !self.has(insn.ext) {
