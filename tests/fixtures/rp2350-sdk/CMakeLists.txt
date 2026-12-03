@@ -208,6 +208,16 @@ if(NOT PICO_PLATFORM STREQUAL "rp2350-riscv")
     pico_enable_stdio_uart(trustzone 1)
     pico_enable_stdio_usb(trustzone 0)
     pico_add_extra_outputs(trustzone)
+
+    # tests/rp2350_ns_view.rs: what Non-secure code is confined to — its
+    # granted pins through the SIO, the GPIO coprocessor, the IO and pad
+    # registers, the Non-secure SIO, and the memories ACCESSCTRL refuses it.
+    add_executable(ns_view ns_view.c ns_view_ns.S)
+    target_compile_options(ns_view PRIVATE -mcmse)
+    target_link_libraries(ns_view pico_stdlib hardware_exception hardware_dma)
+    pico_enable_stdio_uart(ns_view 1)
+    pico_enable_stdio_usb(ns_view 0)
+    pico_add_extra_outputs(ns_view)
 endif()
 
 # tests/rp2350_lowpower.rs: the DORMANT state on either oscillator, woken by
