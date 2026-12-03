@@ -2123,6 +2123,25 @@ mod tests {
         }
     }
 
+    /// A board whose cores ask to be coupled is refused rather than run
+    /// uncoupled in a threading mode that cannot couple them.
+    #[cfg(feature = "machine-rp2350a")]
+    #[test]
+    fn a_coupled_board_refuses_parallel_threading() {
+        let entry = machine("rp2350a").expect("shipped");
+        let mut options = build_options().unwrap();
+        for slot in entry.media {
+            options
+                .realize
+                .media
+                .insert(*slot, fixture(entry.name, slot));
+        }
+        options.realize.threading = Some(crate::core::sched::ThreadingMode::Parallel);
+        let err = crate::machine::build(entry.name, entry.source, &registry().unwrap(), &options)
+            .expect_err("parallel threading cannot couple the cores");
+        assert!(err.to_string().contains("interleave"), "{err}");
+    }
+
     /// Which chunks two snapshots of the same machine disagree about.
     fn differing_chunks(a: &[u8], b: &[u8]) -> Vec<String> {
         use crate::core::state::StateReader;
