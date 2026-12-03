@@ -68,6 +68,16 @@
 //!
 //! * `irq0`, `irq1` — `IRQn_INTS != 0`, where `INTS = (INTR | INTF) & INTE`
 //!   (NVIC 8 and 9).
+//! * `dreq0`…`dreq11` — `DREQ_PWM_WRAP0`…`11` (§12.6.4.1, requests 32–43):
+//!   a pulse, high and low again in one instant, at every wrap of the
+//!   slice, whether or not its interrupt is enabled. A DMA controller counts
+//!   the pulses ([`dma`](super::dma), "The DREQ seam"). A wrap is an event
+//!   only while a channel of the controller named by `dma` waits on that
+//!   slice's request ([`PulseDemand`]), so a fast slice nobody paces a
+//!   channel by costs what it always did; and a catch-up across several
+//!   wraps delivers that many pulses (the request counter saturates at 63).
+//!   Without `dma` every slice pulses, at whatever catch-up crosses its
+//!   wraps.
 //!
 //! # Pins
 //!
@@ -113,8 +123,6 @@
 //! * An edge on the B pin that no waveform event carried — the SIO moving
 //!   it — lands where the bank stands, which with two cores on one crystal
 //!   is the start of the scheduling round.
-//! * **The per-slice DREQs** (`DREQ_PWM_WRAP0`…`11`, a pulse per wrap) are
-//!   not exported. A DMA channel paced by one never gets a request.
 //! * While a slice is disabled its latched `TOP` and `CC` follow the
 //!   registers, so the first period after `pwm_init` + `pwm_set_enabled` has
 //!   the programmed length. The datasheet says only that the latches update
@@ -158,6 +166,7 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::dma::{PULSE_DEMAND, PulseDemand, PulseWaker};
 use crate::dev::rp2::pins::{FUNCSEL_PWM, PIN_BANK, PinBank, PinClient, PinFunction, PinWave};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
@@ -174,6 +183,20 @@ pub const SLICES: usize = 12;
 
 /// The interrupt outputs (`PWM_IRQ_WRAP_0`, `PWM_IRQ_WRAP_1`).
 pub const IRQ_PINS: [&str; 2] = ["irq0", "irq1"];
+
+/// The DMA request outputs, one per slice (`DREQ_PWM_WRAP0`…`11`).
+pub const DREQ_PINS: [&str; SLICES] = [
+    "dreq0", "dreq1", "dreq2", "dreq3", "dreq4", "dreq5", "dreq6", "dreq7", "dreq8", "dreq9",
+    "dreq10", "dreq11",
+];
+
+/// The request number of slice 0's `DREQ_PWM_WRAP0` (§12.6.4.1): where a
+/// DMA controller's [`PulseDemand`] has the slices' bits.
+const DREQ_BASE: u32 = 32;
+
+/// The most pulses one catch-up delivers on a request: a DMA channel's
+/// request counter saturates at 63 (§12.6.4.2), so more change nothing.
+const MAX_PULSES: u64 = 63;
 
 const SLICE_BYTES: u64 = 0x14;
 const SLICES_END: u64 = SLICE_BYTES * SLICES as u64;
@@ -546,9 +569,10 @@ impl State {
         (out, oe, (next != NO_EVENT).then_some(next))
     }
 
-    /// The next wrap that would raise a line.
-    fn next_event(&self) -> u64 {
-        let watched = (self.inte[0] | self.inte[1]) & !self.intr;
+    /// The next wrap that would raise a line, or pulse a request a DMA
+    /// channel is waiting on (`paced`, a bit per slice).
+    fn next_event(&self, paced: u32) -> u64 {
+        let watched = ((self.inte[0] | self.inte[1]) & !self.intr) | paced;
         let mut next = NO_EVENT;
         for (n, slice) in self.slice.iter().enumerate() {
             if watched & (1 << n) != 0 && slice.counting() {
@@ -562,6 +586,11 @@ impl State {
 struct Registers {
     state: Mutex<State>,
     irqs: Mutex<[Option<WireSource>; 2]>,
+    /// The per-slice DMA requests, at `WIRE` rank so they nest under
+    /// anything.
+    dreqs: Mutex<[Option<WireSource>; SLICES]>,
+    /// The DMA controller's demand for them, once bound (`dma`).
+    demand: Mutex<Option<Arc<PulseDemand>>>,
     /// The lock-free half of the lazy contract.
     tick: AtomicU64,
     next_event: AtomicU64,
@@ -596,7 +625,52 @@ impl fmt::Debug for Registers {
 impl Registers {
     fn republish(&self, state: &State) {
         self.tick.store(state.tick, Ordering::Relaxed);
-        self.next_event.store(state.next_event(), Ordering::Relaxed);
+        self.next_event
+            .store(state.next_event(self.paced()), Ordering::Relaxed);
+    }
+
+    /// The slices whose wrap a DMA channel is waiting on, a bit each: the
+    /// ones whose wraps have to be events. With no controller bound, none —
+    /// the requests still pulse, at whatever catch-up crosses a wrap.
+    fn paced(&self) -> u32 {
+        self.demand
+            .lock()
+            .as_ref()
+            .map_or(0, |d| (d.mask() >> DREQ_BASE) as u32 & SLICE_MASK)
+    }
+
+    /// Pulse each slice's request once per wrap it made since `before`
+    /// (each slice's [`Slice::wraps`]), for the slices a channel waits on —
+    /// or all of them, with no controller bound to say. Called with **no
+    /// lock held**.
+    fn pulse(&self, before: &[u64; SLICES]) {
+        let wired = self.dreqs.lock().clone();
+        if wired.iter().all(Option::is_none) {
+            return;
+        }
+        let paced = match self.demand.lock().as_ref() {
+            Some(d) => (d.mask() >> DREQ_BASE) as u32 & SLICE_MASK,
+            None => SLICE_MASK,
+        };
+        if paced == 0 {
+            return;
+        }
+        let after = self.state.lock().slice.map(|s| s.wraps);
+        for (n, line) in wired.iter().enumerate() {
+            let Some(line) = line else { continue };
+            if paced & (1 << n) == 0 {
+                continue;
+            }
+            for _ in 0..after[n].saturating_sub(before[n]).min(MAX_PULSES) {
+                line.set(Level::High);
+                line.set(Level::Low);
+            }
+        }
+    }
+
+    /// Each slice's wrap count, for [`Registers::pulse`] to compare with.
+    fn wraps(&self) -> [u64; SLICES] {
+        self.state.lock().slice.map(|s| s.wraps)
     }
 
     fn next_event_tick(&self) -> Option<u64> {
@@ -621,24 +695,30 @@ impl Registers {
     }
 
     fn advance_to(&self, tick: u64) {
-        let fired = {
+        let (fired, before) = {
             let mut state = self.state.lock();
             if tick <= state.tick {
                 return;
             }
             let elapsed = tick - state.tick;
             let intr = state.intr;
+            let before = state.slice.map(|s| s.wraps);
+            let mut wrapped = false;
             for n in 0..SLICES {
                 if state.slice[n].advance(elapsed) {
                     state.intr |= 1 << n;
+                    wrapped = true;
                 }
             }
             state.tick = tick;
             self.republish(&state);
-            state.intr != intr
+            (state.intr != intr, wrapped.then_some(before))
         };
         if fired {
             self.refresh_irq();
+        }
+        if let Some(before) = before {
+            self.pulse(&before);
         }
     }
 
@@ -687,6 +767,7 @@ impl Registers {
         // An edge happens where the bank that delivered it stands.
         self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
         self.advance_to(io.bank.tick());
+        let before = self.wraps();
         let (moved, fired) = {
             let mut state = self.state.lock();
             let intr = state.intr;
@@ -720,6 +801,7 @@ impl Registers {
         };
         if fired {
             self.refresh_irq();
+            self.pulse(&before);
         }
         if moved != 0 {
             self.kick(moved);
@@ -876,6 +958,20 @@ impl Registers {
     }
 }
 
+impl PulseWaker for Registers {
+    fn demand_rose(&self) {
+        // A channel has started waiting on a slice's wrap: the next one is
+        // an event now. Where the block stands is unchanged.
+        {
+            let state = self.state.lock();
+            self.republish(&state);
+        }
+        if let Some(handle) = self.lazy.handle() {
+            handle.event_moved();
+        }
+    }
+}
+
 impl PinWave for Registers {
     fn wave(&self, tick: u64, pins: u64) -> Option<u64> {
         let io = self.io()?;
@@ -966,8 +1062,11 @@ impl RegBlock for Registers {
             .handle()
             .and_then(|handle| handle.writer_tick(attrs.requester.0));
         let tick = self.tick.load(Ordering::Relaxed);
+        // `PH_ADV` can carry a counter through its wrap.
+        let before = self.wraps();
         self.write_register(offset, wdata, op, writer.map_or(tick, |w| w.max(tick)));
         self.refresh_irq();
+        self.pulse(&before);
         // The interrupt registers move no output.
         if offset < SLICES_END {
             let n = (offset / SLICE_BYTES) as usize;
@@ -987,6 +1086,9 @@ pub struct Pwm {
     region: RegionRef,
     /// The `io` property: the object whose pins the slices are on.
     io: Option<String>,
+    /// The `dma` property: the controller whose channels the per-slice
+    /// requests pace.
+    dma: Option<String>,
 }
 
 impl Pwm {
@@ -998,9 +1100,11 @@ impl Pwm {
     pub fn new(props: &Props) -> Result<Pwm> {
         let mut r = props.reader();
         let io = r.optional_link("io")?.map(|l| String::from(l.as_str()));
+        let dma = r.optional_link("dma")?.map(|l| String::from(l.as_str()));
         r.finish()?;
         Ok(Pwm {
             io,
+            dma,
             ..Pwm::default()
         })
     }
@@ -1075,6 +1179,16 @@ impl Pwm {
     pub fn wraps(&self, slice: usize) -> Option<u64> {
         self.with_slice(slice, |s| s.wraps)
     }
+
+    /// Pulse the per-slice requests for the channels of the controller
+    /// whose [`PulseDemand`] this is, and make each wrap one of them waits
+    /// on an event. What [`Instance::bind`] does with `dma`.
+    pub fn attach_demand(&self, demand: Arc<PulseDemand>) {
+        demand.watch(Arc::downgrade(&self.regs) as Weak<dyn PulseWaker>);
+        *self.regs.demand.lock() = Some(demand);
+        let state = self.regs.state.lock();
+        self.regs.republish(&state);
+    }
 }
 
 impl Default for Pwm {
@@ -1082,6 +1196,8 @@ impl Default for Pwm {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::RESET),
             irqs: Mutex::with_rank(LockRank::WIRE, [const { None }; 2]),
+            dreqs: Mutex::with_rank(LockRank::WIRE, [const { None }; SLICES]),
+            demand: Mutex::with_rank(LockRank::LEAF, None),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
@@ -1098,6 +1214,7 @@ impl Default for Pwm {
             regs,
             region,
             io: None,
+            dma: None,
         }
     }
 }
@@ -1195,10 +1312,20 @@ impl Device for Pwm {
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
+        if let Some(n) = DREQ_PINS.iter().position(|p| *p == port) {
+            // A pulse is a high and a low in one instant: between pulses
+            // the line is low.
+            source.set(Level::Low);
+            self.regs.dreqs.lock()[n] = Some(source);
+            return Ok(());
+        }
         let Some(i) = IRQ_PINS.iter().position(|p| *p == port) else {
             return Err(Error::Config {
                 at: port.to_string(),
-                message: format!("a PWM block drives {}", IRQ_PINS.join(" and ")),
+                message: format!(
+                    "a PWM block drives {}, and dreq0 to dreq11",
+                    IRQ_PINS.join(" and ")
+                ),
             });
         };
         self.regs.irqs.lock()[i] = Some(source);
@@ -1209,6 +1336,10 @@ impl Device for Pwm {
     fn announce(&self, port: &str) {
         if IRQ_PINS.contains(&port) {
             self.regs.refresh_irq();
+        } else if let Some(n) = DREQ_PINS.iter().position(|p| *p == port)
+            && let Some(line) = self.regs.dreqs.lock()[n].clone()
+        {
+            line.set(Level::Low);
         }
     }
 
@@ -1246,6 +1377,9 @@ impl Instance for Pwm {
             let bank = ctx.export_as::<PinBank>(path, PIN_BANK)?;
             self.attach(&bank);
         }
+        if let Some(path) = &self.dma {
+            self.attach_demand(ctx.export_as::<PulseDemand>(path, PULSE_DEMAND)?);
+        }
         Ok(())
     }
 }
@@ -1257,12 +1391,22 @@ pub static CLASS: DeviceClass = DeviceClass {
     summary: "RP2350 PWM: twelve slices counting clk_sys through 8.4 fractional dividers, \
               phase-correct mode, double-buffered TOP/CC, two wrap interrupts, the A/B outputs \
               and the B input on the pins",
-    properties: &[PropertySpec {
-        name: "io",
-        kind: ValueKind::Link,
-        required: false,
-        summary: "the rp.io-bank0 object whose pins the slices are on (default: no pins)",
-    }],
+    properties: &[
+        PropertySpec {
+            name: "io",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.io-bank0 object whose pins the slices are on (default: no pins)",
+        },
+        PropertySpec {
+            name: "dma",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.dma whose channels the per-slice wrap requests pace: a wrap a \
+                      channel waits on is then an event (default: the requests pulse at \
+                      whatever catch-up crosses a wrap)",
+        },
+    ],
     construct: |props| Ok(Box::new(Pwm::new(props)?)),
 };
 
@@ -1290,11 +1434,12 @@ pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = resetin::port(
         ClassSchema::new(CLASS_NAME)
             .prop(PropSchema::new("io", ValueKind::Link))
+            .prop(PropSchema::new("dma", ValueKind::Link))
             .region("")
             .region("regs"),
     );
-    for pin in IRQ_PINS {
-        schema = schema.port(pin, PortDir::Out);
+    for pin in IRQ_PINS.iter().chain(DREQ_PINS.iter()) {
+        schema = schema.port(*pin, PortDir::Out);
     }
     vec![schema]
 }
@@ -1325,6 +1470,64 @@ mod tests {
 
     fn slice(n: u64, reg: u64) -> u64 {
         n * SLICE_BYTES + reg
+    }
+
+    /// Counts the rising edges a wire delivers.
+    #[derive(Debug, Default)]
+    struct Edges(crate::core::sync::AtomicU32);
+
+    impl crate::core::wire::WireSink for Edges {
+        fn set_level(&self, _src: WireId, _line: u32, level: Level) {
+            if level.is_high() {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrap_a_dma_channel_waits_on_is_an_event_and_a_pulse() {
+        use crate::core::device::Export;
+        use crate::core::wire::{Wire, WireIdAllocator, WireSink};
+        use crate::dev::rp2::dma::Dma;
+        let dev = Pwm::default();
+        let dma = Dma::default();
+        let Some(Export::Opaque(demand)) = Device::export(&dma, PULSE_DEMAND) else {
+            panic!("a DMA controller publishes its demand");
+        };
+        dev.attach_demand(demand.downcast::<PulseDemand>().unwrap());
+        let edges = Arc::new(Edges::default());
+        let ids = WireIdAllocator::new();
+        let id = ids.alloc();
+        let wire = Wire::builder()
+            .source(id)
+            .sink(Arc::clone(&edges) as Arc<dyn WireSink>, 0)
+            .build_shared();
+        dev.connect("dreq1", WireSource::new(wire, id)).unwrap();
+        // Slice 1 wraps every 100 cycles, and nobody is waiting on it: no
+        // event, and its request is quiet.
+        write(&dev, slice(1, TOP), 99);
+        write(&dev, SET + slice(1, CSR), CSR_EN);
+        assert_eq!(Device::next_event_tick(&dev), None);
+        run(&dev, 1000);
+        assert_eq!(edges.0.load(Ordering::Relaxed), 0);
+        // A channel paced by DREQ_PWM_WRAP1 (33) is triggered: the next wrap
+        // is an event, and each wrap a pulse.
+        let region = dma.region("").unwrap();
+        let crate::core::space::RegionKind::Io(regs) = region.kind() else {
+            panic!("an I/O region");
+        };
+        let w = |offset: u64, value: u32| {
+            regs.write(offset, &value.to_le_bytes(), MemAttrs::DEFAULT)
+                .unwrap();
+        };
+        w(0x08, 4);
+        w(0x0c, 1 | (33 << 17));
+        let now = Device::current_tick(&dev);
+        assert_eq!(Device::next_event_tick(&dev), Some(now + 100));
+        run(&dev, 100);
+        assert_eq!(edges.0.load(Ordering::Relaxed), 1);
+        run(&dev, 250);
+        assert_eq!(edges.0.load(Ordering::Relaxed), 3, "one a wrap");
     }
 
     #[test]

@@ -130,6 +130,30 @@
 //! peripheral that is always ready and exports no pin — `DREQ_SHA256` (54)
 //! on an RP2350, whose accelerator here hashes inside the write.
 //!
+//! **The PWM's requests are pulses.** `DREQ_PWM_WRAP0`…`11` (32–43) pulse
+//! once per wrap and no transfer to the slice ends the pulse, so no level
+//! could stand for them. For those twelve the pin is counted as the silicon
+//! counts every request (§12.6.4.2, "Each 1-clock pulse on the dreq signal
+//! increments this counter"): each rising edge adds one to the request
+//! counter of every active channel that selects it, saturating at 63, and a
+//! transfer spends one. `DBG_CTDREQ` reads that counter. A wrap is not an
+//! event of the PWM's unless somebody needs it, so the controller publishes
+//! which pulsed requests an active channel waits on ([`PulseDemand`], the
+//! export [`PULSE_DEMAND`]); `rp.pwm` reads it (`dma = dma`) and makes those
+//! wraps its events. A channel's credit arrives in the pass that delivered
+//! the wrap when the PWM is caught up before the controller, which is why
+//! the machine file declares it first.
+//!
+//! **Disconnection** (§10.6.2.2): "DMA channels below the least-set
+//! effective permission bit (ignoring SU when SP is clear, and ignoring NSU
+//! when NSP is clear) are disconnected from that peripheral's DREQ
+//! signals." `rp.accessctrl` keeps [`DreqSecurity`] (the export
+//! [`DREQ_SECURITY`]) in line with its bus access registers: a channel
+//! whose `SECCFG_CHn` level is below the least one its peripheral's
+//! register admits sees that request low, and no pulse of it. Until
+//! ACCESSCTRL says otherwise every channel is connected; with the
+//! registers' reset values every channel at its reset level (`SP`) is.
+//!
 //! **How soon a request is answered.** On the cycle after the controller
 //! is next caught up with the line high: at the close of the round the
 //! request rose in, or of the next one when the peripheral was caught up
@@ -141,7 +165,7 @@
 //! | --- | --- | --- |
 //! | `dreq24`…`dreq27` | `SPI0_TX`, `SPI0_RX`, `SPI1_TX`, `SPI1_RX` | an SPI's `tx-dreq` / `rx-dreq` |
 //! | `dreq28`…`dreq31` | `UART0_TX`, `UART0_RX`, `UART1_TX`, `UART1_RX` | [`rp.uart`](super::uart)'s `tx-dreq` / `rx-dreq` |
-//! | `dreq32`…`dreq43` | `PWM_WRAP0`…`11` | nothing: [`rp.pwm`](super::pwm) exports no request |
+//! | `dreq32`…`dreq43` | `PWM_WRAP0`…`11` | [`rp.pwm`](super::pwm)'s `dreq0`…`dreq11`, pulsed (above) |
 //! | `dreq44`…`dreq47` | `I2C0_TX`, `I2C0_RX`, `I2C1_TX`, `I2C1_RX` | an I2C's `tx-dreq` / `rx-dreq` |
 //! | `dreq48` | `ADC` | [`rp.adc`](super::adc)'s `dreq` |
 //! | `dreq49`…`dreq51` | `XIP_STREAM`, `XIP_QMITX`, `XIP_QMIRX` | [`rp.qmi`](super::qmi)'s `stream-dreq`, `qmitx-dreq`, `qmirx-dreq` |
@@ -196,9 +220,11 @@
 //!   carry its `SECCFG_CHn` level on the bus** (§12.6.6.1 — `S` and `P`,
 //!   both set out of reset), as `MemAttrs::secure` and `privileged`, so that
 //!   a bus filter such as ACCESSCTRL's sees a DMA access for what it is and
-//!   a refused one is the channel's bus error. Nothing else is enforced:
-//!   who may write a channel's registers, the interrupt and miscellaneous
-//!   levels, and the built-in MPU that is checked *before* the bus.
+//!   a refused one is the channel's bus error; and the level decides which
+//!   requests the channel is connected to (§10.6.2.2, above). Nothing else
+//!   is enforced: who may write a channel's registers, the interrupt and
+//!   miscellaneous levels, and the built-in MPU that is checked *before*
+//!   the bus.
 //! * **The pipeline.** A transfer's read and write happen together, so
 //!   `FIFO_LEVELS` reads zero, `CHAN_ABORT` reads zero at once, and after a
 //!   bus error both addresses are exactly one item past the fault.
@@ -213,8 +239,8 @@
 //!   a timer with `X >= Y` (which includes `Y = 0` with `X` non-zero)
 //!   requests every cycle.
 //! * A channel's request counter is cleared when it is triggered, and
-//!   counts timer requests only while the channel is busy and enabled.
-//!   For a peripheral DREQ, `DBG_CTDREQ` reads the level, as 0 or 1.
+//!   counts timer requests and PWM wraps only while the channel is busy and
+//!   enabled. For a level DREQ, `DBG_CTDREQ` reads the level, as 0 or 1.
 //! * `DATA_SIZE` 3 is reserved and moves words.
 //! * Unaligned addresses are passed to the bus as they are.
 //!
@@ -243,7 +269,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
@@ -332,6 +360,20 @@ const MODE_TRIGGER_SELF: u32 = 0x1;
 const MODE_ENDLESS: u32 = 0xf;
 
 const TREQ_TIMER0: u32 = 0x3b;
+/// `DREQ_PWM_WRAP0`…`11`: the requests that are pulses, one a wrap, rather
+/// than levels. See "The DREQ seam".
+const PULSED: u64 = 0xfff << 32;
+
+/// Whether request `treq` is counted pulse by pulse ([`PULSED`]).
+#[inline]
+fn pulsed(treq: u32) -> bool {
+    treq < 64 && PULSED & (1 << treq) != 0
+}
+
+/// The export an `rp.dma` publishes its [`PulseDemand`] under.
+pub const PULSE_DEMAND: ExportId = ExportId(0x5213);
+/// The export an `rp.dma` publishes its [`DreqSecurity`] under.
+pub const DREQ_SECURITY: ExportId = ExportId(0x5214);
 const TREQ_PERMANENT: u32 = 0x3f;
 /// The request counter saturates at six bits (§12.6.4.2).
 const CREDIT_MAX: u8 = 63;
@@ -399,7 +441,8 @@ struct Channel {
     busy: bool,
     read_error: bool,
     write_error: bool,
-    /// The request counter, for a timer-paced channel.
+    /// The request counter, for a channel paced by a timer or a pulsed
+    /// request ([`PULSED`]).
     credit: u8,
 }
 
@@ -440,6 +483,12 @@ impl Channel {
     /// Scheduling transfers: triggered, not paused, not faulted.
     fn active(&self) -> bool {
         self.busy && self.ctrl & CTRL_EN != 0 && !self.read_error && !self.write_error
+    }
+
+    /// Whether the request counter paces this channel: a timer or a
+    /// pulsed request. A level request is sampled instead.
+    fn counted(&self) -> bool {
+        self.timer().is_some() || pulsed(self.treq())
     }
 
     /// The timer this channel is paced by, if it is.
@@ -723,6 +772,100 @@ fn bswap(value: u32, bytes: u32) -> u32 {
     }
 }
 
+/// Which pulsed requests ([`PULSED`]) some channel is waiting on: active,
+/// selecting the request, and connected to it ([`DreqSecurity`]). What a
+/// peripheral that pulses its request reads to decide whether an instant
+/// it would otherwise pass by in silence — a PWM wrap — has to be an event
+/// of its own. Derived from the channels, never saved.
+#[derive(Debug)]
+pub struct PulseDemand {
+    /// One bit per request number.
+    mask: AtomicU64,
+    /// Told when a bit is set that was clear.
+    wakers: Mutex<Vec<Weak<dyn PulseWaker>>>,
+}
+
+/// A peripheral that pulses a request, told when a channel starts waiting
+/// on one of them.
+pub trait PulseWaker: fmt::Debug + Send + Sync {
+    /// A bit of [`PulseDemand::mask`] has been set. Called with no lock of
+    /// the controller's held; the peripheral republishes its next event.
+    fn demand_rose(&self);
+}
+
+impl PulseDemand {
+    fn new() -> PulseDemand {
+        PulseDemand {
+            mask: AtomicU64::new(0),
+            wakers: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+        }
+    }
+
+    /// The requests waited on, one bit per request number.
+    #[inline]
+    #[must_use]
+    pub fn mask(&self) -> u64 {
+        self.mask.load(Ordering::Relaxed)
+    }
+
+    /// Be told when a channel starts waiting on a request. Held weakly.
+    pub fn watch(&self, waker: Weak<dyn PulseWaker>) {
+        self.wakers.lock().push(waker);
+    }
+
+    /// Tell every watcher. Called with no lock held.
+    fn wake(&self) {
+        let wakers = self.wakers.lock().clone();
+        for waker in wakers.iter().filter_map(Weak::upgrade) {
+            waker.demand_rose();
+        }
+    }
+}
+
+/// Which channels each request reaches (§10.6.2.2): "DMA channels below
+/// the least-set effective permission bit (ignoring SU when SP is clear,
+/// and ignoring NSU when NSP is clear) are disconnected from that
+/// peripheral's DREQ signals". `rp.accessctrl` keeps it in line with its
+/// bus access registers; until it says otherwise every channel is
+/// connected. Derived, never saved.
+#[derive(Debug)]
+pub struct DreqSecurity {
+    /// Per channel security level (`SECCFG_CHn` bits 1:0 — NSU 0, NSP 1,
+    /// SU 2, SP 3), the requests a channel at that level does not see.
+    below: [AtomicU64; 4],
+}
+
+impl Default for DreqSecurity {
+    fn default() -> DreqSecurity {
+        DreqSecurity::open()
+    }
+}
+
+impl DreqSecurity {
+    /// Every channel connected to every request.
+    #[must_use]
+    pub fn open() -> DreqSecurity {
+        DreqSecurity {
+            below: core::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    /// Set, per level, the requests a channel at that level is disconnected
+    /// from, one bit per request number.
+    pub fn set(&self, below: [u64; 4]) {
+        for (slot, mask) in self.below.iter().zip(below) {
+            slot.store(mask, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a channel whose `SECCFG_CHn` is `seccfg` sees request `treq`.
+    #[inline]
+    #[must_use]
+    pub fn connected(&self, seccfg: u32, treq: u32) -> bool {
+        treq >= 64 || self.below[(seccfg & 3) as usize].load(Ordering::Relaxed) & (1 << treq) == 0
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     /// Each request pin's resolved level. Atomics, so that the inbound wire
@@ -747,6 +890,13 @@ struct Shared {
     lazy: LazyLink,
     /// The `RESETS` line.
     reset: ResetInput,
+    /// The pulsed requests a channel waits on, for whoever pulses them.
+    demand: Arc<PulseDemand>,
+    /// A pulsed request became demanded under the state lock, and the
+    /// peripheral has not been told.
+    demand_rose: AtomicBool,
+    /// The channels each request is connected to.
+    security: Arc<DreqSecurity>,
 }
 
 impl fmt::Debug for Shared {
@@ -775,7 +925,49 @@ impl Shared {
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
             reset: ResetInput::new(),
+            demand: Arc::new(PulseDemand::new()),
+            demand_rose: AtomicBool::new(false),
+            security: Arc::new(DreqSecurity::open()),
         }
+    }
+
+    /// Tell a pulsing peripheral that a channel has started waiting on it,
+    /// if one has. Called with no lock held, at the end of every entry
+    /// point that can trigger a channel.
+    #[inline]
+    fn wake(&self) {
+        if self.demand_rose.load(Ordering::Relaxed) && self.demand_rose.swap(false, Ordering::AcqRel)
+        {
+            self.demand.wake();
+        }
+    }
+
+    /// A pulse on request `n` (§12.6.4.2: "Each 1-clock pulse on the dreq
+    /// signal increments this counter"): credit every active channel that
+    /// selects it and is connected to it, at the instant the controller is
+    /// caught up to. Called from the request pin's sink, with no lock held.
+    fn pulse(&self, n: u32) {
+        // The pulse is now: the cycles before it are not its to pace.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        let credited = {
+            let mut state = self.state.lock();
+            let seccfg = state.seccfg_ch;
+            let mut credited = false;
+            for (k, c) in state.ch.iter_mut().enumerate() {
+                if c.active() && c.treq() == n && self.security.connected(seccfg[k], n) {
+                    c.credit = (c.credit + 1).min(CREDIT_MAX);
+                    credited = true;
+                }
+            }
+            if credited {
+                self.republish(&state, self.tick.load(Ordering::Relaxed));
+            }
+            credited
+        };
+        if credited && let Some(handle) = self.lazy.handle() {
+            handle.event_moved();
+        }
+        self.wake();
     }
 
     fn next_event_tick(&self) -> Option<u64> {
@@ -790,7 +982,7 @@ impl Shared {
     fn republish(&self, state: &State, here: u64) {
         let base = here.max(self.hold.load(Ordering::Relaxed));
         let was = self.standing.load(Ordering::Relaxed);
-        let (mut next, mut standing) = (NO_EVENT, 0u64);
+        let (mut next, mut standing, mut demand) = (NO_EVENT, 0u64, 0u64);
         for (n, c) in state.ch.iter().enumerate() {
             if !c.active() {
                 continue;
@@ -799,6 +991,18 @@ impl Shared {
             let left = (c.mode() != MODE_ENDLESS).then_some(u64::from(c.count));
             let cycles = match (c.treq(), c.timer()) {
                 (TREQ_PERMANENT, _) => left,
+                (treq, None) if pulsed(treq) => {
+                    if !self.security.connected(state.seccfg_ch[n], treq) {
+                        continue;
+                    }
+                    demand |= 1 << treq;
+                    // The credit in hand, then nothing until the next pulse:
+                    // the peripheral's event, not this controller's.
+                    match c.credit {
+                        0 => continue,
+                        credit => Some(left.map_or(u64::from(credit), |l| l.min(credit.into()))),
+                    }
+                }
                 (_, Some(k)) => match left {
                     Some(left) => match left.saturating_sub(u64::from(c.credit)) {
                         0 => Some(left),
@@ -812,7 +1016,7 @@ impl Shared {
                     None => None,
                 },
                 (treq, None) => {
-                    if !self.requesting(treq) {
+                    if !self.requested(state.seccfg_ch[n], treq) {
                         continue;
                     }
                     standing |= 1 << n;
@@ -825,6 +1029,10 @@ impl Shared {
         }
         self.standing.store(standing, Ordering::Relaxed);
         self.next_event.store(next, Ordering::Relaxed);
+        let old = self.demand.mask.swap(demand, Ordering::Relaxed);
+        if demand & !old != 0 {
+            self.demand_rose.store(true, Ordering::Release);
+        }
     }
 
     /// Catch up to `tick`: make the transfers of the cycles since.
@@ -842,6 +1050,7 @@ impl Shared {
             self.pump(tick - start);
         }
         self.republish(&self.state.lock(), tick);
+        self.wake();
     }
 
     fn bus(&self) -> Option<(Arc<AddressSpace>, RequesterId)> {
@@ -854,15 +1063,22 @@ impl Shared {
         self.tied & (1 << n) != 0 || self.dreq[n as usize].load(Ordering::Relaxed)
     }
 
-    /// Whether `c` has a transfer request standing.
-    fn eligible(&self, c: &Channel) -> bool {
+    /// Whether a channel whose `SECCFG_CHn` is `seccfg` sees request `n`
+    /// asserted: asserted, and the channel connected to it (§10.6.2.2).
+    fn requested(&self, seccfg: u32, n: u32) -> bool {
+        self.requesting(n) && self.security.connected(seccfg, n)
+    }
+
+    /// Whether `c`, whose `SECCFG_CHn` is `seccfg`, has a transfer request
+    /// standing.
+    fn eligible(&self, c: &Channel, seccfg: u32) -> bool {
         if !c.active() {
             return false;
         }
         match c.treq() {
             TREQ_PERMANENT => true,
-            treq if treq >= TREQ_TIMER0 => c.credit > 0,
-            treq => self.requesting(treq),
+            _ if c.counted() => c.credit > 0,
+            treq => self.requested(seccfg, treq),
         }
     }
 
@@ -875,13 +1091,15 @@ impl Shared {
                 .map(|i| (after + i) % CHANNELS)
                 .find(|&n| {
                     let c = &state.ch[n];
-                    (c.ctrl & CTRL_HIGH_PRIORITY != 0) == high && self.eligible(c)
+                    (c.ctrl & CTRL_HIGH_PRIORITY != 0) == high
+                        && self.eligible(c, state.seccfg_ch[n])
                 })
         };
         let highs = state
             .ch
             .iter()
-            .filter(|c| c.ctrl & CTRL_HIGH_PRIORITY != 0 && self.eligible(c))
+            .zip(state.seccfg_ch)
+            .filter(|(c, seccfg)| c.ctrl & CTRL_HIGH_PRIORITY != 0 && self.eligible(c, *seccfg))
             .count() as u8;
         // All the high-priority channels, then one low-priority one.
         let low_turn = state.high_run >= highs;
@@ -893,7 +1111,7 @@ impl Shared {
         state.last[usize::from(high)] = n as u8;
         state.high_run = if high { state.high_run.saturating_add(1) } else { 0 };
         let c = &mut state.ch[n];
-        if c.timer().is_some() {
+        if c.counted() {
             c.credit -= 1;
         }
         Some(Beat {
@@ -1089,12 +1307,13 @@ impl Shared {
                 }
             }
             _ if (DBG_BASE..DBG_END).contains(&offset) => {
-                let c = &state.ch[((offset - DBG_BASE) / CHANNEL_BYTES) as usize];
+                let k = ((offset - DBG_BASE) / CHANNEL_BYTES) as usize;
+                let c = &state.ch[k];
                 match (offset - DBG_BASE) % CHANNEL_BYTES {
                     0x0 => match c.treq() {
                         TREQ_PERMANENT => 0,
-                        treq if treq >= TREQ_TIMER0 => u32::from(c.credit),
-                        treq => u32::from(self.requesting(treq)),
+                        _ if c.counted() => u32::from(c.credit),
+                        treq => u32::from(self.requested(state.seccfg_ch[k], treq)),
                     },
                     0x4 => c.reload,
                     _ => 0,
@@ -1242,6 +1461,7 @@ impl Shared {
         self.hold.store(0, Ordering::Relaxed);
         self.standing.store(0, Ordering::Relaxed);
         self.next_event.store(NO_EVENT, Ordering::Relaxed);
+        self.demand.mask.store(0, Ordering::Relaxed);
         self.refresh_irq();
     }
 }
@@ -1275,6 +1495,7 @@ impl RegBlock for Shared {
         self.lazy.sync(self.tick.load(Ordering::Relaxed));
         let value = self.read_register(offset);
         self.lazy.settle(self.next_event_tick());
+        self.wake();
         Ok(value)
     }
 
@@ -1296,6 +1517,7 @@ impl RegBlock for Shared {
         self.write_register(offset, wdata, op, writer.map_or(tick, |w| w.max(tick)));
         self.refresh_irq();
         self.lazy.settle(self.next_event_tick());
+        self.wake();
         Ok(())
     }
 }
@@ -1313,10 +1535,13 @@ impl WireSink for DreqPin {
         // No lock, no outward call: the transfer this asks for happens in
         // `run`.
         self.drivers.set(src, level);
-        self.shared.dreq[self.index].store(
-            self.drivers.resolve(Resolve::Or).is_high(),
-            Ordering::Relaxed,
-        );
+        let high = self.drivers.resolve(Resolve::Or).is_high();
+        let was = self.shared.dreq[self.index].swap(high, Ordering::Relaxed);
+        if high && !was && pulsed(self.index as u32) {
+            // A pulsed request counts its rising edges (§12.6.4.2). Its
+            // driver pulses with no lock held, so the credit is taken here.
+            self.shared.pulse(self.index as u32);
+        }
     }
 }
 
@@ -1515,6 +1740,7 @@ impl Device for Dma {
             self.shared.republish(&held, tick);
         }
         self.shared.refresh_irq();
+        self.shared.wake();
         Ok(())
     }
 
@@ -1537,6 +1763,14 @@ impl Device for Dma {
     fn announce(&self, port: &str) {
         if IRQ_PINS.contains(&port) {
             self.shared.refresh_irq();
+        }
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        match which {
+            PULSE_DEMAND => Some(Export::Opaque(Arc::clone(&self.shared.demand) as _)),
+            DREQ_SECURITY => Some(Export::Opaque(Arc::clone(&self.shared.security) as _)),
+            _ => None,
         }
     }
 

@@ -148,12 +148,17 @@
 //! granted or the peripheral is shut (Tables 677 and 679 say which
 //! peripheral each function is; JTAG, with no register, counts as Secure).
 //!
+//! And given an `rp.dma` as `dma`, its channels are disconnected from the
+//! requests of a peripheral whose least admitted level is above theirs:
+//! "DMA channels below the least-set effective permission bit (ignoring SU
+//! when SP is clear, and ignoring NSU when NSP is clear) are disconnected
+//! from that peripheral's DREQ signals" ([`DreqSecurity`]; which register
+//! each request answers to is the table `DREQ_REGISTERS` in this file).
+//!
 //! Not modelled: PIO blocks of different security not seeing each other's
-//! flags and a Non-secure PIO reading Secure pins as zero; DMA channels
-//! below a peripheral's least permission being disconnected from its DREQ;
-//! the platform timer under `FORCE_CORE_NS` (it answers Non-secure state,
-//! not core 1); the CoreSight and HSTX destinations, which nothing is
-//! mapped at.
+//! flags and a Non-secure PIO reading Secure pins as zero; the platform
+//! timer under `FORCE_CORE_NS` (it answers Non-secure state, not core 1);
+//! the CoreSight and HSTX destinations, which nothing is mapped at.
 //!
 //! Without `space` the registers restrict nothing, as before.
 //!
@@ -202,6 +207,7 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::WireId;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::dma::{DREQ_SECURITY, DreqSecurity};
 use crate::dev::rp2::pins::{MAX_PINS, PIN_BANK, PinBank, table};
 use crate::dev::rp2::resets::{NsAccess, RESETS_NS};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable, Strobed, Strobes};
@@ -417,6 +423,56 @@ const RESETS_REGISTERS: [Option<u64>; 29] = [
     Some(0x48), // USBCTRL
 ];
 
+/// The bus access register of the peripheral behind each DMA request,
+/// `DREQ_PIO0_TX0` (0) to `DREQ_SHA256` (54), in §12.6.4.1's numbering. The
+/// XIP streaming FIFO and the QMI's direct-mode FIFOs (49–51) are reached
+/// by the DMA through `XIP_AUX` ("fast AHB access to the streaming FIFO and
+/// the QMI Direct Mode FIFOs", §4.4.6), which is the register taken for
+/// them; `DREQ_CORESIGHT` (53) is the trace FIFO's.
+const DREQ_REGISTERS: [u64; 55] = {
+    let mut r = [0u64; 55];
+    let mut n = 0;
+    while n < 55 {
+        r[n] = match n {
+            0..=7 => 0x4c,   // PIO0
+            8..=15 => 0x50,  // PIO1
+            16..=23 => 0x54, // PIO2
+            24 | 25 => 0x90, // SPI0
+            26 | 27 => 0x94, // SPI1
+            28 | 29 => 0xa0, // UART0
+            30 | 31 => 0xa4, // UART1
+            32..=43 => 0x8c, // PWM
+            44 | 45 => 0x84, // I2C0
+            46 | 47 => 0x88, // I2C1
+            48 => 0x7c,      // ADC
+            49..=51 => 0xe8, // XIP_AUX
+            52 => 0x80,      // HSTX
+            53 => 0x58,      // CORESIGHT_TRACE
+            _ => 0xb8,       // SHA256
+        };
+        n += 1;
+    }
+    r
+};
+
+/// The least security level a bus access register's value admits, as a
+/// DMA channel's `SECCFG_CHn` encodes one (NSU 0, NSP 1, SU 2, SP 3) — "the
+/// least-set effective permission bit (ignoring SU when SP is clear, and
+/// ignoring NSU when NSP is clear)", §10.6.2.2 — or 4 when none is set.
+fn least_level(value: u32) -> u32 {
+    let sp = value & AC_SP != 0;
+    let nsp = value & AC_NSP != 0;
+    [
+        nsp && value & AC_NSU != 0,
+        nsp,
+        sp && value & AC_SU != 0,
+        sp,
+    ]
+    .iter()
+    .position(|&set| set)
+    .map_or(4, |level| level as u32)
+}
+
 /// `SRAM0`: the first of the ten SRAM bus access registers.
 const AC_SRAM0: u64 = 0x1c;
 /// Where the SRAM is (§2.2.3): SRAM0-3 word-striped over 256 kB, SRAM4-7
@@ -504,6 +560,8 @@ struct Filters {
     banks: Option<[Arc<PinBank>; 2]>,
     /// The reset controller's Non-secure view (§10.6.2.2).
     resets: Option<Arc<NsAccess>>,
+    /// Which DMA channels each request reaches (§10.6.2.2).
+    dreqs: Option<Arc<DreqSecurity>>,
     /// The mappings laid over the SRAM where its banks are filtered
     /// differently from one another ([`Registers::apply_sram`]).
     overlays: Vec<MappingId>,
@@ -791,10 +849,30 @@ impl Registers {
     /// pad registers, the GPIO coprocessor (§10.6.1). Called with no lock
     /// held.
     fn push_security(&self) {
-        let (who, banks, resets) = {
+        let (who, banks, resets, dreqs) = {
             let filters = self.filters.lock();
-            (filters.who, filters.banks.clone(), filters.resets.clone())
+            (
+                filters.who,
+                filters.banks.clone(),
+                filters.resets.clone(),
+                filters.dreqs.clone(),
+            )
         };
+        if let Some(dreqs) = dreqs {
+            // A channel below a peripheral's least admitted level does not
+            // see its requests (§10.6.2.2).
+            let words = *self.words.lock();
+            let mut below = [0u64; 4];
+            for (n, register) in DREQ_REGISTERS.iter().enumerate() {
+                let least = least_level(words[idx(*register)]);
+                for (level, mask) in below.iter_mut().enumerate() {
+                    if (level as u32) < least {
+                        *mask |= 1 << n;
+                    }
+                }
+            }
+            dreqs.set(below);
+        }
         if let Some(resets) = resets {
             // Each RESET bit is as Non-secure-accessible as its peripheral
             // (§10.6.2.2): NSP for privileged code, NSU too for the rest.
@@ -1222,6 +1300,14 @@ impl Sysctl {
         self.regs.push_security();
     }
 
+    /// Disconnect DMA channels from the requests of peripherals their
+    /// level is below (§10.6.2.2): the controller's own [`DreqSecurity`].
+    /// What [`Instance::bind`] does with `dma`, when it names an `rp.dma`.
+    pub fn attach_dreqs(&self, dreqs: Arc<DreqSecurity>) {
+        self.regs.filters.lock().dreqs = Some(dreqs);
+        self.regs.push_security();
+    }
+
     /// Make the reset controller's bits follow the filters: `RESETS`'s own
     /// [`NsAccess`]. What [`Instance::bind`] does with `resets`.
     pub fn attach_resets(&self, ns: Arc<NsAccess>) {
@@ -1426,6 +1512,11 @@ impl Instance for Sysctl {
             who.dma = ctx.peer(path)?.requester();
         }
         self.attach_masters(who.cores, who.dma);
+        if let Some(path) = &self.dma
+            && let Ok(dreqs) = ctx.export_as::<DreqSecurity>(path, DREQ_SECURITY)
+        {
+            self.attach_dreqs(dreqs);
+        }
         if let (Some(bank0), Some(qspi)) = (&self.bank0, &self.qspi) {
             let banks = (
                 ctx.export_as::<PinBank>(bank0, PIN_BANK)?,
@@ -1781,6 +1872,36 @@ mod tests {
         assert_eq!(read(&dev, AC_LOCK), 0xd);
         Device::reset(&dev, ResetKind::Cold);
         assert_eq!(read(&dev, AC_LOCK), 0x4);
+    }
+
+    #[test]
+    fn dma_channels_below_a_peripherals_least_level_lose_its_requests() {
+        // §10.6.2.2, with the levels a `SECCFG_CHn` encodes: NSU 0, NSP 1,
+        // SU 2, SP 3.
+        assert_eq!(least_level(0xff), 0);
+        assert_eq!(least_level(0xfc), 2, "SP and SU");
+        assert_eq!(least_level(0xb8), 3, "SP alone");
+        assert_eq!(least_level(0x01), 4, "NSU ignored without NSP");
+        assert_eq!(least_level(0x06), 1, "SU ignored without SP");
+        assert_eq!(least_level(0x00), 4, "nobody");
+        let dev = Sysctl::with_kind(Kind::Accessctrl);
+        let dreqs = Arc::new(DreqSecurity::open());
+        dev.attach_dreqs(Arc::clone(&dreqs));
+        // At reset UART0 is Secure-only (SP, SU): a Secure channel sees
+        // DREQ_UART0_TX, a Non-secure one does not; SHA-256 is SP alone.
+        assert!(dreqs.connected(0x3, 28) && dreqs.connected(0x2, 28));
+        assert!(!dreqs.connected(0x1, 28) && !dreqs.connected(0x0, 28));
+        assert!(dreqs.connected(0x3, 54) && !dreqs.connected(0x2, 54));
+        // UART0 opened to Non-secure privileged code: NSP channels too.
+        write(&dev, 0xa0, 0xacce_00fe);
+        assert!(dreqs.connected(0x1, 28) && dreqs.connected(0x1, 29));
+        assert!(!dreqs.connected(0x0, 28));
+        assert!(!dreqs.connected(0x1, 30), "UART1 is still Secure");
+        // PWM opened to everyone: all twelve wrap requests, every level.
+        write(&dev, 0x8c, 0xacce_00ff);
+        assert!((32..44).all(|n| dreqs.connected(0x0, n)));
+        // Timers and the permanent request have no peripheral.
+        assert!(dreqs.connected(0x0, 0x3b) && dreqs.connected(0x0, 0x3f));
     }
 
     #[test]

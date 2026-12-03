@@ -412,6 +412,122 @@ fn a_peripheral_request_paces_a_channel() {
     assert!(Dma::new(&bad).is_err());
 }
 
+/// A wire into request pin `n` of `rig`'s controller.
+fn request_wire(rig: &Rig, n: u32) -> WireSource {
+    let ids = WireIdAllocator::new();
+    let id = ids.alloc();
+    let pin = rig
+        .dma
+        .sink(&alloc::format!("dreq{n}"), &[id])
+        .expect("a request pin");
+    let wire = Wire::builder()
+        .source(id)
+        .sink(Arc::clone(&pin.sink), pin.line)
+        .build_shared();
+    WireSource::new(wire, id)
+}
+
+/// One pulse, as `rp.pwm` makes it at a wrap.
+fn pulse(line: &WireSource) {
+    line.set(Level::High);
+    line.set(Level::Low);
+}
+
+#[derive(Debug, Default)]
+struct Woken(crate::core::sync::AtomicU32);
+
+impl PulseWaker for Woken {
+    fn demand_rose(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_pulsed_request_is_counted_rather_than_sampled() {
+    // DREQ_PWM_WRAP0 (32): §12.6.4.2, "Each 1-clock pulse on the dreq signal
+    // increments this counter". A level would never fall between wraps.
+    let rig = Rig::new();
+    rig.fill(RAM, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let wrap = request_wire(&rig, 32);
+    let woken = Arc::new(Woken::default());
+    rig.dma
+        .shared
+        .demand
+        .watch(Arc::downgrade(&woken) as Weak<dyn PulseWaker>);
+    assert_eq!(rig.dma.shared.demand.mask(), 0);
+
+    // `dma_channel_configure` paced by the wrap, one byte a period.
+    rig.start(0, ctrl(0, 32, 0) | CTRL_INCR_READ, RAM + 0x40, RAM, 4);
+    assert_eq!(rig.dma.shared.demand.mask(), 1 << 32, "waited on");
+    assert_eq!(woken.0.load(Ordering::Relaxed), 1, "and the peripheral told");
+    assert_eq!(Device::next_event_tick(&rig.dma), None, "its event, not ours");
+    Device::advance_to(&rig.dma, 500);
+    assert_eq!(rig.r(ch(0, TRANS_COUNT)), 4);
+
+    // One wrap, one transfer — a cycle after it.
+    pulse(&wrap);
+    assert_eq!(rig.r(DBG_BASE), 1, "DBG_CTDREQ reads the counter");
+    assert_eq!(Device::next_event_tick(&rig.dma), Some(501));
+    Device::advance_to(&rig.dma, 501);
+    assert_eq!(rig.r(ch(0, TRANS_COUNT)), 3);
+    assert_eq!(rig.peek(RAM + 0x40) & 0xff, 1);
+    Device::advance_to(&rig.dma, 900);
+    assert_eq!(rig.r(ch(0, TRANS_COUNT)), 3, "and no more until the next");
+
+    // Two wraps the controller had not caught up with are two credits.
+    pulse(&wrap);
+    pulse(&wrap);
+    Device::advance_to(&rig.dma, 1000);
+    assert_eq!(rig.r(ch(0, TRANS_COUNT)), 1);
+    pulse(&wrap);
+    Device::advance_to(&rig.dma, 1001);
+    assert!(!rig.busy(0));
+    assert_eq!(rig.dma.shared.demand.mask(), 0, "nobody waits any more");
+    // A pulse with no channel waiting is lost: the counter is cleared when
+    // a channel is triggered.
+    pulse(&wrap);
+    rig.start(0, ctrl(0, 32, 0) | CTRL_INCR_READ, RAM + 0x40, RAM, 4);
+    assert_eq!(rig.r(DBG_BASE), 0);
+    assert_eq!(woken.0.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_channel_below_a_peripherals_least_permission_never_sees_its_request() {
+    // §10.6.2.2: "DMA channels below the least-set effective permission bit
+    // ... are disconnected from that peripheral's DREQ signals."
+    let rig = Rig::new();
+    let uart_tx = request_wire(&rig, 28);
+    uart_tx.set(Level::High);
+    let wrap = request_wire(&rig, 32);
+    // UART0 Secure only (SP, SU): a level below SU — NSP and NSU — is cut
+    // off from DREQ 28. PWM open to everyone.
+    rig.dma.shared.security.set([1 << 28, 1 << 28, 0, 0]);
+    // Channel 0 Non-secure privileged (SECCFG_CH0 = P), channel 1 Secure.
+    rig.w(SECCFG_CH0, 0x1);
+    rig.start(0, ctrl(0, 28, 0) | CTRL_INCR_READ, RAM + 0x40, RAM, 2);
+    rig.start(1, ctrl(0, 28, 1) | CTRL_INCR_READ, RAM + 0x50, RAM, 2);
+    assert_eq!(rig.r(DBG_BASE), 0, "channel 0 sees no request");
+    assert_eq!(rig.r(DBG_BASE + CHANNEL_BYTES), 1, "channel 1 does");
+    Device::advance_to(&rig.dma, 100);
+    assert!(rig.busy(0), "never paced");
+    assert!(!rig.busy(1));
+    // Opened, the waiting channel goes.
+    rig.dma.shared.security.set([0; 4]);
+    Device::advance_to(&rig.dma, 200);
+    assert!(!rig.busy(0));
+
+    // A pulse reaches only the channels connected to it.
+    rig.dma.shared.security.set([1 << 32, 0, 0, 0]);
+    rig.w(SECCFG_CH0 + 4 * 2, 0x0);
+    rig.start(2, ctrl(0, 32, 2) | CTRL_INCR_READ, RAM + 0x60, RAM, 1);
+    rig.start(3, ctrl(0, 32, 3) | CTRL_INCR_READ, RAM + 0x70, RAM, 1);
+    assert_eq!(rig.dma.shared.demand.mask(), 1 << 32, "channel 3 waits");
+    pulse(&wrap);
+    Device::advance_to(&rig.dma, 300);
+    assert!(rig.busy(2), "NSU: disconnected");
+    assert!(!rig.busy(3));
+}
+
 #[test]
 fn a_pacing_timer_requests_x_over_y_times_a_cycle() {
     let rig = Rig::new();

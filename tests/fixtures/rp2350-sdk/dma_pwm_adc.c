@@ -216,6 +216,45 @@ static void test_pwm(void) {
     printf("pwm phase-correct wraps=%u\n", (unsigned) wraps);
 }
 
+// The DMA paced by DREQ_PWM_WRAPn, the SDK's way of giving a PWM a new
+// level every period: a table of compare values, one word written to the
+// slice's CC register per wrap.
+static void test_pwm_dma(uint ch) {
+    static uint32_t levels[20];
+    for (uint i = 0; i < 20; i++) levels[i] = 500 * (i + 1);
+    pwm_set_phase_correct(pwm_slice, false);
+    pwm_set_counter(pwm_slice, 0);
+    // 150 MHz / 1 / 15000 = 10 kHz.
+    pwm_set_clkdiv_int_frac4(pwm_slice, 1, 0);
+    pwm_set_wrap(pwm_slice, 14999);
+    pwm_set_chan_level(pwm_slice, PWM_CHAN_A, 0);
+    dma_channel_config c = dma_channel_get_default_config(ch);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
+    channel_config_set_read_increment(&c, true);
+    channel_config_set_write_increment(&c, false);
+    channel_config_set_dreq(&c, pwm_get_dreq(pwm_slice));
+    dma_channel_configure(ch, &c, &pwm_hw->slice[pwm_slice].cc, levels, 20, true);
+    pwm_wraps = 0;
+    pwm_clear_irq(pwm_slice);
+    pwm_set_irq_enabled(pwm_slice, true);
+    // Nothing moves before the slice runs: a request is a wrap.
+    busy_wait_us(500);
+    uint32_t before = 20 - dma_channel_hw_addr(ch)->transfer_count;
+    uint32_t t0 = time_us_32();
+    pwm_set_enabled(pwm_slice, true);
+    dma_channel_wait_for_finish_blocking(ch);
+    uint32_t us = time_us_32() - t0;
+    // A tenth of a period on, the wrap that made the last transfer has
+    // had its interrupt and the next has not come.
+    busy_wait_us(10);
+    uint32_t wraps = pwm_wraps;
+    uint32_t cc = pwm_hw->slice[pwm_slice].cc;
+    pwm_set_enabled(pwm_slice, false);
+    pwm_set_irq_enabled(pwm_slice, false);
+    printf("pwm dma before=%u transfers=20 wraps=%u cc=%u us=%u\n", (unsigned) before,
+           (unsigned) wraps, (unsigned) cc, (unsigned) us);
+}
+
 static void test_adc(uint ch) {
     static uint16_t samples[32];
     adc_init();
@@ -267,6 +306,7 @@ int main(void) {
     test_uart(a);
     test_timer(a);
     test_pwm();
+    test_pwm_dma(a);
     test_adc(b);
     printf("done\n");
     for (;;) tight_loop_contents();

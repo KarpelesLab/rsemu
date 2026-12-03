@@ -22,6 +22,8 @@
 //! * a channel paced by a DMA timer taking the time the timer says;
 //! * PWM wrap interrupts at the programmed rate, free-running and
 //!   phase-correct, measured against `sleep_ms`;
+//! * a channel paced by `DREQ_PWM_WRAPn` feeding the slice a new compare
+//!   level every period: one transfer a wrap, none before the slice runs;
 //! * `adc_read()` of two inputs whose levels the machine's parameters set,
 //!   the temperature sensor, and a free-running round-robin capture through
 //!   the FIFO and `DREQ_ADC` into memory, at the paced sample rate and
@@ -155,6 +157,16 @@ fn pico_sdk_firmware_drives_the_dma_the_pwm_and_the_adc() {
     );
     // Phase-correct, five.
     assert_eq!(field(&out, "pwm phase-correct", "wraps"), 5, "{out:?}");
+
+    // A channel paced by DREQ_PWM_WRAP1 writing a new level into CC each
+    // period: no transfer before the slice runs, then one a wrap — twenty
+    // transfers, twenty wraps, the last level in CC — finishing on the
+    // twentieth wrap of a 10 kHz slice, 2 ms after it was enabled.
+    assert_eq!(field(&out, "pwm dma", "before"), 0, "{out:?}");
+    assert_eq!(field(&out, "pwm dma", "wraps"), 20, "{out:?}");
+    assert_eq!(field(&out, "pwm dma", "cc"), 10_000, "{out:?}");
+    let us = field(&out, "pwm dma", "us");
+    assert!((2000..=2005).contains(&us), "twenty wraps took {us} us");
 
     // Thirty-two samples at 100 kS/s, channels 0 and 1 in turn: the first
     // after 2 µs and one every 10 µs from there.

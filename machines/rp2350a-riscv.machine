@@ -327,14 +327,19 @@ machine "rp2350a-riscv" {
   # The monitor `dvi` plugs in: it decodes the transmitter's word stream as
   # TMDS and assembles frames from the sync in it. See src/dev/rp2/dvi.rs.
   object monitor "rp.dvi-sink" { source = hstx, enabled = dvi }
+  # Twelve PWM slices, eight of them on the pins: outputs A and B, and B as
+  # the input of the gated and edge-counting modes (src/dev/rp2/pwm.rs).
+  # Each slice pulses its DMA request at every wrap; `dma` is the
+  # controller whose channels say which wraps somebody waits on, and only
+  # those are events. Before the DMA controller, like the transmitter
+  # above, so that a channel's credit for a wrap is spent in the pass that
+  # delivered it.
+  object pwm "rp.pwm" { clock = clk_sys_pwm, io = io_bank0, dma = dma }
   # The DMA controller masters the bus, one transfer per clk_sys cycle,
   # made when it is caught up: it takes no budget of its own.
   # DREQ_SHA256 (54) is tied high: `rp.sha256` hashes inside the write and
   # is always ready for more.
   object dma "rp.dma" { clock = clk_sys, space = mem, tied-high = [54] }
-  # Twelve PWM slices, eight of them on the pins: outputs A and B, and B as
-  # the input of the gated and edge-counting modes (src/dev/rp2/pwm.rs).
-  object pwm "rp.pwm" { clock = clk_sys_pwm, io = io_bank0 }
   # A conversion is 96 cycles of clk_adc.
   object adc "rp.adc" {
     clock = clk_adc
@@ -621,6 +626,11 @@ machine "rp2350a-riscv" {
   wire qmi.qmitx-dreq  -> dma.dreq50   # DREQ_XIP_QMITX
   wire qmi.qmirx-dreq  -> dma.dreq51   # DREQ_XIP_QMIRX
   wire hstx.dreq     -> dma.dreq52   # DREQ_HSTX
+  # DREQ_PWM_WRAP0..11: a pulse per wrap, which the controller counts as
+  # credits (§12.6.4.2) rather than samples as a level.
+  for n in 0..12 {
+    wire pwm.dreq${n} -> dma.dreq${n + 32}
+  }
   # DREQ_PIO0_TX0..3 = 0..3, DREQ_PIO0_RX0..3 = 4..7, then PIO1 and PIO2.
   for n in 0..4 {
     wire pio0.tx-dreq${n} -> dma.dreq${n}
