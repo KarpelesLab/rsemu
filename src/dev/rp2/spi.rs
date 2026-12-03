@@ -1095,6 +1095,20 @@ impl Shared {
                 return;
             }
             state.tick = tick;
+            if state.frame.is_none()
+                && state.tx.is_empty()
+                && !state.fss_low
+                && state.rt_at == NEVER
+                && state.chain_at.is_none()
+                && state.wire_chain.is_none()
+            {
+                // Idle: no frame to start or end, no timeout to run out,
+                // and every output a function of registers that did not
+                // move — every round of a board that does not use the
+                // block. Only the cursor moves.
+                self.tick.store(tick, Ordering::Relaxed);
+                return;
+            }
         }
         self.pump();
     }

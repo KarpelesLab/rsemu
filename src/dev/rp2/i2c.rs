@@ -2171,6 +2171,15 @@ impl Shared {
                 if tick <= state.tick {
                     return;
                 }
+                if state.flight.is_none() && state.tx.is_empty() && !state.abort_req {
+                    // Idle: nothing the engine could start or finish, and
+                    // every output a function of registers that did not
+                    // move. This is every round of a board whose firmware
+                    // does not use the block.
+                    state.tick = tick;
+                    self.tick.store(tick, Ordering::Relaxed);
+                    return;
+                }
                 let edge = state
                     .flight
                     .and_then(|f| f.wire)
