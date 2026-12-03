@@ -421,7 +421,7 @@ fn a_spinlock_is_claimed_by_a_read_and_released_by_a_write() {
     assert_eq!(rd(&sio, lock(0), CORE1), 1, "the next claim succeeds");
     // The registers past the spinlocks release none (no RP2350-E2 here).
     wr(&sio, DOORBELL_OUT_SET, 0, CORE0);
-    wr(&sio, MTIME_CTRL, MTIME_CTRL_RESET, CORE0);
+    wr(&sio, 0x1a4, 0xd, CORE0);
     assert_eq!(rd(&sio, SPINLOCK_ST, CORE0), 0x8000_0001);
 }
 
@@ -448,25 +448,12 @@ fn doorbells_ring_the_other_core_and_are_cleared_by_their_owner() {
 }
 
 #[test]
-fn the_timer_registers_are_storage_with_a_live_comparison() {
+fn the_timer_is_not_here_and_the_rest_is_storage() {
     let sio = sio();
-    let (cmp0, cmp1) = (probe(&sio, "mtimecmp_irq0"), probe(&sio, "mtimecmp_irq1"));
-    assert_eq!(rd(&sio, MTIME_CTRL, CORE0), 0xd);
-    assert_eq!(rd(&sio, MTIMECMP, CORE0), 0xffff_ffff);
-    assert_eq!(rd(&sio, MTIMECMPH, CORE1), 0xffff_ffff);
-    assert!(!cmp0.high() && !cmp1.high());
-    // MTIMECMP is per core; MTIME is shared.
-    wr(&sio, MTIMECMP, 100, CORE1);
-    wr(&sio, MTIMECMPH, 0, CORE1);
-    assert_eq!(rd(&sio, MTIMECMP, CORE0), 0xffff_ffff);
-    wr(&sio, MTIME, 99, CORE0);
-    assert!(!cmp1.high());
-    wr(&sio, MTIME, 100, CORE0);
-    assert!(cmp1.high() && !cmp0.high());
-    assert_eq!(rd(&sio, MTIME, CORE1), 100);
-    assert_eq!(rd(&sio, MTIME, CORE1), 100, "it does not count");
-    wr(&sio, MTIMEH, 1, CORE0);
-    assert_eq!(rd(&sio, MTIMEH, CORE1), 1);
+    // MTIME and its comparators are `rp.mtime`'s, mapped over these.
+    assert_eq!(rd(&sio, 0x1a4, CORE0), 0);
+    assert_eq!(rd(&sio, 0x1b8, CORE0), 0);
+    assert!(Sio::pin("mtimecmp_irq0").is_none());
 
     wr(&sio, PERI_NONSEC, 0xffff_ffff, CORE0);
     assert_eq!(rd(&sio, PERI_NONSEC, CORE1), 0x23);
@@ -666,10 +653,6 @@ fn busy(sio: &Sio) {
     wr(sio, DOORBELL_OUT_SET, 0x42, CORE1);
     wr(sio, PERI_NONSEC, 0x21, CORE0);
     wr(sio, RISCV_SOFTIRQ, 2, CORE0);
-    wr(sio, MTIME_CTRL, 0x3, CORE0);
-    wr(sio, MTIME, 0x1234, CORE0);
-    wr(sio, MTIMEH, 0x56, CORE0);
-    wr(sio, MTIMECMPH, 0x99, CORE1);
     wr(sio, TMDS_CTRL, 0x123, CORE1);
     wr(sio, INTERP1 + ACCUM1, 0xdead_beef, CORE1);
     wr(sio, INTERP0 + CTRL_LANE0, lane(1, 2, 20) | CTRL_BLEND, CORE0);
@@ -716,5 +699,5 @@ fn the_class_validates_its_properties() {
     assert_eq!(dev.class().name, "rp.sio");
     assert!(dev.region("regs").is_some());
     assert!(Sio::pin("fifo_irq2").is_none());
-    assert_eq!(Sio::pin("mtimecmp_irq1"), Some(5));
+    assert_eq!(Sio::pin("softirq1"), Some(5));
 }

@@ -103,6 +103,14 @@ pico_enable_stdio_uart(i2c_wires 1)
 pico_enable_stdio_usb(i2c_wires 0)
 pico_add_extra_outputs(i2c_wires)
 
+# tests/rp2350_mtime.rs: the SIO's RISC-V platform timer, which both
+# architectures can use.
+add_executable(mtime mtime.c)
+target_link_libraries(mtime pico_stdlib hardware_riscv_platform_timer)
+pico_enable_stdio_uart(mtime 1)
+pico_enable_stdio_usb(mtime 0)
+pico_add_extra_outputs(mtime)
+
 # tests/rp2350_timing.rs: how long the SDK's sleeps and alarms really take.
 # The baud rate is only so that the results do not take long to send.
 add_executable(timing timing.c)

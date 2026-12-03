@@ -99,6 +99,7 @@ machine "rp2350a-riscv" {
   object tick_timer0   "clock" { clock = clk_ref / 12 }
   object tick_timer1   "clock" { clock = clk_ref / 12 }
   object tick_watchdog "clock" { clock = clk_ref / 12 }
+  object tick_riscv    "clock" { clock = clk_ref / 12 }
 
   space mem { width = 32 }
 
@@ -185,7 +186,7 @@ machine "rp2350a-riscv" {
   # The always-on domain counts milliseconds off the crystal.
   object powman  "rp.powman" { clock = xtal / 12000 }
 
-  object ticks    "rp.ticks" { timer0 = "tick_timer0", timer1 = "tick_timer1", watchdog = "tick_watchdog" }
+  object ticks    "rp.ticks" { timer0 = "tick_timer0", timer1 = "tick_timer1", watchdog = "tick_watchdog", riscv = "tick_riscv" }
   object timer0   "rp.timer"    { clock = tick_timer0 }
   object timer1   "rp.timer"    { clock = tick_timer1 }
   object watchdog "rp.watchdog" { clock = tick_watchdog }
@@ -229,6 +230,11 @@ machine "rp2350a-riscv" {
   object pads_bank0 "rp.pads"     { bank = "bank0", io = io_bank0 }
   object pads_qspi  "rp.pads"     { bank = "qspi",  io = io_qspi }
   object sio        "rp.sio"      { processors = [cpu0, cpu1], bank0 = io_bank0, qspi = io_qspi }
+  # The SIO's RISC-V platform timer (datasheet §3.1.8), usable from either
+  # architecture: MTIME counting the RISCV tick, a comparator per core. Its
+  # own device, mapped over the SIO's registers for it, so that the rest of
+  # the SIO stays a block nothing has to catch up.
+  object mtime      "rp.mtime"    { clock = tick_riscv, processors = [cpu0, cpu1] }
 
   # A PL011 takes its budget in character times, and the baud rate firmware
   # programs is not modelled: 115200 baud, ten bits a character, as its own
@@ -402,6 +408,7 @@ machine "rp2350a-riscv" {
   map mem 0x50500000 size 0x4000 = qmi.xip-aux
   map mem 0x50600000 size 0x4000 = hstx.fifo
   map mem 0xd0000000 size 0x20000 = sio
+  map mem 0xd00001a4 size 0x1c = mtime { priority = 1 }
 
   # ---------------------------------------------------------------------
   # Between the cores
@@ -418,8 +425,8 @@ machine "rp2350a-riscv" {
   # The standard RISC-V interrupts (datasheet §3.8.4.2.1): `mip.mtip` is the
   # platform timer's per-core comparison, which is also system interrupt 29
   # below, and `mip.msip` that core's bit of `RISCV_SOFTIRQ`.
-  wire sio.mtimecmp_irq0 -> cpu0.mtip
-  wire sio.mtimecmp_irq1 -> cpu1.mtip
+  wire mtime.irq0 -> cpu0.mtip
+  wire mtime.irq1 -> cpu1.mtip
   wire sio.softirq0 -> cpu0.msip
   wire sio.softirq1 -> cpu1.msip
 
@@ -429,6 +436,7 @@ machine "rp2350a-riscv" {
   wire ticks.timer0   -> timer0.enable
   wire ticks.timer1   -> timer1.enable
   wire ticks.watchdog -> watchdog.enable
+  wire ticks.riscv    -> mtime.enable
 
   # ---------------------------------------------------------------------
   # The reset tree (datasheet chapter 7; src/dev/rp2/psm.rs). The watchdog
@@ -460,6 +468,7 @@ machine "rp2350a-riscv" {
   wire psm.bootram    -> bootram.restart
   wire psm.xip        -> qmi.restart
   wire psm.sio        -> sio.restart
+  wire psm.sio        -> mtime.restart
   wire psm.accessctrl -> accessctrl.restart
   # A processor stage resets its hart.
   wire psm.proc0 -> cpu0.reset
@@ -601,8 +610,8 @@ machine "rp2350a-riscv" {
   wire sio.fifo_irq1 -> cpu1.irq25
   wire sio.bell_irq0 -> cpu0.irq26   # SIO_IRQ_BELL
   wire sio.bell_irq1 -> cpu1.irq26
-  wire sio.mtimecmp_irq0 -> cpu0.irq29   # SIO_IRQ_MTIMECMP
-  wire sio.mtimecmp_irq1 -> cpu1.irq29
+  wire mtime.irq0    -> cpu0.irq29     # SIO_IRQ_MTIMECMP
+  wire mtime.irq1    -> cpu1.irq29
   wire clocks.irq  -> cpu0.irq30     # CLOCKS_IRQ
   wire clocks.irq  -> cpu1.irq30
   wire spi0.irq    -> cpu0.irq31     # SPI0_IRQ

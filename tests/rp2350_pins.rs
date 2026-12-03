@@ -43,8 +43,6 @@ machine "rp2350-pins" {
   wire sio.fifo_irq1 -> cpu1.irq25
   wire sio.bell_irq0 -> cpu0.irq26
   wire sio.bell_irq1 -> cpu1.irq26
-  wire sio.mtimecmp_irq0 -> cpu0.irq29
-  wire sio.mtimecmp_irq1 -> cpu1.irq29
 
   # A jumper from GPIO2 to GPIO3: an ordinary one-driver wire.
   wire io_bank0.gpio2 -> io_bank0.gpio3

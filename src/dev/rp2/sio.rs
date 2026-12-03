@@ -15,7 +15,7 @@
 //! | `0x180`–`0x18c` | `DOORBELL_OUT_SET/CLR`, `DOORBELL_IN_SET/CLR` | eight doorbell flags each way |
 //! | `0x190` | `PERI_NONSEC` | storage |
 //! | `0x1a0` | `RISCV_SOFTIRQ` | set/clear flags, one per core, each driving `softirq<n>` — a Hazard3's `mip.msip` |
-//! | `0x1a4`–`0x1bc` | `MTIME_CTRL`, `MTIME`, `MTIMEH`, `MTIMECMP`, `MTIMECMPH` | see below |
+//! | `0x1a4`–`0x1bc` | `MTIME_CTRL`, `MTIME`, `MTIMEH`, `MTIMECMP`, `MTIMECMPH` | not here: [`rp.mtime`](super::mtime), mapped over them |
 //! | `0x1c0`–`0x1e4` | `TMDS_CTRL`, `TMDS_WDATA`, `TMDS_PEEK_*`, `TMDS_POP_*` | `TMDS_CTRL` is storage; the rest read zero |
 //!
 //! **No atomic aliases.** The SIO is not an APB block and `+0x1000`…`+0x3000`
@@ -23,7 +23,7 @@
 //!
 //! # Per core
 //!
-//! `CPUID`, the mailbox ends, the doorbells, `MTIMECMP`, the TMDS control and
+//! `CPUID`, the mailbox ends, the doorbells, the TMDS control and
 //! the interpolators answer differently to each core. The accessing core is
 //! [`MemAttrs::requester`], resolved against `processors = [cpu0, cpu1]` at
 //! bind time exactly as `arm.a9mpcore` does; an access from anything else —
@@ -60,12 +60,9 @@
 //!
 //! # Not modelled, or storage
 //!
-//! * **`MTIME` does not count.** `MTIME_CTRL`, `MTIME`/`MTIMEH` and the
-//!   per-core `MTIMECMP`/`MTIMECMPH` are storage with their reset values, and
-//!   `mtimecmp_irq0`/`mtimecmp_irq1` (`SIO_IRQ_MTIMECMP`, NVIC line 29) are
-//!   the comparison of what is stored: a write that puts `MTIME` at or past a
-//!   core's `MTIMECMP` raises its line, and time never does. pico-sdk on Arm
-//!   uses `TIMER0`, not this.
+//! * The RISC-V platform timer is a device of its own,
+//!   [`rp.mtime`](super::mtime), mapped over `0x1a4`–`0x1bc`; this block
+//!   decodes nothing there.
 //! * The TMDS encoder: `TMDS_CTRL` stores, the symbol registers read zero.
 //! * The Non-secure bank at `0xd0020000`, `ACCESSCTRL`'s GPIO mask, and
 //!   `PERI_NONSEC`'s effect.
@@ -91,8 +88,6 @@
 //! wire sio.fifo_irq1 -> cpu1.irq25
 //! wire sio.bell_irq0 -> cpu0.irq26
 //! wire sio.bell_irq1 -> cpu1.irq26
-//! wire sio.mtimecmp_irq0 -> cpu0.irq29
-//! wire sio.mtimecmp_irq1 -> cpu1.irq29
 //! ```
 //!
 //! Sources: the RP2350 datasheet §3.1 and its register list §3.1.11;
@@ -127,7 +122,8 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
 use crate::machine::{BindCtx, Instance};
 
 const CLASS_NAME: &str = "rp.sio";
-const STATE_VERSION: u32 = 1;
+/// 2: the platform timer moved to `rp.mtime`.
+const STATE_VERSION: u32 = 2;
 
 /// How much the Secure SIO decodes: up to the Non-secure mirror at
 /// `0xd0020000`. The registers end at `0x1e8`; the rest reads zero.
@@ -216,11 +212,6 @@ const DOORBELL_IN_SET: u64 = 0x188;
 const DOORBELL_IN_CLR: u64 = 0x18c;
 const PERI_NONSEC: u64 = 0x190;
 const RISCV_SOFTIRQ: u64 = 0x1a0;
-const MTIME_CTRL: u64 = 0x1a4;
-const MTIME: u64 = 0x1b0;
-const MTIMEH: u64 = 0x1b4;
-const MTIMECMP: u64 = 0x1b8;
-const MTIMECMPH: u64 = 0x1bc;
 const TMDS_CTRL: u64 = 0x1c0;
 
 const FIFO_ST_VLD: u32 = 1 << 0;
@@ -234,8 +225,6 @@ const GPIO_HI_MASK: u32 = 0xff00_ffff;
 const GPIO_HI_QSPI_LSB: u32 = 24;
 
 const PERI_NONSEC_MASK: u32 = 0x23;
-const MTIME_CTRL_MASK: u32 = 0xf;
-const MTIME_CTRL_RESET: u32 = 0xd;
 /// `TMDS_CTRL` less its self-clearing `CLEAR_BALANCE`.
 const TMDS_CTRL_MASK: u32 = 0x0f9f_ffff;
 
@@ -254,7 +243,7 @@ const CTRL_OVERF: u32 = 1 << 25;
 const CTRL_LANE_MASK: u32 = 0x001f_ffff;
 
 /// The output pins, in `outs` order.
-const PIN_NAMES: [&str; 4] = ["fifo_irq", "bell_irq", "mtimecmp_irq", "softirq"];
+const PIN_NAMES: [&str; 3] = ["fifo_irq", "bell_irq", "softirq"];
 const OUTPUTS: usize = PIN_NAMES.len() * 2;
 
 /// One mailbox: four words, first in first out.
@@ -497,9 +486,6 @@ struct State {
     doorbell: [u8; 2],
     peri_nonsec: u32,
     softirq: u32,
-    mtime_ctrl: u32,
-    mtime: u64,
-    mtimecmp: [u64; 2],
     tmds_ctrl: [u32; 2],
     /// `interp[core][index]`.
     interp: [[Interp; 2]; 2],
@@ -515,9 +501,6 @@ impl State {
             doorbell: [0; 2],
             peri_nonsec: 0,
             softirq: 0,
-            mtime_ctrl: MTIME_CTRL_RESET,
-            mtime: 0,
-            mtimecmp: [u64::MAX; 2],
             tmds_ctrl: [0; 2],
             interp: [[Interp::default(); 2]; 2],
         }
@@ -540,16 +523,15 @@ impl State {
         st
     }
 
-    /// The eight outputs, in `outs` order: each kind for core 0, then core 1.
+    /// The six outputs, in `outs` order: each kind for core 0, then core 1.
     fn levels(&self) -> [bool; OUTPUTS] {
         let mut levels = [false; OUTPUTS];
         for cpu in 0..2 {
             levels[cpu] = self.fifo_st(cpu) & (FIFO_ST_VLD | FIFO_ST_WOF | FIFO_ST_ROE) != 0;
             levels[2 + cpu] = self.doorbell[cpu] != 0;
-            levels[4 + cpu] = self.mtime >= self.mtimecmp[cpu];
             // "The register has a single bit per hart, which asserts the soft
             // IRQ interrupt to that hart" (datasheet §3.8.4.2.1).
-            levels[6 + cpu] = self.softirq & (1 << cpu) != 0;
+            levels[4 + cpu] = self.softirq & (1 << cpu) != 0;
         }
         levels
     }
@@ -752,11 +734,6 @@ impl Registers {
             PERI_NONSEC => self.with(|s| s.peri_nonsec),
             // The flags read back in both the SET and the CLR positions.
             RISCV_SOFTIRQ => self.with(|s| s.softirq | s.softirq << 8),
-            MTIME_CTRL => self.with(|s| s.mtime_ctrl),
-            MTIME => self.with(|s| s.mtime as u32),
-            MTIMEH => self.with(|s| (s.mtime >> 32) as u32),
-            MTIMECMP => self.with(|s| s.mtimecmp[cpu] as u32),
-            MTIMECMPH => self.with(|s| (s.mtimecmp[cpu] >> 32) as u32),
             TMDS_CTRL => self.with(|s| s.tmds_ctrl[cpu]),
             _ => 0,
         }
@@ -764,8 +741,6 @@ impl Registers {
 
     fn write_reg(&self, offset: u64, value: u32, attrs: MemAttrs) {
         let cpu = self.cpu_of(attrs);
-        let low = |old: u64| (old & !0xffff_ffff) | u64::from(value);
-        let high = |old: u64| (old & 0xffff_ffff) | (u64::from(value) << 32);
         match offset {
             GPIO_OUT..GPIO_END => {
                 let (word, base) = if offset < GPIO_OE {
@@ -809,11 +784,6 @@ impl Registers {
             RISCV_SOFTIRQ => self.with(|s| {
                 s.softirq = (s.softirq | (value & 3)) & !((value >> 8) & 3);
             }),
-            MTIME_CTRL => self.with(|s| s.mtime_ctrl = value & MTIME_CTRL_MASK),
-            MTIME => self.with(|s| s.mtime = low(s.mtime)),
-            MTIMEH => self.with(|s| s.mtime = high(s.mtime)),
-            MTIMECMP => self.with(|s| s.mtimecmp[cpu] = low(s.mtimecmp[cpu])),
-            MTIMECMPH => self.with(|s| s.mtimecmp[cpu] = high(s.mtimecmp[cpu])),
             TMDS_CTRL => self.with(|s| s.tmds_ctrl[cpu] = value & TMDS_CTRL_MASK),
             _ => {}
         }
@@ -952,7 +922,7 @@ impl Sio {
     }
 
     /// Which output a port name is: `fifo_irq<n>`, `bell_irq<n>`,
-    /// `mtimecmp_irq<n>` or `softirq<n>`.
+    /// or `softirq<n>`.
     fn pin(port: &str) -> Option<usize> {
         PIN_NAMES
             .iter()
@@ -1042,7 +1012,6 @@ impl Device for Sio {
             w.write_bool(state.roe[cpu])?;
             w.write_bool(state.wof[cpu])?;
             w.write_u8(state.doorbell[cpu])?;
-            w.write_u64(state.mtimecmp[cpu])?;
             w.write_u32(state.tmds_ctrl[cpu])?;
             for interp in state.interp[cpu] {
                 for word in interp.accum.into_iter().chain(interp.base).chain(interp.ctrl) {
@@ -1053,8 +1022,6 @@ impl Device for Sio {
         w.write_u32(state.spinlocks)?;
         w.write_u32(state.peri_nonsec)?;
         w.write_u32(state.softirq)?;
-        w.write_u32(state.mtime_ctrl)?;
-        w.write_u64(state.mtime)?;
         // The GPIO words are the banks'; they are written here as well so a
         // block with banks of its own restores whole. Beside an IO block the
         // same values are simply restored twice.
@@ -1083,7 +1050,6 @@ impl Device for Sio {
             state.roe[cpu] = r.read_bool()?;
             state.wof[cpu] = r.read_bool()?;
             state.doorbell[cpu] = r.read_u8()?;
-            state.mtimecmp[cpu] = r.read_u64()?;
             state.tmds_ctrl[cpu] = r.read_u32()? & TMDS_CTRL_MASK;
             for interp in &mut state.interp[cpu] {
                 for word in interp
@@ -1099,8 +1065,6 @@ impl Device for Sio {
         state.spinlocks = r.read_u32()?;
         state.peri_nonsec = r.read_u32()? & PERI_NONSEC_MASK;
         state.softirq = r.read_u32()? & 3;
-        state.mtime_ctrl = r.read_u32()? & MTIME_CTRL_MASK;
-        state.mtime = r.read_u64()?;
         let out = r.read_u64()?;
         let oe = r.read_u64()?;
         self.regs.with(|s| *s = state);
@@ -1129,8 +1093,8 @@ impl Device for Sio {
         let pin = Sio::pin(port).ok_or_else(|| Error::Config {
             at: port.to_string(),
             message: format!(
-                "an SIO drives `fifo_irq<n>`, `bell_irq<n>`, `mtimecmp_irq<n>` and \
-                 `softirq<n>` for cores 0 and 1; `{port}` is none of them"
+                "an SIO drives `fifo_irq<n>`, `bell_irq<n>` and `softirq<n>` for cores 0 \
+                 and 1; `{port}` is none of them"
             ),
         })?;
         self.regs.outs.lock()[pin] = Some(source);

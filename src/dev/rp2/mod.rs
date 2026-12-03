@@ -32,6 +32,7 @@
 //! | [`tickin`] | — | the `enable` input a tick consumer counts under |
 //! | [`ticks`] | `rp.ticks` | the six tick generators: re-rate and gate each consumer's tick |
 //! | [`timer`] | `rp.timer` | a system timer: the 64-bit microsecond counter and four alarms |
+//! | [`mtime`] | `rp.mtime` | the SIO's RISC-V platform timer: `MTIME` counting its tick, a comparator and an interrupt per core |
 //! | [`watchdog`] | `rp.watchdog` | the watchdog: countdown, `REASON`, and scratch that survives its reset |
 //! | [`powman`] | `rp.powman` | the power manager: password-protected registers and the always-on millisecond timer |
 //! | [`sha256`] | `rp.sha256` | the SHA-256 accelerator: a real compression function over software-padded blocks |
@@ -135,6 +136,7 @@ classes! {
     resets,
     ticks,
     timer,
+    mtime,
     watchdog,
     sha256,
     syscfg,
