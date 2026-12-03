@@ -772,8 +772,9 @@ fn bswap(value: u32, bytes: u32) -> u32 {
     }
 }
 
-/// Which pulsed requests ([`PULSED`]) some channel is waiting on: active,
-/// selecting the request, and connected to it ([`DreqSecurity`]). What a
+/// Which pulsed requests (`DREQ_PWM_WRAP0`…`11`) some channel is waiting
+/// on: active, selecting the request, and connected to it
+/// ([`DreqSecurity`]). What a
 /// peripheral that pulses its request reads to decide whether an instant
 /// it would otherwise pass by in silence — a PWM wrap — has to be an event
 /// of its own. Derived from the channels, never saved.

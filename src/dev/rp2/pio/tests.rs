@@ -1208,9 +1208,7 @@ fn blocks_of_different_security_are_strangers_and_secure_pins_read_low() {
     // PIO1 opened to Non-secure code (NSP): PIO0 and PIO2 are denied it,
     // on every pin. GPIO 0 and 1 granted to Non-secure code.
     let mut denied = [0u32; crate::dev::rp2::pins::MAX_PINS];
-    for word in &mut denied {
-        *word = (1 << FUNCSEL_PIO0) | (1 << (FUNCSEL_PIO0 + 2));
-    }
+    denied.fill((1 << FUNCSEL_PIO0) | (1 << (FUNCSEL_PIO0 + 2)));
     io.bank().set_ns_functions(&denied);
     io.bank()
         .set_security(0b11, crate::core::space::RequesterId::ANONYMOUS);
@@ -1231,9 +1229,7 @@ fn blocks_of_different_security_are_strangers_and_secure_pins_read_low() {
     assert_eq!(sm(&pio1, 0).x & 0xf, 0b0011);
     assert_eq!(sm(&pio2, 0).x & 0xf, 0b1111);
     // All three Secure again: one domain, every pin.
-    for word in &mut denied {
-        *word = 0b111 << FUNCSEL_PIO0;
-    }
+    denied.fill(0b111 << FUNCSEL_PIO0);
     io.bank().set_ns_functions(&denied);
     wr(&pio0, sm_reg(0, SM_INSTR), u32::from(jmp(ALWAYS, 0)));
     run(&pio0, 4);
