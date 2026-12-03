@@ -1919,6 +1919,55 @@ fn a_reset_request_is_latched_and_acted_on_at_the_next_step() {
     assert_eq!(h.hart.x(10), 1);
 }
 
+/// The chunk of `hart`.
+fn snapshot_of(hart: &Hart) -> Result<Vec<u8>> {
+    let mut shape = MachineShape::new();
+    shape.add_device("hart", CLASS.name)?;
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("hart", CLASS.name, CLASS.version)?;
+        hart.save(&mut chunk)?;
+    }
+    w.to_vec()
+}
+
+/// Make `hart` the one `bytes` were taken of.
+fn restore_into(hart: &Hart, bytes: &[u8]) -> Result<()> {
+    let reader = StateReader::new(bytes)?;
+    let chunk = reader.load("hart", CLASS.name, CLASS.version, &Migrations::new())?;
+    let mut cr = chunk.reader();
+    hart.load(&mut cr)?;
+    cr.end()
+}
+
+#[test]
+fn a_reset_latched_and_not_yet_taken_survives_a_snapshot() -> Result<()> {
+    let h = Harness::rv64i(&[addi(10, 0, 1), addi(10, 0, 2)]);
+    h.steps(2);
+    let quiet = snapshot_of(&h.hart)?;
+    h.hart.request_reset();
+    let latched = snapshot_of(&h.hart)?;
+    assert_eq!(latched.len(), quiet.len() + 1, "one byte, and only then");
+
+    // Into a hart that had none, and one that had its own.
+    let other = Harness::rv64i(&[addi(10, 0, 1), addi(10, 0, 2)]);
+    restore_into(&other.hart, &latched)?;
+    other.steps(1);
+    assert_eq!(
+        other.hart.pc(),
+        BASE + 4,
+        "the reset ran, then one instruction"
+    );
+    assert_eq!(other.hart.x(10), 1);
+    other.hart.request_reset();
+    restore_into(&other.hart, &quiet)?;
+    assert!(
+        !other.hart.lines.reset_requested(),
+        "the latch was not saved"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_budget_carries_its_overshoot_into_the_next_one() {
     let h = Harness::rv64i(&[addi(10, 0, 1); 16]);

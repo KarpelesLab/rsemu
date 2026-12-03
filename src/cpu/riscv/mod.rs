@@ -1918,6 +1918,13 @@ impl Device for Hart {
             w.write_u32(c.meicontext)?;
             w.write_u64(self.lines.irq())?;
         }
+        // A reset the input has latched and the hart has not yet taken — a
+        // hart whose clock is not running takes it only when it next runs.
+        // Written only when there is one, after everything else, so that
+        // every other snapshot, and its hash, is what it always was.
+        if self.lines.reset_requested() {
+            w.write_bool(true)?;
+        }
         Ok(())
     }
 
@@ -2026,6 +2033,12 @@ impl Device for Hart {
         self.lines.set_all_pending(pending);
         self.lines.set_all_irq(levels);
         self.lines.take_unblock();
+        // The latch is the saved hart's, not this one's: absent, there was
+        // none.
+        self.lines.take_reset_request();
+        if r.remaining() > 0 && r.read_bool()? {
+            self.lines.request_reset();
+        }
         self.publish_sleep(true);
         Ok(())
     }
