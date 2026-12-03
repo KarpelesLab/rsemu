@@ -11,7 +11,11 @@
 //      once more with the level still high, which must not sleep at all.
 //
 // Then it asks POWMAN to power the switched core down for 80 ms. Pass 1 is
-// what boots when the alarm brings it back.
+// what boots when the alarm brings it back. It first asks for a power-down
+// with a GPIO power-up source already standing — GPIO 9 pulled up, waking on
+// high — which POWMAN ignores, then powers the core down again with SRAM1
+// kept on and GPIO 8 rising as the only way back. Pass 2 is what boots then:
+// a word left in SRAM1 is still there and one left in SRAM0 is not.
 //
 // The clock set-up before going dormant is the sequence of pico-extras'
 // `sleep_run_from_dormant_source` (pico_sleep, BSD-3-Clause, Copyright (c)
@@ -37,6 +41,13 @@
 #define PIN_EDGE 6
 #define PIN_LEVEL 7
 #define PIN_HELD 4
+#define PIN_WAKE 8
+#define PIN_STANDING 9
+
+// Words in SRAM nothing else uses: the top of SRAM0 and of the main part
+// of SRAM1, below the stacks in SRAM8/9.
+#define SRAM0_WORD ((volatile uint32_t *)0x2003fff0)
+#define SRAM1_WORD ((volatile uint32_t *)0x2007fff0)
 
 static void quiesce(void) {
     stdio_flush();
@@ -88,7 +99,15 @@ int main(void) {
     unsigned stage = powman_hw->scratch[0];
     powman_hw->scratch[0] = stage + 1;
 
-    if (stage != 0) {
+    if (stage == 2) {
+        // GPIO 8 powered the core back up.
+        printf("stage 2: chip_reset=%08lx last_pwrup=%08lx sram0=%08lx sram1=%08lx\n",
+               (unsigned long)powman_hw->chip_reset, (unsigned long)powman_hw->last_swcore_pwrup,
+               (unsigned long)*SRAM0_WORD, (unsigned long)*SRAM1_WORD);
+        puts("done");
+        while (1) tight_loop_contents();
+    }
+    if (stage == 1) {
         // The alarm powered the core back up and the ROM booted us again.
         printf("stage 1: chip_reset=%08lx last_pwrup=%08lx state=%08lx slept_ms=%lu "
                "pad4=%03lx aon1=%08lx\n",
@@ -96,8 +115,27 @@ int main(void) {
                (unsigned long)powman_hw->state,
                (unsigned long)(powman_timer_get_ms() - powman_hw->scratch[2]),
                (unsigned long)pads_bank0_hw->io[PIN_HELD], (unsigned long)powman_hw->scratch[1]);
-        puts("done");
-        while (1) tight_loop_contents();
+
+        powman_power_state sram1_only =
+            powman_power_state_with_domain_on(POWMAN_POWER_STATE_NONE, POWMAN_POWER_DOMAIN_SRAM_BANK1);
+        // A source that is already asking: the request is ignored.
+        gpio_init(PIN_STANDING);
+        gpio_pull_up(PIN_STANDING);
+        powman_enable_gpio_wakeup(1, PIN_STANDING, false, true);
+        int rc = powman_set_power_state(sram1_only);
+        printf("standing: rc=%d req=%08lx\n", rc, (unsigned long)powman_hw->current_pwrup_req);
+        powman_disable_gpio_wakeup(1);
+
+        // Down with SRAM1 kept, and only a rising GPIO 8 to come back by.
+        *SRAM0_WORD = 0x5a5a0000u;
+        *SRAM1_WORD = 0x5a5a0001u;
+        gpio_init(PIN_WAKE);
+        powman_enable_gpio_wakeup(0, PIN_WAKE, true, true);
+        printf("gpio: powering down\n");
+        quiesce();
+        rc = powman_set_power_state(sram1_only);
+        if (rc != PICO_OK) printf("refused: %d\n", rc);
+        while (1) __wfi();
     }
 
     // The always-on timer, on the oscillator that outlives the others.

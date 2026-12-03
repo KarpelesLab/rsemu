@@ -205,8 +205,13 @@ machine "rp2350a-riscv" {
   # `runtime_init_early_resets` for the rest.
   object resets  "rp.resets" { }
   object psm     "rp.psm" { }
-  # The always-on domain counts milliseconds off the crystal.
-  object powman  "rp.powman" { clock = xtal / 12000 }
+  # The always-on domain counts milliseconds off the crystal. `bank0` and
+  # `qspi` are the pins its GPIO power-up sources PWRUP0-3 watch; `space` is
+  # where the memories are that a domain switched off loses (src/dev/rp2/
+  # powman.rs, "Powering the switched core down").
+  object powman  "rp.powman" {
+    clock = xtal / 12000, space = mem, bank0 = io_bank0, qspi = io_qspi
+  }
 
   object ticks    "rp.ticks" { timer0 = "tick_timer0", timer1 = "tick_timer1", watchdog = "tick_watchdog", riscv = "tick_riscv" }
   object timer0   "rp.timer"    { clock = tick_timer0 }
@@ -532,6 +537,8 @@ machine "rp2350a-riscv" {
   wire powman.chip-reset -> watchdog.chip-reset
   wire powman.isolate    -> pads_bank0.isolate
   wire powman.isolate    -> pads_qspi.isolate
+  # The XIP power domain switched off takes the cache's contents with it.
+  wire powman.xip-lost   -> qmi.power-lost
 
   # ---------------------------------------------------------------------
   # Low power (datasheet §6.2, §6.5). An oscillator put into the DORMANT

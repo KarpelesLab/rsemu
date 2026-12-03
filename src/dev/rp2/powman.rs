@@ -32,16 +32,17 @@
 //! | `BOOTDIS` | `NOW` is write-one-to-clear, `NEXT` can be set but not cleared |
 //! | `VREG_CTRL.UNLOCK` | sticky once set |
 //! | `VREG_STS` | reads `VOUT_OK`: the regulator is in regulation and has started |
-//! | `INTR`/`INTE`/`INTF`/`INTS` | `INTR.TIMER` follows `TIMER.ALARM`. `irq_timer` is `INTS.TIMER`; `irq_pow` is the other three |
+//! | `INTR`/`INTE`/`INTF`/`INTS` | `INTR.TIMER` follows `TIMER.ALARM`. `irq_timer` is `INTS.TIMER`; `irq_pow` is the other three; `STATE_REQ_IGNORED` and `PWRUP_WHILE_WAITING` follow the `STATE` flags of those names |
+//! | `PWRUP0`…`3` | the GPIO power-up sources, see "Powering the switched core down"; `STATUS` is the edge latch (write-one-to-clear), `RAW_STATUS` the selected pin while enabled |
+//! | `CURRENT_PWRUP_REQ`, `LAST_SWCORE_PWRUP` | the requests standing now, and which ended the last power-down: one bit each, `PWRUPn` at bit `n + 1` and the alarm at bit 6 |
 //!
 //! Everything else — `VREG*`, `BOD*`, `LPOSC`, `SEQ_CFG`,
 //! `POW_FASTDIV`, `POW_DELAY`, `EXT_CTRL0/1`, `EXT_TIME_REF`, the
-//! `*_FREQ_KHZ_*` pairs, `PWRUP0`…`3`, `DBG_PWRCFG`, `DBGCONFIG`, `SCRATCH*`,
+//! `*_FREQ_KHZ_*` pairs, `DBG_PWRCFG`, `DBGCONFIG`, `SCRATCH*`,
 //! `BOOT*` — is **storage** with the datasheet's masks and reset values.
 //! Read-only status inside them reads as a chip that is powered and idle:
 //! `VREG.UPDATE_IN_PROGRESS` 0 (so `vreg_set_voltage`'s wait ends),
-//! `SEQ_CFG.USING_FAST_POWCK` 1, `PWRUPn.STATUS`/`RAW_STATUS` 0,
-//! `CURRENT_PWRUP_REQ` and `LAST_SWCORE_PWRUP` 0 (a chip reset).
+//! `SEQ_CFG.USING_FAST_POWCK` 1.
 //!
 //! # `STATE`: the power sequencer
 //!
@@ -57,9 +58,12 @@
 //! * a request that mixes power-ups and power-downs, or leaves SWCORE on
 //!   with XIP off, sets `BAD_SW_REQ` and performs only its power-ups, as the
 //!   datasheet says;
+//! * with a GPIO power-up request standing, nothing happens but
+//!   `REQ_IGNORED` (§6.2.3.1) — what pico-sdk's `powman_set_power_state`
+//!   reports as `PICO_ERROR_PRECONDITION_NOT_MET`;
 //! * a valid request that keeps SWCORE on **completes inside the write**:
-//!   `CURRENT` becomes `REQ` and `CHANGING` is never seen set. Nothing is
-//!   actually unpowered — an SRAM bank "switched off" keeps its contents;
+//!   `CURRENT` becomes `REQ` and `CHANGING` is never seen set. An SRAM
+//!   domain switched off loses its contents (below);
 //! * a valid request to power SWCORE down sets `WAITING`, which on hardware
 //!   lasts until the processors halt, and is then carried out — see below.
 //!
@@ -77,19 +81,36 @@
 //!    the level it was driving (§9.7) — and `swcore-off` goes high, which
 //!    stops the processors. `CURRENT` reads the requested state.
 //! 2. Nothing runs but the always-on timer.
-//! 3. When the alarm fires with `TIMER.PWRUP_ON_ALARM` set, the core comes
-//!    back: `swcore-off` falls, `chip-reset` restarts everything under the
+//! 3. When the alarm fires with `TIMER.PWRUP_ON_ALARM` set, or an enabled
+//!    GPIO source sees its level or its edge, the core comes back:
+//!    `swcore-off` falls, `chip-reset` restarts everything under the
 //!    power-on state machine, and the processors boot from the ROM with
-//!    `CHIP_RESET.HAD_SWCORE_PD`, `LAST_SWCORE_PWRUP` naming the alarm,
+//!    `CHIP_RESET.HAD_SWCORE_PD`, `LAST_SWCORE_PWRUP` naming the source,
 //!    `STATE` back at P0.0, and `SCRATCH`/`BOOT` — and the time — intact.
 //!    The ROM then takes the `BOOT0`…`3` vector if firmware left one.
 //!
 //! Without the wire (a board whose processors have no `hold`) `WAITING`
 //! stays set and nothing is powered down, as before.
 //!
-//! Memory is not unpowered: the SRAM a state switches off keeps its
-//! contents through it, which firmware that asked for it to be lost cannot
-//! tell from the garbage it would otherwise find.
+//! **The GPIO sources** read the pins of the banks `bank0` and `qspi` name
+//! (sources 0–47, then QSPI SS, SD0–SD3, SCLK), as each bank's input after
+//! the pad's input enable. An enabled edge source latches its edge in
+//! `STATUS` whenever it sees one; a level source asks for as long as its
+//! pin is at its level. A request that stands when the power-down would be
+//! carried out halts it (`PWRUP_WHILE_WAITING`, `REQ_IGNORED`, and their
+//! `INTR` bits); one that arrives while the core is down powers it up on
+//! the next tick of this block. The alarm is the datasheet's exception: one
+//! that fires during the sequence powers the core up once it is down.
+//!
+//! **Memory is lost with its domain** (§6.2.1, §6.5.5). SRAM0 (`0x20000000`
+//! – `0x2003ffff`), SRAM1 (the rest, SRAM8/9 included) and the XIP domain
+//! (boot RAM, and the XIP cache through `xip-lost`) switched off — with the
+//! core or, for the two SRAMs, with it running — come back holding what the
+//! datasheet calls "completely undefined": here every word is the low half
+//! of its address times `0x9e3779b97f4a7c15`, the same on every run and
+//! never the zeros a cold model starts with. A domain left on keeps every
+//! byte. The memories are written through the space `space =` names, with
+//! debug attributes; without one they keep their contents.
 //!
 //! `CHANGING` therefore always reads 0, which is what the boot ROM polls for
 //! before and after it writes `STATE = 0x5afe0000`.
@@ -176,10 +197,9 @@
 //!
 //! # Not modelled
 //!
-//! * The GPIO power-up sources: `PWRUP0`…`3` are storage, so a powered-down
-//!   core comes back by the alarm or not at all. With them the
-//!   `BOOTDIS.NEXT` → `NOW` transfer on power-up and the
-//!   `STATE.REQ_IGNORED` / `PWRUP_WHILE_WAITING` flags (never set).
+//! * The `BOOTDIS.NEXT` → `NOW` transfer on power-up; the debugger's power-up
+//!   request (`CSYSPWRUPREQ`, `DBG_PWRCFG`); `EXT_CTRL0/1`'s power-aware
+//!   GPIOs; `SEQ_CFG.HW_PWRUP_SRAM*`, so a power-up always returns to P0.0.
 //! * The DORMANT state is the oscillators' ([`rp.xosc`](super::xosc)); this
 //!   block's part in it is the `alarm` output, pulsed when `TIMER.ALARM`
 //!   asserts, which wakes them. The timer keeps counting whichever tick
@@ -205,7 +225,8 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::ToString;
-use alloc::sync::Arc;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -214,17 +235,20 @@ use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::Props;
 use crate::core::sched::{LazyHandle, LazyLink};
-use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
+use crate::core::space::{AddressSpace, MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::pins::{PIN_BANK, PinBank, PinClient};
 use crate::dev::rp2::resetin::{self, Strobed, Strobes};
-use crate::machine::Instance;
-use crate::machine::validate::{ClassSchema, PortDir};
+use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
+use crate::machine::{BindCtx, Instance};
 
 const CLASS_NAME: &str = "rp.powman";
-const STATE_VERSION: u32 = 1;
+/// 2: the GPIO power-up latches, the two `STATE` flags, the memory owed a
+/// scramble.
+const STATE_VERSION: u32 = 2;
 
 /// The power-management interrupt output (NVIC 44 on an RP2350).
 pub const IRQ_POW_PIN: &str = "irq_pow";
@@ -246,6 +270,9 @@ pub const ALARM_PIN: &str = "alarm";
 /// The output that is high while the switched core is powered down: what a
 /// board holds its processors with.
 pub const SWCORE_OFF_PIN: &str = "swcore-off";
+/// The output pulsed when the XIP power domain is switched off: the XIP
+/// cache's tags and data are gone (`rp.qmi`'s `power-lost`).
+pub const XIP_LOST_PIN: &str = "xip-lost";
 
 const STROBE_WATCHDOG: u32 = 0;
 
@@ -340,8 +367,34 @@ const WDSEL_RESET_RSM: u32 = 1 << 12;
 const SEQ_CFG_USING_FAST_POWCK: u32 = 1 << 20;
 
 const STATE_REQ_LSB: u32 = 4;
+const STATE_REQ_IGNORED: u32 = 1 << 8;
+const STATE_PWRUP_WHILE_WAITING: u32 = 1 << 9;
 const STATE_BAD_SW_REQ: u32 = 1 << 10;
 const STATE_WAITING: u32 = 1 << 12;
+/// `STATE.CURRENT`/`REQ` bits for the two SRAM domains.
+const DOMAIN_SRAM0: u32 = 1 << 1;
+const DOMAIN_SRAM1: u32 = 1 << 0;
+
+/// `PWRUP0`…`3`, and their fields (datasheet Table 545).
+const PWRUP0: u64 = 0x8c;
+const PWRUP3: u64 = 0x98;
+const PWRUP_SOURCE: u32 = 0x3f;
+const PWRUP_ENABLE: u32 = 1 << 6;
+const PWRUP_DIRECTION: u32 = 1 << 7;
+const PWRUP_MODE_EDGE: u32 = 1 << 8;
+const PWRUP_STATUS: u32 = 1 << 9;
+const PWRUP_RAW_STATUS: u32 = 1 << 10;
+/// `CURRENT_PWRUP_REQ`, read-only: the power-up requests pending now.
+const CURRENT_PWRUP_REQ: u64 = 0x9c;
+/// The sources' numbering: GPIO 0–47, then QSPI SS, SD0–SD3 and SCLK.
+const PWRUP_QSPI_FIRST: u32 = 48;
+/// Where those six are in `rp.io-qspi`'s bank: DP, DM, SCLK, SS, SD0–SD3.
+const QSPI_BANK_PIN: [u32; 6] = [3, 4, 5, 6, 7, 2];
+
+/// The memories each power domain holds (datasheet §6.2.1, §6.5.5).
+const SRAM0_SPAN: (u64, u64) = (0x2000_0000, 0x2004_0000);
+const SRAM1_SPAN: (u64, u64) = (0x2004_0000, 0x2008_2000);
+const BOOT_RAM_SPAN: (u64, u64) = (0x400e_0000, 0x400e_0400);
 /// `STATE.CURRENT`/`REQ` bit for the switched core.
 const DOMAIN_SWCORE: u32 = 1 << 3;
 /// `STATE.CURRENT`/`REQ` bit for the XIP cache.
@@ -368,6 +421,8 @@ const BOOTDIS_NOW: u32 = 1 << 0;
 const BOOTDIS_NEXT: u32 = 1 << 1;
 
 const INT_TIMER: u32 = 1 << 1;
+const INT_STATE_REQ_IGNORED: u32 = 1 << 2;
+const INT_PWRUP_WHILE_WAITING: u32 = 1 << 3;
 #[cfg(test)]
 const INT_MASK: u32 = 0xf;
 
@@ -421,6 +476,14 @@ struct State {
     source: TickSource,
     /// The tick of its own domain this device has been advanced to.
     tick: u64,
+    /// `PWRUPn.STATUS`: an edge latched, bit `n`.
+    pwrup_latched: u8,
+    /// `STATE.REQ_IGNORED` and `STATE.PWRUP_WHILE_WAITING`.
+    req_ignored: bool,
+    pwrup_while_waiting: bool,
+    /// Power domains switched off whose memory has yet to be scrambled:
+    /// `STATE` domain bits.
+    lost: u32,
 }
 
 impl State {
@@ -443,6 +506,72 @@ impl State {
             alarm: false,
             source: TickSource::Lposc,
             tick: 0,
+            pwrup_latched: 0,
+            req_ignored: false,
+            pwrup_while_waiting: false,
+            lost: 0,
+        }
+    }
+
+    /// `PWRUPn`'s stored fields.
+    fn pwrup(&self, n: usize) -> u32 {
+        self.word(PWRUP0 + 4 * n as u64)
+    }
+
+    /// The level of the pin `PWRUPn` selects, given each bank's inputs;
+    /// `None` for a source this package does not have.
+    fn pwrup_level(&self, n: usize, levels: [u64; 2]) -> Option<bool> {
+        let source = self.pwrup(n) & PWRUP_SOURCE;
+        if source < PWRUP_QSPI_FIRST {
+            Some(levels[0] >> source & 1 != 0)
+        } else {
+            let pin = *QSPI_BANK_PIN.get((source - PWRUP_QSPI_FIRST) as usize)?;
+            Some(levels[1] >> pin & 1 != 0)
+        }
+    }
+
+    /// The GPIO power-up requests standing now, bit `n` for `PWRUPn`: an
+    /// enabled source at its level, or an enabled edge source with an edge
+    /// latched. "Both types of event get latched into the current_pwrup_req
+    /// register."
+    fn pwrup_requests(&self, levels: [u64; 2]) -> u8 {
+        let mut requests = 0;
+        for n in 0..4 {
+            let word = self.pwrup(n);
+            if word & PWRUP_ENABLE == 0 {
+                continue;
+            }
+            let standing = if word & PWRUP_MODE_EDGE != 0 {
+                self.pwrup_latched & (1 << n) != 0
+            } else {
+                self.pwrup_level(n, levels) == Some(word & PWRUP_DIRECTION != 0)
+            };
+            if standing {
+                requests |= 1 << n;
+            }
+        }
+        requests
+    }
+
+    /// Latch the edges `PWRUPn` is watching for in a change of `bank`'s
+    /// inputs from `old` to `new`.
+    fn latch_edges(&mut self, bank: usize, old: [u64; 2], new: [u64; 2]) {
+        for n in 0..4 {
+            let word = self.pwrup(n);
+            if word & (PWRUP_ENABLE | PWRUP_MODE_EDGE) != PWRUP_ENABLE | PWRUP_MODE_EDGE {
+                continue;
+            }
+            let source = word & PWRUP_SOURCE;
+            if (source >= PWRUP_QSPI_FIRST) != (bank == 1) {
+                continue;
+            }
+            let (Some(was), Some(now)) = (self.pwrup_level(n, old), self.pwrup_level(n, new))
+            else {
+                continue;
+            };
+            if was != now && now == (word & PWRUP_DIRECTION != 0) {
+                self.pwrup_latched |= 1 << n;
+            }
         }
     }
 
@@ -472,7 +601,14 @@ impl State {
     }
 
     fn intr(&self) -> u32 {
-        if self.alarm { INT_TIMER } else { 0 }
+        let mut intr = if self.alarm { INT_TIMER } else { 0 };
+        if self.req_ignored {
+            intr |= INT_STATE_REQ_IGNORED;
+        }
+        if self.pwrup_while_waiting {
+            intr |= INT_PWRUP_WHILE_WAITING;
+        }
+        intr
     }
 
     fn ints(&self) -> u32 {
@@ -501,11 +637,25 @@ impl State {
         if self.waiting {
             value |= STATE_WAITING;
         }
+        if self.req_ignored {
+            value |= STATE_REQ_IGNORED;
+        }
+        if self.pwrup_while_waiting {
+            value |= STATE_PWRUP_WHILE_WAITING;
+        }
         value
     }
 
     /// A write of `STATE.REQ` (datasheet, `STATE` register description).
-    fn request(&mut self, req: u32) {
+    /// `pwrups` is the GPIO power-up requests standing: "If there is a
+    /// pending power up request, STATE.REQ_IGNORED is set and no further
+    /// action is taken" (§6.2.3.1).
+    fn request(&mut self, req: u32, pwrups: u8) {
+        if pwrups != 0 {
+            self.req_ignored = true;
+            return;
+        }
+        let was = self.current;
         self.req = req;
         let ups = self.current & !req;
         let downs = req & !self.current;
@@ -524,6 +674,9 @@ impl State {
             self.bad_sw_req = false;
             self.current = req;
         }
+        // An SRAM domain switched off with the core still running loses its
+        // contents as surely as one switched off under a powered-down core.
+        self.lost |= self.current & !was & (DOMAIN_SRAM0 | DOMAIN_SRAM1);
     }
 
     fn write_timer(&mut self, operand: u32, op: AliasOp) {
@@ -563,6 +716,7 @@ struct Registers {
     isolate_out: Mutex<Option<WireSource>>,
     alarm_out: Mutex<Option<WireSource>>,
     swcore_off_out: Mutex<Option<WireSource>>,
+    xip_lost_out: Mutex<Option<WireSource>>,
     /// Whether `swcore-off` is connected: the board can stop its processors,
     /// so a request to power the switched core down is carried out.
     can_power_down: AtomicBool,
@@ -570,6 +724,39 @@ struct Registers {
     tick: AtomicU64,
     next_event: AtomicU64,
     lazy: LazyLink,
+    /// The two pin banks' inputs as last seen — `rp.io-bank0`'s and
+    /// `rp.io-qspi`'s — which is what the GPIO power-up sources read.
+    levels: [AtomicU64; 2],
+    /// The pins of each bank an enabled `PWRUPn` selects: what the banks
+    /// are asked to report every edge of ([`PinClient::observed`]).
+    watched: [AtomicU64; 2],
+    /// The banks, once bound, and the watchers registered with them.
+    banks: Mutex<[Option<Arc<PinBank>>; 2]>,
+    watchers: Mutex<Vec<Arc<PwrupWatch>>>,
+    /// Where the memories a powered-down domain loses are, held weakly: the
+    /// space holds this device.
+    space: Mutex<Option<Weak<AddressSpace>>>,
+}
+
+/// `rp.powman`'s ear on one pin bank: the GPIO power-up sources.
+#[derive(Debug)]
+struct PwrupWatch {
+    regs: Weak<Registers>,
+    bank: usize,
+}
+
+impl PinClient for PwrupWatch {
+    fn inputs_changed(&self, inputs: u64, _changed: u64) {
+        if let Some(regs) = self.regs.upgrade() {
+            regs.pins_changed(self.bank, inputs);
+        }
+    }
+
+    fn observed(&self) -> u64 {
+        self.regs
+            .upgrade()
+            .map_or(0, |regs| regs.watched[self.bank].load(Ordering::Relaxed))
+    }
 }
 
 impl fmt::Debug for Registers {
@@ -593,11 +780,116 @@ impl Registers {
                 next = state.tick.saturating_add(at - state.time);
             }
         }
-        // A power-down that is waiting is carried out on the next tick.
-        if state.waiting && self.can_power_down.load(Ordering::Relaxed) {
+        // A power-down that is waiting is carried out on the next tick; so
+        // is a GPIO power-up of a core that is down, and the scramble of a
+        // memory whose domain was switched off.
+        let waking = state.current & DOMAIN_SWCORE != 0 && state.pwrup_requests(self.levels()) != 0;
+        if (state.waiting && self.can_power_down.load(Ordering::Relaxed))
+            || waking
+            || state.lost != 0
+        {
             next = next.min(state.tick.saturating_add(1));
         }
         self.next_event.store(next, Ordering::Relaxed);
+    }
+
+    /// The two banks' inputs as last seen.
+    fn levels(&self) -> [u64; 2] {
+        [
+            self.levels[0].load(Ordering::Relaxed),
+            self.levels[1].load(Ordering::Relaxed),
+        ]
+    }
+
+    /// A bank's inputs moved: latch the edges the power-up sources watch
+    /// for, and if that makes one a request a powered-down core answers,
+    /// say so to the scheduler. Called with **no lock held**.
+    fn pins_changed(&self, bank: usize, inputs: u64) {
+        let old = self.levels();
+        self.levels[bank].store(inputs, Ordering::Relaxed);
+        let new = self.levels();
+        {
+            let mut state = self.state.lock();
+            state.latch_edges(bank, old, new);
+            self.republish(&state);
+        }
+        if let Some(handle) = self.lazy.handle() {
+            handle.event_moved();
+        }
+    }
+
+    /// Work out again which pins the enabled sources select, and tell the
+    /// banks. Called with **no lock held**.
+    fn rewatch(&self) {
+        let mut masks = [0u64; 2];
+        {
+            let state = self.state.lock();
+            for n in 0..4 {
+                let word = state.pwrup(n);
+                if word & PWRUP_ENABLE == 0 {
+                    continue;
+                }
+                let source = word & PWRUP_SOURCE;
+                if source < PWRUP_QSPI_FIRST {
+                    masks[0] |= 1 << source;
+                } else if let Some(pin) = QSPI_BANK_PIN.get((source - PWRUP_QSPI_FIRST) as usize) {
+                    masks[1] |= 1 << pin;
+                }
+            }
+        }
+        let banks = self.banks.lock().clone();
+        for (n, (bank, mask)) in banks.iter().zip(masks).enumerate() {
+            if self.watched[n].swap(mask, Ordering::Relaxed) != mask
+                && let Some(bank) = bank
+            {
+                bank.observation_changed();
+            }
+        }
+    }
+
+    /// Fill the memories of the domains in `lost` (`STATE` domain bits) with
+    /// what an SRAM that has been without power holds: something firmware
+    /// cannot rely on. Here a fixed function of the address — every word
+    /// the low half of `address × 0x9e3779b97f4a7c15`, never the zero a
+    /// cold model starts from — so that a run is repeatable. The XIP
+    /// domain's cache goes with `xip-lost`. Called with **no lock held**.
+    fn scramble(&self, lost: u32) {
+        let space = self.space.lock().as_ref().and_then(Weak::upgrade);
+        if let Some(space) = space {
+            let mut spans = Vec::new();
+            if lost & DOMAIN_SRAM0 != 0 {
+                spans.push(SRAM0_SPAN);
+            }
+            if lost & DOMAIN_SRAM1 != 0 {
+                spans.push(SRAM1_SPAN);
+            }
+            if lost & DOMAIN_XIP != 0 {
+                spans.push(BOOT_RAM_SPAN);
+            }
+            let attrs = MemAttrs::DEBUG.with_secure(true).with_privileged(true);
+            let mut chunk = vec![0u8; 4096];
+            for (start, end) in spans {
+                let mut at = start;
+                while at < end {
+                    let len = (end - at).min(chunk.len() as u64);
+                    for (i, word) in chunk[..len as usize].chunks_mut(4).enumerate() {
+                        let addr = at + 4 * i as u64;
+                        let noise = addr.wrapping_mul(0x9e37_79b9_7f4a_7c15) as u32;
+                        word.copy_from_slice(&noise.to_le_bytes()[..word.len()]);
+                    }
+                    // A hole or a refusal leaves what was there: nothing to
+                    // report, as nothing could read it while it was off.
+                    let _ = space.write_bytes(at, &chunk[..len as usize], attrs);
+                    at += len;
+                }
+            }
+        }
+        if lost & DOMAIN_XIP != 0 {
+            let out = self.xip_lost_out.lock().clone();
+            if let Some(out) = out {
+                resetin::pulse(&out);
+            }
+        }
     }
 
     /// Drive `swcore-off` to what `STATE.CURRENT` says. **No lock held.**
@@ -630,7 +922,8 @@ impl Registers {
     }
 
     fn advance_to(&self, tick: u64) {
-        let (rang, down, up) = {
+        let levels = self.levels();
+        let (rang, down, up, lost, ignored) = {
             let mut state = self.state.lock();
             if tick <= state.tick {
                 return;
@@ -643,29 +936,55 @@ impl Registers {
                 state.compare();
             }
             let rang = state.alarm != alarm;
-            // The power-down sequence the last `STATE` write asked for.
-            let down = state.waiting && self.can_power_down.load(Ordering::Relaxed);
+            let pwrups = state.pwrup_requests(levels);
+            // The power-down sequence the last `STATE` write asked for —
+            // unless a GPIO power-up request came first: "the transition
+            // requested via STATE.REQ will be halted and the power up request
+            // completed" (§6.2.3.1).
+            let mut down = state.waiting && self.can_power_down.load(Ordering::Relaxed);
+            let mut ignored = false;
+            if down && pwrups != 0 {
+                down = false;
+                ignored = true;
+                state.waiting = false;
+                state.pwrup_while_waiting = true;
+                state.req_ignored = true;
+            }
             if down {
+                let was = state.current;
                 state.current = state.req;
                 state.waiting = false;
+                state.lost |=
+                    state.current & !was & (DOMAIN_SRAM0 | DOMAIN_SRAM1 | DOMAIN_XIP);
             }
-            // And the way back: the alarm, if it is a power-up source. A
-            // level — an alarm that had already fired when the core went
-            // down brings it straight back up.
-            let up = state.current & DOMAIN_SWCORE != 0
-                && state.alarm
-                && state.timer & TIMER_PWRUP_ON_ALARM != 0;
+            // And the way back: the alarm, if it is a power-up source, or a
+            // GPIO source. Levels — an alarm that had already fired when the
+            // core went down brings it straight back up, as does a pin
+            // already at its level or an edge already latched; the GPIO
+            // sources "are not enabled until the power sequencer completes
+            // the power down operation", which is this tick.
+            let alarm_up = state.alarm && state.timer & TIMER_PWRUP_ON_ALARM != 0;
+            let up = state.current & DOMAIN_SWCORE != 0 && (alarm_up || pwrups != 0);
             if up {
                 let double_tap = state.chip_reset & CHIP_RESET_DOUBLE_TAP;
                 state.chip_reset = CHIP_RESET_HAD_SWCORE_PD | double_tap;
-                state.words[(LAST_SWCORE_PWRUP / 4) as usize] = PWRUP_ALARM;
+                // Which source it was: the alarm, or the lowest `PWRUPn`.
+                state.words[(LAST_SWCORE_PWRUP / 4) as usize] = if alarm_up {
+                    PWRUP_ALARM
+                } else {
+                    1 << (pwrups.trailing_zeros() + 1)
+                };
                 // Everything comes back: power state P0.0.
                 state.current = 0;
                 state.req = 0;
             }
+            let lost = core::mem::take(&mut state.lost);
             self.republish(&state);
-            (rang, down, up)
+            (rang, down, up, lost, ignored)
         };
+        if ignored {
+            self.refresh_irq();
+        }
         if rang {
             self.refresh_irq();
             let out = self.alarm_out.lock().clone();
@@ -681,6 +1000,9 @@ impl Registers {
                 resetin::pulse(&out);
             }
             self.publish_power();
+        }
+        if lost != 0 {
+            self.scramble(lost);
         }
         if up {
             // Power, then the reset every power-up is: the processors are
@@ -737,6 +1059,26 @@ impl Registers {
             BOOTDIS => state.bootdis,
             INTR => state.intr(),
             INTS => state.ints(),
+            PWRUP0..=PWRUP3 => {
+                let n = ((offset - PWRUP0) / 4) as usize;
+                let word = state.word(offset);
+                let mut value = word;
+                if state.pwrup_latched & (1 << n) != 0 {
+                    value |= PWRUP_STATUS;
+                }
+                // "Value of selected gpio pin (only if enable == 1)".
+                if word & PWRUP_ENABLE != 0 && state.pwrup_level(n, self.levels()) == Some(true) {
+                    value |= PWRUP_RAW_STATUS;
+                }
+                value
+            }
+            CURRENT_PWRUP_REQ => {
+                let mut value = u32::from(state.pwrup_requests(self.levels())) << 1;
+                if state.alarm && state.timer & TIMER_PWRUP_ON_ALARM != 0 {
+                    value |= PWRUP_ALARM;
+                }
+                value
+            }
             // Storage, and holes and read-only status that read zero.
             _ => state.word(offset),
         }
@@ -769,9 +1111,21 @@ impl Registers {
                     | (op.apply(old, operand) & CHIP_RESET_DOUBLE_TAP);
             }
             STATE => {
-                // The two write-one-to-clear flags are never set.
-                let old = state.req << STATE_REQ_LSB;
-                state.request((op.apply(old, operand) >> STATE_REQ_LSB) & 0xf);
+                // `REQ_IGNORED` and `PWRUP_WHILE_WAITING` are write-one-to-
+                // clear, through any alias. A write through SET or CLR that
+                // names no `REQ` bit — pico-sdk's clear of `REQ_IGNORED` —
+                // asks for nothing.
+                if operand & STATE_REQ_IGNORED != 0 {
+                    state.req_ignored = false;
+                }
+                if operand & STATE_PWRUP_WHILE_WAITING != 0 {
+                    state.pwrup_while_waiting = false;
+                }
+                if op == AliasOp::Write || operand & (0xf << STATE_REQ_LSB) != 0 {
+                    let old = state.req << STATE_REQ_LSB;
+                    let pwrups = state.pwrup_requests(self.levels());
+                    state.request((op.apply(old, operand) >> STATE_REQ_LSB) & 0xf, pwrups);
+                }
             }
             TIMER => state.write_timer(operand, op),
             BOOTDIS => {
@@ -782,6 +1136,15 @@ impl Registers {
             SCRATCH0..=BOOT3 => {
                 let i = (offset / 4) as usize;
                 state.words[i] = op.apply(state.words[i], operand);
+            }
+            PWRUP0..=PWRUP3 => {
+                // `STATUS` is write-one-to-clear; the rest is storage.
+                let n = ((offset - PWRUP0) / 4) as usize;
+                if operand & PWRUP_STATUS != 0 {
+                    state.pwrup_latched &= !(1 << n);
+                }
+                let i = (offset / 4) as usize;
+                state.words[i] = op.apply(state.words[i], operand) & 0x01ff;
             }
             _ => {
                 if let Some((_, mask, _)) = STORAGE.iter().find(|(o, _, _)| *o == offset) {
@@ -820,6 +1183,9 @@ impl RegBlock for Registers {
         }
         self.sync(attrs);
         self.write_register(offset, wdata, op);
+        if (PWRUP0..=PWRUP3).contains(&offset) {
+            self.rewatch();
+        }
         self.refresh_irq();
         self.settle();
         Ok(())
@@ -898,6 +1264,8 @@ impl Strobed for Registers {
 pub struct Powman {
     regs: Arc<Registers>,
     region: RegionRef,
+    /// `bank0` and `qspi`: the pin banks the GPIO power-up sources read.
+    bank_names: [Option<String>; 2],
 }
 
 impl Powman {
@@ -907,8 +1275,36 @@ impl Powman {
     ///
     /// [`Error::Property`] if a property was given: this class takes none.
     pub fn new(props: &Props) -> Result<Powman> {
-        props.reader().finish()?;
-        Ok(Powman::default())
+        let mut r = props.reader();
+        let bank0 = r.optional_link("bank0")?.map(|l| String::from(l.as_str()));
+        let qspi = r.optional_link("qspi")?.map(|l| String::from(l.as_str()));
+        r.finish()?;
+        let mut powman = Powman::default();
+        powman.bank_names = [bank0, qspi];
+        Ok(powman)
+    }
+
+    /// Give the GPIO power-up sources their pins: what `bind` does with
+    /// `bank0` and `qspi`, and the route a test takes.
+    pub fn attach_banks(&self, bank0: Option<Arc<PinBank>>, qspi: Option<Arc<PinBank>>) {
+        let mut watchers = Vec::new();
+        for (n, bank) in [&bank0, &qspi].into_iter().enumerate() {
+            if let Some(bank) = bank {
+                self.regs.levels[n].store(bank.inputs_now(), Ordering::Relaxed);
+                let watch = Arc::new(PwrupWatch {
+                    regs: Arc::downgrade(&self.regs),
+                    bank: n,
+                });
+                bank.watch(
+                    Arc::downgrade(&watch) as Weak<dyn PinClient>,
+                    u64::MAX,
+                );
+                watchers.push(watch);
+            }
+        }
+        *self.regs.watchers.lock() = watchers;
+        *self.regs.banks.lock() = [bank0, qspi];
+        self.regs.rewatch();
     }
 }
 
@@ -922,18 +1318,28 @@ impl Default for Powman {
             isolate_out: Mutex::with_rank(LockRank::WIRE, None),
             alarm_out: Mutex::with_rank(LockRank::WIRE, None),
             swcore_off_out: Mutex::with_rank(LockRank::WIRE, None),
+            xip_lost_out: Mutex::with_rank(LockRank::WIRE, None),
             can_power_down: AtomicBool::new(false),
             strobes: Strobes::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
+            levels: [AtomicU64::new(0), AtomicU64::new(0)],
+            watched: [AtomicU64::new(0), AtomicU64::new(0)],
+            banks: Mutex::with_rank(LockRank::LEAF, [None, None]),
+            watchers: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            space: Mutex::with_rank(LockRank::LEAF, None),
         });
         let region = Arc::new(Region::io(
             "powman",
             BLOCK_BYTES,
             Arc::new(Aliased(Arc::clone(&regs))),
         ));
-        Powman { regs, region }
+        Powman {
+            regs,
+            region,
+            bank_names: [None, None],
+        }
     }
 }
 
@@ -976,7 +1382,11 @@ impl Device for Powman {
         w.write_u32(state.timer)?;
         w.write_bool(state.alarm)?;
         w.write_u8(state.source as u8)?;
-        w.write_u64(state.tick)
+        w.write_u64(state.tick)?;
+        w.write_u8(state.pwrup_latched)?;
+        w.write_bool(state.req_ignored)?;
+        w.write_bool(state.pwrup_while_waiting)?;
+        w.write_u32(state.lost)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -996,12 +1406,17 @@ impl Device for Powman {
         state.alarm = r.read_bool()?;
         state.source = TickSource::from_code(r.read_u8()?);
         state.tick = r.read_u64()?;
+        state.pwrup_latched = r.read_u8()? & 0xf;
+        state.req_ignored = r.read_bool()?;
+        state.pwrup_while_waiting = r.read_bool()?;
+        state.lost = r.read_u32()? & (DOMAIN_SRAM0 | DOMAIN_SRAM1 | DOMAIN_XIP);
         {
             let mut held = self.regs.state.lock();
             *held = state;
             self.regs.republish(&held);
         }
         self.regs.refresh_irq();
+        self.regs.rewatch();
         Ok(())
     }
 
@@ -1030,13 +1445,17 @@ impl Device for Powman {
                 self.regs.can_power_down.store(true, Ordering::Relaxed);
                 self.regs.publish_power();
             }
+            XIP_LOST_PIN => {
+                source.set(Level::Low);
+                *self.regs.xip_lost_out.lock() = Some(source);
+            }
             _ => {
                 return Err(Error::Config {
                     at: port.to_string(),
                     message: format!(
                         "the power manager drives `{IRQ_POW_PIN}`, `{IRQ_TIMER_PIN}`, \
-                         `{CHIP_RESET_PIN}`, `{ISOLATE_PIN}`, `{ALARM_PIN}` and \
-                         `{SWCORE_OFF_PIN}`"
+                         `{CHIP_RESET_PIN}`, `{ISOLATE_PIN}`, `{ALARM_PIN}`, \
+                         `{SWCORE_OFF_PIN}` and `{XIP_LOST_PIN}`"
                     ),
                 });
             }
@@ -1088,7 +1507,31 @@ impl Device for Powman {
     }
 }
 
-impl Instance for Powman {}
+impl Instance for Powman {
+    /// # Errors
+    ///
+    /// If `bank0` or `qspi` names something that publishes no pin bank.
+    fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
+        let [bank0, qspi] = &self.bank_names;
+        let bank0 = bank0
+            .as_ref()
+            .map(|path| ctx.export_as::<PinBank>(path, PIN_BANK))
+            .transpose()?;
+        let qspi = qspi
+            .as_ref()
+            .map(|path| ctx.export_as::<PinBank>(path, PIN_BANK))
+            .transpose()?;
+        if bank0.is_some() || qspi.is_some() {
+            self.attach_banks(bank0, qspi);
+        }
+        // Optional: without `space =` a domain switched off keeps what it
+        // held.
+        if let Some(space) = ctx.space() {
+            *self.regs.space.lock() = Some(Arc::downgrade(&space));
+        }
+        Ok(())
+    }
+}
 
 /// The `rp.powman` device class.
 pub static CLASS: DeviceClass = DeviceClass {
@@ -1097,7 +1540,20 @@ pub static CLASS: DeviceClass = DeviceClass {
     summary: "RP2350 power manager: password-protected registers, the power states (a \
               switched core powered down until the alarm), the chip-level resets a watchdog \
               event can be, and the always-on millisecond timer with its alarm",
-    properties: &[],
+    properties: &[
+        crate::core::device::PropertySpec {
+            name: "bank0",
+            kind: crate::core::props::ValueKind::Link,
+            required: false,
+            summary: "the rp.io-bank0 whose pins the GPIO power-up sources PWRUP0-3 read",
+        },
+        crate::core::device::PropertySpec {
+            name: "qspi",
+            kind: crate::core::props::ValueKind::Link,
+            required: false,
+            summary: "the rp.io-qspi whose pins the GPIO power-up sources read as 48-53",
+        },
+    ],
     construct: |props| Ok(Box::new(Powman::new(props)?)),
 };
 
@@ -1132,7 +1588,10 @@ pub fn schemas() -> Vec<ClassSchema> {
             .port(ISOLATE_PIN, PortDir::Out)
             .port(ALARM_PIN, PortDir::Out)
             .port(SWCORE_OFF_PIN, PortDir::Out)
-            .port(WATCHDOG_PIN, PortDir::In),
+            .port(XIP_LOST_PIN, PortDir::Out)
+            .port(WATCHDOG_PIN, PortDir::In)
+            .prop(PropSchema::new("bank0", crate::core::props::ValueKind::Link))
+            .prop(PropSchema::new("qspi", crate::core::props::ValueKind::Link)),
     ]
 }
 
@@ -1316,6 +1775,58 @@ mod tests {
         assert_eq!(read(&dev, STATE) & 0xff, 0, "P0.0");
         assert_eq!(read(&dev, SCRATCH0), 0x5ca1_ab1e);
         assert_eq!(get_ms(&dev), 50, "the clock ran through it");
+    }
+
+    /// pico-sdk's `powman_enable_gpio_wakeup` and a power-down that only a
+    /// pin brings back (§6.2.3.2, `PWRUPn`): the edge is latched in `STATUS`
+    /// and names itself in `LAST_SWCORE_PWRUP`; a source already standing
+    /// when the request is written makes POWMAN ignore it.
+    #[test]
+    fn a_gpio_power_up_source_wakes_a_powered_down_core() {
+        use crate::dev::rp2::pins::testkit::mux;
+        let dev = Powman::default();
+        let bank = PinBank::bank0(30);
+        dev.attach_banks(Some(Arc::clone(&bank)), None);
+        let (_w1, off) = watch(&dev, SWCORE_OFF_PIN);
+        let (_w2, chip) = watch(&dev, CHIP_RESET_PIN);
+        mux(&bank, 8, 5);
+        mux(&bank, 9, 5);
+
+        // A level source already at its level: the request is ignored.
+        bank.set_external(9, Some(true));
+        write(&dev, PWRUP0 + 4, KEY | 9 | PWRUP_DIRECTION);
+        write(&dev, SET + PWRUP0 + 4, KEY | PWRUP_ENABLE);
+        assert_ne!(read(&dev, PWRUP0 + 4) & PWRUP_RAW_STATUS, 0, "GPIO 9 reads high");
+        assert_eq!(read(&dev, CURRENT_PWRUP_REQ), 1 << 2);
+        write(&dev, STATE, KEY | 0xf0);
+        assert_eq!(read(&dev, STATE) & (STATE_REQ_IGNORED | STATE_WAITING), STATE_REQ_IGNORED);
+        write(&dev, CLR + STATE, KEY | STATE_REQ_IGNORED);
+        assert_eq!(read(&dev, STATE) & STATE_REQ_IGNORED, 0, "write-one-to-clear");
+        write(&dev, CLR + PWRUP0 + 4, KEY | PWRUP_ENABLE);
+        assert_eq!(read(&dev, CURRENT_PWRUP_REQ), 0);
+
+        // A rising edge on GPIO 8, armed the SDK's way.
+        write(&dev, PWRUP0, KEY | PWRUP_MODE_EDGE | PWRUP_DIRECTION | 8);
+        write(&dev, CLR + PWRUP0, KEY | PWRUP_STATUS);
+        write(&dev, SET + PWRUP0, KEY | PWRUP_ENABLE);
+        write(&dev, STATE, KEY | 0xf0);
+        run(&dev, 1);
+        assert!(off.is_high());
+        run(&dev, 50);
+        assert!(off.is_high(), "nothing but the pin");
+        bank.set_external(8, Some(true));
+        assert_ne!(read(&dev, PWRUP0) & PWRUP_STATUS, 0, "the edge is latched");
+        run(&dev, 1);
+        assert!(!off.is_high());
+        assert_eq!(chip.rises(), 1);
+        assert_eq!(read(&dev, CHIP_RESET), CHIP_RESET_HAD_SWCORE_PD);
+        assert_eq!(read(&dev, LAST_SWCORE_PWRUP), 1 << 1, "PWRUP0");
+        write(&dev, PWRUP0, KEY | PWRUP_STATUS);
+        assert_eq!(read(&dev, PWRUP0) & PWRUP_STATUS, 0);
+
+        // The latch is state.
+        let restored = Powman::default();
+        crate::dev::rp2::round_trip(&dev, &restored);
     }
 
     /// A board that cannot stop its processors: the request waits for ever,

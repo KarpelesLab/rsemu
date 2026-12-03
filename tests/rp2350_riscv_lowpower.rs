@@ -211,8 +211,7 @@ fn run(rom_dir: &str, revision: u64) {
     b.run_ms(55);
     assert!(!b.out.contains("stage 1"), "nothing runs without power");
     assert!(b.pins.pin_level(4), "an isolated pad holds its level");
-    b.until("done", 500);
-    eprintln!("{}", b.out);
+    b.until("standing:", 500);
     let stage = "stage 1:";
     assert_eq!(
         hex(&b.out, stage, "chip_reset"),
@@ -236,6 +235,34 @@ fn run(rom_dir: &str, revision: u64) {
         "{slept} ms across the power-down"
     );
     assert!(b.pins.pin_level(4), "and its pin has not moved");
+
+    // 5: a GPIO power-up source already standing — GPIO 9 pulled up, high
+    // wakes — makes POWMAN ignore the request (REQ_IGNORED), and
+    // CURRENT_PWRUP_REQ names it.
+    let line = b.out.lines().find(|l| l.starts_with("standing:")).unwrap();
+    assert!(!line.contains("rc=0 "), "{line}");
+    assert_eq!(hex(&b.out, "standing:", "req"), 1 << 2, "PWRUP1");
+
+    // 6: down again with SRAM1 kept and GPIO 8 rising the only way back.
+    b.until("gpio: powering down", 200);
+    b.run_ms(30);
+    assert!(!b.out.contains("stage 2"), "nothing wakes it but the pin");
+    b.pins.set_external(8, Some(true));
+    b.until("done", 500);
+    eprintln!("{}", b.out);
+    let stage = "stage 2:";
+    assert_eq!(
+        hex(&b.out, stage, "chip_reset"),
+        0x0200_0000,
+        "HAD_SWCORE_PD"
+    );
+    assert_eq!(hex(&b.out, stage, "last_pwrup"), 0x02, "PWRUP0");
+    assert_eq!(
+        hex(&b.out, stage, "sram1"),
+        0x5a5a_0001,
+        "SRAM1 kept its power"
+    );
+    assert_ne!(hex(&b.out, stage, "sram0"), 0x5a5a_0000, "SRAM0 lost its");
 }
 
 #[test]

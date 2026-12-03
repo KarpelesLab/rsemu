@@ -250,6 +250,12 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU32, AtomicU64, LockRank, Mutex, Ordering, RwLock};
 use crate::core::wire::{Level, WireSource};
 use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
+
+/// The input POWMAN pulses when the XIP power domain is switched off
+/// (`rp.powman`'s `xip-lost`): the cache's contents are lost.
+pub const POWER_LOST_PIN: &str = "power-lost";
+/// The [`Strobes`] index of [`POWER_LOST_PIN`]; `restart` is 0.
+const STROBE_POWER_LOST: u32 = 1;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::xipcache::{Cache, LINE, Outcome, Ways};
 use crate::machine::{BindCtx, Instance};
@@ -1514,7 +1520,16 @@ impl Qmi {
 impl Strobed for Shared {
     /// The block's stage of the power-on state machine restarted: what a
     /// warm reset does to it.
-    fn strobe(&self, _which: u32) {
+    fn strobe(&self, which: u32) {
+        if which == STROBE_POWER_LOST {
+            // The XIP power domain went down: the cache's tags and data —
+            // pinned lines and cache-as-SRAM included — are gone. Invalid is
+            // what they come back as here (§6.2.1, §4.4.1).
+            *self.cache.lock() = Cache::new();
+            self.xip.write().pinned_panes = 0;
+            self.refresh();
+            return;
+        }
         self.xip.write().reset();
         *self.direct.lock() = Direct::reset();
         self.accesses.store(0, Ordering::Relaxed);
@@ -1707,7 +1722,15 @@ impl Device for Qmi {
         port: &str,
         sources: &[crate::core::wire::WireId],
     ) -> Option<crate::core::device::SinkPin> {
-        (port == RESTART_PIN).then(|| self.shared.strobes.sink(&self.shared, 0, sources))
+        match port {
+            RESTART_PIN => Some(self.shared.strobes.sink(&self.shared, 0, sources)),
+            POWER_LOST_PIN => Some(self.shared.strobes.sink(
+                &self.shared,
+                STROBE_POWER_LOST,
+                sources,
+            )),
+            _ => None,
+        }
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -1786,6 +1809,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = ClassSchema::new(CLASS_NAME)
         .port(RESTART_PIN, crate::machine::validate::PortDir::In)
+        .port(POWER_LOST_PIN, crate::machine::validate::PortDir::In)
         .port(DREQ_PINS[0], crate::machine::validate::PortDir::Out)
         .port(DREQ_PINS[1], crate::machine::validate::PortDir::Out)
         .port(DREQ_PINS[2], crate::machine::validate::PortDir::Out)
