@@ -621,7 +621,8 @@ impl Registers {
                         state.tx.clear();
                     }
                 }
-                0x030 => state.cr = value & 0xffff,
+                // Bits 6:3 are reserved and read as zero (TRM §3.3.8).
+                0x030 => state.cr = value & 0xff87,
                 0x034 => state.ifls = value & 0x3f,
                 0x038 => state.imsc = value & INT_MASK,
                 // Write ones to clear. Only the sticky bits can be cleared this
@@ -932,6 +933,17 @@ mod tests {
         uart.connect("irq", WireSource::new(wire, id))
             .expect("a PL011 drives irq");
         (uart, port, probe)
+    }
+
+    #[test]
+    fn the_reserved_bits_of_uartcr_read_zero() {
+        let (uart, _port) = wired();
+        poke(&uart, 0x030, 0xffff_ffff);
+        assert_eq!(
+            peek(&uart, 0x030),
+            0xff87,
+            "bits 6:3 are reserved (TRM §3.3.8)"
+        );
     }
 
     #[test]
