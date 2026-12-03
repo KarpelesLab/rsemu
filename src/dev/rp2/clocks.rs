@@ -12,8 +12,8 @@
 //! | `0x78`–`0x80` | `DFTCLK_*_CTRL` | storage |
 //! | `0x84`, `0x88` | `CLK_SYS_RESUS_CTRL`, `_STATUS` | the resuscitation circuit |
 //! | `0x8c`–`0xa8` | `FC0_*` | the frequency counter |
-//! | `0xac`–`0xb8` | `WAKE_EN0/1`, `SLEEP_EN0/1` | storage |
-//! | `0xbc`, `0xc0` | `ENABLED0/1` | read-only: `WAKE_EN0/1` |
+//! | `0xac`–`0xb8` | `WAKE_EN0/1`, `SLEEP_EN0/1` | the top-level clock gates, below |
+//! | `0xbc`, `0xc0` | `ENABLED0/1` | read-only: the gates in force |
 //! | `0xc4`–`0xd0` | `INTR`/`INTE`/`INTF`/`INTS` | the resus interrupt |
 //!
 //! # The frequencies are real
@@ -131,15 +131,44 @@
 //! oscillator *says* it is dormant: `clk_sys` selecting a source that was
 //! never started is firmware's mistake, and stops nothing here.
 //!
+//! # The top-level clock gates and the SLEEP state
+//!
+//! Each clock endpoint has a gate, open while its `WAKE_EN` bit is set —
+//! or, in the SLEEP state, its `SLEEP_EN` bit (§6.5.1). The chip is in
+//! SLEEP while both processors sleep deeply (§6.5.2): the `sleep0`/`sleep1`
+//! inputs, wired to each core's `sleepdeep` output — `SCR.SLEEPDEEP` on a
+//! Cortex-M33, `msleep.POWERDOWN` on a Hazard3. `ENABLED0/1` read the gates
+//! in force.
+//!
+//! What a closed gate does is stop the block behind it, and that is done
+//! the way a re-rating is: the board names, per block, the object whose
+//! clock domain is that block's (`gate-pwm = "pwm"`, `gate-timer0 =
+//! "timer0"`, …), and this device asks the clock-control seam to **gate**
+//! that domain ([`ClockControl::request_gate`]). The scheduler applies it at
+//! the next boundary; a lazily advanced block is then caught up to a count
+//! that does not move, and a runnable one is handed no budget. Nothing a
+//! running block does consults a gate, so a board that never closes one
+//! pays nothing for them. A domain several blocks are named on runs while
+//! any of them has its clocks; a domain that is `clk_sys` or `clk_ref`
+//! itself is refused, since stopping it would stop the processors.
+//!
+//! In the DORMANT state every named block stops, whatever the gates say:
+//! every clock has.
+//!
+//! Approximate: a change takes effect at the scheduling boundary after the
+//! write or the sleep that caused it rather than on its cycle; the SLEEP
+//! state does not wait for the DMA to be idle; the gates of blocks with no
+//! domain of their own (the bus fabric, the memories, the SIO's other
+//! logic, the DMA) and of the generators' endpoints that only clock a bus
+//! interface change nothing; the two SPIs and the two UARTs share a domain
+//! each on the board, so each pair stops only together, and the PIO group
+//! stops only when all three blocks' gates are closed.
+//!
 //! # What is not
 //!
-//! * **Peripherals in the DORMANT state.** `dormant` (below) stops the
-//!   processors and, through `rp.ticks`, the timers and the watchdog. The
-//!   other blocks' clock domains keep the rate they had — a PWM slice left
-//!   running counts on — which nothing can observe until the chip wakes.
-//! * **Clock gating.** `WAKE_EN`/`SLEEP_EN` are storage and `ENABLED0/1`
-//!   reads `WAKE_EN`: no peripheral loses its clock, and SLEEP changes
-//!   nothing.
+//! * **A stopped generator.** A generator that is disabled, or whose source
+//!   has stopped, leaves its blocks' domains running at the rate they had
+//!   (above) unless the chip is DORMANT.
 //! * **External clocks.** `GPIN0`/`GPIN1` are the `gpin0`/`gpin1` properties,
 //!   in hertz, zero unless a board says otherwise; no pin is involved. The
 //!   `gpout` generators compute a rate and drive no pin.
@@ -169,8 +198,8 @@ use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::WireSource;
+use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::wire::{Level, WireId, WireSink, WireSource};
 use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::clksrc::{ClockSource, IRQ_PIN, IrqOut, STOPPED, SourceListener};
@@ -334,6 +363,164 @@ const FC0_RESULT_MASK: u32 = 0x3fff_ffff;
 const EN_MASK: [u32; 2] = [0xffff_ffff, 0x7fff_ffff];
 /// `INTR`/`INTE`/`INTF`/`INTS`: `CLK_SYS_RESUS`.
 const INT_MASK: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// The top-level clock gates (§6.5.1, §6.5.2)
+// ---------------------------------------------------------------------------
+
+/// The inputs that are high while each processor sleeps deeply: wired to
+/// the cores' `sleepdeep` outputs.
+pub const SLEEP_PINS: [&str; 2] = ["sleep0", "sleep1"];
+
+// `WAKE_EN0`/`SLEEP_EN0` bits (pico-sdk `clocks.h`).
+const EN0_SYS_SIO: u32 = 1 << 31;
+const EN0_SYS_PWM: u32 = 1 << 25;
+const EN0_SYS_PIO2: u32 = 1 << 20;
+const EN0_SYS_PIO1: u32 = 1 << 19;
+const EN0_SYS_PIO0: u32 = 1 << 18;
+const EN0_SYS_I2C1: u32 = 1 << 12;
+const EN0_SYS_I2C0: u32 = 1 << 11;
+const EN0_SYS_HSTX: u32 = 1 << 10;
+const EN0_HSTX: u32 = 1 << 9;
+const EN0_SYS_ADC: u32 = 1 << 3;
+const EN0_ADC: u32 = 1 << 2;
+// `WAKE_EN1`/`SLEEP_EN1` bits.
+const EN1_SYS_WATCHDOG: u32 = 1 << 28;
+const EN1_USB: u32 = 1 << 27;
+const EN1_SYS_USBCTRL: u32 = 1 << 26;
+const EN1_SYS_UART1: u32 = 1 << 25;
+const EN1_PERI_UART1: u32 = 1 << 24;
+const EN1_SYS_UART0: u32 = 1 << 23;
+const EN1_PERI_UART0: u32 = 1 << 22;
+const EN1_SYS_TIMER1: u32 = 1 << 20;
+const EN1_SYS_TIMER0: u32 = 1 << 19;
+const EN1_REF_TICKS: u32 = 1 << 17;
+const EN1_SYS_SPI1: u32 = 1 << 3;
+const EN1_PERI_SPI1: u32 = 1 << 2;
+const EN1_SYS_SPI0: u32 = 1 << 1;
+const EN1_PERI_SPI0: u32 = 1 << 0;
+
+/// A block whose clocks this device can stop: the property that names it,
+/// and the clock-gate bits it needs — every bit of `all`, and at least one
+/// of `any` when that is not zero.
+#[derive(Debug)]
+struct Consumer {
+    property: &'static str,
+    all: [u32; 2],
+    any: [u32; 2],
+}
+
+/// The blocks a board can hand this device to stop, each by naming the
+/// object on the property: the object's own clock domain is what is gated,
+/// so it has to be one that nothing which must keep running is on.
+///
+/// A timer, the watchdog and the RISC-V platform timer count a tick of
+/// `clk_ref` (`CLK_REF_TICKS`) and are clocked by `clk_sys` through their
+/// own gate. The PIO blocks are one group on one domain, which runs while
+/// any of the three has its clock.
+const CONSUMERS: [Consumer; 15] = [
+    Consumer {
+        property: "gate-timer0",
+        all: [0, EN1_REF_TICKS | EN1_SYS_TIMER0],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-timer1",
+        all: [0, EN1_REF_TICKS | EN1_SYS_TIMER1],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-watchdog",
+        all: [0, EN1_REF_TICKS | EN1_SYS_WATCHDOG],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-riscv",
+        all: [EN0_SYS_SIO, EN1_REF_TICKS],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-uart0",
+        all: [0, EN1_SYS_UART0 | EN1_PERI_UART0],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-uart1",
+        all: [0, EN1_SYS_UART1 | EN1_PERI_UART1],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-spi0",
+        all: [0, EN1_SYS_SPI0 | EN1_PERI_SPI0],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-spi1",
+        all: [0, EN1_SYS_SPI1 | EN1_PERI_SPI1],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-i2c0",
+        all: [EN0_SYS_I2C0, 0],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-i2c1",
+        all: [EN0_SYS_I2C1, 0],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-pwm",
+        all: [EN0_SYS_PWM, 0],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-pio",
+        all: [0, 0],
+        any: [EN0_SYS_PIO0 | EN0_SYS_PIO1 | EN0_SYS_PIO2, 0],
+    },
+    Consumer {
+        property: "gate-adc",
+        all: [EN0_SYS_ADC | EN0_ADC, 0],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-hstx",
+        all: [EN0_SYS_HSTX | EN0_HSTX, 0],
+        any: [0, 0],
+    },
+    Consumer {
+        property: "gate-usb",
+        all: [0, EN1_SYS_USBCTRL | EN1_USB],
+        any: [0, 0],
+    },
+];
+
+impl Consumer {
+    /// Whether the block has its clocks, with `en` the gates in force.
+    fn runs(&self, en: [u32; 2]) -> bool {
+        (0..2).all(|w| en[w] & self.all[w] == self.all[w])
+            && (self.any == [0, 0] || (0..2).any(|w| en[w] & self.any[w] != 0))
+    }
+}
+
+/// One of the `sleep0`/`sleep1` inputs: a processor's `sleepdeep`.
+#[derive(Debug)]
+struct SleepPin {
+    regs: Weak<Registers>,
+    index: usize,
+}
+
+impl WireSink for SleepPin {
+    fn set_level(&self, _src: WireId, _line: u32, level: Level) {
+        if let Some(regs) = self.regs.upgrade() {
+            let high = level.is_high();
+            if regs.sleep[self.index].swap(high, Ordering::AcqRel) != high {
+                regs.regate();
+            }
+        }
+    }
+}
 
 const FC0_STATUS_DIED: u32 = 1 << 28;
 const FC0_STATUS_FAST: u32 = 1 << 24;
@@ -704,9 +891,94 @@ struct Registers {
     domains: Mutex<Vec<(Clock, DomainId)>>,
     /// The clock-control seam, or `None` for an instance nobody registered.
     control: Mutex<Option<Arc<ClockControl>>>,
+    /// Which consumer ([`CONSUMERS`] index) the machine file named, and as
+    /// what.
+    gate_names: Vec<(usize, String)>,
+    /// The domains those names resolved to, filled in at bind.
+    gate_domains: Mutex<Vec<(usize, DomainId)>>,
+    /// What each gated domain was last asked to be: `true` stopped.
+    gates_asked: Mutex<Vec<(DomainId, bool)>>,
+    /// The `sleep0`/`sleep1` levels, and whether each has a wire.
+    sleep: [AtomicBool; 2],
+    sleep_wired: [AtomicBool; 2],
+    /// The sinks handed out for them; a net holds its sinks weakly.
+    sleep_pins: Mutex<Vec<Arc<SleepPin>>>,
+    /// Whether the chip is DORMANT: what `dormant` was last driven to.
+    dormant_now: AtomicBool,
 }
 
 impl Registers {
+    /// Whether the chip is in the SLEEP state (§6.5.2): every processor
+    /// with a wire asleep deeply. A board that wired neither input never is.
+    fn sleeping(&self) -> bool {
+        let wired = |n: usize| self.sleep_wired[n].load(Ordering::Relaxed);
+        (wired(0) || wired(1))
+            && (0..2).all(|n| !wired(n) || self.sleep[n].load(Ordering::Relaxed))
+    }
+
+    /// The clock gates in force: `SLEEP_EN` in the SLEEP state, `WAKE_EN`
+    /// otherwise — which is what `ENABLED0/1` reads.
+    fn enabled(&self, state: &State) -> [u32; 2] {
+        if self.sleeping() {
+            state.sleep_en
+        } else {
+            state.wake_en
+        }
+    }
+
+    /// Stop or start each named block's clock domain to match the gates and
+    /// the generators. No lock held on entry; leaf locks only.
+    fn regate(&self) {
+        let en = self.enabled(&self.state.lock());
+        self.apply_gates(en);
+    }
+
+    /// A change is asked of the clock-control seam, which applies it at the
+    /// next scheduling boundary — as a re-rating is, and so with nothing for
+    /// a running block to consult on its own hot path.
+    fn apply_gates(&self, en: [u32; 2]) {
+        // DORMANT: every clock has stopped, whatever the gates say.
+        let dormant = self.dormant_now.load(Ordering::Relaxed);
+        let control = self.control.lock().clone();
+        let Some(control) = control else { return };
+        let domains = self.gate_domains.lock().clone();
+        if domains.is_empty() {
+            return;
+        }
+        // A domain runs while any block named on it has its clocks.
+        let mut wanted: Vec<(DomainId, bool)> = Vec::with_capacity(domains.len());
+        for (consumer, domain) in domains {
+            let runs = !dormant && CONSUMERS[consumer].runs(en);
+            match wanted.iter_mut().find(|(d, _)| *d == domain) {
+                Some(slot) => slot.1 &= !runs,
+                None => wanted.push((domain, !runs)),
+            }
+        }
+        let changed: Vec<(DomainId, bool)> = {
+            let mut asked = self.gates_asked.lock();
+            wanted
+                .into_iter()
+                .filter(|&(domain, gated)| {
+                    match asked.iter_mut().find(|(d, _)| *d == domain) {
+                        Some(slot) if slot.1 == gated => false,
+                        Some(slot) => {
+                            slot.1 = gated;
+                            true
+                        }
+                        // Every domain starts out running.
+                        None => {
+                            asked.push((domain, gated));
+                            gated
+                        }
+                    }
+                })
+                .collect()
+        };
+        for (domain, gated) in changed {
+            control.request_gate(domain, gated);
+        }
+    }
+
     /// What the producers are putting out now. Takes leaf locks only, one
     /// at a time.
     fn inputs(&self) -> Inputs {
@@ -761,6 +1033,8 @@ impl Registers {
         if let Some(out) = out {
             out.set(crate::core::wire::Level::from_bool(stopped));
         }
+        self.dormant_now.store(stopped, Ordering::Relaxed);
+        self.apply_gates(self.enabled(&state));
     }
 
     /// Ask the scheduler to run each named generator's domain at its rate.
@@ -819,8 +1093,10 @@ impl RegBlock for Registers {
             FC0_SRC => state.fc_src,
             FC0_STATUS => state.fc_status,
             FC0_RESULT => state.fc_result,
-            WAKE_EN0 | ENABLED0 => state.wake_en[0],
-            WAKE_EN1 | ENABLED1 => state.wake_en[1],
+            WAKE_EN0 => state.wake_en[0],
+            WAKE_EN1 => state.wake_en[1],
+            ENABLED0 => self.enabled(&state)[0],
+            ENABLED1 => self.enabled(&state)[1],
             SLEEP_EN0 => state.sleep_en[0],
             SLEEP_EN1 => state.sleep_en[1],
             RESUS_STATUS => u32::from(state.resussed),
@@ -933,14 +1209,21 @@ impl Clocks {
                 named.push((Clock(index as u16), String::from(name)));
             }
         }
+        let mut gate_names = Vec::new();
+        for (index, consumer) in CONSUMERS.iter().enumerate() {
+            if let Some(name) = r.optional_str(consumer.property)? {
+                gate_names.push((index, String::from(name)));
+            }
+        }
         r.finish()?;
-        Ok(Clocks::build(config, source_names, named))
+        Ok(Clocks::build(config, source_names, named, gate_names))
     }
 
     fn build(
         config: Config,
         source_names: [Option<String>; 4],
         named: Vec<(Clock, String)>,
+        gate_names: Vec<(usize, String)>,
     ) -> Clocks {
         let regs = Arc::new(Registers {
             strobes: Strobes::new(),
@@ -954,6 +1237,13 @@ impl Clocks {
             named,
             domains: Mutex::with_rank(LockRank::LEAF, Vec::new()),
             control: Mutex::with_rank(LockRank::LEAF, None),
+            gate_names,
+            gate_domains: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            gates_asked: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            sleep: [AtomicBool::new(false), AtomicBool::new(false)],
+            sleep_wired: [AtomicBool::new(false), AtomicBool::new(false)],
+            sleep_pins: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            dormant_now: AtomicBool::new(false),
         });
         regs.refresh();
         let region = Arc::new(Region::io(
@@ -1004,6 +1294,7 @@ impl Default for Clocks {
                 gpin1: 0,
             },
             [None, None, None, None],
+            Vec::new(),
             Vec::new(),
         )
     }
@@ -1098,6 +1389,18 @@ impl Device for Clocks {
         port: &str,
         sources: &[crate::core::wire::WireId],
     ) -> Option<crate::core::device::SinkPin> {
+        if let Some(index) = SLEEP_PINS.iter().position(|p| *p == port) {
+            let pin = Arc::new(SleepPin {
+                regs: Arc::downgrade(&self.regs),
+                index,
+            });
+            self.regs.sleep_wired[index].store(true, Ordering::Relaxed);
+            self.regs.sleep_pins.lock().push(Arc::clone(&pin));
+            return Some(crate::core::device::SinkPin {
+                sink: pin,
+                line: 0,
+            });
+        }
         (port == RESTART_PIN).then(|| self.regs.strobes.sink(&self.regs, 0, sources))
     }
 
@@ -1151,7 +1454,36 @@ impl Instance for Clocks {
             })?;
             resolved.push((*clock, domain));
         }
+        // `clk_sys` and `clk_ref` carry what must never stop with a block:
+        // the processors, the bus, the tick generators.
+        let generator_domains: Vec<DomainId> = resolved
+            .iter()
+            .filter(|(clock, _)| matches!(usize::from(clock.0), SYS | REF))
+            .map(|(_, d)| *d)
+            .collect();
         *self.regs.domains.lock() = resolved;
+        let mut gates = Vec::with_capacity(self.regs.gate_names.len());
+        for (consumer, name) in &self.regs.gate_names {
+            let property = CONSUMERS[*consumer].property;
+            let domain = ctx.peer(name)?.domain().ok_or_else(|| Error::Config {
+                at: String::from(ctx.path()),
+                message: format!("`{property}` names `{name}`, which has no clock domain"),
+            })?;
+            // Stopping a generator's own domain would stop everything on
+            // it, the processors included.
+            if generator_domains.contains(&domain) {
+                return Err(Error::Config {
+                    at: String::from(ctx.path()),
+                    message: format!(
+                        "`{property}` names `{name}`, which is on clk_sys or clk_ref itself; \
+                         give it a clock object of its own below the generator, so that \
+                         stopping it stops nothing else"
+                    ),
+                });
+            }
+            gates.push((*consumer, domain));
+        }
+        *self.regs.gate_domains.lock() = gates;
 
         let mut sources = [None, None, None, None];
         for (source, name) in sources.iter_mut().zip(&self.regs.source_names) {
@@ -1282,6 +1614,96 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the clock object that is clk_gpout3",
         },
+        PropertySpec {
+            name: "gate-timer0",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the object on TIMER0's tick (CLK_REF_TICKS, CLK_SYS_TIMER0): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-timer1",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the object on TIMER1's tick (CLK_REF_TICKS, CLK_SYS_TIMER1): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-watchdog",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the object on the watchdog's tick (CLK_REF_TICKS, CLK_SYS_WATCHDOG): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-riscv",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the object on the RISC-V platform timer's tick (CLK_REF_TICKS, CLK_SYS_SIO): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-uart0",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "UART0 (CLK_SYS_UART0, CLK_PERI_UART0): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-uart1",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "UART1 (CLK_SYS_UART1, CLK_PERI_UART1): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-spi0",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "SPI0 (CLK_SYS_SPI0, CLK_PERI_SPI0): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-spi1",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "SPI1 (CLK_SYS_SPI1, CLK_PERI_SPI1): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-i2c0",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "I2C0 (CLK_SYS_I2C0): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-i2c1",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "I2C1 (CLK_SYS_I2C1): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-pwm",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the PWM (CLK_SYS_PWM): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-pio",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the PIO group (CLK_SYS_PIO0/1/2: any of the three): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-adc",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the ADC (CLK_SYS_ADC, CLK_ADC): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-hstx",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the HSTX (CLK_SYS_HSTX, CLK_HSTX): stopped while its clocks are",
+        },
+        PropertySpec {
+            name: "gate-usb",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the USB controller (CLK_SYS_USBCTRL, CLK_USB): stopped while its clocks are",
+        },
     ],
     construct: |props| Ok(Box::new(Clocks::new(props)?)),
 };
@@ -1322,6 +1744,12 @@ pub fn schemas() -> Vec<ClassSchema> {
     }
     for generator in &GENERATORS {
         schema = schema.prop(PropSchema::new(generator.property, ValueKind::Str));
+    }
+    for consumer in &CONSUMERS {
+        schema = schema.prop(PropSchema::new(consumer.property, ValueKind::Str));
+    }
+    for pin in SLEEP_PINS {
+        schema = schema.port(pin, PortDir::In);
     }
     vec![schema]
 }
@@ -1545,6 +1973,89 @@ mod tests {
         Device::advance_to(&b.xosc, now + 1_000_000);
         assert!(!dormant.is_high());
         assert_eq!(hz(c, Clock::SYS), Rational::integer(12 * MHZ));
+    }
+
+    /// The gates (§6.5.1, §6.5.2): `ENABLED` reads `WAKE_EN` while either
+    /// processor is awake and `SLEEP_EN` while both sleep deeply, and a
+    /// named block's domain is asked to stop exactly while a gate it needs
+    /// is closed — or the chip is DORMANT, whatever the gates say.
+    #[test]
+    fn the_gates_follow_sleep_and_stop_what_they_close() {
+        use crate::core::device::Device;
+        use crate::core::wire::{Level, WireId};
+        use crate::dev::rp2::xosc::WAKE_PIN;
+
+        let b = board();
+        let c = &b.clocks;
+        let mut forest = ClockForest::new();
+        let xtal = forest
+            .add_oscillator("xtal", Rational::integer(12 * MHZ))
+            .expect("a crystal");
+        let timer = forest.add_domain("tick", xtal, 1, 12).expect("a tick");
+        let pwm = forest.add_domain("pwm", xtal, 1, 1).expect("a pwm");
+        let index = |name: &str| CONSUMERS.iter().position(|k| k.property == name).unwrap();
+        *c.regs.gate_domains.lock() = vec![(index("gate-timer0"), timer), (index("gate-pwm"), pwm)];
+        let pins: Vec<_> = (0..2u32)
+            .map(|n| {
+                let id = WireId::new(20 + u64::from(n));
+                (id, Device::sink(c, SLEEP_PINS[n as usize], &[id]).expect("a sleep input"))
+            })
+            .collect();
+        let sleep = |n: usize, high: bool| {
+            let (id, pin) = &pins[n];
+            pin.sink.set_level(*id, pin.line, Level::from_bool(high));
+        };
+        let gates = || b.control.take_gates();
+        assert!(gates().is_empty(), "everything starts running");
+
+        // pico-extras' sleep_goto_sleep_until: only POWMAN while asleep.
+        write(c, SLEEP_EN0, 1 << 23, AliasOp::Write);
+        write(c, SLEEP_EN1, 0, AliasOp::Write);
+        assert!(gates().is_empty(), "nobody is asleep");
+        assert_eq!(read(c, ENABLED1), EN_MASK[1]);
+        sleep(1, true);
+        assert!(gates().is_empty(), "one processor is not the chip");
+        sleep(0, true);
+        assert_eq!(read(c, ENABLED0), 1 << 23);
+        assert_eq!(read(c, ENABLED1), 0);
+        assert_eq!(gates(), vec![(timer, true), (pwm, true)]);
+        sleep(0, false);
+        assert_eq!(read(c, ENABLED1), EN_MASK[1]);
+        assert_eq!(gates(), vec![(timer, false), (pwm, false)]);
+
+        // sleep_goto_sleep_for: the timer and its tick stay on.
+        write(c, SLEEP_EN1, EN1_REF_TICKS | EN1_SYS_TIMER0, AliasOp::Write);
+        sleep(0, true);
+        assert_eq!(gates(), vec![(pwm, true)]);
+        sleep(0, false);
+        assert_eq!(gates(), vec![(pwm, false)]);
+
+        // A gate closed while awake stops its block awake.
+        write(c, WAKE_EN0, EN0_SYS_PWM, AliasOp::Clear);
+        assert_eq!(gates(), vec![(pwm, true)]);
+        write(c, WAKE_EN0, EN0_SYS_PWM, AliasOp::Set);
+        assert_eq!(gates(), vec![(pwm, false)]);
+
+        // DORMANT stops everything, the timer included, and waking starts
+        // it all again.
+        const XOSC_DORMANT: u64 = 0x08;
+        sdk_xosc_init(&b.xosc);
+        sdk_clock_configure_undivided(c, Clock::REF, 2, 0);
+        sdk_clock_configure_undivided(c, Clock::SYS, 0, 0);
+        let _ = gates();
+        let region = b.xosc.region("").expect("registers");
+        let crate::core::space::RegionKind::Io(ops) = region.kind() else {
+            unreachable!("a register block");
+        };
+        ops.write(XOSC_DORMANT, &0x636f_6d61u32.to_le_bytes(), MemAttrs::DEFAULT)
+            .expect("a word write");
+        assert_eq!(gates(), vec![(timer, true), (pwm, true)]);
+        let id = WireId::new(9);
+        let wake = Device::sink(&b.xosc, WAKE_PIN, &[id]).expect("wake");
+        wake.sink.set_level(id, wake.line, Level::High);
+        let now = Device::current_tick(&b.xosc);
+        Device::advance_to(&b.xosc, now + 1_000_000);
+        assert_eq!(gates(), vec![(timer, false), (pwm, false)]);
     }
 
     /// The A4 boot ROM's clock writes, then pico-sdk 2.2.0's

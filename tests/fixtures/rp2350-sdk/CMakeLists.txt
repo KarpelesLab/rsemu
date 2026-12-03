@@ -229,6 +229,15 @@ pico_enable_stdio_uart(lowpower 1)
 pico_enable_stdio_usb(lowpower 0)
 pico_add_extra_outputs(lowpower)
 
+# tests/rp2350_clockgate.rs: the top-level clock gates and the SLEEP state —
+# deep sleep with SLEEP_EN keeping the timer, with it keeping only POWMAN,
+# and a plain wfi beside them.
+add_executable(clockgate clockgate.c)
+target_link_libraries(clockgate pico_stdlib hardware_powman hardware_pwm)
+pico_enable_stdio_uart(clockgate 1)
+pico_enable_stdio_usb(clockgate 0)
+pico_add_extra_outputs(clockgate)
+
 # tests/rp2350_secure_boot.rs: images the boot ROM has to *verify* — hashed,
 # signed with a secp256k1 key whose SHA-256 goes into OTP, and a pair at two
 # versions for the A and B partitions of secure_pt.json. Arm only: secure

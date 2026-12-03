@@ -78,6 +78,13 @@ machine "rp2350a" {
   object clk_hstx "clock" { clock = xtal * 11 / 12 }
   object clk_usb  "clock" { clock = xtal * 4 }
   object clk_adc  "clock" { clock = xtal * 4 }
+  # The blocks on clk_sys whose clock gate `rp.clocks` can close
+  # (WAKE_EN/SLEEP_EN, datasheet §6.5.1) each have a domain of their own
+  # below it, at its rate: stopping one stops that block and nothing else.
+  object clk_sys_i2c0 "clock" { clock = clk_sys }
+  object clk_sys_i2c1 "clock" { clock = clk_sys }
+  object clk_sys_pwm  "clock" { clock = clk_sys }
+  object clk_sys_pio  "clock" { clock = clk_sys }
 
   # The tick generators' outputs: clk_ref / CYCLES, a microsecond once the
   # SDK has put clk_ref on the crystal and written CYCLES = 12. `rp.ticks`
@@ -196,6 +203,17 @@ machine "rp2350a" {
     xosc = "xosc", rosc = "rosc", pll-sys = "pll_sys", pll-usb = "pll_usb"
     clk-ref = "clk_ref", clk-sys = "clk_sys", clk-peri = "clk_peri"
     clk-hstx = "clk_hstx", clk-usb = "clk_usb", clk-adc = "clk_adc"
+    # What the top-level clock gates stop (datasheet §6.5.1, §6.5.2): each
+    # block's clock domain stands still while a gate it needs is closed —
+    # WAKE_EN while a processor is awake, SLEEP_EN while both sleep deeply
+    # (`sleep0`/`sleep1`, below) — or a generator it runs from has stopped,
+    # as every one has in the DORMANT state. The two SPIs share clk_peri and
+    # the two UARTs their character clock, so each pair stops only together.
+    gate-timer0 = "timer0", gate-timer1 = "timer1", gate-watchdog = "watchdog"
+    gate-riscv = "mtime", gate-uart0 = "uart0", gate-uart1 = "uart1"
+    gate-spi0 = "spi0", gate-spi1 = "spi1", gate-i2c0 = "i2c0", gate-i2c1 = "i2c1"
+    gate-pwm = "pwm", gate-pio = "pio0", gate-adc = "adc", gate-hstx = "hstx"
+    gate-usb = "usbctrl"
   }
   # One reset line per bit of RESETS.RESET, wired below to the block it
   # names. Every line starts high: a block is deaf until firmware releases
@@ -304,8 +322,8 @@ machine "rp2350a" {
   # src/dev/rp2/spi.rs and src/dev/rp2/i2c.rs.
   object spi0 "rp.spi" { clock = clk_peri, bus = "spi0", io = io_bank0, index = 0, clocks = clocks }
   object spi1 "rp.spi" { clock = clk_peri, bus = "spi1", io = io_bank0, index = 1, clocks = clocks }
-  object i2c0 "rp.i2c" { clock = clk_sys, bus = "i2c0", io = io_bank0, index = 0 }
-  object i2c1 "rp.i2c" { clock = clk_sys, bus = "i2c1", io = io_bank0, index = 1 }
+  object i2c0 "rp.i2c" { clock = clk_sys_i2c0, bus = "i2c0", io = io_bank0, index = 0 }
+  object i2c1 "rp.i2c" { clock = clk_sys_i2c1, bus = "i2c1", io = io_bank0, index = 1 }
   # The high-speed transmitter: one tick is one cycle of clk_hstx. Its eight
   # outputs are function 0 of GPIO 12-19, a waveform evaluated only when
   # somebody looks; its FIFO drains at the rate the stream consumes it,
@@ -327,7 +345,7 @@ machine "rp2350a" {
   object dma "rp.dma" { clock = clk_sys, space = mem, tied-high = [54] }
   # Twelve PWM slices, eight of them on the pins: outputs A and B, and B as
   # the input of the gated and edge-counting modes (src/dev/rp2/pwm.rs).
-  object pwm "rp.pwm" { clock = clk_sys, io = io_bank0 }
+  object pwm "rp.pwm" { clock = clk_sys_pwm, io = io_bank0 }
   # A conversion is 96 cycles of clk_adc.
   object adc "rp.adc" {
     clock = clk_adc
@@ -345,7 +363,7 @@ machine "rp2350a" {
   # tick it happens at, and every block reads every GPIO whatever is selected.
   # Each also has `tx-dreq0`..`3` and `rx-dreq0`..`3` for a DMA controller.
   # See src/dev/rp2/pio.rs.
-  object pio0 "rp.pio" { clock = clk_sys, io = io_bank0, index = 0 }
+  object pio0 "rp.pio" { clock = clk_sys_pio, io = io_bank0, index = 0 }
   object pio1 "rp.pio" { index = 1, group = pio0 }
   object pio2 "rp.pio" { index = 2, group = pio0 }
 
@@ -544,6 +562,10 @@ machine "rp2350a" {
   wire powman.alarm          -> xosc.wake
   wire powman.alarm          -> rosc.wake
   wire clocks.dormant        -> ticks.stop
+  # The SLEEP state: both processors asleep with deep sleep asked for
+  # (SCR.SLEEPDEEP on a Cortex-M33, msleep.POWERDOWN on a Hazard3).
+  wire cpu0.sleepdeep        -> clocks.sleep0
+  wire cpu1.sleepdeep        -> clocks.sleep1
   # The processors stand still with their clock, and with their supply:
   # `powman.swcore-off` is high while the switched core is powered down,
   # from a `STATE` request until the always-on timer's alarm brings it back
