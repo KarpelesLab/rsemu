@@ -75,6 +75,7 @@ pub mod clksrc;
 pub mod pins;
 pub mod resetin;
 pub mod tickin;
+pub mod xipcache;
 
 #[cfg(all(test, feature = "std", feature = "machine-rp2350a"))]
 mod regsweep;

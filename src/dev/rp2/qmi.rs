@@ -12,7 +12,7 @@
 //! | `xip-aux` | `0x50500000` | `XIP_AUX`: the stream FIFO and the direct-mode FIFOs again |
 //! | `xip` | `0x10000000` | the translated window (the cached one on silicon) |
 //! | `xip-nocache` | `0x14000000` | the same, bypassing the cache — identical here |
-//! | `xip-maint` | `0x18000000` | cache maintenance: writes are accepted and do nothing |
+//! | `xip-maint` | `0x18000000` | cache maintenance: invalidate, clean and pin ([`xipcache`](super::xipcache)) |
 //! | `xip-notrans` | `0x1c000000` | untranslated: `ATRANSn` are bypassed |
 //! | `xip-direct` | — | chip select 0's array as plain read-only memory; see "Speed" |
 //!
@@ -174,22 +174,46 @@
 //! right only for an image at flash offset 0 that never reprograms the part.
 //! No shipped machine uses it; give the object a space instead.
 //!
+//! # The XIP cache (§4.4.1)
+//!
+//! Its tag memory and the data memory of pinned lines are
+//! [`xipcache::Cache`](super::xipcache::Cache): 2 ways × 1024 sets of 8-byte
+//! lines, random eviction, the five maintenance operations.
+//!
+//! * **Cache-as-SRAM is exact.** A line pinned by a maintenance write (op
+//!   7) anywhere in the 26-bit space answers cached reads and writes from
+//!   its own 8 bytes — in direct mode too, since it never reaches the QMI
+//!   — until it is invalidated; nothing unpinned answers in the upper half,
+//!   where an access faults. That is how the boot ROM's `pin_xip_ram`
+//!   makes `0x13ffc000` 16 kB of RAM for the USB bootloader, and how
+//!   `flash_flush_cache` takes it away again. A line pinned over the flash
+//!   takes its 4 MiB pane of the cached window off the plain-memory path
+//!   (below) while it is there. Pinned lines are not reachable with the
+//!   cache disabled for the access's security state (`EN_SECURE`,
+//!   `EN_NONSECURE`; `POWER_DOWN` clears both), through the uncached
+//!   windows, or above a read-only `WRITABLE_Mx` for a write. The tag
+//!   memory survives a warm reset and a restart of the block, as the XIP
+//!   memory domain does (§4.4.1.3), and is cleared at power-on.
+//! * **`CTR_HIT` counts hits**, kept while `CTR_ACC` counts ("`CTR_ACC`"):
+//!   every cached access then looks the line up, allocates on a miss and
+//!   is a hit or not as the tags say, `SPLIT_WAYS` included. The tags are
+//!   not kept while nobody counts — that would cost the plain-memory path —
+//!   so a measurement starts from a cache that holds only its pinned lines,
+//!   as after `flash_flush_cache`, rather than from whatever the program
+//!   had touched before. Hits of a clean line are served from the array.
+//! * **What the cache would hold is the array.** Flash changes only
+//!   through direct mode, after which pico-sdk and the ROM flush; a model
+//!   whose windows read the array cannot show a stale line, and does not
+//!   try. A write through a writable window goes straight to the part.
+//! * Maintenance is Secure-only unless `MAINT_NONSEC`: a Non-secure write
+//!   to the window is a bus error. Reading the window returns zero (the
+//!   datasheet does not say).
+//!
 //! # Not modelled
 //!
-//! * **The XIP cache.** Both views are one array, so there is nothing to be
-//!   incoherent with. Maintenance writes do nothing; reading the maintenance
-//!   window returns zero (the datasheet does not say). `CTR_ACC` counts
-//!   window accesses once firmware has looked at it ("Speed"); `CTR_HIT`
-//!   stays zero.
-//! * **Pinning.** The last 16 kB of the cached window (`0x13ffc000`) are
-//!   the cache's lines used as SRAM once pinned (§4.4.1): the boot ROM pins
-//!   them and keeps its USB bootloader's data there. They are 16 kB of
-//!   storage **whether or not** a maintenance write pinned them — an
-//!   unpinned line would miss into flash that is not there — and answer in
-//!   direct mode too, as a pinned line does. The rest of that half faults.
-//! * **Security.** Every access is treated as Secure: `NO_UNCACHED_SEC` and
-//!   `NO_UNTRANSLATED_SEC` fault their windows, the `*_NONSEC` bits and
-//!   `MAINT_NONSEC` are storage.
+//! * **Security of the windows.** Every window access is treated as
+//!   Secure for `NO_UNCACHED_SEC` and `NO_UNTRANSLATED_SEC`, which fault
+//!   their windows; the `NO_*_NONSEC` bits are storage.
 //! * **Timing.** `Mx_TIMING` is storage. The stream (`STREAM_ADDR/CTR/FIFO`)
 //!   is lazy: while `STREAM_CTR` is non-zero the FIFO reads as holding data
 //!   and each pop fetches the next word through the translated window.
@@ -227,17 +251,15 @@ use crate::core::sync::{AtomicBool, AtomicU32, AtomicU64, LockRank, Mutex, Order
 use crate::core::wire::{Level, WireSource};
 use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::xipcache::{Cache, LINE, Outcome, Ways};
 use crate::machine::{BindCtx, Instance};
 use crate::machine::validate::{ClassSchema, PropSchema};
 
 const CLASS_NAME: &str = "rp.qmi";
-/// 3: the chunk ends with the 16 kB of pinned cache lines.
-const STATE_VERSION: u32 = 3;
+/// 4: the chunk ends with the cache's tags, its eviction generator, its
+/// data memory and `CTR_HIT`.
+const STATE_VERSION: u32 = 4;
 
-/// Where, in the cached window, the cache's lines appear as SRAM when
-/// pinned, and how many bytes of them there are.
-const PINNED_BASE: u64 = 0x03ff_c000;
-const PINNED_BYTES: usize = 0x4000;
 
 /// How many bytes one XIP window decodes: a 26-bit space.
 pub const WINDOW_BYTES: u64 = 0x0400_0000;
@@ -304,6 +326,10 @@ const STREAM_FIFO: u64 = 0x1c;
 const CTRL_MASK: u32 = 0xffb;
 const CTRL_RESET: u32 = 0x83;
 const CTRL_EN: u32 = 0b11;
+const CTRL_EN_SECURE: u32 = 1 << 0;
+const CTRL_EN_NONSECURE: u32 = 1 << 1;
+const CTRL_MAINT_NONSEC: u32 = 1 << 8;
+const CTRL_SPLIT_WAYS: u32 = 1 << 9;
 const CTRL_POWER_DOWN: u32 = 1 << 3;
 const CTRL_NO_UNCACHED_SEC: u32 = 1 << 4;
 const CTRL_NO_UNTRANSLATED_SEC: u32 = 1 << 6;
@@ -330,6 +356,115 @@ fn write_honoured(wfmt: u32, wcmd: u32) -> bool {
     wfmt & FMT_PREFIX != 0 && matches!(wcmd as u8, 0x02 | 0x38)
 }
 
+/// A window access the cache takes part in.
+enum Access<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
+impl WindowOps {
+    /// A cached-window access with the cache enabled: line by line, a
+    /// pinned line is served from the data memory, and anything else goes
+    /// on to the QMI (§4.4.1.3: "it behaves the same as a dirty line"). The
+    /// tags are kept only while `CTR_HIT` is counting; see "The XIP cache".
+    fn cached(
+        &self,
+        xip: &Xip,
+        offset: u64,
+        mut access: Access<'_>,
+        ways: Ways,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        let len = match &access {
+            Access::Read(dst) => dst.len(),
+            Access::Write(src) => src.len(),
+        };
+        let writable = |at: u64| {
+            at >= 2 * CS_BYTES
+                || xip.ctrl & (1 << (CTRL_WRITABLE_SHIFT + (at / CS_BYTES) as u32)) != 0
+        };
+        let count = xip.counting && !attrs.debug;
+        let mut done = 0;
+        let mut first = true;
+        while done < len {
+            let at = offset + done as u64;
+            let piece = ((LINE - at % LINE) as usize).min(len - done);
+            let line = {
+                let mut cache = self.shared.cache.lock();
+                let line = if count {
+                    let write = matches!(access, Access::Write(_)) && writable(at);
+                    match cache.access(at, ways, write) {
+                        Outcome::Hit(line) => {
+                            if first {
+                                self.shared.hits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            line
+                        }
+                        Outcome::Allocated | Outcome::Demoted => None,
+                    }
+                } else {
+                    cache.pinned_line(at, ways)
+                };
+                if let Some(line) = line {
+                    match &mut access {
+                        Access::Read(dst) => {
+                            cache.read_line(line, at, &mut dst[done..done + piece]);
+                        }
+                        Access::Write(src) => {
+                            if writable(at) {
+                                cache.write_line(line, at, &src[done..done + piece]);
+                            }
+                        }
+                    }
+                }
+                line
+            };
+            first = false;
+            if line.is_none() {
+                // To the QMI, which faults in direct mode and above the chip
+                // selects.
+                if !attrs.debug && xip.direct {
+                    return Err(BusError::Protected);
+                }
+                match &mut access {
+                    Access::Read(dst) => xip.read(self.window, at, &mut dst[done..done + piece])?,
+                    Access::Write(src) => xip.write(self.window, at, &src[done..done + piece])?,
+                }
+            }
+            done += piece;
+        }
+        Ok(())
+    }
+
+    /// A write to the maintenance window: the three low address bits are
+    /// the operation, the data is ignored (§4.4.1.1). "By default, cache
+    /// maintenance is Secure-only. Non-secure writes ... have no effect and
+    /// return a bus error" unless `MAINT_NONSEC`.
+    fn maintain(&self, offset: u64, attrs: MemAttrs) -> MemResult {
+        if attrs.debug {
+            return Ok(());
+        }
+        if !attrs.secure && self.shared.xip.read().ctrl & CTRL_MAINT_NONSEC == 0 {
+            return Err(BusError::Protected);
+        }
+        let panes = {
+            let mut cache = self.shared.cache.lock();
+            cache.maintain(offset % WINDOW_BYTES);
+            cache.pinned_panes()
+        };
+        let changed = {
+            let mut xip = self.shared.xip.write();
+            core::mem::replace(&mut xip.pinned_panes, panes) != panes
+        };
+        if changed {
+            // A line pinned over the flash: that pane of the cached window
+            // is the cache's from the next instruction.
+            self.shared.refresh_from(Some(attrs.requester));
+        }
+        Ok(())
+    }
+}
+
 /// Which of the four windows an access came through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Window {
@@ -352,6 +487,9 @@ struct Xip {
     /// Whether `CTR_ACC` is counting: set by the first guest access to
     /// `CTR_ACC` or `CTR_HIT`, cleared by a reset. See "Speed".
     counting: bool,
+    /// One bit per 4 MiB pane of chip select 0 with a pinned cache line in
+    /// it: the cached window there is the cache's, not the array's.
+    pinned_panes: u8,
     /// The array on each chip select, resolved at realize.
     mem: [Option<MemoryArray>; 2],
 }
@@ -419,6 +557,9 @@ impl Xip {
                 continue;
             }
             for (pane, span) in panes.iter_mut().enumerate() {
+                if window == Window::Cached && self.pinned_panes >> pane & 1 != 0 {
+                    continue;
+                }
                 let (first, open) = if window == Window::Untranslated {
                     (pane as u64 * PANE_BYTES, PANE_BYTES)
                 } else {
@@ -437,6 +578,21 @@ impl Xip {
             }
         }
         layout
+    }
+
+    /// Which ways a cached access may use, or `None` with the cache disabled
+    /// for its security state (`EN_SECURE`/`EN_NONSECURE`; `POWER_DOWN`
+    /// clears both) — when even pinned lines are out of reach.
+    fn ways(&self, attrs: MemAttrs) -> Option<Ways> {
+        let enable = if attrs.secure { CTRL_EN_SECURE } else { CTRL_EN_NONSECURE };
+        if self.ctrl & enable == 0 {
+            return None;
+        }
+        Some(if self.ctrl & CTRL_SPLIT_WAYS == 0 {
+            Ways::Both
+        } else {
+            Ways::Only(usize::from(!attrs.secure))
+        })
     }
 
     /// Where a window offset lands: the chip select and the address the part
@@ -584,8 +740,10 @@ struct Shared {
     direct: Mutex<Direct>,
     /// `CTR_ACC`. Wider than the register so it saturates rather than wraps.
     accesses: AtomicU64,
-    /// The cache lines as SRAM ([`PINNED_BASE`]); empty until first written.
-    pinned: Mutex<Vec<u8>>,
+    /// `CTR_HIT`, likewise.
+    hits: AtomicU64,
+    /// The cache's tag memory and the data memory of its pinned lines.
+    cache: Mutex<Cache>,
     /// The plain-memory presentation of the windows; see "Speed".
     fast: Mutex<Fast>,
     /// Whether [`Fast::space`] is set, where a register write can ask
@@ -1047,8 +1205,7 @@ impl RegBlock for CtrlRegs {
             STREAM_ADDR => self.0.direct.lock().stream_addr,
             STREAM_CTR => self.0.direct.lock().stream_ctr,
             STREAM_FIFO => self.0.pop_stream(attrs.debug),
-            // There is no cache to hit.
-            CTR_HIT => 0,
+            CTR_HIT => self.0.hits.load(Ordering::Relaxed).min(u64::from(u32::MAX)) as u32,
             _ => 0,
         })
     }
@@ -1072,6 +1229,7 @@ impl RegBlock for CtrlRegs {
             }
             // "Write any value to clear."
             CTR_ACC => self.0.accesses.store(0, Ordering::Relaxed),
+            CTR_HIT => self.0.hits.store(0, Ordering::Relaxed),
             STREAM_ADDR => {
                 let mut direct = self.0.direct.lock();
                 direct.stream_addr = op.apply(direct.stream_addr, wdata) & !3;
@@ -1154,24 +1312,25 @@ impl MemOps for WindowOps {
             dst.fill(0);
             return Ok(());
         }
-        if offset >= PINNED_BASE && self.window == Window::Cached {
-            let at = (offset - PINNED_BASE) as usize;
-            let pinned = self.shared.pinned.lock();
-            for (k, byte) in dst.iter_mut().enumerate() {
-                *byte = pinned.get(at + k).copied().unwrap_or(0);
-            }
-            return Ok(());
-        }
         let xip = self.shared.xip.read();
-        if !attrs.debug {
-            if xip.direct {
-                // "Memory-mapped accesses will generate bus errors when
-                // direct serial mode is enabled."
-                return Err(BusError::Protected);
-            }
-            if xip.counting {
-                self.shared.accesses.fetch_add(1, Ordering::Relaxed);
-            }
+        if !attrs.debug && xip.counting {
+            self.shared.accesses.fetch_add(1, Ordering::Relaxed);
+        }
+        // The cache is consulted on a cached access while it is enabled for
+        // the access's security state, and only then: when it is counting,
+        // to keep the tags `CTR_HIT` needs, or when a line is pinned.
+        let ways = (self.window == Window::Cached)
+            .then(|| xip.ways(attrs))
+            .flatten();
+        if let Some(ways) = ways
+            && (xip.counting || offset >= 2 * CS_BYTES || xip.pinned_panes != 0)
+        {
+            return self.cached(&xip, offset, Access::Read(dst), ways, attrs);
+        }
+        if !attrs.debug && xip.direct {
+            // "Memory-mapped accesses will generate bus errors when direct
+            // serial mode is enabled."
+            return Err(BusError::Protected);
         }
         let window = self.window;
         if (offset & 0xfff) as usize + dst.len() <= 0x1000 {
@@ -1184,28 +1343,22 @@ impl MemOps for WindowOps {
 
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         if self.window == Window::Maintenance {
-            // The data is ignored and the low address bits pick an operation
-            // on a cache that is not there.
-            return Ok(());
-        }
-        if offset >= PINNED_BASE && self.window == Window::Cached {
-            let at = (offset - PINNED_BASE) as usize;
-            let mut pinned = self.shared.pinned.lock();
-            if pinned.is_empty() {
-                pinned.resize(PINNED_BYTES, 0);
-            }
-            let end = (at + src.len()).min(PINNED_BYTES);
-            if at < end {
-                pinned[at..end].copy_from_slice(&src[..end - at]);
-            }
-            return Ok(());
+            return self.maintain(offset, attrs);
         }
         let xip = self.shared.xip.read();
-        if xip.direct && !attrs.debug {
-            return Err(BusError::Protected);
-        }
         if !attrs.debug && xip.counting {
             self.shared.accesses.fetch_add(1, Ordering::Relaxed);
+        }
+        let ways = (self.window == Window::Cached)
+            .then(|| xip.ways(attrs))
+            .flatten();
+        if let Some(ways) = ways
+            && (xip.counting || offset >= 2 * CS_BYTES || xip.pinned_panes != 0)
+        {
+            return self.cached(&xip, offset, Access::Write(src), ways, attrs);
+        }
+        if xip.direct && !attrs.debug {
+            return Err(BusError::Protected);
         }
         let window = self.window;
         by_sector(offset, src.len(), |at, done, piece| {
@@ -1275,6 +1428,7 @@ impl Qmi {
             ctrl: 0,
             direct: false,
             counting: false,
+            pinned_panes: 0,
             mem: [None, None],
         };
         xip.reset();
@@ -1284,7 +1438,8 @@ impl Qmi {
             xip: RwLock::with_rank(LockRank::DEVICE, xip),
             direct: Mutex::with_rank(LockRank::DEVICE, Direct::reset()),
             accesses: AtomicU64::new(0),
-            pinned: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            hits: AtomicU64::new(0),
+            cache: Mutex::with_rank(LockRank::LEAF, Cache::new()),
             fast: Mutex::with_rank(LockRank::LEAF, Fast::default()),
             bound: AtomicBool::new(false),
             stale: AtomicBool::new(false),
@@ -1360,7 +1515,11 @@ impl Strobed for Shared {
         self.xip.write().reset();
         *self.direct.lock() = Direct::reset();
         self.accesses.store(0, Ordering::Relaxed);
-        self.pinned.lock().clear();
+        self.hits.store(0, Ordering::Relaxed);
+        // The tag memory is in the XIP memory power domain: "pinned lines
+        // remain pinned across resets" (§4.4.1.3).
+        let panes = self.cache.lock().pinned_panes();
+        self.xip.write().pinned_panes = panes;
         // The chip selects go back high; a frame cut short is not executed.
         self.bus.select(None);
         self.refresh();
@@ -1378,11 +1537,18 @@ impl Device for Qmi {
         Ok(())
     }
 
-    fn reset(&self, _kind: ResetKind) {
+    fn reset(&self, kind: ResetKind) {
         self.shared.xip.write().reset();
         *self.shared.direct.lock() = Direct::reset();
         self.shared.accesses.store(0, Ordering::Relaxed);
-        self.shared.pinned.lock().clear();
+        self.shared.hits.store(0, Ordering::Relaxed);
+        // The tag memory keeps its lines through anything short of power
+        // (§4.4.1.3); at power-on they are undefined, and invalid here.
+        if kind == ResetKind::Cold {
+            *self.shared.cache.lock() = Cache::new();
+        }
+        let panes = self.shared.cache.lock().pinned_panes();
+        self.shared.xip.write().pinned_panes = panes;
         // The chip selects go back high; a frame cut short is not executed.
         self.shared.bus.select(None);
         self.shared.refresh();
@@ -1471,7 +1637,8 @@ impl Device for Qmi {
         w.write_u32(direct.stream_ctr)?;
         w.write_u64(self.shared.accesses.load(Ordering::Relaxed))?;
         w.write_u8(u8::from(counting))?;
-        w.write_bytes(&self.shared.pinned.lock())
+        self.shared.cache.lock().save(w)?;
+        w.write_u64(self.shared.hits.load(Ordering::Relaxed))
         // The arrays belong to the parts on the bus, which save them. What
         // is mapped as plain memory is derived from the above, and is not
         // here.
@@ -1506,11 +1673,10 @@ impl Device for Qmi {
         direct.stream_ctr = r.read_u32()? & STREAM_CTR_MASK;
         self.shared.accesses.store(r.read_u64()?, Ordering::Relaxed);
         let counting = r.read_u8()? != 0;
-        let pinned = r.read_bytes()?;
-        if !pinned.is_empty() && pinned.len() != PINNED_BYTES {
-            return Err(Error::State("a QMI snapshot's pinned cache is not 16 kB".into()));
-        }
-        *self.shared.pinned.lock() = pinned.to_vec();
+        let cache = Cache::load(r)?;
+        self.shared.hits.store(r.read_u64()?, Ordering::Relaxed);
+        let pinned_panes = cache.pinned_panes();
+        *self.shared.cache.lock() = cache;
         let held = direct.selected(false);
         {
             let mut xip = self.shared.xip.write();
@@ -1519,6 +1685,7 @@ impl Device for Qmi {
             xip.ctrl = ctrl;
             xip.direct = direct.csr & CSR_EN != 0;
             xip.counting = counting;
+            xip.pinned_panes = pinned_panes;
         }
         *self.shared.direct.lock() = direct;
         // A claim only, and no edge: the part restores its own frame.
@@ -1930,28 +2097,105 @@ mod tests {
         assert_eq!(xip(&qmi, 1, 0x03ff_c000), Err(BusError::Unassigned));
     }
 
-    /// The cache's lines as SRAM: the last 16 kB of the cached window is
-    /// storage, in direct mode too, and it is in the snapshot.
+    /// A maintenance write through the window, as firmware makes it.
+    fn maint(qmi: &Qmi, offset: u64) {
+        window(qmi, 2)
+            .write(offset, &[0], FIRMWARE)
+            .unwrap();
+    }
+
+    const FIRMWARE: MemAttrs = MemAttrs::DEFAULT.with_secure(true);
+
+    /// The boot ROM's `pin_xip_ram`: op 7 over the last 16 kB.
+    fn pin_xip_ram(qmi: &Qmi) {
+        for k in (0..0x800u64).rev() {
+            maint(qmi, 0x03ff_c007 + 8 * k);
+        }
+    }
+
+    /// Cache-as-SRAM (§4.4.1.3): nothing is there until the lines are
+    /// pinned; then the last 16 kB of the cached window is storage, in
+    /// direct mode too, through a reset and a snapshot, until a flush.
     #[test]
-    fn the_pinned_cache_lines_are_sixteen_kilobytes_of_ram() {
+    fn pinned_cache_lines_are_ram_and_a_flush_releases_them() {
         let (qmi, _nor) = board();
         let cached = window(&qmi, 0);
+        assert_eq!(xip(&qmi, 0, 0x03ff_c000), Err(BusError::Unassigned), "not pinned");
+        pin_xip_ram(&qmi);
         assert_eq!(xip(&qmi, 0, 0x03ff_c000), Ok(0));
         cached
-            .write(0x03ff_c000, &0x1234_5678u32.to_le_bytes(), MemAttrs::DEFAULT)
+            .write(0x03ff_c000, &0x1234_5678u32.to_le_bytes(), FIRMWARE)
             .unwrap();
         cached
-            .write(0x03ff_fffc, &0x9abc_def0u32.to_le_bytes(), MemAttrs::DEFAULT)
+            .write(0x03ff_fffc, &0x9abc_def0u32.to_le_bytes(), FIRMWARE)
             .unwrap();
         set(&qmi, DIRECT_CSR, CSR_EN);
         assert_eq!(xip(&qmi, 0, 0x03ff_c000), Ok(0x1234_5678));
         assert_eq!(xip(&qmi, 0, 0x03ff_fffc), Ok(0x9abc_def0));
         set(&qmi, DIRECT_CSR, 0);
+        // Not through the uncached window, and not with the cache disabled.
+        assert_eq!(xip(&qmi, 1, 0x03ff_c000), Err(BusError::Unassigned));
+        let ctrl = CtrlRegs(Arc::clone(&qmi.shared));
+        ctrl.write_reg(CTRL, CTRL_EN_SECURE, AliasOp::Clear, MemAttrs::DEFAULT)
+            .unwrap();
+        let mut word = [0u8; 4];
+        assert_eq!(
+            cached.read(0x03ff_c000, &mut word, FIRMWARE),
+            Err(BusError::Unassigned)
+        );
+        ctrl.write_reg(CTRL, CTRL_EN_SECURE, AliasOp::Set, MemAttrs::DEFAULT)
+            .unwrap();
         let (other, _nor2) = board();
         crate::dev::rp2::round_trip(&qmi, &other);
         assert_eq!(xip(&other, 0, 0x03ff_c000), Ok(0x1234_5678));
-        Device::reset(&qmi, ResetKind::Cold);
-        assert_eq!(xip(&qmi, 0, 0x03ff_c000), Ok(0));
+        // A warm reset keeps the tag memory; flash_flush_cache does not.
+        Device::reset(&qmi, ResetKind::Warm);
+        assert_eq!(xip(&qmi, 0, 0x03ff_c000), Ok(0x1234_5678));
+        for k in 0..0x800u64 {
+            maint(&qmi, 0x03ff_c000 + 8 * k);
+        }
+        assert_eq!(xip(&qmi, 0, 0x03ff_c000), Err(BusError::Unassigned));
+        // A Non-secure maintenance write is a bus error unless MAINT_NONSEC.
+        assert_eq!(
+            window(&qmi, 2).write(0x7, &[0], MemAttrs::DEFAULT),
+            Err(BusError::Protected)
+        );
+    }
+
+    /// `CTR_HIT` counts real hits: a second read of a line hits, a read
+    /// of the uncached window never does, and an invalidate makes the next
+    /// read miss.
+    #[test]
+    fn the_hit_counter_counts_what_the_cache_would_hit() {
+        let (qmi, _nor) = board();
+        let ctrl = CtrlRegs(Arc::clone(&qmi.shared));
+        let rd = |offset| ctrl.read_reg(offset, MemAttrs::DEFAULT).unwrap();
+        ctrl.write_reg(CTR_HIT, 0, AliasOp::Write, MemAttrs::DEFAULT)
+            .unwrap();
+        ctrl.write_reg(CTR_ACC, 0, AliasOp::Write, MemAttrs::DEFAULT)
+            .unwrap();
+        let mut word = [0u8; 4];
+        let cached = window(&qmi, 0);
+        for offset in [0x100u64, 0x104, 0x100, 0x108, 0x10c] {
+            cached.read(offset, &mut word, FIRMWARE).unwrap();
+        }
+        assert_eq!(u32::from_le_bytes(word), expect(0x10c));
+        assert_eq!((rd(CTR_ACC), rd(CTR_HIT)), (5, 3));
+        window(&qmi, 1).read(0x100, &mut word, FIRMWARE).unwrap();
+        assert_eq!((rd(CTR_ACC), rd(CTR_HIT)), (6, 3), "uncached");
+        maint(&qmi, 0x100 + 2);
+        cached.read(0x100, &mut word, FIRMWARE).unwrap();
+        assert_eq!((rd(CTR_ACC), rd(CTR_HIT)), (7, 3), "invalidated by address");
+        cached.read(0x100, &mut word, FIRMWARE).unwrap();
+        assert_eq!(rd(CTR_HIT), 4);
+        // A pinned line over the flash is the cache's, not the array's.
+        maint(&qmi, 0x200 + 7);
+        cached
+            .write(0x200, &0xfeed_beefu32.to_le_bytes(), FIRMWARE)
+            .unwrap();
+        assert_eq!(xip(&qmi, 0, 0x200), Ok(0), "WRITABLE_M0 is clear: downgraded");
+        assert_eq!(xip(&qmi, 1, 0x200), Ok(expect(0x200)), "uncached: the array");
+        assert_eq!(qmi.shared.xip.read().pinned_panes, 1);
     }
 
     #[test]
@@ -1984,14 +2228,14 @@ mod tests {
         // flash_flush_cache: strb to 0x1bffc000 + 8k, and the pin op at +7.
         for k in 0..2048u64 {
             maint
-                .write(0x03ff_c000 + 8 * k, &[k as u8], MemAttrs::DEFAULT)
+                .write(0x03ff_c000 + 8 * k, &[k as u8], FIRMWARE)
                 .unwrap();
         }
-        maint.write(0x03ff_c007, &[0], MemAttrs::DEFAULT).unwrap();
-        maint.write(0, &[0; 4], MemAttrs::DEFAULT).unwrap();
+        maint.write(0x03ff_c007, &[0], FIRMWARE).unwrap();
+        maint.write(0, &[0; 4], FIRMWARE).unwrap();
         // Even in direct mode: it is not a QSPI access.
         set(&qmi, DIRECT_CSR, CSR_EN);
-        maint.write(0x10, &[0], MemAttrs::DEFAULT).unwrap();
+        maint.write(0x10, &[0], FIRMWARE).unwrap();
         set(&qmi, DIRECT_CSR, 0);
         assert_eq!(xip(&qmi, 0, 0), Ok(expect(0)));
     }
@@ -2204,7 +2448,7 @@ machine "rp2350-flash" {
         assert_eq!(rd(0x1040_0100, Width::U32), Ok(u64::from(expect(0x100))));
         // flash_flush_cache.
         space
-            .write(0x1bff_c000, Width::U8, 0, MemAttrs::DEFAULT)
+            .write(0x1bff_c000, Width::U8, 0, MemAttrs::DEFAULT.with_secure(true))
             .expect("maintenance");
         // A JEDEC id through the XOR alias and the FIFOs.
         wr(0x400d_0004, u64::from(TX_NOPUSH | 0x9f));
