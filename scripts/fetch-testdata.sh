@@ -3294,9 +3294,23 @@ rp2350_riscv_toolchain() {
 	printf '%s\n' "$dir"
 }
 
+# rp2350_jobs
+#
+# How many compilers a pico-sdk build may run at once: RP2350_JOBS, else the
+# host's CPU count. A bare `--parallel` hands the Makefile generator an
+# unlimited `make -j`, and pico-examples (some 150 programs) then starts
+# hundreds of cc1 processes; on a busy host the system kills them and whole
+# examples go missing behind a "some examples did not build" note.
+rp2350_jobs() {
+	if [ -n "${RP2350_JOBS:-}" ]; then printf '%s\n' "$RP2350_JOBS"; return; fi
+	getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4
+}
+
 fetch_rp2350() {
 	need git
 	need cmake
+	local jobs
+	jobs="$(rp2350_jobs)"
 	local dest="${DEST_ROOT}/rp2350"
 	local fixture="${REPO_ROOT}/tests/fixtures/rp2350-sdk"
 	fetch_verified "${RP2350_ROM_URL}/A2/bootrom-combined.bin" \
@@ -3340,7 +3354,7 @@ fetch_rp2350() {
 	PICO_SDK_PATH="${dest}/pico-sdk" cmake -S "$fixture" -B "$build" \
 		-DCMAKE_BUILD_TYPE=Release >"${build}/cmake.log" 2>&1 ||
 		die "cmake failed; see ${build}/cmake.log"
-	cmake --build "$build" --parallel >"${build}/build.log" 2>&1 ||
+	cmake --build "$build" --parallel "$jobs" >"${build}/build.log" 2>&1 ||
 		die "the build failed; see ${build}/build.log"
 	[ -f "${build}/hello.bin" ] || die "no hello.bin; see ${build}/build.log"
 	local bin
@@ -3362,7 +3376,7 @@ fetch_rp2350() {
 			-DPICO_PLATFORM=rp2350-riscv \
 			-Dpicotool_DIR="${build}/_deps/picotool" >"${riscv_build}/cmake.log" 2>&1 ||
 			die "cmake failed; see ${riscv_build}/cmake.log"
-		cmake --build "$riscv_build" --parallel >"${riscv_build}/build.log" 2>&1 ||
+		cmake --build "$riscv_build" --parallel "$jobs" >"${riscv_build}/build.log" 2>&1 ||
 			die "the RISC-V build failed; see ${riscv_build}/build.log"
 		[ -f "${riscv_build}/hello.bin" ] || die "no hello.bin; see ${riscv_build}/build.log"
 		for bin in "${riscv_build}"/*.bin; do
@@ -3386,7 +3400,7 @@ fetch_rp2350() {
 		-DCMAKE_BUILD_TYPE=Release -DPICO_BOARD=pico2 \
 		-Dpicotool_DIR="${build}/_deps/picotool" >"${ex_build}/cmake.log" 2>&1 ||
 		die "cmake failed; see ${ex_build}/cmake.log"
-	cmake --build "$ex_build" --parallel -- -k >"${ex_build}/build.log" 2>&1 ||
+	cmake --build "$ex_build" --parallel "$jobs" -- -k >"${ex_build}/build.log" 2>&1 ||
 		note "  some examples did not build; see ${ex_build}/build.log"
 	[ -f "${ex_build}/hello_world/serial/hello_serial.bin" ] ||
 		die "no hello_serial.bin; see ${ex_build}/build.log"
@@ -3401,7 +3415,7 @@ fetch_rp2350() {
 			-DPICO_BOARD=pico2 -DPICO_PLATFORM=rp2350-riscv \
 			-Dpicotool_DIR="${build}/_deps/picotool" >"${ex_riscv}/cmake.log" 2>&1 ||
 			die "cmake failed; see ${ex_riscv}/cmake.log"
-		cmake --build "$ex_riscv" --parallel -- -k >"${ex_riscv}/build.log" 2>&1 ||
+		cmake --build "$ex_riscv" --parallel "$jobs" -- -k >"${ex_riscv}/build.log" 2>&1 ||
 			note "  some RISC-V examples did not build; see ${ex_riscv}/build.log"
 		ok "pico-examples, riscv: $(find "$ex_riscv" -name '*.bin' -not -path '*/_deps/*' | wc -l | tr -d ' ') images"
 	fi
