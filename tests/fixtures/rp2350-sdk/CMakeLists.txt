@@ -43,6 +43,14 @@ pico_enable_stdio_uart(gpio_dcp 1)
 pico_enable_stdio_usb(gpio_dcp 0)
 pico_add_extra_outputs(gpio_dcp)
 
+# tests/rp2350_dcp_random.rs: about a hundred thousand pseudo-random operand
+# pairs through every `double` routine, hashed a chunk at a time.
+add_executable(dcp_random dcp_random.c)
+target_link_libraries(dcp_random pico_stdlib)
+pico_enable_stdio_uart(dcp_random 1)
+pico_enable_stdio_usb(dcp_random 0)
+pico_add_extra_outputs(dcp_random)
+
 # tests/rp2350_dma_pwm_adc.rs. The GPIO coprocessor is switched off so that
 # nothing here depends on CP0.
 add_executable(dma_pwm_adc dma_pwm_adc.c)
