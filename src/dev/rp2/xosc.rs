@@ -552,6 +552,13 @@ impl Device for Xosc {
         true
     }
 
+    fn quiet_between_events(&self) -> bool {
+        // `core::sched::Scheduler::sync_lazy_devices` may pass it by.
+        // The startup delay and `COUNT` end at events; a catch-up between
+        // them republishes the same clock, which changes nothing.
+        true
+    }
+
     fn current_tick(&self) -> u64 {
         self.regs.tick.load(Ordering::Relaxed)
     }

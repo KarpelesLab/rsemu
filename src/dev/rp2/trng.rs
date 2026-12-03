@@ -646,6 +646,13 @@ impl Device for Trng {
         self.regs.bit_ticks != 0
     }
 
+    fn quiet_between_events(&self) -> bool {
+        // `core::sched::Scheduler::sync_lazy_devices` may pass it by.
+        // A collection completes at its event, and only there is a random
+        // draw made; between events the interrupt is re-driven unchanged.
+        true
+    }
+
     fn current_tick(&self) -> u64 {
         self.regs.tick.load(Ordering::Relaxed)
     }

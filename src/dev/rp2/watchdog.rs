@@ -579,6 +579,13 @@ impl Device for Watchdog {
         true
     }
 
+    fn quiet_between_events(&self) -> bool {
+        // `core::sched::Scheduler::sync_lazy_devices` may pass it by.
+        // Between events a catch-up only counts down, exactly; the reset it
+        // can cause is its event, and a strobe or tick change syncs first.
+        true
+    }
+
     fn current_tick(&self) -> u64 {
         self.regs.tick.load(Ordering::Relaxed)
     }

@@ -708,6 +708,13 @@ impl Device for Timer {
         true
     }
 
+    fn quiet_between_events(&self) -> bool {
+        // `core::sched::Scheduler::sync_lazy_devices` may pass it by.
+        // Between alarms a catch-up only adds to `TIME`, exactly, and the alarm
+        // that raises the interrupt is an event; every input syncs first.
+        true
+    }
+
     fn current_tick(&self) -> u64 {
         self.regs.tick.load(Ordering::Relaxed)
     }

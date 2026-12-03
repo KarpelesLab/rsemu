@@ -1437,6 +1437,13 @@ impl Device for I2c {
         true
     }
 
+    fn quiet_between_events(&self) -> bool {
+        // `core::sched::Scheduler::sync_lazy_devices` may pass it by.
+        // Between events the bus is idle and the outputs are re-driven
+        // unchanged; a line that moves reaches it through `sync_marked`.
+        true
+    }
+
     fn current_tick(&self) -> u64 {
         self.shared.tick.load(Ordering::Relaxed)
     }

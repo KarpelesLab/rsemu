@@ -670,6 +670,12 @@ impl Device for CdcHost {
         self.enabled
     }
 
+    fn quiet_between_events(&self) -> bool {
+        // `core::sched::Scheduler::sync_lazy_devices` may pass it by.
+        // Below its next frame a catch-up only moves the tick.
+        true
+    }
+
     fn current_tick(&self) -> u64 {
         self.tick.load(Ordering::Relaxed)
     }

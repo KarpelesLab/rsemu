@@ -844,6 +844,13 @@ impl Device for Adc {
         true
     }
 
+    fn quiet_between_events(&self) -> bool {
+        // `core::sched::Scheduler::sync_lazy_devices` may pass it by.
+        // A conversion completes at its event, and the pacing timer moves
+        // only there; between events only the tick does.
+        true
+    }
+
     fn current_tick(&self) -> u64 {
         self.regs.tick.load(Ordering::Relaxed)
     }

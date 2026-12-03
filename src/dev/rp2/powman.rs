@@ -1062,6 +1062,13 @@ impl Device for Powman {
         true
     }
 
+    fn quiet_between_events(&self) -> bool {
+        // `core::sched::Scheduler::sync_lazy_devices` may pass it by.
+        // Between events only `TIME` moves, exactly; powering down waits on
+        // an event, and the watchdog strobe syncs first.
+        true
+    }
+
     fn current_tick(&self) -> u64 {
         self.regs.tick.load(Ordering::Relaxed)
     }

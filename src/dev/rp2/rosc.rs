@@ -577,6 +577,13 @@ impl Device for Rosc {
         true
     }
 
+    fn quiet_between_events(&self) -> bool {
+        // `core::sched::Scheduler::sync_lazy_devices` may pass it by.
+        // `COUNT` keeps its remainder, so two catch-ups count what one does,
+        // and the oscillator publishes nothing a catch-up changes.
+        true
+    }
+
     fn current_tick(&self) -> u64 {
         self.regs.tick.load(Ordering::Relaxed)
     }
