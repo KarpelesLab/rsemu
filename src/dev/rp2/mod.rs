@@ -7,6 +7,7 @@
 //! | Module | Class | Covers |
 //! | --- | --- | --- |
 //! | [`absent`] | `rp.absent` | a block on the die and not in this model: reads zero, ignores writes |
+//! | [`coresight`] | `rp.coresight` | the trace FIFO's registers and the self-hosted debug window: they answer, and nothing is behind them |
 //! | [`adc`] | `rp.adc` | the ADC: 96-cycle conversions of host-set levels, free-running pacing, the sample FIFO, its interrupt and DREQ, the temperature sensor |
 //! | [`dma`] | `rp.dma` | the DMA controller: 16 channels mastering the bus, DREQ and timer pacing, chaining, the four interrupts, the CRC sniffer |
 //! | [`hstx`] | `rp.hstx` | the high-speed serial transmitter: the FIFO, the command expander and its TMDS encoder, the output shifter, bit crossbar and clock generator on GPIO 12–19, DREQ, and the word stream a display consumes |
@@ -119,6 +120,7 @@ macro_rules! classes {
 classes! {
     absent,
     adc,
+    coresight,
     dma,
     dvi,
     hstx,

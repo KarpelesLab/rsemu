@@ -216,6 +216,10 @@ machine "rp2350a-riscv" {
   object glitch     "rp.glitch-detector" { }
   object trng       "rp.trng" { clock = clk_sys, seed = seed }
   object sha256     "rp.sha256" { }
+  # The debug hardware as the bus sees it: the trace FIFO's registers, and
+  # the self-hosted debug window (the CoreSight ROM table, the access ports,
+  # the TPIU) as zeros. Nothing is behind either; see src/dev/rp2/coresight.rs.
+  object coresight  "rp.coresight" { }
 
   # ---------------------------------------------------------------------
   # Pins and the single-cycle IO block
@@ -401,6 +405,7 @@ machine "rp2350a-riscv" {
   map mem 0x40134000 size 0x4000 = otp.raw
   map mem 0x40138000 size 0x4000 = otp.ecc-guarded
   map mem 0x4013c000 size 0x4000 = otp.raw-guarded
+  map mem 0x40140000 size 0xb000 = coresight.debug
   map mem 0x40158000 size 0x4000 = glitch
   map mem 0x40160000 size 0x4000 = tbman
   map mem 0x50000000 size 0x4000 = dma
@@ -411,6 +416,7 @@ machine "rp2350a-riscv" {
   map mem 0x50400000 size 0x4000 = pio2
   map mem 0x50500000 size 0x4000 = qmi.xip-aux
   map mem 0x50600000 size 0x4000 = hstx.fifo
+  map mem 0x50700000 size 0x4000 = coresight.trace
   map mem 0xd0000000 size 0x20000 = sio
   map mem 0xd00001a4 size 0x1c = mtime { priority = 1 }
 
