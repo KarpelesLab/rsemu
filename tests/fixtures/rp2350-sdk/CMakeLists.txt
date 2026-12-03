@@ -240,8 +240,10 @@ pico_add_extra_outputs(clockgate)
 
 # tests/rp2350_secure_boot.rs: images the boot ROM has to *verify* — hashed,
 # signed with a secp256k1 key whose SHA-256 goes into OTP, and a pair at two
-# versions for the A and B partitions of secure_pt.json. Arm only: secure
-# boot forces the Arm cores (datasheet §5.10.1).
+# versions for the A and B partitions of secure_pt.json. Built for RISC-V
+# too (tests/rp2350_riscv_secure_boot.rs): the ROM checks a hash on either
+# architecture, and the OTP that enables secure boot is what forces the Arm
+# cores (datasheet §3.9).
 #
 # picotool seals an image with Mbed TLS, which it finds in the SDK's
 # lib/mbedtls submodule; `scripts/fetch-testdata.sh rp2350` checks that out.
@@ -250,7 +252,7 @@ pico_add_extra_outputs(clockgate)
 # The signing key is made here, into the build directory, so that no private
 # key is in this repository; the OTP rows that go with it are written beside
 # the image as secure_signed.otp.json, which is what the test programs.
-if(NOT PICO_PLATFORM STREQUAL "rp2350-riscv" AND EXISTS ${PICO_SDK_PATH}/lib/mbedtls/library)
+if(EXISTS ${PICO_SDK_PATH}/lib/mbedtls/library)
     set(SECURE_KEY ${CMAKE_BINARY_DIR}/secure-test-key.pem)
     if(NOT EXISTS ${SECURE_KEY})
         find_program(OPENSSL_EXECUTABLE openssl REQUIRED)

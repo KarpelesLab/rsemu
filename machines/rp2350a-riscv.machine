@@ -469,6 +469,12 @@ machine "rp2350a-riscv" {
   wire mtime.irq1 -> cpu1.mtip
   wire sio.softirq0 -> cpu0.msip
   wire sio.softirq1 -> cpu1.msip
+  # Fuses that force ARCHSEL to Arm — RISCV_DISABLE, or SECURE_BOOT_ENABLE,
+  # since the boot ROM has no secure boot for RISC-V — leave the Hazard3s in
+  # reset for good (datasheet §3.9). The Arm pair that would run instead is
+  # the other board's.
+  wire otp.unselected -> cpu0.hold
+  wire otp.unselected -> cpu1.hold
 
   # ---------------------------------------------------------------------
   # Tick enables

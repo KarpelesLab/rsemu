@@ -122,7 +122,13 @@
 //!   around Hazard3 cores (`arch = "riscv"`) `ARCHSEL` comes up selecting
 //!   RISC-V and `ARCHSEL_STATUS` always reads RISC-V for both sockets,
 //!   whatever is written — the state of a part the boot ROM has switched
-//!   over (§3.9.1), with nothing to switch it back to.
+//!   over (§3.9.1), with nothing to switch it back to. The exception is the
+//!   hardware's own: with `RISCV_DISABLE` or `SECURE_BOOT_ENABLE` blown,
+//!   `ARCHSEL` is forced to Arm (§3.9, "Enabling secure boot disables the
+//!   RISC-V cores"), `ARCHSEL_STATUS` reads Arm, and the `unselected`
+//!   output is high — the board holds its Hazard3s with it, as the part
+//!   holds an unselected processor "in reset indefinitely, with its clock
+//!   inputs gated". The Arm pair that would then run is not on that board.
 //! * The guarded aliases' power-transient consistency check (it never
 //!   fails), `BIST` (storage; the counters read zero), `DBG` (reads "PSM
 //!   done"), the PMC's read, BIST and boot functions, and the analogue RQ
@@ -161,6 +167,11 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 const CLASS_NAME: &str = "rp.otp";
 const STATE_VERSION: u32 = 1;
 const IRQ_PIN: &str = "irq";
+/// The output that is high while the sockets' processors are held in reset
+/// because `ARCHSEL` selected the pair this machine does not have: a
+/// RISC-V board whose fuses force the Arm cores (datasheet §3.9). Wired to
+/// the processors' `hold`.
+pub const UNSELECTED_PIN: &str = "unselected";
 
 /// How many rows the array has.
 pub const ROWS: usize = 4096;
@@ -553,13 +564,27 @@ impl State {
         }
         self.archsel &= self.archsel_mask();
         self.archsel_status = self.archsel;
-        if self.riscv {
+        if self.riscv && !self.arm_forced() {
             // The sockets hold Hazard3s and nothing can change that.
             if kind.is_power_on() {
                 self.archsel = 3;
             }
             self.archsel_status = 3;
         }
+    }
+
+    /// Whether the critical flags force `ARCHSEL` to Arm: `RISCV_DISABLE`,
+    /// or `SECURE_BOOT_ENABLE`, which also "permanently disable[s] the
+    /// RISC-V cores" (datasheet §3.9, `CRIT1`). On a machine whose sockets
+    /// hold Hazard3s this is a chip whose processors stay in reset.
+    fn arm_forced(&self) -> bool {
+        self.critical & (CRITICAL_RISCV_DISABLE | CRITICAL_SECURE_BOOT) != 0
+    }
+
+    /// The `unselected` output: the machine's processors are not the ones
+    /// `ARCHSEL_STATUS` says were connected to the sockets.
+    fn unselected(&self) -> bool {
+        self.riscv && self.archsel_status != 3
     }
 
     /// Which `ARCHSEL` bits the critical flags leave writable.
@@ -757,6 +782,8 @@ struct Shared {
     strobes: Strobes,
     state: Mutex<State>,
     irq: Mutex<Option<WireSource>>,
+    /// The `unselected` output ([`UNSELECTED_PIN`]).
+    unselected: Mutex<Option<WireSource>>,
     /// Honour [`MemAttrs::secure`] rather than treating every access as Secure.
     trustzone: bool,
     /// The host file the rows came from and go back to, if the run installed
@@ -770,11 +797,19 @@ impl Shared {
         !self.trustzone || attrs.secure
     }
 
+    /// Drive `irq` and `unselected` to what the state says. No lock held.
     fn refresh_irq(&self) {
-        let level = Level::from_bool(self.state.lock().ints() != 0);
+        let (ints, unselected) = {
+            let state = self.state.lock();
+            (state.ints() != 0, state.unselected())
+        };
         let source = self.irq.lock().clone();
         if let Some(source) = source {
-            source.set(level);
+            source.set(Level::from_bool(ints));
+        }
+        let source = self.unselected.lock().clone();
+        if let Some(source) = source {
+            source.set(Level::from_bool(unselected));
         }
     }
 }
@@ -1076,6 +1111,7 @@ impl Otp {
             strobes: Strobes::new(),
             state: Mutex::with_rank(LockRank::DEVICE, State::new(rows, riscv)),
             irq: Mutex::with_rank(LockRank::WIRE, None),
+            unselected: Mutex::with_rank(LockRank::WIRE, None),
             trustzone,
             media,
             on_medium: Mutex::with_rank(LockRank::LEAF, on_medium),
@@ -1289,19 +1325,24 @@ impl Device for Otp {
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
-        if port != IRQ_PIN {
-            return Err(Error::Config {
-                at: port.to_string(),
-                message: alloc::format!("the OTP block drives one pin, `{IRQ_PIN}`"),
-            });
+        match port {
+            IRQ_PIN => *self.shared.irq.lock() = Some(source),
+            UNSELECTED_PIN => *self.shared.unselected.lock() = Some(source),
+            _ => {
+                return Err(Error::Config {
+                    at: port.to_string(),
+                    message: alloc::format!(
+                        "the OTP block drives `{IRQ_PIN}` and `{UNSELECTED_PIN}`"
+                    ),
+                });
+            }
         }
-        *self.shared.irq.lock() = Some(source);
         self.shared.refresh_irq();
         Ok(())
     }
 
     fn announce(&self, port: &str) {
-        if port == IRQ_PIN {
+        if matches!(port, IRQ_PIN | UNSELECTED_PIN) {
             self.shared.refresh_irq();
         }
     }
@@ -1391,7 +1432,8 @@ pub fn schemas() -> Vec<ClassSchema> {
         .prop(PropSchema::new("arch", ValueKind::Str).values(ARCHES))
         .region("")
         .region("regs")
-        .port(IRQ_PIN, PortDir::Out);
+        .port(IRQ_PIN, PortDir::Out)
+        .port(UNSELECTED_PIN, PortDir::Out);
     for name in DATA_NAMES {
         schema = schema.region(name);
     }
@@ -1679,6 +1721,55 @@ mod tests {
             .expect_err("a quarter of the rows")
             .to_string();
         assert!(e.contains("16384"), "{e}");
+    }
+
+    /// On a board of Hazard3s, fuses that force Arm (§3.9) leave the sockets
+    /// reporting Arm and raise `unselected`, which holds the harts.
+    #[test]
+    fn secure_boot_fuses_unselect_a_riscv_pair() {
+        use crate::core::sync::{AtomicU32, Ordering};
+        use crate::core::wire::{Wire, WireId, WireIdAllocator, WireSink};
+
+        #[derive(Debug, Default)]
+        struct Probe(AtomicU32);
+        impl WireSink for Probe {
+            fn set_level(&self, _src: WireId, _line: u32, level: Level) {
+                self.0.store(u32::from(level.is_high()), Ordering::Relaxed);
+            }
+        }
+        let image = factory_image(1, 30);
+        let mut rows: Vec<u32> = image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        for secure in [false, true] {
+            if secure {
+                // Three of the eight CRIT1 rows make SECURE_BOOT_ENABLE.
+                for row in &mut rows[0x40..0x43] {
+                    *row = 1;
+                }
+            }
+            let dev = Otp::with_rows(rows.clone(), false, true);
+            let probe = Arc::new(Probe::default());
+            let id = WireIdAllocator::new().alloc();
+            let wire = Wire::builder()
+                .source(id)
+                .sink(Arc::clone(&probe) as Arc<dyn WireSink>, 0)
+                .build_shared();
+            Device::connect(&dev, UNSELECTED_PIN, WireSource::new(wire, id)).unwrap();
+            Device::reset(&dev, ResetKind::Cold);
+            let held = probe.0.load(Ordering::Relaxed) != 0;
+            if secure {
+                assert_eq!(reg(&dev, CRITICAL) & 1, 1);
+                assert_eq!(reg(&dev, ARCHSEL_STATUS), 0, "secure boot selects Arm");
+                assert!(held, "and the Hazard3s stay in reset");
+            } else {
+                assert_eq!(reg(&dev, ARCHSEL_STATUS), 3, "a blank part runs its Hazard3s");
+                assert!(!held);
+            }
+        }
     }
 
     #[test]
