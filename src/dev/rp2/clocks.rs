@@ -514,8 +514,12 @@ struct SleepPin {
 impl WireSink for SleepPin {
     fn set_level(&self, _src: WireId, _line: u32, level: Level) {
         if let Some(regs) = self.regs.upgrade() {
-            let high = level.is_high();
-            if regs.sleep[self.index].swap(high, Ordering::AcqRel) != high {
+            // Only a change of the chip's state is news: a core going in and
+            // out of deep sleep beside one that is awake — the boot ROM's
+            // core 1 woken by every `SEV` core 0 sends — changes nothing.
+            let was = regs.sleeping();
+            regs.sleep[self.index].store(level.is_high(), Ordering::Relaxed);
+            if regs.sleeping() != was {
                 regs.regate();
             }
         }
