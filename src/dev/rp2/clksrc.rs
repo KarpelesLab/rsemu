@@ -203,6 +203,11 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn watch_irq(dev: &dyn Device) -> (Arc<Wire>, Arc<Probe>) {
+        watch(dev, super::IRQ_PIN)
+    }
+
+    /// A probe on any output of `dev`.
+    pub(crate) fn watch(dev: &dyn Device, port: &str) -> (Arc<Wire>, Arc<Probe>) {
         let ids = WireIdAllocator::new();
         let id = ids.alloc();
         let sink = Arc::new(Probe::default());
@@ -210,7 +215,7 @@ pub(crate) mod testing {
             .source(id)
             .sink(Arc::clone(&sink) as Arc<dyn WireSink>, 0)
             .build_shared();
-        dev.connect(super::IRQ_PIN, WireSource::new(Arc::clone(&wire), id))
+        dev.connect(port, WireSource::new(Arc::clone(&wire), id))
             .unwrap();
         (wire, sink)
     }

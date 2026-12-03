@@ -144,6 +144,7 @@
 //! | `dreq32`…`dreq43` | `PWM_WRAP0`…`11` | nothing: [`rp.pwm`](super::pwm) exports no request |
 //! | `dreq44`…`dreq47` | `I2C0_TX`, `I2C0_RX`, `I2C1_TX`, `I2C1_RX` | an I2C's `tx-dreq` / `rx-dreq` |
 //! | `dreq48` | `ADC` | [`rp.adc`](super::adc)'s `dreq` |
+//! | `dreq49`…`dreq51` | `XIP_STREAM`, `XIP_QMITX`, `XIP_QMIRX` | [`rp.qmi`](super::qmi)'s `stream-dreq`, `qmitx-dreq`, `qmirx-dreq` |
 //! | `dreq54` | `SHA256` | `tied-high` |
 //!
 //! # Triggers, chaining, completion

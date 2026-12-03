@@ -193,6 +193,10 @@
 //! * **Timing.** `Mx_TIMING` is storage. The stream (`STREAM_ADDR/CTR/FIFO`)
 //!   is lazy: while `STREAM_CTR` is non-zero the FIFO reads as holding data
 //!   and each pop fetches the next word through the translated window.
+//!   `stream-dreq` (`DREQ_XIP_STREAM`) is high exactly then, so a DMA channel
+//!   paced by it takes `STREAM_CTR` words; `qmitx-dreq` and `qmirx-dreq`
+//!   (`DREQ_XIP_QMITX`/`QMIRX`) say the direct-mode TX FIFO has room and the
+//!   RX FIFO holds an entry.
 //!   `STREAM_ADDR` is taken as an address within the 26-bit XIP space.
 //!
 //! Sources: the RP2350 datasheet §12.14 and §4.4; pico-sdk
@@ -219,7 +223,8 @@ use crate::core::space::{
     RamStore, Region, RegionRef, RequesterId,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering, RwLock};
+use crate::core::sync::{AtomicBool, AtomicU32, AtomicU64, LockRank, Mutex, Ordering, RwLock};
+use crate::core::wire::{Level, WireSource};
 use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::machine::{BindCtx, Instance};
@@ -596,7 +601,20 @@ struct Shared {
     owed_at: AtomicU64,
     /// The tick of this device's clock domain it was last advanced to.
     tick: AtomicU64,
+    /// The DMA requests, in [`DREQ_PINS`] order, where connected.
+    dreqs: Mutex<[Option<WireSource>; 3]>,
+    /// The levels last driven on them, one bit each; [`DREQS_UNDRIVEN`]
+    /// before the first.
+    dreq_levels: AtomicU32,
 }
+
+/// The three DMA requests (datasheet §12.6.4.1, `dreq.h`): `stream-dreq`
+/// is `DREQ_XIP_STREAM` (49), high while the stream FIFO holds a word;
+/// `qmitx-dreq` is `DREQ_XIP_QMITX` (50), high while `DIRECT_TX` has room;
+/// `qmirx-dreq` is `DREQ_XIP_QMIRX` (51), high while `DIRECT_RX` holds an
+/// entry.
+pub const DREQ_PINS: [&str; 3] = ["stream-dreq", "qmitx-dreq", "qmirx-dreq"];
+const DREQS_UNDRIVEN: u32 = !0;
 
 /// The windows as plain memory: derived state, a function of the registers
 /// and of what is on chip select 0, never serialized.
@@ -842,6 +860,36 @@ impl Shared {
             }
         }
         self.pump();
+        self.refresh_dreqs();
+    }
+
+    /// Drive the three DMA requests from the FIFOs, where a level changed.
+    /// Called with **no lock held**, after anything that moves a FIFO.
+    ///
+    /// The stream FIFO is filled lazily (see [`Shared::pop_stream`]): it
+    /// holds a word whenever `STREAM_CTR` is non-zero, so that is the
+    /// request — and a DMA channel draining it through `XIP_AUX` drops the
+    /// line inside the access that takes the last word, as the credit
+    /// scheme in [`rp.dma`](super::dma) needs.
+    fn refresh_dreqs(&self) {
+        let levels = {
+            let direct = self.direct.lock();
+            u32::from(direct.stream_ctr != 0)
+                | u32::from(direct.tx.len() < FIFO_DEPTH) << 1
+                | u32::from(!direct.rx.is_empty()) << 2
+        };
+        let old = self.dreq_levels.swap(levels, Ordering::Relaxed);
+        if old == levels {
+            return;
+        }
+        let lines = self.dreqs.lock().clone();
+        for (n, line) in lines.iter().enumerate() {
+            if let Some(line) = line
+                && (old == DREQS_UNDRIVEN || (old ^ levels) >> n & 1 != 0)
+            {
+                line.set(Level::from_bool(levels >> n & 1 != 0));
+            }
+        }
     }
 
     fn pop_rx(&self, debug: bool) -> u32 {
@@ -852,6 +900,7 @@ impl Shared {
         let value = self.direct.lock().rx.pop_front().unwrap_or(0);
         // Room in the FIFO releases a stalled interface.
         self.pump();
+        self.refresh_dreqs();
         u32::from(value)
     }
 
@@ -870,6 +919,9 @@ impl Shared {
             }
             addr
         };
+        if !debug {
+            self.refresh_dreqs();
+        }
         let mut word = [0xffu8; 4];
         let _ = self.xip.read().read(
             Window::Cached,
@@ -932,6 +984,7 @@ impl RegBlock for QmiRegs {
                     self.0.refresh_from(writer);
                 }
                 self.0.pump();
+                self.0.refresh_dreqs();
             }
             // A FIFO push is the write data itself, whichever alias.
             DIRECT_TX => self.0.push_tx(wdata),
@@ -1024,8 +1077,11 @@ impl RegBlock for CtrlRegs {
                 direct.stream_addr = op.apply(direct.stream_addr, wdata) & !3;
             }
             STREAM_CTR => {
-                let mut direct = self.0.direct.lock();
-                direct.stream_ctr = op.apply(direct.stream_ctr, wdata) & STREAM_CTR_MASK;
+                {
+                    let mut direct = self.0.direct.lock();
+                    direct.stream_ctr = op.apply(direct.stream_ctr, wdata) & STREAM_CTR_MASK;
+                }
+                self.0.refresh_dreqs();
             }
             _ => {}
         }
@@ -1234,6 +1290,8 @@ impl Qmi {
             stale: AtomicBool::new(false),
             owed_at: AtomicU64::new(0),
             tick: AtomicU64::new(0),
+            dreqs: Mutex::with_rank(LockRank::WIRE, [None, None, None]),
+            dreq_levels: AtomicU32::new(DREQS_UNDRIVEN),
         });
         let regs = Arc::new(Region::io(
             "qmi",
@@ -1306,6 +1364,7 @@ impl Strobed for Shared {
         // The chip selects go back high; a frame cut short is not executed.
         self.bus.select(None);
         self.refresh();
+        self.refresh_dreqs();
     }
 }
 
@@ -1327,6 +1386,20 @@ impl Device for Qmi {
         // The chip selects go back high; a frame cut short is not executed.
         self.shared.bus.select(None);
         self.shared.refresh();
+        self.shared.refresh_dreqs();
+    }
+
+    fn connect(&self, port: &str, source: WireSource) -> Result<()> {
+        let Some(n) = DREQ_PINS.iter().position(|p| *p == port) else {
+            return Err(Error::Config {
+                at: port.to_string(),
+                message: "a QMI drives `stream-dreq`, `qmitx-dreq` and `qmirx-dreq`".to_string(),
+            });
+        };
+        self.shared.dreqs.lock()[n] = Some(source);
+        self.shared.dreq_levels.store(DREQS_UNDRIVEN, Ordering::Relaxed);
+        self.shared.refresh_dreqs();
+        Ok(())
     }
 
     // A moment with no access in flight, which is what a retopology needs
@@ -1455,6 +1528,7 @@ impl Device for Qmi {
         // The mappings are a function of the registers, so they are rebuilt
         // rather than saved (`CLAUDE.md`: derived state is never serialized).
         self.shared.refresh();
+        self.shared.refresh_dreqs();
         Ok(())
     }
 
@@ -1542,6 +1616,9 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = ClassSchema::new(CLASS_NAME)
         .port(RESTART_PIN, crate::machine::validate::PortDir::In)
+        .port(DREQ_PINS[0], crate::machine::validate::PortDir::Out)
+        .port(DREQ_PINS[1], crate::machine::validate::PortDir::Out)
+        .port(DREQ_PINS[2], crate::machine::validate::PortDir::Out)
         .prop(PropSchema::new("bus", ValueKind::Str).required())
         .region("")
         .region("regs")
@@ -1997,6 +2074,44 @@ mod tests {
         // Powering the cache down disables it.
         wr(CTRL, 0x8b);
         assert_eq!(rd(CTRL), 0x88);
+    }
+
+    #[test]
+    fn the_dma_requests_follow_the_fifos() {
+        use crate::dev::rp2::clksrc::testing::watch;
+        let (qmi, _nor) = board();
+        let (_ws, stream) = watch(&qmi, DREQ_PINS[0]);
+        let (_wt, tx) = watch(&qmi, DREQ_PINS[1]);
+        let (_wr, rx) = watch(&qmi, DREQ_PINS[2]);
+        assert!(!stream.is_high() && tx.is_high() && !rx.is_high());
+        // flash_xip_stream.c: STREAM_ADDR, STREAM_CTR, then a DMA channel
+        // paced by DREQ_XIP_STREAM reading XIP_AUX.
+        let ctrl = CtrlRegs(Arc::clone(&qmi.shared));
+        ctrl.write_reg(STREAM_ADDR, 0x1000_0100, AliasOp::Write, MemAttrs::DEFAULT)
+            .unwrap();
+        ctrl.write_reg(STREAM_CTR, 2, AliasOp::Write, MemAttrs::DEFAULT)
+            .unwrap();
+        assert!(stream.is_high());
+        let aux = Aux(Arc::clone(&qmi.shared));
+        let mut word = [0u8; 4];
+        aux.read(AUX_STREAM, &mut word, MemAttrs::DEBUG).unwrap();
+        assert!(stream.is_high(), "a debug read takes nothing");
+        aux.read(AUX_STREAM, &mut word, MemAttrs::DEFAULT).unwrap();
+        assert!(stream.is_high());
+        aux.read(AUX_STREAM, &mut word, MemAttrs::DEFAULT).unwrap();
+        assert!(!stream.is_high(), "the last word dropped it");
+        // Direct mode: four entries fill TX while EN is clear; with EN set
+        // they go out and RX holds the replies.
+        for _ in 0..4 {
+            set(&qmi, DIRECT_TX, 0x9f);
+        }
+        assert!(!tx.is_high() && !rx.is_high());
+        set(&qmi, DIRECT_CSR, CSR_EN);
+        assert!(tx.is_high() && rx.is_high());
+        for _ in 0..4 {
+            reg(&qmi, DIRECT_RX);
+        }
+        assert!(!rx.is_high());
     }
 
     #[test]
