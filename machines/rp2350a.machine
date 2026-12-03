@@ -382,59 +382,61 @@ machine "rp2350a" {
   map mem 0x1c000000 size 0x04000000 = qmi.xip-notrans
   map mem 0x20000000 size 520K       = sram
 
-  map mem 0x40000000 size 0x4000 = sysinfo
-  map mem 0x40008000 size 0x4000 = syscfg
-  map mem 0x40010000 size 0x4000 = clocks
-  map mem 0x40018000 size 0x4000 = psm
-  map mem 0x40020000 size 0x4000 = resets
-  map mem 0x40028000 size 0x4000 = io_bank0
-  map mem 0x40030000 size 0x4000 = io_qspi
-  map mem 0x40038000 size 0x4000 = pads_bank0
-  map mem 0x40040000 size 0x4000 = pads_qspi
-  map mem 0x40048000 size 0x4000 = xosc
-  map mem 0x40050000 size 0x4000 = pll_sys
-  map mem 0x40058000 size 0x4000 = pll_usb
-  map mem 0x40060000 size 0x4000 = accessctrl
-  map mem 0x40068000 size 0x4000 = busctrl
-  map mem 0x40070000 size 0x4000 = uart0
-  map mem 0x40078000 size 0x4000 = uart1
-  map mem 0x40080000 size 0x4000 = spi0
-  map mem 0x40088000 size 0x4000 = spi1
-  map mem 0x40090000 size 0x4000 = i2c0
-  map mem 0x40098000 size 0x4000 = i2c1
-  map mem 0x400a0000 size 0x4000 = adc
-  map mem 0x400a8000 size 0x4000 = pwm
-  map mem 0x400b0000 size 0x4000 = timer0
-  map mem 0x400b8000 size 0x4000 = timer1
-  map mem 0x400c0000 size 0x4000 = hstx.ctrl
-  map mem 0x400c8000 size 0x4000 = qmi.xip-ctrl
-  map mem 0x400d0000 size 0x4000 = qmi
-  map mem 0x400d8000 size 0x4000 = watchdog
-  map mem 0x400e0000 size 0x4000 = bootram
-  map mem 0x400e8000 size 0x4000 = rosc
-  map mem 0x400f0000 size 0x4000 = trng
-  map mem 0x400f8000 size 0x4000 = sha256
-  map mem 0x40100000 size 0x4000 = powman
-  map mem 0x40108000 size 0x4000 = ticks
-  map mem 0x40120000 size 0x4000 = otp
-  map mem 0x40130000 size 0x4000 = otp.ecc
-  map mem 0x40134000 size 0x4000 = otp.raw
-  map mem 0x40138000 size 0x4000 = otp.ecc-guarded
-  map mem 0x4013c000 size 0x4000 = otp.raw-guarded
-  map mem 0x40140000 size 0xb000 = coresight.debug
-  map mem 0x40158000 size 0x4000 = glitch
-  map mem 0x40160000 size 0x4000 = tbman
-  map mem 0x50000000 size 0x4000 = dma
-  map mem 0x50100000 size 4K     = usbctrl.dpram
-  map mem 0x50110000 size 0x4000 = usbctrl
-  map mem 0x50200000 size 0x4000 = pio0
-  map mem 0x50300000 size 0x4000 = pio1
-  map mem 0x50400000 size 0x4000 = pio2
-  map mem 0x50500000 size 0x4000 = qmi.xip-aux
-  map mem 0x50600000 size 0x4000 = hstx.fifo
-  map mem 0x50700000 size 0x4000 = coresight.trace
-  map mem 0xd0000000 size 0x20000 = sio
-  map mem 0xd00001a4 size 0x1c = mtime { priority = 1 }
+  # Peripherals and the SIO answer loads and stores only: "instruction
+  # fetch will always fail" (datasheet §2.2.4, §2.2.5, §2.2.6).
+  map mem 0x40000000 size 0x4000 = sysinfo { perms = "rw-" }
+  map mem 0x40008000 size 0x4000 = syscfg { perms = "rw-" }
+  map mem 0x40010000 size 0x4000 = clocks { perms = "rw-" }
+  map mem 0x40018000 size 0x4000 = psm { perms = "rw-" }
+  map mem 0x40020000 size 0x4000 = resets { perms = "rw-" }
+  map mem 0x40028000 size 0x4000 = io_bank0 { perms = "rw-" }
+  map mem 0x40030000 size 0x4000 = io_qspi { perms = "rw-" }
+  map mem 0x40038000 size 0x4000 = pads_bank0 { perms = "rw-" }
+  map mem 0x40040000 size 0x4000 = pads_qspi { perms = "rw-" }
+  map mem 0x40048000 size 0x4000 = xosc { perms = "rw-" }
+  map mem 0x40050000 size 0x4000 = pll_sys { perms = "rw-" }
+  map mem 0x40058000 size 0x4000 = pll_usb { perms = "rw-" }
+  map mem 0x40060000 size 0x4000 = accessctrl { perms = "rw-" }
+  map mem 0x40068000 size 0x4000 = busctrl { perms = "rw-" }
+  map mem 0x40070000 size 0x4000 = uart0 { perms = "rw-" }
+  map mem 0x40078000 size 0x4000 = uart1 { perms = "rw-" }
+  map mem 0x40080000 size 0x4000 = spi0 { perms = "rw-" }
+  map mem 0x40088000 size 0x4000 = spi1 { perms = "rw-" }
+  map mem 0x40090000 size 0x4000 = i2c0 { perms = "rw-" }
+  map mem 0x40098000 size 0x4000 = i2c1 { perms = "rw-" }
+  map mem 0x400a0000 size 0x4000 = adc { perms = "rw-" }
+  map mem 0x400a8000 size 0x4000 = pwm { perms = "rw-" }
+  map mem 0x400b0000 size 0x4000 = timer0 { perms = "rw-" }
+  map mem 0x400b8000 size 0x4000 = timer1 { perms = "rw-" }
+  map mem 0x400c0000 size 0x4000 = hstx.ctrl { perms = "rw-" }
+  map mem 0x400c8000 size 0x4000 = qmi.xip-ctrl { perms = "rw-" }
+  map mem 0x400d0000 size 0x4000 = qmi { perms = "rw-" }
+  map mem 0x400d8000 size 0x4000 = watchdog { perms = "rw-" }
+  map mem 0x400e0000 size 0x4000 = bootram { perms = "rw-" }
+  map mem 0x400e8000 size 0x4000 = rosc { perms = "rw-" }
+  map mem 0x400f0000 size 0x4000 = trng { perms = "rw-" }
+  map mem 0x400f8000 size 0x4000 = sha256 { perms = "rw-" }
+  map mem 0x40100000 size 0x4000 = powman { perms = "rw-" }
+  map mem 0x40108000 size 0x4000 = ticks { perms = "rw-" }
+  map mem 0x40120000 size 0x4000 = otp { perms = "rw-" }
+  map mem 0x40130000 size 0x4000 = otp.ecc { perms = "rw-" }
+  map mem 0x40134000 size 0x4000 = otp.raw { perms = "rw-" }
+  map mem 0x40138000 size 0x4000 = otp.ecc-guarded { perms = "rw-" }
+  map mem 0x4013c000 size 0x4000 = otp.raw-guarded { perms = "rw-" }
+  map mem 0x40140000 size 0xb000 = coresight.debug { perms = "rw-" }
+  map mem 0x40158000 size 0x4000 = glitch { perms = "rw-" }
+  map mem 0x40160000 size 0x4000 = tbman { perms = "rw-" }
+  map mem 0x50000000 size 0x4000 = dma { perms = "rw-" }
+  map mem 0x50100000 size 4K     = usbctrl.dpram { perms = "rw-" }
+  map mem 0x50110000 size 0x4000 = usbctrl { perms = "rw-" }
+  map mem 0x50200000 size 0x4000 = pio0 { perms = "rw-" }
+  map mem 0x50300000 size 0x4000 = pio1 { perms = "rw-" }
+  map mem 0x50400000 size 0x4000 = pio2 { perms = "rw-" }
+  map mem 0x50500000 size 0x4000 = qmi.xip-aux { perms = "rw-" }
+  map mem 0x50600000 size 0x4000 = hstx.fifo { perms = "rw-" }
+  map mem 0x50700000 size 0x4000 = coresight.trace { perms = "rw-" }
+  map mem 0xd0000000 size 0x20000 = sio { perms = "rw-" }
+  map mem 0xd00001a4 size 0x1c = mtime { priority = 1, perms = "rw-" }
 
   # ---------------------------------------------------------------------
   # Between the cores
