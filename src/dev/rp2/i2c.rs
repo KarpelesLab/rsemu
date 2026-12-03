@@ -115,6 +115,11 @@
 //!   the command with `ARB_LOST`, both output stages off. A START seen on
 //!   the lines that is not this master's makes the bus busy until the STOP,
 //!   and a command waits for it.
+//! * **An empty TX FIFO in a read** (§12.2.7.1, Figure 82): a read command
+//!   without `STOP` puts its byte in the RX FIFO after the eighth bit and
+//!   then holds SCL low *before the acknowledge* until the next command
+//!   says what it is — a read without `RESTART` is acknowledged, anything
+//!   else is NACKed first, as a receiver must before a repeated START.
 //! * Targets on the named bus still answer, in order, and their answer is
 //!   what the master puts on the lines for them; something on the pins can
 //!   acknowledge a byte they did not.
@@ -424,8 +429,11 @@ enum Item {
     Tx { byte: u8, ack: bool, nack: u32 },
     /// Eight bits in and the acknowledge out. `byte` is what a target on
     /// the named bus sends (`0xff`, the pull-up, for none) and `ack` whether
-    /// the master acknowledges.
-    Rx { byte: u8, ack: bool },
+    /// the master acknowledges. `wait`: the command has no STOP, so whether
+    /// to acknowledge depends on the command after it — if there is none
+    /// yet, the master holds SCL low after the eighth bit until there is
+    /// (§12.2.7.1, Figure 82).
+    Rx { byte: u8, ack: bool, wait: bool },
 }
 
 /// The most [`Item`]s one command stands for: a STOP in place of a repeated
@@ -442,6 +450,8 @@ const PH_RELEASE: u8 = 1;
 const PH_HIGH: u8 = 2;
 const PH_ACT: u8 = 3;
 const PH_END: u8 = 4;
+/// Holding SCL low before a received byte's acknowledge, the TX FIFO empty.
+const PH_HOLD: u8 = 5;
 
 /// A command being played on SCL and SDA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -783,7 +793,10 @@ impl State {
             if self.rx.len() > self.rx_tl as usize {
                 raw |= INT_RX_FULL;
             }
-            let shifted = self.con & CON_TX_EMPTY_CTRL == 0 || self.flight.is_none();
+            let shifted = self.con & CON_TX_EMPTY_CTRL == 0
+                || self
+                    .flight
+                    .is_none_or(|f| f.wire.is_some_and(|w| w.phase == PH_HOLD));
             if self.tx.len() <= self.tx_tl as usize && shifted {
                 raw |= INT_TX_EMPTY;
             }
@@ -829,16 +842,7 @@ impl State {
         self.flight = None;
         self.chain_at = Some(flight.done_at);
         if let Some(byte) = outcome.rx {
-            if self.rx.len() < FIFO_DEPTH {
-                let first = if core::mem::take(&mut self.first_rx) {
-                    DATA_FIRST
-                } else {
-                    0
-                };
-                self.rx.push_back(u16::from(byte) | first);
-            } else {
-                self.raw |= INT_RX_OVER;
-            }
+            self.receive(byte);
         }
         if outcome.stop_det {
             self.raw |= INT_STOP_DET;
@@ -852,6 +856,20 @@ impl State {
             self.tx.clear();
             self.rx.clear();
             self.abort_req = false;
+        }
+    }
+
+    /// A byte a read command received, into the RX FIFO.
+    fn receive(&mut self, byte: u8) {
+        if self.rx.len() < FIFO_DEPTH {
+            let first = if core::mem::take(&mut self.first_rx) {
+                DATA_FIRST
+            } else {
+                0
+            };
+            self.rx.push_back(u16::from(byte) | first);
+        } else {
+            self.raw |= INT_RX_OVER;
         }
     }
 
@@ -1036,6 +1054,47 @@ impl State {
                     }
                 }
             }
+            if let Item::Rx { wait: true, .. } = item
+                && w.bit == 8
+                && w.phase == PH_SDA
+                && w.at <= now
+                && self.tx.is_empty()
+                && !self.abort_req
+            {
+                // The byte is in; the acknowledge waits for the next
+                // command, and so does the clock.
+                if let Some(byte) = w.out.rx.take() {
+                    self.receive(byte);
+                }
+                w.phase = PH_HOLD;
+                w.at = NEVER;
+            }
+            if w.phase == PH_HOLD {
+                if self.tx.is_empty() && !self.abort_req {
+                    break;
+                }
+                w.phase = PH_SDA;
+                w.at = now;
+            }
+            if let Item::Rx { byte, wait: true, .. } = item
+                && w.bit == 8
+                && w.phase == PH_SDA
+                && w.at <= now
+            {
+                // Another read without RESTART goes on with this target;
+                // anything else ends the read with a NACK.
+                let ack = !self.abort_req
+                    && self
+                        .tx
+                        .front()
+                        .is_some_and(|next| next & CMD_READ != 0 && next & CMD_RESTART == 0);
+                w.items[usize::from(w.idx)] = Item::Rx {
+                    byte,
+                    ack,
+                    wait: false,
+                };
+                continue;
+            }
             if w.phase == PH_HIGH {
                 if !scl {
                     // Another master's low time, or a slave stretching.
@@ -1053,7 +1112,7 @@ impl State {
                     let level = match item {
                         Item::Start => true,
                         Item::Stop => false,
-                        Item::Tx { byte, ack, .. } | Item::Rx { byte, ack } => {
+                        Item::Tx { byte, ack, .. } | Item::Rx { byte, ack, .. } => {
                             if w.bit < 8 {
                                 (byte >> (7 - w.bit)) & 1 != 0
                             } else {
@@ -1130,12 +1189,14 @@ impl State {
                         Item::Rx { .. } => {
                             if w.bit < 8 {
                                 w.shift = (w.shift << 1) | u8::from(sda);
+                                if w.bit == 7 {
+                                    w.out.rx = Some(w.shift);
+                                }
                             }
                             self.scl_out = false;
                             self.scl_t0 = now;
                             w.bit += 1;
                             if w.bit == 9 {
-                                w.out.rx = Some(w.shift);
                                 w.next(now.saturating_add(hold));
                             } else {
                                 w.phase = PH_SDA;
@@ -1933,6 +1994,7 @@ impl Shared {
             wire.push(Item::Rx {
                 byte: bus.read(ack),
                 ack: plan.ack,
+                wait: !plan.stop,
             });
         } else {
             wire.push(Item::Tx {
@@ -2451,7 +2513,7 @@ impl Device for I2c {
                     Item::Start => (0, 0, false, 0),
                     Item::Stop => (1, 0, false, 0),
                     Item::Tx { byte, ack, nack } => (2, byte, ack, nack),
-                    Item::Rx { byte, ack } => (3, byte, ack, 0),
+                    Item::Rx { byte, ack, wait } => (3, byte, ack, u32::from(wait)),
                 };
                 w.write_u8(kind)?;
                 w.write_u8(byte)?;
@@ -2560,7 +2622,11 @@ impl Device for I2c {
                 *item = match kind {
                     0 => Item::Start,
                     2 => Item::Tx { byte, ack, nack },
-                    3 => Item::Rx { byte, ack },
+                    3 => Item::Rx {
+                        byte,
+                        ack,
+                        wait: nack != 0,
+                    },
                     _ => Item::Stop,
                 };
             }
@@ -2568,7 +2634,7 @@ impl Device for I2c {
                 items,
                 len: r.read_u8()?.min(MAX_ITEMS as u8),
                 idx: r.read_u8()?.min(MAX_ITEMS as u8),
-                phase: r.read_u8()?.min(PH_END),
+                phase: r.read_u8()?.min(PH_HOLD),
                 bit: r.read_u8()?.min(8),
                 shift: r.read_u8()?,
                 acked: r.read_bool()?,
@@ -3794,6 +3860,37 @@ mod tests {
         let raw = rd(&slave, IC_RAW_INTR_STAT);
         assert_ne!(raw & INT_START_DET, 0);
         assert_ne!(raw & INT_STOP_DET, 0);
+    }
+
+    #[test]
+    fn a_read_without_stop_holds_the_clock_before_its_acknowledge() {
+        let (master, slave, io, _nets) = wired();
+        let mut m = Mem::default();
+        m.mem[..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        // i2c_read_blocking(.., 2, nostop = true): the last command has no
+        // STOP, and nothing follows it in the FIFO.
+        wr(&master, IC_ENABLE, 0);
+        wr(&master, IC_TAR, u32::from(SLAVE));
+        wr(&master, IC_ENABLE, 1);
+        wr(&master, IC_DATA_CMD, u32::from(CMD_READ));
+        wr(&master, IC_DATA_CMD, u32::from(CMD_READ));
+        run_pair(&master, &slave, &mut m, |m| rd(m, IC_RXFLR) == 2);
+        tick(&master, 10 * BYTE);
+        while serve(&slave, &mut m) {}
+        // The byte is in the FIFO, TX_EMPTY is up, and SCL is held low
+        // before the acknowledge: the slave has not been asked for more.
+        assert_ne!(rd(&master, IC_RAW_INTR_STAT) & INT_TX_EMPTY, 0);
+        assert!(!io.bank().pin_level(5), "SCL held");
+        assert_eq!(m.addr, 2, "two bytes asked for");
+        // The next read carries RESTART: the held byte is NACKed, and a
+        // repeated START begins a new read from where the slave is.
+        wr(&master, IC_DATA_CMD, u32::from(CMD_READ | CMD_RESTART | CMD_STOP));
+        run_pair(&master, &slave, &mut m, |m| {
+            rd(m, IC_RAW_INTR_STAT) & INT_STOP_DET != 0
+        });
+        let got: Vec<u32> = (0..3).map(|_| rd(&master, IC_DATA_CMD) & 0xff).collect();
+        assert_eq!(got, [0x11, 0x22, 0x33]);
+        assert_eq!(rd(&master, IC_TX_ABRT_SOURCE), 0);
     }
 
     #[test]

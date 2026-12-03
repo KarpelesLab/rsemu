@@ -91,6 +91,18 @@ pico_enable_stdio_uart(wires 1)
 pico_enable_stdio_usb(wires 0)
 pico_add_extra_outputs(wires)
 
+# tests/rp2350_i2c_wires.rs: I2C master and slave, PIO I2C and PIO SPI over
+# jumpers. i2c_wires.pio carries pico-examples' pio/i2c and pio/spi
+# programs (BSD-3-Clause).
+add_executable(i2c_wires i2c_wires.c)
+pico_generate_pio_header(i2c_wires ${CMAKE_CURRENT_LIST_DIR}/i2c_wires.pio)
+target_compile_definitions(i2c_wires PRIVATE PICO_USE_GPIO_COPROCESSOR=0)
+target_link_libraries(i2c_wires pico_stdlib hardware_i2c hardware_pio hardware_spi
+    pico_i2c_slave)
+pico_enable_stdio_uart(i2c_wires 1)
+pico_enable_stdio_usb(i2c_wires 0)
+pico_add_extra_outputs(i2c_wires)
+
 # tests/rp2350_timing.rs: how long the SDK's sleeps and alarms really take.
 # The baud rate is only so that the results do not take long to send.
 add_executable(timing timing.c)
