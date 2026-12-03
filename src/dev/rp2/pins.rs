@@ -161,8 +161,10 @@
 //!
 //! # Not modelled
 //!
-//! * Peripheral functions that have not claimed theirs, as above, and the
-//!   peripheral functions of the QSPI bank's pins (Table 679).
+//! * Peripheral functions that have not claimed theirs, as above. On the
+//!   QSPI bank's pins (Table 679) the UARTs claim functions 2 and 11 for
+//!   connection only ([`table::qspi_uart`]); its I2C function (3) is not
+//!   claimed, and the bank carries no waveform.
 //! * The Non-secure half: `IRQSUMMARY_*_NONSECURE` read zero and every pin
 //!   reports in the Secure summary, as with `ACCESSCTRL.GPIO_NSMASK` at its
 //!   reset value. There are no `*_NS` interrupt outputs.
@@ -314,6 +316,21 @@ pub mod table {
             Uart::Rx => uart(unit, Uart::Rts),
             _ => 0,
         }
+    }
+
+    /// On the QSPI bank (Table 679: DP, DM, SCLK, SS, SD0–SD3), the pins
+    /// on which F2 carries `signal` of UART `unit`: the user bank's pattern
+    /// with the two UARTs the other way round — UART1 on the first four.
+    #[must_use]
+    pub fn qspi_uart(unit: u32, signal: Uart) -> u64 {
+        uart(1 - (unit & 1), signal) & 0xff
+    }
+
+    /// On the QSPI bank, the pins on which F11 carries `signal` of UART
+    /// `unit`: TX on SCLK and SD2, RX on SS and SD3.
+    #[must_use]
+    pub fn qspi_uart_aux(unit: u32, signal: Uart) -> u64 {
+        uart_aux(1 - (unit & 1), signal) & 0xff
     }
 
     /// The pins on which F1 carries `signal` of SPI `unit`.
@@ -2536,6 +2553,22 @@ mod tests {
         assert_eq!(table::pwm(5, false), 1 << 10 | 1 << 26);
         assert_eq!(table::pwm(5, true), 1 << 11 | 1 << 27);
         assert_eq!(table::pwm(9, true), 1 << 35 | 1 << 43);
+        // Table 679, the QSPI bank: DP, DM, SCLK, SS, SD0–SD3.
+        assert_eq!(table::qspi_uart(1, Uart::Tx), 1 << 0, "UART1 TX on DP");
+        assert_eq!(table::qspi_uart(1, Uart::Rts), 1 << 3, "UART1 RTS on SS");
+        assert_eq!(table::qspi_uart(0, Uart::Tx), 1 << 4, "UART0 TX on SD0");
+        assert_eq!(table::qspi_uart(0, Uart::Rx), 1 << 5, "UART0 RX on SD1");
+        assert_eq!(table::qspi_uart_aux(0, Uart::Tx), 1 << 6, "UART0 TX on SD2");
+        assert_eq!(table::qspi_uart_aux(0, Uart::Rx), 1 << 7, "UART0 RX on SD3");
+        assert_eq!(
+            table::qspi_uart_aux(1, Uart::Tx),
+            1 << 2,
+            "UART1 TX on SCLK"
+        );
+        assert_eq!(table::qspi_uart_aux(1, Uart::Rx), 1 << 3, "UART1 RX on SS");
+        // I2C has the user bank's pattern: I2C0 on DP/DM and SD0/SD1.
+        assert_eq!(table::i2c(0, false) & 0xff, 1 | 1 << 4);
+        assert_eq!(table::i2c(1, true) & 0xff, 1 << 3 | 1 << 7);
     }
 
     #[test]

@@ -111,6 +111,15 @@ pico_enable_stdio_uart(mtime 1)
 pico_enable_stdio_usb(mtime 0)
 pico_add_extra_outputs(mtime)
 
+# tests/rp2350_uart_boot.rs: an image linked to run from SRAM, which the
+# boot ROM's UART bootloader loads and boots.
+add_executable(uart_ram uart_ram.c)
+pico_set_binary_type(uart_ram no_flash)
+target_link_libraries(uart_ram pico_stdlib)
+pico_enable_stdio_uart(uart_ram 1)
+pico_enable_stdio_usb(uart_ram 0)
+pico_add_extra_outputs(uart_ram)
+
 # tests/rp2350_timing.rs: how long the SDK's sleeps and alarms really take.
 # The baud rate is only so that the results do not take long to send.
 add_executable(timing timing.c)

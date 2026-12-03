@@ -43,6 +43,11 @@
 //! snapshot does not carry it, and a machine built with it holds the pin
 //! whatever it is restored from.
 //!
+//! `uart-boot = true` is the other strap the ROM reads (§5.8): `ss` held
+//! low *and* `sd1` held high from outside, which selects the UART
+//! bootloader on SD2 (TX) and SD3 (RX) instead of USB. Like `bootsel`, a
+//! property and not state.
+//!
 //! USB DP and DM have no pad control register; their pads are modelled with
 //! the input enabled, no pull and no isolation.
 //!
@@ -81,6 +86,8 @@ pub const PIN_NAMES: [&str; 8] = ["dp", "dm", "sclk", "ss", "sd0", "sd1", "sd2",
 
 /// Which pin is QSPI chip select.
 pub const PIN_SS: usize = 3;
+/// Which pin is QSPI SD1, the UART-boot strap.
+pub const PIN_SD1: usize = 5;
 
 /// Validate `props` and build the block.
 ///
@@ -91,9 +98,13 @@ pub const PIN_SS: usize = 3;
 pub fn new(props: &Props) -> Result<IoBank> {
     let mut r = props.reader();
     let bootsel = r.or("bootsel", false)?;
+    let uart_boot = r.or("uart-boot", false)?;
     r.finish()?;
     let io = build();
-    if bootsel {
+    if uart_boot {
+        io.bank().set_external(PIN_SD1, Some(true));
+    }
+    if bootsel || uart_boot {
         // No wire is connected yet, so this moves nothing outside the bank.
         io.bank().set_external(PIN_SS, Some(false));
     }
@@ -116,6 +127,13 @@ pub static CLASS: DeviceClass = DeviceClass {
         kind: ValueKind::Bool,
         required: false,
         summary: "the BOOTSEL button is held: QSPI CSn is pulled low from outside (default false)",
+    },
+    PropertySpec {
+        name: "uart-boot",
+        kind: ValueKind::Bool,
+        required: false,
+        summary: "the UART boot strap: QSPI CSn held low and SD1 held high from outside, so the \
+                  boot ROM's UART bootloader runs on SD2/SD3 (default false)",
     }],
     construct: |props| boxed(new(props)),
 };
@@ -145,6 +163,7 @@ pub fn schemas() -> Vec<ClassSchema> {
         .region("")
         .region("regs")
         .prop(PropSchema::new("bootsel", ValueKind::Bool))
+        .prop(PropSchema::new("uart-boot", ValueKind::Bool))
         .port_bank("irq", PortDir::Out, 2)
         .port(crate::dev::rp2::pins::DORMANT_WAKE_PIN, PortDir::Out);
     for name in PIN_NAMES {

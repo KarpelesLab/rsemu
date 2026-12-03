@@ -115,8 +115,16 @@
 //!   the receiver's oversampling, so a glitch shorter than half a bit that
 //!   misses the middle of a bit is not seen; a second start bit is looked
 //!   for only at a falling edge, so a line that is low at the end of a
-//!   frame with a framing error waits for its next edge; the UART functions
-//!   of the QSPI bank's pins (Table 679).
+//!   frame with a framing error waits for its next edge.
+//!
+//! **The QSPI bank's pins** (Table 679). `qspi` names the `rp.io-qspi`, and
+//!   the UART is then also on its pins: UART1 on DP, DM, SCLK and SS with
+//!   function 2, UART0 on SD0–SD3, and with function 11 TX and RX on SCLK
+//!   and SS (UART1) and SD2 and SD3 (UART0) — the last two being the boot
+//!   ROM's UART boot pins (§5.8). There they decide connection only: a pad
+//!   that carries TX reaches the port, a pin listening for RX lets the port
+//!   in. No waveform is generated or decoded on that bank, and CTS and RTS
+//!   are the user bank's alone.
 //!
 //! Without `io` the UART is as it was before pins existed: wired straight
 //! to its port.
@@ -453,6 +461,25 @@ struct Pins {
     rates: Option<Arc<Rates>>,
 }
 
+/// The UART's signals on the QSPI bank (Table 679): connection only.
+#[derive(Debug)]
+struct QspiPins {
+    main: Arc<PinFunction>,
+    aux: Arc<PinFunction>,
+    tx: [u64; 2],
+    rx: [u64; 2],
+}
+
+impl QspiPins {
+    fn tx_carried(&self) -> bool {
+        (self.main.carried() & self.tx[0]) | (self.aux.carried() & self.tx[1]) != 0
+    }
+
+    fn rx_listening(&self) -> bool {
+        (self.main.listening() & self.rx[0]) | (self.aux.listening() & self.rx[1]) != 0
+    }
+}
+
 impl Pins {
     /// Whether a pad carries TX to the outside.
     fn tx_carried(&self) -> bool {
@@ -504,6 +531,8 @@ impl Pins {
 struct Tap {
     port: Arc<dyn CharDevice>,
     pins: Mutex<Option<Arc<Pins>>>,
+    /// The QSPI bank's pins, if the board put the UART on them too.
+    qspi: Mutex<Option<Arc<QspiPins>>>,
     line: Mutex<Line>,
     // What the paths taken every scheduler round and every `UARTFR` poll
     // need, as atomics: neither takes a lock of the tap's.
@@ -536,6 +565,7 @@ impl Tap {
         Tap {
             port,
             pins: Mutex::with_rank(LockRank::LEAF, None),
+            qspi: Mutex::with_rank(LockRank::LEAF, None),
             line: Mutex::with_rank(LockRank::LEAF, Line::default()),
             attached: AtomicBool::new(false),
             busy: AtomicBool::new(false),
@@ -550,6 +580,16 @@ impl Tap {
 
     fn pins(&self) -> Option<Arc<Pins>> {
         self.pins.lock().clone()
+    }
+
+    /// Whether a QSPI-bank pad carries TX.
+    fn qspi_tx(&self) -> bool {
+        self.qspi.lock().as_ref().is_some_and(|q| q.tx_carried())
+    }
+
+    /// Whether a QSPI-bank pin listens for RX.
+    fn qspi_rx(&self) -> bool {
+        self.qspi.lock().as_ref().is_some_and(|q| q.rx_listening())
     }
 
     fn busy(&self) -> bool {
@@ -602,7 +642,7 @@ impl Tap {
     /// Hand a character that has left the pin to the host — if a pad
     /// carries it anywhere.
     fn deliver(&self, pins: &Pins, byte: u8) -> bool {
-        !pins.tx_carried() || self.port.write_byte(byte)
+        !(pins.tx_carried() || self.qspi_tx()) || self.port.write_byte(byte)
     }
 
     /// The PL011 offers the character at the head of its FIFO. `false`
@@ -880,7 +920,10 @@ impl Interposer {
         self.tap.rx_low.store(low, Ordering::Release);
         self.tap
             .rx_closed
-            .store(low || pins.rx_listening() == 0, Ordering::Release);
+            .store(
+                low || (pins.rx_listening() == 0 && !self.tap.qspi_rx()),
+                Ordering::Release,
+            );
         let cts_high = inputs & pins.main.listening() & pins.cts != 0;
         if self.tap.cts_high.swap(cts_high, Ordering::AcqRel) != cts_high && live {
             self.dev.raise(INT_CTSM);
@@ -1194,6 +1237,8 @@ pub struct Uart {
     clocks: Option<String>,
     /// The `index` property: which UART this is.
     index: u32,
+    /// The `qspi` property: the QSPI bank whose pins carry it too.
+    qspi: Option<String>,
 }
 
 impl Uart {
@@ -1212,10 +1257,12 @@ impl Uart {
         let io = r.optional_link("io")?.map(|l| String::from(l.as_str()));
         let clocks = r.optional_link("clocks")?.map(|l| String::from(l.as_str()));
         let index = r.or_range("index", 0u64, 0..=1)?;
+        let qspi = r.optional_link("qspi")?.map(|l| String::from(l.as_str()));
         r.finish()?;
         let port = ports::attach(props, &port_name)? as Arc<dyn CharDevice>;
         let mut uart = Uart::with_port(port, port_name)?;
         uart.io = io;
+        uart.qspi = qspi;
         uart.clocks = clocks;
         uart.index = index as u32;
         Ok(uart)
@@ -1267,6 +1314,40 @@ impl Uart {
         true
     }
 
+    /// Put UART `unit` on the QSPI bank's pins as well (Table 679):
+    /// connection only — see the module documentation. `false` if it
+    /// already is.
+    pub fn attach_qspi(&self, bank: &Arc<PinBank>, unit: u32) -> bool {
+        let q = Arc::new(QspiPins {
+            main: bank.function(FUNCSEL_UART),
+            aux: bank.function(FUNCSEL_UART_AUX),
+            tx: [
+                table::qspi_uart(unit, Signal::Tx),
+                table::qspi_uart_aux(unit, Signal::Tx),
+            ],
+            rx: [
+                table::qspi_uart(unit, Signal::Rx),
+                table::qspi_uart_aux(unit, Signal::Rx),
+            ],
+        });
+        {
+            let mut held = self.interposer.tap.qspi.lock();
+            if held.is_some() {
+                return false;
+            }
+            *held = Some(Arc::clone(&q));
+        }
+        // A mux or pad change there opens or closes the receiver.
+        bank.watch(
+            Arc::downgrade(&self.interposer) as Weak<dyn PinClient>,
+            q.rx[0] | q.rx[1],
+        );
+        if let Some(pins) = self.interposer.tap.pins() {
+            self.interposer.inputs(&pins, false);
+        }
+        true
+    }
+
     /// Put the interposer in front of `pl011`, whose port is `tap`.
     fn wrap(pl011: Pl011, tap: Arc<Tap>) -> Result<Uart> {
         let ops = match pl011.region("").as_deref().map(Region::kind) {
@@ -1298,6 +1379,7 @@ impl Uart {
             io: None,
             clocks: None,
             index: 0,
+            qspi: None,
         })
     }
 
@@ -1514,6 +1596,10 @@ impl Instance for Uart {
             None => None,
         };
         self.attach(&bank, self.index, rates);
+        if let Some(path) = &self.qspi {
+            let qspi = ctx.export_as::<PinBank>(path, PIN_BANK)?;
+            self.attach_qspi(&qspi, self.index);
+        }
         Ok(())
     }
 }
@@ -1549,6 +1635,13 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Uint,
             required: false,
             summary: "which UART this is, 0 (default) or 1: decides which pins are its own",
+        },
+        PropertySpec {
+            name: "qspi",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.io-qspi object whose pins carry the UART as well (Table 679): \
+                      connection only, no waveform",
         },
         PropertySpec {
             name: "clocks",
@@ -1587,6 +1680,7 @@ pub fn schemas() -> Vec<ClassSchema> {
             .prop(PropSchema::new("clock-hz", ValueKind::Uint).range(1, u64::from(u32::MAX)))
             .prop(PropSchema::new("io", ValueKind::Link))
             .prop(PropSchema::new("index", ValueKind::Uint).range(0, 1))
+            .prop(PropSchema::new("qspi", ValueKind::Link))
             .prop(PropSchema::new("clocks", ValueKind::Link))
             .region("")
             .region("regs")
@@ -1784,6 +1878,36 @@ mod tests {
         assert!(!bank.pin_level(12));
         poke(&uart, CLR + UARTLCR_H, 1);
         assert!(bank.pin_level(12));
+    }
+
+    #[test]
+    fn the_qspi_banks_sd2_and_sd3_carry_uart0_with_function_11() {
+        let (uart, port, _io) = on_pins(0);
+        let qspi = crate::dev::rp2::io_qspi::build();
+        let q = qspi.bank();
+        assert!(uart.attach_qspi(q, 0));
+        assert!(!uart.attach_qspi(q, 0), "once");
+        let sent = |byte: u8| {
+            poke(&uart, UARTDR, u32::from(byte));
+            port.drain()
+        };
+        // At reset the QSPI pins are the QMI's.
+        assert_eq!(sent(b'a'), b"");
+        // What the ROM's UART bootloader selects: F11 on SD2 (TX), SD3 (RX).
+        mux(q, 6, FUNCSEL_UART_AUX);
+        assert_eq!(sent(b'b'), b"b");
+        port.feed(b"k");
+        uart.pl011().pump();
+        assert_ne!(peek(&uart, UARTFR) & FR_RXFE, 0, "nothing listens yet");
+        mux(q, 7, FUNCSEL_UART_AUX);
+        uart.pl011().pump();
+        assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'k'));
+        // F2 has UART0 TX on SD0; SCLK's F11 is UART1's.
+        mux(q, 6, 5);
+        mux(q, 2, FUNCSEL_UART_AUX);
+        assert_eq!(sent(b'c'), b"");
+        mux(q, 4, FUNCSEL_UART);
+        assert_eq!(sent(b'd'), b"d");
     }
 
     #[test]

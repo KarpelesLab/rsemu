@@ -32,6 +32,10 @@ machine "rp2350a" {
   # button is held, across reboots, so `-p bootsel=true` is a board that
   # always comes up as the `RP2350` drive. A blank flash gets there unaided.
   param bootsel = false
+  # The UART boot strap (datasheet §5.8): CSn held low and QSPI SD1 held
+  # high. The ROM then runs its UART bootloader on SD2 (TX) and SD3 (RX),
+  # which UART0 carries to the console port.
+  param uart-boot = false
   # A host on the other end of the USB cable that opens the firmware's serial
   # port — pico-sdk's stdio_usb — and carries it to the character port named
   # by `usb-console-port`:
@@ -242,7 +246,7 @@ machine "rp2350a" {
   # enabled GPIO interrupt, a PIO program that samples it. Nothing is
   # scheduled otherwise. See src/dev/rp2/pins.rs, "Waveforms".
   object io_bank0   "rp.io-bank0" { clock = clk_sys, pins = 30 }
-  object io_qspi    "rp.io-qspi"  { bootsel = bootsel }
+  object io_qspi    "rp.io-qspi"  { bootsel = bootsel, uart-boot = uart-boot }
   object pads_bank0 "rp.pads"     { bank = "bank0", io = io_bank0 }
   object pads_qspi  "rp.pads"     { bank = "qspi",  io = io_qspi }
   object sio        "rp.sio"      { processors = [cpu0, cpu1], bank0 = io_bank0, qspi = io_qspi }
@@ -257,8 +261,8 @@ machine "rp2350a" {
   # reference rather than a ratio of clk_peri.
   # The port is the far end of whichever pins the firmware muxes to the
   # UART: GP0/GP1 for UART0 under pico-sdk's defaults.
-  object uart0 "rp.uart" { clock = uartclk, port = console, io = io_bank0, index = 0, clocks = clocks }
-  object uart1 "rp.uart" { clock = uartclk, port = "uart1", io = io_bank0, index = 1, clocks = clocks }
+  object uart0 "rp.uart" { clock = uartclk, port = console, io = io_bank0, index = 0, clocks = clocks, qspi = io_qspi }
+  object uart1 "rp.uart" { clock = uartclk, port = "uart1", io = io_bank0, index = 1, clocks = clocks, qspi = io_qspi }
 
   # The two SPIs (PL022, on clk_peri) and the two I2Cs (DW_apb_i2c, on
   # clk_sys), each the master of a bus of its own with nothing on it: a bare
