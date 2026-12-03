@@ -870,6 +870,9 @@ pub struct PinBank {
     /// [`PinBank::rewave`] is running, and was asked for again meanwhile.
     rewaving: AtomicBool,
     rewave_again: AtomicBool,
+    /// The latest instant a register write said it happened at
+    /// ([`PinBank::mark`]). Derived; never saved.
+    mark: AtomicU64,
 }
 
 impl fmt::Debug for PinBank {
@@ -923,6 +926,7 @@ impl PinBank {
             timed: AtomicBool::new(false),
             rewaving: AtomicBool::new(false),
             rewave_again: AtomicBool::new(false),
+            mark: AtomicU64::new(0),
         });
         // So a pin reads its pull from the first access: QSPI CSn is high at
         // power-on, and nothing has made an edge of it.
@@ -1252,6 +1256,26 @@ impl PinBank {
     #[must_use]
     pub fn tick(&self) -> u64 {
         self.tick.load(Ordering::Relaxed)
+    }
+
+    /// Note that a register write is being made at tick `at` of the bank's
+    /// clock ([`PinBank::now`]), for whoever its effect on a pin reaches:
+    /// a device told of a level through [`PinClient::inputs_changed`] has no
+    /// other way to learn *when*, the bank itself standing where the round
+    /// began. An I2C master waiting for a slave to let go of the clock
+    /// counts its high time from here.
+    pub fn mark(&self, at: u64) {
+        self.mark.fetch_max(at, Ordering::Relaxed);
+    }
+
+    /// The latest instant anybody has said the pins were at: the bank's own
+    /// position, or the last [`PinBank::mark`] if that is later. Never ahead
+    /// of the processor that made the mark.
+    #[must_use]
+    pub fn latest(&self) -> u64 {
+        self.tick
+            .load(Ordering::Relaxed)
+            .max(self.mark.load(Ordering::Relaxed))
     }
 
     /// Where the scheduler last published the bank's clock domain: the same
@@ -1782,6 +1806,7 @@ impl PinBank {
         let pulled_up = r.read_u64()? & mask;
         self.outside.pulled_up.store(pulled_up, Ordering::Release);
         self.tick.store(r.read_u64()?, Ordering::Relaxed);
+        self.mark.store(0, Ordering::Relaxed);
         self.next_event.store(NEVER, Ordering::Relaxed);
         let mut words = Vec::new();
         for _ in 0..r.read_seq_len(20)? {
@@ -2316,6 +2341,27 @@ pub(crate) mod testkit {
         dev.connect(port, WireSource::new(Arc::clone(&wire), pin_id))
             .expect("the device drives this port");
         (WireSource::new(wire, other_id), probe)
+    }
+
+    /// Join `a` and `b` into one net that resolves itself, each pin driving
+    /// it and reading it back: `wire dev.a -> dev.b { pull = "up" }`, what a
+    /// board file writes for an open-drain bus.
+    pub(crate) fn shared_net(dev: &dyn Device, a: &str, b: &str, pull: Pull) -> Arc<Wire> {
+        let ids = WireIdAllocator::new();
+        let (a_id, b_id) = (ids.alloc(), ids.alloc());
+        let back_a = dev.sink(a, &[a_id, b_id]).expect("the pin is an input");
+        let back_b = dev.sink(b, &[a_id, b_id]).expect("the pin is an input");
+        let wire = Wire::builder()
+            .sources(&[a_id, b_id])
+            .sink(back_a.sink, back_a.line)
+            .sink(back_b.sink, back_b.line)
+            .resolved(pull)
+            .build_shared();
+        dev.connect(a, WireSource::new(Arc::clone(&wire), a_id))
+            .expect("the pin drives");
+        dev.connect(b, WireSource::new(Arc::clone(&wire), b_id))
+            .expect("the pin drives");
+        wire
     }
 
     pub(crate) const A: MemAttrs = MemAttrs::DEFAULT;
