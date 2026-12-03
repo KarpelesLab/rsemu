@@ -270,8 +270,8 @@ const CLASS_NAME: &str = "rp.uart";
 /// 4: and the frame the receiver is in the middle of.
 /// 5: the transmitter keeps time whether or not its pin is watched: the
 /// shift register's character, a character the host has not taken, when
-/// the shift register went free, the receive timeout's timer, and the
-/// block's tick.
+/// the shift register went free and the clocks its frames run on, the
+/// receive timeout's deadline, and the block's tick.
 const STATE_VERSION: u32 = 5;
 
 /// The name of the interrupt output.
@@ -443,14 +443,14 @@ impl Config {
         self.cr & (CR_UARTEN | CR_RXE) == CR_UARTEN | CR_RXE
     }
 
-    /// One bit time as a fraction of clk_sys cycles, for clk_peri and
-    /// clk_sys at `peri` and `sys` hertz (as fractions): `(64 × IBRD +
-    /// FBRD) / 4` cycles of clk_peri — the PL011 oversamples sixteen times a
-    /// divisor in sixty-fourths (TRM §2.4.3). `None` with no divisor.
-    fn period(&self, sys: (u128, u128), peri: (u128, u128)) -> Option<(u128, u128)> {
+    /// One bit time as a fraction of clk_sys cycles, for `ratio` clk_sys
+    /// cycles a clk_peri cycle (as a fraction): `(64 × IBRD + FBRD) / 4`
+    /// cycles of clk_peri — the PL011 oversamples sixteen times a divisor in
+    /// sixty-fourths (TRM §2.4.3). `None` with no divisor or no clock.
+    fn period(&self, ratio: (u128, u128)) -> Option<(u128, u128)> {
         let divisor = u128::from(self.ibrd) * 64 + u128::from(self.fbrd);
-        let num = divisor * sys.0 * peri.1;
-        let den = 4 * sys.1 * peri.0;
+        let num = divisor * ratio.0;
+        let den = 4 * ratio.1;
         (num != 0 && den != 0).then_some((num, den))
     }
 }
@@ -518,9 +518,14 @@ struct Line {
     /// When the shift register last went free.
     free_at: u64,
     cfg: Config,
-    /// When a character last entered the receive FIFO, and whether the
-    /// receive timeout that follows it is still to come.
-    rx_last: u64,
+    /// The clk_sys cycles to a clk_peri cycle, as a fraction, that the
+    /// frames in the transmitter run on: taken from the clock tree when it
+    /// starts from rest, and kept while the FIFO feeds it frames back to
+    /// back — so that when a frame is worked out never decides its length.
+    clock: (u128, u128),
+    /// When the receive timeout after the last character received comes,
+    /// and whether it is still to come.
+    rt_due: u64,
     rt_armed: bool,
     /// The PL011's count of received characters as last seen. Derived.
     rx_count: u64,
@@ -801,21 +806,25 @@ impl Interposer {
         }
     }
 
-    /// One bit time in clk_sys ticks, for `cfg`: from the `clocks`' rates,
-    /// or with clk_peri taken as clk_sys when the board gave none.
-    fn period(&self, cfg: Config) -> Option<(u128, u128)> {
+    /// The clk_sys cycles to a clk_peri cycle now, as a fraction: from the
+    /// `clocks`' rates, or one when the board gave none.
+    fn clock_ratio(&self) -> (u128, u128) {
         let rates = self.rates.lock().clone();
-        let (sys, peri) = match rates {
+        match rates {
             Some(rates) => {
                 let (sys, peri) = (rates.hz(Clock::SYS), rates.hz(Clock::PERI));
                 (
-                    (u128::from(sys.num()), u128::from(sys.den())),
-                    (u128::from(peri.num()), u128::from(peri.den())),
+                    u128::from(sys.num()) * u128::from(peri.den()),
+                    u128::from(sys.den()) * u128::from(peri.num()),
                 )
             }
-            None => ((1, 1), (1, 1)),
-        };
-        cfg.period(sys, peri)
+            None => (1, 1),
+        }
+    }
+
+    /// One bit time in clk_sys ticks, for `cfg`, on the clocks as they are.
+    fn period(&self, cfg: Config) -> Option<(u128, u128)> {
+        cfg.period(self.clock_ratio())
     }
 
     /// Where an access stands on clk_sys: the accessing processor's own
@@ -929,7 +938,7 @@ impl Interposer {
                 line.free_at = end;
                 drop(line);
                 self.tap.dirty.store(true, Ordering::Release);
-                if !self.complete(pins, frame.byte, end) {
+                if !self.complete(pins, frame, end) {
                     let mut line = self.tap.line.lock();
                     line.owed = Some(frame.byte);
                     self.tap.mirror(&line);
@@ -949,12 +958,17 @@ impl Interposer {
             } else {
                 line.free_at.max(now)
             };
+            let kept = line.clock;
             drop(line);
+            // From rest, the clocks as they are; back to back, the ones the
+            // frame before ran on.
+            let clock = if chained { kept } else { self.clock_ratio() };
             let Some(byte) = self.dev.tx_pop() else {
                 break;
             };
-            let period = self.period(cfg);
+            let period = cfg.period(clock);
             let mut line = self.tap.line.lock();
+            line.clock = clock;
             line.frame = Some(match period {
                 Some((num, den)) => Frame {
                     byte,
@@ -988,14 +1002,15 @@ impl Interposer {
 
     /// A character's last stop bit has gone, at `at`. Returns `false` when
     /// the host would not take it, which keeps it in the shift register.
-    fn complete(&self, pins: Option<&Pins>, byte: u8, at: u64) -> bool {
+    fn complete(&self, pins: Option<&Pins>, frame: Frame, at: u64) -> bool {
+        let byte = frame.byte;
         let cfg = self.tap.line.lock().cfg;
         if cfg.cr & CR_LBE != 0 {
             // Loopback: "the UARTTXD path is fed through to the UARTRXD
             // path", and nothing leaves the chip.
             if cfg.receiving() {
                 self.dev.receive_framed(byte, false, false);
-                self.note_received(at);
+                self.note_received(at, Some((frame.num, frame.den)));
             }
         } else if !self.deliver(pins, byte) {
             return false;
@@ -1013,14 +1028,20 @@ impl Interposer {
         }
     }
 
-    /// Note that characters may have entered the receive FIFO at `at`: the
-    /// receive timeout counts from the last of them.
-    fn note_received(&self, at: u64) {
+    /// Note that characters may have entered the receive FIFO at `at`, at
+    /// a bit time of `bit` (the frame's own, or the clocks' as they are):
+    /// the receive timeout counts 32 of those from the last of them.
+    fn note_received(&self, at: u64, bit: Option<(u128, u128)>) {
         let count = self.dev.received();
+        let cfg = self.tap.line.lock().cfg;
+        let bit = bit.or_else(|| self.period(cfg));
+        let due = bit.map_or(at, |(num, den)| {
+            at.saturating_add((RT_BITS * num / den.max(1)) as u64)
+        });
         let mut line = self.tap.line.lock();
         if count != line.rx_count {
             line.rx_count = count;
-            line.rx_last = at;
+            line.rt_due = due;
             line.rt_armed = true;
             self.tap.mirror(&line);
         }
@@ -1029,16 +1050,8 @@ impl Interposer {
     /// When the receive timeout after the last character received comes,
     /// if it is still to come.
     fn rt_deadline(&self) -> Option<u64> {
-        let (armed, last, cfg) = {
-            let line = self.tap.line.lock();
-            (line.rt_armed, line.rx_last, line.cfg)
-        };
-        if !armed {
-            return None;
-        }
-        Some(self.period(cfg).map_or(last, |(num, den)| {
-            last.saturating_add((RT_BITS * num / den) as u64)
-        }))
+        let line = self.tap.line.lock();
+        line.rt_armed.then_some(line.rt_due)
     }
 
     /// "The receive timeout interrupt is asserted when the receive FIFO is
@@ -1209,7 +1222,7 @@ impl Interposer {
             if let Some(cfg) = zero {
                 self.dev
                     .receive_framed(0, true, cfg.lcr_h & LCRH_PEN != 0 && cfg.parity(0));
-                self.note_received(now);
+                self.note_received(now, None);
                 self.refresh_dreq();
             }
             if moved {
@@ -1293,7 +1306,7 @@ impl Interposer {
             && ((frame.samples >> (1 + width)) & 1 != 0) != cfg.parity(data);
         let stop = (frame.samples >> frame.stop()) & 1 != 0;
         self.dev.receive_framed(data as u8, !stop, parity);
-        self.note_received(frame.end());
+        self.note_received(frame.end(), Some((frame.num, frame.den)));
         self.refresh_dreq();
     }
 
@@ -1371,7 +1384,7 @@ impl Interposer {
                 line.rx_zeros = false;
             }
             self.dev.receive_break();
-            self.note_received(now);
+            self.note_received(now, None);
             self.refresh_dreq();
         }
     }
@@ -1430,7 +1443,7 @@ impl Interposer {
         }
         if input {
             self.dev.pump();
-            self.note_received(tick);
+            self.note_received(tick, None);
         }
         self.settled(pins.as_deref());
     }
@@ -1825,7 +1838,11 @@ impl Device for Uart {
         w.write_u8(line.owed.unwrap_or(0))?;
         w.write_u64(line.free_at)?;
         w.write_bool(self.pl011.shifting())?;
-        w.write_u64(line.rx_last)?;
+        for part in [line.clock.0, line.clock.1] {
+            w.write_u64((part >> 64) as u64)?;
+            w.write_u64(part as u64)?;
+        }
+        w.write_u64(line.rt_due)?;
         w.write_bool(line.rt_armed)?;
         w.write_bool(line.rx_low_since.is_some())?;
         w.write_u64(line.rx_low_since.unwrap_or(0))?;
@@ -1870,7 +1887,11 @@ impl Device for Uart {
         let owed_byte = r.read_u8()?;
         let free_at = r.read_u64()?;
         let shifting = r.read_bool()?;
-        let rx_last = r.read_u64()?;
+        let mut wide = || -> Result<u128> {
+            Ok((u128::from(r.read_u64()?) << 64) | u128::from(r.read_u64()?))
+        };
+        let clock = (wide()?, wide()?);
+        let rt_due = r.read_u64()?;
         let rt_armed = r.read_bool()?;
         let low = r.read_bool()?;
         let since = r.read_u64()?;
@@ -1909,7 +1930,8 @@ impl Device for Uart {
                 }),
                 owed: owed.then_some(owed_byte),
                 free_at,
-                rx_last,
+                clock,
+                rt_due,
                 rt_armed,
                 rx_count,
                 rx_low_since: low.then_some(since),
