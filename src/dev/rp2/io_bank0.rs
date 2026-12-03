@@ -17,7 +17,12 @@
 //!
 //! This class **owns the pins**: `gpio0` … `gpio{pins-1}` are the machine's
 //! GPIO pins, each bidirectional, and `irq0`/`irq1` are `IO_IRQ_BANK0` to
-//! each processor (NVIC line 21). [`pins`](super::pins) has the whole pin
+//! each processor (NVIC line 21) for the pins Secure code has, `irq_ns0`/
+//! `irq_ns1` `IO_IRQ_BANK0_NS` (line 22) for those `ACCESSCTRL.GPIO_NSMASK`
+//! grants to Non-secure code. A Non-secure access (or one from the core
+//! `FORCE_CORE_NS` names) sees and changes only granted pins: another pin's
+//! `CTRL`, `STATUS` and interrupt fields read zero and ignore writes
+//! (§10.6.1). [`pins`](super::pins) has the whole pin
 //! model — the mux, the pads, the isolation latches, the interrupts — and
 //! says what is not modelled; `rp.pads` and `rp.sio` reach this bank by
 //! naming this object.
@@ -33,6 +38,8 @@
 //! map mem 0x40028000 size 0x4000 = io_bank0
 //! wire io_bank0.irq0 -> cpu0.irq21
 //! wire io_bank0.irq1 -> cpu1.irq21
+//! wire io_bank0.irq_ns0 -> cpu0.irq22
+//! wire io_bank0.irq_ns1 -> cpu1.irq22
 //!
 //! # A jumper: what GP2 drives, GP3 reads.
 //! wire io_bank0.gpio2 -> io_bank0.gpio3
@@ -142,6 +149,7 @@ pub fn schemas() -> Vec<ClassSchema> {
             .region("regs")
             .port_bank("gpio", PortDir::InOut, MAX_PINS as u32)
             .port_bank("irq", PortDir::Out, 2)
+            .port_bank("irq_ns", PortDir::Out, 2)
             .port(crate::dev::rp2::pins::DORMANT_WAKE_PIN, PortDir::Out),
     )]
 }

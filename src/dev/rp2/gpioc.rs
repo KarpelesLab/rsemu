@@ -50,18 +50,18 @@
 //!   `GPIO_OUT` that are user GPIOs change in one step. The QSPI pins in the
 //!   top byte of the high word are another bank and follow in a second.
 //!
-//! # Not modelled
+//! # Non-secure code
 //!
-//! **Non-secure access.** §3.6.1 filters Non-secure instructions through
-//! `ACCESSCTRL`'s `GPIO_NSMASK0/1`: a pin not granted ignores writes and
-//! reads zero. Those registers are storage in this model and reset to zero,
-//! so here *every* pin is ungranted: a Non-secure write does nothing and a
-//! Non-secure read returns zero. The cores this is attached to never leave
-//! Secure state. A core modelled without the Security Extension presents
-//! every instruction as Non-secure, so this belongs on a
-//! `security = "secure-only"` part.
+//! An instruction issued in Non-secure state reaches only the pins
+//! `ACCESSCTRL.GPIO_NSMASK0/1` grant (§10.6.1: "Otherwise the bit is
+//! read-only zero"): a write leaves the others alone, in every form, and a
+//! read returns zero in their places. The mask is the SIO's
+//! ([`GpioPort::ns_mask`]). A core modelled without the Security Extension
+//! presents every instruction as Non-secure, so this belongs on a part that
+//! has it.
 //!
-//! `CPACR.CP0` is the core's to check; pico-sdk sets it in
+//! `CPACR.CP0`, and for Non-secure code `NSACR.CP0`, are the core's to
+//! check; pico-sdk sets `CPACR` in
 //! `runtime_init_per_core_enable_coprocessors`.
 //!
 //! ```text
@@ -232,13 +232,11 @@ impl Shared {
             return None;
         }
         let op = Op::decode(e)?;
-        // No pin is granted to Non-secure code (module docs).
-        if !secure {
-            return Some(0);
-        }
         let Some(port) = self.port.lock().clone() else {
             return Some(0);
         };
+        // What Non-secure code may touch (module docs).
+        let visible = if secure { u64::MAX } else { port.ns_mask() };
         let rt = data & LO;
         let rt2 = data >> 32;
         // `1ull << Rt`, with an index past the register selecting nothing.
@@ -255,7 +253,7 @@ impl Shared {
                         _ => (0, 0),
                     },
                 };
-                port.write(oe, op, mask, value);
+                port.write(oe, op, mask & visible, value);
                 0
             }
             Op::BitPut { oe } => {
@@ -264,7 +262,7 @@ impl Shared {
                 } else {
                     AliasOp::Clear
                 };
-                port.write(oe, op, bit, bit);
+                port.write(oe, op, bit & visible, bit);
                 0
             }
             Op::Bit {
@@ -273,16 +271,17 @@ impl Shared {
                 conditional,
             } => {
                 if !conditional || rt2 & 1 != 0 {
-                    port.write(oe, op, bit, bit);
+                    port.write(oe, op, bit & visible, bit);
                 }
                 0
             }
             Op::Read { group, select } => {
-                let word = match group {
-                    0 => port.read(false),
-                    1 => port.read(true),
-                    _ => port.inputs_as(requester),
-                };
+                let word = visible
+                    & match group {
+                        0 => port.read(false),
+                        1 => port.read(true),
+                        _ => port.inputs_as(requester),
+                    };
                 match select {
                     Select::Lo => word & LO,
                     Select::Hi => word >> 32,
@@ -641,6 +640,32 @@ mod tests {
         assert_eq!(g.execute(enc(Form::Mrrc, 0, IN), true, 0, false), Some(0));
         // An unlisted instruction is UNDEFINED in either state.
         assert_eq!(g.execute(enc(Form::Cdp, 0, 0), true, 0, false), None);
+    }
+
+    /// §10.6.1: with `GPIO_NSMASK` granting a pin, Non-secure instructions
+    /// reach that pin and nothing else, in every form.
+    #[test]
+    fn non_secure_code_reaches_the_pins_gpio_nsmask_grants() {
+        use crate::dev::rp2::pins::PinBank;
+        let (g, sio) = rig();
+        let (bank0, qspi) = (PinBank::bank0(30), PinBank::qspi());
+        assert!(sio.attach_banks(Arc::clone(&bank0), Arc::clone(&qspi)));
+        // GPIO4 and QSPI SD3 (bit 31 of the high word).
+        bank0.set_security(1 << 4, RequesterId::ANONYMOUS);
+        qspi.set_security(1 << 7, RequesterId::ANONYMOUS);
+        mcr(&g, 0, OUT, 0x31);
+        let ns = |opc1, crm, data| g.execute(enc(Form::Mcrr, opc1, crm), true, data, false);
+        // Put both words: only the granted bits move.
+        assert_eq!(ns(0, OUT, u64::MAX), Some(0));
+        assert_eq!(sio.gpio_read(false), 0x8000_0000_0000_0031);
+        assert_eq!(ns(0, OUT, 0), Some(0));
+        assert_eq!(sio.gpio_read(false), 0x21);
+        // A single bit not granted does nothing; a granted one does.
+        assert_eq!(ns(4, OUT, 5 | 1 << 32), Some(0));
+        assert_eq!(ns(4, OUT, 4 | 1 << 32), Some(0));
+        assert_eq!(sio.gpio_read(false), 0x31);
+        assert_eq!(g.execute(enc(Form::Mrrc, 0, OUT), true, 0, false), Some(0x10));
+        assert_eq!(mrrc(&g, OUT), 0x31, "Secure code sees every pin");
     }
 
     #[test]

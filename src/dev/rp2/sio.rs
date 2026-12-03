@@ -1,5 +1,5 @@
-//! The RP2350 single-cycle IO block (`SIO`, datasheet §3.1) — the Secure
-//! instance at `0xd0000000`.
+//! The RP2350 single-cycle IO block (`SIO`, datasheet §3.1): the Secure and
+//! the Non-secure SIO, at `0xd0000000` and its mirror at `0xd0020000`.
 //!
 //! | Offset | Register | |
 //! | --- | --- | --- |
@@ -13,10 +13,31 @@
 //! | `0x080`, `0x0c0` | `INTERP0`, `INTERP1` | the two interpolators, one pair per core |
 //! | `0x100 + 4n` | `SPINLOCKn` | read claims (`1 << n`, or 0 if held); any write releases |
 //! | `0x180`–`0x18c` | `DOORBELL_OUT_SET/CLR`, `DOORBELL_IN_SET/CLR` | eight doorbell flags each way |
-//! | `0x190` | `PERI_NONSEC` | storage |
+//! | `0x190` | `PERI_NONSEC` | per core: which bank each interpolator and the TMDS encoder answer in |
 //! | `0x1a0` | `RISCV_SOFTIRQ` | set/clear flags, one per core, each driving `softirq<n>` — a Hazard3's `mip.msip` |
 //! | `0x1a4`–`0x1bc` | `MTIME_CTRL`, `MTIME`, `MTIMEH`, `MTIMECMP`, `MTIMECMPH` | not here: [`rp.mtime`](super::mtime), mapped over them |
 //! | `0x1c0`–`0x1e4` | `TMDS_CTRL`, `TMDS_WDATA`, `TMDS_PEEK_*`, `TMDS_POP_*` | `TMDS_CTRL` is storage; the rest read zero |
+//!
+//! # Two banks (§3.1.1)
+//!
+//! "Most hardware is duplicated between the two banks": the mailboxes with
+//! their flags, the doorbells, the spinlocks and the interrupt outputs
+//! (`fifo_irq_ns<n>` is `SIO_IRQ_FIFO_NS`, line 27; `bell_irq_ns<n>`
+//! `SIO_IRQ_BELL_NS`, line 28). An access through region `regs` reaches the
+//! bank its security attribute names — Arm Non-secure state and RISC-V
+//! U-mode are Non-secure, and so is core 1 under `ACCESSCTRL.FORCE_CORE_NS`
+//! (the pin banks carry that, [`PinBank::non_secure`]). Region `ns`, mapped
+//! at `0xd0020000`, is Secure code's way into the Non-secure bank; a
+//! Non-secure access there is a bus fault.
+//!
+//! Not duplicated: `CPUID` reads the same in both; the GPIO registers are
+//! one set of words, which Non-secure code sees through
+//! `ACCESSCTRL.GPIO_NSMASK0/1` — a pin not granted reads zero and ignores
+//! writes, in every alias; `PERI_NONSEC`, `RISCV_SOFTIRQ` and the platform
+//! timer exist only in the Secure bank and read zero in the other; each
+//! core's interpolators and TMDS encoder answer in the bank its
+//! `PERI_NONSEC` assigns them to, and an access from the other is a bus
+//! error.
 //!
 //! **No atomic aliases.** The SIO is not an APB block and `+0x1000`…`+0x3000`
 //! mean nothing here (§2.1.3); its `_SET`/`_CLR`/`_XOR` registers are its own.
@@ -64,8 +85,6 @@
 //!   [`rp.mtime`](super::mtime), mapped over `0x1a4`–`0x1bc`; this block
 //!   decodes nothing there.
 //! * The TMDS encoder: `TMDS_CTRL` stores, the symbol registers read zero.
-//! * The Non-secure bank at `0xd0020000`, `ACCESSCTRL`'s GPIO mask, and
-//!   `PERI_NONSEC`'s effect.
 //! * Erratum RP2350-E2 (A2 silicon: writes above `+0x180` release
 //!   spinlocks). pico-sdk works around it with software spin locks
 //!   (`PICO_USE_SW_SPIN_LOCKS`), so the hardware ones are rarely exercised.
@@ -84,10 +103,15 @@
 //! ```text
 //! object sio "rp.sio" { processors = [cpu0, cpu1], bank0 = io_bank0, qspi = io_qspi }
 //! map mem 0xd0000000 size 0x20000 = sio
+//! map mem 0xd0020000 size 0x20000 = sio.ns
 //! wire sio.fifo_irq0 -> cpu0.irq25
 //! wire sio.fifo_irq1 -> cpu1.irq25
 //! wire sio.bell_irq0 -> cpu0.irq26
 //! wire sio.bell_irq1 -> cpu1.irq26
+//! wire sio.fifo_irq_ns0 -> cpu0.irq27
+//! wire sio.fifo_irq_ns1 -> cpu1.irq27
+//! wire sio.bell_irq_ns0 -> cpu0.irq28
+//! wire sio.bell_irq_ns1 -> cpu1.irq28
 //! ```
 //!
 //! Sources: the RP2350 datasheet §3.1 and its register list §3.1.11;
@@ -122,11 +146,13 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
 use crate::machine::{BindCtx, Instance};
 
 const CLASS_NAME: &str = "rp.sio";
-/// 2: the platform timer moved to `rp.mtime`.
-const STATE_VERSION: u32 = 2;
+/// 2: the platform timer moved to `rp.mtime`. 3: the Non-secure bank, and
+/// `PERI_NONSEC` per core.
+const STATE_VERSION: u32 = 3;
 
-/// How much the Secure SIO decodes: up to the Non-secure mirror at
-/// `0xd0020000`. The registers end at `0x1e8`; the rest reads zero.
+/// How much each SIO window decodes: the one at `0xd0000000` up to the
+/// Non-secure mirror at `0xd0020000`, and the mirror as much again. The
+/// registers end at `0x1e8`; the rest reads zero.
 pub const REGION_BYTES: u64 = 0x2_0000;
 
 /// The export an `rp.sio` publishes its GPIO registers under: an
@@ -174,6 +200,15 @@ impl GpioPort {
         }
     }
 
+    /// The GPIOs `ACCESSCTRL.GPIO_NSMASK0/1` grant to Non-secure code, in
+    /// the same 64-bit layout: what Non-secure code may see and change
+    /// (§10.6.1).
+    #[must_use]
+    pub fn ns_mask(&self) -> u64 {
+        u64::from(self.regs.gpio_visible(false, true))
+            | u64::from(self.regs.gpio_visible(true, true)) << 32
+    }
+
     /// `GPIO_IN` and `GPIO_HI_IN`.
     #[must_use]
     pub fn inputs(&self) -> u64 {
@@ -213,6 +248,9 @@ const DOORBELL_IN_CLR: u64 = 0x18c;
 const PERI_NONSEC: u64 = 0x190;
 const RISCV_SOFTIRQ: u64 = 0x1a0;
 const TMDS_CTRL: u64 = 0x1c0;
+/// Past the last TMDS register, `TMDS_POP_DOUBLE_L2`.
+const TMDS_END: u64 = 0x1e8;
+const INTERP1: u64 = 0x0c0;
 
 const FIFO_ST_VLD: u32 = 1 << 0;
 const FIFO_ST_RDY: u32 = 1 << 1;
@@ -225,6 +263,9 @@ const GPIO_HI_MASK: u32 = 0xff00_ffff;
 const GPIO_HI_QSPI_LSB: u32 = 24;
 
 const PERI_NONSEC_MASK: u32 = 0x23;
+const PERI_NONSEC_INTERP0: u32 = 1 << 0;
+const PERI_NONSEC_INTERP1: u32 = 1 << 1;
+const PERI_NONSEC_TMDS: u32 = 1 << 5;
 /// `TMDS_CTRL` less its self-clearing `CLEAR_BALANCE`.
 const TMDS_CTRL_MASK: u32 = 0x0f9f_ffff;
 
@@ -242,8 +283,9 @@ const CTRL_OVERF: u32 = 1 << 25;
 /// crosses, `ADD_RAW`, `FORCE_MSB`.
 const CTRL_LANE_MASK: u32 = 0x001f_ffff;
 
-/// The output pins, in `outs` order.
-const PIN_NAMES: [&str; 3] = ["fifo_irq", "bell_irq", "softirq"];
+/// The output pins, in `outs` order: the Secure SIO's FIFO and doorbell
+/// interrupts, the soft interrupt, the Non-secure SIO's two.
+const PIN_NAMES: [&str; 5] = ["fifo_irq", "bell_irq", "softirq", "fifo_irq_ns", "bell_irq_ns"];
 const OUTPUTS: usize = PIN_NAMES.len() * 2;
 
 /// One mailbox: four words, first in first out.
@@ -474,9 +516,11 @@ impl Interp {
     }
 }
 
-/// Everything a snapshot carries, bar the GPIO words (which are the banks').
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct State {
+/// What the Secure and the Non-secure SIO each have a copy of (§3.1.1):
+/// "Mailbox FIFOs, Doorbell registers, Interrupt outputs to processors,
+/// Spinlocks".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Bank {
     /// `fifo[c]` is the one core `c` writes and the other core reads.
     fifo: [Fifo; 2],
     roe: [bool; 2],
@@ -484,28 +528,26 @@ struct State {
     spinlocks: u32,
     /// `doorbell[c]` is the flags raised *for* core `c`.
     doorbell: [u8; 2],
-    peri_nonsec: u32,
+}
+
+/// Which bank: the Secure one, or the Non-secure one.
+const SECURE: usize = 0;
+const NON_SECURE: usize = 1;
+
+/// Everything a snapshot carries, bar the GPIO words (which are the banks').
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct State {
+    /// `bank[SECURE]` and `bank[NON_SECURE]`.
+    bank: [Bank; 2],
+    /// `PERI_NONSEC`, per core ("This register is per-core").
+    peri_nonsec: [u32; 2],
     softirq: u32,
     tmds_ctrl: [u32; 2],
     /// `interp[core][index]`.
     interp: [[Interp; 2]; 2],
 }
 
-impl State {
-    fn power_on() -> State {
-        State {
-            fifo: [Fifo::default(); 2],
-            roe: [false; 2],
-            wof: [false; 2],
-            spinlocks: 0,
-            doorbell: [0; 2],
-            peri_nonsec: 0,
-            softirq: 0,
-            tmds_ctrl: [0; 2],
-            interp: [[Interp::default(); 2]; 2],
-        }
-    }
-
+impl Bank {
     fn fifo_st(&self, cpu: usize) -> u32 {
         let mut st = 0;
         if !self.fifo[1 - cpu].is_empty() {
@@ -522,13 +564,29 @@ impl State {
         }
         st
     }
+}
 
-    /// The six outputs, in `outs` order: each kind for core 0, then core 1.
+impl State {
+    fn power_on() -> State {
+        State {
+            bank: [Bank::default(); 2],
+            peri_nonsec: [0; 2],
+            softirq: 0,
+            tmds_ctrl: [0; 2],
+            interp: [[Interp::default(); 2]; 2],
+        }
+    }
+
+    /// The outputs, in `outs` order: each kind for core 0, then core 1.
     fn levels(&self) -> [bool; OUTPUTS] {
         let mut levels = [false; OUTPUTS];
         for cpu in 0..2 {
-            levels[cpu] = self.fifo_st(cpu) & (FIFO_ST_VLD | FIFO_ST_WOF | FIFO_ST_ROE) != 0;
-            levels[2 + cpu] = self.doorbell[cpu] != 0;
+            for (kind, bank) in [(0, SECURE), (3, NON_SECURE)] {
+                let b = &self.bank[bank];
+                levels[kind * 2 + cpu] =
+                    b.fifo_st(cpu) & (FIFO_ST_VLD | FIFO_ST_WOF | FIFO_ST_ROE) != 0;
+                levels[(kind + 1) * 2 + cpu] = b.doorbell[cpu] != 0;
+            }
             // "The register has a single bit per hart, which asserts the soft
             // IRQ interrupt to that hart" (datasheet §3.8.4.2.1).
             levels[4 + cpu] = self.softirq & (1 << cpu) != 0;
@@ -677,15 +735,56 @@ impl Registers {
         }
     }
 
+    /// The GPIO bits of one 32-bit SIO word an access with these attributes
+    /// may see and change: all of them for Secure code; for Non-secure code
+    /// the ones `GPIO_NSMASK0` (`hi` false) or `GPIO_NSMASK1` grants
+    /// (§3.1.3: "Writes ... from a Non-secure context have no effect. Reads
+    /// from a Non-secure context return zeroes").
+    fn gpio_visible(&self, hi: bool, ns: bool) -> u32 {
+        if !ns {
+            return u32::MAX;
+        }
+        let banks = self.banks();
+        if hi {
+            ((banks.bank0.ns_mask() >> 32) as u32 & 0xffff)
+                | ((banks.qspi.ns_mask() as u32) << GPIO_HI_QSPI_LSB)
+        } else {
+            banks.bank0.ns_mask() as u32
+        }
+    }
+
+    /// Whether an access through the window at `0xd0000000` is to the
+    /// Non-secure bank: "accesses from the Arm Non-secure state, or RISC-V
+    /// User mode, will access the Non-secure SIO bank" (§3.1.1) — and, by
+    /// `FORCE_CORE_NS`, core 1's.
+    fn non_secure(&self, attrs: MemAttrs) -> bool {
+        self.banks.lock().bank0.non_secure(attrs)
+    }
+
     // -- the register file -------------------------------------------------
 
-    fn read_reg(&self, offset: u64, attrs: MemAttrs) -> u32 {
+    /// Whether `cpu`'s interpolator or TMDS encoder at `offset` belongs to
+    /// the bank `bank` (`PERI_NONSEC`), for an offset that is one of them.
+    /// "Attempting to access one of these peripherals from the Secure SIO
+    /// when it is attached to the Non-secure SIO, or vice versa, will
+    /// generate a bus error."
+    fn attached(state: &State, cpu: usize, offset: u64, bank: usize) -> bool {
+        let bit = match offset {
+            INTERP0..INTERP1 => PERI_NONSEC_INTERP0,
+            INTERP1..SPINLOCK0 => PERI_NONSEC_INTERP1,
+            _ => PERI_NONSEC_TMDS,
+        };
+        (state.peri_nonsec[cpu] & bit != 0) == (bank == NON_SECURE)
+    }
+
+    fn read_reg(&self, offset: u64, attrs: MemAttrs, bank: usize) -> core::result::Result<u32, BusError> {
         let cpu = self.cpu_of(attrs);
         let debug = attrs.debug;
-        match offset {
+        let ns = bank == NON_SECURE;
+        Ok(match offset {
             CPUID => cpu as u32,
-            GPIO_IN => self.gpio_in(false, attrs),
-            GPIO_HI_IN => self.gpio_in(true, attrs),
+            GPIO_IN => self.gpio_in(false, attrs) & self.gpio_visible(false, ns),
+            GPIO_HI_IN => self.gpio_in(true, attrs) & self.gpio_visible(true, ns),
             GPIO_OUT..GPIO_END => {
                 let (word, base) = if offset < GPIO_OE {
                     (SioWord::Out, GPIO_OUT)
@@ -695,52 +794,75 @@ impl Registers {
                 let slot = (offset - base) / 4;
                 // The `_SET`, `_CLR` and `_XOR` twins are write-only.
                 if slot < 2 {
-                    self.gpio_word(word, slot == 1)
+                    self.gpio_word(word, slot == 1) & self.gpio_visible(slot == 1, ns)
                 } else {
                     0
                 }
             }
-            FIFO_ST => self.with(|s| s.fifo_st(cpu)),
+            FIFO_ST => self.with(|s| s.bank[bank].fifo_st(cpu)),
             FIFO_RD => self.with(|s| {
+                let b = &mut s.bank[bank];
                 if debug {
-                    let fifo = s.fifo[1 - cpu];
+                    let fifo = b.fifo[1 - cpu];
                     return fifo.words[usize::from(fifo.head)] * u32::from(!fifo.is_empty());
                 }
-                s.fifo[1 - cpu].pop().unwrap_or_else(|| {
-                    s.roe[cpu] = true;
+                b.fifo[1 - cpu].pop().unwrap_or_else(|| {
+                    b.roe[cpu] = true;
                     0
                 })
             }),
-            SPINLOCK_ST => self.with(|s| s.spinlocks),
+            SPINLOCK_ST => self.with(|s| s.bank[bank].spinlocks),
             INTERP0..SPINLOCK0 => {
                 let index = ((offset - INTERP0) / 0x40) as usize;
                 let reg = (offset - INTERP0) % 0x40 / 4;
-                self.with(|s| s.interp[cpu][index].read(index, reg, debug))
+                self.with(|s| {
+                    if !Registers::attached(s, cpu, offset, bank) {
+                        return Err(BusError::BadAccess);
+                    }
+                    Ok(s.interp[cpu][index].read(index, reg, debug))
+                })?
             }
             SPINLOCK0..DOORBELL_OUT_SET => {
                 let bit = 1u32 << ((offset - SPINLOCK0) / 4);
                 self.with(|s| {
-                    if s.spinlocks & bit != 0 {
+                    let b = &mut s.bank[bank];
+                    if b.spinlocks & bit != 0 {
                         return 0;
                     }
                     if !debug {
-                        s.spinlocks |= bit;
+                        b.spinlocks |= bit;
                     }
                     bit
                 })
             }
-            DOORBELL_OUT_SET | DOORBELL_OUT_CLR => self.with(|s| u32::from(s.doorbell[1 - cpu])),
-            DOORBELL_IN_SET | DOORBELL_IN_CLR => self.with(|s| u32::from(s.doorbell[cpu])),
-            PERI_NONSEC => self.with(|s| s.peri_nonsec),
+            DOORBELL_OUT_SET | DOORBELL_OUT_CLR => {
+                self.with(|s| u32::from(s.bank[bank].doorbell[1 - cpu]))
+            }
+            DOORBELL_IN_SET | DOORBELL_IN_CLR => {
+                self.with(|s| u32::from(s.bank[bank].doorbell[cpu]))
+            }
+            // "only present on the Secure SIO"; the soft interrupt is a
+            // Machine-mode one.
+            PERI_NONSEC if !ns => self.with(|s| s.peri_nonsec[cpu]),
             // The flags read back in both the SET and the CLR positions.
-            RISCV_SOFTIRQ => self.with(|s| s.softirq | s.softirq << 8),
-            TMDS_CTRL => self.with(|s| s.tmds_ctrl[cpu]),
+            RISCV_SOFTIRQ if !ns => self.with(|s| s.softirq | s.softirq << 8),
+            TMDS_CTRL..TMDS_END => self.with(|s| {
+                if !Registers::attached(s, cpu, offset, bank) {
+                    return Err(BusError::BadAccess);
+                }
+                Ok(if offset == TMDS_CTRL {
+                    s.tmds_ctrl[cpu]
+                } else {
+                    0
+                })
+            })?,
             _ => 0,
-        }
+        })
     }
 
-    fn write_reg(&self, offset: u64, value: u32, attrs: MemAttrs) {
+    fn write_reg(&self, offset: u64, value: u32, attrs: MemAttrs, bank: usize) -> MemResult {
         let cpu = self.cpu_of(attrs);
+        let ns = bank == NON_SECURE;
         match offset {
             GPIO_OUT..GPIO_END => {
                 let (word, base) = if offset < GPIO_OE {
@@ -755,53 +877,72 @@ impl Registers {
                     2 => AliasOp::Clear,
                     _ => AliasOp::Xor,
                 };
-                self.gpio_write(word, slot & 1 == 1, op, value);
+                let hi = slot & 1 == 1;
+                self.gpio_write_masked(word, hi, op, value, self.gpio_visible(hi, ns));
             }
             // "To clear the ROE and WOF flags, write any value to FIFO_ST."
             FIFO_ST => self.with(|s| {
-                s.roe[cpu] = false;
-                s.wof[cpu] = false;
+                s.bank[bank].roe[cpu] = false;
+                s.bank[bank].wof[cpu] = false;
             }),
             FIFO_WR => self.with(|s| {
-                if !s.fifo[cpu].push(value) {
-                    s.wof[cpu] = true;
+                let b = &mut s.bank[bank];
+                if !b.fifo[cpu].push(value) {
+                    b.wof[cpu] = true;
                 }
             }),
             INTERP0..SPINLOCK0 => {
                 let index = ((offset - INTERP0) / 0x40) as usize;
                 let reg = (offset - INTERP0) % 0x40 / 4;
-                self.with(|s| s.interp[cpu][index].write(index, reg, value));
+                self.with(|s| {
+                    if !Registers::attached(s, cpu, offset, bank) {
+                        return Err(BusError::BadAccess);
+                    }
+                    s.interp[cpu][index].write(index, reg, value);
+                    Ok(())
+                })?;
             }
             SPINLOCK0..DOORBELL_OUT_SET => {
                 let bit = 1u32 << ((offset - SPINLOCK0) / 4);
-                self.with(|s| s.spinlocks &= !bit);
+                self.with(|s| s.bank[bank].spinlocks &= !bit);
             }
-            DOORBELL_OUT_SET => self.with(|s| s.doorbell[1 - cpu] |= value as u8),
-            DOORBELL_OUT_CLR => self.with(|s| s.doorbell[1 - cpu] &= !(value as u8)),
-            DOORBELL_IN_SET => self.with(|s| s.doorbell[cpu] |= value as u8),
-            DOORBELL_IN_CLR => self.with(|s| s.doorbell[cpu] &= !(value as u8)),
-            PERI_NONSEC => self.with(|s| s.peri_nonsec = value & PERI_NONSEC_MASK),
-            RISCV_SOFTIRQ => self.with(|s| {
+            DOORBELL_OUT_SET => self.with(|s| s.bank[bank].doorbell[1 - cpu] |= value as u8),
+            DOORBELL_OUT_CLR => self.with(|s| s.bank[bank].doorbell[1 - cpu] &= !(value as u8)),
+            DOORBELL_IN_SET => self.with(|s| s.bank[bank].doorbell[cpu] |= value as u8),
+            DOORBELL_IN_CLR => self.with(|s| s.bank[bank].doorbell[cpu] &= !(value as u8)),
+            PERI_NONSEC if !ns => self.with(|s| s.peri_nonsec[cpu] = value & PERI_NONSEC_MASK),
+            RISCV_SOFTIRQ if !ns => self.with(|s| {
                 s.softirq = (s.softirq | (value & 3)) & !((value >> 8) & 3);
             }),
-            TMDS_CTRL => self.with(|s| s.tmds_ctrl[cpu] = value & TMDS_CTRL_MASK),
+            TMDS_CTRL..TMDS_END => self.with(|s| {
+                if !Registers::attached(s, cpu, offset, bank) {
+                    return Err(BusError::BadAccess);
+                }
+                if offset == TMDS_CTRL {
+                    s.tmds_ctrl[cpu] = value & TMDS_CTRL_MASK;
+                }
+                Ok(())
+            })?,
             _ => {}
         }
+        Ok(())
     }
-}
 
-impl MemOps for Registers {
-    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+    /// A read through one of the two windows: `mirror` is the one at
+    /// `0xd0020000`.
+    fn read_window(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs, mirror: bool) -> MemResult {
+        let bank = self.bank_for(attrs, mirror)?;
         let lane = (offset & 3) as usize;
         if lane + dst.len() > 4 {
             return Err(BusError::BadAccess);
         }
-        let bytes = self.read_reg(offset & !3, attrs).to_le_bytes();
+        let bytes = self.read_reg(offset & !3, attrs, bank)?.to_le_bytes();
         dst.copy_from_slice(&bytes[lane..lane + dst.len()]);
         Ok(())
     }
 
-    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+    fn write_window(&self, offset: u64, src: &[u8], attrs: MemAttrs, mirror: bool) -> MemResult {
+        let bank = self.bank_for(attrs, mirror)?;
         // §2.1.5, as for every other register block: a narrow write is
         // replicated across the data bus and lands on the whole register.
         let value = match *src {
@@ -810,8 +951,52 @@ impl MemOps for Registers {
             [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
             _ => return Err(BusError::BadAccess),
         };
-        self.write_reg(offset & !3, value, attrs);
-        Ok(())
+        self.write_reg(offset & !3, value, attrs, bank)
+    }
+
+    /// Which bank an access reaches. The mirror is Secure code's way to the
+    /// Non-secure bank; "Attempting to access this address range from
+    /// Non-secure code will generate a bus fault."
+    fn bank_for(&self, attrs: MemAttrs, mirror: bool) -> core::result::Result<usize, BusError> {
+        match (mirror, self.non_secure(attrs)) {
+            (true, true) => Err(BusError::BadAccess),
+            (true, false) | (false, true) => Ok(NON_SECURE),
+            (false, false) => Ok(SECURE),
+        }
+    }
+}
+
+/// The Non-secure SIO as Secure code sees it, at `0xd0020000`
+/// (`SIO_NONSEC_BASE`): region `ns`.
+struct Mirror(Arc<Registers>);
+
+impl fmt::Debug for Mirror {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Mirror")
+    }
+}
+
+impl MemOps for Mirror {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        self.0.read_window(offset, dst, attrs, true)
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        self.0.write_window(offset, src, attrs, true)
+    }
+
+    fn constraints(&self) -> AccessConstraints {
+        AccessConstraints::IO
+    }
+}
+
+impl MemOps for Registers {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        self.read_window(offset, dst, attrs, false)
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        self.write_window(offset, src, attrs, false)
     }
 
     fn constraints(&self) -> AccessConstraints {
@@ -824,6 +1009,8 @@ impl MemOps for Registers {
 pub struct Sio {
     regs: Arc<Registers>,
     region: RegionRef,
+    /// The Non-secure mirror, region `ns`.
+    mirror: RegionRef,
     /// The machine-file paths of the two cores, in core order.
     processors: Vec<String>,
     bank0: Option<String>,
@@ -960,9 +1147,15 @@ impl Default for Sio {
             REGION_BYTES,
             Arc::clone(&regs) as Arc<dyn MemOps>,
         ));
+        let mirror = Arc::new(Region::io(
+            "sio.ns",
+            REGION_BYTES,
+            Arc::new(Mirror(Arc::clone(&regs))) as Arc<dyn MemOps>,
+        ));
         Sio {
             regs,
             region,
+            mirror,
             processors: Vec::new(),
             bank0: None,
             qspi: None,
@@ -1001,26 +1194,30 @@ impl Device for Sio {
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         let state = self.regs.inner.lock().state;
-        for fifo in state.fifo {
-            for word in fifo.words {
-                w.write_u32(word)?;
+        for bank in state.bank {
+            for fifo in bank.fifo {
+                for word in fifo.words {
+                    w.write_u32(word)?;
+                }
+                w.write_u8(fifo.head)?;
+                w.write_u8(fifo.len)?;
             }
-            w.write_u8(fifo.head)?;
-            w.write_u8(fifo.len)?;
+            for cpu in 0..2 {
+                w.write_bool(bank.roe[cpu])?;
+                w.write_bool(bank.wof[cpu])?;
+                w.write_u8(bank.doorbell[cpu])?;
+            }
+            w.write_u32(bank.spinlocks)?;
         }
         for cpu in 0..2 {
-            w.write_bool(state.roe[cpu])?;
-            w.write_bool(state.wof[cpu])?;
-            w.write_u8(state.doorbell[cpu])?;
             w.write_u32(state.tmds_ctrl[cpu])?;
+            w.write_u32(state.peri_nonsec[cpu])?;
             for interp in state.interp[cpu] {
                 for word in interp.accum.into_iter().chain(interp.base).chain(interp.ctrl) {
                     w.write_u32(word)?;
                 }
             }
         }
-        w.write_u32(state.spinlocks)?;
-        w.write_u32(state.peri_nonsec)?;
         w.write_u32(state.softirq)?;
         // The GPIO words are the banks'; they are written here as well so a
         // block with banks of its own restores whole. Beside an IO block the
@@ -1031,26 +1228,32 @@ impl Device for Sio {
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         let mut state = State::power_on();
-        for fifo in &mut state.fifo {
-            for word in &mut fifo.words {
-                *word = r.read_u32()?;
+        for bank in &mut state.bank {
+            for fifo in &mut bank.fifo {
+                for word in &mut fifo.words {
+                    *word = r.read_u32()?;
+                }
+                fifo.head = r.read_u8()?;
+                fifo.len = r.read_u8()?;
+                if usize::from(fifo.head) >= Fifo::DEPTH || usize::from(fifo.len) > Fifo::DEPTH {
+                    return Err(Error::State(format!(
+                        "snapshot has a mailbox at head {} holding {} of {} words",
+                        fifo.head,
+                        fifo.len,
+                        Fifo::DEPTH
+                    )));
+                }
             }
-            fifo.head = r.read_u8()?;
-            fifo.len = r.read_u8()?;
-            if usize::from(fifo.head) >= Fifo::DEPTH || usize::from(fifo.len) > Fifo::DEPTH {
-                return Err(Error::State(format!(
-                    "snapshot has a mailbox at head {} holding {} of {} words",
-                    fifo.head,
-                    fifo.len,
-                    Fifo::DEPTH
-                )));
+            for cpu in 0..2 {
+                bank.roe[cpu] = r.read_bool()?;
+                bank.wof[cpu] = r.read_bool()?;
+                bank.doorbell[cpu] = r.read_u8()?;
             }
+            bank.spinlocks = r.read_u32()?;
         }
         for cpu in 0..2 {
-            state.roe[cpu] = r.read_bool()?;
-            state.wof[cpu] = r.read_bool()?;
-            state.doorbell[cpu] = r.read_u8()?;
             state.tmds_ctrl[cpu] = r.read_u32()? & TMDS_CTRL_MASK;
+            state.peri_nonsec[cpu] = r.read_u32()? & PERI_NONSEC_MASK;
             for interp in &mut state.interp[cpu] {
                 for word in interp
                     .accum
@@ -1062,8 +1265,6 @@ impl Device for Sio {
                 }
             }
         }
-        state.spinlocks = r.read_u32()?;
-        state.peri_nonsec = r.read_u32()? & PERI_NONSEC_MASK;
         state.softirq = r.read_u32()? & 3;
         let out = r.read_u64()?;
         let oe = r.read_u64()?;
@@ -1082,7 +1283,11 @@ impl Device for Sio {
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
-        matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+        match name {
+            "" | "regs" => Some(Arc::clone(&self.region)),
+            "ns" => Some(Arc::clone(&self.mirror)),
+            _ => None,
+        }
     }
 
     fn export(&self, which: ExportId) -> Option<Export> {
@@ -1093,8 +1298,8 @@ impl Device for Sio {
         let pin = Sio::pin(port).ok_or_else(|| Error::Config {
             at: port.to_string(),
             message: format!(
-                "an SIO drives `fifo_irq<n>`, `bell_irq<n>` and `softirq<n>` for cores 0 \
-                 and 1; `{port}` is none of them"
+                "an SIO drives `fifo_irq<n>`, `bell_irq<n>`, `softirq<n>`, `fifo_irq_ns<n>` \
+                 and `bell_irq_ns<n>` for cores 0 and 1; `{port}` is none of them"
             ),
         })?;
         self.regs.outs.lock()[pin] = Some(source);
@@ -1202,7 +1407,8 @@ pub fn schemas() -> Vec<ClassSchema> {
         .prop(PropSchema::new("bank0", ValueKind::Link))
         .prop(PropSchema::new("qspi", ValueKind::Link))
         .region("")
-        .region("regs");
+        .region("regs")
+        .region("ns");
     for name in PIN_NAMES {
         schema = schema.port_bank(name, PortDir::Out, 2);
     }

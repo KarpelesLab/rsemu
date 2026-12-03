@@ -55,6 +55,18 @@
 //! wire psm.resets     -> resets.restart
 //! ```
 //!
+//! # Non-secure code
+//!
+//! "The reset controls for a given peripheral in the RESETS block are
+//! Non-secure-accessible if and only if the peripheral itself is
+//! Non-secure-accessible" (§10.6.2.2). [`rp.accessctrl`](super::sysctl),
+//! given `resets = resets`, says which bits that is for a Non-secure,
+//! privileged access and for an unprivileged one ([`NsAccess`], the
+//! [`RESETS_NS`] export); to Non-secure code the other bits read zero and
+//! ignore writes, in all three registers and every alias. Without that the
+//! block is unfiltered. Whether Non-secure code reaches the block at all is
+//! its own bus access register's business.
+//!
 //! # Not modelled
 //!
 //! * `RESET_DONE` has no delay: it is the complement of `RESET` in the same
@@ -71,12 +83,14 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, RealizeCtx, ResetKind, SinkPin,
+};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::Props;
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicU32, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
@@ -143,9 +157,46 @@ impl State {
     };
 }
 
+/// The export an `rp.resets` publishes its [`NsAccess`] under.
+pub const RESETS_NS: ExportId = ExportId(0x5220);
+
+/// Which `RESET` bits Non-secure code reaches: what `rp.accessctrl` keeps
+/// in line with its bus access registers. Derived state, never saved.
+#[derive(Debug)]
+pub struct NsAccess {
+    /// For a Non-secure privileged access, then an unprivileged one.
+    bits: [AtomicU32; 2],
+}
+
+impl NsAccess {
+    fn open() -> NsAccess {
+        NsAccess {
+            bits: [AtomicU32::new(MASK), AtomicU32::new(MASK)],
+        }
+    }
+
+    /// Let Non-secure privileged code reach the bits in `privileged`, and
+    /// unprivileged code those in `unprivileged`.
+    pub fn set(&self, privileged: u32, unprivileged: u32) {
+        self.bits[0].store(privileged & MASK, Ordering::Relaxed);
+        self.bits[1].store(unprivileged & MASK, Ordering::Relaxed);
+    }
+
+    /// The bits an access with `attrs` reaches.
+    fn visible(&self, attrs: MemAttrs) -> u32 {
+        if attrs.secure {
+            MASK
+        } else {
+            self.bits[usize::from(!attrs.privileged)].load(Ordering::Relaxed)
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Registers {
     state: Mutex<State>,
+    /// What Non-secure code reaches.
+    ns: Arc<NsAccess>,
     /// The per-bit output pins.
     outs: Mutex<[Option<WireSource>; LINES]>,
     /// The `restart` and `watchdog` inputs.
@@ -195,27 +246,31 @@ impl Registers {
 }
 
 impl RegBlock for Registers {
-    fn read_reg(&self, offset: u64, _attrs: MemAttrs) -> core::result::Result<u32, BusError> {
+    fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         let state = *self.state.lock();
-        Ok(match offset {
-            RESET => state.reset,
-            WDSEL => state.wdsel,
-            RESET_DONE => !state.reset & MASK,
-            _ => 0,
-        })
+        let visible = self.ns.visible(attrs);
+        Ok(visible
+            & match offset {
+                RESET => state.reset,
+                WDSEL => state.wdsel,
+                RESET_DONE => !state.reset & MASK,
+                _ => 0,
+            })
     }
 
-    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
+    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
+        let visible = self.ns.visible(attrs);
         let moved = {
             let mut state = self.state.lock();
+            let put = |old: u32| (op.apply(old, wdata) & MASK & visible) | (old & !visible);
             match offset {
                 RESET => {
                     let old = state.reset;
-                    state.reset = op.apply(old, wdata) & MASK;
+                    state.reset = put(old);
                     old ^ state.reset
                 }
                 WDSEL => {
-                    state.wdsel = op.apply(state.wdsel, wdata) & MASK;
+                    state.wdsel = put(state.wdsel);
                     0
                 }
                 _ => 0,
@@ -251,6 +306,7 @@ impl Default for Resets {
     fn default() -> Resets {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::POWER_ON),
+            ns: Arc::new(NsAccess::open()),
             outs: Mutex::with_rank(LockRank::WIRE, [const { None }; LINES]),
             strobes: Strobes::new(),
         });
@@ -306,6 +362,10 @@ impl Device for Resets {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        (which == RESETS_NS).then(|| Export::Opaque(Arc::clone(&self.regs.ns) as _))
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {

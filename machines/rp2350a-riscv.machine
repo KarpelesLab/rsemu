@@ -206,10 +206,17 @@ machine "rp2350a-riscv" {
   # (datasheet §10.6.2). `space` is where it finds those blocks; `clock` is
   # how a register write that moves a filter reaches the scheduler before
   # the next instruction; `processors` and `dma` say whose accesses the
-  # CORE0, CORE1 and DMA bits are about. See src/dev/rp2/sysctl.rs.
+  # CORE0, CORE1 and DMA bits are about. The memories are filtered too —
+  # ROM, XIP, each SRAM bank, the USB RAM — at no cost while a filter is
+  # open, which every one but the USB's is from reset. `bank0` and `qspi`
+  # are the pins GPIO_NSMASK0/1 grant to Non-secure code, which the SIO,
+  # the IO and pad registers and the GPIO coprocessor then show it, and
+  # FORCE_CORE_NS makes core 1 Non-secure to all of them. See
+  # src/dev/rp2/sysctl.rs.
   object accessctrl "rp.accessctrl" {
     enforce = true, clock = clk_sys, space = mem
     processors = [cpu0, cpu1], dma = dma
+    bank0 = io_bank0, qspi = io_qspi, resets = resets
   }
   object busctrl    "rp.busctrl" { }
   object tbman      "rp.tbman" { }
@@ -235,7 +242,9 @@ machine "rp2350a-riscv" {
   # scheduled otherwise. See src/dev/rp2/pins.rs, "Waveforms".
   object io_bank0   "rp.io-bank0" { clock = clk_sys, pins = 30 }
   object io_qspi    "rp.io-qspi"  { bootsel = bootsel, uart-boot = uart-boot }
-  object pads_bank0 "rp.pads"     { bank = "bank0", io = io_bank0 }
+  # On A2 (`revision = 2`) erratum RP2350-E3: GPIO_NSMASK reaches the
+  # wrong PADS_BANK0 registers on this package.
+  object pads_bank0 "rp.pads"     { bank = "bank0", io = io_bank0, revision = revision }
   object pads_qspi  "rp.pads"     { bank = "qspi",  io = io_qspi }
   object sio        "rp.sio"      { processors = [cpu0, cpu1], bank0 = io_bank0, qspi = io_qspi }
   # The SIO's RISC-V platform timer (datasheet §3.1.8), usable from either
@@ -420,6 +429,7 @@ machine "rp2350a-riscv" {
   map mem 0x50600000 size 0x4000 = hstx.fifo { perms = "rw-" }
   map mem 0x50700000 size 0x4000 = coresight.trace { perms = "rw-" }
   map mem 0xd0000000 size 0x20000 = sio { perms = "rw-" }
+  map mem 0xd0020000 size 0x20000 = sio.ns { perms = "rw-" }    # the Non-secure SIO, to Secure code
   map mem 0xd00001a4 size 0x1c = mtime { priority = 1, perms = "rw-" }
 
   # ---------------------------------------------------------------------
@@ -621,10 +631,18 @@ machine "rp2350a-riscv" {
   wire io_bank0.irq1 -> cpu1.irq21
   wire io_qspi.irq0  -> cpu0.irq23   # IO_IRQ_QSPI
   wire io_qspi.irq1  -> cpu1.irq23
+  wire io_bank0.irq_ns0 -> cpu0.irq22   # IO_IRQ_BANK0_NS: pins GPIO_NSMASK grants
+  wire io_bank0.irq_ns1 -> cpu1.irq22
+  wire io_qspi.irq_ns0  -> cpu0.irq24   # IO_IRQ_QSPI_NS
+  wire io_qspi.irq_ns1  -> cpu1.irq24
   wire sio.fifo_irq0 -> cpu0.irq25   # SIO_IRQ_FIFO
   wire sio.fifo_irq1 -> cpu1.irq25
   wire sio.bell_irq0 -> cpu0.irq26   # SIO_IRQ_BELL
   wire sio.bell_irq1 -> cpu1.irq26
+  wire sio.fifo_irq_ns0 -> cpu0.irq27   # SIO_IRQ_FIFO_NS: the Non-secure SIO
+  wire sio.fifo_irq_ns1 -> cpu1.irq27
+  wire sio.bell_irq_ns0 -> cpu0.irq28   # SIO_IRQ_BELL_NS
+  wire sio.bell_irq_ns1 -> cpu1.irq28
   wire mtime.irq0    -> cpu0.irq29     # SIO_IRQ_MTIMECMP
   wire mtime.irq1    -> cpu1.irq29
   wire clocks.irq  -> cpu0.irq30     # CLOCKS_IRQ

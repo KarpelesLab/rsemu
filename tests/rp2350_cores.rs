@@ -102,7 +102,11 @@ fn load(cpu: &ArmV7m, addr: u32, code: &[u32]) {
         };
         for half in halves {
             space
-                .write_bytes(at, &half.to_le_bytes(), MemAttrs::DEFAULT)
+                .write_bytes(
+                    at,
+                    &half.to_le_bytes(),
+                    MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+                )
                 .expect("RAM");
             at += 2;
         }
@@ -112,7 +116,11 @@ fn load(cpu: &ArmV7m, addr: u32, code: &[u32]) {
 fn word(cpu: &ArmV7m, addr: u32, value: u32) {
     cpu.space()
         .unwrap()
-        .write_bytes(u64::from(addr), &value.to_le_bytes(), MemAttrs::DEFAULT)
+        .write_bytes(
+            u64::from(addr),
+            &value.to_le_bytes(),
+            MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+        )
         .expect("RAM");
 }
 

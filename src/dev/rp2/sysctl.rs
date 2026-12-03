@@ -101,31 +101,59 @@
 //! there. Under `--threading parallel` it lands at the end of the round
 //! instead.
 //!
-//! **What is filtered.** Every destination with a register that is a device
-//! here (`AC_PORTS`), and the boot RAM, which §10.6.2.3 says "is hardwired
-//! for Secure access only". What is not:
+//! **What is filtered.** Every destination with a register (`AC_PORTS`),
+//! the boot RAM, which §10.6.2.3 says "is hardwired for Secure access
+//! only", and the memories:
 //!
-//! * **The memories** — `ROM`, `XIP_MAIN`, `SRAM0`–`SRAM9` are storage. They
-//!   reset fully open because "they are expected to be divided up by the
-//!   processors' internal memory protection hardware", which the cores do
-//!   (SAU, IDAU, MPU). Filtering them is possible — a filtered RAM mapping
-//!   simply stops being host memory — and would cost every access to them.
-//! * **The USB controller's dual-port RAM**, for the same reason: it is RAM,
-//!   the boot ROM keeps a stack in it, and `USBCTRL` governs the registers
-//!   at `0x5011_0000` only.
-//! * **`FORCE_CORE_NS.CORE1`** as a change of what core 1 presents. It is
-//!   approximated where it matters: with the bit set, core 1 is refused
-//!   every destination that does not grant `NSP`, in any state. A
-//!   destination that grants `NSP` but not `NSU`, or the other way about,
-//!   holds core 1's Secure accesses to the Secure bits. The SIO does not
-//!   bank on it.
-//! * **`GPIO_NSMASK0/1`** are storage: no pin is granted to Non-secure code
-//!   through the SIO, the IO and pad registers or the GPIO coprocessor —
-//!   those blocks have no Non-secure half to grant them through.
-//! * **The side effects of §10.6.2.2**: `RESETS` bits following their
-//!   peripheral's accessibility, the null function on a Non-secure pin, PIO
-//!   cross-block visibility, DREQ disconnection.
-//! * The CoreSight and HSTX destinations, which nothing is mapped at.
+//! * `ROM` everything below `0x1000_0000`, `XIP_MAIN` the four flash
+//!   windows and the cache's SRAM (and, through [`qmi`](super::qmi), the
+//!   panes it lays over a window to execute from flash: each answers to
+//!   the window's filter), `USBCTRL` the controller's registers **and its
+//!   dual-port RAM** — the boot ROM grants "USB RAM" to Non-secure code
+//!   through this register (`arm8_validate_ns_buffer.S`).
+//! * `SRAM0`–`SRAM9`. The board maps the SRAM as one RAM. While the ten
+//!   registers agree — at reset they are all fully open, and almost every
+//!   image leaves them so — that mapping takes their filter and nothing
+//!   else is laid over it. When they differ, each group whose banks are
+//!   not open gets a mapping of its own over the same store: SRAM8, SRAM9,
+//!   or a striped group (SRAM0–3, SRAM4–7, word-striped on address bits
+//!   3:2) whose four banks agree; and a striped group whose banks differ is
+//!   a region that judges each word by its own bank's filter, because that
+//!   is what firmware observes — a refused bank faults on its own words
+//!   and no others (an access spanning words needs every bank it touches).
+//!
+//! **What it costs.** An open filter costs nothing, memory included: the
+//! mapping is exactly as it was. Memory behind a filter that is not open is
+//! no longer host memory, so firmware that restricts a bank, the ROM or the
+//! flash pays the general path on every access there — and the USB RAM,
+//! which resets Secure-only, is reached that way always.
+//!
+//! **`FORCE_CORE_NS.CORE1`** exactly (§10.6.2): core 1's accesses are judged
+//! by `NSP` when privileged and by `NSP` and `NSU` when not, whatever state
+//! the core is in ([`Masters::judging_non_secure`]); and the blocks that look
+//! at security themselves — the SIO's two banks, the IO and pad registers —
+//! see core 1 as Non-secure through the pin banks ([`PinBank::non_secure`]).
+//!
+//! **`GPIO_NSMASK0/1`**, given `bank0` and `qspi`, are pushed to the two
+//! pin banks, where the SIO, `rp.io-bank0`/`rp.io-qspi`, `rp.pads` and the
+//! GPIO coprocessor read them (§10.6.1): a pin not granted reads zero and
+//! ignores Non-secure writes, and its interrupts move between the Secure
+//! and the Non-secure lines.
+//!
+//! **The side effects of §10.6.2.2** that are modelled: given `resets`, a
+//! `RESETS` bit is Non-secure-accessible exactly when its peripheral is
+//! ([`NsAccess`]); and a peripheral Non-secure code cannot reach (no `NSP`)
+//! cannot be selected on a pin granted to it — the null function is
+//! selected instead, and one already selected becomes it when the pin is
+//! granted or the peripheral is shut (Tables 677 and 679 say which
+//! peripheral each function is; JTAG, with no register, counts as Secure).
+//!
+//! Not modelled: PIO blocks of different security not seeing each other's
+//! flags and a Non-secure PIO reading Secure pins as zero; DMA channels
+//! below a peripheral's least permission being disconnected from its DREQ;
+//! the platform timer under `FORCE_CORE_NS` (it answers Non-secure state,
+//! not core 1); the CoreSight and HSTX destinations, which nothing is
+//! mapped at.
 //!
 //! Without `space` the registers restrict nothing, as before.
 //!
@@ -167,12 +195,15 @@ use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::LazyHandle;
 use crate::core::space::{
-    AddressSpace, Masters, MemAttrs, MemResult, Region, RegionRef, RequesterId,
+    AccessConstraints, AddressSpace, Mapping, MappingId, Masters, MemAttrs, MemOps, MemResult,
+    RamStore, Region, RegionKind, RegionRef, RequesterId,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::WireId;
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::pins::{MAX_PINS, PIN_BANK, PinBank, table};
+use crate::dev::rp2::resets::{NsAccess, RESETS_NS};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable, Strobed, Strobes};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 use crate::machine::{BindCtx, Instance};
@@ -246,9 +277,14 @@ const AHB: u64 = 0x10_0000;
 /// Where each bus access register's destination is: `(register, base,
 /// length)`, from the datasheet's address map (§2.2; `addressmap.h`). The
 /// memories are not here (module docs).
-const AC_PORTS: [(u64, u64, u64); 44] = [
-    (0x44, 0x5000_0000, AHB),      // DMA
-    (0x48, 0x5011_0000, 0x1_0000), // USBCTRL: the registers
+const AC_PORTS: [(u64, u64, u64); 46] = [
+    (0x14, 0x0000_0000, 0x1000_0000), // ROM
+    (0x18, 0x1000_0000, 0x1000_0000), // XIP_MAIN: the four windows, the cache's SRAM
+    (0x44, 0x5000_0000, AHB),         // DMA
+    // USBCTRL: the dual-port RAM and the registers. The boot ROM grants
+    // "USB RAM" to Non-secure code through this register
+    // (`arm8_validate_ns_buffer.S`).
+    (0x48, 0x5010_0000, 0x2_0000),
     (0x4c, 0x5020_0000, AHB),      // PIO0
     (0x50, 0x5030_0000, AHB),      // PIO1
     (0x54, 0x5040_0000, AHB),      // PIO2
@@ -297,6 +333,105 @@ const AC_PORTS: [(u64, u64, u64); 44] = [
 /// The pseudo-register of a destination that is Secure-only by construction.
 const AC_FIXED_SECURE: u64 = u64::MAX;
 
+/// The bus access register of the peripheral `FUNCSEL` = `funcsel` selects
+/// on pin `pin` of `IO_BANK0` (`qspi` false) or `IO_QSPI` — datasheet
+/// Tables 677 and 679 — or `None` for the SIO and for a function with no
+/// peripheral behind it there.
+fn function_register(qspi: bool, pin: u32, funcsel: u32) -> Option<u64> {
+    let bit = 1u64 << pin;
+    let uart = |unit: u32| 0xa0 + 4 * u64::from(unit);
+    let uart_unit = |of: fn(u32, table::Uart) -> u64| {
+        (0..2).find(|&unit| {
+            [
+                table::Uart::Tx,
+                table::Uart::Rx,
+                table::Uart::Cts,
+                table::Uart::Rts,
+            ]
+            .iter()
+            .any(|&signal| of(unit, signal) & bit != 0)
+        })
+    };
+    if qspi {
+        return match funcsel {
+            // QMI: SCK, CS0n, SD0-SD3; nothing on DP and DM.
+            0 if pin >= 2 => Some(0xe4),
+            2 => uart_unit(table::qspi_uart).map(uart),
+            3 => Some(0x84 + 4 * u64::from((pin / 2) % 2)),
+            11 => uart_unit(table::qspi_uart_aux).map(uart),
+            _ => None,
+        };
+    }
+    match funcsel {
+        0 if (12..=19).contains(&pin) => Some(0x80), // HSTX
+        1 => Some(0x90 + 4 * u64::from((pin / 8) % 2)),
+        2 => uart_unit(table::uart).map(uart),
+        3 => Some(0x84 + 4 * u64::from((pin / 2) % 2)),
+        4 => Some(0x8c),
+        6 => Some(0x4c),
+        7 => Some(0x50),
+        8 => Some(0x54),
+        9 => match pin {
+            0 | 8 | 19 | 47 => Some(0xe4),   // QMI CS1n
+            1..=5 => Some(0x58),             // TRACECLK, TRACEDATA
+            12..=15 | 20..=25 => Some(0xc0), // CLOCK GPIN, GPOUT
+            _ => None,
+        },
+        10 => Some(0x48), // USB VBUS and over-current
+        11 => uart_unit(table::uart_aux).map(uart),
+        _ => None,
+    }
+}
+
+/// The bus access register of each `RESETS.RESET` bit's peripheral, ADC
+/// (bit 0) to USBCTRL (28). JTAG has none, and is Secure.
+const RESETS_REGISTERS: [Option<u64>; 29] = [
+    Some(0x7c), // ADC
+    Some(0x78), // BUSCTRL
+    Some(0x44), // DMA
+    Some(0x80), // HSTX
+    Some(0x84), // I2C0
+    Some(0x88), // I2C1
+    Some(0x68), // IO_BANK0
+    Some(0x6c), // IO_QSPI
+    None,       // JTAG
+    Some(0x70), // PADS_BANK0
+    Some(0x74), // PADS_QSPI
+    Some(0x4c), // PIO0
+    Some(0x50), // PIO1
+    Some(0x54), // PIO2
+    Some(0xcc), // PLL_SYS
+    Some(0xd0), // PLL_USB
+    Some(0x8c), // PWM
+    Some(0xb8), // SHA256
+    Some(0x90), // SPI0
+    Some(0x94), // SPI1
+    Some(0xbc), // SYSCFG
+    Some(0x60), // SYSINFO
+    Some(0xac), // TBMAN
+    Some(0x98), // TIMER0
+    Some(0x9c), // TIMER1
+    Some(0xb4), // TRNG
+    Some(0xa0), // UART0
+    Some(0xa4), // UART1
+    Some(0x48), // USBCTRL
+];
+
+/// `SRAM0`: the first of the ten SRAM bus access registers.
+const AC_SRAM0: u64 = 0x1c;
+/// Where the SRAM is (§2.2.3): SRAM0-3 word-striped over 256 kB, SRAM4-7
+/// likewise, then SRAM8 and SRAM9, 4 kB each.
+const SRAM_BASE: u64 = 0x2000_0000;
+/// The four destinations the SRAM's ten filters cover, as `(offset from
+/// SRAM_BASE, length, first bank, banks)`: a group of four striped on
+/// address bits 3:2 (§2.2.3, "always striped on bits 3:2"), or one bank.
+const SRAM_GROUPS: [(u64, u64, usize, usize); 4] = [
+    (0x0_0000, 0x4_0000, 0, 4),
+    (0x4_0000, 0x4_0000, 4, 4),
+    (0x8_0000, 0x1000, 8, 1),
+    (0x8_1000, 0x1000, 9, 1),
+];
+
 /// What a bus access register's value admits (§10.6.2). `force_core1` is
 /// `FORCE_CORE_NS.CORE1`; `who` says which masters the processors and the
 /// DMA are, where the board told us.
@@ -320,15 +455,26 @@ fn masters_of(value: u32, force_core1: bool, who: &Who) -> Masters {
     }
     let refused = [
         (who.cores[0], value & AC_CORE0 == 0),
-        // Core 1 made Non-secure is refused whatever does not admit
-        // Non-secure, privileged accesses (module docs).
-        (who.cores[1], value & AC_CORE1 == 0 || (force_core1 && !nsp)),
+        (who.cores[1], value & AC_CORE1 == 0),
         (who.dma, value & AC_DMA == 0),
     ];
     for (id, refuse) in refused {
         if refuse && id != RequesterId::ANONYMOUS {
             masters = masters.without_requester(id);
         }
+    }
+    // Core 1 made Non-secure is judged by the Non-secure bits at its own
+    // privilege level (§10.6.2: "Privileged Arm software running in the
+    // Secure domain on core 1, when FORCE_CORE_NS.CORE1 is set" is NSP).
+    // Only where that answer differs from its own state's, so that a
+    // destination open to everybody stays unfiltered.
+    let differs = sp != nsp || states[1].2 != states[3].2;
+    if force_core1
+        && differs
+        && value & AC_CORE1 != 0
+        && who.cores[1] != RequesterId::ANONYMOUS
+    {
+        masters = masters.judging_non_secure(who.cores[1]);
     }
     masters
 }
@@ -350,9 +496,70 @@ struct Filters {
     /// How the scheduler is told a change is owed.
     handle: Option<LazyHandle>,
     who: Who,
-    /// What was last applied, per entry of [`AC_PORTS`]; empty before the
-    /// first time.
+    /// What was last applied, per entry of [`AC_PORTS`] and then per SRAM
+    /// bank; empty before the first time.
     applied: Vec<Masters>,
+    /// The pin banks `GPIO_NSMASK0/1` and `FORCE_CORE_NS` are pushed to:
+    /// `IO_BANK0`'s and `IO_QSPI`'s.
+    banks: Option<[Arc<PinBank>; 2]>,
+    /// The reset controller's Non-secure view (§10.6.2.2).
+    resets: Option<Arc<NsAccess>>,
+    /// The mappings laid over the SRAM where its banks are filtered
+    /// differently from one another ([`Registers::apply_sram`]).
+    overlays: Vec<MappingId>,
+}
+
+/// A striped SRAM group whose four banks are filtered differently: each
+/// word is judged by its own bank's filter (address bits 3:2), then read or
+/// written in the store. Derived, like every filter: rebuilt from the
+/// registers, never saved.
+struct StripedSram {
+    store: Arc<RamStore>,
+    /// Where the group starts in the store.
+    offset: u64,
+    /// What each bank admits, by address bits 3:2.
+    banks: [Masters; 4],
+}
+
+impl core::fmt::Debug for StripedSram {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StripedSram")
+            .field("offset", &self.offset)
+            .field("banks", &self.banks)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StripedSram {
+    /// Whether every word `len` bytes from `offset` touch admits `attrs`.
+    fn admits(&self, offset: u64, len: usize, attrs: MemAttrs) -> bool {
+        let last = offset + len.max(1) as u64 - 1;
+        // A transfer of more than four words touches every bank.
+        if last / 4 - offset / 4 >= 3 {
+            return self.banks.iter().all(|m| m.admits(attrs));
+        }
+        (offset / 4..=last / 4).all(|word| self.banks[(word & 3) as usize].admits(attrs))
+    }
+}
+
+impl MemOps for StripedSram {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        if !self.admits(offset, dst.len(), attrs) {
+            return Err(BusError::BadAccess);
+        }
+        self.store.read_at(self.offset + offset, dst)
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        if !self.admits(offset, src.len(), attrs) {
+            return Err(BusError::BadAccess);
+        }
+        self.store.write_at(self.offset + offset, src)
+    }
+
+    fn constraints(&self) -> AccessConstraints {
+        AccessConstraints::ANY
+    }
 }
 
 // -- BUSCTRL -------------------------------------------------------------------
@@ -575,7 +782,76 @@ impl Registers {
                 AC_FIXED_SECURE => Masters::ALL.secure_only(),
                 register => masters_of(words[idx(register)], force, &who),
             })
+            .chain((0..10).map(|bank| masters_of(words[idx(AC_SRAM0) + bank], force, &who)))
             .collect()
+    }
+
+    /// Push `GPIO_NSMASK0/1` and `FORCE_CORE_NS` to the pin banks, which
+    /// every block that filters by pin reads them from: the SIO, the IO and
+    /// pad registers, the GPIO coprocessor (§10.6.1). Called with no lock
+    /// held.
+    fn push_security(&self) {
+        let (who, banks, resets) = {
+            let filters = self.filters.lock();
+            (filters.who, filters.banks.clone(), filters.resets.clone())
+        };
+        if let Some(resets) = resets {
+            // Each RESET bit is as Non-secure-accessible as its peripheral
+            // (§10.6.2.2): NSP for privileged code, NSU too for the rest.
+            let words = *self.words.lock();
+            let (mut privileged, mut unprivileged) = (0u32, 0u32);
+            for (bit, register) in RESETS_REGISTERS.iter().enumerate() {
+                let Some(register) = register else { continue };
+                let value = words[idx(*register)];
+                if value & AC_NSP != 0 {
+                    privileged |= 1 << bit;
+                    if value & AC_NSU != 0 {
+                        unprivileged |= 1 << bit;
+                    }
+                }
+            }
+            resets.set(privileged, unprivileged);
+        }
+        let Some([bank0, qspi]) = banks else {
+            return;
+        };
+        let (mask0, mask1, force) = {
+            let words = self.words.lock();
+            (
+                u64::from(words[idx(AC_GPIO_NSMASK0)]),
+                u64::from(words[idx(AC_GPIO_NSMASK1)]),
+                words[idx(AC_FORCE_CORE_NS)] & AC_FORCE_CORE1 != 0,
+            )
+        };
+        let forced = if force {
+            who.cores[1]
+        } else {
+            RequesterId::ANONYMOUS
+        };
+        // Per pin, the functions whose peripheral Non-secure code cannot
+        // reach: no `NSP`, so no Non-secure access at all (§10.6.2.2).
+        let denied = {
+            let words = self.words.lock();
+            [false, true].map(|q| {
+                let mut denied = [0u32; MAX_PINS];
+                for (pin, slot) in denied.iter_mut().enumerate() {
+                    for funcsel in 0..32 {
+                        if let Some(register) = function_register(q, pin as u32, funcsel)
+                            && words[idx(register)] & AC_NSP == 0
+                        {
+                            *slot |= 1 << funcsel;
+                        }
+                    }
+                }
+                denied
+            })
+        };
+        bank0.set_ns_functions(&denied[0]);
+        qspi.set_ns_functions(&denied[1]);
+        // The layout of the SIO's GPIO words: GPIO0-31; GPIO32-47 in the low
+        // half of the second word, the QSPI bank's eight in its top byte.
+        bank0.set_security(mask0 | (mask1 & 0xffff) << 32, forced);
+        qspi.set_security(mask1 >> 24, forced);
     }
 
     /// Bring the space's filters into line with the registers: now if the
@@ -614,7 +890,7 @@ impl Registers {
         let Some(space) = space else {
             return;
         };
-        if Registers::apply(&space, &wanted) {
+        if self.apply(&space, &wanted) {
             self.filters.lock().applied = wanted;
             self.stale.store(false, Ordering::Relaxed);
         } else {
@@ -639,10 +915,22 @@ impl Registers {
     /// Admit `wanted` to every mapping at a filtered destination.
     /// **Retopology**, by the try-lock: false when the space is in use,
     /// which from a register write it is.
-    fn apply(space: &AddressSpace, wanted: &[Masters]) -> bool {
+    fn apply(&self, space: &AddressSpace, wanted: &[Masters]) -> bool {
         let Some(mut topo) = space.try_topology() else {
             return false;
         };
+        let old = self
+            .filters
+            .lock()
+            .applied
+            .get(AC_PORTS.len()..)
+            .map(<[Masters]>::to_vec);
+        let sram: [Masters; 10] = core::array::from_fn(|bank| wanted[AC_PORTS.len() + bank]);
+        if old.as_deref() != Some(&sram[..]) {
+            let overlays = core::mem::take(&mut self.filters.lock().overlays);
+            let overlays = Registers::apply_sram(&mut topo, &sram, overlays);
+            self.filters.lock().overlays = overlays;
+        }
         // Whatever the board mapped inside a destination's addresses is that
         // destination: a block, its aliases, a second region of the device.
         let placed: Vec<_> = topo
@@ -662,6 +950,93 @@ impl Registers {
             let _ = topo.admit(id, masters);
         }
         true
+    }
+
+    /// Filter the SRAM: `wanted` is what each of the ten banks admits, and
+    /// `overlays` what was laid over the SRAM last time (taken away here).
+    /// Returns what is laid over it now.
+    ///
+    /// The board maps the 520 kB as one RAM (`sram`), which is right while
+    /// every bank admits the same masters — the ROM's reset value, fully
+    /// open, and almost every image — and then this admits that mapping
+    /// and lays nothing over it: memory nobody filters stays host memory.
+    /// Otherwise the mapping is opened to everybody and each group whose
+    /// filter is not open gets a mapping of its own one priority up, onto
+    /// the same store: a window, filtered, where the group's banks agree;
+    /// and where the four banks of a striped group differ — every fourth
+    /// word belonging to a different bank — a region that asks the bank of
+    /// each word it is handed ([`StripedSram`]), because that is what
+    /// firmware can observe: a denied bank faults on its own words and no
+    /// others. Memory behind a filter is not host memory, so code filtering
+    /// a bank pays for each access to that bank.
+    fn apply_sram(
+        topo: &mut crate::core::space::TopologyGuard<'_>,
+        wanted: &[Masters; 10],
+        overlays: Vec<MappingId>,
+    ) -> Vec<MappingId> {
+        for id in &overlays {
+            let _ = topo.unmap(*id);
+        }
+        let base = topo
+            .mappings()
+            .find(|(_, m)| {
+                m.base == SRAM_BASE && matches!(m.region.kind(), RegionKind::Ram(_))
+            })
+            .map(|(id, m)| (id, Arc::clone(&m.region), m.priority, m.perms));
+        let Some((id, region, priority, perms)) = base else {
+            return Vec::new();
+        };
+        if wanted.iter().all(|m| *m == wanted[0]) {
+            let _ = topo.admit(id, wanted[0]);
+            return Vec::new();
+        }
+        let _ = topo.admit(id, Masters::ALL);
+        let RegionKind::Ram(store) = region.kind() else {
+            return Vec::new();
+        };
+        // A container, so that a window onto it is a fixed one (`rp.qmi`
+        // does the same for the flash).
+        let whole = Arc::new(Region::container(
+            "accessctrl.sram",
+            region.len(),
+            vec![Mapping::new(Arc::clone(&region), 0)],
+        ));
+        let mut placed = Vec::new();
+        for (offset, len, first, banks) in SRAM_GROUPS {
+            if offset + len > region.len() {
+                continue;
+            }
+            let group = &wanted[first..first + banks];
+            let mapping = if group.iter().all(|m| *m == group[0]) {
+                if group[0].is_all() {
+                    continue;
+                }
+                let Ok(window) =
+                    Region::alias("accessctrl.sram-bank", Arc::clone(&whole), offset, len)
+                else {
+                    continue;
+                };
+                Mapping::new(Arc::new(window), SRAM_BASE + offset).with_masters(group[0])
+            } else {
+                let striped = StripedSram {
+                    store: Arc::clone(store),
+                    offset,
+                    banks: [group[0], group[1], group[2], group[3]],
+                };
+                Mapping::new(
+                    Arc::new(Region::io("accessctrl.sram-striped", len, Arc::new(striped))),
+                    SRAM_BASE + offset,
+                )
+            };
+            if let Ok(id) = topo.map_with(
+                mapping
+                    .with_priority(priority.saturating_add(1))
+                    .with_perms(perms),
+            ) {
+                placed.push(id);
+            }
+        }
+        placed
     }
 
     /// `LOCK`'s bit for whoever is writing, or 0 for a master it has none
@@ -740,6 +1115,7 @@ impl Strobed for Registers {
     fn strobe(&self, _which: u32) {
         *self.words.lock() = self.kind.power_on();
         self.refresh(None);
+        self.push_security();
     }
 }
 
@@ -760,6 +1136,7 @@ impl RegBlock for Registers {
         // With the lock released: the filters follow the registers.
         if result.is_ok() && !attrs.debug {
             self.refresh(Some(attrs.requester));
+            self.push_security();
         }
         result
     }
@@ -779,6 +1156,11 @@ pub struct Sysctl {
     /// requester ids at bind.
     processors: Vec<String>,
     dma: Option<String>,
+    /// ACCESSCTRL: the IO blocks whose pins `GPIO_NSMASK0/1` grant.
+    bank0: Option<String>,
+    qspi: Option<String>,
+    /// ACCESSCTRL: the reset controller whose bits follow the filters.
+    resets: Option<String>,
 }
 
 impl Sysctl {
@@ -792,6 +1174,7 @@ impl Sysctl {
     pub fn new(kind: Kind, props: &Props) -> Result<Sysctl> {
         let mut r = props.reader();
         let (mut enforce, mut processors, mut dma) = (false, Vec::new(), None);
+        let (mut bank0, mut qspi, mut resets) = (None, None, None);
         if kind == Kind::Accessctrl {
             enforce = r.or("enforce", false)?;
             if let Some(list) = r.optional_list("processors")? {
@@ -801,6 +1184,9 @@ impl Sysctl {
                     .collect::<Result<Vec<String>>>()?;
             }
             dma = r.optional_link("dma")?.map(|l| String::from(l.as_str()));
+            bank0 = r.optional_link("bank0")?.map(|l| String::from(l.as_str()));
+            qspi = r.optional_link("qspi")?.map(|l| String::from(l.as_str()));
+            resets = r.optional_link("resets")?.map(|l| String::from(l.as_str()));
         }
         r.finish()?;
         if !processors.is_empty() && processors.len() != 2 {
@@ -813,6 +1199,9 @@ impl Sysctl {
         let mut dev = Sysctl::build(kind, enforce);
         dev.processors = processors;
         dev.dma = dma;
+        dev.bank0 = bank0;
+        dev.qspi = qspi;
+        dev.resets = resets;
         Ok(dev)
     }
 
@@ -830,6 +1219,30 @@ impl Sysctl {
     pub fn attach_masters(&self, cores: [RequesterId; 2], dma: RequesterId) {
         self.regs.filters.lock().who = Who { cores, dma };
         self.regs.refresh(None);
+        self.regs.push_security();
+    }
+
+    /// Make the reset controller's bits follow the filters: `RESETS`'s own
+    /// [`NsAccess`]. What [`Instance::bind`] does with `resets`.
+    pub fn attach_resets(&self, ns: Arc<NsAccess>) {
+        self.regs.filters.lock().resets = Some(ns);
+        self.regs.push_security();
+    }
+
+    /// Give ACCESSCTRL the two pin banks — `IO_BANK0`'s and `IO_QSPI`'s —
+    /// whose Non-secure view `GPIO_NSMASK0/1` and `FORCE_CORE_NS` decide
+    /// (§10.6.1). What [`Instance::bind`] does with `bank0` and `qspi`.
+    /// Returns `false`, changing nothing, unless the banks have those shapes.
+    pub fn attach_banks(&self, bank0: Arc<PinBank>, qspi: Arc<PinBank>) -> bool {
+        if self.regs.kind != Kind::Accessctrl
+            || bank0.shape().decoded != 48
+            || qspi.shape().decoded != 8
+        {
+            return false;
+        }
+        self.regs.filters.lock().banks = Some([bank0, qspi]);
+        self.regs.push_security();
+        true
     }
 
     /// Give ACCESSCTRL the space its destinations are mapped in, so that its
@@ -883,6 +1296,9 @@ impl Sysctl {
             class,
             processors: Vec::new(),
             dma: None,
+            bank0: None,
+            qspi: None,
+            resets: None,
         }
     }
 
@@ -905,11 +1321,13 @@ impl Device for Sysctl {
     fn reset(&self, _kind: ResetKind) {
         *self.regs.words.lock() = self.regs.kind.power_on();
         self.regs.refresh(None);
+        self.regs.push_security();
     }
 
     fn after_load(&self) {
         // The filters are derived: a restored machine works them out again.
         self.regs.refresh(None);
+        self.regs.push_security();
     }
 
     // The lazy contract, for one purpose: a retopology owed from inside a
@@ -1008,6 +1426,23 @@ impl Instance for Sysctl {
             who.dma = ctx.peer(path)?.requester();
         }
         self.attach_masters(who.cores, who.dma);
+        if let (Some(bank0), Some(qspi)) = (&self.bank0, &self.qspi) {
+            let banks = (
+                ctx.export_as::<PinBank>(bank0, PIN_BANK)?,
+                ctx.export_as::<PinBank>(qspi, PIN_BANK)?,
+            );
+            if !self.attach_banks(banks.0, banks.1) {
+                return Err(Error::Config {
+                    at: String::from(ctx.path()),
+                    message: "`bank0` must name an `rp.io-bank0` and `qspi` an `rp.io-qspi`"
+                        .to_string(),
+                });
+            }
+        }
+        if let Some(path) = &self.resets {
+            let ns = ctx.export_as::<NsAccess>(path, RESETS_NS)?;
+            self.attach_resets(ns);
+        }
         // Optional: without `space =` the registers restrict nothing.
         if let Some(space) = ctx.space() {
             self.attach_space(space);
@@ -1043,6 +1478,24 @@ pub static ACCESSCTRL: DeviceClass = DeviceClass {
             kind: ValueKind::Link,
             required: false,
             summary: "the DMA controller: whose accesses the DMA bits are about",
+        },
+        PropertySpec {
+            name: "bank0",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.io-bank0 whose pins GPIO_NSMASK0/1 grant to Non-secure code",
+        },
+        PropertySpec {
+            name: "qspi",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.io-qspi whose pins the top byte of GPIO_NSMASK1 grants",
+        },
+        PropertySpec {
+            name: "resets",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.resets whose bits are Non-secure-accessible as their peripherals are",
         },
     ],
     construct: |props| Ok(Box::new(Sysctl::new(Kind::Accessctrl, props)?)),
@@ -1119,7 +1572,10 @@ pub fn schemas() -> Vec<ClassSchema> {
             .port(resetin::RESTART_PIN, PortDir::In)
             .prop(PropSchema::new("enforce", ValueKind::Bool))
             .prop(PropSchema::new("processors", ValueKind::List))
-            .prop(PropSchema::new("dma", ValueKind::Link)),
+            .prop(PropSchema::new("dma", ValueKind::Link))
+            .prop(PropSchema::new("bank0", ValueKind::Link))
+            .prop(PropSchema::new("qspi", ValueKind::Link))
+            .prop(PropSchema::new("resets", ValueKind::Link)),
         resetin::port(ClassSchema::new(BUSCTRL.name).region("").region("regs")),
         resetin::port(ClassSchema::new(TBMAN.name).region("").region("regs")),
         ClassSchema::new(GLITCH_DETECTOR.name)
@@ -1132,6 +1588,7 @@ pub fn schemas() -> Vec<ClassSchema> {
 mod tests {
     use super::*;
     use crate::core::space::MemOps;
+    use crate::dev::rp2::pins::FUNCSEL_NULL;
     use crate::dev::rp2::resetin::testkit as line;
 
     #[test]
@@ -1466,11 +1923,18 @@ mod tests {
     }
 
     fn board() -> Board {
+        board_with(|_| {})
+    }
+
+    /// [`board`], with whatever `more` maps beside the peripherals mapped
+    /// before ACCESSCTRL is given the space, as a machine file has it.
+    fn board_with(more: impl FnOnce(&mut crate::core::space::TopologyGuard<'_>)) -> Board {
         let space = Arc::new(AddressSpace::new("mem", 32));
         let dev = Sysctl::enforcing();
         let uart = Arc::new(Port::default());
         {
             let mut t = space.topology();
+            more(&mut t);
             t.map(Region::io("uart0", 0x4000, uart.clone()), UART0)
                 .unwrap();
             for base in [TIMER0, POWMAN, BOOTRAM, OTP_DATA, 0x4015_8000] {
@@ -1685,6 +2149,202 @@ mod tests {
         Device::reset(&restored.dev, ResetKind::Warm);
         assert_eq!(restored.states(UART0), [true, true, false, false]);
         assert_eq!(restored.states(POWMAN), [true, false, false, false]);
+    }
+
+    /// FORCE_CORE_NS exactly (§10.6.2): core 1 privileged is judged by
+    /// `NSP`, unprivileged by `NSP` and `NSU`, whatever state it is in.
+    #[test]
+    fn force_core_ns_judges_core_1_by_the_non_secure_bits() {
+        let b = board();
+        b.set(AC_FORCE_CORE_NS, AC_FORCE_CORE1);
+        // NSP only, no Secure bit: Secure core 1 reaches it, core 0 does not.
+        b.set(AC_UART0, AC_NSP | AC_CORE0 | AC_CORE1 | AC_DMA | AC_DBG);
+        assert!(b.reaches(UART0, SP.with_requester(CORE1)));
+        assert!(b.reaches(UART0, NSP.with_requester(CORE1)));
+        assert!(!b.reaches(UART0, SU.with_requester(CORE1)), "unprivileged needs NSU");
+        assert!(!b.reaches(UART0, SP));
+        b.set(AC_UART0, AC_NSP | AC_NSU | AC_CORE1);
+        assert!(b.reaches(UART0, SU.with_requester(CORE1)));
+        // An open destination stays unfiltered.
+        b.set(AC_UART0, 0xff);
+        assert_eq!(b.states(UART0), [true; 4]);
+    }
+
+    const ROM: u64 = 0x0000_0000;
+    const XIP: u64 = 0x1000_0000;
+    const SRAM: u64 = 0x2000_0000;
+    const DPRAM: u64 = 0x5010_0000;
+    const AC_ROM: u64 = 0x14;
+    const AC_XIP_MAIN: u64 = 0x18;
+    const AC_USBCTRL: u64 = 0x48;
+
+    /// [`board`] with the memories: the ROM, a flash window, the SRAM as
+    /// one RAM the way the catalog board maps it, the USB RAM.
+    fn memory_board() -> (Board, Arc<RamStore>) {
+        let store = Arc::new(RamStore::new(520 * 1024));
+        let b = board_with(|t| {
+            t.map(Region::ram("rom", Arc::new(RamStore::new(0x8000))), ROM)
+                .unwrap();
+            t.map(Region::ram("xip", Arc::new(RamStore::new(0x1000))), XIP)
+                .unwrap();
+            t.map(Region::ram("sram", Arc::clone(&store)), SRAM).unwrap();
+            t.map(Region::ram("dpram", Arc::new(RamStore::new(0x1000))), DPRAM)
+                .unwrap();
+        });
+        (b, store)
+    }
+
+    #[test]
+    fn the_memories_are_filtered_and_open_ones_cost_nothing() {
+        let (b, store) = memory_board();
+        for addr in [ROM, XIP, SRAM, SRAM + 0x8_1ffc] {
+            assert_eq!(b.states(addr), [true; 4]);
+        }
+        // Open: no filter at all on the RAM's mapping, so it is host memory.
+        let t = b.space.topology();
+        let sram = t.mappings().find(|(_, m)| m.base == SRAM).unwrap().0;
+        assert_eq!(t.masters_of(sram), Some(Masters::ALL));
+        drop(t);
+        // The USB RAM is USBCTRL's, which resets Secure-only.
+        assert_eq!(b.states(DPRAM), [true, true, false, false]);
+        b.set(AC_USBCTRL, 0xff);
+        assert_eq!(b.states(DPRAM), [true; 4]);
+        // The ROM and XIP to Secure code only, XIP to no processor.
+        b.set(AC_ROM, 0xfc);
+        assert_eq!(b.states(ROM), [true, true, false, false]);
+        b.set(AC_XIP_MAIN, 0xff & !(AC_CORE0 | AC_CORE1));
+        assert!(!b.reaches(XIP, SP));
+        assert!(b.reaches(XIP, SP.with_requester(DMA)));
+
+        // Every SRAM bank alike: the one mapping is filtered.
+        for bank in 0..10 {
+            b.set(AC_SRAM0 + 4 * bank, 0xfc);
+        }
+        assert_eq!(b.states(SRAM + 0x4_0010), [true, true, false, false]);
+        assert_eq!(b.space.topology().mappings().filter(|(_, m)| m.base >= SRAM && m.base < SRAM + 0x10_0000).count(), 1);
+        for bank in 0..10 {
+            b.set(AC_SRAM0 + 4 * bank, 0xff);
+        }
+        assert_eq!(b.states(SRAM + 0x4_0010), [true; 4]);
+
+        // SRAM5 Secure-only: every fourth word of the second striped group,
+        // from the second (address bits 3:2 = 1), and nothing else.
+        b.set(AC_SRAM0 + 4 * 5, 0xfc);
+        store.write_at(0x4_0014, &0x1234_5678u32.to_le_bytes()).unwrap();
+        assert_eq!(b.states(SRAM + 0x4_0014), [true, true, false, false]);
+        assert_eq!(b.states(SRAM + 0x4_0024), [true, true, false, false]);
+        assert_eq!(b.states(SRAM + 0x4_0010), [true; 4]);
+        assert_eq!(b.states(SRAM + 0x4_0018), [true; 4]);
+        assert_eq!(b.states(SRAM + 0x0_0014), [true; 4], "SRAM1 is not SRAM5");
+        assert_eq!(b.states(SRAM + 0x8_0000), [true; 4]);
+        // The same store behind it.
+        assert_eq!(b.space.read(SRAM + 0x4_0014, Width::U32, SP), Ok(0x1234_5678));
+        b.space.write(SRAM + 0x4_0010, Width::U32, 0xabcd, NSU).unwrap();
+        assert_eq!(store.read_value(0x4_0010, Width::U32, crate::core::Endian::Little), Ok(0xabcd));
+        // A doubleword across the bank boundary asks both banks.
+        assert!(b.space.read(SRAM + 0x4_0010, Width::U64, NSP).is_err());
+        assert!(b.space.read(SRAM + 0x4_0010, Width::U64, SP).is_ok());
+        // SRAM8 alone.
+        b.set(AC_SRAM0 + 4 * 8, 0xb8);
+        assert_eq!(b.states(SRAM + 0x8_0ffc), [true, false, false, false]);
+        assert_eq!(b.states(SRAM + 0x8_1000), [true; 4]);
+        // Opened again, nothing is laid over the SRAM any more.
+        b.set(AC_CFGRESET, 1);
+        assert_eq!(b.space.topology().mappings().filter(|(_, m)| m.base >= SRAM && m.base < SRAM + 0x10_0000).count(), 1);
+        assert_eq!(b.states(SRAM + 0x4_0014), [true; 4]);
+    }
+
+    #[test]
+    fn gpio_nsmask_and_force_core_ns_reach_the_pin_banks() {
+        let b = board();
+        let (bank0, qspi) = (PinBank::bank0(30), PinBank::qspi());
+        assert!(!b.dev.attach_banks(Arc::clone(&qspi), Arc::clone(&bank0)));
+        assert!(b.dev.attach_banks(Arc::clone(&bank0), Arc::clone(&qspi)));
+        // No password: the two mask registers are the exception.
+        let regs = Aliased(Arc::clone(&b.dev.regs));
+        regs.write(AC_GPIO_NSMASK0, &0x8000_0003u32.to_le_bytes(), SP)
+            .unwrap();
+        regs.write(AC_GPIO_NSMASK1, &0xc000_0005u32.to_le_bytes(), SP)
+            .unwrap();
+        assert_eq!(bank0.ns_mask(), 0x5_8000_0003);
+        assert_eq!(qspi.ns_mask(), 0xc0);
+        let core1 = SP.with_requester(CORE1);
+        assert!(!bank0.non_secure(core1));
+        b.set(AC_FORCE_CORE_NS, AC_FORCE_CORE1);
+        assert!(bank0.non_secure(core1) && qspi.non_secure(core1));
+        assert!(!bank0.non_secure(SP));
+        assert!(bank0.non_secure(NSU));
+        b.set(AC_CFGRESET, 1);
+        assert_eq!(bank0.ns_mask() | qspi.ns_mask(), 0);
+        assert!(bank0.non_secure(core1), "CFGRESET spares FORCE_CORE_NS");
+    }
+
+    /// §10.6.2.2: a peripheral Non-secure code cannot reach is the null
+    /// function on a Non-secure pin, and `RESETS` follows the filters.
+    #[test]
+    fn a_secure_peripheral_is_the_null_function_on_a_non_secure_pin() {
+        use crate::dev::rp2::alias::RegBlock;
+        use crate::dev::rp2::resets::{RESETS_NS, Resets};
+        let b = board();
+        let (bank0, qspi) = (PinBank::bank0(30), PinBank::qspi());
+        assert!(b.dev.attach_banks(Arc::clone(&bank0), Arc::clone(&qspi)));
+        let resets = Resets::default();
+        let Some(crate::core::device::Export::Opaque(ns)) = resets.export(RESETS_NS) else {
+            panic!("the reset controller publishes its Non-secure view")
+        };
+        b.dev.attach_resets(ns.downcast::<NsAccess>().unwrap());
+        let ctrl = |n: u64| bank0.read_reg(n * 8 + 4, SP).unwrap() & 0x1f;
+        let select = |n: u64, f: u32| {
+            bank0
+                .write_reg(n * 8 + 4, f, AliasOp::Write, SP)
+                .unwrap()
+        };
+        // GPIO0 on UART0 (F2) while it is Secure; then granted: nulled.
+        select(0, 2);
+        assert_eq!(ctrl(0), 2);
+        let regs = Aliased(Arc::clone(&b.dev.regs));
+        regs.write(AC_GPIO_NSMASK0, &1u32.to_le_bytes(), SP).unwrap();
+        assert_eq!(ctrl(0), FUNCSEL_NULL);
+        select(0, 2);
+        assert_eq!(ctrl(0), FUNCSEL_NULL, "and cannot be selected again");
+        select(0, 5);
+        assert_eq!(ctrl(0), 5, "the SIO always can");
+        // UART0 opened to Non-secure, privileged code: it can be selected,
+        // and its RESETS bit is Non-secure code's.
+        b.set(AC_UART0, 0xfe);
+        select(0, 2);
+        assert_eq!(ctrl(0), 2);
+        let nsp_resets = |offset| {
+            let mut w = [0u8; 4];
+            resets_ops(&resets).read(offset, &mut w, NSP).unwrap();
+            u32::from_le_bytes(w)
+        };
+        // UART0's bit, and SYSINFO's, open to everybody from reset.
+        assert_eq!(nsp_resets(0), 1 << 26 | 1 << 21);
+        let mut w = [0u8; 4];
+        resets_ops(&resets).read(0, &mut w, NSU).unwrap();
+        assert_eq!(u32::from_le_bytes(w), 1 << 21, "UART0 has no NSU");
+        // A Non-secure write of zero releases those two alone.
+        resets_ops(&resets)
+            .write(0, &0u32.to_le_bytes(), NSP)
+            .unwrap();
+        resets_ops(&resets).read(0, &mut w, SP).unwrap();
+        assert_eq!(u32::from_le_bytes(w), ((1 << 29) - 1) & !(1 << 26 | 1 << 21));
+        // UART0 shut again: the selection goes to the null function.
+        b.set(AC_UART0, 0xfc);
+        assert_eq!(ctrl(0), FUNCSEL_NULL);
+        // A pin Secure code keeps may select anything.
+        select(1, 2);
+        assert_eq!(ctrl(1), 2);
+    }
+
+    /// The register block behind `rp.resets`' region.
+    fn resets_ops(resets: &crate::dev::rp2::resets::Resets) -> Arc<dyn MemOps> {
+        let region = resets.region("").unwrap();
+        let RegionKind::Io(ops) = region.kind() else {
+            unreachable!("a register block")
+        };
+        Arc::clone(ops)
     }
 
     /// Without a space the registers are what they always were.

@@ -152,7 +152,11 @@ impl Board {
         self.machine
             .space("mem")
             .expect("the memory space")
-            .read(addr, Width::U32, MemAttrs::DEFAULT)
+            .read(
+                addr,
+                Width::U32,
+                MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+            )
             .unwrap_or_else(|e| panic!("{addr:#x}: {e:?}")) as u32
     }
 

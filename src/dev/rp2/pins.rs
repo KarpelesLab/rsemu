@@ -226,9 +226,9 @@ use core::fmt;
 use crate::core::device::{Device, DeviceClass, Export, ExportId, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::sched::{LazyHandle, LazyLink};
-use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
+use crate::core::space::{MemAttrs, MemResult, Region, RegionRef, RequesterId};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Drive, FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
@@ -756,9 +756,22 @@ impl State {
         pending
     }
 
-    /// The three interrupt outputs: processor 0, processor 1, dormant wake.
-    fn irq_lines(&self, groups: usize, pins: usize) -> [bool; 3] {
-        [0, 1, 2].map(|dest| (0..groups).any(|g| self.ints(dest, g, pins) != 0))
+    /// The interrupt outputs, in [`IRQ_OUTPUTS`] order: processor 0,
+    /// processor 1 and dormant wake for the pins Secure code has, then
+    /// processor 0 and 1 for the pins granted to Non-secure code (`ns`):
+    /// "Interrupts for this GPIO are routed to the Non-secure GPIO
+    /// interrupts, `IO_IRQ_BANK0_NS` and `IO_IRQ_QSPI_NS`, rather than the
+    /// default Secure interrupts" (§10.6.1). Dormant wake is one signal.
+    fn irq_lines(&self, groups: usize, pins: usize, ns: u64) -> [bool; IRQ_OUTPUTS] {
+        let s0 = self.summary(0, groups, pins);
+        let s1 = self.summary(1, groups, pins);
+        [
+            s0 & !ns != 0,
+            s1 & !ns != 0,
+            (0..groups).any(|g| self.ints(2, g, pins) != 0),
+            s0 & ns != 0,
+            s1 & ns != 0,
+        ]
     }
 }
 
@@ -772,7 +785,7 @@ struct Inner {
     /// connected, or announced.
     dirty: u64,
     /// What each interrupt output was last told; `None` forces a drive.
-    irq_driven: [Option<bool>; 3],
+    irq_driven: [Option<bool>; IRQ_OUTPUTS],
     /// The peripheral functions devices have claimed. Their words are those
     /// devices' outputs, so this is not guest state of the bank's.
     ports: Vec<Arc<PinFunction>>,
@@ -847,6 +860,10 @@ struct Outside {
     pulled_up: AtomicU64,
 }
 
+/// How many interrupt outputs a bank has: `irq0`, `irq1`, `dormant_wake`,
+/// `irq_ns0`, `irq_ns1`.
+const IRQ_OUTPUTS: usize = 5;
+
 /// One bank of pins: pads, mux, isolation latches and interrupt logic. See
 /// the module documentation.
 pub struct PinBank {
@@ -858,8 +875,19 @@ pub struct PinBank {
     out: Mutex<Vec<Option<WireSource>>>,
     /// One bit per pin whose wire is a net that resolves itself.
     resolved: AtomicU64,
-    /// `irq0`, `irq1`, `dormant_wake`.
-    irq: Mutex<[Option<WireSource>; 3]>,
+    /// `irq0`, `irq1`, `dormant_wake`, `irq_ns0`, `irq_ns1`.
+    irq: Mutex<[Option<WireSource>; IRQ_OUTPUTS]>,
+    /// The pins `ACCESSCTRL.GPIO_NSMASK0/1` grant to Non-secure code, in
+    /// this bank's pin order ([`PinBank::set_security`]). Derived: the
+    /// registers are ACCESSCTRL's, which pushes them here.
+    ns_mask: AtomicU64,
+    /// The requester `FORCE_CORE_NS` makes Non-secure, or
+    /// [`RequesterId::ANONYMOUS`].
+    forced: AtomicU32,
+    /// Per pin, one bit per `FUNCSEL` value whose peripheral Non-secure
+    /// code may not reach ([`PinBank::set_ns_functions`]). Derived, like
+    /// `ns_mask`.
+    ns_denied: [AtomicU32; MAX_PINS],
     outside: Outside,
     /// The peripherals watching the pins. Cloned out before any is called.
     watches: Mutex<Vec<Watch>>,
@@ -923,13 +951,16 @@ impl PinBank {
                     state: State::power_on(&resets),
                     driven: [Drive::HiZ; MAX_PINS],
                     dirty: u64::MAX,
-                    irq_driven: [None; 3],
+                    irq_driven: [None; IRQ_OUTPUTS],
                     ports: Vec::new(),
                 },
             ),
             out: Mutex::with_rank(LockRank::WIRE, (0..MAX_PINS).map(|_| None).collect()),
             resolved: AtomicU64::new(0),
-            irq: Mutex::with_rank(LockRank::LEAF, [None, None, None]),
+            irq: Mutex::with_rank(LockRank::LEAF, [const { None }; IRQ_OUTPUTS]),
+            ns_mask: AtomicU64::new(0),
+            forced: AtomicU32::new(RequesterId::ANONYMOUS.0),
+            ns_denied: [const { AtomicU32::new(0) }; MAX_PINS],
             outside: Outside::default(),
             watches: Mutex::with_rank(LockRank::LEAF, Vec::new()),
             io_reset: ResetInput::new(),
@@ -973,6 +1004,155 @@ impl PinBank {
     #[must_use]
     pub fn shape(&self) -> Shape {
         self.shape
+    }
+
+    // -- the Non-secure view (§10.6.1) ------------------------------------
+
+    /// Grant the pins in `ns_mask` (this bank's pin order) to Non-secure
+    /// code, and say which master, if any, `FORCE_CORE_NS` makes Non-secure.
+    /// What `rp.accessctrl` does whenever `GPIO_NSMASK0/1` or
+    /// `FORCE_CORE_NS` move. The interrupt outputs follow at once.
+    pub fn set_security(&self, ns_mask: u64, forced: RequesterId) {
+        let old = self.ns_mask.swap(ns_mask, Ordering::AcqRel);
+        self.forced.store(forced.0, Ordering::Release);
+        if old != ns_mask {
+            self.drive_irqs();
+            self.null_denied();
+        }
+    }
+
+    /// Say, per pin, which `FUNCSEL` values select a peripheral that
+    /// Non-secure code may not reach (bit `f` of `denied[n]`). On a pin
+    /// granted to Non-secure code such a function "can not be selected ...
+    /// Attempting to select such a peripheral will select the null function
+    /// (0x1f) instead", and one already selected there is changed to it
+    /// (§10.6.1, §10.6.2.2). What `rp.accessctrl` pushes whenever a bus
+    /// access register moves.
+    pub fn set_ns_functions(&self, denied: &[u32; MAX_PINS]) {
+        let mut moved = false;
+        for (slot, value) in self.ns_denied.iter().zip(denied) {
+            moved |= slot.swap(*value, Ordering::AcqRel) != *value;
+        }
+        if moved {
+            self.null_denied();
+        }
+    }
+
+    /// `ctrl` with the null function in place of one Non-secure pin `n` may
+    /// not select.
+    fn allowed_ctrl(&self, n: usize, ctrl: u32) -> u32 {
+        let denied = self.ns_denied[n].load(Ordering::Acquire);
+        if self.ns_mask() >> n & 1 != 0 && denied >> (ctrl & 0x1f) & 1 != 0 {
+            (ctrl & !0x1f) | FUNCSEL_NULL
+        } else {
+            ctrl
+        }
+    }
+
+    /// Move every Non-secure pin whose function it may not have to the null
+    /// function, as a `CTRL` write would.
+    fn null_denied(&self) {
+        let pending = {
+            let inner = self.inner.lock();
+            (0..self.shape.decoded).any(|n| {
+                let ctrl = inner.state.ctrl[n];
+                self.allowed_ctrl(n, ctrl) != ctrl
+            })
+        };
+        if pending {
+            self.change_mux(|bank, ctrl| {
+                for (n, word) in ctrl.iter_mut().enumerate().take(bank.shape.decoded) {
+                    *word = bank.allowed_ctrl(n, *word);
+                }
+            });
+        }
+    }
+
+    /// Change the function mux with `f`, and everything that follows from
+    /// it: whoever drives a pin catches up first and hears of it after, the
+    /// pins are recomputed, a waveform switched through or away is placed.
+    fn change_mux(&self, f: impl FnOnce(&PinBank, &mut [u32; MAX_PINS])) {
+        let watchers = self.watchers();
+        for watch in &watchers {
+            if let Some(client) = watch.client.upgrade() {
+                client.before_mux_change();
+            }
+        }
+        {
+            let mut inner = self.inner.lock();
+            f(self, &mut inner.state.ctrl);
+            self.reselect(&inner);
+        }
+        self.refresh(true);
+        for watch in &watchers {
+            if let Some(client) = watch.client.upgrade() {
+                client.after_mux_change();
+            }
+        }
+        // A waveform the mux has just switched through, or away.
+        self.rewave(Some(true));
+    }
+
+    /// The pins granted to Non-secure code.
+    #[inline]
+    #[must_use]
+    pub fn ns_mask(&self) -> u64 {
+        self.ns_mask.load(Ordering::Acquire)
+    }
+
+    /// Whether an access with these attributes is a Non-secure one to this
+    /// chip: made in Non-secure state (on RISC-V, U-mode), or by the core
+    /// `FORCE_CORE_NS` makes Non-secure. A debugger is judged by the
+    /// security attribute it presents (§3.1.1, "Debug access").
+    #[inline]
+    #[must_use]
+    pub fn non_secure(&self, attrs: MemAttrs) -> bool {
+        if !attrs.secure {
+            return true;
+        }
+        let forced = self.forced.load(Ordering::Relaxed);
+        !attrs.debug && forced != RequesterId::ANONYMOUS.0 && attrs.requester.0 == forced
+    }
+
+    /// The pins an access with these attributes may see and change: every
+    /// one for Secure code, the granted ones for Non-secure.
+    #[inline]
+    #[must_use]
+    pub fn visible(&self, attrs: MemAttrs) -> u64 {
+        if self.non_secure(attrs) {
+            self.ns_mask()
+        } else {
+            u64::MAX
+        }
+    }
+
+    /// Recompute and drive the interrupt outputs alone, with no lock held:
+    /// what moving a pin between the Secure and the Non-secure lines needs.
+    fn drive_irqs(&self) {
+        if self.restoring.load(Ordering::Acquire) {
+            return;
+        }
+        let mut todo = [None; IRQ_OUTPUTS];
+        {
+            let mut inner = self.inner.lock();
+            let lines = inner
+                .state
+                .irq_lines(self.shape.groups, self.pins, self.ns_mask());
+            for (i, line) in lines.into_iter().enumerate() {
+                if inner.irq_driven[i] != Some(line) {
+                    inner.irq_driven[i] = Some(line);
+                    todo[i] = Some(line);
+                }
+            }
+        }
+        if todo.iter().any(Option::is_some) {
+            let irq = self.irq.lock().clone();
+            for (source, line) in irq.iter().zip(todo) {
+                if let (Some(source), Some(line)) = (source, line) {
+                    source.set(Level::from_bool(line));
+                }
+            }
+        }
     }
 
     fn pin_mask(&self) -> u64 {
@@ -1054,7 +1234,7 @@ impl PinBank {
         let wire_level = self.outside.level.load(Ordering::Acquire);
         let pulled_up = self.outside.pulled_up.load(Ordering::Acquire);
 
-        let mut todo: [Option<bool>; 3] = [None; 3];
+        let mut todo: [Option<bool>; IRQ_OUTPUTS] = [None; IRQ_OUTPUTS];
         let (inputs, moved) = {
             let mut inner = self.inner.lock();
             let state = &mut inner.state;
@@ -1102,7 +1282,9 @@ impl PinBank {
                 put(&mut state.to_peri, peri);
                 put(&mut state.irq_levels, irq);
             }
-            let lines = inner.state.irq_lines(self.shape.groups, self.pins);
+            let lines = inner
+                .state
+                .irq_lines(self.shape.groups, self.pins, self.ns_mask());
             for (cpu, line) in lines.into_iter().enumerate() {
                 if inner.irq_driven[cpu] != Some(line) {
                     inner.irq_driven[cpu] = Some(line);
@@ -1635,7 +1817,7 @@ impl PinBank {
             let mut inner = self.inner.lock();
             inner.state = State::power_on(&self.pad_reset);
             inner.dirty = u64::MAX;
-            inner.irq_driven = [None; 3];
+            inner.irq_driven = [None; IRQ_OUTPUTS];
             self.reselect(&inner);
         }
         self.reobserve();
@@ -1846,7 +2028,7 @@ impl PinBank {
                 inner.driven[n] = inner.state.drive(n, hand, pulled_up & bit != 0);
             }
             inner.dirty = 0;
-            let lines = inner.state.irq_lines(groups, self.pins);
+            let lines = inner.state.irq_lines(groups, self.pins, self.ns_mask());
             inner.irq_driven = lines.map(Some);
             (inner.driven, lines)
         };
@@ -1890,6 +2072,9 @@ impl PinBank {
         self.reobserve();
         self.rewave(None);
         self.restoring.store(false, Ordering::Release);
+        // Which pins are Non-secure is ACCESSCTRL's, restored beside this
+        // bank in either order: the lines it splits are driven again.
+        self.drive_irqs();
     }
 
     #[cfg(test)]
@@ -1915,7 +2100,7 @@ impl RegBlock for PinBank {
         if !attrs.debug {
             self.lazy.sync(self.tick.load(Ordering::Relaxed));
         }
-        let result = self.write_register(offset, wdata, op);
+        let result = self.write_register(offset, wdata, op, attrs);
         self.lazy.settle(self.next_event_tick());
         result
     }
@@ -1932,8 +2117,12 @@ impl PinBank {
             self.shape.groups,
             self.shape.summary_words,
         );
+        let visible = self.visible(attrs);
         if offset < (decoded as u64) * 8 {
             let n = (offset / 8) as usize;
+            if visible & (1 << n) == 0 {
+                return Ok(0);
+            }
             if !offset.is_multiple_of(8) {
                 return Ok(self.inner.lock().state.ctrl[n]);
             }
@@ -1970,15 +2159,20 @@ impl PinBank {
         // The summaries: per destination, Secure words then Non-secure.
         if index < 3 * 2 * words {
             let (dest, rest) = (index / (2 * words), index % (2 * words));
-            if rest >= words {
-                // Non-secure: no pin is assigned to it.
-                return Ok(0);
-            }
-            return Ok((state.summary(dest, groups, self.pins) >> (32 * rest)) as u32);
+            // Secure words, then Non-secure: each pin is in the one its
+            // `GPIO_NSMASK` bit puts it in.
+            let ns = self.ns_mask();
+            let (words_of, word) = if rest >= words {
+                (ns, rest - words)
+            } else {
+                (!ns, rest)
+            };
+            let pending = state.summary(dest, groups, self.pins) & words_of & visible;
+            return Ok((pending >> (32 * word)) as u32);
         }
         index -= 3 * 2 * words;
         if index < groups {
-            return Ok(state.intr(index, self.pins));
+            return Ok(state.intr(index, self.pins) & nibble_mask(visible, index));
         }
         index -= groups;
         let (dest, rest) = (index / (3 * groups), index % (3 * groups));
@@ -1986,45 +2180,32 @@ impl PinBank {
             return Ok(0);
         }
         let group = rest % groups;
-        Ok(match rest / groups {
-            0 => state.inte[dest][group],
-            1 => state.intf[dest][group],
-            _ => state.ints(dest, group, self.pins),
-        })
+        Ok(nibble_mask(visible, group)
+            & match rest / groups {
+                0 => state.inte[dest][group],
+                1 => state.intf[dest][group],
+                _ => state.ints(dest, group, self.pins),
+            })
     }
 
-    fn write_register(&self, offset: u64, wdata: u32, op: AliasOp) -> MemResult {
+    fn write_register(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
+        let visible = self.visible(attrs);
         let (decoded, groups, words) = (
             self.shape.decoded,
             self.shape.groups,
             self.shape.summary_words,
         );
         if offset < (decoded as u64) * 8 {
-            if offset.is_multiple_of(8) {
+            // A pin not granted to Non-secure code: its `CTRL` "is
+            // read-only zero" to it (§10.6.1).
+            if offset.is_multiple_of(8) || visible & (1 << (offset / 8)) == 0 {
                 return Ok(());
             }
-            // The mux may move a pin between functions: let whoever drives
-            // one bring its output up to date first, and tell it afterwards.
-            let watchers = self.watchers();
-            for watch in &watchers {
-                if let Some(client) = watch.client.upgrade() {
-                    client.before_mux_change();
-                }
-            }
-            {
-                let mut inner = self.inner.lock();
-                let n = (offset / 8) as usize;
-                inner.state.ctrl[n] = op.apply(inner.state.ctrl[n], wdata) & CTRL_MASK;
-                self.reselect(&inner);
-            }
-            self.refresh(true);
-            for watch in &watchers {
-                if let Some(client) = watch.client.upgrade() {
-                    client.after_mux_change();
-                }
-            }
-            // A waveform the mux has just switched through, or away.
-            self.rewave(Some(true));
+            // The mux may move a pin between functions.
+            let n = (offset / 8) as usize;
+            self.change_mux(|bank, ctrl| {
+                ctrl[n] = bank.allowed_ctrl(n, op.apply(ctrl[n], wdata) & CTRL_MASK);
+            });
             return Ok(());
         }
         let mut enables = false;
@@ -2036,6 +2217,7 @@ impl PinBank {
                 let Some(index) = index.checked_sub(3 * 2 * words) else {
                     return Ok(());
                 };
+                let nibbles = nibble_mask(visible, index % groups);
                 if index < groups {
                     // `INTR`: the edge bits are write-one-to-clear, and the
                     // ones are the data whichever alias carried them — the
@@ -2046,7 +2228,7 @@ impl PinBank {
                         if n >= self.pins {
                             break;
                         }
-                        let events = wdata >> (k * 4);
+                        let events = (wdata & nibbles) >> (k * 4);
                         if events & 0b0100 != 0 {
                             state.edge_low &= !(1 << n);
                         }
@@ -2067,7 +2249,7 @@ impl PinBank {
                         _ => return Ok(()),
                     };
                     let old = *slot;
-                    *slot = op.apply(*slot, wdata);
+                    *slot = (op.apply(old, wdata) & nibbles) | (old & !nibbles);
                     enables = rest / groups == 0 && *slot != old;
                 }
             } else {
@@ -2085,6 +2267,18 @@ impl PinBank {
         self.refresh(true);
         Ok(())
     }
+}
+
+/// The four-bit fields of interrupt register word `group` that belong to
+/// the pins in `pins`.
+fn nibble_mask(pins: u64, group: usize) -> u32 {
+    let mut mask = 0u32;
+    for k in 0..8 {
+        if pins >> (group * 8 + k) & 1 != 0 {
+            mask |= 0xf << (k * 4);
+        }
+    }
+    mask
 }
 
 /// The IO block's `RESETS` line.
@@ -2161,7 +2355,9 @@ impl IoBank {
         if port == DORMANT_WAKE_PIN {
             return Some(2);
         }
-        port_index(port, "irq", 2).map(|n| n as usize)
+        port_index(port, "irq", 2)
+            .map(|n| n as usize)
+            .or_else(|| port_index(port, "irq_ns", 2).map(|n| 3 + n as usize))
     }
 }
 
@@ -2381,7 +2577,13 @@ pub(crate) mod testkit {
         wire
     }
 
-    pub(crate) const A: MemAttrs = MemAttrs::DEFAULT;
+    /// What firmware presents: Secure, privileged. A Non-secure access sees
+    /// only the pins `GPIO_NSMASK` grants.
+    pub(crate) const A: MemAttrs = MemAttrs {
+        secure: true,
+        privileged: true,
+        ..MemAttrs::DEFAULT
+    };
 
     /// `gpio_set_function(n, funcsel)`: input enabled, output not disabled,
     /// the function selected, isolation off.
@@ -2994,6 +3196,53 @@ mod tests {
             "an RP2350A has 30"
         );
         assert!(Device::sink(&io, "gpio09", &[]).is_none());
+    }
+
+    #[test]
+    fn a_non_secure_pin_is_its_own_and_interrupts_on_its_own_line() {
+        let io = io_bank0::with_pins(30);
+        let bank = io.bank();
+        let (irq1, ns1) = (probe(&io, "irq1"), probe(&io, "irq_ns1"));
+        sio_pin(bank, 15);
+        sio_pin(bank, 14);
+        let nsp = A.with_secure(false);
+        let events = 0b1100u32 << (4 * (15 % 8));
+        let (intr1, inte1) = (INTR0 + 4, PROC1_INTE0 + 4);
+        alias(&**bank, inte1, AliasOp::Set, events | events >> 4);
+        // Nothing granted: Non-secure code sees zeros and changes nothing.
+        assert_eq!(bank.read_reg(15 * 8 + 4, nsp).unwrap(), 0);
+        bank.write_reg(15 * 8 + 4, 0x1f, AliasOp::Write, nsp)
+            .unwrap();
+        assert_eq!(rd(&**bank, 15 * 8 + 4) & 0x1f, FUNCSEL_SIO);
+        assert_eq!(bank.read_reg(inte1, nsp).unwrap(), 0);
+        // GPIO15 granted: its fields are Non-secure code's, its edges are
+        // on IO_IRQ_BANK0_NS and in the Non-secure summary.
+        bank.set_security(1 << 15, RequesterId::ANONYMOUS);
+        assert_eq!(bank.read_reg(15 * 8 + 4, nsp).unwrap() & 0x1f, FUNCSEL_SIO);
+        assert_eq!(bank.read_reg(14 * 8 + 4, nsp).unwrap(), 0);
+        assert_eq!(bank.read_reg(inte1, nsp).unwrap(), events);
+        bank.set_external(15, Some(true));
+        bank.set_external(14, Some(true));
+        assert!(ns1.high() && irq1.high());
+        assert_eq!(rd(&**bank, 0x210), 1 << 14, "IRQSUMMARY_PROC1_SECURE0");
+        assert_eq!(rd(&**bank, 0x218), 1 << 15, "IRQSUMMARY_PROC1_NONSECURE0");
+        assert_eq!(bank.read_reg(0x210, nsp).unwrap(), 0);
+        // Non-secure code acknowledges its pin and cannot touch GPIO14's.
+        bank.write_reg(intr1, u32::MAX, AliasOp::Write, nsp)
+            .unwrap();
+        assert!(!ns1.high() && irq1.high());
+        assert_eq!(rd(&**bank, intr1) & (0b1100 << 24), 0b1000 << 24);
+        // Taking the grant back moves the pin to the Secure line.
+        bank.set_external(15, Some(false));
+        assert!(ns1.high());
+        bank.set_security(0, RequesterId::ANONYMOUS);
+        assert!(!ns1.high());
+        assert_eq!(rd(&**bank, 0x210), 1 << 14 | 1 << 15);
+        // FORCE_CORE_NS: the named core is Non-secure to the bank.
+        let core1 = A.with_requester(RequesterId(12));
+        bank.set_security(0, RequesterId(12));
+        assert!(bank.non_secure(core1) && !bank.non_secure(A));
+        assert_eq!(bank.read_reg(15 * 8 + 4, core1).unwrap(), 0);
     }
 
     #[test]

@@ -1,22 +1,33 @@
 use super::*;
+use crate::core::space::RegionKind;
 use crate::core::wire::Pull;
 use crate::dev::rp2::alias::RegBlock;
 use crate::dev::rp2::pins::testkit::{probe, resolved_net};
 use crate::dev::rp2::pins::{IoBank, PAD_IE, PAD_ISO, PAD_OD, PAD_PDE, PAD_PUE};
 use crate::dev::rp2::{io_bank0, io_qspi, pads};
 
+/// What firmware on a core presents in Secure, privileged state.
+const SP: MemAttrs = MemAttrs {
+    secure: true,
+    privileged: true,
+    ..MemAttrs::DEFAULT
+};
 const CORE0: MemAttrs = MemAttrs {
     requester: RequesterId(11),
-    ..MemAttrs::DEFAULT
+    ..SP
 };
 const CORE1: MemAttrs = MemAttrs {
     requester: RequesterId(12),
-    ..MemAttrs::DEFAULT
+    ..SP
 };
 const DEBUG: MemAttrs = MemAttrs {
     debug: true,
     ..CORE1
 };
+
+/// An offset with this in it is reached through region `ns`, the
+/// Non-secure mirror.
+const NS: u64 = 1 << 32;
 
 const GPIO_OUT_SET: u64 = 0x018;
 const GPIO_OUT_CLR: u64 = 0x020;
@@ -33,12 +44,35 @@ fn sio() -> Sio {
     sio
 }
 
+/// The register block an offset is reached through: region `regs`, or
+/// `ns` for an offset with [`NS`] in it.
+fn ops_of(sio: &Sio, offset: u64) -> (Arc<dyn MemOps>, u64) {
+    let name = if offset & NS != 0 { "ns" } else { "regs" };
+    let region = Device::region(sio, name).unwrap();
+    let RegionKind::Io(ops) = region.kind() else {
+        unreachable!("both are register blocks")
+    };
+    (Arc::clone(ops), offset & !NS)
+}
+
+fn try_rd(sio: &Sio, offset: u64, attrs: MemAttrs) -> MemResult<u32> {
+    let (ops, offset) = ops_of(sio, offset);
+    let mut b = [0u8; 4];
+    ops.read(offset, &mut b, attrs)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn try_wr(sio: &Sio, offset: u64, value: u32, attrs: MemAttrs) -> MemResult {
+    let (ops, offset) = ops_of(sio, offset);
+    ops.write(offset, &value.to_le_bytes(), attrs)
+}
+
 fn rd(sio: &Sio, offset: u64, attrs: MemAttrs) -> u32 {
-    sio.regs.read_reg(offset, attrs)
+    try_rd(sio, offset, attrs).expect("a register read")
 }
 
 fn wr(sio: &Sio, offset: u64, value: u32, attrs: MemAttrs) {
-    sio.regs.write_reg(offset, value, attrs);
+    try_wr(sio, offset, value, attrs).expect("a register write");
 }
 
 #[test]
@@ -456,7 +490,9 @@ fn the_timer_is_not_here_and_the_rest_is_storage() {
     assert!(Sio::pin("mtimecmp_irq0").is_none());
 
     wr(&sio, PERI_NONSEC, 0xffff_ffff, CORE0);
-    assert_eq!(rd(&sio, PERI_NONSEC, CORE1), 0x23);
+    assert_eq!(rd(&sio, PERI_NONSEC, CORE0), 0x23);
+    assert_eq!(rd(&sio, PERI_NONSEC, CORE1), 0, "one register per core");
+    wr(&sio, PERI_NONSEC, 0, CORE0);
     wr(&sio, RISCV_SOFTIRQ, 0x3, CORE0);
     assert_eq!(rd(&sio, RISCV_SOFTIRQ, CORE0), 0x303);
     wr(&sio, RISCV_SOFTIRQ, 0x100, CORE0);
@@ -651,7 +687,11 @@ fn busy(sio: &Sio) {
     wr(sio, FIFO_WR, 0xabcd, CORE1);
     rd(sio, SPINLOCK0 + 12, CORE0);
     wr(sio, DOORBELL_OUT_SET, 0x42, CORE1);
-    wr(sio, PERI_NONSEC, 0x21, CORE0);
+    wr(sio, PERI_NONSEC, 0x22, CORE0);
+    // The Non-secure bank, through the mirror.
+    wr(sio, NS + FIFO_WR, 0x5a5a, CORE1);
+    wr(sio, NS + DOORBELL_OUT_SET, 0x3, CORE0);
+    rd(sio, NS + SPINLOCK0 + 4, CORE1);
     wr(sio, RISCV_SOFTIRQ, 2, CORE0);
     wr(sio, TMDS_CTRL, 0x123, CORE1);
     wr(sio, INTERP1 + ACCUM1, 0xdead_beef, CORE1);
@@ -700,4 +740,104 @@ fn the_class_validates_its_properties() {
     assert!(dev.region("regs").is_some());
     assert!(Sio::pin("fifo_irq2").is_none());
     assert_eq!(Sio::pin("softirq1"), Some(5));
+}
+
+// -- the Non-secure SIO ------------------------------------------------------
+
+/// What Non-secure code on a core presents: not Secure, privileged.
+fn ns(attrs: MemAttrs) -> MemAttrs {
+    attrs.with_secure(false)
+}
+
+#[test]
+fn the_non_secure_bank_has_mailboxes_doorbells_and_spinlocks_of_its_own() {
+    let sio = sio();
+    let (fifo_ns1, bell_ns0) = (probe(&sio, "fifo_irq_ns1"), probe(&sio, "bell_irq_ns0"));
+    let fifo1 = probe(&sio, "fifo_irq1");
+    // Non-secure core 0 to Non-secure core 1: the Secure side sees nothing.
+    wr(&sio, FIFO_WR, 0x1234, ns(CORE0));
+    assert!(fifo_ns1.high() && !fifo1.high());
+    assert_eq!(rd(&sio, FIFO_ST, CORE1) & FIFO_ST_VLD, 0);
+    assert_eq!(rd(&sio, FIFO_ST, ns(CORE1)) & FIFO_ST_VLD, FIFO_ST_VLD);
+    // Secure code reads the same word through the mirror.
+    assert_eq!(rd(&sio, NS + FIFO_RD, CORE1), 0x1234);
+    assert!(!fifo_ns1.high());
+    // A spinlock held in one bank is free in the other.
+    assert_eq!(rd(&sio, SPINLOCK0 + 8, CORE0), 1 << 2);
+    assert_eq!(rd(&sio, SPINLOCK0 + 8, ns(CORE0)), 1 << 2);
+    assert_eq!(rd(&sio, SPINLOCK_ST, ns(CORE1)), 1 << 2);
+    // The Secure side rings the Non-secure doorbell of core 0.
+    wr(&sio, NS + DOORBELL_OUT_SET, 0x10, CORE1);
+    assert!(bell_ns0.high());
+    assert_eq!(rd(&sio, DOORBELL_IN_CLR, ns(CORE0)), 0x10);
+    assert_eq!(rd(&sio, DOORBELL_IN_CLR, CORE0), 0);
+    // CPUID is the same in both; the mirror is Secure code's alone.
+    assert_eq!(rd(&sio, CPUID, ns(CORE1)), 1);
+    assert_eq!(try_rd(&sio, NS + CPUID, ns(CORE1)), Err(BusError::BadAccess));
+    assert_eq!(
+        try_wr(&sio, NS + FIFO_WR, 1, ns(CORE0)),
+        Err(BusError::BadAccess)
+    );
+    // PERI_NONSEC and the soft interrupt are not in the Non-secure bank.
+    wr(&sio, PERI_NONSEC, 1, ns(CORE0));
+    assert_eq!(rd(&sio, PERI_NONSEC, CORE0), 0);
+    assert_eq!(rd(&sio, NS + PERI_NONSEC, CORE0), 0);
+}
+
+#[test]
+fn an_interpolator_answers_only_in_the_bank_peri_nonsec_gives_it() {
+    let sio = sio();
+    wr(&sio, INTERP0 + BASE0, 7, CORE0);
+    assert_eq!(
+        try_rd(&sio, INTERP0 + BASE0, ns(CORE0)),
+        Err(BusError::BadAccess)
+    );
+    // Core 0's interpolator 0 to the Non-secure SIO; core 1's stays.
+    wr(&sio, PERI_NONSEC, PERI_NONSEC_INTERP0, CORE0);
+    assert_eq!(rd(&sio, INTERP0 + BASE0, ns(CORE0)), 7, "the same interpolator");
+    assert_eq!(rd(&sio, NS + INTERP0 + BASE0, CORE0), 7);
+    assert_eq!(try_rd(&sio, INTERP0 + BASE0, CORE0), Err(BusError::BadAccess));
+    assert_eq!(
+        try_wr(&sio, INTERP0 + BASE0, 1, CORE0),
+        Err(BusError::BadAccess)
+    );
+    assert_eq!(rd(&sio, INTERP0 + BASE0, CORE1), 0);
+    assert_eq!(rd(&sio, INTERP1 + BASE0, CORE0), 0);
+    assert_eq!(try_rd(&sio, TMDS_CTRL, ns(CORE0)), Err(BusError::BadAccess));
+}
+
+#[test]
+fn non_secure_code_sees_only_the_pins_gpio_nsmask_grants() {
+    let chip = chip();
+    let sio = &chip.sio;
+    wr(sio, GPIO_OE, 0x0000_0f00, CORE0);
+    wr(sio, GPIO_OUT, 0x0000_0500, CORE0);
+    // GPIO8 and GPIO9, and QSPI SD2 (bit 30 of the high words), granted.
+    chip.io.bank().set_security(0x300, RequesterId::ANONYMOUS);
+    chip.qspi.bank().set_security(1 << 6, RequesterId::ANONYMOUS);
+    assert_eq!(rd(sio, GPIO_OUT, ns(CORE0)), 0x100);
+    assert_eq!(rd(sio, GPIO_OE, ns(CORE1)), 0x300);
+    // A write of every bit changes the granted ones only, in every alias.
+    wr(sio, GPIO_OUT, 0xffff_ffff, ns(CORE0));
+    assert_eq!(rd(sio, GPIO_OUT, CORE0), 0x0000_0700);
+    wr(sio, GPIO_OUT_CLR, 0xffff_ffff, ns(CORE1));
+    assert_eq!(rd(sio, GPIO_OUT, CORE0), 0x0000_0400);
+    wr(sio, GPIO_OUT_XOR, 0xffff_ffff, ns(CORE1));
+    assert_eq!(rd(sio, GPIO_OUT, CORE0), 0x0000_0700);
+    wr(sio, GPIO_HI_OE, 0xffff_ffff, ns(CORE0));
+    assert_eq!(rd(sio, GPIO_HI_OE, CORE0), 1 << 30);
+    assert_eq!(rd(sio, GPIO_HI_OE, ns(CORE0)), 1 << 30);
+    assert_eq!(rd(sio, GPIO_IN, ns(CORE0)) & !0x300, 0);
+    assert_eq!(sio.gpio_port().ns_mask(), 0x300 | 1 << 62);
+    // FORCE_CORE_NS: core 1's Secure accesses are Non-secure ones.
+    chip.io.bank().set_security(0x300, CORE1.requester);
+    assert_eq!(rd(sio, GPIO_OUT, CORE1), 0x300);
+    assert_eq!(rd(sio, GPIO_OUT, CORE0), 0x700);
+    wr(sio, FIFO_WR, 9, CORE1);
+    assert_eq!(
+        rd(sio, NS + FIFO_RD, CORE0),
+        9,
+        "core 1 wrote the Non-secure FIFO"
+    );
+    assert_eq!(try_rd(sio, NS + CPUID, CORE1), Err(BusError::BadAccess));
 }

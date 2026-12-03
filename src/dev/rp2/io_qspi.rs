@@ -20,7 +20,9 @@
 //! | `0x228` | `PROC1_INTE`, `INTF`, `INTS` |
 //! | `0x234` | `DORMANT_WAKE_INTE`, `INTF`, `INTS` |
 //!
-//! `irq0`/`irq1` are `IO_IRQ_QSPI` to each processor (NVIC line 23). `reset`
+//! `irq0`/`irq1` are `IO_IRQ_QSPI` to each processor (NVIC line 23), and
+//! `irq_ns0`/`irq_ns1` `IO_IRQ_QSPI_NS` (line 24) for the pins granted to
+//! Non-secure code, as for `rp.io-bank0`. `reset`
 //! is the input for `RESETS.RESET.IO_QSPI` (bit 7), exactly as
 //! [`io_bank0`](super::io_bank0)'s is for its own bit.
 //!
@@ -165,6 +167,7 @@ pub fn schemas() -> Vec<ClassSchema> {
         .prop(PropSchema::new("bootsel", ValueKind::Bool))
         .prop(PropSchema::new("uart-boot", ValueKind::Bool))
         .port_bank("irq", PortDir::Out, 2)
+        .port_bank("irq_ns", PortDir::Out, 2)
         .port(crate::dev::rp2::pins::DORMANT_WAKE_PIN, PortDir::Out);
     for name in PIN_NAMES {
         schema = schema.port(name, PortDir::InOut);

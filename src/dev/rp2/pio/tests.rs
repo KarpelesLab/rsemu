@@ -956,7 +956,7 @@ fn on_pins(pins: &[usize]) -> (Pio, IoBank) {
 fn mux(io: &IoBank, n: usize, funcsel: u32) {
     let bank = io.bank();
     bank.pad_write(n, AliasOp::Xor, (bank.pad(n) ^ PAD_IE) & (PAD_IE | PAD_OD));
-    bank.write_reg(4 + 8 * n as u64, funcsel, AliasOp::Write, MemAttrs::DEFAULT)
+    bank.write_reg(4 + 8 * n as u64, funcsel, AliasOp::Write, crate::dev::rp2::pins::testkit::A)
         .unwrap();
     bank.pad_write(n, AliasOp::Clear, PAD_ISO);
 }

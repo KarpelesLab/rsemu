@@ -55,6 +55,10 @@
 //! firmware's and need nothing here. A narrow write is replicated across the
 //! word (§2.1.5), as for the rest of the SIO. There are no atomic aliases.
 //!
+//! The timer "is present only in the Secure SIO" (§3.1.1): a Non-secure
+//! access at these offsets — Arm Non-secure state, RISC-V U-mode — reaches
+//! the Non-secure SIO, where nothing is, and reads zero.
+//!
 //! # Not modelled
 //!
 //! * **`FULLSPEED`** is storage: the counter counts its tick. Counting
@@ -352,6 +356,13 @@ impl MemOps for Registers {
         if lane + dst.len() > 4 {
             return Err(BusError::BadAccess);
         }
+        // "present only in the Secure SIO, as it is a Machine-mode
+        // peripheral on RISC-V" (§3.1.1): the Non-secure SIO has nothing
+        // at these offsets, which read zero there as its holes do.
+        if !attrs.secure {
+            dst.fill(0);
+            return Ok(());
+        }
         let bytes = self.read_reg(offset & !3, attrs).to_le_bytes();
         dst.copy_from_slice(&bytes[lane..lane + dst.len()]);
         Ok(())
@@ -367,7 +378,9 @@ impl MemOps for Registers {
             [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
             _ => return Err(BusError::BadAccess),
         };
-        self.write_reg(offset & !3, value, attrs);
+        if attrs.secure {
+            self.write_reg(offset & !3, value, attrs);
+        }
         Ok(())
     }
 
@@ -650,7 +663,11 @@ mod tests {
     use super::*;
     use crate::dev::rp2::tickin::probe::watch;
 
-    const CORE0: MemAttrs = MemAttrs::DEFAULT;
+    const CORE0: MemAttrs = MemAttrs {
+        secure: true,
+        privileged: true,
+        ..MemAttrs::DEFAULT
+    };
 
     fn rd(dev: &Mtime, sio_offset: u64) -> u32 {
         let mut b = [0u8; 4];
@@ -708,9 +725,21 @@ mod tests {
         assert!(!dev.attach_processor(0, RequesterId(2)), "one core each");
         let core1 = MemAttrs {
             requester: RequesterId(2),
-            ..MemAttrs::DEFAULT
+            ..CORE0
         };
         (dev, core1)
+    }
+
+    /// The timer is only in the Secure SIO: the Non-secure one reads zero
+    /// here and ignores a write.
+    #[test]
+    fn non_secure_code_finds_no_timer() {
+        let dev = Mtime::default();
+        let ns = CORE0.with_secure(false);
+        assert_eq!(rd_as(&dev, 0x1a4, ns), 0);
+        assert_eq!(rd_as(&dev, 0x1b8, ns), 0);
+        wr_as(&dev, 0x1b8, 5, ns);
+        assert_eq!(rd(&dev, 0x1b8), u32::MAX);
     }
 
     #[test]

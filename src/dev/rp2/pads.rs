@@ -41,6 +41,16 @@
 //! carries the pad registers either way; restoring it beside the IO block's
 //! writes the same values twice.
 //!
+//! # Non-secure code
+//!
+//! A pad register is "read-only zero" to Non-secure code — or to the core
+//! `FORCE_CORE_NS` names — unless `ACCESSCTRL.GPIO_NSMASK` grants its pin
+//! (§10.6.1); the mask is the bank's ([`PinBank::set_security`]). On A2
+//! silicon in the QFN-60 package (`revision = 2`, the default, for
+//! `bank = "bank0"`) erratum RP2350-E3 applies: register `n` is governed by
+//! the `GPIO_NSMASK` bit the erratum's concatenation puts there, not by
+//! pin `n`'s. `revision = 3` (A4) is fixed.
+//!
 //! # The `RESETS` line
 //!
 //! The block has a `reset` input for `RESETS.RESET.PADS_BANK0` (bit 9) or
@@ -95,7 +105,7 @@ use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicBool, LockRank, Mutex, Ordering};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
 use crate::core::wire::WireId;
 use crate::dev::rp2::pins::{PAD_ISO, PAD_MASK, PIN_BANK, PinBank};
@@ -176,9 +186,25 @@ impl Own {
     };
 }
 
+/// Erratum RP2350-E3 (A2 silicon, QFN-60): which `GPIO_NSMASK` bit — in
+/// `IO_BANK0`'s 48-bit pin order — decides Non-secure access to
+/// `PADS_BANK0` register `n`, for `n` from 0 to 29. "PADS_BANK0 registers
+/// 29 through 0 are controlled by the concatenation of GPIO_NSMASK bits 47
+/// through 44, 39 through 33, 30 through 28, 24 through 17 and 15 through 8."
+const E3_PAD_BIT: [u8; 30] = [
+    8, 9, 10, 11, 12, 13, 14, 15, // registers 0-7
+    17, 18, 19, 20, 21, 22, 23, 24, // 8-15
+    28, 29, 30, // 16-18
+    33, 34, 35, 36, 37, 38, 39, // 19-25
+    44, 45, 46, 47, // 26-29
+];
+
 #[derive(Debug)]
 struct Registers {
     variant: Variant,
+    /// The part has erratum RP2350-E3: an A2 (`revision` 2 or less) in the
+    /// QFN-60 package, for `PADS_BANK0`.
+    e3: AtomicBool,
     own: Mutex<Own>,
     /// The bank the pad registers live in. A leaf: it is cloned out and
     /// released before the bank is called.
@@ -219,12 +245,39 @@ impl Registers {
     fn bank(&self) -> Arc<PinBank> {
         Arc::clone(&self.bank.lock())
     }
+
+    /// Whether an access with `attrs` reaches pad register `n` of `bank`:
+    /// always for Secure code; for Non-secure code when its pin is granted
+    /// in `GPIO_NSMASK` (§10.6.1) — or, on a part with RP2350-E3, the bit
+    /// the erratum wires to that register instead.
+    fn reaches(&self, bank: &PinBank, n: usize, attrs: MemAttrs) -> bool {
+        if !bank.non_secure(attrs) {
+            return true;
+        }
+        let bit = if self.e3.load(Ordering::Relaxed) {
+            match E3_PAD_BIT.get(n) {
+                Some(&bit) => u32::from(bit),
+                // Registers 30-47 have no pad on QFN-60, and the erratum
+                // names nothing for them: the pin's own bit.
+                None => n as u32,
+            }
+        } else {
+            n as u32
+        };
+        bank.ns_mask() >> bit & 1 != 0
+    }
 }
 
 impl RegBlock for Registers {
-    fn read_reg(&self, offset: u64, _attrs: MemAttrs) -> core::result::Result<u32, BusError> {
+    fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
         if let Some(n) = self.variant.pin(offset) {
-            return Ok(self.bank().pad(n));
+            let bank = self.bank();
+            // "Otherwise it is read-only zero" (§10.6.1).
+            return Ok(if self.reaches(&bank, n, attrs) {
+                bank.pad(n)
+            } else {
+                0
+            });
         }
         let own = *self.own.lock();
         Ok(match (self.variant, offset) {
@@ -235,9 +288,12 @@ impl RegBlock for Registers {
         })
     }
 
-    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, _attrs: MemAttrs) -> MemResult {
+    fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
         if let Some(n) = self.variant.pin(offset) {
-            self.bank().pad_write(n, op, wdata);
+            let bank = self.bank();
+            if self.reaches(&bank, n, attrs) {
+                bank.pad_write(n, op, wdata);
+            }
             return Ok(());
         }
         let mut own = self.own.lock();
@@ -278,9 +334,13 @@ impl Pads {
             _ => Variant::Bank0,
         };
         let io = r.optional_link("io")?.map(|l| String::from(l.as_str()));
+        let revision = r.or_range("revision", 2u64, 0..=15)?;
         r.finish()?;
         let mut pads = Pads::build(variant);
         pads.io = io;
+        if variant == Variant::Bank0 && revision <= 2 {
+            pads.set_erratum_e3(true);
+        }
         Ok(pads)
     }
 
@@ -289,6 +349,7 @@ impl Pads {
     pub fn build(variant: Variant) -> Pads {
         let regs = Arc::new(Registers {
             variant,
+            e3: AtomicBool::new(false),
             own: Mutex::with_rank(LockRank::DEVICE, Own::POWER_ON),
             bank: Mutex::with_rank(LockRank::LEAF, variant.detached()),
             reset: ResetInput::new(),
@@ -308,6 +369,14 @@ impl Pads {
             region,
             io: None,
         }
+    }
+
+    /// Give the block erratum RP2350-E3 (the module docs, "Non-secure code"), or take it away.
+    /// Only `PADS_BANK0` has it.
+    pub fn set_erratum_e3(&self, e3: bool) {
+        self.regs
+            .e3
+            .store(e3 && self.regs.variant == Variant::Bank0, Ordering::Relaxed);
     }
 
     /// The register block behind its aliases, as the region dispatches to it.
@@ -440,6 +509,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the rp.io-bank0 or rp.io-qspi object whose pins these pads are",
         },
+        PropertySpec {
+            name: "revision",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the silicon revision, as SYSINFO's nibble: 2 (default, A2) has erratum RP2350-E3 on bank 0",
+        },
     ],
     construct: |props| Ok(Box::new(Pads::new(props)?)),
 };
@@ -469,6 +544,7 @@ pub fn schemas() -> Vec<ClassSchema> {
         ClassSchema::new(CLASS_NAME)
             .prop(PropSchema::new("bank", ValueKind::Str).values(&["bank0", "qspi"]))
             .prop(PropSchema::new("io", ValueKind::Link))
+            .prop(PropSchema::new("revision", ValueKind::Uint).range(0, 15))
             .region("")
             .region("regs")
             .port(ISOLATE_PIN, PortDir::In),
@@ -478,7 +554,7 @@ pub fn schemas() -> Vec<ClassSchema> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::space::MemOps;
+    use crate::core::space::{MemOps, RequesterId};
     use crate::dev::rp2::io_bank0;
     use crate::dev::rp2::pins::testkit::*;
     use crate::dev::rp2::pins::{PAD_IE, PAD_OD, PAD_PDE, PAD_PUE};
@@ -521,6 +597,41 @@ mod tests {
             assert_eq!(rd(&*qspi.regs, 4 + 4 * n) & PAD_ISO, 0);
         }
         assert_eq!(rd(&*qspi.regs, 0x18), 0x05a, "SS: still pulled up, input on");
+    }
+
+    /// §10.6.1, and erratum RP2350-E3 on A2: which pad register a
+    /// `GPIO_NSMASK` bit opens to Non-secure code.
+    #[test]
+    fn non_secure_code_reaches_the_pads_gpio_nsmask_grants_or_e3_says() {
+        let io = io_bank0::with_pins(30);
+        let pads = Pads::build(Variant::Bank0);
+        assert!(pads.attach(Arc::clone(io.bank())));
+        let ns = A.with_secure(false);
+        // GPIO8's bit: pad 8 on a fixed part, pad 0 on an A2.
+        io.bank().set_security(1 << 8, RequesterId::ANONYMOUS);
+        let pad = |n: u64| pads.regs.read_reg(4 + 4 * n, ns).unwrap();
+        assert_eq!((pad(0), pad(8)), (0, 0x116));
+        pads.regs
+            .write_reg(4, 0, AliasOp::Write, ns)
+            .unwrap();
+        assert_eq!(rd(&*pads.regs, 4), 0x116, "pad 0 not granted");
+        pads.set_erratum_e3(true);
+        assert_eq!((pad(0), pad(8)), (0x116, 0));
+        pads.regs
+            .write_reg(4, 0, AliasOp::Write, ns)
+            .unwrap();
+        assert_eq!(rd(&*pads.regs, 4), 0);
+        // Pad 29 is GPIO_NSMASK bit 47 on an A2; Secure code reaches all.
+        io.bank().set_security(1 << 47, RequesterId::ANONYMOUS);
+        assert_eq!((pad(29), pad(0)), (0x116, 0));
+        assert_eq!(rd(&*pads.regs, 8 * 4 + 4), 0x116);
+        // The class: `revision` 2 has it, 3 does not, `qspi` never.
+        let a4 = Pads::new(&Props::new().with("revision", 3u64)).unwrap();
+        assert!(!a4.regs.e3.load(Ordering::Relaxed));
+        let a2 = Pads::new(&Props::new()).unwrap();
+        assert!(a2.regs.e3.load(Ordering::Relaxed));
+        let q = Pads::new(&Props::new().with("bank", "qspi")).unwrap();
+        assert!(!q.regs.e3.load(Ordering::Relaxed));
     }
 
     #[test]

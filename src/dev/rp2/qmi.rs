@@ -918,7 +918,7 @@ impl Shared {
             let placed = window.upgrade().and_then(|region| {
                 topo.mappings()
                     .find(|(_, m)| Arc::ptr_eq(&m.region, &region))
-                    .map(|(_, m)| (m.base, m.priority, m.perms))
+                    .map(|(_, m)| (m.base, m.priority, m.perms, m.masters))
             });
             for pane in 0..4 {
                 let wanted = layout[w][pane];
@@ -930,7 +930,7 @@ impl Shared {
                     // the id came from this space.
                     let _ = topo.unmap(id);
                 }
-                let (Some((at, run)), Some((base, priority, perms)), Some(store)) =
+                let (Some((at, run)), Some((base, priority, perms, masters)), Some(store)) =
                     (wanted, placed, store.as_ref())
                 else {
                     continue;
@@ -955,7 +955,10 @@ impl Shared {
                     .map_with(
                         Mapping::new(Arc::new(span), base + pane as u64 * PANE_BYTES)
                             .with_priority(priority.saturating_add(1))
-                            .with_perms(perms.without(Perms::WRITE)),
+                            .with_perms(perms.without(Perms::WRITE))
+                            // ACCESSCTRL's `XIP_MAIN` filter, which a pane
+                            // over the window answers to as the window does.
+                            .with_masters(masters),
                     )
                     .ok();
             }

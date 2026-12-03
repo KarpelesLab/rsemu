@@ -85,14 +85,23 @@ fn machine() -> Machine {
 fn poke(m: &Machine, addr: u64, value: u64) {
     m.space("mem")
         .expect("mem")
-        .write(addr, Width::U32, value, MemAttrs::DEFAULT)
+        .write(
+            addr,
+            Width::U32,
+            value,
+            MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+        )
         .expect("a word write");
 }
 
 fn peek(m: &Machine, addr: u64) -> u64 {
     m.space("mem")
         .expect("mem")
-        .read(addr, Width::U32, MemAttrs::DEFAULT)
+        .read(
+            addr,
+            Width::U32,
+            MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+        )
         .expect("a word read")
 }
 

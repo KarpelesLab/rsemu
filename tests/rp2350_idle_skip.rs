@@ -232,7 +232,7 @@ fn load(cpu: &ArmV7m, addr: u32, code: &[u16]) {
             .write_bytes(
                 u64::from(addr) + 2 * i as u64,
                 &half.to_le_bytes(),
-                MemAttrs::DEFAULT,
+                MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
             )
             .expect("RAM");
     }
@@ -241,7 +241,11 @@ fn load(cpu: &ArmV7m, addr: u32, code: &[u16]) {
 fn word(cpu: &ArmV7m, addr: u32, value: u32) {
     cpu.space()
         .unwrap()
-        .write_bytes(u64::from(addr), &value.to_le_bytes(), MemAttrs::DEFAULT)
+        .write_bytes(
+            u64::from(addr),
+            &value.to_le_bytes(),
+            MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+        )
         .expect("RAM");
 }
 
@@ -348,14 +352,24 @@ fn board_with(programs: &[Program], skip: bool, systick: u32, flash: Flash) -> B
     machine
         .space("mem")
         .expect("mem")
-        .write(TIMER_INTE, Width::U32, inte, MemAttrs::DEFAULT)
+        .write(
+            TIMER_INTE,
+            Width::U32,
+            inte,
+            MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+        )
         .expect("INTE");
     if flash.counted {
         // "Write any value to clear": how firmware starts a measurement.
         machine
             .space("mem")
             .expect("mem")
-            .write(QMI_CTR_ACC, Width::U32, 0, MemAttrs::DEFAULT)
+            .write(
+                QMI_CTR_ACC,
+                Width::U32,
+                0,
+                MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+            )
             .expect("CTR_ACC");
     }
     Board { machine, cpus }

@@ -174,7 +174,11 @@ fn board_with(fast: bool, second: bool, program: &[u16], table: &[u32], r3: u32)
     let space = cpu.space().expect("a bound core has a space");
     let word = |addr: u32, value: u32| {
         space
-            .write_bytes(u64::from(addr), &value.to_le_bytes(), MemAttrs::DEFAULT)
+            .write_bytes(
+                u64::from(addr),
+                &value.to_le_bytes(),
+                MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
+            )
             .expect("RAM");
     };
     word(0, STACK);
@@ -187,7 +191,7 @@ fn board_with(fast: bool, second: bool, program: &[u16], table: &[u32], r3: u32)
             .write_bytes(
                 u64::from(CODE) + 2 * i as u64,
                 &half.to_le_bytes(),
-                MemAttrs::DEFAULT,
+                MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
             )
             .expect("RAM");
     }
@@ -195,7 +199,7 @@ fn board_with(fast: bool, second: bool, program: &[u16], table: &[u32], r3: u32)
         .write_bytes(
             u64::from(FAULT),
             &0xe7feu16.to_le_bytes(),
-            MemAttrs::DEFAULT,
+            MemAttrs::DEFAULT.with_secure(true).with_privileged(true),
         )
         .expect("RAM");
     for (i, value) in table.iter().enumerate() {
