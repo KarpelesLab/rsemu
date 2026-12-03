@@ -1264,6 +1264,32 @@ fn a_block_also_ends_on_an_interrupt_that_would_end_a_wfi() {
     assert!(h.hart.is_waiting());
 }
 
+/// `hold` (RP2350 §6.5.3, §6.2.3): a held hart executes nothing for any
+/// budget, its `mcycle` stands still, it is parked for the scheduler's
+/// purposes, and a reset that arrives meanwhile waits for the level to fall.
+#[test]
+fn a_held_hart_executes_nothing_until_the_level_falls() {
+    let h = H3::new(&words(&[NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP]));
+    h.hart.run_budget(2);
+    let pc = h.hart.pc();
+    let mcycle = h.hart.csrs().mcycle;
+    let pin = h.hart.sink("hold", &[]).expect("a hold input");
+    assert!(h.hart.parked().is_none(), "awake and not held");
+    h.hart.lines.set_hold(true);
+    assert_eq!(h.hart.parked(), Some(u64::MAX));
+    assert_eq!(h.hart.run_budget(1000), 1000, "the whole budget passes");
+    assert_eq!(h.hart.pc(), pc, "and nothing executed");
+    assert_eq!(h.hart.csrs().mcycle, mcycle, "on a stopped clock");
+    h.hart.request_reset();
+    assert_eq!(h.hart.run_budget(500), 500);
+    assert_eq!(h.hart.pc(), pc, "the reset waits for the supply");
+    h.hart.lines.set_hold(false);
+    assert!(h.hart.parked().is_none());
+    h.hart.run_budget(1);
+    assert_eq!(h.hart.pc(), BASE + 4, "reset, then one instruction");
+    drop(pin);
+}
+
 #[test]
 fn the_hints_trap_in_user_mode_under_tw() {
     for word in [H3_BLOCK, H3_UNBLOCK, WFI] {

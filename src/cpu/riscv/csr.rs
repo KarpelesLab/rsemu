@@ -517,6 +517,8 @@ struct Held {
     unblock: bool,
     /// A reset request to latch, likewise.
     reset: bool,
+    /// The `hold` input's level.
+    hold: bool,
 }
 
 /// The interrupt and reset inputs, kept outside the execution lock.
@@ -558,6 +560,9 @@ pub struct Lines {
     wake_irq: AtomicU64,
     /// Likewise whether an unblock signal would: the hart is in `h3.block`.
     wake_unblock: AtomicBool,
+    /// The `hold` input: the hart's clock or its supply is off, and it
+    /// executes nothing until the level falls ([`Lines::set_hold`]).
+    hold: AtomicBool,
     /// Traps taken, for the `exc` trace channel ([`Lines::count_trap`]).
     ///
     /// Here rather than on the hart because this is the one piece of wiring
@@ -582,6 +587,7 @@ impl Default for Lines {
             wake_mip: AtomicU64::new(0),
             wake_irq: AtomicU64::new(0),
             wake_unblock: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
             exceptions: crate::core::trace::Exceptions::new(Lines::TRAP_CODES),
         }
     }
@@ -731,6 +737,7 @@ impl Lines {
                 irq: self.irq.load(Ordering::Acquire),
                 unblock: false,
                 reset: false,
+                hold: self.held(),
             });
         }
         if let Some(held) = gate.held.as_mut() {
@@ -753,7 +760,30 @@ impl Lines {
         if held.reset {
             self.reset_req.store(true, Ordering::Release);
         }
+        self.hold.store(held.hold, Ordering::Release);
         self.touch();
+    }
+
+    /// Drive the `hold` input: high while the hart's clock is stopped or its
+    /// supply is off (an RP2350 that is DORMANT, or whose switched core
+    /// POWMAN has powered down). A held hart executes nothing, takes no
+    /// interrupt and no latch — not even a reset, which waits for the level
+    /// to fall — and its cycle counter stands still; its clock domain's time
+    /// passes. Waking is always another input: the level falling.
+    pub fn set_hold(&self, asserted: bool) {
+        if self.defer(true, |held| held.hold = asserted) {
+            return;
+        }
+        self.hold.store(asserted, Ordering::Release);
+        self.touch();
+    }
+
+    /// Whether `hold` is asserted. One relaxed load: asked once a budget,
+    /// and again only when an input has moved.
+    #[inline]
+    #[must_use]
+    pub fn held(&self) -> bool {
+        self.hold.load(Ordering::Relaxed)
     }
 
     /// Record that an input was written. Always after the write, so that a

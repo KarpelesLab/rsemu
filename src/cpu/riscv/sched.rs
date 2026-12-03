@@ -64,13 +64,50 @@ use super::{Engine, Hart, Session};
 /// devices; the wait doubles up to this.
 const SKIP_BACKOFF_MAX: u64 = 64;
 
-/// The hart's one output: `unblock-out`, pulsed by `h3.unblock`.
+/// `msleep.DEEPSLEEP`, `POWERDOWN` and `SLEEPONBLOCK` (RP2350 datasheet
+/// §3.8.6.3, Table 433).
+const MSLEEP_POWERDOWN: u8 = 1 << 1;
+const MSLEEP_SLEEPONBLOCK: u8 = 1 << 2;
+
+/// The hart's outputs: `unblock-out`, pulsed by `h3.unblock`, and
+/// `sleepdeep`, high while the hart sleeps having released its power
+/// request.
+///
+/// # `sleepdeep`
+///
+/// `msleep.POWERDOWN` is "release the external power request when going to
+/// sleep", whose function is "platform-defined" (Table 433). On an RP2350 it
+/// is the processor's half of the chip's SLEEP state: the boot ROM sets it
+/// for core 1's wait so that "the h3.block instruction [can] release system
+/// wake request" (pico-bootrom-rp2350 `riscv_bootrom_rt0.S`, BSD-3-Clause),
+/// and pico-extras' `processor_deep_sleep` sets it on both cores where the
+/// Arm build sets `SCR.SLEEPDEEP` (`pico_sleep/sleep.c`, BSD-3-Clause). So
+/// the output is what the Cortex-M33's `SLEEPDEEP` is on the other board:
+/// asleep in `wfi` with `POWERDOWN` set, or in `h3.block` with
+/// `SLEEPONBLOCK` set too — "if this bit is clear, a `h3.block` is always
+/// implemented as a simple pipeline stall". `DEEPSLEEP` gates the core's
+/// own clock and nothing outside it, so it is not part of this.
+///
+/// The level is worked out where a budget ends, not at the instruction that
+/// went to sleep: what listens to it acts at the scheduling boundary that
+/// follows either way (`core::clock::ClockControl`).
 #[derive(Debug)]
 pub(super) struct Outputs {
     unblock: sync::Mutex<Option<WireSource>>,
     /// Whether anything is connected: an `h3.unblock` is otherwise nobody's
     /// business.
     wired: AtomicBool,
+    sleepdeep: sync::Mutex<Option<WireSource>>,
+    /// Whether `sleepdeep` is connected.
+    deep_wired: AtomicBool,
+    /// The level `sleepdeep` was last driven to.
+    deep_driven: AtomicBool,
+}
+
+/// Whether a hart in `st` is in the sleep its `msleep` makes deep.
+pub(super) fn sleeping_deep(st: &State) -> bool {
+    let msleep = st.csrs.msleep;
+    msleep & MSLEEP_POWERDOWN != 0 && (st.wfi || (st.blocked && msleep & MSLEEP_SLEEPONBLOCK != 0))
 }
 
 impl Outputs {
@@ -78,6 +115,35 @@ impl Outputs {
         Outputs {
             unblock: sync::Mutex::with_rank(LockRank::WIRE, None),
             wired: AtomicBool::new(false),
+            sleepdeep: sync::Mutex::with_rank(LockRank::WIRE, None),
+            deep_wired: AtomicBool::new(false),
+            deep_driven: AtomicBool::new(false),
+        }
+    }
+
+    /// Take the source for `sleepdeep`.
+    pub(super) fn connect_sleepdeep(&self, source: WireSource) {
+        *self.sleepdeep.lock() = Some(source);
+        self.deep_wired.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether `sleepdeep` has a wire: one load, and all an unwired hart
+    /// pays at the end of a budget.
+    #[inline]
+    pub(super) fn deep_wired(&self) -> bool {
+        self.deep_wired.load(Ordering::Relaxed)
+    }
+
+    /// Drive `sleepdeep` to `deep` if that is not where it stands, or
+    /// whatever it stands at when `force` (a net just built, a state just
+    /// loaded). **No lock held.**
+    pub(super) fn drive_deep(&self, deep: bool, force: bool) {
+        if self.deep_driven.swap(deep, Ordering::Relaxed) == deep && !force {
+            return;
+        }
+        let source = self.sleepdeep.lock().clone();
+        if let Some(source) = source {
+            source.set(Level::from_bool(deep));
         }
     }
 
@@ -169,6 +235,47 @@ impl WireSink for UnblockPin {
     }
 }
 
+/// The `hold` input: high while the hart's clock is stopped or its supply is
+/// off. A level, and several drivers wire-OR: on an RP2350 both the DORMANT
+/// state (`clocks.dormant`) and a powered-down switched core
+/// (`powman.swcore-off`) stop the processors (datasheet §6.5.3, §6.2.3).
+///
+/// The Hazard3 itself has no such pin — its power controller handshake is
+/// `msleep`'s business (§3.8.6.3) — but the *clock* it is given does stop,
+/// and the supply does go away, and this is how a board says so.
+#[derive(Debug)]
+pub struct HoldPin {
+    lines: Arc<Lines>,
+    inputs: FanIn,
+    /// The level last passed on. A driver that re-drives the level it
+    /// already had — the clock block does, at every register write that
+    /// recomputes its tree — is not a write to the input: on a coupled hart
+    /// every write may end the round, and one that changes nothing must not.
+    level: AtomicBool,
+}
+
+impl HoldPin {
+    /// Connect the input to a net driven by `sources`.
+    #[must_use]
+    pub fn new(lines: Arc<Lines>, sources: &[WireId]) -> HoldPin {
+        HoldPin {
+            lines,
+            inputs: FanIn::new(sources),
+            level: AtomicBool::new(false),
+        }
+    }
+}
+
+impl WireSink for HoldPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.inputs.set(src, level);
+        let high = self.inputs.resolve(Resolve::Or).is_high();
+        if self.level.swap(high, Ordering::AcqRel) != high {
+            self.lines.set_hold(high);
+        }
+    }
+}
+
 /// Why a run of steps under one borrow ended.
 enum Paused {
     /// The allowance is used up.
@@ -183,6 +290,8 @@ enum Paused {
     Pulse,
     /// The hart is asleep with nothing in sight to wake it.
     Asleep,
+    /// The `hold` input is asserted: nothing executes.
+    Held,
 }
 
 impl Hart {
@@ -258,6 +367,14 @@ impl Hart {
     /// for ever. As it answers, it tells its inputs which of them would end
     /// the sleep ([`Lines::set_wakes`]).
     pub(super) fn parked(&self) -> Option<u64> {
+        // A held hart is parked whatever else is true of it: its clock or its
+        // supply is off, and nothing ends that but the input falling — which
+        // reaches the scheduler as any input does. `cpu::arm::v7m` measured
+        // two held cores on one crystal taking turns a slice at a time
+        // without this, for the whole of a board's time in a low-power state.
+        if self.lines.held() {
+            return Some(u64::MAX);
+        }
         let session = self.session.lock();
         let st = &session.state;
         if !(st.wfi || st.blocked) || self.lines.reset_requested() {
@@ -322,6 +439,17 @@ impl Hart {
         if owed >= ticks {
             let mut session = self.session.lock();
             session.state.debt = owed - ticks;
+            session.offset = None;
+            session.stops = None;
+            return ticks;
+        }
+        if self.lines.held() {
+            // Held for the whole budget: the time passes in one piece. A hold
+            // that begins part-way through one is taken where the stretch
+            // notices it (`Paused::Held`).
+            let mut session = self.session.lock();
+            Self::hold_for(&mut session, ticks - owed);
+            session.state.debt = 0;
             session.offset = None;
             session.stops = None;
             return ticks;
@@ -412,6 +540,11 @@ impl Hart {
                     let version = self.lines.version();
                     if seen != Some(version) {
                         seen = Some(version);
+                        // `hold` first, and nothing else — the reset latch
+                        // least of all — while it is asserted.
+                        if self.lines.held() {
+                            break Paused::Held;
+                        }
                         if self.lines.take_reset_request() {
                             break Paused::Reset;
                         }
@@ -469,6 +602,15 @@ impl Hart {
                         }
                     }
                 }
+                Paused::Held => {
+                    // The rest of the allowance in one piece. What lowers the
+                    // input is a device's event, and that bounds the budget,
+                    // so the hart is at the instant the level falls when the
+                    // next budget begins.
+                    let rest = allowance.saturating_sub(used);
+                    Self::hold_for(&mut session, rest);
+                    used += rest;
+                }
                 Paused::Asleep => {
                     let n = Self::skip_sleep(&mut session, allowance.saturating_sub(used));
                     used += n;
@@ -482,6 +624,13 @@ impl Hart {
             }
         }
         (used, allowance)
+    }
+
+    /// Pass `cycles` with the `hold` input asserted: the hart's place in its
+    /// clock domain moves on and nothing else does — not `mcycle`, whose
+    /// clock is what has stopped, not an instruction, not a latch.
+    pub(super) fn hold_for(session: &mut Session, cycles: u64) {
+        session.state.cycles = session.state.cycles.wrapping_add(cycles);
     }
 
     /// Step over the cycles of a sleep in which nothing can happen: up to

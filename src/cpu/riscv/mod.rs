@@ -94,7 +94,7 @@ mod exec;
 pub mod isa;
 mod sched;
 
-pub use sched::{IrqPin, UnblockPin};
+pub use sched::{HoldPin, IrqPin, UnblockPin};
 
 // The IR frontend needs both this core and `src/ir`, so it has its own feature
 // rather than riding on either (ROADMAP.md §9).
@@ -601,6 +601,7 @@ struct Pins {
     reset: Option<Arc<ResetPin>>,
     irqs: Vec<Arc<IrqPin>>,
     unblock: Option<Arc<UnblockPin>>,
+    hold: Option<Arc<HoldPin>>,
 }
 
 impl Hart {
@@ -1358,6 +1359,15 @@ impl Hart {
             self.session.lock().state.debt = owed - ticks;
             return ticks;
         }
+        if self.lines.held() {
+            // Clock or supply off for the budget (`sched::HoldPin`). Checked
+            // once a budget on this path: a hold begins at a scheduling
+            // boundary, where the device that raises it is caught up.
+            let mut session = self.session.lock();
+            Self::hold_for(&mut session, ticks - owed);
+            session.state.debt = 0;
+            return ticks;
+        }
         let exit = self.exit.lock().clone();
         let allowance = ticks - owed;
         let mut used = 0u64;
@@ -1430,6 +1440,16 @@ impl Hart {
         *self.exit.lock() = Some(cursor.exit_flag());
         self.couple(cursor);
         self.session.lock().timing.cursor = Some(cursor.clone());
+    }
+
+    /// Bring `sleepdeep` into line with the hart's state (`sched::Outputs`).
+    /// Called with no lock held; one load for a hart nothing listens to.
+    fn publish_sleep(&self, force: bool) {
+        if !self.outs.deep_wired() {
+            return;
+        }
+        let deep = sched::sleeping_deep(&self.session.lock().state);
+        self.outs.drive_deep(deep, force);
     }
 
     /// Accesses owed to the next budget — see [`run_budget`](Hart::run_budget).
@@ -1720,6 +1740,11 @@ impl Device for Hart {
             pins.reset = Some(Arc::clone(&pin));
             return Some(SinkPin { sink: pin, line: 0 });
         }
+        if port == "hold" {
+            let pin = Arc::new(HoldPin::new(Arc::clone(&self.lines), sources));
+            pins.hold = Some(Arc::clone(&pin));
+            return Some(SinkPin { sink: pin, line: 0 });
+        }
         if port == "unblock-in" && self.cfg.ext.xh3power {
             let pin = Arc::new(UnblockPin::new(Arc::clone(&self.lines), sources));
             pins.unblock = Some(Arc::clone(&pin));
@@ -1749,10 +1774,15 @@ impl Device for Hart {
             self.outs.connect(source);
             return Ok(());
         }
+        if port == "sleepdeep" && self.cfg.ext.xh3power {
+            self.outs.connect_sleepdeep(source);
+            self.publish_sleep(true);
+            return Ok(());
+        }
         Err(Error::Config {
             at: port.to_string(),
-            message: "a RISC-V hart drives `unblock-out`, and only one with Xh3power \
-                      (`part = \"hazard3\"`)"
+            message: "a RISC-V hart drives `unblock-out` and `sleepdeep`, and only one with \
+                      Xh3power (`part = \"hazard3\"`)"
                 .to_string(),
         })
     }
@@ -1766,7 +1796,9 @@ impl Device for Hart {
     }
 
     fn run(&self, budget: Budget) -> Consumed {
-        Consumed::new(self.run_budget(budget.ticks))
+        let used = self.run_budget(budget.ticks);
+        self.publish_sleep(false);
+        Consumed::new(used)
     }
 
     fn attach_cursor(&self, cursor: TickCursor) {
@@ -1790,6 +1822,7 @@ impl Device for Hart {
             jit.flush();
         }
         drop(session);
+        self.publish_sleep(false);
         if kind.is_power_on() {
             // A cold start has nothing driving the interrupt pins yet. A warm
             // one does, and clearing them would make the reset lie about the
@@ -1993,6 +2026,7 @@ impl Device for Hart {
         self.lines.set_all_pending(pending);
         self.lines.set_all_irq(levels);
         self.lines.take_unblock();
+        self.publish_sleep(true);
         Ok(())
     }
 }
@@ -2104,6 +2138,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .port("seip", PortDir::In)
         .port("stip", PortDir::In)
         .port("reset", PortDir::In)
+        .port("hold", PortDir::In)
         // A Hazard3's: the external interrupt controller's inputs, and the
         // unblock signal `h3.unblock` posts and `h3.block` waits for —
         // cross-wire two harts' and feed each back into its own input, as
@@ -2111,6 +2146,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .port_bank("irq", PortDir::In, csr::H3_IRQS)
         .port("unblock-in", PortDir::In)
         .port("unblock-out", PortDir::Out)
+        .port("sleepdeep", PortDir::Out)
 }
 
 /// One of the hart's interrupt inputs, as something a wire can drive.
