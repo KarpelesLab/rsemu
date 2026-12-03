@@ -76,6 +76,9 @@ pub mod pins;
 pub mod resetin;
 pub mod tickin;
 
+#[cfg(all(test, feature = "std", feature = "machine-rp2350a"))]
+mod regsweep;
+
 use alloc::vec::Vec;
 
 use crate::core::error::Result;
