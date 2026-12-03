@@ -269,9 +269,9 @@ const CLASS_NAME: &str = "rp.uart";
 /// TX pin was being observed — and the receive line's break detector.
 /// 4: and the frame the receiver is in the middle of.
 /// 5: the transmitter keeps time whether or not its pin is watched: the
-/// shift register's character, a character the host has not taken, where
-/// the transmitter has been accounted to and when its shift register went
-/// free, the receive timeout's timer, and the block's tick.
+/// shift register's character, a character the host has not taken, when
+/// the shift register went free, the receive timeout's timer, and the
+/// block's tick.
 const STATE_VERSION: u32 = 5;
 
 /// The name of the interrupt output.
@@ -515,9 +515,6 @@ struct Line {
     /// yet: the shift register holds it, and `BUSY` stays set, until the
     /// port does — back pressure from a host that is not draining.
     owed: Option<u8>,
-    /// Where the transmitter has been accounted to: nothing it does happens
-    /// before it.
-    stamp: u64,
     /// When the shift register last went free.
     free_at: u64,
     cfg: Config,
@@ -892,19 +889,19 @@ impl Interposer {
     /// that finds the shift register free starts at `now`: the instant of
     /// the write that queued it, or that enabled the transmitter, or of the
     /// edge that let `nUARTCTS` go — a transmitter left able to start is
-    /// never left idle. `now` never runs backwards here: an access from a
-    /// processor behind the last one is taken where that one stood. Called
-    /// with no lock held.
+    /// never left idle, and a character never starts before the shift
+    /// register is free. Nothing here depends on when a read looked, so a
+    /// poll skipped (`core::idle`) or interpreted leaves the same line.
+    /// Called with no lock held.
     fn tx_advance(&self, pins: Option<&Pins>, now: u64) -> bool {
-        let now = {
+        {
             let line = self.tap.line.lock();
             if line.owed.is_none() && line.frame.is_some_and(|f| f.end() > now) {
                 // The frame on the wire is not over: nothing can move. What
                 // a poll of `BUSY` comes down to.
                 return false;
             }
-            now.max(line.stamp)
-        };
+        }
         // A frame just ended: the next starts at its end.
         let mut chained = false;
         loop {
@@ -983,8 +980,7 @@ impl Interposer {
             chained = false;
         }
         let queued = self.dev.tx_queued() != 0;
-        let mut line = self.tap.line.lock();
-        line.stamp = line.stamp.max(now);
+        let line = self.tap.line.lock();
         self.tap.mirror(&line);
         self.tap.queued.store(queued, Ordering::Release);
         true
@@ -1388,12 +1384,11 @@ impl Interposer {
             let mut line = self.tap.line.lock();
             let since = line.rx_low_since;
             let space = line.rx_space;
-            let stamp = line.stamp;
+            let free_at = line.free_at;
             *line = Line {
                 rx_low_since: since,
                 rx_space: space,
-                stamp,
-                free_at: stamp,
+                free_at,
                 rx_count: received,
                 ..Line::default()
             };
@@ -1828,7 +1823,6 @@ impl Device for Uart {
         }
         w.write_bool(line.owed.is_some())?;
         w.write_u8(line.owed.unwrap_or(0))?;
-        w.write_u64(line.stamp)?;
         w.write_u64(line.free_at)?;
         w.write_bool(self.pl011.shifting())?;
         w.write_u64(line.rx_last)?;
@@ -1874,7 +1868,6 @@ impl Device for Uart {
         let (num, den) = (wide()?, wide()?.max(1));
         let owed = r.read_bool()?;
         let owed_byte = r.read_u8()?;
-        let stamp = r.read_u64()?;
         let free_at = r.read_u64()?;
         let shifting = r.read_bool()?;
         let rx_last = r.read_u64()?;
@@ -1915,7 +1908,6 @@ impl Device for Uart {
                     den,
                 }),
                 owed: owed.then_some(owed_byte),
-                stamp,
                 free_at,
                 rx_last,
                 rt_armed,
