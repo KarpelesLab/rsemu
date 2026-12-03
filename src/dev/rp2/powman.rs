@@ -1279,9 +1279,10 @@ impl Powman {
         let bank0 = r.optional_link("bank0")?.map(|l| String::from(l.as_str()));
         let qspi = r.optional_link("qspi")?.map(|l| String::from(l.as_str()));
         r.finish()?;
-        let mut powman = Powman::default();
-        powman.bank_names = [bank0, qspi];
-        Ok(powman)
+        Ok(Powman {
+            bank_names: [bank0, qspi],
+            ..Powman::default()
+        })
     }
 
     /// Give the GPIO power-up sources their pins: what `bind` does with
@@ -1527,7 +1528,7 @@ impl Instance for Powman {
         // Optional: without `space =` a domain switched off keeps what it
         // held.
         if let Some(space) = ctx.space() {
-            *self.regs.space.lock() = Some(Arc::downgrade(&space));
+            *self.regs.space.lock() = Some(Arc::downgrade(space));
         }
         Ok(())
     }
