@@ -1190,6 +1190,65 @@ fn inputs_come_through_two_flipflops_unless_bypassed() {
     assert_eq!(sm(&dev, 0).x, 0b11, "two pins from GPIO 1");
 }
 
+/// §10.6.2.2: a block Non-secure code reaches and one it does not share no
+/// flags and no `CTRL` strobes, and the Non-secure one reads Secure pins as
+/// low.
+#[test]
+fn blocks_of_different_security_are_strangers_and_secure_pins_read_low() {
+    let (pio0, io) = on_pins(&[]);
+    let pio1 = Pio::with_index(1);
+    let pio2 = Pio::with_index(2);
+    assert!(pio1.join(&pio0.group()) && pio2.join(&pio0.group()));
+    for n in 0..4 {
+        mux(&io, n, 5);
+        io.bank().set_external(n, Some(true));
+    }
+    // Through the synchronisers.
+    run(&pio0, 4);
+    // PIO1 opened to Non-secure code (NSP): PIO0 and PIO2 are denied it,
+    // on every pin. GPIO 0 and 1 granted to Non-secure code.
+    let mut denied = [0u32; crate::dev::rp2::pins::MAX_PINS];
+    for word in &mut denied {
+        *word = (1 << FUNCSEL_PIO0) | (1 << (FUNCSEL_PIO0 + 2));
+    }
+    io.bank().set_ns_functions(&denied);
+    io.bank()
+        .set_security(0b11, crate::core::space::RequesterId::ANONYMOUS);
+    // PIO0 raises flag 3 of the next block (PIO1) and flag 5 of the
+    // previous (PIO2); PIO1 reads the pins and raises a flag of PIO0's.
+    load(&pio0, &[irq_set(IRQ_NEXT | 3), irq_set(IRQ_PREV | 5), jmp(ALWAYS, 2)]);
+    load(&pio1, &[mov(X, 0, PINS), irq_set(IRQ_PREV | 1), jmp(ALWAYS, 2)]);
+    load(&pio2, &[mov(X, 0, PINS), jmp(ALWAYS, 1)]);
+    // PIO0's NEXTPREV write starts its own SM0 and PIO2's, not PIO1's.
+    wr(&pio0, CTRL, 1 | (1 << 16) | (1 << 20) | (1 << 24) | (1 << 26));
+    assert_eq!((rd(&pio0, CTRL), rd(&pio1, CTRL), rd(&pio2, CTRL)), (1, 0, 1));
+    enable(&pio1, 1);
+    run(&pio0, 6);
+    assert_eq!(rd(&pio1, IRQ), 0, "PIO0 cannot reach PIO1's flags");
+    assert_eq!(rd(&pio2, IRQ), 1 << 5, "but can its fellow Secure block's");
+    assert_eq!(rd(&pio0, IRQ), 0, "nor PIO1 PIO0's");
+    // All four pins are high: PIO1 sees the two granted, PIO2 all four.
+    assert_eq!(sm(&pio1, 0).x & 0xf, 0b0011);
+    assert_eq!(sm(&pio2, 0).x & 0xf, 0b1111);
+    // All three Secure again: one domain, every pin.
+    for word in &mut denied {
+        *word = 0b111 << FUNCSEL_PIO0;
+    }
+    io.bank().set_ns_functions(&denied);
+    wr(&pio0, sm_reg(0, SM_INSTR), u32::from(jmp(ALWAYS, 0)));
+    run(&pio0, 4);
+    assert_eq!(rd(&pio1, IRQ), 1 << 3);
+    wr(&pio1, sm_reg(0, SM_INSTR), u32::from(jmp(ALWAYS, 0)));
+    run(&pio0, 4);
+    assert_eq!(sm(&pio1, 0).x & 0xf, 0b1111);
+    // All three Non-secure: one domain again, and every block reads only
+    // the two granted pins.
+    io.bank().set_ns_functions(&[0; crate::dev::rp2::pins::MAX_PINS]);
+    wr(&pio2, sm_reg(0, SM_INSTR), u32::from(jmp(ALWAYS, 0)));
+    run(&pio0, 4);
+    assert_eq!(sm(&pio2, 0).x & 0xf, 0b0011);
+}
+
 #[test]
 fn a_wait_on_a_pin_sleeps_until_the_edge() {
     let (dev, io) = on_pins(&[]);

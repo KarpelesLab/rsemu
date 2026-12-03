@@ -186,8 +186,13 @@
 //!
 //! * `GPIOBASE` = 16: the register stores bit 4 and the window stays at
 //!   GPIO 0–31, which is all an RP2350A has.
-//! * The Non-secure restrictions (§11.1.1): every block sees every GPIO and
-//!   its neighbours.
+//! * The Non-secure restrictions are §10.6.2.2's, read from the pin bank
+//!   that `rp.accessctrl` tells: a block Non-secure code reaches (its
+//!   `NSP` bit) and one it does not neither see nor set each other's IRQ
+//!   flags, nor start, stop or restart each other's state machines through
+//!   `CTRL`; and a block Non-secure code reaches reads the pins not granted
+//!   to Non-secure code (`GPIO_NSMASK0`) as low. Out of reset no block is
+//!   Non-secure, so every block sees every GPIO and its neighbours.
 //! * DREQ as a handshake: `tx-dreq`/`rx-dreq` are the levels "not full" and
 //!   "not empty".
 //! * Which pins a program samples is read off its instructions
@@ -465,6 +470,9 @@ impl Group {
     fn after_load(&self) {
         {
             let mut g = self.state.lock();
+            // Derived from ACCESSCTRL through the bank, which a restore has
+            // put back by now: before the look-ahead, which runs under it.
+            self.take_security(&mut g);
             let Some(saved) = g.restoring.take() else {
                 return;
             };
@@ -691,6 +699,22 @@ impl Group {
         watched
     }
 
+    /// Read §10.6.2.2's view off the bank into the core: which blocks
+    /// Non-secure code reaches, and which pins it is granted. Returns
+    /// whether that changed anything. Takes the bank's leaf lock under the
+    /// group's.
+    fn take_security(&self, g: &mut Guarded) -> bool {
+        let Some(bank) = self.io.lock().bank.clone() else {
+            return false;
+        };
+        let ns = [0, 1, 2].map(|b| bank.ns_reachable(FUNCSEL_PIO0 + b as u32));
+        let pins = bank.ns_mask() as u32;
+        let moved = g.core.ns != ns || g.core.ns_pins != pins;
+        g.core.ns = ns;
+        g.core.ns_pins = pins;
+        moved
+    }
+
     /// Make `bank`'s pins the group's. `false` if it already has another's.
     fn set_bank(self: &Arc<Self>, bank: &Arc<PinBank>) -> bool {
         let mut ports: [Option<Arc<PinFunction>>; BLOCKS] = [const { None }; BLOCKS];
@@ -718,6 +742,7 @@ impl Group {
             let mut g = self.state.lock();
             g.ports = ports;
             g.core.set_inputs_settled(inputs);
+            self.take_security(&mut g);
             g.driven = [None; BLOCKS];
             g.invalidate();
             self.republish(&mut g);
@@ -759,6 +784,17 @@ impl PinClient for Group {
         // next event is.
         let mut g = self.state.lock();
         g.invalidate();
+        self.republish(&mut g);
+    }
+
+    fn security_changed(&self) {
+        // Up to this instant the blocks saw what they saw.
+        self.lazy.sync_marked(self.current_tick());
+        let mut g = self.state.lock();
+        if self.take_security(&mut g) {
+            g.core.wake_all();
+            g.invalidate();
+        }
         self.republish(&mut g);
     }
 

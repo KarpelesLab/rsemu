@@ -289,8 +289,9 @@ machine "rp2350a" {
   # The SIO's RISC-V platform timer (datasheet §3.1.8), usable from either
   # architecture: MTIME counting the RISCV tick, a comparator per core. Its
   # own device, mapped over the SIO's registers for it, so that the rest of
-  # the SIO stays a block nothing has to catch up.
-  object mtime      "rp.mtime"    { clock = tick_riscv, processors = [cpu0, cpu1] }
+  # the SIO stays a block nothing has to catch up. It is in the Secure SIO
+  # only; `bank0` says which core FORCE_CORE_NS makes Non-secure.
+  object mtime      "rp.mtime"    { clock = tick_riscv, processors = [cpu0, cpu1], bank0 = io_bank0 }
 
   # A PL011 takes its budget in character times, and the baud rate firmware
   # programs is not modelled: 115200 baud, ten bits a character, as its own

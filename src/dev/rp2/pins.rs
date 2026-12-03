@@ -562,6 +562,12 @@ pub trait PinClient: fmt::Debug + Send + Sync {
     /// ([`PinFunction::carried`], [`PinFunction::listening`]).
     fn after_mux_change(&self) {}
 
+    /// What `rp.accessctrl` says Non-secure code reaches has changed: the
+    /// pins granted to it ([`PinBank::ns_mask`]) or which peripherals it may
+    /// reach ([`PinBank::ns_reachable`]). For a client the §10.6.2.2 side
+    /// effects apply to — a PIO block.
+    fn security_changed(&self) {}
+
     /// The pins this client samples on its own clock, whose every edge it
     /// therefore has to be told of when it happens: one bit per pin. Must
     /// take no lock that the client holds while calling the bank; a client
@@ -888,6 +894,9 @@ pub struct PinBank {
     /// code may not reach ([`PinBank::set_ns_functions`]). Derived, like
     /// `ns_mask`.
     ns_denied: [AtomicU32; MAX_PINS],
+    /// `rp.accessctrl` has said which functions those are: there is a
+    /// Non-secure world to be reachable from ([`PinBank::ns_reachable`]).
+    ns_known: AtomicBool,
     outside: Outside,
     /// The peripherals watching the pins. Cloned out before any is called.
     watches: Mutex<Vec<Watch>>,
@@ -961,6 +970,7 @@ impl PinBank {
             ns_mask: AtomicU64::new(0),
             forced: AtomicU32::new(RequesterId::ANONYMOUS.0),
             ns_denied: [const { AtomicU32::new(0) }; MAX_PINS],
+            ns_known: AtomicBool::new(false),
             outside: Outside::default(),
             watches: Mutex::with_rank(LockRank::LEAF, Vec::new()),
             io_reset: ResetInput::new(),
@@ -1018,7 +1028,29 @@ impl PinBank {
         if old != ns_mask {
             self.drive_irqs();
             self.null_denied();
+            self.security_moved();
         }
+    }
+
+    /// Tell every client that the Non-secure view moved.
+    fn security_moved(&self) {
+        for watch in self.watchers() {
+            if let Some(client) = watch.client.upgrade() {
+                client.security_changed();
+            }
+        }
+    }
+
+    /// Whether the peripheral `FUNCSEL` = `funcsel` selects is one
+    /// Non-secure code may reach, as `rp.accessctrl` last said
+    /// ([`PinBank::set_ns_functions`]) — for a function whose peripheral is
+    /// the same on every pin, which pin 0's entry speaks for: a PIO block
+    /// (6–8), the PWM (4). False on a bank no ACCESSCTRL has spoken to:
+    /// without one there is no Non-secure code to reach anything.
+    #[must_use]
+    pub fn ns_reachable(&self, funcsel: u32) -> bool {
+        self.ns_known.load(Ordering::Acquire)
+            && self.ns_denied[0].load(Ordering::Acquire) >> (funcsel & 0x1f) & 1 == 0
     }
 
     /// Say, per pin, which `FUNCSEL` values select a peripheral that
@@ -1029,12 +1061,13 @@ impl PinBank {
     /// (§10.6.1, §10.6.2.2). What `rp.accessctrl` pushes whenever a bus
     /// access register moves.
     pub fn set_ns_functions(&self, denied: &[u32; MAX_PINS]) {
-        let mut moved = false;
+        let mut moved = !self.ns_known.swap(true, Ordering::AcqRel);
         for (slot, value) in self.ns_denied.iter().zip(denied) {
             moved |= slot.swap(*value, Ordering::AcqRel) != *value;
         }
         if moved {
             self.null_denied();
+            self.security_moved();
         }
     }
 

@@ -155,10 +155,17 @@
 //! from that peripheral's DREQ signals" ([`DreqSecurity`]; which register
 //! each request answers to is the table `DREQ_REGISTERS` in this file).
 //!
-//! Not modelled: PIO blocks of different security not seeing each other's
-//! flags and a Non-secure PIO reading Secure pins as zero; the platform
-//! timer under `FORCE_CORE_NS` (it answers Non-secure state, not core 1);
-//! the CoreSight and HSTX destinations, which nothing is mapped at.
+//! The PIO's two (§10.6.2.2) reach `rp.pio` through the same pin banks: a
+//! block Non-secure code reaches and one it does not see none of each
+//! other's flags, and a Non-secure-reachable block reads the pins not
+//! granted to Non-secure code as low ([`PinBank::ns_reachable`],
+//! [`PinClient::security_changed`](super::pins::PinClient::security_changed)).
+//! `FORCE_CORE_NS` reaches the platform timer (`rp.mtime`) through the bank
+//! too: core 1 made Non-secure finds the Non-secure SIO there, where the
+//! timer is not.
+//!
+//! Not modelled: the CoreSight and HSTX destinations, which nothing is
+//! mapped at.
 //!
 //! Without `space` the registers restrict nothing, as before.
 //!

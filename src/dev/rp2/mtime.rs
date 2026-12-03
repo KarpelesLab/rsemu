@@ -57,7 +57,12 @@
 //!
 //! The timer "is present only in the Secure SIO" (§3.1.1): a Non-secure
 //! access at these offsets — Arm Non-secure state, RISC-V U-mode — reaches
-//! the Non-secure SIO, where nothing is, and reads zero.
+//! the Non-secure SIO, where nothing is, and reads zero. So does one from
+//! core 1 while `ACCESSCTRL.FORCE_CORE_NS.CORE1` is set, which makes its
+//! accesses Non-secure "no matter the core's internal state" to the SIO as
+//! to everything else: `bank0` names the `rp.io-bank0` that ACCESSCTRL tells
+//! which core that is ([`PinBank::non_secure`]), as the SIO's own banks do.
+//! Without it an access is judged by the security it presents.
 //!
 //! # Not modelled
 //!
@@ -93,6 +98,7 @@ use crate::core::space::{
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSource};
+use crate::dev::rp2::pins::{PIN_BANK, PinBank};
 use crate::dev::rp2::resetin::{RESTART_PIN, Strobed, Strobes};
 use crate::dev::rp2::tickin::{self, TickInput, Ticked};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
@@ -169,6 +175,9 @@ struct Registers {
     /// The furthest tick a read has been answered at; derived, as in
     /// [`rp.timer`](super::timer).
     shown: AtomicU64,
+    /// The pin bank that knows which core `FORCE_CORE_NS` makes
+    /// Non-secure, once bound (`bank0`).
+    bank: Mutex<Option<Arc<PinBank>>>,
 }
 
 impl fmt::Debug for Registers {
@@ -183,6 +192,19 @@ impl fmt::Debug for Registers {
 }
 
 impl Registers {
+    /// Whether an access reaches the Secure SIO, where the timer is: made
+    /// in Secure state, and not by the core `FORCE_CORE_NS` makes
+    /// Non-secure.
+    #[inline]
+    fn secure(&self, attrs: MemAttrs) -> bool {
+        attrs.secure
+            && self
+                .bank
+                .lock()
+                .as_ref()
+                .is_none_or(|bank| !bank.non_secure(attrs))
+    }
+
     fn counting(&self, state: &State) -> bool {
         self.tick_in.running() && state.ctrl & CTRL_EN != 0
     }
@@ -359,7 +381,7 @@ impl MemOps for Registers {
         // "present only in the Secure SIO, as it is a Machine-mode
         // peripheral on RISC-V" (§3.1.1): the Non-secure SIO has nothing
         // at these offsets, which read zero there as its holes do.
-        if !attrs.secure {
+        if !self.secure(attrs) {
             dst.fill(0);
             return Ok(());
         }
@@ -378,7 +400,7 @@ impl MemOps for Registers {
             [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
             _ => return Err(BusError::BadAccess),
         };
-        if attrs.secure {
+        if self.secure(attrs) {
             self.write_reg(offset & !3, value, attrs);
         }
         Ok(())
@@ -422,6 +444,8 @@ pub struct Mtime {
     regs: Arc<Registers>,
     region: RegionRef,
     processors: Vec<String>,
+    /// The `bank0` property: the `rp.io-bank0` that knows `FORCE_CORE_NS`.
+    bank0: Option<String>,
 }
 
 impl Mtime {
@@ -440,6 +464,7 @@ impl Mtime {
                 .collect::<Result<Vec<String>>>()?,
             None => Vec::new(),
         };
+        let bank0 = r.optional_link("bank0")?.map(|l| String::from(l.as_str()));
         r.finish()?;
         if !processors.is_empty() && processors.len() != 2 {
             return Err(Error::Property(format!(
@@ -449,8 +474,16 @@ impl Mtime {
         }
         Ok(Mtime {
             processors,
+            bank0,
             ..Mtime::default()
         })
+    }
+
+    /// Judge accesses by `bank`'s Non-secure view as well as by their own
+    /// security: the core `FORCE_CORE_NS` names reaches the Non-secure SIO.
+    /// What [`Instance::bind`] does with `bank0`.
+    pub fn attach_bank(&self, bank: Arc<PinBank>) {
+        *self.regs.bank.lock() = Some(bank);
     }
 
     /// Say that `requester`'s accesses are core `cpu`'s.
@@ -478,6 +511,7 @@ impl Default for Mtime {
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
             shown: AtomicU64::new(0),
+            bank: Mutex::with_rank(LockRank::LEAF, None),
         });
         let region = Arc::new(Region::io(
             "mtime",
@@ -488,6 +522,7 @@ impl Default for Mtime {
             regs,
             region,
             processors: Vec::new(),
+            bank0: None,
         }
     }
 }
@@ -606,6 +641,9 @@ impl Instance for Mtime {
                 });
             }
         }
+        if let Some(path) = &self.bank0 {
+            self.attach_bank(ctx.export_as::<PinBank>(path, PIN_BANK)?);
+        }
         Ok(())
     }
 }
@@ -616,12 +654,21 @@ pub static CLASS: DeviceClass = DeviceClass {
     version: STATE_VERSION,
     summary: "RP2350 RISC-V platform timer: the SIO's 64-bit MTIME counting its tick, and a \
               comparator per core",
-    properties: &[PropertySpec {
-        name: "processors",
-        kind: ValueKind::List,
-        required: false,
-        summary: "the two cores, in core order: whose MTIMECMP an access reaches",
-    }],
+    properties: &[
+        PropertySpec {
+            name: "processors",
+            kind: ValueKind::List,
+            required: false,
+            summary: "the two cores, in core order: whose MTIMECMP an access reaches",
+        },
+        PropertySpec {
+            name: "bank0",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the rp.io-bank0 that knows which core FORCE_CORE_NS makes Non-secure \
+                      (default: an access is as Secure as it says)",
+        },
+    ],
     construct: |props| Ok(Box::new(Mtime::new(props)?)),
 };
 
@@ -648,6 +695,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schemas() -> Vec<ClassSchema> {
     let mut schema = ClassSchema::new(CLASS_NAME)
         .prop(PropSchema::new("processors", ValueKind::List))
+        .prop(PropSchema::new("bank0", ValueKind::Link))
         .region("")
         .region("regs")
         .port(tickin::ENABLE_PIN, PortDir::In)
@@ -740,6 +788,26 @@ mod tests {
         assert_eq!(rd_as(&dev, 0x1b8, ns), 0);
         wr_as(&dev, 0x1b8, 5, ns);
         assert_eq!(rd(&dev, 0x1b8), u32::MAX);
+    }
+
+    /// `FORCE_CORE_NS.CORE1` makes core 1 Non-secure to the SIO whatever
+    /// its own state: it finds no timer either, and core 0 still does.
+    #[test]
+    fn the_core_force_core_ns_names_finds_no_timer() {
+        use crate::core::space::RequesterId;
+        let dev = Mtime::default();
+        let bank = PinBank::bank0(30);
+        dev.attach_bank(Arc::clone(&bank));
+        let core1 = CORE0.with_requester(RequesterId(7));
+        wr(&dev, 0x1b8, 5);
+        assert_eq!(rd_as(&dev, 0x1b8, core1), 5, "not forced yet");
+        bank.set_security(0, RequesterId(7));
+        assert_eq!(rd_as(&dev, 0x1b8, core1), 0);
+        wr_as(&dev, 0x1b8, 9, core1);
+        assert_eq!(rd(&dev, 0x1b8), 5, "its write went nowhere");
+        assert_eq!(rd_as(&dev, 0x1b8, CORE0.with_requester(RequesterId(6))), 5);
+        bank.set_security(0, RequesterId::ANONYMOUS);
+        assert_eq!(rd_as(&dev, 0x1b8, core1), 5);
     }
 
     #[test]

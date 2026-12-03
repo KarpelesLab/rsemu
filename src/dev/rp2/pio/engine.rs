@@ -1131,6 +1131,12 @@ pub(super) struct Core {
     pub(super) visible: [u32; BLOCKS],
     /// Per block, the lines whose change is visible outside (`LINE_*`).
     pub(super) watched: [u16; BLOCKS],
+    /// Per block, whether Non-secure code may reach it (`ACCESSCTRL`'s
+    /// `NSP`), and the pins granted to Non-secure code (`GPIO_NSMASK0`):
+    /// §10.6.2.2's side effects ([`Core::linked`], [`Core::pins_of`]).
+    /// Configuration, as `visible` is: derived from ACCESSCTRL, not state.
+    pub(super) ns: [bool; BLOCKS],
+    pub(super) ns_pins: u32,
 }
 
 impl Core {
@@ -1144,7 +1150,31 @@ impl Core {
             queued: 0,
             visible: [0; BLOCKS],
             watched: [0b11; BLOCKS],
+            ns: [false; BLOCKS],
+            ns_pins: 0,
         }
+    }
+
+    /// Whether block `a` sees block `b`'s flags, and starts or stops its
+    /// state machines: itself, or a neighbour of the same security. "PIO
+    /// blocks which are accessible to Non-secure, and those which are not,
+    /// can not perform cross-PIO operations such as observing each other's
+    /// interrupt flags" (§10.6.2.2).
+    #[inline]
+    fn linked(&self, a: usize, b: usize) -> bool {
+        a == b || self.ns[a] == self.ns[b]
+    }
+
+    /// What block `b`'s state machines read off the pins: the inputs
+    /// through its synchroniser bypass — and, for a block Non-secure code
+    /// reaches, only the pins granted to Non-secure code: "PIO blocks which
+    /// are accessible to Non-secure can not read Secure-only GPIOs"
+    /// (§10.6.2.2). The others read low.
+    #[inline]
+    fn pins_of(&self, b: usize) -> u32 {
+        let bypass = self.blocks[b].bypass;
+        let pins = (self.in_raw & bypass) | (self.in_sync & !bypass);
+        if self.ns[b] { pins & self.ns_pins } else { pins }
     }
 
     /// Put block `b` back to power-on.
@@ -1368,7 +1398,8 @@ impl Core {
                 0
             }
         });
-        let (raw, sync) = (self.in_raw, self.in_sync);
+        let pins = [0, 1, 2].map(|b| self.pins_of(b));
+        let linked = [0, 1, 2].map(|b| [0, 1, 2].map(|r| self.linked(b, r)));
         let mut set = [0u8; BLOCKS];
         let mut clr = [0u8; BLOCKS];
         let mut moved = 0u8;
@@ -1380,8 +1411,8 @@ impl Core {
             // This block, the previous, the next (§11.4.11).
             let rel = [b, (b + BLOCKS - 1) % BLOCKS, (b + 1) % BLOCKS];
             let cx = Cx {
-                pins: (raw & block.bypass) | (sync & !block.bypass),
-                irq: rel.map(|r| flags[r]),
+                pins: pins[b],
+                irq: rel.map(|r| if linked[b][r] { flags[r] } else { 0 }),
             };
             let mut fxs = [Fx::default(); SMS];
             let mut any = false;
@@ -1449,8 +1480,10 @@ impl Core {
                 oe = (oe & !dirs.0) | dirs.1;
                 oe = (oe & !fx.side_dirs.0) | fx.side_dirs.1;
                 for k in 0..3 {
-                    set[rel[k]] |= fx.irq_set[k];
-                    clr[rel[k]] |= fx.irq_clr[k];
+                    if linked[b][rel[k]] {
+                        set[rel[k]] |= fx.irq_set[k];
+                        clr[rel[k]] |= fx.irq_clr[k];
+                    }
                 }
                 if fx.dirty {
                     moved |= MOVED_LINES;
@@ -1664,8 +1697,9 @@ impl Core {
                     ((b + 1) % BLOCKS, (strobe >> 20) & 0xf),
                 ];
                 for (other, mask) in neighbours {
+                    let linked = self.linked(b, other);
                     let block = &mut self.blocks[other];
-                    if !block.present || mask == 0 {
+                    if !block.present || mask == 0 || !linked {
                         continue;
                     }
                     if strobe & (1 << 24) != 0 {
@@ -1785,19 +1819,20 @@ impl Core {
         let tick = self.tick;
         self.mature_inputs();
         let rel = [b, (b + BLOCKS - 1) % BLOCKS, (b + 1) % BLOCKS];
-        let irq = rel.map(|r| {
-            if self.blocks[r].present {
+        let linked = rel.map(|r| self.linked(b, r));
+        let irq = [0, 1, 2].map(|k| {
+            let r = rel[k];
+            if self.blocks[r].present && linked[k] {
                 self.blocks[r].irq
             } else {
                 0
             }
         });
-        let (raw, sync) = (self.in_raw, self.in_sync);
-        let block = &mut self.blocks[b];
         let cx = Cx {
-            pins: (raw & block.bypass) | (sync & !block.bypass),
+            pins: self.pins_of(b),
             irq,
         };
+        let block = &mut self.blocks[b];
         let sm = &mut block.sm[n];
         // The interrupted instruction's own progress, to give back if the
         // forced one neither stalls nor jumps away from it.
@@ -1824,8 +1859,10 @@ impl Core {
         let mut set = [0u8; BLOCKS];
         let mut clr = [0u8; BLOCKS];
         for k in 0..3 {
-            set[rel[k]] |= fx.irq_set[k];
-            clr[rel[k]] |= fx.irq_clr[k];
+            if linked[k] {
+                set[rel[k]] |= fx.irq_set[k];
+                clr[rel[k]] |= fx.irq_clr[k];
+            }
         }
         self.commit_irq(set, clr);
     }
