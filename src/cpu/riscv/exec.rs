@@ -1181,12 +1181,16 @@ impl<'a> Exec<'a> {
             // and writes after that is free (see the module documentation).
             self.paid = self.h3;
         }
-        self.publish_position();
         // The bus is told which of the two reasons for reading this is, so a
         // mapping without `Perms::EXEC` refuses a fetch and answers a load.
+        // A fetch publishes only where it may reach a device
+        // ([`Exec::read_fetched`]).
         let read = match kind {
             Access::Fetch => self.read_fetched(phys, width),
-            _ => self.tlb.read_phys(self.space, phys, width, self.data_attrs),
+            _ => {
+                self.publish_position();
+                self.tlb.read_phys(self.space, phys, width, self.data_attrs)
+            }
         };
         self.settle();
         match read {
@@ -1568,7 +1572,6 @@ impl<'a> Exec<'a> {
             self.charge();
             self.paid = true;
         }
-        self.publish_position();
         let read = self.read_fetched(phys, Width::U32);
         self.settle();
         read.ok().map(|word| word as u32)
@@ -1648,12 +1651,24 @@ impl<'a> Exec<'a> {
     /// [`Exec::read_fetched`] from a page other than the last one's, under a
     /// new topology, or across the end of the page: through the hart's read
     /// cache, whose answer for the page is kept for the fetches that follow.
+    ///
+    /// The one fetch that publishes the hart's position
+    /// ([`Exec::publish_position`]), because it is the one that can reach a
+    /// device — flash behind its controller's device path, say — which is
+    /// caught up to where the hart stands. A fetch from the kept page reads
+    /// memory and nothing else, and publishes nothing, as `cpu::arm::v7m`'s
+    /// fetches never have: what a position published there could do is
+    /// reach a device's event a few instructions before the next data access
+    /// or the end of the turn would, and the round is already bounded by
+    /// every event a device had when it began. That is also what a
+    /// translated block does, which fetches nothing at all.
     #[inline(never)]
     fn read_fetched_paged(
         &mut self,
         phys: u64,
         width: Width,
     ) -> crate::core::space::MemResult<u64> {
+        self.publish_position();
         let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
         self.fetch_span = self.tlb.span_phys(self.space, phys, attrs);
         self.fetch_page = if self.fetch_span.is_some() {
