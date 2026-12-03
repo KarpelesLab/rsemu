@@ -3239,6 +3239,12 @@ Consumed by RSEMU_STM32U5_HAL_DIR in tests/stm32u5_hal.rs."
 # set the variable, or the RISC-V half is skipped with a note.
 readonly RP2350_SDK_REPO="https://github.com/raspberrypi/pico-sdk"
 readonly RP2350_SDK_REV="a1438dff1d38bd9c65dbd693f0e5db4b9ae91779"   # 2.2.0
+# pico-examples (BSD-3-Clause), at the tag that goes with that SDK: Raspberry
+# Pi's own programs for the part, all of which are built for `pico2` into
+# `build-examples/` (and `build-examples-riscv/`) for tests/rp2350_examples.rs
+# and tests/rp2350_riscv_examples.rs to run.
+readonly RP2350_EXAMPLES_REPO="https://github.com/raspberrypi/pico-examples"
+readonly RP2350_EXAMPLES_REV="4c3a3dc0196dd426fddd709616d0da984e027bab"   # sdk-2.2.0
 readonly RP2350_ROM_URL="https://github.com/raspberrypi/pico-bootrom-rp2350/releases/download"
 readonly RP2350_ROM_A2_SHA256="196c503fbb17b2ad21a1f496574786af698f9376af9a5f79e5e75293c9e12191"
 readonly RP2350_ROM_A4_SHA256="c5f9c48c6539f043c423344a53ceaea3774dd1e4c337af49da741a5d259c84bc"
@@ -3363,14 +3369,48 @@ fetch_rp2350() {
 			ok "riscv $(basename -- "$bin") ($(wc -c <"$bin" | tr -d ' ') bytes)"
 		done
 	else
+		riscv_gcc=""
 		note "  no prebuilt RISC-V toolchain for $(uname -s)-$(uname -m): skipping build-sdk-riscv"
 		note "  (set PICO_RISCV_TOOLCHAIN_PATH to one with newlib and the"
 		note "   rv32imac_zicsr_zifencei_zba_zbb_zbs_zbkb multilib to build it)"
+	fi
+	# Raspberry Pi's example programs, every one that builds for a Pico 2
+	# without Wi-Fi: about 150 images a processor pair, several minutes each.
+	# `-k`: an example that does not build is one the tests do not list.
+	git_at "$RP2350_EXAMPLES_REPO" "$RP2350_EXAMPLES_REV" "${dest}/pico-examples"
+	local ex_build="${dest}/build-examples"
+	rm -rf "$ex_build"
+	mkdir -p "$ex_build"
+	note "  building pico-examples for pico2 ..."
+	PICO_SDK_PATH="${dest}/pico-sdk" cmake -S "${dest}/pico-examples" -B "$ex_build" \
+		-DCMAKE_BUILD_TYPE=Release -DPICO_BOARD=pico2 \
+		-Dpicotool_DIR="${build}/_deps/picotool" >"${ex_build}/cmake.log" 2>&1 ||
+		die "cmake failed; see ${ex_build}/cmake.log"
+	cmake --build "$ex_build" --parallel -- -k >"${ex_build}/build.log" 2>&1 ||
+		note "  some examples did not build; see ${ex_build}/build.log"
+	[ -f "${ex_build}/hello_world/serial/hello_serial.bin" ] ||
+		die "no hello_serial.bin; see ${ex_build}/build.log"
+	ok "pico-examples: $(find "$ex_build" -name '*.bin' -not -path '*/_deps/*' | wc -l | tr -d ' ') images"
+	if [ -n "${riscv_gcc:-}" ]; then
+		local ex_riscv="${dest}/build-examples-riscv"
+		rm -rf "$ex_riscv"
+		mkdir -p "$ex_riscv"
+		note "  building pico-examples for pico2, rp2350-riscv ..."
+		PICO_SDK_PATH="${dest}/pico-sdk" PICO_TOOLCHAIN_PATH="$riscv_gcc" \
+			cmake -S "${dest}/pico-examples" -B "$ex_riscv" -DCMAKE_BUILD_TYPE=Release \
+			-DPICO_BOARD=pico2 -DPICO_PLATFORM=rp2350-riscv \
+			-Dpicotool_DIR="${build}/_deps/picotool" >"${ex_riscv}/cmake.log" 2>&1 ||
+			die "cmake failed; see ${ex_riscv}/cmake.log"
+		cmake --build "$ex_riscv" --parallel -- -k >"${ex_riscv}/build.log" 2>&1 ||
+			note "  some RISC-V examples did not build; see ${ex_riscv}/build.log"
+		ok "pico-examples, riscv: $(find "$ex_riscv" -name '*.bin' -not -path '*/_deps/*' | wc -l | tr -d ' ') images"
 	fi
 	write_notice "$dest" "rp2350 — Raspberry Pi's RP2350 boot ROM and a pico-sdk smoke firmware
 The app: tests/fixtures/rp2350-sdk (rsemu, MIT).
 ${RP2350_ROM_URL}/{A2,A4}/bootrom-combined.bin (pico-bootrom-rp2350, BSD-3-Clause)
 ${RP2350_SDK_REPO} @ ${RP2350_SDK_REV} (BSD-3-Clause)
+${RP2350_EXAMPLES_REPO} @ ${RP2350_EXAMPLES_REV} (BSD-3-Clause),
+built into build-examples/ and build-examples-riscv/
 picotool, fetched and built by pico-sdk's CMake (BSD-3-Clause), with
 Mbed TLS from pico-sdk's lib/mbedtls submodule (Apache-2.0) to hash and
 sign the secure_* images; build-sdk/secure-test-key.pem is a throwaway
