@@ -394,7 +394,7 @@ pub(crate) mod tests {
         dev.regs.read_reg(offset, MemAttrs::DEFAULT).unwrap()
     }
 
-    fn write(dev: &Pll, offset: u64, value: u32, op: AliasOp) {
+    pub(crate) fn write(dev: &Pll, offset: u64, value: u32, op: AliasOp) {
         dev.regs
             .write_reg(offset, value, op, MemAttrs::DEFAULT)
             .unwrap();

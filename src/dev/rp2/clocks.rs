@@ -10,7 +10,7 @@
 //! | `12n + 4` | `CLK_x_DIV` | 16.16 for `gpout` and `sys`; integer only, 8 bits for `ref`, 2 for `peri`/`hstx`, 4 for `usb`/`adc` |
 //! | `12n + 8` | `CLK_x_SELECTED` | one-hot glitchless mux position for `ref` and `sys`; hard-wired 1 elsewhere |
 //! | `0x78`–`0x80` | `DFTCLK_*_CTRL` | storage |
-//! | `0x84`, `0x88` | `CLK_SYS_RESUS_CTRL`, `_STATUS` | storage; never resuscitates |
+//! | `0x84`, `0x88` | `CLK_SYS_RESUS_CTRL`, `_STATUS` | the resuscitation circuit |
 //! | `0x8c`–`0xa8` | `FC0_*` | the frequency counter |
 //! | `0xac`–`0xb8` | `WAKE_EN0/1`, `SLEEP_EN0/1` | storage |
 //! | `0xbc`, `0xc0` | `ENABLED0/1` | read-only: `WAKE_EN0/1` |
@@ -100,7 +100,14 @@
 //!   `FC0_MIN_KHZ`/`FC0_MAX_KHZ`; a stopped source or a stopped `clk_ref`
 //!   gives `DIED` and `FAIL`. `FC0_INTERVAL`'s accuracy steps and `FC0_DELAY`
 //!   change nothing.
-//! * The `irq` output is `INTS`.
+//! * **Resus** (§8.1.5): with `CLK_SYS_RESUS_CTRL.ENABLE` set, a clk_sys
+//!   that stops while clk_ref runs — its PLL powered down under it, its
+//!   source switched off — or a write of `FRCE`, puts clk_sys on clk_ref
+//!   whatever `CLK_SYS_CTRL` says, sets `RESUSSED` and `INTR`, and holds
+//!   until `CLEAR` is written: pico-sdk's `clocks_enable_resus` and its
+//!   handler work as on the part. It acts at the change that stopped
+//!   clk_sys rather than `TIMEOUT` clk_ref cycles later.
+//! * The `irq` output is `INTS`: `INTR & INTE | INTF`.
 //!
 //! # The DORMANT state
 //!
@@ -126,9 +133,6 @@
 //!
 //! # What is not
 //!
-//! * **Resus.** `CLK_SYS_RESUS_CTRL` is storage: no timeout runs, `FRCE`
-//!   forces nothing, `RESUSSED` and `INTR` stay zero. `INTF` is the only
-//!   way to raise the interrupt.
 //! * **Peripherals in the DORMANT state.** `dormant` (below) stops the
 //!   processors and, through `rp.ticks`, the timers and the watchdog. The
 //!   other blocks' clock domains keep the rate they had — a PWM slice left
@@ -180,7 +184,8 @@ const CLASS_NAME: &str = "rp.clocks";
 /// oscillator: what a board holds its processors and stops its tick
 /// generators with.
 pub const DORMANT_PIN: &str = "dormant";
-const STATE_VERSION: u32 = 1;
+/// 2: `RESUSSED` follows `INTF`.
+const STATE_VERSION: u32 = 2;
 
 /// The low-power oscillator's nominal rate (datasheet §8.4).
 pub const DEFAULT_LPOSC_HZ: u64 = 32_768;
@@ -316,6 +321,9 @@ const INTS: u64 = 0xd0;
 const DFTCLK_MASK: u32 = 3;
 const RESUS_CTRL_MASK: u32 = 0x0001_11ff;
 const RESUS_CTRL_RESET: u32 = 0xff;
+const RESUS_ENABLE: u32 = 1 << 8;
+const RESUS_FRCE: u32 = 1 << 12;
+const RESUS_CLEAR: u32 = 1 << 16;
 const FC0_REF_KHZ_MASK: u32 = 0x000f_ffff;
 const FC0_KHZ_MASK: u32 = 0x01ff_ffff;
 const FC0_DELAY_MASK: u32 = 7;
@@ -434,6 +442,9 @@ struct State {
     sleep_en: [u32; 2],
     inte: u32,
     intf: u32,
+    /// `CLK_SYS_RESUS_STATUS.RESUSSED`, and `INTR`: clk_sys is being held
+    /// on clk_ref whatever `CLK_SYS_CTRL` says.
+    resussed: bool,
 }
 
 impl State {
@@ -459,12 +470,43 @@ impl State {
             sleep_en: EN_MASK,
             inte: 0,
             intf: 0,
+            resussed: false,
         }
     }
 
+    /// `INTR`: the resus.
+    fn intr(&self) -> u32 {
+        u32::from(self.resussed)
+    }
+
+    /// `INTS`: "after masking & forcing".
     fn ints(&self) -> u32 {
-        // `INTR` is always zero: resus never fires.
-        self.intf
+        (self.intr() & self.inte) | self.intf
+    }
+
+    /// The resuscitation circuit (§8.1.5): with `ENABLE` set and `CLEAR`
+    /// not, a clk_sys that has stopped — or `FRCE` — switches clk_sys to
+    /// clk_ref and sets `RESUSSED`, which raises the interrupt and holds
+    /// until firmware writes `CLEAR`. "There is no way for resus to revive
+    /// the chip if clk_ref is also stopped."
+    ///
+    /// The circuit waits `TIMEOUT` clk_ref cycles without a clk_sys edge
+    /// before it acts — about 0.5 µs at pico-sdk's timeout of 6 and a
+    /// 12 MHz clk_ref; here it acts at the change that stopped clk_sys.
+    fn resuscitate(&mut self, i: &Inputs) {
+        if self.resussed
+            || self.resus_ctrl & RESUS_ENABLE == 0
+            || self.resus_ctrl & RESUS_CLEAR != 0
+        {
+            return;
+        }
+        let rates = self.rates(i);
+        if rates[REF].is_zero() {
+            return;
+        }
+        if self.resus_ctrl & RESUS_FRCE != 0 || rates[SYS].is_zero() {
+            self.resussed = true;
+        }
     }
 
     /// `AUXSRC`, which sits at bit 5 in every generator.
@@ -513,7 +555,7 @@ impl State {
         };
         out[REF] = self.divided(REF, source);
 
-        let source = if self.ctrl[SYS] & 1 == 0 {
+        let source = if self.ctrl[SYS] & 1 == 0 || self.resussed {
             out[REF]
         } else {
             match self.auxsrc(SYS) {
@@ -692,7 +734,11 @@ impl Registers {
     /// No lock held on entry; none held across an outward call.
     fn refresh(&self) {
         let inputs = self.inputs();
-        let state = *self.state.lock();
+        let state = {
+            let mut state = self.state.lock();
+            state.resuscitate(&inputs);
+            *state
+        };
         self.irq.drive(state.ints() != 0);
         let rates = state.rates(&inputs);
         if self.rates.publish(rates) {
@@ -765,7 +811,6 @@ impl RegBlock for Registers {
                 state.dftclk[((offset - DFTCLK_XOSC_CTRL) / 4) as usize]
             }
             RESUS_CTRL => state.resus_ctrl,
-            RESUS_STATUS => 0,
             FC0_REF_KHZ => state.fc_ref_khz,
             FC0_MIN_KHZ => state.fc_min_khz,
             FC0_MAX_KHZ => state.fc_max_khz,
@@ -778,7 +823,8 @@ impl RegBlock for Registers {
             WAKE_EN1 | ENABLED1 => state.wake_en[1],
             SLEEP_EN0 => state.sleep_en[0],
             SLEEP_EN1 => state.sleep_en[1],
-            INTR => 0,
+            RESUS_STATUS => u32::from(state.resussed),
+            INTR => state.intr(),
             INTE => state.inte,
             INTF => state.intf,
             INTS => state.ints(),
@@ -808,7 +854,13 @@ impl RegBlock for Registers {
                         &mut state.dftclk[((offset - DFTCLK_XOSC_CTRL) / 4) as usize],
                         DFTCLK_MASK,
                     ),
-                    RESUS_CTRL => rw(&mut state.resus_ctrl, RESUS_CTRL_MASK),
+                    RESUS_CTRL => {
+                        rw(&mut state.resus_ctrl, RESUS_CTRL_MASK);
+                        // "Send ctrl_clear=1" once the error is corrected.
+                        if state.resus_ctrl & RESUS_CLEAR != 0 {
+                            state.resussed = false;
+                        }
+                    }
                     FC0_REF_KHZ => rw(&mut state.fc_ref_khz, FC0_REF_KHZ_MASK),
                     FC0_MIN_KHZ => rw(&mut state.fc_min_khz, FC0_KHZ_MASK),
                     FC0_MAX_KHZ => rw(&mut state.fc_max_khz, FC0_KHZ_MASK),
@@ -1002,6 +1054,7 @@ impl Device for Clocks {
             state.sleep_en[1],
             state.inte,
             state.intf,
+            u32::from(state.resussed),
         ] {
             w.write_u32(word)?;
         }
@@ -1034,6 +1087,7 @@ impl Device for Clocks {
         state.sleep_en = [r.read_u32()? & EN_MASK[0], r.read_u32()? & EN_MASK[1]];
         state.inte = r.read_u32()? & INT_MASK;
         state.intf = r.read_u32()? & INT_MASK;
+        state.resussed = r.read_u32()? & 1 != 0;
         *self.regs.state.lock() = state;
         self.regs.refresh();
         Ok(())
@@ -1675,7 +1729,7 @@ mod tests {
     }
 
     #[test]
-    fn intf_raises_the_irq_and_resus_is_storage() {
+    fn intf_raises_the_irq_and_resus_needs_a_running_clk_ref() {
         let clocks = Clocks::default();
         let (_wire, probe) = watch_irq(&clocks);
         // `clocks_enable_resus`.
@@ -1690,6 +1744,45 @@ mod tests {
         assert!(probe.is_high());
         write(&clocks, INTF, 1, AliasOp::Clear);
         assert!(!probe.is_high());
+    }
+
+    /// hello_resus.c from pico-examples: `clocks_enable_resus`, then
+    /// `pll_deinit(pll_sys)` under a running clk_sys, then the SDK's
+    /// handler putting clk_sys on clk_ref and clearing the resus.
+    #[test]
+    fn a_clk_sys_whose_pll_stops_is_resuscitated_onto_clk_ref() {
+        let b = board();
+        let (_wire, probe) = watch_irq(&b.clocks);
+        sdk_xosc_init(&b.xosc);
+        sdk_pll_init(&b.pll_sys, 1, 125, 5, 2);
+        sdk_clock_configure_undivided(&b.clocks, Clock::REF, 2, 0);
+        sdk_clock_configure_undivided(&b.clocks, Clock::SYS, 1, 0);
+        assert_eq!(hz(&b.clocks, Clock::SYS), Rational::integer(150 * MHZ));
+        write(&b.clocks, INTE, 1, AliasOp::Write);
+        write(&b.clocks, RESUS_CTRL, RESUS_ENABLE | 6, AliasOp::Write);
+        assert_eq!(read(&b.clocks, RESUS_STATUS), 0);
+        assert!(!probe.is_high());
+        // pll_deinit: PWR = all powered down.
+        crate::dev::rp2::pll::tests::write(&b.pll_sys, 0x04, 0x2d, AliasOp::Write);
+        assert_eq!(read(&b.clocks, RESUS_STATUS), 1);
+        assert_eq!((read(&b.clocks, INTR), read(&b.clocks, INTS)), (1, 1));
+        assert!(probe.is_high());
+        assert_eq!(hz(&b.clocks, Clock::SYS), Rational::integer(12 * MHZ), "on clk_ref");
+        assert_eq!(read(&b.clocks, ctrl(Clock::SYS)) & 1, 1, "CTRL is not rewritten");
+        // clocks_handle_resus.
+        sdk_clock_configure_undivided(&b.clocks, Clock::SYS, 0, 0);
+        write(&b.clocks, RESUS_CTRL, RESUS_CLEAR, AliasOp::Set);
+        assert_eq!(read(&b.clocks, RESUS_STATUS), 0);
+        write(&b.clocks, RESUS_CTRL, RESUS_CLEAR, AliasOp::Clear);
+        assert_eq!(read(&b.clocks, RESUS_STATUS), 0, "clk_sys runs, so it stays clear");
+        assert!(!probe.is_high());
+        // FRCE forces one.
+        write(&b.clocks, RESUS_CTRL, RESUS_FRCE, AliasOp::Set);
+        assert_eq!(read(&b.clocks, RESUS_STATUS), 1);
+        // A snapshot carries it.
+        let restored = Clocks::default();
+        crate::dev::rp2::round_trip(&b.clocks, &restored);
+        assert_eq!(read(&restored, RESUS_STATUS), 1);
     }
 
     #[test]
