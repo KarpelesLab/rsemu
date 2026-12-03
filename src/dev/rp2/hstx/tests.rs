@@ -893,3 +893,35 @@ fn the_outputs_are_on_gpio_12_to_19_under_function_0() {
     mux(&bank, 12, 5);
     assert_eq!((bank.inputs(MemAttrs::DEFAULT) >> 12) & 1, 0);
 }
+
+#[test]
+fn a_restored_stream_is_still_what_a_read_of_its_pins_asks() {
+    use crate::dev::rp2::pins::PinBank;
+    use crate::dev::rp2::pins::testkit::mux;
+
+    let board = || {
+        let bank = PinBank::bank0(30);
+        let dev = Hstx::default();
+        assert!(dev.attach(&bank, None));
+        for pin in 12..20 {
+            mux(&bank, pin, FUNCSEL_HSTX);
+        }
+        (bank, dev)
+    };
+    let (bank, dev) = board();
+    wc(&dev, BIT0, 1 << 8);
+    wc(&dev, BIT0 + 4, (1 << 8) | BIT_INV);
+    wc(&dev, CSR, csr(5, 2, 5, 0) | CSR_EN);
+    // A machine built from power-on, where the block is off, then made the
+    // one that was saved: whether the outputs are a waveform is derived,
+    // and nobody writes a register to say so again.
+    let (other, restored) = board();
+    crate::dev::rp2::round_trip(&dev, &restored);
+    for dev in [&dev, &restored] {
+        push(dev, 0b11_0000_0001);
+        run(dev, 1);
+    }
+    let pins = |bank: &PinBank| (bank.inputs(MemAttrs::DEFAULT) >> 12) & 0b11;
+    assert_eq!(pins(&bank), 0b01);
+    assert_eq!(pins(&other), pins(&bank), "the restored stream is asked");
+}

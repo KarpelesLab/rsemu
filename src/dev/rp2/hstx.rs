@@ -1523,6 +1523,15 @@ impl Device for Hstx {
         }
         self.core.dreq_driven.store(state.requesting, Ordering::Release);
         self.core.drive_dreq(state.requesting);
+        // Whether the outputs are a waveform follows from the registers, and
+        // is derived: without it a read of an unobserved pin would not ask
+        // the stream, and would see the level of the machine this one
+        // replaced. What is on the pins is the bank's to restore, as for
+        // the PWM.
+        if let Some(pins) = self.core.pins() {
+            let live = if state.enabled() { PIN_MASK } else { 0 };
+            pins.bank.set_live(&pins.function, PIN_MASK, live);
+        }
         Ok(())
     }
 
