@@ -492,9 +492,12 @@ machine "rp2350a-riscv" {
   wire psm.sio        -> sio.restart
   wire psm.sio        -> mtime.restart
   wire psm.accessctrl -> accessctrl.restart
-  # A processor stage resets its hart.
-  wire psm.proc0 -> cpu0.reset
-  wire psm.proc1 -> cpu1.reset
+  # A processor stage resets its hart and — while FRCE_OFF names it — holds
+  # it, as on the Arm board.
+  wire psm.proc0     -> cpu0.reset
+  wire psm.proc0-off -> cpu0.hold
+  wire psm.proc1     -> cpu1.reset
+  wire psm.proc1-off -> cpu1.hold
   # A chip-level reset — a watchdog event POWMAN.WDSEL makes one — restarts
   # every stage, clears PSM's own registers and the watchdog's, scratch
   # included; POWMAN's scratch and BOOT registers are what outlives it. One
@@ -520,10 +523,15 @@ machine "rp2350a-riscv" {
   wire powman.alarm          -> xosc.wake
   wire powman.alarm          -> rosc.wake
   wire clocks.dormant        -> ticks.stop
-  # The Hazard3 model has no `hold` input, so nothing here stops the harts:
-  # firmware that goes dormant spins in pico-sdk's wait for the oscillator
-  # to be stable again — which ends when it would have woken — and a request
-  # to power the switched core down is left waiting (src/dev/rp2/powman.rs).
+  # The processors stand still with their clock, and with their supply:
+  # `powman.swcore-off` is high while the switched core is powered down,
+  # from a `STATE` request until the always-on timer's alarm brings it back
+  # through a chip-level reset. A held core executes nothing, so a dormant
+  # board costs the host what one asleep in `wfi` does.
+  wire clocks.dormant    -> cpu0.hold
+  wire clocks.dormant    -> cpu1.hold
+  wire powman.swcore-off -> cpu0.hold
+  wire powman.swcore-off -> cpu1.hold
   # ---------------------------------------------------------------------
   # Subsystem resets (datasheet §7.5; resets.h). `resets.<field>` is the
   # RESETS.RESET bit of that name, high while the block is held in reset: its
@@ -532,6 +540,8 @@ machine "rp2350a-riscv" {
   # resetin.rs). One bit has nothing to reset here and is left
   # unconnected: `jtag`, which is not modelled. Blocks with no bit in RESETS — the
   # clock generators and oscillators, the watchdog, POWMAN, TICKS, the
+  # SIO, QMI, boot RAM, OTP and ACCESSCTRL — have no `reset` input: the
+  # power-on state machine restarts them, above.
   # ---------------------------------------------------------------------
   wire resets.adc        -> adc.reset          # bit 0
   wire resets.busctrl    -> busctrl.reset      # bit 1

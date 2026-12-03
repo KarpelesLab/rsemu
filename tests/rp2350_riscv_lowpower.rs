@@ -1,19 +1,22 @@
 //! `tests/rp2350_lowpower.rs` on the `rp2350a-riscv` board: the DORMANT
-//! state as the same firmware, built for the Hazard3 cores, enters and
-//! leaves it.
+//! state and a powered-down switched core, as the same firmware, built for
+//! the Hazard3 cores, enters and leaves them (datasheet §6.2 and §6.5).
 //!
 //! ```sh
 //! RSEMU_RP2350_DIR=testdata/rp2350 cargo test --release --test rp2350_riscv_lowpower -- --nocapture
 //! ```
 //!
-//! What firmware can observe is the same as on the Arm board: the
-//! oscillator stops, `STABLE` reads 0, the timers stand still, and the sleep
-//! ends when the pin or the always-on alarm says so. What differs is under
-//! it. The Hazard3 model has no `hold` input, so the harts are not stopped:
-//! pico-sdk's wait for `STABLE` is executed rather than skipped, and a
-//! dormant RISC-V board costs the host a busy loop. For the same reason
-//! POWMAN cannot power the switched core down here and the firmware does
-//! not ask it to.
+//! The assertions are the Arm test's. A Hazard3 has no pin of its own for
+//! either state — what stops it is that its clock stops, or its supply goes —
+//! so the board holds both harts through their `hold` input exactly as it
+//! holds the Cortex-M33s: `clocks.dormant` and `powman.swcore-off`. A held
+//! hart executes nothing; pico-sdk's wait for the oscillator to be stable is
+//! not executed while the chip sleeps, and the switched core comes back
+//! through the boot ROM's RISC-V entry point when the alarm powers it up.
+//!
+//! The last test holds the board dormant for a minute: it executes
+//! nothing, so the host pays for the scheduler's rounds and no more, as it
+//! does for a board asleep in `wfi`.
 
 #![cfg(feature = "machine-rp2350a-riscv")]
 
@@ -143,6 +146,21 @@ fn number(out: &str, prefix: &str, key: &str) -> u64 {
         .unwrap_or_else(|e| panic!("`{line}`: {e}"))
 }
 
+/// The same, for a hexadecimal field.
+fn hex(out: &str, prefix: &str, key: &str) -> u64 {
+    let line = out
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no `{prefix}` line in:\n{out}"));
+    let value = line
+        .split_whitespace()
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == key)
+        .unwrap_or_else(|| panic!("no `{key}` in `{line}`"))
+        .1;
+    u64::from_str_radix(value, 16).unwrap_or_else(|e| panic!("`{line}`: {e}"))
+}
+
 fn run(rom_dir: &str, revision: u64) {
     let Some(mut b) = board(rom_dir, revision) else {
         return;
@@ -187,18 +205,72 @@ fn run(rom_dir: &str, revision: u64) {
     let aon = number(&b.out, "again: woke", "aon_ms");
     assert!(aon <= 1, "a level that is already there: {aon} ms");
 
-    // The Arm firmware goes on to power the switched core down; this one
-    // is finished.
+    // 4: the switched core powered down for 80 ms.
+    b.until("powering down", 200);
+    assert!(!b.out.contains("refused"), "{}", b.out);
+    b.run_ms(55);
+    assert!(!b.out.contains("stage 1"), "nothing runs without power");
+    assert!(b.pins.pin_level(4), "an isolated pad holds its level");
     b.until("done", 500);
     eprintln!("{}", b.out);
+    let stage = "stage 1:";
+    assert_eq!(
+        hex(&b.out, stage, "chip_reset"),
+        0x0200_0000,
+        "HAD_SWCORE_PD"
+    );
+    assert_eq!(hex(&b.out, stage, "last_pwrup"), 0x40, "the alarm");
+    assert_eq!(hex(&b.out, stage, "state") & 0xff, 0, "everything is on");
+    assert_eq!(hex(&b.out, stage, "aon1"), 0x5ca1_ab1e, "POWMAN's scratch");
+    assert_eq!(
+        hex(&b.out, stage, "pad4"),
+        0x116,
+        "every pad comes back isolated"
+    );
+    // Eighty milliseconds without power, then the ROM's boot (about 60 ms
+    // with the A2 image and 200 ms with A4, as it runs here) and the SDK's
+    // start-up before the firmware can look at the clock again.
+    let slept = number(&b.out, stage, "slept_ms");
+    assert!(
+        (80..=600).contains(&slept),
+        "{slept} ms across the power-down"
+    );
+    assert!(b.pins.pin_level(4), "and its pin has not moved");
 }
 
 #[test]
-fn dormant_firmware_wakes_when_the_part_would_on_a2() {
+fn dormant_and_powered_down_firmware_wakes_when_the_part_would_on_a2() {
     run("bootrom-a2", 2);
 }
 
 #[test]
-fn dormant_firmware_wakes_when_the_part_would_on_a4() {
+fn dormant_and_powered_down_firmware_wakes_when_the_part_would_on_a4() {
     run("bootrom-a4", 3);
+}
+
+/// Composes with idle skipping: with both cores held there is nothing to
+/// interpret, so a dormant board costs the host what one asleep in `wfi`
+/// does — the scheduler's rounds — and guest time goes by a few hundred
+/// times faster than the wall clock. A minute of it here, and the sleep
+/// is still the same sleep at the end: the pin ends it.
+#[test]
+fn a_minute_dormant_is_still_one_sleep() {
+    let Some(mut b) = board("bootrom-a2", 2) else {
+        return;
+    };
+    b.until("pin: sleeping", 500);
+    b.run_ms(5);
+    let started = std::time::Instant::now();
+    b.machine
+        .run_for(GlobalTime::from_nanos(60_000_000_000))
+        .expect("it runs");
+    eprintln!("a minute dormant: {:?} of host time", started.elapsed());
+    b.run_ms(1);
+    assert!(!b.out.contains("pin: woke"));
+    b.pins.set_external(6, Some(true));
+    b.until("pin: woke", 100);
+    let aon = number(&b.out, "pin: woke", "aon_ms");
+    let us = number(&b.out, "pin: woke", "timer_us");
+    assert!(aon >= 60_000, "{aon} ms on the always-on timer");
+    assert!(us < 2_000, "{us} us on a timer whose clock had stopped");
 }

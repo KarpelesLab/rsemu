@@ -128,7 +128,6 @@ int main(void) {
     runtime_init_clocks();
     setup_default_uart();
 
-#ifndef __riscv
     // Power the switched core down, a pin left driving high, for 80 ms.
     gpio_init(PIN_HELD);
     gpio_set_dir(PIN_HELD, GPIO_OUT);
@@ -141,8 +140,4 @@ int main(void) {
     int rc = powman_set_power_state(POWMAN_POWER_STATE_NONE);
     if (rc != PICO_OK) printf("refused: %d\n", rc);
     while (1) __wfi();
-#else
-    puts("done");
-    while (1) tight_loop_contents();
-#endif
 }
