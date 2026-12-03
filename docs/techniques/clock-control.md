@@ -87,9 +87,13 @@ off an 8 MHz can reaches `A = 42`, a 336 MHz unit tick, and about 1700 years of
 
 ## What it does not do
 
-* **It does not gate.** An output whose source has stopped leaves its domain at
-  the rate it had. Stopping a domain is `ClockForest::set_gated`, and it goes
-  with the peripheral clock-enable half of the same problem.
+* **It gates only on request.** An output whose source has stopped leaves its
+  domain at the rate it had; nothing infers a stop from a rating. A controller
+  that knows a domain has stopped says so with `ClockControl::request_gate`,
+  which, like a rate change, takes effect at the next scheduling boundary
+  (`ClockForest::set_gated` underneath). The RP2350's `WAKE_EN`/`SLEEP_EN`
+  gates and DORMANT are the worked example: a closed gate stops the block's
+  domain, so the block itself never consults a gate on its hot path.
 * **It does not reparent.** A rating is measured against the domain's *parent*,
   so a controller cannot say which crystal an output came from. A board with
   one declared high-speed oscillator models its internal RC and its PLL as
