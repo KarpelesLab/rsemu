@@ -310,3 +310,12 @@ target_link_libraries(pinmux pico_stdlib hardware_pio hardware_pwm hardware_i2c
 pico_enable_stdio_uart(pinmux 1)
 pico_enable_stdio_usb(pinmux 0)
 pico_add_extra_outputs(pinmux)
+
+# tests/rp2350_uart_timing.rs: the time a UART takes — frames, BUSY and TXFE,
+# UARTEN in the middle of a character, the transmit interrupt's transition,
+# the receive timeout in loopback, and a line of stdio.
+add_executable(uart_timing uart_timing.c)
+target_link_libraries(uart_timing pico_stdlib hardware_uart)
+pico_enable_stdio_uart(uart_timing 1)
+pico_enable_stdio_usb(uart_timing 0)
+pico_add_extra_outputs(uart_timing)

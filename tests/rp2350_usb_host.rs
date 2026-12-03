@@ -105,8 +105,10 @@ fn tinyusb_enumerates_a_mouse_and_reads_its_reports() {
         "TinyUSB never bound its HID driver\nuart: {:?}",
         rig.uart
     );
+    // TinyUSB mounts the HID interface before the device; each line takes
+    // its time on UART0, so wait for the second whole.
     assert!(
-        rig.uart.contains("mount 1 1234:5678\r\n"),
+        rig.run_until(0, "mount 1 1234:5678\r\n", 200),
         "uart: {:?}",
         rig.uart
     );

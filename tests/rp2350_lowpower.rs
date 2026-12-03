@@ -109,17 +109,23 @@ impl Board {
         }
     }
 
-    /// Run until `needle` is on the console; panics after `ms`.
+    /// Run until the line with `needle` is on the console; panics after
+    /// `ms`.
     #[track_caller]
     fn until(&mut self, needle: &str, ms: u64) {
+        // The whole line: the UART sends it a character at a time.
+        let line = |out: &str| {
+            out.find(needle)
+                .is_some_and(|at| out[at..].contains("\r\n"))
+        };
         for _ in 0..ms {
-            if self.out.contains(needle) {
+            if line(&self.out) {
                 return;
             }
             self.run_ms(1);
         }
         assert!(
-            self.out.contains(needle),
+            line(&self.out),
             "no `{needle}` in {ms} ms:\n{}\n{}",
             self.out,
             self.whereabouts()
@@ -194,7 +200,9 @@ fn run(rom_dir: &str, revision: u64) {
         number(&b.out, "alarm: woke", "aon_ms"),
         number(&b.out, "alarm: woke", "timer_us"),
     );
-    assert!((30..=45).contains(&aon), "{aon} ms on the always-on timer");
+    // The alarm was armed before `alarm: sleeping` was printed, and that
+    // line takes 1.5 ms on UART0 before the measurement starts.
+    assert!((28..=45).contains(&aon), "{aon} ms on the always-on timer");
     assert!(us < 2_000, "{us} us on a timer whose clock had stopped");
 
     // 3: dormant on the ring oscillator until GPIO 7 is high — and it stays

@@ -116,6 +116,16 @@ pub trait RegBlock: fmt::Debug + Send + Sync {
     fn held_in_reset(&self) -> bool {
         false
     }
+
+    /// Whether a read of the register at `offset` (word-aligned, below
+    /// [`ALIAS_BYTES`]) made now is *steady*, as
+    /// [`MemOps::steady_read`] defines it: no side effect, and a value that
+    /// moves only with a bus write or an event. The default is `false`,
+    /// which is always correct.
+    fn steady_reg(&self, offset: u64) -> bool {
+        let _ = offset;
+        false
+    }
 }
 
 /// A [`RegBlock`] behind the four aliases and the narrow-access rules: what a
@@ -162,6 +172,16 @@ impl<T: RegBlock> MemOps for Aliased<T> {
 
     fn constraints(&self) -> AccessConstraints {
         AccessConstraints::IO
+    }
+
+    fn steady_read(&self, offset: u64, len: u64) -> bool {
+        // A read through an alias is a normal read (§2.1.3); one that spans
+        // two registers is refused, which is no steady read.
+        if (offset & 3).saturating_add(len) > 4 {
+            return false;
+        }
+        let (reg, _) = AliasOp::split(offset & !3);
+        !self.0.held_in_reset() && self.0.steady_reg(reg)
     }
 }
 

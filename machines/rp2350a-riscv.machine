@@ -84,8 +84,6 @@ machine "rp2350a-riscv" {
   # is an exact ratio of it (docs/techniques/clock-control.md, "It does not
   # reparent"); the ROSC's independence of the crystal is not modelled.
   osc xtal = 12000000 Hz
-  # One tick of a UART's domain is one character time.
-  osc uartclk = 11520 Hz
 
   # The clock generators' outputs at their power-on rates: everything on the
   # ROSC at a nominal 11 MHz. `rp.clocks` re-rates them as firmware programs
@@ -277,13 +275,16 @@ machine "rp2350a-riscv" {
   # only; `bank0` says which core FORCE_CORE_NS makes Non-secure.
   object mtime      "rp.mtime"    { clock = tick_riscv, processors = [cpu0, cpu1], bank0 = io_bank0 }
 
-  # A PL011 takes its budget in character times, and the baud rate firmware
-  # programs is not modelled: 115200 baud, ten bits a character, as its own
-  # reference rather than a ratio of clk_peri.
-  # The port is the far end of whichever pins the firmware muxes to the
-  # UART: GP0/GP1 for UART0 under pico-sdk's defaults.
-  object uart0 "rp.uart" { clock = uartclk, port = console, io = io_bank0, index = 0, clocks = clocks, qspi = io_qspi }
-  object uart1 "rp.uart" { clock = uartclk, port = "uart1", io = io_bank0, index = 1, clocks = clocks, qspi = io_qspi }
+  # The two PL011s. A character takes the frame time the baud divisor and
+  # UARTLCR_H give it, on clk_peri (`clocks` says what that is against
+  # clk_sys, the block's domain): the transmit FIFO drains one frame at a
+  # time whether or not anybody watches the pin, so stdio at 115200 baud
+  # takes the guest time it takes on the part. An idle UART costs nothing;
+  # one transmitting has an event per character. The port is the far end of
+  # whichever pins the firmware muxes to the UART: GP0/GP1 for UART0 under
+  # pico-sdk's defaults. See src/dev/rp2/uart.rs.
+  object uart0 "rp.uart" { clock = clk_sys, port = console, io = io_bank0, index = 0, clocks = clocks, qspi = io_qspi }
+  object uart1 "rp.uart" { clock = clk_sys, port = "uart1", io = io_bank0, index = 1, clocks = clocks, qspi = io_qspi }
 
   # The two SPIs (PL022, on clk_peri) and the two I2Cs (DW_apb_i2c, on
   # clk_sys), each the master of a bus of its own with nothing on it: a bare

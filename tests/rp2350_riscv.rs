@@ -156,17 +156,23 @@ fn hello_on(rom: &str, revision: u64) {
     );
     // `sleep_ms(10)` between the lines: the timer counts microseconds once
     // the SDK has started its tick, on a clk_ref that is by then the crystal.
-    let ticks: Vec<u64> = out
+    // And before it the line itself, which `printf` waits to see leave
+    // UART0: ten bits a character, CR LF included, at 115200 baud.
+    let ticks: Vec<(u64, u64)> = out
         .lines()
-        .filter_map(|l| l.strip_prefix("tick "))
-        .filter_map(|l| l.split(" at ").nth(1)?.strip_suffix(" us")?.parse().ok())
+        .filter(|l| l.starts_with("tick "))
+        .filter_map(|l| {
+            let at = l.split(" at ").nth(1)?.strip_suffix(" us")?.parse().ok()?;
+            Some((at, l.len() as u64 + 2))
+        })
         .collect();
     assert_eq!(ticks.len(), 3, "{rom}: {out:?}");
     for pair in ticks.windows(2) {
-        let gap = pair[1] - pair[0];
+        let gap = pair[1].0 - pair[0].0;
+        let line = pair[0].1 * 868 / 10;
         assert!(
-            (10_000..10_200).contains(&gap),
-            "{rom}: sleep_ms(10) took {gap} us"
+            (10_000 + line..10_200 + line).contains(&gap),
+            "{rom}: sleep_ms(10) and a {line} us line took {gap} us"
         );
     }
     // Core 1 never left the ROM: it is parked in the launch handshake, asleep

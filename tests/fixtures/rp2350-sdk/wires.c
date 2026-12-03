@@ -44,6 +44,10 @@ static void show(const char *what, const uint16_t *got, uint n) {
     for (uint i = 0; i < n; ++i)
         printf(" %03x", got[i]);
     printf("\n");
+    // `printf("\n")` is a `putchar`, which does not wait for the line to
+    // leave UART0; reconfiguring UART0 under a character still in its FIFO
+    // would lose it, as on the part.
+    uart_tx_wait_blocking(uart0);
 }
 
 static volatile uint64_t rx_at;

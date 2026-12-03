@@ -152,15 +152,37 @@ fn pico_sdk_sleeps_and_alarms_keep_time_whatever_else_is_running() {
         }
     }
 
-    // The background really was running. One set is 156.6 ms of waits: that
-    // many 1 ms callbacks, 10 ms wraps and 100 µs wraps, give or take the
-    // ends.
+    // The background really was running. One set is 156.6 ms of waits and
+    // then the time its lines take on the console — each `printf` waits for
+    // its line to leave UART0, ten bits a character at the fixture's 921600
+    // baud (a divisor of 10 + 11/64: 10.85 µs) — that many 1 ms callbacks,
+    // 10 ms wraps and 100 µs wraps, give or take the ends.
+    let set_us = |set: &str| {
+        let chars: u64 = out
+            .lines()
+            .filter(|line| line.split_whitespace().next() == Some(set))
+            .map(|line| line.trim_end_matches('\r').len() as u64 + 2)
+            .sum();
+        156_600 + chars * 1085 / 100
+    };
     let callbacks = count(&out, "repeating callbacks", "callbacks");
-    assert!((155..=158).contains(&callbacks), "{callbacks} callbacks");
+    let want = set_us("repeating") / 1000;
+    assert!(
+        (want - 2..=want + 1).contains(&callbacks),
+        "{callbacks} callbacks, want {want}"
+    );
     let wraps = count(&out, "pwm100 wraps", "wraps");
-    assert!((15..=16).contains(&wraps), "{wraps} wraps at 100 Hz");
+    let want = set_us("pwm100") / 10_000;
+    assert!(
+        (want - 1..=want + 1).contains(&wraps),
+        "{wraps} wraps at 100 Hz, want {want}"
+    );
     let wraps = count(&out, "pwm10k wraps", "wraps");
-    assert!((1565..=1575).contains(&wraps), "{wraps} wraps at 10 kHz");
+    let want = set_us("pwm10k") / 100;
+    assert!(
+        (want - 5..=want + 5).contains(&wraps),
+        "{wraps} wraps at 10 kHz, want {want}"
+    );
     assert!(count(&out, "core1 spins", "spins") > 100_000);
 
     // Core 1's own 700 µs sleeps, while core 0 was measuring. Core 1's
@@ -174,11 +196,12 @@ fn pico_sdk_sleeps_and_alarms_keep_time_whatever_else_is_running() {
     // on its own cycle, and these are held to what core 0's are.
     let sleeps = count(&out, "core1 sleeps", "sleeps");
     let worst = count(&out, "core1 sleeps", "worst");
-    // A set is 156.6 ms of waits and the calls between them; the count is
-    // read a moment after it ends.
+    // A set is 156.6 ms of waits, the calls between them and its lines on
+    // the console; the count is read a moment after it ends.
+    let set = set_us("core1-sleep");
     assert!(
-        (156_600 / (700 + SLACK_US)..=156_600 / 700 + 2).contains(&sleeps),
-        "core 1 slept {sleeps} times"
+        (set / (700 + SLACK_US)..=set / 700 + 2).contains(&sleeps),
+        "core 1 slept {sleeps} times in {set} us"
     );
     assert!(
         worst <= SLACK_US,

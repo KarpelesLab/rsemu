@@ -749,12 +749,6 @@ const ALLOW: &[(&str, &str, &str, &str)] = &[
         "*",
         "FJOIN_RX_PUT/GET clear FJOIN_TX and FJOIN_RX (§11.7)",
     ),
-    (
-        "UART*",
-        "UARTRIS",
-        "reset",
-        "PL011 TRM §2.8.2: with the FIFOs off and the holding register empty, TXRIS is asserted",
-    ),
     // -- The package --------------------------------------------------------
     (
         "SIO",

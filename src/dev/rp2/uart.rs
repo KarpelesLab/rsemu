@@ -52,11 +52,12 @@
 //! of whichever pins are muxed, and the UART reaches it **only through
 //! them**:
 //!
-//! * **TX.** A character is offered to the port only if some pin selects
-//!   this UART's TX and its pad passes the signal on — not isolated, output
-//!   not disabled, no override in the way ([`PinFunction::carried`]). With
-//!   no such pin the character is shifted out into nothing: `TXFF` and
-//!   `BUSY` behave as ever and the port sees no byte. Firmware that forgets
+//! * **TX.** A character is offered to the port, at its last stop bit, only
+//!   if some pin selects this UART's TX and its pad passes the signal on —
+//!   not isolated, output not disabled, no override in the way
+//!   ([`PinFunction::carried`]). With no such pin the character is shifted
+//!   out into nothing: it takes its frame time, `TXFF` and `BUSY` behave as
+//!   ever and the port sees no byte. Firmware that forgets
 //!   `gpio_set_function` gets silence, as on the part. The pin idles high
 //!   and goes low for `UARTLCR_H.BRK`.
 //! * **RX.** Characters are taken from the port only while some pin selects
@@ -72,22 +73,18 @@
 //!   `RTSEN` (the receive FIFO never fills against a port, so the automatic
 //!   level is the asserted one).
 //!
-//! **The TX waveform, when somebody is watching.** A PL011 here has no baud
-//!   timing (below), and a UART nobody watches at bit level stays that way:
-//!   its TX pin shows the idle level and costs nothing. But while a TX pin
-//!   is *observed* — a wire on it (a jumper to another pin), an enabled GPIO
-//!   interrupt, a PIO state machine that samples it; see
-//!   [`pins`](super::pins), "Waveforms" — the transmitter becomes a real
-//!   shift register on that pin: start bit, `WLEN` data bits LSB first,
-//!   parity as `PEN`/`EPS`/`SPS` say, one or two stop bits, each
-//!   `(64 × IBRD + FBRD) / 4` cycles of clk_peri long, frames back to back
-//!   while the FIFO supplies them. Every edge is an event on its own clk_sys
-//!   cycle, a character stays in the FIFO (and `BUSY` stays set) until its
-//!   last stop bit, and the port is given it then. That is exact enough for
+//! **The TX waveform, when somebody is watching.** The transmitter keeps
+//!   time whether or not anybody looks (below, "Time"), but a TX pin nobody
+//!   watches at bit level shows the idle level and costs nothing. While a
+//!   TX pin is *observed* — a wire on it (a jumper to another pin), an
+//!   enabled GPIO interrupt, a PIO state machine that samples it; see
+//!   [`pins`](super::pins), "Waveforms" — the frame in the shift register is
+//!   on that pin: start bit, `WLEN` data bits LSB first, parity as
+//!   `PEN`/`EPS`/`SPS` say, one or two stop bits, each bit its bit time,
+//!   frames back to back while the FIFO supplies them, and every edge an
+//!   event of the bank's on its own clk_sys cycle. That is exact enough for
 //!   pico-examples' `uart_rx.pio` or a GPIO-interrupt receiver on a
-//!   jumpered pin to decode. `clocks` names the `rp.clocks` whose clk_peri
-//!   and clk_sys rates turn the divisor into bank ticks; without it the two
-//!   are taken as equal.
+//!   jumpered pin to decode.
 //!
 //! **The RX waveform.** A selected RX pin with something outside the chip
 //!   driving it — a jumper from the other UART's TX, a PIO transmitter on
@@ -129,27 +126,68 @@
 //! Without `io` the UART is as it was before pins existed: wired straight
 //! to its port.
 //!
-//! # What that model does and does not do for pico-sdk
+//! # Time
 //!
-//! * **No baud timing** (unless a TX pin is observed, above).
-//!   `UARTIBRD`/`UARTFBRD` are stored and read back, and
-//!   a byte is offered to the host the moment it is written. `clock-hz` is
-//!   only what the PL011 would report to a device tree, so it is irrelevant
-//!   here: clk_peri moving from the ROSC to 150 MHz changes nothing, and the
-//!   `UARTLCR_H` write that latches the divisors on hardware
-//!   (`uart_set_baudrate`'s dummy `hw_write_masked(lcr_h, 0, 0)`) is a
-//!   read-modify-write that changes nothing.
-//! * `UARTCR.UARTEN` and `TXE` do not gate transmission (the PL011 model's
-//!   documented choice); `RXE` does gate reception.
-//! * `UARTFR.BUSY` is set while the host has not taken a byte, which is what
-//!   `uart_tx_wait_blocking` spins on; `TXFF` is real back pressure.
-//! * The receive interrupts follow the FIFO level, with a receive timeout of
-//!   zero bit periods, so an interrupt-driven `uart_getc` drains what
-//!   arrived.
-//! * The transmit interrupt is a level — FIFO at or below its trigger — where
-//!   hardware raises it on the *transition*. Enabling `TXIM` on an idle UART
-//!   interrupts at once.
-//! * No parity or framing errors, and no modem lines but CTS and RTS.
+//! **One tick of this device's clock domain is one cycle of clk_sys**, the
+//! pins' clock too; `clocks` names the `rp.clocks` whose clk_peri and
+//! clk_sys rates turn the baud divisor into ticks (without it the two are
+//! taken as equal). The PL011 inside is put in its *timed* mode
+//! ([`Pl011::set_timed`]) and this class is its transmitter:
+//!
+//! * **A character takes its frame time** — `1 + WLEN + PEN + STP2 + 1`
+//!   bits of `(64 × IBRD + FBRD) / 4` cycles of clk_peri each, the PL011's
+//!   sixteen-times oversampling of a divisor in sixty-fourths (TRM §2.4.3)
+//!   — from the instant of the write that queued it, or the end of the
+//!   frame before it. A character leaves the FIFO for the shift register as
+//!   its frame starts, so the FIFO holds 32 (§12.1.2: "two 32-byte
+//!   FIFOs") besides the one on the wire; `TXFE` is the FIFO empty, `BUSY` the FIFO or the shift register
+//!   busy (TRM §3.3.3), `TXFF` the FIFO full, and the host is given each
+//!   character at its last stop bit. A `UARTLCR_H`, divisor or clock change
+//!   shapes the frames that start after it. With no divisor programmed
+//!   there is no bit clock and a character goes at once.
+//! * **`UARTEN` and `TXE`** gate the shift register: cleared "in the middle
+//!   of transmission or reception, it completes the current character
+//!   before stopping" (TRM §3.3.8), and the FIFO waits for them. **`UARTEN`
+//!   and `RXE`** gate the receiver the same way — a character from the host
+//!   is taken only while both are set, one arriving on the RX pin only if
+//!   its start bit found them set. `nUARTCTS` is checked before each
+//!   character with `CTSEN` (§12.1.4.2).
+//! * **The transmit interrupt is a transition** (§12.1.6.3, "based on a
+//!   transition through a level, rather than on the level itself"): `TXRIS`
+//!   sets when a character leaving the FIFO takes it to its trigger level
+//!   (with the FIFOs off, when the holding register empties), and clears
+//!   when writes take it above again or through `UARTICR`. An idle UART
+//!   whose `TXIM` is enabled is not interrupted.
+//! * **The receive timeout** (§12.1.6.4) asserts after 32 bit periods with
+//!   nothing received and the receive FIFO not empty, and clears when the
+//!   FIFO is read empty or through `UARTICR`. Its instant is an event when
+//!   `RTIM` is set, and is worked out at the next read otherwise.
+//! * **Loopback** (`LBE`) puts each character into this UART's own receive
+//!   FIFO at its last stop bit, and nothing leaves the chip.
+//!
+//! The block is lazily advanced: a register access is answered **where the
+//! accessing processor stands** ([`LazyHandle::reader_tick`]), so a poll of
+//! `BUSY` sees the last stop bit go on its own cycle, and the end of the
+//! frame in the shift register is the block's next event — one per
+//! character while it transmits, none while it is idle. `UARTFR` is
+//! *steady* between those events ([`MemOps::steady_read`]): a processor
+//! spinning on `TXFF` or `BUSY`, as pico-sdk's `uart_putc` and
+//! `uart_tx_wait_blocking` do, is skipped to the end of the frame by
+//! [`core::idle`](crate::core::idle) rather than interpreted for it. A
+//! character from the host arrives where the scheduler catches the block
+//! up, a scheduling round's close.
+//!
+//! # What is not modelled
+//!
+//! * The host's characters arrive as soon as the receiver is open rather
+//!   than a frame time apart; the receiver's FIFO is filled from the port at
+//!   a round's close, so a burst lands at once.
+//! * A host that will not take a character (a full pipe) holds the shift
+//!   register, `BUSY` set, until it does: back pressure rather than loss.
+//! * The receive interrupt is a level — the FIFO at or above its trigger —
+//!   where hardware latches the transition; `UARTICR` cannot clear it while
+//!   the level stands.
+//! * `UARTDMACR.DMAONERR`, IrDA, and the modem lines but CTS and RTS.
 //!
 //! # The `RESETS` line
 //!
@@ -160,7 +198,8 @@
 //! taken is lost with them — and `irq` and both DMA requests dropped. While
 //! the line is high the block reads zero, drops writes and **takes nothing
 //! from the host**: a character that arrives waits in the port for the
-//! receiver to exist again. The character port itself is the host's and is
+//! receiver to exist again. A character in the shift register goes with
+//! the FIFOs. The character port itself is the host's and is
 //! not touched.
 //!
 //! # DMA requests
@@ -168,22 +207,29 @@
 //! The PL011 model stores `UARTDMACR` and does nothing with it, so the two
 //! request lines are made here, from what the PL011 already reports:
 //!
-//! * `tx-dreq` — `UARTDMACR.TXDMAE` and the transmit FIFO not full
-//!   (`UARTFR.TXFF` clear);
-//! * `rx-dreq` — `UARTDMACR.RXDMAE` and the receive FIFO not empty
-//!   (`UARTFR.RXFE` clear).
+//! * `tx-dreq` — `UARTCR.UARTEN`, `UARTDMACR.TXDMAE` and the transmit FIFO
+//!   not full (`UARTFR.TXFF` clear): it rises as each frame takes a
+//!   character from the FIFO;
+//! * `rx-dreq` — `UARTCR.UARTEN`, `UARTDMACR.RXDMAE` and the receive FIFO
+//!   not empty (`UARTFR.RXFE` clear).
+//!
+//! "All request signals are de-asserted if the UART is disabled or the
+//! relevant DMA enable bit ... is cleared" (§12.1.5).
 //!
 //! Both are levels in the sense [`dma`](super::dma) defines — high means one
 //! more transfer is good now — and are recomputed after every register
-//! access and every scheduler call, so a DMA write that fills the FIFO drops
-//! `tx-dreq` inside that write. They go to `dreq28`/`dreq29` (UART0) and
+//! access and every event of the block's, so a DMA write that fills the FIFO
+//! drops `tx-dreq` inside that write and the frame that makes room raises it
+//! on its own cycle. They go to `dreq28`/`dreq29` (UART0) and
 //! `dreq30`/`dreq31` (UART1). Hardware requests on the FIFO *watermarks*
 //! and in single or burst form; with a FIFO that cannot be overrun that
 //! difference is not observable. A line nobody wired costs nothing.
 //!
-//! Sources: the RP2350 datasheet §2.1.3 and §12.1; pico-sdk
-//! `hardware_uart/uart.c` (BSD-3-Clause) for what firmware does with the
-//! block. The PL011 itself is `dev::arm::pl011`, written from ARM DDI 0183.
+//! Sources: the RP2350 datasheet §2.1.3 and §12.1 (which reproduces the
+//! PL011 TRM's operation and interrupt descriptions); ARM DDI 0183, the
+//! PL011 TRM, §2.4 and §3.3; pico-sdk `hardware_uart/uart.c` (BSD-3-Clause)
+//! for what firmware does with the block. The PL011 itself is
+//! `dev::arm::pl011`. No emulator source of any licence was consulted.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -197,12 +243,12 @@ use crate::core::device::{
 };
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
-use crate::core::sched::{Budget, Consumed};
+use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{MemAttrs, MemOps, MemResult, Region, RegionKind, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicBool, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireId, WireSource};
-use crate::dev::arm::pl011::Pl011;
+use crate::dev::arm::pl011::{FIFO_DEPTH_R1P5, Pl011};
 use crate::dev::rp2::alias::{Aliased, AliasOp, BLOCK_BYTES, RegBlock};
 use crate::dev::rp2::clocks::{Clock, Rates};
 use crate::dev::rp2::pins::table::{self, Uart as Signal};
@@ -222,7 +268,11 @@ const CLASS_NAME: &str = "rp.uart";
 /// 3: the chunk ends with the transmit line — the frame on the wire, if a
 /// TX pin was being observed — and the receive line's break detector.
 /// 4: and the frame the receiver is in the middle of.
-const STATE_VERSION: u32 = 4;
+/// 5: the transmitter keeps time whether or not its pin is watched: the
+/// shift register's character, a character the host has not taken, where
+/// the transmitter has been accounted to and when its shift register went
+/// free, the receive timeout's timer, and the block's tick.
+const STATE_VERSION: u32 = 5;
 
 /// The name of the interrupt output.
 pub const IRQ_PIN: &str = "irq";
@@ -248,12 +298,18 @@ const LCRH_PEN: u32 = 1 << 1;
 const LCRH_EPS: u32 = 1 << 2;
 const LCRH_STP2: u32 = 1 << 3;
 const LCRH_SPS: u32 = 1 << 7;
-/// `UARTCR` and the bits the pins care about.
+/// `UARTCR` and the bits the line cares about.
 const UARTCR: u64 = 0x030;
 const CR_UARTEN: u32 = 1 << 0;
+const CR_LBE: u32 = 1 << 7;
+const CR_TXE: u32 = 1 << 8;
+const CR_RXE: u32 = 1 << 9;
 const CR_RTS: u32 = 1 << 11;
 const CR_RTSEN: u32 = 1 << 14;
 const CR_CTSEN: u32 = 1 << 15;
+/// `UARTIMSC`, and its receive-timeout bit.
+const UARTIMSC: u64 = 0x038;
+const INT_RT: u32 = 1 << 6;
 /// `CTSMRIS`: the nUARTCTS modem interrupt.
 const INT_CTSM: u32 = 1 << 1;
 /// `UARTDMACR` and its two enables.
@@ -266,15 +322,23 @@ const UARTPERIPHID2: u64 = 0xfe8;
 /// What it reads on an RP2350: revision 3 (r1p5), designer nibble 4.
 const PERIPHID2_R1P5: u32 = 0x34;
 
-/// One character on the TX pin: its bits in wire order — start, data LSB
-/// first, parity, stop — and when each begins.
+/// "No event".
+const NEVER: u64 = u64::MAX;
+
+/// The receive timeout: "no more data is received during a 32-bit period"
+/// (§12.1.6.4), in bit times.
+const RT_BITS: u128 = 32;
+
+/// One character in the transmit shift register: the byte, its bits in wire
+/// order — start, data LSB first, parity, stop — and when each begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Frame {
+    byte: u8,
     pattern: u32,
     nbits: u32,
-    /// The bank tick the start bit falls on.
+    /// The tick the start bit falls on.
     start: u64,
-    /// A bit lasts `num / den` bank ticks.
+    /// A bit lasts `num / den` ticks.
     num: u128,
     den: u128,
 }
@@ -320,7 +384,7 @@ impl Frame {
     }
 }
 
-/// The registers that shape what is on the pins, as last written.
+/// The registers that shape the line, as last written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Config {
     lcr_h: u32,
@@ -363,6 +427,31 @@ impl Config {
             // Even parity makes the number of ones even.
             (data.count_ones() % 2 == 1) == even
         }
+    }
+
+    /// Whether the shift register may take the next character: the UART and
+    /// its transmit section enabled (TRM §3.3.8: either cleared "in the
+    /// middle of transmission ... completes the current character before
+    /// stopping", which is the character already in the shift register).
+    fn transmitting(&self) -> bool {
+        self.cr & (CR_UARTEN | CR_TXE) == CR_UARTEN | CR_TXE
+    }
+
+    /// Whether a character beginning now is received: the UART and its
+    /// receive section enabled.
+    fn receiving(&self) -> bool {
+        self.cr & (CR_UARTEN | CR_RXE) == CR_UARTEN | CR_RXE
+    }
+
+    /// One bit time as a fraction of clk_sys cycles, for clk_peri and
+    /// clk_sys at `peri` and `sys` hertz (as fractions): `(64 × IBRD +
+    /// FBRD) / 4` cycles of clk_peri — the PL011 oversamples sixteen times a
+    /// divisor in sixty-fourths (TRM §2.4.3). `None` with no divisor.
+    fn period(&self, sys: (u128, u128), peri: (u128, u128)) -> Option<(u128, u128)> {
+        let divisor = u128::from(self.ibrd) * 64 + u128::from(self.fbrd);
+        let num = divisor * sys.0 * peri.1;
+        let den = 4 * sys.1 * peri.0;
+        (num != 0 && den != 0).then_some((num, den))
     }
 }
 
@@ -417,22 +506,27 @@ impl RxFrame {
     }
 }
 
-/// The transmit and receive lines, as the pins have them.
+/// The transmit and receive lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Line {
-    /// Where the pump under way stands on the bank's clock.
-    now: u64,
-    /// The end of a frame that completed during the pump under way: the
-    /// next character was already waiting, and starts there.
-    chain: Option<u64>,
-    /// The character on the TX pin, while a TX pin is observed.
+    /// The character in the transmit shift register.
     frame: Option<Frame>,
-    /// The character at the head of the FIFO has been on the wire and the
-    /// host has not taken it yet.
-    owed: bool,
+    /// A character whose last stop bit has gone and the host has not taken
+    /// yet: the shift register holds it, and `BUSY` stays set, until the
+    /// port does — back pressure from a host that is not draining.
+    owed: Option<u8>,
+    /// Where the transmitter has been accounted to: nothing it does happens
+    /// before it.
+    stamp: u64,
+    /// When the shift register last went free.
+    free_at: u64,
     cfg: Config,
-    /// A bit time in bank ticks, as a fraction. Derived.
-    period: Option<(u128, u128)>,
+    /// When a character last entered the receive FIFO, and whether the
+    /// receive timeout that follows it is still to come.
+    rx_last: u64,
+    rt_armed: bool,
+    /// The PL011's count of received characters as last seen. Derived.
+    rx_count: u64,
     /// Since when a selected RX pin has been held low from outside.
     rx_low_since: Option<u64>,
     /// That low has already been received as a break.
@@ -458,7 +552,6 @@ struct Pins {
     rx: [u64; 2],
     cts: u64,
     rts: u64,
-    rates: Option<Arc<Rates>>,
 }
 
 /// The UART's signals on the QSPI bank (Table 679): connection only.
@@ -499,35 +592,14 @@ impl Pins {
     fn rx_listening(&self) -> u64 {
         (self.main.listening() & self.rx[0]) | (self.aux.listening() & self.rx[1])
     }
-
-    /// One bit time in bank ticks — clk_sys cycles — as a fraction:
-    /// `(64 × IBRD + FBRD) / 4` cycles of clk_peri (the PL011 oversamples
-    /// sixteen times a divisor in sixty-fourths).
-    fn period(&self, cfg: Config) -> Option<(u128, u128)> {
-        let divisor = u128::from(cfg.ibrd) * 64 + u128::from(cfg.fbrd);
-        let (sys, peri) = match &self.rates {
-            Some(rates) => {
-                let (sys, peri) = (rates.hz(Clock::SYS), rates.hz(Clock::PERI));
-                (
-                    (u128::from(sys.num()), u128::from(sys.den())),
-                    (u128::from(peri.num()), u128::from(peri.den())),
-                )
-            }
-            None => ((1, 1), (1, 1)),
-        };
-        let num = divisor * sys.0 * peri.1;
-        let den = 4 * sys.1 * peri.0;
-        (num != 0 && den != 0).then_some((num, den))
-    }
 }
 
-/// What stands between the PL011 and its character port: the pins.
-///
-/// The PL011 offers every character to its port and takes every character
-/// from it; this is the port it is given, and it passes each on only if the
-/// mux says the signal gets that far. Called by the PL011 **with the
-/// PL011's lock held**, so nothing here calls into the bank: it reads the
-/// functions' lock-free masks and what the pin hooks last stored.
+/// The far end of the PL011's character port: the host, reached only
+/// through the pins. The timed PL011 never offers it a character — the
+/// transmitter here does ([`Interposer::deliver`]) — and takes characters
+/// from it only while a pin carries RX in. The masks it reads are the
+/// functions' lock-free ones, because the PL011 calls it with its own lock
+/// held.
 struct Tap {
     port: Arc<dyn CharDevice>,
     pins: Mutex<Option<Arc<Pins>>>,
@@ -538,8 +610,17 @@ struct Tap {
     // need, as atomics: neither takes a lock of the tap's.
     /// The signals are on a bank's pins (`pins` is set).
     attached: AtomicBool,
-    /// `line.frame` or `line.owed` is set.
+    /// `line.frame` or `line.owed` is set: the shift register is busy.
     busy: AtomicBool,
+    /// The transmit FIFO may hold a character the shift register has not
+    /// taken: set by a `UARTDR` write, worked out again after each step.
+    queued: AtomicBool,
+    /// `line.owed` is set.
+    owed: AtomicBool,
+    /// The end of `line.frame`, or never.
+    tx_until: AtomicU64,
+    /// `line.rt_armed` is set.
+    rt_armed: AtomicBool,
     /// `nUARTCTS` is high: not clear to send.
     cts_high: AtomicBool,
     /// A selected RX pin is held low from outside.
@@ -550,8 +631,6 @@ struct Tap {
     rx_closed: AtomicBool,
     /// A frame began or ended and the bank has not been told.
     dirty: AtomicBool,
-    /// `line.now` and `line.period` were set for the pump under way.
-    begun: AtomicBool,
 }
 
 impl fmt::Debug for Tap {
@@ -569,12 +648,15 @@ impl Tap {
             line: Mutex::with_rank(LockRank::LEAF, Line::default()),
             attached: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
+            owed: AtomicBool::new(false),
+            tx_until: AtomicU64::new(NEVER),
+            rt_armed: AtomicBool::new(false),
             cts_high: AtomicBool::new(false),
             rx_low: AtomicBool::new(false),
             rx_busy: AtomicBool::new(false),
             rx_closed: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
-            begun: AtomicBool::new(false),
         }
     }
 
@@ -603,30 +685,6 @@ impl Tap {
         !self.rx_closed.load(Ordering::Acquire)
     }
 
-    /// A pump is about to run with the bank's clock at `now`. Called with
-    /// no lock held.
-    fn begin(&self, pins: &Pins, now: u64) {
-        let cfg = self.line.lock().cfg;
-        let period = pins.period(cfg);
-        let mut line = self.line.lock();
-        line.now = now;
-        line.chain = None;
-        line.period = period;
-        self.begun.store(true, Ordering::Release);
-    }
-
-    /// The pump [`Tap::begin`] prepared is over.
-    #[inline]
-    fn end(&self) {
-        self.begun.store(false, Ordering::Release);
-    }
-
-    /// Whether a pump at `tick` would have something to finish.
-    fn due(&self, tick: u64) -> bool {
-        let line = self.line.lock();
-        line.owed || line.frame.is_some_and(|f| f.end() <= tick)
-    }
-
     #[inline]
     fn take_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire) && self.dirty.swap(false, Ordering::AcqRel)
@@ -639,83 +697,14 @@ impl Tap {
         (level && line.cfg.lcr_h & LCRH_BRK == 0, next)
     }
 
-    /// Hand a character that has left the pin to the host — if a pad
-    /// carries it anywhere.
-    fn deliver(&self, pins: &Pins, byte: u8) -> bool {
-        !(pins.tx_carried() || self.qspi_tx()) || self.port.write_byte(byte)
-    }
-
-    /// The PL011 offers the character at the head of its FIFO. `false`
-    /// keeps it there: still on the wire, held by flow control, or refused
-    /// by the host.
-    fn transmit(&self, pins: &Pins, byte: u8) -> bool {
-        let watched = pins.tx_watched();
-        loop {
-            let mut line = self.line.lock();
-            if line.owed {
-                drop(line);
-                if !self.deliver(pins, byte) {
-                    return false;
-                }
-                let mut line = self.line.lock();
-                line.owed = false;
-                self.busy.store(line.frame.is_some(), Ordering::Release);
-                return true;
-            }
-            if let Some(frame) = line.frame {
-                if watched && line.now < frame.end() {
-                    return false;
-                }
-                // Its last stop bit is out — or nobody is looking any more,
-                // and the rest of it is not worth an event.
-                let end = frame.end().min(line.now.max(frame.start));
-                line.frame = None;
-                line.chain = Some(end);
-                line.owed = true;
-                self.dirty.store(true, Ordering::Release);
-                continue;
-            }
-            if line.cfg.cr & CR_CTSEN != 0 && self.cts_high.load(Ordering::Acquire) {
-                return false;
-            }
-            if !watched {
-                // Nobody is watching the pin: the character is simply sent.
-                drop(line);
-                return self.deliver(pins, byte);
-            }
-            if !self.begun.load(Ordering::Acquire) {
-                // A pump nobody prepared — the scheduler's, finding a
-                // character that had been held back: it starts where the
-                // bank stands.
-                let cfg = line.cfg;
-                drop(line);
-                let period = pins.period(cfg);
-                let mut line = self.line.lock();
-                line.now = line.now.max(pins.bank.tick());
-                line.period = period;
-                self.begun.store(true, Ordering::Release);
-                continue;
-            }
-            let Some((num, den)) = line.period else {
-                // No bit clock to time a frame with.
-                drop(line);
-                return self.deliver(pins, byte);
-            };
-            let frame = Frame {
-                pattern: line.cfg.pattern(byte),
-                nbits: line.cfg.frame_bits(),
-                start: line.chain.take().unwrap_or(line.now),
-                num,
-                den,
-            };
-            line.frame = Some(frame);
-            self.dirty.store(true, Ordering::Release);
-            self.busy.store(true, Ordering::Release);
-            if frame.end() > line.now {
-                return false;
-            }
-            // A pump that came late: the frame is already over.
-        }
+    /// Republish the flags that mirror `line`.
+    fn mirror(&self, line: &Line) {
+        self.busy
+            .store(line.frame.is_some() || line.owed.is_some(), Ordering::Release);
+        self.tx_until
+            .store(line.frame.map_or(NEVER, |f| f.end()), Ordering::Release);
+        self.owed.store(line.owed.is_some(), Ordering::Release);
+        self.rt_armed.store(line.rt_armed, Ordering::Release);
     }
 }
 
@@ -728,7 +717,9 @@ impl CharDevice for Tap {
     }
 
     fn write(&self, src: &[u8]) -> usize {
-        src.iter().take_while(|byte| self.write_byte(**byte)).count()
+        // The timed PL011 never transmits through its port; the shift
+        // register here does, at the end of each frame.
+        self.port.write(src)
     }
 
     fn writable(&self) -> bool {
@@ -745,17 +736,11 @@ impl CharDevice for Tap {
         }
         self.port.input_pending()
     }
-
-    fn write_byte(&self, byte: u8) -> bool {
-        match self.pins() {
-            Some(pins) => self.transmit(&pins, byte),
-            None => self.port.write_byte(byte),
-        }
-    }
 }
 
 /// The interposer: whole-register accesses forwarded to the PL011's own
-/// register file, with an alias write turned into a read-modify-write.
+/// register file, with an alias write turned into a read-modify-write —
+/// and the line, which keeps the time the PL011 model does not.
 struct Interposer {
     /// The pins between the PL011 and its port.
     tap: Arc<Tap>,
@@ -766,6 +751,15 @@ struct Interposer {
     reset: ResetInput,
     /// `tx-dreq` and `rx-dreq`, at `WIRE` rank so they nest under anything.
     dreq: Mutex<[Option<WireSource>; 2]>,
+    /// The `clocks` the bit time is worked out from: clk_peri and clk_sys.
+    rates: Mutex<Option<Arc<Rates>>>,
+    /// The lock-free half of the lazy contract: where the block stands in
+    /// its clock domain (clk_sys), and its next event.
+    tick: AtomicU64,
+    next_event: AtomicU64,
+    lazy: LazyLink,
+    /// A scheduler handle is attached: an access is placed with it.
+    scheduled: AtomicBool,
 }
 
 impl fmt::Debug for Interposer {
@@ -783,19 +777,25 @@ impl Interposer {
 
     /// Drive the DMA request lines from the PL011's flags. Called with no
     /// lock held; does nothing, and reads nothing, when neither is wired.
+    /// "All request signals are de-asserted if the UART is disabled or the
+    /// relevant DMA enable bit ... is cleared" (§12.1.5).
     fn refresh_dreq(&self) {
         let lines = self.dreq.lock().clone();
         if lines.iter().all(Option::is_none) {
             return;
         }
         let peek = MemAttrs::DEBUG;
-        let (Ok(fr), Ok(dmacr)) = (self.read_word(UARTFR, peek), self.read_word(UARTDMACR, peek))
-        else {
+        let (Ok(fr), Ok(dmacr), Ok(cr)) = (
+            self.read_word(UARTFR, peek),
+            self.read_word(UARTDMACR, peek),
+            self.read_word(UARTCR, peek),
+        ) else {
             return;
         };
+        let on = cr & CR_UARTEN != 0;
         let levels = [
-            dmacr & DMACR_TXDMAE != 0 && fr & FR_TXFF == 0,
-            dmacr & DMACR_RXDMAE != 0 && fr & FR_RXFE == 0,
+            on && dmacr & DMACR_TXDMAE != 0 && fr & FR_TXFF == 0,
+            on && dmacr & DMACR_RXDMAE != 0 && fr & FR_RXFE == 0,
         ];
         for (line, level) in lines.iter().zip(levels) {
             if let Some(line) = line {
@@ -803,14 +803,303 @@ impl Interposer {
             }
         }
     }
-}
 
-impl Interposer {
-    /// Copy the registers that shape the pins out of the PL011 and, if
-    /// `live`, put the static levels on the mux: TX idle or breaking,
-    /// `nUARTRTS`. Not live is a restore, where what the mux was last
-    /// presented with is the bank's to put back. Called with no lock held.
-    fn reconfigure(&self, pins: &Pins, live: bool) {
+    /// One bit time in clk_sys ticks, for `cfg`: from the `clocks`' rates,
+    /// or with clk_peri taken as clk_sys when the board gave none.
+    fn period(&self, cfg: Config) -> Option<(u128, u128)> {
+        let rates = self.rates.lock().clone();
+        let (sys, peri) = match rates {
+            Some(rates) => {
+                let (sys, peri) = (rates.hz(Clock::SYS), rates.hz(Clock::PERI));
+                (
+                    (u128::from(sys.num()), u128::from(sys.den())),
+                    (u128::from(peri.num()), u128::from(peri.den())),
+                )
+            }
+            None => ((1, 1), (1, 1)),
+        };
+        cfg.period(sys, peri)
+    }
+
+    /// Where an access stands on clk_sys: the accessing processor's own
+    /// instant, never behind where the block stands.
+    fn access_now(&self, pins: Option<&Pins>, attrs: MemAttrs) -> u64 {
+        let tick = self.tick.load(Ordering::Relaxed);
+        if self.scheduled.load(Ordering::Relaxed) {
+            // `None`: caught up to the access already, or in flight.
+            return self
+                .lazy
+                .accessor_tick(attrs.requester.0)
+                .map_or(tick, |at| at.max(tick));
+        }
+        pins.map_or(tick, |p| p.bank.now(attrs.requester.0).max(tick))
+    }
+
+    /// Whether a step at `now` could move anything: lock-free, and `false`
+    /// for a poll of `BUSY` in the middle of a frame.
+    #[inline]
+    fn due(&self, now: u64) -> bool {
+        let tap = &self.tap;
+        now >= tap.tx_until.load(Ordering::Acquire)
+            && (tap.busy.load(Ordering::Acquire) || tap.queued.load(Ordering::Acquire))
+            || tap.owed.load(Ordering::Acquire)
+            || tap.rt_armed.load(Ordering::Acquire)
+            || tap.rx_low.load(Ordering::Acquire)
+            || tap.rx_busy.load(Ordering::Acquire)
+    }
+
+    /// Whether anything on the line moves with time alone: a character in
+    /// or for the shift register, a receive timeout to come, a character
+    /// arriving on the RX pin.
+    #[inline]
+    fn active(&self) -> bool {
+        let tap = &self.tap;
+        tap.busy.load(Ordering::Acquire)
+            || tap.queued.load(Ordering::Acquire)
+            || tap.rt_armed.load(Ordering::Acquire)
+            || tap.rx_low.load(Ordering::Acquire)
+            || tap.rx_busy.load(Ordering::Acquire)
+    }
+
+    /// Bring the line to `now`: what the RX pin owes, the transmitter, the
+    /// receive timeout. Called with no lock held.
+    /// Returns whether anything may have moved — `false` only when nothing
+    /// did, which is what lets a poll of `UARTFR` between two frame ends
+    /// cost no more than the read.
+    fn step(&self, pins: Option<&Pins>, now: u64) -> bool {
+        let mut moved = false;
+        if let Some(pins) = pins
+            && (self.tap.rx_low.load(Ordering::Acquire) || self.tap.rx_busy.load(Ordering::Acquire))
+        {
+            self.rx_due(pins, now);
+            moved = true;
+        }
+        if self.tap.busy() || self.tap.queued.load(Ordering::Acquire) {
+            moved |= self.tx_advance(pins, now);
+        }
+        if self.tap.rt_armed.load(Ordering::Acquire) {
+            moved |= self.rt_check(now);
+        }
+        moved
+    }
+
+    /// Run the transmitter to `now`: each frame in the shift register ends
+    /// at its last stop bit, where its character goes to the host (or, in
+    /// loopback, to this UART's own receiver), and the next character in
+    /// the FIFO starts there — back to back while the FIFO supplies them,
+    /// `UARTEN` and `TXE` are set and `nUARTCTS` allows (§12.1.4.2: "checks
+    /// the nUARTCTS signal before transmitting each byte"). A character
+    /// that finds the shift register free starts at `now`: the instant of
+    /// the write that queued it, or that enabled the transmitter, or of the
+    /// edge that let `nUARTCTS` go — a transmitter left able to start is
+    /// never left idle. `now` never runs backwards here: an access from a
+    /// processor behind the last one is taken where that one stood. Called
+    /// with no lock held.
+    fn tx_advance(&self, pins: Option<&Pins>, now: u64) -> bool {
+        let now = {
+            let line = self.tap.line.lock();
+            if line.owed.is_none() && line.frame.is_some_and(|f| f.end() > now) {
+                // The frame on the wire is not over: nothing can move. What
+                // a poll of `BUSY` comes down to.
+                return false;
+            }
+            now.max(line.stamp)
+        };
+        // A frame just ended: the next starts at its end.
+        let mut chained = false;
+        loop {
+            let mut line = self.tap.line.lock();
+            if let Some(byte) = line.owed {
+                drop(line);
+                if !self.deliver(pins, byte) {
+                    break;
+                }
+                self.dev.tx_done();
+                let mut line = self.tap.line.lock();
+                line.owed = None;
+                // Free from when the host took it.
+                line.free_at = line.free_at.max(now);
+                self.tap.mirror(&line);
+                self.tap.dirty.store(true, Ordering::Release);
+                continue;
+            }
+            if let Some(frame) = line.frame {
+                let end = frame.end();
+                if end > now {
+                    break;
+                }
+                line.frame = None;
+                line.free_at = end;
+                drop(line);
+                self.tap.dirty.store(true, Ordering::Release);
+                if !self.complete(pins, frame.byte, end) {
+                    let mut line = self.tap.line.lock();
+                    line.owed = Some(frame.byte);
+                    self.tap.mirror(&line);
+                    break;
+                }
+                chained = true;
+                continue;
+            }
+            let cfg = line.cfg;
+            if !cfg.transmitting()
+                || (cfg.cr & CR_CTSEN != 0 && self.tap.cts_high.load(Ordering::Acquire))
+            {
+                break;
+            }
+            let start = if chained {
+                line.free_at
+            } else {
+                line.free_at.max(now)
+            };
+            drop(line);
+            let Some(byte) = self.dev.tx_pop() else {
+                break;
+            };
+            let period = self.period(cfg);
+            let mut line = self.tap.line.lock();
+            line.frame = Some(match period {
+                Some((num, den)) => Frame {
+                    byte,
+                    pattern: cfg.pattern(byte),
+                    nbits: cfg.frame_bits(),
+                    start,
+                    num,
+                    den,
+                },
+                // No divisor programmed: no bit clock to time a frame by,
+                // and the character goes at once.
+                None => Frame {
+                    byte,
+                    pattern: 0,
+                    nbits: 0,
+                    start,
+                    num: 0,
+                    den: 1,
+                },
+            });
+            self.tap.mirror(&line);
+            self.tap.dirty.store(true, Ordering::Release);
+            chained = false;
+        }
+        let queued = self.dev.tx_queued() != 0;
+        let mut line = self.tap.line.lock();
+        line.stamp = line.stamp.max(now);
+        self.tap.mirror(&line);
+        self.tap.queued.store(queued, Ordering::Release);
+        true
+    }
+
+    /// A character's last stop bit has gone, at `at`. Returns `false` when
+    /// the host would not take it, which keeps it in the shift register.
+    fn complete(&self, pins: Option<&Pins>, byte: u8, at: u64) -> bool {
+        let cfg = self.tap.line.lock().cfg;
+        if cfg.cr & CR_LBE != 0 {
+            // Loopback: "the UARTTXD path is fed through to the UARTRXD
+            // path", and nothing leaves the chip.
+            if cfg.receiving() {
+                self.dev.receive_framed(byte, false, false);
+                self.note_received(at);
+            }
+        } else if !self.deliver(pins, byte) {
+            return false;
+        }
+        self.dev.tx_done();
+        true
+    }
+
+    /// Hand a character that has left the shift register to the host — if
+    /// a pad carries it anywhere. `false` if the host would not take it.
+    fn deliver(&self, pins: Option<&Pins>, byte: u8) -> bool {
+        match pins {
+            Some(pins) if !(pins.tx_carried() || self.tap.qspi_tx()) => true,
+            _ => self.tap.port.write_byte(byte),
+        }
+    }
+
+    /// Note that characters may have entered the receive FIFO at `at`: the
+    /// receive timeout counts from the last of them.
+    fn note_received(&self, at: u64) {
+        let count = self.dev.received();
+        let mut line = self.tap.line.lock();
+        if count != line.rx_count {
+            line.rx_count = count;
+            line.rx_last = at;
+            line.rt_armed = true;
+            self.tap.mirror(&line);
+        }
+    }
+
+    /// When the receive timeout after the last character received comes,
+    /// if it is still to come.
+    fn rt_deadline(&self) -> Option<u64> {
+        let (armed, last, cfg) = {
+            let line = self.tap.line.lock();
+            (line.rt_armed, line.rx_last, line.cfg)
+        };
+        if !armed {
+            return None;
+        }
+        Some(self.period(cfg).map_or(last, |(num, den)| {
+            last.saturating_add((RT_BITS * num / den) as u64)
+        }))
+    }
+
+    /// "The receive timeout interrupt is asserted when the receive FIFO is
+    /// not empty and no more data is received during a 32-bit period"
+    /// (§12.1.6.4). Called with no lock held.
+    fn rt_check(&self, now: u64) -> bool {
+        match self.rt_deadline() {
+            Some(due) if due <= now => {}
+            _ => return false,
+        }
+        {
+            let mut line = self.tap.line.lock();
+            line.rt_armed = false;
+            self.tap.mirror(&line);
+        }
+        self.dev.raise_timeout();
+        true
+    }
+
+    /// Work out and publish the next tick something happens at with no
+    /// access to prompt it: the end of the frame in the shift register, and
+    /// the receive timeout when its interrupt is enabled (otherwise it is
+    /// worked out at the next read). Called with no lock held.
+    fn republish(&self) {
+        let rt_enabled = self
+            .read_word(UARTIMSC, MemAttrs::DEBUG)
+            .is_ok_and(|imsc| imsc & INT_RT != 0);
+        let mut next = self
+            .tap
+            .line
+            .lock()
+            .frame
+            .map_or(NEVER, |frame| frame.end());
+        if rt_enabled && let Some(due) = self.rt_deadline() {
+            next = next.min(due);
+        }
+        let tick = self.tick.load(Ordering::Relaxed);
+        self.next_event.store(
+            if next == NEVER {
+                NEVER
+            } else {
+                next.max(tick.saturating_add(1))
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        match self.next_event.load(Ordering::Relaxed) {
+            NEVER => None,
+            at => Some(at),
+        }
+    }
+
+    /// Copy the registers that shape the line out of the PL011. Called with
+    /// no lock held.
+    fn load_config(&self) -> bool {
         let peek = MemAttrs::DEBUG;
         let cfg = Config {
             lcr_h: self.read_word(UARTLCR_H, peek).unwrap_or(0),
@@ -818,17 +1107,31 @@ impl Interposer {
             ibrd: self.read_word(UARTIBRD, peek).unwrap_or(0),
             fbrd: self.read_word(UARTFBRD, peek).unwrap_or(0),
         };
-        let changed = {
-            let mut line = self.tap.line.lock();
-            let changed = line.cfg != cfg;
-            line.cfg = cfg;
-            changed
+        let mut line = self.tap.line.lock();
+        let changed = line.cfg != cfg;
+        line.cfg = cfg;
+        changed
+    }
+
+    /// The registers moved: take them and, if `live`, put the static levels
+    /// on the mux: TX idle or breaking, `nUARTRTS`. Not live is a restore,
+    /// where what the mux was last presented with is the bank's to put
+    /// back. Called with no lock held.
+    fn reconfigure(&self, pins: Option<&Pins>, live: bool) {
+        let changed = self.load_config();
+        let Some(pins) = pins else {
+            return;
         };
         if !live {
             return;
         }
-        // A frame on the wire is the waveform's to present.
-        let tx = if self.tap.busy() { [0, 0] } else { pins.tx };
+        let cfg = self.tap.line.lock().cfg;
+        // A frame on a watched wire is the waveform's to present.
+        let tx = if self.tap.busy() && pins.tx_watched() {
+            [0, 0]
+        } else {
+            pins.tx
+        };
         let idle = cfg.lcr_h & LCRH_BRK == 0;
         let rts_high = cfg.cr & (CR_RTS | CR_RTSEN) == 0;
         let level = |high: bool, mask: u64| if high { mask } else { 0 };
@@ -879,12 +1182,14 @@ impl Interposer {
                 } else if line.rx_low_since.is_none() {
                     line.rx_low_since = Some(now);
                 }
-                // A falling edge on an idle line is a start bit.
-                let enabled = line.cfg.cr & CR_UARTEN != 0;
+                // A falling edge on an idle line is a start bit — to a
+                // receiver that is on (TRM §3.3.8: one switched off in the
+                // middle of a character completes it).
+                let enabled = line.cfg.receiving();
                 if low && !line.rx_space && line.rx.is_none() && done.is_none() && enabled {
                     let cfg = line.cfg;
                     drop(line);
-                    let period = pins.period(cfg);
+                    let period = self.period(cfg);
                     line = self.tap.line.lock();
                     if let Some((num, den)) = period {
                         line.rx = Some(RxFrame {
@@ -908,6 +1213,7 @@ impl Interposer {
             if let Some(cfg) = zero {
                 self.dev
                     .receive_framed(0, true, cfg.lcr_h & LCRH_PEN != 0 && cfg.parity(0));
+                self.note_received(now);
                 self.refresh_dreq();
             }
             if moved {
@@ -929,15 +1235,17 @@ impl Interposer {
             self.dev.raise(INT_CTSM);
             if !cts_high {
                 // Clear to send again: what was held goes out.
-                self.pump(pins, pins.bank.tick());
+                self.tx_advance(Some(pins), pins.bank.latest());
+                self.settled(Some(pins));
             }
         }
     }
 
-    /// If a frame began or ended on the TX line, tell the bank: the line's
-    /// future changed. A line no frame is left on goes back to its idle
-    /// level here, because a pin that has stopped being observed is not one
-    /// the bank will ask about. Called with no lock held.
+    /// If a frame began or ended on the TX line, tell the bank — if
+    /// somebody watches the pin, the line's future changed. A line no
+    /// frame is left on goes back to its idle level here, because a pin
+    /// that has stopped being observed is not one the bank will ask about.
+    /// Called with no lock held.
     fn line_changed(&self, pins: &Pins) {
         if !self.tap.take_dirty() {
             return;
@@ -949,17 +1257,21 @@ impl Interposer {
                     .drive_function(function, tx, if idle { tx } else { 0 }, tx);
             }
         }
-        pins.bank.wave_changed();
+        if pins.tx_watched() {
+            pins.bank.wave_changed();
+        }
     }
 
-    /// Pump the PL011 with the bank's clock at `now`, and tell the bank if
-    /// the TX line's future changed. Called with no lock held.
-    fn pump(&self, pins: &Pins, now: u64) {
-        self.tap.begin(pins, now);
-        self.dev.pump();
-        self.tap.end();
-        self.line_changed(pins);
+    /// After a step: the pins told, the requests driven, the next event
+    /// published. Called with no lock held.
+    fn settled(&self, pins: Option<&Pins>) {
+        if let Some(pins) = pins {
+            self.line_changed(pins);
+        } else {
+            self.tap.dirty.store(false, Ordering::Release);
+        }
         self.refresh_dreq();
+        self.republish();
     }
 
     /// A character whose samples are all in goes to the receive FIFO, with
@@ -985,6 +1297,7 @@ impl Interposer {
             && ((frame.samples >> (1 + width)) & 1 != 0) != cfg.parity(data);
         let stop = (frame.samples >> frame.stop()) & 1 != 0;
         self.dev.receive_framed(data as u8, !stop, parity);
+        self.note_received(frame.end());
         self.refresh_dreq();
     }
 
@@ -1018,7 +1331,7 @@ impl Interposer {
     /// The next tick the RX line needs looking at with no edge to prompt
     /// it: the middle of the stop bit of the character arriving, or the end
     /// of the frame time a low line becomes a break at.
-    fn rx_deadline(&self, pins: &Pins) -> Option<u64> {
+    fn rx_deadline(&self) -> Option<u64> {
         if !self.tap.rx_busy.load(Ordering::Acquire) && !self.tap.rx_low.load(Ordering::Acquire) {
             return None;
         }
@@ -1028,11 +1341,9 @@ impl Interposer {
         };
         let ends = frame.map(|f| f.end());
         let breaks = match (since, broke) {
-            (Some(since), false) if cfg.cr & CR_UARTEN != 0 => {
-                pins.period(cfg).map(|(num, den)| {
-                    since.saturating_add((u128::from(cfg.frame_bits()) * num / den) as u64)
-                })
-            }
+            (Some(since), false) if cfg.receiving() => self.period(cfg).map(|(num, den)| {
+                since.saturating_add((u128::from(cfg.frame_bits()) * num / den) as u64)
+            }),
             _ => None,
         };
         match (ends, breaks) {
@@ -1053,10 +1364,10 @@ impl Interposer {
         let (Some(since), false) = (since, broke) else {
             return;
         };
-        let frame = pins.period(cfg).map_or(0, |(num, den)| {
+        let frame = self.period(cfg).map_or(0, |(num, den)| {
             (u128::from(cfg.frame_bits()) * num / den) as u64
         });
-        if cfg.cr & CR_UARTEN != 0 && now >= since.saturating_add(frame) {
+        if cfg.receiving() && now >= since.saturating_add(frame) {
             {
                 let mut line = self.tap.line.lock();
                 line.broke = true;
@@ -1064,30 +1375,69 @@ impl Interposer {
                 line.rx_zeros = false;
             }
             self.dev.receive_break();
+            self.note_received(now);
             self.refresh_dreq();
         }
     }
 
-    /// Forget the lines, for a reset of the block.
+    /// Forget the lines, for a reset of the block. Where the block stands
+    /// in time, and what the RX pin is doing, are not the block's.
     fn reset_lines(&self) {
+        let received = self.dev.received();
         {
             let mut line = self.tap.line.lock();
             let since = line.rx_low_since;
             let space = line.rx_space;
+            let stamp = line.stamp;
             *line = Line {
                 rx_low_since: since,
                 rx_space: space,
+                stamp,
+                free_at: stamp,
+                rx_count: received,
                 ..Line::default()
             };
+            self.tap.mirror(&line);
         }
-        self.tap.busy.store(false, Ordering::Release);
+        self.tap.queued.store(false, Ordering::Release);
         self.tap.rx_busy.store(false, Ordering::Release);
-        if let Some(pins) = self.tap.pins() {
-            self.reconfigure(&pins, true);
-            if pins.tx_watched() {
-                pins.bank.wave_changed();
-            }
+        let pins = self.tap.pins();
+        self.reconfigure(pins.as_deref(), true);
+        if let Some(pins) = pins
+            && pins.tx_watched()
+        {
+            pins.bank.wave_changed();
         }
+        self.republish();
+    }
+
+    /// Catch up to `tick` of clk_sys: the line's due events, and the host's
+    /// characters, which arrive where the scheduler catches the block up.
+    /// Costs a few loads when the line is quiet and the host sent nothing.
+    fn advance_to(&self, tick: u64) {
+        if tick <= self.tick.load(Ordering::Relaxed) {
+            return;
+        }
+        self.tick.store(tick, Ordering::Relaxed);
+        if self.reset.held() {
+            // A UART held in reset has no receiver to fill and nothing to
+            // send: what the host sent waits in the port.
+            return;
+        }
+        let active = self.active();
+        let input = CharDevice::input_pending(&*self.tap) != Some(false);
+        if !active && !input {
+            return;
+        }
+        let pins = self.tap.pins();
+        if active {
+            self.step(pins.as_deref(), tick);
+        }
+        if input {
+            self.dev.pump();
+            self.note_received(tick);
+        }
+        self.settled(pins.as_deref());
     }
 }
 
@@ -1098,17 +1448,19 @@ impl PinWave for Interposer {
         // on a pin changes at the middle of a stop bit, and it is still the
         // instant the character exists from.
         self.rx_due(&pins, tick);
-        let rx = self.rx_deadline(&pins);
+        let rx = self.rx_deadline();
         if asked & pins.tx_selected() == 0 {
             return rx;
         }
-        if self.tap.due(tick) {
+        if self.tap.busy() || self.tap.queued.load(Ordering::Acquire) {
             // A frame ended: the host gets its character and the next one
             // in the FIFO starts where this one stopped.
-            self.tap.begin(&pins, tick);
-            self.dev.pump();
-            self.tap.end();
+            self.tx_advance(Some(&pins), tick);
             self.refresh_dreq();
+            self.republish();
+            if let Some(handle) = self.lazy.handle() {
+                handle.event_moved();
+            }
         }
         let (level, next) = self.tap.level(tick);
         let _ = self.tap.take_dirty();
@@ -1134,6 +1486,8 @@ impl PinClient for Interposer {
     fn after_mux_change(&self) {
         if let Some(pins) = self.tap.pins() {
             self.inputs(&pins, true);
+            // A TX pin muxed away from a frame: the bank no longer asks.
+            self.reconfigure(Some(&pins), true);
         }
     }
 }
@@ -1143,12 +1497,21 @@ impl RegBlock for Interposer {
         if offset == UARTPERIPHID2 {
             return Ok(PERIPHID2_R1P5);
         }
-        if !attrs.debug
-            && (self.tap.rx_low.load(Ordering::Acquire)
-                || self.tap.rx_busy.load(Ordering::Acquire))
-            && let Some(pins) = self.tap.pins()
-        {
-            self.rx_due(&pins, pins.bank.now(attrs.requester.0));
+        if !attrs.debug {
+            self.lazy.sync(self.tick.load(Ordering::Relaxed));
+            if self.active() {
+                // Answered where the reading processor stands: a poll of
+                // BUSY sees the last stop bit go on its own cycle.
+                let unscheduled = !self.scheduled.load(Ordering::Relaxed);
+                let pins = if unscheduled { self.tap.pins() } else { None };
+                let now = self.access_now(pins.as_deref(), attrs);
+                if self.due(now) {
+                    let pins = if unscheduled { pins } else { self.tap.pins() };
+                    if self.step(pins.as_deref(), now) {
+                        self.settled(pins.as_deref());
+                    }
+                }
+            }
         }
         let mut value = self.read_word(offset, attrs)?;
         if offset == UARTFR
@@ -1159,8 +1522,11 @@ impl RegBlock for Interposer {
             value |= FR_CTS;
         }
         if !attrs.debug {
-            // A read of `UARTDR` may have emptied the receive FIFO.
-            self.refresh_dreq();
+            if offset == UARTDR {
+                // A read of `UARTDR` may have emptied the receive FIFO.
+                self.refresh_dreq();
+            }
+            self.lazy.settle(self.next_event_tick());
         }
         Ok(value)
     }
@@ -1179,35 +1545,50 @@ impl RegBlock for Interposer {
                 op.apply(self.read_word(offset, peek)?, wdata)
             }
         };
+        if attrs.debug {
+            return Err(BusError::BadAccess);
+        }
+        self.lazy.sync(self.tick.load(Ordering::Relaxed));
         let pins = self.tap.pins();
-        if let Some(pins) = &pins
-            && offset == UARTDR
-            && (self.tap.busy() || pins.tx_watched())
-        {
-            // The character enters the FIFO at the writer's own instant:
-            // first whatever the line owed up to then, then the write.
-            let now = pins.bank.now(attrs.requester.0);
-            if self.tap.busy() {
-                self.tap.begin(pins, now);
-                self.dev.pump();
-            }
-            self.tap.begin(pins, now);
+        let pins = pins.as_deref();
+        // The write happens at the writer's own instant: first whatever the
+        // line owed up to then.
+        let now = self.access_now(pins, attrs);
+        if self.active() {
+            self.step(pins, now);
         }
         let written = self.pl011.write(offset, &value.to_le_bytes(), attrs);
-        self.tap.end();
-        written?;
-        if let Some(pins) = &pins {
-            if offset != UARTDR {
+        if written.is_ok() {
+            if offset == UARTDR {
+                self.tap.queued.store(true, Ordering::Release);
+            } else {
                 self.reconfigure(pins, true);
             }
-            self.line_changed(pins);
+            // A character queued, a transmitter enabled: from this
+            // instant.
+            self.step(pins, now);
         }
-        self.refresh_dreq();
-        Ok(())
+        self.settled(pins);
+        self.lazy.settle(self.next_event_tick());
+        written
     }
 
     fn held_in_reset(&self) -> bool {
         self.reset.held()
+    }
+
+    fn steady_reg(&self, offset: u64) -> bool {
+        // `UARTFR` reads without a side effect, at the reader's own instant,
+        // and moves only at a frame's end — the block's own event — or with
+        // a write, a pin edge or the host's characters, which arrive where
+        // the scheduler catches the block up: so a poll of `TXFF` or `BUSY`
+        // may be skipped to the frame's end. Not while a character arrives
+        // on the RX pin (its stop bit is the bank's event, not this
+        // block's), nor while the host holds the shift register up.
+        offset == UARTFR
+            && !self.tap.owed.load(Ordering::Acquire)
+            && !self.tap.rx_busy.load(Ordering::Acquire)
+            && !self.tap.rx_low.load(Ordering::Acquire)
     }
 }
 
@@ -1216,9 +1597,15 @@ impl Resettable for Interposer {
         &self.reset
     }
 
+    fn before_reset_change(&self) {
+        // Whatever the block was doing up to this instant, it did.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
     fn line_reset(&self) {
         // The PL011's reset is its registers and FIFOs and nothing of the
-        // host's: exactly what the line reaches.
+        // host's: exactly what the line reaches. A character in the shift
+        // register goes with them.
         self.dev.reset(ResetKind::Cold);
         self.reset_lines();
         self.refresh_dreq();
@@ -1278,6 +1665,9 @@ impl Uart {
         let tap = Arc::new(Tap::new(port));
         // The clock rate is only ever reported to a device tree.
         let pl011 = Pl011::with_port(Arc::clone(&tap) as Arc<dyn CharDevice>, port_name, 1);
+        pl011.set_timed(true);
+        // "The UART uses two 32-byte FIFOs" (§12.1.2).
+        pl011.set_fifo_depth(FIFO_DEPTH_R1P5);
         Uart::wrap(pl011, tap)
     }
 
@@ -1294,7 +1684,6 @@ impl Uart {
             rx: [table::uart(unit, Signal::Rx), table::uart_aux(unit, Signal::Rx)],
             cts: table::uart(unit, Signal::Cts),
             rts: table::uart(unit, Signal::Rts),
-            rates,
         });
         {
             let mut held = self.interposer.tap.pins.lock();
@@ -1303,13 +1692,16 @@ impl Uart {
             }
             *held = Some(Arc::clone(&pins));
         }
+        if rates.is_some() {
+            *self.interposer.rates.lock() = rates;
+        }
         self.interposer.tap.attached.store(true, Ordering::Release);
         bank.wave_source(Arc::downgrade(&self.interposer) as Weak<dyn PinWave>);
         bank.watch(
             Arc::downgrade(&self.interposer) as Weak<dyn PinClient>,
             pins.rx[0] | pins.rx[1] | pins.cts,
         );
-        self.interposer.reconfigure(&pins, true);
+        self.interposer.reconfigure(Some(&pins), true);
         self.interposer.inputs(&pins, false);
         true
     }
@@ -1366,7 +1758,13 @@ impl Uart {
             pl011: ops,
             reset: ResetInput::new(),
             dreq: Mutex::with_rank(LockRank::WIRE, [const { None }; 2]),
+            rates: Mutex::with_rank(LockRank::LEAF, None),
+            tick: AtomicU64::new(0),
+            next_event: AtomicU64::new(NEVER),
+            lazy: LazyLink::new(),
+            scheduled: AtomicBool::new(false),
         });
+        interposer.load_config();
         let region = Arc::new(Region::io(
             "uart",
             BLOCK_BYTES,
@@ -1412,6 +1810,7 @@ impl Device for Uart {
         self.pl011.save(w)?;
         let line = *self.interposer.tap.line.lock();
         let frame = line.frame.unwrap_or(Frame {
+            byte: 0,
             pattern: 0,
             nbits: 0,
             start: 0,
@@ -1419,6 +1818,7 @@ impl Device for Uart {
             den: 1,
         });
         w.write_bool(line.frame.is_some())?;
+        w.write_u8(frame.byte)?;
         w.write_u32(frame.pattern)?;
         w.write_u32(frame.nbits)?;
         w.write_u64(frame.start)?;
@@ -1426,7 +1826,13 @@ impl Device for Uart {
             w.write_u64((part >> 64) as u64)?;
             w.write_u64(part as u64)?;
         }
-        w.write_bool(line.owed)?;
+        w.write_bool(line.owed.is_some())?;
+        w.write_u8(line.owed.unwrap_or(0))?;
+        w.write_u64(line.stamp)?;
+        w.write_u64(line.free_at)?;
+        w.write_bool(self.pl011.shifting())?;
+        w.write_u64(line.rx_last)?;
+        w.write_bool(line.rt_armed)?;
         w.write_bool(line.rx_low_since.is_some())?;
         w.write_u64(line.rx_low_since.unwrap_or(0))?;
         w.write_bool(line.broke)?;
@@ -1450,13 +1856,15 @@ impl Device for Uart {
         w.write_u32(rx.taken)?;
         w.write_bool(rx.level)?;
         w.write_bool(line.rx_space)?;
-        w.write_bool(line.rx_zeros)
+        w.write_bool(line.rx_zeros)?;
+        w.write_u64(self.interposer.tick.load(Ordering::Relaxed))
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         self.interposer.reset.load(r)?;
         self.pl011.load(r)?;
         let framed = r.read_bool()?;
+        let byte = r.read_u8()?;
         let pattern = r.read_u32()?;
         let nbits = r.read_u32()?.min(32);
         let start = r.read_u64()?;
@@ -1465,6 +1873,12 @@ impl Device for Uart {
         };
         let (num, den) = (wide()?, wide()?.max(1));
         let owed = r.read_bool()?;
+        let owed_byte = r.read_u8()?;
+        let stamp = r.read_u64()?;
+        let free_at = r.read_u64()?;
+        let shifting = r.read_bool()?;
+        let rx_last = r.read_u64()?;
+        let rt_armed = r.read_bool()?;
         let low = r.read_bool()?;
         let since = r.read_u64()?;
         let broke = r.read_bool()?;
@@ -1485,31 +1899,46 @@ impl Device for Uart {
         };
         let rx_space = r.read_bool()?;
         let rx_zeros = r.read_bool()?;
+        let tick = r.read_u64()?;
+        self.pl011.set_shifting(shifting);
+        let rx_count = self.pl011.received();
         let tap = &self.interposer.tap;
-        *tap.line.lock() = Line {
-            frame: framed.then_some(Frame {
-                pattern,
-                nbits,
-                start,
-                num,
-                den,
-            }),
-            owed,
-            rx_low_since: low.then_some(since),
-            broke,
-            rx: receiving.then_some(rx),
-            rx_space,
-            rx_zeros,
-            ..Line::default()
-        };
-        tap.busy.store(framed || owed, Ordering::Release);
-        tap.rx_busy.store(receiving, Ordering::Release);
-        if let Some(pins) = tap.pins() {
-            // Only what the registers say; the levels on the mux are in the
-            // bank's snapshot.
-            self.interposer.reconfigure(&pins, false);
+        {
+            let mut line = tap.line.lock();
+            *line = Line {
+                frame: framed.then_some(Frame {
+                    byte,
+                    pattern,
+                    nbits,
+                    start,
+                    num,
+                    den,
+                }),
+                owed: owed.then_some(owed_byte),
+                stamp,
+                free_at,
+                rx_last,
+                rt_armed,
+                rx_count,
+                rx_low_since: low.then_some(since),
+                broke,
+                rx: receiving.then_some(rx),
+                rx_space,
+                rx_zeros,
+                ..Line::default()
+            };
+            tap.mirror(&line);
         }
+        tap.queued
+            .store(self.pl011.tx_queued() != 0, Ordering::Release);
+        tap.rx_busy.store(receiving, Ordering::Release);
+        self.interposer.tick.store(tick, Ordering::Relaxed);
+        // Only what the registers say; the levels on the mux are in the
+        // bank's snapshot.
+        let pins = tap.pins();
+        self.interposer.reconfigure(pins.as_deref(), false);
         self.interposer.refresh_dreq();
+        self.interposer.republish();
         Ok(())
     }
 
@@ -1542,40 +1971,33 @@ impl Device for Uart {
         }
     }
 
-    fn is_runnable(&self) -> bool {
-        // The receiver is filled from the host, and a refused transmission
-        // retried, when the scheduler says so.
-        self.pl011.is_runnable()
-    }
-
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
         resetin::sink(&self.interposer, port, sources)
     }
 
-    fn run(&self, budget: Budget) -> Consumed {
-        if self.interposer.reset.held() {
-            // A UART held in reset has no receiver to fill and nothing to
-            // retry: what the host sent waits in the port.
-            return Consumed::new(budget.ticks);
-        }
-        // Called every scheduler round, so nothing here takes a lock unless
-        // a line needs attention.
-        let tap = &self.interposer.tap;
-        if (tap.rx_low.load(Ordering::Acquire) || tap.rx_busy.load(Ordering::Acquire))
-            && let Some(pins) = tap.pins()
-        {
-            self.interposer.rx_due(&pins, pins.bank.now(0));
-        }
-        let consumed = self.pl011.run(budget);
-        tap.end();
-        if tap.dirty.load(Ordering::Acquire)
-            && let Some(pins) = tap.pins()
-        {
-            self.interposer.line_changed(&pins);
-        }
-        // The host may have delivered a byte, or taken one that was held.
-        self.interposer.refresh_dreq();
-        consumed
+    fn is_lazy(&self) -> bool {
+        // A character takes its frame time on clk_sys, and the guest's poll
+        // of `BUSY` is what has to see it end.
+        true
+    }
+
+    fn current_tick(&self) -> u64 {
+        self.interposer.tick.load(Ordering::Relaxed)
+    }
+
+    fn advance_to(&self, tick: u64) {
+        self.interposer.advance_to(tick);
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        self.interposer.next_event_tick()
+    }
+
+    fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access is answered where its processor stands.
+        handle.read_at_readers();
+        self.interposer.lazy.attach(handle);
+        self.interposer.scheduled.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1587,14 +2009,15 @@ impl Instance for Uart {
     /// If `io` names something that publishes no pin bank, or `clocks`
     /// something that publishes no clock rates.
     fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
-        let Some(path) = &self.io else {
-            return Ok(());
-        };
-        let bank = ctx.export_as::<PinBank>(path, PIN_BANK)?;
         let rates = match &self.clocks {
             Some(path) => Some(ctx.export_as::<Rates>(path, ExportId::CLOCK_TREE)?),
             None => None,
         };
+        let Some(path) = &self.io else {
+            *self.interposer.rates.lock() = rates;
+            return Ok(());
+        };
+        let bank = ctx.export_as::<PinBank>(path, PIN_BANK)?;
         self.attach(&bank, self.index, rates);
         if let Some(path) = &self.qspi {
             let qspi = ctx.export_as::<PinBank>(path, PIN_BANK)?;
@@ -1609,7 +2032,7 @@ pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
     summary: "RP2350 UART: the PL011 model behind the bus interposer that gives it the atomic \
-              XOR/SET/CLR aliases",
+              XOR/SET/CLR aliases, with a transmitter and receive timeout timed on clk_sys",
     properties: &[
         PropertySpec {
             name: "port",
@@ -1621,7 +2044,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "clock-hz",
             kind: ValueKind::Uint,
             required: false,
-            summary: "accepted for the PL011 inside and unused: nothing here times a baud rate",
+            summary: "accepted for the PL011 inside and unused: the bit time is worked out from \
+                      `clocks`",
         },
         PropertySpec {
             name: "io",
@@ -1647,7 +2071,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "clocks",
             kind: ValueKind::Link,
             required: false,
-            summary: "the rp.clocks object whose clk_peri times the bits of an observed TX pin",
+            summary: "the rp.clocks object whose clk_peri and clk_sys turn the baud divisor \
+                      into a bit time on clk_sys (default: the two taken as equal)",
         },
     ],
     construct: |props| Ok(Box::new(Uart::new(props)?)),
@@ -1696,10 +2121,8 @@ impl Line {
     /// `self` with the fields a snapshot does not carry taken from `other`.
     fn with_derived(self, other: &Line) -> Line {
         Line {
-            now: other.now,
-            chain: other.chain,
-            period: other.period,
             cfg: other.cfg,
+            rx_count: other.rx_count,
             ..self
         }
     }
@@ -1733,6 +2156,7 @@ mod tests {
     const FR_RXFE: u32 = 1 << 4;
     const FR_TXFF: u32 = 1 << 5;
     const FR_BUSY: u32 = 1 << 3;
+    const FR_TXFE: u32 = 1 << 7;
 
     fn wired() -> (Uart, Arc<CharPort>) {
         let port = Arc::new(CharPort::new());
@@ -1783,6 +2207,23 @@ mod tests {
         poke(u, UARTDMACR, 0x3);
     }
 
+    /// Let `ticks` of clk_sys pass for a UART on no bank, as the scheduler
+    /// would: stopping at each of its events.
+    fn run(u: &Uart, ticks: u64) {
+        let target = Device::current_tick(u) + ticks;
+        while let Some(at) = Device::next_event_tick(u) {
+            if at > target {
+                break;
+            }
+            Device::advance_to(u, at);
+        }
+        Device::advance_to(u, target);
+    }
+
+    /// A character's frame at the divisor [`uart_init`] programs with
+    /// clk_peri taken as clk_sys: ten bits of [`BIT`].
+    const FRAME: u64 = 10 * BIT;
+
     #[test]
     fn reset_values_and_the_identification_registers() {
         let (uart, _port) = wired();
@@ -1813,8 +2254,226 @@ mod tests {
             assert_eq!(peek(&uart, UARTFR) & FR_TXFF, 0);
             poke(&uart, UARTDR, u32::from(byte));
         }
+        // Seven characters, back to back, ten bits each at 115200 baud.
+        run(&uart, 7 * FRAME - 1);
+        assert_ne!(peek(&uart, UARTFR) & FR_BUSY, 0, "the last stop bit is still going");
+        assert_eq!(port.drain(), b"Hello\r".to_vec());
+        run(&uart, 1);
         assert_eq!(peek(&uart, UARTFR) & FR_BUSY, 0);
-        assert_eq!(port.drain(), b"Hello\r\n".to_vec());
+        assert_eq!(port.drain(), b"\n".to_vec());
+    }
+
+    #[test]
+    fn the_fifo_drains_a_frame_at_a_time_and_the_flags_follow_it() {
+        let (uart, port) = wired();
+        uart_init(&uart);
+        // Idle: no event, nothing that moves.
+        assert_eq!(Device::next_event_tick(&uart), None);
+        assert!(!uart.interposer.active());
+        // Thirty-three at once: one into the shift register at the write,
+        // 32 in the FIFO (§12.1.2), and the FIFO is full.
+        for byte in 0..33u32 {
+            poke(&uart, UARTDR, 0x40 + byte);
+        }
+        let fr = peek(&uart, UARTFR);
+        assert_eq!(fr & (FR_TXFF | FR_BUSY | FR_TXFE), FR_TXFF | FR_BUSY);
+        // A write to a full FIFO is lost, as on the part.
+        poke(&uart, UARTDR, u32::from(b'!'));
+        // Each frame's end is the block's event: one a character.
+        assert_eq!(Device::next_event_tick(&uart), Some(FRAME));
+        run(&uart, FRAME - 1);
+        assert_eq!(port.drain(), b"");
+        assert_ne!(peek(&uart, UARTFR) & FR_TXFF, 0);
+        run(&uart, 1);
+        assert_eq!(port.drain(), b"@");
+        assert_eq!(peek(&uart, UARTFR) & FR_TXFF, 0, "room for one");
+        assert_eq!(Device::next_event_tick(&uart), Some(2 * FRAME));
+        // TXFE as the last character leaves the FIFO for the shift register;
+        // BUSY until its last stop bit.
+        run(&uart, 31 * FRAME);
+        let fr = peek(&uart, UARTFR);
+        assert_eq!(fr & (FR_TXFE | FR_BUSY), FR_TXFE | FR_BUSY);
+        run(&uart, FRAME);
+        assert_eq!(peek(&uart, UARTFR) & (FR_TXFE | FR_BUSY), FR_TXFE);
+        assert_eq!(port.drain(), b"ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`");
+        assert_eq!(Device::next_event_tick(&uart), None, "idle again");
+        // Seven data bits, odd parity, two stop bits: eleven bits a frame.
+        write_masked(&uart, UARTLCR_H, (2 << 5) | (1 << 4) | 0b1010, 0xfe);
+        let now = Device::current_tick(&uart);
+        poke(&uart, UARTDR, 0x41);
+        assert_eq!(Device::next_event_tick(&uart), Some(now + 11 * BIT));
+    }
+
+    #[test]
+    fn uarten_and_txe_stop_the_transmitter_after_the_character_on_the_wire() {
+        let (uart, port) = wired();
+        uart_init(&uart);
+        poke(&uart, UARTDR, u32::from(b'a'));
+        poke(&uart, UARTDR, u32::from(b'b'));
+        run(&uart, FRAME / 2);
+        // UARTEN cleared in the middle of the first character: it completes
+        // (TRM §3.3.8), the second stays in the FIFO.
+        poke(&uart, CLR + UARTCR, 0x1);
+        run(&uart, 3 * FRAME);
+        assert_eq!(port.drain(), b"a");
+        let fr = peek(&uart, UARTFR);
+        assert_eq!(fr & (FR_BUSY | FR_TXFE), FR_BUSY, "BUSY: the FIFO is not empty");
+        assert_eq!(Device::next_event_tick(&uart), None, "and nothing will move");
+        // Enabled again, it goes from that instant.
+        let now = Device::current_tick(&uart);
+        poke(&uart, SET + UARTCR, 0x1);
+        assert_eq!(Device::next_event_tick(&uart), Some(now + FRAME));
+        run(&uart, FRAME);
+        assert_eq!(port.drain(), b"b");
+        // TXE likewise.
+        poke(&uart, CLR + UARTCR, CR_TXE);
+        poke(&uart, UARTDR, u32::from(b'c'));
+        run(&uart, 3 * FRAME);
+        assert_eq!(port.drain(), b"");
+        poke(&uart, SET + UARTCR, CR_TXE);
+        run(&uart, FRAME);
+        assert_eq!(port.drain(), b"c");
+        // And the receiver takes nothing from the host while either is off.
+        poke(&uart, CLR + UARTCR, CR_RXE);
+        port.feed(b"x");
+        run(&uart, 1);
+        assert_ne!(peek(&uart, UARTFR) & FR_RXFE, 0);
+        poke(&uart, SET + UARTCR, CR_RXE);
+        poke(&uart, CLR + UARTCR, CR_UARTEN);
+        run(&uart, 1);
+        assert_ne!(peek(&uart, UARTFR) & FR_RXFE, 0);
+        poke(&uart, SET + UARTCR, CR_UARTEN);
+        run(&uart, 1);
+        assert_eq!(peek(&uart, UARTDR), u32::from(b'x'));
+    }
+
+    #[test]
+    fn the_transmit_interrupt_is_a_transition_through_its_level() {
+        let (uart, _port) = wired();
+        uart_init(&uart);
+        const TXIM: u32 = 1 << 5;
+        // "When the interrupt and the UART is enabled before any data is
+        // written to the transmit FIFO, the interrupt is not set" (§12.1.6.3).
+        poke(&uart, SET + UARTIMSC, TXIM);
+        assert_eq!(peek(&uart, UARTRIS) & TXIM, 0);
+        assert!(!uart.pl011().irq_asserted());
+        // Trigger at half: sixteen. Eighteen written — one into the shift
+        // register, seventeen in the FIFO — is above it.
+        for byte in 0..18u32 {
+            poke(&uart, UARTDR, byte);
+        }
+        assert_eq!(peek(&uart, UARTRIS) & TXIM, 0);
+        // The FIFO goes from seventeen to sixteen as the second frame starts.
+        run(&uart, FRAME - 1);
+        assert_eq!(peek(&uart, UARTRIS) & TXIM, 0);
+        run(&uart, 1);
+        assert_ne!(peek(&uart, UARTRIS) & TXIM, 0);
+        assert!(uart.pl011().irq_asserted());
+        // Writing it back above the level clears it; so does UARTICR.
+        poke(&uart, UARTDR, 0x55);
+        assert_eq!(peek(&uart, UARTRIS) & TXIM, 0);
+        run(&uart, FRAME);
+        assert_ne!(peek(&uart, UARTRIS) & TXIM, 0);
+        poke(&uart, UARTICR, TXIM);
+        assert_eq!(peek(&uart, UARTRIS) & TXIM, 0);
+        // Draining on below the level is no new transition.
+        run(&uart, 4 * FRAME);
+        assert_eq!(peek(&uart, UARTRIS) & TXIM, 0);
+    }
+
+    #[test]
+    fn loopback_receives_each_character_at_the_end_of_its_frame() {
+        let (uart, port) = wired();
+        uart_init(&uart);
+        poke(&uart, SET + UARTCR, CR_LBE);
+        poke(&uart, UARTDR, u32::from(b'L'));
+        poke(&uart, UARTDR, u32::from(b'B'));
+        run(&uart, FRAME - 1);
+        assert_ne!(peek(&uart, UARTFR) & FR_RXFE, 0);
+        run(&uart, 1);
+        assert_eq!(peek(&uart, UARTDR), u32::from(b'L'));
+        run(&uart, FRAME);
+        assert_eq!(peek(&uart, UARTDR), u32::from(b'B'));
+        assert!(port.drain().is_empty(), "loopback must not reach the host");
+    }
+
+    #[test]
+    fn a_poll_of_uartfr_is_steady_while_only_time_moves_it() {
+        let (uart, port) = wired();
+        uart_init(&uart);
+        let ops = ops(&uart);
+        // At its own offset and through an alias; not the data register.
+        assert!(ops.steady_read(UARTFR, 4));
+        assert!(ops.steady_read(SET + UARTFR, 4));
+        assert!(!ops.steady_read(UARTDR, 4));
+        assert!(!ops.steady_read(UARTRIS, 4));
+        // A frame's end is the block's own event: still steady.
+        poke(&uart, UARTDR, 1);
+        assert!(ops.steady_read(UARTFR, 4));
+        // A host that will not take the character holds the shift register
+        // until it does, which no event announces.
+        let blocked = Arc::new(Blocked::default());
+        let uart =
+            Uart::with_port(Arc::clone(&blocked) as Arc<dyn CharDevice>, "b".to_string()).unwrap();
+        uart_init(&uart);
+        poke(&uart, UARTDR, 1);
+        run(&uart, FRAME);
+        assert_ne!(peek(&uart, UARTFR) & FR_BUSY, 0, "owed to the host");
+        assert!(!self::ops(&uart).steady_read(UARTFR, 4));
+        blocked.open.store(1, Ordering::Relaxed);
+        run(&uart, 1);
+        assert_eq!(peek(&uart, UARTFR) & FR_BUSY, 0);
+        assert_eq!(&*blocked.taken.lock(), &[1]);
+        drop(port);
+    }
+
+    /// A host that takes nothing until it is opened.
+    #[derive(Debug, Default)]
+    struct Blocked {
+        open: AtomicU32,
+        taken: Mutex<Vec<u8>>,
+    }
+
+    impl CharDevice for Blocked {
+        fn read(&self, _dst: &mut [u8]) -> usize {
+            0
+        }
+
+        fn write(&self, src: &[u8]) -> usize {
+            if self.open.load(Ordering::Relaxed) == 0 || src.is_empty() {
+                return 0;
+            }
+            self.taken.lock().push(src[0]);
+            1
+        }
+
+        fn input_pending(&self) -> Option<bool> {
+            Some(false)
+        }
+    }
+
+    #[test]
+    fn a_snapshot_mid_frame_resumes_the_drain_exactly() {
+        let (saved, saved_port) = wired();
+        uart_init(&saved);
+        for byte in *b"snap" {
+            poke(&saved, UARTDR, u32::from(byte));
+        }
+        run(&saved, FRAME + FRAME / 3);
+        assert_eq!(saved_port.drain(), b"s");
+        let (restored, port) = wired();
+        crate::dev::rp2::round_trip(&saved, &restored);
+        assert_eq!(Device::current_tick(&restored), Device::current_tick(&saved));
+        assert_eq!(
+            Device::next_event_tick(&restored),
+            Device::next_event_tick(&saved)
+        );
+        assert_eq!(peek(&restored, UARTFR), peek(&saved, UARTFR));
+        run(&restored, 3 * FRAME - FRAME / 3 - 1);
+        assert_eq!(port.drain(), b"na");
+        run(&restored, 1);
+        assert_eq!(port.drain(), b"p");
+        assert_eq!(peek(&restored, UARTFR) & FR_BUSY, 0);
     }
 
     use crate::dev::rp2::io_bank0;
@@ -1837,13 +2496,37 @@ mod tests {
     /// as clk_sys: `(64 × 81 + 24) / 4` cycles.
     const BIT: u64 = 1302;
 
+    /// Bring the bank and the UART to `target` together, as the scheduler
+    /// does, each stopping at its own events.
+    fn run_both(io: &IoBank, u: &Uart, target: u64) {
+        loop {
+            let next = [Device::next_event_tick(io), Device::next_event_tick(u)]
+                .into_iter()
+                .flatten()
+                .min();
+            match next {
+                Some(at) if at <= target => {
+                    Device::advance_to(io, at);
+                    Device::advance_to(u, at);
+                }
+                _ => break,
+            }
+        }
+        Device::advance_to(io, target);
+        Device::advance_to(u, target);
+    }
+
     #[test]
     fn a_character_reaches_the_port_only_through_a_muxed_tx_pin() {
         let (uart, port, io) = on_pins(0);
         let bank = io.bank();
+        let at = core::cell::Cell::new(0u64);
         let sent = |byte: u8| {
             poke(&uart, UARTDR, u32::from(byte));
-            // Shifted out either way: the FIFO does not back up.
+            // Shifted out either way, in its frame time.
+            assert_ne!(peek(&uart, UARTFR) & FR_BUSY, 0);
+            at.set(at.get() + FRAME);
+            run_both(&io, &uart, at.get());
             assert_eq!(peek(&uart, UARTFR) & (FR_BUSY | FR_TXFF), 0);
             port.drain()
         };
@@ -1889,6 +2572,7 @@ mod tests {
         assert!(!uart.attach_qspi(q, 0), "once");
         let sent = |byte: u8| {
             poke(&uart, UARTDR, u32::from(byte));
+            run(&uart, FRAME);
             port.drain()
         };
         // At reset the QSPI pins are the QMI's.
@@ -2163,12 +2847,19 @@ mod tests {
         poke(&uart, UARTICR, 1 << 1);
         // Without CTSEN the pin is only reported.
         poke(&uart, UARTDR, u32::from(b'a'));
+        run_both(&io, &uart, FRAME);
         assert_eq!(port.drain(), b"a");
         poke(&uart, SET + UARTCR, 1 << 15);
         poke(&uart, UARTDR, u32::from(b'b'));
+        run_both(&io, &uart, 3 * FRAME);
         assert_eq!(port.drain(), b"");
         assert_ne!(peek(&uart, UARTFR) & FR_BUSY, 0, "held in the FIFO");
+        assert_eq!(peek(&uart, UARTFR) & FR_TXFE, 0);
+        // Clear to send: it goes from the pin's edge, a frame long.
         bank.set_external(2, Some(false));
+        run_both(&io, &uart, 4 * FRAME - 1);
+        assert_eq!(port.drain(), b"");
+        run_both(&io, &uart, 4 * FRAME);
         assert_eq!(port.drain(), b"b");
         assert_eq!(peek(&uart, UARTRIS) & (1 << 1), 1 << 1);
         // nUARTRTS: high until UARTCR.RTS asserts it.
@@ -2225,28 +2916,33 @@ mod tests {
         let (uart, port, io) = on_pins(0);
         let bank = io.bank();
         mux(bank, 0, FUNCSEL_UART);
-        // Unobserved, a character is simply sent.
+        // Unobserved, a character takes its frame time and the pin shows
+        // nothing of it: no edge, no event of the bank's.
         poke(&uart, UARTDR, 0x41);
-        assert_eq!(port.drain(), [0x41]);
         assert_eq!(Device::next_event_tick(&io), None);
+        assert_eq!(Device::next_event_tick(&uart), Some(FRAME));
+        run_both(&io, &uart, FRAME);
+        assert_eq!(port.drain(), [0x41]);
+        assert!(bank.pin_level(0));
 
-        // A wire on the pin: from here on it is a shift register.
+        // A wire on the pin: from here on the bank sees every edge.
         let pin = probe(&io, "gpio0");
         assert!(pin.high());
-        Device::advance_to(&io, 1000);
+        let t0 = FRAME + 1000;
+        Device::advance_to(&io, t0);
         poke(&uart, UARTDR, 0x55);
         poke(&uart, UARTDR, 0xa3);
         assert!(!pin.high(), "the start bit, at the write");
         assert_ne!(peek(&uart, UARTFR) & FR_BUSY, 0);
         assert_eq!(port.drain(), b"", "not until its stop bit");
-        assert_eq!(bits(&io, &pin, 1000), 1 << 9 | 0x55 << 1);
+        assert_eq!(bits(&io, &pin, t0), 1 << 9 | 0x55 << 1);
         assert_eq!(port.drain(), b"");
         // The second follows the first's stop bit exactly, and the port is
         // given the first there.
-        assert_eq!(bits(&io, &pin, 1000 + 10 * BIT), 1 << 9 | 0xa3 << 1);
+        assert_eq!(bits(&io, &pin, t0 + 10 * BIT), 1 << 9 | 0xa3 << 1);
         assert_eq!(port.drain(), [0x55]);
         assert_ne!(peek(&uart, UARTFR) & FR_BUSY, 0);
-        Device::advance_to(&io, 1000 + 20 * BIT);
+        Device::advance_to(&io, t0 + 20 * BIT);
         assert_eq!(port.drain(), [0xa3]);
         assert_eq!(peek(&uart, UARTFR) & FR_BUSY, 0);
         assert!(pin.high());
@@ -2256,7 +2952,7 @@ mod tests {
         poke(&uart, UARTIBRD, 162);
         poke(&uart, UARTFBRD, 48);
         write_masked(&uart, UARTLCR_H, (3 << 5) | (1 << 4) | 0b1110, 0xfe);
-        let start = 1000 + 30 * BIT;
+        let start = t0 + 30 * BIT;
         Device::advance_to(&io, start);
         poke(&uart, UARTDR, 0x0f);
         let mut seen = 0u32;
@@ -2271,12 +2967,14 @@ mod tests {
         Device::advance_to(&io, start + 24 * BIT);
         assert_eq!(port.drain(), [0x0f]);
 
-        // Muxed away mid-frame, the rest of the character goes nowhere, and
-        // the line is idle again by the time a pin selects it.
+        // Muxed away mid-frame, the character still takes its time but goes
+        // nowhere, and the line is idle again by the time a pin selects it.
         poke(&uart, UARTDR, 0x00);
         assert!(!pin.high());
         mux(bank, 0, 5);
         poke(&uart, UARTDR, 0x41);
+        assert_ne!(peek(&uart, UARTFR) & FR_BUSY, 0);
+        run_both(&io, &uart, start + 72 * BIT);
         assert_eq!(peek(&uart, UARTFR) & FR_BUSY, 0);
         assert_eq!(port.drain(), b"");
         mux(bank, 0, FUNCSEL_UART);
@@ -2361,6 +3059,7 @@ mod tests {
         assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'y'));
         assert_ne!(peek(&uart, UARTFR) & FR_RXFE, 0);
         // And what the two alias writes transmitted is the modified peek.
+        run(&uart, 2 * FRAME);
         assert_eq!(port.drain(), [b'x', 0]);
     }
 
@@ -2413,16 +3112,29 @@ mod tests {
         poke(&uart, UARTIMSC, (1 << 4) | (1 << 6));
         write_masked(&uart, UARTIFLS, 0, 0x38);
         assert!(!high());
-        port.feed(b"ok");
-        uart.pl011().pump();
+        port.feed(b"o");
+        // One character is below the trigger level of four (an eighth of
+        // 32): nothing yet.
+        // The timeout is an event of the block's, 32 bit times on.
+        run(&uart, 100);
+        assert!(!high());
+        assert_eq!(Device::next_event_tick(&uart), Some(100 + 32 * BIT));
+        run(&uart, 32 * BIT - 1);
+        assert!(!high(), "not quite 32 bit periods");
+        assert_eq!(peek(&uart, UARTRIS) & (1 << 6), 0);
+        run(&uart, 1);
         assert!(high(), "the receive timeout says there is data");
         assert_ne!(peek(&uart, UARTMIS) & (1 << 6), 0);
+        // Three more reach the trigger level at once.
+        port.feed(b"kay");
+        run(&uart, 1);
+        assert_ne!(peek(&uart, UARTMIS) & (1 << 4), 0);
         // The handler: while (uart_is_readable) uart_getc.
         let mut got = Vec::new();
         while peek(&uart, UARTFR) & FR_RXFE == 0 {
             got.push(peek(&uart, UARTDR) as u8);
         }
-        assert_eq!(got, b"ok");
+        assert_eq!(got, b"okay");
         assert!(!high(), "draining the FIFO is the acknowledgement");
         // UARTICR through the SET alias clears what it is given.
         poke(&uart, SET + UARTICR, 0x7ff);
@@ -2441,9 +3153,10 @@ mod tests {
         // nothing to receive.
         uart_init(&uart);
         assert!(tx.is_high() && !rx.is_high());
-        // A byte from the host arrives when the scheduler runs the UART.
+        // A byte from the host arrives when the scheduler catches the UART
+        // up.
         port.feed(b"hi");
-        Device::run(&uart, Budget::of(1));
+        run(&uart, 1);
         assert!(rx.is_high());
         assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'h'));
         assert!(rx.is_high(), "one left");
@@ -2457,6 +3170,20 @@ mod tests {
         poke(&uart, CLR + UARTDMACR, 0x2);
         assert!(!tx.is_high());
         poke(&uart, SET + UARTDMACR, 0x2);
+        assert!(tx.is_high());
+        // A disabled UART requests nothing (§12.1.5).
+        poke(&uart, CLR + UARTCR, 0x1);
+        assert!(!tx.is_high());
+        poke(&uart, SET + UARTCR, 0x1);
+        // The FIFO full: no request until a character leaves it for the
+        // shift register, a frame on.
+        for byte in 0..33u32 {
+            poke(&uart, UARTDR, byte);
+        }
+        assert!(!tx.is_high());
+        run(&uart, FRAME - 1);
+        assert!(!tx.is_high());
+        run(&uart, 1);
         assert!(tx.is_high());
         Device::reset(&uart, ResetKind::Cold);
         assert!(!tx.is_high() && !rx.is_high());
@@ -2511,7 +3238,8 @@ mod tests {
         // RXIM | RTIM, as `uart_set_irqs_enabled` sets them.
         poke(&uart, SET + UARTIMSC, (1 << 4) | (1 << 6));
         port.feed(b"abc");
-        Device::run(&uart, Budget::of(1));
+        run(&uart, 1);
+        run(&uart, 40 * BIT);
         assert!(irq.is_high() && tx.is_high());
 
         // `reset_block(RESET_UART1)`.
@@ -2523,7 +3251,7 @@ mod tests {
         poke(&uart, UARTDR, u32::from(b'!'));
         // The host's bytes wait in the port: there is no receiver.
         port.feed(b"de");
-        Device::run(&uart, Budget::of(1));
+        run(&uart, 1);
         assert_eq!(port.pending_input(), 2);
         assert_eq!(port.drain(), b"".to_vec(), "and nothing was sent");
 
@@ -2537,8 +3265,8 @@ mod tests {
             (UARTCR, 0x300),
             (UARTIFLS, 0x12),
             (UARTIMSC, 0),
-            // The PL011 model's level-triggered TXRIS: an empty FIFO.
-            (UARTRIS, 0x20),
+            // TXRIS is a transition, and nothing has gone through one.
+            (UARTRIS, 0),
             (UARTMIS, 0),
             (UARTDMACR, 0),
         ] {
@@ -2547,8 +3275,8 @@ mod tests {
         // The port survived, and the UART works again.
         uart_init(&uart);
         poke(&uart, UARTDR, u32::from(b'k'));
+        run(&uart, FRAME);
         assert_eq!(port.drain(), b"k".to_vec());
-        Device::run(&uart, Budget::of(1));
         assert_eq!(peek(&uart, UARTDR) & 0xff, u32::from(b'd'));
     }
 }

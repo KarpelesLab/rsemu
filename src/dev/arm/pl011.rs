@@ -75,6 +75,33 @@
 //! non-empty, which is a timeout of zero bit periods: earlier than hardware,
 //! never later, and a driver cannot tell the difference because the only thing
 //! it does about it is drain the FIFO.
+//!
+//! # The timed transmitter, for a wrapper that keeps time
+//!
+//! Everything above is this class's own model, which has no notion of a bit
+//! time. A wrapper that does — the RP2350's `rp.uart` — switches the model to
+//! *timed* ([`Pl011::set_timed`]) and becomes the transmitter and the
+//! receive-timeout timer itself, while the register file stays here:
+//!
+//! * the transmit FIFO is no longer offered to the port: the wrapper takes
+//!   characters into its shift register ([`Pl011::tx_pop`]) and says when the
+//!   last stop bit has gone ([`Pl011::tx_done`]). `BUSY` is the FIFO not
+//!   empty *or* a character in the shift register, as TRM §3.3.3 has it;
+//!   `TXFE` is the FIFO alone;
+//! * `TXRIS` is the transition the TRM describes rather than a level: it
+//!   sets when a character leaving the FIFO takes it through its trigger
+//!   level (with the FIFOs off, when the holding register empties), and
+//!   clears when writes take the FIFO above it again or through `UARTICR`.
+//!   "When the interrupt and the UART is enabled before any data is written
+//!   to the transmit FIFO, the interrupt is not set" (the RP2350 datasheet's
+//!   §12.1.6.3, reproducing the TRM's interrupt description);
+//! * `RTRIS` is latched by the wrapper after 32 idle bit periods
+//!   ([`Pl011::raise_timeout`]) and clears when the receive FIFO is read
+//!   empty or through `UARTICR` (§12.1.6.4);
+//! * the receiver takes from the port only while `UARTEN` and `RXE` are both
+//!   set, and loopback is the wrapper's to do at the end of each frame.
+//!
+//! An untimed `uart.pl011` is exactly as described above.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -88,7 +115,7 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{Budget, Consumed};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicBool, LockRank, Mutex, Ordering};
 use crate::core::value::Width;
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::host::chardev::{CharDevice, ports};
@@ -107,6 +134,10 @@ pub const REGISTER_WINDOW_LEN: u64 = 0x1000;
 
 /// How deep each FIFO is (TRM §2.3: 16 entries each way).
 pub const FIFO_DEPTH: usize = 16;
+
+/// How deep the FIFOs of a later PL011 are: the RP2350's "two 32-byte
+/// FIFOs" (its datasheet's §12.1.2, reproducing the r1p5 TRM).
+pub const FIFO_DEPTH_R1P5: usize = 32;
 
 /// The character port a machine file gets if it names none.
 const DEFAULT_PORT: &str = "console";
@@ -224,24 +255,35 @@ struct State {
     fbrd: u32,
     ilpr: u32,
     dmacr: u32,
+    /// Timed only: a character is in the transmit shift register. The
+    /// wrapper saves it; this class's own snapshot does not carry it.
+    shifting: bool,
+    /// How many characters have entered the receive FIFO, ever: for a
+    /// wrapper to tell that one arrived. Derived, never saved.
+    received: u64,
+    /// How deep the FIFOs are with `FEN` set: [`FIFO_DEPTH`], or what a
+    /// wrapper set ([`Pl011::set_fifo_depth`]). Configuration.
+    full: usize,
 }
 
 impl State {
-    /// The reset state (TRM chapter 3's reset column).
-    fn new() -> State {
+    /// The reset state (TRM chapter 3's reset column), for FIFOs `full`
+    /// deep.
+    fn new(full: usize) -> State {
         State {
             // Both trigger levels at one half, which is `0b010` in each field.
             ifls: 0x12,
             // `UARTCR` resets with TXE and RXE set and UARTEN clear.
             cr: CR_TXE | CR_RXE,
+            full,
             ..State::default()
         }
     }
 
-    /// How deep the FIFOs are right now: sixteen with `FEN` set, one without.
+    /// How deep the FIFOs are right now: `full` with `FEN` set, one without.
     fn depth(&self) -> usize {
         if self.lcr_h & LCRH_FEN != 0 {
-            FIFO_DEPTH
+            self.full
         } else {
             1
         }
@@ -259,6 +301,9 @@ struct Registers {
     port_name: String,
     /// What the device tree reports as `UARTCLK`.
     clock_hz: u32,
+    /// A wrapper keeps time for the transmitter and the receive timeout
+    /// (module docs, "The timed transmitter"). Configuration, not state.
+    timed: AtomicBool,
     /// The net the interrupt pin drives, so the board that describes itself to
     /// its guest can look the number up in its interrupt controller's own pin
     /// table rather than have it written down twice.
@@ -310,11 +355,12 @@ impl Pl011 {
     #[must_use]
     pub fn with_port(port: Arc<dyn CharDevice>, port_name: String, clock_hz: u32) -> Pl011 {
         let regs = Arc::new(Registers {
-            state: Mutex::with_rank(LockRank::DEVICE, State::new()),
+            state: Mutex::with_rank(LockRank::DEVICE, State::new(FIFO_DEPTH)),
             out: Mutex::with_rank(LockRank::LEAF, None),
             port,
             port_name,
             clock_hz,
+            timed: AtomicBool::new(false),
             irq_wire: Mutex::with_rank(LockRank::LEAF, None),
         });
         let region: RegionRef = Arc::new(Region::io(
@@ -346,16 +392,99 @@ impl Pl011 {
     /// Move bytes between the chip and the host.
     ///
     /// This is what [`Device::run`] does; a test that is not running a
-    /// scheduler calls it directly.
+    /// scheduler calls it directly. Timed, it only fills the receive FIFO.
     pub fn pump(&self) {
         self.regs.pump();
+    }
+
+    /// Hand the transmitter and the receive timeout to a wrapper that keeps
+    /// time — module docs, "The timed transmitter". Set once, before use.
+    pub fn set_timed(&self, timed: bool) {
+        self.regs.timed.store(timed, Ordering::Relaxed);
+    }
+
+    /// Make the FIFOs `depth` deep with `FEN` set — [`FIFO_DEPTH_R1P5`] for
+    /// a part that has the later PL011's — emptying them. Set once, before
+    /// use; a reset keeps it.
+    pub fn set_fifo_depth(&self, depth: usize) {
+        let mut state = self.regs.state.lock();
+        state.full = depth.max(1);
+        state.rx.clear();
+        state.tx.clear();
+    }
+
+    /// Timed: take the character at the head of the transmit FIFO into the
+    /// shift register, if there is one, latching `TXRIS` if that takes the
+    /// FIFO through its trigger level. Called with no lock held.
+    pub fn tx_pop(&self) -> Option<u8> {
+        let byte = {
+            let mut state = self.regs.state.lock();
+            let before = state.tx.len();
+            let byte = state.tx.pop_front()?;
+            state.shifting = true;
+            let crossed = if state.lcr_h & LCRH_FEN != 0 {
+                let trigger = Registers::tx_trigger(&state);
+                before > trigger && before - 1 <= trigger
+            } else {
+                true
+            };
+            if crossed {
+                state.ris |= INT_TX;
+            }
+            byte
+        };
+        self.regs.refresh();
+        Some(byte)
+    }
+
+    /// Timed: the character in the shift register has gone. Called with no
+    /// lock held.
+    pub fn tx_done(&self) {
+        self.regs.state.lock().shifting = false;
+    }
+
+    /// Timed: whether a character is in the shift register.
+    #[must_use]
+    pub fn shifting(&self) -> bool {
+        self.regs.state.lock().shifting
+    }
+
+    /// Timed: put the shift register back as a snapshot had it.
+    pub fn set_shifting(&self, shifting: bool) {
+        self.regs.state.lock().shifting = shifting;
+    }
+
+    /// How many characters wait in the transmit FIFO.
+    #[must_use]
+    pub fn tx_queued(&self) -> usize {
+        self.regs.state.lock().tx.len()
+    }
+
+    /// How many characters have entered the receive FIFO since this
+    /// object was built: compare two readings to tell that one arrived.
+    #[must_use]
+    pub fn received(&self) -> u64 {
+        self.regs.state.lock().received
+    }
+
+    /// Timed: 32 bit periods have passed with nothing received. `RTRIS`
+    /// latches if the receive FIFO holds anything. Called with no lock held.
+    pub fn raise_timeout(&self) {
+        {
+            let mut state = self.regs.state.lock();
+            if state.rx.is_empty() {
+                return;
+            }
+            state.ris |= INT_RT;
+        }
+        self.regs.refresh();
     }
 
     /// Whether the combined interrupt output is asserted.
     #[must_use]
     pub fn irq_asserted(&self) -> bool {
         let state = self.regs.state.lock();
-        Registers::raw(&state) & state.imsc != 0
+        self.regs.raw(&state) & state.imsc != 0
     }
 
     /// Latch `bits` of `UARTRIS` — the sticky ones, as a wrapper that models
@@ -377,7 +506,7 @@ impl Pl011 {
     pub fn receive_break(&self) {
         {
             let mut state = self.regs.state.lock();
-            if state.cr & CR_RXE == 0 {
+            if !self.regs.accepting(&state) {
                 return;
             }
             Registers::receive(&mut state, 0);
@@ -392,11 +521,13 @@ impl Pl011 {
     /// `byte` enters the receive FIFO; `framing` says its stop bit was not
     /// a one and `parity` that its parity bit was wrong, each setting its
     /// `UARTRSR` bit and latching its interrupt (`FERIS`, `PERIS`). Nothing
-    /// is received while `UARTCR.RXE` is clear. Called with no lock held.
+    /// is received while `UARTCR.RXE` is clear — timed, the wrapper decides
+    /// that, as a character that began while the receiver was enabled is
+    /// received whole. Called with no lock held.
     pub fn receive_framed(&self, byte: u8, framing: bool, parity: bool) {
         {
             let mut state = self.regs.state.lock();
-            if state.cr & CR_RXE == 0 {
+            if !self.regs.accepting(&state) {
                 return;
             }
             Registers::receive(&mut state, byte);
@@ -414,6 +545,29 @@ impl Pl011 {
 }
 
 impl Registers {
+    #[inline]
+    fn timed(&self) -> bool {
+        self.timed.load(Ordering::Relaxed)
+    }
+
+    /// Whether a character handed in by a wrapper is received: untimed,
+    /// while `RXE` is set; timed, always — the wrapper gates a character
+    /// where it begins.
+    fn accepting(&self, state: &State) -> bool {
+        self.timed() || state.cr & CR_RXE != 0
+    }
+
+    /// Whether the receiver takes from the port: `RXE`, and timed `UARTEN`
+    /// too, as the TRM gates it.
+    fn listening(&self, state: &State) -> bool {
+        let on = if self.timed() {
+            CR_RXE | CR_UARTEN
+        } else {
+            CR_RXE
+        };
+        state.cr & on == on
+    }
+
     /// The receive trigger level, in bytes, from `UARTIFLS` bits 5:3.
     ///
     /// The five encodings are 1/8, 1/4, 1/2, 3/4 and 7/8 of the FIFO; anything
@@ -450,10 +604,15 @@ impl Registers {
     /// FIFO levels, and the driver clears them by moving bytes rather than by
     /// writing `UARTICR`. Modelling them as sticky is the classic way to get a
     /// console that prints one character and then stops.
-    fn raw(state: &State) -> u32 {
+    fn raw(&self, state: &State) -> u32 {
         let mut ris = state.ris;
         if state.rx.len() >= Self::rx_trigger(state) {
             ris |= INT_RX;
+        }
+        if self.timed() {
+            // `RTRIS` and `TXRIS` are latched, by the wrapper's timer and
+            // by the FIFO's transitions: module docs.
+            return ris;
         }
         if !state.rx.is_empty() {
             // The receive timeout: see the module docs for why zero bit
@@ -468,6 +627,7 @@ impl Registers {
 
     /// `UARTFR`.
     fn flags(state: &State) -> u32 {
+        // `shifting` is only ever set timed.
         let depth = state.depth();
         let mut fr = 0;
         if state.rx.is_empty() {
@@ -478,9 +638,10 @@ impl Registers {
         }
         if state.tx.is_empty() {
             fr |= FR_TXFE;
-        } else {
-            // Something is still in the shift register as far as the guest is
-            // concerned: the host has not taken it.
+        }
+        if !state.tx.is_empty() || state.shifting {
+            // Untimed, something is still in the shift register as far as
+            // the guest is concerned while the host has not taken it.
             fr |= FR_BUSY;
         }
         if state.tx.len() >= depth {
@@ -506,7 +667,7 @@ impl Registers {
     fn refresh(&self) {
         let asserted = {
             let state = self.state.lock();
-            Self::raw(&state) & state.imsc != 0
+            self.raw(&state) & state.imsc != 0
         };
         self.drive(asserted);
     }
@@ -519,6 +680,7 @@ impl Registers {
             return;
         }
         state.rx.push_back(byte);
+        state.received = state.received.wrapping_add(1);
     }
 
     /// Offer the transmit FIFO to the host, and fill the receive FIFO from it.
@@ -529,6 +691,10 @@ impl Registers {
         {
             let mut state = self.state.lock();
             while let Some(byte) = state.tx.front().copied() {
+                if self.timed() {
+                    // The wrapper's shift register takes them.
+                    break;
+                }
                 if state.cr & CR_LBE != 0 {
                     state.tx.pop_front();
                     Self::receive(&mut state, byte);
@@ -539,12 +705,13 @@ impl Registers {
                 }
                 state.tx.pop_front();
             }
-            if state.cr & CR_LBE == 0 && state.cr & CR_RXE != 0 {
+            if state.cr & CR_LBE == 0 && self.listening(&state) {
                 while state.rx.len() < state.depth() {
                     let Some(byte) = self.port.read_byte() else {
                         break;
                     };
                     state.rx.push_back(byte);
+                    state.received = state.received.wrapping_add(1);
                 }
             }
         }
@@ -572,6 +739,10 @@ impl Registers {
                     return u32::from(state.rx.front().copied().unwrap_or(0)) | errors;
                 }
                 let byte = state.rx.pop_front().unwrap_or(0);
+                if self.timed() && state.rx.is_empty() {
+                    // "the FIFO becomes empty through reading all the data".
+                    state.ris &= !INT_RT;
+                }
                 u32::from(byte) | errors
             }
             0x004 => state.rsr & 0xf,
@@ -583,8 +754,8 @@ impl Registers {
             0x030 => state.cr,
             0x034 => state.ifls,
             0x038 => state.imsc,
-            0x03c => Self::raw(&state) & INT_MASK,
-            0x040 => Self::raw(&state) & state.imsc & INT_MASK,
+            0x03c => self.raw(&state) & INT_MASK,
+            0x040 => self.raw(&state) & state.imsc & INT_MASK,
             0x048 => state.dmacr,
             // `UARTICR` is write-only, and every other offset in the window is
             // unimplemented. Both read as zero rather than faulting: a driver
@@ -602,9 +773,19 @@ impl Registers {
                     if state.tx.len() < state.depth() {
                         state.tx.push_back(value as u8);
                     }
-                    // Offered to the host at once rather than at the next
-                    // scheduler tick, so a guest that writes a character and
-                    // spins on TXFE makes progress inside one quantum.
+                    if self.timed() {
+                        // "To clear the transmit interrupt, write data to
+                        // the transmit FIFO until it exceeds the trigger
+                        // level" — with the FIFOs off, a single write.
+                        let fen = state.lcr_h & LCRH_FEN != 0;
+                        if !fen || state.tx.len() > Self::tx_trigger(&state) {
+                            state.ris &= !INT_TX;
+                        }
+                    }
+                    // Untimed, offered to the host at once rather than at
+                    // the next scheduler tick, so a guest that writes a
+                    // character and spins on TXFE makes progress inside one
+                    // quantum.
                 }
                 // Any write to `UARTECR` clears the error flags.
                 0x004 => state.rsr = 0,
@@ -633,7 +814,7 @@ impl Registers {
                 _ => {}
             }
         }
-        if offset == 0x000 {
+        if offset == 0x000 && !self.timed() {
             // Outward, with the state lock released (`CLAUDE.md`, the
             // re-entrancy contract): offering the byte reaches the host.
             self.pump();
@@ -653,12 +834,13 @@ impl MemOps for Registers {
         for (i, byte) in dst.iter_mut().enumerate() {
             *byte = bytes.get(i).copied().unwrap_or(0);
         }
-        if !attrs.debug {
+        if !attrs.debug && offset & !3 == 0 {
             // Reading `UARTDR` is what clears `RXIS` and `RTIS`: on a PL011
             // those two follow the FIFO level rather than being latched, so
             // draining the FIFO *is* the acknowledgement and the line has to
             // move with it. A model that only refreshed on a write leaves a
-            // handler that has read every byte still being interrupted.
+            // handler that has read every byte still being interrupted. No
+            // other read changes what the line should be.
             self.refresh();
         }
         Ok(())
@@ -740,7 +922,9 @@ impl Device for Pl011 {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        *self.regs.state.lock() = State::new();
+        let mut state = self.regs.state.lock();
+        *state = State::new(state.full);
+        drop(state);
         self.regs.drive(false);
     }
 
@@ -806,12 +990,13 @@ impl Device for Pl011 {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
-        let mut state = State::new();
+        let full = self.regs.state.lock().full;
+        let mut state = State::new(full);
         for which in 0..2 {
             let count = r.read_seq_len(1)? as usize;
-            if count > FIFO_DEPTH {
+            if count > full {
                 return Err(Error::State(alloc::format!(
-                    "snapshot has {count} byte(s) in a {FIFO_DEPTH}-byte PL011 FIFO"
+                    "snapshot has {count} byte(s) in a {full}-byte PL011 FIFO"
                 )));
             }
             for _ in 0..count {
