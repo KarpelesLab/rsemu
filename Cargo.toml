@@ -276,6 +276,7 @@ full = [
     "dev-stm32",
     "dev-stm32-dma",
     "dev-stm32-dma2d",
+    "dev-stm32-ltdc",
     "dev-stm32-dmamux",
     "dev-stm32-exti",
     "dev-stm32-firewall",
@@ -2392,6 +2393,22 @@ dev-stm32-dma = []
 # YCbCr input is not modelled. No emulator, driver or HAL source was consulted
 # (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-dma2d = []
+
+# The STM32 LTDC (src/dev/stm32/ltdc.rs), class `st.ltdc`: the LCD-TFT display
+# controller of the F429/F7/H7 (RM0433 S32, RM0090 S16). Two layers of guest
+# memory -- every pixel format, the CLUTs, colour keying, the default colours
+# and the manual's blending in integer arithmetic -- over a background colour,
+# shown on a host display through the panel seam (`host::display::panel`), so
+# a parallel-RGB panel is visible with no panel model. The shadow registers
+# reload at once or in vertical blanking; the timing generator walks the
+# programmed totals on the board's pixel clock as a lazily advanced device, so
+# `CPSR`/`CDSR` move, the line and register-reload interrupts rise on their own
+# line, and a frame buffer the bus refuses or a line length too short for the
+# window is a transfer error or an underrun. Two interrupt outputs (`irq`,
+# `err`) and the RCC gate pins. Written from ST RM0433 Rev 9 and CMSIS
+# `stm32h743xx.h` (Apache-2.0); no emulator, driver or HAL source was consulted
+# (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
+dev-stm32-ltdc = []
 
 # The STM32 DMAMUX (src/dev/stm32/dmamux.rs), class `st.dmamux`: the request
 # multiplexer that the L4+/G0/G4/WB/H7/L5/U5 put between their peripherals and

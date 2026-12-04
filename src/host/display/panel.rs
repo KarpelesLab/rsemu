@@ -188,6 +188,8 @@ pub mod capture {
             crate::dev::ilitek::ili9488::ILI9488_PANEL,
             #[cfg(feature = "dev-rp2350")]
             crate::dev::rp2::dvi::DVI_PANEL,
+            #[cfg(feature = "dev-stm32-ltdc")]
+            crate::dev::stm32::ltdc::LTDC_PANEL,
         ]
     }
 

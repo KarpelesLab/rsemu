@@ -159,6 +159,7 @@ features! {
     "dev-stm32",
     "dev-stm32-dma",
     "dev-stm32-dma2d",
+    "dev-stm32-ltdc",
     "dev-stm32-dmamux",
     "dev-stm32-exti",
     "dev-stm32-firewall",

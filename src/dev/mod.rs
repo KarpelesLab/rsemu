@@ -188,7 +188,8 @@ pub mod ppu;
     feature = "dev-ssd16xx",
     feature = "dev-st77xx",
     feature = "dev-uc81xx",
-    feature = "dev-ili9488"
+    feature = "dev-ili9488",
+    feature = "dev-stm32-ltdc"
 ))]
 #[cfg_attr(
     docsrs,
@@ -198,7 +199,8 @@ pub mod ppu;
         feature = "dev-ssd16xx",
         feature = "dev-st77xx",
         feature = "dev-uc81xx",
-        feature = "dev-ili9488"
+        feature = "dev-ili9488",
+        feature = "dev-stm32-ltdc"
     )))
 )]
 pub mod lcd;
@@ -250,6 +252,7 @@ pub mod sms;
     feature = "dev-stm32",
     feature = "dev-stm32-dma",
     feature = "dev-stm32-dma2d",
+    feature = "dev-stm32-ltdc",
     feature = "dev-stm32-dmamux",
     feature = "dev-stm32-sdmmc",
     feature = "dev-stm32-sdio",
