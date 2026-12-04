@@ -61,17 +61,22 @@
 //! | `03h` | Read | 24-bit | none | single line only, and ≤ 33 MHz on silicon |
 //! | `0Bh` | Fast Read | 24-bit | 8 clocks | single line |
 //! | `EBh` | Fast Read Quad | 24-bit, quad | 6 clocks, quad | opcode single in SPI mode, quad in QPI |
-//! | `02h` | Write | 24-bit | none | single line |
-//! | `38h` | Quad Write | 24-bit, quad | none | opcode single in SPI mode, quad in QPI |
+//! | `02h` | Write | 24-bit | none | single line in SPI mode, every phase quad in QPI |
+//! | `38h` | Quad Write | 24-bit, quad | none | opcode single in SPI mode, quad in QPI (the same as `02h` there) |
 //! | `35h` | Enter Quad Mode | — | — | every phase is four wires afterwards |
 //! | `F5h` | Exit Quad Mode | — | — | |
 //! | `66h` / `99h` | Reset Enable / Reset | — | — | `99h` only does anything straight after `66h` |
 //! | `C0h` | Wrap Boundary Toggle | — | — | 1 KiB page ⇄ 32 bytes |
 //! | `9Fh` | Read ID | 24-bit | none | `MFID`, `KGD`, then the EID |
 //!
-//! `03h`, `0Bh`, `02h` and `35h` are **SPI-mode instructions** and this model
-//! ignores them in QPI mode, where the part is looking for four-bit nibbles and
-//! a one-line opcode is not one. `F5h` is how a driver gets back.
+//! `03h`, `0Bh` and `35h` are **SPI-mode instructions** and this model ignores
+//! them in QPI mode, where the part is looking for four-bit nibbles and a
+//! one-line opcode is not one. `F5h` is how a driver gets back. `02h` is not
+//! among them: the ESP-PSRAM64H datasheet's truth table (§5.4, an APS6404L
+//! die) gives Write as S/S/S in SPI mode and **Q/Q/Q in QPI** — instruction,
+//! address and data on four wires, which is also what `38h` is there. A
+//! memory-mapped controller in QPI writes with it (the Coldcard Mk4's
+//! OCTOSPI1, rsemu #95).
 //!
 //! # Time, again: a write lands where it is clocked
 //!
@@ -157,7 +162,7 @@ const CMD_READ: u8 = 0x03;
 const CMD_FAST_READ: u8 = 0x0b;
 /// Fast Read Quad: six dummy clocks, address and data on four wires.
 const CMD_FAST_READ_QUAD: u8 = 0xeb;
-/// Write.
+/// Write: single line in SPI mode, every phase quad in QPI.
 const CMD_WRITE: u8 = 0x02;
 /// Quad Write: address and data on four wires.
 const CMD_QUAD_WRITE: u8 = 0x38;
@@ -571,11 +576,10 @@ impl Shared {
     fn opcode(&self, state: &mut State, opcode: u8) {
         // The instructions that only exist in one mode. In QPI the part is
         // sampling four bits a clock and a single-line opcode is not something
-        // it can parse; `F5h` is the way back out.
-        let spi_only = matches!(
-            opcode,
-            CMD_READ | CMD_FAST_READ | CMD_WRITE | CMD_ENTER_QUAD
-        );
+        // it can parse; `F5h` is the way back out. `02h` is valid in both: in
+        // QPI every phase is quad (ESP-PSRAM64H §5.4, the truth table), and
+        // `data_lines` already says so.
+        let spi_only = matches!(opcode, CMD_READ | CMD_FAST_READ | CMD_ENTER_QUAD);
         if state.quad && spi_only {
             state.phase = Phase::Ignored;
             return;

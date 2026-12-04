@@ -281,6 +281,45 @@ fn entering_quad_mode_makes_ebh_and_38h_work_and_single_line_commands_fail() {
     assert_eq!(read(&part, 0x800, 6), b"afterx");
 }
 
+#[test]
+fn in_qpi_mode_02h_is_a_quad_write_and_the_spi_only_commands_stay_refused() {
+    // ESP-PSRAM64H §5.4, the truth table: Write `02h` is Q/Q/0/Q in QPI mode
+    // (rsemu #95). `03h`, `0Bh` and `35h` are N/A there.
+    let part = new_part();
+    frame(&part, &[CMD_ENTER_QUAD]);
+    assert!(part.quad_mode());
+
+    let mut req = alloc::vec![CMD_WRITE];
+    req.extend(addr(0x1a0));
+    req.extend(b"qpi-02");
+    frame_at(&part, &req, Lines::QUAD);
+    assert_eq!(contents(&part, 0x1a0, 6), b"qpi-02");
+
+    let mut req = alloc::vec![CMD_FAST_READ_QUAD];
+    req.extend(addr(0x1a0));
+    req.extend([0u8; 3 + 6]);
+    let got = frame_at(&part, &req, Lines::QUAD);
+    assert_eq!(&got[7..13], b"qpi-02");
+
+    // `03h` and `0Bh` answer nothing, even at the QPI width.
+    for (opcode, skip) in [(CMD_READ, 4), (CMD_FAST_READ, 5)] {
+        let mut req = alloc::vec![opcode];
+        req.extend(addr(0x1a0));
+        req.extend([0u8; 1 + 6]);
+        let got = frame_at(&part, &req, Lines::QUAD);
+        assert!(
+            got[skip..].iter().all(|b| *b == IDLE_BYTE),
+            "{opcode:02x}h answered in QPI mode: {got:02x?}"
+        );
+    }
+    // `35h` in QPI leaves the mode as it was, and `F5h` still leaves it.
+    frame_at(&part, &[CMD_ENTER_QUAD], Lines::QUAD);
+    assert!(part.quad_mode());
+    frame_at(&part, &[CMD_EXIT_QUAD], Lines::QUAD);
+    assert!(!part.quad_mode());
+    assert_eq!(read(&part, 0x1a0, 6), b"qpi-02");
+}
+
 // ---------------------------------------------------------------------------
 // the burst wrap
 // ---------------------------------------------------------------------------
@@ -850,6 +889,30 @@ mod through_an_octospi {
         board.command(CMD_RESET);
         let got = board.read_id(4);
         assert_eq!(&got[..2], &[AP_MEMORY, KGD], "MFID and KGD: {got:02x?}");
+    }
+
+    #[test]
+    fn in_qpi_mode_a_mapped_store_with_02h_on_four_wires_reads_back() {
+        // The Coldcard Mk4/Q's PSRAM set-up (rsemu #95): `35h` through the
+        // indirect path, then memory-mapped with `EBh` (six dummy clocks) for
+        // reads and `02h` for writes, every phase on four wires.
+        let board = plain_board();
+        board.poke(0x008, DEVSIZE << 16);
+        board.command(CMD_ENTER_QUAD);
+        assert!(board.part.quad_mode());
+        board.poke(0x100, ccr(3, 3, 3));
+        board.poke(0x108, 6);
+        board.poke(0x110, u32::from(CMD_FAST_READ_QUAD));
+        board.poke(0x180, ccr(3, 3, 3));
+        board.poke(0x188, 0);
+        board.poke(0x190, u32::from(CMD_WRITE));
+        board.poke(0x000, CR_MAPPED);
+        board.store(0x4321, &0x1234_5678u32.to_le_bytes());
+        assert_eq!(board.load(0x4321, 4), 0x1234_5678u32.to_le_bytes());
+        assert_eq!(
+            contents(&board.part, 0x4321, 4),
+            0x1234_5678u32.to_le_bytes()
+        );
     }
 
     #[test]
