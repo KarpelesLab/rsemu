@@ -26,6 +26,7 @@
 //! | [`syscfg`] | `st.syscfg` | `MEMRMP`'s boot alias and `EXTICR`, the pin multiplexer that decides which port drives each EXTI line |
 //! | [`firewall`] | `st.firewall` | the L0/L4 Firewall: three fenced segments, one call gate, and a reset for anything else |
 //! | [`flash`] | `st.flash` | the embedded flash interface: wait states, the unlock keys, and a programmable array |
+//! | [`sysboot`] | `st.sysboot` | the system-memory bootloader on I2C (AN4221) as a behavioural model: the boot decision, system memory, Get/Read/Go/Write/Erase |
 //! | [`flash_h7`] | `st.flash-h7` | the STM32H7's flash interface: two banks of 128 KiB sectors, a 256-bit write buffer per bank, and the ECC a flash word programmed twice loses |
 //! | [`fmc`] | `st.fmc` | the flexible memory controller: the NOR/PSRAM bank registers and the bank-1 window, forwarded to an external parallel bus that is an address space of its own |
 //! | [`crc`] | `st.crc` | the CRC calculation unit, fixed on an F4 and programmable from the F0/F3/F7/L4 on |
@@ -168,6 +169,10 @@ pub mod flash;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-flash-h7")))]
 pub mod flash_h7;
 
+#[cfg(feature = "dev-stm32-sysboot")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-sysboot")))]
+pub mod sysboot;
+
 #[cfg(feature = "dev-stm32-wdg")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-wdg")))]
 pub mod iwdg;
@@ -299,6 +304,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     flash::register(registry)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
     flash_h7::register(registry)?;
+    #[cfg(feature = "dev-stm32-sysboot")]
+    sysboot::register(registry)?;
     #[cfg(feature = "dev-stm32-wdg")]
     iwdg::register(registry)?;
     #[cfg(feature = "dev-stm32-wdg")]
@@ -382,6 +389,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     flash::bind(bindings)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
     flash_h7::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-sysboot")]
+    sysboot::bind(bindings)?;
     #[cfg(feature = "dev-stm32-wdg")]
     iwdg::bind(bindings)?;
     #[cfg(feature = "dev-stm32-wdg")]
@@ -464,6 +473,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(flash::schema());
     #[cfg(feature = "dev-stm32-flash-h7")]
     out.push(flash_h7::schema());
+    #[cfg(feature = "dev-stm32-sysboot")]
+    out.push(sysboot::schema());
     #[cfg(feature = "dev-stm32-wdg")]
     out.extend([iwdg::schema(), wwdg::schema()]);
     #[cfg(feature = "dev-stm32-dbgmcu")]

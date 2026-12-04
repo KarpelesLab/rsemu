@@ -308,6 +308,7 @@ full = [
     "machine-stm32f205",
     "machine-stm32l496",
     "dev-stm32-flash-h7",
+    "dev-stm32-sysboot",
     "machine-stm32h743",
     "machine-stm32l4s5",
     "dev-nrf52",
@@ -2644,6 +2645,23 @@ dev-stm32-hash = []
 # stm32u585xx.h and stm32wb55xx.h offsets (Apache-2.0); no emulator source was
 # consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-flash = []
+
+# The STM32 system-memory bootloader over I2C (src/dev/stm32/sysboot.rs, class
+# `st.sysboot`), as a behavioural model of what ST's ROM does -- no ROM image.
+# It makes the boot decision of RM0490 Table 9 (BOOT0, nBOOT_SEL/nBOOT0/nBOOT1,
+# BOOT_LOCK and the empty check of a blank part) and drives SYSCFG's MEM_MODE
+# with it; it is the 6 KiB of system memory the core then boots into; and it
+# answers ST AN4221's I2C protocol at AN2606's address: Get, Get Version, Get
+# ID, Read Memory, Go, Write Memory and Erase (pages or the mass erase) with
+# their No-Stretch forms, BUSY or a stretched clock for as long as DS13866 says
+# the flash takes. It programs the flash through `st.flash`'s own store and
+# rules, and Go hands the core to the application through a reset with the
+# application's vectors, so the next normal boot runs what it wrote. A host MCU
+# on the same named I2C bus installs firmware the way a board's main processor
+# does. Written from ST AN4221, AN2606 and RM0490; no ROM, driver or emulator
+# source was consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no
+# dependencies.
+dev-stm32-sysboot = ["dev-stm32-flash", "bus-i2c"]
 
 # The STM32H7 embedded flash interface (src/dev/stm32/flash_h7.rs, class
 # `st.flash-h7`): RM0433 §4's controller for the H742/743/750/753, a class of

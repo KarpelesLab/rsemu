@@ -170,6 +170,7 @@ features! {
     "dev-stm32-usbfs",
     "dev-stm32-hash",
     "dev-stm32-flash",
+    "dev-stm32-sysboot",
     "dev-stm32-flash-h7",
     "dev-stm32-rtc",
     "dev-stm32-rcc",
