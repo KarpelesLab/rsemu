@@ -3080,7 +3080,7 @@ fn an_l4_option_byte_area_is_each_word_and_its_complement() {
 }
 
 #[test]
-fn only_the_f4_and_l4_families_publish_option_areas_and_only_the_f4_an_otp() {
+fn only_the_f4_and_l4_families_publish_option_areas_and_the_f4_and_u5_an_otp() {
     let l4 = l4();
     assert!(Device::region(&l4, "options2").is_some());
     assert!(
@@ -3089,7 +3089,66 @@ fn only_the_f4_and_l4_families_publish_option_areas_and_only_the_f4_an_otp() {
     );
     let u5 = build(Variant::U5, 2 * 1024 * 1024, None);
     assert!(Device::region(&u5, "options").is_none());
-    assert!(Device::region(&u5, "otp").is_none());
+    assert_eq!(
+        Device::region(&u5, "otp").map(|r| r.len()),
+        Some(512),
+        "RM0456 §7.3.1: 512 bytes, 32 quad-words"
+    );
+}
+
+/// Issue #117: a U5's OTP area at `0x0BFA_0000` starts erased, programs a
+/// quad-word at a time through the write buffer under `NSCR.PG`, refuses a
+/// second program of a quad-word with `PROGERR` (RM0456 Table 71: "if not
+/// virgin: WI, nonsecure PROGERR flag set"), and cannot be executed from.
+#[test]
+fn a_u5_otp_quad_word_programs_once() {
+    let flash = u5();
+    let otp = Device::region(&flash, "otp").unwrap();
+    let space = AddressSpace::new("mem", 32).with_unassigned(UnassignedPolicy::FAULT);
+    space.topology().map(otp, 0x0bfa_0000).unwrap();
+    assert_eq!(read32(&space, 0x0bfa_0000), 0xffff_ffff, "erased");
+    let store = |addr: u64, value: u32| {
+        space
+            .write(addr, Width::U32, u64::from(value), MemAttrs::DEFAULT)
+            .unwrap();
+    };
+    // Without PG: a sequence error, nothing written.
+    store(0x0bfa_0010, 0);
+    assert_eq!(sr(&flash) & SR_PGSERR, SR_PGSERR);
+    clear_sr(&flash);
+    unlock(&flash);
+    flash.poke(U5_NSCR, CR_PG).unwrap();
+    for (i, w) in [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444]
+        .into_iter()
+        .enumerate()
+    {
+        store(0x0bfa_0010 + 4 * i as u64, w);
+    }
+    settle(&flash);
+    assert_eq!(sr(&flash) & U5_ERRORS, 0);
+    assert_eq!(read32(&space, 0x0bfa_0014), 0x2222_2222);
+    assert_eq!(word(&flash, 0x10), 0xffff_ffff, "the array is untouched");
+    // Once only, even to zeroes.
+    for i in 0..4 {
+        store(0x0bfa_0010 + 4 * i, 0);
+    }
+    assert_eq!(sr(&flash) & SR_PROGERR, SR_PROGERR);
+    assert_eq!(read32(&space, 0x0bfa_0010), 0x1111_1111);
+    clear_sr(&flash);
+    // A quad-word half in the array and half in the OTP is PGAERR.
+    store(0x0bfa_0020, 0);
+    flash.store(0x24, &0u32.to_le_bytes()).unwrap();
+    assert_eq!(sr(&flash) & SR_PGAERR, SR_PGAERR);
+    clear_sr(&flash);
+    // No fetch.
+    let fetch = MemAttrs::DEFAULT.with_purpose(crate::core::space::AccessPurpose::FETCH);
+    assert!(space.read(0x0bfa_0010, Width::U16, fetch).is_err());
+    // And it is in the snapshot.
+    let bytes = save(&flash);
+    let restored = u5();
+    restore(&restored, &bytes);
+    assert_eq!(save(&restored), bytes, "identical state");
+    assert_eq!(restored.otp_contents(), flash.otp_contents());
 }
 
 /// Issue #101: the F2/F4 OTP area starts erased, programs through `CR.PG`

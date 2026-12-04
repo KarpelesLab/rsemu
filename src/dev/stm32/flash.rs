@@ -245,6 +245,23 @@
 //! by" an `RDP` regression's mass erase (§3.7.3). Its contents are in the
 //! snapshot.
 //!
+//! # The U5 OTP area
+//!
+//! RM0456 §7.3.1: "512 bytes OTP (one-time programmable) bytes for user data
+//! (32 quad-words). The OTP data cannot be erased and can be written only
+//! once", at `0x0BFA 0000` (Table 52), with an alias in the secure
+//! information block at `0x0FFA 0000`. The same region `otp`, 512 bytes,
+//! programmed as the array is (§7.3.7, "at the desired flash memory address,
+//! or in the OTP area"): `NSCR.PG`, then four word stores into one quad-word
+//! through the same write buffer — so a quad-word begun in the array and
+//! continued in the OTP is `PGAERR`. Table 71 has the rest: a quad-word that
+//! is not virgin is not written and sets `PROGERR`, whatever the data; a
+//! fetch is a bus error; nothing erases it. The contents are in the snapshot,
+//! after everything else, so a U5 snapshot from before the area existed
+//! still loads, as an erased one. The Secure world's side of Table 71 — its
+//! `WRPERR` and illegal-access event on a Secure write — is not modelled, as
+//! nothing of the U5 flash interface's Secure half is.
+//!
 //! # What is not modelled
 //!
 //! * **The caches.** `ACR.ICEN`, `DCEN`, `PRFTEN`, `ICRST` and `DCRST` read
@@ -544,6 +561,16 @@ const LEGACY_PROGRAM_BYTES: usize = 8;
 const F4_OTP_BYTES: u64 = 528;
 /// Where the lock bytes start inside the OTP area.
 const F4_OTP_LOCKS: u64 = 512;
+
+/// U5: the OTP area, "512 bytes OTP (one-time programmable) bytes for user
+/// data (32 quad-words)" at `0x0BFA_0000` (RM0456 §7.3.1, Table 52).
+const U5_OTP_BYTES: u64 = 512;
+
+/// U5: the bit that marks a write-buffer or program offset as the OTP
+/// area's rather than the array's. Far above any array the part can have,
+/// so the one write buffer tells the two apart, and a quad-word half in each
+/// is the `PGAERR` it is on the part.
+const U5_OTP_TAG: u64 = 1 << 48;
 /// One OTP data block.
 const F4_OTP_BLOCK: u64 = 32;
 /// The F2/F4 option-byte area of one bank: two 64-bit rows, at
@@ -1766,13 +1793,18 @@ impl Shared {
                 // RM0351 §3.3.7), so the committed value is the AND of what
                 // was there with what was written.
                 let len = usize::from(len).min(PROGRAM_MAX);
+                // A U5 quad-word bound for the OTP area carries its tag.
+                let (cells, offset) = match &self.otp {
+                    Some(otp) if offset & U5_OTP_TAG != 0 => (otp, offset & !U5_OTP_TAG),
+                    _ => (&self.array, offset),
+                };
                 let mut old = [0u8; PROGRAM_MAX];
-                let _ = self.array.read_at(offset, &mut old[..len]);
+                let _ = cells.read_at(offset, &mut old[..len]);
                 let mut new = [0u8; PROGRAM_MAX];
                 for i in 0..len {
                     new[i] = old[i] & bytes[i];
                 }
-                let _ = self.array.write_at(offset, &new[..len]);
+                let _ = cells.write_at(offset, &new[..len]);
             }
             Pending::ProgramOtp { offset, bytes, len } => {
                 // The OTP's cells behave as the array's: a program clears
@@ -2650,7 +2682,7 @@ impl Shared {
         };
         if offset
             .checked_add(src.len() as u64)
-            .is_none_or(|e| e > F4_OTP_BYTES)
+            .is_none_or(|e| e > otp.len())
         {
             return Err(BusError::BadAccess);
         }
@@ -2666,7 +2698,14 @@ impl Shared {
         {
             let mut state = self.state.lock();
             let from = from.unwrap_or(state.tick);
-            self.program_otp_f4(&mut state, otp, offset, src, from);
+            if self.variant.is_u5() {
+                // RM0456 §7.3.7: "Perform the data write operation at the
+                // desired flash memory address, or in the OTP area" — the
+                // same quad-word write buffer, under the same `PG`.
+                self.program_u5(&mut state, U5_OTP_TAG | offset, src);
+            } else {
+                self.program_otp_f4(&mut state, otp, offset, src, from);
+            }
             self.republish(&state);
         }
         self.refresh_irq();
@@ -2924,7 +2963,8 @@ impl Shared {
                 self.fail(state, SR_PGSERR);
                 return false;
             }
-            if self.protected(state, base, unit) || self.debug_locked(state) {
+            let otp = base & U5_OTP_TAG != 0;
+            if (!otp && self.protected(state, base, unit)) || self.debug_locked(state) {
                 self.fail(state, SR_WRPERR);
                 return false;
             }
@@ -2954,13 +2994,24 @@ impl Shared {
         // all 1 before programming, except if the data to write is all 0" —
         // and a burst fails as a whole.
         let mut old = [0u8; PROGRAM_MAX];
-        let _ = self.array.read_at(base, &mut old[..len]);
-        let refused = old[..len]
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .zip(bytes[..len].as_chunks::<16>().0)
-            .any(|(was, new)| was.iter().any(|&b| b != 0xff) && new.iter().any(|&b| b != 0));
+        let refused = if base & U5_OTP_TAG != 0 {
+            // RM0456 Table 71: an OTP write "if not virgin: WI, nonsecure
+            // PROGERR flag set" — "The OTP data cannot be erased and can be
+            // written only once", all-zero data included.
+            let read = self
+                .otp
+                .as_ref()
+                .map(|o| o.read_at(base & !U5_OTP_TAG, &mut old[..len]));
+            !matches!(read, Some(Ok(()))) || old[..len].iter().any(|&b| b != 0xff)
+        } else {
+            let _ = self.array.read_at(base, &mut old[..len]);
+            old[..len]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(bytes[..len].as_chunks::<16>().0)
+                .any(|(was, new)| was.iter().any(|&b| b != 0xff) && new.iter().any(|&b| b != 0))
+        };
         if refused {
             self.fail(state, SR_PROGERR);
             return false;
@@ -4398,10 +4449,17 @@ impl Flash {
 
         // The F2/F4 OTP area, erased: every cell of a part from the factory
         // reads `0xFF`, the lock bytes included.
-        let otp_store = if variant.is_f4() {
-            let store = Arc::new(RamStore::try_new(F4_OTP_BYTES)?);
+        let otp_bytes = if variant.is_f4() {
+            F4_OTP_BYTES
+        } else if variant.is_u5() {
+            U5_OTP_BYTES
+        } else {
+            0
+        };
+        let otp_store = if otp_bytes != 0 {
+            let store = Arc::new(RamStore::try_new(otp_bytes)?);
             store
-                .fill(0, F4_OTP_BYTES, 0xff)
+                .fill(0, otp_bytes, 0xff)
                 .map_err(|_| config(String::from("the OTP area could not be erased")))?;
             Some(store)
         } else {
@@ -4530,17 +4588,22 @@ impl Flash {
         let otp = otp_store.map(|store| -> RegionRef {
             let program: RegionRef = Arc::new(Region::io(
                 "otp.program",
-                F4_OTP_BYTES,
+                otp_bytes,
                 Arc::new(OtpProgram {
                     shared: Arc::clone(&shared),
                 }) as Arc<dyn MemOps>,
             ));
+            // RM0456 Table 71: a fetch from a U5's OTP is a bus error.
+            let read = if variant.is_u5() {
+                Perms::READ
+            } else {
+                Perms::RX
+            };
             Arc::new(Region::container(
                 "otp",
-                F4_OTP_BYTES,
+                otp_bytes,
                 alloc::vec![
-                    Mapping::new(Arc::new(Region::ram("otp.cells", store)), 0)
-                        .with_perms(Perms::RX),
+                    Mapping::new(Arc::new(Region::ram("otp.cells", store)), 0).with_perms(read),
                     Mapping::new(program, 0).with_perms(Perms::WRITE),
                 ],
             ))
@@ -4615,12 +4678,13 @@ impl Flash {
         })
     }
 
-    /// The OTP area, for a test or a debugger: 528 bytes on an F2/F4, `None`
-    /// on a variant whose OTP is not this device's. Never has a side effect.
+    /// The OTP area, for a test or a debugger: 528 bytes on an F2/F4, 512 on
+    /// a U5, `None` on a variant whose OTP is not this device's. Never has a
+    /// side effect.
     #[must_use]
     pub fn otp_contents(&self) -> Option<Vec<u8>> {
         let otp = self.shared.otp.as_ref()?;
-        let mut out = alloc::vec![0u8; F4_OTP_BYTES as usize];
+        let mut out = alloc::vec![0u8; otp.len() as usize];
         let _ = otp.read_at(0, &mut out);
         Some(out)
     }
@@ -5042,12 +5106,13 @@ impl Device for Flash {
         if variant.is_wb() {
             state.suspended = r.read_u64()?;
         }
-        let mut otp = alloc::vec![0xffu8; F4_OTP_BYTES as usize];
+        let otp_len = self.shared.otp.as_ref().map_or(0, |o| o.len());
+        let mut otp = alloc::vec![0xffu8; otp_len as usize];
         if self.shared.otp.is_some() && r.remaining() > 0 {
             let saved = r.read_bytes()?;
             if saved.len() != otp.len() {
                 return Err(Error::State(format!(
-                    "the snapshot holds {} byte(s) of OTP and this part has {F4_OTP_BYTES}",
+                    "the snapshot holds {} byte(s) of OTP and this part has {otp_len}",
                     saved.len()
                 )));
             }
