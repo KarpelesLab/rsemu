@@ -47,7 +47,8 @@
 # is placed with no sync source, so its trim is storage. The USB OTG FS is
 # placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its 48
 # MHz clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The system
-# memory (the ST bootloader, 0x1FFF0000) is not present. I2C1–4 and SPI1–3
+# memory at 0x1FFF0000 is a fixed fill, not ST's boot loader (see `sysmem`
+# below). I2C1–4 and SPI1–3
 # are placed with nothing on their buses, SDMMC1 with an empty card slot. The
 # U(S)ARTs', the I2Cs', the SPIs' and SDMMC1's DMA requests are wired; the
 # timers' are not. DBGMCU's freeze bits are the L47x's: `DBG_CAN2_STOP` and
@@ -138,9 +139,9 @@ machine "stm32l496" {
   # MEM_MODE (RM0351 §9.2.1): 000 main flash, 001 system flash, 010 FMC
   # bank 1, 011 SRAM1, 110 QUADSPI. It resets to what BOOT0 and nBOOT1
   # select (Table 4); this board always boots from main flash, BOOT0 = 0.
-  # There is no system-memory image or QUADSPI here and FMC bank 1 is
-  # not offered as a boot source, so those are 0 ("no such memory")
-  # and a fetch through them faults.
+  # The system memory holds a fill rather than ST's boot loader, there
+  # is no QUADSPI here and FMC bank 1 is not offered as a boot source,
+  # so those are 0 ("no such memory") and a fetch through them faults.
   object syscfg "st.syscfg" {
     variant      = "l4"
     ports        = 9
@@ -251,6 +252,16 @@ machine "stm32l496" {
   # it: blank, 0xFF. Read-only here: programming it is not modelled.
   object otp "rom" { size = 1K, fill = 0xff }
 
+  # The system memory, bank 1 (RM0351 Table 8: "0x1FFF 0000 - 0x1FFF 6FFF
+  # 28 K"), where ST's ROM boot loader lives on the part. rsemu does not
+  # ship ST's code, so it reads a fixed fill — 0xFF, as an erased block
+  # does, so a jump into it faults rather than runs — which is what a
+  # boot loader that hashes the area needs: the same bytes every run.
+  # Bind a dump of your own part to the optional slot (`--media
+  # sysmem=dump.bin`, 28 KiB at most) and it reads that instead. Writes
+  # are dropped. Bank 2's copy at 0x1FFF8000 is not mapped.
+  object sysmem "rom" { size = 28K, fill = 0xff, image = "sysmem?" }
+
   # SDMMC1: the older SDIO block under its L4 name.
   object sdmmc1 "stm32.sdio" { slot = sd-slot }
 
@@ -285,6 +296,9 @@ machine "stm32l496" {
   map mem sram1-base + 256K size 64K = sram2   # RM0351 §2.4: SRAM2's alias
   map mem 0x1fff7000  size 1K    = otp       # RM0351 Table 8: the OTP area
   map mem 0x1fff7500  size 0xe2  = devinfo   # PACKAGE_BASE
+  map mem 0x1fff0000  size 28K   = sysmem    # RM0351 Table 8: the system memory
+  map mem 0x1fff7800  size 0x28  = eflash.options    # RM0351 Table 13: option bytes, bank 1
+  map mem 0x1ffff800  size 0x28  = eflash.options2   # and bank 2
 
   map mem apb1-base + 0x0000 size 0x64  = tim2
   map mem apb1-base + 0x0400 size 0x64  = tim3

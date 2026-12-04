@@ -353,3 +353,106 @@ fn the_crs_and_the_three_adcs_answer_once_clocked() {
         assert_eq!(rd(&m, ADC1 + 0x100 * n + 0x08), 0x2000_0000, "ADC{}", n + 1);
     }
 }
+
+/// Issue #97: both option-byte areas (RM0351 §3.4.1 Tables 12 and 13) read
+/// each stored option word followed by its complement, to a guest and to a
+/// debugger alike, and follow an option program and `OBL_LAUNCH`; the 28 KiB
+/// system memory (Table 8) reads its fill without a fault and ignores writes.
+/// What the Coldcard Mk3 boot loader hashes on every boot.
+#[test]
+fn the_option_bytes_and_the_system_memory_read_as_a_boot_loader_hashes_them() {
+    const FLASH: u64 = 0x4002_2000;
+    const KEYR: u64 = FLASH + 0x08;
+    const OPTKEYR: u64 = FLASH + 0x0C;
+    const CR: u64 = FLASH + 0x14;
+    const OPTR: u64 = FLASH + 0x20;
+    const NBOOT0: u64 = 1 << 27;
+    let mut m = boot(&IDLE);
+    let space = m.space("mem").expect("the memory space");
+    let debug = |addr: u64| {
+        space
+            .read(addr, Width::U32, MemAttrs::DEBUG)
+            .expect("a debug read")
+    };
+
+    // `OPTR` as ST ships it, "0xFFEF F8AA", then the four bank 1 ranges and
+    // the four of bank 2 behind an unused double word — each and its
+    // complement, to a guest and to a debugger.
+    let optr = rd(&m, OPTR);
+    assert_eq!(optr, 0xffef_f8aa);
+    let bank1 = [
+        optr,
+        rd(&m, FLASH + 0x24),
+        rd(&m, FLASH + 0x28),
+        rd(&m, FLASH + 0x2C),
+        rd(&m, FLASH + 0x30),
+    ];
+    let bank2 = [
+        u64::from(u32::MAX),
+        rd(&m, FLASH + 0x44),
+        rd(&m, FLASH + 0x48),
+        rd(&m, FLASH + 0x4C),
+        rd(&m, FLASH + 0x50),
+    ];
+    for (base, words) in [(0x1FFF_7800u64, bank1), (0x1FFF_F800, bank2)] {
+        for (row, value) in words.into_iter().enumerate() {
+            let at = base + 8 * row as u64;
+            let complement = if base == 0x1FFF_F800 && row == 0 {
+                value
+            } else {
+                !value & 0xffff_ffff
+            };
+            assert_eq!(rd(&m, at), value, "{at:#x}");
+            assert_eq!(rd(&m, at + 4), complement, "{:#x}", at + 4);
+            assert_eq!(debug(at), value);
+            assert_eq!(debug(at + 4), complement);
+        }
+    }
+
+    // Program `nBOOT0` clear, `OPTSTRT`, then `OBL_LAUNCH`.
+    wr(&m, KEYR, 0x4567_0123);
+    wr(&m, KEYR, 0xCDEF_89AB);
+    wr(&m, OPTKEYR, 0x0819_2A3B);
+    wr(&m, OPTKEYR, 0x4C5D_6E7F);
+    wr(&m, OPTR, optr & !NBOOT0);
+    assert_eq!(rd(&m, 0x1FFF_7800), optr, "not before it is programmed");
+    wr(&m, CR, 1 << 17); // OPTSTRT
+    run_ms(&mut m, 1);
+    assert_eq!(rd(&m, 0x1FFF_7800), optr & !NBOOT0);
+    assert_eq!(rd(&m, 0x1FFF_7804), !(optr & !NBOOT0) & 0xffff_ffff);
+    wr(&m, CR, 1 << 27); // OBL_LAUNCH: the part resets and reloads
+    run_ms(&mut m, 1);
+    assert_eq!(rd(&m, OPTR), optr & !NBOOT0, "loaded into the register");
+    assert_eq!(rd(&m, 0x1FFF_7800), optr & !NBOOT0);
+
+    // The system memory: 28 KiB of its fill, read-only, and nothing after.
+    assert_eq!(rd(&m, 0x1FFF_0000), 0xFFFF_FFFF);
+    assert_eq!(rd(&m, 0x1FFF_6FFC), 0xFFFF_FFFF, "its last word");
+    assert!(try_rd(&m, 0x1FFF_7000 - 0x10).is_some());
+    wr(&m, 0x1FFF_0000, 0);
+    assert_eq!(rd(&m, 0x1FFF_0000), 0xFFFF_FFFF, "a store is dropped");
+    let mut bytes = [0u8; 0x7000];
+    m.space("mem")
+        .expect("the memory space")
+        .read_bytes(0x1FFF_0000, &mut bytes, MemAttrs::DEFAULT)
+        .expect("one block read of the whole of it");
+    assert!(bytes.iter().all(|&b| b == 0xff));
+}
+
+/// A dump of the user's own part, bound to the optional `sysmem` slot, is
+/// what the system memory reads instead of the fill.
+#[test]
+fn a_dump_bound_to_sysmem_replaces_the_fill() {
+    let entry = catalog::machine(BOARD).expect("this build ships the board");
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options.realize.media.insert("firmware", IDLE.to_vec());
+    options
+        .realize
+        .media
+        .insert("sysmem", [0x12u8, 0x34, 0x56, 0x78].to_vec());
+    let registry = catalog::registry().expect("a registry");
+    let m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
+        .unwrap_or_else(|e| panic!("{BOARD} does not realize: {e}"));
+    assert_eq!(rd(&m, 0x1FFF_0000), 0x7856_3412);
+    assert_eq!(rd(&m, 0x1FFF_0004), 0xFFFF_FFFF, "the fill past the dump");
+}

@@ -46,8 +46,9 @@
 # (`st.rcc`, `variant = "l4plus"`) and drives nothing; the CRS is placed
 # with no sync source, so its trim is storage. The USB OTG FS is
 # placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its
-# 48 MHz clock a fixed domain. The system memory (the ST bootloader,
-# 0x1FFF0000) is not present, and `SYSCFG_MEMRMP.FB_MODE` (the bank swap) is
+# 48 MHz clock a fixed domain. The system memory at 0x1FFF0000 is a fixed
+# fill, not ST's boot loader (see `sysmem` below), and
+# `SYSCFG_MEMRMP.FB_MODE` (the bank swap) is
 # not modelled. I2C1–4 and SPI1–3 are placed with nothing on their buses,
 # SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs', the SPIs' and the
 # HASH's DMA requests reach DMA1/DMA2 through the DMAMUX; the timers' do not,
@@ -146,9 +147,10 @@ machine "stm32l4s5" {
 
   # MEM_MODE (RM0432 §9.2.1): 000 main flash, 001 system flash, 010 FMC
   # bank 1, 011 SRAM1, 100 OCTOSPI1, 101 OCTOSPI2. This board always
-  # boots from main flash. There is no system-memory image, and FMC
-  # bank 1 and the OCTOSPIs are not offered as boot sources, so those
-  # are 0 ("no such memory") and a fetch through them faults.
+  # boots from main flash. The system memory holds a fill rather than
+  # ST's boot loader, and FMC bank 1 and the OCTOSPIs are not offered as
+  # boot sources, so those are 0 ("no such memory") and a fetch
+  # through them faults.
   object syscfg "st.syscfg" {
     variant      = "l4"
     ports        = 9
@@ -265,6 +267,16 @@ machine "stm32l4s5" {
   # it: blank, 0xFF. Read-only here: programming it is not modelled.
   object otp "rom" { size = 1K, fill = 0xff }
 
+  # The system memory, bank 1 (RM0432 Table 6: "0x1FFF 0000 - 0x1FFF 6FFF
+  # 28 K"), where ST's ROM boot loader lives on the part. rsemu does not
+  # ship ST's code, so it reads a fixed fill — 0xFF, as an erased block
+  # does, so a jump into it faults rather than runs — which is what a
+  # boot loader that hashes the area needs: the same bytes every run.
+  # Bind a dump of your own part to the optional slot (`--media
+  # sysmem=dump.bin`, 28 KiB at most) and it reads that instead. Writes
+  # are dropped. Bank 2's copy at 0x1FFF8000 is not mapped.
+  object sysmem "rom" { size = 28K, fill = 0xff, image = "sysmem?" }
+
   # SDMMC1: the block with its own DMA (IDMA), at 0x50062400 on AHB2
   # (RM0432 §54). It masters the bus through the firewall's DMA window.
   object sdmmc1 "stm32.sdmmc" { slot = sd-slot, space = dmabus }
@@ -304,6 +316,9 @@ machine "stm32l4s5" {
   map mem sram3-base  size 384K  = sram3
   map mem 0x1fff7000  size 1K    = otp       # RM0432 Table 6: the OTP area
   map mem 0x1fff7500  size 0xe2  = devinfo   # PACKAGE_BASE
+  map mem 0x1fff0000  size 28K   = sysmem    # RM0432 Table 6: the system memory
+  map mem 0x1ff00000  size 0x28  = eflash.options    # RM0432 Table 14: option bytes, bank 1
+  map mem 0x1ff01000  size 0x28  = eflash.options2   # and bank 2
 
   map mem apb1-base + 0x0000 size 0x64  = tim2
   map mem apb1-base + 0x0400 size 0x64  = tim3

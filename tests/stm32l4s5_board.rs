@@ -425,3 +425,24 @@ fn octospi1_memory_mapped_writes_and_reads_the_psram_on_port_1() {
     wr(&m, 0x5006_1C04, 0x0705_0333);
     assert_eq!(rd(&m, 0x9000_0100), 0xFFFF_FFFF);
 }
+
+/// Issue #97 on the L4+: RM0432 Rev 9 §3.4.1 Table 14 moves the option-byte
+/// areas to 0x1FF00000 and 0x1FF01000 — not the L4's 0x1FFF7800 — each word
+/// followed by its complement; the system memory is the L4's 28 KiB at
+/// 0x1FFF0000 (Table 6), a fixed fill.
+#[test]
+fn the_option_bytes_answer_where_rm0432_moves_them_and_the_system_memory_reads() {
+    const OPTR: u64 = 0x4002_2000 + 0x20;
+    let m = boot(&IDLE);
+    let optr = rd(&m, OPTR);
+    assert_eq!(rd(&m, 0x1FF0_0000), optr);
+    assert_eq!(rd(&m, 0x1FF0_0004), !optr & 0xffff_ffff);
+    assert_eq!(rd(&m, 0x1FF0_1000), 0xffff_ffff, "bank 2's unused row");
+    assert_eq!(rd(&m, 0x1FF0_1008), rd(&m, 0x4002_2000 + 0x44), "PCROP2SR");
+    assert!(
+        try_rd(&m, 0x1FFF_7800).is_none(),
+        "nothing at the L4's address"
+    );
+    assert_eq!(rd(&m, 0x1FFF_0000), 0xffff_ffff);
+    assert_eq!(rd(&m, 0x1FFF_6FFC), 0xffff_ffff);
+}

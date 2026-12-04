@@ -59,8 +59,10 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 | Flash interface | `0x40022000` | `st.flash` (`regs`) | 4 | not gated (`AHB1ENR.FLASHEN` resets set and gates nothing) |
 | SRAM1, 96 KiB | `0x20000000` | `ram` | — | — |
 | SRAM2, 32 KiB | `0x10000000` | `ram` | — | — |
+| System memory, 28 KiB | `0x1FFF0000` | `rom`, `fill = 0xff`, optional slot `sysmem` | — | — |
 | OTP area, 1 KiB | `0x1FFF7000` | `rom`, `fill = 0xff` | — | — |
 | Device signature | `0x1FFF7500` | `st.devinfo` | — | — |
+| Option bytes, bank 1 and 2, `0x28` each | `0x1FFF7800`, `0x1FFFF800` (L4+: `0x1FF00000`, `0x1FF01000`) | `st.flash` (`options`, `options2`) | — | — |
 | RCC | `0x40021000` | `st.rcc`, `variant = "l4"`, `system-reset = true` | 5 | — |
 | PWR | `0x40007000` | `st.pwr`, `variant = "l4"` | — | APB1ENR1 28 |
 | SYSCFG | `0x40010000` | `st.syscfg`, `variant = "l4"`, eight ports | — | APB2ENR 0 |
@@ -562,11 +564,21 @@ host here is the test putting tokens on the bus.
 - **Baud rates.** As on the other STM32 boards a USART's domain ticks once per
   character time at 115200 baud whatever `BRR` holds.
 - **Boot from anything but main flash.** `MEM_MODE` resets to 000 (BOOT0 low,
-  RM0351 Table 4). The system memory at `0x1FFF0000` is not present, so
-  `MEM_MODE` = 001 has nothing behind it; `FB_MODE` and the `BFB2` bank swap
-  are not modelled. `MEM_MODE` = 011 aliases SRAM1.
-- **The option bytes' memory image** at `0x1FFF7800` (RM0351 Table 8) is not
-  mapped; `st.flash` holds the option words behind its registers.
+  RM0351 Table 4). The system memory at `0x1FFF0000` holds a fill rather
+  than ST's boot loader, so `MEM_MODE` = 001 is left with nothing behind it;
+  `FB_MODE` and the `BFB2` bank swap are not modelled. `MEM_MODE` = 011
+  aliases SRAM1.
+- **ST's system memory.** rsemu does not ship ST's code: the 28 KiB at
+  `0x1FFF0000` (RM0351 Table 8, RM0432 Table 6) read `0xFF`, stable from run
+  to run, which is what a boot loader that hashes the area needs. Bind a dump
+  of your own part to the optional slot (`--media sysmem=dump.bin`) to have
+  it read that instead. Bank 2's system memory at `0x1FFF8000` is not mapped.
+- **The option bytes' memory image** is mapped (`st.flash`'s `options` and
+  `options2`, RM0351 §3.4.1 Tables 12 and 13; RM0432 Rev 9 §3.4.1 Table 14
+  moves them to `0x1FF00000`/`0x1FF01000` on the L4+): each stored option
+  word followed by its complement, following `OPTSTRT` and `OBL_LAUNCH`.
+  Bank 2's first double word, "Unused" in the table, reads all ones — a
+  choice, as the manuals say nothing about it. A store there is dropped.
 - **The firewall** (above).
 - **Parts of the USB OTG FS**: the "differs" and "not modelled" rows of the
   table in "The USB OTG FS" below, and `RCC_CCIPR.CLK48SEL`.

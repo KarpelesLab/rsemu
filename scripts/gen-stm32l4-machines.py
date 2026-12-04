@@ -212,8 +212,9 @@ def not_here(name, p):
 # (`st.rcc`, `variant = "l4plus"`) and drives nothing; the CRS is placed
 # with no sync source, so its trim is storage. The USB OTG FS is
 # placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its
-# 48 MHz clock a fixed domain. The system memory (the ST bootloader,
-# 0x1FFF0000) is not present, and `SYSCFG_MEMRMP.FB_MODE` (the bank swap) is
+# 48 MHz clock a fixed domain. The system memory at 0x1FFF0000 is a fixed
+# fill, not ST's boot loader (see `sysmem` below), and
+# `SYSCFG_MEMRMP.FB_MODE` (the bank swap) is
 # not modelled. I2C1–4 and SPI1–3 are placed with nothing on their buses,
 # SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs', the SPIs' and the
 # HASH's DMA requests reach DMA1/DMA2 through the DMAMUX; the timers' do not,
@@ -230,7 +231,8 @@ def not_here(name, p):
 # 48 MHz clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The
 # firewall has a class (`st.firewall`) and is not placed: it sits in the
 # core's bus, and docs/platforms/stm32l4.md says why this board leaves it
-# out. The system memory (the ST bootloader, 0x1FFF0000) is not present.
+# out. The system memory at 0x1FFF0000 is a fixed fill, not ST's boot
+# loader (see `sysmem` below).
 # I2C1–3 and SPI1–3 are placed with nothing on their buses, SDMMC1 with an
 # empty card slot. The U(S)ARTs', the I2Cs', the SPIs' and SDMMC1's DMA
 # requests are wired; the timers' are not (Tables 46 and 47's timer rows do
@@ -243,7 +245,8 @@ def not_here(name, p):
 # is placed with no sync source, so its trim is storage. The USB OTG FS is
 # placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its 48
 # MHz clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The system
-# memory (the ST bootloader, 0x1FFF0000) is not present. I2C1–4 and SPI1–3
+# memory at 0x1FFF0000 is a fixed fill, not ST's boot loader (see `sysmem`
+# below). I2C1–4 and SPI1–3
 # are placed with nothing on their buses, SDMMC1 with an empty card slot. The
 # U(S)ARTs', the I2Cs', the SPIs' and SDMMC1's DMA requests are wired; the
 # timers' are not. DBGMCU's freeze bits are the L47x's: `DBG_CAN2_STOP` and
@@ -556,16 +559,17 @@ def body(name, p):
     if l4p:
         w("  # MEM_MODE (RM0432 §9.2.1): 000 main flash, 001 system flash, 010 FMC")
         w("  # bank 1, 011 SRAM1, 100 OCTOSPI1, 101 OCTOSPI2. This board always")
-        w("  # boots from main flash. There is no system-memory image, and FMC")
-        w("  # bank 1 and the OCTOSPIs are not offered as boot sources, so those")
-        w("  # are 0 (\"no such memory\") and a fetch through them faults.")
+        w("  # boots from main flash. The system memory holds a fill rather than")
+        w("  # ST's boot loader, and FMC bank 1 and the OCTOSPIs are not offered as")
+        w("  # boot sources, so those are 0 (\"no such memory\") and a fetch")
+        w("  # through them faults.")
     else:
         w("  # MEM_MODE (RM0351 §9.2.1): 000 main flash, 001 system flash, 010 FMC")
         w("  # bank 1, 011 SRAM1, 110 QUADSPI. It resets to what BOOT0 and nBOOT1")
         w("  # select (Table 4); this board always boots from main flash, BOOT0 = 0.")
-        w("  # There is no system-memory image or QUADSPI here and FMC bank 1 is")
-        w("  # not offered as a boot source, so those are 0 (\"no such memory\")")
-        w("  # and a fetch through them faults.")
+        w("  # The system memory holds a fill rather than ST's boot loader, there")
+        w("  # is no QUADSPI here and FMC bank 1 is not offered as a boot source,")
+        w("  # so those are 0 (\"no such memory\") and a fetch through them faults.")
     w("  object syscfg \"st.syscfg\" {")
     w("    variant      = \"l4\"")
     w(f"    ports        = {len(p['ports'])}")
@@ -740,6 +744,17 @@ def body(name, p):
         w("  # it: blank, 0xFF. Read-only here: programming it is not modelled.")
     w("  object otp \"rom\" { size = 1K, fill = 0xff }")
     w("")
+    manual = "RM0432 Table 6" if l4p else "RM0351 Table 8"
+    w(f"  # The system memory, bank 1 ({manual}: \"0x1FFF 0000 - 0x1FFF 6FFF")
+    w("  # 28 K\"), where ST's ROM boot loader lives on the part. rsemu does not")
+    w("  # ship ST's code, so it reads a fixed fill — 0xFF, as an erased block")
+    w("  # does, so a jump into it faults rather than runs — which is what a")
+    w("  # boot loader that hashes the area needs: the same bytes every run.")
+    w("  # Bind a dump of your own part to the optional slot (`--media")
+    w("  # sysmem=dump.bin`, 28 KiB at most) and it reads that instead. Writes")
+    w("  # are dropped. Bank 2's copy at 0x1FFF8000 is not mapped.")
+    w("  object sysmem \"rom\" { size = 28K, fill = 0xff, image = \"sysmem?\" }")
+    w("")
     dspace = "dmabus" if fw else "mem"
     if l4p:
         w("  # SDMMC1: the block with its own DMA (IDMA), at 0x50062400 on AHB2")
@@ -811,6 +826,16 @@ def body(name, p):
         w(f"  map mem sram3-base  size {p['sram3']}  = sram3")
     w(f"  map mem 0x1fff7000  size 1K    = otp       # {'RM0432 Table 6' if l4p else 'RM0351 Table 8'}: the OTP area")
     w("  map mem 0x1fff7500  size 0xe2  = devinfo   # PACKAGE_BASE")
+    w(f"  map mem 0x1fff0000  size 28K   = sysmem    # {manual}: the system memory")
+    # The option bytes, each word followed by its complement, mirroring what
+    # the last OPTSTRT stored (src/dev/stm32/flash.rs, "The option-byte
+    # areas"). The L4+ moves them (RM0432 Rev 9 §3.4.1 Table 14).
+    if l4p:
+        w("  map mem 0x1ff00000  size 0x28  = eflash.options    # RM0432 Table 14: option bytes, bank 1")
+        w("  map mem 0x1ff01000  size 0x28  = eflash.options2   # and bank 2")
+    else:
+        w("  map mem 0x1fff7800  size 0x28  = eflash.options    # RM0351 Table 13: option bytes, bank 1")
+        w("  map mem 0x1ffff800  size 0x28  = eflash.options2   # and bank 2")
     w("")
     apb1 = [
         (0x0000, "0x64", "tim2"),
