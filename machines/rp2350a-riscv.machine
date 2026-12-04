@@ -309,12 +309,13 @@ machine "rp2350a-riscv" {
   # frame is a bit-level waveform on SCK and TX while somebody observes
   # those pins — a jumper, a GPIO interrupt, a PIO program — and a
   # controller made a slave (`spi_set_slave`) is clocked by what arrives on
-  # its own: the two jumpered together talk bit for bit. See
-  # src/dev/rp2/spi.rs and src/dev/rp2/i2c.rs.
+  # its own: the two jumpered together talk bit for bit. The I2Cs are on
+  # the QSPI bank's pins too (`qspi`; Table 679), for a board that muxes
+  # them there. See src/dev/rp2/spi.rs and src/dev/rp2/i2c.rs.
   object spi0 "rp.spi" { clock = clk_peri, bus = "spi0", io = io_bank0, index = 0, clocks = clocks }
   object spi1 "rp.spi" { clock = clk_peri, bus = "spi1", io = io_bank0, index = 1, clocks = clocks }
-  object i2c0 "rp.i2c" { clock = clk_sys_i2c0, bus = "i2c0", io = io_bank0, index = 0 }
-  object i2c1 "rp.i2c" { clock = clk_sys_i2c1, bus = "i2c1", io = io_bank0, index = 1 }
+  object i2c0 "rp.i2c" { clock = clk_sys_i2c0, bus = "i2c0", io = io_bank0, index = 0, qspi = io_qspi }
+  object i2c1 "rp.i2c" { clock = clk_sys_i2c1, bus = "i2c1", io = io_bank0, index = 1, qspi = io_qspi }
   # The high-speed transmitter: one tick is one cycle of clk_hstx. Its eight
   # outputs are function 0 of GPIO 12-19, a waveform evaluated only when
   # somebody looks; its FIFO drains at the rate the stream consumes it,
