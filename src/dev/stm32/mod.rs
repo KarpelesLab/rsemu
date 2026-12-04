@@ -9,6 +9,7 @@
 //! | Module | Class | Covers |
 //! | --- | --- | --- |
 //! | [`gate`] | — | the peripheral clock gate: the `enable` and `reset` pins RCC's `xxENR`/`xxRSTR` bits drive, and what a gated block does |
+//! | [`master`] | — | the security and privilege a TrustZone-unaware bus master's accesses carry, which the U5's TZSC decides |
 //! | [`devinfo`] | `st.devinfo` | the factory signature: flash size, the 96-bit unique ID and the package code, at the family's own offsets |
 //! | [`gpio`] | `st.gpio` | one general-purpose I/O port: `MODER`…`AFR`, the atomic `BSRR`, and the pin mux |
 //! | [`usart`] | `st.usart` | a USART/UART on the character-device seam, in both the F4 and the F7/H7 register layouts |
@@ -75,6 +76,7 @@
 //! [`machines/stm32f407.machine`]: https://github.com/KarpelesLab/rsemu/blob/master/machines/stm32f407.machine
 
 pub mod gate;
+pub mod master;
 
 #[cfg(feature = "dev-stm32")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32")))]

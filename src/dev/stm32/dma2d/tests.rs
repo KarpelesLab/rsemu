@@ -1058,3 +1058,74 @@ fn the_class_is_registrable_and_agrees_with_its_schema() {
     assert!(Device::is_lazy(&dev));
     assert_eq!(Device::region(&dev, "").map(|r| r.len()), Some(WINDOW));
 }
+
+// ---------------------------------------------------------------------------
+// TrustZone: the attribute a TZSC gives the master
+// ---------------------------------------------------------------------------
+
+/// A block that records the security and privilege of each write.
+#[derive(Debug, Default)]
+struct AttrProbe {
+    /// Bit 0: a Non-secure unprivileged write was seen; bit 1: a Secure
+    /// privileged one; bit 2: anything else.
+    seen: AtomicU32,
+}
+
+impl MemOps for AttrProbe {
+    fn read(&self, _offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+        dst.fill(0);
+        Ok(())
+    }
+
+    fn write(&self, _offset: u64, _src: &[u8], attrs: MemAttrs) -> MemResult {
+        let bit = match (attrs.secure, attrs.privileged) {
+            (false, false) => 1,
+            (true, true) => 2,
+            _ => 4,
+        };
+        self.seen.fetch_or(bit, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[test]
+fn every_access_carries_the_attribute_the_tzsc_publishes() {
+    use crate::dev::stm32::master::{MasterAttrs, TZSC_MASTER};
+    let rig = Rig::new(Variant::U5);
+    let probe = Arc::new(AttrProbe::default());
+    rig.space
+        .topology()
+        .map(
+            Arc::new(MemRegion::io(
+                "probe",
+                0x100,
+                Arc::clone(&probe) as Arc<dyn MemOps>,
+            )),
+            0x3000_0000,
+        )
+        .expect("maps");
+    let Some(Export::Opaque(handle)) = Device::export(&rig.dev, TZSC_MASTER) else {
+        panic!("the DMA2D publishes its master attribute");
+    };
+    let master = Arc::clone(&handle)
+        .downcast::<MasterAttrs>()
+        .expect("as a MasterAttrs");
+    let fill = || {
+        rig.poke(OPFCCR, CM_ARGB8888);
+        rig.poke(OMAR, 0x3000_0000);
+        rig.poke(NLR, nlr(1, 1));
+        rig.poke(CR, R2M | CR_START);
+        rig.finish();
+    };
+    // Out of reset, and on every board no TZSC links: Non-secure,
+    // unprivileged.
+    fill();
+    assert_eq!(probe.seen.swap(0, Ordering::Relaxed), 1);
+    master.set(true, true);
+    fill();
+    assert_eq!(probe.seen.swap(0, Ordering::Relaxed), 2);
+    // The cell is not chip state: the snapshot is the same either way.
+    let secure = snapshot(&rig.dev);
+    master.set(false, false);
+    assert_eq!(snapshot(&rig.dev), secure);
+}

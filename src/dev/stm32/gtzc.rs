@@ -56,6 +56,15 @@
 //! | unprivileged, fetch | a privileged block | a bus error, no flag |
 //! | any fetch | a peripheral | a bus error: nothing executes from a register block (and the core's default memory map makes the peripheral region execute-never anyway); the flag rises if the access was also a security violation |
 //!
+//! **A securable master** behind a gate — the DMA2D on a U575/U585 — is not
+//! TrustZone-aware, so this TZSC also decides what its own accesses carry:
+//! Secure when its `SECCFGRx` bit is set, privileged when its `PRIVCFGRx`
+//! bit is. A linked object that publishes a
+//! [`MasterAttrs`] is told at bind,
+//! and after every register write, reset and load
+//! ([`crate::dev::stm32::master`]). The cell is derived from the registers
+//! and is not in either snapshot.
+//!
 //! A debug access (`MemAttrs::debug`) is never judged and never raises a
 //! flag: a debugger reading through the gate sees what is behind it, and
 //! looking moves nothing.
@@ -166,6 +175,7 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU32, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireSource};
+use crate::dev::stm32::master::{MasterAttrs, TZSC_MASTER};
 use crate::machine::Instance;
 use crate::machine::realize::BindCtx;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
@@ -597,6 +607,11 @@ struct Shared {
     irq: Mutex<Option<WireSource>>,
     /// The level last driven, so an unchanged level is not driven again.
     irq_level: AtomicBool,
+    /// The securable masters behind this TZSC's gates that publish a
+    /// [`MasterAttrs`], each with its port: what their accesses carry is
+    /// what `SECCFGRx`/`PRIVCFGRx` say. Set at bind; a leaf, taken with
+    /// nothing else held.
+    masters: Mutex<Vec<(Port, Arc<MasterAttrs>)>>,
 }
 
 impl fmt::Debug for Shared {
@@ -640,6 +655,7 @@ impl Shared {
             mpcbb: variant.srams().iter().map(Mpcbb::new).collect(),
             irq: Mutex::with_rank(LockRank::WIRE, None),
             irq_level: AtomicBool::new(false),
+            masters: Mutex::with_rank(LockRank::LEAF, Vec::new()),
         };
         shared.reset_registers();
         shared
@@ -661,6 +677,20 @@ impl Shared {
         }
         for m in &self.mpcbb {
             m.reset(self.tzen);
+        }
+    }
+
+    /// Tell every linked master what the TZSC now makes of it. Called with
+    /// no lock held, after anything that can move `SECCFGRx`/`PRIVCFGRx`.
+    fn publish_masters(&self) {
+        let masters = self.masters.lock();
+        for (port, attrs) in masters.iter() {
+            let reg = port.reg as usize;
+            let bit = 1u32 << port.bit;
+            attrs.set(
+                self.tzen && self.sec[reg].load(Ordering::Relaxed) & bit != 0,
+                self.privc[reg].load(Ordering::Relaxed) & bit != 0,
+            );
         }
     }
 
@@ -880,6 +910,9 @@ impl Shared {
             self.flag(flag);
         } else if (TZIC_BASE..TZIC_BASE + TZIC_END).contains(&offset) {
             self.refresh_irq();
+        }
+        if offset < TZIC_BASE {
+            self.publish_masters();
         }
     }
 
@@ -1406,6 +1439,29 @@ impl Gtzc {
     }
 }
 
+impl Gtzc {
+    /// Make the securable master behind port `name` take its security and
+    /// privilege from this TZSC: what `bind` does when the linked object
+    /// publishes a [`MasterAttrs`], public for a test or an embedder that
+    /// builds a machine by hand. The cell is written at once.
+    ///
+    /// # Errors
+    ///
+    /// If this instance has no securable peripheral `name`.
+    pub fn attach_master(&self, name: &str, attrs: Arc<MasterAttrs>) -> Result<()> {
+        let port = *self
+            .shared
+            .variant
+            .ports()
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| Error::Property(format!("st.gtzc: no securable peripheral `{name}`")))?;
+        self.shared.masters.lock().push((port, attrs));
+        self.shared.publish_masters();
+        Ok(())
+    }
+}
+
 /// Every link property `st.gtzc` knows, across both instances.
 const ALL_LINKS: &[&str] = &[
     "tim2", "tim3", "tim4", "tim5", "tim6", "tim7", "wwdg", "iwdg", "spi2", "usart2", "usart3",
@@ -1432,6 +1488,7 @@ impl Device for Gtzc {
 
     fn reset(&self, _kind: ResetKind) {
         self.shared.reset_registers();
+        self.shared.publish_masters();
         self.shared.drive_irq();
     }
 
@@ -1500,6 +1557,7 @@ impl Device for Gtzc {
                 }
             }
         }
+        s.publish_masters();
         s.drive_irq();
         Ok(())
     }
@@ -1547,6 +1605,16 @@ impl Instance for Gtzc {
                 at: ctx.path().to_string(),
                 message: e.to_string(),
             })?;
+            // A securable master takes its bus attributes from the TZSC too.
+            // A peripheral that masters nothing publishes no such cell.
+            if variant.ports().iter().any(|p| p.name == name)
+                && let Ok(attrs) = ctx.export_as::<MasterAttrs>(link, TZSC_MASTER)
+            {
+                self.attach_master(name, attrs).map_err(|e| Error::Config {
+                    at: ctx.path().to_string(),
+                    message: e.to_string(),
+                })?;
+            }
         }
         Ok(())
     }

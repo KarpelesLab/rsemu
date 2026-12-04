@@ -169,10 +169,24 @@
 //! held, and the lock is taken again to commit it. The interrupt is driven
 //! after that, with nothing held.
 //!
+//! # TrustZone
+//!
+//! On an STM32U5 with `TZEN = 1` the DMA2D is a securable master that is not
+//! TrustZone-aware: its accesses are Secure exactly when
+//! `GTZC1_TZSC_SECCFGR3.DMA2DSEC` is set and privileged when `PRIVCFGR3`'s
+//! `DMA2DPRIV` is (RM0456 §5, Table 4). The TZSC writes that into a
+//! [`MasterAttrs`] this device publishes as
+//! [`TZSC_MASTER`], and every access
+//! a transfer or a CLUT load makes carries it — so an MPCBB in front of an
+//! SRAM refuses a Non-secure DMA2D's writes into a Secure block as it would
+//! the core's. Anywhere no GTZC links the device (every F4, F7, H7 and
+//! `TZEN = 0` board) the cell keeps its reset value: Non-secure, unprivileged.
+//!
 //! # The clock gate
 //!
 //! `enable` and `reset` are `RCC_AHB1ENR.DMA2DEN` and `RCC_AHB1RSTR.DMA2DRST`
-//! — bit 23 of each on an F42x (RM0090 §6.3.5, §6.3.10) — as [`gate`]
+//! — bit 23 of each on an F42x (RM0090 §6.3.5, §6.3.10), bit 18 on a U5
+//! (`RCC_AHB1ENR_DMA2DEN_Pos` in CMSIS `stm32u585xx.h`) — as [`gate`]
 //! describes them.
 //! While the gate is shut the block reads zero and drops writes, and a
 //! transfer in progress stops where it is and goes on when the clock comes
@@ -193,7 +207,9 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
@@ -205,6 +221,7 @@ use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
+use crate::dev::stm32::master::{MasterAttrs, TZSC_MASTER};
 use crate::machine::realize::{BindCtx, Instance};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
@@ -845,6 +862,9 @@ struct Shared {
     lazy: LazyLink,
     /// `RCC_AHB1ENR.DMA2DEN` and `RCC_AHB1RSTR.DMA2DRST`.
     gate: ClockGate,
+    /// The security and privilege its accesses carry, which a U5's TZSC
+    /// writes (see "TrustZone", in the module docs). Derived, not saved.
+    master: Arc<MasterAttrs>,
 }
 
 impl fmt::Debug for Shared {
@@ -869,6 +889,7 @@ impl Shared {
             next_event: AtomicU64::new(NO_EVENT),
             lazy: LazyLink::new(),
             gate: ClockGate::new(),
+            master: Arc::new(MasterAttrs::new()),
         }
     }
 
@@ -1164,8 +1185,11 @@ impl Shared {
         let Some((bus, requester)) = self.bus() else {
             return;
         };
-        let attrs = MemAttrs::DEFAULT.with_requester(requester);
+        let base = MemAttrs::DEFAULT.with_requester(requester);
         loop {
+            // Read per batch: a TZSC write between two batches applies from
+            // the next one.
+            let attrs = self.master.apply(base);
             let plan = {
                 let mut st = self.state.lock();
                 self.plan(&mut st)
@@ -1728,6 +1752,10 @@ impl Device for Dma2d {
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
         gate::sink(&self.shared, port, sources)
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        (which == TZSC_MASTER).then(|| Export::Opaque(Arc::clone(&self.shared.master) as _))
     }
 
     fn is_lazy(&self) -> bool {

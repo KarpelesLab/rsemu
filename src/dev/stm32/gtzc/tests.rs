@@ -366,6 +366,61 @@ fn registers_take_words_only_and_refuse_a_debug_write() {
     );
 }
 
+/// DMA2D's bit in `SECCFGR3`/`PRIVCFGR3` (`GTZC_CFGR3_DMA2D_Pos`).
+const DMA2D: u32 = 1 << 5;
+const SECCFGR3: u64 = 0x18;
+const PRIVCFGR3: u64 = 0x28;
+
+#[test]
+fn a_securable_master_carries_what_the_tzsc_says() {
+    use crate::dev::stm32::master::MasterAttrs;
+    let g = Gtzc::with_config(Variant::U5Gtzc1, true);
+    let m = Arc::new(MasterAttrs::new());
+    m.set(true, true);
+    g.attach_master("dma2d", Arc::clone(&m)).unwrap();
+    // Attached, it takes the registers' reset value at once (§5.4.6).
+    assert!(!m.secure() && !m.privileged());
+    write(&g, SECCFGR3, DMA2D, SP);
+    assert!(m.secure() && !m.privileged());
+    write(&g, PRIVCFGR3, DMA2D, SP);
+    assert!(m.secure() && m.privileged());
+    // A refused write moves nothing.
+    write(&g, SECCFGR3, 0, NSP);
+    assert!(m.secure());
+    // A reset does, and so does a load.
+    Device::reset(&g, ResetKind::Cold);
+    assert!(!m.secure() && !m.privileged());
+    write(&g, SECCFGR3, DMA2D, SP);
+    let mut shape = MachineShape::new();
+    shape.add_device("gtzc1", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("gtzc1", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&g, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let restored = Gtzc::with_config(Variant::U5Gtzc1, true);
+    let m2 = Arc::new(MasterAttrs::new());
+    restored.attach_master("dma2d", Arc::clone(&m2)).unwrap();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("gtzc1", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    assert!(m2.secure() && !m2.privileged());
+    // With TZEN = 0 there is no Secure master, whatever the bit.
+    let plain = Gtzc::with_config(Variant::U5Gtzc1, false);
+    let m3 = Arc::new(MasterAttrs::new());
+    plain.attach_master("dma2d", Arc::clone(&m3)).unwrap();
+    write(&plain, SECCFGR3, DMA2D, SP);
+    write(&plain, PRIVCFGR3, DMA2D, SP);
+    assert!(!m3.secure() && m3.privileged());
+    assert!(
+        g.attach_master("sram1", Arc::new(MasterAttrs::new()))
+            .is_err()
+    );
+}
+
 #[test]
 fn a_snapshot_round_trips_to_identical_state() {
     let (saved, _, _) = gtzc1();
