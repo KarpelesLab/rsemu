@@ -69,6 +69,32 @@ Two consequences worth writing down:
 | 8042 keyboard controller | IBM AT Technical Reference; [OSDev: PS/2 Keyboard](https://wiki.osdev.org/PS/2_Keyboard) |
 | USB HID | [USB-IF HID class specification](https://www.usb.org/documents) (free) |
 | Console controllers | The respective platform documentation |
+| Matrix keypads and push-buttons (`keypad.matrix`) | No datasheet: a keypad is a wiring pattern, not a part. The electrical model is `core::wire`'s, whose pad side is ST RM0090 §8.3.10 |
+
+### A push-button to ground
+
+Most boards' buttons are not a matrix: each is a switch from one GPIO pin to
+ground, read through the pad's own pull-up (every Nucleo user button, the
+Trezor Model One's two buttons on PC5 and PC2). A machine file says that with
+the built-in `gnd` rail as the switches' common side — a one-row
+`keypad.matrix` whose row is ground:
+
+```
+object buttons "keypad.matrix" { rows = 1, cols = 2, layout = "left,right" }
+wire gnd          -> buttons.row0
+wire gpioc.p5     -> buttons.col0 { pull = "none" }
+wire buttons.col0 -> gpioc.in5
+wire gpioc.p2     -> buttons.col1 { pull = "none" }
+wire buttons.col1 -> gpioc.in2
+```
+
+`pull = "none"` makes each net resolve itself without putting a resistor on the
+board, so with `PUPDR = 01` the pin reads 1 released and 0 held, and with the
+pull-up off it floats — which is the firmware's mistake to see. The key names
+are the host's: a recording says `"left"`, not a coordinate.
+`tests/stm32f205_button.rs` runs exactly this on the `stm32f205` board.
+`vcc` is the same thing at the other rail. A rail is a source only, and a net
+tied to one may have no other driver (`ROADMAP.md` §4.3).
 
 ## Implementation notes
 

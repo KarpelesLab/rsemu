@@ -1139,6 +1139,30 @@ hands every sink the resolved level, once per source, so a sink that keeps a
 per-sink resolution, which is what a shared `/IRQ` wants and what every
 interrupt line in the tree is.
 
+**Ground and the supply are nets, not devices.** The commonest input circuit
+there is — a push-button between a pin and ground, read through the pad's own
+pull-up — has ground on the far side of the switch, and nothing on a board
+drives ground. So `gnd` and `vcc` are built in (`machine::builtin::Rail`):
+always present, written bare as the *source* of a wire, driving a strong low or
+high for ever, with no class, no state, nothing to snapshot and no reset. A
+button is then a one-row `keypad.matrix` whose row is ground, and the keypad's
+host seam, record/replay and bounce model apply unchanged:
+
+```
+object buttons "keypad.matrix" { rows = 1, cols = 2, layout = "left,right" }
+wire gnd          -> buttons.row0                 # the switches' common side
+wire gpioc.p5     -> buttons.col0 { pull = "none" }   # PUPDR's pull-up holds it
+wire buttons.col0 -> gpioc.in5
+```
+
+A rail is a source only: `wire x.out -> gnd` is refused, and so is a net tied to
+a rail that anything else drives — a push-pull stage on ground is a short, and
+a driver that only ever pulls the way the rail does can never move the line —
+or that is tied to both rails. The validator points at both statements; the
+realizer refuses the same nets, since it must not depend on having been
+validated. Both names are reserved: an object called `gnd` is an error, not a
+shadow.
+
 Level and edge semantics both, with the *edge detector as a device* rather than
 a flag, so it snapshots correctly. Ships with the standard combinators as
 ordinary devices: `wire.split`, `wire.or`, `wire.and`, `wire.not`,
