@@ -85,6 +85,28 @@
 //! hardware does and it is worth knowing: the classic symptom is one spurious
 //! interrupt immediately after `HAL_GPIO_Init`.
 //!
+//! # The C0
+//!
+//! `variant = "c0"` is RM0490 Rev 6 §9 (`SYSCFG_TypeDef` in ST CMSIS
+//! `stm32c011xx.h`, Apache-2.0). ST folded `MEMRMP` into `CFGR1`:
+//!
+//! | Offset | Register | Here |
+//! | --- | --- | --- |
+//! | `0x00` | `CFGR1` | `MEM_MODE[1:0]` drives the boot alias as `MEMRMP` does elsewhere; `PA11_RMP`/`PA12_RMP`, `IR_POL`/`IR_MOD` and the Fm+ bits are storage |
+//! | `0x18` | `CFGR2` | `LOCKUP_LOCK`, storage |
+//! | `0x3c` | `CFGR3` | the `PINMUXx` selections of pins shared between GPIOs, storage |
+//! | `0x80`–`0xfc` | `ITLINE0`–`ITLINE31` | read zero |
+//!
+//! `MEM_MODE` is `00` main flash, `01` system flash, `10` main flash again and
+//! `11` SRAM (RM0490 §9.1.1), so a board writes four `boot-sources`. There is
+//! **no `EXTICR`** here: the C0's port mux is in `st.exti`, as on a U5. The
+//! `ITLINEx` words are the interrupt-line status a C0 offers for its shared
+//! vectors; nothing in this tree reads them and computing them would mean
+//! this block watching every peripheral's request, so they read zero — a
+//! handler that dispatches on them sees no source and should poll the
+//! peripherals instead. `PA11_RMP`/`PA12_RMP` and `CFGR3` change which GPIO
+//! reaches a package pin, which on this model is the board's wiring.
+//!
 //! # `MEMRMP`, and why the boot alias is a window rather than a mapping
 //!
 //! `MEMRMP.MEM_MODE` picks what answers at address zero: the main flash, the
@@ -235,6 +257,14 @@ const L4_BYTES: u64 = 0x2c;
 
 /// How many bytes a WB's occupy: up to and including `SIPCR` at `+0x110`.
 const WB_BYTES: u64 = 0x114;
+/// A C0 decodes through `ITLINE31` at `0xfc` (RM0490 Table 41).
+const C0_BYTES: u64 = 0x100;
+/// A C0's `CFGR1` bits (`SYSCFG_CFGR1_*_Msk`, `stm32c011xx.h`).
+const C0_CFGR1_MASK: u32 = 0x3 | (0x7 << 3) | (0x3 << 6) | (0x1f << 16) | (0x7 << 22);
+/// A C0's `CFGR2`: `LOCKUP_LOCK` (`CLL`), bit 0.
+const C0_CFGR2_MASK: u32 = 1;
+/// A C0's `CFGR3`: `PINMUX0`…`PINMUX5`, two bits each.
+const C0_CFGR3_MASK: u32 = 0x0fff;
 
 /// WB `CFGR1` out of reset: `FPU_IE[4:0]` and the reserved bit 0 (RM0434
 /// §11.2.2, "Reset value: 0x7C00 0001").
@@ -306,6 +336,10 @@ pub enum Variant {
     /// The WB block: the L4's, three-bit `EXTICR` fields, the CPU1/CPU2
     /// interrupt pre-masks, `SIPCR`, and VREFBUF in the same window.
     Wb,
+    /// The C0 block: `CFGR1` at `0x00` with `MEM_MODE` in it, `CFGR2`,
+    /// `CFGR3` and the `ITLINEx` status words — and no `EXTICR`, which a C0
+    /// keeps in EXTI.
+    C0,
 }
 
 impl Variant {
@@ -316,6 +350,7 @@ impl Variant {
             Variant::F4 => "f4",
             Variant::L4 => "l4",
             Variant::Wb => "wb",
+            Variant::C0 => "c0",
         }
     }
 
@@ -331,6 +366,7 @@ impl Variant {
             Variant::F4 => F4_BYTES,
             Variant::L4 => L4_BYTES,
             Variant::Wb => WB_BYTES,
+            Variant::C0 => C0_BYTES,
         }
     }
 
@@ -346,6 +382,10 @@ impl Variant {
             Variant::L4 => 0x0000_0107,
             // `MEM_MODE[2:0]` and nothing else (RM0434 §11.2.1).
             Variant::Wb => 0x0000_0007,
+            // The whole of a C0's `CFGR1`: `MEM_MODE[1:0]`, `PA11_RMP`,
+            // `PA12_RMP`, `IR_POL`, `IR_MOD[1:0]`, the `I2C_Px_FMP` bits and
+            // `I2C1_FMP` (`SYSCFG_CFGR1_*_Pos` in `stm32c011xx.h`).
+            Variant::C0 => C0_CFGR1_MASK,
         }
     }
 
@@ -362,6 +402,8 @@ impl Variant {
             // `FPU_IE[5:0]`, `I2C3_FMP`, `I2C1_FMP`, `I2C_PB9..PB6_FMP`,
             // `BOOSTEN` (RM0434 §11.2.2) — no `I2C2_FMP`, no firewall.
             Variant::Wb => 0xfc5f_0100,
+            // `+0x04` is reserved on a C0.
+            Variant::C0 => 0,
         }
     }
 
@@ -370,6 +412,8 @@ impl Variant {
         match self {
             Variant::F4 | Variant::L4 => 0xffff,
             Variant::Wb => WB_EXTICR_MASK,
+            // A C0's `EXTICR` is in EXTI (RM0490 §14.5.11).
+            Variant::C0 => 0,
         }
     }
 }
@@ -546,6 +590,7 @@ impl Registers {
                 Variant::F4 => 0,
                 Variant::L4 => CFGR1_FWDIS,
                 Variant::Wb => WB_CFGR1_RESET,
+                Variant::C0 => 0,
             },
             vref_csr: if self.variant == Variant::Wb {
                 VREF_CSR_RESET
@@ -640,6 +685,12 @@ impl Registers {
         let state = self.state.lock();
         match (self.variant, offset) {
             (_, 0x00) => state.memrmp,
+            // A C0 keeps `CFGR2` (`+0x18`) in the L4's `CFGR2` field and
+            // `CFGR3` (`+0x3c`) in `SWPR`'s, which it has no other use for.
+            // `ITLINE0`…`ITLINE31` read zero: see the module header.
+            (Variant::C0, 0x18) => state.cfgr2,
+            (Variant::C0, 0x3c) => state.swpr,
+            (Variant::C0, _) => 0,
             (_, 0x04) => state.cfgr1,
             (_, 0x08..=0x14) if offset.is_multiple_of(4) => {
                 state.exticr[((offset - 0x08) / 4) as usize]
@@ -698,6 +749,9 @@ impl Registers {
                 // remaps and branches to zero depends on.
                 self.boot.select(state.memrmp & MEM_MODE_MASK);
             }
+            (Variant::C0, 0x18) => state.cfgr2 = value & C0_CFGR2_MASK,
+            (Variant::C0, 0x3c) => state.swpr = value & C0_CFGR3_MASK,
+            (Variant::C0, _) => {}
             (_, 0x04) => {
                 let mut next = value & self.variant.cfgr1_mask();
                 if self.variant == Variant::L4 {
@@ -884,9 +938,10 @@ impl Syscfg {
             "f4" => Variant::F4,
             "l4" => Variant::L4,
             "wb" => Variant::Wb,
+            "c0" => Variant::C0,
             other => {
                 return Err(Error::Property(format!(
-                    "`variant` is `f4`, `l4` or `wb`, not `{other}`"
+                    "`variant` is `f4`, `l4`, `wb` or `c0`, not `{other}`"
                 )));
             }
         };
@@ -1122,6 +1177,7 @@ impl Device for Syscfg {
             Variant::F4 => 0,
             Variant::L4 => 1,
             Variant::Wb => 2,
+            Variant::C0 => 3,
         })?;
         w.write_u32(self.regs.ports)?;
         w.write_u32(state.memrmp)?;
@@ -1156,6 +1212,7 @@ impl Device for Syscfg {
             0 => Variant::F4,
             1 => Variant::L4,
             2 => Variant::Wb,
+            3 => Variant::C0,
             other => {
                 return Err(Error::State(format!(
                     "snapshot has SYSCFG variant {other}, which this build does not know"
@@ -1349,7 +1406,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "wb"]))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "wb", "c0"]))
         .prop(PropSchema::new("ports", ValueKind::Uint).range(1, u64::from(MAX_PORTS)))
         .prop(PropSchema::new("memrmp-reset", ValueKind::Uint).range(0, u64::from(u32::MAX)))
         .prop(PropSchema::new("boot-size", ValueKind::Size))
@@ -2262,5 +2319,105 @@ mod tests {
         assert!(restored.regs.state.lock().skr_unlocked);
         // An L4 does not load it.
         assert!(load(&Syscfg::build(Variant::L4, 8, 0), &bytes).is_err());
+    }
+
+    #[test]
+    fn a_c0_has_cfgr1_at_zero_and_no_exticr() {
+        let s = Syscfg::build(Variant::C0, 6, 0);
+        assert_eq!(s.variant().register_bytes(), 0x100, "through ITLINE31");
+        for offset in (0..0x100).step_by(4) {
+            assert_eq!(peek(&s, offset), 0, "{offset:#x}");
+        }
+        poke(&s, 0x00, u32::MAX);
+        assert_eq!(peek(&s, 0x00), C0_CFGR1_MASK, "CFGR1's defined bits");
+        assert_eq!(C0_CFGR1_MASK, 0x01df_00fb);
+        poke(&s, 0x08, u32::MAX);
+        assert_eq!(peek(&s, 0x08), 0, "no EXTICR on a C0");
+        poke(&s, 0x18, u32::MAX);
+        assert_eq!(peek(&s, 0x18), 1, "CFGR2: LOCKUP_LOCK");
+        poke(&s, 0x3c, u32::MAX);
+        assert_eq!(peek(&s, 0x3c), 0x0fff, "CFGR3: PINMUX0..5");
+        poke(&s, 0x80, u32::MAX);
+        assert_eq!(peek(&s, 0x80), 0, "ITLINE0 is read-only");
+        let built = Syscfg::new(&Props::new().with("variant", Value::from("c0")));
+        assert_eq!(built.map(|s| s.variant()).ok(), Some(Variant::C0));
+    }
+
+    #[test]
+    fn a_c0_mem_mode_moves_the_boot_alias() {
+        use crate::core::space::RamStore;
+
+        const FLASH: u64 = 0x0800_0000;
+        const SRAM: u64 = 0x2000_0000;
+        let s = Arc::new(Syscfg::build_with_boot(
+            Variant::C0,
+            6,
+            0,
+            0x1000,
+            [
+                FLASH, NO_SOURCE, FLASH, SRAM, NO_SOURCE, NO_SOURCE, NO_SOURCE, NO_SOURCE,
+            ],
+        ));
+        let space = Arc::new(AddressSpace::new("mem", 32));
+        {
+            let mut topo = space.topology();
+            topo.map(
+                Arc::new(Region::ram("flash", Arc::new(RamStore::new(0x1000)))) as RegionRef,
+                FLASH,
+            )
+            .unwrap();
+            topo.map(
+                Arc::new(Region::ram("sram", Arc::new(RamStore::new(0x1000)))) as RegionRef,
+                SRAM,
+            )
+            .unwrap();
+            topo.map(Device::region(s.as_ref(), "boot").unwrap(), 0)
+                .unwrap();
+            topo.map(Arc::clone(&s.region), 0x4001_0000).unwrap();
+        }
+        bind_boot(&s, &space);
+        assert_eq!(s.boot_target(), Some(FLASH));
+        let attrs = MemAttrs::DEFAULT;
+        // MEM_MODE = 11, with PA11_RMP beside it: SRAM at zero.
+        space.write(0x4001_0000, Width::U32, 0x0b, attrs).unwrap();
+        assert_eq!(s.boot_target(), Some(SRAM));
+        // 10 is the main flash again (RM0490 §9.1.1).
+        space.write(0x4001_0000, Width::U32, 0x02, attrs).unwrap();
+        assert_eq!(s.boot_target(), Some(FLASH));
+    }
+
+    #[test]
+    fn a_c0_snapshot_round_trips_to_identical_state() {
+        let saved = Syscfg::build(Variant::C0, 6, 0);
+        poke(&saved, 0x00, 0x0010_0018);
+        poke(&saved, 0x18, 1);
+        poke(&saved, 0x3c, 0x0a5);
+        let save = |s: &Syscfg| {
+            let mut shape = MachineShape::new();
+            shape.add_device("syscfg", CLASS_NAME).unwrap();
+            let mut w = StateWriter::new(shape);
+            {
+                let mut chunk = w.chunk("syscfg", CLASS_NAME, STATE_VERSION).unwrap();
+                Device::save(s, &mut chunk).unwrap();
+            }
+            w.to_vec().unwrap()
+        };
+        let bytes = save(&saved);
+        let restored = Syscfg::build(Variant::C0, 6, 0);
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("syscfg", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        Device::load(&restored, &mut chunk.reader()).unwrap();
+        assert_eq!(save(&restored), bytes, "identical state");
+        for offset in [0x00, 0x18, 0x3c] {
+            assert_eq!(peek(&saved, offset), peek(&restored, offset), "{offset:#x}");
+        }
+        // Another variant does not load it.
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("syscfg", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        assert!(Device::load(&Syscfg::build(Variant::Wb, 6, 0), &mut chunk.reader()).is_err());
     }
 }

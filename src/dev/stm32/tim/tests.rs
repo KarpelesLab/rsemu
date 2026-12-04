@@ -2803,3 +2803,82 @@ fn a_counter_read_inside_a_round_is_where_the_core_is_without_a_walk_through_the
     );
     assert!(walked < 100, "{walked} walks for {} reads", 2 * seen.len());
 }
+
+// ---------------------------------------------------------------------------
+// The c0 layout
+// ---------------------------------------------------------------------------
+
+/// A `TIM1` in the C0's register map.
+fn advanced_c0() -> Tim {
+    Tim::with_config(Config {
+        variant: Variant::Advanced,
+        mask: 0xffff,
+        channels: 4,
+        arr_reset: 0,
+        layout: Layout::C0,
+    })
+}
+
+#[test]
+fn the_c0_layout_keeps_dcr_at_0x48_and_stores_ccmr3_to_tisel() {
+    let tim = advanced_c0();
+    assert_eq!(tim.region.len(), REGISTER_BYTES_C0);
+    // DCR and DMAR where an F4 has them: a burst of two from ARR.
+    poke(&tim, 0x48, 11 | (1 << 8));
+    assert_eq!(peek(&tim, OFF_DCR), 11 | (1 << 8));
+    poke(&tim, 0x4c, 1234);
+    poke(&tim, 0x4c, 5678);
+    assert_eq!(peek(&tim, OFF_ARR), 1234);
+    // 0x50 is reserved on a C0, not OR1.
+    poke(&tim, 0x50, 0xffff_ffff);
+    assert_eq!(peek(&tim, 0x50), 0);
+    // CCMR3, CCR5, CCR6, AF1, AF2, TISEL: stored and read back.
+    for i in 0..C0_EXT_COUNT as u64 {
+        poke(&tim, 0x54 + 4 * i, 0x200 + i as u32);
+    }
+    for i in 0..C0_EXT_COUNT as u64 {
+        assert_eq!(peek(&tim, 0x54 + 4 * i), 0x200 + i as u32);
+    }
+    // A burst from DBA = 22 reaches CCR5 (0x58), in this map.
+    poke(&tim, 0x48, 22);
+    poke(&tim, 0x4c, 0xbeef);
+    assert_eq!(peek(&tim, 0x58), 0xbeef);
+    let basic = Tim::new(
+        &Props::new()
+            .with("variant", Value::from("basic"))
+            .with("layout", Value::from("c0")),
+    )
+    .unwrap();
+    assert_eq!(basic.layout(), Layout::C0);
+    poke(&basic, 0x58, 7);
+    assert_eq!(peek(&basic, 0x58), 0, "a basic timer has none of them");
+}
+
+#[test]
+fn a_c0_snapshot_round_trips_to_identical_state() {
+    let saved = advanced_c0();
+    for i in 0..C0_EXT_COUNT as u64 {
+        poke(&saved, 0x54 + 4 * i, 0xa0 + i as u32);
+    }
+    poke(&saved, OFF_PSC, 3);
+    start(&saved);
+    saved.advance_by(17);
+
+    let mut shape = MachineShape::new();
+    shape.add_device("tim1", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("tim1", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let restored = advanced_c0();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("tim1", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    let before = *saved.shared.regs.read();
+    let after = *restored.shared.regs.read();
+    assert_eq!(after, before);
+}

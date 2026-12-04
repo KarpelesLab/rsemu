@@ -99,6 +99,15 @@
 //! does not decode; firmware that leaves them zero, which is the HAL's
 //! default for everything but the U5-only modes, sees no difference.
 //!
+//! # The C0 register map: `layout = "c0"`
+//!
+//! The STM32C0 (and G0) keep the F4's map through `DMAR` at `0x4C`, leave
+//! `0x50` reserved, and put `CCMR3`, `CCR5`, `CCR6`, `AF1`, `AF2` and `TISEL`
+//! at `0x54`–`0x68` (`TIM_TypeDef` in ST CMSIS `stm32c011xx.h`, Apache-2.0;
+//! RM0490 §§19–22). Those six are stored and read back, as the `u5` layout's
+//! are, and a basic timer reads them as zero. `TISEL` and `AF1`/`AF2` pick
+//! which pin or signal an input comes from, which is board wiring here.
+//!
 //! # The digital input filters
 //!
 //! `ICxF` and `ETF` are *N* consecutive samples at a division of `f_DTS`
@@ -268,6 +277,14 @@ const U5_EXT_COUNT: usize = 9;
 const U5_DCR: u64 = 0x3dc;
 /// Where the `u5` layout puts `DMAR`.
 const U5_DMAR: u64 = 0x3e0;
+/// How many bytes the `c0` layout occupies: through `TISEL` at `0x68`.
+pub const REGISTER_BYTES_C0: u64 = 0x6c;
+/// The `c0` layout's first stored-only register, `CCMR3`.
+const C0_EXT_FIRST: u64 = 0x54;
+/// How many stored-only registers the `c0` layout has: `CCMR3` through
+/// `TISEL`.
+const C0_EXT_COUNT: usize = 6;
+
 /// Where the stored-only registers live in this file's internal offset
 /// space: past anything either map decodes, so no `match` arm can collide.
 const INTERNAL_EXT: u64 = 0x1_0000;
@@ -281,6 +298,9 @@ pub enum Layout {
     /// The U5/G4/L5 map: `CCR5`…`OR1` at `0x48`–`0x68`, `DCR`/`DMAR` at
     /// `0x3DC`/`0x3E0`.
     U5,
+    /// The C0/G0 map: the F4's through `DMAR` at `0x4C`, `0x50` reserved,
+    /// then `CCMR3`, `CCR5`, `CCR6`, `AF1`, `AF2`, `TISEL` at `0x54`–`0x68`.
+    C0,
 }
 
 /// The most capture/compare channels any variant has.
@@ -650,6 +670,15 @@ impl Config {
             // past it is a reserved word.
             (Layout::U5, o) if o >= U5_EXT_FIRST => u64::MAX,
             (Layout::U5, o) => o,
+            // `TIM_TypeDef` in `stm32c011xx.h`: the F4's offsets below
+            // `0x50`, which is reserved rather than `OR`.
+            (Layout::C0, o)
+                if (C0_EXT_FIRST..C0_EXT_FIRST + 4 * C0_EXT_COUNT as u64).contains(&o) =>
+            {
+                INTERNAL_EXT + (o - C0_EXT_FIRST)
+            }
+            (Layout::C0, o) if o >= 0x50 => u64::MAX,
+            (Layout::C0, o) => o,
         }
     }
 
@@ -657,6 +686,7 @@ impl Config {
         match self.layout {
             Layout::F4 => REGISTER_BYTES,
             Layout::U5 => REGISTER_BYTES_U5,
+            Layout::C0 => REGISTER_BYTES_C0,
         }
     }
 
@@ -2695,8 +2725,9 @@ impl Tim {
         let width = r.or::<u64>("width", 16)?;
         let channels = r.or::<u64>("channels", variant.default_channels())?;
         let arr_reset = r.or::<u64>("arr-reset", 0)?;
-        let layout = match r.or_enum("layout", "f4", &["f4", "u5"])? {
+        let layout = match r.or_enum("layout", "f4", &["f4", "u5", "c0"])? {
             "u5" => Layout::U5,
+            "c0" => Layout::C0,
             _ => Layout::F4,
         };
         r.finish()?;
@@ -2903,7 +2934,7 @@ impl Device for Tim {
         w.write_bool(regs.down)?;
         // The `u5` layout's stored-only words, on that layout alone: it is a
         // construction property, so an `f4` chunk is what it always was.
-        if self.shared.cfg.layout == Layout::U5 {
+        if self.shared.cfg.layout != Layout::F4 {
             for value in regs.ext {
                 w.write_u32(value)?;
             }
@@ -2960,7 +2991,7 @@ impl Device for Tim {
         regs.trgi = r.read_bool()?;
         regs.trgo_pulses = r.read_u32()?;
         regs.down = r.read_bool()?;
-        if self.shared.cfg.layout == Layout::U5 {
+        if self.shared.cfg.layout != Layout::F4 {
             for slot in &mut regs.ext {
                 *slot = r.read_u32()?;
             }
@@ -3379,8 +3410,9 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "layout",
             kind: ValueKind::Str,
             required: false,
-            summary: "register map: \"f4\" (default; F4/F7/L4) or \"u5\" (CCR5..OR1 at \
-                      0x48-0x68, DCR/DMAR at 0x3DC/0x3E0)",
+            summary: "register map: \"f4\" (default; F4/F7/L4), \"u5\" (CCR5..OR1 at \
+                      0x48-0x68, DCR/DMAR at 0x3DC/0x3E0) or \"c0\" (the F4's through DMAR, \
+                      CCMR3..TISEL at 0x54-0x68)",
         },
     ],
     construct: |props| Ok(Box::new(Tim::new(props)?)),
@@ -3412,7 +3444,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("width", ValueKind::Uint).range(16, 32))
         .prop(PropSchema::new("channels", ValueKind::Uint).range(0, MAX_CHANNELS as u64))
         .prop(PropSchema::new("arr-reset", ValueKind::Uint).range(0, u64::from(u32::MAX)))
-        .prop(PropSchema::new("layout", ValueKind::Str).values(&["f4", "u5"]))
+        .prop(PropSchema::new("layout", ValueKind::Str).values(&["f4", "u5", "c0"]))
         .region("")
         .region("regs")
         // An M-profile board wires these straight to the core, with the vector
