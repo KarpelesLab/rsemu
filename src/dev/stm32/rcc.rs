@@ -273,6 +273,40 @@
 //! * The reset-cause inputs and `RMVF` are the U5's: `oblrst` … `lpwrrst` at
 //!   `CSR[31:25]`, `RMVF` at 23; `CSR` comes up `0x0c00_0000` (pin + BOR).
 //!
+//! # The C0 variant
+//!
+//! `variant = "c0"` is RM0490 Rev 6 §6 for the STM32C011/C031, with every
+//! offset and bit from `RCC_TypeDef` and `RCC_*_Pos` in ST CMSIS
+//! `stm32c011xx.h` (Apache-2.0, cmsis-device-c0 v1.4.1). The smallest tree
+//! of the five:
+//!
+//! * **One RC and no PLL.** `HSI48` divided by `CR.HSIDIV[13:11]` (÷1 … ÷128)
+//!   is `HSISYS`, and `CR` resets to `0x0000_1540`: on, ready, ÷4 — the part
+//!   starts at 12 MHz. Write `hsi = 48000000`; the RC, not the optional HSE,
+//!   is the reference every output is rated against, so a board's root `osc`
+//!   is the 48 MHz RC.
+//! * **`CFGR` is drawn differently**: `SW[2:0]` with `SWS[5:3]` (000 HSISYS,
+//!   001 HSE, 011 LSI, 100 LSE; 010 is the C071's HSIUSB48 and is refused),
+//!   `HPRE[11:8]` with the usual table, and **one** APB prescaler,
+//!   `PPRE[14:12]`, which [`ClockOutput::PCLK1`] and [`ClockOutput::PCLK2`]
+//!   both follow, as do both timer clocks (×2 unless `PPRE` is ÷1).
+//! * Four ready bits: HSI48 (`CR` 8→10) and HSE (16→17); the LSE in `CSR1`
+//!   (0→1) and the LSI in `CSR2` (0→1). `CIFR` has `LSIRDYF` 0, `LSERDYF` 1,
+//!   `HSIRDYF` 3, `HSERDYF` 4, `CSSF` 8, `LSECSSF` 9.
+//! * `CSR1` is where an L4 has `BDCR`, bit for bit: `RTCSEL[9:8]`,
+//!   `RTCEN` 15 and `RTCRST` 16 drive the `rtcen` and `bdrst` pins.
+//! * Gate banks `iopen<n>`/`ioprst<n>` (`IOPENR` `+0x34`, `IOPRSTR` `+0x24`),
+//!   `ahb1en<n>`/`ahb1rst<n>` (`AHBENR` `+0x38`, `AHBRSTR` `+0x28`),
+//!   `apb1en<n>`/`apb1rst<n>` (`APBENR1` `+0x3c`, `APBRSTR1` `+0x2c`) and
+//!   `apb2en<n>`/`apb2rst<n>` (`APBENR2` `+0x40`, `APBRSTR2` `+0x30`).
+//!   `AHBENR` resets to `0x100`, the flash; the Sleep/Stop gate words to
+//!   §6.4.16–§6.4.19's values, as storage.
+//! * Reset causes at `CSR2[31:25]` — `oblrst`, `pinrst`, `borrst` (the C0
+//!   calls it `PWRRSTF`), `sftrst`, `iwdgrst`, `wwdgrst`, `lpwrrst` — and
+//!   `RMVF` at 23.
+//! * `HSIKERDIV`, `CCIPR` and the MCO selectors are storage: the kernel-clock
+//!   muxes they feed have no consumer here.
+//!
 //! # Known deviations
 //!
 //! * The `*LPENR` (F4) and `*SMENR` (L4) low-power gate registers are storage
@@ -343,7 +377,7 @@ use crate::core::device::{
     Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use crate::core::error::{BusError, Error, Result};
-use crate::core::props::{Props, ValueKind};
+use crate::core::props::{Props, Value, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
@@ -589,6 +623,11 @@ pub enum Variant {
     /// (CPU2's and the shared bus's prescalers) and CPU2's gate banks from
     /// `+0x148`.
     WB,
+    /// RM0490's STM32C0 map: one 48 MHz RC (`HSI48`) divided by
+    /// `CR.HSIDIV` into `HSISYS`, no PLL and no MSI, a single APB, the gate
+    /// banks `IOPENR`/`AHBENR`/`APBENR1`/`APBENR2`, and the RTC and LSE
+    /// controls in `CSR1` where the other families have `BDCR`.
+    C0,
 }
 
 impl Variant {
@@ -600,6 +639,7 @@ impl Variant {
             Variant::L4 => "l4",
             Variant::U5 => "u5",
             Variant::WB => "wb",
+            Variant::C0 => "c0",
         }
     }
 
@@ -617,6 +657,9 @@ impl Variant {
             // Through `C2APB3SMENR` at `+0x184` (ST CMSIS `stm32wb55xx.h`,
             // `RCC_TypeDef`).
             Variant::WB => 0x188,
+            // Through `CSR2` at `+0x60` (RM0490 Table 31; ST CMSIS
+            // `stm32c011xx.h`, `RCC_TypeDef`).
+            Variant::C0 => 0x64,
         }
     }
 
@@ -626,6 +669,7 @@ impl Variant {
             Variant::L4 => &L4,
             Variant::U5 => &U5,
             Variant::WB => &WB,
+            Variant::C0 => &C0,
         }
     }
 
@@ -637,6 +681,7 @@ impl Variant {
             // The WB's `CSR[31:25]` is the U5's, flag for flag
             // (`RCC_CSR_OBLRSTF_Pos` … `RCC_CSR_LPWRRSTF_Pos`).
             Variant::U5 | Variant::WB => U5_CAUSES,
+            Variant::C0 => C0_CAUSES,
         }
     }
 }
@@ -867,6 +912,8 @@ struct Layout {
 /// prefix starts with an `a`, so a `c2…` pin can never be read as one and
 /// `c2ahb1en3` and `ahb1en3` cannot be confused.
 const ALL_BANKS: &[&str] = &[
+    "iopen",
+    "ioprst",
     "ahb1en",
     "ahb2en",
     "ahb2enb",
@@ -1584,6 +1631,121 @@ static WB: Layout = Layout {
     reset_values: WB_RESET_VALUES,
 };
 
+// -- the C0 map (RM0490 §6.4; ST CMSIS `stm32c011xx.h`, `RCC_TypeDef`) --------
+
+/// `RCC_CR` on a C0.
+const C0_CR: u64 = 0x00;
+/// `RCC_CFGR`: `SW[2:0]`, `SWS[5:3]`, `HPRE[11:8]`, `PPRE[14:12]`.
+const C0_CFGR: u64 = 0x08;
+/// `RCC_CSR1`: the LSE, `RTCSEL`, `RTCEN` and `RTCRST` — the bits an L4
+/// keeps in `BDCR`, at the same positions.
+const C0_CSR1: u64 = 0x5c;
+/// `RCC_CSR2`: the LSI and the reset flags.
+const C0_CSR2: u64 = 0x60;
+/// `CR.HSIDIV[13:11]`: `HSISYS = HSI48 / 2^HSIDIV` (RM0490 §6.4.1).
+const C0_CR_HSIDIV_SHIFT: u32 = 11;
+/// Where `CFGR.SWS` sits on a C0: three bits at `[5:3]`, not two at `[3:2]`.
+const C0_CFGR_SWS: u32 = 0x7 << 3;
+
+/// The flag bits a C0's `CIFR` has: `LSIRDYF` 0, `LSERDYF` 1, `HSIRDYF` 3,
+/// `HSERDYF` 4, `CSSF` 8, `LSECSSF` 9 (`RCC_CIFR_*` in `stm32c011xx.h`).
+const C0_FLAGS: u32 = 0x31b;
+
+static C0_ENABLE: &[Bank] = &[
+    bank("iopen", 0x34),
+    bank("ahb1en", 0x38),
+    bank("apb1en", 0x3c),
+    bank("apb2en", 0x40),
+];
+
+static C0_RESET_BANKS: &[Bank] = &[
+    bank("ioprst", 0x24),
+    bank("ahb1rst", 0x28),
+    bank("apb1rst", 0x2c),
+    bank("apb2rst", 0x30),
+];
+
+static C0_READY: &[ReadyBit] = &[
+    // `HSION` 8, `HSIRDY` 10 — the L4's positions, for the 48 MHz RC.
+    ready(C0_CR, 8, 10, 3, Osc::Hsi),
+    ready(C0_CR, 16, 17, 4, Osc::Hse),
+    ready(C0_CSR1, 0, 1, 1, Osc::Lse),
+    ready(C0_CSR2, 0, 1, 0, Osc::Lsi),
+];
+
+static C0_RESET_VALUES: &[(u64, u32)] = &[
+    // `CR`: "Power-on reset value: 0x0000 1540" — HSION, HSIRDY,
+    // `HSIDIV` = 010 (÷4, so the part starts at 12 MHz) and `HSIKERDIV` =
+    // 010 (÷3) (RM0490 §6.4.1).
+    (C0_CR, 0x0000_1540),
+    // `ICSCR`: "0x0000 40XX", `HSITRIM` = 0x40; the factory `HSICAL` reads
+    // zero, as the other variants' trims do.
+    (0x04, 0x0000_4000),
+    // `AHBENR`: "Reset value: 0x0000 0100" — the flash interface (§6.4.13).
+    (0x38, 0x0000_0100),
+    // The Sleep/Stop gates, §6.4.16–§6.4.19: storage here, as on the L4.
+    (0x44, 0x0000_002f),
+    (0x48, 0x0000_1301),
+    (0x4c, 0x186f_7c03),
+    (0x50, 0x0017_d801),
+    // `CSR2`: "0xXX00 0000"; a power-on leaves the power and pin flags, the
+    // value the other variants come up with.
+    (C0_CSR2, 0x0c00_0000),
+];
+
+static C0_CAUSES: &[ResetCause] = &[
+    ResetCause {
+        pin: "oblrst",
+        bit: 25,
+    },
+    ResetCause {
+        pin: "pinrst",
+        bit: 26,
+    },
+    // `PWRRSTF`, "BOR or POR/PDR": the brown-out pin, with its rule that the
+    // supply returning takes every other flag with it.
+    ResetCause {
+        pin: "borrst",
+        bit: 27,
+    },
+    ResetCause {
+        pin: "sftrst",
+        bit: 28,
+    },
+    ResetCause {
+        pin: "iwdgrst",
+        bit: 29,
+    },
+    ResetCause {
+        pin: "wwdgrst",
+        bit: 30,
+    },
+    ResetCause {
+        pin: "lpwrrst",
+        bit: 31,
+    },
+];
+
+static C0: Layout = Layout {
+    cr: C0_CR,
+    cfgr: C0_CFGR,
+    // No PLL: `pll` answers zero before it would read this.
+    pllcfgr: 0x0c,
+    bdcr: C0_CSR1,
+    csr: C0_CSR2,
+    rmvf: 23,
+    enable: C0_ENABLE,
+    reset: C0_RESET_BANKS,
+    ready: C0_READY,
+    interrupts: Interrupts::Three {
+        cier: 0x18,
+        cifr: 0x1c,
+        cicr: 0x20,
+        flags: C0_FLAGS,
+    },
+    reset_values: C0_RESET_VALUES,
+};
+
 // ---------------------------------------------------------------------------
 // The declared source frequencies
 // ---------------------------------------------------------------------------
@@ -1869,8 +2031,13 @@ impl Registers {
                 fired = true;
                 state.switch_at = NO_DEADLINE;
                 let sws = state.switch_to;
+                let c0 = self.variant == Variant::C0;
                 let cfgr = state.word_mut(self.layout.cfgr);
-                *cfgr = (*cfgr & !0b1100) | (sws << 2);
+                *cfgr = if c0 {
+                    (*cfgr & !C0_CFGR_SWS) | (sws << 3)
+                } else {
+                    (*cfgr & !0b1100) | (sws << 2)
+                };
             }
             if state.presc_at <= tick {
                 // "Set by hardware when the prescaler value is applied": every
@@ -2152,6 +2319,8 @@ impl Registers {
                 };
                 (sys, out48)
             }
+            // A C0 has no PLL (RM0490 §6.2).
+            Variant::C0 => (zero, zero),
         }
     }
 
@@ -2186,7 +2355,9 @@ impl Registers {
                         .unwrap_or(zero)
                 }
             }
-            (3, Variant::L4 | Variant::U5 | Variant::WB) => self
+            // A C0's `CSR1.RTCSEL` = 11 is "HSE clock divided by 32" too
+            // (RM0490 §6.4.22).
+            (3, Variant::L4 | Variant::U5 | Variant::WB | Variant::C0) => self
                 .source_hz(state, Osc::Hse)
                 .checked_scale(1, 32)
                 .unwrap_or(zero),
@@ -2202,8 +2373,23 @@ impl Registers {
         // `SWS`, not `SW`: what the system is *running on* is what the
         // hardware answers with, and the two differ for one tick after a
         // switch.
-        let sws = (cfgr >> 2) & 0x3;
+        let sws = if self.variant == Variant::C0 {
+            (cfgr >> 3) & 0x7
+        } else {
+            (cfgr >> 2) & 0x3
+        };
         let sysclk = match (self.variant, sws) {
+            // RM0490 §6.4.3: 000 HSISYS — HSI48 divided by `CR.HSIDIV` —
+            // 001 HSE, 011 LSI, 100 LSE.
+            (Variant::C0, 0) => {
+                let div = 1u64 << ((state.word(C0_CR) >> C0_CR_HSIDIV_SHIFT) & 0x7);
+                self.source_hz(state, Osc::Hsi)
+                    .checked_scale(1, div)
+                    .unwrap_or(zero)
+            }
+            (Variant::C0, 1) => self.source_hz(state, Osc::Hse),
+            (Variant::C0, 3) => self.source_hz(state, Osc::Lsi),
+            (Variant::C0, 4) => self.source_hz(state, Osc::Lse),
             // RM0090 §7.3.3: 00 HSI, 01 HSE, 10 PLL.
             (Variant::F4, 0) => self.source_hz(state, Osc::Hsi),
             (Variant::F4, 1) => self.source_hz(state, Osc::Hse),
@@ -2238,6 +2424,12 @@ impl Registers {
                     (cfgr2 >> 8) & 0x7,
                     (state.word(U5_CFGR3) >> 4) & 0x7,
                 )
+            }
+            // RM0490 §6.4.3: HPRE[11:8], and one APB prescaler, PPRE[14:12],
+            // which both APB outputs follow — the part has one APB.
+            Variant::C0 => {
+                let ppre = (cfgr >> 12) & 0x7;
+                ((cfgr >> 8) & 0xf, ppre, ppre, 0)
             }
         };
 
@@ -2356,7 +2548,13 @@ impl Registers {
         if outputs.is_empty() {
             return;
         }
-        let reference = Rational::integer(self.freq.hse);
+        // A C0's tree hangs off its 48 MHz RC, not off a crystal: HSE is an
+        // option a board may not fit, and `SYSCLK`'s reset source is HSISYS.
+        let reference = Rational::integer(if self.variant == Variant::C0 {
+            self.freq.hsi
+        } else {
+            self.freq.hse
+        });
         if reference.is_zero() {
             return;
         }
@@ -2456,7 +2654,11 @@ impl Registers {
         }
         if offset == self.layout.cfgr {
             // `SWS` answers `SW`; it is never written.
-            mask |= 0b1100;
+            mask |= if self.variant == Variant::C0 {
+                C0_CFGR_SWS
+            } else {
+                0b1100
+            };
         }
         if offset == self.layout.csr {
             // The reset flags, which only `RMVF` clears.
@@ -2672,12 +2874,18 @@ impl Registers {
     /// before switching — which is every vendor sequence — never notices.
     fn arm_switch(&self, state: &mut State, before: u32) {
         let cfgr = state.word(self.layout.cfgr);
-        let requested = cfgr & 0x3;
-        let previous = before & 0x3;
+        // `SW` is three bits on a C0 and two everywhere else.
+        let sw = if self.variant == Variant::C0 { 0x7 } else { 0x3 };
+        let requested = cfgr & sw;
+        let previous = before & sw;
         if requested == previous {
             return;
         }
         let osc = match (self.variant, requested) {
+            (Variant::C0, 0) => Osc::Hsi,
+            (Variant::C0, 1) => Osc::Hse,
+            (Variant::C0, 3) => Osc::Lsi,
+            (Variant::C0, 4) => Osc::Lse,
             (Variant::F4, 0) => Osc::Hsi,
             (Variant::F4, 1) => Osc::Hse,
             (Variant::F4, 2) => Osc::Pll,
@@ -2685,14 +2893,15 @@ impl Registers {
             (Variant::L4 | Variant::U5 | Variant::WB, 1) => Osc::Hsi,
             (Variant::L4 | Variant::U5 | Variant::WB, 2) => Osc::Hse,
             (Variant::L4 | Variant::U5 | Variant::WB, 3) => Osc::Pll,
-            // An F4's `SW = 11` is reserved.
+            // An F4's `SW = 11` is reserved, and so are a C0's 010, 101,
+            // 110 and 111 (010 is the C071's HSIUSB48).
             _ => {
-                *state.word_mut(self.layout.cfgr) = (cfgr & !0x3) | previous;
+                *state.word_mut(self.layout.cfgr) = (cfgr & !sw) | previous;
                 return;
             }
         };
         if !self.osc_ready(state, osc) {
-            *state.word_mut(self.layout.cfgr) = (cfgr & !0x3) | previous;
+            *state.word_mut(self.layout.cfgr) = (cfgr & !sw) | previous;
             return;
         }
         state.switch_at = state.tick.saturating_add(1);
@@ -2866,10 +3075,11 @@ impl Rcc {
     /// one this class does not know was given.
     pub fn new(props: &Props) -> Result<Rcc> {
         let mut r = props.reader();
-        let variant = match r.or_enum("variant", "f4", &["f4", "l4", "u5", "wb"])? {
+        let variant = match r.or_enum("variant", "f4", &["f4", "l4", "u5", "wb", "c0"])? {
             "l4" => Variant::L4,
             "u5" => Variant::U5,
             "wb" => Variant::WB,
+            "c0" => Variant::C0,
             _ => Variant::F4,
         };
         let defaults = Frequencies::default();
@@ -2882,8 +3092,15 @@ impl Rcc {
         let ready_delay = r.or("ready-delay", DEFAULT_READY_DELAY)?;
         let mut named: Vec<(ClockOutput, String)> = Vec::new();
         for (out, prop) in OUTPUT_TREE {
-            if let Some(name) = r.optional_str(prop)? {
-                named.push((*out, String::from(name)));
+            // A quoted name or a link: the link is what a `template` writes,
+            // because it resolves inside the instance (`PropSchema::or_link`).
+            let name = if let Some(Value::Link(_)) = props.get(prop) {
+                r.optional_link(prop)?.map(|l| String::from(l.as_str()))
+            } else {
+                r.optional_str(prop)?.map(String::from)
+            };
+            if let Some(name) = name {
+                named.push((*out, name));
             }
         }
         let system_reset = r.or("system-reset", false)?;
@@ -3225,8 +3442,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "variant",
             kind: ValueKind::Str,
             required: false,
-            summary: "which register layout: \"f4\" (RM0090), \"l4\" (RM0351), \"u5\" (RM0456) \
-                      or \"wb\" (RM0434)",
+            summary: "which register layout: \"f4\" (RM0090), \"l4\" (RM0351), \"u5\" (RM0456), \
+                      \"wb\" (RM0434) or \"c0\" (RM0490)",
         },
         PropertySpec {
             name: "hse",
@@ -3352,7 +3569,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "u5", "wb"]))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "u5", "wb", "c0"]))
         .prop(PropSchema::new("hse", ValueKind::Uint))
         .prop(PropSchema::new("hsi", ValueKind::Uint))
         .prop(PropSchema::new("lse", ValueKind::Uint))
@@ -3369,7 +3586,7 @@ pub fn schema() -> ClassSchema {
         .port(SMPSEN_PIN, PortDir::In);
     // The driven clock outputs, from the one table that says what they are.
     for (_, prop) in OUTPUT_TREE {
-        schema = schema.prop(PropSchema::new(*prop, ValueKind::Str));
+        schema = schema.prop(PropSchema::new(*prop, ValueKind::Str).or_link());
     }
     // The union of both layouts' pins: a `wire` to one this variant does not
     // have is refused by the device, which is where the variant is known.

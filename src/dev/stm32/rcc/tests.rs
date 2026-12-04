@@ -2197,3 +2197,292 @@ fn a_brown_out_leaves_borrstf_and_pinrstf_alone() {
     Device::reset(&rcc, ResetKind::Wake);
     assert_eq!(peek(&rcc, wb::CSR) >> 24, 0x0c);
 }
+
+// ---------------------------------------------------------------------------
+// The C0 (RM0490 §6.4; `RCC_*` in ST CMSIS `stm32c011xx.h`)
+// ---------------------------------------------------------------------------
+
+mod c0 {
+    use super::*;
+
+    pub(super) const CR: u64 = 0x00;
+    pub(super) const CFGR: u64 = 0x08;
+    pub(super) const CIER: u64 = 0x18;
+    pub(super) const CIFR: u64 = 0x1c;
+    pub(super) const CICR: u64 = 0x20;
+    pub(super) const IOPENR: u64 = 0x34;
+    pub(super) const APBENR2: u64 = 0x40;
+    pub(super) const CSR1: u64 = 0x5c;
+    pub(super) const CSR2: u64 = 0x60;
+
+    pub(super) const CR_HSEON: u32 = 1 << 16;
+    pub(super) const CR_HSERDY: u32 = 1 << 17;
+
+    /// A C0 as the board builds it: no HSE fitted, the 48 MHz RC.
+    pub(super) fn rcc() -> Rcc {
+        Rcc::with_config(
+            Variant::C0,
+            Frequencies {
+                hse: 0,
+                hsi: 48_000_000,
+                ..Frequencies::default()
+            },
+            DELAY,
+        )
+    }
+}
+
+#[test]
+fn a_c0_boots_on_hsisys_at_12mhz() {
+    let rcc = c0::rcc();
+    for (name, reg, value) in [
+        // RM0490 §6.4.1: "Power-on reset value: 0x0000 1540".
+        ("CR", c0::CR, 0x0000_1540),
+        ("ICSCR", 0x04, 0x0000_4000),
+        ("CFGR", c0::CFGR, 0),
+        ("AHBENR", 0x38, 0x0000_0100),
+        ("IOPSMENR", 0x44, 0x0000_002f),
+        ("AHBSMENR", 0x48, 0x0000_1301),
+        ("APBSMENR1", 0x4c, 0x186f_7c03),
+        ("APBSMENR2", 0x50, 0x0017_d801),
+        ("CSR2", c0::CSR2, 0x0c00_0000),
+    ] {
+        assert_eq!(peek(&rcc, reg), value, "{name}");
+    }
+    let clocks = rcc.clocks();
+    for out in [
+        ClockOutput::SYSCLK,
+        ClockOutput::HCLK,
+        ClockOutput::PCLK1,
+        ClockOutput::PCLK2,
+        ClockOutput::TIMCLK1,
+        ClockOutput::TIMCLK2,
+    ] {
+        assert_eq!(clocks.rate(out), Rational::integer(12_000_000), "{out}");
+    }
+    assert_eq!(
+        Device::region(&rcc, "").map(|r| r.len()),
+        Some(0x64),
+        "through CSR2"
+    );
+}
+
+#[test]
+fn the_c0_hsidiv_and_one_apb_prescaler_set_the_tree() {
+    let rcc = c0::rcc();
+    // HSIDIV = 000: 48 MHz. HPRE = 1000 (÷2), PPRE = 100 (÷2).
+    poke(&rcc, c0::CR, 0x0000_0140);
+    poke(&rcc, c0::CFGR, (0x8 << 8) | (0x4 << 12));
+    let clocks = rcc.clocks();
+    assert_eq!(
+        clocks.rate(ClockOutput::SYSCLK),
+        Rational::integer(48_000_000)
+    );
+    assert_eq!(clocks.rate(ClockOutput::HCLK), Rational::integer(24_000_000));
+    for out in [ClockOutput::PCLK1, ClockOutput::PCLK2] {
+        assert_eq!(clocks.rate(out), Rational::integer(12_000_000), "{out}");
+    }
+    // The timers count PCLK doubled when the APB is divided (RM0490 §6.2).
+    for out in [ClockOutput::TIMCLK1, ClockOutput::TIMCLK2] {
+        assert_eq!(clocks.rate(out), Rational::integer(24_000_000), "{out}");
+    }
+    assert!(clocks.rate(ClockOutput::PLL48).is_zero(), "no PLL on a C0");
+}
+
+#[test]
+fn a_c0_switch_moves_sws_at_bits_5_to_3() {
+    let rcc = c0::rcc();
+    // LSI is off, so `SW = 011` is refused and `SW` keeps 000.
+    poke(&rcc, c0::CFGR, 0b011);
+    assert_eq!(peek(&rcc, c0::CFGR) & 0x3f, 0);
+    // Start the LSI (`CSR2.LSION`), then switch: `SWS` follows a tick later.
+    poke(&rcc, c0::CSR2, 1);
+    tick(&rcc, DELAY);
+    assert_ne!(peek(&rcc, c0::CSR2) & 0b10, 0, "LSIRDY");
+    poke(&rcc, c0::CFGR, 0b011);
+    tick(&rcc, 1);
+    assert_eq!(peek(&rcc, c0::CFGR) & 0x3f, 0b011_011, "SWS = SW = LSI");
+    assert_eq!(
+        rcc.clocks().rate(ClockOutput::SYSCLK),
+        Rational::integer(32_000)
+    );
+    // A write cannot set `SWS` itself, and 010 (the C071's HSIUSB48) is
+    // reserved here.
+    poke(&rcc, c0::CFGR, 0b111_010);
+    assert_eq!(peek(&rcc, c0::CFGR) & 0x3f, 0b011_011);
+}
+
+#[test]
+fn a_c0_with_no_crystal_never_readies_its_hse() {
+    let rcc = c0::rcc();
+    poke(&rcc, c0::CIER, 1 << 4);
+    poke(&rcc, c0::CR, 0x1540 | c0::CR_HSEON);
+    tick(&rcc, 10 * DELAY);
+    assert_eq!(peek(&rcc, c0::CR) & c0::CR_HSERDY, 0);
+    poke(&rcc, c0::CFGR, 0b001);
+    assert_eq!(peek(&rcc, c0::CFGR) & 0x7, 0, "HSE refused");
+    // With a crystal it comes, and raises `HSERDYF` (bit 4) under its enable.
+    let fitted = Rcc::with_config(
+        Variant::C0,
+        Frequencies {
+            hse: 24_000_000,
+            hsi: 48_000_000,
+            ..Frequencies::default()
+        },
+        DELAY,
+    );
+    poke(&fitted, c0::CIER, 1 << 4);
+    poke(&fitted, c0::CR, 0x1540 | c0::CR_HSEON);
+    tick(&fitted, DELAY);
+    assert_ne!(peek(&fitted, c0::CR) & c0::CR_HSERDY, 0);
+    assert_eq!(peek(&fitted, c0::CIFR), 1 << 4);
+    poke(&fitted, c0::CICR, 1 << 4);
+    assert_eq!(peek(&fitted, c0::CIFR), 0);
+}
+
+#[test]
+fn the_c0_gate_banks_are_where_the_header_puts_them() {
+    let rcc = c0::rcc();
+    for (bank, reg, bit) in [
+        ("iopen", c0::IOPENR, 0),
+        ("ahb1en", 0x38, 12),
+        ("apb1en", 0x3c, 21),
+        ("apb2en", c0::APBENR2, 14),
+        ("ioprst", 0x24, 5),
+        ("ahb1rst", 0x28, 0),
+        ("apb1rst", 0x2c, 1),
+        ("apb2rst", 0x30, 11),
+    ] {
+        let pin = format!("{bank}{bit}");
+        let (_w, source, probe) = probe();
+        Device::connect(&rcc, &pin, source).unwrap_or_else(|e| panic!("{pin}: {e}"));
+        poke(&rcc, reg, 0);
+        assert!(!probe.is_high(), "{pin} low with its bit clear");
+        poke(&rcc, reg, 1 << bit);
+        assert!(probe.is_high(), "{pin} follows its bit");
+    }
+    let (_w, source, _probe) = probe();
+    assert!(
+        Device::connect(&rcc, "apb1enb0", source).is_err(),
+        "a C0 has no second APB1 word"
+    );
+}
+
+#[test]
+fn the_c0_rtc_and_lse_live_in_csr1() {
+    let rcc = c0::rcc();
+    let (_w, source, rtcen) = probe();
+    Device::connect(&rcc, RTCEN_PIN, source).unwrap();
+    // LSEON, then RTCSEL = LSE and RTCEN.
+    poke(&rcc, c0::CSR1, 1);
+    tick(&rcc, DELAY);
+    assert_ne!(peek(&rcc, c0::CSR1) & 0b10, 0, "LSERDY");
+    poke(&rcc, c0::CSR1, 1 | (1 << 8) | (1 << 15));
+    assert!(rtcen.is_high());
+    assert_eq!(
+        rcc.clocks().rate(ClockOutput::RTCCLK),
+        Rational::integer(32_768)
+    );
+}
+
+#[test]
+fn the_c0_reset_flags_and_rmvf() {
+    let rcc = c0::rcc();
+    let src = WireId::new(1);
+    let sft = Device::sink(&rcc, "sftrst", &[src]).expect("sftrst");
+    sft.sink.set_level(src, sft.line, Level::High);
+    assert_eq!(peek(&rcc, c0::CSR2) >> 24, 0x1c, "PWR | PIN | SFT");
+    assert!(Device::sink(&rcc, "fwrst", &[src]).is_none(), "no firewall");
+    poke(&rcc, c0::CSR2, 1 << 23);
+    assert_eq!(peek(&rcc, c0::CSR2) >> 24, 0, "RMVF clears them all");
+}
+
+#[test]
+fn a_c0_snapshot_round_trips_to_identical_state() {
+    let saved = c0::rcc();
+    poke(&saved, c0::CR, 0x0000_0940);
+    poke(&saved, c0::CFGR, 0x9 << 8);
+    poke(&saved, c0::IOPENR, 0x23);
+    // Mid-transition: the LSI is starting.
+    poke(&saved, c0::CSR2, 1);
+
+    let mut shape = MachineShape::new();
+    shape.add_device("rcc", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("rcc", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+
+    let restored = c0::rcc();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("rcc", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+
+    let words = Variant::C0.register_bytes() / 4;
+    let before: Vec<u32> = (0..words).map(|i| peek_debug(&saved, i * 4)).collect();
+    let after: Vec<u32> = (0..words).map(|i| peek_debug(&restored, i * 4)).collect();
+    assert_eq!(before, after);
+    let held = *saved.regs.state.lock();
+    assert_eq!(held, *restored.regs.state.lock());
+    assert_eq!(
+        restored.clocks().rate(ClockOutput::HCLK),
+        Rational::integer(6_000_000),
+        "HSIDIV ÷2, HPRE ÷4"
+    );
+    tick(&restored, DELAY);
+    assert_ne!(peek(&restored, c0::CSR2) & 0b10, 0, "the LSI still arrives");
+}
+
+#[test]
+fn the_c0_drives_its_domains_against_the_48mhz_rc() {
+    let rcc = Rcc::with_outputs(
+        Variant::C0,
+        Frequencies {
+            hse: 0,
+            hsi: 48_000_000,
+            ..Frequencies::default()
+        },
+        DELAY,
+        alloc::vec![(ClockOutput::SYSCLK, String::from("sysclk"))],
+    );
+    let mut forest = crate::core::clock::ClockForest::new();
+    let hsi = forest
+        .add_oscillator("hsi48", Rational::integer(48_000_000))
+        .unwrap();
+    let sys = forest.add_domain("sysclk", hsi, 1, 4).unwrap();
+    *rcc.regs.domains.lock() = alloc::vec![(ClockOutput::SYSCLK, sys)];
+    let control = Arc::new(ClockControl::new());
+    Device::attach_clock_control(&rcc, Arc::clone(&control));
+    let batch = control.take();
+    assert_eq!(batch[0].ratio(), Rational::new(1, 4).unwrap(), "12 MHz");
+    poke(&rcc, c0::CR, 0x0000_0140);
+    let batch = control.take();
+    assert_eq!(batch[0].ratio(), Rational::integer(1), "48 MHz");
+}
+
+#[test]
+fn an_rcc_output_may_be_a_link() {
+    // What a `template` writes: `sysclk = sysclk`, resolved to the
+    // instance's own object and handed over as a link.
+    let props = Props::new()
+        .with("variant", Value::from("c0"))
+        .with("hsi", Value::from(48_000_000u64))
+        .with(
+            "sysclk",
+            Value::Link(crate::core::props::Link::new("main.sysclk").unwrap()),
+        )
+        .with("hclk", Value::from("hclk"));
+    let rcc = Rcc::new(&props).unwrap();
+    assert_eq!(rcc.variant(), Variant::C0);
+    assert_eq!(
+        rcc.regs.named,
+        alloc::vec![
+            (ClockOutput::SYSCLK, String::from("main.sysclk")),
+            (ClockOutput::HCLK, String::from("hclk")),
+        ]
+    );
+}
