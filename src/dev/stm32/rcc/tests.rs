@@ -1436,6 +1436,51 @@ fn an_l4_resets_with_the_flash_clock_on_and_every_sleep_enable_set() {
     assert_eq!(peek(&rcc, 0x68), 0x0001_1303);
 }
 
+#[test]
+fn an_l49_resets_with_its_own_values_and_has_an_hsi48() {
+    // RM0351 Rev 11 §6.4.19 and §6.4.22–§6.4.26, the "for STM32L49x/L4Ax
+    // devices" rows; §6.4.31 for `CRRCR`; §6.4.6 for `HSI48RDYF` at 10.
+    const CRRCR: u64 = 0x98;
+    const CIER: u64 = 0x18;
+    const CIFR: u64 = 0x1c;
+    let rcc = Rcc::with_config(Variant::L49, Frequencies::default(), DELAY);
+    for (offset, value) in [
+        (0x48, 0x0000_0100),
+        (0x58, 0x0000_0400),
+        (0x68, 0x0003_1303),
+        (0x6c, 0x0007_73ff),
+        (0x70, 0x0000_0101),
+        (0x78, 0xf7fe_ce3f),
+        (0x7c, 0x0000_0027),
+        (0x80, 0x0167_7c01),
+    ] {
+        assert_eq!(peek(&rcc, offset), value, "reset value at {offset:#x}");
+    }
+    assert_eq!(
+        peek(&rcc, CR) & 0xff,
+        0x63,
+        "it boots on the MSI as an L47x"
+    );
+
+    poke(&rcc, CIER, 1 << 10);
+    poke(&rcc, CRRCR, 1);
+    assert_eq!(peek(&rcc, CRRCR) & 2, 0, "not ready on the next read");
+    tick(&rcc, DELAY);
+    assert_eq!(peek(&rcc, CRRCR) & 3, 3, "HSI48ON | HSI48RDY");
+    assert_eq!(peek(&rcc, CIFR) & (1 << 10), 1 << 10, "HSI48RDYF");
+    poke(&rcc, CRRCR, 0);
+    assert_eq!(peek(&rcc, CRRCR) & 2, 0, "and off with HSI48ON");
+
+    // An L47x has no HSI48: the bit is storage there and nothing answers.
+    let l47 = l4();
+    poke(&l47, CRRCR, 1);
+    tick(&l47, DELAY);
+    assert_eq!(peek(&l47, CRRCR) & 2, 0);
+
+    let props = Props::new().with("variant", Value::from("l49"));
+    assert_eq!(Rcc::new(&props).unwrap().variant(), Variant::L49);
+}
+
 // ---------------------------------------------------------------------------
 // The WB (RM0434; ST CMSIS `stm32wb55xx.h`, `RCC_TypeDef`; reset values from
 // ST's `STM32WB55_CM4.svd`)
