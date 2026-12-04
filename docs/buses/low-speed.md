@@ -10,6 +10,7 @@ consoles.
 | SPI | No formal standard — Motorola's original application note plus each peripheral's datasheet | In practice the *device* datasheet is the specification: mode (CPOL/CPHA), word size, framing |
 | SPI NOR flash | Winbond **W25Q** datasheets; see [`storage.md`](storage.md) | The one SPI peripheral almost every board has, and the one whose *semantics* matter more than its framing |
 | QSPI pseudo-static RAM | AP Memory **APS6404L-3SQR** datasheet; ISSI IS66WVS2M8, Espressif ESP-PSRAM64H and Lyontek LY68L6400 share the command set | The instruction table, tCEM (8 µs of chip-select-low), the 1 KiB burst wrap and `C0h`'s toggle, and the `9Fh` identification bytes. ST **RM0432**/**RM0456**'s OCTOSPI chapter for `DCR3`'s `CSBOUND` and `MAXTRAN`, the two controller fields that exist to satisfy tCEM |
+| IFX I2C (Infineon secure elements) | Infineon **IFX I2C Protocol Specification** rev 2.03 and the **OPTIGA™ Trust M Solution Reference Manual** v3.70, both published in Infineon's `optiga-trust-m-overview` repository | A register file at `0x80`–`0x89` with a framed, numbered, CRC'd and acknowledged link, chaining and an AES-CCM presentation layer above it. The MIT host library `Infineon/optiga-trust-m` (v5.8.3, every file `SPDX-License-Identifier: MIT`) settles what the documents leave open; `src/dev/infineon/optiga/` says where |
 | Dynamic NFC tag | ST **DS10925** *ST25DV04K / ST25DV16K / ST25DV64K* (DS13396 for the `-I2C`/`C` revisions); ISO/IEC 15693-3 and the NFC Forum Type 5 Tag specification for the RF framing; ST AN4910 for fast transfer mode | A dual-interface EEPROM: one array, an I²C host on two device addresses and an RF reader on a 13.56 MHz field, with a 256-byte mailbox between them. The datasheet's table numbers are the citations `src/dev/st25dv.rs` carries |
 | NFC reader | ST **DS12484** *ST25R3916* (Rev 8) | Only the host side: the I²C mode bytes, the register map, the direct commands the bring-up uses. `src/dev/st25r3916.rs` cites the tables it agrees with and lists where it knowingly differs |
 | 1-Wire | Analog Devices / Maxim device datasheets and application notes | Timing-defined protocol; the datasheet is authoritative |
@@ -182,6 +183,20 @@ terminates.
 `machines/stm32f407.machine` now carries that part alongside its AT24C02, which
 makes it the first board with **two devices on one I²C bus** — the configuration
 in which an address actually does something.
+
+### A protocol stack behind one register
+
+The OPTIGA Trust M (`infineon.optiga`) is the first part here for which I²C is
+only the physical layer. Every command goes into one register, `DATA` at
+`0x80`, as a *frame* — `FCTR ‖ LEN ‖ packet ‖ FCS`, numbered modulo four,
+acknowledged, NAKed on a bad checksum and retransmitted — and the host learns
+that an answer is waiting by polling `I2C_STATE` at `0x82`, not by the part
+holding the bus. So the bus model needs nothing new: a write transaction is
+"register address, then bytes, then STOP", a read is "select, STOP, read", and
+everything above that is the device's own state machine. The part therefore
+never NACKs its address while it works, and this model answers a command the
+moment its last frame lands — the polling loop sees a fast part, not a
+different one.
 
 ## SWI, as built (`bus-swi`)
 

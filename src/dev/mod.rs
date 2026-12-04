@@ -19,6 +19,7 @@
 //! | [`ata`] | `dev-ata-disk` | an ATA hard disk: the command block, the command set, CHS and LBA |
 //! | `ata::atapi` | `dev-ata-atapi` | an ATAPI CD-ROM: the packet interface and the MMC subset a boot needs |
 //! | [`atmel`] | `dev-at24c`, `dev-atecc` | Atmel/Microchip I²C parts: the AT24C EEPROM and the ATECC508A/608 secure element |
+//! | [`infineon`] | `dev-optiga` | Infineon parts: the OPTIGA Trust M secure element on I²C |
 //! | [`mos`] | `dev-mos8520` | MOS Technology peripherals: the 8520 CIA an Amiga has two of |
 //! | [`medium`] | `dev-medium` | what a drive's platter *is*: the storage seam every block device stores its bytes behind |
 //! | [`disc`] | `dev-disc` | what a **CD** is: frame layout, user-data extraction, MSF and a synthesised table of contents, for both drives that hold one |
@@ -64,6 +65,10 @@
 #[cfg(any(feature = "dev-at24c", feature = "dev-atecc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "dev-at24c", feature = "dev-atecc"))))]
 pub mod atmel;
+
+#[cfg(feature = "dev-optiga")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-optiga")))]
+pub mod infineon;
 
 #[cfg(feature = "dev-amiga")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]

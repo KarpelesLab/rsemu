@@ -122,7 +122,10 @@ pktkit = { version = "0.1.3", default-features = false, optional = true }
 #             documents as usable *without* `alloc`: keygen, ECDH, sign/verify
 #             and the fixed-size encodings, which is exactly this crate's
 #             surface — so the `--no-default-features` gate keeps passing.
-#   `cipher`  AES-128, for the ATECC608's `AES` command and nothing else.
+#   `cipher`  AES-128, for the ATECC608's `AES` command; and for the OPTIGA
+#             Trust M (`dev/infineon/optiga/`), AES-CCM-8 under its Shielded
+#             Connection plus AES-128/192/256, CMAC and CBC for `EncryptSym`.
+#             The same allocation-free modules; nothing new is enabled.
 #
 # Deliberately **not** `alloc`, `std`, `der`, `key` or `x509`: the DER/PEM
 # codecs and the runtime multi-curve path are what want a heap, and a secure
@@ -251,6 +254,7 @@ full = [
     "dev-st25dv",
     "dev-st25r3916",
     "dev-atecc",
+    "dev-optiga",
     "dev-stm32-i2c",
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",
@@ -2049,6 +2053,25 @@ dev-st25r3916 = ["bus-i2c"]
 # byte and every generated key comes from the board's `seed`, so two runs deal
 # the same keys and hash the same.
 dev-atecc = ["bus-i2c", "bus-swi", "dep:purecrypto"]
+
+# The Infineon OPTIGA Trust M (SLS32AIA) secure element
+# (src/dev/infineon/optiga/): the part Trezor's Safe 3, 5 and 7 pair their MCU
+# with. The whole IFX I2C stack -- the register file at 0x80-0x89, the data
+# link layer with its frame numbers, CRC, ACK/NAK and retransmission, transport
+# chaining, and the presentation layer that carries the Shielded Connection
+# (a pre-shared-secret handshake, then AES-CCM-8 records) -- under the
+# application's command set: OpenApplication/CloseApplication (with
+# hibernate), Get/SetDataObject (data, metadata, counting), GetRandom,
+# CalcHash, CalcSign/VerifySign, GenKeyPair, CalcSSec, DeriveKey (TLS PRF,
+# HKDF) and, on a V3, EncryptSym/DecryptSym (AES, CMAC, HMAC, HMAC
+# authorization) and GenSymKey; the data and key store with its metadata,
+# access conditions (LcsO, Conf/Int, Auto, linked usage counters, ...) and
+# one-way life cycle. Written from Infineon's Solution Reference Manual and
+# IFX I2C protocol specification, with the MIT host library consulted where
+# they are silent. P-256 only. Pulls `purecrypto` for SHA-2, HMAC, AES and
+# P-256; every random byte, generated key and minted certificate comes from
+# the board's `seed`. Needs `bus-i2c`.
+dev-optiga = ["bus-i2c", "dep:purecrypto"]
 
 # The STM32 I2C peripheral, **v1** -- the F1/F2/F4/L1 block with
 # CR1/CR2/OAR1/DR/SR1/SR2/CCR, not the completely different F0/F3/F7/H7 one with
