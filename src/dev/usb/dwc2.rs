@@ -1437,6 +1437,9 @@ impl Dwc2 {
 
     /// Told the handle that catches this device up.
     pub fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access can be placed where its maker stands
+        // ([`Dwc2::sync_for`]).
+        handle.read_at_readers();
         *self.lazy.lock() = Some(handle);
     }
 
@@ -1516,6 +1519,27 @@ impl Dwc2 {
         // A refusal means catch-up is already running further up the stack. The
         // access still has to be answered.
         let _ = handle.sync(kind);
+        if attrs.debug {
+            return;
+        }
+        // On a crystal another runnable also drives — the DMA beside the
+        // core, as soon as one of its channels is enabled — the scheduler
+        // gives catch-up no live view and the block stands where the round
+        // began (`Scheduler::arm_live_cursors`, *Not on a shared crystal*).
+        // `HFNUM.FTREM` was then read from the round's start, and a write
+        // that moves the frames — `HFIR`, the stop-clock bit — moved them
+        // from there: a boundary of the new interval between the round's
+        // start and the store gave an SOF the store had not yet asked for,
+        // and since the round did not end on the next one, it came at the
+        // round's close. So the access is applied where the accessor stands
+        // (`LazyHandle::writer_tick`): the frames that end before that tick
+        // end, and the access lands there. What that concedes is the rule's
+        // reason — the other runnable could meet this block a little in its
+        // future — and it is the concession `st.usart` and `stm32.spi` make
+        // on the same boards for the same reason.
+        if let Some(at) = handle.writer_tick(attrs.requester.0) {
+            self.advance_to(at);
+        }
     }
 
     /// Simulate forward to `target` domain ticks.

@@ -320,22 +320,192 @@ fn a_loop_polling_a_running_timer_sees_every_count_at_any_quantum() {
 /// so 188 values a frame: 3 760 changes in twenty frames, less the one the
 /// run ends on.
 ///
-/// As for the timer, and for the same reason, the case with a DMA channel
-/// enabled is not asserted.
+/// Unlike the timer's, this case holds with a DMA channel enabled too: the
+/// block places an access where its maker stands (`LazyHandle::writer_tick`).
+/// Before it did, `FTREM` was read from where the round began — and with
+/// the rounds ending on the frames, that was always a frame's first tick —
+/// so at a millisecond quantum the loop saw no change at all.
 #[test]
 fn a_loop_polling_the_usb_frame_timer_sees_it_run_down_at_any_quantum() {
     let mut seen = Vec::new();
-    for quantum in QUANTA_NS {
-        let mut m = boot(&poll_loop((OTG_FS + 0x408) as u32, true), quantum, false);
-        wr(&m, RCC_AHB2ENR, rd(&m, RCC_AHB2ENR) | 1 << 12);
-        wr(&m, OTG_FS + 0x404, 48_000); // HFIR
-        run_to(&mut m, 20);
-        let [reads, changes, _] = polled(&m);
-        assert_eq!(changes, 20 * 188 - 1, "quantum {quantum} ns");
-        seen.push(reads);
+    for dma in [false, true] {
+        for quantum in QUANTA_NS {
+            let what = format!("quantum {quantum} ns, DMA channel enabled: {dma}");
+            let mut m = boot(&poll_loop((OTG_FS + 0x408) as u32, true), quantum, dma);
+            wr(&m, RCC_AHB2ENR, rd(&m, RCC_AHB2ENR) | 1 << 12);
+            wr(&m, OTG_FS + 0x404, 48_000); // HFIR
+            run_to(&mut m, 20);
+            let [reads, changes, _] = polled(&m);
+            assert_eq!(changes, 20 * 188 - 1, "{what}");
+            seen.push(reads);
+        }
     }
     assert!(
         seen.iter().all(|&reads| reads == seen[0]),
         "the same reads between the same values at every quantum: {seen:?}"
     );
+}
+
+/// What [`sof_loop`] is told the frame interval is, in PHY clocks: 1 100, a
+/// frame of 22.9 µs at 48 MHz. Not a multiple of the 240 core clocks a
+/// five-microsecond round holds, so frame boundaries fall inside rounds.
+const SOF_FRIVL: u64 = 1_100;
+
+/// Turn the OTG clock on, spin, set `HFIR`, then count start-of-frames:
+///
+/// ```text
+/// 08: 4c0f       ldr  r4, =0x50000000   @ OTG_FS
+/// 0a: 4e10       ldr  r6, =0x20000100
+/// 0c: 4910       ldr  r1, =0x4002104c   @ RCC_AHB2ENR
+/// 0e: 6808       ldr  r0, [r1]
+/// 10: 2201       movs r2, #1
+/// 12: 0312       lsls r2, r2, #12
+/// 14: 4310       orrs r0, r2
+/// 16: 6008       str  r0, [r1]          @ OTGFSEN
+/// 18: 23xx       movs r3, #<delay>
+/// 1a: 009b       lsls r3, r3, #2
+/// 1c: 3b01 spin: subs r3, #1
+/// 1e: d1fd       bne  spin
+/// 20: 490c       ldr  r1, =0x50000404   @ HFIR
+/// 22: 480d       ldr  r0, =1100
+/// 24: 6008       str  r0, [r1]          @ FRIVL
+/// 26: 6848       ldr  r0, [r1, #4]      @ HFNUM, straight after
+/// 28: 6070       str  r0, [r6, #4]
+/// 2a: 2500       movs r5, #0            @ reads
+/// 2c: 2700       movs r7, #0            @ SOFs
+/// 2e: 6960 loop: ldr  r0, [r4, #0x14]   @ GINTSTS
+/// 30: 3501       adds r5, #1
+/// 32: 0700       lsls r0, r0, #28       @ SOF (3) into N
+/// 34: d5fb       bpl  loop
+/// 36: 2008       movs r0, #8
+/// 38: 6160       str  r0, [r4, #0x14]   @ write 1 to clear SOF
+/// 3a: 3701       adds r7, #1
+/// 3c: 6037       str  r7, [r6]          @ SOFs seen
+/// 3e: 00b9       lsls r1, r7, #2
+/// 40: 310c       adds r1, #12
+/// 42: 5075       str  r5, [r6, r1]      @ reads made when the k-th was seen,
+/// 44: e7f3       b    loop              @ at 0x20000110 + 4 (k - 1)
+/// 46: bf00       nop
+/// ```
+fn sof_loop(delay: u8) -> Vec<u8> {
+    let mut image = vec![
+        0x00, 0x80, 0x01, 0x20, 0x09, 0x00, 0x00, 0x08, // SP, PC
+        0x0f, 0x4c, 0x10, 0x4e, 0x10, 0x49, 0x08, 0x68, //
+        0x01, 0x22, 0x12, 0x03, 0x10, 0x43, 0x08, 0x60, //
+        delay, 0x23, 0x9b, 0x00, 0x01, 0x3b, 0xfd, 0xd1, //
+        0x0c, 0x49, 0x0d, 0x48, 0x08, 0x60, 0x48, 0x68, //
+        0x70, 0x60, 0x00, 0x25, 0x00, 0x27, 0x60, 0x69, //
+        0x01, 0x35, 0x00, 0x07, 0xfb, 0xd5, 0x08, 0x20, //
+        0x60, 0x61, 0x01, 0x37, 0x37, 0x60, 0xb9, 0x00, //
+        0x0c, 0x31, 0x75, 0x50, 0xf3, 0xe7, 0x00, 0xbf,
+    ];
+    for word in [
+        OTG_FS as u32,
+        RESULT as u32,
+        RCC_AHB2ENR as u32,
+        (OTG_FS + 0x404) as u32,
+        SOF_FRIVL as u32,
+    ] {
+        image.extend_from_slice(&word.to_le_bytes());
+    }
+    image
+}
+
+/// A write to `HFIR` takes effect at the instruction that made it, and the
+/// start-of-frames after it come where the new interval puts them, whatever
+/// the quantum, however the embedder slices the run, and whether or not a
+/// DMA channel shares the core's crystal.
+///
+/// `FRIVL` "specifies the interval between two consecutive SOFs (FS) … This
+/// field contains the number of PHY clocks that constitute the required
+/// frame interval", and `FTREM` "decrements on each PHY clock. When it
+/// reaches zero, this field is reloaded with the value in the Frame interval
+/// register and a new SOF is transmitted on the USB" (RM0351 §47.15.24 and
+/// §47.15.25). The PHY clock is 48 MHz, the core's own rate here, so a PHY
+/// clock is a core clock. This model's frames fall on the multiples of the
+/// interval counted from the block's tick zero (`usb.dwc2`'s *Time*); the
+/// manual leaves a run-time `FRIVL` write to `RLDCTRL`, and what is tested is
+/// not that policy but that it is applied at the store's tick.
+///
+/// The loop's store lands between ticks 1 100 and 1 200 (its `HFNUM` read
+/// straight after sees `FTREM` = 1 057: 43 PHY clocks into the frame that
+/// began at 1 100), so the first SOF is at 2 200 and the last one in two
+/// milliseconds is at 95 700: 86 of them. The loop sees each within a few
+/// core clocks, so after every slice the embedder runs, the count it has
+/// stored is the number of multiples of 1 100 from 2 200 below where the
+/// core stands.
+///
+/// With a DMA channel enabled the block was caught up only to the round's
+/// start, and the store was applied there. At a five-microsecond quantum the
+/// round began at 960: `FTREM` read 140, the boundary at 1 100 — before the
+/// store, on a grid nothing had asked for yet — delivered an 87th SOF, and
+/// every slice from the seventh on counted one too many. At the millisecond
+/// quantum the round did not end on the new interval's first frame, since
+/// the block had not asked to have its writes placed: the SOFs of the first
+/// millisecond all landed at its close, and the loop saw 45.
+#[test]
+fn a_usb_frame_interval_write_lands_where_the_core_made_it() {
+    const DELAY: u8 = 70;
+    const MS: u64 = 2;
+    const SLICE_NS: u64 = 5_000;
+    const END: u64 = MS * HZ / 1_000;
+    let first = 2 * SOF_FRIVL;
+    // Multiples of the interval in [first, tick).
+    let sofs_below = |tick: u64| -> u64 {
+        if tick <= first {
+            0
+        } else {
+            (tick - 1) / SOF_FRIVL - 1
+        }
+    };
+    let cpu_ticks = |m: &Machine| {
+        let cpu = m
+            .device("cpu")
+            .and_then(|d| d.domain())
+            .expect("the core has a clock domain");
+        m.clocks().ticks(cpu).expect("a tick count")
+    };
+    let mut seen = Vec::new();
+    for dma in [false, true] {
+        for (quantum, sliced) in [(1_000_000, false), (SLICE_NS, true)] {
+            let what = format!("quantum {quantum} ns, sliced {sliced}, DMA channel enabled: {dma}");
+            let mut m = boot(&sof_loop(DELAY), quantum, dma);
+            if sliced {
+                // An embedder's loop: a short slice, look, again. A slice
+                // may return short of its span (`Machine::run_for`), so the
+                // count is checked against where the core actually stands.
+                let mut slices = 0;
+                while cpu_ticks(&m) < END {
+                    m.run_for(GlobalTime::from_nanos(SLICE_NS))
+                        .expect("it runs");
+                    let at = cpu_ticks(&m);
+                    assert_eq!(
+                        rd(&m, RESULT),
+                        sofs_below(at),
+                        "SOFs seen by tick {at}: {what}"
+                    );
+                    slices += 1;
+                }
+                assert!(slices >= 300, "the run was sliced: {slices} slices, {what}");
+            }
+            run_to(&mut m, MS);
+            let sofs = rd(&m, RESULT);
+            assert_eq!(sofs, sofs_below(END), "{what}");
+            assert_eq!(sofs, 86, "{what}");
+            assert_eq!(
+                rd(&m, RESULT + 4) >> 16,
+                1_057,
+                "FTREM read straight after the write: {what}"
+            );
+            let reads: Vec<u64> = (0..sofs).map(|k| rd(&m, RESULT + 16 + 4 * k)).collect();
+            seen.push((what, reads));
+        }
+    }
+    let (reference, reads) = &seen[0];
+    for (what, other) in &seen[1..] {
+        assert_eq!(
+            other, reads,
+            "the same reads before each SOF as with {reference}: {what}"
+        );
+    }
 }
