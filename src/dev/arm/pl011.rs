@@ -98,6 +98,16 @@
 //! * `RTRIS` is latched by the wrapper after 32 idle bit periods
 //!   ([`Pl011::raise_timeout`]) and clears when the receive FIFO is read
 //!   empty or through `UARTICR` (§12.1.6.4);
+//! * `RXRIS` is latched too: it sets when a received character leaves the
+//!   FIFO at or above the `RXIFLSEL` level ("the receive FIFO reaches the
+//!   programmed trigger level"; with the FIFOs off, any character), and
+//!   clears when reads take the FIFO below that level or through
+//!   `UARTICR` (§12.1.6.2: "In both cases, you can also clear the
+//!   interrupt manually"). A character that arrives with the FIFO already
+//!   at or above the level sets it again — the datasheet says "reaches"
+//!   and no more, and this is the reading that never leaves a handler
+//!   that cleared it by hand with characters unannounced. A change of
+//!   `UARTIFLS` alone sets nothing;
 //! * the receiver takes from the port only while `UARTEN` and `RXE` are both
 //!   set, and loopback is the wrapper's to do at the end of each frame.
 //!
@@ -467,6 +477,16 @@ impl Pl011 {
         self.regs.state.lock().received
     }
 
+    /// Whether the receive FIFO is below its `RXIFLSEL` level: where RTS
+    /// flow control asserts `nUARTRTS` (the RP2350 datasheet's §12.1.4.1,
+    /// reproducing the TRM: "asserted until the receive FIFO fills up to the
+    /// watermark level").
+    #[must_use]
+    pub fn rx_below_trigger(&self) -> bool {
+        let state = self.regs.state.lock();
+        state.rx.len() < Registers::rx_trigger(&state)
+    }
+
     /// Timed: 32 bit periods have passed with nothing received. `RTRIS`
     /// latches if the receive FIFO holds anything. Called with no lock held.
     pub fn raise_timeout(&self) {
@@ -509,7 +529,7 @@ impl Pl011 {
             if !self.regs.accepting(&state) {
                 return;
             }
-            Registers::receive(&mut state, 0);
+            self.regs.receive(&mut state, 0);
             state.rsr |= RSR_FE | RSR_BE;
             state.ris |= INT_FE | INT_BE;
         }
@@ -530,7 +550,7 @@ impl Pl011 {
             if !self.regs.accepting(&state) {
                 return;
             }
-            Registers::receive(&mut state, byte);
+            self.regs.receive(&mut state, byte);
             if framing {
                 state.rsr |= RSR_FE;
                 state.ris |= INT_FE;
@@ -606,13 +626,13 @@ impl Registers {
     /// console that prints one character and then stops.
     fn raw(&self, state: &State) -> u32 {
         let mut ris = state.ris;
+        if self.timed() {
+            // `RTRIS`, `RXRIS` and `TXRIS` are latched, by the wrapper's
+            // timer and by the FIFOs' transitions: module docs.
+            return ris;
+        }
         if state.rx.len() >= Self::rx_trigger(state) {
             ris |= INT_RX;
-        }
-        if self.timed() {
-            // `RTRIS` and `TXRIS` are latched, by the wrapper's timer and
-            // by the FIFO's transitions: module docs.
-            return ris;
         }
         if !state.rx.is_empty() {
             // The receive timeout: see the module docs for why zero bit
@@ -672,8 +692,10 @@ impl Registers {
         self.drive(asserted);
     }
 
-    /// Push one received byte into the FIFO, or record an overrun.
-    fn receive(state: &mut State, byte: u8) {
+    /// Push one received byte into the FIFO, or record an overrun. Timed,
+    /// `RXRIS` latches when the character leaves the FIFO at or above its
+    /// trigger level (module docs, "The timed transmitter").
+    fn receive(&self, state: &mut State, byte: u8) {
         if state.rx.len() >= state.depth() {
             state.ris |= INT_OE;
             state.rsr |= 1 << 3;
@@ -681,6 +703,9 @@ impl Registers {
         }
         state.rx.push_back(byte);
         state.received = state.received.wrapping_add(1);
+        if self.timed() && state.rx.len() >= Self::rx_trigger(state) {
+            state.ris |= INT_RX;
+        }
     }
 
     /// Offer the transmit FIFO to the host, and fill the receive FIFO from it.
@@ -697,7 +722,7 @@ impl Registers {
                 }
                 if state.cr & CR_LBE != 0 {
                     state.tx.pop_front();
-                    Self::receive(&mut state, byte);
+                    self.receive(&mut state, byte);
                     continue;
                 }
                 if !self.port.write_byte(byte) {
@@ -710,8 +735,7 @@ impl Registers {
                     let Some(byte) = self.port.read_byte() else {
                         break;
                     };
-                    state.rx.push_back(byte);
-                    state.received = state.received.wrapping_add(1);
+                    self.receive(&mut state, byte);
                 }
             }
         }
@@ -739,9 +763,17 @@ impl Registers {
                     return u32::from(state.rx.front().copied().unwrap_or(0)) | errors;
                 }
                 let byte = state.rx.pop_front().unwrap_or(0);
-                if self.timed() && state.rx.is_empty() {
-                    // "the FIFO becomes empty through reading all the data".
-                    state.ris &= !INT_RT;
+                if self.timed() {
+                    if state.rx.is_empty() {
+                        // "the FIFO becomes empty through reading all the
+                        // data".
+                        state.ris &= !INT_RT;
+                    }
+                    if state.rx.len() < Self::rx_trigger(&state) {
+                        // "read data from the receive FIFO until it drops
+                        // below the trigger level" (§12.1.6.2).
+                        state.ris &= !INT_RX;
+                    }
                 }
                 u32::from(byte) | errors
             }
