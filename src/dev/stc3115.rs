@@ -9,25 +9,40 @@
 //!
 //! # Registers
 //!
-//! Seven-bit address `0x70`. A write's first byte sets the register pointer;
-//! every byte after it, read or written, moves the pointer on. The pointer is
-//! six bits and wraps from `0x3F` to `0x00`. Sixteen-bit registers are
-//! little-endian. Register names are the data sheet's.
+//! Seven-bit address `0x70` (data sheet §7.1, Table 9). A write's first byte
+//! sets the register pointer; every byte after it, read or written, moves the
+//! pointer on (§7.1, Figures 15 and 16). The pointer is six bits and wraps
+//! from `0x3F` to `0x00`. The data sheet's register address is a full byte
+//! (Table 10) and it does not say what follows `0x3F`. The wrap is this
+//! model's choice. Sixteen-bit registers are little-endian: low byte first
+//! (§7.2.2). Register names, addresses and scales are the data sheet's
+//! (Table 12).
 //!
 //! | Reg | Name | Here |
 //! | --- | --- | --- |
-//! | `00` | `REG_MODE` | `GG_RUN` (bit 4) starts and stops the conversions; the other bits are storage |
-//! | `01` | `REG_CTRL` | comes up with `PORDET` (bit 4) set; writing `PORDET` as 1 is a soft reset; `BATFAIL` (bit 3) never sets; the other bits are storage |
-//! | `02`–`03` | `REG_SOC` | the battery's state of charge, 1/512 % a step |
-//! | `04`–`05` | `REG_COUNTER` | the conversions since `GG_RUN` was set |
-//! | `06`–`07` | `REG_CURRENT` | the `current` property as given |
-//! | `08`–`09` | `REG_VOLTAGE` | the battery's voltage, 2.20 mV a step, twelve bits |
-//! | `0A` | `REG_TEMPERATURE` | the battery's temperature, 1 °C a step, signed |
-//! | `0D`–`0E` | `REG_OCV` | the battery's voltage again, 0.55 mV a step, fourteen bits |
-//! | `18` | `REG_ID` | `0x14`, read-only |
-//! | `20`–`2F` | RAM | sixteen bytes a driver keeps its own state in: storage |
-//! | `30`–`3F` | OCV table | the battery's curve, written by a driver: storage |
+//! | `00` | `REG_MODE` | `GG_RUN` (bit 4, Table 13) starts and stops the conversions; the other bits are storage |
+//! | `01` | `REG_CTRL` | comes up with `PORDET` (bit 4, Table 14) set; writing `PORDET` as 1 is a soft reset; `BATFAIL` (bit 3) never sets; the other bits are storage |
+//! | `02`–`03` | `REG_SOC` | the battery's state of charge, 1/512 % a step (Table 12, §7.2.2) |
+//! | `04`–`05` | `REG_COUNTER` | the conversions since `GG_RUN` was set, 500 ms a step (Table 12, §6.1.4) |
+//! | `06`–`07` | `REG_CURRENT` | the `current` property as given: 5.88 µV a step across the sense resistor (Table 12, §6.1.4) |
+//! | `08`–`09` | `REG_VOLTAGE` | the battery's voltage, 2.20 mV a step (§6.1.2, §7.2.2), twelve bits |
+//! | `0A` | `REG_TEMPERATURE` | the battery's temperature, 1 °C a step, two's complement (§6.1.3, §7.2.2) |
+//! | `0D`–`0E` | `REG_OCV` | the battery's voltage again, 0.55 mV a step (Table 12), fourteen bits |
+//! | `0F`–`10` | `REG_CC_CNF` | storage; powers up as 395 (Table 12, §6.2.1) |
+//! | `11`–`12` | `REG_VM_CNF` | storage; powers up as 321 (Table 12, §6.2.2) |
+//! | `13` | `REG_ALARM_SOC` | storage; powers up as `0x02`, 1 % (Table 12, §6.3) |
+//! | `14` | `REG_ALARM_VOLTAGE` | storage; powers up as `0xAA`, 3.00 V (Table 12, §6.3) |
+//! | `15` | `REG_CURRENT_THRES` | storage; powers up as `0x0A` (Table 12) |
+//! | `16` | `REG_RELAX_COUNT` | storage; powers up as `0x78` (Table 12) |
+//! | `17` | `REG_RELAX_MAX` | storage; powers up as `0x78` (Table 12) |
+//! | `18` | `REG_ID` | `0x14`, read-only (Table 12) |
+//! | `20`–`2F` | RAM | sixteen bytes a driver keeps its own state in: storage (Table 12) |
+//! | `30`–`3F` | OCV table | the battery's curve, written by a driver: storage, 0.55 mV a step (Table 12, §6.2.2) |
 //! | others | | storage |
+//!
+//! The twelve- and fourteen-bit widths are not stated in the data sheet. Its
+//! voltage input range of 0 to 4.5 V (§6.1.2, Table 4) needs 2046 steps of
+//! 2.20 mV and 8182 of 0.55 mV, which fit in them.
 //!
 //! # Conversions
 //!
@@ -37,8 +52,10 @@
 //! in the registers at once, so a driver that reads straight after starting
 //! the gauge finds a voltage. With `GG_RUN` clear nothing moves.
 //!
-//! The device's clock is taken as a 32.768 kHz time base, so a conversion is
-//! 16 384 ticks; give the object a 32 768 Hz oscillator.
+//! The device's clock is taken as the part's 32 768 Hz internal time base
+//! (Table 4, `FOSC`), so a conversion is 16 384 ticks; give the object a
+//! 32 768 Hz oscillator. 500 ms is the current conversion time and the
+//! `REG_COUNTER` step (§6.1.4, Table 4 `ADC_time`, Table 12).
 //!
 //! On the part `REG_SOC` is the chip's own estimate, which a driver seeds by
 //! writing `REG_SOC` or `REG_OCV` at start-up. Here it is the battery's,
@@ -47,10 +64,15 @@
 //!
 //! # Reset
 //!
-//! A soft reset (`PORDET` written as 1) puts every register back to its
-//! power-on value, the RAM and the OCV table included, and stops the gauge.
-//! The chip is on the battery and has no reset pin, so a machine's warm reset
-//! leaves it as it is; only a cold start powers it up again.
+//! A soft reset (`PORDET` written as 1, Table 14) puts every register back to
+//! its power-on value, the RAM and the OCV table included, and stops the
+//! gauge. Afterwards `PORDET` reads 1, as Table 14 says ("assert the
+//! soft-reset and set the POR detection bit"). The chip is on the battery, and
+//! its `RSTIO` pin senses the system's reset rather than resetting the chip
+//! (Table 1, §6.5). So a machine's warm reset leaves it as it is; only a cold
+//! start powers it up again. The data sheet gives the RAM's power-on
+//! contents as random (Table 12); here it comes up as zeros, so runs stay
+//! deterministic.
 //!
 //! # The battery
 //!
@@ -62,19 +84,66 @@
 //! | `current` | 0 | the sixteen-bit `REG_CURRENT` value, signed, as the register holds it |
 //!
 //! The defaults are a cell three-quarters full, at rest, at room temperature:
-//! a choice, not anything the part specifies.
+//! a choice, not anything the part specifies. The property ranges are wider
+//! than the part measures. It converts 0 to 4.5 V (§6.1.2, Table 4) and
+//! −40 to +125 °C (§6.1.3), and its current input is ±40 mV across the sense
+//! resistor (Table 4, `Vin_gg`). `current` is the raw register value because
+//! its scale in amperes depends on the board's sense resistor (§6.1.4).
+//!
+//! # Known differences from the data sheet
+//!
+//! The behaviour below is confirmed against the part, so it stays as it is.
+//! Each item records where the data sheet reads differently.
+//!
+//! - **`REG_MODE` at power-on.** Table 13 gives `VMODE` (bit 0) = 1 and
+//!   `ALM_ENA` (bit 3) = 1, so the register should read `0x09`. Here it reads
+//!   `0x00`.
+//! - **`REG_CTRL` at power-on.** Table 14 has `IO0DATA` (bit 0) reading the
+//!   `ALM` pin, which is released at power-on (§6.3) and pulled high on a
+//!   board. Here it reads `0x10`, with only `PORDET` set.
+//! - **`GG_RST`** (`REG_CTRL` bit 1). Table 14 makes it write-only and
+//!   self-clearing, and writing 1 resets the conversion counter. Here it is
+//!   stored and reads back as written.
+//! - **`BATFAIL`, `ALM_SOC`, `ALM_VOLT`** (`REG_CTRL` bits 3, 5, 6). Table 14
+//!   says writing 0 clears them and writing 1 is ignored (stated for
+//!   `BATFAIL`; the alarm bits are "cleared by writing 0"). Here they are
+//!   stored as written. `GG_VM` (bit 2) is read-only in Table 14 and is
+//!   stored here too.
+//! - **The other `REG_MODE` bits.** Table 13 makes `CLR_VM_ADJ` and
+//!   `CLR_CC_ADJ` (bits 1, 2) clear their adjustment registers and clear
+//!   themselves while `GG_RUN` is set. `FORCE_CC` and `FORCE_VM` (bits 5, 6)
+//!   set `REG_RELAX_COUNT` to 0 or to `REG_RELAX_MAX` and clear themselves.
+//!   Here all four are storage.
+//! - **Conversion period.** §6.1.1–§6.1.4 give 500 ms current conversions
+//!   in mixed mode only (`VMODE` = 0, Table 8). They give a voltage
+//!   conversion every 4 s and a temperature conversion every 16 s in both
+//!   modes, and say `REG_CURRENT` is updated once per 4 s cycle. Here every
+//!   measurement register is refreshed, and `REG_COUNTER` counted, every
+//!   500 ms whatever `VMODE` holds. The data sheet does not say whether the
+//!   counter moves in voltage mode, where no current conversions are made.
+//! - **Starting the gauge.** Here setting `GG_RUN` clears `REG_COUNTER` and
+//!   leaves results at once. The data sheet says standby freezes the
+//!   counter (Table 13) and `GG_RST` resets it (Table 14). It does not say
+//!   that `GG_RUN` clears it, or when the first conversion follows.
+//! - **Power-up measurement.** §6.4 and Figure 10 describe an automatic
+//!   voltage measurement and SOC estimate straight after power-up, before
+//!   any `GG_RUN`. Here the measurement registers stay 0 until the gauge is
+//!   started.
+//! - **Soft reset and the RAM.** Table 12's soft-POR column leaves the
+//!   sixteen RAM bytes unchanged. Here a soft reset clears them.
+//! - **Read-only registers.** Table 12 types `REG_COUNTER`, `REG_CURRENT`,
+//!   `REG_VOLTAGE`, `REG_TEMPERATURE`, the four adjustment registers,
+//!   `ACC_CC_ADJ`, `ACC_VM_ADJ` and `REG_RELAX_COUNT` as read-only. Here
+//!   only `REG_ID` ignores writes, and a written value reads back.
+//! - **The alarm.** §6.3 has the chip set `ALM_SOC` or `ALM_VOLT` and pull
+//!   `ALM` low when the SOC or the voltage falls below `REG_ALARM_SOC` or
+//!   `REG_ALARM_VOLTAGE`. Nothing raises an alarm here.
 //!
 //! # Sources
 //!
-//! The STC3115 data sheet's register map, for the register names, addresses
-//! and the identity value. The rest is modelled from the sequence a driver
-//! for the part issues and the conversions it applies to what it reads: the
-//! `PORDET` test and soft reset, the RAM and OCV table it writes and reads
-//! back, the one-go read of registers 0–14, the 500 ms conversion period and
-//! the voltage, OCV, temperature and state-of-charge scales. No data sheet
-//! was consulted for the scale of `REG_CURRENT` (it depends on the board's
-//! sense resistor), which is why the property is the raw register value, nor
-//! for the bits of `REG_MODE` and `REG_CTRL` kept as storage.
+//! STMicroelectronics, *STC3115: Gas gauge IC with alarm output for handheld
+//! applications*, data sheet DocID023755 Rev 9 (January 2018). It is cited
+//! above by section, table and figure.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -116,7 +185,23 @@ const REG_CURRENT: usize = 0x06;
 const REG_VOLTAGE: usize = 0x08;
 const REG_TEMPERATURE: usize = 0x0a;
 const REG_OCV: usize = 0x0d;
+const REG_CC_CNF: usize = 0x0f;
+const REG_VM_CNF: usize = 0x11;
+const REG_ALARM_SOC: usize = 0x13;
+const REG_ALARM_VOLTAGE: usize = 0x14;
+const REG_CURRENT_THRES: usize = 0x15;
+const REG_RELAX_COUNT: usize = 0x16;
+const REG_RELAX_MAX: usize = 0x17;
 const REG_ID: usize = 0x18;
+
+/// The configuration registers' power-on and soft-POR values: data sheet
+/// DocID023755 Rev 9, Table 12 (and §6.2.1, §6.2.2, §6.3 for the first four).
+const CC_CNF_POR: u16 = 395;
+const VM_CNF_POR: u16 = 321;
+const ALARM_SOC_POR: u8 = 0x02;
+const ALARM_VOLTAGE_POR: u8 = 0xaa;
+const CURRENT_THRES_POR: u8 = 0x0a;
+const RELAX_POR: u8 = 0x78;
 
 /// `REG_MODE`: the gauge runs.
 const GG_RUN: u8 = 1 << 4;
@@ -183,6 +268,13 @@ impl State {
         self.regs = [0; REGISTERS];
         self.regs[REG_CTRL] = PORDET;
         self.regs[REG_ID] = ID;
+        self.put16(REG_CC_CNF, CC_CNF_POR);
+        self.put16(REG_VM_CNF, VM_CNF_POR);
+        self.regs[REG_ALARM_SOC] = ALARM_SOC_POR;
+        self.regs[REG_ALARM_VOLTAGE] = ALARM_VOLTAGE_POR;
+        self.regs[REG_CURRENT_THRES] = CURRENT_THRES_POR;
+        self.regs[REG_RELAX_COUNT] = RELAX_POR;
+        self.regs[REG_RELAX_MAX] = RELAX_POR;
         self.since = 0;
     }
 
@@ -553,6 +645,23 @@ mod tests {
     }
 
     #[test]
+    fn the_configuration_registers_power_up_with_the_data_sheet_defaults() {
+        // DocID023755 Rev 9, Table 12: REG_CC_CNF 395, REG_VM_CNF 321,
+        // REG_ALARM_SOC 0x02, REG_ALARM_VOLTAGE 0xAA, REG_CURRENT_THRES 0x0A,
+        // REG_RELAX_COUNT and REG_RELAX_MAX 0x78.
+        let d = gauge();
+        let r = read(&d, 0x0f, 9);
+        assert_eq!(word(&r, 0), 395);
+        assert_eq!(word(&r, 2), 321);
+        assert_eq!(r[4..], [0x02, 0xaa, 0x0a, 0x78, 0x78]);
+        // A driver's configuration replaces them; a cold start brings them back.
+        write(&d, 0x0f, &[0x4d, 0x01, 0x41, 0x01, 0x04]);
+        assert_eq!(read(&d, 0x0f, 5), [0x4d, 0x01, 0x41, 0x01, 0x04]);
+        d.reset(ResetKind::Cold);
+        assert_eq!(read(&d, 0x0f, 9), r);
+    }
+
+    #[test]
     fn the_identity_cannot_be_written() {
         let d = gauge();
         write(&d, 0x18, &[0xff, 0x5a]);
@@ -614,7 +723,9 @@ mod tests {
         assert_eq!(word(&r, REG_COUNTER), 3);
         assert_eq!(word(&r, REG_SOC), 75 * 512);
         assert_eq!(word(&r, REG_CURRENT), 0);
-        // A driver's conversions: 2.2 mV and 0.55 mV a step.
+        // Back to millivolts at the data sheet's LSBs (DocID023755 Rev 9,
+        // §7.2.2 and Table 12): 2.20 mV for REG_VOLTAGE, here as the
+        // fixed-point 9011 / 4096 = 2.19995, and 0.55 mV for REG_OCV.
         let mv = u32::from(word(&r, REG_VOLTAGE)) * 9011 / 4096;
         assert!((3945..=3950).contains(&mv), "{mv}");
         let ocv = u32::from(word(&r, REG_OCV)) * 55 / 100;
@@ -682,7 +793,8 @@ mod tests {
         let r = read(&d, 0x00, 0x30);
         let mut fresh = [0u8; 0x30];
         fresh[REG_CTRL] = 0x10;
-        fresh[REG_ID] = 0x14;
+        fresh[0x0f..0x19]
+            .copy_from_slice(&[0x8b, 0x01, 0x41, 0x01, 0x02, 0xaa, 0x0a, 0x78, 0x78, 0x14]);
         assert_eq!(r, fresh);
         run(&d, 3 * TICKS_PER_CONVERSION);
         assert_eq!(read(&d, 0x04, 2), [0, 0], "and the gauge is stopped");
