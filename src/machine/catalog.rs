@@ -1499,7 +1499,7 @@ pub fn registry() -> Result<Registry> {
     crate::dev::sitronix::register(&mut reg)?;
     #[cfg(feature = "dev-ili9488")]
     crate::dev::ilitek::register(&mut reg)?;
-    #[cfg(feature = "dev-ssd1306")]
+    #[cfg(any(feature = "dev-ssd1306", feature = "dev-ssd16xx"))]
     crate::dev::solomon::register(&mut reg)?;
     #[cfg(feature = "dev-uc81xx")]
     crate::dev::ultrachip::register(&mut reg)?;
@@ -1709,7 +1709,7 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::sitronix::bind(&mut b)?;
     #[cfg(feature = "dev-ili9488")]
     crate::dev::ilitek::bind(&mut b)?;
-    #[cfg(feature = "dev-ssd1306")]
+    #[cfg(any(feature = "dev-ssd1306", feature = "dev-ssd16xx"))]
     crate::dev::solomon::bind(&mut b)?;
     #[cfg(feature = "dev-uc81xx")]
     crate::dev::ultrachip::bind(&mut b)?;
@@ -1936,7 +1936,7 @@ pub fn classes() -> ClassTable {
     for schema in crate::dev::ilitek::schemas() {
         table.insert(schema);
     }
-    #[cfg(feature = "dev-ssd1306")]
+    #[cfg(any(feature = "dev-ssd1306", feature = "dev-ssd16xx"))]
     for schema in crate::dev::solomon::schemas() {
         table.insert(schema);
     }
