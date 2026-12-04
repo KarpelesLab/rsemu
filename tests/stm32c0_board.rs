@@ -1,0 +1,475 @@
+//! The `stm32c011` board, end to end, with no corpus.
+//!
+//! * The board realizes out of the catalog with RM0490's memory map and
+//!   reset values where firmware looks first.
+//! * A bare-metal image **blinks a GPIO under a timer interrupt**: TIM3's
+//!   update, through `wire tim3.irq -> cpu.irq16`, toggles PA5 once a
+//!   millisecond on a Cortex-M0+ running from the 12 MHz reset clock.
+//! * Two C011s on one board (`machines/tests/stm32c011-pair.machine`, the
+//!   chip `template` instantiated twice): **an I2C transaction from the
+//!   second machine round-trips** — `main`'s I2C1, a master, writes four
+//!   bytes to `copro`'s I2C1, a slave whose firmware stores them, and reads
+//!   four back, which that firmware sends inverted. Both directions are
+//!   checked in both chips' SRAM.
+//!
+//! Every program here is ARMv6-M Thumb, assembled by the few helpers below
+//! (encodings from the ARMv6-M ARM, DDI 0419E, A6.7). Addresses and bits are
+//! `stm32c011xx.h`'s (cmsis-device-c0 v1.4.1, Apache-2.0); reset values are
+//! RM0490 Rev 6's.
+
+#![cfg(feature = "machine-stm32c011")]
+
+use std::collections::BTreeMap;
+
+use rsemu::core::clock::GlobalTime;
+use rsemu::core::space::MemAttrs;
+use rsemu::core::value::Width;
+use rsemu::machine::sources::MemoryLoader;
+use rsemu::machine::{Machine, catalog};
+
+const RCC: u32 = 0x4002_1000;
+const RCC_IOPENR: u32 = 0x34;
+const RCC_APBENR1: u32 = 0x3c;
+const GPIOA: u32 = 0x5000_0000;
+const TIM3: u32 = 0x4000_0400;
+const I2C1: u32 = 0x4000_5400;
+const NVIC_ISER: u32 = 0xe000_e100;
+
+const SRAM: u32 = 0x2000_0000;
+/// The top of the 6 KiB of SRAM: the initial stack pointer.
+const STACK: u32 = SRAM + 0x1800;
+/// Where the programs keep a counter, a buffer and a "done" mark.
+const COUNTER: u32 = SRAM + 0x100;
+const BUF: u32 = SRAM + 0x200;
+const MARK: u32 = SRAM + 0x300;
+const DONE: u64 = 0xa5;
+
+/// Code starts after the vector table: 16 system entries and 32 IRQs.
+const CODE: u32 = 0x0800_0100;
+
+// ---------------------------------------------------------------------------
+// A small ARMv6-M assembler
+// ---------------------------------------------------------------------------
+
+/// Thumb-16, with labels, forward branches and a literal pool.
+#[derive(Default)]
+struct Asm {
+    code: Vec<u16>,
+    labels: BTreeMap<&'static str, usize>,
+    /// (halfword index, label, condition or `None` for `B`)
+    branches: Vec<(usize, &'static str, Option<u16>)>,
+    /// (halfword index, register, value)
+    literals: Vec<(usize, u16, u32)>,
+}
+
+const EQ: u16 = 0x0;
+const NE: u16 = 0x1;
+
+impl Asm {
+    fn h(&mut self, half: u16) -> &mut Self {
+        self.code.push(half);
+        self
+    }
+    fn label(&mut self, name: &'static str) -> &mut Self {
+        self.labels.insert(name, self.code.len());
+        self
+    }
+    /// `LDR rt, =value`, from the pool.
+    fn li(&mut self, rt: u16, value: u32) -> &mut Self {
+        self.literals.push((self.code.len(), rt, value));
+        self.h(0x4800 | rt << 8)
+    }
+    fn movs(&mut self, rd: u16, imm: u16) -> &mut Self {
+        self.h(0x2000 | rd << 8 | imm)
+    }
+    fn adds(&mut self, rdn: u16, imm: u16) -> &mut Self {
+        self.h(0x3000 | rdn << 8 | imm)
+    }
+    fn subs(&mut self, rdn: u16, imm: u16) -> &mut Self {
+        self.h(0x3800 | rdn << 8 | imm)
+    }
+    fn mov(&mut self, rd: u16, rm: u16) -> &mut Self {
+        self.h(0x4600 | rm << 3 | rd)
+    }
+    fn ands(&mut self, rdn: u16, rm: u16) -> &mut Self {
+        self.h(0x4000 | rm << 3 | rdn)
+    }
+    fn eors(&mut self, rdn: u16, rm: u16) -> &mut Self {
+        self.h(0x4040 | rm << 3 | rdn)
+    }
+    fn orrs(&mut self, rdn: u16, rm: u16) -> &mut Self {
+        self.h(0x4300 | rm << 3 | rdn)
+    }
+    fn tst(&mut self, rn: u16, rm: u16) -> &mut Self {
+        self.h(0x4200 | rm << 3 | rn)
+    }
+    /// `LDR rt, [rn, #off]`, `off` a multiple of four below 128.
+    fn ldr(&mut self, rt: u16, rn: u16, off: u16) -> &mut Self {
+        self.h(0x6800 | (off / 4) << 6 | rn << 3 | rt)
+    }
+    fn str(&mut self, rt: u16, rn: u16, off: u16) -> &mut Self {
+        self.h(0x6000 | (off / 4) << 6 | rn << 3 | rt)
+    }
+    fn ldrb(&mut self, rt: u16, rn: u16) -> &mut Self {
+        self.h(0x7800 | rn << 3 | rt)
+    }
+    fn strb(&mut self, rt: u16, rn: u16) -> &mut Self {
+        self.h(0x7000 | rn << 3 | rt)
+    }
+    fn b(&mut self, to: &'static str) -> &mut Self {
+        self.branches.push((self.code.len(), to, None));
+        self.h(0xe000)
+    }
+    fn bcc(&mut self, cond: u16, to: &'static str) -> &mut Self {
+        self.branches.push((self.code.len(), to, Some(cond)));
+        self.h(0xd000 | cond << 8)
+    }
+    fn bx_lr(&mut self) -> &mut Self {
+        self.h(0x4770)
+    }
+    fn wfi(&mut self) -> &mut Self {
+        self.h(0xbf30)
+    }
+    fn cpsie_i(&mut self) -> &mut Self {
+        self.h(0xb662)
+    }
+    /// Spin until `bit` of the word at `[rn, #off]` is set, using r1 and r2.
+    fn wait_set(&mut self, rn: u16, off: u16, bit: u16, label: &'static str) -> &mut Self {
+        self.label(label).ldr(1, rn, off).movs(2, bit).tst(1, 2);
+        self.bcc(EQ, label)
+    }
+
+    /// Resolve branches, append the literal pool, and return the bytes and
+    /// each label's address.
+    fn finish(&self, base: u32) -> (Vec<u8>, BTreeMap<&'static str, u32>) {
+        let mut code = self.code.clone();
+        if code.len() % 2 == 1 {
+            code.push(0xbf00);
+        }
+        let pool = code.len();
+        let mut pool_words: Vec<u32> = Vec::new();
+        for &(at, rt, value) in &self.literals {
+            let slot = pool_words
+                .iter()
+                .position(|v| *v == value)
+                .unwrap_or_else(|| {
+                    pool_words.push(value);
+                    pool_words.len() - 1
+                });
+            let lit = base + 2 * pool as u32 + 4 * slot as u32;
+            let pc = (base + 2 * at as u32 + 4) & !3;
+            let off = (lit - pc) / 4;
+            assert!(off < 256, "literal out of reach");
+            code[at] = 0x4800 | rt << 8 | off as u16;
+        }
+        for &(at, to, cond) in &self.branches {
+            let target = self.labels[to] as i32;
+            let off = target - (at as i32 + 2);
+            code[at] = match cond {
+                None => {
+                    assert!((-1024..1024).contains(&off));
+                    0xe000 | (off as u16 & 0x7ff)
+                }
+                Some(c) => {
+                    assert!((-128..128).contains(&off));
+                    0xd000 | c << 8 | (off as u16 & 0xff)
+                }
+            };
+        }
+        let mut bytes: Vec<u8> = code.iter().flat_map(|h| h.to_le_bytes()).collect();
+        for w in pool_words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let labels = self
+            .labels
+            .iter()
+            .map(|(k, v)| (*k, base + 2 * *v as u32))
+            .collect();
+        (bytes, labels)
+    }
+}
+
+/// A flash image: the vector table, `code` at [`CODE`], and `vectors`
+/// naming which IRQ number runs which label.
+fn image(asm: &Asm, irqs: &[(u32, &'static str)], data: &[u8]) -> Vec<u8> {
+    let (code, labels) = asm.finish(CODE);
+    let mut img = vec![0u8; (CODE - 0x0800_0000) as usize];
+    img[0..4].copy_from_slice(&STACK.to_le_bytes());
+    img[4..8].copy_from_slice(&(labels["reset"] | 1).to_le_bytes());
+    for &(irq, label) in irqs {
+        let at = 4 * (16 + irq) as usize;
+        img[at..at + 4].copy_from_slice(&(labels[label] | 1).to_le_bytes());
+    }
+    img.extend_from_slice(&code);
+    img.resize(0x400, 0xff);
+    img.extend_from_slice(data);
+    img
+}
+
+/// Where [`image`] puts its `data`.
+const DATA: u32 = 0x0800_0400;
+
+// ---------------------------------------------------------------------------
+// Running
+// ---------------------------------------------------------------------------
+
+fn peek(m: &Machine, space: &str, addr: u32, width: Width) -> u64 {
+    m.space(space)
+        .unwrap_or_else(|| panic!("no space `{space}`"))
+        .read(u64::from(addr), width, MemAttrs::DEBUG)
+        .unwrap_or_else(|e| panic!("read {addr:#x} in {space}: {e:?}"))
+}
+
+fn run_us(m: &mut Machine, us: u64) {
+    m.run_for(GlobalTime::from_nanos(us * 1_000))
+        .expect("it runs");
+}
+
+fn boot(firmware: Vec<u8>) -> Machine {
+    let entry = catalog::machine("stm32c011").expect("this build ships the board");
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options.realize.media.insert("firmware", firmware);
+    let registry = catalog::registry().expect("a registry");
+    rsemu::machine::build(entry.name, entry.source, &registry, &options)
+        .unwrap_or_else(|e| panic!("stm32c011 does not realize: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// The board
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_board_realizes_with_rm0490_s_map_and_reset_values() {
+    let mut a = Asm::default();
+    a.label("reset").b("reset");
+    let m = boot(image(&a, &[], &[]));
+    let rd = |addr| peek(&m, "mem", addr, Width::U32);
+    assert_eq!(rd(0x0800_0000), u64::from(STACK));
+    assert_eq!(rd(0x0000_0000), u64::from(STACK), "the boot alias at zero");
+    assert_eq!(
+        rd(RCC),
+        0x0000_1540,
+        "RCC_CR: HSI48 on and ready, HSIDIV /4"
+    );
+    assert_eq!(rd(RCC + 0x38), 0x0000_0100, "RCC_AHBENR: the flash");
+    assert_eq!(rd(0x4002_2000), 0x0004_0600, "FLASH_ACR");
+    assert_eq!(rd(0x4002_2014), 0xc000_0000, "FLASH_CR: both locks");
+    assert_eq!(rd(0x4002_2020), 0x3fef_feaa, "FLASH_OPTR, as shipped");
+    assert_eq!(rd(0x4001_5800) & 0xfff, 0x443, "DBG_IDCODE.DEV_ID");
+    assert_eq!(
+        peek(&m, "mem", 0x1fff_75a0, Width::U16),
+        32,
+        "FLASHSIZE_BASE, in KiB"
+    );
+    assert_eq!(rd(0x1fff_7500) & 0xf, 4, "PCKR: TSSOP20");
+}
+
+#[test]
+fn a_timer_interrupt_blinks_pa5() {
+    let mut a = Asm::default();
+    a.label("reset");
+    // GPIOA and TIM3 clocks.
+    a.li(0, RCC).movs(1, 1).str(1, 0, RCC_IOPENR as u16);
+    a.movs(1, 2).str(1, 0, RCC_APBENR1 as u16);
+    // PA5 as a push-pull output: MODER[11:10] = 01.
+    a.li(0, GPIOA).ldr(1, 0, 0x00);
+    a.li(2, !(3 << 10)).ands(1, 2);
+    a.li(2, 1 << 10).orrs(1, 2).str(1, 0, 0x00);
+    // TIM3: 12 MHz / 12 / 1000 = an update every millisecond.
+    a.li(0, TIM3);
+    a.movs(1, 11).str(1, 0, 0x28);
+    a.li(1, 999).str(1, 0, 0x2c);
+    a.movs(1, 1).str(1, 0, 0x0c).str(1, 0, 0x00);
+    // TIM3_IRQn is 16.
+    a.li(0, NVIC_ISER).li(1, 1 << 16).str(1, 0, 0);
+    a.cpsie_i();
+    a.label("idle").wfi().b("idle");
+
+    a.label("tim3");
+    a.li(0, TIM3).movs(1, 0).str(1, 0, 0x10);
+    a.li(0, GPIOA)
+        .ldr(1, 0, 0x14)
+        .movs(2, 0x20)
+        .eors(1, 2)
+        .str(1, 0, 0x14);
+    a.li(0, COUNTER).ldr(1, 0, 0).adds(1, 1).str(1, 0, 0);
+    a.bx_lr();
+
+    let mut m = boot(image(&a, &[(16, "tim3")], &[]));
+    let mut levels = Vec::new();
+    for _ in 0..10 {
+        run_us(&mut m, 1_000);
+        levels.push(peek(&m, "mem", GPIOA + 0x14, Width::U32) & 0x20 != 0);
+    }
+    let count = peek(&m, "mem", COUNTER, Width::U32);
+    assert!(
+        (9..=11).contains(&count),
+        "one update a millisecond, ten milliseconds: {count}"
+    );
+    let toggles = levels.windows(2).filter(|w| w[0] != w[1]).count();
+    assert!(toggles >= 8, "PA5 blinks: {levels:?}");
+    // The pin itself follows ODR, through the port's mux.
+    assert_eq!(
+        peek(&m, "mem", GPIOA + 0x10, Width::U32) & 0x20,
+        peek(&m, "mem", GPIOA + 0x14, Width::U32) & 0x20,
+        "IDR reads back the driven level"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Two chips on one bus
+// ---------------------------------------------------------------------------
+
+/// The slave's seven-bit address, shifted into `OAR1`/`CR2.SADD` form.
+const ADDR8: u32 = 0x42 << 1;
+/// 100 kHz from 12 MHz: PRESC = 2, SCLL = 19, SCLH = 15 (RM0490 §24.4.10).
+const TIMINGR: u32 = 0x2000_0f13;
+const PAYLOAD: [u8; 4] = [0x11, 0x5a, 0xc3, 0x7e];
+
+const ISR: u16 = 0x18;
+const ICR: u16 = 0x1c;
+const ISR_TXIS: u16 = 1 << 1;
+const ISR_RXNE: u16 = 1 << 2;
+const ISR_ADDR: u16 = 1 << 3;
+const ISR_NACKF: u16 = 1 << 4;
+const ISR_STOPF: u16 = 1 << 5;
+
+/// Clock I2C1, program its timing, and leave its base in r4.
+fn i2c_init(a: &mut Asm) {
+    a.li(0, RCC).li(1, 1 << 21).str(1, 0, RCC_APBENR1 as u16);
+    a.li(4, I2C1).li(1, TIMINGR).str(1, 4, 0x10);
+}
+
+/// The master: write [`PAYLOAD`], retrying while nobody answers, then read
+/// four bytes into [`BUF`] and leave the mark.
+fn master() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.label("reset");
+    i2c_init(&mut a);
+    a.movs(1, 1).str(1, 4, 0x00); // PE
+    a.label("write");
+    // SADD, NBYTES = 4, AUTOEND, START; RD_WRN = 0.
+    a.li(1, ADDR8 | 4 << 16 | 1 << 25 | 1 << 13).str(1, 4, 0x04);
+    a.li(5, DATA).movs(6, 4);
+    a.label("wbyte").ldr(1, 4, ISR).movs(2, ISR_NACKF).tst(1, 2);
+    a.bcc(NE, "nack");
+    a.movs(2, ISR_TXIS).tst(1, 2).bcc(EQ, "wbyte");
+    a.ldrb(1, 5)
+        .str(1, 4, 0x28)
+        .adds(5, 1)
+        .subs(6, 1)
+        .bcc(NE, "wbyte");
+    a.wait_set(4, ISR, ISR_STOPF, "wstop");
+    a.str(2, 4, ICR).b("read");
+    // Not there yet: wait for the STOP the hardware sends, clear, retry.
+    a.wait_set(4, ISR, ISR_STOPF, "nack");
+    a.movs(1, ISR_NACKF | ISR_STOPF).str(1, 4, ICR).b("write");
+
+    a.label("read");
+    a.li(1, ADDR8 | 1 << 10 | 4 << 16 | 1 << 25 | 1 << 13)
+        .str(1, 4, 0x04);
+    a.li(5, BUF).movs(6, 4);
+    a.wait_set(4, ISR, ISR_RXNE, "rbyte");
+    a.ldr(1, 4, 0x24)
+        .strb(1, 5)
+        .adds(5, 1)
+        .subs(6, 1)
+        .bcc(NE, "rbyte");
+    a.wait_set(4, ISR, ISR_STOPF, "rstop");
+    a.str(2, 4, ICR);
+    a.li(0, MARK).movs(1, DONE as u16).str(1, 0, 0);
+    a.label("done").b("done");
+    image(&a, &[], &PAYLOAD)
+}
+
+/// The slave at 0x42: what a master writes goes to [`BUF`]; what a master
+/// reads is that, inverted.
+fn slave() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.label("reset");
+    i2c_init(&mut a);
+    a.li(1, 1 << 15 | ADDR8).str(1, 4, 0x08); // OAR1: OA1EN, OA1
+    a.movs(1, 1).str(1, 4, 0x00); // PE
+    a.li(7, BUF);
+    a.label("idle").ldr(1, 4, ISR).movs(2, ISR_ADDR).tst(1, 2);
+    a.bcc(EQ, "idle");
+    a.str(2, 4, ICR); // ADDRCF; the stretch ends
+    a.mov(5, 7);
+    a.li(2, 1 << 16).tst(1, 2).bcc(NE, "tx"); // ISR.DIR
+
+    a.label("rx").ldr(1, 4, ISR).movs(2, ISR_RXNE).tst(1, 2);
+    a.bcc(EQ, "rx_stop");
+    a.ldr(1, 4, 0x24).strb(1, 5).adds(5, 1).b("rx");
+    a.label("rx_stop")
+        .movs(2, ISR_STOPF)
+        .tst(1, 2)
+        .bcc(EQ, "rx");
+    a.str(2, 4, ICR).b("idle");
+
+    a.label("tx").ldr(1, 4, ISR).movs(2, ISR_TXIS).tst(1, 2);
+    a.bcc(EQ, "tx_nack");
+    a.ldrb(1, 5)
+        .movs(2, 0xff)
+        .eors(1, 2)
+        .str(1, 4, 0x28)
+        .adds(5, 1)
+        .b("tx");
+    a.label("tx_nack")
+        .movs(2, ISR_NACKF)
+        .tst(1, 2)
+        .bcc(EQ, "tx_stop");
+    a.str(2, 4, ICR);
+    a.label("tx_stop")
+        .movs(2, ISR_STOPF)
+        .tst(1, 2)
+        .bcc(EQ, "tx");
+    a.str(2, 4, ICR);
+    // Flush whatever was loaded for a byte the master never took.
+    a.movs(2, 1).str(2, 4, ISR).b("idle");
+    image(&a, &[], &[])
+}
+
+#[test]
+fn an_i2c_transaction_from_a_second_machine_round_trips() {
+    let chip = include_str!("../machines/stm32c011-chip.machine");
+    let board = include_str!("../machines/tests/stm32c011-pair.machine");
+    let mut loader = MemoryLoader::new().with("stm32c011-chip.machine", chip);
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options.realize.media.insert("main", master());
+    options.realize.media.insert("copro", slave());
+    let registry = catalog::registry().expect("a registry");
+    let mut m = rsemu::machine::build_with_includes(
+        "stm32c011-pair.machine",
+        board,
+        &mut loader,
+        &registry,
+        &options,
+    )
+    .unwrap_or_else(|e| panic!("the pair does not realize: {e}"));
+    assert!(m.device("main.cpu").is_some() && m.device("copro.cpu").is_some());
+
+    // Two START/address/four-byte/STOP legs at 100 kHz are under a
+    // millisecond; the loop is a condition so a slower scheduler only waits.
+    let mut elapsed = 0;
+    while peek(&m, "main.mem", MARK, Width::U32) != DONE && elapsed < 50_000 {
+        run_us(&mut m, 500);
+        elapsed += 500;
+    }
+    assert_eq!(
+        peek(&m, "main.mem", MARK, Width::U32),
+        DONE,
+        "the master never finished ({elapsed} us)"
+    );
+    let bytes = |space: &str| -> Vec<u8> {
+        (0..4)
+            .map(|i| peek(&m, space, BUF + i, Width::U8) as u8)
+            .collect()
+    };
+    assert_eq!(
+        bytes("copro.mem"),
+        PAYLOAD,
+        "the slave firmware got the write"
+    );
+    let back: Vec<u8> = PAYLOAD.iter().map(|b| !b).collect();
+    assert_eq!(bytes("main.mem"), back, "and answered the read");
+}

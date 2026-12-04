@@ -180,6 +180,7 @@ features! {
     "machine-stm32wb55",
     "machine-stm32wb35",
     "machine-stm32l476",
+    "machine-stm32c011",
     "dev-rp2350",
     "machine-rp2350a",
     "machine-rp2350a-riscv",

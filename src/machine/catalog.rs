@@ -637,6 +637,18 @@ pub static STM32L476: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32l476.machine"),
 };
 
+/// An STM32C011F6: a Cortex-M0+ that boots on its 48 MHz RC divided by four,
+/// with USART2 as the console. The `firmware` slot takes the flash image.
+#[cfg(feature = "machine-stm32c011")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32c011")))]
+pub static STM32C011: CatalogEntry = CatalogEntry {
+    name: "stm32c011",
+    summary: "STM32C011F6: Cortex-M0+ up to 48 MHz, 32 KiB flash, 6 KiB SRAM, GPIO A/B/C/F, \
+              I2C1, SPI1, USART2",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32c011.machine"),
+};
+
 /// A minimal Z80 board, when this build has a Z80.
 ///
 /// A synthetic board rather than a product: ROM at the reset vector, RAM above
@@ -1193,6 +1205,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32WB35);
     #[cfg(feature = "machine-stm32l476")]
     out.push(&STM32L476);
+    #[cfg(feature = "machine-stm32c011")]
+    out.push(&STM32C011);
     #[cfg(feature = "machine-rp2350a")]
     out.push(&RP2350A);
     #[cfg(feature = "machine-rp2350a-riscv")]
@@ -3024,6 +3038,15 @@ mod tests {
             #[cfg(feature = "machine-stm32l476")]
             ("stm32l476", "firmware") => &[
                 0x00, 0x80, 0x01, 0x20, // SP = 0x20018000
+                0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            // A C011 boots through the alias at zero too; the stack is the
+            // top of its 6 KiB of SRAM. `tests/stm32c0_board.rs` has the
+            // programs that do something.
+            #[cfg(feature = "machine-stm32c011")]
+            ("stm32c011", "firmware") => &[
+                0x00, 0x18, 0x00, 0x20, // SP = 0x20001800
                 0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
                 0xfe, 0xe7, // b .
             ],

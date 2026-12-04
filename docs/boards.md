@@ -463,6 +463,14 @@ thing the manual settled, with the line it was settled by, and a short list
 of what was not checked.
 `rsemu run stm32l476 --media firmware=app.bin`.
 
+`stm32c011` is the other end of the range: an **STM32C011F6**, a Cortex-M0+
+on a 48 MHz RC with no PLL, 32 KiB of flash and 6 KiB of SRAM. It also ships
+as a `template` (`machines/stm32c011-chip.machine`) so a board can carry it
+beside another chip — two clock roots, two address spaces, one shared I2C bus
+— and `machines/tests/stm32c011-pair.machine` does exactly that, with one chip
+reading and writing the other over I2C. `docs/platforms/stm32c0.md` has the
+account. `rsemu run stm32c011 --media firmware=app.bin`.
+
 `amiga-a500` is the one that boots a **desktop**. A
 68000, the full custom chipset — Agnus with the copper, the blitter and the
 beam, Denise, Paula, two 8520s, Gary's address decode — and a 3.5-inch drive on

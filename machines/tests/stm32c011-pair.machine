@@ -1,0 +1,41 @@
+# stm32c011-pair — two STM32C011s on one board, sharing an I2C bus.
+#
+# The smallest board on which "a second machine on the same bus" can be
+# said: two chips, each the whole of machines/stm32c011-chip.machine, with
+# their I2C1 blocks on one named bus. tests/stm32c0_board.rs runs a master
+# on `main` and a slave on `copro` and checks that a transaction round-trips.
+#
+# This is how rsemu puts two chips on one board — not two `Machine`s and a
+# bridge between them, but one machine with two of everything, the shape
+# machines/tests/heterogeneous.machine set down:
+#
+# * **Two crystals.** Each instance declares its own `hsi48`, so the board
+#   has two clock roots, `main.hsi48` and `copro.hsi48`: two RC oscillators
+#   with independent tolerances, ordered against each other on the
+#   cross-tree timeline. Each chip's RCC re-rates only its own tree.
+# * **Two address spaces**, `main.mem` and `copro.mem`, each with its own
+#   core, flash, SRAM and peripherals at the addresses RM0490 gives them.
+# * **What the chips share is named, not mapped.** I2C1 of each instance is
+#   on the bus the `i2c1-bus` argument names, so both are on `board-i2c`:
+#   one controller's master drives the other's slave face. Everything a chip
+#   owns alone — its USARTs' character ports, its SPI bus, its flash image —
+#   takes an argument per instance so that nothing meets by accident.
+# * **A reset stays on its chip.** `system-reset = false`: a watchdog or a
+#   SYSRESETREQ on one chip resets that chip's core and not the other chip,
+#   where `true` would reset the whole machine — both chips — as the catalog
+#   board, which is one chip, wants.
+#
+# The two `firmware` slots are `main` and `copro`.
+
+include "stm32c011-chip.machine"
+
+machine "stm32c011-pair" {
+  instance main = stm32c011(
+    firmware = "main", console = "main-console", usart1-port = "main-usart1",
+    i2c1-bus = "board-i2c", spi1-bus = "main-spi1", system-reset = false
+  )
+  instance copro = stm32c011(
+    firmware = "copro", console = "copro-console", usart1-port = "copro-usart1",
+    i2c1-bus = "board-i2c", spi1-bus = "copro-spi1", system-reset = false
+  )
+}

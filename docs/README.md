@@ -93,6 +93,7 @@ the question never arises.
 | [`platforms/stm32wb.md`](platforms/stm32wb.md) | The `stm32wb55` and `stm32wb35` boards: a Cortex-M4F and a BLE coprocessor modelled as ST's wireless stack behind the IPCC mailbox, with no radio; ST's own HAL as the test |
 | [`platforms/stm32wb-inventory.md`](platforms/stm32wb-inventory.md) | Every STM32WB peripheral's base, size, class, vector and RCC bit, and the exact WB35-vs-WB55 diff the board generator is drawn from |
 | [`platforms/stm32l4.md`](platforms/stm32l4.md) | The `stm32l476` board, the first STM32L4: what stands at every address the CMSIS header defines, what has no class, what RM0351 and the datasheet settled, and what was not verified against them |
+| [`platforms/stm32c0.md`](platforms/stm32c0.md) | The `stm32c011` board and the same chip as a `template`: what is at each address, the HSI48 clock tree, why there is no system bootloader, and how two chips share one board and one I2C bus |
 
 #### Which board boots what, and how far
 
