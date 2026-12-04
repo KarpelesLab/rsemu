@@ -308,6 +308,7 @@ full = [
     "dev-stm32-flash-h7",
     "machine-stm32h743",
     "machine-stm32l4s5",
+    "dev-nrf52",
     "dev-rp2350",
     "machine-rp2350a",
     "machine-rp2350a-riscv",
@@ -3134,6 +3135,17 @@ machine-stm32l4s5 = [
 # array can be a host file (`--drive otp=otp.bin`), through the seam every
 # drive uses. That feature is empty -- no dependency, one `no_std` module.
 dev-rp2350 = ["dev-arm", "bus-spi", "bus-i2c", "bus-usb", "dev-medium"]
+
+# Nordic nRF52 peripherals (src/dev/nrf52/): the tasks/events/shortcuts shape
+# every nRF block shares, written once, and the PPI that routes any block's
+# events to any block's tasks without the CPU; CLOCK/POWER, NVMC with its
+# flash and UICR, FICR, GPIO with GPIOTE, RTC, TIMER, WDT, RNG, ECB, TEMP, EGU,
+# and the shared serial instances (UARTE, UART, SPIM, SPIS, TWIM) with
+# EasyDMA. Written from Nordic's nRF52832 and nRF52840 Product Specifications,
+# with register offsets from the BSD-3-Clause MDK in nrfx v4.7.1. Needs
+# `bus-spi` and `bus-i2c` for the SPI and I2C instances, and `purecrypto`
+# (permitted) for the AES behind ECB. `no_std + alloc`, no `unsafe`.
+dev-nrf52 = ["bus-spi", "bus-i2c", "dep:purecrypto"]
 
 # The RP2350A board (machines/rp2350a.machine plus the classes it names): a
 # Raspberry Pi RP2350A as a Pico 2 carries it -- two Cortex-M33 cores with

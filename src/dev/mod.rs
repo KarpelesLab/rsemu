@@ -286,6 +286,10 @@ pub mod stm32;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-rp2350")))]
 pub mod rp2;
 
+#[cfg(feature = "dev-nrf52")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-nrf52")))]
+pub mod nrf52;
+
 #[cfg(feature = "dev-q35")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-q35")))]
 pub mod q35;
