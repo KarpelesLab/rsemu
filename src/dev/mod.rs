@@ -21,6 +21,7 @@
 //! | [`atmel`] | `dev-at24c`, `dev-atecc` | Atmel/Microchip I²C parts: the AT24C EEPROM and the ATECC508A/608 secure element |
 //! | [`infineon`] | `dev-optiga` | Infineon parts: the OPTIGA Trust M secure element on I²C |
 //! | [`tropic`] | `dev-tropic01` | Tropic Square parts: the TROPIC01 secure element on SPI |
+//! | [`ds28c36`] | `dev-ds28c36` | the DS28C36B secure authenticator, as the Coldcard bootloader drives it (issue #28's interface spec) |
 //! | [`mos`] | `dev-mos8520` | MOS Technology peripherals: the 8520 CIA an Amiga has two of |
 //! | [`medium`] | `dev-medium` | what a drive's platter *is*: the storage seam every block device stores its bytes behind |
 //! | [`disc`] | `dev-disc` | what a **CD** is: frame layout, user-data extraction, MSF and a synthesised table of contents, for both drives that hold one |
@@ -236,6 +237,10 @@ pub mod st25dv;
 #[cfg(feature = "dev-st25r3916")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-st25r3916")))]
 pub mod st25r3916;
+
+#[cfg(feature = "dev-ds28c36")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-ds28c36")))]
+pub mod ds28c36;
 
 #[cfg(feature = "dev-sms")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sms")))]

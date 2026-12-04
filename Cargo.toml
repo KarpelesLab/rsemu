@@ -261,6 +261,7 @@ full = [
     "dev-atecc",
     "dev-optiga",
     "dev-tropic01",
+    "dev-ds28c36",
     "dev-stm32-i2c",
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",
@@ -2130,6 +2131,22 @@ dev-optiga = ["bus-i2c", "dep:purecrypto"]
 # SHA-256/512, HMAC and KMAC; every key and random byte comes from the board's
 # `seed`.
 dev-tropic01 = ["bus-spi", "dep:purecrypto"]
+
+# The Analog Devices (Maxim) DS28C36B DeepCover secure authenticator
+# (src/dev/ds28c36.rs): "SE2" on the Coldcard Mk4, Mk5 and Q. Modelled as that
+# host drives it, from issue #28's interface spec comment -- the full datasheet
+# is NDA-only and was not used. Seven-bit address 0x1B, the opcode/length frame
+# and the count/result answer, busy-NACK polling on the read; the eleven
+# commands Coldcard sends (Write Buffer, Read/Write Memory, HMAC Page
+# Authentication, the HMAC one-time-pad Encrypted Read and authenticated
+# encrypted write, Read/Set Page Protection, Generate ECC Key Pair, Authenticate
+# ECDSA Public Key with the ECDH into secret S, and Compute S, whose construction
+# is emulator-defined and frozen by a snapshot tag); the 32-page map and the
+# one-way page protections. Read RNG, Decrement, Read Buffer, sign/verify, the
+# ECDSA write and GPIO are not in any usable source and answer a failure. Needs
+# `bus-i2c` and pulls `purecrypto` for SHA-256, HMAC and P-256; every random
+# byte, the ROM ID and the generated key come from the board's `seed`.
+dev-ds28c36 = ["bus-i2c", "dep:purecrypto"]
 
 # The STM32 I2C peripheral, **v1** -- the F1/F2/F4/L1 block with
 # CR1/CR2/OAR1/DR/SR1/SR2/CCR, not the completely different F0/F3/F7/H7 one with

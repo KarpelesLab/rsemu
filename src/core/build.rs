@@ -144,6 +144,7 @@ features! {
     "dev-atecc",
     "dev-optiga",
     "dev-tropic01",
+    "dev-ds28c36",
     "dev-stm32-i2c",
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",

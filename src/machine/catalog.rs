@@ -1431,6 +1431,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::infineon::register(&mut reg)?;
     #[cfg(feature = "dev-tropic01")]
     crate::dev::tropic::register(&mut reg)?;
+    #[cfg(feature = "dev-ds28c36")]
+    crate::dev::ds28c36::register(&mut reg)?;
     #[cfg(feature = "dev-apple1")]
     crate::dev::apple1::register(&mut reg)?;
     #[cfg(feature = "dev-amiga")]
@@ -1647,6 +1649,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::infineon::bind(&mut b)?;
     #[cfg(feature = "dev-tropic01")]
     crate::dev::tropic::bind(&mut b)?;
+    #[cfg(feature = "dev-ds28c36")]
+    crate::dev::ds28c36::bind(&mut b)?;
     #[cfg(feature = "dev-apple1")]
     crate::dev::apple1::bind(&mut b)?;
     #[cfg(feature = "dev-amiga")]
@@ -1862,6 +1866,8 @@ pub fn classes() -> ClassTable {
     for schema in crate::dev::tropic::schemas() {
         table.insert(schema);
     }
+    #[cfg(feature = "dev-ds28c36")]
+    table.insert(crate::dev::ds28c36::schema());
     #[cfg(feature = "dev-amiga")]
     for schema in crate::dev::amiga::schemas() {
         table.insert(schema);
