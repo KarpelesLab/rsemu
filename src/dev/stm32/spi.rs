@@ -2316,33 +2316,39 @@ impl MemOps for RegisterBlock {
             .with_endian(Endian::Little)
     }
 
+    /// Every register but `DR`, and `SR` while its read would clear nothing:
+    /// a driver polling `TXE` or `BSY` is a loop `core::idle` may skip (#87).
+    ///
+    /// What `SR` says moves at a frame's end, which is this peripheral's own
+    /// event ([`Device::next_event_tick`]) and so bounds any skip, at a
+    /// write on the bus, or at a slave-pin edge another device drives. The
+    /// catch-up a read makes first only brings the peripheral to the instant
+    /// of the read, where the scheduler would have brought it anyway.
+    ///
+    /// A read of `SR` has three side effects (see [`read_register`]), each
+    /// standing only on a flag that is already set when this is asked —
+    /// catch-up sets none of them: `MODF` comes from a write or an `nss-in`
+    /// edge, `FRE` never sets here, and the `OVR` clear needs the `DR` read
+    /// before it, which is asked about as `ovr_dr_read` whatever `OVR` says.
+    ///
+    /// [`read_register`]: RegisterBlock::read_register
     fn steady_read(&self, offset: u64, len: u64) -> bool {
-        // What a driver polls — `SR.TXE`, `SR.BSY`, `SR.RXNE` (issue #87) —
-        // moves only at a frame's events, which this device publishes and a
-        // skip stops short of (`Shared::next_event`; on a wired link every
-        // `SCK` edge is one, so there is little room inside a frame), or on
-        // a write. So a read is steady unless it has an effect of its own:
-        //
-        // * `DR` pops the receive side, every time;
-        // * `SR` is a step of §28.3.10's clearing sequences while `MODF` stands
-        //   unseen, or `OVR` after a `DR` read, and clears `FRE` (§28.5.3).
-        //
-        // Every other register is a plain read, and so is a gated block's zero.
         let register = offset & !3;
         let within = offset - register;
         if !matches!(len, 1 | 2 | 4) || within + len > 4 || (len == 4 && within != 0) {
             return false;
         }
+        if register > LAST_REGISTER || !self.shared.gate.live() {
+            // Zero, and nothing behind it.
+            return true;
+        }
         match register {
             0x0c => false,
             0x08 => {
-                if !self.shared.gate.live() {
-                    return true;
-                }
                 let state = self.shared.state.lock();
-                !(state.sr & SR_MODF != 0 && !state.modf_sr_seen
-                    || state.sr & SR_OVR != 0 && state.ovr_dr_read
-                    || state.sr & SR_FRE != 0)
+                (state.sr & SR_MODF == 0 || state.modf_sr_seen)
+                    && !state.ovr_dr_read
+                    && state.sr & SR_FRE == 0
             }
             _ => true,
         }
