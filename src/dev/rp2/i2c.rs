@@ -1041,9 +1041,9 @@ impl State {
 
     /// The core's `ic_en`, which `IC_ENABLE_STATUS.IC_EN` reads: set with
     /// `IC_ENABLE.ENABLE`, and falling only once both state machines are
-    /// idle. A master disabled mid-command finishes the command — "always
-    /// finishes its current transfer before turning off ic_en" (DW_apb_i2c
-    /// databook, signal `ic_en`) — and one disabled while it holds the bus
+    /// idle. A master disabled mid-command finishes the command before
+    /// `ic_en` falls (DW_apb_i2c databook, signal `ic_en`), and one disabled
+    /// while it holds the bus
     /// for a command without STOP "continues to remain active, holding the
     /// SCL line low" (§12.2.10.3), until it is enabled again or reset.
     fn ic_en(&self) -> bool {
@@ -1650,8 +1650,8 @@ impl State {
         if quitting {
             // Disabled: an acknowledge given before is finished, and the
             // transfer goes no further — the next byte in is refused, no
-            // byte more goes out ("the slave continues receiving until the
-            // remote master aborts the transfer"; IC_ENABLE_STATUS).
+            // byte more goes out, and what the remote master does next is
+            // its own business (DW_apb_i2c databook, IC_ENABLE_STATUS).
             if self.slave.phase == SlavePhase::TxAck && !self.slave.acked {
                 self.raw |= INT_RX_DONE;
             }
