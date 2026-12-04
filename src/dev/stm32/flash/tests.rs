@@ -2504,6 +2504,20 @@ fn a_wb_empty_check_follows_the_first_double_word_across_a_reset() {
 }
 
 #[test]
+fn an_l4plus_latency_is_four_bits_and_an_l4s_three() {
+    // RM0432 §3.7.1: an L4+'s `ACR.LATENCY` is [3:0], for wait states up to
+    // fifteen; RM0351 §3.7.1 gives an L4 [2:0].
+    let plus = build(Variant::L4Plus, L4_SIZE, Some(0xffef_f8aa | (1 << 21)));
+    plus.poke(ACR, 0x0000_060f).unwrap();
+    assert_eq!(plus.peek(ACR) & 0xf, 0xf);
+    assert_eq!(plus.latency(), 15);
+    let l4 = l4();
+    l4.poke(ACR, 0x0000_060f).unwrap();
+    assert_eq!(l4.peek(ACR) & 0xf, 0x7);
+    assert_eq!(l4.latency(), 7);
+}
+
+#[test]
 fn a_wb_snapshot_round_trips_a_suspended_operation_and_a_half_double_word() {
     let saved = wb();
     unlock(&saved);

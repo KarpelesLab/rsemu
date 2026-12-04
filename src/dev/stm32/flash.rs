@@ -2804,8 +2804,15 @@ impl Shared {
         match offset {
             ACR => {
                 // `LATENCY[2:0]`, `PRFTEN`, `ICEN`, `DCEN`, `ICRST`, `DCRST`,
-                // `RUN_PD`, `SLEEP_PD` (RM0351 §3.7.1).
-                *state.word_mut(ACR) = value & 0x0000_7f07;
+                // `RUN_PD`, `SLEEP_PD` (RM0351 §3.7.1). An L4+'s `LATENCY` is
+                // four bits, for its fifteen wait states (RM0432 §3.7.1;
+                // `FLASH_ACR_LATENCY_Msk` is 0xF in `stm32l4s5xx.h`).
+                let latency = if self.variant == Variant::L4Plus {
+                    0xf
+                } else {
+                    0x7
+                };
+                *state.word_mut(ACR) = value & (0x0000_7f00 | latency);
             }
             L4_KEYR => self.write_key(state, value)?,
             L4_OPTKEYR => self.write_optkey(state, value)?,
@@ -3996,8 +4003,9 @@ impl Flash {
     /// `ACR.LATENCY`, the wait-state count firmware asked for.
     #[must_use]
     pub fn latency(&self) -> u32 {
-        // Three bits on an F4 or L4, four on a U5 (`FLASH_ACR_LATENCY_Msk`).
-        let mask = if self.shared.variant.is_u5() {
+        // Three bits on an F4 or L4, four on an L4+ or a U5
+        // (`FLASH_ACR_LATENCY_Msk`).
+        let mask = if self.shared.variant.is_u5() || self.shared.variant == Variant::L4Plus {
             0xf
         } else {
             0b111
