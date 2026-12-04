@@ -104,7 +104,9 @@
 //!   converts as 1000 mV, and a VBAT no list covers is the default level
 //!   below, divided the same way. ADC2's channels 17 and 18 are DAC1's
 //!   internal outputs on both families, not these, and are ordinary channels
-//!   here.
+//!   here. So are ADC3's channels 14 and 15, which carry the same two DAC1
+//!   outputs on the L47x/L49x (RM0351 §18.4.11): no DAC is modelled
+//!   behind them, so they read their list entries like a pad.
 //! - **Any other channel** reads the entry of its number in `adc1-mv`,
 //!   `adc2-mv` or `adc3-mv` — lists of millivolts indexed by channel, so
 //!   `adc1-mv = [0, 0, 0, 0, 0, 1650]` puts 1.65 V on ADC1's channel 5. Entry
