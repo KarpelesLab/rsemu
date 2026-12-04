@@ -491,9 +491,14 @@ before it may change the voltage scale — an image that skips it spins on
 `VOSRDY` as the part does. The data cache is coherent unless the board's
 `cache` parameter says `incoherent`, which holds its lines: a DMA-written
 buffer stays stale until firmware invalidates it, and that is the mode for
-finding a driver that forgets to. The machine file lists what has no class
-yet (EXTI, MDMA, DMAMUX, QUADSPI, the SPIs, the display path).
-`rsemu run stm32h743 --media firmware=app.bin`.
+finding a driver that forgets to. The display path of the OneKey Touch and
+Pro is there: DMA2D (`st.dma2d`), the LTDC (`st.ltdc`) scanning two layers out
+to a panel a host shows through `host::display::panel` (`lcd-width` x
+`lcd-height`, 24 MHz pixel clock), and the FMC's SDRAM banks at 0xC0000000
+and 0xD0000000, which answer once firmware has initialised them if the board
+fits a part with `-p sdram1=32M` or `-p sdram2=32M` (the NUCLEO has none).
+The machine file lists what has no class yet (EXTI, MDMA, DMAMUX, QUADSPI,
+the SPIs, DCMI, JPEG, USB OTG). `rsemu run stm32h743 --media firmware=app.bin`.
 
 `stm32f205` is the F4's predecessor: an **STM32F205RE**, a Cortex-M3 at up to
 120 MHz with no FPU, 512 KiB of flash and 112 + 16 KiB of SRAM, on the F4's

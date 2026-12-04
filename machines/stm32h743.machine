@@ -17,6 +17,18 @@
 # buffer the core wrote is unseen by DMA until it is cleaned — the bugs that
 # model exists to catch (src/cpu/arm/v7m/cache.rs).
 #
+# The display path is the OneKey Touch/Pro's: DMA2D (Chrom-ART) draws, the
+# LTDC scans two layers out to a parallel-RGB panel, and the FMC's SDRAM
+# banks hold the frame buffers. The NUCLEO-H743ZI2 carries no SDRAM, so none
+# is fitted by default: `-p sdram1=32M` (SDNE0, 0xC0000000) or `-p
+# sdram2=32M` (SDNE1, 0xD0000000) fits one, and it answers once firmware has
+# run RM0433 §22.9.3's initialisation, cleared `SDCRx.WP` and set
+# `BCR1.FMCEN`. The panel is `lcd-width` x `lcd-height` (default 480 x 272)
+# and the LTDC's pixel clock is `pixclk`: the RCC's PLL3, which makes the
+# LTDC kernel clock on the part, is not modelled, so the board fixes it at
+# 24 MHz and the frame rate follows from the totals firmware programs. A
+# host shows the panel through `host::display::panel`.
+#
 # Firmware must write the supply configuration (`HAL_PWREx_ConfigSupply`)
 # before it changes the voltage scale: an image that skips it spins on
 # `PWR_D3CR.VOSRDY` for ever, as the part does (RM0433 §6.4.1; `st.pwr`'s
@@ -25,7 +37,8 @@
 # Sources. ST **RM0433** Rev 9 (the STM32H742/743/750/753 reference manual)
 # for the memory map (§2.3.2, Table 7 and Figure 7), the embedded flash
 # (§4), the power controller (§6), the RCC (§8), the GPIO reset values
-# (§11.4) and the vector table (§21, Table 145). ST's CMSIS device header
+# (§11.4), the vector table (§21, Table 145), DMA2D (§18), the FMC and its
+# SDRAM controller (§22) and the LTDC (§32). ST's CMSIS device header
 # `stm32h743xx.h` (cmsis-device-h7, Apache-2.0) for every base address,
 # `IRQn_Type` and `RCC_*ENR_*EN_Pos` below — each base and vector was then
 # checked against the manual. The DEV_ID (0x450) and revision V's REV_ID
@@ -39,10 +52,15 @@
 #
 # The EXTI (the H7's has per-CPU registers no `st.exti` variant decodes),
 # SYSCFG beyond a scratch page (`syscfg` below), MDMA, BDMA, DMAMUX1/2,
-# QUADSPI, the SPIs (the H7's SPI is a new block), ADCs, DAC, LTDC, DMA2D,
-# JPEG, Ethernet, USB OTG, FDCAN, SAI, SPDIFRX, DFSDM, HRTIM, LPTIMs, the
-# comparators, HSEM and the RAMECC monitors: none has a class here, and an
-# access to any of their addresses is a BusFault. DMA1 and DMA2 are placed
+# QUADSPI and its memory window at 0x90000000, the SPIs (the H7's SPI is a
+# new block), ADCs, DAC, DCMI, JPEG, Ethernet, USB OTG HS and FS, FDCAN, SAI,
+# SPDIFRX, DFSDM, HRTIM, LPTIMs, the comparators, HSEM and the RAMECC
+# monitors: none has a class here, and an access to any of their addresses
+# is a BusFault. Nor is a MIPI DSI host (0x50000000): the H743 has none — it
+# is the H747/H757's (RM0399) — and the LTDC drives its panel directly.
+# DMA2D and the LTDC master `mem`, so they reach the DTCM, which on the part
+# only the core and the MDMA do. DMA2D's YCbCr input and the FMC's `BMAP`
+# remapping are not modelled (src/dev/stm32/dma2d.rs, fmc.rs). DMA1 and DMA2 are placed
 # with no request routing (DMAMUX1 is what feeds them on this part), so they
 # serve memory-to-memory transfers. The system memory (the ST bootloader,
 # 0x1FF00000) is not present. The double-precision half of the M7's FPU is
@@ -59,6 +77,12 @@ machine "stm32h743" {
   param cache   = "coherent"
   # SDMMC1's card slot. Empty unless a host opens it.
   param sd-slot = "sd0"
+  # The SDRAM on each FMC SDRAM bank, in bytes; 0 for none (the NUCLEO's).
+  param sdram1 = 0
+  param sdram2 = 0
+  # The panel on the LTDC, in pixels.
+  param lcd-width  = 480
+  param lcd-height = 272
 
   # The memory map: `stm32h743xx.h`'s `D1_ITCMRAM_BASE`, `D1_DTCMRAM_BASE`,
   # `D1_AXISRAM_BASE`, `D2_AHBSRAM_BASE`, `D3_SRAM_BASE`, `D3_BKPSRAM_BASE`,
@@ -103,6 +127,9 @@ machine "stm32h743" {
   object pclk4   "clock" { clock = hclk }
   object timclk1 "clock" { clock = hclk }
   object timclk2 "clock" { clock = hclk }
+  # The LTDC's pixel clock, `ltdc_ker_ck` (RM0433 Table 271), which PLL3's R
+  # output makes on the part. PLL3 is not modelled, so it is fixed here.
+  object pixclk  "clock" { clock = hse * 3 }
 
   space mem { width = 32 }
 
@@ -232,11 +259,28 @@ machine "stm32h743" {
   object dma1 "st.dma" { clock = hclk, space = mem, variant = "stream" }
   object dma2 "st.dma" { clock = hclk, space = mem, variant = "stream" }
 
-  # The FMC. `SystemInit` writes `BTCR[0]` to switch bank 1 off out of
-  # reset, so its registers have to be there (`FMC_R_BASE`, 0x52004000).
-  # Nothing is on the external bus.
+  # The FMC (RM0433 §22). `SystemInit` writes `BTCR[0]` to switch bank 1
+  # off out of reset, so its registers have to be there (`FMC_R_BASE`,
+  # 0x52004000). Nothing is on the NOR/PSRAM bus; an SDRAM is fitted to a
+  # bank by `sdram1`/`sdram2`, and its window is mapped below either way.
   space fmcbus { width = 28, unassigned = read-as-zeros }
-  object fmc "st.fmc" { bus = "fmcbus" }
+  object fmc "st.fmc" {
+    bus = "fmcbus", variant = "h7"
+    sdram1 = sdram1, sdram2 = sdram2
+  }
+
+  # DMA2D, the Chrom-ART accelerator (RM0433 §18). RM0433 Rev 9 gives the
+  # H7's block a three-bit `CR.MODE` with the two fixed-colour blends,
+  # `CR.LOM`, sixteen-bit line offsets and `OPFCCR.SB` — the additions
+  # `st.dma2d` has as its "u5" variant — and the header agrees
+  # (`DMA2D_CR_LOM`, `DMA2D_OPFCCR_SB`). It runs on the AXI/AHB3 clock.
+  object dma2d "st.dma2d" { clock = hclk, space = mem, variant = "u5" }
+
+  # The LTDC (RM0433 §32), scanning out on `pixclk`.
+  object ltdc "st.ltdc" {
+    clock = pixclk, space = mem
+    width = lcd-width, height = lcd-height
+  }
 
   # ---------------------------------------------------------------------
   # The map
@@ -274,9 +318,11 @@ machine "stm32h743" {
   map mem d2-ahb1 + 0x0000 size 0xd0  = dma1
   map mem d2-ahb1 + 0x0400 size 0xd0  = dma2
   map mem d2-ahb2 + 0x1800 size 0x0c  = rng
+  map mem d1-apb1 + 0x1000 size 4K    = ltdc        # LTDC_BASE
   map mem d1-apb1 + 0x3000 size 0x0c  = wwdg
+  map mem d1-ahb1 + 0x1000 size 0xc00 = dma2d       # DMA2D_BASE; CLUTs at +0x400/+0x800
   map mem d1-ahb1 + 0x2000 size 0x164 = eflash      # FLASH_R_BASE
-  map mem d1-ahb1 + 0x4000 size 0x120 = fmc         # FMC_R_BASE
+  map mem d1-ahb1 + 0x4000 size 0x15c = fmc         # FMC_R_BASE, through SDSR
   map mem d1-ahb1 + 0x7000 size 0x400 = sdmmc1
   map mem d3-apb1 + 0x0400 size 1K    = syscfg
   map mem d3-apb1 + 0x0c00 size 0x34  = lpuart1
@@ -299,6 +345,8 @@ machine "stm32h743" {
   map mem d3-ahb1 + 0x4c00 size 0x18  = crc
   map mem 0x5c001000       size 0x10  = dbgmcu      # DBGMCU_BASE
   map mem 0x60000000       size 256M  = fmc.bank1   # FMC bank 1: NE1-NE4
+  map mem 0xc0000000       size 256M  = fmc.sdram1  # SDRAM bank 1: SDNE0
+  map mem 0xd0000000       size 256M  = fmc.sdram2  # SDRAM bank 2: SDNE1
 
   # ---------------------------------------------------------------------
   # Interrupts: `IRQn_Type` in stm32h743xx.h, interrupt n -> cpu.irq{n}
@@ -353,6 +401,9 @@ machine "stm32h743" {
   wire rng.irq       -> cpu.irq80  # RNG
   wire uart7.irq     -> cpu.irq82  # UART7
   wire uart8.irq     -> cpu.irq83  # UART8
+  wire ltdc.irq      -> cpu.irq88  # LTDC
+  wire ltdc.err      -> cpu.irq89  # LTDC_ER
+  wire dma2d.irq     -> cpu.irq90  # DMA2D
   wire i2c4.ev       -> cpu.irq95  # I2C4_EV
   wire i2c4.er       -> cpu.irq96  # I2C4_ER
   wire lpuart1.irq   -> cpu.irq142 # LPUART1
@@ -370,6 +421,8 @@ machine "stm32h743" {
   wire rcc.ahb1rst1 -> dma2.reset
   wire rcc.ahb2en6  -> rng.enable
   wire rcc.ahb2rst6 -> rng.reset
+  wire rcc.ahb3en4   -> dma2d.enable
+  wire rcc.ahb3rst4  -> dma2d.reset
   wire rcc.ahb3en12  -> fmc.enable
   wire rcc.ahb3rst12 -> fmc.reset
   wire rcc.ahb3en16  -> sdmmc1.enable
@@ -436,6 +489,8 @@ machine "stm32h743" {
   wire rcc.apb2rst4 -> usart1.reset
   wire rcc.apb2en5  -> usart6.enable
   wire rcc.apb2rst5 -> usart6.reset
+  wire rcc.apb3en3  -> ltdc.enable
+  wire rcc.apb3rst3 -> ltdc.reset
   wire rcc.apb3en6  -> wwdg.enable
   wire rcc.apb4en3  -> lpuart1.enable
   wire rcc.apb4rst3 -> lpuart1.reset

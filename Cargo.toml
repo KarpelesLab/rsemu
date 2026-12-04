@@ -3144,10 +3144,12 @@ machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall", "dev-stm32-crs"]
 # terminal. It boots from flash through BOOT_ADD0 on the 64 MHz HSI; RCC models
 # the three domains and PLL1 (`variant = "h7"`), PWR the supply configuration
 # firmware must write before it changes VOS, and the data cache is the coherent
-# model unless the board's `cache` parameter says "incoherent". What has no
-# class (EXTI, MDMA, DMAMUX, QUADSPI, the SPIs, the display path and more) is
-# left unmapped. Written from ST RM0433 and the CMSIS stm32h743xx.h
-# (Apache-2.0). Adds no dependencies.
+# model unless the board's `cache` parameter says "incoherent". The display
+# path the OneKey Touch/Pro use is here: DMA2D, the LTDC on a host-visible
+# panel, and the FMC's SDRAM banks, fitted with `-p sdram1=`/`sdram2=`. What
+# has no class (EXTI, MDMA, DMAMUX, QUADSPI, the SPIs and more) is left
+# unmapped. Written from ST RM0433 and the CMSIS stm32h743xx.h (Apache-2.0).
+# Adds no dependencies.
 machine-stm32h743 = [
     "cpu-arm-v7m",
     # FPv5-SP-D16: `part = "cortex-m7f"`. The H743's double-precision half is
@@ -3169,8 +3171,13 @@ machine-stm32h743 = [
     # SDMMC1, the H7's own host controller with its internal DMA. It brings
     # `dev-sd-card`; the slot is empty until a host opens it.
     "dev-stm32-sdmmc",
-    # The FMC, whose registers SystemInit writes before main.
+    # The FMC, whose registers SystemInit writes before main, with SDRAM
+    # behind its `h7` variant.
     "dev-stm32-fmc",
+    # The Chrom-ART accelerator, `st.dma2d`, at 0x52001000.
+    "dev-stm32-dma2d",
+    # The LCD-TFT controller, `st.ltdc`, at 0x50001000.
+    "dev-stm32-ltdc",
 ]
 
 # The STM32L4S5 board (machines/stm32l4s5.machine, the third entry in
