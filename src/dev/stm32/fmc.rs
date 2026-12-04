@@ -120,6 +120,7 @@
 //! | `l4` (default) | STM32L47x/L48x FSMC, RM0351 §16 | — |
 //! | `f4` | STM32F405/415/407/417 FSMC (and the F2's, which is the same block), RM0090 §36 | banks 2 and 4 too; no `CPSIZE`, no `CCLKEN` |
 //! | `f42x` | STM32F427/437/429/439 FMC, RM0090 §37 | as `f4`, plus `CPSIZE`, `CCLKEN` and the SDRAM controller's registers |
+//! | `h7` | STM32H742/743/750/753 FMC, RM0433 §22 | bank 3 only, as `l4`; `FMCEN`, `BMAP`, a 32-bit `MWID`, and SDRAM devices behind the SDRAM controller — see below |
 //!
 //! On an F4 the NAND/PC-card side is three banks rather than one, each with
 //! its own `PCRx`, `SRx`, `PMEMx`, `PATTx` and (banks 2 and 3) `ECCRx`, and
@@ -147,6 +148,53 @@
 //! The interrupt is still vector position 48 (`FSMC_IRQn`/`FMC_IRQn` in the
 //! F4 headers), and it is high while any of the three banks has a flag and its
 //! enable both set.
+//!
+//! # The H7 variant, and SDRAM that answers
+//!
+//! `variant = "h7"` is the STM32H742/743/750/753 FMC of RM0433 §22. Its
+//! register file is the F42x's offsets with one NAND bank, bank 3, as on the
+//! L4 (§22.8.7 has no `PCR2` or `PCR4`), and:
+//!
+//! * **`BCR1.FMCEN`** (bit 31): "This bit enables/disables the FMC". It
+//!   resets to zero, so neither the bank-1 window nor an SDRAM bank answers
+//!   until firmware sets it; what a master sees from a disabled controller is
+//!   not stated, and this model returns the slave error of a disabled bank.
+//!   `BMAP` (25:24), `WFDIS` (21) and `CCLKEN` (20) are stored; `BMAP`'s swap
+//!   and remap of Table 156 are **not** modelled — the windows stay where the
+//!   board maps them, the default mapping.
+//! * **`MWID` = `10` is 32 bits** on bank 1: a narrower access reads the
+//!   whole word and keeps its lanes, and writes only its own.
+//! * **`SDCMR.MRD` is fourteen bits** (22:9) and `SDSR` has no `BUSY`; its
+//!   `MODES1`/`MODES2` follow the commands.
+//!
+//! An H7 board fits an SDRAM with the `sdram1`/`sdram2` properties — the
+//! device's size in bytes on `SDNE0`/`SDNE1`, a power of two up to the
+//! bank's 256 MiB, zero (the default) for none. The controller then publishes
+//! two more regions, `sdram1` and `sdram2`, each a 256 MiB window a board maps
+//! at `0xC000_0000` and `0xD000_0000` (Figure 98, default mapping). The device
+//! is this controller's to save: its bytes are in the snapshot chunk, after
+//! the registers, and a power-on reset clears them while a reset line keeps
+//! them.
+//!
+//! An access to an SDRAM window goes through the rules of §22.5's list of AXI
+//! slave errors, which this model returns as bus faults:
+//!
+//! * the FMC disabled (`FMCEN` clear);
+//! * "Attempting to read/write access from/to SDRAM bank when it is not yet
+//!   initialized": a bank is taken to be initialised once a Load Mode
+//!   Register command (`SDCMR.MODE` = `100`) has been issued to it with its
+//!   `CTBx` set, the last step of §22.9.3's sequence;
+//! * "Violation of the SDRAM address range": an offset past what `SDCRx`'s
+//!   `NC`, `NR`, `MWID` and `NB` address (Tables 162–165);
+//! * "Writing to a write protected SDRAM bank": `SDCRx.WP`, which resets
+//!   **set** (`0x0000 02D0`), so firmware has to clear it before it stores.
+//!
+//! Past those, the access reaches the device, which a smaller part than the
+//! programmed geometry repeats through. An access to a bank in self-refresh
+//! or power-down brings it back to normal mode, as §22.9.4 says; the auto-
+//! refresh, the read FIFO, `RBURST`/`RPIPE` and every timing cost nothing,
+//! and `SDSR.RE` never sets. A bank with nothing fitted passes the same
+//! checks and reads zero.
 //!
 //! **Timing costs nothing.** `BTRx`, `BWTRx`, `PMEM`, `PATT` and the wait,
 //! burst and clock fields of `BCRx` are stored and read back, and an access
@@ -323,7 +371,12 @@
 //! positions. For the F4 variants, ST **RM0090** §36 (FSMC) and §37 (FMC) and
 //! the CMSIS `stm32f407xx.h`/`stm32f427xx.h` headers (cmsis-device-f4,
 //! Apache-2.0) for `FMC_Bank2_3_TypeDef`, `FMC_Bank4_TypeDef`,
-//! `FMC_Bank5_6_TypeDef` and the `BCRx` bit positions. No emulator source of
+//! `FMC_Bank5_6_TypeDef` and the `BCRx` bit positions. For the H7, ST
+//! **RM0433** Rev 9 §22 (§22.5 for the slave errors, §22.6 and Figure 98 for
+//! the banks, Tables 162–165 for the SDRAM address lines, §22.7.6 for `BCR1`,
+//! §22.9.3–§22.9.5 for the SDRAM controller) and CMSIS `stm32h743xx.h`
+//! (cmsis-device-h7, Apache-2.0); where the two disagree on a field's width
+//! (`SDCMR.MRD`) the manual is followed. No emulator, HAL or driver source of
 //! any licence was consulted (`ROADMAP.md` §1).
 
 use alloc::boxed::Box;
@@ -336,7 +389,7 @@ use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKi
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{
-    AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region, RegionRef,
+    AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, RamStore, Region, RegionRef,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
@@ -411,6 +464,13 @@ const F4_BCR_MASK: u32 = 0x0008_ff7f;
 const F42X_BCR_MASK: u32 = 0x000f_ff7f;
 /// F42x/F43x `BCR1`: `CCLKEN` at bit 20 as well.
 const F42X_BCR1_MASK: u32 = F42X_BCR_MASK | (1 << 20);
+/// H7 `BCRx` (RM0433 §22.7.6): the F42x's bits plus `CCLKEN` (20), `WFDIS`
+/// (21), `BMAP` (25:24) and `FMCEN` (31). The manual draws the same register
+/// for all four banks and calls those four fields "don't care" outside
+/// `BCR1`, so they are stored everywhere and read only from `BCR1`.
+const H7_BCR_MASK: u32 = 0x833f_fb7f;
+/// `BCR1.FMCEN` on an H7: "This bit enables/disables the FMC."
+pub const BCR1_FMCEN: u32 = 1 << 31;
 /// `BTRx`: "Bits 31:30 Reserved".
 const BTR_MASK: u32 = 0x3fff_ffff;
 /// `BWTRx`: `ACCMOD` at 29:28 and 19:0; "Bits 27:20 Reserved".
@@ -432,6 +492,12 @@ pub const SDCR_RESET: u32 = 0x0000_02d0;
 const SDTR_MASK: u32 = 0x0fff_ffff;
 /// `SDCMR`: `MODE`, `CTB2`, `CTB1`, `NRFS`, `MRD` — bits 21:0.
 const SDCMR_MASK: u32 = 0x003f_ffff;
+/// H7 `SDCMR`: `MRD` is "Bits 22:9 MRD[13:0]".
+const H7_SDCMR_MASK: u32 = 0x007f_ffff;
+/// `SDCRx.WP`: "1: Write accesses ignored" — an AXI slave error, by §22.5.
+const SDCR_WP: u32 = 1 << 9;
+/// One SDRAM bank's window: "fixed-size banks of 256 Mbytes each".
+pub const SDRAM_BANK_BYTES: u64 = 0x1000_0000;
 /// `SDRTR`: `COUNT` (13:1) and `REIE` (14). `CRE` (0) is a strobe.
 const SDRTR_MASK: u32 = 0x0000_7ffe;
 
@@ -456,11 +522,15 @@ pub enum Variant {
     F4,
     /// STM32F427/437/429/439 FMC (RM0090 §37).
     F42x,
+    /// STM32H742/743/750/753 FMC (RM0433 §22): `FMCEN`, `BMAP`, a 32-bit
+    /// `MWID`, bank 3 only on the NAND side, and SDRAM devices behind the
+    /// SDRAM controller.
+    H7,
 }
 
 impl Variant {
     /// Every spelling a machine file may write.
-    pub const NAMES: &'static [&'static str] = &["l4", "f4", "f42x"];
+    pub const NAMES: &'static [&'static str] = &["l4", "f4", "f42x", "h7"];
 
     /// The spelling a machine file writes.
     #[must_use]
@@ -469,6 +539,7 @@ impl Variant {
             Variant::L4 => "l4",
             Variant::F4 => "f4",
             Variant::F42x => "f42x",
+            Variant::H7 => "h7",
         }
     }
 
@@ -477,6 +548,7 @@ impl Variant {
             "l4" => Some(Variant::L4),
             "f4" => Some(Variant::F4),
             "f42x" => Some(Variant::F42x),
+            "h7" => Some(Variant::H7),
             _ => None,
         }
     }
@@ -486,18 +558,34 @@ impl Variant {
     pub const fn register_bytes(self) -> u64 {
         match self {
             Variant::L4 | Variant::F4 => REGS_BYTES,
-            Variant::F42x => F42X_REGS_BYTES,
+            Variant::F42x | Variant::H7 => F42X_REGS_BYTES,
         }
     }
 
     /// Whether banks 2 and 4 have registers.
     const fn has_three_pc_banks(self) -> bool {
-        !matches!(self, Variant::L4)
+        matches!(self, Variant::F4 | Variant::F42x)
     }
 
     /// Whether the SDRAM controller's registers are here.
     const fn has_sdram(self) -> bool {
-        matches!(self, Variant::F42x)
+        matches!(self, Variant::F42x | Variant::H7)
+    }
+
+    /// Whether SDRAM devices answer behind the controller: the `sdram1` and
+    /// `sdram2` windows, the command register's effects and `SDSR`'s modes.
+    const fn has_sdram_devices(self) -> bool {
+        matches!(self, Variant::H7)
+    }
+
+    /// The writable bits of `SDCMR`: `MRD` is thirteen bits on an F42x
+    /// (RM0090) and fourteen on an H7 (RM0433 §22.9.5, "Bits 22:9
+    /// MRD[13:0]").
+    const fn sdcmr_mask(self) -> u32 {
+        match self {
+            Variant::H7 => H7_SDCMR_MASK,
+            _ => SDCMR_MASK,
+        }
     }
 
     /// The writable bits of `BCRx`, `index` counting from zero.
@@ -508,6 +596,7 @@ impl Variant {
             (Variant::F4, _) => F4_BCR_MASK,
             (Variant::F42x, 0) => F42X_BCR1_MASK,
             (Variant::F42x, _) => F42X_BCR_MASK,
+            (Variant::H7, _) => H7_BCR_MASK,
         }
     }
 }
@@ -545,6 +634,31 @@ const fn latch(reset: u32, mask: u32, value: u32) -> u32 {
     (reset & !mask) | (value & mask)
 }
 
+/// Perform an H7 `SDCMR` command on the banks its `CTB1`/`CTB2` name.
+///
+/// RM0433 §22.9.5: "When a command is issued, at least one Command Target
+/// Bank bit (CTB1 or CTB2) must be set otherwise the command is ignored." Of
+/// the seven commands, three change what a guest can see: Load Mode Register
+/// (`100`) completes the initialisation, after which the bank answers;
+/// Self-refresh (`101`) and Power-down (`110`) set its `SDSR.MODESx`; and
+/// Normal Mode (`000`) puts it back. Clock Configuration Enable, PALL and
+/// Auto-refresh have no effect on the bytes and are not modelled.
+fn sdram_command(state: &mut State, value: u32) {
+    let targets = [value & (1 << 4) != 0, value & (1 << 3) != 0];
+    for (bank, targeted) in targets.into_iter().enumerate() {
+        if !targeted {
+            continue;
+        }
+        match value & 0x7 {
+            0b000 => state.sdmode[bank] = 0,
+            0b100 => state.sdready[bank] = true,
+            0b101 => state.sdmode[bank] = 1,
+            0b110 => state.sdmode[bank] = 2,
+            _ => {}
+        }
+    }
+}
+
 /// `BCRx` out of reset.
 const fn bcr_reset(index: usize) -> u32 {
     if index == 0 { BCR1_RESET } else { BCR_RESET }
@@ -576,6 +690,13 @@ struct State {
     sdcmr: u32,
     /// `SDRTR`'s stored bits.
     sdrtr: u32,
+    /// Each SDRAM bank's `SDSR.MODESx`: `00` normal, `01` self-refresh,
+    /// `10` power-down. An H7's; zero elsewhere.
+    sdmode: [u8; 2],
+    /// Whether each SDRAM bank has been through its initialisation — taken
+    /// to be the Load Mode Register command, step 7 of RM0433 §22.9.3's
+    /// sequence and the last that addresses the device. An H7's.
+    sdready: [bool; 2],
 }
 
 impl Default for State {
@@ -590,6 +711,8 @@ impl Default for State {
             sdtr: [BTR_RESET; 2],
             sdcmr: 0,
             sdrtr: 0,
+            sdmode: [0; 2],
+            sdready: [false; 2],
         }
     }
 }
@@ -617,9 +740,36 @@ impl State {
             self.sdcr[i] = latch(SDCR_RESET, SDCR_MASK, self.sdcr[i]);
             self.sdtr[i] = latch(BTR_RESET, SDTR_MASK, self.sdtr[i]);
         }
-        self.sdcmr &= SDCMR_MASK;
+        self.sdcmr &= variant.sdcmr_mask();
         self.sdrtr &= SDRTR_MASK;
+        for mode in &mut self.sdmode {
+            // `11` is no mode the field defines.
+            if *mode > 2 {
+                *mode = 0;
+            }
+        }
         self
+    }
+
+    /// `SDSR` as an H7 reads it: `MODES1` in bits 2:1, `MODES2` in 4:3, and
+    /// `RE` never set, because nothing here refreshes.
+    fn sdsr(&self) -> u32 {
+        (u32::from(self.sdmode[0]) << 1) | (u32::from(self.sdmode[1]) << 3)
+    }
+
+    /// How many bytes the geometry in `SDCRx` addresses: the internal
+    /// address lines RM0433 Tables 163-165 give the column, row and internal
+    /// bank bits at the programmed width. Above that is "Res.".
+    fn sdram_span(&self, bank: usize) -> u64 {
+        let sdcr = self.sdcr[bank];
+        // `NC`: 8 to 11 column bits. `NR`: 11 to 13 row bits ("11:
+        // reserved" is taken as the widest). `MWID`: 8, 16 or 32 bits
+        // ("11: reserved" likewise). `NB`: two or four internal banks.
+        let cols = 8 + (sdcr & 0x3);
+        let rows = 11 + ((sdcr >> 2) & 0x3).min(2);
+        let width = ((sdcr >> 4) & 0x3).min(2);
+        let banks = if sdcr & (1 << 6) != 0 { 2 } else { 1 };
+        1u64 << (cols + rows + width + banks)
     }
 }
 
@@ -643,6 +793,9 @@ struct Registers {
     /// that access takes a [`LockRank::TOPOLOGY`] guard and this one is a leaf
     /// — holding it across would invert the ladder.
     bus: Mutex<Option<Arc<AddressSpace>>>,
+    /// The SDRAM device fitted to each SDRAM bank, an H7's, if the board
+    /// fitted one. Fixed at construction.
+    sdram: [Option<Arc<RamStore>>; 2],
 }
 
 impl fmt::Debug for Registers {
@@ -723,8 +876,10 @@ impl Registers {
             0x148 | 0x14c => state.sdtr[((offset - 0x148) >> 2) as usize],
             0x150 => state.sdcmr,
             0x154 => state.sdrtr,
-            // `SDSR`: normal mode on both banks, not busy, no refresh error.
-            // Nothing here runs an SDRAM, so nothing changes it.
+            // `SDSR`. On an F42x: normal mode on both banks, not busy, no
+            // refresh error — nothing there runs an SDRAM, so nothing changes
+            // it. On an H7 the modes follow the commands.
+            0x158 if self.variant.has_sdram_devices() => state.sdsr(),
             0x158 => 0,
             _ => return Err(BusError::BadAccess),
         })
@@ -781,9 +936,15 @@ impl Registers {
             0x148 | 0x14c => {
                 state.sdtr[((offset - 0x148) >> 2) as usize] = latch(BTR_RESET, SDTR_MASK, value);
             }
-            // A command is stored and performed by nothing: there is no SDRAM
-            // here to initialise, refresh or put to sleep.
-            0x150 => state.sdcmr = value & SDCMR_MASK,
+            // On an F42x a command is stored and performed by nothing: there
+            // is no SDRAM there to initialise, refresh or put to sleep. An H7
+            // performs the ones a guest can see the effect of.
+            0x150 => {
+                state.sdcmr = value & self.variant.sdcmr_mask();
+                if self.variant.has_sdram_devices() {
+                    sdram_command(state, value);
+                }
+            }
             // `CRE` clears `SDSR.RE`, which nothing sets.
             0x154 => state.sdrtr = value & SDRTR_MASK,
             // `SDSR` is read-only.
@@ -815,12 +976,19 @@ impl Registers {
             return Err(BusError::BadAccess);
         }
         let index = (offset >> 26) as usize;
-        let bcr = *self
-            .state
-            .lock()
-            .bcr
-            .get(index)
-            .ok_or(BusError::Unassigned)?;
+        let (bcr, bcr1) = {
+            let state = self.state.lock();
+            (
+                *state.bcr.get(index).ok_or(BusError::Unassigned)?,
+                state.bcr[0],
+            )
+        };
+        if self.variant == Variant::H7 && bcr1 & BCR1_FMCEN == 0 {
+            // "This bit enables/disables the FMC" (RM0433 §22.7.6). What a
+            // master sees from a disabled controller is not stated; it is
+            // taken to be the slave error of a bank that is not enabled.
+            return Err(BusError::Unassigned);
+        }
         if bcr & BCR_MBKEN == 0 {
             // "Accessing a disabled bank causes an ERROR on AHB bus."
             return Err(BusError::Unassigned);
@@ -838,7 +1006,9 @@ impl Registers {
         match (bcr >> BCR_MWID_SHIFT) & 0x3 {
             0b00 => Ok(Width::U8),
             0b01 => Ok(Width::U16),
-            // "10: reserved", "11: reserved".
+            // An H7's "10: 32 bits" (RM0433 §22.7.6).
+            0b10 if self.variant == Variant::H7 => Ok(Width::U32),
+            // "10: reserved" elsewhere, "11: reserved" everywhere.
             _ => Err(BusError::BadAccess),
         }
     }
@@ -846,6 +1016,50 @@ impl Registers {
     /// The bus to forward into, if there is one.
     fn bus(&self) -> Option<Arc<AddressSpace>> {
         self.bus.lock().clone()
+    }
+
+    /// Decide whether an access to `offset` of SDRAM bank `bank`'s window
+    /// may reach the device — RM0433 §22.5's list of AXI slave errors — and
+    /// take a bank out of self-refresh or power-down if it does.
+    fn admit_sdram(
+        &self,
+        bank: usize,
+        offset: u64,
+        len: usize,
+        is_write: bool,
+        debug: bool,
+    ) -> MemResult {
+        if !self.gate.live() {
+            // As the bank-1 window: no clock, no cycle.
+            return Err(BusError::BadAccess);
+        }
+        let mut state = self.state.lock();
+        if state.bcr[0] & BCR1_FMCEN == 0 {
+            return Err(BusError::Unassigned);
+        }
+        if !state.sdready[bank] {
+            // "Attempting to read/write access from/to SDRAM bank when it is
+            // not yet initialized."
+            return Err(BusError::Unassigned);
+        }
+        if offset.saturating_add(len as u64) > state.sdram_span(bank) {
+            // "Violation of the SDRAM address range (access to reserved
+            // address range)."
+            return Err(BusError::Unassigned);
+        }
+        if is_write && state.sdcr[bank] & SDCR_WP != 0 {
+            // "Writing to a write protected SDRAM bank (WP bit set in the
+            // FMC_SDCRx register)."
+            return Err(BusError::Protected);
+        }
+        if !debug {
+            // "As soon as an SDRAM device is selected, the SDRAM controller
+            // generates a sequence of commands to exit from Self-refresh
+            // mode. After the memory access, the selected device remains in
+            // Normal mode" — and the same of Power-down (§22.9.4).
+            state.sdmode[bank] = 0;
+        }
+        Ok(())
     }
 }
 
@@ -940,10 +1154,12 @@ impl MemOps for Bank1 {
         let view = bus.try_view().ok_or(BusError::Retry)?;
         let step = memory.bytes() as usize;
         if dst.len() < step {
-            // A byte out of a sixteen-bit device: "All memory bytes are read
+            // A narrow load from a wider device: "All memory bytes are read
             // … and the useless ones are discarded."
-            let word = view.read(offset & !1, memory, attrs)?;
-            dst[0] = word.to_le_bytes()[(offset & 1) as usize];
+            let lane = (step as u64) - 1;
+            let word = view.read(offset & !lane, memory, attrs)?.to_le_bytes();
+            let at = (offset & lane) as usize;
+            dst.copy_from_slice(&word[at..at + dst.len()]);
             return Ok(());
         }
         for (i, chunk) in dst.chunks_mut(step).enumerate() {
@@ -964,8 +1180,12 @@ impl MemOps for Bank1 {
         let view = bus.try_view().ok_or(BusError::Retry)?;
         let step = memory.bytes() as usize;
         if src.len() < step {
-            // "Bytes to be written are addressed by NBL[1:0]": one byte lane.
-            return view.write(offset, Width::U8, u64::from(src[0]), attrs);
+            // "Bytes to be written are addressed by NBL[1:0]": the byte lanes
+            // the store covers.
+            let mut bytes = [0u8; 8];
+            bytes[..src.len()].copy_from_slice(src);
+            let width = Width::from_bytes(src.len() as u64).ok_or(BusError::BadAccess)?;
+            return view.write(offset, width, u64::from_le_bytes(bytes), attrs);
         }
         for (i, chunk) in src.chunks(step).enumerate() {
             let at = offset.wrapping_add((i * step) as u64);
@@ -986,6 +1206,76 @@ impl MemOps for Bank1 {
 }
 
 // ---------------------------------------------------------------------------
+// The SDRAM windows (H7)
+// ---------------------------------------------------------------------------
+
+/// One SDRAM bank's 256 MiB window: the controller's checks in front of the
+/// device fitted there.
+#[derive(Debug)]
+struct SdramWindow {
+    regs: Arc<Registers>,
+    /// 0 for SDRAM bank 1 (`SDNE0`), 1 for bank 2 (`SDNE1`).
+    bank: usize,
+}
+
+impl SdramWindow {
+    /// Move `len` bytes between the device and a buffer, starting at window
+    /// offset `offset`, a piece at a time. A device smaller than the geometry
+    /// `SDCRx` describes repeats — the address lines above its own are not
+    /// connected — so a bulk transfer can cross its end and wrap.
+    fn each_piece(
+        &self,
+        offset: u64,
+        len: usize,
+        mut f: impl FnMut(&RamStore, u64, core::ops::Range<usize>) -> MemResult,
+    ) -> MemResult {
+        let Some(store) = self.regs.sdram[self.bank].as_deref() else {
+            return Ok(());
+        };
+        let mut done = 0usize;
+        while done < len {
+            let at = offset.wrapping_add(done as u64) % store.len();
+            let room = usize::try_from(store.len() - at).unwrap_or(usize::MAX);
+            let n = room.min(len - done);
+            f(store, at, done..done + n)?;
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+impl MemOps for SdramWindow {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        self.regs
+            .admit_sdram(self.bank, offset, dst.len(), false, attrs.debug)?;
+        // Nothing fitted: the data lines float. Zero, as the bank-1 window
+        // with no bus reads.
+        dst.fill(0);
+        self.each_piece(offset, dst.len(), |store, at, range| {
+            store.read_at(at, &mut dst[range])
+        })
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        self.regs
+            .admit_sdram(self.bank, offset, src.len(), true, attrs.debug)?;
+        self.each_piece(offset, src.len(), |store, at, range| {
+            store.write_at(at, &src[range])
+        })
+    }
+
+    fn constraints(&self) -> AccessConstraints {
+        // The CPU's transfer sizes, naturally aligned; the byte lanes are
+        // the device's (`NBL[3:0]`), so a narrow store is a narrow store.
+        // Bulk too: memory has no side effect a burst could double, and a
+        // display controller reads a line at a time.
+        AccessConstraints::word(Width::U32, Endian::Little)
+            .with_widths(Width::U8, Width::U32)
+            .with_bulk(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The device
 // ---------------------------------------------------------------------------
 
@@ -996,6 +1286,8 @@ pub struct Fmc {
     variant: Variant,
     region: RegionRef,
     bank1: RegionRef,
+    /// The SDRAM windows, an H7's.
+    sdram: Option<[RegionRef; 2]>,
     /// The address space `bus` names, to be looked up at bind.
     bus_name: Option<String>,
 }
@@ -1016,6 +1308,7 @@ impl Fmc {
         let mut r = props.reader();
         let bus_name = r.optional_str("bus")?.map(ToString::to_string);
         let variant_name = r.or("variant", String::from("l4"))?;
+        let sdram = [r.or_size("sdram1", 0)?, r.or_size("sdram2", 0)?];
         r.finish()?;
         let variant = Variant::from_name(&variant_name).ok_or_else(|| Error::Config {
             at: String::from(CLASS_NAME),
@@ -1024,9 +1317,45 @@ impl Fmc {
                 Variant::NAMES
             ),
         })?;
-        let mut fmc = Fmc::build_variant(variant);
+        let mut fmc = Fmc::with_sdram(variant, sdram)?;
         fmc.bus_name = bus_name;
         Ok(fmc)
+    }
+
+    /// Build one of `variant` with an SDRAM device of `sizes[0]` bytes on
+    /// SDRAM bank 1 and of `sizes[1]` on bank 2, zero meaning none fitted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for a device on a variant that has no SDRAM windows,
+    /// or one that is not a power of two no larger than its 256 MiB bank.
+    pub fn with_sdram(variant: Variant, sizes: [u64; 2]) -> Result<Fmc> {
+        let mut stores: [Option<Arc<RamStore>>; 2] = [None, None];
+        for (bank, (&size, slot)) in sizes.iter().zip(&mut stores).enumerate() {
+            if size == 0 {
+                continue;
+            }
+            let bad = |message: String| Error::Config {
+                at: format!("{CLASS_NAME}.sdram{}", bank + 1),
+                message,
+            };
+            if !variant.has_sdram_devices() {
+                return Err(bad(format!(
+                    "the `{}` register file has no SDRAM device behind it; an SDRAM is fitted \
+                     to an `h7`",
+                    variant.name()
+                )));
+            }
+            if !size.is_power_of_two() || size > SDRAM_BANK_BYTES {
+                return Err(bad(format!(
+                    "{size:#x} bytes: an SDRAM device is a power of two of at most 256 MiB, the \
+                     size of its bank"
+                )));
+            }
+            let store = RamStore::try_new(size).map_err(|e| bad(format!("{e}")))?;
+            *slot = Some(Arc::new(store));
+        }
+        Ok(Fmc::assemble(variant, stores))
     }
 
     /// Build an L4's directly — the route a test takes.
@@ -1035,15 +1364,20 @@ impl Fmc {
         Fmc::build_variant(Variant::L4)
     }
 
-    /// Build one of `variant` directly.
+    /// Build one of `variant` directly, with no SDRAM fitted.
     #[must_use]
     pub fn build_variant(variant: Variant) -> Fmc {
+        Fmc::assemble(variant, [None, None])
+    }
+
+    fn assemble(variant: Variant, sdram: [Option<Arc<RamStore>>; 2]) -> Fmc {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::default()),
             variant,
             gate: ClockGate::new(),
             irq: Mutex::with_rank(LockRank::WIRE, None),
             bus: Mutex::with_rank(LockRank::LEAF, None),
+            sdram,
         });
         let region = Arc::new(Region::io(
             "fmc",
@@ -1057,13 +1391,33 @@ impl Fmc {
                 regs: Arc::clone(&regs),
             }) as Arc<dyn MemOps>,
         ));
+        let sdram = variant.has_sdram_devices().then(|| {
+            [0, 1].map(|bank| {
+                Arc::new(Region::io(
+                    format!("fmc-sdram{}", bank + 1),
+                    SDRAM_BANK_BYTES,
+                    Arc::new(SdramWindow {
+                        regs: Arc::clone(&regs),
+                        bank,
+                    }) as Arc<dyn MemOps>,
+                ))
+            })
+        });
         Fmc {
             regs,
             variant,
             region,
             bank1,
+            sdram,
             bus_name: None,
         }
+    }
+
+    /// The SDRAM device on bank `bank` (0 or 1), if one is fitted — for a
+    /// test or a debugger that wants the bytes.
+    #[must_use]
+    pub fn sdram(&self, bank: usize) -> Option<&Arc<RamStore>> {
+        self.regs.sdram.get(bank)?.as_ref()
     }
 
     /// Which register file this is.
@@ -1107,10 +1461,17 @@ impl Device for Fmc {
         Ok(())
     }
 
-    fn reset(&self, _kind: ResetKind) {
+    fn reset(&self, kind: ResetKind) {
         // Both kinds: every bit here is AHB register state with no battery
         // behind it. The attached bus is wiring and stays.
         *self.regs.state.lock() = State::default();
+        // An SDRAM forgets with its power and keeps its cells through a reset
+        // line — though a bank must be initialised again before it answers.
+        if kind.is_power_on() {
+            for store in self.regs.sdram.iter().flatten() {
+                let _ = store.fill(0, store.len(), 0);
+            }
+        }
         self.regs.refresh_irq();
     }
 
@@ -1140,6 +1501,27 @@ impl Device for Fmc {
             }
             w.write_u32(state.sdcmr)?;
             w.write_u32(state.sdrtr)?;
+        }
+        if self.variant.has_sdram_devices() {
+            // The devices, after the registers, so an F42x's chunk is what it
+            // was. An SDRAM is not guest RAM some other object saves: it
+            // belongs to this controller's bank and is saved here.
+            for bank in 0..2 {
+                w.write_u8(state.sdmode[bank])?;
+                w.write_bool(state.sdready[bank])?;
+                let bytes = match &self.regs.sdram[bank] {
+                    Some(store) => {
+                        let len = usize::try_from(store.len()).map_err(|_| {
+                            Error::State(String::from("an SDRAM larger than this host"))
+                        })?;
+                        let mut bytes = alloc::vec![0u8; len];
+                        store.read_at(0, &mut bytes)?;
+                        bytes
+                    }
+                    None => alloc::vec::Vec::new(),
+                };
+                w.write_bytes(&bytes)?;
+            }
         }
         Ok(())
     }
@@ -1175,6 +1557,24 @@ impl Device for Fmc {
             state.sdcmr = r.read_u32()?;
             state.sdrtr = r.read_u32()?;
         }
+        if self.variant.has_sdram_devices() {
+            for bank in 0..2 {
+                state.sdmode[bank] = r.read_u8()?;
+                state.sdready[bank] = r.read_bool()?;
+                let bytes = r.read_bytes()?;
+                let fitted = self.regs.sdram[bank].as_ref().map_or(0, |s| s.len());
+                if bytes.len() as u64 != fitted {
+                    return Err(Error::State(format!(
+                        "SDRAM bank {} holds {:#x} bytes in the snapshot and {fitted:#x} here",
+                        bank + 1,
+                        bytes.len()
+                    )));
+                }
+                if let Some(store) = &self.regs.sdram[bank] {
+                    store.write_at(0, bytes)?;
+                }
+            }
+        }
         *self.regs.state.lock() = state.sanitized(self.variant);
         self.regs.refresh_irq();
         Ok(())
@@ -1184,6 +1584,8 @@ impl Device for Fmc {
         match name {
             "" | "regs" => Some(Arc::clone(&self.region)),
             "bank1" => Some(Arc::clone(&self.bank1)),
+            "sdram1" => self.sdram.as_ref().map(|w| Arc::clone(&w[0])),
+            "sdram2" => self.sdram.as_ref().map(|w| Arc::clone(&w[1])),
             _ => None,
         }
     }
@@ -1259,8 +1661,21 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "variant",
             kind: ValueKind::Str,
             required: false,
-            summary: "the register file: l4 (default, RM0351), f4 (F405/407 FSMC) or f42x \
-                      (F427/429 FMC, with the SDRAM controller's registers)",
+            summary: "the register file: l4 (default, RM0351), f4 (F405/407 FSMC), f42x \
+                      (F427/429 FMC, with the SDRAM controller's registers) or h7 (RM0433, \
+                      with SDRAM devices behind them)",
+        },
+        PropertySpec {
+            name: "sdram1",
+            kind: ValueKind::Size,
+            required: false,
+            summary: "h7: the SDRAM fitted to SDRAM bank 1 (SDNE0), in bytes; 0 (default) for none",
+        },
+        PropertySpec {
+            name: "sdram2",
+            kind: ValueKind::Size,
+            required: false,
+            summary: "h7: the SDRAM fitted to SDRAM bank 2 (SDNE1), in bytes; 0 (default) for none",
         },
     ],
     construct: |props| Ok(Box::new(Fmc::new(props)?)),
@@ -1290,9 +1705,13 @@ pub fn schema() -> ClassSchema {
     let schema = ClassSchema::new(CLASS_NAME)
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("variant", ValueKind::Str).values(Variant::NAMES))
+        .prop(PropSchema::new("sdram1", ValueKind::Size))
+        .prop(PropSchema::new("sdram2", ValueKind::Size))
         .region("")
         .region("regs")
         .region("bank1")
+        .region("sdram1")
+        .region("sdram2")
         .port(IRQ_PIN, PortDir::Out);
     // `RCC_AHB3ENR.FMCEN` and `RCC_AHB3RSTR.FMCRST`.
     gate::ports(schema)
@@ -2099,6 +2518,301 @@ mod tests {
         let back = round_trip(&l4);
         let want = *l4.regs.state.lock();
         assert_eq!(*back.regs.state.lock(), want);
+    }
+
+    // -- the H7 ---------------------------------------------------------------
+
+    const SDCR1: u64 = 0x140;
+    const SDCR2: u64 = 0x144;
+    const SDTR1: u64 = 0x148;
+    const SDCMR: u64 = 0x150;
+    const SDRTR: u64 = 0x154;
+    const SDSR: u64 = 0x158;
+
+    /// `SDCMR` for `mode` on the banks `ctb1`/`ctb2` name.
+    const fn command(mode: u32, ctb1: bool, ctb2: bool) -> u32 {
+        mode | ((ctb1 as u32) << 4) | ((ctb2 as u32) << 3)
+    }
+
+    /// RM0433 §22.9.3's initialisation sequence for a 16-bit, 4-bank
+    /// SDRAM with 12 row and 9 column bits on bank 2 (`SDNE1`), the shape of
+    /// an IS42S16400J or a W9825G6KH — then `WP` cleared and `FMCEN` set.
+    fn init_bank2(d: &Fmc) {
+        // Step 1: SDCLK, RBURST and RPIPE in SDCR1, the device's geometry in
+        // SDCR2: NC = 01 (9), NR = 01 (12), MWID = 01, NB = 1, CAS = 11.
+        poke(d, SDCR1, (2 << 10) | (1 << 12));
+        poke(
+            d,
+            SDCR2,
+            0x1 | (0x1 << 2) | (0x1 << 4) | (1 << 6) | (3 << 7) | SDCR_WP,
+        );
+        // Step 2: timings; TRP and TRC in SDTR1.
+        poke(d, SDTR1, 0x0111_6361);
+        poke(d, 0x14c, 0x0111_6361);
+        // Steps 3-7: clock enable, PALL, eight auto-refreshes, load mode.
+        poke(d, SDCMR, command(0b001, false, true));
+        poke(d, SDCMR, command(0b010, false, true));
+        poke(d, SDCMR, command(0b011, false, true) | (7 << 5));
+        poke(d, SDCMR, command(0b100, false, true) | (0x230 << 9));
+        // Step 8: the refresh rate.
+        poke(d, SDRTR, 0x0603 << 1);
+        // Out of write protection, and the controller on.
+        poke(d, SDCR2, peek(d, SDCR2) & !SDCR_WP);
+        poke(d, BCR1, peek(d, BCR1) | BCR1_FMCEN);
+    }
+
+    /// An H7 controller with 8 MiB on SDRAM bank 2.
+    fn h7_rig() -> Fmc {
+        Fmc::with_sdram(Variant::H7, [0, 8 << 20]).expect("an 8 MiB SDRAM fits")
+    }
+
+    /// A space with the SDRAM windows at the H7's default mapping.
+    fn sdram_space(d: &Fmc) -> AddressSpace {
+        let mem = AddressSpace::new("mem", 32);
+        {
+            let mut topo = mem.topology();
+            topo.map(Device::region(d, "sdram1").unwrap(), 0xc000_0000)
+                .expect("bank 1 maps");
+            topo.map(Device::region(d, "sdram2").unwrap(), 0xd000_0000)
+                .expect("bank 2 maps");
+        }
+        mem
+    }
+
+    #[test]
+    fn an_h7_has_bank_3_alone_fmcen_bmap_and_a_32_bit_mwid() {
+        let d = Fmc::build_variant(Variant::H7);
+        assert_eq!(read_reg(&d, 0x60), Err(BusError::BadAccess), "no PCR2");
+        assert_eq!(peek(&d, PCR), PCR_RESET, "PCR3");
+        assert_eq!(peek(&d, BCR1), BCR1_RESET);
+        poke(&d, BCR1, 0xffff_ffff);
+        // FMCEN, BMAP, WFDIS, CCLKEN, CBURSTRW, CPSIZE … and bit 7 stays one,
+        // bit 10 zero.
+        assert_eq!(peek(&d, BCR1), 0x833f_fbff);
+
+        // FMCEN out of reset is clear: bank 1 does not answer though MBKEN is
+        // set, and does once it is.
+        let d = Fmc::build_variant(Variant::H7);
+        assert_eq!(load(&d, 0, 2), Err(BusError::Unassigned));
+        poke(&d, BCR1, BCR1_FMCEN | sram(0b10));
+        // A 32-bit device with nothing on the pins reads zero, a byte too.
+        assert_eq!(load(&d, 0, 4), Ok(0));
+        assert_eq!(load(&d, 3, 1), Ok(0));
+        // An L4 knows no MWID = 10.
+        let l4 = Fmc::build();
+        poke(&l4, BCR1, sram(0b10));
+        assert_eq!(load(&l4, 0, 4), Err(BusError::BadAccess));
+    }
+
+    #[test]
+    fn a_32_bit_bank_1_device_keeps_its_lanes() {
+        let d = Fmc::build_variant(Variant::H7);
+        let bus = Arc::new(AddressSpace::new("fmcbus", 28));
+        bus.topology()
+            .map(Region::ram("xram", Arc::new(RamStore::new(0x1_0000))), 0)
+            .unwrap();
+        d.attach_bus(bus);
+        poke(&d, BCR1, BCR1_FMCEN | sram(0b10));
+        store(&d, 0, 0x4433_2211, 4).unwrap();
+        assert_eq!(load(&d, 2, 1), Ok(0x33), "a byte of the word");
+        assert_eq!(load(&d, 2, 2), Ok(0x4433), "a half of the word");
+        store(&d, 1, 0xaa, 1).unwrap();
+        store(&d, 2, 0xccbb, 2).unwrap();
+        assert_eq!(load(&d, 0, 4), Ok(0xccbb_aa11), "only the lanes written");
+    }
+
+    #[test]
+    fn h7_sdram_answers_after_its_init_sequence_and_not_before() {
+        let d = h7_rig();
+        let mem = sdram_space(&d);
+        let at = 0xd000_0100;
+        // Before anything: the controller is off.
+        assert_eq!(
+            mem.read(at, Width::U32, MemAttrs::DEFAULT),
+            Err(BusError::Unassigned)
+        );
+        // FMCEN alone is not enough: the device has not been initialised.
+        poke(&d, BCR1, BCR1_RESET | BCR1_FMCEN);
+        assert_eq!(
+            mem.read(at, Width::U32, MemAttrs::DEFAULT),
+            Err(BusError::Unassigned)
+        );
+
+        init_bank2(&d);
+        assert_eq!(peek(&d, SDSR), 0, "both banks in normal mode, RE clear");
+        mem.write(at, Width::U32, 0xdead_beef, MemAttrs::DEFAULT)
+            .expect("an initialised, writable bank");
+        mem.write(at + 4, Width::U16, 0x1234, MemAttrs::DEFAULT)
+            .unwrap();
+        mem.write(at + 7, Width::U8, 0x56, MemAttrs::DEFAULT)
+            .unwrap();
+        assert_eq!(mem.read(at, Width::U32, MemAttrs::DEFAULT), Ok(0xdead_beef));
+        assert_eq!(
+            mem.read(at + 4, Width::U32, MemAttrs::DEFAULT),
+            Ok(0x5600_1234)
+        );
+        // The bytes are the device's, at the offset within the bank.
+        let mut back = [0u8; 4];
+        d.sdram(1).unwrap().read_at(0x100, &mut back).unwrap();
+        assert_eq!(u32::from_le_bytes(back), 0xdead_beef);
+
+        // Bank 1 was never initialised (and has nothing fitted).
+        assert_eq!(
+            mem.read(0xc000_0000, Width::U32, MemAttrs::DEFAULT),
+            Err(BusError::Unassigned)
+        );
+    }
+
+    #[test]
+    fn h7_sdram_write_protection_range_and_mirroring() {
+        let d = h7_rig();
+        let mem = sdram_space(&d);
+        init_bank2(&d);
+        // WP back on: a store is an AXI slave error, a load is not.
+        poke(&d, SDCR2, peek(&d, SDCR2) | SDCR_WP);
+        assert_eq!(
+            mem.write(0xd000_0000, Width::U32, 1, MemAttrs::DEFAULT),
+            Err(BusError::Protected)
+        );
+        assert!(mem.read(0xd000_0000, Width::U32, MemAttrs::DEFAULT).is_ok());
+        poke(&d, SDCR2, peek(&d, SDCR2) & !SDCR_WP);
+
+        // 9 + 12 column and row bits, 16 bits wide, 4 banks: 16 MiB of
+        // address. Past it is reserved.
+        assert_eq!(
+            mem.read(0xd100_0000, Width::U32, MemAttrs::DEFAULT),
+            Err(BusError::Unassigned)
+        );
+        // The 8 MiB device repeats through the 16 MiB the geometry names.
+        mem.write(0xd000_0040, Width::U32, 0x0bad_f00d, MemAttrs::DEFAULT)
+            .unwrap();
+        assert_eq!(
+            mem.read(0xd080_0040, Width::U32, MemAttrs::DEFAULT),
+            Ok(0x0bad_f00d)
+        );
+        // A bulk read — a display controller's line — wraps with it.
+        mem.write(0xd07f_fffc, Width::U32, 0x4433_2211, MemAttrs::DEFAULT)
+            .unwrap();
+        mem.write(0xd000_0000, Width::U32, 0x8877_6655, MemAttrs::DEFAULT)
+            .unwrap();
+        let mut line = [0u8; 8];
+        mem.read_bytes(0xd07f_fffc, &mut line, MemAttrs::DEBUG)
+            .unwrap();
+        assert_eq!(line, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        // And a bulk read that runs past the geometry is the range fault.
+        let mut over = [0u8; 8];
+        assert_eq!(
+            mem.read_bytes(0xd0ff_fffc, &mut over, MemAttrs::DEBUG),
+            Err(BusError::Unassigned)
+        );
+    }
+
+    #[test]
+    fn h7_sdram_modes_follow_the_commands_and_an_access_wakes_a_bank() {
+        let d = h7_rig();
+        let mem = sdram_space(&d);
+        init_bank2(&d);
+        // Self-refresh on bank 2: MODES2 = 01.
+        poke(&d, SDCMR, command(0b101, false, true));
+        assert_eq!(peek(&d, SDSR), 0b01 << 3);
+        // A debug read leaves it there; a guest access brings it back.
+        assert!(mem.read(0xd000_0000, Width::U32, MemAttrs::DEBUG).is_ok());
+        assert_eq!(peek(&d, SDSR), 0b01 << 3);
+        assert!(mem.read(0xd000_0000, Width::U32, MemAttrs::DEFAULT).is_ok());
+        assert_eq!(peek(&d, SDSR), 0);
+        // Power-down on bank 1, which an untargeted command never reaches.
+        poke(&d, SDCMR, command(0b110, true, false));
+        assert_eq!(peek(&d, SDSR), 0b10 << 1);
+        poke(&d, SDCMR, command(0b000, false, false));
+        assert_eq!(peek(&d, SDSR), 0b10 << 1, "no CTB: ignored");
+        poke(&d, SDCMR, command(0b000, true, false));
+        assert_eq!(peek(&d, SDSR), 0);
+        // MRD is fourteen bits on an H7.
+        poke(&d, SDCMR, !0x7);
+        assert_eq!(peek(&d, SDCMR), 0x007f_fff8);
+    }
+
+    #[test]
+    fn an_h7_snapshot_carries_the_sdram_and_its_state() {
+        let d = h7_rig();
+        let mem = sdram_space(&d);
+        init_bank2(&d);
+        mem.write(0xd000_1000, Width::U32, 0x1357_9bdf, MemAttrs::DEFAULT)
+            .unwrap();
+        poke(&d, SDCMR, command(0b110, false, true));
+
+        let mut shape = MachineShape::new();
+        shape.add_device("fmc", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("fmc", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(&d, &mut chunk).unwrap();
+        }
+        let bytes = w.to_vec().unwrap();
+        let load_into = |target: &Fmc| -> Result<()> {
+            let reader = StateReader::new(&bytes).unwrap();
+            let chunk = reader
+                .load("fmc", CLASS_NAME, STATE_VERSION, &Migrations::new())
+                .unwrap();
+            Device::load(target, &mut chunk.reader())
+        };
+
+        let restored = h7_rig();
+        load_into(&restored).unwrap();
+        let want = *d.regs.state.lock();
+        assert_eq!(*restored.regs.state.lock(), want);
+        let mem2 = sdram_space(&restored);
+        assert_eq!(
+            mem2.read(0xd000_1000, Width::U32, MemAttrs::DEBUG),
+            Ok(0x1357_9bdf)
+        );
+        // A controller with a different device fitted refuses the chunk.
+        let other = Fmc::with_sdram(Variant::H7, [0, 4 << 20]).unwrap();
+        assert!(load_into(&other).is_err());
+
+        // Power clears the device; a reset line keeps it.
+        Device::reset(&restored, ResetKind::Warm);
+        let mut word = [0u8; 4];
+        restored
+            .sdram(1)
+            .unwrap()
+            .read_at(0x1000, &mut word)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(word), 0x1357_9bdf);
+        assert_eq!(peek(&restored, SDSR), 0, "the registers are back at reset");
+        Device::reset(&restored, ResetKind::Cold);
+        restored
+            .sdram(1)
+            .unwrap()
+            .read_at(0x1000, &mut word)
+            .unwrap();
+        assert_eq!(word, [0; 4]);
+    }
+
+    #[test]
+    fn an_sdram_is_fitted_to_an_h7_only_and_sized_as_a_part_is() {
+        let fitted = |variant: &str, size: u64| {
+            Fmc::new(
+                &Props::new()
+                    .with("variant", Value::from(variant))
+                    .with("sdram2", Value::Size(size)),
+            )
+        };
+        assert!(fitted("h7", 32 << 20).is_ok());
+        assert!(fitted("h7", 0).is_ok());
+        assert!(
+            fitted("f42x", 32 << 20).is_err(),
+            "an F42x's are registers only"
+        );
+        assert!(fitted("h7", 3 << 20).is_err(), "not a power of two");
+        assert!(fitted("h7", 512 << 20).is_err(), "larger than the bank");
+        // The windows are an H7's.
+        assert!(Device::region(&Fmc::build_variant(Variant::F42x), "sdram1").is_none());
+        let h7 = Fmc::build_variant(Variant::H7);
+        assert_eq!(
+            Device::region(&h7, "sdram2").map(|r| r.len()),
+            Some(SDRAM_BANK_BYTES)
+        );
     }
 
     #[test]
