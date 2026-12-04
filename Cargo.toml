@@ -229,6 +229,7 @@ full = [
     "dev-stc3115",
     "dev-st21nfc",
     "dev-pca9420",
+    "dev-bq2560x",
     "dev-linux-printk",
     "dev-sgx",
     "dev-navi",
@@ -1702,6 +1703,15 @@ dev-st21nfc = ["bus-i2c"]
 # SUB_INT0 and its mask. Nothing is charged or regulated. `no_std + alloc`, no
 # dependencies beyond the I2C bus.
 dev-pca9420 = ["bus-i2c"]
+
+# A Texas Instruments BQ2560x single-cell battery charger on I2C
+# (src/dev/bq2560x.rs, `ti.bq2560x`): the register file with the BQ25601's
+# power-on values, the register reset, the part number, and the status and
+# fault bytes a board sets with properties (what is plugged in, whether it is
+# charging). Lets a driver that checks for its charger and programs it get
+# through; nothing is charged and no timer runs. `no_std + alloc`, no
+# dependencies beyond the I2C bus.
+dev-bq2560x = ["bus-i2c"]
 
 # A debugging tap (src/dev/linux_printk.rs, `linux.printk`): gives a Linux
 # kernel whose printk was compiled to a stub its log back, by patching the stub

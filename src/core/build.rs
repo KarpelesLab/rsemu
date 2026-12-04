@@ -118,6 +118,7 @@ features! {
     "dev-stc3115",
     "dev-st21nfc",
     "dev-pca9420",
+    "dev-bq2560x",
     "dev-linux-printk",
     "dev-sgx",
     "dev-navi",

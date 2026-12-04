@@ -313,6 +313,10 @@ pub mod st21nfc;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-pca9420")))]
 pub mod pca9420;
 
+#[cfg(feature = "dev-bq2560x")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-bq2560x")))]
+pub mod bq2560x;
+
 #[cfg(feature = "dev-linux-printk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-linux-printk")))]
 pub mod linux_printk;
