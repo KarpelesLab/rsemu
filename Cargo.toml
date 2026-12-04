@@ -1138,7 +1138,8 @@ dev-st77xx = ["bus-spi"]
 # a reset pin, and a view of the glass (a rectangle, turned by quarter turns)
 # for a panel mounted on its side. Modelled from the command sequence a driver
 # for such a panel issues: no data sheet was consulted, and the module docs say
-# which behaviours are the model's own choices. Needs `bus-spi`.
+# which behaviours are the model's own choices and where the protocol differs
+# from the UC8151D/UC8176c/UC8179c/UC8253c data sheets. Needs `bus-spi`.
 # `no_std + alloc`, no dependencies.
 dev-uc81xx = ["bus-spi"]
 # The ILITEK ILI9488 (src/dev/ilitek/ili9488.rs): the 320x480 colour TFT

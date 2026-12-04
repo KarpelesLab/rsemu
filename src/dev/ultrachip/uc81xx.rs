@@ -23,6 +23,78 @@
 //!
 //! No emulator and no other driver was consulted (`ROADMAP.md` §1).
 //!
+//! # Compared with the published data sheets, afterwards
+//!
+//! The model was later read against four UltraChip data sheets:
+//!
+//! * **UC8151D** — "UC8151d_B0.6", ES specification, rev. 0.6, 7 April 2017;
+//! * **UC8176c** — "UC8176c_A0.1", preliminary, rev. 0.1, 1 April 2015;
+//! * **UC8179c** — "UC8179c_C0.6", ES specification, rev. 0.6, 26 November
+//!   2019 (cited by section below unless another part is named);
+//! * **UC8253c** — "UC8253c_A0.61", rev. 0.61, 25 November 2020.
+//!
+//! The protocol this model speaks is **not the one those four describe**. It
+//! shares their command numbering and their framing rules, and differs from
+//! them in what several commands carry. The behaviour stays as it is — it is
+//! what the panels this model was built against do — and the differences are
+//! written down here so nobody "corrects" one from a data sheet.
+//!
+//! What agrees:
+//!
+//! * The numbering of `00h` PSR, `01h` PWR, `02h` POF, `03h` PFS, `04h` PON,
+//!   `07h` DSLP, `10h` DTM1, `12h` DRF, `15h` dual SPI, `20h` LUTC, `30h`
+//!   PLL, `41h` TSE, `50h` CDI, `60h` TCON, `61h` TRES, `65h` GSST, `70h`
+//!   REV, `71h` FLG, `82h` VDCS and `E0h` (UC8179c, *Command Table*).
+//!   `26h`, `27h` and `29h` are in none of the four tables.
+//! * A command is carried out when chip select rises (*Command Table*,
+//!   note 3: "Commands are processed on the 'stop' condition of the
+//!   interface"), and surplus parameters are ignored (*Host Interfaces*:
+//!   "the chip accepts only defined parameters, and ignores undefined
+//!   ones").
+//! * Bits are taken MSB first on the rising clock edge (*Host Interfaces*),
+//!   which is what mode 0 samples on.
+//! * `RST_N` is active low, pulled up, and resets the registers to their
+//!   defaults when it goes low (*Pin Description*) — the `res` pin's
+//!   behaviour and its high starting level.
+//! * Bit 0 of the `71h` answer is set when the part is idle: it is `BUSY_N`
+//!   (*(36) Get Status*), and this model never reports itself busy through
+//!   it.
+//! * 800 × 600, the default image memory, is the UC8179c's default `TRES`
+//!   (`0320h` × `0258h`, *Command Table* item 33).
+//!
+//! Where the model and the data sheets differ:
+//!
+//! * **Framing.** All four parts tell a command from a parameter with a `DC`
+//!   pin (4-wire) or a ninth leading bit (3-wire) (*Host Interfaces*). This
+//!   model has neither: the first byte after chip select falls is the
+//!   command.
+//! * **`10h`.** DTM1 is one-bit pixel data straight away, with no format
+//!   byte, into a plane of its own (*(9) Data Start Transmission 1*); `13h`,
+//!   DTM2, fills a second plane. Here the first byte is a format, pixels may
+//!   be two or four bits into four-bit grey memory, and `13h` is unlisted.
+//! * **`12h`.** DRF takes no parameters and refreshes the whole display
+//!   (*(11) Display Refresh*); a partial refresh is `90h` PTL with `91h` PTIN
+//!   (*(40) Partial Window*). Here `12h` carries a byte and a rectangle, and
+//!   a `12h` frame without them is ignored.
+//! * **`83h`.** Not in any of the four tables, where an unlisted code is
+//!   reserved (*Command Table*, note 1). Here it is the data window.
+//! * **`70h`.** The first byte answered is `PROD_REV[23:16]` from OTP on the
+//!   UC8179c (*(35) Revision*), `LUT_REV` on the UC8151D and UC8176c, and a
+//!   reserved `FFh` on the UC8253c; the fixed chip revision comes later in the
+//!   read. Here it is the `revision` property and the bytes after it are 0.
+//! * **`71h`.** A busy part *clears* bit 0, `BUSY_N`; bit 7 is unused; bits
+//!   1 and 2 are `POF` and `PON` (*(36) Get Status*). Here a refresh *sets*
+//!   bit 7, bit 0 stays set, and the power bits are not reported.
+//! * **`E0h`.** CCSET, the cascade setting: two write-only bits, `TSFIX` and
+//!   `CCEN` (*(46) Cascade Setting*). Here it is a byte that reads back.
+//! * **The busy pin.** `BUSY_N` is low while busy on all four parts (*Pin
+//!   Description*). The `busy` output here defaults to high while busy;
+//!   `busy-active-low = true` gives the data sheets' polarity.
+//! * **`07h`.** Deep sleep, left only by `RST_N` falling (*(8) Deep Sleep*,
+//!   *Deep Sleep Mode*). Here it is configuration with no effect.
+//! * **After reset** the data sheets ignore commands for 1 ms once `RST_N`
+//!   rises (*Power Management*, item 3). Here the part answers at once.
+//!
 //! # Framing
 //!
 //! There is **no data/command line** in this protocol. A frame is everything
@@ -422,8 +494,11 @@ impl Uc81xx {
         let view_height = view_height.unwrap_or(height.saturating_sub(view_y));
         if view_width == 0
             || view_height == 0
-            || view_x + view_width > width
-            || view_y + view_height > height
+            // Checked: `view-width` and `view-height` are unbounded `u64`s
+            // from a description, and a wrapping sum would let a huge one
+            // through (or panic in a debug build).
+            || view_x.checked_add(view_width).is_none_or(|end| end > width)
+            || view_y.checked_add(view_height).is_none_or(|end| end > height)
         {
             return Err(bad(alloc::format!(
                 "the view is {view_width}x{view_height} at ({view_x}, {view_y}), which is not a \
@@ -1571,6 +1646,12 @@ mod tests {
         assert!(refused(&[("rotate", Value::from(45u64))]));
         assert!(refused(&[("view-x", Value::from(800u64))]));
         assert!(refused(&[("view-width", Value::from(801u64))]));
+        // A sum that wraps in `u64` is refused, not let through or panicked on.
+        assert!(refused(&[
+            ("view-x", Value::from(1u64)),
+            ("view-width", Value::from(u64::MAX)),
+        ]));
+        assert!(refused(&[("view-height", Value::from(u64::MAX))]));
         assert!(refused(&[("revision", Value::from(0x100u64))]));
         assert!(refused(&[("no-such-property", Value::from(1u64))]));
     }
