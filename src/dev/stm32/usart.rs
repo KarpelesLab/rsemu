@@ -44,6 +44,9 @@
 //!   reset value — "all current operations are discarded" — which is what
 //!   firmware that toggles `UE` around a reconfiguration expects to find.
 //!
+//! The `f7` file decodes `RQR` too, with the bits its USART has: `RXFRQ`
+//! clears `RXNE` and `TXFRQ` sets `TXE` (RM0351 Rev 11 §40.8.7).
+//!
 //! An LPUART has the same register file with a 20-bit `BRR` and no `GTPR` or
 //! `RTOR`; `lpuart = true` (with `variant = "u5"`) gives it exactly that.
 //!
@@ -1802,7 +1805,7 @@ impl Registers {
             (Variant::F7, 0x10 | 0x14) if self.lpuart => 0,
             (Variant::F7 | Variant::U5, 0x14) => state.rtor,
             // `RQR` is write-only.
-            (Variant::U5, 0x18) => 0,
+            (Variant::F7 | Variant::U5, 0x18) => 0,
             (Variant::U5, 0x1c) => self.isr(state),
             (Variant::U5, 0x2c) => state.presc,
             (Variant::U5, 0x30) => state.autocr,
@@ -1822,8 +1825,7 @@ impl Registers {
             // `TDR` is write-only in effect; a read returns what was last put
             // there, which is what the part does and what nothing relies on.
             (Variant::F7 | Variant::U5, 0x28) => u32::from(state.tdr),
-            // The `f7` file has no `RQR` decoded; it reads as zero, as does
-            // anything else in the aperture.
+            // Anything else in the aperture reads as zero.
             _ => 0,
         }
     }
@@ -1905,6 +1907,37 @@ impl Registers {
                     state.sr |= SR_TC;
                 }
                 Registers::sync_fifo_flags(state);
+            }
+            // RM0351 Rev 11 §40.8.7 (and RM0410 §34.8.7, the same register
+            // on the F7), `USART_RQR`, write-only:
+            //
+            // * `RXFRQ`: "Writing 1 to this bit clears the RXNE flag. This
+            //   allows to discard the received data without reading it, and
+            //   avoid an overrun condition." A half-duplex host flushes its
+            //   own echo this way before it listens for the answer (the
+            //   Coldcard's SE1 driver, rsemu #91). Room in `RDR` is room, as
+            //   a read of it would make: a frame that ended while it was full
+            //   lands now ([`Registers::land_waiting`]).
+            // * `TXFRQ`: "sets the TXE flag … to discard the transmit data",
+            //   for Smartcard mode after a NACK; "reserved" without Smartcard,
+            //   which is an LPUART. The holding register's byte is dropped; a
+            //   frame already in the shift register goes on.
+            // * `SBKRQ`, `MMRQ`, `ABRRQ` (send break, mute mode, auto baud
+            //   rate) are ignored: this model has no break frame, no mute
+            //   mode and no baud-rate detection for them to start.
+            (Variant::F7, 0x18) => {
+                if value & RQR_RXFRQ != 0 {
+                    state.sr &= !SR_RXNE;
+                    if self.timed {
+                        let _ = self.land_waiting(state);
+                    }
+                }
+                if value & RQR_TXFRQ != 0 && !self.lpuart {
+                    state.sr |= SR_TXE;
+                    if state.line.tx.is_none() {
+                        state.sr |= SR_TC;
+                    }
+                }
             }
             (Variant::U5, 0x2c) => state.presc = value & PRESC_MASK,
             (Variant::U5, 0x30) => state.autocr = value & AUTOCR_MASK,
@@ -3689,6 +3722,67 @@ mod tests {
     }
 
     #[test]
+    fn the_f7_discards_a_received_byte_on_rqr_rxfrq() {
+        // RM0351 Rev 11 §40.8.7: "Writing 1 to this bit clears the RXNE
+        // flag. This allows to discard the received data without reading it,
+        // and avoid an overrun condition."
+        let (usart, port, map) = wired(Variant::F7);
+        enable(&usart, map);
+        port.feed(b"ab");
+        assert_eq!(peek(&usart, map.sr) & SR_RXNE, SR_RXNE);
+        poke(&usart, RQR, RQR_RXFRQ);
+        assert_eq!(peek_debug(&usart, map.sr) & SR_RXNE, 0, "discarded");
+        assert_eq!(peek(&usart, RQR), 0, "write-only");
+        // The next frame lands in the room the flush made, with no overrun.
+        assert_eq!(peek(&usart, map.sr) & (SR_RXNE | SR_ORE), SR_RXNE);
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'b'));
+
+        // Timed and half-duplex: the echo of `x` is flushed, and the echo of
+        // `y` lands behind it without `ORE`.
+        let (usart, _port, map) = timed(Variant::F7);
+        poke(&usart, map.brr, 16);
+        poke(&usart, map.cr3, CR3_HDSEL);
+        enable(&usart, map);
+        for byte in *b"xy" {
+            poke(&usart, map.tdr, u32::from(byte));
+            let end = Device::current_tick(&usart) + 160;
+            at(&usart, end);
+            assert_eq!(
+                peek_debug(&usart, map.sr) & (SR_RXNE | SR_ORE),
+                SR_RXNE,
+                "{}",
+                byte as char
+            );
+            assert_eq!(peek_debug(&usart, map.rdr), u32::from(byte));
+            poke(&usart, RQR, RQR_RXFRQ);
+            assert_eq!(peek_debug(&usart, map.sr) & SR_RXNE, 0);
+        }
+    }
+
+    #[test]
+    fn the_f7_drops_its_holding_register_on_rqr_txfrq() {
+        // RM0351 Rev 11 §40.8.7: `TXFRQ` "sets the TXE flag. This allows to
+        // discard the transmit data", and is reserved on an LPUART.
+        let (usart, port, map) = wired(Variant::F7);
+        enable(&usart, map);
+        poke(&usart, map.tdr, u32::from(b'n'));
+        assert_eq!(peek(&usart, map.sr) & (SR_TXE | SR_TC), 0);
+        poke(&usart, RQR, RQR_TXFRQ);
+        assert_eq!(peek(&usart, map.sr) & (SR_TXE | SR_TC), SR_TXE | SR_TC);
+        tick(&usart);
+        assert!(port.drain().is_empty(), "the discarded byte never left");
+
+        let props = Props::new()
+            .with("variant", Value::from("f7"))
+            .with("lpuart", Value::from(true));
+        let lp = Usart::new(&props).unwrap();
+        poke(&lp, map.cr1, CR1_UE_F7 | CR1_TE);
+        poke(&lp, map.tdr, u32::from(b'n'));
+        poke(&lp, RQR, RQR_TXFRQ);
+        assert_eq!(peek(&lp, map.sr) & SR_TXE, 0, "reserved on an LPUART");
+    }
+
+    #[test]
     fn the_u5_flushes_on_rqr_and_on_ue_going_low() {
         let (usart, port, map) = wired(Variant::U5);
         poke(&usart, map.cr1, CR1_FIFOEN | CR1_UE_F7 | CR1_TE | CR1_RE);
@@ -4452,6 +4546,38 @@ mod tests {
             let _ = peek(&usart, F7_MAP.rdr);
             assert!(step(&usart, limit), "no framing error");
         }
+    }
+
+    #[test]
+    fn a_half_duplex_host_flushes_its_echo_with_rqr_and_reads_the_part_first() {
+        // The Coldcard's SE1 exchange (rsemu #91): send the transmit flag
+        // without reading the echo, flush the receiver with `RXFRQ` and clear
+        // the overrun, then listen. The first frame read is the part's.
+        let says = [Token::ONE, Token::ZERO, Token::ONE];
+        let part = Part::new(&says);
+        let usart = on_wire(Arc::clone(&part) as Arc<dyn SwiSlave>, SWI_BRR);
+        let limit = Device::current_tick(&usart) + SWI_HZ;
+        for &frame in &on_the_wire(&[0x88]) {
+            while peek(&usart, F7_MAP.sr) & SR_TXE == 0 {
+                assert!(step(&usart, limit), "the transmitter stalled");
+            }
+            poke(&usart, F7_MAP.tdr, u32::from(frame));
+        }
+        while peek(&usart, F7_MAP.sr) & SR_TC == 0 {
+            assert!(step(&usart, limit), "the transmitter stalled");
+        }
+        let isr = peek(&usart, F7_MAP.sr);
+        assert_eq!(
+            isr & (SR_RXNE | SR_ORE),
+            SR_RXNE | SR_ORE,
+            "echoes piled up"
+        );
+        poke(&usart, RQR, RQR_RXFRQ);
+        poke(&usart, 0x20, ICR_MASK);
+        assert_eq!(peek(&usart, F7_MAP.sr) & SR_RXNE, 0);
+        let got = swi_listen(&usart);
+        assert_eq!(got, [0x7f, 0x7d, 0x7f], "the part's tokens, not the echo");
+        assert_eq!(peek(&usart, F7_MAP.sr) & SR_ORE, 0);
     }
 
     #[test]
