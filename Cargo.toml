@@ -4930,3 +4930,14 @@ required-features = ["machine-stm32wb55", "machine-stm32f407"]
 name             = "rp2350_realtime"
 harness          = false
 required-features = ["machine-rp2350a"]
+
+[[bench]]
+# What a Cortex-M4 firmware that polls its peripherals costs the host
+# (issue #87): a firmware assembled in the bench polls the RNG, SPI1 and UART4
+# on the catalog `stm32l476` at 80 MHz with the firewall on, the core either
+# on the memory map or behind `st.firewall`'s bus filter as the part has it,
+# with idle skipping off and on. Reported as host seconds per virtual second.
+# `harness = false` for the reason the others give.
+name             = "l4_status_polls"
+harness          = false
+required-features = ["machine-stm32l476", "dev-stm32-firewall"]
