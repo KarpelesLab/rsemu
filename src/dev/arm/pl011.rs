@@ -1233,6 +1233,36 @@ mod tests {
     }
 
     #[test]
+    fn timed_the_receive_interrupt_latches_at_its_level() {
+        let (uart, _port, probe) = with_irq();
+        uart.set_timed(true);
+        uart.set_fifo_depth(FIFO_DEPTH_R1P5);
+        poke(&uart, 0x02c, LCRH_FEN);
+        // RXIFLSEL = 0b001: a quarter of 32, eight.
+        poke(&uart, 0x034, 1 << 3);
+        poke(&uart, 0x038, INT_RX);
+        for byte in 0..7 {
+            uart.receive_framed(byte, false, false);
+        }
+        assert!(!probe.high(), "seven is below the level");
+        uart.receive_framed(7, false, false);
+        assert!(probe.high(), "eight reaches it");
+        // Cleared by hand, it stays clear with the FIFO standing at eight.
+        poke(&uart, 0x044, INT_RX);
+        assert!(!probe.high());
+        uart.receive_framed(8, false, false);
+        assert!(
+            probe.high(),
+            "a character at or above the level sets it again"
+        );
+        // Reading down below the level clears it.
+        let _ = peek(&uart, 0x000);
+        assert!(probe.high(), "eight left");
+        let _ = peek(&uart, 0x000);
+        assert!(!probe.high(), "seven");
+    }
+
+    #[test]
     fn the_masked_status_register_is_the_raw_one_and_the_mask() {
         let (uart, port) = wired();
         poke(&uart, 0x02c, LCRH_FEN);
