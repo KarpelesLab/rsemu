@@ -149,7 +149,7 @@ def sources(name, p):
 
 def not_here(name, p):
     if p["line"] == "l47":
-        return """# ADC1–3, DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LCD, LPTIM1/2, SWPMI1,
+        return """# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LCD, LPTIM1/2, SWPMI1,
 # SAI1/2, DFSDM1, TSC and QUADSPI: none has a class in the tree, and
 # an access to any of their addresses is a BusFault. The USB OTG FS is
 # placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its
@@ -162,13 +162,13 @@ def not_here(name, p):
 # wired; the timers' are not (Tables 46 and 47's timer rows do not survive
 # text extraction legibly) and the SPI model has no request outputs.
 """
-    return """# ADC1–3, DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1/2, CRS, LCD, LPTIM1/2,
-# SWPMI1, SAI1/2, DFSDM1, TSC, QUADSPI, DCMI and DMA2D: none has a class in
-# the tree, and an access to any of their addresses is a BusFault. The HSI48
-# answers `CRRCR.HSI48RDY` (`st.rcc`, `variant = "l49"`) and drives nothing;
-# the CRS that would trim it is not here. The USB OTG FS is placed
-# (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its 48 MHz
-# clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The system
+    return """# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1/2, LCD, LPTIM1/2, SWPMI1, SAI1/2,
+# DFSDM1, TSC, QUADSPI, DCMI and DMA2D: none has a class in the tree, and an
+# access to any of their addresses is a BusFault. The HSI48 answers
+# `CRRCR.HSI48RDY` (`st.rcc`, `variant = "l49"`) and drives nothing; the CRS
+# is placed with no sync source, so its trim is storage. The USB OTG FS is
+# placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its 48
+# MHz clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The system
 # memory (the ST bootloader, 0x1FFF0000) is not present. I2C1–4 and SPI1–3
 # are placed with nothing on their buses, SDMMC1 with an empty card slot. The
 # U(S)ARTs', the I2Cs' and SDMMC1's DMA requests are wired; the timers' are
@@ -480,6 +480,20 @@ def body(name, p):
     w("  object rng  \"st.rng\"  { clock = hse, seed = seed }")
     w("  object rtc  \"st.rtc\"  { clock = lse, epoch = \"2024-01-01T00:00:00\" }")
     w("")
+    w("  # ADC1-3 and their common registers, one kilobyte at `ADC1_BASE`")
+    w("  # (ADC2 +0x100, ADC3 +0x200, `ADC123_COMMON_BASE` +0x300). Every wait is")
+    w("  # over at the write that starts it, and a channel converts a fixed level:")
+    w("  # VREFINT on ADC1's channel 0 at the 3.0 V supply `devinfo`'s VREFINT_CAL")
+    w("  # was taken at, every other channel mid-scale. A board sets `adc1-mv` and")
+    w("  # its siblings for the levels on its pins.")
+    w("  object adc \"st.adc\" { }")
+    if l49:
+        w("  # The clock recovery system that trims the HSI48 (`CRS_BASE`,")
+        w("  # 0x40006000; RM0351 Table 2). No sync source is connected: a")
+        w("  # software sync is answered as an ideal oscillator would answer it,")
+        w("  # and `TRIM` and `CFGR` are storage.")
+        w("  object crs \"st.crs\" { }")
+    w("")
     w("  # I2C1–3 (the v2 block, TIMINGR) and SPI1–3 (the 4-to-16-bit block,")
     w("  # `SPI_CR2_DS`): placed with nothing on their buses, so a driver")
     w("  # initialises them and a transfer finds an empty bus, as on a bare board.")
@@ -564,7 +578,9 @@ def body(name, p):
         (0x8000, "0x2c", "lpuart1"),
     ]
     if l49:
+        apb1.append((0x6000, "0x10", "crs"))
         apb1.append((0x8400, "0x2c", "i2c4"))
+        apb1.sort()
     apb2 = [
         (0x0000, "0x2c", "syscfg"),
         (0x0400, "0x38", "exti"),
@@ -592,6 +608,7 @@ def body(name, p):
     for i, c in enumerate(ALL_PORTS):
         if c in p["ports"]:
             w(f"  map mem ahb2-base + 0x{0x400 * i:04x} size 0x30  = gpio{c}")
+    w("  map mem ahb2-base + 0x08040000 size 0x400 = adc  # ADC1_BASE, 0x50040000")
     w("  map mem ahb2-base + 0x08060800 size 0x0c = rng   # RNG_BASE, 0x50060800")
     w("  map mem dbgmcu-base        size 0x14  = dbgmcu")
     w("  map mem 0xA0000000         size 0x120 = fmc         # FMC_R_BASE")
@@ -611,6 +628,10 @@ def body(name, p):
         irqs.append((f"exti.irq{n}", 6 + n, f"EXTI{n}"))
     for n in range(7):
         irqs.append((f"dma1.irq{n + 1}", 11 + n, f"DMA1_Channel{n + 1}"))
+    irqs += [
+        ("adc.adc1-irq", 18, "ADC1_2"),
+        ("adc.adc2-irq", 18, "ADC1_2"),
+    ]
     for n in range(5, 10):
         irqs.append((f"exti.irq{n}", 23, "EXTI9_5"))
     irqs += [
@@ -644,6 +665,7 @@ def body(name, p):
         ("tim8.irq-up", 44, "TIM8_UP"),
         ("tim8.irq-trg", 45, "TIM8_TRG_COM"),
         ("tim8.irq-cc", 46, "TIM8_CC"),
+        ("adc.adc3-irq", 47, "ADC3"),
         ("fmc.irq", 48, "FMC"),
         ("sdmmc1.irq", 49, "SDMMC1"),
         ("tim5.irq", 50, "TIM5"),
@@ -665,6 +687,7 @@ def body(name, p):
     ]
     if l49:
         irqs += [
+            ("crs.irq", 82, "CRS"),
             ("i2c4.ev", 83, "I2C4_EV"),
             ("i2c4.er", 84, "I2C4_ER"),
         ]
@@ -740,6 +763,7 @@ def body(name, p):
         if c in p["ports"]:
             gates.append(("ahb2", i, f"gpio{c}", True))
     gates += [
+        ("ahb2", 13, "adc", True),
         ("ahb2", 18, "rng", True),
         # RCC_AHB3ENR.FMCEN and RCC_AHB3RSTR.FMCRST, both bit 0.
         ("ahb3", 0, "fmc", True),
@@ -760,6 +784,7 @@ def body(name, p):
         ("apb1", 21, "i2c1", True),
         ("apb1", 22, "i2c2", True),
         ("apb1", 23, "i2c3", True),
+        *([("apb1", 24, "crs", True)] if l49 else []),
         ("apb1", 28, "pwr", True),
         ("apb1b", 0, "lpuart1", True),
         *([("apb1b", 1, "i2c4", True)] if l49 else []),

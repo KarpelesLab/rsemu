@@ -88,7 +88,7 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 | FMC, NOR/PSRAM controller | registers `0xA0000000`; bank 1 memory `0x60000000`, 4 × 64 MiB (NE1–NE4) | `st.fmc` (`regs`, `bank1`), `bus = "fmcbus"` | 48 | AHB3ENR 0 |
 | FIREWALL | `0x40011C00` | **not placed** (`st.firewall` exists) | — | APB2ENR 7 |
 | USB OTG FS | `0x50000000` | `usb.dwc2`, `variant = "l4"`, 12 channels, 6 endpoints, on the USB bus `usb` | 67 | AHB2ENR 12 |
-| ADC1, ADC2, ADC3 | `0x50040000` | no class | 18, 47 | AHB2ENR 13 |
+| ADC1, ADC2, ADC3 | `0x50040000`, 1 KiB with the common block at `+0x300` | `st.adc`: every conversion is immediate, VREFINT on ADC1 channel 0, other channels a fixed level (`adc1-mv`…) | 18, 47 | AHB2ENR 13 |
 | DAC1 | `0x40007400` | no class | 54 | APB1ENR1 29 |
 | OPAMP1, OPAMP2 | `0x40007800` | no class | — | APB1ENR1 30 |
 | COMP1, COMP2, VREFBUF | `0x40010200`, `0x40010030` | no class | 64 | (SYSCFG's) |
@@ -107,8 +107,8 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 Five, each as small as the board needed, each with a unit test beside it:
 
 - **`st.gpio`, `variant = "l4"`** — the WB's register file plus `ASCR` at
-  `+0x2C` (RM0351 §8.5.12). Stored and read back; there is no ADC for the
-  switch to connect. Without it `HAL_GPIO_Init` of an analog pin BusFaults.
+  `+0x2C` (RM0351 §8.5.12). Stored and read back; the ADC does not read
+  the switch. Without it `HAL_GPIO_Init` of an analog pin BusFaults.
 - **`st.dbgmcu`, `variant = "l4"`** — `CR`, `APB1FZR1`, `APB1FZR2`, `APB2FZ`
   at `0x04`–`0x10` and their freeze bits (RM0351 §48.16.3–§48.16.6), with
   `DEV_ID` `0x415` (§48.6.1).
@@ -225,9 +225,10 @@ datasheet, **DS11585** Rev 20.
 | Vectors | to `FPU_IRQn`, 81 | to `DMA2D_IRQn`, 90; I2C4 at 83/84 | Table 61 |
 | RCC | `variant = "l4"`, mapped to `0x98` | `variant = "l49"`, mapped to `0xA0`: `CRRCR` with a live `HSI48ON`/`HSI48RDY` (flag `HSI48RDYF`, 10), `APB1ENR1` resets `0x400`, the `xxxSMENR` words the L49x's | §6.4.19, §6.4.22–§6.4.26, §6.4.31 |
 | I2C4 | — | `st.i2c-v2` at `0x40008400`; `APB1ENR2` bit 1; DMA2 channel 1 (RX) and 2 (TX), `CxS = 0000` | Table 2, Table 47 |
+| CRS | — | `st.crs` at `0x40006000`, 82 (`CRS_IRQn`); `APB1ENR1` bit 24. No sync source: `SWSYNC` is answered as an ideal oscillator would, `TRIM` is storage | Table 2, Table 61 |
 | Firewall | not placed | **placed**, `vds-bits = 18` | §4 |
 
-What the L496 has and this tree has no class for — CAN2, CRS, DCMI, DMA2D,
+What the L496 has and this tree has no class for — CAN2, DCMI, DMA2D,
 plus everything the L476 already lacks — is unmapped. `HASH` and `AES` are
 L4A6 blocks and `stm32l496xx.h` defines neither. The DBGMCU keeps the L47x's
 freeze bits, so `DBG_CAN2_STOP` and `DBG_I2C4_STOP` read back zero. The SRAM2

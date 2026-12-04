@@ -14,7 +14,7 @@
 //!   routine entered through its call gate reads the protected data and
 //!   returns, and the same read from outside resets the chip with
 //!   `RCC_CSR.FWRSTF` set;
-//! * the HSI48 answers its ready bit.
+//! * the HSI48 answers its ready bit, and the CRS and ADC1-3 are placed.
 //!
 //! Every address and bit number below is `stm32l496xx.h`'s (cmsis-device-l4
 //! v1.7.5, Apache-2.0); reset values and tables are RM0351 Rev 11's, cited
@@ -129,10 +129,9 @@ fn the_board_realizes_with_the_l49x_memory_map() {
     assert_eq!(rd(&m, 0x4000_8410), 0x1090_9CEC, "I2C4_TIMINGR");
     assert!(try_rd(&m, 0x4001_1C20).is_some(), "FW_CR");
 
-    // And what it lacks and the tree does not: CRS, CAN2, DMA2D and DCMI.
+    // And what it lacks and the tree does not: CAN2, DMA2D and DCMI.
     for (addr, what) in [
-        (0x4000_6000u64, "CRS"),
-        (0x4000_6800, "CAN2"),
+        (0x4000_6800u64, "CAN2"),
         (0x4002_B000, "DMA2D"),
         (0x5005_0000, "DCMI"),
     ] {
@@ -332,4 +331,25 @@ fn the_hsi48_comes_ready_when_it_is_switched_on() {
     assert_eq!(rd(&m, RCC_CRRCR) & 3, 3);
     // And the reset flags are an L4's, FWRSTF among them, all clear of it.
     assert_eq!(rd(&m, RCC_CSR) & FWRSTF, 0);
+}
+
+#[test]
+fn the_crs_and_the_three_adcs_answer_once_clocked() {
+    const RCC_AHB2ENR: u64 = RCC + 0x4c;
+    const RCC_APB1ENR1: u64 = RCC + 0x58;
+    const CRS: u64 = 0x4000_6000;
+    const ADC1: u64 = 0x5004_0000;
+    let m = boot(&IDLE);
+    // RCC_APB1ENR1.CRSEN, bit 24; RCC_AHB2ENR.ADCEN, bit 13.
+    wr(&m, RCC_APB1ENR1, rd(&m, RCC_APB1ENR1) | 1 << 24);
+    wr(&m, RCC_AHB2ENR, rd(&m, RCC_AHB2ENR) | 1 << 13);
+    // CRS_CFGR out of reset: SYNCSRC = USB SOF, FELIM 0x22, RELOAD 0xBB7F.
+    assert_eq!(rd(&m, CRS + 0x04), 0x2022_bb7f);
+    // CR.SWSYNC: the expected sync arrives on time (ISR.SYNCOKF | ESYNCF).
+    wr(&m, CRS, rd(&m, CRS) | 1 << 7);
+    assert_eq!(rd(&m, CRS + 0x08) & 0xf, 0x9);
+    // ADC_CR resets to DEEPPWD in all three files (ADC1, +0x100, +0x200).
+    for n in 0..3 {
+        assert_eq!(rd(&m, ADC1 + 0x100 * n + 0x08), 0x2000_0000, "ADC{}", n + 1);
+    }
 }

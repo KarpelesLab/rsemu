@@ -35,7 +35,7 @@
 # What is not here
 # ---------------------------------------------------------------------------
 #
-# ADC1–3, DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LCD, LPTIM1/2, SWPMI1,
+# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LCD, LPTIM1/2, SWPMI1,
 # SAI1/2, DFSDM1, TSC and QUADSPI: none has a class in the tree, and
 # an access to any of their addresses is a BusFault. The USB OTG FS is
 # placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its
@@ -207,6 +207,14 @@ machine "stm32l476" {
   object rng  "st.rng"  { clock = hse, seed = seed }
   object rtc  "st.rtc"  { clock = lse, epoch = "2024-01-01T00:00:00" }
 
+  # ADC1-3 and their common registers, one kilobyte at `ADC1_BASE`
+  # (ADC2 +0x100, ADC3 +0x200, `ADC123_COMMON_BASE` +0x300). Every wait is
+  # over at the write that starts it, and a channel converts a fixed level:
+  # VREFINT on ADC1's channel 0 at the 3.0 V supply `devinfo`'s VREFINT_CAL
+  # was taken at, every other channel mid-scale. A board sets `adc1-mv` and
+  # its siblings for the levels on its pins.
+  object adc "st.adc" { }
+
   # I2C1–3 (the v2 block, TIMINGR) and SPI1–3 (the 4-to-16-bit block,
   # `SPI_CR2_DS`): placed with nothing on their buses, so a driver
   # initialises them and a transfer finds an empty bus, as on a bare board.
@@ -299,6 +307,7 @@ machine "stm32l476" {
   map mem ahb2-base + 0x1400 size 0x30  = gpiof
   map mem ahb2-base + 0x1800 size 0x30  = gpiog
   map mem ahb2-base + 0x1c00 size 0x30  = gpioh
+  map mem ahb2-base + 0x08040000 size 0x400 = adc  # ADC1_BASE, 0x50040000
   map mem ahb2-base + 0x08060800 size 0x0c = rng   # RNG_BASE, 0x50060800
   map mem dbgmcu-base        size 0x14  = dbgmcu
   map mem 0xA0000000         size 0x120 = fmc         # FMC_R_BASE
@@ -324,6 +333,8 @@ machine "stm32l476" {
   wire dma1.irq5     -> cpu.irq15  # DMA1_Channel5
   wire dma1.irq6     -> cpu.irq16  # DMA1_Channel6
   wire dma1.irq7     -> cpu.irq17  # DMA1_Channel7
+  wire adc.adc1-irq  -> cpu.irq18  # ADC1_2
+  wire adc.adc2-irq  -> cpu.irq18  # ADC1_2
   wire exti.irq5     -> cpu.irq23  # EXTI9_5
   wire exti.irq6     -> cpu.irq23  # EXTI9_5
   wire exti.irq7     -> cpu.irq23  # EXTI9_5
@@ -368,6 +379,7 @@ machine "stm32l476" {
   wire tim8.irq-up   -> cpu.irq44  # TIM8_UP
   wire tim8.irq-trg  -> cpu.irq45  # TIM8_TRG_COM
   wire tim8.irq-cc   -> cpu.irq46  # TIM8_CC
+  wire adc.adc3-irq  -> cpu.irq47  # ADC3
   wire fmc.irq       -> cpu.irq48  # FMC
   wire sdmmc1.irq    -> cpu.irq49  # SDMMC1
   wire tim5.irq      -> cpu.irq50  # TIM5
@@ -463,6 +475,8 @@ machine "stm32l476" {
   wire rcc.ahb2rst6 -> gpiog.reset
   wire rcc.ahb2en7 -> gpioh.enable
   wire rcc.ahb2rst7 -> gpioh.reset
+  wire rcc.ahb2en13 -> adc.enable
+  wire rcc.ahb2rst13 -> adc.reset
   wire rcc.ahb2en18 -> rng.enable
   wire rcc.ahb2rst18 -> rng.reset
   wire rcc.ahb3en0 -> fmc.enable

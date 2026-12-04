@@ -2959,6 +2959,8 @@ machine-stm32l476 = [
     # The FMC: its registers at 0xA0000000 and bank 1 at 0x60000000, with an
     # empty external bus (`fmcbus`) for an embedder's parallel LCD or memory.
     "dev-stm32-fmc",
+    # ADC1-3, every conversion immediate and every channel a fixed level.
+    "dev-stm32-adc",
 ]
 
 # The STM32C011 board (machines/stm32c011.machine, and the same chip as a
@@ -3032,9 +3034,9 @@ machine-stm32f205 = [
 # fourth I2C, a GPIOI, and an HSI48 that answers its ready bit. The first
 # shipped board with the Firewall in its core's bus path, so a bootloader's
 # call gate and protected segments are enforced (a violation is a system reset
-# with `RCC_CSR.FWRSTF`). The L476's classes plus `dev-stm32-firewall`; adds no
-# dependencies.
-machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall"]
+# with `RCC_CSR.FWRSTF`). The L476's classes plus `dev-stm32-firewall` and
+# the CRS (`dev-stm32-crs`); adds no dependencies.
+machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall", "dev-stm32-crs"]
 
 # The Raspberry Pi RP2350's own blocks (src/dev/rp2): the `rp.*` classes --
 # RESETS first, the rest of the SoC as they land -- and the atomic

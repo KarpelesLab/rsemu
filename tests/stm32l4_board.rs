@@ -156,11 +156,14 @@ fn the_board_realizes_with_the_memory_map_the_header_gives_it() {
     assert!(try_rd(&m, 0xE004_2010).is_some(), "APB2FZ");
     assert!(try_rd(&m, 0xE004_2014).is_none());
 
+    // ADC1-3 are placed, their common block at +0x300 (`ADC123_COMMON_BASE`).
+    assert!(try_rd(&m, 0x5004_0000).is_some(), "ADC1");
+    assert!(try_rd(&m, 0x5004_0308).is_some(), "ADC_CCR");
+
     // What has no class is not mapped, so firmware that needs it finds out:
-    // ADC1, CAN1, LPTIM1, QUADSPI and the firewall.
+    // CAN1, LPTIM1, QUADSPI and the firewall.
     for (addr, what) in [
-        (0x5004_0000u64, "ADC1"),
-        (0x4000_6400, "CAN1"),
+        (0x4000_6400u64, "CAN1"),
         (0x4000_7C00, "LPTIM1"),
         (0xA000_1000, "QUADSPI"),
         (0x4001_1C00, "FIREWALL"),
@@ -1267,11 +1270,13 @@ mod otg_fs {
     #[test]
     fn the_otg_fs_is_placed_gated_and_resets_as_rm0351_says() {
         let (m, _bus) = board();
-        // RM0351 Table 1: "0x5000 0000 - 0x5003 FFFF 256 KB OTG_FS". Nothing
-        // has a class at the ADC's 0x5004 0000, the next thing up.
+        // RM0351 Table 1: "0x5000 0000 - 0x5003 FFFF 256 KB OTG_FS". The
+        // ADC's kilobyte at 0x5004 0000 is the next thing up, and its gated
+        // `ADC_ISR` reads zero, which no OTG register past `GOTGCTL` would
+        // have to.
         assert!(try_rd(&m, OTG).is_some(), "it no longer BusFaults");
         assert!(try_rd(&m, OTG + 0x3_FFFC).is_some(), "its last word");
-        assert!(try_rd(&m, OTG + 0x4_0000).is_none());
+        assert_eq!(rd(&m, OTG + 0x4_0000), 0, "ADC1_ISR, gated");
 
         // RCC_AHB2ENR.OTGFSEN resets clear: the block reads zero and keeps
         // nothing.
