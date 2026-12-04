@@ -10,12 +10,78 @@
 //!
 //! # Sources
 //!
-//! ILITEK **ILI9488** data sheet v1.00: §4.2, the serial interface (§4.2.1 the
-//! write word, §4.2.2 the read), and §5, the command list, cited as §. A
-//! command described without a section number is described from that list and
-//! from the sequence a driver for the part issues.
+//! ILITEK **ILI9488** data sheet v1.00 (document ILI9488_IDT_V100_20121128):
+//! §4.2, the serial interface (§4.2.1 the write word, §4.2.2 the read, with
+//! its Figure 9, §4.2.3 a break), §4.3, a pause, §4.7.1, the 3-line data
+//! formats, and §5, the command list, cited as §. A command described without a
+//! section number is described from that list and from the sequence a driver
+//! for the part issues.
 //!
 //! No emulator was consulted (`ROADMAP.md` §1).
+//!
+//! ## Checked against the data sheet
+//!
+//! After the model was written, its behaviour was read back against v1.00.
+//! These agree: the nine-bit word, `D/CX` first and MSB first, taken on `SCL`'s
+//! rising edge (§4.2.1); a read shifted out on the falling edges with no
+//! dummy for the eight-bit reads `0Ah`-`0Fh` (§4.2.2, Figure 9); `CSX` high
+//! initialising the interface and dropping a part-received word (§4.2.1,
+//! §4.2.3); a command, a frame-memory stream or a parameter list going on
+//! across a `CSX` pause (§4.3); `SWRESET` blanking the display and keeping
+//! frame memory (§5.2.2); `RDDPM`'s bits and its reset value `08h` (§5.2.6);
+//! `SLPIN`/`SLPOUT` and `DISPOFF`/`DISPON` with their reset states (§5.2.12,
+//! §5.2.13, §5.2.20, §5.2.21); `CASET`/`PASET`, their reset windows and their
+//! out-of-range data ignored (§5.2.22, §5.2.23); `RAMWR`'s pointer order
+//! (§5.2.24) and the counter table of `RAMWRC`/`RAMRDC` (§5.2.35, §5.2.36);
+//! `MADCTL`'s `MY`/`MX`/`MV` as the MCU-to-memory direction, `BGR` as the
+//! colour-filter selector and `ML`/`MH` as refresh order only (§5.2.30); the
+//! 6-6-6 serial format (§4.7.1.2, Figure 103); and frame memory undefined at
+//! power-on (§5.2.24).
+//!
+//! The reads `RDDST` (§5.2.5), `RDDIM` (§5.2.9) and `RDDSM` (§5.2.10), the
+//! reserved bits of the `MADCTL` and pixel-format read-backs (§5.2.7, §5.2.8)
+//! and the 3-bit format (§4.7.1.1) were added from that reading.
+//!
+//! ## Where this model and the data sheet differ
+//!
+//! Each of these is on a path a driver for the part takes and is known to
+//! work against the real part, so the model keeps its behaviour and the
+//! difference is written down here rather than resolved.
+//!
+//! * **`COLMOD`'s reset value.** The data sheet gives `06h` (§5.2.8, §5.2.34);
+//!   the model resets it to `66h`. Both select 18 bits on this interface, so
+//!   pixels decode the same; a pixel-format read before the driver's own
+//!   `COLMOD` answers `66h`. (§5.2.8 also says `SWRESET` leaves the register
+//!   alone, against §5.2.34's `06h`; the model resets it.)
+//! * **The dummy ahead of `RAMRD`/`RAMRDC`.** Figure 104 (§4.7.1) draws nine
+//!   dummy clocks between the command and the first pixel on the 3-line
+//!   interface; the model shifts eight, a dummy byte, as the parallel tables
+//!   of §5.2.25 and §5.2.36 have one dummy parameter.
+//! * **16 bits a pixel.** §4.7.1 lists only `DBI` `001` (3 bits) and `110`
+//!   (18 bits) for the 3-line interface; the model also takes `101` as 5-6-5
+//!   in two bytes.
+//! * **The booster bit.** `RDDPM`'s D7 (§5.2.6) and `RDDST`'s D31 (§5.2.5)
+//!   report the booster, which `SLPOUT` starts (§5.2.13); the model reads both
+//!   as zero.
+//! * **A write past the window's end.** §5.2.24 says pixels beyond
+//!   `(EC-SC+1)×(EP-SP+1)` are ignored; the model wraps to the window's top
+//!   left, which is what the counter table of §5.2.35 and §5.2.36 says the
+//!   page counter does.
+//! * **Frame memory while asleep.** §5.2.35 and §5.2.36 restrict frame-memory
+//!   access in Sleep In; §5.2.12 says the interface and memory still work.
+//!   The model reads and writes frame memory while asleep.
+//! * **A short `CASET`/`PASET`.** §4.2.3 keeps the parameters that arrived
+//!   before a break; the model moves the window only on the fourth.
+//! * **The ID reads.** §5.2.48-§5.2.50 give `54h`, `80h` and `66h` for `DAh`,
+//!   `DBh` and `DCh` before the module maker programs its own into OTP, and
+//!   `RDDID` (§5.2.3) returns those three behind a dummy clock. The model
+//!   answers none of them; see below.
+//!
+//! Not modelled, and not a difference on any path the model takes:
+//! `RDDSDR` (`0Fh`, §5.2.11), whose D7 and D6 are *inverted* by each
+//! self-diagnosis at sleep-out and so need state this model does not keep, and
+//! `RDID4` (`D3h`, §5.3.30, `00h 94h 88h`), whose 3-line read timing Figure 9
+//! does not give. Both are dropped like the tuning commands.
 //!
 //! # Why this is not a variant of `sitronix.st77xx`
 //!
@@ -79,16 +145,18 @@
 //! | Code | Name | |
 //! | --- | --- | --- |
 //! | `01h` | `SWRESET` | modelled: registers to their reset values, frame memory kept (§5.2.2) |
-//! | `0Ah` | read power mode | modelled: one byte — bit 4 sleep-out, bit 3 normal mode, bit 2 display on |
-//! | `0Bh` | read `MADCTL` | modelled: the register |
-//! | `0Ch` | read pixel format | modelled: the register |
-//! | `10h` / `11h` | `SLPIN` / `SLPOUT` | modelled: a sleeping panel is dark |
-//! | `28h` / `29h` | `DISPOFF` / `DISPON` | modelled: a panel that is off is dark |
-//! | `2Ah` / `2Bh` | `CASET` / `PASET` | modelled: the inclusive window, latched on the fourth parameter |
-//! | `2Ch` / `3Ch` | `RAMWR` / `RAMWRC` | modelled: write from the window's top left / from where the pointer is |
+//! | `09h` | `RDDST` | modelled: 32 bits after a dummy clock, from the registers (§5.2.5) |
+//! | `0Ah` | read power mode | modelled: one byte — bit 4 sleep-out, bit 3 normal mode, bit 2 display on (§5.2.6) |
+//! | `0Bh` | read `MADCTL` | modelled: the register, D1 and D0 as zero (§5.2.7) |
+//! | `0Ch` | read pixel format | modelled: the register, D7 and D3 as zero (§5.2.8) |
+//! | `0Dh` / `0Eh` | `RDDIM` / `RDDSM` | modelled: `00h`, every mode they report being unmodelled (§5.2.9, §5.2.10) |
+//! | `10h` / `11h` | `SLPIN` / `SLPOUT` | modelled: a sleeping panel is dark (§5.2.12, §5.2.13) |
+//! | `28h` / `29h` | `DISPOFF` / `DISPON` | modelled: a panel that is off is dark (§5.2.20, §5.2.21) |
+//! | `2Ah` / `2Bh` | `CASET` / `PASET` | modelled: the inclusive window, latched on the fourth parameter (§5.2.22, §5.2.23) |
+//! | `2Ch` / `3Ch` | `RAMWR` / `RAMWRC` | modelled: write from the window's top left / from where the pointer is (§5.2.24, §5.2.35) |
 //! | `2Eh` / `3Eh` | `RAMRD` / `RAMRDC` | modelled: a dummy byte, then pixels (§5.2.25) |
-//! | `36h` | `MADCTL` | modelled: `MY`, `MX`, `MV`, `BGR`; the other bits are storage (§5.2.31) |
-//! | `3Ah` | `COLMOD` | modelled: 18 bits in three bytes, 16 in two (§5.2.34) |
+//! | `36h` | `MADCTL` | modelled: `MY`, `MX`, `MV`, `BGR`; the other bits are storage (§5.2.30) |
+//! | `3Ah` | `COLMOD` | modelled: 18 bits in three bytes, 16 in two, 3 bits two pixels a byte (§5.2.34, §4.7.1) |
 //! | `04h`, `DAh`-`DCh` | ID reads | **not answered** — see below |
 //! | everything else | | accepted, parameters dropped |
 //!
@@ -97,12 +165,15 @@
 //! mode settings, and the adjust controls up to `FFh`. They shape the analogue
 //! picture, not frame memory; with no count to keep, dropping their parameters
 //! is safe. Scrolling (`33h`/`37h`), partial mode, idle mode and inversion
-//! (`20h`/`21h`) would change the picture and are **not modelled**: the sources
-//! this file was written from do not cover them, and they are dropped like the
-//! tuning commands rather than guessed at.
+//! (`20h`/`21h`) would change the picture and are **not modelled**: the model
+//! was written without them, and they are dropped like the tuning commands.
+//! The data sheet does describe them (§5.2.14-§5.2.19, §5.2.26, §5.2.27,
+//! §5.2.31-§5.2.33); adding them would change the picture a driver that sends
+//! them sees today, so it is a change of behaviour, not a gap to fill.
 //!
 //! The ID reads answer the LCD *module's* identification, which belongs to the
-//! module maker and is in no source consulted. They are treated as the reads
+//! module maker, who programs it into OTP; the data sheet has only the values
+//! from before that is done (§5.2.48-§5.2.50). They are treated as the reads
 //! they are — the part stops listening until `CSX` rises — but no byte is
 //! invented for them: `SDA` stays released.
 //!
@@ -114,7 +185,7 @@
 //! the first page after the last. Nothing is clamped: a window that reaches
 //! outside frame memory is the guest's bug, and its pixels land nowhere.
 //!
-//! `MADCTL` turns the *window*, not the picture (§5.2.31): `MV` exchanges the
+//! `MADCTL` turns the *window*, not the picture (§5.2.30): `MV` exchanges the
 //! two axes, then `MX` and `MY` reverse them, and each pixel is mapped into one
 //! physical array as it is written. `BGR` (bit 3) is applied on the way out
 //! instead, so `RAMRD` hands back what `RAMWR` put in.
@@ -123,7 +194,9 @@
 //! bits of each ignored (§5.2.34). A `COLMOD` whose low three bits are `5` is
 //! taken as 5-6-5 in two bytes, each five-bit channel into the top of its six
 //! bits with a zero below; that widening is this model's and was not checked
-//! against the data sheet, which a driver sidesteps by using `66h`.
+//! against the data sheet, which a driver sidesteps by using `66h`. A
+//! `COLMOD` whose low three bits are `1` packs two pixels a byte, `- - R G B R
+//! G B` (§4.7.1.1), and each one-bit channel is stored as all six bits or none.
 //!
 //! `RAMRD` reads the window with the same pointer `RAMWR` writes it with:
 //! after the dummy byte, three bytes a pixel whatever `COLMOD` says, each
@@ -195,12 +268,18 @@ const RELEASED: u32 = (1 << WORD_BITS) - 1;
 pub const SWRESET: u8 = 0x01;
 /// Read display identification. Not answered; see the module docs.
 pub const RDDID: u8 = 0x04;
-/// Read display power mode.
+/// Read display status (§5.2.5): 32 bits after one dummy clock.
+pub const RDDST: u8 = 0x09;
+/// Read display power mode (§5.2.6).
 pub const RDDPM: u8 = 0x0a;
-/// Read display `MADCTL`.
+/// Read display `MADCTL` (§5.2.7).
 pub const RDDMADCTL: u8 = 0x0b;
-/// Read display pixel format.
+/// Read display pixel format (§5.2.8).
 pub const RDDCOLMOD: u8 = 0x0c;
+/// Read display image mode (§5.2.9).
+pub const RDDIM: u8 = 0x0d;
+/// Read display signal mode (§5.2.10).
+pub const RDDSM: u8 = 0x0e;
 /// Sleep in.
 pub const SLPIN: u8 = 0x10;
 /// Sleep out.
@@ -217,7 +296,7 @@ pub const PASET: u8 = 0x2b;
 pub const RAMWR: u8 = 0x2c;
 /// Memory read (§5.2.25).
 pub const RAMRD: u8 = 0x2e;
-/// Memory access control (§5.2.31).
+/// Memory access control (§5.2.30).
 pub const MADCTL: u8 = 0x36;
 /// Interface pixel format (§5.2.34).
 pub const COLMOD: u8 = 0x3a;
@@ -232,7 +311,7 @@ pub const RDID2: u8 = 0xdb;
 /// Read ID3. Not answered.
 pub const RDID3: u8 = 0xdc;
 
-/// `MADCTL` bit 7: page address order (§5.2.31).
+/// `MADCTL` bit 7: page address order (§5.2.30).
 pub const MADCTL_MY: u8 = 1 << 7;
 /// `MADCTL` bit 6: column address order.
 pub const MADCTL_MX: u8 = 1 << 6;
@@ -245,6 +324,8 @@ pub const MADCTL_BGR: u8 = 1 << 3;
 pub const COLMOD_18BIT: u8 = 0x66;
 /// `COLMOD` 16-bit, 5-6-5 in two bytes.
 pub const COLMOD_16BIT: u8 = 0x55;
+/// `COLMOD` 3-bit, 1-1-1: two pixels a byte (§4.7.1.1).
+pub const COLMOD_3BIT: u8 = 0x11;
 
 /// The power-mode answer's bit 4: out of sleep.
 pub const RDDPM_SLEEP_OUT: u8 = 1 << 4;
@@ -375,7 +456,8 @@ struct Answer {
     streaming: bool,
     /// Queued bits, right-aligned; the next one out is bit `len - 1`.
     bits: u32,
-    /// How many of `bits` are still to go.
+    /// How many bits are still to go: at most 33, the 33rd being the dummy
+    /// clock of a [`Answer::word32`], which is not stored in `bits`.
     len: u8,
 }
 
@@ -387,6 +469,18 @@ impl Answer {
             streaming: false,
             bits: u32::from(value),
             len: 8,
+        }
+    }
+
+    /// A 32-bit answer behind one dummy clock, as `RDDST` gives it (§4.2.2,
+    /// Figure 9). The dummy is bit 32 of a 33-bit queue: it is not in `bits`,
+    /// and [`Answer::shift`] presents it as the released line.
+    fn word32(value: u32) -> Answer {
+        Answer {
+            active: true,
+            streaming: false,
+            bits: value,
+            len: 33,
         }
     }
 
@@ -433,6 +527,10 @@ impl Answer {
             *pointer = advance(regs, *pointer);
         }
         self.len -= 1;
+        if self.len >= 32 {
+            // The dummy clock of a 32-bit answer: nothing driven yet.
+            return Some(true);
+        }
         Some((self.bits >> self.len) & 1 != 0)
     }
 }
@@ -634,7 +732,7 @@ impl Ili9488 {
 // The bit machine and the command interpreter
 // ---------------------------------------------------------------------------
 
-/// Where window coordinate `at` lands in frame memory, per `MADCTL` (§5.2.31),
+/// Where window coordinate `at` lands in frame memory, per `MADCTL` (§5.2.30),
 /// as a byte index.
 fn memory_index(madctl: u8, at: (u16, u16)) -> Option<usize> {
     // `MV` exchanges the axes *before* the mirrors, which is what makes a
@@ -781,13 +879,43 @@ impl State {
                 }
                 self.answer = Answer::byte(mode);
             }
-            RDDMADCTL => self.answer = Answer::byte(self.regs.madctl),
-            RDDCOLMOD => self.answer = Answer::byte(self.regs.colmod),
+            // D1 and D0 read as zero (§5.2.7), whatever was written there.
+            RDDMADCTL => self.answer = Answer::byte(self.regs.madctl & 0xfc),
+            // `0 DPI[2:0] 0 DBI[2:0]`: bits 7 and 3 read as zero (§5.2.8).
+            RDDCOLMOD => self.answer = Answer::byte(self.regs.colmod & 0x77),
+            RDDST => self.answer = Answer::word32(self.status()),
+            // Vertical scrolling and inversion (§5.2.9), the tearing-effect
+            // line and the RGB interface's signals (§5.2.10): none of them is
+            // modelled, so every bit is at its reset value, zero.
+            RDDIM | RDDSM => self.answer = Answer::byte(0),
             RDDID | RDID1 | RDID2 | RDID3 => self.answer = Answer::silent(),
             // `RAMWRC` continues where the pointer is; everything else takes
             // parameters and does its work there, or is dropped.
             _ => {}
         }
+    }
+
+    /// The `RDDST` word (§5.2.5), from the registers this model keeps.
+    ///
+    /// `MADCTL`'s bits 7..2 are D30..D25 and the `DBI` field is D22..D20 —
+    /// `DBI` rather than `DPI`, because the data sheet's reset value
+    /// `0061_0000h` has `110` there while `COLMOD`'s `DPI` resets to `000`.
+    /// Sleep-out, normal mode and display-on are D17, D16 and D10.
+    /// Everything else reports a mode this model does not have (idle,
+    /// partial, scrolling, inversion, the tearing-effect line) and is zero;
+    /// so is D31, the booster, as [`RDDPM`]'s D7 is.
+    fn status(&self) -> u32 {
+        let mut status = (u32::from(self.regs.madctl >> 2) & 0x3f) << 25;
+        status |= (u32::from(self.regs.colmod) & 0x07) << 20;
+        // Normal mode: partial mode is not modelled.
+        status |= 1 << 16;
+        if !self.regs.sleeping {
+            status |= 1 << 17;
+        }
+        if self.regs.display_on {
+            status |= 1 << 10;
+        }
+        status
     }
 
     /// A word with `D/CX` high: a parameter of `self.cmd`.
@@ -858,6 +986,17 @@ impl State {
 
     /// One byte of a pixel stream (§5.2.34).
     fn pixel_byte(&mut self, byte: u8) {
+        if self.regs.colmod & 0x07 == COLMOD_3BIT & 0x07 {
+            // `- - R G B R G B`: two pixels a byte, the first in bits 5..3
+            // (§4.7.1.1, Figure 102). Each one-bit channel lands as all six
+            // bits or none — the eight colours — which is this model's
+            // reading; the figure shows only which bit is which.
+            let full = |bit: u8| if byte & (1 << bit) != 0 { 0x3f } else { 0 };
+            self.pixel_len = 0;
+            self.store_pixel([full(5), full(4), full(3)]);
+            self.store_pixel([full(2), full(1), full(0)]);
+            return;
+        }
         let sixteen = self.regs.colmod & 0x07 == COLMOD_16BIT & 0x07;
         let want = if sixteen { 2 } else { 3 };
         self.pixel[usize::from(self.pixel_len)] = byte;
@@ -879,6 +1018,11 @@ impl State {
             // Three bytes, the low two bits of each ignored.
             [bytes[0] >> 2, bytes[1] >> 2, bytes[2] >> 2]
         };
+        self.store_pixel(pixel);
+    }
+
+    /// One whole pixel, six bits a channel, at the pointer; then on.
+    fn store_pixel(&mut self, pixel: [u8; 3]) {
         if let Some(at) = memory_index(self.regs.madctl, self.pointer) {
             self.ram[at..at + 3].copy_from_slice(&pixel);
             self.touch();
@@ -1166,7 +1310,7 @@ impl Device for Ili9488 {
             // not written by this model, and a clamp would re-save differently.
             if ram.len() != state.ram.len()
                 || pixel_len > 2
-                || answer.len > 24
+                || answer.len > 33
                 || rx_bits >= WORD_BITS
             {
                 return Err(Error::State(String::from(
@@ -1851,6 +1995,113 @@ mod tests {
         }
     }
 
+    /// Clock `n` bits out after a read command, as a driver bit-bangs them.
+    fn clock_bits(dev: &Ili9488, p: &Pins, n: u32) -> u64 {
+        let mut v = 0u64;
+        for _ in 0..n {
+            drive(&p.sck, Level::Low);
+            drive(&p.sck, Level::High);
+            v = (v << 1) | u64::from(dev.sda().as_bool());
+        }
+        v
+    }
+
+    #[test]
+    fn rddst_answers_32_bits_behind_a_dummy_clock() {
+        let dev = build(&[]);
+        let p = pins(&dev);
+        let read = |dev: &Ili9488| -> u32 {
+            drive(&p.cs, Level::Low);
+            clock_word(&p, u16::from(RDDST));
+            // One dummy clock, released, then D31..D0 (§4.2.2, Figure 9).
+            assert_eq!(clock_bits(dev, &p, 1), 1, "the dummy clock");
+            let v = clock_bits(dev, &p, 32) as u32;
+            assert_eq!(clock_bits(dev, &p, 8), 0xff, "released after D0");
+            drive(&p.cs, Level::High);
+            v
+        };
+        // The data sheet's reset value (§5.2.5).
+        assert_eq!(read(&dev), 0x0061_0000);
+
+        drive(&p.cs, Level::Low);
+        clock_word(&p, u16::from(SLPOUT));
+        clock_word(&p, u16::from(DISPON));
+        clock_word(&p, u16::from(MADCTL));
+        clock_word(&p, 0x100 | u16::from(MADCTL_MY | MADCTL_MV | MADCTL_BGR));
+        clock_word(&p, u16::from(COLMOD));
+        clock_word(&p, 0x100 | u16::from(COLMOD_16BIT));
+        drive(&p.cs, Level::High);
+        // MY D30, MV D28, BGR D26; DBI 101 at D22..D20; sleep-out D17,
+        // normal mode D16, display on D10.
+        assert_eq!(
+            read(&dev),
+            (1 << 30) | (1 << 28) | (1 << 26) | (0b101 << 20) | (1 << 17) | (1 << 16) | (1 << 10)
+        );
+    }
+
+    #[test]
+    fn rddim_and_rddsm_are_reads_of_unmodelled_modes() {
+        for cmd in [RDDIM, RDDSM] {
+            let dev = build(&[]);
+            let p = pins(&dev);
+            drive(&p.cs, Level::Low);
+            clock_word(&p, u16::from(cmd));
+            assert_eq!(
+                clock_byte(&dev, &p),
+                0x00,
+                "the reset value (§5.2.9, §5.2.10)"
+            );
+            assert_eq!(clock_byte(&dev, &p), 0xff);
+            // A read: the part is not listening.
+            clock_word(&p, u16::from(SLPOUT));
+            assert!(dev.registers().sleeping);
+        }
+    }
+
+    #[test]
+    fn the_read_backs_give_reserved_bits_as_zero() {
+        let dev = build(&[]);
+        let p = pins(&dev);
+        drive(&p.cs, Level::Low);
+        clock_word(&p, u16::from(MADCTL));
+        clock_word(&p, 0x1ff);
+        clock_word(&p, u16::from(COLMOD));
+        clock_word(&p, 0x1ff);
+        drive(&p.cs, Level::High);
+        // Kept whole, as written…
+        assert_eq!(dev.registers().madctl, 0xff);
+        assert_eq!(dev.registers().colmod, 0xff);
+        // …but D1/D0 of `MADCTL` and D7/D3 of the pixel format read as zero
+        // (§5.2.7, §5.2.8).
+        for (cmd, want) in [(RDDMADCTL, 0xfc), (RDDCOLMOD, 0x77)] {
+            drive(&p.cs, Level::Low);
+            clock_word(&p, u16::from(cmd));
+            assert_eq!(clock_byte(&dev, &p), want);
+            drive(&p.cs, Level::High);
+        }
+    }
+
+    #[test]
+    fn colmod_3bit_packs_two_pixels_a_byte() {
+        let dev = tft();
+        wake(&dev);
+        send(&dev, COLMOD, &[COLMOD_3BIT]);
+        window(&dev, (0, 3), (0, 0));
+        let before = dev.shared.generation();
+        // `- - R G B R G B` (§4.7.1.1): yellow then cyan, then red then blue.
+        send(&dev, RAMWR, &[0b00_110_011, 0b00_100_001]);
+        assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0x3f, 0]));
+        assert_eq!(dev.memory_pixel(1, 0), Some([0, 0x3f, 0x3f]));
+        assert_eq!(dev.memory_pixel(2, 0), Some([0x3f, 0, 0]));
+        assert_eq!(dev.memory_pixel(3, 0), Some([0, 0, 0x3f]));
+        assert_eq!(seen(&dev, 0, 0), [0xff, 0xff, 0]);
+        assert_eq!(dev.shared.generation(), before + 4);
+        // The pointer went on by four: the next byte wraps to the top left.
+        send(&dev, RAMWRC, &[0b00_000_111]);
+        assert_eq!(dev.memory_pixel(0, 0), Some([0, 0, 0]));
+        assert_eq!(dev.memory_pixel(1, 0), Some([0x3f, 0x3f, 0x3f]));
+    }
+
     #[test]
     fn a_word_through_the_spi_bus_is_the_same_nine_clocks() {
         let dev = build(&[]);
@@ -2175,6 +2426,31 @@ mod tests {
         // The low five bits of A4h, the pixel's blue, the next pixel's red.
         assert_eq!(rest(&other, &q), [0x04, 0x58, 0x10]);
         assert_eq!(rest(&dev, &p), [0x04, 0x58, 0x10]);
+    }
+
+    #[test]
+    fn a_snapshot_resumes_rddst_inside_its_dummy_clock_and_its_word() {
+        for before in [0u32, 1, 12] {
+            let dev = build(&[]);
+            let p = pins(&dev);
+            drive(&p.cs, Level::Low);
+            send(&dev, SLPOUT, &[]);
+            send(&dev, RDDST, &[]);
+            let head = clock_bits(&dev, &p, before);
+
+            let bytes = saved(&dev);
+            let other = build(&[]);
+            restore(&other, &bytes);
+            assert_eq!(state(&other), state(&dev));
+            assert_eq!(saved(&other), bytes);
+
+            let q = pins(&other);
+            let rest = 33 + 8 - before;
+            let a = clock_bits(&dev, &p, rest);
+            assert_eq!(clock_bits(&other, &q, rest), a);
+            let whole = (head << rest) | a;
+            assert_eq!(whole, (1 << 40) | (0x0063_0000u64 << 8) | 0xff);
+        }
     }
 
     #[test]
