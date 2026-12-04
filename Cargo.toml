@@ -1155,8 +1155,10 @@ dev-ssd16xx = ["bus-spi"]
 # interface (`interface = "i8080-8"` / `"i8080-16"`), a `bus-i8080` port a board
 # maps behind an external-memory chip select with D/CX on an address line, where
 # a sixteen-bit bus carries a whole RGB565 (or 4-4-4) pixel per strobe and
-# RDDID/RAMRD read back over the same lines. Needs `bus-spi` and `bus-i8080`.
-# `no_std + alloc`, no dependencies.
+# RDDID/RAMRD read back over the same lines. Given a clock domain, an ST7789
+# also drives its `te` (tearing effect) pin once a frame at the FRCTRL2/PORCTRL
+# rate, edge-exact in virtual time; without one it has no frame clock at all.
+# Needs `bus-spi` and `bus-i8080`. `no_std + alloc`, no dependencies.
 dev-st77xx = ["bus-spi", "bus-i8080"]
 
 # An UltraChip UC81xx-class e-paper timing controller on SPI
