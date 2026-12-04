@@ -304,6 +304,42 @@ fn an_intermediate_fetch_throws_the_gate_sequence_away() {
 }
 
 #[test]
+fn a_core_that_fetches_by_the_halfword_walks_the_gate_by_the_word() {
+    // The gate is three *words* on a bus that fetches words. A core model that
+    // asks for `+4`, `+6`, `+8`, `+10` — two Thumb instructions per word — is
+    // making the same two bus fetches, and `+6` is not an intermediate one.
+    let half = |rig: &Rig, addr: u64| {
+        rig.cpu.read(
+            addr,
+            Width::U16,
+            MemAttrs {
+                purpose: AccessPurpose::FETCH,
+                ..MemAttrs::DEFAULT
+            },
+        )
+    };
+    let rig = Rig::new();
+    rig.arm();
+    assert!(half(&rig, GATE).is_ok());
+    assert!(
+        half(&rig, GATE + 2).is_ok(),
+        "the rest of the gate's second word"
+    );
+    assert!(!rig.fw.is_open());
+    assert!(half(&rig, GATE_3RD).is_ok());
+    assert!(rig.fw.is_open());
+    assert!(half(&rig, GATE_3RD + 2).is_ok());
+    assert_eq!(rig.resets(), 0);
+
+    // And the word is the unit both ways: the second half of the *dummy*
+    // word is the dummy word, and a reset.
+    let rig = Rig::new();
+    rig.arm();
+    assert_eq!(half(&rig, CODE + 2), Err(BusError::Protected));
+    assert_eq!(rig.resets(), 1);
+}
+
+#[test]
 fn the_third_gate_word_on_its_own_is_a_reset() {
     // The half-sequence attack: jump straight at the word that opens the
     // firewall and skip the one that arms it.
@@ -673,9 +709,33 @@ fn the_register_fields_are_granular_and_the_reserved_bits_read_zero() {
     rig.poke(FW + 0x04, 0xffff_ffff);
     assert_eq!(rig.read(FW + 0x04).ok(), Some(u64::from(SL_MASK)));
     rig.poke(FW + 0x10, 0xffff_ffff);
-    assert_eq!(rig.read(FW + 0x10).ok(), Some(u64::from(VDS_MASK)));
+    // `FW_VDSSA_ADD_Msk` in `stm32l476xx.h`: `ADD[16:6]`, bit 17 being
+    // "reserved for STM32L47x/L48x devices" (RM0351 Rev 11 §4.4.5).
+    assert_eq!(rig.read(FW + 0x10).ok(), Some(0x0001_ffc0));
     rig.poke(FW + 0x20, 0xffff_ffff);
     assert_eq!(rig.read(FW + 0x20).ok(), Some(u64::from(CR_MASK)));
+}
+
+#[test]
+fn an_l49x_or_l4plus_volatile_segment_has_bit_seventeen() {
+    // `FW_VDSSA_ADD_Msk` and `FW_VDSL_LENG_Msk` are `0x0003FFC0` in
+    // `stm32l496xx.h` and `stm32l4s5xx.h`: SRAM1 is 256 KiB on an L49x and
+    // 192 KiB on an L4+, past what seventeen bits reach.
+    let fw = Firewall::new(&Props::new().with("vds-bits", Value::from(18u64))).unwrap();
+    let regs = Registers {
+        shared: Arc::clone(&fw.shared),
+    };
+    for offset in [0x10, 0x14] {
+        regs.write(offset, &u32::MAX.to_le_bytes(), MemAttrs::DEFAULT)
+            .unwrap();
+        let mut word = [0u8; 4];
+        regs.read(offset, &mut word, MemAttrs::DEFAULT).unwrap();
+        assert_eq!(u32::from_le_bytes(word), 0x0003_ffc0, "at {offset:#x}");
+    }
+    assert!(
+        Firewall::new(&Props::new().with("vds-bits", Value::from(19u64))).is_err(),
+        "no L4 has a nineteenth bit"
+    );
 }
 
 #[test]

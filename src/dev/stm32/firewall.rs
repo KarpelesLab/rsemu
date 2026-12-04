@@ -18,8 +18,8 @@
 //! | `0x04` | `FW_CSL` | `LENG[21:8]`, its length |
 //! | `0x08` | `FW_NVDSSA` | `ADD[23:8]`, the non-volatile data segment's start |
 //! | `0x0c` | `FW_NVDSL` | `LENG[21:8]`, its length |
-//! | `0x10` | `FW_VDSSA` | `ADD[15:6]`, the volatile data segment's start, 64-byte granular |
-//! | `0x14` | `FW_VDSL` | `LENG[15:6]`, its length |
+//! | `0x10` | `FW_VDSSA` | `ADD[16:6]` (`ADD[17:6]` on an L49x/L4Ax or L4+), the volatile data segment's start, 64-byte granular |
+//! | `0x14` | `FW_VDSL` | `LENG[16:6]` (`LENG[17:6]`), its length |
 //! | `0x20` | `FW_CR` | `FPA` 0, `VDS` 1, `VDE` 2 |
 //!
 //! The two flash segments' start addresses are **offsets into the flash**, and
@@ -28,6 +28,13 @@
 //! `sram-base` are properties rather than constants so an L0 — which has the
 //! same block at different addresses — is a machine file and not a second
 //! class.
+//!
+//! How far the volatile segment's two fields reach is the part's: bit 17 "is
+//! reserved for STM32L47x/L48x devices" (RM0351 Rev 11 §4.4.5, §4.4.6), whose
+//! SRAM1 is 96 KiB, and is there on an L49x/L4Ax (256 KiB) and on an L4+
+//! (RM0432 §4.4.5). `vds-bits` says which: 17 (the default, `ADD[16:6]`) or
+//! 18 (`ADD[17:6]`), matching `FW_VDSSA_ADD_Msk` in ST's `stm32l476xx.h`
+//! (`0x0001FFC0`) and in `stm32l496xx.h`/`stm32l4s5xx.h` (`0x0003FFC0`).
 //!
 //! A segment whose length is zero is disabled. That is why the reset state,
 //! all zeroes, protects nothing even once the firewall is on.
@@ -271,8 +278,17 @@ const SSA_MASK: u32 = 0x00ff_ff00;
 /// `FW_CSL`/`FW_NVDSL`'s `LENG[21:8]` — a 256-byte-granular length.
 const SL_MASK: u32 = 0x003f_ff00;
 
-/// `FW_VDSSA`/`FW_VDSL`'s `[15:6]` — 64-byte-granular, and in SRAM1.
-const VDS_MASK: u32 = 0x0000_ffc0;
+/// The low end of `FW_VDSSA`/`FW_VDSL`'s field: 64-byte granular.
+const VDS_LOW_MASK: u32 = !0x3f;
+
+/// The default `vds-bits`: an STM32L47x/L48x's `ADD[16:6]`.
+const DEFAULT_VDS_BITS: u32 = 17;
+
+/// `FW_VDSSA`/`FW_VDSL`'s field for a part whose fields are `bits` wide —
+/// `[bits-1:6]`, 64-byte-granular, and in SRAM1.
+const fn vds_mask(bits: u32) -> u32 {
+    ((1 << bits) - 1) & VDS_LOW_MASK
+}
 
 /// `FW_CR.FPA`: firewall pre-arm. Set it before leaving the code segment and
 /// the exit closes the firewall; leave it clear and the exit is a reset.
@@ -408,6 +424,8 @@ struct Shared {
     flash_base: u64,
     /// Where the volatile data segment is measured from.
     sram_base: u64,
+    /// `FW_VDSSA`/`FW_VDSL`'s writable bits, from `vds-bits`.
+    vds_mask: u32,
     /// The memory map the filter forwards to, once bound.
     ///
     /// Cloned out and the lock released before the forwarded access: that
@@ -440,6 +458,14 @@ struct Shared {
     /// level cannot, which is whether the low it is sitting at means "the RCC
     /// has not been told to clock this" or "nobody models an RCC here".
     clken_wired: AtomicBool,
+    /// `State::disabled`, readable without the state lock.
+    ///
+    /// The filters are on every fetch and every load the core makes, and
+    /// until firmware clears `FWDIS` they have nothing to decide. Measured on
+    /// the `stm32l496` board, taking the state lock for that answer was a
+    /// tenth of the run. Written under the state lock, beside the field it
+    /// copies, by [`Shared::publish`]; derived, so not serialized.
+    idle: AtomicBool,
 }
 
 impl fmt::Debug for Shared {
@@ -456,6 +482,12 @@ impl fmt::Debug for Shared {
 }
 
 impl Shared {
+    /// Copy `state.disabled` to the lock-free flag. Called with the state lock
+    /// held, after every change to it.
+    fn publish(&self, state: &State) {
+        self.idle.store(state.disabled, Ordering::Relaxed);
+    }
+
     /// Whether the register block has a clock.
     ///
     /// A board that wired `clken` is asserting that the clock is the RCC's to
@@ -599,13 +631,28 @@ impl Shared {
     /// half-finished sequence has been thrown away by the time this returns —
     /// §4.3.6's "must not be interrupted by any intermediate instruction
     /// fetch".
+    ///
+    /// **By the word.** The gate is "3 words located on the first three 32-bit
+    /// addresses" (§4.3.6), and a Cortex-M4 fetches its code from the ICode
+    /// bus — which is what the firewall snoops (§4.3.1) — a 32-bit word at a
+    /// time (Arm's Cortex-M4 Technical Reference Manual, "ICode memory
+    /// interface"). The core model in this tree asks for one halfword at a
+    /// time when the memory is not plain, so the two Thumb instructions a gate
+    /// word holds arrive as fetches of `+4` and `+6`. Those are one bus
+    /// fetch, not an intermediate one: a later halfword of the word that armed
+    /// the gate keeps it armed, and the sequence is judged on word addresses.
     fn judge_gate_fetch(state: &mut State, bases: [Option<u64>; 2], addr: u64) -> Option<Verdict> {
-        if let Gate::Second(base) = state.gate
-            && addr == base.wrapping_add(8)
-        {
-            state.gate = Gate::Idle;
-            state.open = true;
-            return Some(Verdict::Allow);
+        let addr = addr & !3;
+        if let Gate::Second(base) = state.gate {
+            if addr == base.wrapping_add(4) {
+                // The rest of the gate's second word.
+                return Some(Verdict::Allow);
+            }
+            if addr == base.wrapping_add(8) {
+                state.gate = Gate::Idle;
+                state.open = true;
+                return Some(Verdict::Allow);
+            }
         }
         state.gate = Gate::Idle;
         for base in bases.into_iter().flatten() {
@@ -656,12 +703,15 @@ impl Shared {
         // Upgraded here and held for the one forwarded access: a filter whose
         // map has gone forwards nothing, which is what a torn-down machine
         // wants. See the field.
-        let weak = self.downstream.lock().clone();
-        weak.as_ref().and_then(Weak::upgrade)
+        self.downstream.lock().as_ref().and_then(Weak::upgrade)
     }
 
     /// Judge a processor access, and reset if that is the answer.
     fn filter_cpu(&self, addr: u64, len: u64, attrs: MemAttrs) -> MemResult {
+        if self.idle.load(Ordering::Relaxed) {
+            // `FWDIS` is set: nothing is checked and nothing moves.
+            return Ok(());
+        }
         if attrs.debug {
             // No judgement and no state change: a debugger that rebooted the
             // machine by looking at it would be useless (`ROADMAP.md` §15).
@@ -672,7 +722,7 @@ impl Shared {
 
     /// Judge a bus master's access, and reset if that is the answer.
     fn filter_master(&self, addr: u64, len: u64, attrs: MemAttrs) -> MemResult {
-        if attrs.debug {
+        if attrs.debug || self.idle.load(Ordering::Relaxed) {
             return Ok(());
         }
         self.settle(self.judge_master(addr, len))
@@ -746,8 +796,8 @@ impl Registers {
             0x04 => state.csl = value & SL_MASK,
             0x08 => state.nvdssa = value & SSA_MASK,
             0x0c => state.nvdsl = value & SL_MASK,
-            0x10 => state.vdssa = value & VDS_MASK,
-            0x14 => state.vdsl = value & VDS_MASK,
+            0x10 => state.vdssa = value & self.shared.vds_mask,
+            0x14 => state.vdsl = value & self.shared.vds_mask,
             0x20 => state.cr = value & CR_MASK,
             _ => {}
         }
@@ -871,6 +921,7 @@ impl Firewall {
         let flash_base = r.or_addr("flash-base", DEFAULT_FLASH_BASE)?;
         let sram_base = r.or_addr("sram-base", DEFAULT_SRAM_BASE)?;
         let bus_size = r.or_size("bus-size", DEFAULT_BUS_SIZE)?;
+        let vds_bits = r.or_range("vds-bits", u64::from(DEFAULT_VDS_BITS), 17..=18)? as u32;
         r.finish()?;
         if bus_size == 0 {
             return Err(Error::Property(String::from(
@@ -878,19 +929,36 @@ impl Firewall {
                  filters nothing",
             )));
         }
-        Ok(Firewall::build(flash_base, sram_base, bus_size))
+        Ok(Firewall::build_with_vds_bits(
+            flash_base, sram_base, bus_size, vds_bits,
+        ))
     }
 
-    /// Build one directly — the route a test takes.
+    /// Build one directly — the route a test takes. An L47x's fields: see
+    /// [`Firewall::build_with_vds_bits`] for an L49x or an L4+.
     #[must_use]
     pub fn build(flash_base: u64, sram_base: u64, bus_size: u64) -> Firewall {
+        Firewall::build_with_vds_bits(flash_base, sram_base, bus_size, DEFAULT_VDS_BITS)
+    }
+
+    /// Build one whose volatile-segment fields are `vds_bits` wide: 17 on an
+    /// STM32L47x/L48x, 18 on an L49x/L4Ax or an L4+. Clamped to that range.
+    #[must_use]
+    pub fn build_with_vds_bits(
+        flash_base: u64,
+        sram_base: u64,
+        bus_size: u64,
+        vds_bits: u32,
+    ) -> Firewall {
         let shared = Arc::new(Shared {
             state: Mutex::with_rank(LockRank::DEVICE, State::default()),
             flash_base,
             sram_base,
+            vds_mask: vds_mask(vds_bits.clamp(17, 18)),
             downstream: Mutex::with_rank(LockRank::LEAF, None),
             reset_out: Mutex::with_rank(LockRank::WIRE, None),
             clken_wired: AtomicBool::new(false),
+            idle: AtomicBool::new(true),
         });
         let regs = Arc::new(Region::io(
             "firewall",
@@ -961,6 +1029,7 @@ impl Firewall {
     pub fn set_fwdis(&self, level: bool) {
         let mut state = self.shared.state.lock();
         State::apply_fwdis(&mut state, level);
+        self.shared.publish(&state);
     }
 
     /// Drive `FWEN` directly — the route a test with no RCC takes.
@@ -1020,6 +1089,7 @@ impl WireSink for InputPin {
             Input::Fwdis => State::apply_fwdis(&mut state, high),
             Input::Clken => state.clocked = high,
         }
+        self.shared.publish(&state);
     }
 }
 
@@ -1040,7 +1110,9 @@ impl Device for Firewall {
         // goes back to idle here rather than waiting for that wire, because the
         // machine is not allowed to run one instruction protected by a
         // half-reset firewall.
-        *self.shared.state.lock() = State::default();
+        let mut state = self.shared.state.lock();
+        *state = State::default();
+        self.shared.publish(&state);
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -1096,7 +1168,9 @@ impl Device for Firewall {
             disabled: r.read_bool()?,
             clocked: r.read_bool()?,
         };
-        *self.shared.state.lock() = state;
+        let mut guard = self.shared.state.lock();
+        *guard = state;
+        self.shared.publish(&guard);
         Ok(())
     }
 
@@ -1181,6 +1255,13 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "how much address space the `bus` and `dma` filters cover (4 GiB)",
         },
+        PropertySpec {
+            name: "vds-bits",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "how wide FW_VDSSA/FW_VDSL are: 17 on an L47x/L48x (the default), 18 on an \
+                      L49x/L4Ax or L4+",
+        },
     ],
     construct: |props| Ok(Box::new(Firewall::new(props)?)),
 };
@@ -1210,6 +1291,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("flash-base", ValueKind::Addr))
         .prop(PropSchema::new("sram-base", ValueKind::Addr))
         .prop(PropSchema::new("bus-size", ValueKind::Size))
+        .prop(PropSchema::new("vds-bits", ValueKind::Uint).range(17, 18))
         .region("")
         .region("regs")
         .region("bus")
