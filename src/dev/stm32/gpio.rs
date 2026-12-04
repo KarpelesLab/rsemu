@@ -125,6 +125,16 @@
 //! through it, which is what one pin of real silicon is. `in{n}` stays for the
 //! older arrangement, where the two directions are two nets.
 //!
+//! In that arrangement an input pin's `p{n}` **follows `in{n}`**: it presents
+//! the level `IDR` reads, as a strong drive, so the `SYSCFG` (or, on a U5 or
+//! C0, `EXTI`) mux a board wires to `p{n}` sees every edge `IDR` does, at the
+//! same instant. RM0090 §8.3 has one Schmitt trigger ahead of both `IDR` and
+//! the EXTI input (Figure 26); a pin cannot show the two different levels.
+//! Only an input does this: an output's `IDR` reads what the port drives, an
+//! analogue pin reads zero and presents nothing, and a pin whose `in{n}` and
+//! `p{n}` are one net (a keypad column, a button to `gnd`) shares its level
+//! through the net already.
+//!
 //! # The clock
 //!
 //! Two *inputs* arrive from the reset and clock controller — `enable`, which
@@ -251,6 +261,8 @@ impl Variant {
     }
 }
 
+/// `MODER` pin mode: input. The port drives nothing.
+const MODE_INPUT: u32 = 0b00;
 /// `MODER` pin mode: general-purpose output, driven by `ODR`.
 const MODE_OUTPUT: u32 = 0b01;
 /// `MODER` pin mode: alternate function, driven by the `af{n}` input.
@@ -469,6 +481,13 @@ struct Pads {
     /// `in{n}` wire does not set it; a board's wires describe their own
     /// drivers.
     held: AtomicU32,
+    /// One bit per pin whose `in{n}` is wired from a net of its own — one
+    /// that does not also carry this port's `p{n}`. Where `IDR` reads that
+    /// `in{n}` (an input on a pin whose `p{n}` net does not resolve itself),
+    /// `p{n}` presents the same level, so the `SYSCFG`/`EXTI` mux tapping
+    /// `p{n}` sees every edge `IDR` does. Derived from the wiring, never
+    /// state.
+    follow: AtomicU32,
 }
 
 impl Pads {
@@ -564,10 +583,26 @@ impl Registers {
     }
 
     /// What each pad presents to its net, one [`Drive`] per pin.
+    ///
+    /// Where `IDR` reads a pin's `in{n}` — input mode, on a `p{n}` that is
+    /// not on a resolved net — the pad presents that level as a strong drive,
+    /// as it does for a pin held by [`Gpio::set_external`]. The input stage
+    /// in RM0090 §8.3 (Figure 26; RM0351 §8.3 on the L4) is one Schmitt
+    /// trigger feeding both the input data register and the
+    /// alternate-function/EXTI input, so whatever taps `p{n}` (the
+    /// `SYSCFG_EXTICR` mux, RM0090 §9.2.3 and §12.2.5, RM0351 §9.2 and §14)
+    /// has to see the level `IDR` reads, at the moment `IDR` changes. A pin
+    /// on a resolved net already shares one level between its `IDR` and
+    /// everything on the net, and an output pin's `IDR` reads what the port
+    /// drives; neither follows `in{n}`.
     fn pin_drives(&self, state: &State) -> [Drive; PINS as usize] {
         let alternate = self.pads.get(PadKind::Alternate);
         let external = self.pads.get(PadKind::External);
-        let held = self.pads.held.load(Ordering::Acquire);
+        let input = mode_mask(state.moder, MODE_INPUT);
+        let follow = self.pads.follow.load(Ordering::Acquire)
+            & !self.resolved.load(Ordering::Acquire)
+            & input;
+        let held = self.pads.held.load(Ordering::Acquire) | follow;
         let mut out = [Drive::HiZ; PINS as usize];
         for (n, slot) in out.iter_mut().enumerate() {
             let bit = 1u32 << n;
@@ -934,7 +969,9 @@ impl Gpio {
     /// as a strong drive wherever the port is not driving the pin itself, so
     /// it overrules a pull resistor there as it does in `IDR`. This is the
     /// one call an embedder needs for a button or an interrupt line: what
-    /// the board wires to `p{n}` follows it.
+    /// the board wires to `p{n}` follows it. (A level arriving on an `in{n}`
+    /// wire reaches `p{n}` too, but only on an input pin whose `p{n}` net
+    /// does not resolve itself — the case where `IDR` reads it.)
     pub fn set_external(&self, n: u32, level: bool) {
         if n >= PINS {
             return;
@@ -942,6 +979,37 @@ impl Gpio {
         self.regs.pads.held.fetch_or(1 << n, Ordering::Release);
         self.regs.pads.set(PadKind::External, n, level);
         self.regs.refresh_pins();
+    }
+
+    /// Work out which pins' `p{n}` follows their `in{n}`: those with an
+    /// `in{n}` wire, none of whose nets also carries `p{n}`.
+    ///
+    /// A net that carries both is one copper trace seen from both ends, and
+    /// the port presenting what it reads back from that trace would latch its
+    /// own level: the keypad and button arrangement, which shares one
+    /// resolved net between `p{n}`, `in{n}` and the mux already, is that.
+    /// Called whenever the wiring changes, with no lock held.
+    fn update_follow(&self) {
+        let pins = self.pins.lock();
+        // Rank WIRE nests under rank DEVICE, which `pins` is.
+        let out = self.regs.out.lock();
+        let mut wired = 0u32;
+        let mut looped = 0u32;
+        for pin in pins.iter().filter(|p| p.kind == PadKind::External) {
+            let bit = 1u32 << pin.pin;
+            if pin.inputs.sources().is_empty() {
+                continue;
+            }
+            wired |= bit;
+            let own = out[pin.pin as usize].as_ref().map(WireSource::id);
+            if own.is_some_and(|id| pin.inputs.contains(id)) {
+                looped |= bit;
+            }
+        }
+        self.regs
+            .pads
+            .follow
+            .store(wired & !looped, Ordering::Release);
     }
 
     /// Drive pin `n`'s alternate function.
@@ -1079,6 +1147,7 @@ impl Device for Gpio {
                 self.regs.resolved.fetch_and(!(1 << n), Ordering::Relaxed);
             }
         }
+        self.update_follow();
         self.regs.refresh_pins();
         Ok(())
     }
@@ -1099,6 +1168,9 @@ impl Device for Gpio {
         };
         let pin = Arc::new(PadPin::new(Arc::clone(&self.regs), n, kind, sources));
         self.pins.lock().push(Arc::clone(&pin));
+        if kind == PadKind::External {
+            self.update_follow();
+        }
         Some(SinkPin { sink: pin, line: n })
     }
 }
@@ -2082,5 +2154,147 @@ mod tests {
         let pin = Device::sink(&gpio, "in3", &[src]).expect("in3");
         pin.sink.set_level(src, 3, Level::High);
         assert_eq!(peek(&gpio, 0x10) & (1 << 3), 1 << 3);
+    }
+
+    // -- #116: an `in{n}` edge reaches whatever taps `p{n}` ----------------
+
+    /// A sink that remembers the last level and counts rising edges, as the
+    /// `SYSCFG` mux and the EXTI behind it would.
+    #[derive(Debug, Default)]
+    struct EdgeProbe {
+        level: crate::core::sync::AtomicU32,
+        rises: crate::core::sync::AtomicU32,
+    }
+
+    impl WireSink for EdgeProbe {
+        fn set_level(&self, _src: WireId, _line: u32, level: Level) {
+            let high = u32::from(level.is_high());
+            let was = self.level.swap(high, crate::core::sync::Ordering::Relaxed);
+            if was == 0 && high == 1 {
+                self.rises
+                    .fetch_add(1, crate::core::sync::Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl EdgeProbe {
+        fn level(&self) -> u32 {
+            self.level.load(crate::core::sync::Ordering::Relaxed)
+        }
+        fn rises(&self) -> u32 {
+            self.rises.load(crate::core::sync::Ordering::Relaxed)
+        }
+    }
+
+    /// `p{n}` on an ordinary net with a probe on it (the mux), and `in{n}`
+    /// on a net of its own driven by `src` — the two-net arrangement of
+    /// `wire tp.int -> gpioc.in4` beside `wire gpioc.p4 -> syscfg.pc4`.
+    fn two_nets(gpio: &Gpio, n: u32) -> (WireSource, Arc<EdgeProbe>) {
+        let ids = WireIdAllocator::new();
+        let src_id = ids.alloc();
+        let port_id = ids.alloc();
+        let pin = Device::sink(gpio, &format!("in{n}"), &[src_id]).expect("in{n}");
+        let into = Wire::builder()
+            .source(src_id)
+            .sink(pin.sink, pin.line)
+            .build_shared();
+        let probe = Arc::new(EdgeProbe::default());
+        let out = Wire::builder()
+            .source(port_id)
+            .sink(Arc::clone(&probe) as Arc<dyn WireSink>, 0)
+            .build_shared();
+        Device::connect(gpio, &format!("p{n}"), WireSource::new(out, port_id)).expect("p{n}");
+        (WireSource::new(into, src_id), probe)
+    }
+
+    #[test]
+    fn an_input_pin_presents_what_idr_reads_from_in_n() {
+        // RM0090 §8.3, Figure 26: one Schmitt trigger feeds IDR and the EXTI
+        // input, so the mux on `p4` has to see the edge IDR sees.
+        let gpio = port();
+        let (src, probe) = two_nets(&gpio, 4);
+        set_pull(&gpio, 4, PUPD_UP);
+        let idr = || (peek(&gpio, 0x10) >> 4) & 1;
+        assert_eq!((idr(), probe.level()), (0, 0), "in4 is low; so is p4");
+
+        src.raise();
+        assert_eq!((idr(), probe.level()), (1, 1), "the edge reaches both");
+        assert_eq!(probe.rises(), 1, "once");
+        src.raise();
+        assert_eq!(probe.rises(), 1, "a level held is no edge");
+        src.lower();
+        assert_eq!((idr(), probe.level()), (0, 0));
+        src.raise();
+        assert_eq!(probe.rises(), 2);
+
+        // An output: IDR reads ODR, and so does the wire; in4 reaches neither.
+        as_output(&gpio, 4);
+        poke(&gpio, 0x18, 1 << (4 + 16));
+        assert_eq!((idr(), probe.level()), (0, 0), "the port drives the pin");
+        src.lower();
+        src.raise();
+        assert_eq!((idr(), probe.level()), (0, 0));
+        assert_eq!(probe.rises(), 2, "no edge crossed an output pin");
+
+        // Back to input, with in4 high: the pin takes it straight away.
+        poke(&gpio, 0x00, 0);
+        assert_eq!((idr(), probe.level()), (1, 1));
+
+        // Analogue: IDR reads zero and the pad presents nothing.
+        poke(&gpio, 0x00, MODE_ANALOG << (4 * 2));
+        assert_eq!((idr(), probe.level()), (0, 0));
+    }
+
+    #[test]
+    fn an_edge_carried_by_the_wire_and_the_embedder_is_one_edge() {
+        // Both routes to the pad write the one `external` bit, so the same
+        // edge arriving by both is one edge on `p{n}`, not two.
+        let gpio = port();
+        let (src, probe) = two_nets(&gpio, 9);
+        src.raise();
+        gpio.set_external(9, true);
+        assert_eq!((probe.level(), probe.rises()), (1, 1));
+        gpio.set_external(9, false);
+        src.lower();
+        assert_eq!(probe.level(), 0);
+        src.raise();
+        gpio.set_external(9, true);
+        assert_eq!((probe.level(), probe.rises()), (1, 2));
+    }
+
+    #[test]
+    fn a_pin_whose_in_and_p_share_a_net_does_not_latch_its_own_level() {
+        // `p4` and `in4` on one per-sink net beside another driver: the pin
+        // presenting what it reads back from that net would hold the net at
+        // whatever it last saw, so it presents its resistor as before.
+        let gpio = port();
+        let ids = WireIdAllocator::new();
+        let port_id = ids.alloc();
+        let other_id = ids.alloc();
+        let pin = Device::sink(&gpio, "in4", &[port_id, other_id]).expect("in4");
+        let wire = Wire::builder()
+            .sources(&[port_id, other_id])
+            .sink(pin.sink, pin.line)
+            .build_shared();
+        Device::connect(&gpio, "p4", WireSource::new(Arc::clone(&wire), port_id)).expect("p4");
+        let other = WireSource::new(Arc::clone(&wire), other_id);
+        other.raise();
+        assert_eq!(peek(&gpio, 0x10) & (1 << 4), 1 << 4);
+        other.lower();
+        assert_eq!(peek(&gpio, 0x10) & (1 << 4), 0, "the pin let go with it");
+        assert_eq!(wire.level_of(port_id), Some(Level::Low));
+    }
+
+    #[test]
+    fn a_pin_on_a_resolved_net_does_not_follow_a_separate_in_n() {
+        // IDR reads the resolved net there, not `in{n}`, so `p{n}` presenting
+        // `in{n}` would drive the net to a level IDR never read.
+        let gpio = port();
+        let (wire, _other) = pin_on_a_resolved_net(&gpio, 6, Pull::Up);
+        let src = WireId::new(100);
+        let pin = Device::sink(&gpio, "in6", &[src]).expect("in6");
+        pin.sink.set_level(src, 6, Level::Low);
+        assert_eq!(wire.resolve_net(), Level::High, "the pull-up holds it");
+        assert_eq!(peek(&gpio, 0x10) & (1 << 6), 1 << 6);
     }
 }

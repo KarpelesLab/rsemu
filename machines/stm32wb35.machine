@@ -343,8 +343,9 @@ machine "stm32wb35" {
   # the WB55 also has WKUP2 on PC13, WKUP3 on PC12 and WKUP5 on PC5.
   # A wake-up pin is the pad, whatever MODER says, so whatever drives one
   # from outside the chip — a button, a PMIC — is a second source on the
-  # same net: `wire button.out -> pwr.wkup1`. (`gpioa.in0` reaches IDR
-  # and nothing else.) The port's own contribution is its pull resistor.
+  # same net: `wire button.out -> pwr.wkup1`. (`gpioa.in0` gets there
+  # too, through `p0`, while PA0 is an input: that pin presents what IDR
+  # reads.) Otherwise the port's own contribution is its pull resistor.
   wire gpioa.p0  -> pwr.wkup1
   wire gpioa.p2  -> pwr.wkup4
   # USB_WAKEUP is direct line 28, "USB wake-up" (RM0434 Table 74).

@@ -401,8 +401,9 @@ def body(name, p):
     w("  # the WB55 also has WKUP2 on PC13, WKUP3 on PC12 and WKUP5 on PC5.")
     w("  # A wake-up pin is the pad, whatever MODER says, so whatever drives one")
     w("  # from outside the chip — a button, a PMIC — is a second source on the")
-    w("  # same net: `wire button.out -> pwr.wkup1`. (`gpioa.in0` reaches IDR")
-    w("  # and nothing else.) The port's own contribution is its pull resistor.")
+    w("  # same net: `wire button.out -> pwr.wkup1`. (`gpioa.in0` gets there")
+    w("  # too, through `p0`, while PA0 is an input: that pin presents what IDR")
+    w("  # reads.) Otherwise the port's own contribution is its pull resistor.")
     w("  wire gpioa.p0  -> pwr.wkup1")
     w("  wire gpioa.p2  -> pwr.wkup4")
     if not p["wb35"]:
