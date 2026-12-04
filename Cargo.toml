@@ -107,7 +107,9 @@ fstool = { version = ">=0.4.26, <0.4.28", default-features = false, features = [
 pktkit = { version = "0.1.3", default-features = false, optional = true }
 
 # SHA-256, HMAC-SHA-256, AES-128 and P-256 for the ATECC508A/608 secure element
-# (`dev/atmel/atecc.rs`), and for whichever secure element comes next.
+# (`dev/atmel/atecc.rs`), and X25519, Ed25519, AES-256-GCM, SHA-512 and KMAC256
+# for the TROPIC01 (`dev/tropic/tropic01.rs`) -- all inside the same three
+# features below, so the second secure element added no feature to this line.
 # First-party (Karpelès Lab, MIT) and named as a permitted dependency in
 # CLAUDE.md. Optional, so the default `cargo tree` is still only `rsemu`.
 #
@@ -125,7 +127,8 @@ pktkit = { version = "0.1.3", default-features = false, optional = true }
 #   `cipher`  AES-128, for the ATECC608's `AES` command; and for the OPTIGA
 #             Trust M (`dev/infineon/optiga/`), AES-CCM-8 under its Shielded
 #             Connection plus AES-128/192/256, CMAC and CBC for `EncryptSym`.
-#             The same allocation-free modules; nothing new is enabled.
+#             AES-256-GCM, too, for the TROPIC01's secure channel. The same
+#             allocation-free modules; nothing new is enabled.
 #
 # Deliberately **not** `alloc`, `std`, `der`, `key` or `x509`: the DER/PEM
 # codecs and the runtime multi-curve path are what want a heap, and a secure
@@ -256,6 +259,7 @@ full = [
     "dev-st25r3916",
     "dev-atecc",
     "dev-optiga",
+    "dev-tropic01",
     "dev-stm32-i2c",
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",
@@ -2094,6 +2098,23 @@ dev-atecc = ["bus-i2c", "bus-swi", "dep:purecrypto"]
 # P-256; every random byte, generated key and minted certificate comes from
 # the board's `seed`. Needs `bus-i2c`.
 dev-optiga = ["bus-i2c", "dep:purecrypto"]
+
+# The Tropic Square TROPIC01 secure element (src/dev/tropic/tropic01.rs), on
+# SPI: the part the Trezor Safe 7 pairs with an OPTIGA Trust M. The L1
+# CHIP_STATUS byte and Get_Response polling, the L2 frames with their CRC-16,
+# Resend/Sleep/Startup requests and the certificate store Get_Info_Req serves,
+# the Noise_KK1_25519_AESGCM_SHA256 handshake against the four pairing-key
+# slots, AES-256-GCM L3 commands split across frames both ways, and the L3
+# command set -- Ping, pairing keys, R/I-Config, user data, Random_Value_Get,
+# P-256 and Ed25519 key slots with ECDSA/EdDSA signing, the monotonic counters
+# and MAC-and-Destroy -- each behind its CFG_UAP_* privilege. Written from the
+# TROPIC01 datasheet Rev. A.11, the User API v1.4.0 and the PIN-verification
+# application note, cited by section; libtropic (Clear BSD) was read for the
+# CRC byte order, the certificate-store header and the CHIP_ID layout. Needs
+# `bus-spi` and pulls `purecrypto` for X25519, Ed25519, P-256, AES-GCM,
+# SHA-256/512, HMAC and KMAC; every key and random byte comes from the board's
+# `seed`.
+dev-tropic01 = ["bus-spi", "dep:purecrypto"]
 
 # The STM32 I2C peripheral, **v1** -- the F1/F2/F4/L1 block with
 # CR1/CR2/OAR1/DR/SR1/SR2/CCR, not the completely different F0/F3/F7/H7 one with

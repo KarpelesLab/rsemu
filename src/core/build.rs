@@ -142,6 +142,7 @@ features! {
     "dev-st25r3916",
     "dev-atecc",
     "dev-optiga",
+    "dev-tropic01",
     "dev-stm32-i2c",
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",

@@ -82,9 +82,10 @@ it. What actually links the crate is `dev-atecc` — a **Microchip ATECC508A/608
 crypto authentication chip on I²C or on a single wire — which needs SHA-256,
 HMAC, AES-128 and P-256 to answer its own command set honestly — and
 `dev-optiga`, the **Infineon OPTIGA Trust M**, which adds SHA-384/512, AES-CCM
-and CMAC from the same allocation-free modules. Every "random" byte and every
-generated key on those parts comes from the board's `seed`, so two runs deal
-the same keys and hash the same.
+and CMAC from the same allocation-free modules, and `dev-tropic01`, Tropic
+Square's **TROPIC01** on SPI, which adds X25519, Ed25519, AES-256-GCM and KMAC.
+Every "random" byte and every generated key on those parts comes from the
+board's `seed`, so two runs deal the same keys and hash the same.
 
 [`noroi`](https://github.com/KarpelesLab/noroi) is *not* among them. It was
 listed here for a monitor TUI that has not been built and is not planned: the
