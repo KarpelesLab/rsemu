@@ -1080,3 +1080,213 @@ fn the_filter_does_not_keep_the_map_it_fences_alive() {
         "a filter with no downstream must refuse"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The fast path
+// ---------------------------------------------------------------------------
+
+/// Addresses a random walk picks from: every segment's edges, the gate
+/// words and the halfwords inside them, and ordinary memory on both sides.
+const PROBES: &[u64] = &[
+    CODE - 4,
+    CODE - 2,
+    CODE,
+    GATE,
+    GATE + 2,
+    GATE_3RD,
+    GATE_3RD + 2,
+    INSIDE_CODE,
+    CODE + CSL as u64 - 2,
+    CODE + CSL as u64,
+    CODE + 0x100,
+    OUTSIDE,
+    VECTORS,
+    HANDLER,
+    NVDS - 2,
+    NVDS,
+    NVDS + NVDSL as u64 - 2,
+    NVDS + NVDSL as u64,
+    VDS - 4,
+    VDS,
+    VDS + 4,
+    VDS + 6,
+    VDS + 8,
+    VDS + 0x40,
+    VDS + VDSL as u64,
+    SRAM,
+    SRAM + 0x3000,
+];
+
+/// One step of a walk, applied to a rig; what it answered.
+fn step(rig: &Rig, op: u64, at: u64, len: u64, value: u32) -> MemResult<u64> {
+    let width = if len == 2 { Width::U16 } else { Width::U32 };
+    let fetch = MemAttrs {
+        purpose: AccessPurpose::FETCH,
+        ..MemAttrs::DEFAULT
+    };
+    match op {
+        0..=39 => rig.cpu.read(at, width, fetch),
+        40..=59 => rig.cpu.read(at, width, MemAttrs::DEFAULT),
+        60..=69 => rig
+            .cpu
+            .write(at, width, u64::from(value), MemAttrs::DEFAULT)
+            .map(|()| 0),
+        70..=79 => rig.dma.read(at, width, MemAttrs::DEFAULT),
+        80..=83 => {
+            // Walk the gate whole, so the walk spends time open.
+            let second = rig.cpu.read(GATE, Width::U32, fetch);
+            let third = rig.cpu.read(GATE_3RD, Width::U32, fetch);
+            second.and(third)
+        }
+        // `FW_CR`: `FPA`, `VDS` and `VDE` in every combination.
+        84..=87 => rig.write(FW + 0x20, value & CR_MASK).map(|()| 0),
+        88..=91 => {
+            // A segment register, which takes the write only while disabled.
+            let reg = [0x00, 0x04, 0x08, 0x0c, 0x10, 0x14][(value % 6) as usize];
+            let v = [CSSA, CSL, NVDSSA, NVDSL, VDSSA, VDSL, 0, 0x100, 0x40][(value % 9) as usize];
+            rig.write(FW + reg, v).map(|()| 0)
+        }
+        92..=95 => {
+            rig.fw.set_fwdis(value & 1 != 0);
+            Ok(0)
+        }
+        96..=97 => {
+            Device::reset(rig.fw.as_ref(), ResetKind::Cold);
+            Ok(0)
+        }
+        _ => {
+            rig.arm();
+            Ok(0)
+        }
+    }
+}
+
+#[test]
+fn the_fast_path_decides_exactly_what_the_lock_does() {
+    // The fast path is derived state and only ever a subset of the slow one
+    // (`Fast`): wherever it answers, the lock would have said `Allow` and
+    // moved nothing. So a firewall with it and one without, handed the same
+    // accesses, must give the same answers, pulse reset the same number of
+    // times, and stand in the same state after every one of them.
+    let fast = Rig::new();
+    let slow = Rig::new();
+    slow.fw.shared.fast.off.store(true, Ordering::Relaxed);
+    for rig in [&fast, &slow] {
+        rig.arm();
+    }
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        // A 64-bit LCG (Knuth's MMIX constants): deterministic, and enough to
+        // stir a walk.
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        seed >> 33
+    };
+    let (mut answered, mut open) = (0u32, 0u32);
+    for n in 0..20_000 {
+        let op = next() % 100;
+        let at = PROBES[(next() % PROBES.len() as u64) as usize];
+        let len = if next() % 2 == 0 { 2 } else { 4 };
+        let value = next() as u32;
+        let state = *fast.fw.shared.state.lock();
+        let kind = match op {
+            0..=39 => Some(Kind::Fetch),
+            40..=69 => Some(Kind::Data),
+            70..=79 => Some(Kind::Master),
+            _ => None,
+        };
+        if kind.is_some_and(|k| fast.fw.shared.fast.allows(at, len, k)) {
+            answered += 1;
+        }
+        let a = step(&fast, op, at, len, value);
+        let b = step(&slow, op, at, len, value);
+        assert_eq!(a, b, "step {n}: op {op} at {at:#x}/{len}, from {state:?}");
+        assert_eq!(fast.resets(), slow.resets(), "step {n}: reset pulses");
+        assert_eq!(
+            *fast.fw.shared.state.lock(),
+            *slow.fw.shared.state.lock(),
+            "step {n}: op {op} at {at:#x}/{len}, from {state:?}"
+        );
+        if fast.fw.is_open() {
+            open += 1;
+        }
+    }
+    // Not vacuous: the fast path answered a good share of the walk, which
+    // reached the open state and pulsed reset along the way.
+    assert!(answered > 2_000, "the fast path answered {answered} times");
+    assert!(open > 100, "open after only {open} steps");
+    assert!(fast.resets() > 100, "{} resets", fast.resets());
+}
+
+#[test]
+fn the_fast_path_answers_what_each_state_lets_it() {
+    let rig = Rig::new();
+    let fast = &rig.fw.shared.fast;
+    // Disabled: everything.
+    assert!(fast.allows(CODE, 4, Kind::Fetch));
+    assert!(fast.allows(NVDS, 4, Kind::Master));
+    rig.arm();
+    // Closed: anything that touches no segment, by anyone.
+    for kind in [Kind::Fetch, Kind::Data, Kind::Either, Kind::Master] {
+        assert!(fast.allows(OUTSIDE, 4, kind), "{kind:?}");
+        assert!(!fast.allows(GATE, 4, kind), "{kind:?} at the gate");
+        assert!(!fast.allows(CODE - 2, 4, kind), "{kind:?} straddling in");
+        assert!(
+            !fast.allows(VDS + VDSL as u64 - 1, 1, kind),
+            "{kind:?} at the end"
+        );
+        assert!(
+            fast.allows(VDS + VDSL as u64, 1, kind),
+            "{kind:?} past the end"
+        );
+    }
+    // Half way through the gate: a fetch anywhere may move the sequence.
+    assert!(rig.fetch(GATE).is_ok());
+    assert!(!fast.allows(OUTSIDE, 4, Kind::Fetch));
+    assert!(!fast.allows(OUTSIDE, 4, Kind::Data));
+    assert!(fast.allows(OUTSIDE, 4, Kind::Master));
+    // Open: data anywhere, a fetch nowhere (it may be the one that leaves).
+    assert!(rig.fetch(GATE_3RD).is_ok());
+    assert!(rig.fw.is_open());
+    assert!(fast.allows(NVDS, 4, Kind::Data));
+    assert!(!fast.allows(OUTSIDE, 4, Kind::Fetch));
+    assert!(!fast.allows(OUTSIDE, 4, Kind::Either));
+    assert!(!fast.allows(NVDS, 4, Kind::Master));
+    // A reset withdraws all of it: disabled again.
+    Device::reset(rig.fw.as_ref(), ResetKind::Cold);
+    assert!(fast.allows(NVDS, 4, Kind::Master));
+}
+
+#[test]
+fn the_filter_answers_for_steady_reads_and_plain_writes_it_lets_through() {
+    use crate::core::idle::StoreKind;
+    // Issue #87: behind `fw.bus`, `core::idle` asks the filter whether a load
+    // is steady and a store plain, and the filter used to answer no to both
+    // — so no poll loop was ever confirmed. It answers what is behind it,
+    // wherever it would let the access through without moving.
+    let rig = Rig::new();
+    let steady = |addr| rig.cpu.steady_read(addr, Width::U32);
+    let plain = |addr| rig.cpu.store_kind(addr, Width::U32) == StoreKind::Register;
+    let dma_steady = |addr| rig.dma.steady_read(addr, Width::U32);
+    // Disabled: what the memory says.
+    assert!(steady(SRAM) && plain(SRAM) && steady(CODE));
+    // The firewall's own registers answer no for themselves.
+    assert!(!steady(FW));
+    rig.arm();
+    assert!(steady(OUTSIDE) && plain(SRAM) && dma_steady(SRAM));
+    for inside in [CODE, GATE, INSIDE_CODE, NVDS, VDS] {
+        assert!(!steady(inside), "{inside:#x}");
+        assert!(!plain(inside), "{inside:#x}");
+        assert!(!dma_steady(inside), "{inside:#x}");
+    }
+    // Asking moved nothing.
+    assert!(!rig.fw.is_open());
+    assert_eq!(rig.resets(), 0);
+    // Open: a store goes through anywhere untouched; a read may be a fetch
+    // that leaves.
+    rig.enter();
+    assert!(plain(NVDS) && plain(SRAM));
+    assert!(!steady(SRAM));
+    assert!(rig.fw.is_open());
+}

@@ -256,7 +256,7 @@ use crate::core::space::{
     AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region, RegionRef,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicBool, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU8, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::machine::Instance;
@@ -458,14 +458,137 @@ struct Shared {
     /// level cannot, which is whether the low it is sitting at means "the RCC
     /// has not been told to clock this" or "nobody models an RCC here".
     clken_wired: AtomicBool,
-    /// `State::disabled`, readable without the state lock.
+    /// What a filter may decide without the state lock ([`Fast`]).
     ///
     /// The filters are on every fetch and every load the core makes, and
-    /// until firmware clears `FWDIS` they have nothing to decide. Measured on
-    /// the `stm32l496` board, taking the state lock for that answer was a
-    /// tenth of the run. Written under the state lock, beside the field it
-    /// copies, by [`Shared::publish`]; derived, so not serialized.
-    idle: AtomicBool,
+    /// nearly every one has nothing to decide. Measured on the `stm32l496`
+    /// board, taking the state lock for the answer while `FWDIS` was still
+    /// set was a tenth of the run. Written under the state lock by
+    /// [`Shared::publish`]; derived, so not serialized.
+    fast: Fast,
+}
+
+// ---------------------------------------------------------------------------
+// The fast path
+// ---------------------------------------------------------------------------
+
+/// [`Fast::mode`]: nothing may be decided without the lock.
+const FAST_NONE: u8 = 0;
+/// `FWDIS` is set: every access is allowed and moves nothing.
+const FAST_DISABLED: u8 = 1;
+/// Closed, with no call gate half walked: an access that touches no segment
+/// is allowed and moves nothing, fetch or data.
+const FAST_CLOSED: u8 = 2;
+/// Open: a data access is allowed and moves nothing, wherever it lands.
+const FAST_OPEN: u8 = 3;
+/// Closed, half way through a call gate: any fetch may move the sequence,
+/// so only a master's access is decided here.
+const FAST_GATE: u8 = 4;
+
+/// What kind of access [`Fast::allows`] is asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The processor fetching.
+    Fetch,
+    /// The processor loading or storing.
+    Data,
+    /// The processor, by an access that may be either — what
+    /// [`MemOps::steady_read`] is asked about, since it is told no purpose.
+    Either,
+    /// Another bus master (`dma`).
+    Master,
+}
+
+/// The firewall's decision, summarised for the filters' fast path.
+///
+/// The filter is in front of every access the core makes, fetches included
+/// (issue #87 counted 58.5 M of them in a virtual second of an 80 MHz L4),
+/// and nearly every one is a question with a fixed answer: the firewall is
+/// disabled, or it is closed and the access is nowhere near a segment.
+/// [`Shared::judge`] answers it under the state lock and runs the call-gate
+/// state machine to find that nothing moves. This is that answer computed
+/// once, when the state changes, and published in atomics a filter reads
+/// without the lock.
+///
+/// It is **derived state**, and only ever a subset of the slow path: where it
+/// says yes, [`Shared::judge`] (or [`Shared::judge_master`]) would have said
+/// [`Verdict::Allow`] and left the state exactly as it found it; everywhere
+/// else the slow path runs as it always did. So it changes no outcome, which
+/// `the_fast_path_decides_exactly_what_the_lock_does` checks by running the
+/// same accesses with and without it. Not serialized: [`Shared::publish`]
+/// runs on every path that moves the state, [`Device::load`] and
+/// [`Device::reset`] included. It depends on no mapping — the segments are
+/// offsets from the two construction-time bases — so a retopology has nothing
+/// here to invalidate.
+///
+/// Why each case is exact (RM0351 §4.3):
+///
+/// * **Disabled.** Both judges return `Allow` before they look at anything.
+/// * **Closed, gate idle, outside every segment.** A data access is judged by
+///   segment alone, and outside every segment that is `Allow`. A fetch runs
+///   the gate sequence first, which with no half-walked gate stores
+///   `Gate::Idle` over `Gate::Idle` and acts only on the words at `base + 4`
+///   and `base + 8` — inside the segment, because the shortest one is a
+///   granule (256 bytes for code, 64 for the volatile segment) — so it too
+///   falls through to `Allow`.
+/// * **Open, a data access.** "Open, and either a data access … or a fetch
+///   that has not left": `Allow`, nothing moved.
+/// * **A master, firewall enabled, outside every segment.** Judged by address
+///   alone, in every state.
+#[derive(Debug)]
+struct Fast {
+    /// `FAST_*`: which of the cases above the state is in.
+    mode: AtomicU8,
+    /// Each segment as `[start, end)`; a disabled one as `[MAX, 0)`, which
+    /// nothing overlaps.
+    segments: [[AtomicU64; 2]; 3],
+    /// Tests only: answer nothing here, so the slow path decides everything —
+    /// what the fast path is checked against.
+    #[cfg(test)]
+    off: AtomicBool,
+}
+
+impl Fast {
+    /// The summary of [`State::default`]: disabled, with nothing to fence.
+    fn new() -> Fast {
+        Fast {
+            mode: AtomicU8::new(FAST_DISABLED),
+            segments: core::array::from_fn(|_| [AtomicU64::new(u64::MAX), AtomicU64::new(0)]),
+            #[cfg(test)]
+            off: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether `[addr, addr + len)` touches a published segment: what
+    /// [`Shared::segment_of`] answers anything but `Unprotected` for, by the
+    /// same arithmetic ([`overlaps`]).
+    #[inline]
+    fn touches(&self, addr: u64, len: u64) -> bool {
+        let end = addr.saturating_add(len.max(1));
+        self.segments.iter().any(|[start, stop]| {
+            addr < stop.load(Ordering::Relaxed) && start.load(Ordering::Relaxed) < end
+        })
+    }
+
+    /// Whether an access of `kind` to `[addr, addr + len)` is one the slow
+    /// path would allow without moving anything. `false` is "ask the slow
+    /// path", never "refuse".
+    #[inline]
+    fn allows(&self, addr: u64, len: u64, kind: Kind) -> bool {
+        #[cfg(test)]
+        if self.off.load(Ordering::Relaxed) {
+            return false;
+        }
+        // Acquire, against `Shared::publish`'s release: the segments read
+        // below are the ones published with this mode.
+        match self.mode.load(Ordering::Acquire) {
+            FAST_DISABLED => true,
+            FAST_CLOSED => !self.touches(addr, len),
+            FAST_OPEN if kind == Kind::Data => true,
+            FAST_OPEN | FAST_GATE if kind == Kind::Master => !self.touches(addr, len),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Debug for Shared {
@@ -482,10 +605,42 @@ impl fmt::Debug for Shared {
 }
 
 impl Shared {
-    /// Copy `state.disabled` to the lock-free flag. Called with the state lock
-    /// held, after every change to it.
+    /// Recompute [`Fast`] from `state`. Called with the state lock held,
+    /// after every change to the state, so publications are made in the
+    /// order the changes were.
+    ///
+    /// The mode is withdrawn while the segments are rewritten and released
+    /// after them, so a reader that sees a mode sees the segments it was
+    /// published with. One that read the mode *before* a rewrite reads
+    /// segments that may be half new — but the segment registers take writes
+    /// only while `FWDIS` is set (RM0351 §4.4), so such a reader's access
+    /// overlapped a disabled firewall, and allowing it is an answer that
+    /// moment gives.
     fn publish(&self, state: &State) {
-        self.idle.store(state.disabled, Ordering::Relaxed);
+        let fast = &self.fast;
+        let mode = if state.disabled {
+            FAST_DISABLED
+        } else if state.open {
+            FAST_OPEN
+        } else if state.gate == Gate::Idle {
+            FAST_CLOSED
+        } else {
+            FAST_GATE
+        };
+        fast.mode.store(FAST_NONE, Ordering::Release);
+        for (k, (start, size)) in [self.code(state), self.nvds(state), self.vds(state)]
+            .into_iter()
+            .enumerate()
+        {
+            let (start, end) = if size == 0 {
+                (u64::MAX, 0)
+            } else {
+                (start, start.saturating_add(size))
+            };
+            fast.segments[k][0].store(start, Ordering::Relaxed);
+            fast.segments[k][1].store(end, Ordering::Relaxed);
+        }
+        fast.mode.store(mode, Ordering::Release);
     }
 
     /// Whether the register block has a clock.
@@ -575,12 +730,22 @@ impl Shared {
     /// afterwards, outside the critical section.
     fn judge(&self, addr: u64, len: u64, fetch: bool) -> Verdict {
         let mut state = self.state.lock();
+        let before = *state;
+        let verdict = self.judge_locked(&mut state, addr, len, fetch);
+        if *state != before {
+            self.publish(&state);
+        }
+        verdict
+    }
+
+    /// [`Shared::judge`], with the lock held.
+    fn judge_locked(&self, state: &mut State, addr: u64, len: u64, fetch: bool) -> Verdict {
         if state.disabled {
             return Verdict::Allow;
         }
 
         if state.open {
-            if !fetch || self.executing_inside(&state, addr, len) {
+            if !fetch || self.executing_inside(state, addr, len) {
                 // Open, and either a data access — which the protected code is
                 // entitled to make anywhere — or a fetch that has not left.
                 return Verdict::Allow;
@@ -599,13 +764,13 @@ impl Shared {
         }
 
         if fetch {
-            let bases = self.gate_bases(&state);
-            if let Some(verdict) = Shared::judge_gate_fetch(&mut state, bases, addr) {
+            let bases = self.gate_bases(state);
+            if let Some(verdict) = Shared::judge_gate_fetch(state, bases, addr) {
                 return verdict;
             }
         }
 
-        match self.segment_of(&state, addr, len) {
+        match self.segment_of(state, addr, len) {
             Segment::Unprotected => Verdict::Allow,
             // The gate words were dealt with above, so anything still here is
             // the illegal entry the peripheral exists for: a jump into the
@@ -707,22 +872,25 @@ impl Shared {
     }
 
     /// Judge a processor access, and reset if that is the answer.
+    #[inline]
     fn filter_cpu(&self, addr: u64, len: u64, attrs: MemAttrs) -> MemResult {
-        if self.idle.load(Ordering::Relaxed) {
-            // `FWDIS` is set: nothing is checked and nothing moves.
-            return Ok(());
-        }
         if attrs.debug {
             // No judgement and no state change: a debugger that rebooted the
             // machine by looking at it would be useless (`ROADMAP.md` §15).
             return Ok(());
         }
-        self.settle(self.judge(addr, len, attrs.is_fetch()))
+        let fetch = attrs.is_fetch();
+        let kind = if fetch { Kind::Fetch } else { Kind::Data };
+        if self.fast.allows(addr, len, kind) {
+            return Ok(());
+        }
+        self.settle(self.judge(addr, len, fetch))
     }
 
     /// Judge a bus master's access, and reset if that is the answer.
+    #[inline]
     fn filter_master(&self, addr: u64, len: u64, attrs: MemAttrs) -> MemResult {
-        if attrs.debug || self.idle.load(Ordering::Relaxed) {
+        if attrs.debug || self.fast.allows(addr, len, Kind::Master) {
             return Ok(());
         }
         self.settle(self.judge_master(addr, len))
@@ -801,6 +969,9 @@ impl Registers {
             0x20 => state.cr = value & CR_MASK,
             _ => {}
         }
+        // The segments the fast path fences by, and `FW_CR`, which decides
+        // what the slow path makes of a segment.
+        self.shared.publish(&state);
     }
 }
 
@@ -891,6 +1062,50 @@ impl MemOps for Filter {
         // refuse accesses the memory accepts.
         AccessConstraints::ANY
     }
+
+    /// Steady if the firewall lets the read through without moving — the
+    /// fast path's answer, which never consults the state machine — and the
+    /// memory behind says the read is steady.
+    ///
+    /// Without this a core behind `fw.bus` never had a poll loop confirmed:
+    /// every load and fetch it made was through a region that answered "not
+    /// steady" by default, so `core::idle` refused them all (issue #87).
+    ///
+    /// A read is not told whether it will be a fetch, and for the processor
+    /// the two differ (a fetch may walk the call gate or leave an open
+    /// firewall), so it is asked about as either: steady only where both
+    /// would pass untouched.
+    fn steady_read(&self, offset: u64, len: u64) -> bool {
+        let kind = match self.master {
+            Master::Cpu => Kind::Either,
+            Master::Dma => Kind::Master,
+        };
+        if !self.shared.fast.allows(offset, len, kind) {
+            return false;
+        }
+        let (Some(width), Some(down)) = (Width::from_bytes(len), self.shared.downstream()) else {
+            return false;
+        };
+        down.steady_read(offset, width)
+    }
+
+    /// Plain if the firewall lets the store through without moving, and what
+    /// is behind it is RAM or a register whose own write is plain: then a
+    /// debug read through the filter — which the filter does not judge —
+    /// answers everything the store changed.
+    fn plain_write(&self, offset: u64, len: u64) -> bool {
+        let kind = match self.master {
+            Master::Cpu => Kind::Data,
+            Master::Dma => Kind::Master,
+        };
+        if !self.shared.fast.allows(offset, len, kind) {
+            return false;
+        }
+        let (Some(width), Some(down)) = (Width::from_bytes(len), self.shared.downstream()) else {
+            return false;
+        };
+        down.store_kind(offset, width) != crate::core::idle::StoreKind::Other
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -958,7 +1173,7 @@ impl Firewall {
             downstream: Mutex::with_rank(LockRank::LEAF, None),
             reset_out: Mutex::with_rank(LockRank::WIRE, None),
             clken_wired: AtomicBool::new(false),
-            idle: AtomicBool::new(true),
+            fast: Fast::new(),
         });
         let regs = Arc::new(Region::io(
             "firewall",

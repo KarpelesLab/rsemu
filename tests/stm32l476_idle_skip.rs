@@ -261,9 +261,9 @@ fn cases(bus: Bus) -> Vec<Case> {
     out
 }
 
-#[test]
-fn status_polls_on_the_memory_map_skip_and_change_nothing() {
-    for case in cases(Bus::Mem) {
+/// Every case on `bus`, requiring that the skipping machine skipped.
+fn skip_and_agree(bus: Bus) {
+    for case in cases(bus) {
         let skips = agree(case);
         // SPI1 alone is the exception, and not for want of a steady `SR`:
         // the catalog wires it (`link = "wired"`), where every `SCK` edge is
@@ -277,8 +277,14 @@ fn status_polls_on_the_memory_map_skip_and_change_nothing() {
 }
 
 #[test]
-fn status_polls_behind_the_firewall_change_nothing() {
-    for case in cases(Bus::Fw) {
-        agree(case);
-    }
+fn status_polls_on_the_memory_map_skip_and_change_nothing() {
+    skip_and_agree(Bus::Mem);
+}
+
+#[test]
+fn status_polls_behind_the_firewall_skip_and_change_nothing() {
+    // The firewall's bus filter answers for what it lets through untouched
+    // (`st.firewall`'s `steady_read`/`plain_write`), so the same loops are
+    // skipped behind it.
+    skip_and_agree(Bus::Fw);
 }
