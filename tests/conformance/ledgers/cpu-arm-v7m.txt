@@ -37,3 +37,31 @@ sc300.actlr                 # ACTLR at 0xE000E008 (DISMCYCINT, DISDEFWBUF,
                             # ignores writes, as on every v7-M part here;
                             # none of the three changes anything this
                             # interpreter models.
+
+# ---------------------------------------------------------------------------
+# 2026-12-05: the Cortex-M7's level-1 memory system (src/cpu/arm/v7m/cache.rs).
+#
+#   * cachetests.rs: the cache registers, both cache models, the MPU's
+#     memory attributes, the TCM windows and a snapshot of a dirty line.
+# ---------------------------------------------------------------------------
+
+m7.instruction-cache        # The instruction cache holds nothing in either
+                            # cache model: CLIDR, CTR and CCSIDR describe it,
+                            # CCR.IC is writable and ICIALLU, ICIMVAU and
+                            # BPIALL are accepted, but no stale instruction
+                            # is ever fetched. Code that forgets ICIALLU after
+                            # writing instructions works here and not on the
+                            # part.
+
+m7.tcm-enable               # ITCMCR/DTCMCR.EN, RMW and RETEN read back what
+                            # was written and change nothing: the TCMs are the
+                            # board's RAM and stay mapped. SZ is reported.
+
+m7.cache-ecc-and-async      # CACR.ECCDIS is storage, there are no cache ECC
+                            # errors, and a dirty line's write-back that the
+                            # bus refuses is dropped rather than raising the
+                            # asynchronous BusFault ABFSR would record.
+
+m7.debugger-view            # A debugger's memory read goes to the bus, so it
+                            # does not see a dirty line the incoherent model
+                            # holds.
