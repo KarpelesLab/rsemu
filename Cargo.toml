@@ -278,6 +278,7 @@ full = [
     "dev-stm32-ipcc",
     "dev-stm32-hsem",
     "dev-stm32-crs",
+    "dev-stm32-adc",
     "dev-stm32-wb-cpu2",
     "machine-stm32f407",
     "machine-stm32u575",
@@ -2547,6 +2548,27 @@ dev-stm32-hsem = []
 # chapter; no emulator source was consulted (ROADMAP.md S1). `no_std + alloc`,
 # no `unsafe`, no dependencies.
 dev-stm32-crs = []
+
+# The STM32L4 analog-to-digital converters (src/dev/stm32/adc.rs): one class,
+# `st.adc`, the kilobyte that holds ADC1, ADC2 and ADC3 and the registers they
+# share. Firmware measures a battery or a supply rail through it, and a board
+# without one faults on the driver's first write to ADC_CR. The enable
+# sequence a driver runs -- leave deep power-down, start the regulator,
+# calibrate (ADCAL clears itself, CALFACT is filled), enable (ADRDY) -- and
+# regular conversions: ADSTART converts the sequence SQR1-SQR4 name, one
+# result per read of DR, with EOC, EOS, continuous mode, ADSTP and the
+# oversampler. There is no analogue world, so the board says what is on the
+# pins: `adc1-mv`, `adc2-mv` and `adc3-mv` list each channel's level in
+# millivolts, `default-mv` covers the rest, and a conversion is that level
+# against `vdda-mv`. ADC1's channel 0 is VREFINT (`vrefint-mv`) behind
+# CCR.VREFEN, which with `st.devinfo`'s VREFINT_CAL lets firmware compute its
+# supply. Nothing takes time: every wait is over at the write that starts it.
+# Injected conversions, the analog watchdogs, dual mode and DMA are not
+# modelled. An interrupt output per ADC, and the RCC clock gate. Written from
+# ST RM0351's ADC chapter and ST CMSIS stm32l476xx.h (Apache-2.0); no
+# emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
+# `unsafe`, no dependencies.
+dev-stm32-adc = []
 
 # The STM32WB's second core, CPU2, as the firmware on it behaves
 # (src/dev/stm32/wb_cpu2.rs): one class, `st.wb-cpu2`. The real CPU2 runs ST's
