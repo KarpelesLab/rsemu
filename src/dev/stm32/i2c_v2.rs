@@ -741,11 +741,16 @@ impl State {
     /// In master mode that is the byte counter's doing: `TXIS` unserved, `RXNE`
     /// unread, or `TC`/`TCR` set. In slave mode it is `ADDR` before `ADDRCF`,
     /// or an unserved data register, and `NOSTRETCH` turns it off (§39.4.9).
+    ///
+    /// A slave transmitter holds the clock while `TXIS` asks for a byte, not
+    /// while `TXDR` is merely empty: after the master NACKs the last byte the
+    /// register is empty and nobody wants it filled, and a stretch there would
+    /// keep the master from ever sending its STOP.
     const fn stretching(&self) -> bool {
         if self.slave_active {
             return self.cr1 & CR1_NOSTRETCH == 0
                 && (self.any(ISR_ADDR | ISR_RXNE | ISR_TCR)
-                    || (self.any(ISR_DIR) && self.any(ISR_TXE)));
+                    || (self.any(ISR_DIR) && self.any(ISR_TXIS)));
         }
         match self.stage {
             Stage::Tx => self.any(ISR_TXIS | ISR_TC | ISR_TCR),
@@ -1828,6 +1833,11 @@ impl I2cSlave for SlaveFace {
             if ack.is_ack() {
                 // The master wants another one.
                 state.set(ISR_TXIS);
+            } else {
+                // §39.4.9, slave transmitter: "When a NACK is received, the
+                // NACKF bit is set in the I2C_ISR register" — the end of the
+                // read, and no more bytes are asked for.
+                state.set(ISR_NACKF);
             }
         }
         shared.update_outputs();

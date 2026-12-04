@@ -1058,6 +1058,31 @@ fn a_slave_read_reports_dir_and_hands_over_txdr() {
     bus.stop();
 }
 
+/// §39.4.9: the master NACKs the last byte it reads, and that is the end of
+/// what the slave transmits — `NACKF`, no `TXIS`, and no stretch, so the
+/// master can put its STOP on the bus.
+#[test]
+fn a_nack_ends_a_slave_read_without_holding_the_clock() {
+    let (ctrl, r, bus) = slave_on_a_bus();
+    poke(&r, OAR1, OAR1_OA1EN | sadd(0x42));
+    assert_eq!(bus.start(Address::Seven(0x42), Direction::Read), Ack::Ack);
+    poke(&r, ICR, ISR_ADDR);
+    assert!(ctrl.stretching(), "TXIS asks for the first byte");
+    poke(&r, TXDR, 0x99);
+    assert!(!ctrl.stretching(), "loaded");
+    assert_eq!(bus.read(Ack::Nack), 0x99);
+    let isr = peek(&r, ISR);
+    assert_ne!(isr & ISR_NACKF, 0, "the NACK is reported");
+    assert_eq!(isr & ISR_TXIS, 0, "and asks for nothing more");
+    assert_ne!(isr & ISR_TXE, 0, "TXDR is empty");
+    assert!(
+        !ctrl.stretching(),
+        "an empty TXDR nobody wants holds nothing"
+    );
+    bus.stop();
+    assert_ne!(peek(&r, ISR) & ISR_STOPF, 0);
+}
+
 #[test]
 fn the_second_own_address_answers_a_masked_range() {
     // §39.7.4's `OA2MSK`: the mask hides the *low* bits of `OA2[7:1]`, so a
