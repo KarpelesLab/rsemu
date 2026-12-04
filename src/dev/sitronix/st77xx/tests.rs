@@ -1513,3 +1513,56 @@ fn a_v2_chunk_too_short_for_its_tail_is_refused() {
             .is_err()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Pinned to the ST7789VW datasheet's own words (module docs, "Checked
+// against the datasheet")
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ste_while_on_runs_the_old_pulse_to_the_end_of_the_frame() {
+    // §9.1.35's restriction: "if the tear effect (TE) output is already on,
+    // the TE output shall continue to operate as programmed by the previous
+    // tearing effect line on or set tear scanline command until the end of
+    // the frame".
+    let dev = te_part();
+    send(&dev, TEON, &[0x00]);
+    let _ = edges(&dev, FRAME + 1);
+    assert!(dev.te_level(), "TEON's pulse, from the second frame");
+    send(&dev, STE, &[0x00, 100]);
+    let seen = edges(&dev, 3 * FRAME);
+    assert_eq!(
+        seen,
+        alloc::vec![
+            (FRAME + PORCH * LINE, false),
+            (2 * FRAME + 100 * LINE, true),
+            (2 * FRAME + (100 + PORCH) * LINE, false),
+        ]
+    );
+}
+
+#[test]
+fn every_reset_restores_porctrl_frctrl2_and_te_off() {
+    // §9.2.3 and §9.2.18: 0Ch/0Ch and 0Fh on power-on, S/W and H/W reset;
+    // §9.1.26/§9.1.27: TE off on all three.
+    let dev = te_part();
+    send(&dev, PORCTRL, &[0x7f, 0x7f]);
+    send(&dev, FRCTRL2, &[0x1f]);
+    send(&dev, TEON, &[0x01]);
+    cmd(&dev, SWRESET);
+    let regs = dev.registers();
+    assert_eq!(regs.porch, (0x0c, 0x0c));
+    assert_eq!(regs.frame_rate, 0x0f);
+    assert_eq!(regs.tearing, None);
+    // TEOFF when already off has no effect (§9.1.26's restriction).
+    cmd(&dev, TEOFF);
+    assert_eq!(dev.registers(), regs);
+}
+
+#[test]
+fn porctrl_keeps_seven_bits_of_bpa_and_fpa() {
+    // §9.2.3: BPA[6:0] and FPA[6:0], D7 being 0.
+    let dev = te_part();
+    send(&dev, PORCTRL, &[0xff, 0x8c]);
+    assert_eq!(dev.registers().porch, (0x7f, 0x0c));
+}

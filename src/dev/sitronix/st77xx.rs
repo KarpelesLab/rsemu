@@ -212,6 +212,30 @@
 //! frame rates (`FRCTRL1`, `B3h`, and `PORCTRL`'s `PSEN` porches) are not
 //! modelled either: those modes run at the normal-mode timing. `GSCAN` still
 //! answers zero.
+//!
+//! **Checked against the datasheet**, section by section, with what it leaves
+//! open said as such:
+//!
+//! * *Agrees.* §9.2.18 note 1's formula, with note 3's `FPA = BPA = 0Ch` for
+//!   its table; `FRCTRL2`'s reset value `0Fh` and `PORCTRL`'s
+//!   `0Ch/0Ch/00h/33h/33h` on power-on, software and hardware reset (§9.2.18,
+//!   §9.2.3), `BPA`/`FPA` being seven bits; `TEON` and `TEOFF` each having
+//!   "no effect" when the output is already on or off, and both defaulting
+//!   off on every reset (§9.1.27, §9.1.26); the pin "active Low" in Sleep In
+//!   (§8.15.1's note, §9.1.27's note); `STE` taking effect "on the frame
+//!   following the current frame", the output running on as previously
+//!   programmed until then (§9.1.35's restriction); `RDDST`'s `TEON` at bit 1
+//!   of the fourth parameter and `TEM` at bit 5 of the fifth (§9.1.4); and
+//!   the reset timing's `tvdh` 1.176 ms and `tvdl` 15.68 ms against Table 17's
+//!   minimums of 1000 µs and 13 ms, "Idle Mode Off (Frame Rate = 60 Hz)".
+//! * *Open, and decided here.* §9.2.3 calls `0x01` the minimum `BPA` and
+//!   `FPA` and does not say what `0x00` does: this model counts a zero as
+//!   zero lines, so both at zero give no pulse. The datasheet fixes no phase
+//!   between `SLPOUT` and the scan, and its waveforms are drawn `tvdl` first;
+//!   this model opens each frame with its blanking, which is the confirmed
+//!   behaviour drivers have been run against. It gives `TEON` no latency;
+//!   this model applies it at the next frame, as `STE` is. And it does not
+//!   say what an `STE` line past the end of the frame does: here, no pulse.
 
 use alloc::boxed::Box;
 use alloc::string::String;
