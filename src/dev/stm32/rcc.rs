@@ -171,6 +171,17 @@
 //! the `xxxSMENR` words carry the L49x's extra peripherals (§6.4.19,
 //! §6.4.22–§6.4.26). Nothing consumes the HSI48's output.
 //!
+//! # The L4+ variant
+//!
+//! `variant = "l4plus"` is the STM32L4R/L4S of ST **RM0432** Rev 9 §6: the
+//! `l49` file, HSI48 included, with three differences. `PLLCFGR.PLLM` is four
+//! bits, `[7:4]` (§6.4.4), so the PLL input divides by up to sixteen; the
+//! block runs on to `DLYCFGR` at `+0xA4` (§6.4.33), which is stored and
+//! drives nothing (it tunes the OCTOSPI delay blocks, which are not
+//! modelled); and the reset values are the L4+'s (§6.4.1, §6.4.4–§6.4.6,
+//! §6.4.16, §6.4.19, §6.4.22–§6.4.27, §6.4.30). The 120 MHz ceiling and the
+//! range 1 boost it needs are `st.pwr`'s and the guest's.
+//!
 //! # The U5 variant
 //!
 //! `variant = "u5"` is RM0456's map, which is the L4's logic redrawn:
@@ -748,6 +759,9 @@ pub enum Variant {
     /// RM0351's L4 map as the STM32L49x/L4Ax has it: the `L4`'s, plus the
     /// HSI48 in `CRRCR` (`+0x98`) and that line's own reset values.
     L49,
+    /// RM0432's STM32L4+ map: the `L49`'s, with a four-bit `PLLM`, the L4+
+    /// reset values, and `DLYCFGR` at `+0xa4`.
+    L4Plus,
     /// RM0456's U5 map: `CFGR1`…`CFGR3`, three PLLs each with a `CFGR`, a
     /// `DIVR` and a `FRACR`, split `AHB2`/`APB1` enable words, an APB3, and
     /// the LSI moved into `BDCR` at `+0xf0`.
@@ -776,6 +790,7 @@ impl Variant {
             Variant::F4 => "f4",
             Variant::L4 => "l4",
             Variant::L49 => "l49",
+            Variant::L4Plus => "l4plus",
             Variant::U5 => "u5",
             Variant::WB => "wb",
             Variant::C0 => "c0",
@@ -817,6 +832,8 @@ impl Variant {
             Variant::F4 => 0x90,
             // Through `CCIPR2` at `+0x9c` (RM0351 §6.4.31).
             Variant::L4 | Variant::L49 => 0xa0,
+            // Through `DLYCFGR` at `+0xa4` (RM0432 §6.4.33).
+            Variant::L4Plus => 0xa8,
             // Through `PRIVCFGR` at `+0x114` (RM0456 §11.8; ST CMSIS
             // `stm32u585xx.h`, `RCC_TypeDef`).
             Variant::U5 => 0x118,
@@ -837,6 +854,7 @@ impl Variant {
             Variant::F4 => &F4,
             Variant::L4 => &L4,
             Variant::L49 => &L49,
+            Variant::L4Plus => &L4PLUS,
             Variant::U5 => &U5,
             Variant::WB => &WB,
             Variant::C0 => &C0,
@@ -849,7 +867,7 @@ impl Variant {
         match self {
             // RM0033 §5.3.21: `CSR[31:24]` is the F4's, flag for flag.
             Variant::F2 | Variant::F4 => F4_CAUSES,
-            Variant::L4 | Variant::L49 => L4_CAUSES,
+            Variant::L4 | Variant::L49 | Variant::L4Plus => L4_CAUSES,
             // The WB's `CSR[31:25]` is the U5's, flag for flag
             // (`RCC_CSR_OBLRSTF_Pos` … `RCC_CSR_LPWRRSTF_Pos`).
             Variant::U5 | Variant::WB => U5_CAUSES,
@@ -1600,6 +1618,39 @@ static L49_RESET_VALUES: &[(u64, u32)] = &[
 static L49: Layout = Layout {
     ready: L49_READY,
     reset_values: L49_RESET_VALUES,
+    ..L4
+};
+
+// -- the L4+ map (RM0432 Rev 9 §6.4) -----------------------------------------
+
+/// RM0432 Rev 9's reset values, where they are not zero: `CR` "0x0000 0063"
+/// (§6.4.1), the three `PLLxCFGR` "0x0000 1000" (§6.4.4–§6.4.6), `AHB1ENR`
+/// "0x0000 0100" (§6.4.16), `APB1ENR1` "0x0000 0400" (§6.4.19), the six
+/// `xxxSMENR` — `AHB1SMENR` "0x0007 1307", `AHB2SMENR` "0x0057 77FF",
+/// `AHB3SMENR` "0x0000 0301", `APB1SMENR1` "0xF3FECC3F", `APB1SMENR2`
+/// "0x0000 0023", `APB2SMENR` "0x0D67 7801" (§6.4.22–§6.4.27) — and `CSR`
+/// "0x0C00 0600" (§6.4.30).
+static L4PLUS_RESET_VALUES: &[(u64, u32)] = &[
+    (0x00, 0x0000_0063),
+    (0x0c, 0x0000_1000),
+    (0x10, 0x0000_1000),
+    (0x14, 0x0000_1000),
+    (0x48, 0x0000_0100),
+    (0x58, 0x0000_0400),
+    (0x68, 0x0007_1307),
+    (0x6c, 0x0057_77ff),
+    (0x70, 0x0000_0301),
+    (0x78, 0xf3fe_cc3f),
+    (0x7c, 0x0000_0023),
+    (0x80, 0x0d67_7801),
+    (0x94, 0x0c00_0600),
+];
+
+/// The L4+ has the L49x's ready bits — `CRRCR` (§6.4.31) and
+/// `CIFR.HSI48RDYF` at 10 (§6.4.8) included — and the L4's reset causes.
+static L4PLUS: Layout = Layout {
+    ready: L49_READY,
+    reset_values: L4PLUS_RESET_VALUES,
     ..L4
 };
 
@@ -2663,17 +2714,23 @@ impl Registers {
                 };
                 (sys, out48)
             }
-            Variant::L4 | Variant::L49 => {
+            Variant::L4 | Variant::L49 | Variant::L4Plus => {
                 // RM0351 §6.4.4: SRC[1:0], M[6:4] (÷ M+1), N[14:8],
                 // Q[22:21] (÷ 2·(Q+1)) behind QEN[20], R[26:25] (÷ 2·(R+1))
-                // behind REN[24].
+                // behind REN[24]. RM0432 §6.4.4 widens M to [7:4] on an
+                // L4+ ("Bits 7:4 PLLM").
                 let src = match cfg & 0x3 {
                     1 => Osc::Msi,
                     2 => Osc::Hsi,
                     3 => Osc::Hse,
                     _ => return (zero, zero),
                 };
-                let m = u64::from((cfg >> 4) & 0x7) + 1;
+                let m_mask = if self.variant == Variant::L4Plus {
+                    0xf
+                } else {
+                    0x7
+                };
+                let m = u64::from((cfg >> 4) & m_mask) + 1;
                 let n = u64::from((cfg >> 8) & 0x7f);
                 let q = 2 * (u64::from((cfg >> 21) & 0x3) + 1);
                 let r = 2 * (u64::from((cfg >> 25) & 0x3) + 1);
@@ -2868,7 +2925,15 @@ impl Registers {
             }
             // A C0's `CSR1.RTCSEL` = 11 is "HSE clock divided by 32" too
             // (RM0490 §6.4.22).
-            (3, Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB | Variant::C0) => self
+            (
+                3,
+                Variant::L4
+                | Variant::L49
+                | Variant::L4Plus
+                | Variant::U5
+                | Variant::WB
+                | Variant::C0,
+            ) => self
                 .source_hz(state, Osc::Hse)
                 .checked_scale(1, 32)
                 .unwrap_or(zero),
@@ -2911,14 +2976,18 @@ impl Registers {
             // 01 HSI16, 10 HSE, 11 PLL(1).
             // A WB's `CFGR` is the L4's, with `HSEPRE` between the crystal
             // and the switch.
-            (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 0) => {
+            (Variant::L4 | Variant::L49 | Variant::L4Plus | Variant::U5 | Variant::WB, 0) => {
                 self.source_hz(state, Osc::Msi)
             }
-            (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 1) => {
+            (Variant::L4 | Variant::L49 | Variant::L4Plus | Variant::U5 | Variant::WB, 1) => {
                 self.source_hz(state, Osc::Hsi)
             }
-            (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 2) => self.hse_sys_hz(state),
-            (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 3) => pll_sys,
+            (Variant::L4 | Variant::L49 | Variant::L4Plus | Variant::U5 | Variant::WB, 2) => {
+                self.hse_sys_hz(state)
+            }
+            (Variant::L4 | Variant::L49 | Variant::L4Plus | Variant::U5 | Variant::WB, 3) => {
+                pll_sys
+            }
             _ => zero,
         };
         if self.variant == Variant::H7 {
@@ -2932,7 +3001,7 @@ impl Registers {
             }
             // RM0351 §6.4.3: HPRE[7:4], PPRE1[10:8], PPRE2[13:11] — and a
             // WB's `CFGR` has them at the same bits.
-            Variant::L4 | Variant::L49 | Variant::WB => {
+            Variant::L4 | Variant::L49 | Variant::L4Plus | Variant::WB => {
                 ((cfgr >> 4) & 0xf, (cfgr >> 8) & 0x7, (cfgr >> 11) & 0x7, 0)
             }
             // RM0456 §11.8: the prescalers left `CFGR1` for `CFGR2` —
@@ -3484,10 +3553,18 @@ impl Registers {
             (Variant::F4 | Variant::F2, 0) => Osc::Hsi,
             (Variant::F4 | Variant::F2, 1) => Osc::Hse,
             (Variant::F4 | Variant::F2, 2) => Osc::Pll,
-            (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 0) => Osc::Msi,
-            (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 1) => Osc::Hsi,
-            (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 2) => Osc::Hse,
-            (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 3) => Osc::Pll,
+            (Variant::L4 | Variant::L49 | Variant::L4Plus | Variant::U5 | Variant::WB, 0) => {
+                Osc::Msi
+            }
+            (Variant::L4 | Variant::L49 | Variant::L4Plus | Variant::U5 | Variant::WB, 1) => {
+                Osc::Hsi
+            }
+            (Variant::L4 | Variant::L49 | Variant::L4Plus | Variant::U5 | Variant::WB, 2) => {
+                Osc::Hse
+            }
+            (Variant::L4 | Variant::L49 | Variant::L4Plus | Variant::U5 | Variant::WB, 3) => {
+                Osc::Pll
+            }
             // An F4's `SW = 11` is reserved, and so are a C0's 010, 101,
             // 110 and 111 (010 is the C071's HSIUSB48) and an H7's `1xx`.
             _ => {
@@ -3673,11 +3750,12 @@ impl Rcc {
         let variant = match r.or_enum(
             "variant",
             "f4",
-            &["f2", "f4", "l4", "l49", "u5", "wb", "c0", "h7"],
+            &["f2", "f4", "l4", "l49", "l4plus", "u5", "wb", "c0", "h7"],
         )? {
             "f2" => Variant::F2,
             "l4" => Variant::L4,
             "l49" => Variant::L49,
+            "l4plus" => Variant::L4Plus,
             "u5" => Variant::U5,
             "wb" => Variant::WB,
             "c0" => Variant::C0,
@@ -4049,8 +4127,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "which register layout: \"f2\" (RM0033), \"f4\" (RM0090), \"l4\" (RM0351, \
-                      L47x/L48x), \"l49\" (RM0351, L49x/L4Ax), \"u5\" (RM0456), \"wb\" (RM0434) \
-                      or \"c0\" (RM0490)",
+                      L47x/L48x), \"l49\" (RM0351, L49x/L4Ax), \"l4plus\" (RM0432), \"u5\" \
+                      (RM0456), \"wb\" (RM0434) or \"c0\" (RM0490)",
         },
         PropertySpec {
             name: "hse",
@@ -4178,7 +4256,7 @@ pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
         .prop(
             PropSchema::new("variant", ValueKind::Str)
-                .values(&["f2", "f4", "l4", "l49", "u5", "wb", "c0", "h7"]),
+                .values(&["f2", "f4", "l4", "l49", "l4plus", "u5", "wb", "c0", "h7"]),
         )
         .prop(PropSchema::new("hse", ValueKind::Uint))
         .prop(PropSchema::new("hsi", ValueKind::Uint))

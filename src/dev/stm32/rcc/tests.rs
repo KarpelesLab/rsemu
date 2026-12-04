@@ -1481,6 +1481,46 @@ fn an_l49_resets_with_its_own_values_and_has_an_hsi48() {
     assert_eq!(Rcc::new(&props).unwrap().variant(), Variant::L49);
 }
 
+#[test]
+fn an_l4plus_has_its_reset_values_a_four_bit_pllm_and_dlycfgr() {
+    // RM0432 Rev 9 §6.4: the L4+ reset values, `PLLM` at [7:4] (§6.4.4) and
+    // `DLYCFGR` at +0xA4 (§6.4.33).
+    let rcc = Rcc::with_config(Variant::L4Plus, Frequencies::default(), DELAY);
+    for (offset, value) in [
+        (0x48, 0x0000_0100),
+        (0x58, 0x0000_0400),
+        (0x68, 0x0007_1307),
+        (0x6c, 0x0057_77ff),
+        (0x70, 0x0000_0301),
+        (0x78, 0xf3fe_cc3f),
+        (0x7c, 0x0000_0023),
+        (0x80, 0x0d67_7801),
+    ] {
+        assert_eq!(peek(&rcc, offset), value, "reset value at {offset:#x}");
+    }
+    poke(&rcc, 0xa4, 0x77);
+    assert_eq!(peek(&rcc, 0xa4), 0x77, "DLYCFGR");
+
+    // HSI16 ÷ 16 (PLLM = 1111) × 60 ÷ 2 = 30 MHz. An L47x reads PLLM as
+    // three bits, 111, and gets twice that.
+    let pll = |rcc: &Rcc| {
+        poke(rcc, CR, peek(rcc, CR) | 1 << 8);
+        tick(rcc, DELAY);
+        // PLLSRC = HSI16, PLLM = 15, PLLN = 60, PLLR = /2, PLLREN.
+        poke(rcc, 0x0c, (1 << 24) | (60 << 8) | (15 << 4) | 2);
+        poke(rcc, CR, peek(rcc, CR) | CR_PLLON);
+        tick(rcc, DELAY);
+        poke(rcc, CFGR, 0b11);
+        tick(rcc, 1);
+        rcc.clocks().rate(ClockOutput::SYSCLK)
+    };
+    assert_eq!(pll(&rcc), Rational::integer(30_000_000));
+    assert_eq!(pll(&l4()), Rational::integer(60_000_000));
+
+    let props = Props::new().with("variant", Value::from("l4plus"));
+    assert_eq!(Rcc::new(&props).unwrap().variant(), Variant::L4Plus);
+}
+
 // ---------------------------------------------------------------------------
 // The WB (RM0434; ST CMSIS `stm32wb55xx.h`, `RCC_TypeDef`; reset values from
 // ST's `STM32WB55_CM4.svd`)
