@@ -281,6 +281,7 @@ full = [
     "dev-stm32-exti",
     "dev-stm32-firewall",
     "dev-stm32-gtzc",
+    "dev-stm32-gpdma",
     "dev-stm32-wdg",
     "dev-stm32-dbgmcu",
     "dev-stm32-crc",
@@ -2512,6 +2513,20 @@ dev-stm32-firewall = []
 # emulator, HAL or TF-M source was consulted (ROADMAP.md S1). `no_std + alloc`,
 # no `unsafe`, no dependencies.
 dev-stm32-gtzc = []
+
+# The STM32U5 general-purpose DMA controller (src/dev/stm32/gpdma.rs), class
+# `st.gpdma`: GPDMA1's sixteen channels, programmed directly or by a linked
+# list of transfers read from memory, with a source and a destination data
+# width each (padding, sign extension, truncation and packing as PAM says),
+# the byte and half-word exchanges, 2D addressing and repeated blocks on
+# channels 12-15, link step mode, suspend and abort, and a Secure and
+# privileged state per channel that its register access and its bus transfers
+# carry. A runnable bus master, one beat per tick of its clock; `req<n>` pins
+# for the peripheral requests and an interrupt per channel. Written from ST
+# RM0456 Rev 7 S17 and CMSIS `stm32u585xx.h` (Apache-2.0); no emulator, HAL or
+# LL source was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no
+# dependencies.
+dev-stm32-gpdma = ["dev-stm32"]
 
 # The two STM32 watchdogs (src/dev/stm32/iwdg.rs, src/dev/stm32/wwdg.rs): two
 # classes, `st.iwdg` and `st.wwdg`. Both **reset the machine**, which is the

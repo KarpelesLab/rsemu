@@ -15,6 +15,7 @@
 //! | [`sdmmc`] | `stm32.sdmmc` | the H7 family's SDMMC host controller, its FIFO and its internal DMA |
 //! | [`sdio`] | `stm32.sdio` | the F2/F4/F7 SDIO and the L1/L4 SDMMC1: the older block, its thirty-two-word FIFO and an **external** DMA request |
 //! | [`spi`] | `stm32.spi` | an SPI master and slave in either generation by `variant`: RM0090 §28's F4 block, or RM0351 §42's with its FIFO and programmable `DS` |
+//! | [`gpdma`] | `st.gpdma` | the U5's GPDMA1: sixteen channels, linked lists, packing, 2D addressing on 12–15, and a TrustZone state per channel (RM0456 §17) |
 //! | [`dma`] | `st.dma` | a DMA controller in either family layout: eight streams (RM0090 §10) or seven channels (RM0351 §11) |
 //! | [`ltdc`] | `st.ltdc` | the LCD-TFT display controller of the F429/F7/H7: two blended layers of guest memory scanned out on the pixel clock, shadow registers, line and reload interrupts (RM0433 §32) |
 //! | [`dma2d`] | `st.dma2d` | the Chrom-ART accelerator of the F42x/F7/U5: fills, copies, pixel-format conversion and blending as a bus master, both CLUTs (RM0090 §11) |
@@ -158,6 +159,10 @@ pub mod fmc;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-gtzc")))]
 pub mod gtzc;
 
+#[cfg(feature = "dev-stm32-gpdma")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-gpdma")))]
+pub mod gpdma;
+
 #[cfg(feature = "dev-stm32-usbfs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-usbfs")))]
 pub mod usbfs;
@@ -299,6 +304,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     firewall::register(registry)?;
     #[cfg(feature = "dev-stm32-gtzc")]
     gtzc::register(registry)?;
+    #[cfg(feature = "dev-stm32-gpdma")]
+    gpdma::register(registry)?;
     #[cfg(feature = "dev-stm32-crc")]
     crc::register(registry)?;
     #[cfg(feature = "dev-stm32-fmc")]
@@ -386,6 +393,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     firewall::bind(bindings)?;
     #[cfg(feature = "dev-stm32-gtzc")]
     gtzc::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-gpdma")]
+    gpdma::bind(bindings)?;
     #[cfg(feature = "dev-stm32-crc")]
     crc::bind(bindings)?;
     #[cfg(feature = "dev-stm32-fmc")]
@@ -472,6 +481,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(firewall::schema());
     #[cfg(feature = "dev-stm32-gtzc")]
     out.push(gtzc::schema());
+    #[cfg(feature = "dev-stm32-gpdma")]
+    out.push(gpdma::schema());
     #[cfg(feature = "dev-stm32-crc")]
     out.extend([crc::schema()]);
     #[cfg(feature = "dev-stm32-fmc")]
