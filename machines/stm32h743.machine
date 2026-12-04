@@ -130,6 +130,10 @@ machine "stm32h743" {
   # The LTDC's pixel clock, `ltdc_ker_ck` (RM0433 Table 271), which PLL3's R
   # output makes on the part. PLL3 is not modelled, so it is fixed here.
   object pixclk  "clock" { clock = hse * 3 }
+  # RTCCLK, what `RCC_BDCR.RTCSEL` picks: LSE, LSI or HSE / `RTCPRE`. It
+  # hangs off the LSE, the RTC's own can; RCC re-rates it to the source
+  # chosen and holds `rtcen` low until `RTCEN` is set and that source runs.
+  object rtcclk  "clock" { clock = lse }
 
   space mem { width = 32 }
 
@@ -174,6 +178,7 @@ machine "stm32h743" {
     sysclk  = "sysclk", cpuclk = "cpuclk", hclk = "hclk"
     pclk1   = "pclk1", pclk2 = "pclk2", pclk3 = "pclk3", pclk4 = "pclk4"
     timclk1 = "timclk1", timclk2 = "timclk2"
+    rtcclk  = "rtcclk"
     # The reset controller: a cause resets the whole chip, not the core alone.
     system-reset = true
   }
@@ -243,7 +248,7 @@ machine "stm32h743" {
   object crc  "st.crc"  { variant = "v2" }
   # The RNG; its numbers come from `seed`, not the host.
   object rng  "st.rng"  { clock = hse, seed = seed }
-  object rtc  "st.rtc"  { clock = lse, epoch = "2024-01-01T00:00:00" }
+  object rtc  "st.rtc"  { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # I2C1–I2C4: the TIMINGR block, with nothing on their buses.
   object i2c1 "st.i2c-v2" { clock = pclk1, link = "wired" }

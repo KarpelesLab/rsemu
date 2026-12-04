@@ -142,7 +142,7 @@ order the chunks load in — and adopting the gate moved no device's encoding.
 | `st.gpio`, `st.usart`, `st.tim`, `st.dma`, `st.dmamux`, `st.crc`, `st.fmc`, `st.rng`, `st.syscfg`, `st.i2c`, `st.i2c-v2`, `stm32.spi`, `st.octospi`, `stm32.sdio`, `stm32.sdmmc`, `st.hash`, `st.pwr`, `st.ipcc`, `st.hsem`, `st.crs`, `st.adc` | yes | yes | |
 | `st.wwdg` | yes | — | its `reset` is the watchdog's **output**, and two opposite things cannot share a pin name; `APB1RSTR.WWDGRST` has no input here |
 | `st.firewall` | `clken` | — | predates this module: `FWEN` is write-once and its level is inside that device's snapshot |
-| `st.rtc` | `rtcen` | `bdrst` | the RTC's gate is `BDCR.RTCEN`, not an `xxENR` bit |
+| `st.rtc` | `rtcen` | `bdrst` | the RTC's gate is `BDCR.RTCEN` with a running `RTCSEL` source behind it, not an `xxENR` bit |
 | `st.iwdg`, `st.exti`, `st.dbgmcu` | — | — | the part gives them no `xxENR` bit: the IWDG runs from the LSI whatever RCC says |
 | `st.flash` | — | — | not yet gated |
 
@@ -155,8 +155,23 @@ stream into a peripheral that is switched off, which argues for dropping it.
 access; everything else holds. Closing that properly wants a `Gated`
 notification on the enable pin's edge, which this round did not add.
 
-Two more named outputs: `rtcen` (`BDCR.RTCEN`) and `bdrst` (`BDCR.BDRST`), for
-an RTC model to watch.
+Two more named outputs: `rtcen` and `bdrst` (`BDCR.BDRST`), for an RTC model
+to watch. `rtcen` is high while RTCCLK exists — `BDCR.RTCEN` set **and** the
+source `RTCSEL` selects running (LSE or LSI ready, HSE ready behind its
+divider; RM0351 §6.2.14) — because an RTC whose selected oscillator is not
+running has no clock whatever `RTCEN` says. The rate is the `rtcclk` output,
+a domain like `pclk1` except that it hangs off the LSE crystal rather than
+the HSE (LSI and HSE / n are exact ratios of it), so a board writes
+
+```
+osc lse = 32768 Hz
+object rtcclk "clock" { clock = lse }
+object rcc "st.rcc" { …, lse = 32768, rtcclk = "rtcclk" }
+object rtc "st.rtc" { clock = rtcclk }
+wire rcc.rtcen -> rtc.rtcen
+```
+
+and the calendar counts LSE, LSI or HSE / 32 at the rate the guest chose.
 
 ### The clock interrupt — a wire out
 

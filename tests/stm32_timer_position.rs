@@ -774,11 +774,16 @@ fn a_wait_for_the_watchdog_prescaler_ends_when_it_has_crossed() {
 /// A loop on `RTC_SSR` waiting for the sub-second count to move leaves when
 /// it moves: within one of its periods, 1/256 s with the reset prescalers.
 fn subsecond_moves(board: &Board, dma: Dma, burn: u32) -> [u32; 5] {
-    //          <prologue>
+    //          <PWREN>
     //          mov32 r0, pwr_cr
     //          str  #0x100, [r0]       ; DBP
     //          mov32 r0, bdcr
     //          str  #1, [r0]           ; LSEON
+    //    0:    ldr  r5, [r0]
+    //          lsls r5, r5, #30        ; LSERDY into N
+    //          bpl  0b
+    //          <prologue>
+    //          mov32 r0, bdcr
     //          str  #0x8101, [r0]      ; RTCEN | RTCSEL = LSE | LSEON
     //          mov32 r0, RTC
     //          str  #0xca, [r0, #0x24] ; WPR
@@ -793,11 +798,25 @@ fn subsecond_moves(board: &Board, dma: Dma, burn: u32) -> [u32; 5] {
     //          ldr  r6, [r1, #8]       ; SYST_CVR
     //          <finish>
     let image = image(&[0xe7fe], |code| {
-        prologue(code, board, dma, 0, 0xffff_ffff);
+        // Until the LSE is ready there is no RTCCLK and RCC holds the RTC's
+        // `rtcen` low (RM0351 §6.2.14), so start it and wait for it as
+        // firmware does — before the stream is enabled, so that both runs
+        // reach the measurement below with the calendar already running.
+        code.mov32(0, board.tim2en);
+        code.ldr(1, 0, 0);
+        code.mov32(2, 1 << 28); // PWREN
+        code.code(&[0x4311]); // orrs r1, r2
+        code.str(1, 0, 0);
         code.mov32(0, board.pwr_cr);
         code.poke(0, 0, 0x100);
         code.mov32(0, board.bdcr);
         code.poke(0, 0, 1);
+        let ready = code.at();
+        code.ldr(5, 0, 0);
+        code.code(&[0x07ad]); // lsls r5, r5, #30
+        code.back(0xd500, ready); // bpl
+        prologue(code, board, dma, 0, 0xffff_ffff);
+        code.mov32(0, board.bdcr);
         code.poke(0, 0, 0x8101);
         code.mov32(0, RTC);
         code.poke(0, 0x24, 0xca);

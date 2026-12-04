@@ -44,13 +44,21 @@
 //! (RM0351 §37.3.1). `SSR` is the synchronous counter itself, counting *down*
 //! from `PREDIV_S`.
 //!
-//! One tick of this device's clock domain is one RTCCLK cycle, and a machine
-//! file hands it the oscillator:
+//! One tick of this device's clock domain is one RTCCLK cycle. A board with an
+//! `st.rcc` hands it RCC's `rtcclk` output, whose rate is whatever
+//! `RCC_BDCR.RTCSEL` chose — LSE, LSI or the divided HSE (RM0351 §6.2.14) —
+//! and wires `rtcen`, which is low until that source is running:
 //!
 //! ```text
 //! osc lse = 32768 Hz
-//! object rtc "st.rtc" { clock = lse, epoch = "2024-01-01T00:00:00" }
+//! object rtcclk "clock" { clock = lse }
+//! object rcc "st.rcc" { …, lse = 32768, rtcclk = "rtcclk" }
+//! object rtc "st.rtc" { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
+//! wire rcc.rtcen -> rtc.rtcen
 //! ```
+//!
+//! A board with no RCC model hands it the oscillator itself, `clock = lse`,
+//! and the calendar runs at that rate from the start.
 //!
 //! The device is [lazily advanced](crate::core::sched): it publishes the tick
 //! of its next interesting instant and the scheduler comes back at it. **It
@@ -123,8 +131,9 @@
 //!
 //! # What is wired, not written
 //!
-//! - `rtcen` — RCC's `BDCR.RTCEN`. Low stops the counter. With nothing driving
-//!   it the counter runs, the same accommodation `st.rcc` makes for
+//! - `rtcen` — RCC's `BDCR.RTCEN`, which `st.rcc` drives high only while the
+//!   source `RTCSEL` selects is running too: there is no RTCCLK otherwise.
+//!   Low stops the counter. With nothing driving it the counter runs, the same accommodation `st.rcc` makes for
 //!   an unwired `dbp`: a board that does not model the gate is not a board
 //!   whose clock is off.
 //! - `bdrst` — RCC's `BDCR.BDRST`. A rising edge is a **backup-domain reset**:

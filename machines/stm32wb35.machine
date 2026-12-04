@@ -86,6 +86,11 @@ machine "stm32wb35" {
   object pclk2   "clock" { clock = hclk }
   object timclk1 "clock" { clock = pclk1 }
   object timclk2 "clock" { clock = pclk2 }
+  # RTCCLK, what `RCC_BDCR.RTCSEL` picks: LSE, LSI or HSE / 32 (RM0434
+  # §6.2.16). It hangs off the LSE, the RTC's own can; RCC re-rates it to
+  # the source chosen and holds `rtcen` low until `RTCEN` is set and that
+  # source runs, which out of a backup-domain reset is never.
+  object rtcclk  "clock" { clock = lse }
 
   space mem { width = 32 }
 
@@ -122,6 +127,7 @@ machine "stm32wb35" {
     sysclk  = "sysclk", hclk = "hclk", hclk2 = "hclk2", hclk4 = "hclk4"
     pclk1   = "pclk1", pclk2 = "pclk2"
     timclk1 = "timclk1", timclk2 = "timclk2"
+    rtcclk  = "rtcclk"
     # The reset controller: a cause resets the whole chip, not the core alone.
     system-reset = true
   }
@@ -175,7 +181,7 @@ machine "stm32wb35" {
   object crc  "st.crc"  { variant = "u5" }
   # The RNG has its own clock; its numbers come from `seed`, not the host.
   object rng  "st.rng"  { clock = hse, seed = seed, ced = true }
-  object rtc  "st.rtc"  { clock = lse, epoch = "2024-01-01T00:00:00" }
+  object rtc  "st.rtc"  { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # The 1 KiB OTP area of the information block (RM0434 §3.3.1), as a
   # part straight from the factory has it: blank, 0xFF. Read-only here:
