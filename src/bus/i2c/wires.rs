@@ -446,15 +446,36 @@ impl Lines {
     ///
     /// **Call this with no engine lock held**: it drives the wire, which
     /// synchronously re-enters every sink on the net, our own included.
-    fn drive(&self, who: usize, emit: Emit) {
+    ///
+    /// Returns the line and its new level when the pin is **wired to
+    /// nothing** and the level moved. A connected pin's own edge comes back to
+    /// its engine through the net ([`PinSink`]); an unconnected one has no net
+    /// to come back through, so the caller has to hear it itself. Without
+    /// that, an engine on an unwired pair never saw its own START — `BUSY`
+    /// stayed clear and the recorded levels stale — while the realize sweep's
+    /// re-derivation after a snapshot load read the pins and saw it, so the
+    /// restored copy was not the saved one.
+    #[must_use]
+    fn drive(&self, who: usize, emit: Emit) -> Option<(u32, Level)> {
         let (index, level) = match emit {
             Emit::Scl(level) => (0, level),
             Emit::Sda(level) => (1, level),
         };
         self.wants[index][who].store(level.as_bool(), Ordering::Relaxed);
         let released = self.wants[index].iter().all(|w| w.load(Ordering::Relaxed));
-        let pin = if index == 0 { &self.scl } else { &self.sda };
-        pin.drive(Level::from_bool(released));
+        let (drain, line) = if index == 0 {
+            (&self.scl, pin::SCL)
+        } else {
+            (&self.sda, pin::SDA)
+        };
+        if drain.is_connected() {
+            drain.drive(Level::from_bool(released));
+            return None;
+        }
+        let before = drain.net();
+        drain.drive(Level::from_bool(released));
+        let after = drain.net();
+        (after != before).then_some((line, after))
     }
 
     /// Let go of both lines from every half: power-on, and a reset.
@@ -721,9 +742,20 @@ impl LineObserver for SlaveWires {
         let Some(resolved) = self.lines.observe(line, src, level) else {
             return;
         };
+        self.heard(line, resolved);
+    }
+}
+
+impl SlaveWires {
+    /// A resolved level on one of our lines: run the slot machine on it and
+    /// drive what it asks for, hearing our own edge when the pin reaches
+    /// nothing ([`Lines::drive`]).
+    fn heard(&self, line: u32, resolved: Level) {
         // Decide under the lock, drive outside it.
         for emit in self.core.observe(&*self.slave, line, resolved) {
-            self.lines.drive(half::ONE, emit);
+            if let Some((line, level)) = self.lines.drive(half::ONE, emit) {
+                self.heard(line, level);
+            }
         }
     }
 }
@@ -787,8 +819,12 @@ impl SlaveWires {
     /// device calls this from `advance_to` once the internal work is done
     /// (§3.1.9). A part with no SCL driver never needs it.
     pub fn refresh_stretch(&self) {
-        self.lines
-            .drive(half::ONE, Emit::Scl(stretch_level(&*self.slave)));
+        if let Some((line, level)) = self
+            .lines
+            .drive(half::ONE, Emit::Scl(stretch_level(&*self.slave)))
+        {
+            self.heard(line, level);
+        }
     }
 
     /// Reset to power-on: no transaction, both lines released.
@@ -1443,7 +1479,10 @@ impl MasterWires {
     pub fn tick(&self) -> MasterEvent {
         let (event, emits) = self.core.tick(&self.lines);
         for emit in emits {
-            self.lines.drive(half::ONE, emit);
+            // A pin wired to nothing reads what we drive, and we hear it.
+            if let Some((line, level)) = self.lines.drive(half::ONE, emit) {
+                self.core.observe(line, level);
+            }
         }
         event
     }
@@ -1930,6 +1969,13 @@ impl LineObserver for ControllerWires {
         let Some(resolved) = self.lines.observe(line, src, level) else {
             return;
         };
+        self.heard(line, resolved);
+    }
+}
+
+impl ControllerWires {
+    /// A resolved level on one of our lines, reaching both halves.
+    fn heard(&self, line: u32, resolved: Level) {
         // The controller half records and never drives from here, which is what
         // bounds the re-entry (the module docs). Its lock is taken and released
         // before the target half's: the two are the same rank, so nesting them
@@ -1939,7 +1985,15 @@ impl LineObserver for ControllerWires {
             return;
         };
         for emit in self.target.observe(&*face, line, resolved) {
-            self.lines.drive(half::TARGET, emit);
+            self.drive(half::TARGET, emit);
+        }
+    }
+
+    /// Drive one line for one half, and hear the edge ourselves when the pin
+    /// is wired to nothing ([`Lines::drive`]).
+    fn drive(&self, who: usize, emit: Emit) {
+        if let Some((line, level)) = self.lines.drive(who, emit) {
+            self.heard(line, level);
         }
     }
 }
@@ -2037,8 +2091,8 @@ impl ControllerWires {
     /// answering the winner.
     pub fn abort(&self) {
         self.master.abort();
-        self.lines.drive(half::ONE, Emit::Sda(Level::High));
-        self.lines.drive(half::ONE, Emit::Scl(Level::High));
+        self.drive(half::ONE, Emit::Sda(Level::High));
+        self.drive(half::ONE, Emit::Scl(Level::High));
     }
 
     /// Reset both halves to power-on: no transaction, both lines released.
@@ -2056,8 +2110,7 @@ impl ControllerWires {
         let Some(face) = self.face() else {
             return;
         };
-        self.lines
-            .drive(half::TARGET, Emit::Scl(stretch_level(&*face)));
+        self.drive(half::TARGET, Emit::Scl(stretch_level(&*face)));
     }
 
     /// Advance the controller half one SCL half period.
@@ -2067,7 +2120,7 @@ impl ControllerWires {
     pub fn tick(&self) -> MasterEvent {
         let (event, emits) = self.master.tick(&self.lines);
         for emit in emits {
-            self.lines.drive(half::ONE, emit);
+            self.drive(half::ONE, emit);
         }
         event
     }

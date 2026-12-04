@@ -1392,3 +1392,113 @@ fn a_stop_set_during_the_start_event_is_generated_too() {
         assert_eq!(part.addressed.load(Ordering::SeqCst), 0, "{link:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// A wired controller with nothing on its pins, snapshotted mid-transfer
+// ---------------------------------------------------------------------------
+
+/// The device's chunk, as bytes.
+fn chunk_bytes(dev: &dyn Device) -> Vec<u8> {
+    let class = dev.class();
+    let mut shape = MachineShape::new();
+    shape.add_device("d", class.name).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("d", class.name, class.version).unwrap();
+        dev.save(&mut chunk).unwrap();
+    }
+    w.to_vec().unwrap()
+}
+
+/// A wired controller whose SCL and SDA reach nothing, as an I²C a board
+/// declares and never wires is: initialised as [`Board::init`] does.
+fn unwired() -> (Stm32I2c, RegionRef) {
+    let ctrl = Stm32I2c::with_bus(Link::Wired, None).expect("a wired controller");
+    let region = regs(&ctrl);
+    poke(&region, CR2, 42);
+    poke(&region, CCR, CCR_VALUE_USED);
+    poke(&region, TRISE, 43);
+    poke(&region, CR1, CR1_PE);
+    (ctrl, region)
+}
+
+#[test]
+fn an_unwired_controller_snapshotted_mid_transfer_loads_back_byte_identical() {
+    // Every point between the START and the STOP: the START in flight, `SB`
+    // waiting for `EV5`, the address byte going out (into nothing, so it is
+    // NACKed), `AF` held, and the STOP in flight.
+    for cut in 0..5 {
+        let (a, ra) = unwired();
+        let mut now = 0;
+        poke(&ra, CR1, CR1_PE | CR1_START);
+        if cut >= 1 {
+            run_until(&a, &ra, &mut now, "SB", |sr1, _| sr1 & SR1_SB != 0);
+            peek(&ra, SR1);
+        }
+        if cut >= 2 {
+            poke(&ra, DR, 0x10 << 1);
+            now += 3;
+            a.advance_to(now);
+        }
+        if cut >= 3 {
+            run_until(&a, &ra, &mut now, "AF", |sr1, _| sr1 & SR1_AF != 0);
+        }
+        if cut >= 4 {
+            poke(&ra, CR1, CR1_PE | CR1_STOP);
+            now += 1;
+            a.advance_to(now);
+        }
+
+        if cut >= 1 {
+            // RM0090 §25.6.7: `BUSY` is "set by hardware on detection of SDA
+            // or SCL low". Our own START pulled both down, wired or not.
+            assert_ne!(
+                peek_with(&ra, SR2, MemAttrs::DEBUG) & SR2_BUSY,
+                0,
+                "cut {cut}: an unwired controller missed its own START"
+            );
+        }
+
+        let saved = chunk_bytes(&a);
+        let (b, rb) = unwired();
+        carry(&a, &b);
+        // What a machine does after loading every chunk: the realize sweep's
+        // announcement, which re-derives the engine's levels from its pins.
+        b.announce("");
+        assert_eq!(
+            chunk_bytes(&b),
+            saved,
+            "cut {cut}: the restored controller saves different bytes"
+        );
+
+        // Both copies run on to the STOP in lockstep, the same driver acting
+        // on each: a STOP as soon as the START is in or the address is
+        // refused.
+        let mut stopped = false;
+        let mut sent = cut >= 4;
+        for _ in 0..4_000 {
+            if !sent && peek_with(&ra, SR1, MemAttrs::DEBUG) & (SR1_AF | SR1_SB) != 0 {
+                for region in [&ra, &rb] {
+                    poke(region, SR1, !SR1_AF);
+                    poke(region, CR1, CR1_PE | CR1_STOP);
+                }
+                sent = true;
+            }
+            now += 1;
+            a.advance_to(now);
+            b.advance_to(now);
+            assert_eq!(
+                chunk_bytes(&b),
+                chunk_bytes(&a),
+                "cut {cut}: the two copies parted at tick {now}"
+            );
+            if peek_with(&ra, SR2, MemAttrs::DEBUG) & SR2_MSL == 0
+                && peek_with(&ra, CR1, MemAttrs::DEBUG) & CR1_STOP == 0
+            {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "cut {cut}: never reached the STOP");
+    }
+}
