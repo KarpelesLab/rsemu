@@ -3014,6 +3014,8 @@ machine-stm32u575 = [
     "dev-stm32-rng",
     # GPDMA1, sixteen channels with linked lists, at 0x40020000.
     "dev-stm32-gpdma",
+    # The FSMC's registers at 0x420D0400 and bank 1 at 0x60000000.
+    "dev-stm32-fmc",
 ]
 
 # The STM32U585 board (machines/stm32u585.machine): the U575 with its crypto

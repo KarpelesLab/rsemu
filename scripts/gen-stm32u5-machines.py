@@ -41,6 +41,7 @@ GTZC1_GATED = {
     "tim2", "tim3", "tim4", "tim5", "tim6", "tim7", "wwdg", "iwdg",
     "usart2", "usart3", "uart4", "uart5", "tim1", "tim8", "usart1",
     "tim15", "tim16", "tim17", "crc", "icache", "dcache1", "hash", "rng",
+    "fmc",
 }
 GTZC2_GATED = {"lpuart1"}
 
@@ -311,6 +312,11 @@ def body(name, p):
     w("  # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same")
     w("  # bus as the core.")
     w(f"  object gpdma1 \"st.gpdma\" {{ clock = hclk, space = mem, tzen = {'true' if tz else 'false'} }}")
+    w("  # The FSMC (RM0456 §27): its registers at FMC_R_BASE and bank 1's four")
+    w("  # sub-banks at 0x60000000, forwarded into `fmcbus`, the pins. Nothing is")
+    w("  # soldered to them here; a board fragment maps a panel or an SRAM there.")
+    w("  space fmcbus { width = 28, unassigned = read-as-zeros }")
+    w("  object fmc \"st.fmc\" { variant = \"u5\", bus = \"fmcbus\" }")
     if tz:
         w("")
         w("  # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each")
@@ -385,6 +391,7 @@ def body(name, p):
         maps.append((f"ahb2-base + 0x{i * 0x400:04x}", "0x34", f"gpio{c}"))
     if p["hash"]:
         maps.append(("ahb2-base + 0xa0400", "0x330", "hash"))
+    maps.append(("ahb2-base + 0xb0400", "0x120", "fmc"))
     maps += [
         ("ahb2-base + 0xa0800", "0x14", "rng"),
         ("apb3-base + 0x2400", "0x34", "lpuart1"),
@@ -401,6 +408,8 @@ def body(name, p):
     for base, size, dev in maps:
         if not tz:
             w(f"  map mem {base:<20} size {size:<5} = {dev}")
+            if dev == "fmc":
+                w("  map mem 0x60000000           size 256M  = fmc.bank1   # NE1-NE4")
             continue
         target = dev
         if dev in GTZC1_GATED:
@@ -411,6 +420,9 @@ def body(name, p):
         # DBGMCU is beside the PPB, which has no Secure alias.
         if dev != "dbgmcu":
             w(f"  map mem {base + ' + 0x10000000':<33} size {size:<6} = {target}")
+        if dev == "fmc":
+            # The external memories have no Secure alias (Table 3).
+            w("  map mem 0x60000000                        size 256M   = fmc.bank1")
     w("")
     w("  # ---------------------------------------------------------------------")
     w("  # Interrupts: `IRQn_Type` in stm32u585xx.h, interrupt n -> cpu.irq{n}")
@@ -442,6 +454,7 @@ def body(name, p):
         ("uart4.irq", 64, "UART4"),
         ("uart5.irq", 65, "UART5"),
         ("lpuart1.irq", 66, "LPUART1"),
+        ("fmc.irq", 75, "FMC"),
         ("tim15.irq", 69, "TIM15"),
         ("tim16.irq", 70, "TIM16"),
         ("tim17.irq", 71, "TIM17"),
@@ -491,12 +504,15 @@ def body(name, p):
         ("apb2", 17, "tim16"),
         ("apb2", 18, "tim17"),
         ("apb3", 6, "lpuart1"),
+        ("ahb2b", 0, "fmc"),
     ]
     for bus, bit, dev in gates:
-        w(f"  wire rcc.{bus}en{bit:<2} -> {dev}.enable")
+        # `ahb2b` is the second register of the pair: `ahb2enb`/`ahb2rstb`.
+        en, rst = (f"{bus[:-1]}enb", f"{bus[:-1]}rstb") if bus.endswith("b") else (f"{bus}en", f"{bus}rst")
+        w(f"  wire rcc.{en}{bit:<2} -> {dev}.enable")
         # PWR has no reset bit in AHB3RSTR.
         if dev != "pwr":
-            w(f"  wire rcc.{bus}rst{bit:<2} -> {dev}.reset")
+            w(f"  wire rcc.{rst}{bit:<2} -> {dev}.reset")
     w("")
     w("  # Backup-domain write protection: PWR_DBPR.DBP unlocks RCC_BDCR.")
     w("  wire pwr.dbp -> rcc.dbp")

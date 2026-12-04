@@ -180,17 +180,22 @@ machine "stm32u585-tz" {
   # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same
   # bus as the core.
   object gpdma1 "st.gpdma" { clock = hclk, space = mem, tzen = true }
+  # The FSMC (RM0456 §27): its registers at FMC_R_BASE and bank 1's four
+  # sub-banks at 0x60000000, forwarded into `fmcbus`, the pins. Nothing is
+  # soldered to them here; a board fragment maps a panel or an SRAM there.
+  space fmcbus { width = 28, unassigned = read-as-zeros }
+  object fmc "st.fmc" { variant = "u5", bus = "fmcbus" }
 
   # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each
   # link names the object behind the gate region of the same name.
   object gtzc1 "st.gtzc" {
     variant = "u5-gtzc1", tzen = true
-    crc = crc, dcache1 = dcache1, hash = hash, icache = icache, iwdg = iwdg
-    rng = rng, tim1 = tim1, tim15 = tim15, tim16 = tim16, tim17 = tim17
-    tim2 = tim2, tim3 = tim3, tim4 = tim4, tim5 = tim5, tim6 = tim6
-    tim7 = tim7, tim8 = tim8, uart4 = uart4, uart5 = uart5, usart1 = usart1
-    usart2 = usart2, usart3 = usart3, wwdg = wwdg, sram1 = sram1
-    sram2 = sram2, sram3 = sram3
+    crc = crc, dcache1 = dcache1, fmc = fmc, hash = hash, icache = icache
+    iwdg = iwdg, rng = rng, tim1 = tim1, tim15 = tim15, tim16 = tim16
+    tim17 = tim17, tim2 = tim2, tim3 = tim3, tim4 = tim4, tim5 = tim5
+    tim6 = tim6, tim7 = tim7, tim8 = tim8, uart4 = uart4, uart5 = uart5
+    usart1 = usart1, usart2 = usart2, usart3 = usart3, wwdg = wwdg
+    sram1 = sram1, sram2 = sram2, sram3 = sram3
   }
   object gtzc2 "st.gtzc" {
     variant = "u5-gtzc2", tzen = true
@@ -286,6 +291,9 @@ machine "stm32u585-tz" {
   map mem ahb2-base + 0x2000 + 0x10000000   size 0x34   = gpioi
   map mem ahb2-base + 0xa0400               size 0x330  = gtzc1.hash
   map mem ahb2-base + 0xa0400 + 0x10000000  size 0x330  = gtzc1.hash
+  map mem ahb2-base + 0xb0400               size 0x120  = gtzc1.fmc
+  map mem ahb2-base + 0xb0400 + 0x10000000  size 0x120  = gtzc1.fmc
+  map mem 0x60000000                        size 256M   = fmc.bank1
   map mem ahb2-base + 0xa0800               size 0x14   = gtzc1.rng
   map mem ahb2-base + 0xa0800 + 0x10000000  size 0x14   = gtzc1.rng
   map mem apb3-base + 0x2400                size 0x34   = gtzc2.lpuart1
@@ -337,6 +345,7 @@ machine "stm32u585-tz" {
   wire tim15.irq     -> cpu.irq69   # TIM15
   wire tim16.irq     -> cpu.irq70   # TIM16
   wire tim17.irq     -> cpu.irq71   # TIM17
+  wire fmc.irq       -> cpu.irq75   # FMC
   wire gpdma1.irq8   -> cpu.irq80   # GPDMA1_Channel8
   wire gpdma1.irq9   -> cpu.irq81   # GPDMA1_Channel9
   wire gpdma1.irq10  -> cpu.irq82   # GPDMA1_Channel10
@@ -433,6 +442,8 @@ machine "stm32u585-tz" {
   wire rcc.apb2rst18 -> tim17.reset
   wire rcc.apb3en6  -> lpuart1.enable
   wire rcc.apb3rst6  -> lpuart1.reset
+  wire rcc.ahb2enb0  -> fmc.enable
+  wire rcc.ahb2rstb0  -> fmc.reset
 
   # Backup-domain write protection: PWR_DBPR.DBP unlocks RCC_BDCR.
   wire pwr.dbp -> rcc.dbp

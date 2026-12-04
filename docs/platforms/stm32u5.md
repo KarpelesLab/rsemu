@@ -125,6 +125,7 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
 | USART1–3, UART4/5, LPUART1 | `st.usart`, `variant = "u5"` | `TEACK`/`REACK`, the 8-deep FIFO mode, `PRESC`, `AUTOCR` |
 | TIM1/8 (advanced), TIM2–5 (TIM2/5 32-bit), TIM6/7 (basic), TIM15–17 | `st.tim`, `layout = "u5"` | the U5 register map with `CCR5`… `OR1` and `DCR`/`DMAR` at `0x3dc` |
 | GPDMA1 | `st.gpdma` | sixteen channels at `0x40020000`, direct or linked-list programming, `PAM` padding/truncation/packing, the exchanges, 2D addressing and repeated blocks on 12–15, link step mode, suspend/abort, a Secure and privileged state per channel; a beat per HCLK cycle; `req<n>` request inputs, though no peripheral here drives one yet. Triggers are not modelled |
+| FSMC | `st.fmc`, `variant = "u5"` | registers at `0x420D0400`, bank 1's NE1–NE4 at `0x60000000` forwarded into the `fmcbus` space, which is empty: a board fragment maps a panel (an `i8080` port) or an SRAM there. `FMCEN` gates it; timing costs nothing; the NAND bank is registers only |
 | IWDG, WWDG | `st.iwdg` `variant = "u5"`, `st.wwdg` | the four-bit prescaler and early wakeup; the three-bit `WDGTB` |
 | CRC | `st.crc`, `variant = "u5"` | |
 | RNG | `st.rng`, `variant = "u5"` | the `CONDRST` handshake; numbers from the board's `seed` |
@@ -144,6 +145,11 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
   and then touches a Secure USART1 and a Secure SRAM block from the
   Non-secure side: both read zero, the write is lost, and the TZIC flags and
   `GTZC_IRQn` are what the Secure side finds.
+- `tests/stm32u5_gpdma.rs` and `tests/stm32u5_fmc.rs` — always run: a
+  GPDMA1 memory-to-memory copy (and, on `stm32u585-tz`, the same copy
+  refused by MPCBB1 because the channel is Non-secure), and an 8080-style
+  command and pixel stored through bank 1 landing on the `fmcbus` pins with
+  `D/CX` on `A16`.
 - `tests/stm32u5_hal.rs` — **ST's own HAL**, built by
   `scripts/fetch-testdata.sh stm32u5-hal` from pinned commits with
   `arm-none-eabi-gcc` and our app in `tests/fixtures/stm32u5-hal/`. It runs
@@ -175,7 +181,7 @@ again while its own handler ran.
   `SCR`, tamper split out) and `st.rtc` is the F4/L4 one; unmapped rather than
   wrong.
 - **SYSCFG**, the ADCs, DACs, comparators, op-amps, I²C, SPI, OCTOSPI,
-  SDMMC, FDCAN, USB OTG, UCPD, SAI, MDF/ADF, DCMI, DMA2D, CORDIC, FMAC, FMC,
+  SDMMC, FDCAN, USB OTG, UCPD, SAI, MDF/ADF, DCMI, DMA2D, CORDIC, FMAC,
   LPTIMs, TSC, RAMCFG, and on the U585 AES/SAES/PKA/OTFDEC. Several have
   models in the tree for other families (`stm32.spi`, `stm32.octospi`,
   `stm32.sdmmc`, `st.i2c-v2`); placing them needs their U5 deltas checked first.

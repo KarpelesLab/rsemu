@@ -174,6 +174,11 @@ machine "stm32u585" {
   # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same
   # bus as the core.
   object gpdma1 "st.gpdma" { clock = hclk, space = mem, tzen = false }
+  # The FSMC (RM0456 §27): its registers at FMC_R_BASE and bank 1's four
+  # sub-banks at 0x60000000, forwarded into `fmcbus`, the pins. Nothing is
+  # soldered to them here; a board fragment maps a panel or an SRAM there.
+  space fmcbus { width = 28, unassigned = read-as-zeros }
+  object fmc "st.fmc" { variant = "u5", bus = "fmcbus" }
 
   # ---------------------------------------------------------------------
   # The map
@@ -219,6 +224,8 @@ machine "stm32u585" {
   map mem ahb2-base + 0x1c00   size 0x34  = gpioh
   map mem ahb2-base + 0x2000   size 0x34  = gpioi
   map mem ahb2-base + 0xa0400  size 0x330 = hash
+  map mem ahb2-base + 0xb0400  size 0x120 = fmc
+  map mem 0x60000000           size 256M  = fmc.bank1   # NE1-NE4
   map mem ahb2-base + 0xa0800  size 0x14  = rng
   map mem apb3-base + 0x2400   size 0x34  = lpuart1
   map mem ahb3-base + 0x0800   size 0x98  = pwr
@@ -262,6 +269,7 @@ machine "stm32u585" {
   wire tim15.irq     -> cpu.irq69   # TIM15
   wire tim16.irq     -> cpu.irq70   # TIM16
   wire tim17.irq     -> cpu.irq71   # TIM17
+  wire fmc.irq       -> cpu.irq75   # FMC
   wire gpdma1.irq8   -> cpu.irq80   # GPDMA1_Channel8
   wire gpdma1.irq9   -> cpu.irq81   # GPDMA1_Channel9
   wire gpdma1.irq10  -> cpu.irq82   # GPDMA1_Channel10
@@ -356,6 +364,8 @@ machine "stm32u585" {
   wire rcc.apb2rst18 -> tim17.reset
   wire rcc.apb3en6  -> lpuart1.enable
   wire rcc.apb3rst6  -> lpuart1.reset
+  wire rcc.ahb2enb0  -> fmc.enable
+  wire rcc.ahb2rstb0  -> fmc.reset
 
   # Backup-domain write protection: PWR_DBPR.DBP unlocks RCC_BDCR.
   wire pwr.dbp -> rcc.dbp
