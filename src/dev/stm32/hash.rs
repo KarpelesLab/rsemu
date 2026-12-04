@@ -633,6 +633,7 @@ fn compress_md5(h: &mut [u32; 8], block: &[u8; BLOCK_BYTES]) {
 
 /// Which family's `HASH` this instance is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// RM0090 §25: SHA-1 and MD5. `ALGO[1]` and `MDMAT` are not decoded.
     F4,

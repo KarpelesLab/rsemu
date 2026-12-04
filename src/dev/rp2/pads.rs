@@ -128,6 +128,7 @@ const DEBUG_PAD_RESET: u32 = 0x05a;
 
 /// Which pad register file this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// `PADS_BANK0`: the 48 user pads, `SWCLK` and `SWD`.
     Bank0,

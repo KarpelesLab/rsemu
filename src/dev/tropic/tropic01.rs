@@ -524,6 +524,7 @@ pub fn session_keys(dh1: &[u8; 32], dh2: &[u8; 32], dh3: &[u8; 32]) -> SessionKe
 
 /// What a handshake settles on (DS Table 15).
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct SessionKeys {
     /// Authenticates the handshake itself.
     pub kauth: [u8; 32],

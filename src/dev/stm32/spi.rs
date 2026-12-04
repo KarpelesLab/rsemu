@@ -472,6 +472,7 @@ pub mod pin {
 /// The module docs say why this is a property rather than a second class, and
 /// what each value costs a driver written for the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// RM0090 §28: one word each way, `CR1.DFF` picks eight or sixteen bits.
     /// F1, F2, F4, L1.

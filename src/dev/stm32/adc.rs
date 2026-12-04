@@ -387,6 +387,7 @@ const MAX_MV: u64 = 100_000;
 
 /// What a board says about the block: how many ADCs, and what is on the pins.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Config {
     /// How many of the three ADCs the part has, from ADC1 up.
     pub adcs: usize,

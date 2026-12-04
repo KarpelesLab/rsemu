@@ -717,6 +717,7 @@ impl Params {
 /// with, and this is which revision of the register map the vendor wrapped
 /// round it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Variant {
     /// The STM32F4's OTG_FS, from RM0090 §34 — the block this file was
     /// written from, and the default.

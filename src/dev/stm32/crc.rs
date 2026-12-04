@@ -169,6 +169,7 @@ fn reverse(value: u32, n: u32) -> u32 {
 
 /// Which block this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// The F1/F2/F4 block: a fixed CRC-32, word writes only.
     F4,

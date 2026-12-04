@@ -297,6 +297,7 @@ const HSSRR_MASK: u16 = HSSRR_SRE | 0x001f;
 /// A construction property, not something a guest can change: the FIFO depth,
 /// the trigger tables and the width of `SCFDR`'s counts are the silicon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// The SCIF: 16-stage FIFOs each way.
     Scif,

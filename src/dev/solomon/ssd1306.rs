@@ -206,6 +206,7 @@ const CONTROL_DC: u8 = 1 << 6;
 /// fourth part is a considered addition rather than a constant somebody drops
 /// in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[non_exhaustive]
 pub enum Variant {
     /// Solomon Systech SSD1306: 128 columns of GDDRAM, all three addressing
     /// modes, the scroll commands.
@@ -338,6 +339,7 @@ impl AddrMode {
 /// decision made with the `BS1`/`BS2` strapping pins at assembly time (§8.1,
 /// Table 8-1) and the part cannot change it at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Interface {
     /// 4-wire SPI: eight-bit words and a `D/C̅` pin (§8.1.3).
     #[default]

@@ -431,6 +431,7 @@ fn exec_us(op: u8) -> u64 {
 
 /// Which member of the family this object is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Part {
     /// The ATECC508A (DS20005927).
     Ecc508a,
@@ -524,6 +525,7 @@ impl Power {
 /// whatever this says — see the module docs — so the property decides what a
 /// `Read` of the configuration zone reports and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Interface {
     /// Two wires and an address (§7.1). `I2C_Enable` bit 0 set.
     #[default]

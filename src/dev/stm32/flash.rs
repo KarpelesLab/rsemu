@@ -470,6 +470,7 @@ const PDKEY2: u32 = 0xFAFB_FCFD;
 
 /// Which family's register map and erase geometry this instance has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// RM0090 §3.7: sector-based erase with **unequal** sectors, `PSIZE`
     /// programming parallelism, `OPTCR`/`OPTCR1`.

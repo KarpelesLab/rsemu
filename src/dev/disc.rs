@@ -141,6 +141,7 @@ pub const LEAD_OUT_TRACK: u8 = 0xaa;
 
 /// How the sectors of an image are laid out in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Layout {
     /// 2048 bytes a sector: user data only, which is what an ISO image is.
     UserData,

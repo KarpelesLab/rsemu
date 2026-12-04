@@ -447,6 +447,7 @@ const BANK3: usize = 1;
 
 /// Which family's register file this is. See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Variant {
     /// STM32L47x/L48x FSMC (RM0351 §16).
     #[default]

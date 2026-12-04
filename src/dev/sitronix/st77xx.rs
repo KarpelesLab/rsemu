@@ -276,6 +276,7 @@ pub const COLMOD_18BIT: u8 = 0x66;
 /// command set is the same MIPI DCS numbering on all of them, which is why one
 /// file covers the lot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[non_exhaustive]
 pub enum Variant {
     /// ST7789 / ST7789V: 240 × 320 × 18 bits (§8.7).
     #[default]
@@ -342,6 +343,7 @@ impl Variant {
 
 /// Which interface the board strapped with the IM pins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Interface {
     /// 4-line SPI: eight-bit words and a `D/CX` pin (§9.1).
     #[default]
@@ -415,6 +417,7 @@ pub mod pin {
 
 /// Everything the command set sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Registers {
     /// `2Ah`: the inclusive column window.
     pub column: (u16, u16),

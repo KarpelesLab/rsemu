@@ -27,6 +27,7 @@ use core::fmt;
 
 /// Why an ELF file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ElfError {
     /// The file does not start with `\x7fELF`.
     NotElf,

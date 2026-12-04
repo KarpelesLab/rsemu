@@ -226,6 +226,7 @@ const NSCR_RESET: u32 = NSCR_MASK;
 
 /// Which register file the block has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Variant {
     /// `CR`, `SR`, `DR` — the F4, and with `ced` the L4/G4/H7/WB.
     #[default]

@@ -383,6 +383,7 @@ pub mod pin {
 /// in the factory `ENDAx` values, and in nothing else (Table 6, Table 79,
 /// Table 83).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Density {
     /// ST25DV04K: 4 Kbit, 512 bytes, 128 blocks.
     K4,

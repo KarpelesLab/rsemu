@@ -52,6 +52,7 @@ use core::fmt;
 /// three parts differ in their opcode matrix and in a handful of bus and
 /// arithmetic behaviours, and one binary has to be able to run all three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum Variant {
     /// The original NMOS MOS 6502, undocumented opcodes and all.
     #[default]

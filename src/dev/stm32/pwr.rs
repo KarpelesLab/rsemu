@@ -373,14 +373,8 @@ pub const DBP_PIN: &str = "dbp";
 
 /// Which family's register map this instance has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
-    /// RM0033's `CR`/`CSR` on an F205/207/215/217: the F4's two registers
-    /// before voltage scaling. `CR` is `FPDS`, `DBP`, `PLS`, `PVDE`, the two
-    /// clear bits and `PDDS`/`LPDS` — bits 31:10 "Reserved, always read as
-    /// 0", and "Reset value: 0x0000 0000" (§4.4.1) — and `CSR` has `BRE`,
-    /// `EWUP`, `BRR`, `PVDO`, `SBF` and `WUF` and no `VOSRDY` (§4.4.2). A
-    /// regulator with one scale has nothing to wait for.
-    F2,
     /// RM0090's `CR`/`CSR` as an F405/407 has them: `VOS` is the single bit 14
     /// and there is no over-drive.
     F4,
@@ -405,6 +399,13 @@ pub enum Variant {
     /// the once-only supply configuration, `CPUCR`, `D3CR` and the wake-up
     /// registers.
     H7,
+    /// RM0033's `CR`/`CSR` on an F205/207/215/217: the F4's two registers
+    /// before voltage scaling. `CR` is `FPDS`, `DBP`, `PLS`, `PVDE`, the two
+    /// clear bits and `PDDS`/`LPDS` — bits 31:10 "Reserved, always read as
+    /// 0", and "Reset value: 0x0000 0000" (§4.4.1) — and `CSR` has `BRE`,
+    /// `EWUP`, `BRR`, `PVDO`, `SBF` and `WUF` and no `VOSRDY` (§4.4.2). A
+    /// regulator with one scale has nothing to wait for.
+    F2,
 }
 
 impl Variant {

@@ -285,6 +285,7 @@ const WRITE_MASK_U5: [u32; MAX_WORDS] = [
 
 /// Which register file the block has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Variant {
     /// RM0090's F2/F4/F7 block at `0xE004_2000`.
     #[default]

@@ -176,6 +176,7 @@ const CMDADDR_MASK: u32 = 0xffff_fff0;
 
 /// Which of the two cache controllers this instance is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// The instruction cache, `ICACHE_TypeDef`.
     Icache,

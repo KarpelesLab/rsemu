@@ -432,6 +432,7 @@ pub const MAX_LINES: u16 = 1024;
 ///
 /// A closed set, so a real enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Revision {
     /// The original 8362.
     Ocs,

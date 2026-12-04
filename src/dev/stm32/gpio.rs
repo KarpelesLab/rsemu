@@ -219,6 +219,7 @@ const SECCFGR_RESET: u32 = 0xffff;
 
 /// Which register file the port has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Variant {
     /// The F4/F7 port: ten registers, up to `AFRH`.
     #[default]

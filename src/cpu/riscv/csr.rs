@@ -1113,6 +1113,7 @@ impl Extensions {
 /// taken out — which WARL bits hold a value, what the identification
 /// registers read, how the PMP is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Part {
     /// No particular processor: the choices the specification leaves open are
     /// made the way this core has always made them.

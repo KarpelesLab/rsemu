@@ -452,6 +452,7 @@ pub mod pin {
 
 /// The parameters of one setup command the model only stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Kept {
     /// The first eight parameter bytes of the last time it was sent.
     pub bytes: [u8; 8],
@@ -461,6 +462,7 @@ pub struct Kept {
 
 /// Everything a reset returns to its default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Registers {
     /// `11h`: the data entry mode.
     pub entry: u8,

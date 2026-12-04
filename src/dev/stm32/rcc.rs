@@ -740,28 +740,14 @@ impl Clocks {
 
 /// Which family's register map this instance has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
-    /// RM0033's F2 map, for the STM32F205/207/215/217: the F4's registers,
-    /// bit for bit, behaving as the F4's do, with three differences that are
-    /// the F2's and not a model's choice. `AHB1ENR` resets to zero — there
-    /// is no CCM data RAM, so no `CCMDATARAMEN` set out of reset (RM0033
-    /// §5.3.10, "Reset value: 0x0000 0000"); `CR` has no `PLLSAI`, so bit 28
-    /// is reserved and produces no ready bit (§5.3.1); and the block ends
-    /// with `PLLI2SCFGR` at `+0x84`, which resets to `0x2000_3000`
-    /// (§5.3.23) — there is no `DCKCFGR`.
-    F2,
     /// RM0090's F4 map: `PLLCFGR` at `+0x04`, `BDCR` at `+0x70`.
     F4,
     /// RM0351's L4 map: `ICSCR` at `+0x04`, `PLLCFGR` at `+0x0c`, `BDCR` at
     /// `+0x90`, and an MSI the F4 does not have. The STM32L47x/L48x reset
     /// values.
     L4,
-    /// RM0351's L4 map as the STM32L49x/L4Ax has it: the `L4`'s, plus the
-    /// HSI48 in `CRRCR` (`+0x98`) and that line's own reset values.
-    L49,
-    /// RM0432's STM32L4+ map: the `L49`'s, with a four-bit `PLLM`, the L4+
-    /// reset values, and `DLYCFGR` at `+0xa4`.
-    L4Plus,
     /// RM0456's U5 map: `CFGR1`…`CFGR3`, three PLLs each with a `CFGR`, a
     /// `DIVR` and a `FRACR`, split `AHB2`/`APB1` enable words, an APB3, and
     /// the LSI moved into `BDCR` at `+0xf0`.
@@ -779,6 +765,21 @@ pub enum Variant {
     /// PLLs behind `PLLCKSELR`, a three-bit `SW`, the reset flags in `RSR`,
     /// and the `C1_` alias of the gate banks at `+0x130`.
     H7,
+    /// RM0033's F2 map, for the STM32F205/207/215/217: the F4's registers,
+    /// bit for bit, behaving as the F4's do, with three differences that are
+    /// the F2's and not a model's choice. `AHB1ENR` resets to zero — there
+    /// is no CCM data RAM, so no `CCMDATARAMEN` set out of reset (RM0033
+    /// §5.3.10, "Reset value: 0x0000 0000"); `CR` has no `PLLSAI`, so bit 28
+    /// is reserved and produces no ready bit (§5.3.1); and the block ends
+    /// with `PLLI2SCFGR` at `+0x84`, which resets to `0x2000_3000`
+    /// (§5.3.23) — there is no `DCKCFGR`.
+    F2,
+    /// RM0351's L4 map as the STM32L49x/L4Ax has it: the `L4`'s, plus the
+    /// HSI48 in `CRRCR` (`+0x98`) and that line's own reset values.
+    L49,
+    /// RM0432's STM32L4+ map: the `L49`'s, with a four-bit `PLLM`, the L4+
+    /// reset values, and `DLYCFGR` at `+0xa4`.
+    L4Plus,
 }
 
 impl Variant {
@@ -2257,6 +2258,7 @@ static H7: Layout = Layout {
 /// file declares for the same crystal, and nothing checks that today — see the
 /// module documentation on the missing clock-control seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Frequencies {
     /// The external high-speed crystal, in hertz.
     pub hse: u64,

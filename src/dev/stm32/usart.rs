@@ -431,6 +431,7 @@ const THRESHOLDS: [usize; 6] = [1, 2, 4, 6, 7, 8];
 
 /// Which register layout this instance has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// The F1/F2/F4 map: `SR` at `+0x00` and one `DR` at `+0x04`.
     F4,

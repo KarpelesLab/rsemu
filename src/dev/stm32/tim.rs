@@ -291,6 +291,7 @@ const INTERNAL_EXT: u64 = 0x1_0000;
 
 /// Which register map the block has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Layout {
     /// The F4/F7/L4 map: `DCR`/`DMAR` at `0x48`/`0x4C`, `OR1`/`OR2`.
     #[default]
@@ -605,6 +606,7 @@ const OFF_OR2: u64 = 0x60;
 
 /// Which subset of the block an instance is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// `TIM6`/`TIM7`: a counter and an update interrupt, nothing else.
     Basic,

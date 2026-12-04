@@ -171,6 +171,7 @@ pub const IRQ_PIN: &str = "irq";
 
 /// Which register file the watchdog has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Variant {
     /// `KR`, `PR`, `RLR`, `SR`, and `WINR` where `window` says so.
     #[default]

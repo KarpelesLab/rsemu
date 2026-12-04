@@ -386,6 +386,7 @@ impl Filter {
 
 /// Everything the modelled commands set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Registers {
     /// `2Ah`: the inclusive column window.
     pub column: (u16, u16),

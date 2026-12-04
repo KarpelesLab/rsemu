@@ -33,6 +33,7 @@ pub const EM_MIPS: u16 = 8;
 
 /// Why an ELF file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ElfError {
     /// The file does not start with `\x7fELF`.
     NotElf,

@@ -320,6 +320,7 @@ const EV_C2: u8 = 1 << 1;
 
 /// Which register map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// RM0090 §12.3 / RM0351 §13.5: `IMR`/`EMR`/`RTSR`/`FTSR`/`SWIER`/`PR`
     /// per bank, the mux in `st.syscfg`.

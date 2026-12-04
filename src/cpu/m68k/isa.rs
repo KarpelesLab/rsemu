@@ -74,6 +74,7 @@ use core::fmt;
 /// Exhaustive on purpose — every place that asks "which processor" should be
 /// made to answer again when a 68030 arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[non_exhaustive]
 pub enum Model {
     /// The MC68000: 24 address pins, a 16-bit bus, the group-0 frame without a
     /// format word.

@@ -327,6 +327,7 @@ const FWDIS_PIN: &str = "fwdis";
 
 /// Which family's `SYSCFG` this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// The F2/F4 block: `MEMRMP`, `PMC`, `EXTICR`, `CMPCR`.
     F4,

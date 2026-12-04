@@ -82,6 +82,7 @@ use crate::dev::amiga::denise::Raster;
 /// A closed set, so a real enum: two chip revisions, and the property that
 /// names them is validated against exactly these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Revision {
     /// An original chip-set part: 8361/8367 or the A500's 8370/8371.
     Ocs,

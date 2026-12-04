@@ -282,6 +282,7 @@ const MAX_BEATS_PER_RUN: u64 = 4096;
 
 /// Which register face an instance wears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// RM0090 §10: eight streams, `LISR`/`HISR`, `SxCR`, a FIFO.
     Stream,
