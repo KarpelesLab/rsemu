@@ -193,9 +193,21 @@
 //! symmetrical"). So a glitch on SDA under a high clock is no START, and on
 //! SCL no extra bit. The filtered edge is an event of this block's own,
 //! and the bus monitor of a block whose slave is enabled sees the filtered
-//! lines too. A master alone takes edges as they come, keeping the START's
-//! instant (above); its own sampling needs no filter, its high time already
-//! counting `SPKLEN + 7` (§12.2.14.1).
+//! lines too. The filters are the input path's, not the slave's — the
+//! DW_apb_i2c databook filters "both SDA and SCL lines" for the master's
+//! contention and START/STOP detection as well — so a master whose slave
+//! is disabled hears somebody else's START and STOP through them too, a
+//! glitch being neither. Only while it plays a command of its own does a
+//! master alone take the lines as they come: it knows what it drives, and
+//! its sampling needs no filter, its high time already counting
+//! `SPKLEN + 7` (§12.2.14.1).
+//!
+//! **Arbitration on the slave's side.** A slave transmitter sending a one
+//! that reads a zero back as the clock rises has lost the bus to another
+//! transmitter: `TX_ABRT` with `ABRT_SLV_ARBLOST` and `ARB_LOST`
+//! (`IC_TX_ABRT_SOURCE` bits 14 and 12), and it lets go of both lines for
+//! the rest of the transfer. Any transmit abort, master's or slave's,
+//! flushes both FIFOs (`IC_RAW_INTR_STAT.TX_ABRT`, `IC_RXFLR`).
 //!
 //! **The slave's timing.** It moves SDA `IC_SDA_TX_HOLD` cycles after SCL
 //! fell on the pins, at least seven — "the minimum hold time ... seven
@@ -213,21 +225,51 @@
 //!
 //! `IC_CON`, `IC_SAR`, the four `HCNT`/`LCNT` registers, `IC_SDA_HOLD`,
 //! `IC_SDA_SETUP` and `IC_FS_SPKLEN` accept a write only while
-//! `IC_ENABLE.ENABLE` is clear, as the datasheet says of each;
-//! `IC_TAR` accepts one at any time, which its note allows. Clearing `ENABLE`
-//! flushes both FIFOs, clears `RX_UNDER`, `RX_OVER`, `TX_OVER`, `ACTIVITY`
-//! and `TX_FLUSH_CNT`, and generates **no STOP**: pico-sdk disables the block
-//! to change `IC_TAR` between a `nostop` write and the read that follows, and
-//! the target sees a repeated START. A clock the master was holding low is
-//! let go at the end of its low time (`LCNT + 1` after it fell), not at the
-//! write: a slave lets go of its acknowledge within that time, and the next
-//! START must find SDA high. `IC_RX_TL` and `IC_TX_TL` saturate at 15.
+//! `IC_ENABLE.ENABLE` is clear, as the datasheet says of each, and
+//! `IC_SLV_DATA_NACK_ONLY` only while it is clear and the slave idle. A
+//! write the hardware corrects is corrected: an `HCNT` below 6 becomes 6,
+//! an `LCNT` below 8 becomes 8, and `IC_CON.SPEED` 0 or 3 (high speed,
+//! which this configuration lacks) becomes 2, `IC_MAX_SPEED_MODE`. `IC_TAR`
+//! takes a write while disabled, or enabled as a master not engaged in a
+//! transfer (the DW_apb_i2c databook's dynamic-update conditions, less the
+//! empty TX FIFO the datasheet's note waives). `IC_RX_TL` and `IC_TX_TL`
+//! saturate at 15.
+//!
+//! **Disabling** (§12.2.10.3, the `IC_ENABLE.ENABLE` field, and the
+//! DW_apb_i2c databook's `ic_en` signal and "Registers and Field
+//! Descriptions"). Clearing `ENABLE` flushes both FIFOs and holds them in
+//! reset, drops `RX_FULL` and clears `TX_FLUSH_CNT` at once; it stops
+//! nothing else, and generates **no STOP**:
+//!
+//! * a master finishes the command it is on — the byte goes out, or comes
+//!   in NACKed — and then, if the command asked for a STOP, issues it and is
+//!   idle; if not, it holds SCL low, active, for as long as it stays
+//!   disabled. Enabled again, its next command begins with a repeated
+//!   START. That is what pico-sdk relies on when it disables the block to
+//!   change `IC_TAR` between a `nostop` write and the read that follows;
+//! * a slave sees its transfer through to the next acknowledge and refuses
+//!   it: an address coming in, or a write's next byte, is NACKed
+//!   (`IC_ENABLE_STATUS.SLV_DISABLED_WHILE_BUSY`, and `SLV_RX_DATA_LOST` once
+//!   the data phase had begun); a transmitter sends no byte more; a clock
+//!   held for room in the RX FIFO or for `RD_REQ` is let go;
+//! * `IC_ENABLE_STATUS.IC_EN` — the core's `ic_en` — reads one until both
+//!   are idle, and `TX_EMPTY` reads one with it ("provided there is
+//!   activity in the master or slave state machines"). When it falls,
+//!   `RX_UNDER`, `RX_OVER`, `TX_OVER`, `ACTIVITY` and `GEN_CALL` clear,
+//!   each of which "keeps its level until the master or slave state
+//!   machines go into idle". With `ENABLE` set, bits 2:1 read zero.
 //!
 //! The `IC_CLR_*` registers clear on read and read zero; a read with
 //! [`MemAttrs::debug`] clears nothing, and neither does the read half of an
-//! alias write. `IC_COMP_PARAM_1` reads zero, `IC_COMP_VERSION`
+//! alias write. `IC_CLR_ACTIVITY` leaves `ACTIVITY` set while the block is
+//! still active; `IC_CLR_INTR` clears it regardless (Table 1107 — the
+//! DW_apb_i2c databook's Table 12 has `ACTIVITY` cleared by hardware alone;
+//! the datasheet wins). `IC_COMP_PARAM_1` reads zero, `IC_COMP_VERSION`
 //! `0x3230312a` and `IC_COMP_TYPE` `0x44570140`, as the RP2350 listing gives
-//! them. Offsets not named in the listing read zero and ignore writes.
+//! them. Offsets not named in the listing read zero and ignore writes —
+//! among them the high-speed registers `IC_HS_MADDR`, `IC_HS_SCL_HCNT` and
+//! `IC_HS_SCL_LCNT` (0x0c, 0x24, 0x28), which a configuration without high
+//! speed does not have; nor is any `ABRT_HS_*` source ever set.
 //!
 //! # Interrupts and DMA requests
 //!
@@ -243,20 +285,29 @@
 //!   a read inside the call that asks, and this block's answer is whatever
 //!   its interrupt handler writes later. Two controllers talk only over
 //!   wired pins.
-//! * `IC_SDA_RX_HOLD`, which is storage. The spike filters are in the path
-//!   only while the slave is enabled: a master alone takes edges as they
-//!   come, so to its bus monitor a glitch is a START or a STOP.
-//!   A pulse longer than `IC_FS_SPKLEN` but shorter than the input path is
-//!   passed when it ends, up to two cycles early. A level whose instant
-//!   nobody gave — two moves presented at one tick, as two `GPIO_OUT`
-//!   writes in one scheduling round are — is passed rather than judged a
-//!   spike.
-//! * After losing arbitration in the address, a DW_apb_i2c addressed by
-//!   the winner switches to its slave; here the slave half answers only if
-//!   it was enabled.
-//! * Clearing `ENABLE` mid-command ends the command there rather than at the
-//!   end of its byte; §12.2.10.1.1's false START after an enable is not
-//!   taken.
+//! * `IC_SDA_RX_HOLD`, which is storage: neither the datasheet nor the
+//!   DW_apb_i2c databook (v1.08a, which predates the register) says how far
+//!   it moves the receiver's view of SDA. A pulse longer than
+//!   `IC_FS_SPKLEN` but shorter than the input path is passed when it ends,
+//!   up to two cycles early. A level whose instant nobody gave — two moves
+//!   presented at one tick, as two `GPIO_OUT` writes in one scheduling round
+//!   are — is passed rather than judged a spike.
+//! * When `TX_EMPTY` rises against SCL with `TX_EMPTY_CTRL` set: "the
+//!   transmission of the address/data from the internal shift register ...
+//!   is completed" is taken as the command's last bus event, its STOP
+//!   included on an unobserved bus; the databook predates the bit.
+//! * A master that loses arbitration does not turn into the winner's slave
+//!   unless its slave half was already enabled — which is what the
+//!   datasheet describes (§12.2.10: never master and slave at once;
+//!   `IC_CON.IC_SLAVE_DISABLE`: a slave-disabled block "does not perform any
+//!   action that requires a slave"). The databook agrees, and documents no
+//!   switch either.
+//! * The databook's idle detector (a bus is free once SCL has been high for
+//!   `HCNT + 10` cycles) is not modelled: a STOP frees the bus once it is
+//!   through the input filter. Enabling and disabling take effect at once,
+//!   not two `ic_clk` later. §12.2.10.1.1's false START after an enable is
+//!   not taken. A master whose `MASTER_MODE` is cleared while it holds a
+//!   bus open keeps holding it.
 //!
 //! # The `RESETS` line
 //!
@@ -271,7 +322,12 @@
 //!
 //! Sources: the RP2350 datasheet §12.2, which is the DW_apb_i2c databook's
 //! register description for this configuration, and §2.1.3 for the
-//! interposer; NXP UM10204 through [`crate::bus::i2c`]; pico-sdk
+//! interposer; Synopsys's DW_apb_i2c Databook v1.08a (owner-supplied, not
+//! in this repository) for what the datasheet leaves open — disabling
+//! ("Disabling DW_apb_i2c", the `ic_en` signal, the introduction to
+//! "Registers and Field Descriptions"), the input filters, the dynamic
+//! `IC_TAR` update — with the datasheet winning where the two disagree
+//! (named where it happens); NXP UM10204 through [`crate::bus::i2c`]; pico-sdk
 //! `hardware/regs/i2c.h` and `hardware_i2c/i2c.c` (BSD-3-Clause) for reset
 //! values and for what firmware polls. No emulator source of any licence was
 //! consulted.
@@ -315,7 +371,10 @@ const CLASS_NAME: &str = "rp.i2c";
 /// 5: a command has room for ten items (the START byte); the instant the
 /// bus went busy, the spike filters, and the slave's timed lines follow the
 /// slave.
-const STATE_VERSION: u32 = 5;
+/// 6: a disabled master no longer lets go of a held clock on a timer, so
+/// that tick is gone; the slave's "a data byte arrived" flag is gone too,
+/// `SLV_RX_DATA_LOST` following its phase.
+const STATE_VERSION: u32 = 6;
 
 /// The name of the interrupt output, `ic_intr`.
 pub const IRQ_PIN: &str = "irq";
@@ -380,6 +439,13 @@ const CON_TX_EMPTY_CTRL: u32 = 1 << 8;
 /// `IC_CON`'s writable bits; `STOP_DET_IF_MASTER_ACTIVE` is read-only zero.
 const CON_MASK: u32 = 0x3ff;
 const CON_RESET: u32 = 0x65;
+/// `IC_CON.SPEED`: this configuration's `IC_MAX_SPEED_MODE`, fast (§12.2.2),
+/// which hardware writes in place of 0 or of high speed.
+const CON_SPEED_MASK: u32 = 3 << CON_SPEED_SHIFT;
+const CON_SPEED_FAST: u32 = 2 << CON_SPEED_SHIFT;
+/// The least `*_HCNT` and `*_LCNT` hold: a smaller write becomes this.
+const HCNT_MIN: u32 = 6;
+const LCNT_MIN: u32 = 8;
 
 const TAR_GC_OR_START: u32 = 1 << 10;
 const TAR_SPECIAL: u32 = 1 << 11;
@@ -407,8 +473,12 @@ const INT_MASK: u32 = 0x1fff;
 /// The bits that latch until software clears them; `RX_FULL` and `TX_EMPTY`
 /// are levels.
 const INT_LATCHED: u32 = INT_MASK & !(INT_RX_FULL | INT_TX_EMPTY);
-/// What clearing `IC_ENABLE.ENABLE` clears.
-const INT_CLEARED_BY_DISABLE: u32 = INT_RX_UNDER | INT_RX_OVER | INT_TX_OVER | INT_ACTIVITY;
+/// What `ic_en` falling clears — once the block, disabled, has gone idle
+/// (`IC_RAW_INTR_STAT`: each of these "keeps its level until the master or
+/// slave state machines go into idle"; `GEN_CALL` "stays set until ...
+/// disabling").
+const INT_CLEARED_BY_DISABLE: u32 =
+    INT_RX_UNDER | INT_RX_OVER | INT_TX_OVER | INT_ACTIVITY | INT_GEN_CALL;
 const INTR_MASK_RESET: u32 = 0x8ff;
 
 const ENABLE_ENABLE: u32 = 1 << 0;
@@ -437,6 +507,7 @@ const ABRT_SBYTE_NORSTRT: u32 = 1 << 9;
 const ABRT_10B_RD_NORSTRT: u32 = 1 << 10;
 const ABRT_ARB_LOST: u32 = 1 << 12;
 const ABRT_SLVFLUSH_TXFIFO: u32 = 1 << 13;
+const ABRT_SLV_ARBLOST: u32 = 1 << 14;
 const ABRT_SLVRD_INTX: u32 = 1 << 15;
 const ABRT_USER_ABRT: u32 = 1 << 16;
 const ABRT_FLUSH_CNT_SHIFT: u32 = 23;
@@ -634,8 +705,6 @@ struct Slave {
     ten_matched: bool,
     /// The master acknowledged the byte just sent.
     acked: bool,
-    /// At least one data byte arrived in this transfer.
-    got_data: bool,
     /// What the slave means to pull low.
     sda_low: bool,
     scl_low: bool,
@@ -671,7 +740,6 @@ impl Slave {
         ten_second: false,
         ten_matched: false,
         acked: false,
-        got_data: false,
         sda_low: false,
         scl_low: false,
         sda_pin: false,
@@ -687,6 +755,17 @@ impl Slave {
     /// Whether the state machine is away from idle.
     fn active(&self) -> bool {
         !matches!(self.phase, SlavePhase::Idle | SlavePhase::Ignore)
+    }
+
+    /// Whether it is taking in an address, or the bytes of a write — what
+    /// a disable turns into a NACK (`IC_ENABLE_STATUS.SLV_DISABLED_WHILE_BUSY`,
+    /// cases (a) and (b)).
+    fn receiving(&self) -> bool {
+        match self.phase {
+            SlavePhase::Addr | SlavePhase::AddrAck => true,
+            SlavePhase::Rx | SlavePhase::RxAck => !self.read,
+            _ => false,
+        }
     }
 
     /// Let go of both lines and forget the transfer, keeping what the lines
@@ -815,9 +894,6 @@ struct State {
     sda_out: bool,
     /// The tick the master last pulled SCL low on.
     scl_t0: u64,
-    /// A disabled master still holding SCL lets it go on this tick, the end
-    /// of its low time; [`NEVER`] otherwise.
-    scl_release: u64,
     /// Somebody else's START has been seen on the lines and no STOP since.
     bus_busy: bool,
     /// The tick that START happened on: a master whose own START falls
@@ -869,7 +945,6 @@ impl State {
             scl_out: true,
             sda_out: true,
             scl_t0: 0,
-            scl_release: NEVER,
             bus_busy: false,
             busy_at: 0,
             filter: [Filter::IDLE; 2],
@@ -951,14 +1026,37 @@ impl State {
         self.tar & (TAR_SPECIAL | TAR_GC_OR_START) == TAR_SPECIAL | TAR_GC_OR_START
     }
 
-    /// Enabled, with the slave half not disabled.
+    /// The slave half not disabled, and the block enabled — or disabled
+    /// in the middle of a transfer it is still seeing out.
     fn slave_on(&self) -> bool {
-        self.enabled() && self.con & CON_SLAVE_DISABLE == 0
+        self.con & CON_SLAVE_DISABLE == 0 && (self.enabled() || self.slave.active())
     }
 
-    /// Whether the master state machine is away from idle.
+    /// Whether the master state machine is away from idle: a command on
+    /// the bus, or a transfer left open — the master holding the clock low
+    /// until the next command (§12.2.7.1).
     fn master_active(&self) -> bool {
-        self.flight.is_some() || (self.open && !self.need_start)
+        self.flight.is_some() || self.open
+    }
+
+    /// The core's `ic_en`, which `IC_ENABLE_STATUS.IC_EN` reads: set with
+    /// `IC_ENABLE.ENABLE`, and falling only once both state machines are
+    /// idle. A master disabled mid-command finishes the command — "always
+    /// finishes its current transfer before turning off ic_en" (DW_apb_i2c
+    /// databook, signal `ic_en`) — and one disabled while it holds the bus
+    /// for a command without STOP "continues to remain active, holding the
+    /// SCL line low" (§12.2.10.3), until it is enabled again or reset.
+    fn ic_en(&self) -> bool {
+        self.enabled() || self.master_active() || self.slave.active()
+    }
+
+    /// Clear what `ic_en` falling clears, once it has. Idempotent: a
+    /// disabled, idle block sets none of those bits.
+    fn settle_en(&mut self) {
+        if !self.ic_en() {
+            self.raw &= !INT_CLEARED_BY_DISABLE;
+            self.bus_busy = false;
+        }
     }
 
     fn raw_intr(&self) -> u32 {
@@ -974,6 +1072,11 @@ impl State {
             if self.tx.len() <= self.tx_tl as usize && shifted {
                 raw |= INT_TX_EMPTY;
             }
+        } else if self.ic_en() {
+            // "The TX FIFO looks like it has no data within it, so this bit
+            // is set to 1, provided there is activity in the master or slave
+            // state machines" (IC_RAW_INTR_STAT.TX_EMPTY).
+            raw |= INT_TX_EMPTY;
         }
         raw
     }
@@ -1033,8 +1136,12 @@ impl State {
         }
     }
 
-    /// A byte a read command received, into the RX FIFO.
+    /// A byte a read command received, into the RX FIFO — which, the block
+    /// disabled, is held in reset and takes nothing.
     fn receive(&mut self, byte: u8) {
+        if !self.enabled() {
+            return;
+        }
         if self.rx.len() < FIFO_DEPTH {
             let first = if core::mem::take(&mut self.first_rx) {
                 DATA_FIRST
@@ -1148,6 +1255,8 @@ impl State {
             }
         } else {
             self.chain_at = None;
+            // A disabled master that has just finished its command is idle.
+            self.settle_en();
             return None;
         };
         self.flight = Some(Flight {
@@ -1165,56 +1274,38 @@ impl State {
         Some(plan)
     }
 
-    /// `IC_ENABLE.ENABLE` fell.
+    /// `IC_ENABLE.ENABLE` fell (§12.2.10.3; the `IC_ENABLE.ENABLE` field;
+    /// DW_apb_i2c databook, "Registers and Field Descriptions" and signal
+    /// `ic_en`). Both FIFOs are flushed and held in reset, `RX_FULL` drops
+    /// with them, and `TX_FLUSH_CNT` clears — at once. Nothing else stops
+    /// here: a master finishes the command it is on (a read's byte is
+    /// NACKed, a STOP goes out only if the command asked for one), and a
+    /// slave sees its transfer through to the next acknowledge, which it
+    /// refuses. The interrupts that wait for idle clear when `ic_en` falls
+    /// ([`State::settle_en`]).
     fn disable(&mut self) {
-        if let Some(flight) = self.flight {
-            if let Some(outcome) = flight.outcome {
-                // The command in flight ends here; what it received is
-                // flushed with the FIFO.
-                self.complete(flight, Outcome { rx: None, ..outcome });
-                self.chain_at = None;
-            } else if let Some(wire) = flight.wire {
-                // Abandoned where the lines have it. Whether a START went
-                // out is what the next command has to know.
-                self.open = wire.out.open;
-                self.open_read = wire.out.read;
-                self.flight = None;
-            }
-        }
-        // The output stages are off: both lines are let go, SDA first, so
-        // that nothing downstream takes it for a STOP — but a clock the
-        // master was holding low only once its low time is up, as at the
-        // end of any low period (§12.2.14.1): a slave that acknowledged the
-        // last byte lets SDA go inside that time, and a START made sooner
-        // would find it still low.
-        if !self.scl_out {
-            self.scl_release = self.scl_t0.saturating_add(self.low_ticks());
-        }
-        self.sda_out = true;
-        self.bus_busy = false;
-        if self.slave.active() {
-            self.enable_status |= ENSTAT_SLV_DISABLED_WHILE_BUSY;
-            if self.slave.got_data && !self.slave.read {
-                self.enable_status |= ENSTAT_SLV_RX_DATA_LOST;
-            }
-        }
-        self.slave.release(SlavePhase::Idle);
-        self.slave.sda_pin = false;
-        self.slave.scl_pin = false;
-        self.slave.sda_at = NEVER;
-        self.slave.scl_at = NEVER;
-        for (filter, level) in self.filter.iter_mut().zip([self.slave.scl, self.slave.sda]) {
-            *filter = Filter {
-                raw: level,
-                since: NEVER,
-            };
-        }
         self.tx.clear();
         self.rx.clear();
-        self.raw &= !INT_CLEARED_BY_DISABLE;
         self.abrt_source &= ABRT_SOURCES;
         self.abort_req = false;
         self.first_rx = false;
+        // IC_ENABLE_STATUS, cases (a) and (b): an address or a write's data
+        // coming in will be NACKed; "the data phase of the I2C transfer has
+        // been entered" is a received byte lost.
+        if self.slave_on() && self.slave.receiving() {
+            self.enable_status |= ENSTAT_SLV_DISABLED_WHILE_BUSY;
+            if matches!(self.slave.phase, SlavePhase::Rx | SlavePhase::RxAck) {
+                self.enable_status |= ENSTAT_SLV_RX_DATA_LOST;
+            }
+        }
+        match self.slave.hold {
+            // A byte waiting for room in a FIFO now held in reset is the one
+            // refused; a read request waiting for a byte nobody can now
+            // write is given none. Either way the clock goes.
+            HOLD_RX | HOLD_TX => self.slave.release(SlavePhase::Ignore),
+            _ => {}
+        }
+        self.settle_en();
     }
 
     /// Play the command in flight on the lines as far as it goes at `now`,
@@ -1230,8 +1321,10 @@ impl State {
         let Some(mut w) = flight.wire else {
             return 0;
         };
-        // The command has the clock now.
-        self.scl_release = NEVER;
+        // Disabled, there is no next command to wait for: the byte in hand
+        // is the last, and "does not acknowledge the transfer" (the
+        // `IC_ENABLE.ENABLE` field).
+        let next_due = self.enabled() && !self.abort_req;
         let mut result = 0;
         loop {
             if w.idx >= w.len {
@@ -1272,7 +1365,7 @@ impl State {
                 && w.phase == PH_SDA
                 && w.at <= now
                 && self.tx.is_empty()
-                && !self.abort_req
+                && next_due
             {
                 // The byte is in; the acknowledge waits for the next
                 // command, and so does the clock.
@@ -1283,7 +1376,7 @@ impl State {
                 w.at = NEVER;
             }
             if w.phase == PH_HOLD {
-                if self.tx.is_empty() && !self.abort_req {
+                if self.tx.is_empty() && next_due {
                     break;
                 }
                 w.phase = PH_SDA;
@@ -1296,7 +1389,7 @@ impl State {
             {
                 // Another read without RESTART goes on with this target;
                 // anything else ends the read with a NACK.
-                let ack = !self.abort_req
+                let ack = next_due
                     && self
                         .tx
                         .front()
@@ -1460,7 +1553,7 @@ impl State {
         let (scl_was, sda_was) = (self.slave.scl, self.slave.sda);
         self.slave.scl = scl;
         self.slave.sda = sda;
-        if !self.enabled() {
+        if !self.ic_en() {
             return false;
         }
         let before = (self.raw, self.rx.len(), self.tx.len());
@@ -1498,6 +1591,7 @@ impl State {
                 }
             }
         }
+        self.settle_en();
         before != (self.raw, self.rx.len(), self.tx.len())
     }
 
@@ -1526,12 +1620,44 @@ impl State {
                 self.slave.count += 1;
             }
             SlavePhase::TxAck => self.slave.acked = !sda,
+            // A one sent and a zero on the line as the clock rises: "the
+            // slave transmitter has lost arbitration" (IC_TX_ABRT_SOURCE
+            // bits 14 and 12) — another transmitter is answering too.
+            // (Only with a byte loaded: a slave still waiting for `RD_REQ`'s
+            // byte sends nothing to lose.)
+            SlavePhase::Tx
+                if self.slave.hold == HOLD_NONE
+                    && self.slave.count < 8
+                    && !self.slave.sda_low
+                    && !self.slave.sda_pin
+                    && !sda =>
+            {
+                self.slave_abort(ABRT_SLV_ARBLOST | ABRT_ARB_LOST);
+                self.slave.release(SlavePhase::Ignore);
+            }
             _ => {}
         }
     }
 
     /// SCL fell: the transmitter's edge, and where a whole byte is acted on.
     fn slave_fall(&mut self, now: u64) {
+        let quitting = !self.enabled()
+            && match self.slave.phase {
+                SlavePhase::AddrAck | SlavePhase::RxAck | SlavePhase::TxAck => true,
+                SlavePhase::Rx => self.slave.count == 8,
+                _ => false,
+            };
+        if quitting {
+            // Disabled: an acknowledge given before is finished, and the
+            // transfer goes no further — the next byte in is refused, no
+            // byte more goes out ("the slave continues receiving until the
+            // remote master aborts the transfer"; IC_ENABLE_STATUS).
+            if self.slave.phase == SlavePhase::TxAck && !self.slave.acked {
+                self.raw |= INT_RX_DONE;
+            }
+            self.slave.release(SlavePhase::Ignore);
+            return;
+        }
         match self.slave.phase {
             SlavePhase::Addr if self.slave.count == 8 => self.slave_address(),
             SlavePhase::AddrAck => {
@@ -1601,6 +1727,12 @@ impl State {
         let header = 0xf0 | ((self.sar >> 7) as u8 & 0x06);
         let mut matched = false;
         let mut second = false;
+        if !self.enabled() {
+            // Disabled while the address came in: NACKed, whoever it is for
+            // (IC_ENABLE_STATUS.SLV_DISABLED_WHILE_BUSY, case (a)/(b)).
+            self.slave.release(SlavePhase::Ignore);
+            return;
+        }
         if core::mem::take(&mut self.slave.ten_second) {
             if byte == self.sar as u8 {
                 matched = true;
@@ -1657,17 +1789,25 @@ impl State {
         } else {
             self.raw |= INT_RX_OVER;
         }
-        self.slave.got_data = true;
         self.slave.sda_low = true;
         self.slave.phase = SlavePhase::RxAck;
     }
 
-    /// Throw away what the TX FIFO holds, as a transmit abort.
-    fn slave_flush(&mut self) {
+    /// A transmit abort for `source`: `TX_ABRT`, and both FIFOs flushed —
+    /// "whenever there is a transmit abort caused by any of the events
+    /// tracked by the IC_TX_ABRT_SOURCE register" (IC_RAW_INTR_STAT.TX_ABRT;
+    /// IC_RXFLR) — with the commands thrown away in `TX_FLUSH_CNT`.
+    fn slave_abort(&mut self, source: u32) {
         let flushed = (self.tx.len() as u32) << ABRT_FLUSH_CNT_SHIFT;
-        self.abrt_source = (self.abrt_source & ABRT_SOURCES) | ABRT_SLVFLUSH_TXFIFO | flushed;
+        self.abrt_source = (self.abrt_source & ABRT_SOURCES) | source | flushed;
         self.raw |= INT_TX_ABRT;
         self.tx.clear();
+        self.rx.clear();
+    }
+
+    /// Throw away what the TX FIFO holds, as a transmit abort.
+    fn slave_flush(&mut self) {
+        self.slave_abort(ABRT_SLVFLUSH_TXFIFO);
     }
 
     /// The master wants a byte: the first of a read (`first`), or another
@@ -1757,7 +1897,7 @@ impl State {
     /// on, or [`NEVER`].
     fn timer_due(&self) -> u64 {
         let delay = self.input_ticks();
-        let mut due = self.slave.due().min(self.scl_release);
+        let mut due = self.slave.due();
         for filter in &self.filter {
             if filter.since != NEVER {
                 due = due.min(filter.since.saturating_add(delay));
@@ -1805,14 +1945,7 @@ impl State {
             };
             let filter_due = scl_due.min(sda_due);
             let slave_due = self.slave.due();
-            if self.scl_release <= now
-                && self.scl_release <= filter_due
-                && self.scl_release <= slave_due
-            {
-                self.scl_out = true;
-                self.scl_release = NEVER;
-                moved = true;
-            } else if filter_due <= now && filter_due <= slave_due {
+            if filter_due <= now && filter_due <= slave_due {
                 let filter = &mut self.filter[line];
                 let (level, at) = (filter.raw, filter.since);
                 filter.since = NEVER;
@@ -1829,15 +1962,17 @@ impl State {
     }
 
     /// SCL and SDA are now `scl` and `sda` on the pins, having moved at
-    /// `now`: through the spike filters (§12.2.11) while the slave listens,
-    /// straight to the bus monitor otherwise. Returns whether anything
-    /// moved.
+    /// `now`: through the spike filters (§12.2.11) to the slave and the bus
+    /// monitor — straight through only while the block is off, or is a
+    /// master alone playing its own command, which needs no monitor to tell
+    /// it what it drives. Returns whether anything moved.
     fn raw_edge(&mut self, now: u64, scl: bool, sda: bool) -> bool {
         let mut moved = self.timers(now);
         if !scl && self.filter[0].raw {
             self.slave.fell_at = now;
         }
-        if !self.slave_on() {
+        let own = self.flight.is_some_and(|f| f.wire.is_some());
+        if !self.slave_on() && (own || !self.ic_en()) {
             self.filter = [
                 Filter {
                     raw: scl,
@@ -1875,6 +2010,7 @@ impl State {
                 self.filter[line].since = now;
             }
         }
+        self.settle_en();
         moved
     }
 
@@ -1897,6 +2033,16 @@ impl State {
         };
         if clears != 0 {
             if !debug {
+                // IC_CLR_ACTIVITY "clears the ACTIVITY interrupt if the I2C
+                // is not active anymore"; IC_CLR_INTR clears it regardless
+                // (Table 1107 has ACTIVITY cleared by software — where the
+                // DW_apb_i2c databook's Table 12 has it set and cleared by
+                // hardware, the datasheet wins).
+                let clears = if offset == IC_CLR_ACTIVITY && self.status() & STATUS_ACTIVITY != 0 {
+                    0
+                } else {
+                    clears
+                };
                 self.raw &= !clears;
                 if clears & INT_TX_ABRT != 0 {
                     let sbyte = self.abrt_source & ABRT_SBYTE_NORSTRT != 0;
@@ -1958,7 +2104,10 @@ impl State {
             IC_DMA_RDLR => self.dma_rdlr,
             IC_SDA_SETUP => self.sda_setup,
             IC_ACK_GENERAL_CALL => self.ack_general_call,
-            IC_ENABLE_STATUS => (self.enable & ENABLE_ENABLE) | self.enable_status,
+            // "If IC_ENABLE[0] has been set to 1, bits 2:1 are forced to 0,
+            // and bit 0 is forced to 1."
+            IC_ENABLE_STATUS if self.enabled() => 1,
+            IC_ENABLE_STATUS => u32::from(self.ic_en()) | self.enable_status,
             IC_FS_SPKLEN => self.fs_spklen,
             IC_COMP_VERSION => COMP_VERSION,
             IC_COMP_TYPE => COMP_TYPE,
@@ -1969,10 +2118,29 @@ impl State {
     }
 
     fn write(&mut self, offset: u64, value: u32) {
+        self.write_field(offset, value);
+        self.settle_en();
+    }
+
+    fn write_field(&mut self, offset: u64, value: u32) {
         let disabled = !self.enabled();
         match offset {
-            IC_CON if disabled => self.con = value & CON_MASK,
-            IC_TAR => self.tar = value & 0xfff,
+            IC_CON if disabled => {
+                // "Hardware protects against illegal values being programmed"
+                // in SPEED: 0, and high speed, which this configuration does
+                // not have, become IC_MAX_SPEED_MODE.
+                let con = value & CON_MASK;
+                self.con = match con & CON_SPEED_MASK {
+                    0 | CON_SPEED_MASK => (con & !CON_SPEED_MASK) | CON_SPEED_FAST,
+                    _ => con,
+                };
+            }
+            // Disabled, or (DW_apb_i2c databook, "Dynamic IC_TAR Update")
+            // enabled as a master that is not engaged in a transfer — the
+            // datasheet's note lifts the databook's empty-TX-FIFO condition.
+            IC_TAR if disabled || (self.con & CON_MASTER_MODE != 0 && !self.master_active()) => {
+                self.tar = value & 0xfff;
+            }
             IC_SAR if disabled => self.sar = value & 0x3ff,
             IC_DATA_CMD => {
                 // Disabled, the FIFO is held in reset; after an abort it is
@@ -1982,9 +2150,7 @@ impl State {
                 }
                 if self.con & CON_MASTER_MODE == 0 && value & u32::from(CMD_READ) != 0 {
                     // A read command from a slave: `ABRT_SLVRD_INTX`.
-                    self.abrt_source = (self.abrt_source & ABRT_SOURCES) | ABRT_SLVRD_INTX;
-                    self.raw |= INT_TX_ABRT;
-                    self.tx.clear();
+                    self.slave_abort(ABRT_SLVRD_INTX);
                     return;
                 }
                 if self.tx.len() < FIFO_DEPTH {
@@ -1993,10 +2159,13 @@ impl State {
                     self.raw |= INT_TX_OVER;
                 }
             }
-            IC_SS_SCL_HCNT if disabled => self.ss_hcnt = value & 0xffff,
-            IC_SS_SCL_LCNT if disabled => self.ss_lcnt = value & 0xffff,
-            IC_FS_SCL_HCNT if disabled => self.fs_hcnt = value & 0xffff,
-            IC_FS_SCL_LCNT if disabled => self.fs_lcnt = value & 0xffff,
+            // "The minimum valid value is 6 [8]; hardware prevents values
+            // less than this being written, and if attempted results in 6 [8]
+            // being set" (each register's description).
+            IC_SS_SCL_HCNT if disabled => self.ss_hcnt = (value & 0xffff).max(HCNT_MIN),
+            IC_SS_SCL_LCNT if disabled => self.ss_lcnt = (value & 0xffff).max(LCNT_MIN),
+            IC_FS_SCL_HCNT if disabled => self.fs_hcnt = (value & 0xffff).max(HCNT_MIN),
+            IC_FS_SCL_LCNT if disabled => self.fs_lcnt = (value & 0xffff).max(LCNT_MIN),
             IC_INTR_MASK => self.intr_mask = value & INT_MASK,
             IC_RX_TL => self.rx_tl = (value & 0xff).min(FIFO_DEPTH as u32 - 1),
             IC_TX_TL => self.tx_tl = (value & 0xff).min(FIFO_DEPTH as u32 - 1),
@@ -2018,7 +2187,11 @@ impl State {
                 }
             }
             IC_SDA_HOLD if disabled => self.sda_hold = value & 0x00ff_ffff,
-            IC_SLV_DATA_NACK_ONLY => self.slv_data_nack = value & 1,
+            // "A write can occur on this register if both ... DW_apb_i2c is
+            // disabled ... Slave part is inactive (IC_STATUS[6] = 0)".
+            IC_SLV_DATA_NACK_ONLY if disabled && !self.slave.active() => {
+                self.slv_data_nack = value & 1;
+            }
             IC_DMA_CR => self.dma_cr = value & 0x3,
             IC_DMA_TDLR => self.dma_tdlr = value & 0xf,
             IC_DMA_RDLR => self.dma_rdlr = value & 0xf,
@@ -2202,7 +2375,7 @@ impl Shared {
             if next > state.tick { next } else { NEVER },
             Ordering::Relaxed,
         );
-        self.live.store(state.enabled(), Ordering::Release);
+        self.live.store(state.ic_en(), Ordering::Release);
         self.marks.store(
             wire.is_some() || !state.scl_out || state.slave_on(),
             Ordering::Release,
@@ -2623,7 +2796,6 @@ impl Shared {
                 let held = !(state.scl_out && state.sda_out);
                 state.scl_out = true;
                 state.sda_out = true;
-                state.scl_release = NEVER;
                 held
             };
             if held {
@@ -2895,10 +3067,13 @@ impl RegBlock for Shared {
                 // side effects: see the module docs.
                 _ => op.apply(state.read(offset, true), wdata),
             };
-            let was = state.enabled();
+            let was = state.ic_en();
             state.write(offset, value);
             state.slave_service(now);
             state.slave_settle(now);
+            // Enabled from idle: whatever is on the lines is where the input
+            // path starts. A block enabled again before it went idle has been
+            // following them all along.
             !was && state.enabled()
         };
         if enabled {
@@ -3118,7 +3293,6 @@ impl Device for I2c {
         w.write_bool(state.scl_out)?;
         w.write_bool(state.sda_out)?;
         w.write_u64(state.scl_t0)?;
-        w.write_u64(state.scl_release)?;
         w.write_bool(state.bus_busy)?;
         w.write_u64(state.busy_at)?;
         for filter in state.filter {
@@ -3136,7 +3310,6 @@ impl Device for I2c {
             slave.ten_second,
             slave.ten_matched,
             slave.acked,
-            slave.got_data,
             slave.sda_low,
             slave.scl_low,
             slave.sda_pin,
@@ -3253,7 +3426,6 @@ impl Device for I2c {
         state.scl_out = r.read_bool()?;
         state.sda_out = r.read_bool()?;
         state.scl_t0 = r.read_u64()?;
-        state.scl_release = r.read_u64()?;
         state.bus_busy = r.read_bool()?;
         state.busy_at = r.read_u64()?;
         for filter in &mut state.filter {
@@ -3273,7 +3445,6 @@ impl Device for I2c {
             ten_second: r.read_bool()?,
             ten_matched: r.read_bool()?,
             acked: r.read_bool()?,
-            got_data: r.read_bool()?,
             sda_low: r.read_bool()?,
             scl_low: r.read_bool()?,
             sda_pin: r.read_bool()?,
@@ -3872,11 +4043,17 @@ mod tests {
         mux(bank, 5, 5);
         assert_eq!(bank.inputs(A) >> 4 & 3, 1);
         assert!(!read_one(&dev));
-        // Back, but held down from outside.
-        mux(bank, 5, FUNCSEL_I2C);
+        // Back, but held down from outside (first: the command still
+        // waiting would otherwise go out the moment the pin came back).
         bank.set_external(5, Some(false));
+        mux(bank, 5, FUNCSEL_I2C);
         assert!(!read_one(&dev));
+        // Let go, the waiting read goes out. (Disabling the block does not
+        // stop a command already on the bus, so it is let finish first.)
         bank.set_external(5, None);
+        tick(&dev, 100_000);
+        assert_eq!(rd(&dev, IC_RXFLR), 1);
+        rd(&dev, IC_DATA_CMD);
         assert!(read_one(&dev));
         // With its input buffer off a pin is not listened to.
         bank.pad_write(5, AliasOp::Clear, crate::dev::rp2::pins::PAD_IE);
@@ -4168,11 +4345,27 @@ mod tests {
         assert_eq!(rd(&dev, IC_STATUS) & STATUS_RFF, STATUS_RFF);
         assert_ne!(rd(&dev, IC_RAW_INTR_STAT) & INT_RX_OVER, 0);
         assert!(tx.is_high(), "the TX FIFO drained");
-        // Disabling flushes, and clears what the datasheet says it clears.
+        // Disabling flushes at once. The last read had no STOP, so the
+        // master holds the bus and stays active (§12.2.10.3): ic_en stays
+        // up, TX_EMPTY reads one, and RX_OVER and ACTIVITY wait for idle.
         wr(&dev, CLR + IC_ENABLE, 1);
         assert_eq!(rd(&dev, IC_RXFLR), 0);
-        assert_eq!(rd(&dev, IC_RAW_INTR_STAT), INT_START_DET);
+        assert_eq!(
+            rd(&dev, IC_RAW_INTR_STAT),
+            INT_START_DET | INT_ACTIVITY | INT_RX_OVER | INT_TX_EMPTY
+        );
+        assert_eq!(rd(&dev, IC_ENABLE_STATUS), 1);
         assert!(!tx.is_high() && !rx.is_high());
+        tick(&dev, 100 * BYTE);
+        assert_eq!(rd(&dev, IC_ENABLE_STATUS), 1, "held until a command");
+        // Enabled again, a read with STOP ends the transfer; disabled once
+        // idle, ic_en falls with it and clears what the datasheet says.
+        wr(&dev, IC_ENABLE, 1);
+        wr(&dev, IC_DATA_CMD, u32::from(CMD_READ | CMD_STOP));
+        wait_raw(&dev, INT_STOP_DET);
+        wr(&dev, IC_ENABLE, 0);
+        assert_eq!(rd(&dev, IC_ENABLE_STATUS), 0);
+        assert_eq!(rd(&dev, IC_RAW_INTR_STAT), INT_START_DET | INT_STOP_DET);
         // Slave mode starts nothing.
         wr(&dev, IC_CON, 0x24);
         wr(&dev, IC_ENABLE, 1);
@@ -4980,5 +5173,283 @@ mod tests {
         let a = rd(&master, IC_TX_ABRT_SOURCE);
         let got: Vec<u32> = (0..rd(&master, IC_RXFLR)).map(|_| rd(&master, IC_DATA_CMD) & 0xff).collect();
         assert_eq!((a, got), (0, vec![1, 2]));
+    }
+
+    // -- disabling, and the rest of the databook ---------------------------
+
+    /// Run the pair until `done`, a tick at a time, nobody serving the slave.
+    fn until(master: &I2c, slave: &I2c, mut done: impl FnMut() -> bool) {
+        let mut ticks = 0;
+        while !done() {
+            both(master, slave, 1);
+            ticks += 1;
+            assert!(ticks < 200_000, "never happened");
+        }
+    }
+
+    /// pico-sdk's `i2c_write_blocking(nostop = true)` and then its
+    /// `i2c_read_blocking`, which disables the block in between to set
+    /// `IC_TAR`: the master holds the bus through it (§12.2.10.3), and the
+    /// read's RESTART is a repeated START from the held clock.
+    #[test]
+    fn a_disabled_master_holds_a_bus_its_last_command_left_open() {
+        let (master, slave, io, _nets) = wired();
+        let bank = io.bank();
+        let mut m = Mem::default();
+        m.mem[5] = 0x99;
+        wr(&master, IC_ENABLE, 0);
+        wr(&master, IC_TAR, u32::from(SLAVE));
+        wr(&master, IC_ENABLE, 1);
+        wr(&master, IC_DATA_CMD, 5);
+        run_pair(&master, &slave, &mut m, |d| {
+            rd(d, IC_RAW_INTR_STAT) & INT_TX_EMPTY != 0
+        });
+        both(&master, &slave, 10 * SCL);
+        while serve(&slave, &mut m) {}
+        wr(&master, IC_ENABLE, 0);
+        // ic_en stays up while the master is active, and TX_EMPTY reads one.
+        assert_eq!(rd(&master, IC_ENABLE_STATUS), 1);
+        assert_eq!(
+            rd(&master, IC_STATUS) & STATUS_MST_ACTIVITY,
+            STATUS_MST_ACTIVITY
+        );
+        assert_ne!(rd(&master, IC_RAW_INTR_STAT) & INT_TX_EMPTY, 0);
+        both(&master, &slave, 100 * SCL);
+        assert!(!bank.pin_level(5), "SCL held low, however long");
+        assert!(bank.pin_level(4), "SDA let go by the slave");
+        assert_eq!(rd(&slave, IC_RAW_INTR_STAT) & INT_STOP_DET, 0, "no STOP");
+        let restored = I2c::with_bus(Arc::new(I2cBus::new()));
+        crate::dev::rp2::round_trip(&master, &restored);
+        let before = master.shared.state.lock().clone();
+        assert_eq!(before, *restored.shared.state.lock());
+
+        wr(&master, IC_TAR, u32::from(SLAVE));
+        wr(&master, IC_ENABLE, 1);
+        wr(&master, IC_DATA_CMD, u32::from(CMD_READ | CMD_RESTART | CMD_STOP));
+        run_pair(&master, &slave, &mut m, |d| {
+            rd(d, IC_RAW_INTR_STAT) & INT_STOP_DET != 0
+        });
+        assert_eq!(rd(&master, IC_TX_ABRT_SOURCE), 0);
+        assert_eq!(rd(&master, IC_DATA_CMD) & 0xff, 0x99);
+        // Idle, a disable is at once.
+        wr(&master, IC_ENABLE, 0);
+        assert_eq!(rd(&master, IC_ENABLE_STATUS), 0);
+        assert_eq!(rd(&master, IC_STATUS) & STATUS_ACTIVITY, 0);
+        assert_eq!(rd(&master, IC_RAW_INTR_STAT) & INT_TX_EMPTY, 0);
+    }
+
+    /// "If the module is transmitting, it stops as well as deletes the
+    /// contents of the transmit buffer after the current transfer is
+    /// complete": the byte on the wire goes, the queue behind it does not,
+    /// and the master — its command without STOP — holds the bus.
+    #[test]
+    fn a_master_disabled_mid_byte_finishes_it_and_drops_the_queue() {
+        let (master, slave, io, _nets) = wired();
+        queue_write(&master, u32::from(SLAVE), &[2, 0x5a, 0xa5]);
+        both(&master, &slave, START + BYTE + BYTE / 2);
+        wr(&master, IC_ENABLE, 0);
+        assert_eq!(rd(&master, IC_TXFLR), 0, "flushed at once");
+        assert_eq!(rd(&master, IC_ENABLE_STATUS), 1);
+        both(&master, &slave, 4 * BYTE);
+        // The pointer byte reached the slave and was acknowledged; nothing
+        // else did, and nothing aborted.
+        assert_eq!(rd(&slave, IC_RXFLR), 1);
+        assert_eq!(rd(&slave, IC_DATA_CMD) & 0xff, 2);
+        assert_eq!(rd(&master, IC_TX_ABRT_SOURCE), 0);
+        assert_eq!(rd(&master, IC_ENABLE_STATUS), 1, "the bus is held");
+        assert!(!io.bank().pin_level(5));
+        // A command with STOP, disabled on the wire, ends with its STOP and
+        // only then turns ic_en off.
+        wr(&master, IC_ENABLE, 1);
+        wr(&master, IC_DATA_CMD, 7 | u32::from(CMD_STOP));
+        both(&master, &slave, START + BYTE / 2);
+        wr(&master, IC_ENABLE, 0);
+        assert_eq!(rd(&master, IC_ENABLE_STATUS), 1);
+        until(&master, &slave, || rd(&master, IC_RAW_INTR_STAT) & INT_STOP_DET != 0);
+        assert_eq!(rd(&master, IC_ENABLE_STATUS), 0);
+        assert!(io.bank().pin_level(5) && io.bank().pin_level(4));
+    }
+
+    /// "If the module is receiving, the DW_apb_i2c stops the current
+    /// transfer at the end of the current byte and does not acknowledge":
+    /// a read held before its acknowledge is NACKed once disabled.
+    #[test]
+    fn a_master_disabled_in_a_read_does_not_acknowledge_it() {
+        let (master, slave, io, _nets) = wired();
+        let mut m = Mem::default();
+        m.mem[0] = 0x42;
+        wr(&master, IC_ENABLE, 0);
+        wr(&master, IC_TAR, u32::from(SLAVE));
+        wr(&master, IC_ENABLE, 1);
+        wr(&master, IC_DATA_CMD, u32::from(CMD_READ));
+        run_pair(&master, &slave, &mut m, |d| rd(d, IC_RXFLR) == 1);
+        both(&master, &slave, 10 * BYTE);
+        assert!(!io.bank().pin_level(5), "held before the acknowledge");
+        wr(&master, IC_ENABLE, 0);
+        assert_eq!(rd(&master, IC_RXFLR), 0);
+        until(&master, &slave, || {
+            rd(&slave, IC_RAW_INTR_STAT) & INT_RX_DONE != 0
+        });
+        both(&master, &slave, 10 * SCL);
+        assert_eq!(rd(&master, IC_ENABLE_STATUS), 1, "and then holds the bus");
+        assert!(!io.bank().pin_level(5));
+    }
+
+    /// IC_ENABLE_STATUS's cases: a slave disabled while a write's data comes
+    /// in NACKs the next byte (both bits), one disabled during an address
+    /// NACKs it (SLV_DISABLED_WHILE_BUSY alone), and ic_en falls only then.
+    #[test]
+    fn a_slave_disabled_mid_transfer_refuses_the_next_byte() {
+        let (master, slave, _io, _nets) = wired();
+        queue_write(&master, u32::from(SLAVE), &[1, 2, 3, 4]);
+        until(&master, &slave, || rd(&slave, IC_RXFLR) == 2);
+        wr(&slave, IC_ENABLE, 0);
+        assert_eq!(rd(&slave, IC_RXFLR), 0, "flushed");
+        assert_eq!(rd(&slave, IC_ENABLE_STATUS) & 1, 1, "still busy");
+        until(&master, &slave, || {
+            rd(&master, IC_RAW_INTR_STAT) & INT_TX_ABRT != 0
+        });
+        assert_eq!(
+            rd(&master, IC_TX_ABRT_SOURCE) & ABRT_SOURCES,
+            ABRT_TXDATA_NOACK
+        );
+        assert_eq!(
+            rd(&slave, IC_ENABLE_STATUS),
+            ENSTAT_SLV_DISABLED_WHILE_BUSY | ENSTAT_SLV_RX_DATA_LOST
+        );
+        until(&master, &slave, || {
+            rd(&master, IC_RAW_INTR_STAT) & INT_STOP_DET != 0
+        });
+        rd(&master, IC_CLR_INTR);
+        // Enabled, the bits are forced to zero; an address coming in when
+        // it is disabled again is NACKed, case (a)/(b) without data.
+        wr(&slave, IC_ENABLE, 1);
+        assert_eq!(rd(&slave, IC_ENABLE_STATUS), 1);
+        queue_write(&master, u32::from(SLAVE), &[9]);
+        until(&master, &slave, || {
+            rd(&slave, IC_STATUS) & STATUS_SLV_ACTIVITY != 0
+        });
+        wr(&slave, IC_ENABLE, 0);
+        until(&master, &slave, || {
+            rd(&master, IC_RAW_INTR_STAT) & INT_TX_ABRT != 0
+        });
+        assert_eq!(
+            rd(&master, IC_TX_ABRT_SOURCE) & ABRT_SOURCES,
+            ABRT_7B_ADDR_NOACK
+        );
+        assert_eq!(rd(&slave, IC_ENABLE_STATUS), ENSTAT_SLV_DISABLED_WHILE_BUSY);
+        // Disabled idle, nothing is set.
+        wr(&slave, IC_ENABLE, 1);
+        wr(&slave, IC_ENABLE, 0);
+        assert_eq!(rd(&slave, IC_ENABLE_STATUS), 0);
+    }
+
+    /// IC_CLR_ACTIVITY clears ACTIVITY only once the block is idle;
+    /// IC_CLR_INTR clears it regardless (Table 1107).
+    #[test]
+    fn clr_activity_waits_for_idle() {
+        let (dev, _regs) = board();
+        i2c_init(&dev);
+        assert_eq!(write_blocking(&dev, ADDR, &[0], true, false), 1);
+        assert_ne!(rd(&dev, IC_RAW_INTR_STAT) & INT_ACTIVITY, 0);
+        assert_eq!(rd(&dev, IC_CLR_ACTIVITY), 0);
+        assert_ne!(rd(&dev, IC_RAW_INTR_STAT) & INT_ACTIVITY, 0, "active");
+        rd(&dev, IC_CLR_INTR);
+        assert_eq!(rd(&dev, IC_RAW_INTR_STAT) & INT_ACTIVITY, 0);
+        wr(&dev, IC_DATA_CMD, u32::from(CMD_READ | CMD_STOP));
+        wait_raw(&dev, INT_STOP_DET);
+        assert_ne!(rd(&dev, IC_RAW_INTR_STAT) & INT_ACTIVITY, 0);
+        rd(&dev, IC_CLR_ACTIVITY);
+        assert_eq!(rd(&dev, IC_RAW_INTR_STAT) & INT_ACTIVITY, 0, "idle");
+    }
+
+    /// What hardware does to writes it will not take as they are: the
+    /// counts' floors, SPEED's illegal values, IC_SLV_DATA_NACK_ONLY while
+    /// enabled, IC_TAR while the master is engaged.
+    #[test]
+    fn writes_the_hardware_corrects_or_refuses() {
+        let (dev, _regs) = board();
+        for (offset, floor) in [
+            (IC_SS_SCL_HCNT, 6),
+            (IC_SS_SCL_LCNT, 8),
+            (IC_FS_SCL_HCNT, 6),
+            (IC_FS_SCL_LCNT, 8),
+        ] {
+            wr(&dev, offset, 1);
+            assert_eq!(rd(&dev, offset), floor, "{offset:#x}");
+            wr(&dev, offset, floor + 1);
+            assert_eq!(rd(&dev, offset), floor + 1);
+        }
+        // SPEED 0 and 3 become fast; standard stays.
+        for (written, read) in [(0x61, 0x65), (0x67, 0x65), (0x63, 0x63), (0x65, 0x65)] {
+            wr(&dev, IC_CON, written);
+            assert_eq!(rd(&dev, IC_CON), read, "{written:#x}");
+        }
+        i2c_init(&dev);
+        wr(&dev, IC_SLV_DATA_NACK_ONLY, 1);
+        assert_eq!(rd(&dev, IC_SLV_DATA_NACK_ONLY), 0, "enabled");
+        // A transfer left open: IC_TAR holds while the master is engaged.
+        assert_eq!(write_blocking(&dev, ADDR, &[0], true, false), 1);
+        wr(&dev, IC_TAR, 0x22);
+        assert_eq!(rd(&dev, IC_TAR), u32::from(ADDR));
+        wr(&dev, IC_ENABLE, 0);
+        wr(&dev, IC_TAR, 0x22);
+        assert_eq!(rd(&dev, IC_TAR), 0x22);
+        wr(&dev, IC_SLV_DATA_NACK_ONLY, 1);
+        assert_eq!(rd(&dev, IC_SLV_DATA_NACK_ONLY), 1);
+    }
+
+    /// A slave transmitter sending a one that reads back a zero has lost the
+    /// bus to another transmitter: `ABRT_SLV_ARBLOST` with `ARB_LOST`, both
+    /// FIFOs flushed, and it lets go.
+    #[test]
+    fn a_slave_transmitter_reading_back_a_zero_has_lost_arbitration() {
+        let (master, slave, io, _nets) = wired();
+        let bank = io.bank();
+        wr(&master, IC_ENABLE, 0);
+        wr(&master, IC_TAR, u32::from(SLAVE));
+        wr(&master, IC_ENABLE, 1);
+        wr(&master, IC_DATA_CMD, u32::from(CMD_READ | CMD_STOP));
+        until(&master, &slave, || rd(&slave, IC_RAW_INTR_STAT) & INT_RD_REQ != 0);
+        rd(&slave, IC_CLR_RD_REQ);
+        wr(&slave, IC_DATA_CMD, 0xff);
+        wr(&slave, IC_DATA_CMD, 0xfe);
+        // Somebody else answers the same read with zeros.
+        bank.set_external(4, Some(false));
+        until(&master, &slave, || {
+            rd(&slave, IC_RAW_INTR_STAT) & INT_TX_ABRT != 0
+        });
+        assert_eq!(
+            rd(&slave, IC_TX_ABRT_SOURCE),
+            ABRT_SLV_ARBLOST | ABRT_ARB_LOST | (1 << ABRT_FLUSH_CNT_SHIFT)
+        );
+        assert_eq!(rd(&slave, IC_TXFLR), 0);
+        assert_eq!(rd(&slave, IC_STATUS) & STATUS_SLV_ACTIVITY, 0);
+        until(&master, &slave, || !bank.pin_level(5));
+        bank.set_external(4, None);
+        until(&master, &slave, || {
+            rd(&master, IC_RAW_INTR_STAT) & INT_STOP_DET != 0
+        });
+        assert_eq!(rd(&master, IC_TX_ABRT_SOURCE), 0);
+    }
+
+    /// The spike filters are on the input path, not the slave's: a master
+    /// whose slave is disabled sees no START in a pulse of `IC_FS_SPKLEN`
+    /// cycles, and a START and a STOP in one a cycle longer.
+    #[test]
+    fn a_master_alone_hears_the_bus_through_its_spike_filters() {
+        let (master, slave, io, _nets) = wired();
+        assert_ne!(rd(&master, IC_CON) & CON_SLAVE_DISABLE, 0);
+        rd(&master, IC_CLR_INTR);
+        pulse(&master, &slave, io.bank(), 4, 3);
+        assert_eq!(
+            rd(&master, IC_RAW_INTR_STAT) & (INT_START_DET | INT_STOP_DET),
+            0
+        );
+        pulse(&master, &slave, io.bank(), 4, 4);
+        assert_eq!(
+            rd(&master, IC_RAW_INTR_STAT) & (INT_START_DET | INT_STOP_DET),
+            INT_START_DET | INT_STOP_DET
+        );
     }
 }

@@ -733,6 +733,24 @@ const ALLOW: &[(&str, &str, &str, &str)] = &[
     ("I2C*", "IC_ENABLE", "*", "ABORT is self-clearing"),
     (
         "I2C*",
+        "IC_CON",
+        "*",
+        "§12.2 IC_CON: hardware turns SPEED 0 or 3 into IC_MAX_SPEED_MODE, fast",
+    ),
+    (
+        "I2C*",
+        "IC_*S_SCL_HCNT",
+        "*",
+        "§12.2: hardware turns a write below 6 into 6",
+    ),
+    (
+        "I2C*",
+        "IC_*S_SCL_LCNT",
+        "*",
+        "§12.2: hardware turns a write below 8 into 8",
+    ),
+    (
+        "I2C*",
         "IC_FS_SPKLEN",
         "*",
         "§12.2: hardware turns a write below 1 into 1",
