@@ -327,3 +327,12 @@ target_link_libraries(pin_waves pico_stdlib hardware_pio hardware_pwm hardware_s
 pico_enable_stdio_uart(pin_waves 1)
 pico_enable_stdio_usb(pin_waves 0)
 pico_add_extra_outputs(pin_waves)
+
+# tests/rp2350_uart_rx.rs: the host's characters arriving at the line's rate —
+# a frame apart, overrunning a reader too slow, the receive interrupt at its
+# FIFO level, and DMAONERR holding the receive DMA request.
+add_executable(uart_rx uart_rx.c)
+target_link_libraries(uart_rx pico_stdlib hardware_uart hardware_dma)
+pico_enable_stdio_uart(uart_rx 1)
+pico_enable_stdio_usb(uart_rx 0)
+pico_add_extra_outputs(uart_rx)
