@@ -16,6 +16,9 @@
 //! * the clock tree follows the PLL from the 16 MHz HSI to 120 MHz, the
 //!   F2's ceiling, with the three flash wait states RM0033 Table 3 asks for;
 //! * USB OTG FS and SPI1 are placed, and deaf until RCC clocks them;
+//! * in device mode, `SET_ADDRESS` completes at address zero and leaves the
+//!   device at the new address whichever order firmware writes `DCFG.DAD`
+//!   and arms the status stage in;
 //! * a snapshot round-trips on the board.
 //!
 //! Every address and bit number below is `stm32f205xx.h`'s (cmsis-device-f2,
@@ -432,4 +435,136 @@ fn a_snapshot_round_trips_on_the_board() {
         restored.state_hash().expect("a hash"),
         m.state_hash().expect("a hash")
     );
+}
+
+// ---------------------------------------------------------------------------
+// USB OTG FS in device mode: SET_ADDRESS (rsemu #98)
+// ---------------------------------------------------------------------------
+
+mod set_address {
+    use super::*;
+    use rsemu::bus::usb::{ControlTransfer, DeviceAddress, UsbBus, buses, host};
+
+    const OTG: u64 = 0x5000_0000;
+    const GUSBCFG: u64 = OTG + 0x00C;
+    const GINTSTS: u64 = OTG + 0x014;
+    const GRXSTSP: u64 = OTG + 0x020;
+    const GRXFSIZ: u64 = OTG + 0x024;
+    const GNPTXFSIZ: u64 = OTG + 0x028;
+    const DCFG: u64 = OTG + 0x800;
+    const DCTL: u64 = OTG + 0x804;
+    const DIEPCTL0: u64 = OTG + 0x900;
+    const DIEPINT0: u64 = OTG + 0x908;
+    const DIEPTSIZ0: u64 = OTG + 0x910;
+    const DOEPCTL0: u64 = OTG + 0xB00;
+    const DOEPTSIZ0: u64 = OTG + 0xB10;
+    const FIFO0: u64 = OTG + 0x1000;
+    /// `EPENA | CNAK`.
+    const EP_ARM: u64 = 1 << 31 | 1 << 26;
+    /// `DCFG.DSPD = 11b`, full speed on the internal transceiver.
+    const DSPD_FULL: u64 = 3;
+
+    /// The board, with the far end of its USB cable: the bus the machine
+    /// file plugs `otgfs` into.
+    fn boot_usb() -> (Machine, Arc<UsbBus>) {
+        let entry = catalog::machine(BOARD).expect("this build ships the board");
+        let mut options = catalog::build_options().expect("the catalog agrees with itself");
+        options.realize.media.insert("firmware", IDLE.to_vec());
+        let bus = buses::open(&options.realize.hosts, "usb", 1).expect("a USB bus");
+        let registry = catalog::registry().expect("a registry");
+        let m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
+            .unwrap_or_else(|e| panic!("{BOARD} does not realize: {e}"));
+        (m, bus)
+    }
+
+    /// What a bare-metal device stack does to get on the bus (RM0033, the
+    /// OTG_FS "Device initialization"), then what the host does when it sees
+    /// it: reset the port and enable it.
+    fn plug_in(m: &Machine, bus: &UsbBus) {
+        wr(m, RCC_AHB2ENR, rd(m, RCC_AHB2ENR) | 1 << 7); // OTGFSEN
+        wr(m, GUSBCFG, rd(m, GUSBCFG) | 1 << 30); // FDMOD
+        wr(m, DCFG, DSPD_FULL);
+        wr(m, GRXFSIZ, 128);
+        wr(m, GNPTXFSIZ, 64 << 16 | 128);
+        wr(m, DCTL, 0); // soft connect
+        assert!(bus.connected(0), "the device is on the bus");
+        bus.reset_port(0);
+        bus.set_enabled(0, true);
+        wr(m, GINTSTS, 1 << 12 | 1 << 13); // USBRST | ENUMDNE
+        wr(m, DOEPTSIZ0, 1 << 29 | 1 << 19 | 64);
+        wr(m, DOEPCTL0, EP_ARM);
+    }
+
+    /// The setup handler's reads: `GRXSTSP` and the eight bytes behind it,
+    /// then the setup-complete word.
+    fn take_setup(m: &Machine) -> [u8; 8] {
+        let status = rd(m, GRXSTSP);
+        assert_eq!(status >> 17 & 0xf, 0b0110, "PKTSTS: SETUP data");
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&(rd(m, FIFO0) as u32).to_le_bytes());
+        bytes[4..].copy_from_slice(&(rd(m, FIFO0) as u32).to_le_bytes());
+        assert_eq!(rd(m, GRXSTSP) >> 17 & 0xf, 0b0100, "setup complete");
+        bytes
+    }
+
+    /// The zero-length status `IN` on endpoint zero.
+    fn arm_status_in(m: &Machine) {
+        wr(m, DIEPTSIZ0, 1 << 19);
+        wr(m, DIEPCTL0, EP_ARM);
+    }
+
+    fn step_until_done(bus: &UsbBus, xfer: &mut ControlTransfer) {
+        for _ in 0..8 {
+            if xfer.step(bus, DeviceAddress::DEFAULT, 64).is_finished() {
+                return;
+            }
+        }
+        panic!("the transfer never finished: {xfer:?}");
+    }
+
+    #[test]
+    fn set_address_completes_at_address_zero_when_dad_is_written_first() {
+        // RM0033's OTG_FS device programming model, "Endpoint initialization
+        // on SetAddress command": "1. Program the OTG_FS_DCFG register with
+        // the device address received in the SetAddress command. 2. Program
+        // the core to send out a status IN packet."
+        let (m, bus) = boot_usb();
+        plug_in(&m, &bus);
+        let mut xfer = ControlTransfer::host_to_device(host::set_address(DeviceAddress(5)), &[]);
+        assert!(!xfer.step(&bus, DeviceAddress::DEFAULT, 64).is_finished());
+        assert_eq!(take_setup(&m), [0x00, 0x05, 5, 0, 0, 0, 0, 0]);
+        wr(&m, DCFG, DSPD_FULL | 5 << 4);
+        arm_status_in(&m);
+
+        step_until_done(&bus, &mut xfer);
+        assert_eq!(xfer.failure(), None, "the status stage reached the device");
+        assert!(
+            bus.find(DeviceAddress(5)).is_some(),
+            "the device is at five"
+        );
+        assert!(bus.find(DeviceAddress::DEFAULT).is_none());
+
+        // A bus reset returns it to zero.
+        bus.reset_port(0);
+        bus.set_enabled(0, true);
+        assert!(bus.find(DeviceAddress::DEFAULT).is_some());
+        assert!(bus.find(DeviceAddress(5)).is_none());
+    }
+
+    #[test]
+    fn set_address_also_ends_at_five_when_dad_is_written_after_the_status_stage() {
+        let (m, bus) = boot_usb();
+        plug_in(&m, &bus);
+        let mut xfer = ControlTransfer::host_to_device(host::set_address(DeviceAddress(5)), &[]);
+        assert!(!xfer.step(&bus, DeviceAddress::DEFAULT, 64).is_finished());
+        let _ = take_setup(&m);
+        arm_status_in(&m);
+        step_until_done(&bus, &mut xfer);
+        assert_eq!(xfer.failure(), None);
+        // `DAD` from the status stage's `XFRC` interrupt.
+        assert_ne!(rd(&m, DIEPINT0) & 1, 0, "DIEPINT0.XFRC");
+        wr(&m, DCFG, DSPD_FULL | 5 << 4);
+        assert!(bus.find(DeviceAddress(5)).is_some());
+        assert!(bus.find(DeviceAddress::DEFAULT).is_none());
+    }
 }

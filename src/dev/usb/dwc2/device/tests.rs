@@ -1423,7 +1423,7 @@ fn a_variant_is_f4_unless_a_board_says_l4() {
 }
 
 // ---------------------------------------------------------------------------
-// SET_ADDRESS on an L4: the address moves after the status stage
+// SET_ADDRESS: the address moves after the status stage
 // ---------------------------------------------------------------------------
 
 /// `SET_ADDRESS(address)`: host to device, standard, to the device, no data
@@ -1504,21 +1504,130 @@ fn an_l4_answers_at_its_old_address_until_the_status_stage_has_gone_out() {
     );
 }
 
+/// Both variants, brought up and plugged in.
+fn both_variants() -> [Fixture; 2] {
+    let f4 = gadget();
+    f4.bring_up();
+    f4.plug_in();
+    let l4 = l4();
+    l4.bring_up_l4();
+    l4.plug_in();
+    [f4, l4]
+}
+
 #[test]
-fn an_f4_moves_to_a_new_address_at_the_register_write_as_before() {
+fn an_f4_answers_at_its_old_address_until_the_status_stage_has_gone_out() {
+    // rsemu #98. RM0033 and RM0090, the OTG_FS "Device programming model",
+    // give an F2/F4 firmware the same two steps in the same order as RM0351
+    // §47.16.5: "1. Program the OTG_FS_DCFG register with the device address
+    // received in the SetAddress command. 2. Program the core to send out a
+    // status IN packet."
     let g = gadget();
     g.bring_up();
     g.plug_in();
     let mut buf = [0u8; 64];
+    assert_eq!(
+        g.bus.setup(DeviceAddress::DEFAULT, 0, set_address(5)),
+        Status::Ack
+    );
+    while g.pop().is_some() {}
     g.write(DCFG, DSPD_FULL_FS_PHY | (5 << 4));
-    assert_eq!(
-        g.bus.read(DeviceAddress(5), 0, &mut buf).status,
-        Status::Nak
+    assert_eq!((g.read(DCFG) >> 4) & 0x7f, 5, "DAD reads back at once");
+    assert!(
+        g.bus.find(DeviceAddress(5)).is_none(),
+        "nothing at five yet"
     );
+
+    g.arm_ep0_in(&[]);
+    let status = g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf);
     assert_eq!(
-        g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf).status,
-        Status::NoDevice
+        (status.status, status.len),
+        (Status::Ack, 0),
+        "the status IN, still addressed to zero, is answered"
     );
+    assert!(g.bus.find(DeviceAddress(5)).is_some());
+    assert!(g.bus.find(DeviceAddress::DEFAULT).is_none());
+
+    // A bus reset returns it to the default address.
+    g.bus.reset_port(ROOT_PORT);
+    g.bus.set_enabled(ROOT_PORT, true);
+    assert!(g.bus.find(DeviceAddress::DEFAULT).is_some());
+    assert!(g.bus.find(DeviceAddress(5)).is_none());
+}
+
+#[test]
+fn an_address_written_after_the_status_stage_moves_at_once_on_both_variants() {
+    // The other order: the zero-length status IN armed from the setup
+    // handler, `DAD` written from its `XFRC` interrupt. By then the status
+    // stage is over and the host's next request goes to the new address.
+    for g in both_variants() {
+        let variant = g.controller.core().variant();
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            g.bus.setup(DeviceAddress::DEFAULT, 0, set_address(5)),
+            Status::Ack
+        );
+        while g.pop().is_some() {}
+        g.arm_ep0_in(&[]);
+        let status = g.bus.read(DeviceAddress::DEFAULT, 0, &mut buf);
+        assert_eq!((status.status, status.len), (Status::Ack, 0), "{variant:?}");
+        assert!(
+            g.bus.find(DeviceAddress::DEFAULT).is_some(),
+            "{variant:?}: DAD is still zero"
+        );
+
+        g.write(DCFG, DSPD_FULL_FS_PHY | (5 << 4));
+        assert!(g.bus.find(DeviceAddress(5)).is_some(), "{variant:?}");
+        assert!(g.bus.find(DeviceAddress::DEFAULT).is_none(), "{variant:?}");
+    }
+}
+
+#[test]
+fn with_no_control_transfer_under_way_a_dad_write_moves_at_once() {
+    // Nothing in the manuals has a `DAD` written outside `SET_ADDRESS`; with
+    // no status stage to wait for, the write is the move.
+    for g in both_variants() {
+        let variant = g.controller.core().variant();
+        g.write(DCFG, DSPD_FULL_FS_PHY | (5 << 4));
+        assert!(g.bus.find(DeviceAddress(5)).is_some(), "{variant:?}");
+        assert!(g.bus.find(DeviceAddress::DEFAULT).is_none(), "{variant:?}");
+    }
+}
+
+#[test]
+fn a_v3_snapshot_upgrades_to_v4_and_keeps_its_variants_rule() {
+    // Version 3 had no flag: an F4 moved at every `DCFG` write, an L4 at the
+    // next endpoint-zero IN. The upgrade keeps each doing what it did.
+    for g in both_variants() {
+        let variant = g.controller.core().variant();
+        let v4 = snapshot(&g);
+        let reader = StateReader::new(&v4).unwrap();
+        let (_, _, body) = reader.load_raw("dwc2").unwrap();
+        let mut shape = MachineShape::new();
+        shape.add_device("dwc2", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        // A version 3 build wrote everything but the four-byte tail.
+        w.raw_chunk("dwc2", CLASS_NAME, 3, &body[..body.len() - 4])
+            .unwrap();
+        let v3 = w.to_vec().unwrap();
+
+        let mut steps = Migrations::new();
+        super::super::migrations(&mut steps).unwrap();
+        let reader = StateReader::new(&v3).unwrap();
+        let chunk = reader
+            .load("dwc2", CLASS_NAME, STATE_VERSION, &steps)
+            .unwrap();
+        assert!(chunk.migrated());
+        let restored = match variant {
+            Variant::L4 => l4(),
+            _ => gadget(),
+        };
+        restored.controller.load(&mut chunk.reader()).unwrap();
+        restored.bus.set_enabled(ROOT_PORT, true);
+        restored.write(DCFG, DSPD_FULL_FS_PHY | (5 << 4));
+        let moved = restored.bus.find(DeviceAddress(5)).is_some();
+        assert_eq!(moved, variant == Variant::F4, "{variant:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

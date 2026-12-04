@@ -255,8 +255,11 @@ const CLASS_NAME: &str = "usb.dwc2";
 /// Version 2 appended the device-mode register file: `DCFG`, `DCTL`, the two
 /// endpoint arrays and their transmit staging. Version 3 appended the address
 /// the device half is answering at, which on [`Variant::L4`] trails
-/// `DCFG.DAD` until a `SET_ADDRESS`'s status stage has gone out.
-pub const STATE_VERSION: u32 = 3;
+/// `DCFG.DAD` until a `SET_ADDRESS`'s status stage has gone out. Version 4
+/// appended whether a control transfer's status stage is still due, which
+/// decides on both variants whether a `DAD` write moves the address at once
+/// ([`migrations`] upgrades a version 3 chunk).
+pub const STATE_VERSION: u32 = 4;
 
 pub use device::{Dwc2Gadget, MAX_ENDPOINTS};
 
@@ -721,6 +724,15 @@ impl Params {
 pub enum Variant {
     /// The STM32F4's OTG_FS, from RM0090 §34 — the block this file was
     /// written from, and the default.
+    ///
+    /// On both variants a new `DCFG.DAD` written during a control transfer
+    /// is answered at only once its status stage has gone out: RM0033,
+    /// RM0090 and RM0351 §47.16.5 all have firmware "1. Program the
+    /// OTG_FS_DCFG register with the device address received in the
+    /// SetAddress command 2. Program the core to send out a status IN
+    /// packet", in that order, and USB 2.0 §9.4.6 has the device keep its old
+    /// address "until after the Status stage of this request is completed
+    /// successfully".
     #[default]
     F4,
     /// The STM32L47x/L48x's OTG_FS, from **RM0351 Rev 11 §47**. It differs
@@ -775,15 +787,6 @@ pub enum Variant {
     ///   FSLSPCS bits in OTG_HCFG, DSPD bit in OTG_DCFG, SDIS bit in OTG_DCTL,
     ///   OTG_GCCFG register, OTG_GPWRDN register, OTG_GADPCTL register". (The
     ///   last two are not modelled.)
-    /// * **A new `DCFG.DAD` is answered at only once the status stage has
-    ///   gone out.** §47.16.5 has firmware "1. Program the OTG_DCFG register
-    ///   with the device address received in the SetAddress command 2.
-    ///   Program the core to send out a status IN packet", in that order, and
-    ///   USB 2.0 §9.4.6 has the device keep its old address "until after the
-    ///   Status stage of this request is completed successfully". So the
-    ///   address moves when the next `IN` transfer on endpoint zero
-    ///   completes, not at the register write — the F4 model's behaviour,
-    ///   under which ST's own sequence leaves the status `IN` unanswered.
     ///
     /// The part's *counts* are properties, not this: an L476's OTG_FS has 12
     /// host channels, 6 endpoints and 1.25 KiB of FIFO RAM (§47.2.2, Table
@@ -2662,7 +2665,7 @@ impl Dwc2 {
             restored.rx.read = read.min(data.len());
             restored.rx.current = Some(RxPacket { status, data });
         }
-        restored.dev = device::load(r)?;
+        restored.dev = device::load(r, self.variant())?;
 
         {
             let mut state = self.state.lock();
@@ -3080,6 +3083,23 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS_NAME, |props| {
         Ok(Arc::new(Dwc2Controller::new(props)?))
+    })
+}
+
+/// Register the upgrade steps of `usb.dwc2`'s snapshot chunk.
+///
+/// Version 3 to 4 appends the pending-status-stage flag as
+/// `STATUS_DUE_FROM_V3`, which the loader resolves by the core's variant:
+/// what a version 3 build did is exactly what that variant then does.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered for this class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 3, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_u32(device::STATUS_DUE_FROM_V3)
     })
 }
 

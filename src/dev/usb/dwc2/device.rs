@@ -390,6 +390,11 @@ pub(super) struct DeviceState {
     /// The address the device half is *answering at*, which is not always
     /// `DCFG.DAD`: see [`DeviceState::latch_address`].
     address: u8,
+    /// A `SETUP` has arrived on endpoint zero and no `IN` transfer on it has
+    /// completed since: a `DAD` written now waits for that `IN`, which is the
+    /// status stage if the request was `SET_ADDRESS`
+    /// ([`DeviceState::latch_address`]).
+    status_due: bool,
     /// Sixteen always, whatever the configured endpoint count is — the same
     /// argument the host channels make: a snapshot's shape must not depend on a
     /// construction property.
@@ -412,6 +417,7 @@ impl DeviceState {
             dieptxf: [0x0200_0400; MAX_ENDPOINTS],
             fnsof: 0,
             address: 0,
+            status_due: false,
             din: core::array::from_fn(|_| InEndpoint::default()),
             dout: core::array::from_fn(|_| OutEndpoint::default()),
         }
@@ -455,6 +461,7 @@ impl DeviceState {
         }
         self.fnsof = 0;
         self.address = 0;
+        self.status_due = false;
     }
 
     /// The address the core is answering at.
@@ -464,23 +471,27 @@ impl DeviceState {
 
     /// Start answering at `DCFG.DAD`.
     ///
-    /// **When** this happens is the variant's. On [`Variant::F4`] it is the
-    /// `DCFG` write itself, as this model has always had it. On
-    /// [`Variant::L4`] it is the end of the next `IN` transfer on endpoint
-    /// zero, because that is the order RM0351 §47.16.5 gives firmware —
-    /// "Endpoint initialization on SetAddress command: 1. Program the
-    /// OTG_DCFG register with the device address received in the SetAddress
-    /// command 2. Program the core to send out a status IN packet" — and USB
-    /// 2.0 §9.4.6 says what the bus then requires: "The USB device does not
+    /// **When** this happens is the same on both variants: at the end of the
+    /// next `IN` transfer on endpoint zero, if a control transfer is under way
+    /// ([`DeviceState::status_due`]), and at the `DCFG` write otherwise.
+    ///
+    /// The first case is the order the reference manuals give firmware —
+    /// RM0351 §47.16.5 for the L4 and RM0033/RM0090's OTG_FS "Device
+    /// programming model" for the F2/F4, word for word: "Endpoint
+    /// initialization on SetAddress command: 1. Program the OTG_FS_DCFG
+    /// register with the device address received in the SetAddress command
+    /// 2. Program the core to send out a status IN packet" — and USB 2.0
+    /// §9.4.6 says what the bus then requires: "The USB device does not
     /// change its device address until after the Status stage of this request
     /// is completed successfully." A core that moved at step 1 would leave
-    /// the host's status `IN`, still addressed to the old address, unanswered;
-    /// ST's stack (`USB_SetDevAddress` from the setup handler, then a
-    /// zero-length `IN`) depends on it not doing so.
+    /// the host's status `IN`, still addressed to the old address, unanswered
+    /// (rsemu #98: every F2/F4 enumeration failed at `SET_ADDRESS`).
     ///
-    /// What silicon does with a `DAD` written when *no* status stage follows
-    /// is not in the manual; here it waits for the next endpoint-zero `IN`
-    /// like any other.
+    /// The second is a firmware that does it the other way round, arming the
+    /// zero-length status `IN` first and writing `DAD` from its `XFRC`
+    /// interrupt: the status stage has completed by then, the host has moved
+    /// on to the new address, and so does the core, at once. Both orders end
+    /// with the device at its new address before the host's next request.
     fn latch_address(&mut self) {
         self.address = ((self.dcfg >> DCFG_DAD_SHIFT) & DCFG_DAD_MASK) as u8;
     }
@@ -650,7 +661,7 @@ pub(super) fn write(core: &Dwc2, state: &mut State, offset: u64, value: u32) -> 
     match offset {
         DCFG => {
             dev.dcfg = value & DCFG_WRITABLE;
-            if core.variant() == Variant::F4 {
+            if !dev.status_due {
                 dev.latch_address();
             }
         }
@@ -957,15 +968,22 @@ pub(super) fn save<S: Sink + ?Sized>(dev: &DeviceState, w: &mut S) -> Result<()>
     }
     // Version 3.
     w.write_u32(u32::from(dev.address))?;
+    // Version 4.
+    w.write_u32(u32::from(dev.status_due))?;
     Ok(())
 }
 
-/// Restore what [`save`] wrote.
+/// What a version 3 chunk's upgrade step writes for `status_due`: not a value
+/// a version 4 build saves, so [`load`] can tell it apart and resolve it by
+/// the variant.
+pub(super) const STATUS_DUE_FROM_V3: u32 = 2;
+
+/// Restore what [`save`] wrote, for a core of `variant`.
 ///
 /// # Errors
 ///
 /// [`Error::State`] for a truncated or malformed chunk.
-pub(super) fn load<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<DeviceState> {
+pub(super) fn load<'a, S: Source<'a> + ?Sized>(r: &mut S, variant: Variant) -> Result<DeviceState> {
     let mut dev = DeviceState {
         dcfg: r.read_u32()?,
         dctl: r.read_u32()?,
@@ -977,6 +995,7 @@ pub(super) fn load<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<DeviceState>
         diepempmsk: r.read_u32()?,
         fnsof: r.read_u32()?,
         address: 0,
+        status_due: false,
         dieptxf: [0; MAX_ENDPOINTS],
         din: core::array::from_fn(|_| InEndpoint::default()),
         dout: core::array::from_fn(|_| OutEndpoint::default()),
@@ -1019,6 +1038,19 @@ pub(super) fn load<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<DeviceState>
     // Seven bits on the wire (USB 2.0 §8.3.2.1), so seven here whatever the
     // chunk says.
     dev.address = (r.read_u32()? & DCFG_DAD_MASK) as u8;
+    dev.status_due = match r.read_u32()? {
+        0 => false,
+        1 => true,
+        // Before version 4 the variant decided: an F4 moved at every `DCFG`
+        // write and an L4 at the next endpoint-zero `IN`, which is what
+        // `status_due` clear and set reproduce exactly.
+        STATUS_DUE_FROM_V3 => variant == Variant::L4,
+        other => {
+            return Err(Error::State(alloc::format!(
+                "usb.dwc2: a pending status stage of {other}, not a flag"
+            )));
+        }
+    };
     Ok(dev)
 }
 
@@ -1238,6 +1270,12 @@ fn accept_setup(core: &Dwc2, state: &mut State, endpoint: u8, packet: SetupPacke
     // device refused).
     state.dev.din[index].ctl &= !EPCTL_STALL;
     state.dev.dout[index].ctl &= !EPCTL_STALL;
+    if index == 0 {
+        // A control transfer has begun: a `DAD` written before its next
+        // `IN` completes is answered at only after it
+        // ([`DeviceState::latch_address`]).
+        state.dev.status_due = true;
+    }
     Status::Ack
 }
 
@@ -1325,6 +1363,7 @@ fn answer_in(
             // for any other transfer `DAD` has not moved and neither does
             // the address.
             state.dev.latch_address();
+            state.dev.status_due = false;
         }
     }
     Completion::ack(want as u64)
