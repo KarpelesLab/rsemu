@@ -74,7 +74,8 @@
 //!   its UART receives everything it sends (§8.5). That is a property of the
 //!   *wiring*, and every driver discards it. [`SwiLink::recv`] answers what the
 //!   **device** drove, so a test reads what the part said rather than what it
-//!   just asked.
+//!   just asked; a UART model that has a half-duplex mode hears its own frames
+//!   by that mode, as `st.usart` does.
 //! * **Edges.** There is no wired, bit-banged front end here the way
 //!   [`crate::bus::i2c::wires`] is one, because SWI's own data sheet defines
 //!   the timings as UART frames. A guest that bit-bangs SWI through GPIO would
@@ -83,16 +84,30 @@
 //! * **Time.** Like [`crate::bus::i2c::I2cBus`], this fabric holds no clock:
 //!   *time belongs to the host*, which is the only end with a baud generator.
 //!   A UART model that drives this link charges its own scheduler a frame time
-//!   per [`SwiLink::send`].
+//!   per frame, and pulls the part's tokens at the instants they are on the
+//!   line: [`TURNAROUND_NS`] after its last frame, then one
+//!   [`TOKEN_FRAME_PS`] apart.
+//!
+//! # A real UART on the line
+//!
+//! [`SwiLink::send`] assumes the host sends each token as a 7N1 frame of its
+//! own value. A UART model knows better — the format and rate the guest
+//! programmed — so it builds the [`UartFrame`] the line carries, hands the
+//! part the tokens a 7N1 receiver at [`BAUD`] samples out of it
+//! ([`UartFrame::tokens`], [`SwiLink::deliver`]), and turns each token the part
+//! drives back into what *its* receiver samples ([`receive`]). That is what
+//! makes a mis-clocked driver fail as it does on silicon: `0x7F` at
+//! 115.2 kBaud is not a one, and a receiver at the wrong rate sees framing
+//! errors and noise.
 //!
 //! # Finding each other
 //!
 //! As in [`crate::bus::i2c::buses`]: a named rendezvous table, [`links`], since
 //! a machine description can only hand two independently constructed objects a
-//! *name*. There is no in-tree UART that speaks this yet — `host::chardev` is a
-//! byte stream, not a frame seam (`src/dev/stm32/usart.rs` says why its TX is
-//! not a wire) — so today the host end is a test or a downstream driver. The
-//! device end is complete.
+//! *name*. The in-tree host end is `st.usart` with `swi = "<link>"` (under
+//! `timing = "brr"`, with its `kernel-hz`); a test or a downstream driver can
+//! also drive a link directly. The device end is the ATECC model's
+//! single-wire face.
 
 #[cfg(test)]
 mod tests;
@@ -165,6 +180,16 @@ impl Token {
     /// enough** — see the module docs.
     pub const WAKE: Token = Token(0x00);
 
+    /// A frame the part could not read as a token at its own rate: its stop
+    /// bit was low where the part sampled it, or the low pulse that began it
+    /// was shorter than half a token bit.
+    ///
+    /// What a host end reports for a frame sent at the wrong baud rate or
+    /// width ([`UartFrame::tokens`]). Bit 7 is never on a 7N1 wire, so this
+    /// value cannot be confused with anything a well-formed frame carries,
+    /// and [`Token::bit`] answers `None` for it as for every reserved value.
+    pub const MALFORMED: Token = Token(0x80);
+
     /// The token carrying `bit`.
     #[must_use]
     #[inline]
@@ -231,6 +256,7 @@ impl fmt::Debug for Token {
             Some(true) => f.write_str("Token::ONE"),
             Some(false) => f.write_str("Token::ZERO"),
             None if self.0 == 0 => f.write_str("Token::WAKE"),
+            None if self.0 == 0x80 => f.write_str("Token::MALFORMED"),
             None => write!(f, "Token({:#04x})", self.0),
         }
     }
@@ -302,6 +328,229 @@ pub fn tokens_of(byte: u8) -> [Token; TOKEN_BITS as usize] {
         i += 1;
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// A real UART on the line
+// ---------------------------------------------------------------------------
+
+/// Picoseconds in a second: the unit the line's arithmetic is done in, so a
+/// bit time at any rate a UART can make is an integer with room to spare and
+/// no float comes near the time path (`CLAUDE.md`, "Determinism").
+pub const PS_PER_SECOND: u64 = 1_000_000_000_000;
+
+/// One bit time at `baud`, in picoseconds. Zero for a rate of zero.
+#[must_use]
+pub const fn bit_ps(baud: u64) -> u64 {
+    match PS_PER_SECOND.checked_div(baud) {
+        Some(ps) => ps,
+        None => 0,
+    }
+}
+
+/// How long the part takes to drive one token back: a whole 7N1 frame at the
+/// token rate, start, seven data bits and the stop bit, in picoseconds
+/// (DS40002249B §8.1: the bit timings are "designed to permit a standard UART
+/// running at 230.4 kBaud to … receive the tokens").
+pub const TOKEN_FRAME_PS: u64 = FRAME_BITS * bit_ps(BAUD);
+
+/// tTURNAROUND: how long after the last token of a transmit flag the part
+/// starts driving its answer, in nanoseconds (DS40002249B §8.2 "Transmit
+/// Flag": "wait for a bus turnaround time and then start transmitting").
+///
+/// 64 µs. The value is the one the Coldcard SE1 interface comment on rsemu
+/// #27 gives (§2, "What the chip side must do", item 5): a host flushes its
+/// receiver after the flag to drop its own echo, and an answer that started
+/// sooner than that would race the flush. A host end charges it before the
+/// first frame it receives after one it sent.
+pub const TURNAROUND_NS: u64 = 64_000;
+
+/// One frame as a real UART puts it on the line: its data field, how wide
+/// that is, its stop bits and the bit time it was sent at.
+///
+/// The host end of [`SwiLink`] when the host is a UART model rather than a
+/// test: a frame is what the line carries *given the format and the baud
+/// rate the guest programmed*, and the part reads tokens out of it by
+/// sampling at its own rate ([`UartFrame::tokens`]). That is what makes a
+/// mis-clocked driver fail the way it does on silicon — `0x7F` sent at
+/// 115.2 kBaud has a start bit two token bits long, and the part sees a
+/// malformed token rather than a one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UartFrame {
+    /// The data field, least significant bit first on the wire, parity bit
+    /// (if any) included as its top bit.
+    pub data: u16,
+    /// How many bits the data field is: 7, 8 or 9.
+    pub data_bits: u32,
+    /// Stop bits, in half bits: 1 is half a stop bit, 2 one, 3 one and a
+    /// half, 4 two.
+    pub stop_half_bits: u32,
+    /// One bit time, in picoseconds.
+    pub bit_ps: u64,
+}
+
+impl UartFrame {
+    /// The frame as levels and durations: `(high, picoseconds)`, adjacent
+    /// runs of one level merged, idle (high) before and after.
+    fn waveform(&self) -> Vec<(bool, u64)> {
+        let mut out: Vec<(bool, u64)> = Vec::with_capacity(12);
+        let mut push = |level: bool, ps: u64| match out.last_mut() {
+            Some((last, len)) if *last == level => *len += ps,
+            _ => out.push((level, ps)),
+        };
+        push(false, self.bit_ps);
+        for i in 0..self.data_bits {
+            push((self.data >> i) & 1 != 0, self.bit_ps);
+        }
+        push(true, self.bit_ps * u64::from(self.stop_half_bits) / 2);
+        out
+    }
+
+    /// How long this frame holds the line low at a stretch, at most, in
+    /// nanoseconds — which is what decides a wake (DS40002249B §8.1).
+    #[must_use]
+    pub fn low_ns(&self) -> u64 {
+        self.waveform()
+            .iter()
+            .filter(|(high, _)| !high)
+            .map(|(_, ps)| *ps)
+            .max()
+            .unwrap_or(0)
+            / 1_000
+    }
+
+    /// What a part sampling the line at the token rate reads out of this
+    /// frame: each token, with the low time the part measured for it.
+    ///
+    /// The part is modelled as a 7N1 receiver at [`BAUD`]: a falling edge
+    /// starts a token, each of its nine bits is sampled in the middle of its
+    /// token-rate bit time, and a stop bit sampled low, or a start pulse
+    /// shorter than half a bit, makes the token [`Token::MALFORMED`]. That is
+    /// the token definition DS40002249B §8.1 and DS40002025A Table 5-1 give
+    /// in UART terms, applied to whatever the host actually sent; a frame at
+    /// the token rate and width reads back exactly as its value. The low time
+    /// is the longest low run that starts inside the token, measured whole, so
+    /// a slow `0x00` that outlasts its token still reports every nanosecond of
+    /// its low pulse — the part decides from that whether it was a wake.
+    ///
+    /// After a token's stop bit the part looks for the next falling edge, so
+    /// a frame much slower than the token rate can carry more than one.
+    #[must_use]
+    pub fn tokens(&self) -> Vec<(Token, u64)> {
+        let wave = self.waveform();
+        // The start of each run, and its level.
+        let mut runs: Vec<(u64, u64, bool)> = Vec::with_capacity(wave.len());
+        let mut at = 0u64;
+        for (high, ps) in &wave {
+            runs.push((at, at + ps, *high));
+            at += ps;
+        }
+        let level = |t: u64| {
+            runs.iter()
+                .find(|(start, end, _)| t >= *start && t < *end)
+                .is_none_or(|(_, _, high)| *high)
+        };
+        let part_bit = bit_ps(BAUD);
+        let mut out = Vec::new();
+        let mut ready = 0u64;
+        // Every low run begins with a falling edge: the line is idle high
+        // before the frame, and runs alternate.
+        for &(edge, run_end, high) in &runs {
+            if high || edge < ready {
+                continue;
+            }
+            let window = edge + FRAME_BITS * part_bit;
+            let low_ps = runs
+                .iter()
+                .filter(|(start, _, h)| !h && *start >= edge && *start < window)
+                .map(|(start, end, _)| end - start)
+                .max()
+                .unwrap_or(0);
+            let sample = |bit: u64| level(edge + bit * part_bit + part_bit / 2);
+            let mut value = 0u8;
+            for bit in 0..7u64 {
+                value |= u8::from(sample(1 + bit)) << bit;
+            }
+            let start_ok = run_end - edge >= part_bit / 2;
+            let stop_ok = sample(FRAME_BITS - 1);
+            let token = if start_ok && stop_ok {
+                Token(value)
+            } else {
+                Token::MALFORMED
+            };
+            out.push((token, low_ps / 1_000));
+            // Ready for the next start once the stop bit has been sampled.
+            ready = edge + (FRAME_BITS - 1) * part_bit + part_bit / 2;
+        }
+        out
+    }
+}
+
+/// What a UART receiver makes of one token the part drove, at its own bit
+/// time and width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Received {
+    /// The data field as sampled, least significant bit first.
+    pub data: u16,
+    /// The stop bit was sampled low: a framing error.
+    pub framing_error: bool,
+    /// The samples inside one bit disagreed: noise.
+    pub noise: bool,
+}
+
+/// What a UART receiving `data_bits`-bit frames at `bit_ps` reads when the
+/// part drives `token` at the token rate.
+///
+/// The part's frame is 7N1 at [`BAUD`] with the line idle high after it. The
+/// receiver starts on the token's falling edge and samples each of its own bit
+/// times in the middle — or, with `three_samples`, at seven, eight and nine
+/// sixteenths of the bit, takes the majority and reports a disagreement as
+/// noise, which is what an STM32 USART does unless `CR3.ONEBIT` is set
+/// (RM0351 Rev 11 §40.5.5, "Noise error"). A matching receiver reads the
+/// token's value back; a mismatched one reads what its sampling instants
+/// happen to land on, framing error included.
+///
+/// Each token is taken alone: a receiver whose frame is longer than the
+/// part's samples idle line where the part's *next* token may already have
+/// begun. Good enough to make a mis-clocked host fail, which is its purpose;
+/// a host at the token rate never sees the difference.
+#[must_use]
+pub fn receive(token: Token, data_bits: u32, bit_ps: u64, three_samples: bool) -> Received {
+    let part_bit = self::bit_ps(BAUD);
+    let level = |t: u64| -> bool {
+        let bit = t / part_bit;
+        match bit {
+            0 => false,
+            1..=7 => (token.0 >> (bit - 1)) & 1 != 0,
+            _ => true,
+        }
+    };
+    let mut noise = false;
+    let mut sample = |bit: u64| -> bool {
+        let base = bit * bit_ps;
+        if three_samples {
+            let a = level(base + bit_ps * 7 / 16);
+            let b = level(base + bit_ps * 8 / 16);
+            let c = level(base + bit_ps * 9 / 16);
+            if a != b || b != c {
+                noise = true;
+            }
+            (u8::from(a) + u8::from(b) + u8::from(c)) >= 2
+        } else {
+            level(base + bit_ps / 2)
+        }
+    };
+    let _start = sample(0);
+    let mut data = 0u16;
+    for bit in 0..u64::from(data_bits) {
+        data |= u16::from(sample(1 + bit)) << bit;
+    }
+    let stop = sample(1 + u64::from(data_bits));
+    Received {
+        data,
+        framing_error: !stop,
+        noise,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -476,6 +725,25 @@ impl SwiLink {
         };
         if let Some(slave) = slave {
             slave.token(token, token.low_ns(baud));
+        }
+    }
+
+    /// A host end that knows its own line hands the part one token, with the
+    /// low time it measured.
+    ///
+    /// [`send`](SwiLink::send) works the low time out from this link's baud
+    /// rate and assumes a 7N1 frame of the token's value; a UART model knows
+    /// better — the rate and width the guest programmed — and reads its
+    /// tokens out of the frame itself ([`UartFrame::tokens`]). The link's own
+    /// baud rate plays no part here.
+    pub fn deliver(&self, token: Token, low_ns: u64) {
+        let slave = {
+            let mut inner = self.inner.lock();
+            inner.sent = inner.sent.saturating_add(1);
+            inner.slave.clone()
+        };
+        if let Some(slave) = slave {
+            slave.token(token, low_ns);
         }
     }
 

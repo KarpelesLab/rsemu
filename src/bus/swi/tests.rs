@@ -219,3 +219,79 @@ fn two_ends_meet_through_the_named_table() {
     assert!(links::close(&hosts, "swi0"));
     assert!(links::get(&hosts, "swi0").expect("no clash").is_none());
 }
+
+/// A frame of `data` as a 7N1 UART at `baud` puts it on the line.
+fn frame_7n1(data: u16, baud: u64) -> UartFrame {
+    UartFrame {
+        data,
+        data_bits: 7,
+        stop_half_bits: 2,
+        bit_ps: bit_ps(baud),
+    }
+}
+
+#[test]
+fn a_frame_at_the_token_rate_reads_back_as_its_value() {
+    // DS40002025A Table 5-1 in UART terms: at 230.4 kBaud 7N1 the part reads
+    // a frame's own value, and a 0x00 is low for its start bit and seven data
+    // bits — 34.7 µs, the wake the stock Coldcard driver sends.
+    assert_eq!(frame_7n1(0x7f, BAUD).tokens(), vec![(Token::ONE, 4_340)]);
+    assert_eq!(frame_7n1(0x7d, BAUD).tokens(), vec![(Token::ZERO, 4_340)]);
+    assert_eq!(frame_7n1(0x00, BAUD).tokens(), vec![(Token::WAKE, 34_722)]);
+    assert_eq!(frame_7n1(0x00, BAUD).low_ns(), Token::WAKE.low_ns(BAUD));
+}
+
+#[test]
+fn a_frame_at_the_wrong_rate_is_not_a_token() {
+    // rsemu #75: "At 115200 baud, a 0x7F frame is not a valid token." Its
+    // start bit is two token bits long, so the part samples the first data
+    // bit low — a value Table 5-1 does not define.
+    let slow = frame_7n1(0x7f, BAUD / 2).tokens();
+    assert_eq!(slow.len(), 1);
+    assert_eq!(slow[0].0, Token(0x7e));
+    assert_eq!(slow[0].0.bit(), None);
+    // The slowed-down 0x00 of DS40002249B §7.1.1 has no valid value either,
+    // but its low time is the 69 µs that makes it a wake to any part.
+    assert_eq!(
+        frame_7n1(0x00, BAUD / 2).tokens(),
+        vec![(Token::MALFORMED, 69_444)]
+    );
+    // Eight data bits at the token rate put a ninth bit where the part
+    // samples its stop bit: a zero there is a framing error to the part.
+    let wide = UartFrame {
+        data: 0x7f,
+        data_bits: 8,
+        stop_half_bits: 2,
+        bit_ps: bit_ps(BAUD),
+    };
+    assert_eq!(wide.tokens(), vec![(Token::MALFORMED, 4_340)]);
+    // And a frame much faster than the token rate is over before the part
+    // has sampled half its start bit.
+    assert_eq!(
+        frame_7n1(0x7f, BAUD * 4).tokens(),
+        vec![(Token::MALFORMED, 1_085)]
+    );
+}
+
+#[test]
+fn a_receiver_at_the_token_rate_reads_each_token_back() {
+    let bit = bit_ps(BAUD);
+    for token in [Token::ONE, Token::ZERO] {
+        assert_eq!(
+            receive(token, 7, bit, true),
+            Received {
+                data: u16::from(token.0),
+                framing_error: false,
+                noise: false,
+            }
+        );
+    }
+    // Four times too fast, the receiver samples its stop bit inside the
+    // zero token's second low pulse.
+    assert!(receive(Token::ZERO, 7, bit / 4, false).framing_error);
+    // Three samples straddling an edge disagree: noise, which a receiver at
+    // the token rate never sees.
+    let noisy = (0..64u64).any(|k| receive(Token::ZERO, 7, bit * 2 / 3 + k * 500, true).noise);
+    assert!(noisy, "some mismatched rate lands a sample on an edge");
+    assert!(!receive(Token::ZERO, 7, bit, true).noise);
+}
