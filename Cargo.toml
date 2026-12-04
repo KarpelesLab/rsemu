@@ -3009,6 +3009,8 @@ machine-stm32u575 = [
     "dev-stm32-dbgmcu",
     "dev-stm32-crc",
     "dev-stm32-rng",
+    # GPDMA1, sixteen channels with linked lists, at 0x40020000.
+    "dev-stm32-gpdma",
 ]
 
 # The STM32U585 board (machines/stm32u585.machine): the U575 with its crypto

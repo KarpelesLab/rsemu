@@ -124,6 +124,7 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
 | GPIO A–I | `st.gpio`, `variant = "u5"` | adds `BRR`, `HSLVR`, `SECCFGR`; the reset values make every pin analog except the debug pins |
 | USART1–3, UART4/5, LPUART1 | `st.usart`, `variant = "u5"` | `TEACK`/`REACK`, the 8-deep FIFO mode, `PRESC`, `AUTOCR` |
 | TIM1/8 (advanced), TIM2–5 (TIM2/5 32-bit), TIM6/7 (basic), TIM15–17 | `st.tim`, `layout = "u5"` | the U5 register map with `CCR5`… `OR1` and `DCR`/`DMAR` at `0x3dc` |
+| GPDMA1 | `st.gpdma` | sixteen channels at `0x40020000`, direct or linked-list programming, `PAM` padding/truncation/packing, the exchanges, 2D addressing and repeated blocks on 12–15, link step mode, suspend/abort, a Secure and privileged state per channel; a beat per HCLK cycle; `req<n>` request inputs, though no peripheral here drives one yet. Triggers are not modelled |
 | IWDG, WWDG | `st.iwdg` `variant = "u5"`, `st.wwdg` | the four-bit prescaler and early wakeup; the three-bit `WDGTB` |
 | CRC | `st.crc`, `variant = "u5"` | |
 | RNG | `st.rng`, `variant = "u5"` | the `CONDRST` handshake; numbers from the board's `seed` |
@@ -166,9 +167,10 @@ again while its own handler ran.
 - **TrustZone** on `stm32u575`/`stm32u585`, above; on `stm32u585-tz`, the
   Secure register banks of the TrustZone-aware peripherals and the MPCWM
   watermarks. `SAES` on all three.
-- **GPDMA1 and LPDMA1.** The U5's DMA controllers are a new design (linked
-  lists, per-channel FIFOs) that `st.dma` does not cover; their addresses are
-  unmapped and no peripheral drives a request.
+- **LPDMA1**, and every peripheral's DMA request: GPDMA1 is there
+  (`tests/stm32u5_gpdma.rs` copies memory to memory with it), but no U5
+  peripheral model raises a request line yet, and GPDMA1's triggers are not
+  wired.
 - **The RTC and TAMP.** The U5 RTC is the newer layout (`ICSR`, `SR`/`MISR`/
   `SCR`, tamper split out) and `st.rtc` is the F4/L4 one; unmapped rather than
   wrong.

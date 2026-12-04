@@ -308,6 +308,9 @@ def body(name, p):
     w("  object rng  \"st.rng\"  { clock = hse * 3, seed = seed, variant = \"u5\" }")
     if p["hash"]:
         w("  object hash \"st.hash\" { variant = \"u5\" }")
+    w("  # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same")
+    w("  # bus as the core.")
+    w(f"  object gpdma1 \"st.gpdma\" {{ clock = hclk, space = mem, tzen = {'true' if tz else 'false'} }}")
     if tz:
         w("")
         w("  # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each")
@@ -371,6 +374,7 @@ def body(name, p):
         ("apb2-base + 0x4000", "0x3e4", "tim15"),
         ("apb2-base + 0x4400", "0x3e4", "tim16"),
         ("apb2-base + 0x4800", "0x3e4", "tim17"),
+        ("ahb1-base + 0x0000", "0x1000", "gpdma1"),
         ("ahb1-base + 0x2000", "0x100", "eflash"),
         ("ahb1-base + 0x3000", "0x18", "crc"),
         ("ahb1-base + 0x10400", "0x30", "icache"),
@@ -416,6 +420,10 @@ def body(name, p):
         ("eflash.irq", 6, "FLASH"),
         ("rcc.irq", 9, "RCC"),
         ("iwdg.irq", 27, "IWDG (early wakeup)"),
+    ]
+    irqs += [(f"gpdma1.irq{c}", 29 + c, f"GPDMA1_Channel{c}") for c in range(8)]
+    irqs += [(f"gpdma1.irq{c}", 72 + c, f"GPDMA1_Channel{c}") for c in range(8, 16)]
+    irqs += [
         ("tim1.irq-up", 42, "TIM1_UP"),
         ("tim1.irq-trg", 43, "TIM1_TRG_COM"),
         ("tim1.irq-cc", 44, "TIM1_CC"),
@@ -465,7 +473,7 @@ def body(name, p):
     w("  # header's RCC_xxxENR_yyyEN_Pos; RCC names the second register of a pair")
     w("  # with a `b` (AHB2ENR2 is `ahb2enb`, APB1ENR2 is `apb1enb`).")
     w("  # ---------------------------------------------------------------------")
-    gates = [("ahb3", 2, "pwr"), ("ahb1", 12, "crc")]
+    gates = [("ahb3", 2, "pwr"), ("ahb1", 0, "gpdma1"), ("ahb1", 12, "crc")]
     gates += [("ahb2", i, f"gpio{c}") for i, c in enumerate(PORTS)]
     if p["hash"]:
         gates.append(("ahb2", 17, "hash"))

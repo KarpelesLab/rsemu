@@ -171,6 +171,9 @@ machine "stm32u585" {
   # docs/platforms/stm32f407.md has why.
   object rng  "st.rng"  { clock = hse * 3, seed = seed, variant = "u5" }
   object hash "st.hash" { variant = "u5" }
+  # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same
+  # bus as the core.
+  object gpdma1 "st.gpdma" { clock = hclk, space = mem, tzen = false }
 
   # ---------------------------------------------------------------------
   # The map
@@ -200,6 +203,7 @@ machine "stm32u585" {
   map mem apb2-base + 0x4000   size 0x3e4 = tim15
   map mem apb2-base + 0x4400   size 0x3e4 = tim16
   map mem apb2-base + 0x4800   size 0x3e4 = tim17
+  map mem ahb1-base + 0x0000   size 0x1000 = gpdma1
   map mem ahb1-base + 0x2000   size 0x100 = eflash
   map mem ahb1-base + 0x3000   size 0x18  = crc
   map mem ahb1-base + 0x10400  size 0x30  = icache
@@ -229,6 +233,14 @@ machine "stm32u585" {
   wire eflash.irq    -> cpu.irq6    # FLASH
   wire rcc.irq       -> cpu.irq9    # RCC
   wire iwdg.irq      -> cpu.irq27   # IWDG (early wakeup)
+  wire gpdma1.irq0   -> cpu.irq29   # GPDMA1_Channel0
+  wire gpdma1.irq1   -> cpu.irq30   # GPDMA1_Channel1
+  wire gpdma1.irq2   -> cpu.irq31   # GPDMA1_Channel2
+  wire gpdma1.irq3   -> cpu.irq32   # GPDMA1_Channel3
+  wire gpdma1.irq4   -> cpu.irq33   # GPDMA1_Channel4
+  wire gpdma1.irq5   -> cpu.irq34   # GPDMA1_Channel5
+  wire gpdma1.irq6   -> cpu.irq35   # GPDMA1_Channel6
+  wire gpdma1.irq7   -> cpu.irq36   # GPDMA1_Channel7
   wire tim1.irq-up   -> cpu.irq42   # TIM1_UP
   wire tim1.irq-trg  -> cpu.irq43   # TIM1_TRG_COM
   wire tim1.irq-cc   -> cpu.irq44   # TIM1_CC
@@ -250,6 +262,14 @@ machine "stm32u585" {
   wire tim15.irq     -> cpu.irq69   # TIM15
   wire tim16.irq     -> cpu.irq70   # TIM16
   wire tim17.irq     -> cpu.irq71   # TIM17
+  wire gpdma1.irq8   -> cpu.irq80   # GPDMA1_Channel8
+  wire gpdma1.irq9   -> cpu.irq81   # GPDMA1_Channel9
+  wire gpdma1.irq10  -> cpu.irq82   # GPDMA1_Channel10
+  wire gpdma1.irq11  -> cpu.irq83   # GPDMA1_Channel11
+  wire gpdma1.irq12  -> cpu.irq84   # GPDMA1_Channel12
+  wire gpdma1.irq13  -> cpu.irq85   # GPDMA1_Channel13
+  wire gpdma1.irq14  -> cpu.irq86   # GPDMA1_Channel14
+  wire gpdma1.irq15  -> cpu.irq87   # GPDMA1_Channel15
   wire rng.irq       -> cpu.irq94   # RNG
   wire hash.irq      -> cpu.irq96   # HASH
   wire icache.irq    -> cpu.irq107  # ICACHE
@@ -276,6 +296,8 @@ machine "stm32u585" {
   # with a `b` (AHB2ENR2 is `ahb2enb`, APB1ENR2 is `apb1enb`).
   # ---------------------------------------------------------------------
   wire rcc.ahb3en2  -> pwr.enable
+  wire rcc.ahb1en0  -> gpdma1.enable
+  wire rcc.ahb1rst0  -> gpdma1.reset
   wire rcc.ahb1en12 -> crc.enable
   wire rcc.ahb1rst12 -> crc.reset
   wire rcc.ahb2en0  -> gpioa.enable
