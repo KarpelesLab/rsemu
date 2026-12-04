@@ -200,7 +200,11 @@
 //! register block reads as zero and drops writes, and — the half that matters
 //! for a counter — `CK_INT` is not there to be counted: the counter stands
 //! where it is with the prescaler's phase intact and resumes from there, never
-//! in a burst of the ticks it missed.
+//! in a burst of the ticks it missed. The timer is brought to each edge of
+//! the pin before the level changes ([`Gated::gate_enable`]), so the count
+//! stops and resumes on the cycle of the `RCC` write — on a crystal the core
+//! has to itself. On one it shares, the edge lands where the round began:
+//! a wire carries no requester to place it by.
 //!
 //! # Sources
 //!
@@ -3140,6 +3144,47 @@ impl Gated for Shared {
         // The contract says no lock is held here, which is what the outputs
         // this drops back to their idle levels need (`ROADMAP.md` §4.4).
         self.drive();
+    }
+
+    /// `TIMxEN` moved: the counter has (or loses) `CK_INT` from here on.
+    /// RM0351 §6.4.19, `RCC_APB1ENR1`: "Bit 0 TIM2EN: TIM2 timer clock
+    /// enable ... 0: TIM2 clock disabled 1: TIM2 clock enabled".
+    ///
+    /// The ticks before the edge are counted by the level they had, so the
+    /// timer is caught up first; left to the next access or the round's
+    /// close it would count, or skip, the whole span by the new level — a
+    /// clock taken away lost every count since the timer was last looked
+    /// at, and one given back counted the ticks it was away. Then the next
+    /// event is worked out again from where the timer stands: while the
+    /// clock was away it was stale, because a stopped counter's event moves
+    /// with every tick it stands still ([`Shared::glide`]). The catch-up
+    /// also notes the timer as reached (`LazyLink::sync_marked`), which is
+    /// what [`LazyHandle::event_moved`] does: the write was to `st.rcc`, not
+    /// to this timer, so no access of its own notes it, and without the note
+    /// the core that wrote `RCC_xxENR` would not look at the timer's event
+    /// again before the end of its round.
+    ///
+    /// Where the edge falls is where catch-up takes the timer: the writing
+    /// core's position when the core has its crystal to itself. On a
+    /// crystal it shares (a DMA stream enabled) that is where the round
+    /// began, as for an input on `itr`: the level arrives on a wire, which
+    /// carries no requester, so there is nobody to ask
+    /// [`LazyLink::accessor_tick`] about.
+    fn gate_enable(&self, high: bool) {
+        if self.gate.clocked() == high {
+            // Not an edge — a board's first drive of a pin it drew, or RCC
+            // republishing every gate after a load.
+            self.gate.set_enable(high);
+            return;
+        }
+        self.sync_marked();
+        {
+            // `quiet`: the pins are functions of registers this leaves
+            // alone ([`Shared::levels`]), so a drive has nothing to do.
+            let regs = self.regs.quiet();
+            self.gate.set_enable(high);
+            self.publish(&regs, self.tick.load(Ordering::Relaxed));
+        }
     }
 }
 

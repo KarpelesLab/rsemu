@@ -37,6 +37,16 @@
 //! core's own SysTick, which counts the processor clock and is an independent
 //! account of how long the core really waited.
 //!
+//! The last two tests drive the board as an embedder does: `run_for` in
+//! five-microsecond slices, at a five-microsecond quantum as well as the
+//! default, looking at `TIM2_CNT` and an update handler's tally between
+//! calls. They hold every slice to the count virtual time gives — for a
+//! counter started by a write with a stream enabled, and for one whose
+//! `TIM2EN` the core takes away and gives back. Before the timer was taken
+//! to each edge of its clock gate, a 5 µs quantum showed the second counter
+//! eight counts ahead after the clock came back (350 for 342, on
+//! `stm32l476`).
+//!
 //! The boards are the catalog's, built as `rsemu run` builds them. The
 //! programs are assembled by hand (ARMv7-M Architecture Reference Manual,
 //! DDI 0403, A7.7 for the encodings; RM0090 §18 and RM0351 §31 for the
@@ -827,5 +837,402 @@ fn a_wait_for_the_subsecond_count_ends_when_it_moves() {
         for burn in [round * 3 / 8, round * 11 / 20] {
             same_within(board, SLACK, |dma| subsecond_moves(board, dma, burn));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// driven from outside, in short slices
+// ---------------------------------------------------------------------------
+
+/// Where the update handler keeps its tally: how many updates it has taken,
+/// and what `TIM2_CNT` and `SYST_CVR` read on entry to the last one.
+const TALLY: u32 = 0x2000_0200;
+
+/// A period of `TIM2` in timer counts in the programs below: a quarter of a
+/// millisecond at 4 MHz, fifty five-microsecond slices.
+const PERIOD: u32 = 1_000;
+
+/// The update handler: note when it ran, count the update, acknowledge.
+///
+/// ```text
+///  tim2:  mov32 r3, TALLY
+///         ldr  r2, [r1, #8]       ; SYST_CVR
+///         str  r2, [r3, #8]
+///         ldr  r2, [r0, #CNT]     ; how many counts since the update
+///         str  r2, [r3, #4]
+///         ldr  r2, [r3, #0]
+///         adds r2, #1
+///         str  r2, [r3, #0]
+///         movs r2, #0
+///         str  r2, [r0, #SR]      ; acknowledge
+///         bx   lr
+/// ```
+fn tally_handler() -> Vec<u16> {
+    let mut handler = Asm(Vec::new());
+    handler.mov32(3, TALLY);
+    handler.ldr(2, 1, 8);
+    handler.str(2, 3, 8);
+    handler.ldr(2, 0, CNT);
+    handler.str(2, 3, 4);
+    handler.ldr(2, 3, 0);
+    handler.code(&[0x3201]); // adds r2, #1
+    handler.str(2, 3, 0);
+    handler.movs(2, 0);
+    handler.str(2, 0, SR);
+    handler.code(&[0x4770]);
+    handler
+        .0
+        .chunks(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect()
+}
+
+/// `TIM2` free-running with `ARR = PERIOD - 1` and its update interrupt
+/// enabled, started by the core in the middle of a round; with `gate`, the
+/// core then takes `TIM2EN` away after one burn and gives it back after the
+/// other.
+///
+/// ```text
+///  reset: <prologue: ARR = PERIOD - 1> <interrupts: UIE>
+///         mov32 r5, RCC_APB1ENR(1)
+///         ldr  r6, [r5]           ; TIM2EN set
+///         mov  r7, r6
+///         movs r2, #1
+///         bics r7, r2             ; TIM2EN clear
+///         <burn>
+///         movs r2, #1
+///         mov32 r3, RESULTS
+///         ldr  r4, [r1, #8]       ; SYST_CVR
+///         str  r2, [r0, #CR1]     ; CEN
+///         str  r4, [r3, #0]
+///   gate: <burn>
+///         mov32 r3, RESULTS
+///         ldr  r4, [r1, #8]
+///         str  r7, [r5]           ; TIM2EN clear: the counter stops
+///         str  r4, [r3, #4]
+///         <burn>
+///         mov32 r3, RESULTS
+///         ldr  r4, [r1, #8]
+///         str  r6, [r5]           ; TIM2EN set: it goes on from there
+///         str  r4, [r3, #8]
+///         mov32 r3, RESULTS
+///         movs r2, #1
+///         str  r2, [r3, #20]      ; done
+///    1:   wfi
+///         b    1b
+/// ```
+///
+/// Each of the three writes is the instruction after a `SYST_CVR` read, so
+/// the cycles between two readings are the cycles between their writes.
+fn slices_program(board: &Board, dma: Dma, burn: u32, gate: Option<(u32, u32)>) -> Vec<u8> {
+    image(&tally_handler(), |code| {
+        prologue(code, board, dma, 0, PERIOD - 1);
+        interrupts(code, 1 << 0);
+        code.mov32(5, board.tim2en);
+        code.ldr(6, 5, 0);
+        code.code(&[0x4637]); // mov r7, r6
+        code.movs(2, 1);
+        code.code(&[0x4397]); // bics r7, r2
+        code.burn(burn);
+        code.movs(2, 1);
+        code.mov32(3, RESULTS);
+        code.ldr(4, 1, 8);
+        code.str(2, 0, CR1);
+        code.str(4, 3, 0);
+        if let Some((off, on)) = gate {
+            code.burn(off);
+            code.mov32(3, RESULTS);
+            code.ldr(4, 1, 8);
+            code.str(7, 5, 0);
+            code.str(4, 3, 4);
+            code.burn(on);
+            code.mov32(3, RESULTS);
+            code.ldr(4, 1, 8);
+            code.str(6, 5, 0);
+            code.str(4, 3, 8);
+        }
+        code.mov32(3, RESULTS);
+        code.movs(2, 1);
+        code.str(2, 3, 20);
+        // wfi ; b.n .-2 (T2, A7.7.12: imm11, from this instruction plus
+        // four, so -6 bytes is 0x7fd).
+        code.code(&[0xbf30, 0xe7fd]);
+    })
+}
+
+/// What an embedder sees between two `run_for` calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sample {
+    /// The core's cycle, from reset.
+    at: u64,
+    /// `TIM2_CNT`, by a debug read that moves nothing.
+    cnt: u32,
+    /// Updates the handler has taken.
+    updates: u32,
+    /// What `TIM2_CNT` read on entry to the last of them.
+    entry_cnt: u32,
+    /// What `SYST_CVR` read on entry to the last of them.
+    entry_systick: u32,
+}
+
+/// The core's cycle count, from reset.
+fn core_cycle(m: &Machine) -> u64 {
+    let cpu = m
+        .device("cpu")
+        .and_then(|d| d.domain())
+        .expect("the core has a clock domain");
+    m.clocks().ticks(cpu).expect("a tick count")
+}
+
+/// One run, as [`in_slices`] reports it.
+#[derive(Debug)]
+struct Run {
+    label: String,
+    samples: Vec<Sample>,
+    /// The `SYST_CVR` readings before the `CEN` write and the two gate
+    /// writes.
+    stored: [u32; 3],
+}
+
+impl Run {
+    fn last(&self) -> Sample {
+        *self.samples.last().expect("a sample")
+    }
+
+    /// The cycles from the `CEN` write to the first and to the second gate
+    /// write.
+    fn gate(&self) -> (u64, u64) {
+        let [s0, s1, s2] = self.stored;
+        (u64::from(cycles(s0, s1)), u64::from(cycles(s0, s2)))
+    }
+
+    /// The core cycle the `CEN` write took effect on, as the counter tells
+    /// it: the first sample in which it has counted, less what it counted.
+    /// Every other sample is then held to that.
+    fn start(&self) -> u64 {
+        let first = self
+            .samples
+            .iter()
+            .find(|s| s.cnt != 0)
+            .unwrap_or_else(|| panic!("{}: the counter never moved", self.label));
+        assert_eq!(first.updates, 0, "{}: the first count seen", self.label);
+        first.at - u64::from(first.cnt)
+    }
+}
+
+/// Boot `image` with rounds of `quantum_ns` and drive it as an embedder
+/// does: `run_for(slice_ns)` again and again, looking at the board between
+/// calls, until three milliseconds have passed.
+fn in_slices(board: &Board, dma: Dma, image: Vec<u8>, quantum_ns: u64, slice_ns: u64) -> Run {
+    const MICROS: u64 = 3_000;
+    let entry = catalog::machine(board.name).expect("this build ships the board");
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options.realize.media.insert("firmware", image);
+    options.realize.scheduler.quantum = GlobalTime::from_nanos(quantum_ns);
+    let registry = catalog::registry().expect("a registry");
+    let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
+        .unwrap_or_else(|e| panic!("{} does not realize: {e}", board.name));
+    let label = format!(
+        "{}, {dma:?}, quantum {quantum_ns} ns, slices of {slice_ns} ns",
+        board.name
+    );
+    let mut samples = Vec::new();
+    let mut elapsed = 0;
+    while elapsed < MICROS * 1_000 {
+        m.run_for(GlobalTime::from_nanos(slice_ns))
+            .expect("it runs");
+        elapsed += slice_ns;
+        samples.push(Sample {
+            at: core_cycle(&m),
+            cnt: word(&m, TIM2 + u32::from(CNT)),
+            updates: word(&m, TALLY),
+            entry_cnt: word(&m, TALLY + 4),
+            entry_systick: word(&m, TALLY + 8),
+        });
+    }
+    // `run_for` may return with up to a round elapsed and not yet executed;
+    // the next call executes it.
+    let whole = MICROS * u64::from(board.hclk) / 1_000_000;
+    let round = quantum_ns * u64::from(board.hclk) / 1_000_000_000;
+    assert!(
+        core_cycle(&m) + round >= whole,
+        "{label}: the core ran the span: {} of {whole} cycles",
+        core_cycle(&m)
+    );
+    assert_eq!(word(&m, RESULTS + 20), 1, "{label}: the program finished");
+    assert_eq!(
+        word(&m, board.dma_unit) & 1,
+        u32::from(dma == Dma::Waiting),
+        "{label}: the stream's EN"
+    );
+    let stored = [0, 4, 8].map(|off| word(&m, RESULTS + off));
+    Run {
+        label,
+        samples,
+        stored,
+    }
+}
+
+/// What `TIM2_CNT` reads, and how many updates the counter has made, at
+/// core cycle `at`: counting from `start`, and standing still between
+/// `gap`'s two cycles if there is one, both counted from `start`. Only the
+/// boards whose timer counts at the core's rate are run, so a count is a
+/// cycle.
+fn expected(start: u64, gap: Option<(u64, u64)>, at: u64) -> Option<(u32, u32)> {
+    let since = at.checked_sub(start)?;
+    let counts = match gap {
+        Some((off, _)) if since < off => since,
+        // The block reads as zero without its clock.
+        Some((off, on)) if since < on => return Some((0, off as u32 / PERIOD)),
+        Some((off, on)) => off + since - on,
+        None => since,
+    } as u32;
+    Some((counts % PERIOD, counts / PERIOD))
+}
+
+/// How late the last update's handler ran: in cycles, from the `CEN` write
+/// to the handler's `SYST_CVR` read, less the periods counted and the
+/// cycles the clock was away; and in counts, what it read of `TIM2_CNT`.
+fn lateness(run: &Run, gap: Option<(u64, u64)>) -> (u64, u32) {
+    let last = run.last();
+    assert!(last.updates > 2, "{}: {last:?}", run.label);
+    let away = gap.map_or(0, |(off, on)| on - off);
+    let since = u64::from(cycles(run.stored[0], last.entry_systick));
+    let lateness = since - away - u64::from(last.updates) * u64::from(PERIOD);
+    (lateness, last.entry_cnt)
+}
+
+/// Every sample of `run` against the arithmetic: the count `TIM2_CNT` holds,
+/// to the count, and the update tally, give or take the one whose handler is
+/// still on its way.
+fn check_samples(run: &Run, start: u64, gap: Option<(u64, u64)>) {
+    let mut checked = 0;
+    for s in &run.samples {
+        let Some((cnt, updates)) = expected(start, gap, s.at) else {
+            continue;
+        };
+        checked += 1;
+        let label = &run.label;
+        assert_eq!(
+            s.cnt, cnt,
+            "{label}: TIM2_CNT at cycle {} (started at {start}, gap {gap:?}): {s:?}",
+            s.at
+        );
+        // The handler counts an update some twenty cycles after it.
+        let on_its_way = cnt <= 2 * SLACK && s.updates + 1 == updates;
+        assert!(
+            s.updates == updates || on_its_way,
+            "{label}: {updates} updates by cycle {}: {s:?}",
+            s.at
+        );
+    }
+    assert!(checked > 0, "{}: no sample after the start", run.label);
+}
+
+/// The boards whose `TIM2` counts at the core's rate out of reset: the
+/// arithmetic above is in cycles.
+fn one_to_one() -> impl Iterator<Item = &'static Board> {
+    BOARDS.iter().filter(|b| b.hclk == b.timclk)
+}
+
+/// Each run of one program is held to that program's other runs: the same
+/// `SYST_CVR` readings before its writes, so the same instructions on the
+/// same cycles, and handlers exactly as late after their updates.
+fn same_program(board: &Board, runs: &[(Run, (u64, u32))]) {
+    let (first, late) = &runs[0];
+    for (run, l) in runs {
+        assert_eq!(
+            run.stored, first.stored,
+            "{}: the program's writes on the same cycles as in {}",
+            run.label, first.label
+        );
+        assert_eq!(
+            l, late,
+            "{}: the handler as late after its update as in {}",
+            run.label, first.label
+        );
+    }
+    assert!(
+        late.0 <= u64::from(SLACK),
+        "{}: a handler {late:?} after its update",
+        board.name
+    );
+}
+
+/// A timer the core starts with a register write counts from that write,
+/// and its update interrupts arrive on their counts, when the board is
+/// driven in five-microsecond `run_for` slices at a five-microsecond
+/// quantum with a DMA stream enabled: the core then shares its crystal,
+/// and nothing catches the timer up along it (`LazyHandle::writer_tick`
+/// places the write).
+///
+/// The control is the core alone on its crystal, which was always right: a
+/// different program (no stream is enabled), so what has to agree with it
+/// is how late each handler runs after its update — counted from the `CEN`
+/// write by the handler's own `SYST_CVR` reading, so independently of where
+/// the counter says it started. Then each run with the stream enabled, in
+/// five-microsecond slices at a five-microsecond and at a millisecond
+/// quantum and in one call at a millisecond quantum, is held to the
+/// arithmetic at every slice: `TIM2_CNT` is the cycles since the write,
+/// modulo the period, and the update tally their quotient.
+#[test]
+fn a_timer_started_by_a_write_counts_from_it_in_short_slices() {
+    for board in one_to_one() {
+        let burn = board.round() * 3 / 8;
+        let image = slices_program(board, Dma::Off, burn, None);
+        let alone = in_slices(board, Dma::Off, image, 5_000, 5_000);
+        check_samples(&alone, alone.start(), None);
+        let control = lateness(&alone, None);
+        let mut runs = Vec::new();
+        for (quantum, slice) in [(5_000, 5_000), (1_000_000, 5_000), (1_000_000, 3_000_000)] {
+            let image = slices_program(board, Dma::Waiting, burn, None);
+            let run = in_slices(board, Dma::Waiting, image, quantum, slice);
+            let late = lateness(&run, None);
+            assert_eq!(
+                late, control,
+                "{}: the handler as late after its update as in {}",
+                run.label, alone.label
+            );
+            // One program, so one start: the first run's slices tell it, and
+            // the runs after it are held to the same.
+            let start = runs
+                .first()
+                .map_or_else(|| run.start(), |(r, _): &(Run, _)| r.start());
+            check_samples(&run, start, None);
+            runs.push((run, late));
+        }
+        same_program(board, &runs);
+    }
+}
+
+/// A timer whose clock the RCC takes away and gives back stands still in
+/// between and goes on from there, and the update the returning clock
+/// brings interrupts on its count — in five-microsecond slices at a
+/// five-microsecond quantum, in the same slices at a millisecond one, and
+/// in one call.
+///
+/// No stream is enabled, so the core has its crystal to itself. The gate
+/// reaches the timer through a wire from `st.rcc`, which carries no
+/// requester: on a shared crystal the timer cannot tell where the write
+/// that moved it was made, and takes the edge where the round began.
+#[test]
+fn a_timer_without_its_clock_stands_still_and_goes_on() {
+    for board in one_to_one() {
+        let burn = board.round() * 3 / 8;
+        // At four cycles a trip: about 80 and 200 counts of the period.
+        let gate = Some((board.round() / 48, board.round() / 20));
+        let mut runs = Vec::new();
+        for (quantum, slice) in [(5_000, 5_000), (1_000_000, 5_000), (1_000_000, 3_000_000)] {
+            let image = slices_program(board, Dma::Off, burn, gate);
+            let run = in_slices(board, Dma::Off, image, quantum, slice);
+            let start = runs
+                .first()
+                .map_or_else(|| run.start(), |(r, _): &(Run, _)| r.start());
+            let gap = run.gate();
+            check_samples(&run, start, Some(gap));
+            let late = lateness(&run, Some(gap));
+            runs.push((run, late));
+        }
+        same_program(board, &runs);
     }
 }

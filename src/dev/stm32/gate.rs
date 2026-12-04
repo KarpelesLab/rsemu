@@ -84,10 +84,10 @@
 //!
 //! Today most devices hold, and [`sdio`](super::sdio), [`sdmmc`](super::sdmmc)
 //! and [`hash`](super::hash) drop `irq`/`dma` on their first gated access.
-//! Making that uniform wants a notification on the `enable` pin's edge —
-//! [`ClockGate`] has none, because a level that has been *stored* is all
-//! [`ClockGate::clocked`] needs, and the day a device must act on the change
-//! is the day to add it.
+//! Making that uniform wants a device to act on the `enable` pin's edge,
+//! which [`Gated::gate_enable`] now offers: [`tim`](super::tim) takes it,
+//! because a counter has to be brought to the edge before the level
+//! changes what its ticks mean. No device drops its outputs there yet.
 //!
 //! # Why the level is not serialized
 //!
@@ -211,6 +211,19 @@ pub trait Gated: Send + Sync {
     /// that takes the clock gate but whose reset line no board drives —
     /// adopting the two pins one at a time is the point of the seam.
     fn gate_reset(&self) {}
+
+    /// `RCC_xxENR`'s bit was driven to `high`: record it
+    /// ([`ClockGate::set_enable`]).
+    ///
+    /// Called with no lock held, for every level the wire delivers, edge or
+    /// not. The default records the level and nothing else, which is all a
+    /// register block needs. A device that *counts* its clock overrides it
+    /// to take itself to the edge first, so that the ticks before it are
+    /// counted or not by the level they had, and to say afterwards that its
+    /// next event moved.
+    fn gate_enable(&self, high: bool) {
+        self.clock_gate().set_enable(high);
+    }
 }
 
 /// Which of the two gate inputs a pin is.
@@ -251,7 +264,7 @@ impl WireSink for GatePin {
             return;
         };
         match self.which {
-            Input::Enable => owner.clock_gate().set_enable(high),
+            Input::Enable => owner.gate_enable(high),
             Input::Reset => {
                 if owner.clock_gate().take_reset(high) {
                     owner.gate_reset();
@@ -359,6 +372,43 @@ mod tests {
         assert!(toy.gate.clocked());
         pin.sink.set_level(WireId::new(1), 0, Level::Low);
         assert!(!toy.gate.clocked());
+    }
+
+    #[test]
+    fn the_enable_pin_goes_through_the_device() {
+        /// A device that counts its clock: it sees the level it had before
+        /// recording the new one.
+        #[derive(Debug)]
+        struct Counter {
+            gate: ClockGate,
+            seen: Mutex<Vec<(bool, bool)>>,
+        }
+
+        impl Gated for Counter {
+            fn clock_gate(&self) -> &ClockGate {
+                &self.gate
+            }
+
+            fn gate_enable(&self, high: bool) {
+                self.seen.lock().push((self.gate.clocked(), high));
+                self.gate.set_enable(high);
+            }
+        }
+
+        let counter = Arc::new(Counter {
+            gate: ClockGate::new(),
+            seen: Mutex::with_rank(LockRank::DEVICE, Vec::new()),
+        });
+        let pin = sink(&counter, ENABLE_PIN, &[WireId::new(1)]).expect("`enable`");
+        for level in [Level::High, Level::High, Level::Low] {
+            pin.sink.set_level(WireId::new(1), 0, level);
+        }
+        assert_eq!(
+            *counter.seen.lock(),
+            [(false, true), (true, true), (true, false)],
+            "every level the wire delivers, with the one before it"
+        );
+        assert!(!counter.gate.clocked());
     }
 
     #[test]
