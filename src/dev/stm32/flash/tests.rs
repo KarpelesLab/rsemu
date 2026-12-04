@@ -2867,3 +2867,347 @@ fn a_c0_snapshot_round_trips_a_half_double_word_and_a_pending_erase() {
     settle(&restored);
     assert_eq!(word(&restored, 5 * C0_PAGE), 0xffff_ffff, "the erase ran");
 }
+
+// ---------------------------------------------------------------------------
+// The information block: option-byte areas and the F2/F4 OTP
+// ---------------------------------------------------------------------------
+
+/// A space with `flash`'s array, its option-byte areas and (on an F4) its OTP
+/// mapped where the part has them.
+fn info_block(flash: &Flash) -> AddressSpace {
+    let space = mapped(flash);
+    let (bank1, bank2) = if flash.variant().is_f4() {
+        (0x1fff_c000, 0x1ffe_c000)
+    } else {
+        (0x1fff_7800, 0x1fff_f800)
+    };
+    let mut topology = space.topology();
+    topology
+        .map(
+            Device::region(flash, "options").expect("bank 1's area"),
+            bank1,
+        )
+        .unwrap();
+    if let Some(area) = Device::region(flash, "options2") {
+        topology.map(area, bank2).unwrap();
+    }
+    if let Some(otp) = Device::region(flash, "otp") {
+        topology.map(otp, 0x1fff_7800).unwrap();
+    }
+    drop(topology);
+    space
+}
+
+fn read32(space: &AddressSpace, addr: u64) -> u32 {
+    space.read(addr, Width::U32, MemAttrs::DEFAULT).unwrap() as u32
+}
+
+/// Issue #94: a fresh F205/F4 reads RDP level 0 and the factory user byte at
+/// `0x1FFF C000` and every sector unprotected at `0x1FFF C008`, with the bits
+/// RM0090 Table 16 marks "not used" set; an `OPTCR` program shows there as
+/// soon as it completes; a store changes nothing and says so in `SR`.
+#[test]
+fn an_f4_option_byte_area_mirrors_what_optcr_programmed() {
+    let flash = f4();
+    let space = info_block(&flash);
+    // `RDP` = 0xAA; `nRST_STDBY`, `nRST_STOP`, `WDG_SW`, `BOR_LEV` = 11 from
+    // `OPTCR`'s 0x0FFFAAED, and bit 4 and bits 1:0 "not used" = 1.
+    assert_eq!(read32(&space, 0x1fff_c000), 0x0000_aaff);
+    // "Bits 15:12 0xF: Not used" over `nWRP` = 0xFFF.
+    assert_eq!(read32(&space, 0x1fff_c008), 0x0000_ffff);
+    assert_eq!(
+        read32(&space, 0x1fff_c004),
+        0,
+        "the reserved bits 63:32 read zero"
+    );
+    // A byte read of `RDP` alone, as boot loaders do it.
+    assert_eq!(
+        space
+            .read(0x1fff_c001, Width::U8, MemAttrs::DEFAULT)
+            .unwrap(),
+        0xaa
+    );
+    assert!(
+        Device::region(&flash, "options2").is_none(),
+        "an F405/407 has one bank"
+    );
+
+    // What the Trezor Model One boot loader does: `RDP` = 0xCC, sectors 0
+    // and 1 write-protected.
+    opt_unlock(&flash);
+    let optcr = (flash.peek(F4_OPTCR) & !0x0fff_ff00) | (0xffc << 16) | (0xcc << 8);
+    flash.poke(F4_OPTCR, optcr | F4_OPTCR_OPTSTRT).unwrap();
+    assert_eq!(sr(&flash) & SR_BSY, SR_BSY);
+    assert_eq!(
+        read32(&space, 0x1fff_c000),
+        0x0000_aaff,
+        "nothing moves before the program completes"
+    );
+    settle(&flash);
+    assert_eq!(sr(&flash) & SR_BSY, 0);
+    assert_eq!(read32(&space, 0x1fff_c000), 0x0000_ccff);
+    assert_eq!(read32(&space, 0x1fff_c008), 0x0000_fffc);
+    // A debug read sees the same and moves nothing.
+    assert_eq!(
+        space
+            .read(0x1fff_c008, Width::U32, MemAttrs::DEBUG)
+            .unwrap(),
+        0xfffc
+    );
+
+    // A store is no bus fault and changes nothing: without `PG` it is a
+    // sequence error, with it a write-protection error (RM0090 §3.7.4).
+    clear_sr(&flash);
+    space
+        .write(0x1fff_c000, Width::U32, 0x0000_55aa, MemAttrs::DEFAULT)
+        .expect("no bus fault");
+    assert_eq!(sr(&flash) & SR_PGSERR, SR_PGSERR);
+    clear_sr(&flash);
+    unlock(&flash);
+    flash.poke(F4_CR, CR_PG | (0b10 << 8)).unwrap();
+    space
+        .write(0x1fff_c000, Width::U32, 0x0000_55aa, MemAttrs::DEFAULT)
+        .expect("no bus fault");
+    assert_eq!(sr(&flash) & (SR_WRPERR | SR_BSY), SR_WRPERR);
+    assert_eq!(read32(&space, 0x1fff_c000), 0x0000_ccff);
+    // And a debug store moves no flag at all.
+    clear_sr(&flash);
+    space
+        .write(0x1fff_c000, Width::U32, 0, MemAttrs::DEBUG)
+        .expect("no bus fault");
+    assert_eq!(sr(&flash), 0);
+    assert_eq!(read32(&space, 0x1fff_c000), 0x0000_ccff);
+
+    // And the programmed bytes come back from a snapshot.
+    let bytes = save(&flash);
+    let restored = f4();
+    restore(&restored, &bytes);
+    assert_eq!(save(&restored), bytes, "identical state");
+    let space = info_block(&restored);
+    assert_eq!(read32(&space, 0x1fff_c000), 0x0000_ccff);
+    assert_eq!(read32(&space, 0x1fff_c008), 0x0000_fffc);
+}
+
+/// An F42x has bank 2's area at `0x1FFE C000` (RM0090 Table 17): "0xFFFF:
+/// not used", then `OPTCR1`'s `nWRP` for sectors 12–23. Bank 1's user byte
+/// carries `BFB2` in bit 4, and its second row `SPRMOD` and `DB1M`.
+#[test]
+fn an_f42x_has_a_second_option_byte_area() {
+    let flash = f42x(2 * 1024 * 1024, None);
+    let space = info_block(&flash);
+    assert_eq!(read32(&space, 0x1fff_c000), 0xaaef, "BFB2 clear");
+    assert_eq!(read32(&space, 0x1fff_c008), 0x3fff);
+    assert_eq!(read32(&space, 0x1ffe_c000), 0xffff);
+    assert_eq!(read32(&space, 0x1ffe_c008), 0xffff);
+
+    opt_unlock(&flash);
+    flash.poke(F4_OPTCR1, 0x0ff0_0000).unwrap();
+    let optcr = flash.peek(F4_OPTCR) | F4_OPTCR_DB1M;
+    flash.poke(F4_OPTCR, optcr | F4_OPTCR_OPTSTRT).unwrap();
+    settle(&flash);
+    assert_eq!(read32(&space, 0x1ffe_c008), 0xfff0);
+    assert_eq!(read32(&space, 0x1fff_c008), 0x7fff, "DB1M in bit 14");
+}
+
+/// Issue #97: both L4 areas are each option word followed by its
+/// complement, and follow an option program and `OBL_LAUNCH`.
+#[test]
+fn an_l4_option_byte_area_is_each_word_and_its_complement() {
+    let flash = l4();
+    let space = info_block(&flash);
+    let optr = flash.peek(L4_OPTR);
+    let bank1 = [
+        optr,
+        flash.peek(L4_PCROP1SR),
+        flash.peek(L4_PCROP1ER),
+        flash.peek(L4_WRP1AR),
+        flash.peek(L4_WRP1BR),
+    ];
+    for (row, value) in bank1.into_iter().enumerate() {
+        let at = 0x1fff_7800 + row as u64 * 8;
+        assert_eq!(read32(&space, at), value, "bank 1 row {row}");
+        assert_eq!(
+            read32(&space, at + 4),
+            !value,
+            "bank 1 row {row}'s complement"
+        );
+    }
+    let bank2 = [
+        flash.peek(L4_PCROP2SR),
+        flash.peek(L4_PCROP2ER),
+        flash.peek(L4_WRP2AR),
+        flash.peek(L4_WRP2BR),
+    ];
+    assert_eq!(read32(&space, 0x1fff_f800), u32::MAX, "the unused row");
+    assert_eq!(read32(&space, 0x1fff_f804), u32::MAX);
+    for (row, value) in bank2.into_iter().enumerate() {
+        let at = 0x1fff_f808 + row as u64 * 8;
+        assert_eq!(read32(&space, at), value, "bank 2 row {row}");
+        assert_eq!(read32(&space, at + 4), !value);
+    }
+    // A debug read of the whole area agrees with the guest's.
+    for at in (0x1fff_7800..0x1fff_7828).step_by(4) {
+        assert_eq!(
+            space.read(at, Width::U32, MemAttrs::DEBUG).unwrap() as u32,
+            read32(&space, at)
+        );
+    }
+
+    // Program `nBOOT0` clear, then `OBL_LAUNCH`: the area follows.
+    const NBOOT0: u32 = 1 << 27;
+    unlock(&flash);
+    opt_unlock(&flash);
+    flash.poke(L4_OPTR, optr & !NBOOT0).unwrap();
+    assert_eq!(
+        read32(&space, 0x1fff_7800),
+        optr,
+        "a shadow write is not an option program"
+    );
+    flash.poke(L4_CR, L4_CR_OPTSTRT).unwrap();
+    settle(&flash);
+    assert_eq!(read32(&space, 0x1fff_7800), optr & !NBOOT0);
+    assert_eq!(read32(&space, 0x1fff_7804), !(optr & !NBOOT0));
+    flash.poke(L4_CR, L4_CR_OBL_LAUNCH).unwrap();
+    Device::reset(&flash, ResetKind::Warm);
+    assert_eq!(read32(&space, 0x1fff_7800), optr & !NBOOT0);
+    assert_eq!(flash.peek(L4_OPTR), optr & !NBOOT0);
+
+    // Read-only from the bus.
+    space
+        .write(0x1fff_7800, Width::U32, 0, MemAttrs::DEFAULT)
+        .expect("no bus fault");
+    assert_eq!(read32(&space, 0x1fff_7800), optr & !NBOOT0);
+}
+
+#[test]
+fn only_the_f4_and_l4_families_publish_option_areas_and_only_the_f4_an_otp() {
+    let l4 = l4();
+    assert!(Device::region(&l4, "options2").is_some());
+    assert!(
+        Device::region(&l4, "otp").is_none(),
+        "the L4's OTP is a rom"
+    );
+    let u5 = build(Variant::U5, 2 * 1024 * 1024, None);
+    assert!(Device::region(&u5, "options").is_none());
+    assert!(Device::region(&u5, "otp").is_none());
+}
+
+/// Issue #101: the F2/F4 OTP area starts erased, programs through `CR.PG`
+/// at `PSIZE`'s width, and a block whose lock byte is `0x00` refuses.
+#[test]
+fn the_f4_otp_area_programs_through_pg_until_its_block_is_locked() {
+    let flash = f4();
+    let space = info_block(&flash);
+    for at in (0x1fff_7800..0x1fff_7a10).step_by(4) {
+        assert_eq!(read32(&space, at), u32::MAX, "erased at {at:#x}");
+    }
+    assert!(
+        space
+            .read(0x1fff_7a10, Width::U8, MemAttrs::DEFAULT)
+            .is_err(),
+        "528 bytes and no more"
+    );
+
+    // Without `PG`, a store is a sequence error and changes nothing.
+    space
+        .write(0x1fff_7820, Width::U32, 0x1234_5678, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(sr(&flash) & SR_PGSERR, SR_PGSERR);
+    assert_eq!(read32(&space, 0x1fff_7820), u32::MAX);
+    clear_sr(&flash);
+
+    // With it, block 1's first word programs, clearing bits only.
+    unlock(&flash);
+    flash.poke(F4_CR, CR_PG | (0b10 << 8)).unwrap();
+    space
+        .write(0x1fff_7820, Width::U32, 0x1234_5678, MemAttrs::DEFAULT)
+        .unwrap();
+    settle(&flash);
+    assert_eq!(read32(&space, 0x1fff_7820), 0x1234_5678);
+    assert_eq!(sr(&flash) & SR_EOP, SR_EOP);
+    clear_sr(&flash);
+
+    // Lock block 1 (byte 1 of the lock block), as x8.
+    flash.poke(F4_CR, CR_PG).unwrap();
+    space
+        .write(0x1fff_7a01, Width::U8, 0, MemAttrs::DEFAULT)
+        .unwrap();
+    settle(&flash);
+    assert_eq!(
+        space
+            .read(0x1fff_7a01, Width::U8, MemAttrs::DEFAULT)
+            .unwrap(),
+        0
+    );
+    clear_sr(&flash);
+
+    // Block 1 now refuses; block 0 still programs.
+    flash.poke(F4_CR, CR_PG | (0b10 << 8)).unwrap();
+    space
+        .write(0x1fff_7824, Width::U32, 0, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(sr(&flash) & SR_WRPERR, SR_WRPERR);
+    settle(&flash);
+    assert_eq!(read32(&space, 0x1fff_7824), u32::MAX);
+    clear_sr(&flash);
+    space
+        .write(0x1fff_7800, Width::U32, 0xa5a5_a5a5, MemAttrs::DEFAULT)
+        .unwrap();
+    settle(&flash);
+    assert_eq!(read32(&space, 0x1fff_7800), 0xa5a5_a5a5);
+
+    // A byte store with `PSIZE` at x32 is a parallelism error.
+    clear_sr(&flash);
+    space
+        .write(0x1fff_7808, Width::U8, 0, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(sr(&flash) & F4_SR_PGPERR, F4_SR_PGPERR);
+
+    // A debug write is the loader's door, and moves no flag.
+    clear_sr(&flash);
+    space
+        .write(0x1fff_7900, Width::U32, 0x0bad_f00d, MemAttrs::DEBUG)
+        .unwrap();
+    assert_eq!(
+        space
+            .read(0x1fff_7900, Width::U32, MemAttrs::DEBUG)
+            .unwrap(),
+        0x0bad_f00d
+    );
+    assert_eq!(sr(&flash), 0);
+
+    // The OTP survives a reset and is in the snapshot.
+    Device::reset(&flash, ResetKind::Cold);
+    assert_eq!(read32(&space, 0x1fff_7820), 0x1234_5678);
+    let bytes = save(&flash);
+    let restored = f4();
+    restore(&restored, &bytes);
+    assert_eq!(save(&restored), bytes, "identical state");
+    assert_eq!(restored.otp_contents(), flash.otp_contents());
+}
+
+/// A snapshot taken while an OTP program is still running finishes it on the
+/// other side.
+#[test]
+fn a_snapshot_carries_an_otp_program_that_had_not_finished() {
+    let flash = f4();
+    unlock(&flash);
+    flash.poke(F4_CR, CR_PG | (0b10 << 8)).unwrap();
+    let otp = Device::region(&flash, "otp").unwrap();
+    let space = AddressSpace::new("mem", 32).with_unassigned(UnassignedPolicy::FAULT);
+    space.topology().map(otp, 0x1fff_7800).unwrap();
+    space
+        .write(0x1fff_7840, Width::U32, 0x0000_ffff, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(sr(&flash) & SR_BSY, SR_BSY);
+
+    let bytes = save(&flash);
+    let restored = f4();
+    restore(&restored, &bytes);
+    assert_eq!(save(&restored), bytes);
+    settle(&restored);
+    assert_eq!(
+        restored.otp_contents().unwrap()[0x40..0x44],
+        0x0000_ffffu32.to_le_bytes()
+    );
+}

@@ -186,6 +186,65 @@
 //!   `OPTCR` latch, for the same reason a real part only reloads it at an
 //!   option-byte load.
 //!
+//! # The option-byte areas
+//!
+//! The option bytes live in the information block, and firmware reads them
+//! there as plain memory: a Trezor Model One boot loader reads `0x1FFF C000`
+//! before it programs `RDP`, and a Coldcard boot loader hashes both L4 areas
+//! on every boot. The device publishes them as the regions `options` (bank 1)
+//! and `options2` (bank 2), each built on every read from the **stored**
+//! option bytes — so an `OPTSTRT` that completes shows in the area at once,
+//! before the reset or `OBL_LAUNCH` that loads it into the registers, which is
+//! the order silicon does it in. Their bytes never change from the bus: the
+//! only way to change an option byte is the option-programming sequence.
+//!
+//! * **F2/F4** (`options` at `0x1FFF C000`, `options2` at `0x1FFE C000` on an
+//!   F42x only; 16 bytes each). RM0090 §3.7.1 Table 15: two 64-bit rows per
+//!   bank, bits 15:0 of each meaningful and bits 63:16 "Reserved". Tables
+//!   16 (F405/407) and 17 (F42x) give the half-words: row 0 of bank 1 is
+//!   `RDP` in bits 15:8 and the user option byte in bits 7:0, row 1 is
+//!   `nWRP[11:0]` — under `SPRMOD` and `DB1M` in bits 15 and 14 on an F42x —
+//!   and bank 2 is "0xFFFF: not used" then `nWRP` for sectors 12–23. Each
+//!   field sits where `OPTCR`/`OPTCR1` has it, and **the bits the tables mark
+//!   "not used" read as the values they give**: bits 1:0 of the user byte
+//!   (`0x3` — where `OPTCR` keeps `OPTLOCK` and `OPTSTRT`, which are control
+//!   bits and not option bytes), bit 4 on an F405/407 (`0x1`; it is `BFB2`
+//!   on an F42x) and the top nibble of each `nWRP` half-word. So a factory
+//!   F407 reads `0xAAFF` and `0x0FFF`… `0xFFFF`, and an F42x `0xAAEF` and
+//!   `0xFFFF`. The F2 is the F405's interface register for register — RM0033
+//!   Rev 10 §2.3.3 places the 16 bytes at `0x1FFF C000` and defers their
+//!   layout to PM0059, which was not consulted — so it takes Table 16.
+//!   **What the reserved bits 63:16 read is this model's choice**, as no
+//!   manual says: zero. A guest store is a program into "the user
+//!   configuration sector" and sets `WRPERR` (§3.7.4) — or `PGSERR` without
+//!   `PG` — and changes nothing.
+//! * **L4** (`options` at `0x1FFF 7800`, `options2` at `0x1FFF F800`) and
+//!   **L4+** (`0x1FF0 0000` and `0x1FF0 1000`: RM0432 Rev 9 §3.4.1 Table 14
+//!   moves them), `0x28` bytes each. RM0351 Rev 11 §3.4.1 Tables 12 and 13:
+//!   five double words, each the option word in its low half and **its
+//!   complement** in the high half. Bank 1 is `OPTR`, `PCROP1SR`,
+//!   `PCROP1ER`, `WRP1AR`, `WRP1BR`; bank 2 is an "Unused" double word, then
+//!   `PCROP2SR`, `PCROP2ER`, `WRP2AR`, `WRP2BR`. The unused one reads all
+//!   ones, as erased flash does — this model's choice. The manuals name no
+//!   flag for a store here, so it is dropped, as a store to a `rom` is.
+//!
+//! The U5, the WB and the C0 publish neither: their boards do not map them.
+//!
+//! # The F2/F4 OTP area
+//!
+//! RM0090 §3.8 Table 19 (RM0033 §2.3.3 Table 2 on the F2): 512 bytes of
+//! one-time programmable data in sixteen 32-byte blocks at `0x1FFF 7800`,
+//! then sixteen lock bytes at `0x1FFF 7A00`, erased (`0xFF`) out of the
+//! factory. It is programmed through this interface as the main memory is,
+//! so it is this device's region `otp`, split as the array is: reads straight
+//! off a store, stores through `CR.PG` at the width `PSIZE` names, with the
+//! same `PGSERR`, `PGPERR` and `PGAERR`. "Each OTP data block can be
+//! programmed until the value 0x00 is programmed in the corresponding OTP
+//! lock byte"; a store into a locked block sets `WRPERR` (§3.7.4) and
+//! changes nothing. Nothing erases the area — "The OTP area is not affected
+//! by" an `RDP` regression's mass erase (§3.7.3). Its contents are in the
+//! snapshot.
+//!
 //! # What is not modelled
 //!
 //! * **The caches.** `ACR.ICEN`, `DCEN`, `PRFTEN`, `ICRST` and `DCRST` read
@@ -437,6 +496,22 @@ const PROGRAM_MAX: usize = 128;
 
 /// How many program bytes an F4 or L4 snapshot carries for a pending program.
 const LEGACY_PROGRAM_BYTES: usize = 8;
+
+/// The F2/F4 OTP area: sixteen 32-byte data blocks and then one lock byte per
+/// block, "0x1FFF 7800 - 0x1FFF 7A0F", 528 bytes (RM0090 §3.8 Table 9;
+/// RM0033 §2.3.3 Table 2 has the same block on the F2).
+const F4_OTP_BYTES: u64 = 528;
+/// Where the lock bytes start inside the OTP area.
+const F4_OTP_LOCKS: u64 = 512;
+/// One OTP data block.
+const F4_OTP_BLOCK: u64 = 32;
+/// The F2/F4 option-byte area of one bank: two 64-bit rows, at
+/// `0x1FFF C000` and `0x1FFE C000` (RM0033 Table 6, RM0090 Table 16).
+const F4_OPTION_AREA: u64 = 0x10;
+/// The L4/L4+ option-byte area of one bank: five double words, each a value
+/// and its complement, at `0x1FFF 7800` and `0x1FFF F800` (RM0351 §3.4.1
+/// Table 9, RM0432 §3.4.1).
+const L4_OPTION_AREA: u64 = 0x28;
 
 /// "Nothing is running."
 const NO_DEADLINE: u64 = u64::MAX;
@@ -1182,6 +1257,13 @@ enum Pending {
     },
     /// Commit the live option registers into the option-byte storage.
     Option,
+    /// F4: program `bytes[..len]` into the OTP area at `offset`, clearing bits
+    /// only. Not [`Pending::Program`], because the OTP is not the array.
+    ProgramOtp {
+        offset: u64,
+        bytes: [u8; LEGACY_PROGRAM_BYTES],
+        len: u8,
+    },
 }
 
 /// Everything the guest can see or change, plus the device's own position.
@@ -1436,6 +1518,11 @@ struct Shared {
     /// The array. Reads and fetches come straight off this store; writes
     /// arrive through [`Program`] and land here only if the rules allow it.
     array: Arc<RamStore>,
+    /// F2/F4: the OTP area, which this interface programs as it does the
+    /// array (RM0090 §3.8). Read straight off the store, written through
+    /// [`OtpProgram`]. `None` on every other variant, whose OTP the board maps
+    /// as a `rom`.
+    otp: Option<Arc<RamStore>>,
     size: u64,
     /// L4 page size, in bytes.
     page: u64,
@@ -1572,6 +1659,20 @@ impl Shared {
                     new[i] = old[i] & bytes[i];
                 }
                 let _ = self.array.write_at(offset, &new[..len]);
+            }
+            Pending::ProgramOtp { offset, bytes, len } => {
+                // The OTP's cells behave as the array's: a program clears
+                // bits, and nothing here can set one again (RM0090 §3.8: "The
+                // OTP data and lock blocks cannot be erased").
+                if let Some(otp) = &self.otp {
+                    let len = usize::from(len).min(LEGACY_PROGRAM_BYTES);
+                    let mut cells = [0u8; LEGACY_PROGRAM_BYTES];
+                    let _ = otp.read_at(offset, &mut cells[..len]);
+                    for (cell, byte) in cells.iter_mut().zip(bytes).take(len) {
+                        *cell &= byte;
+                    }
+                    let _ = otp.write_at(offset, &cells[..len]);
+                }
             }
             Pending::Option => self.commit_options(state),
         }
@@ -2412,6 +2513,174 @@ impl Shared {
             },
             self.program_time,
         );
+    }
+
+    /// A store into the F2/F4 OTP area: the array's program path, against
+    /// the OTP's cells and its lock bytes instead of a sector map.
+    ///
+    /// RM0090 §3.8: the area is programmed as the main memory is — `PG`, at
+    /// the width `PSIZE` names — and "each OTP data block can be programmed
+    /// until the value 0x00 is programmed in the corresponding OTP lock
+    /// byte". A store into a locked block sets `WRPERR` ("A write operation
+    /// is requested on an OTP area which is already locked", §3.7.4) and
+    /// leaves the cells alone. A debug write is the same direct poke the
+    /// array's loader door is.
+    fn program_otp(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        let Some(otp) = &self.otp else {
+            return Err(BusError::BadAccess);
+        };
+        if offset
+            .checked_add(src.len() as u64)
+            .is_none_or(|e| e > F4_OTP_BYTES)
+        {
+            return Err(BusError::BadAccess);
+        }
+        if attrs.debug {
+            if self.rdp.load(Ordering::Relaxed) >= 1 {
+                return Err(BusError::Protected);
+            }
+            return otp.write_at(offset, src);
+        }
+        self.sync(attrs);
+        {
+            let mut state = self.state.lock();
+            self.program_otp_f4(&mut state, otp, offset, src);
+            self.republish(&state);
+        }
+        self.refresh_irq();
+        Ok(())
+    }
+
+    fn program_otp_f4(&self, state: &mut State, otp: &RamStore, offset: u64, src: &[u8]) {
+        if !self.unlocked(state) || state.word(F4_CR) & CR_PG == 0 || self.busy(state) {
+            self.fail(state, SR_PGSERR);
+            return;
+        }
+        if Shared::otp_locked(otp, offset, src.len() as u64) || self.debug_locked(state) {
+            self.fail(state, SR_WRPERR);
+            return;
+        }
+        let psize = (state.word(F4_CR) >> 8) & 0b11;
+        let width = 1u64 << psize;
+        if src.len() as u64 != width {
+            self.fail(state, F4_SR_PGPERR);
+            return;
+        }
+        if !offset.is_multiple_of(width) {
+            self.fail(state, SR_PGAERR);
+            return;
+        }
+        let mut bytes = [0u8; LEGACY_PROGRAM_BYTES];
+        bytes[..src.len()].copy_from_slice(src);
+        self.start(
+            state,
+            Pending::ProgramOtp {
+                offset,
+                bytes,
+                len: src.len() as u8,
+            },
+            self.program_time,
+        );
+    }
+
+    /// Whether `[offset, offset + len)` touches an OTP data block whose lock
+    /// byte has been programmed to `0x00`. The lock bytes themselves are never
+    /// locked: a lock byte can only go on clearing bits.
+    fn otp_locked(otp: &RamStore, offset: u64, len: u64) -> bool {
+        let end = (offset + len).min(F4_OTP_LOCKS);
+        let mut at = offset;
+        while at < end {
+            let block = at / F4_OTP_BLOCK;
+            let mut lock = [0u8; 1];
+            let _ = otp.read_at(F4_OTP_LOCKS + block, &mut lock);
+            if lock[0] == 0 {
+                return true;
+            }
+            at = (block + 1) * F4_OTP_BLOCK;
+        }
+        false
+    }
+
+    /// A guest store into an F2/F4 option-byte area. The bytes never change —
+    /// only `OPTCR` programs them — and the controller says so: the store is
+    /// a program like any other, so without `PG` (or locked, or busy) it is
+    /// `PGSERR`, and with it `WRPERR`, "A write operation is performed to the
+    /// user configuration sector" (RM0090 §3.7.4). No bus fault either way.
+    fn write_option_area_f4(&self, attrs: MemAttrs) {
+        self.sync(attrs);
+        {
+            let mut state = self.state.lock();
+            if !self.unlocked(&state) || state.word(F4_CR) & CR_PG == 0 || self.busy(&state) {
+                self.fail(&mut state, SR_PGSERR);
+            } else {
+                self.fail(&mut state, SR_WRPERR);
+            }
+            self.republish(&state);
+        }
+        self.refresh_irq();
+    }
+
+    /// How many bytes one bank's option-byte area has, or `None` for a
+    /// variant whose area is not published here.
+    fn option_area_len(&self) -> Option<u64> {
+        match self.variant {
+            Variant::F4 => Some(F4_OPTION_AREA),
+            Variant::L4 | Variant::L4Plus => Some(L4_OPTION_AREA),
+            Variant::U5 | Variant::Wb | Variant::C0 => None,
+        }
+    }
+
+    /// One bank's option-byte area as the information block holds it, built
+    /// from the **stored** option bytes — the ones `OPTSTRT` programmed, which
+    /// a reset or `OBL_LAUNCH` then loads into the registers. See "The
+    /// option-byte areas" in the module header for the layout and its
+    /// sources.
+    fn option_area(&self, state: &State, bank: usize) -> [u8; L4_OPTION_AREA as usize] {
+        fn put(out: &mut [u8], at: usize, value: u32) {
+            out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut out = [0u8; L4_OPTION_AREA as usize];
+        if self.variant.is_f4() {
+            // RM0090 Tables 16 (F405/407) and 17 (F42x): the fields `OPTCR`
+            // and `OPTCR1` carry, at their register positions, and every bit
+            // the tables mark "not used" read as the one the table gives.
+            let optcr = state.stored[0];
+            let (row0, row1) = if bank == 1 {
+                // "0xFFFF: not used", then `nWRP` for sectors 12–23 under
+                // "Bits 15:12 0xF: not used".
+                (0xffff, 0xf000 | (state.stored[1] >> 16) & 0x0fff)
+            } else if self.f42x {
+                // `RDP`, `nRST_STDBY`, `nRST_STOP`, `WDG_SW`, `BFB2` and
+                // `BOR_LEV`, "Bits 1:0 0x3: not used"; then `SPRMOD`, `DB1M`,
+                // "Bits 13:12 0x3: not used" and `nWRP[11:0]`.
+                (optcr & 0xfffc | 0x3, (optcr >> 16) & 0xcfff | 0x3000)
+            } else {
+                // `RDP`, `nRST_STDBY`, `nRST_STOP`, `WDG_SW`, `BOR_LEV`, with
+                // "Bit 4 0x1: Not used" and "Bits 1:0 0x3: Not used"; then
+                // "Bits 15:12 0xF: Not used" over `nWRP[11:0]`.
+                (optcr & 0xffec | 0x13, 0xf000 | (optcr >> 16) & 0x0fff)
+            };
+            put(&mut out, 0x00, row0);
+            put(&mut out, 0x08, row1);
+            return out;
+        }
+        // The L4 order is `Variant::option_words`': `OPTR`, then bank 1's
+        // `PCROP1SR`, `PCROP1ER`, `WRP1AR`, `WRP1BR`, then bank 2's four.
+        let slots: [Option<usize>; 5] = if bank == 0 {
+            [Some(0), Some(1), Some(2), Some(3), Some(4)]
+        } else {
+            [None, Some(5), Some(6), Some(7), Some(8)]
+        };
+        for (row, slot) in slots.into_iter().enumerate() {
+            let (value, complement) = match slot {
+                Some(slot) => (state.stored[slot], !state.stored[slot]),
+                // Bank 2's first double word carries no option.
+                None => (u32::MAX, u32::MAX),
+            };
+            put(&mut out, row * 8, value);
+            put(&mut out, row * 8 + 4, complement);
+        }
+        out
     }
 
     /// RM0351 §3.3.7: one double word, delivered as two 32-bit writes.
@@ -3651,6 +3920,86 @@ impl MemOps for Program {
     }
 }
 
+/// One bank's option-byte area in the information block: what the stored
+/// option bytes read as from the bus. See "The option-byte areas" in the
+/// module header.
+#[derive(Debug)]
+struct OptionArea {
+    shared: Arc<Shared>,
+    bank: usize,
+}
+
+impl MemOps for OptionArea {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        // Caught up first, so that an `OPTSTRT` whose time has run is in the
+        // bytes. Building the image moves nothing, so a debug read is the
+        // same read.
+        self.shared.sync(attrs);
+        let area = {
+            let state = self.shared.state.lock();
+            self.shared.option_area(&state, self.bank)
+        };
+        let start = usize::try_from(offset).map_err(|_| BusError::BadAccess)?;
+        let bytes = start
+            .checked_add(dst.len())
+            .and_then(|end| area.get(start..end))
+            .ok_or(BusError::BadAccess)?;
+        dst.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn steady_read(&self, _offset: u64, _len: u64) -> bool {
+        // Memory: a read has no side effect, and the bytes change only when
+        // an option program that a register write started completes.
+        true
+    }
+
+    fn write(&self, _offset: u64, _src: &[u8], attrs: MemAttrs) -> MemResult {
+        // The option bytes change only through the option registers. An
+        // F2/F4 store is a program the controller refuses with a flag
+        // ([`Shared::write_option_area_f4`]); RM0351 and RM0432 name no flag
+        // for one on an L4, so there it is dropped, as a store to a `rom` is.
+        // A debug store is dropped on both: it must not move a flag.
+        if self.shared.variant.is_f4() && !attrs.debug {
+            self.shared.write_option_area_f4(attrs);
+        }
+        Ok(())
+    }
+
+    fn constraints(&self) -> AccessConstraints {
+        // Read like memory, bursts included: a boot loader that hashes the
+        // area (Coldcard's does) copies it as a block.
+        AccessConstraints::ANY
+    }
+}
+
+/// The F2/F4 OTP area's **write** side; its read side is the store. The
+/// array's split, one block over.
+#[derive(Debug)]
+struct OtpProgram {
+    shared: Arc<Shared>,
+}
+
+impl MemOps for OtpProgram {
+    fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+        // Unreachable through the container, as `Program::read` is.
+        match &self.shared.otp {
+            Some(otp) => otp.read_at(offset, dst),
+            None => Err(BusError::BadAccess),
+        }
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        self.shared.program_otp(offset, src, attrs)
+    }
+
+    fn constraints(&self) -> AccessConstraints {
+        // As the array's write side: every width reaches the controller,
+        // which answers a wrong one with `PGPERR`.
+        AccessConstraints::IO
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The device
 // ---------------------------------------------------------------------------
@@ -3661,6 +4010,11 @@ pub struct Flash {
     shared: Arc<Shared>,
     regs: RegionRef,
     array: RegionRef,
+    /// The option-byte areas of bank 1 and bank 2, where the variant
+    /// publishes them (see [`Shared::option_area`]).
+    options: [Option<RegionRef>; 2],
+    /// The F2/F4 OTP area.
+    otp: Option<RegionRef>,
 }
 
 /// A short-hand for a configuration error.
@@ -3892,11 +4246,24 @@ impl Flash {
             size
         };
 
+        // The F2/F4 OTP area, erased: every cell of a part from the factory
+        // reads `0xFF`, the lock bytes included.
+        let otp_store = if variant.is_f4() {
+            let store = Arc::new(RamStore::try_new(F4_OTP_BYTES)?);
+            store
+                .fill(0, F4_OTP_BYTES, 0xff)
+                .map_err(|_| config(String::from("the OTP area could not be erased")))?;
+            Some(store)
+        } else {
+            None
+        };
+
         let shared = Arc::new(Shared {
             state: Mutex::with_rank(LockRank::DEVICE, state),
             variant,
             f42x,
             array: Arc::clone(&array_store),
+            otp: otp_store.clone(),
             size,
             page,
             program_time,
@@ -3982,10 +4349,59 @@ impl Flash {
             ],
         ));
 
+        // The option-byte areas: bank 1 on every F4 and L4, bank 2 on an
+        // F42x — the only F4 with a second bank — and on every L4 and L4+,
+        // whose information block always has the second area (RM0351 Table
+        // 9, RM0432 §3.4.1).
+        let area = |bank: usize, len: u64| -> RegionRef {
+            Arc::new(Region::io(
+                if bank == 0 {
+                    "flash.options"
+                } else {
+                    "flash.options2"
+                },
+                len,
+                Arc::new(OptionArea {
+                    shared: Arc::clone(&shared),
+                    bank,
+                }) as Arc<dyn MemOps>,
+            ))
+        };
+        let options = match shared.option_area_len() {
+            Some(len) => [
+                Some(area(0, len)),
+                (!variant.is_f4() || f42x).then(|| area(1, len)),
+            ],
+            None => [None, None],
+        };
+
+        // The OTP area is split as the array is: reads off the store, stores
+        // through the controller.
+        let otp = otp_store.map(|store| -> RegionRef {
+            let program: RegionRef = Arc::new(Region::io(
+                "otp.program",
+                F4_OTP_BYTES,
+                Arc::new(OtpProgram {
+                    shared: Arc::clone(&shared),
+                }) as Arc<dyn MemOps>,
+            ));
+            Arc::new(Region::container(
+                "otp",
+                F4_OTP_BYTES,
+                alloc::vec![
+                    Mapping::new(Arc::new(Region::ram("otp.cells", store)), 0)
+                        .with_perms(Perms::RX),
+                    Mapping::new(program, 0).with_perms(Perms::WRITE),
+                ],
+            ))
+        });
+
         Ok(Flash {
             shared,
             regs,
             array,
+            options,
+            otp,
         })
     }
 
@@ -4047,6 +4463,16 @@ impl Flash {
                 self.shared.size
             ))
         })
+    }
+
+    /// The OTP area, for a test or a debugger: 528 bytes on an F2/F4, `None`
+    /// on a variant whose OTP is not this device's. Never has a side effect.
+    #[must_use]
+    pub fn otp_contents(&self) -> Option<Vec<u8>> {
+        let otp = self.shared.otp.as_ref()?;
+        let mut out = alloc::vec![0u8; F4_OTP_BYTES as usize];
+        let _ = otp.read_at(0, &mut out);
+        Some(out)
     }
 
     /// Read one register as the guest would, for a test.
@@ -4173,6 +4599,16 @@ impl Device for Flash {
                 w.write_u64(0)?;
                 w.write_all(&zeros[..program_bytes])?;
             }
+            Pending::ProgramOtp { offset, bytes, len } => {
+                // Only an F4 has an OTP here, and an F4's snapshot carries
+                // eight program bytes: the whole of `bytes`.
+                w.write_u8(4)?;
+                w.write_u64(offset)?;
+                w.write_u64(u64::from(len))?;
+                let mut wide = [0u8; PROGRAM_MAX];
+                wide[..LEGACY_PROGRAM_BYTES].copy_from_slice(&bytes);
+                w.write_all(&wide[..program_bytes])?;
+            }
         }
         w.write_u8(state.key_step)?;
         w.write_u8(state.optkey_step)?;
@@ -4190,6 +4626,11 @@ impl Device for Flash {
         if variant.is_wb() {
             // An operation `PES` is holding back, which starts when it lifts.
             w.write_u64(state.suspended)?;
+        }
+        if let Some(otp) = self.otp_contents() {
+            // Last, so that a snapshot from before the OTP was this device's
+            // still loads: it simply ends here, and the area is erased.
+            w.write_bytes(&otp)?;
         }
         Ok(())
         // The wire handles are the machine's wiring, not the chip's state.
@@ -4235,6 +4676,18 @@ impl Device for Flash {
                     .map_err(|_| Error::State(format!("a program of {len} byte(s)")))?,
             },
             3 => Pending::Option,
+            4 if variant.is_f4() => {
+                let len = u8::try_from(len)
+                    .ok()
+                    .filter(|&l| usize::from(l) <= LEGACY_PROGRAM_BYTES)
+                    .filter(|&l| offset.saturating_add(u64::from(l)) <= F4_OTP_BYTES)
+                    .ok_or_else(|| {
+                        Error::State(format!("an OTP program of {len} byte(s) at {offset:#x}"))
+                    })?;
+                let mut bytes = [0u8; LEGACY_PROGRAM_BYTES];
+                bytes.copy_from_slice(&program[..LEGACY_PROGRAM_BYTES]);
+                Pending::ProgramOtp { offset, bytes, len }
+            }
             other => {
                 return Err(Error::State(format!(
                     "unknown pending flash operation {other}"
@@ -4255,6 +4708,17 @@ impl Device for Flash {
         if variant.is_wb() {
             state.suspended = r.read_u64()?;
         }
+        let mut otp = alloc::vec![0xffu8; F4_OTP_BYTES as usize];
+        if self.shared.otp.is_some() && r.remaining() > 0 {
+            let saved = r.read_bytes()?;
+            if saved.len() != otp.len() {
+                return Err(Error::State(format!(
+                    "the snapshot holds {} byte(s) of OTP and this part has {F4_OTP_BYTES}",
+                    saved.len()
+                )));
+            }
+            otp.copy_from_slice(saved);
+        }
 
         // The tree was built around where this board's secure area starts. A
         // snapshot that puts it lower would leave secure pages on the store,
@@ -4271,6 +4735,11 @@ impl Device for Flash {
             .array
             .write_at(0, bytes)
             .map_err(|_| Error::State(String::from("the flash refused its snapshot contents")))?;
+        if let Some(store) = &self.shared.otp {
+            store
+                .write_at(0, &otp)
+                .map_err(|_| Error::State(String::from("the OTP refused its snapshot contents")))?;
+        }
         {
             let mut held = self.shared.state.lock();
             *held = state;
@@ -4284,6 +4753,9 @@ impl Device for Flash {
         match name {
             "" | "regs" => Some(Arc::clone(&self.regs)),
             "array" => Some(Arc::clone(&self.array)),
+            "options" => self.options[0].clone(),
+            "options2" => self.options[1].clone(),
+            "otp" => self.otp.clone(),
             _ => None,
         }
     }
@@ -4485,6 +4957,11 @@ pub fn schema() -> ClassSchema {
         // The array, as one container whose read half is a store and whose
         // write half is the controller. See the module header.
         .region("array")
+        // The information block's option-byte areas (F4 and L4 families; the
+        // second only on an F42x and the L4s) and the F2/F4 OTP area.
+        .region("options")
+        .region("options2")
+        .region("otp")
         .port(IRQ_PIN, PortDir::Out)
         .port(RESET_PIN, PortDir::Out)
 }
