@@ -1733,6 +1733,7 @@ impl PinBank {
             .iter()
             .filter_map(Weak::upgrade)
             .collect();
+        let words = self.words();
         let held = self.outside.held.load(Ordering::Acquire);
         let held_level = self.outside.held_level.load(Ordering::Acquire);
         let pulled_up = self.outside.pulled_up.load(Ordering::Acquire);
@@ -1780,21 +1781,40 @@ impl PinBank {
             }
         }
         let mut inner = self.inner.lock();
+        self.put_words(&inner, words);
         let state = &mut inner.state;
         state.edge_high |= rose;
         state.edge_low |= fell;
-        // What the detectors hold for the pins still followed is the level
-        // of `to`, which the functions now present: a sample that comes
-        // next makes no edge of the step from an older one.
-        state.irq_levels = (state.irq_levels & !pins) | (level & pins);
+    }
+
+    /// What every claimed function presents now: for a question that asks
+    /// the sources about other instants ([`PinBank::settle_lazy`],
+    /// [`PinBank::lazy_inputs_at`]) to leave as it found it. The pads were
+    /// last worked out from exactly these words, and the snapshot carries
+    /// both; a word changed without them would be a pin that moves at the
+    /// next refresh in one machine and not in another restored beside it.
+    fn words(&self) -> Vec<(u64, u64)> {
+        self.inner
+            .lock()
+            .ports
+            .iter()
+            .map(|port| port.levels())
+            .collect()
+    }
+
+    /// Put back what [`PinBank::words`] took.
+    fn put_words(&self, inner: &Inner, words: Vec<(u64, u64)>) {
+        for (port, (out, oe)) in inner.ports.iter().zip(words) {
+            port.out.store(out, Ordering::Release);
+            port.oe.store(oe, Ordering::Release);
+        }
     }
 
     /// The input after `INOVER`, at tick `at` of the bank's clock, of those
     /// pins in `mask` that a waveform nobody observes is on — `None` if
     /// there are none — as `(pins, levels)`. What a PIO instruction that
     /// was not in a program's memory sees on such a pin at the instant it
-    /// executes. Commits nothing but the functions' presented levels.
-    /// Called with **no lock held**.
+    /// executes. Commits nothing. Called with **no lock held**.
     #[must_use]
     pub fn lazy_inputs_at(&self, at: u64, mask: u64) -> Option<(u64, u64)> {
         let pins = self.lazy_pins.load(Ordering::Acquire)
@@ -1805,6 +1825,7 @@ impl PinBank {
         if pins == 0 {
             return None;
         }
+        let words = self.words();
         for source in self.wave_sources() {
             if let Some(source) = source.upgrade() {
                 let _ = source.wave(at, pins);
@@ -1829,6 +1850,7 @@ impl PinBank {
                 levels |= bit;
             }
         }
+        self.put_words(&inner, words);
         Some((pins, levels))
     }
 
