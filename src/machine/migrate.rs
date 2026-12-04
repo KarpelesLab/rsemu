@@ -105,6 +105,8 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::dev::stm32::octospi::migrations(&mut migrations)?;
     #[cfg(feature = "dev-stm32")]
     crate::dev::stm32::usart::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-stm32-flash")]
+    crate::dev::stm32::flash::migrations(&mut migrations)?;
     #[cfg(feature = "dev-usb-dwc2")]
     crate::dev::usb::dwc2::migrations(&mut migrations)?;
     #[cfg(feature = "dev-atecc")]
@@ -154,6 +156,8 @@ mod tests {
         crate::dev::flash::spinor::CLASS_NAME,
         #[cfg(feature = "dev-stm32-octospi")]
         crate::dev::stm32::octospi::CLASS_NAME,
+        #[cfg(feature = "dev-stm32-flash")]
+        "st.flash",
         #[cfg(feature = "dev-rcar")]
         crate::dev::rcar::scif::CLASS_NAME,
         #[cfg(feature = "dev-navi")]

@@ -258,9 +258,10 @@
 //! is not virgin is not written and sets `PROGERR`, whatever the data; a
 //! fetch is a bus error; nothing erases it. The contents are in the snapshot,
 //! after everything else, so a U5 snapshot from before the area existed
-//! still loads, as an erased one. The Secure world's side of Table 71 — its
-//! `WRPERR` and illegal-access event on a Secure write — is not modelled, as
-//! nothing of the U5 flash interface's Secure half is.
+//! still loads, as an erased one. On a `TZEN = 1` part the OTP is
+//! programmed through `NSCR` whatever the store's security; the Secure
+//! world's side of Table 71 — its `WRPERR` and illegal-access event on a
+//! Secure write — is not modelled.
 //!
 //! # What is not modelled
 //!
@@ -311,11 +312,12 @@
 //! * **The map.** TrustZone splits `KEYR`, `SR` and `CR` into non-secure and
 //!   secure copies (`NSKEYR`/`SECKEYR` at `+0x08`/`+0x0C`, `NSSR`/`SECSR` at
 //!   `+0x20`/`+0x24`, `NSCR`/`SECCR` at `+0x28`/`+0x2C`), `OPTR` moves to
-//!   `+0x40`, and the block runs to `PRIVBB2R4` at `+0xFC`. This model is a
-//!   **`TZEN = 0`** part — the option-byte default — so firmware drives the
-//!   `NS` registers, and every secure-only register (`SECKEYR`, `SECSR`,
+//!   `+0x40`, and the block runs to `PRIVBB2R4` at `+0xFC`. By default the
+//!   part is **`TZEN = 0`** — the option-byte default — so firmware drives
+//!   the `NS` registers, every secure-only register (`SECKEYR`, `SECSR`,
 //!   `SECCR`, `SECBBxRy`, `SECHDPCR`) reads as zero and ignores writes, and
-//!   `OPTR.TZEN` cannot be set. The OEM key registers are write-only and
+//!   `OPTR.TZEN` cannot be set. `tzen = true` is the other part; see "The
+//!   U5 with TrustZone", below. The OEM key registers are write-only and
 //!   their `OEMxLOCK` flags never set.
 //! * **Geometry.** Always two banks of `size / 2` (1 MiB each on a 2 MiB
 //!   U575/U585, 512 KiB on a 1 MiB U575), 8 KiB pages, `PNB[6:0]` counting
@@ -342,13 +344,62 @@
 //! * **Option bytes** are storage plus the protections this file already
 //!   enforces: `OPTR` (reset value: `RDP` = `0xAA`, `DUALBANK`, the watchdogs
 //!   in software mode, `TZEN` = 0), `NSBOOTADD0R`/`1R`, `SECBOOTADD0R`, the
-//!   `SECWMxRy` watermarks (stored, not enforced — no secure world), and
+//!   `SECWMxRy` watermarks (enforced with `tzen = true`, below; storage
+//!   otherwise, as there is no Secure world), and
 //!   `WRPxAR`/`WRPxBR`, which **are** enforced: two inclusive page ranges per
 //!   bank, disabled when the start is above the end, with `UNLOCK` able to
 //!   be cleared but set again only at `RDP` level 0. `RDP` levels 0, 1 and 2
 //!   behave as above; there is no `PCROP` on a U5. The power-down requests
 //!   (`ACR.PDREQx`, `PDKEYxR`) and the low-power read mode are not modelled:
 //!   `PDREQx` read back zero and `NSSR.PD1`/`PD2` never set.
+//!
+//! # The U5 with TrustZone (`tzen = true`)
+//!
+//! The `TZEN` option bit set, as on a part that runs a Secure boot image
+//! (RM0456 §7.5, the flash memory's TrustZone protection; §7.4 for the
+//! option bytes, §7.9 for the registers). `OPTR.TZEN` reads one and no write
+//! moves it, and the interface has **two register sets**:
+//!
+//! | | Non-secure | Secure |
+//! | --- | --- | --- |
+//! | keys | `NSKEYR` clears `NSCR.LOCK` | `SECKEYR` clears `SECCR.LOCK` |
+//! | status | `NSSR` | `SECSR` (no `OPTWERR`) |
+//! | control | `NSCR`, with the option-byte controls | `SECCR`, with `INV` |
+//! | interrupt | `irq`, `FLASH_IRQn` | `irq-s`, `FLASH_S_IRQn` |
+//!
+//! Each set has its own key sequence, its own wrong-key latch (a bus error on
+//! the next write of that key register until reset), its own `LOCK`, its own
+//! error flags and `EOP`. The program and erase engine is one: `BSY` and
+//! `WDW` show in both status registers, and one quad-word is collected at a
+//! time — a word from the other world while one is half-filled is `PGAERR`.
+//! The Secure set, `SECWMxRy` and `SECBOOTADD0R` take Secure writes only, and
+//! the Secure set reads zero to a Non-secure reader; a Secure access may
+//! drive the Non-secure set as well.
+//!
+//! **Which set a program uses is the store's own security attribute**: a
+//! Secure store into the array (through either alias — the alias is the
+//! core's attribution, not the controller's) is collected under `SECCR.PG`
+//! and reports to `SECSR`; a Non-secure one under `NSCR.PG` and `NSSR`. An
+//! erase is the set whose `STRT` was written.
+//!
+//! **Which pages are Secure** is the watermark: page *n* of bank *x* is
+//! Secure when `SECWMx_PSTRT` ≤ *n* ≤ `SECWMx_PEND` in `SECWMxR1` (none when
+//! the start is above the end), read from the live register as the `WRP`
+//! areas are. A part leaves the factory with `TZEN` set and both watermarks
+//! `0`…`0x7F`, every page Secure, and that is what `tzen = true` gives. A
+//! set programs and erases only the pages of its own world — the Secure set,
+//! with `SECCR.INV`, only the Non-secure ones instead — so a Non-secure
+//! program or erase of a Secure page, or a Secure one of a Non-secure page,
+//! is refused with `WRPERR` in that set's status register, and a bank erase
+//! is refused whole if any page of the bank is the other world's. A store
+//! into the OTP is collected under `NSCR.PG` whatever its security (see "The
+//! U5 OTP area").
+//!
+//! Not modelled with `TZEN = 1`: the block-based `SECBBxRy` (they read zero
+//! and make no page Secure), the `HDP` area and `SECHDPCR`, the privilege
+//! rules of `PRIVCFGR`/`PRIVBBxRy`, the TZIC's `FLASH` and `FLASH_REG`
+//! illegal-access events, and the read side: a Non-secure read of a Secure
+//! page is served from the store as any other read is.
 //!
 //! # The C0
 //!
@@ -524,13 +575,21 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 const CLASS_NAME: &str = "st.flash";
 
 /// The snapshot chunk version. Bump it with the encoding, never on its own.
-const STATE_VERSION: u32 = 1;
+///
+/// v2 puts four bytes in front of the v1 chunk: the U5's Secure key sequence
+/// and its wrong-key latch, and which world owns the write buffer and the
+/// running operation. [`migrations`] prepends their reset values.
+const STATE_VERSION: u32 = 2;
 
 /// The reset output: `OBL_LAUNCH` generates a system reset (RM0351 §3.7.5).
 pub const RESET_PIN: &str = "reset";
 
 /// The interrupt output, driven by `EOPIE` and `ERRIE`.
 pub const IRQ_PIN: &str = "irq";
+
+/// U5 with `TZEN = 1`: the Secure register set's interrupt output, driven by
+/// `SECCR.EOPIE` and `SECCR.ERRIE` — `FLASH_S_IRQn` on the part.
+pub const IRQ_S_PIN: &str = "irq-s";
 
 /// How many 32-bit words the widest layout occupies: the U5 map ends at
 /// `PRIVBB2R4` (`+0xFC`).
@@ -864,8 +923,12 @@ const U5_PDKEY1R: u64 = 0x18;
 const U5_PDKEY2R: u64 = 0x1c;
 /// U5: `FLASH_NSSR`.
 const U5_NSSR: u64 = 0x20;
+/// U5: `FLASH_SECSR` — secure, so RAZ/WI on a `TZEN = 0` part.
+const U5_SECSR: u64 = 0x24;
 /// U5: `FLASH_NSCR`.
 const U5_NSCR: u64 = 0x28;
+/// U5: `FLASH_SECCR` — secure, so RAZ/WI on a `TZEN = 0` part.
+const U5_SECCR: u64 = 0x2c;
 /// U5: `FLASH_ECCR`.
 const U5_ECCR: u64 = 0x30;
 /// U5: `FLASH_OPTR`.
@@ -918,8 +981,14 @@ const U5_SR_WDW: u32 = 1 << 17;
 const U5_CR_BWR: u32 = 1 << 14;
 /// U5 `NSCR.PNB[6:0]`, at bit 3.
 const U5_CR_PNB: u32 = 0x7f << 3;
-/// U5 `OPTR.TZEN`, which this model holds at zero.
+/// U5 `OPTR.TZEN`: fixed by the board's `tzen` property, never by a write.
 const U5_OPTR_TZEN: u32 = 1 << 31;
+/// U5 `SECCR.INV`: the Secure register set programs and erases the
+/// Non-secure pages instead of the Secure ones.
+const U5_SECCR_INV: u32 = 1 << 29;
+/// U5 `SECWMxR1` on a `TZEN = 1` part from the factory: `SECWMx_PSTRT` = 0,
+/// `SECWMx_PEND` = 0x7F, every page of the bank Secure.
+const U5_SECWM_ALL_SECURE: u32 = 0x007f_0000;
 /// U5 `OPTR` bits a write may change: everything defined but `TZEN`
 /// (bit 11 is reserved).
 const U5_OPTR_WRITABLE: u32 = 0x7fff_f7ff;
@@ -1118,6 +1187,33 @@ const U5_ERRORS: u32 =
 /// The U5 program errors that, left uncleared, make the next program a
 /// sequence error.
 const U5_PROGRAM_ERRORS: u32 = SR_PROGERR | SR_WRPERR | SR_PGAERR | L4_SR_SIZERR | SR_PGSERR;
+/// Every U5 `SECSR` error bit: `NSSR`'s less `OPTWERR`, which only the
+/// Non-secure set has (the option bytes are programmed through `NSCR`).
+const U5_SEC_ERRORS: u32 = U5_ERRORS & !U5_SR_OPTWERR;
+
+/// One of the U5's two register sets: where its status and control live
+/// and which world drives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct U5Set {
+    sr: u64,
+    cr: u64,
+    secure: bool,
+}
+
+/// `NSSR`/`NSCR`: every U5's, and the Non-secure world's on a `TZEN = 1`
+/// part.
+const U5_NS: U5Set = U5Set {
+    sr: U5_NSSR,
+    cr: U5_NSCR,
+    secure: false,
+};
+
+/// `SECSR`/`SECCR`: the Secure world's, on a `TZEN = 1` part only.
+const U5_SEC: U5Set = U5Set {
+    sr: U5_SECSR,
+    cr: U5_SECCR,
+    secure: true,
+};
 
 // -- CR bits -----------------------------------------------------------------
 
@@ -1360,6 +1456,15 @@ struct State {
     /// A wrong key locks the interface until the next reset (RM0090 §3.5.1).
     key_error: bool,
     optkey_error: bool,
+    /// U5 with `TZEN = 1`: the `SECKEYR` sequence and its own wrong-key
+    /// latch, apart from `NSKEYR`'s (RM0456 §7.5).
+    seckey_step: u8,
+    seckey_error: bool,
+    /// U5: whether the quad-word in the write buffer is the Secure set's.
+    wbuf_secure: bool,
+    /// U5: whether the running operation is the Secure set's, so that its
+    /// `EOP` lands in `SECSR`.
+    op_secure: bool,
     /// The tick this device has been advanced to.
     tick: u64,
     /// WB: the ticks an operation requested while `PESD` was set still needs
@@ -1378,6 +1483,11 @@ impl State {
             // `ACR` resets to zero wait states with the prefetch off, and
             // `NSCR` with both locks set (RM0456 §7.9).
             words[(U5_NSCR / 4) as usize] = CR_LOCK | L4_CR_OPTLOCK;
+            if stored[0] & U5_OPTR_TZEN != 0 {
+                // `SECCR` resets with `LOCK` set, like `NSCR` (RM0456 §7.9).
+                // A `TZEN = 0` part has no Secure set and the word stays 0.
+                words[(U5_SECCR / 4) as usize] = CR_LOCK;
+            }
         } else if variant.is_wb() {
             // "Reset value: 0x0000 0600" for `ACR` and `C2ACR`, "0xC000 0000"
             // for `CR` (RM0434 §3.10.1, §3.10.5, §3.10.15). `ACR.EMPTY` is the
@@ -1411,6 +1521,10 @@ impl State {
             pdkey_step: 0,
             key_error: false,
             optkey_error: false,
+            seckey_step: 0,
+            seckey_error: false,
+            wbuf_secure: false,
+            op_secure: false,
             tick: 0,
             suspended: 0,
         };
@@ -1583,6 +1697,10 @@ struct Shared {
     variant: Variant,
     /// `variant = "f42x"`: an F4 with the five-bit `SNB` and `DB1M`.
     f42x: bool,
+    /// U5 `OPTR.TZEN`: the Secure register set exists and the `SECWM`
+    /// watermarks divide the pages between the worlds. Fixed at
+    /// construction, as the option bit is by the board.
+    tzen: bool,
     /// The array. Reads and fetches come straight off this store; writes
     /// arrive through [`Program`] and land here only if the rules allow it.
     array: Arc<RamStore>,
@@ -1601,6 +1719,8 @@ struct Shared {
     reset_out: Mutex<Option<WireSource>>,
     /// The interrupt output.
     irq_out: Mutex<Option<WireSource>>,
+    /// The Secure set's interrupt output ([`IRQ_S_PIN`]).
+    irq_s_out: Mutex<Option<WireSource>>,
     /// The read-side policy, republished lock-free whenever the option
     /// registers move, so that a guarded fetch costs two relaxed loads and no
     /// lock. One entry per bank, packed `start << 32 | end`, both byte offsets
@@ -1771,8 +1891,15 @@ impl Shared {
         // §3.10.4 says the same of the WB's `FLASH_SR`.
         // And RM0490 §4.7.4 of the C0's.
         let eop_needs_ie = self.variant.is_u5() || self.variant.is_one_bank();
-        if !eop_needs_ie || state.word(self.cr_offset()) & CR_EOPIE != 0 {
-            *state.word_mut(sr) |= SR_EOP;
+        // A U5's Secure operation ends in `SECSR`, under `SECCR.EOPIE`;
+        // `BSY` above is the one both sets show.
+        let (eop_sr, eop_cr) = if self.variant.is_u5() && state.op_secure {
+            (U5_SECSR, U5_SECCR)
+        } else {
+            (sr, self.cr_offset())
+        };
+        if !eop_needs_ie || state.word(eop_cr) & CR_EOPIE != 0 {
+            *state.word_mut(eop_sr) |= SR_EOP;
         }
     }
 
@@ -2190,6 +2317,8 @@ impl Shared {
         } else {
             self.erase_time
         };
+        // `OPTSTRT` is in `NSCR` (a U5's only option-byte control).
+        state.op_secure = false;
         self.start(state, Pending::Option, time);
     }
 
@@ -2301,8 +2430,17 @@ impl Shared {
 
     /// Raise one or more error flags, and `OPERR` with them.
     fn fail(&self, state: &mut State, flags: u32) {
-        let sr = self.sr_offset();
-        let errie = state.word(self.cr_offset()) & CR_ERRIE != 0;
+        self.fail_in(state, self.sr_offset(), self.cr_offset(), flags);
+    }
+
+    /// [`Shared::fail`] into one U5 register set.
+    fn fail_set(&self, state: &mut State, set: U5Set, flags: u32) {
+        self.fail_in(state, set.sr, set.cr, flags);
+    }
+
+    /// [`Shared::fail`] into the status register `sr`, by the `ERRIE` of `cr`.
+    fn fail_in(&self, state: &mut State, sr: u64, cr: u64, flags: u32) {
+        let errie = state.word(cr) & CR_ERRIE != 0;
         // F4: "OPERR … is set only if error interrupts are enabled (ERRIE=1)"
         // (RM0090 §3.9.5). The L4 sets it for every unsuccessful operation
         // (RM0351 §3.7.6), which is the more useful of the two and not a
@@ -2525,7 +2663,8 @@ impl Shared {
                     Ok(())
                 }
                 Variant::U5 => {
-                    self.program_u5(&mut state, offset, src);
+                    let set = self.u5_set(attrs);
+                    self.program_u5(&mut state, offset, src, set);
                     Ok(())
                 }
                 Variant::L4 | Variant::L4Plus => {
@@ -2701,8 +2840,10 @@ impl Shared {
             if self.variant.is_u5() {
                 // RM0456 §7.3.7: "Perform the data write operation at the
                 // desired flash memory address, or in the OTP area" — the
-                // same quad-word write buffer, under the same `PG`.
-                self.program_u5(&mut state, U5_OTP_TAG | offset, src);
+                // same quad-word write buffer, under the same `PG`. The OTP
+                // is the Non-secure set's whoever stores into it: Table 71's
+                // `WRPERR` for a Secure write is not modelled.
+                self.program_u5(&mut state, U5_OTP_TAG | offset, src, U5_NS);
             } else {
                 self.program_otp_f4(&mut state, otp, offset, src, from);
             }
@@ -2917,14 +3058,14 @@ impl Shared {
 
     /// RM0456 §7.3.7: one quad-word — or, with `BWR`, eight — collected from
     /// 32-bit stores in the write buffer and programmed when it is full.
-    fn program_u5(&self, state: &mut State, offset: u64, src: &[u8]) {
-        let cr = state.word(U5_NSCR);
-        if !self.unlocked(state) || cr & CR_PG == 0 {
+    fn program_u5(&self, state: &mut State, offset: u64, src: &[u8], set: U5Set) {
+        let cr = state.word(set.cr);
+        if cr & CR_LOCK != 0 || cr & CR_PG == 0 {
             // A store with `PG` clear or the interface locked programs
             // nothing and is a sequence error; any half-filled quad-word goes
             // with it.
             self.u5_drop_buffer(state);
-            self.fail(state, SR_PGSERR);
+            self.fail_set(state, set, SR_PGSERR);
             return;
         }
         if src.is_empty() || !src.len().is_multiple_of(4) {
@@ -2932,50 +3073,58 @@ impl Shared {
             // half-word during a program sequence. Only quad-word programming
             // is allowed by means of successive word accesses".
             self.u5_drop_buffer(state);
-            self.fail(state, L4_SR_SIZERR);
+            self.fail_set(state, set, L4_SR_SIZERR);
             return;
         }
         // A double-word store (`STRD`, a 64-bit bus access) is two word
         // writes to the buffer.
         for (i, &value) in src.as_chunks::<4>().0.iter().enumerate() {
-            if !self.program_word_u5(state, offset + 4 * i as u64, value) {
+            if !self.program_word_u5(state, offset + 4 * i as u64, value, set) {
                 return;
             }
         }
     }
 
     /// One word into the U5 write buffer. `false` if it raised an error.
-    fn program_word_u5(&self, state: &mut State, offset: u64, value: [u8; 4]) -> bool {
-        let burst = state.word(U5_NSCR) & U5_CR_BWR != 0;
+    fn program_word_u5(&self, state: &mut State, offset: u64, value: [u8; 4], set: U5Set) -> bool {
+        let burst = state.word(set.cr) & U5_CR_BWR != 0;
         let unit: u64 = if burst { PROGRAM_MAX as u64 } else { 16 };
         let base = offset & !(unit - 1);
         if !offset.is_multiple_of(4) {
             self.u5_drop_buffer(state);
-            self.fail(state, SR_PGAERR);
+            self.fail_set(state, set, SR_PGAERR);
             return false;
         }
         if state.wbuf_mask == 0 {
             // The first word of a quad-word starts a program, so this is
             // where the conditions on starting one are checked: nothing
             // running, no earlier program error left uncleared.
-            let sr = state.word(U5_NSSR);
+            let sr = state.word(set.sr);
             if self.busy(state) || sr & U5_PROGRAM_ERRORS != 0 {
-                self.fail(state, SR_PGSERR);
+                self.fail_set(state, set, SR_PGSERR);
                 return false;
             }
             let otp = base & U5_OTP_TAG != 0;
             if (!otp && self.protected(state, base, unit)) || self.debug_locked(state) {
-                self.fail(state, SR_WRPERR);
+                self.fail_set(state, set, SR_WRPERR);
+                return false;
+            }
+            // TrustZone: a page is programmed only through the register set
+            // of its own world. The OTP is always `NSCR`'s.
+            if !otp && self.u5_wrong_world(state, set, base, unit) {
+                self.fail_set(state, set, SR_WRPERR);
                 return false;
             }
             state.wbuf_base = base;
+            state.wbuf_secure = set.secure;
             state.wbuf = [0xff; PROGRAM_MAX];
-        } else if base != state.wbuf_base {
+        } else if base != state.wbuf_base || set.secure != state.wbuf_secure {
             // "PGAERR … set when the data to program cannot be contained in
             // the same quad-word (128-bit) flash memory in case of standard
-            // programming", and the half-filled quad-word is lost.
+            // programming", and the half-filled quad-word is lost. A word
+            // from the other world is not part of this quad-word either.
             self.u5_drop_buffer(state);
-            self.fail(state, SR_PGAERR);
+            self.fail_set(state, set, SR_PGAERR);
             return false;
         }
         let slot = ((offset - base) / 4) as usize;
@@ -3013,9 +3162,10 @@ impl Shared {
                 .any(|(was, new)| was.iter().any(|&b| b != 0xff) && new.iter().any(|&b| b != 0))
         };
         if refused {
-            self.fail(state, SR_PROGERR);
+            self.fail_set(state, set, SR_PROGERR);
             return false;
         }
+        state.op_secure = set.secure;
         self.start(
             state,
             Pending::Program {
@@ -3026,6 +3176,54 @@ impl Shared {
             self.program_time,
         );
         true
+    }
+
+    /// Which U5 register set an access drives: the Secure one for a Secure
+    /// access on a `TZEN = 1` part, the Non-secure one otherwise. RM0456
+    /// §7.5: a Secure page is programmed and erased through `SECCR`, a
+    /// Non-secure one through `NSCR`, and which one a store into the array
+    /// feeds is the store's own security attribute.
+    fn u5_set(&self, attrs: MemAttrs) -> U5Set {
+        if self.tzen && attrs.secure {
+            U5_SEC
+        } else {
+            U5_NS
+        }
+    }
+
+    /// Whether the page at `offset` is Secure: inside its bank's
+    /// `SECWMx_PSTRT` … `SECWMx_PEND` (inclusive; none when the start is above
+    /// the end), read from the live `SECWMxR1` as the `WRP` areas are.
+    /// Never on a `TZEN = 0` part.
+    fn u5_page_secure(&self, state: &State, offset: u64) -> bool {
+        if !self.tzen {
+            return false;
+        }
+        let bank_len = self.size / 2;
+        let (reg, within) = if offset < bank_len {
+            (U5_SECWM1R1, offset)
+        } else {
+            (U5_SECWM2R1, offset - bank_len)
+        };
+        let page = within / self.page;
+        let value = state.word(reg);
+        let (strt, end) = (u64::from(value & 0x7f), u64::from((value >> 16) & 0x7f));
+        strt <= end && (strt..=end).contains(&page)
+    }
+
+    /// Whether any page of `[offset, offset + len)` belongs to the other
+    /// world from the one `set` programs and erases: the Non-secure set
+    /// touches Non-secure pages only, the Secure set Secure pages only — or,
+    /// with `SECCR.INV`, Non-secure pages only. Such an operation is refused
+    /// with `WRPERR` in the set's own status register.
+    fn u5_wrong_world(&self, state: &State, set: U5Set, offset: u64, len: u64) -> bool {
+        if !self.tzen || len == 0 {
+            return false;
+        }
+        let wants_secure = set.secure && state.word(U5_SECCR) & U5_SECCR_INV == 0;
+        let first = offset / self.page;
+        let last = (offset + len - 1) / self.page;
+        (first..=last).any(|page| self.u5_page_secure(state, page * self.page) != wants_secure)
     }
 
     /// Forget a half-filled U5 quad-word, and `WDW` with it.
@@ -3086,8 +3284,22 @@ impl Shared {
 
     // -- the register block --------------------------------------------------
 
-    fn read_register(&self, offset: u64) -> u32 {
+    fn read_register(&self, offset: u64, attrs: MemAttrs) -> u32 {
         let state = self.state.lock();
+        if self.variant.is_u5() && matches!(offset, U5_SECSR | U5_SECCR) {
+            // The Secure set: RAZ on a `TZEN = 0` part, and to a Non-secure
+            // reader on a `TZEN = 1` one (RM0456 §7.9's "secure" access
+            // column). `SECSR` shows `BSY` and `WDW` as `NSSR` does: the
+            // program and erase engine and its write buffer are one for both
+            // worlds.
+            if !self.tzen || !(attrs.secure || attrs.debug) {
+                return 0;
+            }
+            if offset == U5_SECSR {
+                return state.word(U5_SECSR) | (state.word(U5_NSSR) & (SR_BSY | U5_SR_WDW));
+            }
+            return state.word(U5_SECCR);
+        }
         // The key registers are write-only; reading one returns zero rather
         // than the last key written, so a snapshot of the bus never carries it.
         let write_only = match self.variant {
@@ -3147,14 +3359,14 @@ impl Shared {
     }
 
     /// Write one register. Returns what must happen outside the lock.
-    fn write_register(&self, offset: u64, value: u32) -> MemResult<After> {
+    fn write_register(&self, offset: u64, value: u32, attrs: MemAttrs) -> MemResult<After> {
         let after = {
             let mut state = self.state.lock();
             let result = match self.variant {
                 Variant::F4 => self
                     .write_f4(&mut state, offset, value)
                     .map(|()| After::default()),
-                Variant::U5 => self.write_u5(&mut state, offset, value),
+                Variant::U5 => self.write_u5(&mut state, offset, value, attrs),
                 Variant::L4 | Variant::L4Plus => self.write_l4(&mut state, offset, value),
                 Variant::Wb => self.write_wb(&mut state, offset, value),
                 Variant::C0 => self.write_c0(&mut state, offset, value),
@@ -3404,9 +3616,43 @@ impl Shared {
         self.start(state, Pending::Erase { offset, len }, time);
     }
 
-    fn write_u5(&self, state: &mut State, offset: u64, value: u32) -> MemResult<After> {
+    fn write_u5(
+        &self,
+        state: &mut State,
+        offset: u64,
+        value: u32,
+        attrs: MemAttrs,
+    ) -> MemResult<After> {
         let mut after = After::default();
+        // On a `TZEN = 1` part the Secure set and the Secure option
+        // registers take Secure writes only; a Non-secure one is ignored
+        // (RM0456 §7.9). The illegal-access event it raises at the TZIC is
+        // not modelled.
+        let secure = self.tzen && attrs.secure;
+        if self.tzen
+            && !secure
+            && matches!(
+                offset,
+                U5_SECKEYR
+                    | U5_SECSR
+                    | U5_SECCR
+                    | U5_SECBOOTADD0R
+                    | U5_SECWM1R1
+                    | U5_SECWM1R2
+                    | U5_SECWM2R1
+                    | U5_SECWM2R2
+            )
+        {
+            return Ok(after);
+        }
         match offset {
+            U5_SECKEYR if self.tzen => self.write_seckey(state, value)?,
+            U5_SECSR if self.tzen => {
+                // Write one to clear; `BSY` and `WDW` are `NSSR`'s, shown here.
+                let clear = value & (SR_EOP | U5_SEC_ERRORS);
+                *state.word_mut(U5_SECSR) &= !clear;
+            }
+            U5_SECCR if self.tzen => self.write_seccr_u5(state, value),
             ACR => *state.word_mut(ACR) = value & U5_ACR_MASK,
             U5_NSKEYR => self.write_key(state, value)?,
             U5_OPTKEYR => self.write_optkey(state, value)?,
@@ -3444,9 +3690,10 @@ impl Shared {
             {
                 self.write_option_u5(state, offset, value);
             }
-            // `SECKEYR`, `PDKEY2R`, `SECSR`, `SECCR`, `OPSR`, the OEM keys, the
-            // `SECBB` words and `SECHDPCR`: secure, write-only with nothing
-            // behind them, or read-only. RAZ/WI on a `TZEN = 0` part.
+            // `PDKEY2R`, `OPSR`, the OEM keys, the `SECBB` words and
+            // `SECHDPCR`: write-only with nothing behind them, read-only, or
+            // not modelled; and on a `TZEN = 0` part `SECKEYR`, `SECSR` and
+            // `SECCR`, which are RAZ/WI there.
             _ => {}
         }
         Ok(after)
@@ -3504,7 +3751,7 @@ impl Shared {
         *state.word_mut(U5_NSCR) = next;
 
         if value & CR_STRT != 0 && !locked {
-            self.erase_u5(state, value);
+            self.erase_u5(state, value, U5_NS);
         }
         if value & L4_CR_OPTSTRT != 0 && !opt_locked {
             self.start_options(state);
@@ -3520,8 +3767,55 @@ impl Shared {
         after
     }
 
-    /// `NSCR.STRT` on a U5: a page, a bank, or both banks.
-    fn erase_u5(&self, state: &mut State, value: u32) {
+    /// `SECCR` on a `TZEN = 1` U5: `NSCR`'s program and erase bits, its
+    /// interrupt enables and `LOCK`, plus `INV`; none of the option-byte
+    /// controls, which only `NSCR` has (RM0456 §7.9).
+    fn write_seccr_u5(&self, state: &mut State, value: u32) {
+        let before = state.word(U5_SECCR);
+        let locked = before & CR_LOCK != 0;
+        let operation = U5_CR_OPERATION | U5_SECCR_INV;
+        let mut next = before;
+        if !locked {
+            next = (next & !operation) | (value & operation);
+        }
+        next = (next & !(CR_EOPIE | CR_ERRIE)) | (value & (CR_EOPIE | CR_ERRIE));
+        // `LOCK` is set by software and cleared only by the `SECKEYR`
+        // sequence.
+        next |= value & CR_LOCK;
+        next &= !CR_STRT;
+        *state.word_mut(U5_SECCR) = next;
+        if value & CR_STRT != 0 && !locked {
+            self.erase_u5(state, value, U5_SEC);
+        }
+    }
+
+    /// `SECKEYR`: the Secure set's own `KEY1`/`KEY2` sequence, clearing
+    /// `SECCR.LOCK` and nothing else. A wrong key locks `SECCR` until the
+    /// next reset and makes the next `SECKEYR` write a bus error, as
+    /// `NSKEYR`'s does for `NSCR` (RM0456 §7.5).
+    fn write_seckey(&self, state: &mut State, value: u32) -> MemResult {
+        if state.seckey_error {
+            return Err(BusError::BadAccess);
+        }
+        if state.word(U5_SECCR) & CR_LOCK == 0 {
+            return Ok(());
+        }
+        match (state.seckey_step, value) {
+            (0, KEY1) => state.seckey_step = 1,
+            (1, KEY2) => {
+                state.seckey_step = 0;
+                *state.word_mut(U5_SECCR) &= !CR_LOCK;
+            }
+            _ => {
+                state.seckey_step = 0;
+                state.seckey_error = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// `NSCR.STRT` or `SECCR.STRT` on a U5: a page, a bank, or both banks.
+    fn erase_u5(&self, state: &mut State, value: u32, set: U5Set) {
         let bank_len = self.size / 2;
         let both = L4_CR_MER1 | L4_CR_MER2;
         if self.busy(state) {
@@ -3530,14 +3824,17 @@ impl Shared {
             // header). Fold the second into the bank-1 erase already running
             // rather than refusing it.
             if value & both == both
+                && state.op_secure == set.secure
                 && state.pending
                     == (Pending::Erase {
                         offset: 0,
                         len: bank_len,
                     })
             {
-                if self.protected(state, bank_len, bank_len) {
-                    self.fail(state, SR_WRPERR);
+                if self.protected(state, bank_len, bank_len)
+                    || self.u5_wrong_world(state, set, bank_len, bank_len)
+                {
+                    self.fail_set(state, set, SR_WRPERR);
                 } else {
                     state.pending = Pending::Erase {
                         offset: 0,
@@ -3549,16 +3846,14 @@ impl Shared {
                 }
                 return;
             }
-            self.fail(state, SR_PGSERR);
+            self.fail_set(state, set, SR_PGSERR);
             return;
         }
-        if state.word(U5_NSSR) & U5_PROGRAM_ERRORS != 0
-            || value & CR_PG != 0
-            || state.wbuf_mask != 0
+        if state.word(set.sr) & U5_PROGRAM_ERRORS != 0 || value & CR_PG != 0 || state.wbuf_mask != 0
         {
             // An erase may not start over an uncleared program error, beside
             // `PG`, or with a quad-word half-written.
-            self.fail(state, SR_PGSERR);
+            self.fail_set(state, set, SR_PGSERR);
             return;
         }
         let range = if value & both == both {
@@ -3576,11 +3871,17 @@ impl Shared {
             None
         };
         let Some((offset, len)) = range.filter(|&(_, len)| len > 0) else {
-            self.fail(state, SR_PGSERR);
+            self.fail_set(state, set, SR_PGSERR);
             return;
         };
-        if self.protected(state, offset, len) || self.debug_locked(state) {
-            self.fail(state, SR_WRPERR);
+        // TrustZone: a page or a bank is erased only through the register
+        // set of its own world, so a Non-secure bank erase of a bank with a
+        // Secure page in it is refused whole.
+        if self.protected(state, offset, len)
+            || self.debug_locked(state)
+            || self.u5_wrong_world(state, set, offset, len)
+        {
+            self.fail_set(state, set, SR_WRPERR);
             return;
         }
         let time = if value & both != 0 {
@@ -3588,6 +3889,7 @@ impl Shared {
         } else {
             self.erase_time
         };
+        state.op_secure = set.secure;
         self.start(state, Pending::Erase { offset, len }, time);
     }
 
@@ -3977,11 +4279,27 @@ impl Shared {
                 )
             };
             let err = sr & errors != 0 && cr & CR_ERRIE != 0;
-            Level::from_bool(eop || err || rderr)
+            // A `TZEN = 1` U5's Secure set has its own vector,
+            // `FLASH_S_IRQn` (7), beside the Non-secure set's `FLASH_IRQn`.
+            let secure = self.tzen && {
+                let sr = state.word(U5_SECSR);
+                let cr = state.word(U5_SECCR);
+                (sr & SR_EOP != 0 && cr & CR_EOPIE != 0)
+                    || (sr & U5_SEC_ERRORS != 0 && cr & CR_ERRIE != 0)
+            };
+            (
+                Level::from_bool(eop || err || rderr),
+                Level::from_bool(secure),
+            )
         };
+        let (level, secure) = level;
         let source = self.irq_out.lock().clone();
         if let Some(source) = source {
             source.set(level);
+        }
+        let source = self.irq_s_out.lock().clone();
+        if let Some(source) = source {
+            source.set(secure);
         }
     }
 
@@ -4010,7 +4328,7 @@ impl MemOps for Registers {
             return Err(BusError::BadAccess);
         };
         self.shared.sync(attrs);
-        let value = self.shared.read_register(offset & !3);
+        let value = self.shared.read_register(offset & !3, attrs);
         let bytes = value.to_le_bytes();
         (*a, *b, *c, *d) = (bytes[0], bytes[1], bytes[2], bytes[3]);
         Ok(())
@@ -4027,9 +4345,9 @@ impl MemOps for Registers {
             return Err(BusError::BadAccess);
         }
         self.shared.sync(attrs);
-        let after = self
-            .shared
-            .write_register(offset & !3, u32::from_le_bytes([*a, *b, *c, *d]))?;
+        let after =
+            self.shared
+                .write_register(offset & !3, u32::from_le_bytes([*a, *b, *c, *d]), attrs)?;
         if after.reset {
             self.shared.pulse_reset();
         }
@@ -4260,6 +4578,7 @@ impl Flash {
         let sfr = r.optional::<u64>("sfr")?;
         let srrvr = r.optional::<u64>("srrvr")?;
         let read_guard = r.or("read-guard", false)?;
+        let tzen = r.or("tzen", false)?;
         let program_time = r.or("program-time", DEFAULT_PROGRAM_TIME)?;
         let erase_time = r.or("erase-time", DEFAULT_ERASE_TIME)?;
         let mass_erase_time = r.or("mass-erase-time", DEFAULT_MASS_ERASE_TIME)?;
@@ -4397,11 +4716,30 @@ impl Flash {
                 word("sfr", sfr, default_sfr)? & (WB_SFR_DDS | WB_SFR_FSD | WB_SFR_SFSA);
             stored[slot(WB_SRRVR)] = word("srrvr", srrvr, default_srrvr)? & !(1 << 24);
         }
-        if variant.is_u5() && stored[0] & U5_OPTR_TZEN != 0 {
+        if tzen && !variant.is_u5() {
             return Err(config(String::from(
-                "`optr` sets TZEN, and this model is a TZEN = 0 part: TrustZone's secure flash \
-                 world is not modelled",
+                "`tzen` is the STM32U5's TrustZone option bit; only `u5` has it",
             )));
+        }
+        if variant.is_u5() && stored[0] & U5_OPTR_TZEN != 0 && !tzen {
+            return Err(config(String::from(
+                "`optr` sets TZEN: write `tzen = true` for a TrustZone part, which brings the \
+                 Secure register set with it",
+            )));
+        }
+        if tzen {
+            // RM0456 §7.4: with `TZEN` set the factory watermarks make every
+            // page of both banks Secure, which is what a Secure boot image
+            // at `SECBOOTADD0` (the flash's Secure alias) runs from.
+            stored[0] |= U5_OPTR_TZEN;
+            for offset in [U5_SECWM1R1, U5_SECWM2R1] {
+                let slot = variant
+                    .option_words()
+                    .iter()
+                    .position(|&o| o == offset)
+                    .expect("SECWMxR1 is a U5 option word");
+                stored[slot] = U5_SECWM_ALL_SECURE;
+            }
         }
 
         let array_store = Arc::new(RamStore::try_new(size)?);
@@ -4470,6 +4808,7 @@ impl Flash {
             state: Mutex::with_rank(LockRank::DEVICE, state),
             variant,
             f42x,
+            tzen,
             array: Arc::clone(&array_store),
             otp: otp_store.clone(),
             size,
@@ -4479,6 +4818,7 @@ impl Flash {
             mass_erase_time,
             reset_out: Mutex::with_rank(LockRank::WIRE, None),
             irq_out: Mutex::with_rank(LockRank::WIRE, None),
+            irq_s_out: Mutex::with_rank(LockRank::WIRE, None),
             pcrop: [AtomicU64::new(0), AtomicU64::new(0)],
             rdp: AtomicU32::new(0),
             secure: AtomicU64::new(size),
@@ -4689,10 +5029,11 @@ impl Flash {
         Some(out)
     }
 
-    /// Read one register as the guest would, for a test.
+    /// Read one register as the guest would, for a test — as a debugger
+    /// does, so a `TZEN = 1` U5's Secure registers read too.
     #[must_use]
     pub fn peek(&self, offset: u64) -> u32 {
-        self.shared.read_register(offset & !3)
+        self.shared.read_register(offset & !3, MemAttrs::DEBUG)
     }
 
     /// Write one register as the guest would, for a test. Returns whether the
@@ -4703,7 +5044,19 @@ impl Flash {
     /// [`BusError::BadAccess`] where the guest would take one — an L4 `KEYR`
     /// write after a wrong key.
     pub fn poke(&self, offset: u64, value: u32) -> MemResult<bool> {
-        let after = self.shared.write_register(offset & !3, value)?;
+        self.poke_as(offset, value, MemAttrs::DEFAULT)
+    }
+
+    /// [`Flash::poke`] with the access's attributes: on a `TZEN = 1` U5, a
+    /// Secure write reaches the Secure register set and a Non-secure one
+    /// does not.
+    ///
+    /// # Errors
+    ///
+    /// As [`Flash::poke`].
+    #[doc(hidden)]
+    pub fn poke_as(&self, offset: u64, value: u32, attrs: MemAttrs) -> MemResult<bool> {
+        let after = self.shared.write_register(offset & !3, value, attrs)?;
         if after.reset {
             self.shared.pulse_reset();
         }
@@ -4717,6 +5070,17 @@ impl Flash {
     /// [`BusError::BadAccess`] for an access off the end of the array.
     pub fn store(&self, offset: u64, src: &[u8]) -> MemResult {
         self.shared.program(offset, src, MemAttrs::DEFAULT)
+    }
+
+    /// [`Flash::store`] with the access's attributes: on a `TZEN = 1` U5 a
+    /// Secure store feeds `SECCR`'s program and a Non-secure one `NSCR`'s.
+    ///
+    /// # Errors
+    ///
+    /// As [`Flash::store`].
+    #[doc(hidden)]
+    pub fn store_as(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        self.shared.program(offset, src, attrs)
     }
 
     /// Connect the interrupt output.
@@ -4809,7 +5173,7 @@ impl FlashPort {
     /// effect: how a bootloader reads `OPTR`, `SECR` and `ACR.EMPTY`.
     #[must_use]
     pub fn register(&self, offset: u64) -> u32 {
-        self.shared.read_register(offset & !3)
+        self.shared.read_register(offset & !3, MemAttrs::DEFAULT)
     }
 
     /// Copy array bytes out from `offset`.
@@ -4944,11 +5308,18 @@ impl Device for Flash {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
-        // The array first and length-prefixed, so a part whose size changed
-        // between snapshot and restore fails loudly rather than half-loading.
-        w.write_bytes(&self.contents())?;
         let variant = self.shared.variant;
         let state = *self.shared.state.lock();
+        // v2's four bytes, in front so that every variant's v1 chunk follows
+        // unchanged and the upgrade step need not know which variant wrote it
+        // ([`migrations`]). Zero on every part but a `TZEN = 1` U5.
+        w.write_u8(state.seckey_step)?;
+        w.write_bool(state.seckey_error)?;
+        w.write_bool(state.wbuf_secure)?;
+        w.write_bool(state.op_secure)?;
+        // Then the array, length-prefixed, so a part whose size changed
+        // between snapshot and restore fails loudly rather than half-loading.
+        w.write_bytes(&self.contents())?;
         // An F4 or L4 writes exactly the shape it always has; only a U5's
         // chunk is wider (see `LEGACY_WORDS`).
         for &word in &state.words[..variant.saved_words()] {
@@ -5035,6 +5406,10 @@ impl Device for Flash {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        let seckey_step = r.read_u8()?;
+        let seckey_error = r.read_bool()?;
+        let wbuf_secure = r.read_bool()?;
+        let op_secure = r.read_bool()?;
         let bytes = r.read_bytes()?;
         if bytes.len() as u64 != self.shared.size {
             return Err(Error::State(format!(
@@ -5097,6 +5472,10 @@ impl Device for Flash {
         state.pdkey_step = r.read_u8()?;
         state.key_error = r.read_bool()?;
         state.optkey_error = r.read_bool()?;
+        state.seckey_step = seckey_step;
+        state.seckey_error = seckey_error;
+        state.wbuf_secure = wbuf_secure;
+        state.op_secure = op_secure;
         state.tick = r.read_u64()?;
         if variant.is_u5() {
             state.wbuf_base = r.read_u64()?;
@@ -5119,6 +5498,15 @@ impl Device for Flash {
             otp.copy_from_slice(saved);
         }
 
+        // `TZEN` is the board's, not the guest's: a snapshot of the other
+        // kind of U5 has a register set this one has not, or lacks one it has.
+        if variant.is_u5() && (state.stored[0] & U5_OPTR_TZEN != 0) != self.shared.tzen {
+            return Err(Error::State(format!(
+                "st.flash: the snapshot is of a U5 with TZEN = {}, and this one has TZEN = {}",
+                u8::from(!self.shared.tzen),
+                u8::from(self.shared.tzen)
+            )));
+        }
         // The tree was built around where this board's secure area starts. A
         // snapshot that puts it lower would leave secure pages on the store,
         // readable — so it is another board's snapshot, and refused.
@@ -5163,11 +5551,16 @@ impl Device for Flash {
         match port {
             IRQ_PIN => self.connect_irq(source),
             RESET_PIN => self.connect_reset(source),
+            IRQ_S_PIN if self.shared.tzen => {
+                *self.shared.irq_s_out.lock() = Some(source);
+                self.shared.refresh_irq();
+            }
             _ => {
                 return Err(Error::Config {
                     at: port.to_string(),
                     message: format!(
-                        "a flash interface drives `{IRQ_PIN}` and `{RESET_PIN}`, not `{port}`"
+                        "a flash interface drives `{IRQ_PIN}` and `{RESET_PIN}` (and \
+                         `{IRQ_S_PIN}` on a U5 with `tzen = true`), not `{port}`"
                     ),
                 });
             }
@@ -5176,7 +5569,7 @@ impl Device for Flash {
     }
 
     fn announce(&self, port: &str) {
-        if port == IRQ_PIN {
+        if port == IRQ_PIN || port == IRQ_S_PIN {
             self.shared.refresh_irq();
         }
     }
@@ -5295,6 +5688,14 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "WB FLASH_SRRVR: the secure SRAM2a/2b starts and CPU2's reset vector",
         },
         PropertySpec {
+            name: "tzen",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "U5: the TZEN option bit -- the Secure register set (SECKEYR, SECSR, \
+                      SECCR, FLASH_S's irq-s) and the SECWM watermarks, every page Secure \
+                      from the factory (default false)",
+        },
+        PropertySpec {
             name: "read-guard",
             kind: ValueKind::Bool,
             required: false,
@@ -5332,6 +5733,28 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     registry.add(&CLASS)
 }
 
+/// Register `st.flash`'s snapshot upgrade steps.
+///
+/// v1 → v2: the four bytes v2 puts in front of the chunk — the U5's
+/// `SECKEYR` step and wrong-key latch, and the write buffer's and the running
+/// operation's world — at their reset values, which is what every v1 snapshot
+/// had: v1 knew no Secure register set.
+///
+/// # Errors
+///
+/// If a step is already registered for the class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 1, |r, out| {
+        out.write_u8(0)?;
+        out.write_bool(false)?;
+        out.write_bool(false)?;
+        out.write_bool(false)?;
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        Ok(())
+    })
+}
+
 /// Bind [`CLASS`] into the machine graph.
 ///
 /// # Errors
@@ -5356,6 +5779,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("sfr", ValueKind::Uint))
         .prop(PropSchema::new("srrvr", ValueKind::Uint))
         .prop(PropSchema::new("read-guard", ValueKind::Bool))
+        .prop(PropSchema::new("tzen", ValueKind::Bool))
         .prop(PropSchema::new("program-time", ValueKind::Uint))
         .prop(PropSchema::new("erase-time", ValueKind::Uint))
         .prop(PropSchema::new("mass-erase-time", ValueKind::Uint))
@@ -5370,6 +5794,7 @@ pub fn schema() -> ClassSchema {
         .region("options2")
         .region("otp")
         .port(IRQ_PIN, PortDir::Out)
+        .port(IRQ_S_PIN, PortDir::Out)
         .port(RESET_PIN, PortDir::Out)
 }
 

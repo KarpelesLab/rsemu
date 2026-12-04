@@ -3079,6 +3079,331 @@ fn an_l4_option_byte_area_is_each_word_and_its_complement() {
     assert_eq!(read32(&space, 0x1fff_7800), optr & !NBOOT0);
 }
 
+// ---------------------------------------------------------------------------
+// The U5 with TrustZone (RM0456 §7.5)
+// ---------------------------------------------------------------------------
+
+/// A Secure, privileged access: what Secure firmware's stores carry.
+const S: MemAttrs = MemAttrs::DEFAULT.with_secure(true).with_privileged(true);
+/// A Non-secure, privileged one.
+const NS: MemAttrs = MemAttrs::DEFAULT.with_privileged(true);
+
+/// A 2 MiB U585 with `TZEN = 1`.
+fn u5_tz() -> Flash {
+    Flash::new(
+        &Props::new()
+            .with("variant", Value::Str(String::from("u5")))
+            .with("size", Value::Uint(U5_SIZE))
+            .with("tzen", Value::Bool(true)),
+    )
+    .expect("a TrustZone U5")
+}
+
+fn unlock_as(flash: &Flash, keyr: u64, attrs: MemAttrs) {
+    flash.poke_as(keyr, KEY1, attrs).expect("KEY1");
+    flash.poke_as(keyr, KEY2, attrs).expect("KEY2");
+}
+
+fn quad_as(flash: &Flash, offset: u64, words: [u32; 4], attrs: MemAttrs) {
+    for (i, w) in words.iter().enumerate() {
+        flash
+            .store_as(offset + 4 * i as u64, &w.to_le_bytes(), attrs)
+            .unwrap();
+    }
+}
+
+/// Bank 1's first eight pages Secure and the rest Non-secure, as a Secure
+/// image that keeps itself at the bottom of the flash leaves it.
+fn split_bank1(flash: &Flash) {
+    unlock_as(flash, U5_NSKEYR, S);
+    flash.poke_as(U5_OPTKEYR, OPTKEY1, S).unwrap();
+    flash.poke_as(U5_OPTKEYR, OPTKEY2, S).unwrap();
+    flash.poke_as(U5_SECWM1R1, 7 << 16, S).unwrap();
+    assert_eq!(flash.peek(U5_SECWM1R1), 7 << 16);
+    flash.poke_as(U5_NSCR, CR_LOCK | L4_CR_OPTLOCK, S).unwrap();
+}
+
+#[test]
+fn a_tzen_u5_has_two_locked_register_sets_and_every_page_secure() {
+    let flash = u5_tz();
+    assert_eq!(flash.peek(U5_OPTR) & U5_OPTR_TZEN, U5_OPTR_TZEN);
+    assert_eq!(flash.peek(U5_NSCR), CR_LOCK | L4_CR_OPTLOCK);
+    assert_eq!(flash.peek(U5_SECCR), CR_LOCK);
+    assert_eq!(
+        flash.peek(U5_SECWM1R1),
+        0x007f_0000,
+        "the factory watermark"
+    );
+    assert_eq!(flash.peek(U5_SECWM2R1), 0x007f_0000);
+    // TZEN is the board's: no write moves it.
+    unlock(&flash);
+    opt_unlock(&flash);
+    flash.poke_as(U5_OPTR, 0x1fef_f8aa, S).unwrap();
+    assert_eq!(flash.peek(U5_OPTR) & U5_OPTR_TZEN, U5_OPTR_TZEN);
+
+    // The Secure set is RAZ/WI to a Non-secure access.
+    let mut buf = [0u8; 4];
+    let regs = Registers {
+        shared: Arc::clone(&flash.shared),
+    };
+    regs.read(U5_SECCR, &mut buf, NS).unwrap();
+    assert_eq!(u32::from_le_bytes(buf), 0);
+    regs.read(U5_SECCR, &mut buf, S).unwrap();
+    assert_eq!(u32::from_le_bytes(buf), CR_LOCK);
+    unlock_as(&flash, U5_SECKEYR, NS);
+    assert_eq!(
+        flash.peek(U5_SECCR),
+        CR_LOCK,
+        "a Non-secure SECKEYR write is ignored"
+    );
+    // So are the Secure option registers.
+    flash.poke_as(U5_SECWM1R1, 0x7f, NS).unwrap();
+    assert_eq!(flash.peek(U5_SECWM1R1), 0x007f_0000);
+
+    // TZEN without the property is still refused, and the property is a U5's.
+    let props = Props::new()
+        .with("variant", Value::Str(String::from("l4")))
+        .with("size", Value::Uint(L4_SIZE))
+        .with("tzen", Value::Bool(true));
+    assert!(Flash::new(&props).is_err());
+}
+
+#[test]
+fn seckeyr_and_nskeyr_unlock_their_own_set_and_a_wrong_secure_key_faults_until_reset() {
+    let flash = u5_tz();
+    unlock_as(&flash, U5_SECKEYR, S);
+    assert_eq!(flash.peek(U5_SECCR) & CR_LOCK, 0, "SECCR unlocked");
+    assert_eq!(flash.peek(U5_NSCR) & CR_LOCK, CR_LOCK, "NSCR still locked");
+    assert_eq!(flash.peek(U5_SECKEYR), 0, "write-only");
+    flash.poke_as(U5_SECCR, CR_LOCK, S).unwrap();
+    assert_eq!(flash.peek(U5_SECCR) & CR_LOCK, CR_LOCK, "LOCK is set-only");
+
+    let flash = u5_tz();
+    unlock_as(&flash, U5_NSKEYR, NS);
+    assert_eq!(flash.peek(U5_NSCR) & CR_LOCK, 0);
+    assert_eq!(flash.peek(U5_SECCR) & CR_LOCK, CR_LOCK);
+
+    let flash = u5_tz();
+    flash.poke_as(U5_SECKEYR, 0x1234_5678, S).unwrap();
+    assert_eq!(flash.poke_as(U5_SECKEYR, KEY1, S), Err(BusError::BadAccess));
+    // NSKEYR's sequence is its own.
+    unlock_as(&flash, U5_NSKEYR, NS);
+    assert_eq!(flash.peek(U5_NSCR) & CR_LOCK, 0);
+    Device::reset(&flash, ResetKind::Warm);
+    assert_eq!(flash.peek(U5_SECCR), CR_LOCK);
+    unlock_as(&flash, U5_SECKEYR, S);
+    assert_eq!(flash.peek(U5_SECCR) & CR_LOCK, 0, "a reset clears it");
+}
+
+#[test]
+fn secure_firmware_programs_a_secure_page_through_seccr() {
+    let flash = u5_tz();
+    let irq = probe(&flash, IRQ_PIN);
+    let irq_s = probe(&flash, IRQ_S_PIN);
+    unlock_as(&flash, U5_SECKEYR, S);
+    flash.poke_as(U5_SECCR, CR_PG | CR_EOPIE, S).unwrap();
+    flash
+        .store_as(0x4000, &0x1111_1111u32.to_le_bytes(), S)
+        .unwrap();
+    assert_eq!(flash.peek(U5_SECSR), U5_SR_WDW, "WDW shows in SECSR");
+    assert_eq!(flash.peek(U5_NSSR), U5_SR_WDW, "and in NSSR: one buffer");
+    for (i, w) in [0x2222_2222u32, 0x3333_3333, 0x4444_4444]
+        .iter()
+        .enumerate()
+    {
+        flash
+            .store_as(0x4004 + 4 * i as u64, &w.to_le_bytes(), S)
+            .unwrap();
+    }
+    assert_eq!(flash.peek(U5_SECSR), SR_BSY);
+    assert_eq!(flash.peek(U5_NSSR), SR_BSY, "one engine");
+    settle(&flash);
+    assert_eq!(word(&flash, 0x4000), 0x1111_1111);
+    assert_eq!(word(&flash, 0x400c), 0x4444_4444);
+    assert_eq!(
+        flash.peek(U5_SECSR),
+        SR_EOP,
+        "EOP in the Secure set's status"
+    );
+    assert_eq!(flash.peek(U5_NSSR), 0);
+    assert!(irq_s.is_high(), "FLASH_S");
+    assert!(!irq.is_high(), "not FLASH");
+    flash.poke_as(U5_SECSR, SR_EOP, S).unwrap();
+    assert!(!irq_s.is_high());
+
+    // A Secure page erase through SECCR.
+    flash
+        .poke_as(U5_SECCR, L4_CR_PER | (2 << 3) | CR_STRT, S)
+        .unwrap();
+    settle(&flash);
+    assert_eq!(word(&flash, 0x4000), 0xffff_ffff);
+    assert_eq!(flash.peek(U5_SECSR) & U5_SEC_ERRORS, 0);
+}
+
+#[test]
+fn non_secure_firmware_is_refused_on_a_secure_page_and_allowed_on_a_non_secure_one() {
+    let flash = u5_tz();
+    split_bank1(&flash);
+    unlock_as(&flash, U5_NSKEYR, NS);
+    flash.poke_as(U5_NSCR, CR_PG | CR_ERRIE, NS).unwrap();
+
+    // Page 2 is Secure: refused with WRPERR in NSSR, the cells untouched.
+    flash.store_as(0x4000, &0u32.to_le_bytes(), NS).unwrap();
+    assert_eq!(flash.peek(U5_NSSR), SR_WRPERR | SR_OPERR);
+    assert_eq!(flash.peek(U5_SECSR), 0, "the Secure set saw nothing");
+    assert_eq!(word(&flash, 0x4000), 0xffff_ffff);
+    clear_sr(&flash);
+
+    // Page 8 is Non-secure: programmed.
+    quad_as(&flash, 0x1_0000, [5, 6, 7, 8], NS);
+    settle(&flash);
+    assert_eq!(word(&flash, 0x1_0000), 5);
+    assert_eq!(flash.peek(U5_NSSR) & U5_ERRORS, 0);
+
+    // A Non-secure erase of a Secure page, and of the bank that holds one.
+    flash
+        .poke_as(U5_NSCR, L4_CR_PER | (2 << 3) | CR_STRT, NS)
+        .unwrap();
+    assert_eq!(flash.peek(U5_NSSR) & SR_WRPERR, SR_WRPERR);
+    clear_sr(&flash);
+    flash.poke_as(U5_NSCR, L4_CR_MER1 | CR_STRT, NS).unwrap();
+    assert_eq!(flash.peek(U5_NSSR) & SR_WRPERR, SR_WRPERR);
+    clear_sr(&flash);
+    // Its own page erases.
+    flash
+        .poke_as(U5_NSCR, L4_CR_PER | (8 << 3) | CR_STRT, NS)
+        .unwrap();
+    settle(&flash);
+    assert_eq!(word(&flash, 0x1_0000), 0xffff_ffff);
+
+    // The Secure set is refused on a Non-secure page, unless INV says that
+    // is the side it works on.
+    unlock_as(&flash, U5_SECKEYR, S);
+    flash.poke_as(U5_SECCR, CR_PG, S).unwrap();
+    flash.store_as(0x1_0000, &0u32.to_le_bytes(), S).unwrap();
+    assert_eq!(flash.peek(U5_SECSR) & SR_WRPERR, SR_WRPERR);
+    flash.poke_as(U5_SECSR, 0xffff_ffff, S).unwrap();
+    flash.poke_as(U5_SECCR, CR_PG | U5_SECCR_INV, S).unwrap();
+    quad_as(&flash, 0x1_0000, [9, 9, 9, 9], S);
+    settle(&flash);
+    assert_eq!(word(&flash, 0x1_0000), 9);
+    // And the OTP is the Non-secure set's, whoever stores into it.
+    flash.poke_as(U5_SECSR, 0xffff_ffff, S).unwrap();
+    flash.poke_as(U5_NSCR, CR_PG, NS).unwrap();
+    let otp = OtpProgram {
+        shared: Arc::clone(&flash.shared),
+    };
+    for i in 0..4u64 {
+        otp.write(4 * i, &0x1234_5678u32.to_le_bytes(), S).unwrap();
+    }
+    settle(&flash);
+    assert_eq!(flash.peek(U5_SECSR) & U5_SEC_ERRORS, 0);
+    assert_eq!(flash.peek(U5_NSSR) & U5_ERRORS, 0);
+    assert_eq!(
+        flash.otp_contents().unwrap()[..4],
+        0x1234_5678u32.to_le_bytes()
+    );
+}
+
+#[test]
+fn a_word_from_the_other_world_does_not_join_a_half_filled_quad_word() {
+    let flash = u5_tz();
+    split_bank1(&flash);
+    unlock_as(&flash, U5_NSKEYR, NS);
+    unlock_as(&flash, U5_SECKEYR, S);
+    flash.poke_as(U5_NSCR, CR_PG, NS).unwrap();
+    flash.poke_as(U5_SECCR, CR_PG, S).unwrap();
+    flash.store_as(0x1_0000, &1u32.to_le_bytes(), NS).unwrap();
+    flash.store_as(0x1_0004, &2u32.to_le_bytes(), S).unwrap();
+    assert_eq!(flash.peek(U5_SECSR) & SR_PGAERR, SR_PGAERR);
+    assert_eq!(
+        flash.peek(U5_NSSR) & U5_SR_WDW,
+        0,
+        "the quad-word is dropped"
+    );
+}
+
+#[test]
+fn a_tzen_u5_snapshot_round_trips_its_secure_half() {
+    let saved = u5_tz();
+    split_bank1(&saved);
+    unlock_as(&saved, U5_SECKEYR, S);
+    saved.poke_as(U5_SECCR, CR_PG | CR_EOPIE, S).unwrap();
+    // Half a Secure quad-word in the buffer, and NSKEYR half-way through.
+    saved
+        .store_as(0x2000, &0xaaaa_5555u32.to_le_bytes(), S)
+        .unwrap();
+    saved.poke_as(U5_NSKEYR, KEY1, NS).unwrap();
+
+    let bytes = save(&saved);
+    let restored = u5_tz();
+    restore(&restored, &bytes);
+    assert_eq!(save(&restored), bytes, "identical state");
+    assert_eq!(restored.peek(U5_SECCR), CR_PG | CR_EOPIE);
+    assert_eq!(restored.peek(U5_SECWM1R1), 7 << 16);
+    for i in 1..4u64 {
+        restored
+            .store_as(0x2000 + 4 * i, &0u32.to_le_bytes(), S)
+            .unwrap();
+    }
+    settle(&restored);
+    assert_eq!(word(&restored, 0x2000), 0xaaaa_5555);
+    assert_eq!(
+        restored.peek(U5_SECSR),
+        SR_EOP,
+        "the Secure set's operation"
+    );
+    restored.poke_as(U5_NSKEYR, KEY2, NS).unwrap();
+    assert_eq!(
+        restored.peek(U5_NSCR) & CR_LOCK,
+        0,
+        "the key step came across"
+    );
+
+    // A TZEN = 1 snapshot is not a TZEN = 0 part's.
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("flash", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    assert!(Device::load(&u5(), &mut chunk.reader()).is_err());
+}
+
+#[test]
+fn a_v1_snapshot_loads_through_the_upgrade_step() {
+    let parts: [fn() -> Flash; 3] = [u5, l4, f4];
+    for fresh in parts {
+        let flash = fresh();
+        unlock(&flash);
+        let v2 = save(&flash);
+        // The v1 chunk is the v2 body without its first four bytes.
+        let reader = StateReader::new(&v2).unwrap();
+        let chunk = reader
+            .load("flash", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        let mut r = chunk.reader();
+        let body = r.take(r.remaining()).unwrap();
+        assert_eq!(&body[..4], &[0, 0, 0, 0]);
+        let mut shape = MachineShape::new();
+        shape.add_device("flash", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("flash", CLASS_NAME, 1).unwrap();
+            chunk.write_all(&body[4..]).unwrap();
+        }
+        let v1 = w.to_vec().unwrap();
+
+        let mut steps = Migrations::new();
+        migrations(&mut steps).unwrap();
+        let restored = fresh();
+        let reader = StateReader::new(&v1).unwrap();
+        let chunk = reader
+            .load("flash", CLASS_NAME, STATE_VERSION, &steps)
+            .unwrap();
+        Device::load(&restored, &mut chunk.reader()).unwrap();
+        assert_eq!(save(&restored), v2, "{:?}", flash.variant());
+    }
+}
+
 #[test]
 fn only_the_f4_and_l4_families_publish_option_areas_and_the_f4_and_u5_an_otp() {
     let l4 = l4();
