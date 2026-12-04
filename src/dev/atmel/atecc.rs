@@ -344,7 +344,7 @@ pub const WAKE_LOW_NS: u64 = 60_000;
 /// bits, 8 × 4.34 µs = 34.7 µs of low. Every Coldcard (608A, 608B) does this
 /// before every command, on units that work, so the silicon accepts a pulse
 /// the data sheet calls too short (rsemu #27, the Coldcard SE1 interface
-/// comment, §2 "wake pulse width", tagged [C] for the width and [I] for the
+/// comment, §2 "wake pulse width", tagged \[C\] for the width and \[I\] for the
 /// acceptance). 30 µs takes that pulse and still refuses anything a data token
 /// can make: the longest low run of a legal token is one bit time, 4.3 µs, and
 /// even a token sent at half the rate is under 9 µs. Whether a 608B or 608C
