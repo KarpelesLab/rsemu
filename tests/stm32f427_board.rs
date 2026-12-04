@@ -1,6 +1,6 @@
 //! The `stm32f427` board, end to end.
 //!
-//! Three claims, each one about the *machine* rather than a device, because
+//! Four claims, each one about the *machine* rather than a device, because
 //! each is a fact of the map or the wiring that only a board file can get
 //! wrong:
 //!
@@ -11,6 +11,10 @@
 //!   command and one with A16 high as data — on the eight-bit bus the board
 //!   defaults to, and on the sixteen-bit one it can be told to use — and the
 //!   panel answers `RDDID` back across the same bus.
+//! * The blocks issue #105 asked for — USART1/3/6, UART4/5/7/8, SPI1–6,
+//!   I2C2/3 and GPIOF–K — answer at their RM0090 Table 1 addresses only once
+//!   their RCC clock is on, raise their own Table 62 positions and no
+//!   others, and survive a snapshot.
 //!
 //! The firmware is assembled here, a handful of Thumb-2 encodings checked by
 //! hand against the ARMv7-M ARM (DDI 0403, A7.7), as `tests/stm32f407_board.rs`
@@ -162,6 +166,11 @@ fn firmware() -> Vec<u8> {
 /// Build the board out of the catalog with `params` and the image above, and
 /// take a handle on the panel's picture.
 fn boot(params: &[(&str, &str)]) -> (Machine, PanelScanout) {
+    boot_with(params, firmware())
+}
+
+/// [`boot`], with `image` as the firmware.
+fn boot_with(params: &[(&str, &str)], image: Vec<u8>) -> (Machine, PanelScanout) {
     let entry = catalog::machine("stm32f427").expect("this build ships stm32f427");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
     for (name, value) in params {
@@ -170,7 +179,7 @@ fn boot(params: &[(&str, &str)]) -> (Machine, PanelScanout) {
             .params
             .push((String::from(*name), String::from(*value)));
     }
-    options.realize.media.insert("firmware", firmware());
+    options.realize.media.insert("firmware", image);
     capture::install(&mut options).expect("the interception installs");
     let registry = catalog::registry().expect("a registry");
     let machine = match rsemu::machine::build(entry.name, entry.source, &registry, &options) {
@@ -311,4 +320,399 @@ fn the_information_block_has_the_otp_the_signature_and_both_option_banks() {
     assert_eq!(load(&m, 0x1fff_c008, Width::U16), 0x3fff);
     assert_eq!(load(&m, 0x1ffe_c000, Width::U16), 0xffff);
     assert_eq!(load(&m, 0x1ffe_c008, Width::U16), 0xffff);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #105: the serial blocks and ports the F407 board does not place
+// ---------------------------------------------------------------------------
+
+/// `RCC_AHB1RSTR`, `APB1RSTR`, `APB2RSTR`, `AHB1ENR`, `APB1ENR`, `APB2ENR`
+/// (RM0090 §6.3.5, §6.3.8, §6.3.9, §6.3.10, §6.3.13, §6.3.14).
+const RCC: u64 = 0x4002_3800;
+const AHB1RSTR: u64 = RCC + 0x10;
+const APB1RSTR: u64 = RCC + 0x20;
+const APB2RSTR: u64 = RCC + 0x24;
+const AHB1ENR: u64 = RCC + 0x30;
+const APB1ENR: u64 = RCC + 0x40;
+const APB2ENR: u64 = RCC + 0x44;
+
+/// One block the issue asked for: where it is, which enable bit clocks it,
+/// and a register to prove it — its offset, its reset value, and a value
+/// that sticks once the block is clocked.
+struct Block {
+    name: &'static str,
+    base: u64,
+    enr: u64,
+    bit: u32,
+    probe: u64,
+    reset: u64,
+    value: u64,
+}
+
+/// A U(S)ART, probed at `BRR`, which resets to zero (RM0090 §30.6.3).
+const fn usart(name: &'static str, base: u64, enr: u64, bit: u32) -> Block {
+    Block {
+        name,
+        base,
+        enr,
+        bit,
+        probe: 0x08,
+        reset: 0,
+        value: 0x016d,
+    }
+}
+
+/// An SPI, probed at `CRCPR`, which resets to 7 (§28.5.5).
+const fn spi(name: &'static str, base: u64, enr: u64, bit: u32) -> Block {
+    Block {
+        name,
+        base,
+        enr,
+        bit,
+        probe: 0x10,
+        reset: 7,
+        value: 0x11,
+    }
+}
+
+/// An I2C, on APB1, probed at `CCR`, which resets to zero (§27.6.8).
+const fn i2c(name: &'static str, base: u64, bit: u32) -> Block {
+    Block {
+        name,
+        base,
+        enr: APB1ENR,
+        bit,
+        probe: 0x1c,
+        reset: 0,
+        value: 0xd2,
+    }
+}
+
+/// A GPIO port, on AHB1, probed at `ODR`, which resets to zero (§8.4.6).
+const fn gpio(name: &'static str, base: u64, bit: u32) -> Block {
+    Block {
+        name,
+        base,
+        enr: AHB1ENR,
+        bit,
+        probe: 0x14,
+        reset: 0,
+        value: 0xa5a5,
+    }
+}
+
+/// RM0090 Table 1 for the addresses, §6.3.10/§6.3.13/§6.3.14 for the bits.
+const BLOCKS: &[Block] = &[
+    usart("USART1", 0x4001_1000, APB2ENR, 4),
+    usart("USART3", 0x4000_4800, APB1ENR, 18),
+    usart("UART4", 0x4000_4c00, APB1ENR, 19),
+    usart("UART5", 0x4000_5000, APB1ENR, 20),
+    usart("USART6", 0x4001_1400, APB2ENR, 5),
+    usart("UART7", 0x4000_7800, APB1ENR, 30),
+    usart("UART8", 0x4000_7c00, APB1ENR, 31),
+    spi("SPI1", 0x4001_3000, APB2ENR, 12),
+    spi("SPI2", 0x4000_3800, APB1ENR, 14),
+    spi("SPI3", 0x4000_3c00, APB1ENR, 15),
+    spi("SPI4", 0x4001_3400, APB2ENR, 13),
+    spi("SPI5", 0x4001_5000, APB2ENR, 20),
+    spi("SPI6", 0x4001_5400, APB2ENR, 21),
+    i2c("I2C2", 0x4000_5800, 22),
+    i2c("I2C3", 0x4000_5c00, 23),
+    gpio("GPIOF", 0x4002_1400, 5),
+    gpio("GPIOG", 0x4002_1800, 6),
+    gpio("GPIOI", 0x4002_2000, 8),
+    gpio("GPIOJ", 0x4002_2400, 9),
+    gpio("GPIOK", 0x4002_2800, 10),
+];
+
+/// The `RSTR` that pairs with an `ENR`: the same bit, 0x20 lower.
+const fn rstr(enr: u64) -> u64 {
+    match enr {
+        AHB1ENR => AHB1RSTR,
+        APB1ENR => APB1RSTR,
+        _ => APB2RSTR,
+    }
+}
+
+fn set_bits(m: &Machine, reg: u64, bits: u64) {
+    let now = load(m, reg, Width::U32);
+    store(m, reg, Width::U32, now | bits);
+}
+
+fn clear_bits(m: &Machine, reg: u64, bits: u64) {
+    let now = load(m, reg, Width::U32);
+    store(m, reg, Width::U32, now & !bits);
+}
+
+/// Issue #105: every block answers at its Table 1 address — none of them is
+/// a bus fault, which is what the OneKey bootloader met first — reads zero
+/// and drops writes until its `xxENR` bit is set, and goes back to its reset
+/// values when its `xxRSTR` bit is pulsed.
+#[test]
+fn every_new_block_is_placed_and_deaf_until_rcc_clocks_it() {
+    let (m, _picture) = boot(&[]);
+    for b in BLOCKS {
+        let reg = b.base + b.probe;
+        let bit = 1u64 << b.bit;
+        store(&m, reg, Width::U32, b.value);
+        assert_eq!(
+            load(&m, reg, Width::U32),
+            0,
+            "{}: gated, it reads zero",
+            b.name
+        );
+
+        set_bits(&m, b.enr, bit);
+        assert_eq!(
+            load(&m, reg, Width::U32),
+            b.reset,
+            "{}: the gated write was lost",
+            b.name
+        );
+        store(&m, reg, Width::U32, b.value);
+        assert_eq!(
+            load(&m, reg, Width::U32),
+            b.value,
+            "{}: clocked, it sticks",
+            b.name
+        );
+
+        set_bits(&m, rstr(b.enr), bit);
+        clear_bits(&m, rstr(b.enr), bit);
+        assert_eq!(
+            load(&m, reg, Width::U32),
+            b.reset,
+            "{}: RSTR resets it",
+            b.name
+        );
+    }
+    // A U(S)ART's `SR` comes up `TXE | TC` and an SPI's `TXE` (§30.6.1,
+    // §28.5.3): the right class is behind each address.
+    assert_eq!(load(&m, 0x4001_1000, Width::U32), 0xc0, "USART1_SR");
+    assert_eq!(load(&m, 0x4001_3008, Width::U32), 0x02, "SPI1_SR");
+    // The store that found the missing port.
+    store(&m, 0x4002_2018, Width::U32, 1 << 3);
+    assert_eq!(
+        load(&m, 0x4002_2014, Width::U32),
+        1 << 3,
+        "GPIOI_BSRR sets ODR3"
+    );
+}
+
+/// `NVIC_ISPR0`: the first of the three words of pending bits.
+const NVIC_ISPR0: u32 = 0xe000_e200;
+/// Where the watching firmware copies them: SRAM3, clear of anything else.
+const PENDING: u32 = SRAM3 + 0x100;
+
+/// A firmware that does nothing but copy `NVIC_ISPR0`–`ISPR2` to [`PENDING`]
+/// for ever, so the test drives the peripherals from outside and reads the
+/// core's own record of which positions went pending. Nothing is enabled in
+/// `ISER`, so nothing is taken; a pending bit latches anyway (DDI 0403
+/// B3.4).
+///
+/// ```text
+///   r0 = NVIC_ISPR0 ; r2 = PENDING
+/// loop:
+///   ldr r1, [r0, #0] ; str r1, [r2, #0]
+///   ldr r1, [r0, #4] ; str r1, [r2, #4]
+///   ldr r1, [r0, #8] ; str r1, [r2, #8]
+///   b loop
+/// ```
+fn watcher() -> Vec<u8> {
+    let mut code: Vec<u16> = Vec::new();
+    mov32(&mut code, 0, NVIC_ISPR0);
+    mov32(&mut code, 2, PENDING);
+    for off in [0, 4, 8] {
+        code.push(ldr_imm(1, 0, off));
+        code.push(str_imm(1, 2, off));
+    }
+    // B loop — A7.7.12 T2: back sixteen bytes from the branch's PC, which is
+    // its own address plus four.
+    code.push(0xe7f8);
+
+    let mut image = vec![0u8; ENTRY as usize + code.len() * 2];
+    image[0..4].copy_from_slice(&STACK.to_le_bytes());
+    image[4..8].copy_from_slice(&(ENTRY | 1).to_le_bytes());
+    for (i, half) in code.iter().enumerate() {
+        let at = ENTRY as usize + i * 2;
+        image[at..at + 2].copy_from_slice(&half.to_le_bytes());
+    }
+    image
+}
+
+/// The positions pending, as the firmware last copied them.
+fn pending(m: &Machine) -> Vec<u32> {
+    let mut out = Vec::new();
+    for word in 0..3u32 {
+        let bits = read(m, "mem", u64::from(PENDING + 4 * word), Width::U32);
+        for bit in 0..32 {
+            if bits & (1 << bit) != 0 {
+                out.push(word * 32 + bit);
+            }
+        }
+    }
+    out
+}
+
+/// Run `ms` milliseconds of virtual time. Whole milliseconds, because a run
+/// stops on the machine's scheduling rounds (`Machine::run_for`).
+fn run_ms(m: &mut Machine, ms: u64) {
+    m.run_for(GlobalTime::from_nanos(ms * 1_000_000))
+        .expect("it runs");
+}
+
+/// Clock every block the issue added.
+fn clock_everything(m: &Machine) {
+    for b in BLOCKS {
+        set_bits(m, b.enr, 1 << b.bit);
+    }
+}
+
+/// Start an I2C v1 master on its empty bus: 42 MHz `FREQ`, 100 kHz `CCR`,
+/// both interrupt enables, then `START`. `SB` raises `I2Cx_EV`.
+fn i2c_start(m: &Machine, base: u64) {
+    store(m, base + 0x04, Width::U32, (1 << 9) | (1 << 8) | 42); // CR2
+    store(m, base + 0x1c, Width::U32, 210); // CCR
+    store(m, base, Width::U32, 1); // CR1.PE
+    store(m, base, Width::U32, 1 | (1 << 8)); // CR1.START
+}
+
+/// Issue #105: each block's interrupt reaches **its** RM0090 Table 62
+/// position and no other. The U(S)ARTs and SPIs raise theirs on `TXE`, set
+/// out of reset; the I2Cs raise `EV` on a START and `ER` on the NACK an
+/// empty bus answers their address with — the I2C round trip: a START, an
+/// address byte clocked out, and no acknowledge.
+#[test]
+fn each_new_block_raises_its_own_table_62_position() {
+    const I2C2: u64 = 0x4000_5800;
+    const I2C3: u64 = 0x4000_5c00;
+    let (mut m, _picture) = boot_with(&[], watcher());
+    clock_everything(&m);
+    run_ms(&mut m, 2);
+    assert_eq!(pending(&m), Vec::<u32>::new(), "nothing is pending yet");
+
+    // `CR1.UE | CR1.TXEIE` (§30.6.4).
+    for base in [
+        0x4001_1000,
+        0x4000_4800,
+        0x4000_4c00,
+        0x4000_5000,
+        0x4001_1400,
+        0x4000_7800,
+        0x4000_7c00,
+    ] {
+        store(&m, base + 0x0c, Width::U32, (1 << 13) | (1 << 7));
+    }
+    // `CR2.TXEIE` (§28.5.2).
+    for base in [
+        0x4001_3000,
+        0x4000_3800,
+        0x4000_3c00,
+        0x4001_3400,
+        0x4001_5000,
+        0x4001_5400,
+    ] {
+        store(&m, base + 0x04, Width::U32, 1 << 7);
+    }
+    i2c_start(&m, I2C2);
+    i2c_start(&m, I2C3);
+    run_ms(&mut m, 2);
+    for base in [I2C2, I2C3] {
+        let sr1 = load(&m, base + 0x14, Width::U32);
+        assert_eq!(sr1 & 1, 1, "SB after START: {sr1:#x}");
+        // EV5: `SR1` read, then the address into `DR` — a write to 0x50.
+        store(&m, base + 0x10, Width::U32, 0xa0);
+    }
+    run_ms(&mut m, 2);
+    for base in [I2C2, I2C3] {
+        let sr1 = load(&m, base + 0x14, Width::U32);
+        assert_ne!(sr1 & (1 << 10), 0, "AF: nobody answers 0x50: {sr1:#x}");
+        store(&m, base, Width::U32, 1 | (1 << 9)); // CR1.STOP
+    }
+    run_ms(&mut m, 2);
+
+    assert_eq!(
+        pending(&m),
+        [
+            33, 34, 35, 36, 37, 39, 51, 52, 53, 71, 72, 73, 82, 83, 84, 85, 86
+        ],
+        "I2C2_EV/ER, SPI1, SPI2, USART1, USART3, SPI3, UART4, UART5, USART6, \
+         I2C3_EV/ER, UART7, UART8, SPI4, SPI5, SPI6"
+    );
+}
+
+/// An SPI round trip on SPI1, the block the OneKey bootloader touches
+/// first: a one-byte master transfer runs to its end — `RXNE` up, `BSY`
+/// down — against the MISO nothing on this board drives, and reading `DR`
+/// takes `RXNE` back down (RM0090 §28.3.3).
+#[test]
+fn spi1_completes_a_master_transfer() {
+    const SPI1: u64 = 0x4001_3000;
+    let (mut m, _picture) = boot_with(&[], watcher());
+    set_bits(&m, APB2ENR, 1 << 12);
+    // MSTR, BR = fPCLK/256, SPE, and SSM | SSI so NSS does not fault it.
+    store(
+        &m,
+        SPI1,
+        Width::U32,
+        (1 << 2) | (7 << 3) | (1 << 6) | (1 << 9) | (1 << 8),
+    );
+    store(&m, SPI1 + 0x0c, Width::U32, 0xa5);
+    run_ms(&mut m, 2);
+    let sr = load(&m, SPI1 + 0x08, Width::U32);
+    assert_eq!(sr & 0x83, 0x03, "RXNE and TXE, not BSY: {sr:#x}");
+    let _ = load(&m, SPI1 + 0x0c, Width::U32);
+    assert_eq!(
+        load(&m, SPI1 + 0x08, Width::U32) & 1,
+        0,
+        "a DR read clears RXNE"
+    );
+}
+
+/// A snapshot of the board with the new blocks clocked and used — a port
+/// written, a U(S)ART enabled, an SPI transfer and an I2C round trip run to
+/// their ends — restores to a machine that goes on exactly as the saved one
+/// does.
+#[test]
+fn a_snapshot_round_trips_on_the_board() {
+    const I2C2: u64 = 0x4000_5800;
+    const SPI1: u64 = 0x4001_3000;
+    let start = |m: &mut Machine| {
+        clock_everything(m);
+        store(m, 0x4002_1414, Width::U32, 0x1234); // GPIOF_ODR
+        store(m, 0x4001_100c, Width::U32, (1 << 13) | (1 << 7)); // USART1_CR1
+        store(
+            m,
+            SPI1,
+            Width::U32,
+            (1 << 2) | (7 << 3) | (1 << 6) | (1 << 9) | (1 << 8),
+        );
+        store(m, SPI1 + 0x0c, Width::U32, 0x5a);
+        i2c_start(m, I2C2);
+        run_ms(m, 2);
+        let _ = load(m, I2C2 + 0x14, Width::U32);
+        store(m, I2C2 + 0x10, Width::U32, 0xa0);
+        run_ms(m, 2);
+        store(m, I2C2, Width::U32, 1 | (1 << 9)); // CR1.STOP
+        run_ms(m, 2);
+    };
+    let (mut m, _picture) = boot_with(&[], watcher());
+    start(&mut m);
+    let saved = m.save().expect("a snapshot");
+
+    let (mut restored, _picture) = boot_with(&[], watcher());
+    restored.load(&saved).expect("it loads");
+    assert_eq!(restored.save().expect("a snapshot"), saved);
+    assert_eq!(
+        load(&restored, 0x4002_1414, Width::U32),
+        0x1234,
+        "GPIOF_ODR"
+    );
+
+    run_ms(&mut m, 2);
+    run_ms(&mut restored, 2);
+    assert_eq!(
+        restored.state_hash().expect("a hash"),
+        m.state_hash().expect("a hash")
+    );
 }

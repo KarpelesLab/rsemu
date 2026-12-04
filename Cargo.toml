@@ -2890,6 +2890,8 @@ machine-stm32f427 = [
     "dev-stm32-dma",
     # The Chrom-ART accelerator, `st.dma2d`, at 0x4002B000.
     "dev-stm32-dma2d",
+    # SPI1-SPI6 (`stm32.spi`, the F4 block), placed with nothing on their pins.
+    "dev-stm32-spi",
     "dev-stm32-sdio",
     "dev-stm32-exti",
     "dev-stm32-crc",

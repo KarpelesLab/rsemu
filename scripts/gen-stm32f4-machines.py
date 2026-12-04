@@ -52,7 +52,9 @@ HEADER = """\
 # at 0x4002B000), §3 for the dual-bank flash (Table 6, `SNB`, `MER1`,
 # `DB1M`), §5 for PWR's over-drive, §6.3.10 for `AHB1ENR.DMA2DEN`, §11 for
 # DMA2D, §37 for the FMC, Table 62 for the vector table (`FMC` at position 48,
-# `DMA2D` at 90), and the DBGMCU chapter for `DEV_ID` 0x419. ST's **STM32F427xx /
+# `DMA2D` at 90, the U(S)ARTs, SPIs and I2Cs below), §6.3 for the `xxENR`/
+# `xxRSTR` bits that gate them, Tables 42 and 43 for their DMA requests, and
+# the DBGMCU chapter for `DEV_ID` 0x419. ST's **STM32F427xx /
 # STM32F429xx datasheet** for what the LQFP100 bonds, and the CMSIS device
 # header `stm32f427xx.h` (Apache-2.0) for every base address, checked against
 # RM0090. The Sitronix **ST7789V** datasheet for the panel's 8080-I interface.
@@ -84,17 +86,23 @@ HEADER = """\
 # * **DMA2D**, the Chrom-ART accelerator (RM0090 §11), at 0x4002B000: the
 #   F427/437 have it as well as the F429/439. A bus master on `dmabus`, its
 #   interrupt at position 90, its clock `AHB1ENR.DMA2DEN`.
+# * **Every generic serial block on the die** (issue #105): USART1/3/6,
+#   UART4/5/7/8, SPI1–SPI6 and I2C2/I2C3, beside the F407 board's USART2 and
+#   I2C1, and the GPIOF, G, I, J and K register blocks — each at its Table 1
+#   address, on its Table 62 positions, deaf until its `RCC_xxENR` bit is set,
+#   and with its DMA requests in the stream matrix. See the end of the file.
 # * **None of the F407 board's add-ons.** The EEPROM, the NFC tag, the secure
 #   element and the keypad on that board are, as its own comments say, not
 #   on the part; they are not here either. I2C1 is placed with nothing on
 #   its bus yet — a touch controller is a board's to add.
 #
-# What is still absent: the peripherals the F427 adds over the F407 — UART4/5,
-# USART6, UART7/8, SPI4–6, SAI1, and the F429's LTDC — and the
-# CRYP/HASH an F437 would have. `SYSCFG` is the F407's block: `MEMRMP`'s
-# `FB_MODE` and `SWP_FMC` read back zero and swap nothing. The clock tree is
-# the F407 board's 168 MHz configuration; 180 MHz needs over-drive, which PWR
-# answers but nothing re-rates.
+# What is still absent: SAI1, the ADCs, the DAC, CAN, Ethernet, DCMI, the
+# F429's LTDC, and the CRYP/HASH an F437 would have. GPIOF–K's pins reach
+# no EXTI line: the LQFP100 bonds none of them (SYSCFG keeps `ports = 8`), so
+# a board on a bigger package wires the ones it has. `SYSCFG` is the F407's
+# block: `MEMRMP`'s `FB_MODE` and `SWP_FMC` read back zero and swap nothing.
+# The clock tree is the F407 board's 168 MHz configuration; 180 MHz needs
+# over-drive, which PWR answers but nothing re-rates.
 """
 
 # DMA2D, which the F407 does not have: placed after the two DMA controllers.
@@ -262,6 +270,21 @@ EDITS = [
         "  map mem ahb1-base + dma-off + dma-stride * 1 size 0xd0 = dma2\n"
         "  map mem ahb1-base + dma2d-off size 0xc00 = dma2d   # both CLUTs at +0x400/+0x800\n",
     ),
+    (
+        "  # then H, which is 7. F, G and I exist on the die and have no pins in this\n"
+        "  # package. Then CRC, RCC, and the two DMA controllers.\n",
+        "  # then H, which is 7. F, G, I, J and K exist on the die and have no pins in\n"
+        "  # this package; they are mapped with the F42x's other additions at the end\n"
+        "  # of this file. Then CRC, RCC, and the two DMA controllers.\n",
+    ),
+    (
+        "  # (`dma`). The ADC, DAC, SPI, USART, I²C, DCMI, CRYP and HASH rows are absent\n"
+        "  # because those models drive nothing yet, not because the table omits them;\n",
+        "  # (`dma`) — and the SPI and U(S)ART rows, which are at the end of this file\n"
+        "  # with the blocks they belong to. The ADC, DAC, I²C, DCMI, CRYP and HASH\n"
+        "  # rows are absent because those models drive nothing yet, not because the\n"
+        "  # table omits them;\n",
+    ),
 ]
 
 # (start, end): delete from `start` up to, not including, `end`. Each pair
@@ -274,6 +297,241 @@ CUTS = [
     ("  # -- the keypad ---", "  # The mux's sixteen outputs into EXTI"),
 ]
 
+# The rest of the die's generic peripherals (issue #105), appended to the
+# tail: the U(S)ARTs, SPIs and I2Cs the F407 board does not place, and the
+# GPIO ports the LQFP100 does not bond. Addresses are RM0090 Table 1 and
+# `stm32f427xx.h`'s `*_BASE`; positions Table 62; enable and reset bits
+# §6.3 (`RCC_AHB1ENR`/`APB1ENR`/`APB2ENR` and their `RSTR`s, the same bit in
+# each); DMA requests Tables 42 (DMA1) and 43 (DMA2).
+SERIAL = """\
+
+  # -- the rest of the serial blocks, and ports F to K -----------------------
+  #
+  # What the F427 carries beyond the F407 board's USART2 and I2C1, placed the
+  # way machines/stm32f205.machine places its own, and for the reason issue
+  # #105 gives: firmware for a real F427 board — the OneKey Classic 1S's
+  # bootloader is the one that found it — configures SPI1, I2C2 and GPIOI
+  # before it does anything else, and an unplaced block is a BusFault at the
+  # first store. Each is the class the F407 board already uses for its
+  # sibling, at RM0090 Table 1's address.
+  #
+  # **Every one of them is behind its RCC clock gate**, unlike the F407
+  # board's own blocks, which predate `st.rcc`'s gate pins and are left
+  # ungated so as not to move them under existing firmware: until the
+  # firmware sets the `xxENR` bit the block reads zero and drops writes
+  # (RM0090 §6.3.10 ff., src/dev/stm32/gate.rs), and its `xxRSTR` bit puts it
+  # back to its reset values.
+  #
+  # Nothing is attached to any of them. The U(S)ARTs each open a character
+  # port named after themselves; the SPIs are `wired` masters with no slave on
+  # their pins, so a transfer completes against a MISO nobody drives; the
+  # I2Cs meet the named buses `i2c2` and `i2c3`, empty, so an address is not
+  # acknowledged. A board adds what its copper carries.
+  #
+  # The clocks are this board's APB rates — APB1 at SYSCLK/4, 42 MHz, and
+  # APB2 at SYSCLK/2, 84 MHz (RM0090 §6.2) — and USART2's character can.
+  param usart1-off = 0x1000        # APB2 + 0x1000
+  param usart6-off = 0x1400        # APB2 + 0x1400
+  param spi1-off   = 0x3000        # APB2 + 0x3000
+  param spi4-off   = 0x3400        # APB2 + 0x3400
+  param spi5-off   = 0x5000        # APB2 + 0x5000
+  param spi6-off   = 0x5400        # APB2 + 0x5400
+  param spi2-off   = 0x3800        # APB1 + 0x3800
+  param spi3-off   = 0x3c00        # APB1 + 0x3c00
+  param usart3-off = 0x4800        # APB1 + 0x4800
+  param uart4-off  = 0x4c00        # APB1 + 0x4c00
+  param uart5-off  = 0x5000        # APB1 + 0x5000
+  param i2c2-off   = 0x5800        # APB1 + 0x5800
+  param i2c3-off   = 0x5c00        # APB1 + 0x5c00
+  param uart7-off  = 0x7800        # APB1 + 0x7800
+  param uart8-off  = 0x7c00        # APB1 + 0x7c00
+
+  object usart1 "st.usart" { clock = uartclk / 160, variant = "f4", port = "usart1" }
+  object usart3 "st.usart" { clock = uartclk / 160, variant = "f4", port = "usart3" }
+  object uart4  "st.usart" { clock = uartclk / 160, variant = "f4", port = "uart4" }
+  object uart5  "st.usart" { clock = uartclk / 160, variant = "f4", port = "uart5" }
+  object usart6 "st.usart" { clock = uartclk / 160, variant = "f4", port = "usart6" }
+  object uart7  "st.usart" { clock = uartclk / 160, variant = "f4", port = "uart7" }
+  object uart8  "st.usart" { clock = uartclk / 160, variant = "f4", port = "uart8" }
+
+  object spi1 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
+  object spi2 "stm32.spi" { clock = hse * 21 / 4, variant = "f4", link = "wired" }
+  object spi3 "stm32.spi" { clock = hse * 21 / 4, variant = "f4", link = "wired" }
+  object spi4 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
+  object spi5 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
+  object spi6 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
+
+  object i2c2 "st.i2c" { clock = hse * 21 / 4, link = i2clink, bus = "i2c2" }
+  object i2c3 "st.i2c" { clock = hse * 21 / 4, link = i2clink, bus = "i2c3" }
+
+  # GPIOF–K: register files on the die and no pins in the LQFP100 (the
+  # datasheet's pinout), so nothing outside drives them and none of their
+  # pins reaches EXTI — SYSCFG's mux stops at port H here. Firmware built for
+  # the family still writes them, as the OneKey bootloader writes GPIOI's
+  # `BSRR`, and on the part those writes land in a real register file.
+  object gpiof "st.gpio" { }
+  object gpiog "st.gpio" { }
+  object gpioi "st.gpio" { }
+  object gpioj "st.gpio" { }
+  object gpiok "st.gpio" { }
+
+  # Each block at its own size and the rest of its kilobyte a hole, as above:
+  # a U(S)ART's F4 face stops at `GTPR` (+0x18), an SPI's at `I2SPR` (+0x20),
+  # an I2C's at `FLTR` (+0x24), a port's at `AFRH` (+0x24).
+  map mem apb2-base + usart1-off size 0x1c = usart1
+  map mem apb2-base + usart6-off size 0x1c = usart6
+  map mem apb2-base + spi1-off   size 0x24 = spi1
+  map mem apb2-base + spi4-off   size 0x24 = spi4
+  map mem apb2-base + spi5-off   size 0x24 = spi5
+  map mem apb2-base + spi6-off   size 0x24 = spi6
+  map mem apb1-base + spi2-off   size 0x24 = spi2
+  map mem apb1-base + spi3-off   size 0x24 = spi3
+  map mem apb1-base + usart3-off size 0x1c = usart3
+  map mem apb1-base + uart4-off  size 0x1c = uart4
+  map mem apb1-base + uart5-off  size 0x1c = uart5
+  map mem apb1-base + i2c2-off   size 0x28 = i2c2
+  map mem apb1-base + i2c3-off   size 0x28 = i2c3
+  map mem apb1-base + uart7-off  size 0x1c = uart7
+  map mem apb1-base + uart8-off  size 0x1c = uart8
+  map mem ahb1-base + gpio-stride * 5  size 0x28 = gpiof
+  map mem ahb1-base + gpio-stride * 6  size 0x28 = gpiog
+  map mem ahb1-base + gpio-stride * 8  size 0x28 = gpioi
+  map mem ahb1-base + gpio-stride * 9  size 0x28 = gpioj
+  map mem ahb1-base + gpio-stride * 10 size 0x28 = gpiok
+
+  # And in the masters' view, because a DMA stream's peripheral end is a data
+  # register on one of these.
+  map dmabus apb2-base + usart1-off size 0x1c = usart1
+  map dmabus apb2-base + usart6-off size 0x1c = usart6
+  map dmabus apb2-base + spi1-off   size 0x24 = spi1
+  map dmabus apb2-base + spi4-off   size 0x24 = spi4
+  map dmabus apb2-base + spi5-off   size 0x24 = spi5
+  map dmabus apb2-base + spi6-off   size 0x24 = spi6
+  map dmabus apb1-base + spi2-off   size 0x24 = spi2
+  map dmabus apb1-base + spi3-off   size 0x24 = spi3
+  map dmabus apb1-base + usart3-off size 0x1c = usart3
+  map dmabus apb1-base + uart4-off  size 0x1c = uart4
+  map dmabus apb1-base + uart5-off  size 0x1c = uart5
+  map dmabus apb1-base + i2c2-off   size 0x28 = i2c2
+  map dmabus apb1-base + i2c3-off   size 0x28 = i2c3
+  map dmabus apb1-base + uart7-off  size 0x1c = uart7
+  map dmabus apb1-base + uart8-off  size 0x1c = uart8
+  map dmabus ahb1-base + gpio-stride * 5  size 0x28 = gpiof
+  map dmabus ahb1-base + gpio-stride * 6  size 0x28 = gpiog
+  map dmabus ahb1-base + gpio-stride * 8  size 0x28 = gpioi
+  map dmabus ahb1-base + gpio-stride * 9  size 0x28 = gpioj
+  map dmabus ahb1-base + gpio-stride * 10 size 0x28 = gpiok
+
+  # Their positions in Table 62.
+  wire i2c2.ev    -> cpu.irq33    # I2C2_EV
+  wire i2c2.er    -> cpu.irq34    # I2C2_ER
+  wire spi1.irq   -> cpu.irq35    # SPI1
+  wire spi2.irq   -> cpu.irq36    # SPI2
+  wire usart1.irq -> cpu.irq37    # USART1
+  wire usart3.irq -> cpu.irq39    # USART3
+  wire spi3.irq   -> cpu.irq51    # SPI3
+  wire uart4.irq  -> cpu.irq52    # UART4
+  wire uart5.irq  -> cpu.irq53    # UART5
+  wire usart6.irq -> cpu.irq71    # USART6
+  wire i2c3.ev    -> cpu.irq72    # I2C3_EV
+  wire i2c3.er    -> cpu.irq73    # I2C3_ER
+  wire uart7.irq  -> cpu.irq82    # UART7
+  wire uart8.irq  -> cpu.irq83    # UART8
+  wire spi4.irq   -> cpu.irq84    # SPI4
+  wire spi5.irq   -> cpu.irq85    # SPI5
+  wire spi6.irq   -> cpu.irq86    # SPI6
+
+  # Their DMA requests: the SPI and U(S)ART cells of RM0090 Table 42 (DMA1)
+  # and Table 43 (DMA2), read as the timers' rows above are — `reqNcM` is
+  # stream N, channel M. USART2's own cells are here too, because the F407
+  # board leaves them out. `st.i2c` publishes no request, so the I2C cells
+  # (DMA1 channels 1, 3 and 7) stay empty, as do the I2S extension blocks'.
+  wire spi3.dma-rx   -> dma1.req0c0
+  wire spi3.dma-rx   -> dma1.req2c0
+  wire spi2.dma-rx   -> dma1.req3c0
+  wire spi2.dma-tx   -> dma1.req4c0
+  wire spi3.dma-tx   -> dma1.req5c0
+  wire spi3.dma-tx   -> dma1.req7c0
+  wire uart5.dma-rx  -> dma1.req0c4
+  wire usart3.dma-rx -> dma1.req1c4
+  wire uart4.dma-rx  -> dma1.req2c4
+  wire usart3.dma-tx -> dma1.req3c4
+  wire uart4.dma-tx  -> dma1.req4c4
+  wire usart2.dma-rx -> dma1.req5c4
+  wire usart2.dma-tx -> dma1.req6c4
+  wire uart5.dma-tx  -> dma1.req7c4
+  wire uart8.dma-tx  -> dma1.req0c5
+  wire uart7.dma-tx  -> dma1.req1c5
+  wire uart7.dma-rx  -> dma1.req3c5
+  wire uart8.dma-rx  -> dma1.req6c5
+  wire usart3.dma-tx -> dma1.req4c7
+  wire spi6.dma-tx   -> dma2.req5c1
+  wire spi6.dma-rx   -> dma2.req6c1
+  wire spi5.dma-rx   -> dma2.req3c2
+  wire spi5.dma-tx   -> dma2.req4c2
+  wire spi1.dma-rx   -> dma2.req0c3
+  wire spi1.dma-rx   -> dma2.req2c3
+  wire spi1.dma-tx   -> dma2.req3c3
+  wire spi1.dma-tx   -> dma2.req5c3
+  wire spi4.dma-rx   -> dma2.req0c4
+  wire spi4.dma-tx   -> dma2.req1c4
+  wire usart1.dma-rx -> dma2.req2c4
+  wire usart1.dma-rx -> dma2.req5c4
+  wire usart1.dma-tx -> dma2.req7c4
+  wire usart6.dma-rx -> dma2.req1c5
+  wire usart6.dma-rx -> dma2.req2c5
+  wire spi4.dma-rx   -> dma2.req3c5
+  wire spi4.dma-tx   -> dma2.req4c5
+  wire usart6.dma-tx -> dma2.req6c5
+  wire usart6.dma-tx -> dma2.req7c5
+  wire spi5.dma-rx   -> dma2.req5c7
+  wire spi5.dma-tx   -> dma2.req6c7
+
+  # Their clock gates: `RCC_AHB1ENR`, `APB1ENR` and `APB2ENR` (RM0090
+  # §6.3.10, §6.3.13, §6.3.14), and the `RSTR` bit at the same position
+  # (§6.3.5, §6.3.8, §6.3.9).
+  wire rcc.ahb1en5   -> gpiof.enable    # GPIOFEN
+  wire rcc.ahb1rst5  -> gpiof.reset
+  wire rcc.ahb1en6   -> gpiog.enable    # GPIOGEN
+  wire rcc.ahb1rst6  -> gpiog.reset
+  wire rcc.ahb1en8   -> gpioi.enable    # GPIOIEN
+  wire rcc.ahb1rst8  -> gpioi.reset
+  wire rcc.ahb1en9   -> gpioj.enable    # GPIOJEN
+  wire rcc.ahb1rst9  -> gpioj.reset
+  wire rcc.ahb1en10  -> gpiok.enable    # GPIOKEN
+  wire rcc.ahb1rst10 -> gpiok.reset
+  wire rcc.apb1en14  -> spi2.enable     # SPI2EN
+  wire rcc.apb1rst14 -> spi2.reset
+  wire rcc.apb1en15  -> spi3.enable     # SPI3EN
+  wire rcc.apb1rst15 -> spi3.reset
+  wire rcc.apb1en18  -> usart3.enable   # USART3EN
+  wire rcc.apb1rst18 -> usart3.reset
+  wire rcc.apb1en19  -> uart4.enable    # UART4EN
+  wire rcc.apb1rst19 -> uart4.reset
+  wire rcc.apb1en20  -> uart5.enable    # UART5EN
+  wire rcc.apb1rst20 -> uart5.reset
+  wire rcc.apb1en22  -> i2c2.enable     # I2C2EN
+  wire rcc.apb1rst22 -> i2c2.reset
+  wire rcc.apb1en23  -> i2c3.enable     # I2C3EN
+  wire rcc.apb1rst23 -> i2c3.reset
+  wire rcc.apb1en30  -> uart7.enable    # UART7EN
+  wire rcc.apb1rst30 -> uart7.reset
+  wire rcc.apb1en31  -> uart8.enable    # UART8EN
+  wire rcc.apb1rst31 -> uart8.reset
+  wire rcc.apb2en4   -> usart1.enable   # USART1EN
+  wire rcc.apb2rst4  -> usart1.reset
+  wire rcc.apb2en5   -> usart6.enable   # USART6EN
+  wire rcc.apb2rst5  -> usart6.reset
+  wire rcc.apb2en12  -> spi1.enable     # SPI1EN
+  wire rcc.apb2rst12 -> spi1.reset
+  wire rcc.apb2en13  -> spi4.enable     # SPI4EN
+  wire rcc.apb2rst13 -> spi4.reset
+  wire rcc.apb2en20  -> spi5.enable     # SPI5EN
+  wire rcc.apb2rst20 -> spi5.reset
+  wire rcc.apb2en21  -> spi6.enable     # SPI6EN
+  wire rcc.apb2rst21 -> spi6.reset
+"""
+
 # Everything from this anchor to the end of the file is replaced by TAIL.
 TAIL_FROM = "  # -- I2C: the interrupt pair, then the two open-drain nets"
 
@@ -285,8 +543,7 @@ TAIL = """\
   # SCL/SDA nets the way machines/stm32f407.machine draws its EEPROM's.
   wire i2c1.ev -> cpu.irq31
   wire i2c1.er -> cpu.irq32
-}
-"""
+""" + SERIAL + "}\n"
 
 # The FMC and the panel: placed after the CRC unit's object, ahead of the
 # memory map.
