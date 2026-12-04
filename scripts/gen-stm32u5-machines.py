@@ -2,7 +2,10 @@
 """Generate machines/stm32u575.machine, machines/stm32u585.machine and
 machines/stm32u585-tz.machine.
 
-Usage: scripts/gen-stm32u5-machines.py machines
+Usage: scripts/gen-stm32u5-machines.py [--check] machines
+
+With --check, write nothing and fail if a file differs from what would be
+written (scripts/check.sh's `fast` stage runs that).
 
 The parts share everything but the crypto blocks and the TrustZone option
 bit, and a `.machine` file has no include the catalog can resolve, so all
@@ -41,7 +44,7 @@ GTZC1_GATED = {
     "tim2", "tim3", "tim4", "tim5", "tim6", "tim7", "wwdg", "iwdg",
     "usart2", "usart3", "uart4", "uart5", "tim1", "tim8", "usart1",
     "tim15", "tim16", "tim17", "crc", "icache", "dcache1", "hash", "rng",
-    "fmc",
+    "fmc", "dma2d",
 }
 GTZC2_GATED = {"lpuart1"}
 
@@ -312,6 +315,13 @@ def body(name, p):
     w("  # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same")
     w("  # bus as the core.")
     w(f"  object gpdma1 \"st.gpdma\" {{ clock = hclk, space = mem, tzen = {'true' if tz else 'false'} }}")
+    w("  # DMA2D, the Chrom-ART accelerator (RM0456, its DMA2D chapter): a bus")
+    w("  # master on the same bus, a pixel access per HCLK cycle.")
+    if tz:
+        w("  # Not TrustZone-aware: GTZC1's TZSC says whether its accesses are")
+        w("  # Secure and privileged (SECCFGR3/PRIVCFGR3 bit 5), through the link")
+        w("  # below.")
+    w("  object dma2d \"st.dma2d\" { clock = hclk, space = mem, variant = \"u5\" }")
     w("  # The FSMC (RM0456 §27): its registers at FMC_R_BASE and bank 1's four")
     w("  # sub-banks at 0x60000000, forwarded into `fmcbus`, the pins. Nothing is")
     w("  # soldered to them here; a board fragment maps a panel or an SRAM there.")
@@ -386,6 +396,7 @@ def body(name, p):
         ("ahb1-base + 0x0000", "0x1000", "gpdma1"),
         ("ahb1-base + 0x2000", "0x100", "eflash"),
         ("ahb1-base + 0x3000", "0x18", "crc"),
+        ("ahb1-base + 0xb000", "0xc00", "dma2d"),
         ("ahb1-base + 0x10400", "0x30", "icache"),
         ("ahb1-base + 0x11400", "0x30", "dcache1"),
         ("ahb1-base + 0x16400", "2K", "bkpsram"),
@@ -462,6 +473,7 @@ def body(name, p):
         ("tim16.irq", 70, "TIM16"),
         ("tim17.irq", 71, "TIM17"),
         ("rng.irq", 94, "RNG"),
+        ("dma2d.irq", 118, "DMA2D"),
         ("icache.irq", 107, "ICACHE"),
         ("dcache1.irq", 111, "DCACHE1"),
     ]
@@ -489,7 +501,7 @@ def body(name, p):
     w("  # header's RCC_xxxENR_yyyEN_Pos; RCC names the second register of a pair")
     w("  # with a `b` (AHB2ENR2 is `ahb2enb`, APB1ENR2 is `apb1enb`).")
     w("  # ---------------------------------------------------------------------")
-    gates = [("ahb3", 2, "pwr"), ("ahb1", 0, "gpdma1"), ("ahb1", 12, "crc")]
+    gates = [("ahb3", 2, "pwr"), ("ahb1", 0, "gpdma1"), ("ahb1", 12, "crc"), ("ahb1", 18, "dma2d")]
     gates += [("ahb2", i, f"gpio{c}") for i, c in enumerate(PORTS)]
     if p["hash"]:
         gates.append(("ahb2", 17, "hash"))
@@ -537,11 +549,36 @@ def body(name, p):
     return "\n".join(L) + "\n"
 
 
-def main(outdir):
+def render(name, p):
+    return header(name, p) + "\n" + body(name, p)
+
+
+def main():
+    args = sys.argv[1:]
+    check = bool(args) and args[0] == "--check"
+    if check:
+        args = args[1:]
+    if len(args) != 1:
+        sys.exit(__doc__)
+    stale = []
     for name, p in PARTS.items():
-        with open(f"{outdir}/{name}.machine", "w") as f:
-            f.write(header(name, p) + "\n" + body(name, p))
+        path = f"{args[0]}/{name}.machine"
+        text = render(name, p)
+        if check:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    if f.read() != text:
+                        stale.append(path)
+            except FileNotFoundError:
+                stale.append(path)
+            continue
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    if stale:
+        for path in stale:
+            print(f"{path} is not what scripts/gen-stm32u5-machines.py writes", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main()

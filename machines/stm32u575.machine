@@ -172,6 +172,9 @@ machine "stm32u575" {
   # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same
   # bus as the core.
   object gpdma1 "st.gpdma" { clock = hclk, space = mem, tzen = false }
+  # DMA2D, the Chrom-ART accelerator (RM0456, its DMA2D chapter): a bus
+  # master on the same bus, a pixel access per HCLK cycle.
+  object dma2d "st.dma2d" { clock = hclk, space = mem, variant = "u5" }
   # The FSMC (RM0456 §27): its registers at FMC_R_BASE and bank 1's four
   # sub-banks at 0x60000000, forwarded into `fmcbus`, the pins. Nothing is
   # soldered to them here; a board fragment maps a panel or an SRAM there.
@@ -210,6 +213,7 @@ machine "stm32u575" {
   map mem ahb1-base + 0x0000   size 0x1000 = gpdma1
   map mem ahb1-base + 0x2000   size 0x100 = eflash
   map mem ahb1-base + 0x3000   size 0x18  = crc
+  map mem ahb1-base + 0xb000   size 0xc00 = dma2d
   map mem ahb1-base + 0x10400  size 0x30  = icache
   map mem ahb1-base + 0x11400  size 0x30  = dcache1
   map mem ahb1-base + 0x16400  size 2K    = bkpsram
@@ -279,6 +283,7 @@ machine "stm32u575" {
   wire rng.irq       -> cpu.irq94   # RNG
   wire icache.irq    -> cpu.irq107  # ICACHE
   wire dcache1.irq   -> cpu.irq111  # DCACHE1
+  wire dma2d.irq     -> cpu.irq118  # DMA2D
   # EXTI0..EXTI15 each have their own vector on a U5.
   for n in 0..16 {
     wire exti.irq${n} -> cpu.irq${n + 11}
@@ -305,6 +310,8 @@ machine "stm32u575" {
   wire rcc.ahb1rst0  -> gpdma1.reset
   wire rcc.ahb1en12 -> crc.enable
   wire rcc.ahb1rst12 -> crc.reset
+  wire rcc.ahb1en18 -> dma2d.enable
+  wire rcc.ahb1rst18 -> dma2d.reset
   wire rcc.ahb2en0  -> gpioa.enable
   wire rcc.ahb2rst0  -> gpioa.reset
   wire rcc.ahb2en1  -> gpiob.enable

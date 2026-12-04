@@ -35,6 +35,7 @@ jobs:
       # nothing else would notice.
       - run: python3 scripts/gen-stm32l4-machines.py --check machines
       - run: python3 scripts/gen-stm32f4-machines.py --check machines
+      - run: python3 scripts/gen-stm32u5-machines.py --check machines
 
   clippy:
     name: clippy

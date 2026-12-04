@@ -180,6 +180,12 @@ machine "stm32u585-tz" {
   # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same
   # bus as the core.
   object gpdma1 "st.gpdma" { clock = hclk, space = mem, tzen = true }
+  # DMA2D, the Chrom-ART accelerator (RM0456, its DMA2D chapter): a bus
+  # master on the same bus, a pixel access per HCLK cycle.
+  # Not TrustZone-aware: GTZC1's TZSC says whether its accesses are
+  # Secure and privileged (SECCFGR3/PRIVCFGR3 bit 5), through the link
+  # below.
+  object dma2d "st.dma2d" { clock = hclk, space = mem, variant = "u5" }
   # The FSMC (RM0456 §27): its registers at FMC_R_BASE and bank 1's four
   # sub-banks at 0x60000000, forwarded into `fmcbus`, the pins. Nothing is
   # soldered to them here; a board fragment maps a panel or an SRAM there.
@@ -190,12 +196,12 @@ machine "stm32u585-tz" {
   # link names the object behind the gate region of the same name.
   object gtzc1 "st.gtzc" {
     variant = "u5-gtzc1", tzen = true
-    crc = crc, dcache1 = dcache1, fmc = fmc, hash = hash, icache = icache
-    iwdg = iwdg, rng = rng, tim1 = tim1, tim15 = tim15, tim16 = tim16
-    tim17 = tim17, tim2 = tim2, tim3 = tim3, tim4 = tim4, tim5 = tim5
-    tim6 = tim6, tim7 = tim7, tim8 = tim8, uart4 = uart4, uart5 = uart5
-    usart1 = usart1, usart2 = usart2, usart3 = usart3, wwdg = wwdg
-    sram1 = sram1, sram2 = sram2, sram3 = sram3
+    crc = crc, dcache1 = dcache1, dma2d = dma2d, fmc = fmc, hash = hash
+    icache = icache, iwdg = iwdg, rng = rng, tim1 = tim1, tim15 = tim15
+    tim16 = tim16, tim17 = tim17, tim2 = tim2, tim3 = tim3, tim4 = tim4
+    tim5 = tim5, tim6 = tim6, tim7 = tim7, tim8 = tim8, uart4 = uart4
+    uart5 = uart5, usart1 = usart1, usart2 = usart2, usart3 = usart3
+    wwdg = wwdg, sram1 = sram1, sram2 = sram2, sram3 = sram3
   }
   object gtzc2 "st.gtzc" {
     variant = "u5-gtzc2", tzen = true
@@ -265,6 +271,8 @@ machine "stm32u585-tz" {
   map mem ahb1-base + 0x2000 + 0x10000000   size 0x100  = eflash
   map mem ahb1-base + 0x3000                size 0x18   = gtzc1.crc
   map mem ahb1-base + 0x3000 + 0x10000000   size 0x18   = gtzc1.crc
+  map mem ahb1-base + 0xb000                size 0xc00  = gtzc1.dma2d
+  map mem ahb1-base + 0xb000 + 0x10000000   size 0xc00  = gtzc1.dma2d
   map mem ahb1-base + 0x10400               size 0x30   = gtzc1.icache
   map mem ahb1-base + 0x10400 + 0x10000000  size 0x30   = gtzc1.icache
   map mem ahb1-base + 0x11400               size 0x30   = gtzc1.dcache1
@@ -360,6 +368,7 @@ machine "stm32u585-tz" {
   wire hash.irq      -> cpu.irq96   # HASH
   wire icache.irq    -> cpu.irq107  # ICACHE
   wire dcache1.irq   -> cpu.irq111  # DCACHE1
+  wire dma2d.irq     -> cpu.irq118  # DMA2D
   wire gtzc1.irq     -> gtzcirq.in0
   wire gtzc2.irq     -> gtzcirq.in1
   # EXTI0..EXTI15 each have their own vector on a U5.
@@ -388,6 +397,8 @@ machine "stm32u585-tz" {
   wire rcc.ahb1rst0  -> gpdma1.reset
   wire rcc.ahb1en12 -> crc.enable
   wire rcc.ahb1rst12 -> crc.reset
+  wire rcc.ahb1en18 -> dma2d.enable
+  wire rcc.ahb1rst18 -> dma2d.reset
   wire rcc.ahb2en0  -> gpioa.enable
   wire rcc.ahb2rst0  -> gpioa.reset
   wire rcc.ahb2en1  -> gpiob.enable

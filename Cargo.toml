@@ -3014,6 +3014,8 @@ machine-stm32u575 = [
     "dev-stm32-rng",
     # GPDMA1, sixteen channels with linked lists, at 0x40020000.
     "dev-stm32-gpdma",
+    # DMA2D, the Chrom-ART accelerator, at 0x4002B000.
+    "dev-stm32-dma2d",
     # The FSMC's registers at 0x420D0400 and bank 1 at 0x60000000.
     "dev-stm32-fmc",
 ]
