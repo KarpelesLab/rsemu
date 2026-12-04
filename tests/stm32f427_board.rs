@@ -289,3 +289,26 @@ fn a_sixteen_bit_bank_carries_a_whole_pixel_per_cycle() {
     assert_eq!(surface.get(2, 0), Some([0xff, 0, 0]));
     assert_eq!(surface.get(3, 0), Some([0, 0, 0]));
 }
+
+/// Issue #101, items 1 and 2, and issue #94's second bank: the OTP area is
+/// blank across its 528 bytes (RM0090 §3.8), the signature carries a seeded
+/// UID and a flash size of 2048 KiB (§39), and the option bytes answer for
+/// both banks, at 0x1FFFC000 and 0x1FFEC000 (§3.7.1 Tables 15 and 17).
+#[test]
+fn the_information_block_has_the_otp_the_signature_and_both_option_banks() {
+    let (m, _picture) = boot(&[]);
+    for addr in (0x1fff_7800..0x1fff_7a10).step_by(4) {
+        assert_eq!(load(&m, addr, Width::U32), 0xffff_ffff, "OTP at {addr:#x}");
+    }
+    assert_eq!(load(&m, 0x1fff_7a22, Width::U16), 0x0800, "FLASHSIZE_BASE");
+    let uid: Vec<u64> = (0..3)
+        .map(|k| load(&m, 0x1fff_7a10 + 4 * k, Width::U32))
+        .collect();
+    assert_ne!(uid, vec![0, 0, 0], "UID_BASE: drawn from the seed");
+    // `BFB2` clear, "Bits 1:0 0x3: not used"; `SPRMOD` and `DB1M` clear,
+    // "Bits 13:12 0x3: not used", no sector protected; bank 2's rows.
+    assert_eq!(load(&m, 0x1fff_c000, Width::U16), 0xaaef);
+    assert_eq!(load(&m, 0x1fff_c008, Width::U16), 0x3fff);
+    assert_eq!(load(&m, 0x1ffe_c000, Width::U16), 0xffff);
+    assert_eq!(load(&m, 0x1ffe_c008, Width::U16), 0xffff);
+}

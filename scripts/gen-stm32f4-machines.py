@@ -70,6 +70,8 @@ HEADER = """\
 #   0–11 at 0x08000000 and 12–23 at 0x08100000, named by a five-bit `SNB`,
 #   bank 2 mass-erased by `MER1`. `DB1M` matters on a 1 MiB F427VG
 #   (`-p flash=1M`), where it splits the array into two 512 KiB banks.
+#   Bank 2's option bytes answer at 0x1FFEC000 (`eflash.options2`, RM0090
+#   Table 15), and the signature's flash size follows `flash`.
 # * **The FMC instead of the FSMC** (`st.fmc` `variant = "f42x"`): its
 #   registers at 0xA0000000, NOR/PSRAM bank 1 at 0x60000000, its interrupt at
 #   position 48. The SDRAM controller's registers are there and no SDRAM is:
@@ -203,6 +205,11 @@ EDITS = [
         "  map mem sram-base + sram1    size sram2 = ram2     # SRAM2 abuts SRAM1\n",
         "  map mem sram-base + sram1    size sram2 = ram2     # SRAM2 abuts SRAM1\n"
         "  map mem sram-base + sram1 + sram2 size sram3 = ram3   # and SRAM3 SRAM2\n",
+    ),
+    (
+        "  map mem 0x1fffc000 size 16   = eflash.options   # RM0090 Table 15: the option bytes\n",
+        "  map mem 0x1fffc000 size 16   = eflash.options   # RM0090 Table 15: the option bytes\n"
+        "  map mem 0x1ffec000 size 16   = eflash.options2  # and bank 2's, an F42x's alone\n",
     ),
     (
         "  map dmabus sram-base + sram1    size sram2 = ram2\n",

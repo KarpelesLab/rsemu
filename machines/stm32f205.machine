@@ -140,6 +140,16 @@ machine "stm32f205" {
   # KiB, 64 KiB, then 128 KiB sectors, sectors 0–7 on a 512 KiB part
   # (§2.3.3, Table 2). `OPTCR1` is the F42x's and an F2 has none, so the map
   # stops at `OPTCR`.
+  #
+  # Two more of the information block's areas are this device's, mapped
+  # below: the option bytes at 0x1FFFC000 (`eflash.options`; RM0033 §2.3.3
+  # Table 2 places them and RM0090 Table 16 lays them out — `RDP` and the
+  # user byte, then `nWRP`), which read what the last `OPTCR` program
+  # stored, and the OTP area at `FLASH_OTP_BASE`
+  # 0x1FFF7800 (`eflash.otp`): "512 OTP (one-time programmable) bytes for
+  # user data" and "16 additional bytes used to lock the corresponding OTP
+  # data block" (§2.3.3, Table 2: "0x1FFF 7800 - 0x1FFF 7A0F 528 bytes"),
+  # blank as a part leaves the factory and programmed through `CR.PG`.
   object eflash "st.flash" {
     clock   = hclk
     variant = "f4"
@@ -187,12 +197,6 @@ machine "stm32f205" {
     size = 0x14, flash-kb = 512, seed = seed
     uid-offset = 0x0, flash-size-offset = 0x12
   }
-  # The OTP area, `FLASH_OTP_BASE` 0x1FFF7800: "512 OTP (one-time
-  # programmable) bytes for user data" and "16 additional bytes used to
-  # lock the corresponding OTP data block" (RM0033 §2.3.3, Table 2: "0x1FFF
-  # 7800 - 0x1FFF 7A0F 528 bytes"), blank as a part leaves the factory.
-  # Read-only here: programming it is not modelled.
-  object otp "rom" { size = 528, fill = 0xff }
   object dbgmcu "st.dbgmcu" { dev-id = 0x411, rev-id = rev-id }
 
   # GPIO A–I: every port of the die. The LQFP64 bonds out PA0–15, PB0–15,
@@ -297,7 +301,8 @@ machine "stm32f205" {
   map mem flash-base  size flash = eflash.array
   map mem sram1-base  size 112K  = sram1
   map mem sram2-base  size 16K   = sram2
-  map mem 0x1fff7800  size 528   = otp       # FLASH_OTP_BASE
+  map mem 0x1fff7800  size 528   = eflash.otp      # FLASH_OTP_BASE
+  map mem 0x1fffc000  size 16    = eflash.options  # RM0033 Table 2: the option bytes
   map mem 0x1fff7a10  size 0x14  = devinfo   # UID_BASE
 
   map mem apb1-base + 0x0000 size 0x64  = tim2

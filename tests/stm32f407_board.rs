@@ -429,3 +429,47 @@ fn the_board_snapshots_and_restores_to_an_identical_state_hash() {
     // the reset it would otherwise have taken on the way in.
     assert_eq!(peek(&other, GPIOD + ODR) & 0x3000, 0x1000);
 }
+
+/// The information block: the OTP area blank at 0x1FFF7800 (RM0090 §3.8),
+/// the unique ID and the flash size at 0x1FFF7A10 (§39), and the option
+/// bytes at 0x1FFFC000 (§3.7.1 Tables 15 and 16) as a factory F407 holds
+/// them — and none of it writable by a plain store.
+#[test]
+fn the_information_block_has_the_otp_area_the_signature_and_the_option_bytes() {
+    let (m, _console) = boot();
+    let space = m.space("mem").expect("the memory space");
+    let load = |addr: u64, width: Width| {
+        space
+            .read(addr, width, MemAttrs::DEFAULT)
+            .unwrap_or_else(|e| panic!("read {addr:#x}: {e:?}"))
+    };
+    for addr in (0x1fff_7800..0x1fff_7a10).step_by(4) {
+        assert_eq!(load(addr, Width::U32), 0xffff_ffff, "OTP at {addr:#x}");
+    }
+    assert_eq!(load(0x1fff_7a22, Width::U16), 1024, "FLASHSIZE_BASE: 1 MiB");
+    let uid: Vec<u64> = (0..3)
+        .map(|k| load(0x1fff_7a10 + 4 * k, Width::U32))
+        .collect();
+    assert_ne!(uid, vec![0, 0, 0], "UID_BASE: drawn from the seed");
+    assert_eq!(
+        load(0x1fff_c000, Width::U16),
+        0xaaff,
+        "RDP level 0, the user byte"
+    );
+    assert_eq!(load(0x1fff_c008, Width::U16), 0xffff, "no sector protected");
+    assert!(
+        space
+            .read(0x1ffe_c000, Width::U32, MemAttrs::DEFAULT)
+            .is_err(),
+        "an F407 has no second bank"
+    );
+
+    space
+        .write(0x1fff_7800, Width::U32, 0, MemAttrs::DEFAULT)
+        .expect("no bus fault");
+    space
+        .write(0x1fff_c000, Width::U32, 0, MemAttrs::DEFAULT)
+        .expect("no bus fault");
+    assert_eq!(load(0x1fff_7800, Width::U32), 0xffff_ffff);
+    assert_eq!(load(0x1fff_c000, Width::U16), 0xaaff);
+}

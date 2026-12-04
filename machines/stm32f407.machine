@@ -71,7 +71,7 @@
 #   peripheral whose clock the guest never enables still works here.
 #
 # What is genuinely absent is the rest of the die: SPI, I2C2 and I2C3, the OTG
-# cores, the ADCs, the DAC, CAN, the FSMC and Ethernet. They are separate device
+# cores, the ADCs, the DAC, CAN, the FSMC, Ethernet and the system memory. They are separate device
 # classes and separate `object` lines, and this file is the floor they get added
 # to.
 #
@@ -409,6 +409,29 @@ machine "stm32f407" {
   object ram2   "ram" { size = sram2 }
   object ccmram "ram" { size = ccm }
 
+  # -- the information block -------------------------------------------------
+  #
+  # Three of its areas answer here; the system memory (ST's boot loader, at
+  # 0x1FFF0000) does not, because it is ST's code and this tree does not ship
+  # it. Two are `eflash`'s, since the flash interface programs them:
+  #
+  # * the **OTP area** at 0x1FFF7800 (RM0090 §3.8 Table 19): 512 bytes in
+  #   sixteen 32-byte blocks and a lock byte per block, 528 in all, blank as
+  #   the part leaves the factory, programmed through `CR.PG` until a block's
+  #   lock byte is 0x00 (`eflash.otp`);
+  # * the **option bytes** at 0x1FFFC000 (§3.7.1 Tables 15 and 16): `RDP` and
+  #   the user byte, then `nWRP`, reading what the last `OPTCR` program
+  #   stored (`eflash.options`).
+  #
+  # The third is the **device electronic signature** (§39): the 96-bit unique
+  # ID at `UID_BASE` 0x1FFF7A10 and the flash size in KiB at
+  # `FLASHSIZE_BASE` 0x1FFF7A22, `st.devinfo`'s F4 row. The UID is drawn from
+  # `seed`, so a board is reproducible and `-p seed=7` is another part.
+  object devinfo "st.devinfo" {
+    size = 0x14, flash-kb = flash / 1024, seed = seed
+    uid-offset = 0x0, flash-size-offset = 0x12
+  }
+
   # -- the clock tree and the power controller -------------------------------
   #
   # `hse` here is the rate of the crystal RCC is told about, which has to agree
@@ -683,6 +706,11 @@ machine "stm32f407" {
   map mem ccm-base             size ccm   = ccmram   # and only in `mem`
   map mem sram-base            size sram1 = ram1
   map mem sram-base + sram1    size sram2 = ram2     # SRAM2 abuts SRAM1
+
+  # The information block (see `devinfo` above).
+  map mem 0x1fff7800 size 528  = eflash.otp       # RM0090 Table 19: the OTP area
+  map mem 0x1fff7a10 size 0x14 = devinfo          # UID_BASE
+  map mem 0x1fffc000 size 16   = eflash.options   # RM0090 Table 15: the option bytes
 
   # Then the peripherals, bus by bus. Each register block is mapped at its own
   # base and at its own size: a peripheral decodes the low bytes of its kilobyte

@@ -568,3 +568,52 @@ mod set_address {
         assert!(bus.find(DeviceAddress::DEFAULT).is_none());
     }
 }
+
+/// Issue #94: the option bytes answer at 0x1FFFC000 (RM0033 §2.3.3 Table 2;
+/// the layout is RM0090 Table 16's, the F405's interface being the F2's),
+/// and follow an `OPTCR` program the way the Trezor Model One boot loader
+/// makes one — `RDP` to level 2, sectors 0 and 1 write-protected.
+#[test]
+fn the_option_bytes_read_at_0x1fffc000_and_follow_an_optcr_program() {
+    const OPTKEYR: u64 = FLASH_ACR + 0x08;
+    const SR: u64 = FLASH_ACR + 0x0C;
+    const OPTCR: u64 = FLASH_ACR + 0x14;
+    let (mut m, _console) = boot(&IDLE);
+
+    // RDP level 0 and the factory user byte — `OPTCR`'s reset value
+    // 0x0FFFAAED, with the bits Table 16 marks "not used" (4, 1:0) set —
+    // then every sector's nWRP under "0xF: Not used".
+    assert_eq!(rd(&m, 0x1FFF_C000) & 0xFFFF, 0xAAFF);
+    assert_eq!(rd(&m, 0x1FFF_C008) & 0xFFFF, 0xFFFF);
+    assert!(try_rd(&m, 0x1FFE_C000).is_none(), "an F2 has one bank");
+
+    wr(&m, OPTKEYR, 0x0819_2A3B);
+    wr(&m, OPTKEYR, 0x4C5D_6E7F);
+    let optcr = (rd(&m, OPTCR) & !0x0FFF_FF00) | 0xFFC << 16 | 0xCC << 8;
+    wr(&m, OPTCR, optcr | 1 << 1); // OPTSTRT
+    run_ms(&mut m, 1);
+    assert_eq!(rd(&m, SR) & 1 << 16, 0, "BSY has cleared");
+    assert_eq!(rd(&m, 0x1FFF_C000) >> 8 & 0xFF, 0xCC, "RDP");
+    assert_eq!(rd(&m, 0x1FFF_C008) & 0xFFFF, 0xFFFC, "nWRP");
+
+    // Read-only: a store changes nothing.
+    wr(&m, 0x1FFF_C000, 0xAAFF);
+    assert_eq!(rd(&m, 0x1FFF_C000) >> 8 & 0xFF, 0xCC);
+}
+
+/// The OTP area (RM0033 §2.3.3) programs through the flash interface's `PG`.
+#[test]
+fn the_otp_area_programs_through_the_flash_interface() {
+    const KEYR: u64 = FLASH_ACR + 0x04;
+    const CR: u64 = FLASH_ACR + 0x10;
+    let (mut m, _console) = boot(&IDLE);
+    wr(&m, 0x1FFF_7800, 0);
+    assert_eq!(rd(&m, 0x1FFF_7800), 0xFFFF_FFFF, "not without PG");
+
+    wr(&m, KEYR, 0x4567_0123);
+    wr(&m, KEYR, 0xCDEF_89AB);
+    wr(&m, CR, 1 | 0b10 << 8); // PG, PSIZE x32
+    wr(&m, 0x1FFF_7800, 0x5A5A_1234);
+    run_ms(&mut m, 1);
+    assert_eq!(rd(&m, 0x1FFF_7800), 0x5A5A_1234);
+}
