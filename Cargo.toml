@@ -2071,8 +2071,10 @@ dev-at24c = ["bus-i2c"]
 # like a joypad and a recorded session replays to the same state hash. Also the
 # GPO pin with IT_TIME pulses, field detect, the energy-harvesting flags, the
 # mailbox watchdog, and the four password-protected memory areas. Written from
-# ST DS10925 Rev 9 plus ISO/IEC 15693-3, cited by table and section. Needs
-# `bus-i2c`.
+# ST DS10925 Rev 9 plus ISO/IEC 15693-3, cited by table and section. With
+# `series = "kc"` it is the ST25DVxxKC (DS13519 Rev 8) instead: GPO1/GPO2,
+# FTM and I2C_CFG in the system area, a programmable device select code, and
+# the RFSwitchOff/RFSwitchOn commands. Needs `bus-i2c`.
 dev-st25dv = ["bus-i2c"]
 
 # An ST ST25R3916 NFC reader in its I2C mode (src/dev/st25r3916.rs,

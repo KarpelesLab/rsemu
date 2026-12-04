@@ -83,7 +83,7 @@ use crate::core::record::{Channel, FnSink, InputSink};
 use crate::core::sync::{LockRank, Mutex};
 use crate::core::wire::Drive;
 
-use super::{Shared, State, eh_bit, gpo_bit, it_bit, mb_bit, rf_bit, sys};
+use super::{Series, Shared, State, eh_bit, gpo_bit, it_bit, mb_bit, rf_bit, sys, sys_kc};
 
 /// The reader door a tag answers when its machine file does not say.
 pub const DEFAULT_READER: &str = "reader";
@@ -611,7 +611,8 @@ fn run(tag: &Arc<Shared>, state: &mut State, op: u8, args: &[u8]) -> Option<Vec<
     // §5.4.2: RF_SLEEP means "ST25DV remains silent", RF_DISABLE means commands
     // are interpreted and answered `0Fh`. Both live in the *dynamic* register,
     // which is what the part acts on.
-    if !state.field || state.rf_mngt_dyn & rf_bit::RF_SLEEP != 0 {
+    // A KC part's RF_OFF (DS13519 Table 25) is silent the same way.
+    if !state.field || state.rf_mngt_dyn & (rf_bit::RF_SLEEP | rf_bit::RF_OFF) != 0 {
         return None;
     }
     if state.rf_mngt_dyn & rf_bit::RF_DISABLE != 0 {
@@ -634,7 +635,7 @@ fn run(tag: &Arc<Shared>, state: &mut State, op: u8, args: &[u8]) -> Option<Vec<
         }
         code::READ_BLOCKS => read_blocks(tag, state, args),
         code::WRITE_BLOCKS => write_blocks(tag, state, args),
-        code::READ_CONFIG => match rf_config_address(args[0]) {
+        code::READ_CONFIG => match rf_config_address(tag, args[0]) {
             Some(reg) => ok(&[state.sys[reg as usize]]),
             None => err(error::NOT_AVAILABLE),
         },
@@ -650,7 +651,7 @@ fn run(tag: &Arc<Shared>, state: &mut State, op: u8, args: &[u8]) -> Option<Vec<
         }
         code::READ_MESSAGE => read_message(tag, state, args[0], usize::from(args[1]) + 1),
         code::READ_DYN_CONFIG => match args[0] {
-            0x00 => ok(&[state.gpo_dyn]),
+            0x00 => ok(&[tag.series.gpo_ctrl_view(state.gpo_dyn)]),
             0x02 => ok(&[tag.eh_ctrl(state)]),
             0x0d => ok(&[state.mb_ctrl]),
             // Table 12: everything else is "No access" from RF.
@@ -771,8 +772,12 @@ fn start_write(tag: &Arc<Shared>, state: &mut State, pages: u64) {
 /// Table 11's RF column: `I2CSS` (`0Bh`) and `LOCK_CCFILE` (`0Ch`) say "No
 /// access", so the I²C host is the security master for both — exactly the
 /// asymmetry the part exists to provide.
-fn rf_config_address(pointer: u8) -> Option<u16> {
+///
+/// On a KC part `0Eh` is `I2C_CFG`, which DS13519 Table 13 gives no RF
+/// access, where on a K part it is `MB_WDG` and has one.
+fn rf_config_address(tag: &Shared, pointer: u8) -> Option<u16> {
     match u16::from(pointer) {
+        sys_kc::I2C_CFG if tag.series == Series::Kc => None,
         reg @ (sys::GPO..=sys::RFA4SS | sys::MB_MODE..=sys::LOCK_CFG) => Some(reg),
         _ => None,
     }
@@ -780,7 +785,7 @@ fn rf_config_address(pointer: u8) -> Option<u16> {
 
 /// Write Configuration (§7.6.32).
 fn write_config(tag: &Arc<Shared>, state: &mut State, pointer: u8, value: u8) -> Option<Vec<u8>> {
-    let Some(reg) = rf_config_address(pointer) else {
+    let Some(reg) = rf_config_address(tag, pointer) else {
         return err(error::NOT_AVAILABLE);
     };
     // §4.3: "Update is only possible when the access right was granted by

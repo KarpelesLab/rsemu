@@ -1349,3 +1349,298 @@ fn area_1_is_always_readable_from_rf_and_the_other_three_are_not() {
         vec![vec![0x00], vec![0x00, 0, 0, 0, 0]]
     );
 }
+
+// ---------------------------------------------------------------------------
+// The KC series (DS13519)
+// ---------------------------------------------------------------------------
+
+/// An ST25DV64KC, factory fresh.
+fn kc(extra: &[(&str, Value)]) -> (St25dv, Arc<I2cBus>) {
+    let mut props = vec![("series", Value::Str("kc".into()))];
+    props.extend(extra.iter().cloned());
+    tag(&props)
+}
+
+/// The two KC switch addresses under the factory device select code.
+const RF_SWITCH_ON: u8 = 0b101_0001;
+const RF_SWITCH_OFF: u8 = 0b101_0101;
+
+/// `RFSwitchOff`/`RFSwitchOn`: the address, then the STOP.
+fn switch(bus: &I2cBus, seven: u8) -> Ack {
+    let ack = bus.start(Address::Seven(seven), Direction::Write);
+    bus.stop();
+    ack
+}
+
+/// Open the I²C security session and write one system register, letting the
+/// write cycle finish.
+fn write_sys(part: &St25dv, bus: &I2cBus, reg: u16, value: u8) {
+    present_password(bus, &[0; 8]);
+    write_ok(bus, SYSTEM_ADDRESS, reg, &[value]);
+    part.advance_to(part.ticks() + DEFAULT_WRITE_TICKS);
+}
+
+#[test]
+fn two_gpo_config_registers_is_the_kc_marker() {
+    let (_, bus) = kc(&[]);
+    // DS13519 Table 31: GPO1 ships GPO_EN (b0) and FIELD_CHANGE_EN (b4);
+    // Table 33: GPO2 ships IT_TIME = 011b in bits 4:2; Table 17: FTM = 00h;
+    // Table 91: I2C_CFG = 1010b, E0 = 1, switch off forbidden.
+    assert_eq!(read_one(&bus, SYSTEM_ADDRESS, sys_kc::GPO1), 0x11);
+    assert_eq!(read_one(&bus, SYSTEM_ADDRESS, sys_kc::GPO2), 0x0c);
+    assert_eq!(read_one(&bus, SYSTEM_ADDRESS, sys_kc::FTM), 0x00);
+    assert_eq!(read_one(&bus, SYSTEM_ADDRESS, sys_kc::I2C_CFG), 0x1a);
+    // Table 35: GPO_CTRL_Dyn is GPO_EN alone, in bit 0.
+    assert_eq!(read_one(&bus, USER_ADDRESS, dyn_reg::GPO_CTRL), 0x01);
+
+    // And the K series reads the same addresses as GPO, IT_TIME, MB_MODE and
+    // MB_WDG, with their own factory values.
+    let (_, kbus) = st25dv();
+    assert_eq!(read_one(&kbus, SYSTEM_ADDRESS, sys::GPO), 0x88);
+    assert_eq!(read_one(&kbus, SYSTEM_ADDRESS, sys::IT_TIME), 0x03);
+    assert_eq!(read_one(&kbus, SYSTEM_ADDRESS, sys::MB_WDG), 0x07);
+}
+
+#[test]
+fn the_kc_ic_ref_and_uid_product_code_are_its_own() {
+    for (density, ic_ref) in [
+        (Density::K4, 0x50u8),
+        (Density::K16, 0x51),
+        (Density::K64, 0x51),
+    ] {
+        for (gpo, product) in [("open-drain", ic_ref), ("cmos", ic_ref + 2)] {
+            let (_, bus) = kc(&[
+                ("density", Value::Str(density.name().into())),
+                ("gpo", Value::Str(gpo.into())),
+            ]);
+            // DS13519 Table 84 and Table 86.
+            assert_eq!(read_one(&bus, SYSTEM_ADDRESS, sys::IC_REF), ic_ref);
+            assert_eq!(read_one(&bus, SYSTEM_ADDRESS, sys::UID + 5), product);
+        }
+    }
+}
+
+#[test]
+fn the_kc_gpo_bits_are_moved_but_mean_the_same() {
+    let (part, bus) = kc(&[]);
+    // A rising field pulses GPO for IT_TIME = 3: 188 µs, as on the K series.
+    rf_post(&part, &[rf::Command::Field(true)]);
+    assert_eq!(part.gpo(), Drive::Low);
+    part.advance_to(187);
+    assert_eq!(part.gpo(), Drive::Low);
+    part.advance_to(188);
+    assert_eq!(part.gpo(), Drive::HiZ);
+    part.reader.clear();
+
+    // GPO2's IT_TIME is bits 4:2: 7 there is 301 − 7 × 37.65 = 37.45 µs.
+    write_sys(&part, &bus, sys_kc::GPO2, 7 << 2);
+    rf_post(&part, &[rf::Command::Field(false)]);
+    let t = part.ticks();
+    assert_eq!(part.gpo(), Drive::Low);
+    part.advance_to(t + 37);
+    assert_eq!(part.gpo(), Drive::HiZ, "{}", part.ticks());
+
+    // GPO_EN is bit 0 of GPO1 and of GPO_CTRL_Dyn: clearing the dynamic one
+    // silences the pin, and the write takes no password.
+    write_ok(&bus, USER_ADDRESS, dyn_reg::GPO_CTRL, &[0x00]);
+    assert_eq!(read_one(&bus, USER_ADDRESS, dyn_reg::GPO_CTRL), 0x00);
+    rf_post(&part, &[rf::Command::Field(true)]);
+    assert_eq!(part.gpo(), Drive::HiZ, "GPO_EN clear");
+    assert_ne!(
+        part.register(false, dyn_reg::IT_STS) & it_bit::FIELD_RISING,
+        0,
+        "the event is still reported"
+    );
+    // Writing GPO1 copies its GPO_EN back into GPO_CTRL_Dyn (§5.4.4).
+    write_sys(&part, &bus, sys_kc::GPO1, 0x11);
+    assert_eq!(read_one(&bus, USER_ADDRESS, dyn_reg::GPO_CTRL), 0x01);
+}
+
+#[test]
+fn the_kc_ftm_register_holds_mb_mode_and_the_watchdog() {
+    let (part, bus) = kc(&[]);
+    // FTM = 00h: fast transfer mode forbidden.
+    assert_eq!(
+        write(&bus, USER_ADDRESS, dyn_reg::MB_CTRL, &[mb_bit::MB_EN]),
+        vec![Ack::Nack]
+    );
+    // MB_MODE = 1, MB_WDG = 1 (2^0 × 30 ms).
+    write_sys(&part, &bus, sys_kc::FTM, 0b0011);
+    write_ok(&bus, USER_ADDRESS, dyn_reg::MB_CTRL, &[mb_bit::MB_EN]);
+    write_ok(&bus, USER_ADDRESS, MAILBOX_BASE, &[1, 2, 3]);
+    assert_ne!(
+        read_one(&bus, USER_ADDRESS, dyn_reg::MB_CTRL) & mb_bit::HOST_PUT_MSG,
+        0
+    );
+    part.advance_to(part.ticks() + DEFAULT_WDG_TICKS);
+    let ctrl = read_one(&bus, USER_ADDRESS, dyn_reg::MB_CTRL);
+    assert_eq!(ctrl & mb_bit::HOST_PUT_MSG, 0, "the watchdog freed it");
+    assert_ne!(ctrl & mb_bit::RF_MISS_MSG, 0);
+}
+
+#[test]
+fn the_rf_switch_addresses_only_answer_once_armed() {
+    let (part, bus) = kc(&[]);
+    // Factory I2C_CFG has I2C_RF_SWITCHOFF_EN clear: neither address answers.
+    assert_eq!(switch(&bus, RF_SWITCH_OFF), Ack::Nack);
+    assert_eq!(switch(&bus, RF_SWITCH_ON), Ack::Nack);
+    // And a K part has no such addresses at all.
+    let (_, kbus) = st25dv();
+    assert_eq!(switch(&kbus, RF_SWITCH_OFF), Ack::Nack);
+
+    write_sys(&part, &bus, sys_kc::I2C_CFG, 0x1a | sys_kc::RF_SWITCHOFF_EN);
+    assert_eq!(switch(&bus, RF_SWITCH_OFF), Ack::Ack);
+    assert_eq!(switch(&bus, RF_SWITCH_ON), Ack::Ack);
+    // Only as a write.
+    assert_eq!(
+        bus.start(Address::Seven(RF_SWITCH_OFF), Direction::Read),
+        Ack::Nack
+    );
+    bus.stop();
+}
+
+#[test]
+fn an_empty_frame_to_the_switch_addresses_turns_rf_off_and_on() {
+    let (part, bus) = kc(&[]);
+    write_sys(&part, &bus, sys_kc::I2C_CFG, 0x1a | sys_kc::RF_SWITCHOFF_EN);
+    // I2C_RF_OFF_EN, with IT_TIME left at 3.
+    write_sys(&part, &bus, sys_kc::GPO2, 0x0c | sys_kc::I2C_RF_OFF_EN);
+    field_on(&part);
+    rf_post(&part, &[rf::Command::Inventory]);
+    assert_eq!(one_reply(&part)[0], 0x00, "RF answers");
+
+    assert_eq!(switch(&bus, RF_SWITCH_OFF), Ack::Ack);
+    // DS13519 Table 25: RF_OFF is bit 2 of RF_MNGT_Dyn.
+    assert_eq!(
+        read_one(&bus, USER_ADDRESS, dyn_reg::RF_MNGT),
+        rf_bit::RF_OFF
+    );
+    assert_eq!(
+        part.gpo(),
+        Drive::Low,
+        "I2C_RF_OFF_EN pulses after the STOP"
+    );
+    rf_post(&part, &[rf::Command::Inventory]);
+    assert!(part.reader.drain().is_empty(), "RF off is silent");
+
+    // An ordinary write of RF_MNGT_Dyn cannot clear it.
+    write_ok(&bus, USER_ADDRESS, dyn_reg::RF_MNGT, &[0x00]);
+    assert_eq!(
+        read_one(&bus, USER_ADDRESS, dyn_reg::RF_MNGT),
+        rf_bit::RF_OFF
+    );
+
+    // A frame that carries a byte is not the command.
+    assert_eq!(
+        bus.start(Address::Seven(RF_SWITCH_ON), Direction::Write),
+        Ack::Ack
+    );
+    assert_eq!(bus.write(0x00), Ack::Nack);
+    bus.stop();
+    assert_eq!(
+        read_one(&bus, USER_ADDRESS, dyn_reg::RF_MNGT),
+        rf_bit::RF_OFF
+    );
+
+    assert_eq!(switch(&bus, RF_SWITCH_ON), Ack::Ack);
+    assert_eq!(read_one(&bus, USER_ADDRESS, dyn_reg::RF_MNGT), 0x00);
+    rf_post(&part, &[rf::Command::Inventory]);
+    assert_eq!(one_reply(&part)[0], 0x00, "RF is back");
+}
+
+#[test]
+fn i2c_cfg_moves_the_device_select_code_at_the_stop() {
+    let (part, bus) = kc(&[]);
+    // Device code 1011b, E0 = 0: user 1011 0 1 0 = 5Ah, system 5Eh.
+    write_sys(&part, &bus, sys_kc::I2C_CFG, 0x0b);
+    assert_eq!(
+        bus.start(Address::Seven(USER_ADDRESS), Direction::Read),
+        Ack::Nack,
+        "the old address is gone"
+    );
+    bus.stop();
+    assert_eq!(read_one(&bus, 0x5e, sys_kc::I2C_CFG), 0x0b);
+    assert_eq!(read_one(&bus, 0x5e, sys::IC_REF), 0x51);
+    write_ok(&bus, 0x5a, 0x0010, &[0xa5]);
+    part.advance_to(part.ticks() + DEFAULT_WRITE_TICKS);
+    assert_eq!(read_one(&bus, 0x5a, 0x0010), 0xa5);
+}
+
+#[test]
+fn i2c_write_en_pulses_when_the_programming_completes() {
+    let (part, bus) = kc(&[]);
+    write_sys(&part, &bus, sys_kc::GPO2, 0x0c | sys_kc::I2C_WRITE_EN);
+    // That write was itself an EEPROM write, and its completion pulsed.
+    assert_eq!(part.gpo(), Drive::Low);
+    part.advance_to(part.ticks() + 188);
+    assert_eq!(part.gpo(), Drive::HiZ);
+    let t = part.ticks();
+    write_ok(&bus, USER_ADDRESS, 0x0000, &[1, 2, 3, 4]);
+    assert_eq!(part.gpo(), Drive::HiZ, "not at the STOP");
+    part.advance_to(t + DEFAULT_WRITE_TICKS);
+    assert_eq!(part.gpo(), Drive::Low, "at the end of tW");
+    part.advance_to(t + DEFAULT_WRITE_TICKS + 188);
+    assert_eq!(part.gpo(), Drive::HiZ);
+}
+
+#[test]
+fn rf_has_no_access_to_i2c_cfg() {
+    let (part, _) = kc(&[]);
+    field_on(&part);
+    rf_post(
+        &part,
+        &[rf::Command::ReadConfiguration {
+            pointer: sys_kc::I2C_CFG as u8,
+        }],
+    );
+    let reply = one_reply(&part);
+    assert_eq!(reply[0] & 0x01, 0x01, "an error response: {reply:?}");
+    rf_post(
+        &part,
+        &[rf::Command::ReadConfiguration {
+            pointer: sys_kc::FTM as u8,
+        }],
+    );
+    assert_eq!(one_reply(&part), vec![0x00, 0x00]);
+}
+
+#[test]
+fn a_kc_snapshot_round_trips_mid_switch_and_mid_write() {
+    let (part, bus) = kc(&[]);
+    write_sys(&part, &bus, sys_kc::I2C_CFG, 0x1a | sys_kc::RF_SWITCHOFF_EN);
+    write_sys(&part, &bus, sys_kc::GPO2, 0x0c | sys_kc::I2C_WRITE_EN);
+    write_ok(&bus, USER_ADDRESS, 0x0020, &[7, 7]);
+    // Mid write cycle, with the completion pulse owed.
+    let save = |p: &St25dv| {
+        let mut shape = MachineShape::new();
+        shape.add_device("tag", ST25DV_CLASS.name).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w
+                .chunk("tag", ST25DV_CLASS.name, ST25DV_CLASS.version)
+                .unwrap();
+            p.save(&mut chunk).unwrap();
+        }
+        w.to_vec().unwrap()
+    };
+    let bytes = save(&part);
+    let (other, obus) = kc(&[]);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load(
+            "tag",
+            ST25DV_CLASS.name,
+            ST25DV_CLASS.version,
+            &Migrations::new(),
+        )
+        .unwrap();
+    other.load(&mut chunk.reader()).unwrap();
+    assert_eq!(save(&other), bytes);
+
+    let end = part.ticks() + DEFAULT_WRITE_TICKS;
+    part.advance_to(end);
+    other.advance_to(end);
+    assert_eq!(other.gpo(), Drive::Low, "the owed pulse came across");
+    assert_eq!(save(&other), save(&part));
+    assert_eq!(switch(&obus, RF_SWITCH_OFF), Ack::Ack, "and so did I2C_CFG");
+}
