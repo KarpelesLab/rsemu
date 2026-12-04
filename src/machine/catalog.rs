@@ -1495,6 +1495,8 @@ pub fn registry() -> Result<Registry> {
     crate::bus::spi::controller::register(&mut reg)?;
     #[cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))]
     crate::dev::sitronix::register(&mut reg)?;
+    #[cfg(feature = "dev-ili9488")]
+    crate::dev::ilitek::register(&mut reg)?;
     #[cfg(feature = "dev-ssd1306")]
     crate::dev::solomon::register(&mut reg)?;
     #[cfg(feature = "dev-uc81xx")]
@@ -1701,6 +1703,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::bus::spi::controller::bind(&mut b)?;
     #[cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))]
     crate::dev::sitronix::bind(&mut b)?;
+    #[cfg(feature = "dev-ili9488")]
+    crate::dev::ilitek::bind(&mut b)?;
     #[cfg(feature = "dev-ssd1306")]
     crate::dev::solomon::bind(&mut b)?;
     #[cfg(feature = "dev-uc81xx")]
@@ -1920,6 +1924,10 @@ pub fn classes() -> ClassTable {
     table.insert(crate::bus::spi::controller::schema());
     #[cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))]
     for schema in crate::dev::sitronix::schemas() {
+        table.insert(schema);
+    }
+    #[cfg(feature = "dev-ili9488")]
+    for schema in crate::dev::ilitek::schemas() {
         table.insert(schema);
     }
     #[cfg(feature = "dev-ssd1306")]

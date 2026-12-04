@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | [`scanout`] | `dev-lcdc` | a generic parallel-RGB scanout engine: geometry, pixel format, framebuffer base, frame period |
 //! | [`demo`] | `dev-lcdc` | the `spi-panel` board's demo firmware, assembled at compile time |
-//! | [`panel`] | `dev-ssd1306`, `dev-st77xx`, `dev-uc81xx` | the seam a **smart panel** presents: a controller that owns its own framebuffer |
+//! | [`panel`] | `dev-ssd1306`, `dev-st77xx`, `dev-uc81xx`, `dev-ili9488` | the seam a **smart panel** presents: a controller that owns its own framebuffer |
 //!
 //! Those are the two kinds of display device and they need different seams —
 //! [`panel`] is where the difference is written down.
@@ -14,14 +14,16 @@
 #[cfg(any(
     feature = "dev-ssd1306",
     feature = "dev-st77xx",
-    feature = "dev-uc81xx"
+    feature = "dev-uc81xx",
+    feature = "dev-ili9488"
 ))]
 #[cfg_attr(
     docsrs,
     doc(cfg(any(
         feature = "dev-ssd1306",
         feature = "dev-st77xx",
-        feature = "dev-uc81xx"
+        feature = "dev-uc81xx",
+        feature = "dev-ili9488"
     )))
 )]
 pub mod panel;
