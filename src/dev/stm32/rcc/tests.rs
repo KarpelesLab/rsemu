@@ -325,6 +325,110 @@ fn the_vendor_clock_config_sequence_terminates() {
     );
 }
 
+fn f2() -> Rcc {
+    Rcc::with_config(Variant::F2, Frequencies::default(), DELAY)
+}
+
+#[test]
+fn an_f2_resets_without_the_f4s_ccm_clock_and_with_its_plli2s() {
+    let rcc = f2();
+    // RM0033 §5.3.10: `AHB1ENR` "Reset value: 0x0000 0000" — no CCM data
+    // RAM, so no `CCMDATARAMEN` (bit 20) set, where an F4 has `0x0010_0000`.
+    assert_eq!(peek(&rcc, 0x30), 0);
+    assert_eq!(peek(&f4(), 0x30), 0x0010_0000);
+    // §5.3.1, §5.3.2, §5.3.21 and §5.3.23.
+    assert_eq!(peek(&rcc, CR), 0x0000_0083);
+    assert_eq!(peek(&rcc, PLLCFGR), 0x2400_3010);
+    assert_eq!(peek(&rcc, CSR), 0x0e00_0000);
+    assert_eq!(peek(&rcc, 0x84), 0x2000_3000, "PLLI2SCFGR");
+    // The block stops after `PLLI2SCFGR`: there is no `DCKCFGR`.
+    assert_eq!(Variant::F2.register_bytes(), 0x88);
+}
+
+#[test]
+fn an_f2_has_no_pllsai_to_come_ready() {
+    // RM0033 §5.3.1: `CR` bits 31:28 are reserved, so the F42x's `PLLSAION`
+    // (28) produces no `PLLSAIRDY` (29). `PLLI2S` (26/27) is there.
+    let rcc = f2();
+    poke(&rcc, CR, peek(&rcc, CR) | 1 << 28 | 1 << 26);
+    tick(&rcc, DELAY);
+    assert_eq!(peek(&rcc, CR) & 1 << 29, 0, "no PLLSAIRDY");
+    assert_ne!(peek(&rcc, CR) & 1 << 27, 0, "PLLI2SRDY");
+}
+
+#[test]
+fn an_f2_runs_the_pll_up_to_its_120_mhz() {
+    // The configuration the F2's ceilings are built around — RM0033 §5.2:
+    // "The maximum frequency of the AHB domain is 120 MHz. The maximum
+    // allowed frequency of the high-speed APB2 domain is 60 MHz. The maximum
+    // allowed frequency of the low-speed APB1 domain is 30 MHz" — from
+    // HSE 8 MHz, M = 8, N = 240, P = /2, Q = 5, with
+    // HPRE = /1, PPRE1 = /4, PPRE2 = /2. The PLL arithmetic is the F4's.
+    let rcc = f2();
+    poke(&rcc, CR, peek(&rcc, CR) | CR_HSEON);
+    tick(&rcc, DELAY);
+    poke(&rcc, PLLCFGR, (1 << 22) | (5 << 24) | (240 << 6) | 8);
+    poke(&rcc, CR, peek(&rcc, CR) | CR_PLLON);
+    tick(&rcc, DELAY);
+    poke(&rcc, CFGR, (5 << 10) | (4 << 13) | 0b10);
+    tick(&rcc, 1);
+    assert_eq!(peek(&rcc, CFGR) & 0b1100, 0b10 << 2, "SWS = PLL");
+
+    let clocks = rcc.clocks();
+    for (out, hz) in [
+        (ClockOutput::SYSCLK, 120_000_000),
+        (ClockOutput::HCLK, 120_000_000),
+        (ClockOutput::PCLK1, 30_000_000),
+        (ClockOutput::PCLK2, 60_000_000),
+        (ClockOutput::TIMCLK1, 60_000_000),
+        (ClockOutput::TIMCLK2, 120_000_000),
+        // 240 MHz / 5: the 48 MHz the OTG FS and SDIO want.
+        (ClockOutput::PLL48, 48_000_000),
+    ] {
+        assert_eq!(clocks.rate(out), Rational::integer(hz), "{out:?}");
+    }
+}
+
+#[test]
+fn an_f2_snapshot_round_trips_to_identical_state() {
+    let saved = f2();
+    saved.set_dbp(true);
+    poke(&saved, CR, peek(&saved, CR) | CR_HSEON);
+    tick(&saved, DELAY);
+    poke(&saved, PLLCFGR, (1 << 22) | (5 << 24) | (240 << 6) | 8);
+    poke(&saved, CR, peek(&saved, CR) | CR_PLLON);
+    tick(&saved, DELAY);
+    poke(&saved, CFGR, (5 << 10) | (4 << 13) | 0b10);
+    poke(&saved, 0x34, 1 << 7); // AHB2ENR.OTGFSEN
+
+    let mut shape = MachineShape::new();
+    shape.add_device("rcc", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("rcc", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+
+    let restored = f2();
+    restored.set_dbp(true);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("rcc", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+
+    let words = Variant::F2.register_bytes() / 4;
+    let before: Vec<u32> = (0..words).map(|i| peek_debug(&saved, i * 4)).collect();
+    let after: Vec<u32> = (0..words).map(|i| peek_debug(&restored, i * 4)).collect();
+    assert_eq!(before, after, "every register came across");
+    tick(&restored, DELAY);
+    assert_eq!(
+        restored.clocks().rate(ClockOutput::SYSCLK),
+        Rational::integer(120_000_000)
+    );
+}
+
 #[test]
 fn the_l4_pll_output_frequency_is_what_the_registers_say() {
     // MSI at 4 MHz, M = 1, N = 40, R = /2 → 80 MHz, which is the L4's maximum

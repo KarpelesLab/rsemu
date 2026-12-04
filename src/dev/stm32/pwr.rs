@@ -78,6 +78,7 @@
 //!
 //! | `variant` | Part | What it changes |
 //! | --- | --- | --- |
+//! | `f2` | F205/207, F215/217 | `CR`/`CSR` with **no `VOS` at all**: `CR` resets to zero and keeps bits 9:0, `CSR` has no `VOSRDY` |
 //! | `f4` | F405/415, F407/417 | `CR`/`CSR`; `VOS` is one bit at 14, no over-drive |
 //! | `f42x` | F427/437, F429/439 | `VOS` is `[15:14]`, and `ODEN`/`ODSWEN` answer with `ODRDY`/`ODSWRDY` |
 //! | `l4` | L4x5, L4x6 | `CR1`…`CR4`, `SR1`/`SR2`, `SCR`, the `PUCRx`/`PDCRx` pull registers |
@@ -211,6 +212,8 @@
 //! * ST **RM0090** rev 21, §5 "Power control (PWR)" — §5.5 for the register
 //!   map, §5.1.4 for the backup domain and `DBP`, §5.1.5 for the voltage
 //!   regulator and the over-drive.
+//! * ST **RM0033** rev 10, §4 "Power control (PWR)", for the F2: §4.4.1 and
+//!   §4.4.2 for `CR` and `CSR`, which have no voltage scaling.
 //! * ST **RM0351** rev 9, §5 "Power control (PWR)" — §5.4 for the register map
 //!   and §5.1.5 for the dynamic voltage scaling `VOSF` reports.
 //! * ST **RM0456**, §10 "Power control (PWR)", for the U5; offsets and bits
@@ -335,6 +338,13 @@ pub const DBP_PIN: &str = "dbp";
 /// Which family's register map this instance has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
+    /// RM0033's `CR`/`CSR` on an F205/207/215/217: the F4's two registers
+    /// before voltage scaling. `CR` is `FPDS`, `DBP`, `PLS`, `PVDE`, the two
+    /// clear bits and `PDDS`/`LPDS` — bits 31:10 "Reserved, always read as
+    /// 0", and "Reset value: 0x0000 0000" (§4.4.1) — and `CSR` has `BRE`,
+    /// `EWUP`, `BRR`, `PVDO`, `SBF` and `WUF` and no `VOSRDY` (§4.4.2). A
+    /// regulator with one scale has nothing to wait for.
+    F2,
     /// RM0090's `CR`/`CSR` as an F405/407 has them: `VOS` is the single bit 14
     /// and there is no over-drive.
     F4,
@@ -362,6 +372,7 @@ impl Variant {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Variant::F2 => "f2",
             Variant::F4 => "f4",
             Variant::F42x => "f42x",
             Variant::L4 => "l4",
@@ -372,17 +383,18 @@ impl Variant {
         }
     }
 
-    /// Whether this is one of the two RM0090 layouts.
+    /// Whether this is one of the two RM0090 layouts, or RM0033's, which is
+    /// the same two registers.
     fn is_f4(self) -> bool {
-        matches!(self, Variant::F4 | Variant::F42x)
+        matches!(self, Variant::F2 | Variant::F4 | Variant::F42x)
     }
 
     /// How many bytes of the peripheral's kilobyte actually decode.
     #[must_use]
     pub fn register_bytes(self) -> u64 {
         match self {
-            // `CR` and `CSR` and nothing else (RM0090 §5.5.3).
-            Variant::F4 | Variant::F42x => 0x08,
+            // `CR` and `CSR` and nothing else (RM0090 §5.5.3; RM0033 §4.4.3).
+            Variant::F2 | Variant::F4 | Variant::F42x => 0x08,
             // Through `PDCRH` at `+0x5c` (RM0351 §5.4.13).
             Variant::L4 => 0x60,
             // Through `CR5` at `+0x80`.
@@ -399,6 +411,9 @@ impl Variant {
     /// `CR`/`CR1`'s reset value.
     fn cr_reset(self) -> u32 {
         match self {
+            // No `VOS`: everything clear (RM0033 §4.4.1, "Reset value:
+            // 0x0000 0000").
+            Variant::F2 => 0,
             // `VOS` = 1, the single bit 14 (RM0090 §5.5.1, "Reset value:
             // 0x0000 4000" on an F405/407).
             Variant::F4 => 0x0000_4000,
@@ -426,9 +441,11 @@ impl Variant {
         }
     }
 
-    /// The `VOS` field, as `(shift, width)`.
+    /// The `VOS` field, as `(shift, width)`. Zero wide on an F2, which has
+    /// none, so no write to `CR` ever moves the regulator.
     fn vos(self) -> (u32, u32) {
         match self {
+            Variant::F2 => (14, 0),
             Variant::F4 => (14, 1),
             Variant::F42x => (14, 2),
             Variant::L4 | Variant::L4Plus | Variant::WB => (9, 2),
@@ -583,6 +600,12 @@ const F4_CSR_VOSRDY: u32 = 1 << 14;
 const F4_CSR_ODRDY: u32 = 1 << 16;
 /// `CSR.ODSWRDY`.
 const F4_CSR_ODSWRDY: u32 = 1 << 17;
+/// F2 `CR`: `LPDS`…`FPDS`, bits 9:0; the rest reads as zero (RM0033
+/// §4.4.1).
+const F2_CR_WRITABLE: u32 = 0x3ff;
+/// F2 `CSR`: `EWUP` (8) and `BRE` (9), the only bits software writes
+/// (RM0033 §4.4.2).
+const F2_CSR_WRITABLE: u32 = 1 << 8 | 1 << 9;
 /// `CSR.CWUF`/`CSR.CSBF` are cleared through `CR`; the flags themselves are
 /// hardware-owned, and so is everything the model does not drive.
 const F4_CSR_READ_ONLY: u32 =
@@ -737,7 +760,9 @@ impl State {
     fn reset(variant: Variant) -> State {
         let mut words = [0u32; WORDS];
         words[(CR / 4) as usize] = variant.cr_reset();
-        if variant.is_f4() {
+        if variant == Variant::F2 {
+            // No `VOSRDY` to report: `CSR` resets to zero (RM0033 §4.4.2).
+        } else if variant.is_f4() {
             // The regulator is already at the scale `CR` selects out of reset.
             words[(F4_CSR / 4) as usize] = F4_CSR_VOSRDY;
         } else if variant == Variant::WB {
@@ -1147,6 +1172,13 @@ impl Registers {
     fn write_f4(&self, state: &mut State, offset: u64, value: u32, before: u32) {
         match offset {
             CR => {
+                // An F2's `CR` stops at `FPDS`: "Bits 31:10 Reserved, always
+                // read as 0" (RM0033 §4.4.1).
+                let value = if self.variant == Variant::F2 {
+                    value & F2_CR_WRITABLE
+                } else {
+                    value
+                };
                 *state.word_mut(CR) = value;
                 let (shift, width) = self.variant.vos();
                 let mask = ((1u32 << width) - 1) << shift;
@@ -1190,7 +1222,13 @@ impl Registers {
             }
             F4_CSR => {
                 let keep = F4_CSR_READ_ONLY;
-                *state.word_mut(F4_CSR) = (before & keep) | (value & !keep);
+                let mut next = (before & keep) | (value & !keep);
+                if self.variant == Variant::F2 {
+                    // `BRE` and `EWUP` are all an F2's `CSR` lets software
+                    // write; the rest is reserved or a flag (RM0033 §4.4.2).
+                    next = (before & !F2_CSR_WRITABLE) | (value & F2_CSR_WRITABLE);
+                }
+                *state.word_mut(F4_CSR) = next;
             }
             _ => {}
         }
@@ -1457,8 +1495,9 @@ impl Pwr {
         let variant = match r.or_enum(
             "variant",
             "f4",
-            &["f4", "f42x", "l4", "l4plus", "u5", "wb", "c0"],
+            &["f2", "f4", "f42x", "l4", "l4plus", "u5", "wb", "c0"],
         )? {
+            "f2" => Variant::F2,
             "f42x" => Variant::F42x,
             "u5" => Variant::U5,
             "wb" => Variant::WB,
@@ -1777,7 +1816,7 @@ pub fn schema() -> ClassSchema {
     let schema = ClassSchema::new(CLASS_NAME)
         .prop(
             PropSchema::new("variant", ValueKind::Str)
-                .values(&["f4", "f42x", "l4", "l4plus", "u5", "wb", "c0"]),
+                .values(&["f2", "f4", "f42x", "l4", "l4plus", "u5", "wb", "c0"]),
         )
         .prop(PropSchema::new("ready-delay", ValueKind::Uint))
         .region("")

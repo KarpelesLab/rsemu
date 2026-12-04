@@ -139,7 +139,25 @@
 //!   which waits on `HPREF`, `C2HPREF`, `SHDHPREF`, `PPRE1F` and `PPRE2F` —
 //!   and `HAL_RCC_DeInit`); none of that code is reproduced here.
 //!
+//! * *STM32F205xx, STM32F207xx, STM32F215xx and STM32F217xx advanced
+//!   Arm-based 32-bit MCUs*, ST **RM0033** rev 10, §5 "Reset and clock control
+//!   (RCC) for STM32F20x and STM32F21x" — §5.3 for every reset value the F2
+//!   variant differs in.
+//!
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
+//!
+//! # The F2 variant
+//!
+//! `variant = "f2"` is the F4's map and logic as an STM32F205/207/215/217 has
+//! them, which is nearly all of it: the F4's RCC is the F2's with additions.
+//! What the F2 does not have is modelled as absent rather than left to the F4
+//! default. `AHB1ENR` resets to zero, because there is no CCM data RAM and so
+//! no `CCMDATARAMEN` set out of reset; `CR.PLLSAION` is a reserved bit and
+//! raises no `PLLSAIRDY`; and the block ends after `PLLI2SCFGR` (`+0x84`,
+//! reset `0x2000_3000`), with no `DCKCFGR`. The 120 MHz ceiling on `HCLK`
+//! (60 on APB2, 30 on APB1; RM0033 §5.2) is the guest's to respect: a PLL
+//! programmed past it computes the rate the registers say, as on silicon,
+//! where the part is merely out of specification.
 //!
 //! # The U5 variant
 //!
@@ -610,6 +628,15 @@ impl Clocks {
 /// Which family's register map this instance has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
+    /// RM0033's F2 map, for the STM32F205/207/215/217: the F4's registers,
+    /// bit for bit, behaving as the F4's do, with three differences that are
+    /// the F2's and not a model's choice. `AHB1ENR` resets to zero — there
+    /// is no CCM data RAM, so no `CCMDATARAMEN` set out of reset (RM0033
+    /// §5.3.10, "Reset value: 0x0000 0000"); `CR` has no `PLLSAI`, so bit 28
+    /// is reserved and produces no ready bit (§5.3.1); and the block ends
+    /// with `PLLI2SCFGR` at `+0x84`, which resets to `0x2000_3000`
+    /// (§5.3.23) — there is no `DCKCFGR`.
+    F2,
     /// RM0090's F4 map: `PLLCFGR` at `+0x04`, `BDCR` at `+0x70`.
     F4,
     /// RM0351's L4 map: `ICSCR` at `+0x04`, `PLLCFGR` at `+0x0c`, `BDCR` at
@@ -635,6 +662,7 @@ impl Variant {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Variant::F2 => "f2",
             Variant::F4 => "f4",
             Variant::L4 => "l4",
             Variant::U5 => "u5",
@@ -647,6 +675,8 @@ impl Variant {
     #[must_use]
     pub fn register_bytes(self) -> u64 {
         match self {
+            // Through `PLLI2SCFGR` at `+0x84` (RM0033 §5.3.24, Table 18).
+            Variant::F2 => 0x88,
             // Through `DCKCFGR` at `+0x8c` (RM0090 §7.3.23).
             Variant::F4 => 0x90,
             // Through `CCIPR2` at `+0x9c` (RM0351 §6.4.31).
@@ -665,6 +695,7 @@ impl Variant {
 
     fn layout(self) -> &'static Layout {
         match self {
+            Variant::F2 => &F2,
             Variant::F4 => &F4,
             Variant::L4 => &L4,
             Variant::U5 => &U5,
@@ -676,7 +707,8 @@ impl Variant {
     /// The reset-cause pins this family offers.
     fn causes(self) -> &'static [ResetCause] {
         match self {
-            Variant::F4 => F4_CAUSES,
+            // RM0033 §5.3.21: `CSR[31:24]` is the F4's, flag for flag.
+            Variant::F2 | Variant::F4 => F4_CAUSES,
             Variant::L4 => L4_CAUSES,
             // The WB's `CSR[31:25]` is the U5's, flag for flag
             // (`RCC_CSR_OBLRSTF_Pos` … `RCC_CSR_LPWRRSTF_Pos`).
@@ -1090,6 +1122,76 @@ static F4_CAUSES: &[ResetCause] = &[
         bit: 31,
     },
 ];
+
+// -- the F2 map (RM0033 §5.3) ------------------------------------------------
+
+/// The F4's ready bits without `PLLSAI`, which an F2 does not have: RM0033
+/// §5.3.1 gives `CR` bits 31:28 as reserved.
+static F2_READY: &[ReadyBit] = &[
+    ReadyBit {
+        reg: 0x00,
+        on: 0,
+        rdy: 1,
+        flag: 2,
+        osc: Osc::Hsi,
+    },
+    ReadyBit {
+        reg: 0x00,
+        on: 16,
+        rdy: 17,
+        flag: 3,
+        osc: Osc::Hse,
+    },
+    ReadyBit {
+        reg: 0x00,
+        on: 24,
+        rdy: 25,
+        flag: 4,
+        osc: Osc::Pll,
+    },
+    ReadyBit {
+        reg: 0x00,
+        on: 26,
+        rdy: 27,
+        flag: 5,
+        osc: Osc::Aux,
+    },
+    ReadyBit {
+        reg: 0x70,
+        on: 0,
+        rdy: 1,
+        flag: 1,
+        osc: Osc::Lse,
+    },
+    ReadyBit {
+        reg: 0x74,
+        on: 0,
+        rdy: 1,
+        flag: 0,
+        osc: Osc::Lsi,
+    },
+];
+
+static F2_RESET_VALUES: &[(u64, u32)] = &[
+    // `CR`: HSI on and ready, HSITRIM 16 (RM0033 §5.3.1, "Reset value:
+    // 0x0000 XX83").
+    (0x00, 0x0000_0083),
+    // `PLLCFGR`: M = 16, N = 192, P = /2, Q = 4 (§5.3.2, "0x2400 3010").
+    (0x04, 0x2400_3010),
+    // `AHB1ENR` is zero: no CCM data RAM, so no clock for it to start with
+    // (§5.3.10, "Reset value: 0x0000 0000").
+    // `CSR`: a power-on sets the BOR, pin and POR reset flags (§5.3.21,
+    // "0x0E00 0000").
+    (0x74, 0x0e00_0000),
+    // `PLLI2SCFGR`: N = 192, R = 2 (§5.3.23, "0x2000 3000").
+    (0x84, 0x2000_3000),
+];
+
+static F2: Layout = Layout {
+    ready: F2_READY,
+    reset_values: F2_RESET_VALUES,
+    ..F4
+};
 
 static F4: Layout = Layout {
     cr: 0x00,
@@ -2182,7 +2284,7 @@ impl Registers {
         }
         let cfg = state.word(self.layout.pllcfgr);
         match self.variant {
-            Variant::F4 => {
+            Variant::F4 | Variant::F2 => {
                 // RM0090 §7.3.2: M[5:0], N[14:6], P[17:16] (÷ 2·(P+1)),
                 // SRC[22], Q[27:24].
                 let m = u64::from(cfg & 0x3f);
@@ -2345,7 +2447,7 @@ impl Registers {
             // (RM0351 §6.4.3), and so do a U5 (RM0456 §11.8) and a WB
             // (`LL_RCC_RTC_CLKSOURCE_HSE_DIV32`) — the undivided crystal,
             // `HSEPRE` notwithstanding.
-            (3, Variant::F4) => {
+            (3, Variant::F4 | Variant::F2) => {
                 let pre = u64::from((state.word(self.layout.cfgr) >> 16) & 0x1f);
                 if pre < 2 {
                     zero
@@ -2391,9 +2493,9 @@ impl Registers {
             (Variant::C0, 3) => self.source_hz(state, Osc::Lsi),
             (Variant::C0, 4) => self.source_hz(state, Osc::Lse),
             // RM0090 §7.3.3: 00 HSI, 01 HSE, 10 PLL.
-            (Variant::F4, 0) => self.source_hz(state, Osc::Hsi),
-            (Variant::F4, 1) => self.source_hz(state, Osc::Hse),
-            (Variant::F4, 2) => pll_sys,
+            (Variant::F4 | Variant::F2, 0) => self.source_hz(state, Osc::Hsi),
+            (Variant::F4 | Variant::F2, 1) => self.source_hz(state, Osc::Hse),
+            (Variant::F4 | Variant::F2, 2) => pll_sys,
             // RM0351 §6.4.3, and RM0456 §11.8 for a U5's `CFGR1`: 00 MSI(S),
             // 01 HSI16, 10 HSE, 11 PLL(1).
             // A WB's `CFGR` is the L4's, with `HSEPRE` between the crystal
@@ -2407,7 +2509,9 @@ impl Registers {
 
         let (hpre, ppre1, ppre2, ppre3) = match self.variant {
             // RM0090 §7.3.3: HPRE[7:4], PPRE1[12:10], PPRE2[15:13].
-            Variant::F4 => ((cfgr >> 4) & 0xf, (cfgr >> 10) & 0x7, (cfgr >> 13) & 0x7, 0),
+            Variant::F4 | Variant::F2 => {
+                ((cfgr >> 4) & 0xf, (cfgr >> 10) & 0x7, (cfgr >> 13) & 0x7, 0)
+            }
             // RM0351 §6.4.3: HPRE[7:4], PPRE1[10:8], PPRE2[13:11] — and a
             // WB's `CFGR` has them at the same bits.
             Variant::L4 | Variant::WB => {
@@ -2890,9 +2994,9 @@ impl Registers {
             (Variant::C0, 1) => Osc::Hse,
             (Variant::C0, 3) => Osc::Lsi,
             (Variant::C0, 4) => Osc::Lse,
-            (Variant::F4, 0) => Osc::Hsi,
-            (Variant::F4, 1) => Osc::Hse,
-            (Variant::F4, 2) => Osc::Pll,
+            (Variant::F4 | Variant::F2, 0) => Osc::Hsi,
+            (Variant::F4 | Variant::F2, 1) => Osc::Hse,
+            (Variant::F4 | Variant::F2, 2) => Osc::Pll,
             (Variant::L4 | Variant::U5 | Variant::WB, 0) => Osc::Msi,
             (Variant::L4 | Variant::U5 | Variant::WB, 1) => Osc::Hsi,
             (Variant::L4 | Variant::U5 | Variant::WB, 2) => Osc::Hse,
@@ -3079,7 +3183,8 @@ impl Rcc {
     /// one this class does not know was given.
     pub fn new(props: &Props) -> Result<Rcc> {
         let mut r = props.reader();
-        let variant = match r.or_enum("variant", "f4", &["f4", "l4", "u5", "wb", "c0"])? {
+        let variant = match r.or_enum("variant", "f4", &["f2", "f4", "l4", "u5", "wb", "c0"])? {
+            "f2" => Variant::F2,
             "l4" => Variant::L4,
             "u5" => Variant::U5,
             "wb" => Variant::WB,
@@ -3446,8 +3551,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "variant",
             kind: ValueKind::Str,
             required: false,
-            summary: "which register layout: \"f4\" (RM0090), \"l4\" (RM0351), \"u5\" (RM0456), \
-                      \"wb\" (RM0434) or \"c0\" (RM0490)",
+            summary: "which register layout: \"f2\" (RM0033), \"f4\" (RM0090), \"l4\" (RM0351), \
+                      \"u5\" (RM0456), \"wb\" (RM0434) or \"c0\" (RM0490)",
         },
         PropertySpec {
             name: "hse",
@@ -3573,7 +3678,10 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "u5", "wb", "c0"]))
+        .prop(
+            PropSchema::new("variant", ValueKind::Str)
+                .values(&["f2", "f4", "l4", "u5", "wb", "c0"]),
+        )
         .prop(PropSchema::new("hse", ValueKind::Uint))
         .prop(PropSchema::new("hsi", ValueKind::Uint))
         .prop(PropSchema::new("lse", ValueKind::Uint))

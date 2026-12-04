@@ -132,6 +132,63 @@ fn an_f405_has_no_over_drive_and_an_f429_does() {
 }
 
 #[test]
+fn an_f2_has_no_voltage_scaling_to_wait_for() {
+    // RM0033 §4.4.1–§4.4.2: `CR` and `CSR` both reset to zero, `CR` keeps
+    // bits 9:0 and nothing above, and there is no `VOSRDY` — where an F405
+    // comes up with `VOS` set and `VOSRDY` reporting it.
+    let f2 = pwr(Variant::F2);
+    assert_eq!(peek(&f2, CR), 0, "no VOS in the reset value");
+    assert_eq!(peek(&f2, F4_CSR), 0, "and no VOSRDY");
+
+    // F4 firmware's `PWR_CR.VOS` write lands on reserved bits: it reads back
+    // as zero and starts no transition.
+    poke(&f2, CR, 1 << 14 | 1 << 9 | 1 << 8 | 0b101 << 5 | 1 << 4 | 1);
+    assert_eq!(peek(&f2, CR), 1 << 9 | 1 << 8 | 0b101 << 5 | 1 << 4 | 1);
+    assert_eq!(Device::next_event_tick(&f2), None, "nothing in flight");
+    assert!(f2.dbp(), "DBP is where every F-series has it");
+    tick(&f2, DELAY);
+    assert_eq!(peek(&f2, F4_CSR), 0, "and nothing arrives later either");
+
+    // `CSR`: `BRE` and `EWUP` are writable, the flags and reserved bits are
+    // not.
+    poke(&f2, F4_CSR, 0xffff_ffff);
+    assert_eq!(peek(&f2, F4_CSR), 1 << 9 | 1 << 8);
+
+    // The clear bits read as zero.
+    poke(&f2, CR, peek(&f2, CR) | 0b1100);
+    assert_eq!(peek(&f2, CR) & 0b1100, 0);
+}
+
+#[test]
+fn an_f2_snapshot_round_trips_to_identical_state() {
+    let saved = pwr(Variant::F2);
+    poke(&saved, CR, 1 << 8 | 1 << 9);
+    poke(&saved, F4_CSR, 1 << 9);
+
+    let mut shape = MachineShape::new();
+    shape.add_device("pwr", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("pwr", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+
+    let restored = pwr(Variant::F2);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("pwr", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+
+    let words = Variant::F2.register_bytes() / 4;
+    let before: Vec<u32> = (0..words).map(|i| peek_debug(&saved, i * 4)).collect();
+    let after: Vec<u32> = (0..words).map(|i| peek_debug(&restored, i * 4)).collect();
+    assert_eq!(before, after);
+    assert!(restored.dbp());
+}
+
+#[test]
 fn the_l4_clear_register_is_write_only() {
     let l4 = pwr(Variant::L4);
     // `SR1` is read-only, so plant a flag the way the hardware would.
