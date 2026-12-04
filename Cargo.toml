@@ -280,6 +280,7 @@ full = [
     "dev-stm32-dmamux",
     "dev-stm32-exti",
     "dev-stm32-firewall",
+    "dev-stm32-gtzc",
     "dev-stm32-wdg",
     "dev-stm32-dbgmcu",
     "dev-stm32-crc",
@@ -2497,6 +2498,20 @@ dev-stm32-exti = []
 # (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-firewall = []
 
+# The STM32U5 global TrustZone controller (src/dev/stm32/gtzc.rs), class
+# `st.gtzc`, both instances by `variant`: the TZSC's secure and privilege
+# configuration of every securable peripheral, the TZIC's illegal-access flags
+# and its interrupt, and the MPCBBs' Secure and privileged bit per 512-byte
+# SRAM block. A board maps the object's gate regions in place of the
+# peripherals and SRAMs it guards, and the gates enforce RM0456 S5.4.2: a
+# Non-secure access to a Secure peripheral or block reads zero, is ignored and
+# raises its TZIC flag; an unprivileged one to a privileged resource is
+# silently refused; a fetch that breaks the rules is a bus error. Written from
+# ST RM0456 Rev 7 S2.2, S3.5 and S5 and CMSIS `stm32u585xx.h` (Apache-2.0); no
+# emulator, HAL or TF-M source was consulted (ROADMAP.md S1). `no_std + alloc`,
+# no `unsafe`, no dependencies.
+dev-stm32-gtzc = []
+
 # The two STM32 watchdogs (src/dev/stm32/iwdg.rs, src/dev/stm32/wwdg.rs): two
 # classes, `st.iwdg` and `st.wwdg`. Both **reset the machine**, which is the
 # whole reason a bootloader arms one before jumping to an application, and
@@ -2985,6 +3000,7 @@ machine-stm32u575 = [
 # HASH processor is modelled; AES, SAES, PKA and OTFDEC are not. Adds no
 # dependencies.
 machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash"]
+
 
 # The STM32WB55 board (machines/stm32wb55.machine, generated with its WB35
 # sibling by scripts/gen-stm32wb-machines.py): an STM32WB55RG as on ST's

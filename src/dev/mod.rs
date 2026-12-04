@@ -263,6 +263,7 @@ pub mod sms;
     feature = "dev-stm32-tim",
     feature = "dev-stm32-exti",
     feature = "dev-stm32-firewall",
+    feature = "dev-stm32-gtzc",
     feature = "dev-stm32-wdg",
     feature = "dev-stm32-dbgmcu",
     feature = "dev-stm32-crc",

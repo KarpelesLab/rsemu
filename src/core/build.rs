@@ -163,6 +163,7 @@ features! {
     "dev-stm32-dmamux",
     "dev-stm32-exti",
     "dev-stm32-firewall",
+    "dev-stm32-gtzc",
     "dev-stm32-wdg",
     "dev-stm32-dbgmcu",
     "dev-stm32-crc",

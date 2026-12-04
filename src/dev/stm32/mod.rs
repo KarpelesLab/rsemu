@@ -24,6 +24,7 @@
 //! | [`tim`] | `st.tim` | a TIM timer in its basic, general-purpose or advanced form |
 //! | [`exti`] | `st.exti` | the external interrupt/event controller: what turns a pin edge into an NVIC request |
 //! | [`syscfg`] | `st.syscfg` | `MEMRMP`'s boot alias and `EXTICR`, the pin multiplexer that decides which port drives each EXTI line |
+//! | [`gtzc`] | `st.gtzc` | the U5 global TrustZone controller: TZSC, TZIC and MPCBB registers, and the firewall gates in front of the securable peripherals and SRAMs (RM0456 §5) |
 //! | [`firewall`] | `st.firewall` | the L0/L4 Firewall: three fenced segments, one call gate, and a reset for anything else |
 //! | [`flash`] | `st.flash` | the embedded flash interface: wait states, the unlock keys, and a programmable array |
 //! | [`sysboot`] | `st.sysboot` | the system-memory bootloader on I2C (AN4221) as a behavioural model: the boot decision, system memory, Get/Read/Go/Write/Erase |
@@ -152,6 +153,10 @@ pub mod crc;
 #[cfg(feature = "dev-stm32-fmc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-fmc")))]
 pub mod fmc;
+
+#[cfg(feature = "dev-stm32-gtzc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-gtzc")))]
+pub mod gtzc;
 
 #[cfg(feature = "dev-stm32-usbfs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-usbfs")))]
@@ -292,6 +297,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     syscfg::register(registry)?;
     #[cfg(feature = "dev-stm32-firewall")]
     firewall::register(registry)?;
+    #[cfg(feature = "dev-stm32-gtzc")]
+    gtzc::register(registry)?;
     #[cfg(feature = "dev-stm32-crc")]
     crc::register(registry)?;
     #[cfg(feature = "dev-stm32-fmc")]
@@ -377,6 +384,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     syscfg::bind(bindings)?;
     #[cfg(feature = "dev-stm32-firewall")]
     firewall::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-gtzc")]
+    gtzc::bind(bindings)?;
     #[cfg(feature = "dev-stm32-crc")]
     crc::bind(bindings)?;
     #[cfg(feature = "dev-stm32-fmc")]
@@ -461,6 +470,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.extend([exti::schema(), syscfg::schema()]);
     #[cfg(feature = "dev-stm32-firewall")]
     out.push(firewall::schema());
+    #[cfg(feature = "dev-stm32-gtzc")]
+    out.push(gtzc::schema());
     #[cfg(feature = "dev-stm32-crc")]
     out.extend([crc::schema()]);
     #[cfg(feature = "dev-stm32-fmc")]
