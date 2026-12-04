@@ -2776,6 +2776,7 @@ pub fn schema() -> ClassSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "dev-atecc")]
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -4481,6 +4482,7 @@ mod tests {
 
     /// The Coldcard's decode: each `0x7F` a one and anything else a zero,
     /// eight to a byte, least significant first.
+    #[cfg(feature = "dev-atecc")]
     fn decoded(frames: &[u8]) -> Vec<u8> {
         frames
             .chunks(8)
