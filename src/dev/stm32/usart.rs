@@ -981,6 +981,26 @@ impl Registers {
         (half_bits * self.bit_quarters(state) / 8).max(1)
     }
 
+    /// How many kernel-clock ticks after its start bit begins a frame is
+    /// *received*: the middle of its (first) stop bit, where the receiver
+    /// samples it. RM0351 Rev 11 §40.5.3, *Character reception*: `RXNE` is
+    /// set "after the stop bit is sampled"; with `ONEBIT` that is one sample
+    /// at mid-bit, and the three-sample majority sits there too. RM0432 and
+    /// RM0456 say the same. The receiver then looks for the next start bit
+    /// from there, which is what §40.5.6's tolerance to clock deviation is
+    /// made of: a sender up to half a bit per frame faster still lands every
+    /// frame.
+    ///
+    /// Counted in quarter bits so that half of a half stop bit (`STOP` = 01)
+    /// is exact too: start and data (parity included) are four quarters
+    /// each, then half the first stop bit — two quarters, or one when the
+    /// stop bit is only half a bit long.
+    fn sample_ticks(&self, state: &State) -> u64 {
+        let quarter_bits =
+            4 * (1 + self.data_bits(state)) + Registers::stop_half_bits(state).min(2);
+        (quarter_bits * self.bit_quarters(state) / 16).max(1)
+    }
+
     /// Whether the baud-rate generator can clock a bit in at all.
     ///
     /// "In case of oversampling by 16 or 8, USARTDIV must be greater than or
@@ -1137,7 +1157,14 @@ impl Registers {
             return;
         }
         let (byte, err) = self.swi_receive(state, token);
-        state.line.rx = Some((byte, at, at.saturating_add(self.frame_ticks(state, false))));
+        // Received at the middle of its stop bit, not the end
+        // ([`Registers::sample_ticks`]). The part does not wait for this end,
+        // so the difference is the whole of the receiver's tolerance: landed
+        // at the end of the stop bit, a host a hair slower than the part's
+        // 230 400 Bd — a Coldcard Mk4's `BRR = 521` at 120 MHz — still had
+        // every other token in flight when the next began, and lost it to
+        // `ORE` (issue #110).
+        state.line.rx = Some((byte, at, at.saturating_add(self.sample_ticks(state))));
         state.line.rx_err = err;
     }
 
@@ -1361,17 +1388,27 @@ impl Registers {
     /// ([`Registers::read_data`]), at the tick of the read.
     fn land_waiting(&self, state: &mut State) -> bool {
         let now = state.line.ticks;
-        let Some((byte, _, end)) = state.line.rx else {
+        let Some((byte, start, end)) = state.line.rx else {
             return false;
         };
         if end <= now && self.rx_room(state) {
+            // A part's token lands mid-stop-bit ([`Registers::swi_token`]);
+            // the line is still its until the stop bit ends, and the
+            // timeout and the idle frame count from there, as for any frame.
+            let frame_end = if self.swi.is_some() {
+                start.saturating_add(self.frame_ticks(state, false))
+            } else {
+                end
+            };
             state.line.rx = None;
-            state.line.rx_free = end;
+            state.line.rx_free = frame_end;
             // Set with `RXNE`, as the part sets them (RM0351 Rev 11 §40.5.5).
             state.sr |= core::mem::take(&mut state.line.rx_err);
             self.receive_frame(state, byte);
-            self.arm_rto(state, end);
-            state.line.idle_at = now.max(end).saturating_add(self.frame_ticks(state, false));
+            self.arm_rto(state, frame_end);
+            state.line.idle_at = now
+                .max(frame_end)
+                .saturating_add(self.frame_ticks(state, false));
             self.start_reception(state);
             return true;
         }
@@ -4405,10 +4442,15 @@ mod tests {
     /// A USART on a fresh link to `slave`, set up as the Coldcard sets UART4
     /// up, at `brr`.
     fn on_wire(slave: Arc<dyn SwiSlave>, brr: u32) -> Usart {
+        on_wire_at(slave, brr, SWI_HZ)
+    }
+
+    /// [`on_wire`] with a kernel clock of `hz`.
+    fn on_wire_at(slave: Arc<dyn SwiSlave>, brr: u32, hz: u64) -> Usart {
         let link = Arc::new(SwiLink::new());
         link.attach(slave).unwrap();
         let (usart, _port, map) = timed(Variant::F7);
-        let usart = usart.with_swi(link, SWI_HZ);
+        let usart = usart.with_swi(link, hz);
         poke(&usart, map.brr, brr);
         poke(&usart, 0x14, 24);
         poke(&usart, 0x04, CR2_RTOEN);
@@ -4580,6 +4622,60 @@ mod tests {
         let got = swi_listen(&usart);
         assert_eq!(got, [0x7f, 0x7d, 0x7f], "the part's tokens, not the echo");
         assert_eq!(peek(&usart, F7_MAP.sr) & SR_ORE, 0);
+    }
+
+    /// 56 tokens — seven bytes, as SE1 answers an `Info` — from a part, read
+    /// by a host whose UART4 runs from `hz` at `brr`: what landed, and
+    /// whether `ORE` was set.
+    fn fifty_six_tokens_at(brr: u32, hz: u64) -> (Vec<u8>, bool) {
+        let says: Vec<Token> = (0..56)
+            .map(|n| if n % 3 == 0 { Token::ZERO } else { Token::ONE })
+            .collect();
+        let part = Part::new(&says);
+        let usart = on_wire_at(Arc::clone(&part) as Arc<dyn SwiSlave>, brr, hz);
+        assert_eq!(swi_send(&usart, &[0x7f]), [0x7f], "the echo");
+        let limit = Device::current_tick(&usart) + hz;
+        let mut got = Vec::new();
+        let mut overrun = false;
+        loop {
+            take(&usart, &mut got);
+            let isr = peek(&usart, F7_MAP.sr);
+            overrun |= isr & SR_ORE != 0;
+            if isr & ISR_RTOF != 0 {
+                break;
+            }
+            assert!(step(&usart, limit), "no receiver timeout");
+        }
+        assert!(part.says.lock().is_empty(), "the part said everything");
+        (got, overrun)
+    }
+
+    #[test]
+    fn a_host_a_hair_slower_than_the_part_still_receives_every_token() {
+        // The Coldcard Mk4/Mk5/Q: `BRR = 521` from a 120 MHz kernel clock is
+        // 230 326 Bd, a 39.075 µs frame against the part's 39.0625 µs. The
+        // receiver samples each token's stop bit at mid-bit (RM0351 §40.5.3)
+        // and is looking for the next start bit before it begins.
+        let (got, overrun) = fifty_six_tokens_at(521, 120_000_000);
+        assert!(!overrun, "ORE at BRR = 521");
+        let want: Vec<u8> = (0..56)
+            .map(|n| if n % 3 == 0 { 0x7d } else { 0x7f })
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_receivers_tolerance_is_half_a_bit_a_frame_and_no_more() {
+        // RM0351 §40.5.6: the margin is what is left of the stop bit after
+        // its sample. 4.6 % slow is inside it ...
+        let (got, overrun) = fifty_six_tokens_at(545, 120_000_000);
+        assert!(!overrun, "ORE at BRR = 545");
+        assert_eq!(got.len(), 56);
+        // ... and 7.5 % slow — more than half a bit in a nine-bit frame — is
+        // not: the next token starts before this one's stop bit is sampled.
+        let (got, overrun) = fifty_six_tokens_at(560, 120_000_000);
+        assert!(overrun, "no ORE at BRR = 560");
+        assert!(got.len() < 56, "{} tokens", got.len());
     }
 
     #[test]
