@@ -182,6 +182,8 @@ pub mod capture {
             crate::dev::sitronix::st77xx::ST77XX_PANEL,
             #[cfg(feature = "dev-uc81xx")]
             crate::dev::ultrachip::uc81xx::UC81XX_PANEL,
+            #[cfg(feature = "dev-ili9488")]
+            crate::dev::ilitek::ili9488::ILI9488_PANEL,
             #[cfg(feature = "dev-rp2350")]
             crate::dev::rp2::dvi::DVI_PANEL,
         ]

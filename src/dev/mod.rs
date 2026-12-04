@@ -33,7 +33,8 @@
 //! | [`pc`] | `dev-pc` | an IBM PC/AT board's chips: 8259A, 8254, 8042, MC146818, 8237A, the firmware socket |
 //! | [`ppu`] | `dev-nes-ppu` | the RP2C02 picture unit: the per-dot pipeline |
 //! | [`psram`] | `dev-psram-qspi` | QSPI pseudo-static RAM: an APS6404L-class part, quad frames and tCEM |
-//! | [`lcd`] | `dev-lcdc`, `dev-ssd1306`, `dev-st77xx`, `dev-uc81xx` | display controllers: a generic RGB scanout engine, and the device-owned-framebuffer seam every smart panel presents |
+//! | [`lcd`] | `dev-lcdc`, `dev-ssd1306`, `dev-st77xx`, `dev-uc81xx`, `dev-ili9488` | display controllers: a generic RGB scanout engine, and the device-owned-framebuffer seam every smart panel presents |
+//! | [`ilitek`] | `dev-ili9488` | the ILI9488 320×480 TFT controller: its own frame memory over a 3-line serial interface |
 //! | [`solomon`] | `dev-ssd1306` | the SSD1306/SSD1309 and SH1106 monochrome OLED: its own GDDRAM over SPI or I²C |
 //! | [`ultrachip`] | `dev-uc81xx` | a UC81xx-class SPI e-paper controller: windowed grey image memory, and a glass that takes it on a timed refresh |
 //! | [`linuxboot`] | `dev-linuxboot` | the Linux/x86 boot protocol: a bzImage into memory and a stub that enters it |
@@ -174,7 +175,8 @@ pub mod ppu;
     feature = "dev-lcdc",
     feature = "dev-ssd1306",
     feature = "dev-st77xx",
-    feature = "dev-uc81xx"
+    feature = "dev-uc81xx",
+    feature = "dev-ili9488"
 ))]
 #[cfg_attr(
     docsrs,
@@ -182,10 +184,15 @@ pub mod ppu;
         feature = "dev-lcdc",
         feature = "dev-ssd1306",
         feature = "dev-st77xx",
-        feature = "dev-uc81xx"
+        feature = "dev-uc81xx",
+        feature = "dev-ili9488"
     )))
 )]
 pub mod lcd;
+
+#[cfg(feature = "dev-ili9488")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-ili9488")))]
+pub mod ilitek;
 
 #[cfg(feature = "dev-linuxboot")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-linuxboot")))]

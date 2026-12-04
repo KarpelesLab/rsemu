@@ -200,6 +200,7 @@ full = [
     "dev-ssd1306",
     "dev-st77xx",
     "dev-uc81xx",
+    "dev-ili9488",
     "dev-lcdc",
     "machine-spi-panel",
     "machine-oled-spi",
@@ -1110,6 +1111,24 @@ dev-st77xx = ["bus-spi"]
 # which behaviours are the model's own choices. Needs `bus-spi`.
 # `no_std + alloc`, no dependencies.
 dev-uc81xx = ["bus-spi"]
+# The ILITEK ILI9488 (src/dev/ilitek/ili9488.rs): the 320x480 colour TFT
+# controller of the common 3.5" module, on its 3-line serial interface -- nine
+# bit words whose first bit is D/CX. Like `dev-st77xx` it holds the picture, so
+# it presents the device-owned framebuffer seam of `src/dev/lcd/panel.rs`, and a
+# board that names `ilitek.ili9488` gets a screen a host can capture.
+#
+# Covers the part of the command set of ILI9488 data sheet v1.00 that reaches
+# frame memory -- CASET/PASET windowed RAMWR with its wrap and its
+# continuation, MADCTL's MY/MX/MV and BGR, COLMOD at 18 and 16 bits, sleep and
+# display on/off, SWRESET and the RESX pin -- and the reads a driver uses to
+# check its link: RAMRD and the power-mode, MADCTL and pixel-format read-backs,
+# shifted out on SDA at SCL's falling edges, eight bits a byte, for as long as
+# CSX stays low. That is the one thing its pins do that a word-level SPI slave
+# cannot say, so the part has its own bit-level pins, and a word arriving
+# through an SPI bus is clocked through the same shift register. Gamma, power
+# and timing commands are accepted and dropped; the ID reads are not answered.
+# Needs `bus-spi`. `no_std + alloc`, no dependencies.
+dev-ili9488 = ["bus-spi"]
 
 # A generic RGB scanout engine (src/dev/lcd): the half of a display path that
 # owns *where the pixels are* — a framebuffer base in an address space, a
