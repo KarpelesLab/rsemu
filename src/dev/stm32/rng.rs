@@ -755,6 +755,20 @@ impl MemOps for Registers {
         // RM0090 §24.4.
         AccessConstraints::word(Width::U32, Endian::Little)
     }
+
+    fn steady_read(&self, offset: u64, len: u64) -> bool {
+        // Every register but `DR` reads without a side effect, and what `SR`
+        // says moves only when a word is ready — the event this device
+        // publishes (`Registers::publish`), which a skip stops short of — or
+        // on a write. So a driver polling `SR.DRDY` (issue #87) is an idle
+        // loop. `DR` is the destructive one: a read takes the word, clears
+        // `DRDY` and arms the next. Read while the block is gated, any
+        // register is a zero that moves nothing, which is steady too.
+        if len != 4 || offset & 3 != 0 || offset >= self.register_bytes() {
+            return false;
+        }
+        offset != 0x08
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1583,6 +1597,55 @@ mod tests {
         assert_eq!(read(&d, SR) & (SR_CECS | SR_CEIS), 0);
         d.advance_to(d.latency());
         assert_eq!(read(&d, SR) & SR_DRDY, SR_DRDY);
+    }
+
+    // -----------------------------------------------------------------------
+    // Idle skipping
+    // -----------------------------------------------------------------------
+
+    /// The device's saved state, as bytes.
+    fn saved(d: &Rng) -> Vec<u8> {
+        let mut shape = MachineShape::new();
+        shape.add_device("rng", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("rng", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(d, &mut chunk).unwrap();
+        }
+        w.to_vec().unwrap()
+    }
+
+    #[test]
+    fn a_status_poll_is_steady_and_a_read_of_dr_is_not() {
+        let f4 = rng_at_seed(5);
+        let u5 = Rng::build_variant(5, 40, Variant::U5, Fault::None);
+        realize(&u5, "rng");
+        for (d, registers) in [(&f4, &[CR, SR][..]), (&u5, &[CR, SR, 0x0c, 0x10][..])] {
+            // Waiting for a word, holding one, and with one taken: what a
+            // `DRDY` poll meets.
+            write(d, CR, CR_RNGEN);
+            for phase in 0..3 {
+                if phase == 1 {
+                    d.advance_to(d.tick() + d.latency());
+                } else if phase == 2 {
+                    let _ = read(d, DR);
+                }
+                for &r in registers {
+                    assert!(d.regs.steady_read(r, 4), "{r:#x} in phase {phase}");
+                    // Steady means a real read moves nothing a snapshot holds.
+                    let before = saved(d);
+                    let _ = read(d, r);
+                    assert_eq!(saved(d), before, "a read of {r:#x} moved the state");
+                }
+                // `DR` takes the word, so is never steady, word or not.
+                assert!(!d.regs.steady_read(DR, 4));
+                // Narrow, misaligned or outside the block: not an access the
+                // block answers as a plain read.
+                assert!(!d.regs.steady_read(SR, 2));
+                assert!(!d.regs.steady_read(SR + 1, 4));
+                assert!(!d.regs.steady_read(d.regs.register_bytes(), 4));
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

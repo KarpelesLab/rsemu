@@ -615,6 +615,69 @@ fn an_overrun_freezes_the_receive_buffer_and_needs_two_reads_to_clear() {
 }
 
 // ---------------------------------------------------------------------------
+// idle skipping
+// ---------------------------------------------------------------------------
+
+/// `steady_read` of `SR` agrees with what a real read of it does: when it
+/// says steady, the read moves nothing a snapshot holds; when the read is a
+/// step of a clearing sequence, it says so.
+fn sr_steady_matches_the_read(h: &Harness, what: &str) -> bool {
+    let steady = h.regs.steady_read(0x08, 2);
+    let before = snapshot(&h.spi);
+    h.read(0x08);
+    let moved = snapshot(&h.spi) != before;
+    assert!(
+        !(steady && moved),
+        "{what}: called steady, but the read moved the state"
+    );
+    steady
+}
+
+#[test]
+fn a_status_poll_is_steady_unless_the_read_is_a_step_of_a_clearing_sequence() {
+    let h = harness(Link::Transactional);
+    let echo = Echo::new(Format::DEFAULT);
+    h.bus
+        .attach(ChipSelect(0), echo as Arc<dyn SpiSlave>)
+        .expect("cs0 is free");
+    h.bus.select(Some(ChipSelect(0)));
+    h.enable_master(0);
+    assert!(sr_steady_matches_the_read(&h, "idle"));
+    // A frame in flight: `TXE`/`BSY` move at its end, an event of the
+    // peripheral's own.
+    h.write(0x0c, 0x00);
+    assert!(sr_steady_matches_the_read(&h, "busy"));
+    h.wait(64);
+    // Overrun: steady until `DR` has been read, then the `SR` read is the
+    // clearing step.
+    h.write(0x0c, 0x11);
+    h.wait(64);
+    assert_eq!(h.read(0x08) & SR_OVR, SR_OVR);
+    assert!(sr_steady_matches_the_read(&h, "OVR, no DR read"));
+    h.read(0x0c);
+    assert!(!sr_steady_matches_the_read(&h, "OVR after a DR read"));
+    assert!(sr_steady_matches_the_read(&h, "OVR cleared"));
+
+    // `MODF`: the first `SR` access is the first step of its clearing; after
+    // it, a poll of `SR` changes nothing more.
+    let m = harness(Link::Transactional);
+    m.write(0x00, CR1_MSTR | CR1_SSM | CR1_SPE);
+    assert!(!sr_steady_matches_the_read(&m, "MODF unseen"));
+    assert!(sr_steady_matches_the_read(&m, "MODF seen"));
+
+    // `DR` pops, whatever is in it; every other register is a plain read,
+    // at every width the block takes.
+    for len in [1, 2, 4] {
+        assert!(!h.regs.steady_read(0x0c, len));
+        for r in [0x00, 0x04, 0x10, 0x14, 0x18, 0x1c, 0x20] {
+            assert!(h.regs.steady_read(r, len), "{r:#x}, {len} bytes");
+        }
+    }
+    assert!(h.regs.steady_read(0x09, 1), "SR's high byte");
+    assert!(!h.regs.steady_read(0x0a, 4), "a word across two registers");
+}
+
+// ---------------------------------------------------------------------------
 // the debug rule
 // ---------------------------------------------------------------------------
 

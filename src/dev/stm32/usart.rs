@@ -2004,11 +2004,28 @@ impl MemOps for Registers {
         // events either way.
         //
         // But a read first brings the device up to date (and, untimed, polls
-        // the host port): that takes a byte the host has delivered, and under
-        // `timing = "brr"` a status register changes *during* a frame in
-        // flight, at its end, an instant no event announced to the core that
-        // started it. So a read is steady only on a quiet line: nothing being
-        // sent or received, no `IDLE` to come, nothing in the port.
+        // the host port), and that can take a byte the host has delivered.
+        //
+        // Untimed, the line is never busy, so that is the whole question: a
+        // read is steady when the port has nothing waiting.
+        //
+        // Under `timing = "brr"` a frame in flight is not a reason to refuse.
+        // Its end, `IDLE`'s and `RTOF`'s instants, and an SWI part's next
+        // token are this device's own events
+        // (`Line::next_event`), and since the device answers each reader at
+        // its own position (`LazyHandle::read_at_readers`, in `attach_lazy`)
+        // a skip stops short of them (`TickCursor::next_device_event`) — so
+        // `TC` after a byte and `RXNE` while one arrives are idle loops
+        // (issue #87). What a catch-up would still do *off* those events is
+        // refused:
+        //
+        // * take a byte from the host port onto a free receive line;
+        // * restart a **held** byte ([`Line::hold_back`]), which has no
+        //   event and starts on the next look;
+        // * land a frame that has ended and was waiting for room, which no
+        //   event announces either;
+        // * start a frame from a non-empty `u5` transmit FIFO with nothing
+        //   on the wire.
         let len = usize::try_from(len).unwrap_or(usize::MAX);
         if !self.lane_access(offset, len)
             || matches!(
@@ -2018,16 +2035,20 @@ impl MemOps for Registers {
         {
             return false;
         }
-        if self.port.input_pending() != Some(false) {
-            return false;
-        }
         let state = self.state.lock();
-        state.line.tx.is_none()
-            && state.line.rx.is_none()
-            && state.line.idle_at == NO_EVENT
-            && state.line.rto_at == NO_EVENT
-            && state.line.swi_at == NO_EVENT
-            && state.txq.len() == 0
+        if !self.timed {
+            drop(state);
+            return self.port.input_pending() == Some(false);
+        }
+        let line = &state.line;
+        let rx_quiet = match line.rx {
+            // Nothing arriving: a catch-up would look at the port.
+            None => self.port.input_pending() == Some(false),
+            // Held, or ended and waiting: moved by the next look, not by an
+            // event.
+            Some((_, start, end)) => start != NO_EVENT && end > line.ticks,
+        };
+        rx_quiet && (line.tx.is_some() || state.txq.len() == 0)
     }
 
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
@@ -3832,6 +3853,93 @@ mod tests {
         assert_eq!(port.drain(), b"B");
         assert_eq!(peek(&usart, map.sr) & SR_TC, SR_TC);
         assert_eq!(Device::next_event_tick(&usart), None);
+    }
+
+    /// The device's saved state, as bytes.
+    fn saved(usart: &Usart) -> Vec<u8> {
+        let mut shape = MachineShape::new();
+        shape.add_device("usart", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("usart", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(usart, &mut chunk).unwrap();
+        }
+        w.to_vec().unwrap()
+    }
+
+    /// Whether `ISR` answers steady — and if it does, that a real read of
+    /// it then moves nothing a snapshot holds.
+    fn isr_steady(usart: &Usart, map: &Map) -> bool {
+        let steady = usart.regs.steady_read(map.sr, 4);
+        if steady {
+            let before = saved(usart);
+            let _ = peek(usart, map.sr);
+            assert_eq!(saved(usart), before, "called steady, but the read moved");
+        }
+        steady
+    }
+
+    #[test]
+    fn a_timed_status_poll_is_steady_across_a_frame_in_flight() {
+        // Issue #87: `TC` after a byte and `RXNE` while one arrives are the
+        // polls a driver spins on, and both end at an event of the device's
+        // own (`Line::next_event`), which a skip stops short of.
+        let (usart, port, map) = timed(Variant::F7);
+        poke(&usart, map.brr, 16);
+        enable(&usart, map);
+        assert!(isr_steady(&usart, map), "a quiet line");
+        poke(&usart, map.tdr, u32::from(b'A'));
+        assert!(Device::next_event_tick(&usart).is_some());
+        assert!(isr_steady(&usart, map), "a frame going out");
+        at(&usart, 160);
+        assert_eq!(peek(&usart, map.sr) & SR_TC, SR_TC);
+        // The line goes idle a frame later: an event, not a reason to refuse.
+        assert!(isr_steady(&usart, map), "IDLE to come");
+
+        // A byte in the port with the receive line free: the next look takes
+        // it, which no event announces.
+        port.feed(b"xy");
+        assert!(!isr_steady(&usart, map), "a byte waiting in the port");
+        at(&usart, 200);
+        // `x` is on the wire now, and `y` behind it in the port: the port is
+        // next looked at when `x` lands, which is an event.
+        assert!(isr_steady(&usart, map), "a frame coming in");
+        at(&usart, 400);
+        // `x` landed at 320 and `y` went on the wire behind it.
+        assert_eq!(peek(&usart, map.sr) & SR_RXNE, SR_RXNE);
+        assert!(isr_steady(&usart, map), "the next frame coming in");
+        at(&usart, 500);
+        // `y` ended at 480 with `RDR` still full and waits for room, which
+        // only a read of `RDR` makes: no event, so refused.
+        assert!(!isr_steady(&usart, map), "a frame waiting for room");
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'x'));
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'y'));
+
+        // A held byte: the receiver switched off mid-frame takes the frame
+        // back off the wire, and it starts again on the next look.
+        port.feed(b"z");
+        at(&usart, 510);
+        poke(&usart, map.cr1, map.ue | CR1_TE);
+        assert!(matches!(
+            usart.regs.state.lock().line.rx,
+            Some((_, NO_EVENT, _))
+        ));
+        assert!(!isr_steady(&usart, map), "a held byte");
+
+        // `RDR` is never steady.
+        assert!(!usart.regs.steady_read(map.rdr, 4));
+    }
+
+    #[test]
+    fn an_untimed_status_poll_is_steady_while_the_port_is_empty() {
+        let (usart, port, map) = wired(Variant::F7);
+        enable(&usart, map);
+        assert!(isr_steady(&usart, map));
+        port.feed(b"q");
+        assert!(!isr_steady(&usart, map), "a read would take the byte");
+        tick(&usart);
+        assert_eq!(peek(&usart, map.sr) & SR_RXNE, SR_RXNE);
+        assert!(isr_steady(&usart, map), "taken, and the port empty again");
     }
 
     #[test]
