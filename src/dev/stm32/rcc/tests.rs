@@ -783,7 +783,7 @@ fn a_property_this_class_does_not_know_is_a_typo() {
     let props = Props::new().with("variant", Value::from("l4"));
     assert_eq!(Rcc::new(&props).unwrap().variant(), Variant::L4);
     assert_eq!(Rcc::new(&Props::new()).unwrap().variant(), Variant::F4);
-    assert!(Rcc::new(&Props::new().with("variant", Value::from("h7"))).is_err());
+    assert!(Rcc::new(&Props::new().with("variant", Value::from("h5"))).is_err());
     assert!(Rcc::new(&Props::new().with("readydelay", Value::from(4u64))).is_err());
 
     // A board with a 25 MHz can gets 25 MHz arithmetic.
@@ -2637,4 +2637,219 @@ fn an_rcc_output_may_be_a_link() {
             (ClockOutput::HCLK, String::from("hclk")),
         ]
     );
+}
+
+// -- the H7 (RM0433 §8.7; `stm32h743xx.h`) ------------------------------------
+
+mod h7 {
+    use super::*;
+
+    pub(super) const CR: u64 = 0x00;
+    pub(super) const CFGR: u64 = 0x10;
+    pub(super) const D1CFGR: u64 = 0x18;
+    pub(super) const D2CFGR: u64 = 0x1c;
+    pub(super) const D3CFGR: u64 = 0x20;
+    pub(super) const PLLCKSELR: u64 = 0x28;
+    pub(super) const PLLCFGR: u64 = 0x2c;
+    pub(super) const PLL1DIVR: u64 = 0x30;
+    pub(super) const PLL1FRACR: u64 = 0x34;
+    pub(super) const CIER: u64 = 0x60;
+    pub(super) const CIFR: u64 = 0x64;
+    pub(super) const RSR: u64 = 0xd0;
+    pub(super) const AHB4ENR: u64 = 0xe0;
+    pub(super) const C1_AHB4ENR: u64 = 0x140;
+
+    pub(super) fn rcc() -> Rcc {
+        Rcc::with_config(
+            Variant::H7,
+            Frequencies {
+                hsi: 64_000_000,
+                ..Frequencies::default()
+            },
+            DELAY,
+        )
+    }
+
+    pub(super) fn hz(rcc: &Rcc, out: ClockOutput) -> Rational {
+        rcc.clocks().rate(out)
+    }
+
+    /// Switch `on` on and wait for `rdy`.
+    pub(super) fn start(rcc: &Rcc, on: u32, rdy: u32) {
+        poke(rcc, CR, peek(rcc, CR) | on);
+        tick(rcc, DELAY);
+        assert_ne!(peek(rcc, CR) & rdy, 0, "{rdy:#x} came true");
+    }
+
+    /// What `SystemClock_Config` for a NUCLEO-H743ZI2 does at 480 MHz: the
+    /// 8 MHz HSE, PLL1 M = 1, N = 120, P = 2, Q = 4 — a 960 MHz VCO —
+    /// D1CPRE /1, HPRE /2, every APB /2, then SW = PLL1.
+    pub(super) fn pll_480(rcc: &Rcc) {
+        start(rcc, 1 << 16, 1 << 17);
+        poke(rcc, PLLCKSELR, (1 << 4) | 0b10);
+        // DIVP1EN, DIVQ1EN, DIVR1EN; RGE = 3 (8–16 MHz input), wide VCO.
+        poke(rcc, PLLCFGR, (0b111 << 16) | (0b11 << 2));
+        poke(rcc, PLL1DIVR, (1 << 24) | (3 << 16) | (1 << 9) | 119);
+        start(rcc, 1 << 24, 1 << 25);
+        poke(rcc, D1CFGR, (0b100 << 4) | 0b1000);
+        poke(rcc, D2CFGR, (0b100 << 8) | (0b100 << 4));
+        poke(rcc, D3CFGR, 0b100 << 4);
+        poke(rcc, CFGR, 3);
+        tick(rcc, 1);
+    }
+}
+
+#[test]
+fn an_h7_boots_on_the_64_mhz_hsi_with_both_domains_clocked() {
+    let rcc = h7::rcc();
+    // HSION, HSIRDY, HSIDIVF, D1CKRDY, D2CKRDY.
+    assert_eq!(peek(&rcc, h7::CR), 0xc025);
+    assert_eq!(peek(&rcc, h7::PLLCKSELR), 0x0202_0200);
+    assert_eq!(peek(&rcc, h7::PLL1DIVR), 0x0101_0280);
+    assert_eq!(peek(&rcc, h7::RSR), 0x00fe_0000, "RM0433 Table 65");
+    for out in [
+        ClockOutput::SYSCLK,
+        ClockOutput::CPUCLK,
+        ClockOutput::HCLK,
+        ClockOutput::PCLK1,
+        ClockOutput::PCLK2,
+        ClockOutput::PCLK3,
+        ClockOutput::PCLK4,
+        ClockOutput::TIMCLK1,
+    ] {
+        assert_eq!(h7::hz(&rcc, out), Rational::integer(64_000_000), "{out}");
+    }
+    // The domain-ready bits are the hardware's.
+    poke(&rcc, h7::CR, 1);
+    assert_eq!(peek(&rcc, h7::CR) & 0xc000, 0xc000);
+}
+
+#[test]
+fn an_h7_runs_the_hal_pll_sequence_to_480_mhz() {
+    let rcc = h7::rcc();
+    h7::pll_480(&rcc);
+    assert_eq!((peek(&rcc, h7::CFGR) >> 3) & 0b111, 3, "SWS: PLL1");
+    let mhz = |n: u64| Rational::integer(n * 1_000_000);
+    assert_eq!(h7::hz(&rcc, ClockOutput::SYSCLK), mhz(480));
+    assert_eq!(h7::hz(&rcc, ClockOutput::CPUCLK), mhz(480));
+    assert_eq!(h7::hz(&rcc, ClockOutput::HCLK), mhz(240));
+    for out in [
+        ClockOutput::PCLK1,
+        ClockOutput::PCLK2,
+        ClockOutput::PCLK3,
+        ClockOutput::PCLK4,
+    ] {
+        assert_eq!(h7::hz(&rcc, out), mhz(120), "{out}");
+    }
+    // D2PPREx /2 and TIMPRE clear: the timers run at HCLK.
+    assert_eq!(h7::hz(&rcc, ClockOutput::TIMCLK1), mhz(240));
+    assert_eq!(h7::hz(&rcc, ClockOutput::PLL48), mhz(240), "VCO / Q");
+    // The fraction adds 1/8192 of the reference per step, exactly.
+    poke(&rcc, h7::PLL1FRACR, 4096 << 3);
+    poke(&rcc, h7::PLLCFGR, peek(&rcc, h7::PLLCFGR) | 1);
+    assert_eq!(
+        h7::hz(&rcc, ClockOutput::SYSCLK),
+        Rational::integer(482_000_000)
+    );
+}
+
+#[test]
+fn an_h7_timer_clock_follows_timpre() {
+    let rcc = h7::rcc();
+    // D2PPRE1 /4: HCLK / 4 = 16 MHz on APB1, the timers at 2 × that …
+    poke(&rcc, h7::D2CFGR, 0b101 << 4);
+    let mhz = |n: u64| Rational::integer(n * 1_000_000);
+    assert_eq!(h7::hz(&rcc, ClockOutput::PCLK1), mhz(16));
+    assert_eq!(h7::hz(&rcc, ClockOutput::TIMCLK1), mhz(32));
+    // … and with TIMPRE, HCLK itself up to /4.
+    poke(&rcc, h7::CFGR, 1 << 15);
+    assert_eq!(h7::hz(&rcc, ClockOutput::TIMCLK1), mhz(64));
+    // /8 with TIMPRE: 4 × PCLK1.
+    poke(&rcc, h7::D2CFGR, 0b110 << 4);
+    assert_eq!(h7::hz(&rcc, ClockOutput::TIMCLK1), mhz(32));
+}
+
+#[test]
+fn an_h7_hsi_divider_answers_with_hsidivf() {
+    let rcc = h7::rcc();
+    poke(&rcc, h7::CR, peek(&rcc, h7::CR) | (0b01 << 3));
+    assert_eq!(peek(&rcc, h7::CR) & (1 << 5), 0, "HSIDIVF clears at once");
+    tick(&rcc, 1);
+    assert_ne!(peek(&rcc, h7::CR) & (1 << 5), 0, "and comes back");
+    assert_eq!(
+        h7::hz(&rcc, ClockOutput::SYSCLK),
+        Rational::integer(32_000_000)
+    );
+}
+
+#[test]
+fn an_h7_refuses_a_switch_to_a_source_that_is_not_ready() {
+    let rcc = h7::rcc();
+    poke(&rcc, h7::CFGR, 1);
+    assert_eq!(peek(&rcc, h7::CFGR) & 0x3f, 0, "the CSI is off: refused");
+    h7::start(&rcc, 1 << 7, 1 << 8);
+    poke(&rcc, h7::CFGR, 1);
+    tick(&rcc, 1);
+    assert_eq!(peek(&rcc, h7::CFGR) & 0x3f, (1 << 3) | 1, "SWS = CSI");
+    assert_eq!(
+        h7::hz(&rcc, ClockOutput::SYSCLK),
+        Rational::integer(4_000_000)
+    );
+    // `1xx` is reserved.
+    poke(&rcc, h7::CFGR, 4);
+    assert_eq!(peek(&rcc, h7::CFGR) & 0x7, 1);
+}
+
+#[test]
+fn an_h7_raises_its_ready_flags_in_cifr() {
+    let rcc = h7::rcc();
+    // PLL1RDYIE (6).
+    poke(&rcc, h7::CIER, 1 << 6);
+    poke(&rcc, h7::PLLCKSELR, 4 << 4); // the HSI, DIVM1 = 4
+    h7::start(&rcc, 1 << 24, 1 << 25);
+    assert_eq!(peek(&rcc, h7::CIFR), 1 << 6);
+}
+
+#[test]
+fn an_h7_gate_bank_answers_at_both_offsets_and_rsr_clears_with_rmvf() {
+    let rcc = h7::rcc();
+    poke(&rcc, h7::C1_AHB4ENR, 1);
+    assert_eq!(peek(&rcc, h7::AHB4ENR), 1, "RCC_C1_AHB4ENR is RCC_AHB4ENR");
+    assert_eq!(rcc.gate("ahb4en", 0), Some(true));
+    poke(&rcc, h7::AHB4ENR, 1 << 3);
+    assert_eq!(peek(&rcc, h7::C1_AHB4ENR), 1 << 3);
+    // The flags are read-only; RMVF (16) clears them, and reads zero.
+    poke(&rcc, h7::RSR, 0);
+    assert_eq!(peek(&rcc, h7::RSR), 0x00fe_0000);
+    poke(&rcc, h7::RSR + 0x60, 1 << 16);
+    assert_eq!(peek(&rcc, h7::RSR), 0);
+}
+
+#[test]
+fn an_h7_snapshot_round_trips_to_identical_state() {
+    let saved = h7::rcc();
+    h7::pll_480(&saved);
+    poke(&saved, h7::CR, peek(&saved, h7::CR) | (1 << 28)); // PLL3 starting
+    let mut shape = MachineShape::new();
+    shape.add_device("rcc", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("rcc", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let restored = h7::rcc();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("rcc", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    let held = *saved.regs.state.lock();
+    assert_eq!(held, *restored.regs.state.lock());
+    assert_eq!(
+        restored.clocks().rate(ClockOutput::CPUCLK),
+        Rational::integer(480_000_000)
+    );
+    tick(&restored, DELAY);
+    assert_ne!(peek(&restored, h7::CR) & (1 << 29), 0, "PLL3RDY");
 }

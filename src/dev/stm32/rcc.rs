@@ -336,6 +336,78 @@
 //!   `RMVF` at 23.
 //! * `HSIKERDIV`, `CCIPR` and the MCO selectors are storage: the kernel-clock
 //!   muxes they feed have no consumer here.
+//! # The H7 variant
+//!
+//! `variant = "h7"` is RM0433's map for the STM32H742/743/750/753: three
+//! clock domains, three PLLs, and a core clock that is not `HCLK`.
+//!
+//! * It boots on the **HSI at 64 MHz** (write `hsi = 64000000`, the default
+//!   for this variant), divided by `CR.HSIDIV[4:3]` (÷1, ÷2, ÷4, ÷8).
+//!   `CR` comes up `0xC025` — `HSION`, `HSIRDY`, `HSIDIVF`, and `D1CKRDY`
+//!   and `D2CKRDY`, which are hardware-owned and read 1 because both domains
+//!   are running; the manual's `0x0000_0001` is the value before the HSI is
+//!   ready (§8.7.2). A write that changes `HSIDIV` clears `HSIDIVF`, which
+//!   comes back one tick later ("HSIDIVF will go immediately to '0' when
+//!   HSIDIV value is changed").
+//! * `CFGR.SW[2:0]`/`SWS[5:3]` — **three bits each, at different places from
+//!   every other family** — select HSI (0), CSI (1, an internal 4 MHz RC),
+//!   HSE (2) or PLL1's P output (3); the rest are refused.
+//! * The domains: `D1CFGR.D1CPRE[11:8]` divides `SYSCLK` into the CPU clock,
+//!   [`ClockOutput::CPUCLK`] (`sys_d1cpre_ck`); `D1CFGR.HPRE[3:0]` divides that
+//!   into [`ClockOutput::HCLK`], the AXI and AHB clock; `D1PPRE[6:4]` gives
+//!   APB3 ([`ClockOutput::PCLK3`]), `D2CFGR.D2PPRE1[6:4]`/`D2PPRE2[10:8]`
+//!   APB1 and APB2, and `D3CFGR.D3PPRE[6:4]` APB4 ([`ClockOutput::PCLK4`]).
+//!   `D1CPRE` and `HPRE` use the `HPRE` table, the four APB fields the `PPRE`
+//!   one (§8.7.8–§8.7.10). A board gives the core `cpuclk`, not `hclk`.
+//! * The timer clocks follow `CFGR.TIMPRE` (§8.7.7, Table 57): with it clear
+//!   they are `HCLK` when `D2PPREx` divides by 1 or 2 and `2 × PCLKx`
+//!   otherwise; with it set, `HCLK` up to ÷4 and `4 × PCLKx` beyond.
+//! * PLL1 is `src / DIVM1 × (DIVN1 + 1 + FRACN1 / 8192)`, with
+//!   `PLLCKSELR.PLLSRC[1:0]` (HSI, CSI, HSE, none) and `DIVM1[9:4]` — zero
+//!   is "prescaler disabled", and the PLL gives nothing — and `PLL1DIVR`'s
+//!   `DIVN1[8:0]`, `DIVP1[15:9]`, `DIVQ1[22:16]` each "value + 1"; the
+//!   fraction only while `PLLCFGR.PLL1FRACEN` stands, `P` and `Q` only behind
+//!   `DIVP1EN`/`DIVQ1EN` (§8.7.11–§8.7.14). PLL1's `Q` is
+//!   [`ClockOutput::PLL48`]. PLL2 and PLL3 answer their ready bits and drive
+//!   no output.
+//! * Nine ready bits: HSI, CSI, HSI48, HSE and PLL1–3 in `CR`; LSE in `BDCR`
+//!   (`+0x70`, the F4's layout); LSI in `CSR` (`+0x74`). `CIER`/`CIFR`/`CICR`
+//!   at `+0x60`/`+0x64`/`+0x68` carry them at `LSIRDY` 0 … `PLL3RDY` 8.
+//! * The reset flags are in **`RSR`** at `+0xD0`, `RMVF` at 16: `cpurst`…
+//!   none of the domain resets is an input here; `borrst` (21), `pinrst`
+//!   (22), `porrst` (23), `sftrst` (24), `iwdgrst` (26), `wwdgrst` (28) and
+//!   `lpwrrst` (30) are, and `RSR` comes up `0x00FE_0000` (Table 65).
+//! * Gate banks, with the APB1 halves as the L4's are and two new prefixes
+//!   for the D3 domain's buses:
+//!
+//!   | enable pin | register | reset pin | register |
+//!   | --- | --- | --- | --- |
+//!   | `ahb3en<n>` | `AHB3ENR` `+0xd4` | `ahb3rst<n>` | `AHB3RSTR` `+0x7c` |
+//!   | `ahb1en<n>` | `AHB1ENR` `+0xd8` | `ahb1rst<n>` | `AHB1RSTR` `+0x80` |
+//!   | `ahb2en<n>` | `AHB2ENR` `+0xdc` | `ahb2rst<n>` | `AHB2RSTR` `+0x84` |
+//!   | `ahb4en<n>` | `AHB4ENR` `+0xe0` | `ahb4rst<n>` | `AHB4RSTR` `+0x88` |
+//!   | `apb3en<n>` | `APB3ENR` `+0xe4` | `apb3rst<n>` | `APB3RSTR` `+0x8c` |
+//!   | `apb1en<n>` | `APB1LENR` `+0xe8` | `apb1rst<n>` | `APB1LRSTR` `+0x90` |
+//!   | `apb1enb<n>` | `APB1HENR` `+0xec` | `apb1rstb<n>` | `APB1HRSTR` `+0x94` |
+//!   | `apb2en<n>` | `APB2ENR` `+0xf0` | `apb2rst<n>` | `APB2RSTR` `+0x98` |
+//!   | `apb4en<n>` | `APB4ENR` `+0xf4` | `apb4rst<n>` | `APB4RSTR` `+0x9c` |
+//!
+//!   `RCC_C1_RSR` … `RCC_C1_APB4LPENR` at `+0x130`–`+0x17C` are the same
+//!   registers again (§8.7.1, "the control of PERxEN and PERxLPEN bits can
+//!   be performed at two different address offset"), so the window is
+//!   `0x180` bytes and an access there lands `0x60` lower.
+//! * Not modelled on an H7: the kernel clock selections (`D1CCIPR`,
+//!   `D2CCIP1R`, `D2CCIP2R`, `D3CCIPR`), `CRRCR`, the calibration registers'
+//!   factory values (`HSICFGR` and `CSICFGR` reset with their trims at
+//!   mid-scale and the calibration fields zero), `GCR`, `D3AMR`, the MCO
+//!   outputs, `HSEBYP`'s write rule and the rules that keep `HSION`, `CSION`
+//!   and `HSEON` from being cleared under the system clock: they are
+//!   storage. The `xxxENR` and `xxxLPENR` words reset to zero, as the U5's
+//!   do and for the same reason.
+//!
+//! The H7 map is from ST **RM0433** Rev 9 §8.7 (every register above, its
+//! bits and its reset value) and ST's CMSIS header `stm32h743xx.h`
+//! (`RCC_TypeDef`, `RCC_*_Pos`; Apache-2.0), which agree.
 //!
 //! # Known deviations
 //!
@@ -506,9 +578,16 @@ impl ClockOutput {
     /// A WB's shared AHB4 and flash clock, `HCLK4`: `SYSCLK /
     /// EXTCFGR.SHDHPRE`. Zero on every other family.
     pub const HCLK4: ClockOutput = ClockOutput(10);
+    /// An H7's CPU clock, `sys_d1cpre_ck`: `SYSCLK / D1CFGR.D1CPRE`, which
+    /// `HPRE` then divides into `HCLK`. Zero on every other family, whose
+    /// core runs on `HCLK`.
+    pub const CPUCLK: ClockOutput = ClockOutput(11);
+    /// An H7's APB4 clock, the D3 domain's: `HCLK / D3CFGR.D3PPRE`. Zero on
+    /// every other family.
+    pub const PCLK4: ClockOutput = ClockOutput(12);
 
     /// How many outputs there are, which is the width of a [`Clocks`] table.
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 13;
 
     /// The name this output is known by, for a diagnostic.
     #[must_use]
@@ -525,6 +604,8 @@ impl ClockOutput {
             ClockOutput::PCLK3 => "pclk3",
             ClockOutput::HCLK2 => "hclk2",
             ClockOutput::HCLK4 => "hclk4",
+            ClockOutput::CPUCLK => "cpuclk",
+            ClockOutput::PCLK4 => "pclk4",
             _ => return None,
         })
     }
@@ -548,21 +629,30 @@ impl fmt::Display for ClockOutput {
 /// every output against something already settled.
 pub const OUTPUT_TREE: &[(ClockOutput, &str)] = &[
     (ClockOutput::SYSCLK, "sysclk"),
+    (ClockOutput::CPUCLK, "cpuclk"),
     (ClockOutput::HCLK, "hclk"),
     (ClockOutput::PCLK1, "pclk1"),
     (ClockOutput::PCLK2, "pclk2"),
     (ClockOutput::TIMCLK1, "timclk1"),
     (ClockOutput::TIMCLK2, "timclk2"),
     (ClockOutput::PCLK3, "pclk3"),
+    (ClockOutput::PCLK4, "pclk4"),
     (ClockOutput::HCLK2, "hclk2"),
     (ClockOutput::HCLK4, "hclk4"),
 ];
 
 /// Which output `out` hangs off, or `None` when it hangs off the crystal.
+///
+/// `HCLK` hangs off the CPU clock, which only an H7 has: a board of any
+/// other family names no `cpuclk`, and `drive_domains` walks past an output
+/// nobody named to the next one up, which is `SYSCLK` as it always was.
 fn parent_output(out: ClockOutput) -> Option<ClockOutput> {
     Some(match out {
-        ClockOutput::HCLK | ClockOutput::HCLK2 | ClockOutput::HCLK4 => ClockOutput::SYSCLK,
-        ClockOutput::PCLK1 | ClockOutput::PCLK2 | ClockOutput::PCLK3 => ClockOutput::HCLK,
+        ClockOutput::HCLK => ClockOutput::CPUCLK,
+        ClockOutput::CPUCLK | ClockOutput::HCLK2 | ClockOutput::HCLK4 => ClockOutput::SYSCLK,
+        ClockOutput::PCLK1 | ClockOutput::PCLK2 | ClockOutput::PCLK3 | ClockOutput::PCLK4 => {
+            ClockOutput::HCLK
+        }
         ClockOutput::TIMCLK1 => ClockOutput::PCLK1,
         ClockOutput::TIMCLK2 => ClockOutput::PCLK2,
         _ => return None,
@@ -671,6 +761,10 @@ pub enum Variant {
     /// banks `IOPENR`/`AHBENR`/`APBENR1`/`APBENR2`, and the RTC and LSE
     /// controls in `CSR1` where the other families have `BDCR`.
     C0,
+    /// RM0433's STM32H742/743/750/753 map: three domains' prescalers, three
+    /// PLLs behind `PLLCKSELR`, a three-bit `SW`, the reset flags in `RSR`,
+    /// and the `C1_` alias of the gate banks at `+0x130`.
+    H7,
 }
 
 impl Variant {
@@ -685,6 +779,31 @@ impl Variant {
             Variant::U5 => "u5",
             Variant::WB => "wb",
             Variant::C0 => "c0",
+            Variant::H7 => "h7",
+        }
+    }
+
+    /// `CFGR.SW`'s mask and where `SWS` starts: two bits and bit 2 on every
+    /// family but the C0 and the H7, whose `SW[2:0]` and `SWS[5:3]` are three
+    /// (`RCC_CFGR_SW_Pos`, `RCC_CFGR_SWS_Pos` in `stm32c011xx.h` and
+    /// `stm32h743xx.h`).
+    fn sw(self) -> (u32, u32) {
+        match self {
+            Variant::H7 | Variant::C0 => (0b111, 3),
+            _ => (0b11, 2),
+        }
+    }
+
+    /// The reset flags of the layout's `CSR` (`RSR` on an H7): the bits only
+    /// a reset cause sets and only `RMVF` clears.
+    fn reset_flags(self) -> u32 {
+        match self {
+            // `CPURSTF` 17, bit 18 (reserved, and set in the reset value
+            // the flags share), `D1RSTF` 19, `D2RSTF` 20, `BORRSTF` … `SFTRSTF`
+            // 21–24, `IWDG1RSTF` 26, `WWDG1RSTF` 28, `LPWRRSTF` 30
+            // (`RCC_RSR_*_Pos`).
+            Variant::H7 => 0x55fe_0000,
+            _ => 0xff00_0000 & !(1 << self.layout().rmvf),
         }
     }
 
@@ -707,6 +826,8 @@ impl Variant {
             // Through `CSR2` at `+0x60` (RM0490 Table 31; ST CMSIS
             // `stm32c011xx.h`, `RCC_TypeDef`).
             Variant::C0 => 0x64,
+            // Through `RCC_C1_APB4LPENR` at `+0x17c` (RM0433 §8.7.1).
+            Variant::H7 => 0x180,
         }
     }
 
@@ -719,6 +840,7 @@ impl Variant {
             Variant::U5 => &U5,
             Variant::WB => &WB,
             Variant::C0 => &C0,
+            Variant::H7 => &H7,
         }
     }
 
@@ -732,6 +854,7 @@ impl Variant {
             // (`RCC_CSR_OBLRSTF_Pos` … `RCC_CSR_LPWRRSTF_Pos`).
             Variant::U5 | Variant::WB => U5_CAUSES,
             Variant::C0 => C0_CAUSES,
+            Variant::H7 => H7_CAUSES,
         }
     }
 }
@@ -757,6 +880,9 @@ enum Osc {
     Lse,
     /// The internal low-speed RC — a WB's `LSI1` and `LSI2` both.
     Lsi,
+    /// An H7's 4 MHz low-power internal RC, which can be the system clock
+    /// and a PLL's reference.
+    Csi,
 }
 
 /// An `xxxON`/`xxxRDY` pair and what it switches on.
@@ -968,6 +1094,10 @@ const ALL_BANKS: &[&str] = &[
     "ahb2en",
     "ahb2enb",
     "ahb3en",
+    "ahb4en",
+    "apb4en",
+    "ahb4rst",
+    "apb4rst",
     "apb1en",
     "apb1enb",
     "apb2en",
@@ -1812,8 +1942,6 @@ const C0_CSR1: u64 = 0x5c;
 const C0_CSR2: u64 = 0x60;
 /// `CR.HSIDIV[13:11]`: `HSISYS = HSI48 / 2^HSIDIV` (RM0490 §6.4.1).
 const C0_CR_HSIDIV_SHIFT: u32 = 11;
-/// Where `CFGR.SWS` sits on a C0: three bits at `[5:3]`, not two at `[3:2]`.
-const C0_CFGR_SWS: u32 = 0x7 << 3;
 
 /// The flag bits a C0's `CIFR` has: `LSIRDYF` 0, `LSERDYF` 1, `HSIRDYF` 3,
 /// `HSERDYF` 4, `CSSF` 8, `LSECSSF` 9 (`RCC_CIFR_*` in `stm32c011xx.h`).
@@ -1917,6 +2045,159 @@ static C0: Layout = Layout {
 // ---------------------------------------------------------------------------
 // The declared source frequencies
 // ---------------------------------------------------------------------------
+
+// -- the H7 map (RM0433 §8.7; ST CMSIS `stm32h743xx.h`, `RCC_TypeDef`) --------
+
+/// `RCC_CR` on an H7.
+const H7_CR: u64 = 0x00;
+/// `RCC_CFGR`: `SW[2:0]`, `SWS[5:3]`, `RTCPRE[13:8]`, `TIMPRE[15]`.
+const H7_CFGR: u64 = 0x10;
+/// `RCC_D1CFGR`: `HPRE[3:0]`, `D1PPRE[6:4]`, `D1CPRE[11:8]`.
+const H7_D1CFGR: u64 = 0x18;
+/// `RCC_D2CFGR`: `D2PPRE1[6:4]`, `D2PPRE2[10:8]`.
+const H7_D2CFGR: u64 = 0x1c;
+/// `RCC_D3CFGR`: `D3PPRE[6:4]`.
+const H7_D3CFGR: u64 = 0x20;
+/// `RCC_PLLCKSELR`: `PLLSRC[1:0]`, `DIVM1[9:4]`, `DIVM2[17:12]`,
+/// `DIVM3[25:20]`.
+const H7_PLLCKSELR: u64 = 0x28;
+/// `RCC_PLLCFGR`: per PLL, `FRACEN`, `VCOSEL`, `RGE`; `DIVP1EN` 16,
+/// `DIVQ1EN` 17, `DIVR1EN` 18.
+const H7_PLLCFGR: u64 = 0x2c;
+/// `RCC_PLL1DIVR`.
+const H7_PLL1DIVR: u64 = 0x30;
+/// `RCC_PLL1FRACR`: `FRACN1[15:3]`.
+const H7_PLL1FRACR: u64 = 0x34;
+/// `RCC_RSR`, the reset flags.
+const H7_RSR: u64 = 0xd0;
+/// Where the `C1_` aliases start, and how far below them their registers
+/// are.
+const H7_C1_BASE: u64 = 0x130;
+const H7_C1_SHIFT: u64 = 0x60;
+
+/// `CR.HSIDIV[4:3]`.
+const H7_CR_HSIDIV: u32 = 0b11 << 3;
+/// `CR.HSIDIVF`: the divider has taken effect.
+const H7_CR_HSIDIVF: u32 = 1 << 5;
+/// `CR.D1CKRDY` and `D2CKRDY`: both domains are clocked.
+const H7_CR_DXCKRDY: u32 = (1 << 14) | (1 << 15);
+
+/// The CSI's rate: "CSI … 4 MHz" (RM0433 §8.5.2).
+const H7_CSI_HZ: u64 = 4_000_000;
+
+/// The HSI's rate on an H7 before `HSIDIV` (§8.7.2: "00: Division by 1,
+/// hsi(_ker)_ck = 64 MHz").
+const H7_HSI_HZ: u64 = 64_000_000;
+
+static H7_ENABLE: &[Bank] = &[
+    bank("ahb3en", 0xd4),
+    bank("ahb1en", 0xd8),
+    bank("ahb2en", 0xdc),
+    bank("ahb4en", 0xe0),
+    bank("apb3en", 0xe4),
+    bank("apb1en", 0xe8),
+    bank("apb1enb", 0xec),
+    bank("apb2en", 0xf0),
+    bank("apb4en", 0xf4),
+];
+
+static H7_RESET_BANKS: &[Bank] = &[
+    bank("ahb3rst", 0x7c),
+    bank("ahb1rst", 0x80),
+    bank("ahb2rst", 0x84),
+    bank("ahb4rst", 0x88),
+    bank("apb3rst", 0x8c),
+    bank("apb1rst", 0x90),
+    bank("apb1rstb", 0x94),
+    bank("apb2rst", 0x98),
+    bank("apb4rst", 0x9c),
+];
+
+/// `RCC_CR_*ON`/`*RDY` and `RCC_CIFR_*RDYF` in `stm32h743xx.h`.
+static H7_READY: &[ReadyBit] = &[
+    ready(H7_CR, 0, 2, 2, Osc::Hsi),
+    ready(H7_CR, 7, 8, 4, Osc::Csi),
+    ready(H7_CR, 12, 13, 5, Osc::Aux),
+    ready(H7_CR, 16, 17, 3, Osc::Hse),
+    ready(H7_CR, 24, 25, 6, Osc::Pll),
+    ready(H7_CR, 26, 27, 7, Osc::Aux),
+    ready(H7_CR, 28, 29, 8, Osc::Aux),
+    ready(0x70, 0, 1, 1, Osc::Lse),
+    ready(0x74, 0, 1, 0, Osc::Lsi),
+];
+
+static H7_RESET_VALUES: &[(u64, u32)] = &[
+    // `HSION`, `HSIRDY`, `HSIDIVF`, `D1CKRDY`, `D2CKRDY`: see the module
+    // notes on the manual's `0x0000_0001`.
+    (H7_CR, 0x0000_c025),
+    // `HSICFGR`: `HSITRIM` at its mid-scale 0x40 (§8.7.4, "0x4000 0xxx"),
+    // `HSICAL` zero.
+    (0x04, 0x4000_0000),
+    // `CSICFGR`: `CSITRIM` 0x20 (§8.7.6, "0x2000 00xx").
+    (0x0c, 0x2000_0000),
+    // `PLLCKSELR`: every `DIVMx` = 32, the source the HSI (§8.7.11).
+    (H7_PLLCKSELR, 0x0202_0200),
+    // `PLLCFGR`: every `DIVxyEN` set (§8.7.12).
+    (H7_PLLCFGR, 0x01ff_0000),
+    // `PLLxDIVR`: N = 129, P = Q = R = 2 (§8.7.13, §8.7.15, §8.7.17).
+    (H7_PLL1DIVR, 0x0101_0280),
+    (0x38, 0x0101_0280),
+    (0x40, 0x0101_0280),
+    // `RSR`: "0x00FE 0000", reset by power-on only (Table 65).
+    (H7_RSR, 0x00fe_0000),
+];
+
+static H7_CAUSES: &[ResetCause] = &[
+    ResetCause {
+        pin: "borrst",
+        bit: 21,
+    },
+    ResetCause {
+        pin: "pinrst",
+        bit: 22,
+    },
+    ResetCause {
+        pin: "porrst",
+        bit: 23,
+    },
+    ResetCause {
+        pin: "sftrst",
+        bit: 24,
+    },
+    ResetCause {
+        pin: "iwdgrst",
+        bit: 26,
+    },
+    ResetCause {
+        pin: "wwdgrst",
+        bit: 28,
+    },
+    ResetCause {
+        pin: "lpwrrst",
+        bit: 30,
+    },
+];
+
+static H7: Layout = Layout {
+    cr: H7_CR,
+    cfgr: H7_CFGR,
+    pllcfgr: H7_PLLCFGR,
+    bdcr: 0x70,
+    // The reset flags: `RSR`, not `CSR`, which on an H7 holds the LSI only.
+    csr: H7_RSR,
+    rmvf: 16,
+    enable: H7_ENABLE,
+    reset: H7_RESET_BANKS,
+    ready: H7_READY,
+    interrupts: Interrupts::Three {
+        cier: 0x60,
+        cifr: 0x64,
+        cicr: 0x68,
+        // `LSIRDYF` … `PLL3RDYF` in [8:0], `LSECSSF` 9, `HSECSSF` 10.
+        flags: 0x7ff,
+    },
+    reset_values: H7_RESET_VALUES,
+};
 
 /// What the board says its oscillators run at.
 ///
@@ -2199,13 +2480,9 @@ impl Registers {
                 fired = true;
                 state.switch_at = NO_DEADLINE;
                 let sws = state.switch_to;
-                let c0 = self.variant == Variant::C0;
+                let (mask, shift) = self.variant.sw();
                 let cfgr = state.word_mut(self.layout.cfgr);
-                *cfgr = if c0 {
-                    (*cfgr & !C0_CFGR_SWS) | (sws << 3)
-                } else {
-                    (*cfgr & !0b1100) | (sws << 2)
-                };
+                *cfgr = (*cfgr & !(mask << shift)) | (sws << shift);
             }
             if state.presc_at <= tick {
                 // "Set by hardware when the prescaler value is applied": every
@@ -2213,8 +2490,13 @@ impl Registers {
                 // that was never cleared changes nothing.
                 fired = true;
                 state.presc_at = NO_DEADLINE;
-                *state.word_mut(WB_CFGR) |= WB_CFGR_FLAGS;
-                *state.word_mut(WB_EXTCFGR) |= WB_EXTCFGR_FLAGS;
+                if self.variant == Variant::H7 {
+                    // The HSI divider has the new ratio.
+                    *state.word_mut(H7_CR) |= H7_CR_HSIDIVF;
+                } else {
+                    *state.word_mut(WB_CFGR) |= WB_CFGR_FLAGS;
+                    *state.word_mut(WB_EXTCFGR) |= WB_EXTCFGR_FLAGS;
+                }
             }
             self.republish(&state);
         }
@@ -2317,7 +2599,12 @@ impl Registers {
             return Rational::integer(0);
         }
         Rational::integer(match osc {
+            // An H7's HSI goes through `HSIDIV` before anything sees it.
+            Osc::Hsi if self.variant == Variant::H7 => {
+                self.freq.hsi >> ((state.word(H7_CR) & H7_CR_HSIDIV) >> 3)
+            }
             Osc::Hsi => self.freq.hsi,
+            Osc::Csi => H7_CSI_HZ,
             Osc::Hse => self.freq.hse,
             Osc::Lse => self.freq.lse,
             Osc::Lsi => self.freq.lsi,
@@ -2489,6 +2776,50 @@ impl Registers {
             }
             // A C0 has no PLL (RM0490 §6.2).
             Variant::C0 => (zero, zero),
+            Variant::H7 => {
+                // RM0433 §8.7.11–§8.7.14: PLLSRC[1:0] 00 HSI, 01 CSI, 10 HSE,
+                // 11 none; DIVM1[9:4], zero "prescaler disabled"; DIVN1[8:0]
+                // (× N+1) plus FRACN1[15:3] / 2^13 behind PLL1FRACEN[0];
+                // DIVP1[15:9] and DIVQ1[22:16] (÷ x+1) behind DIVP1EN[16] and
+                // DIVQ1EN[17].
+                let cksel = state.word(H7_PLLCKSELR);
+                let src = match cksel & 0x3 {
+                    0 => Osc::Hsi,
+                    1 => Osc::Csi,
+                    2 => Osc::Hse,
+                    _ => return (zero, zero),
+                };
+                let m = u64::from((cksel >> 4) & 0x3f);
+                if m == 0 {
+                    return (zero, zero);
+                }
+                let divr = state.word(H7_PLL1DIVR);
+                let n = u64::from(divr & 0x1ff) + 1;
+                let p = u64::from((divr >> 9) & 0x7f) + 1;
+                let q = u64::from((divr >> 16) & 0x7f) + 1;
+                let frac = if cfg & 1 != 0 {
+                    u64::from((state.word(H7_PLL1FRACR) >> 3) & 0x1fff)
+                } else {
+                    0
+                };
+                let Some(vco) = self
+                    .source_hz(state, src)
+                    .checked_scale(n * 8192 + frac, m * 8192)
+                else {
+                    return (zero, zero);
+                };
+                let sys = if cfg & (1 << 16) != 0 {
+                    vco.checked_scale(1, p).unwrap_or(zero)
+                } else {
+                    zero
+                };
+                let out48 = if cfg & (1 << 17) != 0 {
+                    vco.checked_scale(1, q).unwrap_or(zero)
+                } else {
+                    zero
+                };
+                (sys, out48)
+            }
         }
     }
 
@@ -2523,6 +2854,18 @@ impl Registers {
                         .unwrap_or(zero)
                 }
             }
+            // An H7 divides it by `CFGR.RTCPRE[13:8]`, and "0 or 1: no
+            // clock" (RM0433 §8.7.7) as on an F4.
+            (3, Variant::H7) => {
+                let pre = u64::from((state.word(H7_CFGR) >> 8) & 0x3f);
+                if pre < 2 {
+                    zero
+                } else {
+                    self.source_hz(state, Osc::Hse)
+                        .checked_scale(1, pre)
+                        .unwrap_or(zero)
+                }
+            }
             // A C0's `CSR1.RTCSEL` = 11 is "HSE clock divided by 32" too
             // (RM0490 §6.4.22).
             (3, Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB | Variant::C0) => self
@@ -2541,11 +2884,8 @@ impl Registers {
         // `SWS`, not `SW`: what the system is *running on* is what the
         // hardware answers with, and the two differ for one tick after a
         // switch.
-        let sws = if self.variant == Variant::C0 {
-            (cfgr >> 3) & 0x7
-        } else {
-            (cfgr >> 2) & 0x3
-        };
+        let (sw_mask, sws_shift) = self.variant.sw();
+        let sws = (cfgr >> sws_shift) & sw_mask;
         let sysclk = match (self.variant, sws) {
             // RM0490 §6.4.3: 000 HSISYS — HSI48 divided by `CR.HSIDIV` —
             // 001 HSE, 011 LSI, 100 LSE.
@@ -2558,6 +2898,11 @@ impl Registers {
             (Variant::C0, 1) => self.source_hz(state, Osc::Hse),
             (Variant::C0, 3) => self.source_hz(state, Osc::Lsi),
             (Variant::C0, 4) => self.source_hz(state, Osc::Lse),
+            // RM0433 §8.7.7: 000 HSI, 001 CSI, 010 HSE, 011 PLL1.
+            (Variant::H7, 0) => self.source_hz(state, Osc::Hsi),
+            (Variant::H7, 1) => self.source_hz(state, Osc::Csi),
+            (Variant::H7, 2) => self.source_hz(state, Osc::Hse),
+            (Variant::H7, 3) => pll_sys,
             // RM0090 §7.3.3: 00 HSI, 01 HSE, 10 PLL.
             (Variant::F4 | Variant::F2, 0) => self.source_hz(state, Osc::Hsi),
             (Variant::F4 | Variant::F2, 1) => self.source_hz(state, Osc::Hse),
@@ -2576,6 +2921,9 @@ impl Registers {
             (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 3) => pll_sys,
             _ => zero,
         };
+        if self.variant == Variant::H7 {
+            return self.rates_h7(state, sysclk, pll48);
+        }
 
         let (hpre, ppre1, ppre2, ppre3) = match self.variant {
             // RM0090 §7.3.3: HPRE[7:4], PPRE1[12:10], PPRE2[15:13].
@@ -2605,6 +2953,8 @@ impl Registers {
                 let ppre = (cfgr >> 12) & 0x7;
                 ((cfgr >> 8) & 0xf, ppre, ppre, 0)
             }
+            // Never reached: `rates_h7` answered above.
+            Variant::H7 => (0, 0, 0, 0),
         };
 
         let ahb_div = |field: u32| {
@@ -2658,6 +3008,51 @@ impl Registers {
         out[usize::from(ClockOutput::PCLK3.0)] = pclk3;
         out[usize::from(ClockOutput::HCLK2.0)] = hclk2;
         out[usize::from(ClockOutput::HCLK4.0)] = hclk4;
+        out
+    }
+
+    /// An H7's tree below `SYSCLK`: the three domains' prescalers and the
+    /// `TIMPRE` rule (RM0433 §8.7.7–§8.7.10, Table 57). See the module notes.
+    fn rates_h7(
+        &self,
+        state: &State,
+        sysclk: Rational,
+        pll48: Rational,
+    ) -> [Rational; ClockOutput::COUNT] {
+        let zero = Rational::integer(0);
+        let d1 = state.word(H7_D1CFGR);
+        let d2 = state.word(H7_D2CFGR);
+        let d3 = state.word(H7_D3CFGR);
+        let div = |clock: Rational, by: u64| clock.checked_scale(1, by).unwrap_or(zero);
+        let cpuclk = div(sysclk, hpre_div((d1 >> 8) & 0xf));
+        let hclk = div(cpuclk, hpre_div(d1 & 0xf));
+        let (ppre1, ppre2) = (ppre_div((d2 >> 4) & 0x7), ppre_div((d2 >> 8) & 0x7));
+        let pclk1 = div(hclk, ppre1);
+        let pclk2 = div(hclk, ppre2);
+        // "0: … equal to rcc_hclk1 if D2PPREx is corresponding to division
+        // by 1 or 2, else it is equal to 2 x Frcc_pclkx_d2; 1: … by 1, 2 or
+        // 4, else … 4 x Frcc_pclkx_d2" (§8.7.7).
+        let timpre = state.word(H7_CFGR) & (1 << 15) != 0;
+        let timer = |pclk: Rational, ppre: u64| {
+            let (up_to, times) = if timpre { (4, 4) } else { (2, 2) };
+            if ppre <= up_to {
+                hclk
+            } else {
+                pclk.checked_scale(times, 1).unwrap_or(zero)
+            }
+        };
+        let mut out = [zero; ClockOutput::COUNT];
+        out[usize::from(ClockOutput::SYSCLK.0)] = sysclk;
+        out[usize::from(ClockOutput::CPUCLK.0)] = cpuclk;
+        out[usize::from(ClockOutput::HCLK.0)] = hclk;
+        out[usize::from(ClockOutput::PCLK1.0)] = pclk1;
+        out[usize::from(ClockOutput::PCLK2.0)] = pclk2;
+        out[usize::from(ClockOutput::TIMCLK1.0)] = timer(pclk1, ppre1);
+        out[usize::from(ClockOutput::TIMCLK2.0)] = timer(pclk2, ppre2);
+        out[usize::from(ClockOutput::RTCCLK.0)] = self.rtc_hz(state);
+        out[usize::from(ClockOutput::PLL48.0)] = pll48;
+        out[usize::from(ClockOutput::PCLK3.0)] = div(hclk, ppre_div((d1 >> 4) & 0x7));
+        out[usize::from(ClockOutput::PCLK4.0)] = div(hclk, ppre_div((d3 >> 4) & 0x7));
         out
     }
 
@@ -2828,15 +3223,15 @@ impl Registers {
         }
         if offset == self.layout.cfgr {
             // `SWS` answers `SW`; it is never written.
-            mask |= if self.variant == Variant::C0 {
-                C0_CFGR_SWS
-            } else {
-                0b1100
-            };
+            let (sw_mask, sws_shift) = self.variant.sw();
+            mask |= sw_mask << sws_shift;
         }
         if offset == self.layout.csr {
             // The reset flags, which only `RMVF` clears.
-            mask |= 0xff00_0000 & !(1 << self.layout.rmvf);
+            mask |= self.variant.reset_flags();
+        }
+        if self.variant == Variant::H7 && offset == H7_CR {
+            mask |= H7_CR_HSIDIVF | H7_CR_DXCKRDY;
         }
         if self.variant == Variant::WB {
             mask |= match offset {
@@ -2851,7 +3246,19 @@ impl Registers {
         mask
     }
 
+    /// Where an access to `offset` lands: on an H7, the `C1_` aliases at
+    /// `+0x130` are the registers `0x60` below them; everywhere else,
+    /// itself.
+    fn alias(&self, offset: u64) -> u64 {
+        if self.variant == Variant::H7 && offset >= H7_C1_BASE {
+            offset - H7_C1_SHIFT
+        } else {
+            offset
+        }
+    }
+
     fn read_register(&self, offset: u64) -> u32 {
+        let offset = self.alias(offset);
         let state = self.state.lock();
         if let Some(value) = self.layout.interrupts.read(&state, offset) {
             return value;
@@ -2878,6 +3285,7 @@ impl Registers {
     /// The critical section ends before any wire moves and before the rate
     /// table is published, which is the re-entrancy contract in one function.
     fn write_register(&self, offset: u64, value: u32) {
+        let offset = self.alias(offset);
         {
             let mut state = self.state.lock();
             let before = state.word(offset);
@@ -2896,7 +3304,7 @@ impl Registers {
 
             if offset == self.layout.csr && value & (1 << self.layout.rmvf) != 0 {
                 // "RMVF: remove reset flag … cleared by software by writing 1."
-                *state.word_mut(offset) &= !0xff00_0000;
+                *state.word_mut(offset) &= !(self.variant.reset_flags() | 1 << self.layout.rmvf);
             }
 
             self.arm_ready_bits(&mut state, offset, before);
@@ -2906,6 +3314,16 @@ impl Registers {
             }
             if self.variant == Variant::WB {
                 self.write_wb(&mut state, offset, before);
+            }
+            if self.variant == Variant::H7
+                && offset == H7_CR
+                && (before ^ value) & H7_CR_HSIDIV != 0
+            {
+                // "HSIDIVF will go immediately to '0' when HSIDIV value is
+                // changed, and will be set back to '1' when the output
+                // frequency matches" — one tick, as a WB prescaler flag.
+                *state.word_mut(H7_CR) &= !H7_CR_HSIDIVF;
+                state.presc_at = state.tick.saturating_add(1);
             }
             self.republish(&state);
         }
@@ -3048,14 +3466,9 @@ impl Registers {
     /// before switching — which is every vendor sequence — never notices.
     fn arm_switch(&self, state: &mut State, before: u32) {
         let cfgr = state.word(self.layout.cfgr);
-        // `SW` is three bits on a C0 and two everywhere else.
-        let sw = if self.variant == Variant::C0 {
-            0x7
-        } else {
-            0x3
-        };
-        let requested = cfgr & sw;
-        let previous = before & sw;
+        let (sw_mask, _) = self.variant.sw();
+        let requested = cfgr & sw_mask;
+        let previous = before & sw_mask;
         if requested == previous {
             return;
         }
@@ -3064,6 +3477,10 @@ impl Registers {
             (Variant::C0, 1) => Osc::Hse,
             (Variant::C0, 3) => Osc::Lsi,
             (Variant::C0, 4) => Osc::Lse,
+            (Variant::H7, 0) => Osc::Hsi,
+            (Variant::H7, 1) => Osc::Csi,
+            (Variant::H7, 2) => Osc::Hse,
+            (Variant::H7, 3) => Osc::Pll,
             (Variant::F4 | Variant::F2, 0) => Osc::Hsi,
             (Variant::F4 | Variant::F2, 1) => Osc::Hse,
             (Variant::F4 | Variant::F2, 2) => Osc::Pll,
@@ -3072,14 +3489,14 @@ impl Registers {
             (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 2) => Osc::Hse,
             (Variant::L4 | Variant::L49 | Variant::U5 | Variant::WB, 3) => Osc::Pll,
             // An F4's `SW = 11` is reserved, and so are a C0's 010, 101,
-            // 110 and 111 (010 is the C071's HSIUSB48).
+            // 110 and 111 (010 is the C071's HSIUSB48) and an H7's `1xx`.
             _ => {
-                *state.word_mut(self.layout.cfgr) = (cfgr & !sw) | previous;
+                *state.word_mut(self.layout.cfgr) = (cfgr & !sw_mask) | previous;
                 return;
             }
         };
         if !self.osc_ready(state, osc) {
-            *state.word_mut(self.layout.cfgr) = (cfgr & !sw) | previous;
+            *state.word_mut(self.layout.cfgr) = (cfgr & !sw_mask) | previous;
             return;
         }
         state.switch_at = state.tick.saturating_add(1);
@@ -3256,7 +3673,7 @@ impl Rcc {
         let variant = match r.or_enum(
             "variant",
             "f4",
-            &["f2", "f4", "l4", "l49", "u5", "wb", "c0"],
+            &["f2", "f4", "l4", "l49", "u5", "wb", "c0", "h7"],
         )? {
             "f2" => Variant::F2,
             "l4" => Variant::L4,
@@ -3264,9 +3681,14 @@ impl Rcc {
             "u5" => Variant::U5,
             "wb" => Variant::WB,
             "c0" => Variant::C0,
+            "h7" => Variant::H7,
             _ => Variant::F4,
         };
-        let defaults = Frequencies::default();
+        let mut defaults = Frequencies::default();
+        if variant == Variant::H7 {
+            // An H7's HSI is 64 MHz, not 16.
+            defaults.hsi = H7_HSI_HZ;
+        }
         let freq = Frequencies {
             hse: r.or("hse", defaults.hse)?,
             hsi: r.or("hsi", defaults.hsi)?,
@@ -3756,7 +4178,7 @@ pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
         .prop(
             PropSchema::new("variant", ValueKind::Str)
-                .values(&["f2", "f4", "l4", "l49", "u5", "wb", "c0"]),
+                .values(&["f2", "f4", "l4", "l49", "u5", "wb", "c0", "h7"]),
         )
         .prop(PropSchema::new("hse", ValueKind::Uint))
         .prop(PropSchema::new("hsi", ValueKind::Uint))

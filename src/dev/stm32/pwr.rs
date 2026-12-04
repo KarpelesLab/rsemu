@@ -86,6 +86,42 @@
 //! | `u5` | U575/U585 | RM0456's map: `VOSR`, `SVMSR`, `DBPR`, `CR3.REGSEL` — see below |
 //! | `c0` | C011, C031 | RM0490 §5.4: the L4's register file without `CR2`, `VOS` or `DBP`; `SR2.FLASH_RDY` reads one; `BKP0R`–`BKP3R` are storage |
 //! | `wb` | WB55 | RM0434's map: the L4's, plus the SMPS, CPU2's `C2CR1`/`C2CR3`, `EXTSCR` and `CR4.C2BOOT` — see below |
+//! | `h7` | H742/743/750/753 | RM0433's map: `CR1`…`CR3`, `CSR1`, `CPUCR`, `D3CR` — and the supply configuration lock, see below |
+//!
+//! # The H7 variant
+//!
+//! An STM32H743 starts in **Run\*** mode (RM0433 §6.4.1): the regulator is
+//! at its default configuration, `CSR1.ACTVOSRDY` reads 0, and "VOS shall
+//! not be changed" until firmware has written the supply configuration to
+//! `CR3`. That write is once only — `CR3`'s low byte "is written once after
+//! POR" (§6.8.4) — and it is what `HAL_PWREx_ConfigSupply` does before
+//! anything else in `SystemClock_Config`. What the model answers:
+//!
+//! | firmware writes | and waits for | model |
+//! | --- | --- | --- |
+//! | `CR3.LDOEN`/`BYPASS` (the first write after POR, `SCUEN` set) | `CSR1.ACTVOSRDY` (13) | `SCUEN` clears and the low byte locks. A legal pair — LDO `10` or bypass `01` (Table 34) — sets `ACTVOSRDY` `ready-delay` ticks later; `00` and `11` are "ignored: data will not be written … the register will lock … ACTVOSRDY will go on indicating invalid voltage levels" |
+//! | `D3CR.VOS[15:14]` (`__HAL_PWR_VOLTAGESCALING_CONFIG`) | `D3CR.VOSRDY` (13) | a change clears `VOSRDY`; it comes back `ready-delay` ticks later and `CSR1.ACTVOS` follows `VOS` — **but only once `ACTVOSRDY` is set**. Before that the change waits, so firmware that skips the supply configuration spins on `VOSRDY` for ever, which is what the part does |
+//! | `CR1.DBP` (8) | `CR1.DBP` reading back | storage, and it drives the `dbp` output |
+//! | `CR2.BREN` (0) | `CR2.BRRDY` (16) | follows `BREN` |
+//! | `CR3.USB33DEN` (24) | `CR3.USB33RDY` (26) | follows `USB33DEN`: the USB supply is present |
+//!
+//! `CR3` is reset by POR only (§6.8.4), so a warm reset keeps the locked
+//! configuration and brings `ACTVOSRDY` back `ready-delay` ticks later, as
+//! the part does leaving Standby. The reset values: `CR1` `0xF000C000`,
+//! `CSR1` `0x00004000` (`ACTVOS` scale 3, `ACTVOSRDY` clear), `CR3`
+//! `0x00000046` (rev V; `SCUEN`, `LDOEN`), `D3CR` `0x00004000` read with
+//! `VOSRDY` set ("Following reset VOSRDY will be read 1"). `CPUCR`'s
+//! `PDDS_Dx` and `RUN_D3` are storage and its Standby/Stop flags are never
+//! set; `CSSF` reads 0. `WKUPCR` clears `WKUPFR`, which nothing sets, and
+//! `WKUPEPR` is storage. `VOS0` is `SYSCFG_PWRCR.ODEN`, not a PWR bit, and
+//! is not modelled. The H7's PWR has no clock enable in the RCC, so a board
+//! draws no `enable` wire.
+//!
+//! Not modelled: "write accesses to the RAMs are not permitted" in Run\*
+//! mode. A store to SRAM before the supply configuration lands, where the
+//! part would drop it. CMSIS startup code zeroes `.bss` before `main`, so a
+//! literal reading of that sentence cannot be the whole story, and a model
+//! that dropped those stores would fail every correct image.
 //!
 //! # The U5 variant
 //!
@@ -365,6 +401,10 @@ pub enum Variant {
     /// `SCR` and pull registers, plus `BKP0R`…`BKP3R`, with no voltage
     /// scaling and no `DBP`.
     C0,
+    /// RM0433's STM32H742/743/750/753 map: `CR1`, `CSR1`, `CR2`, `CR3` with
+    /// the once-only supply configuration, `CPUCR`, `D3CR` and the wake-up
+    /// registers.
+    H7,
 }
 
 impl Variant {
@@ -380,6 +420,7 @@ impl Variant {
             Variant::U5 => "u5",
             Variant::WB => "wb",
             Variant::C0 => "c0",
+            Variant::H7 => "h7",
         }
     }
 
@@ -405,6 +446,8 @@ impl Variant {
             Variant::WB => 0x8c,
             // Through `BKP3R` at `+0x7c` (ST CMSIS `stm32c011xx.h`).
             Variant::C0 => 0x80,
+            // Through `WKUPEPR` at `+0x28` (RM0433 §6.8.11).
+            Variant::H7 => 0x2c,
         }
     }
 
@@ -428,6 +471,9 @@ impl Variant {
             // `FPD_STOP` and the reserved bit 9 (RM0490 §5.4.1, "Reset value:
             // 0x0000 0208").
             Variant::C0 => 0x0000_0208,
+            // `SVOS` = scale 3 and the reserved top nibble (RM0433 §6.8.1,
+            // "Reset value: 0xF000 C000").
+            Variant::H7 => 0xf000_c000,
         }
     }
 
@@ -454,6 +500,8 @@ impl Variant {
             // A C0 has one regulator range and no `VOS`: a field of no bits,
             // which no write can change.
             Variant::C0 => (9, 0),
+            // `D3CR.VOS[15:14]`.
+            Variant::H7 => (14, 2),
         }
     }
 }
@@ -504,6 +552,57 @@ const U5_BDSR: u64 = 0x40;
 const U5_WUSR: u64 = 0x44;
 /// U5: `PWR_WUSCR`, write-1-to-clear for `WUSR`; reads as zero.
 const U5_WUSCR: u64 = 0x48;
+
+// -- H7 (RM0433 §6.8; ST CMSIS `stm32h743xx.h`, `PWR_TypeDef`) ---------------
+
+/// H7: `PWR_CSR1`, read-only.
+const H7_CSR1: u64 = 0x04;
+/// H7: `PWR_CR2`, the backup regulator.
+const H7_CR2: u64 = 0x08;
+/// H7: `PWR_CR3`, the supply configuration.
+const H7_CR3: u64 = 0x0c;
+/// H7: `PWR_CPUCR`.
+const H7_CPUCR: u64 = 0x10;
+/// H7: `PWR_D3CR`, the voltage scale.
+const H7_D3CR: u64 = 0x18;
+/// H7: `PWR_WKUPCR`, write-1-to-clear for `WKUPFR`; reads as zero.
+const H7_WKUPCR: u64 = 0x20;
+/// H7: `PWR_WKUPFR`, read-only.
+const H7_WKUPFR: u64 = 0x24;
+/// H7: `PWR_WKUPEPR`.
+const H7_WKUPEPR: u64 = 0x28;
+
+/// `CR1`'s writable bits: `ALS`, `AVDEN`, `SVOS`, `FLPS`, `DBP`, `PLS`,
+/// `PVDE`, `LPDS`.
+const H7_CR1_WRITABLE: u32 = 0x0007_c3f1;
+/// `CSR1.ACTVOS[15:14]`, and `D3CR.VOS[15:14]` at the same place.
+const H7_VOS: u32 = 0b11 << 14;
+/// `CSR1.ACTVOSRDY`.
+const H7_CSR1_ACTVOSRDY: u32 = 1 << 13;
+/// `D3CR.VOSRDY`.
+const H7_D3CR_VOSRDY: u32 = 1 << 13;
+/// `CR2.BREN` and `MONEN`, the writable bits.
+const H7_CR2_WRITABLE: u32 = (1 << 4) | 1;
+/// `CR2.BRRDY`.
+const H7_CR2_BRRDY: u32 = 1 << 16;
+/// `CR3.BYPASS`.
+const H7_CR3_BYPASS: u32 = 1 << 0;
+/// `CR3.LDOEN`.
+const H7_CR3_LDOEN: u32 = 1 << 1;
+/// `CR3.SCUEN`: the supply configuration has not been written yet.
+const H7_CR3_SCUEN: u32 = 1 << 2;
+/// `CR3`'s low byte: what is written once.
+const H7_CR3_ONCE: u32 = 0xff;
+/// `CR3.VBE`, `VBRS`, `USB33DEN`, `USBREGEN`: writable at any time.
+const H7_CR3_UPPER: u32 = (1 << 8) | (1 << 9) | (1 << 24) | (1 << 25);
+/// `CR3.USB33DEN`.
+const H7_CR3_USB33DEN: u32 = 1 << 24;
+/// `CR3.USB33RDY`.
+const H7_CR3_USB33RDY: u32 = 1 << 26;
+/// `CPUCR`'s writable bits: `PDDS_D1`…`PDDS_D3` and `RUN_D3`.
+const H7_CPUCR_WRITABLE: u32 = 0b111 | (1 << 11);
+/// `WKUPEPR`'s writable bits: `WKUPEN1`…`6`, `WKUPP1`…`6`, `WKUPPUPD1`…`6`.
+const H7_WKUPEPR_WRITABLE: u32 = 0x0fff_3f3f;
 
 // -- U5 bits (ST CMSIS `stm32u585xx.h`, `PWR_*_Pos`) -------------------------
 
@@ -777,6 +876,16 @@ impl State {
             // where §5.6.6's reset value says `SMPSF`; see the known
             // deviations.
             words[(L4_SR2 / 4) as usize] = WB_SR2_SMPSBF;
+        } else if variant == Variant::H7 {
+            // RM0433 §6.8.2: `CSR1` "0x0000 4000" — scale 3 applied, and
+            // `ACTVOSRDY` clear: Run* mode until the supply is configured.
+            words[(H7_CSR1 / 4) as usize] = 0x0000_4000;
+            // §6.8.4: "0x0000 0046 (rev V)" — `SCUEN`, `LDOEN`, and bit 6,
+            // which the register drawing leaves reserved.
+            words[(H7_CR3 / 4) as usize] = 0x0000_0046;
+            // §6.8.6: "0x0000 4000 (Following reset VOSRDY will be read 1
+            // by software)".
+            words[(H7_D3CR / 4) as usize] = 0x0000_4000 | H7_D3CR_VOSRDY;
         } else if variant == Variant::U5 {
             // Range 4 (`VOS` = 00), reached: `VOSRDY` and `ACTVOSRDY` set,
             // the LDO supplying the core (RM0456 §10, `PWR_VOSR` and
@@ -1054,6 +1163,11 @@ impl Registers {
             self.republish(&state);
             return;
         }
+        if self.variant == Variant::H7 {
+            self.advance_h7(&mut state, tick);
+            self.republish(&state);
+            return;
+        }
         if state.vos_at <= tick {
             state.vos_at = NO_DEADLINE;
             if self.variant.is_f4() {
@@ -1101,6 +1215,36 @@ impl Registers {
         }
     }
 
+    /// The H7's two transitions finishing: the supply configuration
+    /// reaching its levels (`ACTVOSRDY`, in `od_at`), and the regulator
+    /// reaching the scale `D3CR.VOS` asks for (`VOSRDY`, in `vos_at`) — which
+    /// it cannot start until the first has finished.
+    fn advance_h7(&self, state: &mut State, tick: u64) {
+        if state.od_at <= tick {
+            let at = state.od_at;
+            state.od_at = NO_DEADLINE;
+            *state.word_mut(H7_CSR1) |= H7_CSR1_ACTVOSRDY;
+            if state.word(H7_D3CR) & H7_D3CR_VOSRDY == 0 {
+                // A scale change written in Run* mode starts now.
+                state.vos_at = at.saturating_add(self.ready_delay);
+            }
+        }
+        if state.vos_at <= tick {
+            state.vos_at = NO_DEADLINE;
+            let vos = state.word(H7_D3CR) & H7_VOS;
+            *state.word_mut(H7_D3CR) |= H7_D3CR_VOSRDY;
+            let csr1 = state.word_mut(H7_CSR1);
+            *csr1 = (*csr1 & !H7_VOS) | vos;
+        }
+    }
+
+    /// Whether a locked `CR3` holds a legal supply configuration: the LDO
+    /// (`LDOEN` alone) or bypass (`BYPASS` alone), RM0433 Table 34.
+    fn h7_supply_valid(cr3: u32) -> bool {
+        let pair = cr3 & (H7_CR3_LDOEN | H7_CR3_BYPASS);
+        pair == H7_CR3_LDOEN || pair == H7_CR3_BYPASS
+    }
+
     /// The WB's three transitions finishing: `VOSF` clears, `REGLPF` and the
     /// SMPS flags catch up with what `CR1.LPR` and `CR5.SMPSEN` now ask for.
     fn advance_wb(state: &mut State, tick: u64) {
@@ -1143,6 +1287,13 @@ impl Registers {
             };
             return state.word(WB_EXTSCR) & WB_EXTSCR_FLAGS | c1ds;
         }
+        if self.variant == Variant::H7 {
+            return match offset {
+                // Write-one-to-clear, holding nothing.
+                H7_WKUPCR => 0,
+                _ => state.word(offset),
+            };
+        }
         if !self.variant.is_f4() && self.variant != Variant::U5 && offset == L4_SCR {
             // "This register is write-only": the clear register reads as zero.
             return 0;
@@ -1161,6 +1312,8 @@ impl Registers {
                 self.write_u5(&mut state, offset, value, before);
             } else if self.variant == Variant::WB {
                 self.write_wb(&mut state, offset, value, before);
+            } else if self.variant == Variant::H7 {
+                self.write_h7(&mut state, offset, value, before);
             } else {
                 self.write_l4(&mut state, offset, value, before);
             }
@@ -1351,6 +1504,60 @@ impl Registers {
         }
     }
 
+    fn write_h7(&self, state: &mut State, offset: u64, value: u32, before: u32) {
+        let deadline = state.tick.saturating_add(self.ready_delay);
+        match offset {
+            CR => *state.word_mut(CR) = (value & H7_CR1_WRITABLE) | 0xf000_0000,
+            H7_CR2 => {
+                // `BRRDY` follows `BREN`: the backup regulator is a supply
+                // that is there.
+                let brrdy = if value & 1 != 0 { H7_CR2_BRRDY } else { 0 };
+                *state.word_mut(H7_CR2) = (value & H7_CR2_WRITABLE) | brrdy;
+            }
+            H7_CR3 => {
+                let mut next = (before & !H7_CR3_UPPER) | (value & H7_CR3_UPPER);
+                if before & H7_CR3_SCUEN != 0 {
+                    // The one write the low byte takes (§6.8.4). A legal
+                    // pair is written and its levels come up; an illegal one
+                    // is dropped and the lock closes all the same.
+                    let low = value & H7_CR3_ONCE & (H7_CR3_LDOEN | H7_CR3_BYPASS);
+                    let candidate = (before & !(H7_CR3_LDOEN | H7_CR3_BYPASS)) | low;
+                    if Self::h7_supply_valid(candidate) {
+                        next = (next & !(H7_CR3_LDOEN | H7_CR3_BYPASS)) | low;
+                        state.od_at = deadline;
+                    }
+                    next &= !H7_CR3_SCUEN;
+                }
+                // `USB33RDY` follows `USB33DEN`.
+                next &= !H7_CR3_USB33RDY;
+                if next & H7_CR3_USB33DEN != 0 {
+                    next |= H7_CR3_USB33RDY;
+                }
+                *state.word_mut(H7_CR3) = next;
+            }
+            H7_CPUCR => *state.word_mut(H7_CPUCR) = value & H7_CPUCR_WRITABLE,
+            H7_D3CR => {
+                let d3cr = state.word_mut(H7_D3CR);
+                let was = *d3cr;
+                *d3cr = (was & H7_D3CR_VOSRDY) | (value & H7_VOS);
+                if value & H7_VOS != was & H7_VOS {
+                    *d3cr &= !H7_D3CR_VOSRDY;
+                    // In Run* mode the regulator does not move until the
+                    // supply configuration has reached its levels.
+                    state.vos_at = if state.word(H7_CSR1) & H7_CSR1_ACTVOSRDY != 0 {
+                        deadline
+                    } else {
+                        NO_DEADLINE
+                    };
+                }
+            }
+            H7_WKUPCR => *state.word_mut(H7_WKUPFR) &= !(value & 0x3f),
+            H7_WKUPEPR => *state.word_mut(H7_WKUPEPR) = value & H7_WKUPEPR_WRITABLE,
+            // `CSR1`, `WKUPFR` and the reserved words are read-only.
+            _ => {}
+        }
+    }
+
     fn write_l4(&self, state: &mut State, offset: u64, value: u32, before: u32) {
         match offset {
             CR => {
@@ -1495,7 +1702,7 @@ impl Pwr {
         let variant = match r.or_enum(
             "variant",
             "f4",
-            &["f2", "f4", "f42x", "l4", "l4plus", "u5", "wb", "c0"],
+            &["f2", "f4", "f42x", "l4", "l4plus", "u5", "wb", "c0", "h7"],
         )? {
             "f2" => Variant::F2,
             "f42x" => Variant::F42x,
@@ -1504,6 +1711,7 @@ impl Pwr {
             "l4" => Variant::L4,
             "l4plus" => Variant::L4Plus,
             "c0" => Variant::C0,
+            "h7" => Variant::H7,
             _ => Variant::F4,
         };
         let ready_delay = r.or("ready-delay", DEFAULT_READY_DELAY)?;
@@ -1614,6 +1822,17 @@ impl Device for Pwr {
             let mut state = self.regs.state.lock();
             *state = if self.regs.variant == Variant::WB {
                 State::wb_reset(&state, kind)
+            } else if self.regs.variant == Variant::H7 && kind != ResetKind::Cold {
+                // `CR3` is reset only by POR (RM0433 §6.8.4): the locked
+                // supply configuration survives, and its levels come back.
+                let (tick, cr3) = (state.tick, state.word(H7_CR3));
+                let mut fresh = State::reset(Variant::H7);
+                fresh.tick = tick;
+                *fresh.word_mut(H7_CR3) = cr3;
+                if cr3 & H7_CR3_SCUEN == 0 && Registers::h7_supply_valid(cr3) {
+                    fresh.od_at = tick.saturating_add(self.regs.ready_delay);
+                }
+                fresh
             } else {
                 let tick = state.tick;
                 let mut fresh = State::reset(self.regs.variant);
@@ -1816,7 +2035,7 @@ pub fn schema() -> ClassSchema {
     let schema = ClassSchema::new(CLASS_NAME)
         .prop(
             PropSchema::new("variant", ValueKind::Str)
-                .values(&["f2", "f4", "f42x", "l4", "l4plus", "u5", "wb", "c0"]),
+                .values(&["f2", "f4", "f42x", "l4", "l4plus", "u5", "wb", "c0", "h7"]),
         )
         .prop(PropSchema::new("ready-delay", ValueKind::Uint))
         .region("")

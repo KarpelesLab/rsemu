@@ -302,7 +302,7 @@ fn a_property_this_class_does_not_know_is_a_typo() {
     assert_eq!(Pwr::new(&Props::new()).unwrap().variant(), Variant::F4);
     let props = Props::new().with("variant", Value::from("l4plus"));
     assert_eq!(Pwr::new(&props).unwrap().variant(), Variant::L4Plus);
-    assert!(Pwr::new(&Props::new().with("variant", Value::from("h7"))).is_err());
+    assert!(Pwr::new(&Props::new().with("variant", Value::from("h5"))).is_err());
     assert!(Pwr::new(&Props::new().with("ready_delay", Value::from(4u64))).is_err());
 }
 
@@ -1351,4 +1351,107 @@ fn a_c0_snapshot_round_trips_to_identical_state() {
     let before: Vec<u32> = (0..words).map(|i| peek_debug(&saved, i * 4)).collect();
     let after: Vec<u32> = (0..words).map(|i| peek_debug(&restored, i * 4)).collect();
     assert_eq!(before, after);
+}
+
+// -- the H7 (RM0433 §6.8) -----------------------------------------------------
+
+const H7_CSR1_ACTVOSRDY_BIT: u32 = 1 << 13;
+const H7_D3CR_VOSRDY_BIT: u32 = 1 << 13;
+
+#[test]
+fn an_h7_comes_up_in_run_star_with_the_supply_unconfigured() {
+    let pwr = pwr(Variant::H7);
+    assert_eq!(peek(&pwr, CR), 0xf000_c000);
+    assert_eq!(peek(&pwr, H7_CSR1), 0x0000_4000, "ACTVOSRDY clear");
+    assert_eq!(peek(&pwr, H7_CR3), 0x0000_0046, "SCUEN, LDOEN");
+    assert_eq!(peek(&pwr, H7_D3CR), 0x0000_6000, "scale 3, VOSRDY");
+}
+
+#[test]
+fn an_h7_will_not_change_vos_before_the_supply_is_configured() {
+    let pwr = pwr(Variant::H7);
+    poke(&pwr, H7_D3CR, 0b11 << 14);
+    tick(&pwr, 10 * DELAY);
+    assert_eq!(peek(&pwr, H7_D3CR), 0b11 << 14, "VOSRDY never comes");
+    assert_eq!(peek(&pwr, H7_CSR1) & H7_CSR1_ACTVOSRDY_BIT, 0);
+    // The supply configuration: the LDO. SCUEN clears and the levels come
+    // up, and then the scale change that was waiting goes through.
+    poke(&pwr, H7_CR3, 0x2);
+    assert_eq!(peek(&pwr, H7_CR3) & 0x7, 0x2, "LDOEN, locked");
+    tick(&pwr, DELAY);
+    assert_ne!(peek(&pwr, H7_CSR1) & H7_CSR1_ACTVOSRDY_BIT, 0);
+    tick(&pwr, DELAY);
+    assert_ne!(peek(&pwr, H7_D3CR) & H7_D3CR_VOSRDY_BIT, 0);
+    assert_eq!(peek(&pwr, H7_CSR1) & (0b11 << 14), 0b11 << 14, "ACTVOS");
+    // Once in Run, a change takes the regulator's time.
+    poke(&pwr, H7_D3CR, 0b10 << 14);
+    assert_eq!(peek(&pwr, H7_D3CR) & H7_D3CR_VOSRDY_BIT, 0);
+    tick(&pwr, DELAY);
+    assert_ne!(peek(&pwr, H7_D3CR) & H7_D3CR_VOSRDY_BIT, 0);
+}
+
+#[test]
+fn an_h7_supply_configuration_is_written_once() {
+    let bad = pwr(Variant::H7);
+    let pwr = pwr(Variant::H7);
+    poke(&pwr, H7_CR3, 0x1); // bypass
+    poke(&pwr, H7_CR3, 0x2); // too late
+    assert_eq!(peek(&pwr, H7_CR3) & 0x7, 0x1);
+    // The upper bytes stay writable: USB33DEN, and USB33RDY answers.
+    poke(&pwr, H7_CR3, 1 << 24);
+    assert_eq!(peek(&pwr, H7_CR3) & (0b101 << 24), 0b101 << 24);
+    // An illegal pair locks and the levels never come.
+    poke(&bad, H7_CR3, 0x3);
+    assert_eq!(peek(&bad, H7_CR3) & 0x7, 0x2, "default kept, locked");
+    tick(&bad, 10 * DELAY);
+    assert_eq!(peek(&bad, H7_CSR1) & H7_CSR1_ACTVOSRDY_BIT, 0);
+}
+
+#[test]
+fn an_h7_keeps_its_supply_configuration_over_a_system_reset() {
+    let pwr = pwr(Variant::H7);
+    poke(&pwr, H7_CR3, 0x2);
+    tick(&pwr, DELAY);
+    Device::reset(&pwr, ResetKind::Warm);
+    assert_eq!(peek(&pwr, H7_CR3) & 0x7, 0x2, "CR3 is reset by POR only");
+    tick(&pwr, DELAY);
+    assert_ne!(peek(&pwr, H7_CSR1) & H7_CSR1_ACTVOSRDY_BIT, 0);
+    Device::reset(&pwr, ResetKind::Cold);
+    assert_eq!(peek(&pwr, H7_CR3), 0x46);
+}
+
+#[test]
+fn an_h7_backup_regulator_and_dbp() {
+    let pwr = pwr(Variant::H7);
+    poke(&pwr, H7_CR2, 1);
+    assert_eq!(peek(&pwr, H7_CR2), (1 << 16) | 1, "BRRDY follows BREN");
+    assert!(!pwr.dbp());
+    poke(&pwr, CR, peek(&pwr, CR) | (1 << 8));
+    assert!(pwr.dbp());
+    assert_eq!(peek(&pwr, CR), 0xf000_c100);
+}
+
+#[test]
+fn an_h7_snapshot_round_trips_mid_transition() {
+    let saved = pwr(Variant::H7);
+    poke(&saved, H7_D3CR, 0b11 << 14);
+    poke(&saved, H7_CR3, 0x2);
+    let mut shape = MachineShape::new();
+    shape.add_device("pwr", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("pwr", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let restored = pwr(Variant::H7);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("pwr", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    let held = *saved.regs.state.lock();
+    assert_eq!(held, *restored.regs.state.lock());
+    tick(&restored, 2 * DELAY);
+    assert_ne!(peek(&restored, H7_D3CR) & H7_D3CR_VOSRDY_BIT, 0);
 }
