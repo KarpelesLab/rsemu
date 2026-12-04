@@ -275,6 +275,7 @@ full = [
     "dev-stm32-rng",
     "dev-stm32-ipcc",
     "dev-stm32-hsem",
+    "dev-stm32-crs",
     "dev-stm32-wb-cpu2",
     "machine-stm32f407",
     "machine-stm32u575",
@@ -2504,6 +2505,20 @@ dev-stm32-ipcc = []
 # (both Apache-2.0); no emulator source was consulted (ROADMAP.md S1).
 # `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-hsem = []
+
+# The STM32 clock recovery system (src/dev/stm32/crs.rs): one class, `st.crs`,
+# the block that trims HSI48 against the USB start of frame so a crystal-less
+# board can clock its USB device. Firmware that runs USB from HSI48 pulses the
+# block's reset and writes CFGR and CR during clock setup, so a board with
+# nothing at the address faults before USB is touched. CR (the interrupt
+# enables, CEN, AUTOTRIMEN, TRIM), CFGR (locked while CEN is set), ISR and ICR;
+# an `irq` pin that follows a flag and its enable; the RCC `enable` and `reset`
+# pins. No oscillator is measured: TRIM and CFGR are storage, and the one sync
+# event is CR.SWSYNC, answered as an oscillator exactly on frequency would --
+# ESYNCF and SYNCOKF, with no captured error. Written from ST RM0434's CRS
+# chapter; no emulator source was consulted (ROADMAP.md S1). `no_std + alloc`,
+# no `unsafe`, no dependencies.
+dev-stm32-crs = []
 
 # The STM32WB's second core, CPU2, as the firmware on it behaves
 # (src/dev/stm32/wb_cpu2.rs): one class, `st.wb-cpu2`. The real CPU2 runs ST's
