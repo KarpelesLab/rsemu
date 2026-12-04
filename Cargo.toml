@@ -1090,14 +1090,15 @@ dev-ssd1306 = ["bus-spi", "bus-i2c"]
 # to wait for, and a host redraws once per update rather than once per byte.
 #
 # Covers the windowed RAM with its byte-wide X and 16-bit Y address counters,
-# the data entry mode in all four directions, both RAMs with read-back, the
-# whole-RAM pattern fill, the temperature register, the status read, software
-# and pin reset (which keep the picture), and the board facts no command can
-# see: which way the sources run and how the gates are bonded. **Modelled from
-# the command sequence a driver for such a panel issues; no data sheet was
-# consulted**, and the module docs say for each command whether it is modelled
-# or only stored. 4-wire SPI with a D/C pin. Needs `bus-spi`. `no_std + alloc`,
-# no dependencies.
+# the data entry mode in all four directions and either counter first, both
+# RAMs with read-back, the regular-pattern fills, the update's RAM option, the
+# temperature register, the status read, software and pin reset (which keep the
+# picture), and the board facts no command can see: which way the sources run
+# and how the gates are bonded. Modelled from the command sequence a driver for
+# such a panel issues and cross-checked against the SSD1683, SSD1680 and SSD1681
+# data sheets; the module docs say for each command whether it is modelled or
+# only stored, and list where the model and the data sheets differ. 4-wire SPI
+# with a D/C pin. Needs `bus-spi`. `no_std + alloc`, no dependencies.
 dev-ssd16xx = ["bus-spi"]
 
 # The Sitronix ST7789/ST7789V and ST7735/ST7735S (src/dev/sitronix/st77xx.rs):

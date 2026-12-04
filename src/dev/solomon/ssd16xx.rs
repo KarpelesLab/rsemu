@@ -14,16 +14,85 @@
 //!
 //! # Sources
 //!
-//! **No data sheet was consulted for this part.** The model is of the command
-//! sequence a driver for such a panel issues — which opcodes it sends, with
-//! how many parameters, what it reads back and what it expects there — and
-//! every row of the table below is that and nothing more. Where a driver's
-//! use does not pin a behaviour down, the command is storage and the table
-//! says so; nothing here is a reset value, a bit name or a timing taken from
-//! a document.
+//! The model was first written from the command sequence a driver for such a
+//! panel issues — which opcodes it sends, with how many parameters, what it
+//! reads back and what it expects there — and that behaviour is confirmed
+//! against the real part. It was then cross-checked against Solomon
+//! Systech's own data sheets:
 //!
-//! No emulator and no other driver's source was consulted either
-//! (`ROADMAP.md` §1).
+//! * **SSD1683** Rev 1.0 (Jan 2021), 400 source × 300 gate — the default
+//!   geometry here;
+//! * **SSD1680** Rev 1.4 (Apr 2021), 176 × 296;
+//! * **SSD1681** Rev 0.13 (Jun 2019), 200 × 200.
+//!
+//! Section and table numbers below are the SSD1683's unless another part is
+//! named; the three command tables (Table 7-1 in each) agree on every command
+//! this model interprets except where a known difference says otherwise.
+//! What the cross-check confirmed:
+//!
+//! * 4-wire SPI, MSB first, `D/C̅` low for a command and high for its
+//!   parameters and for read data (§6.1.2, Table 6-2, Figures 6-1 and 6-2).
+//! * Two one-bit-per-pixel RAMs, `24h` black/white and `26h` the second
+//!   ("red") RAM; a set black/white bit is white (§6.5, Table 6-5; the `24h`
+//!   row).
+//! * `11h` ID\[1:0\]: bit 0 X increments, bit 1 Y increments, `03h` at reset;
+//!   `AM` (bit 2) picks which counter steps first (§8.2).
+//! * `44h` counts X in bytes of eight sources, `45h` and `4Fh` take a 9-bit Y
+//!   low byte first, and a window may be written end-first (§8.3–§8.5). The
+//!   model's 8-bit X and 16-bit Y are a superset of every variant's range.
+//! * `27h` answers a dummy byte first and reads the RAM `41h` bit 0 selects.
+//! * `12h` leaves both RAMs alone ("RAM are unaffected by this command").
+//! * `20h` raises `BUSY` for the length of the update; `2Fh` bit 2 is the
+//!   busy flag.
+//! * `22h` resets to `FFh`; `1Ah`/`1Bh` write and read the temperature
+//!   register; `01h`, `0Ch`, `18h`, `21h`, `37h` (write register for display
+//!   option), `3Ch` (border waveform) and `3Fh` (end option, `EOPT`) are the
+//!   setup commands a driver writes.
+//! * `47h` `66h`/`E6h` fill the whole black/white RAM on the SSD1683 and the
+//!   SSD1681, whose step codes `110b` are the full panel height and width.
+//! * `RES#` is active low and `BUSY` is high while the part works (Table 5-2).
+//!
+//! # Known differences from the data sheets
+//!
+//! Each of these is a place where a data sheet says something other than
+//! what this model does on a path a driver already uses. The model's
+//! behaviour is the confirmed one and is kept; these are recorded so the next
+//! reader does not "fix" them from the document.
+//!
+//! * **`20h` latches whatever `22h` holds.** The data sheets run only the
+//!   stages `22h` enables, and a sequence without the display stage (`80h`,
+//!   `B1h`, `91h`, …) does not touch the glass. Here every activation
+//!   latches the black/white RAM and counts an update.
+//! * **`2Fh` reads `00h` when idle.** The data sheets give `01h` at reset:
+//!   bits 1:0 are a chip ID of `01b`, and bits 5:4 report the `14h`/`15h`
+//!   detections.
+//! * **`2Dh` reads zeros.** The data sheets name it "OTP register read for
+//!   display option" and answer eleven bytes: the `37h` VCOM OTP selection,
+//!   the `2Ch` VCOM register, five display-mode bytes and four waveform
+//!   version bytes.
+//! * **The temperature register is one byte and starts at zero.** The SSD1683
+//!   has an 8-bit register with a `7Fh` reset value; the SSD1680 and SSD1681
+//!   have a 12-bit one written and read as two bytes (`A[11:4]`, then
+//!   `A[3:0]` in the high nibble), resetting to `7Fh` and `7FFh`
+//!   respectively. An update sequence with "load temperature value" also
+//!   reloads it from the sensor on the real part.
+//! * **`27h` steps the address counters.** The `27h` row of the command table
+//!   says the pointers "advance accordingly", while §8.5 says the counter "is
+//!   not automatically updated when data is read out from the RAM". The data
+//!   sheet contradicts itself; the model follows the command table.
+//! * **`01h` is storage.** Its `GD`, `SM` and `TB` bits choose the gate scan
+//!   order on the real part (§8.1, Figure 8-1); here the board properties
+//!   `mount` and `gate-order` stand in for them and the register changes
+//!   nothing.
+//! * **Nothing but `20h` is ever busy.** The data sheets also hold `BUSY` high
+//!   through `12h`, the `46h`/`47h` fills, the detections and OTP commands,
+//!   and keep it high for as long as `10h` deep sleep lasts. `10h` is
+//!   unlisted here, so a driver that sends it finds the part still awake.
+//! * **Commands are accepted while busy.** The data sheets say a command
+//!   "should not be sent" while `BUSY` is high (Table 5-2); what the silicon
+//!   does if one is was not established.
+//!
+//! No emulator and no driver's source was consulted (`ROADMAP.md` §1).
 //!
 //! # Framing
 //!
@@ -52,27 +121,29 @@
 //! | Op | Command | Here |
 //! | --- | --- | --- |
 //! | `12h` | software reset | the entry mode, both windows, both counters, the read selection and the update sequence return to their defaults; **both RAMs and the glass keep what they hold** |
-//! | `11h` | data entry mode | bit 0: X counts up; bit 1: Y counts up. Clear, the counter runs down. Default `03h` |
+//! | `11h` | data entry mode | bit 0: X counts up; bit 1: Y counts up. Clear, the counter runs down. Bit 2 (`AM`): Y steps first, and X when Y leaves the window. Default `03h` |
 //! | `44h` | RAM X window: start, end (bytes) | modelled |
 //! | `45h` | RAM Y window: start, end (gate lines, 16 bits each, low byte first) | modelled; a window written end-first is taken as the same span |
 //! | `4Eh` / `4Fh` | RAM X / Y address counter | modelled |
 //! | `24h` / `26h` | write the black-and-white RAM / the second RAM | modelled |
 //! | `41h` | read RAM option | bit 0 selects the RAM `27h` reads |
 //! | `27h` | read RAM | the first word answered is a dummy `00h`, then bytes at the counters, which step as for a write |
-//! | `47h` | fill the black-and-white RAM with a regular pattern | **only the whole-RAM pattern**: parameter `66h` fills with black and `E6h` with white (bit 7 is the value). Any other parameter is recorded as unlisted and fills nothing |
-//! | `22h` | display update control: the update sequence | storage |
-//! | `20h` | master activation: run the update | the black-and-white RAM is latched onto the glass, whatever sequence `22h` holds; `BUSY` goes high for `refresh-ticks` |
+//! | `47h` / `46h` | fill the black-and-white / the second RAM with a regular pattern | the whole RAM, as a checkerboard: bit 7 is the first step's value, bits 6:4 the step height and bits 2:0 the step width, codes `000b`–`100b` being 8 to 128. `66h` fills it with black and `E6h` with white. Any other parameter is recorded as unlisted and fills nothing |
+//! | `21h` | display update control 1 | storage, except that the low nibble of its first byte is the black-and-white RAM option an update reads through: `4h` bypasses the RAM as zeros (black), `8h` inverts it |
+//! | `22h` | display update control 2: the update sequence | storage; `FFh` after a reset |
+//! | `20h` | master activation: run the update | the black-and-white RAM, through `21h`'s option, is latched onto the glass, whatever sequence `22h` holds; `BUSY` goes high for `refresh-ticks` |
 //! | `2Fh` | read status | bit 2 is `BUSY`; every other bit reads 0 |
 //! | `1Ah` / `1Bh` | write / read the temperature register | one byte, read back as written. Nothing resets it |
-//! | `2Dh` | read identification | zeros, for as many words as are clocked |
-//! | `01h`, `0Ch`, `18h`, `21h`, `3Ch` | driver output, soft start, temperature sensor, update control, border | storage: the first eight parameter bytes are kept, and cleared by a reset |
-//! | `37h`, `3Fh` | (a driver writes them; their meaning was not established) | storage, on the same terms |
+//! | `2Dh` | read identification (the data sheets' OTP register read for display option) | zeros, for as many words as are clocked |
+//! | `01h`, `0Ch`, `18h`, `3Ch` | driver output, soft start, temperature sensor, border waveform | storage: the first eight parameter bytes are kept, and cleared by a reset |
+//! | `37h`, `3Fh` | write register for display option, end option (`EOPT`) | storage, on the same terms |
+//! | `7Fh` | no operation | ends a RAM write or read; nothing else |
 //!
 //! Any other opcode is **recorded as unlisted and otherwise ignored**, its
-//! parameters with it ([`Ssd16xx::unlisted_commands`]). That includes whatever
-//! the family has for deep sleep: the sequences this model was written from
-//! never issue it, so it is not interpreted, and a driver that sends it finds
-//! the part still awake.
+//! parameters with it ([`Ssd16xx::unlisted_commands`]). That includes `10h`,
+//! deep sleep: the sequences this model was written from never issue it, so
+//! it is not interpreted, and a driver that sends it finds the part still
+//! awake.
 //!
 //! # The update, `BUSY`, and time
 //!
@@ -80,8 +151,9 @@
 //! `refresh-ticks` ticks of the device's clock domain; while it is high,
 //! status bit 2 reads set. How long a refresh takes is a property of the
 //! panel and of the waveform it is driven with — a full refresh and a partial
-//! one differ by an order of magnitude — and no number for it was established
-//! from a document, so it is a **property with no invented default**: at `0`,
+//! one differ by an order of magnitude — and the data sheets give none (the
+//! waveform's phase lengths are counted in frames of a programmable rate,
+//! §6.6–§6.7), so it is a **property with no invented default**: at `0`,
 //! the default, an update completes inside the byte that asked for it, `BUSY`
 //! never rises, and the device needs no clock at all. A board that wants its
 //! driver to see the wait gives the part a clock domain and a tick count.
@@ -165,6 +237,14 @@ const RESET_ENTRY: u8 = 0x03;
 const ENTRY_X_UP: u8 = 1 << 0;
 /// Data entry mode: Y counts up.
 const ENTRY_Y_UP: u8 = 1 << 1;
+/// Data entry mode, `AM`: the counters step in Y first, and X when Y leaves
+/// the window (SSD1683 Rev 1.0 §8.2).
+const ENTRY_Y_FIRST: u8 = 1 << 2;
+
+/// The update sequence after a reset: every stage (`22h`, `A[7:0] = FFh
+/// (POR)` in the SSD1680 Rev 1.4, SSD1681 Rev 0.13 and SSD1683 Rev 1.0
+/// command tables). Stored only.
+const RESET_SEQUENCE: u8 = 0xff;
 
 /// Status (`2Fh`): an update is running.
 pub const STATUS_BUSY: u8 = 1 << 2;
@@ -200,15 +280,17 @@ pub mod op {
     pub const WRITE_RAM2: u8 = 0x26;
     /// Read the RAM `READ_OPTION` selected.
     pub const READ_RAM: u8 = 0x27;
-    /// Read identification. Zeros.
+    /// Read identification. Zeros. The data sheets name `2Dh` "OTP register
+    /// read for display option" and answer eleven bytes of OTP and register
+    /// content; see the module docs' known differences.
     pub const READ_ID: u8 = 0x2d;
     /// Read status.
     pub const STATUS: u8 = 0x2f;
-    /// Written by a driver; meaning not established. Storage.
+    /// Write register for display option (the data sheets' name). Storage.
     pub const SETUP_37: u8 = 0x37;
     /// Border waveform. Storage.
     pub const BORDER: u8 = 0x3c;
-    /// Written by a driver; meaning not established. Storage.
+    /// End option, `EOPT` (the data sheets' name). Storage.
     pub const SETUP_3F: u8 = 0x3f;
     /// Read RAM option: bit 0 selects the RAM.
     pub const READ_OPTION: u8 = 0x41;
@@ -216,12 +298,16 @@ pub mod op {
     pub const X_WINDOW: u8 = 0x44;
     /// RAM Y window.
     pub const Y_WINDOW: u8 = 0x45;
+    /// Fill the second RAM with a regular pattern.
+    pub const FILL2: u8 = 0x46;
     /// Fill the black-and-white RAM with a regular pattern.
     pub const FILL: u8 = 0x47;
     /// RAM X address counter.
     pub const X_COUNTER: u8 = 0x4e;
     /// RAM Y address counter.
     pub const Y_COUNTER: u8 = 0x4f;
+    /// No operation: ends a RAM write or read and does nothing else.
+    pub const NOP: u8 = 0x7f;
 }
 
 /// The setup commands that are storage, in the order [`Registers::setup`]
@@ -240,6 +326,18 @@ pub const SETUP_OPS: [u8; 7] = [
 const FILL_WHOLE: u8 = 0x66;
 /// The `47h` parameter's value bit.
 const FILL_VALUE: u8 = 0x80;
+/// The largest step code (`100b`, 128) whose size every variant shares; the
+/// codes above it name a size that differs between the SSD1680, SSD1681 and
+/// SSD1683 (the "Auto Write ... RAM for Regular Pattern" rows of each command
+/// table).
+const FILL_STEP_MAX: u8 = 4;
+
+/// `21h`, first parameter, low nibble: the black-and-white RAM option.
+const BW_OPTION_MASK: u8 = 0x0f;
+/// The black-and-white RAM option: the update reads the RAM as all zeros.
+const BW_OPTION_BYPASS: u8 = 0x04;
+/// The black-and-white RAM option: the update reads the RAM inverted.
+const BW_OPTION_INVERT: u8 = 0x08;
 
 // ---------------------------------------------------------------------------
 // Board facts
@@ -396,7 +494,7 @@ impl Registers {
             x: 0,
             y: 0,
             read_option: 0,
-            update_sequence: 0,
+            update_sequence: RESET_SEQUENCE,
             setup: [Kept::default(); SETUP_OPS.len()],
         }
     }
@@ -410,39 +508,80 @@ impl Registers {
         Some(&kept.bytes[..usize::from(kept.len)])
     }
 
-    /// Step the address counters through the window, as the entry mode says.
+    /// Step the address counters through the window, as the entry mode says:
+    /// X first and Y when X leaves the window, or with `AM` set the other way
+    /// round.
     fn advance(&mut self) {
         let (x0, x1) = self.x_window;
         let (y0, y1) = (
             self.y_window.0.min(self.y_window.1),
             self.y_window.0.max(self.y_window.1),
         );
-        let next_line = if self.entry & ENTRY_X_UP != 0 {
-            if self.x >= x1 {
-                self.x = x0;
-                true
-            } else {
-                self.x += 1;
-                false
+        let x_up = self.entry & ENTRY_X_UP != 0;
+        let y_up = self.entry & ENTRY_Y_UP != 0;
+        if self.entry & ENTRY_Y_FIRST != 0 {
+            if step(&mut self.y, y0, y1, y_up) {
+                step(&mut self.x, x0, x1, x_up);
             }
-        } else if self.x <= x0 {
-            self.x = x1;
-            true
-        } else {
-            self.x -= 1;
-            false
-        };
-        if !next_line {
-            return;
+        } else if step(&mut self.x, x0, x1, x_up) {
+            step(&mut self.y, y0, y1, y_up);
         }
-        self.y = if self.entry & ENTRY_Y_UP != 0 {
-            if self.y >= y1 { y0 } else { self.y + 1 }
-        } else if self.y <= y0 {
-            y1
-        } else {
-            self.y - 1
-        };
     }
+}
+
+/// Step one address counter through `first..=last`, up or down, and say
+/// whether it left the window and came back in at the other end.
+fn step<T>(at: &mut T, first: T, last: T, up: bool) -> bool
+where
+    T: Copy + PartialOrd + core::ops::Add<Output = T> + core::ops::Sub<Output = T> + From<u8>,
+{
+    if up {
+        if *at >= last {
+            *at = first;
+            return true;
+        }
+        *at = *at + T::from(1);
+    } else {
+        if *at <= first {
+            *at = last;
+            return true;
+        }
+        *at = *at - T::from(1);
+    }
+    false
+}
+
+/// What a regular-pattern fill (`46h`, `47h`) paints over a RAM of `line`
+/// bytes by `gates` lines, or `None` for a parameter this model does not
+/// interpret.
+///
+/// `A[7]` is the first step's value, `A[6:4]` the step height in gate lines
+/// and `A[2:0]` the step width in sources: `000b` to `100b` are 8, 16, 32, 64
+/// and 128 on every variant. The value alternates at every step in both
+/// directions, a checkerboard whose top-left cell holds `A[7]`. Of the larger,
+/// variant-specific codes only `66h` is interpreted, as the whole RAM in one
+/// step (SSD1683 Rev 1.0 and SSD1681 Rev 0.13: height `110b` and width
+/// `110b` are the full panel).
+fn pattern(param: u8, line: u32, gates: u32) -> Option<Vec<u8>> {
+    let bytes = line as usize * gates as usize;
+    let first = if param & FILL_VALUE != 0 { 0xff } else { 0x00 };
+    if param & !FILL_VALUE == FILL_WHOLE {
+        return Some(alloc::vec![first; bytes]);
+    }
+    let (height, width) = ((param >> 4) & 7, param & 7);
+    if param & 0x08 != 0 || height > FILL_STEP_MAX || width > FILL_STEP_MAX {
+        return None;
+    }
+    // Both steps are a whole number of bytes wide, so a byte is one value.
+    let (height, width_bytes) = (8u32 << height, 1u32 << width);
+    let mut ram = Vec::with_capacity(bytes);
+    for gate in 0..gates {
+        for x in 0..line {
+            let odd = (gate / height + x / width_bytes) & 1 != 0;
+            ram.push(if odd { !first } else { first });
+        }
+    }
+    Some(ram)
 }
 
 // ---------------------------------------------------------------------------
@@ -795,8 +934,25 @@ impl Shared {
         match opcode {
             op::SW_RESET => state.regs = Registers::new(self.line, self.gates),
             op::ACTIVATE => {
+                // `21h`'s black-and-white RAM option says what the update
+                // reads; the red-RAM nibble and the second byte do not reach
+                // a black-and-white glass.
+                let option = state
+                    .regs
+                    .kept(op::UPDATE_CONTROL)
+                    .and_then(|kept| kept.first().copied())
+                    .unwrap_or(0)
+                    & BW_OPTION_MASK;
                 let State { ram, shown, .. } = state;
-                shown.copy_from_slice(&ram[0]);
+                match option {
+                    BW_OPTION_BYPASS => shown.fill(0),
+                    BW_OPTION_INVERT => {
+                        for (glass, byte) in shown.iter_mut().zip(&ram[0]) {
+                            *glass = !*byte;
+                        }
+                    }
+                    _ => shown.copy_from_slice(&ram[0]),
+                }
                 state.generation = state.generation.wrapping_add(1);
                 state.busy_left = self.refresh_ticks;
             }
@@ -813,8 +969,10 @@ impl Shared {
             | op::X_WINDOW
             | op::Y_WINDOW
             | op::FILL
+            | op::FILL2
             | op::X_COUNTER
-            | op::Y_COUNTER => {}
+            | op::Y_COUNTER
+            | op::NOP => {}
             _ => {
                 if let Some(at) = SETUP_OPS.iter().position(|known| *known == opcode) {
                     // Sent again, its parameters start again.
@@ -897,16 +1055,10 @@ impl Shared {
             }
             (op::X_COUNTER, 0) => state.regs.x = byte,
             (op::Y_COUNTER, 1) => state.regs.y = u16::from_le_bytes([args[0], args[1]]),
-            (op::FILL, 0) => {
-                // Only the coarsest pattern is known: one value over the
-                // whole RAM.
-                if byte & !FILL_VALUE == FILL_WHOLE {
-                    let value = if byte & FILL_VALUE != 0 { 0xff } else { 0x00 };
-                    state.ram[0].fill(value);
-                } else {
-                    state.note_unlisted(op::FILL);
-                }
-            }
+            (op::FILL | op::FILL2, 0) => match pattern(byte, self.line, self.gates) {
+                Some(fill) => state.ram[usize::from(opcode == op::FILL2)] = fill,
+                None => state.note_unlisted(opcode),
+            },
             _ => {
                 if let Some(at) = SETUP_OPS.iter().position(|known| *known == opcode) {
                     let kept = &mut state.regs.setup[at];
@@ -1662,9 +1814,113 @@ mod tests {
         assert_eq!(dev.unlisted_commands(), [op::FILL]);
     }
 
+    #[test]
+    fn a_regular_pattern_fill_paints_a_checkerboard_of_its_steps() {
+        let dev = panel();
+        // 8 gate lines by 16 sources, the first step black.
+        cmd(&dev, op::FILL, &[0x01]);
+        let ram = dev.ram(0);
+        assert_eq!(&ram[..5], [0x00, 0x00, 0xff, 0xff, 0x00]);
+        assert_eq!(&ram[7 * 50..7 * 50 + 3], [0x00, 0x00, 0xff]);
+        assert_eq!(&ram[8 * 50..8 * 50 + 3], [0xff, 0xff, 0x00]);
+        assert_eq!(&ram[16 * 50..16 * 50 + 3], [0x00, 0x00, 0xff]);
+        // 128 lines by 8 sources, the first step white.
+        cmd(&dev, op::FILL, &[0xc0]);
+        let ram = dev.ram(0);
+        assert_eq!(&ram[127 * 50..127 * 50 + 2], [0xff, 0x00]);
+        assert_eq!(&ram[128 * 50..128 * 50 + 2], [0x00, 0xff]);
+        assert_eq!(dev.ram(1), alloc::vec![0; 50 * 300], "the second RAM");
+        assert_eq!(dev.unlisted_commands(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn the_second_ram_has_its_own_pattern_fill() {
+        let dev = panel();
+        cmd(&dev, op::FILL2, &[0xe6]);
+        assert_eq!(dev.ram(1), alloc::vec![0xff; 50 * 300]);
+        assert_eq!(dev.ram(0), alloc::vec![0x00; 50 * 300]);
+        cmd(&dev, op::FILL2, &[0x00]);
+        assert_eq!(&dev.ram(1)[..2], [0x00, 0xff]);
+        // A variant-specific step size is not interpreted.
+        cmd(&dev, op::FILL2, &[0x77]);
+        assert_eq!(&dev.ram(1)[..2], [0x00, 0xff]);
+        assert_eq!(dev.unlisted_commands(), [op::FILL2]);
+    }
+
+    #[test]
+    fn the_y_first_entry_mode_steps_down_the_window_before_across_it() {
+        let dev = panel();
+        cmd(&dev, op::DATA_ENTRY, &[0x07]);
+        window(&dev, (2, 3), (10, 11));
+        cmd(&dev, op::WRITE_RAM, &[1, 2, 3, 4, 5]);
+        let ram = dev.ram(0);
+        assert_eq!((ram[10 * 50 + 2], ram[11 * 50 + 2]), (5, 2));
+        assert_eq!((ram[10 * 50 + 3], ram[11 * 50 + 3]), (3, 4));
+        assert_eq!((dev.registers().x, dev.registers().y), (2, 11));
+
+        // Both counters down, Y first.
+        cmd(&dev, op::DATA_ENTRY, &[0x04]);
+        cmd(&dev, op::X_COUNTER, &[3]);
+        cmd(&dev, op::Y_COUNTER, &[11, 0]);
+        cmd(&dev, op::WRITE_RAM, &[6, 7, 8]);
+        let ram = dev.ram(0);
+        assert_eq!(
+            (ram[11 * 50 + 3], ram[10 * 50 + 3], ram[11 * 50 + 2]),
+            (6, 7, 8)
+        );
+    }
+
     // -----------------------------------------------------------------------
     // The update and the glass
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn the_update_reads_the_ram_through_its_black_and_white_option() {
+        let dev = panel();
+        cmd(&dev, op::FILL, &[0xe6]);
+        // The red-RAM nibble leaves a black-and-white glass alone.
+        cmd(&dev, op::UPDATE_CONTROL, &[0x40, 0x00]);
+        cmd(&dev, op::ACTIVATE, &[]);
+        assert_eq!(whites(&dev), 400 * 300);
+        // Bypassed as zeros: black.
+        cmd(&dev, op::UPDATE_CONTROL, &[0x04, 0x00]);
+        cmd(&dev, op::ACTIVATE, &[]);
+        assert_eq!(whites(&dev), 0);
+        // Inverted.
+        window(&dev, (0, 0), (0, 0));
+        cmd(&dev, op::WRITE_RAM, &[0x0f]);
+        cmd(&dev, op::UPDATE_CONTROL, &[0x08, 0x00]);
+        cmd(&dev, op::ACTIVATE, &[]);
+        assert_eq!(whites(&dev), 4);
+        assert_eq!(dev.ram(0)[0], 0x0f, "the RAM itself is untouched");
+        // A reset returns the option to normal.
+        cmd(&dev, op::SW_RESET, &[]);
+        cmd(&dev, op::ACTIVATE, &[]);
+        assert_eq!(whites(&dev), 400 * 300 - 4);
+    }
+
+    #[test]
+    fn the_update_sequence_resets_to_every_stage_and_a_nop_is_known() {
+        let dev = panel();
+        assert_eq!(dev.registers().update_sequence, 0xff);
+        cmd(&dev, op::UPDATE_SEQUENCE, &[0xc7]);
+        cmd(&dev, op::SW_RESET, &[]);
+        assert_eq!(dev.registers().update_sequence, 0xff);
+
+        // A NOP ends a RAM write, and is no unlisted command.
+        window(&dev, (0, 49), (0, 299));
+        let slave = dev.spi_slave();
+        dev.set_dc(Level::Low);
+        exchange(&*slave, u32::from(op::WRITE_RAM));
+        dev.set_dc(Level::High);
+        exchange(&*slave, 0xaa);
+        dev.set_dc(Level::Low);
+        exchange(&*slave, u32::from(op::NOP));
+        dev.set_dc(Level::High);
+        exchange(&*slave, 0x55);
+        assert_eq!(&dev.ram(0)[..2], [0xaa, 0x00]);
+        assert_eq!(dev.unlisted_commands(), Vec::<u8>::new());
+    }
 
     #[test]
     fn display_ram_reaches_the_glass_only_on_an_update() {
@@ -1857,9 +2113,9 @@ mod tests {
         let dev = panel();
         let before = (dev.registers(), dev.ram(0));
         cmd(&dev, 0x10, &[0x01]);
-        cmd(&dev, 0x7f, &[1, 2, 3]);
+        cmd(&dev, 0x03, &[1, 2, 3]);
         cmd(&dev, 0x10, &[0x00]);
-        assert_eq!(dev.unlisted_commands(), [0x10, 0x7f]);
+        assert_eq!(dev.unlisted_commands(), [0x03, 0x10]);
         assert_eq!((dev.registers(), dev.ram(0)), before);
         // And the part still answers.
         cmd(&dev, op::TEMP_WRITE, &[3]);
