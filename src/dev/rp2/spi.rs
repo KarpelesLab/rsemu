@@ -85,8 +85,8 @@
 //!
 //! # On the wire
 //!
-//! **Nobody watching**, the pins show static levels and cost nothing: SCK at
-//! its idle polarity (`SPO`), TX low, CSn following `SSPFSS` frame by frame.
+//! **Nobody watching**, the pins cost nothing: CSn follows `SSPFSS` frame by
+//! frame, and SCK and TX are worked out only when software reads them (below).
 //!
 //! **A master's SCK or TX pin observed** — a wire on it (a jumper, a probe),
 //! an enabled GPIO interrupt, a PIO program sampling it; see
@@ -115,11 +115,16 @@
 //! clear. So `spi/spi_master_slave` of pico-examples works with the two
 //! controllers of one chip jumpered together.
 //!
+//! **A pin read by software while nobody observes it** shows the frame all
+//! the same, at the instant of the read: each frame is placed on the pins'
+//! clock as it starts, watched or not, and a read of `GPIO_IN` or a pin's
+//! `STATUS` asks for the level there — so is `INTR`'s raw edge latch
+//! ([`pins`](super::pins), "Waveforms"). Nothing is scheduled for it.
+//!
 //! What is approximate: `SSPFSS` between two back-to-back frames with `SPH`
 //! clear rises and falls on the same tick — two edges to anything wired to
 //! it, and no width for something sampling it; the idle TX level is low
-//! rather than the last bit sent; a pin read by software while *unobserved*
-//! shows the static levels, not the frame.
+//! rather than the last bit sent.
 //!
 //! # Chip select, both ways
 //!
@@ -231,7 +236,9 @@ const CLASS_NAME: &str = "rp.spi";
 /// ([`ResetInput::save`](super::resetin::ResetInput::save)).
 /// 3: a frame carries its word, its place on the pins' clock and what was
 /// sampled off the RX pin; the slave's shifter follows the timeout.
-const STATE_VERSION: u32 = 3;
+/// 4: a frame carries its place on the pins' clock whether or not anybody
+/// watches them, after the rest of it.
+const STATE_VERSION: u32 = 4;
 
 /// The name of the interrupt output, `SSPINTR`.
 pub const IRQ_PIN: &str = "irq";
@@ -307,6 +314,10 @@ struct Frame {
     /// Where the frame is on the pins' clock, while somebody watches SCK or
     /// TX: it then ends when the pins say so, not at `done_at`.
     wire: Option<Span>,
+    /// Where the frame is on the pins' clock whether or not anybody watches
+    /// them: what a read of a pin nobody observes is answered from. Equal
+    /// to `wire` while that is set.
+    shadow: Option<Span>,
     /// RX is a pin something outside the chip drives: the word received is
     /// the one sampled there, `taken` bits of it so far, first bit highest.
     rx_pin: bool,
@@ -385,6 +396,10 @@ struct State {
     /// The bank tick a frame on the pins ended on, for the one that follows
     /// it to begin on. Only ever set inside one catch-up.
     wire_chain: Option<u64>,
+    /// The bank tick a frame ended on by its own clock, for the one that
+    /// follows it on the pins (`Frame::shadow`) to begin on. Only ever set
+    /// inside one catch-up.
+    shadow_chain: Option<u64>,
     /// Where the frame that follows a completed one starts. Only ever set
     /// inside one catch-up, so it is not in a snapshot.
     chain_at: Option<u64>,
@@ -422,6 +437,7 @@ impl State {
             csn_low: 0,
             slave: Slave::IDLE,
             wire_chain: None,
+            shadow_chain: None,
             chain_at: None,
             tick: 0,
         }
@@ -524,6 +540,9 @@ impl State {
                     .done_at
                     .saturating_add(TIMEOUT_BITS * self.bit_ticks());
                 self.chain_at = Some(frame.done_at);
+                self.shadow_chain = frame
+                    .shadow
+                    .map(|span| span.edge(2 * u64::from(self.bits())));
             }
             let more = self.running() && !self.tx.is_empty();
             if self.fss_low && !(more && self.continuous()) {
@@ -533,6 +552,7 @@ impl State {
             if !more {
                 self.chain_at = None;
                 self.wire_chain = None;
+                self.shadow_chain = None;
                 return Step::Idle;
             }
             let start = self.chain_at.take().unwrap_or(self.tick);
@@ -544,6 +564,7 @@ impl State {
                 miso: None,
                 mosi,
                 wire: None,
+                shadow: None,
                 rx_pin: false,
                 sampled: 0,
                 taken: 0,
@@ -573,7 +594,7 @@ impl State {
     /// whole time.
     fn wave(&self, tick: u64) -> (bool, bool, Option<u64>) {
         let spo = self.cr0 & CR0_SPO != 0;
-        let Some(span) = self.frame.and_then(|f| f.wire) else {
+        let Some(span) = self.frame.and_then(|f| f.wire.or(f.shadow)) else {
             return (spo, false, None);
         };
         let mosi = self.frame.map_or(0, |f| f.mosi);
@@ -807,6 +828,9 @@ struct Shared {
     on_wire: AtomicBool,
     /// Enabled as a slave: the pins' edges are this block's clock.
     slave: AtomicBool,
+    /// The pins last reported as carrying a moving output
+    /// ([`PinBank::set_live`]).
+    live: AtomicU64,
 }
 
 /// Where the controller's signals are: the bank, pin function 1 on it and
@@ -935,14 +959,12 @@ impl Shared {
 
     /// Put the levels on the mux. A master drives SCK, TX and CSn: CSn
     /// following `SSPFSS`, and SCK and TX as the frame in flight has them
-    /// where the device stands if somebody is watching, else idle (SCK at
-    /// `SPO`, TX low). A slave drives TX alone, while it is selected and
+    /// where the device stands on the pins' clock. A slave drives TX alone, while it is selected and
     /// `SOD` is clear. **No lock held.**
     fn drive_pins(&self) {
         let Some(pins) = self.io() else {
             return;
         };
-        let watched = Shared::watched(&pins);
         let all = pins.sck | pins.tx | pins.csn;
         let level = |on: bool, mask: u64| if on { mask } else { 0 };
         let (out, oe) = {
@@ -951,17 +973,52 @@ impl Shared {
                 let on = state.is_slave() && state.slave.selected && state.cr1 & CR1_SOD == 0;
                 (level(state.slave.out, pins.tx), level(on, pins.tx))
             } else {
-                let (sck, tx) = if watched {
-                    let (sck, tx, _) = state.wave(pins.bank.tick());
-                    (sck, tx)
-                } else {
-                    (state.cr0 & CR0_SPO != 0, false)
-                };
+                // Watched or not, the frame as it stands on the pins' clock
+                // where the bank is; a read of a pin nobody observes asks
+                // again at its own instant.
+                let (sck, tx, _) = state.wave(pins.bank.tick());
                 let out = level(sck, pins.sck) | level(tx, pins.tx) | level(!state.fss_low, pins.csn);
                 (out, all)
             }
         };
         pins.bank.drive_function(&pins.function, all, out, oe);
+        // SCK and TX are a waveform while a master's frame is in flight.
+        let live = {
+            let state = self.state.lock();
+            if state.cr1 & CR1_MS == 0 && state.frame.is_some_and(|f| f.shadow.is_some()) {
+                pins.sck | pins.tx
+            } else {
+                0
+            }
+        };
+        if self.live.swap(live, Ordering::AcqRel) != live {
+            pins.bank.set_live(&pins.function, pins.sck | pins.tx, live);
+        }
+    }
+
+    /// A frame nobody watches is about to complete by the device's own
+    /// clock, and be forgotten: have the bank latch the edges it made on
+    /// pins nobody observes first ([`PinBank::settle_lazy`]). **No lock
+    /// held.**
+    fn settle_ending_frame(&self) {
+        let live = self.live.load(Ordering::Acquire);
+        if live == 0 {
+            return;
+        }
+        let end = {
+            let state = self.state.lock();
+            state
+                .frame
+                .filter(|f| f.miso.is_some() && f.wire.is_none() && f.done_at <= state.tick)
+                .and_then(|f| f.shadow)
+                .map(|span| span.edge(2 * u64::from(state.bits())))
+        };
+        if let Some(end) = end
+            && let Some(pins) = self.io()
+            && pins.bank.lazy_pins() & live != 0
+        {
+            pins.bank.settle_lazy(end);
+        }
     }
 
     /// One bit time in bank ticks — clk_sys cycles — as a fraction, for a
@@ -1031,6 +1088,7 @@ impl Shared {
         let before = self.state.lock().frame.map(|f| (f.done_at, f.wire));
         loop {
             let has_fss = self.has_fss();
+            self.settle_ending_frame();
             let step = self.state.lock().step(has_fss);
             match step {
                 Step::Idle => break,
@@ -1050,22 +1108,30 @@ impl Shared {
                         let rx = pins.function.listening() & pins.rx;
                         rx & pins.bank.outside_driven() != 0
                     });
+                    let all = self.io();
                     let mut state = self.state.lock();
                     let bit = state.bit_ticks();
                     let chained = state.wire_chain.take();
+                    let shadowed = state.shadow_chain.take();
                     if let Some(frame) = &mut state.frame
                         && frame.miso.is_none()
                     {
                         frame.miso = Some(miso);
                         frame.rx_pin = rx_pin;
-                        frame.wire = pins.as_ref().map(|pins| {
+                        // Placed on the pins' clock whether or not anybody
+                        // watches: a read of a pin nobody observes asks.
+                        frame.shadow = all.as_ref().map(|pins| {
                             let (num, den) = Shared::bit_time(pins, bit);
                             Span {
-                                start: chained.or(writer).unwrap_or_else(|| pins.bank.tick()),
+                                start: chained
+                                    .or(shadowed)
+                                    .or(writer)
+                                    .unwrap_or_else(|| pins.bank.tick()),
                                 num,
                                 den,
                             }
                         });
+                        frame.wire = frame.shadow.filter(|_| pins.is_some());
                     }
                 }
             }
@@ -1246,6 +1312,18 @@ impl RegBlock for Shared {
 
 impl PinWave for Shared {
     fn wave(&self, tick: u64, asked: u64) -> Option<u64> {
+        self.wave_at(tick, asked, false)
+    }
+
+    fn wave_any(&self, tick: u64, asked: u64) -> Option<u64> {
+        self.wave_at(tick, asked, true)
+    }
+}
+
+impl Shared {
+    /// [`PinWave::wave`], and with `any` the next change whether or not
+    /// anybody watches the pins ([`PinWave::wave_any`]).
+    fn wave_at(&self, tick: u64, asked: u64, any: bool) -> Option<u64> {
         let pins = self.io()?;
         let outputs = pins.sck | pins.tx;
         if asked & pins.function.selected() & outputs == 0 || self.slave.load(Ordering::Acquire) {
@@ -1275,7 +1353,7 @@ impl PinWave for Shared {
             level(sck, pins.sck) | level(tx, pins.tx),
             outputs,
         );
-        next.filter(|_| Shared::watched(&pins))
+        next.filter(|_| any || Shared::watched(&pins))
     }
 }
 
@@ -1408,6 +1486,7 @@ impl Spi {
             io: Mutex::with_rank(LockRank::LEAF, None),
             on_wire: AtomicBool::new(false),
             slave: AtomicBool::new(false),
+            live: AtomicU64::new(0),
         });
         let region = Arc::new(Region::io(
             "spi",
@@ -1464,6 +1543,7 @@ impl Device for Spi {
             miso: None,
             mosi: 0,
             wire: None,
+            shadow: None,
             rx_pin: false,
             sampled: 0,
             taken: 0,
@@ -1497,7 +1577,19 @@ impl Device for Spi {
         w.write_u16(slave.word)?;
         w.write_bool(slave.empty)?;
         w.write_bool(slave.out)?;
-        w.write_u64(state.tick)
+        w.write_u64(state.tick)?;
+        let shadow = frame.shadow.unwrap_or(Span {
+            start: 0,
+            num: 1,
+            den: 1,
+        });
+        w.write_bool(frame.shadow.is_some())?;
+        w.write_u64(shadow.start)?;
+        for part in [shadow.num, shadow.den] {
+            w.write_u64((part >> 64) as u64)?;
+            w.write_u64(part as u64)?;
+        }
+        Ok(())
         // The output wires are wiring, not chip state.
     }
 
@@ -1542,6 +1634,7 @@ impl Device for Spi {
             miso: Some(if exchanged { miso } else { u16::MAX }),
             mosi,
             wire: on_wire.then_some(span),
+            shadow: None,
             rx_pin: r.read_bool()?,
             sampled: r.read_u16()?,
             taken: r.read_u8()?.min(16),
@@ -1560,6 +1653,33 @@ impl Device for Spi {
             out: r.read_bool()?,
         };
         state.tick = r.read_u64()?;
+        let shadowed = r.read_bool()?;
+        let shadow_start = r.read_u64()?;
+        let mut wide = || -> Result<u128> {
+            Ok((u128::from(r.read_u64()?) << 64) | u128::from(r.read_u64()?))
+        };
+        let shadow = Span {
+            start: shadow_start,
+            num: wide()?.max(1),
+            den: wide()?.max(1),
+        };
+        if let Some(frame) = &mut state.frame {
+            frame.shadow = shadowed.then_some(shadow);
+        }
+        // Which outputs are moving follows from the frame; what is on the
+        // pins is the bank's to restore.
+        let live = match self.shared.io() {
+            Some(pins)
+                if state.cr1 & CR1_MS == 0 && state.frame.is_some_and(|f| f.shadow.is_some()) =>
+            {
+                pins.sck | pins.tx
+            }
+            _ => 0,
+        };
+        self.shared.live.store(live, Ordering::Release);
+        if let Some(pins) = self.shared.io() {
+            pins.bank.set_live(&pins.function, pins.sck | pins.tx, live);
+        }
 
         // A chip select is a line this master drives: re-establish it on the
         // bus, as a level and not an edge (`SpiBus::restore_select`).
@@ -2161,6 +2281,51 @@ mod tests {
         wr(dev, CLR + SSPCR1, CR1_SSE);
         wr(dev, XOR + SSPCR0, (rd(dev, SSPCR0) ^ (7 | mode)) & 0xcf);
         wr(dev, SET + SSPCR1, CR1_SSE);
+    }
+
+    #[test]
+    fn a_pin_nobody_observes_shows_the_frame_to_a_read() {
+        // GP16–23's raw interrupt word; GP18 is its third nibble.
+        const INTR2: u64 = 0x238;
+        const SCK_EDGES: u32 = 0b1100 << 8;
+        let (dev, _echo, io) = on_pins(None);
+        let bank = io.bank();
+        for pin in 16..20 {
+            mux(bank, pin, FUNCSEL_SPI);
+        }
+        set_mode(&dev, false, false);
+        bank.write_reg(INTR2, u32::MAX, AliasOp::Write, A).unwrap();
+        // Software polls SCK and TX through GPIO_IN, tick by tick, while
+        // nothing at all is scheduled for them.
+        wr(&dev, SSPDR, 0xa5);
+        assert_eq!(Device::next_event_tick(&io), None);
+        let (mut was, mut edges, mut bits) = (false, 0, 0u32);
+        for t in 0..=FRAME {
+            Device::advance_to(&io, t);
+            let pins = bank.inputs(A);
+            let sck = pins >> 18 & 1 != 0;
+            if sck != was {
+                edges += 1;
+                if sck {
+                    bits = (bits << 1) | (pins >> 19 & 1) as u32;
+                }
+                was = sck;
+            }
+        }
+        assert_eq!(edges, 16, "two edges a bit");
+        assert_eq!(bits, 0xa5);
+        tick(&dev, FRAME);
+        Device::advance_to(&io, FRAME + 1);
+        assert_eq!(bank.inputs(A) >> 18 & 3, 0, "idle again");
+        assert_eq!(bank.read_reg(INTR2, A).unwrap() & SCK_EDGES, SCK_EDGES);
+        // A frame no read looked at still left its edges in INTR.
+        bank.write_reg(INTR2, u32::MAX, AliasOp::Write, A).unwrap();
+        assert_eq!(bank.read_reg(INTR2, A).unwrap() & SCK_EDGES, 0);
+        wr(&dev, SSPDR, 0x3c);
+        tick(&dev, 2 * FRAME);
+        Device::advance_to(&io, 4 * FRAME);
+        assert_eq!(bank.read_reg(INTR2, A).unwrap() & SCK_EDGES, SCK_EDGES);
+        assert_eq!(Device::next_event_tick(&io), None);
     }
 
     #[test]
