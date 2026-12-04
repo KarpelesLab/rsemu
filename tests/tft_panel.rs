@@ -254,3 +254,68 @@ fn a_machine_snapshot_carries_the_panels_own_frame_memory() {
     assert_eq!(frame(&restored).hash(), painted);
     assert_eq!(restored.frame_counter(), picture.frame_counter());
 }
+
+/// `te = true` on a real board: the scheduler, not the test, walks the panel's
+/// scan, and a GPIO input wired to `TE` sees the pulse at the rate
+/// `FRCTRL2`/`PORCTRL` give (ST7789VW §9.2.18 note 1).
+#[cfg(feature = "dev-stm32")]
+#[test]
+fn the_tearing_effect_pin_pulses_at_the_datasheet_frame_rate() {
+    const GPIO: u64 = 0x4800_0000;
+    let entry = catalog::machine("tft-spi").expect("this build ships tft-spi");
+    // The catalog's board, given the panel's 10 MHz oscillator, `te = true`,
+    // and a GPIO port whose `IDR` bit 0 is the `TE` pin.
+    let mut source = entry.source.replace(
+        "object tft \"sitronix.st77xx\" {",
+        "osc lcdosc = 10000000 Hz\n  object tft \"sitronix.st77xx\" {\n    clock = lcdosc\n    te = true",
+    );
+    let end = source.rfind('}').expect("the machine block closes");
+    source.insert_str(
+        end,
+        "  object gpio \"st.gpio\" { variant = \"l4\" }\n  map mem 0x48000000 size 0x30 = gpio\n  wire tft.te -> gpio.in0\n",
+    );
+    let options = catalog::build_options().expect("the catalog agrees with itself");
+    let registry = catalog::registry().expect("a registry");
+    let mut m =
+        rsemu::machine::build(entry.name, &source, &registry, &options).expect("it realizes");
+
+    open(&mut m);
+    command(&mut m, 0x11); // SLPOUT
+    send(&mut m, 0x35, &[0x00]); // TEON, V-blanking only
+    poke(&m, CS, 0);
+
+    // Sample IDR every 20 µs for four frames and note each edge.
+    let step_ns = 20_000u64;
+    let mut now = 0u64;
+    let mut level = false;
+    let mut rises = Vec::new();
+    let mut highs = Vec::new();
+    let mut rose_at = 0u64;
+    while now < 70_000_000 {
+        m.run_for(GlobalTime::from_nanos(step_ns)).expect("it runs");
+        now += step_ns;
+        let high = peek(&m, GPIO + 0x10) & 1 != 0;
+        if high && !level {
+            rises.push(now);
+            rose_at = now;
+        } else if !high && level {
+            highs.push(now - rose_at);
+        }
+        level = high;
+    }
+    // 344 lines of 490 clocks at 10 MHz: 16.856 ms, and 24 of them high.
+    assert!(rises.len() >= 3, "TE pulsed {} times", rises.len());
+    for pair in rises.windows(2) {
+        let period = pair[1] - pair[0];
+        assert!(
+            period.abs_diff(16_856_000) <= step_ns,
+            "a frame took {period} ns"
+        );
+    }
+    for width in highs {
+        assert!(
+            width.abs_diff(1_176_000) <= step_ns,
+            "a pulse lasted {width} ns"
+        );
+    }
+}

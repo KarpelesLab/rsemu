@@ -2,8 +2,9 @@
 //! machine file gives it (issue #99; ST7789VW datasheet §8.15, §9.2.18).
 //!
 //! The unit tests in `src/dev/sitronix/st77xx/tests.rs` walk the frame clock
-//! by hand. These check what only a machine can: that `clock = …` is what
-//! registers the part with the scheduler, that a run then pulses `te` at the
+//! by hand. These check what only a machine can: that `te = true`, or a
+//! `clock = …` with `te` unset, is what registers the part with the
+//! scheduler, that a run then pulses `te` at the
 //! `FRCTRL2` rate in virtual time with nobody advancing it by hand, and that the
 //! descriptions which cannot mean anything are refused when the board is built.
 //!
@@ -155,4 +156,29 @@ fn descriptions_that_cannot_pulse_are_refused() {
         .replace("  wire tft.te -> tear.in\n", "");
     let err = build(&st7735).expect_err("refused");
     assert!(err.contains("ST7735"), "{err}");
+}
+
+#[test]
+fn te_spelled_out_matches_the_clock_alone_and_te_false_keeps_it_dark() {
+    let explicit = BOARD.replace("clock = lcdclk, ", "clock = lcdclk, te = true, ");
+    let (mut m, tft) = build(&explicit).unwrap_or_else(|e| panic!("the board: {e}"));
+    assert!(m.device("tft").expect("the panel").device().is_lazy());
+    strobe(&m, false, SLPOUT);
+    strobe(&m, false, TEON);
+    strobe(&m, true, 0x00);
+    let rises = rises_in_a_second(&mut m, &tft);
+    assert!((59..=61).contains(&rises), "{rises}");
+
+    // `te = false` on a clocked part: no scan, and wiring `te` is refused.
+    let dark = BOARD.replace("clock = lcdclk, ", "clock = lcdclk, te = false, ");
+    let err = build(&dark).expect_err("refused");
+    assert!(err.contains("te"), "{err}");
+    let dark = dark.replace("  wire tft.te -> tear.in\n", "");
+    let (m, _) = build(&dark).unwrap_or_else(|e| panic!("the board: {e}"));
+    assert!(!m.device("tft").expect("the panel").device().is_lazy());
+
+    // `te = true` with nothing to time it.
+    let unclocked = BOARD.replace("clock = lcdclk, ", "te = true, ");
+    let err = build(&unclocked).expect_err("refused");
+    assert!(err.contains("clock"), "{err}");
 }
