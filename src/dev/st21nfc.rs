@@ -55,7 +55,7 @@
 //!   **NFCC features** in `CORE_INIT_RSP`. The first is the
 //!   `manufacturer-info` property, 26 zero octets by default; the second is
 //!   zero. The length of 26 is what a host driver for the family expects; no
-//!   ST document was consulted for the layout of either.
+//!   public ST document gives the layout of either.
 //! * **Configuration parameters**. Whatever `CORE_SET_CONFIG_CMD` sets is
 //!   kept and answered `STATUS_OK`; no parameter is validated or acted on,
 //!   and there is no `CORE_GET_CONFIG_CMD`.
@@ -90,10 +90,33 @@
 //!
 //! NFC Forum, *NFC Controller Interface (NCI) Technical Specification*,
 //! version 2.0: §3.4 for the control packet format, §4.1 for the reset
-//! messages, §7.3.1 for deactivation out of discovery. The I²C address
-//! (`0x08`), the split read, the interrupt polarity and the reset pin are
-//! modelled from how a host driver for the family uses the part; no ST data
-//! sheet was consulted.
+//! messages, §7.3.1 for deactivation out of discovery. The NFC Forum sells
+//! the specification; it was not checked again for these references. The I²C
+//! address (`0x08`), the split read, the interrupt polarity and the reset pin
+//! are modelled from how a host driver for the family uses the part.
+//!
+//! ST publishes only data briefs for the family. The full data sheets, which
+//! would give the address, the pins and the timing, are not public. What the
+//! briefs say agrees with the model:
+//!
+//! * **NCI 2.0**, the version `CORE_RESET_NTF` reports: ST21NFCD data brief,
+//!   DocID030297 Rev 2 (February 2017), §1; ST54J data brief, DB3214 Rev 4
+//!   (April 2019), §2; ST54K data brief, DB3731 Rev 2 (May 2021), §2.
+//! * **The host talks to the controller over an I²C slave interface**:
+//!   DocID030297 Rev 2, page 1 ("I2C slave interface up to 3.4 MHz"); DB3214
+//!   Rev 4 and DB3731 Rev 2, page 1 and §2 (an I²C slave interface dedicated to
+//!   the controller, the SPI one being the secure element's).
+//! * **Manufacturer `0x02`** in `CORE_RESET_NTF`: ST's IC manufacturer code,
+//!   as ST's own parts report it, for example ST25DV04K data sheet DS10925 Rev
+//!   12, Table 85 (UID byte 6, "IC manufacturing code", `02h`).
+//!
+//! # Known differences
+//!
+//! * The later members, the ST54L (data brief DB5049 Rev 2, October 2023, §1)
+//!   and the ST21NFCL (DB5294 Rev 1, June 2024, §1), speak **NCI 2.1**. The
+//!   model always reports NCI 2.0 (`0x20`), as the ST21NFCD, ST54J and ST54K
+//!   do; a host that reads the version back from one of those two parts sees
+//!   `0x21` where the model gives `0x20`.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
