@@ -732,6 +732,12 @@ const ALLOW: &[(&str, &str, &str, &str)] = &[
     ),
     ("I2C*", "IC_ENABLE", "*", "ABORT is self-clearing"),
     (
+        "I2C*",
+        "IC_FS_SPKLEN",
+        "*",
+        "§12.2: hardware turns a write below 1 into 1",
+    ),
+    (
         "PIO*",
         "SM*_INSTR",
         "*",
