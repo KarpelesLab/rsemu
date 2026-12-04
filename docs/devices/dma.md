@@ -15,6 +15,7 @@ deadlocks in release and panics in debug. This page is the shared part.
 | STM32 stream controller (F2/F4/F7) | ST **RM0090** §10 |
 | STM32 channel controller (F0/F1/F3/L0/L1/L4/G0/G4/WB) | ST **RM0351** §11, Table 41 for the data-width conversion |
 | STM32 DMAMUX (L4+/G4/H7/WB) | ST **RM0432** §14 — *not implemented*; `st.dmamux` does not exist |
+| STM32 DMA2D, the Chrom-ART blitter (F42x/F43x, F7, U5) | ST **RM0090** §11; RM0385 and RM0456 for the F7's and U5's additions — `st.dma2d`, a lazily advanced bus master (`dev/stm32/dma2d.rs`) |
 
 ## The three seams a controller sits on
 

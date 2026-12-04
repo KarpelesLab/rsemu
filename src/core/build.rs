@@ -158,6 +158,7 @@ features! {
     "cpu-arm-v6m",
     "dev-stm32",
     "dev-stm32-dma",
+    "dev-stm32-dma2d",
     "dev-stm32-dmamux",
     "dev-stm32-exti",
     "dev-stm32-firewall",

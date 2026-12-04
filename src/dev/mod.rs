@@ -249,6 +249,7 @@ pub mod sms;
 #[cfg(any(
     feature = "dev-stm32",
     feature = "dev-stm32-dma",
+    feature = "dev-stm32-dma2d",
     feature = "dev-stm32-dmamux",
     feature = "dev-stm32-sdmmc",
     feature = "dev-stm32-sdio",

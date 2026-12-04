@@ -16,6 +16,7 @@
 //! | [`sdio`] | `stm32.sdio` | the F2/F4/F7 SDIO and the L1/L4 SDMMC1: the older block, its thirty-two-word FIFO and an **external** DMA request |
 //! | [`spi`] | `stm32.spi` | an SPI master and slave in either generation by `variant`: RM0090 §28's F4 block, or RM0351 §42's with its FIFO and programmable `DS` |
 //! | [`dma`] | `st.dma` | a DMA controller in either family layout: eight streams (RM0090 §10) or seven channels (RM0351 §11) |
+//! | [`dma2d`] | `st.dma2d` | the Chrom-ART accelerator of the F42x/F7/U5: fills, copies, pixel-format conversion and blending as a bus master, both CLUTs (RM0090 §11) |
 //! | [`dmamux`] | `st.dmamux` | the DMA request multiplexer of the L4+/G4/WB (RM0432 §14): `CxCR` routing, synchronization and the four request generators |
 //! | [`octospi`] | `st.octospi` | the L4+/H7A3/L5/U5 OCTOSPI, indirect and memory-mapped |
 //! | [`octospim`] | `st.octospim` | the L4+ OCTOSPI I/O manager: which controller drives which port's pins |
@@ -94,6 +95,10 @@ pub mod sdio;
 #[cfg(feature = "dev-stm32-dma")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dma")))]
 pub mod dma;
+
+#[cfg(feature = "dev-stm32-dma2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dma2d")))]
+pub mod dma2d;
 
 #[cfg(feature = "dev-stm32-dmamux")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dmamux")))]
@@ -249,6 +254,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     usart::register(registry)?;
     #[cfg(feature = "dev-stm32-dma")]
     dma::register(registry)?;
+    #[cfg(feature = "dev-stm32-dma2d")]
+    dma2d::register(registry)?;
     #[cfg(feature = "dev-stm32-dmamux")]
     dmamux::register(registry)?;
     #[cfg(feature = "dev-stm32-sdmmc")]
@@ -328,6 +335,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     usart::bind(bindings)?;
     #[cfg(feature = "dev-stm32-dma")]
     dma::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-dma2d")]
+    dma2d::bind(bindings)?;
     #[cfg(feature = "dev-stm32-dmamux")]
     dmamux::bind(bindings)?;
     #[cfg(feature = "dev-stm32-sdmmc")]
@@ -408,6 +417,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.extend([devinfo::schema(), gpio::schema(), usart::schema()]);
     #[cfg(feature = "dev-stm32-dma")]
     out.push(dma::schema());
+    #[cfg(feature = "dev-stm32-dma2d")]
+    out.push(dma2d::schema());
     #[cfg(feature = "dev-stm32-dmamux")]
     out.push(dmamux::schema());
     #[cfg(feature = "dev-stm32-sdmmc")]

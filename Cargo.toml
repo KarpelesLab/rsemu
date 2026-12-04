@@ -275,6 +275,7 @@ full = [
     "cpu-arm-v6m",
     "dev-stm32",
     "dev-stm32-dma",
+    "dev-stm32-dma2d",
     "dev-stm32-dmamux",
     "dev-stm32-exti",
     "dev-stm32-firewall",
@@ -2370,6 +2371,27 @@ dev-stm32 = ["bus-swi"]
 # and RM0351; no emulator source was consulted (ROADMAP.md §1).
 # `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-dma = []
+
+# The STM32 DMA2D, the Chrom-ART accelerator (src/dev/stm32/dma2d.rs), class
+# `st.dma2d`: the 2D blitter of the F427/437/429/439, the F7, H7 and U5. It
+# fills a rectangle with a colour, copies one, converts it between pixel
+# formats, or blends a foreground over a background -- every input format of
+# RM0090 §11 (ARGB8888 down to L4/A4, through both 256-entry CLUTs and their
+# automatic load) and every output format, the alpha modes, and the blender's
+# equations in integer arithmetic. Firmware that draws its UI through it, like
+# the Trezor Model T's, gets pixels where it asked for them and `TCIF` when
+# they are there.
+#
+# It is a **bus master** on the space its object names (`space = dmabus`), and
+# **lazily advanced** on its clock domain: a pixel costs a tick per memory
+# access plus `AMTCR`'s dead time, so a transfer takes virtual time, and
+# `SUSP`, `ABORT`, the line watermark and the configuration-error checks
+# behave as the manual says. One `irq` output; `enable`/`reset` take
+# `RCC_AHB1ENR.DMA2DEN`. `variant = "f7"` adds `AI`/`RBS` (RM0385) and
+# `variant = "u5"` the line-offset mode and fixed-colour blends (RM0456).
+# YCbCr input is not modelled. No emulator, driver or HAL source was consulted
+# (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.
+dev-stm32-dma2d = []
 
 # The STM32 DMAMUX (src/dev/stm32/dmamux.rs), class `st.dmamux`: the request
 # multiplexer that the L4+/G0/G4/WB/H7/L5/U5 put between their peripherals and
