@@ -70,22 +70,73 @@
 //! and, through `drive`, the end of a run (below).
 //!
 //! The key policy of §2.2.6 is enforced where a slot is used *as a key*
-//! (`Shared::use_key` has the list): `ReqAuth` wants a `CheckMac` on its
-//! `AuthKey` since the last sleep and not undone by a failed one;
+//! (`Shared::use_key` has the list): `ReqAuth` wants `AuthValid` with its
+//! `AuthKey` as `AuthKeyID` — a `CheckMac` on it since the last sleep, not
+//! undone by a failed one on the same slot ("The SWI GPIO", below);
 //! `ReqRandom` wants a `TempKey` the part made itself; a `LimitedUse` key
 //! counts `Counter[0]` up on every use and fails, with `Counter` itself, at
 //! the `CountMatch` value. `DeriveKey` rolls or creates a key (without the
 //! authorising-MAC variant). The 608's message-digest buffer is filled by
 //! `Nonce` and `SHA` target `01` and read by `Sign` mode bit 5. An SWI part's
-//! **GPIO** (DS40002249B §8.4) is `Info` mode 3 under config byte 16, with
-//! its level on the `gpio` wire — the Coldcard's genuine light, which in mode
-//! 1 goes high only after a `CheckMac` on `SignalKey` — and byte 16 is not
-//! overwritten with an I²C address on such a part. The `ATECC608C` is a part.
+//! **GPIO** is `Info` mode 3 under config byte 16, on the `gpio` wire ("The
+//! SWI GPIO", below). The `ATECC608C` is a part.
 //!
 //! **Identity and persistence.** `serial` gives the nine-byte serial number
 //! instead of one derived from the seed, and `drive` keeps the whole part —
 //! keys, firmware digest, PIN counter — in a host file between runs ("Keeping
 //! the part between runs", below).
+//!
+//! # The SWI GPIO
+//!
+//! On a part ordered for the single wire (`I2C_Enable` bit 0 clear) the `SCL`
+//! pin is a general-purpose I/O, and configuration byte 16 — `I2C_Address` on
+//! an I²C part — says what it does (DS20005927A, the ATECC508A *complete*
+//! data sheet, Table 2-5 and §7 Table 7-1; the 608's `Info` keeps the same
+//! mode 3). Section numbers in this part of the docs are that sheet's.
+//!
+//! | byte 16 | mode | pin |
+//! | --- | --- | --- |
+//! | bits 1:0 = `00` | disabled | an input, tied low on the board; `Info` mode 3 is an error |
+//! | `01`, bit 3 = 0 | authorisation output (`Auth0`/`Auth1`) | an output at bit 2's default, driven to the other level once the `SignalKey` slot in bits 7:4 is authorised |
+//! | `01`, bit 3 = 1 | intrusion detection | an input; `Info` reports an internal latch set through authorisation |
+//! | `10` | input | `Info` reports the level on the pin |
+//! | `11` | output (`Output0`/`Output1`) | driven by `Info`, from bit 2's default |
+//!
+//! The part reads byte 16 at the **first wake after power-up** and drives
+//! the pin from then on; until then it is an input (§7). The direction and
+//! the level survive sleep and idle (§7) and go back to that state at the
+//! next power cycle. The pin is the `gpio` output port, so a board can hang
+//! an LED or an enable line on it; it is released (`Drive::HiZ`) whenever
+//! the pin is an input.
+//!
+//! **Authorisation** is the pair of volatile registers §2.2.5 calls
+//! `AuthValid` and `AuthKeyID`: a `CheckMac` that matches sets them to its
+//! slot, a miss on another slot leaves them as they were and a miss on the
+//! authorised one clears them (§2.2.5, "unless the keys also happen to be
+//! used as the source key"), and sleep clears them (§3.2.9).
+//! In authorisation-output mode the pin follows that slot as the data sheet
+//! has it: a match on `SignalKey` asserts it before the status comes back
+//! ("When an authorization is successfully performed on the slot in
+//! SignalKey, the SCL pin is asserted", Table 2-5), `Info` drives it back to
+//! the default without authorisation and to the other level only while
+//! `SignalKey` is the authorised slot (§9.9). One rule is the model's rather
+//! than the data sheet's: **a `CheckMac` that misses on `SignalKey` returns
+//! the pin to its default.** The sheet does not say what a miss does to the
+//! pin, and the reading taken is the one an authorisation *output* exists
+//! for — a host that re-checks a digest and gets it wrong must not be left
+//! showing the colour of the last time it got it right, which is what the
+//! secure-boot "genuine" light on boards that use this mode relies on
+//! (rsemu #27's interface comment, §3.1 and §4.2 M, where whether a miss or
+//! a later `CheckMac` on another slot moves the pin is listed as open on
+//! silicon). `ReqAuth` on a key reads the same two registers
+//! (`Shared::use_key`).
+//!
+//! Not modelled: a **falling edge clearing the intrusion latch** (§7 Table
+//! 7-1), because nothing listens to the pin as an input; and the answer to
+//! the one `Info` that turns an output pin into an input, which reports the
+//! net as it stood with the part still driving it — the wire is released
+//! once the command has finished, never from inside it (`CLAUDE.md`'s
+//! re-entrancy contract), and the next `Info` reads the released net.
 //!
 //! # What is not
 //!
@@ -97,6 +148,9 @@
 //!   `the_swi_transport_carries_the_same_packets_as_i2c` put one command
 //!   through one device two ways. A host that wires up the face the part was
 //!   not ordered with gets silence on real silicon; here it gets an answer.
+//! * **Two corners of the SWI GPIO** (below): a falling edge on the pin
+//!   clearing the intrusion latch, and the pin as an input while something
+//!   else drives it in the same instant the part lets go of it.
 //! * **A bit-banged SWI front end.** The data sheet defines the line's timings
 //!   as UART frames (§9.3.2), so [`crate::bus::swi`] carries frames. Firmware
 //!   that toggles the pulse widths through a GPIO would need an edge-level
@@ -252,8 +306,8 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
 use crate::core::sched::LazyHandle;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU8, AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::{Level, WireSource};
+use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::wire::{Drive, Level, WireSource};
 use crate::dev::medium::{self, Medium};
 use crate::machine::realize::Instance;
 
@@ -267,8 +321,13 @@ const CLASS_NAME: &str = "atmel.atecc";
 ///
 /// 2 adds the single-wire front end's framing state; 3 appends the HMAC
 /// context, the session binding and the message-digest buffer; 4 the
-/// authorisation and the GPIO ([`migrations`]).
-const STATE_VERSION: u32 = 4;
+/// authorised slot and a GPIO level; 5 replaces that with the GPIO pin and
+/// the authorisation registers ([`migrations`]).
+const STATE_VERSION: u32 = 5;
+
+/// The port the SWI GPIO — `SCL` on a single-wire part — drives (see "The
+/// SWI GPIO" in the module docs).
+pub const GPIO_PIN: &str = "gpio";
 
 // ---------------------------------------------------------------------------
 // The wire-level constants (§7.1, §9.1)
@@ -419,6 +478,12 @@ pub const LOCKVALUE_OFFSET: usize = 86;
 pub const LOCKCONFIG_OFFSET: usize = 87;
 /// `SlotLocked`, a bit per slot, `1` meaning unlocked (§2.2).
 pub const SLOTLOCKED_OFFSET: usize = 88;
+/// `I2C_Enable`: bit 0 set for an I²C part, clear for a single-wire one
+/// (DS20005927A Table 2-5).
+pub const I2C_ENABLE_OFFSET: usize = 14;
+/// `I2C_Address` on an I²C part, the GPIO control byte on a single-wire one
+/// (DS20005927A Table 2-5, §7).
+pub const I2C_ADDRESS_OFFSET: usize = 16;
 
 /// What a lock byte reads as while the zone is unlocked (§2.2).
 pub const UNLOCKED: u8 = 0x55;
@@ -655,6 +720,46 @@ impl Interface {
     }
 }
 
+/// What configuration byte 16 makes of the SWI GPIO (DS20005927A Table 2-5
+/// and §7 Table 7-1), as the part read it at its first wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpioMode {
+    /// An I²C part, or `GPIO_Mode` `00`: no GPIO, and `Info` mode 3 fails.
+    Disabled,
+    /// `01` with bit 3 clear: an output at `default`, driven to the other
+    /// level only for an authorised `signal_key`.
+    AuthOutput { default: bool, signal_key: u8 },
+    /// `01` with bit 3 set: an input, and a latch authorisation sets.
+    Intrusion { signal_key: u8 },
+    /// `10`: an input `Info` reports.
+    Input,
+    /// `11`: an output `Info` drives, starting at `default`.
+    Output { default: bool },
+}
+
+impl GpioMode {
+    /// Byte 16 of a part whose `I2C_Enable` is `i2c_enable`.
+    const fn decode(i2c_enable: u8, byte16: u8) -> GpioMode {
+        if i2c_enable & 0x01 != 0 {
+            // DS20005927A §9.9: on an I²C part "the GPIO mode always returns
+            // an error code"; byte 16 is the address there.
+            return GpioMode::Disabled;
+        }
+        let default = byte16 & 0x04 != 0;
+        let signal_key = byte16 >> 4;
+        match byte16 & 0x03 {
+            0b01 if byte16 & 0x08 != 0 => GpioMode::Intrusion { signal_key },
+            0b01 => GpioMode::AuthOutput {
+                default,
+                signal_key,
+            },
+            0b10 => GpioMode::Input,
+            0b11 => GpioMode::Output { default },
+            _ => GpioMode::Disabled,
+        }
+    }
+}
+
 /// Where the single-wire front end is in the token stream (DS40002249B §8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SwiPhase {
@@ -835,10 +940,6 @@ struct Shared {
     next_event: AtomicU64,
     /// The catch-up handle, once the machine has given us one.
     lazy: Mutex<Option<LazyHandle>>,
-    /// The GPIO's output wire, `gpio`, if a board connected one.
-    gpio_pin: Mutex<Option<WireSource>>,
-    /// The level last put on it: 0, 1, or 2 for "not driven yet".
-    gpio_driven: AtomicU8,
     /// What the part's random commands have drawn, published as
     /// [`ExportId::ENTROPY_METER`]. Observation only: never read here, never
     /// saved, untouched by reset.
@@ -852,6 +953,8 @@ struct Shared {
     /// What that file holds as far as this part knows, so a flush writes
     /// only what changed. Empty without a file.
     on_medium: Mutex<Vec<u8>>,
+    /// The [`GPIO_PIN`] output, once the machine has wired one.
+    gpio: Mutex<Option<WireSource>>,
 }
 
 /// "Nothing scheduled".
@@ -903,19 +1006,29 @@ struct State {
     /// the encrypted reads and writes bound to one key ([`State::session_for`]).
     /// Meaningful only while `temp_key_gendig` holds.
     gendig_slot: Option<u8>,
-    /// The slot the last `CheckMac` succeeded on, which `KeyConfig.ReqAuth`
-    /// asks for (§2.2.6). Volatile: kept through idle and later commands,
-    /// gone at sleep, and cleared by a `CheckMac` that fails (rsemu #27's
-    /// comment, §6, "Authorisation state").
-    auth_key: Option<u8>,
-    /// The SWI GPIO's level (DS40002249B §8.4, `Info` mode 3).
-    gpio: bool,
     /// The 608's message-digest buffer, a second volatile register beside
     /// `TempKey` (`SHA` target `01`; `Nonce` target `01`, and `Sign`'s source
     /// with mode bit 5).
     msg_digest: Option<[u8; 32]>,
     /// The two monotonic counters (§2.2, `Counter[0,1]`).
     counters: [u32; 2],
+
+    // -- the SWI GPIO and authorisation (DS20005927A §7, §2.2.5) ------------
+    /// Whether the first wake since power-up has read byte 16 and set the pin
+    /// up; before it the pin is an input (§7).
+    gpio_up: bool,
+    /// Byte 16 and `I2C_Enable` as that wake read them: a later write to
+    /// byte 16 takes effect at the next power cycle.
+    gpio_config: u8,
+    gpio_i2c_enable: u8,
+    /// Whether the pin is driving, rather than an input.
+    gpio_output: bool,
+    /// The level it drives — or, in intrusion mode, the latch.
+    gpio_level: bool,
+    /// `AuthValid` and `AuthKeyID`: a `CheckMac` has matched on that slot
+    /// since the part last slept (§2.2.5, §3.2.9).
+    auth_valid: bool,
+    auth_key: u8,
 
     // -- the single-wire front end (DS40002249B §8) -------------------------
     /// Whether the tokens coming in are a flag or a group byte.
@@ -1109,9 +1222,14 @@ impl Atecc {
             sha_hmac_key: None,
             gendig_slot: None,
             msg_digest: None,
-            auth_key: None,
-            gpio: false,
             counters: [0; 2],
+            gpio_up: false,
+            gpio_config: 0,
+            gpio_i2c_enable: 0,
+            gpio_output: false,
+            gpio_level: false,
+            auth_valid: false,
+            auth_key: 0,
             swi_phase: SwiPhase::Flag,
             swi_acc: 0,
             swi_bits: 0,
@@ -1228,17 +1346,12 @@ impl Atecc {
             next_event: AtomicU64::new(NO_EVENT),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
             meter: Arc::new(EntropyMeter::new()),
-            gpio_pin: Mutex::with_rank(LockRank::WIRE, None),
-            gpio_driven: AtomicU8::new(2),
             serial_given,
             media: supplied,
             on_medium: Mutex::with_rank(LockRank::LEAF, on_medium),
+            gpio: Mutex::with_rank(LockRank::WIRE, None),
         });
         shared.write_fixed_config();
-        {
-            let mut state = shared.state.lock();
-            state.gpio = shared.gpio_default(&state);
-        }
         let bus = bus_name
             .as_deref()
             .map(|name| buses::attach(props, name))
@@ -1480,10 +1593,6 @@ impl Atecc {
     }
 }
 
-/// The SWI GPIO's output wire (DS40002249B §8.4): the pin a Coldcard's
-/// genuine light hangs on.
-pub const GPIO_PIN: &str = "gpio";
-
 /// Where a slot starts in the flattened data zone.
 fn slot_offset(slot: usize) -> u64 {
     SLOT_SIZES.iter().take(slot.min(SLOTS)).sum()
@@ -1612,7 +1721,80 @@ impl State {
         self.sha_msg.clear();
         self.sha_active = false;
         self.sha_hmac_key = None;
-        self.auth_key = None;
+        // DS20005927A §2.2.5: `AuthValid` is "retained as long as power is
+        // applied, and the device does not enter the Sleep mode".
+        self.auth_valid = false;
+        self.auth_key = 0;
+    }
+
+    /// What the pin's mode is, once the first wake has read it.
+    fn gpio_mode(&self) -> GpioMode {
+        if !self.gpio_up {
+            return GpioMode::Disabled;
+        }
+        GpioMode::decode(self.gpio_i2c_enable, self.gpio_config)
+    }
+
+    /// §7: "During the device initialization, which occurs with the very
+    /// first wake operation, the contents of the I2C_Address field are read
+    /// and the GPIO pin will be driven to the state."
+    fn gpio_power_up(&mut self) {
+        if self.gpio_up {
+            return;
+        }
+        self.gpio_up = true;
+        self.gpio_config = self.config[I2C_ADDRESS_OFFSET];
+        self.gpio_i2c_enable = self.config[I2C_ENABLE_OFFSET];
+        let (output, level) = match self.gpio_mode() {
+            GpioMode::AuthOutput { default, .. } | GpioMode::Output { default } => (true, default),
+            // The intrusion latch "is set to zero" on power-up.
+            GpioMode::Intrusion { .. } | GpioMode::Input | GpioMode::Disabled => (false, false),
+        };
+        self.gpio_output = output;
+        self.gpio_level = level;
+    }
+
+    /// A power cycle: the pin is an input again until the next first wake.
+    fn gpio_power_down(&mut self) {
+        self.gpio_up = false;
+        self.gpio_output = false;
+        self.gpio_level = false;
+    }
+
+    /// What the part presents on the pin.
+    fn gpio_drive(&self) -> Drive {
+        if self.gpio_up && self.gpio_output {
+            Drive::strong(Level::from_bool(self.gpio_level))
+        } else {
+            Drive::HiZ
+        }
+    }
+
+    /// A `CheckMac` on `slot` matched or missed: the authorisation registers,
+    /// and the pin when it is an authorisation output for that slot.
+    fn authorise(&mut self, slot: u8, matched: bool) {
+        if matched {
+            // §3.2.9: "an internal AuthValid flag is set and the authorizing
+            // slot number is internally retained in AuthKeyID".
+            self.auth_valid = true;
+            self.auth_key = slot;
+        } else if self.auth_valid && self.auth_key == slot {
+            // §2.2.5: a failed attempt does not clear them "unless the keys
+            // also happen to be used as the source key" — which a miss on the
+            // authorised slot itself is. Read that way, a host cannot fail a
+            // check on a key and keep the authorisation it had for it.
+            self.auth_valid = false;
+        }
+        if let GpioMode::AuthOutput {
+            default,
+            signal_key,
+        } = self.gpio_mode()
+            && signal_key == slot
+        {
+            // Table 2-5: a match asserts the pin. A miss returning it to the
+            // default is this model's reading (module docs, "The SWI GPIO").
+            self.gpio_level = if matched { !default } else { default };
+        }
     }
 
     /// `CountMatch` (config byte 18): the value `Counter[0]` may not reach
@@ -1788,13 +1970,38 @@ impl Shared {
         state.config[13] = u8::from(self.part.has_aes());
         state.config[14] = self.interface.i2c_enable();
         state.config[15] = 0x00;
-        // Byte 16 is `I2C_Address` on an I²C part and the GPIO control on an
-        // SWI one (DS40002249B §8.4), where a provisioned image's value — a
-        // Coldcard's `E1` — has to survive (rsemu #27's comment, §6).
+        // Byte 16 is the I²C address only on an I²C part. On a single-wire
+        // one it is the GPIO control byte — writable until the configuration
+        // locks, read at the first wake (DS20005927A Table 2-5, §7) — and
+        // what a `config` image or a host's `Write` put there is the part's.
         if self.interface == Interface::I2c {
-            state.config[16] = self.address << 1;
+            state.config[I2C_ADDRESS_OFFSET] = self.address << 1;
         }
         self.publish(&state);
+    }
+
+    /// Drive the [`GPIO_PIN`] to what the state says, with no lock held
+    /// across the wire (`CLAUDE.md`, re-entrancy).
+    ///
+    /// Every path that can move the pin — a wake, a command, a reset, a
+    /// restore — ends with this, so the level is on the wire before the
+    /// host can read the answer of the command that moved it.
+    fn refresh_gpio(&self) {
+        let drive = self.state.lock().gpio_drive();
+        let source = self.gpio.lock().clone();
+        if let Some(source) = source {
+            source.drive(drive);
+        }
+    }
+
+    /// The level on the pin as an input: the net, when one is wired, and
+    /// low when none is — the data sheet's "tied low on the board" for a pin
+    /// nothing uses (DS20005927A §7 Table 7-1).
+    fn gpio_net_level(&self) -> bool {
+        self.gpio
+            .lock()
+            .as_ref()
+            .is_some_and(|source| source.net_level().as_bool())
     }
 
     /// Publish what the scheduler may ask for without taking a lock.
@@ -1952,12 +2159,16 @@ impl Shared {
             self.swi_reset(state);
             state.phase = Phase::Idle;
             state.rx.clear();
+            // Only a snapshot from before the pin existed gets here with it
+            // unread (`migrations`); every other part read it coming up.
+            state.gpio_power_up();
             self.publish(state);
             return;
         }
         if state.power == Power::Sleep {
             state.clear_volatile();
         }
+        state.gpio_power_up();
         self.swi_reset(state);
         state.power = Power::Awake;
         state.awake_until = now.saturating_add(self.watchdog_ticks);
@@ -2019,8 +2230,9 @@ impl Shared {
     /// Everything §2.2.6 asks before slot `slot`'s key is used, and the use
     /// itself where it is counted.
     ///
-    /// * `ReqAuth`: a `CheckMac` on the slot `AuthKey` names must have
-    ///   succeeded since the part last slept.
+    /// * `ReqAuth`: `AuthValid`, with `AuthKeyID` the slot `AuthKey` names —
+    ///   a `CheckMac` on it matched since the part last slept, and no later
+    ///   one on it missed (`State::authorise`).
     /// * `ReqRandom`, when the command combines the key with `TempKey`: the
     ///   `TempKey` must come from the part's own random number.
     /// * `LimitedUse` (`SlotConfig` bit 5) with `CountMatch`: each use counts
@@ -2042,7 +2254,7 @@ impl Shared {
         let key_config = state.key_config(slot);
         if key_config & 0x0080 != 0 {
             let auth = ((key_config >> 8) & 0x0f) as u8;
-            if state.auth_key != Some(auth) {
+            if !(state.auth_valid && state.auth_key == auth) {
                 return Err(STATUS_EXEC);
             }
         }
@@ -2060,28 +2272,6 @@ impl Shared {
             state.counters[0] = used + 1;
         }
         Ok(())
-    }
-
-    /// Put the GPIO's level on its wire, if it moved. Called with **no lock
-    /// held**, after a command that may have moved it has run.
-    fn drive_gpio(&self) {
-        let level = self.state.lock().gpio;
-        let code = u8::from(level);
-        if self.gpio_driven.swap(code, Ordering::Relaxed) == code {
-            return;
-        }
-        let pin = self.gpio_pin.lock().clone();
-        if let Some(pin) = pin {
-            pin.set(Level::from_bool(level));
-        }
-    }
-
-    /// The GPIO's power-up level: `GPIODefault`, config byte 16 bit 2, on an
-    /// SWI part in a GPIO mode (DS40002249B §8.4).
-    fn gpio_default(&self, state: &State) -> bool {
-        self.interface == Interface::Swi
-            && state.config[16] & 0x03 != 0
-            && state.config[16] & 0x04 != 0
     }
 
     /// Datasheet microseconds into this board's ticks.
@@ -2170,42 +2360,69 @@ impl Shared {
                 }
                 Ok(alloc::vec![byte, 0, 0, 0])
             }
-            // GPIO (608, DS40002249B §8.4): on an SWI part `SCL` is a pin
-            // config byte 16 governs — bits 1:0 the mode, bit 2 the power-up
-            // level, bits 7:4 `SignalKey`. `param2` bit 1 asks for a write of
-            // bit 0, applied before the answer, which is the pin's level
-            // afterwards (rsemu #27's comment, §4.1 and §6):
-            //
-            // * mode 1, the authorisation output: driving it high works only
-            //   after a `CheckMac` on `SignalKey` succeeded; low always does.
-            //   This is the Coldcard's genuine light, green only for a
-            //   firmware whose digest the part has seen.
-            // * mode 3, an output: either level.
-            // * modes 0 and 2, disabled or an input: nothing moves, and the
-            //   pin reads low.
-            //
-            // The pin latches: sleep does not reset it (the product's green
-            // light survives the many sleeps of normal use); a power cycle
-            // does. An I²C part has no GPIO, and byte 16 is its address.
-            0x03 if self.part.has_aes() => {
-                let control = state.config[16];
-                if self.interface == Interface::Swi && param2 & 0x02 != 0 {
-                    let want = param2 & 0x01 != 0;
-                    match control & 0x03 {
-                        0x01 => {
-                            if !want || state.auth_key == Some(control >> 4) {
-                                state.gpio = want;
-                            }
-                        }
-                        0x03 => state.gpio = want,
-                        _ => {}
-                    }
-                }
-                let level = self.interface == Interface::Swi && state.gpio;
-                Ok(alloc::vec![u8::from(level), 0, 0, 0])
-            }
+            0x03 => self.op_info_gpio(state, param2),
             _ => Err(STATUS_PARSE),
         }
+    }
+
+    /// `Info` mode 3: the SWI GPIO, read and perhaps driven, answering the
+    /// pin's state in byte 0 (DS20005927A §9.9, Table 9-26 and the GPIO
+    /// paragraphs after Table 9-28; module docs, "The SWI GPIO").
+    ///
+    /// `param2` bit 1 asks for an output and bit 0 is its level; bits 15:2
+    /// must be zero. The state is changed before the answer is composed, so
+    /// the answer is the pin *after* the command — the readback a driver
+    /// compares against the level it asked for.
+    fn op_info_gpio(&self, state: &mut State, param2: u16) -> core::result::Result<Vec<u8>, u8> {
+        if param2 & !0x0003 != 0 {
+            return Err(STATUS_PARSE);
+        }
+        let drive = param2 & 0x0002 != 0;
+        let want = param2 & 0x0001 != 0;
+        let level = match state.gpio_mode() {
+            // "Any attempt to execute the GPIO mode of the Info command will
+            // result in an error code", on a disabled pin and on an I²C part.
+            // Which code is not said; a parse error is what this model
+            // answers for a mode it cannot carry out.
+            GpioMode::Disabled => return Err(STATUS_PARSE),
+            GpioMode::AuthOutput {
+                default,
+                signal_key,
+            } => {
+                if drive {
+                    if want == default {
+                        state.gpio_level = default;
+                    } else if state.auth_valid && state.auth_key == signal_key {
+                        state.gpio_level = !default;
+                    }
+                }
+                state.gpio_level
+            }
+            GpioMode::Intrusion { signal_key } => {
+                if drive && state.auth_valid && state.auth_key == signal_key {
+                    state.gpio_level = want;
+                }
+                state.gpio_level
+            }
+            GpioMode::Input => {
+                // "This command will return an error if Param2<1> (driver
+                // state) is set to one."
+                if drive {
+                    return Err(STATUS_PARSE);
+                }
+                self.gpio_net_level()
+            }
+            GpioMode::Output { .. } => {
+                state.gpio_output = drive;
+                if drive {
+                    state.gpio_level = want;
+                    want
+                } else {
+                    self.gpio_net_level()
+                }
+            }
+        };
+        Ok(alloc::vec![u8::from(level), 0, 0, 0])
     }
 
     /// `Read` (§9.2): four or thirty-two bytes out of a zone.
@@ -2906,13 +3123,14 @@ impl Shared {
         msg.extend_from_slice(&state.serial[0..2]);
         msg.extend_from_slice(&other[11..13]);
         let expect = Sha256::digest(&msg);
-        // The authorisation `ReqAuth` and the GPIO's authorisation output ask
-        // for: this slot, until the part sleeps or a later `CheckMac` fails.
-        if expect.as_ref() == &data[32..64] {
-            state.auth_key = Some(slot as u8);
+        let matched = expect.as_ref() == &data[32..64];
+        // The authorisation registers and, for `SignalKey`, the pin — set
+        // here, inside the command, so the level is the new one before the
+        // status goes back (module docs, "The SWI GPIO").
+        state.authorise(slot as u8, matched);
+        if matched {
             Ok(alloc::vec![STATUS_OK])
         } else {
-            state.auth_key = None;
             Err(STATUS_MISCOMPARE)
         }
     }
@@ -3427,6 +3645,9 @@ impl I2cSlave for Shared {
             // addressing zero. The part does not acknowledge the token.
             if dir == Direction::Write {
                 self.wake(&mut state, now);
+                drop(state);
+                // The first wake after power-up is when the pin comes up.
+                self.refresh_gpio();
             }
             return Ack::Nack;
         }
@@ -3526,16 +3747,18 @@ impl I2cSlave for Shared {
     }
 
     fn stop(&self) {
-        {
-            let mut state = self.state.lock();
-            if state.phase == Phase::Command && !state.rx.is_empty() {
-                let now = self.now(&state);
-                self.start_command(&mut state, now);
-            }
-            state.phase = Phase::Idle;
+        let mut state = self.state.lock();
+        let ran = state.phase == Phase::Command && !state.rx.is_empty();
+        if ran {
+            let now = self.now(&state);
+            self.start_command(&mut state, now);
         }
-        // A command may have moved the GPIO: its wire, with no lock held.
-        self.drive_gpio();
+        state.phase = Phase::Idle;
+        drop(state);
+        if ran {
+            // A `CheckMac` or an `Info` may have moved the pin.
+            self.refresh_gpio();
+        }
     }
 
     fn peek(&self) -> u8 {
@@ -3632,23 +3855,6 @@ impl Shared {
 
 impl SwiSlave for Shared {
     fn token(&self, token: Token, low_ns: u64) {
-        self.swi_token(token, low_ns);
-        // A command may have moved the GPIO: its wire, with no lock held.
-        self.drive_gpio();
-    }
-
-    fn next_token(&self) -> Option<Token> {
-        self.swi_next_token()
-    }
-
-    fn peek_token(&self) -> Option<Token> {
-        self.swi_peek_token()
-    }
-}
-
-impl Shared {
-    /// [`SwiSlave::token`], under the lock.
-    fn swi_token(&self, token: Token, low_ns: u64) {
         let mut state = self.state.lock();
         let now = self.now(&state);
         self.expire_watchdog(&mut state, now);
@@ -3660,6 +3866,8 @@ impl Shared {
         // the shorter low pulses that occur during a data token".
         if low_ns >= self.wake_low_ns {
             self.wake(&mut state, now);
+            drop(state);
+            self.refresh_gpio();
             return;
         }
 
@@ -3699,10 +3907,13 @@ impl Shared {
         }
         self.swi_retime(&mut state, now);
         self.publish(&state);
+        drop(state);
+        // A group that completed has run its command, which may have moved
+        // the pin.
+        self.refresh_gpio();
     }
 
-    /// [`SwiSlave::next_token`].
-    fn swi_next_token(&self) -> Option<Token> {
+    fn next_token(&self) -> Option<Token> {
         let mut state = self.state.lock();
         let now = self.now(&state);
         self.expire_watchdog(&mut state, now);
@@ -3727,8 +3938,7 @@ impl Shared {
         Some(Token::of(bit))
     }
 
-    /// [`SwiSlave::peek_token`].
-    fn swi_peek_token(&self) -> Option<Token> {
+    fn peek_token(&self) -> Option<Token> {
         // The `MemAttrs::debug` rule on a bus: a monitor's look moves nothing,
         // so this expires no timer and advances no bit — it only declines to
         // report a token a timer has already taken away.
@@ -3777,16 +3987,17 @@ impl Device for Atecc {
             // anything). So does the tick, because `Machine::reset` does not
             // rewind clock domains (`ROADMAP.md` §4.2).
             self.shared.go_to_sleep(&mut state);
+            // §7: the pin is an input from power-up to the first wake.
+            state.gpio_power_down();
             state.awake_until = 0;
             state.busy_until = 0;
-            state.gpio = self.shared.gpio_default(&state);
             // The stream goes back to its seed, so a reset-and-rerun deals the
             // same numbers and generates the same keys.
             state.stream.rewind();
             self.shared.publish(&state);
         }
+        self.shared.refresh_gpio();
         self.wires.reset();
-        self.shared.drive_gpio();
     }
 
     fn flush(&self) -> Result<()> {
@@ -3835,14 +4046,13 @@ impl Device for Atecc {
         // mid-stream rather than replaying numbers a guest already has.
         state.stream.save(w)?;
         let tail = Tail::of(&state);
-        let (auth, gpio) = (state.auth_key, state.gpio);
+        let gpio = GpioTail::of(&state);
         drop(state);
         self.wires.snapshot().write(w)?;
-        // Version 3's tail, after everything version 2 wrote (`migrations`).
+        // Version 3's tail, after everything version 2 wrote, and version 5's
+        // after that (`migrations`).
         tail.write(w)?;
-        // Version 4's: the authorisation and the GPIO.
-        w.write_u8(auth.unwrap_or(0xff))?;
-        w.write_bool(gpio)
+        gpio.write(w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -3925,16 +4135,13 @@ impl Device for Atecc {
         let bits = SlaveWiresState::read(r)?;
         self.wires.restore(bits);
         let tail = Tail::read(r)?;
-        let auth = r.read_u8()?;
-        let gpio = r.read_bool()?;
+        let gpio = GpioTail::read(r)?;
         {
             let mut state = self.shared.state.lock();
             tail.apply(&mut state);
-            state.auth_key = (usize::from(auth) < SLOTS).then_some(auth);
-            state.gpio = gpio;
+            gpio.apply(&mut state);
         }
-        // Whole: the machine restores the nets after the devices.
-        self.shared.gpio_driven.store(2, Ordering::Relaxed);
+        self.shared.refresh_gpio();
         Ok(())
     }
 
@@ -3962,21 +4169,16 @@ impl Device for Atecc {
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
         match port {
-            GPIO_PIN => {
-                *self.shared.gpio_pin.lock() = Some(source);
-                // Whole: the pin just connected has never been driven.
-                self.shared.gpio_driven.store(2, Ordering::Relaxed);
-                self.shared.drive_gpio();
-                return Ok(());
-            }
             line::SCL_NAME => self.wires.connect(line::SCL, source),
             line::SDA_NAME => self.wires.connect(line::SDA, source),
+            GPIO_PIN => *self.shared.gpio.lock() = Some(source),
             _ => {
                 return Err(Error::Config {
                     at: String::from(port),
                     message: alloc::format!(
-                        "an ATECC drives `{}` and `{}`, only ever low (both are open-drain, \
-                         §7.1), and an SWI part's `{GPIO_PIN}`",
+                        "an ATECC drives `{}` and `{}`, only ever low, because both are \
+                         open-drain (§7.1), and `{GPIO_PIN}`, the single-wire part's GPIO \
+                         (DS20005927A §7)",
                         line::SCL_NAME,
                         line::SDA_NAME
                     ),
@@ -3988,11 +4190,10 @@ impl Device for Atecc {
 
     fn announce(&self, port: &str) {
         if port == GPIO_PIN {
-            self.shared.gpio_driven.store(2, Ordering::Relaxed);
-            self.shared.drive_gpio();
-            return;
+            self.shared.refresh_gpio();
+        } else {
+            self.wires.announce();
         }
-        self.wires.announce();
     }
 
     // -- lazily advanced (`ROADMAP.md` §4.2) ---------------------------------
@@ -4212,18 +4413,72 @@ impl Tail {
     }
 }
 
+/// What snapshot version 5 appends after version 3's tail: the SWI GPIO and
+/// the authorisation registers.
+#[derive(Debug, Default)]
+struct GpioTail {
+    up: bool,
+    config: u8,
+    i2c_enable: u8,
+    output: bool,
+    level: bool,
+    auth_valid: bool,
+    auth_key: u8,
+}
+
+impl GpioTail {
+    fn of(state: &State) -> GpioTail {
+        GpioTail {
+            up: state.gpio_up,
+            config: state.gpio_config,
+            i2c_enable: state.gpio_i2c_enable,
+            output: state.gpio_output,
+            level: state.gpio_level,
+            auth_valid: state.auth_valid,
+            auth_key: state.auth_key,
+        }
+    }
+
+    fn write<S: Sink + ?Sized>(&self, w: &mut S) -> Result<()> {
+        w.write_bool(self.up)?;
+        w.write_u8(self.config)?;
+        w.write_u8(self.i2c_enable)?;
+        w.write_bool(self.output)?;
+        w.write_bool(self.level)?;
+        w.write_bool(self.auth_valid)?;
+        w.write_u8(self.auth_key)
+    }
+
+    fn read<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<GpioTail> {
+        Ok(GpioTail {
+            up: r.read_bool()?,
+            config: r.read_u8()?,
+            i2c_enable: r.read_u8()?,
+            output: r.read_bool()?,
+            level: r.read_bool()?,
+            auth_valid: r.read_bool()?,
+            // A snapshot is untrusted input: a slot past the sixteen is no
+            // slot, and no `SignalKey` can name it.
+            auth_key: r.read_u8()? & 0x0f,
+        })
+    }
+
+    fn apply(self, state: &mut State) {
+        state.gpio_up = self.up;
+        state.gpio_config = self.config;
+        state.gpio_i2c_enable = self.i2c_enable;
+        state.gpio_output = self.output;
+        state.gpio_level = self.level;
+        state.auth_valid = self.auth_valid;
+        state.auth_key = self.auth_key;
+    }
+}
+
 /// Register this class's snapshot upgrade steps.
 ///
 /// `crate::machine::default_migrations` calls this, so a save state written by
 /// an older build loads through [`Machine::load`](crate::machine::Machine::load)
 /// with nothing for the caller to arrange.
-///
-/// # v3 -> v4: the authorisation and the GPIO
-///
-/// v4 appends the slot the last `CheckMac` authorised (`0xFF` for none) and
-/// the GPIO's level. A v3 build had neither: no authorisation, which a
-/// firmware that re-authorises before each step (as the Coldcard's does)
-/// never notices, and the pin low.
 ///
 /// # v2 -> v3: the HMAC context, the session binding, the digest buffer
 ///
@@ -4232,6 +4487,32 @@ impl Tail {
 /// meant: no keyed `SHA` context (v2 had none), no `GenDig` slot on record
 /// — so a v2 session key no longer opens an encrypted read, and the host
 /// re-runs its `GenDig` as it would after any wake — and an empty buffer.
+///
+/// # v3 -> v4: the authorised slot and a GPIO level
+///
+/// v4 appended two bytes after v3's tail: the slot the last `CheckMac`
+/// authorised (`0xFF` for none) and the GPIO's level, which that build set
+/// from `GPIODefault` at construction. A v3 build had neither. The step
+/// appends no authorisation and, for the level, `0x02` — a value no v4 build
+/// wrote, which the v4 -> v5 step below reads as "the pin has not been read
+/// yet". Nothing else ever sees a v4 chunk this step made, because the
+/// current version is past it.
+///
+/// # v4 -> v5: the SWI GPIO and the authorisation registers
+///
+/// v5 replaces v4's two bytes with the pin as the part reads it at its
+/// first wake (DS20005927A §7) and `AuthValid`/`AuthKeyID` (`GpioTail`).
+/// The step takes them off the end and appends the same state in v5's terms:
+///
+/// * the authorised slot becomes `AuthValid` with that `AuthKeyID`, and
+///   `0xFF` (or anything past the sixteen slots) none;
+/// * a v4 level is a pin that build had already set up from byte 16, so the
+///   pin is up, with byte 16 and `I2C_Enable` from the configuration zone at
+///   the head of the chunk, driving that level in the two output modes and
+///   an input in the others;
+/// * `0x02` (from the v3 -> v4 step) is a pin that has not been read yet —
+///   an input until the part next wakes, when it reads byte 16 the way a
+///   power-up's first wake does.
 ///
 /// # Errors
 ///
@@ -4246,9 +4527,59 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
         out.write_u8(0xff)?;
-        out.write_bool(false)
+        out.write_u8(V4_PIN_UNREAD)
+    })?;
+    migrations.register(CLASS_NAME, 4, |r, out| {
+        // The head of every version: the tick, then the configuration zone.
+        let ticks = r.read_u64()?;
+        let config = r.read_bytes()?;
+        if config.len() != CONFIG_BYTES {
+            return Err(Error::State(alloc::format!(
+                "a v4 `{CLASS_NAME}` chunk has a {}-byte configuration zone, not {CONFIG_BYTES}",
+                config.len()
+            )));
+        }
+        let rest = r.take(r.remaining())?;
+        let Some((body, &[auth, level])) = rest.split_last_chunk::<2>() else {
+            return Err(Error::State(alloc::format!(
+                "a v4 `{CLASS_NAME}` chunk ends before its authorisation and GPIO bytes"
+            )));
+        };
+        let authorised = usize::from(auth) < SLOTS;
+        let mut gpio = GpioTail {
+            auth_valid: authorised,
+            auth_key: if authorised { auth } else { 0 },
+            ..GpioTail::default()
+        };
+        match level {
+            V4_PIN_UNREAD => {}
+            0 | 1 => {
+                gpio.up = true;
+                gpio.config = config[I2C_ADDRESS_OFFSET];
+                gpio.i2c_enable = config[I2C_ENABLE_OFFSET];
+                if let GpioMode::AuthOutput { .. } | GpioMode::Output { .. } =
+                    GpioMode::decode(gpio.i2c_enable, gpio.config)
+                {
+                    gpio.output = true;
+                    gpio.level = level == 1;
+                }
+            }
+            other => {
+                return Err(Error::State(alloc::format!(
+                    "a v4 `{CLASS_NAME}` chunk has GPIO level byte {other:#04x}, not 0 or 1"
+                )));
+            }
+        }
+        out.write_u64(ticks)?;
+        out.write_bytes(config)?;
+        out.extend_from_slice(body);
+        gpio.write(out)
     })
 }
+
+/// What the v3 -> v4 step writes for the GPIO level: no v4 build did, so the
+/// v4 -> v5 step can tell a pin that was never read from a low one.
+const V4_PIN_UNREAD: u8 = 0x02;
 
 /// What the validator should know about `atmel.atecc`.
 #[must_use]
@@ -4274,6 +4605,5 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("swi", ValueKind::Str))
         .port(line::SCL_NAME, PortDir::InOut)
         .port(line::SDA_NAME, PortDir::InOut)
-        // An SWI part's GPIO (DS40002249B §8.4): the genuine light.
         .port(GPIO_PIN, PortDir::Out)
 }
