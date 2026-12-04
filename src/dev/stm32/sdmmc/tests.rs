@@ -558,6 +558,43 @@ fn clearing_cmdtrans_by_read_modify_write_does_not_send_the_command_again() {
 }
 
 #[test]
+fn a_data_command_with_no_data_length_is_not_sent() {
+    // RM0433 §55.10.8 (RM0432 §54.10.8): with DATALENGTH = 0, a CPSMEN write
+    // carrying CMDTRANS transfers neither data nor the command, and leaves
+    // CPSMEN and DTEN clear.
+    let rig = rig();
+    bring_up(&rig.dev);
+    poke(&rig.dev, R_DLENR, 0);
+    poke(
+        &rig.dev,
+        R_DCTRL,
+        (9 << DCTRL_DBLOCKSIZE_SHIFT) | DCTRL_DTDIR,
+    );
+    poke(&rig.dev, R_ICR, ICR_MASK);
+    poke(&rig.dev, R_ARGR, 0);
+    poke(
+        &rig.dev,
+        R_CMDR,
+        17 | (WAITRESP_SHORT << CMD_WAITRESP_SHIFT) | CMD_TRANS | CMD_CPSMEN,
+    );
+    let sta = peek(&rig.dev, R_STAR);
+    assert_eq!(sta & (STA_CMDREND | STA_CMDSENT | STA_CTIMEOUT), 0);
+    assert_eq!(sta & STA_DPSMACT, 0);
+    assert_eq!(peek(&rig.dev, R_CMDR) & CMD_CPSMEN, 0);
+    assert_eq!(peek(&rig.dev, R_DCTRL) & DCTRL_DTEN, 0);
+    assert_eq!(rig.card.phase(), Phase::Transfer, "the card heard nothing");
+
+    // The same command with a length is sent as before.
+    poke(&rig.dev, R_DLENR, BLOCK as u32);
+    poke(
+        &rig.dev,
+        R_CMDR,
+        17 | (WAITRESP_SHORT << CMD_WAITRESP_SHIFT) | CMD_TRANS | CMD_CPSMEN,
+    );
+    assert_ne!(peek(&rig.dev, R_STAR) & STA_CMDREND, 0);
+}
+
+#[test]
 fn the_data_path_times_out_when_the_card_stops_talking_mid_transfer() {
     // A card that has started and then stops is a different thing: on the wire
     // that is silence past DTIMER, and the flag exists for it. Reading past the

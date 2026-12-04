@@ -114,12 +114,26 @@
 //! `STA.BUSYD0` comes from the card and starts telling the truth the moment the
 //! card does.
 //!
+//! # Where this knowingly differs from the manual
+//!
+//! * **A command is sent while `DTEN` is set.** RM0433 §55.10.4 (RM0432
+//!   §54.10.4) says that "when DTEN = 1, no command is transfered nor boot
+//!   procedure is started. CPSMEN is cleared to 0", and §55.10.9 that `DTEN`
+//!   "must not be used with SD or e•MMC cards". This model instead lets a
+//!   driver arm the data path with `DTEN` and then send the read or write
+//!   command, the older SDIO sequence, and the transfer runs. That path is
+//!   tested and left as it is; a driver following the manual uses `CMDTRANS`
+//!   and never meets the difference.
+//!
 //! # Sources
 //!
 //! * **ST, RM0433**, *STM32H742, STM32H743/753 and STM32H750 Value line
 //!   advanced Arm-based 32-bit MCUs*, §55 "SDMMC controller (SDMMC)": the
 //!   register map of §55.10, the command and data state machines of §55.5, the
 //!   status flags of §55.8.10 and the internal DMA of §55.6.
+//! * **ST, RM0432** Rev 9, the L4+ reference manual, §54: the same IP as the
+//!   L4S5 carries it. `CMDR` (§54.10.4) and `DLENR` (§54.10.8) agree with the
+//!   H7's word for word.
 //! * The SD Association's *Physical Layer Simplified Specification* for what
 //!   the other end of the link does — but only through
 //!   [`crate::dev::sd`], never here.
@@ -1108,7 +1122,18 @@ impl Shared {
             R_CMDR => {
                 regs.cmd = value & CMD_MASK;
                 if value & CMD_CPSMEN != 0 {
-                    self.run_command(&mut regs, card.as_deref());
+                    if value & CMD_TRANS != 0 && regs.dlen & DLEN_MASK == 0 {
+                        // A data command with nothing to move is not sent:
+                        // "when DATALENGTH = 0 no data are transfered, when
+                        // requested by a CPSMEN and CMDTRANS = 1 also no
+                        // command is transfered. DTEN and CPSMEN are cleared
+                        // to 0" (RM0433 §55.10.8, RM0432 §54.10.8). The card
+                        // hears nothing, so it is not left in a data state
+                        // waiting on a transfer that will never start.
+                        regs.dctrl &= !DCTRL_DTEN;
+                    } else {
+                        self.run_command(&mut regs, card.as_deref());
+                    }
                 }
                 // CPSMEN is "written 1 by firmware, and cleared by hardware
                 // when the CPSM enters the Idle state" (RM0433 §55.10.4;
