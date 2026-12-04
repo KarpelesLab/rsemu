@@ -99,7 +99,7 @@ machine "stm32l496" {
   object timclk2 "clock" { clock = pclk2 }
 
   space mem { width = 32 }
-  # What the core and the DMA controllers are given: the firewall's two
+  # What the core and the bus masters are given: the firewall's two
   # windows over `mem` (see "The firewall" below).
   space cpubus { width = 32 }
   space dmabus { width = 32 }
@@ -648,8 +648,8 @@ machine "stm32l496" {
   # SYSCFG_CFGR1.FWDIS nothing is checked; the cost of the indirection is
   # paid by every firmware all the same (docs/platforms/stm32l4.md).
   #
-  # `vds-bits = 18`: FW_VDSSA/FW_VDSL carry ADD[17:6] on an L49x/L4Ax,
-  # bit 17 being "reserved for STM32L47x/L48x devices" (§4.4.5, §4.4.6).
+  # `vds-bits = 18`: FW_VDSSA/FW_VDSL carry ADD[17:6] on an L49x/L4Ax (§4.4.5,
+  # §4.4.6), where an L47x has ADD[16:6].
   object firewall "st.firewall" {
     space      = mem
     flash-base = flash-base
@@ -658,8 +658,8 @@ machine "stm32l496" {
   }
   map cpubus 0 size 4G = firewall.bus
   map dmabus 0 size 4G = firewall.dma
-  # `FIREWALL_BASE`, 0x40011C00; RM0351 Table 2: "0x4001 1C00 -
-  # 0x4001 1FFF 1 KB FIREWALL".
+  # `FIREWALL_BASE`, 0x40011C00; RM0351 Table 2: 0x4001 1C00 -
+  # 0x4001 1FFF, the firewall.
   map mem apb2-base + 0x1c00 size 0x24 = firewall
   # SYSCFG_CFGR1.FWDIS (§9.2.2) is the enable, high meaning off;
   # RCC_APB2ENR.FWEN (bit 7, §6.4.21) is the register block's clock and

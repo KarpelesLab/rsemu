@@ -1,6 +1,7 @@
-# STM32L476 and STM32L496 — the `stm32l476` and `stm32l496` machines
+# STM32L476, STM32L496 and STM32L4S5 — the `stm32l476`, `stm32l496` and `stm32l4s5` machines
 
 Consumed by: `machines/stm32l476.machine`, `machines/stm32l496.machine`,
+`machines/stm32l4s5.machine`, `src/dev/stm32/octospim.rs`,
 `scripts/gen-stm32l4-machines.py`, `src/dev/stm32/`, `src/cpu/arm/v7m`.
 
 The first STM32L4 board. The **STM32L476RGT6** is the microcontroller on ST's
@@ -275,6 +276,80 @@ program the two flash segments, clear `FWDIS`, call the protected routine
 through `CSSA + 4` (it reads the protected data and returns with `FPA` set),
 then read the same data from outside — which resets the chip, and the second
 boot finds `FWRSTF` in `RCC_CSR`.
+
+
+## The STM32L4S5 (L4+)
+
+```sh
+rsemu run stm32l4s5 --media firmware=app.bin
+```
+
+The **STM32L4S5VIT6** is an STM32L4+ — ST **RM0432** Rev 9, a different die
+from RM0351's — in the LQFP100: the part in the Coldcard Mk4, Mk5 and Q
+(DBGMCU IDCODE `0x470`). It is the third entry in the same generator, with
+`line = "l4p"`: the L4+ keeps the L4's addresses for everything the two have
+in common (the timers, I2C1–3, SPI1–3, the U(S)ARTs, the watchdogs, the RTC,
+the firewall, the FMC, the USB OTG FS), so the L4+ is a set of branches in
+one table rather than a second script. Checked against ST's `stm32l4s5xx.h`
+(cmsis-device-l4 v1.7.5, Apache-2.0) and the STM32L4S5xx/S7xx/S9xx datasheet,
+**DS12024** Rev 4.
+
+| | L496 | L4S5 | Where it is said |
+| --- | --- | --- | --- |
+| Flash | 1 MiB | 2 MiB, dual-bank (`st.flash`, `variant = "l4plus"`; bank 2 at `0x08100000`); `ACR.LATENCY` four bits | DS12024 Table 128; RM0432 §3, §3.7.1 |
+| SRAM | 256 + 64 KiB | SRAM1 192 KiB, SRAM2 64 KiB at `0x10000000` and `0x20030000`, SRAM3 384 KiB at `0x20040000`: 640 KiB in one run | DS12024 §3.5; RM0432 §2.4 |
+| `DEV_ID` / `REV_ID` | `0x461` / `0x2000` | `0x470` / `0x101F` ("Revision V", the last listed) | RM0432 §57.6.1 |
+| Package | LQFP64, `0x00` | LQFP100, `0x02` ("LQFP100 without DSI") | RM0432 §58.3 |
+| RCC | `l49` | `l4plus`: `PLLM` is `[7:4]`, `DLYCFGR` at `+0xA4`, the L4+ reset values, `HSI48` | RM0432 §6.4 |
+| PWR | `l4` | `l4plus`: `CR5.R1MODE`, the range 1 boost 120 MHz needs | RM0432 §5.4.26 |
+| U(S)ARTs | `f7` | `u5`: FIFO and `PRESC` | `USART_TypeDef` |
+| DMA | `CSELR` | no `CSELR`; DMAMUX1 (`st.dmamux`, 14 channels) in front of DMA1/DMA2, requests per Table 54 | RM0432 §12 |
+| SDMMC1 | the old SDIO block on APB2 | the SDMMC with its own DMA (`stm32.sdmmc`) on AHB2 at `0x50062400`, mastering through the firewall's DMA window | RM0432 §54 |
+| HASH | — | `st.hash`, `variant = "v2"`, vector 82, DMAMUX request 93 | RM0432 §35 |
+| ADC | ADC1–3 | ADC1 alone (`st.adc`, `adcs = 1`), vector 18 (`ADC1_IRQn`); ADC2's file is a hole | `stm32l4s5xx.h` |
+| CRS | vector 82 | vector 82 too, shared with the HASH (`HASH_CRS_IRQn`) | `stm32l4s5xx.h` |
+| OCTOSPI | — (QUADSPI, no class) | OCTOSPI1 and OCTOSPI2 (`stm32.octospi`) behind the I/O manager (`st.octospim`) | RM0432 §19, §20 |
+| I2C4 vectors | EV 83, ER 84 | **ER 83, EV 84** | RM0432 Table 76 |
+| Firewall | placed | placed, the same | RM0432 §4 |
+
+### The OCTOSPI I/O manager, and where a PSRAM goes
+
+An L4+ has two OCTOSPI controllers and two *ports* — sets of pins — and a
+matrix between them (RM0432 §20.4.2). `st.octospim` (new, in
+`src/dev/stm32/octospim.rs`, under the `dev-stm32-octospi` feature) is that
+matrix as an SPI bridge: each controller masters a bus of its own (`ospi1`,
+`ospi2`), the manager is the one slave on both, and it forwards a frame to
+the port whose `PnCR` gives that controller its chip select and clock — and
+each phase only if the port's data lines come from that controller at the
+width the phase was clocked at. A port is a named SPI bus, `ospi-p1` and
+`ospi-p2` (machine parameters `ospi-port1`/`ospi-port2`), and a board puts
+its memory there on chip select 0:
+
+```text
+object psram "psram.qspi" { bus = "ospi-p1", cs = 0, size = 8M }
+```
+
+That is all a Coldcard Mk4 board file adds for its 8 MiB APS6404L.
+`OCTOSPIM_CR.MUXEN` is stored and does nothing (the time-multiplexed mode is
+an L4P5/L4Q5 feature, Table 124). The LQFP100 bonds out one OctoSPI port
+(DS12024 Table 2); OCTOSPI2 is placed all the same, on a port bus nothing is
+on.
+
+### Not here, on this part
+
+AES, DCMI, DMA2D, GFXMMU, the DAC, the comparators and op-amps, LPTIM1/2,
+SAI1/2, DFSDM1, TSC and CAN1 have no class and are unmapped. There
+is no PKA on this die (`stm32l4s5xx.h` defines none). `SYSCFG_MEMRMP.FB_MODE`
+— which bank is at `0x08000000` — is not modelled, and neither is the
+system-memory bootloader. The `st.gpio` `l4` variant still decodes the L47x's
+`ASCR`, which the L4+ does not have. DBGMCU keeps the L47x's freeze bits.
+
+`tests/stm32l4s5_board.rs` has a bare-metal image that jumps into bank 2,
+reads IDCODE `0x470` there and touches the last word of SRAM3 (and faults
+just past it); the 120 MHz PLL from the 8 MHz HSE with the range 1 boost;
+the firewall program the L496 runs; and OCTOSPI1 in memory-mapped mode,
+through the I/O manager's port 1, writing and reading a `psram.qspi` — and
+reading all ones once port 1 is given to OCTOSPI2.
 
 ## The USB OTG FS
 

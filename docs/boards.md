@@ -515,6 +515,14 @@ segments are enforced, and a read of protected data from outside resets the
 chip with `RCC_CSR.FWRSTF` set.
 `rsemu run stm32l496 --media firmware=app.bin`.
 
+`stm32l4s5` is the third entry in that table, from a different die: an
+**STM32L4S5VI** (the Coldcard Mk4 and Q's part), the STM32L4+ of RM0432, at
+up to 120 MHz with 2 MiB of dual-bank flash and 640 KiB of SRAM in one run.
+It keeps the L496's firewall and adds DMAMUX1, the SDMMC with its own DMA,
+HASH, and two OCTOSPIs behind their I/O manager: a board puts its PSRAM on
+the SPI bus `ospi-p1`, port 1, and firmware reaches it memory-mapped.
+`rsemu run stm32l4s5 --media firmware=app.bin`.
+
 `amiga-a500` is the one that boots a **desktop**. A
 68000, the full custom chipset — Agnus with the copper, the blitter and the
 beam, Denise, Paula, two 8520s, Gary's address decode — and a 3.5-inch drive on

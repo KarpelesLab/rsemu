@@ -307,6 +307,7 @@ full = [
     "machine-stm32l496",
     "dev-stm32-flash-h7",
     "machine-stm32h743",
+    "machine-stm32l4s5",
     "dev-rp2350",
     "machine-rp2350a",
     "machine-rp2350a-riscv",
@@ -2199,6 +2200,8 @@ dev-stm32-spi = ["bus-spi"]
 # maps the flash into the address space so code executes from it directly.
 # Written from RM0455/RM0456 and AN5050 -- note RM0433's STM32H7 has a QUADSPI
 # and not an OCTOSPI, which is the first mistake this peripheral invites.
+# Also the L4+'s OCTOSPI I/O manager (`st.octospim`, src/dev/stm32/octospim.rs),
+# the matrix that gives each controller a set of pins, from RM0432 §20.
 # `no_std + alloc`, no dependencies.
 dev-stm32-octospi = ["bus-spi"]
 
@@ -3090,6 +3093,24 @@ machine-stm32h743 = [
     "dev-stm32-sdmmc",
     # The FMC, whose registers SystemInit writes before main.
     "dev-stm32-fmc",
+]
+
+# The STM32L4S5 board (machines/stm32l4s5.machine, the third entry in
+# scripts/gen-stm32l4-machines.py): an STM32L4S5VI -- the STM32L4+ of RM0432,
+# as in the Coldcard Mk4 and Q -- at up to 120 MHz, with 2 MiB of dual-bank
+# flash, 640 KiB of SRAM in one run (SRAM1 192, SRAM2 64, SRAM3 384), DBGMCU
+# IDCODE 0x470, the firewall in the core's bus path, DMAMUX1 in front of the
+# DMA controllers, the SDMMC with its own DMA, HASH, ADC1, the CRS, and both
+# OCTOSPIs behind their I/O manager (`st.octospim`). `dev-psram-qspi` is here
+# so a board file can solder a PSRAM to OCTOSPI port 1, as the Mk4 does. The
+# L496's classes plus those; adds no dependencies.
+machine-stm32l4s5 = [
+    "machine-stm32l496",
+    "dev-stm32-dmamux",
+    "dev-stm32-sdmmc",
+    "dev-stm32-hash",
+    "dev-stm32-octospi",
+    "dev-psram-qspi",
 ]
 
 # The Raspberry Pi RP2350's own blocks (src/dev/rp2): the `rp.*` classes --

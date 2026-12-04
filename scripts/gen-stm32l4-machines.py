@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate machines/stm32l476.machine and machines/stm32l496.machine.
+"""Generate the STM32L4 and L4+ machines: stm32l476, stm32l496, stm32l4s5.
 
 Usage: scripts/gen-stm32l4-machines.py machines
        scripts/gen-stm32l4-machines.py --check machines
@@ -7,11 +7,16 @@ Usage: scripts/gen-stm32l4-machines.py machines
 The STM32L47x/L48x and L49x/L4Ax are one reference manual (RM0351) and one
 die family, so a second part is a second entry in PARTS: a `.machine` file has
 no include the catalog can resolve, and a file written from a table cannot
-drift from its siblings. `line` says which half of RM0351 a part is — "l47"
-for the L47x/L48x, "l49" for the L49x/L4Ax — and every difference the manual
-draws between the two hangs off it. docs/platforms/stm32l4.md has the
-inventory this is drawn from, the manual sections each fact was read in, and
-the short list of what was not checked against the manual.
+drift from its siblings. `line` says which a part is — "l47" for the
+L47x/L48x, "l49" for the L49x/L4Ax, "l4p" for the L4+ (RM0432) — and every
+difference the manuals draw hangs off it. The L4+ is a different die, but its
+peripherals sit at the L4's addresses with the L4's timers, I2Cs, SPIs,
+watchdogs and RTC, so it shares this script rather than copying it: what it
+changes (DMAMUX instead of CSELR, the SDMMC with its own DMA, two OCTOSPIs and
+their I/O manager, HASH, SRAM3, the vector table) is the `l4p` branches.
+docs/platforms/stm32l4.md has the inventory this is drawn from, the manual
+sections each fact was read in, and the short list of what was not checked
+against the manual.
 
 `--check` writes nothing: it regenerates every file in memory and fails,
 naming the file, if what is on disk differs — the script and its output
@@ -19,8 +24,8 @@ cannot drift apart without a red check.
 """
 import sys
 
-# Every port either line's CMSIS header defines: `GPIOA_BASE`…`GPIOH_BASE` on
-# the L476, and `GPIOI_BASE` as well on the L496.
+# Every port any of the CMSIS headers defines: `GPIOA_BASE`…`GPIOH_BASE` on
+# the L476, and `GPIOI_BASE` as well on the L496 and the L4S5.
 ALL_PORTS = "abcdefghi"
 
 PARTS = {
@@ -52,6 +57,22 @@ PARTS = {
         ports="abcdefghi",
         header_file="stm32l496xx.h",
     ),
+    "stm32l4s5": dict(
+        line="l4p",
+        title="STMicroelectronics STM32L4S5VIT6",
+        board=None,
+        package="LQFP100",
+        # RM0432 Rev 9 §58.3 ("For STM32L4Rxxx and STM32L4Sxxx devices"),
+        # PKG[4:0]: "00010: LQFP100 without DSI".
+        package_code=0x02,
+        flash="2M",
+        flash_kb=2048,
+        sram1="192K",
+        sram2="64K",
+        sram3="384K",
+        ports="abcdefghi",
+        header_file="stm32l4s5xx.h",
+    ),
 }
 
 # Reset values, RM0351 Rev 11 §8.5.1 (MODER: "0xABFF FFFF (for port A)",
@@ -66,9 +87,12 @@ GPIO_RESET = {
     "a": "moder-reset = 0xabffffff, ospeedr-reset = 0x0c000000, pupdr-reset = 0x64000000",
     "b": "moder-reset = 0xfffffebf, pupdr-reset = 0x00000100",
 }
+# RM0432 Rev 9 §8.4.1, the L4+: "0xFFFF FFFF (for ports C..G), I" and
+# "0x0000 000F (for port H)"; OSPEEDR and PUPDR as on the L4 (§8.4.3, §8.4.4).
 GPIO_RESET_LINE = {
     "l47": {"h": "moder-reset = 0x0000000f"},
     "l49": {"i": "moder-reset = 0x00ffffff"},
+    "l4p": {"h": "moder-reset = 0x0000000f"},
 }
 GPIO_RESET_OTHER = "moder-reset = 0xffffffff"
 
@@ -83,6 +107,16 @@ def size(s):
 
 
 def intro(name, p):
+    if p["line"] == "l4p":
+        return f"""# A Cortex-M4 with FPv4-SP-D16 at up to 120 MHz — the STM32L4+ die of
+# RM0432 — with {size(p['flash'])} of dual-bank flash, {size(p['sram1'])} of SRAM1, {size(p['sram2'])} of SRAM2 and
+# {size(p['sram3'])} of SRAM3 in one run from 0x20000000, in the {p['package']} package
+# with USART2 as the console. It boots on the 4 MHz MSI through the alias at
+# zero, and `st.rcc` re-rates the clock tree as firmware programs it. The
+# firewall is in the core's bus path, and both OCTOSPIs are placed behind
+# their I/O manager, whose port 1 is the named SPI bus `ospi-p1`: a board
+# puts its serial memory there.
+"""
     if p["line"] == "l47":
         return f"""# A Cortex-M4 with FPv4-SP-D16, {size(p['flash'])} of flash, {size(p['sram1'])} of SRAM1 and {size(p['sram2'])}
 # of SRAM2, in the {p['package']} package used on ST's {p['board']}, with USART2
@@ -101,6 +135,28 @@ def intro(name, p):
 
 
 def sources(name, p):
+    if p["line"] == "l4p":
+        return """# Sources. ST **RM0432** Rev 9 (the STM32L4+ reference manual) — its
+# "STM32L4Rxxx and STM32L4Sxxx" rows wherever it gives two — for the memory
+# map (Table 1) and SRAM2's alias at 0x20030000 (§2.4), the flash and its
+# option bytes (§3), `MEM_MODE` (§9.2.1), the vector table (Table 76), the
+# EXTI lines (Table 78) and their mask reset values (§16.5.1, §16.5.7), the
+# DMAMUX request map (Table 54), the GPIO reset values (§8.4), the RCC
+# (§6.4), the PWR's CR5 (§5.4.26), the firewall (§4), the OCTOSPI I/O
+# manager (§20), the SDMMC (§54), the HASH (§35), the DBGMCU (§57.6.1:
+# "0x470 for STM32L4Rxxx and STM32L4Sxxx devices", REV_ID "0x101F: Revision
+# V") and the package code (§58.3). ST **DS12024** Rev 4 (the
+# STM32L4S5xx/S7xx/S9xx datasheet) for the memory sizes (§3.5: "192 Kbytes
+# mapped at address 0x2000 0000 (SRAM1)", "64 Kbytes located at address
+# 0x1000 0000 … also mapped at address 0x2003 0000", "384 Kbytes mapped at
+# address 0x2004 0000 - (SRAM3)"; Table 128: "V = 100 pins", "I = 2 Mbytes
+# of Flash memory"), Table 2 (on the S5VI: one OctoSPI port and FMC bank 1
+# only) and the LQFP100 pinout (Figure 16). ST's CMSIS device header
+# `stm32l4s5xx.h` (cmsis-device-l4 v1.7.5, Apache-2.0) for every base
+# address, `IRQn_Type` and `RCC_*ENR_*EN_Pos` below, each checked against
+# Table 1 and Table 76. docs/platforms/stm32l4.md has the account. No
+# emulator source of any licence was consulted (ROADMAP.md §1).
+"""
     if p["line"] == "l47":
         return """# Sources. ST **RM0351** Rev 11 (the STM32L47x/L48x/L49x/L4Ax reference
 # manual) for the memory map (Figure 3, Table 1), the flash organisation and
@@ -148,6 +204,24 @@ def sources(name, p):
 
 
 def not_here(name, p):
+    if p["line"] == "l4p":
+        return """# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LPTIM1/2, SAI1/2, DFSDM1, TSC,
+# DCMI, DMA2D, GFXMMU and AES: none has a class in the tree, and an access to
+# any of their addresses is a BusFault. PKA is not on this die
+# (`stm32l4s5xx.h` has no PKA_BASE). The HSI48 answers `CRRCR.HSI48RDY`
+# (`st.rcc`, `variant = "l4plus"`) and drives nothing; the CRS is placed
+# with no sync source, so its trim is storage. The USB OTG FS is
+# placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its
+# 48 MHz clock a fixed domain. The system memory (the ST bootloader,
+# 0x1FFF0000) is not present, and `SYSCFG_MEMRMP.FB_MODE` (the bank swap) is
+# not modelled. I2C1–4 and SPI1–3 are placed with nothing on their buses,
+# SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs' and the HASH's DMA
+# requests reach DMA1/DMA2 through the DMAMUX; the timers' do not, the SPI
+# model has no request outputs, and the OCTOSPI model's `DMAEN` is inert.
+# OCTOSPI2 has no pins on the LQFP100 (DS12024 Table 2: "OctoSPI 1" on the
+# S5VI): it is on the die and placed, and its port is a bus nothing is on.
+# DBGMCU's freeze bits are the L47x's.
+"""
     if p["line"] == "l47":
         return """# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LCD, LPTIM1/2, SWPMI1,
 # SAI1/2, DFSDM1, TSC and QUADSPI: none has a class in the tree, and
@@ -199,12 +273,39 @@ def header(name, p):
 """
 
 
-def otg_fs():
+def otg_fs(p):
     """The USB OTG FS block: object, region, vector and RCC gate together.
 
     One section rather than a row in each of the lists above, so that it
     reads — and merges — as one thing.
     """
+    if p["line"] == "l4p":
+        return [
+            "",
+            "  # ---------------------------------------------------------------------",
+            "  # USB OTG FS (RM0432 Rev 9 §56)",
+            "  # ---------------------------------------------------------------------",
+            "  # The L4's core and the L4's numbers — \"Up to 12 host channels\", six",
+            "  # bidirectional device endpoints, \"a dedicated RAM of 1.25 Kbytes\"",
+            "  # (§56.3) — but OTG_CID's \"Reset value: 0x0000 3000\" (§56.15.16). On",
+            "  # the named USB bus `usb`, its 48 MHz a fixed domain as on the L476",
+            "  # (the comments in machines/stm32l476.machine say what that leaves out).",
+            "  object otgfs \"usb.dwc2\" {",
+            "    clock     = hse * 6",
+            "    bus       = \"usb\"",
+            "    variant   = \"l4\"",
+            "    channels  = 12",
+            "    endpoints = 6",
+            "    fifo      = 320",
+            "    cid       = 0x3000",
+            "  }",
+            "  # `USB_OTG_FS_PERIPH_BASE`, 0x50000000 (Table 1); `OTG_FS_IRQn`, 67",
+            "  # (Table 76); `RCC_AHB2ENR_OTGFSEN_Pos` and `..._OTGFSRST_Pos`, 12.",
+            "  map mem ahb2-base + 0x08000000 size 256K = otgfs",
+            "  wire otgfs.irq -> cpu.irq67",
+            "  wire rcc.ahb2en12 -> otgfs.enable",
+            "  wire rcc.ahb2rst12 -> otgfs.reset",
+        ]
     return [
         "",
         "  # ---------------------------------------------------------------------",
@@ -251,16 +352,20 @@ def otg_fs():
     ]
 
 
-def firewall():
+def firewall(p):
     """The firewall, in the core's bus path: spaces, object, maps and wires.
 
     One section, like the OTG FS, so that a part without it differs by a
     whole block and not by a line in each list.
     """
+    l4p = p["line"] == "l4p"
+    manual = "RM0432 Rev 9" if l4p else "RM0351 Rev 11"
+    table = "Table 1" if l4p else "Table 2"
+    line = "an L4+" if l4p else "an L49x/L4Ax"
     return [
         "",
         "  # ---------------------------------------------------------------------",
-        "  # The firewall (RM0351 Rev 11 §4; src/dev/stm32/firewall.rs)",
+        f"  # The firewall ({manual} §4; src/dev/stm32/firewall.rs)",
         "  # ---------------------------------------------------------------------",
         "  # It is not beside the bus but in it. The core's space, `cpubus`, holds",
         "  # nothing but the firewall's window over the real map, so every fetch",
@@ -272,8 +377,8 @@ def firewall():
         "  # SYSCFG_CFGR1.FWDIS nothing is checked; the cost of the indirection is",
         "  # paid by every firmware all the same (docs/platforms/stm32l4.md).",
         "  #",
-        "  # `vds-bits = 18`: FW_VDSSA/FW_VDSL carry ADD[17:6] on an L49x/L4Ax,",
-        "  # bit 17 being \"reserved for STM32L47x/L48x devices\" (§4.4.5, §4.4.6).",
+        f"  # `vds-bits = 18`: FW_VDSSA/FW_VDSL carry ADD[17:6] on {line} (§4.4.5,",
+        "  # §4.4.6), where an L47x has ADD[16:6].",
         "  object firewall \"st.firewall\" {",
         "    space      = mem",
         "    flash-base = flash-base",
@@ -282,8 +387,8 @@ def firewall():
         "  }",
         "  map cpubus 0 size 4G = firewall.bus",
         "  map dmabus 0 size 4G = firewall.dma",
-        "  # `FIREWALL_BASE`, 0x40011C00; RM0351 Table 2: \"0x4001 1C00 -",
-        "  # 0x4001 1FFF 1 KB FIREWALL\".",
+        f"  # `FIREWALL_BASE`, 0x40011C00; {manual.split()[0]} {table}: 0x4001 1C00 -",
+        "  # 0x4001 1FFF, the firewall.",
         "  map mem apb2-base + 0x1c00 size 0x24 = firewall",
         "  # SYSCFG_CFGR1.FWDIS (§9.2.2) is the enable, high meaning off;",
         "  # RCC_APB2ENR.FWEN (bit 7, §6.4.21) is the register block's clock and",
@@ -295,12 +400,62 @@ def firewall():
     ]
 
 
+def octospi():
+    """The two OCTOSPIs and their I/O manager: objects, regions, vectors, gates.
+
+    The L4+ only. One section for the reason the OTG FS is one.
+    """
+    return [
+        "",
+        "  # ---------------------------------------------------------------------",
+        "  # OCTOSPI1, OCTOSPI2 and the OCTOSPI I/O manager (RM0432 Rev 9 §19, §20)",
+        "  # ---------------------------------------------------------------------",
+        "  # Each controller masters an SPI bus of its own, `ospi1` and `ospi2`,",
+        "  # and the I/O manager is the one slave on both: it forwards a frame to",
+        "  # whichever port its matrix gives that controller's chip select and",
+        "  # clock — port 1 to OCTOSPI1 and port 2 to OCTOSPI2 out of reset",
+        "  # (§20.4.2). The ports are the named SPI buses `ospi-p1` and `ospi-p2`,",
+        "  # which a board's serial memory joins on chip select 0:",
+        "  #",
+        "  #   object psram \"psram.qspi\" { bus = \"ospi-p1\", cs = 0, size = 8M }",
+        "  #",
+        "  # The memory-mapped windows are `OCTOSPI1_BASE`, 0x90000000, and",
+        "  # `OCTOSPI2_BASE`, 0x70000000, 256 MiB each (Table 1).",
+        "  object ospi1 \"stm32.octospi\" { link = \"transactional\", bus = \"ospi1\" }",
+        "  object ospi2 \"stm32.octospi\" { link = \"transactional\", bus = \"ospi2\" }",
+        "  object ospim \"st.octospim\" {",
+        "    bus1  = \"ospi1\", bus2  = \"ospi2\"",
+        "    port1 = ospi-port1, port2 = ospi-port2",
+        "  }",
+        "  map mem 0xA0001000 size 1K   = ospi1        # OCTOSPI1_R_BASE",
+        "  map mem 0xA0001400 size 1K   = ospi2        # OCTOSPI2_R_BASE",
+        "  map mem 0x90000000 size 256M = ospi1.mem    # OCTOSPI1_BASE",
+        "  map mem 0x70000000 size 256M = ospi2.mem    # OCTOSPI2_BASE",
+        "  map mem ahb2-base + 0x08061c00 size 0x0c = ospim   # OCTOSPIM_BASE, 0x50061C00",
+        "  # `OCTOSPI1_IRQn` 71, `OCTOSPI2_IRQn` 76.",
+        "  wire ospi1.irq -> cpu.irq71",
+        "  wire ospi2.irq -> cpu.irq76",
+        "  # `RCC_AHB3ENR_OSPI1EN_Pos` 8, `RCC_AHB3ENR_OSPI2EN_Pos` 9,",
+        "  # `RCC_AHB2ENR_OSPIMEN_Pos` 20, and the RSTR bits at the same places.",
+        "  wire rcc.ahb3en8  -> ospi1.enable",
+        "  wire rcc.ahb3rst8 -> ospi1.reset",
+        "  wire rcc.ahb3en9  -> ospi2.enable",
+        "  wire rcc.ahb3rst9 -> ospi2.reset",
+        "  wire rcc.ahb2en20  -> ospim.enable",
+        "  wire rcc.ahb2rst20 -> ospim.reset",
+    ]
+
+
 def body(name, p):
+    l47 = p["line"] == "l47"
     l49 = p["line"] == "l49"
+    l4p = p["line"] == "l4p"
+    # The parts with the firewall in the core's bus path.
+    fw = not l47
     out = []
     w = out.append
     w(f'machine "{name}" {{')
-    if l49:
+    if not l47:
         w('  param console = "console"     # USART2')
     else:
         w('  param console = "console"     # USART2 — the ST-LINK virtual COM port')
@@ -309,12 +464,19 @@ def body(name, p):
     w("  # SDMMC1's card slot. Empty unless a host opens it; an empty socket")
     w("  # answers every command with CTIMEOUT.")
     w('  param sd-slot = "sd0"')
+    if l4p:
+        w("  # The SPI buses the OCTOSPI I/O manager's two ports are. A board's")
+        w("  # serial memory goes on one of them (see \"OCTOSPI1, OCTOSPI2\" below).")
+        w('  param ospi-port1 = "ospi-p1"')
+        w('  param ospi-port2 = "ospi-p2"')
     w("")
     w("  # The memory map: `FLASH_BASE`, `SRAM1_BASE`, `SRAM2_BASE` and the")
     w(f"  # `xxxPERIPH_BASE` definitions of {p['header_file']}.")
     w("  param flash-base  = 0x08000000")
     w("  param sram1-base  = 0x20000000")
     w("  param sram2-base  = 0x10000000")
+    if l4p:
+        w("  param sram3-base  = 0x20040000")
     w("  param apb1-base   = 0x40000000")
     w("  param apb2-base   = 0x40010000")
     w("  param ahb1-base   = 0x40020000")
@@ -343,8 +505,8 @@ def body(name, p):
     w("  object timclk2 \"clock\" { clock = pclk2 }")
     w("")
     w("  space mem { width = 32 }")
-    if l49:
-        w("  # What the core and the DMA controllers are given: the firewall's two")
+    if fw:
+        w("  # What the core and the bus masters are given: the firewall's two")
         w("  # windows over `mem` (see \"The firewall\" below).")
         w("  space cpubus { width = 32 }")
         w("  space dmabus { width = 32 }")
@@ -352,27 +514,31 @@ def body(name, p):
     w("  # `__NVIC_PRIO_BITS` is 4 and `__FPU_PRESENT` 1; the last `IRQn_Type`")
     if l49:
         w("  # is DMA2D_IRQn, 90.")
+    elif l4p:
+        w("  # is DMAMUX1_OVR_IRQn, 94.")
     else:
         w("  # is FPU_IRQn, 81.")
     w("  object cpu \"cpu.arm.v7m\" {")
     w("    clock         = hclk")
-    w(f"    space         = {'cpubus' if l49 else 'mem'}")
+    w(f"    space         = {'cpubus' if fw else 'mem'}")
     w("    part          = \"cortex-m4f\"")
     w("    priority-bits = 4")
     w("  }")
     w("")
     w("  object eflash \"st.flash\" {")
     w("    clock   = hclk")
-    w("    variant = \"l4\"")
+    w(f"    variant = \"{'l4plus' if l4p else 'l4'}\"")
     w("    size    = flash")
     w("    image   = \"firmware\"")
     w("  }")
     w(f"  object sram1 \"ram\" {{ size = {p['sram1']} }}")
     w(f"  object sram2 \"ram\" {{ size = {p['sram2']} }}")
+    if l4p:
+        w(f"  object sram3 \"ram\" {{ size = {p['sram3']} }}")
     w("")
     w("  object rcc \"st.rcc\" {")
     w("    clock   = hse")
-    w(f"    variant = \"{'l49' if l49 else 'l4'}\"")
+    w(f"    variant = \"{'l4plus' if l4p else 'l49' if l49 else 'l4'}\"")
     w("    hse     = 8000000")
     w("    lsi     = 32000")
     w("    lse     = 32768")
@@ -382,14 +548,25 @@ def body(name, p):
     w("    # The reset controller: a cause resets the whole chip, not the core alone.")
     w("    system-reset = true")
     w("  }")
-    w("  object pwr \"st.pwr\" { clock = hse, variant = \"l4\" }")
+    if l4p:
+        w("  # `CR5.R1MODE`, the range 1 boost mode 120 MHz needs (RM0432 §5.4.26).")
+        w("  object pwr \"st.pwr\" { clock = hse, variant = \"l4plus\" }")
+    else:
+        w("  object pwr \"st.pwr\" { clock = hse, variant = \"l4\" }")
     w("")
-    w("  # MEM_MODE (RM0351 §9.2.1): 000 main flash, 001 system flash, 010 FMC")
-    w("  # bank 1, 011 SRAM1, 110 QUADSPI. It resets to what BOOT0 and nBOOT1")
-    w("  # select (Table 4); this board always boots from main flash, BOOT0 = 0.")
-    w("  # There is no system-memory image or QUADSPI here and FMC bank 1 is")
-    w("  # not offered as a boot source, so those are 0 (\"no such memory\")")
-    w("  # and a fetch through them faults.")
+    if l4p:
+        w("  # MEM_MODE (RM0432 §9.2.1): 000 main flash, 001 system flash, 010 FMC")
+        w("  # bank 1, 011 SRAM1, 100 OCTOSPI1, 101 OCTOSPI2. This board always")
+        w("  # boots from main flash. There is no system-memory image, and FMC")
+        w("  # bank 1 and the OCTOSPIs are not offered as boot sources, so those")
+        w("  # are 0 (\"no such memory\") and a fetch through them faults.")
+    else:
+        w("  # MEM_MODE (RM0351 §9.2.1): 000 main flash, 001 system flash, 010 FMC")
+        w("  # bank 1, 011 SRAM1, 110 QUADSPI. It resets to what BOOT0 and nBOOT1")
+        w("  # select (Table 4); this board always boots from main flash, BOOT0 = 0.")
+        w("  # There is no system-memory image or QUADSPI here and FMC bank 1 is")
+        w("  # not offered as a boot source, so those are 0 (\"no such memory\")")
+        w("  # and a fetch through them faults.")
     w("  object syscfg \"st.syscfg\" {")
     w("    variant      = \"l4\"")
     w(f"    ports        = {len(p['ports'])}")
@@ -397,7 +574,15 @@ def body(name, p):
     w("    boot-size    = flash")
     w("    boot-sources = [ flash-base, 0, 0, sram1-base ]")
     w("  }")
-    if l49:
+    if l4p:
+        w("  # Forty-one lines, 0–40: line 40 is I2C4's wake-up, 34 and 39 are")
+        w("  # reserved (RM0432 Table 78). The masks reset with the direct lines")
+        w("  # enabled: IMR1 \"Reset value: 0xFF82 0000\" (§16.5.1), IMR2 \"Reset")
+        w("  # value: 0x0000 0187\" (§16.5.7).")
+        w("  object exti \"st.exti\" {")
+        w("    variant = \"l4\", lines = 41, imr-reset = 0xff820000, imr2-reset = 0x187")
+        w("  }")
+    elif l49:
         w("  # Forty-one lines, 0–40: line 40 is I2C4's wake-up, \"Only for")
         w("  # STM32L49x/L4Ax devices\" (RM0351 Table 62). The masks reset with the")
         w("  # direct lines enabled: IMR1 \"Reset value: 0xFF82 0000\" (§14.5.1), IMR2")
@@ -422,7 +607,12 @@ def body(name, p):
     w(f"    size = 0xe2, flash-kb = {p['flash_kb']}, seed = seed, package = 0x{p['package_code']:02x}")
     w("    package-offset = 0x0, uid-offset = 0x90, flash-size-offset = 0xe0, vrefint-cal-offset = 0xaa")
     w("  }")
-    if l49:
+    if l4p:
+        w("  # DEV_ID \"0x470 for STM32L4Rxxx and STM32L4Sxxx devices\", REV_ID")
+        w("  # \"0x101F: Revision V\", the last listed (RM0432 §57.6.1). The L47x's")
+        w("  # register file and freeze bits.")
+        w("  object dbgmcu \"st.dbgmcu\" { variant = \"l4\", dev-id = 0x470, rev-id = 0x101f }")
+    elif l49:
         w("  # DEV_ID \"0x461 for STM32L49x/L4Ax devices\", REV_ID \"0x2000: Rev B\"")
         w("  # (RM0351 §48.6.1). The L47x's register file and freeze bits.")
         w("  object dbgmcu \"st.dbgmcu\" { variant = \"l4\", dev-id = 0x461, rev-id = 0x2000 }")
@@ -430,7 +620,14 @@ def body(name, p):
         w("  # DEV_ID 0x415, REV_ID 0x1000 (\"Rev 1\"): RM0351 §48.6.1, the defaults.")
         w("  object dbgmcu \"st.dbgmcu\" { variant = \"l4\" }")
     w("")
-    if l49:
+    if l4p:
+        w(f"  # GPIO {', '.join(c.upper() for c in p['ports'])}: every port of the die (RM0432 Table 1). The {p['package']}")
+        w("  # bonds out PA0–15, PB0–15, PC0–15, PD0–15, PE0–15, PH0, PH1 and")
+        w("  # PH3-BOOT0 (DS12024 Figure 16); the other pins are pads with nothing")
+        w("  # attached, and their registers answer. Reset values: RM0432")
+        w("  # §8.4.1–§8.4.4. (`variant = \"l4\"` decodes the L47x's ASCR at +0x2C,")
+        w("  # which this die does not have.)")
+    elif l49:
         w(f"  # GPIO {', '.join(c.upper() for c in p['ports'])}: every port of the die (RM0351 Table 2). The {p['package']}")
         w("  # bonds out PA0–15, PB0–15, PC0–15, PD2, PH0, PH1 and PH3-BOOT0 (DS11585")
         w("  # Figure 18); the other pins are pads with nothing attached, and their")
@@ -444,14 +641,21 @@ def body(name, p):
         w(f"  object gpio{c} \"st.gpio\" {{ variant = \"l4\", {gpio_reset(p, c)} }}")
     w("")
     w("  # USART2 is the console. The others open named ports of their own, which")
-    w("  # go nowhere unless a host connects them. `f7` is the ISR/RDR/TDR register")
-    w("  # file with no FIFO and no PRESC, which is what `USART_TypeDef` is here.")
-    w("  object usart1  \"st.usart\" { clock = uartclk, variant = \"f7\", port = \"usart1\" }")
-    w("  object usart2  \"st.usart\" { clock = uartclk, variant = \"f7\", port = console }")
-    w("  object usart3  \"st.usart\" { clock = uartclk, variant = \"f7\", port = \"usart3\" }")
-    w("  object uart4   \"st.usart\" { clock = uartclk, variant = \"f7\", port = \"uart4\" }")
-    w("  object uart5   \"st.usart\" { clock = uartclk, variant = \"f7\", port = \"uart5\" }")
-    w("  object lpuart1 \"st.usart\" { clock = uartclk, variant = \"f7\", port = \"lpuart1\", lpuart = true }")
+    if l4p:
+        uv = "u5"
+        w("  # go nowhere unless a host connects them. `u5` is the FIFO-and-PRESC")
+        w("  # block, which is what `USART_TypeDef` is here (PRESC at +0x2C); its")
+        w("  # AUTOCR at +0x30 is past the mapping.")
+    else:
+        uv = "f7"
+        w("  # go nowhere unless a host connects them. `f7` is the ISR/RDR/TDR register")
+        w("  # file with no FIFO and no PRESC, which is what `USART_TypeDef` is here.")
+    w(f"  object usart1  \"st.usart\" {{ clock = uartclk, variant = \"{uv}\", port = \"usart1\" }}")
+    w(f"  object usart2  \"st.usart\" {{ clock = uartclk, variant = \"{uv}\", port = console }}")
+    w(f"  object usart3  \"st.usart\" {{ clock = uartclk, variant = \"{uv}\", port = \"usart3\" }}")
+    w(f"  object uart4   \"st.usart\" {{ clock = uartclk, variant = \"{uv}\", port = \"uart4\" }}")
+    w(f"  object uart5   \"st.usart\" {{ clock = uartclk, variant = \"{uv}\", port = \"uart5\" }}")
+    w(f"  object lpuart1 \"st.usart\" {{ clock = uartclk, variant = \"{uv}\", port = \"lpuart1\", lpuart = true }}")
     w("")
     w("  # Timers, on the F4/L4 register map. TIM2 and TIM5 are the 32-bit ones;")
     w("  # TIM15–17 have RCR and BDTR in `TIM_TypeDef`, so they are advanced")
@@ -475,21 +679,38 @@ def body(name, p):
     w("  object wwdg \"st.wwdg\" { clock = pclk1 }")
     w("  # The programmable CRC unit with an eight-bit IDR (`CRC_IDR_IDR_Msk`).")
     w("  object crc  \"st.crc\"  { variant = \"v2\" }")
-    w("  # `RNG_CR` is RNGEN and IE alone: no CED. The RNG has its own clock; its")
-    w("  # numbers come from `seed`, not the host.")
-    w("  object rng  \"st.rng\"  { clock = hse, seed = seed }")
+    if l4p:
+        w("  # `RNG_CR` has CED at 5 (`RNG_CR_CED_Pos`). The RNG has its own clock;")
+        w("  # its numbers come from `seed`, not the host.")
+        w("  object rng  \"st.rng\"  { clock = hse, seed = seed, ced = true }")
+        w("  # The HASH processor: SHA-1, SHA-224, SHA-256, MD5 and HMAC (RM0432 §35,")
+        w("  # the block `variant = \"v2\"` models).")
+        w("  object hash \"st.hash\" { variant = \"v2\" }")
+    else:
+        w("  # `RNG_CR` is RNGEN and IE alone: no CED. The RNG has its own clock; its")
+        w("  # numbers come from `seed`, not the host.")
+        w("  object rng  \"st.rng\"  { clock = hse, seed = seed }")
     w("  object rtc  \"st.rtc\"  { clock = lse, epoch = \"2024-01-01T00:00:00\" }")
     w("")
-    w("  # ADC1-3 and their common registers, one kilobyte at `ADC1_BASE`")
-    w("  # (ADC2 +0x100, ADC3 +0x200, `ADC123_COMMON_BASE` +0x300). Every wait is")
-    w("  # over at the write that starts it, and a channel converts a fixed level:")
-    w("  # VREFINT on ADC1's channel 0 at the 3.0 V supply `devinfo`'s VREFINT_CAL")
-    w("  # was taken at, every other channel mid-scale. A board sets `adc1-mv` and")
-    w("  # its siblings for the levels on its pins.")
-    w("  object adc \"st.adc\" { }")
-    if l49:
+    if l4p:
+        w("  # ADC1 alone, and its common registers at +0x300 (`ADC1_BASE`,")
+        w("  # `ADC1_COMMON_BASE`): the L4+ has one ADC. Every wait is over at the")
+        w("  # write that starts it, and a channel converts a fixed level: VREFINT")
+        w("  # on channel 0 at the 3.0 V supply `devinfo`'s VREFINT_CAL was taken")
+        w("  # at, every other channel mid-scale. A board sets `adc1-mv` for the")
+        w("  # levels on its pins.")
+        w("  object adc \"st.adc\" { adcs = 1 }")
+    else:
+        w("  # ADC1-3 and their common registers, one kilobyte at `ADC1_BASE`")
+        w("  # (ADC2 +0x100, ADC3 +0x200, `ADC123_COMMON_BASE` +0x300). Every wait is")
+        w("  # over at the write that starts it, and a channel converts a fixed level:")
+        w("  # VREFINT on ADC1's channel 0 at the 3.0 V supply `devinfo`'s VREFINT_CAL")
+        w("  # was taken at, every other channel mid-scale. A board sets `adc1-mv` and")
+        w("  # its siblings for the levels on its pins.")
+        w("  object adc \"st.adc\" { }")
+    if not l47:
         w("  # The clock recovery system that trims the HSI48 (`CRS_BASE`,")
-        w("  # 0x40006000; RM0351 Table 2). No sync source is connected: a")
+        w(f"  # 0x40006000; {'RM0432 Table 1' if l4p else 'RM0351 Table 2'}). No sync source is connected: a")
         w("  # software sync is answered as an ideal oscillator would answer it,")
         w("  # and `TRIM` and `CFGR` are storage.")
         w("  object crs \"st.crs\" { }")
@@ -503,39 +724,73 @@ def body(name, p):
         w("  # I2C4, the L49x's fourth: the same block, on APB1 (`I2C4_BASE`,")
         w("  # 0x40008400; RM0351 Table 2).")
         w("  object i2c4 \"st.i2c-v2\" { clock = pclk1, link = \"wired\" }")
+    if l4p:
+        w("  # I2C4: the same block, on APB1 (`I2C4_BASE`, 0x40008400; RM0432 Table 1).")
+        w("  object i2c4 \"st.i2c-v2\" { clock = pclk1, link = \"wired\" }")
     w("  object spi1 \"stm32.spi\" { clock = pclk2, variant = \"f7\", link = \"wired\" }")
     w("  object spi2 \"stm32.spi\" { clock = pclk1, variant = \"f7\", link = \"wired\" }")
     w("  object spi3 \"stm32.spi\" { clock = pclk1, variant = \"f7\", link = \"wired\" }")
     w("")
-    w("  # The 1 KiB OTP area of the information block (RM0351 Table 8:")
-    w("  # 0x1FFF 7000 - 0x1FFF 73FF), as a part straight from the factory has")
-    w("  # it: blank, 0xFF. Read-only here: programming it is not modelled.")
+    if l4p:
+        w("  # The 1 KiB OTP area of the information block (RM0432 Table 6, bank 1:")
+        w("  # 0x1FFF 7000 - 0x1FFF 73FF), as a part straight from the factory has")
+        w("  # it: blank, 0xFF. Read-only here: programming it is not modelled.")
+    else:
+        w("  # The 1 KiB OTP area of the information block (RM0351 Table 8:")
+        w("  # 0x1FFF 7000 - 0x1FFF 73FF), as a part straight from the factory has")
+        w("  # it: blank, 0xFF. Read-only here: programming it is not modelled.")
     w("  object otp \"rom\" { size = 1K, fill = 0xff }")
     w("")
-    w("  # SDMMC1: the older SDIO block under its L4 name.")
-    w("  object sdmmc1 \"stm32.sdio\" { slot = sd-slot }")
+    dspace = "dmabus" if fw else "mem"
+    if l4p:
+        w("  # SDMMC1: the block with its own DMA (IDMA), at 0x50062400 on AHB2")
+        w("  # (RM0432 §54). It masters the bus through the firewall's DMA window.")
+        w(f"  object sdmmc1 \"stm32.sdmmc\" {{ slot = sd-slot, space = {dspace} }}")
+    else:
+        w("  # SDMMC1: the older SDIO block under its L4 name.")
+        w("  object sdmmc1 \"stm32.sdio\" { slot = sd-slot }")
     w("")
-    w("  # DMA1/DMA2, seven channels each, with `CSELR` at +0xA8")
-    w("  # (`DMA1_CSELR_BASE`), which picks one request per channel.")
-    dspace = "dmabus" if l49 else "mem"
-    w(f"  object dma1 \"st.dma\" {{ clock = hclk, space = {dspace}, variant = \"channel\" }}")
-    w(f"  object dma2 \"st.dma\" {{ clock = hclk, space = {dspace}, variant = \"channel\" }}")
+    if l4p:
+        w("  # DMA1/DMA2, seven channels each, with no `CSELR`: their requests come")
+        w("  # through DMAMUX1, whose channels 0–6 drive DMA1's 1–7 and 7–13 drive")
+        w("  # DMA2's (RM0432 §12.3.2). `requests` is `DMAREQ_ID`'s 128.")
+        w(f"  object dma1   \"st.dma\"    {{ clock = hclk, space = {dspace}, variant = \"channel\" }}")
+        w(f"  object dma2   \"st.dma\"    {{ clock = hclk, space = {dspace}, variant = \"channel\" }}")
+        w("  object dmamux \"st.dmamux\" { channels = 14 }")
+    else:
+        w("  # DMA1/DMA2, seven channels each, with `CSELR` at +0xA8")
+        w("  # (`DMA1_CSELR_BASE`), which picks one request per channel.")
+        w(f"  object dma1 \"st.dma\" {{ clock = hclk, space = {dspace}, variant = \"channel\" }}")
+        w(f"  object dma2 \"st.dma\" {{ clock = hclk, space = {dspace}, variant = \"channel\" }}")
     w("")
-    w("  # The FMC. Its registers are at `FMC_R_BASE`, 0xA0000000 (RM0351 Figure")
-    w("  # 3: \"FMC registers\" at \"0xA000 0000\"), and bank 1's memory at")
-    w("  # `FMC_BASE`, 0x60000000 (Figure 37: \"Bank 1 4 x 64 Mbyte\"), one 64 MiB")
+    if l4p:
+        w("  # The FMC. Its registers are at `FMC_R_BASE`, 0xA0000000 (RM0432 Table 1:")
+        w("  # \"0xA000 0000 - 0xA000 03FF 1 KB FSMC registers\"), and bank 1's memory")
+        w("  # at `FMC_BASE`, 0x60000000 (Figure 47: \"4 x 64 Mbyte\"), one 64 MiB")
+    else:
+        w("  # The FMC. Its registers are at `FMC_R_BASE`, 0xA0000000 (RM0351 Figure")
+        w("  # 3: \"FMC registers\" at \"0xA000 0000\"), and bank 1's memory at")
+        w("  # `FMC_BASE`, 0x60000000 (Figure 37: \"Bank 1 4 x 64 Mbyte\"), one 64 MiB")
     w("  # sub-bank per chip select NE1-NE4. `fmcbus` is the external bus: what a")
     w("  # board solders to the FMC's pins is mapped into it, NE1's device at 0,")
     w("  # NE2's at 0x04000000, NE3's at 0x08000000 and NE4's at 0x0C000000, by")
     w("  # HADDR (a byte address: on a 16-bit device pin FMC_A[n] is bit n + 1).")
     w("  # Nothing is mapped here, so an enabled sub-bank reads zero and drops")
-    w("  # writes; the manual cannot say what floating pins read. The LQFP64 bonds")
-    if l49:
+    if l4p:
+        w("  # writes; the manual cannot say what floating pins read. The LQFP100")
+        w("  # bonds out bank 1's NE1 alone (DS12024 Table 2: \"For the LQFP100")
+        w("  # package, only FMC bank1 and NAND bank are available. Bank1 can only")
+        w("  # support a multiplexed NOR/PSRAM memory using the NE1 chip select\"),")
+        w("  # and this is where an embedder attaches one (src/dev/stm32/fmc.rs has")
+        w("  # the example).")
+    elif l49:
+        w("  # writes; the manual cannot say what floating pins read. The LQFP64 bonds")
         w("  # out none of these pins (DS11585 §1: the FSMC is \"for devices with")
         w("  # packages of 100 pins and more\") -- the controller is on the die all")
         w("  # the same, and this is where an embedder attaches a parallel LCD or a")
         w("  # memory (src/dev/stm32/fmc.rs has the example).")
     else:
+        w("  # writes; the manual cannot say what floating pins read. The LQFP64 bonds")
         w("  # out none of these pins (DS10198 Table 2: \"External memory controller")
         w("  # for static memories\" is \"No\" for the L476Rx) -- the controller is on")
         w("  # the die all the same, and this is where an embedder attaches a")
@@ -552,7 +807,10 @@ def body(name, p):
     w(f"  map mem sram2-base  size {p['sram2']}   = sram2")
     if l49:
         w(f"  map mem sram1-base + {p['sram1']} size {p['sram2']} = sram2   # RM0351 §2.4: SRAM2's alias")
-    w("  map mem 0x1fff7000  size 1K    = otp       # RM0351 Table 8: the OTP area")
+    if l4p:
+        w(f"  map mem sram1-base + {p['sram1']} size {p['sram2']} = sram2   # RM0432 §2.4: SRAM2's alias")
+        w(f"  map mem sram3-base  size {p['sram3']}  = sram3")
+    w(f"  map mem 0x1fff7000  size 1K    = otp       # {'RM0432 Table 6' if l4p else 'RM0351 Table 8'}: the OTP area")
     w("  map mem 0x1fff7500  size 0xe2  = devinfo   # PACKAGE_BASE")
     w("")
     apb1 = [
@@ -574,17 +832,21 @@ def body(name, p):
         (0x5400, "0x2c", "i2c1"),
         (0x5800, "0x2c", "i2c2"),
         (0x5C00, "0x2c", "i2c3"),
-        (0x7000, "0x60", "pwr"),
+        # Through CR5 at +0x80 on an L4+ (RM0432 §5.4.26).
+        (0x7000, "0x84" if l4p else "0x60", "pwr"),
         (0x8000, "0x2c", "lpuart1"),
     ]
-    if l49:
+    if l4p:
+        # PRESC at +0x2C (`USART_TypeDef` in stm32l4s5xx.h).
+        apb1 = [(o, "0x30" if d.startswith(("usart", "uart", "lpuart")) else sz, d) for o, sz, d in apb1]
+    if not l47:
         apb1.append((0x6000, "0x10", "crs"))
         apb1.append((0x8400, "0x2c", "i2c4"))
         apb1.sort()
     apb2 = [
         (0x0000, "0x2c", "syscfg"),
         (0x0400, "0x38", "exti"),
-        (0x2800, "0x400", "sdmmc1"),
+        *([] if l4p else [(0x2800, "0x400", "sdmmc1")]),
         (0x2C00, "0x64", "tim1"),
         (0x3000, "0x400", "spi1"),
         (0x3400, "0x64", "tim8"),
@@ -593,12 +855,18 @@ def body(name, p):
         (0x4400, "0x64", "tim16"),
         (0x4800, "0x64", "tim17"),
     ]
+    if l4p:
+        apb2 = [(o, "0x30" if d == "usart1" else sz, d) for o, sz, d in apb2]
     ahb1 = [
-        (0x0000, "0xac", "dma1"),
-        (0x0400, "0xac", "dma2"),
+        # Through CSELR at +0xA8; an L4+ has none.
+        (0x0000, "0xa8" if l4p else "0xac", "dma1"),
+        (0x0400, "0xa8" if l4p else "0xac", "dma2"),
+        # Through the request generators' clear register, RGCFR at +0x144.
+        *([(0x0800, "0x148", "dmamux")] if l4p else []),
         # Through CSR on an L47x; through CRRCR and CCIPR2 (RM0351 §6.4.31,
-        # §6.4.32: "present on L496/L4A6 devices only") on an L49x.
-        (0x1000, "0xa0" if l49 else "0x98", "rcc"),
+        # §6.4.32: "present on L496/L4A6 devices only") on an L49x; through
+        # DLYCFGR (RM0432 §6.4.33) on an L4+.
+        (0x1000, "0xa8" if l4p else "0xa0" if l49 else "0x98", "rcc"),
         (0x2000, "0x54", "eflash"),
         (0x3000, "0x18", "crc"),
     ]
@@ -610,6 +878,9 @@ def body(name, p):
             w(f"  map mem ahb2-base + 0x{0x400 * i:04x} size 0x30  = gpio{c}")
     w("  map mem ahb2-base + 0x08040000 size 0x400 = adc  # ADC1_BASE, 0x50040000")
     w("  map mem ahb2-base + 0x08060800 size 0x0c = rng   # RNG_BASE, 0x50060800")
+    if l4p:
+        w("  map mem ahb2-base + 0x08060400 size 0x330 = hash     # HASH_BASE, 0x50060400")
+        w("  map mem ahb2-base + 0x08062400 size 0x400 = sdmmc1   # SDMMC1_BASE, 0x50062400")
     w("  map mem dbgmcu-base        size 0x14  = dbgmcu")
     w("  map mem 0xA0000000         size 0x120 = fmc         # FMC_R_BASE")
     w("  map mem 0x60000000         size 256M  = fmc.bank1   # FMC_BASE: NE1-NE4")
@@ -629,8 +900,8 @@ def body(name, p):
     for n in range(7):
         irqs.append((f"dma1.irq{n + 1}", 11 + n, f"DMA1_Channel{n + 1}"))
     irqs += [
-        ("adc.adc1-irq", 18, "ADC1_2"),
-        ("adc.adc2-irq", 18, "ADC1_2"),
+        ("adc.adc1-irq", 18, "ADC1" if l4p else "ADC1_2"),
+        *([] if l4p else [("adc.adc2-irq", 18, "ADC1_2")]),
     ]
     for n in range(5, 10):
         irqs.append((f"exti.irq{n}", 23, "EXTI9_5"))
@@ -665,7 +936,7 @@ def body(name, p):
         ("tim8.irq-up", 44, "TIM8_UP"),
         ("tim8.irq-trg", 45, "TIM8_TRG_COM"),
         ("tim8.irq-cc", 46, "TIM8_CC"),
-        ("adc.adc3-irq", 47, "ADC3"),
+        *([] if l4p else [("adc.adc3-irq", 47, "ADC3")]),
         ("fmc.irq", 48, "FMC"),
         ("sdmmc1.irq", 49, "SDMMC1"),
         ("tim5.irq", 50, "TIM5"),
@@ -685,6 +956,17 @@ def body(name, p):
         ("i2c3.er", 73, "I2C3_ER"),
         ("rng.irq", 80, "RNG"),
     ]
+    if l4p:
+        # The two I2C4 vectors are the other way round from the L49x's:
+        # `I2C4_ER_IRQn = 83`, `I2C4_EV_IRQn = 84` in stm32l4s5xx.h, as RM0432
+        # Table 76 has them.
+        irqs += [
+            ("hash.irq", 82, "HASH_CRS"),
+            ("crs.irq", 82, "HASH_CRS"),
+            ("i2c4.er", 83, "I2C4_ER"),
+            ("i2c4.ev", 84, "I2C4_EV"),
+            ("dmamux.irq", 94, "DMAMUX1_OVR"),
+        ]
     if l49:
         irqs += [
             ("crs.irq", 82, "CRS"),
@@ -697,7 +979,7 @@ def body(name, p):
     w("")
     w("  # The RTC's three events are EXTI lines 18 (\"RTC alarms\"), 19 (\"RTC")
     w("  # tamper or timestamp or CSS_LSE\") and 20 (\"RTC wakeup timer\"), all")
-    w("  # configurable lines (RM0351 Table 62).")
+    w(f"  # configurable lines ({'RM0432 Table 78' if l4p else 'RM0351 Table 62'}).")
     w("  wire rtc.alarm  -> exti.line18")
     w("  wire rtc.stamp  -> exti.line19")
     w("  wire rtc.wakeup -> exti.line20")
@@ -707,11 +989,30 @@ def body(name, p):
         w(f"  for n in 0..16 {{ wire gpio{c}.p${{n}} -> syscfg.p{c}${{n}} }}")
     w("  for n in 0..16 { wire syscfg.exti${n} -> exti.line${n} }")
     w("")
-    w("  # DMA requests, as `CSELR` selects them (RM0351 Table 46 for DMA1,")
-    w("  # Table 47 for DMA2): `req{channel}c{CxS}`. A request that the table")
-    w("  # offers on two channels is wired to both, and only the channel whose")
-    w("  # CxS names it hears it. The timers' requests are not wired.")
-    dma = [
+    if l4p:
+        w("  # DMA requests, through DMAMUX1: its channel n drives DMA1 channel")
+        w("  # n + 1 and its channel 7 + n DMA2 channel n + 1 (RM0432 §12.3.2), and")
+        w("  # a peripheral's request is DMAMUX input `req{DMAREQ_ID}` as Table 54")
+        w("  # numbers them. The timers' requests are not wired.")
+        w("  for n in 0..7 { wire dmamux.ch${n} -> dma1.req${n + 1} }")
+        w("  for n in 0..7 { wire dmamux.ch${n + 7} -> dma2.req${n + 1} }")
+        mux = [
+            ("i2c1.rx-drq", 16), ("i2c1.tx-drq", 17),
+            ("i2c2.rx-drq", 18), ("i2c2.tx-drq", 19),
+            ("i2c3.rx-drq", 20), ("i2c3.tx-drq", 21),
+            ("i2c4.rx-drq", 22), ("i2c4.tx-drq", 23),
+            ("usart1.dma-rx", 24), ("usart1.dma-tx", 25),
+            ("usart2.dma-rx", 26), ("usart2.dma-tx", 27),
+            ("usart3.dma-rx", 28), ("usart3.dma-tx", 29),
+            ("uart4.dma-rx", 30), ("uart4.dma-tx", 31),
+            ("uart5.dma-rx", 32), ("uart5.dma-tx", 33),
+            ("lpuart1.dma-rx", 34), ("lpuart1.dma-tx", 35),
+            ("hash.dma", 93),
+        ]
+        mwidth = max(len(a) for a, _ in mux)
+        for a, n in mux:
+            w(f"  wire {a.ljust(mwidth)} -> dmamux.req{n}")
+    dma = [] if l4p else [
         ("usart3.dma-tx", "dma1.req2c2"),
         ("usart3.dma-rx", "dma1.req3c2"),
         ("usart1.dma-tx", "dma1.req4c2"),
@@ -744,7 +1045,12 @@ def body(name, p):
             ("i2c4.rx-drq", "dma2.req1c0"),
             ("i2c4.tx-drq", "dma2.req2c0"),
         ]
-    dwidth = max(len(a) for a, _ in dma)
+    dwidth = max((len(a) for a, _ in dma), default=0)
+    if not l4p:
+        w("  # DMA requests, as `CSELR` selects them (RM0351 Table 46 for DMA1,")
+        w("  # Table 47 for DMA2): `req{channel}c{CxS}`. A request that the table")
+        w("  # offers on two channels is wired to both, and only the channel whose")
+        w("  # CxS names it hears it. The timers' requests are not wired.")
     for a, b in dma:
         w(f"  wire {a.ljust(dwidth)} -> {b}")
     w("")
@@ -757,14 +1063,20 @@ def body(name, p):
     gates = [
         ("ahb1", 0, "dma1", True),
         ("ahb1", 1, "dma2", True),
+        *([("ahb1", 2, "dmamux", True)] if l4p else []),
         ("ahb1", 12, "crc", True),
     ]
     for i, c in enumerate(ALL_PORTS):
         if c in p["ports"]:
             gates.append(("ahb2", i, f"gpio{c}", True))
+    if l4p:
+        gates += [
+            ("ahb2", 17, "hash", True),
+        ]
     gates += [
         ("ahb2", 13, "adc", True),
         ("ahb2", 18, "rng", True),
+        *([("ahb2", 22, "sdmmc1", True)] if l4p else []),
         # RCC_AHB3ENR.FMCEN and RCC_AHB3RSTR.FMCRST, both bit 0.
         ("ahb3", 0, "fmc", True),
         ("apb1", 0, "tim2", True),
@@ -784,12 +1096,12 @@ def body(name, p):
         ("apb1", 21, "i2c1", True),
         ("apb1", 22, "i2c2", True),
         ("apb1", 23, "i2c3", True),
-        *([("apb1", 24, "crs", True)] if l49 else []),
+        *([("apb1", 24, "crs", True)] if not l47 else []),
         ("apb1", 28, "pwr", True),
         ("apb1b", 0, "lpuart1", True),
-        *([("apb1b", 1, "i2c4", True)] if l49 else []),
+        *([("apb1b", 1, "i2c4", True)] if not l47 else []),
         ("apb2", 0, "syscfg", True),
-        ("apb2", 10, "sdmmc1", True),
+        *([] if l4p else [("apb2", 10, "sdmmc1", True)]),
         ("apb2", 11, "tim1", True),
         ("apb2", 12, "spi1", True),
         ("apb2", 13, "tim8", True),
@@ -827,9 +1139,11 @@ def body(name, p):
     w("  # DBG_IWDG_STOP and DBG_WWDG_STOP: a breakpoint does not reset the part.")
     w("  wire dbgmcu.iwdg -> iwdg.freeze")
     w("  wire dbgmcu.wwdg -> wwdg.freeze")
-    out.extend(otg_fs())
-    if l49:
-        out.extend(firewall())
+    out.extend(otg_fs(p))
+    if fw:
+        out.extend(firewall(p))
+    if l4p:
+        out.extend(octospi())
     w("}")
     return "\n".join(out) + "\n"
 
