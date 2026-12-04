@@ -1104,3 +1104,66 @@ fn restore(f: &Fixture, bytes: &[u8]) {
         .expect("the chunk is there");
     f.controller.load(&mut chunk.reader()).expect("it loads");
 }
+
+/// The "direct access to data FIFO RAM for debugging" window at `+0x2_0000`
+/// (RM0090 Figure 415): a word written reads back, up to the part's dedicated
+/// RAM; past it the window reads zero; a core reset keeps it; a snapshot
+/// carries it.
+#[test]
+fn the_direct_access_window_is_ram_the_size_of_the_fifo() {
+    let f = fixture();
+    // 320 words on this fixture: the first and the last.
+    f.write(DIRECT_BASE, 0xdead_beef);
+    f.write(DIRECT_BASE + 319 * 4, 0x1234_5678);
+    assert_eq!(f.read(DIRECT_BASE), 0xdead_beef);
+    assert_eq!(f.read_debug(DIRECT_BASE + 319 * 4), 0x1234_5678);
+    f.write(DIRECT_BASE + 320 * 4, 0xffff_ffff);
+    assert_eq!(f.read(DIRECT_BASE + 320 * 4), 0, "past the RAM");
+    assert_eq!(f.read(REGISTER_BYTES - 4), 0);
+
+    // A debugger may poke it, as memory.
+    f.ops
+        .write(DIRECT_BASE + 4, &7u32.to_le_bytes(), MemAttrs::DEBUG)
+        .expect("a debug write into RAM");
+    assert_eq!(f.read(DIRECT_BASE + 4), 7);
+
+    // `GRSTCTL.CSRST` resets the core, not its RAM.
+    f.write(GRSTCTL, RSTCTL_CSRST);
+    assert_eq!(f.read(DIRECT_BASE), 0xdead_beef);
+
+    let saved = snapshot(&f);
+    let g = fixture();
+    restore(&g, &saved);
+    assert_eq!(snapshot(&g), saved, "identical state");
+    assert_eq!(g.read(DIRECT_BASE + 319 * 4), 0x1234_5678);
+}
+
+/// A version 4 chunk — everything before the direct-access RAM — upgrades to
+/// one whose RAM reads zero, and goes on to save as a version 5 chunk.
+#[test]
+fn a_v4_snapshot_upgrades_to_v5_with_the_direct_access_ram_zeroed() {
+    let f = fixture();
+    let v5 = snapshot(&f);
+    let reader = StateReader::new(&v5).unwrap();
+    let (_, _, body) = reader.load_raw("dwc2").unwrap();
+    let ram = 8 + 4 * f.controller.core().params().fifo_words as usize;
+    let mut shape = MachineShape::new();
+    shape.add_device("dwc2", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    w.raw_chunk("dwc2", CLASS_NAME, 4, &body[..body.len() - ram])
+        .unwrap();
+    let v4 = w.to_vec().unwrap();
+
+    let mut steps = Migrations::new();
+    super::migrations(&mut steps).unwrap();
+    let reader = StateReader::new(&v4).unwrap();
+    let chunk = reader
+        .load("dwc2", CLASS_NAME, STATE_VERSION, &steps)
+        .unwrap();
+    assert!(chunk.migrated());
+    let g = fixture();
+    g.write(DIRECT_BASE, 0x5555_aaaa);
+    g.controller.load(&mut chunk.reader()).unwrap();
+    assert_eq!(g.read(DIRECT_BASE), 0, "the RAM a version 4 chunk lacked");
+    assert_eq!(snapshot(&g), v5, "and it saves as the version 5 it now is");
+}

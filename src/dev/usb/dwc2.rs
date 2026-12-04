@@ -258,8 +258,10 @@ const CLASS_NAME: &str = "usb.dwc2";
 /// `DCFG.DAD` until a `SET_ADDRESS`'s status stage has gone out. Version 4
 /// appended whether a control transfer's status stage is still due, which
 /// decides on both variants whether a `DAD` write moves the address at once
-/// ([`migrations`] upgrades a version 3 chunk).
-pub const STATE_VERSION: u32 = 4;
+/// ([`migrations`] upgrades a version 3 chunk). Version 5 appended the
+/// direct-access RAM behind [`DIRECT_BASE`]; a version 4 chunk upgrades to
+/// one with no words in it, which loads as RAM reading zero.
+pub const STATE_VERSION: u32 = 5;
 
 pub use device::{Dwc2Gadget, MAX_ENDPOINTS};
 
@@ -289,6 +291,19 @@ pub const FIFO_BASE: u64 = 0x1000;
 
 /// The stride between FIFO windows. See [`FIFO_BASE`].
 pub const FIFO_WINDOW: u64 = 0x1000;
+
+/// Where the "direct access to data FIFO RAM for debugging" window starts:
+/// `0x2_0000` to `0x3_FFFF`, 128 KiB (RM0090 Figure 415 for the OTG_HS and
+/// the OTG_FS's CSR map alike).
+///
+/// On silicon the window *is* the FIFO RAM — the bytes the push and pop
+/// windows queue. This model keeps its FIFOs as queues rather than as
+/// addresses in a RAM, so the window is a RAM of [`Params::fifo_words`]
+/// words of its own: a word written reads back, as firmware that clears the
+/// RAM before configuring the core expects (the Trezor Model T's does, 1024
+/// stores at boot), and what the FIFOs queue does not show through it. Past
+/// the part's dedicated RAM it reads zero and drops writes.
+pub const DIRECT_BASE: u64 = 0x2_0000;
 
 /// The most transactions one frame executes, whatever the registers say.
 ///
@@ -1043,6 +1058,10 @@ struct State {
     /// snapshot's shape must not depend on which one a guest happened to
     /// select.
     dev: device::DeviceState,
+    /// What the direct-access window at [`DIRECT_BASE`] reads back, one word
+    /// per word of [`Params::fifo_words`]. See [`DIRECT_BASE`] for why this
+    /// is not the FIFOs' own storage. Kept across a reset, as RAM is.
+    ram: Vec<u32>,
 }
 
 impl State {
@@ -1091,6 +1110,7 @@ impl State {
             channels: core::array::from_fn(|_| Channel::default()),
             rx: RxFifo::default(),
             dev: device::DeviceState::reset(),
+            ram: alloc::vec![0; params.fifo_words as usize],
         }
     }
 }
@@ -2094,6 +2114,11 @@ impl Dwc2 {
         let offset = offset & !0x3;
         let mut state = self.state.lock();
 
+        if offset >= DIRECT_BASE {
+            let index = usize::try_from((offset - DIRECT_BASE) / 4).unwrap_or(usize::MAX);
+            return state.ram.get(index).copied().unwrap_or(0);
+        }
+
         if offset >= FIFO_BASE {
             let window = (offset - FIFO_BASE) / FIFO_WINDOW;
             if window >= MAX_CHANNELS as u64 {
@@ -2238,6 +2263,14 @@ impl Dwc2 {
     pub fn write(&self, offset: u64, value: u32) -> After {
         let offset = offset & !0x3;
         let mut state = self.state.lock();
+
+        if offset >= DIRECT_BASE {
+            let index = usize::try_from((offset - DIRECT_BASE) / 4).unwrap_or(usize::MAX);
+            if let Some(word) = state.ram.get_mut(index) {
+                *word = value;
+            }
+            return After::Nothing;
+        }
 
         if offset >= FIFO_BASE {
             let window = ((offset - FIFO_BASE) / FIFO_WINDOW) as usize;
@@ -2493,6 +2526,7 @@ impl Dwc2 {
             let ticks = state.ticks;
             let mut fresh = State {
                 ticks,
+                ram: core::mem::take(&mut state.ram),
                 ..State::reset_for(self.params, self.variant)
             };
             if self.variant == Variant::L4 {
@@ -2526,8 +2560,10 @@ impl Dwc2 {
         {
             let mut state = self.state.lock();
             let ticks = state.ticks;
+            let ram = core::mem::take(&mut state.ram);
             *state = State {
                 ticks,
+                ram,
                 ..State::reset_for(self.params, self.variant)
             };
             self.publish(&state);
@@ -2604,7 +2640,14 @@ impl Dwc2 {
 
         // The device half, always — a snapshot's shape does not depend on which
         // role the guest happened to have selected when it was taken.
-        device::save(&state.dev, w)
+        device::save(&state.dev, w)?;
+
+        // The direct-access RAM (version 5).
+        w.write_seq_len(state.ram.len() as u64)?;
+        for &word in &state.ram {
+            w.write_u32(word)?;
+        }
+        Ok(())
     }
 
     /// Restore what [`save`](Dwc2::save) wrote.
@@ -2635,6 +2678,7 @@ impl Dwc2 {
             channels: core::array::from_fn(|_| Channel::default()),
             rx: RxFifo::default(),
             dev: device::DeviceState::reset(),
+            ram: Vec::new(),
         };
 
         let count = r.read_seq_len(24)?;
@@ -2666,6 +2710,21 @@ impl Dwc2 {
             restored.rx.current = Some(RxPacket { status, data });
         }
         restored.dev = device::load(r, self.variant())?;
+        // The direct-access RAM, last. A chunk upgraded from version 4 has no
+        // words in it, and the RAM reads zero.
+        restored.ram = alloc::vec![0; self.params.fifo_words as usize];
+        let len = r.read_seq_len(4)?;
+        if len != 0 {
+            if len != restored.ram.len() as u64 {
+                return Err(Error::State(alloc::format!(
+                    "usb.dwc2: a snapshot with {len} words of FIFO RAM, not {}",
+                    restored.ram.len()
+                )));
+            }
+            for word in &mut restored.ram {
+                *word = r.read_u32()?;
+            }
+        }
 
         {
             let mut state = self.state.lock();
@@ -2856,6 +2915,12 @@ impl MemOps for Dwc2Port {
     }
 
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        if attrs.debug && offset >= DIRECT_BASE {
+            // The direct-access RAM is memory, and a debugger may poke it.
+            let value = word_write(src).ok_or(BusError::BadAccess)?;
+            let _ = self.core.write(offset, value);
+            return Ok(());
+        }
         if attrs.debug {
             // `HCINTn` is write-1-to-clear, `GRSTCTL` resets the core,
             // `HCCHAR.CHENA` starts a transaction and a FIFO write puts bytes
@@ -3091,6 +3156,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// Version 3 to 4 appends the pending-status-stage flag as
 /// `STATUS_DUE_FROM_V3`, which the loader resolves by the core's variant:
 /// what a version 3 build did is exactly what that variant then does.
+/// Version 4 to 5 appends an empty direct-access RAM, which loads as zero.
 ///
 /// # Errors
 ///
@@ -3100,6 +3166,12 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
         out.write_u32(device::STATUS_DUE_FROM_V3)
+    })?;
+    // Version 5's direct-access RAM: none, so it reads zero.
+    migrations.register(CLASS_NAME, 4, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_seq_len(0)
     })
 }
 

@@ -1606,8 +1606,11 @@ fn a_v3_snapshot_upgrades_to_v4_and_keeps_its_variants_rule() {
         let mut shape = MachineShape::new();
         shape.add_device("dwc2", CLASS_NAME).unwrap();
         let mut w = StateWriter::new(shape);
-        // A version 3 build wrote everything but the four-byte tail.
-        w.raw_chunk("dwc2", CLASS_NAME, 3, &body[..body.len() - 4])
+        // A version 3 build wrote everything but the four-byte status flag
+        // and, after it, version 5's direct-access RAM: its length word and
+        // the fixture's words.
+        let ram = 8 + 4 * g.controller.core().params().fifo_words as usize;
+        w.raw_chunk("dwc2", CLASS_NAME, 3, &body[..body.len() - 4 - ram])
             .unwrap();
         let v3 = w.to_vec().unwrap();
 
