@@ -354,8 +354,11 @@
 //! * **`SECR`** (`SEC_SIZE`, `BOOT_LOCK`) is an option word and `CR.SEC_PROT`
 //!   is set-only; both are **storage**: the securable area they describe is
 //!   not enforced, and nothing here boots from anywhere but the board's map.
-//! * There is no system bootloader: ST's ROM is not available, so a firmware
-//!   update is whatever the application programs through this interface.
+//! * The system bootloader is `st.sysboot`, a behavioural model rather than
+//!   ST's ROM. It programs and erases the array through [`FlashPort`], the
+//!   handle this device publishes as [`ExportId::FLASH_PORT`]: the same store
+//!   and the same double-word and protection rules, without the register
+//!   sequence the ROM would put back before handing over.
 //!
 //! # The WB
 //!
@@ -483,7 +486,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
+};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{AccessKind, LazyHandle};
@@ -4660,6 +4665,190 @@ impl Flash {
     pub fn connect_reset(&self, source: WireSource) {
         *self.shared.reset_out.lock() = Some(source);
     }
+
+    /// The array's door for an on-chip system bootloader, when this
+    /// variant has one modelled: a one-bank part (`c0`, `wb`). `None`
+    /// otherwise.
+    ///
+    /// The same handle [`ExportId::FLASH_PORT`] carries, for a test that holds
+    /// the device itself.
+    #[must_use]
+    pub fn port(&self) -> Option<FlashPort> {
+        self.shared.variant.is_one_bank().then(|| FlashPort {
+            shared: Arc::clone(&self.shared),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The system bootloader's door
+// ---------------------------------------------------------------------------
+
+/// Why [`FlashPort`] refused an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PortError {
+    /// The range runs off the end of the array.
+    OutOfRange,
+    /// A double word to be programmed was not erased: the interface's
+    /// `PROGERR` (RM0490 §4.3.6, "except if the data to write is 0x0000 0000
+    /// 0000 0000").
+    NotErased,
+    /// A mass erase while a `WRP` or `PCROP` area is armed, which the
+    /// interface aborts with `WRPERR` (RM0490 Table 16).
+    Protected,
+    /// The interface has an operation of its own running (`SR.BSY`).
+    Busy,
+}
+
+/// What a system bootloader programs and erases the array through.
+///
+/// A bootloader in system memory drives the same interface the application
+/// does, so it gets the same store and the same rules, applied by the one
+/// device that owns them: a double word is programmed once (or cleared to
+/// zero), a write- or `PCROP`-protected double word or page is left alone,
+/// and a mass erase is refused while any area is armed. What it does *not*
+/// get is the register dance — keys, `PG`, `STRT`, `SR` polling — whose only
+/// effect on silicon is on registers the bootloader puts back before it
+/// hands over; the bootloader keeps its own clock for how long the work
+/// takes. So a call here changes the array and nothing else, at once.
+///
+/// "No error is returned when performing write operations to write-protected
+/// sectors", and the same of erase (ST AN4221 §2.6, §2.7): a protected
+/// double word or page is skipped and the call still succeeds.
+///
+/// Published as [`ExportId::FLASH_PORT`] by a one-bank `st.flash` (`c0`,
+/// `wb`), for `st.sysboot`.
+#[derive(Debug, Clone)]
+pub struct FlashPort {
+    shared: Arc<Shared>,
+}
+
+impl FlashPort {
+    /// How many bytes of array there are.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.shared.size
+    }
+
+    /// One erase page: 2 KiB on a C0, 4 KiB on a WB.
+    #[must_use]
+    pub fn page_size(&self) -> u64 {
+        if self.shared.variant.is_c0() {
+            C0_PAGE
+        } else {
+            WB_PAGE
+        }
+    }
+
+    /// One interface register as the guest would read it, with no side
+    /// effect: how a bootloader reads `OPTR`, `SECR` and `ACR.EMPTY`.
+    #[must_use]
+    pub fn register(&self, offset: u64) -> u32 {
+        self.shared.read_register(offset & !3)
+    }
+
+    /// Copy array bytes out from `offset`.
+    ///
+    /// # Errors
+    ///
+    /// [`PortError::OutOfRange`] past the end of the array.
+    pub fn read(&self, offset: u64, dst: &mut [u8]) -> core::result::Result<(), PortError> {
+        self.check(offset, dst.len() as u64)?;
+        let _ = self.shared.array.read_at(offset, dst);
+        Ok(())
+    }
+
+    fn check(&self, offset: u64, len: u64) -> core::result::Result<(), PortError> {
+        match offset.checked_add(len) {
+            Some(end) if end <= self.shared.size => Ok(()),
+            _ => Err(PortError::OutOfRange),
+        }
+    }
+
+    /// Program `bytes` at `offset`, a double word at a time.
+    ///
+    /// A double word the range only partly covers is padded with ones, which
+    /// leave a cell erased. Double words are programmed in order and the
+    /// first one that is not erased stops the call, as `PROGERR` stops the
+    /// interface: the ones before it stay programmed.
+    ///
+    /// # Errors
+    ///
+    /// [`PortError::OutOfRange`], [`PortError::Busy`] or
+    /// [`PortError::NotErased`].
+    pub fn program(&self, offset: u64, bytes: &[u8]) -> core::result::Result<(), PortError> {
+        self.check(offset, bytes.len() as u64)?;
+        let state = self.shared.state.lock();
+        if self.shared.busy(&state) {
+            return Err(PortError::Busy);
+        }
+        let end = offset + bytes.len() as u64;
+        let mut dw = offset & !7;
+        while dw < end {
+            let mut new = [0xffu8; 8];
+            for (i, cell) in new.iter_mut().enumerate() {
+                let at = dw + i as u64;
+                if at >= offset && at < end {
+                    *cell = bytes[(at - offset) as usize];
+                }
+            }
+            if !self.shared.protected(&state, dw, 8) {
+                let mut old = [0u8; 8];
+                let _ = self.shared.array.read_at(dw, &mut old);
+                if old != [0xff; 8] && new != [0; 8] {
+                    return Err(PortError::NotErased);
+                }
+                let mut cells = [0u8; 8];
+                for i in 0..8 {
+                    cells[i] = old[i] & new[i];
+                }
+                let _ = self.shared.array.write_at(dw, &cells);
+            }
+            dw += 8;
+        }
+        Ok(())
+    }
+
+    /// Erase page `page`, unless it is protected.
+    ///
+    /// Returns whether the page was erased.
+    ///
+    /// # Errors
+    ///
+    /// [`PortError::OutOfRange`] or [`PortError::Busy`].
+    pub fn erase_page(&self, page: u64) -> core::result::Result<bool, PortError> {
+        let len = self.page_size();
+        let offset = page.checked_mul(len).ok_or(PortError::OutOfRange)?;
+        self.check(offset, len)?;
+        let state = self.shared.state.lock();
+        if self.shared.busy(&state) {
+            return Err(PortError::Busy);
+        }
+        if self.shared.protected(&state, offset, len) {
+            return Ok(false);
+        }
+        let _ = self.shared.array.fill(offset, len, 0xff);
+        Ok(true)
+    }
+
+    /// Erase the whole array.
+    ///
+    /// # Errors
+    ///
+    /// [`PortError::Protected`] while any `WRP` or `PCROP` area is armed,
+    /// or [`PortError::Busy`].
+    pub fn mass_erase(&self) -> core::result::Result<(), PortError> {
+        let state = self.shared.state.lock();
+        if self.shared.busy(&state) {
+            return Err(PortError::Busy);
+        }
+        if self.shared.protected(&state, 0, self.shared.size) {
+            return Err(PortError::Protected);
+        }
+        let _ = self.shared.array.fill(0, self.shared.size, 0xff);
+        Ok(())
+    }
 }
 
 impl Device for Flash {
@@ -4925,6 +5114,14 @@ impl Device for Flash {
         if port == IRQ_PIN {
             self.shared.refresh_irq();
         }
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        if which != ExportId::FLASH_PORT {
+            return None;
+        }
+        self.port()
+            .map(|port| Export::Opaque(Arc::new(port) as Arc<dyn core::any::Any + Send + Sync>))
     }
 
     fn is_lazy(&self) -> bool {

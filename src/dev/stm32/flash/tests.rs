@@ -3336,3 +3336,70 @@ fn an_l4_store_while_busy_is_still_a_sequence_error() {
     flash.store(0x108, &0u32.to_le_bytes()).unwrap();
     assert_eq!(sr(&flash) & SR_PGSERR, SR_PGSERR);
 }
+
+// ---------------------------------------------------------------------------
+// The system bootloader's port
+// ---------------------------------------------------------------------------
+
+#[test]
+fn only_a_one_bank_part_publishes_a_bootloader_port() {
+    assert!(c0().port().is_some());
+    assert!(Device::export(&c0(), ExportId::FLASH_PORT).is_some());
+    assert!(f4().port().is_none());
+    assert!(Device::export(&f4(), ExportId::FLASH_PORT).is_none());
+    assert!(Device::export(&c0(), ExportId::TIMEBASE).is_none());
+}
+
+#[test]
+fn the_port_programs_double_words_once_and_pads_a_partial_one() {
+    let flash = c0();
+    let port = flash.port().unwrap();
+    assert_eq!(port.size(), C0_SIZE);
+    assert_eq!(port.page_size(), C0_PAGE);
+    port.program(0x10, &[1, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
+    let c = flash.contents();
+    assert_eq!(&c[0x10..0x19], &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(&c[0x19..0x20], &[0xff; 7], "the rest of the double word");
+    // The padded double word is programmed now, so its tail is not erased.
+    assert_eq!(port.program(0x19, &[0x42]), Err(PortError::NotErased));
+    // But all-zero is allowed over anything (RM0490 §4.3.6).
+    port.program(0x18, &[0; 8]).unwrap();
+    assert_eq!(&flash.contents()[0x18..0x20], &[0; 8]);
+    assert_eq!(
+        port.program(C0_SIZE - 4, &[0; 8]),
+        Err(PortError::OutOfRange)
+    );
+    // None of it touched the registers.
+    assert_eq!(flash.peek(L4_SR), 0);
+    assert_eq!(flash.peek(L4_CR), CR_LOCK | L4_CR_OPTLOCK);
+}
+
+#[test]
+fn the_port_skips_protected_pages_and_refuses_a_mass_erase_under_them() {
+    let flash = c0();
+    flash.load_image(0, &[0u8; 4 * 2048]).unwrap();
+    unlock(&flash);
+    opt_unlock(&flash);
+    flash.poke(L4_WRP1AR, (2 << 16) | 2).unwrap(); // page 2
+    let port = flash.port().unwrap();
+    assert_eq!(port.erase_page(1), Ok(true));
+    assert_eq!(
+        port.erase_page(2),
+        Ok(false),
+        "skipped, no error (AN4221 §2.7)"
+    );
+    assert_eq!(port.erase_page(16), Err(PortError::OutOfRange));
+    let c = flash.contents();
+    assert!(c[2048..4096].iter().all(|&b| b == 0xff));
+    assert!(c[4096..6144].iter().all(|&b| b == 0));
+    // A program into the protected page is skipped too.
+    port.program(4096, &[0x55; 8]).unwrap();
+    assert_eq!(&flash.contents()[4096..4104], &[0; 8]);
+    assert_eq!(port.mass_erase(), Err(PortError::Protected));
+    flash.poke(L4_WRP1AR, 0x7f).unwrap();
+    port.mass_erase().unwrap();
+    assert!(flash.contents().iter().all(|&b| b == 0xff));
+    // And the empty check sees it at the next reset.
+    Device::reset(&flash, ResetKind::Warm);
+    assert_ne!(port.register(ACR) & WB_ACR_EMPTY, 0);
+}
