@@ -98,7 +98,12 @@
 //! | `0x80`–`0xfc` | `ITLINE0`–`ITLINE31` | read zero |
 //!
 //! `MEM_MODE` is `00` main flash, `01` system flash, `10` main flash again and
-//! `11` SRAM (RM0490 §9.1.1), so a board writes four `boot-sources`. There is
+//! `11` SRAM (RM0490 §9.1.1), so a board writes four `boot-sources`. Its
+//! reset value is "the memory mode selected by the actual boot mode
+//! configuration" — BOOT0, three option bits, `BOOT_LOCK` and the flash's
+//! empty check (RM0490 Table 9) — which a board's boot decoder (`st.sysboot`)
+//! works out and drives onto the inputs `mem-mode0` and `mem-mode1`. Wired,
+//! they replace `memrmp-reset`'s low two bits at every reset, and only then. There is
 //! **no `EXTICR`** here: the C0's port mux is in `st.exti`, as on a U5. The
 //! `ITLINEx` words are the interrupt-line status a C0 offers for its shared
 //! vectors; nothing in this tree reads them and computing them would mean
@@ -210,7 +215,7 @@ use crate::core::space::{
     AccessConstraints, AddressSpace, Mapping, MemAttrs, MemOps, MemResult, Region, RegionRef,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
@@ -320,6 +325,10 @@ const MEM_MODE_MASK: u32 = 0x7;
 
 /// The pin `CFGR1.FWDIS` is published on, for a firewall to watch.
 const FWDIS_PIN: &str = "fwdis";
+
+/// The inputs that decide `MEM_MODE` out of reset, bit 0 and bit 1:
+/// `mem-mode0` and `mem-mode1`.
+pub const MEM_MODE_PIN: &str = "mem-mode";
 
 // ---------------------------------------------------------------------------
 // Variants
@@ -565,6 +574,11 @@ struct Registers {
     /// wired-OR across them (see [`PortPin`]). Weak: the device keeps the
     /// strong references, and a pin holds these registers.
     port_pins: Mutex<Vec<Weak<PortPin>>>,
+    /// The levels on `mem-mode0`/`mem-mode1`, bit for bit, and whether either
+    /// is wired. When one is, `MEM_MODE` comes out of every reset as these
+    /// levels say rather than as `memrmp-reset` does.
+    boot_mode: AtomicU64,
+    boot_mode_wired: AtomicBool,
 }
 
 impl fmt::Debug for Registers {
@@ -583,8 +597,16 @@ impl fmt::Debug for Registers {
 impl Registers {
     /// The reset state (RM0090 §9.2, RM0351 §9.2).
     fn reset_state(&self) -> State {
+        let memrmp = if self.boot_mode_wired.load(Ordering::Relaxed) {
+            // RM0490 §9.1.1: "After reset these bits take the value selected
+            // by the actual boot mode configuration" — which the board's
+            // boot decoder computed and is driving.
+            (self.memrmp_reset & !0b11) | (self.boot_mode.load(Ordering::Relaxed) as u32 & 0b11)
+        } else {
+            self.memrmp_reset
+        };
         State {
-            memrmp: self.memrmp_reset & self.variant.memrmp_mask(),
+            memrmp: memrmp & self.variant.memrmp_mask(),
             // An L4 comes out of reset with the firewall disabled; an F4's
             // `PMC` is all zero.
             cfgr1: match self.variant {
@@ -924,6 +946,8 @@ pub struct Syscfg {
     /// The input pins the machine layer has taken; the device keeps the strong
     /// reference because a net holds its sinks weakly.
     pins: Mutex<Vec<Arc<PortPin>>>,
+    /// The `mem-mode` inputs, held for the same reason.
+    boot_pins: Mutex<Vec<Arc<BootModePin>>>,
 }
 
 impl Syscfg {
@@ -1006,6 +1030,8 @@ impl Syscfg {
             fwdis_out: Mutex::with_rank(LockRank::WIRE, None),
             gate: ClockGate::new(),
             port_pins: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            boot_mode: AtomicU64::new(0),
+            boot_mode_wired: AtomicBool::new(false),
         });
         *regs.state.lock() = regs.reset_state();
         boot.select(regs.state.lock().memrmp & MEM_MODE_MASK);
@@ -1021,6 +1047,7 @@ impl Syscfg {
             region,
             boot_region,
             pins: Mutex::with_rank(LockRank::DEVICE, Vec::new()),
+            boot_pins: Mutex::with_rank(LockRank::DEVICE, Vec::new()),
         }
     }
 
@@ -1315,6 +1342,16 @@ impl Device for Syscfg {
         if let Some(pin) = gate::sink(&self.regs, port, sources) {
             return Some(pin);
         }
+        if let Some(bit) = port_index(port, MEM_MODE_PIN, 2) {
+            self.regs.boot_mode_wired.store(true, Ordering::Relaxed);
+            let sink = Arc::new(BootModePin {
+                regs: Arc::clone(&self.regs),
+                bit,
+                inputs: FanIn::new(sources),
+            });
+            self.boot_pins.lock().push(Arc::clone(&sink));
+            return Some(SinkPin { sink, line: bit });
+        }
         let (index, pin) = parse_pin(port, self.regs.ports)?;
         let sink = Arc::new(PortPin {
             regs: Arc::clone(&self.regs),
@@ -1416,7 +1453,9 @@ pub fn schema() -> ClassSchema {
         .region("regs")
         .region("boot")
         .port_bank("exti", PortDir::Out, LINES)
-        .port(FWDIS_PIN, PortDir::Out);
+        .port(FWDIS_PIN, PortDir::Out)
+        // What `MEM_MODE` is out of reset, from the board's boot decoder.
+        .port_bank(MEM_MODE_PIN, PortDir::In, 2);
     // One bank per port letter. The schema declares every letter the widest
     // part has, because it cannot see what `ports` was set to; the device
     // refuses a pin of a port this package does not bond.
@@ -1469,6 +1508,38 @@ impl PortPin {
     #[must_use]
     pub fn inputs(&self) -> &FanIn {
         &self.inputs
+    }
+}
+
+/// `mem-mode0` or `mem-mode1`: one bit of what `MEM_MODE` resets to.
+///
+/// RM0490 §9.1.1: `CFGR1`'s reset value is "0x0000 000X (X is the memory mode
+/// selected by the actual boot mode configuration)". The configuration is
+/// BOOT0, three option bits, `BOOT_LOCK` and the flash's empty check (RM0490
+/// Table 9), none of which is this block's, so a board computes it elsewhere
+/// (`st.sysboot`, on a C0) and drives the answer here. The level is
+/// **latched at reset only**: moving it later changes nothing until the next
+/// one, as on the part, where the boot configuration "is latched after a
+/// reset".
+///
+/// Not in the snapshot: the source re-drives it at every reset, and is
+/// declared before this block so that its reset runs first.
+#[derive(Debug)]
+struct BootModePin {
+    regs: Arc<Registers>,
+    bit: u32,
+    inputs: FanIn,
+}
+
+impl WireSink for BootModePin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.inputs.set(src, level);
+        let mask = 1u64 << self.bit;
+        if self.inputs.resolve(Resolve::Or).is_high() {
+            self.regs.boot_mode.fetch_or(mask, Ordering::Relaxed);
+        } else {
+            self.regs.boot_mode.fetch_and(!mask, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2342,6 +2413,33 @@ mod tests {
         assert_eq!(peek(&s, 0x80), 0, "ITLINE0 is read-only");
         let built = Syscfg::new(&Props::new().with("variant", Value::from("c0")));
         assert_eq!(built.map(|s| s.variant()).ok(), Some(Variant::C0));
+    }
+
+    #[test]
+    fn the_mem_mode_inputs_set_the_reset_value_and_only_at_a_reset() {
+        let s = Syscfg::build(Variant::C0, 6, 0);
+        let ids = WireIdAllocator::new();
+        let (a, b) = (ids.alloc(), ids.alloc());
+        let bit0 = Device::sink(&s, "mem-mode0", &[a]).expect("mem-mode0");
+        let bit1 = Device::sink(&s, "mem-mode1", &[b]).expect("mem-mode1");
+        assert!(Device::sink(&s, "mem-mode2", &[a]).is_none());
+        // System memory: 01.
+        bit0.sink.set_level(a, bit0.line, Level::High);
+        assert_eq!(s.mem_mode(), 0, "latched at reset, not on the edge");
+        Device::reset(&s, ResetKind::Warm);
+        assert_eq!(s.mem_mode(), 1);
+        // SRAM: 11, again only from the next reset.
+        bit1.sink.set_level(b, bit1.line, Level::High);
+        assert_eq!(s.mem_mode(), 1);
+        Device::reset(&s, ResetKind::Cold);
+        assert_eq!(s.mem_mode(), 3);
+        // Software still moves it after reset (RM0490 §3.1.1).
+        poke(&s, 0x00, 0);
+        assert_eq!(s.mem_mode(), 0);
+        // Unwired, `memrmp-reset` decides as before.
+        let plain = Syscfg::build(Variant::C0, 6, 3);
+        Device::reset(&plain, ResetKind::Cold);
+        assert_eq!(plain.mem_mode(), 3);
     }
 
     #[test]
