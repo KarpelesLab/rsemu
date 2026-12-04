@@ -33,8 +33,9 @@
 //! | [`pc`] | `dev-pc` | an IBM PC/AT board's chips: 8259A, 8254, 8042, MC146818, 8237A, the firmware socket |
 //! | [`ppu`] | `dev-nes-ppu` | the RP2C02 picture unit: the per-dot pipeline |
 //! | [`psram`] | `dev-psram-qspi` | QSPI pseudo-static RAM: an APS6404L-class part, quad frames and tCEM |
-//! | [`lcd`] | `dev-lcdc`, `dev-ssd1306`, `dev-st77xx` | display controllers: a generic RGB scanout engine, and the device-owned-framebuffer seam every smart panel presents |
+//! | [`lcd`] | `dev-lcdc`, `dev-ssd1306`, `dev-st77xx`, `dev-uc81xx` | display controllers: a generic RGB scanout engine, and the device-owned-framebuffer seam every smart panel presents |
 //! | [`solomon`] | `dev-ssd1306` | the SSD1306/SSD1309 and SH1106 monochrome OLED: its own GDDRAM over SPI or I²C |
+//! | [`ultrachip`] | `dev-uc81xx` | a UC81xx-class SPI e-paper controller: windowed grey image memory, and a glass that takes it on a timed refresh |
 //! | [`linuxboot`] | `dev-linuxboot` | the Linux/x86 boot protocol: a bzImage into memory and a stub that enters it |
 //! | [`sitronix`] | `dev-st7272a`, `dev-st77xx` | the ST7272A TFT panel driver, which holds no picture, and the ST7789/ST7735, which hold theirs |
 //! | [`stm32`] | `dev-stm32` | STM32 peripherals: a GPIO port, a USART, and — under their own features — the reset/clock and power controllers |
@@ -169,10 +170,20 @@ pub mod psram;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nes-ppu")))]
 pub mod ppu;
 
-#[cfg(any(feature = "dev-lcdc", feature = "dev-ssd1306", feature = "dev-st77xx"))]
+#[cfg(any(
+    feature = "dev-lcdc",
+    feature = "dev-ssd1306",
+    feature = "dev-st77xx",
+    feature = "dev-uc81xx"
+))]
 #[cfg_attr(
     docsrs,
-    doc(cfg(any(feature = "dev-lcdc", feature = "dev-ssd1306", feature = "dev-st77xx")))
+    doc(cfg(any(
+        feature = "dev-lcdc",
+        feature = "dev-ssd1306",
+        feature = "dev-st77xx",
+        feature = "dev-uc81xx"
+    )))
 )]
 pub mod lcd;
 
@@ -191,6 +202,10 @@ pub mod sitronix;
 #[cfg(feature = "dev-ssd1306")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ssd1306")))]
 pub mod solomon;
+
+#[cfg(feature = "dev-uc81xx")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-uc81xx")))]
+pub mod ultrachip;
 
 #[cfg(feature = "dev-st25dv")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-st25dv")))]

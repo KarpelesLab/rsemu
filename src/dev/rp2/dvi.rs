@@ -360,7 +360,7 @@ impl StreamSink for Picture {
     }
 }
 
-#[cfg(any(feature = "dev-ssd1306", feature = "dev-st77xx"))]
+#[cfg(any(feature = "dev-ssd1306", feature = "dev-st77xx", feature = "dev-uc81xx"))]
 impl crate::dev::lcd::panel::Panel for Picture {
     fn geometry(&self) -> (u32, u32) {
         Picture::geometry(self)
@@ -450,7 +450,7 @@ impl DviSink {
     }
 
     /// The picture, as the seam a host display captures.
-    #[cfg(any(feature = "dev-ssd1306", feature = "dev-st77xx"))]
+    #[cfg(any(feature = "dev-ssd1306", feature = "dev-st77xx", feature = "dev-uc81xx"))]
     #[must_use]
     pub fn panel(&self) -> Arc<dyn crate::dev::lcd::panel::Panel> {
         Arc::clone(&self.picture) as Arc<dyn crate::dev::lcd::panel::Panel>
@@ -628,7 +628,7 @@ pub static CLASS: DeviceClass = DeviceClass {
 
 /// The picture-owning half of the same class, for
 /// [`host::display::panel`](crate::host::display::panel).
-#[cfg(any(feature = "dev-ssd1306", feature = "dev-st77xx"))]
+#[cfg(any(feature = "dev-ssd1306", feature = "dev-st77xx", feature = "dev-uc81xx"))]
 pub static DVI_PANEL: crate::dev::lcd::panel::PanelClass = crate::dev::lcd::panel::PanelClass {
     name: CLASS_NAME,
     construct: |props| {
