@@ -2829,11 +2829,14 @@ impl Shared {
         let now = self.edge_tick(pins);
         let (moved, due) = {
             let mut state = self.state.lock();
+            let before = self.next_event.load(Ordering::Relaxed);
             let moved = state.raw_edge(now, scl, sda);
-            let due = state.timer_due() != NEVER;
-            if due {
-                self.republish(&state);
-            }
+            // A filtered edge now due, or one this edge consumed: either way
+            // the event published before is not the device's any more, and
+            // a stale one would stop the next catch-up short of it.
+            self.republish(&state);
+            let due = state.timer_due() != NEVER
+                || self.next_event.load(Ordering::Relaxed) != before;
             (moved, due)
         };
         self.drive_pins();
@@ -2856,19 +2859,29 @@ impl Shared {
             return;
         };
         let (scl, sda) = pins.levels();
-        let mut state = self.state.lock();
-        state.slave.scl = scl;
-        state.slave.sda = sda;
-        state.filter = [
-            Filter {
-                raw: scl,
-                since: NEVER,
-            },
-            Filter {
-                raw: sda,
-                since: NEVER,
-            },
-        ];
+        let moved = {
+            let mut state = self.state.lock();
+            state.slave.scl = scl;
+            state.slave.sda = sda;
+            state.filter = [
+                Filter {
+                    raw: scl,
+                    since: NEVER,
+                },
+                Filter {
+                    raw: sda,
+                    since: NEVER,
+                },
+            ];
+            // A filtered edge that was due is gone with it: what was
+            // published must not stop the next catch-up short.
+            let before = self.next_event.load(Ordering::Relaxed);
+            self.republish(&state);
+            self.next_event.load(Ordering::Relaxed) != before
+        };
+        if moved && let Some(handle) = self.lazy.handle() {
+            handle.event_moved();
+        }
     }
 
     fn advance_to(&self, tick: u64) {
