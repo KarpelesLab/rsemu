@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.24](https://github.com/KarpelesLab/rsemu/compare/v0.0.23...v0.0.24) - 2026-12-04
+
+### Added
+
+- *(dev-stm32)* st.usart as the host end of a single-wire link, and the receiver timeout
+- *(bus-swi)* what a real UART's frame carries to the part and back
+- *(machine)* STM32L4S5VI, the STM32L4+, with its OCTOSPIs behind the I/O manager
+- *(dev-stm32-octospi)* st.octospim, the STM32L4+ OCTOSPI I/O manager
+- *(dev-stm32-flash)* a four-bit ACR.LATENCY on the L4+
+- *(dev-stm32-rcc)* the STM32L4+ register file as variant "l4plus"
+- *(machine)* stm32h743, a Cortex-M7 board with its caches, TCMs and flash
+- *(dev-stm32)* the STM32H7's RCC domains and PLLs, and its PWR supply lock
+- *(cpu-arm)* the Cortex-M7's caches, their maintenance and its TCMs
+- *(core)* a per-device entropy meter behind ExportId::ENTROPY_METER
+- *(machine)* place st.adc on the STM32L476/L496 and st.crs on the L496
+- *(machine)* STM32L496RG, the L49x half of RM0351, with the firewall enforced
+- *(dev-stm32-rcc)* the STM32L49x/L4Ax register file as variant "l49"
+- *(machine)* STM32F205RE, the F4's Cortex-M3 predecessor
+- *(dev-ds28c36)* the DS28C36B secure authenticator as Coldcard drives it
+- *(dev-ft6x06)* FocalTech FT6x06-class capacitive touch controller on I2C
+- *(dev-tropic01)* the Tropic Square TROPIC01 secure element on SPI
+- *(dev-stm32)* an F2 variant for st.rcc and st.pwr
+- *(machine)* the STM32F427VI, with an ST7789V on the FMC
+- *(dev-stm32-flash)* the F42x's five-bit SNB, MER1 and DB1M
+- *(dev-stm32-fmc)* the F405/407 FSMC and F427/429 FMC register files
+- *(dev-st77xx)* the 8080 parallel interface over a memory-mapped port
+- *(machine)* STM32C011, a Cortex-M0+ board and the same chip as a template
+- *(dev-stm32-pwr)* st.pwr variant = "c0"
+- *(dev-stm32)* st.syscfg variant and st.tim layout for the STM32C0
+- *(dev-stm32-flash)* st.flash variant = "c0", the STM32C0 interface
+- *(dev-stm32)* st.rcc variant = "c0", the STM32C0's HSI48 tree
+- *(dev-optiga)* the Infineon OPTIGA Trust M secure element on I2C
+- *(dev-ssd16xx)* a Solomon SSD16xx-class e-paper controller on SPI
+- *(dev-bq2560x)* a TI BQ2560x battery charger on I2C
+- *(dev-ili9488)* an ILITEK ILI9488 TFT controller on its 3-line serial interface
+- *(dev-pca9420)* an NXP PCA9420 power-management IC on I2C
+- *(dev-stm32-adc)* st.adc, the STM32L4 ADC block
+- *(dev-uc81xx)* an UltraChip UC81xx-class e-paper controller on SPI
+- *(dev-st21nfc)* an ST21NFC/ST54-family NFC controller on I2C
+- *(dev-stm32-crs)* st.crs, the STM32 clock recovery system
+- *(dev-st25r3916)* an ST ST25R3916 NFC reader on I2C, with no tag in the field
+- *(dev-stc3115)* an ST STC3115 battery gas gauge on I2C
+
+### Fixed
+
+- *(dev-stm32-firewall)* judge the call gate by the word and widen the volatile segment
+- *(dev-stm32-i2c)* release the clock when a master NACKs a slave read's last byte
+- *(dev-uc81xx)* refuse a view whose extent overflows, and compare with the data sheets
+- *(dev-stm32-adc)* resolution, alignment, offsets and DEEPPWD per RM0351
+- *(dev-pca9420)* read-only registers, TOP_INT and the charger and regulator flags
+- *(dev-ssd16xx)* fills, AM and the update's RAM option, cross-checked against the data sheets
+- *(dev-ili9488)* answer RDDST, RDDIM and RDDSM, and audit against the datasheet
+- *(dev-stc3115)* power the configuration registers up with the data sheet's defaults
+- *(dev-st25r3916)* follow DS12484 where the bring-up cannot tell, and cite it
+- *(dev-atecc)* wake on the stock 34.7 us pulse, and never lose an answer to a re-wake
+
+### Other
+
+- mark extensible enums and read-only structs #[non_exhaustive]
+- *(dev-atecc)* escape the [C] and [I] tags rustdoc took for links
+- *(dev-st21nfc)* cite ST's public data briefs and note the NCI 2.1 members
+- *(dev-bq2560x)* cite the BQ2560x data sheets and record where the model departs
+- *(dev-stm32-crs)* cite RM0434, RM0351 and RM0432 and list where the model says less
+
 ## [0.0.23](https://github.com/KarpelesLab/rsemu/compare/v0.0.22...v0.0.23) - 2026-12-04
 
 ### Added
