@@ -224,6 +224,7 @@ full = [
     "dev-ak77xx",
     "dev-bu21023",
     "dev-rx8581",
+    "dev-stc3115",
     "dev-linux-printk",
     "dev-sgx",
     "dev-navi",
@@ -1635,6 +1636,14 @@ dev-bu21023 = ["bus-i2c"]
 # property, flags and the STOP bit; alarm and timer are storage. The navi's
 # RTC. `no_std + alloc`, no dependencies beyond the I2C bus.
 dev-rx8581 = ["bus-i2c"]
+
+# An STMicroelectronics STC3115 battery gas gauge on I2C (src/dev/stc3115.rs,
+# `st.stc3115`): the register file with its identity, RAM and OCV table, the
+# GG_RUN conversions every 500 ms and the soft reset, reporting a battery whose
+# voltage, charge, temperature and current are properties. What a
+# battery-powered board's firmware reads its charge level from. No cell model.
+# `no_std + alloc`, no dependencies beyond the I2C bus.
+dev-stc3115 = ["bus-i2c"]
 
 # A debugging tap (src/dev/linux_printk.rs, `linux.printk`): gives a Linux
 # kernel whose printk was compiled to a stub its log back, by patching the stub
