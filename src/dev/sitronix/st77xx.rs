@@ -40,7 +40,8 @@
 //! passes for a *structural* reason rather than because a table has the right
 //! number in it. The panel-tuning commands `B0h`-`E0h` are therefore accepted
 //! and their parameters discarded, with no count to get wrong — bar the two
-//! that set the frame rate, which are recorded byte by byte the same way.
+//! that time the tearing-effect output, which are recorded byte by byte the
+//! same way.
 //!
 //! # Frame memory and the write window
 //!
@@ -128,70 +129,89 @@
 //! *Modelled* — visible in a picture: the window and its wrap, `MADCTL`,
 //! `COLMOD`, `INVON`/`INVOFF`, `DISPON`/`DISPOFF`, `SLPIN`/`SLPOUT`,
 //! `PTLON`/`PTLAR` partial mode, `VSCRDEF`/`VSCSAD` vertical scroll,
-//! `IDMON` idle mode's eight-colour reduction, and `SWRESET`. And, on a part
-//! with a clock, `TEON`/`TEOFF` driving the `te` pin — see below.
+//! `IDMON` idle mode's eight-colour reduction, and `SWRESET`.
 //!
-//! *Recorded and inert*: `GAMSET` and the rest of the `B0h`-`E0h` panel-tuning
-//! block (gate, power, gamma — analogue settings with no digital consequence),
-//! `WRDISBV`/`WRCTRLD`/`WRCACE`/`WRCABCMB` (a backlight PWM duty this model has
-//! no lamp for), and `STE`'s scanline. `PORCTRL` (`B2h`) and `FRCTRL2`
-//! (`C6h`) are recorded on an ST7789 because they set the frame rate below.
+//! *Recorded and inert*: `GAMSET` and the rest of the `B0h`-`E0h`
+//! panel-tuning block (gate, power, gamma — analogue settings with no digital
+//! consequence), and `WRDISBV`/`WRCTRLD`/`WRCACE`/`WRCABCMB` (a backlight PWM
+//! duty this model has no lamp for). On the ST7789, `PORCTRL` (`B2h`) and
+//! `FRCTRL2` (`C6h`) are recorded because they time the tearing-effect
+//! output, below; the picture still does not depend on them.
 //!
-//! # The tearing-effect pin
+//! # The tearing-effect output
 //!
-//! Sitronix **ST7789VW** datasheet v1.0, cited here by *its* numbering, which
-//! differs from the ST7789V's: §8.15 (the TE modes and Table 17), §9.1.26
-//! `TEOFF`, §9.1.27 `TEON`, §9.2.3 `PORCTRL` and §9.2.18 `FRCTRL2`.
+//! Sources: the Sitronix **ST7789VW** datasheet v1.0 (2017/09), which carries
+//! the same command set with its own numbering — §8.15 *Tearing Effect*,
+//! §9.1.26 `TEOFF`, §9.1.27 `TEON`, §9.1.35 `STE`, §9.2.3 `PORCTRL` and
+//! §9.2.18 `FRCTRL2`.
 //!
-//! `te` is an output that is high while the part is in **vertical blanking**,
-//! once a frame, so a driver can write frame memory behind the scan and never
-//! tear. It needs a frame clock, and a frame clock needs time, so the pin
-//! exists only on a part the board gives a **clock domain** (`clock = …` in the
-//! machine file). The domain's rate is the `clock-hz` property, by default the
-//! 10 MHz of the internal oscillator §9.2.18's formula is written in; a board
-//! that hangs the part on a domain of its own at 10 MHz writes nothing else.
-//! A board that gives no clock gets exactly the part it had before: no frame
-//! clock, no `te` port (wiring one is refused, because it would never move),
-//! and no scheduler registration.
+//! The picture has no refresh to model ([`crate::dev::lcd::panel`] says why),
+//! but `TE` is an *output*, and a driver that synchronises its `RAMWR` to it
+//! waits on its edges. So the pin is opt-in: `te = true` makes the device
+//! lazily advanced on its `clock`, which stands for the part's internal
+//! oscillator — **10 MHz** in the datasheet's frame-rate formula — and adds a
+//! `te` output port. Without it nothing here exists and nothing is scheduled.
+//! Only the ST7789 variant has it: the ST7735's frame-rate registers are a
+//! different set at different opcodes, and they are not modelled.
 //!
-//! The frame, from §9.2.18 note 1 (`Frame rate = 10MHz / ((320 + FPA + BPA) ×
-//! (250 + RTNA × 16))`), is 320 active lines and then `FPA + BPA` porch lines,
-//! each line `250 + 16 × RTNA` oscillator clocks. `te` is **low** across the
-//! active lines (`tvdl`, where the display is updated from frame memory) and
-//! **high** across the porch (`tvdh`, where it is not). At the reset values —
-//! `RTNA = 0Fh`, `FPA = BPA = 0Ch` — that is a 59.3 Hz frame, `tvdl` 15.68 ms
-//! and `tvdh` 1.176 ms, inside Table 17's minimums of 13 ms and 1000 µs at
-//! 60 Hz; §9.2.18's own table rounds the rate to 60. A porch written as zero is
-//! counted as one line, the setting §9.2.3 calls the minimum, so the pulse
-//! never vanishes.
+//! Two older spellings, from the release that first drove the pin, keep
+//! working. A part the board gives a `clock` and says nothing about `te` is
+//! taken to mean `te = true` (an explicit `te = false` keeps a clocked part
+//! dark). And `clock-hz` names the domain's rate when it is not the
+//! oscillator's own 10 MHz: oscillator count `c` then lands on domain tick
+//! `⌈c × clock-hz / 10 MHz⌉`, computed from tick 0 every time so no remainder
+//! accumulates. At the default the two are the same number. Refused at bind,
+//! rather than ignored: `te = true` with no `clock`, `clock-hz` on a part with
+//! no `te`, and a `clock` on an ST7735 that does not say `te = false`.
 //!
-//! The arithmetic is integer and anchored: oscillator clocks are counted from
-//! the instant the frame clock started, and an edge at oscillator count `c`
-//! lands on domain tick `anchor + ⌈c × clock-hz / 10 MHz⌉`. The ratio is exact
-//! for any domain rate and no rounding accumulates from frame to frame.
+//! One oscillator period is one tick of a 10 MHz clock, and the scan is
+//! §9.2.18 note 1's formula taken apart:
 //!
-//! **When it runs.** The frame clock starts at `SLPOUT`, with the first active
-//! line, and stops at `SLPIN`, `SWRESET` or `RESX`: "during Sleep In Mode, the
-//! Tearing Output Pin is active Low" (§8.15.1). It runs through `DISPOFF`,
-//! which blanks the glass and not the scan. `TEON` gates it onto the pin and
-//! `TEOFF` holds the pin low (§9.1.26); `TEON` arriving mid-porch raises the
-//! pin at once, for what is left of that porch. A new `FRCTRL2` or `PORCTRL`
-//! takes effect from the next frame, never mid-frame.
+//! ```text
+//!   frame rate = 10 MHz / ((320 + FPA + BPA) × (250 + RTNA × 16))
+//!   one line   = 250 + 16 × RTNA ticks          (FRCTRL2 RTNA[4:0], reset 0Fh)
+//!   one frame  = 320 + FPA + BPA lines          (PORCTRL BPA/FPA, reset 0Ch/0Ch)
+//! ```
 //!
-//! **Edges are exact in virtual time.** The part is advanced lazily
-//! (`ROADMAP.md` §4.2): it publishes the tick of its next edge, the scheduler
-//! bounds rounds by it, and each edge is driven on its own with no lock held,
-//! so an EXTI on the pin sees every edge at the tick it fell on however long
-//! the catch-up. A command is brought up to the present before it lands, so
-//! `SLPOUT` and `TEON` take effect at the access's own instant.
+//! which at the reset values is 168 560 ticks, 59.3 Hz — the 60 Hz the
+//! datasheet's table rounds it to. The table itself is *characterised* rather
+//! than computed (it says 119 Hz for `RTNA = 0`, where the formula gives
+//! 116 Hz); this model uses the formula, because a table cannot be extended to
+//! porch settings it was not measured at.
 //!
-//! **Not modelled.** `TEM = 1`, V-blank *and* H-blank — 320 more pulses a
-//! frame, about nineteen thousand events a second — is accepted and drives the
-//! V-blank pulse alone. `STE`'s scanline is recorded and does not move the
-//! pulse. Idle and partial mode's own porches and rates (`PSEN`, `FRCTRL1`)
-//! are not applied: the pin keeps the normal-mode rate. The ST7735 sets its
-//! frame rate through different registers, so a clock on an ST7735 is refused
-//! rather than pulsed at an ST7789's rate. `GSCAN` still reads zero.
+//! Each frame begins with its vertical blanking: `FPA + BPA` lines with no
+//! panel update, then 320 lines that read frame memory. With `TEON` and
+//! `TEM = 0`, `TE` is high for exactly the blanking — §8.15.1's `tvdh`, "the
+//! LCD display is not updated from the Frame Memory" — and low for the rest,
+//! `tvdl`. At the reset timing that is 1.18 ms high and 15.7 ms low, inside
+//! Table 17's minimums of 1000 µs and 13 ms.
+//!
+//! * `TEON` (`35h`) turns the output on, and "has no effect when tearing
+//!   effect output is already on" (§9.1.27): a second `TEON` changes nothing.
+//! * `STE` (`44h`) "turns on the display module's Tearing Effect output signal
+//!   … when the display module reaches line N", V-blanking only, and "with
+//!   N=0 is equivalent to tearing effect line on with TEM=0" (§9.1.35). So
+//!   it is modelled as the same pulse moved `N` lines later, line 0 being the
+//!   first line of the blanking; a pulse that would run past the end of the
+//!   frame is cut there. *Where* line `N` is counted from is inferred from
+//!   that equivalence, not stated.
+//! * `TEOFF` (`34h`) drops the output at once, and sleep holds it low
+//!   (§9.1.27's note: "During Sleep In Mode … Tearing Effect Output pin will be
+//!   active Low"), because the oscillator is stopped and nothing is scanned.
+//!   `SLPOUT` starts the scan with a frame beginning on that tick.
+//! * Every timing change — `TEON`, `STE`, `PORCTRL`, `FRCTRL2` — takes effect
+//!   at the **next frame boundary**, which is what §9.1.35's restriction says
+//!   for `STE` and the only point at which a new line length is defined for
+//!   the others.
+//!
+//! **Not modelled, and said here:** `TEM = 1`'s horizontal pulses (§8.15.1,
+//! "one V-sync and 320 H-sync pulses per field"). The datasheet gives their
+//! widths only as microsecond limits at 60 Hz (Table 17's `thdl`/`thdh`), not
+//! as a number of oscillator clocks, so there is no width to compute; a
+//! `TEM = 1` part pulses on the V-blanking alone. Partial and idle mode's own
+//! frame rates (`FRCTRL1`, `B3h`, and `PORCTRL`'s `PSEN` porches) are not
+//! modelled either: those modes run at the normal-mode timing. `GSCAN` still
+//! answers zero.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -223,19 +243,14 @@ const CLASS_NAME: &str = "sitronix.st77xx";
 
 /// The snapshot chunk version. Bump with the encoding, never on its own.
 ///
-/// v2 appended the frame clock: `FRCTRL2`, `PORCTRL`, the domain tick, the
-/// frame's position and the `te` level. [`migrations`] carries a v1 chunk up.
-const STATE_VERSION: u32 = 2;
+/// v2 (released) appended a frame clock that ran active lines first; v3
+/// replaces that tail with the scan below, which runs the blanking first and
+/// knows `STE`'s line. [`migrations`] carries v1 and v2 chunks up.
+const STATE_VERSION: u32 = 3;
 
-/// What [`Device::next_event_tick`] publishes when nothing is due.
-const NO_EVENT: u64 = u64::MAX;
-
-/// The internal oscillator §9.2.18's frame-rate formula is written in, and the
-/// default `clock-hz` (ST7789VW datasheet, note 1 to `FRCTRL2`).
-pub const OSC_HZ: u64 = 10_000_000;
-
-/// The gate lines an ST7789 scans a frame of: the 320 in §9.2.18's formula.
-const FRAME_LINES: u64 = 320;
+/// The size of the v2 tail, which [`migrations`] strips off a v2 chunk:
+/// `FRCTRL2`, `PORCTRL`'s five bytes, the domain tick, and the frame clock.
+const V2_TAIL: usize = 1 + 5 + 8 + 1 + 8 + 8 + 8 + 1 + 1;
 
 // ---------------------------------------------------------------------------
 // The command set (§7)
@@ -309,11 +324,27 @@ pub const WRCTRLD: u8 = 0x53;
 pub const WRCACE: u8 = 0x55;
 /// Write CABC minimum brightness (§8.2.44).
 pub const WRCABCMB: u8 = 0x5e;
-/// Porch setting (ST7789VW §9.2.3). ST7789 only: on an ST7735 `B2h` is another
-/// register and is discarded.
+/// Porch setting, ST7789 (ST7789VW §9.2.3): `BPA`, `FPA`, `PSEN`, and the
+/// idle and partial porches.
 pub const PORCTRL: u8 = 0xb2;
-/// Frame rate control in normal mode (ST7789VW §9.2.18). ST7789 only.
+/// Frame rate control in normal mode, ST7789 (ST7789VW §9.2.18): `NLA[2:0]`
+/// and `RTNA[4:0]`.
 pub const FRCTRL2: u8 = 0xc6;
+
+/// How many lines an ST7789 scans besides its porches: the `320` of
+/// ST7789VW §9.2.18 note 1's frame-rate formula.
+const ST7789_LINES: u64 = 320;
+/// Oscillator clocks in a line at `RTNA = 0`, and how many each step of
+/// `RTNA` adds (§9.2.18 note 1: `250 + RTNA[4:0] × 16`).
+const LINE_BASE: u64 = 250;
+const LINE_STEP: u64 = 16;
+
+/// What the scheduler is told when nothing is pending.
+const NO_EVENT: u64 = u64::MAX;
+
+/// The internal oscillator §9.2.18's frame-rate formula is written in, and the
+/// default `clock-hz` (ST7789VW datasheet, note 1 to `FRCTRL2`).
+pub const OSC_HZ: u64 = 10_000_000;
 
 /// `MADCTL` bit 7: row address order (§8.2.29).
 pub const MADCTL_MY: u8 = 1 << 7;
@@ -473,10 +504,7 @@ pub mod pin {
     pub const DC: &str = "dc";
     /// The reset input, `RESX`. Active low (§8.1).
     pub const RES: &str = "res";
-
-    /// The tearing-effect output, `TE`: high through each frame's vertical
-    /// blanking while `TEON` is in effect (ST7789VW §8.15). An output, and only
-    /// on a part with a clock domain.
+    /// The tearing-effect output, `TE` (ST7789VW §8.15). Only with `te = true`.
     pub const TE: &str = "te";
 
     /// Wire line for [`DC`], numbered past the SPI front end's own.
@@ -517,25 +545,21 @@ pub struct Registers {
     pub scroll: (u16, u16, u16),
     /// `37h`: the first row of frame memory shown in the scrolling area.
     pub scroll_start: u16,
-    /// `35h`/`34h`, and `35h`'s mode parameter. Gates the `te` pin on a part
-    /// with a clock; `TEM = 1` drives the V-blank pulse alone.
+    /// `35h`/`34h`, and `35h`'s mode parameter — `Some(0)` after an `44h`,
+    /// which turns the output on in its V-blanking mode.
     pub tearing: Option<u8>,
-    /// `44h`: the scanline `TE` would pulse on. Recorded; the pulse stays at
-    /// V-blank.
+    /// `44h`: the line `TE` rises on, counted from the start of the blanking.
     pub tear_scanline: u16,
+    /// `B2h` on an ST7789: back and front porch in normal mode, `(BPA, FPA)`.
+    pub porch: (u8, u8),
+    /// `C6h` on an ST7789, whole: `NLA[2:0]` and `RTNA[4:0]`.
+    pub frame_rate: u8,
     /// `26h`. Recorded; inert.
     pub gamma_curve: u8,
     /// `51h`. Recorded; inert — there is no backlight here.
     pub brightness: u8,
     /// `53h`. Recorded; inert.
     pub ctrl_display: u8,
-    /// `C6h` `FRCTRL2`, whole: `NLA[2:0]` and `RTNA[4:0]`, the normal-mode
-    /// frame rate (ST7789VW §9.2.18). ST7789 only.
-    pub frame_rate: u8,
-    /// `B2h` `PORCTRL`'s five parameters: `BPA`, `FPA`, `PSEN`, `BPB`/`FPB`,
-    /// `BPC`/`FPC` (ST7789VW §9.2.3). ST7789 only; `BPA` and `FPA` time the
-    /// frame.
-    pub porch: [u8; 5],
 }
 
 impl Default for Registers {
@@ -567,13 +591,13 @@ impl Registers {
             scroll_start: 0,
             tearing: None,
             tear_scanline: 0,
+            // ST7789VW §9.2.3 and §9.2.18: "0Ch/0Ch/00h/33h/33h" and "0Fh",
+            // on power-on, software and hardware reset alike.
+            porch: (0x0c, 0x0c),
+            frame_rate: 0x0f,
             gamma_curve: 0x01,
             brightness: 0,
             ctrl_display: 0,
-            // §9.2.18 and §9.2.3: the power-on, software and hardware reset
-            // values are the same.
-            frame_rate: 0x0f,
-            porch: [0x0c, 0x0c, 0x00, 0x33, 0x33],
         }
     }
 }
@@ -610,44 +634,29 @@ struct Shared {
     row_offset: u32,
     /// What `RDDID` answers.
     id: [u8; 3],
-    /// The frequency of the clock domain, in hertz: the `clock-hz` property.
+    /// The `te` property as written: `None` when the machine file is silent,
+    /// which [`Instance::bind`] resolves from whether there is a clock.
+    te_prop: Option<bool>,
+    /// `te = true`, or implied by a clock: the device is lazily advanced and
+    /// drives `TE`. Settled by [`Instance::bind`] before anything runs.
+    te_enabled: AtomicBool,
+    /// The frequency of the clock domain, in hertz: the `clock-hz` property,
+    /// [`OSC_HZ`] by default.
     clock_hz: u64,
     /// Whether the machine file wrote `clock-hz`, which means nothing without
-    /// a domain and is refused there rather than ignored.
+    /// `te` and is refused there rather than ignored.
     clock_hz_given: bool,
-    /// Whether the machine bound the part to a clock domain. Decides
-    /// [`Device::is_lazy`], so a board with no clock is never registered.
-    clocked: AtomicBool,
-    /// Domain ticks simulated, published for the scheduler's lock-free
-    /// question. Mirrors [`State::ticks`].
-    ticks: AtomicU64,
-    /// The tick of the next `te` edge, or [`NO_EVENT`].
-    next_event: AtomicU64,
-    /// Whether the command in progress sets the frame rate, so a parameter
-    /// has to be brought up to the present before it lands. A mirror of
-    /// [`State::cmd`] the transport reads before it takes the lock.
+    /// Whether the command in progress times the scan, so that its
+    /// parameters are worth a catch-up. Mirrors `State::cmd`.
     timing_cmd: AtomicBool,
-    /// The scheduler's handle, on a part with a clock.
+    /// [`State::ticks`], for the scheduler's lock-free question.
+    tick: AtomicU64,
+    /// The next `TE` edge or frame boundary, or [`NO_EVENT`].
+    next_event: AtomicU64,
+    /// The `TE` output, connected at realize time.
+    te_pin: Mutex<Option<WireSource>>,
+    /// The catch-up handle a command syncs through.
     lazy: Mutex<Option<LazyHandle>>,
-    /// The `te` output, once wired.
-    te: Mutex<Option<WireSource>>,
-}
-
-/// Where the frame clock stands. Oscillator counts are clocks of the 10 MHz
-/// [`OSC_HZ`] since [`Frame::anchor`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Frame {
-    /// Whether it runs: from `SLPOUT` until sleep or a reset.
-    running: bool,
-    /// The domain tick oscillator count 0 fell on.
-    anchor: u64,
-    /// The oscillator count this frame's porch begins on, where `te` rises.
-    rise: u64,
-    /// The oscillator count it ends on, where `te` falls and the next frame's
-    /// active lines begin.
-    fall: u64,
-    /// Whether the scan is in the porch, between `rise` and `fall`.
-    blank: bool,
 }
 
 /// Everything the guest can see or change.
@@ -677,12 +686,58 @@ struct State {
     dc: Level,
     /// The `RESX` pin. Low resets.
     res: Level,
-    /// Domain ticks simulated. Never rewound: a reset does not rewind time.
+    /// The line `TE` is commanded to rise on, or `None` while it is off: what
+    /// `TEON`, `STE` and `TEOFF` set. The scan takes it at the next frame.
+    te: Option<u16>,
+    /// The panel scan, as far as the `TE` output can see it.
+    scan: Scan,
+    /// Clock-domain ticks simulated. [`Scan::tick`] counts oscillator clocks;
+    /// the two are the same number at the default `clock-hz`. Never rewound:
+    /// a reset does not rewind time.
     ticks: u64,
-    /// The frame clock.
-    frame: Frame,
-    /// The level `te` is driving: high is V-blank with `TEON` in effect.
-    te: bool,
+}
+
+/// The panel scan, as `TE` sees it. Only advanced with `te = true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Scan {
+    /// Oscillator clocks simulated.
+    tick: u64,
+    /// The tick the frame being scanned began on.
+    frame_start: u64,
+    /// Latched at that frame's start: oscillator clocks per line.
+    line: u64,
+    /// Latched: lines in the frame, porches included.
+    lines: u64,
+    /// Latched: the blanking, `FPA + BPA` lines.
+    porch: u64,
+    /// Latched: [`State::te`] as the frame began.
+    te: Option<u16>,
+    /// The level the `TE` pin is at.
+    level: bool,
+}
+
+impl Scan {
+    /// How many ticks the frame being scanned lasts.
+    const fn frame_len(&self) -> u64 {
+        self.line * self.lines
+    }
+
+    /// `TE`'s high window in this frame, as offsets from its start.
+    fn window(&self) -> Option<(u64, u64)> {
+        let n = u64::from(self.te?);
+        if n >= self.lines || self.porch == 0 {
+            return None;
+        }
+        let rise = n * self.line;
+        Some((rise, (rise + self.porch * self.line).min(self.frame_len())))
+    }
+
+    /// The level `TE` has at `tick`, which is inside this frame.
+    fn level_at(&self, tick: u64) -> bool {
+        let at = tick - self.frame_start;
+        self.window()
+            .is_some_and(|(rise, fall)| rise <= at && at < fall)
+    }
 }
 
 impl fmt::Debug for Shared {
@@ -716,9 +771,11 @@ impl St77xx {
     /// * `bus`, `cs` — the named SPI bus and chip select. SPI interfaces only.
     /// * `dcx-bit` — on the two 8080 interfaces, and required there: which bit
     ///   of the byte offset within the `i8080` region's mapping is `D/CX`.
-    /// * `clock-hz` — the frequency of the clock domain the board gives the
-    ///   part, which times the `te` pin. [`OSC_HZ`] by default. Only with a
-    ///   clock domain, and only on an ST7789 (see the module docs).
+    /// * `te` — drive the tearing-effect output (ST7789 only). Makes the device
+    ///   lazily advanced, so the machine must give it a `clock`: the part's
+    ///   internal oscillator, 10 MHz nominal. Unset, a `clock` implies it.
+    /// * `clock-hz` — the rate of that clock domain when it is not the
+    ///   oscillator's own [`OSC_HZ`]. Only with `te`.
     ///
     /// # Errors
     ///
@@ -726,7 +783,8 @@ impl St77xx {
     /// unknown variant or interface, a zero dimension, glass that does not fit
     /// in frame memory at the given offset, an `id` above 24 bits, a chip
     /// select out of range, a `dcx-bit` missing from an 8080 interface or
-    /// given to an SPI one, or a `clock-hz` of zero or above `u32::MAX`.
+    /// given to an SPI one, `te = true` on an ST7735, or a `clock-hz` of zero
+    /// or above `u32::MAX`.
     pub fn new(props: &Props) -> Result<St77xx> {
         let mut r = props.reader();
         let variant_name = r.or("variant", String::from("st7789"))?;
@@ -757,14 +815,23 @@ impl St77xx {
         let bus_name = r.optional_str("bus")?.map(String::from);
         let cs: u64 = r.or("cs", 0)?;
         let dcx_bit = r.optional::<u64>("dcx-bit")?;
+        let te_prop = r.optional::<bool>("te")?;
         let clock_hz = r.optional::<u64>("clock-hz")?;
         r.finish()?;
+        let te_enabled = te_prop == Some(true);
         let clock_hz_given = clock_hz.is_some();
         let clock_hz = clock_hz.unwrap_or(OSC_HZ);
         if clock_hz == 0 || clock_hz > u64::from(u32::MAX) {
             return Err(bad(alloc::format!(
                 "`clock-hz` is {clock_hz}; a clock domain runs at 1 Hz to {} Hz",
                 u32::MAX
+            )));
+        }
+        if te_enabled && variant != Variant::St7789 {
+            return Err(bad(alloc::format!(
+                "`te = true` is modelled for the ST7789 only: the {}'s frame-rate registers are \
+                 not, and without them there is no frame rate to pulse at",
+                variant.name()
             )));
         }
 
@@ -841,9 +908,9 @@ impl St77xx {
                     // power-on circuit, and a machine file that did not name
                     // the pin must not hold the part in reset.
                     res: Level::High,
+                    te: None,
+                    scan: Scan::default(),
                     ticks: 0,
-                    frame: Frame::default(),
-                    te: false,
                 },
             ),
             variant,
@@ -855,14 +922,15 @@ impl St77xx {
             col_offset: col_offset as u32,
             row_offset: row_offset as u32,
             id: [(id >> 16) as u8, (id >> 8) as u8, id as u8],
+            te_prop,
+            te_enabled: AtomicBool::new(te_enabled),
             clock_hz,
             clock_hz_given,
-            clocked: AtomicBool::new(false),
-            ticks: AtomicU64::new(0),
-            next_event: AtomicU64::new(NO_EVENT),
             timing_cmd: AtomicBool::new(false),
+            tick: AtomicU64::new(0),
+            next_event: AtomicU64::new(NO_EVENT),
+            te_pin: Mutex::with_rank(LockRank::WIRE, None),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
-            te: Mutex::with_rank(LockRank::WIRE, None),
         });
 
         let pins = Arc::new(SlavePins::new(Arc::clone(&shared) as Arc<dyn SpiSlave>));
@@ -991,12 +1059,17 @@ impl St77xx {
         self.shared.next_out()
     }
 
-    /// The level the `te` pin is driving, wired or not: high through each
-    /// frame's porch while `TEON` is in effect. Always low on a part with no
-    /// clock domain, which has no frames.
+    /// The level the `TE` output is at.
+    #[must_use]
+    pub fn te_level(&self) -> bool {
+        self.shared.state.lock().scan.level
+    }
+
+    /// [`te_level`](Self::te_level) as a [`Level`]: the spelling of the
+    /// release that first drove the pin, kept for the code written against it.
     #[must_use]
     pub fn te(&self) -> Level {
-        Level::from_bool(self.shared.state.lock().te)
+        Level::from_bool(self.te_level())
     }
 }
 
@@ -1024,24 +1097,14 @@ fn reset_registers(mem_width: u32, mem_height: u32) -> Registers {
 impl Shared {
     /// One byte from the transport. `param` is `D/CX`.
     fn feed(&self, param: bool, byte: u8) {
-        // A command can start or stop the frame clock and a frame-rate
-        // parameter changes the frames after it, so either is brought up to
-        // the present first. Pixel data cannot, and is not.
-        if !param || self.timing_cmd.load(Ordering::Relaxed) {
-            self.sync();
+        self.sync_scan(param);
+        let mut state = self.state.lock();
+        if param {
+            self.parameter(&mut state, byte);
+        } else {
+            self.command(&mut state, byte);
         }
-        let te = {
-            let mut state = self.state.lock();
-            if param {
-                self.parameter(&mut state, byte);
-            } else {
-                self.command(&mut state, byte);
-            }
-            self.settle(&mut state)
-        };
-        if let Some(level) = te {
-            self.drive_te(level);
-        }
+        self.after_command(state);
     }
 
     /// The next byte to drive on `SDO`, consuming it.
@@ -1076,7 +1139,7 @@ impl Shared {
     fn command(&self, state: &mut State, cmd: u8) {
         state.cmd = cmd;
         self.timing_cmd.store(
-            self.variant == Variant::St7789 && (cmd == FRCTRL2 || cmd == PORCTRL),
+            matches!(cmd, TEON | STE | PORCTRL | FRCTRL2),
             Ordering::Relaxed,
         );
         state.param = 0;
@@ -1099,17 +1162,29 @@ impl Shared {
                 visible = false;
             }
             GSCAN => {
-                // §8.2.37: the scanline the part is currently driving. Only a
-                // part with a clock has a scan at all, and even there this
-                // model does not count lines for it, so it reads zero — a
-                // fact stated rather than a number invented.
+                // §8.2.37: the scanline the part is currently driving. There is
+                // no refresh here, so it is always zero, and that is a fact
+                // this model states rather than a number it invents.
                 state.out.push(0x00);
                 state.out.push(0x00);
                 state.out.push(0x00);
                 visible = false;
             }
-            SLPIN => state.regs.sleeping = true,
-            SLPOUT => state.regs.sleeping = false,
+            SLPIN => {
+                // The oscillator stops and `TE` is held low (§9.1.27's note).
+                state.regs.sleeping = true;
+                state.scan.level = false;
+            }
+            SLPOUT => {
+                if state.regs.sleeping {
+                    // The scan starts, with a frame, on this tick.
+                    state.scan.frame_start = state.scan.tick;
+                    Shared::latch(state);
+                    let level = self.te_on() && state.scan.level_at(state.scan.tick);
+                    state.scan.level = level;
+                }
+                state.regs.sleeping = false;
+            }
             PTLON => state.regs.partial = true,
             NORON => state.regs.partial = false,
             INVOFF => state.regs.inverted = false,
@@ -1120,6 +1195,11 @@ impl Shared {
             IDMON => state.regs.idle = true,
             TEOFF => {
                 state.regs.tearing = None;
+                // Off at once, not at the frame's end: §9.1.26 gives it no
+                // latency, and a pin a driver has turned off must not pulse.
+                state.te = None;
+                state.scan.te = None;
+                state.scan.level = false;
                 visible = false;
             }
             RAMWR => {
@@ -1216,23 +1296,37 @@ impl Shared {
                 }
                 state.generation = state.generation.wrapping_add(1);
             }
-            TEON if index == 0 => state.regs.tearing = Some(byte),
+            // §9.1.27: "This command has no effect when tearing effect output
+            // is already on."
+            TEON if index == 0 && state.regs.tearing.is_none() => {
+                state.regs.tearing = Some(byte);
+                state.te = Some(0);
+            }
             STE => {
                 let n = &mut state.regs.tear_scanline;
                 match index {
                     0 => *n = (*n & 0x00ff) | (u16::from(byte) << 8),
-                    1 => *n = (*n & 0xff00) | u16::from(byte),
+                    1 => {
+                        *n = (*n & 0xff00) | u16::from(byte);
+                        // §9.1.35: it turns the output on, V-blanking only.
+                        state.regs.tearing = Some(0);
+                        state.te = Some(state.regs.tear_scanline);
+                    }
                     _ => {}
                 }
             }
-            // ST7789VW §9.2.18 and §9.2.3: the frame rate and the porches,
-            // latched by the frame clock at the start of each frame. On an
-            // ST7735 the same numbers are other registers, discarded below.
-            FRCTRL2 if index == 0 && self.variant == Variant::St7789 => {
-                state.regs.frame_rate = byte;
+            // §9.2.3: BPA[6:0] then FPA[6:0]; PSEN and the idle and partial
+            // porches after them are not modelled.
+            PORCTRL if self.variant == Variant::St7789 && index < 2 => {
+                let value = byte & 0x7f;
+                if index == 0 {
+                    state.regs.porch.0 = value;
+                } else {
+                    state.regs.porch.1 = value;
+                }
             }
-            PORCTRL if index < 5 && self.variant == Variant::St7789 => {
-                state.regs.porch[usize::from(index)] = byte;
+            FRCTRL2 if self.variant == Variant::St7789 && index == 0 => {
+                state.regs.frame_rate = byte;
             }
             GAMSET if index == 0 => state.regs.gamma_curve = byte,
             WRDISBV if index == 0 => state.regs.brightness = byte,
@@ -1251,6 +1345,10 @@ impl Shared {
     /// precisely because of that.
     fn software_reset(&self, state: &mut State) {
         state.regs = reset_registers(self.mem_width, self.mem_height);
+        // Back in sleep, with the output off: the scan stops where it is.
+        state.te = None;
+        state.scan.te = None;
+        state.scan.level = false;
         state.write = (0, 0);
         state.read = (0, 0);
         state.pixel_len = 0;
@@ -1282,7 +1380,16 @@ impl Shared {
         if regs.display_on {
             b3 |= 1 << 2;
         }
-        [b1, b2, b3, 0]
+        // ST7789VW §9.1.4: TEON is bit 1 of the fourth parameter, TEM bit 5
+        // of the fifth.
+        let mut b4 = 0u8;
+        if let Some(mode) = regs.tearing {
+            b3 |= 1 << 1;
+            if mode & 1 != 0 {
+                b4 |= 1 << 5;
+            }
+        }
+        [b1, b2, b3, b4]
     }
 
     /// Refill [`State::out`] from the read window, if a read command is running.
@@ -1576,146 +1683,6 @@ impl Shared {
 }
 
 // ---------------------------------------------------------------------------
-// The frame clock and the `te` pin (ST7789VW §8.15, §9.2.3, §9.2.18)
-// ---------------------------------------------------------------------------
-
-impl Shared {
-    /// Oscillator clocks per line: `250 + 16 × RTNA` (§9.2.18 note 1).
-    fn line_clocks(regs: &Registers) -> u64 {
-        250 + 16 * u64::from(regs.frame_rate & 0x1f)
-    }
-
-    /// Porch lines per frame: `FPA + BPA`, each at least the one line §9.2.3
-    /// calls the minimum setting, so a zero cannot make the pulse vanish.
-    fn porch_lines(regs: &Registers) -> u64 {
-        u64::from((regs.porch[0] & 0x7f).max(1)) + u64::from((regs.porch[1] & 0x7f).max(1))
-    }
-
-    /// Start a frame at oscillator count `at`: 320 active lines, then the
-    /// porch. The rate is latched here, so a new `FRCTRL2` or `PORCTRL` takes
-    /// effect from the next frame.
-    fn begin_frame(state: &mut State, at: u64) {
-        let line = Self::line_clocks(&state.regs);
-        let porch = Self::porch_lines(&state.regs);
-        let rise = at.saturating_add(FRAME_LINES * line);
-        state.frame.rise = rise;
-        state.frame.fall = rise.saturating_add(porch * line);
-        state.frame.blank = false;
-    }
-
-    /// The domain tick oscillator count `osc` falls on:
-    /// `anchor + ⌈osc × clock-hz / 10 MHz⌉`, in integers, from the anchor
-    /// every time so no remainder is lost between frames.
-    fn tick_at(&self, frame: &Frame, osc: u64) -> u64 {
-        let scaled = (u128::from(osc) * u128::from(self.clock_hz)).div_ceil(u128::from(OSC_HZ));
-        let at = u128::from(frame.anchor) + scaled;
-        // Past the end of time is "never", one short of the marker.
-        u64::try_from(at).unwrap_or(NO_EVENT - 1).min(NO_EVENT - 1)
-    }
-
-    /// The domain tick of the frame clock's next edge, while it runs.
-    fn next_edge(&self, state: &State) -> Option<u64> {
-        let frame = &state.frame;
-        frame
-            .running
-            .then(|| self.tick_at(frame, if frame.blank { frame.fall } else { frame.rise }))
-    }
-
-    /// Bring the frame clock and the `te` level in line with the registers,
-    /// and publish what the scheduler may ask. Returns the new level if it
-    /// changed, for the caller to drive once the lock is released.
-    ///
-    /// `SLPOUT` starts the clock at the present tick with the first active
-    /// line; sleep (and a reset, which is sleep) stops it (§8.15.1).
-    fn settle(&self, state: &mut State) -> Option<bool> {
-        if !state.regs.sleeping && !state.frame.running {
-            state.frame.running = true;
-            state.frame.anchor = state.ticks;
-            Self::begin_frame(state, 0);
-        } else if state.regs.sleeping && state.frame.running {
-            state.frame = Frame::default();
-        }
-        let level = state.frame.running && state.frame.blank && state.regs.tearing.is_some();
-        self.publish(state);
-        (level != state.te).then(|| {
-            state.te = level;
-            level
-        })
-    }
-
-    /// Publish the tick and the next edge for the scheduler's lock-free
-    /// questions. An edge is an event only while `TEON` puts it on the pin;
-    /// with the pin held low the frame clock still runs, and is walked through
-    /// on the next catch-up with nothing outside it to tell.
-    fn publish(&self, state: &State) {
-        self.ticks.store(state.ticks, Ordering::Relaxed);
-        // A part with no clock is never asked, and says so anyway.
-        let next = match self.next_edge(state) {
-            Some(edge) if state.regs.tearing.is_some() && self.clocked.load(Ordering::Relaxed) => {
-                edge.max(state.ticks.saturating_add(1))
-            }
-            _ => NO_EVENT,
-        };
-        self.next_event.store(next, Ordering::Relaxed);
-    }
-
-    /// Bring the part up to the present before an access changes it. A part
-    /// with no clock has no handle and nothing to catch up.
-    fn sync(&self) {
-        let handle = self.lazy.lock().clone();
-        if let Some(handle) = handle {
-            // A refusal is this part's own catch-up further up the stack; the
-            // state is already at that instant.
-            let _ = handle.sync(AccessKind::Guest);
-        }
-    }
-
-    /// Put `te` at `high`. Never called with the state lock held.
-    fn drive_te(&self, high: bool) {
-        // Bind first: the guard must be gone before the wire reaches its sink.
-        let out = self.te.lock().clone();
-        if let Some(out) = out {
-            out.set(Level::from_bool(high));
-        }
-    }
-
-    /// Run the frame clock until `target` domain ticks have passed in total.
-    ///
-    /// One edge at a time, with `te` driven after each and the lock released,
-    /// so an EXTI sees every edge even when several frames fall inside one
-    /// catch-up — or a rise and a fall inside one tick of a slow domain.
-    fn advance_to(&self, target: u64) {
-        loop {
-            let te = {
-                let mut state = self.state.lock();
-                if target < state.ticks {
-                    return;
-                }
-                let edge = match self.next_edge(&state) {
-                    Some(edge) if edge <= target => edge,
-                    _ => {
-                        state.ticks = target;
-                        self.publish(&state);
-                        return;
-                    }
-                };
-                state.ticks = state.ticks.max(edge);
-                if state.frame.blank {
-                    let next = state.frame.fall;
-                    Self::begin_frame(&mut state, next);
-                } else {
-                    state.frame.blank = true;
-                }
-                self.settle(&mut state)
-            };
-            if let Some(level) = te {
-                self.drive_te(level);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // The SPI face
 // ---------------------------------------------------------------------------
 
@@ -1767,6 +1734,184 @@ impl SpiSlave for Shared {
 }
 
 // ---------------------------------------------------------------------------
+// The scan, and the tearing-effect output (module docs)
+// ---------------------------------------------------------------------------
+
+impl Shared {
+    /// Take the timing registers and the commanded `TE` line into the frame
+    /// that starts now.
+    fn latch(state: &mut State) {
+        let regs = &state.regs;
+        let porch = u64::from(regs.porch.0 & 0x7f) + u64::from(regs.porch.1 & 0x7f);
+        state.scan.line = LINE_BASE + LINE_STEP * u64::from(regs.frame_rate & 0x1f);
+        state.scan.porch = porch;
+        state.scan.lines = ST7789_LINES + porch;
+        state.scan.te = state.te;
+    }
+
+    /// Whether `te` is on: `te = true`, or a clock with `te` unset.
+    fn te_on(&self) -> bool {
+        self.te_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Whether the scan is running: `te = true` and out of sleep.
+    fn scanning(&self, state: &State) -> bool {
+        self.te_on() && !state.regs.sleeping
+    }
+
+    /// The oscillator count domain tick `tick` falls in:
+    /// `⌊tick × 10 MHz / clock-hz⌋`. The identity at the default rate.
+    fn osc_at(&self, tick: u64) -> u64 {
+        if self.clock_hz == OSC_HZ {
+            return tick;
+        }
+        let osc = u128::from(tick) * u128::from(OSC_HZ) / u128::from(self.clock_hz);
+        u64::try_from(osc).unwrap_or(u64::MAX)
+    }
+
+    /// The domain tick oscillator count `osc` lands on:
+    /// `⌈osc × clock-hz / 10 MHz⌉`, from tick 0 every time so no remainder is
+    /// carried from frame to frame. The identity at the default rate.
+    fn tick_at(&self, osc: u64) -> u64 {
+        if self.clock_hz == OSC_HZ {
+            return osc;
+        }
+        let tick = (u128::from(osc) * u128::from(self.clock_hz)).div_ceil(u128::from(OSC_HZ));
+        u64::try_from(tick).unwrap_or(u64::MAX)
+    }
+
+    /// The tick the next thing `TE` can see happens on: an edge, or the frame
+    /// boundary that latches a change. `None` while nothing can move it.
+    fn next_scan_event(&self, state: &State) -> Option<u64> {
+        if !self.scanning(state) || (state.scan.te.is_none() && state.te.is_none()) {
+            return None;
+        }
+        let scan = &state.scan;
+        let end = scan.frame_start + scan.frame_len();
+        let mut next = end;
+        if let Some((rise, fall)) = scan.window() {
+            for edge in [scan.frame_start + rise, scan.frame_start + fall] {
+                if edge > scan.tick && edge < next {
+                    next = edge;
+                }
+            }
+        }
+        Some(next)
+    }
+
+    /// Republish the two numbers the scheduler reads without a lock, both in
+    /// domain ticks.
+    fn publish_scan(&self, state: &State) {
+        self.tick.store(state.ticks, Ordering::Relaxed);
+        let next = self.next_scan_event(state).map_or(NO_EVENT, |osc| {
+            // Strictly ahead, and one short of the "never" marker.
+            self.tick_at(osc)
+                .max(state.ticks.saturating_add(1))
+                .min(NO_EVENT - 1)
+        });
+        self.next_event.store(next, Ordering::Relaxed);
+    }
+
+    /// Move the scan towards `target`, stopping at the first event on the
+    /// way. The scan never stands on a frame's end: reaching it starts the
+    /// next frame.
+    fn step(&self, state: &mut State, target: u64) {
+        if !self.scanning(state) {
+            state.scan.tick = target;
+            state.scan.level = false;
+            return;
+        }
+        let end = state.scan.frame_start + state.scan.frame_len();
+        if state.scan.te.is_none() && state.te.is_none() {
+            // Nothing to see: whole frames go by in one step, the first one
+            // latching whatever timing has changed since.
+            if target >= end {
+                state.scan.frame_start = end;
+                Shared::latch(state);
+                let len = state.scan.frame_len();
+                state.scan.frame_start += (target - end) / len * len;
+            }
+            state.scan.tick = target;
+            state.scan.level = false;
+            return;
+        }
+        let next = self
+            .next_scan_event(state)
+            .map_or(target, |t| t.min(target));
+        state.scan.tick = next;
+        if next == end {
+            state.scan.frame_start = end;
+            Shared::latch(state);
+        }
+        state.scan.level = state.scan.level_at(next);
+    }
+
+    /// Simulate until domain tick `target`, putting every edge on the pin as
+    /// it passes — several inside one tick of a slow domain included.
+    fn advance_to(&self, target: u64) {
+        let osc_target = self.osc_at(target);
+        loop {
+            let (level, done) = {
+                let mut state = self.state.lock();
+                if target <= state.ticks && osc_target <= state.scan.tick {
+                    return;
+                }
+                if osc_target > state.scan.tick {
+                    self.step(&mut state, osc_target);
+                }
+                let done = state.scan.tick >= osc_target;
+                let reached = if done {
+                    target
+                } else {
+                    self.tick_at(state.scan.tick).min(target)
+                };
+                state.ticks = state.ticks.max(reached);
+                self.publish_scan(&state);
+                (state.scan.level, done)
+            };
+            self.drive_te(level);
+            if done {
+                return;
+            }
+        }
+    }
+
+    /// Put `level` on the `TE` pin, if one is connected. No lock held.
+    fn drive_te(&self, level: bool) {
+        let pin = self.te_pin.lock().clone();
+        if let Some(pin) = pin {
+            pin.set(Level::from_bool(level));
+        }
+    }
+
+    /// Bring the scan up to the present before a byte that can change it:
+    /// every command, and the parameters of the four that time it.
+    fn sync_scan(&self, param: bool) {
+        if !self.te_on() || (param && !self.timing_cmd.load(Ordering::Relaxed)) {
+            return;
+        }
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            // A refusal means catch-up is already running further up the
+            // stack; the byte lands where the scan stands.
+            let _ = handle.sync(AccessKind::Guest);
+        }
+    }
+
+    /// What follows a byte with the state lock still held: republish, let
+    /// go, and drive the pin a command may have dropped.
+    fn after_command(&self, state: crate::core::sync::MutexGuard<'_, State>) {
+        if !self.te_on() {
+            return;
+        }
+        self.publish_scan(&state);
+        let level = state.scan.level;
+        drop(state);
+        self.drive_te(level);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The 8080 face
 // ---------------------------------------------------------------------------
 
@@ -1780,29 +1925,21 @@ impl Shared {
 
 impl I8080Slave for Shared {
     fn write(&self, dcx: bool, data: u16) {
-        // Up to the present first, for the reason `feed` gives.
-        if !dcx || self.timing_cmd.load(Ordering::Relaxed) {
-            self.sync();
+        self.sync_scan(dcx);
+        let mut state = self.state.lock();
+        if !dcx {
+            // Commands are eight bits on `D[7:0]` whatever the bus width.
+            self.command(&mut state, data as u8);
+        } else if self.interface == Interface::I8080x16
+            && (state.cmd == RAMWR || state.cmd == WRMEMC)
+        {
+            state.param = state.param.saturating_add(1);
+            self.write_pixel_word(&mut state, data);
+        } else {
+            // A parameter, or any byte of the eight-bit bus: `D[7:0]`.
+            self.parameter(&mut state, data as u8);
         }
-        let te = {
-            let mut state = self.state.lock();
-            if !dcx {
-                // Commands are eight bits on `D[7:0]` whatever the bus width.
-                self.command(&mut state, data as u8);
-            } else if self.interface == Interface::I8080x16
-                && (state.cmd == RAMWR || state.cmd == WRMEMC)
-            {
-                state.param = state.param.saturating_add(1);
-                self.write_pixel_word(&mut state, data);
-            } else {
-                // A parameter, or any byte of the eight-bit bus: `D[7:0]`.
-                self.parameter(&mut state, data as u8);
-            }
-            self.settle(&mut state)
-        };
-        if let Some(level) = te {
-            self.drive_te(level);
-        }
+        self.after_command(state);
     }
 
     fn read(&self, dcx: bool) -> u16 {
@@ -1863,30 +2000,24 @@ impl fmt::Debug for ControlSink {
 
 impl WireSink for ControlSink {
     fn set_level(&self, _src: WireId, _line: u32, level: Level) {
-        if self.line == pin::DC_LINE {
-            self.shared.state.lock().dc = level;
-            return;
+        if self.line == pin::RES_LINE {
+            self.shared.sync_scan(false);
         }
-        if self.line != pin::RES_LINE {
-            return;
-        }
-        // A reset stops the frame clock, so the part is brought up to the
-        // instant of the edge first.
-        self.shared.sync();
-        let te = {
-            let mut state = self.shared.state.lock();
-            let was = state.res;
-            state.res = level;
-            // §8.1: `RESX` low runs the same initialisation a `SWRESET`
-            // does. Modelled on the falling edge, which is when a board's
-            // power-on circuit and a driver's GPIO pulse both do it.
-            if was.is_high() && level.is_low() {
-                self.shared.software_reset(&mut state);
+        let mut state = self.shared.state.lock();
+        match self.line {
+            pin::DC_LINE => state.dc = level,
+            pin::RES_LINE => {
+                let was = state.res;
+                state.res = level;
+                // §8.1: `RESX` low runs the same initialisation a `SWRESET`
+                // does. Modelled on the falling edge, which is when a board's
+                // power-on circuit and a driver's GPIO pulse both do it.
+                if was.is_high() && level.is_low() {
+                    self.shared.software_reset(&mut state);
+                }
+                self.shared.after_command(state);
             }
-            self.shared.settle(&mut state)
-        };
-        if let Some(high) = te {
-            self.shared.drive_te(high);
+            _ => {}
         }
     }
 }
@@ -1905,19 +2036,17 @@ impl Device for St77xx {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        let te = {
+        {
             let mut state = self.shared.state.lock();
             self.shared.software_reset(&mut state);
             state.cmd = NOP;
             state.param = 0;
-            self.shared.timing_cmd.store(false, Ordering::Relaxed);
-            // Frame memory survives, for the reason §8.2.2 gives. The tick is
-            // not rewound: `Machine::reset` does not rewind clock domains.
-            self.shared.settle(&mut state)
-        };
-        if let Some(high) = te {
-            self.shared.drive_te(high);
+            // Frame memory survives, for the reason §8.2.2 gives. The scan's
+            // tick is kept: a reset does not rewind a clock domain.
+            self.shared.publish_scan(&state);
         }
+        self.shared.timing_cmd.store(false, Ordering::Relaxed);
+        self.shared.drive_te(false);
         self.pins.reset();
     }
 
@@ -1978,20 +2107,15 @@ impl Device for St77xx {
         // and each restores its own state and drives them again
         // (`ROADMAP.md` §4.5).
 
-        // v2: the frame clock, appended so [`migrations`] can append too.
+        // v3: the scan, appended so [`migrations`] can rewrite the tail alone.
         let state = self.shared.state.lock();
-        w.write_u8(state.regs.frame_rate)?;
-        for byte in state.regs.porch {
-            w.write_u8(byte)?;
-        }
-        w.write_u64(state.ticks)?;
-        let frame = &state.frame;
-        w.write_bool(frame.running)?;
-        w.write_u64(frame.anchor)?;
-        w.write_u64(frame.rise)?;
-        w.write_u64(frame.fall)?;
-        w.write_bool(frame.blank)?;
-        w.write_bool(state.te)
+        write_scan_tail(
+            w,
+            (state.regs.porch, state.regs.frame_rate),
+            state.te,
+            &state.scan,
+            state.ticks,
+        )
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -2038,21 +2162,28 @@ impl Device for St77xx {
             r.read_bool()?,
             r.read_bool()?,
         );
+        regs.porch = (r.read_u8()?, r.read_u8()?);
         regs.frame_rate = r.read_u8()?;
-        for byte in &mut regs.porch {
-            *byte = r.read_u8()?;
-        }
-        let ticks = r.read_u64()?;
-        let frame = Frame {
-            running: r.read_bool()?,
-            anchor: r.read_u64()?,
-            rise: r.read_u64()?,
-            fall: r.read_u64()?,
-            blank: r.read_bool()?,
+        // As above: every field is always written, so every one is read.
+        let has_te = r.read_bool()?;
+        let te_line = r.read_u16()?;
+        let te = has_te.then_some(te_line);
+        let mut scan = Scan {
+            tick: r.read_u64()?,
+            frame_start: r.read_u64()?,
+            line: r.read_u64()?,
+            lines: r.read_u64()?,
+            porch: r.read_u64()?,
+            te: None,
+            level: false,
         };
-        let te = r.read_bool()?;
+        let has_latched = r.read_bool()?;
+        let latched = r.read_u16()?;
+        scan.te = has_latched.then_some(latched);
+        scan.level = r.read_bool()?;
+        let ticks = r.read_u64()?;
 
-        let level = {
+        {
             let mut state = self.shared.state.lock();
             if ram.len() == state.ram.len() {
                 state.ram = ram;
@@ -2066,22 +2197,30 @@ impl Device for St77xx {
             state.pixel = pixel;
             state.pixel_len = pixel_len.min(3);
             state.out = out;
-            self.shared.timing_cmd.store(
-                self.shared.variant == Variant::St7789 && (cmd == FRCTRL2 || cmd == PORCTRL),
-                Ordering::Relaxed,
-            );
-            state.ticks = ticks;
-            state.frame = frame;
             state.te = te;
-            // A v1 chunk carried up by [`migrations`] has no frame clock: an
-            // awake part starts one here, at the restored tick.
-            let _ = self.shared.settle(&mut state);
-            state.te
-        };
-        // Driven unconditionally: the wire's sinks restore their own view of
-        // it, and this is the level the part is at.
-        self.shared.drive_te(level);
+            state.scan = scan;
+            state.ticks = ticks;
+            if state.scan.line == 0 {
+                // A frame never latched: a fresh part, or a chunk carried up
+                // from v1 or v2 by [`migrations`], which restarts the scan
+                // here. An awake part begins a frame at the restored instant,
+                // as `SLPOUT` would have; a sleeping one waits for `SLPOUT`.
+                state.scan.tick = self.shared.osc_at(ticks);
+                if !state.regs.sleeping {
+                    state.scan.frame_start = state.scan.tick;
+                    Shared::latch(&mut state);
+                    let level = self.shared.te_on() && state.scan.level_at(state.scan.tick);
+                    state.scan.level = level;
+                }
+            }
+            self.shared.publish_scan(&state);
+        }
+        self.shared.timing_cmd.store(
+            matches!(cmd, TEON | STE | PORCTRL | FRCTRL2),
+            Ordering::Relaxed,
+        );
         self.pins.restore(pins);
+        // The pin is re-driven by the realize sweep's `announce`.
         Ok(())
     }
 
@@ -2128,17 +2267,19 @@ impl Device for St77xx {
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
         if port == pin::TE {
-            if !self.shared.clocked.load(Ordering::Relaxed) {
+            if !self.shared.te_on() {
                 return Err(Error::Config {
                     at: String::from(port),
                     message: String::from(
-                        "`te` pulses once a frame, and an ST77xx with no clock domain has no \
-                         frames: give the part `clock = …` (and `clock-hz` unless the domain \
-                         runs at the 10 MHz of its own oscillator)",
+                        "`te` is driven only with `te = true`, which also needs a `clock`: the \
+                         part's internal oscillator, 10 MHz nominal (ST7789VW §9.2.18). A \
+                         `clock` with `te` unset implies it",
                     ),
                 });
             }
-            *self.shared.te.lock() = Some(source);
+            *self.shared.te_pin.lock() = Some(source);
+            let level = self.te_level();
+            self.shared.drive_te(level);
             return Ok(());
         }
         if port != spi_pin::MISO_NAME {
@@ -2161,21 +2302,22 @@ impl Device for St77xx {
         if port == spi_pin::MISO_NAME {
             self.pins.publish_miso();
         } else if port == pin::TE {
-            let high = self.shared.state.lock().te;
-            self.shared.drive_te(high);
+            let level = self.te_level();
+            self.shared.drive_te(level);
         }
     }
 
-    // -- lazily advanced (`ROADMAP.md` §4.2) ---------------------------------
+    // -- lazily advanced, with `te = true` (`ROADMAP.md` §4.2) ----------------
 
-    /// Only with a clock domain: then `te`'s edges fall on a frame grid in
-    /// virtual time. Without one the part is what it always was.
+    /// Only with `te = true` (or a clock and `te` unset): then `TE`'s edges
+    /// are events in the clock domain the board gives the part, and without
+    /// it there are none.
     fn is_lazy(&self) -> bool {
-        self.shared.clocked.load(Ordering::Relaxed)
+        self.shared.te_on()
     }
 
     fn current_tick(&self) -> u64 {
-        self.shared.ticks.load(Ordering::Relaxed)
+        self.shared.tick.load(Ordering::Relaxed)
     }
 
     fn advance_to(&self, tick: u64) {
@@ -2189,11 +2331,13 @@ impl Device for St77xx {
         }
     }
 
-    /// Yes. Between edges `advance_to` moves the tick and the frame's
-    /// position and nothing else; two catch-ups compose because every edge is
-    /// computed from the anchor; and the next edge moves only on a command, a
-    /// `RESX` edge or a frame-rate parameter, each of which syncs through the
-    /// handle first.
+    /// Yes. Between events `advance_to` moves the tick and the frame's
+    /// position and nothing else; two catch-ups compose, because the tick
+    /// and oscillator positions are both computed from tick 0 and whole idle
+    /// frames are skipped on the timing latched at their start, which only a
+    /// synced command can change; and the next event moves only on a
+    /// command, a timing parameter or a `RESX` edge, each of which syncs
+    /// through the handle first.
     fn quiet_between_events(&self) -> bool {
         true
     }
@@ -2204,29 +2348,64 @@ impl Device for St77xx {
 }
 
 impl Instance for St77xx {
-    /// The clock domain, if the board gave one, is what turns the frame clock
-    /// and the `te` pin on.
+    /// Settle `te` against the clock the board gave, and refuse what cannot
+    /// mean anything.
     fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
         let refuse = |message: &str| Error::Config {
             at: String::from(ctx.path()),
             message: String::from(message),
         };
-        match ctx.domain() {
-            Some(_) if self.shared.variant != Variant::St7789 => Err(refuse(
+        let shared = &self.shared;
+        let clocked = ctx.domain().is_some();
+        let te = shared.te_prop.unwrap_or(clocked);
+        if te && shared.variant != Variant::St7789 {
+            return Err(refuse(
                 "this model times the tearing-effect pin from an ST7789's FRCTRL2 and PORCTRL; an \
-                 ST7735 sets its frame rate through other registers, so it takes no clock",
-            )),
-            Some(_) => {
-                self.shared.clocked.store(true, Ordering::Relaxed);
-                Ok(())
-            }
-            None if self.shared.clock_hz_given => Err(refuse(
-                "`clock-hz` is the rate of the part's clock domain, and it has none: give it \
-                 `clock = …` as well",
-            )),
-            None => Ok(()),
+                 ST7735 sets its frame rate through other registers, so it takes no clock (or \
+                 says `te = false`)",
+            ));
         }
+        if te && !clocked {
+            return Err(refuse(
+                "`te = true` needs a `clock`: the part's internal oscillator, 10 MHz nominal \
+                 (ST7789VW §9.2.18), which its tearing-effect output is timed by",
+            ));
+        }
+        if shared.clock_hz_given && !te {
+            return Err(refuse(
+                "`clock-hz` is the rate of the clock domain that times `te`, and this part has \
+                 no `te`: give it `clock = …` as well",
+            ));
+        }
+        shared.te_enabled.store(te, Ordering::Relaxed);
+        Ok(())
     }
+}
+
+/// The v3 tail [`Device::save`] appends and [`migrations`] writes: `PORCTRL`'s
+/// `BPA`/`FPA` and `FRCTRL2`, the commanded `TE` line, the scan and the
+/// domain tick.
+fn write_scan_tail(
+    w: &mut impl Sink,
+    (porch, frame_rate): ((u8, u8), u8),
+    te: Option<u16>,
+    scan: &Scan,
+    ticks: u64,
+) -> Result<()> {
+    w.write_u8(porch.0)?;
+    w.write_u8(porch.1)?;
+    w.write_u8(frame_rate)?;
+    w.write_bool(te.is_some())?;
+    w.write_u16(te.unwrap_or(0))?;
+    w.write_u64(scan.tick)?;
+    w.write_u64(scan.frame_start)?;
+    w.write_u64(scan.line)?;
+    w.write_u64(scan.lines)?;
+    w.write_u64(scan.porch)?;
+    w.write_bool(scan.te.is_some())?;
+    w.write_u16(scan.te.unwrap_or(0))?;
+    w.write_bool(scan.level)?;
+    w.write_u64(ticks)
 }
 
 /// The `sitronix.st77xx` device class.
@@ -2234,7 +2413,8 @@ pub static ST77XX_CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
     summary: "Sitronix ST7789/ST7735 TFT controller: its own frame memory, CASET/RASET windowed \
-              writes, MADCTL, COLMOD",
+              writes, MADCTL, COLMOD, and on the ST7789 an opt-in TE output timed by \
+              PORCTRL/FRCTRL2",
     properties: &[
         PropertySpec {
             name: "variant",
@@ -2292,18 +2472,26 @@ pub static ST77XX_CLASS: DeviceClass = DeviceClass {
             summary: "which chip select on that bus (default 0)",
         },
         PropertySpec {
-            name: "clock-hz",
-            kind: ValueKind::Uint,
-            required: false,
-            summary: "the frequency of the clock domain that times the `te` pin (default 10 MHz, \
-                      the internal oscillator). Only with `clock = …`, and only on an ST7789",
-        },
-        PropertySpec {
             name: "dcx-bit",
             kind: ValueKind::Uint,
             required: false,
             summary: "8080 interfaces: which bit of the byte offset within the `i8080` mapping is \
                       D/CX (17 for FMC_A16 on a 16-bit STM32 bank). Required there",
+        },
+        PropertySpec {
+            name: "te",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "drive the tearing-effect output `te` (ST7789 only): the device is then lazily \
+                      advanced and needs a `clock`, its 10 MHz internal oscillator. Unset, a \
+                      `clock` implies it",
+        },
+        PropertySpec {
+            name: "clock-hz",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the frequency of the clock domain that times the `te` pin (default 10 MHz, \
+                      the internal oscillator). Only with `te`",
         },
     ],
     construct: |props| Ok(Box::new(St77xx::new(props)?)),
@@ -2356,6 +2544,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
         .prop(PropSchema::new("dcx-bit", ValueKind::Uint).range(0, u64::from(MAX_DCX_BIT)))
+        .prop(PropSchema::new("te", ValueKind::Bool))
         .prop(PropSchema::new("clock-hz", ValueKind::Uint).range(1, u64::from(u32::MAX)))
         .region(I8080_REGION)
         .port(spi_pin::SCK_NAME, PortDir::In)
@@ -2369,21 +2558,25 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
 
 /// Add `sitronix.st77xx`'s snapshot upgrade steps to `migrations`.
 ///
-/// v1 → v2 appends the frame clock with the reset values of `FRCTRL2` and
-/// `PORCTRL`, tick 0 and the clock stopped; [`Device::load`] starts it at
-/// once if the restored part is awake. A v1 part had no clock domain, so its
-/// tick was never anything but 0 and its `te` never existed.
+/// * v1 → v2 is the released step: it appends the frame clock of v2 with the
+///   reset values of `FRCTRL2` and `PORCTRL`, tick 0 and the clock stopped.
+/// * v2 → v3 replaces that tail with v3's. `FRCTRL2`, `BPA`/`FPA` and the
+///   domain tick carry over; the commanded `TE` line is `TEON`'s line 0 if
+///   `TEON` was in effect, which is all v2 could command; and the scan is
+///   left unlatched, so [`Device::load`] starts a frame at the restored tick
+///   if the part is awake. v2 ran its frames active lines first, and its
+///   position within one has no counterpart to carry.
 ///
 /// # Errors
 ///
-/// [`Error::State`] if the step is already registered.
+/// [`Error::State`] if a step is already registered.
 pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
     migrations.register(CLASS_NAME, 1, |r, out| {
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
-        let regs = Registers::new();
-        out.write_u8(regs.frame_rate)?;
-        for byte in regs.porch {
+        // FRCTRL2 and PORCTRL's five bytes at their reset values.
+        out.write_u8(0x0f)?;
+        for byte in [0x0c, 0x0c, 0x00, 0x33, 0x33] {
             out.write_u8(byte)?;
         }
         out.write_u64(0)?;
@@ -2393,5 +2586,62 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         out.write_u64(0)?;
         out.write_bool(false)?;
         out.write_bool(false)
+    })?;
+    migrations.register(CLASS_NAME, 2, |r, out| {
+        let len = r.remaining();
+        let body_len = len.checked_sub(V2_TAIL).ok_or_else(|| {
+            Error::State(alloc::format!(
+                "`{CLASS_NAME}` v2 chunk is {len} bytes, shorter than its own frame clock"
+            ))
+        })?;
+        let body = r.take(body_len)?;
+        // The v1 body, read as far as `TEON`'s flag.
+        let mut b = ChunkReader::new(body);
+        b.read_bytes()?;
+        b.read_u64()?;
+        for _ in 0..4 {
+            b.read_u16()?;
+        }
+        b.read_u8()?;
+        b.read_u8()?;
+        for _ in 0..5 {
+            b.read_bool()?;
+        }
+        for _ in 0..6 {
+            b.read_u16()?;
+        }
+        let teon = b.read_bool()?;
+        out.extend_from_slice(body);
+        // The v2 tail.
+        let frame_rate = r.read_u8()?;
+        let mut porch = [0u8; 5];
+        for byte in &mut porch {
+            *byte = r.read_u8()?;
+        }
+        let ticks = r.read_u64()?;
+        // The frame clock and the level, which v3 restarts rather than maps.
+        r.read_bool()?;
+        for _ in 0..3 {
+            r.read_u64()?;
+        }
+        r.read_bool()?;
+        r.read_bool()?;
+        let te = teon.then_some(0);
+        let scan = Scan {
+            tick: 0,
+            frame_start: 0,
+            line: 0,
+            lines: 0,
+            porch: 0,
+            te,
+            level: false,
+        };
+        write_scan_tail(
+            out,
+            ((porch[0] & 0x7f, porch[1] & 0x7f), frame_rate),
+            te,
+            &scan,
+            ticks,
+        )
     })
 }

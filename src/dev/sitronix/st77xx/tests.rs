@@ -1030,28 +1030,259 @@ fn a_snapshot_resumes_a_half_18_bit_pair_and_a_parallel_pixel_read() {
 }
 
 // ---------------------------------------------------------------------------
-// The tearing-effect pin (ST7789VW §8.15, §9.1.26, §9.1.27, §9.2.3, §9.2.18)
+// The tearing-effect output (ST7789VW §8.15, §9.1.27, §9.1.35, §9.2.18)
+// ---------------------------------------------------------------------------
+
+/// An ST7789 with `te = true`, awake.
+fn te_part() -> St77xx {
+    let dev = build(&[("te", Value::Bool(true))]);
+    cmd(&dev, SLPOUT);
+    dev
+}
+
+/// Every `TE` edge up to `until`, as `(tick, level)`, stepping the device
+/// from event to event the way the scheduler does.
+fn edges(dev: &St77xx, until: u64) -> alloc::vec::Vec<(u64, bool)> {
+    let mut out = alloc::vec::Vec::new();
+    let mut level = dev.te_level();
+    loop {
+        let at = match Device::next_event_tick(dev) {
+            Some(t) if t <= until => t,
+            _ => {
+                Device::advance_to(dev, until);
+                if dev.te_level() != level {
+                    out.push((until, dev.te_level()));
+                }
+                return out;
+            }
+        };
+        assert!(at > Device::current_tick(dev), "an event in the future");
+        Device::advance_to(dev, at);
+        if dev.te_level() != level {
+            level = dev.te_level();
+            out.push((at, level));
+        }
+    }
+}
+
+/// The reset timing: `RTNA = 0Fh` is 490 clocks a line, `BPA = FPA = 0Ch`
+/// is 24 lines of blanking in a 344-line frame (§9.2.18 note 1).
+const LINE: u64 = 250 + 16 * 0x0f;
+const PORCH: u64 = 0x0c + 0x0c;
+const FRAME: u64 = LINE * (320 + PORCH);
+
+#[test]
+fn without_te_the_part_is_not_scheduled_and_has_no_pin() {
+    let dev = tft();
+    assert!(!dev.is_lazy());
+    assert_eq!(Device::next_event_tick(&dev), None);
+    let ids = crate::core::wire::WireIdAllocator::new();
+    let id = ids.alloc();
+    let wire = crate::core::wire::Wire::builder().source(id).build_shared();
+    assert!(dev.connect(pin::TE, WireSource::new(wire, id)).is_err());
+}
+
+#[test]
+fn te_is_an_st7789_thing() {
+    let mut p = Props::new();
+    p.insert("variant", Value::from("st7735"));
+    p.insert("te", Value::Bool(true));
+    assert!(St77xx::new(&p).is_err());
+}
+
+#[test]
+fn te_stays_low_until_teon_and_then_pulses_on_the_next_frame() {
+    let dev = te_part();
+    assert!(dev.is_lazy());
+    // Awake and scanning, with the output off: nothing to schedule.
+    assert_eq!(Device::next_event_tick(&dev), None);
+    assert!(edges(&dev, 3 * FRAME + 123).is_empty());
+    assert!(!dev.te_level());
+
+    // `TEON` part-way through a frame takes effect at its end.
+    let now = Device::current_tick(&dev);
+    let frame_end = now - now % FRAME + FRAME;
+    send(&dev, TEON, &[0x00]);
+    assert!(!dev.te_level(), "not mid-frame");
+    let seen = edges(&dev, frame_end + 2 * FRAME - 1);
+    assert_eq!(
+        seen,
+        alloc::vec![
+            (frame_end, true),
+            (frame_end + PORCH * LINE, false),
+            (frame_end + FRAME, true),
+            (frame_end + FRAME + PORCH * LINE, false),
+        ],
+        "high for the blanking, low for the 320 lines that follow it"
+    );
+    // RDDST says so (§9.1.4: TEON is bit 1 of the fourth parameter).
+    cmd(&dev, RDDST);
+    let st: alloc::vec::Vec<u8> = (0..5).map(|_| dev.read_byte()).collect();
+    assert_eq!(st[3] & 0x02, 0x02);
+}
+
+#[test]
+fn the_period_is_the_datasheet_formula_of_frctrl2_and_porctrl() {
+    for (rtna, bpa, fpa) in [
+        (0x0fu8, 0x0cu8, 0x0cu8),
+        (0x00, 0x0c, 0x0c),
+        (0x1f, 0x08, 0x10),
+    ] {
+        let dev = te_part();
+        send(&dev, FRCTRL2, &[rtna]);
+        send(&dev, PORCTRL, &[bpa, fpa, 0x00, 0x33, 0x33]);
+        send(&dev, TEON, &[0x00]);
+        let line = 250 + 16 * u64::from(rtna);
+        let porch = u64::from(bpa) + u64::from(fpa);
+        let frame = line * (320 + porch);
+        // Two frames to let the new timing latch, then four to measure.
+        let seen = edges(&dev, 6 * frame + 2 * FRAME);
+        let rises: alloc::vec::Vec<u64> = seen.iter().filter(|e| e.1).map(|e| e.0).collect();
+        assert!(rises.len() >= 4, "{rtna:#x}: {seen:?}");
+        for pair in rises[1..].windows(2) {
+            assert_eq!(pair[1] - pair[0], frame, "RTNA {rtna:#x}: one frame apart");
+        }
+        let widths: alloc::vec::Vec<u64> = seen
+            .windows(2)
+            .filter(|w| w[0].1 && !w[1].1)
+            .map(|w| w[1].0 - w[0].0)
+            .collect();
+        assert!(widths.iter().skip(1).all(|&w| w == porch * line));
+    }
+    // And the reset timing is 59.3 Hz at the nominal 10 MHz: the datasheet's
+    // "60".
+    assert_eq!(10_000_000 / FRAME, 59);
+}
+
+#[test]
+fn teoff_drops_the_pin_at_once_and_stops_the_pulses() {
+    let dev = te_part();
+    send(&dev, TEON, &[0x00]);
+    let first = edges(&dev, FRAME + 10);
+    assert_eq!(first.last(), Some(&(FRAME, true)), "{first:?}");
+    assert!(dev.te_level());
+    cmd(&dev, TEOFF);
+    assert!(!dev.te_level(), "off mid-pulse");
+    assert_eq!(Device::next_event_tick(&dev), None);
+    assert!(edges(&dev, 5 * FRAME).is_empty());
+}
+
+#[test]
+fn a_second_teon_changes_nothing_and_sleep_holds_te_low() {
+    let dev = te_part();
+    send(&dev, TEON, &[0x00]);
+    send(&dev, TEON, &[0x01]);
+    assert_eq!(dev.registers().tearing, Some(0), "§9.1.27's restriction");
+    let _ = edges(&dev, FRAME + 1);
+    assert!(dev.te_level());
+    cmd(&dev, SLPIN);
+    assert!(!dev.te_level());
+    assert!(
+        edges(&dev, 4 * FRAME).is_empty(),
+        "the oscillator is stopped"
+    );
+    // Out of sleep a frame starts at once, and `TE` is still on.
+    let now = Device::current_tick(&dev);
+    cmd(&dev, SLPOUT);
+    assert!(dev.te_level(), "the new frame opens with its blanking");
+    let seen = edges(&dev, now + FRAME + 1);
+    assert_eq!(
+        seen,
+        alloc::vec![(now + PORCH * LINE, false), (now + FRAME, true)]
+    );
+}
+
+#[test]
+fn ste_moves_the_pulse_n_lines_into_the_frame() {
+    let dev = te_part();
+    send(&dev, STE, &[0x00, 100]);
+    assert_eq!(dev.registers().tearing, Some(0), "STE turns the output on");
+    let seen = edges(&dev, 2 * FRAME);
+    assert_eq!(
+        seen,
+        alloc::vec![
+            (FRAME + 100 * LINE, true),
+            (FRAME + (100 + PORCH) * LINE, false),
+        ]
+    );
+}
+
+#[test]
+fn the_te_pin_carries_the_level() {
+    #[derive(Debug, Default)]
+    struct Probe(crate::core::sync::AtomicBool);
+    impl WireSink for Probe {
+        fn set_level(&self, _src: WireId, _line: u32, level: Level) {
+            self.0.store(level.is_high(), Ordering::Relaxed);
+        }
+    }
+    let dev = te_part();
+    let ids = crate::core::wire::WireIdAllocator::new();
+    let id = ids.alloc();
+    let probe = Arc::new(Probe::default());
+    let wire = crate::core::wire::Wire::builder()
+        .source(id)
+        .sink(Arc::clone(&probe) as Arc<dyn WireSink>, 0)
+        .build_shared();
+    dev.connect(pin::TE, WireSource::new(wire, id))
+        .expect("te = true has the pin");
+    send(&dev, TEON, &[0x00]);
+    Device::advance_to(&dev, FRAME + 1);
+    assert!(probe.0.load(Ordering::Relaxed));
+    Device::advance_to(&dev, FRAME + PORCH * LINE);
+    assert!(!probe.0.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_snapshot_mid_pulse_resumes_on_the_same_edges() {
+    let dev = te_part();
+    send(&dev, FRCTRL2, &[0x05]);
+    send(&dev, TEON, &[0x00]);
+    let line = 250 + 16 * 5;
+    // Inside the second frame's blanking, so the pin is high and the new
+    // timing has latched.
+    let _ = edges(&dev, FRAME + line * (320 + PORCH) + 3 * line);
+    assert!(dev.te_level());
+    let bytes = saved(&dev);
+
+    let other = build(&[("te", Value::Bool(true))]);
+    restore(&other, &bytes);
+    assert_eq!(saved(&other), bytes);
+    assert!(other.te_level());
+    assert_eq!(Device::current_tick(&other), Device::current_tick(&dev));
+    assert_eq!(
+        Device::next_event_tick(&other),
+        Device::next_event_tick(&dev)
+    );
+    let until = Device::current_tick(&dev) + 3 * line * (320 + PORCH);
+    assert_eq!(edges(&other, until), edges(&dev, until));
+    assert_eq!(saved(&other), saved(&dev));
+}
+
+// ---------------------------------------------------------------------------
+// A clocked part: the older spellings, other domain rates, and snapshots from
+// the releases before this scan
 // ---------------------------------------------------------------------------
 
 /// Every level `te` was driven to, with the domain tick it was driven at.
 #[derive(Debug)]
 struct TeLog {
     shared: Arc<Shared>,
-    edges: Mutex<Vec<(u64, Level)>>,
+    edges: Mutex<alloc::vec::Vec<(u64, Level)>>,
 }
 
 impl WireSink for TeLog {
     fn set_level(&self, _src: WireId, _line: u32, level: Level) {
         // Driven after the tick is published and the lock released, so the
         // published tick is the edge's own.
-        let at = self.shared.ticks.load(Ordering::Relaxed);
+        let at = self.shared.tick.load(Ordering::Relaxed);
         self.edges.lock().push((at, level));
     }
 }
 
 impl TeLog {
     /// The ticks `te` rose at.
-    fn rises(&self) -> Vec<u64> {
+    fn rises(&self) -> alloc::vec::Vec<u64> {
         self.edges
             .lock()
             .iter()
@@ -1059,26 +1290,16 @@ impl TeLog {
             .map(|(t, _)| *t)
             .collect()
     }
-
-    /// Each high time: from a rise to the fall after it.
-    fn highs(&self) -> Vec<u64> {
-        let edges = self.edges.lock();
-        edges
-            .windows(2)
-            .filter(|w| w[0].1.is_high() && w[1].1.is_low())
-            .map(|w| w[1].0 - w[0].0)
-            .collect()
-    }
 }
 
-/// A part as a board with a clock domain has it — what `bind` does when the
-/// machine file says `clock = …` — with `te` wired to a log.
+/// A part as a board with a clock domain and no `te` property has it — what
+/// `bind` settles `te` to — with `te` wired to a log.
 fn clocked(props: &[(&str, Value)]) -> (St77xx, Arc<TeLog>) {
     let dev = build(props);
-    dev.shared.clocked.store(true, Ordering::Relaxed);
+    dev.shared.te_enabled.store(true, Ordering::Relaxed);
     let log = Arc::new(TeLog {
         shared: Arc::clone(&dev.shared),
-        edges: Mutex::new(Vec::new()),
+        edges: Mutex::new(alloc::vec::Vec::new()),
     });
     let id = WireId(1);
     let wire = crate::core::wire::Wire::builder()
@@ -1089,12 +1310,6 @@ fn clocked(props: &[(&str, Value)]) -> (St77xx, Arc<TeLog>) {
     (dev, log)
 }
 
-/// One frame in oscillator clocks: `(320 + FPA + BPA) × (250 + 16 × RTNA)`,
-/// §9.2.18 note 1.
-fn frame_clocks(rtna: u64, fpa: u64, bpa: u64) -> u64 {
-    (320 + fpa + bpa) * (250 + 16 * rtna)
-}
-
 /// `SLPOUT`, `TEON 00` and `FRCTRL2 rtna`: what a driver sends to get TE.
 fn start_te(dev: &St77xx, rtna: u8) {
     cmd(dev, SLPOUT);
@@ -1103,7 +1318,7 @@ fn start_te(dev: &St77xx, rtna: u8) {
 }
 
 #[test]
-fn te_rises_sixty_times_a_second_at_frctrl2_0fh_and_is_high_for_the_porch() {
+fn te_rises_sixty_times_a_second_at_frctrl2_0fh() {
     // The default domain is the internal oscillator: a tick is 100 ns.
     let (dev, log) = clocked(&[]);
     start_te(&dev, 0x0f);
@@ -1114,89 +1329,15 @@ fn te_rises_sixty_times_a_second_at_frctrl2_0fh_and_is_high_for_the_porch() {
         "60 ± 1 rises in a virtual second, got {}",
         rises.len()
     );
-    let line = 250 + 16 * 0x0f;
-    assert_eq!(rises[0], 320 * line, "the first after 320 active lines");
-    for pair in rises.windows(2) {
-        assert_eq!(pair[1] - pair[0], frame_clocks(0x0f, 0x0c, 0x0c));
-    }
-    // tvdh is the porch, FPA + BPA = 24 lines: 1.176 ms, where Table 17 asks
-    // for at least 1000 µs. tvdl is the 320 active lines: 15.68 ms against
-    // 13 ms.
-    let highs = log.highs();
-    assert_eq!(highs.len(), rises.len());
-    assert!(highs.iter().all(|&h| h == 24 * line), "{highs:?}");
-    assert!(24 * line >= 10_000 && 320 * line >= 130_000);
+    assert_eq!(rises[0], FRAME, "TEON is taken at the next frame");
+    assert_eq!(dev.te(), Level::from_bool(dev.te_level()), "the alias");
 }
 
 #[test]
-fn a_different_rtna_and_porch_change_the_rate_per_the_formula() {
-    let (dev, log) = clocked(&[]);
-    start_te(&dev, 0x1f);
-    dev.advance_to(OSC_HZ);
-    let rises = log.rises();
-    // §9.2.18's table: 1Fh is 39 Hz. The first frame was latched at
-    // `SLPOUT`, before `FRCTRL2` arrived, so it ran at 0Fh: the new rate
-    // starts with the second.
-    assert!((38..=40).contains(&rises.len()), "{}", rises.len());
-    assert_eq!(rises[1] - rises[0], 24 * 490 + 320 * (250 + 16 * 0x1f));
-    for pair in rises[1..].windows(2) {
-        assert_eq!(pair[1] - pair[0], frame_clocks(0x1f, 0x0c, 0x0c));
-    }
-
-    // A new porch takes effect from the next frame, never mid-frame.
-    let before = rises.len();
-    send(&dev, PORCTRL, &[0x20, 0x10, 0x00, 0x33, 0x33]);
-    assert_eq!(dev.registers().porch, [0x20, 0x10, 0x00, 0x33, 0x33]);
-    dev.advance_to(2 * OSC_HZ);
-    let rises = log.rises();
-    let line = 250 + 16 * 0x1f;
-    assert_eq!(*log.highs().last().unwrap(), 0x30 * line);
-    // The frame in progress keeps the porch it was latched with.
-    for pair in rises[before + 1..].windows(2) {
-        assert_eq!(pair[1] - pair[0], frame_clocks(0x1f, 0x10, 0x20));
-    }
-}
-
-#[test]
-fn teoff_and_sleep_in_hold_te_low() {
+fn a_reset_stops_the_scan_and_drops_te() {
     let (dev, log) = clocked(&[]);
     start_te(&dev, 0x0f);
-    let line = 250 + 16 * 0x0f;
-    // Into the first porch: the pin is up.
-    dev.advance_to(320 * line + 5);
-    assert_eq!(dev.te(), Level::High);
-    cmd(&dev, TEOFF);
-    assert_eq!(dev.te(), Level::Low, "TEOFF drops it at once (§9.1.26)");
-    assert_eq!(dev.next_event_tick(), None, "and nothing is due");
-    dev.advance_to(OSC_HZ);
-    assert_eq!(log.rises().len(), 1, "no pulse under TEOFF");
-
-    // TEON again: the frame clock never stopped, so the grid is unchanged.
-    send(&dev, TEON, &[0x00]);
-    let period = frame_clocks(0x0f, 0x0c, 0x0c);
-    let next = (OSC_HZ - 320 * line) / period + 1;
-    assert_eq!(dev.next_event_tick(), Some(320 * line + next * period));
-
-    // Sleep in: low, and held there (§8.15.1).
-    dev.advance_to(320 * line + next * period + 1);
-    assert_eq!(dev.te(), Level::High);
-    cmd(&dev, SLPIN);
-    assert_eq!(dev.te(), Level::Low);
-    assert_eq!(dev.next_event_tick(), None);
-    let count = log.rises().len();
-    dev.advance_to(3 * OSC_HZ);
-    assert_eq!(log.rises().len(), count, "no pulse in Sleep In");
-
-    // Sleep out restarts the frame at the present, with the first active line.
-    cmd(&dev, SLPOUT);
-    assert_eq!(dev.next_event_tick(), Some(3 * OSC_HZ + 320 * line));
-}
-
-#[test]
-fn a_reset_stops_the_frame_clock_and_drops_te() {
-    let (dev, log) = clocked(&[]);
-    start_te(&dev, 0x0f);
-    dev.advance_to(320 * 490 + 1);
+    dev.advance_to(FRAME + 1);
     assert_eq!(dev.te(), Level::High);
     cmd(&dev, SWRESET);
     assert_eq!(dev.te(), Level::Low);
@@ -1212,12 +1353,12 @@ fn edges_on_a_fast_domain_land_on_the_exact_ratio_without_drift() {
     start_te(&dev, 0x0f);
     dev.advance_to(10 * 168_000_000);
     let rises = log.rises();
-    let period = frame_clocks(0x0f, 0x0c, 0x0c);
     for (k, &at) in rises.iter().enumerate() {
-        let osc = 320 * 490 + k as u64 * period;
+        let osc = (k as u64 + 1) * FRAME;
         assert_eq!(at, (osc * 168).div_ceil(10), "rise {k}");
     }
     assert!((592..=594).contains(&rises.len()), "{}", rises.len());
+    assert_eq!(dev.current_tick(), 10 * 168_000_000);
 }
 
 #[test]
@@ -1226,28 +1367,27 @@ fn a_slow_domain_still_sees_every_edge() {
     let (dev, log) = clocked(&[("clock-hz", Value::from(1000u64))]);
     start_te(&dev, 0x0f);
     dev.advance_to(1000);
-    assert!((59..=61).contains(&log.rises().len()));
+    assert!(
+        (58..=60).contains(&log.rises().len()),
+        "{}",
+        log.rises().len()
+    );
     let edges = log.edges.lock().clone();
     for pair in edges.windows(2) {
         assert_ne!(pair[0].1, pair[1].1, "rise and fall alternate");
         assert!(pair[0].0 <= pair[1].0);
     }
+    assert_eq!(dev.current_tick(), 1000);
 }
 
 #[test]
-fn no_clock_means_no_frame_clock_and_no_te() {
+fn no_clock_means_no_scan_and_no_te() {
     let dev = tft();
     assert!(!dev.is_lazy(), "never registered with the scheduler");
     start_te(&dev, 0x0f);
     assert_eq!(dev.next_event_tick(), None);
     assert_eq!(dev.te(), Level::Low);
-    let id = WireId(1);
-    let wire = crate::core::wire::Wire::builder().source(id).build_shared();
-    assert!(
-        dev.connect(pin::TE, WireSource::new(wire, id)).is_err(),
-        "a `te` that could never move is refused"
-    );
-    assert_eq!(dev.registers().tearing, Some(0x00));
+    assert_eq!(dev.registers().tearing, Some(0x00), "still recorded");
 }
 
 #[test]
@@ -1266,74 +1406,110 @@ fn an_st7735_discards_what_would_be_an_st7789s_frame_rate() {
     assert_eq!(dev.registers().porch, Registers::new().porch);
 }
 
-#[test]
-fn a_snapshot_mid_pulse_resumes_the_same_edges() {
-    let (dev, log) = clocked(&[]);
-    start_te(&dev, 0x0f);
-    send(&dev, PORCTRL, &[0x10, 0x08]);
-    dev.advance_to(OSC_HZ / 3);
-    // Into a porch, so the snapshot holds a high pin.
-    while dev.te() == Level::Low {
-        let at = dev.current_tick() + 490;
-        dev.advance_to(at);
-    }
-    let (other, other_log) = clocked(&[]);
-    restore(&other, &saved(&dev));
-    assert_eq!(saved(&other), saved(&dev));
-    assert_eq!(other.te(), Level::High);
-    assert_eq!(other.next_event_tick(), dev.next_event_tick());
-    assert_eq!(other.current_tick(), dev.current_tick());
+/// The size of the v3 tail [`write_scan_tail`] appends.
+const V3_TAIL: usize = 1 + 1 + 1 + 1 + 2 + 5 * 8 + 1 + 2 + 1 + 8;
 
-    let from = log.edges.lock().len();
-    // What `load` drove is the restored level, not an edge of the frame clock.
-    other_log.edges.lock().clear();
-    dev.advance_to(2 * OSC_HZ);
-    other.advance_to(2 * OSC_HZ);
-    let ours = log.edges.lock()[from..].to_vec();
-    let theirs = other_log.edges.lock().clone();
-    assert!(!ours.is_empty());
-    assert_eq!(ours, theirs);
-    assert_eq!(saved(&other), saved(&dev));
+/// `dev`'s chunk with its v3 tail cut off: the v1 body.
+fn v1_body(dev: &St77xx) -> alloc::vec::Vec<u8> {
+    let bytes = saved(dev);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("tft", ST77XX_CLASS.name, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    let mut r = chunk.reader();
+    let all = r.take(r.remaining()).unwrap().to_vec();
+    all[..all.len() - V3_TAIL].to_vec()
 }
 
-#[test]
-fn a_v1_snapshot_loads_and_an_awake_part_starts_its_frame_clock() {
-    let dev = tft();
-    wake(&dev);
-    send(&dev, TEON, &[0x00]);
-    // v1 is v2 without the 41 bytes of frame clock v2 appends.
-    let body = {
-        let bytes = saved(&dev);
-        let reader = StateReader::new(&bytes).unwrap();
-        let chunk = reader
-            .load("tft", ST77XX_CLASS.name, STATE_VERSION, &Migrations::new())
-            .unwrap();
-        let mut r = chunk.reader();
-        let all = r.take(r.remaining()).unwrap().to_vec();
-        all[..all.len() - 41].to_vec()
-    };
+/// A snapshot holding `body` as a chunk of `version`, loaded into `into`
+/// through the class's own migrations.
+fn load_old(into: &St77xx, version: u32, body: &[u8]) {
     let mut shape = MachineShape::new();
     shape.add_device("tft", ST77XX_CLASS.name).unwrap();
     let mut w = StateWriter::new(shape);
     {
-        let mut chunk = w.chunk("tft", ST77XX_CLASS.name, 1).unwrap();
-        chunk.write_all(&body).unwrap();
+        let mut chunk = w.chunk("tft", ST77XX_CLASS.name, version).unwrap();
+        chunk.write_all(body).unwrap();
     }
     let bytes = w.to_vec().unwrap();
-
     let mut table = Migrations::new();
     migrations(&mut table).unwrap();
-    let other = tft();
-    other.shared.clocked.store(true, Ordering::Relaxed);
     let reader = StateReader::new(&bytes).unwrap();
     let chunk = reader
         .load("tft", ST77XX_CLASS.name, STATE_VERSION, &table)
         .unwrap();
-    other.load(&mut chunk.reader()).unwrap();
+    into.load(&mut chunk.reader()).unwrap();
+}
+
+#[test]
+fn a_v1_snapshot_loads_and_an_awake_part_starts_its_scan() {
+    let dev = tft();
+    wake(&dev);
+    send(&dev, TEON, &[0x00]);
+    let (other, _log) = clocked(&[]);
+    load_old(&other, 1, &v1_body(&dev));
     assert_eq!(other.registers(), dev.registers());
-    assert_eq!(
-        other.next_event_tick(),
-        Some(320 * 490),
-        "awake with TEON: the clock starts at the restored tick"
+    // Awake with TEON: a frame starts at the restored tick, blanking first.
+    assert_eq!(other.te(), Level::High);
+    assert_eq!(other.next_event_tick(), Some(PORCH * LINE));
+    let again = build(&[]);
+    again.shared.te_enabled.store(true, Ordering::Relaxed);
+    restore(&again, &saved(&other));
+    assert_eq!(saved(&again), saved(&other), "and it saves as v3");
+}
+
+#[test]
+fn a_v2_snapshot_keeps_its_rate_its_tick_and_teon() {
+    let dev = tft();
+    wake(&dev);
+    send(&dev, TEON, &[0x00]);
+    let mut body = v1_body(&dev);
+    // v2's tail: FRCTRL2, PORCTRL's five bytes, the domain tick, then a
+    // frame clock (running, anchor, rise, fall, blank) and the level.
+    let tick = 5_000_000u64;
+    body.write_u8(0x05).unwrap();
+    for byte in [0x10, 0x08, 0x00, 0x33, 0x33] {
+        body.write_u8(byte).unwrap();
+    }
+    body.write_u64(tick).unwrap();
+    body.write_bool(true).unwrap();
+    body.write_u64(1234).unwrap();
+    body.write_u64(99_000).unwrap();
+    body.write_u64(99_500).unwrap();
+    body.write_bool(false).unwrap();
+    body.write_bool(false).unwrap();
+
+    let (other, log) = clocked(&[]);
+    load_old(&other, 2, &body);
+    let regs = other.registers();
+    assert_eq!(regs.frame_rate, 0x05);
+    assert_eq!(regs.porch, (0x10, 0x08));
+    assert_eq!(regs.tearing, Some(0x00));
+    assert_eq!(other.current_tick(), tick);
+    // The scan restarts at the restored tick with its blanking.
+    let line = 250 + 16 * 5;
+    assert_eq!(other.te(), Level::High);
+    assert_eq!(other.next_event_tick(), Some(tick + 0x18 * line));
+    other.advance_to(tick + 2 * line * (320 + 0x18));
+    assert_eq!(log.rises().last(), Some(&(tick + 2 * line * (320 + 0x18))));
+}
+
+#[test]
+fn a_v2_chunk_too_short_for_its_tail_is_refused() {
+    let mut shape = MachineShape::new();
+    shape.add_device("tft", ST77XX_CLASS.name).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("tft", ST77XX_CLASS.name, 2).unwrap();
+        chunk.write_all(&[0u8; 8]).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let mut table = Migrations::new();
+    migrations(&mut table).unwrap();
+    let reader = StateReader::new(&bytes).unwrap();
+    assert!(
+        reader
+            .load("tft", ST77XX_CLASS.name, STATE_VERSION, &table)
+            .is_err()
     );
 }
