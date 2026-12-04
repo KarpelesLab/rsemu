@@ -25,15 +25,24 @@
 //! | `1111_1011` | the next mode byte addresses register space B |
 //! | `1111_1100` | the next byte addresses a test register |
 //!
-//! The register address moves on after every byte read or written and wraps
-//! from `0x3F` to `0x00` within its space. A new write transfer starts in
-//! space A again.
+//! The byte after `1111_1100` is, by the data sheet, a Register Read or
+//! Register Write mode byte (§4.4.17); the model takes its low six bits as the
+//! test register address and lets the I²C direction decide the rest.
+//!
+//! The register address, test registers included, moves on after every byte
+//! read or written and wraps from `0x3F` to `0x00` within its space. Space B
+//! stays selected until the STOP, across a repeated start (§4.3.4); a mode
+//! byte after a write-direction START or repeated start is read afresh.
 //!
 //! # Registers
 //!
-//! By the data sheet's register names. Every register not listed is plain
-//! storage that reads back as written; that is all of space B but the
-//! Regulator Display, and all of the test registers.
+//! By the data sheet's register names. A register of type R in Table 17 or 18
+//! takes no write, and a space-B address Table 18 does not list reads `0x00`
+//! and takes no write (§4.3.3: "If the register on the defined address does
+//! not exist or it is a read only register no write is performed"). Every
+//! other register not listed below is plain storage that reads back as
+//! written, as are all the test registers. The debug [`peek`](I2cSlave::peek)
+//! shows the next byte a read would return and clears nothing.
 //!
 //! | Space | Register | Here |
 //! | --- | --- | --- |
@@ -41,9 +50,10 @@
 //! | A | `0x16`–`0x19` interrupt masks | storage; a set bit keeps its interrupt off the pin |
 //! | A | `0x1A`–`0x1D` interrupts | read-only, each cleared by being read |
 //! | A | `0x25` A/D Converter Output | read-only: the last measurement |
+//! | A | `0x2C` Regulator Voltage Control | storage; bit 7 `reg_s` refuses Adjust Regulators |
 //! | A | `0x31` Auxiliary Display | read-only: bit 4 `osc_ok` |
 //! | A | `0x3F` IC Identity | read-only: the `identity` property |
-//! | B | `0x2C` Regulator Display | the high nibble is set by Adjust Regulators |
+//! | B | `0x2C` Regulator Display | read-only: the high nibble is set by Adjust Regulators |
 //!
 //! **The reset values are not modelled.** Every register but IC Identity
 //! reads `0x00` out of reset and after Set Default, where the part has its
@@ -67,28 +77,82 @@
 //!
 //! | Command | Here |
 //! | --- | --- |
-//! | `0xC1` Set Default | both register spaces to their reset state |
-//! | `0xC2` Stop All Activities | accepted: there is nothing to stop |
+//! | `0xC0`, `0xC1` Set Default | both register spaces to their reset state |
+//! | `0xC2`, `0xC3` Stop All Activities | accepted: there is nothing to stop |
 //! | `0xCD` Go to Sense | accepted: there is no field to sense |
-//! | `0xD6` Adjust Regulators | Regulator Display from `vdd-mv`, then `I_dct` |
+//! | `0xD6` Adjust Regulators | Regulator Display from `vdd-mv`, then `I_dct`; nothing while `reg_s` is set |
 //! | `0xDF` Measure Power Supply | A/D Converter Output from `vdd-mv`, then `I_dct` |
 //! | other | accepted, and does nothing |
 //!
 //! Both measurements finish at once. Measure Power Supply reports the supply
 //! at 23.4 mV a step, saturating at `0xFF`. Adjust Regulators reports the
 //! regulated voltage, 250 mV under the supply, as 2.4 V plus 0.1 V a step in
-//! the high nibble, clamped to `0`–`15`; that is the encoding of the 3.3 V
-//! supply range, and it is used whatever `vdd-mv` is.
+//! the high nibble, clamped to `0`–`15`, whatever `vdd-mv` is. That is not
+//! Table 92's encoding; see the known differences below.
 //!
 //! # Sources
 //!
-//! ST's ST25R3916 data sheet (DS12484): the I²C interface's mode bytes, and
-//! the register and direct command names used above. The rest was modelled
-//! from the sequence a driver for the part issues and what it requires back,
-//! and no data sheet table was consulted for it: the identity it accepts
-//! (`0b00101xxx`), `osc_ok` and `I_osc` following `en`, the interrupt
-//! registers clearing on read, `I_dct` after the two measurements, and the
-//! two step sizes, which are the ones the driver converts the results with.
+//! ST's ST25R3916 data sheet, DS12484 Rev 8 (May 2023): the I²C interface's
+//! mode bytes, and the register and direct command names used above. The
+//! rest was first modelled from the sequence a driver for the part issues and
+//! what it requires back, and has since been checked against that revision.
+//! It agrees on:
+//!
+//! - the mode bytes: Table 11, §4.3.4 and Figures 20 to 26, with `0xFB` and
+//!   `0xFC` as the Register Space-B Access and Test Access commands of
+//!   Table 13, and the address `0x50` (§4.3.4);
+//! - the register map and which registers are read-only: Tables 17 and 18 and
+//!   §4.5.1 to §4.5.80;
+//! - IC Identity (§4.5.80, Table 117): type `0b00101` is the ST25R3916/7, and
+//!   the default `0x2A` carries revision code `0b010`, which the data sheet
+//!   calls rev 3.1;
+//! - `en` (Operation Control bit 7, Table 21), `osc_ok` (Auxiliary Display
+//!   bit 4, Table 98) and `I_osc` (Main Interrupt bit 7, Table 62);
+//! - `I_dct` (Timer and NFC Interrupt bit 7, Table 63) after Measure Power
+//!   Supply and Adjust Regulators, which Table 13 marks as interrupting on
+//!   termination, and none after Set Default (§4.4.1);
+//! - the interrupt registers clearing on read, the active-high `irq` pin, a
+//!   masked interrupt still recorded, and unmasking a pending one raising the
+//!   pin (§4.3.1, Tables 58 to 63); Set Default clearing them (§4.3.1, §4.4.1);
+//! - Measure Power Supply's 23.4 mV a step (§4.4.16) of VDD, `mpsv` `0b000`
+//!   (Table 90); Adjust Regulators setting VDD_RF 250 mV under the supply
+//!   (§4.4.10);
+//! - an empty FIFO reading `0x00` (§4.3.1, "FIFO water level and FIFO status
+//!   registers").
+//!
+//! # Known differences from the data sheet
+//!
+//! Where the data sheet and the model part, the model keeps what the driver
+//! it was built against requires:
+//!
+//! - **Regulator Display encoding.** Table 92 gives the 3.3 V mode codes as
+//!   `0b0101` for 2.4 V up to `0b1111` for 3.4 V, 0.1 V a step, with codes
+//!   below `0b0101` unused. The model encodes 2.4 V as code `0`: 3.3 V of
+//!   supply reports `0x60`, where Table 92 would put 3.05 V between `0xB0`
+//!   (3.0 V) and `0xC0` (3.1 V). The 5 V mode column is not modelled at all.
+//! - **Set Default and Operation Control.** Table 21's footnote says
+//!   Operation Control takes its default "at power-up only", so Set Default
+//!   would leave `en`, and the oscillator, running. The model clears it, and
+//!   `osc_ok` with it.
+//! - **Stop All Activities** clears the interrupt registers and the `irq` line
+//!   (§4.4.2). The model leaves them.
+//! - **The `en` requirement.** Table 13 accepts Measure Power Supply and
+//!   Adjust Regulators only with `en` set; the model runs them whatever `en`
+//!   is.
+//! - **Measure Power Supply's source.** `mpsv` (Table 90) can select VDD_A,
+//!   VDD_D, VDD_RF or VDD_AM; the model always measures `vdd-mv`.
+//! - **The other measurements.** Measure Amplitude, Measure Phase, Calibrate
+//!   Capacitive Sensor and Measure Capacitance terminate with `I_dct` on the
+//!   part (Table 13); the model does nothing for them, as there is no RF or
+//!   sensor side to measure.
+//! - **Command chaining.** Table 13 and Figure 19 let a host follow a
+//!   chainable direct command with another mode byte in the same transfer;
+//!   the model ignores the bytes after any command but `0xFB` and `0xFC`.
+//! - **A read with no mode byte** returns `0xFF` then a register dump from
+//!   `0x01` (§4.3.4, Figure 27). The model's read carries on with the mode of
+//!   the write before it.
+//! - **Reset values** (above): the part's defaults are in §4.5's register
+//!   tables.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -118,7 +182,7 @@ pub const IRQ_PIN: &str = "irq";
 pub const DEFAULT_ADDRESS: u8 = 0x50;
 
 /// IC Identity as the model answers it by default: type `0b00101`, the
-/// ST25R3916, revision 2.
+/// ST25R3916, revision code `0b010` (rev 3.1 in DS12484 Rev 8, Table 117).
 pub const DEFAULT_IDENTITY: u8 = 0x2a;
 
 /// The supply the part measures by default, in millivolts.
@@ -146,13 +210,32 @@ const AUX_OSC_OK: u8 = 0x10;
 const REG_IDENTITY: usize = 0x3f;
 /// Regulator Display, in space B.
 const REG_B_REGULATOR_DISPLAY: usize = 0x2c;
+/// Regulator Voltage Control, in space A, and its `reg_s` bit.
+const REG_REGULATOR_CONTROL: usize = 0x2c;
+const REG_S: u8 = 0x80;
+
+/// The space-A registers a host cannot write (DS12484 Rev 8, Table 17 and the
+/// register descriptions in §4.5: every one of type R). The four interrupt
+/// registers are among them.
+const RO_A: [usize; 20] = [
+    0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x24, 0x25, 0x2d, 0x2e, 0x30, 0x31, 0x35, 0x36,
+    0x39, 0x3a, 0x3d, 0x3e,
+];
+/// The space-B registers a host can write (DS12484 Rev 8, Table 18 less its
+/// two display registers, `0x2B` and `0x2C`). The rest of space B is not
+/// there: it reads `0x00` and takes no write (§4.3.3, §4.3.4).
+const RW_B: [usize; 14] = [
+    0x05, 0x06, 0x0b, 0x0c, 0x0d, 0x0f, 0x15, 0x28, 0x29, 0x2a, 0x30, 0x31, 0x32, 0x33,
+];
 
 /// Mode byte: the next one addresses space B.
 const MODE_SPACE_B: u8 = 0xfb;
 /// Mode byte: the next byte addresses a test register.
 const MODE_TEST: u8 = 0xfc;
 
+/// Set Default answers to two codes, `0xC0` and `0xC1` (Table 13).
 const CMD_SET_DEFAULT: u8 = 0xc1;
+const CMD_SET_DEFAULT_ALT: u8 = 0xc0;
 const CMD_ADJUST_REGULATORS: u8 = 0xd6;
 const CMD_MEASURE_VDD: u8 = 0xdf;
 
@@ -222,13 +305,17 @@ impl State {
 
     fn write_reg(&mut self, b: bool, reg: usize, v: u8) {
         if b {
-            self.regs[1][reg] = v;
+            if RW_B.contains(&reg) {
+                self.regs[1][reg] = v;
+            }
             return;
         }
         match reg {
-            // Read-only.
-            REG_IDENTITY | REG_AD_RESULT | REG_AUX_DISPLAY => {}
-            r if (REG_IRQ..REG_IRQ + 4).contains(&r) => {}
+            // Read-only: "If the register on the defined address does not
+            // exist or it is a read only register no write is performed"
+            // (§4.3.3, which §4.3.4 refers I²C register writes to).
+            REG_IDENTITY => {}
+            r if RO_A.contains(&r) => {}
             REG_OP_CONTROL => {
                 let was = self.regs[0][reg];
                 self.regs[0][reg] = v;
@@ -245,12 +332,15 @@ impl State {
 
     fn command(&mut self, cmd: u8, config: Config) {
         match cmd {
-            CMD_SET_DEFAULT => self.set_default(config),
+            CMD_SET_DEFAULT | CMD_SET_DEFAULT_ALT => self.set_default(config),
             CMD_MEASURE_VDD => {
                 // 23.4 mV a step.
                 self.regs[0][REG_AD_RESULT] = (config.vdd_mv * 10 / 234).min(255) as u8;
                 self.raise(IRQ_DCT);
             }
+            // "not accepted if external definition of the regulated voltage
+            // is selected" (§4.4.10): no adjustment and no `I_dct`.
+            CMD_ADJUST_REGULATORS if self.regs[0][REG_REGULATOR_CONTROL] & REG_S != 0 => {}
             CMD_ADJUST_REGULATORS => {
                 // 2.4 V plus 0.1 V a step, 250 mV under the supply.
                 let step = (config.vdd_mv.saturating_sub(250 + 2400) / 100).min(15) as u8;
@@ -279,7 +369,12 @@ impl State {
                 };
             }
             Mode::TestSelect => self.mode = Mode::Test { reg: byte & 0x3f },
-            Mode::Test { reg } => self.test[reg as usize] = byte,
+            Mode::Test { reg } => {
+                self.test[reg as usize] = byte;
+                self.mode = Mode::Test {
+                    reg: (reg + 1) & 0x3f,
+                };
+            }
             Mode::Reg { b, reg } => {
                 self.write_reg(b, reg as usize, byte);
                 self.mode = Mode::Reg {
@@ -303,14 +398,23 @@ impl State {
 
     /// The byte [`read`](Self::read) gave has gone out.
     fn read_done(&mut self) {
-        if let Mode::Reg { b, reg } = self.mode {
-            if !b && (REG_IRQ..REG_IRQ + 4).contains(&(reg as usize)) {
-                self.regs[0][reg as usize] = 0;
+        match self.mode {
+            Mode::Reg { b, reg } => {
+                if !b && (REG_IRQ..REG_IRQ + 4).contains(&(reg as usize)) {
+                    self.regs[0][reg as usize] = 0;
+                }
+                self.mode = Mode::Reg {
+                    b,
+                    reg: (reg + 1) & 0x3f,
+                };
             }
-            self.mode = Mode::Reg {
-                b,
-                reg: (reg + 1) & 0x3f,
-            };
+            // Test registers auto-increment too (§4.4.17).
+            Mode::Test { reg } => {
+                self.mode = Mode::Test {
+                    reg: (reg + 1) & 0x3f,
+                };
+            }
+            _ => {}
         }
     }
 }
@@ -346,10 +450,10 @@ impl I2cSlave for Target {
             return Ack::Nack;
         }
         // A read keeps the mode the write before its repeated start chose.
+        // Space B stays selected across a repeated start, "until an I2C Stop
+        // Condition is received" (§4.3.4).
         if dir == Direction::Write {
-            let mut s = self.state.lock();
-            s.mode = Mode::Idle;
-            s.space_b = false;
+            self.state.lock().mode = Mode::Idle;
         }
         Ack::Ack
     }
@@ -369,7 +473,15 @@ impl I2cSlave for Target {
         self.drive();
     }
 
-    fn stop(&self) {}
+    fn stop(&self) {
+        self.state.lock().space_b = false;
+    }
+
+    fn peek(&self) -> u8 {
+        // `read` has no side effect: the clear-on-read and the address
+        // increment both wait for `read_ack`.
+        self.state.lock().read()
+    }
 }
 
 /// The reader.
@@ -682,8 +794,9 @@ mod tests {
     #[test]
     fn the_register_address_wraps_within_its_space() {
         let d = dev();
-        write(&d, &[0x3e, 0x11, 0xff, 0x22]);
-        assert_eq!(d.register(false, 0x3e), 0x11);
+        write(&d, &[0x3c, 0x11, 0x77, 0x77, 0xff, 0x22]);
+        assert_eq!(d.register(false, 0x3c), 0x11);
+        assert_eq!(d.register(false, 0x3d), 0x00, "a display register stays");
         assert_eq!(d.register(false, 0x3f), 0x2a, "the identity stays");
         assert_eq!(d.register(false, 0x00), 0x22);
         assert_eq!(read(&d, &[0x40 | 0x3f], 2), [0x2a, 0x22]);
@@ -866,6 +979,95 @@ mod tests {
         write(&d, &[0xfc, 0x04, 0x10]);
         d.reset(ResetKind::Cold);
         assert_eq!(*d.target.state.lock(), State::new(d.target.config));
+        assert!(!d.interrupting());
+    }
+
+    #[test]
+    fn set_default_answers_to_c0_as_well() {
+        // DS12484 Rev 8, Table 13: "C0, C1 Set default".
+        let d = dev();
+        write(&d, &[0x05, 0x44]);
+        write(&d, &[0x02, 0x80]);
+        write(&d, &[0xc0]);
+        assert_eq!(d.register(false, 0x05), 0);
+        assert!(!d.interrupting());
+        assert_eq!(d.register(false, 0x3f), 0x2a);
+    }
+
+    #[test]
+    fn display_registers_and_absent_space_b_registers_take_no_write() {
+        // §4.3.3: "If the register on the defined address does not exist or
+        // it is a read only register no write is performed."
+        let d = dev();
+        write(&d, &[0x1e, 0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(read(&d, &[0x40 | 0x1e], 4), [0, 0, 0, 0]);
+        write(&d, &[0x22, 0x12, 0x34]);
+        assert_eq!(read(&d, &[0x40 | 0x22], 2), [0x12, 0x34], "RW");
+        // Space B: 0x2B and 0x2C are display registers, 0x00 is not there.
+        write(&d, &[0xd6]);
+        write(&d, &[0xfb, 0x2b, 0x55, 0x55]);
+        write(&d, &[0xfb, 0x00, 0x66]);
+        assert_eq!(read(&d, &[0xfb, 0x40 | 0x2b], 2), [0x00, 0x60]);
+        assert_eq!(read(&d, &[0xfb, 0x40], 1), [0x00]);
+        write(&d, &[0xfb, 0x33, 0x77]);
+        assert_eq!(read(&d, &[0xfb, 0x40 | 0x33], 1), [0x77], "RW");
+    }
+
+    #[test]
+    fn the_test_registers_auto_increment() {
+        // §4.4.17: read/write access to test registers "using auto increment".
+        let d = dev();
+        write(&d, &[0xfc, 0x01, 0x40, 0x07]);
+        assert_eq!(read(&d, &[0xfc, 0x41], 2), [0x40, 0x07]);
+        write(&d, &[0xfc, 0x3f, 0x11, 0x22]);
+        assert_eq!(read(&d, &[0xfc, 0x7f], 2), [0x11, 0x22], "wraps");
+    }
+
+    #[test]
+    fn space_b_lasts_until_the_stop_not_the_repeated_start() {
+        // §4.3.4: "Access to register space-B remains active until an I2C
+        // Stop Condition is received."
+        let d = dev();
+        let t = &d.target;
+        t.address(A, Direction::Write);
+        t.write(0xfb);
+        t.address(A, Direction::Write);
+        t.write(0x05);
+        t.write(0x5a);
+        t.stop();
+        assert_eq!((d.register(true, 5), d.register(false, 5)), (0x5a, 0));
+        write(&d, &[0x05, 0xa5]);
+        assert_eq!((d.register(true, 5), d.register(false, 5)), (0x5a, 0xa5));
+    }
+
+    #[test]
+    fn adjust_regulators_is_refused_while_reg_s_is_set() {
+        // §4.4.10: "not accepted if ... bit reg_s is set to 1".
+        let d = dev();
+        write(&d, &[0x2c, 0x80]);
+        write(&d, &[0xd6]);
+        assert_eq!(d.register(true, 0x2c), 0);
+        assert!(!d.interrupting());
+        write(&d, &[0x2c, 0x00]);
+        write(&d, &[0xd6]);
+        assert_eq!(d.register(true, 0x2c), 0x60);
+        assert!(d.interrupting());
+    }
+
+    #[test]
+    fn a_debug_peek_shows_the_byte_and_clears_nothing() {
+        let d = dev();
+        write(&d, &[0x02, 0x80]);
+        let t = &d.target;
+        t.address(A, Direction::Write);
+        t.write(0x40 | 0x1a);
+        t.address(A, Direction::Read);
+        assert_eq!(t.peek(), 0x80);
+        assert_eq!(t.peek(), 0x80, "not advanced");
+        assert!(d.interrupting(), "not cleared");
+        assert_eq!(t.read(), 0x80);
+        t.read_ack(Ack::Nack);
+        t.stop();
         assert!(!d.interrupting());
     }
 
