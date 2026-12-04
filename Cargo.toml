@@ -233,6 +233,7 @@ full = [
     "dev-i2c-regfile",
     "dev-ak77xx",
     "dev-bu21023",
+    "dev-ft6x06",
     "dev-rx8581",
     "dev-stc3115",
     "dev-st21nfc",
@@ -1727,6 +1728,20 @@ dev-ak77xx = ["bus-i2c"]
 # handshake, and one active-low interrupt per sample, fed by the host pointer.
 # The navi's touch panel. `no_std + alloc`, no dependencies beyond the I2C bus.
 dev-bu21023 = ["bus-i2c"]
+
+# A FocalTech FT6206/FT6236/FT6336-class capacitive touch controller on I2C
+# (src/dev/ft6x06.rs, `focaltech.ft6x06`): the working-mode register map at
+# address 0x38, two touch points with press-down/contact/lift-up event flags,
+# IDs and weights, the chip ID as a property, and `/INT` as a wire -- pulsed per
+# report in trigger mode, held while touched in polling mode. Reports come on a
+# grid of PERIODACTIVE periods in virtual time (a lazily advanced device). Touch
+# arrives through a named host object on the record/replay seam (`touch:<name>`)
+# with a swap/mirror mounting transform, so a scripted test can tap and a replay
+# taps at the same instant; `host::input` maps the pointer onto it. The small-TFT
+# panel behind the Trezor Model T class of devices. Written from FocalTech's
+# FT6x06 datasheet and its CTPM application note. `no_std + alloc`, no `unsafe`,
+# no dependencies beyond the I2C bus.
+dev-ft6x06 = ["bus-i2c"]
 
 # An Epson RX-8581 real-time clock on I2C (src/dev/rx8581.rs, `epson.rx8581`):
 # the BCD calendar counting on its own 32.768 kHz crystal from a `time`

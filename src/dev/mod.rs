@@ -312,6 +312,10 @@ pub mod ak77xx;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bu21023")))]
 pub mod bu21023;
 
+#[cfg(feature = "dev-ft6x06")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-ft6x06")))]
+pub mod ft6x06;
+
 #[cfg(feature = "dev-rx8581")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-rx8581")))]
 pub mod rx8581;

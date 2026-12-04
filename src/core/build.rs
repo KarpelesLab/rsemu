@@ -116,6 +116,7 @@ features! {
     "dev-i2c-regfile",
     "dev-ak77xx",
     "dev-bu21023",
+    "dev-ft6x06",
     "dev-rx8581",
     "dev-stc3115",
     "dev-st21nfc",

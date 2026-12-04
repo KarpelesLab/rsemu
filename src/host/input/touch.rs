@@ -1,21 +1,33 @@
 //! A touch screen driven by the host pointer: the left button is the finger.
 //!
-//! The navi's panel is a resistive touch controller (`rohm.bu21023`); a
-//! frontend's absolute pointer maps straight onto it, so pressing the button
-//! is touching the screen there, dragging is a move, and letting go lifts the
-//! finger. The device scales pixels to its own range.
+//! A frontend's absolute pointer maps straight onto a touch panel, so pressing
+//! the button is touching the screen there, dragging is a move, and letting go
+//! lifts the finger. Two controllers take it:
+//!
+//! * the navi's resistive `rohm.bu21023` ([`TouchSink`]), which scales pixels
+//!   to its own range;
+//! * a capacitive `focaltech.ft6x06` ([`PanelSink`]), whose named touch port
+//!   takes display pixels and applies the panel's mounting transform itself.
+//!
+//! Either way the pointer event was recorded on the frontend's own channel
+//! before it got here, so this is downstream of the seam and a replay comes
+//! back through the same translation.
 
+#[cfg(feature = "dev-bu21023")]
 use alloc::sync::Arc;
 
 use super::{InputEvent, InputSink};
+#[cfg(feature = "dev-bu21023")]
 use crate::dev::bu21023::Bu21023;
 
 /// Delivers pointer events to a touch controller.
+#[cfg(feature = "dev-bu21023")]
 #[derive(Debug)]
 pub struct TouchSink {
     panel: Arc<Bu21023>,
 }
 
+#[cfg(feature = "dev-bu21023")]
 impl TouchSink {
     /// Drive `panel`.
     #[must_use]
@@ -30,6 +42,7 @@ impl TouchSink {
     }
 }
 
+#[cfg(feature = "dev-bu21023")]
 impl InputSink for TouchSink {
     fn deliver(&self, event: InputEvent) {
         let InputEvent::Pointer { x, y, buttons } = event else {
@@ -40,6 +53,7 @@ impl InputSink for TouchSink {
 }
 
 /// Finding the touch controller a build constructed.
+#[cfg(feature = "dev-bu21023")]
 pub mod capture {
     use alloc::sync::Arc;
 
@@ -82,5 +96,80 @@ pub mod capture {
             .ok()
             .flatten()?
             .take()
+    }
+}
+
+/// Delivers pointer events to an FT6x06's touch port, as finger 0.
+///
+/// Pressing the left button puts the finger down at the pointer, moving with
+/// it held moves the finger, and letting go lifts it there. A move with the
+/// button up is hovering, which a capacitive panel does not see.
+#[cfg(feature = "dev-ft6x06")]
+#[derive(Debug)]
+pub struct PanelSink {
+    panel: alloc::sync::Arc<crate::dev::ft6x06::Panel>,
+}
+
+#[cfg(feature = "dev-ft6x06")]
+impl PanelSink {
+    /// Drive `panel`.
+    #[must_use]
+    pub fn new(panel: alloc::sync::Arc<crate::dev::ft6x06::Panel>) -> PanelSink {
+        PanelSink { panel }
+    }
+
+    /// Drive the first touch port this build opened, if it has one.
+    #[must_use]
+    pub fn open(hosts: &crate::core::hosts::HostObjects) -> Option<PanelSink> {
+        use crate::dev::ft6x06::touch;
+        let name = touch::names(hosts).into_iter().next()?;
+        let panel = touch::get(hosts, &name).ok().flatten()?;
+        Some(PanelSink::new(panel))
+    }
+}
+
+#[cfg(feature = "dev-ft6x06")]
+impl InputSink for PanelSink {
+    fn deliver(&self, event: InputEvent) {
+        let InputEvent::Pointer { x, y, buttons } = event else {
+            return;
+        };
+        // A framebuffer is far smaller than 65536 pixels a side; anything
+        // bigger is clamped to the panel's span by the transform anyway.
+        let x = u16::try_from(x).unwrap_or(u16::MAX);
+        let y = u16::try_from(y).unwrap_or(u16::MAX);
+        self.panel.set(0, buttons & 1 != 0, x, y);
+    }
+}
+
+#[cfg(all(test, feature = "dev-ft6x06"))]
+mod tests {
+    use super::*;
+    use crate::core::hosts::HostObjects;
+    use crate::dev::ft6x06::touch;
+
+    #[test]
+    fn the_left_button_is_the_finger() {
+        let hosts = HostObjects::new();
+        let panel = touch::open(&hosts, "touch").unwrap();
+        let sink = PanelSink::open(&hosts).expect("a touch port is open");
+        sink.deliver(InputEvent::Pointer {
+            x: 3,
+            y: 4,
+            buttons: 0,
+        });
+        assert_eq!(panel.contact(0), None, "hovering");
+        sink.deliver(InputEvent::Pointer {
+            x: 3,
+            y: 4,
+            buttons: 1,
+        });
+        assert_eq!(panel.contact(0), Some((3, 4)));
+        sink.deliver(InputEvent::Pointer {
+            x: 9,
+            y: 4,
+            buttons: 0,
+        });
+        assert_eq!(panel.contact(0), None, "lifted");
     }
 }

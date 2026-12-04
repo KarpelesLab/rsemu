@@ -1473,6 +1473,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::ak77xx::register(&mut reg)?;
     #[cfg(feature = "dev-bu21023")]
     crate::dev::bu21023::register(&mut reg)?;
+    #[cfg(feature = "dev-ft6x06")]
+    crate::dev::ft6x06::register(&mut reg)?;
     #[cfg(feature = "dev-rx8581")]
     crate::dev::rx8581::register(&mut reg)?;
     #[cfg(feature = "dev-stc3115")]
@@ -1687,6 +1689,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::ak77xx::bind(&mut b)?;
     #[cfg(feature = "dev-bu21023")]
     crate::dev::bu21023::bind(&mut b)?;
+    #[cfg(feature = "dev-ft6x06")]
+    crate::dev::ft6x06::bind(&mut b)?;
     #[cfg(feature = "dev-rx8581")]
     crate::dev::rx8581::bind(&mut b)?;
     #[cfg(feature = "dev-stc3115")]
@@ -1920,6 +1924,8 @@ pub fn classes() -> ClassTable {
     table.insert(crate::dev::ak77xx::schema());
     #[cfg(feature = "dev-bu21023")]
     table.insert(crate::dev::bu21023::schema());
+    #[cfg(feature = "dev-ft6x06")]
+    table.insert(crate::dev::ft6x06::schema());
     #[cfg(feature = "dev-rx8581")]
     table.insert(crate::dev::rx8581::schema());
     #[cfg(feature = "dev-stc3115")]

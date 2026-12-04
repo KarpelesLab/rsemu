@@ -2980,6 +2980,12 @@ fn input_sinks(hosts: &HostObjects) -> Vec<Arc<dyn rsemu::host::input::InputSink
     if let Some(touch) = rsemu::host::input::touch::TouchSink::open(hosts) {
         sinks.push(Arc::new(touch));
     }
+    // A capacitive touch panel's port, the same way: finger 0 follows the
+    // pointer while its left button is held.
+    #[cfg(feature = "dev-ft6x06")]
+    if let Some(touch) = rsemu::host::input::touch::PanelSink::open(hosts) {
+        sinks.push(Arc::new(touch));
+    }
     // The navi's buttons, on function keys.
     #[cfg(feature = "dev-navi")]
     if let Some(keys) = rsemu::host::input::navi::NaviKeySink::open(hosts) {
