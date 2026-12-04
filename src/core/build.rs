@@ -113,6 +113,7 @@ features! {
     "dev-ak77xx",
     "dev-bu21023",
     "dev-rx8581",
+    "dev-stc3115",
     "dev-linux-printk",
     "dev-sgx",
     "dev-navi",

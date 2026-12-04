@@ -273,6 +273,10 @@ pub mod bu21023;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-rx8581")))]
 pub mod rx8581;
 
+#[cfg(feature = "dev-stc3115")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stc3115")))]
+pub mod stc3115;
+
 #[cfg(feature = "dev-linux-printk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-linux-printk")))]
 pub mod linux_printk;
