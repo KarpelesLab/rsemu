@@ -613,6 +613,19 @@ pub static STM32U585: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32u585.machine"),
 };
 
+/// The STM32U585AII6Q with TrustZone enabled (`TZEN = 1`): the core has both
+/// security states and boots Secure at `SECBOOTADD0` (`0x0C000000`), every
+/// memory and peripheral answers at its Secure alias too, and GTZC1/GTZC2
+/// gate the securable peripherals and SRAM blocks by security and privilege.
+#[cfg(feature = "machine-stm32u585-tz")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32u585-tz")))]
+pub static STM32U585_TZ: CatalogEntry = CatalogEntry {
+    name: "stm32u585-tz",
+    summary: "STM32U585AII6Q with TrustZone on: Secure boot at 0x0C000000, Secure aliases, GTZC gating peripherals and SRAM",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32u585-tz.machine"),
+};
+
 /// An STM32WB55RG, as on ST's NUCLEO-WB55RG: a Cortex-M4F with its radio
 /// coprocessor modelled as ST's wireless stack behind the IPCC mailbox, so
 /// BLE firmware boots CPU2, builds its GATT database and advertises — with no
@@ -1291,6 +1304,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32U575);
     #[cfg(feature = "machine-stm32u585")]
     out.push(&STM32U585);
+    #[cfg(feature = "machine-stm32u585-tz")]
+    out.push(&STM32U585_TZ);
     #[cfg(feature = "machine-snes")]
     out.push(&SNES_NTSC);
     #[cfg(feature = "machine-snes")]
@@ -3174,6 +3189,16 @@ mod tests {
             ("stm32u575" | "stm32u585", "firmware") => &[
                 0x00, 0x00, 0x03, 0x20, // SP = 0x20030000, the top of SRAM1
                 0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            // With TrustZone on, the core resets Secure through SECBOOTADD0,
+            // the flash's Secure alias, and its stack is SRAM1's Secure alias
+            // (every block of which resets Secure and privileged).
+            // `tests/stm32u5_trustzone.rs` has the programs that do something.
+            #[cfg(feature = "machine-stm32u585-tz")]
+            ("stm32u585-tz", "firmware") => &[
+                0x00, 0x00, 0x03, 0x30, // SP = 0x30030000, SRAM1's Secure top
+                0x09, 0x00, 0x00, 0x0c, // PC = 0x0C000008 | 1
                 0xfe, 0xe7, // b .
             ],
             // The same for a WB, which boots through the alias at zero onto

@@ -1,0 +1,430 @@
+# stm32u585-tz — an STMicroelectronics STM32U585AII6Q with TrustZone enabled.
+#
+#   rsemu run stm32u585-tz --media firmware=secure.bin
+#
+# machines/stm32u585.machine with the TZEN option bit set: the part as a
+# product that runs a Secure boot image leaves it. The Cortex-M33 has the
+# whole Security Extension and resets Secure, through the vector table at
+# SECBOOTADD0 (0x0C000000, the flash's Secure alias, out of the factory; the
+# `boot` parameter moves it). Flash, SRAM and peripherals answer at both of
+# their aliases, and the global TrustZone controller decides who reaches
+# what.
+#
+# Generated, with its siblings, by scripts/gen-stm32u5-machines.py. Edit the
+# script, not this file.
+#
+# Sources: ST **RM0456** Rev 7 — §2.2 (TrustZone, Tables 3–5), §2.3 (the
+# memory map), §3.5 (the IDAU/SAU split), §5 (GTZC) — and ST's CMSIS
+# `stm32u585xx.h` (Apache-2.0) for the `*_BASE_NS`/`*_BASE_S` addresses and
+# `IRQn_Type`; Arm DDI 0553 for the Security Extension. No emulator, HAL or
+# TF-M source was consulted (ROADMAP.md §1). docs/platforms/stm32u5.md has
+# the full account.
+#
+# ---------------------------------------------------------------------------
+# What is different from machines/stm32u585.machine
+# ---------------------------------------------------------------------------
+#
+# * **The core** is `security = "trustzone"` with eight SAU regions and the
+#   STM32U5 IDAU (`idau = "stm32u5"`): 0x0C000000-0x0FFFFFFF, 0x30000000-
+#   0x3FFFFFFF and 0x50000000-0x5FFFFFFF are Non-secure-callable, everything
+#   else Non-secure, and the SAU — fully Secure out of reset — decides the
+#   rest (RM0456 Tables 3 and 8). Every access carries the security state
+#   and privilege it was made with.
+# * **The Secure aliases are mapped**: flash at 0x0C000000, SRAM at
+#   0x30000000 and 0x38000000, peripherals at 0x50000000. Which alias an
+#   access uses only matters to the core's attribution; the bus behind it is
+#   one bus.
+# * **GTZC1 and GTZC2** (`st.gtzc`) are at 0x40032400 and 0x46023000. Every
+#   securable peripheral modelled here, and SRAM1–4, is mapped through a
+#   gate of theirs rather than directly: a Non-secure access to a peripheral
+#   made Secure in `GTZC_TZSC_SECCFGRx`, or to a Secure SRAM block, reads
+#   zero, is ignored and raises its TZIC flag (and GTZC_IRQn, 8, when
+#   enabled); an unprivileged one to a privileged resource is refused
+#   silently; a fetch that breaks the rules is a bus error. Out of reset
+#   every SRAM block is Secure and privileged (§5.4.6), so the Secure image
+#   has to open what its Non-secure world uses.
+# * **Not modelled**: the TrustZone-aware peripherals' own Secure registers
+#   (GPIO, RCC, PWR, EXTI, the flash interface's SECKEYR/SECCR and watermarks)
+#   — they answer both worlds as on the TZEN = 0 part — and the watermark
+#   controllers' hold on the external memories and the backup SRAM.
+
+machine "stm32u585-tz" {
+  param console = "console"     # USART1 — the ST-LINK virtual COM port
+  param flash   = 2M
+  param seed    = 1
+
+  # The memory map, RM0456 §2.3 and the CMSIS header's *_BASE_NS.
+  param flash-base   = 0x08000000
+  param sram1-base   = 0x20000000   # SRAM1 192K, SRAM2 64K, SRAM3 512K: contiguous
+  param sram4-base   = 0x28000000
+  param apb1-base    = 0x40000000
+  param apb2-base    = 0x40010000
+  param ahb1-base    = 0x40020000
+  param ahb2-base    = 0x42020000
+  param apb3-base    = 0x46000000
+  param ahb3-base    = 0x46020000
+  param dbgmcu-base  = 0xE0044000
+  # SECBOOTADD0's factory value: the flash's Secure alias.
+  param boot         = 0x0C000000
+
+  # The reference oscillator. The Discovery kit fits a 16 MHz HSE crystal;
+  # every internal source is an exact ratio of it (docs/techniques/
+  # clock-control.md, "It does not reparent"). MSIS's 4 MHz is hse / 4.
+  osc hse = 16000000 Hz
+  osc lsi = 32000 Hz
+  # One tick of a USART's domain is one character time: 115200 baud, 10
+  # bits a character. The baud rate the firmware programs is not modelled.
+  osc uartclk = 11520 Hz
+
+  # The clock tree RCC drives, at its reset values: SYSCLK on MSIS, every
+  # prescaler at /1. RCC re-rates these as the firmware reprograms it.
+  object sysclk  "clock" { clock = hse / 4 }
+  object hclk    "clock" { clock = sysclk }
+  object pclk1   "clock" { clock = hclk }
+  object pclk2   "clock" { clock = hclk }
+  object pclk3   "clock" { clock = hclk }
+  object timclk1 "clock" { clock = pclk1 }
+  object timclk2 "clock" { clock = pclk2 }
+
+  space mem { width = 32 }
+
+  object cpu "cpu.arm.v7m" {
+    clock         = hclk
+    space         = mem
+    part          = "cortex-m33f"   # FPv5-SP-D16 and DSP, the U5's configuration
+    priority-bits = 4               # __NVIC_PRIO_BITS
+    security      = "trustzone"     # TZEN = 1
+    idau          = "stm32u5"       # RM0456 Table 3
+    sau-regions   = 8
+    mpu-regions   = 8
+    vtor          = boot            # SECBOOTADD0
+  }
+
+  object eflash "st.flash" {
+    clock   = hse
+    variant = "u5"
+    size    = flash
+    image   = "firmware"
+  }
+  object sram1 "ram" { size = 192K }
+  object sram2 "ram" { size = 64K }
+  object sram3 "ram" { size = 512K }
+  object sram4 "ram" { size = 16K }
+  object bkpsram "ram" { size = 2K }
+
+  object rcc "st.rcc" {
+    clock   = hse
+    variant = "u5"
+    hse     = 16000000
+    sysclk  = "sysclk", hclk = "hclk"
+    pclk1   = "pclk1", pclk2 = "pclk2", pclk3 = "pclk3"
+    timclk1 = "timclk1", timclk2 = "timclk2"
+  }
+  object pwr "st.pwr" { clock = hse, variant = "u5" }
+  object icache "st.icache" { clock = hclk, variant = "icache" }
+  object dcache1 "st.icache" { clock = hclk, variant = "dcache" }
+  # The factory signature in system memory: FLASH_SIZE (which the HAL's
+  # page arithmetic reads), the 96-bit UID (drawn from `seed`) and the
+  # package word, which reads zero: its encoding was not checked against
+  # RM0456 and a guessed code would be worse than an obviously blank one.
+  object devinfo "st.devinfo" {
+    size = 0x2a4, flash-kb = 2048, seed = seed
+    package-offset = 0x0, uid-offset = 0x200, flash-size-offset = 0x2a0
+  }
+  object exti "st.exti" { variant = "u5" }
+  object dbgmcu "st.dbgmcu" { variant = "u5" }
+
+  # GPIO A–I. Out of reset every pin is analog (MODER all ones) except the
+  # debug pins: PA13/PA14 (SWD) and PA15, PB3, PB4 (JTAG) in alternate
+  # function, with their pulls (RM0456 §13.4).
+  object gpioa "st.gpio" { variant = "u5", moder-reset = 0xabffffff, ospeedr-reset = 0x0c000000, pupdr-reset = 0x64000000 }
+  object gpiob "st.gpio" { variant = "u5", moder-reset = 0xfffffebf, ospeedr-reset = 0x000000c0, pupdr-reset = 0x00000100 }
+  object gpioc "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
+  object gpiod "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
+  object gpioe "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
+  object gpiof "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
+  object gpiog "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
+  object gpioh "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
+  object gpioi "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
+
+  # The U(S)ARTs. USART1 is the console: PA9/PA10, the ST-LINK VCP.
+  object usart1  "st.usart" { clock = uartclk, variant = "u5", port = console }
+  object usart2  "st.usart" { clock = uartclk, variant = "u5", port = "usart2" }
+  object usart3  "st.usart" { clock = uartclk, variant = "u5", port = "usart3" }
+  object uart4   "st.usart" { clock = uartclk, variant = "u5", port = "uart4" }
+  object uart5   "st.usart" { clock = uartclk, variant = "u5", port = "uart5" }
+  object lpuart1 "st.usart" { clock = uartclk, variant = "u5", port = "lpuart1", lpuart = true }
+
+  # Timers, all on the U5 register layout (CCR5/CCR6..OR1 at 0x48, DCR/DMAR
+  # at 0x3dc). TIM2 and TIM5 are 32-bit.
+  object tim1  "st.tim" { clock = timclk2, variant = "advanced", layout = "u5", channels = 4 }
+  object tim2  "st.tim" { clock = timclk1, variant = "general", layout = "u5", channels = 4, width = 32 }
+  object tim3  "st.tim" { clock = timclk1, variant = "general", layout = "u5", channels = 4 }
+  object tim4  "st.tim" { clock = timclk1, variant = "general", layout = "u5", channels = 4 }
+  object tim5  "st.tim" { clock = timclk1, variant = "general", layout = "u5", channels = 4, width = 32 }
+  object tim6  "st.tim" { clock = timclk1, variant = "basic", layout = "u5" }
+  object tim7  "st.tim" { clock = timclk1, variant = "basic", layout = "u5" }
+  object tim8  "st.tim" { clock = timclk2, variant = "advanced", layout = "u5", channels = 4 }
+  object tim15 "st.tim" { clock = timclk2, variant = "general", layout = "u5", channels = 2 }
+  object tim16 "st.tim" { clock = timclk2, variant = "general", layout = "u5", channels = 1 }
+  object tim17 "st.tim" { clock = timclk2, variant = "general", layout = "u5", channels = 1 }
+
+  object iwdg "st.iwdg" { clock = lsi, variant = "u5" }
+  # WWDG_CFR.WDGTB is three bits at 13:11 on a U5 (two at 8:7 on an F4).
+  object wwdg "st.wwdg" { clock = pclk1, wdgtb-shift = 11, wdgtb-width = 3 }
+  object crc  "st.crc"  { variant = "u5" }
+  # The RNG runs on HSI48. Its numbers come from `seed`, not from the host:
+  # docs/platforms/stm32f407.md has why.
+  object rng  "st.rng"  { clock = hse * 3, seed = seed, variant = "u5" }
+  object hash "st.hash" { variant = "u5" }
+
+  # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each
+  # link names the object behind the gate region of the same name.
+  object gtzc1 "st.gtzc" {
+    variant = "u5-gtzc1", tzen = true
+    crc = crc, dcache1 = dcache1, hash = hash, icache = icache, iwdg = iwdg
+    rng = rng, tim1 = tim1, tim15 = tim15, tim16 = tim16, tim17 = tim17
+    tim2 = tim2, tim3 = tim3, tim4 = tim4, tim5 = tim5, tim6 = tim6
+    tim7 = tim7, tim8 = tim8, uart4 = uart4, uart5 = uart5, usart1 = usart1
+    usart2 = usart2, usart3 = usart3, wwdg = wwdg, sram1 = sram1
+    sram2 = sram2, sram3 = sram3
+  }
+  object gtzc2 "st.gtzc" {
+    variant = "u5-gtzc2", tzen = true
+    lpuart1 = lpuart1, sram4 = sram4
+  }
+  # Both TZICs raise the one GTZC_IRQn.
+  object gtzcirq "wire.or" { inputs = 2 }
+
+  # ---------------------------------------------------------------------
+  # The map
+  # ---------------------------------------------------------------------
+  # Each memory at its Non-secure alias, then at its Secure one. The
+  # SRAMs are reached through their MPCBBs.
+  map mem flash-base              size flash = eflash.array
+  map mem flash-base + 0x04000000 size flash = eflash.array
+  map mem sram1-base                        size 192K = gtzc1.sram1
+  map mem sram1-base + 0x30000              size 64K  = gtzc1.sram2
+  map mem sram1-base + 0x40000              size 512K = gtzc1.sram3
+  map mem sram4-base                        size 16K  = gtzc2.sram4
+  map mem sram1-base + 0x10000000           size 192K = gtzc1.sram1
+  map mem sram1-base + 0x30000 + 0x10000000 size 64K  = gtzc1.sram2
+  map mem sram1-base + 0x40000 + 0x10000000 size 512K = gtzc1.sram3
+  map mem sram4-base + 0x10000000           size 16K  = gtzc2.sram4
+  map mem 0x0bfa0500             size 0x2a4 = devinfo   # PACKAGE_BASE
+
+  map mem apb1-base + 0x0000                size 0x3e4  = gtzc1.tim2
+  map mem apb1-base + 0x0000 + 0x10000000   size 0x3e4  = gtzc1.tim2
+  map mem apb1-base + 0x0400                size 0x3e4  = gtzc1.tim3
+  map mem apb1-base + 0x0400 + 0x10000000   size 0x3e4  = gtzc1.tim3
+  map mem apb1-base + 0x0800                size 0x3e4  = gtzc1.tim4
+  map mem apb1-base + 0x0800 + 0x10000000   size 0x3e4  = gtzc1.tim4
+  map mem apb1-base + 0x0c00                size 0x3e4  = gtzc1.tim5
+  map mem apb1-base + 0x0c00 + 0x10000000   size 0x3e4  = gtzc1.tim5
+  map mem apb1-base + 0x1000                size 0x3e4  = gtzc1.tim6
+  map mem apb1-base + 0x1000 + 0x10000000   size 0x3e4  = gtzc1.tim6
+  map mem apb1-base + 0x1400                size 0x3e4  = gtzc1.tim7
+  map mem apb1-base + 0x1400 + 0x10000000   size 0x3e4  = gtzc1.tim7
+  map mem apb1-base + 0x2c00                size 0x0c   = gtzc1.wwdg
+  map mem apb1-base + 0x2c00 + 0x10000000   size 0x0c   = gtzc1.wwdg
+  map mem apb1-base + 0x3000                size 0x18   = gtzc1.iwdg
+  map mem apb1-base + 0x3000 + 0x10000000   size 0x18   = gtzc1.iwdg
+  map mem apb1-base + 0x4400                size 0x34   = gtzc1.usart2
+  map mem apb1-base + 0x4400 + 0x10000000   size 0x34   = gtzc1.usart2
+  map mem apb1-base + 0x4800                size 0x34   = gtzc1.usart3
+  map mem apb1-base + 0x4800 + 0x10000000   size 0x34   = gtzc1.usart3
+  map mem apb1-base + 0x4c00                size 0x34   = gtzc1.uart4
+  map mem apb1-base + 0x4c00 + 0x10000000   size 0x34   = gtzc1.uart4
+  map mem apb1-base + 0x5000                size 0x34   = gtzc1.uart5
+  map mem apb1-base + 0x5000 + 0x10000000   size 0x34   = gtzc1.uart5
+  map mem apb2-base + 0x2c00                size 0x3e4  = gtzc1.tim1
+  map mem apb2-base + 0x2c00 + 0x10000000   size 0x3e4  = gtzc1.tim1
+  map mem apb2-base + 0x3400                size 0x3e4  = gtzc1.tim8
+  map mem apb2-base + 0x3400 + 0x10000000   size 0x3e4  = gtzc1.tim8
+  map mem apb2-base + 0x3800                size 0x34   = gtzc1.usart1
+  map mem apb2-base + 0x3800 + 0x10000000   size 0x34   = gtzc1.usart1
+  map mem apb2-base + 0x4000                size 0x3e4  = gtzc1.tim15
+  map mem apb2-base + 0x4000 + 0x10000000   size 0x3e4  = gtzc1.tim15
+  map mem apb2-base + 0x4400                size 0x3e4  = gtzc1.tim16
+  map mem apb2-base + 0x4400 + 0x10000000   size 0x3e4  = gtzc1.tim16
+  map mem apb2-base + 0x4800                size 0x3e4  = gtzc1.tim17
+  map mem apb2-base + 0x4800 + 0x10000000   size 0x3e4  = gtzc1.tim17
+  map mem ahb1-base + 0x2000                size 0x100  = eflash
+  map mem ahb1-base + 0x2000 + 0x10000000   size 0x100  = eflash
+  map mem ahb1-base + 0x3000                size 0x18   = gtzc1.crc
+  map mem ahb1-base + 0x3000 + 0x10000000   size 0x18   = gtzc1.crc
+  map mem ahb1-base + 0x10400               size 0x30   = gtzc1.icache
+  map mem ahb1-base + 0x10400 + 0x10000000  size 0x30   = gtzc1.icache
+  map mem ahb1-base + 0x11400               size 0x30   = gtzc1.dcache1
+  map mem ahb1-base + 0x11400 + 0x10000000  size 0x30   = gtzc1.dcache1
+  map mem ahb1-base + 0x12400               size 0x1400 = gtzc1
+  map mem ahb1-base + 0x12400 + 0x10000000  size 0x1400 = gtzc1
+  map mem ahb1-base + 0x16400               size 2K     = bkpsram
+  map mem ahb1-base + 0x16400 + 0x10000000  size 2K     = bkpsram
+  map mem ahb2-base + 0x0000                size 0x34   = gpioa
+  map mem ahb2-base + 0x0000 + 0x10000000   size 0x34   = gpioa
+  map mem ahb2-base + 0x0400                size 0x34   = gpiob
+  map mem ahb2-base + 0x0400 + 0x10000000   size 0x34   = gpiob
+  map mem ahb2-base + 0x0800                size 0x34   = gpioc
+  map mem ahb2-base + 0x0800 + 0x10000000   size 0x34   = gpioc
+  map mem ahb2-base + 0x0c00                size 0x34   = gpiod
+  map mem ahb2-base + 0x0c00 + 0x10000000   size 0x34   = gpiod
+  map mem ahb2-base + 0x1000                size 0x34   = gpioe
+  map mem ahb2-base + 0x1000 + 0x10000000   size 0x34   = gpioe
+  map mem ahb2-base + 0x1400                size 0x34   = gpiof
+  map mem ahb2-base + 0x1400 + 0x10000000   size 0x34   = gpiof
+  map mem ahb2-base + 0x1800                size 0x34   = gpiog
+  map mem ahb2-base + 0x1800 + 0x10000000   size 0x34   = gpiog
+  map mem ahb2-base + 0x1c00                size 0x34   = gpioh
+  map mem ahb2-base + 0x1c00 + 0x10000000   size 0x34   = gpioh
+  map mem ahb2-base + 0x2000                size 0x34   = gpioi
+  map mem ahb2-base + 0x2000 + 0x10000000   size 0x34   = gpioi
+  map mem ahb2-base + 0xa0400               size 0x330  = gtzc1.hash
+  map mem ahb2-base + 0xa0400 + 0x10000000  size 0x330  = gtzc1.hash
+  map mem ahb2-base + 0xa0800               size 0x14   = gtzc1.rng
+  map mem ahb2-base + 0xa0800 + 0x10000000  size 0x14   = gtzc1.rng
+  map mem apb3-base + 0x2400                size 0x34   = gtzc2.lpuart1
+  map mem apb3-base + 0x2400 + 0x10000000   size 0x34   = gtzc2.lpuart1
+  map mem ahb3-base + 0x0800                size 0x98   = pwr
+  map mem ahb3-base + 0x0800 + 0x10000000   size 0x98   = pwr
+  map mem ahb3-base + 0x0c00                size 0x118  = rcc
+  map mem ahb3-base + 0x0c00 + 0x10000000   size 0x118  = rcc
+  map mem ahb3-base + 0x2000                size 0x88   = exti
+  map mem ahb3-base + 0x2000 + 0x10000000   size 0x88   = exti
+  map mem ahb3-base + 0x3000                size 0xc00  = gtzc2
+  map mem ahb3-base + 0x3000 + 0x10000000   size 0xc00  = gtzc2
+  map mem dbgmcu-base                       size 0x20   = dbgmcu
+
+  # ---------------------------------------------------------------------
+  # Interrupts: `IRQn_Type` in stm32u585xx.h, interrupt n -> cpu.irq{n}
+  # ---------------------------------------------------------------------
+  wire wwdg.ewi      -> cpu.irq0    # WWDG
+  wire eflash.irq    -> cpu.irq6    # FLASH
+  wire gtzcirq.out   -> cpu.irq8    # GTZC
+  wire rcc.irq       -> cpu.irq9    # RCC
+  wire iwdg.irq      -> cpu.irq27   # IWDG (early wakeup)
+  wire tim1.irq-up   -> cpu.irq42   # TIM1_UP
+  wire tim1.irq-trg  -> cpu.irq43   # TIM1_TRG_COM
+  wire tim1.irq-cc   -> cpu.irq44   # TIM1_CC
+  wire tim2.irq      -> cpu.irq45   # TIM2
+  wire tim3.irq      -> cpu.irq46   # TIM3
+  wire tim4.irq      -> cpu.irq47   # TIM4
+  wire tim5.irq      -> cpu.irq48   # TIM5
+  wire tim6.irq      -> cpu.irq49   # TIM6
+  wire tim7.irq      -> cpu.irq50   # TIM7
+  wire tim8.irq-up   -> cpu.irq52   # TIM8_UP
+  wire tim8.irq-trg  -> cpu.irq53   # TIM8_TRG_COM
+  wire tim8.irq-cc   -> cpu.irq54   # TIM8_CC
+  wire usart1.irq    -> cpu.irq61   # USART1
+  wire usart2.irq    -> cpu.irq62   # USART2
+  wire usart3.irq    -> cpu.irq63   # USART3
+  wire uart4.irq     -> cpu.irq64   # UART4
+  wire uart5.irq     -> cpu.irq65   # UART5
+  wire lpuart1.irq   -> cpu.irq66   # LPUART1
+  wire tim15.irq     -> cpu.irq69   # TIM15
+  wire tim16.irq     -> cpu.irq70   # TIM16
+  wire tim17.irq     -> cpu.irq71   # TIM17
+  wire rng.irq       -> cpu.irq94   # RNG
+  wire hash.irq      -> cpu.irq96   # HASH
+  wire icache.irq    -> cpu.irq107  # ICACHE
+  wire dcache1.irq   -> cpu.irq111  # DCACHE1
+  wire gtzc1.irq     -> gtzcirq.in0
+  wire gtzc2.irq     -> gtzcirq.in1
+  # EXTI0..EXTI15 each have their own vector on a U5.
+  for n in 0..16 {
+    wire exti.irq${n} -> cpu.irq${n + 11}
+  }
+
+  # Every pin of every port into the EXTI mux; EXTICR picks one per line.
+  for n in 0..16 { wire gpioa.p${n} -> exti.pa${n} }
+  for n in 0..16 { wire gpiob.p${n} -> exti.pb${n} }
+  for n in 0..16 { wire gpioc.p${n} -> exti.pc${n} }
+  for n in 0..16 { wire gpiod.p${n} -> exti.pd${n} }
+  for n in 0..16 { wire gpioe.p${n} -> exti.pe${n} }
+  for n in 0..16 { wire gpiof.p${n} -> exti.pf${n} }
+  for n in 0..16 { wire gpiog.p${n} -> exti.pg${n} }
+  for n in 0..16 { wire gpioh.p${n} -> exti.ph${n} }
+  for n in 0..16 { wire gpioi.p${n} -> exti.pi${n} }
+
+  # ---------------------------------------------------------------------
+  # Clock enables and resets, RCC -> peripheral. Bit numbers are the
+  # header's RCC_xxxENR_yyyEN_Pos; RCC names the second register of a pair
+  # with a `b` (AHB2ENR2 is `ahb2enb`, APB1ENR2 is `apb1enb`).
+  # ---------------------------------------------------------------------
+  wire rcc.ahb3en2  -> pwr.enable
+  wire rcc.ahb1en12 -> crc.enable
+  wire rcc.ahb1rst12 -> crc.reset
+  wire rcc.ahb2en0  -> gpioa.enable
+  wire rcc.ahb2rst0  -> gpioa.reset
+  wire rcc.ahb2en1  -> gpiob.enable
+  wire rcc.ahb2rst1  -> gpiob.reset
+  wire rcc.ahb2en2  -> gpioc.enable
+  wire rcc.ahb2rst2  -> gpioc.reset
+  wire rcc.ahb2en3  -> gpiod.enable
+  wire rcc.ahb2rst3  -> gpiod.reset
+  wire rcc.ahb2en4  -> gpioe.enable
+  wire rcc.ahb2rst4  -> gpioe.reset
+  wire rcc.ahb2en5  -> gpiof.enable
+  wire rcc.ahb2rst5  -> gpiof.reset
+  wire rcc.ahb2en6  -> gpiog.enable
+  wire rcc.ahb2rst6  -> gpiog.reset
+  wire rcc.ahb2en7  -> gpioh.enable
+  wire rcc.ahb2rst7  -> gpioh.reset
+  wire rcc.ahb2en8  -> gpioi.enable
+  wire rcc.ahb2rst8  -> gpioi.reset
+  wire rcc.ahb2en17 -> hash.enable
+  wire rcc.ahb2rst17 -> hash.reset
+  wire rcc.ahb2en18 -> rng.enable
+  wire rcc.ahb2rst18 -> rng.reset
+  wire rcc.apb1en0  -> tim2.enable
+  wire rcc.apb1rst0  -> tim2.reset
+  wire rcc.apb1en1  -> tim3.enable
+  wire rcc.apb1rst1  -> tim3.reset
+  wire rcc.apb1en2  -> tim4.enable
+  wire rcc.apb1rst2  -> tim4.reset
+  wire rcc.apb1en3  -> tim5.enable
+  wire rcc.apb1rst3  -> tim5.reset
+  wire rcc.apb1en4  -> tim6.enable
+  wire rcc.apb1rst4  -> tim6.reset
+  wire rcc.apb1en5  -> tim7.enable
+  wire rcc.apb1rst5  -> tim7.reset
+  wire rcc.apb1en17 -> usart2.enable
+  wire rcc.apb1rst17 -> usart2.reset
+  wire rcc.apb1en18 -> usart3.enable
+  wire rcc.apb1rst18 -> usart3.reset
+  wire rcc.apb1en19 -> uart4.enable
+  wire rcc.apb1rst19 -> uart4.reset
+  wire rcc.apb1en20 -> uart5.enable
+  wire rcc.apb1rst20 -> uart5.reset
+  wire rcc.apb2en11 -> tim1.enable
+  wire rcc.apb2rst11 -> tim1.reset
+  wire rcc.apb2en13 -> tim8.enable
+  wire rcc.apb2rst13 -> tim8.reset
+  wire rcc.apb2en14 -> usart1.enable
+  wire rcc.apb2rst14 -> usart1.reset
+  wire rcc.apb2en16 -> tim15.enable
+  wire rcc.apb2rst16 -> tim15.reset
+  wire rcc.apb2en17 -> tim16.enable
+  wire rcc.apb2rst17 -> tim16.reset
+  wire rcc.apb2en18 -> tim17.enable
+  wire rcc.apb2rst18 -> tim17.reset
+  wire rcc.apb3en6  -> lpuart1.enable
+  wire rcc.apb3rst6  -> lpuart1.reset
+
+  # Backup-domain write protection: PWR_DBPR.DBP unlocks RCC_BDCR.
+  wire pwr.dbp -> rcc.dbp
+
+  # Resets. Each watchdog latches its own cause in RCC_CSR; they meet at a
+  # wire.or rather than sharing a net, so firmware can still tell which one
+  # rebooted it. OBL_LAUNCH reloads the option bytes, which is a reset too.
+  object sysreset "wire.or" { inputs = 3 }
+  wire iwdg.reset   -> rcc.iwdgrst
+  wire iwdg.reset   -> sysreset.in0
+  wire wwdg.reset   -> rcc.wwdgrst
+  wire wwdg.reset   -> sysreset.in1
+  wire eflash.reset -> rcc.oblrst
+  wire eflash.reset -> sysreset.in2
+  wire sysreset.out -> cpu.reset
+  wire dbgmcu.iwdg  -> iwdg.freeze
+  wire dbgmcu.wwdg  -> wwdg.freeze
+}

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Generate machines/stm32u575.machine and machines/stm32u585.machine.
+"""Generate machines/stm32u575.machine, machines/stm32u585.machine and
+machines/stm32u585-tz.machine.
 
 Usage: scripts/gen-stm32u5-machines.py machines
 
-The two parts share everything but the crypto blocks, and a `.machine` file
-has no include the catalog can resolve, so both are written from here.
+The parts share everything but the crypto blocks and the TrustZone option
+bit, and a `.machine` file has no include the catalog can resolve, so all
+three are written from here.
 """
 import sys
 
@@ -14,19 +16,40 @@ PARTS = {
         board="ST's NUCLEO-U575ZI-Q",
         package="LQFP144",
         hash=False,
+        tz=False,
     ),
     "stm32u585": dict(
         title="STMicroelectronics STM32U585AII6Q",
         board="ST's B-U585I-IOT02A Discovery kit",
         package="UFBGA169",
         hash=True,
+        tz=False,
+    ),
+    "stm32u585-tz": dict(
+        title="STMicroelectronics STM32U585AII6Q",
+        board="ST's B-U585I-IOT02A Discovery kit",
+        package="UFBGA169",
+        hash=True,
+        tz=True,
     ),
 }
+
+# Securable peripherals and the GTZC instance whose TZSC gates them
+# (RM0456 Table 4; `GTZC_CFGRx_*_Pos`). A name not here is TrustZone-aware
+# (Table 5) or not securable, and is mapped straight at both aliases.
+GTZC1_GATED = {
+    "tim2", "tim3", "tim4", "tim5", "tim6", "tim7", "wwdg", "iwdg",
+    "usart2", "usart3", "uart4", "uart5", "tim1", "tim8", "usart1",
+    "tim15", "tim16", "tim17", "crc", "icache", "dcache1", "hash", "rng",
+}
+GTZC2_GATED = {"lpuart1"}
 
 PORTS = "abcdefghi"
 
 
 def header(name, p):
+    if p["tz"]:
+        return header_tz(name, p)
     other = "stm32u585" if name == "stm32u575" else "stm32u575"
     crypto = (
         "It is the U575 plus the HASH processor (SHA-1/SHA-224/SHA-256/MD5,\n"
@@ -86,7 +109,61 @@ def header(name, p):
 """
 
 
+def header_tz(name, p):
+    return f"""# {name} — an {p['title']} with TrustZone enabled.
+#
+#   rsemu run {name} --media firmware=secure.bin
+#
+# machines/stm32u585.machine with the TZEN option bit set: the part as a
+# product that runs a Secure boot image leaves it. The Cortex-M33 has the
+# whole Security Extension and resets Secure, through the vector table at
+# SECBOOTADD0 (0x0C000000, the flash's Secure alias, out of the factory; the
+# `boot` parameter moves it). Flash, SRAM and peripherals answer at both of
+# their aliases, and the global TrustZone controller decides who reaches
+# what.
+#
+# Generated, with its siblings, by scripts/gen-stm32u5-machines.py. Edit the
+# script, not this file.
+#
+# Sources: ST **RM0456** Rev 7 — §2.2 (TrustZone, Tables 3–5), §2.3 (the
+# memory map), §3.5 (the IDAU/SAU split), §5 (GTZC) — and ST's CMSIS
+# `stm32u585xx.h` (Apache-2.0) for the `*_BASE_NS`/`*_BASE_S` addresses and
+# `IRQn_Type`; Arm DDI 0553 for the Security Extension. No emulator, HAL or
+# TF-M source was consulted (ROADMAP.md §1). docs/platforms/stm32u5.md has
+# the full account.
+#
+# ---------------------------------------------------------------------------
+# What is different from machines/stm32u585.machine
+# ---------------------------------------------------------------------------
+#
+# * **The core** is `security = "trustzone"` with eight SAU regions and the
+#   STM32U5 IDAU (`idau = "stm32u5"`): 0x0C000000-0x0FFFFFFF, 0x30000000-
+#   0x3FFFFFFF and 0x50000000-0x5FFFFFFF are Non-secure-callable, everything
+#   else Non-secure, and the SAU — fully Secure out of reset — decides the
+#   rest (RM0456 Tables 3 and 8). Every access carries the security state
+#   and privilege it was made with.
+# * **The Secure aliases are mapped**: flash at 0x0C000000, SRAM at
+#   0x30000000 and 0x38000000, peripherals at 0x50000000. Which alias an
+#   access uses only matters to the core's attribution; the bus behind it is
+#   one bus.
+# * **GTZC1 and GTZC2** (`st.gtzc`) are at 0x40032400 and 0x46023000. Every
+#   securable peripheral modelled here, and SRAM1–4, is mapped through a
+#   gate of theirs rather than directly: a Non-secure access to a peripheral
+#   made Secure in `GTZC_TZSC_SECCFGRx`, or to a Secure SRAM block, reads
+#   zero, is ignored and raises its TZIC flag (and GTZC_IRQn, 8, when
+#   enabled); an unprivileged one to a privileged resource is refused
+#   silently; a fetch that breaks the rules is a bus error. Out of reset
+#   every SRAM block is Secure and privileged (§5.4.6), so the Secure image
+#   has to open what its Non-secure world uses.
+# * **Not modelled**: the TrustZone-aware peripherals' own Secure registers
+#   (GPIO, RCC, PWR, EXTI, the flash interface's SECKEYR/SECCR and watermarks)
+#   — they answer both worlds as on the TZEN = 0 part — and the watermark
+#   controllers' hold on the external memories and the backup SRAM.
+"""
+
+
 def body(name, p):
+    tz = p["tz"]
     L = []
     w = L.append
     w(f'machine "{name}" {{')
@@ -105,6 +182,9 @@ def body(name, p):
     w("  param apb3-base    = 0x46000000")
     w("  param ahb3-base    = 0x46020000")
     w("  param dbgmcu-base  = 0xE0044000")
+    if tz:
+        w("  # SECBOOTADD0's factory value: the flash's Secure alias.")
+        w("  param boot         = 0x0C000000")
     w("")
     w("  # The reference oscillator. The Discovery kit fits a 16 MHz HSE crystal;")
     w("  # every internal source is an exact ratio of it (docs/techniques/")
@@ -132,7 +212,14 @@ def body(name, p):
     w("    space         = mem")
     w("    part          = \"cortex-m33f\"   # FPv5-SP-D16 and DSP, the U5's configuration")
     w("    priority-bits = 4               # __NVIC_PRIO_BITS")
-    w("    vtor          = flash-base      # NSBOOTADD0's factory value")
+    if tz:
+        w("    security      = \"trustzone\"     # TZEN = 1")
+        w("    idau          = \"stm32u5\"       # RM0456 Table 3")
+        w("    sau-regions   = 8")
+        w("    mpu-regions   = 8")
+        w("    vtor          = boot            # SECBOOTADD0")
+    else:
+        w("    vtor          = flash-base      # NSBOOTADD0's factory value")
     w("  }")
     w("")
     w("  object eflash \"st.flash\" {")
@@ -221,15 +308,48 @@ def body(name, p):
     w("  object rng  \"st.rng\"  { clock = hse * 3, seed = seed, variant = \"u5\" }")
     if p["hash"]:
         w("  object hash \"st.hash\" { variant = \"u5\" }")
+    if tz:
+        w("")
+        w("  # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each")
+        w("  # link names the object behind the gate region of the same name.")
+        g1 = sorted(GTZC1_GATED - (set() if p["hash"] else {"hash"}))
+        w("  object gtzc1 \"st.gtzc\" {")
+        w("    variant = \"u5-gtzc1\", tzen = true")
+        line = "   "
+        for n in g1 + ["sram1", "sram2", "sram3"]:
+            item = f" {n} = {n},"
+            if len(line) + len(item) > 76:
+                w(line.rstrip(","))
+                line = "   "
+            line += item
+        w(line.rstrip(","))
+        w("  }")
+        w("  object gtzc2 \"st.gtzc\" {")
+        w("    variant = \"u5-gtzc2\", tzen = true")
+        w("    " + ", ".join(f"{n} = {n}" for n in sorted(GTZC2_GATED) + ["sram4"]))
+        w("  }")
+        w("  # Both TZICs raise the one GTZC_IRQn.")
+        w("  object gtzcirq \"wire.or\" { inputs = 2 }")
     w("")
     w("  # ---------------------------------------------------------------------")
     w("  # The map")
     w("  # ---------------------------------------------------------------------")
-    w("  map mem flash-base size flash = eflash.array")
-    w("  map mem sram1-base             size 192K = sram1")
-    w("  map mem sram1-base + 0x30000   size 64K  = sram2")
-    w("  map mem sram1-base + 0x40000   size 512K = sram3")
-    w("  map mem sram4-base             size 16K  = sram4")
+    if tz:
+        w("  # Each memory at its Non-secure alias, then at its Secure one. The")
+        w("  # SRAMs are reached through their MPCBBs.")
+        w("  map mem flash-base              size flash = eflash.array")
+        w("  map mem flash-base + 0x04000000 size flash = eflash.array")
+        for alias in ("", " + 0x10000000"):
+            w(f"  map mem sram1-base{alias:<13}           size 192K = gtzc1.sram1")
+            w(f"  map mem sram1-base + 0x30000{alias:<13} size 64K  = gtzc1.sram2")
+            w(f"  map mem sram1-base + 0x40000{alias:<13} size 512K = gtzc1.sram3")
+            w(f"  map mem sram4-base{alias:<13}           size 16K  = gtzc2.sram4")
+    else:
+        w("  map mem flash-base size flash = eflash.array")
+        w("  map mem sram1-base             size 192K = sram1")
+        w("  map mem sram1-base + 0x30000   size 64K  = sram2")
+        w("  map mem sram1-base + 0x40000   size 512K = sram3")
+        w("  map mem sram4-base             size 16K  = sram4")
     w("  map mem 0x0bfa0500             size 0x2a4 = devinfo   # PACKAGE_BASE")
     w("")
     maps = [
@@ -269,8 +389,24 @@ def body(name, p):
         ("ahb3-base + 0x2000", "0x88", "exti"),
         ("dbgmcu-base", "0x20", "dbgmcu"),
     ]
+    if tz:
+        maps.insert(maps.index(("ahb1-base + 0x16400", "2K", "bkpsram")),
+                    ("ahb1-base + 0x12400", "0x1400", "gtzc1"))
+        maps.insert(maps.index(("dbgmcu-base", "0x20", "dbgmcu")),
+                    ("ahb3-base + 0x3000", "0xc00", "gtzc2"))
     for base, size, dev in maps:
-        w(f"  map mem {base:<20} size {size:<5} = {dev}")
+        if not tz:
+            w(f"  map mem {base:<20} size {size:<5} = {dev}")
+            continue
+        target = dev
+        if dev in GTZC1_GATED:
+            target = f"gtzc1.{dev}"
+        elif dev in GTZC2_GATED:
+            target = f"gtzc2.{dev}"
+        w(f"  map mem {base:<33} size {size:<6} = {target}")
+        # DBGMCU is beside the PPB, which has no Secure alias.
+        if dev != "dbgmcu":
+            w(f"  map mem {base + ' + 0x10000000':<33} size {size:<6} = {target}")
     w("")
     w("  # ---------------------------------------------------------------------")
     w("  # Interrupts: `IRQn_Type` in stm32u585xx.h, interrupt n -> cpu.irq{n}")
@@ -307,9 +443,14 @@ def body(name, p):
     ]
     if p["hash"]:
         irqs.append(("hash.irq", 96, "HASH"))
+    if tz:
+        irqs.append(("gtzcirq.out", 8, "GTZC"))
     irqs.sort(key=lambda t: t[1])
     for src, n, label in irqs:
         w(f"  wire {src:<13} -> cpu.irq{n:<4} # {label}")
+    if tz:
+        w("  wire gtzc1.irq     -> gtzcirq.in0")
+        w("  wire gtzc2.irq     -> gtzcirq.in1")
     w("  # EXTI0..EXTI15 each have their own vector on a U5.")
     w("  for n in 0..16 {")
     w("    wire exti.irq${n} -> cpu.irq${n + 11}")

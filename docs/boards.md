@@ -442,8 +442,11 @@ They are the first boards here whose clock tree is *live* — the part wakes on 
 enable one talks to a dead block. The test is ST's own STM32U5 HAL, fetched and
 built by `scripts/fetch-testdata.sh stm32u5-hal`: clock configuration to
 160 MHz, interrupts, timers, the RNG, CRC, a flash erase and program, and a
-SHA-256, each checked. `docs/platforms/stm32u5.md` lists what is not there yet,
-DMA and the RTC first.
+SHA-256, each checked. `stm32u585-tz` is the U585 with TrustZone **on**: the
+core boots Secure at `0x0C000000`, every memory and peripheral answers at its
+Secure alias too, and the GTZC gates peripherals and SRAM blocks by security
+and privilege. `docs/platforms/stm32u5.md` lists what is not there yet, DMA and
+the RTC first.
 
 `snes-ntsc` and `snes-pal` are the **Super Nintendo**: a 65C816 core that
 passes every one of SingleStepTests' five million vectors, the 5A22's DMA,

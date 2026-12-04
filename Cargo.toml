@@ -302,6 +302,7 @@ full = [
     "machine-stm32f427",
     "machine-stm32u575",
     "machine-stm32u585",
+    "machine-stm32u585-tz",
     "machine-stm32wb55",
     "machine-stm32wb35",
     "machine-stm32l476",
@@ -3001,6 +3002,14 @@ machine-stm32u575 = [
 # dependencies.
 machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash"]
 
+# The STM32U585 with TrustZone enabled (machines/stm32u585-tz.machine, from
+# the same generator): the TZEN option bit set, so the Cortex-M33 has the
+# whole Security Extension with the STM32U5 IDAU and boots Secure at
+# SECBOOTADD0 (0x0C000000), flash, SRAM and peripherals answer at their
+# Secure aliases too, and GTZC1/GTZC2 (`st.gtzc`) gate every securable
+# peripheral and SRAM block by security state and privilege. What Trezor's
+# Safe 5 and Safe 3 rev. B run on. Adds no dependencies.
+machine-stm32u585-tz = ["machine-stm32u585", "dev-stm32-gtzc"]
 
 # The STM32WB55 board (machines/stm32wb55.machine, generated with its WB35
 # sibling by scripts/gen-stm32wb-machines.py): an STM32WB55RG as on ST's
