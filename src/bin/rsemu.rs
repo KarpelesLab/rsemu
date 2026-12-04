@@ -741,11 +741,16 @@ fn run(args: &[String]) -> ExitCode {
     // rather than discovered inside `realize`. A description that does not
     // resolve fails here with the report the build would have given: the same
     // text, the same `file:line:col`, the same caret.
-    let named = match rsemu::machine::resolve_file(&name, &source, &options.resolve) {
-        Ok(resolved) => rsemu::machine::media_slots(&resolved, &registry),
+    let (named, optional) = match rsemu::machine::resolve_file(&name, &source, &options.resolve) {
+        Ok(resolved) => (
+            rsemu::machine::media_slots(&resolved, &registry),
+            rsemu::machine::optional_media_slots(&resolved, &registry),
+        ),
         Err(e) => return fail(&e),
     };
-    let names = |slot: &str| named.iter().any(|n| n == slot);
+    // A slot the file marks optional (`image = "sysmem?"`) may be bound and
+    // need not be: it counts as named, and never as missing.
+    let names = |slot: &str| named.iter().chain(&optional).any(|n| n == slot);
 
     // A `--drive` backs its slot with the file itself, and the device finds it
     // by the slot's *name* — which it only learns from a media binding. So a
