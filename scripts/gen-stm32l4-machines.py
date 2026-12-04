@@ -995,6 +995,10 @@ def body(name, p):
         w("  # numbers them. The timers' requests are not wired.")
         w("  for n in 0..7 { wire dmamux.ch${n} -> dma1.req${n + 1} }")
         w("  for n in 0..7 { wire dmamux.ch${n + 7} -> dma2.req${n + 1} }")
+        # RM0432 Rev 9 Table 54 is the L4R/L4S numbering and the one these
+        # are. Table 55 (L4P5/L4Q5) inserts ADC2 at input 6, which moves the
+        # SPI, I2C and U(S)ART inputs up by one (SPI1_RX is 11 there), so an
+        # L4P5 board takes its own list rather than this one.
         mux = [
             ("spi1.dma-rx", 10), ("spi1.dma-tx", 11),
             ("spi2.dma-rx", 12), ("spi2.dma-tx", 13),

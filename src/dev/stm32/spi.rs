@@ -249,8 +249,12 @@
 //! RM0033 §25.3.9 and RM0351 §42.4.9 (*Communication using DMA*): "In
 //! transmission, a DMA request is issued each time TXE is set to 1. The DMA
 //! then writes to the SPIx_DR register. In reception, a DMA request is issued
-//! each time RXNE is set to 1. The DMA then reads the SPIx_DR register." The
-//! controller's access is an ordinary bus access to `DR`, so it pops and
+//! each time RXNE is set to 1. The DMA then reads the SPIx_DR register."
+//! RM0432 Rev 9 §52.4.9 (L4+) and RM0434 Rev 16 §38.4.9 (WB) say the same in
+//! the same words. On the `"f7"` half `TXE` "is cleared only if TXFIFO is
+//! full" (RM0351 §42.4.9, *Communication diagrams*, note 3), so a transmit
+//! channel keeps writing until the FIFO is full rather than one frame at a
+//! time. The controller's access is an ordinary bus access to `DR`, so it pops and
 //! pushes exactly what a CPU access of the same width would — on the `"f7"`
 //! half a channel with `PSIZE` = byte moves one frame per beat, and one with
 //! `PSIZE` = half-word moves two, which is what `LDMA_TX`/`LDMA_RX` exist for.
@@ -263,7 +267,9 @@
 //! on `SPE`: the manual's start-up order enables `RXDMAEN` and `TXDMAEN`
 //! *before* `SPE`, and `TXE` is set out of reset, so a transmit channel armed
 //! first starts filling the buffer as soon as its enable bit is written — as
-//! it does on the part. Which DMA channel or DMAMUX input a request reaches is
+//! it does on the part: "The DMA arbitration process starts just after the
+//! TXDMAEN bit is set" (RM0351 §42.4.9, *Communication diagrams*, note 4;
+//! RM0432 and RM0434 likewise). Which DMA channel or DMAMUX input a request reaches is
 //! the part's request table, and that is the board file's to say.
 //!
 //! # What is not modelled, and says so
@@ -284,6 +290,17 @@
 //! one-frame-per-select protocol and there is no such part here yet; a pulse
 //! implemented against parts that would mis-commit on it would be a worse model
 //! than an honest register, so it is an honest register.
+//!
+//! **The CRC frame is not sent automatically at the end of a DMA transfer.**
+//! With `CRCEN` and DMA both on, the part sends and checks the CRC after the
+//! transmit channel's last frame "without using the bit CRCNEXT" (RM0033
+//! §25.3.9, *DMA capability with CRC*; RM0351 §42.4.14, *CRC transfer managed
+//! by DMA*). The SPI learns that the last frame has gone from the DMA
+//! controller's end-of-transfer signal, and `st.dma` publishes no such output:
+//! its request inputs are levels and nothing flows back. Here, the CRC frame
+//! goes out only when `CRCNEXT` is set, as it does without DMA. Modelling the
+//! automatic CRC needs that output on both DMA variants, an input here, and a
+//! wire per request on every board.
 //!
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 //!
