@@ -8,10 +8,14 @@
 //! [`Hart::stretches`]: an interpreted hart that asked for idle skipping
 //! (`idle-skip = true`), for coupling (`interleave = N`), or that is a
 //! Hazard3. Every other hart is scheduled by `Hart::run_budget`'s original
-//! loop, exactly as it was before this file existed — one step a lock, and no
-//! question asked of the scheduler — which is what keeps the boards that
-//! compare an interpreter against a translator instruction for instruction
-//! (`riscv-virt`) on the path they were measured on.
+//! loop — one step a lock, or one chain of blocks under a translating engine
+//! — which is what keeps the boards that compare an interpreter against a
+//! translator instruction for instruction (`riscv-virt`) on the path they
+//! were measured on. That loop asks the scheduler one question a stretch
+//! asks, and only that one: whether an access moved the end of the budget in
+//! (below). Every engine asks it after the same accesses and stops on the
+//! same instruction boundary, because the answer lowers the allowance every
+//! engine already compares against.
 //!
 //! # What a stretch does differently
 //!
@@ -23,7 +27,8 @@
 //! * **The end of the budget can move in.** A write that starts a timer gives
 //!   that device an event the round was not bounded by; the hart asks after
 //!   every access that reached a device ([`Exec::settle`]) and stops at the
-//!   event (`core::sched::TickCursor::settle`).
+//!   event (`core::sched::TickCursor::settle`). Not a stretch's alone: the
+//!   other loop asks the same question through the same [`Exec::settle`].
 //! * **Sleep is stepped over.** A hart stalled in `wfi` or `h3.block` with
 //!   nothing in sight to wake it does the same thing every cycle — nothing —
 //!   so the cycles up to the next thing that could change that are charged in
@@ -332,12 +337,14 @@ impl Hart {
     /// The scheduler's cursor has arrived: a coupled hart hands it the means
     /// to hold its inputs back and to let them go.
     pub(super) fn couple(&self, cursor: &TickCursor) {
+        // Every hart ends a budget at an event a device takes on while it
+        // runs, so the scheduler builds it the means to ask: a stretch asks
+        // from `run_stretch`, and any other hart from `Hart::run_budget`'s
+        // own loop, whichever engine it runs on.
+        cursor.stop_at_new_events();
         if !self.stretches() {
             return;
         }
-        // This hart ends a budget at an event a device takes on while it
-        // runs, so the scheduler builds it the means to ask.
-        cursor.stop_at_new_events();
         if self.interleave != 0 {
             // Weak, because the cursor is kept by the inputs it lets go of.
             let lines = Arc::downgrade(&self.lines);

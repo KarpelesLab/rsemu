@@ -459,7 +459,7 @@ impl<'a> Exec<'a> {
     /// does one that raises an input of a coupled hart waiting for its turn.
     /// Two loads and a branch when the access was served by plain memory.
     #[inline]
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         if let Some(stops) = self.stops
             && stops.touched()
         {

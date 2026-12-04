@@ -287,6 +287,7 @@ use alloc::vec;
 use super::Timing;
 use crate::core::error::{BusError, Result};
 use crate::core::exec::{Exit, ExitMask};
+use crate::core::sched::Stops;
 use crate::core::space::{AddressSpace, MemAttrs, MemResult, MonitorSlot};
 use crate::core::spin::Watch;
 use crate::core::value::Width;
@@ -857,8 +858,14 @@ fn admit(cfg: &Config, unlifted: &Unlifted, exec: &mut Exec<'_>, pc: u64) -> Adm
         Ok(phys) => phys,
         Err(trap) => return Admit::Trap(trap),
     };
-    // A walk, and only a walk, can have moved the answer above.
-    let leave = exec.used != charged && exec.pending_interrupt().is_some();
+    // A walk, and only a walk, can have moved the answer above — and the end
+    // of the budget, which the interpreter asks about at the fetch the walk
+    // was for (`Exec::settle`). The run's allowance takes it from the exec.
+    let walked = exec.used != charged;
+    if walked {
+        exec.settle();
+    }
+    let leave = walked && exec.pending_interrupt().is_some();
     let origin = key_origin(translating, phys);
     let key = lift::key(cfg, origin, SHAPE, SMC);
 
@@ -983,6 +990,14 @@ fn again(at: &Admitted, unlifted: &Unlifted, exec: &mut Exec<'_>, pc: u64) -> Ag
 /// exit, and a block that has spent it leaves there — at the same instruction
 /// an interpreted hart would have stopped at, with the same `State::debt`.
 ///
+/// `stops` is what an access asks whether it moved the end of the budget in
+/// (`Exec::settle`), and the third number returned is the allowance as that
+/// left it: `remaining` unless an access reached a lazily-advanced device that
+/// now has an event inside the budget. The interpreter asks after the same
+/// accesses and lowers the same allowance, and [`Host::spent`] reads the
+/// lowered one ([`Host::settled`]), so a block leaves at the boundary an
+/// interpreted hart would have stopped at.
+///
 /// # Panics
 ///
 /// If a lifted block reaches an op the IR backend does not implement. That is
@@ -1002,8 +1017,9 @@ pub(super) fn advance(
     monitor: Option<&MonitorSlot>,
     timing: &Timing,
     spin: &mut Watch,
+    stops: Option<&Stops>,
     remaining: u64,
-) -> (u64, Option<Exit>) {
+) -> (u64, Option<Exit>, u64) {
     let Jit {
         disp,
         unlifted,
@@ -1013,7 +1029,8 @@ pub(super) fn advance(
     } = jit;
     let mut exec = Exec::new(state, tlb, space, cfg, lines, exits, monitor)
         .with_timing(timing)
-        .with_spin(spin);
+        .with_spin(spin)
+        .with_stretch(0, stops, remaining, 0);
     let pc = exec.st.pc;
 
     // The entry work for the *first* block, done here rather than through
@@ -1052,7 +1069,9 @@ pub(super) fn advance(
         rejected: None,
     };
 
-    let mut host = Host::new(&mut exec, pc, remaining, front.at.base);
+    // `admit`'s walk may already have moved the end in.
+    let room = exec.room();
+    let mut host = Host::new(&mut exec, pc, room, front.at.base);
     if front.at.leave {
         // The entry translation walked, and the walk raised the wire. One
         // instruction retires and the run hands the boundary back, which is
@@ -1186,7 +1205,7 @@ pub(super) fn advance(
             exec.st.pc = cfg.xlen.trunc(run.pc);
             let used = exec.used;
             drain(smc, disp, unlifted, &mut exec);
-            (used.max(1), None)
+            (used.max(1), None, exec.room())
         }
     }
 }
@@ -1198,12 +1217,12 @@ fn interpret(
     disp: &mut Dispatcher,
     unlifted: &mut Unlifted,
     mut exec: Exec<'_>,
-) -> (u64, Option<Exit>) {
+) -> (u64, Option<Exit>, u64) {
     *interpreted = interpreted.wrapping_add(1);
     let used = exec.step();
     let exit = exec.take_exit();
     drain(smc, disp, unlifted, &mut exec);
-    (used, exit)
+    (used, exit, exec.room())
 }
 
 /// Take a trap the block or the entry fetch raised, exactly as `Exec::step`
@@ -1217,7 +1236,7 @@ fn deliver(
     trap: Trap,
     at: u64,
     next: u64,
-) -> (u64, Option<Exit>) {
+) -> (u64, Option<Exit>, u64) {
     exec.this_pc = at;
     exec.next_pc = next;
     let out = match exec.exit_for(&trap) {
@@ -1233,7 +1252,7 @@ fn deliver(
     };
     let used = exec.used;
     drain(smc, disp, unlifted, &mut exec);
-    (used.max(1), out)
+    (used.max(1), out, exec.room())
 }
 
 /// Hand what an interpreted instruction wrote to the block cache.
@@ -1336,6 +1355,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         let entry = match admit(self.cfg, self.unlifted, host.exec, pc) {
             Admit::Ready(at) => {
                 host.code_page = at.base;
+                host.settled();
                 if at.leave {
                     // The same window as the prologue's, at a chained
                     // boundary: `Dispatcher::run` asked [`Host::spent`] before
@@ -1580,6 +1600,21 @@ impl<'a, 'e> Host<'a, 'e> {
         self.allowance = 0;
     }
 
+    /// Lower this run's `allowance` to where an access moved the end of the
+    /// budget in, if one did (`Exec::settle`).
+    ///
+    /// The interpreter's own question, asked inside `Exec::load` and
+    /// `Exec::store` — which is where a device access goes, since an inlined
+    /// one reaches plain RAM and touches no device — and carried to
+    /// [`IrHost::spent`] the way [`Host::hand_back`] carries an interrupt: by
+    /// the one number that function already compares. `Exec::room` and
+    /// `allowance` count the same ticks from the same start, because the
+    /// exec's stretch was opened at this run's first charge.
+    #[inline]
+    fn settled(&mut self) {
+        self.allowance = self.allowance.min(self.exec.room());
+    }
+
     /// Report a trap as the bus error the IR speaks, keeping the cause.
     fn fault(&mut self, trap: Trap) -> BusError {
         self.trap = Some(trap);
@@ -1668,6 +1703,7 @@ impl IrHost for Host<'_, '_> {
         if self.exec.pending_interrupt().is_some() || self.exec.reset_requested() {
             self.hand_back();
         }
+        self.settled();
         match done {
             Ok(v) => Ok(v),
             Err(trap) => Err(self.fault(trap)),
@@ -1733,6 +1769,7 @@ impl IrHost for Host<'_, '_> {
         {
             self.hand_back();
         }
+        self.settled();
         match done {
             Ok(()) => Ok(()),
             Err(trap) => Err(self.fault(trap)),
@@ -3266,6 +3303,7 @@ mod tests {
                 // Nothing is watching in a bench: `Watch::default()` is
                 // disarmed, which is the same shape an unarmed machine has.
                 &mut Watch::default(),
+                None,
                 budget,
             )
             .0

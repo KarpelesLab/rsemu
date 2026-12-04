@@ -1130,6 +1130,15 @@ impl Hart {
     /// with the exit discarded, which is exactly right for a level-1 machine
     /// where the mask is empty and there is never one.
     pub fn step_to_exit(&self) -> (u64, Option<Exit>) {
+        let (used, exit, _) = self.step_within(1);
+        (used, exit)
+    }
+
+    /// [`step_to_exit`](Hart::step_to_exit) with `remaining` of a scheduler
+    /// budget left, and what is left of it once an access has had its say:
+    /// lower than `remaining` when the step reached a lazily-advanced device
+    /// that now has an event inside the budget (`Exec::settle`).
+    fn step_within(&self, remaining: u64) -> (u64, Option<Exit>, u64) {
         let cfg = self.effective_config();
         let exits = self.exit_mask();
         let mut session = self.session.lock();
@@ -1146,6 +1155,7 @@ impl Hart {
             timing,
             spin,
             decode,
+            stops,
             ..
         } = &mut *session;
         if let Some(timer) = time_src {
@@ -1158,7 +1168,7 @@ impl Hart {
         // clone here was a reference-count round trip -- two locked
         // read-modify-writes -- per guest instruction.
         let Some(space) = space.as_deref() else {
-            return (0, None);
+            return (0, None, remaining);
         };
         if cfg.ext.xh3power && self.lines.take_unblock() {
             state.unblocked = true;
@@ -1174,16 +1184,20 @@ impl Hart {
         )
         .with_timing(timing)
         .with_spin(spin)
-        .with_decode(decode);
+        .with_decode(decode)
+        // Offset zero: off a stretch, this hart's cycle count is the position
+        // it publishes. `stops` is `None` outside `run_budget`.
+        .with_stretch(0, stops.as_ref(), remaining, 0);
         let used = exec.step();
         let exit = exec.take_exit();
         let unblock = exec.unblock;
+        let room = exec.room();
         drop(session);
         if unblock {
             // With the lock released, as every output is driven.
             self.outs.pulse_unblock();
         }
-        (used, exit)
+        (used, exit, room)
     }
 
     /// Advance the hart by one *unit of the configured engine*: one
@@ -1195,7 +1209,13 @@ impl Hart {
     /// boundary, so a hart stops on the same instruction whichever engine
     /// drives it. See `engine`'s module documentation for why that matters as
     /// far as the machine's state hash.
-    fn advance(&self, remaining: u64) -> (u64, Option<Exit>) {
+    ///
+    /// The third number is what is left of `remaining` once the unit's
+    /// accesses have had their say: `remaining` itself unless one reached a
+    /// lazily-advanced device that now has an event inside the budget, in
+    /// which case it is where that event falls, counted from the start of
+    /// this call (`Exec::settle`). The caller lowers its allowance to it.
+    fn advance(&self, remaining: u64) -> (u64, Option<Exit>, u64) {
         #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
         if self.engine.translates() {
             let cfg = self.effective_config();
@@ -1232,13 +1252,14 @@ impl Hart {
                 timing,
                 spin,
                 jit,
+                stops,
                 ..
             } = &mut *session;
             if let Some(timer) = time_src {
                 state.csrs.mtime = timer.load(Ordering::Relaxed);
             }
             let Some(space) = space.clone() else {
-                return (0, None);
+                return (0, None, remaining);
             };
             let jit = jit.as_mut().expect("just installed");
             return engine::advance(
@@ -1252,11 +1273,11 @@ impl Hart {
                 monitor.as_ref(),
                 timing,
                 spin,
+                stops.as_ref(),
                 remaining,
             );
         }
-        let _ = remaining;
-        self.step_to_exit()
+        self.step_within(remaining)
     }
 
     /// Execute until at least `budget` accesses have been charged.
@@ -1270,7 +1291,7 @@ impl Hart {
         self.session.lock().spin.refresh();
         let mut used = 0;
         while used < budget {
-            let (n, _) = self.advance(budget - used);
+            let (n, ..) = self.advance(budget - used);
             if n == 0 {
                 break;
             }
@@ -1343,6 +1364,22 @@ impl Hart {
     /// at the hart's own position when the instruction executes — so this
     /// sample's only consumer is the snapshot, which is exactly what it is
     /// for.
+    ///
+    /// # It can end short of `ticks`, at an event a device took on
+    ///
+    /// A round's end is fixed before the hart runs, from the events the
+    /// board's lazily-advanced devices have then; a write to `mtimecmp` gives
+    /// the CLINT one the round was not bounded by, and the CLINT drives `mtip`
+    /// where it is caught up. A hart that arms its timer and then runs out of
+    /// RAM catches nothing up, so the interrupt used to wait for the round's
+    /// end — a millisecond on `riscv-virt`. Every access now asks the
+    /// scheduler whether it moved the end of the budget in (`Exec::settle`,
+    /// `core::sched::TickCursor::settle`), and the answer lowers this loop's
+    /// allowance: the hart stops at the first instruction boundary at or past
+    /// the event, reports the lowered allowance as consumed, carries the
+    /// overrun as debt, and the scheduler ends the round there.
+    /// `tests/riscv_virt_midround_timer.rs` is the reproduction, on every
+    /// engine.
     pub fn run_budget(&self, ticks: u64) -> u64 {
         if self.stretches() {
             return self.run_budget_stretch(ticks);
@@ -1368,14 +1405,28 @@ impl Hart {
             session.state.debt = 0;
             return ticks;
         }
+        // What every access of this call asks whether it moved the end of the
+        // budget in (`Exec::settle`): taken once per call, as a stretch takes
+        // it, and dropped as the call returns because it answers for this
+        // round alone.
+        {
+            let mut session = self.session.lock();
+            session.stops = session.timing.cursor.as_ref().and_then(TickCursor::stops);
+        }
         let exit = self.exit.lock().clone();
-        let allowance = ticks - owed;
+        let mut allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let (n, _) = self.advance(allowance - used);
+            let (n, _, room) = self.advance(allowance - used);
             if n == 0 {
                 break;
             }
+            // A write that started a timer, a comparator moved into this
+            // round: the device's new event is where this budget now ends,
+            // and from here on it is an end like any other — the first
+            // instruction boundary at or past it stops the loop, under every
+            // engine, and the overrun is carried as debt.
+            allowance = allowance.min(used.saturating_add(room));
             used += n;
             // `ROADMAP.md` §4.7's block-boundary check. Nothing raises the flag
             // during an ordinary run, so this is bit-identical to the loop
@@ -1405,9 +1456,12 @@ impl Hart {
         if let Some(now) = sampled {
             session.state.csrs.mtime = now;
         }
+        session.stops = None;
         if used >= allowance {
+            // `ticks`, unless an access moved the end of the budget in: then
+            // the lowered allowance, which the scheduler ends the round on.
             session.state.debt = used - allowance;
-            ticks
+            owed + allowance
         } else {
             session.state.debt = 0;
             owed + used
@@ -1474,7 +1528,7 @@ impl Hart {
         let allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let (n, exit) = self.advance(allowance - used);
+            let (n, exit, _) = self.advance(allowance - used);
             if n == 0 {
                 break;
             }
