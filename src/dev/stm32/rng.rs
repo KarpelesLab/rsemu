@@ -756,18 +756,21 @@ impl MemOps for Registers {
         AccessConstraints::word(Width::U32, Endian::Little)
     }
 
+    /// Every register but `DR`: a driver polling `SR.DRDY` is a loop
+    /// `core::idle` may skip (#87).
+    ///
+    /// No read of `CR`, `SR`, `NSCR` or `HTCR` has a side effect, and what
+    /// they say moves only through a write on the bus or at this block's own
+    /// event — `DRDY` setting at `ready_at`, which is published as
+    /// [`Device::next_event_tick`] and so bounds any skip. The catch-up a
+    /// read makes first only brings the block to the instant of the read,
+    /// where the scheduler would have brought it anyway.
+    ///
+    /// `DR` is not steady even while `DRDY` is clear, when it reads zero and
+    /// consumes nothing: this is asked before the read's catch-up, and the
+    /// catch-up can be what sets `DRDY` — the read then pops the word.
     fn steady_read(&self, offset: u64, len: u64) -> bool {
-        // Every register but `DR` reads without a side effect, and what `SR`
-        // says moves only when a word is ready — the event this device
-        // publishes (`Registers::publish`), which a skip stops short of — or
-        // on a write. So a driver polling `SR.DRDY` (issue #87) is an idle
-        // loop. `DR` is the destructive one: a read takes the word, clears
-        // `DRDY` and arms the next. Read while the block is gated, any
-        // register is a zero that moves nothing, which is steady too.
-        if len != 4 || offset & 3 != 0 || offset >= self.register_bytes() {
-            return false;
-        }
-        offset != 0x08
+        len == 4 && offset.is_multiple_of(4) && offset < self.register_bytes() && offset != 0x08
     }
 }
 
@@ -1351,6 +1354,21 @@ mod tests {
         let undisturbed = rng_at_seed(11);
         enable(&undisturbed);
         assert_eq!(read(&undisturbed, DR), seen);
+    }
+
+    #[test]
+    fn every_register_but_dr_is_steady() {
+        // `core::idle` may skip a poll of `SR.DRDY`; never one of `DR`, whose
+        // read pops the word — even while it reads zero, since the catch-up
+        // before the read can be what sets `DRDY`.
+        let d = Rng::build(1, 40, false, Fault::None);
+        let ops: &dyn MemOps = d.regs.as_ref();
+        assert!(ops.steady_read(0x00, 4) && ops.steady_read(0x04, 4));
+        assert!(!ops.steady_read(0x08, 4));
+        assert!(!ops.steady_read(0x04, 2) && !ops.steady_read(0x0c, 4));
+        let u5 = Rng::build_variant(1, 40, Variant::U5, Fault::None);
+        let ops: &dyn MemOps = u5.regs.as_ref();
+        assert!(ops.steady_read(0x0c, 4) && ops.steady_read(0x10, 4));
     }
 
     #[test]
