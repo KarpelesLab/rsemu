@@ -81,7 +81,9 @@ const CLASS_NAME: &str = "rp.io-qspi";
 /// them at ([`PinBank::set_external`]), the pins a board pulls up, the
 /// bank's place in its clock domain, and what each peripheral function last
 /// presented to the mux.
-const STATE_VERSION: u32 = 3;
+/// 4: the tick up to which the edges of waveforms nobody observes are in
+/// `INTR`, after the edge words.
+const STATE_VERSION: u32 = 4;
 
 /// The pins' port names, in pin order.
 pub const PIN_NAMES: [&str; 8] = ["dp", "dm", "sclk", "ss", "sd0", "sd1", "sd2", "sd3"];

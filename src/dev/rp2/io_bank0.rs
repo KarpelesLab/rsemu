@@ -83,7 +83,9 @@ const CLASS_NAME: &str = "rp.io-bank0";
 /// them at ([`PinBank::set_external`]), the pins a board pulls up, the
 /// bank's place in its clock domain, and what each peripheral function last
 /// presented to the mux.
-const STATE_VERSION: u32 = 3;
+/// 4: the tick up to which the edges of waveforms nobody observes are in
+/// `INTR`, after the edge words.
+const STATE_VERSION: u32 = 4;
 
 /// How many user GPIOs an RP2350A (QFN-60) bonds out.
 pub const RP2350A_PINS: usize = 30;

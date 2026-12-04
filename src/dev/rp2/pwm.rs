@@ -707,6 +707,11 @@ impl Registers {
     }
 
     fn advance_to(&self, tick: u64) {
+        if self.live.load(Ordering::Acquire) != 0 && tick > self.tick.load(Ordering::Relaxed) {
+            // Once the slices have moved on they cannot say what an output
+            // nobody observes did before: the bank latches its edges first.
+            self.settle_pins(tick);
+        }
         let (fired, before) = {
             let mut state = self.state.lock();
             if tick <= state.tick {
@@ -731,6 +736,18 @@ impl Registers {
         }
         if let Some(before) = before {
             self.pulse(&before);
+        }
+    }
+
+    /// Have the bank latch the edges the outputs on pins nobody observes
+    /// make up to `tick` ([`PinBank::settle_lazy`]), if there are any.
+    /// Called with **no lock held**.
+    fn settle_pins(&self, tick: u64) {
+        let live = self.live.load(Ordering::Acquire);
+        if let Some(io) = self.io()
+            && io.bank.lazy_pins() & live != 0
+        {
+            io.bank.settle_lazy(tick);
         }
     }
 
@@ -1004,6 +1021,20 @@ impl PinWave for Registers {
         let (out, oe, next) = {
             let state = self.state.lock();
             state.levels(tick, pins, io.function.watched())
+        };
+        io.bank.present(&io.function, pins, out, oe);
+        next
+    }
+
+    fn wave_any(&self, tick: u64, pins: u64) -> Option<u64> {
+        let io = self.io()?;
+        let pins = pins & io.function.selected();
+        if pins == 0 {
+            return None;
+        }
+        let (out, oe, next) = {
+            let state = self.state.lock();
+            state.levels(tick, pins, pins)
         };
         io.bank.present(&io.function, pins, out, oe);
         next
@@ -1813,6 +1844,56 @@ mod tests {
         write(&dev, slice(5, CSR), CSR_EN);
         assert!(!pin.high());
         assert_eq!(Device::next_event_tick(&io), None);
+    }
+
+    #[test]
+    fn intr_latches_every_edge_of_an_output_nobody_observes() {
+        // GP8–15's raw interrupt word; GP10 is its third nibble.
+        const INTR1: u64 = 0x234;
+        const FELL: u32 = 0b0100 << 8;
+        const ROSE: u32 = 0b1000 << 8;
+        let (dev, io) = on_pins();
+        let bank = io.bank();
+        quarter(&dev, 0);
+        mux(bank, 10, FUNCSEL_PWM);
+        let intr = || bank.read_reg(INTR1, A).unwrap() & (FELL | ROSE);
+        let ack = || {
+            bank.write_reg(INTR1, FELL | ROSE, AliasOp::Write, A)
+                .unwrap();
+        };
+        ack();
+        write(&dev, slice(5, CSR), CSR_EN);
+        let both = |t: u64| {
+            Device::advance_to(&io, t);
+            Device::advance_to(&dev, t);
+        };
+        // High until 25, low until the wrap at 100.
+        both(10);
+        assert_eq!(intr(), 0);
+        both(30);
+        assert_eq!(intr(), FELL, "the fall at 25");
+        ack();
+        both(99);
+        assert_eq!(intr(), 0);
+        both(101);
+        assert_eq!(intr(), ROSE, "the rise at 100");
+        // A pulse entirely between two reads: down at 125, up at 200.
+        ack();
+        both(201);
+        assert_eq!(intr(), FELL | ROSE);
+        // The slices moving on first say nothing of the edges they made:
+        // the bank was told of them before they went.
+        ack();
+        Device::advance_to(&dev, 230);
+        Device::advance_to(&io, 230);
+        assert_eq!(intr(), FELL);
+        // Nothing was scheduled for any of it.
+        assert_eq!(Device::next_event_tick(&io), None);
+        // Many periods later, both, and the pin's level as it is.
+        ack();
+        both(100_000 + 50);
+        assert_eq!(intr(), FELL | ROSE);
+        assert_eq!(bank.inputs(A) >> 10 & 1, 0, "low from 25 to 100");
     }
 
     #[test]

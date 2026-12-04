@@ -154,10 +154,18 @@
 //! IO block needs `clock = clk_sys` for any of it: without a clock the bank
 //! carries levels only and a waveform shows as of the last register access.
 //!
-//! One approximation: `INTR`'s raw edge bits for a pin with **no** interrupt
-//! enabled and nothing else observing it latch only if the level differs
-//! between two reads, so software polling the raw latch of an unobserved
-//! waveform (instead of enabling the interrupt) can miss a pulse.
+//! `INTR`'s raw edge bits latch every edge of a pin with **no** interrupt
+//! enabled and nothing else observing it all the same, as the detectors do
+//! on the part — without making that waveform eager. The edges are worked
+//! out when somebody could tell ([`PinBank::settle_lazy`]): at a read of
+//! `INTR`, `INTS`, `GPIO_IN` or a pin's `STATUS`, at a write to the IO
+//! block, and before the source moves on from where it could still be
+//! asked about them. Each is a few questions of the source a pin — a pin
+//! leaves the question once both its edge bits are set, which on an
+//! unacknowledged pin is at once — so polling the raw latch of a 75 MHz
+//! PWM output costs what polling the pin does. A source that cannot say
+//! when an unobserved pin next changes (the HSTX) is asked only for its
+//! levels at those instants.
 //!
 //! # Not modelled
 //!
@@ -587,6 +595,15 @@ pub trait PinWave: fmt::Debug + Send + Sync {
     /// ([`PinBank::wave_changed`]). Pins outside `pins` are left as they
     /// are. Called with no lock of the bank's held.
     fn wave(&self, tick: u64, pins: u64) -> Option<u64>;
+
+    /// [`PinWave::wave`], with the next change of any pin in `pins`
+    /// whether somebody observes it or not: what the bank asks when it
+    /// works out the edges a waveform nobody observes made
+    /// ([`PinBank::settle_lazy`]). A source whose `wave` already answers
+    /// for every pin asked about need not provide it.
+    fn wave_any(&self, tick: u64, pins: u64) -> Option<u64> {
+        self.wave(tick, pins)
+    }
 }
 
 /// One registered [`PinClient`] and the inputs it watches.
@@ -629,6 +646,9 @@ struct State {
     edge_high: u64,
     inte: [[u32; MAX_GROUPS]; 3],
     intf: [[u32; MAX_GROUPS]; 3],
+    /// The tick up to which the edges of waveforms nobody observes have
+    /// been latched into `edge_low`/`edge_high` ([`PinBank::settle_lazy`]).
+    lazy_at: u64,
 }
 
 impl State {
@@ -653,6 +673,7 @@ impl State {
             edge_high: 0,
             inte: [[0; MAX_GROUPS]; 3],
             intf: [[0; MAX_GROUPS]; 3],
+            lazy_at: 0,
         }
     }
 
@@ -697,6 +718,54 @@ impl State {
             }
             self.latch[n] = latch;
         }
+    }
+
+    /// Pin `n`'s input as the peripherals (after `INOVER`) and the
+    /// interrupt logic (after `IRQOVER`) would see it with what the
+    /// functions present now, committing nothing: for a pin with no wire on
+    /// it, held at `held` from outside or not, with a board's pull-up or
+    /// not. The same path as [`State::update_latches`] and
+    /// [`PinBank::refresh`]'s sample, for one pin.
+    fn input_of(
+        &self,
+        n: usize,
+        ports: &[Arc<PinFunction>],
+        held: Option<bool>,
+        pulled_up: bool,
+    ) -> (bool, bool) {
+        let pad = u32::from(self.pad[n]);
+        let latch = if pad & PAD_ISO != 0 {
+            self.latch[n]
+        } else {
+            let (out, oe) = self.mux(n, ports);
+            let mut latch = (pad as u8) & L_PAD;
+            if oe && pad & PAD_OD == 0 {
+                latch |= L_OE;
+            }
+            if out {
+                latch |= L_OUT;
+            }
+            latch
+        };
+        let level = if latch & L_OE != 0 {
+            latch & L_OUT != 0
+        } else if let Some(level) = held {
+            level
+        } else if pulled_up {
+            true
+        } else {
+            match (latch & L_PUE != 0, latch & L_PDE != 0) {
+                (true, false) => true,
+                (true, true) => self.pad_levels & (1 << n) != 0,
+                _ => false,
+            }
+        };
+        let input = level && latch & L_IE != 0;
+        let ctrl = self.ctrl[n];
+        (
+            over(ctrl >> CTRL_INOVER_LSB, input),
+            over(ctrl >> CTRL_IRQOVER_LSB, input),
+        )
     }
 
     /// What pad `n` presents to its net.
@@ -1610,6 +1679,159 @@ impl PinBank {
         self.inner.lock().state.to_peri
     }
 
+    /// One bit per pin a live waveform is on that nobody observes: the
+    /// pins whose level and edges are worked out only when asked for.
+    /// Lock-free.
+    #[inline]
+    #[must_use]
+    pub fn lazy_pins(&self) -> u64 {
+        self.lazy_pins.load(Ordering::Acquire)
+    }
+
+    /// Latch into `INTR` every edge that a waveform on a pin nobody
+    /// observes made up to tick `to` of the bank's clock.
+    ///
+    /// The edge detectors of §9.5 latch every transition of every pin
+    /// whether or not an interrupt is enabled, and `INTR`'s raw edge bits
+    /// show it; but an unobserved waveform is not stepped edge by edge
+    /// (module documentation, "Waveforms"). So the edges are worked out
+    /// when somebody could tell: before a read of a register a pin's level
+    /// or edges show through, before a write to the IO block (an `INTR`
+    /// acknowledge, an `INTE` that starts observing a pin, the mux), and
+    /// before a waveform's source moves on from where it could still be
+    /// asked about what it did ([`PinBank::lazy_pins`] says whether it
+    /// need call this). From the last such instant each source is asked
+    /// for its levels and its next change, through the same input path a
+    /// sample takes, until every pin concerned has both its edge bits set
+    /// or `to` is reached — a few questions a pin however fast the
+    /// waveform, and none at all for a pin whose bits are both set.
+    ///
+    /// Called with **no lock held**.
+    pub fn settle_lazy(&self, to: u64) {
+        if self.restoring.load(Ordering::Acquire) {
+            return;
+        }
+        let lazy = self.lazy_pins.load(Ordering::Acquire)
+            & self.pin_mask()
+            & !self.outside.wired.load(Ordering::Acquire)
+            & !self.resolved.load(Ordering::Acquire);
+        let (from, mut pins, low, high) = {
+            let mut inner = self.inner.lock();
+            let state = &mut inner.state;
+            if to <= state.lazy_at {
+                return;
+            }
+            let from = core::mem::replace(&mut state.lazy_at, to);
+            let (low, high) = (state.edge_low, state.edge_high);
+            (from, lazy & !(low & high), low, high)
+        };
+        if pins == 0 {
+            return;
+        }
+        let sources: Vec<Arc<dyn PinWave>> = self
+            .wave_sources()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let held = self.outside.held.load(Ordering::Acquire);
+        let held_level = self.outside.held_level.load(Ordering::Acquire);
+        let pulled_up = self.outside.pulled_up.load(Ordering::Acquire);
+        // The pins' interrupt inputs at `t`, and when the first next moves.
+        let sample = |t: u64, pins: u64| -> (u64, u64) {
+            let mut next = NEVER;
+            for source in &sources {
+                if let Some(at) = source.wave_any(t, pins) {
+                    next = next.min(at.max(t.saturating_add(1)));
+                }
+            }
+            let inner = self.inner.lock();
+            let mut levels = 0u64;
+            for n in 0..self.pins {
+                let bit = 1u64 << n;
+                if pins & bit == 0 {
+                    continue;
+                }
+                let hand = (held & bit != 0).then_some(held_level & bit != 0);
+                if inner
+                    .state
+                    .input_of(n, &inner.ports, hand, pulled_up & bit != 0)
+                    .1
+                {
+                    levels |= bit;
+                }
+            }
+            (levels, next)
+        };
+        let (mut level, mut next) = sample(from, pins);
+        let (mut rose, mut fell) = (0u64, 0u64);
+        // Each step moves at least one pin, and a pin leaves after its
+        // second edge: the bound is never reached by a real source.
+        let mut steps = 4 * MAX_PINS;
+        while next <= to && steps > 0 {
+            steps -= 1;
+            let (now, after) = sample(next, pins);
+            rose |= now & !level & pins;
+            fell |= level & !now & pins;
+            level = now;
+            next = after;
+            pins &= !((low | fell) & (high | rose));
+            if pins == 0 {
+                break;
+            }
+        }
+        let mut inner = self.inner.lock();
+        let state = &mut inner.state;
+        state.edge_high |= rose;
+        state.edge_low |= fell;
+        // What the detectors hold for the pins still followed is the level
+        // of `to`, which the functions now present: a sample that comes
+        // next makes no edge of the step from an older one.
+        state.irq_levels = (state.irq_levels & !pins) | (level & pins);
+    }
+
+    /// The input after `INOVER`, at tick `at` of the bank's clock, of those
+    /// pins in `mask` that a waveform nobody observes is on — `None` if
+    /// there are none — as `(pins, levels)`. What a PIO instruction that
+    /// was not in a program's memory sees on such a pin at the instant it
+    /// executes. Commits nothing but the functions' presented levels.
+    /// Called with **no lock held**.
+    #[must_use]
+    pub fn lazy_inputs_at(&self, at: u64, mask: u64) -> Option<(u64, u64)> {
+        let pins = self.lazy_pins.load(Ordering::Acquire)
+            & mask
+            & self.pin_mask()
+            & !self.outside.wired.load(Ordering::Acquire)
+            & !self.resolved.load(Ordering::Acquire);
+        if pins == 0 {
+            return None;
+        }
+        for source in self.wave_sources() {
+            if let Some(source) = source.upgrade() {
+                let _ = source.wave(at, pins);
+            }
+        }
+        let held = self.outside.held.load(Ordering::Acquire);
+        let held_level = self.outside.held_level.load(Ordering::Acquire);
+        let pulled_up = self.outside.pulled_up.load(Ordering::Acquire);
+        let inner = self.inner.lock();
+        let mut levels = 0u64;
+        for n in 0..self.pins {
+            let bit = 1u64 << n;
+            if pins & bit == 0 {
+                continue;
+            }
+            let hand = (held & bit != 0).then_some(held_level & bit != 0);
+            if inner
+                .state
+                .input_of(n, &inner.ports, hand, pulled_up & bit != 0)
+                .0
+            {
+                levels |= bit;
+            }
+        }
+        Some((pins, levels))
+    }
+
     /// Before a guest read of anything a pin's level shows through: a net
     /// that resolves itself can move without this bank being told, when no
     /// wire runs back into the pin.
@@ -1619,9 +1841,10 @@ impl PinBank {
         }
         let lazy = self.lazy_pins.load(Ordering::Acquire);
         if lazy != 0 {
-            // A waveform nobody is told the edges of: its level at the
-            // instant of this read.
+            // A waveform nobody is told the edges of: the edges it made up
+            // to the instant of this read, and its level then.
             let at = self.now(attrs.requester.0);
+            self.settle_lazy(at);
             for source in self.wave_sources() {
                 if let Some(source) = source.upgrade() {
                     let _ = source.wave(at, lazy);
@@ -1941,6 +2164,7 @@ impl PinBank {
             state.irq_levels,
             state.edge_low,
             state.edge_high,
+            state.lazy_at,
         ] {
             w.write_u64(word)?;
         }
@@ -2025,6 +2249,7 @@ impl PinBank {
         state.irq_levels = r.read_u64()? & mask;
         state.edge_low = r.read_u64()? & mask;
         state.edge_high = r.read_u64()? & mask;
+        state.lazy_at = r.read_u64()?;
         for dest in 0..3 {
             for group in 0..groups {
                 state.inte[dest][group] = r.read_u32()?;
@@ -2132,6 +2357,11 @@ impl RegBlock for PinBank {
     fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
         if !attrs.debug {
             self.lazy.sync(self.tick.load(Ordering::Relaxed));
+            // Whatever an acknowledge, an enable or the mux changes, the
+            // edges up to this instant were made.
+            if self.lazy_pins.load(Ordering::Acquire) != 0 {
+                self.settle_lazy(self.now(attrs.requester.0));
+            }
         }
         let result = self.write_register(offset, wdata, op, attrs);
         self.lazy.settle(self.next_event_tick());
@@ -2870,6 +3100,18 @@ mod tests {
                 .present(&self.function, pins, if high { pins } else { 0 }, pins);
             (pins & self.function.watched() != 0).then(|| (tick / self.half + 1) * self.half)
         }
+
+        fn wave_any(&self, tick: u64, pins: u64) -> Option<u64> {
+            // Not counted: the questions `settle_lazy` asks.
+            let pins = pins & self.pins & self.function.selected();
+            if pins == 0 {
+                return None;
+            }
+            let high = (tick / self.half) % 2 == 1;
+            self.bank
+                .present(&self.function, pins, if high { pins } else { 0 }, pins);
+            Some((tick / self.half + 1) * self.half)
+        }
     }
 
     fn square(io: &IoBank, pins: u64, half: u64) -> Arc<Square> {
@@ -2907,6 +3149,20 @@ mod tests {
         Device::advance_to(&io, 210);
         assert_eq!(rd(&**bank, 4 * 8) & STATUS_INFROMPAD, 0);
         assert_eq!(Device::next_event_tick(&io), None);
+        // The raw edge bits have every edge made, read or not.
+        const ROSE: u32 = 0b1000 << 16;
+        const FELL: u32 = 0b0100 << 16;
+        assert_eq!(rd(&**bank, INTR0) & (ROSE | FELL), ROSE | FELL);
+        wr(&**bank, INTR0, ROSE | FELL);
+        // High from 300 to 400 and low again: a pulse no read saw.
+        Device::advance_to(&io, 450);
+        assert_eq!(rd(&**bank, INTR0) & (ROSE | FELL), ROSE | FELL);
+        wr(&**bank, INTR0, ROSE | FELL);
+        Device::advance_to(&io, 499);
+        assert_eq!(rd(&**bank, INTR0) & (ROSE | FELL), 0);
+        Device::advance_to(&io, 500);
+        assert_eq!(rd(&**bank, INTR0) & (ROSE | FELL), ROSE, "on the tick");
+        assert_eq!(Device::next_event_tick(&io), None);
     }
 
     #[test]
@@ -2941,10 +3197,14 @@ mod tests {
         assert_eq!(Device::next_event_tick(&io), Some(200));
 
         // An interrupt enabled on GP6: its edges latch as they happen.
+        // Acknowledged first, as pico-sdk does: GP6 rose at 100 unobserved,
+        // and the raw latch has that edge.
         let irq0 = probe(&io, "irq0");
+        assert_eq!(rd(&**bank, INTR0) & (0b1000 << 24), 0b1000 << 24);
+        wr(&**bank, INTR0, 0b1100 << 24);
         wr(&**bank, PROC0_INTE0, 0b1000 << 24);
         assert_eq!(function.watched(), 1 << 4 | 1 << 6);
-        assert!(!irq0.high(), "GP6 was low and is: no edge yet");
+        assert!(!irq0.high(), "acknowledged: no edge yet");
         Device::advance_to(&io, 200);
         assert!(!pin4.high() && !irq0.high());
         Device::advance_to(&io, 300);
