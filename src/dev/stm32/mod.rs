@@ -18,6 +18,7 @@
 //! | [`dma`] | `st.dma` | a DMA controller in either family layout: eight streams (RM0090 §10) or seven channels (RM0351 §11) |
 //! | [`dmamux`] | `st.dmamux` | the DMA request multiplexer of the L4+/G4/WB (RM0432 §14): `CxCR` routing, synchronization and the four request generators |
 //! | [`octospi`] | `st.octospi` | the L4+/H7A3/L5/U5 OCTOSPI, indirect and memory-mapped |
+//! | [`octospim`] | `st.octospim` | the L4+ OCTOSPI I/O manager: which controller drives which port's pins |
 //! | [`tim`] | `st.tim` | a TIM timer in its basic, general-purpose or advanced form |
 //! | [`exti`] | `st.exti` | the external interrupt/event controller: what turns a pin edge into an NVIC request |
 //! | [`syscfg`] | `st.syscfg` | `MEMRMP`'s boot alias and `EXTICR`, the pin multiplexer that decides which port drives each EXTI line |
@@ -113,6 +114,10 @@ pub mod spi;
 #[cfg(feature = "dev-stm32-octospi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-octospi")))]
 pub mod octospi;
+
+#[cfg(feature = "dev-stm32-octospi")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-octospi")))]
+pub mod octospim;
 
 #[cfg(feature = "dev-stm32-exti")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-exti")))]
@@ -212,6 +217,8 @@ pub mod demo;
 pub use flash::Flash;
 #[cfg(feature = "dev-stm32-octospi")]
 pub use octospi::Octospi;
+#[cfg(feature = "dev-stm32-octospi")]
+pub use octospim::Octospim;
 #[cfg(feature = "dev-stm32-pwr")]
 pub use pwr::Pwr;
 #[cfg(feature = "dev-stm32-rcc")]
@@ -256,6 +263,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     spi::register(registry)?;
     #[cfg(feature = "dev-stm32-octospi")]
     octospi::register(registry)?;
+    #[cfg(feature = "dev-stm32-octospi")]
+    octospim::register(registry)?;
     #[cfg(feature = "dev-stm32-tim")]
     tim::register(registry)?;
     #[cfg(feature = "dev-stm32-exti")]
@@ -333,6 +342,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     spi::bind(bindings)?;
     #[cfg(feature = "dev-stm32-octospi")]
     octospi::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-octospi")]
+    octospim::bind(bindings)?;
     #[cfg(feature = "dev-stm32-tim")]
     tim::bind(bindings)?;
     #[cfg(feature = "dev-stm32-exti")]
@@ -411,6 +422,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.extend([spi::schema()]);
     #[cfg(feature = "dev-stm32-octospi")]
     out.push(octospi::schema());
+    #[cfg(feature = "dev-stm32-octospi")]
+    out.push(octospim::schema());
     #[cfg(feature = "dev-stm32-tim")]
     out.push(tim::schema());
     #[cfg(feature = "dev-stm32-exti")]
