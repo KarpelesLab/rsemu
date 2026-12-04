@@ -319,3 +319,11 @@ target_link_libraries(uart_timing pico_stdlib hardware_uart)
 pico_enable_stdio_uart(uart_timing 1)
 pico_enable_stdio_usb(uart_timing 0)
 pico_add_extra_outputs(uart_timing)
+
+# tests/rp2350_pin_waves.rs: waveforms on pins nobody observes, as software
+# reads them — INTR's raw edge latch, a forced PIO instruction, SPI pins.
+add_executable(pin_waves pin_waves.c)
+target_link_libraries(pin_waves pico_stdlib hardware_pio hardware_pwm hardware_spi)
+pico_enable_stdio_uart(pin_waves 1)
+pico_enable_stdio_usb(pin_waves 0)
+pico_add_extra_outputs(pin_waves)
