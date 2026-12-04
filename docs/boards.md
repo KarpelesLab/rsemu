@@ -481,6 +481,19 @@ beside another chip — two clock roots, two address spaces, one shared I2C bus
 — and `machines/tests/stm32c011-pair.machine` does exactly that, with one chip
 reading and writing the other over I2C. `docs/platforms/stm32c0.md` has the
 account. `rsemu run stm32c011 --media firmware=app.bin`.
+`stm32h743` is the first Cortex-M7: an **STM32H743ZI**, the NUCLEO-H743ZI2's
+part, with the M7's 16 KiB instruction and data caches, its 64 KiB ITCM at
+zero and 128 KiB DTCM, 2 MiB of flash in two banks of 128 KiB sectors
+(`st.flash-h7`, with its 256-bit write buffer), 512 KiB of AXI SRAM and the D2
+and D3 SRAMs, and USART3 on the terminal. RCC models the three domains and
+PLL1 to 480 MHz, and PWR the supply configuration firmware has to write
+before it may change the voltage scale — an image that skips it spins on
+`VOSRDY` as the part does. The data cache is coherent unless the board's
+`cache` parameter says `incoherent`, which holds its lines: a DMA-written
+buffer stays stale until firmware invalidates it, and that is the mode for
+finding a driver that forgets to. The machine file lists what has no class
+yet (EXTI, MDMA, DMAMUX, QUADSPI, the SPIs, the display path).
+`rsemu run stm32h743 --media firmware=app.bin`.
 
 `stm32f205` is the F4's predecessor: an **STM32F205RE**, a Cortex-M3 at up to
 120 MHz with no FPU, 512 KiB of flash and 112 + 16 KiB of SRAM, on the F4's

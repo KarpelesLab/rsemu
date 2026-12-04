@@ -1,0 +1,455 @@
+# stm32h743 — an STMicroelectronics STM32H743ZIT6.
+#
+#   rsemu run stm32h743 --media firmware=app.bin
+#
+# A Cortex-M7 at up to 480 MHz with its 16 KiB instruction and data caches,
+# 64 KiB of ITCM and 128 KiB of DTCM, 2 MiB of flash in two banks of 128 KiB
+# sectors, 512 KiB of AXI SRAM, SRAM1–SRAM3 in the D2 domain and SRAM4 and
+# the backup SRAM in D3 — in the LQFP144 package used on ST's NUCLEO-H743ZI2,
+# with USART3, that board's ST-LINK virtual COM port, as the console. It
+# boots from flash through `BOOT_ADD0` = 0x0800 (the core's `VTOR` resets to
+# 0x08000000; the ITCM is at zero) on the 64 MHz HSI, and `st.rcc` re-rates
+# the clock tree as firmware programs its three domains and PLL1.
+#
+# The data cache is the coherent model by default: maintenance is accepted
+# and memory is always current. `cache = "incoherent"` holds its lines, so a
+# DMA-written buffer is stale until `SCB_InvalidateDCache_by_Addr` and a
+# buffer the core wrote is unseen by DMA until it is cleaned — the bugs that
+# model exists to catch (src/cpu/arm/v7m/cache.rs).
+#
+# Firmware must write the supply configuration (`HAL_PWREx_ConfigSupply`)
+# before it changes the voltage scale: an image that skips it spins on
+# `PWR_D3CR.VOSRDY` for ever, as the part does (RM0433 §6.4.1; `st.pwr`'s
+# H7 notes).
+#
+# Sources. ST **RM0433** Rev 9 (the STM32H742/743/750/753 reference manual)
+# for the memory map (§2.3.2, Table 7 and Figure 7), the embedded flash
+# (§4), the power controller (§6), the RCC (§8), the GPIO reset values
+# (§11.4) and the vector table (§21, Table 145). ST's CMSIS device header
+# `stm32h743xx.h` (cmsis-device-h7, Apache-2.0) for every base address,
+# `IRQn_Type` and `RCC_*ENR_*EN_Pos` below — each base and vector was then
+# checked against the manual. The DEV_ID (0x450) and revision V's REV_ID
+# (0x2003) are RM0433 §61.5.8's. The Cortex-M7 TRM (DDI 0489) for the
+# TCM windows. No emulator source of any licence was consulted
+# (ROADMAP.md §1).
+#
+# ---------------------------------------------------------------------------
+# What is not here
+# ---------------------------------------------------------------------------
+#
+# The EXTI (the H7's has per-CPU registers no `st.exti` variant decodes),
+# SYSCFG beyond a scratch page (`syscfg` below), MDMA, BDMA, DMAMUX1/2,
+# QUADSPI, the SPIs (the H7's SPI is a new block), ADCs, DAC, LTDC, DMA2D,
+# JPEG, Ethernet, USB OTG, FDCAN, SAI, SPDIFRX, DFSDM, HRTIM, LPTIMs, the
+# comparators, HSEM and the RAMECC monitors: none has a class here, and an
+# access to any of their addresses is a BusFault. DMA1 and DMA2 are placed
+# with no request routing (DMAMUX1 is what feeds them on this part), so they
+# serve memory-to-memory transfers. The system memory (the ST bootloader,
+# 0x1FF00000) is not present. The double-precision half of the M7's FPU is
+# not modelled (`cpu.arm.v7m`): build firmware `-mfpu=fpv5-sp-d16`.
+#
+# The D2 SRAMs answer whether or not `RCC_AHB2ENR.SRAMxEN` is set: memory is
+# not behind a clock gate in this model.
+
+machine "stm32h743" {
+  param console = "console"     # USART3 — the ST-LINK virtual COM port
+  param flash   = 2M
+  param seed    = 1
+  # The data cache's model: "coherent" or "incoherent".
+  param cache   = "coherent"
+  # SDMMC1's card slot. Empty unless a host opens it.
+  param sd-slot = "sd0"
+
+  # The memory map: `stm32h743xx.h`'s `D1_ITCMRAM_BASE`, `D1_DTCMRAM_BASE`,
+  # `D1_AXISRAM_BASE`, `D2_AHBSRAM_BASE`, `D3_SRAM_BASE`, `D3_BKPSRAM_BASE`,
+  # `FLASH_BANK1_BASE` and the `Dx_yyyPERIPH_BASE` definitions.
+  param itcm-base   = 0x00000000
+  param dtcm-base   = 0x20000000
+  param flash-base  = 0x08000000
+  param axi-base    = 0x24000000
+  param sram1-base  = 0x30000000
+  param sram2-base  = 0x30020000
+  param sram3-base  = 0x30040000
+  param sram4-base  = 0x38000000
+  param bkp-base    = 0x38800000
+  param d2-apb1     = 0x40000000
+  param d2-apb2     = 0x40010000
+  param d2-ahb1     = 0x40020000
+  param d2-ahb2     = 0x48020000
+  param d1-apb1     = 0x50000000
+  param d1-ahb1     = 0x52000000
+  param d3-apb1     = 0x58000000
+  param d3-ahb1     = 0x58020000
+
+  # The reference oscillator. 8 MHz is what the NUCLEO-H743ZI2's ST-LINK
+  # gives the HSE from its MCO; `st.rcc`'s `hse` below has to agree. Every
+  # internal source is an exact ratio of it: the HSI's 64 MHz is hse * 8.
+  osc hse = 8000000 Hz
+  osc lsi = 32000 Hz
+  osc lse = 32768 Hz
+  # One tick of a USART's domain is one character time: 115200 baud, 10
+  # bits a character.
+  osc uartclk = 11520 Hz
+
+  # The clock tree RCC drives, at its reset values: SYSCLK on the HSI at
+  # 64 MHz, every prescaler at /1. The core runs on `cpuclk`, which
+  # D1CPRE divides from SYSCLK and HPRE divides into HCLK.
+  object sysclk  "clock" { clock = hse * 8 }
+  object cpuclk  "clock" { clock = sysclk }
+  object hclk    "clock" { clock = cpuclk }
+  object pclk1   "clock" { clock = hclk }
+  object pclk2   "clock" { clock = hclk }
+  object pclk3   "clock" { clock = hclk }
+  object pclk4   "clock" { clock = hclk }
+  object timclk1 "clock" { clock = hclk }
+  object timclk2 "clock" { clock = hclk }
+
+  space mem { width = 32 }
+
+  # `__NVIC_PRIO_BITS` is 4; the last `IRQn_Type` is WAKEUP_PIN_IRQn, 149.
+  # The caches are the H743's 16 KiB each (RM0433 §2.1, "L1-cache: 16
+  # Kbytes of instruction cache and 16 Kbytes of data cache"), the TCMs its
+  # 64 KiB ITCM and 128 KiB DTCM (§2.3.2).
+  object cpu "cpu.arm.v7m" {
+    clock         = cpuclk
+    space         = mem
+    part          = "cortex-m7f"
+    priority-bits = 4
+    vtor          = flash-base
+    cache         = cache
+    icache        = 16K
+    dcache        = 16K
+    itcm          = 64K
+    dtcm          = 128K
+  }
+
+  object itcm    "ram" { size = 64K }
+  object dtcm    "ram" { size = 128K }
+  object axisram "ram" { size = 512K }
+  object sram1   "ram" { size = 128K }
+  object sram2   "ram" { size = 128K }
+  object sram3   "ram" { size = 32K }
+  object sram4   "ram" { size = 64K }
+  object bkpsram "ram" { size = 4K }
+
+  object eflash "st.flash-h7" {
+    clock = hclk
+    size  = flash
+    image = "firmware"
+  }
+
+  object rcc "st.rcc" {
+    clock   = hse
+    variant = "h7"
+    hse     = 8000000
+    lsi     = 32000
+    lse     = 32768
+    sysclk  = "sysclk", cpuclk = "cpuclk", hclk = "hclk"
+    pclk1   = "pclk1", pclk2 = "pclk2", pclk3 = "pclk3", pclk4 = "pclk4"
+    timclk1 = "timclk1", timclk2 = "timclk2"
+    # The reset controller: a cause resets the whole chip, not the core alone.
+    system-reset = true
+  }
+  object pwr "st.pwr" { clock = hse, variant = "h7" }
+
+  # SYSCFG is not modelled. A page of storage stands in for it so that the
+  # writes ST's HAL makes there — `PWRCR.ODEN` on the way to VOS0, the
+  # compensation cell, `EXTICR` — land and read back rather than fault;
+  # none of them does anything.
+  object syscfg "ram" { size = 1K }
+
+  # The factory signature: the 96-bit UID at `UID_BASE` 0x1FF1E800 and the
+  # flash size in KiB at `FLASHSIZE_BASE` (+0x80). The UID is drawn from
+  # `seed`.
+  object devinfo "st.devinfo" {
+    size = 0x82, flash-kb = 2048, seed = seed
+    uid-offset = 0x0, flash-size-offset = 0x80
+  }
+  # DEV_ID 0x450, REV_ID 0x2003 (revision V). `SystemInit` reads it: below
+  # 0x2000 it applies the revision Y AXI workaround, a store into the GPV
+  # this board does not map.
+  object dbgmcu "st.dbgmcu" { dev-id = 0x450, rev-id = 0x2003 }
+
+  # GPIO A–K: every port of the die (RM0433 Table 8). Reset values:
+  # RM0433 §11.4.1, §11.4.3, §11.4.4. The F4's register file: the H7 port
+  # has no `BRR`.
+  object gpioa "st.gpio" { moder-reset = 0xabffffff, ospeedr-reset = 0x0c000000, pupdr-reset = 0x64000000 }
+  object gpiob "st.gpio" { moder-reset = 0xfffffebf, ospeedr-reset = 0x000000c0, pupdr-reset = 0x00000100 }
+  object gpioc "st.gpio" { moder-reset = 0xffffffff }
+  object gpiod "st.gpio" { moder-reset = 0xffffffff }
+  object gpioe "st.gpio" { moder-reset = 0xffffffff }
+  object gpiof "st.gpio" { moder-reset = 0xffffffff }
+  object gpiog "st.gpio" { moder-reset = 0xffffffff }
+  object gpioh "st.gpio" { moder-reset = 0xffffffff }
+  object gpioi "st.gpio" { moder-reset = 0xffffffff }
+  object gpioj "st.gpio" { moder-reset = 0xffffffff }
+  object gpiok "st.gpio" { moder-reset = 0xffffffff }
+
+  # USART3 is the console. The H7's USART is the FIFO-and-PRESC block
+  # `variant = "u5"` decodes; it has no `AUTOCR`, which reads as zero.
+  object usart1  "st.usart" { clock = uartclk, variant = "u5", port = "usart1" }
+  object usart2  "st.usart" { clock = uartclk, variant = "u5", port = "usart2" }
+  object usart3  "st.usart" { clock = uartclk, variant = "u5", port = console }
+  object uart4   "st.usart" { clock = uartclk, variant = "u5", port = "uart4" }
+  object uart5   "st.usart" { clock = uartclk, variant = "u5", port = "uart5" }
+  object usart6  "st.usart" { clock = uartclk, variant = "u5", port = "usart6" }
+  object uart7   "st.usart" { clock = uartclk, variant = "u5", port = "uart7" }
+  object uart8   "st.usart" { clock = uartclk, variant = "u5", port = "uart8" }
+  object lpuart1 "st.usart" { clock = uartclk, variant = "u5", port = "lpuart1", lpuart = true }
+
+  # Timers on the F4 register map, which the H7's matches through `DMAR`
+  # (+0x4C); `CCMR3`, `CCR5`/`CCR6`, `AF1`/`AF2` and `TISEL` are not
+  # decoded. TIM2 and TIM5 are the 32-bit ones.
+  object tim1  "st.tim" { clock = timclk2, variant = "advanced", channels = 4 }
+  object tim8  "st.tim" { clock = timclk2, variant = "advanced", channels = 4 }
+  object tim2  "st.tim" { clock = timclk1, variant = "general", channels = 4, width = 32 }
+  object tim3  "st.tim" { clock = timclk1, variant = "general", channels = 4 }
+  object tim4  "st.tim" { clock = timclk1, variant = "general", channels = 4 }
+  object tim5  "st.tim" { clock = timclk1, variant = "general", channels = 4, width = 32 }
+  object tim6  "st.tim" { clock = timclk1, variant = "basic" }
+  object tim7  "st.tim" { clock = timclk1, variant = "basic" }
+
+  # IWDG1 with its window register; WWDG1.
+  object iwdg "st.iwdg" { clock = lsi, window = true }
+  object wwdg "st.wwdg" { clock = pclk3 }
+  # The programmable CRC unit.
+  object crc  "st.crc"  { variant = "v2" }
+  # The RNG; its numbers come from `seed`, not the host.
+  object rng  "st.rng"  { clock = hse, seed = seed }
+  object rtc  "st.rtc"  { clock = lse, epoch = "2024-01-01T00:00:00" }
+
+  # I2C1–I2C4: the TIMINGR block, with nothing on their buses.
+  object i2c1 "st.i2c-v2" { clock = pclk1, link = "wired" }
+  object i2c2 "st.i2c-v2" { clock = pclk1, link = "wired" }
+  object i2c3 "st.i2c-v2" { clock = pclk1, link = "wired" }
+  object i2c4 "st.i2c-v2" { clock = pclk4, link = "wired" }
+
+  # SDMMC1, the H7's own host controller with its internal DMA.
+  object sdmmc1 "stm32.sdmmc" { slot = sd-slot }
+
+  # DMA1 and DMA2, the stream controller (RM0433 §16). One beat per AHB
+  # cycle.
+  object dma1 "st.dma" { clock = hclk, space = mem, variant = "stream" }
+  object dma2 "st.dma" { clock = hclk, space = mem, variant = "stream" }
+
+  # The FMC. `SystemInit` writes `BTCR[0]` to switch bank 1 off out of
+  # reset, so its registers have to be there (`FMC_R_BASE`, 0x52004000).
+  # Nothing is on the external bus.
+  space fmcbus { width = 28, unassigned = read-as-zeros }
+  object fmc "st.fmc" { bus = "fmcbus" }
+
+  # ---------------------------------------------------------------------
+  # The map
+  # ---------------------------------------------------------------------
+  map mem itcm-base   size 64K   = itcm
+  map mem flash-base  size flash = eflash.array
+  map mem dtcm-base   size 128K  = dtcm
+  map mem axi-base    size 512K  = axisram
+  map mem sram1-base  size 128K  = sram1
+  map mem sram2-base  size 128K  = sram2
+  map mem sram3-base  size 32K   = sram3
+  map mem sram4-base  size 64K   = sram4
+  map mem bkp-base    size 4K    = bkpsram
+  map mem 0x1ff1e800  size 0x82  = devinfo   # UID_BASE
+
+  map mem d2-apb1 + 0x0000 size 0x64  = tim2
+  map mem d2-apb1 + 0x0400 size 0x64  = tim3
+  map mem d2-apb1 + 0x0800 size 0x64  = tim4
+  map mem d2-apb1 + 0x0c00 size 0x64  = tim5
+  map mem d2-apb1 + 0x1000 size 0x64  = tim6
+  map mem d2-apb1 + 0x1400 size 0x64  = tim7
+  map mem d2-apb1 + 0x4400 size 0x34  = usart2
+  map mem d2-apb1 + 0x4800 size 0x34  = usart3
+  map mem d2-apb1 + 0x4c00 size 0x34  = uart4
+  map mem d2-apb1 + 0x5000 size 0x34  = uart5
+  map mem d2-apb1 + 0x5400 size 0x2c  = i2c1
+  map mem d2-apb1 + 0x5800 size 0x2c  = i2c2
+  map mem d2-apb1 + 0x5c00 size 0x2c  = i2c3
+  map mem d2-apb1 + 0x7800 size 0x34  = uart7
+  map mem d2-apb1 + 0x7c00 size 0x34  = uart8
+  map mem d2-apb2 + 0x0000 size 0x64  = tim1
+  map mem d2-apb2 + 0x0400 size 0x64  = tim8
+  map mem d2-apb2 + 0x1000 size 0x34  = usart1
+  map mem d2-apb2 + 0x1400 size 0x34  = usart6
+  map mem d2-ahb1 + 0x0000 size 0xd0  = dma1
+  map mem d2-ahb1 + 0x0400 size 0xd0  = dma2
+  map mem d2-ahb2 + 0x1800 size 0x0c  = rng
+  map mem d1-apb1 + 0x3000 size 0x0c  = wwdg
+  map mem d1-ahb1 + 0x2000 size 0x164 = eflash      # FLASH_R_BASE
+  map mem d1-ahb1 + 0x4000 size 0x120 = fmc         # FMC_R_BASE
+  map mem d1-ahb1 + 0x7000 size 0x400 = sdmmc1
+  map mem d3-apb1 + 0x0400 size 1K    = syscfg
+  map mem d3-apb1 + 0x0c00 size 0x34  = lpuart1
+  map mem d3-apb1 + 0x1c00 size 0x2c  = i2c4
+  map mem d3-apb1 + 0x4000 size 0xd0  = rtc
+  map mem d3-apb1 + 0x4800 size 0x14  = iwdg
+  map mem d3-ahb1 + 0x0000 size 0x28  = gpioa
+  map mem d3-ahb1 + 0x0400 size 0x28  = gpiob
+  map mem d3-ahb1 + 0x0800 size 0x28  = gpioc
+  map mem d3-ahb1 + 0x0c00 size 0x28  = gpiod
+  map mem d3-ahb1 + 0x1000 size 0x28  = gpioe
+  map mem d3-ahb1 + 0x1400 size 0x28  = gpiof
+  map mem d3-ahb1 + 0x1800 size 0x28  = gpiog
+  map mem d3-ahb1 + 0x1c00 size 0x28  = gpioh
+  map mem d3-ahb1 + 0x2000 size 0x28  = gpioi
+  map mem d3-ahb1 + 0x2400 size 0x28  = gpioj
+  map mem d3-ahb1 + 0x2800 size 0x28  = gpiok
+  map mem d3-ahb1 + 0x4400 size 0x180 = rcc
+  map mem d3-ahb1 + 0x4800 size 0x2c  = pwr
+  map mem d3-ahb1 + 0x4c00 size 0x18  = crc
+  map mem 0x5c001000       size 0x10  = dbgmcu      # DBGMCU_BASE
+  map mem 0x60000000       size 256M  = fmc.bank1   # FMC bank 1: NE1-NE4
+
+  # ---------------------------------------------------------------------
+  # Interrupts: `IRQn_Type` in stm32h743xx.h, interrupt n -> cpu.irq{n}
+  # ---------------------------------------------------------------------
+  wire wwdg.ewi      -> cpu.irq0   # WWDG
+  wire eflash.irq    -> cpu.irq4   # FLASH
+  wire rcc.irq       -> cpu.irq5   # RCC
+  wire dma1.irq0     -> cpu.irq11  # DMA1_Stream0
+  wire dma1.irq1     -> cpu.irq12  # DMA1_Stream1
+  wire dma1.irq2     -> cpu.irq13  # DMA1_Stream2
+  wire dma1.irq3     -> cpu.irq14  # DMA1_Stream3
+  wire dma1.irq4     -> cpu.irq15  # DMA1_Stream4
+  wire dma1.irq5     -> cpu.irq16  # DMA1_Stream5
+  wire dma1.irq6     -> cpu.irq17  # DMA1_Stream6
+  wire tim1.irq      -> cpu.irq24  # TIM1_BRK
+  wire tim1.irq-up   -> cpu.irq25  # TIM1_UP
+  wire tim1.irq-trg  -> cpu.irq26  # TIM1_TRG_COM
+  wire tim1.irq-cc   -> cpu.irq27  # TIM1_CC
+  wire tim2.irq      -> cpu.irq28  # TIM2
+  wire tim3.irq      -> cpu.irq29  # TIM3
+  wire tim4.irq      -> cpu.irq30  # TIM4
+  wire i2c1.ev       -> cpu.irq31  # I2C1_EV
+  wire i2c1.er       -> cpu.irq32  # I2C1_ER
+  wire i2c2.ev       -> cpu.irq33  # I2C2_EV
+  wire i2c2.er       -> cpu.irq34  # I2C2_ER
+  wire usart1.irq    -> cpu.irq37  # USART1
+  wire usart2.irq    -> cpu.irq38  # USART2
+  wire usart3.irq    -> cpu.irq39  # USART3
+  wire tim8.irq      -> cpu.irq43  # TIM8_BRK_TIM12
+  wire tim8.irq-up   -> cpu.irq44  # TIM8_UP_TIM13
+  wire tim8.irq-trg  -> cpu.irq45  # TIM8_TRG_COM_TIM14
+  wire tim8.irq-cc   -> cpu.irq46  # TIM8_CC
+  wire dma1.irq7     -> cpu.irq47  # DMA1_Stream7
+  wire fmc.irq       -> cpu.irq48  # FMC
+  wire sdmmc1.irq    -> cpu.irq49  # SDMMC1
+  wire tim5.irq      -> cpu.irq50  # TIM5
+  wire uart4.irq     -> cpu.irq52  # UART4
+  wire uart5.irq     -> cpu.irq53  # UART5
+  wire tim6.irq      -> cpu.irq54  # TIM6_DAC
+  wire tim7.irq      -> cpu.irq55  # TIM7
+  wire dma2.irq0     -> cpu.irq56  # DMA2_Stream0
+  wire dma2.irq1     -> cpu.irq57  # DMA2_Stream1
+  wire dma2.irq2     -> cpu.irq58  # DMA2_Stream2
+  wire dma2.irq3     -> cpu.irq59  # DMA2_Stream3
+  wire dma2.irq4     -> cpu.irq60  # DMA2_Stream4
+  wire dma2.irq5     -> cpu.irq68  # DMA2_Stream5
+  wire dma2.irq6     -> cpu.irq69  # DMA2_Stream6
+  wire dma2.irq7     -> cpu.irq70  # DMA2_Stream7
+  wire usart6.irq    -> cpu.irq71  # USART6
+  wire i2c3.ev       -> cpu.irq72  # I2C3_EV
+  wire i2c3.er       -> cpu.irq73  # I2C3_ER
+  wire rng.irq       -> cpu.irq80  # RNG
+  wire uart7.irq     -> cpu.irq82  # UART7
+  wire uart8.irq     -> cpu.irq83  # UART8
+  wire i2c4.ev       -> cpu.irq95  # I2C4_EV
+  wire i2c4.er       -> cpu.irq96  # I2C4_ER
+  wire lpuart1.irq   -> cpu.irq142 # LPUART1
+
+  # ---------------------------------------------------------------------
+  # Clock enables and resets, RCC -> peripheral: the header's
+  # RCC_xxxENR_yyyEN_Pos and RCC_xxxRSTR_yyyRST_Pos. `apb1en`/`apb1rst`
+  # are APB1LENR/APB1LRSTR. The flash interface, the RCC and the PWR have
+  # no enable bit; the IWDG runs on the LSI and the RTC's APB interface on
+  # RTCAPBEN.
+  # ---------------------------------------------------------------------
+  wire rcc.ahb1en0  -> dma1.enable
+  wire rcc.ahb1rst0 -> dma1.reset
+  wire rcc.ahb1en1  -> dma2.enable
+  wire rcc.ahb1rst1 -> dma2.reset
+  wire rcc.ahb2en6  -> rng.enable
+  wire rcc.ahb2rst6 -> rng.reset
+  wire rcc.ahb3en12  -> fmc.enable
+  wire rcc.ahb3rst12 -> fmc.reset
+  wire rcc.ahb3en16  -> sdmmc1.enable
+  wire rcc.ahb3rst16 -> sdmmc1.reset
+  wire rcc.ahb4en0  -> gpioa.enable
+  wire rcc.ahb4rst0 -> gpioa.reset
+  wire rcc.ahb4en1  -> gpiob.enable
+  wire rcc.ahb4rst1 -> gpiob.reset
+  wire rcc.ahb4en2  -> gpioc.enable
+  wire rcc.ahb4rst2 -> gpioc.reset
+  wire rcc.ahb4en3  -> gpiod.enable
+  wire rcc.ahb4rst3 -> gpiod.reset
+  wire rcc.ahb4en4  -> gpioe.enable
+  wire rcc.ahb4rst4 -> gpioe.reset
+  wire rcc.ahb4en5  -> gpiof.enable
+  wire rcc.ahb4rst5 -> gpiof.reset
+  wire rcc.ahb4en6  -> gpiog.enable
+  wire rcc.ahb4rst6 -> gpiog.reset
+  wire rcc.ahb4en7  -> gpioh.enable
+  wire rcc.ahb4rst7 -> gpioh.reset
+  wire rcc.ahb4en8  -> gpioi.enable
+  wire rcc.ahb4rst8 -> gpioi.reset
+  wire rcc.ahb4en9  -> gpioj.enable
+  wire rcc.ahb4rst9 -> gpioj.reset
+  wire rcc.ahb4en10  -> gpiok.enable
+  wire rcc.ahb4rst10 -> gpiok.reset
+  wire rcc.ahb4en19  -> crc.enable
+  wire rcc.ahb4rst19 -> crc.reset
+  wire rcc.apb1en0  -> tim2.enable
+  wire rcc.apb1rst0 -> tim2.reset
+  wire rcc.apb1en1  -> tim3.enable
+  wire rcc.apb1rst1 -> tim3.reset
+  wire rcc.apb1en2  -> tim4.enable
+  wire rcc.apb1rst2 -> tim4.reset
+  wire rcc.apb1en3  -> tim5.enable
+  wire rcc.apb1rst3 -> tim5.reset
+  wire rcc.apb1en4  -> tim6.enable
+  wire rcc.apb1rst4 -> tim6.reset
+  wire rcc.apb1en5  -> tim7.enable
+  wire rcc.apb1rst5 -> tim7.reset
+  wire rcc.apb1en17  -> usart2.enable
+  wire rcc.apb1rst17 -> usart2.reset
+  wire rcc.apb1en18  -> usart3.enable
+  wire rcc.apb1rst18 -> usart3.reset
+  wire rcc.apb1en19  -> uart4.enable
+  wire rcc.apb1rst19 -> uart4.reset
+  wire rcc.apb1en20  -> uart5.enable
+  wire rcc.apb1rst20 -> uart5.reset
+  wire rcc.apb1en21  -> i2c1.enable
+  wire rcc.apb1rst21 -> i2c1.reset
+  wire rcc.apb1en22  -> i2c2.enable
+  wire rcc.apb1rst22 -> i2c2.reset
+  wire rcc.apb1en23  -> i2c3.enable
+  wire rcc.apb1rst23 -> i2c3.reset
+  wire rcc.apb1en30  -> uart7.enable
+  wire rcc.apb1rst30 -> uart7.reset
+  wire rcc.apb1en31  -> uart8.enable
+  wire rcc.apb1rst31 -> uart8.reset
+  wire rcc.apb2en0  -> tim1.enable
+  wire rcc.apb2rst0 -> tim1.reset
+  wire rcc.apb2en1  -> tim8.enable
+  wire rcc.apb2rst1 -> tim8.reset
+  wire rcc.apb2en4  -> usart1.enable
+  wire rcc.apb2rst4 -> usart1.reset
+  wire rcc.apb2en5  -> usart6.enable
+  wire rcc.apb2rst5 -> usart6.reset
+  wire rcc.apb3en6  -> wwdg.enable
+  wire rcc.apb4en3  -> lpuart1.enable
+  wire rcc.apb4rst3 -> lpuart1.reset
+  wire rcc.apb4en7  -> i2c4.enable
+  wire rcc.apb4rst7 -> i2c4.reset
+
+  # The backup domain: PWR_CR1.DBP opens RCC_BDCR, and RTCEN/BDRST reach
+  # the RTC.
+  wire pwr.dbp   -> rcc.dbp
+  wire rcc.rtcen -> rtc.rtcen
+  wire rcc.bdrst -> rtc.bdrst
+
+  # Reset causes into RCC_RSR, each of which resets the chip.
+  wire cpu.sysresetreq -> rcc.sftrst
+  wire iwdg.reset      -> rcc.iwdgrst
+  wire wwdg.reset      -> rcc.wwdgrst
+}

@@ -305,6 +305,8 @@ full = [
     "machine-stm32c011",
     "machine-stm32f205",
     "machine-stm32l496",
+    "dev-stm32-flash-h7",
+    "machine-stm32h743",
     "dev-rp2350",
     "machine-rp2350a",
     "machine-rp2350a-riscv",
@@ -2580,6 +2582,22 @@ dev-stm32-hash = []
 # stm32u585xx.h and stm32wb55xx.h offsets (Apache-2.0); no emulator source was
 # consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-flash = []
+
+# The STM32H7 embedded flash interface (src/dev/stm32/flash_h7.rs, class
+# `st.flash-h7`): RM0433 §4's controller for the H742/743/750/753, a class of
+# its own because nothing about it is a variant of `st.flash` -- two banks,
+# each with its own KEYR/CR/SR/CCR, 128 KiB sectors, and a 256-bit write buffer
+# per bank that programs a whole flash word at a time (WBNE, QW, FW force-write,
+# INCERR/STRBERR/PGSERR, WRPERR from WPSN). A flash word programmed twice keeps
+# an ECC that no longer matches: with `read-guard = true` reading it is
+# DBECCERR, ECC_FA and a bus error. The option bytes are the _CUR/_PRG pairs
+# OPTSTART commits, with RM0433 Table 21's factory values; RDP, PCROP and the
+# secure areas are stored and not enforced. The array is a store on its read
+# side, as `st.flash`'s is, so a fetch never calls the device. Written from ST
+# RM0433 §4 with the CMSIS stm32h743xx.h offsets (Apache-2.0); no emulator
+# source was consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no
+# dependencies.
+dev-stm32-flash-h7 = []
 # The STM32 real-time clock (src/dev/stm32/rtc.rs): one class, `st.rtc`, and
 # the only peripheral on the die that keeps its state across a system reset --
 # which is why firmware parks a reset reason in one of the thirty-two `BKPxR`
@@ -3037,6 +3055,42 @@ machine-stm32f205 = [
 # with `RCC_CSR.FWRSTF`). The L476's classes plus `dev-stm32-firewall` and
 # the CRS (`dev-stm32-crs`); adds no dependencies.
 machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall", "dev-stm32-crs"]
+
+# The STM32H743 board (machines/stm32h743.machine): an STM32H743ZI as on ST's
+# NUCLEO-H743ZI2 -- a Cortex-M7 with its 16 KiB instruction and data caches,
+# 64 KiB ITCM and 128 KiB DTCM, 2 MiB of flash in two banks of 128 KiB sectors,
+# 512 KiB of AXI SRAM, SRAM1-4 and the backup SRAM -- with USART3 on the
+# terminal. It boots from flash through BOOT_ADD0 on the 64 MHz HSI; RCC models
+# the three domains and PLL1 (`variant = "h7"`), PWR the supply configuration
+# firmware must write before it changes VOS, and the data cache is the coherent
+# model unless the board's `cache` parameter says "incoherent". What has no
+# class (EXTI, MDMA, DMAMUX, QUADSPI, the SPIs, the display path and more) is
+# left unmapped. Written from ST RM0433 and the CMSIS stm32h743xx.h
+# (Apache-2.0). Adds no dependencies.
+machine-stm32h743 = [
+    "cpu-arm-v7m",
+    # FPv5-SP-D16: `part = "cortex-m7f"`. The H743's double-precision half is
+    # not modelled, so firmware is built `-mfpu=fpv5-sp-d16`.
+    "cpu-arm-v7m-fp",
+    "dev-stm32",
+    "dev-stm32-rcc",
+    "dev-stm32-pwr",
+    "dev-stm32-flash-h7",
+    "dev-stm32-tim",
+    "dev-stm32-wdg",
+    "dev-stm32-dbgmcu",
+    "dev-stm32-crc",
+    "dev-stm32-rng",
+    "dev-stm32-rtc",
+    "dev-stm32-dma",
+    # I2C1-4, placed with nothing on their buses.
+    "dev-stm32-i2c-v2",
+    # SDMMC1, the H7's own host controller with its internal DMA. It brings
+    # `dev-sd-card`; the slot is empty until a host opens it.
+    "dev-stm32-sdmmc",
+    # The FMC, whose registers SystemInit writes before main.
+    "dev-stm32-fmc",
+]
 
 # The Raspberry Pi RP2350's own blocks (src/dev/rp2): the `rp.*` classes --
 # RESETS first, the rest of the SoC as they land -- and the atomic

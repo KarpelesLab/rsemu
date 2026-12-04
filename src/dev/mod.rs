@@ -266,6 +266,7 @@ pub mod sms;
     feature = "dev-stm32-usbfs",
     feature = "dev-stm32-hash",
     feature = "dev-stm32-flash",
+    feature = "dev-stm32-flash-h7",
     feature = "dev-stm32-rcc",
     feature = "dev-stm32-pwr",
     feature = "dev-stm32-icache",
