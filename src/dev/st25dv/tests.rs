@@ -1644,3 +1644,52 @@ fn a_kc_snapshot_round_trips_mid_switch_and_mid_write() {
     assert_eq!(save(&other), save(&part));
     assert_eq!(switch(&obus, RF_SWITCH_OFF), Ack::Ack, "and so did I2C_CFG");
 }
+
+#[test]
+fn rf_switch_off_during_an_rf_write_waits_for_its_programming() {
+    let (part, bus) = kc(&[]);
+    write_sys(&part, &bus, sys_kc::I2C_CFG, 0x1a | sys_kc::RF_SWITCHOFF_EN);
+    write_sys(&part, &bus, sys_kc::GPO2, 0x0c | sys_kc::I2C_RF_OFF_EN);
+    field_on(&part);
+    // Let the field-change pulse run out before anything else.
+    part.advance_to(part.ticks() + 1000);
+    assert_eq!(part.gpo(), Drive::HiZ);
+
+    let t = part.ticks();
+    rf_post(
+        &part,
+        &[rf::Command::WriteBlocks {
+            block: 4,
+            data: &[1, 2, 3, 4],
+        }],
+    );
+    part.reader.clear();
+    assert!(part.busy(), "the RF write is programming");
+    // §5.3.1: "always acknowledged otherwise (even if RF is busy)"; the
+    // user address is refused, as §5.3 gives RF the device.
+    assert_eq!(switch(&bus, RF_SWITCH_OFF), Ack::Ack);
+    assert_eq!(
+        bus.start(Address::Seven(USER_ADDRESS), Direction::Read),
+        Ack::Nack
+    );
+    bus.stop();
+    assert_eq!(part.gpo(), Drive::HiZ, "no pulse at the STOP");
+    rf_post(&part, &[rf::Command::Inventory]);
+    assert!(part.reader.drain().is_empty(), "RF is already deaf");
+
+    // Figure 25 case 2: off, and the pulse, at the end of programming.
+    part.advance_to(t + DEFAULT_WRITE_TICKS);
+    assert_eq!(part.gpo(), Drive::Low);
+    assert_eq!(
+        read_one(&bus, USER_ADDRESS, dyn_reg::RF_MNGT),
+        rf_bit::RF_OFF
+    );
+    assert_eq!(read_one(&bus, USER_ADDRESS, 16), 1, "the data was written");
+
+    // The I²C host's own write cycle still refuses the switch addresses.
+    write_ok(&bus, USER_ADDRESS, 0x0020, &[9]);
+    assert_eq!(switch(&bus, RF_SWITCH_ON), Ack::Nack);
+    part.advance_to(part.ticks() + DEFAULT_WRITE_TICKS);
+    assert_eq!(switch(&bus, RF_SWITCH_ON), Ack::Ack);
+    assert_eq!(read_one(&bus, USER_ADDRESS, dyn_reg::RF_MNGT), 0x00);
+}

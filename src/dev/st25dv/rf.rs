@@ -611,8 +611,13 @@ fn run(tag: &Arc<Shared>, state: &mut State, op: u8, args: &[u8]) -> Option<Vec<
     // §5.4.2: RF_SLEEP means "ST25DV remains silent", RF_DISABLE means commands
     // are interpreted and answered `0Fh`. Both live in the *dynamic* register,
     // which is what the part acts on.
-    // A KC part's RF_OFF (DS13519 Table 25) is silent the same way.
-    if !state.field || state.rf_mngt_dyn & (rf_bit::RF_SLEEP | rf_bit::RF_OFF) != 0 {
+    // A KC part's RF_OFF (DS13519 Table 25) is silent the same way, and so
+    // is one with an RFSwitchOff owed to the write in progress (§5.3.1: "The
+    // device does not answer to the RF request").
+    if !state.field
+        || state.rf_off_owed
+        || state.rf_mngt_dyn & (rf_bit::RF_SLEEP | rf_bit::RF_OFF) != 0
+    {
         return None;
     }
     if state.rf_mngt_dyn & rf_bit::RF_DISABLE != 0 {

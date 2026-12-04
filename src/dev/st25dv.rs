@@ -143,12 +143,18 @@
 //!   (Table 84), and the UID's product-code byte is that value on an `-IE`
 //!   part and `52h`/`53h` on a `-JF` one (Table 86).
 //!
-//! Not modelled for the KC, and said here: `RFSwitchOff` while an RF write is
-//! programming the EEPROM, which §5.3.1 defers to the end of programming —
-//! here RF goes off at the STOP, since an RF command is one instant and its
-//! data is already in the array. `IC_REV` is "Depending on revision" in
-//! Table 88; the model answers the same `01h` it answers for the K series,
-//! which the datasheet does not confirm.
+//! * **`RFSwitchOff` during an RF write** (§5.3.1, Figure 25): acknowledged
+//!   "even if RF is busy", and RF goes off — with its pulse — at the end of
+//!   that write's programming rather than at the STOP. RF is already silent
+//!   in between: the request it would have answered is the write itself.
+//!
+//! Checked against **DS13519 Rev 9** (November 2026), whose changes since
+//! Rev 8 are to LPD and the pin tables only. Not confirmed, and said here:
+//! `IC_REV` is "Depending on revision" in Table 88; the model answers the
+//! same `01h` it answers for the K series. And during the I²C host's *own*
+//! write cycle the switch addresses are refused like every other: §5.3.1
+//! promises an acknowledge "even if RF is busy" and is silent on I²C busy,
+//! where §6.4.3's "the device disconnects itself from the bus" applies.
 //!
 //! # `no_std`
 //!
@@ -184,8 +190,9 @@ const CLASS_NAME: &str = "st.st25dv";
 ///
 /// Two since the KC series: the chunk carries whether the running write cycle
 /// is an I²C write's, and the phase codes gained the two RF switch commands.
+/// Three: it also carries an `RFSwitchOff` owed to the end of an RF write.
 /// Pre-1.0 and no migration.
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 
 /// The seven-bit address of the user half: `1010 0 1 1` (§6.3, Table 88, with
 /// `E2 = 0`). A machine file sees it as `0xA6`/`0xA7` on the wire.
@@ -758,6 +765,10 @@ struct State {
     /// Whether the write cycle running is an I²C write's, which on a KC part
     /// may pulse `GPO` as it completes (`GPO2.I2C_WRITE_EN`).
     i2c_wip: bool,
+    /// KC series: an `RFSwitchOff` arrived while an RF write was programming
+    /// the EEPROM, so RF goes off — and `I2C_RF_OFF_EN` pulses — when that
+    /// programming completes (DS13519 §5.3.1).
+    rf_off_owed: bool,
 
     // -- the I²C transaction ----------------------------------------------
     /// Where in a transaction the part is.
@@ -1179,6 +1190,11 @@ impl Shared {
                         self.pulse_from(&mut state, end);
                     }
                 }
+                if state.rf_off_owed {
+                    state.rf_off_owed = false;
+                    let end = state.busy_until;
+                    self.rf_switch(&mut state, true, end);
+                }
             }
             if state.pulsing && target >= state.pulse_until {
                 state.pulsing = false;
@@ -1247,9 +1263,10 @@ impl Shared {
         state.pulsing = true;
     }
 
-    /// The KC series' `RFSwitchOff` or `RFSwitchOn` took effect, at its STOP
-    /// (DS13519 §5.3.1).
-    fn rf_switch(&self, state: &mut State, off: bool) {
+    /// The KC series' `RFSwitchOff` or `RFSwitchOn` took effect at tick `at`:
+    /// its STOP, or for an off that met an RF write, the end of that write's
+    /// programming (DS13519 §5.3.1).
+    fn rf_switch(&self, state: &mut State, off: bool, at: u64) {
         if !off {
             state.rf_mngt_dyn &= !rf_bit::RF_OFF;
             return;
@@ -1261,10 +1278,10 @@ impl Shared {
         state.rf_cfg_session = false;
         state.rf_user_session = 0;
         // Table 33: "A pulse is emitted on GPO when I2C host has successfully
-        // switched the RF off" — after the STOP (§5.3.1).
+        // switched the RF off" — after the STOP, or at the end of an RF write's
+        // programming (§5.4.2, Figure 25).
         if state.sys[sys_kc::GPO2 as usize] & sys_kc::I2C_RF_OFF_EN != 0 {
-            let now = self.now(state);
-            self.pulse_from(state, now);
+            self.pulse_from(state, at);
         }
     }
 }
@@ -1691,9 +1708,12 @@ impl I2cSlave for Shared {
         {
             // DS13519 §5.3.1: acknowledged only while I2C_RF_SWITCHOFF_EN is
             // set, and only as a write — the command is the address and the
-            // STOP after it.
+            // STOP after it. It is "always acknowledged otherwise (even if RF
+            // is busy)", so an RF write's programming does not refuse it; the
+            // I²C host's own write cycle still does, as §6.4.3 disconnects the
+            // device from the bus for it.
             let enabled = state.sys[sys_kc::I2C_CFG as usize] & sys_kc::RF_SWITCHOFF_EN != 0;
-            if !enabled || dir != Direction::Write || self.is_busy(&state) {
+            if !enabled || dir != Direction::Write || (self.is_busy(&state) && state.i2c_wip) {
                 state.phase = Phase::Idle;
                 return Ack::Nack;
             }
@@ -1803,8 +1823,19 @@ impl I2cSlave for Shared {
             match state.phase {
                 Phase::Writing | Phase::Dead => self.commit(&mut state),
                 Phase::Password => self.password_command(&mut state),
-                Phase::SwitchOff => self.rf_switch(&mut state, true),
-                Phase::SwitchOn => self.rf_switch(&mut state, false),
+                // §5.3.1: "If there is a write in progress in EEPROM,
+                // following an RF write command execution, the RF is set in
+                // off mode at the completion of the write in memory."
+                Phase::SwitchOff if self.is_busy(&state) => state.rf_off_owed = true,
+                Phase::SwitchOff => {
+                    let now = self.now(&state);
+                    self.rf_switch(&mut state, true, now);
+                }
+                Phase::SwitchOn => {
+                    state.rf_off_owed = false;
+                    let now = self.now(&state);
+                    self.rf_switch(&mut state, false, now);
+                }
                 _ => {}
             }
             if state.mb_read_end {
@@ -2171,6 +2202,7 @@ impl State {
             pulsing: false,
             rf_user: false,
             i2c_wip: false,
+            rf_off_owed: false,
             phase: Phase::Idle,
             e2: false,
             addr: 0,
@@ -2228,6 +2260,7 @@ impl Device for St25dv {
             state.pulsing = false;
             state.rf_user = false;
             state.i2c_wip = false;
+            state.rf_off_owed = false;
             state.phase = Phase::Idle;
             state.addr = 0;
             state.written = 0;
@@ -2272,6 +2305,7 @@ impl Device for St25dv {
         w.write_bool(state.pulsing)?;
         w.write_bool(state.rf_user)?;
         w.write_bool(state.i2c_wip)?;
+        w.write_bool(state.rf_off_owed)?;
         w.write_u8(phase_code(state.phase))?;
         w.write_bool(state.e2)?;
         w.write_u16(state.addr)?;
@@ -2316,6 +2350,7 @@ impl Device for St25dv {
         let pulsing = r.read_bool()?;
         let rf_user = r.read_bool()?;
         let i2c_wip = r.read_bool()?;
+        let rf_off_owed = r.read_bool()?;
         let phase = phase_from_code(r.read_u8()?);
         let e2 = r.read_bool()?;
         let addr = r.read_u16()?;
@@ -2359,6 +2394,7 @@ impl Device for St25dv {
             state.pulsing = pulsing;
             state.rf_user = rf_user;
             state.i2c_wip = i2c_wip;
+            state.rf_off_owed = rf_off_owed;
             state.phase = phase;
             state.e2 = e2;
             state.addr = addr;
