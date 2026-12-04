@@ -194,6 +194,7 @@ stage_fast() {
   run "fmt" cargo fmt --all --check
   # The same step CI's rustfmt job runs after `cargo fmt`.
   run "generated machines" python3 scripts/gen-stm32l4-machines.py --check machines
+  run "generated F427 machine" python3 scripts/gen-stm32f4-machines.py --check machines
   run "clippy --all-features" \
     cargo clippy --all-targets --all-features -- -D warnings
   # The second configuration, and the one that matters for ROADMAP §0: clippy

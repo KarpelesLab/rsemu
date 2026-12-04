@@ -34,6 +34,7 @@ jobs:
       # edited by hand, or the generator was edited and not rerun. Cheap, and
       # nothing else would notice.
       - run: python3 scripts/gen-stm32l4-machines.py --check machines
+      - run: python3 scripts/gen-stm32f4-machines.py --check machines
 
   clippy:
     name: clippy

@@ -2,6 +2,7 @@
 """Derive machines/stm32f427.machine from machines/stm32f407.machine.
 
 Usage: scripts/gen-stm32f4-machines.py machines
+       scripts/gen-stm32f4-machines.py --check machines
 
 RM0090 covers the F405/415/407/417 and the F427/437/429/439 as one family,
 and an F427 is an F407 with more of everything: the same core, buses,
@@ -20,6 +21,10 @@ the catalog can resolve (see gen-stm32wb-machines.py), so the derivation
 happens here.
 
 Edit this script, not machines/stm32f427.machine.
+
+`--check` writes nothing: it derives the file in memory and fails if what is
+on disk differs, so the script and its output cannot drift apart without a
+red check.
 """
 import sys
 
@@ -43,10 +48,11 @@ HEADER = """\
 #
 # Sources: ST **RM0090** (reference manual for STM32F405/415, F407/417,
 # F427/437 and F429/439) — §2.3 Table 1 for the memory map (SRAM3 at
-# 0x20020000, the FMC registers at 0xA0000000 and bank 1 at 0x60000000), §3
-# for the dual-bank flash (Table 6, `SNB`, `MER1`, `DB1M`), §5 for PWR's
-# over-drive, §37 for the FMC, Table 62 for the vector table (`FMC` at
-# position 48), and the DBGMCU chapter for `DEV_ID` 0x419. ST's **STM32F427xx /
+# 0x20020000, the FMC registers at 0xA0000000 and bank 1 at 0x60000000, DMA2D
+# at 0x4002B000), §3 for the dual-bank flash (Table 6, `SNB`, `MER1`,
+# `DB1M`), §5 for PWR's over-drive, §6.3.10 for `AHB1ENR.DMA2DEN`, §11 for
+# DMA2D, §37 for the FMC, Table 62 for the vector table (`FMC` at position 48,
+# `DMA2D` at 90), and the DBGMCU chapter for `DEV_ID` 0x419. ST's **STM32F427xx /
 # STM32F429xx datasheet** for what the LQFP100 bonds, and the CMSIS device
 # header `stm32f427xx.h` (Apache-2.0) for every base address, checked against
 # RM0090. The Sitronix **ST7789V** datasheet for the panel's 8080-I interface.
@@ -73,17 +79,40 @@ HEADER = """\
 #   first chip select, `D/CX` on `FMC_A16`, so a command is a store to
 #   0x60000000 and a parameter or pixel a store to the address with A16 set.
 # * **PWR is `"f42x"`**: the over-drive bits and `VOS[1:0]`.
+# * **DMA2D**, the Chrom-ART accelerator (RM0090 §11), at 0x4002B000: the
+#   F427/437 have it as well as the F429/439. A bus master on `dmabus`, its
+#   interrupt at position 90, its clock `AHB1ENR.DMA2DEN`.
 # * **None of the F407 board's add-ons.** The EEPROM, the NFC tag, the secure
 #   element and the keypad on that board are, as its own comments say, not
 #   on the part; they are not here either. I2C1 is placed with nothing on
 #   its bus yet — a touch controller is a board's to add.
 #
 # What is still absent: the peripherals the F427 adds over the F407 — UART4/5,
-# USART6, UART7/8, SPI4–6, SAI1, and the F429's LTDC and DMA2D — and the
+# USART6, UART7/8, SPI4–6, SAI1, and the F429's LTDC — and the
 # CRYP/HASH an F437 would have. `SYSCFG` is the F407's block: `MEMRMP`'s
 # `FB_MODE` and `SWP_FMC` read back zero and swap nothing. The clock tree is
 # the F407 board's 168 MHz configuration; 180 MHz needs over-drive, which PWR
 # answers but nothing re-rates.
+"""
+
+# DMA2D, which the F407 does not have: placed after the two DMA controllers.
+DMA2D = """\
+
+  # -- the Chrom-ART accelerator ---------------------------------------------
+  #
+  # DMA2D (RM0090 §11), which the F427/437 carry as well as the F429/439: a
+  # blitter that fills, copies, converts and blends rectangles of pixels as a
+  # bus master. It masters `dmabus` — the bus matrix as a master sees it, so
+  # CCM is out of its reach as it is on the part — and it is lazily advanced
+  # on HCLK, a pixel costing a cycle per memory access plus `AMTCR`'s dead
+  # time (src/dev/stm32/dma2d.rs). Its interrupt is position 90
+  # (`DMA2D_IRQn`), and its clock is `RCC_AHB1ENR.DMA2DEN`, bit 23: until the
+  # firmware sets it, the block reads zero and drops writes.
+  param dma2d-off = 0xb000       # AHB1 + 0xB000
+  object dma2d "st.dma2d" { clock = hse * 21, space = dmabus, variant = "f4" }
+  wire dma2d.irq     -> cpu.irq90     # DMA2D
+  wire rcc.ahb1en23  -> dma2d.enable  # DMA2DEN
+  wire rcc.ahb1rst23 -> dma2d.reset   # DMA2DRST
 """
 
 # (old, new): each `old` must occur exactly once in stm32f407.machine.
@@ -216,6 +245,16 @@ EDITS = [
         "  # wires. Firmware still has to put those pins in alternate function for the\n"
         "  # panel to work on the part; here it does not, and nothing checks.\n",
     ),
+    (
+        '  object dma2 "st.dma" { clock = hse * 21 / 4, space = dmabus, variant = "stream" }\n',
+        '  object dma2 "st.dma" { clock = hse * 21 / 4, space = dmabus, variant = "stream" }\n'
+        + DMA2D,
+    ),
+    (
+        "  map mem ahb1-base + dma-off + dma-stride * 1 size 0xd0 = dma2\n",
+        "  map mem ahb1-base + dma-off + dma-stride * 1 size 0xd0 = dma2\n"
+        "  map mem ahb1-base + dma2d-off size 0xc00 = dma2d   # both CLUTs at +0x400/+0x800\n",
+    ),
 ]
 
 # (start, end): delete from `start` up to, not including, `end`. Each pair
@@ -320,12 +359,27 @@ def derive(src):
 
 
 def main():
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    check = bool(args) and args[0] == "--check"
+    if check:
+        args = args[1:]
+    if len(args) != 1:
         sys.exit(__doc__)
-    with open(f"{sys.argv[1]}/stm32f407.machine") as f:
+    with open(f"{args[0]}/stm32f407.machine", encoding="utf-8") as f:
         src = f.read()
-    with open(f"{sys.argv[1]}/stm32f427.machine", "w") as f:
-        f.write(derive(src))
+    path = f"{args[0]}/stm32f427.machine"
+    text = derive(src)
+    if check:
+        try:
+            with open(path, encoding="utf-8") as f:
+                on_disk = f.read()
+        except FileNotFoundError:
+            on_disk = None
+        if on_disk != text:
+            sys.exit(f"{path} is not what scripts/gen-stm32f4-machines.py writes")
+        return
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
 
 
 if __name__ == "__main__":
