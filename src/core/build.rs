@@ -132,6 +132,7 @@ features! {
     "bus-uart",
     "dev-at24c",
     "dev-st25dv",
+    "dev-st25r3916",
     "dev-atecc",
     "dev-stm32-i2c",
     "dev-stm32-i2c-v2",

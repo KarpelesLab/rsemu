@@ -243,6 +243,7 @@ full = [
     "bus-uart",
     "dev-at24c",
     "dev-st25dv",
+    "dev-st25r3916",
     "dev-atecc",
     "dev-stm32-i2c",
     "dev-stm32-i2c-v2",
@@ -1925,6 +1926,15 @@ dev-at24c = ["bus-i2c"]
 # ST DS10925 Rev 9 plus ISO/IEC 15693-3, cited by table and section. Needs
 # `bus-i2c`.
 dev-st25dv = ["bus-i2c"]
+
+# An ST ST25R3916 NFC reader in its I2C mode (src/dev/st25r3916.rs,
+# `st.st25r3916`), as a host sees it with no tag in the field: register spaces
+# A and B, the test registers, direct commands, an empty FIFO, the IC identity,
+# the oscillator's `osc_ok`, the two supply measurements, and four clear-on-read
+# interrupt registers behind an active-high `irq` pin. Enough for a driver's
+# bring-up to find the part and idle on it; nothing of the RF side. `no_std +
+# alloc`, no dependencies beyond the I2C bus.
+dev-st25r3916 = ["bus-i2c"]
 
 # The Microchip ATECC508A / ATECC608A / ATECC608B CryptoAuthentication secure
 # element (src/dev/atmel/atecc.rs): the part that sits behind the "secure
