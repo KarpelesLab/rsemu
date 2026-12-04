@@ -290,6 +290,7 @@ full = [
     "dev-stm32-adc",
     "dev-stm32-wb-cpu2",
     "machine-stm32f407",
+    "machine-stm32f427",
     "machine-stm32u575",
     "machine-stm32u585",
     "machine-stm32wb55",
@@ -2755,6 +2756,37 @@ machine-stm32f407 = [
     # pins, two drivers apiece and a pull-up, which is what `{ pull = "up" }`
     # in the machine file selects.
     "dev-keypad-matrix",
+]
+
+# The STM32F427 board (machines/stm32f427.machine plus the classes it names):
+# an STM32F427VIT6 -- the Trezor Model T's part -- derived from the F407 board
+# by scripts/gen-stm32f4-machines.py, so everything the two share is the same
+# wiring. What it adds: IDCODE 0x419, SRAM3, 2 MiB of dual-bank flash with the
+# five-bit SNB and DB1M, PWR's over-drive, and the FMC with an ST7789V on NE1
+# driven over the 8080 parallel bus, D/CX on FMC_A16 -- command at 0x60000000,
+# data with A16 set. None of the F407 board's I2C add-ons or its keypad.
+# Adds no dependencies.
+machine-stm32f427 = [
+    "cpu-arm-v7m",
+    # FPv4-SP-D16, which `part = "cortex-m4f"` asks for by name.
+    "cpu-arm-v7m-fp",
+    "dev-stm32",
+    "dev-stm32-i2c",
+    "dev-stm32-rcc",
+    "dev-stm32-pwr",
+    "dev-stm32-tim",
+    "dev-stm32-dma",
+    "dev-stm32-sdio",
+    "dev-stm32-exti",
+    "dev-stm32-crc",
+    "dev-stm32-wdg",
+    "dev-stm32-dbgmcu",
+    "dev-stm32-flash",
+    "dev-stm32-rtc",
+    "dev-stm32-rng",
+    # The FMC, `variant = "f42x"`, and the panel on its first chip select.
+    "dev-stm32-fmc",
+    "dev-st77xx",
 ]
 
 # The STM32U575 board (machines/stm32u575.machine plus the classes it names):

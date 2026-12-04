@@ -18,6 +18,11 @@
 # DDI 0403, for the core. No emulator source of any licence was consulted
 # (ROADMAP.md §1).
 #
+# **machines/stm32f427.machine is derived from this file** by
+# scripts/gen-stm32f4-machines.py, which applies the F427's differences to
+# everything below the `machine` line. After editing that part, rerun the
+# script; if an edit moved text the script anchors on, it stops and says which.
+#
 # ---------------------------------------------------------------------------
 # How a peripheral raises an interrupt here
 # ---------------------------------------------------------------------------

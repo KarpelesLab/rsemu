@@ -176,6 +176,7 @@ features! {
     "dev-stm32-adc",
     "dev-stm32-wb-cpu2",
     "machine-stm32f407",
+    "machine-stm32f427",
     "machine-stm32u575",
     "machine-stm32u585",
     "machine-stm32wb55",

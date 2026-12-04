@@ -1,0 +1,1248 @@
+# stm32f427 — an STMicroelectronics STM32F427VIT6, with a parallel TFT on
+# its FMC.
+#
+#   rsemu run stm32f427 --media firmware=app.bin
+#
+# A Cortex-M4F at 168 MHz, **2 MiB of dual-bank flash**, 112 + 16 + 64 KiB of
+# SRAM (SRAM1, SRAM2 and SRAM3, 192 KiB contiguous) plus 64 KiB of
+# core-coupled memory, in the LQFP100 — the F407VG's package, pin for pin.
+# It is the part of the Trezor Model T, and the panel on its FMC below is
+# there for the reason that board has one.
+#
+# Derived from machines/stm32f407.machine by scripts/gen-stm32f4-machines.py:
+# everything the two parts share — the core, the clock tree, the timers, the
+# DMA request matrix, EXTI, the watchdogs, the RTC, USART2, I2C1 and SDIO, at
+# the same addresses and the same vector numbers — is that file's, and is
+# explained there. Edit the script, not this file.
+#
+# Sources: ST **RM0090** (reference manual for STM32F405/415, F407/417,
+# F427/437 and F429/439) — §2.3 Table 1 for the memory map (SRAM3 at
+# 0x20020000, the FMC registers at 0xA0000000 and bank 1 at 0x60000000), §3
+# for the dual-bank flash (Table 6, `SNB`, `MER1`, `DB1M`), §5 for PWR's
+# over-drive, §37 for the FMC, Table 62 for the vector table (`FMC` at
+# position 48), and the DBGMCU chapter for `DEV_ID` 0x419. ST's **STM32F427xx /
+# STM32F429xx datasheet** for what the LQFP100 bonds, and the CMSIS device
+# header `stm32f427xx.h` (Apache-2.0) for every base address, checked against
+# RM0090. The Sitronix **ST7789V** datasheet for the panel's 8080-I interface.
+# No emulator source of any licence was consulted (ROADMAP.md §1).
+#
+# ---------------------------------------------------------------------------
+# What is different from machines/stm32f407.machine
+# ---------------------------------------------------------------------------
+#
+# * **IDCODE.** `DBGMCU_IDCODE.DEV_ID` is 0x419, the F42x/F43x's, which is how
+#   ST's DFU loader and every flashing tool tell this part from an F407.
+# * **SRAM3**, 64 KiB at 0x20020000 directly above SRAM2, on the bus matrix
+#   like the other two — so DMA reaches it — while CCM still is not.
+# * **2 MiB of flash in two banks** (`st.flash` `variant = "f42x"`): sectors
+#   0–11 at 0x08000000 and 12–23 at 0x08100000, named by a five-bit `SNB`,
+#   bank 2 mass-erased by `MER1`. `DB1M` matters on a 1 MiB F427VG
+#   (`-p flash=1M`), where it splits the array into two 512 KiB banks.
+# * **The FMC instead of the FSMC** (`st.fmc` `variant = "f42x"`): its
+#   registers at 0xA0000000, NOR/PSRAM bank 1 at 0x60000000, its interrupt at
+#   position 48. The SDRAM controller's registers are there and no SDRAM is:
+#   the LQFP100 does not bond the SDRAM pins (the datasheet's pinout), and
+#   nothing answers at 0xC0000000.
+# * **The panel on NE1.** See the FMC section below: an ST7789V on the FMC's
+#   first chip select, `D/CX` on `FMC_A16`, so a command is a store to
+#   0x60000000 and a parameter or pixel a store to the address with A16 set.
+# * **PWR is `"f42x"`**: the over-drive bits and `VOS[1:0]`.
+# * **None of the F407 board's add-ons.** The EEPROM, the NFC tag, the secure
+#   element and the keypad on that board are, as its own comments say, not
+#   on the part; they are not here either. I2C1 is placed with nothing on
+#   its bus yet — a touch controller is a board's to add.
+#
+# What is still absent: the peripherals the F427 adds over the F407 — UART4/5,
+# USART6, UART7/8, SPI4–6, SAI1, and the F429's LTDC and DMA2D — and the
+# CRYP/HASH an F437 would have. `SYSCFG` is the F407's block: `MEMRMP`'s
+# `FB_MODE` and `SWP_FMC` read back zero and swap nothing. The clock tree is
+# the F407 board's 168 MHz configuration; 180 MHz needs over-drive, which PWR
+# answers but nothing re-rates.
+
+machine "stm32f427" {
+  # Which character port USART2's console attaches to, so two of these can run
+  # in one process without typing at each other (`-p console=b`).
+  param console = "console"
+
+  # Which modelling style the I2C link uses, and which named bus it meets its
+  # devices on. `docs/buses/low-speed.md` asks for the first of these not to be
+  # made by accident, so `st.i2c` refuses to default it and this file chooses:
+  #
+  #   i2clink = "wired"          the default. SCL and SDA are two real
+  #                              open-drain nets, wired-AND across every driver,
+  #                              one edge per half bit period on the scheduler.
+  #                              Clock stretching and arbitration are levels on
+  #                              those nets rather than flags, and anything else
+  #                              on the board can watch them.
+  #
+  #   i2clink = "transactional"  one call per bus event straight to the device.
+  #                              Faster, and indistinguishable to firmware that
+  #                              only drives the peripheral.
+  #
+  # **A transfer costs the same virtual time either way** -- `bus::i2c` fixes
+  # the half-period count of a START, a byte and a STOP, and `CCR` decides what
+  # a half period lasts -- so firmware that polls `SR1` sees one timeline.
+  param i2clink = "wired"
+  param i2cbus  = "i2c1"
+
+  # Which named card socket the SDIO controller drives. The **socket** is on the
+  # board whether or not anything is in it, which is the honest model of an F407
+  # design: the peripheral is bonded out on every one of them, and whether a card
+  # is present is a runtime question. An empty socket answers every command with
+  # `CTIMEOUT`, and firmware concludes there is no card — which is what a board
+  # with nothing plugged in does. A host puts a card in by opening this slot.
+  param sd-slot = "sd0"
+
+  # How much flash the part has: 2 MiB on the -VI suffix, 1 MiB on a -VG
+  # (where `DB1M` decides whether that megabyte is one bank or two).
+  param flash = 2M
+
+  # The four RAM banks, separately because they are separately reachable:
+  # SRAM1, SRAM2 and SRAM3 are contiguous and on the bus matrix, while CCM is
+  # core-coupled and **not reachable by DMA** — a distinction that costs a
+  # driver author an afternoon and is a property of the map, so it is modelled
+  # as four regions rather than one.
+  param sram1 = 112K
+  param sram2 = 16K
+  param sram3 = 64K
+  param ccm   = 64K
+
+  #
+  # The **I2C v1** block: the one an F1, F2, F4 or L1 carries, with `CR1`/`CR2`,
+  # `OAR1`, `DR`, `SR1`/`SR2` and `CCR`. An F0, F3, F7 or H7 has a completely
+  # different peripheral of the same name, with `TIMINGR`, `ISR` and `ICR`, and
+  # firmware for one does not run on the other -- so it is a separate class
+  # rather than a property. `src/dev/stm32/i2c.rs` sets out the fork.
+  #
+  # On APB1, which the clock tree puts at SYSCLK/4 = 42 MHz (RM0090 7.2). The
+  # peripheral's `CR2.FREQ` field is firmware telling the hardware that number;
+  # the number the *emulator* acts on is this clock, which is why `FREQ` is
+  # register storage and this line is not.
+  object i2c1 "st.i2c" {
+    clock = hse * 21 / 4
+    link  = i2clink
+    bus   = i2cbus
+  }
+
+  # -- where everything is ---------------------------------------------------
+  #
+  # Every address is a parameter, and every default below is RM0090 Table 1's
+  # number. That is not because an F407 can be reconfigured — it cannot, these
+  # are wired into the die — but because a *sibling part* moves them, and the
+  # point of a parameter here is that deriving an F401 or an F429 file is
+  # editing a value rather than hunting through `map` statements for a
+  # hexadecimal constant. An override describes a **different part**, not a
+  # different configuration of this one.
+  param boot-base   = 0x00000000   # the alias BOOT0/BOOT1 select; flash, here
+  param flash-base  = 0x08000000
+  param ccm-base    = 0x10000000
+  param sram-base   = 0x20000000
+  param apb1-base   = 0x40000000
+  param apb2-base   = 0x40010000
+  param ahb1-base   = 0x40020000
+  param ahb2-base   = 0x50000000   # USB OTG FS, DCMI, CRYP/HASH and the RNG
+
+  # The debug block is not on any of those buses. `0xE0000000`-`0xE00FFFFF` is
+  # the Cortex-M private peripheral bus, and DDI 0403 B3.1 leaves the window
+  # from `0xE0042000` up implementation-defined — which is exactly why ST put
+  # `DBGMCU` there (RM0090 S38.16.1). Everything below `0xE0040000` in that
+  # range belongs to the core and never reaches this file; this does.
+  param dbgmcu-base = 0xE0042000
+
+  # Peripheral offsets from their bus's base. An STM32 peripheral is allotted a
+  # kilobyte, so the GPIO ports are 0x400 apart and the arithmetic below says so
+  # rather than repeating six constants that must agree.
+  param usart2-off  = 0x4400       # APB1 + 0x4400
+  param i2c1-off    = 0x5400       # APB1 + 0x5400
+  param wwdg-off    = 0x2c00       # APB1 + 0x2c00
+  param iwdg-off    = 0x3000       # APB1 + 0x3000
+  param pwr-off     = 0x7000       # APB1 + 0x7000
+  param syscfg-off  = 0x3800       # APB2 + 0x3800
+  param exti-off    = 0x3c00       # APB2 + 0x3c00
+  param sdio-off    = 0x2c00       # APB2 + 0x2c00
+  param gpio-stride = 0x400
+  param crc-off     = 0x3000       # AHB1 + 0x3000
+  param rcc-off     = 0x3800       # AHB1 + 0x3800
+  param flash-off   = 0x3c00       # AHB1 + 0x3c00: the flash interface
+  param rtc-off     = 0x2800       # APB1 + 0x2800
+  param dma-off     = 0x6000       # AHB1 + 0x6000, and DMA2 a kilobyte above
+  param dma-stride  = 0x400
+  param rng-off     = 0x60800      # AHB2 + 0x60800, above CRYP and HASH
+
+  # The one number this board hands to anything that needs "random" bytes.
+  #
+  # It is written **here** for the reason the RTC's `epoch` is: a value taken
+  # from the host replays differently every run and the machine's state hash
+  # would mean nothing (ROADMAP.md §0). One number covers the board because
+  # `st.rng` mixes its own instance path into it, so two blocks would not share
+  # a stream even though they share this line -- and `rsemu run stm32f407 -p
+  # seed=7` reshuffles the whole board without editing anything.
+  param seed        = 1
+
+  # The timers come in three runs of *consecutive* kilobytes, so one stride and
+  # three bases place all fourteen: TIM2-TIM7 and then TIM12-TIM14 from the
+  # bottom of APB1, nine in a row with no hole between them; TIM1 and TIM8 from
+  # the bottom of APB2; TIM9, TIM10 and TIM11 at APB2 + 0x4000. The run being
+  # unbroken is why the arithmetic below counts rather than naming each one —
+  # and why the jump from TIM7 to TIM12 at index 6 is worth reading twice.
+  param tim-stride  = 0x400
+  param tim9-off    = 0x4000       # APB2 + 0x4000: TIM9, TIM10, TIM11
+
+  # -- crystals --------------------------------------------------------------
+  #
+  # The clock tree in outline. A Discovery board hangs an 8 MHz crystal on HSE
+  # and the PLL multiplies it to 168 MHz — RM0090 §7.2, with M=8, N=336, P=2,
+  # which is 8 MHz / 8 * 336 / 2. Written as an exact ratio of the crystal
+  # rather than as a frequency, because that is what keeps it exact: whatever
+  # HSE turns out to be, the core runs at 21 times it (ROADMAP.md §4.2).
+  #
+  # What is *not* here: HSI, the PLL's own registers, and the AHB/APB
+  # prescalers. Those are RCC's, and `st.rcc` computes every one of them as an
+  # exact rational and publishes it — but it drives no domain, so a guest that
+  # reprograms the PLL changes what RCC reports and changes no rate below. See
+  # the header. The ratios here are what a configured F407 runs at.
+  osc hse = 8000000 Hz
+
+  # The low-speed internal RC, which is the only thing the independent watchdog
+  # counts — that is what makes it independent: it is not on the APB and
+  # reprogramming the PLL does not move it. RM0090 §7.2.5 gives it as 32 kHz
+  # typical, and DS8626's Table 39 as 17–47 kHz across the full range, which is
+  # an uncalibrated RC and why firmware that needs a real timeout uses the LSE.
+  # The typical figure is what the manual's own timeout table is computed from.
+  osc lsi = 32000 Hz
+
+  # The low-speed external crystal, and the reason 32768 is not a round number
+  # picked for looks: the RTC divides it by 128 and then by 256, so one calendar
+  # second is exactly 32768 of these ticks and nothing rounds. RM0090 §7.2.4.
+  osc lse = 32768 Hz
+
+  # The USART's own can. One tick of a USART's clock domain is one *character*
+  # time, so this is divided down to the character rate rather than to the baud
+  # rate: 115200 baud, 8N1, is ten bit times per byte, so 11520 bytes a second.
+  # 1.8432 MHz is the classic UART crystal and 1843200 / 160 is exactly that,
+  # which is why the number is written as a ratio and not as 11520 Hz.
+  #
+  # In practice this is a *ceiling* rather than the rate. The guest has to write
+  # the next byte between the ticks that move them, so a byte costs one
+  # scheduler quantum whenever the quantum is longer than a character time —
+  # which it is here, and is on `riscv-virt`'s 16550 for the same reason. A
+  # slower crystal would throttle the port; a faster one would not speed it up.
+  osc uartclk = 1843200 Hz
+
+  # -- the buses -------------------------------------------------------------
+  #
+  # **Two** 32-bit spaces, because an F4 has two views of its own memory and the
+  # difference is the one that costs a driver author an afternoon.
+  #
+  # `mem` is the core's view: everything the part decodes, CCM included.
+  # `dmabus` is what a master on the bus matrix sees (RM0090 §2.1, Figure 1),
+  # and **CCM is not in it**. Core-coupled memory hangs off the Cortex-M4's own
+  # D-bus and no DMA controller reaches it; a stream programmed at 0x10000000
+  # takes a bus error and raises `TEIF`, which is what the silicon does and what
+  # the driver author is trying to find out. A comment saying "no DMA reaches
+  # it" on a single-space board was not a mechanism — `st.dma` masters whatever
+  # space its object names, so the way to say it is to give the controllers a
+  # space without CCM in it.
+  #
+  # What `dmabus` is *not* is a faithful bus matrix. The real one is per master:
+  # DMA1's memory port and DMA2's differ over flash and over which peripheral
+  # buses they reach, and Ethernet and USB HS have ports of their own. Modelling
+  # that means a space per master, and this board models the one distinction
+  # that changes whether a driver works. The flash mapping here is `r--` rather
+  # than `r-x`: nothing fetches instructions through a DMA controller.
+  #
+  # `unassigned` is left at its default of `fault` on both, so an access to a
+  # hole raises a fault the guest can see rather than a plausible-looking zero
+  # — a Cortex-M4 has a BusFault handler, and hiding the abort would hide our
+  # own memory-map bugs with it.
+  space mem    { width = 32 }
+  space dmabus { width = 32 }
+
+  # -- the core --------------------------------------------------------------
+  #
+  # A Cortex-M4 with the DSP extension and an eight-region MPU, and **four**
+  # NVIC priority bits, which is what an F4 implements (RM0090 §10.1.2, "4 bits
+  # of interrupt priority are used"). CMSIS discovers the number by writing
+  # 0xFF to a priority register and reading back which bits stuck, so getting it
+  # wrong changes what a guest's `NVIC_SetPriority` does — it is modelled rather
+  # than assumed.
+  #
+  # **The FPU is present.** `part = "cortex-m4f"` is a Cortex-M4 with FPv4-SP-D16
+  # — the unit an F407 actually has, and the one firmware built
+  # `-mfloat-abi=hard` needs from its first function call, because GCC uses
+  # `s0`–`s31` as scratch even in code that computes no floats. Single precision
+  # only: `MVFR0.D_Precision` reads zero, as it does on the part, so a `VADD.F64`
+  # is UNDEFINED rather than slow. `part = "cortex-m4"` models the same silicon
+  # with the option left out — `CPACR` reads zero and a `VMOV` is a NOCP
+  # UsageFault — and is what this board said before the unit landed.
+  object cpu "cpu.arm.v7m" {
+    clock         = hse * 21
+    space         = mem
+    part          = "cortex-m4f"
+    priority-bits = 4
+  }
+
+  # -- memory ----------------------------------------------------------------
+  #
+  # `image` names a media slot: whoever runs the machine binds the bytes
+  # (`--media firmware=fw.bin`), and nothing below host/ opens a file.
+  # The flash array **and** its controller, which are one device because they
+  # are one AHB slave on the die. `eflash.array` below is the array; the
+  # register window at `flash-off` is the interface that programs it. The object
+  # cannot be called `flash` — `param flash` above already claims that name.
+  object eflash "st.flash" {
+    clock   = hse
+    variant = "f42x"
+    size    = flash
+    image   = "firmware"
+  }
+
+  object ram1   "ram" { size = sram1 }
+  object ram2   "ram" { size = sram2 }
+  object ram3   "ram" { size = sram3 }
+  object ccmram "ram" { size = ccm }
+
+  # -- the clock tree and the power controller -------------------------------
+  #
+  # `hse` here is the rate of the crystal RCC is told about, which has to agree
+  # with the `osc hse` above because they are the same can: the oscillator is
+  # what the emulator's domains are derived from and this number is what RCC
+  # runs `PLLCFGR`'s M, N, P and Q over. They are written twice because nothing
+  # in the machine language lets a property read an oscillator's rate, and the
+  # duplication is better than a device that guesses.
+  #
+  # `ready-delay` is left at its default of sixteen ticks of this device's clock
+  # domain — two microseconds of the 8 MHz can. A real HSE takes milliseconds
+  # to start and a real PLL microseconds to lock; a board that wants the
+  # crystal's figure writes the number and gets it, and firmware that polls a
+  # ready bit cannot tell the difference except in how much virtual time it
+  # burns. The default is short because nothing here is measuring startup.
+  object rcc "st.rcc" {
+    clock   = hse
+    variant = "f4"
+    hse     = 8000000
+  }
+
+  # `PWR_CR.DBP` is the only thing on this board with a consumer: it is what
+  # unlocks RCC's `BDCR`, and a firmware that configures the RTC writes it
+  # first. `variant = "f42x"` is the F427/F429 block: the F405/F407's `CR`
+  # and `CSR` plus the over-drive bits, which answer `ODRDY`/`ODSWRDY` so a
+  # driver's 180 MHz path runs to completion.
+  object pwr "st.pwr" {
+    clock   = hse
+    variant = "f42x"
+  }
+
+  # -- the timers ------------------------------------------------------------
+  #
+  # Fourteen of them, one class. `variant` picks the feature subset: `basic` is
+  # TIM6/TIM7, a counter and an update interrupt and nothing else; `advanced` is
+  # TIM1/TIM8, which add `RCR`, `BDTR.MOE`, the complementary outputs and a
+  # *split* interrupt output; everything else is `general`. `width = 32` is
+  # TIM2 and TIM5, which are the only two 32-bit counters on an F4, and
+  # `channels` is what the instance bonds — four on TIM1–TIM5 and TIM8, two on
+  # TIM9 and TIM12, one on TIM10, TIM11, TIM13 and TIM14 (RM0090 §17–§19).
+  #
+  # The clock is **`CK_INT`, not the APB bus clock**, and on an F4 the two are
+  # not the same number: RM0090 §7.2 says that when an APB prescaler is other
+  # than 1 the timer clocks are *twice* the APB clock. This board runs the
+  # documented 168 MHz configuration — HPRE = 1, PPRE1 = 4, PPRE2 = 2 — so
+  # PCLK1 is 42 MHz and an APB1 timer counts at 84 MHz, PCLK2 is 84 MHz and an
+  # APB2 timer counts at 168 MHz. The doubling is applied here rather than in
+  # the device, because which half of that rule applies is a property of how the
+  # board programmed RCC and the device cannot see it.
+  object tim1  "st.tim" { clock = hse * 21,     variant = "advanced", channels = 4 }
+  object tim2  "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 4, width = 32 }
+  object tim3  "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 4 }
+  object tim4  "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 4 }
+  object tim5  "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 4, width = 32 }
+  object tim6  "st.tim" { clock = hse * 21 / 2, variant = "basic" }
+  object tim7  "st.tim" { clock = hse * 21 / 2, variant = "basic" }
+  object tim8  "st.tim" { clock = hse * 21,     variant = "advanced", channels = 4 }
+  object tim9  "st.tim" { clock = hse * 21,     variant = "general",  channels = 2 }
+  object tim10 "st.tim" { clock = hse * 21,     variant = "general",  channels = 1 }
+  object tim11 "st.tim" { clock = hse * 21,     variant = "general",  channels = 1 }
+  object tim12 "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 2 }
+  object tim13 "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 1 }
+  object tim14 "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 1 }
+
+  # -- the DMA controllers ---------------------------------------------------
+  #
+  # Two, both the stream-based face (RM0090 §10): eight streams each, `LISR`
+  # and `HISR`, `SxCR` and the rest. `space = dmabus` is the load-bearing word
+  # — see the note on the two spaces above for why CCM is not in it.
+  #
+  # One tick of the clock domain is one beat, so this is a beat every four AHB
+  # cycles. That is a rate rather than a figure from the manual: the real
+  # controller arbitrates for the matrix and takes a variable number of cycles
+  # per beat, and what matters for firmware is that a transfer *takes time at
+  # all* rather than completing inside the store that sets `EN`.
+  #
+  # **The request matrix is wired out below**, under the interrupts. RM0090
+  # Tables 43 and 44 are a fact about the part — which peripheral reaches which
+  # stream, on which channel — so they belong in this file, exactly as a vector
+  # number does.
+  #
+  # It took `CHSEL` to become wirable. Those tables are a *matrix*: every
+  # request reaches a stream **and** a channel, several requests share each
+  # stream, and `SxCR.CHSEL` is how firmware picks which of them the stream is
+  # listening to. `TIM2_UP` is on DMA1 stream 1 channel 3 *and* on stream 7
+  # channel 3, so wiring it to both plain `req1`/`req7` pins would hand a guest
+  # that is driving something else out of stream 7 beats it never asked for.
+  # `st.dma` now takes the channel in the pin name — `req7c3` is "stream 7,
+  # channel 3", served only while that stream's `CHSEL` reads 3 — and that is
+  # what makes the whole table safe to write down.
+  #
+  # A cell of the table holding two requests (`TIM2_CH2`/`TIM2_CH4` on stream 6
+  # channel 3) is two `wire` statements into one pin. They are OR'd there, the
+  # way they are OR'd on the die.
+  #
+  # `st.usart`, `st.i2c` and `st.spi` publish no request output yet, so their
+  # rows of the table are missing rather than wrong; `st.tim` and `stm32.sdio`
+  # are the two that do, and between them they cover most of both tables. Every
+  # unwired `req` input still serves memory-to-memory transfers.
+  object dma1 "st.dma" { clock = hse * 21 / 4, space = dmabus, variant = "stream" }
+  object dma2 "st.dma" { clock = hse * 21 / 4, space = dmabus, variant = "stream" }
+
+  # -- the SD host -----------------------------------------------------------
+  #
+  # `stm32.sdio` and **not** `stm32.sdmmc`: an F407 has the older block of
+  # RM0090 §31, where `SDIO_CMD` bits 7:6 are `WAITRESP` rather than
+  # `CMDTRANS`/`CMDSTOP`, `WAITRESP = 10b` means "no response" rather than
+  # "short response, no CRC", and the FIFO is thirty-two words. The two are
+  # separate device classes for exactly that reason; `src/dev/stm32/sdio.rs`
+  # lists the rest.
+  #
+  # It takes no `space`, because unlike the H7's SDMMC it is **not a bus
+  # master**: it raises a request and DMA2 does the moving. That is why its
+  # register block is mapped into `dmabus` below as well as into `mem` — the
+  # stream's beat is an ordinary bus read at `CPAR`, and `CPAR` points at this
+  # peripheral's FIFO.
+  object sdio "stm32.sdio" { slot = sd-slot }
+
+  # -- the external-interrupt path -------------------------------------------
+  #
+  # Two objects, because on the die it is two blocks: `SYSCFG`'s `EXTICR1`–
+  # `EXTICR4` choose *which port's* pin n drives EXTI line n, and `EXTI` decides
+  # what an edge on that line does. `ports = 8` is A through H, two letters
+  # more than this package bonds — the count is from A and GPIOH is port index
+  # 7, so F and G exist in the mux with nothing wired to them.
+  #
+  # `lines = 23` is the F4's count (RM0090 §12.2.5): 0–15 from the GPIO mux,
+  # then 16 PVD, 17 RTC alarm, 18 OTG FS wakeup, 19 Ethernet wakeup, 20 OTG HS
+  # wakeup, 21 tamper/timestamp and 22 RTC wakeup. **Lines 16–22 are undriven
+  # here**, because none of those peripherals is on this board and `st.pwr`
+  # publishes no PVD output; `SWIER` still raises them, which is how a test
+  # exercises a line with no source.
+  #
+  # `boot-sources` is the other half of this block: `SYSCFG_MEMRMP.MEM_MODE`
+  # decides what answers at address zero, and the list is indexed by that field
+  # — 00 main flash, 01 the system bootloader, 10 the FSMC's bank 1, 11 SRAM1
+  # (RM0090 §9.2.1). The system bootloader is `0`, which means "this board has
+  # no such memory": there is no bootloader image in this tree, and firmware
+  # that selects it gets a bus fault at zero rather than a silent alias to
+  # the wrong memory. `10` is the FMC's bank 1, which this part has, so
+  # remapping it to zero reaches NE1 — the panel, on this board.
+  #
+  # `boot-size` is the width of the window, and the flash's size is the widest
+  # of the sources. SRAM1 is 112 KiB, so a fetch at 0x1c000 with `MEM_MODE = 11`
+  # is past the end of what SRAM answers and faults, exactly as on the part.
+  object syscfg "st.syscfg" {
+    variant      = "f4"
+    ports        = 8
+    space        = mem
+    boot-size    = flash
+    boot-sources = [ flash-base, 0, fmc-bank1, sram-base ]
+  }
+  object exti   "st.exti"   { lines = 23 }
+
+  # -- the CRC unit ----------------------------------------------------------
+  #
+  # `variant = "f4"` is the fixed-polynomial block: CRC-32/MPEG-2, word writes
+  # only, and no `POL` or `INIT` register. The programmable one that the
+  # F0/F3/F7/L4 carry is `"v2"` and is a different register file, which is why
+  # it is a property and not an assumption.
+  object crc "st.crc" { variant = "f4" }
+
+  # -- the random number generator -------------------------------------------
+  #
+  # An F405/407 has one (an F401 or an F411 does not), on AHB2 above CRYP and
+  # HASH -- which this part does not carry; the F437/439 do. RM0090 §24.
+  #
+  # `clock = hse * 6` is the 48 MHz PLL48CLK the RNG runs off, written as a
+  # ratio of the crystal for the reason every other clock here is: it stays
+  # exact. `latency` is left at its default of 40, which is the manual's figure
+  # for the periods of RNG_CLK between two consecutive numbers, so a word costs
+  # 833 ns of virtual time rather than being free.
+  #
+  # `ced` is absent because an F4's `CR` has no such bit -- clock error
+  # detection disable arrived with the L4 -- and `fault` is absent because the
+  # block works. Both exist so that a driver's error path can be exercised by a
+  # board that asks for it; see `src/dev/stm32/rng.rs`.
+  #
+  # The seed is the board's, and what the device actually draws from is that
+  # number mixed with the object name below. Which is to say: **this is not an
+  # entropy source.** The same board deals the same numbers every run, on
+  # purpose, and firmware that needs unpredictable bytes must not ask an
+  # emulator for them.
+  object rng "st.rng" {
+    clock = hse * 6
+    seed  = seed
+  }
+
+  # -- the watchdogs ---------------------------------------------------------
+  #
+  # The independent one counts the LSI and `window = false` because an F4 has no
+  # `WINR`; the window one counts PCLK1 and `wdgtb-shift = 7` puts `WDGTB` at
+  # bits [8:7], which is where an F4 has it (an L4 moved it to [12:11]).
+  #
+  # Both drive `reset`, and both are wired to the core's reset input below.
+  object iwdg "st.iwdg" { clock = lsi,           window = false }
+  object wwdg "st.wwdg" { clock = hse * 21 / 4,  wdgtb-shift = 7 }
+
+  # -- the debug block -------------------------------------------------------
+  #
+  # `DBGMCU`, and the reason the two watchdogs above are debuggable at all. A
+  # breakpoint in a loop that kicks the `IWDG` resets the part while you are
+  # sitting at the prompt; `DBG_IWDG_STOP` is what stops that, and the freeze
+  # wires at the bottom of this file are what carry it. `dev-id` is the
+  # F427/437/429/439's `0x419` (RM0090's DBGMCU_IDCODE) and `rev-id` is
+  # revision A --
+  # ST's own DFU loader reads `IDCODE` to decide which flash geometry it is
+  # talking to, so the number is load-bearing rather than decorative.
+  object dbgmcu "st.dbgmcu" { dev-id = 0x419, rev-id = 0x1000 }
+
+  # -- the real-time clock ---------------------------------------------------
+  #
+  # The other thing on the LSE, and the only peripheral on the die that keeps
+  # its state through a system reset — which is why firmware parks a reset
+  # reason in `BKP0R` and expects to find it. `epoch` is the calendar its backup
+  # domain comes up with, and it is written **here** rather than read from the
+  # host: a board seeded from `now()` replays differently every run and its
+  # snapshot hash would mean nothing. Leaving `epoch` out gets RM0090 §26's own
+  # reset value, 1 January 2000.
+  object rtc "st.rtc" { clock = lse, epoch = "2024-01-01T00:00:00" }
+
+  # -- the GPIO ports --------------------------------------------------------
+  #
+  # One class, six instances, differing only in their reset values — which are
+  # not decorative: `GPIOA` comes up with PA13–PA15 already in alternate
+  # function and pulled, because that is the SWD/JTAG debug port, and `GPIOB`
+  # the same for PB3/PB4 (RM0090 §8.4.1, §8.4.3, §8.4.4). Firmware that reads
+  # `MODER` back to decide what to touch sees the real thing.
+  object gpioa "st.gpio" { moder-reset = 0xa8000000, pupdr-reset = 0x64000000 }
+  object gpiob "st.gpio" { moder-reset = 0x00000280, ospeedr-reset = 0x000000c0, pupdr-reset = 0x00000100 }
+  object gpioc "st.gpio" { }
+  object gpiod "st.gpio" { }
+  object gpioe "st.gpio" { }
+  object gpioh "st.gpio" { }
+
+  # -- USART2 ----------------------------------------------------------------
+  #
+  # On PA2 (TX) and PA3 (RX) through AF7, which is the pair a Discovery board's
+  # ST-LINK virtual COM port lands on. `variant = "f4"` is the default and is
+  # written out because the register map is the one thing about this peripheral
+  # that is not portable between families: an F7 or an H7 puts `ISR` at +0x1c
+  # and clears flags through `ICR`, and firmware for one does not run on the
+  # other.
+  object usart2 "st.usart" {
+    clock   = uartclk / 160
+    port    = console
+    variant = "f4"
+  }
+
+  # -- the FMC and the panel on it -------------------------------------------
+  #
+  # The flexible memory controller, `variant = "f42x"`: RM0090 §37's register
+  # file — NOR/PSRAM `BCR`/`BTR`/`BWTR`, NAND/PC-card banks 2–4, and the SDRAM
+  # controller's registers with no SDRAM behind them. What is wired to its
+  # pins is the address space `fmcbus`, at the offset the access had in the
+  # bank-1 window: NE1's device at 0, NE2's at 64M (src/dev/stm32/fmc.rs).
+  #
+  # **The panel is an ST7789V on NE1**, strapped for the 8080-I MCU bus with
+  # `D/CX` on `FMC_A16`. It is a *device* on that bus, not memory: its `i8080`
+  # region turns every cycle the FMC makes into a `WRX` or `RDX` strobe and
+  # reads `D/CX` off the offset (src/bus/i8080). So a command is a store to
+  # 0x60000000 and a parameter or a pixel a store to the same chip select
+  # with A16 set, and `mirror()` repeats the pair across all 64 MiB of NE1,
+  # because the panel decodes no other address line.
+  #
+  # Which byte-offset bit A16 is depends on `BCR1.MWID`: on an eight-bit bank
+  # the FMC drives `HADDR` unshifted and A16 is bit 16 (data at 0x60010000);
+  # on a sixteen-bit bank it drives `HADDR[25:1]` and A16 is bit 17 (data at
+  # 0x60020000). `lcd-interface` and `lcd-dcx-bit` change together, and the
+  # firmware's `MWID` has to agree with them, as the copper has to on a real
+  # board. The defaults are the eight-bit bus.
+  #
+  # 240x240 glass on the ST7789V's 240x320 of frame memory, at its top. A
+  # board that mounts it rotated sets `MADCTL`, as the firmware does.
+  param fmc-regs      = 0xA0000000
+  param fmc-bank1     = 0x60000000
+  param lcd-interface = "i8080-8"
+  param lcd-dcx-bit   = 16
+
+  space fmcbus { width = 28, unassigned = read-as-zeros }
+  object fmc "st.fmc" {
+    variant = "f42x"
+    bus     = "fmcbus"
+  }
+  object lcd "sitronix.st77xx" {
+    variant   = "st7789v"
+    interface = lcd-interface
+    dcx-bit   = lcd-dcx-bit
+    width     = 240
+    height    = 240
+  }
+  map fmcbus 0 size 64M = mirror(lcd.i8080)   # NE1
+
+  # -- the memory map --------------------------------------------------------
+  #
+  # Every base is a `param` from the top of the file; see the note there for why
+  # a fixed part still parameterises its own map.
+  #
+  # The flash array carries **no** `perms` and that is deliberate. It used to
+  # be mapped `r-x`, so a stray `STR` was a BusFault — which was the honest
+  # thing to do while nothing modelled the flash interface, because the
+  # alternative was a silently modified program. Now `st.flash` is that
+  # interface: the array is published as two overlapping children of one
+  # region, a store-backed read side and an I/O write side, so a fetch still
+  # goes straight to memory with no device call while every *write* reaches the
+  # controller and is judged by its rules. A stray `STR` now sets `SR.PGSERR`
+  # and is dropped, which is what the silicon does — the lock bit, not the bus,
+  # is what protects the array on a real part.
+  #
+  # 0x08000000 is where flash lives. 0x00000000 is the **boot alias**, which is
+  # what the BOOT0/BOOT1 pins select out of reset and what
+  # `SYSCFG_MEMRMP.MEM_MODE` moves afterwards — so it is not a second mapping of
+  # the flash, it is `syscfg`'s decoder, and which memory is behind it is the
+  # `boot-sources` list on that object. `memrmp-reset` is left at zero, which is
+  # BOOT0 low: flash.
+  map mem boot-base            size flash = syscfg.boot
+  map mem flash-base           size flash = eflash.array
+  map mem ccm-base             size ccm   = ccmram   # and only in `mem`
+  map mem sram-base            size sram1 = ram1
+  map mem sram-base + sram1    size sram2 = ram2     # SRAM2 abuts SRAM1
+  map mem sram-base + sram1 + sram2 size sram3 = ram3   # and SRAM3 SRAM2
+
+  # Then the peripherals, bus by bus. Each register block is mapped at its own
+  # base and at its own size: a peripheral decodes the low bytes of its kilobyte
+  # and the rest of the kilobyte is a **hole** rather than a mirror — which is
+  # what the part does, and what makes a wrong offset a fault instead of a
+  # plausible answer. The one place that is generous is a timer: `st.tim`
+  # decodes one 0x64 window whatever the variant, so TIM6 and TIM7 answer above
+  # the `ARR` their registers stop at. The window runs to 0x64 rather than to
+  # `DMAR`'s 0x4c because `TIMx_OR` is at 0x50 on an F4 (RM0090 §17.4.19 and
+  # §17.4.20, TIM2's and TIM5's) and `OR2` is at 0x60 on an L4.
+  #
+  # APB1 from the bottom: the nine timers it carries, the two watchdogs, the
+  # USART, I2C1 and the power controller.
+  map mem apb1-base + tim-stride * 0 size 0x64 = tim2
+  map mem apb1-base + tim-stride * 1 size 0x64 = tim3
+  map mem apb1-base + tim-stride * 2 size 0x64 = tim4
+  map mem apb1-base + tim-stride * 3 size 0x64 = tim5
+  map mem apb1-base + tim-stride * 4 size 0x64 = tim6
+  map mem apb1-base + tim-stride * 5 size 0x64 = tim7
+  map mem apb1-base + tim-stride * 6 size 0x64 = tim12
+  map mem apb1-base + tim-stride * 7 size 0x64 = tim13
+  map mem apb1-base + tim-stride * 8 size 0x64 = tim14
+  map mem apb1-base + wwdg-off   size 0x0c = wwdg
+  map mem apb1-base + iwdg-off   size 0x14 = iwdg
+  map mem apb1-base + usart2-off size 0x2c = usart2
+  map mem apb1-base + i2c1-off   size 0x28 = i2c1
+  map mem apb1-base + pwr-off    size 0x08 = pwr
+  map mem apb1-base + rtc-off    size 0xd0 = rtc
+
+  # And the debug block, which is on neither APB. It is in `mem` and **not** in
+  # `dmabus`: the private peripheral bus belongs to the processor that owns it
+  # and a DMA engine cannot see it (DDI 0403 B3.1), which is the same reason
+  # CCM is missing from `dmabus` further up.
+  map mem dbgmcu-base size 0x10 = dbgmcu
+
+  # APB2: the two advanced timers at the bottom, then SYSCFG and EXTI, then the
+  # TIM9/TIM10/TIM11 run four kilobytes up.
+  map mem apb2-base + tim-stride * 0 size 0x64 = tim1
+  map mem apb2-base + tim-stride * 1 size 0x64 = tim8
+  map mem apb2-base + syscfg-off size 0x24 = syscfg
+  map mem apb2-base + exti-off   size 0x18 = exti
+  map mem apb2-base + sdio-off   size 0x400 = sdio
+  map mem apb2-base + tim9-off + tim-stride * 0 size 0x64 = tim9
+  map mem apb2-base + tim9-off + tim-stride * 1 size 0x64 = tim10
+  map mem apb2-base + tim9-off + tim-stride * 2 size 0x64 = tim11
+
+  # AHB1. The six GPIO ports the LQFP100 bonds, at A + n * 0x400: A, B, C, D, E,
+  # then H, which is 7. F, G and I exist on the die and have no pins in this
+  # package. Then CRC, RCC, and the two DMA controllers.
+  map mem ahb1-base + gpio-stride * 0 size 0x28 = gpioa
+  map mem ahb1-base + gpio-stride * 1 size 0x28 = gpiob
+  map mem ahb1-base + gpio-stride * 2 size 0x28 = gpioc
+  map mem ahb1-base + gpio-stride * 3 size 0x28 = gpiod
+  map mem ahb1-base + gpio-stride * 4 size 0x28 = gpioe
+  map mem ahb1-base + gpio-stride * 7 size 0x28 = gpioh
+  map mem ahb1-base + crc-off size 0x0c = crc
+  map mem ahb1-base + rcc-off size 0x90 = rcc
+  map mem ahb1-base + flash-off size 0x1c = eflash
+  map mem ahb1-base + dma-off + dma-stride * 0 size 0xd0 = dma1
+  map mem ahb1-base + dma-off + dma-stride * 1 size 0xd0 = dma2
+
+  # AHB2, of which this part populates one kilobyte: the RNG at 0x50060800
+  # (RM0090 Table 1). Twelve bytes are decoded and the rest of the kilobyte is a
+  # hole, as everywhere else here.
+  map mem ahb2-base + rng-off size 0x0c = rng
+
+  # The FMC: its registers on AHB3 at 0xA0000000 — through `SDSR` at 0x158 —
+  # and the NOR/PSRAM window at 0x60000000, four 64 MiB chip selects.
+  map mem fmc-regs  size 0x15c = fmc
+  map mem fmc-bank1 size 256M  = fmc.bank1
+
+  # -- the same map as a bus master sees it ----------------------------------
+  #
+  # `dmabus`, which is what `dma1` and `dma2` transfer across. It is `mem`
+  # minus two things: **CCM**, which no master on the matrix reaches, and the
+  # boot alias, which exists for the core's first fetch and is not a window
+  # anything DMAs through. Flash is `r--` here rather than `r-x` because nothing
+  # executes out of a DMA controller.
+  #
+  # The DMA controllers' own register blocks are deliberately absent: a stream
+  # that reprograms a stream is not a transfer any board wants modelled, and
+  # leaving them out makes it a fault rather than a surprise.
+  map dmabus flash-base           size flash = eflash.array { perms = "r--" }
+  map dmabus sram-base            size sram1 = ram1
+  map dmabus sram-base + sram1    size sram2 = ram2
+  map dmabus sram-base + sram1 + sram2 size sram3 = ram3
+  map dmabus apb1-base + tim-stride * 0 size 0x64 = tim2
+  map dmabus apb1-base + tim-stride * 1 size 0x64 = tim3
+  map dmabus apb1-base + tim-stride * 2 size 0x64 = tim4
+  map dmabus apb1-base + tim-stride * 3 size 0x64 = tim5
+  map dmabus apb1-base + tim-stride * 4 size 0x64 = tim6
+  map dmabus apb1-base + tim-stride * 5 size 0x64 = tim7
+  map dmabus apb1-base + tim-stride * 6 size 0x64 = tim12
+  map dmabus apb1-base + tim-stride * 7 size 0x64 = tim13
+  map dmabus apb1-base + tim-stride * 8 size 0x64 = tim14
+  map dmabus apb1-base + wwdg-off   size 0x0c = wwdg
+  map dmabus apb1-base + iwdg-off   size 0x14 = iwdg
+  map dmabus apb1-base + usart2-off size 0x2c = usart2
+  map dmabus apb1-base + i2c1-off   size 0x28 = i2c1
+  map dmabus apb1-base + pwr-off    size 0x08 = pwr
+  map dmabus apb1-base + rtc-off    size 0xd0 = rtc
+  map dmabus apb2-base + tim-stride * 0 size 0x64 = tim1
+  map dmabus apb2-base + tim-stride * 1 size 0x64 = tim8
+  map dmabus apb2-base + syscfg-off size 0x24 = syscfg
+  map dmabus apb2-base + exti-off   size 0x18 = exti
+  # The SDIO, because DMA2 reads its FIFO. Without this line the request
+  # line would be raised and every beat would take a bus fault.
+  map dmabus apb2-base + sdio-off   size 0x400 = sdio
+  map dmabus apb2-base + tim9-off + tim-stride * 0 size 0x64 = tim9
+  map dmabus apb2-base + tim9-off + tim-stride * 1 size 0x64 = tim10
+  map dmabus apb2-base + tim9-off + tim-stride * 2 size 0x64 = tim11
+  map dmabus ahb1-base + gpio-stride * 0 size 0x28 = gpioa
+  map dmabus ahb1-base + gpio-stride * 1 size 0x28 = gpiob
+  map dmabus ahb1-base + gpio-stride * 2 size 0x28 = gpioc
+  map dmabus ahb1-base + gpio-stride * 3 size 0x28 = gpiod
+  map dmabus ahb1-base + gpio-stride * 4 size 0x28 = gpioe
+  map dmabus ahb1-base + gpio-stride * 7 size 0x28 = gpioh
+  map dmabus ahb1-base + crc-off size 0x0c = crc
+  map dmabus ahb1-base + rcc-off size 0x90 = rcc
+  # The RNG is on AHB2 and a DMA controller does reach it — RNG_DR is a DMA
+  # source on the real part, which is how a driver fills a buffer without
+  # polling — so it is in this view too.
+  map dmabus ahb2-base + rng-off size 0x0c = rng
+  # The FMC's bank 1, because a DMA stream feeding the panel's data address
+  # is how a driver pushes a frame without the core.
+  map dmabus fmc-bank1 size 256M = fmc.bank1
+
+  # -- interrupts ------------------------------------------------------------
+  #
+  # The reason this board exists: no controller between the peripheral and the
+  # core, and every vector-table position written once, here. Each number below
+  # is a **position in RM0090 Table 62** and is named in the comment beside it,
+  # because a wrong one does not fail — it silently runs somebody else's
+  # handler, and no amount of testing the device finds that.
+  #
+  # Two properties of Table 62 shape the lines below.
+  #
+  # * **A position can have more than one source.** TIM1's update event and
+  #   TIM9's only interrupt share position 25; EXTI lines 5 through 9 share 23
+  #   and 10 through 15 share 40. Those are wired-OR on the die and are a fan-in
+  #   here: several `wire` statements naming one `cpu.irq{n}`, which
+  #   `core::wire` resolves. They are written out one per source, which is what
+  #   `ROADMAP.md` §5 asks for.
+  # * **A source can have more than one position.** An advanced timer splits
+  #   its interrupt four ways — break, update, trigger/commutation, and
+  #   capture/compare — and `st.tim` publishes two of those four, `irq-up` and
+  #   `irq-cc`. Break and trigger/commutation have no pin because the model has
+  #   no `BDTR` break input and no commutation event (`src/dev/stm32/tim.rs`,
+  #   "What is modelled, and what is not"), so positions 24 and 26 are driven by
+  #   TIM9 and TIM11 alone and 43 and 45 by TIM12 and TIM14 alone. When the
+  #   break input lands, it gets a line here and nothing else changes.
+  #
+  # What is *not* wired, and why, so the gaps are legible rather than lost:
+  # position 4 (FLASH) and 5 (RCC) — `st.rcc`'s `CIR` is storage and raises no
+  # interrupt; 1 (PVD) — `st.pwr` publishes no PVD output; 18–22 (ADC, CAN1)
+  # and everything above 47 that is not a timer — no such device on this board.
+  # The independent watchdog has no vector at all on any STM32: expiry is a
+  # reset, which is why `iwdg` appears under the reset wiring and not here.
+
+  # WWDG's early-wakeup interrupt is **position 0**, the first entry in Table 62
+  # and the lowest-numbered external interrupt an STM32F4 has. It fires one
+  # decrement before the reset, which is the last chance firmware has to save
+  # anything.
+  wire wwdg.ewi -> cpu.irq0
+
+  # EXTI. Lines 0-4 have a vector each at positions 6-10; lines 5-9 share
+  # position 23 (`EXTI9_5`) and lines 10-15 share 40 (`EXTI15_10`). A handler
+  # for either of the grouped ones reads `PR` to find out which line it was,
+  # which is why one core pin with five or six sources on it is the faithful
+  # model and not a shortcut.
+  wire exti.irq0  -> cpu.irq6     # EXTI0
+  wire exti.irq1  -> cpu.irq7     # EXTI1
+  wire exti.irq2  -> cpu.irq8     # EXTI2
+  wire exti.irq3  -> cpu.irq9     # EXTI3
+  wire exti.irq4  -> cpu.irq10    # EXTI4
+  wire exti.irq5  -> cpu.irq23    # EXTI9_5
+  wire exti.irq6  -> cpu.irq23    # EXTI9_5
+  wire exti.irq7  -> cpu.irq23    # EXTI9_5
+  wire exti.irq8  -> cpu.irq23    # EXTI9_5
+  wire exti.irq9  -> cpu.irq23    # EXTI9_5
+  wire exti.irq10 -> cpu.irq40    # EXTI15_10
+  wire exti.irq11 -> cpu.irq40    # EXTI15_10
+  wire exti.irq12 -> cpu.irq40    # EXTI15_10
+  wire exti.irq13 -> cpu.irq40    # EXTI15_10
+  wire exti.irq14 -> cpu.irq40    # EXTI15_10
+  wire exti.irq15 -> cpu.irq40    # EXTI15_10
+
+  # The flash interface's own vector: RM0090 Table 62 position 4.
+  wire eflash.irq -> cpu.irq4
+
+  # The RTC, through its three EXTI lines. Table 62 positions 41, 2 and 3.
+  wire exti.irq17 -> cpu.irq41   # RTC_Alarm
+  wire exti.irq21 -> cpu.irq2    # TAMP_STAMP
+  wire exti.irq22 -> cpu.irq3    # RTC_WKUP
+
+  # The timers. The four advanced-timer positions are shared with TIM9-TIM11
+  # (for TIM1) and TIM12-TIM14 (for TIM8), which is what their names in Table 62
+  # say: `TIM1_BRK_TIM9`, `TIM1_UP_TIM10`, `TIM1_TRG_COM_TIM11`, `TIM1_CC`.
+  wire tim9.irq     -> cpu.irq24   # TIM1_BRK_TIM9 (TIM1's break has no pin)
+  wire tim1.irq-up  -> cpu.irq25   # TIM1_UP_TIM10
+  wire tim10.irq    -> cpu.irq25   # TIM1_UP_TIM10
+  wire tim1.irq-trg -> cpu.irq26   # TIM1_TRG_COM — `SR.TIF`; commutation is not modelled
+  wire tim11.irq    -> cpu.irq26   # TIM1_TRG_COM_TIM11
+  wire tim1.irq-cc  -> cpu.irq27   # TIM1_CC
+  wire tim2.irq     -> cpu.irq28   # TIM2
+  wire tim3.irq     -> cpu.irq29   # TIM3
+  wire tim4.irq     -> cpu.irq30   # TIM4
+  wire tim12.irq    -> cpu.irq43   # TIM8_BRK_TIM12 (TIM8's break has no pin)
+  wire tim8.irq-up  -> cpu.irq44   # TIM8_UP_TIM13
+  wire tim13.irq    -> cpu.irq44   # TIM8_UP_TIM13
+  wire tim8.irq-trg -> cpu.irq45   # TIM8_TRG_COM — as TIM1's
+  wire tim14.irq    -> cpu.irq45   # TIM8_TRG_COM_TIM14
+  wire tim8.irq-cc  -> cpu.irq46   # TIM8_CC
+  wire tim5.irq     -> cpu.irq50   # TIM5
+  wire tim6.irq     -> cpu.irq54   # TIM6_DAC — shared with the DAC's underrun
+  wire tim7.irq     -> cpu.irq55   # TIM7
+
+  # -- the internal trigger matrix -------------------------------------------
+  #
+  # `ITR0`–`ITR3` are the four internal trigger sources `SMCR.TS` chooses
+  # between, and which timer each one comes from is fixed in silicon per part:
+  # RM0090's "TIMx internal trigger connection" tables, in §17.3.15 for
+  # TIM2–TIM5 and in §18's timer-synchronization section for TIM1 and TIM8.
+  # That is a fact about the *part*, which is
+  # why it is wiring here and not a table inside `st.tim` — the same argument
+  # as a vector number, and as `st.dma`'s request matrix.
+  #
+  # This is what makes `TIM1` prescale `TIM2`, or one timer gate another: the
+  # master sets `CR2.MMS` and the slave sets `SMCR.SMS`/`TS`, and the wire in
+  # between is already here. TIM9–TIM14 are left out on purpose: two of their
+  # four `ITR` inputs come from another timer's `OC1REF` rather than from its
+  # `TRGO`, and `st.tim` publishes no such pin.
+  wire tim1.trgo -> tim2.itr0
+  wire tim1.trgo -> tim3.itr0
+  wire tim1.trgo -> tim4.itr0
+  wire tim1.trgo -> tim8.itr0
+
+  wire tim2.trgo -> tim1.itr1
+  wire tim2.trgo -> tim3.itr1
+  wire tim2.trgo -> tim4.itr1
+  wire tim2.trgo -> tim5.itr0
+  wire tim2.trgo -> tim8.itr1
+
+  wire tim3.trgo -> tim1.itr2
+  wire tim3.trgo -> tim2.itr2
+  wire tim3.trgo -> tim4.itr2
+  wire tim3.trgo -> tim5.itr1
+
+  wire tim4.trgo -> tim1.itr3
+  wire tim4.trgo -> tim2.itr3
+  wire tim4.trgo -> tim3.itr3
+  wire tim4.trgo -> tim5.itr2
+  wire tim4.trgo -> tim8.itr2
+
+  wire tim5.trgo -> tim1.itr0
+  wire tim5.trgo -> tim3.itr2
+  wire tim5.trgo -> tim8.itr3
+
+  wire tim8.trgo -> tim2.itr1
+  wire tim8.trgo -> tim4.itr3
+  wire tim8.trgo -> tim5.itr3
+
+  # The DMA controllers, one vector per stream. Neither controller's streams are
+  # contiguous in the table: DMA1's streams 0-6 are at 11-17 and its **stream 7
+  # is at 47**, and DMA2's streams 0-4 are at 56-60 with 5, 6 and 7 at 68, 69
+  # and 70. Those two discontinuities are the easiest thing on this whole part
+  # to get wrong, and a board that assumed the obvious run would put six
+  # transfers' completions on six other peripherals' handlers.
+  wire dma1.irq0 -> cpu.irq11    # DMA1_Stream0
+  wire dma1.irq1 -> cpu.irq12    # DMA1_Stream1
+  wire dma1.irq2 -> cpu.irq13    # DMA1_Stream2
+  wire dma1.irq3 -> cpu.irq14    # DMA1_Stream3
+  wire dma1.irq4 -> cpu.irq15    # DMA1_Stream4
+  wire dma1.irq5 -> cpu.irq16    # DMA1_Stream5
+  wire dma1.irq6 -> cpu.irq17    # DMA1_Stream6
+  wire dma1.irq7 -> cpu.irq47    # DMA1_Stream7
+  wire dma2.irq0 -> cpu.irq56    # DMA2_Stream0
+  wire dma2.irq1 -> cpu.irq57    # DMA2_Stream1
+  wire dma2.irq2 -> cpu.irq58    # DMA2_Stream2
+  wire dma2.irq3 -> cpu.irq59    # DMA2_Stream3
+  wire dma2.irq4 -> cpu.irq60    # DMA2_Stream4
+  wire dma2.irq5 -> cpu.irq68    # DMA2_Stream5
+  wire dma2.irq6 -> cpu.irq69    # DMA2_Stream6
+  wire dma2.irq7 -> cpu.irq70    # DMA2_Stream7
+
+  wire usart2.irq -> cpu.irq38    # USART2 (USART1 is 37, USART3 39)
+  wire sdio.irq   -> cpu.irq49    # SDIO
+
+  # -- the DMA request matrix ------------------------------------------------
+  #
+  # RM0090 **Table 43** (DMA1) and **Table 44** (DMA2), which are what decide
+  # that `SD_SDIO_DMA_STREAM` is stream 3 and that a `HAL_DMA_Init` for
+  # `USART2_TX` names stream 6. Each cell is a stream *and* a channel, so a
+  # request goes to `reqNcM`: stream N, channel M, heard only while that
+  # stream's `SxCR.CHSEL` reads M. `st.dma`'s header has the long form.
+  #
+  # Read a line as one cell of the table. Where a cell holds several requests
+  # they are OR'd onto one line on the die, which here is several `wire`
+  # statements into the same pin — see stream 6 channel 3 below.
+  #
+  # Only the rows whose peripheral publishes a request output can be here:
+  # `st.tim` (`dma-up`, `dma-ch1`–`dma-ch4`, `dma-trg`) and `stm32.sdio`
+  # (`dma`). The ADC, DAC, SPI, USART, I²C, DCMI, CRYP and HASH rows are absent
+  # because those models drive nothing yet, not because the table omits them;
+  # their streams still serve memory-to-memory transfers. `st.tim` publishes no
+  # COM-event pin either, so the two cells that OR a `TIMx_COM` in — DMA2
+  # stream 4 channel 6 and stream 7 channel 7 — carry the rest of their cell
+  # and not that part of it.
+
+  # DMA1, channel 1 — TIM7's update event reaches two streams.
+  wire tim7.dma-up  -> dma1.req2c1
+  wire tim7.dma-up  -> dma1.req4c1
+
+  # DMA1, channel 2 — TIM4.
+  wire tim4.dma-ch1 -> dma1.req0c2
+  wire tim4.dma-ch2 -> dma1.req3c2
+  wire tim4.dma-up  -> dma1.req6c2
+  wire tim4.dma-ch3 -> dma1.req7c2
+
+  # DMA1, channel 3 — TIM2. The stream-6 and stream-7 cells each hold two
+  # requests, and `TIM2_UP` appears twice: once on stream 1, once on stream 7.
+  # That duplication is the whole reason `CHSEL` had to start gating.
+  wire tim2.dma-up  -> dma1.req1c3
+  wire tim2.dma-ch3 -> dma1.req1c3
+  wire tim2.dma-ch1 -> dma1.req5c3
+  wire tim2.dma-ch2 -> dma1.req6c3
+  wire tim2.dma-ch4 -> dma1.req6c3
+  wire tim2.dma-up  -> dma1.req7c3
+  wire tim2.dma-ch4 -> dma1.req7c3
+
+  # DMA1, channel 5 — TIM3.
+  wire tim3.dma-ch4 -> dma1.req2c5
+  wire tim3.dma-up  -> dma1.req2c5
+  wire tim3.dma-ch1 -> dma1.req4c5
+  wire tim3.dma-trg -> dma1.req4c5
+  wire tim3.dma-ch2 -> dma1.req5c5
+  wire tim3.dma-ch3 -> dma1.req7c5
+
+  # DMA1, channel 6 — TIM5. `TIM5_CH4`/`TIM5_TRIG` is on streams 1 and 3 alike.
+  wire tim5.dma-ch3 -> dma1.req0c6
+  wire tim5.dma-up  -> dma1.req0c6
+  wire tim5.dma-ch4 -> dma1.req1c6
+  wire tim5.dma-trg -> dma1.req1c6
+  wire tim5.dma-ch1 -> dma1.req2c6
+  wire tim5.dma-ch4 -> dma1.req3c6
+  wire tim5.dma-trg -> dma1.req3c6
+  wire tim5.dma-ch2 -> dma1.req4c6
+  wire tim5.dma-up  -> dma1.req6c6
+
+  # DMA1, channel 7 — TIM6, whose only DMA request is its update event.
+  wire tim6.dma-up  -> dma1.req1c7
+
+  # DMA2, channel 0 — the three-capture-compare cells, one line for CH1, CH2
+  # and CH3 together, which is what a `DCR`/`DMAR` burst across three `CCRx`
+  # registers is arranged for.
+  wire tim8.dma-ch1 -> dma2.req2c0
+  wire tim8.dma-ch2 -> dma2.req2c0
+  wire tim8.dma-ch3 -> dma2.req2c0
+  wire tim1.dma-ch1 -> dma2.req6c0
+  wire tim1.dma-ch2 -> dma2.req6c0
+  wire tim1.dma-ch3 -> dma2.req6c0
+
+  # DMA2, channel 4 — the SD host, on **streams 3 and 6** both. One request
+  # line reaching two streams is what the silicon does; a driver arms one of
+  # them and `CHSEL = 4` is what tells this board which. ST's own
+  # `SD_SDIO_DMA_STREAM` default is stream 3.
+  wire sdio.dma     -> dma2.req3c4
+  wire sdio.dma     -> dma2.req6c4
+
+  # DMA2, channel 6 — TIM1. `TIM1_CH1` is on streams 1 and 3; stream 4's cell
+  # is `TIM1_CH4`/`TIM1_TRIG`/`TIM1_COM`, of which this board can drive two.
+  wire tim1.dma-trg -> dma2.req0c6
+  wire tim1.dma-ch1 -> dma2.req1c6
+  wire tim1.dma-ch2 -> dma2.req2c6
+  wire tim1.dma-ch1 -> dma2.req3c6
+  wire tim1.dma-ch4 -> dma2.req4c6
+  wire tim1.dma-trg -> dma2.req4c6
+  wire tim1.dma-up  -> dma2.req5c6
+  wire tim1.dma-ch3 -> dma2.req6c6
+
+  # DMA2, channel 7 — TIM8, the same shape one channel over.
+  wire tim8.dma-up  -> dma2.req1c7
+  wire tim8.dma-ch1 -> dma2.req2c7
+  wire tim8.dma-ch2 -> dma2.req3c7
+  wire tim8.dma-ch3 -> dma2.req4c7
+  wire tim8.dma-ch4 -> dma2.req7c7
+  wire tim8.dma-trg -> dma2.req7c7
+
+  # RM0090 Table 62 calls position **80** `HASH_RNG`: "Hash and Rng global
+  # interrupt", vector address 0x0000_0180. The two cross-check — an external
+  # interrupt *n* is exception *n + 16*, so 80 is exception 96 and its vector is
+  # at 4 * 96 = 0x180, which is what the table prints. It is a *shared* vector:
+  # on an F415/417 the hash processor drives the same line, and firmware written
+  # for one of those reads both status registers in the handler. This part has
+  # no CRYP or HASH, so the RNG has it to itself.
+  wire rng.irq -> cpu.irq80       # HASH_RNG
+
+  # The FMC's interrupt is position 48 (`FMC_IRQn`): the NAND/PC-card
+  # banks' edge detectors, which nothing on this board drives.
+  wire fmc.irq -> cpu.irq48       # FMC
+
+  # -- resets ----------------------------------------------------------------
+  #
+  # Either watchdog expiring pulses `reset`, and a watchdog reset on the part is
+  # a system reset: the core restarts and `RCC_CSR` remembers which of the two
+  # did it, because the flag is RCC's state and not the watchdog's. So each
+  # pulse goes two places — the core's reset input, and the matching cause pin
+  # on RCC. That is the whole of the difference between a board that reboots and
+  # a board whose firmware can tell you *why* it rebooted.
+  #
+  # `cpu.reset` resets the core and not the peripherals, which is narrower than
+  # the part: a real `NRST` clears every block on the die. Nothing here relies
+  # on the difference, and widening it needs a machine-level reset sink that
+  # does not exist yet.
+  #
+  # **The OR gate is load-bearing and the obvious wiring is wrong.** Writing
+  #
+  #     wire iwdg.reset -> cpu.reset        # do not do this
+  #     wire iwdg.reset -> rcc.iwdgrst
+  #     wire wwdg.reset -> cpu.reset
+  #     wire wwdg.reset -> rcc.wwdgrst
+  #
+  # puts all four ends on **one net**, because `cpu.reset` is a sink of both
+  # and a net is the transitive closure of what touches it — which is what a
+  # wire *is*, and is right for copper. It is not right for this: on the die
+  # these are two separate signals that happen to reach the same reset
+  # controller, and merging them means either watchdog expiring sets *both*
+  # `IWDGRSTF` and `WWDGRSTF`, so firmware can no longer tell which one
+  # rebooted it. Every unit test in the tree passes with that wiring;
+  # `tests/stm32f407_watchdog.rs` is what catches it.
+  #
+  # So each watchdog keeps its own net, reaching only its own cause pin and one
+  # input of the gate, and the gate is the single thing that drives the core.
+  object wdgreset "wire.or" { inputs = 2 }
+  wire iwdg.reset   -> rcc.iwdgrst
+  wire iwdg.reset   -> wdgreset.in0
+  wire wwdg.reset   -> rcc.wwdgrst
+  wire wwdg.reset   -> wdgreset.in1
+  wire wdgreset.out -> cpu.reset
+
+  # -- the debug freeze lines ------------------------------------------------
+  #
+  # Each `DBG_xxx_STOP` bit in `DBGMCU_APB1_FZ`/`APB2_FZ` is an output pin here,
+  # and the level it carries is *the bit and the core being halted* -- a chip
+  # whose core is running freezes nothing, whatever the debugger wrote. The
+  # halt itself is not a wire: nothing inside the machine knows the debugger
+  # stopped it, so it arrives through `Device::debug_halt`, which the gdb
+  # session broadcasts. See RM0090 S38.16.3 and S38.16.4 for the bit numbers.
+  #
+  # Two lines, because two peripherals on this board have a `freeze` sink.
+  # Without them a breakpoint is a reset, which is the whole complaint.
+  wire dbgmcu.iwdg -> iwdg.freeze
+  wire dbgmcu.wwdg -> wwdg.freeze
+
+  # `st.dbgmcu` also drives a pin for every timer bit and for `DBG_RTC_STOP`,
+  # and none of them is wired here: `st.tim` and `st.rtc` have no `freeze`
+  # sink to wire them to. That is a gap in those two classes rather than in
+  # this file -- the bits read back correctly, and the day a timer grows the
+  # sink the line is `wire dbgmcu.tim2 -> tim2.freeze` and nothing else.
+
+  # -- the backup domain -----------------------------------------------------
+  #
+  # `PWR_CR.DBP` is a level on a net rather than a handle, because that is what
+  # it is on the die: it is what makes RCC's `BDCR` writable, and a firmware
+  # that configures the RTC or the LSE sets it first and clears it after.
+  wire pwr.dbp -> rcc.dbp
+
+  # And the two `BDCR` bits that reach the RTC as wires rather than as a handle,
+  # for the same reason: `RTCEN` gates the clock the calendar counts, and
+  # `BDRST` resets the whole backup domain — the calendar and all thirty-two
+  # `BKPxR` with it. A system reset reaches neither, which is exactly why
+  # firmware can leave a reset reason in `BKP0R` and find it again.
+  wire rcc.rtcen -> rtc.rtcen
+  wire rcc.bdrst -> rtc.bdrst
+
+  # The RTC's three interrupts do not reach the NVIC directly: each is an
+  # *internal* EXTI line, so firmware has to unmask the line as well as the
+  # vector. RM0090 §12.2.5 gives the F4's numbering — 17 alarm, 21 tamper and
+  # time-stamp, 22 wakeup — which is not the L4's 18/19/20, and this is the file
+  # that number belongs in.
+  wire rtc.alarm  -> exti.line17
+  wire rtc.stamp  -> exti.line21
+  wire rtc.wakeup -> exti.line22
+
+  # -- the pins --------------------------------------------------------------
+  #
+  # The FMC's pins — `FMC_D[15:0]`, `FMC_A16`, `NE1`, `NOE`, `NWE` on ports D
+  # and E through AF12 — are not wired either, for the reason USART2's are
+  # not: the FMC's data path is the `fmcbus` address space, not levels on
+  # wires. Firmware still has to put those pins in alternate function for the
+  # panel to work on the part; here it does not, and nothing checks.
+  #
+  # USART2's own pins are likewise unwired, and that is a *modelling* decision
+  # rather than an omission: the USART's data path is the character seam in
+  # `host::chardev`, not a bit stream on a wire, so `gpioa.af2` and `gpioa.af3`
+  # have nothing to carry. The GPIO's alternate-function inputs exist for the
+  # peripherals whose pin genuinely is a level — an SPI clock, a chip select, a
+  # timer's compare output.
+
+  # -- the external-interrupt mux --------------------------------------------
+  #
+  # Three hops, and the middle one is the mux: the port drives its pin, SYSCFG's
+  # `EXTICR` decides which port's pin *n* is what EXTI line *n* sees, and EXTI
+  # decides what an edge there does. Only the first hop is per-pin wiring, and
+  # it is written out below because a machine file has no loops — which is the
+  # honest cost of saying, once, that every bonded pin on this package can be an
+  # interrupt source. A port whose pin is not selected by `EXTICR` drives a
+  # level nothing looks at, exactly as on the die.
+  #
+  # GPIOH is two lines rather than sixteen: the LQFP100 bonds PH0 and PH1 (the
+  # OSC_IN/OSC_OUT pair) and nothing else of port H, so there are no other pins
+  # to be an interrupt source.
+  wire gpioa.p0  -> syscfg.pa0
+  wire gpioa.p1  -> syscfg.pa1
+  wire gpioa.p2  -> syscfg.pa2
+  wire gpioa.p3  -> syscfg.pa3
+  wire gpioa.p4  -> syscfg.pa4
+  wire gpioa.p5  -> syscfg.pa5
+  wire gpioa.p6  -> syscfg.pa6
+  wire gpioa.p7  -> syscfg.pa7
+  wire gpioa.p8  -> syscfg.pa8
+  wire gpioa.p9  -> syscfg.pa9
+  wire gpioa.p10 -> syscfg.pa10
+  wire gpioa.p11 -> syscfg.pa11
+  wire gpioa.p12 -> syscfg.pa12
+  wire gpioa.p13 -> syscfg.pa13
+  wire gpioa.p14 -> syscfg.pa14
+  wire gpioa.p15 -> syscfg.pa15
+  wire gpiob.p0  -> syscfg.pb0
+  wire gpiob.p1  -> syscfg.pb1
+  wire gpiob.p2  -> syscfg.pb2
+  wire gpiob.p3  -> syscfg.pb3
+  wire gpiob.p4  -> syscfg.pb4
+  wire gpiob.p5  -> syscfg.pb5
+  wire gpiob.p6  -> syscfg.pb6
+  wire gpiob.p7  -> syscfg.pb7
+  wire gpiob.p8  -> syscfg.pb8
+  wire gpiob.p9  -> syscfg.pb9
+  wire gpiob.p10 -> syscfg.pb10
+  wire gpiob.p11 -> syscfg.pb11
+  wire gpiob.p12 -> syscfg.pb12
+  wire gpiob.p13 -> syscfg.pb13
+  wire gpiob.p14 -> syscfg.pb14
+  wire gpiob.p15 -> syscfg.pb15
+  wire gpioc.p0  -> syscfg.pc0
+  wire gpioc.p1  -> syscfg.pc1
+  wire gpioc.p2  -> syscfg.pc2
+  wire gpioc.p3  -> syscfg.pc3
+  wire gpioc.p4  -> syscfg.pc4
+  wire gpioc.p5  -> syscfg.pc5
+  wire gpioc.p6  -> syscfg.pc6
+  wire gpioc.p7  -> syscfg.pc7
+  wire gpioc.p8  -> syscfg.pc8
+  wire gpioc.p9  -> syscfg.pc9
+  wire gpioc.p10 -> syscfg.pc10
+  wire gpioc.p11 -> syscfg.pc11
+  wire gpioc.p12 -> syscfg.pc12
+  wire gpioc.p13 -> syscfg.pc13
+  wire gpioc.p14 -> syscfg.pc14
+  wire gpioc.p15 -> syscfg.pc15
+  wire gpiod.p0  -> syscfg.pd0
+  wire gpiod.p1  -> syscfg.pd1
+  wire gpiod.p2  -> syscfg.pd2
+  wire gpiod.p3  -> syscfg.pd3
+  wire gpiod.p4  -> syscfg.pd4
+  wire gpiod.p5  -> syscfg.pd5
+  wire gpiod.p6  -> syscfg.pd6
+  wire gpiod.p7  -> syscfg.pd7
+  wire gpiod.p8  -> syscfg.pd8
+  wire gpiod.p9  -> syscfg.pd9
+  wire gpiod.p10 -> syscfg.pd10
+  wire gpiod.p11 -> syscfg.pd11
+  wire gpiod.p12 -> syscfg.pd12
+  wire gpiod.p13 -> syscfg.pd13
+  wire gpiod.p14 -> syscfg.pd14
+  wire gpiod.p15 -> syscfg.pd15
+  wire gpioe.p0  -> syscfg.pe0
+  wire gpioe.p1  -> syscfg.pe1
+  wire gpioe.p2  -> syscfg.pe2
+  wire gpioe.p3  -> syscfg.pe3
+  wire gpioe.p4  -> syscfg.pe4
+  wire gpioe.p5  -> syscfg.pe5
+  wire gpioe.p6  -> syscfg.pe6
+  wire gpioe.p7  -> syscfg.pe7
+  wire gpioe.p8  -> syscfg.pe8
+  wire gpioe.p9  -> syscfg.pe9
+  wire gpioe.p10 -> syscfg.pe10
+  wire gpioe.p11 -> syscfg.pe11
+  wire gpioe.p12 -> syscfg.pe12
+  wire gpioe.p13 -> syscfg.pe13
+  wire gpioe.p14 -> syscfg.pe14
+  wire gpioe.p15 -> syscfg.pe15
+  wire gpioh.p0  -> syscfg.ph0
+  wire gpioh.p1  -> syscfg.ph1
+
+  # The mux's sixteen outputs into EXTI's sixteen GPIO lines. Lines 16-22 are
+  # the peripheral wakeups (PVD, the RTC, the OTG and Ethernet cores) and are
+  # undriven on this board — see the `exti` object above.
+  wire syscfg.exti0  -> exti.line0
+  wire syscfg.exti1  -> exti.line1
+  wire syscfg.exti2  -> exti.line2
+  wire syscfg.exti3  -> exti.line3
+  wire syscfg.exti4  -> exti.line4
+  wire syscfg.exti5  -> exti.line5
+  wire syscfg.exti6  -> exti.line6
+  wire syscfg.exti7  -> exti.line7
+  wire syscfg.exti8  -> exti.line8
+  wire syscfg.exti9  -> exti.line9
+  wire syscfg.exti10 -> exti.line10
+  wire syscfg.exti11 -> exti.line11
+  wire syscfg.exti12 -> exti.line12
+  wire syscfg.exti13 -> exti.line13
+  wire syscfg.exti14 -> exti.line14
+  wire syscfg.exti15 -> exti.line15
+
+  # -- I2C -------------------------------------------------------------------
+  #
+  # The interrupt pair. The bus is `i2cbus`, with nothing on it yet: a board
+  # that carries a touch controller or a sensor adds it there and draws its
+  # SCL/SDA nets the way machines/stm32f407.machine draws its EEPROM's.
+  wire i2c1.ev -> cpu.irq31
+  wire i2c1.er -> cpu.irq32
+}

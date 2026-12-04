@@ -422,6 +422,17 @@ Cortex-M4's own bus and no DMA reaches it, so `dmabus` has SRAM and the
 peripherals in it and no CCM, and a stream pointed at `0x10000000` raises a
 transfer error exactly as the silicon does.
 
+`stm32f427` is the same board grown into its bigger sibling: an
+**STM32F427VIT6**, the Trezor Model T's part, derived from `stm32f407` by
+`scripts/gen-stm32f4-machines.py` so the two cannot drift apart. It reads
+IDCODE `0x419`, has SRAM3 above SRAM2 and 2 MiB of flash in two banks, and has
+the FMC where the F407 had the FSMC — with an **ST7789V on its first chip
+select**, driven over the 8080 parallel bus. The panel's `D/CX` is the FMC's
+address line A16, so a command is a store to `0x60000000` and a pixel a store
+to the address with A16 set; the panel publishes a `bus::i8080` port that the
+board maps behind the chip select, and every FMC cycle becomes one write or
+read strobe. `rsemu run stm32f427 --media firmware=app.bin` shows the picture.
+
 `stm32u575` and `stm32u585` are its Armv8-M successors: an **STM32U575** (the
 NUCLEO-U575ZI-Q's part) and an **STM32U585** (the B-U585I-IOT02A's, which adds a
 HASH unit), each a Cortex-M33 with TrustZone left off as the factory ships it.

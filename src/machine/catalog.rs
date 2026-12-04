@@ -545,6 +545,20 @@ pub static STM32F407: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32f407.machine"),
 };
 
+/// An STM32F427VIT6: the F407 board's part grown into an F42x — IDCODE 0x419,
+/// SRAM3, 2 MiB of dual-bank flash, the FMC — with an ST7789V on the FMC's
+/// first chip select, driven over the 8080 parallel bus with `D/CX` on
+/// `FMC_A16`. Derived from `stm32f407` by `scripts/gen-stm32f4-machines.py`.
+/// The `firmware` slot takes the flash image.
+#[cfg(feature = "machine-stm32f427")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32f427")))]
+pub static STM32F427: CatalogEntry = CatalogEntry {
+    name: "stm32f427",
+    summary: "STM32F427VIT6: Cortex-M4F at 168 MHz, 2 MiB dual-bank flash, 192 + 64 KiB SRAM, an ST7789V 240x240 TFT on the FMC",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32f427.machine"),
+};
+
 /// An STM32U575ZIT6Q microcontroller, when this build has a Cortex-M33.
 ///
 /// The NUCLEO-U575ZI-Q's part, with TrustZone off: a Cortex-M33 that boots
@@ -1191,6 +1205,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&SPI_FLASH);
     #[cfg(feature = "machine-stm32f407")]
     out.push(&STM32F407);
+    #[cfg(feature = "machine-stm32f427")]
+    out.push(&STM32F427);
     #[cfg(feature = "machine-stm32u575")]
     out.push(&STM32U575);
     #[cfg(feature = "machine-stm32u585")]
@@ -3009,6 +3025,14 @@ mod tests {
             #[cfg(feature = "machine-stm32f407")]
             ("stm32f407", "firmware") => &[
                 0x00, 0x00, 0x02, 0x20, // SP = 0x20020000, the top of SRAM2
+                0x09, 0x00, 0x00, 0x00, // PC = 0x00000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            // The F427 boots the same way; its stack is the top of SRAM3.
+            // `tests/stm32f427_board.rs` has the programs that do something.
+            #[cfg(feature = "machine-stm32f427")]
+            ("stm32f427", "firmware") => &[
+                0x00, 0x00, 0x03, 0x20, // SP = 0x20030000, the top of SRAM3
                 0x09, 0x00, 0x00, 0x00, // PC = 0x00000008 | 1
                 0xfe, 0xe7, // b .
             ],
