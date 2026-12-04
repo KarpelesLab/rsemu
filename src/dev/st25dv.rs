@@ -1,4 +1,5 @@
-//! The STMicroelectronics ST25DV04K / ST25DV16K / ST25DV64K dynamic NFC tag.
+//! The STMicroelectronics ST25DV04K / ST25DV16K / ST25DV64K dynamic NFC tag,
+//! and its KC series (ST25DV04KC / ST25DV16KC / ST25DV64KC).
 //!
 //! A dual-interface EEPROM: the same array is reachable from an I²C host on two
 //! device addresses *and* from an ISO/IEC 15693 reader over a 13.56 MHz field.
@@ -102,6 +103,53 @@
 //!   command set. The tag answers `02h`, "command not recognized", which is
 //!   what a real part does for a command it does not implement.
 //!
+//! # The KC series: `series = "kc"`
+//!
+//! The ST25DV04KC/16KC/64KC (ST **DS13519 rev 8**, *ST25DV04KC ST25DV16KC
+//! ST25DV64KC — dynamic NFC/RFID tag IC with 4-, 16-, or 64-Kbit EEPROM, fast
+//! transfer mode capability, and optimized I2C*) is the same array, mailbox,
+//! RF command set and dynamic-register map, with its **system configuration
+//! area reorganised** (DS13519 Table 13) and two I²C features added. The
+//! differences, all of which are modelled:
+//!
+//! | `E2 = 1` | K (DS10925 Table 11) | KC (DS13519 Table 13) |
+//! | --- | --- | --- |
+//! | `0000h` | `GPO`, `GPO_EN` in bit 7 | `GPO1`: `GPO_EN` in **bit 0**, the seven RF enables above it (Table 31) |
+//! | `0001h` | `IT_TIME` in bits 2:0 | `GPO2`: `I2C_WRITE_EN` bit 0, `I2C_RF_OFF_EN` bit 1, `IT_TIME` in **bits 4:2** (Table 33) |
+//! | `000Dh` | `MB_MODE` | `FTM`: `MB_MODE` bit 0, `MB_WDG` in **bits 3:1** (Table 17) |
+//! | `000Eh` | `MB_WDG` | `I2C_CFG`, I²C only: device code, `E0`, `I2C_RF_SWITCHOFF_EN` (Table 91) |
+//!
+//! * **`GPO_CTRL_Dyn`** (Table 35) keeps only `GPO_EN`, in bit 0.
+//! * **The device select code is programmable** (§6.3, Table 89): `I2C_CFG`'s
+//!   low nibble is the four-bit device type identifier and bit 4 is `E0`, so
+//!   the user and system addresses move when it is written — at the STOP of
+//!   that write, which is when this model's EEPROM commit lands anyway.
+//!   Factory `1Ah` keeps the K series' `53h`/`57h`.
+//! * **`RFSwitchOff` and `RFSwitchOn`** (§5.3.1): the device select byte with
+//!   `E2 E1` = `1 0` and `0 0`, written and followed straight by a STOP. They
+//!   are acknowledged only while `I2C_CFG.I2C_RF_SWITCHOFF_EN` (bit 5) is set,
+//!   and a data byte after either is refused. Off sets `RF_MNGT_Dyn.RF_OFF`
+//!   (bit 2, Table 25), which silences the RF side and closes the RF security
+//!   sessions; on clears it. `RF_OFF` is reachable no other way: an ordinary
+//!   I²C write of `RF_MNGT_Dyn` keeps it.
+//! * **Two I²C events on `GPO`** (Table 33): `I2C_WRITE_EN` pulses when an
+//!   I²C write's EEPROM programming completes — at the end of tW — and
+//!   `I2C_RF_OFF_EN` after the STOP of an `RFSwitchOff`. Neither has a status
+//!   bit: Table 37's `IT_STS_Dyn` is the K series' eight RF events.
+//! * **Factory values**: `GPO1 = 11h`, `GPO2 = 0Ch` (`IT_TIME = 011b`),
+//!   `FTM = 00h` — so the mailbox watchdog ships *disabled*, where the K
+//!   series ships `MB_WDG = 111b` — and `I2C_CFG = 1Ah` (Tables 31, 33, 17, 91).
+//! * **`IC_REF`** is `50h` for the 04KC and `51h` for the 16KC and 64KC
+//!   (Table 84), and the UID's product-code byte is that value on an `-IE`
+//!   part and `52h`/`53h` on a `-JF` one (Table 86).
+//!
+//! Not modelled for the KC, and said here: `RFSwitchOff` while an RF write is
+//! programming the EEPROM, which §5.3.1 defers to the end of programming —
+//! here RF goes off at the STOP, since an RF command is one instant and its
+//! data is already in the array. `IC_REV` is "Depending on revision" in
+//! Table 88; the model answers the same `01h` it answers for the K series,
+//! which the datasheet does not confirm.
+//!
 //! # `no_std`
 //!
 //! All of it, `alloc` included. The reader door is `no_std` too: what needs an
@@ -133,7 +181,11 @@ mod tests;
 const CLASS_NAME: &str = "st.st25dv";
 
 /// The snapshot chunk version. Bump with the encoding, never on its own.
-const STATE_VERSION: u32 = 1;
+///
+/// Two since the KC series: the chunk carries whether the running write cycle
+/// is an I²C write's, and the phase codes gained the two RF switch commands.
+/// Pre-1.0 and no migration.
+const STATE_VERSION: u32 = 2;
 
 /// The seven-bit address of the user half: `1010 0 1 1` (§6.3, Table 88, with
 /// `E2 = 0`). A machine file sees it as `0xA6`/`0xA7` on the wire.
@@ -253,6 +305,38 @@ pub mod sys {
     pub const IC_REV: u16 = 0x0020;
 }
 
+/// The KC series' system configuration registers that differ from the K
+/// series' (DS13519 Table 13). Every other address in [`sys`] is the same.
+pub mod sys_kc {
+    /// `GPO1`: `GPO_EN` in bit 0, the RF interrupt enables above it.
+    pub const GPO1: u16 = 0x0000;
+    /// `GPO2`: the I²C interrupt enables and `IT_TIME`.
+    pub const GPO2: u16 = 0x0001;
+    /// `FTM`: `MB_MODE` and `MB_WDG`.
+    pub const FTM: u16 = 0x000d;
+    /// `I2C_CFG`: the device select code and the RF switch enable. **No RF
+    /// address**.
+    pub const I2C_CFG: u16 = 0x000e;
+
+    /// `GPO2` bit 0: pulse when an I²C write's EEPROM programming completes.
+    pub const I2C_WRITE_EN: u8 = 1 << 0;
+    /// `GPO2` bit 1: pulse when the I²C host has switched RF off.
+    pub const I2C_RF_OFF_EN: u8 = 1 << 1;
+    /// Where `IT_TIME` sits in `GPO2` (Table 33: bits 4 to 2).
+    pub const IT_TIME_SHIFT: u8 = 2;
+    /// Where `MB_WDG` sits in `FTM` (Table 17: bits 3 to 1).
+    pub const MB_WDG_SHIFT: u8 = 1;
+    /// `I2C_CFG` bits 3:0: the device type identifier (Table 91).
+    pub const DEVICE_CODE_MASK: u8 = 0x0f;
+    /// `I2C_CFG` bit 4: `E0`.
+    pub const E0: u8 = 1 << 4;
+    /// `I2C_CFG` bit 5: the I²C host may switch RF off and on.
+    pub const RF_SWITCHOFF_EN: u8 = 1 << 5;
+    /// `I2C_CFG`'s factory value: device code `1010b`, `E0 = 1`, switch off
+    /// forbidden.
+    pub const I2C_CFG_FACTORY: u8 = 0x1a;
+}
+
 /// Dynamic register addresses, `E2 = 0` (Table 12).
 pub mod dyn_reg {
     use super::DYN_BASE;
@@ -356,6 +440,9 @@ pub mod rf_bit {
     pub const RF_DISABLE: u8 = 1 << 0;
     /// The RF interface is silent.
     pub const RF_SLEEP: u8 = 1 << 1;
+    /// KC series only (DS13519 Table 25): RF switched off by the I²C host's
+    /// `RFSwitchOff`. Silent, with the RF security sessions reset.
+    pub const RF_OFF: u8 = 1 << 2;
 }
 
 /// The pin names a machine description wires.
@@ -515,6 +602,56 @@ impl GpoStyle {
     }
 }
 
+/// Which series of the family: the original K parts (DS10925) or the KC
+/// parts (DS13519), whose system configuration area is laid out differently.
+/// See the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Series {
+    /// ST25DV04K/16K/64K.
+    #[default]
+    K,
+    /// ST25DV04KC/16KC/64KC.
+    Kc,
+}
+
+impl Series {
+    /// Every spelling, for a validator.
+    pub const NAMES: &'static [&'static str] = &["k", "kc"];
+
+    /// Parse the spelling a machine description uses.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Series> {
+        match name {
+            "k" | "K" => Some(Series::K),
+            "kc" | "KC" => Some(Series::Kc),
+            _ => None,
+        }
+    }
+
+    /// The spelling a machine description uses.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Series::K => "k",
+            Series::Kc => "kc",
+        }
+    }
+
+    /// `IC_REF`: DS10925 Table 83 for the K series, DS13519 Table 84 for the
+    /// KC series.
+    #[must_use]
+    pub const fn ic_ref(self, density: Density) -> u8 {
+        match self {
+            Series::K => density.ic_ref(),
+            Series::Kc => match density {
+                Density::K4 => 0x50,
+                Density::K16 | Density::K64 => 0x51,
+            },
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -541,6 +678,10 @@ enum Phase {
     /// A byte was refused, so the part waits for a whole new instruction
     /// (§6.4: "ST25DVxxx enters in I2C dead state").
     Dead,
+    /// KC series: `RFSwitchOff` was addressed, and takes effect at the STOP.
+    SwitchOff,
+    /// KC series: `RFSwitchOn` was addressed.
+    SwitchOn,
 }
 
 /// One staged EEPROM byte, waiting for the STOP that commits it.
@@ -614,6 +755,9 @@ struct State {
     pulsing: bool,
     /// The level Manage GPO last forced, for `RF_USER`.
     rf_user: bool,
+    /// Whether the write cycle running is an I²C write's, which on a KC part
+    /// may pulse `GPO` as it completes (`GPO2.I2C_WRITE_EN`).
+    i2c_wip: bool,
 
     // -- the I²C transaction ----------------------------------------------
     /// Where in a transaction the part is.
@@ -659,6 +803,8 @@ struct Shared {
     state: Mutex<State>,
     /// Which member of the family.
     density: Density,
+    /// Which series: where the system configuration registers sit.
+    series: Series,
     /// How the GPO output stage is built.
     gpo_style: GpoStyle,
     /// tW, in ticks, per four-byte EEPROM page.
@@ -772,7 +918,7 @@ impl Shared {
 
     /// The GPO pulse this part emits, in ticks (Eq. (1)).
     fn pulse_ticks(&self, state: &State) -> u64 {
-        let it = u64::from(state.sys[sys::IT_TIME as usize] & 0b111);
+        let it = u64::from(self.series.it_time(&state.sys));
         // 301 µs − IT_TIME × 37.65 µs, on a scale of a hundredth of a
         // microsecond so the arithmetic is exact. IT_TIME is three bits, so
         // the subtraction cannot go below 30100 − 7 × 3765 = 3745.
@@ -782,7 +928,7 @@ impl Shared {
 
     /// The mailbox watchdog, in ticks (Table 17), or `None` for infinite.
     fn wdg_duration(&self, state: &State) -> Option<u64> {
-        let wdg = u32::from(state.sys[sys::MB_WDG as usize] & 0b111);
+        let wdg = u32::from(self.series.mb_wdg(&state.sys));
         if wdg == 0 {
             // "If MD_WDG = 0, then watchdog duration is infinite".
             return None;
@@ -819,6 +965,69 @@ impl Shared {
         let source = self.gpo.lock().clone();
         if let Some(source) = source {
             source.drive(drive);
+        }
+    }
+}
+
+impl Series {
+    /// The interrupt enables in the K series' layout ([`gpo_bit`]), which is
+    /// the one the model works in: `GPO` as it is on a K part, and on a KC
+    /// part `GPO1` turned back — its bit 0 `GPO_EN` is the K series' bit 7 and
+    /// each enable above it sits one bit higher than its K twin (DS13519
+    /// Table 31 against DS10925 Table 26).
+    const fn gpo_enables(self, sys: &[u8; 16]) -> u8 {
+        match self {
+            Series::K => sys[sys::GPO as usize],
+            Series::Kc => sys[sys_kc::GPO1 as usize].rotate_right(1),
+        }
+    }
+
+    /// `IT_TIME`, three bits.
+    const fn it_time(self, sys: &[u8; 16]) -> u8 {
+        match self {
+            Series::K => sys[sys::IT_TIME as usize] & 0b111,
+            Series::Kc => (sys[sys_kc::GPO2 as usize] >> sys_kc::IT_TIME_SHIFT) & 0b111,
+        }
+    }
+
+    /// `MB_WDG`, three bits.
+    const fn mb_wdg(self, sys: &[u8; 16]) -> u8 {
+        match self {
+            Series::K => sys[sys::MB_WDG as usize] & 0b111,
+            Series::Kc => (sys[sys_kc::FTM as usize] >> sys_kc::MB_WDG_SHIFT) & 0b111,
+        }
+    }
+
+    /// `GPO_CTRL_Dyn` as the guest reads it, from the model's K-layout copy:
+    /// the whole register on a K part, `GPO_EN` alone in bit 0 on a KC
+    /// (DS13519 Table 35).
+    const fn gpo_ctrl_view(self, gpo_dyn: u8) -> u8 {
+        match self {
+            Series::K => gpo_dyn,
+            Series::Kc => (gpo_dyn & gpo_bit::GPO_EN) >> 7,
+        }
+    }
+
+    /// `GPO_CTRL_Dyn`'s writable bit, from a written byte, in K layout.
+    const fn gpo_ctrl_written(self, byte: u8) -> u8 {
+        match self {
+            Series::K => byte & gpo_bit::GPO_EN,
+            Series::Kc => (byte & 1) << 7,
+        }
+    }
+
+    /// The seven-bit I²C addresses: user, system, and on a KC part
+    /// `RFSwitchOn` and `RFSwitchOff` (DS13519 Table 89: `E2 E1` is `0 1`,
+    /// `1 1`, `0 0` and `1 0`, under `I2C_CFG`'s device code and `E0`).
+    const fn addresses(self, sys: &[u8; 16]) -> (u8, u8, Option<(u8, u8)>) {
+        match self {
+            Series::K => (USER_ADDRESS, SYSTEM_ADDRESS, None),
+            Series::Kc => {
+                let cfg = sys[sys_kc::I2C_CFG as usize];
+                let e0 = if cfg & sys_kc::E0 != 0 { 1 } else { 0 };
+                let base = ((cfg & sys_kc::DEVICE_CODE_MASK) << 3) | e0;
+                (base | 0b010, base | 0b110, Some((base, base | 0b100)))
+            }
         }
     }
 }
@@ -959,6 +1168,17 @@ impl Shared {
             state.ticks = target;
             if state.busy && target >= state.busy_until {
                 state.busy = false;
+                if state.i2c_wip {
+                    state.i2c_wip = false;
+                    // DS13519 Table 33: "A pulse is emitted on GPO at
+                    // completion of valid I2C write operation in EEPROM".
+                    if self.series == Series::Kc
+                        && state.sys[sys_kc::GPO2 as usize] & sys_kc::I2C_WRITE_EN != 0
+                    {
+                        let end = state.busy_until;
+                        self.pulse_from(&mut state, end);
+                    }
+                }
             }
             if state.pulsing && target >= state.pulse_until {
                 state.pulsing = false;
@@ -1016,10 +1236,36 @@ impl Shared {
         if enables == 0 || state.gpo_dyn & enables == 0 {
             return;
         }
-        let ticks = self.pulse_ticks(state);
         let now = self.now(state);
-        state.pulse_until = now.saturating_add(ticks);
+        self.pulse_from(state, now);
+    }
+
+    /// Start an `IT_TIME` pulse on `GPO` at tick `from` (Eq. (1)).
+    fn pulse_from(&self, state: &mut State, from: u64) {
+        let ticks = self.pulse_ticks(state);
+        state.pulse_until = from.saturating_add(ticks);
         state.pulsing = true;
+    }
+
+    /// The KC series' `RFSwitchOff` or `RFSwitchOn` took effect, at its STOP
+    /// (DS13519 §5.3.1).
+    fn rf_switch(&self, state: &mut State, off: bool) {
+        if !off {
+            state.rf_mngt_dyn &= !rf_bit::RF_OFF;
+            return;
+        }
+        // Table 25: "RF is reset, and communication disabled (RF security
+        // sessions and ISO15693 state are reset, and the device remains
+        // silent)".
+        state.rf_mngt_dyn |= rf_bit::RF_OFF;
+        state.rf_cfg_session = false;
+        state.rf_user_session = 0;
+        // Table 33: "A pulse is emitted on GPO when I2C host has successfully
+        // switched the RF off" — after the STOP (§5.3.1).
+        if state.sys[sys_kc::GPO2 as usize] & sys_kc::I2C_RF_OFF_EN != 0 {
+            let now = self.now(state);
+            self.pulse_from(state, now);
+        }
     }
 }
 
@@ -1100,7 +1346,7 @@ impl Shared {
                 }
                 #[allow(clippy::cast_possible_truncation)]
                 sys::BLK_SIZE => (BLOCK_SIZE - 1) as u8,
-                sys::IC_REF => self.density.ic_ref(),
+                sys::IC_REF => self.series.ic_ref(self.density),
                 sys::UID..=0x001f => self.uid[(reg - sys::UID) as usize],
                 sys::IC_REV => self.ic_rev,
                 _ => 0xff,
@@ -1110,7 +1356,7 @@ impl Shared {
             Target::Password(i) if state.sso => state.pwd[i],
             Target::Password(_) => 0xff,
             Target::Dynamic(reg) => match reg {
-                dyn_reg::GPO_CTRL => state.gpo_dyn,
+                dyn_reg::GPO_CTRL => self.series.gpo_ctrl_view(state.gpo_dyn),
                 dyn_reg::EH_CTRL => self.eh_ctrl(state),
                 dyn_reg::RF_MNGT => state.rf_mngt_dyn,
                 dyn_reg::I2C_SSO => u8::from(state.sso),
@@ -1251,7 +1497,10 @@ impl Shared {
             dyn_reg::GPO_CTRL => {
                 // Table 29: bits 0-6 are read-only over I²C, bit 7 is not, and
                 // no password is needed for it.
-                state.gpo_dyn = (state.gpo_dyn & !gpo_bit::GPO_EN) | (byte & gpo_bit::GPO_EN);
+                // DS13519 Table 35: on a KC part, bit 0 is GPO_EN and bits
+                // 1-7 are RFU.
+                state.gpo_dyn =
+                    (state.gpo_dyn & !gpo_bit::GPO_EN) | self.series.gpo_ctrl_written(byte);
                 Ack::Ack
             }
             dyn_reg::EH_CTRL => {
@@ -1260,7 +1509,10 @@ impl Shared {
                 Ack::Ack
             }
             dyn_reg::RF_MNGT => {
-                state.rf_mngt_dyn = byte & (rf_bit::RF_DISABLE | rf_bit::RF_SLEEP);
+                // DS13519 Table 25: RF_OFF is written only by RFSwitchOff and
+                // RFSwitchOn, so an ordinary write keeps it.
+                state.rf_mngt_dyn = (state.rf_mngt_dyn & rf_bit::RF_OFF)
+                    | (byte & (rf_bit::RF_DISABLE | rf_bit::RF_SLEEP));
                 Ack::Ack
             }
             dyn_reg::MB_CTRL => {
@@ -1350,6 +1602,7 @@ impl Shared {
             .ticks
             .saturating_add(self.write_ticks.saturating_mul(pages.max(1)));
         state.busy = true;
+        state.i2c_wip = true;
     }
 
     /// A static register was written, so its dynamic image follows (§4.4).
@@ -1357,12 +1610,16 @@ impl Shared {
         match reg {
             // "At power up, and each time GPO register is updated,
             // GPO_CTRL_Dyn content is copied from GPO register."
-            sys::GPO => state.gpo_dyn = state.sys[sys::GPO as usize],
+            //
+            // `GPO` and the KC's `GPO1` are the same address; the model keeps
+            // the copy in the K layout either way.
+            sys::GPO => state.gpo_dyn = self.series.gpo_enables(&state.sys),
             // "each time RF_MNGT register it is updated, content of
-            // RF_MNGT_Dyn register is copied from RF_MNGT register."
+            // RF_MNGT_Dyn register is copied from RF_MNGT register." A KC
+            // part's RF_OFF is not in RF_MNGT and is kept.
             sys::RF_MNGT => {
-                state.rf_mngt_dyn =
-                    state.sys[sys::RF_MNGT as usize] & (rf_bit::RF_DISABLE | rf_bit::RF_SLEEP);
+                state.rf_mngt_dyn = (state.rf_mngt_dyn & rf_bit::RF_OFF)
+                    | (state.sys[sys::RF_MNGT as usize] & (rf_bit::RF_DISABLE | rf_bit::RF_SLEEP));
             }
             // Table 38: "Writing 0 in EH_MODE at any time after boot will
             // automatically set EH_EN bit to 1"; writing 1 changes nothing.
@@ -1414,6 +1671,7 @@ impl Shared {
                     .ticks
                     .saturating_add(self.write_ticks.saturating_mul(2));
                 state.busy = true;
+                state.i2c_wip = true;
             }
             _ => {}
         }
@@ -1427,13 +1685,32 @@ impl I2cSlave for Shared {
             // §6.3 knows only the eight-bit device select byte.
             return Ack::Nack;
         };
-        let e2 = match a {
-            USER_ADDRESS => false,
-            SYSTEM_ADDRESS => true,
-            _ => {
+        let (user, system, switch) = self.series.addresses(&state.sys);
+        if let Some((on, off)) = switch
+            && (a == on || a == off)
+        {
+            // DS13519 §5.3.1: acknowledged only while I2C_RF_SWITCHOFF_EN is
+            // set, and only as a write — the command is the address and the
+            // STOP after it.
+            let enabled = state.sys[sys_kc::I2C_CFG as usize] & sys_kc::RF_SWITCHOFF_EN != 0;
+            if !enabled || dir != Direction::Write || self.is_busy(&state) {
                 state.phase = Phase::Idle;
                 return Ack::Nack;
             }
+            state.phase = if a == off {
+                Phase::SwitchOff
+            } else {
+                Phase::SwitchOn
+            };
+            return Ack::Ack;
+        }
+        let e2 = if a == user {
+            false
+        } else if a == system {
+            true
+        } else {
+            state.phase = Phase::Idle;
+            return Ack::Nack;
         };
         if self.is_busy(&state) {
             // §6.4.3: during the internal write cycle "the device disconnects
@@ -1490,6 +1767,12 @@ impl I2cSlave for Shared {
                 state.pwd_buf.push(byte);
                 Ack::Ack
             }
+            Phase::SwitchOff | Phase::SwitchOn => {
+                // The command is an empty write: a byte after it is not part
+                // of it, and the whole thing is dropped.
+                state.phase = Phase::Idle;
+                Ack::Nack
+            }
             Phase::Idle | Phase::Reading | Phase::Dead => Ack::Nack,
         }
     }
@@ -1520,6 +1803,8 @@ impl I2cSlave for Shared {
             match state.phase {
                 Phase::Writing | Phase::Dead => self.commit(&mut state),
                 Phase::Password => self.password_command(&mut state),
+                Phase::SwitchOff => self.rf_switch(&mut state, true),
+                Phase::SwitchOn => self.rf_switch(&mut state, false),
                 _ => {}
             }
             if state.mb_read_end {
@@ -1604,6 +1889,8 @@ impl St25dv {
     /// * `density` — `"4K"`, `"16K"` or `"64K"`. Defaults to `"64K"`.
     /// * `gpo` — `"open-drain"` for an `-IE` part or `"cmos"` for a `-JF` one
     ///   (§5.2.1). Defaults to open drain.
+    /// * `series` — `"k"` for the ST25DVxxK (DS10925) or `"kc"` for the
+    ///   ST25DVxxKC (DS13519). Defaults to `"k"`.
     /// * `uid` — the four low serial bytes of the unique identifier, as a
     ///   number. The top four bytes are fixed by ST (Table 85): `E0h`, `02h`,
     ///   the product code, and the serial's high byte.
@@ -1630,6 +1917,7 @@ impl St25dv {
         let mut r = props.reader();
         let density = r.or_str("density", "64K")?.to_string();
         let gpo = r.or_str("gpo", GpoStyle::OpenDrain.name())?.to_string();
+        let series = r.or_str("series", Series::K.name())?.to_string();
         let serial: u64 = r.or("uid", 0)?;
         let write_ticks: u64 = r.or("write-ticks", DEFAULT_WRITE_TICKS)?;
         let it_ticks: u64 = r.or("it-ticks", DEFAULT_IT_TICKS)?;
@@ -1650,6 +1938,12 @@ impl St25dv {
             bad(alloc::format!(
                 "`density` is `{density}`; this family has {:?}",
                 Density::NAMES
+            ))
+        })?;
+        let series = Series::from_name(&series).ok_or_else(|| {
+            bad(alloc::format!(
+                "`series` is `{series}`; this model has {:?} (DS10925 and DS13519)",
+                Series::NAMES
             ))
         })?;
         let gpo_style = GpoStyle::from_name(&gpo).ok_or_else(|| {
@@ -1676,7 +1970,12 @@ impl St25dv {
         let mut uid = [0u8; 8];
         uid[7] = 0xe0;
         uid[6] = 0x02;
-        uid[5] = density.ic_ref();
+        uid[5] = series.ic_ref(density);
+        if series == Series::Kc && gpo_style == GpoStyle::Cmos {
+            // DS13519 Table 86: the -JF parts' product code is two above
+            // IC_REF, 52h and 53h.
+            uid[5] += 2;
+        }
         for (i, slot) in uid[..5].iter_mut().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             {
@@ -1694,8 +1993,9 @@ impl St25dv {
         }
 
         let shared = Arc::new(Shared {
-            state: Mutex::with_rank(LockRank::DEVICE, State::fresh(density, user, pwd)),
+            state: Mutex::with_rank(LockRank::DEVICE, State::fresh(density, series, user, pwd)),
             density,
+            series,
             gpo_style,
             write_ticks,
             it_ticks,
@@ -1816,19 +2116,34 @@ impl St25dv {
 
 impl State {
     /// The factory state (§4.3's "Factory Value" columns).
-    fn fresh(density: Density, user: Vec<u8>, pwd: [u8; 8]) -> State {
+    fn fresh(density: Density, series: Series, user: Vec<u8>, pwd: [u8; 8]) -> State {
         let mut sys = [0u8; 16];
-        // Table 26: FIELD_CHANGE_EN and GPO_EN are the two bits ST ships set.
-        sys[sys::GPO as usize] = gpo_bit::FIELD_CHANGE_EN | gpo_bit::GPO_EN;
-        // Table 28: IT_TIME = 011b, which Eq. (1) makes 188 µs.
-        sys[sys::IT_TIME as usize] = 0b011;
+        match series {
+            Series::K => {
+                // Table 26: FIELD_CHANGE_EN and GPO_EN are the two bits ST
+                // ships set.
+                sys[sys::GPO as usize] = gpo_bit::FIELD_CHANGE_EN | gpo_bit::GPO_EN;
+                // Table 28: IT_TIME = 011b, which Eq. (1) makes 188 µs.
+                sys[sys::IT_TIME as usize] = 0b011;
+                // Table 17: MB_WDG = 111b, 2^6 × 30 ms.
+                sys[sys::MB_WDG as usize] = 0b111;
+            }
+            Series::Kc => {
+                // DS13519 Table 31: GPO_EN (b0) and FIELD_CHANGE_EN (b4).
+                sys[sys_kc::GPO1 as usize] = 0x11;
+                // Table 33: IT_TIME = 011b in bits 4:2.
+                sys[sys_kc::GPO2 as usize] = 0b011 << sys_kc::IT_TIME_SHIFT;
+                // Table 17: FTM = 00h — MB_MODE clear, the watchdog disabled.
+                sys[sys_kc::FTM as usize] = 0x00;
+                // Table 91: device code 1010b, E0 = 1, switch off forbidden.
+                sys[sys_kc::I2C_CFG as usize] = sys_kc::I2C_CFG_FACTORY;
+            }
+        }
         // Table 35: EH_MODE = 1, "EH on demand only".
         sys[sys::EH_MODE as usize] = 1;
         sys[sys::ENDA1 as usize] = density.enda_max();
         sys[sys::ENDA2 as usize] = density.enda_max();
         sys[sys::ENDA3 as usize] = density.enda_max();
-        // Table 17: MB_WDG = 111b, 2^6 × 30 ms.
-        sys[sys::MB_WDG as usize] = 0b111;
         State {
             ticks: 0,
             user,
@@ -1837,7 +2152,7 @@ impl State {
             pwd,
             rf_pwd: [[0; 8]; 4],
             // §4.4: "At power up … GPO_CTRL_Dyn content is copied from GPO".
-            gpo_dyn: sys[sys::GPO as usize],
+            gpo_dyn: series.gpo_enables(&sys),
             // Table 38: EH_MODE = 1 boots with EH_EN clear.
             eh_en: false,
             rf_mngt_dyn: 0,
@@ -1855,6 +2170,7 @@ impl State {
             pulse_until: 0,
             pulsing: false,
             rf_user: false,
+            i2c_wip: false,
             phase: Phase::Idle,
             e2: false,
             addr: 0,
@@ -1895,7 +2211,8 @@ impl Device for St25dv {
             // not zeroed — `Machine::reset` does not rewind clock domains
             // (`ROADMAP.md` §4.2) — and neither `field` nor `lpd` is touched,
             // because both belong to something outside this device.
-            state.gpo_dyn = state.sys[sys::GPO as usize];
+            state.gpo_dyn = self.shared.series.gpo_enables(&state.sys);
+            // A KC part's RF_OFF is volatile, and power-on clears it.
             state.rf_mngt_dyn =
                 state.sys[sys::RF_MNGT as usize] & (rf_bit::RF_DISABLE | rf_bit::RF_SLEEP);
             state.eh_en = state.sys[sys::EH_MODE as usize] & 1 == 0;
@@ -1910,6 +2227,7 @@ impl Device for St25dv {
             state.wdg_armed = false;
             state.pulsing = false;
             state.rf_user = false;
+            state.i2c_wip = false;
             state.phase = Phase::Idle;
             state.addr = 0;
             state.written = 0;
@@ -1953,6 +2271,7 @@ impl Device for St25dv {
         w.write_u64(state.pulse_until)?;
         w.write_bool(state.pulsing)?;
         w.write_bool(state.rf_user)?;
+        w.write_bool(state.i2c_wip)?;
         w.write_u8(phase_code(state.phase))?;
         w.write_bool(state.e2)?;
         w.write_u16(state.addr)?;
@@ -1996,6 +2315,7 @@ impl Device for St25dv {
         let pulse_until = r.read_u64()?;
         let pulsing = r.read_bool()?;
         let rf_user = r.read_bool()?;
+        let i2c_wip = r.read_bool()?;
         let phase = phase_from_code(r.read_u8()?);
         let e2 = r.read_bool()?;
         let addr = r.read_u16()?;
@@ -2038,6 +2358,7 @@ impl Device for St25dv {
             state.pulse_until = pulse_until;
             state.pulsing = pulsing;
             state.rf_user = rf_user;
+            state.i2c_wip = i2c_wip;
             state.phase = phase;
             state.e2 = e2;
             state.addr = addr;
@@ -2159,6 +2480,8 @@ const fn phase_code(phase: Phase) -> u8 {
         Phase::Password => 4,
         Phase::Reading => 5,
         Phase::Dead => 6,
+        Phase::SwitchOff => 7,
+        Phase::SwitchOn => 8,
     }
 }
 
@@ -2171,6 +2494,8 @@ const fn phase_from_code(code: u8) -> Phase {
         4 => Phase::Password,
         5 => Phase::Reading,
         6 => Phase::Dead,
+        7 => Phase::SwitchOff,
+        8 => Phase::SwitchOn,
         _ => Phase::Idle,
     }
 }
@@ -2179,8 +2504,9 @@ const fn phase_from_code(code: u8) -> Phase {
 pub static ST25DV_CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "ST ST25DV04K/16K/64K dynamic NFC tag: dual-interface EEPROM, the fast transfer \
-              mode mailbox, GPO with IT_TIME pulses, field detect and an RF reader door",
+    summary: "ST ST25DV04K/16K/64K and 04KC/16KC/64KC dynamic NFC tag: dual-interface EEPROM, \
+              the fast transfer mode mailbox, GPO with IT_TIME pulses, field detect, an RF \
+              reader door, and on the KC the programmable I2C address and RF switch off/on",
     properties: &[
         PropertySpec {
             name: "density",
@@ -2193,6 +2519,13 @@ pub static ST25DV_CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "the GPO output stage: \"open-drain\" (-IE) or \"cmos\" (-JF), §5.2.1",
+        },
+        PropertySpec {
+            name: "series",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "\"k\" (ST25DVxxK, DS10925; the default) or \"kc\" (ST25DVxxKC, DS13519: \
+                      GPO1/GPO2, FTM, I2C_CFG and the RF switch commands)",
         },
         PropertySpec {
             name: "uid",
@@ -2271,6 +2604,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
     ClassSchema::new(CLASS_NAME)
         .prop(PropSchema::new("density", ValueKind::Str).values(Density::NAMES))
         .prop(PropSchema::new("gpo", ValueKind::Str).values(GpoStyle::NAMES))
+        .prop(PropSchema::new("series", ValueKind::Str).values(Series::NAMES))
         .prop(PropSchema::new("uid", ValueKind::Uint))
         .prop(PropSchema::new("write-ticks", ValueKind::Uint))
         .prop(PropSchema::new("it-ticks", ValueKind::Uint))
