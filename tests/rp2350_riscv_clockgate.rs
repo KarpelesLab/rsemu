@@ -104,17 +104,26 @@ impl Board {
         }
     }
 
-    /// Run until `needle` is on the console; panics after `ms`.
+    /// Whether `needle` is on the console with the rest of its line: the
+    /// UART takes line time per character, so a prefix can arrive before
+    /// the numbers that follow it.
+    fn has_line(&self, needle: &str) -> bool {
+        self.out
+            .find(needle)
+            .is_some_and(|at| self.out[at..].contains('\n'))
+    }
+
+    /// Run until `needle`'s whole line is on the console; panics after `ms`.
     #[track_caller]
     fn until(&mut self, needle: &str, ms: u64) {
         for _ in 0..ms {
-            if self.out.contains(needle) {
+            if self.has_line(needle) {
                 return;
             }
             self.run_ms(1);
         }
         assert!(
-            self.out.contains(needle),
+            self.has_line(needle),
             "no `{needle}` in {ms} ms:\n{}\ncores at {:x?}",
             self.out,
             self.cpus.iter().map(|c| c.pc()).collect::<Vec<_>>()
