@@ -493,6 +493,71 @@ fn a_data_path_armed_before_its_command_waits_rather_than_failing() {
 }
 
 #[test]
+fn cpsmen_reads_back_clear_once_the_command_has_run() {
+    // RM0433 §55.10.4: CPSMEN is cleared by hardware when the CPSM returns to
+    // Idle. Everything else written to CMDR stays.
+    let rig = rig();
+    power_on(&rig.dev);
+    command(&rig.dev, 8, 0x0000_01aa, WAITRESP_SHORT);
+    assert_eq!(
+        peek(&rig.dev, R_CMDR),
+        8 | (WAITRESP_SHORT << CMD_WAITRESP_SHIFT),
+        "the index and WAITRESP remain, CPSMEN does not"
+    );
+    // The same holds for a command nobody answered.
+    let empty = rig_with(None);
+    power_on(&empty.dev);
+    command(&empty.dev, 0, 0, WAITRESP_NONE);
+    assert_eq!(peek(&empty.dev, R_CMDR) & CMD_CPSMEN, 0);
+}
+
+#[test]
+fn clearing_cmdtrans_by_read_modify_write_does_not_send_the_command_again() {
+    // A driver clears CMDTRANS after a data command by reading CMDR, masking
+    // the bit and writing the rest back. Were CPSMEN still set, that write
+    // would be a second CMD17 and a second block would start to arrive.
+    let rig = rig();
+    let want = pattern(0x5a);
+    rig.card.write_media(2 * BLOCK, &want).expect("inside");
+    bring_up(&rig.dev);
+
+    // CMDTRANS route: the CPSM starts the DPSM, so DTEN stays clear here.
+    poke(&rig.dev, R_DTIMER, 0x00ff_ffff);
+    poke(&rig.dev, R_DLENR, BLOCK as u32);
+    poke(
+        &rig.dev,
+        R_DCTRL,
+        (9 << DCTRL_DBLOCKSIZE_SHIFT) | DCTRL_DTDIR,
+    );
+    poke(&rig.dev, R_ICR, ICR_MASK);
+    poke(&rig.dev, R_ARGR, 2);
+    poke(
+        &rig.dev,
+        R_CMDR,
+        17 | (WAITRESP_SHORT << CMD_WAITRESP_SHIFT) | CMD_TRANS | CMD_CPSMEN,
+    );
+    assert_ne!(peek(&rig.dev, R_STAR) & STA_CMDREND, 0);
+    let mut got = alloc::vec::Vec::new();
+    for _ in 0..BLOCK / 4 {
+        got.extend_from_slice(&peek(&rig.dev, R_FIFOR).to_le_bytes());
+    }
+    assert_eq!(got, want);
+    assert_ne!(peek(&rig.dev, R_STAR) & STA_DATAEND, 0);
+    assert_eq!(rig.card.phase(), Phase::Transfer, "one block, then back");
+
+    poke(&rig.dev, R_ICR, ICR_MASK);
+    let back = peek(&rig.dev, R_CMDR);
+    poke(&rig.dev, R_CMDR, back & !CMD_TRANS);
+
+    let sta = peek(&rig.dev, R_STAR);
+    assert_eq!(sta & STA_CMDREND, 0, "no command went out");
+    assert_eq!(sta & STA_CTIMEOUT, 0);
+    assert_eq!(sta & STA_DPSMACT, 0, "and no data path started");
+    assert_ne!(sta & STA_RXFIFOE, 0);
+    assert_eq!(rig.card.phase(), Phase::Transfer, "the card heard nothing");
+}
+
+#[test]
 fn the_data_path_times_out_when_the_card_stops_talking_mid_transfer() {
     // A card that has started and then stops is a different thing: on the wire
     // that is silence past DTIMER, and the flag exists for it. Reading past the

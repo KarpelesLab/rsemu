@@ -242,7 +242,8 @@ const CMD_STOP: u32 = 1 << 7;
 /// `CMDR` bits 9:8, how long a response to wait for.
 const CMD_WAITRESP_SHIFT: u32 = 8;
 const CMD_WAITRESP_MASK: u32 = 0x3;
-/// `CMDR` bit 12: enable the command state machine.
+/// `CMDR` bit 12: enable the command state machine. Self-clearing: it reads
+/// back as zero once the CPSM is idle again, which here is always.
 const CMD_CPSMEN: u32 = 1 << 12;
 /// Everything `CMDR` defines.
 const CMD_MASK: u32 = 0x0001_ffff;
@@ -1109,6 +1110,15 @@ impl Shared {
                 if value & CMD_CPSMEN != 0 {
                     self.run_command(&mut regs, card.as_deref());
                 }
+                // CPSMEN is "written 1 by firmware, and cleared by hardware
+                // when the CPSM enters the Idle state" (RM0433 §55.10.4;
+                // RM0432 §54.10.4 for the L4+'s copy of this IP). A command
+                // completes inside this write, so the CPSM is already back in
+                // Idle and the bit must not read back. If it did, the
+                // read-modify-write a driver uses to clear CMDTRANS after a
+                // data command would carry CPSMEN with it and send the card
+                // the same command a second time.
+                regs.cmd &= !CMD_CPSMEN;
             }
             R_DTIMER => regs.dtimer = value,
             R_DLENR => regs.dlen = value & DLEN_MASK,
