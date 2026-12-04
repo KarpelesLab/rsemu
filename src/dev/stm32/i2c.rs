@@ -1023,6 +1023,20 @@ impl Shared {
                     None
                 }
             }
+            // A STOP requested while the peripheral stretches SCL for an
+            // address event. §25.6.1 (RM0090 Rev 19 §27.6.1, RM0033 §24.6.1,
+            // RM0008 §26.6.1), `STOP` in master mode: "Stop generation after
+            // the current byte transfer or after the current Start condition is
+            // sent". In `EV5` the START has been sent, in `EV9` the header byte
+            // and in `EV6` the address byte have been transferred and
+            // acknowledged, so the condition is met and nothing in §25.3.3
+            // makes the STOP wait for the clearing sequence. The STOP releases
+            // the stretch and clears `SB`/`ADD10`/`ADDR`, `MSL` and `BUSY` the
+            // way any STOP does ([`MasterEvent::Stopped`]). An address-only
+            // write — START, address, `ADDR`, STOP, never reading `SR2` — is
+            // how the OneKey Classic 1S bootloader pings its secure element,
+            // and before this it held the bus for ever.
+            Stage::AddressWait | Stage::Address2Wait | Stage::AddrWait if stop => Some(Op::Stop),
             // The address byte software wrote into `DR`, on its way out.
             Stage::Addr1 | Stage::Addr2 if state.tx_pending => {
                 state.tx_pending = false;

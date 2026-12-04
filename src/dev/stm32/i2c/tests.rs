@@ -1167,3 +1167,228 @@ fn a_dropped_controller_is_freed_with_its_slave_face() {
         assert_eq!(bus.peek(), 0xff);
     }
 }
+
+// ---------------------------------------------------------------------------
+// A STOP requested during an address event (issue #104)
+// ---------------------------------------------------------------------------
+
+use crate::core::sync::{AtomicU32, Ordering};
+
+/// A part that answers one 7-bit address and counts what it sees.
+#[derive(Debug)]
+struct Pinged {
+    address: u8,
+    addressed: AtomicU32,
+    stops: AtomicU32,
+}
+
+impl I2cSlave for Pinged {
+    fn address(&self, address: Address, _dir: Direction) -> Ack {
+        if address == Address::Seven(self.address) {
+            self.addressed.fetch_add(1, Ordering::SeqCst);
+            Ack::Ack
+        } else {
+            Ack::Nack
+        }
+    }
+
+    fn write(&self, _byte: u8) -> Ack {
+        Ack::Ack
+    }
+
+    fn read(&self) -> u8 {
+        0xff
+    }
+
+    fn stop(&self) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A controller with a [`Pinged`] at 0x10 on `link`, initialised as
+/// [`Board::init`] does. The wired slave engine is returned so it lives as
+/// long as the test.
+fn pinged_board(
+    link: Link,
+) -> (
+    Stm32I2c,
+    RegionRef,
+    Arc<Pinged>,
+    Option<Arc<crate::bus::i2c::wires::SlaveWires>>,
+) {
+    let part = Arc::new(Pinged {
+        address: 0x10,
+        addressed: AtomicU32::new(0),
+        stops: AtomicU32::new(0),
+    });
+    let (ctrl, engine) = match link {
+        Link::Transactional => {
+            let bus = Arc::new(I2cBus::new());
+            bus.attach(Arc::clone(&part) as Arc<dyn I2cSlave>)
+                .expect("room on the bus");
+            let ctrl = Stm32I2c::with_bus(Link::Transactional, Some(bus)).expect("a controller");
+            (ctrl, None)
+        }
+        Link::Wired => {
+            let ctrl = Stm32I2c::with_bus(Link::Wired, None).expect("a wired controller");
+            let master: &Arc<ControllerWires> = ctrl.wires();
+            let slave = Arc::new(crate::bus::i2c::wires::SlaveWires::new(
+                Arc::clone(&part) as Arc<dyn I2cSlave>
+            ));
+            let scl_ids = [WireId::new(1), WireId::new(2)];
+            let sda_ids = [WireId::new(3), WireId::new(4)];
+            let scl = Wire::builder()
+                .sources(&scl_ids)
+                .sink(master.sink(line::SCL, &scl_ids), line::SCL)
+                .sink(slave.sink(line::SCL, &scl_ids), line::SCL)
+                .build_shared();
+            let sda = Wire::builder()
+                .sources(&sda_ids)
+                .sink(master.sink(line::SDA, &sda_ids), line::SDA)
+                .sink(slave.sink(line::SDA, &sda_ids), line::SDA)
+                .build_shared();
+            master.connect(line::SCL, WireSource::new(Arc::clone(&scl), scl_ids[0]));
+            master.connect(line::SDA, WireSource::new(Arc::clone(&sda), sda_ids[0]));
+            slave.connect(line::SCL, WireSource::new(Arc::clone(&scl), scl_ids[1]));
+            slave.connect(line::SDA, WireSource::new(Arc::clone(&sda), sda_ids[1]));
+            master.announce();
+            slave.announce();
+            (ctrl, Some(slave))
+        }
+    };
+    let region = regs(&ctrl);
+    poke(&region, CR2, 42);
+    poke(&region, CCR, CCR_VALUE_USED);
+    poke(&region, TRISE, 43);
+    poke(&region, CR1, CR1_PE);
+    (ctrl, region, part, engine)
+}
+
+/// Step `ctrl` one tick at a time from `now` until `done(SR1, SR2)` holds.
+fn run_until(
+    ctrl: &Stm32I2c,
+    region: &RegionRef,
+    now: &mut u64,
+    what: &str,
+    done: impl Fn(u32, u32) -> bool,
+) {
+    for _ in 0..4_000 {
+        let sr1 = peek_with(region, SR1, MemAttrs::DEBUG);
+        let sr2 = peek_with(region, SR2, MemAttrs::DEBUG);
+        if done(sr1, sr2) {
+            return;
+        }
+        *now += 1;
+        ctrl.advance_to(*now);
+    }
+    panic!(
+        "gave up waiting for {what}; SR1 {:#x} SR2 {:#x} CR1 {:#x}",
+        peek_with(region, SR1, MemAttrs::DEBUG),
+        peek_with(region, SR2, MemAttrs::DEBUG),
+        peek_with(region, CR1, MemAttrs::DEBUG)
+    );
+}
+
+#[test]
+fn a_stop_set_while_addr_is_pending_is_generated_without_reading_sr2() {
+    // §25.6.1 (RM0090 Rev 19 §27.6.1): `STOP` in master mode is "Stop
+    // generation after the current byte transfer or after the current Start
+    // condition is sent". The address byte is the current byte and `ADDR`
+    // says it is done, so the STOP does not wait for `EV6`'s `SR2` read. This
+    // is the OneKey Classic 1S bootloader's secure-element ping.
+    for link in [Link::Transactional, Link::Wired] {
+        let (ctrl, region, part, _engine) = pinged_board(link);
+        let mut now = 0;
+        poke(&region, CR1, CR1_PE | CR1_START);
+        run_until(&ctrl, &region, &mut now, "SB", |sr1, _| sr1 & SR1_SB != 0);
+        peek(&region, SR1);
+        poke(&region, DR, 0x10 << 1);
+        run_until(&ctrl, &region, &mut now, "ADDR", |sr1, _| {
+            sr1 & SR1_ADDR != 0
+        });
+        assert_eq!(part.addressed.load(Ordering::SeqCst), 1, "{link:?}");
+        assert!(ctrl.stretching(), "{link:?}: EV6 stretches SCL");
+        // Only `SR1` is read before the STOP, as the firmware does.
+        peek(&region, SR1);
+        poke(&region, CR1, CR1_PE | CR1_STOP);
+        run_until(&ctrl, &region, &mut now, "the STOP", |_, sr2| {
+            sr2 & (SR2_MSL | SR2_BUSY) == 0
+        });
+        assert_eq!(
+            part.stops.load(Ordering::SeqCst),
+            1,
+            "{link:?}: the part saw no STOP"
+        );
+        assert_eq!(
+            peek(&region, CR1) & CR1_STOP,
+            0,
+            "{link:?}: STOP stayed set"
+        );
+        assert_eq!(
+            peek_with(&region, SR1, MemAttrs::DEBUG) & SR1_ADDR,
+            0,
+            "{link:?}: a STOP leaves no ADDR behind"
+        );
+        assert!(!ctrl.stretching(), "{link:?}: SCL is still held");
+        // The next START is not queued behind anything.
+        poke(&region, CR1, CR1_PE | CR1_START);
+        run_until(&ctrl, &region, &mut now, "the next SB", |sr1, _| {
+            sr1 & SR1_SB != 0
+        });
+        assert_ne!(peek_with(&region, SR2, MemAttrs::DEBUG) & SR2_MSL, 0);
+    }
+}
+
+#[test]
+fn a_stop_after_a_nacked_address_still_ends_the_transfer() {
+    // The NACK path goes through `Stage::Held`, which always honoured `STOP`;
+    // this pins it beside the `ADDR` case above.
+    for link in [Link::Transactional, Link::Wired] {
+        let (ctrl, region, part, _engine) = pinged_board(link);
+        let mut now = 0;
+        poke(&region, CR1, CR1_PE | CR1_START);
+        run_until(&ctrl, &region, &mut now, "SB", |sr1, _| sr1 & SR1_SB != 0);
+        peek(&region, SR1);
+        // 0x22 is nobody.
+        poke(&region, DR, 0x22 << 1);
+        run_until(&ctrl, &region, &mut now, "AF", |sr1, _| sr1 & SR1_AF != 0);
+        poke(&region, CR1, CR1_PE | CR1_STOP);
+        run_until(&ctrl, &region, &mut now, "the STOP", |_, sr2| {
+            sr2 & (SR2_MSL | SR2_BUSY) == 0
+        });
+        assert_eq!(
+            peek(&region, CR1) & CR1_STOP,
+            0,
+            "{link:?}: STOP stayed set"
+        );
+        assert_eq!(part.addressed.load(Ordering::SeqCst), 0, "{link:?}");
+        poke(&region, SR1, !SR1_AF);
+        poke(&region, CR1, CR1_PE | CR1_START);
+        run_until(&ctrl, &region, &mut now, "the next SB", |sr1, _| {
+            sr1 & SR1_SB != 0
+        });
+    }
+}
+
+#[test]
+fn a_stop_set_during_the_start_event_is_generated_too() {
+    // The other half of `STOP`'s description: "after the current Start
+    // condition is sent". `SB` is set and nothing has been addressed.
+    for link in [Link::Transactional, Link::Wired] {
+        let (ctrl, region, part, _engine) = pinged_board(link);
+        let mut now = 0;
+        poke(&region, CR1, CR1_PE | CR1_START);
+        run_until(&ctrl, &region, &mut now, "SB", |sr1, _| sr1 & SR1_SB != 0);
+        poke(&region, CR1, CR1_PE | CR1_STOP);
+        run_until(&ctrl, &region, &mut now, "the STOP", |_, sr2| {
+            sr2 & (SR2_MSL | SR2_BUSY) == 0
+        });
+        assert_eq!(
+            peek(&region, CR1) & CR1_STOP,
+            0,
+            "{link:?}: STOP stayed set"
+        );
+        assert_eq!(peek_with(&region, SR1, MemAttrs::DEBUG) & SR1_SB, 0);
+        assert_eq!(part.addressed.load(Ordering::SeqCst), 0, "{link:?}");
+    }
+}
