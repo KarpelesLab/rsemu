@@ -479,8 +479,10 @@ on a 48 MHz RC with no PLL, 32 KiB of flash and 6 KiB of SRAM. It also ships
 as a `template` (`machines/stm32c011-chip.machine`) so a board can carry it
 beside another chip — two clock roots, two address spaces, one shared I2C bus
 — and `machines/tests/stm32c011-pair.machine` does exactly that, with one chip
-reading and writing the other over I2C. `docs/platforms/stm32c0.md` has the
-account. `rsemu run stm32c011 --media firmware=app.bin`.
+reading and writing the other over I2C. A blank C011 boots ST's I2C system
+bootloader, modelled from AN4221 and AN2606 rather than from a ROM, so the
+other chip can install its firmware the way a product's main MCU does.
+`docs/platforms/stm32c0.md` has the account. `rsemu run stm32c011 --media firmware=app.bin`.
 `stm32h743` is the first Cortex-M7: an **STM32H743ZI**, the NUCLEO-H743ZI2's
 part, with the M7's 16 KiB instruction and data caches, its 64 KiB ITCM at
 zero and 128 KiB DTCM, 2 MiB of flash in two banks of 128 KiB sectors

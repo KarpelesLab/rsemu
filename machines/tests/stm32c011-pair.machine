@@ -25,7 +25,9 @@
 #   where `true` would reset the whole machine — both chips — as the catalog
 #   board, which is one chip, wants.
 #
-# The two `firmware` slots are `main` and `copro`.
+# The two `firmware` slots are `main` and `copro`. An empty slot is a blank
+# part, which boots ST's I2C bootloader (`st.sysboot`) at 0x64 on the shared
+# bus, so `main` can install `copro`'s firmware as a product's host MCU does.
 
 include "stm32c011-chip.machine"
 

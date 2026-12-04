@@ -34,6 +34,11 @@ KNOBS = [
     ("i2c1-bus", '"i2c1"', "the named I2C bus I2C1 is on"),
     ("spi1-bus", '"spi1"', "the named SPI bus SPI1 drives"),
     (
+        "boot0",
+        "false",
+        "the BOOT0 pin's level; it counts only with FLASH_OPTR.nBOOT_SEL clear",
+    ),
+    (
         "system-reset",
         "true",
         "a reset cause resets the whole machine (true) or the core alone",
@@ -61,6 +66,10 @@ def body():
   object hclk    "clock" { clock = sysclk }
   object pclk    "clock" { clock = hclk }
   object timclk  "clock" { clock = pclk }
+  # The system bootloader counts in microseconds: a 1 MHz node, off the RC
+  # and not re-rated by RCC, so a flash write takes DS13866's time whatever
+  # the application did to HSIDIV.
+  object blclk   "clock" { clock = hsi48 / 48 }
 
   space mem { width = 32 }
 
@@ -79,6 +88,18 @@ def body():
     variant = "c0"
     size    = flash
     image   = firmware
+  }
+  # System memory and the bootloader in it, as a behavioural model of ST's
+  # ROM (AN4221, AN2606 §5): it decides what boots (RM0490 Table 9, the empty
+  # check included) and tells SYSCFG before SYSCFG's own reset, so it is
+  # declared first; it answers AN4221 on I2C1's bus at 0x64; and Go hands the
+  # core to the application through the core's reset.
+  object sysboot "st.sysboot" {
+    clock = blclk
+    space = mem
+    flash = eflash
+    bus   = i2c1-bus
+    boot0 = boot0
   }
   # 6 KiB with parity (DS13866 §3.5); `SRAM_SIZE_MAX` is 0x1800.
   object sram "ram" { size = 6K }
@@ -100,15 +121,15 @@ def body():
   object pwr "st.pwr" { clock = hsi48, variant = "c0" }
 
   # SYSCFG_CFGR1.MEM_MODE: 00 main flash, 01 system flash, 10 main flash,
-  # 11 SRAM (RM0490 §9.1.1). It resets to what BOOT0 and the option bytes
-  # select; this board boots from main flash. ST's system bootloader is not
-  # available, so system flash is 0 ("no such memory").
+  # 11 SRAM (RM0490 §9.1.1). It resets to what BOOT0, the option bytes and
+  # the empty check select, which `sysboot` works out and drives onto
+  # `mem-mode0`/`mem-mode1`.
   object syscfg "st.syscfg" {
     variant      = "c0"
     ports        = 6
     space        = mem
     boot-size    = flash
-    boot-sources = [ 0x08000000, 0, 0x08000000, 0x20000000 ]
+    boot-sources = [ 0x08000000, 0x1fff0000, 0x08000000, 0x20000000 ]
   }
   # The C0's EXTI is the U5's map: RPR1/FPR1, EXTICR1-4 at 0x60, IMR1 at
   # 0x80. Ports A, B, C and F (EXTICR field 0, 1, 2, 5). IMR1 "Reset value:
@@ -166,6 +187,7 @@ def body():
   map mem 0x00000000 size flash = syscfg.boot
   map mem 0x08000000 size flash = eflash.array
   map mem 0x20000000 size 6K    = sram
+  map mem 0x1fff0000 size 6K    = sysboot
   map mem 0x1fff7500 size 0xa2  = devinfo
 
   map mem 0x40000400 size 0x6c  = tim3
@@ -258,7 +280,7 @@ def body():
   # Resets. Each source latches its own cause in RCC_CSR2; they also meet
   # at a wire.or into the core, which is the whole reset on a board that
   # sets `system-reset = false` (see the header).
-  object sysreset "wire.or" { inputs = 4 }
+  object sysreset "wire.or" { inputs = 5 }
   wire cpu.sysresetreq -> rcc.sftrst
   wire cpu.sysresetreq -> sysreset.in0
   wire iwdg.reset      -> rcc.iwdgrst
@@ -267,9 +289,14 @@ def body():
   wire wwdg.reset      -> sysreset.in2
   wire eflash.reset    -> rcc.oblrst
   wire eflash.reset    -> sysreset.in3
+  wire sysboot.core-reset -> sysreset.in4    # Go: the application's vectors
   wire sysreset.out    -> cpu.reset
   wire dbgmcu.iwdg     -> iwdg.freeze
-  wire dbgmcu.wwdg     -> wwdg.freeze""")
+  wire dbgmcu.wwdg     -> wwdg.freeze
+
+  # The boot decision, latched by SYSCFG at its reset.
+  wire sysboot.mem-mode0 -> syscfg.mem-mode0
+  wire sysboot.mem-mode1 -> syscfg.mem-mode1""")
     return "\n".join(out)
 
 
@@ -298,9 +325,14 @@ HEADER = """# {name} — an STMicroelectronics STM32C011F6 (TSSOP20).
 # the full account.
 #
 # * **Boot.** The core fetches its vectors at zero, through SYSCFG's alias,
-#   which follows `CFGR1.MEM_MODE`. ST's system bootloader is in a ROM that is
-#   not available, so a firmware update is whatever the application itself
-#   programs through the flash interface.
+#   which follows `CFGR1.MEM_MODE`. What `MEM_MODE` resets to is RM0490
+#   Table 9's decision — BOOT0, the option bits, and the empty check that
+#   sends a blank part to the bootloader — which `sysboot` makes.
+# * **The system bootloader.** `st.sysboot` is ST's I2C bootloader as a
+#   behavioural model written from AN4221 and AN2606 (no ROM image): Get,
+#   Get Version, Get ID, Read Memory, Go, Write Memory and Erase with their
+#   No-Stretch forms, at 0x64 on I2C1's bus, programming `eflash` and
+#   handing the core to the application on Go. USART1 is not modelled.
 # * **Not placed:** the ADC, the RTC/TAMP, DMA1 and DMAMUX, and the
 #   kernel-clock selections in `RCC_CCIPR`. Their addresses are unmapped and
 #   an access to one faults.

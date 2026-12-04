@@ -11,6 +11,11 @@
 //!   bytes to `copro`'s I2C1, a slave whose firmware stores them, and reads
 //!   four back, which that firmware sends inverted. Both directions are
 //!   checked in both chips' SRAM.
+//! * The same pair with a **blank** `copro`: it fails the empty check and
+//!   boots the system bootloader, and `main`, as the host, installs an
+//!   application over I2C with AN4221's frames — Get ID, the mass erase,
+//!   two 256-byte Write Memory blocks (block 0 last), Read Memory, Go — after
+//!   which the application blinks PA5.
 //!
 //! Every program here is ARMv6-M Thumb, assembled by the few helpers below
 //! (encodings from the ARMv6-M ARM, DDI 0419E, A6.7). Addresses and bits are
@@ -64,6 +69,7 @@ struct Asm {
 
 const EQ: u16 = 0x0;
 const NE: u16 = 0x1;
+const HI: u16 = 0x8;
 
 impl Asm {
     fn h(&mut self, half: u16) -> &mut Self {
@@ -102,6 +108,18 @@ impl Asm {
     }
     fn tst(&mut self, rn: u16, rm: u16) -> &mut Self {
         self.h(0x4200 | rm << 3 | rn)
+    }
+    /// `CMP rn, #imm`.
+    fn cmp_i(&mut self, rn: u16, imm: u16) -> &mut Self {
+        self.h(0x2800 | rn << 8 | imm)
+    }
+    /// `CMP rn, rm`, both low registers.
+    fn cmp(&mut self, rn: u16, rm: u16) -> &mut Self {
+        self.h(0x4280 | rm << 3 | rn)
+    }
+    /// `LSLS rd, rm, #imm`.
+    fn lsls(&mut self, rd: u16, rm: u16, imm: u16) -> &mut Self {
+        self.h(imm << 6 | rm << 3 | rd)
     }
     /// `LDR rt, [rn, #off]`, `off` a multiple of four below 128.
     fn ldr(&mut self, rt: u16, rn: u16, off: u16) -> &mut Self {
@@ -472,4 +490,286 @@ fn an_i2c_transaction_from_a_second_machine_round_trips() {
     );
     let back: Vec<u8> = PAYLOAD.iter().map(|b| !b).collect();
     assert_eq!(bytes("main.mem"), back, "and answered the read");
+}
+
+// ---------------------------------------------------------------------------
+// The system bootloader, driven by the other chip
+// ---------------------------------------------------------------------------
+
+/// AN2606 Table 11: the C011 bootloader's seven-bit address, as `CR2.SADD`.
+const BL_SADD: u32 = 0x64 << 1;
+const CR2_RD_WRN: u32 = 1 << 10;
+const CR2_START: u32 = 1 << 13;
+const CR2_RELOAD: u32 = 1 << 24;
+const CR2_AUTOEND: u32 = 1 << 25;
+const ISR_TCR: u16 = 1 << 7;
+/// AN4221 §2.
+const BL_ACK: u16 = 0x79;
+const BL_BUSY: u16 = 0x76;
+const FAILED: u64 = 0xee;
+
+/// The script the host runs, one op at a time. `0`: done.
+const OP_DONE: u8 = 0;
+/// `1, len (two bytes, little-endian), bytes`: one Send frame.
+const OP_SEND: u8 = 1;
+/// `2`: one Wait-for-ACK frame, polled again while it reads BUSY.
+const OP_ACK: u8 = 2;
+/// `3, n`: one Receive frame of `n` bytes, kept at [`BUF`] onwards.
+const OP_RECV: u8 = 3;
+
+/// `CR2` for the next stretch of a Send frame: at most 255 bytes, with
+/// `RELOAD` while more than that remain (RM0490 §24.4.9). `r7` holds what
+/// remains; clobbers r0 and r1.
+fn send_cr2(a: &mut Asm, start: bool, big: &'static str, set: &'static str) {
+    let start = if start { CR2_START } else { 0 };
+    a.movs(0, 255).cmp(7, 0).bcc(HI, big);
+    a.mov(0, 7).li(1, BL_SADD | CR2_AUTOEND | start).b(set);
+    a.label(big).li(1, BL_SADD | CR2_RELOAD | start);
+    a.label(set).lsls(0, 0, 16).orrs(0, 1).str(0, 4, 0x04);
+}
+
+/// The host: an AN4221 interpreter over I2C1. It runs the script at
+/// [`DATA`] and leaves [`DONE`] at [`MARK`], or [`FAILED`] and the byte it
+/// choked on at `MARK + 4`.
+fn host(script: &[u8]) -> Vec<u8> {
+    let mut a = Asm::default();
+    a.label("reset");
+    i2c_init(&mut a);
+    a.movs(1, 1).str(1, 4, 0x00); // PE
+    a.li(5, DATA).li(6, BUF);
+
+    a.label("next").ldrb(0, 5).adds(5, 1);
+    a.cmp_i(0, u16::from(OP_SEND)).bcc(EQ, "send");
+    a.cmp_i(0, u16::from(OP_ACK)).bcc(EQ, "ack");
+    a.cmp_i(0, u16::from(OP_RECV)).bcc(EQ, "recv");
+    a.li(0, MARK).movs(1, DONE as u16).str(1, 0, 0);
+    a.label("done").b("done");
+
+    // Send: r7 = what remains, r3 and r8 the frame's start and length, for
+    // a retry.
+    a.label("send").ldrb(7, 5).adds(5, 1).ldrb(0, 5).adds(5, 1);
+    a.lsls(0, 0, 8).orrs(7, 0);
+    a.mov(3, 5).h(0x46b8); // MOV r8, r7
+    a.label("sstart");
+    send_cr2(&mut a, true, "sbig", "sset");
+    a.label("sbyte").cmp_i(7, 0).bcc(EQ, "sstop");
+    a.ldr(1, 4, ISR)
+        .movs(2, ISR_NACKF)
+        .tst(1, 2)
+        .bcc(NE, "snack");
+    a.movs(2, ISR_TCR).tst(1, 2).bcc(NE, "sreload");
+    a.movs(2, ISR_TXIS).tst(1, 2).bcc(EQ, "sbyte");
+    a.ldrb(0, 5)
+        .str(0, 4, 0x28)
+        .adds(5, 1)
+        .subs(7, 1)
+        .b("sbyte");
+    a.label("sreload");
+    send_cr2(&mut a, false, "rbig", "rset");
+    a.b("sbyte");
+    a.wait_set(4, ISR, ISR_STOPF, "sstop");
+    a.str(2, 4, ICR).b("next");
+    // Not listening (still busy): wait out the STOP, and send it again.
+    a.wait_set(4, ISR, ISR_STOPF, "snack");
+    a.movs(1, ISR_NACKF | ISR_STOPF).str(1, 4, ICR);
+    a.mov(5, 3).h(0x4647); // MOV r7, r8
+    a.b("sstart");
+
+    // Wait for ACK: one byte, again while it is BUSY.
+    a.label("ack")
+        .li(1, BL_SADD | CR2_RD_WRN | 1 << 16 | CR2_AUTOEND | CR2_START)
+        .str(1, 4, 0x04);
+    a.label("arx")
+        .ldr(1, 4, ISR)
+        .movs(2, ISR_NACKF)
+        .tst(1, 2)
+        .bcc(NE, "anack");
+    a.movs(2, ISR_RXNE).tst(1, 2).bcc(EQ, "arx");
+    a.ldr(0, 4, 0x24);
+    a.wait_set(4, ISR, ISR_STOPF, "astop");
+    a.str(2, 4, ICR);
+    a.cmp_i(0, BL_BUSY).bcc(EQ, "ack");
+    a.cmp_i(0, BL_ACK).bcc(EQ, "next");
+    a.li(1, MARK)
+        .str(0, 1, 4)
+        .movs(0, FAILED as u16)
+        .str(0, 1, 0);
+    a.label("hang").b("hang");
+    a.wait_set(4, ISR, ISR_STOPF, "anack");
+    a.movs(1, ISR_NACKF | ISR_STOPF).str(1, 4, ICR).b("ack");
+
+    // Receive n bytes into the buffer.
+    a.label("recv").ldrb(7, 5).adds(5, 1);
+    a.mov(0, 7).lsls(0, 0, 16);
+    a.li(1, BL_SADD | CR2_RD_WRN | CR2_AUTOEND | CR2_START)
+        .orrs(0, 1)
+        .str(0, 4, 0x04);
+    a.wait_set(4, ISR, ISR_RXNE, "rbyte");
+    a.ldr(0, 4, 0x24)
+        .strb(0, 6)
+        .adds(6, 1)
+        .subs(7, 1)
+        .bcc(NE, "rbyte");
+    a.wait_set(4, ISR, ISR_STOPF, "rstop");
+    a.str(2, 4, ICR).b("next");
+    image(&a, &[], script)
+}
+
+/// AN4221's frames, as a script for [`host`].
+#[derive(Default)]
+struct Script(Vec<u8>);
+
+impl Script {
+    fn send(&mut self, bytes: &[u8]) -> &mut Self {
+        self.0.push(OP_SEND);
+        self.0
+            .extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        self.0.extend_from_slice(bytes);
+        self
+    }
+    fn ack(&mut self) -> &mut Self {
+        self.0.push(OP_ACK);
+        self
+    }
+    fn recv(&mut self, n: u8) -> &mut Self {
+        self.0.extend_from_slice(&[OP_RECV, n]);
+        self
+    }
+    /// Command frame, and its ACK.
+    fn command(&mut self, cmd: u8) -> &mut Self {
+        self.send(&[cmd, !cmd]).ack()
+    }
+    /// Address frame, and its ACK.
+    fn address(&mut self, addr: u32) -> &mut Self {
+        let b = addr.to_be_bytes();
+        self.send(&[b[0], b[1], b[2], b[3], b[0] ^ b[1] ^ b[2] ^ b[3]])
+            .ack()
+    }
+    /// No-Stretch Write Memory of one block, polled through BUSY.
+    fn write(&mut self, addr: u32, data: &[u8]) -> &mut Self {
+        self.command(0x32).address(addr);
+        let mut frame = vec![(data.len() - 1) as u8];
+        frame.extend_from_slice(data);
+        frame.push(frame.iter().fold(0, |x, b| x ^ b));
+        self.send(&frame).ack()
+    }
+}
+
+/// The application the host installs: PA5 toggled, and a counter bumped,
+/// on every pass of a delay loop. No interrupts, so `VTOR` can stay where
+/// the bootloader left it.
+fn blinker() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.label("reset");
+    a.li(0, RCC).movs(1, 1).str(1, 0, RCC_IOPENR as u16);
+    a.li(0, GPIOA).ldr(1, 0, 0x00);
+    a.li(2, !(3 << 10)).ands(1, 2);
+    a.li(2, 1 << 10).orrs(1, 2).str(1, 0, 0x00);
+    a.li(4, COUNTER).movs(1, 0).str(1, 4, 0);
+    a.label("blink");
+    a.ldr(1, 0, 0x14).movs(2, 0x20).eors(1, 2).str(1, 0, 0x14);
+    a.ldr(1, 4, 0).adds(1, 1).str(1, 4, 0);
+    a.li(3, 2000);
+    a.label("delay").subs(3, 1).bcc(NE, "delay");
+    a.b("blink");
+    let mut img = image(&a, &[], &[]);
+    img.truncate(0x200);
+    img
+}
+
+#[test]
+fn a_host_chip_installs_firmware_through_the_system_bootloader_and_it_runs() {
+    let app = blinker();
+    assert_eq!(app.len(), 512, "two 256-byte blocks");
+    let mut script = Script::default();
+    // Get ID: ACK, N = 1 and the PID, ACK.
+    script.command(0x02).recv(3).ack();
+    // No-Stretch mass erase, polled through BUSY.
+    script.command(0x45).send(&[0xff, 0xff, 0x00]).ack();
+    // Block 1 first and block 0 last, so that a part losing power half way
+    // through still fails the empty check and boots the bootloader again.
+    script.write(0x0800_0100, &app[256..]);
+    script.write(0x0800_0000, &app[..256]);
+    // Read the first sixteen bytes back.
+    script.command(0x11).address(0x0800_0000);
+    script.send(&[0x0f, 0xf0]).ack().recv(16);
+    // Go.
+    script.command(0x21).address(0x0800_0000);
+    script.0.push(OP_DONE);
+
+    let chip = include_str!("../machines/stm32c011-chip.machine");
+    let board = include_str!("../machines/tests/stm32c011-pair.machine");
+    let mut loader = MemoryLoader::new().with("stm32c011-chip.machine", chip);
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options.realize.media.insert("main", host(&script.0));
+    // A blank part, as the factory ships it.
+    options.realize.media.insert("copro", Vec::new());
+    let registry = catalog::registry().expect("a registry");
+    let mut m = rsemu::machine::build_with_includes(
+        "stm32c011-pair.machine",
+        board,
+        &mut loader,
+        &registry,
+        &options,
+    )
+    .unwrap_or_else(|e| panic!("the pair does not realize: {e}"));
+
+    // A blank copro fails the empty check and boots its bootloader: system
+    // memory is at zero, and its reset vector is the ROM's. (SYSCFG's own
+    // registers read zero until the firmware clocks it; the alias does not.)
+    assert_eq!(
+        peek(&m, "copro.mem", 0x4002_2000, Width::U32) & 1 << 16,
+        1 << 16,
+        "FLASH_ACR.EMPTY"
+    );
+    assert_eq!(peek(&m, "copro.mem", 0x0000_0004, Width::U32), 0x1fff_00c1);
+    assert_eq!(peek(&m, "copro.mem", 0x0800_0000, Width::U32), 0xffff_ffff);
+    // And the main chip, which has firmware, boots it.
+    assert_eq!(
+        peek(&m, "main.mem", 0x0000_0000, Width::U32),
+        u64::from(STACK)
+    );
+
+    // About 600 bytes at 100 kHz and a 22 ms mass erase.
+    let mut elapsed = 0;
+    while peek(&m, "main.mem", MARK, Width::U32) == 0 && elapsed < 500_000 {
+        run_us(&mut m, 1_000);
+        elapsed += 1_000;
+    }
+    assert_eq!(
+        peek(&m, "main.mem", MARK, Width::U32),
+        DONE,
+        "the host never finished ({elapsed} us; it choked on {:#x})",
+        peek(&m, "main.mem", MARK + 4, Width::U32)
+    );
+    let got: Vec<u8> = (0..19)
+        .map(|i| peek(&m, "main.mem", BUF + i, Width::U8) as u8)
+        .collect();
+    assert_eq!(&got[..3], &[0x01, 0x04, 0x43], "Get ID: the C011's 0x443");
+    assert_eq!(&got[3..], &app[..16], "Read Memory");
+    let flash: Vec<u8> = (0..512)
+        .map(|i| peek(&m, "copro.mem", 0x0800_0000 + i, Width::U8) as u8)
+        .collect();
+    assert_eq!(flash, app, "the flash holds the image");
+
+    // And the application runs: PA5 blinks and the counter climbs.
+    run_us(&mut m, 100);
+    let before = peek(&m, "copro.mem", COUNTER, Width::U32);
+    let mut levels = Vec::new();
+    for _ in 0..8 {
+        run_us(&mut m, 500);
+        levels.push(peek(&m, "copro.mem", GPIOA + 0x14, Width::U32) & 0x20 != 0);
+    }
+    let after = peek(&m, "copro.mem", COUNTER, Width::U32);
+    assert!(
+        after > before + 4,
+        "the application runs: {before} -> {after}"
+    );
+    assert!(
+        levels.windows(2).any(|w| w[0] != w[1]),
+        "PA5 blinks: {levels:?}"
+    );
+    // What the bootloader leaves: system memory still at zero, so the
+    // application owns VTOR (AN4221 §2.5).
+    assert_eq!(peek(&m, "copro.mem", 0x0000_0004, Width::U32), 0x1fff_00c1);
 }

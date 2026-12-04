@@ -3106,6 +3106,8 @@ machine-stm32c011 = [
     "dev-stm32-crc",
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",
+    # The ST system bootloader on I2C1, which a blank part boots into.
+    "dev-stm32-sysboot",
 ]
 
 # The STM32F205 board (machines/stm32f205.machine): an STM32F205RE -- the F4's

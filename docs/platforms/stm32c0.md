@@ -24,6 +24,9 @@ description so they cannot drift:
 * ST's CMSIS device header **`stm32c011xx.h`** (cmsis-device-c0 v1.4.1,
   Apache-2.0) — every base address, every `_Pos`, and `IRQn_Type`, which is
   where each `cpu.irqN` comes from.
+* ST **AN4221** Rev 16 (the I2C bootloader protocol) and **AN2606** Rev 71
+  §5 (the C011's bootloader: entry, address, version) for `st.sysboot`; ST
+  **DS13866** Table 42 for how long its flash writes and erases take.
 * The ARMv6-M Architecture Reference Manual (DDI 0419E) and the Cortex-M0+
   TRM for the core.
 
@@ -33,8 +36,9 @@ No emulator source of any licence was consulted (`ROADMAP.md` §1).
 
 | Base | Block | Class | Notes |
 | --- | --- | --- | --- |
-| `0x0000_0000` | boot alias | `st.syscfg` `boot` | follows `SYSCFG_CFGR1.MEM_MODE`: 00 and 10 main flash, 11 SRAM; 01 (system flash) has nothing behind it |
+| `0x0000_0000` | boot alias | `st.syscfg` `boot` | follows `SYSCFG_CFGR1.MEM_MODE`: 00 and 10 main flash, 01 system memory, 11 SRAM; out of reset, what `sysboot` decided |
 | `0x0800_0000` | flash | `st.flash` `c0` | 2 KiB pages, double-word programming, `CFGBSY`, CPU mass erase |
+| `0x1FFF_0000` | system memory | `st.sysboot` | 6 KiB: the I2C bootloader, as a behavioural model; bootloader ID 0x51 at `0x1FFF_17FE` |
 | `0x1FFF_7500` | `PCKR`, `UID`, `FSIZER` | `st.devinfo` | `PKG` = 4 (TSSOP20); the UID is drawn from `seed` |
 | `0x2000_0000` | SRAM | `ram` | 6 KiB; parity is not modelled |
 | `0x4000_0400` | TIM3 | `st.tim` `c0` | four channels |
@@ -72,10 +76,36 @@ one — `hse = 0`, so `HSEON` never brings `HSERDY`). Out of reset `HSIDIV` is
 ## The system bootloader
 
 ST's system memory at `0x1FFF_0000` holds ST's bootloader, which is ST's
-code and is not available. `MEM_MODE` = 01 therefore has nothing behind it,
-and a firmware update is whatever the application programs through the
-flash interface — the `c0` variant models that interface's whole program
-and erase path, including the key sequences and their bus errors.
+code and is not here. `st.sysboot` is what it does, written from the
+application notes that describe it from the outside (AN4221 for the I2C
+protocol, AN2606 §5 for the C011's) — a device, not guest code.
+
+* **Entry.** At every reset it evaluates RM0490 Table 9: `BOOT_LOCK`,
+  `nBOOT_SEL`, `nBOOT0`, `nBOOT1`, the BOOT0 pin (the `boot0` argument, or a
+  wire to `sysboot.boot0`) and, for a part booting from main flash,
+  `FLASH_ACR.EMPTY` — the empty check that sends a **blank part** to the
+  bootloader. It drives the answer onto `syscfg.mem-mode0`/`mem-mode1`, which
+  is `CFGR1.MEM_MODE`'s reset value. With system memory at zero the core
+  boots into two instructions of this crate's own (`WFI; B .-4`) and idles;
+  an application that jumps into system memory starts the bootloader the
+  same way.
+* **The protocol.** AN4221 on I2C1's bus at 0x64 (AN2606 Table 11),
+  protocol V1.1: Get, Get Version, Get ID (0x443), Read Memory, Go, Write
+  Memory and Erase — pages, or `0xFFFF` for the mass erase — with the
+  No-Stretch forms of Write and Erase. Write and erase take DS13866's
+  typical times on a 1 MHz clock of their own (85 µs a double word, 22 ms a
+  page, 22.1 ms the mass erase): a No-Stretch command answers `BUSY` (0x76)
+  until then, a regular one stretches SCL. The flash is programmed through
+  `st.flash`'s own store and rules.
+* **Exit.** Go checks the address, ACKs, and once the host has read the
+  ACK resets the core with the application's stack pointer and reset vector
+  in system memory's first two words for that one reset. The core starts the
+  application; `MEM_MODE` stays 01 and `VTOR` 0, as AN4221 §2.5 says, so an
+  application that takes interrupts sets `VTOR` itself.
+
+`tests/stm32c0_board.rs` has the other chip of the pair be the host: it
+mass-erases a blank copro, writes a two-block image (block 0 last), reads it
+back, sends Go, and the copro blinks PA5.
 
 ## Two chips on one board
 
@@ -125,6 +155,16 @@ transmitter held SCL after the master's final NACK, so a read between two of
 these blocks never ended — which is fixed.
 
 ## Known deviations
+
+* The bootloader's protection commands (Write Protect/Unprotect, Readout
+  Protect/Unprotect) answer NACK, as does a Write Memory into the option
+  bytes; under `RDP` level 1 only Get, Get Version and Get ID are taken.
+  USART1, AN2606's 2-second I2C timeout and its system reset are not
+  modelled, and the bootloader never reconfigures RCC, I2C1 or the GPIOs —
+  it answers the bus itself — so an application finds them at their reset
+  values, which on the part is what the bootloader restores before Go.
+* With `system-reset = false` a core-only reset does not re-evaluate the
+  boot configuration: `MEM_MODE` and the bootloader keep the state they had.
 
 * `DBG_IDCODE[15:12]` reads 0, where RM0490 says 0b0110; the freeze bits are
   the F4's, which agree with the C0's for the two watchdogs and TIM3 and not
