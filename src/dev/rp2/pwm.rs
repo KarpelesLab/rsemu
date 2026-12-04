@@ -108,9 +108,12 @@
 //! enabled. Level-sensitive (`DIVMODE` 1), the divider runs while the input
 //! is high; edge-sensitive (2, 3), each rising or falling edge is one enable
 //! into the divider, so "at maximum division the counter only advances once
-//! per 256 edges". An edge is applied on the tick the bank delivered it at,
-//! which for an observed waveform is its own cycle: pico-examples'
-//! `measure_duty_cycle` over a jumper measures the duty programmed.
+//! per 256 edges". An edge reaches the slice [`B_SYNC_CYCLES`] clk_sys
+//! cycles after the tick the bank delivered it at — which for an observed
+//! waveform is its own cycle — through the input's two-flipflop
+//! synchroniser, so a gated slice starts and stops counting two cycles after
+//! its pin moves: pico-examples' `measure_duty_cycle` over a jumper measures
+//! the duty programmed.
 //!
 //! Without `io` no pin exists: the outputs can still be asked for
 //! ([`Pwm::output`], [`Pwm::compare`], [`Pwm::period_sixteenths`],
@@ -118,8 +121,10 @@
 //!
 //! # Not modelled, and assumptions
 //!
-//! * The two-flipflop synchroniser and the edge detector's one-cycle
-//!   minimum on the B input: an edge counts on the cycle it arrives.
+//! * The edge detector's one-cycle minimum on the B input. Every level on
+//!   a pin here moves on a clk_sys cycle, so a high or low period is at
+//!   least one cycle and each is seen; an asynchronous input that could
+//!   be shorter does not exist on the board.
 //! * An edge on the B pin that no waveform event carried — the SIO moving
 //!   it — lands where the bank stands, which with two cores on one crystal
 //!   is the start of the scheduling round.
@@ -246,6 +251,13 @@ const fn pwm_pins(slice: usize, b: bool) -> u64 {
 
 /// Every B pin: the ones a slice can take its input from.
 const B_PINS: u64 = 0xaaaa_aaaa_aaaa;
+
+/// clk_sys cycles from a level reaching a B pin to the slice acting on it:
+/// the two-flipflop synchroniser every GPIO input into a clk_sys block has
+/// (the datasheet gives the pair for PIO, §11.5.6.3, and for the SIO,
+/// `SYSCFG.PROC_IN_SYNC_BYPASS`; §12.5.2.5 gives the consequence for the
+/// PWM, that a high or low period must be longer than a clk_sys cycle).
+pub const B_SYNC_CYCLES: u64 = 2;
 
 /// One of a slice's two compare channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -764,9 +776,19 @@ impl Registers {
             return;
         };
         let high = io.bank.inputs_now() & io.function.listening();
-        // An edge happens where the bank that delivered it stands.
+        // An edge happens where the bank that delivered it stands, and the
+        // slice sees it once it is through the input's synchroniser: up to
+        // then the slice counts as the old level had it.
         self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
-        self.advance_to(io.bank.tick());
+        let moved = {
+            let state = self.state.lock();
+            (0..SLICES).any(|n| state.slice[n].gate != (high & pwm_pins(n, true) != 0))
+        };
+        if !moved {
+            // A mux change that left every input where it was.
+            return;
+        }
+        self.advance_to(io.bank.tick().saturating_add(B_SYNC_CYCLES));
         let before = self.wraps();
         let (moved, fired) = {
             let mut state = self.state.lock();
@@ -1791,6 +1813,38 @@ mod tests {
         write(&dev, slice(5, CSR), CSR_EN);
         assert!(!pin.high());
         assert_eq!(Device::next_event_tick(&io), None);
+    }
+
+    #[test]
+    fn the_b_input_is_seen_through_its_synchroniser() {
+        let (dev, io) = on_pins();
+        let bank = io.bank();
+        mux(bank, 13, FUNCSEL_PWM);
+        // Level-sensitive, both standing on tick 100 when the pin rises.
+        write(&dev, slice(6, CSR), CSR_EN | (1 << 4));
+        Device::advance_to(&io, 100);
+        Device::advance_to(&dev, 100);
+        bank.set_external(13, Some(true));
+        Device::advance_to(&dev, 110);
+        assert_eq!(
+            read(&dev, slice(6, CTR)),
+            10 - B_SYNC_CYCLES as u32,
+            "counting from two cycles after the edge"
+        );
+        // And it stops two cycles after the pin falls.
+        Device::advance_to(&io, 110);
+        bank.set_external(13, Some(false));
+        Device::advance_to(&dev, 200);
+        assert_eq!(read(&dev, slice(6, CTR)), 10);
+        // An edge-counting slice counts the edge, two cycles on.
+        write(&dev, slice(6, CSR), 0);
+        write(&dev, slice(6, CTR), 0);
+        write(&dev, slice(6, CSR), CSR_EN | (2 << 4));
+        Device::advance_to(&io, 300);
+        Device::advance_to(&dev, 300);
+        bank.set_external(13, Some(true));
+        assert_eq!(Device::current_tick(&dev), 300 + B_SYNC_CYCLES);
+        assert_eq!(read(&dev, slice(6, CTR)), 1);
     }
 
     #[test]
