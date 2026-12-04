@@ -110,6 +110,44 @@
 //!   such "Write transactions and Read transactions are allowed"). It is
 //!   forwarded like any other byte write.
 //!
+//! # The F4 variants
+//!
+//! `variant` picks the register file; the bank-1 window behaves the same on
+//! all three, because RM0090 states every rule above in the same words.
+//!
+//! | `variant` | Part | What differs from `l4` |
+//! | --- | --- | --- |
+//! | `l4` (default) | STM32L47x/L48x FSMC, RM0351 §16 | — |
+//! | `f4` | STM32F405/415/407/417 FSMC (and the F2's, which is the same block), RM0090 §36 | banks 2 and 4 too; no `CPSIZE`, no `CCLKEN` |
+//! | `f42x` | STM32F427/437/429/439 FMC, RM0090 §37 | as `f4`, plus `CPSIZE`, `CCLKEN` and the SDRAM controller's registers |
+//!
+//! On an F4 the NAND/PC-card side is three banks rather than one, each with
+//! its own `PCRx`, `SRx`, `PMEMx`, `PATTx` and (banks 2 and 3) `ECCRx`, and
+//! bank 4 adds `PIO4`. The offsets are the CMSIS `FMC_Bank2_3_TypeDef` /
+//! `FMC_Bank4_TypeDef` layout and RM0090's register map:
+//!
+//! | Offset | Register | Reset |
+//! | --- | --- | --- |
+//! | `0x60`/`0x80`/`0xA0` | `PCR2`/`PCR3`/`PCR4` | `0x0000 0018` |
+//! | `0x64`/`0x84`/`0xA4` | `SR2`/`SR3`/`SR4` | `0x0000 0040` |
+//! | `0x68`/`0x88`/`0xA8` | `PMEM2`/`PMEM3`/`PMEM4` | `0xFCFC FCFC` |
+//! | `0x6C`/`0x8C`/`0xAC` | `PATT2`/`PATT3`/`PATT4` | `0xFCFC FCFC` |
+//! | `0xB0` | `PIO4` | `0xFCFC FCFC` |
+//! | `0x74`/`0x94` | `ECCR2`/`ECCR3` | `0x0000 0000` |
+//!
+//! The F42x/F43x FMC adds the SDRAM controller at `0x140`: `SDCR1`/`SDCR2`
+//! (reset `0x0000 02D0`), `SDTR1`/`SDTR2` (`0x0FFF FFFF`), `SDCMR`, `SDRTR` and
+//! `SDSR` (all zero). **They are registers only**, as the NAND controller is:
+//! stored and read back, no SDRAM answers at `0xC000_0000`/`0xD000_0000`, a
+//! mode command in `SDCMR` changes nothing, and `SDSR` reads zero — "normal
+//! mode" on both banks and never `BUSY`, which is what a driver's
+//! initialisation polls for and so lets it run to completion. `SDRTR.CRE` is
+//! a write-one-to-clear of a flag nothing sets.
+//!
+//! The interrupt is still vector position 48 (`FSMC_IRQn`/`FMC_IRQn` in the
+//! F4 headers), and it is high while any of the three banks has a flag and its
+//! enable both set.
+//!
 //! **Timing costs nothing.** `BTRx`, `BWTRx`, `PMEM`, `PATT` and the wait,
 //! burst and clock fields of `BCRx` are stored and read back, and an access
 //! completes in the instruction that made it. `ADDSET`/`DATAST` and the bus
@@ -155,6 +193,22 @@
 //! a panel whose command/data select is wired to `A16` sees commands at
 //! offset `0` and data at offset `0x0002_0000`. With `MWID` = `00` the pins
 //! are HADDR unshifted and the same panel's data address is `0x0001_0000`.
+//!
+//! ## A parallel LCD on a chip select
+//!
+//! An 8080-style panel is a *device* on that bus rather than memory, and it is
+//! attached the same way: the panel publishes a `crate::bus::i8080` port as
+//! a region, and the board maps it behind the chip select. The port turns each
+//! cycle into a `WRX`/`RDX` strobe and reads `D/CX` off the offset bit the
+//! board names, so command and data are the two addresses either side of that
+//! line:
+//!
+//! ```text
+//! # An ST7789V on NE1, D/CX on FMC_A16, sixteen data lines: commands at
+//! # 0x60000000, data at 0x60020000.
+//! object lcd "sitronix.st77xx" { interface = "i8080-16", dcx-bit = 17 }
+//! map fmcbus 0 size 64M = mirror(lcd.i8080)
+//! ```
 //!
 //! ## An embedder supplying or observing the far end
 //!
@@ -266,8 +320,11 @@
 //! Table 2 and §3.35. ST CMSIS `stm32l476xx.h` (cmsis-device-l4 v1.7.5,
 //! Apache-2.0) for `FMC_R_BASE`, `FMC_BASE`, `FMC_Bank1_TypeDef`,
 //! `FMC_Bank1E_TypeDef`, `FMC_Bank3_TypeDef`, `FMC_IRQn` and the bit
-//! positions. No emulator source of any licence was consulted (`ROADMAP.md`
-//! §1).
+//! positions. For the F4 variants, ST **RM0090** §36 (FSMC) and §37 (FMC) and
+//! the CMSIS `stm32f407xx.h`/`stm32f427xx.h` headers (cmsis-device-f4,
+//! Apache-2.0) for `FMC_Bank2_3_TypeDef`, `FMC_Bank4_TypeDef`,
+//! `FMC_Bank5_6_TypeDef` and the `BCRx` bit positions. No emulator source of
+//! any licence was consulted (`ROADMAP.md` §1).
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -299,8 +356,12 @@ const STATE_VERSION: u32 = 1;
 /// The name of the interrupt output: the "FMC global interrupt".
 pub const IRQ_PIN: &str = "irq";
 
-/// The register file's length: through `BWTR4` at `0x11C`.
+/// The register file's length on an L4 or an F405/407: through `BWTR4` at
+/// `0x11C`.
 pub const REGS_BYTES: u64 = 0x120;
+
+/// The register file's length on an F42x/F43x: through `SDSR` at `0x158`.
+pub const F42X_REGS_BYTES: u64 = 0x15c;
 
 /// Bank 1's window: "4 x 64 Mbyte" (RM0351 Figure 37).
 pub const BANK1_BYTES: u64 = 0x1000_0000;
@@ -343,6 +404,13 @@ const BCR_MASK: u32 = 0x000f_fb7f;
 /// `BCR1` has `CCLKEN` at bit 20 as well; `WFDIS` at 21 "is reserved for
 /// STM32L47x/L48x devices".
 const BCR1_MASK: u32 = BCR_MASK | (1 << 20);
+/// F405/407 FSMC `BCRx`: `CBURSTRW` (19), `ASYNCWAIT`…`BURSTEN` (15:8, with
+/// `WRAPMOD` at 10) and 6:0. No `CPSIZE`, no `CCLKEN`.
+const F4_BCR_MASK: u32 = 0x0008_ff7f;
+/// F42x/F43x FMC `BCRx`: the F405/407's plus `CPSIZE` (18:16).
+const F42X_BCR_MASK: u32 = 0x000f_ff7f;
+/// F42x/F43x `BCR1`: `CCLKEN` at bit 20 as well.
+const F42X_BCR1_MASK: u32 = F42X_BCR_MASK | (1 << 20);
 /// `BTRx`: "Bits 31:30 Reserved".
 const BTR_MASK: u32 = 0x3fff_ffff;
 /// `BWTRx`: `ACCMOD` at 29:28 and 19:0; "Bits 27:20 Reserved".
@@ -355,15 +423,125 @@ const SR_MASK: u32 = 0x0000_003f;
 /// `SR.FEMPT`: "Read-only bit that provides the status of the FIFO".
 const SR_FEMPT: u32 = 1 << 6;
 
+/// `SDCRx`: `NC`, `NR`, `MWID`, `NB`, `CAS`, `WP`, `SDCLK`, `RBURST`, `RPIPE`
+/// — bits 14:0.
+const SDCR_MASK: u32 = 0x0000_7fff;
+/// `SDCRx` out of reset.
+pub const SDCR_RESET: u32 = 0x0000_02d0;
+/// `SDTRx`: seven four-bit timings, 27:0.
+const SDTR_MASK: u32 = 0x0fff_ffff;
+/// `SDCMR`: `MODE`, `CTB2`, `CTB1`, `NRFS`, `MRD` — bits 21:0.
+const SDCMR_MASK: u32 = 0x003f_ffff;
+/// `SDRTR`: `COUNT` (13:1) and `REIE` (14). `CRE` (0) is a strobe.
+const SDRTR_MASK: u32 = 0x0000_7ffe;
+
+/// The NAND/PC-card banks an F4 decodes: 2, 3 and 4. An L4 has only bank 3,
+/// which is index 1 here.
+const PC_BANKS: usize = 3;
+/// Bank 3's index in [`State::pc`].
+const BANK3: usize = 1;
+
+// ---------------------------------------------------------------------------
+// Variants
+// ---------------------------------------------------------------------------
+
+/// Which family's register file this is. See the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Variant {
+    /// STM32L47x/L48x FSMC (RM0351 §16).
+    #[default]
+    L4,
+    /// STM32F405/415/407/417 FSMC (RM0090 §36), and the F2's.
+    F4,
+    /// STM32F427/437/429/439 FMC (RM0090 §37).
+    F42x,
+}
+
+impl Variant {
+    /// Every spelling a machine file may write.
+    pub const NAMES: &'static [&'static str] = &["l4", "f4", "f42x"];
+
+    /// The spelling a machine file writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Variant::L4 => "l4",
+            Variant::F4 => "f4",
+            Variant::F42x => "f42x",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Variant> {
+        match name {
+            "l4" => Some(Variant::L4),
+            "f4" => Some(Variant::F4),
+            "f42x" => Some(Variant::F42x),
+            _ => None,
+        }
+    }
+
+    /// How many bytes of registers the block decodes.
+    #[must_use]
+    pub const fn register_bytes(self) -> u64 {
+        match self {
+            Variant::L4 | Variant::F4 => REGS_BYTES,
+            Variant::F42x => F42X_REGS_BYTES,
+        }
+    }
+
+    /// Whether banks 2 and 4 have registers.
+    const fn has_three_pc_banks(self) -> bool {
+        !matches!(self, Variant::L4)
+    }
+
+    /// Whether the SDRAM controller's registers are here.
+    const fn has_sdram(self) -> bool {
+        matches!(self, Variant::F42x)
+    }
+
+    /// The writable bits of `BCRx`, `index` counting from zero.
+    const fn bcr_mask(self, index: usize) -> u32 {
+        match (self, index) {
+            (Variant::L4, 0) => BCR1_MASK,
+            (Variant::L4, _) => BCR_MASK,
+            (Variant::F4, _) => F4_BCR_MASK,
+            (Variant::F42x, 0) => F42X_BCR1_MASK,
+            (Variant::F42x, _) => F42X_BCR_MASK,
+        }
+    }
+}
+
+/// One NAND/PC-card bank's registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PcBank {
+    /// `PCRx`.
+    pcr: u32,
+    /// `SRx`, `FEMPT` included.
+    sr: u32,
+    /// `PMEMx`.
+    pmem: u32,
+    /// `PATTx`.
+    patt: u32,
+}
+
+impl PcBank {
+    const RESET: PcBank = PcBank {
+        pcr: PCR_RESET,
+        sr: SR_RESET,
+        pmem: PMEM_RESET,
+        patt: PMEM_RESET,
+    };
+
+    /// Whether a flag and its enable are both set.
+    const fn irq_pending(&self) -> bool {
+        (self.sr & 0x7) & ((self.sr >> 3) & 0x7) != 0
+    }
+}
+
 /// What a write of `value` leaves in a register whose writable bits are
 /// `mask`: the reserved bits stay at their reset value.
 const fn latch(reset: u32, mask: u32, value: u32) -> u32 {
     (reset & !mask) | (value & mask)
-}
-
-/// The writable bits of `BCRx`, `index` counting from zero.
-const fn bcr_mask(index: usize) -> u32 {
-    if index == 0 { BCR1_MASK } else { BCR_MASK }
 }
 
 /// `BCRx` out of reset.
@@ -384,14 +562,19 @@ struct State {
     btr: [u32; SUBBANKS],
     /// `BWTR1`…`BWTR4`.
     bwtr: [u32; SUBBANKS],
-    /// `PCR`.
-    pcr: u32,
-    /// `SR`, `FEMPT` included.
-    sr: u32,
-    /// `PMEM`.
-    pmem: u32,
-    /// `PATT`.
-    patt: u32,
+    /// The NAND/PC-card banks 2, 3 and 4. An L4 has only bank 3; the other
+    /// two stay at their reset values there and decode nowhere.
+    pc: [PcBank; PC_BANKS],
+    /// `PIO4`, an F4's.
+    pio4: u32,
+    /// `SDCR1`, `SDCR2`, an F42x's.
+    sdcr: [u32; 2],
+    /// `SDTR1`, `SDTR2`.
+    sdtr: [u32; 2],
+    /// `SDCMR`.
+    sdcmr: u32,
+    /// `SDRTR`'s stored bits.
+    sdrtr: u32,
 }
 
 impl Default for State {
@@ -400,31 +583,41 @@ impl Default for State {
             bcr: [BCR1_RESET, BCR_RESET, BCR_RESET, BCR_RESET],
             btr: [BTR_RESET; SUBBANKS],
             bwtr: [BTR_RESET; SUBBANKS],
-            pcr: PCR_RESET,
-            sr: SR_RESET,
-            pmem: PMEM_RESET,
-            patt: PMEM_RESET,
+            pc: [PcBank::RESET; PC_BANKS],
+            pio4: PMEM_RESET,
+            sdcr: [SDCR_RESET; 2],
+            sdtr: [BTR_RESET; 2],
+            sdcmr: 0,
+            sdrtr: 0,
         }
     }
 }
 
 impl State {
-    /// Whether a flag and its enable are both set.
-    const fn irq_pending(&self) -> bool {
-        (self.sr & 0x7) & ((self.sr >> 3) & 0x7) != 0
+    /// Whether any bank has a flag and its enable both set.
+    fn irq_pending(&self) -> bool {
+        self.pc.iter().any(PcBank::irq_pending)
     }
 
     /// Put every reserved bit back where the manual has it. A snapshot is
     /// bytes from outside, and a register a guest could never have produced
     /// is not one this device should then read back.
-    fn sanitized(mut self) -> State {
+    fn sanitized(mut self, variant: Variant) -> State {
         for i in 0..SUBBANKS {
-            self.bcr[i] = latch(bcr_reset(i), bcr_mask(i), self.bcr[i]);
+            self.bcr[i] = latch(bcr_reset(i), variant.bcr_mask(i), self.bcr[i]);
             self.btr[i] = latch(BTR_RESET, BTR_MASK, self.btr[i]);
             self.bwtr[i] = latch(BTR_RESET, BWTR_MASK, self.bwtr[i]);
         }
-        self.pcr = latch(PCR_RESET, PCR_MASK, self.pcr);
-        self.sr = (self.sr & SR_MASK) | SR_FEMPT;
+        for bank in &mut self.pc {
+            bank.pcr = latch(PCR_RESET, PCR_MASK, bank.pcr);
+            bank.sr = (bank.sr & SR_MASK) | SR_FEMPT;
+        }
+        for i in 0..2 {
+            self.sdcr[i] = latch(SDCR_RESET, SDCR_MASK, self.sdcr[i]);
+            self.sdtr[i] = latch(BTR_RESET, SDTR_MASK, self.sdtr[i]);
+        }
+        self.sdcmr &= SDCMR_MASK;
+        self.sdrtr &= SDRTR_MASK;
         self
     }
 }
@@ -436,6 +629,8 @@ impl State {
 /// The register file, and the state the bank window consults.
 struct Registers {
     state: Mutex<State>,
+    /// Which register file this is.
+    variant: Variant,
     /// `RCC_AHB3ENR.FMCEN` and `RCC_AHB3RSTR.FMCRST`, as a board's wires
     /// deliver them.
     gate: ClockGate,
@@ -473,14 +668,63 @@ impl Registers {
                     state.btr[i]
                 }
             }
-            0x80 => state.pcr,
-            0x84 => state.sr,
-            0x88 => state.pmem,
-            0x8c => state.patt,
-            // "This register contain the current error correction code value
-            // computed by the ECC computation modules": nothing computes one.
-            0x94 => 0,
             0x104 | 0x10c | 0x114 | 0x11c => state.bwtr[((offset - 0x104) >> 3) as usize],
+            _ => {
+                let Some((bank, reg)) = self.pc_register(offset) else {
+                    return self.read_sdram(&state, offset);
+                };
+                let pc = &state.pc[bank];
+                match reg {
+                    0x0 => pc.pcr,
+                    0x4 => pc.sr,
+                    0x8 => pc.pmem,
+                    0xc => pc.patt,
+                    // `PIO4`, bank 4's (the check is in `pc_register`).
+                    0x10 => state.pio4,
+                    // "This register contain the current error correction
+                    // code value computed by the ECC computation modules":
+                    // nothing computes one.
+                    _ => 0,
+                }
+            }
+        })
+    }
+
+    /// Which NAND/PC-card bank's register file `offset` falls in, and the
+    /// register's offset within it — `None` for anything this variant does
+    /// not decode there.
+    fn pc_register(&self, offset: u64) -> Option<(usize, u64)> {
+        let (bank, base) = match offset {
+            0x60..=0x7f if self.variant.has_three_pc_banks() => (0, 0x60),
+            0x80..=0x9f => (BANK3, 0x80),
+            0xa0..=0xbf if self.variant.has_three_pc_banks() => (2, 0xa0),
+            _ => return None,
+        };
+        let reg = offset - base;
+        let decoded = match reg {
+            0x0 | 0x4 | 0x8 | 0xc => true,
+            // `ECCR2`/`ECCR3`; bank 4 is a PC card and has none.
+            0x14 => bank != 2,
+            // `PIO4`.
+            0x10 => bank == 2,
+            _ => false,
+        };
+        decoded.then_some((bank, reg))
+    }
+
+    /// Read an SDRAM controller register, an F42x's.
+    fn read_sdram(&self, state: &State, offset: u64) -> core::result::Result<u32, BusError> {
+        if !self.variant.has_sdram() {
+            return Err(BusError::BadAccess);
+        }
+        Ok(match offset {
+            0x140 | 0x144 => state.sdcr[((offset - 0x140) >> 2) as usize],
+            0x148 | 0x14c => state.sdtr[((offset - 0x148) >> 2) as usize],
+            0x150 => state.sdcmr,
+            0x154 => state.sdrtr,
+            // `SDSR`: normal mode on both banks, not busy, no refresh error.
+            // Nothing here runs an SDRAM, so nothing changes it.
+            0x158 => 0,
             _ => return Err(BusError::BadAccess),
         })
     }
@@ -492,24 +736,57 @@ impl Registers {
             0x00..=0x1c => {
                 let i = (offset >> 3) as usize;
                 if offset & 0x4 == 0 {
-                    state.bcr[i] = latch(bcr_reset(i), bcr_mask(i), value);
+                    state.bcr[i] = latch(bcr_reset(i), self.variant.bcr_mask(i), value);
                 } else {
                     state.btr[i] = latch(BTR_RESET, BTR_MASK, value);
                 }
             }
-            0x80 => state.pcr = latch(PCR_RESET, PCR_MASK, value),
-            // The flags are "set by hardware and reset by software", and "If
-            // this bit is written by software to 1 it is set": plain storage.
-            // `FEMPT` is read-only and the FIFO it reports is never occupied.
-            0x84 => state.sr = (value & SR_MASK) | SR_FEMPT,
-            0x88 => state.pmem = value,
-            0x8c => state.patt = value,
-            // `ECCR` is read-only ("r" on all thirty-two bits).
-            0x94 => {}
             0x104 | 0x10c | 0x114 | 0x11c => {
                 let i = ((offset - 0x104) >> 3) as usize;
                 state.bwtr[i] = latch(BTR_RESET, BWTR_MASK, value);
             }
+            _ => {
+                let Some((bank, reg)) = self.pc_register(offset) else {
+                    return self.write_sdram(&mut state, offset, value);
+                };
+                let pc = &mut state.pc[bank];
+                match reg {
+                    0x0 => pc.pcr = latch(PCR_RESET, PCR_MASK, value),
+                    // The flags are "set by hardware and reset by software",
+                    // and "If this bit is written by software to 1 it is
+                    // set": plain storage. `FEMPT` is read-only and the FIFO
+                    // it reports is never occupied.
+                    0x4 => pc.sr = (value & SR_MASK) | SR_FEMPT,
+                    0x8 => pc.pmem = value,
+                    0xc => pc.patt = value,
+                    0x10 => state.pio4 = value,
+                    // `ECCRx` is read-only ("r" on all thirty-two bits).
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write an SDRAM controller register, an F42x's.
+    fn write_sdram(&self, state: &mut State, offset: u64, value: u32) -> MemResult {
+        if !self.variant.has_sdram() {
+            return Err(BusError::BadAccess);
+        }
+        match offset {
+            0x140 | 0x144 => {
+                state.sdcr[((offset - 0x140) >> 2) as usize] = latch(SDCR_RESET, SDCR_MASK, value);
+            }
+            0x148 | 0x14c => {
+                state.sdtr[((offset - 0x148) >> 2) as usize] = latch(BTR_RESET, SDTR_MASK, value);
+            }
+            // A command is stored and performed by nothing: there is no SDRAM
+            // here to initialise, refresh or put to sleep.
+            0x150 => state.sdcmr = value & SDCMR_MASK,
+            // `CRE` clears `SDSR.RE`, which nothing sets.
+            0x154 => state.sdrtr = value & SDRTR_MASK,
+            // `SDSR` is read-only.
+            0x158 => {}
             _ => return Err(BusError::BadAccess),
         }
         Ok(())
@@ -715,6 +992,7 @@ impl MemOps for Bank1 {
 #[derive(Debug)]
 pub struct Fmc {
     regs: Arc<Registers>,
+    variant: Variant,
     region: RegionRef,
     bank1: RegionRef,
     /// The address space `bus` names, to be looked up at bind.
@@ -726,32 +1004,49 @@ impl Fmc {
     ///
     /// * `bus` — the name of the address space that stands for the external
     ///   bus. Optional; without it the pins are unconnected.
+    /// * `variant` — `l4` (the default), `f4` or `f42x`; see the module docs.
     ///
     /// # Errors
     ///
     /// [`Error::Property`] if a property is of the wrong kind, or if one this
-    /// class does not know was given.
+    /// class does not know was given; [`Error::Config`] for an unknown
+    /// variant.
     pub fn new(props: &Props) -> Result<Fmc> {
         let mut r = props.reader();
         let bus_name = r.optional_str("bus")?.map(ToString::to_string);
+        let variant_name = r.or("variant", String::from("l4"))?;
         r.finish()?;
-        let mut fmc = Fmc::build();
+        let variant = Variant::from_name(&variant_name).ok_or_else(|| Error::Config {
+            at: String::from(CLASS_NAME),
+            message: format!(
+                "`variant` is `{variant_name}`; this model covers {:?}",
+                Variant::NAMES
+            ),
+        })?;
+        let mut fmc = Fmc::build_variant(variant);
         fmc.bus_name = bus_name;
         Ok(fmc)
     }
 
-    /// Build one directly — the route a test takes.
+    /// Build an L4's directly — the route a test takes.
     #[must_use]
     pub fn build() -> Fmc {
+        Fmc::build_variant(Variant::L4)
+    }
+
+    /// Build one of `variant` directly.
+    #[must_use]
+    pub fn build_variant(variant: Variant) -> Fmc {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::default()),
+            variant,
             gate: ClockGate::new(),
             irq: Mutex::with_rank(LockRank::WIRE, None),
             bus: Mutex::with_rank(LockRank::LEAF, None),
         });
         let region = Arc::new(Region::io(
             "fmc",
-            REGS_BYTES,
+            variant.register_bytes(),
             Arc::clone(&regs) as Arc<dyn MemOps>,
         ));
         let bank1 = Arc::new(Region::io(
@@ -763,10 +1058,17 @@ impl Fmc {
         ));
         Fmc {
             regs,
+            variant,
             region,
             bank1,
             bus_name: None,
         }
+    }
+
+    /// Which register file this is.
+    #[must_use]
+    pub fn variant(&self) -> Variant {
+        self.variant
     }
 
     /// Connect the external bus: every cycle an enabled sub-bank makes is
@@ -816,10 +1118,29 @@ impl Device for Fmc {
         for value in state.bcr.iter().chain(&state.btr).chain(&state.bwtr) {
             w.write_u32(*value)?;
         }
-        w.write_u32(state.pcr)?;
-        w.write_u32(state.sr)?;
-        w.write_u32(state.pmem)?;
-        w.write_u32(state.patt)
+        // Bank 3 where the L4 layout has always put it, so an L4 chunk is the
+        // same bytes it was before the F4 variants existed; what only an F4
+        // has follows, and only on an F4.
+        let bank3 = state.pc[BANK3];
+        for value in [bank3.pcr, bank3.sr, bank3.pmem, bank3.patt] {
+            w.write_u32(value)?;
+        }
+        if self.variant.has_three_pc_banks() {
+            for bank in [state.pc[0], state.pc[2]] {
+                for value in [bank.pcr, bank.sr, bank.pmem, bank.patt] {
+                    w.write_u32(value)?;
+                }
+            }
+            w.write_u32(state.pio4)?;
+        }
+        if self.variant.has_sdram() {
+            for value in state.sdcr.iter().chain(&state.sdtr) {
+                w.write_u32(*value)?;
+            }
+            w.write_u32(state.sdcmr)?;
+            w.write_u32(state.sdrtr)?;
+        }
+        Ok(())
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -832,11 +1153,28 @@ impl Device for Fmc {
         {
             *slot = r.read_u32()?;
         }
-        state.pcr = r.read_u32()?;
-        state.sr = r.read_u32()?;
-        state.pmem = r.read_u32()?;
-        state.patt = r.read_u32()?;
-        *self.regs.state.lock() = state.sanitized();
+        let read_bank = |r: &mut ChunkReader<'_>| -> Result<PcBank> {
+            Ok(PcBank {
+                pcr: r.read_u32()?,
+                sr: r.read_u32()?,
+                pmem: r.read_u32()?,
+                patt: r.read_u32()?,
+            })
+        };
+        state.pc[BANK3] = read_bank(r)?;
+        if self.variant.has_three_pc_banks() {
+            state.pc[0] = read_bank(r)?;
+            state.pc[2] = read_bank(r)?;
+            state.pio4 = r.read_u32()?;
+        }
+        if self.variant.has_sdram() {
+            for slot in state.sdcr.iter_mut().chain(&mut state.sdtr) {
+                *slot = r.read_u32()?;
+            }
+            state.sdcmr = r.read_u32()?;
+            state.sdrtr = r.read_u32()?;
+        }
+        *self.regs.state.lock() = state.sanitized(self.variant);
         self.regs.refresh_irq();
         Ok(())
     }
@@ -908,13 +1246,22 @@ pub static CLASS: DeviceClass = DeviceClass {
     version: STATE_VERSION,
     summary: "STM32 flexible memory controller: the NOR/PSRAM bank registers and the bank-1 \
               window onto an external parallel bus",
-    properties: &[PropertySpec {
-        name: "bus",
-        kind: ValueKind::Str,
-        required: false,
-        summary: "the address space that stands for the external bus: NE1's device at 0, NE2's \
-                  at 64M, NE3's at 128M, NE4's at 192M. Default: nothing connected",
-    }],
+    properties: &[
+        PropertySpec {
+            name: "bus",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the address space that stands for the external bus: NE1's device at 0, \
+                      NE2's at 64M, NE3's at 128M, NE4's at 192M. Default: nothing connected",
+        },
+        PropertySpec {
+            name: "variant",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the register file: l4 (default, RM0351), f4 (F405/407 FSMC) or f42x \
+                      (F427/429 FMC, with the SDRAM controller's registers)",
+        },
+    ],
     construct: |props| Ok(Box::new(Fmc::new(props)?)),
 };
 
@@ -941,6 +1288,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schema() -> ClassSchema {
     let schema = ClassSchema::new(CLASS_NAME)
         .prop(PropSchema::new("bus", ValueKind::Str))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(Variant::NAMES))
         .region("")
         .region("regs")
         .region("bank1")
@@ -1605,5 +1953,158 @@ mod tests {
         assert!(Device::region(&d, "bank3").is_none());
         assert_eq!(Device::region(&d, "regs").unwrap().len(), REGS_BYTES);
         assert_eq!(Device::region(&d, "bank1").unwrap().len(), BANK1_BYTES);
+    }
+
+    // -- the F4 variants --------------------------------------------------
+
+    /// Save `d` and load the bytes into a fresh controller of the same variant.
+    fn round_trip(d: &Fmc) -> Fmc {
+        let mut shape = MachineShape::new();
+        shape.add_device("fmc", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("fmc", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(d, &mut chunk).unwrap();
+        }
+        let bytes = w.to_vec().unwrap();
+        let restored = Fmc::build_variant(d.variant());
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("fmc", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        Device::load(&restored, &mut chunk.reader()).unwrap();
+        restored
+    }
+
+    fn read_reg(d: &Fmc, offset: u64) -> core::result::Result<u32, BusError> {
+        let mut buf = [0u8; 4];
+        d.regs.read(offset, &mut buf, MemAttrs::DEFAULT)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    #[test]
+    fn an_f4_decodes_three_nand_pc_card_banks_and_an_l4_one() {
+        // RM0090's map: PCR2/3/4 at 0x60/0x80/0xA0, PIO4 at 0xB0, ECCR2/3
+        // at 0x74/0x94, every PCRx resetting to 0x18 and PIO4 to 0xFCFCFCFC.
+        for variant in [Variant::F4, Variant::F42x] {
+            let d = Fmc::build_variant(variant);
+            for pcr in [0x60, 0x80, 0xa0] {
+                assert_eq!(peek(&d, pcr), PCR_RESET, "{variant:?} {pcr:#x}");
+                assert_eq!(peek(&d, pcr + 4), SR_RESET);
+                assert_eq!(peek(&d, pcr + 8), PMEM_RESET);
+                assert_eq!(peek(&d, pcr + 0xc), PMEM_RESET);
+            }
+            assert_eq!(peek(&d, 0xb0), PMEM_RESET, "PIO4");
+            assert_eq!(peek(&d, 0x74), 0, "ECCR2");
+            assert_eq!(read_reg(&d, 0xb4), Err(BusError::BadAccess), "no ECCR4");
+            assert_eq!(read_reg(&d, 0x70), Err(BusError::BadAccess));
+            poke(&d, 0xa0, 0xffff_ffff);
+            assert_eq!(peek(&d, 0xa0), 0x000f_fe7e);
+        }
+        let l4 = Fmc::build();
+        assert_eq!(read_reg(&l4, 0x60), Err(BusError::BadAccess));
+        assert_eq!(read_reg(&l4, 0xb0), Err(BusError::BadAccess));
+    }
+
+    #[test]
+    fn the_bcr_fields_follow_the_part() {
+        // F405/407 FSMC: WRAPMOD (10) and CBURSTRW (19); no CPSIZE, no CCLKEN.
+        let f4 = Fmc::build_variant(Variant::F4);
+        poke(&f4, BCR1, 0xffff_ffff);
+        assert_eq!(peek(&f4, BCR1), 0x0008_ffff);
+        // F42x FMC: CPSIZE (18:16), and CCLKEN (20) in BCR1 alone.
+        let f42x = Fmc::build_variant(Variant::F42x);
+        poke(&f42x, BCR1, 0xffff_ffff);
+        assert_eq!(peek(&f42x, BCR1), 0x001f_ffff);
+        poke(&f42x, BCR2, 0xffff_ffff);
+        assert_eq!(peek(&f42x, BCR2), 0x000f_ffff);
+        // Bit 7 is reserved at one, as on the L4.
+        poke(&f42x, BCR2, 0);
+        assert_eq!(peek(&f42x, BCR2), 0x0000_0080);
+    }
+
+    #[test]
+    fn only_an_f42x_has_the_sdram_registers_and_they_let_an_init_finish() {
+        let f4 = Fmc::build_variant(Variant::F4);
+        assert_eq!(read_reg(&f4, 0x140), Err(BusError::BadAccess));
+        assert_eq!(
+            Device::region(&f4, "regs").unwrap().len(),
+            REGS_BYTES,
+            "through BWTR4"
+        );
+
+        let d = Fmc::build_variant(Variant::F42x);
+        assert_eq!(
+            Device::region(&d, "regs").unwrap().len(),
+            F42X_REGS_BYTES,
+            "through SDSR"
+        );
+        assert_eq!(peek(&d, 0x140), SDCR_RESET);
+        assert_eq!(peek(&d, 0x144), SDCR_RESET);
+        assert_eq!(peek(&d, 0x148), BTR_RESET);
+        assert_eq!(peek(&d, 0x14c), BTR_RESET);
+        assert_eq!(peek(&d, 0x150), 0);
+        assert_eq!(peek(&d, 0x154), 0);
+        assert_eq!(peek(&d, 0x158), 0);
+        poke(&d, 0x140, 0xffff_ffff);
+        assert_eq!(peek(&d, 0x140), 0x0000_7fff);
+        poke(&d, 0x148, 0xffff_ffff);
+        assert_eq!(peek(&d, 0x148), 0x0fff_ffff);
+        // A clock-enable command, then the refresh count: what HAL_SDRAM_Init
+        // writes, polling SDSR.BUSY between them — which never sets.
+        poke(&d, 0x150, 0x0000_0011);
+        assert_eq!(peek(&d, 0x158) & (1 << 5), 0, "not busy");
+        poke(&d, 0x154, 0x0000_0a83);
+        assert_eq!(peek(&d, 0x154), 0x0000_0a82, "CRE is a strobe");
+        poke(&d, 0x158, 0xffff_ffff);
+        assert_eq!(peek(&d, 0x158), 0, "SDSR is read-only");
+    }
+
+    #[test]
+    fn any_f4_bank_raises_the_interrupt() {
+        let d = Fmc::build_variant(Variant::F4);
+        assert_eq!(d.irq_level(), Level::Low);
+        // SR4: IRS and IREN.
+        poke(&d, 0xa4, 0x09);
+        assert_eq!(d.irq_level(), Level::High);
+        poke(&d, 0xa4, 0x01);
+        assert_eq!(d.irq_level(), Level::Low, "a flag without its enable");
+        poke(&d, 0x64, 0x12);
+        assert_eq!(d.irq_level(), Level::High, "SR2: ILS and ILEN");
+    }
+
+    #[test]
+    fn an_f42x_snapshot_round_trips_every_bank_and_the_sdram_registers() {
+        let d = Fmc::build_variant(Variant::F42x);
+        poke(&d, BCR1, sram(1) | (1 << 20) | (0b011 << 16));
+        poke(&d, 0x60, 0x0002_0044);
+        poke(&d, 0x64, 0x0a);
+        poke(&d, 0xa8, 0x0102_0304);
+        poke(&d, 0xb0, 0x0506_0708);
+        poke(&d, 0x140, 0x0000_19d4);
+        poke(&d, 0x14c, 0x0111_6361);
+        poke(&d, 0x150, 0x0000_0123);
+        poke(&d, 0x154, 0x0000_0a82);
+        let restored = round_trip(&d);
+        let before = *d.regs.state.lock();
+        assert_eq!(*restored.regs.state.lock(), before);
+        assert_ne!(before, State::default());
+        assert_eq!(restored.irq_level(), d.irq_level());
+
+        // An L4's chunk is the bytes it always was: a snapshot of an L4 with
+        // a bank-2 value in state (unreachable by a guest) does not carry it.
+        let l4 = Fmc::build();
+        poke(&l4, PCR, 0x0002_0044);
+        let back = round_trip(&l4);
+        let want = *l4.regs.state.lock();
+        assert_eq!(*back.regs.state.lock(), want);
+    }
+
+    #[test]
+    fn a_variant_is_named_or_refused() {
+        let f42x = Fmc::new(&Props::new().with("variant", Value::from("f42x"))).unwrap();
+        assert_eq!(f42x.variant(), Variant::F42x);
+        assert_eq!(Fmc::new(&Props::new()).unwrap().variant(), Variant::L4);
+        assert!(Fmc::new(&Props::new().with("variant", Value::from("f7"))).is_err());
     }
 }

@@ -2448,9 +2448,14 @@ dev-stm32-crc = []
 # RAM, a ROM or a panel behind a chip select and an embedder maps its own
 # `MemOps` there to see every cycle in order. Timing fields are stored and
 # cost no time; bank 3 (NAND), burst access and the write FIFO are not
-# modelled. Written from ST RM0351 Rev 11 S16, DS10198 Rev 11 and ST's CMSIS
-# `stm32l476xx.h` (Apache-2.0); no emulator source was consulted (ROADMAP.md
-# S1). `no_std + alloc`, no `unsafe`, no dependencies.
+# modelled. `variant = "f4"` is the F405/407 (and F2) FSMC's register file and
+# `"f42x"` the F427/429 FMC's -- NAND/PC-card banks 2-4 and, on the latter, the
+# SDRAM controller's registers, stored but with no SDRAM behind them (RM0090
+# S36/S37). A parallel LCD on a chip select is a `bus-i8080` port mapped into
+# the external bus space. Written from ST RM0351 Rev 11 S16, RM0090, DS10198
+# Rev 11 and ST's CMSIS `stm32l476xx.h`/`stm32f427xx.h` (Apache-2.0); no
+# emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
+# `unsafe`, no dependencies.
 dev-stm32-fmc = []
 
 # The STM32 USB full-speed device peripheral (src/dev/stm32/usbfs.rs): one
