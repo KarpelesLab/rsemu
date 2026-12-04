@@ -1395,6 +1395,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::atmel::register(&mut reg)?;
     #[cfg(feature = "dev-st25dv")]
     crate::dev::st25dv::register(&mut reg)?;
+    #[cfg(feature = "dev-st25r3916")]
+    crate::dev::st25r3916::register(&mut reg)?;
     #[cfg(feature = "dev-apple1")]
     crate::dev::apple1::register(&mut reg)?;
     #[cfg(feature = "dev-amiga")]
@@ -1589,6 +1591,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::atmel::bind(&mut b)?;
     #[cfg(feature = "dev-st25dv")]
     crate::dev::st25dv::bind(&mut b)?;
+    #[cfg(feature = "dev-st25r3916")]
+    crate::dev::st25r3916::bind(&mut b)?;
     #[cfg(feature = "dev-apple1")]
     crate::dev::apple1::bind(&mut b)?;
     #[cfg(feature = "dev-amiga")]
@@ -1778,6 +1782,8 @@ pub fn classes() -> ClassTable {
     }
     #[cfg(feature = "dev-st25dv")]
     table.insert(crate::dev::st25dv::schema());
+    #[cfg(feature = "dev-st25r3916")]
+    table.insert(crate::dev::st25r3916::schema());
     #[cfg(feature = "dev-amiga")]
     for schema in crate::dev::amiga::schemas() {
         table.insert(schema);

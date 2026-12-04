@@ -196,6 +196,10 @@ pub mod solomon;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-st25dv")))]
 pub mod st25dv;
 
+#[cfg(feature = "dev-st25r3916")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-st25r3916")))]
+pub mod st25r3916;
+
 #[cfg(feature = "dev-sms")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sms")))]
 pub mod sms;
