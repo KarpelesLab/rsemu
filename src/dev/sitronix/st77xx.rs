@@ -1,5 +1,5 @@
 //! The Sitronix ST7789 / ST7789V and ST7735 / ST7735S: a TFT controller with
-//! its **own frame memory**, driven over SPI.
+//! its **own frame memory**, driven over SPI or the 8080-series parallel bus.
 //!
 //! 240×320 (ST7789) or 132×162 (ST7735) of 18-bit colour, on every 1.3″ to
 //! 2.8″ IPS module worth buying. Like [`crate::dev::solomon::ssd1306`] and
@@ -12,7 +12,10 @@
 //! # Sources
 //!
 //! Sitronix **ST7789V** datasheet v1.0, chapters 7 (command list), 8 (command
-//! description) and 9 (the serial interface), cited as §. The ST7735S
+//! description) and 9 (the serial interface), cited as §; and its MCU parallel
+//! interface section (8080-I series, the IM-pin interface table and the
+//! data-colour-coding tables for the eight- and sixteen-bit buses), cited by
+//! name. The ST7735S
 //! datasheet v1.1 for the smaller part's memory geometry. Both use the
 //! MIPI DCS command numbering, so one model with a [`Variant`] covers them —
 //! which is what issue #25 asks for and what a driver assumes anyway.
@@ -84,6 +87,41 @@
 //! channel intensities the silicon drives, and what they look like is the
 //! host's business.
 //!
+//! # The 8080 parallel interface
+//!
+//! `interface = "i8080-8"` or `"i8080-16"` is the part with its IM pins
+//! strapped for the 8080-I MCU bus, eight or sixteen data lines. The transport
+//! is [`crate::bus::i8080`]: the device publishes a region, `i8080`, that a
+//! board maps behind an external-memory chip select, and `dcx-bit` says which
+//! bit of the byte offset within that mapping is wired to `D/CX` — 17 for
+//! `FMC_A16` on a sixteen-bit STM32 bank. Each access that reaches the region
+//! is one `WRX` or `RDX` strobe.
+//!
+//! **Only the transport differs**; the command interpreter is the one the SPI
+//! faces feed. `D/CX` low is a command, high a parameter, exactly as on the
+//! serial bus. On the eight-bit bus every strobe is one byte of the same
+//! stream SPI carries, so pixel assembly is the table above. On the
+//! sixteen-bit bus commands and their parameters use `D[7:0]` and the upper
+//! lines are ignored, and **pixel data uses all sixteen**, which changes the
+//! assembly per `COLMOD` (the datasheet's 16-bit data-colour-coding tables):
+//!
+//! | `COLMOD` | Strobes | `D[15:0]` |
+//! | --- | --- | --- |
+//! | `55h` | one per pixel | `RRRRRGGG GGGBBBBB` |
+//! | `53h` | one per pixel | `xxxxRRRR GGGGBBBB` |
+//! | `66h` | three per **two** pixels | `R1 G1`, `B1 R2`, `G2 B2`, each channel in the top six bits of its byte |
+//!
+//! Reads go the same way. `RDDID`, `RDDST` and `GSCAN` drive one byte per
+//! `RDX` strobe on `D[7:0]`, after the dummy read. `RAMRD`/`RDMEMC` drive the
+//! dummy read and then, on the eight-bit bus, one 18-bit channel per strobe;
+//! on the sixteen-bit bus two channels per strobe, high byte first — the same
+//! three-strobes-per-two-pixels shape as an 18-bit write, because §8.2.24
+//! makes read data 18 bits whatever `COLMOD` says. A parallel read **counts**:
+//! it advances the parameter index, which is how the sixteen-bit bus tells the
+//! dummy read (one byte) from the pixel reads after it (two). A read strobe
+//! with `D/CX` low reads the undriven bus, all ones, and consumes nothing; the
+//! datasheet only defines reads with `D/CX` high.
+//!
 //! # What is modelled, and what is recorded
 //!
 //! *Modelled* — visible in a picture: the window and its wrap, `MADCTL`,
@@ -111,6 +149,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::bus::i8080::{BusWidth, I8080Slave, MAX_DCX_BIT, Port};
 use crate::bus::spi::{
     BitOrder, ChipSelect, Format, MAX_CHIP_SELECTS, Mode, SlavePins, SpiSlave, buses as spi_buses,
     pin as spi_pin,
@@ -118,6 +157,7 @@ use crate::bus::spi::{
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
+use crate::core::space::{MemOps, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
 use crate::core::wire::{Level, WireId, WireSink, WireSource};
@@ -300,14 +340,18 @@ impl Variant {
     }
 }
 
-/// Which SPI framing the board strapped (§9.1).
+/// Which interface the board strapped with the IM pins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Interface {
-    /// 4-line: eight-bit words and a `D/CX` pin.
+    /// 4-line SPI: eight-bit words and a `D/CX` pin (§9.1).
     #[default]
     Spi4,
-    /// 3-line (`SPI_3W`): nine-bit words whose first bit is `D/CX`.
+    /// 3-line SPI (`SPI_3W`): nine-bit words whose first bit is `D/CX`.
     Spi3,
+    /// 8080-I parallel, `D[7:0]`.
+    I8080x8,
+    /// 8080-I parallel, `D[15:0]`.
+    I8080x16,
 }
 
 impl Interface {
@@ -317,6 +361,8 @@ impl Interface {
         match name {
             "spi4" => Some(Interface::Spi4),
             "spi3" => Some(Interface::Spi3),
+            "i8080-8" => Some(Interface::I8080x8),
+            "i8080-16" => Some(Interface::I8080x16),
             _ => None,
         }
     }
@@ -327,12 +373,27 @@ impl Interface {
         match self {
             Interface::Spi4 => "spi4",
             Interface::Spi3 => "spi3",
+            Interface::I8080x8 => "i8080-8",
+            Interface::I8080x16 => "i8080-16",
         }
     }
 
     /// Every spelling, for the validator.
-    pub const NAMES: &'static [&'static str] = &["spi4", "spi3"];
+    pub const NAMES: &'static [&'static str] = &["spi4", "spi3", "i8080-8", "i8080-16"];
+
+    /// The parallel bus width, for the two 8080 interfaces.
+    #[must_use]
+    pub const fn parallel(self) -> Option<BusWidth> {
+        match self {
+            Interface::Spi4 | Interface::Spi3 => None,
+            Interface::I8080x8 => Some(BusWidth::D8),
+            Interface::I8080x16 => Some(BusWidth::D16),
+        }
+    }
 }
+
+/// The name of the region the 8080 interfaces publish.
+pub const I8080_REGION: &str = "i8080";
 
 /// The pin names a machine description wires, beyond SPI's own.
 pub mod pin {
@@ -439,6 +500,8 @@ pub struct St77xx {
     /// The `dc` and `res` pins handed out by [`Device::sink`], kept alive
     /// because a net refers to its sinks weakly (`core::device`).
     control: Mutex<Vec<Arc<ControlSink>>>,
+    /// The 8080 port, on the two parallel interfaces.
+    i8080: Option<RegionRef>,
 }
 
 /// Everything both halves of the device reach.
@@ -516,14 +579,17 @@ impl St77xx {
     ///   an 80×160 one is `26, 1`.
     /// * `id` — the three bytes `RDDID` answers, as one number. The variant's
     ///   own by default.
-    /// * `bus`, `cs` — the named SPI bus and chip select.
+    /// * `bus`, `cs` — the named SPI bus and chip select. SPI interfaces only.
+    /// * `dcx-bit` — on the two 8080 interfaces, and required there: which bit
+    ///   of the byte offset within the `i8080` region's mapping is `D/CX`.
     ///
     /// # Errors
     ///
     /// [`Error::Property`] for an unknown property; [`Error::Config`] for an
     /// unknown variant or interface, a zero dimension, glass that does not fit
-    /// in frame memory at the given offset, an `id` above 24 bits, or a chip
-    /// select out of range.
+    /// in frame memory at the given offset, an `id` above 24 bits, a chip
+    /// select out of range, or a `dcx-bit` missing from an 8080 interface or
+    /// given to an SPI one.
     pub fn new(props: &Props) -> Result<St77xx> {
         let mut r = props.reader();
         let variant_name = r.or("variant", String::from("st7789"))?;
@@ -553,7 +619,37 @@ impl St77xx {
         let id: u64 = r.or("id", id_word(variant))?;
         let bus_name = r.optional_str("bus")?.map(String::from);
         let cs: u64 = r.or("cs", 0)?;
+        let dcx_bit = r.optional::<u64>("dcx-bit")?;
         r.finish()?;
+
+        let dcx_bit = match (interface.parallel(), dcx_bit) {
+            (Some(_), Some(bit)) if bit <= u64::from(MAX_DCX_BIT) => Some(bit as u32),
+            (Some(_), Some(bit)) => {
+                return Err(bad(alloc::format!(
+                    "`dcx-bit` is {bit}; an 8080 port decodes D/CX from offset bits 0-{MAX_DCX_BIT}"
+                )));
+            }
+            (Some(_), None) => {
+                return Err(bad(alloc::format!(
+                    "`interface = \"{}\"` needs `dcx-bit`: which bit of the byte offset the board \
+                     wired to D/CX (17 for FMC_A16 on a sixteen-bit STM32 bank)",
+                    interface.name()
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(bad(String::from(
+                    "`dcx-bit` is for the 8080 interfaces; on SPI, D/CX is the `dc` pin or the \
+                     ninth bit",
+                )));
+            }
+            (None, None) => None,
+        };
+        if interface.parallel().is_some() && bus_name.is_some() {
+            return Err(bad(String::from(
+                "`bus` names an SPI bus, and an 8080 interface is not on one: map the `i8080` \
+                 region into the address space that stands for the parallel bus instead",
+            )));
+        }
 
         if width == 0 || height == 0 {
             return Err(bad(alloc::format!(
@@ -624,10 +720,20 @@ impl St77xx {
             )?;
         }
 
+        let i8080 = interface.parallel().zip(dcx_bit).map(|(width, bit)| {
+            let port = Port::new(Arc::clone(&shared) as Arc<dyn I8080Slave>, width, bit);
+            Arc::new(Region::io(
+                "st77xx-i8080",
+                port.len(),
+                Arc::new(port) as Arc<dyn MemOps>,
+            ))
+        });
+
         Ok(St77xx {
             shared,
             pins,
             control: Mutex::with_rank(LockRank::WIRE, Vec::new()),
+            i8080,
         })
     }
 
@@ -679,6 +785,19 @@ impl St77xx {
         let state = self.shared.state.lock();
         let at = ((y as usize) * self.shared.mem_width as usize + x as usize) * 3;
         Some([state.ram[at], state.ram[at + 1], state.ram[at + 2]])
+    }
+
+    /// This part as an 8080 slave, for a test or an embedder that drives the
+    /// strobes itself rather than through the `i8080` region.
+    #[must_use]
+    pub fn i8080_slave(&self) -> Arc<dyn I8080Slave> {
+        Arc::clone(&self.shared) as Arc<dyn I8080Slave>
+    }
+
+    /// The `i8080` region, on the two parallel interfaces.
+    #[must_use]
+    pub fn i8080_region(&self) -> Option<RegionRef> {
+        self.i8080.clone()
     }
 
     /// This part as an SPI slave, for a test or an embedder that owns its bus.
@@ -980,18 +1099,47 @@ impl Shared {
         if state.cmd != RAMRD && state.cmd != RDMEMC {
             return;
         }
-        let (cx, cy) = state.read;
-        let Some(at) = self.memory_index(state.regs.madctl, cx, cy) else {
+        let Some(bytes) = self.read_pixel(state) else {
             return;
         };
+        state.out.extend_from_slice(&bytes);
+        state.read = self.advance(&state.regs, state.read);
+    }
+
+    /// The three bytes the pixel under the read pointer reads as, without
+    /// moving the pointer.
+    fn read_pixel(&self, state: &State) -> Option<[u8; 3]> {
+        let (cx, cy) = state.read;
+        let at = self.memory_index(state.regs.madctl, cx, cy)?;
         // §8.2.24: "the read data is 18 bits", whatever `COLMOD` says about
         // writes. Six-bit channels are returned left-aligned in a byte, which
         // is how the parallel pins present them.
-        let pixel = [state.ram[at], state.ram[at + 1], state.ram[at + 2]];
-        state.out.push(pixel[0] << 2);
-        state.out.push(pixel[1] << 2);
-        state.out.push(pixel[2] << 2);
-        state.read = self.advance(&state.regs, (cx, cy));
+        Some([
+            state.ram[at] << 2,
+            state.ram[at + 1] << 2,
+            state.ram[at + 2] << 2,
+        ])
+    }
+
+    /// The first `N` bytes a run of reads would drive, with no side effect:
+    /// the queue as it stands, then what a refill would put behind it.
+    /// Undriven lines read as ones, as [`Shared::next_out`] has it.
+    fn peek_out<const N: usize>(&self, state: &State) -> [u8; N] {
+        let mut out = [0xffu8; N];
+        let mut have = 0;
+        for (slot, byte) in out.iter_mut().zip(&state.out) {
+            *slot = *byte;
+            have += 1;
+        }
+        if have < N
+            && (state.cmd == RAMRD || state.cmd == RDMEMC)
+            && let Some(pixel) = self.read_pixel(state)
+        {
+            for (slot, byte) in out[have..].iter_mut().zip(pixel) {
+                *slot = byte;
+            }
+        }
+        out
     }
 
     /// One byte of a pixel stream.
@@ -1038,6 +1186,36 @@ impl Shared {
             _ => {
                 // §6: three bytes, the low two bits of each ignored.
                 self.store(state, [bytes[0] >> 2, bytes[1] >> 2, bytes[2] >> 2]);
+            }
+        }
+    }
+
+    /// One pixel-data strobe on the sixteen-bit parallel bus (the module docs'
+    /// table).
+    fn write_pixel_word(&self, state: &mut State, data: u16) {
+        match state.regs.colmod & 0x77 {
+            COLMOD_16BIT => {
+                // A whole 5-6-5 pixel; a byte half-gathered by an earlier
+                // byte strobe is abandoned, as the next pixel boundary would.
+                state.pixel_len = 0;
+                let r = ((data >> 11) & 0x1f) as u8;
+                let g = ((data >> 5) & 0x3f) as u8;
+                let b = (data & 0x1f) as u8;
+                self.store(state, [(r << 1) | (r >> 4), g, (b << 1) | (b >> 4)]);
+            }
+            COLMOD_12BIT => {
+                state.pixel_len = 0;
+                let widen = |v: u16| -> u8 {
+                    let v = (v & 0xf) as u8;
+                    (v << 2) | (v >> 2)
+                };
+                self.store(state, [widen(data >> 8), widen(data >> 4), widen(data)]);
+            }
+            // 18-bit: three strobes carry two pixels, each strobe two bytes of
+            // the same R, G, B stream the eight-bit bus carries one at a time.
+            _ => {
+                self.write_pixel_byte(state, (data >> 8) as u8);
+                self.write_pixel_byte(state, data as u8);
             }
         }
     }
@@ -1214,9 +1392,11 @@ impl SpiSlave for Shared {
     fn format(&self) -> Format {
         // §9.1: MSB first, sampled on the rising edge of SCL with SCL idling
         // low — mode 0. The 3-line framing is the same with `D/CX` in front.
+        // An 8080 part has no serial interface strapped; it answers as the
+        // 4-line framing would if a board attached it to SPI anyway.
         let bits = match self.interface {
             Interface::Spi3 => 9,
-            Interface::Spi4 => 8,
+            Interface::Spi4 | Interface::I8080x8 | Interface::I8080x16 => 8,
         };
         Format::new(Mode::Mode0, bits, BitOrder::MsbFirst)
     }
@@ -1237,7 +1417,7 @@ impl SpiSlave for Shared {
             Interface::Spi3 => (mosi & 0x100 != 0, (mosi & 0xff) as u8),
             // Read into a local and released before `feed`, which takes the
             // same lock — it is not re-entrant.
-            Interface::Spi4 => {
+            Interface::Spi4 | Interface::I8080x8 | Interface::I8080x16 => {
                 let dc = self.state.lock().dc.is_high();
                 (dc, (mosi & 0xff) as u8)
             }
@@ -1252,6 +1432,73 @@ impl SpiSlave for Shared {
     fn peek(&self) -> u32 {
         let state = self.state.lock();
         u32::from(state.out.first().copied().unwrap_or(0xff))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The 8080 face
+// ---------------------------------------------------------------------------
+
+impl Shared {
+    /// Whether the command in progress reads pixels, which the sixteen-bit
+    /// bus drives two bytes at a time.
+    const fn reads_pixels(state: &State) -> bool {
+        state.cmd == RAMRD || state.cmd == RDMEMC
+    }
+}
+
+impl I8080Slave for Shared {
+    fn write(&self, dcx: bool, data: u16) {
+        let mut state = self.state.lock();
+        if !dcx {
+            // Commands are eight bits on `D[7:0]` whatever the bus width.
+            self.command(&mut state, data as u8);
+            return;
+        }
+        if self.interface == Interface::I8080x16 && (state.cmd == RAMWR || state.cmd == WRMEMC) {
+            state.param = state.param.saturating_add(1);
+            self.write_pixel_word(&mut state, data);
+        } else {
+            // A parameter, or any byte of the eight-bit bus: `D[7:0]`.
+            self.parameter(&mut state, data as u8);
+        }
+    }
+
+    fn read(&self, dcx: bool) -> u16 {
+        if !dcx {
+            // Undefined by the datasheet: nothing drives the bus.
+            return 0xffff;
+        }
+        let two = {
+            let mut state = self.state.lock();
+            let two = self.interface == Interface::I8080x16
+                && Self::reads_pixels(&state)
+                && state.param > 0;
+            // The parameter index counts read strobes too: it is what tells
+            // the dummy read from the data after it.
+            state.param = state.param.saturating_add(1);
+            two
+        };
+        // `next_out` takes the lock itself, one byte at a time, and refills
+        // behind the pop exactly as the serial bus does.
+        let first = self.next_out();
+        if two {
+            u16::from_be_bytes([first, self.next_out()])
+        } else {
+            u16::from(first)
+        }
+    }
+
+    fn peek(&self, dcx: bool) -> u16 {
+        if !dcx {
+            return 0xffff;
+        }
+        let state = self.state.lock();
+        if self.interface == Interface::I8080x16 && Self::reads_pixels(&state) && state.param > 0 {
+            u16::from_be_bytes(self.peek_out::<2>(&state))
+        } else {
+            u16::from(self.peek_out::<1>(&state)[0])
+        }
     }
 }
 
@@ -1439,6 +1686,13 @@ impl Device for St77xx {
         Ok(())
     }
 
+    fn region(&self, name: &str) -> Option<RegionRef> {
+        match name {
+            I8080_REGION => self.i8080.clone(),
+            _ => None,
+        }
+    }
+
     fn sink(&self, port: &str, _sources: &[WireId]) -> Option<SinkPin> {
         let control = |line: u32| -> SinkPin {
             let pin = Arc::new(ControlSink {
@@ -1515,7 +1769,8 @@ pub static ST77XX_CLASS: DeviceClass = DeviceClass {
             name: "interface",
             kind: ValueKind::Str,
             required: false,
-            summary: "spi4 (default, a D/CX pin) or spi3 (nine-bit words, §9.1)",
+            summary: "spi4 (default, a D/CX pin), spi3 (nine-bit words, §9.1), or the 8080 \
+                      parallel bus: i8080-8 or i8080-16",
         },
         PropertySpec {
             name: "width",
@@ -1558,6 +1813,13 @@ pub static ST77XX_CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Uint,
             required: false,
             summary: "which chip select on that bus (default 0)",
+        },
+        PropertySpec {
+            name: "dcx-bit",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "8080 interfaces: which bit of the byte offset within the `i8080` mapping is \
+                      D/CX (17 for FMC_A16 on a 16-bit STM32 bank). Required there",
         },
     ],
     construct: |props| Ok(Box::new(St77xx::new(props)?)),
@@ -1609,6 +1871,8 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("id", ValueKind::Uint).range(0, 0x00ff_ffff))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
+        .prop(PropSchema::new("dcx-bit", ValueKind::Uint).range(0, u64::from(MAX_DCX_BIT)))
+        .region(I8080_REGION)
         .port(spi_pin::SCK_NAME, PortDir::In)
         .port(spi_pin::MOSI_NAME, PortDir::In)
         .port(spi_pin::CS_NAME, PortDir::In)

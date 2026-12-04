@@ -189,6 +189,7 @@ full = [
     "machine-beneater",
     "bus-pci",
     "bus-spi",
+    "bus-i8080",
     "bus-usb",
     "dev-usb-ehci",
     "dev-usb-chipidea",
@@ -849,6 +850,20 @@ bus-pci = []
 # gets the bit-level front end free. `no_std + alloc`, no dependencies.
 bus-spi = []
 
+# The Intel 8080-series MCU parallel interface (src/bus/i8080): how a TFT
+# controller with its own frame memory hangs off a microcontroller's external
+# memory bus, with D/CX on one address line so command and data are two
+# addresses. A peripheral implements `I8080Slave` (one call per WRX/RDX strobe,
+# with D/CX and the data lines) and exposes a `Port`, which is a `MemOps` a board
+# maps into the address space that stands for the external bus -- behind an
+# `st.fmc` chip select today, and behind any other controller that forwards a
+# cycle with its offset and width. The board says which offset bit is D/CX;
+# 8- and 16-bit buses, accesses wider than the bus split lowest address first,
+# debug reads that consume nothing. Written from the Sitronix ST7789V datasheet's
+# MCU interface section and ST RM0090's FMC chapter; no emulator source was
+# consulted (ROADMAP.md S1). `no_std + alloc`, no dependencies.
+bus-i8080 = []
+
 # The USB bus (src/bus/usb): the fabric, the device seam, descriptors and the
 # default control pipe. **Controller-agnostic**, which is the whole point
 # (docs/buses/usb.md): a device model is written against transactions — SETUP,
@@ -1121,9 +1136,13 @@ dev-ssd16xx = ["bus-spi"]
 # distinguished from parameters by the D/CX pin rather than by a parameter
 # count, exactly as the silicon does, so a fourteen-parameter gamma table cannot
 # desynchronise the stream. Both SPI framings: 4-line with a D/CX wire and
-# 3-line with D/CX as the first of nine bits. Needs `bus-spi`. `no_std + alloc`,
-# no dependencies.
-dev-st77xx = ["bus-spi"]
+# 3-line with D/CX as the first of nine bits -- and the 8080-series parallel
+# interface (`interface = "i8080-8"` / `"i8080-16"`), a `bus-i8080` port a board
+# maps behind an external-memory chip select with D/CX on an address line, where
+# a sixteen-bit bus carries a whole RGB565 (or 4-4-4) pixel per strobe and
+# RDDID/RAMRD read back over the same lines. Needs `bus-spi` and `bus-i8080`.
+# `no_std + alloc`, no dependencies.
+dev-st77xx = ["bus-spi", "bus-i8080"]
 
 # An UltraChip UC81xx-class e-paper timing controller on SPI
 # (src/dev/ultrachip/uc81xx.rs): the third kind of display. Like `dev-ssd1306`

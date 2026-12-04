@@ -754,3 +754,277 @@ fn a_snapshot_resumes_a_half_consumed_read() {
     assert_eq!(other.read_byte(), 0x85);
     assert_eq!(other.read_byte(), 0x52);
 }
+
+// ---------------------------------------------------------------------------
+// The 8080 parallel interface
+// ---------------------------------------------------------------------------
+
+use crate::core::space::{MemAttrs, RegionKind};
+
+/// `D/CX` on `FMC_A16` of a sixteen-bit STM32 bank: byte-offset bit 17.
+const DCX: u64 = 1 << 17;
+
+/// A part strapped for the 8080 bus, `bits` wide: `D/CX` at bit 17 on the
+/// sixteen-bit bus and bit 16 on the eight-bit one, as `FMC_A16` lands.
+fn parallel(bits: u32) -> St77xx {
+    let interface = if bits == 16 { "i8080-16" } else { "i8080-8" };
+    let dcx_bit = if bits == 16 { 17u64 } else { 16 };
+    build(&[
+        ("interface", Value::from(interface)),
+        ("dcx-bit", Value::from(dcx_bit)),
+    ])
+}
+
+/// The data address for `dev`'s width.
+fn data_at(dev: &St77xx) -> u64 {
+    if dev.shared.interface == Interface::I8080x16 {
+        DCX
+    } else {
+        DCX >> 1
+    }
+}
+
+/// The `i8080` region's behaviour.
+fn port_ops(dev: &St77xx) -> Arc<dyn MemOps> {
+    let region = dev.i8080_region().expect("an 8080 part has a port");
+    match region.kind() {
+        RegionKind::Io(ops) => Arc::clone(ops),
+        other => panic!("the port is an I/O region, not {other:?}"),
+    }
+}
+
+/// One store through the `i8080` region, as the FMC would forward it.
+fn store(dev: &St77xx, offset: u64, bytes: &[u8]) {
+    port_ops(dev)
+        .write(offset, bytes, MemAttrs::DEFAULT)
+        .unwrap();
+}
+
+/// One load through the `i8080` region.
+fn load(dev: &St77xx, offset: u64, len: usize, attrs: MemAttrs) -> u64 {
+    let mut buf = [0u8; 8];
+    port_ops(dev).read(offset, &mut buf[..len], attrs).unwrap();
+    u64::from_le_bytes(buf)
+}
+
+/// A command strobe at the command address, eight bits on `D[7:0]`.
+fn pcmd(dev: &St77xx, byte: u8) {
+    if dev.shared.interface == Interface::I8080x16 {
+        store(dev, 0, &u16::from(byte).to_le_bytes());
+    } else {
+        store(dev, 0, &[byte]);
+    }
+}
+
+/// A parameter strobe at the data address.
+fn parg(dev: &St77xx, byte: u8) {
+    if dev.shared.interface == Interface::I8080x16 {
+        store(dev, data_at(dev), &u16::from(byte).to_le_bytes());
+    } else {
+        store(dev, data_at(dev), &[byte]);
+    }
+}
+
+fn psend(dev: &St77xx, c: u8, args: &[u8]) {
+    pcmd(dev, c);
+    for a in args {
+        parg(dev, *a);
+    }
+}
+
+/// `SLPOUT`, `DISPON`, `COLMOD` and a window, all over the parallel bus.
+fn pinit(dev: &St77xx, colmod: u8, cols: (u16, u16), rows: (u16, u16)) {
+    pcmd(dev, SLPOUT);
+    pcmd(dev, DISPON);
+    psend(dev, COLMOD, &[colmod]);
+    let c = [
+        (cols.0 >> 8) as u8,
+        cols.0 as u8,
+        (cols.1 >> 8) as u8,
+        cols.1 as u8,
+    ];
+    let r = [
+        (rows.0 >> 8) as u8,
+        rows.0 as u8,
+        (rows.1 >> 8) as u8,
+        rows.1 as u8,
+    ];
+    psend(dev, CASET, &c);
+    psend(dev, RASET, &r);
+}
+
+#[test]
+fn the_dcx_address_bit_selects_command_or_parameter() {
+    let dev = parallel(16);
+    // A16 low: a command. A16 high: its parameter.
+    store(&dev, 0, &u16::from(MADCTL).to_le_bytes());
+    assert_eq!(dev.in_progress(), (MADCTL, 0));
+    store(&dev, DCX, &u16::from(MADCTL_MV).to_le_bytes());
+    assert_eq!(dev.registers().madctl, MADCTL_MV);
+    assert_eq!(dev.in_progress(), (MADCTL, 1));
+    // The lines below D/CX are not decoded; a board mirrors the port across
+    // the chip select for the lines above it.
+    assert_eq!(dev.i8080_region().unwrap().len(), 2 * DCX);
+    store(&dev, 0x2, &u16::from(INVON).to_le_bytes());
+    assert!(dev.registers().inverted);
+}
+
+#[test]
+fn sixteen_bit_ramwr_is_one_strobe_per_rgb565_pixel() {
+    let dev = parallel(16);
+    pinit(&dev, COLMOD_16BIT, (0, 3), (0, 0));
+    pcmd(&dev, RAMWR);
+    let pixels = [(0x1f, 0, 0), (0, 0x3f, 0), (0, 0, 0x1f), (0x10, 0x20, 0x08)];
+    for (i, (r, g, b)) in pixels.into_iter().enumerate() {
+        let word = u16::from_be_bytes(rgb565(r, g, b));
+        store(&dev, DCX, &word.to_le_bytes());
+        assert_eq!(
+            dev.in_progress(),
+            (RAMWR, i as u16 + 1),
+            "one strobe, one pixel"
+        );
+    }
+    assert_eq!(pixel(&dev, 0, 0), seen(0x3f, 0, 0));
+    assert_eq!(pixel(&dev, 1, 0), seen(0, 0x3f, 0));
+    assert_eq!(pixel(&dev, 2, 0), seen(0, 0, 0x3f));
+    assert_eq!(pixel(&dev, 3, 0), seen(0x21, 0x20, 0x10));
+}
+
+#[test]
+fn eight_bit_ramwr_needs_two_strobes_per_rgb565_pixel() {
+    let dev = parallel(8);
+    pinit(&dev, COLMOD_16BIT, (0, 1), (0, 0));
+    pcmd(&dev, RAMWR);
+    let [hi, lo] = rgb565(0x1f, 0x3f, 0);
+    parg(&dev, hi);
+    assert_eq!(
+        dev.memory_pixel(0, 0),
+        Some([0, 0, 0]),
+        "half a pixel is nothing yet"
+    );
+    parg(&dev, lo);
+    assert_eq!(pixel(&dev, 0, 0), seen(0x3f, 0x3f, 0));
+    // A halfword store on the eight-bit bus is two strobes, lowest address
+    // first, so the high byte of the pixel goes at the lower address.
+    let [hi, lo] = rgb565(0, 0, 0x1f);
+    store(&dev, data_at(&dev), &[hi, lo]);
+    assert_eq!(pixel(&dev, 1, 0), seen(0, 0, 0x3f));
+}
+
+#[test]
+fn sixteen_bit_12_and_18_bit_pixels_assemble_per_colmod() {
+    let dev = parallel(16);
+    // 4-4-4: one strobe per pixel, D[11:0].
+    pinit(&dev, COLMOD_12BIT, (0, 1), (0, 0));
+    pcmd(&dev, RAMWR);
+    store(&dev, DCX, &0x0f80u16.to_le_bytes());
+    store(&dev, DCX, &0x001fu16.to_le_bytes());
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0x22, 0]));
+    assert_eq!(dev.memory_pixel(1, 0), Some([0, 0x04, 0x3f]));
+
+    // 6-6-6: three strobes, two pixels — R1 G1, B1 R2, G2 B2.
+    psend(&dev, COLMOD, &[COLMOD_18BIT]);
+    pcmd(&dev, RAMWR);
+    for word in [0xfc00u16, 0x00fc, 0x8004] {
+        store(&dev, DCX, &word.to_le_bytes());
+    }
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]));
+    assert_eq!(dev.memory_pixel(1, 0), Some([0x3f, 0x20, 0x01]));
+}
+
+#[test]
+fn rddid_reads_back_over_the_parallel_bus() {
+    for bits in [8u32, 16] {
+        let dev = parallel(bits);
+        pcmd(&dev, RDDID);
+        let len = (bits / 8) as usize;
+        let at = data_at(&dev);
+        // The debugger first: it sees the dummy and moves nothing.
+        assert_eq!(load(&dev, at, len, MemAttrs::DEBUG), 0x00);
+        assert_eq!(load(&dev, at, len, MemAttrs::DEBUG), 0x00);
+        // Dummy read, then ID1..ID3 on D[7:0].
+        let read: alloc::vec::Vec<u64> = (0..4)
+            .map(|_| load(&dev, at, len, MemAttrs::DEFAULT))
+            .collect();
+        assert_eq!(read, [0x00, 0x85, 0x85, 0x52], "{bits}-bit bus");
+    }
+}
+
+#[test]
+fn ramrd_over_sixteen_bits_is_a_dummy_then_two_channels_per_strobe() {
+    let dev = parallel(16);
+    pinit(&dev, COLMOD_16BIT, (0, 1), (0, 0));
+    pcmd(&dev, RAMWR);
+    store(
+        &dev,
+        DCX,
+        &u16::from_be_bytes(rgb565(0x1f, 0, 0)).to_le_bytes(),
+    );
+    store(
+        &dev,
+        DCX,
+        &u16::from_be_bytes(rgb565(0, 0x3f, 0x1f)).to_le_bytes(),
+    );
+
+    pcmd(&dev, RAMRD);
+    assert_eq!(
+        load(&dev, DCX, 2, MemAttrs::DEFAULT),
+        0x00,
+        "the dummy read"
+    );
+    // A debug read sees the next strobe's value and consumes nothing.
+    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEBUG), 0xfc00);
+    // R1 G1, B1 R2, G2 B2 — channels left-aligned in their byte (§8.2.24).
+    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEFAULT), 0xfc00);
+    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEBUG), 0x0000);
+    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEFAULT), 0x0000);
+    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEBUG), 0xfcfc);
+    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEFAULT), 0xfcfc);
+    // A read with D/CX low is the undriven bus, and takes nothing.
+    assert_eq!(load(&dev, 0, 2, MemAttrs::DEFAULT), 0xffff);
+}
+
+#[test]
+fn a_parallel_description_must_say_where_dcx_is_and_only_there() {
+    let mut p = Props::new();
+    p.insert("interface", Value::from("i8080-16"));
+    assert!(St77xx::new(&p).is_err(), "an 8080 part without dcx-bit");
+    p.insert("dcx-bit", Value::from(40u64));
+    assert!(St77xx::new(&p).is_err(), "beyond any address line");
+    p.insert("dcx-bit", Value::from(17u64));
+    p.insert("bus", Value::from("spi0"));
+    assert!(St77xx::new(&p).is_err(), "an 8080 part on an SPI bus");
+
+    let spi = build(&[]);
+    assert!(spi.i8080_region().is_none());
+    assert!(spi.region(I8080_REGION).is_none());
+    let mut p = Props::new();
+    p.insert("dcx-bit", Value::from(17u64));
+    assert!(St77xx::new(&p).is_err(), "dcx-bit on an SPI part");
+}
+
+#[test]
+fn a_snapshot_resumes_a_half_18_bit_pair_and_a_parallel_pixel_read() {
+    let dev = parallel(16);
+    pinit(&dev, COLMOD_18BIT, (0, 1), (0, 0));
+    pcmd(&dev, RAMWR);
+    store(&dev, DCX, &0xfc00u16.to_le_bytes());
+    store(&dev, DCX, &0x00fcu16.to_le_bytes());
+    let other = parallel(16);
+    restore(&other, &saved(&dev));
+    // The third strobe of the pair completes the second pixel on both.
+    store(&dev, DCX, &0x8004u16.to_le_bytes());
+    store(&other, DCX, &0x8004u16.to_le_bytes());
+    assert_eq!(saved(&other), saved(&dev));
+
+    pcmd(&dev, RAMRD);
+    let _dummy = load(&dev, DCX, 2, MemAttrs::DEFAULT);
+    let restored = parallel(16);
+    restore(&restored, &saved(&dev));
+    assert_eq!(
+        load(&restored, DCX, 2, MemAttrs::DEFAULT),
+        load(&dev, DCX, 2, MemAttrs::DEFAULT),
+        "past the dummy on both: two channels per strobe"
+    );
+    assert_eq!(saved(&restored), saved(&dev));
+}

@@ -69,6 +69,7 @@ features! {
     "machine-beneater",
     "bus-pci",
     "bus-spi",
+    "bus-i8080",
     "bus-usb",
     "dev-usb-ehci",
     "dev-usb-chipidea",

@@ -10,6 +10,7 @@
 //!
 //! | Module | Feature | Covers |
 //! | --- | --- | --- |
+//! | [`i8080`] | `bus-i8080` | the 8080-series MCU parallel interface: a panel on an external memory bus, `D/CX` on an address line |
 //! | [`pci`] | `bus-pci` | PCI: configuration space, bus/device/function addressing, the `0xcf8`/`0xcfc` mechanism, master aborts |
 //! | [`spi`] | `bus-spi` | SPI: chip selects, the four modes, word size, bit order, full duplex — modelled transactionally *or* as clocked wires |
 //! | [`swi`] | `bus-swi` | SWI: Microchip CryptoAuthentication's single self-clocked wire, one UART frame per logical bit |
@@ -48,6 +49,10 @@
 #[cfg(feature = "bus-i2c")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-i2c")))]
 pub mod i2c;
+
+#[cfg(feature = "bus-i8080")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bus-i8080")))]
+pub mod i8080;
 
 #[cfg(feature = "bus-pci")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-pci")))]
