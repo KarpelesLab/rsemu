@@ -60,6 +60,54 @@
 //! and the flag-clear register; its RCC chapter for the clock bits and its
 //! interrupt table for the vector. No emulator source of any licence was
 //! consulted (`ROADMAP.md` §1).
+//!
+//! Checked afterwards against three reference manuals, whose CRS chapters
+//! describe the same block:
+//!
+//! - **RM0434 Rev 16** (STM32WB), §7. §7.7.1–§7.7.5 give the register map,
+//!   reset values and access types in the table above, including `SWSYNC` as
+//!   `rt_w1` (set by software, cleared by hardware) and §7.7.2's write
+//!   protection of `CFGR` while `CEN` is set; §7.7.4 has `ICR`, where `ERRC`
+//!   clears `TRIMOVF`, `SYNCMISS` and `SYNCERR` with `ERRF`; §7.6, Table 43,
+//!   pairs each `ISR` flag with the `CR` enable at the same bit, which is the
+//!   `irq` rule above. §6.4.13 and §6.4.20 put `CRSRST` and `CRSEN` at bit 24
+//!   of `RCC_APB1RSTR1` and `RCC_APB1ENR1`; §2.2.2 puts the block at
+//!   `0x4000_6000`; §15.4, Table 72, has `CRS_IT` at CPU1 position 42.
+//! - **RM0351 Rev 11** (STM32L4), §7, word for word the RM0434 chapter, and
+//!   present on STM32L49x/L4Ax only. The block is at `0x4000_6000` and the RCC
+//!   bits are bit 24 of `RCC_APB1RSTR1`/`RCC_APB1ENR1` (§6.4.13, §6.4.19),
+//!   but the interrupt is **shared**: §13.3 puts it at position 82 with
+//!   HASH, so the two blocks share one NVIC line.
+//! - **RM0432 Rev 9** (STM32L4+), §7: the same registers, with one variant
+//!   (§7.3, Table 39). STM32L4R/L4S have the 6-bit `TRIM` modelled here;
+//!   STM32L4P5/L4Q5 have a 7-bit `TRIM` (bits 14:8) whose reset value is 64,
+//!   so `CR` resets to `0x0000_4000`. This class is the 6-bit block; an
+//!   L4P5/L4Q5 board would need a variant of it. RM0432 also names the
+//!   shared vector 82, `HASH_CRS`.
+//!
+//! # Known differences from the reference manuals
+//!
+//! The model is confirmed against firmware on the real part on the paths it
+//! is used for, and these are left as they are rather than changed from the
+//! text; each is a place the manuals say more than the model does.
+//!
+//! - **Access width.** RM0434 §7.7 (and RM0351/RM0432 §7.7): "The peripheral
+//!   registers can be accessed only by words (32-bit)." The model also takes
+//!   byte and half-word accesses, on the lanes they cover.
+//! - **`TRIM` under `AUTOTRIMEN`.** §7.4.5 and §7.7.1: while `AUTOTRIMEN` is
+//!   set, `TRIM` is under hardware control and read-only. The model stores a
+//!   `TRIM` write whether or not `AUTOTRIMEN` is set.
+//! - **No counter, so no periodic events.** §7.4.4: with `CEN` set the
+//!   frequency error counter reloads with `RELOAD` on each `SYNC`, raises
+//!   `ESYNC` when it reaches zero, and raises `SYNCMISS` (and so `ERRF`) if it
+//!   counts up to `128 × FELIM` with no `SYNC`. On a real part with the USB
+//!   start of frame selected and no host sending one, that is `ESYNCF`
+//!   followed by `SYNCMISS`/`ERRF`. The model raises flags only on
+//!   `SWSYNC`, never on its own.
+//! - **`SWSYNC` without `CEN`.** §7.7.1 says `CEN` "enables the oscillator
+//!   clock for the frequency error counter"; the manuals do not say what a
+//!   software sync reports with the counter stopped. The model answers it as
+//!   with the counter running.
 
 use alloc::boxed::Box;
 use alloc::format;
