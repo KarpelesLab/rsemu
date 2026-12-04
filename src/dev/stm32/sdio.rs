@@ -276,6 +276,12 @@ const CMD_INDEX: u32 = 0x3f;
 const CMD_WAITRESP_SHIFT: u32 = 6;
 const CMD_WAITRESP_MASK: u32 = 0x3;
 /// `CMD` bit 10: enable the command state machine.
+///
+/// Unlike the H7/L4+ `SDMMC` (`sdmmc.rs`), this IP's manuals give the bit no
+/// hardware clear — RM0090 §31.9.4 and RM0351 Rev 11 §45.8.4 say only "if
+/// this bit is set, the CPSM is enabled" — so it reads back as written. The
+/// newer IP's "cleared by hardware when the CPSM enters the Idle state" is not
+/// carried over here on purpose.
 const CMD_CPSMEN: u32 = 1 << 10;
 /// Everything `CMD` defines, up to `CE-ATACMD` at 14.
 const CMD_MASK: u32 = 0x7fff;
