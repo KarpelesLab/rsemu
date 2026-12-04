@@ -563,6 +563,10 @@ pub const DBP_PIN: &str = "dbp";
 /// depends on (RM0434 §6.4.9).
 pub const SMPSEN_PIN: &str = "smpsen";
 
+/// `BDCR.RTCSEL`, bits 9:8 on every family (`CSR1` on a C0): write-once until
+/// a backup-domain reset.
+const BDCR_RTCSEL: u32 = 0b11 << 8;
+
 /// The name of the RTC clock-enable output: `BDCR.RTCEN`, high only while the
 /// clock `RTCSEL` selects is running too, so an RTC on it stops with its clock.
 pub const RTCEN_PIN: &str = "rtcen";
@@ -3541,8 +3545,21 @@ impl Registers {
             // never be opened.
             return;
         }
-        let keep = self.read_only(self.layout.bdcr);
+        let mut keep = self.read_only(self.layout.bdcr);
         let before = state.word(self.layout.bdcr);
+        if before & BDCR_RTCSEL != 0 {
+            // "Once the RTC clock source has been selected, it cannot be
+            // changed anymore unless the Backup domain is reset" (RM0351
+            // §6.4.29 and RM0432 §6.4.29; RM0434 §6.4.30, RM0456 §11.8.49,
+            // RM0090 §7.3.20 and RM0033 §5.3.20 alike; RM0433 §8.7.26 "can be
+            // written only one time"; RM0490 §6.4.22 has it in `CSR1`, reset
+            // by `RTCRST` in `BDRST`'s place). The manuals' other way out,
+            // an LSE failure setting `LSECSSD`, needs the LSE security
+            // system, which is not modelled. Without this a plain store to
+            // `BDCR` that leaves `RTCSEL` at zero would take the RTC's clock
+            // away, which the part ignores.
+            keep |= BDCR_RTCSEL;
+        }
         let next = (before & keep) | (value & !keep);
         *state.word_mut(self.layout.bdcr) = next;
         if next & (1 << 16) != 0 {

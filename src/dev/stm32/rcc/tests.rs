@@ -617,6 +617,45 @@ fn bdrst_clears_the_backup_domain() {
 }
 
 #[test]
+fn rtcsel_is_write_once_until_a_backup_domain_reset() {
+    // RM0351 §6.4.29: "Once the RTC clock source has been selected, it cannot
+    // be changed anymore unless the Backup domain is reset". The rest of the
+    // register stays writable.
+    const L4_BDCR: u64 = 0x90;
+    let rcc = l4();
+    poke(&rcc, L4_BDCR, (1 << 15) | (0b01 << 8) | 1);
+    tick(&rcc, DELAY);
+    assert_eq!(
+        rcc.clocks().rate(ClockOutput::RTCCLK),
+        Rational::integer(32_768)
+    );
+
+    poke(&rcc, L4_BDCR, (1 << 15) | (0b11 << 8) | 1);
+    assert_eq!((peek(&rcc, L4_BDCR) >> 8) & 0b11, 0b01, "still the LSE");
+    poke(&rcc, L4_BDCR, (1 << 15) | 1);
+    assert_eq!(
+        (peek(&rcc, L4_BDCR) >> 8) & 0b11,
+        0b01,
+        "a store of zero does not deselect it either"
+    );
+    assert_eq!(
+        rcc.clocks().rate(ClockOutput::RTCCLK),
+        Rational::integer(32_768)
+    );
+    poke(&rcc, L4_BDCR, 1);
+    assert_eq!(peek(&rcc, L4_BDCR) & (1 << 15), 0, "RTCEN is not latched");
+    assert_eq!(rcc.clocks().rate(ClockOutput::RTCCLK), Rational::integer(0));
+
+    // BDRST frees it, and the next selection sticks in its turn.
+    poke(&rcc, L4_BDCR, 1 << 16);
+    poke(&rcc, L4_BDCR, 0);
+    assert_eq!(peek(&rcc, L4_BDCR) & (0b11 << 8), 0);
+    poke(&rcc, L4_BDCR, 0b10 << 8);
+    poke(&rcc, L4_BDCR, 0b01 << 8);
+    assert_eq!((peek(&rcc, L4_BDCR) >> 8) & 0b11, 0b10);
+}
+
+#[test]
 fn rtcen_is_high_only_while_the_selected_rtc_clock_runs() {
     // RM0351 §6.4.29: RTCSEL picks the source, RTCEN lets it through. With
     // the source not running there is no RTCCLK however RTCEN stands, and the
