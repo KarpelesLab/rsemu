@@ -201,6 +201,14 @@ Putting it on a board is four statements; a board for firewall work should
 be a second machine or a parameter, and that is a decision for whoever needs
 it.
 
+Idle skipping does reach through it. The filter answers `core::idle`'s three
+questions — `steady_read`, `steady_fetch` and `plain_write` — for an access
+it would let through with no effect of its own, by asking the memory behind
+it, so a poll loop is skipped with the firewall in the path as it is without
+one: disabled, closed with the loop outside every segment, or open with the
+loop inside the protected code (#87; `tests/stm32l4_firewall_idle.rs`, whose
+ignored `poll_loop_wall_time` measures it).
+
 The `stm32l496` is that second machine (below): a Coldcard Mk3's bootloader
 configures the firewall around its call gate, so for that part the fence is
 not optional.
