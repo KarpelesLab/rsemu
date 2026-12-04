@@ -954,6 +954,26 @@ impl Shared {
         // up the stack. The access still has to be answered, and answering it
         // from where the controller stands is the only defined thing to do.
         let _ = handle.sync(kind);
+        if attrs.debug {
+            return;
+        }
+        // On a crystal another runnable also drives — the DMA beside the
+        // core, as soon as one of its channels is enabled — the scheduler
+        // gives catch-up no live view and the controller stands where the
+        // round began (`Scheduler::arm_live_cursors`, *Not on a shared
+        // crystal*). A `DR` or `CR1` write then started its START
+        // condition or byte at the round's start rather than at the
+        // instruction that made it, so every SCL half period after it was
+        // early by however far into the round the core had got. So the access is applied where
+        // the accessor stands (`LazyHandle::writer_tick`): the edges that
+        // fall before that tick happen, and what this access starts, starts
+        // there. What that concedes is the rule's reason — the other
+        // runnable could meet this controller a little in its future — and
+        // it is the concession `st.usart` and `stm32.spi` make on the same
+        // boards for the same reason.
+        if let Some(at) = handle.writer_tick(attrs.requester.0) {
+            self.advance_to(at);
+        }
     }
 
     /// Re-drive both interrupt outputs from the flags.
@@ -2207,6 +2227,10 @@ impl Device for Stm32I2c {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access can be placed where its maker stands
+        // (`Shared::sync`), and so that the scheduler may end a round at an
+        // edge this controller arms mid-round (`LazySlot::places_writes_for`).
+        handle.read_at_readers();
         *self.shared.lazy.lock() = Some(handle);
     }
 }
