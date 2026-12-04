@@ -617,3 +617,174 @@ fn the_otp_area_programs_through_the_flash_interface() {
     run_ms(&mut m, 1);
     assert_eq!(rd(&m, 0x1FFF_7800), 0x5A5A_1234);
 }
+
+// ---------------------------------------------------------------------------
+// The flash stall (RM0033 §2.3, RM0090 §3.5)
+// ---------------------------------------------------------------------------
+
+/// The program time the stall tests give `eflash`, in HCLK ticks: long
+/// enough that no instruction sequence below could hide it.
+const PROGRAM_TIME: u32 = 4000;
+
+/// The board with `eflash` given `extra` properties, running `image`.
+fn boot_with_flash(image: &[u8], extra: &str) -> Machine {
+    let entry = catalog::machine(BOARD).expect("this build ships the board");
+    let anchor = "    size    = flash\n    image   = \"firmware\"\n";
+    assert!(
+        entry.source.contains(anchor),
+        "eflash moved in the machine file"
+    );
+    let source = entry
+        .source
+        .replacen(anchor, &format!("{anchor}{extra}\n"), 1);
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options.realize.media.insert("firmware", image.to_vec());
+    let registry = catalog::registry().expect("a registry");
+    rsemu::machine::build(entry.name, &source, &registry, &options)
+        .unwrap_or_else(|e| panic!("{BOARD} does not realize: {e}"))
+}
+
+/// `MOVW Rd, #imm16` then `MOVT Rd, #imm16` (DDI 0403 A7.7.76, A7.7.79,
+/// encoding T3 and T1): a 32-bit constant into a register.
+fn mov32(code: &mut Vec<u16>, d: u16, value: u32) {
+    for (half, top) in [(value as u16, 0), ((value >> 16) as u16, 0x0080)] {
+        let i = (half >> 11) & 1;
+        let imm4 = (half >> 12) & 0xf;
+        let imm3 = (half >> 8) & 7;
+        let imm8 = half & 0xff;
+        code.push(0xf240 | top | (i << 10) | imm4);
+        code.push((imm3 << 12) | (d << 8) | imm8);
+    }
+}
+
+/// `STR Rt, [Rn, #imm]` and `LDR Rt, [Rn, #imm]`, encoding T1 (A7.7.158,
+/// A7.7.42): low registers, a word offset under 128.
+const fn str_imm(t: u16, n: u16, imm: u16) -> u16 {
+    0x6000 | ((imm / 4) << 6) | (n << 3) | t
+}
+const fn ldr_imm(t: u16, n: u16, imm: u16) -> u16 {
+    0x6800 | ((imm / 4) << 6) | (n << 3) | t
+}
+
+/// The vector table, `code` at `0x0800_0008`, and the rest of sector 0.
+fn image_of(code: &[u16]) -> Vec<u8> {
+    let mut image = IDLE[..8].to_vec();
+    for half in code {
+        image.extend_from_slice(&half.to_le_bytes());
+    }
+    image
+}
+
+const FLASH_KEYR: u32 = 0x4002_3C04;
+const FLASH_SR: u64 = 0x4002_3C0C;
+const FLASH_CR: u32 = 0x4002_3C10;
+/// Where the firmware leaves what it measured.
+const RESULTS: u32 = 0x2000_0000;
+
+/// Unlock the interface and enable `DWT_CYCCNT`; `r0` = `FLASH_KEYR`, `r2` =
+/// `DWT_CTRL` afterwards.
+fn prologue(code: &mut Vec<u16>) {
+    mov32(code, 0, FLASH_KEYR);
+    mov32(code, 1, 0x4567_0123);
+    code.push(str_imm(1, 0, 0));
+    mov32(code, 1, 0xCDEF_89AB);
+    code.push(str_imm(1, 0, 0));
+    // `DEMCR.TRCENA` (DDI 0403 C1.6.5), then `DWT_CTRL.CYCCNTENA`.
+    mov32(code, 2, 0xE000_EDFC);
+    mov32(code, 3, 1 << 24);
+    code.push(str_imm(3, 2, 0));
+    mov32(code, 2, 0xE000_1000);
+    code.push(0x2301); // movs r3, #1
+    code.push(str_imm(3, 2, 0));
+}
+
+#[test]
+fn a_word_programmed_and_the_next_stored_at_once_both_land_and_the_core_waits() {
+    // What Trezor One 1.6.2–1.9.3 do: `PG`, a word, the next word without
+    // polling `BSY`, then read back. The second store is an access to the
+    // flash while the first program runs, so it stalls until that program
+    // ends (RM0033 §2.3) — the core's cycle count says so — and then
+    // programs, with no `PGSERR`.
+    let mut code = Vec::new();
+    prologue(&mut code);
+    mov32(&mut code, 1, 1 | 0b10 << 8); // PG, PSIZE x32
+    mov32(&mut code, 0, FLASH_CR);
+    code.push(str_imm(1, 0, 0));
+    mov32(&mut code, 4, 0x0800_4000);
+    mov32(&mut code, 5, 0x1234_5678);
+    mov32(&mut code, 6, 0x9ABC_DEF0);
+    code.push(ldr_imm(7, 2, 4)); // CYCCNT before
+    code.push(str_imm(5, 4, 0));
+    code.push(str_imm(6, 4, 4));
+    code.push(ldr_imm(1, 4, 0)); // read back at once
+    code.push(ldr_imm(3, 2, 4)); // CYCCNT after
+    mov32(&mut code, 6, RESULTS);
+    code.push(str_imm(7, 6, 0));
+    code.push(str_imm(3, 6, 4));
+    code.push(str_imm(1, 6, 8));
+    code.push(0xe7fe); // b .
+
+    let mut m = boot_with_flash(
+        &image_of(&code),
+        &format!("    program-time = {PROGRAM_TIME}"),
+    );
+    run_ms(&mut m, 2);
+    let before = rd(&m, u64::from(RESULTS));
+    let after = rd(&m, u64::from(RESULTS) + 4);
+    assert_eq!(rd(&m, u64::from(RESULTS) + 8), 0x1234_5678, "the read-back");
+    assert!(
+        after.wrapping_sub(before) & 0xffff_ffff >= u64::from(PROGRAM_TIME),
+        "the core did not wait for the first program: {} cycles",
+        after.wrapping_sub(before) & 0xffff_ffff
+    );
+    assert_eq!(rd(&m, 0x0800_4000), 0x1234_5678);
+    assert_eq!(rd(&m, 0x0800_4004), 0x9ABC_DEF0);
+    let sr = rd(&m, FLASH_SR);
+    assert_eq!(sr & 0xf3, 0x01, "EOP and no error: SR = {sr:#x}");
+}
+
+#[test]
+fn a_guarded_read_of_a_sector_being_erased_waits_and_sees_it_erased() {
+    // With a read side the device sees (`read-guard`), a load from the sector
+    // under erase is held until the erase ends, and reads ones.
+    const ERASE_TIME: u32 = 20_000;
+    let mut code = Vec::new();
+    prologue(&mut code);
+    mov32(&mut code, 4, 0x0800_4000);
+    mov32(&mut code, 0, FLASH_CR);
+    // SER, SNB = 1, PSIZE x32, then STRT.
+    mov32(&mut code, 1, 1 << 1 | 1 << 3 | 0b10 << 8);
+    code.push(str_imm(1, 0, 0));
+    mov32(&mut code, 1, 1 << 16 | 1 << 1 | 1 << 3 | 0b10 << 8);
+    code.push(ldr_imm(7, 2, 4)); // CYCCNT before
+    code.push(str_imm(1, 0, 0));
+    code.push(ldr_imm(1, 4, 0)); // a load from the sector
+    code.push(ldr_imm(3, 2, 4)); // CYCCNT after
+    mov32(&mut code, 6, RESULTS);
+    code.push(str_imm(7, 6, 0));
+    code.push(str_imm(3, 6, 4));
+    code.push(str_imm(1, 6, 8));
+    code.push(0xe7fe); // b .
+
+    let mut image = image_of(&code);
+    image.resize(0x4000, 0xff);
+    image.extend_from_slice(&[0u8; 16]);
+    let mut m = boot_with_flash(
+        &image,
+        &format!("    read-guard = true\n    erase-time = {ERASE_TIME}"),
+    );
+    run_ms(&mut m, 2);
+    let before = rd(&m, u64::from(RESULTS));
+    let after = rd(&m, u64::from(RESULTS) + 4);
+    assert_eq!(
+        rd(&m, u64::from(RESULTS) + 8),
+        0xffff_ffff,
+        "post-erase content"
+    );
+    assert!(
+        after.wrapping_sub(before) & 0xffff_ffff >= u64::from(ERASE_TIME),
+        "the load did not wait for the erase: {} cycles",
+        after.wrapping_sub(before) & 0xffff_ffff
+    );
+    assert_eq!(rd(&m, FLASH_SR) & 0xf3, 0x01);
+}

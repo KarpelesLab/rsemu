@@ -3211,3 +3211,128 @@ fn a_snapshot_carries_an_otp_program_that_had_not_finished() {
         0x0000_ffffu32.to_le_bytes()
     );
 }
+
+// ---------------------------------------------------------------------------
+// The F2/F4 bus stall (RM0090 §3.5, RM0033 §2.3)
+// ---------------------------------------------------------------------------
+
+/// An F4 with `PG` and `PSIZE` = x32 set, as a driver leaves it to program
+/// words.
+fn f4_programming(flash: &Flash) {
+    unlock(flash);
+    flash.poke(F4_CR, CR_PG | (0b10 << 8)).unwrap();
+}
+
+#[test]
+fn an_f4_word_reads_back_programmed_the_moment_its_store_is_taken() {
+    // "Read operations are processed correctly once the program operation
+    // has completed": a read the store serves cannot be held, so it has to
+    // see what the held read would have.
+    let flash = f4();
+    f4_programming(&flash);
+    flash.store(0x4000, &0x1234_5678u32.to_le_bytes()).unwrap();
+    assert_eq!(sr(&flash) & SR_BSY, SR_BSY, "the program still runs");
+    assert_eq!(word(&flash, 0x4000), 0x1234_5678);
+    settle(&flash);
+    assert_eq!(
+        word(&flash, 0x4000),
+        0x1234_5678,
+        "completing changes nothing"
+    );
+    assert_eq!(sr(&flash) & (SR_EOP | F4_ERRORS), SR_EOP);
+}
+
+#[test]
+fn a_second_f4_store_while_busy_waits_for_the_first_instead_of_pgserr() {
+    let flash = f4();
+    f4_programming(&flash);
+    flash.store(0x4000, &0x1234_5678u32.to_le_bytes()).unwrap();
+    assert_eq!(sr(&flash) & SR_BSY, SR_BSY);
+    // No `BSY` poll in between, as Trezor One 1.6.2–1.9.3 store.
+    flash.store(0x4004, &0x9abc_def0u32.to_le_bytes()).unwrap();
+    assert_eq!(sr(&flash) & SR_PGSERR, 0, "the store waited, not failed");
+    assert_eq!(
+        sr(&flash) & (SR_EOP | SR_BSY),
+        SR_EOP | SR_BSY,
+        "the first program ended at the second store, which now runs"
+    );
+    settle(&flash);
+    assert_eq!(word(&flash, 0x4000), 0x1234_5678);
+    assert_eq!(word(&flash, 0x4004), 0x9abc_def0);
+    assert_eq!(sr(&flash) & F4_ERRORS, 0);
+}
+
+#[test]
+fn the_second_program_runs_its_whole_time_from_the_end_of_the_first() {
+    // The second store's operation begins where the stall ends, so it costs
+    // its own `program-time` after the first one's, not alongside it.
+    let flash = f4();
+    f4_programming(&flash);
+    let t0 = Device::current_tick(&flash);
+    flash.store(0x4000, &0u32.to_le_bytes()).unwrap();
+    let first = Device::next_event_tick(&flash).expect("a deadline");
+    assert_eq!(first, t0 + DEFAULT_PROGRAM_TIME);
+    flash.store(0x4004, &0u32.to_le_bytes()).unwrap();
+    assert_eq!(
+        Device::next_event_tick(&flash),
+        Some(first + DEFAULT_PROGRAM_TIME)
+    );
+}
+
+#[test]
+fn an_f4_sector_reads_erased_while_its_erase_still_runs() {
+    let flash = f4();
+    flash.load_image(0x4000, &alloc::vec![0u8; 0x4000]).unwrap();
+    unlock(&flash);
+    flash.poke(F4_CR, F4_CR_SER | (1 << 3) | CR_STRT).unwrap();
+    assert_eq!(sr(&flash) & SR_BSY, SR_BSY);
+    assert!(flash.contents()[0x4000..0x8000].iter().all(|&b| b == 0xff));
+    assert!(
+        flash.contents()[0x8000..0x8010].iter().all(|&b| b == 0xff),
+        "and nothing past the sector, which was erased to begin with"
+    );
+}
+
+#[test]
+fn a_guarded_f4_read_during_an_operation_completes_it_and_a_debug_read_does_not() {
+    let props = Props::new()
+        .with("variant", Value::Str(String::from("f4")))
+        .with("size", Value::Uint(F4_SIZE))
+        .with("read-guard", Value::Bool(true));
+    let flash = Flash::new(&props).expect("a guarded F4");
+    assert_eq!(read_child(&flash), "flash.guarded");
+    let space = mapped(&flash);
+    unlock(&flash);
+    flash.poke(F4_CR, F4_CR_SER | (1 << 3) | CR_STRT).unwrap();
+
+    // A debugger looks: it reads the cells and moves nothing.
+    assert_eq!(
+        space
+            .read(0x0800_4000, Width::U32, MemAttrs::DEBUG)
+            .unwrap(),
+        0xffff_ffff
+    );
+    assert_eq!(sr(&flash) & SR_BSY, SR_BSY, "a debug read never waits");
+
+    // A fetch is held until the erase is over, and so ends it.
+    assert_eq!(
+        space.read(0x0800_4000, Width::U16, fetch()).unwrap(),
+        0xffff
+    );
+    assert_eq!(sr(&flash) & (SR_BSY | SR_EOP), SR_EOP);
+    assert_eq!(Device::next_event_tick(&flash), None);
+}
+
+#[test]
+fn an_l4_store_while_busy_is_still_a_sequence_error() {
+    // The stall is the F2/F4's. The L4 keeps its documented behaviour.
+    let flash = l4();
+    unlock(&flash);
+    let cr = cr(&flash);
+    flash.poke(cr, flash.peek(cr) | 1).unwrap();
+    flash.store(0x100, &0u32.to_le_bytes()).unwrap();
+    flash.store(0x104, &0u32.to_le_bytes()).unwrap();
+    assert_eq!(sr(&flash) & SR_BSY, SR_BSY);
+    flash.store(0x108, &0u32.to_le_bytes()).unwrap();
+    assert_eq!(sr(&flash) & SR_PGSERR, SR_PGSERR);
+}

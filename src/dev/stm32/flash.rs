@@ -268,9 +268,12 @@
 //!   boot from RAM and the bootloader belongs to the debug and boot plumbing,
 //!   not to this register block.
 //! * **ECC.** `ECCR` reads as its reset value; nothing injects a correction.
-//! * **Bus stalling during an operation.** A real part stalls a fetch from the
-//!   bank being erased. Here the array stays readable and only `SR.BSY` says
-//!   an operation is running, which is what firmware polls.
+//! * **Bus stalling during an operation, except on the F2/F4.** A real part
+//!   stalls a fetch from the bank being erased. On the L4, L4+, U5, WB and C0
+//!   the array stays readable and only `SR.BSY` says an operation is running,
+//!   which is what firmware polls. The F2/F4 *is* modelled — see "Time" —
+//!   because its manuals make the stall part of the programming model and
+//!   firmware depends on it.
 //! * **`FSTPG` row timing.** Fast programming is accepted and behaves as
 //!   ordinary double-word programming, so `MISERR` and `FASTERR` never set.
 //! * **Write-back to a host file.** The array's contents are in the snapshot,
@@ -439,6 +442,39 @@
 //! measuring how long a real sector erase takes — and a board that wants the
 //! datasheet's figures writes `program-time`, `erase-time` and
 //! `mass-erase-time`.
+//!
+//! ## The F2/F4 stall
+//!
+//! RM0090 §3.5 (RM0033 §2.3 on the F2): "any attempt to read the Flash memory
+//! … while it is being written or erased, causes the bus to stall. Read
+//! operations are processed correctly once the program operation has
+//! completed." A driver may therefore program a word and read it straight
+//! back, or store the next word without polling `BSY`, and both work on
+//! silicon — Trezor Model One firmware 1.6.2 to 1.9.3 writes its storage that
+//! way. So on `variant = "f4"` and `"f42x"`:
+//!
+//! * **An access this device sees** — a store into the array or the OTP
+//!   area, and a read or fetch of the array on a part with a guarded read
+//!   side — made while an operation runs completes that operation at the
+//!   access and **stalls the requester** for the time that was left, through
+//!   the core's per-access cycle accounting
+//!   ([`LazyHandle::stall_requester`]). The store then programs as usual;
+//!   `PGSERR` stays what RM0090 §3.9.5 says it is.
+//! * **The option-byte areas are left as they were**: a read during an
+//!   `OPTSTRT` sees the bytes before it, and a store while `BSY` is set is
+//!   `PGSERR`. Option programming is its own sequence, driven from `OPTCR`,
+//!   and no firmware seen so far depends on a stall there.
+//! * **A read the store serves** — the unguarded array and OTP, which never
+//!   reach this device, as "What the read side costs" explains — cannot be
+//!   held. It sees the right *data* all the same: on these parts the cells
+//!   take their new values when the operation starts, which is all a stalled
+//!   read could ever have returned. What it does not cost is the wait, so
+//!   code that loads from the array straight after a program runs on while
+//!   `BSY` is still set; firmware that polls `BSY` sees it as before.
+//!
+//! A register access never stalls — the interface answers while the array is
+//! busy, which is how `BSY` is polled — and a debug access neither stalls nor
+//! completes anything.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -1638,10 +1674,83 @@ impl Shared {
         self.refresh_irq();
     }
 
+    /// F2/F4: an access to the flash memory while an operation runs waits
+    /// for it, and the wait is the requester's.
+    ///
+    /// RM0090 §3.5 (RM0033 §2.3 on the F2): "any attempt to read the Flash
+    /// memory … while it is being written or erased, causes the bus to stall.
+    /// Read operations are processed correctly once the program operation has
+    /// completed. This means that code or data fetches cannot be performed
+    /// while a write/erase operation is ongoing." So the operation completes
+    /// here, at the access, as it would have at its deadline, and the
+    /// requester is charged the remaining time through
+    /// [`LazyHandle::stall_requester`] — what it would have spent with its
+    /// bus stalled. A program store after the wait finds `BSY` clear and
+    /// programs, which is why a driver that stores the next word without
+    /// polling `BSY` works on silicon; `PGSERR` is left to what §3.9.5 says
+    /// it is for.
+    ///
+    /// Returns the tick the operation would have ended at, which is where the
+    /// requester's own access begins, or `None` when nothing was running. A
+    /// debug access never waits: it reads the cells, which are already the
+    /// operation's result ([`Shared::start_at`]), and moves nothing. The
+    /// other variants keep their documented behaviour (see "What is not
+    /// modelled").
+    ///
+    /// Called with no lock held, after [`Shared::sync`].
+    fn stall_for_operation(&self, attrs: MemAttrs) -> Option<u64> {
+        if attrs.debug || !self.variant.is_f4() {
+            return None;
+        }
+        let until = {
+            let mut state = self.state.lock();
+            if state.busy_at == NO_DEADLINE || state.pending == Pending::None {
+                return None;
+            }
+            let until = state.busy_at;
+            let pending = state.pending;
+            state.busy_at = NO_DEADLINE;
+            state.pending = Pending::None;
+            self.complete(&mut state, pending);
+            self.republish(&state);
+            until
+        };
+        self.refresh_irq();
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            // An access nobody can be charged for — no scheduler, an
+            // anonymous master — still waits; it just costs nothing.
+            let _ = handle.stall_requester(attrs.requester.0, until);
+        }
+        Some(until)
+    }
+
     /// Apply a finished operation to the array and raise `EOP`.
     fn complete(&self, state: &mut State, pending: Pending) {
         match pending {
             Pending::None => return,
+            Pending::Option => self.commit_options(state),
+            cells => self.land(cells),
+        }
+        let sr = self.sr_offset();
+        *state.word_mut(sr) &= !SR_BSY;
+        // On a U5 "this bit is set only if the end of operation interrupts
+        // are enabled (EOPIE = 1)" (RM0456 §7.9, `FLASH_NSSR`), and RM0434
+        // §3.10.4 says the same of the WB's `FLASH_SR`.
+        // And RM0490 §4.7.4 of the C0's.
+        let eop_needs_ie = self.variant.is_u5() || self.variant.is_one_bank();
+        if !eop_needs_ie || state.word(self.cr_offset()) & CR_EOPIE != 0 {
+            *state.word_mut(sr) |= SR_EOP;
+        }
+    }
+
+    /// What an erase or a program does to the cells. Idempotent — an erase
+    /// fills with ones, a program ANDs — which is what lets the F2/F4 apply it
+    /// when the operation starts and again when it completes
+    /// ([`Shared::start_at`]).
+    fn land(&self, pending: Pending) {
+        match pending {
+            Pending::None | Pending::Option => {}
             Pending::Erase { offset, len } => {
                 // An erased cell reads all ones; that is the whole reason a
                 // program can only clear bits.
@@ -1674,17 +1783,6 @@ impl Shared {
                     let _ = otp.write_at(offset, &cells[..len]);
                 }
             }
-            Pending::Option => self.commit_options(state),
-        }
-        let sr = self.sr_offset();
-        *state.word_mut(sr) &= !SR_BSY;
-        // On a U5 "this bit is set only if the end of operation interrupts
-        // are enabled (EOPIE = 1)" (RM0456 §7.9, `FLASH_NSSR`), and RM0434
-        // §3.10.4 says the same of the WB's `FLASH_SR`.
-        // And RM0490 §4.7.4 of the C0's.
-        let eop_needs_ie = self.variant.is_u5() || self.variant.is_one_bank();
-        if !eop_needs_ie || state.word(self.cr_offset()) & CR_EOPIE != 0 {
-            *state.word_mut(sr) |= SR_EOP;
         }
     }
 
@@ -1927,6 +2025,16 @@ impl Shared {
     /// two relaxed loads and without the state lock, because this is an
     /// instruction fetch on a Cortex-M board.
     fn read_array(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        if !attrs.debug
+            && self.variant.is_f4()
+            && self.next_event.load(Ordering::Relaxed) != u64::MAX
+        {
+            // A guarded F2/F4 sees its reads, so a read (or a fetch) during
+            // an operation stalls for the rest of it (RM0090 §3.5). One
+            // relaxed load when nothing is running.
+            self.sync(attrs);
+            self.stall_for_operation(attrs);
+        }
         if self.secure_hit(offset, dst.len() as u64) {
             // CPU2's secure area. "The debugger has no access to … the secure
             // … memory areas", and "any CPU1 access to a CPU2 security area
@@ -2367,11 +2475,16 @@ impl Shared {
             return Err(BusError::BadAccess);
         }
         self.sync(attrs);
+        // A store into the array is an access to the flash memory too: on an
+        // F2/F4 it waits out a running operation rather than taking `PGSERR`
+        // for it.
+        let from = self.stall_for_operation(attrs);
         let result = {
             let mut state = self.state.lock();
             let result = match self.variant {
                 Variant::F4 => {
-                    self.program_f4(&mut state, offset, src);
+                    let from = from.unwrap_or(state.tick);
+                    self.program_f4(&mut state, offset, src, from);
                     Ok(())
                 }
                 Variant::U5 => {
@@ -2475,7 +2588,7 @@ impl Shared {
     }
 
     /// RM0090 §3.6.2: parallelism is `CR.PSIZE` and a program only clears bits.
-    fn program_f4(&self, state: &mut State, offset: u64, src: &[u8]) {
+    fn program_f4(&self, state: &mut State, offset: u64, src: &[u8], from: u64) {
         if !self.unlocked(state) || state.word(F4_CR) & CR_PG == 0 || self.busy(state) {
             // "PGSERR … set when a write access to the Flash memory is
             // performed by the code while the control register has not been
@@ -2504,7 +2617,7 @@ impl Shared {
         }
         let mut bytes = [0u8; PROGRAM_MAX];
         bytes[..src.len()].copy_from_slice(src);
-        self.start(
+        self.start_at(
             state,
             Pending::Program {
                 offset,
@@ -2512,6 +2625,7 @@ impl Shared {
                 len: src.len() as u8,
             },
             self.program_time,
+            from,
         );
     }
 
@@ -2542,16 +2656,26 @@ impl Shared {
             return otp.write_at(offset, src);
         }
         self.sync(attrs);
+        // The OTP area is flash memory as well, behind the same interface.
+        let from = self.stall_for_operation(attrs);
         {
             let mut state = self.state.lock();
-            self.program_otp_f4(&mut state, otp, offset, src);
+            let from = from.unwrap_or(state.tick);
+            self.program_otp_f4(&mut state, otp, offset, src, from);
             self.republish(&state);
         }
         self.refresh_irq();
         Ok(())
     }
 
-    fn program_otp_f4(&self, state: &mut State, otp: &RamStore, offset: u64, src: &[u8]) {
+    fn program_otp_f4(
+        &self,
+        state: &mut State,
+        otp: &RamStore,
+        offset: u64,
+        src: &[u8],
+        from: u64,
+    ) {
         if !self.unlocked(state) || state.word(F4_CR) & CR_PG == 0 || self.busy(state) {
             self.fail(state, SR_PGSERR);
             return;
@@ -2572,7 +2696,7 @@ impl Shared {
         }
         let mut bytes = [0u8; LEGACY_PROGRAM_BYTES];
         bytes[..src.len()].copy_from_slice(src);
-        self.start(
+        self.start_at(
             state,
             Pending::ProgramOtp {
                 offset,
@@ -2580,6 +2704,7 @@ impl Shared {
                 len: src.len() as u8,
             },
             self.program_time,
+            from,
         );
     }
 
@@ -2859,6 +2984,26 @@ impl Shared {
 
     /// Set `BSY` and arm the deadline.
     fn start(&self, state: &mut State, pending: Pending, ticks: u64) {
+        let from = state.tick;
+        self.start_at(state, pending, ticks, from);
+    }
+
+    /// [`Shared::start`], for an operation that begins at tick `from` rather
+    /// than where the device stands: the end of the stall the access that
+    /// starts it waited out ([`Shared::stall_for_operation`]).
+    ///
+    /// On the F2/F4 the cells change **now**. RM0090 §3.5 (RM0033 §2.3):
+    /// "any attempt to read the Flash memory … while it is being written or
+    /// erased, causes the bus to stall. Read operations are processed
+    /// correctly once the program operation has completed." So no access ever
+    /// sees the cells in between, and an array read that never reaches this
+    /// device — the store serves it, see "What the read side costs" — must
+    /// already get what the stalled read would have got. The completion
+    /// applies the operation again, which changes nothing ([`Shared::land`]).
+    fn start_at(&self, state: &mut State, pending: Pending, ticks: u64, from: u64) {
+        if self.variant.is_f4() {
+            self.land(pending);
+        }
         let sr = self.sr_offset();
         *state.word_mut(sr) |= SR_BSY;
         state.pending = pending;
@@ -2870,7 +3015,7 @@ impl Shared {
             state.busy_at = NO_DEADLINE;
             return;
         }
-        state.busy_at = state.tick.saturating_add(ticks.max(1));
+        state.busy_at = from.max(state.tick).saturating_add(ticks.max(1));
     }
 
     /// WB: a `PES` bit moved. If neither is set any more, a suspended
