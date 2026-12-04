@@ -1685,3 +1685,80 @@ fn the_resets_line_resets_one_block_and_leaves_its_neighbours_running() {
     run(&pio0, 3);
     assert!(io.bank().pin_level(7) && irq0.is_high());
 }
+
+/// A square wave of half-period `half` on pin function 4 (the PWM's), for
+/// a waveform nobody observes.
+#[derive(Debug)]
+struct Square {
+    bank: Arc<crate::dev::rp2::pins::PinBank>,
+    function: Arc<crate::dev::rp2::pins::PinFunction>,
+    pins: u64,
+    half: u64,
+}
+
+impl crate::dev::rp2::pins::PinWave for Square {
+    fn wave(&self, tick: u64, pins: u64) -> Option<u64> {
+        let pins = pins & self.pins & self.function.selected();
+        if pins == 0 {
+            return None;
+        }
+        let high = (tick / self.half) % 2 == 1;
+        self.bank
+            .present(&self.function, pins, if high { pins } else { 0 }, pins);
+        Some((tick / self.half + 1) * self.half)
+    }
+}
+
+#[test]
+fn a_forced_instruction_sees_an_unobserved_waveform_on_its_own_cycle() {
+    let (dev, io) = on_pins(&[]);
+    let bank = io.bank();
+    let function = bank.function(4);
+    let wave = Arc::new(Square {
+        bank: Arc::clone(bank),
+        function: Arc::clone(&function),
+        pins: 1 << 10,
+        half: 100,
+    });
+    bank.wave_source(Arc::downgrade(&wave) as alloc::sync::Weak<dyn crate::dev::rp2::pins::PinWave>);
+    bank.set_live(&function, 1 << 10, 1 << 10);
+    mux(&io, 10, 4);
+    assert_eq!(bank.lazy_pins(), 1 << 10, "nobody observes it");
+    // IN_BASE = 10, IN_COUNT = 1; state machine 0 never enabled.
+    wr(&dev, sm_reg(0, SM_PINCTRL), 10 << 15);
+    wr(&dev, sm_reg(0, SM_SHIFTCTRL), 1);
+    let exec_at = |t: u64| {
+        Device::advance_to(&io, t);
+        Device::advance_to(&dev, t);
+        wr(&dev, sm_reg(0, SM_INSTR), u32::from(mov(X, 0, PINS)));
+        sm(&dev, 0).x
+    };
+    assert_eq!(exec_at(50), 0);
+    assert_eq!(exec_at(150), 1, "high from 100 to 200");
+    // Through the synchronisers the cycle 201 sees 199, and 202 sees 200.
+    assert_eq!(exec_at(201), 1);
+    assert_eq!(exec_at(202), 0);
+    // Bypassed, the cycle itself.
+    wr(&dev, INPUT_SYNC_BYPASS, 1 << 10);
+    assert_eq!(exec_at(300), 1);
+    assert_eq!(exec_at(399), 1);
+    assert_eq!(exec_at(400), 0);
+    // Nothing was scheduled for it.
+    assert_eq!(Device::next_event_tick(&io), None);
+}
+
+#[test]
+fn a_program_that_can_exec_anything_samples_every_pin() {
+    let dev = Pio::with_index(0);
+    load(&dev, &[out(O_EXEC, 16)]);
+    enable(&dev, 1);
+    assert_eq!(dev.window.group().state.lock().core.sampled_pins(), u32::MAX);
+    let dev = Pio::with_index(0);
+    load(&dev, &[mov(M_EXEC, 0, X)]);
+    enable(&dev, 1);
+    assert_eq!(dev.window.group().state.lock().core.sampled_pins(), u32::MAX);
+    // A stalled forced WAIT on GPIO 7, its state machine disabled.
+    let dev = Pio::with_index(0);
+    wr(&dev, sm_reg(0, SM_INSTR), u32::from(wait(1, W_GPIO, 7)));
+    assert_eq!(dev.window.group().state.lock().core.sampled_pins(), 1 << 7);
+}

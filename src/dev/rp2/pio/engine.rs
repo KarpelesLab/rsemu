@@ -464,6 +464,47 @@ impl Sm {
         (self.execctrl >> 24) & 0x1f
     }
 
+    /// The GPIOs `instr` samples on this state machine: the pin of a
+    /// `JMP PIN`, of a `WAIT` on a GPIO, a mapped pin or the jump pin, the
+    /// IN-mapped pins of an `IN PINS` or a `MOV` from `PINS`, through
+    /// `IN_BASE`, `IN_COUNT` and `JMP_PIN` — and every pin for an
+    /// `OUT EXEC` or a `MOV EXEC`, whose instruction could be any.
+    fn samples(&self, instr: u32) -> u32 {
+        let base = (self.pinctrl >> 15) & 0x1f;
+        let count = match self.shiftctrl & 0x1f {
+            0 => 32,
+            count => count,
+        };
+        // The first `bits` IN-mapped pins.
+        let mapped = |bits: u32| -> u32 {
+            let low = match bits.min(count) {
+                32 => u32::MAX,
+                bits => (1u32 << bits) - 1,
+            };
+            low.rotate_left(base)
+        };
+        let index = instr & 0x1f;
+        match instr >> 13 {
+            // JMP PIN.
+            0b000 if (instr >> 5) & 7 == 0b110 => 1 << self.jmp_pin(),
+            // WAIT GPIO, PIN, JMPPIN.
+            0b001 => match (instr >> 5) & 3 {
+                0b00 => 1 << index,
+                0b01 => 1u32.rotate_left(base + index),
+                0b11 => 1u32.rotate_left(self.jmp_pin() + (index & 3)),
+                _ => 0,
+            },
+            // IN PINS, n.
+            0b010 if (instr >> 5) & 7 == 0 => mapped(if index == 0 { 32 } else { index }),
+            // OUT EXEC.
+            0b011 if (instr >> 5) & 7 == 0b111 => u32::MAX,
+            // MOV EXEC, then MOV dst, PINS.
+            0b101 if (instr >> 5) & 7 == 0b100 => u32::MAX,
+            0b101 if instr & 7 == 0 => mapped(32),
+            _ => 0,
+        }
+    }
+
     /// An `OUT`/`SET`/`MOV` to the pins or the directions.
     fn pin_write(&mut self, fx: &mut Fx, dirs: bool, write: (u32, u32)) {
         if dirs {
@@ -1137,6 +1178,10 @@ pub(super) struct Core {
     /// Configuration, as `visible` is: derived from ACCESSCTRL, not state.
     pub(super) ns: [bool; BLOCKS],
     pub(super) ns_pins: u32,
+    /// What the next forced instruction sees on some pins instead of the
+    /// synchronisers' output, as `(pins, levels)`
+    /// ([`Core::see_for_exec`]). Empty between writes; never saved.
+    exec_view: (u32, u32),
 }
 
 impl Core {
@@ -1152,6 +1197,7 @@ impl Core {
             watched: [0b11; BLOCKS],
             ns: [false; BLOCKS],
             ns_pins: 0,
+            exec_view: (0, 0),
         }
     }
 
@@ -1212,60 +1258,56 @@ impl Core {
     /// `IN PINS` or a `MOV` from `PINS` anywhere in its block's instruction
     /// memory, through that state machine's `IN_BASE`, `IN_COUNT` and
     /// `JMP_PIN`. A superset — the whole memory is read for each enabled
-    /// state machine, since nothing says which words are whose — and it
-    /// misses only an instruction that arrives by `OUT EXEC`/`MOV EXEC` or
-    /// through `SMx_INSTR`, which samples the pins as they were last told.
+    /// state machine, since nothing says which words are whose.
+    ///
+    /// An instruction that is not in the memory is covered too. A program
+    /// with an `OUT EXEC` or a `MOV EXEC` can run any instruction at all, so
+    /// its state machine samples every pin; and an instruction held in a
+    /// state machine's latch — written to `SMx_INSTR` and stalled, or put
+    /// there by an `EXEC` — samples what it names, enabled or not. (One
+    /// written to `SMx_INSTR` that completes at once is given its pins at
+    /// the instant it runs: [`Core::instr_samples`].)
     ///
     /// These are the pins whose edges the group has to be given one by one
     /// ([`PinClient::observed`](crate::dev::rp2::pins::PinClient::observed)).
     pub(super) fn sampled_pins(&self) -> u32 {
         let mut pins = 0u32;
         for block in &self.blocks {
-            if !block.present || block.enable == 0 {
+            if !block.present {
                 continue;
             }
             for (n, sm) in block.sm.iter().enumerate() {
+                if sm.latch_kind != LATCH_NONE {
+                    pins |= sm.samples(u32::from(sm.latch));
+                }
                 if block.enable & (1 << n) == 0 {
                     continue;
                 }
-                let base = (sm.pinctrl >> 15) & 0x1f;
-                let count = match sm.shiftctrl & 0x1f {
-                    0 => 32,
-                    count => count,
-                };
-                // The first `bits` IN-mapped pins.
-                let mapped = |bits: u32| -> u32 {
-                    let low = match bits.min(count) {
-                        32 => u32::MAX,
-                        bits => (1u32 << bits) - 1,
-                    };
-                    low.rotate_left(base)
-                };
                 for instr in block.instr {
-                    let instr = u32::from(instr);
-                    let index = instr & 0x1f;
-                    match instr >> 13 {
-                        // JMP PIN.
-                        0b000 if (instr >> 5) & 7 == 0b110 => pins |= 1 << sm.jmp_pin(),
-                        // WAIT GPIO, PIN, JMPPIN.
-                        0b001 => match (instr >> 5) & 3 {
-                            0b00 => pins |= 1 << index,
-                            0b01 => pins |= 1u32.rotate_left(base + index),
-                            0b11 => pins |= 1u32.rotate_left(sm.jmp_pin() + (index & 3)),
-                            _ => {}
-                        },
-                        // IN PINS, n.
-                        0b010 if (instr >> 5) & 7 == 0 => {
-                            pins |= mapped(if index == 0 { 32 } else { index });
-                        }
-                        // MOV dst, PINS.
-                        0b101 if instr & 7 == 0 => pins |= mapped(32),
-                        _ => {}
-                    }
+                    pins |= sm.samples(u32::from(instr));
                 }
             }
         }
         pins
+    }
+
+    /// The GPIOs instruction `instr` samples when state machine `n` of
+    /// block `b` executes it (see [`Sm::samples`]).
+    pub(super) fn instr_samples(&self, b: usize, n: usize, instr: u32) -> u32 {
+        self.blocks[b].sm[n].samples(instr)
+    }
+
+    /// Block `b`'s `INPUT_SYNC_BYPASS`.
+    pub(super) fn bypass(&self, b: usize) -> u32 {
+        self.blocks[b].bypass
+    }
+
+    /// What the next instruction forced through `SMx_INSTR` sees on the
+    /// pins in `mask`, in place of what the synchronisers last delivered:
+    /// the level of a waveform nobody observes at the instant it executes.
+    /// Consumed by that instruction.
+    pub(super) fn see_for_exec(&mut self, mask: u32, levels: u32) {
+        self.exec_view = (mask, levels & mask);
     }
 
     // -- inputs -------------------------------------------------------------
@@ -1828,10 +1870,12 @@ impl Core {
                 0
             }
         });
-        let cx = Cx {
-            pins: self.pins_of(b),
-            irq,
-        };
+        let (seen, levels) = core::mem::take(&mut self.exec_view);
+        let mut pins = (self.pins_of(b) & !seen) | levels;
+        if self.ns[b] {
+            pins &= self.ns_pins;
+        }
+        let cx = Cx { pins, irq };
         let block = &mut self.blocks[b];
         let sm = &mut block.sm[n];
         // The interrupted instruction's own progress, to give back if the

@@ -199,9 +199,12 @@
 //!   (`Core::sampled_pins`): those are the pins on which another
 //!   peripheral's waveform — a PWM output, a UART's TX — is delivered edge
 //!   by edge, each on its own clk_sys cycle, while a state machine is
-//!   enabled ([`PinClient::observed`]). An instruction that reaches a state
-//!   machine by `OUT EXEC`, `MOV EXEC` or `SMx_INSTR` is not in the memory
-//!   to be read, and samples such a waveform as of its last delivered edge.
+//!   enabled ([`PinClient::observed`]). An instruction that is not in the
+//!   memory sees a waveform on its own cycle all the same: a program with
+//!   an `OUT EXEC` or `MOV EXEC` is taken to sample every pin, an
+//!   instruction held in a state machine's latch samples what it names,
+//!   and one written to `SMx_INSTR` reads the waveforms nobody observes at
+//!   the instant it executes, through the synchronisers.
 //! * A net that resolves itself and has no wire back into the pin
 //!   ([`pins`](super::pins)): the bank learns of its level only when asked,
 //!   so a state machine waiting on such a pin is not woken by it.
@@ -256,7 +259,8 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
 use crate::machine::{BindCtx, Instance};
 
 use engine::{
-    BLOCKS, Block, Core, LINE_IRQ, LINE_RX_DREQ, LINE_TX_DREQ, NEVER, Outputs, SMS, Stop, TXF0,
+    BLOCKS, Block, Core, LINE_IRQ, LINE_RX_DREQ, LINE_TX_DREQ, NEVER, Outputs, RXF0_PUTGET0,
+    SM_INSTR, SM_STRIDE, SM0_CLKDIV, SMS, Stop, TXF0,
 };
 
 const CLASS_NAME: &str = "rp.pio";
@@ -641,6 +645,11 @@ impl Group {
 
     fn write(&self, b: usize, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) {
         self.sync(attrs);
+        if (SM0_CLKDIV..RXF0_PUTGET0).contains(&offset)
+            && (offset - SM0_CLKDIV) % SM_STRIDE == SM_INSTR
+        {
+            self.view_for_exec(b, ((offset - SM0_CLKDIV) / SM_STRIDE) as usize, offset, wdata, op);
+        }
         let resampled = {
             let mut g = self.state.lock();
             g.core.write(b, offset, wdata, op);
@@ -654,6 +663,50 @@ impl Group {
             self.reobserve();
         }
         self.settle();
+    }
+
+    /// An instruction is about to be forced into state machine `n` of block
+    /// `b` through `SMx_INSTR`, on the cycle the group stands on: the pins
+    /// it samples that carry a waveform nobody observes are read at that
+    /// instant — two cycles back through the synchronisers, or on the cycle
+    /// itself for a bypassed pin (§11.5.6.3) — since the bank tells no one
+    /// their edges. Called with **no lock held**.
+    fn view_for_exec(&self, b: usize, n: usize, offset: u64, wdata: u32, op: AliasOp) {
+        let Some(bank) = self.io.lock().bank.clone() else {
+            return;
+        };
+        let lazy = bank.lazy_pins() as u32;
+        if lazy == 0 {
+            return;
+        }
+        let (tick, wanted, bypass) = {
+            let mut g = self.state.lock();
+            let instr = match op {
+                AliasOp::Write => wdata,
+                _ => op.apply(g.core.read(b, offset, false).0, wdata),
+            };
+            (
+                g.core.tick,
+                g.core.instr_samples(b, n, instr & 0xffff) & lazy,
+                g.core.bypass(b),
+            )
+        };
+        if wanted == 0 {
+            return;
+        }
+        let (mut seen, mut levels) = (0u32, 0u32);
+        for (at, mask) in [
+            (tick.saturating_sub(2), wanted & !bypass),
+            (tick, wanted & bypass),
+        ] {
+            if mask != 0
+                && let Some((pins, high)) = bank.lazy_inputs_at(at, u64::from(mask))
+            {
+                seen |= pins as u32;
+                levels |= high as u32;
+            }
+        }
+        self.state.lock().core.see_for_exec(seen, levels);
     }
 
     /// Put a block in slot `b`, with whatever wires `from` already has for
