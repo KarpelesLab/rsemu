@@ -159,10 +159,15 @@ def header_tz(name, p):
 #   silently; a fetch that breaks the rules is a bus error. Out of reset
 #   every SRAM block is Secure and privileged (§5.4.6), so the Secure image
 #   has to open what its Non-secure world uses.
-# * **Not modelled**: the TrustZone-aware peripherals' own Secure registers
-#   (GPIO, RCC, PWR, EXTI, the flash interface's SECKEYR/SECCR and watermarks)
-#   — they answer both worlds as on the TZEN = 0 part — and the watermark
-#   controllers' hold on the external memories and the backup SRAM.
+# * **The flash interface** has its Secure half (`tzen = true` on `st.flash`,
+#   RM0456 §7.5): SECKEYR, SECSR and SECCR beside the Non-secure set, each
+#   with its own keys, lock, flags and interrupt (FLASH_S_IRQn, 7), and the
+#   SECWMx watermarks — every page Secure from the factory — deciding which
+#   pages each set may program and erase.
+# * **Not modelled**: the other TrustZone-aware peripherals' own Secure
+#   registers (GPIO, RCC, PWR, EXTI) — they answer both worlds as on the
+#   TZEN = 0 part — and the watermark controllers' hold on the external
+#   memories and the backup SRAM.
 """
 
 
@@ -231,6 +236,8 @@ def body(name, p):
     w("    variant = \"u5\"")
     w("    size    = flash")
     w("    image   = \"firmware\"")
+    if tz:
+        w("    tzen    = true   # SECKEYR/SECSR/SECCR and the SECWM watermarks")
     w("  }")
     w("  object sram1 \"ram\" { size = 192K }")
     w("  object sram2 \"ram\" { size = 64K }")
@@ -480,6 +487,7 @@ def body(name, p):
     if p["hash"]:
         irqs.append(("hash.irq", 96, "HASH"))
     if tz:
+        irqs.append(("eflash.irq-s", 7, "FLASH_S"))
         irqs.append(("gtzcirq.out", 8, "GTZC"))
     irqs.sort(key=lambda t: t[1])
     for src, n, label in irqs:

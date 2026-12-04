@@ -43,10 +43,15 @@
 #   silently; a fetch that breaks the rules is a bus error. Out of reset
 #   every SRAM block is Secure and privileged (§5.4.6), so the Secure image
 #   has to open what its Non-secure world uses.
-# * **Not modelled**: the TrustZone-aware peripherals' own Secure registers
-#   (GPIO, RCC, PWR, EXTI, the flash interface's SECKEYR/SECCR and watermarks)
-#   — they answer both worlds as on the TZEN = 0 part — and the watermark
-#   controllers' hold on the external memories and the backup SRAM.
+# * **The flash interface** has its Secure half (`tzen = true` on `st.flash`,
+#   RM0456 §7.5): SECKEYR, SECSR and SECCR beside the Non-secure set, each
+#   with its own keys, lock, flags and interrupt (FLASH_S_IRQn, 7), and the
+#   SECWMx watermarks — every page Secure from the factory — deciding which
+#   pages each set may program and erase.
+# * **Not modelled**: the other TrustZone-aware peripherals' own Secure
+#   registers (GPIO, RCC, PWR, EXTI) — they answer both worlds as on the
+#   TZEN = 0 part — and the watermark controllers' hold on the external
+#   memories and the backup SRAM.
 
 machine "stm32u585-tz" {
   param console = "console"     # USART1 — the ST-LINK virtual COM port
@@ -105,6 +110,7 @@ machine "stm32u585-tz" {
     variant = "u5"
     size    = flash
     image   = "firmware"
+    tzen    = true   # SECKEYR/SECSR/SECCR and the SECWM watermarks
   }
   object sram1 "ram" { size = 192K }
   object sram2 "ram" { size = 64K }
@@ -323,6 +329,7 @@ machine "stm32u585-tz" {
   # ---------------------------------------------------------------------
   wire wwdg.ewi      -> cpu.irq0    # WWDG
   wire eflash.irq    -> cpu.irq6    # FLASH
+  wire eflash.irq-s  -> cpu.irq7    # FLASH_S
   wire gtzcirq.out   -> cpu.irq8    # GTZC
   wire rcc.irq       -> cpu.irq9    # RCC
   wire iwdg.irq      -> cpu.irq27   # IWDG (early wakeup)

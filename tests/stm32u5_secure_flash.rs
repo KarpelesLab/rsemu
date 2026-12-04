@@ -1,0 +1,118 @@
+//! The flash interface's Secure half on `stm32u585-tz`, end to end.
+//!
+//! One image, written for this test (`tests/fixtures/stm32u5/secure-flash.S`,
+//! GNU as 2.47 for `-mcpu=cortex-m33`; the bytes below are `objcopy -O
+//! binary -j <section>` of it), Secure and Non-secure halves in one flash:
+//!
+//! * the Secure half boots at `SECBOOTADD0` (`0x0C000000`), unlocks
+//!   `SECKEYR` — which leaves `NSCR` locked, its keys being its own — and
+//!   programs a quad-word into page 4 through `SECCR` and the Secure alias.
+//!   Every page is Secure out of the factory with `TZEN = 1` (RM0456 §7.5);
+//! * it then moves bank 1's watermark (`SECWM1R1`) to pages 0–7, so page 8
+//!   up is Non-secure, sets `SAU_CTRL.ALLNS` and `BLXNS`es to the
+//!   Non-secure half at `0x08020000`;
+//! * that unlocks `NSKEYR`, programs a quad-word into page 20 (Non-secure)
+//!   and stores into page 5 (still Secure), which the interface refuses with
+//!   `NSSR.WRPERR`.
+
+#![cfg(feature = "machine-stm32u585-tz")]
+
+use rsemu::core::clock::GlobalTime;
+use rsemu::core::space::MemAttrs;
+use rsemu::core::value::Width;
+use rsemu::machine::{Machine, catalog};
+
+/// `.s_text`, at `0x0C000100`.
+const S_TEXT: [u8; 160] = [
+    0x1a, 0x4c, 0x1b, 0x48, 0x1b, 0x49, 0xe1, 0x60, 0x1b, 0x49, 0xe1, 0x60, 0xa1, 0x6a, 0x01, 0x60,
+    0xe1, 0x6a, 0x41, 0x60, 0x01, 0x21, 0xe1, 0x62, 0x18, 0x4a, 0x19, 0x49, 0x11, 0x60, 0x19, 0x49,
+    0x51, 0x60, 0x19, 0x49, 0x91, 0x60, 0x19, 0x49, 0xd1, 0x60, 0x61, 0x6a, 0x11, 0xf4, 0x80, 0x3f,
+    0xfb, 0xd1, 0x81, 0x60, 0x4f, 0xf0, 0x00, 0x41, 0xe1, 0x62, 0x0e, 0x49, 0xa1, 0x60, 0x0e, 0x49,
+    0xa1, 0x60, 0x13, 0x49, 0x21, 0x61, 0x13, 0x49, 0x21, 0x61, 0x4f, 0xf4, 0xe0, 0x21, 0x21, 0x65,
+    0x4f, 0xf0, 0x40, 0x41, 0xa1, 0x62, 0x10, 0x4b, 0x02, 0x21, 0x19, 0x60, 0xbf, 0xf3, 0x4f, 0x8f,
+    0xbf, 0xf3, 0x6f, 0x8f, 0x0d, 0x49, 0x8c, 0x47, 0xfe, 0xe7, 0x00, 0x00, 0x00, 0x20, 0x02, 0x50,
+    0x00, 0x10, 0x00, 0x30, 0x23, 0x01, 0x67, 0x45, 0xab, 0x89, 0xef, 0xcd, 0x00, 0x80, 0x00, 0x0c,
+    0x01, 0xde, 0xc0, 0x5e, 0x02, 0xde, 0xc0, 0x5e, 0x03, 0xde, 0xc0, 0x5e, 0x04, 0xde, 0xc0, 0x5e,
+    0x3b, 0x2a, 0x19, 0x08, 0x7f, 0x6e, 0x5d, 0x4c, 0xd0, 0xed, 0x00, 0xe0, 0x00, 0x00, 0x02, 0x08,
+];
+
+/// `.ns_text`, at `0x08020000`.
+const NS_TEXT: [u8; 88] = [
+    0x0b, 0x4c, 0x0c, 0x49, 0xa1, 0x60, 0x0c, 0x49, 0xa1, 0x60, 0x01, 0x21, 0xa1, 0x62, 0x0b, 0x4a,
+    0x0b, 0x49, 0x11, 0x60, 0x0b, 0x49, 0x51, 0x60, 0x0b, 0x49, 0x91, 0x60, 0x0b, 0x49, 0xd1, 0x60,
+    0x21, 0x6a, 0x11, 0xf4, 0x80, 0x3f, 0xfb, 0xd1, 0x09, 0x4a, 0x0a, 0x49, 0x11, 0x60, 0xfe, 0xe7,
+    0x00, 0x20, 0x02, 0x40, 0x23, 0x01, 0x67, 0x45, 0xab, 0x89, 0xef, 0xcd, 0x00, 0x80, 0x02, 0x08,
+    0x01, 0xfe, 0x5a, 0x0e, 0x02, 0xfe, 0x5a, 0x0e, 0x03, 0xfe, 0x5a, 0x0e, 0x04, 0xfe, 0x5a, 0x0e,
+    0x00, 0xa0, 0x00, 0x08, 0xd0, 0xba, 0xd0, 0xba,
+];
+
+/// The vector table (the Secure stack in SRAM1's Secure alias, the reset
+/// vector at `0x0C000100`) and the two halves.
+fn image() -> Vec<u8> {
+    let mut image = vec![0xffu8; 0x2_0000 + NS_TEXT.len()];
+    image[0..4].copy_from_slice(&0x3003_0000u32.to_le_bytes());
+    image[4..8].copy_from_slice(&0x0c00_0101u32.to_le_bytes());
+    image[0x100..0x100 + S_TEXT.len()].copy_from_slice(&S_TEXT);
+    image[0x2_0000..].copy_from_slice(&NS_TEXT);
+    image
+}
+
+fn boot() -> Machine {
+    let entry = catalog::machine("stm32u585-tz").expect("this build ships the board");
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options.realize.media.insert("firmware", image());
+    let registry = catalog::registry().expect("a registry");
+    let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
+        .unwrap_or_else(|e| panic!("stm32u585-tz does not realize: {e}"));
+    m.run_for(GlobalTime::from_nanos(20_000_000))
+        .expect("it runs");
+    m
+}
+
+fn peek(m: &Machine, addr: u64) -> u64 {
+    m.space("mem")
+        .expect("the memory space")
+        .read(addr, Width::U32, MemAttrs::DEBUG)
+        .unwrap_or_else(|e| panic!("{addr:#x}: {e:?}"))
+}
+
+/// `FLASH` at its Secure alias, so a debug read sees the Secure set.
+const FLASH: u64 = 0x5002_2000;
+const NSSR: u64 = FLASH + 0x20;
+const SECSR: u64 = FLASH + 0x24;
+const SECWM1R1: u64 = FLASH + 0x50;
+/// `NSSR.WRPERR`.
+const WRPERR: u64 = 1 << 4;
+const LOCK: u64 = 1 << 31;
+
+#[test]
+fn secure_firmware_unlocks_seckeyr_and_programs_a_secure_page() {
+    let m = boot();
+    // What the Secure image found: NSCR locked, SECCR open.
+    assert_eq!(peek(&m, 0x2000_1000) & LOCK, LOCK, "NSCR kept its own lock");
+    assert_eq!(peek(&m, 0x2000_1004) & LOCK, 0, "SECKEYR opened SECCR");
+    assert_eq!(peek(&m, 0x2000_1008), 0, "SECSR: no error, idle");
+    // The quad-word, through either alias: one array.
+    for (i, want) in [0x5ec0_de01u64, 0x5ec0_de02, 0x5ec0_de03, 0x5ec0_de04]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(peek(&m, 0x0c00_8000 + 4 * i as u64), *want);
+        assert_eq!(peek(&m, 0x0800_8000 + 4 * i as u64), *want);
+    }
+    assert_eq!(peek(&m, SECWM1R1), 0x0007_0000, "bank 1: pages 0-7 Secure");
+}
+
+#[test]
+fn non_secure_firmware_programs_its_own_page_and_is_refused_a_secure_one() {
+    let m = boot();
+    for (i, want) in [0x0e5a_fe01u64, 0x0e5a_fe02, 0x0e5a_fe03, 0x0e5a_fe04]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(peek(&m, 0x0802_8000 + 4 * i as u64), *want, "page 20");
+    }
+    assert_eq!(peek(&m, 0x0800_a000), 0xffff_ffff, "page 5 is untouched");
+    assert_eq!(peek(&m, NSSR), WRPERR, "and NSSR says why");
+    assert_eq!(peek(&m, SECSR), 0, "the Secure set saw nothing of it");
+}

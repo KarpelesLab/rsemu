@@ -45,7 +45,8 @@ model: everything is non-secure, firmware uses the non-secure aliases (flash
 at `0x08000000`, SRAM at `0x20000000`, peripherals at `0x40000000`), and the
 core is an Armv8-M Mainline core **without the Security Extension**. The
 secure aliases at `0x0c000000`, `0x30000000` and `0x50000000` are unmapped,
-`st.flash` refuses an `optr` with `TZEN` set, and the SAU reads as zero.
+`st.flash` refuses an `optr` with `TZEN` set unless the board says
+`tzen = true`, and the SAU reads as zero.
 
 ## `stm32u585-tz`: TrustZone on
 
@@ -79,12 +80,28 @@ from the Secure flash alias (KarpelesLab/wltemu).
   privileged (§5.4.6), so a Secure image opens what its Non-secure world
   uses — and must keep its own stack out of what it opens.
 
-Not modelled with `TZEN = 1`: the TrustZone-aware peripherals' own Secure
-registers (`GPIOx_SECCFGR`, `RCC_SECCFGR`, `PWR_SECCFGR`, EXTI, the flash
-interface's `SECKEYR`/`SECCR` and watermarks), which answer both worlds as on
-the `TZEN = 0` part; the watermark controllers' (MPCWM) hold on the external
-memories and the backup SRAM; and illegal-access events from anything but the
-GTZC's own gates and registers.
+- **The flash interface's Secure half** (`st.flash` with `tzen = true`,
+  RM0456 §7.5). Beside `NSKEYR`/`NSSR`/`NSCR` the Secure set
+  `SECKEYR`/`SECSR`/`SECCR` answers Secure accesses (and reads zero to
+  Non-secure ones), with its own key sequence and wrong-key latch, its own
+  `LOCK`, flags, `EOP` and interrupt (`FLASH_S_IRQn`, 7); `BSY` and `WDW`
+  show in both, the engine being one. A store into the array feeds the set
+  of its own security, through either alias. The `SECWMx` watermarks decide
+  which pages are Secure — every page from the factory, so a Secure boot
+  image programs its own flash through `SECCR` at once — and each set
+  programs and erases only its own world's pages (the Secure set, with
+  `SECCR.INV`, only the Non-secure ones): anything else is `WRPERR` in that
+  set's status register, and a bank erase over a page of the other world is
+  refused whole. `SECWMxRy` and `SECBOOTADD0R` take Secure writes only.
+
+Not modelled with `TZEN = 1`: the other TrustZone-aware peripherals' own
+Secure registers (`GPIOx_SECCFGR`, `RCC_SECCFGR`, `PWR_SECCFGR`, EXTI), which
+answer both worlds as on the `TZEN = 0` part; of the flash interface, the
+block-based `SECBBxRy`, the HDP area, `PRIVCFGR`'s privilege rules and the
+array's read side (a Non-secure read of a Secure page is served); the
+watermark controllers' (MPCWM) hold on the external memories and the backup
+SRAM; and illegal-access events from anything but the GTZC's own gates and
+registers.
 
 ## Booting
 
@@ -148,6 +165,12 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
   `GTZC_IRQn` are what the Secure side finds.
 - `tests/stm32u5_otp.rs` — always runs: firmware unlocks the flash
   interface and programs a quad-word of the OTP area, which reads back.
+- `tests/stm32u5_secure_flash.rs` — always runs, on `stm32u585-tz`: a
+  Secure image (`tests/fixtures/stm32u5/secure-flash.S`) unlocks `SECKEYR`
+  (leaving `NSCR` locked) and programs a Secure page through `SECCR`, moves
+  bank 1's watermark so page 8 up is Non-secure and `BLXNS`es to Non-secure
+  code, which programs a Non-secure page through `NSCR` and is refused a
+  Secure one with `NSSR.WRPERR`.
 - `tests/stm32u5_gpdma.rs` and `tests/stm32u5_fmc.rs` — always run: a
   GPDMA1 memory-to-memory copy (and, on `stm32u585-tz`, the same copy
   refused by MPCBB1 because the channel is Non-secure), and an 8080-style
@@ -179,8 +202,8 @@ again while its own handler ran.
 ## What is not modelled, stated plainly
 
 - **TrustZone** on `stm32u575`/`stm32u585`, above; on `stm32u585-tz`, the
-  Secure register banks of the TrustZone-aware peripherals and the MPCWM
-  watermarks. `SAES` on all three.
+  Secure register banks of the TrustZone-aware peripherals other than the
+  flash interface, and the MPCWM watermarks. `SAES` on all three.
 - **LPDMA1**, and every peripheral's DMA request: GPDMA1 is there
   (`tests/stm32u5_gpdma.rs` copies memory to memory with it), but no U5
   peripheral model raises a request line yet, and GPDMA1's triggers are not

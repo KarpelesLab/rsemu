@@ -2670,7 +2670,9 @@ dev-stm32-hash = []
 # modelled. `variant = "u5"` adds the STM32U575/U585 (RM0456 §7): two banks of
 # 8 KiB pages, 128-bit quad-word (and 8-quad-word burst) programming through a
 # write buffer with NSSR.WDW, and the non-secure register copies of a TZEN = 0
-# part. `variant = "wb"` is the STM32WB55/WB35 (RM0434 §3): one bank of 4 KiB
+# part -- or, with `tzen = true`, both sets (SECKEYR/SECSR/SECCR beside the
+# non-secure ones) and the SECWM watermarks deciding which pages each may
+# program and erase. `variant = "wb"` is the STM32WB55/WB35 (RM0434 §3): one bank of 4 KiB
 # pages, the L4 double word with CFGBSY and the PES/PESD suspension, two PCROP
 # areas in 2 KiB units, and CPU2's secure area from SFR.SFSA to the end of the
 # array, which CPU1 cannot read (zeroes and RDERR), program, erase or debug
@@ -3031,7 +3033,8 @@ machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash"]
 # whole Security Extension with the STM32U5 IDAU and boots Secure at
 # SECBOOTADD0 (0x0C000000), flash, SRAM and peripherals answer at their
 # Secure aliases too, and GTZC1/GTZC2 (`st.gtzc`) gate every securable
-# peripheral and SRAM block by security state and privilege. What Trezor's
+# peripheral and SRAM block by security state and privilege; the flash
+# interface has its Secure register set and watermarks. What Trezor's
 # Safe 5 and Safe 3 rev. B run on. Adds no dependencies.
 machine-stm32u585-tz = ["machine-stm32u585", "dev-stm32-gtzc"]
 
