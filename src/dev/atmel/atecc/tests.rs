@@ -2300,43 +2300,472 @@ fn a_power_cycle_keeps_the_monotonic_counters() {
     );
 }
 
-#[test]
-fn a_v2_snapshot_upgrades_to_the_current_version() {
-    let (dev, bus) = provisioned();
-    wake(&bus);
-    let _ = read_packet(&bus);
-    let v3 = save(&dev);
-    let reader = StateReader::new(&v3).unwrap();
+/// A save state's chunk body re-wrapped as `version`, with `drop` bytes cut
+/// off its end — an older build's encoding, since each version only appends.
+fn older(v_now: &[u8], drop: usize, version: u32) -> Vec<u8> {
+    let reader = StateReader::new(v_now).unwrap();
     let (_, _, body) = reader.load_raw("atecc").unwrap();
-    // v2 wrote everything but the two tails: v3's two flagged 32-byte keys
-    // and a slot, and v4's authorised slot and GPIO level, two bytes.
-    let tail = {
-        let mut out = Vec::new();
-        let mut shape = MachineShape::new();
-        shape.add_device("t", CLASS_NAME).unwrap();
-        let mut w = StateWriter::new(shape);
-        let mut chunk = w.chunk("t", CLASS_NAME, STATE_VERSION).unwrap();
-        Tail::default().write(&mut chunk).unwrap();
-        out.resize(chunk.len(), 0);
-        out
-    };
     let mut shape = MachineShape::new();
     shape.add_device("atecc", CLASS_NAME).unwrap();
     let mut w = StateWriter::new(shape);
-    w.raw_chunk("atecc", CLASS_NAME, 2, &body[..body.len() - tail.len() - 2])
+    w.raw_chunk("atecc", CLASS_NAME, version, &body[..body.len() - drop])
         .unwrap();
-    let v2 = w.to_vec().unwrap();
+    w.to_vec().unwrap()
+}
 
+/// How many bytes `write` puts in a chunk.
+fn encoded_len(write: impl FnOnce(&mut crate::core::state::ChunkWriter<'_>)) -> usize {
+    let mut shape = MachineShape::new();
+    shape.add_device("t", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    let mut chunk = w.chunk("t", CLASS_NAME, STATE_VERSION).unwrap();
+    write(&mut chunk);
+    chunk.len()
+}
+
+/// Load `old` through the class's migrations into a fresh part and save it.
+fn upgraded(old: &[u8]) -> Vec<u8> {
     let mut steps = Migrations::new();
     migrations(&mut steps).unwrap();
     let (other, _) = provisioned();
-    let reader = StateReader::new(&v2).unwrap();
+    let reader = StateReader::new(old).unwrap();
     let chunk = reader
         .load("atecc", CLASS_NAME, STATE_VERSION, &steps)
         .unwrap();
     assert!(chunk.migrated());
     Device::load(&other, &mut chunk.reader()).unwrap();
-    assert_eq!(save(&other), v3);
+    save(&other)
+}
+
+#[test]
+fn a_v2_snapshot_upgrades_through_every_version_to_the_current_one() {
+    // An older build saved a part whose pin it never read, which is what the
+    // steps append; a part saved before its first wake is that part.
+    let (dev, _) = provisioned();
+    let now = save(&dev);
+    assert!(!dev.shared.state.lock().gpio_up);
+    let gpio = encoded_len(|w| GpioTail::default().write(w).unwrap());
+    let tail = encoded_len(|w| Tail::default().write(w).unwrap());
+    // v2 wrote everything but both tails; v3 everything but the GPIO one.
+    assert_eq!(upgraded(&older(&now, gpio + tail, 2)), now);
+    assert_eq!(upgraded(&older(&now, gpio, 3)), now);
+}
+
+/// `v_now` as a v4 build wrote it: everything before v5's GPIO tail, then
+/// v4's authorised slot (`0xFF` for none) and GPIO level.
+fn as_v4(v_now: &[u8], auth: u8, level: u8) -> Vec<u8> {
+    let gpio = encoded_len(|w| GpioTail::default().write(w).unwrap());
+    let reader = StateReader::new(v_now).unwrap();
+    let (_, _, body) = reader.load_raw("atecc").unwrap();
+    let mut old = body[..body.len() - gpio].to_vec();
+    old.extend_from_slice(&[auth, level]);
+    let mut shape = MachineShape::new();
+    shape.add_device("atecc", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    w.raw_chunk("atecc", CLASS_NAME, 4, &old).unwrap();
+    w.to_vec().unwrap()
+}
+
+#[test]
+fn a_v4_snapshot_keeps_its_authorisation_and_its_pin() {
+    // Auth0 on SignalKey 0, asserted by a match on slot 0: what a v4 build
+    // saved as slot 0 authorised and the level high. Its pin was up from
+    // byte 16, which the step reads out of the chunk's configuration zone.
+    let (dev, bus, _, _, _) = gpio_part(0x01);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(host_checkmac(&dev, &bus, 0, &KEY0), STATUS_OK);
+    let now = save(&dev);
+    assert_eq!(upgraded(&as_v4(&now, 0x00, 1)), now);
+
+    // An input pin and no authorisation: `0xFF`, and a low level.
+    let (dev, bus, _, _, _) = gpio_part(0x02);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    let now = save(&dev);
+    assert_eq!(upgraded(&as_v4(&now, 0xff, 0)), now);
+
+    // A level byte no build wrote is refused, not guessed at.
+    let mut steps = Migrations::new();
+    migrations(&mut steps).unwrap();
+    let bad = as_v4(&now, 0xff, 3);
+    let reader = StateReader::new(&bad).unwrap();
+    assert!(
+        reader
+            .load("atecc", CLASS_NAME, STATE_VERSION, &steps)
+            .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The SWI GPIO (DS20005927A §7, §9.9)
+// ---------------------------------------------------------------------------
+
+/// What a board hangs on the `gpio` port: it remembers the last level and
+/// counts the changes it was told about.
+#[derive(Debug, Default)]
+struct Probe {
+    level: crate::core::sync::AtomicU32,
+    changes: crate::core::sync::AtomicU32,
+}
+
+impl crate::core::wire::WireSink for Probe {
+    fn set_level(&self, _src: WireId, _line: u32, level: Level) {
+        let level = u32::from(level.is_high());
+        if self.level.swap(level, Ordering::Relaxed) != level {
+            self.changes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Probe {
+    fn high(&self) -> bool {
+        self.level.load(Ordering::Relaxed) != 0
+    }
+}
+
+/// A provisioned single-wire part with configuration byte 16 = `byte16`, its
+/// `gpio` port on a net the test can also drive: the part's source, the
+/// test's own source on the same net, and what a board would see.
+fn gpio_part(byte16: u8) -> (Atecc, Arc<I2cBus>, WireSource, WireSource, Arc<Probe>) {
+    let mut config = config_image();
+    config[I2C_ADDRESS_OFFSET] = byte16;
+    let (dev, bus) = build(&[
+        ("config", Value::Media(Media::new("config", config))),
+        ("data", Value::Media(Media::new("data", data_image()))),
+        ("lock", Value::Str("data".into())),
+        ("interface", Value::Str("swi".into())),
+        ("watchdog-ticks", Value::Uint(0)),
+    ]);
+    let ids = crate::core::wire::WireIdAllocator::new();
+    let (part, other) = (ids.alloc(), ids.alloc());
+    let probe = Arc::new(Probe::default());
+    let wire = Wire::builder()
+        .source(part)
+        .source(other)
+        .sink(
+            Arc::clone(&probe) as Arc<dyn crate::core::wire::WireSink>,
+            0,
+        )
+        .build_shared();
+    let source = WireSource::new(Arc::clone(&wire), part);
+    Device::connect(&dev, GPIO_PIN, source.clone()).unwrap();
+    Device::announce(&dev, GPIO_PIN);
+    (dev, bus, source, WireSource::new(wire, other), probe)
+}
+
+/// `Info` mode 3 with `param2`, answering byte 0 — or the status, if the
+/// part refused.
+fn gpio_info(dev: &Atecc, bus: &I2cBus, param2: u16) -> core::result::Result<u8, u8> {
+    let out = call(dev, bus, &command(OP_INFO, 0x03, param2, &[]));
+    match out.len() {
+        4 => {
+            assert_eq!(&out[1..], &[0, 0, 0], "§9.9: three bytes of 0x00 follow");
+            Ok(out[0])
+        }
+        _ => Err(out[0]),
+    }
+}
+
+/// [`host_checkmac`]'s §4.2 B, but stopping after the command is written so
+/// a test can look at the pin before the status is read back.
+fn checkmac_then_look(
+    dev: &Atecc,
+    bus: &I2cBus,
+    k: u16,
+    key: &[u8; 32],
+    look: impl FnOnce(),
+) -> u8 {
+    let temp = host_nonce(dev, bus);
+    let od = [0x0au8; 13];
+    let mut msg = key.to_vec();
+    msg.extend_from_slice(&temp);
+    msg.extend_from_slice(&od[0..4]);
+    msg.extend_from_slice(&[0; 8]);
+    msg.extend_from_slice(&od[4..7]);
+    msg.push(0xee);
+    msg.extend_from_slice(&od[7..11]);
+    msg.extend_from_slice(&[0x01, 0x23]);
+    msg.extend_from_slice(&od[11..13]);
+    let mut data = vec![0u8; 32];
+    data.extend_from_slice(Sha256::digest(&msg).as_ref());
+    data.extend_from_slice(&od);
+    write_word(bus, WORD_COMMAND, &command(OP_CHECKMAC, 0x01, k, &data));
+    look();
+    dev.advance_to(dev.ticks() + 1_000_000);
+    let out = body(&read_packet(bus));
+    assert_eq!(out.len(), 1);
+    out[0]
+}
+
+#[test]
+fn byte_16_is_the_gpio_byte_on_a_single_wire_part_and_the_address_on_an_i2c_one() {
+    let mut config = config_image();
+    config[I2C_ADDRESS_OFFSET] = 0xe1;
+    let image = |iface: &str, address: u64| {
+        build(&[
+            ("config", Value::Media(Media::new("config", config.clone()))),
+            ("interface", Value::Str(iface.into())),
+            ("address", Value::Uint(address)),
+        ])
+        .0
+        .config()[I2C_ADDRESS_OFFSET]
+    };
+    // Table 2-5: with `I2C_Enable` bit 0 clear the byte is the part's GPIO
+    // control, and what the image put there stays.
+    assert_eq!(image("swi", 0x60), 0xe1);
+    // With it set the byte is the address, bits 7:1.
+    assert_eq!(image("i2c", 0x60), 0xc0);
+    assert_eq!(image("i2c", 0x35), 0x6a);
+
+    // And a host's own `Write` of word 4 on a blank single-wire part lands
+    // there too, which is how a provisioning script sets the mode.
+    let (dev, bus) = build(&[
+        ("interface", Value::Str("swi".into())),
+        ("watchdog-ticks", Value::Uint(0)),
+    ]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_WRITE, 0x00, 4, &[0xe1, 0, 0x61, 0])),
+        STATUS_OK
+    );
+    assert_eq!(dev.config()[I2C_ADDRESS_OFFSET], 0xe1);
+}
+
+#[test]
+fn a_disabled_pin_and_an_i2c_part_refuse_info_mode_3() {
+    let (dev, bus, source, _, _) = gpio_part(0x00);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(gpio_info(&dev, &bus, 0x0000), Err(STATUS_PARSE));
+    assert_eq!(
+        source.drive_state(),
+        Drive::HiZ,
+        "a disabled pin is an input"
+    );
+
+    // Byte 16 of an I²C part is its address, whatever the bits look like.
+    let (dev, bus) = provisioned();
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(gpio_info(&dev, &bus, 0x0000), Err(STATUS_PARSE));
+}
+
+#[test]
+fn an_output_pin_is_driven_by_info_and_answers_its_new_state() {
+    // `11`: Output0. An input from power-up until the first wake (§7).
+    let (dev, bus, source, _, probe) = gpio_part(0x03);
+    assert_eq!(source.drive_state(), Drive::HiZ);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        source.drive_state(),
+        Drive::Low,
+        "driven low at the first wake"
+    );
+
+    assert_eq!(
+        gpio_info(&dev, &bus, 0x0003),
+        Ok(1),
+        "the answer is the pin after"
+    );
+    assert!(probe.high());
+    assert_eq!(gpio_info(&dev, &bus, 0x0002), Ok(0));
+    assert!(!probe.high());
+    // Bits 15:2 must be zero.
+    assert_eq!(gpio_info(&dev, &bus, 0x0007), Err(STATUS_PARSE));
+    // Param2<1> clear turns the pin round, and the part lets go of it.
+    let _ = gpio_info(&dev, &bus, 0x0000);
+    assert_eq!(source.drive_state(), Drive::HiZ);
+
+    // `x111`: Output1 comes up high instead.
+    let (_, bus, source, _, probe) = gpio_part(0x07);
+    wake(&bus);
+    assert_eq!(source.drive_state(), Drive::High);
+    assert!(probe.high());
+}
+
+#[test]
+fn an_input_pin_reports_the_net_and_refuses_to_drive() {
+    let (dev, bus, source, other, _) = gpio_part(0x02);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(source.drive_state(), Drive::HiZ);
+    assert_eq!(gpio_info(&dev, &bus, 0x0000), Ok(0));
+    other.raise();
+    assert_eq!(gpio_info(&dev, &bus, 0x0000), Ok(1));
+    assert_eq!(gpio_info(&dev, &bus, 0x0002), Err(STATUS_PARSE));
+}
+
+#[test]
+fn a_matching_checkmac_on_the_signal_key_asserts_the_pin_before_the_status_and_a_miss_drops_it() {
+    // `01`, bit 3 clear, default 0, SignalKey 0: the authorisation output
+    // on the fixture's `KEY0` slot.
+    let (dev, bus, source, _, probe) = gpio_part(0x01);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(source.drive_state(), Drive::Low, "Auth0 comes up low");
+    // Without authorisation the pin stays at its default however it is asked.
+    assert_eq!(gpio_info(&dev, &bus, 0x0003), Ok(0));
+    assert_eq!(gpio_info(&dev, &bus, 0x0000), Ok(0));
+
+    // A match asserts it — on the wire before the status is read back.
+    let status = checkmac_then_look(&dev, &bus, 0, &KEY0, || {
+        assert!(probe.high(), "Table 2-5: the SCL pin is asserted");
+    });
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(gpio_info(&dev, &bus, 0x0000), Ok(1));
+    // §9.9: the default is always reachable, and the other level is again
+    // while `SignalKey` is the authorised slot.
+    assert_eq!(gpio_info(&dev, &bus, 0x0002), Ok(0));
+    assert!(!probe.high());
+    assert_eq!(gpio_info(&dev, &bus, 0x0003), Ok(1));
+    assert!(probe.high());
+
+    // A miss on the signal key drops it, before its status too, and takes
+    // the authorisation with it.
+    let status = checkmac_then_look(&dev, &bus, 0, &[0x55; 32], || {
+        assert!(!probe.high(), "a miss returns the pin to its default");
+    });
+    assert_eq!(status, STATUS_MISCOMPARE);
+    assert_eq!(gpio_info(&dev, &bus, 0x0003), Ok(0));
+
+    // A match on another slot authorises that slot and leaves the pin alone.
+    assert_eq!(host_checkmac(&dev, &bus, 0, &KEY0), STATUS_OK);
+    assert!(probe.high());
+    assert_eq!(host_checkmac(&dev, &bus, 9, &[0; 32]), STATUS_OK);
+    assert!(probe.high());
+    assert_eq!(
+        gpio_info(&dev, &bus, 0x0002),
+        Ok(0),
+        "the default needs nothing"
+    );
+    assert_eq!(
+        gpio_info(&dev, &bus, 0x0003),
+        Ok(0),
+        "AuthKeyID is 9 now, not SignalKey"
+    );
+}
+
+#[test]
+fn the_pin_survives_sleep_and_its_authorisation_does_not() {
+    let (dev, bus, source, _, probe) = gpio_part(0x01);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(host_checkmac(&dev, &bus, 0, &KEY0), STATUS_OK);
+    assert!(probe.high());
+    // §7: direction and state "remain unchanged during sleep and idle".
+    write_word(&bus, WORD_SLEEP, &[]);
+    assert!(probe.high());
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(source.drive_state(), Drive::High);
+    assert_eq!(gpio_info(&dev, &bus, 0x0000), Ok(1));
+    // §2.2.5: `AuthValid` does not survive sleep, so once dropped the pin
+    // cannot be raised again without a new `CheckMac`.
+    assert_eq!(gpio_info(&dev, &bus, 0x0002), Ok(0));
+    assert_eq!(gpio_info(&dev, &bus, 0x0003), Ok(0));
+
+    // A power cycle puts it back to an input until the next first wake.
+    assert_eq!(host_checkmac(&dev, &bus, 0, &KEY0), STATUS_OK);
+    Device::reset(&dev, ResetKind::Cold);
+    assert_eq!(source.drive_state(), Drive::HiZ);
+    wake(&bus);
+    assert_eq!(source.drive_state(), Drive::Low);
+}
+
+#[test]
+fn auth1_starts_high_and_signal_key_comes_from_bits_7_to_4() {
+    // `1001 0101`: Auth1 (default 1), SignalKey 9. Slot 9 holds the fixture's zeros.
+    let (dev, bus, _, _, probe) = gpio_part(0x95);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert!(probe.high(), "Auth1's power-up state is one");
+    assert_eq!(host_checkmac(&dev, &bus, 0, &KEY0), STATUS_OK);
+    assert!(probe.high(), "slot 0 is not the signal key");
+    assert_eq!(host_checkmac(&dev, &bus, 9, &[0; 32]), STATUS_OK);
+    assert!(
+        !probe.high(),
+        "asserted is the other level from the default"
+    );
+    assert_eq!(gpio_info(&dev, &bus, 0x0003), Ok(1));
+    assert_eq!(gpio_info(&dev, &bus, 0x0002), Ok(0));
+}
+
+#[test]
+fn intrusion_mode_reports_a_latch_only_authorisation_sets() {
+    // `01` with bit 3 set: intrusion detection on SignalKey 0.
+    let (dev, bus, source, _, _) = gpio_part(0x09);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(source.drive_state(), Drive::HiZ, "the pin is an input");
+    assert_eq!(
+        gpio_info(&dev, &bus, 0x0003),
+        Ok(0),
+        "no authorisation, no set"
+    );
+    assert_eq!(host_checkmac(&dev, &bus, 0, &KEY0), STATUS_OK);
+    assert_eq!(gpio_info(&dev, &bus, 0x0003), Ok(1));
+    assert_eq!(gpio_info(&dev, &bus, 0x0000), Ok(1));
+    assert_eq!(gpio_info(&dev, &bus, 0x0002), Ok(0));
+    assert_eq!(source.drive_state(), Drive::HiZ);
+}
+
+#[test]
+fn a_part_with_its_pin_asserted_round_trips_to_an_identical_chunk() {
+    let (dev, bus, _, _, _) = gpio_part(0x01);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(host_checkmac(&dev, &bus, 0, &KEY0), STATUS_OK);
+    let bytes = save(&dev);
+
+    // A part that has never woken, restored into the moment above: the
+    // pin, the authorisation and the mode it read all come back, and the
+    // wire hears the level at the load.
+    let (other, bus2, source, _, probe) = gpio_part(0x01);
+    assert_eq!(source.drive_state(), Drive::HiZ);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load(
+            "atecc",
+            ATECC_CLASS.name,
+            ATECC_CLASS.version,
+            &Migrations::new(),
+        )
+        .unwrap();
+    other.load(&mut chunk.reader()).unwrap();
+    assert_eq!(save(&other), bytes);
+    assert!(probe.high());
+    assert_eq!(gpio_info(&other, &bus2, 0x0002), Ok(0));
+    assert_eq!(
+        gpio_info(&other, &bus2, 0x0003),
+        Ok(1),
+        "the authorisation came back with it"
+    );
+}
+
+#[test]
+fn a_v3_snapshot_of_a_single_wire_part_reads_its_pin_at_the_next_wake() {
+    let (dev, _, _, _, _) = gpio_part(0x07);
+    let now = save(&dev);
+    let gpio = encoded_len(|w| GpioTail::default().write(w).unwrap());
+    let v3 = older(&now, gpio, 3);
+    let mut steps = Migrations::new();
+    migrations(&mut steps).unwrap();
+    let (other, bus, source, _, _) = gpio_part(0x07);
+    let reader = StateReader::new(&v3).unwrap();
+    let chunk = reader
+        .load("atecc", CLASS_NAME, STATE_VERSION, &steps)
+        .unwrap();
+    Device::load(&other, &mut chunk.reader()).unwrap();
+    assert_eq!(source.drive_state(), Drive::HiZ);
+    wake(&bus);
+    assert_eq!(
+        source.drive_state(),
+        Drive::High,
+        "Output1, read at the wake"
+    );
 }
 
 /// §4.2 J's first half on slot `k`, after authorising slot 1: the status of
@@ -2436,12 +2865,17 @@ fn req_auth_wants_a_checkmac_on_its_auth_key_until_one_fails_or_the_part_sleeps(
 #[test]
 fn the_genuine_light_goes_green_only_after_a_checkmac_on_signalkey() {
     // §7 scenario 10, with the pin on a wire. Byte 16 = E1: mode 1, low at
-    // power-up, SignalKey 14 — slot 14 holds zeros after provisioning.
+    // power-up, SignalKey 14 — slot 14 holds zeros after provisioning. The
+    // part reads byte 16 at the first wake after a power-up (DS20005927A
+    // §7), so the byte provisioning wrote takes effect at the next one.
     let (dev, bus) = self_provisioned();
     let id = WireId::new(7);
     let wire = Wire::builder().source(id).build_shared();
     dev.connect(GPIO_PIN, WireSource::new(Arc::clone(&wire), id))
         .unwrap();
+    Device::reset(&dev, ResetKind::Cold);
+    wake(&bus);
+    let _ = read_packet(&bus);
     let light = || wire.level_of(id) == Some(Level::High);
     let info = |p2: u16| call(&dev, &bus, &command(OP_INFO, 0x03, p2, &[]))[0];
 
@@ -2453,6 +2887,7 @@ fn the_genuine_light_goes_green_only_after_a_checkmac_on_signalkey() {
     assert!(!light());
     assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
     assert_eq!(host_checkmac(&dev, &bus, 14, &[0; 32]), STATUS_OK);
+    assert!(light(), "the match itself asserts the pin (Table 2-5)");
     assert_eq!(info(3), 1);
     assert!(light());
     // It latches through sleep...
