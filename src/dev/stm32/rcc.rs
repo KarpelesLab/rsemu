@@ -2875,7 +2875,11 @@ impl Registers {
     fn arm_switch(&self, state: &mut State, before: u32) {
         let cfgr = state.word(self.layout.cfgr);
         // `SW` is three bits on a C0 and two everywhere else.
-        let sw = if self.variant == Variant::C0 { 0x7 } else { 0x3 };
+        let sw = if self.variant == Variant::C0 {
+            0x7
+        } else {
+            0x3
+        };
         let requested = cfgr & sw;
         let previous = before & sw;
         if requested == previous {

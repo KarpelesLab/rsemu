@@ -2278,7 +2278,10 @@ fn the_c0_hsidiv_and_one_apb_prescaler_set_the_tree() {
         clocks.rate(ClockOutput::SYSCLK),
         Rational::integer(48_000_000)
     );
-    assert_eq!(clocks.rate(ClockOutput::HCLK), Rational::integer(24_000_000));
+    assert_eq!(
+        clocks.rate(ClockOutput::HCLK),
+        Rational::integer(24_000_000)
+    );
     for out in [ClockOutput::PCLK1, ClockOutput::PCLK2] {
         assert_eq!(clocks.rate(out), Rational::integer(12_000_000), "{out}");
     }

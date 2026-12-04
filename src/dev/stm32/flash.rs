@@ -249,6 +249,30 @@
 //!   (`ACR.PDREQx`, `PDKEYxR`) and the low-power read mode are not modelled:
 //!   `PDREQx` read back zero and `NSSR.PD1`/`PD2` never set.
 //!
+//! # The C0
+//!
+//! `variant = "c0"` is the STM32C011/C031 interface (ST **RM0490** Rev 6 §4),
+//! at `0x4002_2000`, with offsets and bits from `FLASH_TypeDef` and
+//! `FLASH_*_Pos` in ST CMSIS `stm32c011xx.h` (Apache-2.0). It is the WB's
+//! one-bank shape below — `KEYR` `+0x08`, `SR` `+0x10` with `CFGBSY`, `CR`
+//! `+0x14`, `OPTR` `+0x20`, `PCROP` areas A and B, the double word with its
+//! all-zero exception, `EOP`/`OPERR` only under their enables, a wrong key
+//! as a bus error, `ACR.EMPTY` — without the second CPU, and with these
+//! differences:
+//!
+//! * **2 KiB pages**, at most 128 (16 on a 32 KiB C011), `CR.PNB[6:0]`.
+//! * **The CPU may mass-erase** (`MER1`), and it is aborted with `WRPERR`
+//!   while any `WRP` or `PCROP` area is armed (RM0490 Table 16).
+//! * **`PCROP` units are 512-byte subpages**, with the WB's "start equal to
+//!   end is the whole flash" rule; `WRPxyR` fields are seven bits.
+//! * `ACR` resets to `0x0004_0600` (`DBG_SWEN`, `ICEN`); `OPTR` to RM0490
+//!   Table 18's factory `0x3FEF_FEAA`.
+//! * **`SECR`** (`SEC_SIZE`, `BOOT_LOCK`) is an option word and `CR.SEC_PROT`
+//!   is set-only; both are **storage**: the securable area they describe is
+//!   not enforced, and nothing here boots from anywhere but the board's map.
+//! * There is no system bootloader: ST's ROM is not available, so a firmware
+//!   update is whatever the application programs through this interface.
+//!
 //! # The WB
 //!
 //! `variant = "wb"` is the STM32WB55/WB35 interface (ST **RM0434** §3), at
@@ -440,6 +464,9 @@ pub enum Variant {
     /// RM0434 §3: the STM32WB55/WB35 — one bank of 4 KiB pages, the L4's
     /// double words, and CPU2's secure area at the top of the array.
     Wb,
+    /// RM0490 §4: the STM32C0 — the WB's one-bank shape with 2 KiB pages,
+    /// 512-byte `PCROP` subpages, no second CPU and a CPU mass erase.
+    C0,
 }
 
 impl Variant {
@@ -452,6 +479,7 @@ impl Variant {
             Variant::L4Plus => "l4plus",
             Variant::U5 => "u5",
             Variant::Wb => "wb",
+            Variant::C0 => "c0",
         }
     }
 
@@ -475,14 +503,38 @@ impl Variant {
         matches!(self, Variant::Wb)
     }
 
-    /// Whether this variant has `PCROP` areas: the L4 family's and the WB's.
+    /// Whether this is the RM0490 layout.
+    fn is_c0(self) -> bool {
+        matches!(self, Variant::C0)
+    }
+
+    /// Whether this is one of the one-bank parts that keep the L4's register
+    /// offsets and add `CFGBSY` and two `PCROP` areas, A and B: the WB and the
+    /// C0. Everything the two share is keyed off this; what only a WB has —
+    /// CPU2, its secure area, `PES` — stays keyed off [`Variant::is_wb`].
+    fn is_one_bank(self) -> bool {
+        matches!(self, Variant::Wb | Variant::C0)
+    }
+
+    /// The unit of a one-bank part's `PCROPxySR`/`PCROPxyER`: 2 KiB on a WB
+    /// (RM0434 §3.6.2), a 512-byte subpage on a C0 (RM0490 §4.5.2).
+    fn pcrop_grain(self) -> u64 {
+        if self.is_c0() {
+            C0_PCROP_GRAIN
+        } else {
+            WB_PCROP_GRAIN
+        }
+    }
+
+    /// Whether this variant has `PCROP` areas: the L4 family's, the WB's and
+    /// the C0's.
     fn has_pcrop(self) -> bool {
-        self.is_l4() || self.is_wb()
+        self.is_l4() || self.is_one_bank()
     }
 
     /// How many register words a snapshot of this variant carries.
     fn saved_words(self) -> usize {
-        if self.is_u5() || self.is_wb() {
+        if self.is_u5() || self.is_one_bank() {
             WORDS
         } else {
             LEGACY_WORDS
@@ -491,7 +543,7 @@ impl Variant {
 
     /// How many option words a snapshot of this variant carries.
     fn saved_option_words(self) -> usize {
-        if self.is_u5() || self.is_wb() {
+        if self.is_u5() || self.is_one_bank() {
             OPT_WORDS
         } else {
             LEGACY_OPT_WORDS
@@ -519,6 +571,8 @@ impl Variant {
             Variant::U5 => 0x100,
             // Through `SRRVR` at `+0x84` (`FLASH_TypeDef`, `stm32wb55xx.h`).
             Variant::Wb => 0x88,
+            // Through `SECR` at `+0x80` (`FLASH_TypeDef`, `stm32c011xx.h`).
+            Variant::C0 => 0x84,
         }
     }
 
@@ -563,6 +617,18 @@ impl Variant {
                 WB_IPCCBR,
                 WB_SFR,
                 WB_SRRVR,
+            ],
+            // RM0490 Table 18: `OPTR`, the two `PCROP` areas, the two `WRP`
+            // areas and `SECR`.
+            Variant::C0 => &[
+                L4_OPTR,
+                WB_PCROP1ASR,
+                WB_PCROP1AER,
+                L4_WRP1AR,
+                L4_WRP1BR,
+                WB_PCROP1BSR,
+                WB_PCROP1BER,
+                C0_SECR,
             ],
         }
     }
@@ -786,6 +852,39 @@ pub const WB_PAGE: u64 = 4 * 1024;
 /// A WB `PCROP` unit: 2 KiB (RM0434 §3.6.2).
 const WB_PCROP_GRAIN: u64 = 2 * 1024;
 
+// -- C0 (RM0490 §4.7; ST CMSIS `stm32c011xx.h`, `FLASH_TypeDef`) -------------
+//
+// `ACR`, `KEYR`, `OPTKEYR`, `SR`, `CR`, `OPTR`, the `PCROP` A/B pairs and
+// `WRP1AR`/`WRP1BR` are where the WB has them; `+0x04`, `+0x18` (the WB's
+// `ECCR`) and everything from `+0x3c` to `+0x7c` are reserved.
+
+/// C0: `FLASH_SECR` — `SEC_SIZE[4:0]` and `BOOT_LOCK` (bit 16).
+const C0_SECR: u64 = 0x80;
+/// C0 `SECR`'s defined bits.
+const C0_SECR_MASK: u32 = 0x1f | (1 << 16);
+/// C0 `ACR`: `LATENCY[2:0]`, `PRFTEN` 8, `ICEN` 9, `ICRST` 11, `EMPTY` 16,
+/// `DBG_SWEN` 18 (RM0490 §4.7.1). Bit 10 is reserved and reads its reset one.
+const C0_ACR_MASK: u32 = 0x7 | (1 << 8) | (1 << 9) | (1 << 11) | WB_ACR_EMPTY | (1 << 18);
+/// C0 `ACR` out of reset: "0b0000 0000 0000 010X 0000 0110 0000 0000" —
+/// `DBG_SWEN`, `ICEN` and the reserved bit 10; `EMPTY` is the loader's.
+const C0_ACR_RESET: u32 = 0x0004_0600;
+/// C0 `CR.PNB[6:0]`, at bit 3.
+const C0_CR_PNB: u32 = 0x7f << 3;
+/// C0 `CR.SEC_PROT`: set by software, cleared only by a reset.
+const C0_CR_SEC_PROT: u32 = 1 << 28;
+/// The `CR` bits a C0 keeps as storage while unlocked.
+const C0_CR_STORED: u32 =
+    CR_PG | L4_CR_PER | WB_CR_MER | C0_CR_PNB | L4_CR_FSTPG | CR_EOPIE | CR_ERRIE | L4_CR_RDERRIE;
+/// C0 `OPTR`'s writable bits: everything but reserved bit 20 (RM0490
+/// §4.7.6). `FDCAN_BL_CK[31:30]` is a C092 field and reads back what it holds.
+const C0_OPTR_WRITABLE: u32 = 0xffef_ffff;
+/// C0 `WRP1xR`: `WRP1x_STRT[6:0]` and `WRP1x_END[22:16]`.
+const C0_WRP_MASK: u32 = 0x007f_007f;
+/// A C0 page: 2 KiB (RM0490 §4.3.1), which is also `WRP`'s unit.
+pub const C0_PAGE: u64 = 2 * 1024;
+/// A C0 `PCROP` subpage: 512 bytes (RM0490 §4.5.2).
+const C0_PCROP_GRAIN: u64 = 512;
+
 /// Where ST's full BLE stack v1.25.0 installs, as a page number, by flash
 /// size — and so the default `SFSA` (STM32CubeWB
 /// `Projects/STM32WB_Copro_Wireless_Binaries/STM32WB5x/Release_Notes.html`
@@ -1007,11 +1106,14 @@ fn pcrop_area(strt: u32, end: u32) -> (u64, u64) {
     (strt * PCROP_GRAIN, (end + 1 - strt) * PCROP_GRAIN)
 }
 
-/// The area a WB `PCROPxySR`/`PCROPxyER` pair describes, as `(offset, len)`
-/// into a `size`-byte array (RM0434 §3.6.2, Table 15): 2 KiB units from
-/// `STRT` to `END` inclusive, none when the start is above the end — and the
-/// **whole flash** when they are equal.
-fn wb_pcrop_area(strt: u32, end: u32, size: u64) -> (u64, u64) {
+/// The area a one-bank part's `PCROPxySR`/`PCROPxyER` pair describes, as
+/// `(offset, len)` into a `size`-byte array: `grain`-byte units from `STRT`
+/// to `END` inclusive, none when the start is above the end — and the **whole
+/// flash** when they are equal (RM0434 §3.6.2, Table 15, 2 KiB units on a
+/// WB). The rule is the same on a C0, whose unit is a 512-byte subpage —
+/// "When PCROP1x_END = PCROP1x_STRT, the full flash memory is
+/// PCROP-protected" (RM0490 §4.5.2).
+fn ab_pcrop_area(strt: u32, end: u32, size: u64, grain: u64) -> (u64, u64) {
     let strt = u64::from(strt & WB_PCROP_FIELD);
     let end = u64::from(end & WB_PCROP_FIELD);
     if strt > end {
@@ -1020,8 +1122,8 @@ fn wb_pcrop_area(strt: u32, end: u32, size: u64) -> (u64, u64) {
     if strt == end {
         return (0, size);
     }
-    let offset = (strt * WB_PCROP_GRAIN).min(size);
-    let stop = ((end + 1) * WB_PCROP_GRAIN).min(size);
+    let offset = (strt * grain).min(size);
+    let stop = ((end + 1) * grain).min(size);
     (offset, stop - offset)
 }
 
@@ -1096,6 +1198,11 @@ impl State {
             // empty check's and the caller sets it.
             words[(ACR / 4) as usize] = WB_ACR_RESET;
             words[(WB_C2ACR / 4) as usize] = WB_ACR_RESET;
+            words[(L4_CR / 4) as usize] = CR_LOCK | L4_CR_OPTLOCK;
+        } else if variant.is_c0() {
+            // RM0490 §4.7.1 and §4.7.5: `ACR` with the cache and debugger
+            // enabled, `CR` with both locks set.
+            words[(ACR / 4) as usize] = C0_ACR_RESET;
             words[(L4_CR / 4) as usize] = CR_LOCK | L4_CR_OPTLOCK;
         } else {
             // `ACR` comes up with the caches on: "Reset value: 0x0000 0600"
@@ -1240,6 +1347,24 @@ fn default_option_bytes(variant: Variant) -> [u32; OPT_WORDS] {
             // fills them. Until then, no secure area.
             out[8] = WB_SFR_DDS | WB_SFR_FSD;
             out[9] = 0;
+        }
+        Variant::C0 => {
+            // RM0490 Table 18's factory values: `OPTR` "0011 1111 1110 X111
+            // 1111 1110 1010 1010" with the `X` (reserved bit 20) zero —
+            // `RDP` = 0xAA, `BOR_EN` clear, the `nRST_*` and watchdog
+            // options set, `NBOOT_SEL`/`NBOOT1`/`NBOOT0` set, `NRST_MODE` =
+            // 11 (bidirectional), `IRHEN`.
+            out[0] = 0x3fef_feaa;
+            // `PCROP` A and B: start 0x1FF above end 0 — no area.
+            out[1] = WB_PCROP_FIELD;
+            out[2] = 0;
+            // `WRP` A and B: start 0x7F above end 0.
+            out[3] = 0x0000_007f;
+            out[4] = 0x0000_007f;
+            out[5] = WB_PCROP_FIELD;
+            out[6] = 0;
+            // `SECR`: no securable area, `BOOT_LOCK` clear.
+            out[7] = 0;
         }
     }
     out
@@ -1417,7 +1542,8 @@ impl Shared {
         // On a U5 "this bit is set only if the end of operation interrupts
         // are enabled (EOPIE = 1)" (RM0456 §7.9, `FLASH_NSSR`), and RM0434
         // §3.10.4 says the same of the WB's `FLASH_SR`.
-        let eop_needs_ie = self.variant.is_u5() || self.variant.is_wb();
+        // And RM0490 §4.7.4 of the C0's.
+        let eop_needs_ie = self.variant.is_u5() || self.variant.is_one_bank();
         if !eop_needs_ie || state.word(self.cr_offset()) & CR_EOPIE != 0 {
             *state.word_mut(sr) |= SR_EOP;
         }
@@ -1429,7 +1555,7 @@ impl Shared {
         match self.variant {
             Variant::F4 => F4_SR,
             Variant::U5 => U5_NSSR,
-            Variant::L4 | Variant::L4Plus | Variant::Wb => L4_SR,
+            Variant::L4 | Variant::L4Plus | Variant::Wb | Variant::C0 => L4_SR,
         }
     }
 
@@ -1437,7 +1563,7 @@ impl Shared {
         match self.variant {
             Variant::F4 => F4_CR,
             Variant::U5 => U5_NSCR,
-            Variant::L4 | Variant::L4Plus | Variant::Wb => L4_CR,
+            Variant::L4 | Variant::L4Plus | Variant::Wb | Variant::C0 => L4_CR,
         }
     }
 
@@ -1446,7 +1572,7 @@ impl Shared {
         match self.variant {
             Variant::F4 => F4_OPTCR,
             Variant::U5 => U5_OPTR,
-            Variant::L4 | Variant::L4Plus | Variant::Wb => L4_OPTR,
+            Variant::L4 | Variant::L4Plus | Variant::Wb | Variant::C0 => L4_OPTR,
         }
     }
 
@@ -1456,7 +1582,7 @@ impl Shared {
             Variant::U5 => U5_ERRORS,
             // The WB's `SR` has the L4's error bits in the L4's places
             // (RM0434 §3.10.4).
-            Variant::L4 | Variant::L4Plus | Variant::Wb => L4_ERRORS,
+            Variant::L4 | Variant::L4Plus | Variant::Wb | Variant::C0 => L4_ERRORS,
         }
     }
 
@@ -1485,7 +1611,7 @@ impl Shared {
     fn dual_bank(&self, state: &State) -> bool {
         match self.variant {
             // RM0434 §3.2: "single bank architecture".
-            Variant::F4 | Variant::Wb => false,
+            Variant::F4 | Variant::Wb | Variant::C0 => false,
             Variant::U5 => true,
             Variant::L4 | Variant::L4Plus => state.word(L4_OPTR) & (1 << 21) != 0,
         }
@@ -1513,14 +1639,20 @@ impl Shared {
     /// An F4 has none — `SPRMOD` is an F42x/F43x bit and this variant decodes
     /// an F405/407 (see the module header).
     fn pcrop_range(&self, state: &State, bank: usize) -> (u64, u64) {
-        if self.variant.is_wb() {
-            // On a WB the two "banks" are areas A and B of the one bank.
+        if self.variant.is_one_bank() {
+            // On a WB or a C0 the two "banks" are areas A and B of the one
+            // bank.
             let (sr, er) = if bank == 0 {
                 (WB_PCROP1ASR, WB_PCROP1AER)
             } else {
                 (WB_PCROP1BSR, WB_PCROP1BER)
             };
-            return wb_pcrop_area(state.word(sr), state.word(er), self.size);
+            return ab_pcrop_area(
+                state.word(sr),
+                state.word(er),
+                self.size,
+                self.variant.pcrop_grain(),
+            );
         }
         // A U5 has no `PCROP` at all; its execute-only areas are the secure
         // world's, which a `TZEN = 0` part does not have.
@@ -1601,7 +1733,8 @@ impl Shared {
     /// (RM0434 §3.3.2): set when the first double word of the user flash is
     /// erased.
     fn empty_check(&self, state: &mut State) {
-        if !self.variant.is_wb() {
+        // The C0 has the same check into the same bit (RM0490 §4.7.1).
+        if !self.variant.is_one_bank() {
             return;
         }
         let mut first = [0u8; 8];
@@ -1845,7 +1978,7 @@ impl Shared {
             // (§3.7.10) — so the area goes back to the factory shape, whose
             // start is above its end. (A WB keeping its secure pages still
             // erased every `PCROP` page, so its areas go too.)
-            let pairs = if self.variant.is_wb() {
+            let pairs = if self.variant.is_one_bank() {
                 [(WB_PCROP1ASR, WB_PCROP1AER), (WB_PCROP1BSR, WB_PCROP1BER)]
             } else {
                 [(L4_PCROP1SR, L4_PCROP1ER), (L4_PCROP2SR, L4_PCROP2ER)]
@@ -1894,7 +2027,9 @@ impl Shared {
         // are enabled (ERRIE = 1)" (RM0456 §7.9, `FLASH_NSSR`).
         // So has the WB (RM0434 §3.10.4: "set only if error interrupts are
         // enabled").
-        let operr_needs_ie = self.variant.is_f4() || self.variant.is_u5() || self.variant.is_wb();
+        // And the C0 (RM0490 §4.7.4).
+        let operr_needs_ie =
+            self.variant.is_f4() || self.variant.is_u5() || self.variant.is_one_bank();
         let operr = if operr_needs_ie && !errie {
             0
         } else {
@@ -1921,7 +2056,12 @@ impl Shared {
             Variant::U5 => self.u5_protected(state, offset, len),
             // The WB's `WRP1AR`/`WRP1BR` are the L4's bank-1 pair, 4 KiB pages
             // and eight-bit fields, in a part with one bank.
-            Variant::L4 | Variant::L4Plus | Variant::Wb => self.l4_protected(state, offset, len),
+            // A C0's are the same pair with seven-bit fields and 2 KiB pages,
+            // which the eight-bit decode reads correctly: the reserved
+            // eighth bit is never set.
+            Variant::L4 | Variant::L4Plus | Variant::Wb | Variant::C0 => {
+                self.l4_protected(state, offset, len)
+            }
         }
     }
 
@@ -2091,7 +2231,9 @@ impl Shared {
                     self.program_l4(&mut state, offset, src);
                     Ok(())
                 }
-                Variant::Wb => self.program_wb(&mut state, offset, src),
+                // The C0's double-word rules are the WB's (RM0490 §4.3.6,
+                // §4.7.4), and its secure area is always empty.
+                Variant::Wb | Variant::C0 => self.program_wb(&mut state, offset, src),
             };
             self.republish(&state);
             result
@@ -2439,10 +2581,19 @@ impl Shared {
             Variant::L4 | Variant::L4Plus => {
                 offset == L4_KEYR || offset == L4_OPTKEYR || offset == L4_PDKEYR
             }
-            Variant::Wb => offset == L4_KEYR || offset == L4_OPTKEYR,
+            Variant::Wb | Variant::C0 => offset == L4_KEYR || offset == L4_OPTKEYR,
         };
         if write_only {
             return 0;
+        }
+        if self.variant.is_c0() && offset == L4_SR {
+            // `CFGBSY` as on the WB (RM0490 §4.7.4); a C0 has no `PESD`.
+            let cfgbsy = if self.busy(&state) || state.latch.is_some() {
+                WB_SR_CFGBSY
+            } else {
+                0
+            };
+            return state.word(L4_SR) | cfgbsy;
         }
         if self.variant.is_wb() {
             let pesd = if self.pesd(&state) { WB_SR_PESD } else { 0 };
@@ -2486,6 +2637,7 @@ impl Shared {
                 Variant::U5 => self.write_u5(&mut state, offset, value),
                 Variant::L4 | Variant::L4Plus => self.write_l4(&mut state, offset, value),
                 Variant::Wb => self.write_wb(&mut state, offset, value),
+                Variant::C0 => self.write_c0(&mut state, offset, value),
             };
             self.republish(&state);
             result?
@@ -2954,8 +3106,37 @@ impl Shared {
         Ok(after)
     }
 
+    /// RM0490 §4.7: the WB's register file without CPU2 — no `C2ACR`,
+    /// `C2CR`, `IPCCBR` or `ECCR` — and with `SECR` as an option word.
+    fn write_c0(&self, state: &mut State, offset: u64, value: u32) -> MemResult<After> {
+        let mut after = After::default();
+        match offset {
+            ACR => {
+                // Bit 10 is reserved and keeps its reset one.
+                let keep = state.word(ACR) & !C0_ACR_MASK;
+                *state.word_mut(ACR) = keep | (value & C0_ACR_MASK);
+            }
+            L4_KEYR => self.write_key(state, value)?,
+            L4_OPTKEYR => self.write_optkey(state, value)?,
+            L4_SR => {
+                let clear = value & (SR_EOP | L4_ERRORS);
+                *state.word_mut(L4_SR) &= !clear;
+            }
+            L4_CR => after = self.write_cr_wb(state, value)?,
+            L4_OPTR | WB_PCROP1ASR | WB_PCROP1AER | L4_WRP1AR | L4_WRP1BR | WB_PCROP1BSR
+            | WB_PCROP1BER | C0_SECR
+                if self.opt_unlocked(state) =>
+            {
+                self.write_option_wb(state, offset, value);
+            }
+            _ => {}
+        }
+        Ok(after)
+    }
+
     /// A WB option register, kept to its defined bits, with the L4's rules on
-    /// `RDP` level 2 and on shrinking a `PCROP` area.
+    /// `RDP` level 2 and on shrinking a `PCROP` area. A C0's too, with its
+    /// own `OPTR`, seven-bit `WRP` fields, 512-byte `PCROP` units and `SECR`.
     fn write_option_wb(&self, state: &mut State, offset: u64, value: u32) {
         if self.rdp_level(state) == 2 {
             // "When attempting to modify the options bytes, the protection
@@ -2964,9 +3145,13 @@ impl Shared {
             return;
         }
         let old = state.word(offset);
+        let c0 = self.variant.is_c0();
         let new = match offset {
+            L4_OPTR if c0 => (old & !C0_OPTR_WRITABLE) | (value & C0_OPTR_WRITABLE),
             L4_OPTR => (old & !WB_OPTR_WRITABLE) | (value & WB_OPTR_WRITABLE),
+            L4_WRP1AR | L4_WRP1BR if c0 => value & C0_WRP_MASK,
             L4_WRP1AR | L4_WRP1BR => value & WB_WRP_MASK,
+            C0_SECR if c0 => value & C0_SECR_MASK,
             WB_IPCCBR => value & WB_IPCCBR_MASK,
             WB_PCROP1AER => {
                 // `PCROP_RDP` is set-only (`rs`).
@@ -2984,13 +3169,15 @@ impl Shared {
                 } else {
                     (WB_PCROP1BSR, WB_PCROP1BER)
                 };
-                let (old_start, old_len) = wb_pcrop_area(state.word(sr), state.word(er), self.size);
+                let grain = self.variant.pcrop_grain();
+                let (old_start, old_len) =
+                    ab_pcrop_area(state.word(sr), state.word(er), self.size, grain);
                 let (strt, end) = if offset == sr {
                     (new, state.word(er))
                 } else {
                     (state.word(sr), new)
                 };
-                let (start, len) = wb_pcrop_area(strt, end, self.size);
+                let (start, len) = ab_pcrop_area(strt, end, self.size, grain);
                 let grows = old_len == 0
                     || (len != 0 && start <= old_start && start + len >= old_start + old_len);
                 if grows {
@@ -3026,7 +3213,17 @@ impl Shared {
             return Ok(after);
         }
         let opt_locked = before & L4_CR_OPTLOCK != 0;
-        let mut next = (before & !WB_CR_STORED) | (value & WB_CR_STORED);
+        let stored = if self.variant.is_c0() {
+            C0_CR_STORED
+        } else {
+            WB_CR_STORED
+        };
+        let mut next = (before & !stored) | (value & stored);
+        if self.variant.is_c0() {
+            // `SEC_PROT` "is possible to set only by software and to clear
+            // only through a system reset" (RM0490 §4.7.5).
+            next |= value & C0_CR_SEC_PROT;
+        }
         // Both locks are set-only; "If LOCK is set by software, OPTLOCK is
         // automatically set as well" (§3.4.2).
         if value & CR_LOCK != 0 {
@@ -3057,6 +3254,9 @@ impl Shared {
     /// `CR.STRT` on a WB: a page erase. CPU1 cannot mass-erase, nor erase a
     /// secure page.
     fn erase_wb(&self, state: &mut State, value: u32) -> MemResult {
+        if self.variant.is_c0() {
+            return self.erase_c0(state, value);
+        }
         if value & WB_CR_MER != 0 {
             // "A flash memory mass erase by the CPU1 is ignored and a bus
             // error is generated" (RM0434 §3.3.7, Table 6).
@@ -3098,6 +3298,43 @@ impl Shared {
         Ok(())
     }
 
+    /// `CR.STRT` on a C0: a page erase or, unlike a WB's CPU1, a mass erase
+    /// (RM0490 §4.3.5).
+    fn erase_c0(&self, state: &mut State, value: u32) -> MemResult {
+        let mass = value & WB_CR_MER != 0;
+        if self.busy(state)
+            || state.word(L4_SR) & WB_PROGRAM_ERRORS != 0
+            || value & (CR_PG | L4_CR_FSTPG) != 0
+            || (value & L4_CR_PER == 0) == !mass
+        {
+            // Over a running operation, over an uncleared program error, with
+            // `PG`/`FSTPG` beside an erase, or with neither or both of `PER`
+            // and `MER1` selected.
+            self.fail(state, SR_PGSERR);
+            return Ok(());
+        }
+        let (offset, len, time) = if mass {
+            (0, self.size, self.mass_erase_time)
+        } else {
+            let page = u64::from((value & C0_CR_PNB) >> 3);
+            (page * C0_PAGE, C0_PAGE, self.erase_time)
+        };
+        if offset + len > self.size {
+            // "Values corresponding to addresses outside the main flash
+            // memory are not allowed" (§4.7.5).
+            self.fail(state, SR_PGSERR);
+            return Ok(());
+        }
+        // A page under `WRP` or `PCROP` is not erased and `WRPERR` is set;
+        // a mass erase "is aborted" while any area is armed (Tables 15, 16).
+        if self.protected(state, offset, len) || self.debug_locked(state) {
+            self.fail(state, SR_WRPERR);
+            return Ok(());
+        }
+        self.start(state, Pending::Erase { offset, len }, time);
+        Ok(())
+    }
+
     /// `KEYR`: `KEY1` then `KEY2` clears `LOCK`.
     fn write_key(&self, state: &mut State, value: u32) -> MemResult {
         if state.key_error {
@@ -3132,7 +3369,10 @@ impl Shared {
                 // is generated" (RM0434 §3.3.6).
                 state.key_step = 0;
                 state.key_error = true;
-                if self.variant.is_wb() {
+                // And a C0: "In the case of a wrong key sequence, a bus error
+                // is detected and a Hard Fault interrupt is generated"
+                // (RM0490 §4.3.4).
+                if self.variant.is_one_bank() {
                     return Err(BusError::BadAccess);
                 }
             }
@@ -3170,7 +3410,7 @@ impl Shared {
             _ => {
                 state.optkey_step = 0;
                 state.optkey_error = true;
-                if self.variant.is_wb() {
+                if self.variant.is_one_bank() {
                     return Err(BusError::BadAccess);
                 }
             }
@@ -3374,11 +3614,12 @@ impl Flash {
     /// that does not fit.
     pub fn new(props: &Props) -> Result<Flash> {
         let mut r = props.reader();
-        let variant = match r.or_enum("variant", "f4", &["f4", "l4", "l4plus", "u5", "wb"])? {
+        let variant = match r.or_enum("variant", "f4", &["f4", "l4", "l4plus", "u5", "wb", "c0"])? {
             "l4" => Variant::L4,
             "l4plus" => Variant::L4Plus,
             "u5" => Variant::U5,
             "wb" => Variant::Wb,
+            "c0" => Variant::C0,
             _ => Variant::F4,
         };
         let size = r.require_size("size")?;
@@ -3420,6 +3661,12 @@ impl Flash {
         if variant.is_wb() && (!size.is_multiple_of(WB_PAGE) || size > 256 * WB_PAGE) {
             return Err(config(format!(
                 "a WB array is one bank of up to 256 4 KiB pages (RM0434 §3.3.1), and {size} \
+                 byte(s) is not"
+            )));
+        }
+        if variant.is_c0() && size > 128 * C0_PAGE {
+            return Err(config(format!(
+                "a C0 array is one bank of up to 128 2 KiB pages (RM0490 §4.3.1), and {size} \
                  byte(s) is not"
             )));
         }
@@ -3466,10 +3713,11 @@ impl Flash {
                     "`{name}` is an L4 option register; a U5 has no PCROP"
                 )));
             }
-            if variant.is_wb() && name.starts_with("pcrop2") {
+            if variant.is_one_bank() && name.starts_with("pcrop2") {
                 return Err(config(format!(
-                    "`{name}` is the L4's second bank; a WB's areas are PCROP1A (`pcrop1sr`, \
-                     `pcrop1er`) and PCROP1B, which only firmware programs here"
+                    "`{name}` is the L4's second bank; a {}'s areas are PCROP1A (`pcrop1sr`, \
+                     `pcrop1er`) and PCROP1B, which only firmware programs here",
+                    if variant.is_c0() { "C0" } else { "WB" }
                 )));
             }
             let value = u32::try_from(value).map_err(|_| {
@@ -3501,6 +3749,7 @@ impl Flash {
             Variant::L4Plus => 8192,
             Variant::U5 => U5_PAGE,
             Variant::Wb => WB_PAGE,
+            Variant::C0 => C0_PAGE,
         };
         if variant.is_wb() {
             let (default_sfr, default_srrvr) = wb_default_secure(size);
@@ -3553,10 +3802,14 @@ impl Flash {
                     .into_iter()
                     .any(|(sr, er)| pcrop_area(state.word(sr), state.word(er)).1 != 0))
             // A WB whose option bytes arm a PCROP area judges every read.
-            || (variant.is_wb()
+            || (variant.is_one_bank()
                 && [(WB_PCROP1ASR, WB_PCROP1AER), (WB_PCROP1BSR, WB_PCROP1BER)]
                     .into_iter()
-                    .any(|(sr, er)| wb_pcrop_area(state.word(sr), state.word(er), size).1 != 0));
+                    .any(|(sr, er)| {
+                        ab_pcrop_area(state.word(sr), state.word(er), size, variant.pcrop_grain())
+                            .1
+                            != 0
+                    }));
         // What the tree serves from the store: nothing when every read is
         // judged, and otherwise everything below CPU2's secure area — which
         // is all of it on a part that has none. `SFR` is CPU2's to write and
@@ -4033,8 +4286,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "which manual: \"f4\" (RM0090 sectors), \"l4\" (RM0351 pages), \"l4plus\", \
-                      \"u5\" (RM0456 quad-word programming) or \"wb\" (RM0434, CPU2's secure \
-                      area)",
+                      \"u5\" (RM0456 quad-word programming), \"wb\" (RM0434, CPU2's secure \
+                      area) or \"c0\" (RM0490, 2 KiB pages)",
         },
         PropertySpec {
             name: "size",
@@ -4143,7 +4396,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schema() -> ClassSchema {
     ClassSchema::new(CLASS_NAME)
         .prop(
-            PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "l4plus", "u5", "wb"]),
+            PropSchema::new("variant", ValueKind::Str)
+                .values(&["f4", "l4", "l4plus", "u5", "wb", "c0"]),
         )
         .prop(PropSchema::new("size", ValueKind::Uint).required())
         .prop(PropSchema::new("image", ValueKind::Media))

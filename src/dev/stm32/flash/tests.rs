@@ -50,7 +50,7 @@ fn unlock(flash: &Flash) {
     let keyr = match flash.variant() {
         Variant::F4 => F4_KEYR,
         Variant::U5 => U5_NSKEYR,
-        Variant::L4 | Variant::L4Plus | Variant::Wb => L4_KEYR,
+        Variant::L4 | Variant::L4Plus | Variant::Wb | Variant::C0 => L4_KEYR,
     };
     flash.poke(keyr, KEY1).expect("KEY1");
     flash.poke(keyr, KEY2).expect("KEY2");
@@ -61,7 +61,7 @@ fn opt_unlock(flash: &Flash) {
     let reg = match flash.variant() {
         Variant::F4 => F4_OPTKEYR,
         Variant::U5 => U5_OPTKEYR,
-        Variant::L4 | Variant::L4Plus | Variant::Wb => L4_OPTKEYR,
+        Variant::L4 | Variant::L4Plus | Variant::Wb | Variant::C0 => L4_OPTKEYR,
     };
     flash.poke(reg, OPTKEY1).expect("OPTKEY1");
     flash.poke(reg, OPTKEY2).expect("OPTKEY2");
@@ -2318,9 +2318,12 @@ fn a_wb_wrp_and_pcrop_area_refuse_program_and_erase() {
     flash.poke(WB_PCROP1AER, 30).unwrap();
     assert_eq!(flash.peek(WB_PCROP1AER), WB_PCROP_RDP | 30);
     // Start equal to end protects the whole flash (RM0434 Table 15).
-    assert_eq!(wb_pcrop_area(5, 5, WB_SIZE), (0, WB_SIZE));
-    assert_eq!(wb_pcrop_area(6, 5, WB_SIZE), (0, 0));
-    assert_eq!(wb_pcrop_area(2, 3, WB_SIZE), (0x1000, 0x1000));
+    assert_eq!(ab_pcrop_area(5, 5, WB_SIZE, WB_PCROP_GRAIN), (0, WB_SIZE));
+    assert_eq!(ab_pcrop_area(6, 5, WB_SIZE, WB_PCROP_GRAIN), (0, 0));
+    assert_eq!(
+        ab_pcrop_area(2, 3, WB_SIZE, WB_PCROP_GRAIN),
+        (0x1000, 0x1000)
+    );
 }
 
 #[test]
@@ -2547,4 +2550,185 @@ fn a_wb_refuses_a_snapshot_whose_secure_area_starts_lower() {
     // load: the guard still covers everything the area can reach.
     restore(&flash, &save(&wb()));
     restore(&lower, &save(&wb()));
+}
+
+// ---------------------------------------------------------------------------
+// The C0 (RM0490 §4; `FLASH_*` in ST CMSIS `stm32c011xx.h`)
+// ---------------------------------------------------------------------------
+
+/// A 32 KiB STM32C011x6: sixteen pages of 2 KiB.
+const C0_SIZE: u64 = 32 * 1024;
+
+fn c0() -> Flash {
+    build(Variant::C0, C0_SIZE, None)
+}
+
+#[test]
+fn a_c0_comes_out_of_reset_as_rm0490_says() {
+    let flash = c0();
+    assert_eq!(flash.variant(), Variant::C0);
+    assert_eq!(
+        Device::region(&flash, "regs").map(|r| r.len()),
+        Some(0x84),
+        "FLASH_TypeDef runs to SECR at +0x80"
+    );
+    assert_eq!(flash.peek(L4_CR), 0xc000_0000, "LOCK and OPTLOCK");
+    assert_eq!(
+        flash.peek(ACR),
+        C0_ACR_RESET | WB_ACR_EMPTY,
+        "DBG_SWEN, ICEN, and an empty part says so"
+    );
+    // RM0490 Table 18's factory option bytes.
+    for (name, reg, value) in [
+        ("OPTR", L4_OPTR, 0x3fef_feaa),
+        ("PCROP1ASR", WB_PCROP1ASR, 0x1ff),
+        ("PCROP1AER", WB_PCROP1AER, 0),
+        ("WRP1AR", L4_WRP1AR, 0x7f),
+        ("WRP1BR", L4_WRP1BR, 0x7f),
+        ("PCROP1BSR", WB_PCROP1BSR, 0x1ff),
+        ("PCROP1BER", WB_PCROP1BER, 0),
+        ("SECR", C0_SECR, 0),
+    ] {
+        assert_eq!(flash.peek(reg), value, "{name}");
+    }
+    let props = Props::new()
+        .with("variant", Value::Str(String::from("c0")))
+        .with("size", Value::Uint(258 * 1024));
+    assert!(Flash::new(&props).is_err(), "more than 128 pages");
+}
+
+#[test]
+fn a_c0_programs_a_double_word_with_cfgbsy_between_the_halves() {
+    let flash = c0();
+    unlock(&flash);
+    flash.poke(L4_CR, CR_PG).unwrap();
+    flash.store(0x1000, &0x1122_3344u32.to_le_bytes()).unwrap();
+    assert_eq!(sr(&flash) & WB_SR_CFGBSY, WB_SR_CFGBSY, "first word sent");
+    flash.store(0x1004, &0x5566_7788u32.to_le_bytes()).unwrap();
+    assert_eq!(sr(&flash) & SR_BSY, SR_BSY);
+    settle(&flash);
+    assert_eq!(sr(&flash), 0, "EOP only under EOPIE");
+    assert_eq!(word(&flash, 0x1000), 0x1122_3344);
+    assert_eq!(word(&flash, 0x1004), 0x5566_7788);
+
+    // A half-word is SIZERR; a programmed double word is PROGERR.
+    flash.store(0x1008, &0x1234u16.to_le_bytes()).unwrap();
+    assert_ne!(sr(&flash) & L4_SR_SIZERR, 0);
+    clear_sr(&flash);
+    flash.store(0x1000, &0u32.to_le_bytes()).unwrap();
+    flash.store(0x1004, &1u32.to_le_bytes()).unwrap();
+    assert_ne!(sr(&flash) & SR_PROGERR, 0);
+}
+
+#[test]
+fn a_c0_erases_a_2k_page_and_the_whole_array() {
+    let flash = c0();
+    flash.load_image(0, &[0u8; C0_SIZE as usize]).unwrap();
+    unlock(&flash);
+    flash
+        .poke(L4_CR, CR_EOPIE | L4_CR_PER | (3 << 3) | CR_STRT)
+        .unwrap();
+    settle(&flash);
+    assert_eq!(sr(&flash), SR_EOP);
+    assert_eq!(word(&flash, 3 * C0_PAGE - 4), 0, "page 2 untouched");
+    assert_eq!(word(&flash, 3 * C0_PAGE), 0xffff_ffff);
+    assert_eq!(word(&flash, 4 * C0_PAGE - 4), 0xffff_ffff);
+    assert_eq!(word(&flash, 4 * C0_PAGE), 0, "page 4 untouched");
+    clear_sr(&flash);
+    // Page 16 is past a 32 KiB array.
+    flash.poke(L4_CR, L4_CR_PER | (16 << 3) | CR_STRT).unwrap();
+    assert_ne!(sr(&flash) & SR_PGSERR, 0);
+    clear_sr(&flash);
+    // CPU1 of a WB may not mass-erase; a C0's CPU may.
+    flash.poke(L4_CR, WB_CR_MER | CR_STRT).unwrap();
+    settle(&flash);
+    assert_eq!(word(&flash, 0), 0xffff_ffff);
+    assert_eq!(word(&flash, C0_SIZE - 4), 0xffff_ffff);
+}
+
+#[test]
+fn a_c0_wrong_key_is_a_bus_error_and_locks_until_reset() {
+    let flash = c0();
+    flash.poke(L4_KEYR, KEY1).unwrap();
+    assert!(flash.poke(L4_KEYR, 0xdead_beef).is_err());
+    assert!(flash.poke(L4_KEYR, KEY1).is_err());
+    assert_eq!(flash.peek(L4_CR) & CR_LOCK, CR_LOCK);
+    Device::reset(&flash, ResetKind::Cold);
+    unlock(&flash);
+    assert_eq!(flash.peek(L4_CR) & CR_LOCK, 0);
+}
+
+#[test]
+fn a_c0_write_protected_page_is_not_erased_and_a_pcrop_area_blocks_mass_erase() {
+    let flash = c0();
+    unlock(&flash);
+    opt_unlock(&flash);
+    // WRP area A over pages 2..=3.
+    flash.poke(L4_WRP1AR, (3 << 16) | 2).unwrap();
+    flash.poke(L4_CR, L4_CR_PER | (2 << 3) | CR_STRT).unwrap();
+    assert_ne!(sr(&flash) & SR_WRPERR, 0);
+    clear_sr(&flash);
+    flash.poke(L4_CR, WB_CR_MER | CR_STRT).unwrap();
+    assert_ne!(sr(&flash) & SR_WRPERR, 0, "mass erase aborted");
+    clear_sr(&flash);
+    flash.poke(L4_WRP1AR, 0x7f).unwrap();
+    // PCROP A over subpages 4..=9: 0x0800 0800..0x0800 13FF, RM0490
+    // §4.5.2's own example — page 1 and page 2 both meet it.
+    flash.poke(WB_PCROP1ASR, 4).unwrap();
+    flash.poke(WB_PCROP1AER, 9).unwrap();
+    assert_eq!(
+        flash.shared.pcrop_range(&flash.shared.state.lock(), 0),
+        (0x800, 0xc00)
+    );
+    flash.poke(L4_CR, L4_CR_PER | (2 << 3) | CR_STRT).unwrap();
+    assert_ne!(sr(&flash) & SR_WRPERR, 0);
+    clear_sr(&flash);
+    flash.poke(L4_CR, L4_CR_PER | (3 << 3) | CR_STRT).unwrap();
+    settle(&flash);
+    assert_eq!(sr(&flash) & SR_WRPERR, 0, "page 3 is clear of it");
+}
+
+#[test]
+fn a_c0_secr_and_sec_prot_are_kept() {
+    let flash = c0();
+    unlock(&flash);
+    opt_unlock(&flash);
+    flash.poke(C0_SECR, 0xffff_ffff).unwrap();
+    assert_eq!(flash.peek(C0_SECR), C0_SECR_MASK);
+    flash.poke(L4_CR, C0_CR_SEC_PROT).unwrap();
+    flash.poke(L4_CR, 0).unwrap();
+    assert_eq!(
+        flash.peek(L4_CR) & C0_CR_SEC_PROT,
+        C0_CR_SEC_PROT,
+        "set-only"
+    );
+}
+
+#[test]
+fn a_c0_snapshot_round_trips_a_half_double_word_and_a_pending_erase() {
+    let saved = c0();
+    unlock(&saved);
+    saved.poke(L4_CR, CR_PG).unwrap();
+    saved.store(0x800, &0x0102_0304u32.to_le_bytes()).unwrap();
+    let bytes = save(&saved);
+    let restored = c0();
+    restore(&restored, &bytes);
+    assert_eq!(save(&restored), bytes, "identical state");
+    restored
+        .store(0x804, &0x0506_0708u32.to_le_bytes())
+        .unwrap();
+    settle(&restored);
+    assert_eq!(word(&restored, 0x800), 0x0102_0304);
+    assert_eq!(word(&restored, 0x804), 0x0506_0708);
+
+    let saved = c0();
+    saved.load_image(5 * C0_PAGE, &[0u8; 4]).unwrap();
+    unlock(&saved);
+    saved.poke(L4_CR, L4_CR_PER | (5 << 3) | CR_STRT).unwrap();
+    let bytes = save(&saved);
+    let restored = c0();
+    restore(&restored, &bytes);
+    assert_eq!(save(&restored), bytes);
+    settle(&restored);
+    assert_eq!(word(&restored, 5 * C0_PAGE), 0xffff_ffff, "the erase ran");
 }
