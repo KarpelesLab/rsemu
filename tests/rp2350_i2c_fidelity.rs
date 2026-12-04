@@ -17,13 +17,25 @@
 //!   100 kHz — and the EEPROM gets the write; with `IC_RESTART_EN` clear it
 //!   is `ABRT_SBYTE_NORSTRT`, which a read of `IC_CLR_TX_ABRT` cannot clear
 //!   until the cause is gone.
+//! * **Disabling** (§12.2.10.3; the `IC_ENABLE` and `IC_ENABLE_STATUS`
+//!   fields; the DW_apb_i2c databook): after `i2c_write_blocking(nostop)` a
+//!   disabled master stays active — `IC_EN`, `MST_ACTIVITY` and `TX_EMPTY`
+//!   up, SCL held low, `ACTIVITY` surviving `IC_CLR_ACTIVITY` — and the read
+//!   that follows gets its bytes; a command with STOP disabled while its
+//!   address is on the wire finishes, STOP and all (about 21 SCL periods),
+//!   before `IC_EN` falls. I2C1, a slave disabled after two bytes of a
+//!   write, reads `IC_EN` until it NACKs the third (`ABRT_TXDATA_NOACK` on
+//!   I2C0), then `SLV_DISABLED_WHILE_BUSY | SLV_RX_DATA_LOST`.
 //! * **Spike suppression** (§12.2.11): a PIO program pulls SDA low under a
 //!   high clock for exactly `IC_FS_SPKLEN` cycles (56, as pico-sdk sets it at
 //!   100 kHz) and then for one more. The slave sees nothing of the first and
-//!   a START and a STOP in the second.
+//!   a START and a STOP in the second — and so does I2C0, a master with its
+//!   slave disabled: the filters are on its input path too.
 //! * **I2C0 on the QSPI bank** (Table 679, function 3 on USB DP and DM):
 //!   with its Bank 0 pins unmuxed the write times out (−2); muxed to DP/DM,
 //!   the EEPROM's pull-ups come with it and the write and read-back work.
+//! * **Writes the hardware corrects**: `IC_FS_SCL_HCNT` 1 reads 6,
+//!   `IC_FS_SCL_LCNT` 1 reads 8, `IC_CON.SPEED` 0 reads 2.
 //!
 //! Neither the ROM nor the built fixture is in this repository; the test
 //! runs when `RSEMU_RP2350_DIR` names the directory
@@ -142,8 +154,30 @@ fn contention_the_start_byte_spikes_and_the_qspi_bank() {
     );
     has("sbyte norestart abrt=200 again=1 fixed=1");
 
-    has("pulse 56 spklen=56: start=0 stop=0");
-    has("pulse 57 spklen=56: start=1 stop=1");
+    has("disable held en=1 mst=1 tx_empty=1 scl=0 activity=1");
+    has("disable read=2 'DH'");
+    // START, address, data and STOP: 21 SCL periods of about 10.4 us,
+    // from the command's write to IC_EN falling.
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("disable stop "))
+        .unwrap_or_else(|| panic!("no disable-stop line in {out}"));
+    assert!(
+        line.starts_with("disable stop en=1 off=1 us=") && line.ends_with(" stop=1 abrt=0"),
+        "{line}"
+    );
+    let us: u32 = line["disable stop en=1 off=1 us=".len()..]
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((190..=235).contains(&us), "IC_EN fell after {us} us");
+    has("slave disable enstat0=7 abrt0=8 off=1 enstat=6 rxflr=0");
+
+    has("pulse 56 spklen=56: start=0 stop=0 master start=0 stop=0");
+    has("pulse 57 spklen=56: start=1 stop=1 master start=1 stop=1");
 
     has("qspi before=-2 write=3 'QS'");
+    has("clamp hcnt=6 lcnt=8 speed=2");
 }

@@ -10,9 +10,17 @@
 // * The START byte (IC_TAR.SPECIAL + GC_OR_START, §12.2.6.4) goes before the
 //   address and costs a START and a byte; with IC_RESTART_EN clear it is
 //   ABRT_SBYTE_NORSTRT, which comes back until the cause is gone.
+// * Disabling (§12.2.10.3, IC_ENABLE, IC_ENABLE_STATUS): a master disabled
+//   with its last command left open keeps holding SCL low and stays active
+//   (IC_EN, MST_ACTIVITY, TX_EMPTY, ACTIVITY all still up), and the read
+//   that follows works from there; one disabled in the middle of a command
+//   with STOP finishes it first. A slave disabled in a write NACKs the next
+//   byte and reports it in IC_ENABLE_STATUS.
 // * Spike suppression (§12.2.11): a slave sees no START for an SDA pulse of
-//   IC_FS_SPKLEN cycles, and a START and a STOP for one cycle more.
+//   IC_FS_SPKLEN cycles, and a START and a STOP for one cycle more — and so
+//   does a master whose slave is disabled: the filters are its input path.
 // * I2C0 on the QSPI bank's USB DP and DM pins (Table 679, function 3).
+// * Writes the hardware corrects: an HCNT below 6, an LCNT below 8, SPEED 0.
 #include <stdio.h>
 
 #include "hardware/gpio.h"
@@ -28,6 +36,9 @@
 #define STOP_DET I2C_IC_RAW_INTR_STAT_STOP_DET_BITS
 #define START_DET I2C_IC_RAW_INTR_STAT_START_DET_BITS
 #define TX_ABRT I2C_IC_RAW_INTR_STAT_TX_ABRT_BITS
+#define TX_EMPTY I2C_IC_RAW_INTR_STAT_TX_EMPTY_BITS
+#define ACTIVITY I2C_IC_RAW_INTR_STAT_ACTIVITY_BITS
+#define SCL0 5
 
 static bool wait_raw(i2c_hw_t *hw, uint32_t bit, uint32_t us) {
     absolute_time_t until = make_timeout_time_us(us);
@@ -122,8 +133,87 @@ static void pulse(PIO pio, uint width, uint idx) {
     pio_sm_set_enabled(pio, 0, false);
     pio_remove_program(pio, &prog, offset);
     uint32_t raw = i2c1_hw->raw_intr_stat;
-    printf("pulse %u spklen=%lu: start=%d stop=%d\n", width, (unsigned long)i2c1_hw->fs_spklen,
-           (raw & START_DET) != 0, (raw & STOP_DET) != 0);
+    uint32_t mraw = i2c0_hw->raw_intr_stat;
+    printf("pulse %u spklen=%lu: start=%d stop=%d master start=%d stop=%d\n", width,
+           (unsigned long)i2c1_hw->fs_spklen, (raw & START_DET) != 0, (raw & STOP_DET) != 0,
+           (mraw & START_DET) != 0, (mraw & STOP_DET) != 0);
+}
+
+// Wait for IC_ENABLE_STATUS.IC_EN to fall: the procedure of §12.2.10.3.
+static bool wait_disabled(i2c_hw_t *hw, uint32_t us) {
+    absolute_time_t until = make_timeout_time_us(us);
+    while (hw->enable_status & I2C_IC_ENABLE_STATUS_IC_EN_BITS)
+        if (time_reached(until))
+            return false;
+    return true;
+}
+
+// A master disabled with the bus held, and one disabled mid-command.
+static void disable_master(void) {
+    i2c_hw_t *a = i2c0_hw;
+    uint8_t page[3] = {0x50, 'D', 'H'};
+    i2c_write_blocking(i2c0, EEPROM, page, 3, false);
+    sleep_ms(10);
+    // The pointer with no STOP, then a disable: the master stays active,
+    // holding SCL low, until it is enabled again.
+    i2c_write_blocking(i2c0, EEPROM, page, 1, true);
+    a->enable = 0;
+    busy_wait_us(200);
+    unsigned en = a->enable_status & I2C_IC_ENABLE_STATUS_IC_EN_BITS;
+    bool mst = (a->status & I2C_IC_STATUS_MST_ACTIVITY_BITS) != 0;
+    bool empty = (a->raw_intr_stat & TX_EMPTY) != 0;
+    bool scl = gpio_get(SCL0);
+    (void)a->clr_activity; // not while still active
+    bool act = (a->raw_intr_stat & ACTIVITY) != 0;
+    printf("disable held en=%u mst=%d tx_empty=%d scl=%d activity=%d\n", en, mst, empty, scl, act);
+    uint8_t back[2] = {0};
+    int r = i2c_read_blocking(i2c0, EEPROM, back, 2, false);
+    printf("disable read=%d '%c%c'\n", r, back[0], back[1]);
+    // A command with STOP, disabled while its address is on the wire: it
+    // finishes, STOP and all, before IC_EN falls.
+    (void)a->clr_intr;
+    uint32_t t0 = time_us_32();
+    a->data_cmd = 0x50 | I2C_IC_DATA_CMD_STOP_BITS;
+    busy_wait_us(20);
+    a->enable = 0;
+    en = a->enable_status & I2C_IC_ENABLE_STATUS_IC_EN_BITS;
+    bool off = wait_disabled(a, 5000);
+    uint32_t us = time_us_32() - t0;
+    printf("disable stop en=%u off=%d us=%lu stop=%d abrt=%lx\n", en, off, (unsigned long)us,
+           (a->raw_intr_stat & STOP_DET) != 0, (unsigned long)(a->tx_abrt_source & 0x1ffff));
+    a->enable = 1;
+    (void)a->clr_intr;
+}
+
+// I2C1, a slave, disabled while I2C0 writes to it: it NACKs the next byte.
+static void disable_slave(void) {
+    i2c_hw_t *a = i2c0_hw, *s = i2c1_hw;
+    (void)a->clr_intr;
+    (void)s->clr_intr;
+    a->enable = 0;
+    a->tar = SLAVE;
+    a->enable = 1;
+    a->data_cmd = 1;
+    a->data_cmd = 2;
+    a->data_cmd = 3;
+    a->data_cmd = 4 | I2C_IC_DATA_CMD_STOP_BITS;
+    absolute_time_t until = make_timeout_time_us(20000);
+    while (s->rxflr < 2 && !time_reached(until))
+        tight_loop_contents();
+    s->enable = 0;
+    uint32_t at_once = s->enable_status;
+    wait_raw(a, TX_ABRT, 20000);
+    uint32_t abrt = a->tx_abrt_source & 0x1ffff;
+    bool off = wait_disabled(s, 5000);
+    printf("slave disable enstat0=%lx abrt0=%lx off=%d enstat=%lx rxflr=%lu\n",
+           (unsigned long)at_once, (unsigned long)abrt, off, (unsigned long)s->enable_status,
+           (unsigned long)s->rxflr);
+    wait_raw(a, STOP_DET, 20000);
+    (void)a->clr_intr;
+    s->enable = 1;
+    a->enable = 0;
+    a->tar = EEPROM;
+    a->enable = 1;
 }
 
 int main(void) {
@@ -170,13 +260,21 @@ int main(void) {
     bool fixed = (i2c0_hw->raw_intr_stat & TX_ABRT) == 0;
     printf("sbyte norestart abrt=%lx again=%d fixed=%d\n", (unsigned long)abrt, again, fixed);
 
-    // ---- spike suppression, on I2C1 as a slave ----
+    // ---- disabling a master ----
+    disable_master();
+
+    // ---- spike suppression, on I2C1 as a slave and I2C0 as a master ----
     i2c_set_slave_mode(i2c1, true, SLAVE);
     pio_gpio_init(pio0, PULSE_PIN);
     gpio_pull_up(PULSE_PIN);
     uint spk = i2c1_hw->fs_spklen;
+    (void)i2c0_hw->clr_intr;
     pulse(pio0, spk, 0);
+    (void)i2c0_hw->clr_intr;
     pulse(pio0, spk + 1, 1);
+
+    // ---- disabling a slave ----
+    disable_slave();
 
     // ---- I2C0 on the QSPI bank's USB pins ----
     gpio_set_function(4, GPIO_FUNC_NULL);
@@ -190,6 +288,15 @@ int main(void) {
     sleep_ms(10);
     eeprom_read(0x60, back, 2);
     printf("qspi before=%d write=%d '%c%c'\n", before, w, back[0], back[1]);
+
+    // ---- writes the hardware corrects ----
+    i2c0_hw->enable = 0;
+    i2c0_hw->fs_scl_hcnt = 1;
+    i2c0_hw->fs_scl_lcnt = 1;
+    hw_clear_bits(&i2c0_hw->con, I2C_IC_CON_SPEED_BITS);
+    printf("clamp hcnt=%lu lcnt=%lu speed=%lu\n", (unsigned long)i2c0_hw->fs_scl_hcnt,
+           (unsigned long)i2c0_hw->fs_scl_lcnt,
+           (unsigned long)((i2c0_hw->con & I2C_IC_CON_SPEED_BITS) >> I2C_IC_CON_SPEED_LSB));
 
     printf("done\n");
     for (;;)

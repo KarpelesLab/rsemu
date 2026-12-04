@@ -339,8 +339,9 @@ pico_enable_stdio_usb(uart_rx 0)
 pico_add_extra_outputs(uart_rx)
 
 # tests/rp2350_i2c_fidelity.rs: two I2C masters contending, the START byte,
-# spike suppression timed by a PIO pulse, and I2C0 on the QSPI bank's USB
-# pins. The PIO program is hand-assembled in the C source.
+# disabling a master and a slave mid-transfer, spike suppression timed by a
+# PIO pulse, I2C0 on the QSPI bank's USB pins, and the writes the hardware
+# corrects. The PIO program is hand-assembled in the C source.
 add_executable(i2c_fidelity i2c_fidelity.c)
 target_compile_definitions(i2c_fidelity PRIVATE PICO_USE_GPIO_COPROCESSOR=0)
 target_link_libraries(i2c_fidelity pico_stdlib hardware_i2c hardware_pio)
