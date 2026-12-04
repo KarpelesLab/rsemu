@@ -121,6 +121,7 @@
 //! | `f4` | STM32F405/415/407/417 FSMC (and the F2's, which is the same block), RM0090 §36 | banks 2 and 4 too; no `CPSIZE`, no `CCLKEN` |
 //! | `f42x` | STM32F427/437/429/439 FMC, RM0090 §37 | as `f4`, plus `CPSIZE`, `CCLKEN` and the SDRAM controller's registers |
 //! | `h7` | STM32H742/743/750/753 FMC, RM0433 §22 | bank 3 only, as `l4`; `FMCEN`, `BMAP`, a 32-bit `MWID`, and SDRAM devices behind the SDRAM controller — see below |
+//! | `u5` | STM32U5 FSMC, RM0456 §27 | bank 3 only, as `l4`; `FMCEN` gates the whole controller as on the H7, `NBLSET`, `WFDIS` and `CCLKEN` stored, `DATAHLD` in `BTRx`/`BWTRx`, and `PCSCNTR` at `0x20`, stored |
 //!
 //! On an F4 the NAND/PC-card side is three banks rather than one, each with
 //! its own `PCRx`, `SRx`, `PMEMx`, `PATTx` and (banks 2 and 3) `ECCRx`, and
@@ -469,6 +470,15 @@ const F42X_BCR1_MASK: u32 = F42X_BCR_MASK | (1 << 20);
 /// for all four banks and calls those four fields "don't care" outside
 /// `BCR1`, so they are stored everywhere and read only from `BCR1`.
 const H7_BCR_MASK: u32 = 0x833f_fb7f;
+/// U5 `BCRx` (RM0456 §27.6.6): `FMCEN` (31), `NBLSET` (23:22), `WFDIS` (21),
+/// `CCLKEN` (20), `CBURSTRW` (19), `CPSIZE` (18:16), 15:11, 9:8 and 6:0.
+/// `FMCEN`, `WFDIS` and `CCLKEN` "of the FMC_BCR2..4 registers is don't
+/// care", so, as on the H7, they are stored everywhere and read from `BCR1`.
+const U5_BCR_MASK: u32 = 0x80ff_fb7f;
+/// U5 `BTRx`/`BWTRx.DATAHLD[1:0]`, bits 31:30.
+const U5_DATAHLD: u32 = 0xc000_0000;
+/// U5 `PCSCNTR` (`0x20`): `CNTB4EN`..`CNTB1EN` (19:16) and `CSCOUNT` (15:0).
+const U5_PCSCNTR_MASK: u32 = 0x000f_ffff;
 /// `BCR1.FMCEN` on an H7: "This bit enables/disables the FMC."
 pub const BCR1_FMCEN: u32 = 1 << 31;
 /// `BTRx`: "Bits 31:30 Reserved".
@@ -526,11 +536,15 @@ pub enum Variant {
     /// `MWID`, bank 3 only on the NAND side, and SDRAM devices behind the
     /// SDRAM controller.
     H7,
+    /// STM32U5 FSMC (RM0456 §27): the L4's register file with `FMCEN`,
+    /// `NBLSET`, `WFDIS` and `CCLKEN` in `BCRx`, `DATAHLD` in `BTRx` and
+    /// `BWTRx`, and `PCSCNTR` at `0x20`.
+    U5,
 }
 
 impl Variant {
     /// Every spelling a machine file may write.
-    pub const NAMES: &'static [&'static str] = &["l4", "f4", "f42x", "h7"];
+    pub const NAMES: &'static [&'static str] = &["l4", "f4", "f42x", "h7", "u5"];
 
     /// The spelling a machine file writes.
     #[must_use]
@@ -540,6 +554,7 @@ impl Variant {
             Variant::F4 => "f4",
             Variant::F42x => "f42x",
             Variant::H7 => "h7",
+            Variant::U5 => "u5",
         }
     }
 
@@ -549,6 +564,7 @@ impl Variant {
             "f4" => Some(Variant::F4),
             "f42x" => Some(Variant::F42x),
             "h7" => Some(Variant::H7),
+            "u5" => Some(Variant::U5),
             _ => None,
         }
     }
@@ -557,7 +573,7 @@ impl Variant {
     #[must_use]
     pub const fn register_bytes(self) -> u64 {
         match self {
-            Variant::L4 | Variant::F4 => REGS_BYTES,
+            Variant::L4 | Variant::F4 | Variant::U5 => REGS_BYTES,
             Variant::F42x | Variant::H7 => F42X_REGS_BYTES,
         }
     }
@@ -597,6 +613,21 @@ impl Variant {
             (Variant::F42x, 0) => F42X_BCR1_MASK,
             (Variant::F42x, _) => F42X_BCR_MASK,
             (Variant::H7, _) => H7_BCR_MASK,
+            (Variant::U5, _) => U5_BCR_MASK,
+        }
+    }
+
+    /// Whether `BCR1.FMCEN` gates the whole controller: an H7's and a U5's.
+    const fn has_fmcen(self) -> bool {
+        matches!(self, Variant::H7 | Variant::U5)
+    }
+
+    /// The writable bits of `BTRx` and `BWTRx`: a U5 adds `DATAHLD` (31:30)
+    /// to both (RM0456 §27.6.6).
+    const fn btr_masks(self) -> (u32, u32) {
+        match self {
+            Variant::U5 => (BTR_MASK | U5_DATAHLD, BWTR_MASK | U5_DATAHLD),
+            _ => (BTR_MASK, BWTR_MASK),
         }
     }
 }
@@ -697,6 +728,8 @@ struct State {
     /// to be the Load Mode Register command, step 7 of RM0433 §22.9.3's
     /// sequence and the last that addresses the device. An H7's.
     sdready: [bool; 2],
+    /// `PCSCNTR`, a U5's: the PSRAM chip-select counter, stored.
+    pcscntr: u32,
 }
 
 impl Default for State {
@@ -713,6 +746,7 @@ impl Default for State {
             sdrtr: 0,
             sdmode: [0; 2],
             sdready: [false; 2],
+            pcscntr: 0,
         }
     }
 }
@@ -729,9 +763,15 @@ impl State {
     fn sanitized(mut self, variant: Variant) -> State {
         for i in 0..SUBBANKS {
             self.bcr[i] = latch(bcr_reset(i), variant.bcr_mask(i), self.bcr[i]);
-            self.btr[i] = latch(BTR_RESET, BTR_MASK, self.btr[i]);
-            self.bwtr[i] = latch(BTR_RESET, BWTR_MASK, self.bwtr[i]);
+            let (btr, bwtr) = variant.btr_masks();
+            self.btr[i] = latch(BTR_RESET, btr, self.btr[i]);
+            self.bwtr[i] = latch(BTR_RESET, bwtr, self.bwtr[i]);
         }
+        self.pcscntr &= if variant == Variant::U5 {
+            U5_PCSCNTR_MASK
+        } else {
+            0
+        };
         for bank in &mut self.pc {
             bank.pcr = latch(PCR_RESET, PCR_MASK, bank.pcr);
             bank.sr = (bank.sr & SR_MASK) | SR_FEMPT;
@@ -823,6 +863,7 @@ impl Registers {
                 }
             }
             0x104 | 0x10c | 0x114 | 0x11c => state.bwtr[((offset - 0x104) >> 3) as usize],
+            0x20 if self.variant == Variant::U5 => state.pcscntr,
             _ => {
                 let Some((bank, reg)) = self.pc_register(offset) else {
                     return self.read_sdram(&state, offset);
@@ -894,13 +935,14 @@ impl Registers {
                 if offset & 0x4 == 0 {
                     state.bcr[i] = latch(bcr_reset(i), self.variant.bcr_mask(i), value);
                 } else {
-                    state.btr[i] = latch(BTR_RESET, BTR_MASK, value);
+                    state.btr[i] = latch(BTR_RESET, self.variant.btr_masks().0, value);
                 }
             }
             0x104 | 0x10c | 0x114 | 0x11c => {
                 let i = ((offset - 0x104) >> 3) as usize;
-                state.bwtr[i] = latch(BTR_RESET, BWTR_MASK, value);
+                state.bwtr[i] = latch(BTR_RESET, self.variant.btr_masks().1, value);
             }
+            0x20 if self.variant == Variant::U5 => state.pcscntr = value & U5_PCSCNTR_MASK,
             _ => {
                 let Some((bank, reg)) = self.pc_register(offset) else {
                     return self.write_sdram(&mut state, offset, value);
@@ -983,8 +1025,9 @@ impl Registers {
                 state.bcr[0],
             )
         };
-        if self.variant == Variant::H7 && bcr1 & BCR1_FMCEN == 0 {
-            // "This bit enables/disables the FMC" (RM0433 §22.7.6). What a
+        if self.variant.has_fmcen() && bcr1 & BCR1_FMCEN == 0 {
+            // "This bit enables/disables the FMC" (RM0433 §22.7.6; RM0456
+            // §27.6.6 has it in the same words for the U5). What a
             // master sees from a disabled controller is not stated; it is
             // taken to be the slave error of a bank that is not enabled.
             return Err(BusError::Unassigned);
@@ -1502,6 +1545,11 @@ impl Device for Fmc {
             w.write_u32(state.sdcmr)?;
             w.write_u32(state.sdrtr)?;
         }
+        if self.variant == Variant::U5 {
+            // A U5's one extra register; every other variant's chunk is the
+            // bytes it was.
+            w.write_u32(state.pcscntr)?;
+        }
         if self.variant.has_sdram_devices() {
             // The devices, after the registers, so an F42x's chunk is what it
             // was. An SDRAM is not guest RAM some other object saves: it
@@ -1556,6 +1604,9 @@ impl Device for Fmc {
             }
             state.sdcmr = r.read_u32()?;
             state.sdrtr = r.read_u32()?;
+        }
+        if self.variant == Variant::U5 {
+            state.pcscntr = r.read_u32()?;
         }
         if self.variant.has_sdram_devices() {
             for bank in 0..2 {
@@ -2602,6 +2653,46 @@ mod tests {
         let l4 = Fmc::build();
         poke(&l4, BCR1, sram(0b10));
         assert_eq!(load(&l4, 0, 4), Err(BusError::BadAccess));
+    }
+
+    #[test]
+    fn a_u5_has_fmcen_nblset_datahld_and_pcscntr() {
+        let d = Fmc::build_variant(Variant::U5);
+        assert_eq!(d.variant().name(), "u5");
+        assert_eq!(peek(&d, BCR1), BCR1_RESET, "RM0456 §27.6.6");
+        assert_eq!(read_reg(&d, 0x60), Err(BusError::BadAccess), "bank 3 alone");
+        assert_eq!(read_reg(&d, 0x140), Err(BusError::BadAccess), "no SDRAM");
+        poke(&d, BCR1, 0xffff_ffff);
+        // FMCEN, NBLSET, WFDIS, CCLKEN … with bit 7 still one, 10 zero.
+        assert_eq!(peek(&d, BCR1), 0x80ff_fbff);
+        poke(&d, BTR1, 0xffff_ffff);
+        assert_eq!(peek(&d, BTR1), 0xffff_ffff, "DATAHLD is 31:30");
+        poke(&d, BWTR1, 0);
+        // DATAHLD and ACCMOD clear; 27:20 keep their reset ones.
+        assert_eq!(peek(&d, BWTR1), 0x0ff0_0000);
+        assert_eq!(peek(&d, 0x20), 0, "PCSCNTR resets clear");
+        poke(&d, 0x20, 0xffff_ffff);
+        assert_eq!(peek(&d, 0x20), 0x000f_ffff);
+        assert_eq!(read_reg(&Fmc::build(), 0x20), Err(BusError::BadAccess));
+
+        // FMCEN out of reset is clear, so bank 1 is silent until it is set;
+        // MWID = 10 is reserved here as on the L4.
+        let d = Fmc::build_variant(Variant::U5);
+        assert_eq!(load(&d, 0, 2), Err(BusError::Unassigned));
+        poke(&d, BCR1, BCR1_FMCEN | sram(0b01));
+        assert_eq!(load(&d, 0, 2), Ok(0));
+        poke(&d, BCR1, BCR1_FMCEN | sram(0b10));
+        assert_eq!(load(&d, 0, 4), Err(BusError::BadAccess));
+
+        // The snapshot carries PCSCNTR and the new fields.
+        let d = Fmc::build_variant(Variant::U5);
+        poke(&d, BCR1, BCR1_FMCEN | sram(0b01) | (0b11 << 22));
+        poke(&d, BTR1, 0x8000_0f02);
+        poke(&d, 0x20, 0x0001_0040);
+        let restored = round_trip(&d);
+        let before = *d.regs.state.lock();
+        assert_eq!(*restored.regs.state.lock(), before);
+        assert_eq!(peek(&restored, 0x20), 0x0001_0040);
     }
 
     #[test]

@@ -2604,10 +2604,13 @@ dev-stm32-crc = []
 # `sdram2` (its size), maps the `sdram1`/`sdram2` windows at 0xC0000000/
 # 0xD0000000, and the bank serves memory once firmware has run the init
 # sequence, with the manual's write protection and address-range faults; the
-# device's bytes are in the controller's snapshot. A parallel LCD on a chip
-# select is a `bus-i8080` port mapped into the external bus space. Written
-# from ST RM0351 Rev 11 S16, RM0090, RM0433 Rev 9, DS10198 Rev 11 and ST's
-# CMSIS `stm32l476xx.h`/`stm32f427xx.h`/`stm32h743xx.h` (Apache-2.0); no
+# device's bytes are in the controller's snapshot. `"u5"` is the STM32U5's
+# FSMC (RM0456 S27): the L4's file with `FMCEN`, `NBLSET`, `DATAHLD` and
+# `PCSCNTR`. A parallel LCD on a chip select is a `bus-i8080` port mapped
+# into the external bus space. Written from ST RM0351 Rev 11 S16, RM0090,
+# RM0433 Rev 9, RM0456 Rev 7, DS10198 Rev 11 and ST's CMSIS
+# `stm32l476xx.h`/`stm32f427xx.h`/`stm32h743xx.h`/`stm32u585xx.h`
+# (Apache-2.0); no
 # emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
 # `unsafe`, no dependencies.
 dev-stm32-fmc = []
