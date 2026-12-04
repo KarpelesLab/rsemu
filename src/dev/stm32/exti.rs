@@ -228,8 +228,10 @@ const CLASS_NAME: &str = "st.exti";
 /// The snapshot chunk version. Bump it with the encoding, never on its own.
 const STATE_VERSION: u32 = 1;
 
-/// How many lines the widest part this class models has — an L4's 40.
-pub const MAX_LINES: u32 = 40;
+/// How many lines the widest part this class models has — an L49x/L4Ax's 41
+/// (RM0351 Rev 11 Table 62: line 40 is I2C4's wake-up, "Only for STM32L49x/L4Ax
+/// devices").
+pub const MAX_LINES: u32 = 41;
 
 /// How many lines an F4 has, and the default: 0–22 (RM0090 §12.2.5).
 pub const DEFAULT_LINES: u32 = 23;
@@ -2037,6 +2039,8 @@ mod tests {
         let props = Props::new().with("line-count", Value::from(40u64));
         assert!(Exti::new(&props).is_err());
         let props = Props::new().with("lines", Value::from(41u64));
+        assert_eq!(Exti::new(&props).unwrap().lines(), 41, "an L49x's");
+        let props = Props::new().with("lines", Value::from(42u64));
         assert!(Exti::new(&props).is_err(), "past the widest part modelled");
     }
 

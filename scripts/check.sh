@@ -39,7 +39,8 @@
 #   scripts/check.sh --list       what the stages are
 #
 # Stages:
-#   fast     fmt, both clippy configurations, rustdoc, the dependency policy
+#   fast     fmt, generated machines, both clippy configurations, rustdoc,
+#            the dependency policy
 #   test     --all-features, the default build, --no-default-features
 #   wasm     all three wasm targets, plus the browser cdylib
 #   combos   the derived no_std feature-*combination* builds (see below)
@@ -191,6 +192,8 @@ filtered_test() {
 
 stage_fast() {
   run "fmt" cargo fmt --all --check
+  # The same step CI's rustfmt job runs after `cargo fmt`.
+  run "generated machines" python3 scripts/gen-stm32l4-machines.py --check machines
   run "clippy --all-features" \
     cargo clippy --all-targets --all-features -- -D warnings
   # The second configuration, and the one that matters for ROADMAP §0: clippy

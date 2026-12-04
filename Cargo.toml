@@ -304,6 +304,7 @@ full = [
     "machine-stm32l476",
     "machine-stm32c011",
     "machine-stm32f205",
+    "machine-stm32l496",
     "dev-rp2350",
     "machine-rp2350a",
     "machine-rp2350a-riscv",
@@ -3023,6 +3024,17 @@ machine-stm32f205 = [
     # firmware connects it.
     "dev-usb-dwc2",
 ]
+
+# The STM32L496 board (machines/stm32l496.machine, generated with the L476 by
+# scripts/gen-stm32l4-machines.py): an STM32L496RG -- the L49x/L4Ax half of
+# RM0351, as in the Coldcard Mk3 -- with 1 MiB of flash, 256 KiB of SRAM1 and
+# 64 KiB of SRAM2 (aliased straight after SRAM1), DBGMCU IDCODE 0x461, a
+# fourth I2C, a GPIOI, and an HSI48 that answers its ready bit. The first
+# shipped board with the Firewall in its core's bus path, so a bootloader's
+# call gate and protected segments are enforced (a violation is a system reset
+# with `RCC_CSR.FWRSTF`). The L476's classes plus `dev-stm32-firewall`; adds no
+# dependencies.
+machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall"]
 
 # The Raspberry Pi RP2350's own blocks (src/dev/rp2): the `rp.*` classes --
 # RESETS first, the rest of the SoC as they land -- and the atomic

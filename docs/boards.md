@@ -493,6 +493,15 @@ FS (as a device) and SPI1 (for an OLED) are on it.
 `docs/platforms/stm32f205.md` has the account.
 `rsemu run stm32f205 --media firmware=app.bin`.
 
+`stm32l496` is its sibling from the other half of RM0351, generated from the
+same table: an **STM32L496RG** (the part in the Coldcard Mk3), with 256 KiB of
+SRAM1, 64 KiB of SRAM2 that also answers straight after SRAM1, DBGMCU IDCODE
+`0x461`, a fourth I2C and a GPIOI. It is the first shipped board with the
+**firewall in the core's bus path**: a bootloader's call gate and protected
+segments are enforced, and a read of protected data from outside resets the
+chip with `RCC_CSR.FWRSTF` set.
+`rsemu run stm32l496 --media firmware=app.bin`.
+
 `amiga-a500` is the one that boots a **desktop**. A
 68000, the full custom chipset — Agnus with the copper, the blitter and the
 beam, Denise, Paula, two 8520s, Gary's address decode — and a 3.5-inch drive on

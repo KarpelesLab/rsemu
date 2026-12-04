@@ -187,6 +187,7 @@ features! {
     "machine-stm32l476",
     "machine-stm32c011",
     "machine-stm32f205",
+    "machine-stm32l496",
     "dev-rp2350",
     "machine-rp2350a",
     "machine-rp2350a-riscv",

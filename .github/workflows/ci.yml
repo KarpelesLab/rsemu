@@ -30,6 +30,10 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+      # A generated machine file that no longer matches its generator was
+      # edited by hand, or the generator was edited and not rerun. Cheap, and
+      # nothing else would notice.
+      - run: python3 scripts/gen-stm32l4-machines.py --check machines
 
   clippy:
     name: clippy

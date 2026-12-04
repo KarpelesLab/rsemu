@@ -676,6 +676,20 @@ pub static STM32F205: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32f205.machine"),
 };
 
+/// An STM32L496RG: the L49x/L4Ax half of RM0351, with 256 KiB of SRAM1, 64 KiB
+/// of SRAM2 aliased straight after it, a fourth I2C, and the Firewall in the
+/// core's bus path, so a bootloader's call gate is enforced. Boots on the
+/// 4 MHz MSI through the alias at zero; the `firmware` slot takes the flash
+/// image.
+#[cfg(feature = "machine-stm32l496")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32l496")))]
+pub static STM32L496: CatalogEntry = CatalogEntry {
+    name: "stm32l496",
+    summary: "STM32L496RG: Cortex-M4F up to 80 MHz, 1 MiB flash, 256 + 64 KiB SRAM, GPIO A-I, the firewall enforced",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32l496.machine"),
+};
+
 /// A minimal Z80 board, when this build has a Z80.
 ///
 /// A synthetic board rather than a product: ROM at the reset vector, RAM above
@@ -1238,6 +1252,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32C011);
     #[cfg(feature = "machine-stm32f205")]
     out.push(&STM32F205);
+    #[cfg(feature = "machine-stm32l496")]
+    out.push(&STM32L496);
     #[cfg(feature = "machine-rp2350a")]
     out.push(&RP2350A);
     #[cfg(feature = "machine-rp2350a-riscv")]
@@ -3115,6 +3131,14 @@ mod tests {
             #[cfg(feature = "machine-stm32c011")]
             ("stm32c011", "firmware") => &[
                 0x00, 0x18, 0x00, 0x20, // SP = 0x20001800
+                0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            // An L496 the same way, its stack at the top of SRAM1's 256 KiB.
+            // `tests/stm32l496_board.rs` has the programs that do something.
+            #[cfg(feature = "machine-stm32l496")]
+            ("stm32l496", "firmware") => &[
+                0x00, 0x00, 0x04, 0x20, // SP = 0x20040000
                 0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
                 0xfe, 0xe7, // b .
             ],
