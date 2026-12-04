@@ -103,6 +103,8 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::dev::flash::spinor::migrations(&mut migrations)?;
     #[cfg(feature = "dev-stm32-octospi")]
     crate::dev::stm32::octospi::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-stm32")]
+    crate::dev::stm32::usart::migrations(&mut migrations)?;
     #[cfg(feature = "dev-nes-apu")]
     crate::dev::apu::migrations(&mut migrations)?;
     #[cfg(feature = "dev-nes-ppu")]

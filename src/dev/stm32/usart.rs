@@ -180,6 +180,46 @@
 //! flags, in the USART_ISR are set to their default values"). `Line::hold_back`
 //! has why the frame in flight is not the part's frame in flight.
 //!
+//! **The receiver timeout** (`CR2.RTOEN`, `RTOR.RTO`, `ISR.RTOF`, `CR1.RTOIE`,
+//! cleared by `ICR.RTOCF`; RM0351 Rev 11 §40.5.10) is counted under `"brr"`
+//! on the `f7` and `u5` files, not on an LPUART, which has no `RTOR`: `RTOF`
+//! sets `RTO` bit times after the stop bit of the last frame received, unless
+//! another start bit comes first, and once per quiet line. Under `"tick"` there
+//! is no bit time and `RTOR` is only stored.
+//!
+//! # A single-wire link
+//!
+//! `swi = "<link>"` makes the USART the host end of a
+//! [`bus::swi`](crate::bus::swi) link instead of a character port — the way a
+//! board drives a Microchip CryptoAuthentication part over its single-wire
+//! interface: a USART in half-duplex (`CR3.HDSEL`) at 230.4 kBaud 7N1, one
+//! frame per logical bit (DS40002249B §8.1). Every Coldcard puts its SE1 on
+//! UART4 this way (rsemu #75). It needs `timing = "brr"`, because the part
+//! reads its tokens out of pulse widths, and `kernel-hz`, because a device
+//! cannot learn its clock domain's frequency and the part measures in
+//! microseconds.
+//!
+//! * **Frames, not bytes.** A transmitted frame is what the programmed format
+//!   puts on the line — word length, parity, stop bits, bit time — and the part
+//!   is handed the tokens it samples out of it at its own rate, with the
+//!   longest low time it saw ([`UartFrame::tokens`]). So a frame at the wrong
+//!   rate or width is the malformed token it is on silicon, and a wake is
+//!   whatever `0x00` frame is long enough for the part: the part decides, not
+//!   this end.
+//! * **The echo.** With `HDSEL` and `RE` the receiver hears each frame sent, as
+//!   on the character port, but as the line carried it: a 7-bit frame comes
+//!   back 7 bits wide.
+//! * **The answer.** The part starts driving `TURNAROUND_NS` (64 µs) after the
+//!   host's last frame, one token frame at a time at the token rate, and stops
+//!   when it has nothing more — its answer is over, it is busy, or it is asleep.
+//!   The part does not wait for the receiver. Each token is sampled by this
+//!   receiver at *its* programmed rate and width ([`receive`]); a mismatch sets
+//!   `FE`, `NF` (three samples a bit unless `CR3.ONEBIT`) or `PE` with `RXNE`,
+//!   and a token that arrives while the one before is still unread sets `ORE`.
+//! * **No lock held** across a call into the link: the part takes its own lock
+//!   and reaches its own clock domain, so a frame is handed over after this
+//!   device's critical section ends, as every outward call here is.
+//!
 //! # Sources
 //!
 //! ST **RM0090** rev 21 §30 ("Universal synchronous asynchronous receiver
@@ -188,6 +228,9 @@
 //! chapters, with offsets and bit positions from the `USART_TypeDef` and
 //! `USART_*_Pos` definitions in ST CMSIS `stm32u585xx.h` (Apache-2.0); what
 //! `HAL_UART_Init` polls is from ST's BSD-3-Clause U5 HAL, read for behaviour.
+//! The receiver timeout and the receive-side errors are from ST **RM0351** Rev
+//! 11 §40 (STM32L4); the single-wire link from Microchip **DS40002249B** §8 and
+//! the interface-level analysis of the Coldcard SE1 driver on rsemu #27.
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 //!
 //! [`machines/stm32f407.machine`]: https://github.com/KarpelesLab/rsemu/blob/master/machines/stm32f407.machine
@@ -198,6 +241,9 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use core::fmt;
 
+use crate::bus::swi::{
+    PS_PER_SECOND, SwiLink, TOKEN_FRAME_PS, TURNAROUND_NS, Token, UartFrame, receive,
+};
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::BusError;
 use crate::core::error::{Error, Result};
@@ -220,8 +266,9 @@ const CLASS_NAME: &str = "st.usart";
 /// The snapshot chunk version. Bump it with the encoding, never on its own.
 ///
 /// Version 2 added the idle-line detector's armed flag; a version-1 chunk is
-/// refused rather than guessed at.
-const STATE_VERSION: u32 = 2;
+/// refused rather than guessed at. Version 3 appended `RTOR` for the `f7`
+/// file, the receiver timeout and the single wire ([`migrations`]).
+const STATE_VERSION: u32 = 3;
 
 /// The character port a machine file gets if it names none.
 const DEFAULT_PORT: &str = "console";
@@ -268,9 +315,13 @@ const SR_TXE: u32 = 1 << 7;
 /// The flags that come up set: nothing to send, and the last nothing was sent.
 const SR_RESET: u32 = SR_TC | SR_TXE;
 
+/// `ISR.RTOF`: the receiver timeout has expired (F7 and `u5` layouts only;
+/// RM0351 Rev 11 §40.8.8, bit 11, cleared by `ICR.RTOCF`, the same bit).
+const ISR_RTOF: u32 = 1 << 11;
+
 /// `ICR`'s writable bits on an F7 — the flags a write of one clears. `TXE` and
 /// `RXNE` are not among them: they follow the data registers.
-const ICR_MASK: u32 = SR_PE | SR_FE | SR_NF | SR_ORE | SR_IDLE | SR_TC;
+const ICR_MASK: u32 = SR_PE | SR_FE | SR_NF | SR_ORE | SR_IDLE | SR_TC | ISR_RTOF;
 
 // -- control bits ------------------------------------------------------------
 
@@ -288,6 +339,13 @@ const CR1_TCIE: u32 = 1 << 6;
 const CR1_TXEIE: u32 = 1 << 7;
 /// `CR1.PEIE`.
 const CR1_PEIE: u32 = 1 << 8;
+/// `CR1.PS`: odd parity when set.
+const CR1_PS: u32 = 1 << 9;
+/// `CR1.PCE`: the top bit of the data field is a parity bit.
+const CR1_PCE: u32 = 1 << 10;
+/// `CR1.RTOIE`: the receiver timeout interrupt (F7 and `u5` layouts; RM0351
+/// Rev 11 §40.8.1, bit 26).
+const CR1_RTOIE: u32 = 1 << 26;
 /// `CR1.UE` on the F4: bit 13.
 const CR1_UE_F4: u32 = 1 << 13;
 /// `CR1.UE` on the F7: bit 0.
@@ -302,6 +360,9 @@ const CR1_M1: u32 = 1 << 28;
 const CR2_STOP_SHIFT: u32 = 12;
 /// `CR2.LINEN`.
 const CR2_LINEN: u32 = 1 << 14;
+/// `CR2.RTOEN`: the receiver timeout is counted (F7 and `u5` layouts; RM0351
+/// Rev 11 §40.8.2, bit 23).
+const CR2_RTOEN: u32 = 1 << 23;
 /// `CR3.IREN`.
 const CR3_IREN: u32 = 1 << 1;
 /// `CR3.SCEN`: Smartcard mode.
@@ -316,6 +377,11 @@ const CR3_HDSEL: u32 = 1 << 3;
 const CR3_DMAR: u32 = 1 << 6;
 /// `CR3.DMAT`: transmit by DMA (bit 7 in every layout).
 const CR3_DMAT: u32 = 1 << 7;
+/// `CR3.ONEBIT`: one sample per bit rather than three with a noise check
+/// (RM0351 Rev 11 §40.5.5, bit 11 in every layout).
+const CR3_ONEBIT: u32 = 1 << 11;
+/// `RTOR.RTO[23:0]`: the receiver timeout, in bit times.
+const RTOR_RTO_MASK: u32 = 0x00ff_ffff;
 
 // -- the u5 additions (ST CMSIS `stm32u585xx.h`, `USART_*_Pos`) --------------
 
@@ -473,6 +539,16 @@ struct Line {
     rx_seen: u64,
     /// The tick `IDLE` sets on if no frame arrives first, or [`NO_EVENT`].
     idle_at: u64,
+    /// The error flags (`FE`, `NF`, `PE`) the frame in [`Line::rx`] sets
+    /// when it lands. Only a frame read off an SWI link has any: a host
+    /// port's bytes arrive clean.
+    rx_err: u32,
+    /// The tick `RTOF` sets on if no start bit comes first, or [`NO_EVENT`]
+    /// (RM0351 Rev 11 §40.5.10, "Receiver timeout").
+    rto_at: u64,
+    /// With `swi`: the tick the part starts driving its next token, or
+    /// [`NO_EVENT`] while it is silent. See [`Registers::swi_token`].
+    swi_at: u64,
 }
 
 impl Default for Line {
@@ -484,6 +560,9 @@ impl Default for Line {
             rx_free: 0,
             rx_seen: 0,
             idle_at: NO_EVENT,
+            rx_err: 0,
+            rto_at: NO_EVENT,
+            swi_at: NO_EVENT,
         }
     }
 }
@@ -503,6 +582,9 @@ impl Line {
             rx: held.rx.filter(|&(_, start, _)| start == NO_EVENT),
             rx_free: self.ticks,
             rx_seen: self.ticks,
+            // The part on an SWI link is not reset with the USART: it goes on
+            // driving its answer, into a receiver that is not listening.
+            swi_at: self.swi_at,
             ..Line::default()
         }
     }
@@ -543,6 +625,14 @@ impl Line {
         }
     }
 
+    /// Whether a start bit came before the receiver timeout ran out, which
+    /// stops its count: "no new start bit is detected for more than the RTO
+    /// value" (RM0351 Rev 11 §40.5.10). The frame's end arms it again.
+    fn rto_superseded(&self) -> bool {
+        self.rx
+            .is_some_and(|(_, start, _)| start != NO_EVENT && start < self.rto_at)
+    }
+
     /// The next tick something happens on, or [`NO_EVENT`].
     fn next_event(&self) -> u64 {
         let mut next = NO_EVENT;
@@ -562,6 +652,10 @@ impl Line {
             }
             None => next = next.min(self.idle_at),
         }
+        if !self.rto_superseded() {
+            next = next.min(self.rto_at);
+        }
+        next = next.min(self.swi_at);
         if next == NO_EVENT {
             NO_EVENT
         } else {
@@ -594,7 +688,8 @@ struct State {
     presc: u32,
     /// `AUTOCR` (`u5`).
     autocr: u32,
-    /// `RTOR` (`u5`; stored, the timeout is not modelled).
+    /// `RTOR` (`f7` and `u5`, not an LPUART). The timeout it sets is counted
+    /// under `timing = "brr"` only ([`Registers::arm_rto`]).
     rtor: u32,
     /// The transmit side (`u5`), one deep unless `FIFOEN`.
     txq: Fifo,
@@ -691,6 +786,12 @@ struct Registers {
     next_event: AtomicU64,
     /// The handle that catches this device up before an access.
     lazy: Mutex<Option<LazyHandle>>,
+    /// `swi = "<link>"`: the line is that single-wire link's host end, not
+    /// [`Registers::port`]. Only under `timing = "brr"`.
+    swi: Option<Arc<SwiLink>>,
+    /// `kernel-hz`: the kernel clock's frequency, which turns a tick into the
+    /// time an SWI part measures pulses in. Zero without `swi`.
+    kernel_hz: u64,
 }
 
 impl fmt::Debug for Registers {
@@ -727,6 +828,8 @@ impl Registers {
             // "ORE, NF or FE bits in the USART_SR register" — the error
             // interrupt is `CR3.EIE` and not a `CR1` bit.
             || (sr & (SR_ORE | SR_NF | SR_FE) != 0 && state.cr3 & CR3_EIE != 0)
+            // `RTOF` is never set on the F4 layout, which has no timeout.
+            || (sr & ISR_RTOF != 0 && cr1 & CR1_RTOIE != 0)
             // The `u5` FIFO conditions. The flags are never set on the other
             // variants, so these cost them nothing.
             || (sr & ISR_TXFE != 0 && cr1 & CR1_TXFEIE != 0)
@@ -810,13 +913,10 @@ impl Registers {
 
     // -- timing = "brr" ------------------------------------------------------
 
-    /// How many kernel-clock ticks one frame of the programmed format takes:
-    /// what is on the wire from the start bit to the end of the stop bits,
-    /// plus the Smartcard guard time when `with_guard` (the transmitter's
-    /// `TC` waits for it, RM0434 §36.5.16). See the module documentation.
-    fn frame_ticks(&self, state: &State, with_guard: bool) -> u64 {
+    /// One bit time in quarter kernel clocks, `PRESC` included (RM0434
+    /// §36.5.7; see the module documentation).
+    fn bit_quarters(&self, state: &State) -> u64 {
         let brr = u64::from(state.brr);
-        // One bit, in quarter kernel clocks.
         let bit_q = if self.lpuart {
             // "LPUARTDIV = 256 × fCK / baud" (RM0434 §37.4.7).
             brr * 4 / 256
@@ -833,25 +933,6 @@ impl Registers {
             }
         }
         .max(4);
-        let data: u64 = match (
-            self.variant != Variant::F4 && state.cr1 & CR1_M1 != 0,
-            state.cr1 & CR1_M0 != 0,
-        ) {
-            (false, false) => 8,
-            (false, true) => 9,
-            (true, _) => 7,
-        };
-        // STOP: 00 = 1, 01 = 0.5, 10 = 2, 11 = 1.5 stop bits, in half bits.
-        let stop_half: u64 = match (state.cr2 >> CR2_STOP_SHIFT) & 3 {
-            0 => 2,
-            1 => 1,
-            2 => 4,
-            _ => 3,
-        };
-        let mut half_bits = 2 * (1 + data) + stop_half;
-        if with_guard && state.cr3 & CR3_SCEN != 0 && !self.lpuart {
-            half_bits += 2 * u64::from((state.gtpr >> 8) & 0xff);
-        }
         let presc = if self.variant == Variant::U5 {
             // PRESCALER: /1 /2 /4 /6 /8 /10 /12 /16 /32 /64 /128 /256.
             const DIV: [u64; 12] = [1, 2, 4, 6, 8, 10, 12, 16, 32, 64, 128, 256];
@@ -859,7 +940,41 @@ impl Registers {
         } else {
             1
         };
-        (half_bits * bit_q * presc / 8).max(1)
+        bit_q * presc
+    }
+
+    /// The data field's width, parity bit included: `CR1.M1:M0`.
+    fn data_bits(&self, state: &State) -> u64 {
+        match (
+            self.variant != Variant::F4 && state.cr1 & CR1_M1 != 0,
+            state.cr1 & CR1_M0 != 0,
+        ) {
+            (false, false) => 8,
+            (false, true) => 9,
+            (true, _) => 7,
+        }
+    }
+
+    /// `CR2.STOP` in half bits: 00 = 1, 01 = 0.5, 10 = 2, 11 = 1.5 stop bits.
+    fn stop_half_bits(state: &State) -> u64 {
+        match (state.cr2 >> CR2_STOP_SHIFT) & 3 {
+            0 => 2,
+            1 => 1,
+            2 => 4,
+            _ => 3,
+        }
+    }
+
+    /// How many kernel-clock ticks one frame of the programmed format takes:
+    /// what is on the wire from the start bit to the end of the stop bits,
+    /// plus the Smartcard guard time when `with_guard` (the transmitter's
+    /// `TC` waits for it, RM0434 §36.5.16). See the module documentation.
+    fn frame_ticks(&self, state: &State, with_guard: bool) -> u64 {
+        let mut half_bits = 2 * (1 + self.data_bits(state)) + Registers::stop_half_bits(state);
+        if with_guard && state.cr3 & CR3_SCEN != 0 && !self.lpuart {
+            half_bits += 2 * u64::from((state.gtpr >> 8) & 0xff);
+        }
+        (half_bits * self.bit_quarters(state) / 8).max(1)
     }
 
     /// Whether the baud-rate generator can clock a bit in at all.
@@ -886,6 +1001,140 @@ impl Registers {
     /// receiver enabled, and a baud rate to sample at.
     fn listening(&self, state: &State) -> bool {
         self.enabled(state) && state.cr1 & CR1_RE != 0 && self.baud_runs(state)
+    }
+
+    // -- the receiver timeout ------------------------------------------------
+
+    /// Whether this block counts a receiver timeout: `CR2.RTOEN`, on a layout
+    /// that has an `RTOR` — not the F4's, and not an LPUART's (RM0351 Rev 11
+    /// §41.7 lists none).
+    fn rto_enabled(&self, state: &State) -> bool {
+        self.variant != Variant::F4 && !self.lpuart && state.cr2 & CR2_RTOEN != 0
+    }
+
+    /// A frame ended at `end`, and the receiver timeout counts `RTOR.RTO` bit
+    /// times from its stop bit: "the timeout corresponds to the number of
+    /// bit durations … after the last stop bit" (RM0351 Rev 11 §40.5.10).
+    /// Only under `timing = "brr"`, which is the only model with a bit time.
+    fn arm_rto(&self, state: &mut State, end: u64) {
+        state.line.rto_at = if self.timed && self.rto_enabled(state) {
+            let bits = u64::from(state.rtor & RTOR_RTO_MASK);
+            end.saturating_add(bits * self.bit_quarters(state) / 4)
+        } else {
+            NO_EVENT
+        };
+    }
+
+    // -- swi = "<link>" ------------------------------------------------------
+
+    /// `ps` picoseconds in kernel-clock ticks, rounded up so a delay is never
+    /// shorter than the one asked for.
+    fn ps_ticks(&self, ps: u64) -> u64 {
+        let ticks =
+            (u128::from(ps) * u128::from(self.kernel_hz)).div_ceil(u128::from(PS_PER_SECOND));
+        u64::try_from(ticks).unwrap_or(u64::MAX)
+    }
+
+    /// One bit time of the programmed format, in picoseconds.
+    fn bit_time_ps(&self, state: &State) -> u64 {
+        let ps = u128::from(self.bit_quarters(state)) * u128::from(PS_PER_SECOND)
+            / (4 * u128::from(self.kernel_hz.max(1)));
+        u64::try_from(ps).unwrap_or(u64::MAX)
+    }
+
+    /// Whether `payload`'s parity bit should be set under `CR1.PS`: even
+    /// parity makes the count of ones even, odd parity odd.
+    fn parity_bit(state: &State, payload: u16) -> bool {
+        (payload.count_ones() & 1 == 1) != (state.cr1 & CR1_PS != 0)
+    }
+
+    /// What the transmitter puts on the line for `byte`: the programmed word
+    /// length, with its top bit replaced by the parity bit under `CR1.PCE`,
+    /// the programmed stop bits and the programmed bit time.
+    fn line_frame(&self, state: &State, byte: u8) -> UartFrame {
+        let bits = self.data_bits(state) as u32;
+        let mut data = u16::from(byte);
+        if state.cr1 & CR1_PCE != 0 {
+            let payload = data & ((1 << (bits - 1)) - 1);
+            data = payload | u16::from(Registers::parity_bit(state, payload)) << (bits - 1);
+        } else {
+            data &= (1 << bits) - 1;
+        }
+        UartFrame {
+            data,
+            data_bits: bits,
+            stop_half_bits: Registers::stop_half_bits(state) as u32,
+            bit_ps: self.bit_time_ps(state),
+        }
+    }
+
+    /// What the receiver makes of a token the part drove: the data field and
+    /// the error flags it sets — `FE` for a stop bit sampled low, `NF` for
+    /// three samples that disagreed (unless `CR3.ONEBIT`), `PE` for a parity
+    /// bit that does not match (RM0351 Rev 11 §40.5.5 to §40.5.7).
+    ///
+    /// `RDR` is eight bits wide in this model, so a nine-bit word keeps its
+    /// low eight, as everywhere else in it.
+    fn swi_receive(&self, state: &State, token: Token) -> (u8, u32) {
+        let bits = self.data_bits(state) as u32;
+        let heard = receive(
+            token,
+            bits,
+            self.bit_time_ps(state),
+            state.cr3 & CR3_ONEBIT == 0,
+        );
+        let mut err = 0;
+        if heard.framing_error {
+            err |= SR_FE;
+        }
+        if heard.noise {
+            err |= SR_NF;
+        }
+        if state.cr1 & CR1_PCE != 0 {
+            let payload = heard.data & ((1 << (bits - 1)) - 1);
+            let parity = (heard.data >> (bits - 1)) & 1 != 0;
+            if parity != Registers::parity_bit(state, payload) {
+                err |= SR_PE;
+            }
+        }
+        (heard.data as u8, err)
+    }
+
+    /// The part's token starting at `at` is on the line: the receiver takes
+    /// it if it is listening, and the next one is due a token frame later.
+    ///
+    /// `None` is a part that is not driving — it had nothing to send, it is
+    /// busy or asleep, or its answer is over — and the line is quiet until
+    /// the host next sends ([`Registers::complete_due`]).
+    ///
+    /// The part does not wait for the receiver: a token that arrives while
+    /// the one before it is still waiting for room sets `ORE` and is lost,
+    /// as on the part. A frame held back from a reconfiguration
+    /// ([`Line::hold_back`]) is dropped, not restarted — it was driven by a
+    /// part that has moved on, not queued by a host port.
+    fn swi_token(&self, state: &mut State, at: u64, token: Option<Token>) {
+        if state.line.swi_at != at {
+            // The host sent a frame meanwhile, which restarts the turnaround.
+            return;
+        }
+        let Some(token) = token else {
+            state.line.swi_at = NO_EVENT;
+            return;
+        };
+        state.line.swi_at = at.saturating_add(self.ps_ticks(TOKEN_FRAME_PS));
+        if matches!(state.line.rx, Some((_, NO_EVENT, _))) {
+            state.line.rx = None;
+        }
+        if !self.listening(state) {
+            return;
+        }
+        if state.line.rx.is_some() {
+            state.sr |= SR_ORE;
+            return;
+        }
+        let (byte, err) = self.swi_receive(state, token);
+        state.line.rx = Some((byte, at, at.saturating_add(self.frame_ticks(state, false))));
+        state.line.rx_err = err;
     }
 
     /// Move the next byte waiting to be sent into the idle transmit shift
@@ -978,14 +1227,16 @@ impl Registers {
             }
             line.rx_free = line.rx_free.saturating_add(delta);
             line.rx_seen = line.rx_seen.saturating_add(delta);
-            if line.idle_at != NO_EVENT {
-                line.idle_at = line.idle_at.saturating_add(delta);
+            for at in [&mut line.idle_at, &mut line.rto_at, &mut line.swi_at] {
+                if *at != NO_EVENT {
+                    *at = at.saturating_add(delta);
+                }
             }
             self.publish(&state);
             return;
         }
         loop {
-            let (landed, more) = {
+            let (landed, more, sent, due) = {
                 let mut state = self.state.lock();
                 self.start_reception(&mut state);
                 // A byte found in the port may have ended already (it was sent
@@ -1007,14 +1258,33 @@ impl Registers {
                         state.line.rx_seen = state.line.ticks;
                     }
                     self.publish(&state);
-                    (landed, false)
+                    (landed, false, None, None)
                 } else {
                     state.line.ticks = next;
-                    self.complete_due(&mut state, next);
+                    let sent = self.complete_due(&mut state, next);
+                    let due = (state.line.swi_at <= next).then_some(state.line.swi_at);
                     self.publish(&state);
-                    (landed, true)
+                    (landed, true, sent, due)
                 }
             };
+            // The single wire's two outward calls, with no lock held: the
+            // link reaches the part, and the part its own clock domain.
+            if let Some(link) = &self.swi {
+                if let Some(frame) = sent {
+                    // What the part samples out of the frame the guest's
+                    // format put on the line, and the low time it measured:
+                    // the part, not this end, decides what is a wake.
+                    for (token, low_ns) in frame.tokens() {
+                        link.deliver(token, low_ns);
+                    }
+                }
+                if let Some(at) = due {
+                    let token = link.recv();
+                    let mut state = self.state.lock();
+                    self.swi_token(&mut state, at, token);
+                    self.publish(&state);
+                }
+            }
             if landed || more {
                 self.refresh_irq();
             }
@@ -1037,6 +1307,14 @@ impl Registers {
     /// A byte held back from an earlier reconfiguration ([`Line::hold_back`])
     /// goes first: it was at the head of the host's input when it was taken.
     fn start_reception(&self, state: &mut State) {
+        if self.swi.is_some() {
+            // The part's tokens arrive by [`Registers::swi_token`], at the
+            // instant it drives them; there is no host queue to take from.
+            if matches!(state.line.rx, Some((_, NO_EVENT, _))) {
+                state.line.rx = None;
+            }
+            return;
+        }
         if !self.listening(state) {
             return;
         }
@@ -1085,7 +1363,10 @@ impl Registers {
         if end <= now && self.rx_room(state) {
             state.line.rx = None;
             state.line.rx_free = end;
+            // Set with `RXNE`, as the part sets them (RM0351 Rev 11 §40.5.5).
+            state.sr |= core::mem::take(&mut state.line.rx_err);
             self.receive_frame(state, byte);
+            self.arm_rto(state, end);
             state.line.idle_at = now.max(end).saturating_add(self.frame_ticks(state, false));
             self.start_reception(state);
             return true;
@@ -1094,17 +1375,37 @@ impl Registers {
     }
 
     /// Everything whose instant is `now`: a transmitted frame's end, a
-    /// received frame's end, the idle line.
-    fn complete_due(&self, state: &mut State, now: u64) {
+    /// received frame's end, the idle line, the receiver timeout.
+    ///
+    /// With `swi`, a transmitted frame is returned rather than written to
+    /// the host port, for [`Registers::advance_timed`] to hand the link once
+    /// this device's lock is released; and the part's answer, if it has one,
+    /// starts `TURNAROUND_NS` after it.
+    fn complete_due(&self, state: &mut State, now: u64) -> Option<UartFrame> {
+        let mut sent = None;
         if let Some((byte, end)) = state.line.tx
             && end <= now
         {
-            if self.port.write_byte(byte) {
+            let accepted = if self.swi.is_some() {
+                let frame = self.line_frame(state, byte);
+                sent = Some(frame);
+                // A host frame also ends whatever the part was driving: it
+                // hears the host, and answers after the turnaround if at all.
+                state.line.swi_at = now.saturating_add(self.ps_ticks(TURNAROUND_NS * 1_000));
+                true
+            } else {
+                self.port.write_byte(byte)
+            };
+            if accepted {
                 state.line.tx = None;
                 // In half-duplex (and Smartcard mode, with
-                // `smartcard-echo`) the receiver hears it (see `echo`).
+                // `smartcard-echo`) the receiver hears it (see `echo`) —
+                // as the line carried it, so a seven-bit frame comes back
+                // seven bits wide.
                 if self.hears_itself(state) {
-                    self.receive_frame(state, byte);
+                    let heard = sent.map_or(byte, |frame: UartFrame| frame.data as u8);
+                    self.receive_frame(state, heard);
+                    self.arm_rto(state, now);
                     state.line.idle_at = now.saturating_add(self.frame_ticks(state, false));
                 }
                 self.kick_tx(state);
@@ -1132,6 +1433,13 @@ impl Registers {
         } else if state.line.idle_at <= now {
             self.idle_due(state);
         }
+        if state.line.rto_at <= now && !state.line.rto_superseded() {
+            state.line.rto_at = NO_EVENT;
+            if self.enabled(state) && self.rto_enabled(state) {
+                state.sr |= ISR_RTOF;
+            }
+        }
+        sent
     }
 
     /// The line has been quiet for a frame since the last one arrived.
@@ -1489,10 +1797,9 @@ impl Registers {
 
             // The `u5` additions first; it shares the rest with the F7.
             (Variant::U5, 0x10 | 0x14) if self.lpuart => 0,
-            // An `f7` LPUART has no `GTPR` either (the `f7` file models no
-            // `RTOR` for anyone).
-            (Variant::F7, 0x10) if self.lpuart => 0,
-            (Variant::U5, 0x14) => state.rtor,
+            // An `f7` LPUART has no `GTPR` or `RTOR` either.
+            (Variant::F7, 0x10 | 0x14) if self.lpuart => 0,
+            (Variant::F7 | Variant::U5, 0x14) => state.rtor,
             // `RQR` is write-only.
             (Variant::U5, 0x18) => 0,
             (Variant::U5, 0x1c) => self.isr(state),
@@ -1514,7 +1821,7 @@ impl Registers {
             // `TDR` is write-only in effect; a read returns what was last put
             // there, which is what the part does and what nothing relies on.
             (Variant::F7 | Variant::U5, 0x28) => u32::from(state.tdr),
-            // `RTOR` and `RQR` are not modelled; they read as zero, as does
+            // The `f7` file has no `RQR` decoded; it reads as zero, as does
             // anything else in the aperture.
             _ => 0,
         }
@@ -1531,6 +1838,11 @@ impl Registers {
         let listening = self.listening(&state);
         if !listening || state.brr != brr {
             state.line.hold_back();
+            if self.swi.is_some() && matches!(state.line.rx, Some((_, NO_EVENT, _))) {
+                // The part drove that frame and has moved on: it is not
+                // waiting at the head of a queue (`Registers::swi_token`).
+                state.line.rx = None;
+            }
         }
         if listening && !was_listening {
             // "Receiver is enabled and begins searching for a start bit"
@@ -1575,13 +1887,14 @@ impl Registers {
                     let now = state.line.ticks;
                     state.line.rx = state.line.rx.filter(|&(_, _, end)| end > now);
                     state.line.idle_at = NO_EVENT;
+                    state.line.rto_at = NO_EVENT;
                 }
                 Registers::sync_fifo_flags(state);
             }
             (Variant::F7 | Variant::U5, 0x0c) if self.lpuart => state.brr = value & 0xf_ffff,
             (Variant::U5, 0x10 | 0x14) if self.lpuart => {}
-            (Variant::F7, 0x10) if self.lpuart => {}
-            (Variant::U5, 0x14) => state.rtor = value,
+            (Variant::F7, 0x10 | 0x14) if self.lpuart => {}
+            (Variant::F7 | Variant::U5, 0x14) => state.rtor = value,
             (Variant::U5, 0x18) => {
                 if value & RQR_RXFRQ != 0 {
                     state.rxq.clear();
@@ -1711,6 +2024,8 @@ impl MemOps for Registers {
         state.line.tx.is_none()
             && state.line.rx.is_none()
             && state.line.idle_at == NO_EVENT
+            && state.line.rto_at == NO_EVENT
+            && state.line.swi_at == NO_EVENT
             && state.txq.len() == 0
     }
 
@@ -1787,7 +2102,10 @@ impl Usart {
     /// one this class does not know was given.
     pub fn new(props: &Props) -> Result<Usart> {
         let mut r = props.reader();
-        let port_name = r.or("port", String::from(DEFAULT_PORT))?;
+        let port_given: Option<String> = r.optional("port")?;
+        let port_name = port_given
+            .clone()
+            .unwrap_or_else(|| String::from(DEFAULT_PORT));
         let variant = match r.or_enum("variant", "f4", &["f4", "f7", "u5"])? {
             "f7" => Variant::F7,
             "u5" => Variant::U5,
@@ -1796,6 +2114,8 @@ impl Usart {
         let lpuart = r.or("lpuart", false)?;
         let timed = r.or_enum("timing", "tick", &["tick", "brr"])? == "brr";
         let smartcard_echo = r.or("smartcard-echo", false)?;
+        let swi: Option<String> = r.optional("swi")?;
+        let kernel_hz: Option<u64> = r.optional("kernel-hz")?;
         r.finish()?;
         if lpuart && variant == Variant::F4 {
             return Err(Error::Property(
@@ -1804,9 +2124,55 @@ impl Usart {
                     .to_string(),
             ));
         }
-        let port = ports::attach(props, &port_name)?;
-        let usart = Usart::build(port, port_name, variant, lpuart);
-        let usart = if timed { usart.timed() } else { usart };
+        let usart = match swi {
+            None => {
+                if kernel_hz.is_some() {
+                    return Err(Error::Property(
+                        "`kernel-hz` is only read with `swi`: a character port has no notion of \
+                         time to convert ticks into"
+                            .to_string(),
+                    ));
+                }
+                let port = ports::attach(props, &port_name)?;
+                Usart::build(port, port_name, variant, lpuart)
+            }
+            Some(link_name) => {
+                if port_given.is_some() {
+                    return Err(Error::Property(
+                        "`swi` and `port` are two different lines: a USART on a single-wire link \
+                         has no character port"
+                            .to_string(),
+                    ));
+                }
+                if !timed {
+                    return Err(Error::Property(
+                        "`swi` needs `timing = \"brr\"`: a single-wire part reads its tokens \
+                         out of pulse widths, so the frame has to take its programmed time"
+                            .to_string(),
+                    ));
+                }
+                let Some(kernel_hz) = kernel_hz.filter(|&hz| hz > 0) else {
+                    return Err(Error::Property(
+                        "`swi` needs a nonzero `kernel-hz`, the kernel clock's frequency: a \
+                         device cannot learn its clock domain's rate, and a wake is told from a \
+                         token by its width in microseconds"
+                            .to_string(),
+                    ));
+                };
+                let link = crate::bus::swi::links::attach(props, &link_name)?;
+                // The line is the link; the port is a private one nothing
+                // reaches, so a USART on a single wire never takes the console.
+                let port: Arc<dyn CharDevice> = Arc::new(crate::host::chardev::CharPort::new());
+                Usart::build(port, format!("swi:{link_name}"), variant, lpuart)
+                    .timed()
+                    .with_swi(link, kernel_hz)
+            }
+        };
+        let usart = if timed && !usart.is_timed() {
+            usart.timed()
+        } else {
+            usart
+        };
         Ok(if smartcard_echo {
             usart.with_smartcard_echo()
         } else {
@@ -1858,6 +2224,8 @@ impl Usart {
             ticks: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
+            swi: None,
+            kernel_hz: 0,
         });
         let region = Arc::new(Region::io(
             "usart",
@@ -1903,6 +2271,30 @@ impl Usart {
             unreachable!("the register block is shared only once realized");
         };
         regs.smartcard_echo = true;
+        let regs = Arc::new(regs);
+        let region = Arc::new(Region::io(
+            "usart",
+            regs.variant.register_bytes(),
+            Arc::clone(&regs) as Arc<dyn MemOps>,
+        ));
+        Usart { regs, region }
+    }
+
+    /// The same USART as the host end of the single-wire link `link`, its
+    /// kernel clock running at `kernel_hz`: each frame the transmitter sends
+    /// is handed to the part as the tokens it samples out of it, and the
+    /// part's answer arrives as received frames (see the module
+    /// documentation, *A single-wire link*). Needs [`Usart::timed`], and
+    /// only before the device is registered with a machine.
+    #[must_use]
+    pub fn with_swi(self, link: Arc<SwiLink>, kernel_hz: u64) -> Usart {
+        let Usart { regs, region } = self;
+        drop(region);
+        let Ok(mut regs) = Arc::try_unwrap(regs) else {
+            unreachable!("the register block is shared only once realized");
+        };
+        regs.swi = Some(link);
+        regs.kernel_hz = kernel_hz.max(1);
         let regs = Arc::new(regs);
         let region = Arc::new(Region::io(
             "usart",
@@ -2015,6 +2407,14 @@ impl Device for Usart {
             w.write_u64(line.rx_seen)?;
             w.write_u64(line.idle_at)?;
         }
+        // Version 3's tail, on every instance so an upgrade step needs no
+        // construction property to find it (`migrations`): `RTOR` for the
+        // `f7` file (a `u5` saved it above, and writes it again here), then
+        // the receiver timeout and the single wire.
+        w.write_u32(state.rtor)?;
+        w.write_u32(state.line.rx_err)?;
+        w.write_u64(state.line.rto_at)?;
+        w.write_u64(state.line.swi_at)?;
         Ok(())
         // The port's queues are deliberately absent: what a user has typed and
         // not yet been read, and what the terminal has shown, are the host's
@@ -2067,6 +2467,13 @@ impl Device for Usart {
             line.rx_seen = r.read_u64()?;
             line.idle_at = r.read_u64()?;
         }
+        let rtor = r.read_u32()?;
+        if self.regs.variant != Variant::U5 {
+            state.rtor = rtor;
+        }
+        state.line.rx_err = r.read_u32()? & (SR_FE | SR_NF | SR_PE);
+        state.line.rto_at = r.read_u64()?;
+        state.line.swi_at = r.read_u64()?;
         {
             let mut guard = self.regs.state.lock();
             *guard = state;
@@ -2223,6 +2630,18 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "in Smartcard mode with RE set, the receiver hears every frame sent, as in half-duplex (default false)",
         },
+        PropertySpec {
+            name: "swi",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the bus::swi link this USART is the host end of, by name, instead of a character port; needs timing = \"brr\" and kernel-hz",
+        },
+        PropertySpec {
+            name: "kernel-hz",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the kernel clock's frequency in Hz, with swi: what turns a tick into the pulse widths a single-wire part measures",
+        },
     ],
     construct: |props| Ok(Box::new(Usart::new(props)?)),
 };
@@ -2245,6 +2664,36 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Usart::new(props)?)))
 }
 
+/// Register this class's snapshot upgrade steps.
+///
+/// `crate::machine::default_migrations` calls this, so a save state written by
+/// an older build loads through [`Machine::load`](crate::machine::Machine::load)
+/// with nothing for the caller to arrange.
+///
+/// # v2 -> v3: the receiver timeout and the single wire
+///
+/// v3 appends a fixed tail to every instance, whatever its variant and
+/// timing: `RTOR` (`u32`), the landing frame's error flags (`u32`), the tick
+/// `RTOF` sets on and the tick the SWI part next drives (`u64` each). The v2
+/// encoding is a prefix of the v3 one, so the step copies it verbatim and
+/// appends what a v2 build meant: an `f7` file wrote `RTOR` nowhere and read
+/// it as zero, no frame carried an error, and neither event was scheduled.
+/// A `u5` saved its `RTOR` earlier in the chunk, and `load` keeps that one.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered for this class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 2, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_u32(0)?;
+        out.write_u32(0)?;
+        out.write_u64(NO_EVENT)?;
+        out.write_u64(NO_EVENT)
+    })
+}
+
 /// What the validator should know about `st.usart`.
 #[must_use]
 pub fn schema() -> ClassSchema {
@@ -2254,6 +2703,8 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("lpuart", ValueKind::Bool))
         .prop(PropSchema::new("timing", ValueKind::Str).values(&["tick", "brr"]))
         .prop(PropSchema::new("smartcard-echo", ValueKind::Bool))
+        .prop(PropSchema::new("swi", ValueKind::Str))
+        .prop(PropSchema::new("kernel-hz", ValueKind::Uint))
         .region("")
         .region("regs")
         // An M-profile board wires this straight to the core: `wire
@@ -2270,8 +2721,10 @@ pub fn schema() -> ClassSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use alloc::vec::Vec;
 
+    use crate::bus::swi::SwiSlave;
     use crate::core::clock::GlobalTime;
     use crate::core::props::Value;
     use crate::core::registry::Registry;
@@ -3636,5 +4089,335 @@ mod tests {
         assert_eq!(Device::next_event_tick(&usart), Some(300 + 160));
         at(&usart, 460);
         assert_eq!(peek(&usart, map.rdr), u32::from(b'a'));
+    }
+
+    // -- the receiver timeout ------------------------------------------------
+
+    #[test]
+    fn the_receiver_timeout_counts_rto_bit_times_from_the_last_stop_bit() {
+        // RM0351 Rev 11 §40.5.10. BRR = 16: sixteen kernel clocks a bit, so a
+        // frame is 160 and RTO = 24 is 384 after it.
+        let (usart, port, map) = timed(Variant::F7);
+        poke(&usart, map.brr, 16);
+        poke(&usart, 0x14, 24);
+        assert_eq!(peek(&usart, 0x14), 24, "the f7 file decodes RTOR");
+        poke(&usart, 0x04, CR2_RTOEN);
+        poke(&usart, map.cr1, map.ue | CR1_TE | CR1_RE | CR1_RTOIE);
+        port.feed(b"ab");
+        at(&usart, 160);
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'a'));
+        // `b` starts at 160, before the count runs out: no timeout between.
+        at(&usart, 320);
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'b'));
+        at(&usart, 320 + 383);
+        assert_eq!(peek(&usart, map.sr) & ISR_RTOF, 0);
+        at(&usart, 320 + 384);
+        assert_eq!(peek(&usart, map.sr) & ISR_RTOF, ISR_RTOF);
+        assert!(usart.irq_level().is_high(), "RTOIE");
+        poke(&usart, map.icr.unwrap(), ISR_RTOF);
+        assert_eq!(peek(&usart, map.sr) & ISR_RTOF, 0, "ICR.RTOCF");
+        assert!(!usart.irq_level().is_high());
+        // Once per quiet line, and not at all without RTOEN.
+        assert_eq!(Device::next_event_tick(&usart), None);
+        poke(&usart, 0x04, 0);
+        port.feed(b"c");
+        at(&usart, 2_000);
+        assert_eq!(peek(&usart, map.rdr), u32::from(b'c'));
+        at(&usart, 10_000);
+        assert_eq!(peek(&usart, map.sr) & ISR_RTOF, 0);
+    }
+
+    #[test]
+    fn a_v2_snapshot_upgrades_to_v3() {
+        let (saved, port, map) = timed(Variant::F7);
+        poke(&saved, map.brr, 16);
+        enable(&saved, map);
+        port.feed(b"R");
+        at(&saved, 50);
+        let mut shape = MachineShape::new();
+        shape.add_device("usart", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape.clone());
+        {
+            let mut chunk = w.chunk("usart", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(&saved, &mut chunk).unwrap();
+        }
+        let v3 = w.to_vec().unwrap();
+        let reader = StateReader::new(&v3).unwrap();
+        let (_, _, body) = reader.load_raw("usart").unwrap();
+        // A v2 build wrote everything but the 24-byte tail.
+        let mut w = StateWriter::new(shape);
+        w.raw_chunk("usart", CLASS_NAME, 2, &body[..body.len() - 24])
+            .unwrap();
+        let v2 = w.to_vec().unwrap();
+
+        let mut steps = Migrations::new();
+        migrations(&mut steps).unwrap();
+        let (restored, _, _) = timed(Variant::F7);
+        let reader = StateReader::new(&v2).unwrap();
+        let chunk = reader
+            .load("usart", CLASS_NAME, STATE_VERSION, &steps)
+            .unwrap();
+        assert!(chunk.migrated());
+        Device::load(&restored, &mut chunk.reader()).unwrap();
+        let want = *saved.regs.state.lock();
+        let got = *restored.regs.state.lock();
+        assert_eq!(got, want);
+    }
+
+    // -- swi = "<link>" ------------------------------------------------------
+
+    /// The Coldcard's SE1 line (rsemu #27's comment, §2): UART4 with an
+    /// 80 MHz kernel clock, `BRR = 0x15B` (≈ 230 548 Bd), 7N1, half-duplex,
+    /// one sample a bit, and a 24-bit-time receiver timeout ending each read.
+    const SWI_HZ: u64 = 80_000_000;
+    const SWI_BRR: u32 = 0x15b;
+
+    /// A part that records what it hears and drives what it is given.
+    #[derive(Debug)]
+    struct Part {
+        heard: Mutex<Vec<(Token, u64)>>,
+        says: Mutex<alloc::collections::VecDeque<Token>>,
+    }
+
+    impl Part {
+        fn new(says: &[Token]) -> Arc<Part> {
+            Arc::new(Part {
+                heard: Mutex::new(Vec::new()),
+                says: Mutex::new(says.iter().copied().collect()),
+            })
+        }
+    }
+
+    impl SwiSlave for Part {
+        fn token(&self, token: Token, low_ns: u64) {
+            self.heard.lock().push((token, low_ns));
+        }
+
+        fn next_token(&self) -> Option<Token> {
+            self.says.lock().pop_front()
+        }
+    }
+
+    /// A USART on a fresh link to `slave`, set up as the Coldcard sets UART4
+    /// up, at `brr`.
+    fn on_wire(slave: Arc<dyn SwiSlave>, brr: u32) -> Usart {
+        let link = Arc::new(SwiLink::new());
+        link.attach(slave).unwrap();
+        let (usart, _port, map) = timed(Variant::F7);
+        let usart = usart.with_swi(link, SWI_HZ);
+        poke(&usart, map.brr, brr);
+        poke(&usart, 0x14, 24);
+        poke(&usart, 0x04, CR2_RTOEN);
+        poke(&usart, map.cr3, CR3_HDSEL | CR3_ONEBIT);
+        poke(&usart, map.cr1, map.ue | CR1_TE | CR1_RE | CR1_M1);
+        usart
+    }
+
+    /// Run the line to its next event, if it has one by `limit`.
+    fn step(usart: &Usart, limit: u64) -> bool {
+        match Device::next_event_tick(usart) {
+            Some(tick) if tick <= limit => {
+                at(usart, tick);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Read `RDR` if a byte is in it, as a polling driver does.
+    fn take(usart: &Usart, got: &mut Vec<u8>) {
+        if peek(usart, F7_MAP.sr) & SR_RXNE != 0 {
+            got.push(peek(usart, F7_MAP.rdr) as u8);
+        }
+    }
+
+    /// Send `bytes` a frame at a time, polling `TXE` and then `TC`, and
+    /// reading every byte that lands meanwhile — which, in half-duplex, is
+    /// the guest's own echo.
+    fn swi_send(usart: &Usart, bytes: &[u8]) -> Vec<u8> {
+        let limit = Device::current_tick(usart) + SWI_HZ;
+        let mut got = Vec::new();
+        for &byte in bytes {
+            while peek(usart, F7_MAP.sr) & SR_TXE == 0 {
+                take(usart, &mut got);
+                assert!(step(usart, limit), "the transmitter stalled");
+            }
+            poke(usart, F7_MAP.tdr, u32::from(byte));
+        }
+        while peek(usart, F7_MAP.sr) & SR_TC == 0 {
+            take(usart, &mut got);
+            assert!(step(usart, limit), "the transmitter stalled");
+        }
+        take(usart, &mut got);
+        got
+    }
+
+    /// Read until the receiver timeout says the part has stopped, and clear
+    /// it: the Coldcard's read loop.
+    fn swi_listen(usart: &Usart) -> Vec<u8> {
+        let limit = Device::current_tick(usart) + SWI_HZ;
+        let mut got = Vec::new();
+        loop {
+            take(usart, &mut got);
+            if peek(usart, F7_MAP.sr) & ISR_RTOF != 0 {
+                break;
+            }
+            assert!(step(usart, limit), "no receiver timeout");
+        }
+        poke(usart, 0x20, ICR_MASK);
+        got
+    }
+
+    /// `bytes` as the UART bytes that carry them, eight tokens each.
+    fn on_the_wire(bytes: &[u8]) -> Vec<u8> {
+        bytes
+            .iter()
+            .flat_map(|&byte| crate::bus::swi::tokens_of(byte).map(|token| token.0))
+            .collect()
+    }
+
+    /// The Coldcard's decode: each `0x7F` a one and anything else a zero,
+    /// eight to a byte, least significant first.
+    fn decoded(frames: &[u8]) -> Vec<u8> {
+        frames
+            .chunks(8)
+            .map(|bits| {
+                bits.iter()
+                    .enumerate()
+                    .fold(0, |byte, (n, &f)| byte | u8::from(f == 0x7f) << n)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_frame_reaches_the_part_as_the_token_it_samples_out_of_it() {
+        let part = Part::new(&[]);
+        let usart = on_wire(Arc::clone(&part) as Arc<dyn SwiSlave>, SWI_BRR);
+        assert_eq!(swi_send(&usart, &[0x7f, 0x7d, 0x00]), [0x7f, 0x7d, 0x00]);
+        let heard = core::mem::take(&mut *part.heard.lock());
+        assert_eq!(heard[0].0, Token::ONE);
+        assert_eq!(heard[1].0, Token::ZERO);
+        // The stock wake: 0x00 at the token rate, eight bit times low.
+        assert_eq!(heard[2].0, Token::WAKE);
+        assert!((34_600..34_800).contains(&heard[2].1), "{}", heard[2].1);
+
+        // rsemu #75: "At 115200 baud, a 0x7F frame is not a valid token."
+        let usart = on_wire(Arc::clone(&part) as Arc<dyn SwiSlave>, SWI_BRR * 2);
+        let _ = swi_send(&usart, &[0x7f]);
+        let heard = core::mem::take(&mut *part.heard.lock());
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].0.bit(), None, "{:?}", heard[0].0);
+    }
+
+    #[test]
+    fn the_part_answers_after_the_turnaround_and_a_mis_clocked_receiver_sees_errors() {
+        let part = Part::new(&[Token::ONE, Token::ZERO]);
+        let usart = on_wire(Arc::clone(&part) as Arc<dyn SwiSlave>, SWI_BRR);
+        let start = Device::current_tick(&usart);
+        poke(&usart, F7_MAP.tdr, 0x7f);
+        // Nine bits of 0x15B kernel clocks.
+        let end = start + 9 * 0x15b;
+        at(&usart, end);
+        assert_eq!(peek(&usart, F7_MAP.rdr), 0x7f, "the echo");
+        // The idle line a frame after the echo, then the part's first token
+        // 64 µs after the host's last frame (80 MHz) — before the 24-bit
+        // timeout, which it stops.
+        assert_eq!(Device::next_event_tick(&usart), Some(end + 9 * 0x15b));
+        at(&usart, end + 9 * 0x15b);
+        assert_eq!(Device::next_event_tick(&usart), Some(end + 5_120));
+        assert_eq!(swi_listen(&usart), [0x7f, 0x7d]);
+        assert_eq!(peek(&usart, F7_MAP.sr) & (SR_FE | SR_NF | SR_ORE), 0);
+        assert!(part.says.lock().is_empty());
+
+        // A receiver four times too fast samples its stop bit in the zero
+        // token's second low pulse.
+        part.says.lock().push_back(Token::ZERO);
+        let usart = on_wire(Arc::clone(&part) as Arc<dyn SwiSlave>, SWI_BRR / 4);
+        let _ = swi_send(&usart, &[0x7f]);
+        let _ = swi_listen(&usart);
+        // `swi_listen` cleared it; look again at what landed.
+        part.says.lock().push_back(Token::ZERO);
+        poke(&usart, F7_MAP.tdr, 0x7f);
+        let limit = Device::current_tick(&usart) + SWI_HZ;
+        while peek(&usart, F7_MAP.sr) & SR_FE == 0 {
+            let _ = peek(&usart, F7_MAP.rdr);
+            assert!(step(&usart, limit), "no framing error");
+        }
+    }
+
+    #[test]
+    fn a_property_set_for_a_single_wire_is_checked() {
+        let swi = || Props::new().with("swi", "se1").with("variant", "f7");
+        assert!(Usart::new(&swi()).is_err(), "needs timing = brr");
+        assert!(
+            Usart::new(&swi().with("timing", "brr")).is_err(),
+            "needs kernel-hz"
+        );
+        let good = swi().with("timing", "brr").with("kernel-hz", SWI_HZ);
+        let usart = Usart::new(&good).unwrap();
+        assert!(usart.is_timed());
+        assert!(Usart::new(&good.clone().with("port", "console")).is_err());
+        assert!(Usart::new(&Props::new().with("kernel-hz", SWI_HZ)).is_err());
+    }
+
+    #[cfg(feature = "dev-atecc")]
+    #[test]
+    fn a_guest_wakes_an_atecc_over_a_half_duplex_usart_and_reads_its_answers() {
+        use crate::dev::atmel::atecc::{self, Atecc, OP_INFO, OP_RANDOM, WAKE_TOKEN};
+        let props = Props::new()
+            .with("watchdog-ticks", 0u64)
+            .with("interface", "swi");
+        let dev = Atecc::new(&props).unwrap();
+        dev.seed_from_path("se1");
+        let usart = on_wire(dev.swi(), SWI_BRR);
+
+        // The stock wake (rsemu #27's comment, §2): one 0x00 at the token
+        // rate, 2.5 ms, then a flush of the receiver.
+        assert_eq!(swi_send(&usart, &[0x00]), [0x00]);
+        assert!(dev.awake());
+        let quiet = Device::current_tick(&usart) + SWI_HZ / 400;
+        while step(&usart, quiet) {}
+        let _ = peek(&usart, F7_MAP.rdr);
+        poke(&usart, 0x20, ICR_MASK);
+
+        // The transmit flag: the guest hears its own eight tokens first,
+        // then the part's after-wake status.
+        let flag = on_the_wire(&[0x88]);
+        assert_eq!(swi_send(&usart, &flag), flag);
+        assert_eq!(decoded(&swi_listen(&usart)), WAKE_TOKEN);
+        // "Repeated 0x88 resends the same buffer" (§2, item 4).
+        assert_eq!(swi_send(&usart, &flag), flag);
+        assert_eq!(decoded(&swi_listen(&usart)), WAKE_TOKEN);
+
+        // The twin, driven straight down a link the way the ATECC's own
+        // tests drive it — which those tests show equal to I²C.
+        let twin = Atecc::new(&props).unwrap();
+        twin.seed_from_path("se1");
+        let link = SwiLink::new();
+        link.attach(twin.swi()).unwrap();
+        link.send(Token::WAKE);
+        link.flag(crate::bus::swi::Flag::TRANSMIT);
+        assert_eq!(link.read_group(), Some(WAKE_TOKEN.to_vec()));
+
+        for packet in [
+            atecc::command(OP_INFO, 0x00, 0x0000, &[]),
+            atecc::command(OP_RANDOM, 0x00, 0x0000, &[]),
+        ] {
+            let mut frame = vec![0x77];
+            frame.extend_from_slice(&packet);
+            let frame = on_the_wire(&frame);
+            assert_eq!(swi_send(&usart, &frame), frame, "the echo, whole");
+            dev.advance_to(dev.ticks() + 1_000_000);
+            assert_eq!(swi_send(&usart, &flag), flag);
+            let over_usart = decoded(&swi_listen(&usart));
+
+            link.flag(crate::bus::swi::Flag::COMMAND);
+            link.write_group(&packet);
+            twin.advance_to(twin.ticks() + 1_000_000);
+            link.flag(crate::bus::swi::Flag::TRANSMIT);
+            let direct = link.read_group().expect("the twin answered");
+            assert_eq!(over_usart, direct);
+            assert_eq!(usize::from(over_usart[0]), over_usart.len());
+        }
     }
 }

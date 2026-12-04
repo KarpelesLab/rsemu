@@ -2317,9 +2317,12 @@ cpu-arm-v6m = ["cpu-arm-v7m"]
 # between the F4 and the F7 and the two are not compatible: `SR`/`DR` with a
 # read-read flag clear against `ISR`/`RDR`/`TDR` with an `ICR`. Neither device
 # knows what board it is on. Written from ST RM0090 (F4) and RM0410 (F7); no
-# emulator source was consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`,
-# no dependencies.
-dev-stm32 = []
+# emulator source was consulted (ROADMAP.md §1). The USART can also be the
+# host end of a `bus-swi` link (`swi = "..."`), the single-wire half-duplex
+# line an ATECC sits on, so this feature turns that fabric on: it is in-tree
+# and has no dependencies either. `no_std + alloc`, no `unsafe`, no
+# dependencies.
+dev-stm32 = ["bus-swi"]
 
 # The STM32 DMA controllers (src/dev/stm32/dma.rs): one transfer engine behind
 # both of the family's register faces, chosen by a `variant` property. "stream"
