@@ -117,6 +117,24 @@
 //! not Tropic Square's chain, and a host that checks the chain against Tropic
 //! Square's root will (correctly) refuse it; `certificate-store` and `st-priv`
 //! together let a machine supply a real dump instead.
+//!
+//! # The entropy meter
+//!
+//! The part publishes an [`EntropyMeter`] as [`ExportId::ENTROPY_METER`]
+//! (issue #73), one draw per command that takes from either TRNG:
+//!
+//! | Source | delivered | internal |
+//! | --- | --- | --- |
+//! | `Random_Value_Get` (TRNG2) | `n` | — |
+//! | Handshake (TRNG1) | — | 32, the ephemeral X25519 key |
+//! | `ECC_Key_Generate` (TRNG1) | — | 32 a candidate drawn |
+//!
+//! The session keys and `ETPUB` derived from the ephemeral key are not
+//! counted again, and a zero-length `Random_Value_Get` draws nothing.
+//! Signatures count nothing: the part derives ECDSA's `k` and EdDSA's `r` by
+//! TMAC over the session, not from a TRNG (see "What is not").
+//! The meter is observation only: never read by the model, not saved,
+//! untouched by reset.
 
 #![allow(clippy::doc_markdown)]
 
@@ -134,7 +152,10 @@ use purecrypto::hash::{Digest, HmacSha256, Kmac256, Sha256};
 
 use crate::bus::spi::pin as spi_pin;
 use crate::bus::spi::{ChipSelect, Format, MAX_CHIP_SELECTS, SlavePins, SpiSlave, buses};
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
@@ -729,6 +750,9 @@ struct State {
     /// TRNG2: `Random_Value_Get`.
     trng2: Stream,
     identity: Identity,
+    /// What the TRNGs have handed out (see "The entropy meter"). Not saved,
+    /// untouched by a power cycle.
+    meter: Arc<EntropyMeter>,
 }
 
 /// What the device and its SPI face share.
@@ -1138,6 +1162,7 @@ impl State {
         }
         let mut et = [0u8; 32];
         self.trng1.fill(&mut et);
+        self.meter.consume(32);
         let et = X25519PrivateKey::from_bytes(et);
         let etpub = et.public_key();
         let st = X25519PrivateKey::from_bytes(self.identity.st_priv);
@@ -1295,6 +1320,9 @@ impl State {
                 }
                 let mut bytes = alloc::vec![0u8; usize::from(data[0])];
                 self.trng2.fill(&mut bytes);
+                if !bytes.is_empty() {
+                    self.meter.deliver(bytes.len() as u64);
+                }
                 ok_with(3, &bytes)
             }
             CMD_ECC_GENERATE | CMD_ECC_STORE | CMD_ECC_READ | CMD_ECC_ERASE | CMD_ECDSA_SIGN
@@ -1499,12 +1527,15 @@ impl State {
                     (k, ORIGIN_STORED)
                 } else {
                     let mut k = [0u8; 32];
+                    let mut drawn = 0u64;
                     loop {
                         self.trng1.fill(&mut k);
+                        drawn += 32;
                         if curve != CURVE_P256 || EcdsaPrivateKey::from_bytes(&k).is_ok() {
                             break;
                         }
                     }
+                    self.meter.consume(drawn);
                     (k, ORIGIN_GENERATED)
                 };
                 self.nv.ecc[slot] = Some(EccKey {
@@ -1918,6 +1949,13 @@ impl Tropic01 {
         self.shared.board_seed
     }
 
+    /// What the TRNGs have handed out so far (see "The entropy meter" in the
+    /// module docs).
+    #[must_use]
+    pub fn entropy_meter(&self) -> Arc<EntropyMeter> {
+        Arc::clone(&self.shared.state.lock().meter)
+    }
+
     /// Re-seed everything random and everything the seed decides from the
     /// board seed and this instance's path.
     ///
@@ -1961,6 +1999,7 @@ impl State {
                 cert_store: Vec::new(),
                 chip_id: [0; 128],
             },
+            meter: Arc::new(EntropyMeter::new()),
         }
     }
 
@@ -2223,6 +2262,10 @@ impl Device for Tropic01 {
             GPO_PIN => self.shared.drive_gpo(),
             _ => {}
         }
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.shared.state.lock().meter.answer(which)
     }
 }
 

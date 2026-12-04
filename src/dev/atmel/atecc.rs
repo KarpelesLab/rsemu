@@ -109,6 +109,28 @@
 //! RFC 6979, which `purecrypto` implements, so a signature is a pure function
 //! of the key and the digest with no nonce to record.
 //!
+//! # The entropy meter
+//!
+//! The part publishes an [`EntropyMeter`] as [`ExportId::ENTROPY_METER`]
+//! (`core::entropy` has the rules: observation only, in no snapshot, untouched
+//! by reset). What counts, at the moment the command executes:
+//!
+//! | Command | draws | delivered | internal |
+//! | --- | --- | --- | --- |
+//! | `Random` | 1 | 32 | — |
+//! | `Nonce`, random modes | 1 | 32 — the `RandOut` it returns | — |
+//! | `GenKey`, create | 1 | — | 32 a candidate drawn (FIPS 186-4 B.4.2 may draw more than one) |
+//! | `Sign` | 1 | — | 32, the ECDSA `k` |
+//!
+//! `Random` and `Nonce` before the configuration zone is locked answer the
+//! fixed `FFFF0000` pattern, which is not randomness, and count nothing.
+//! `TempKey` in a random `Nonce` is a hash of the `RandOut` already counted,
+//! so it is not counted again. `Sign` is the one row where the meter reports
+//! the part rather than the model: the silicon draws `k` from its generator,
+//! and this model derives it by RFC 6979 without moving the stream, but the
+//! question the meter answers is what the firmware made the chip consume.
+//! `AES` and `ECDH` as modelled here take no random input.
+//!
 //! # Time
 //!
 //! **The scheduler owns it** (`CLAUDE.md`). Like [`super::at24c`] this is a
@@ -145,7 +167,10 @@ use purecrypto::hash::{Digest, HmacSha256, Sha256};
 use crate::bus::i2c::wires::{SlaveWires, SlaveWiresState, pin as line};
 use crate::bus::i2c::{Ack, Address, Direction, I2cBus, I2cSlave, buses};
 use crate::bus::swi::{Flag, SwiLink, SwiSlave, TOKEN_BITS, Token, links};
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
+};
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
@@ -708,6 +733,10 @@ struct Shared {
     next_event: AtomicU64,
     /// The catch-up handle, once the machine has given us one.
     lazy: Mutex<Option<LazyHandle>>,
+    /// What the part's random commands have drawn, published as
+    /// [`ExportId::ENTROPY_METER`]. Observation only: never read here, never
+    /// saved, untouched by reset.
+    meter: Arc<EntropyMeter>,
 }
 
 /// "Nothing scheduled".
@@ -976,6 +1005,7 @@ impl Atecc {
             ticks: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
+            meter: Arc::new(EntropyMeter::new()),
         });
         shared.write_fixed_config();
         let bus = bus_name
@@ -1080,6 +1110,13 @@ impl Atecc {
     #[must_use]
     pub fn board_seed(&self) -> u64 {
         self.shared.board_seed
+    }
+
+    /// What the part's random commands have drawn so far (see "The entropy
+    /// meter" in the module docs).
+    #[must_use]
+    pub fn entropy_meter(&self) -> &Arc<EntropyMeter> {
+        &self.shared.meter
     }
 
     /// The seed this instance's stream actually runs from.
@@ -1864,7 +1901,8 @@ impl Shared {
         Ok(self.random32(state).to_vec())
     }
 
-    /// The thirty-two bytes `Random` and `Nonce` draw.
+    /// The thirty-two bytes `Random` and `Nonce` draw, metered as delivered:
+    /// both commands hand them to the host.
     ///
     /// §9.2: **before the configuration zone is locked the part does not
     /// generate random numbers at all** — it answers the fixed pattern
@@ -1880,6 +1918,7 @@ impl Shared {
             return out;
         }
         state.stream.fill(&mut out);
+        self.meter.deliver(32);
         out
     }
 
@@ -2254,7 +2293,8 @@ impl Shared {
             if state.slot_locked(slot) {
                 return Err(STATUS_EXEC);
             }
-            let key = generate_private_key(&mut state.stream);
+            let (key, drawn) = generate_private_key(&mut state.stream);
+            self.meter.consume(drawn);
             state.set_key_bytes(slot, &key);
         }
         let private = state.key_bytes(slot);
@@ -2318,6 +2358,8 @@ impl Shared {
         let sig = key
             .sign_prehash::<Sha256>(&state.temp_key)
             .map_err(|_| STATUS_ECC_FAULT)?;
+        // The part's `k` (see "The entropy meter" in the module docs).
+        self.meter.consume(32);
         Ok(sig.to_bytes().to_vec())
     }
 
@@ -2484,13 +2526,16 @@ const SHA_MAX: usize = 64 * 1024;
 /// FIPS 186-4 B.4.2's "testing candidates" — take 32 bytes, reject anything
 /// that is not in `[1, n-1]`, try again — with the bytes coming from the
 /// board's seed rather than from an entropy source, which is what makes a
-/// generated key reproducible.
-fn generate_private_key(stream: &mut Stream) -> [u8; 32] {
+/// generated key reproducible. Returns the key and how many bytes it drew,
+/// rejected candidates included, for the entropy meter.
+fn generate_private_key(stream: &mut Stream) -> ([u8; 32], u64) {
+    let mut drawn = 0u64;
     loop {
         let mut candidate = [0u8; 32];
         stream.fill(&mut candidate);
+        drawn += 32;
         if EcdsaPrivateKey::from_bytes(&candidate).is_ok() {
-            return candidate;
+            return (candidate, drawn);
         }
     }
 }
@@ -3048,6 +3093,10 @@ impl Device for Atecc {
         let bits = SlaveWiresState::read(r)?;
         self.wires.restore(bits);
         Ok(())
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.shared.meter.answer(which)
     }
 
     fn sink(

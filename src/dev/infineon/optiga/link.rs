@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use purecrypto::cipher::{Aes128, Ccm};
 use purecrypto::hash::{Digest, Hmac, Sha256};
 
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::Result;
 use crate::core::rand::Stream;
 use crate::core::state::{Sink, Source};
@@ -627,6 +628,7 @@ impl Prl {
         payload: &[u8],
         secret: &[u8],
         stream: &mut Stream,
+        meter: &EntropyMeter,
     ) -> Unwrapped {
         let fatal = || Unwrapped::Reply(vec![SCTR_ALERT_FATAL]);
         let Some(&sctr) = payload.first() else {
@@ -651,6 +653,8 @@ impl Prl {
                 let mut out = vec![SCTR_HELLO, PVER_PRE_SHARED];
                 out.extend_from_slice(&rnd);
                 out.extend_from_slice(&sseq.to_be_bytes());
+                // RND and SSEQ go out in the clear.
+                meter.deliver(32 + 2);
                 Unwrapped::Reply(out)
             }
             SCTR_FINISHED => {
@@ -687,6 +691,7 @@ impl Prl {
                 let mut out = vec![SCTR_FINISHED];
                 out.extend_from_slice(&mseq.to_be_bytes());
                 out.extend_from_slice(&sealed);
+                meter.deliver(2);
                 Unwrapped::Reply(out)
             }
             s if s & 0xfc == SCTR_RECORD => {

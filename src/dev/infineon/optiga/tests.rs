@@ -17,6 +17,7 @@ use purecrypto::ec::ecdh::EcdhPrivateKey;
 use purecrypto::ec::ecdsa::{EcdsaPrivateKey, EcdsaPublicKey, Signature};
 use purecrypto::hash::{Digest, Hmac, Sha256};
 
+use crate::core::entropy::EntropyMeter;
 use crate::core::props::Media;
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
@@ -640,6 +641,65 @@ fn get_random_is_reproducible_from_the_seed() {
     assert_eq!(h.apdu(0x8c, 0x00, &[0x00, 0x07]).0, 0xff);
     assert_eq!(last_error(&mut h), err::INVALID_DATA);
     assert_eq!(h.apdu(0x8c, 0x00, &[0x01, 0x01]).0, 0xff);
+}
+
+#[test]
+fn the_entropy_meter_counts_what_the_host_gets_and_what_the_part_keeps() {
+    let (dev, bus) = plain();
+    let meter = Device::export(&dev, ExportId::ENTROPY_METER)
+        .and_then(|e| EntropyMeter::from_export(&e))
+        .expect("the part publishes a meter");
+    assert!(Arc::ptr_eq(&meter, dev.entropy_meter()));
+    let mut h = Host::new(&bus);
+    h.open_application();
+    assert_eq!(meter.draws(), 0, "opening the application draws nothing");
+
+    // GetRandom hands its bytes over; a refused length counts nothing.
+    assert_eq!(h.apdu(0x8c, 0x00, &[0x00, 0x20]).0, 0);
+    assert_eq!(h.apdu(0x8c, 0x00, &[0x00, 0x07]).0, 0xff);
+    assert_eq!(
+        (meter.draws(), meter.delivered(), meter.internal()),
+        (1, 32, 0)
+    );
+
+    // A pre-master secret into a session stays inside.
+    let mut g = vec![0x00, 0x10, 0xe1, 0x02];
+    g.extend_from_slice(&tlv(0x41, &[]));
+    assert_eq!(h.apdu(0x8c, 0x04, &g).0, 0);
+    assert_eq!(
+        (meter.draws(), meter.delivered(), meter.internal()),
+        (2, 32, 16)
+    );
+
+    // A key into E0F1, then a signature with it: both internal.
+    let mut data = tlv(0x01, &[0xe0, 0xf1]);
+    data.extend_from_slice(&tlv(0x02, &[0x30]));
+    assert_eq!(h.apdu(0xb8, 0x03, &data).0, 0);
+    let mut s = tlv(0x01, &[0x5au8; 32]);
+    s.extend_from_slice(&tlv(0x03, &[0xe0, 0xf1]));
+    assert_eq!(h.apdu(0xb1, 0x11, &s).0, 0);
+    assert_eq!(
+        (meter.draws(), meter.delivered(), meter.internal()),
+        (4, 32, 80)
+    );
+
+    // Hibernate returns an eight-byte handle.
+    assert_eq!(h.apdu(0xf1, 0x01, &[]).0, 0);
+    assert_eq!(
+        (meter.draws(), meter.delivered(), meter.internal()),
+        (5, 40, 80)
+    );
+
+    // The Shielded Connection handshake: RND and SSEQ, then MSEQ, in the
+    // clear; the session keys derived from them are not counted again.
+    let (dev, bus) = plain();
+    let mut h = Host::new(&bus);
+    assert!(h.handshake(&dev.platform_binding_secret()));
+    let meter = dev.entropy_meter();
+    assert_eq!(
+        (meter.draws(), meter.delivered(), meter.internal()),
+        (2, 36, 0)
+    );
 }
 
 #[test]

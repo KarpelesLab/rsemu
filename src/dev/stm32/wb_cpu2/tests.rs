@@ -792,7 +792,16 @@ fn le_rand_is_deterministic_from_the_seed() {
             4,
         );
         rig.ble_up();
-        (rig.cc(0x2018, &[]), rig.cc(0x2018, &[]))
+        let meter = Device::export(&rig.cpu2, ExportId::ENTROPY_METER)
+            .and_then(|e| crate::core::EntropyMeter::from_export(&e))
+            .expect("CPU2 publishes a meter");
+        assert_eq!(meter.draws(), 0, "bringing the stack up draws nothing");
+        let pair = (rig.cc(0x2018, &[]), rig.cc(0x2018, &[]));
+        assert_eq!(
+            (meter.draws(), meter.delivered(), meter.internal()),
+            (2, 16, 0)
+        );
+        pair
     };
     let (a1, a2) = draw(7);
     let (b1, b2) = draw(7);
@@ -1042,7 +1051,13 @@ fn every_table_row_is_unique_and_answers() {
         assert!(c.ret >= 1 || c.reply == ble::Reply::Silent, "{}", c.name);
     }
     // Every row produces a well-formed reply from zero-filled parameters.
-    let mut b = ble::Ble::new([0; 6], [0; 6], 0, Stream::new(1));
+    let mut b = ble::Ble::new(
+        [0; 6],
+        [0; 6],
+        0,
+        Stream::new(1),
+        Arc::new(crate::core::EntropyMeter::new()),
+    );
     for c in ble::COMMANDS {
         let out = b.command(c.opcode, &[0; 64]);
         if let Some(e) = &out.reply {

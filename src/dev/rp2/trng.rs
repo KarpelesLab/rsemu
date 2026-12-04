@@ -97,8 +97,9 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::core::device::{
-    Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
@@ -266,6 +267,10 @@ struct Registers {
     lazy: LazyLink,
     /// The `RESETS` line.
     reset: ResetInput,
+    /// Every `EHR_DATA` word the guest has read out of a full EHR, published
+    /// as [`ExportId::ENTROPY_METER`]. Observation only: never read here,
+    /// never saved, untouched by reset.
+    meter: Arc<EntropyMeter>,
 }
 
 impl fmt::Debug for Registers {
@@ -357,6 +362,11 @@ impl Registers {
             TRNG_VALID => u32::from(state.valid),
             EHR_DATA0..=EHR_DATA5 => {
                 let value = state.ehr[((offset - EHR_DATA0) / 4) as usize];
+                if state.valid && !debug {
+                    // A collected word, read by the guest: 32 random bits
+                    // delivered. An empty EHR reads zero and draws nothing.
+                    self.meter.deliver(4);
+                }
                 if offset == EHR_DATA5 && state.valid && !debug {
                     // Reading the last word empties the EHR, and a source
                     // that is still enabled starts filling it again.
@@ -526,6 +536,7 @@ impl Trng {
             next_event: AtomicU64::new(u64::MAX),
             lazy: LazyLink::new(),
             reset: ResetInput::new(),
+            meter: Arc::new(EntropyMeter::new()),
         });
         let region = Arc::new(Region::io(
             "trng",
@@ -616,6 +627,10 @@ impl Device for Trng {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.regs.meter.answer(which)
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
@@ -863,6 +878,32 @@ mod tests {
         assert_eq!(read(&dev, TRNG_VALID), 0);
         assert_eq!(read(&dev, EHR_DATA0), 0);
         assert_eq!(read(&dev, RNG_ISR), 1);
+    }
+
+    #[test]
+    fn each_ehr_data_read_of_a_full_ehr_is_one_metered_draw() {
+        let dev = Trng::with_config(3, 0);
+        let meter = Device::export(&dev, ExportId::ENTROPY_METER)
+            .and_then(|e| EntropyMeter::from_export(&e))
+            .expect("the TRNG publishes a meter");
+        // Nothing collected yet: an `EHR_DATA` read is zero and no draw.
+        assert_eq!(read(&dev, EHR_DATA0), 0);
+        assert_eq!(meter.draws(), 0);
+        write(&dev, RND_SOURCE_ENABLE, 1);
+        // A debugger looking at the whole EHR draws nothing.
+        for i in 0..6 {
+            dev.regs
+                .read_reg(EHR_DATA0 + 4 * i, MemAttrs::DEBUG)
+                .expect("a debug read");
+        }
+        assert_eq!(meter.draws(), 0);
+        // Untimed, the first guest look completes the collection.
+        for i in 0..6 {
+            read(&dev, EHR_DATA0 + 4 * i);
+        }
+        assert_eq!(meter.read().draws, 6);
+        assert_eq!(meter.delivered(), 24);
+        assert_eq!(meter.internal(), 0);
     }
 
     #[test]

@@ -54,7 +54,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{self, AtomicBool, AtomicU64};
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind};
+use crate::core::device::{Device, DeviceClass, Export, ExportId, RealizeCtx, ResetKind};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::space::{AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult};
 use crate::core::space::{Region, RegionRef, RequesterId};
@@ -781,6 +781,11 @@ impl Device for VirtioMmio {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        // The transport publishes nothing of its own; the backend might.
+        self.regs.backend.export(which)
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {

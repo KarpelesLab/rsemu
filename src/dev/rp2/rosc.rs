@@ -80,6 +80,7 @@ use crate::core::clock::Rational;
 use crate::core::device::{
     Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
 };
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{BusError, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
@@ -271,6 +272,11 @@ struct Registers {
     /// `COUNT` running down is seen only by whoever reads it.
     tick: AtomicU64,
     lazy: LazyLink,
+    /// Every `RANDOMBIT` the guest has taken, published as
+    /// [`ExportId::ENTROPY_METER`] — a draw a bit, a delivered byte every
+    /// eighth. pico-sdk's `pico_rand` seeds from it. Observation only: never
+    /// read here, never saved, untouched by reset.
+    meter: Arc<EntropyMeter>,
 }
 
 impl Registers {
@@ -396,7 +402,10 @@ impl RegBlock for Registers {
                 // A stopped oscillator's output does not move, and a
                 // debugger's look at it must not move it either.
                 RANDOMBIT if attrs.debug || !state.enabled() => state.bit,
-                RANDOMBIT => state.next_bit(),
+                RANDOMBIT => {
+                    self.meter.deliver_bit();
+                    state.next_bit()
+                }
                 COUNT => state.count,
                 _ => 0,
             }
@@ -450,6 +459,7 @@ impl Rosc {
             seed,
             tick: AtomicU64::new(0),
             lazy: LazyLink::new(),
+            meter: Arc::new(EntropyMeter::new()),
         });
         let region = Arc::new(Region::io(
             "rosc",
@@ -568,8 +578,10 @@ impl Device for Rosc {
     }
 
     fn export(&self, which: ExportId) -> Option<Export> {
-        (which == ExportId::CLOCK_TREE)
-            .then(|| Export::Opaque(Arc::clone(&self.regs.source) as Arc<_>))
+        match which {
+            ExportId::CLOCK_TREE => Some(Export::Opaque(Arc::clone(&self.regs.source) as Arc<_>)),
+            _ => self.regs.meter.answer(which),
+        }
     }
 
     fn is_lazy(&self) -> bool {
@@ -774,6 +786,24 @@ pub(crate) mod tests {
         assert_eq!(a, bits(1));
         assert_ne!(a, bits(2));
         assert!(a.count_ones() > 16 && a.count_ones() < 48, "{a:#x}");
+    }
+
+    #[test]
+    fn randombit_meters_a_draw_a_bit_and_a_byte_every_eight() {
+        let rosc = Rosc::with_config(DEFAULT_HZ, DEFAULT_REFERENCE, 1);
+        let meter = Device::export(&rosc, ExportId::ENTROPY_METER)
+            .and_then(|e| EntropyMeter::from_export(&e))
+            .expect("the ring oscillator publishes a meter");
+        for _ in 0..4 {
+            rosc.regs.read_reg(RANDOMBIT, MemAttrs::DEBUG).unwrap();
+        }
+        read(&rosc, COUNT);
+        assert_eq!(meter.draws(), 0, "a debug look and another register draw nothing");
+        for _ in 0..20 {
+            read(&rosc, RANDOMBIT);
+        }
+        assert_eq!((meter.draws(), meter.delivered(), meter.internal()), (20, 2, 0));
+        assert!(Device::export(&rosc, ExportId::CLOCK_TREE).is_some(), "still its clock");
     }
 
     #[test]

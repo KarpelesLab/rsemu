@@ -174,7 +174,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
@@ -392,6 +395,10 @@ struct Registers {
     /// `RCC_AHB2ENR.RNGEN` and `RCC_AHB2RSTR.RNGRST`, as a board's wires
     /// deliver them.
     gate: ClockGate,
+    /// How many words the guest has popped out of `DR`, published as
+    /// [`ExportId::ENTROPY_METER`]. Observation only: never read here, never
+    /// saved, untouched by reset.
+    meter: Arc<EntropyMeter>,
 }
 
 impl fmt::Debug for Registers {
@@ -563,6 +570,9 @@ impl Registers {
                 state.sr &= !SR_DRDY;
                 self.arm(&mut state);
                 self.publish(&state);
+                // A popped word is four random bytes the guest now has,
+                // whatever width it read them at.
+                self.meter.deliver(4);
                 Ok(word)
             }
             0x0c if self.variant == Variant::U5 => Ok(state.nscr),
@@ -817,6 +827,7 @@ impl Rng {
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_DEADLINE),
             gate: ClockGate::new(),
+            meter: Arc::new(EntropyMeter::new()),
         });
         let region = Arc::new(Region::io(
             "rng",
@@ -889,6 +900,12 @@ impl Rng {
     #[must_use]
     pub fn irq_level(&self) -> Level {
         Level::from_bool(self.regs.state.lock().irq_pending())
+    }
+
+    /// What this block has handed the guest so far.
+    #[must_use]
+    pub fn entropy_meter(&self) -> &Arc<EntropyMeter> {
+        &self.regs.meter
     }
 
     /// Take the interrupt output.
@@ -988,6 +1005,10 @@ impl Device for Rng {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.regs.meter.answer(which)
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
@@ -1813,5 +1834,162 @@ mod tests {
         assert!(Rng::new(&Props::new().with("bits", 32u64)).is_err());
         // `clock` belongs to the machine and is accepted without complaint.
         assert!(Rng::new(&Props::new().with("clock", Value::Uint(48_000_000))).is_ok());
+    }
+
+    // -----------------------------------------------------------------------
+    // The entropy meter
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_dr_pop_counts_four_delivered_bytes_and_a_debug_peek_counts_nothing() {
+        let d = rng_at_seed(1);
+        let meter = Arc::clone(d.entropy_meter());
+        enable(&d);
+        // A debugger's window: as many refreshes as it likes, no draw.
+        for _ in 0..5 {
+            peek(&d, DR);
+        }
+        assert_eq!(meter.read(), crate::core::EntropyReading::default());
+        // `SR` and `CR` are not the generator.
+        read(&d, SR);
+        read(&d, CR);
+        assert_eq!(meter.draws(), 0);
+
+        read(&d, DR);
+        assert_eq!(
+            (meter.draws(), meter.delivered(), meter.internal()),
+            (1, 4, 0)
+        );
+        // `DRDY` is clear now: `DR` reads zero and popped nothing.
+        assert_eq!(read(&d, DR), 0);
+        assert_eq!(meter.draws(), 1);
+
+        // Reset does not clear it: it describes the run, not the machine.
+        Device::reset(&d, ResetKind::Cold);
+        assert_eq!(meter.delivered(), 4);
+        let export = Device::export(&d, ExportId::ENTROPY_METER).expect("published");
+        let published = EntropyMeter::from_export(&export).expect("an entropy meter");
+        assert!(Arc::ptr_eq(&published, &meter));
+        assert!(Device::export(&d, ExportId::TIMEBASE).is_none());
+    }
+
+    /// A board with two `st.rng` blocks on a 48 MHz `RNG_CLK`.
+    fn two_rng_board() -> crate::machine::Machine {
+        let mut options = crate::machine::BuildOptions::new();
+        options.classes.insert(schema());
+        for s in crate::machine::builtin::schemas() {
+            options.classes.insert(s);
+        }
+        bind(&mut options.bindings).expect("nothing else claims st.rng");
+        crate::machine::builtin::bind(&mut options.bindings).expect("builtins");
+        let mut registry = crate::core::Registry::new();
+        register(&mut registry).expect("nothing else claims st.rng");
+        crate::machine::builtin::register(&mut registry).expect("builtins");
+        let text = concat!(
+            "machine \"m\" {\n",
+            "  osc rngclk = 48000000 Hz\n",
+            "  space mem { width = 32 }\n",
+            "  object rng1 \"st.rng\" { clock = rngclk, seed = 5 }\n",
+            "  object rng2 \"st.rng\" { clock = rngclk, seed = 5 }\n",
+            "  map mem 0x50060800 size 0xc = rng1\n",
+            "  map mem 0x50060c00 size 0xc = rng2\n",
+            "}\n"
+        );
+        crate::machine::build("t.machine", text, &registry, &options).expect("the board builds")
+    }
+
+    const RNG1: u64 = 0x5006_0800;
+    const RNG2: u64 = 0x5006_0c00;
+
+    /// Switch both blocks on, then pop `pops.0` words from the first and
+    /// `pops.1` from the second through the bus, letting each word mature.
+    fn drive(machine: &mut crate::machine::Machine, pops: (u32, u32)) {
+        use crate::core::clock::GlobalTime;
+        let space = Arc::clone(machine.space("mem").expect("mem"));
+        for base in [RNG1, RNG2] {
+            space
+                .write(
+                    base + CR,
+                    Width::U32,
+                    u64::from(CR_RNGEN),
+                    MemAttrs::DEFAULT,
+                )
+                .expect("CR takes a write");
+        }
+        for (base, n) in [(RNG1, pops.0), (RNG2, pops.1)] {
+            for _ in 0..n {
+                machine
+                    .run_for(GlobalTime::from_nanos(2_000))
+                    .expect("the machine runs");
+                let word = space
+                    .read(base + DR, Width::U32, MemAttrs::DEFAULT)
+                    .expect("DR reads");
+                assert_ne!(word, 0, "a word had matured");
+            }
+        }
+    }
+
+    #[test]
+    fn two_instances_on_one_machine_count_independently() {
+        let mut machine = two_rng_board();
+        drive(&mut machine, (3, 1));
+        // A debugger reading the second block's `DR` through the bus.
+        let space = Arc::clone(machine.space("mem").expect("mem"));
+        machine
+            .run_for(crate::core::clock::GlobalTime::from_nanos(2_000))
+            .expect("the machine runs");
+        for _ in 0..4 {
+            space
+                .read(RNG2 + DR, Width::U32, MemAttrs::DEBUG)
+                .expect("a debug read of DR");
+        }
+
+        let one = machine.entropy_meter("rng1").expect("rng1 has a meter");
+        let two = machine.entropy_meter("rng2").expect("rng2 has a meter");
+        assert_eq!((one.draws(), one.delivered()), (3, 12));
+        assert_eq!((two.draws(), two.delivered()), (1, 4));
+        assert_eq!(one.internal() + two.internal(), 0);
+        let all: Vec<&str> = machine.entropy_meters().iter().map(|(p, _)| *p).collect();
+        assert_eq!(all, ["rng1", "rng2"]);
+        assert!(machine.entropy_meter("nothing").is_none());
+    }
+
+    #[test]
+    fn reading_the_meters_does_not_change_the_state_hash() {
+        let mut watched = two_rng_board();
+        let mut unwatched = two_rng_board();
+        let meter = watched.entropy_meter("rng1").expect("a meter");
+        for _ in 0..3 {
+            drive(&mut watched, (1, 2));
+            drive(&mut unwatched, (1, 2));
+            let _ = meter.read();
+            let _ = watched.entropy_meters();
+        }
+        assert_eq!(meter.delivered(), 12);
+        assert_eq!(
+            watched.state_hash().expect("a hash"),
+            unwatched.state_hash().expect("a hash")
+        );
+        assert_eq!(
+            watched.save().expect("a snapshot"),
+            unwatched.save().expect("a snapshot")
+        );
+    }
+
+    #[test]
+    fn snapshot_and_restore_leave_the_meters_alone() {
+        let mut machine = two_rng_board();
+        drive(&mut machine, (2, 0));
+        let snapshot = machine.save().expect("a snapshot");
+        let meter = machine.entropy_meter("rng1").expect("a meter");
+        assert_eq!(meter.delivered(), 8);
+        drive(&mut machine, (3, 0));
+        assert_eq!(meter.delivered(), 20);
+        machine.load(&snapshot).expect("the snapshot restores");
+        // The guest is back where it was; the run still drew five words.
+        assert_eq!(meter.draws(), 5);
+        assert_eq!(meter.delivered(), 20);
+        drive(&mut machine, (1, 0));
+        assert_eq!(meter.draws(), 6);
     }
 }

@@ -33,7 +33,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec};
+use crate::core::device::{Device, DeviceClass, Export, ExportId, PropertySpec};
 use crate::core::error::Result;
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::RamStore;
@@ -97,6 +97,14 @@ pub trait Backend: Send + Sync + fmt::Debug {
 
     /// Return to the state a `Status` write of zero implies.
     fn reset(&self);
+
+    /// A handle the backend publishes through its transport's
+    /// [`Device::export`] — an entropy source's
+    /// [`ENTROPY_METER`](ExportId::ENTROPY_METER). Most backends have none.
+    fn export(&self, which: ExportId) -> Option<Export> {
+        let _ = which;
+        None
+    }
 
     /// Push anything already accepted from the driver out to the host.
     ///

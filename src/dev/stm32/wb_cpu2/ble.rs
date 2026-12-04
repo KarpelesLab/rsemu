@@ -29,11 +29,13 @@
 //!   `BLE_Init` option bits, cross-checked against AN5289.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use purecrypto::cipher::{Aes128, BlockCipher};
 
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{Error, Result};
 use crate::core::rand::Stream;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
@@ -1023,6 +1025,9 @@ pub(crate) struct Ble {
     pub(crate) gap: Option<GapHandles>,
     /// Where `HCI_LE_Rand` draws from.
     rand: Stream,
+    /// The device's entropy meter: `HCI_LE_Rand` counts eight delivered
+    /// bytes. Observation only, and not state: a restart keeps it.
+    meter: Arc<EntropyMeter>,
 }
 
 /// `HCI_Set_Event_Mask`'s value with every event on: AN5270 Table 385, "By
@@ -1036,7 +1041,13 @@ const EVENT_MASK_LE_META: u64 = 1 << 61;
 
 impl Ble {
     /// A stack that has not been started.
-    pub(crate) fn new(public: [u8; 6], random: [u8; 6], stack_version: u32, rand: Stream) -> Ble {
+    pub(crate) fn new(
+        public: [u8; 6],
+        random: [u8; 6],
+        stack_version: u32,
+        rand: Stream,
+        meter: Arc<EntropyMeter>,
+    ) -> Ble {
         let mut ble = Ble {
             default_public: public,
             default_random: random,
@@ -1059,6 +1070,7 @@ impl Ble {
             gatt: Gatt::fresh(),
             gap: None,
             rand,
+            meter,
         };
         ble.reset_config();
         ble
@@ -1073,6 +1085,7 @@ impl Ble {
             self.default_random,
             self.stack_version,
             rand,
+            Arc::clone(&self.meter),
         );
     }
 
@@ -1425,6 +1438,7 @@ impl Ble {
             },
             0x2018 => {
                 ret[1..9].copy_from_slice(&self.rand.next_u64().to_le_bytes());
+                self.meter.deliver(8);
                 OK
             }
             0x201C => {

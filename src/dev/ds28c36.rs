@@ -78,8 +78,29 @@
 //! Memory of page 28 executes** and latched for the Page Auth that follows;
 //! the 8-byte device challenge of each Encrypted Read; and the private key of
 //! Generate ECC Key Pair. The ROM ID of a blank part is minted from the same
-//! seed. There is no per-device entropy meter in the tree yet (#73); when
-//! there is, §8 says the page-28 field earns 0 bits until silicon is measured.
+//! seed.
+//!
+//! # The entropy meter
+//!
+//! The part publishes an [`EntropyMeter`] as [`ExportId::ENTROPY_METER`]
+//! (issue #73), one draw per command that draws:
+//!
+//! | Source | delivered | internal |
+//! | --- | --- | --- |
+//! | Read Memory of page 28, the random field | 8 | — |
+//! | Generate ECC Key Pair | — | 32 a candidate drawn |
+//! | Encrypted Read, the device challenge | — | 8 |
+//! | Compute S | — | 32, the new S |
+//!
+//! The meter counts bytes, not entropy: §8 still says the page-28 field
+//! earns 0 bits until silicon is measured, and Coldcard's evaluation is
+//! exactly the question of how much it reads. The Encrypted Read challenge
+//! travels in the clear but only as the one-time pad's input, and Compute S
+//! draws nothing from this model's stream (its construction is
+//! deterministic); both are counted as what the firmware made the part
+//! consume, the rule `atmel.atecc` applies to its ECDSA `k`. A command that
+//! fails counts nothing. The meter is observation only: never read by the
+//! model, not saved, untouched by reset.
 //!
 //! # Time
 //!
@@ -101,7 +122,10 @@ use purecrypto::hash::{Digest, HmacSha256, Sha256};
 
 use crate::bus::i2c::wires::{SlaveWires, SlaveWiresState, pin as line};
 use crate::bus::i2c::{Ack, Address, Direction, I2cBus, I2cSlave, buses};
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
@@ -354,6 +378,8 @@ struct Shared {
     next_event: AtomicU64,
     /// The catch-up handle, once the machine has given us one.
     lazy: Mutex<Option<LazyHandle>>,
+    /// What the part's commands have drawn (see "The entropy meter").
+    meter: Arc<EntropyMeter>,
 }
 
 /// Everything a snapshot has to carry.
@@ -530,6 +556,7 @@ impl Ds28c36 {
             ticks: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
+            meter: Arc::new(EntropyMeter::new()),
         });
         let bus = bus_name
             .as_deref()
@@ -622,6 +649,13 @@ impl Ds28c36 {
     /// Run the part until `target` domain ticks have passed in total.
     pub fn advance_to(&self, target: u64) {
         self.shared.advance_to(target);
+    }
+
+    /// What the part has drawn so far (see "The entropy meter" in the module
+    /// docs).
+    #[must_use]
+    pub fn entropy_meter(&self) -> &Arc<EntropyMeter> {
+        &self.shared.meter
     }
 
     /// The seed this instance's stream runs from.
@@ -778,12 +812,16 @@ fn fail(code: u8) -> Vec<u8> {
 
 /// Draw a P-256 private key from the stream (FIPS 186-4 B.4.2, testing
 /// candidates), the way `atmel.atecc` does.
-fn generate_private_key(stream: &mut Stream) -> [u8; 32] {
+/// Returns the key and how many bytes it drew, rejected candidates included,
+/// for the entropy meter.
+fn generate_private_key(stream: &mut Stream) -> ([u8; 32], u64) {
+    let mut drawn = 0u64;
     loop {
         let mut candidate = [0u8; 32];
         stream.fill(&mut candidate);
+        drawn += 32;
         if EcdsaPrivateKey::from_bytes(&candidate).is_ok() {
-            return candidate;
+            return (candidate, drawn);
         }
     }
 }
@@ -936,6 +974,7 @@ impl Shared {
             let mut field = [0u8; 8];
             state.stream.fill(&mut field);
             state.pages[usize::from(PAGE_ROM_OPTIONS)][ROM_RANDOM_FIELD].copy_from_slice(&field);
+            self.meter.deliver(8);
         }
         frame(RESULT_OK, &state.pages[usize::from(page)])
     }
@@ -1044,6 +1083,7 @@ impl Shared {
         // §8: the device challenge is the part's own draw (inferred RNG).
         let mut challenge = [0u8; 8];
         state.stream.fill(&mut challenge);
+        self.meter.consume(8);
         let pad = otp(&key, &challenge, &rom_id(state), page);
         let mut data = [0u8; 40];
         data[..8].copy_from_slice(&challenge);
@@ -1150,7 +1190,8 @@ impl Shared {
         {
             return fail(RESULT_PROTECTED);
         }
-        let private = generate_private_key(&mut state.stream);
+        let (private, drawn) = generate_private_key(&mut state.stream);
+        self.meter.consume(drawn);
         let Ok(key) = EcdsaPrivateKey::from_bytes(&private) else {
             return fail(RESULT_PROTECTED);
         };
@@ -1243,6 +1284,8 @@ impl Shared {
         state.secret_s = compute_s(&secret_b, sel, page.as_ref(), &array32(&state.buffer));
         // §4.5, §6.6: this is also how the host drops the ECDH-derived state.
         state.s_from_ecdh = false;
+        // A new S (see "The entropy meter" in the module docs).
+        self.meter.consume(32);
         // The buffer is left as it was: the next Page Auth uses it (§4.5).
         fail(RESULT_OK)
     }
@@ -1505,6 +1548,10 @@ impl Device for Ds28c36 {
 
     fn announce(&self, _port: &str) {
         self.wires.announce();
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.shared.meter.answer(which)
     }
 
     /// Yes: every command has a busy time the host polls through.

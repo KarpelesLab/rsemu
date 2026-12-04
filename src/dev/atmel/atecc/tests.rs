@@ -456,6 +456,80 @@ fn random_before_the_config_zone_is_locked_is_the_fixed_pattern_and_after_is_see
 }
 
 #[test]
+fn the_entropy_meter_counts_random_as_delivered_and_genkey_as_internal() {
+    use crate::core::EntropyReading;
+    let (dev, bus) = blank();
+    let meter = Device::export(&dev, ExportId::ENTROPY_METER)
+        .and_then(|e| EntropyMeter::from_export(&e))
+        .expect("the part publishes a meter");
+    assert!(Arc::ptr_eq(&meter, dev.entropy_meter()));
+    wake(&bus);
+    let _ = read_packet(&bus);
+    // An unlocked part's fixed pattern is not randomness.
+    call(&dev, &bus, &command(OP_RANDOM, 0x00, 0x0000, &[]));
+    assert_eq!(meter.read(), EntropyReading::default());
+
+    let (dev, bus) = provisioned();
+    let meter = Arc::clone(dev.entropy_meter());
+    wake(&bus);
+    let _ = read_packet(&bus);
+    call(&dev, &bus, &command(OP_RANDOM, 0x00, 0x0000, &[]));
+    assert_eq!(
+        meter.read(),
+        EntropyReading {
+            draws: 1,
+            delivered: 32,
+            internal: 0
+        }
+    );
+    // A random `Nonce` returns its `RandOut`: delivered, once.
+    call(&dev, &bus, &command(OP_NONCE, 0x00, 0x0000, &[0x11; 20]));
+    assert_eq!((meter.draws(), meter.delivered()), (2, 64));
+    // A pass-through `Nonce` draws nothing.
+    let digest = Sha256::digest(b"signed");
+    status(
+        &dev,
+        &bus,
+        &command(OP_NONCE, 0x03, 0x0000, digest.as_ref()),
+    );
+    assert_eq!(meter.draws(), 2);
+
+    // `GenKey` create keeps its bytes: internal only, at least one candidate.
+    call(&dev, &bus, &command(OP_GENKEY, 0x04, 0x0001, &[]));
+    let after_genkey = meter.read();
+    assert_eq!(after_genkey.draws, 3);
+    assert_eq!(after_genkey.delivered, 64, "GenKey delivers nothing");
+    assert!(after_genkey.internal >= 32 && after_genkey.internal % 32 == 0);
+    // Recomputing the public key draws nothing.
+    call(&dev, &bus, &command(OP_GENKEY, 0x00, 0x0001, &[]));
+    assert_eq!(meter.read(), after_genkey);
+    // `Sign` consumes its `k`.
+    call(&dev, &bus, &command(OP_SIGN, 0x80, 0x0001, &[]));
+    assert_eq!(meter.draws(), 4);
+    assert_eq!(meter.internal(), after_genkey.internal + 32);
+    assert_eq!(meter.delivered(), 64);
+
+    // A snapshot neither carries nor rewinds it.
+    let before = meter.read();
+    let bytes = save(&dev);
+    let (other, _bus) = provisioned();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load(
+            "atecc",
+            ATECC_CLASS.name,
+            ATECC_CLASS.version,
+            &Migrations::new(),
+        )
+        .unwrap();
+    other.load(&mut chunk.reader()).unwrap();
+    assert_eq!(other.entropy_meter().read(), EntropyReading::default());
+    dev.load(&mut chunk.reader()).unwrap();
+    Device::reset(&dev, ResetKind::Cold);
+    assert_eq!(meter.read(), before);
+}
+
+#[test]
 fn counter_increments_and_saturates_at_2_097_151() {
     let (dev, bus) = provisioned();
     wake(&bus);

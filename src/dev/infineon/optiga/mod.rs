@@ -119,6 +119,33 @@
 //! maps a board uses to ship a provisioned part (`metadata` is written in the
 //! part's own format, the TLV `SetDataObject` takes). ECDSA is RFC 6979, so a
 //! signature is a function of key and digest.
+//!
+//! # The entropy meter
+//!
+//! The part publishes an [`EntropyMeter`] as [`ExportId::ENTROPY_METER`]
+//! (issue #73): one draw per command or handshake step that takes from the
+//! stream, its bytes counted as *delivered* when the host receives them and
+//! *internal* when the part keeps them.
+//!
+//! | Source | delivered | internal |
+//! | --- | --- | --- |
+//! | `GetRandom`, `param` 0x00/0x01 | `n` (also when kept in a session) | — |
+//! | `GetRandom`, `param` 0x04 (pre-master secret) | — | `n` |
+//! | `CloseApplication`, hibernate | 8, the context handle | — |
+//! | `GenKeyPair`, exported (`0x07`) | 32, the private key | a rejected candidate |
+//! | `GenKeyPair`, into an OID or a session | — | 32 a candidate drawn |
+//! | `GenSymKey`, exported / kept | 16, 24 or 32 / — | — / 16, 24 or 32 |
+//! | `CalcSign` | — | 32, the ECDSA `k` |
+//! | Shielded Connection `Hello` | 34, `RND` and the 16-bit `SSEQ` | — |
+//! | Shielded Connection `Finished` | 2, the 16-bit `MSEQ` | — |
+//!
+//! A command that fails counts nothing. The session keys a handshake derives
+//! from `RND` are not counted again, and manufacturing draws nothing the
+//! meter sees: it runs from a stream of its own, before any host. `CalcSign`
+//! follows the ATECC model's rule: the silicon draws `k` from its generator,
+//! this model derives it by RFC 6979 without moving the stream, and the
+//! meter reports what the firmware made the chip consume. The meter is
+//! observation only: never read by the model, not saved, untouched by reset.
 
 mod app;
 mod cert;
@@ -142,7 +169,10 @@ pub use link::{DATA_REG_LEN_MAX, PCTR_PRESENCE, fcs, frame, open, p_hash, seal};
 
 use crate::bus::i2c::wires::{SlaveWires, SlaveWiresState, pin as line};
 use crate::bus::i2c::{Ack, Address, Direction, I2cBus, I2cSlave, buses};
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
+};
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, Value, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
@@ -273,6 +303,8 @@ struct Shared {
     version: Version,
     board_seed: u64,
     provision: Provision,
+    /// What the part's commands have drawn (see "The entropy meter").
+    meter: Arc<EntropyMeter>,
 }
 
 impl fmt::Debug for Shared {
@@ -502,6 +534,7 @@ impl Optiga {
             version,
             board_seed: seed,
             provision,
+            meter: Arc::new(EntropyMeter::new()),
         });
         // Manufacture once now, so a bad provisioning property is a
         // construction error rather than a realize-time surprise, and so a
@@ -543,6 +576,13 @@ impl Optiga {
     #[must_use]
     pub fn board_seed(&self) -> u64 {
         self.shared.board_seed
+    }
+
+    /// What the part has drawn so far (see "The entropy meter" in the module
+    /// docs).
+    #[must_use]
+    pub fn entropy_meter(&self) -> &Arc<EntropyMeter> {
+        &self.shared.meter
     }
 
     /// The seed this instance's stream actually runs from.
@@ -641,7 +681,7 @@ impl Shared {
             .expect("every part has a UID")
             .data = uid.clone();
 
-        let device_key = app::generate_private_key(&mut factory);
+        let device_key = app::generate_private_key(&mut factory).0;
         a.objects
             .get_mut(&oid::DEVICE_KEY)
             .expect("every part has 0xE0F0")
@@ -661,6 +701,7 @@ impl Shared {
                 self.board_seed,
                 "infineon.optiga/ca",
             )))
+            .0
         });
         let ca_public = app::public_of(&ca_key)
             .ok_or_else(|| bad(String::from("`ca-key` is not a valid P-256 private key")))?;
@@ -682,7 +723,7 @@ impl Shared {
         }
         for (id, spec) in &p.keys {
             let key = match spec {
-                KeySpec::Generate => app::generate_private_key(&mut factory),
+                KeySpec::Generate => app::generate_private_key(&mut factory).0,
                 KeySpec::Private(k) => *k,
             };
             if app::public_of(&key).is_none() {
@@ -791,7 +832,7 @@ impl Shared {
     }
 
     /// The master finished writing `state.wbuf` to `state.reg`.
-    fn commit_write(state: &mut State) {
+    fn commit_write(meter: &EntropyMeter, state: &mut State) {
         let data = core::mem::take(&mut state.wbuf);
         let overflow = core::mem::replace(&mut state.overflow, false);
         if data.is_empty() && !overflow {
@@ -799,7 +840,7 @@ impl Shared {
             return;
         }
         match state.reg {
-            reg::DATA => Self::frame_written(state, &data, overflow),
+            reg::DATA => Self::frame_written(meter, state, &data, overflow),
             reg::DATA_REG_LEN if data.len() == 2 => {
                 // "In case the slave could not accept the new length it
                 // indicates its maximum possible length within this register."
@@ -832,7 +873,7 @@ impl Shared {
 
     /// A frame in `DATA`: down the stack and, if it completes an APDU, up
     /// through the application and back.
-    fn frame_written(state: &mut State, data: &[u8], overflow: bool) {
+    fn frame_written(meter: &EntropyMeter, state: &mut State, data: &[u8], overflow: bool) {
         let State {
             link,
             prl,
@@ -849,7 +890,7 @@ impl Shared {
                 .get(&oid::PLATFORM_BINDING)
                 .map(|o| o.data.clone())
                 .unwrap_or_default();
-            match prl.unwrap(&inbound.payload, &secret, stream) {
+            match prl.unwrap(&inbound.payload, &secret, stream, meter) {
                 Unwrapped::Reply(r) => r,
                 Unwrapped::Apdu {
                     sctr,
@@ -863,12 +904,12 @@ impl Shared {
                         cmd: protected,
                         resp: session && sctr & link::PROTECT_SLAVE != 0,
                     };
-                    let r = app.execute(&apdu, ctx, stream);
+                    let r = app.execute(&apdu, ctx, stream, meter);
                     prl.wrap(sctr, &r)
                 }
             }
         } else {
-            app.execute(&inbound.payload, Ctx::default(), stream)
+            app.execute(&inbound.payload, Ctx::default(), stream, meter)
         };
         link.respond(&resp, inbound.presence);
     }
@@ -894,7 +935,7 @@ impl I2cSlave for Shared {
         // A repeated START ends the write before it (REP_START is not
         // advertised, but a master that uses it should not lose a frame).
         if state.phase == Phase::Writing {
-            Self::commit_write(&mut state);
+            Self::commit_write(&self.meter, &mut state);
         }
         match dir {
             Direction::Write => {
@@ -952,7 +993,7 @@ impl I2cSlave for Shared {
     fn stop(&self) {
         let mut state = self.state.lock();
         match state.phase {
-            Phase::Writing => Self::commit_write(&mut state),
+            Phase::Writing => Self::commit_write(&self.meter, &mut state),
             Phase::Reading => {
                 // A frame read out of DATA has been delivered; what happens
                 // to it now is the data link layer's business (a NAK brings
@@ -1101,6 +1142,10 @@ impl Device for Optiga {
 
     fn announce(&self, _port: &str) {
         self.wires.announce();
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.shared.meter.answer(which)
     }
 }
 

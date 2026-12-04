@@ -225,7 +225,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
@@ -1241,6 +1244,10 @@ struct Shared {
     latency: u64,
     /// The seed before the path is mixed in.
     board_seed: u64,
+    /// `HCI_LE_Rand`'s draws, published as [`ExportId::ENTROPY_METER`]. The
+    /// BLE model holds the same `Arc`; held here as well so a front end's
+    /// lookup takes no lock.
+    meter: Arc<EntropyMeter>,
 }
 
 impl fmt::Debug for Shared {
@@ -1435,11 +1442,13 @@ impl WbCpu2 {
 
     fn build(s: Settings) -> WbCpu2 {
         let public: [u8; 6] = s.bd_addr.to_le_bytes()[..6].try_into().expect("six bytes");
+        let meter = Arc::new(EntropyMeter::new());
         let ble = ble::Ble::new(
             public,
             static_random(s.seed),
             s.cfg.stack_version,
             Stream::new(s.seed),
+            Arc::clone(&meter),
         );
         let engine = Engine {
             cfg: s.cfg,
@@ -1468,6 +1477,7 @@ impl WbCpu2 {
                 boot_provisional: AtomicBool::new(false),
                 latency: s.cfg.latency,
                 board_seed: s.seed,
+                meter,
             }),
             pins: Mutex::with_rank(LockRank::DEVICE, Vec::new()),
         }
@@ -1489,6 +1499,7 @@ impl WbCpu2 {
             static_random(seed),
             e.cfg.stack_version,
             Stream::new(seed),
+            Arc::clone(&self.shared.meter),
         );
     }
 
@@ -1723,6 +1734,10 @@ impl Device for WbCpu2 {
         s.boot_level.store(boot, Ordering::Relaxed);
         s.boot_rise.store(rise, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.shared.meter.answer(which)
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {

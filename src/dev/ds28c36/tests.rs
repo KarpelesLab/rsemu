@@ -12,7 +12,8 @@ use super::*;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{Deferred, ResetKind};
+use crate::core::device::{Deferred, Device, ExportId, ResetKind};
+use crate::core::entropy::EntropyMeter;
 use crate::core::hosts::HostObjects;
 use crate::core::props::{Media, Value};
 use crate::core::space::RequesterId;
@@ -504,6 +505,35 @@ fn s4_a_corrupted_auth_leaves_the_page_and_fails() {
         RESULT_OK
     );
     assert_eq!(dev.page(3), Some([0; 32]));
+}
+
+#[test]
+fn the_entropy_meter_counts_the_random_field_and_what_the_part_keeps() {
+    let (dev, bus) = provisioned(|_| {}, |prot| prot[0] = PROT_EPH);
+    let meter = Device::export(&dev, ExportId::ENTROPY_METER)
+        .and_then(|e| EntropyMeter::from_export(&e))
+        .expect("the part publishes a meter");
+    assert!(Arc::ptr_eq(&meter, dev.entropy_meter()));
+    let counts = || (meter.draws(), meter.delivered(), meter.internal());
+
+    // Every read of page 28 re-draws the 8-byte field; other pages draw nothing.
+    read_memory(&dev, &bus, PAGE_ROM_OPTIONS);
+    read_memory(&dev, &bus, PAGE_ROM_OPTIONS);
+    read_memory(&dev, &bus, 5);
+    assert_eq!(counts(), (2, 16, 0));
+
+    // The Encrypted Read challenge, a Compute S and a generated key are kept.
+    assert_eq!(call(&dev, &bus, OP_ENCRYPTED_READ, &[0], 42)[1], RESULT_OK);
+    assert_eq!(counts(), (3, 16, 8));
+    write_buffer(&bus, &[0; 32]);
+    assert_eq!(status(&dev, &bus, OP_COMPUTE_S, &[0x80, 0x00]), RESULT_OK);
+    assert_eq!(counts(), (4, 16, 40));
+    assert_eq!(status(&dev, &bus, OP_GENERATE_KEY, &[0x00]), RESULT_OK);
+    assert_eq!(counts(), (5, 16, 72));
+
+    // A refused command counts nothing.
+    assert_ne!(status(&dev, &bus, OP_COMPUTE_S, &[0x81, 0x00]), RESULT_OK);
+    assert_eq!(counts(), (5, 16, 72));
 }
 
 #[test]

@@ -17,6 +17,7 @@ use purecrypto::ec::ecdsa::Signature;
 use purecrypto::ec::ed25519::Ed25519Signature;
 
 use crate::bus::spi::SpiBus;
+use crate::core::entropy::EntropyMeter;
 use crate::core::props::{Media, Value};
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
@@ -694,6 +695,47 @@ fn random_value_get_is_deterministic_per_seed() {
     assert_eq!(host2.l3(&bus2, CMD_RANDOM, &[255]).unwrap(), a);
     let b = host.l3(&bus, CMD_RANDOM, &[255]).unwrap();
     assert_ne!(a, b, "the stream moves on");
+}
+
+#[test]
+fn the_entropy_meter_counts_both_trngs() {
+    let (dev, bus) = provisioned();
+    let meter = Device::export(&dev, ExportId::ENTROPY_METER)
+        .and_then(|e| EntropyMeter::from_export(&e))
+        .expect("the part publishes a meter");
+    assert!(Arc::ptr_eq(&meter, &dev.entropy_meter()));
+    assert_eq!(meter.draws(), 0, "nothing before a host asks");
+
+    // The handshake's ephemeral key stays inside.
+    let mut host = session(&dev, &bus);
+    assert_eq!(
+        (meter.draws(), meter.delivered(), meter.internal()),
+        (1, 0, 32)
+    );
+
+    // Random_Value_Get hands its bytes over; zero bytes draws nothing.
+    host.l3(&bus, CMD_RANDOM, &[16]).unwrap();
+    host.l3(&bus, CMD_RANDOM, &[0]).unwrap();
+    assert_eq!(
+        (meter.draws(), meter.delivered(), meter.internal()),
+        (2, 16, 32)
+    );
+
+    // A generated key is internal; signing with it draws nothing.
+    let mut gen_cmd = slot_arg(3);
+    gen_cmd.push(CURVE_P256);
+    assert_eq!(
+        host.l3(&bus, CMD_ECC_GENERATE, &gen_cmd).unwrap(),
+        vec![RESULT_OK]
+    );
+    let mut sign = slot_arg(3);
+    sign.extend_from_slice(&[0; 13]);
+    sign.extend_from_slice(&[0x5a; 32]);
+    assert_eq!(host.l3(&bus, CMD_ECDSA_SIGN, &sign).unwrap()[0], RESULT_OK);
+    assert_eq!(
+        (meter.draws(), meter.delivered(), meter.internal()),
+        (3, 16, 64)
+    );
 }
 
 #[test]

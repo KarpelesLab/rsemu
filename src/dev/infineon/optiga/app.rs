@@ -17,6 +17,7 @@ use purecrypto::ec::ecdsa::{EcdsaPrivateKey, EcdsaPublicKey, Signature};
 use purecrypto::hash::{Digest, Hmac, Sha256, Sha384, Sha512};
 
 use super::link::{fixed, p_hash, read_list, write_list};
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::Result;
 use crate::core::rand::Stream;
 use crate::core::state::{Sink, Source};
@@ -545,12 +546,17 @@ fn out_tlv(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
 
 /// Draw a P-256 private key: FIPS 186-4 B.4.2, candidates from the seeded
 /// stream until one lands in `[1, n-1]`.
-pub(super) fn generate_private_key(stream: &mut Stream) -> [u8; 32] {
+///
+/// Returns the key and how many bytes it drew, rejected candidates included,
+/// for the entropy meter.
+pub(super) fn generate_private_key(stream: &mut Stream) -> ([u8; 32], u64) {
+    let mut drawn = 0u64;
     loop {
         let mut candidate = [0u8; 32];
         stream.fill(&mut candidate);
+        drawn += 32;
         if EcdsaPrivateKey::from_bytes(&candidate).is_ok() {
-            return candidate;
+            return (candidate, drawn);
         }
     }
 }
@@ -835,8 +841,14 @@ impl App {
     }
 
     /// Run one command APDU (SRM Table 15) and answer its response APDU.
-    pub(super) fn execute(&mut self, apdu: &[u8], ctx: Ctx, stream: &mut Stream) -> Vec<u8> {
-        let result = self.dispatch(apdu, ctx, stream);
+    pub(super) fn execute(
+        &mut self,
+        apdu: &[u8],
+        ctx: Ctx,
+        stream: &mut Stream,
+        meter: &EntropyMeter,
+    ) -> Vec<u8> {
+        let result = self.dispatch(apdu, ctx, stream, meter);
         match result {
             Ok(out) => {
                 let mut resp = vec![0x00, 0x00];
@@ -853,7 +865,13 @@ impl App {
         }
     }
 
-    fn dispatch(&mut self, apdu: &[u8], ctx: Ctx, stream: &mut Stream) -> R<Vec<u8>> {
+    fn dispatch(
+        &mut self,
+        apdu: &[u8],
+        ctx: Ctx,
+        stream: &mut Stream,
+        meter: &EntropyMeter,
+    ) -> R<Vec<u8>> {
         if apdu.len() < 4 {
             return Err(err::INVALID_LENGTH);
         }
@@ -879,18 +897,18 @@ impl App {
         let v3 = self.version == Version::V3;
         match code {
             cmd::OPEN_APPLICATION => self.open_application(param, data),
-            cmd::CLOSE_APPLICATION => self.close_application(param, data, stream),
+            cmd::CLOSE_APPLICATION => self.close_application(param, data, stream, meter),
             cmd::GET_DATA_OBJECT => self.get_data_object(param, data, ctx),
             cmd::SET_DATA_OBJECT => self.set_data_object(param, data, ctx),
-            cmd::GET_RANDOM => self.get_random(param, data, stream),
+            cmd::GET_RANDOM => self.get_random(param, data, stream, meter),
             cmd::CALC_HASH => self.calc_hash(param, data, ctx),
-            cmd::CALC_SIGN => self.calc_sign(param, data, ctx),
+            cmd::CALC_SIGN => self.calc_sign(param, data, ctx, meter),
             cmd::VERIFY_SIGN => self.verify_sign(param, data),
-            cmd::GEN_KEY_PAIR => self.gen_key_pair(param, data, ctx, stream),
+            cmd::GEN_KEY_PAIR => self.gen_key_pair(param, data, ctx, stream, meter),
             cmd::CALC_SSEC => self.calc_ssec(param, data, ctx),
             cmd::DERIVE_KEY => self.derive_key(param, data, ctx),
             cmd::ENCRYPT_SYM | cmd::DECRYPT_SYM if v3 => self.sym(code, param, data, ctx),
-            cmd::GEN_SYM_KEY if v3 => self.gen_sym_key(param, data, ctx, stream),
+            cmd::GEN_SYM_KEY if v3 => self.gen_sym_key(param, data, ctx, stream, meter),
             // SetObjectProtected, EncryptAsym and DecryptAsym exist on the
             // part and are not modelled: the module docs say so, and this is
             // where a guest finds out.
@@ -1072,7 +1090,13 @@ impl App {
         }
     }
 
-    fn close_application(&mut self, param: u8, data: &[u8], stream: &mut Stream) -> R<Vec<u8>> {
+    fn close_application(
+        &mut self,
+        param: u8,
+        data: &[u8],
+        stream: &mut Stream,
+        meter: &EntropyMeter,
+    ) -> R<Vec<u8>> {
         if !data.is_empty() {
             return Err(err::INVALID_LENGTH);
         }
@@ -1095,6 +1119,7 @@ impl App {
                 });
                 self.flush_context();
                 self.open = false;
+                meter.deliver(handle.len() as u64);
                 Ok(handle.to_vec())
             }
             _ => Err(err::INVALID_PARAM),
@@ -1369,7 +1394,13 @@ impl App {
         Ok(())
     }
 
-    fn get_random(&mut self, param: u8, data: &[u8], stream: &mut Stream) -> R<Vec<u8>> {
+    fn get_random(
+        &mut self,
+        param: u8,
+        data: &[u8],
+        stream: &mut Stream,
+        meter: &EntropyMeter,
+    ) -> R<Vec<u8>> {
         if data.len() < 2 {
             return Err(err::INVALID_LENGTH);
         }
@@ -1403,6 +1434,7 @@ impl App {
                     prefix.extend_from_slice(&random);
                     self.sessions[s] = Sess::Random(prefix);
                 }
+                meter.deliver(n as u64);
                 Ok(random)
             }
             0x04 => {
@@ -1414,6 +1446,8 @@ impl App {
                 stream.fill(&mut random);
                 prefix.extend_from_slice(&random);
                 self.sessions[s] = Sess::Random(prefix);
+                // The pre-master secret never leaves the part.
+                meter.consume(n as u64);
                 Ok(Vec::new())
             }
             _ => Err(err::INVALID_PARAM),
@@ -1521,7 +1555,7 @@ impl App {
         Ok(key)
     }
 
-    fn calc_sign(&mut self, param: u8, data: &[u8], ctx: Ctx) -> R<Vec<u8>> {
+    fn calc_sign(&mut self, param: u8, data: &[u8], ctx: Ctx, meter: &EntropyMeter) -> R<Vec<u8>> {
         if param != 0x11 {
             // RSASSA-PKCS1-v1.5 is not modelled (RSA keys are not).
             return Err(err::INVALID_PARAM);
@@ -1539,6 +1573,8 @@ impl App {
         let sig = key
             .sign_prehash::<Sha256>(digest)
             .map_err(|_| err::INVALID_DATA)?;
+        // The part's `k` (see "The entropy meter" in the module docs).
+        meter.consume(32);
         Ok(signature_der(&sig.to_bytes()))
     }
 
@@ -1572,6 +1608,7 @@ impl App {
         data: &[u8],
         ctx: Ctx,
         stream: &mut Stream,
+        meter: &EntropyMeter,
     ) -> R<Vec<u8>> {
         if param != algo::ECC_P256 {
             // P-384, P-521, Brainpool and RSA exist on the part; only P-256
@@ -1580,8 +1617,10 @@ impl App {
         }
         let t = tlvs(data)?;
         if find(&t, 0x07).is_some() {
-            let private = generate_private_key(stream);
+            let (private, drawn) = generate_private_key(stream);
             let public = public_of(&private).ok_or(err::INVALID_DATA)?;
+            // The key goes to the host; a rejected candidate stays inside.
+            meter.record(32, drawn - 32);
             let mut out = Vec::new();
             let mut p = vec![0x04, 0x20];
             p.extend_from_slice(&private);
@@ -1596,8 +1635,9 @@ impl App {
             None => None,
         };
         if let Some(s) = session_index(id) {
-            let private = generate_private_key(stream);
+            let (private, drawn) = generate_private_key(stream);
             let public = public_of(&private).ok_or(err::INVALID_DATA)?;
+            meter.consume(drawn);
             self.sessions[s] = Sess::Key(private, key_usage.unwrap_or(0));
             let mut out = Vec::new();
             out_tlv(&mut out, 0x02, &public_key_der(&public));
@@ -1608,8 +1648,9 @@ impl App {
             return Err(err::INVALID_OID);
         }
         self.grant(id, Access::Change, ctx)?;
-        let private = generate_private_key(stream);
+        let (private, drawn) = generate_private_key(stream);
         let public = public_of(&private).ok_or(err::INVALID_DATA)?;
+        meter.consume(drawn);
         let o = self.objects.get_mut(&id).expect("looked up above");
         o.data = private.to_vec();
         o.algo = Some(algo::ECC_P256);
@@ -1922,7 +1963,14 @@ impl App {
         Ok(Vec::new())
     }
 
-    fn gen_sym_key(&mut self, param: u8, data: &[u8], ctx: Ctx, stream: &mut Stream) -> R<Vec<u8>> {
+    fn gen_sym_key(
+        &mut self,
+        param: u8,
+        data: &[u8],
+        ctx: Ctx,
+        stream: &mut Stream,
+        meter: &EntropyMeter,
+    ) -> R<Vec<u8>> {
         let n = match param {
             algo::AES128 => 16,
             algo::AES192 => 24,
@@ -1933,6 +1981,7 @@ impl App {
         let mut key = vec![0u8; n];
         if find(&t, 0x07).is_some() {
             stream.fill(&mut key);
+            meter.deliver(n as u64);
             let mut out = Vec::new();
             out_tlv(&mut out, 0x01, &key);
             return Ok(out);
@@ -1948,6 +1997,7 @@ impl App {
         };
         self.grant(id, Access::Change, ctx)?;
         stream.fill(&mut key);
+        meter.consume(n as u64);
         let o = self.objects.get_mut(&id).expect("granted above");
         o.data = key;
         o.algo = Some(param);
