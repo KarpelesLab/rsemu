@@ -33,9 +33,9 @@
 //! | [`pc`] | `dev-pc` | an IBM PC/AT board's chips: 8259A, 8254, 8042, MC146818, 8237A, the firmware socket |
 //! | [`ppu`] | `dev-nes-ppu` | the RP2C02 picture unit: the per-dot pipeline |
 //! | [`psram`] | `dev-psram-qspi` | QSPI pseudo-static RAM: an APS6404L-class part, quad frames and tCEM |
-//! | [`lcd`] | `dev-lcdc`, `dev-ssd1306`, `dev-st77xx`, `dev-uc81xx`, `dev-ili9488` | display controllers: a generic RGB scanout engine, and the device-owned-framebuffer seam every smart panel presents |
+//! | [`lcd`] | `dev-lcdc`, `dev-ssd1306`, `dev-ssd16xx`, `dev-st77xx`, `dev-uc81xx`, `dev-ili9488` | display controllers: a generic RGB scanout engine, and the device-owned-framebuffer seam every smart panel presents |
 //! | [`ilitek`] | `dev-ili9488` | the ILI9488 320×480 TFT controller: its own frame memory over a 3-line serial interface |
-//! | [`solomon`] | `dev-ssd1306` | the SSD1306/SSD1309 and SH1106 monochrome OLED: its own GDDRAM over SPI or I²C |
+//! | [`solomon`] | `dev-ssd1306`, `dev-ssd16xx` | the SSD1306/SSD1309 and SH1106 monochrome OLED: its own GDDRAM over SPI or I²C; and an SSD16xx-class e-paper controller |
 //! | [`ultrachip`] | `dev-uc81xx` | a UC81xx-class SPI e-paper controller: windowed grey image memory, and a glass that takes it on a timed refresh |
 //! | [`linuxboot`] | `dev-linuxboot` | the Linux/x86 boot protocol: a bzImage into memory and a stub that enters it |
 //! | [`sitronix`] | `dev-st7272a`, `dev-st77xx` | the ST7272A TFT panel driver, which holds no picture, and the ST7789/ST7735, which hold theirs |
@@ -174,6 +174,7 @@ pub mod ppu;
 #[cfg(any(
     feature = "dev-lcdc",
     feature = "dev-ssd1306",
+    feature = "dev-ssd16xx",
     feature = "dev-st77xx",
     feature = "dev-uc81xx",
     feature = "dev-ili9488"
@@ -183,6 +184,7 @@ pub mod ppu;
     doc(cfg(any(
         feature = "dev-lcdc",
         feature = "dev-ssd1306",
+        feature = "dev-ssd16xx",
         feature = "dev-st77xx",
         feature = "dev-uc81xx",
         feature = "dev-ili9488"
@@ -206,8 +208,11 @@ pub mod dfuse;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))))]
 pub mod sitronix;
 
-#[cfg(feature = "dev-ssd1306")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-ssd1306")))]
+#[cfg(any(feature = "dev-ssd1306", feature = "dev-ssd16xx"))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(feature = "dev-ssd1306", feature = "dev-ssd16xx")))
+)]
 pub mod solomon;
 
 #[cfg(feature = "dev-uc81xx")]

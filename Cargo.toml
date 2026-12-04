@@ -198,6 +198,7 @@ full = [
     "dev-usb-xhci-pci",
     "dev-st7272a",
     "dev-ssd1306",
+    "dev-ssd16xx",
     "dev-st77xx",
     "dev-uc81xx",
     "dev-ili9488",
@@ -1077,6 +1078,27 @@ dev-st7272a = ["bus-spi"]
 # I2C where a control byte selects command-versus-data. Needs `bus-spi` and
 # `bus-i2c`. `no_std + alloc`, no dependencies.
 dev-ssd1306 = ["bus-spi", "bus-i2c"]
+
+# A Solomon Systech SSD16xx-class black-and-white e-paper controller
+# (src/dev/solomon/ssd16xx.rs): the panel on an e-reader, a shelf label or a
+# badge. A smart panel like `dev-ssd1306`, presenting the same device-owned
+# framebuffer seam of `src/dev/lcd/panel.rs`, with the one difference e-paper
+# makes: writing display RAM changes nothing a viewer sees. The glass keeps its
+# last picture until the guest runs an *update*, which latches the
+# black-and-white RAM onto it and holds the BUSY pin high for a configurable
+# number of device-clock ticks -- so a driver's wait-for-BUSY loop has something
+# to wait for, and a host redraws once per update rather than once per byte.
+#
+# Covers the windowed RAM with its byte-wide X and 16-bit Y address counters,
+# the data entry mode in all four directions, both RAMs with read-back, the
+# whole-RAM pattern fill, the temperature register, the status read, software
+# and pin reset (which keep the picture), and the board facts no command can
+# see: which way the sources run and how the gates are bonded. **Modelled from
+# the command sequence a driver for such a panel issues; no data sheet was
+# consulted**, and the module docs say for each command whether it is modelled
+# or only stored. 4-wire SPI with a D/C pin. Needs `bus-spi`. `no_std + alloc`,
+# no dependencies.
+dev-ssd16xx = ["bus-spi"]
 
 # The Sitronix ST7789/ST7789V and ST7735/ST7735S (src/dev/sitronix/st77xx.rs):
 # the 240x320 and 128x160 colour TFT controllers on every small IPS module. Like

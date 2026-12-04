@@ -81,6 +81,7 @@ features! {
     "dev-usb-xhci-pci",
     "dev-st7272a",
     "dev-ssd1306",
+    "dev-ssd16xx",
     "dev-st77xx",
     "dev-uc81xx",
     "dev-ili9488",
