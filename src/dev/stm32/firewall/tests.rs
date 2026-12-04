@@ -838,6 +838,57 @@ fn a_debug_access_neither_resets_nor_moves_the_state_machine() {
     );
 }
 
+/// What the filter tells `core::idle`, in each state: steady where the access
+/// would pass and change nothing, and the memory behind agrees.
+#[test]
+fn the_filter_calls_an_access_steady_only_where_it_passes_unchanged() {
+    use crate::core::idle::StoreKind;
+    let rig = Rig::new();
+    let steady = |addr| rig.cpu.steady_read(addr, Width::U32);
+    let fetch = |addr| rig.cpu.steady_fetch(addr, Width::U16);
+    let store = |addr| rig.cpu.store_kind(addr, Width::U32);
+
+    // Disabled: nothing is judged, so it is the memory's answer — RAM is
+    // steady and its stores plain, the register block is neither.
+    assert!(steady(SRAM) && steady(NVDS) && fetch(INSIDE_CODE) && fetch(GATE));
+    assert_eq!(store(SRAM), StoreKind::Register);
+    assert!(!steady(FW_CSSA));
+    assert_eq!(store(FW_CSSA), StoreKind::Other);
+
+    // Closed: outside the segments as before; inside them a reset, and the
+    // gate's words move the sequence.
+    rig.arm();
+    assert!(steady(SRAM) && steady(OUTSIDE) && fetch(OUTSIDE));
+    assert_eq!(store(SRAM), StoreKind::Register);
+    assert!(!steady(NVDS) && !steady(VDS) && !steady(INSIDE_CODE));
+    assert!(!fetch(INSIDE_CODE) && !fetch(GATE) && !fetch(GATE_3RD));
+    assert_eq!(store(VDS), StoreKind::Other);
+
+    // Half way through the gate: every fetch but the gate's own word throws
+    // the sequence away. Data is not judged by the sequence.
+    assert!(rig.fetch(GATE).is_ok());
+    assert!(!fetch(OUTSIDE) && !fetch(GATE));
+    assert!(steady(SRAM));
+    assert!(rig.fetch(GATE_3RD).is_ok());
+    assert!(rig.fw.is_open());
+
+    // Open: data anywhere, fetches inside the protected code — but never the
+    // gate's words, which would pass again once the sequence were armed.
+    assert!(steady(NVDS) && steady(SRAM) && steady(OUTSIDE));
+    assert_eq!(store(NVDS), StoreKind::Register);
+    assert!(fetch(INSIDE_CODE));
+    assert!(!fetch(OUTSIDE) && !fetch(GATE) && !fetch(GATE_3RD));
+
+    // And asking moved nothing.
+    assert!(rig.fw.is_open());
+    assert_eq!(rig.resets(), 0);
+    assert!(rig.fetch(INSIDE_CODE).is_ok());
+
+    // A master's window: steady outside the segments, in every state.
+    let dma = |addr| rig.dma.steady_read(addr, Width::U32);
+    assert!(dma(SRAM) && !dma(NVDS) && !dma(INSIDE_CODE));
+}
+
 #[test]
 fn an_unbound_filter_answers_rather_than_panicking() {
     // Constructed and mapped but never bound: the region has no memory behind
@@ -1199,6 +1250,19 @@ fn the_fast_path_decides_exactly_what_the_lock_does() {
         if kind.is_some_and(|k| fast.fw.shared.fast.allows(at, len, k)) {
             answered += 1;
         }
+        // What `core::idle` is told: the fast path only ever answers first,
+        // so the answers are the lock's.
+        for (master, fetch) in [
+            (Master::Cpu, true),
+            (Master::Cpu, false),
+            (Master::Dma, false),
+        ] {
+            assert_eq!(
+                fast.fw.shared.passes(master, at, len, fetch),
+                slow.fw.shared.passes(master, at, len, fetch),
+                "step {n}: passes({master:?}, {at:#x}/{len}, fetch {fetch}), from {state:?}"
+            );
+        }
         let a = step(&fast, op, at, len, value);
         let b = step(&slow, op, at, len, value);
         assert_eq!(a, b, "step {n}: op {op} at {at:#x}/{len}, from {state:?}");
@@ -1228,7 +1292,7 @@ fn the_fast_path_answers_what_each_state_lets_it() {
     assert!(fast.allows(NVDS, 4, Kind::Master));
     rig.arm();
     // Closed: anything that touches no segment, by anyone.
-    for kind in [Kind::Fetch, Kind::Data, Kind::Either, Kind::Master] {
+    for kind in [Kind::Fetch, Kind::Data, Kind::Master] {
         assert!(fast.allows(OUTSIDE, 4, kind), "{kind:?}");
         assert!(!fast.allows(GATE, 4, kind), "{kind:?} at the gate");
         assert!(!fast.allows(CODE - 2, 4, kind), "{kind:?} straddling in");
@@ -1251,7 +1315,6 @@ fn the_fast_path_answers_what_each_state_lets_it() {
     assert!(rig.fw.is_open());
     assert!(fast.allows(NVDS, 4, Kind::Data));
     assert!(!fast.allows(OUTSIDE, 4, Kind::Fetch));
-    assert!(!fast.allows(OUTSIDE, 4, Kind::Either));
     assert!(!fast.allows(NVDS, 4, Kind::Master));
     // A reset withdraws all of it: disabled again.
     Device::reset(rig.fw.as_ref(), ResetKind::Cold);
@@ -1283,10 +1346,12 @@ fn the_filter_answers_for_steady_reads_and_plain_writes_it_lets_through() {
     // Asking moved nothing.
     assert!(!rig.fw.is_open());
     assert_eq!(rig.resets(), 0);
-    // Open: a store goes through anywhere untouched; a read may be a fetch
-    // that leaves.
+    // Open: a load or a store goes through anywhere untouched. A fetch is
+    // asked about separately (`steady_fetch`), and outside the protected
+    // code it is the one that leaves.
     rig.enter();
     assert!(plain(NVDS) && plain(SRAM));
-    assert!(!steady(SRAM));
+    assert!(steady(SRAM) && steady(NVDS));
+    assert!(!rig.cpu.steady_fetch(SRAM, Width::U16));
     assert!(rig.fw.is_open());
 }

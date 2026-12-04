@@ -251,6 +251,7 @@ use core::fmt;
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::BusError;
 use crate::core::error::{Error, Result};
+use crate::core::idle::StoreKind;
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{
     AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region, RegionRef,
@@ -492,9 +493,6 @@ enum Kind {
     Fetch,
     /// The processor loading or storing.
     Data,
-    /// The processor, by an access that may be either — what
-    /// [`MemOps::steady_read`] is asked about, since it is told no purpose.
-    Either,
     /// Another bus master (`dma`).
     Master,
 }
@@ -738,7 +736,10 @@ impl Shared {
         verdict
     }
 
-    /// [`Shared::judge`], with the lock held.
+    /// The firewall's rules for one access from the processor, with the lock
+    /// held: the verdict, with `state` advanced as the access advances it.
+    /// [`Shared::judge`] applies it to the firewall; [`Shared::passes`] to a
+    /// copy.
     fn judge_locked(&self, state: &mut State, addr: u64, len: u64, fetch: bool) -> Verdict {
         if state.disabled {
             return Verdict::Allow;
@@ -850,6 +851,71 @@ impl Shared {
             Segment::Unprotected => Verdict::Allow,
             _ => Verdict::Reset,
         }
+    }
+
+    /// Whether an access from `master` to `[addr, addr + len)`, made now,
+    /// would be let through **and change nothing**: no reset, no step of the
+    /// call gate, no opening or closing. What the filter's
+    /// [`MemOps::steady_read`], [`MemOps::steady_fetch`] and
+    /// [`MemOps::plain_write`] answer for the firewall's half of the access,
+    /// before asking the memory behind it about the other half.
+    ///
+    /// The rules are [`Shared::judge_locked`]'s own, run on a copy of the
+    /// state: an access passes when the verdict is [`Verdict::Allow`] and the
+    /// copy comes back as it went in. So there is no second statement of
+    /// Table 18 to drift from the first. [`Fast`] answers first, without the
+    /// lock: it says yes only where the slow path would have said `Allow`
+    /// and moved nothing, and it never says yes to a gate word (they are
+    /// inside the code segment, and disabled has no gate), so it is a subset
+    /// of this answer, never a second one.
+    ///
+    /// **A gate word is never a steady fetch**, though in two states it would
+    /// pass unchanged (open, and with the sequence armed on it). This is what
+    /// `MemOps::steady_fetch` asks for: `core::idle` checks a kept
+    /// confirmation's head fetch again and no other, so any change of state
+    /// between two visits to a loop has to show there. It does, given this:
+    ///
+    /// * fetches that pass while **closed** are outside the protected code,
+    ///   and while **open** inside it — so a head that passed in one state
+    ///   fails in the other;
+    /// * with the sequence **armed** every fetch but the gate's own word
+    ///   moves the state, so no head passes;
+    /// * and **disabled** is left only through a store to `SYSCFG`, which
+    ///   ends any confirmation on its own.
+    ///
+    /// Without the exclusion the second case has a hole: a loop recorded open
+    /// with its head in the gate's second word would pass that head again
+    /// with the sequence armed, and its next fetch would not.
+    fn passes(&self, master: Master, addr: u64, len: u64, fetch: bool) -> bool {
+        let kind = match (master, fetch) {
+            (Master::Dma, _) => Kind::Master,
+            (Master::Cpu, true) => Kind::Fetch,
+            (Master::Cpu, false) => Kind::Data,
+        };
+        if self.fast.allows(addr, len, kind) {
+            return true;
+        }
+        let state = self.state.lock();
+        if state.disabled {
+            // Nothing is judged, the gate words included.
+            return true;
+        }
+        if master == Master::Dma {
+            return self.segment_of(&state, addr, len) == Segment::Unprotected;
+        }
+        if fetch {
+            let word = addr & !3;
+            let gate = self
+                .gate_bases(&state)
+                .into_iter()
+                .flatten()
+                .any(|base| word == base.wrapping_add(4) || word == base.wrapping_add(8));
+            if gate {
+                return false;
+            }
+        }
+        let mut probe = *state;
+        self.judge_locked(&mut probe, addr, len, fetch) == Verdict::Allow && probe == *state
     }
 
     /// Pulse the reset line.
@@ -1063,48 +1129,51 @@ impl MemOps for Filter {
         AccessConstraints::ANY
     }
 
-    /// Steady if the firewall lets the read through without moving — the
-    /// fast path's answer, which never consults the state machine — and the
-    /// memory behind says the read is steady.
-    ///
-    /// Without this a core behind `fw.bus` never had a poll loop confirmed:
-    /// every load and fetch it made was through a region that answered "not
-    /// steady" by default, so `core::idle` refused them all (issue #87).
-    ///
-    /// A read is not told whether it will be a fetch, and for the processor
-    /// the two differ (a fetch may walk the call gate or leave an open
-    /// firewall), so it is asked about as either: steady only where both
-    /// would pass untouched.
+    // The three idle-tracking questions (`core::idle`) are each two: whether
+    // the firewall lets the access through with no effect of its own
+    // (`Shared::passes`), and whether the memory behind it answers as the
+    // question requires. Without them every load and every fetch through the
+    // filter was unsteady — a device that does not say otherwise is not
+    // steady — so no loop on a board with a firewall in its bus path could be
+    // confirmed idle, even with the firewall switched off.
+
     fn steady_read(&self, offset: u64, len: u64) -> bool {
-        let kind = match self.master {
-            Master::Cpu => Kind::Either,
-            Master::Dma => Kind::Master,
-        };
-        if !self.shared.fast.allows(offset, len, kind) {
-            return false;
-        }
-        let (Some(width), Some(down)) = (Width::from_bytes(len), self.shared.downstream()) else {
+        let Some(width) = Width::from_bytes(len) else {
             return false;
         };
-        down.steady_read(offset, width)
+        self.shared.passes(self.master, offset, len, false)
+            && self
+                .shared
+                .downstream()
+                .is_some_and(|down| down.steady_read(offset, width))
     }
 
-    /// Plain if the firewall lets the store through without moving, and what
-    /// is behind it is RAM or a register whose own write is plain: then a
-    /// debug read through the filter — which the filter does not judge —
-    /// answers everything the store changed.
+    fn steady_fetch(&self, offset: u64, len: u64) -> bool {
+        let Some(width) = Width::from_bytes(len) else {
+            return false;
+        };
+        self.shared.passes(self.master, offset, len, true)
+            && self
+                .shared
+                .downstream()
+                .is_some_and(|down| down.steady_fetch(offset, width))
+    }
+
+    /// Plain when the firewall passes the store unchanged and what it lands
+    /// in is RAM or a plain register. A debug read through the filter is
+    /// forwarded unjudged, so it answers what the write left, which is the
+    /// promise this makes.
     fn plain_write(&self, offset: u64, len: u64) -> bool {
-        let kind = match self.master {
-            Master::Cpu => Kind::Data,
-            Master::Dma => Kind::Master,
-        };
-        if !self.shared.fast.allows(offset, len, kind) {
-            return false;
-        }
-        let (Some(width), Some(down)) = (Width::from_bytes(len), self.shared.downstream()) else {
+        let Some(width) = Width::from_bytes(len) else {
             return false;
         };
-        down.store_kind(offset, width) != crate::core::idle::StoreKind::Other
+        self.shared.passes(self.master, offset, len, false)
+            && self.shared.downstream().is_some_and(|down| {
+                matches!(
+                    down.store_kind(offset, width),
+                    StoreKind::Ram | StoreKind::Register
+                )
+            })
     }
 }
 
