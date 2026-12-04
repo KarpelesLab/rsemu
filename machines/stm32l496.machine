@@ -49,11 +49,10 @@
 # MHz clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The system
 # memory (the ST bootloader, 0x1FFF0000) is not present. I2C1–4 and SPI1–3
 # are placed with nothing on their buses, SDMMC1 with an empty card slot. The
-# U(S)ARTs', the I2Cs' and SDMMC1's DMA requests are wired; the timers' are
-# not and the SPI model has no request outputs. DBGMCU's freeze bits are the
-# L47x's: `DBG_CAN2_STOP` and `DBG_I2C4_STOP` are not stored. The SRAM2
-# write protection (`SYSCFG_SWPR`/`SWPR2`) and its parity check are not
-# modelled.
+# U(S)ARTs', the I2Cs', the SPIs' and SDMMC1's DMA requests are wired; the
+# timers' are not. DBGMCU's freeze bits are the L47x's: `DBG_CAN2_STOP` and
+# `DBG_I2C4_STOP` are not stored. The SRAM2 write protection
+# (`SYSCFG_SWPR`/`SWPR2`) and its parity check are not modelled.
 #
 # The FMC is placed, as its NOR/PSRAM controller: the NAND bank's memory
 # (0x80000000) is not mapped, and nothing is attached to the external bus.
@@ -452,6 +451,10 @@ machine "stm32l496" {
   # Table 47 for DMA2): `req{channel}c{CxS}`. A request that the table
   # offers on two channels is wired to both, and only the channel whose
   # CxS names it hears it. The timers' requests are not wired.
+  wire spi1.dma-rx    -> dma1.req2c1
+  wire spi1.dma-tx    -> dma1.req3c1
+  wire spi2.dma-rx    -> dma1.req4c1
+  wire spi2.dma-tx    -> dma1.req5c1
   wire usart3.dma-tx  -> dma1.req2c2
   wire usart3.dma-rx  -> dma1.req3c2
   wire usart1.dma-tx  -> dma1.req4c2
@@ -464,6 +467,10 @@ machine "stm32l496" {
   wire i2c2.rx-drq    -> dma1.req5c3
   wire i2c1.tx-drq    -> dma1.req6c3
   wire i2c1.rx-drq    -> dma1.req7c3
+  wire spi3.dma-rx    -> dma2.req1c3
+  wire spi3.dma-tx    -> dma2.req2c3
+  wire spi1.dma-rx    -> dma2.req3c4
+  wire spi1.dma-tx    -> dma2.req4c4
   wire uart5.dma-tx   -> dma2.req1c2
   wire uart5.dma-rx   -> dma2.req2c2
   wire uart4.dma-tx   -> dma2.req3c2

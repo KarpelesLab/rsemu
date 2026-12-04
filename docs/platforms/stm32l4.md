@@ -546,11 +546,12 @@ host here is the test putting tokens on the bus.
   stored and an access takes no time; synchronous access, `NWAIT` and the
   write FIFO do not exist. Nothing is attached to the external bus, so an
   enabled sub-bank reads zero.
-- **Timer and SPI DMA requests.** The U(S)ARTs', the I2Cs' and SDMMC1's
+- **Timer DMA requests.** The U(S)ARTs', the I2Cs', the SPIs' and SDMMC1's
   requests reach the channels RM0351 Tables 46 and 47 give them, gated by
-  `CSELR`. The timers' are not wired — those rows of the two tables span
-  several text lines each in the extract read and could not be assigned to
-  channels with confidence — and `stm32.spi` has no request outputs.
+  `CSELR` (on the L4+, the DMAMUX inputs RM0432 Table 54 numbers). The
+  timers' are not wired — those rows of the two tables span several text
+  lines each in the extract read and could not be assigned to channels with
+  confidence.
 - **Low-power modes.** `st.pwr`'s `l4` variant stores `LPMS` and the wake-up
   enables; `WFI` with `SLEEPDEEP` set is an ordinary `WFI`. The wake-up pins
   are not wired.

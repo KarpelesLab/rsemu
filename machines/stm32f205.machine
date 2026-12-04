@@ -468,10 +468,16 @@ machine "stm32f205" {
 
   # DMA requests: RM0033 Table 22 (DMA1) and Table 23 (DMA2), as
   # `req{stream}c{channel}`. A cell holding two requests is two wires into
-  # one pin, OR'd as on the die. The SPI and I2C models publish no request
+  # one pin, OR'd as on the die. The I2C model publishes no request
   # output, the ADCs, DAC, DCMI, CRYP and HASH are not here, and their rows
   # are missing rather than wrong; an unwired request still serves a
   # memory-to-memory stream.
+  wire spi3.dma-rx    -> dma1.req0c0
+  wire spi3.dma-rx    -> dma1.req2c0
+  wire spi2.dma-rx    -> dma1.req3c0
+  wire spi2.dma-tx    -> dma1.req4c0
+  wire spi3.dma-tx    -> dma1.req5c0
+  wire spi3.dma-tx    -> dma1.req7c0
   wire tim7.dma-up    -> dma1.req2c1
   wire tim7.dma-up    -> dma1.req4c1
   wire tim4.dma-ch1   -> dma1.req0c2
@@ -516,6 +522,10 @@ machine "stm32f205" {
   wire tim1.dma-ch1   -> dma2.req6c0
   wire tim1.dma-ch2   -> dma2.req6c0
   wire tim1.dma-ch3   -> dma2.req6c0
+  wire spi1.dma-rx    -> dma2.req0c3
+  wire spi1.dma-rx    -> dma2.req2c3
+  wire spi1.dma-tx    -> dma2.req3c3
+  wire spi1.dma-tx    -> dma2.req5c3
   wire usart1.dma-rx  -> dma2.req2c4
   wire sdio.dma       -> dma2.req3c4
   wire usart1.dma-rx  -> dma2.req5c4
