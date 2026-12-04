@@ -127,7 +127,9 @@
 //! The wake pulse is the one piece of timing that does *not* belong to the
 //! scheduler, because it is not a duration this device waits out: it is the
 //! width of a frame the host already sent, which [`crate::bus::swi`] reports
-//! in nanoseconds and this module compares against [`WAKE_LOW_NS`].
+//! in nanoseconds and this module compares against its `wake-low-ns`
+//! ([`DEFAULT_WAKE_LOW_NS`], below the data sheet's [`WAKE_LOW_NS`] for the
+//! reason that constant records).
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -325,12 +327,31 @@ const CONFIG_FIXED: usize = 16;
 pub const DEFAULT_WATCHDOG_TICKS: u64 = 1_300_000;
 
 /// tWLO: how long the single wire must be held low to be a wake rather than a
-/// data token, in nanoseconds.
+/// data token, in nanoseconds, **as the data sheet states it**.
 ///
 /// 60 µs (DS40002249B §9.3.1, Table 9-3). This is the *part's* number, which is
 /// why [`crate::bus::swi`] does not know it: the wire reports how long each
-/// frame held the line low and the silicon decides what that means.
+/// frame held the line low and the silicon decides what that means. It is what
+/// `wake-low-ns = 60000` selects; the default is [`DEFAULT_WAKE_LOW_NS`].
 pub const WAKE_LOW_NS: u64 = 60_000;
+
+/// The wake threshold this model applies unless `wake-low-ns` says otherwise,
+/// in nanoseconds: 30 µs, half the data sheet's tWLO.
+///
+/// **A deliberate departure from [`WAKE_LOW_NS`], made for a reason the data
+/// sheet cannot settle.** Production firmware wakes the part with one `0x00`
+/// frame at the *token* rate, 230.4 kBaud 7N1: the start bit and seven data
+/// bits, 8 × 4.34 µs = 34.7 µs of low. Every Coldcard (608A, 608B) does this
+/// before every command, on units that work, so the silicon accepts a pulse
+/// the data sheet calls too short (rsemu #27, the Coldcard SE1 interface
+/// comment, §2 "wake pulse width", tagged [C] for the width and [I] for the
+/// acceptance). 30 µs takes that pulse and still refuses anything a data token
+/// can make: the longest low run of a legal token is one bit time, 4.3 µs, and
+/// even a token sent at half the rate is under 9 µs. Whether a 608B or 608C
+/// has a different minimum is open on silicon (the same comment, "Open
+/// items"); a board that wants the data sheet's figure writes
+/// `wake-low-ns = 60000`.
+pub const DEFAULT_WAKE_LOW_NS: u64 = 30_000;
 
 /// tTIMEOUT-SWI in ticks of this device's clock domain (DS40002249B §8.3.1).
 ///
@@ -673,6 +694,9 @@ struct Shared {
     watchdog_ticks: u64,
     /// tTIMEOUT-SWI, likewise (DS40002249B §8.3.1).
     swi_timeout_ticks: u64,
+    /// The shortest low pulse that is a wake, in nanoseconds
+    /// ([`DEFAULT_WAKE_LOW_NS`]).
+    wake_low_ns: u64,
     /// Which interface `I2C_Enable` reports (§2.2.4).
     interface: Interface,
     /// The board's seed, before this instance's path is mixed into it.
@@ -823,6 +847,7 @@ impl Atecc {
         let exec_scale: u64 = r.or("exec-scale", 1u64)?;
         let watchdog_ticks: u64 = r.or("watchdog-ticks", DEFAULT_WATCHDOG_TICKS)?;
         let swi_timeout_ticks: u64 = r.or("swi-timeout-ticks", DEFAULT_SWI_TIMEOUT_TICKS)?;
+        let wake_low_ns: u64 = r.or("wake-low-ns", DEFAULT_WAKE_LOW_NS)?;
         let interface_name = r.or_str("interface", "i2c")?;
         let bus_name = r.optional_str("bus")?.map(String::from);
         let swi_name = r.optional_str("swi")?.map(String::from);
@@ -847,6 +872,12 @@ impl Atecc {
         if address > 0x7f {
             return Err(bad(alloc::format!(
                 "`address` is {address:#x}; an ATECC answers a seven-bit address (§7.1)"
+            )));
+        }
+        if wake_low_ns == 0 {
+            return Err(bad(String::from(
+                "`wake-low-ns` is 0; every frame holds the line low for its start bit, so every \
+                 token would be a wake",
             )));
         }
         if exec_scale == 0 {
@@ -939,6 +970,7 @@ impl Atecc {
             exec_scale,
             watchdog_ticks,
             swi_timeout_ticks,
+            wake_low_ns,
             interface,
             board_seed: seed,
             ticks: AtomicU64::new(0),
@@ -1377,7 +1409,41 @@ impl Shared {
     }
 
     /// §6.1: the wake pulse, and the `04 11 33 43` a read then answers.
+    ///
+    /// What a wake does depends on what the part was doing, and two of the
+    /// three cases are the firmware's observed expectation rather than a
+    /// sentence of the public data sheets (rsemu #27, the Coldcard SE1
+    /// interface comment, §2 "What the chip side must do", items 2–4):
+    ///
+    /// * **Busy**: ignored altogether. DS40002249B §8.2 — "When the device is
+    ///   busy executing a command, it ignores the SDA pin" — and a driver's
+    ///   retry loop depends on it: it re-wakes after every empty poll, and a
+    ///   wake that threw the result away would never let it read one.
+    /// * **Awake and waiting**: the I/O framing restarts, and nothing else
+    ///   moves. `TempKey`, the authorisation, the output buffer and the
+    ///   watchdog are all kept: firmware wakes before *every* command,
+    ///   including the `Nonce` → `GenDig` → `MAC` chains that need `TempKey`
+    ///   to survive, and re-wakes between a finished command and the transmit
+    ///   flag that reads its answer. DS40002249B §8.1's "will reset the I/O
+    ///   channel hardware" is read as the framing; a part that emptied its
+    ///   output buffer could not serve that read, and production units do.
+    ///   The watchdog is not restarted because the same firmware sends
+    ///   wake-then-idle precisely to restart it, which would be pointless if a
+    ///   wake alone did.
+    /// * **Asleep or idle**: the part comes up (§6.1), with `04 11 33 43` in
+    ///   the output buffer and the watchdog started; from sleep every volatile
+    ///   register starts empty (§6.2).
     fn wake(&self, state: &mut State, now: u64) {
+        if state.power == Power::Awake && self.is_busy(state, now) {
+            return;
+        }
+        if state.power == Power::Awake {
+            self.swi_reset(state);
+            state.phase = Phase::Idle;
+            state.rx.clear();
+            self.publish(state);
+            return;
+        }
         if state.power == Power::Sleep {
             state.temp_key = [0; 32];
             state.temp_key_valid = false;
@@ -1386,10 +1452,6 @@ impl Shared {
             state.sha_msg.clear();
             state.sha_active = false;
         }
-        // DS40002249B §8.1: a wake token sent to a part that is already awake
-        // "will reset the I/O channel hardware on the device", losing what was
-        // in the output buffer — which is exactly what happens here anyway,
-        // because the buffer is about to hold the wake token instead.
         self.swi_reset(state);
         state.power = Power::Awake;
         state.awake_until = now.saturating_add(self.watchdog_ticks);
@@ -2741,7 +2803,7 @@ impl SwiSlave for Shared {
         // because what marks it is a pulse width rather than a value — "an
         // extra long low pulse on the SDA pin, which cannot be confused with
         // the shorter low pulses that occur during a data token".
-        if low_ns >= WAKE_LOW_NS {
+        if low_ns >= self.wake_low_ns {
             self.wake(&mut state, now);
             return;
         }
@@ -3129,6 +3191,12 @@ pub static ATECC_CLASS: DeviceClass = DeviceClass {
             summary: "tTIMEOUT-SWI in ticks of this device's clock domain (§8.3.1; 0 disables it)",
         },
         PropertySpec {
+            name: "wake-low-ns",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the shortest single-wire low pulse that wakes the part, in ns (default 30000; the data sheet's tWLO is 60000)",
+        },
+        PropertySpec {
             name: "interface",
             kind: ValueKind::Str,
             required: false,
@@ -3183,6 +3251,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("exec-scale", ValueKind::Uint))
         .prop(PropSchema::new("watchdog-ticks", ValueKind::Uint))
         .prop(PropSchema::new("swi-timeout-ticks", ValueKind::Uint))
+        .prop(PropSchema::new("wake-low-ns", ValueKind::Uint).range(1, u64::MAX))
         .prop(PropSchema::new("interface", ValueKind::Str).values(&["i2c", "swi"]))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("swi", ValueKind::Str))

@@ -1436,6 +1436,9 @@ fn the_swi_transport_carries_the_same_packets_as_i2c() {
     wake(&bus);
     assert_eq!(read_packet(&bus), WAKE_TOKEN.to_vec());
     let over_i2c = call(&dev, &bus, &command(OP_INFO, 0x00, 0x0000, &[]));
+    // To sleep, so the single wire's wake is a real one: a wake of an awake
+    // part keeps its output buffer.
+    write_word(&bus, WORD_SLEEP, &[]);
     swi_wake(&link);
     swi_wake_token(&link);
     let over_swi = swi_call(&dev, &link, &command(OP_INFO, 0x00, 0x0000, &[]));
@@ -1480,23 +1483,86 @@ fn a_wake_needs_a_low_pulse_longer_than_a_token_can_make() {
     let link = wire(&dev);
 
     // §8.1: a part asleep "ignores all data tokens until [it receives] a legal
-    // Wake token", and a token is not one however it is spelled.
+    // Wake token", and a token is not one however it is spelled — not even a
+    // one sent at half the rate, whose start bit is then two token bits long.
     link.flag(Flag::TRANSMIT);
     assert_eq!(link.recv(), None);
+    link.set_baud(BAUD / 2).expect("a real rate");
+    link.send(Token::ONE);
+    link.set_baud(BAUD).expect("a real rate");
     assert!(!dev.awake());
 
-    // Nor is a 0x00 at the token rate: 34.7 µs of low against a 60 µs tWLO.
+    // A 0x00 at the token rate is 34.7 µs of low. The data sheet's tWLO is
+    // 60 µs, and production firmware wakes the part with exactly this frame;
+    // the default threshold follows the firmware (`DEFAULT_WAKE_LOW_NS`).
     assert!(Token::WAKE.low_ns(BAUD) < WAKE_LOW_NS);
+    assert!(Token::WAKE.low_ns(BAUD) >= DEFAULT_WAKE_LOW_NS);
     link.send(Token::WAKE);
-    assert!(!dev.awake(), "§9.3.1: that pulse is too short to be a wake");
-
-    // Slow the UART down and the same byte is one.
-    assert!(Token::WAKE.low_ns(BAUD / 2) >= WAKE_LOW_NS);
-    swi_wake(&link);
-    assert!(dev.awake());
+    assert!(dev.awake(), "the stock Coldcard wake");
     swi_wake_token(&link);
     // §9.1.3's own worked example, arriving down the other transport.
     assert_eq!(body(&WAKE_TOKEN), vec![STATUS_AFTER_WAKE]);
+
+    // With the data sheet's figure the same frame is too short, and only the
+    // slowed-down UART the data sheet describes (§7.1.1) wakes the part.
+    let (strict, _bus) = build(&[
+        ("watchdog-ticks", Value::Uint(0)),
+        ("wake-low-ns", Value::Uint(WAKE_LOW_NS)),
+    ]);
+    let link = wire(&strict);
+    link.send(Token::WAKE);
+    assert!(!strict.awake(), "§9.3.1: under tWLO");
+    assert!(Token::WAKE.low_ns(BAUD / 2) >= WAKE_LOW_NS);
+    swi_wake(&link);
+    assert!(strict.awake());
+    swi_wake_token(&link);
+    assert!(Atecc::new(&Props::new().with("wake-low-ns", 0u64)).is_err());
+}
+
+#[test]
+fn a_wake_while_busy_is_ignored_and_one_while_awake_keeps_the_answer() {
+    // rsemu #27's Coldcard comment, §7 scenario 2: a driver that polls too
+    // early hears nothing, waits, re-wakes and asks again. The re-wake lands
+    // while the part is busy, and again after it has finished; neither may
+    // cost the answer, and neither may cost TempKey.
+    let (dev, _bus) = build(&[
+        ("config", Value::Media(Media::new("config", config_image()))),
+        ("data", Value::Media(Media::new("data", data_image()))),
+        ("lock", Value::Str("data".into())),
+    ]);
+    let link = wire(&dev);
+    link.send(Token::WAKE);
+    swi_wake_token(&link);
+    let woke_until = dev.shared.state.lock().awake_until;
+
+    link.flag(Flag::COMMAND);
+    link.write_group(&command(OP_NONCE, 0x00, 0x0000, &[0x5a; 20]));
+    assert!(dev.busy());
+    link.flag(Flag::TRANSMIT);
+    assert_eq!(link.recv(), None, "busy: silence");
+    link.send(Token::WAKE);
+    assert!(
+        dev.busy(),
+        "§8.2: a busy part ignores the pin, wake included"
+    );
+    dev.advance_to(dev.ticks() + exec_us(OP_NONCE));
+    assert!(!dev.busy());
+    // Re-woken after the command finished, as the retry loop does.
+    link.send(Token::WAKE);
+    link.flag(Flag::TRANSMIT);
+    let rand_out = body(&link.read_group().expect("the part answered"));
+    assert_eq!(rand_out.len(), 32, "the Nonce's RandOut, not 04 11 33 43");
+    assert!(dev.temp_key_for_test().is_some(), "and TempKey survived it");
+    assert_eq!(
+        dev.shared.state.lock().awake_until,
+        woke_until,
+        "a wake of an awake part does not restart the watchdog"
+    );
+    // The idle-then-wake keep-alive is what restarts it, and keeps TempKey.
+    link.flag(Flag::IDLE);
+    link.send(Token::WAKE);
+    assert!(dev.shared.state.lock().awake_until > woke_until);
+    assert!(dev.temp_key_for_test().is_some());
 }
 
 #[test]
