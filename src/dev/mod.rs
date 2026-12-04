@@ -282,6 +282,10 @@ pub mod rx8581;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stc3115")))]
 pub mod stc3115;
 
+#[cfg(feature = "dev-st21nfc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-st21nfc")))]
+pub mod st21nfc;
+
 #[cfg(feature = "dev-linux-printk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-linux-printk")))]
 pub mod linux_printk;

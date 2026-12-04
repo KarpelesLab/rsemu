@@ -114,6 +114,7 @@ features! {
     "dev-bu21023",
     "dev-rx8581",
     "dev-stc3115",
+    "dev-st21nfc",
     "dev-linux-printk",
     "dev-sgx",
     "dev-navi",

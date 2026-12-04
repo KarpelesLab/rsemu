@@ -225,6 +225,7 @@ full = [
     "dev-bu21023",
     "dev-rx8581",
     "dev-stc3115",
+    "dev-st21nfc",
     "dev-linux-printk",
     "dev-sgx",
     "dev-navi",
@@ -1646,6 +1647,14 @@ dev-rx8581 = ["bus-i2c"]
 # battery-powered board's firmware reads its charge level from. No cell model.
 # `no_std + alloc`, no dependencies beyond the I2C bus.
 dev-stc3115 = ["bus-i2c"]
+
+# An ST21NFC / ST54-family NFC controller on I2C (src/dev/st21nfc.rs,
+# `st.st21nfc`): NCI 2.0 control packets, the reset and initialisation
+# handshake, configuration and discovery set-up as storage, an active-low
+# `irq` while a packet waits and a `reset` input. Nothing is ever in the
+# field, so a host's NFC stack comes up and idles. `no_std + alloc`, no
+# dependencies beyond the I2C bus.
+dev-st21nfc = ["bus-i2c"]
 
 # A debugging tap (src/dev/linux_printk.rs, `linux.printk`): gives a Linux
 # kernel whose printk was compiled to a stub its log back, by patching the stub

@@ -1443,6 +1443,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::rx8581::register(&mut reg)?;
     #[cfg(feature = "dev-stc3115")]
     crate::dev::stc3115::register(&mut reg)?;
+    #[cfg(feature = "dev-st21nfc")]
+    crate::dev::st21nfc::register(&mut reg)?;
     #[cfg(feature = "dev-linux-printk")]
     crate::dev::linux_printk::register(&mut reg)?;
     #[cfg(feature = "dev-sgx")]
@@ -1642,6 +1644,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::rx8581::bind(&mut b)?;
     #[cfg(feature = "dev-stc3115")]
     crate::dev::stc3115::bind(&mut b)?;
+    #[cfg(feature = "dev-st21nfc")]
+    crate::dev::st21nfc::bind(&mut b)?;
     #[cfg(feature = "dev-linux-printk")]
     crate::dev::linux_printk::bind(&mut b)?;
     #[cfg(feature = "dev-sgx")]
@@ -1856,6 +1860,8 @@ pub fn classes() -> ClassTable {
     table.insert(crate::dev::rx8581::schema());
     #[cfg(feature = "dev-stc3115")]
     table.insert(crate::dev::stc3115::schema());
+    #[cfg(feature = "dev-st21nfc")]
+    table.insert(crate::dev::st21nfc::schema());
     #[cfg(feature = "dev-linux-printk")]
     table.insert(crate::dev::linux_printk::schema());
     #[cfg(feature = "dev-sgx")]
