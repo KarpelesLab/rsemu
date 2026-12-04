@@ -199,6 +199,7 @@ full = [
     "dev-st7272a",
     "dev-ssd1306",
     "dev-st77xx",
+    "dev-uc81xx",
     "dev-lcdc",
     "machine-spi-panel",
     "machine-oled-spi",
@@ -1087,6 +1088,24 @@ dev-ssd1306 = ["bus-spi", "bus-i2c"]
 # 3-line with D/CX as the first of nine bits. Needs `bus-spi`. `no_std + alloc`,
 # no dependencies.
 dev-st77xx = ["bus-spi"]
+
+# An UltraChip UC81xx-class e-paper timing controller on SPI
+# (src/dev/ultrachip/uc81xx.rs): the third kind of display. Like `dev-ssd1306`
+# and `dev-st77xx` the picture lives in the controller and it presents the
+# device-owned framebuffer seam of `src/dev/lcd/panel.rs`; unlike them, writing
+# image memory shows nothing. The glass takes a rectangle of it only on a
+# display refresh, and the part is then busy -- a status flag and a `busy`
+# output -- for a number of device-clock ticks the board states.
+#
+# Covers chip-select framing with no data/command line, the data window, pixel
+# data at one, two and four bits a pixel into four-bit grey image memory, the
+# windowed refresh, the revision and status reads, power on and off as storage,
+# a reset pin, and a view of the glass (a rectangle, turned by quarter turns)
+# for a panel mounted on its side. Modelled from the command sequence a driver
+# for such a panel issues: no data sheet was consulted, and the module docs say
+# which behaviours are the model's own choices. Needs `bus-spi`.
+# `no_std + alloc`, no dependencies.
+dev-uc81xx = ["bus-spi"]
 
 # A generic RGB scanout engine (src/dev/lcd): the half of a display path that
 # owns *where the pixels are* — a framebuffer base in an address space, a

@@ -82,6 +82,7 @@ features! {
     "dev-st7272a",
     "dev-ssd1306",
     "dev-st77xx",
+    "dev-uc81xx",
     "dev-lcdc",
     "machine-spi-panel",
     "machine-oled-spi",
