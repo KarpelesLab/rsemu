@@ -7,6 +7,154 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.23](https://github.com/KarpelesLab/rsemu/compare/v0.0.22...v0.0.23) - 2026-12-04
+
+### Added
+
+- *(sched)* count the rounds a runnable ends early at a new event
+- *(dev-rp2350)* disable, filter and correct writes as the DW_apb_i2c databook says
+- *(dev-rp2350)* contend, filter spikes, send the START byte and reach the QSPI pins on the I2Cs
+- *(dev-rp2350)* show a UART frame on a TX pin nobody observes when software reads it
+- *(dev-rp2350)* pace the host's UART input at the line rate, and latch RXRIS
+- *(dev-rp2350)* show an SPI frame on pins nobody observes when software reads them
+- *(dev-rp2350)* let a PIO instruction not in memory see a waveform on its own cycle
+- *(dev-rp2350)* latch every edge of an unobserved waveform into INTR
+- *(dev-rp2350)* time the UARTs' frames, gates and receive timeout as the PL011 does
+- *(dev-rp2350)* keep PIO blocks of different security apart, and FORCE_CORE_NS off the platform timer
+- *(dev-rp2350)* pace DMA channels by PWM wraps, and cut channels off a DREQ by ACCESSCTRL
+- *(dev-rp2350)* GPIO power-up sources, and memory lost with its domain
+- *(dev-rp2350)* secure-boot fuses keep a RISC-V pair in reset
+- *(dev-rp2350)* the top-level clock gates and the SLEEP state
+- *(machine)* hold the rp2350a-riscv harts while dormant and powered down
+- *(sched)* stop and start clock domains through the clock-control seam
+- *(cpu-riscv)* a hold input and a sleepdeep output for the Hazard3
+- *(dev-rp2350)* the Non-secure view of the chip, and ACCESSCTRL on the memories
+- *(space)* a master filter can judge one master as Non-secure
+- *(dev-rp2350)* model the XIP cache's tags, pinning and hit counter
+- *(dev-rp2350)* resuscitate a stopped clk_sys onto clk_ref
+- *(dev-rp2350)* raise DREQ_XIP_STREAM, DREQ_XIP_QMITX and DREQ_XIP_QMIRX
+- *(machine)* refuse instruction fetches from the RP2350 peripheral segments
+- *(dev-rp2350)* answer at the trace FIFO and the self-hosted debug window
+- *(dev-rp2350)* UART boot through the QSPI bank's UART functions
+- *(dev-rp2350)* the SIO's RISC-V platform timer counts, on both boards
+- *(dev-rp2350)* hold a read before its acknowledge, and prove I2C on jumpers
+- *(dev-rp2350)* I2C at bit level on observed pins, and the DW_apb_i2c slave
+- *(dev-rp2350)* the DORMANT state and a powered-down switched core, with their wake-ups
+- *(dev-rp2350)* keep what firmware programs into the flash and the OTP in a host file
+- *(dev-rp2350)* a watchdog event restarts what the three WDSELs name, and nothing else
+- *(dev-rp2350)* SPI frames bit by bit on observed pins, and slave mode
+- *(dev-rp2350)* a UART receives the waveform on its RX pin
+- *(dev-rp2350)* the HSTX, and a DVI monitor for its stream
+- *(dev-rp2350)* rp2350a filters its bus and can open a USB console
+- *(dev-rp2350)* ACCESSCTRL filters the bus
+- *(dev-usb-cdc-host)* a host that bridges a device's serial port to a character port
+- *(space)* a mapping answers the masters it was told to
+- *(dev-rp2350)* a BOOTSEL button, as `-p bootsel=true`
+- *(machine)* put rp2350a-riscv's peripherals on their pins, as rp2350a's are
+- *(machine)* keep rp2350a-riscv in step with rp2350a's ACCESSCTRL enforcement
+- *(cpu-riscv)* a Hazard3 fetches a word at once and puts its privilege on the bus
+- *(machine)* rp2350a-riscv, the RP2350A on its two Hazard3 cores
+- *(dev-rp2350)* the SIO's soft interrupt outputs and which processors OTP reports
+- *(cpu-riscv)* Zba, Zbb, Zbs, Zbkb, Zcb, Zcmp and the RP2350's Hazard3
+- *(dev-rp2350)* put the rp2350a's peripherals on its pins, and prove it with pico-sdk
+- *(dev-rp2350)* connect SPI and I2C to their buses through their pins
+- *(dev-rp2350)* make a UART reach its port only through the pins muxed to it
+- *(dev-rp2350)* put the PWM slices' outputs and B input on the pins
+- *(dev-rp2350)* let the pin bank carry waveforms, and say what a function is connected to
+- *(dev-rp2350)* run rp2350a with both security states, and prove it with firmware
+- *(dev-rp2350)* who may write ACCESSCTRL, and the pinned XIP cache as RAM
+- *(cpu-arm-v7m)* the Non-secure state — the whole Armv8-M Security Extension
+- *(dev-rp2350)* host mode for the USB controller
+- *(dev-rp2350)* the USB controller in device mode, as rp.usb
+
+### Fixed
+
+- *(cpu-x86)* end a core's budget at an event a device takes on mid-round
+- *(cpu-riscv)* end a hart's budget at an event a device takes on mid-round
+- *(sched)* stamp recorded input with where the last executed round ended
+- *(dev-stm32-tim)* stop and restart the count on the cycle the clock gate moves
+- *(dev-stm32-i2c)* place a guest write at the instruction that made it on a shared crystal
+- *(dev-rp2350)* republish the I2C's next event whenever its filters change
+- *(dev-usb-dwc2)* place a register access at the instruction that made it on a shared crystal
+- *(dev-rp2350)* leave the presented pin levels alone when working out unobserved edges
+- *(dev-rp2350)* let a PWM B input reach its slice through the synchroniser
+- *(dev-rp2350)* run a UART burst on the clocks it started on, and fix the receive timeout when a character lands
+- *(cpu-riscv)* keep a reset latched on the input through a snapshot
+- *(dev-hstx)* keep a restored stream visible to a read of its pins
+- *(dev-rp2350)* keep a UART read from moving where the next character starts
+- *(cpu-arm)* read the v8-M lockup PC as 0xEFFFFFFE
+- *(machine-rp2350a)* bound the pico-sdk builds in fetch-testdata to the CPU count
+- *(cpu-arm)* lock up on a BKPT or SVC that escalates at HardFault priority
+- *(dev-arm)* read UARTCR's reserved bits 6:3 as zero
+- *(machine)* refuse a coupled board in a threading mode that cannot couple it
+- *(dev-rp2350)* remap the XIP window before the writer's next instruction on a two-core board
+- *(cpu-riscv)* lift Hazard3's sleep hints as the slt they are on any other hart
+- *(machine)* give rp2350a-riscv the BOOTSEL button, bus filter and USB console rp2350a has
+- *(dev-rp2350)* keep PSM.WDSEL through the watchdog reset it selects
+- *(cpu-arm-v7m)* clear the registers with one fill, and mend three documentation links
+
+### Other
+
+- *(sched)* record and replay across mid-round stops on the stm32l476
+- *(dev-stm32-i2c)* time I2C transfers by DWT_CYCCNT under an embedder's 5 us slices
+- record I2C disabling, filtering and corrected writes per the DW_apb_i2c databook
+- *(dev-rp2350)* cite the DW_apb_i2c databook in our own words
+- *(dev-rp2350)* prove I2C disabling, the master's spike filter and corrected writes with pico-sdk
+- record I2C arbitration, spike filters, the START byte and the QSPI pins
+- *(dev-rp2350)* explain IC_FS_SPKLEN's floor of one in the register sweep
+- I2C contention, spike filtering, the START byte and the QSPI pins are modelled
+- *(dev-rp2350)* prove I2C contention, the START byte, spike filtering and the QSPI pins with pico-sdk
+- record lazy waveforms read exactly and paced UART input on the RP2350
+- *(dev-rp2350)* latch the timed PL011 receive interrupt at its level
+- *(dev-rp2350)* prove the host's UART input at line rate with pico-sdk firmware
+- *(dev-rp2350)* read waveforms on pins nobody observes from pico-sdk firmware
+- *(machine-rp2350a)* wait for a whole console line in the clock-gate tests
+- record UART frame timing, PWM wrap DREQs and the rest of §10.6.2.2 on the RP2350
+- *(dev-rp2350)* fill the denied-function table with a slice fill, and keep a public doc off a private item
+- record SLEEP, the clock gates, GPIO power-up and RISC-V secure boot on the RP2350
+- *(dev-rp2350)* two clippy 1.100 findings in rp.powman's construction and bind
+- *(dev-rp2350)* regate only when the chip enters or leaves SLEEP
+- say ACCESSCTRL now filters the RP2350 memories and pins too
+- *(machine)* prove Non-secure code confined on rp2350a
+- *(machine)* prove UART boot on rp2350a-riscv, and why A2 stays silent
+- record the RP2350 audit's XIP cache, resus, CoreSight window and sweeps
+- *(machine-rp2350a)* run Raspberry Pi's pico-examples on both boards
+- *(machine-rp2350a)* a hundred thousand random doubles through the DCP
+- *(dev-rp2350)* sweep every register against pico-sdk's hardware_regs
+- record bit-level I2C, the platform timer and UART boot on the RP2350
+- *(dev-rp2350)* an idle I2C or SPI costs a scheduler round one atomic store
+- record the scheduler round work on the RP2350, and that parallel threading is refused there
+- *(sched)* keep what a view's lines are drawn from and draw one when it is asked for
+- *(sched)* work out a turn's lines once per clock domain, in views that are kept
+- *(sched)* let a round's close pass by a quiet device nothing reached
+- *(cpu-riscv)* publish the position on a fetch only where it can reach a device
+- *(sync)* take an uncontended lock with one compare-and-swap on Apple hosts
+- record HSTX, the reset tree, low power, persistence, secure boot and current speed on the RP2350
+- rustfmt the interpreter fast paths
+- *(machine-rp2350a)* a script that prints the state hash every RP2350 fixture ends on
+- *(cpu-riscv)* fetch inside a window PMP has already answered for
+- *(cpu-riscv)* keep the fetch page's store, and decode a compressed instruction where it is expanded
+- *(cpu-arm-v7m)* answer first the two per-step questions that are nearly always no
+- *(cpu-arm-v7m)* ask once whether any of the core's counters is running
+- *(cpu-arm-v7m)* fetch both halfwords from the page the last instruction came from
+- *(sched)* take each lazy slot's lock once where a round took it three times
+- *(cpu-arm-v7m)* fold the interrupt inputs into the pending bitmap a word at a time
+- *(dev-rp2350)* fix two rustdoc links in the reset and flash modules
+- *(dev-rp2350)* the boot ROM verifies hashed, signed and A/B images, on A2 and A4
+- *(dev-rp2350)* catch a disabled or stalled HSTX up with a store
+- record BOOTSEL, the bus filter, the USB console and the RISC-V board on the RP2350
+- *(cpu-arm-v7m)* drop the fetch range on a write to CONTROL, not to any special register
+- *(cpu-arm-v7m)* fetch a run of code under an enabled MPU without asking per instruction
+- *(dev-rp2350)* reach the PWM registers as firmware does in the pin-mux test
+- *(dev-rp2350)* program a blank board over USB through its own boot ROM
+- record that rp2350a's peripherals are on their pins, and what observing one costs
+- *(dev-rp2350)* take no lock in a UART's scheduler round or UARTFR poll
+- record the Non-secure state on rp2350a and what ACCESSCTRL does not yet do
+- *(cpu-arm-v7m)* keep the fetch fast path inside the instruction loop
+- *(cpu-arm-v7m)* attribute only the data addresses that can be Non-secure
+- record the rp2350a USB controller and what is still missing around it
+- *(dev-rp2350)* gate the idle-skip and XIP tests on the serial flash they build
+
 ## [0.0.22](https://github.com/KarpelesLab/rsemu/compare/v0.0.21...v0.0.22) - 2026-12-02
 
 ### Added
