@@ -12,62 +12,99 @@
 //!
 //! # Registers
 //!
-//! Seven-bit address `0x61`. A write's first byte sets the register pointer
-//! and each byte after it goes to the register the pointer is at. A read
-//! starts where the pointer is. The pointer moves on after every byte, read
-//! or written, and wraps from `0xFF` to `0x00`.
+//! Seven-bit address `0x61` (data sheet Table 7: `110 0001`, bit 4 an MTP
+//! option, so a trimmed part answers at `0x71`; the `address` property covers
+//! that). A write's first byte sets the register pointer and each byte after
+//! it goes to the register the pointer is at. A read starts where the pointer
+//! is. The pointer moves on after every byte, read or written, and wraps from
+//! `0xFF` to `0x00` (§9: "auto increment with address wrap-around"; the data
+//! sheet does not say where it wraps).
 //!
-//! The names are the public register map's. Every register resets to zero
-//! here: the data sheet's reset values are not modelled.
+//! The names are the data sheet's (§9.4, Table 8). Every register resets to
+//! zero here: see the differences below.
 //!
 //! | Reg | Name | Here |
 //! | --- | --- | --- |
-//! | `02` | `SUB_INT0` | interrupt flags, write one to clear. Bit 5 is the `ON` key's and is the only flag this model sets |
+//! | `00` | `DEV_INFO` | read-only, zero |
+//! | `01` | `TOP_INT` | read-only, the summary of the flags: bit 3 while any `SUB_INT0` flag is set, bit 2 for `SUB_INT1`, bit 1 for `SUB_INT2` bits 3:2, bit 0 for `SUB_INT2` bits 1:0 |
+//! | `02` | `SUB_INT0` | interrupt flags, write one to clear. Bit 5 (`ON_PUSH_INT`) is the `ON` key's and is the only flag this model sets |
 //! | `03` | `SUB_INT0_MSK` | a set bit keeps that flag off the `int` pin |
-//! | `09`, `0C` | `TOP_CNTL0`, `TOP_CNTL3` | storage |
+//! | `04`, `06` | `SUB_INT1`, `SUB_INT2` | interrupt flags, write one to clear. Nothing here raises them |
+//! | `05`, `07` | `SUB_INT1_MSK`, `SUB_INT2_MSK` | as `SUB_INT0_MSK`, for their flags |
+//! | `09`–`0C` | `TOP_CNTL0`–`TOP_CNTL3` | storage |
 //! | `10`–`17` | `CHG_CNTL0`–`CHG_CNTL7` | storage: the charger is not run |
-//! | `19`, `1A` | `CHG_STATUS_1`, `CHG_STATUS_2` | read-only, zero: no input supply, not charging |
+//! | `18`–`1B` | `CHG_STATUS_0`–`CHG_STATUS_3` | read-only, zero: no input supply, not charging |
+//! | `20` | `REG_STATUS` | read-only, zero |
 //! | `21` | `ACT_DISCHARGE_CNTL_1` | storage |
 //! | `22`–`31` | `MODECFG_0_0`–`MODECFG_3_3` | storage: the regulators are not run |
 //! | other | | storage, read back as written |
 //!
-//! "Other" takes in the registers the public map names and this model gives
-//! no behaviour (`DEV_INFO`, `TOP_INT`, `SUB_INT1`, `SUB_INT2` and their
-//! masks, the remaining `TOP_CNTL` and status registers), and the numbers the
-//! public map does not name at all. A driver may use one of the latter: it
-//! gets a byte of storage and nothing more. A board that knows what its part
-//! keeps there can place a value from the host side with
-//! [`Pca9420::set_register`], which is also how the two status registers are
-//! given anything but zero.
+//! "Other" takes in `TOP_CNTL4` (`0D`, write-only on the part), `RESET_MONITOR`
+//! (`71`, see the differences below) and the numbers the data sheet does not
+//! name or marks reserved. A driver may use one of those: it gets a byte of
+//! storage and nothing more. A board that knows what its part keeps there can
+//! place a value from the host side with [`Pca9420::set_register`], which is
+//! also how the status registers are given anything but zero and how a flag
+//! this model has no event for is raised.
 //!
 //! # The `ON` key and the interrupt
 //!
-//! `on` is the key input, taken as active low: a push-button to ground. When
-//! it goes from released to held, bit 5 of `SUB_INT0` is latched. Holding the
-//! key does not latch it again, and releasing it latches nothing.
+//! `on` is the key input, active low: a push-button to ground (§8.4, the pin
+//! has an internal pull-up and acts on a falling edge). When it goes from
+//! released to held, bit 5 of `SUB_INT0` is latched. Holding the key does not
+//! latch it again, and releasing it latches nothing (Table 11 names only the
+//! falling edge).
 //!
-//! `int` idles high and is low while any `SUB_INT0` flag is set whose
-//! `SUB_INT0_MSK` bit is clear. The host acknowledges by writing the flag's
-//! bit back to `SUB_INT0`.
+//! `int` is the part's `INTB`, an open-drain output (Table 3). It idles high
+//! and is low while any flag in `SUB_INT0`, `SUB_INT1` or `SUB_INT2` is set
+//! whose bit in the matching mask is clear. The host acknowledges by writing
+//! the flag's bit back (§9.3, the write-and-clear type).
 //!
-//! What the chip does by itself when the key is held for seconds (such parts
-//! have a long-press reset), whether it also flags a release, and the
-//! `TOP_INT` summary of the three `SUB_INT` registers are not modelled.
+//! What the chip does by itself when the key is held for seconds (the
+//! long-press reset of §8.4, `ON_GLT_LONG`) is not modelled.
 //!
 //! # Sources
 //!
-//! NXP's PCA9420 data sheet, the register map: the address, and the numbers
-//! and names of the registers in the table. No more of the data sheet is in
-//! this model: no reset values and no bit fields.
+//! NXP, PCA9420 "Power management IC for low-power microcontroller
+//! applications", product data sheet Rev. 3.1, 13 January 2022: Table 7 (the
+//! address), §9 (auto-increment), §9.3 (write-and-clear registers), Table 8
+//! (the register map), Tables 10 to 16 (`TOP_INT`, the `SUB_INT` flags and
+//! masks), Table 39 (`CHG_STATUS_1`: `IN_PWR_STATUS` 00 is no input supply),
+//! §8.4 and Table 3 (the `ON` and `INTB` pins).
 //!
-//! The behaviour is modelled from the sequence a driver for the part issues:
-//! one register per transfer, written as `[register, value]` and read as
-//! `[register]` then one byte; the `ON` key's flag at `SUB_INT0` bit 5,
-//! acknowledged by writing the bit back and enabled by clearing the same bit
-//! of `SUB_INT0_MSK`; `CHG_STATUS_1` and `CHG_STATUS_2` polled and read as
-//! zero when nothing is plugged in. The pointer moving on within a transfer
-//! and the polarity of `on` are this model's assumptions; no data sheet was
-//! consulted for either.
+//! The behaviour on the paths a driver for the part exercises — one register
+//! per transfer, written as `[register, value]` and read as `[register]` then
+//! one byte; the `ON` key's flag at `SUB_INT0` bit 5, acknowledged by writing
+//! the bit back and enabled by clearing the same bit of `SUB_INT0_MSK`;
+//! `CHG_STATUS_1` and `CHG_STATUS_2` polled and read as zero when nothing is
+//! plugged in — is confirmed against the real part, and is kept where the data
+//! sheet reads differently.
+//!
+//! # Known differences from the data sheet
+//!
+//! - **Reset values.** Every register resets to zero; Table 8 gives non-zero
+//!   ones for many, among them `DEV_INFO` `0x01`, `SUB_INT0_MSK` `0x3F` (the
+//!   `ON` flag masked until a driver unmasks it), the other masks, the
+//!   `TOP_CNTL`, `CHG_CNTL` and `MODECFG` registers, `CHG_STATUS_0` `0x10` and
+//!   `CHG_STATUS_2` `0x78`.
+//! - **`CHG_STATUS_2` reads zero.** Table 40 gives `BAT_DETAIL_STATUS` 111
+//!   ("charger is in reset") at reset, and §9.5.24 says the register is only
+//!   valid with input power present; the model returns zero, which a driver
+//!   polling it with nothing plugged in is confirmed to work with.
+//! - **`RESET_MONITOR` (`71`) is plain storage.** Table 76 gives bit 7
+//!   (`ON_FILTERED`) as the debounced `ON` pin level, read-only and `1` while
+//!   released, and bits 4:0 as write-one-to-clear reset causes, reset value
+//!   `0x80`. The model shows the key nowhere in it.
+//! - **No debounce.** Table 11 flags `ON_PUSH_INT` for a falling edge longer
+//!   than 5 ms, after a 200 µs deglitch (§8.4); the model latches the flag on
+//!   the edge itself.
+//! - **No software reset or charger lock.** `TOP_CNTL3` bit 2 (`SW_RST`,
+//!   Table 20) resets every register on the part and clears itself; here it is
+//!   stored. `CHG_CNTL0` bits 7:3 (`CHG_LOCK`, Table 22) gate writes to the
+//!   registers "locked by `CHG_LOCK`"; here every `CHG_CNTL` register takes
+//!   every write. Either would change what a driver reads back.
+//! - **Nothing else the part does by itself:** ship mode, the watchdog, mode
+//!   selection, power-good, `SYSRSTn`.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -98,16 +135,41 @@ pub const ON_PIN: &str = "on";
 /// The interrupt output, active low.
 pub const INT_PIN: &str = "int";
 
-/// `SUB_INT0`: interrupt flags, write one to clear.
+/// `DEV_INFO`: read-only.
+pub const DEV_INFO: u8 = 0x00;
+/// `TOP_INT`: read-only, the summary of the three `SUB_INT` registers.
+pub const TOP_INT: u8 = 0x01;
+/// `SUB_INT0`: system interrupt flags, write one to clear.
 pub const SUB_INT0: u8 = 0x02;
 /// `SUB_INT0_MSK`: a set bit masks the same bit of [`SUB_INT0`].
 pub const SUB_INT0_MSK: u8 = 0x03;
-/// The `ON` key's bit in both.
+/// `SUB_INT1`: charger interrupt flags, write one to clear.
+pub const SUB_INT1: u8 = 0x04;
+/// `SUB_INT1_MSK`: a set bit masks the same bit of [`SUB_INT1`].
+pub const SUB_INT1_MSK: u8 = 0x05;
+/// `SUB_INT2`: regulator interrupt flags, write one to clear.
+pub const SUB_INT2: u8 = 0x06;
+/// `SUB_INT2_MSK`: a set bit masks the same bit of [`SUB_INT2`].
+pub const SUB_INT2_MSK: u8 = 0x07;
+/// The `ON` key's bit in [`SUB_INT0`] and [`SUB_INT0_MSK`].
 pub const INT_ON_KEY: u8 = 1 << 5;
+/// `CHG_STATUS_0`: read-only.
+pub const CHG_STATUS_0: u8 = 0x18;
 /// `CHG_STATUS_1`: read-only.
 pub const CHG_STATUS_1: u8 = 0x19;
 /// `CHG_STATUS_2`: read-only.
 pub const CHG_STATUS_2: u8 = 0x1a;
+/// `CHG_STATUS_3`: read-only.
+pub const CHG_STATUS_3: u8 = 0x1b;
+/// `REG_STATUS`: read-only.
+pub const REG_STATUS: u8 = 0x20;
+
+/// `TOP_INT`'s bits (data sheet Table 10): system (`SUB_INT0`), charger
+/// (`SUB_INT1`), buck (`SUB_INT2` bits 3:2) and LDO (`SUB_INT2` bits 1:0).
+const TOP_SYS: u8 = 1 << 3;
+const TOP_CHG: u8 = 1 << 2;
+const TOP_SW: u8 = 1 << 1;
+const TOP_LDO: u8 = 1 << 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct State {
@@ -133,11 +195,35 @@ impl State {
     fn write_register(&mut self, byte: u8) {
         let reg = self.ptr;
         match reg {
-            SUB_INT0 => self.regs[usize::from(reg)] &= !byte,
-            CHG_STATUS_1 | CHG_STATUS_2 => {}
+            SUB_INT0 | SUB_INT1 | SUB_INT2 => self.regs[usize::from(reg)] &= !byte,
+            DEV_INFO | TOP_INT | CHG_STATUS_0 | CHG_STATUS_1 | CHG_STATUS_2 | CHG_STATUS_3
+            | REG_STATUS => {}
             _ => self.regs[usize::from(reg)] = byte,
         }
         self.ptr = reg.wrapping_add(1);
+    }
+
+    /// A register as the host reads it: `TOP_INT` is worked out from the
+    /// flags, everything else is what is stored.
+    fn value(&self, reg: u8) -> u8 {
+        if reg != TOP_INT {
+            return self.regs[usize::from(reg)];
+        }
+        let sub2 = self.regs[usize::from(SUB_INT2)];
+        let mut top = 0;
+        if self.regs[usize::from(SUB_INT0)] != 0 {
+            top |= TOP_SYS;
+        }
+        if self.regs[usize::from(SUB_INT1)] != 0 {
+            top |= TOP_CHG;
+        }
+        if sub2 & 0x0c != 0 {
+            top |= TOP_SW;
+        }
+        if sub2 & 0x03 != 0 {
+            top |= TOP_LDO;
+        }
+        top
     }
 
     /// The key is `pressed` now. Only the press itself is an event.
@@ -150,7 +236,13 @@ impl State {
 
     /// Whether an unmasked flag is pending: `int` is low.
     fn asserted(&self) -> bool {
-        self.regs[usize::from(SUB_INT0)] & !self.regs[usize::from(SUB_INT0_MSK)] != 0
+        [
+            (SUB_INT0, SUB_INT0_MSK),
+            (SUB_INT1, SUB_INT1_MSK),
+            (SUB_INT2, SUB_INT2_MSK),
+        ]
+        .into_iter()
+        .any(|(flags, mask)| self.regs[usize::from(flags)] & !self.regs[usize::from(mask)] != 0)
     }
 }
 
@@ -209,7 +301,7 @@ impl I2cSlave for Target {
 
     fn read(&self) -> u8 {
         let s = self.state.lock();
-        s.regs[usize::from(s.ptr)]
+        s.value(s.ptr)
     }
 
     fn read_ack(&self, _ack: Ack) {
@@ -301,18 +393,20 @@ impl Pca9420 {
         self.target.state.lock().asserted()
     }
 
-    /// A register's value, as the chip holds it: a host-side view with no
-    /// effect on the register pointer.
+    /// A register's value, as a read over the bus would return it: a
+    /// host-side view with no effect on the register pointer.
     #[must_use]
     pub fn register(&self, reg: u8) -> u8 {
-        self.target.state.lock().regs[usize::from(reg)]
+        self.target.state.lock().value(reg)
     }
 
     /// Place `value` in a register from the host side, read-only ones and
     /// interrupt flags included, and put `int` where the result says.
     ///
-    /// For a board that gives the status registers a value, or that knows
-    /// what its part keeps in a register the public map does not name.
+    /// For a board that gives the status registers a value, raises a flag the
+    /// model has no event for, or knows what its part keeps in a register this
+    /// model gives no behaviour. `TOP_INT` is worked out from the flags, so a
+    /// value placed there is not what a read returns.
     pub fn set_register(&self, reg: u8, value: u8) {
         self.target.state.lock().regs[usize::from(reg)] = value;
         self.target.drive();
@@ -519,16 +613,25 @@ mod tests {
         let d = dev();
         write(&d, &[0x23, 0x2c, 0x45, 0x2c]);
         assert_eq!(read(&d, 0x23, 3), [0x2c, 0x45, 0x2c]);
-        write(&d, &[0xff, 0x11, 0x22]);
+        // 0x00 is DEV_INFO, read-only: the write wraps onto it and is dropped,
+        // and a read wraps onto it too.
+        write(&d, &[0xff, 0x11, 0x22, 0x33]);
+        assert_eq!(d.register(0x00), 0, "0xFF wraps to 0x00");
+        assert_eq!(d.register(0x01), 0, "and on to TOP_INT, also read-only");
+        assert_eq!(
+            d.register(0x02),
+            0,
+            "and SUB_INT0, which a write only clears"
+        );
+        d.set_register(DEV_INFO, 0x22);
         assert_eq!(read(&d, 0xff, 2), [0x11, 0x22]);
-        assert_eq!(d.register(0x00), 0x22, "0xFF wraps to 0x00");
     }
 
     #[test]
     fn the_charger_status_reads_zero_and_cannot_be_written() {
         let d = dev();
-        write(&d, &[CHG_STATUS_1, 0xff, 0xff, 0x5a]);
-        assert_eq!(read(&d, CHG_STATUS_1, 3), [0, 0, 0x5a]);
+        write(&d, &[CHG_STATUS_1, 0xff, 0xff, 0xff, 0x5a]);
+        assert_eq!(read(&d, CHG_STATUS_1, 4), [0, 0, 0, 0x5a]);
         d.set_register(CHG_STATUS_1, 0xc0);
         assert_eq!(read(&d, CHG_STATUS_1, 1), [0xc0], "the board's to give");
     }
@@ -591,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn a_register_the_public_map_does_not_name_is_plain_storage() {
+    fn a_register_given_no_behaviour_is_plain_storage() {
         let d = dev();
         assert_eq!(read(&d, 0x71, 1), [0]);
         d.set_on_key(true);
@@ -600,6 +703,55 @@ mod tests {
         assert_eq!(read(&d, 0x71, 1), [0x80]);
         d.set_register(0x71, 0x01);
         assert_eq!(read(&d, 0x71, 1), [0x01], "unless the board puts it there");
+    }
+
+    #[test]
+    fn top_int_summarises_the_flags_and_cannot_be_written() {
+        let d = dev();
+        write(&d, &[TOP_INT, 0xff]);
+        assert_eq!(read(&d, TOP_INT, 1), [0]);
+        d.set_on_key(true);
+        assert_eq!(read(&d, TOP_INT, 1), [TOP_SYS]);
+        d.set_register(SUB_INT1, 0x01);
+        d.set_register(SUB_INT2, 0x08);
+        assert_eq!(read(&d, TOP_INT, 1), [TOP_SYS | TOP_CHG | TOP_SW]);
+        d.set_register(SUB_INT2, 0x02);
+        assert_eq!(d.register(TOP_INT), TOP_SYS | TOP_CHG | TOP_LDO);
+        write(&d, &[SUB_INT0, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(read(&d, TOP_INT, 1), [0], "clear once every flag is");
+    }
+
+    #[test]
+    fn the_charger_and_regulator_flags_clear_on_write_and_drive_int_unmasked() {
+        let d = dev();
+        write(&d, &[SUB_INT1, 0x7f]);
+        write(&d, &[SUB_INT2, 0x0f]);
+        assert_eq!(read(&d, SUB_INT1, 1), [0], "a write only clears");
+        assert_eq!(read(&d, SUB_INT2, 1), [0]);
+        assert!(!d.interrupting());
+        write(&d, &[SUB_INT1_MSK, 0x01]);
+        d.set_register(SUB_INT1, 0x01);
+        assert!(!d.interrupting(), "masked");
+        d.set_register(SUB_INT2, 0x04);
+        assert!(d.interrupting(), "SUB_INT2 is unmasked");
+        write(&d, &[SUB_INT2, 0x04]);
+        assert!(!d.interrupting());
+        assert_eq!(
+            read(&d, SUB_INT1, 1),
+            [0x01],
+            "still pending under its mask"
+        );
+    }
+
+    #[test]
+    fn the_read_only_registers_ignore_writes() {
+        let d = dev();
+        for reg in [DEV_INFO, CHG_STATUS_0, CHG_STATUS_3, REG_STATUS] {
+            write(&d, &[reg, 0x5a]);
+            assert_eq!(read(&d, reg, 1), [0], "{reg:#04x}");
+            d.set_register(reg, 0x5a);
+            assert_eq!(read(&d, reg, 1), [0x5a], "{reg:#04x}: the board's to give");
+        }
     }
 
     #[test]
