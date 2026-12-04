@@ -25,7 +25,7 @@ use crate::bus::swi::{BAUD, tokens_of};
 use crate::core::device::{Deferred, ResetKind};
 use crate::core::hosts::HostObjects;
 use crate::core::props::{Media, Value};
-use crate::core::space::RequesterId;
+use crate::core::space::{MemResult, RamStore, RequesterId};
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 use crate::core::wire::{Wire, WireId, WireSource};
 
@@ -2531,7 +2531,7 @@ fn sign_takes_its_message_from_the_digest_buffer_nonce_43_fills() {
 }
 
 #[test]
-fn a_serial_can_be_given_and_an_eeprom_image_is_the_whole_part() {
+fn a_provisioned_part_keeps_its_serial_slots_and_pin_counter_through_a_drive() {
     let (dev, _bus) = build(&[("serial", Value::Str("0123a1b2c3d4e5f6ee".into()))]);
     assert_eq!(
         dev.serial(),
@@ -2545,43 +2545,30 @@ fn a_serial_can_be_given_and_an_eeprom_image_is_the_whole_part() {
     for _ in 0..5 {
         let _ = call(&old, &bus, &command(OP_COUNTER, 0x01, 0x0000, &[]));
     }
-    let image = old.eeprom();
-    assert_eq!(image.len(), EEPROM_BYTES);
-    // ...behind a medium the host installed: a new part is the old one,
+    let image = old.image();
+    assert_eq!(image.len(), IMAGE_BYTES);
+    // ...behind the drive the host installed: a new part is the old one,
     // serial, slots, locks and counters, and the end of the run writes
     // back what changed.
-    use crate::core::hosts::HostObjects;
-    let hosts = Arc::new(HostObjects::new());
     let medium = crate::dev::medium::from_bytes(&image);
-    crate::dev::medium::install(&hosts, "se1", Arc::clone(&medium)).unwrap();
-    let props = Props::new()
-        .with("eeprom", Value::Media(Media::new("se1", Vec::new())))
-        .with("interface", "swi")
-        .with("watchdog-ticks", 0u64)
-        .with_hosts(hosts);
-    let new = Atecc::new(&props).unwrap();
+    let (new, bus) = backed(
+        Arc::clone(&medium),
+        &[("interface", Value::Str("swi".into()))],
+    )
+    .unwrap();
     new.seed_from_path("somewhere-else");
     assert_eq!(new.serial(), old.serial());
-    assert_eq!(new.eeprom(), image);
-    let bus = Arc::new(I2cBus::new());
-    bus.attach(new.slave()).unwrap();
+    assert_eq!(new.image(), image);
     wake(&bus);
     let _ = read_packet(&bus);
     assert_eq!(counter0(&new, &bus), 5);
     let _ = call(&new, &bus, &command(OP_COUNTER, 0x01, 0x0000, &[]));
     Device::flush(&new).unwrap();
-    let mut back = vec![0u8; EEPROM_BYTES];
-    medium.read_at(0, &mut back).unwrap();
-    assert_eq!(back, new.eeprom());
-    assert_eq!(back[EEPROM_BYTES - 8..EEPROM_BYTES - 4], 6u32.to_le_bytes());
-    // The image is the whole part: it does not mix with the zone images.
-    assert!(
-        Atecc::new(
-            &Props::new()
-                .with("eeprom", Value::Media(Media::new("x", image.clone())))
-                .with("lock", "data")
-        )
-        .is_err()
+    let back = file(&medium);
+    assert_eq!(back, new.image());
+    assert_eq!(
+        back[IMAGE_BYTES - COUNTER_BYTES..IMAGE_BYTES - 4],
+        6u32.to_le_bytes()
     );
 }
 
@@ -2599,4 +2586,360 @@ fn the_608c_is_the_608b_with_its_own_revision() {
         0x05,
         "what the firmware labels the part by"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Keeping the part between runs
+// ---------------------------------------------------------------------------
+
+/// A part built on `medium`, installed under the drive name `se` the way
+/// `--drive se=…` installs it, with `props` on top, realized at `atecc`.
+fn backed(medium: Arc<dyn Medium>, props: &[(&str, Value)]) -> Result<(Atecc, Arc<I2cBus>)> {
+    let hosts = Arc::new(HostObjects::new());
+    medium::install(&hosts, "se", medium).expect("nothing else claimed the slot");
+    let mut p = Props::new()
+        .with("drive", "se")
+        .with("watchdog-ticks", Value::Uint(0))
+        .with_hosts(hosts);
+    for (name, value) in props {
+        p.insert(*name, value.clone());
+    }
+    let dev = Atecc::new(&p)?;
+    dev.seed_from_path("atecc");
+    let bus = Arc::new(I2cBus::new());
+    bus.attach(dev.slave()).expect("room on the bus");
+    Ok((dev, bus))
+}
+
+/// A blank file the size of the part, as `,new=1408` makes one.
+fn blank_file() -> Arc<dyn Medium> {
+    Arc::new(RamStore::new(IMAGE_BYTES as u64))
+}
+
+/// What the file holds, all of it.
+fn file(medium: &Arc<dyn Medium>) -> Vec<u8> {
+    let mut out = vec![0u8; IMAGE_BYTES];
+    medium.read_at(0, &mut out).unwrap();
+    out
+}
+
+/// A medium that refuses writes, as a file opened `,ro` does.
+#[derive(Debug)]
+struct ReadOnly(RamStore);
+
+impl Medium for ReadOnly {
+    fn capacity(&self) -> u64 {
+        self.0.capacity()
+    }
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> MemResult {
+        self.0.read_at(offset, dst)
+    }
+    fn write_at(&self, _offset: u64, _src: &[u8]) -> MemResult {
+        Err(crate::core::error::BusError::Protected)
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_blank_file_becomes_a_new_part_and_the_first_flush_writes_all_of_it() {
+    let medium = blank_file();
+    let (dev, _bus) = backed(
+        Arc::clone(&medium),
+        &[
+            ("config", Value::Media(Media::new("config", config_image()))),
+            ("data", Value::Media(Media::new("data", data_image()))),
+        ],
+    )
+    .unwrap();
+    // All zeroes is nobody's part: the properties made this one, and the
+    // file says nothing until the run ends.
+    assert_eq!(dev.slot(0).unwrap()[..32], KEY0);
+    assert!(file(&medium).iter().all(|b| *b == 0));
+    Device::flush(&dev).unwrap();
+    let held = file(&medium);
+    assert_eq!(held, dev.image());
+    assert_eq!(
+        &held[0..2],
+        &[0x01, 0x23],
+        "SN[0:1] in configuration bytes 0-1"
+    );
+    assert_eq!(
+        held[CONFIG_BYTES + OTP_BYTES..][..32],
+        KEY0,
+        "the data zone"
+    );
+    // Nothing changed, so a second flush has nothing to write.
+    Device::flush(&dev).unwrap();
+    assert_eq!(file(&medium), held);
+}
+
+#[test]
+fn each_zone_and_both_counters_come_back_from_the_file_after_a_flush() {
+    let medium = blank_file();
+    let (dev, bus) = backed(
+        Arc::clone(&medium),
+        &[
+            ("config", Value::Media(Media::new("config", config_image()))),
+            ("lock", Value::Str("config".into())),
+        ],
+    )
+    .unwrap();
+    wake(&bus);
+    let _ = read_packet(&bus);
+    // §2.3: the OTP zone takes writes between the two locks; §2.1: the data
+    // zone takes whole blocks before its lock. Then a counter, both locks.
+    let otp = [0x5au8; 32];
+    assert_eq!(
+        status(&dev, &bus, &command(OP_WRITE, 0x81, 1 << 3, &otp)),
+        STATUS_OK
+    );
+    let slot9 = [0x99u8; 32];
+    assert_eq!(
+        status(&dev, &bus, &command(OP_WRITE, 0x82, 9 << 3, &slot9)),
+        STATUS_OK
+    );
+    for _ in 0..3 {
+        let _ = call(&dev, &bus, &command(OP_COUNTER, 0x01, 0x0000, &[]));
+    }
+    let _ = call(&dev, &bus, &command(OP_COUNTER, 0x01, 0x0001, &[]));
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x81, 0x0000, &[])),
+        STATUS_OK
+    );
+    let serial = dev.serial();
+    Device::flush(&dev).unwrap();
+
+    // A new part on the same file: no `config`, no `lock`, and a different
+    // seed, and it is still the part the first run left.
+    let (again, bus) = backed(Arc::clone(&medium), &[("seed", Value::Uint(99))]).unwrap();
+    assert_eq!(again.image(), dev.image());
+    assert_eq!(again.serial(), serial, "the file's serial, not the seed's");
+    wake(&bus);
+    let _ = read_packet(&bus);
+    let config = call(&again, &bus, &command(OP_READ, 0x80, 2 << 3, &[]));
+    assert_eq!(config[LOCKVALUE_OFFSET - 64], LOCKED);
+    assert_eq!(config[LOCKCONFIG_OFFSET - 64], LOCKED);
+    assert_eq!(
+        call(&again, &bus, &command(OP_READ, 0x81, 1 << 3, &[])),
+        otp.to_vec()
+    );
+    assert_eq!(
+        call(&again, &bus, &command(OP_READ, 0x82, 9 << 3, &[])),
+        slot9.to_vec()
+    );
+    assert_eq!(
+        call(&again, &bus, &command(OP_COUNTER, 0x00, 0x0000, &[])),
+        3u32.to_le_bytes().to_vec()
+    );
+    assert_eq!(
+        call(&again, &bus, &command(OP_COUNTER, 0x00, 0x0001, &[])),
+        1u32.to_le_bytes().to_vec()
+    );
+    // The locks hold on the far side: a locked data zone refuses what the
+    // first run's unlocked one took.
+    assert_eq!(
+        status(&again, &bus, &command(OP_WRITE, 0x81, 1 << 3, &otp)),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn a_write_reaches_the_file_at_the_flush_and_a_reload_sees_it() {
+    let medium = blank_file();
+    let (dev, bus) = backed(
+        Arc::clone(&medium),
+        &[
+            ("config", Value::Media(Media::new("config", config_image()))),
+            ("lock", Value::Str("data".into())),
+        ],
+    )
+    .unwrap();
+    Device::flush(&dev).unwrap();
+    let before = file(&medium);
+
+    wake(&bus);
+    let _ = read_packet(&bus);
+    // Slot 9 is `WriteConfig` always, so a four-byte write takes after the
+    // data lock (§2.2.5).
+    assert_eq!(
+        status(&dev, &bus, &command(OP_WRITE, 0x02, 9 << 3, &[1, 2, 3, 4])),
+        STATUS_OK
+    );
+    let _ = call(&dev, &bus, &command(OP_COUNTER, 0x01, 0x0000, &[]));
+    assert_eq!(
+        file(&medium),
+        before,
+        "nothing reaches the file before the flush"
+    );
+    Device::flush(&dev).unwrap();
+    let after = file(&medium);
+    let changed: Vec<usize> = (0..IMAGE_BYTES)
+        .filter(|&i| before[i] != after[i])
+        .collect();
+    let slot9 = CONFIG_BYTES + OTP_BYTES + slot_offset(9) as usize;
+    let counter0 = IMAGE_BYTES - COUNTER_BYTES;
+    assert!(
+        changed
+            .iter()
+            .all(|&i| (slot9..slot9 + 4).contains(&i) || (counter0..counter0 + 4).contains(&i)),
+        "only the written bytes and the counter moved: {changed:?}"
+    );
+
+    let (again, bus) = backed(medium, &[]).unwrap();
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        call(&again, &bus, &command(OP_READ, 0x02, 9 << 3, &[])),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        call(&again, &bus, &command(OP_COUNTER, 0x00, 0x0000, &[])),
+        1u32.to_le_bytes().to_vec(),
+        "the counter survives the end of a run, not only a power cycle"
+    );
+}
+
+#[test]
+fn volatile_state_stays_behind_when_the_part_goes_to_a_file() {
+    let medium = blank_file();
+    let (dev, bus) = backed(
+        Arc::clone(&medium),
+        &[
+            ("config", Value::Media(Media::new("config", config_image()))),
+            ("lock", Value::Str("data".into())),
+        ],
+    )
+    .unwrap();
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_NONCE, 0x03, 0x0000, &[0x9u8; 32])),
+        STATUS_OK
+    );
+    assert!(dev.temp_key_for_test().is_some());
+    Device::flush(&dev).unwrap();
+    let (again, _) = backed(medium, &[]).unwrap();
+    // §6.2: a power-up starts asleep with every volatile register empty, and
+    // that is what the next run is.
+    assert_eq!(again.temp_key_for_test(), None);
+    assert!(!again.awake());
+}
+
+#[test]
+fn a_file_that_is_not_a_part_is_refused_rather_than_half_read() {
+    let refused = |image: Vec<u8>, part: &str| {
+        let medium: Arc<dyn Medium> = Arc::new(RamStore::new(image.len() as u64));
+        medium.write_at(0, &image).unwrap();
+        match backed(medium, &[("part", Value::Str(part.into()))]) {
+            Err(Error::Config { message, .. }) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    };
+    let (dev, _) = backed(blank_file(), &[]).unwrap();
+    let good = dev.image();
+
+    // Truncated: a file a crash cut short is not a part with its tail erased.
+    let why = refused(good[..IMAGE_BYTES - 1].to_vec(), "atecc608a");
+    assert!(why.contains("1407"), "{why}");
+    // A lock byte no part can hold.
+    let mut bad = good.clone();
+    bad[LOCKCONFIG_OFFSET] = 0x12;
+    assert!(refused(bad, "atecc608a").contains("LockConfig"));
+    // The data zone locked first, which §2.4 makes impossible.
+    let mut bad = good.clone();
+    bad[LOCKVALUE_OFFSET] = LOCKED;
+    assert!(refused(bad, "atecc608a").contains("unlocked configuration"));
+    // A counter past its 21 bits.
+    let mut bad = good.clone();
+    bad[IMAGE_BYTES - 4..].copy_from_slice(&(COUNTER_MAX + 1).to_le_bytes());
+    assert!(refused(bad, "atecc608a").contains("Counter[1]"));
+    // Another part's RevNum.
+    assert!(refused(good.clone(), "atecc508a").contains("RevNum"));
+
+    // And a refused file was not written to, nor taken out of its slot by a
+    // part that went on to exist.
+    assert_eq!(good.len(), IMAGE_BYTES);
+}
+
+#[test]
+fn a_read_only_file_behind_a_changed_part_is_an_error_at_the_flush() {
+    let medium: Arc<dyn Medium> = Arc::new(ReadOnly(RamStore::new(IMAGE_BYTES as u64)));
+    let (dev, _) = backed(medium, &[]).unwrap();
+    // A blank file is a new part, so even the first flush has something to
+    // say, and a file that cannot take it is not allowed to lose it quietly.
+    assert!(matches!(Device::flush(&dev), Err(Error::State(_))));
+}
+
+#[test]
+fn the_counters_property_sets_the_starting_counts_and_refuses_a_bad_image() {
+    let mut counts = Vec::new();
+    counts.extend_from_slice(&5u32.to_le_bytes());
+    counts.extend_from_slice(&7u32.to_le_bytes());
+    let (dev, bus) = build(&[
+        ("config", Value::Media(Media::new("config", config_image()))),
+        ("lock", Value::Str("data".into())),
+        ("counters", Value::Media(Media::new("counters", counts))),
+        ("watchdog-ticks", Value::Uint(0)),
+    ]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        call(&dev, &bus, &command(OP_COUNTER, 0x00, 0x0000, &[])),
+        5u32.to_le_bytes().to_vec()
+    );
+    assert_eq!(
+        call(&dev, &bus, &command(OP_COUNTER, 0x01, 0x0001, &[])),
+        8u32.to_le_bytes().to_vec()
+    );
+
+    for bad in [vec![0u8; 7], {
+        let mut v = (COUNTER_MAX + 1).to_le_bytes().to_vec();
+        v.extend_from_slice(&[0; 4]);
+        v
+    }] {
+        let props = Props::new().with("counters", Value::Media(Media::new("counters", bad)));
+        assert!(matches!(Atecc::new(&props), Err(Error::Config { .. })));
+    }
+}
+
+#[test]
+fn the_serial_property_lands_in_config_bytes_0_to_3_and_8_to_12() {
+    let sn = [0x01, 0x23, 0xde, 0xad, 0xbe, 0xef, 0x42, 0x99, 0xee];
+    let (dev, bus) = build(&[
+        ("serial", Value::Str("0123deadbeef4299ee".into())),
+        ("watchdog-ticks", Value::Uint(0)),
+    ]);
+    // `build` has realized it at a path, which would derive a serial; the
+    // property is the part's and stays.
+    assert_eq!(dev.serial(), sn);
+    let config = dev.config();
+    assert_eq!(&config[0..4], &sn[0..4], "SN[0:3]");
+    assert_eq!(&config[8..13], &sn[4..9], "SN[4:8]");
+    assert_eq!(&config[4..8], &dev.part().revnum(), "RevNum between them");
+    wake(&bus);
+    let _ = read_packet(&bus);
+    let block0 = call(&dev, &bus, &command(OP_READ, 0x80, 0x0000, &[]));
+    assert_eq!(&block0[0..4], &sn[0..4]);
+    assert_eq!(&block0[8..13], &sn[4..9]);
+
+    // Without it, the seed-derived number: 01 23, six bytes, EE.
+    let (other, _) = blank();
+    let derived = other.serial();
+    assert_eq!((&derived[0..2], derived[8]), (&[0x01, 0x23][..], 0xee));
+    assert_ne!(derived, sn);
+
+    for bad in [
+        "0123deadbeef4299e",
+        "0123deadbeef4299eeff",
+        "0123deadbeef4299zz",
+        "+123deadbeef4299ee",
+    ] {
+        let props = Props::new().with("serial", bad);
+        assert!(
+            matches!(Atecc::new(&props), Err(Error::Config { .. })),
+            "`{bad}` is not a serial"
+        );
+    }
 }

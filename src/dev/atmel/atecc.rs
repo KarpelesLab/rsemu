@@ -66,7 +66,8 @@
 //! keeps eight bytes; an `EncryptRead` slot answers `plain XOR TempKey` under
 //! a `GenDig` of its `ReadKey`, and an encrypted write is bound the same way to
 //! its `WriteKey`; `SHA` has the 608's HMAC start and output targets; `GenDig`
-//! has the counter zone; and the monotonic counters survive a power cycle.
+//! has the counter zone; and the monotonic counters survive a power cycle —
+//! and, through `drive`, the end of a run (below).
 //!
 //! The key policy of §2.2.6 is enforced where a slot is used *as a key*
 //! (`Shared::use_key` has the list): `ReqAuth` wants a `CheckMac` on its
@@ -82,14 +83,9 @@
 //! overwritten with an I²C address on such a part. The `ATECC608C` is a part.
 //!
 //! **Identity and persistence.** `serial` gives the nine-byte serial number
-//! instead of one derived from the seed. `eeprom` is the whole part's
-//! non-volatile state — the three zones and the two counters,
-//! [`EEPROM_BYTES`] — as one image: media bytes are an initial state, and a
-//! medium the host installed under that name (`--drive se1=se1.bin`) is
-//! read at construction and written back by [`Device::flush`] if anything
-//! changed, so a provisioned part keeps its keys, its firmware digest and
-//! its PIN counter across runs. [`Atecc::eeprom`] hands the image to a host
-//! that keeps it some other way.
+//! instead of one derived from the seed, and `drive` keeps the whole part —
+//! keys, firmware digest, PIN counter — in a host file between runs ("Keeping
+//! the part between runs", below).
 //!
 //! # What is not
 //!
@@ -122,6 +118,56 @@
 //!   because the period is in *this board's* clock domain and a configuration
 //!   byte cannot know what that domain runs at. The default is the datasheet's
 //!   1.3 s for a 1 MHz domain.
+//!
+//! # Keeping the part between runs
+//!
+//! Everything this part keeps through a power cycle is EEPROM (§2): the
+//! configuration zone — the serial number, the lock bytes and `SlotLocked`
+//! among it — the OTP zone, the data zone and the two monotonic counters.
+//! With nothing given, what firmware writes there lives in the session and
+//! its snapshots only, as with every other device. `drive = "se"` names the
+//! slot a host medium is looked for under, which is what
+//! `rsemu run … --drive se=se.bin` installs (and what a test installs with
+//! [`medium::install`]), as `flash.spinor` and `rp.otp` do: that file *is*
+//! the part. It is read once, at construction, and [`Device::flush`] —
+//! which a run ends with — writes back whatever changed, so a host can
+//! provision a part in one run and log in to it in the next.
+//!
+//! The file is [`IMAGE_BYTES`] long and laid out as the zones are
+//! numbered:
+//!
+//! | bytes | holds |
+//! | --- | --- |
+//! | 0–127 | the configuration zone, as a `Read` of it answers |
+//! | 128–191 | the OTP zone |
+//! | 192–1399 | the data zone, sixteen slots end to end ([`SLOT_SIZES`]) |
+//! | 1400–1403, 1404–1407 | `Counter[0]` and `Counter[1]`, little-endian |
+//!
+//! `,new=1408` makes one. A file that is all zeroes is a part nobody has
+//! made yet — no real part's configuration zone is all zeroes, if only
+//! because its serial number is not (DS20005927A §2.2.6) — so it is built from the properties below exactly as
+//! if no file had been given, and all of it is written back at the first
+//! flush. Any other file is the part, and wins over the `config`, `otp`,
+//! `data`, `counters`, `lock` and `serial` properties, whose job is to say
+//! what a *new* part holds. Of the head of its configuration zone the file
+//! supplies the serial number; `RevNum` must be this `part`'s, and the
+//! interface and address bytes are this machine's, as the fixed bytes always
+//! are here.
+//!
+//! **A file that is not a part this class could have written is refused at
+//! construction**, loudly, rather than read as far as it goes: a wrong
+//! length, a lock byte that is neither `55` nor `00`, a data zone locked
+//! under an unlocked configuration (DS20005927A §2.4: the configuration
+//! locks first), a
+//! counter past [`COUNTER_MAX`], or another part's `RevNum`. A zone silently
+//! zero-filled from a truncated file would be a part that had forgotten its
+//! keys, and the firmware would find out much later and much further away.
+//!
+//! Only non-volatile state goes to the file. `TempKey`, the message-digest
+//! buffer, a `SHA` context, the power state and a half-read response are
+//! gone after a power cycle on silicon (§6.2), so carrying them across
+//! would let a resumed run do what a real part could not; a snapshot, which
+//! is the *same* moment rather than a later power-up, keeps them.
 //!
 //! # Keys, randomness and determinism
 //!
@@ -343,6 +389,21 @@ pub const SLOT_SIZES: [u64; SLOTS] = [
 
 /// The data zone, in bytes: the sum of [`SLOT_SIZES`].
 pub const DATA_BYTES: usize = 1208;
+
+/// The two monotonic counters, as a `counters` image or the tail of a drive
+/// holds them: `Counter[0]` then `Counter[1]`, four bytes each,
+/// little-endian — the byte order `Counter` answers in (§9.2).
+pub const COUNTER_BYTES: usize = 8;
+
+/// A host medium holding the whole part, in bytes: the configuration, OTP
+/// and data zones and then the counters, laid end to end (see "Keeping the
+/// part between runs" in the module docs).
+pub const IMAGE_BYTES: usize = CONFIG_BYTES + OTP_BYTES + DATA_BYTES + COUNTER_BYTES;
+
+/// Where each piece of a drive starts.
+const IMAGE_OTP: usize = CONFIG_BYTES;
+const IMAGE_DATA: usize = IMAGE_OTP + OTP_BYTES;
+const IMAGE_COUNTERS: usize = IMAGE_DATA + DATA_BYTES;
 
 /// The byte offset of `SlotConfig[0]` in the configuration zone (§2.2).
 pub const SLOTCONFIG_OFFSET: usize = 20;
@@ -778,17 +839,19 @@ struct Shared {
     gpio_pin: Mutex<Option<WireSource>>,
     /// The level last put on it: 0, 1, or 2 for "not driven yet".
     gpio_driven: AtomicU8,
-    /// `serial`: the nine bytes this part has whatever its seed.
-    fixed_serial: Option<[u8; 9]>,
-    /// `eeprom`, when the host installed a medium behind it: the image is
-    /// written back to it at the end of a run, if it changed.
-    eeprom: Option<Arc<dyn Medium>>,
-    /// What the medium holds, as last read or written.
-    persisted: Mutex<Vec<u8>>,
     /// What the part's random commands have drawn, published as
     /// [`ExportId::ENTROPY_METER`]. Observation only: never read here, never
     /// saved, untouched by reset.
     meter: Arc<EntropyMeter>,
+    /// Whether the serial number is fixed — by the `serial` property or by a
+    /// drive that already holds a part — so realize must not derive one.
+    serial_given: bool,
+    /// The host file the part came from and goes back to, if the run
+    /// installed one (see "Keeping the part between runs").
+    media: Option<Arc<dyn Medium>>,
+    /// What that file holds as far as this part knows, so a flush writes
+    /// only what changed. Empty without a file.
+    on_medium: Mutex<Vec<u8>>,
 }
 
 /// "Nothing scheduled".
@@ -909,6 +972,21 @@ impl Atecc {
     ///   bytes and `SlotLocked`, which `lock` below decides — a zone is locked
     ///   by saying so, not by writing `0x00` into an image.
     /// * `otp`, `data` — media slots holding the initial OTP and data zones.
+    /// * `counters` — a media slot holding the two monotonic counters'
+    ///   starting values, [`COUNTER_BYTES`] bytes: `Counter[0]` then
+    ///   `Counter[1]`, little-endian, neither past [`COUNTER_MAX`]. Defaults
+    ///   to zero.
+    /// * `serial` — the nine-byte serial number as eighteen hex digits,
+    ///   `SN[0]` first: what lands in configuration bytes 0–3 (`SN[0:3]`)
+    ///   and 8–12 (`SN[4:8]`). Defaults to `01 23`, six bytes derived from the
+    ///   seed and this instance's path, then `EE` (DS20005927A §2.2.6). Any
+    ///   nine bytes are taken: §2.2.6 fixes `SN[0:1]` and `SN[8]` "in most
+    ///   versions" only, and a host reproducing a particular unit knows its
+    ///   number better than this model does.
+    /// * `drive` — the name a host medium holding the whole part is looked
+    ///   for under: read here and written back by [`Device::flush`] (see
+    ///   "Keeping the part between runs" in the module docs). A file that
+    ///   already holds a part wins over every property above.
     /// * `lock` — `none`, `config` or `data`: which zones this part comes up
     ///   with already locked, for firmware that expects a provisioned device.
     ///   `data` implies `config`, as the part does (§2.2: the configuration
@@ -921,16 +999,14 @@ impl Atecc {
     ///   which no real part can do and which exists for a test that wants to
     ///   hold the part awake.
     /// * `bus` — the named [`I2cBus`] to hang off.
-    /// * `serial` — the serial number as eighteen hex digits, instead of one
-    ///   derived from the seed.
-    /// * `eeprom` — the whole part as one [`EEPROM_BYTES`] image (see the
-    ///   module docs); it does not mix with `config`, `otp`, `data` or `lock`.
     ///
     /// # Errors
     ///
     /// [`Error::Property`] for an unknown property, [`Error::Config`] for an
-    /// unknown `part` or `lock`, an address above `0x7f`, or an image longer
-    /// than its zone.
+    /// unknown `part` or `lock`, an address above `0x7f`, an image longer
+    /// than its zone, a `counters` image that is not eight bytes of legal
+    /// counts, a `serial` that is not eighteen hex digits, or a drive that
+    /// is not a part this class could have written.
     pub fn new(props: &Props) -> Result<Atecc> {
         let mut r = props.reader();
         let part_name = r.or_str("part", "atecc608a")?;
@@ -945,10 +1021,12 @@ impl Atecc {
         let data = r
             .optional_media("data")?
             .map(crate::core::props::Media::to_bytes);
-        let lock_given = r.optional_str("lock")?;
-        let lock = lock_given.unwrap_or("none");
-        let eeprom_media = r.optional_media("eeprom")?;
-        let serial_text = r.optional_str("serial")?.map(String::from);
+        let counters = r
+            .optional_media("counters")?
+            .map(crate::core::props::Media::to_bytes);
+        let serial = r.optional_str("serial")?.map(String::from);
+        let drive = r.optional_str("drive")?.map(String::from);
+        let lock = r.or_str("lock", "none")?;
         let exec_scale: u64 = r.or("exec-scale", 1u64)?;
         let watchdog_ticks: u64 = r.or("watchdog-ticks", DEFAULT_WATCHDOG_TICKS)?;
         let swi_timeout_ticks: u64 = r.or("swi-timeout-ticks", DEFAULT_SWI_TIMEOUT_TICKS)?;
@@ -991,51 +1069,6 @@ impl Atecc {
                  acknowledge-polling a driver does meaningless",
             )));
         }
-        let fixed_serial = serial_text
-            .as_deref()
-            .map(|text| {
-                parse_serial(text).ok_or_else(|| {
-                    bad(alloc::format!(
-                        "`serial` is `{text}`; it is the nine bytes of §2.2.1 as eighteen hex \
-                         digits, `0123` first and `ee` last on every part the data sheets describe"
-                    ))
-                })
-            })
-            .transpose()?;
-        // `eeprom`: the whole part's non-volatile state as one image — the
-        // configuration, OTP and data zones and the two counters, `EEPROM_BYTES`
-        // in all. A medium the host installed under the slot's name is read
-        // here and written back at the end of the run ([`Device::flush`]);
-        // plain media bytes are an initial image only.
-        let mut eeprom_medium: Option<Arc<dyn Medium>> = None;
-        let eeprom_image = match eeprom_media {
-            None => None,
-            Some(media) => {
-                if config.is_some() || otp.is_some() || data.is_some() || lock_given.is_some() {
-                    return Err(bad(String::from(
-                        "`eeprom` is the whole part, zones, locks and counters; it does not mix \
-                         with `config`, `otp`, `data` or `lock`",
-                    )));
-                }
-                let supplied = match props.hosts() {
-                    Some(hosts) => medium::get(hosts, media.name())?.and_then(|slot| slot.take()),
-                    None => None,
-                };
-                let image = match &supplied {
-                    Some(m) => medium::slurp(media.name(), m)?,
-                    None => media.bytes().to_vec(),
-                };
-                if image.len() != EEPROM_BYTES {
-                    return Err(bad(alloc::format!(
-                        "`eeprom` holds {} bytes and the part's image is {EEPROM_BYTES}: the \
-                         configuration, OTP and data zones and two four-byte counters",
-                        image.len()
-                    )));
-                }
-                eeprom_medium = supplied;
-                Some(image)
-            }
-        };
         let (lock_config, lock_data) = match lock {
             "none" => (false, false),
             "config" => (true, false),
@@ -1115,6 +1148,28 @@ impl Atecc {
             }
             state.data[..image.len()].copy_from_slice(&image);
         }
+        if let Some(image) = counters {
+            state.counters = decode_counters(&image).map_err(|why| {
+                bad(alloc::format!(
+                    "`counters` {why}; it is {COUNTER_BYTES} bytes, `Counter[0]` then \
+                     `Counter[1]`, little-endian"
+                ))
+            })?;
+        }
+        let serial = serial
+            .as_deref()
+            .map(|text| {
+                parse_serial(text).ok_or_else(|| {
+                    bad(alloc::format!(
+                        "`serial` is `{text}`; it is the nine bytes SN[0..8] as eighteen hex \
+                         digits, SN[0] first"
+                    ))
+                })
+            })
+            .transpose()?;
+        if let Some(serial) = serial {
+            state.serial = serial;
+        }
         // The fixed head of the configuration zone, which no image and no
         // `Write` may set (§2.2): the serial number, the revision, the
         // interface selection and the address.
@@ -1122,17 +1177,41 @@ impl Atecc {
         state.config[LOCKCONFIG_OFFSET] = if lock_config { LOCKED } else { UNLOCKED };
         state.config[SLOTLOCKED_OFFSET] = 0xff;
         state.config[SLOTLOCKED_OFFSET + 1] = 0xff;
-        // An image of a part is that part, serial number and locks included.
-        let mut fixed_serial = fixed_serial;
-        if let Some(image) = &eeprom_image {
-            state.load_eeprom(image);
-            if fixed_serial.is_none() {
-                let c = &state.config;
-                fixed_serial = Some([c[0], c[1], c[2], c[3], c[8], c[9], c[10], c[11], c[12]]);
+
+        // A file the *host* installed under the drive's name — `--drive
+        // se=se.bin` — and, unless it is blank, the part itself, which wins
+        // over everything above as it does for `rp.otp` and `flash.spinor`.
+        let supplied = match (props.hosts(), drive.as_deref()) {
+            (Some(hosts), Some(name)) => medium::get(hosts, name)?.and_then(|slot| slot.take()),
+            _ => None,
+        };
+        let mut on_medium = Vec::new();
+        let mut serial_given = serial.is_some();
+        if let Some(media) = &supplied {
+            if media.capacity() != IMAGE_BYTES as u64 {
+                return Err(bad(alloc::format!(
+                    "the medium bound to this part ({}) holds {} byte(s); the part is \
+                     {IMAGE_BYTES}, the three zones and the two counters, and its backing file \
+                     is all of it",
+                    media.describe(),
+                    media.capacity()
+                )));
             }
-        }
-        if let Some(serial) = fixed_serial {
-            state.serial = serial;
+            let mut image = alloc::vec![0u8; IMAGE_BYTES];
+            media
+                .read_at(0, &mut image)
+                .map_err(|e| medium::error_at(0, e))?;
+            if image.iter().any(|byte| *byte != 0) {
+                state.apply_image(&image, part).map_err(|why| {
+                    bad(alloc::format!(
+                        "the medium bound to this part ({}) {why}, so it is not a part this \
+                         class wrote",
+                        media.describe()
+                    ))
+                })?;
+                serial_given = true;
+            }
+            on_medium = image;
         }
 
         let shared = Arc::new(Shared {
@@ -1151,9 +1230,9 @@ impl Atecc {
             meter: Arc::new(EntropyMeter::new()),
             gpio_pin: Mutex::with_rank(LockRank::WIRE, None),
             gpio_driven: AtomicU8::new(2),
-            fixed_serial,
-            persisted: Mutex::with_rank(LockRank::WIRE, eeprom_image.unwrap_or_default()),
-            eeprom: eeprom_medium,
+            serial_given,
+            media: supplied,
+            on_medium: Mutex::with_rank(LockRank::LEAF, on_medium),
         });
         shared.write_fixed_config();
         {
@@ -1289,17 +1368,84 @@ impl Atecc {
         let derived = derive_seed(self.shared.board_seed, path);
         let mut state = self.shared.state.lock();
         state.stream = Stream::new(derived);
+        if self.shared.serial_given {
+            // The `serial` property, or a drive that holds a part: either way
+            // the number is this part's already, and a path must not move it.
+            return;
+        }
         // A second mix, so the serial number is not simply the first thing the
         // RNG would have dealt: the two are independent draws from one seed.
-        // A `serial` property, or an `eeprom` image, fixes it instead.
         let mut serial_stream = Stream::new(derive_seed(derived, "serial"));
         let mut middle = [0u8; 6];
         serial_stream.fill(&mut middle);
-        state.serial = self.shared.fixed_serial.unwrap_or([
+        state.serial = [
             0x01, 0x23, middle[0], middle[1], middle[2], middle[3], middle[4], middle[5], 0xee,
-        ]);
+        ];
         drop(state);
         self.shared.write_fixed_config();
+    }
+
+    /// The host medium the part came from and goes back to, if the run
+    /// installed one.
+    #[must_use]
+    pub fn medium(&self) -> Option<&Arc<dyn Medium>> {
+        self.shared.media.as_ref()
+    }
+
+    /// Everything the part keeps through a power cycle, laid out as a drive
+    /// holds it ([`IMAGE_BYTES`], "Keeping the part between runs").
+    ///
+    /// What [`write_back`](Atecc::write_back) writes, and what a host that
+    /// keeps the part somewhere other than a medium can save and later hand
+    /// back through `drive`.
+    #[must_use]
+    pub fn image(&self) -> Vec<u8> {
+        self.shared.state.lock().image()
+    }
+
+    /// Write whatever changed back to the host medium, if the run installed
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] if the medium is read only and the part changed, or
+    /// it refused a write or the flush.
+    pub fn write_back(&self) -> Result<()> {
+        let Some(media) = &self.shared.media else {
+            return Ok(());
+        };
+        // Each lock alone, and neither across the medium: a host file has
+        // locks of its own.
+        let image = self.shared.state.lock().image();
+        let held = self.shared.on_medium.lock().clone();
+        if held == image {
+            return Ok(());
+        }
+        if media.is_read_only() {
+            return Err(Error::State(alloc::format!(
+                "this secure element's medium ({}) is read only and the guest changed the part",
+                media.describe()
+            )));
+        }
+        // The runs that differ, so a counter bump rewrites four bytes and not
+        // the whole part.
+        let mut at = 0;
+        while at < IMAGE_BYTES {
+            if image[at] == held[at] {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < IMAGE_BYTES && image[at] != held[at] {
+                at += 1;
+            }
+            media
+                .write_at(start as u64, &image[start..at])
+                .map_err(|e| medium::error_at(start as u64, e))?;
+        }
+        media.flush().map_err(|e| medium::error_at(0, e))?;
+        *self.shared.on_medium.lock() = image;
+        Ok(())
     }
 
     /// Domain ticks simulated.
@@ -1332,67 +1478,11 @@ impl Atecc {
     pub fn advance_to(&self, target: u64) {
         self.shared.advance_to(target);
     }
-
-    /// The part's non-volatile state as one [`EEPROM_BYTES`] image: what the
-    /// `eeprom` property takes and what [`Device::flush`] writes back. A
-    /// host that keeps a part's identity and its counters between runs
-    /// without a medium saves this.
-    #[must_use]
-    pub fn eeprom(&self) -> Vec<u8> {
-        self.shared.state.lock().eeprom_image()
-    }
-
-    /// Write the EEPROM back to the medium `eeprom` was installed from, if
-    /// there is one and it changed.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::State`] if the medium is read only, or refused the write.
-    pub fn write_back(&self) -> Result<()> {
-        let Some(medium) = &self.shared.eeprom else {
-            return Ok(());
-        };
-        let image = self.eeprom();
-        let mut persisted = self.shared.persisted.lock();
-        if *persisted == image {
-            return Ok(());
-        }
-        if medium.is_read_only() {
-            return Err(Error::State(alloc::format!(
-                "this ATECC's medium ({}) is read only and the guest changed the part",
-                medium.describe()
-            )));
-        }
-        medium
-            .write_at(0, &image)
-            .map_err(|e| medium::error_at(0, e))?;
-        medium.flush().map_err(|e| medium::error_at(0, e))?;
-        *persisted = image;
-        Ok(())
-    }
 }
-
-/// The `eeprom` image: the configuration zone, the OTP zone, the data zone,
-/// then `Counter[0]` and `Counter[1]` as little-endian 32-bit values.
-pub const EEPROM_BYTES: usize = CONFIG_BYTES + OTP_BYTES + DATA_BYTES + 8;
 
 /// The SWI GPIO's output wire (DS40002249B §8.4): the pin a Coldcard's
 /// genuine light hangs on.
 pub const GPIO_PIN: &str = "gpio";
-
-/// Eighteen hex digits as the nine-byte serial number.
-fn parse_serial(text: &str) -> Option<[u8; 9]> {
-    let digits = text.as_bytes();
-    if digits.len() != 18 {
-        return None;
-    }
-    let mut out = [0u8; 9];
-    for (i, byte) in out.iter_mut().enumerate() {
-        let pair = core::str::from_utf8(&digits[i * 2..i * 2 + 2]).ok()?;
-        *byte = u8::from_str_radix(pair, 16).ok()?;
-    }
-    Some(out)
-}
 
 /// Where a slot starts in the flattened data zone.
 fn slot_offset(slot: usize) -> u64 {
@@ -1500,33 +1590,6 @@ impl State {
         out
     }
 
-    /// The part's non-volatile state as one [`EEPROM_BYTES`] image.
-    fn eeprom_image(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(EEPROM_BYTES);
-        out.extend_from_slice(&self.config);
-        out.extend_from_slice(&self.otp);
-        out.extend_from_slice(&self.data);
-        for counter in self.counters {
-            out.extend_from_slice(&counter.to_le_bytes());
-        }
-        out
-    }
-
-    /// Take that image back. The caller has checked its length.
-    fn load_eeprom(&mut self, image: &[u8]) {
-        let (config, rest) = image.split_at(CONFIG_BYTES);
-        let (otp, rest) = rest.split_at(OTP_BYTES);
-        let (data, counters) = rest.split_at(DATA_BYTES);
-        self.config.copy_from_slice(config);
-        self.otp.copy_from_slice(otp);
-        self.data.copy_from_slice(data);
-        for (i, counter) in self.counters.iter_mut().enumerate() {
-            let mut word = [0u8; 4];
-            word.copy_from_slice(&counters[i * 4..i * 4 + 4]);
-            *counter = u32::from_le_bytes(word).min(COUNTER_MAX);
-        }
-    }
-
     /// `TempKey` as the session key of an encrypted read or write under
     /// `key`: valid, left by a `GenDig`, and that `GenDig` over `key`.
     fn session_for(&self, key: usize) -> core::result::Result<[u8; 32], u8> {
@@ -1611,6 +1674,99 @@ impl State {
         };
         self.data[at..at + 32].copy_from_slice(key);
     }
+
+    /// The non-volatile part, as a drive holds it ([`IMAGE_BYTES`]).
+    fn image(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(IMAGE_BYTES);
+        out.extend_from_slice(&self.config);
+        out.extend_from_slice(&self.otp);
+        out.extend_from_slice(&self.data);
+        for counter in self.counters {
+            out.extend_from_slice(&counter.to_le_bytes());
+        }
+        out
+    }
+
+    /// Take the non-volatile part from a drive, or say why it is not one and
+    /// change nothing.
+    ///
+    /// The checks are the states no part can be in, not a judgement of what
+    /// a host chose to provision: lock bytes are `55` or `00` and nothing
+    /// else, and the data zone never locks first (DS20005927A §2.4); a
+    /// counter stops at [`COUNTER_MAX`]; `RevNum` is the part's own and
+    /// never written (§2.2.6), so a file carrying another is another part.
+    fn apply_image(&mut self, image: &[u8], part: Part) -> core::result::Result<(), String> {
+        if image.len() != IMAGE_BYTES {
+            return Err(alloc::format!("holds {} byte(s)", image.len()));
+        }
+        let config = &image[..IMAGE_OTP];
+        for (at, name) in [
+            (LOCKVALUE_OFFSET, "LockValue"),
+            (LOCKCONFIG_OFFSET, "LockConfig"),
+        ] {
+            if config[at] != LOCKED && config[at] != UNLOCKED {
+                return Err(alloc::format!(
+                    "has {name} (byte {at}) {:#04x}, which is neither {UNLOCKED:#04x} nor \
+                     {LOCKED:#04x}",
+                    config[at]
+                ));
+            }
+        }
+        if config[LOCKVALUE_OFFSET] == LOCKED && config[LOCKCONFIG_OFFSET] != LOCKED {
+            return Err(String::from(
+                "has its data zone locked under an unlocked configuration zone",
+            ));
+        }
+        if config[4..8] != part.revnum() {
+            return Err(alloc::format!(
+                "has RevNum {:02x?}, and an {} reports {:02x?}",
+                &config[4..8],
+                part.name(),
+                part.revnum()
+            ));
+        }
+        let counters = decode_counters(&image[IMAGE_COUNTERS..])?;
+        self.config.copy_from_slice(config);
+        self.otp.copy_from_slice(&image[IMAGE_OTP..IMAGE_DATA]);
+        self.data
+            .copy_from_slice(&image[IMAGE_DATA..IMAGE_COUNTERS]);
+        self.counters = counters;
+        self.serial[0..4].copy_from_slice(&config[0..4]);
+        self.serial[4..9].copy_from_slice(&config[8..13]);
+        Ok(())
+    }
+}
+
+/// The two counters out of their [`COUNTER_BYTES`]-byte encoding, or what is
+/// wrong with it.
+fn decode_counters(bytes: &[u8]) -> core::result::Result<[u32; 2], String> {
+    if bytes.len() != COUNTER_BYTES {
+        return Err(alloc::format!("holds {} counter byte(s)", bytes.len()));
+    }
+    let mut out = [0u32; 2];
+    for (id, (counter, word)) in out.iter_mut().zip(bytes.as_chunks::<4>().0).enumerate() {
+        *counter = u32::from_le_bytes(*word);
+        if *counter > COUNTER_MAX {
+            return Err(alloc::format!(
+                "has Counter[{id}] at {counter}, past the {COUNTER_MAX} a counter stops at"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Eighteen hex digits as the nine bytes of a serial number, `SN[0]` first.
+fn parse_serial(text: &str) -> Option<[u8; 9]> {
+    let digits = text.as_bytes();
+    if digits.len() != 18 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut out = [0u8; 9];
+    for (byte, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let pair = core::str::from_utf8(pair).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -3634,12 +3790,16 @@ impl Device for Atecc {
     }
 
     fn flush(&self) -> Result<()> {
-        // What a run ends with: the part's EEPROM back to the medium it came
-        // from, if a command changed it.
+        // What a run ends with: nothing else is going to write the zones and
+        // the counters to the file they came from.
         self.write_back()
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        // The zones are always in the snapshot, file behind them or not, as
+        // `rp.otp` does: the part is 1408 bytes, and a snapshot that did not
+        // carry it could not be restored beside a file a later run has since
+        // written further.
         let state = self.shared.state.lock();
         w.write_u64(state.ticks)?;
         w.write_bytes(&state.config)?;
@@ -3911,6 +4071,25 @@ pub static ATECC_CLASS: DeviceClass = DeviceClass {
             summary: "the initial data zone (1208 bytes, sixteen slots end to end)",
         },
         PropertySpec {
+            name: "counters",
+            kind: ValueKind::Media,
+            required: false,
+            summary: "the initial monotonic counters: 8 bytes, Counter[0] then Counter[1], little-endian",
+        },
+        PropertySpec {
+            name: "serial",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the serial number SN[0..8] as 18 hex digits (default 0123, six seeded bytes, EE)",
+        },
+        PropertySpec {
+            name: "drive",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the name a host medium holding the whole part (1408 bytes) is looked for under; \
+                      written back when the run ends",
+        },
+        PropertySpec {
             name: "lock",
             kind: ValueKind::Str,
             required: false,
@@ -3957,18 +4136,6 @@ pub static ATECC_CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "the named single-wire link to hang off (§8)",
-        },
-        PropertySpec {
-            name: "serial",
-            kind: ValueKind::Str,
-            required: false,
-            summary: "the nine-byte serial number as 18 hex digits, instead of one derived from the seed",
-        },
-        PropertySpec {
-            name: "eeprom",
-            kind: ValueKind::Media,
-            required: false,
-            summary: "the whole part (config, OTP, data, two counters; 1408 bytes); an installed medium is written back at the end of a run",
         },
     ],
     construct: |props| Ok(Box::new(Atecc::new(props)?)),
@@ -4094,6 +4261,9 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("config", ValueKind::Media))
         .prop(PropSchema::new("otp", ValueKind::Media))
         .prop(PropSchema::new("data", ValueKind::Media))
+        .prop(PropSchema::new("counters", ValueKind::Media))
+        .prop(PropSchema::new("serial", ValueKind::Str))
+        .prop(PropSchema::new("drive", ValueKind::Str))
         .prop(PropSchema::new("lock", ValueKind::Str))
         .prop(PropSchema::new("exec-scale", ValueKind::Uint))
         .prop(PropSchema::new("watchdog-ticks", ValueKind::Uint))
@@ -4102,8 +4272,6 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("interface", ValueKind::Str).values(&["i2c", "swi"]))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("swi", ValueKind::Str))
-        .prop(PropSchema::new("serial", ValueKind::Str))
-        .prop(PropSchema::new("eeprom", ValueKind::Media))
         .port(line::SCL_NAME, PortDir::InOut)
         .port(line::SDA_NAME, PortDir::InOut)
         // An SWI part's GPIO (DS40002249B §8.4): the genuine light.
