@@ -15,19 +15,19 @@
 # The workloads themselves are generated too — see tests/workload/mod.rs. None
 # of them is a commercial title, which is why the phase-3 fps gate is reported
 # as unmet for licensing reasons rather than measured against one.
-apple1          30 0xfd5c65451a5ac91e -
-apple1          60 0xb256af53525bd47b -
-gameboy         15 0x9f8c1108bb8dd073 0x72bfbe7b460c4d57
-gameboy         30 0xffbbd7469309ce5a 0xd56b043182c1913c
-gameboy         45 0xf69c550b06283aa5 0xcef092b4a0b6453c
-gameboy         60 0x45f04f9b2db8df61 0x9f559fc6b0d7a697
-nes-ntsc        15 0xccc0f00d8705c001 0xcee3f9389a95abb2
-nes-ntsc        30 0x0401e002bc533852 0xf83bc0f01230b86f
-nes-ntsc        45 0x2ea31b8ecbb20028 0x6ef68ca967ccc67b
-nes-ntsc        60 0xc75b3f5ff5c041f2 0x175582212a3444c1
-riscv-virt      30 0x786012052a90304b -
-riscv-virt      60 0x028d8345bd419d96 -
-sms-ntsc        15 0xe5244591e31879bd 0x695fffe4cc030467
-sms-ntsc        30 0xdd981685c4e0d688 0x5b3a250f07174c4c
-sms-ntsc        45 0x7c12d48512011fa9 0x297575013e5d5d1b
-sms-ntsc        60 0x0f1a2563b185cb1e 0x15a716d227fa64b1
+apple1          30 0xde0dd47ff84894d2 -
+apple1          60 0xcffe095c9f4560f3 -
+gameboy         15 0x3f8598fd17fc09ab 0x72bfbe7b460c4d57
+gameboy         30 0x86a3bf2bdbe12a6e 0xd56b043182c1913c
+gameboy         45 0x67f0fdb226e0ab6b 0xcef092b4a0b6453c
+gameboy         60 0xd88671aa7079847f 0x9f559fc6b0d7a697
+nes-ntsc        15 0x7f74b18256979bfd 0xcee3f9389a95abb2
+nes-ntsc        30 0x16731902a3f4a613 0xf83bc0f01230b86f
+nes-ntsc        45 0xbcdd359b792f6214 0x6ef68ca967ccc67b
+nes-ntsc        60 0xc57a00f28ea86fb5 0x175582212a3444c1
+riscv-virt      30 0x23e6ea090e288043 -
+riscv-virt      60 0xeeee8f442b2541aa -
+sms-ntsc        15 0x3c4056a67260a492 0x695fffe4cc030467
+sms-ntsc        30 0x70a11aa4abf3d842 0x5b3a250f07174c4c
+sms-ntsc        45 0x3bc235c46b4816b0 0x297575013e5d5d1b
+sms-ntsc        60 0x5d9e5c37d17015f4 0x15a716d227fa64b1

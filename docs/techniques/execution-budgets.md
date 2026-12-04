@@ -839,14 +839,27 @@ Two consequences, both handled and both worth knowing:
   differs from `now`, the way a lead is written to the clock chunk only when
   there is one, so every snapshot taken anywhere else keeps its bytes and its
   hash. Stops, stop views and the touch mark exist only inside a `run` call and
-  are in no snapshot.
-* **Record/replay.** An input is stamped with virtual time and replayed at the
-  first round top that has reached its stamp, and while `reached` catches up
-  several round tops stand on one instant. The machine therefore drains the
-  recorder **once per instant** (`Machine::pump_inputs`): input posted during
-  those rounds waits for the first top at which virtual time has moved, less
-  than a quantum on. A recording made before this, on a board whose core now
-  stops mid-round, describes rounds that no longer exist and will not replay.
+  are in no snapshot. The `frontier` below is written after it, only when it
+  differs from `reached`.
+* **Record/replay.** An input is stamped at the round top that drains it and
+  replayed at the first top that has reached its stamp, so the stamp has to be
+  an instant every slicing of the run agrees on, and virtual time is not one: a
+  declined round moves it to the caller's deadline with nothing executed, so a
+  finely sliced run has round tops a run taken whole does not. Stamped with
+  virtual time, a byte posted at such a top was replayed by a coarser slicing
+  one round late — measured on the `stm32l476` with TIM2 re-arming itself in
+  one-pulse mode, where a run replayed at one call per 250 µs diverged from its
+  5 µs recording at the first byte posted inside a declined round. The
+  scheduler therefore keeps **`frontier`**, where the last round that executed
+  ended (`Scheduler::frontier`): `reached`, except that a declined round leaves
+  it alone. The machine drains the recorder **once per frontier** and stamps
+  the input with it (`Machine::pump_inputs`): input posted while the machine
+  stands still waits for the next round to execute. `tests/stm32l4_replay.rs`
+  records at 5 µs slices across a run that takes a mid-round stop nearly every
+  period (`Scheduler::mid_round_stops` counts them) and replays at 5 µs, 7 µs
+  and 250 µs to one timeline. A recording made before this, of a run that was
+  stopped inside a round, carries stamps no top reaches the same way and will
+  not replay.
 
 ### An idle runnable does not share its crystal
 
