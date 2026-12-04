@@ -227,6 +227,7 @@ full = [
     "dev-rx8581",
     "dev-stc3115",
     "dev-st21nfc",
+    "dev-pca9420",
     "dev-linux-printk",
     "dev-sgx",
     "dev-navi",
@@ -1675,6 +1676,13 @@ dev-stc3115 = ["bus-i2c"]
 # field, so a host's NFC stack comes up and idles. `no_std + alloc`, no
 # dependencies beyond the I2C bus.
 dev-st21nfc = ["bus-i2c"]
+
+# An NXP PCA9420 power-management IC on I2C (src/dev/pca9420.rs,
+# `nxp.pca9420`): the charger and regulator registers as a file a driver reads
+# back, the ON key input and the active-low interrupt it raises through
+# SUB_INT0 and its mask. Nothing is charged or regulated. `no_std + alloc`, no
+# dependencies beyond the I2C bus.
+dev-pca9420 = ["bus-i2c"]
 
 # A debugging tap (src/dev/linux_printk.rs, `linux.printk`): gives a Linux
 # kernel whose printk was compiled to a stub its log back, by patching the stub
