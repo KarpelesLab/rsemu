@@ -110,8 +110,7 @@ def header(name, p):
 #
 # ADC1, AES1, AES2, PKA, QUADSPI, SAI1, LPTIM1/2, CRS, COMP, TSC and LCD:
 # none has a class in the tree, and an access to any of their addresses is a
-# BusFault. I2C1, I2C3 and the SPIs are placed with nothing on their buses;
-# the SPIs drive no DMA request.
+# BusFault. I2C1, I2C3 and the SPIs are placed with nothing on their buses.
 """
 
 
@@ -423,8 +422,12 @@ def body(name, p):
     w("  for n in 0..7 { wire dmamux.ch${n + 7} -> dma2.req${n + 1} }")
     w("")
     w("  # Peripheral requests into DMAMUX1, numbered as DMAREQ_ID numbers them")
-    w("  # (RM0434 Table 64): the I2Cs and the U(S)ARTs. The SPI model has no")
-    w("  # request outputs yet.")
+    w("  # (RM0434 Table 64): the SPIs, the I2Cs and the U(S)ARTs.")
+    w("  wire spi1.dma-rx    -> dmamux.req6    # SPI1_RX")
+    w("  wire spi1.dma-tx    -> dmamux.req7    # SPI1_TX")
+    if not p["wb35"]:
+        w("  wire spi2.dma-rx    -> dmamux.req8    # SPI2_RX")
+        w("  wire spi2.dma-tx    -> dmamux.req9    # SPI2_TX")
     w("  wire i2c1.rx-drq    -> dmamux.req10   # I2C1_RX")
     w("  wire i2c1.tx-drq    -> dmamux.req11   # I2C1_TX")
     w("  wire i2c3.rx-drq    -> dmamux.req12   # I2C3_RX")

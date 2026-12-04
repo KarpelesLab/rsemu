@@ -753,6 +753,350 @@ fn the_interrupt_line_follows_the_enables_the_manual_lists() {
 }
 
 // ---------------------------------------------------------------------------
+// DMA requests
+// ---------------------------------------------------------------------------
+
+/// A sink that records the last level it was driven to.
+#[derive(Debug, Default)]
+struct LevelProbe {
+    level: AtomicBool,
+}
+
+impl WireSink for LevelProbe {
+    fn set_level(&self, _src: WireId, _line: u32, level: Level) {
+        self.level.store(level.is_high(), Ordering::Relaxed);
+    }
+}
+
+impl LevelProbe {
+    fn high(&self) -> bool {
+        self.level.load(Ordering::Relaxed)
+    }
+}
+
+/// Wire `port` of `spi` to a fresh probe.
+fn probe_pin(spi: &Stm32Spi, port: &str) -> Arc<LevelProbe> {
+    let ids = crate::core::wire::WireIdAllocator::new();
+    let id = ids.alloc();
+    let probe = Arc::new(LevelProbe::default());
+    let wire = Wire::builder()
+        .source(id)
+        .sink(Arc::clone(&probe) as Arc<dyn WireSink>, 0)
+        .build_shared();
+    Device::connect(spi, port, WireSource::new(wire, id)).expect("an SPI drives it");
+    probe
+}
+
+#[test]
+fn the_dma_requests_follow_the_data_flags_and_their_cr2_enables() {
+    for variant in [Variant::F4, Variant::Fifo] {
+        let h = harness_with(variant, Link::Transactional);
+        let echo = Echo::new(Format::DEFAULT);
+        h.bus
+            .attach(ChipSelect(0), echo as Arc<dyn SpiSlave>)
+            .expect("cs0 is free");
+        h.bus.select(Some(ChipSelect(0)));
+        let rx = probe_pin(&h.spi, pin::DMA_RX);
+        let tx = probe_pin(&h.spi, pin::DMA_TX);
+        let cr2 = h.read(0x04)
+            | if variant == Variant::Fifo {
+                CR2_FRXTH
+            } else {
+                0
+            };
+        h.write(0x04, cr2);
+        assert!(
+            !rx.high() && !tx.high(),
+            "{variant:?}: no enable, no request"
+        );
+
+        // `TXE` stands out of reset, so `TXDMAEN` alone asks for a frame.
+        h.write(0x04, cr2 | CR2_RXDMAEN | CR2_TXDMAEN);
+        assert!(tx.high(), "{variant:?}: TXE with TXDMAEN");
+        assert!(
+            !rx.high(),
+            "{variant:?}: RXDMAEN on an empty receiver asks for nothing"
+        );
+        assert_eq!(h.spi.dma_requesting(), (false, true));
+
+        // A frame arrives: the receive request rises, and a read drops it.
+        h.enable_master(0);
+        h.write_wide(0x0c, &[0x5a]);
+        h.wait(64);
+        assert!(rx.high(), "{variant:?}: RXNE with RXDMAEN");
+        let _ = h.read_dr_byte();
+        assert!(!rx.high(), "{variant:?}: the read that empties DR drops it");
+
+        // Clearing the enables drops both, whatever the flags say.
+        h.write_wide(0x0c, &[0xa5]);
+        h.wait(64);
+        assert!(rx.high() && tx.high(), "{variant:?}: both up again");
+        h.write(0x04, cr2);
+        assert!(!rx.high(), "{variant:?}: RXDMAEN clear drops the request");
+        assert!(!tx.high(), "{variant:?}: TXDMAEN clear drops the request");
+        assert_eq!(h.spi.dma_requesting(), (false, false));
+    }
+}
+
+#[test]
+fn below_the_frxth_threshold_no_receive_request_is_raised() {
+    // With `FRXTH` clear `RXNE` waits for two bytes, and so does the request:
+    // a lone byte must not have a DMA read a half-word that is half empty.
+    let (h, _echo) = fifo_with_echo(8);
+    let rx = probe_pin(&h.spi, pin::DMA_RX);
+    h.write(0x04, h.read(0x04) | CR2_RXDMAEN);
+    h.enable_master(0);
+    h.write_wide(0x0c, &[0x11]);
+    h.wait(64);
+    assert_eq!(h.frlvl(), 1, "one byte has arrived");
+    assert!(!rx.high(), "one byte is below the threshold");
+    h.write_wide(0x0c, &[0x22]);
+    h.wait(64);
+    assert!(rx.high(), "two bytes reach it");
+}
+
+#[test]
+fn a_debug_read_does_not_drop_a_request() {
+    let (h, _echo) = fifo_with_echo(8);
+    let rx = probe_pin(&h.spi, pin::DMA_RX);
+    h.write(0x04, h.read(0x04) | CR2_FRXTH | CR2_RXDMAEN);
+    h.enable_master(0);
+    h.write_wide(0x0c, &[0x33]);
+    h.wait(64);
+    assert!(rx.high());
+    let _ = h.read_debug(0x0c);
+    assert!(rx.high(), "a debugger read pops nothing and drops nothing");
+}
+
+/// A real DMA controller and the register block, joined by the two request
+/// lines and nothing else: the controller moves every byte with an ordinary
+/// bus access to `DR`.
+#[cfg(feature = "dev-stm32-dma")]
+mod with_dma1 {
+    use super::*;
+
+    use crate::core::space::{AddressSpace, RamStore, Region as MemRegion, RequesterId};
+    use crate::core::wire::WireIdAllocator;
+    use crate::dev::stm32::dma::{Dma, Variant as DmaVariant};
+
+    const RAM_BASE: u64 = 0x2000_0000;
+    const RAM_LEN: u64 = 0x1000;
+    /// SPI1 on the L4: APB2 + 0x3000 (RM0351 Table 1).
+    const SPI_BASE: u64 = 0x4001_3000;
+    const DR: u64 = SPI_BASE + 0x0c;
+
+    /// A channel's register offsets, by the manual's 1-based number
+    /// (RM0351 §11.6).
+    const fn c_cr(x: u64) -> u64 {
+        0x08 + 0x14 * (x - 1)
+    }
+    const fn c_ndtr(x: u64) -> u64 {
+        c_cr(x) + 4
+    }
+    const fn c_par(x: u64) -> u64 {
+        c_cr(x) + 8
+    }
+    const fn c_mar(x: u64) -> u64 {
+        c_cr(x) + 0x0c
+    }
+    const CSELR: u64 = 0xa8;
+    const CCR_EN: u32 = 1 << 0;
+    /// Read from memory: memory to peripheral.
+    const CCR_DIR: u32 = 1 << 4;
+    const CCR_MINC: u32 = 1 << 7;
+
+    /// RM0351 Table 46: `SPI1_RX` is DMA1 channel 2, `SPI1_TX` channel 3,
+    /// both at `CxS = 0001`.
+    const RX_CH: u64 = 2;
+    const TX_CH: u64 = 3;
+    const SPI1_SEL: u32 = 1;
+
+    struct Rig {
+        h: Harness,
+        echo: Arc<Echo>,
+        dma: Dma,
+        space: Arc<AddressSpace>,
+    }
+
+    fn rig(variant: Variant) -> Rig {
+        let h = harness_with(variant, Link::Transactional);
+        let echo = Echo::new(Format::DEFAULT);
+        h.bus
+            .attach(ChipSelect(0), Arc::clone(&echo) as Arc<dyn SpiSlave>)
+            .expect("cs0 is free");
+        h.bus.select(Some(ChipSelect(0)));
+
+        let space = Arc::new(AddressSpace::new("mem", 32));
+        {
+            let mut topo = space.topology();
+            topo.map(
+                Arc::new(MemRegion::ram("ram", Arc::new(RamStore::new(RAM_LEN)))),
+                RAM_BASE,
+            )
+            .expect("ram maps");
+            topo.map(h.spi.region("regs").expect("regs"), SPI_BASE)
+                .expect("the register block maps");
+        }
+        let dma = Dma::with_variant(DmaVariant::Channel);
+        dma.attach_bus(&space, RequesterId::ANONYMOUS);
+
+        // `wire spi1.dma-rx -> dma1.req2c1` and `wire spi1.dma-tx ->
+        // dma1.req3c1`, as the board files write them.
+        let ids = WireIdAllocator::new();
+        for (port, req) in [(pin::DMA_RX, "req2c1"), (pin::DMA_TX, "req3c1")] {
+            let id = ids.alloc();
+            let sink = Device::sink(&dma, req, &[id]).expect("the channel face has it");
+            let wire = Wire::builder()
+                .source(id)
+                .sink(sink.sink, sink.line)
+                .build_shared();
+            Device::connect(&h.spi, port, WireSource::new(wire, id)).expect("an SPI drives it");
+        }
+        Rig {
+            h,
+            echo,
+            dma,
+            space,
+        }
+    }
+
+    fn poke_dma(dma: &Dma, offset: u64, value: u32) {
+        match Device::region(dma, "").expect("a register block").kind() {
+            RegionKind::Io(o) => o
+                .write(offset, &value.to_le_bytes(), MemAttrs::DEFAULT)
+                .expect("a word write is a legal bus cycle"),
+            other => panic!("expected an io region, got {other:?}"),
+        }
+    }
+
+    fn ram(space: &AddressSpace, addr: u64, len: usize) -> Vec<u8> {
+        let mut out = alloc::vec![0u8; len];
+        space
+            .read_bytes(addr, &mut out, MemAttrs::DEBUG)
+            .expect("mapped RAM");
+        out
+    }
+
+    /// Byte-wide on both ports, so one beat is one frame.
+    fn arm(dma: &Dma, ch: u64, mem: u64, count: u32, ccr: u32) {
+        poke_dma(dma, c_par(ch), DR as u32);
+        poke_dma(dma, c_mar(ch), mem as u32);
+        poke_dma(dma, c_ndtr(ch), count);
+        poke_dma(dma, c_cr(ch), ccr | CCR_MINC | CCR_EN);
+    }
+
+    /// Alternate DMA beats and frame time until nothing moves any more.
+    fn run_out(rig: &Rig) {
+        let mut idle = 0;
+        for _ in 0..10_000 {
+            let beats = rig.dma.pump(2);
+            rig.h.run(4);
+            let busy = rig.h.spi.status() & SR_BSY != 0;
+            idle = if beats == 0 && !busy { idle + 1 } else { 0 };
+            if idle > 64 {
+                return;
+            }
+        }
+        panic!("the transfer never settled");
+    }
+
+    #[test]
+    fn a_full_duplex_transfer_moves_exactly_the_frames_on_the_wire() {
+        const N: usize = 37;
+        const SPARE: u32 = 5;
+        const SENTINEL: u8 = 0xc7;
+        for variant in [Variant::F4, Variant::Fifo] {
+            let rig = rig(variant);
+            let src = RAM_BASE + 0x100;
+            let dst = RAM_BASE + 0x400;
+            let out: Vec<u8> = (0..N as u32)
+                .map(|i| (i.wrapping_mul(29).wrapping_add(3)) as u8)
+                .collect();
+            rig.space
+                .write_bytes(src, &out, MemAttrs::DEBUG)
+                .expect("mapped RAM");
+            rig.space
+                .write_bytes(dst, &[SENTINEL; 64], MemAttrs::DEBUG)
+                .expect("mapped RAM");
+
+            poke_dma(
+                &rig.dma,
+                CSELR,
+                (SPI1_SEL << (4 * (RX_CH - 1))) | (SPI1_SEL << (4 * (TX_CH - 1))),
+            );
+            // The receive channel is armed for more than will arrive: a
+            // request on an empty receiver would spend the spare count on
+            // reads of nothing.
+            arm(&rig.dma, RX_CH, dst, N as u32 + SPARE, 0);
+            arm(&rig.dma, TX_CH, src, N as u32, CCR_DIR);
+            assert_eq!(rig.dma.pump(8), 0, "{variant:?}: nothing is asking yet");
+
+            // RM0351 §42.4.9's start-up order: RXDMAEN, then TXDMAEN, then SPE.
+            let base = rig.h.read(0x04)
+                | if variant == Variant::Fifo {
+                    CR2_FRXTH
+                } else {
+                    0
+                };
+            rig.h.write(0x04, base | CR2_RXDMAEN);
+            rig.h.write(0x04, base | CR2_RXDMAEN | CR2_TXDMAEN);
+            rig.h.enable_master(0);
+            run_out(&rig);
+
+            assert_eq!(
+                rig.echo.seen(),
+                out.iter().map(|&b| u32::from(b)).collect::<Vec<_>>(),
+                "{variant:?}: the slave saw every byte, once, in order"
+            );
+            assert_eq!(rig.dma.remaining(TX_CH as usize - 1), 0);
+            assert_eq!(
+                rig.dma.remaining(RX_CH as usize - 1),
+                SPARE,
+                "{variant:?}: one read per frame clocked in, and not one more"
+            );
+            // The echo answers the complement of what it was handed one
+            // frame earlier, and all-ones before that.
+            let mut want = alloc::vec![0xffu8];
+            want.extend(out[..N - 1].iter().map(|b| !b));
+            let got = ram(&rig.space, dst, N + SPARE as usize);
+            assert_eq!(&got[..N], &want[..], "{variant:?}: what came back");
+            assert_eq!(
+                &got[N..],
+                &[SENTINEL; SPARE as usize][..],
+                "{variant:?}: no zeros past the last real frame"
+            );
+            assert_eq!(rig.h.spi.status() & SR_OVR, 0, "{variant:?}: no overrun");
+
+            // Done: the driver clears the enables and both lines fall.
+            rig.h.write(0x04, base);
+            assert_eq!(rig.h.spi.dma_requesting(), (false, false));
+            assert_eq!(rig.dma.pump(8), 0);
+        }
+    }
+
+    #[test]
+    fn a_transmit_only_stream_sends_n_bytes_and_stops() {
+        const N: usize = 16;
+        let rig = rig(Variant::Fifo);
+        let src = RAM_BASE + 0x200;
+        let out: Vec<u8> = (0..N as u8).map(|i| i ^ 0x5c).collect();
+        rig.space
+            .write_bytes(src, &out, MemAttrs::DEBUG)
+            .expect("mapped RAM");
+        poke_dma(&rig.dma, CSELR, SPI1_SEL << (4 * (TX_CH - 1)));
+        arm(&rig.dma, TX_CH, src, N as u32, CCR_DIR);
+        rig.h.write(0x04, rig.h.read(0x04) | CR2_TXDMAEN);
+        rig.h.enable_master(0);
+        run_out(&rig);
+        assert_eq!(
+            rig.echo.seen(),
+            out.iter().map(|&b| u32::from(b)).collect::<Vec<_>>()
+        );
+        assert_eq!(rig.dma.remaining(TX_CH as usize - 1), 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CRC
 // ---------------------------------------------------------------------------
 

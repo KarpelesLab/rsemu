@@ -49,9 +49,9 @@
 # 48 MHz clock a fixed domain. The system memory (the ST bootloader,
 # 0x1FFF0000) is not present, and `SYSCFG_MEMRMP.FB_MODE` (the bank swap) is
 # not modelled. I2C1–4 and SPI1–3 are placed with nothing on their buses,
-# SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs' and the HASH's DMA
-# requests reach DMA1/DMA2 through the DMAMUX; the timers' do not, the SPI
-# model has no request outputs, and the OCTOSPI model's `DMAEN` is inert.
+# SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs', the SPIs' and the
+# HASH's DMA requests reach DMA1/DMA2 through the DMAMUX; the timers' do not,
+# and the OCTOSPI model's `DMAEN` is inert.
 # OCTOSPI2 has no pins on the LQFP100 (DS12024 Table 2: "OctoSPI 1" on the
 # S5VI): it is on the die and placed, and its port is a bus nothing is on.
 # DBGMCU's freeze bits are the L47x's.
@@ -474,6 +474,12 @@ machine "stm32l4s5" {
   # numbers them. The timers' requests are not wired.
   for n in 0..7 { wire dmamux.ch${n} -> dma1.req${n + 1} }
   for n in 0..7 { wire dmamux.ch${n + 7} -> dma2.req${n + 1} }
+  wire spi1.dma-rx    -> dmamux.req10
+  wire spi1.dma-tx    -> dmamux.req11
+  wire spi2.dma-rx    -> dmamux.req12
+  wire spi2.dma-tx    -> dmamux.req13
+  wire spi3.dma-rx    -> dmamux.req14
+  wire spi3.dma-tx    -> dmamux.req15
   wire i2c1.rx-drq    -> dmamux.req16
   wire i2c1.tx-drq    -> dmamux.req17
   wire i2c2.rx-drq    -> dmamux.req18

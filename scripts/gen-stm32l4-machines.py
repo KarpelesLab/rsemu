@@ -215,9 +215,9 @@ def not_here(name, p):
 # 48 MHz clock a fixed domain. The system memory (the ST bootloader,
 # 0x1FFF0000) is not present, and `SYSCFG_MEMRMP.FB_MODE` (the bank swap) is
 # not modelled. I2C1–4 and SPI1–3 are placed with nothing on their buses,
-# SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs' and the HASH's DMA
-# requests reach DMA1/DMA2 through the DMAMUX; the timers' do not, the SPI
-# model has no request outputs, and the OCTOSPI model's `DMAEN` is inert.
+# SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs', the SPIs' and the
+# HASH's DMA requests reach DMA1/DMA2 through the DMAMUX; the timers' do not,
+# and the OCTOSPI model's `DMAEN` is inert.
 # OCTOSPI2 has no pins on the LQFP100 (DS12024 Table 2: "OctoSPI 1" on the
 # S5VI): it is on the die and placed, and its port is a bus nothing is on.
 # DBGMCU's freeze bits are the L47x's.
@@ -232,9 +232,9 @@ def not_here(name, p):
 # core's bus, and docs/platforms/stm32l4.md says why this board leaves it
 # out. The system memory (the ST bootloader, 0x1FFF0000) is not present.
 # I2C1–3 and SPI1–3 are placed with nothing on their buses, SDMMC1 with an
-# empty card slot. The U(S)ARTs', the I2Cs' and SDMMC1's DMA requests are
-# wired; the timers' are not (Tables 46 and 47's timer rows do not survive
-# text extraction legibly) and the SPI model has no request outputs.
+# empty card slot. The U(S)ARTs', the I2Cs', the SPIs' and SDMMC1's DMA
+# requests are wired; the timers' are not (Tables 46 and 47's timer rows do
+# not survive text extraction legibly).
 """
     return """# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1/2, LCD, LPTIM1/2, SWPMI1, SAI1/2,
 # DFSDM1, TSC, QUADSPI, DCMI and DMA2D: none has a class in the tree, and an
@@ -245,11 +245,10 @@ def not_here(name, p):
 # MHz clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The system
 # memory (the ST bootloader, 0x1FFF0000) is not present. I2C1–4 and SPI1–3
 # are placed with nothing on their buses, SDMMC1 with an empty card slot. The
-# U(S)ARTs', the I2Cs' and SDMMC1's DMA requests are wired; the timers' are
-# not and the SPI model has no request outputs. DBGMCU's freeze bits are the
-# L47x's: `DBG_CAN2_STOP` and `DBG_I2C4_STOP` are not stored. The SRAM2
-# write protection (`SYSCFG_SWPR`/`SWPR2`) and its parity check are not
-# modelled.
+# U(S)ARTs', the I2Cs', the SPIs' and SDMMC1's DMA requests are wired; the
+# timers' are not. DBGMCU's freeze bits are the L47x's: `DBG_CAN2_STOP` and
+# `DBG_I2C4_STOP` are not stored. The SRAM2 write protection
+# (`SYSCFG_SWPR`/`SWPR2`) and its parity check are not modelled.
 """
 
 
@@ -997,6 +996,9 @@ def body(name, p):
         w("  for n in 0..7 { wire dmamux.ch${n} -> dma1.req${n + 1} }")
         w("  for n in 0..7 { wire dmamux.ch${n + 7} -> dma2.req${n + 1} }")
         mux = [
+            ("spi1.dma-rx", 10), ("spi1.dma-tx", 11),
+            ("spi2.dma-rx", 12), ("spi2.dma-tx", 13),
+            ("spi3.dma-rx", 14), ("spi3.dma-tx", 15),
             ("i2c1.rx-drq", 16), ("i2c1.tx-drq", 17),
             ("i2c2.rx-drq", 18), ("i2c2.tx-drq", 19),
             ("i2c3.rx-drq", 20), ("i2c3.tx-drq", 21),
@@ -1013,6 +1015,10 @@ def body(name, p):
         for a, n in mux:
             w(f"  wire {a.ljust(mwidth)} -> dmamux.req{n}")
     dma = [] if l4p else [
+        ("spi1.dma-rx", "dma1.req2c1"),
+        ("spi1.dma-tx", "dma1.req3c1"),
+        ("spi2.dma-rx", "dma1.req4c1"),
+        ("spi2.dma-tx", "dma1.req5c1"),
         ("usart3.dma-tx", "dma1.req2c2"),
         ("usart3.dma-rx", "dma1.req3c2"),
         ("usart1.dma-tx", "dma1.req4c2"),
@@ -1025,6 +1031,10 @@ def body(name, p):
         ("i2c2.rx-drq", "dma1.req5c3"),
         ("i2c1.tx-drq", "dma1.req6c3"),
         ("i2c1.rx-drq", "dma1.req7c3"),
+        ("spi3.dma-rx", "dma2.req1c3"),
+        ("spi3.dma-tx", "dma2.req2c3"),
+        ("spi1.dma-rx", "dma2.req3c4"),
+        ("spi1.dma-tx", "dma2.req4c4"),
         ("uart5.dma-tx", "dma2.req1c2"),
         ("uart5.dma-rx", "dma2.req2c2"),
         ("uart4.dma-tx", "dma2.req3c2"),

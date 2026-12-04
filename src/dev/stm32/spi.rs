@@ -236,6 +236,36 @@
 //! device drives, but a gated peripheral does not fault on it: `MODF` needs a
 //! clock to latch.
 //!
+//! # DMA requests
+//!
+//! Two request outputs, levels in [`st.dma`](super::dma)'s sense, beside the
+//! interrupt:
+//!
+//! | Pin | High while | Dropped by |
+//! | --- | --- | --- |
+//! | `dma-rx` | `CR2.RXDMAEN` and `RXNE` | the DMA's read of `DR` |
+//! | `dma-tx` | `CR2.TXDMAEN` and `TXE` | the DMA's write of `DR` |
+//!
+//! RM0033 §25.3.9 and RM0351 §42.4.9 (*Communication using DMA*): "In
+//! transmission, a DMA request is issued each time TXE is set to 1. The DMA
+//! then writes to the SPIx_DR register. In reception, a DMA request is issued
+//! each time RXNE is set to 1. The DMA then reads the SPIx_DR register." The
+//! controller's access is an ordinary bus access to `DR`, so it pops and
+//! pushes exactly what a CPU access of the same width would — on the `"f7"`
+//! half a channel with `PSIZE` = byte moves one frame per beat, and one with
+//! `PSIZE` = half-word moves two, which is what `LDMA_TX`/`LDMA_RX` exist for.
+//!
+//! The receive request follows `RXNE` and nothing looser. A request on an
+//! empty FIFO would have the controller read `DR` before a frame had arrived
+//! and store whatever an empty read answers, padding the guest's buffer with
+//! bytes that never crossed the wire; tying it to the flag means a DMA
+//! receives exactly the frames that were clocked in. Neither request is gated
+//! on `SPE`: the manual's start-up order enables `RXDMAEN` and `TXDMAEN`
+//! *before* `SPE`, and `TXE` is set out of reset, so a transmit channel armed
+//! first starts filling the buffer as soon as its enable bit is written — as
+//! it does on the part. Which DMA channel or DMAMUX input a request reaches is
+//! the part's request table, and that is the board file's to say.
+//!
 //! # What is not modelled, and says so
 //!
 //! `I2SCFGR` and `I2SPR` are stored and read back — a driver that probes them
@@ -456,6 +486,10 @@ pub mod pin {
     pub const MOSI_IN: &str = "mosi-in";
     /// The data output, as a slave.
     pub const MISO_OUT: &str = "miso-out";
+    /// The receive DMA request: `CR2.RXDMAEN` and `RXNE`.
+    pub const DMA_RX: &str = "dma-rx";
+    /// The transmit DMA request: `CR2.TXDMAEN` and `TXE`.
+    pub const DMA_TX: &str = "dma-tx";
 
     /// The wire line the MISO input answers on.
     pub const MISO_LINE: u32 = 0;
@@ -1055,6 +1089,14 @@ struct Pins {
     nss: Option<WireSource>,
 }
 
+/// The DMA request outputs, optional until a machine description connects
+/// them.
+#[derive(Debug, Default)]
+struct DmaPins {
+    rx: Option<WireSource>,
+    tx: Option<WireSource>,
+}
+
 /// Everything both halves of the device reach.
 struct Shared {
     state: Mutex<State>,
@@ -1078,6 +1120,11 @@ struct Shared {
     pins: Mutex<Pins>,
     /// The interrupt output, connected at realize time.
     irq: Mutex<Option<WireSource>>,
+    /// The two DMA request outputs, `(rx, tx)`, connected at realize time.
+    dma: Mutex<DmaPins>,
+    /// Whether either DMA request is connected, so that a board which wires
+    /// neither pays nothing for them on every register access.
+    dma_wired: AtomicBool,
     /// The catch-up handle the register block syncs through.
     lazy: Mutex<Option<LazyHandle>>,
     /// This instance's `RCC_xxENR` and `RCC_xxRSTR` bits, as a board's wires
@@ -1173,6 +1220,8 @@ impl Stm32Spi {
             irq_level: AtomicBool::new(false),
             pins: Mutex::with_rank(LockRank::WIRE, Pins::default()),
             irq: Mutex::with_rank(LockRank::WIRE, None),
+            dma: Mutex::with_rank(LockRank::WIRE, DmaPins::default()),
+            dma_wired: AtomicBool::new(false),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
             gate: ClockGate::new(),
         });
@@ -1240,6 +1289,13 @@ impl Stm32Spi {
     #[must_use]
     pub fn irq_asserted(&self) -> bool {
         self.shared.irq_level.load(Ordering::Relaxed)
+    }
+
+    /// The two DMA request levels, `(rx, tx)`, as the registers imply them —
+    /// without the side effects a register read has.
+    #[must_use]
+    pub fn dma_requesting(&self) -> (bool, bool) {
+        Shared::dma_requests(&self.shared.state.lock())
     }
 
     /// Run the peripheral until `target` domain ticks have passed in total.
@@ -1395,12 +1451,46 @@ impl Shared {
             || (cr2 & CR2_ERRIE != 0 && sr & (SR_MODF | SR_OVR | SR_CRCERR | SR_FRE | SR_UDR) != 0)
     }
 
+    /// The two DMA request levels, `(rx, tx)`: each data flag ANDed with its
+    /// `CR2` enable (RM0351 §42.4.9, *Communication using DMA*).
+    ///
+    /// `RXNE` and not a looser "the FIFO holds something": below the `FRXTH`
+    /// threshold the flag is down and so is the request, and an empty FIFO
+    /// never asks — see the module docs.
+    fn dma_requests(state: &State) -> (bool, bool) {
+        let sr = state.sr;
+        let cr2 = state.cr2;
+        (
+            cr2 & CR2_RXDMAEN != 0 && sr & SR_RXNE != 0,
+            cr2 & CR2_TXDMAEN != 0 && sr & SR_TXE != 0,
+        )
+    }
+
+    /// Drive the interrupt output and both DMA requests to what the registers
+    /// now say. Called with no lock held, after every path that can move a
+    /// flag or an enable.
     fn publish_irq(&self) {
-        let level = Level::from_bool(Shared::irq_state(&self.state.lock()));
+        let (irq, (rx, tx)) = {
+            let state = self.state.lock();
+            (Shared::irq_state(&state), Shared::dma_requests(&state))
+        };
+        let level = Level::from_bool(irq);
         self.irq_level.store(level.is_high(), Ordering::Relaxed);
         let port = self.irq.lock().clone();
         if let Some(port) = port {
             port.set(level);
+        }
+        if self.dma_wired.load(Ordering::Relaxed) {
+            let (rx_port, tx_port) = {
+                let dma = self.dma.lock();
+                (dma.rx.clone(), dma.tx.clone())
+            };
+            if let Some(port) = rx_port {
+                port.set(Level::from_bool(rx));
+            }
+            if let Some(port) = tx_port {
+                port.set(Level::from_bool(tx));
+            }
         }
     }
 
@@ -2567,6 +2657,19 @@ impl Device for Stm32Spi {
                 self.shared.publish_irq();
                 return Ok(());
             }
+            pin::DMA_RX | pin::DMA_TX => {
+                {
+                    let mut dma = self.shared.dma.lock();
+                    if port == pin::DMA_RX {
+                        dma.rx = Some(source);
+                    } else {
+                        dma.tx = Some(source);
+                    }
+                }
+                self.shared.dma_wired.store(true, Ordering::Relaxed);
+                self.shared.publish_irq();
+                return Ok(());
+            }
             _ => {}
         }
         let mut pins = self.shared.pins.lock();
@@ -2578,11 +2681,13 @@ impl Device for Stm32Spi {
                 return Err(Error::Config {
                     at: String::from(port),
                     message: alloc::format!(
-                        "an STM32 SPI drives `{}`, `{}`, `{}`, `{}` and `irq`",
+                        "an STM32 SPI drives `{}`, `{}`, `{}`, `{}`, `{}`, `{}` and `irq`",
                         pin::SCK,
                         pin::MOSI,
                         pin::NSS,
-                        pin::MISO_OUT
+                        pin::MISO_OUT,
+                        pin::DMA_RX,
+                        pin::DMA_TX
                     ),
                 });
             }
@@ -2641,7 +2746,8 @@ pub static CLASS: DeviceClass = DeviceClass {
     summary: "STM32 SPI, F4 (RM0090 §28) or F0/F3/F7/L4/G4/WB (RM0351 §42) by `variant`: \
               CR1/CR2/SR/DR/CRCPR, master and slave, the four CPOL/CPHA modes, SSM/SSI/SSOE \
               and the mode fault, and on the later block a four-byte FIFO each way with \
-              FRLVL/FTLVL/FRXTH, a 4-to-16-bit DS, CRCL and LDMA_RX/LDMA_TX",
+              FRLVL/FTLVL/FRXTH, a 4-to-16-bit DS, CRCL and LDMA_RX/LDMA_TX, and the \
+              TXDMAEN/RXDMAEN request outputs",
     properties: &[
         PropertySpec {
             name: "variant",
@@ -2710,6 +2816,10 @@ pub fn schema() -> ClassSchema {
         .port(pin::NSS_IN, PortDir::In)
         .port(pin::MISO_OUT, PortDir::Out)
         .port("irq", PortDir::Out)
+        // The request levels a DMA channel (or a DMAMUX input) takes; which
+        // one is the part's request table, written in the board file.
+        .port(pin::DMA_RX, PortDir::Out)
+        .port(pin::DMA_TX, PortDir::Out)
         .region("")
         .region("regs");
     // This instance's `RCC_xxENR` and `RCC_xxRSTR` bits.
