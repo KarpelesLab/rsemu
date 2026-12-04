@@ -54,9 +54,20 @@
 //! Its relatives are told apart by that field, and may sit at another
 //! address: `part-number` and `address` say which one the board carries.
 //! `reg0c` adds a thirteenth register for a part whose map goes one further.
-//! It is modelled from a driver for the family that reads and writes `0C`;
-//! no data sheet was consulted for what it holds, so it is storage that
-//! resets to 0.
+//! It is modelled from a driver for the family that reads and writes `0C`.
+//! None of the BQ25600, BQ25600D, BQ25601 or BQ25601D data sheets has a
+//! register `0C` (each map ends at `0B`), so what it holds is unknown and it
+//! is storage that resets to 0.
+//!
+//! Those four share the address, the map of `00`–`0B` and the power-on values
+//! in the table above; only `PN` tells them apart. The BQ25600 answers `0000`
+//! and the BQ25600D `0001` (SLUSCJ4B, Table 8-18). The BQ25601D's table
+//! describes `PN` as `0010`, the BQ25601's own value, although its POR
+//! column and the `[reset = 00111xxx]` heading of section 9.7.12 still print
+//! `0111`; the revision history records the description's change from `0111`
+//! to `0010` (SLUSDA2B, Table 9-17 and section 4). `REG05` bit 6, reserved
+//! storage on the BQ25601, is `OVPFET_DIS` on the BQ25600; it is storage here
+//! either way.
 //!
 //! # Reset
 //!
@@ -66,10 +77,48 @@
 //!
 //! # Sources
 //!
-//! Texas Instruments' BQ25601 data sheet (SLUSCK5A): the target address, the
-//! multi-read and multi-write transfers, the read past `0B`, and the register
-//! maps with their power-on values. `0C` is from how a driver for the family
-//! uses it, as said above.
+//! Texas Instruments' BQ25601 data sheet, SLUSCK5A (March 2017, revised
+//! March 2023):
+//!
+//! - section 9.5.1: target address `6BH`, and "a register read beyond REG0B
+//!   (0x0B) returns 0xFF";
+//! - section 9.5.1.7, Figures 9-18 and 9-19: the multi-write and multi-read,
+//!   one register on per byte;
+//! - section 9.6, Tables 9-5 to 9-12: the power-on values of `00`–`07` above,
+//!   bit by bit from the POR columns. Table 9-6: `WD_RST` is "back to 0 after
+//!   watchdog timer reset". Table 9-12: `IINDET_EN` "returns to 0 after input
+//!   detection is complete";
+//! - Table 9-13: the `VBUS_STAT`, `CHRG_STAT` and `PG_STAT` encodings the
+//!   properties take;
+//! - Table 9-15: `REG0A`, `VBUS_GD` and the status bits read-only, the two
+//!   interrupt masks read/write with POR 0;
+//! - Table 9-16: `REG_RST` "resets to 0 after register reset is completed",
+//!   and the BQ25601's `PN` is `0010`.
+//!
+//! The relatives: SLUSCJ4B (BQ25600, BQ25600D; June 2017, revised March 2022)
+//! section 8.6, and SLUSDA2B (BQ25601D; July 2018, revised February 2022)
+//! section 9.7, whose `[reset = …]` headings give `00`–`07` as the same eight
+//! bytes. `0C` is from how a driver for the family uses it, as said above.
+//!
+//! # Where this differs from the data sheet
+//!
+//! What follows is left as it is on purpose: the model is confirmed against
+//! the part on these paths, and the data sheet is the less certain of the two.
+//!
+//! - **An undefined register address.** Section 9.5.1.6 says the charger
+//!   answers a register address it does not define with a NACK and goes back
+//!   to idle. Here every register byte is acknowledged, a read past the last
+//!   register returns `0xFF` (as section 9.5.1 itself says) and a write there
+//!   is dropped.
+//! - **Fault latching and `09` in a burst.** Sections 9.4.5.3 and 9.5.1.7:
+//!   `REG09` holds a fault until it has been read, and does not take part in
+//!   multi-read or multi-write. Here `fault` is a standing condition and `09`
+//!   is stepped through like any other register, as said above. With a fault
+//!   that never changes, a latch would read the same on both reads anyway.
+//! - **Over-range fields.** Tables 9-7, 9-8 and 9-9 say an `ICHG` above
+//!   `110010`, an `IPRECHG` above `1100` and a `VREG` above `11000` are
+//!   clamped to that value. The table does not say whether the register then
+//!   reads back clamped; here it reads back as written.
 
 use alloc::boxed::Box;
 use alloc::string::String;
