@@ -58,6 +58,16 @@
 //!   `CheckMac`, `HMAC`, `SHA`, `GenKey`, `PrivWrite`, `Sign`, `Verify`,
 //!   `ECDH`, `SelfTest`, `Pause`, and the 608's `AES`.
 //!
+//! Where the public data sheets stop short, the model follows what a stock
+//! Coldcard bootloader needs of the part, from the interface-level analysis on
+//! rsemu #27 (tracked as #76), and says so at each place: an erased data zone
+//! reads `FF`; a slot locks alone before the data zone does, against the CRC
+//! of the whole slot; block 2 of a 72-byte slot takes a 32-byte write and
+//! keeps eight bytes; an `EncryptRead` slot answers `plain XOR TempKey` under
+//! a `GenDig` of its `ReadKey`, and an encrypted write is bound the same way to
+//! its `WriteKey`; `SHA` has the 608's HMAC start and output targets; `GenDig`
+//! has the counter zone; and the monotonic counters survive a power cycle.
+//!
 //! # What is not
 //!
 //! * **Which interface the part was ordered with.** A real ATECC is an I²C
@@ -80,8 +90,7 @@
 //!   answer a parse error, and the module says so rather than inventing a
 //!   message layout.
 //! * The `VolatileKey`, `SecureBootPersistent` and `IO protection key` (608)
-//!   features, and the encrypted-read path of `Read` — an `IsSecret` slot is
-//!   refused rather than returned under a session key.
+//!   features.
 //! * **The monotonic counters' representation.** They are values here, and on
 //!   the die they are configuration bytes 52–67 in a packed encoding designed
 //!   so that a count can only go up as bits are burned. A host reads them with
@@ -188,8 +197,9 @@ const CLASS_NAME: &str = "atmel.atecc";
 
 /// The snapshot chunk version. Bump with the encoding, never on its own.
 ///
-/// 2 adds the single-wire front end's framing state.
-const STATE_VERSION: u32 = 2;
+/// 2 adds the single-wire front end's framing state; 3 appends the HMAC
+/// context, the session binding and the message-digest buffer ([`migrations`]).
+const STATE_VERSION: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // The wire-level constants (§7.1, §9.1)
@@ -784,6 +794,16 @@ struct State {
     sha_msg: Vec<u8>,
     /// Whether a `SHA` context is open.
     sha_active: bool,
+    /// The key an HMAC-started `SHA` context is under (608 mode 4).
+    sha_hmac_key: Option<[u8; 32]>,
+    /// Which data slot the `GenDig` that last made `TempKey` was over, for
+    /// the encrypted reads and writes bound to one key ([`State::session_for`]).
+    /// Meaningful only while `temp_key_gendig` holds.
+    gendig_slot: Option<u8>,
+    /// The 608's message-digest buffer, a second volatile register beside
+    /// `TempKey` (`SHA` target `01`; `Nonce` target `01`, and `Sign`'s source
+    /// with mode bit 5).
+    msg_digest: Option<[u8; 32]>,
     /// The two monotonic counters (§2.2, `Counter[0,1]`).
     counters: [u32; 2],
 
@@ -933,7 +953,12 @@ impl Atecc {
             ticks: 0,
             config: alloc::vec![0u8; CONFIG_BYTES],
             otp: alloc::vec![0xff_u8; OTP_BYTES],
-            data: alloc::vec![0u8; DATA_BYTES],
+            // Erased EEPROM, as the OTP zone: a factory part's data zone reads
+            // `FF` wherever nothing was written, and a provisioning script's
+            // slot-lock CRCs are computed over exactly that padding (rsemu
+            // #27's comment, §3.3). An image shorter than the zone leaves the
+            // rest erased.
+            data: alloc::vec![0xff_u8; DATA_BYTES],
             serial: [0x01, 0x23, 0, 0, 0, 0, 0, 0, 0xee],
             power: Power::Sleep,
             awake_until: 0,
@@ -949,6 +974,9 @@ impl Atecc {
             temp_key_gendig: false,
             sha_msg: Vec::new(),
             sha_active: false,
+            sha_hmac_key: None,
+            gendig_slot: None,
+            msg_digest: None,
             counters: [0; 2],
             swi_phase: SwiPhase::Flag,
             swi_acc: 0,
@@ -1194,11 +1222,15 @@ fn slot_offset(slot: usize) -> u64 {
 
 /// What `SlotConfig.WriteConfig` permits.
 ///
-/// The four behaviours the model enforces, which is this file's reading of
-/// §2.2.5's table: `0b0000` is "always", `0b0001` is "PubInvalid", bit 1
-/// selects an encrypted write, and every remaining combination forbids a write
-/// outright. A machine description that configures a slot gets exactly the
-/// behaviour it asks for, which is what firmware is testing.
+/// What `SlotConfig.WriteConfig` permits a `Write`.
+///
+/// §2.2.5's table for the `Write` command: `0000` always, `0001` PubInvalid,
+/// `01xx` encrypted, and `001x` and `1xxx` never. Bit 1 is not "encrypted":
+/// it is what *`DeriveKey`* and *`GenKey`* read, which is why a Coldcard's
+/// slot 1 (`0010`,
+/// the DeriveKey target it destroys to brick itself) is never written after
+/// the lock, while slots 3, 5, 6 and 8–14 (`0100`) take every encrypted write
+/// its PIN code makes (rsemu #27's comment, §3.2 and §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteConfig {
     Always,
@@ -1212,7 +1244,7 @@ impl WriteConfig {
         match bits & 0x0f {
             0b0000 => WriteConfig::Always,
             0b0001 => WriteConfig::PubInvalid,
-            w if w & 0b0010 != 0 => WriteConfig::Encrypt,
+            0b0100..=0b0111 => WriteConfig::Encrypt,
             _ => WriteConfig::Never,
         }
     }
@@ -1249,6 +1281,64 @@ impl State {
     /// `KeyConfig.Private`, bit 0: the slot holds a P-256 private key.
     fn is_private(&self, slot: usize) -> bool {
         self.key_config(slot) & 0x0001 != 0
+    }
+
+    /// `SlotConfig.ReadKey`, bits 3:0: the key an encrypted read of this slot
+    /// is under.
+    fn read_key(&self, slot: usize) -> usize {
+        usize::from(self.slot_config(slot) & 0x000f)
+    }
+
+    /// `SlotConfig.WriteKey`, bits 11:8: the key an encrypted write of this
+    /// slot is under.
+    fn write_key(&self, slot: usize) -> usize {
+        usize::from((self.slot_config(slot) >> 8) & 0x000f)
+    }
+
+    /// `KeyConfig.Lockable`, bit 5: whether `Lock` may lock this slot alone.
+    fn lockable(&self, slot: usize) -> bool {
+        self.key_config(slot) & 0x0020 != 0
+    }
+
+    /// A slot's bytes, padded to the 32-byte block `offset` starts: what a
+    /// long read of a block that runs past the slot's end answers.
+    ///
+    /// Block 1 of a 36-byte slot and block 2 of a 72-byte one hold four and
+    /// eight bytes. What the part puts in the rest is not published (rsemu
+    /// #27's comment lists it as open) and the Coldcard firmware ignores it;
+    /// this model answers zeros rather than the next slot's first bytes,
+    /// which no part would ever leak.
+    fn slot_block(&self, slot: usize, offset: u64, len: usize) -> Vec<u8> {
+        let size = SLOT_SIZES[slot];
+        let base = slot_offset(slot) + offset;
+        let have = (size - offset).min(len as u64) as usize;
+        let mut out = alloc::vec![0u8; len];
+        out[..have].copy_from_slice(&self.data[base as usize..base as usize + have]);
+        out
+    }
+
+    /// `TempKey` as the session key of an encrypted read or write under
+    /// `key`: valid, left by a `GenDig`, and that `GenDig` over `key`.
+    fn session_for(&self, key: usize) -> core::result::Result<[u8; 32], u8> {
+        if self.temp_key_valid && self.temp_key_gendig && self.gendig_slot == Some(key as u8) {
+            Ok(self.temp_key)
+        } else {
+            Err(STATUS_EXEC)
+        }
+    }
+
+    /// Forget every volatile register `TempKey` sits among: what sleep, and a
+    /// wake from sleep, do (§6.2).
+    fn clear_volatile(&mut self) {
+        self.temp_key = [0; 32];
+        self.temp_key_valid = false;
+        self.temp_key_from_input = false;
+        self.temp_key_gendig = false;
+        self.gendig_slot = None;
+        self.msg_digest = None;
+        self.sha_msg.clear();
+        self.sha_active = false;
+        self.sha_hmac_key = None;
     }
 
     /// Whether the configuration zone is locked (§2.2).
@@ -1424,12 +1514,7 @@ impl Shared {
         state.rx.clear();
         state.tx.clear();
         state.tx_pos = 0;
-        state.temp_key = [0; 32];
-        state.temp_key_valid = false;
-        state.temp_key_from_input = false;
-        state.temp_key_gendig = false;
-        state.sha_msg.clear();
-        state.sha_active = false;
+        state.clear_volatile();
         state.busy = false;
     }
 
@@ -1484,12 +1569,7 @@ impl Shared {
             return;
         }
         if state.power == Power::Sleep {
-            state.temp_key = [0; 32];
-            state.temp_key_valid = false;
-            state.temp_key_from_input = false;
-            state.temp_key_gendig = false;
-            state.sha_msg.clear();
-            state.sha_active = false;
+            state.clear_volatile();
         }
         self.swi_reset(state);
         state.power = Power::Awake;
@@ -1663,14 +1743,27 @@ impl Shared {
                 if !state.data_locked() {
                     return Err(STATUS_EXEC);
                 }
-                if state.is_secret(slot) || state.encrypt_read(slot) {
-                    // An encrypted read would need a `GenDig` session key. The
-                    // module docs list it as absent; refusing is the datasheet's
-                    // own answer for a clear-text read of a secret slot.
+                if state.encrypt_read(slot) {
+                    // §2.2.5 `EncryptRead`: a 32-byte read only, answered
+                    // XORed with `TempKey`, which must be the session key a
+                    // `GenDig` over the slot's `ReadKey` left (rsemu #27's
+                    // comment, §4.2 H: `plain = ct XOR TempKey'`).
+                    if !long {
+                        return Err(STATUS_EXEC);
+                    }
+                    let session = state.session_for(state.read_key(slot))?;
+                    let mut out = state.slot_block(slot, offset, len);
+                    for (byte, key) in out.iter_mut().zip(session) {
+                        *byte ^= key;
+                    }
+                    return Ok(out);
+                }
+                if state.is_secret(slot) {
+                    // §2.2.5: `IsSecret` without `EncryptRead` never leaves
+                    // the part at all.
                     return Err(STATUS_EXEC);
                 }
-                let base = slot_offset(slot) + offset;
-                read_slice(&state.data, base, len)
+                Ok(state.slot_block(slot, offset, len))
             }
         }
     }
@@ -1685,7 +1778,12 @@ impl Shared {
     ) -> core::result::Result<Vec<u8>, u8> {
         let zone = Zone::from_bits(mode).ok_or(STATUS_PARSE)?;
         let long = mode & 0x80 != 0;
-        let encrypted = mode & 0x40 != 0;
+        // Bit 6 says the data is encrypted — and so does its length: a
+        // Coldcard sends every post-lock write as `Write 82` with 32 bytes of
+        // ciphertext and 32 of MAC (rsemu #27's comment, §4.1), and its
+        // `01xx` slots take them. Thirty-two plus thirty-two cannot be a clear
+        // write, so the two are read the same way.
+        let encrypted = mode & 0x40 != 0 || (long && data.len() == 64);
         let len = if long { 32usize } else { 4 };
         let want = if encrypted { len + 32 } else { len };
         if data.len() != want {
@@ -1704,10 +1802,19 @@ impl Shared {
         // Decrypt first, so the permission checks below see the plaintext.
         let mut plain = data[..len].to_vec();
         if encrypted {
-            if !state.temp_key_valid {
+            // A slot whose `WriteConfig` demands encryption is written under
+            // its own `WriteKey`: the session key must be a `GenDig` over that
+            // slot (§2.2.5; rsemu #27's comment, §4.2 I), not merely valid.
+            let bound = zone == Zone::Data
+                && state.data_locked()
+                && state.write_config(slot) == WriteConfig::Encrypt;
+            let session = if bound {
+                state.session_for(state.write_key(slot))?
+            } else if state.temp_key_valid {
+                state.temp_key
+            } else {
                 return Err(STATUS_EXEC);
-            }
-            let session = state.temp_key;
+            };
             for (i, byte) in plain.iter_mut().enumerate() {
                 *byte ^= session[i];
             }
@@ -1761,10 +1868,13 @@ impl Shared {
                     // configuration that governs it is fixed.
                     return Err(STATUS_EXEC);
                 }
+                // A slot locked on its own stays locked whether or not the
+                // zone is: a provisioning script locks slots before the data
+                // zone and then skips them (rsemu #27's comment, §3.3).
+                if state.slot_locked(slot) {
+                    return Err(STATUS_EXEC);
+                }
                 if state.data_locked() {
-                    if state.slot_locked(slot) {
-                        return Err(STATUS_EXEC);
-                    }
                     match state.write_config(slot) {
                         WriteConfig::Always => {}
                         WriteConfig::PubInvalid => {}
@@ -1780,11 +1890,13 @@ impl Shared {
                     // whole 32-byte block.
                     return Err(STATUS_EXEC);
                 }
+                // A block that runs past the slot's end — block 2 of a 72-byte
+                // slot, block 1 of a 36-byte one — keeps the bytes that fit
+                // and drops the rest; the MAC above covered all 32, as the
+                // host computed it (rsemu #27's comment, §3.3 and §6).
                 let base = slot_offset(slot) + offset;
-                if base + len as u64 > SLOT_SIZES[slot] + slot_offset(slot) {
-                    return Err(STATUS_PARSE);
-                }
-                write_slice(&mut state.data, base, &plain)?;
+                let have = (SLOT_SIZES[slot] - offset).min(len as u64) as usize;
+                write_slice(&mut state.data, base, &plain[..have])?;
             }
         }
         Ok(alloc::vec![STATUS_OK])
@@ -1829,11 +1941,28 @@ impl Shared {
                 state.config[LOCKVALUE_OFFSET] = LOCKED;
             }
             // A single slot (§2.2, `SlotLocked`).
+            //
+            // Needs the configuration zone locked — the slot's `KeyConfig`
+            // must be fixed to say it is `Lockable` — but not the data zone:
+            // a Coldcard locks slots 0, 2 and 4 *before* the data lock, and a
+            // failure there is fatal to its provisioning, so production parts
+            // accept it (rsemu #27's comment, §3.3). `param2` is the CRC-16 of
+            // the whole slot, 36 or 72 or 416 bytes, unless bit 7 skips it.
             0x02 => {
-                if !state.data_locked() {
+                if !state.config_locked() {
                     return Err(STATUS_EXEC);
                 }
                 let slot = usize::from((mode >> 2) & 0x0f);
+                if !state.lockable(slot) || state.slot_locked(slot) {
+                    return Err(STATUS_EXEC);
+                }
+                if !ignore_crc {
+                    let base = slot_offset(slot) as usize;
+                    let whole = &state.data[base..base + SLOT_SIZES[slot] as usize];
+                    if u16::from_le_bytes(crc16(whole)) != param2 {
+                        return Err(STATUS_MISCOMPARE);
+                    }
+                }
                 let mut word = u16::from(state.config[SLOTLOCKED_OFFSET])
                     | (u16::from(state.config[SLOTLOCKED_OFFSET + 1]) << 8);
                 word &= !(1u16 << slot);
@@ -1999,6 +2128,19 @@ impl Shared {
             }
             // Data: the slot's key.
             0x02 => state.key_bytes(slot),
+            // Counter: the 608's zone 4. No key block — 32 zeros — and the
+            // counter's value folded in where the data layout has its 25
+            // zero bytes: `00 ‖ count, LE ‖ 00 × 20` (rsemu #27's comment,
+            // §4.2 D, which every verified counter read uses). At a count of
+            // zero the two layouts coincide; only a non-zero count tells them
+            // apart.
+            0x04 => {
+                let id = usize::from(param2);
+                if id > 1 {
+                    return Err(STATUS_PARSE);
+                }
+                [0u8; 32]
+            }
             _ => return Err(STATUS_PARSE),
         };
         // §9.2's `GenDig` table: TempKey = SHA-256(KeyValue ‖ Opcode ‖ Zone ‖
@@ -2011,13 +2153,22 @@ impl Shared {
         msg.push((param2 >> 8) as u8);
         msg.push(state.serial[8]);
         msg.extend_from_slice(&state.serial[0..2]);
-        msg.extend_from_slice(&[0u8; 25]);
+        if zone == 0x04 {
+            msg.push(0);
+            msg.extend_from_slice(&state.counters[usize::from(param2)].to_le_bytes());
+            msg.extend_from_slice(&[0u8; 20]);
+        } else {
+            msg.extend_from_slice(&[0u8; 25]);
+        }
         msg.extend_from_slice(&state.temp_key);
         state
             .temp_key
             .copy_from_slice(Sha256::digest(&msg).as_ref());
         state.temp_key_valid = true;
         state.temp_key_gendig = true;
+        // Which slot the session key is over, for the encrypted reads and
+        // writes that must be under one particular key.
+        state.gendig_slot = (zone == 0x02).then_some(slot as u8);
         Ok(alloc::vec![STATUS_OK])
     }
 
@@ -2231,6 +2382,22 @@ impl Shared {
             0x00 => {
                 state.sha_msg.clear();
                 state.sha_active = true;
+                state.sha_hmac_key = None;
+                Ok(alloc::vec![STATUS_OK])
+            }
+            // HMAC start (608): the same context, keyed by the slot `param2`
+            // names, and finished by the ordinary end below. HMAC-SHA-256 of
+            // the message under the slot's 32 bytes; the key never leaves the
+            // part, so no host can check the construction against silicon,
+            // and what a firmware needs of it is that it is deterministic and
+            // keyed (rsemu #27's comment, §4.2 J — the Coldcard PIN stretch,
+            // its attempt counter and its anti-phishing words).
+            0x04 => {
+                let slot = usize::from(param2 & 0x0f);
+                let key = state.key_bytes(slot);
+                state.sha_msg.clear();
+                state.sha_active = true;
+                state.sha_hmac_key = Some(key);
                 Ok(alloc::vec![STATUS_OK])
             }
             // Update: one 64-byte block.
@@ -2247,8 +2414,10 @@ impl Shared {
                 state.sha_msg.extend_from_slice(data);
                 Ok(alloc::vec![STATUS_OK])
             }
-            // End: nought to sixty-three trailing bytes, and the digest.
-            0x02 => {
+            // End: nought to sixty-three trailing bytes, and the digest — or
+            // the HMAC, if the context was started keyed. Mode 5 is the
+            // HMAC-specific end of the 508A's numbering, and ends either.
+            0x02 | 0x05 => {
                 if !state.sha_active {
                     return Err(STATUS_EXEC);
                 }
@@ -2259,16 +2428,36 @@ impl Shared {
                     return Err(STATUS_EXEC);
                 }
                 state.sha_msg.extend_from_slice(data);
-                let digest = Sha256::digest(&state.sha_msg);
+                let mut digest = [0u8; 32];
+                match state.sha_hmac_key.take() {
+                    Some(key) => {
+                        digest.copy_from_slice(HmacSha256::mac(&key, &state.sha_msg).as_ref());
+                    }
+                    None => digest.copy_from_slice(Sha256::digest(&state.sha_msg).as_ref()),
+                }
                 state.sha_msg.clear();
                 state.sha_active = false;
-                // §9.2: the digest also lands in TempKey, which is what lets a
-                // host sign a message longer than a nonce.
-                state.temp_key.copy_from_slice(digest.as_ref());
-                state.temp_key_valid = true;
-                state.temp_key_from_input = true;
-                state.temp_key_gendig = false;
-                Ok(digest.as_ref().to_vec())
+                // Bits 7:6 say where the result goes (608). `00`, the 508A's
+                // only behaviour: TempKey as well as the output, which is what
+                // lets a host sign a message longer than a nonce. `01`: the
+                // message-digest buffer `Sign` can take its message from. `1x`:
+                // the output alone — `C2`, the Coldcard's HMAC finish, takes
+                // its 32 bytes back and expects nothing else to move (rsemu
+                // #27's comment, §4.1; the meaning of `11` is not published,
+                // and is read as `10`'s).
+                match mode >> 6 {
+                    0b00 => {
+                        state.temp_key = digest;
+                        state.temp_key_valid = true;
+                        state.temp_key_from_input = true;
+                        state.temp_key_gendig = false;
+                    }
+                    0b01 => {
+                        state.msg_digest = Some(digest);
+                    }
+                    _ => {}
+                }
+                Ok(digest.to_vec())
             }
             _ => Err(STATUS_PARSE),
         }
@@ -2554,26 +2743,32 @@ fn public_xy(key: &EcdsaPublicKey) -> [u8; 64] {
 /// Split `param2` into an offset within its zone and, for the data zone, the
 /// slot it names (§9.2, "Address Encoding").
 ///
-/// Bits 2:0 are the word offset within a 32-byte block, bits 6:3 the slot and
-/// bits 11:8 the block. A word is four bytes, so the byte offset is
-/// `block * 32 + word * 4`.
+/// In the data zone bits 2:0 are the word offset within a 32-byte block, bits
+/// 6:3 the slot and bits 11:8 the block. A word is four bytes, so the byte
+/// offset is `block * 32 + word * 4`. The configuration and OTP zones take a
+/// plain word address.
 fn decode_address(zone: Zone, param2: u16) -> core::result::Result<(u64, usize), u8> {
     let word = u64::from(param2 & 0x07);
     let slot = usize::from((param2 >> 3) & 0x0f);
     let block = u64::from((param2 >> 8) & 0x0f);
     let offset = block * 32 + word * 4;
+    // The configuration and OTP zones are not slotted: `param2` is a plain
+    // word address there, the byte offset over four, so a 32-byte block `b`
+    // is `b << 3` (rsemu #27's comment, §3.1 and §4.1 — the Coldcard reads
+    // the four config blocks and writes the template word by word that way).
+    let flat = u64::from(param2 & 0xff) * 4;
     match zone {
         Zone::Config => {
-            if offset as usize >= CONFIG_BYTES {
+            if flat as usize >= CONFIG_BYTES {
                 return Err(STATUS_PARSE);
             }
-            Ok((offset, 0))
+            Ok((flat, 0))
         }
         Zone::Otp => {
-            if offset as usize >= OTP_BYTES {
+            if flat as usize >= OTP_BYTES {
                 return Err(STATUS_PARSE);
             }
-            Ok((offset, 0))
+            Ok((flat, 0))
         }
         Zone::Data => {
             if offset >= SLOT_SIZES[slot] {
@@ -2961,13 +3156,14 @@ impl Device for Atecc {
         {
             let mut state = self.shared.state.lock();
             // A reset is a power cycle: the part comes up asleep with nothing
-            // volatile in it. The zones survive — they are EEPROM — and so does
-            // the tick, because `Machine::reset` does not rewind clock domains
-            // (`ROADMAP.md` §4.2).
+            // volatile in it. The zones survive — they are EEPROM — and so do
+            // the two monotonic counters, which are EEPROM too (§2.2: a
+            // counter that a power cycle rewound would be no limit on
+            // anything). So does the tick, because `Machine::reset` does not
+            // rewind clock domains (`ROADMAP.md` §4.2).
             self.shared.go_to_sleep(&mut state);
             state.awake_until = 0;
             state.busy_until = 0;
-            state.counters = [0; 2];
             // The stream goes back to its seed, so a reset-and-rerun deals the
             // same numbers and generates the same keys.
             state.stream.rewind();
@@ -3011,8 +3207,11 @@ impl Device for Atecc {
         // The stream's *position*: a snapshot taken mid-stream resumes
         // mid-stream rather than replaying numbers a guest already has.
         state.stream.save(w)?;
+        let tail = Tail::of(&state);
         drop(state);
-        self.wires.snapshot().write(w)
+        self.wires.snapshot().write(w)?;
+        // Version 3's tail, after everything version 2 wrote (`migrations`).
+        tail.write(w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -3094,6 +3293,8 @@ impl Device for Atecc {
         }
         let bits = SlaveWiresState::read(r)?;
         self.wires.restore(bits);
+        let tail = Tail::read(r)?;
+        tail.apply(&mut self.shared.state.lock());
         Ok(())
     }
 
@@ -3285,6 +3486,84 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// [`Error::Config`] if the class is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Atecc::new(props)?)))
+}
+
+/// What snapshot version 3 appends after version 2's encoding: the volatile
+/// registers the HMAC context, the session binding and the message-digest
+/// buffer added.
+#[derive(Debug, Default)]
+struct Tail {
+    sha_hmac_key: Option<[u8; 32]>,
+    gendig_slot: Option<u8>,
+    msg_digest: Option<[u8; 32]>,
+}
+
+impl Tail {
+    fn of(state: &State) -> Tail {
+        Tail {
+            sha_hmac_key: state.sha_hmac_key,
+            gendig_slot: state.gendig_slot,
+            msg_digest: state.msg_digest,
+        }
+    }
+
+    fn write<S: Sink + ?Sized>(&self, w: &mut S) -> Result<()> {
+        for key in [&self.sha_hmac_key, &self.msg_digest] {
+            w.write_bool(key.is_some())?;
+            w.write_bytes(&key.unwrap_or([0; 32]))?;
+        }
+        w.write_u8(self.gendig_slot.unwrap_or(0xff))
+    }
+
+    fn read<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<Tail> {
+        let mut keys = [None, None];
+        for key in &mut keys {
+            let on = r.read_bool()?;
+            let bytes = r.read_bytes()?;
+            if on && bytes.len() == 32 {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(bytes);
+                *key = Some(k);
+            }
+        }
+        let slot = r.read_u8()?;
+        Ok(Tail {
+            sha_hmac_key: keys[0],
+            msg_digest: keys[1],
+            gendig_slot: (usize::from(slot) < SLOTS).then_some(slot),
+        })
+    }
+
+    fn apply(self, state: &mut State) {
+        state.sha_hmac_key = self.sha_hmac_key;
+        state.gendig_slot = self.gendig_slot;
+        state.msg_digest = self.msg_digest;
+    }
+}
+
+/// Register this class's snapshot upgrade steps.
+///
+/// `crate::machine::default_migrations` calls this, so a save state written by
+/// an older build loads through [`Machine::load`](crate::machine::Machine::load)
+/// with nothing for the caller to arrange.
+///
+/// # v2 -> v3: the HMAC context, the session binding, the digest buffer
+///
+/// v3 appends three volatile registers after everything v2 wrote. The v2
+/// encoding is a prefix, so the step copies it and appends what a v2 build
+/// meant: no keyed `SHA` context (v2 had none), no `GenDig` slot on record
+/// — so a v2 session key no longer opens an encrypted read, and the host
+/// re-runs its `GenDig` as it would after any wake — and an empty buffer.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered for this class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 2, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        Tail::default().write(out)
+    })
 }
 
 /// What the validator should know about `atmel.atecc`.

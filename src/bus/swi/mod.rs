@@ -489,6 +489,7 @@ impl UartFrame {
 /// What a UART receiver makes of one token the part drove, at its own bit
 /// time and width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Received {
     /// The data field as sampled, least significant bit first.
     pub data: u16,

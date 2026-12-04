@@ -44,7 +44,7 @@ const KEY0: [u8; 32] = [
 ///
 /// * slot 0 — a symmetric secret: `IsSecret`, so a `Read` of it is refused.
 /// * slots 1 and 2 — P-256 private keys (`KeyConfig.Private`), secret too.
-/// * slot 3 — `WriteConfig` = never.
+/// * slot 3 — `WriteConfig` = encrypted only, so a clear write is refused.
 /// * slot 9 — a 72-byte public-key slot, readable and writable.
 fn config_image() -> Vec<u8> {
     let mut config = vec![0u8; CONFIG_BYTES];
@@ -61,8 +61,8 @@ fn config_image() -> Vec<u8> {
     set_slot(0, 0x0080, 6 << 2);
     set_slot(1, 0x0080, 0x0001 | (4 << 2));
     set_slot(2, 0x0080, 0x0001 | (4 << 2));
-    // WriteConfig lives in bits 15:12; anything with bit 2 of it set forbids a
-    // write outright (§2.2.5).
+    // WriteConfig lives in bits 15:12; `01xx` takes only an encrypted write
+    // (§2.2.5), so the clear writes the tests send are refused.
     set_slot(3, 0x4000, 6 << 2);
     set_slot(9, 0x0000, 4 << 2);
     config
@@ -392,7 +392,7 @@ fn the_first_sixteen_config_bytes_and_the_lock_bytes_are_not_writable() {
         status(
             &dev,
             &bus,
-            &command(OP_WRITE, 0x00, 0x0205, &[0x00, 0x00, 0xff, 0xff])
+            &command(OP_WRITE, 0x00, 0x0015, &[0x00, 0x00, 0xff, 0xff])
         ),
         STATUS_EXEC
     );
@@ -866,11 +866,23 @@ fn genkey_then_sign_then_verify_round_trips_on_p256() {
         ),
         STATUS_OK
     );
-    // And a 32-byte write that would run off the end of the slot is refused.
+    // And a 32-byte write of block 2, which runs off the end of the slot,
+    // keeps the eight bytes that fit and drops the rest: what a Coldcard's
+    // three-block writes of its 72-byte slots rely on (rsemu #27's comment,
+    // §6). The slot after it is untouched.
+    let next = dev.slot(10).unwrap();
+    let mut block = [0x5au8; 32];
+    block[..8].copy_from_slice(&public[56..64]);
     assert_eq!(
-        status(&dev, &bus, &command(OP_WRITE, 0x82, 0x0248, &[0u8; 32])),
-        STATUS_PARSE
+        status(&dev, &bus, &command(OP_WRITE, 0x82, 0x0248, &block)),
+        STATUS_OK
     );
+    assert_eq!(&dev.slot(9).unwrap()[64..72], &public[56..64]);
+    assert_eq!(dev.slot(10).unwrap(), next);
+    // Read back, block 2 is the slot's last eight bytes and zeros.
+    let out = call(&dev, &bus, &command(OP_READ, 0x82, 0x0248, &[]));
+    assert_eq!(&out[..8], &public[56..64]);
+    assert_eq!(&out[8..], &[0u8; 24]);
     assert_eq!(
         status(&dev, &bus, &command(OP_VERIFY, 0x00, 0x0009, &sig)),
         STATUS_OK
@@ -1923,4 +1935,405 @@ fn a_part_mid_group_on_the_single_wire_round_trips_to_an_identical_chunk() {
         &body(&link.read_group().expect("the part answered"))[..4],
         &other.part().revnum()
     );
+}
+
+// ---------------------------------------------------------------------------
+// What a stock Coldcard needs (rsemu #76, from #27's interface comment)
+// ---------------------------------------------------------------------------
+
+/// SlotConfig and KeyConfig as a Coldcard Mk4 provisions them, as the 16-bit
+/// little-endian values the bytes make (rsemu #27's comment, §3.2).
+const MK4_SLOTS: [(u16, u16); SLOTS] = [
+    (0x0000, 0x003c),
+    (0x218f, 0x005c),
+    (0x808f, 0x01bc),
+    (0x438f, 0x01fc),
+    (0x80af, 0x01bc),
+    (0x4300, 0x01dc),
+    (0x4300, 0x01dc),
+    (0x2083, 0x03d1),
+    (0x43c3, 0x03dc),
+    (0x43c3, 0x03dc),
+    (0x43c3, 0x03dc),
+    (0x43c3, 0x03dc),
+    (0x43c3, 0x03dc),
+    (0x43c3, 0x03dc),
+    (0x438f, 0x01dc),
+    (0x0000, 0x003c),
+];
+
+/// The 128-byte image the Mk4 bootloader assembles: what it read for bytes
+/// 0–15 and 84–89, its template for the rest (§3.1).
+fn mk4_config(read: &[u8]) -> Vec<u8> {
+    let mut config = read.to_vec();
+    config[16] = 0xe1;
+    config[17] = 0x00;
+    config[18] = 0x61;
+    config[19] = 0x00;
+    for (slot, (slot_config, key_config)) in MK4_SLOTS.iter().enumerate() {
+        config[SLOTCONFIG_OFFSET + slot * 2..][..2].copy_from_slice(&slot_config.to_le_bytes());
+        config[KEYCONFIG_OFFSET + slot * 2..][..2].copy_from_slice(&key_config.to_le_bytes());
+    }
+    for counter in [52, 60] {
+        config[counter..counter + 8].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+    }
+    config[68..72].fill(0);
+    config[72] = 0xf0;
+    config[73..84].fill(0);
+    config[90] = 0x02;
+    config[91] = 0x15;
+    config[92..96].fill(0);
+    config
+}
+
+/// The pairing secret, the copyright line in slot 0, and the value slot 6
+/// starts at: 1024, twice.
+const PAIRING: [u8; 32] = [0x42; 32];
+const COPYRIGHT: &[u8; 32] = b"(C) 2018 by Coinkite Inc. ......";
+
+/// A blank SWI part taken through the Mk4 bootloader's self-provisioning
+/// (§4.3 "provisioning", §3.3): the config template as word writes, the
+/// config lock with the host's CRC, the data slots in the clear, slots 0, 2
+/// and 4 locked **before** the data zone, `GenKey` into slot 7, then the
+/// data lock `81`.
+fn self_provisioned() -> (Atecc, Arc<I2cBus>) {
+    let (dev, bus) = build(&[
+        ("watchdog-ticks", Value::Uint(0)),
+        ("interface", Value::Str("swi".into())),
+    ]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    let mut read = Vec::new();
+    for block in 0..4u16 {
+        read.extend(call(&dev, &bus, &command(OP_READ, 0x80, block << 3, &[])));
+    }
+    assert_eq!(read[LOCKCONFIG_OFFSET], UNLOCKED);
+    let image = mk4_config(&read);
+    for word in (16..84).chain(88..128).step_by(4) {
+        let packet = command(OP_WRITE, 0x00, (word / 4) as u16, &image[word..word + 4]);
+        assert_eq!(status(&dev, &bus, &packet), STATUS_OK, "config word {word}");
+    }
+    let crc = u16::from_le_bytes(crc16(&image));
+    assert_eq!(
+        dev.config(),
+        image,
+        "the part holds what the host assembled"
+    );
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x00, crc, &[])),
+        STATUS_OK
+    );
+
+    let mut slot6 = [0u8; 32];
+    slot6[0..8].copy_from_slice(&[0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00]);
+    let blocks = |slot: usize| SLOT_SIZES[slot].div_ceil(32) as u16;
+    for slot in 0..SLOTS {
+        let first: [u8; 32] = match slot {
+            0 => *COPYRIGHT,
+            1 => PAIRING,
+            2 | 4 => [slot as u8; 32],
+            6 => slot6,
+            7 | 12 | 15 => continue,
+            _ => [0; 32],
+        };
+        let count = if slot >= 8 { blocks(slot) } else { 1 };
+        for block in 0..count {
+            let data = if block == 0 { first } else { [0; 32] };
+            let p2 = (block << 8) | ((slot as u16) << 3);
+            assert_eq!(
+                status(&dev, &bus, &command(OP_WRITE, 0x82, p2, &data)),
+                STATUS_OK,
+                "slot {slot} block {block}"
+            );
+        }
+    }
+    // §3.3: each slot lock's CRC is over the whole slot, the 32 bytes
+    // written and the `FF` an erased part reads beyond them.
+    for (slot, first) in [(0usize, *COPYRIGHT), (2, [2; 32]), (4, [4; 32])] {
+        let mut whole = first.to_vec();
+        whole.extend_from_slice(&[0xff; 4]);
+        let crc = u16::from_le_bytes(crc16(&whole));
+        let mode = 0x02 | ((slot as u8) << 2);
+        assert_eq!(
+            status(&dev, &bus, &command(OP_LOCK, mode, crc ^ 1, &[])),
+            STATUS_MISCOMPARE
+        );
+        assert_eq!(
+            status(&dev, &bus, &command(OP_LOCK, mode, crc, &[])),
+            STATUS_OK,
+            "slot {slot} locks before the data zone"
+        );
+    }
+    let _ = call(&dev, &bus, &command(OP_GENKEY, 0x04, 0x0007, &[0; 3]));
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x81, 0x0000, &[])),
+        STATUS_OK
+    );
+    (dev, bus)
+}
+
+/// §4.2 A: a random nonce, and the `TempKey` the host works out from it.
+fn host_nonce(dev: &Atecc, bus: &I2cBus) -> [u8; 32] {
+    let num_in = [0x31u8; 20];
+    let rand_out = call(dev, bus, &command(OP_NONCE, 0x00, 0x0000, &num_in));
+    let mut msg = rand_out.clone();
+    msg.extend_from_slice(&num_in);
+    msg.extend_from_slice(&[OP_NONCE, 0x00, 0x00]);
+    let mut temp = [0u8; 32];
+    temp.copy_from_slice(Sha256::digest(&msg).as_ref());
+    temp
+}
+
+/// §4.2 B: authorise slot `k` with `key`, answering the part's status.
+fn host_checkmac(dev: &Atecc, bus: &I2cBus, k: u16, key: &[u8; 32]) -> u8 {
+    let temp = host_nonce(dev, bus);
+    let od = [0x0au8; 13];
+    let mut msg = key.to_vec();
+    msg.extend_from_slice(&temp);
+    msg.extend_from_slice(&od[0..4]);
+    msg.extend_from_slice(&[0; 8]);
+    msg.extend_from_slice(&od[4..7]);
+    msg.push(0xee);
+    msg.extend_from_slice(&od[7..11]);
+    msg.extend_from_slice(&[0x01, 0x23]);
+    msg.extend_from_slice(&od[11..13]);
+    let mut data = vec![0u8; 32];
+    data.extend_from_slice(Sha256::digest(&msg).as_ref());
+    data.extend_from_slice(&od);
+    status(dev, bus, &command(OP_CHECKMAC, 0x01, k, &data))
+}
+
+/// §4.2 C: a fresh nonce, `GenDig` over slot `k`, and the session key the
+/// host works out, given what it believes slot `k` holds.
+fn host_gendig(dev: &Atecc, bus: &I2cBus, k: u16, value: &[u8; 32]) -> [u8; 32] {
+    let temp = host_nonce(dev, bus);
+    assert_eq!(
+        status(dev, bus, &command(OP_GENDIG, 0x02, k, &[])),
+        STATUS_OK
+    );
+    let mut msg = value.to_vec();
+    msg.extend_from_slice(&[OP_GENDIG, 0x02, k as u8, 0x00, 0xee, 0x01, 0x23]);
+    msg.extend_from_slice(&[0; 25]);
+    msg.extend_from_slice(&temp);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(Sha256::digest(&msg).as_ref());
+    out
+}
+
+/// §4.2 I: an encrypted write of block `b` of slot `s` under slot `k`.
+fn host_encrypted_write(
+    dev: &Atecc,
+    bus: &I2cBus,
+    (s, b): (u16, u16),
+    (k, key): (u16, &[u8; 32]),
+    plain: &[u8; 32],
+) -> u8 {
+    assert_eq!(host_checkmac(dev, bus, 1, &PAIRING), STATUS_OK);
+    let session = host_gendig(dev, bus, k, key);
+    let p2 = (b << 8) | (s << 3);
+    let mut data: Vec<u8> = plain.iter().zip(session).map(|(p, k)| p ^ k).collect();
+    let mut msg = session.to_vec();
+    msg.extend_from_slice(&[OP_WRITE, 0x82, (s << 3) as u8, b as u8, 0xee, 0x01, 0x23]);
+    msg.extend_from_slice(&[0; 25]);
+    msg.extend_from_slice(plain);
+    data.extend_from_slice(Sha256::digest(&msg).as_ref());
+    status(dev, bus, &command(OP_WRITE, 0x82, p2, &data))
+}
+
+/// §4.2 H: an encrypted read of block `b` of slot `s` under slot `k`.
+fn host_encrypted_read(
+    dev: &Atecc,
+    bus: &I2cBus,
+    (s, b): (u16, u16),
+    (k, key): (u16, &[u8; 32]),
+) -> Vec<u8> {
+    assert_eq!(host_checkmac(dev, bus, 1, &PAIRING), STATUS_OK);
+    let session = host_gendig(dev, bus, k, key);
+    let out = call(dev, bus, &command(OP_READ, 0x82, (b << 8) | (s << 3), &[]));
+    out.iter().zip(session).map(|(c, k)| c ^ k).collect()
+}
+
+#[test]
+fn a_blank_part_takes_the_mk4_self_provisioning() {
+    // rsemu #27's comment, §7 scenario 3.
+    let (dev, bus) = self_provisioned();
+    let config = dev.config();
+    assert_eq!(
+        config[SLOTLOCKED_OFFSET..SLOTLOCKED_OFFSET + 2],
+        [0xea, 0xff]
+    );
+    assert_eq!(config[16], 0xe1, "byte 16 is GPIO control on an SWI part");
+    // Unwritten bytes are erased, not zero: slot 7's first four, slot 15.
+    assert_eq!(dev.slot(15).unwrap(), vec![0xff; 72]);
+    assert_eq!(
+        call(&dev, &bus, &command(OP_READ, 0x82, 5 << 3, &[])),
+        vec![0; 32]
+    );
+    let slot6 = call(&dev, &bus, &command(OP_READ, 0x82, 6 << 3, &[]));
+    assert_eq!(slot6[..8], [0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00]);
+    // Slot 9 is `EncryptRead`: no session key, no read.
+    assert_eq!(
+        status(&dev, &bus, &command(OP_READ, 0x82, 9 << 3, &[])),
+        STATUS_EXEC
+    );
+    // A slot locked alone stays locked, and `Lockable` decides who may be.
+    assert_eq!(
+        status(&dev, &bus, &command(OP_WRITE, 0x82, 2 << 3, &[0; 32])),
+        STATUS_EXEC
+    );
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x82 | (1 << 2), 0, &[])),
+        STATUS_EXEC,
+        "slot 1's KeyConfig is not Lockable"
+    );
+}
+
+#[test]
+fn an_encrypted_72_byte_secret_round_trips_under_slot_3() {
+    // §7 scenario 7: I writes a 72-byte value to slot 9 under slot 3 (zeros),
+    // three blocks; H with the same key returns it.
+    let (dev, bus) = self_provisioned();
+    let zeros = [0u8; 32];
+    let secret: Vec<u8> = (0..96u8).map(|i| i.wrapping_mul(7) ^ 0x5a).collect();
+    for b in 0..3u16 {
+        let mut block = [0u8; 32];
+        let at = usize::from(b) * 32;
+        block.copy_from_slice(&secret[at..at + 32]);
+        if b == 2 {
+            block[8..].fill(0);
+        }
+        assert_eq!(
+            host_encrypted_write(&dev, &bus, (9, b), (3, &zeros), &block),
+            STATUS_OK,
+            "block {b}"
+        );
+    }
+    assert_eq!(dev.slot(9).unwrap(), secret[..72].to_vec());
+    let mut back = Vec::new();
+    for b in 0..3u16 {
+        back.extend(host_encrypted_read(&dev, &bus, (9, b), (3, &zeros)));
+    }
+    assert_eq!(back[..72], secret[..72]);
+    assert_eq!(back[72..], [0u8; 24], "the 24 bytes past the slot's end");
+
+    // A host that is wrong about slot 3 reads garbage, and its write fails
+    // the MAC.
+    let wrong = [1u8; 32];
+    assert_ne!(
+        host_encrypted_read(&dev, &bus, (9, 0), (3, &wrong))[..32],
+        secret[..32]
+    );
+    assert_eq!(
+        host_encrypted_write(&dev, &bus, (9, 0), (3, &wrong), &[0; 32]),
+        STATUS_MISCOMPARE
+    );
+    // And a session key over the wrong slot opens nothing, however it was
+    // made.
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    let _ = host_gendig(&dev, &bus, 5, &zeros);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_READ, 0x82, 9 << 3, &[])),
+        STATUS_EXEC
+    );
+    // `WriteConfig` 0100 takes nothing in the clear.
+    assert_eq!(
+        status(&dev, &bus, &command(OP_WRITE, 0x82, 5 << 3, &[0; 32])),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn sha_hmac_start_and_the_c2_finish_answer_an_hmac_and_leave_tempkey() {
+    // §4.2 J: SHA 04 with the key slot, then C2 with 32 bytes back.
+    let (dev, bus) = self_provisioned();
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    let before = dev.temp_key_for_test();
+    let x = [0x77u8; 32];
+    let hmac = |dev: &Atecc| {
+        assert_eq!(
+            status(dev, &bus, &command(OP_SHA, 0x04, 0x0002, &[])),
+            STATUS_OK
+        );
+        call(dev, &bus, &command(OP_SHA, 0xc2, 0x0020, &x))
+    };
+    let out = hmac(&dev);
+    assert_eq!(out, HmacSha256::mac(&[2u8; 32], &x).as_ref().to_vec());
+    assert_eq!(hmac(&dev), out, "deterministic");
+    assert_eq!(dev.temp_key_for_test(), before, "C2 leaves TempKey alone");
+}
+
+#[test]
+fn gendig_over_a_counter_folds_its_value_in() {
+    // §7 scenario 6: a non-zero count, since at zero the layouts coincide.
+    let (dev, bus) = self_provisioned();
+    for _ in 0..19 {
+        let _ = call(&dev, &bus, &command(OP_COUNTER, 0x01, 0x0000, &[]));
+    }
+    let temp = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_GENDIG, 0x04, 0x0000, &[])),
+        STATUS_OK
+    );
+    let mut msg = vec![0u8; 32];
+    msg.extend_from_slice(&[OP_GENDIG, 0x04, 0x00, 0x00, 0xee, 0x01, 0x23, 0x00]);
+    msg.extend_from_slice(&19u32.to_le_bytes());
+    msg.extend_from_slice(&[0; 20]);
+    msg.extend_from_slice(&temp);
+    let mut want = [0u8; 32];
+    want.copy_from_slice(Sha256::digest(&msg).as_ref());
+    assert_eq!(dev.temp_key_for_test(), Some(want));
+}
+
+#[test]
+fn a_power_cycle_keeps_the_monotonic_counters() {
+    let (dev, bus) = self_provisioned();
+    for _ in 0..3 {
+        let _ = call(&dev, &bus, &command(OP_COUNTER, 0x01, 0x0000, &[]));
+    }
+    Device::reset(&dev, ResetKind::Cold);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        call(&dev, &bus, &command(OP_COUNTER, 0x00, 0x0000, &[])),
+        3u32.to_le_bytes().to_vec(),
+        "§2.2: the counters are EEPROM"
+    );
+}
+
+#[test]
+fn a_v2_snapshot_upgrades_to_v3() {
+    let (dev, bus) = provisioned();
+    wake(&bus);
+    let _ = read_packet(&bus);
+    let v3 = save(&dev);
+    let reader = StateReader::new(&v3).unwrap();
+    let (_, _, body) = reader.load_raw("atecc").unwrap();
+    // v2 wrote everything but the tail: two flagged 32-byte keys and a slot.
+    let tail = {
+        let mut out = Vec::new();
+        let mut shape = MachineShape::new();
+        shape.add_device("t", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        let mut chunk = w.chunk("t", CLASS_NAME, STATE_VERSION).unwrap();
+        Tail::default().write(&mut chunk).unwrap();
+        out.resize(chunk.len(), 0);
+        out
+    };
+    let mut shape = MachineShape::new();
+    shape.add_device("atecc", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    w.raw_chunk("atecc", CLASS_NAME, 2, &body[..body.len() - tail.len()])
+        .unwrap();
+    let v2 = w.to_vec().unwrap();
+
+    let mut steps = Migrations::new();
+    migrations(&mut steps).unwrap();
+    let (other, _) = provisioned();
+    let reader = StateReader::new(&v2).unwrap();
+    let chunk = reader
+        .load("atecc", CLASS_NAME, STATE_VERSION, &steps)
+        .unwrap();
+    assert!(chunk.migrated());
+    Device::load(&other, &mut chunk.reader()).unwrap();
+    assert_eq!(save(&other), v3);
 }
