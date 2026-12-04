@@ -17,15 +17,15 @@
 //! | --- | --- | --- |
 //! | `0x00` | `ISR` | `ADRDY` 0, `EOSMP` 1, `EOC` 2, `EOS` 3 are set by the model; all eleven flags (bits 10:0) are write-one-to-clear |
 //! | `0x04` | `IER` | bits 10:0; the interrupt is `ISR & IER` |
-//! | `0x08` | `CR` | `ADEN`, `ADDIS`, `ADSTART`, `ADSTP`, `ADCAL` act; `ADVREGEN`, `DEEPPWD`, `ADCALDIF` are stored; `JADSTART`, `JADSTP` are ignored |
-//! | `0x0C` | `CFGR` | `CONT` 13 acts; the rest is stored |
+//! | `0x08` | `CR` | `ADEN`, `ADDIS`, `ADSTART`, `ADSTP`, `ADCAL` act; `ADVREGEN`, `DEEPPWD`, `ADCALDIF` are stored, and writing `DEEPPWD` = 1 clears `ADVREGEN`; `JADSTART`, `JADSTP` are ignored |
+//! | `0x0C` | `CFGR` | `CONT` 13, `ALIGN` 5 and `RES` 4:3 act; the rest is stored |
 //! | `0x10` | `CFGR2` | `ROVSE` 0, `OVSR` 4:2, `OVSS` 8:5 act; the rest is stored |
 //! | `0x14`, `0x18` | `SMPR1`, `SMPR2` | stored |
 //! | `0x20`–`0x28` | `TR1`–`TR3` | stored |
 //! | `0x30`–`0x3C` | `SQR1`–`SQR4` | `L` and `SQ1`…`SQ16` choose what is converted |
 //! | `0x40` | `DR` | the result, sixteen bits; a read clears `EOC` |
 //! | `0x4C` | `JSQR` | stored |
-//! | `0x60`–`0x6C` | `OFR1`–`OFR4` | stored; no offset is subtracted |
+//! | `0x60`–`0x6C` | `OFR1`–`OFR4` | `OFFSET_EN` 31, `OFFSET_CH` 30:26 and `OFFSET` 11:0 act on regular conversions |
 //! | `0x80`–`0x8C` | `JDR1`–`JDR4` | read zero |
 //! | `0xA0`, `0xA4` | `AWD2CR`, `AWD3CR` | stored |
 //! | `0xB0` | `DIFSEL` | stored |
@@ -100,9 +100,15 @@
 //! - A channel past the end of its list reads `default-mv`, and with that
 //!   unset half of `vdda-mv`: mid-scale, `0x800`.
 //!
-//! With `CFGR2.ROVSE` set the result goes through the oversampler: the sum
-//! of 2^(`OVSR` + 1) conversions — all equal here — shifted right by `OVSS`
-//! and truncated to `DR`'s sixteen bits.
+//! `CFGR.RES` keeps the top 12, 10, 8 or 6 of those bits. With
+//! `CFGR2.ROVSE` set the result goes through the oversampler: the sum of
+//! 2^(`OVSR` + 1) conversions at that resolution — all equal here — shifted
+//! right by `OVSS` and truncated to `DR`'s sixteen bits, always
+//! right-aligned and with no offset. Otherwise the first `OFRy` enabled for
+//! the channel is subtracted, on the twelve-bit scale, and the result is
+//! signed; and `CFGR.ALIGN` left-aligns the data on the half-word (on the
+//! byte at six bits), the sign in bit 15. RM0351 Rev 11 §18.4.26, Table 114
+//! and Figures 96–99 are the layouts.
 //!
 //! A machine file writes:
 //!
@@ -135,8 +141,6 @@
 //!
 //! - **Injected conversions.** `JADSTART` and `JADSTP` read back zero and
 //!   start nothing; `JSQR` is stored; `JDR1`–`JDR4` read zero.
-//! - **Resolution, alignment and offsets.** `CFGR.RES`, `CFGR.ALIGN` and
-//!   `OFRx` are stored: the result is always twelve bits, right-aligned.
 //! - **Differential inputs** (`DIFSEL`), **the analog watchdogs** (`AWD1`–
 //!   `AWD3` never set), **external triggers** (`EXTEN`: a conversion starts
 //!   on `ADSTART` whatever the trigger configuration), **discontinuous
@@ -146,11 +150,48 @@
 //!   channels read what the lists say, like any other.
 //! - **Sampling and conversion time**, as above, and so **overrun**.
 //!
+//! # Against the reference manual
+//!
+//! Cross-checked against ST **RM0351 Rev 11**, chapter 18. These agree:
+//! every reset value in §18.7 and Table 124 (`CR` `0x2000_0000`, `CFGR`
+//! `0x8000_0000`, `TR1` `0x0FFF_0000`, `TR2`/`TR3` `0x00FF_0000`, the rest
+//! zero); the `ISR` flags, all `rc_w1`, with `EOC` also cleared by a read of
+//! `DR` (§18.7.1, §18.4.23) and `EOS` only by a write (§18.4.24); `ADCAL`
+//! clearing itself and filling `CALFACT_S` 6:0 or `CALFACT_D` 22:16 as
+//! `ADCALDIF` says (§18.4.8, §18.7.22); `ADEN` setting `ADRDY`, and `ADDIS`
+//! clearing `ADEN` but leaving `ADRDY`, which only software clears
+//! (§18.4.9); `ADSTP` clearing `ADSTART` and restarting the sequence from
+//! its first rank (§18.4.17); `SQR1.L` and the `SQ1`–`SQ16` positions
+//! (§18.7.11–§18.7.14); `CSR` as ADC1's flags in 10:0 and ADC2's in 26:16
+//! (§18.8.1); `CCR.VREFEN` at bit 22 gating VREFINT on ADC1's channel 0
+//! (§18.4.34, §18.8.2); the oversampler's ratio, shift and sixteen-bit
+//! truncation (§18.7.5, Table 118). The STM32L4+ manual, **RM0432 Rev 9**
+//! chapter 21, has the same reset values and the same VREFINT channel, with
+//! ADC1 alone on the L4R/L4S and ADC1 and ADC2 on the L4P/L4Q — `adcs = 1`
+//! or `2`.
+//!
+//! Where the model knowingly differs from the manual, on paths that work as
+//! they are:
+//!
+//! - **The oversampler truncates where the manual rounds.** §18.4.30 rounds
+//!   the shifted sum to nearest using the bits the shift drops (Table 118:
+//!   2x of `0xFFF` shifted by two is `0x0800`); here it is truncated, which
+//!   gives `0x07FF`. At most one count low, and only with `OVSS` non-zero.
+//! - **A hardware trigger does not hold `ADSTART`.** In single mode with a
+//!   hardware trigger selected, §18.4.15 leaves `ADSTART` set at `EOS` so
+//!   the next trigger converts again; here every conversion starts at the
+//!   `ADSTART` write, so `ADSTART` clears at `EOS` whatever `EXTEN` says.
+//! - **Continuous mode is paced by the reader.** §18.4.14 restarts the
+//!   sequence immediately and §18.4.26 raises `OVR` when a result is not
+//!   read in time; here the next conversion completes at the read of `DR`,
+//!   so `OVR` never sets.
+//!
 //! # Sources
 //!
 //! ST **RM0351** (the STM32L47x/L48x/L49x/L4Ax reference manual), the ADC
 //! chapter, for the enable, calibration and conversion sequences, the flag
-//! and self-clearing-bit behaviour, the oversampler and the reset values. ST
+//! and self-clearing-bit behaviour, the oversampler, the data layouts and
+//! the reset values. ST
 //! CMSIS `stm32l476xx.h` (cmsis-device-l4 v1.7.5, Apache-2.0) for the
 //! offsets, the field positions, the interrupt numbers and the RCC bits. ST
 //! **DS10198** (the STM32L476xx data sheet) for VREFINT's typical value. No
@@ -285,6 +326,18 @@ const TR23_RESET: u32 = 0x00ff_0000;
 
 /// `CFGR.CONT`, bit 13: continuous conversion.
 const CFGR_CONT: u32 = 1 << 13;
+/// `CFGR.ALIGN`, bit 5: left-aligned data.
+const CFGR_ALIGN: u32 = 1 << 5;
+/// `CFGR.RES`, bits 4:3: 12, 10, 8 or 6 bits, two fewer per step.
+const CFGR_RES_SHIFT: u32 = 3;
+const CFGR_RES_MASK: u32 = 0x3;
+
+/// `OFRy.OFFSET_EN`, bit 31.
+const OFR_EN: u32 = 1 << 31;
+/// `OFRy.OFFSET_CH`, bits 30:26.
+const OFR_CH_SHIFT: u32 = 26;
+/// `OFRy.OFFSET`, bits 11:0: subtracted from the data as a twelve-bit value.
+const OFR_OFFSET_MASK: u32 = 0xfff;
 
 /// `CFGR2.ROVSE`, bit 0: oversample regular conversions.
 const CFGR2_ROVSE: u32 = 1 << 0;
@@ -450,15 +503,56 @@ impl Adc {
         (self.sqr[(field / 5) as usize] >> (SQ_STRIDE * (field % 5))) & SQ_MASK
     }
 
-    /// A raw twelve-bit conversion as `DR` presents it: through the
-    /// oversampler when that is on, and cut to `DR`'s sixteen bits.
-    const fn result(&self, raw: u32) -> u32 {
-        if self.cfgr2 & CFGR2_ROVSE == 0 {
-            return raw;
+    /// A raw twelve-bit conversion of `channel` as `DR` presents it.
+    ///
+    /// RM0351 Rev 11 §18.4.22, §18.4.26 and §18.4.30: `CFGR.RES` drops two
+    /// low bits per step; the oversampler accumulates those reduced values,
+    /// ignores `ALIGN` and the offsets, and cuts the sum to `DR`'s sixteen
+    /// bits; otherwise the first `OFRy` enabled for the channel is subtracted
+    /// (on the twelve-bit scale, Table 114) and the result is signed, and
+    /// `ALIGN` places the data as Figures 96–99 draw. At the reset values —
+    /// twelve bits, right-aligned, no offset — this is `raw` unchanged.
+    fn result(&self, raw: u32, channel: u32) -> u32 {
+        // How many low bits the resolution drops: 0, 2, 4 or 6.
+        let dropped = 2 * ((self.cfgr >> CFGR_RES_SHIFT) & CFGR_RES_MASK);
+        let data = raw >> dropped;
+        if self.cfgr2 & CFGR2_ROVSE != 0 {
+            let ratio = 2u32 << ((self.cfgr2 >> CFGR2_OVSR_SHIFT) & CFGR2_OVSR_MASK);
+            let shift = (self.cfgr2 >> CFGR2_OVSS_SHIFT) & CFGR2_OVSS_MASK;
+            return ((data * ratio) >> shift) & DR_MASK;
         }
-        let ratio = 2u32 << ((self.cfgr2 >> CFGR2_OVSR_SHIFT) & CFGR2_OVSR_MASK);
-        let shift = (self.cfgr2 >> CFGR2_OVSS_SHIFT) & CFGR2_OVSS_MASK;
-        ((raw * ratio) >> shift) & DR_MASK
+        let left = self.cfgr & CFGR_ALIGN != 0;
+        // "If several offsets point to the same channel, only the offset
+        // with the lowest y value is considered" (§18.7.17).
+        let offset = self
+            .ofr
+            .iter()
+            .find(|ofr| **ofr & OFR_EN != 0 && (**ofr >> OFR_CH_SHIFT) & SQ_MASK == channel);
+        let Some(ofr) = offset else {
+            // Unsigned (Figures 96 and 98).
+            return if !left {
+                data
+            } else if dropped == 6 {
+                // Six bits are left-aligned on the byte, not the half-word.
+                (data << 2) & DR_MASK
+            } else {
+                (data << (4 + dropped)) & DR_MASK
+            };
+        };
+        // Signed (Figures 97 and 99): the subtraction is on the twelve-bit
+        // scale, and the difference keeps the resolution's bits. Both
+        // operands are under 2^12, so neither cast can wrap.
+        let diff = ((data << dropped) as i32 - (ofr & OFR_OFFSET_MASK) as i32) >> dropped;
+        let placed = if !left {
+            diff
+        } else if dropped == 6 {
+            // One bit up, the sign extended above it.
+            diff << 1
+        } else {
+            // The sign in bit 15 and the data under it.
+            diff << (3 + dropped)
+        };
+        placed.cast_unsigned() & DR_MASK
     }
 
     /// Whether this ADC's interrupt is asserted.
@@ -535,8 +629,9 @@ impl Registers {
     fn convert(&self, state: &mut State, i: usize) {
         let ccr = state.ccr;
         let adc = &mut state.adc[i];
-        let raw = self.config.sample(i, adc.channel(adc.rank), ccr);
-        adc.dr = adc.result(raw);
+        let channel = adc.channel(adc.rank);
+        let raw = self.config.sample(i, channel, ccr);
+        adc.dr = adc.result(raw, channel);
         adc.isr |= ISR_EOSMP | ISR_EOC;
         if adc.rank >= adc.last_rank() {
             adc.isr |= ISR_EOS;
@@ -572,6 +667,11 @@ impl Registers {
     fn write_cr(&self, state: &mut State, i: usize, value: u32) {
         let adc = &mut state.adc[i];
         adc.cr = (adc.cr & !CR_STORED) | (value & CR_STORED);
+        if value & CR_DEEPPWD != 0 {
+            // RM0351 Rev 11 §18.4.6: writing `DEEPPWD` = 1 switches the
+            // regulator off and clears `ADVREGEN` with it.
+            adc.cr &= !CR_ADVREGEN;
+        }
         if value & CR_ADCAL != 0 {
             // The calibration runs and finishes: `ADCAL` is never seen set,
             // and the factor for the input mode asked for is in `CALFACT`.
@@ -1452,6 +1552,82 @@ mod tests {
         // With `ROVSE` clear the ratio and shift mean nothing.
         write(&d, R_CFGR2, rovse(7, 3) & !CFGR2_ROVSE);
         assert_eq!(convert(&d, 0, 14), 2662);
+    }
+
+    /// `CFGR` with `RES` = `res` and `ALIGN` as given.
+    fn cfgr(res: u32, left: bool) -> u32 {
+        CFGR_RESET | (res << CFGR_RES_SHIFT) | if left { CFGR_ALIGN } else { 0 }
+    }
+
+    #[test]
+    fn resolution_and_alignment_follow_figures_96_and_98() {
+        // 1.95 V of 3.0 V is 0xA66 at twelve bits.
+        let d = adc();
+        enable(&d, 0);
+        for (res, right, left) in [
+            (0, 0x0a66, 0xa660),
+            (1, 0x0299, 0xa640),
+            (2, 0x00a6, 0xa600),
+            // Six bits left-align on the byte (Figure 98).
+            (3, 0x0029, 0x00a4),
+        ] {
+            write(&d, R_CFGR, cfgr(res, false));
+            assert_eq!(convert(&d, 0, 14), right, "RES {res}, right");
+            write(&d, R_CFGR, cfgr(res, true));
+            assert_eq!(convert(&d, 0, 14), left, "RES {res}, left");
+        }
+        // The oversampler sums the reduced values and ignores `ALIGN`
+        // (§18.4.30): four ten-bit 0x299s, unshifted.
+        write(&d, R_CFGR, cfgr(1, true));
+        write(&d, R_CFGR2, CFGR2_ROVSE | (1 << CFGR2_OVSR_SHIFT));
+        assert_eq!(convert(&d, 0, 14), 0x299 * 4);
+    }
+
+    #[test]
+    fn an_offset_is_subtracted_signed_and_placed_as_figures_97_and_99_draw() {
+        let d = adc();
+        enable(&d, 0);
+        let ofr = |channel: u32, offset: u32| OFR_EN | (channel << OFR_CH_SHIFT) | offset;
+        // An offset for another channel, or one not enabled, does nothing.
+        write(&d, R_OFR1, ofr(5, 0x100));
+        write(&d, R_OFR2, (14 << OFR_CH_SHIFT) | 0x100);
+        assert_eq!(convert(&d, 0, 14), 0x0a66);
+        // The lowest enabled `OFRy` for the channel wins (§18.7.17).
+        write(&d, R_OFR3, ofr(14, 0x100));
+        write(&d, R_OFR4, ofr(14, 0x200));
+        assert_eq!(convert(&d, 0, 14), 0x0966);
+        // Past zero the result is negative, sign-extended to sixteen bits.
+        write(&d, R_OFR3, ofr(14, 0xb00));
+        assert_eq!(convert(&d, 0, 14), 0xff66, "-0x9A, right-aligned");
+        write(&d, R_CFGR, cfgr(0, true));
+        assert_eq!(convert(&d, 0, 14), 0xfb30, "-0x9A, the sign in bit 15");
+        // Eight bits: (0xA60 - 0x100) >> 4.
+        write(&d, R_OFR3, ofr(14, 0x100));
+        write(&d, R_CFGR, cfgr(2, false));
+        assert_eq!(convert(&d, 0, 14), 0x0096);
+        write(&d, R_CFGR, cfgr(2, true));
+        assert_eq!(convert(&d, 0, 14), 0x4b00);
+        // Six bits: (0xA40 - 0xB00) >> 6 is -3.
+        write(&d, R_OFR3, ofr(14, 0xb00));
+        write(&d, R_CFGR, cfgr(3, false));
+        assert_eq!(convert(&d, 0, 14), 0xfffd);
+        write(&d, R_CFGR, cfgr(3, true));
+        assert_eq!(convert(&d, 0, 14), 0xfffa);
+        // The oversampler ignores offsets (§18.4.26): one 0x29, doubled.
+        write(&d, R_CFGR2, CFGR2_ROVSE);
+        assert_eq!(convert(&d, 0, 14), 0x29 * 2);
+    }
+
+    #[test]
+    fn writing_deeppwd_clears_advregen() {
+        let d = adc();
+        write(&d, R_CR, CR_ADVREGEN);
+        assert_eq!(read(&d, R_CR), CR_ADVREGEN);
+        // RM0351 §18.4.6: back into deep power-down, regulator off.
+        write(&d, R_CR, CR_DEEPPWD | CR_ADVREGEN);
+        assert_eq!(read(&d, R_CR), CR_DEEPPWD);
+        write(&d, R_CR, CR_ADVREGEN);
+        assert_eq!(read(&d, R_CR), CR_ADVREGEN, "and out of it again");
     }
 
     #[test]
