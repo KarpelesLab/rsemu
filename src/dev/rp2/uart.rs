@@ -76,8 +76,11 @@
 //!   below the level again.
 //!
 //! **The TX waveform, when somebody is watching.** The transmitter keeps
-//!   time whether or not anybody looks (below, "Time"), but a TX pin nobody
-//!   watches at bit level shows the idle level and costs nothing. While a
+//!   time whether or not anybody looks (below, "Time"), and a TX pin nobody
+//!   watches costs nothing: a read of `GPIO_IN` or the pin's `STATUS` asks
+//!   for the frame's level at the instant of the read, and `INTR`'s raw edge
+//!   bits have every edge a frame made ([`pins`](super::pins),
+//!   "Waveforms"). While a
 //!   TX pin is *observed* — a wire on it (a jumper to another pin), an
 //!   enabled GPIO interrupt, a PIO state machine that samples it; see
 //!   [`pins`](super::pins), "Waveforms" — the frame in the shift register is
@@ -921,6 +924,9 @@ struct Interposer {
     lazy: LazyLink,
     /// A scheduler handle is attached: an access is placed with it.
     scheduled: AtomicBool,
+    /// The TX pins were last reported as carrying a frame
+    /// ([`PinBank::set_live`]).
+    tx_live: AtomicBool,
 }
 
 impl fmt::Debug for Interposer {
@@ -1171,6 +1177,7 @@ impl Interposer {
         }
         // A frame just ended: the next starts at its end.
         let mut chained = false;
+        let mut settled = 0u64;
         loop {
             let mut line = self.tap.line.lock();
             if let Some(byte) = line.owed {
@@ -1191,6 +1198,18 @@ impl Interposer {
                 let end = frame.end();
                 if end > now {
                     break;
+                }
+                if settled < end
+                    && self.tx_live.load(Ordering::Acquire)
+                    && let Some(pins) = pins
+                    && pins.bank.lazy_pins() & pins.tx_selected() != 0
+                {
+                    // About to be forgotten: the bank latches the edges it
+                    // made on a TX pin nobody observes first.
+                    settled = end;
+                    drop(line);
+                    pins.bank.settle_lazy(end);
+                    continue;
                 }
                 line.frame = None;
                 line.free_at = end;
@@ -1252,10 +1271,30 @@ impl Interposer {
             chained = false;
         }
         let queued = self.dev.tx_queued() != 0;
-        let line = self.tap.line.lock();
-        self.tap.mirror(&line);
-        self.tap.queued.store(queued, Ordering::Release);
+        {
+            let line = self.tap.line.lock();
+            self.tap.mirror(&line);
+            self.tap.queued.store(queued, Ordering::Release);
+        }
+        self.relive(pins);
         true
+    }
+
+    /// Tell the bank whether the TX pins carry a frame: a waveform, which a
+    /// read of a pin nobody observes asks after at its own instant. Called
+    /// with no lock held.
+    fn relive(&self, pins: Option<&Pins>) {
+        let live = self.tap.busy();
+        if self.tx_live.load(Ordering::Acquire) == live {
+            return;
+        }
+        let owned = if pins.is_none() { self.tap.pins() } else { None };
+        if let Some(pins) = pins.or(owned.as_deref()) {
+            self.tx_live.store(live, Ordering::Release);
+            let on = |mask: u64| if live { mask } else { 0 };
+            pins.bank.set_live(&pins.main, pins.tx[0], on(pins.tx[0]));
+            pins.bank.set_live(&pins.aux, pins.tx[1], on(pins.tx[1]));
+        }
     }
 
     /// A character's last stop bit has gone, at `at`. Returns `false` when
@@ -1745,6 +1784,18 @@ impl Interposer {
 
 impl PinWave for Interposer {
     fn wave(&self, tick: u64, asked: u64) -> Option<u64> {
+        self.wave_at(tick, asked, false)
+    }
+
+    fn wave_any(&self, tick: u64, asked: u64) -> Option<u64> {
+        self.wave_at(tick, asked, true)
+    }
+}
+
+impl Interposer {
+    /// [`PinWave::wave`], and with `any` the TX pin's next change whether
+    /// or not anybody watches it ([`PinWave::wave_any`]).
+    fn wave_at(&self, tick: u64, asked: u64, any: bool) -> Option<u64> {
         let pins = self.tap.pins()?;
         // The receive line keeps its time on the bank's clock too: nothing
         // on a pin changes at the middle of a stop bit, and it is still the
@@ -1769,7 +1820,7 @@ impl PinWave for Interposer {
         let out = if level { u64::MAX } else { 0 };
         pins.bank.present(&pins.main, pins.tx[0], out, u64::MAX);
         pins.bank.present(&pins.aux, pins.tx[1], out, u64::MAX);
-        match (next.filter(|_| pins.tx_watched()), rx) {
+        match (next.filter(|_| any || pins.tx_watched()), rx) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -2074,6 +2125,7 @@ impl Uart {
             next_event: AtomicU64::new(NEVER),
             lazy: LazyLink::new(),
             scheduled: AtomicBool::new(false),
+            tx_live: AtomicBool::new(false),
         });
         interposer.load_config();
         let region = Arc::new(Region::io(
@@ -2297,6 +2349,10 @@ impl Device for Uart {
         if let Some(pins) = self.interposer.tap.pins() {
             self.interposer.inputs(&pins, false);
         }
+        // Whether the TX pins carry a frame follows from the restored line.
+        let busy = self.interposer.tap.busy();
+        self.interposer.tx_live.store(!busy, Ordering::Release);
+        self.interposer.relive(None);
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {

@@ -8,6 +8,7 @@
 //
 //   GP2   PWM slice 1 A, 1 kHz
 //   GP18  SPI0 SCK, GP19 SPI0 TX, 100 kHz, mode 0
+//   GP4   UART1 TX, 115200 baud
 //
 // Everything is on UART0; the last line is `done`.
 
@@ -18,6 +19,7 @@
 #include "hardware/pwm.h"
 #include "hardware/spi.h"
 #include "hardware/structs/io_bank0.h"
+#include "hardware/uart.h"
 #include "pico/stdlib.h"
 
 #define PWM_PIN 2
@@ -126,12 +128,39 @@ static void spi_pins(void) {
     printf("spi intr sck=%lx\n", (unsigned long)edges(SCK_PIN));
 }
 
+#define UART_TX_PIN 4
+
+static void uart_pin(void) {
+    uart_init(uart1, 115200);
+    gpio_set_function(UART_TX_PIN, GPIO_FUNC_UART);
+    // 0x55 is 0 1010101 0 1 on the line, LSB first: ten transitions from
+    // idle and back.
+    uart_get_hw(uart1)->dr = 0x55;
+    bool was = true;
+    uint transitions = 0;
+    bool busy;
+    do {
+        busy = uart_get_hw(uart1)->fr & UART_UARTFR_BUSY_BITS;
+        bool level = gpio_get(UART_TX_PIN);
+        if (level != was) {
+            ++transitions;
+            was = level;
+        }
+    } while (busy);
+    printf("uart poll transitions=%u\n", transitions);
+    ack(UART_TX_PIN);
+    uart_get_hw(uart1)->dr = 0x0f;
+    uart_tx_wait_blocking(uart1);
+    printf("uart intr tx=%lx\n", (unsigned long)edges(UART_TX_PIN));
+}
+
 int main(void) {
     stdio_init_all();
     printf("pin waves\n");
     raw_latch();
     pio_exec();
     spi_pins();
+    uart_pin();
     printf("done\n");
     for (;;)
         sleep_ms(1000);

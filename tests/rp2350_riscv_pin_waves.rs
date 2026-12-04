@@ -24,7 +24,9 @@
 //!   which agrees with `gpio_get` beside it;
 //! * an SPI master's SCK and TX pins polled through `gpio_get_all` while a
 //!   byte goes out show its sixteen clock edges and its bits, and an
-//!   unpolled byte leaves its clock's edges in `INTR`.
+//!   unpolled byte leaves its clock's edges in `INTR`;
+//! * a UART's TX pin polled while a character goes out shows its frame, and
+//!   an unpolled character leaves its edges in `INTR`.
 //!
 //! Neither the ROM nor the built fixture is in this repository; the test
 //! runs when `RSEMU_RP2350_DIR` names the directory
@@ -142,4 +144,9 @@ fn software_reads_the_waveforms_nobody_observes() {
     assert_eq!(field(spi, "transitions", 10), 16);
     assert_eq!(field(spi, "bits", 16), 0xa5);
     assert_eq!(field(line("spi intr "), "sck", 16), 3);
+
+    // A UART's TX pin polled through a character, and the latch after one
+    // nobody polled.
+    assert_eq!(field(line("uart poll "), "transitions", 10), 10);
+    assert_eq!(field(line("uart intr "), "tx", 16), 3);
 }
