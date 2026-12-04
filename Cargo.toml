@@ -303,6 +303,7 @@ full = [
     "machine-stm32wb35",
     "machine-stm32l476",
     "machine-stm32c011",
+    "machine-stm32f205",
     "dev-rp2350",
     "machine-rp2350a",
     "machine-rp2350a-riscv",
@@ -2983,6 +2984,44 @@ machine-stm32c011 = [
     "dev-stm32-crc",
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",
+]
+
+# The STM32F205 board (machines/stm32f205.machine): an STM32F205RE -- the F4's
+# predecessor, a Cortex-M3 at up to 120 MHz with no FPU and no DSP extension,
+# 512 KiB of flash, 112 + 16 KiB of SRAM and 4 KiB of backup SRAM -- with
+# USART2 on the terminal. It boots on the 16 MHz HSI through the alias at
+# zero, RCC (`variant = "f2"`) gates every peripheral clock and re-rates the
+# tree up to the part's 120 MHz, and DBGMCU_IDCODE reads 0x411. The class of
+# MCU in the Trezor Model One and OneKey's Classic line, so it carries what
+# those boards need: USB OTG FS as a device and SPI1 for an OLED. Written from
+# ST RM0033 and DS6329 with ST's Apache-2.0 CMSIS header;
+# docs/platforms/stm32f205.md has the account. Every feature below names a
+# class the board file instantiates. Adds no dependencies.
+machine-stm32f205 = [
+    # A Cortex-M3: `part = "cortex-m3"`, ARMv7-M with no DSP extension and no
+    # FPU, so `cpu-arm-v7m-fp` is deliberately not here.
+    "cpu-arm-v7m",
+    "dev-stm32",
+    "dev-stm32-rcc",
+    "dev-stm32-pwr",
+    "dev-stm32-flash",
+    "dev-stm32-exti",
+    "dev-stm32-tim",
+    "dev-stm32-wdg",
+    "dev-stm32-dbgmcu",
+    "dev-stm32-crc",
+    "dev-stm32-rng",
+    "dev-stm32-rtc",
+    "dev-stm32-dma",
+    # I2C1-3 (the v1 block) and SPI1-3, placed with nothing on their buses.
+    "dev-stm32-i2c",
+    "dev-stm32-spi",
+    # SDIO, with an empty card slot until a host opens it.
+    "dev-stm32-sdio",
+    # The USB OTG FS: `usb.dwc2` with `variant = "f4"`, the F2/F4 instance.
+    # It brings `bus-usb`; the device half is on the named bus `usb` once
+    # firmware connects it.
+    "dev-usb-dwc2",
 ]
 
 # The Raspberry Pi RP2350's own blocks (src/dev/rp2): the `rp.*` classes --

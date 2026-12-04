@@ -1,0 +1,655 @@
+# stm32f205 — an STMicroelectronics STM32F205RET6.
+#
+#   rsemu run stm32f205 --media firmware=app.bin
+#
+# The STM32F2 is the F4's predecessor: a **Cortex-M3** at up to 120 MHz with
+# no FPU and no DSP extension, on the same peripheral generation — DMA
+# streams, SDIO, OTG FS, the F4-style flash interface and RCC. The part here
+# is the F205RE: LQFP64, 512 KiB of flash, 112 + 16 KiB of SRAM and 4 KiB of
+# backup SRAM. It is the class of MCU in the Trezor Model One and OneKey's
+# Classic line, which is why it exists: a board built on it needs USB OTG FS
+# as a device and an SPI to drive an SSD1306-class OLED, and both are here,
+# with nothing yet attached to the SPI bus.
+#
+# It boots on the 16 MHz HSI through the alias at zero, and `st.rcc`
+# re-rates the clock tree as firmware programs it, as on `stm32l476`;
+# `machines/stm32f407.machine` has the long account of how an M-profile
+# interrupt is wired, and why a DMA request is a `wire` too.
+#
+# Sources. ST **RM0033** Rev 10 (the STM32F205/207/215/217 reference manual)
+# for the memory map (§2.3, Table 1), the flash organisation and its
+# wait-state table (§2.3.3, Table 2; §2.3.4, Table 3), the clock tree and
+# its ceilings (§5.2), every RCC and PWR reset value (§5.3, §4.4), the GPIO reset values
+# (§6.4), the vector table (§8.1.3, Table 20) and the SysTick calibration
+# value (§8.1.2), the EXTI lines (§8.2.5), the DMA request map (§9.3.3,
+# Tables 22 and 23), the timers' trigger matrix (Tables 56 and 60), the
+# DBGMCU_IDCODE (§32.6.1) and the electronic signature (§33). ST **DS6329**
+# Rev 18 (the STM32F205xx datasheet), Table 2, for what an F205RE carries:
+# "512" Kbytes of flash, "(112+16)" Kbytes of SRAM, 4 Kbytes of backup SRAM,
+# the RNG, 3 SPI, 3 I2C, 4 USART + 2 UART, OTG FS and HS, SDIO, 51 GPIOs, and
+# "Maximum CPU frequency 120 MHz". ST's CMSIS device header `stm32f205xx.h`
+# (cmsis-device-f2, Apache-2.0) for every base address, `IRQn_Type` and
+# `RCC_*ENR_*EN_Pos` below, each checked against the manual. No emulator
+# source of any licence was consulted (ROADMAP.md §1).
+#
+# ---------------------------------------------------------------------------
+# What makes it an F2 and not an F4
+# ---------------------------------------------------------------------------
+#
+# * **The core.** `part = "cortex-m3"`: ARMv7-M without the DSP extension
+#   and with no floating-point unit, so `CPACR.CP10`/`CP11` are RAZ/WI and a
+#   `VMOV` is a UsageFault with `UFSR.NOCP`, whatever firmware wrote to
+#   `CPACR` first. The `CPUID` is r2p0's, `0x412FC230` — RM0033 §32 and the
+#   header's `__CM3_REV 0x0200` — and SysTick's calibration is "fixed to
+#   15000" (§8.1.2).
+# * **The vector table** has 81 entries, `WWDG_IRQn` 0 to `RNG_IRQn` 80, and
+#   no `FPU_IRQn` (81 on an F4): there is no FPU to raise one.
+# * **No CCM RAM.** Nothing answers at 0x10000000, and RCC_AHB1ENR resets to
+#   zero rather than with the F4's `CCMDATARAMEN` set (`st.rcc`
+#   `variant = "f2"`).
+# * **No voltage scaling.** PWR_CR resets to zero and has no `VOS`; PWR_CSR
+#   has no `VOSRDY` (`st.pwr` `variant = "f2"`).
+# * **IDCODE `0x411`** at DBGMCU_IDCODE (RM0033 §32.6.1, "The device ID is
+#   0x411").
+# * **The flash wait states and the 120 MHz ceiling.** RM0033 Table 3, at
+#   2.7–3.6 V: 0 WS to 30 MHz, 1 WS to 60, 2 WS to 90, 3 WS to 120 — where
+#   an F4 reaches 168 MHz at 5 WS. HCLK's ceiling is 120 MHz, APB2's 60 and
+#   APB1's 30 (§5.2). `FLASH_ACR.LATENCY` is stored and read back, which is
+#   what firmware checks, and costs no time here on any family; and a PLL
+#   programmed past the ceiling runs at what the registers say, as an
+#   out-of-specification part would. Neither is refused: the ceiling is the
+#   firmware's to respect.
+# * **Crypto.** An F205 has the RNG; the CRYP and HASH processors are the
+#   F215/F217's, and on an F205 their addresses (0x50060000, 0x50060400)
+#   answer nothing.
+#
+# ---------------------------------------------------------------------------
+# What is not here
+# ---------------------------------------------------------------------------
+#
+# ADC1–3, DAC, CAN1/2 and the USB OTG HS have no class here and are not
+# mapped: an access to their addresses is a BusFault. (`usb.dwc2` is the
+# OTG core; the HS instance, behind its ULPI or its internal FS PHY, is left
+# for a board that needs it.) The FSMC is not bonded out on an LQFP64
+# (DS6329 Table 2: "No"). The system memory (ST's bootloader at 0x1FFF0000)
+# is not present. I2C1–3 and SPI1–3 are placed with nothing on their buses,
+# SDIO with an empty card slot. The RTC is `st.rtc`, whose register file is
+# the F4's: an F2's RTC lacks `SSR`, `SHIFTR`, `CALR` and the alarm
+# sub-second registers, and here they answer anyway. The backup SRAM is plain
+# RAM: `BKPSRAMEN` and `DBP` do not gate it and `PWR_CSR.BRE` does not keep
+# it through a power loss.
+
+machine "stm32f205" {
+  param console = "console"     # USART2
+  param flash   = 512K          # DS6329 Table 2: the "E" in F205RE
+  param seed    = 1
+  # The DBGMCU_IDCODE revision: RM0033 §32.6.1 lists 0x1000 (A), 0x1001
+  # (Z), 0x2000 (B), 0x2001 (Y), 0x2003 (X) and 0x200F (V). A board that
+  # knows its silicon overrides it.
+  param rev-id  = 0x2001
+  # SDIO's card slot. Empty unless a host opens it.
+  param sd-slot = "sd0"
+
+  # The memory map: the `xxx_BASE` definitions of stm32f205xx.h.
+  param flash-base  = 0x08000000
+  param sram1-base  = 0x20000000   # SRAM1, 112 KiB
+  param sram2-base  = 0x2001C000   # SRAM2, 16 KiB, abutting SRAM1
+  param apb1-base   = 0x40000000
+  param apb2-base   = 0x40010000
+  param ahb1-base   = 0x40020000
+  param ahb2-base   = 0x50000000
+  param dbgmcu-base = 0xE0042000
+
+  # The reference crystal. 8 MHz is `HSE_VALUE` in ST's F2 HAL
+  # configuration template and what a 120 MHz configuration divides by M = 8;
+  # `st.rcc`'s `hse` below has to agree with it. The HSI's 16 MHz is hse * 2,
+  # an exact ratio (docs/techniques/clock-control.md, "It does not reparent").
+  osc hse = 8000000 Hz
+  osc lsi = 32000 Hz
+  osc lse = 32768 Hz
+  # One tick of a USART's domain is one character time: 115200 baud, 10
+  # bits a character. The baud rate the firmware programs is not modelled.
+  osc uartclk = 11520 Hz
+
+  # The clock tree RCC drives, at its reset values: SYSCLK on the HSI at
+  # 16 MHz, every prescaler at /1 (RM0033 §5.3.3). RCC re-rates these.
+  object sysclk  "clock" { clock = hse * 2 }
+  object hclk    "clock" { clock = sysclk }
+  object pclk1   "clock" { clock = hclk }
+  object pclk2   "clock" { clock = hclk }
+  object timclk1 "clock" { clock = pclk1 }
+  object timclk2 "clock" { clock = pclk2 }
+
+  space mem { width = 32 }
+
+  # `__NVIC_PRIO_BITS` is 4, `__MPU_PRESENT` 1, and there is no
+  # `__FPU_PRESENT`: a Cortex-M3 r2p0.
+  object cpu "cpu.arm.v7m" {
+    clock         = hclk
+    space         = mem
+    part          = "cortex-m3"
+    priority-bits = 4
+    cpuid         = 0x412fc230
+    syst-calib    = 15000
+  }
+
+  # The flash interface is RM0090's F405/407 one register for register —
+  # `ACR`, `KEYR`, `OPTKEYR`, `SR`, `CR`, `OPTCR`, the header's
+  # `FLASH_TypeDef`; RM0033 §2.3.4 gives `ACR` and defers the rest to ST's
+  # PM0059, which was not consulted — with the same sector layout: 4 × 16
+  # KiB, 64 KiB, then 128 KiB sectors, sectors 0–7 on a 512 KiB part
+  # (§2.3.3, Table 2). `OPTCR1` is the F42x's and an F2 has none, so the map
+  # stops at `OPTCR`.
+  object eflash "st.flash" {
+    clock   = hclk
+    variant = "f4"
+    size    = flash
+    image   = "firmware"
+  }
+  object sram1   "ram" { size = 112K }
+  object sram2   "ram" { size = 16K }
+  object bkpsram "ram" { size = 4K }
+
+  object rcc "st.rcc" {
+    clock   = hse
+    variant = "f2"
+    hse     = 8000000
+    lsi     = 32000
+    lse     = 32768
+    sysclk  = "sysclk", hclk = "hclk"
+    pclk1   = "pclk1", pclk2 = "pclk2"
+    timclk1 = "timclk1", timclk2 = "timclk2"
+    # The reset controller: a cause resets the whole chip, not the core alone.
+    system-reset = true
+  }
+  object pwr "st.pwr" { clock = hse, variant = "f2" }
+
+  # MEM_MODE (RM0033 §7.2.1): 00 main flash, 01 system flash, 10 FSMC
+  # bank 1, 11 SRAM1. This board boots from main flash (BOOT0 = 0); there
+  # is no system-memory image and no FSMC, so those are 0 ("no such
+  # memory") and a fetch through them faults. Nine ports, A–I, for EXTICR.
+  object syscfg "st.syscfg" {
+    variant      = "f4"
+    ports        = 9
+    space        = mem
+    boot-size    = flash
+    boot-sources = [ flash-base, 0, 0, sram1-base ]
+  }
+  # Twenty-three lines (RM0033 §8.2.5): 0–15 the GPIO mux, 16 PVD, 17 RTC
+  # alarm, 18 OTG FS wake-up, 19 Ethernet wake-up, 20 OTG HS wake-up, 21
+  # RTC tamper and timestamp, 22 RTC wake-up.
+  object exti "st.exti" { lines = 23 }
+
+  # The factory signature: the 96-bit unique ID at `UID_BASE` 0x1FFF7A10
+  # and the flash size in KiB at `FLASHSIZE_BASE` 0x1FFF7A22 (RM0033 §33.1,
+  # §33.2) — the F4's offsets. The UID is drawn from `seed`.
+  object devinfo "st.devinfo" {
+    size = 0x14, flash-kb = 512, seed = seed
+    uid-offset = 0x0, flash-size-offset = 0x12
+  }
+  # The OTP area, `FLASH_OTP_BASE` 0x1FFF7800: "512 OTP (one-time
+  # programmable) bytes for user data" and "16 additional bytes used to
+  # lock the corresponding OTP data block" (RM0033 §2.3.3, Table 2: "0x1FFF
+  # 7800 - 0x1FFF 7A0F 528 bytes"), blank as a part leaves the factory.
+  # Read-only here: programming it is not modelled.
+  object otp "rom" { size = 528, fill = 0xff }
+  object dbgmcu "st.dbgmcu" { dev-id = 0x411, rev-id = rev-id }
+
+  # GPIO A–I: every port of the die. The LQFP64 bonds out PA0–15, PB0–15,
+  # PC0–15, PD2, PH0 and PH1 — DS6329's 51 I/Os; the rest are pads with
+  # nothing attached, and their registers answer. Reset values: RM0033
+  # §6.4.1, §6.4.3, §6.4.4 (the debug pins on PA13–15 and PB3–4).
+  object gpioa "st.gpio" { moder-reset = 0xa8000000, pupdr-reset = 0x64000000 }
+  object gpiob "st.gpio" { moder-reset = 0x00000280, ospeedr-reset = 0x000000c0, pupdr-reset = 0x00000100 }
+  object gpioc "st.gpio" { }
+  object gpiod "st.gpio" { }
+  object gpioe "st.gpio" { }
+  object gpiof "st.gpio" { }
+  object gpiog "st.gpio" { }
+  object gpioh "st.gpio" { }
+  object gpioi "st.gpio" { }
+
+  # USART2 is the console. The others open named ports of their own, which
+  # go nowhere unless a host connects them. `f4` is the SR/DR register file.
+  object usart1 "st.usart" { clock = uartclk, variant = "f4", port = "usart1" }
+  object usart2 "st.usart" { clock = uartclk, variant = "f4", port = console }
+  object usart3 "st.usart" { clock = uartclk, variant = "f4", port = "usart3" }
+  object uart4  "st.usart" { clock = uartclk, variant = "f4", port = "uart4" }
+  object uart5  "st.usart" { clock = uartclk, variant = "f4", port = "uart5" }
+  object usart6 "st.usart" { clock = uartclk, variant = "f4", port = "usart6" }
+
+  # Fourteen timers, as on an F4: TIM2 and TIM5 are the 32-bit ones, TIM1
+  # and TIM8 the advanced ones, TIM6/7 basic. "If the APB prescaler is 1,
+  # the timer clock frequencies are set to the same frequency as that of
+  # the APB domain …"; "Otherwise, they are set to twice (×2) the
+  # frequency" (RM0033 §5.2): that is
+  # `timclk1`/`timclk2`, which RCC drives.
+  object tim1  "st.tim" { clock = timclk2, variant = "advanced", channels = 4 }
+  object tim2  "st.tim" { clock = timclk1, variant = "general",  channels = 4, width = 32 }
+  object tim3  "st.tim" { clock = timclk1, variant = "general",  channels = 4 }
+  object tim4  "st.tim" { clock = timclk1, variant = "general",  channels = 4 }
+  object tim5  "st.tim" { clock = timclk1, variant = "general",  channels = 4, width = 32 }
+  object tim6  "st.tim" { clock = timclk1, variant = "basic" }
+  object tim7  "st.tim" { clock = timclk1, variant = "basic" }
+  object tim8  "st.tim" { clock = timclk2, variant = "advanced", channels = 4 }
+  object tim9  "st.tim" { clock = timclk2, variant = "general",  channels = 2 }
+  object tim10 "st.tim" { clock = timclk2, variant = "general",  channels = 1 }
+  object tim11 "st.tim" { clock = timclk2, variant = "general",  channels = 1 }
+  object tim12 "st.tim" { clock = timclk1, variant = "general",  channels = 2 }
+  object tim13 "st.tim" { clock = timclk1, variant = "general",  channels = 1 }
+  object tim14 "st.tim" { clock = timclk1, variant = "general",  channels = 1 }
+
+  # An F2's IWDG has no `WINR` (RM0033 §17.4: `KR`, `PR`, `RLR`, `SR`).
+  # `WWDG_CFR.WDGTB` is bits 8:7.
+  object iwdg "st.iwdg" { clock = lsi, window = false }
+  object wwdg "st.wwdg" { clock = pclk1, wdgtb-shift = 7 }
+  # The F4-generation CRC unit: `DR`, `IDR`, `CR.RESET`, polynomial fixed.
+  object crc  "st.crc"  { variant = "f4" }
+  # The RNG runs on PLL48CLK, "≤48 MHz" (RM0033 §5.2), held here as a
+  # fixed 48 MHz domain. Its numbers come from `seed`, not the host.
+  object rng  "st.rng"  { clock = hse * 6, seed = seed }
+  object rtc  "st.rtc"  { clock = lse, epoch = "2024-01-01T00:00:00" }
+
+  # I2C1–3 (the v1 block, CCR/TRISE) and SPI1–3 (the block with `CR1.DFF`
+  # and no FIFO): placed with nothing on their buses, so a driver
+  # initialises them and a transfer finds an empty bus, as on a bare board.
+  # SPI1 is the one a Trezor-style OLED hangs off (PA5 SCK, PA7 MOSI).
+  object i2c1 "st.i2c"    { clock = pclk1, link = "wired" }
+  object i2c2 "st.i2c"    { clock = pclk1, link = "wired" }
+  object i2c3 "st.i2c"    { clock = pclk1, link = "wired" }
+  object spi1 "stm32.spi" { clock = pclk2, variant = "f4", link = "wired" }
+  object spi2 "stm32.spi" { clock = pclk1, variant = "f4", link = "wired" }
+  object spi3 "stm32.spi" { clock = pclk1, variant = "f4", link = "wired" }
+
+  # The older SD host of the F2/F4 generation (RM0033 §26).
+  object sdio "stm32.sdio" { slot = sd-slot }
+
+  # DMA1/DMA2, eight streams of eight channels each. With no CCM there is
+  # no memory the core sees and the DMA does not, so they share `mem`.
+  object dma1 "st.dma" { clock = hclk, space = mem, variant = "stream" }
+  object dma2 "st.dma" { clock = hclk, space = mem, variant = "stream" }
+
+  # ---------------------------------------------------------------------
+  # USB OTG FS (RM0033 §29)
+  # ---------------------------------------------------------------------
+  # The part's instance of the core: "Up to 8 host channels" (§29.2.2), 3
+  # IN and 3 OUT endpoints beside EP0 — four bidirectional — and "a
+  # dedicated RAM of 1.25 Kbytes" (§29.2.1), 320 words. `OTG_FS_CID`'s
+  # "Reset value: 0x0000 1200" (§29.16.2). The `f4` variant is the F2/F4
+  # instance: `GCCFG` is storage and there is no V<sub>BUS</sub> sensing to
+  # model. It plugs its device half into port 0 of the named USB bus `usb`;
+  # a host, or a test, opens the same name to be the other end of the cable.
+  # Its clock is the 48 MHz PLL output, held fixed as RNG's is.
+  object otgfs "usb.dwc2" {
+    clock     = hse * 6
+    bus       = "usb"
+    variant   = "f4"
+    channels  = 8
+    endpoints = 4
+    fifo      = 320
+    cid       = 0x1200
+  }
+
+  # ---------------------------------------------------------------------
+  # The map
+  # ---------------------------------------------------------------------
+  map mem 0x00000000  size flash = syscfg.boot
+  map mem flash-base  size flash = eflash.array
+  map mem sram1-base  size 112K  = sram1
+  map mem sram2-base  size 16K   = sram2
+  map mem 0x1fff7800  size 528   = otp       # FLASH_OTP_BASE
+  map mem 0x1fff7a10  size 0x14  = devinfo   # UID_BASE
+
+  map mem apb1-base + 0x0000 size 0x64  = tim2
+  map mem apb1-base + 0x0400 size 0x64  = tim3
+  map mem apb1-base + 0x0800 size 0x64  = tim4
+  map mem apb1-base + 0x0c00 size 0x64  = tim5
+  map mem apb1-base + 0x1000 size 0x64  = tim6
+  map mem apb1-base + 0x1400 size 0x64  = tim7
+  map mem apb1-base + 0x1800 size 0x64  = tim12
+  map mem apb1-base + 0x1c00 size 0x64  = tim13
+  map mem apb1-base + 0x2000 size 0x64  = tim14
+  map mem apb1-base + 0x2800 size 0xa0  = rtc     # through BKP19R
+  map mem apb1-base + 0x2c00 size 0x0c  = wwdg
+  map mem apb1-base + 0x3000 size 0x10  = iwdg
+  map mem apb1-base + 0x3800 size 0x400 = spi2
+  map mem apb1-base + 0x3c00 size 0x400 = spi3
+  map mem apb1-base + 0x4400 size 0x1c  = usart2
+  map mem apb1-base + 0x4800 size 0x1c  = usart3
+  map mem apb1-base + 0x4c00 size 0x1c  = uart4
+  map mem apb1-base + 0x5000 size 0x1c  = uart5
+  map mem apb1-base + 0x5400 size 0x24  = i2c1
+  map mem apb1-base + 0x5800 size 0x24  = i2c2
+  map mem apb1-base + 0x5c00 size 0x24  = i2c3
+  map mem apb1-base + 0x7000 size 0x08  = pwr
+  map mem apb2-base + 0x0000 size 0x64  = tim1
+  map mem apb2-base + 0x0400 size 0x64  = tim8
+  map mem apb2-base + 0x1000 size 0x1c  = usart1
+  map mem apb2-base + 0x1400 size 0x1c  = usart6
+  map mem apb2-base + 0x2c00 size 0x400 = sdio
+  map mem apb2-base + 0x3000 size 0x400 = spi1
+  map mem apb2-base + 0x3800 size 0x24  = syscfg
+  map mem apb2-base + 0x3c00 size 0x18  = exti
+  map mem apb2-base + 0x4000 size 0x64  = tim9
+  map mem apb2-base + 0x4400 size 0x64  = tim10
+  map mem apb2-base + 0x4800 size 0x64  = tim11
+  map mem ahb1-base + 0x0000 size 0x28  = gpioa
+  map mem ahb1-base + 0x0400 size 0x28  = gpiob
+  map mem ahb1-base + 0x0800 size 0x28  = gpioc
+  map mem ahb1-base + 0x0c00 size 0x28  = gpiod
+  map mem ahb1-base + 0x1000 size 0x28  = gpioe
+  map mem ahb1-base + 0x1400 size 0x28  = gpiof
+  map mem ahb1-base + 0x1800 size 0x28  = gpiog
+  map mem ahb1-base + 0x1c00 size 0x28  = gpioh
+  map mem ahb1-base + 0x2000 size 0x28  = gpioi
+  map mem ahb1-base + 0x3000 size 0x0c  = crc
+  map mem ahb1-base + 0x3800 size 0x88  = rcc     # through PLLI2SCFGR
+  map mem ahb1-base + 0x3c00 size 0x18  = eflash  # through OPTCR
+  map mem ahb1-base + 0x4000 size 4K    = bkpsram # BKPSRAM_BASE
+  map mem ahb1-base + 0x6000 size 0xd0  = dma1
+  map mem ahb1-base + 0x6400 size 0xd0  = dma2
+  map mem ahb2-base + 0x00000 size 256K = otgfs   # USB_OTG_FS_PERIPH_BASE
+  map mem ahb2-base + 0x60800 size 0x0c = rng     # RNG_BASE
+  map mem dbgmcu-base        size 0x10  = dbgmcu
+
+  # ---------------------------------------------------------------------
+  # Interrupts: `IRQn_Type` in stm32f205xx.h (RM0033 Table 20),
+  # interrupt n -> cpu.irq{n}
+  # ---------------------------------------------------------------------
+  wire wwdg.ewi      -> cpu.irq0   # WWDG
+  wire exti.irq21    -> cpu.irq2   # TAMP_STAMP
+  wire exti.irq22    -> cpu.irq3   # RTC_WKUP
+  wire eflash.irq    -> cpu.irq4   # FLASH
+  wire rcc.irq       -> cpu.irq5   # RCC
+  wire exti.irq0     -> cpu.irq6   # EXTI0
+  wire exti.irq1     -> cpu.irq7   # EXTI1
+  wire exti.irq2     -> cpu.irq8   # EXTI2
+  wire exti.irq3     -> cpu.irq9   # EXTI3
+  wire exti.irq4     -> cpu.irq10  # EXTI4
+  wire dma1.irq0     -> cpu.irq11  # DMA1_Stream0
+  wire dma1.irq1     -> cpu.irq12  # DMA1_Stream1
+  wire dma1.irq2     -> cpu.irq13  # DMA1_Stream2
+  wire dma1.irq3     -> cpu.irq14  # DMA1_Stream3
+  wire dma1.irq4     -> cpu.irq15  # DMA1_Stream4
+  wire dma1.irq5     -> cpu.irq16  # DMA1_Stream5
+  wire dma1.irq6     -> cpu.irq17  # DMA1_Stream6
+  for n in 5..10  { wire exti.irq${n} -> cpu.irq23 }   # EXTI9_5
+  wire tim9.irq      -> cpu.irq24  # TIM1_BRK_TIM9 (TIM1's break has no pin)
+  wire tim1.irq-up   -> cpu.irq25  # TIM1_UP_TIM10
+  wire tim10.irq     -> cpu.irq25  # TIM1_UP_TIM10
+  wire tim1.irq-trg  -> cpu.irq26  # TIM1_TRG_COM_TIM11
+  wire tim11.irq     -> cpu.irq26  # TIM1_TRG_COM_TIM11
+  wire tim1.irq-cc   -> cpu.irq27  # TIM1_CC
+  wire tim2.irq      -> cpu.irq28  # TIM2
+  wire tim3.irq      -> cpu.irq29  # TIM3
+  wire tim4.irq      -> cpu.irq30  # TIM4
+  wire i2c1.ev       -> cpu.irq31  # I2C1_EV
+  wire i2c1.er       -> cpu.irq32  # I2C1_ER
+  wire i2c2.ev       -> cpu.irq33  # I2C2_EV
+  wire i2c2.er       -> cpu.irq34  # I2C2_ER
+  wire spi1.irq      -> cpu.irq35  # SPI1
+  wire spi2.irq      -> cpu.irq36  # SPI2
+  wire usart1.irq    -> cpu.irq37  # USART1
+  wire usart2.irq    -> cpu.irq38  # USART2
+  wire usart3.irq    -> cpu.irq39  # USART3
+  for n in 10..16 { wire exti.irq${n} -> cpu.irq40 }   # EXTI15_10
+  wire exti.irq17    -> cpu.irq41  # RTC_Alarm
+  wire tim12.irq     -> cpu.irq43  # TIM8_BRK_TIM12 (TIM8's break has no pin)
+  wire tim8.irq-up   -> cpu.irq44  # TIM8_UP_TIM13
+  wire tim13.irq     -> cpu.irq44  # TIM8_UP_TIM13
+  wire tim8.irq-trg  -> cpu.irq45  # TIM8_TRG_COM_TIM14
+  wire tim14.irq     -> cpu.irq45  # TIM8_TRG_COM_TIM14
+  wire tim8.irq-cc   -> cpu.irq46  # TIM8_CC
+  wire dma1.irq7     -> cpu.irq47  # DMA1_Stream7
+  wire sdio.irq      -> cpu.irq49  # SDIO
+  wire tim5.irq      -> cpu.irq50  # TIM5
+  wire spi3.irq      -> cpu.irq51  # SPI3
+  wire uart4.irq     -> cpu.irq52  # UART4
+  wire uart5.irq     -> cpu.irq53  # UART5
+  wire tim6.irq      -> cpu.irq54  # TIM6_DAC (the DAC is not modelled)
+  wire tim7.irq      -> cpu.irq55  # TIM7
+  wire dma2.irq0     -> cpu.irq56  # DMA2_Stream0
+  wire dma2.irq1     -> cpu.irq57  # DMA2_Stream1
+  wire dma2.irq2     -> cpu.irq58  # DMA2_Stream2
+  wire dma2.irq3     -> cpu.irq59  # DMA2_Stream3
+  wire dma2.irq4     -> cpu.irq60  # DMA2_Stream4
+  wire otgfs.irq     -> cpu.irq67  # OTG_FS
+  wire dma2.irq5     -> cpu.irq68  # DMA2_Stream5
+  wire dma2.irq6     -> cpu.irq69  # DMA2_Stream6
+  wire dma2.irq7     -> cpu.irq70  # DMA2_Stream7
+  wire usart6.irq    -> cpu.irq71  # USART6
+  wire i2c3.ev       -> cpu.irq72  # I2C3_EV
+  wire i2c3.er       -> cpu.irq73  # I2C3_ER
+  wire rng.irq       -> cpu.irq80  # RNG — `HASH_RNG` on an F215/F217
+
+  # The RTC's three events are EXTI lines 17, 21 and 22 (RM0033 §8.2.5).
+  wire rtc.alarm  -> exti.line17
+  wire rtc.stamp  -> exti.line21
+  wire rtc.wakeup -> exti.line22
+
+  # The GPIO mux: every pin into SYSCFG, EXTICR picks one port per line.
+  for n in 0..16 { wire gpioa.p${n} -> syscfg.pa${n} }
+  for n in 0..16 { wire gpiob.p${n} -> syscfg.pb${n} }
+  for n in 0..16 { wire gpioc.p${n} -> syscfg.pc${n} }
+  for n in 0..16 { wire gpiod.p${n} -> syscfg.pd${n} }
+  for n in 0..16 { wire gpioe.p${n} -> syscfg.pe${n} }
+  for n in 0..16 { wire gpiof.p${n} -> syscfg.pf${n} }
+  for n in 0..16 { wire gpiog.p${n} -> syscfg.pg${n} }
+  for n in 0..16 { wire gpioh.p${n} -> syscfg.ph${n} }
+  for n in 0..16 { wire gpioi.p${n} -> syscfg.pi${n} }
+  for n in 0..16 { wire syscfg.exti${n} -> exti.line${n} }
+
+  # The timers' trigger matrix: RM0033 Table 56 (TIM1, TIM8) and Table 60
+  # (TIM2–TIM5), `ITRn` being `TS = n`.
+  wire tim5.trgo -> tim1.itr0
+  wire tim2.trgo -> tim1.itr1
+  wire tim3.trgo -> tim1.itr2
+  wire tim4.trgo -> tim1.itr3
+  wire tim1.trgo -> tim8.itr0
+  wire tim2.trgo -> tim8.itr1
+  wire tim4.trgo -> tim8.itr2
+  wire tim5.trgo -> tim8.itr3
+  wire tim1.trgo -> tim2.itr0
+  wire tim8.trgo -> tim2.itr1
+  wire tim3.trgo -> tim2.itr2
+  wire tim4.trgo -> tim2.itr3
+  wire tim1.trgo -> tim3.itr0
+  wire tim2.trgo -> tim3.itr1
+  wire tim5.trgo -> tim3.itr2
+  wire tim4.trgo -> tim3.itr3
+  wire tim1.trgo -> tim4.itr0
+  wire tim2.trgo -> tim4.itr1
+  wire tim3.trgo -> tim4.itr2
+  wire tim8.trgo -> tim4.itr3
+  wire tim2.trgo -> tim5.itr0
+  wire tim3.trgo -> tim5.itr1
+  wire tim4.trgo -> tim5.itr2
+  wire tim8.trgo -> tim5.itr3
+
+  # DMA requests: RM0033 Table 22 (DMA1) and Table 23 (DMA2), as
+  # `req{stream}c{channel}`. A cell holding two requests is two wires into
+  # one pin, OR'd as on the die. The SPI and I2C models publish no request
+  # output, the ADCs, DAC, DCMI, CRYP and HASH are not here, and their rows
+  # are missing rather than wrong; an unwired request still serves a
+  # memory-to-memory stream.
+  wire tim7.dma-up    -> dma1.req2c1
+  wire tim7.dma-up    -> dma1.req4c1
+  wire tim4.dma-ch1   -> dma1.req0c2
+  wire tim4.dma-ch2   -> dma1.req3c2
+  wire tim4.dma-up    -> dma1.req6c2
+  wire tim4.dma-ch3   -> dma1.req7c2
+  wire tim2.dma-up    -> dma1.req1c3
+  wire tim2.dma-ch3   -> dma1.req1c3
+  wire tim2.dma-ch1   -> dma1.req5c3
+  wire tim2.dma-ch2   -> dma1.req6c3
+  wire tim2.dma-ch4   -> dma1.req6c3
+  wire tim2.dma-up    -> dma1.req7c3
+  wire tim2.dma-ch4   -> dma1.req7c3
+  wire uart5.dma-rx   -> dma1.req0c4
+  wire usart3.dma-rx  -> dma1.req1c4
+  wire uart4.dma-rx   -> dma1.req2c4
+  wire usart3.dma-tx  -> dma1.req3c4
+  wire uart4.dma-tx   -> dma1.req4c4
+  wire usart2.dma-rx  -> dma1.req5c4
+  wire usart2.dma-tx  -> dma1.req6c4
+  wire uart5.dma-tx   -> dma1.req7c4
+  wire tim3.dma-ch4   -> dma1.req2c5
+  wire tim3.dma-up    -> dma1.req2c5
+  wire tim3.dma-ch1   -> dma1.req4c5
+  wire tim3.dma-trg   -> dma1.req4c5
+  wire tim3.dma-ch2   -> dma1.req5c5
+  wire tim3.dma-ch3   -> dma1.req7c5
+  wire tim5.dma-ch3   -> dma1.req0c6
+  wire tim5.dma-up    -> dma1.req0c6
+  wire tim5.dma-ch4   -> dma1.req1c6
+  wire tim5.dma-trg   -> dma1.req1c6
+  wire tim5.dma-ch1   -> dma1.req2c6
+  wire tim5.dma-ch4   -> dma1.req3c6
+  wire tim5.dma-trg   -> dma1.req3c6
+  wire tim5.dma-ch2   -> dma1.req4c6
+  wire tim5.dma-up    -> dma1.req6c6
+  wire tim6.dma-up    -> dma1.req1c7
+  wire usart3.dma-tx  -> dma1.req4c7
+  wire tim8.dma-ch1   -> dma2.req2c0
+  wire tim8.dma-ch2   -> dma2.req2c0
+  wire tim8.dma-ch3   -> dma2.req2c0
+  wire tim1.dma-ch1   -> dma2.req6c0
+  wire tim1.dma-ch2   -> dma2.req6c0
+  wire tim1.dma-ch3   -> dma2.req6c0
+  wire usart1.dma-rx  -> dma2.req2c4
+  wire sdio.dma       -> dma2.req3c4
+  wire usart1.dma-rx  -> dma2.req5c4
+  wire sdio.dma       -> dma2.req6c4
+  wire usart1.dma-tx  -> dma2.req7c4
+  wire usart6.dma-rx  -> dma2.req1c5
+  wire usart6.dma-rx  -> dma2.req2c5
+  wire usart6.dma-tx  -> dma2.req6c5
+  wire usart6.dma-tx  -> dma2.req7c5
+  wire tim1.dma-trg   -> dma2.req0c6
+  wire tim1.dma-ch1   -> dma2.req1c6
+  wire tim1.dma-ch2   -> dma2.req2c6
+  wire tim1.dma-ch1   -> dma2.req3c6
+  wire tim1.dma-ch4   -> dma2.req4c6
+  wire tim1.dma-trg   -> dma2.req4c6
+  wire tim1.dma-up    -> dma2.req5c6
+  wire tim1.dma-ch3   -> dma2.req6c6
+  wire tim8.dma-up    -> dma2.req1c7
+  wire tim8.dma-ch1   -> dma2.req2c7
+  wire tim8.dma-ch2   -> dma2.req3c7
+  wire tim8.dma-ch3   -> dma2.req4c7
+  wire tim8.dma-ch4   -> dma2.req7c7
+  wire tim8.dma-trg   -> dma2.req7c7
+
+  # ---------------------------------------------------------------------
+  # Clock enables and resets, RCC -> peripheral. Bit numbers are the
+  # header's RCC_xxxENR_yyyEN_Pos, and each RSTR bit is at the same
+  # position (RM0033 §5.3.5–§5.3.14). EXTI has no enable bit and the IWDG
+  # runs on the LSI; the backup SRAM's BKPSRAMEN (AHB1ENR 18) is not wired,
+  # because `ram` has no gate.
+  # ---------------------------------------------------------------------
+  wire rcc.ahb1en0   -> gpioa.enable
+  wire rcc.ahb1rst0  -> gpioa.reset
+  wire rcc.ahb1en1   -> gpiob.enable
+  wire rcc.ahb1rst1  -> gpiob.reset
+  wire rcc.ahb1en2   -> gpioc.enable
+  wire rcc.ahb1rst2  -> gpioc.reset
+  wire rcc.ahb1en3   -> gpiod.enable
+  wire rcc.ahb1rst3  -> gpiod.reset
+  wire rcc.ahb1en4   -> gpioe.enable
+  wire rcc.ahb1rst4  -> gpioe.reset
+  wire rcc.ahb1en5   -> gpiof.enable
+  wire rcc.ahb1rst5  -> gpiof.reset
+  wire rcc.ahb1en6   -> gpiog.enable
+  wire rcc.ahb1rst6  -> gpiog.reset
+  wire rcc.ahb1en7   -> gpioh.enable
+  wire rcc.ahb1rst7  -> gpioh.reset
+  wire rcc.ahb1en8   -> gpioi.enable
+  wire rcc.ahb1rst8  -> gpioi.reset
+  wire rcc.ahb1en12  -> crc.enable
+  wire rcc.ahb1rst12 -> crc.reset
+  wire rcc.ahb1en21  -> dma1.enable
+  wire rcc.ahb1rst21 -> dma1.reset
+  wire rcc.ahb1en22  -> dma2.enable
+  wire rcc.ahb1rst22 -> dma2.reset
+  wire rcc.ahb2en6   -> rng.enable
+  wire rcc.ahb2rst6  -> rng.reset
+  wire rcc.ahb2en7   -> otgfs.enable
+  wire rcc.ahb2rst7  -> otgfs.reset
+  wire rcc.apb1en0   -> tim2.enable
+  wire rcc.apb1rst0  -> tim2.reset
+  wire rcc.apb1en1   -> tim3.enable
+  wire rcc.apb1rst1  -> tim3.reset
+  wire rcc.apb1en2   -> tim4.enable
+  wire rcc.apb1rst2  -> tim4.reset
+  wire rcc.apb1en3   -> tim5.enable
+  wire rcc.apb1rst3  -> tim5.reset
+  wire rcc.apb1en4   -> tim6.enable
+  wire rcc.apb1rst4  -> tim6.reset
+  wire rcc.apb1en5   -> tim7.enable
+  wire rcc.apb1rst5  -> tim7.reset
+  wire rcc.apb1en6   -> tim12.enable
+  wire rcc.apb1rst6  -> tim12.reset
+  wire rcc.apb1en7   -> tim13.enable
+  wire rcc.apb1rst7  -> tim13.reset
+  wire rcc.apb1en8   -> tim14.enable
+  wire rcc.apb1rst8  -> tim14.reset
+  wire rcc.apb1en11  -> wwdg.enable
+  wire rcc.apb1en14  -> spi2.enable
+  wire rcc.apb1rst14 -> spi2.reset
+  wire rcc.apb1en15  -> spi3.enable
+  wire rcc.apb1rst15 -> spi3.reset
+  wire rcc.apb1en17  -> usart2.enable
+  wire rcc.apb1rst17 -> usart2.reset
+  wire rcc.apb1en18  -> usart3.enable
+  wire rcc.apb1rst18 -> usart3.reset
+  wire rcc.apb1en19  -> uart4.enable
+  wire rcc.apb1rst19 -> uart4.reset
+  wire rcc.apb1en20  -> uart5.enable
+  wire rcc.apb1rst20 -> uart5.reset
+  wire rcc.apb1en21  -> i2c1.enable
+  wire rcc.apb1rst21 -> i2c1.reset
+  wire rcc.apb1en22  -> i2c2.enable
+  wire rcc.apb1rst22 -> i2c2.reset
+  wire rcc.apb1en23  -> i2c3.enable
+  wire rcc.apb1rst23 -> i2c3.reset
+  wire rcc.apb1en28  -> pwr.enable
+  wire rcc.apb1rst28 -> pwr.reset
+  wire rcc.apb2en0   -> tim1.enable
+  wire rcc.apb2rst0  -> tim1.reset
+  wire rcc.apb2en1   -> tim8.enable
+  wire rcc.apb2rst1  -> tim8.reset
+  wire rcc.apb2en4   -> usart1.enable
+  wire rcc.apb2rst4  -> usart1.reset
+  wire rcc.apb2en5   -> usart6.enable
+  wire rcc.apb2rst5  -> usart6.reset
+  wire rcc.apb2en11  -> sdio.enable
+  wire rcc.apb2rst11 -> sdio.reset
+  wire rcc.apb2en12  -> spi1.enable
+  wire rcc.apb2rst12 -> spi1.reset
+  wire rcc.apb2en14  -> syscfg.enable
+  wire rcc.apb2rst14 -> syscfg.reset
+  wire rcc.apb2en16  -> tim9.enable
+  wire rcc.apb2rst16 -> tim9.reset
+  wire rcc.apb2en17  -> tim10.enable
+  wire rcc.apb2rst17 -> tim10.reset
+  wire rcc.apb2en18  -> tim11.enable
+  wire rcc.apb2rst18 -> tim11.reset
+
+  # The RTC: BDCR.RTCEN and the backup-domain reset.
+  wire rcc.rtcen -> rtc.rtcen
+  wire rcc.bdrst -> rtc.bdrst
+
+  # Backup-domain write protection: PWR_CR.DBP.
+  wire pwr.dbp -> rcc.dbp
+
+  # Resets. Every source of a system reset goes to the RCC, which latches
+  # its cause in RCC_CSR — with PINRSTF, as `st.rcc` documents — and resets
+  # the machine, warm: every peripheral back to its reset state with the
+  # core, RAM and the backup domain kept. SYSRESETREQ is the software reset.
+  wire cpu.sysresetreq -> rcc.sftrst
+  wire iwdg.reset      -> rcc.iwdgrst
+  wire wwdg.reset      -> rcc.wwdgrst
+  # DBG_IWDG_STOP and DBG_WWDG_STOP: a breakpoint does not reset the part.
+  wire dbgmcu.iwdg -> iwdg.freeze
+  wire dbgmcu.wwdg -> wwdg.freeze
+}

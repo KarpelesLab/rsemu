@@ -87,6 +87,7 @@ the question never arises.
 | [`platforms/riscv-virt.md`](platforms/riscv-virt.md) | The RISC-V `virt` board |
 | [`platforms/arm64-virt.md`](platforms/arm64-virt.md) | The AArch64 `virt` board: a GICv2, a PL011, PSCI, and a generated device tree |
 | [`platforms/stm32f407.md`](platforms/stm32f407.md) | The `stm32f407` microcontroller board, its peripherals, and how an M-profile interrupt is wired |
+| [`platforms/stm32f205.md`](platforms/stm32f205.md) | The `stm32f205` board: the F4's predecessor on a Cortex-M3, what an F2 lacks (FPU, CCM, voltage scaling) and how that is modelled, its flash wait-state table and 120 MHz ceiling |
 | [`platforms/stm32u5.md`](platforms/stm32u5.md) | The `stm32u575` and `stm32u585` boards: a Cortex-M33 with TrustZone off, a live clock tree, gated peripheral clocks, and ST's own HAL as the test |
 | [`platforms/rp2350.md`](platforms/rp2350.md) | The `rp2350a` board: two Cortex-M33 cores booting Raspberry Pi's real mask ROM (redundancy coprocessor, SAU and `TT` checks, OTP, the flash scan through the QMI) into pico-sdk firmware on a live clock tree; what is missing, starting with the Non-secure state |
 | [`platforms/snes.md`](platforms/snes.md) | The `snes-ntsc` and `snes-pal` boards: the 5A22, S-PPU, the audio unit and a LoROM/HiROM/ExHiROM cartridge; the clean-room boot ROM; what is not modelled |

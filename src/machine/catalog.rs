@@ -663,6 +663,19 @@ pub static STM32C011: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32c011.machine"),
 };
 
+/// An STM32F205RE: the F4's predecessor, a Cortex-M3 with no FPU that boots on
+/// the 16 MHz HSI through the alias at zero, with USART2 as the console, USB
+/// OTG FS as a device and SPI1 free for an OLED. The `firmware` slot takes the
+/// flash image.
+#[cfg(feature = "machine-stm32f205")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32f205")))]
+pub static STM32F205: CatalogEntry = CatalogEntry {
+    name: "stm32f205",
+    summary: "STM32F205RE: Cortex-M3 up to 120 MHz, 512 KiB flash, 112 + 16 KiB SRAM, USART2, OTG FS",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32f205.machine"),
+};
+
 /// A minimal Z80 board, when this build has a Z80.
 ///
 /// A synthetic board rather than a product: ROM at the reset vector, RAM above
@@ -1223,6 +1236,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32L476);
     #[cfg(feature = "machine-stm32c011")]
     out.push(&STM32C011);
+    #[cfg(feature = "machine-stm32f205")]
+    out.push(&STM32F205);
     #[cfg(feature = "machine-rp2350a")]
     out.push(&RP2350A);
     #[cfg(feature = "machine-rp2350a-riscv")]
@@ -3079,6 +3094,15 @@ mod tests {
             // And for an L476, which boots through the alias at zero like the
             // WB; the stack is the top of SRAM1's 96 KiB.
             // `tests/stm32l4_board.rs` has the programs that do something.
+            // And for an F205, which boots through the alias at zero like an
+            // F4; the stack is the top of SRAM2, which abuts SRAM1's 112 KiB.
+            // `tests/stm32f205_board.rs` has the programs that do something.
+            #[cfg(feature = "machine-stm32f205")]
+            ("stm32f205", "firmware") => &[
+                0x00, 0x00, 0x02, 0x20, // SP = 0x20020000
+                0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
+                0xfe, 0xe7, // b .
+            ],
             #[cfg(feature = "machine-stm32l476")]
             ("stm32l476", "firmware") => &[
                 0x00, 0x80, 0x01, 0x20, // SP = 0x20018000

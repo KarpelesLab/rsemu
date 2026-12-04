@@ -482,6 +482,17 @@ beside another chip — two clock roots, two address spaces, one shared I2C bus
 reading and writing the other over I2C. `docs/platforms/stm32c0.md` has the
 account. `rsemu run stm32c011 --media firmware=app.bin`.
 
+`stm32f205` is the F4's predecessor: an **STM32F205RE**, a Cortex-M3 at up to
+120 MHz with no FPU, 512 KiB of flash and 112 + 16 KiB of SRAM, on the F4's
+peripheral generation. It boots on the 16 MHz HSI with a live clock tree and
+gated peripheral clocks like `stm32l476`, and what the F2 does not have is
+modelled as absent — an FPU instruction is a `NOCP` UsageFault, there is no
+CCM RAM, PWR has no voltage scaling, and `DBGMCU_IDCODE` reads `0x411`. It is
+the class of MCU in the Trezor Model One and OneKey's Classic line, so USB OTG
+FS (as a device) and SPI1 (for an OLED) are on it.
+`docs/platforms/stm32f205.md` has the account.
+`rsemu run stm32f205 --media firmware=app.bin`.
+
 `amiga-a500` is the one that boots a **desktop**. A
 68000, the full custom chipset — Agnus with the copper, the blitter and the
 beam, Denise, Paula, two 8520s, Gary's address decode — and a 3.5-inch drive on
