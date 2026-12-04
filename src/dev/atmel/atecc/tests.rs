@@ -2301,14 +2301,15 @@ fn a_power_cycle_keeps_the_monotonic_counters() {
 }
 
 #[test]
-fn a_v2_snapshot_upgrades_to_v3() {
+fn a_v2_snapshot_upgrades_to_the_current_version() {
     let (dev, bus) = provisioned();
     wake(&bus);
     let _ = read_packet(&bus);
     let v3 = save(&dev);
     let reader = StateReader::new(&v3).unwrap();
     let (_, _, body) = reader.load_raw("atecc").unwrap();
-    // v2 wrote everything but the tail: two flagged 32-byte keys and a slot.
+    // v2 wrote everything but the two tails: v3's two flagged 32-byte keys
+    // and a slot, and v4's authorised slot and GPIO level, two bytes.
     let tail = {
         let mut out = Vec::new();
         let mut shape = MachineShape::new();
@@ -2322,7 +2323,7 @@ fn a_v2_snapshot_upgrades_to_v3() {
     let mut shape = MachineShape::new();
     shape.add_device("atecc", CLASS_NAME).unwrap();
     let mut w = StateWriter::new(shape);
-    w.raw_chunk("atecc", CLASS_NAME, 2, &body[..body.len() - tail.len()])
+    w.raw_chunk("atecc", CLASS_NAME, 2, &body[..body.len() - tail.len() - 2])
         .unwrap();
     let v2 = w.to_vec().unwrap();
 
@@ -2336,4 +2337,266 @@ fn a_v2_snapshot_upgrades_to_v3() {
     assert!(chunk.migrated());
     Device::load(&other, &mut chunk.reader()).unwrap();
     assert_eq!(save(&other), v3);
+}
+
+/// §4.2 J's first half on slot `k`, after authorising slot 1: the status of
+/// the HMAC start.
+fn host_hmac_start(dev: &Atecc, bus: &I2cBus, k: u16) -> u8 {
+    assert_eq!(host_checkmac(dev, bus, 1, &PAIRING), STATUS_OK);
+    status(dev, bus, &command(OP_SHA, 0x04, k, &[]))
+}
+
+/// Counter 0, read.
+fn counter0(dev: &Atecc, bus: &I2cBus) -> u32 {
+    let out = call(dev, bus, &command(OP_COUNTER, 0x00, 0x0000, &[]));
+    u32::from_le_bytes([out[0], out[1], out[2], out[3]])
+}
+
+#[test]
+fn limited_use_counts_every_slot_4_hmac_and_countmatch_ends_them() {
+    // rsemu #27's comment, §3.4 and §7 scenario 8.
+    let (dev, bus) = self_provisioned();
+    assert_eq!(counter0(&dev, &bus), 0);
+    // Setting the first PIN: the slot-4 use counts one...
+    assert_eq!(host_hmac_start(&dev, &bus, 4), STATUS_OK);
+    assert_eq!(counter0(&dev, &bus), 1);
+    // ...then m = (1 + 13 + 32) & !31 = 32 goes into slot 6 under slot 3,
+    // and 18 increments bring the counter to m - 13.
+    let mut slot6 = [0u8; 32];
+    slot6[0..4].copy_from_slice(&32u32.to_le_bytes());
+    slot6[4..8].copy_from_slice(&32u32.to_le_bytes());
+    assert_eq!(
+        host_encrypted_write(&dev, &bus, (6, 0), (3, &[0; 32]), &slot6),
+        STATUS_OK
+    );
+    for _ in 0..18 {
+        let _ = call(&dev, &bus, &command(OP_COUNTER, 0x01, 0x0000, &[]));
+    }
+    assert_eq!(counter0(&dev, &bus), 19, "13 attempts left");
+    // Thirteen attempts, right or wrong, then the HMAC key is spent.
+    for n in 0..13 {
+        assert_eq!(host_hmac_start(&dev, &bus, 4), STATUS_OK, "attempt {n}");
+    }
+    assert_eq!(counter0(&dev, &bus), 32);
+    assert_eq!(host_hmac_start(&dev, &bus, 4), STATUS_EXEC);
+    assert_eq!(counter0(&dev, &bus), 32, "a refused use counts nothing");
+    // And `Counter` will not pass the match value either.
+    assert_eq!(
+        status(&dev, &bus, &command(OP_COUNTER, 0x01, 0x0000, &[])),
+        STATUS_EXEC
+    );
+    // A slot that is not `LimitedUse` counts nothing.
+    assert_eq!(host_hmac_start(&dev, &bus, 2), STATUS_OK);
+    assert_eq!(counter0(&dev, &bus), 32);
+}
+
+#[test]
+fn req_auth_wants_a_checkmac_on_its_auth_key_until_one_fails_or_the_part_sleeps() {
+    let (dev, bus) = self_provisioned();
+    // Slot 2's KeyConfig: ReqAuth, AuthKey 1.
+    assert_eq!(
+        status(&dev, &bus, &command(OP_SHA, 0x04, 0x0002, &[])),
+        STATUS_EXEC
+    );
+    assert_eq!(host_hmac_start(&dev, &bus, 2), STATUS_OK);
+    // A wrong pairing secret withdraws it.
+    assert_eq!(host_checkmac(&dev, &bus, 1, &[0; 32]), STATUS_MISCOMPARE);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_SHA, 0x04, 0x0002, &[])),
+        STATUS_EXEC
+    );
+    // So does sleep; idle does not.
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    write_word(&bus, WORD_IDLE, &[]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_SHA, 0x04, 0x0002, &[])),
+        STATUS_OK
+    );
+    write_word(&bus, WORD_SLEEP, &[]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_SHA, 0x04, 0x0002, &[])),
+        STATUS_EXEC
+    );
+    // Slot 1's ReqRandom: a GenDig over it under a host-chosen TempKey is
+    // refused.
+    assert_eq!(
+        status(&dev, &bus, &command(OP_NONCE, 0x03, 0x0000, &[7; 32])),
+        STATUS_OK
+    );
+    assert_eq!(
+        status(&dev, &bus, &command(OP_GENDIG, 0x02, 0x0001, &[])),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn the_genuine_light_goes_green_only_after_a_checkmac_on_signalkey() {
+    // §7 scenario 10, with the pin on a wire. Byte 16 = E1: mode 1, low at
+    // power-up, SignalKey 14 — slot 14 holds zeros after provisioning.
+    let (dev, bus) = self_provisioned();
+    let id = WireId::new(7);
+    let wire = Wire::builder().source(id).build_shared();
+    dev.connect(GPIO_PIN, WireSource::new(Arc::clone(&wire), id))
+        .unwrap();
+    let light = || wire.level_of(id) == Some(Level::High);
+    let info = |p2: u16| call(&dev, &bus, &command(OP_INFO, 0x03, p2, &[]))[0];
+
+    assert_eq!(info(0), 0);
+    assert_eq!(info(3), 0, "no authorisation, no green");
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    assert_eq!(host_checkmac(&dev, &bus, 14, &[1; 32]), STATUS_MISCOMPARE);
+    assert_eq!(info(3), 0, "the wrong firmware digest");
+    assert!(!light());
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    assert_eq!(host_checkmac(&dev, &bus, 14, &[0; 32]), STATUS_OK);
+    assert_eq!(info(3), 1);
+    assert!(light());
+    // It latches through sleep...
+    write_word(&bus, WORD_SLEEP, &[]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(info(0), 1);
+    // ...low always works...
+    assert_eq!(info(2), 0);
+    assert!(!light());
+    // ...and a power cycle brings back GPIODefault.
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    assert_eq!(host_checkmac(&dev, &bus, 14, &[0; 32]), STATUS_OK);
+    assert_eq!(info(3), 1);
+    Device::reset(&dev, ResetKind::Cold);
+    assert!(!light());
+    assert_eq!(dev.config()[16], 0xe1, "byte 16 is not the I2C address");
+}
+
+#[test]
+fn derivekey_rolls_the_pairing_key_and_the_old_secret_stops_working() {
+    // §7 scenario 11: the brick.
+    let (dev, bus) = self_provisioned();
+    let _ = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 0x0001, &[])),
+        STATUS_OK
+    );
+    assert_ne!(dev.slot(1).unwrap()[..32], PAIRING);
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_MISCOMPARE);
+    Device::reset(&dev, ResetKind::Cold);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_MISCOMPARE);
+    // A slot whose WriteConfig does not allow it (slot 3, `0100`) refuses.
+    let _ = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 0x0003, &[])),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn sign_takes_its_message_from_the_digest_buffer_nonce_43_fills() {
+    // §7 scenario 13: B(1); B(3, d); Nonce 43; Sign E0 on slot 7.
+    let (dev, bus) = self_provisioned();
+    let public = call(&dev, &bus, &command(OP_GENKEY, 0x00, 0x0007, &[0; 3]));
+    assert_eq!(public.len(), 64);
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    assert_eq!(host_checkmac(&dev, &bus, 3, &[0; 32]), STATUS_OK);
+    let before = dev.temp_key_for_test();
+    let digest = [0x3cu8; 32];
+    assert_eq!(
+        status(&dev, &bus, &command(OP_NONCE, 0x43, 0x0000, &digest)),
+        STATUS_OK
+    );
+    assert_eq!(dev.temp_key_for_test(), before, "TempKey is left alone");
+    let sig = call(&dev, &bus, &command(OP_SIGN, 0xe0, 0x0007, &[]));
+    assert_eq!(sig.len(), 64);
+    let mut sec1 = [0u8; 65];
+    sec1[0] = 0x04;
+    sec1[1..].copy_from_slice(&public);
+    let key = EcdsaPublicKey::from_sec1(&sec1).unwrap();
+    let mut raw = [0u8; 64];
+    raw.copy_from_slice(&sig);
+    assert!(
+        key.verify_prehash(&digest, &Signature::from_bytes(&raw))
+            .is_ok()
+    );
+    // Slot 7's AuthKey is 3: authorised by slot 1 alone, Sign refuses.
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_SIGN, 0xe0, 0x0007, &[])),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn a_serial_can_be_given_and_an_eeprom_image_is_the_whole_part() {
+    let (dev, _bus) = build(&[("serial", Value::Str("0123a1b2c3d4e5f6ee".into()))]);
+    assert_eq!(
+        dev.serial(),
+        [0x01, 0x23, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0xee]
+    );
+    assert_eq!(dev.config()[8..13], [0xc3, 0xd4, 0xe5, 0xf6, 0xee]);
+    assert!(Atecc::new(&Props::new().with("serial", "0123")).is_err());
+
+    // A provisioned part, PIN counter moved, as an image...
+    let (old, bus) = self_provisioned();
+    for _ in 0..5 {
+        let _ = call(&old, &bus, &command(OP_COUNTER, 0x01, 0x0000, &[]));
+    }
+    let image = old.eeprom();
+    assert_eq!(image.len(), EEPROM_BYTES);
+    // ...behind a medium the host installed: a new part is the old one,
+    // serial, slots, locks and counters, and the end of the run writes
+    // back what changed.
+    use crate::core::hosts::HostObjects;
+    let hosts = Arc::new(HostObjects::new());
+    let medium = crate::dev::medium::from_bytes(&image);
+    crate::dev::medium::install(&hosts, "se1", Arc::clone(&medium)).unwrap();
+    let props = Props::new()
+        .with("eeprom", Value::Media(Media::new("se1", Vec::new())))
+        .with("interface", "swi")
+        .with("watchdog-ticks", 0u64)
+        .with_hosts(hosts);
+    let new = Atecc::new(&props).unwrap();
+    new.seed_from_path("somewhere-else");
+    assert_eq!(new.serial(), old.serial());
+    assert_eq!(new.eeprom(), image);
+    let bus = Arc::new(I2cBus::new());
+    bus.attach(new.slave()).unwrap();
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(counter0(&new, &bus), 5);
+    let _ = call(&new, &bus, &command(OP_COUNTER, 0x01, 0x0000, &[]));
+    Device::flush(&new).unwrap();
+    let mut back = vec![0u8; EEPROM_BYTES];
+    medium.read_at(0, &mut back).unwrap();
+    assert_eq!(back, new.eeprom());
+    assert_eq!(back[EEPROM_BYTES - 8..EEPROM_BYTES - 4], 6u32.to_le_bytes());
+    // The image is the whole part: it does not mix with the zone images.
+    assert!(
+        Atecc::new(
+            &Props::new()
+                .with("eeprom", Value::Media(Media::new("x", image.clone())))
+                .with("lock", "data")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn the_608c_is_the_608b_with_its_own_revision() {
+    let (dev, bus) = build(&[("part", Value::Str("atecc608c".into()))]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        call(&dev, &bus, &command(OP_INFO, 0x00, 0x0000, &[])),
+        vec![0x00, 0x00, 0x60, 0x05]
+    );
+    assert_eq!(
+        dev.config()[7],
+        0x05,
+        "what the firmware labels the part by"
+    );
 }

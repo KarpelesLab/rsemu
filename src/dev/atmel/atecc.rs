@@ -68,6 +68,29 @@
 //! its `WriteKey`; `SHA` has the 608's HMAC start and output targets; `GenDig`
 //! has the counter zone; and the monotonic counters survive a power cycle.
 //!
+//! The key policy of §2.2.6 is enforced where a slot is used *as a key*
+//! (`Shared::use_key` has the list): `ReqAuth` wants a `CheckMac` on its
+//! `AuthKey` since the last sleep and not undone by a failed one;
+//! `ReqRandom` wants a `TempKey` the part made itself; a `LimitedUse` key
+//! counts `Counter[0]` up on every use and fails, with `Counter` itself, at
+//! the `CountMatch` value. `DeriveKey` rolls or creates a key (without the
+//! authorising-MAC variant). The 608's message-digest buffer is filled by
+//! `Nonce` and `SHA` target `01` and read by `Sign` mode bit 5. An SWI part's
+//! **GPIO** (DS40002249B §8.4) is `Info` mode 3 under config byte 16, with
+//! its level on the `gpio` wire — the Coldcard's genuine light, which in mode
+//! 1 goes high only after a `CheckMac` on `SignalKey` — and byte 16 is not
+//! overwritten with an I²C address on such a part. The `ATECC608C` is a part.
+//!
+//! **Identity and persistence.** `serial` gives the nine-byte serial number
+//! instead of one derived from the seed. `eeprom` is the whole part's
+//! non-volatile state — the three zones and the two counters,
+//! [`EEPROM_BYTES`] — as one image: media bytes are an initial state, and a
+//! medium the host installed under that name (`--drive se1=se1.bin`) is
+//! read at construction and written back by [`Device::flush`] if anything
+//! changed, so a provisioned part keeps its keys, its firmware digest and
+//! its PIN counter across runs. [`Atecc::eeprom`] hands the image to a host
+//! that keeps it some other way.
+//!
 //! # What is not
 //!
 //! * **Which interface the part was ordered with.** A real ATECC is an I²C
@@ -78,17 +101,15 @@
 //!   `the_swi_transport_carries_the_same_packets_as_i2c` put one command
 //!   through one device two ways. A host that wires up the face the part was
 //!   not ordered with gets silence on real silicon; here it gets an answer.
-//! * **The SWI GPIO** (DS40002249B §8.4). On an SWI part `SCL` becomes a
-//!   general-purpose output driven by `Info` in GPIO mode. The pin is not
-//!   modelled and that `Info` mode answers a parse error.
 //! * **A bit-banged SWI front end.** The data sheet defines the line's timings
 //!   as UART frames (§9.3.2), so [`crate::bus::swi`] carries frames. Firmware
 //!   that toggles the pulse widths through a GPIO would need an edge-level
 //!   engine the way [`crate::bus::i2c::wires`] is one; nothing in the tree
 //!   does yet.
-//! * `DeriveKey`, `KDF`, `SecureBoot` and the 608's `KDF`-adjacent modes. They
-//!   answer a parse error, and the module says so rather than inventing a
-//!   message layout.
+//! * `KDF`, `SecureBoot` and the 608's `KDF`-adjacent modes. They answer a
+//!   parse error, and the module says so rather than inventing a message
+//!   layout. `DeriveKey` is modelled without the authorising MAC of
+//!   `WriteConfig` bit 3.
 //! * The `VolatileKey`, `SecureBootPersistent` and `IO protection key` (608)
 //!   features.
 //! * **The monotonic counters' representation.** They are values here, and on
@@ -185,8 +206,9 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
 use crate::core::sched::LazyHandle;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::WireSource;
+use crate::core::sync::{AtomicU8, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::wire::{Level, WireSource};
+use crate::dev::medium::{self, Medium};
 use crate::machine::realize::Instance;
 
 #[cfg(test)]
@@ -198,8 +220,9 @@ const CLASS_NAME: &str = "atmel.atecc";
 /// The snapshot chunk version. Bump with the encoding, never on its own.
 ///
 /// 2 adds the single-wire front end's framing state; 3 appends the HMAC
-/// context, the session binding and the message-digest buffer ([`migrations`]).
-const STATE_VERSION: u32 = 3;
+/// context, the session binding and the message-digest buffer; 4 the
+/// authorisation and the GPIO ([`migrations`]).
+const STATE_VERSION: u32 = 4;
 
 // ---------------------------------------------------------------------------
 // The wire-level constants (§7.1, §9.1)
@@ -271,7 +294,7 @@ pub const OP_NONCE: u8 = 0x16;
 pub const OP_LOCK: u8 = 0x17;
 /// `Random`.
 pub const OP_RANDOM: u8 = 0x1b;
-/// `DeriveKey` — not modelled.
+/// `DeriveKey`.
 pub const OP_DERIVEKEY: u8 = 0x1c;
 /// `UpdateExtra`.
 pub const OP_UPDATEEXTRA: u8 = 0x20;
@@ -449,6 +472,9 @@ pub enum Part {
     Ecc608a,
     /// The ATECC608B (DS40002239).
     Ecc608b,
+    /// The ATECC608C, found in some Coldcard Mk5 units: the 608B's command
+    /// set with `RevNum` `00 00 60 05` (rsemu #27's comment, §3.1).
+    Ecc608c,
 }
 
 impl Part {
@@ -459,6 +485,7 @@ impl Part {
             Part::Ecc508a => "atecc508a",
             Part::Ecc608a => "atecc608a",
             Part::Ecc608b => "atecc608b",
+            Part::Ecc608c => "atecc608c",
         }
     }
 
@@ -469,6 +496,7 @@ impl Part {
             "atecc508a" => Some(Part::Ecc508a),
             "atecc608a" => Some(Part::Ecc608a),
             "atecc608b" => Some(Part::Ecc608b),
+            "atecc608c" => Some(Part::Ecc608c),
             _ => None,
         }
     }
@@ -481,13 +509,14 @@ impl Part {
             Part::Ecc508a => [0x00, 0x00, 0x50, 0x00],
             Part::Ecc608a => [0x00, 0x00, 0x60, 0x02],
             Part::Ecc608b => [0x00, 0x00, 0x60, 0x03],
+            Part::Ecc608c => [0x00, 0x00, 0x60, 0x05],
         }
     }
 
     /// Whether this part has the 608's AES engine (§9.2, `AES`).
     #[must_use]
     pub const fn has_aes(self) -> bool {
-        matches!(self, Part::Ecc608a | Part::Ecc608b)
+        matches!(self, Part::Ecc608a | Part::Ecc608b | Part::Ecc608c)
     }
 
     /// Whether this part has the 508A's `HMAC` command, which the 608 dropped.
@@ -745,6 +774,17 @@ struct Shared {
     next_event: AtomicU64,
     /// The catch-up handle, once the machine has given us one.
     lazy: Mutex<Option<LazyHandle>>,
+    /// The GPIO's output wire, `gpio`, if a board connected one.
+    gpio_pin: Mutex<Option<WireSource>>,
+    /// The level last put on it: 0, 1, or 2 for "not driven yet".
+    gpio_driven: AtomicU8,
+    /// `serial`: the nine bytes this part has whatever its seed.
+    fixed_serial: Option<[u8; 9]>,
+    /// `eeprom`, when the host installed a medium behind it: the image is
+    /// written back to it at the end of a run, if it changed.
+    eeprom: Option<Arc<dyn Medium>>,
+    /// What the medium holds, as last read or written.
+    persisted: Mutex<Vec<u8>>,
     /// What the part's random commands have drawn, published as
     /// [`ExportId::ENTROPY_METER`]. Observation only: never read here, never
     /// saved, untouched by reset.
@@ -800,6 +840,13 @@ struct State {
     /// the encrypted reads and writes bound to one key ([`State::session_for`]).
     /// Meaningful only while `temp_key_gendig` holds.
     gendig_slot: Option<u8>,
+    /// The slot the last `CheckMac` succeeded on, which `KeyConfig.ReqAuth`
+    /// asks for (§2.2.6). Volatile: kept through idle and later commands,
+    /// gone at sleep, and cleared by a `CheckMac` that fails (rsemu #27's
+    /// comment, §6, "Authorisation state").
+    auth_key: Option<u8>,
+    /// The SWI GPIO's level (DS40002249B §8.4, `Info` mode 3).
+    gpio: bool,
     /// The 608's message-digest buffer, a second volatile register beside
     /// `TempKey` (`SHA` target `01`; `Nonce` target `01`, and `Sign`'s source
     /// with mode bit 5).
@@ -849,7 +896,7 @@ impl Atecc {
     ///
     /// Properties:
     ///
-    /// * `part` — `atecc508a`, `atecc608a` or `atecc608b`. Defaults to
+    /// * `part` — `atecc508a`, `atecc608a`, `atecc608b` or `atecc608c`. Defaults to
     ///   `atecc608a`, and the choice decides `RevNum`, whether `AES` exists and
     ///   whether `HMAC` does.
     /// * `seed` — the board's seed, mixed with this instance's path at realize
@@ -874,6 +921,10 @@ impl Atecc {
     ///   which no real part can do and which exists for a test that wants to
     ///   hold the part awake.
     /// * `bus` — the named [`I2cBus`] to hang off.
+    /// * `serial` — the serial number as eighteen hex digits, instead of one
+    ///   derived from the seed.
+    /// * `eeprom` — the whole part as one [`EEPROM_BYTES`] image (see the
+    ///   module docs); it does not mix with `config`, `otp`, `data` or `lock`.
     ///
     /// # Errors
     ///
@@ -894,7 +945,10 @@ impl Atecc {
         let data = r
             .optional_media("data")?
             .map(crate::core::props::Media::to_bytes);
-        let lock = r.or_str("lock", "none")?;
+        let lock_given = r.optional_str("lock")?;
+        let lock = lock_given.unwrap_or("none");
+        let eeprom_media = r.optional_media("eeprom")?;
+        let serial_text = r.optional_str("serial")?.map(String::from);
         let exec_scale: u64 = r.or("exec-scale", 1u64)?;
         let watchdog_ticks: u64 = r.or("watchdog-ticks", DEFAULT_WATCHDOG_TICKS)?;
         let swi_timeout_ticks: u64 = r.or("swi-timeout-ticks", DEFAULT_SWI_TIMEOUT_TICKS)?;
@@ -910,8 +964,8 @@ impl Atecc {
         };
         let part = Part::from_name(part_name).ok_or_else(|| {
             bad(alloc::format!(
-                "`part` is `{part_name}`; this class models `atecc508a`, `atecc608a` and \
-                 `atecc608b`"
+                "`part` is `{part_name}`; this class models `atecc508a`, `atecc608a`, \
+                 `atecc608b` and `atecc608c`"
             ))
         })?;
         let interface = Interface::from_name(interface_name).ok_or_else(|| {
@@ -937,6 +991,51 @@ impl Atecc {
                  acknowledge-polling a driver does meaningless",
             )));
         }
+        let fixed_serial = serial_text
+            .as_deref()
+            .map(|text| {
+                parse_serial(text).ok_or_else(|| {
+                    bad(alloc::format!(
+                        "`serial` is `{text}`; it is the nine bytes of §2.2.1 as eighteen hex \
+                         digits, `0123` first and `ee` last on every part the data sheets describe"
+                    ))
+                })
+            })
+            .transpose()?;
+        // `eeprom`: the whole part's non-volatile state as one image — the
+        // configuration, OTP and data zones and the two counters, `EEPROM_BYTES`
+        // in all. A medium the host installed under the slot's name is read
+        // here and written back at the end of the run ([`Device::flush`]);
+        // plain media bytes are an initial image only.
+        let mut eeprom_medium: Option<Arc<dyn Medium>> = None;
+        let eeprom_image = match eeprom_media {
+            None => None,
+            Some(media) => {
+                if config.is_some() || otp.is_some() || data.is_some() || lock_given.is_some() {
+                    return Err(bad(String::from(
+                        "`eeprom` is the whole part, zones, locks and counters; it does not mix \
+                         with `config`, `otp`, `data` or `lock`",
+                    )));
+                }
+                let supplied = match props.hosts() {
+                    Some(hosts) => medium::get(hosts, media.name())?.and_then(|slot| slot.take()),
+                    None => None,
+                };
+                let image = match &supplied {
+                    Some(m) => medium::slurp(media.name(), m)?,
+                    None => media.bytes().to_vec(),
+                };
+                if image.len() != EEPROM_BYTES {
+                    return Err(bad(alloc::format!(
+                        "`eeprom` holds {} bytes and the part's image is {EEPROM_BYTES}: the \
+                         configuration, OTP and data zones and two four-byte counters",
+                        image.len()
+                    )));
+                }
+                eeprom_medium = supplied;
+                Some(image)
+            }
+        };
         let (lock_config, lock_data) = match lock {
             "none" => (false, false),
             "config" => (true, false),
@@ -977,6 +1076,8 @@ impl Atecc {
             sha_hmac_key: None,
             gendig_slot: None,
             msg_digest: None,
+            auth_key: None,
+            gpio: false,
             counters: [0; 2],
             swi_phase: SwiPhase::Flag,
             swi_acc: 0,
@@ -1021,6 +1122,18 @@ impl Atecc {
         state.config[LOCKCONFIG_OFFSET] = if lock_config { LOCKED } else { UNLOCKED };
         state.config[SLOTLOCKED_OFFSET] = 0xff;
         state.config[SLOTLOCKED_OFFSET + 1] = 0xff;
+        // An image of a part is that part, serial number and locks included.
+        let mut fixed_serial = fixed_serial;
+        if let Some(image) = &eeprom_image {
+            state.load_eeprom(image);
+            if fixed_serial.is_none() {
+                let c = &state.config;
+                fixed_serial = Some([c[0], c[1], c[2], c[3], c[8], c[9], c[10], c[11], c[12]]);
+            }
+        }
+        if let Some(serial) = fixed_serial {
+            state.serial = serial;
+        }
 
         let shared = Arc::new(Shared {
             state: Mutex::with_rank(LockRank::DEVICE, state),
@@ -1036,8 +1149,17 @@ impl Atecc {
             next_event: AtomicU64::new(NO_EVENT),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
             meter: Arc::new(EntropyMeter::new()),
+            gpio_pin: Mutex::with_rank(LockRank::WIRE, None),
+            gpio_driven: AtomicU8::new(2),
+            fixed_serial,
+            persisted: Mutex::with_rank(LockRank::WIRE, eeprom_image.unwrap_or_default()),
+            eeprom: eeprom_medium,
         });
         shared.write_fixed_config();
+        {
+            let mut state = shared.state.lock();
+            state.gpio = shared.gpio_default(&state);
+        }
         let bus = bus_name
             .as_deref()
             .map(|name| buses::attach(props, name))
@@ -1169,12 +1291,13 @@ impl Atecc {
         state.stream = Stream::new(derived);
         // A second mix, so the serial number is not simply the first thing the
         // RNG would have dealt: the two are independent draws from one seed.
+        // A `serial` property, or an `eeprom` image, fixes it instead.
         let mut serial_stream = Stream::new(derive_seed(derived, "serial"));
         let mut middle = [0u8; 6];
         serial_stream.fill(&mut middle);
-        state.serial = [
+        state.serial = self.shared.fixed_serial.unwrap_or([
             0x01, 0x23, middle[0], middle[1], middle[2], middle[3], middle[4], middle[5], 0xee,
-        ];
+        ]);
         drop(state);
         self.shared.write_fixed_config();
     }
@@ -1209,6 +1332,66 @@ impl Atecc {
     pub fn advance_to(&self, target: u64) {
         self.shared.advance_to(target);
     }
+
+    /// The part's non-volatile state as one [`EEPROM_BYTES`] image: what the
+    /// `eeprom` property takes and what [`Device::flush`] writes back. A
+    /// host that keeps a part's identity and its counters between runs
+    /// without a medium saves this.
+    #[must_use]
+    pub fn eeprom(&self) -> Vec<u8> {
+        self.shared.state.lock().eeprom_image()
+    }
+
+    /// Write the EEPROM back to the medium `eeprom` was installed from, if
+    /// there is one and it changed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] if the medium is read only, or refused the write.
+    pub fn write_back(&self) -> Result<()> {
+        let Some(medium) = &self.shared.eeprom else {
+            return Ok(());
+        };
+        let image = self.eeprom();
+        let mut persisted = self.shared.persisted.lock();
+        if *persisted == image {
+            return Ok(());
+        }
+        if medium.is_read_only() {
+            return Err(Error::State(alloc::format!(
+                "this ATECC's medium ({}) is read only and the guest changed the part",
+                medium.describe()
+            )));
+        }
+        medium
+            .write_at(0, &image)
+            .map_err(|e| medium::error_at(0, e))?;
+        medium.flush().map_err(|e| medium::error_at(0, e))?;
+        *persisted = image;
+        Ok(())
+    }
+}
+
+/// The `eeprom` image: the configuration zone, the OTP zone, the data zone,
+/// then `Counter[0]` and `Counter[1]` as little-endian 32-bit values.
+pub const EEPROM_BYTES: usize = CONFIG_BYTES + OTP_BYTES + DATA_BYTES + 8;
+
+/// The SWI GPIO's output wire (DS40002249B §8.4): the pin a Coldcard's
+/// genuine light hangs on.
+pub const GPIO_PIN: &str = "gpio";
+
+/// Eighteen hex digits as the nine-byte serial number.
+fn parse_serial(text: &str) -> Option<[u8; 9]> {
+    let digits = text.as_bytes();
+    if digits.len() != 18 {
+        return None;
+    }
+    let mut out = [0u8; 9];
+    for (i, byte) in out.iter_mut().enumerate() {
+        let pair = core::str::from_utf8(&digits[i * 2..i * 2 + 2]).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Where a slot starts in the flattened data zone.
@@ -1317,6 +1500,33 @@ impl State {
         out
     }
 
+    /// The part's non-volatile state as one [`EEPROM_BYTES`] image.
+    fn eeprom_image(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(EEPROM_BYTES);
+        out.extend_from_slice(&self.config);
+        out.extend_from_slice(&self.otp);
+        out.extend_from_slice(&self.data);
+        for counter in self.counters {
+            out.extend_from_slice(&counter.to_le_bytes());
+        }
+        out
+    }
+
+    /// Take that image back. The caller has checked its length.
+    fn load_eeprom(&mut self, image: &[u8]) {
+        let (config, rest) = image.split_at(CONFIG_BYTES);
+        let (otp, rest) = rest.split_at(OTP_BYTES);
+        let (data, counters) = rest.split_at(DATA_BYTES);
+        self.config.copy_from_slice(config);
+        self.otp.copy_from_slice(otp);
+        self.data.copy_from_slice(data);
+        for (i, counter) in self.counters.iter_mut().enumerate() {
+            let mut word = [0u8; 4];
+            word.copy_from_slice(&counters[i * 4..i * 4 + 4]);
+            *counter = u32::from_le_bytes(word).min(COUNTER_MAX);
+        }
+    }
+
     /// `TempKey` as the session key of an encrypted read or write under
     /// `key`: valid, left by a `GenDig`, and that `GenDig` over `key`.
     fn session_for(&self, key: usize) -> core::result::Result<[u8; 32], u8> {
@@ -1339,6 +1549,22 @@ impl State {
         self.sha_msg.clear();
         self.sha_active = false;
         self.sha_hmac_key = None;
+        self.auth_key = None;
+    }
+
+    /// `CountMatch` (config byte 18): the value `Counter[0]` may not reach
+    /// while a `LimitedUse` key is used, read from the first four bytes of
+    /// the slot bits 7:4 name, with its low five bits masked (rsemu #27's
+    /// comment, §3.4). `None` when bit 0 does not enable it.
+    fn count_match(&self) -> Option<u32> {
+        let byte = self.config[18];
+        if byte & 0x01 == 0 {
+            return None;
+        }
+        let base = slot_offset(usize::from(byte >> 4)) as usize;
+        let mut word = [0u8; 4];
+        word.copy_from_slice(&self.data[base..base + 4]);
+        Some(u32::from_le_bytes(word) & !31)
     }
 
     /// Whether the configuration zone is locked (§2.2).
@@ -1406,7 +1632,12 @@ impl Shared {
         state.config[13] = u8::from(self.part.has_aes());
         state.config[14] = self.interface.i2c_enable();
         state.config[15] = 0x00;
-        state.config[16] = self.address << 1;
+        // Byte 16 is `I2C_Address` on an I²C part and the GPIO control on an
+        // SWI one (DS40002249B §8.4), where a provisioned image's value — a
+        // Coldcard's `E1` — has to survive (rsemu #27's comment, §6).
+        if self.interface == Interface::I2c {
+            state.config[16] = self.address << 1;
+        }
         self.publish(&state);
     }
 
@@ -1629,6 +1860,74 @@ impl Shared {
         self.publish(state);
     }
 
+    /// Everything §2.2.6 asks before slot `slot`'s key is used, and the use
+    /// itself where it is counted.
+    ///
+    /// * `ReqAuth`: a `CheckMac` on the slot `AuthKey` names must have
+    ///   succeeded since the part last slept.
+    /// * `ReqRandom`, when the command combines the key with `TempKey`: the
+    ///   `TempKey` must come from the part's own random number.
+    /// * `LimitedUse` (`SlotConfig` bit 5) with `CountMatch`: each use counts
+    ///   `Counter[0]` up by one, and once it has reached the match value the
+    ///   use fails. Check, then count — the order the Coldcard's accounting
+    ///   assumes (rsemu #27's comment, §3.4: the first PIN on a fresh unit
+    ///   leaves the counter at 19); the data sheets leave both open.
+    ///
+    /// These apply to a slot used *as a key* — `GenDig`, `MAC`, `CheckMac`,
+    /// `HMAC`, `SHA`'s HMAC start, `DeriveKey`, `Sign`, `ECDH`, `AES` — and not
+    /// to the target of a `Read` or `Write`, whose policy is `SlotConfig`'s:
+    /// a Coldcard reads slot 9 (AuthKey 3) right after authorising slot 1.
+    fn use_key(
+        &self,
+        state: &mut State,
+        slot: usize,
+        with_temp_key: bool,
+    ) -> core::result::Result<(), u8> {
+        let key_config = state.key_config(slot);
+        if key_config & 0x0080 != 0 {
+            let auth = ((key_config >> 8) & 0x0f) as u8;
+            if state.auth_key != Some(auth) {
+                return Err(STATUS_EXEC);
+            }
+        }
+        if with_temp_key
+            && key_config & 0x0040 != 0
+            && (!state.temp_key_valid || state.temp_key_from_input)
+        {
+            return Err(STATUS_EXEC);
+        }
+        if state.slot_config(slot) & 0x0020 != 0 {
+            let used = state.counters[0];
+            if used >= COUNTER_MAX || state.count_match().is_some_and(|m| used >= m) {
+                return Err(STATUS_EXEC);
+            }
+            state.counters[0] = used + 1;
+        }
+        Ok(())
+    }
+
+    /// Put the GPIO's level on its wire, if it moved. Called with **no lock
+    /// held**, after a command that may have moved it has run.
+    fn drive_gpio(&self) {
+        let level = self.state.lock().gpio;
+        let code = u8::from(level);
+        if self.gpio_driven.swap(code, Ordering::Relaxed) == code {
+            return;
+        }
+        let pin = self.gpio_pin.lock().clone();
+        if let Some(pin) = pin {
+            pin.set(Level::from_bool(level));
+        }
+    }
+
+    /// The GPIO's power-up level: `GPIODefault`, config byte 16 bit 2, on an
+    /// SWI part in a GPIO mode (DS40002249B §8.4).
+    fn gpio_default(&self, state: &State) -> bool {
+        self.interface == Interface::Swi
+            && state.config[16] & 0x03 != 0
+            && state.config[16] & 0x04 != 0
+    }
+
     /// Datasheet microseconds into this board's ticks.
     fn scaled(&self, us: u64) -> u64 {
         us.saturating_mul(self.exec_scale)
@@ -1649,6 +1948,7 @@ impl Shared {
     ) -> core::result::Result<Vec<u8>, u8> {
         match opcode {
             OP_INFO => self.op_info(state, param1, param2),
+            OP_DERIVEKEY => self.op_derivekey(state, param1, param2, data),
             OP_READ => self.op_read(state, param1, param2),
             OP_WRITE => self.op_write(state, param1, param2, data),
             OP_LOCK => self.op_lock(state, param1, param2),
@@ -1669,7 +1969,7 @@ impl Shared {
             OP_AES => self.op_aes(state, param1, param2, data),
             OP_SELFTEST => self.op_selftest(state, param1),
             OP_PAUSE => self.op_pause(state, param1),
-            // A command this model does not implement. `DeriveKey`, `KDF` and
+            // A command this model does not implement. `KDF` and
             // `SecureBoot` land here, and a parse error is the honest answer:
             // inventing their message layouts would be worse than the gap the
             // module docs admit to.
@@ -1680,7 +1980,12 @@ impl Shared {
     // -- the commands -------------------------------------------------------
 
     /// `Info` (§9.2): four bytes about the part.
-    fn op_info(&self, state: &State, mode: u8, param2: u16) -> core::result::Result<Vec<u8>, u8> {
+    fn op_info(
+        &self,
+        state: &mut State,
+        mode: u8,
+        param2: u16,
+    ) -> core::result::Result<Vec<u8>, u8> {
         match mode {
             // Revision. The one mode every driver calls first, because it is
             // legal on a blank part and identifies the silicon.
@@ -1709,8 +2014,40 @@ impl Shared {
                 }
                 Ok(alloc::vec![byte, 0, 0, 0])
             }
-            // GPIO (608). This model has no GPIO pin, and says so.
-            0x03 if self.part.has_aes() => Ok(alloc::vec![0, 0, 0, 0]),
+            // GPIO (608, DS40002249B §8.4): on an SWI part `SCL` is a pin
+            // config byte 16 governs — bits 1:0 the mode, bit 2 the power-up
+            // level, bits 7:4 `SignalKey`. `param2` bit 1 asks for a write of
+            // bit 0, applied before the answer, which is the pin's level
+            // afterwards (rsemu #27's comment, §4.1 and §6):
+            //
+            // * mode 1, the authorisation output: driving it high works only
+            //   after a `CheckMac` on `SignalKey` succeeded; low always does.
+            //   This is the Coldcard's genuine light, green only for a
+            //   firmware whose digest the part has seen.
+            // * mode 3, an output: either level.
+            // * modes 0 and 2, disabled or an input: nothing moves, and the
+            //   pin reads low.
+            //
+            // The pin latches: sleep does not reset it (the product's green
+            // light survives the many sleeps of normal use); a power cycle
+            // does. An I²C part has no GPIO, and byte 16 is its address.
+            0x03 if self.part.has_aes() => {
+                let control = state.config[16];
+                if self.interface == Interface::Swi && param2 & 0x02 != 0 {
+                    let want = param2 & 0x01 != 0;
+                    match control & 0x03 {
+                        0x01 => {
+                            if !want || state.auth_key == Some(control >> 4) {
+                                state.gpio = want;
+                            }
+                        }
+                        0x03 => state.gpio = want,
+                        _ => {}
+                    }
+                }
+                let level = self.interface == Interface::Swi && state.gpio;
+                Ok(alloc::vec![u8::from(level), 0, 0, 0])
+            }
             _ => Err(STATUS_PARSE),
         }
     }
@@ -1974,6 +2311,68 @@ impl Shared {
         Ok(alloc::vec![STATUS_OK])
     }
 
+    /// `DeriveKey` (§9.2): replace a slot's key with a digest of its parent
+    /// and `TempKey`.
+    ///
+    /// The target's `WriteConfig` says whether it may be derived and from
+    /// what (§2.2.5's table for `DeriveKey`): bit 1 set allows it, bit 2 set
+    /// takes the parent from the target's `WriteKey` ("create") and clear
+    /// from the target itself ("roll"), and bit 0 set with bit 1 is invalid.
+    /// The new key is SHA-256 of `ParentKey ‖ Opcode ‖ Mode ‖ Param2[2] ‖
+    /// SN[8] ‖ SN[0:1] ‖ 0x00 × 25 ‖ TempKey`, the `GenDig` layout, which is
+    /// the reading rsemu #27's comment leaves open (§6, "DeriveKey") and the
+    /// only thing a host can observe of it is that the old key stops working:
+    /// a Coldcard destroys its pairing key this way to brick itself, rolling
+    /// slot 1 under a random nonce whose `TempKey` it never computes.
+    ///
+    /// Bit 3 — an authorising MAC in the data — is not modelled, and such a
+    /// slot answers an execution error rather than a guessed MAC check.
+    fn op_derivekey(
+        &self,
+        state: &mut State,
+        mode: u8,
+        param2: u16,
+        data: &[u8],
+    ) -> core::result::Result<Vec<u8>, u8> {
+        if !data.is_empty() {
+            return Err(STATUS_PARSE);
+        }
+        if !state.data_locked() || !state.temp_key_valid {
+            return Err(STATUS_EXEC);
+        }
+        let target = usize::from(param2 & 0x0f);
+        let write_config = (state.slot_config(target) >> 12) as u8;
+        if write_config & 0b0010 == 0 || write_config & 0b1001 != 0 {
+            return Err(STATUS_EXEC);
+        }
+        if state.slot_locked(target) {
+            return Err(STATUS_EXEC);
+        }
+        // Mode bit 2 must agree with `TempKey.SourceFlag`, as in `MAC`.
+        if (mode & 0x04 != 0) != state.temp_key_from_input {
+            return Err(STATUS_EXEC);
+        }
+        let parent = if write_config & 0b0100 != 0 {
+            state.write_key(target)
+        } else {
+            target
+        };
+        self.use_key(state, target, true)?;
+        let mut msg = Vec::with_capacity(96);
+        msg.extend_from_slice(&state.key_bytes(parent));
+        msg.push(OP_DERIVEKEY);
+        msg.push(mode);
+        msg.extend_from_slice(&param2.to_le_bytes());
+        msg.push(state.serial[8]);
+        msg.extend_from_slice(&state.serial[0..2]);
+        msg.extend_from_slice(&[0u8; 25]);
+        msg.extend_from_slice(&state.temp_key);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(Sha256::digest(&msg).as_ref());
+        state.set_key_bytes(target, &key);
+        Ok(alloc::vec![STATUS_OK])
+    }
+
     /// `UpdateExtra` (§9.2): the two configuration bytes that stay writable
     /// after the zone is locked.
     fn op_update_extra(
@@ -2015,6 +2414,12 @@ impl Shared {
                 if state.counters[id] >= COUNTER_MAX {
                     // The counter is monotonic and 21 bits wide; at its limit
                     // the command fails and the value stays where it is.
+                    return Err(STATUS_EXEC);
+                }
+                // With `CountMatch` on, counter 0 does not count past the
+                // match value: a Coldcard writes the new match value first
+                // and then counts up to it (rsemu #27's comment, §3.4).
+                if id == 0 && state.count_match().is_some_and(|m| state.counters[0] >= m) {
                     return Err(STATUS_EXEC);
                 }
                 state.counters[id] += 1;
@@ -2085,10 +2490,18 @@ impl Shared {
                 state.temp_key_gendig = false;
                 Ok(rand_out.to_vec())
             }
-            // Pass-through: the host's thirty-two bytes *are* TempKey.
+            // Pass-through: the host's thirty-two bytes *are* TempKey — or,
+            // with target bits 7:6 = `01` (608), the message-digest buffer,
+            // leaving TempKey alone (`Nonce 43`, rsemu #27's comment §4.1).
             0x03 => {
                 if data.len() != 32 {
                     return Err(STATUS_PARSE);
+                }
+                if mode >> 6 == 0b01 {
+                    let mut digest = [0u8; 32];
+                    digest.copy_from_slice(data);
+                    state.msg_digest = Some(digest);
+                    return Ok(alloc::vec![STATUS_OK]);
                 }
                 state.temp_key.copy_from_slice(data);
                 state.temp_key_valid = true;
@@ -2127,7 +2540,10 @@ impl Shared {
                 v
             }
             // Data: the slot's key.
-            0x02 => state.key_bytes(slot),
+            0x02 => {
+                self.use_key(state, slot, true)?;
+                state.key_bytes(slot)
+            }
             // Counter: the 608's zone 4. No key block — 32 zeros — and the
             // counter's value folded in where the data layout has its 25
             // zero bytes: `00 ‖ count, LE ‖ 00 × 20` (rsemu #27's comment,
@@ -2248,6 +2664,7 @@ impl Shared {
             }
             state.temp_key
         } else {
+            self.use_key(state, slot, mode & 0x01 != 0)?;
             state.key_bytes(slot)
         };
         // Mode bit 0: the second thirty-two are TempKey rather than the
@@ -2304,6 +2721,7 @@ impl Shared {
             }
             state.temp_key
         } else {
+            self.use_key(state, slot, mode & 0x01 != 0)?;
             state.key_bytes(slot)
         };
         let second = if mode & 0x01 != 0 {
@@ -2332,9 +2750,13 @@ impl Shared {
         msg.extend_from_slice(&state.serial[0..2]);
         msg.extend_from_slice(&other[11..13]);
         let expect = Sha256::digest(&msg);
+        // The authorisation `ReqAuth` and the GPIO's authorisation output ask
+        // for: this slot, until the part sleeps or a later `CheckMac` fails.
         if expect.as_ref() == &data[32..64] {
+            state.auth_key = Some(slot as u8);
             Ok(alloc::vec![STATUS_OK])
         } else {
+            state.auth_key = None;
             Err(STATUS_MISCOMPARE)
         }
     }
@@ -2356,6 +2778,7 @@ impl Shared {
             return Err(STATUS_EXEC);
         }
         let slot = usize::from(param2 & 0x0f);
+        self.use_key(state, slot, true)?;
         let key = state.key_bytes(slot);
         let temp = state.temp_key;
         let msg = Shared::mac_message(state, OP_HMAC, mode, param2, &[0u8; 32], &temp);
@@ -2394,6 +2817,9 @@ impl Shared {
             // its attempt counter and its anti-phishing words).
             0x04 => {
                 let slot = usize::from(param2 & 0x0f);
+                // Slot 4 of a Coldcard is `LimitedUse`: every PIN attempt
+                // costs one count here, right or wrong (§3.4).
+                self.use_key(state, slot, false)?;
                 let key = state.key_bytes(slot);
                 state.sha_msg.clear();
                 state.sha_active = true;
@@ -2537,17 +2963,25 @@ impl Shared {
         if mode & 0x80 == 0 {
             return Err(STATUS_PARSE);
         }
-        if !state.temp_key_valid {
+        // Bit 5 (608): the message is the message-digest buffer rather than
+        // `TempKey` — what a Coldcard Mk4's `Sign E0` takes after its
+        // `Nonce 43` (rsemu #27's comment, §4.2 O).
+        let digest = if mode & 0x20 != 0 {
+            state.msg_digest.ok_or(STATUS_EXEC)?
+        } else if state.temp_key_valid {
+            state.temp_key
+        } else {
             return Err(STATUS_EXEC);
-        }
+        };
         let slot = usize::from(param2 & 0x0f);
         if !state.is_private(slot) {
             return Err(STATUS_EXEC);
         }
+        self.use_key(state, slot, false)?;
         let private = state.key_bytes(slot);
         let key = EcdsaPrivateKey::from_bytes(&private).map_err(|_| STATUS_ECC_FAULT)?;
         let sig = key
-            .sign_prehash::<Sha256>(&state.temp_key)
+            .sign_prehash::<Sha256>(&digest)
             .map_err(|_| STATUS_ECC_FAULT)?;
         // The part's `k` (see "The entropy meter" in the module docs).
         self.meter.consume(32);
@@ -2622,6 +3056,7 @@ impl Shared {
         if !state.is_private(slot) {
             return Err(STATUS_EXEC);
         }
+        self.use_key(state, slot, false)?;
         let private = state.key_bytes(slot);
         let key = EcdhPrivateKey::from_bytes(&private).map_err(|_| STATUS_ECC_FAULT)?;
         let mut sec1 = [0u8; 65];
@@ -2666,6 +3101,7 @@ impl Shared {
             k
         } else {
             let slot = usize::from(param2 & 0x0f);
+            self.use_key(state, slot, false)?;
             let block = usize::from((mode >> 6) & 0x03);
             let full = state.key_bytes(slot);
             let at = (block * 16) % 32;
@@ -2934,12 +3370,16 @@ impl I2cSlave for Shared {
     }
 
     fn stop(&self) {
-        let mut state = self.state.lock();
-        if state.phase == Phase::Command && !state.rx.is_empty() {
-            let now = self.now(&state);
-            self.start_command(&mut state, now);
+        {
+            let mut state = self.state.lock();
+            if state.phase == Phase::Command && !state.rx.is_empty() {
+                let now = self.now(&state);
+                self.start_command(&mut state, now);
+            }
+            state.phase = Phase::Idle;
         }
-        state.phase = Phase::Idle;
+        // A command may have moved the GPIO: its wire, with no lock held.
+        self.drive_gpio();
     }
 
     fn peek(&self) -> u8 {
@@ -3036,6 +3476,23 @@ impl Shared {
 
 impl SwiSlave for Shared {
     fn token(&self, token: Token, low_ns: u64) {
+        self.swi_token(token, low_ns);
+        // A command may have moved the GPIO: its wire, with no lock held.
+        self.drive_gpio();
+    }
+
+    fn next_token(&self) -> Option<Token> {
+        self.swi_next_token()
+    }
+
+    fn peek_token(&self) -> Option<Token> {
+        self.swi_peek_token()
+    }
+}
+
+impl Shared {
+    /// [`SwiSlave::token`], under the lock.
+    fn swi_token(&self, token: Token, low_ns: u64) {
         let mut state = self.state.lock();
         let now = self.now(&state);
         self.expire_watchdog(&mut state, now);
@@ -3088,7 +3545,8 @@ impl SwiSlave for Shared {
         self.publish(&state);
     }
 
-    fn next_token(&self) -> Option<Token> {
+    /// [`SwiSlave::next_token`].
+    fn swi_next_token(&self) -> Option<Token> {
         let mut state = self.state.lock();
         let now = self.now(&state);
         self.expire_watchdog(&mut state, now);
@@ -3113,7 +3571,8 @@ impl SwiSlave for Shared {
         Some(Token::of(bit))
     }
 
-    fn peek_token(&self) -> Option<Token> {
+    /// [`SwiSlave::peek_token`].
+    fn swi_peek_token(&self) -> Option<Token> {
         // The `MemAttrs::debug` rule on a bus: a monitor's look moves nothing,
         // so this expires no timer and advances no bit — it only declines to
         // report a token a timer has already taken away.
@@ -3164,12 +3623,20 @@ impl Device for Atecc {
             self.shared.go_to_sleep(&mut state);
             state.awake_until = 0;
             state.busy_until = 0;
+            state.gpio = self.shared.gpio_default(&state);
             // The stream goes back to its seed, so a reset-and-rerun deals the
             // same numbers and generates the same keys.
             state.stream.rewind();
             self.shared.publish(&state);
         }
         self.wires.reset();
+        self.shared.drive_gpio();
+    }
+
+    fn flush(&self) -> Result<()> {
+        // What a run ends with: the part's EEPROM back to the medium it came
+        // from, if a command changed it.
+        self.write_back()
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -3208,10 +3675,14 @@ impl Device for Atecc {
         // mid-stream rather than replaying numbers a guest already has.
         state.stream.save(w)?;
         let tail = Tail::of(&state);
+        let (auth, gpio) = (state.auth_key, state.gpio);
         drop(state);
         self.wires.snapshot().write(w)?;
         // Version 3's tail, after everything version 2 wrote (`migrations`).
-        tail.write(w)
+        tail.write(w)?;
+        // Version 4's: the authorisation and the GPIO.
+        w.write_u8(auth.unwrap_or(0xff))?;
+        w.write_bool(gpio)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -3294,7 +3765,16 @@ impl Device for Atecc {
         let bits = SlaveWiresState::read(r)?;
         self.wires.restore(bits);
         let tail = Tail::read(r)?;
-        tail.apply(&mut self.shared.state.lock());
+        let auth = r.read_u8()?;
+        let gpio = r.read_bool()?;
+        {
+            let mut state = self.shared.state.lock();
+            tail.apply(&mut state);
+            state.auth_key = (usize::from(auth) < SLOTS).then_some(auth);
+            state.gpio = gpio;
+        }
+        // Whole: the machine restores the nets after the devices.
+        self.shared.gpio_driven.store(2, Ordering::Relaxed);
         Ok(())
     }
 
@@ -3322,14 +3802,21 @@ impl Device for Atecc {
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
         match port {
+            GPIO_PIN => {
+                *self.shared.gpio_pin.lock() = Some(source);
+                // Whole: the pin just connected has never been driven.
+                self.shared.gpio_driven.store(2, Ordering::Relaxed);
+                self.shared.drive_gpio();
+                return Ok(());
+            }
             line::SCL_NAME => self.wires.connect(line::SCL, source),
             line::SDA_NAME => self.wires.connect(line::SDA, source),
             _ => {
                 return Err(Error::Config {
                     at: String::from(port),
                     message: alloc::format!(
-                        "an ATECC drives only `{}` and `{}`, and only ever low: both are \
-                         open-drain (§7.1)",
+                        "an ATECC drives `{}` and `{}`, only ever low (both are open-drain, \
+                         §7.1), and an SWI part's `{GPIO_PIN}`",
                         line::SCL_NAME,
                         line::SDA_NAME
                     ),
@@ -3339,7 +3826,12 @@ impl Device for Atecc {
         Ok(())
     }
 
-    fn announce(&self, _port: &str) {
+    fn announce(&self, port: &str) {
+        if port == GPIO_PIN {
+            self.shared.gpio_driven.store(2, Ordering::Relaxed);
+            self.shared.drive_gpio();
+            return;
+        }
         self.wires.announce();
     }
 
@@ -3378,15 +3870,15 @@ impl Instance for Atecc {}
 pub static ATECC_CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "Microchip ATECC508A/608A/608B CryptoAuthentication secure element on I2C: zones \
-              and locks, the wake/sleep watchdog, CRC-16 packets, SHA/HMAC/MAC, P-256 keygen, \
-              sign, verify and ECDH",
+    summary: "Microchip ATECC508A/608A/608B/608C CryptoAuthentication secure element on I2C \
+              and SWI: zones and locks, the wake/sleep watchdog, CRC-16 packets, SHA/HMAC/MAC, \
+              key policy, P-256 keygen, sign, verify and ECDH, the SWI GPIO",
     properties: &[
         PropertySpec {
             name: "part",
             kind: ValueKind::Str,
             required: false,
-            summary: "atecc508a, atecc608a or atecc608b (default atecc608a)",
+            summary: "atecc508a, atecc608a, atecc608b or atecc608c (default atecc608a)",
         },
         PropertySpec {
             name: "seed",
@@ -3465,6 +3957,18 @@ pub static ATECC_CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "the named single-wire link to hang off (§8)",
+        },
+        PropertySpec {
+            name: "serial",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the nine-byte serial number as 18 hex digits, instead of one derived from the seed",
+        },
+        PropertySpec {
+            name: "eeprom",
+            kind: ValueKind::Media,
+            required: false,
+            summary: "the whole part (config, OTP, data, two counters; 1408 bytes); an installed medium is written back at the end of a run",
         },
     ],
     construct: |props| Ok(Box::new(Atecc::new(props)?)),
@@ -3547,6 +4051,13 @@ impl Tail {
 /// an older build loads through [`Machine::load`](crate::machine::Machine::load)
 /// with nothing for the caller to arrange.
 ///
+/// # v3 -> v4: the authorisation and the GPIO
+///
+/// v4 appends the slot the last `CheckMac` authorised (`0xFF` for none) and
+/// the GPIO's level. A v3 build had neither: no authorisation, which a
+/// firmware that re-authorises before each step (as the Coldcard's does)
+/// never notices, and the pin low.
+///
 /// # v2 -> v3: the HMAC context, the session binding, the digest buffer
 ///
 /// v3 appends three volatile registers after everything v2 wrote. The v2
@@ -3563,6 +4074,12 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
         Tail::default().write(out)
+    })?;
+    migrations.register(CLASS_NAME, 3, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_u8(0xff)?;
+        out.write_bool(false)
     })
 }
 
@@ -3585,6 +4102,10 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("interface", ValueKind::Str).values(&["i2c", "swi"]))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("swi", ValueKind::Str))
+        .prop(PropSchema::new("serial", ValueKind::Str))
+        .prop(PropSchema::new("eeprom", ValueKind::Media))
         .port(line::SCL_NAME, PortDir::InOut)
         .port(line::SDA_NAME, PortDir::InOut)
+        // An SWI part's GPIO (DS40002249B §8.4): the genuine light.
+        .port(GPIO_PIN, PortDir::Out)
 }

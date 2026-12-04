@@ -2098,11 +2098,13 @@ dev-st25r3916 = ["bus-i2c"]
 # 04 11 33 43 token, the four flags, the eight-token LSb-first bytes of a
 # group, the section 8.3.1 I/O timeout that puts the part to sleep after a
 # malformed token, and the same section 6.3 watchdog. `interface` decides the
-# `I2C_Enable` configuration byte firmware reads. Needs `bus-i2c` and `bus-swi`
+# `I2C_Enable` configuration byte firmware reads. Needs `bus-i2c` and `bus-swi`,
+# `dev-medium` for the `eeprom` image a host keeps between runs (the zones and
+# the counters are EEPROM, and a Coldcard's light and PIN counter live there),
 # and pulls `purecrypto` for SHA-256, HMAC, AES-128 and P-256; every "random"
 # byte and every generated key comes from the board's `seed`, so two runs deal
 # the same keys and hash the same.
-dev-atecc = ["bus-i2c", "bus-swi", "dep:purecrypto"]
+dev-atecc = ["bus-i2c", "bus-swi", "dev-medium", "dep:purecrypto"]
 
 # The Infineon OPTIGA Trust M (SLS32AIA) secure element
 # (src/dev/infineon/optiga/): the part Trezor's Safe 3, 5 and 7 pair their MCU
