@@ -95,6 +95,7 @@ the question never arises.
 | [`platforms/stm32wb-inventory.md`](platforms/stm32wb-inventory.md) | Every STM32WB peripheral's base, size, class, vector and RCC bit, and the exact WB35-vs-WB55 diff the board generator is drawn from |
 | [`platforms/stm32l4.md`](platforms/stm32l4.md) | The `stm32l476`, `stm32l496` and `stm32l4s5` boards, the STM32L4s and the L4+ (the L496 and L4S5 with the firewall in the core's bus path, the L4S5's OCTOSPI I/O manager): what stands at every address the CMSIS header defines, what has no class, what RM0351 and the datasheet settled, and what was not verified against them |
 | [`platforms/stm32c0.md`](platforms/stm32c0.md) | The `stm32c011` board and the same chip as a `template`: what is at each address, the HSI48 clock tree, why there is no system bootloader, and how two chips share one board and one I2C bus |
+| [`platforms/nrf52.md`](platforms/nrf52.md) | The `nrf52832` and `nrf52840` boards: the shared tasks/events/PPI shape, EasyDMA, every block modelled, and what is not here yet (the RADIO, CCM/AAR) |
 
 #### Which board boots what, and how far
 

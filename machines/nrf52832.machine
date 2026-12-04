@@ -1,0 +1,189 @@
+# nrf52832 — a Nordic Semiconductor nRF52832-QFAA.
+#
+#   rsemu run nrf52832 --media firmware=app.bin
+#
+# A Cortex-M4 with FPv4-SP-D16 at 64 MHz, 512 KiB of flash at zero and
+# 64 KiB of RAM, in the QFN48 package of Nordic's nRF52 DK (PCA10040), with
+# UARTE0 — the DK's J-Link virtual COM port — as the console. The core boots
+# straight from flash: VTOR is zero and the vector table is the image's first
+# bytes, as a SoftDevice-less application or an MBR is linked.
+#
+# Sources. Nordic **nRF52832 Product Specification** v1.4 for the memory map
+# (§9, "Memory"; the Code RAM alias at 0x00800000), the instantiation table
+# (§15.2: every peripheral's ID, base address and interrupt number — on an
+# nRF52 the three are one number) and every block below. Nordic's MDK in
+# nrfx v4.7.1 (BSD-3-Clause, © Nordic Semiconductor ASA): `nrf52.svd` for the
+# base addresses and the FICR's factory values, `nrf52832_vectors.h` and
+# `nrf52.h` (`__NVIC_PRIO_BITS` = 3) for the vector table. docs/platforms/
+# nrf52.md has the full account. No emulator source of any licence was
+# consulted (ROADMAP.md §1).
+#
+# ---------------------------------------------------------------------------
+# How an nRF52 board file reads
+# ---------------------------------------------------------------------------
+#
+# * **The ID is the address is the interrupt.** Peripheral n is at
+#   0x40000000 + n * 0x1000 and raises cpu.irq{n}. Each `nrf.*` object takes
+#   its `id`, which is also how the PPI finds its events.
+# * **Every block names the PPI** (`ppi = ppi`): that is the route its events
+#   take to whatever tasks the firmware connects them to, without the CPU.
+# * **Two clocks.** HFCLK is the 64 MHz the core runs on; the peripherals'
+#   16 MHz PCLK16M is a quarter of it. LFCLK is the 32.768 kHz crystal the RTCs
+#   and the watchdog count. The CLOCK block's start tasks start nothing here —
+#   both run from power-on — and say so at once.
+# * **Shared IDs.** SPIM0/SPIS0/TWIM0 are one instance at ID 3, and so on: one
+#   `nrf.serial` object, which is whichever of them ENABLE selects.
+# * **What is not here** is mapped as `nrf.absent`, reading zero: the RADIO
+#   (2.4 GHz, BLE), NFCT, SAADC, QDEC, COMP/LPCOMP, the PWMs, PDM, MWU, I2S,
+#   the FPU's exception block and CCM/AAR. Firmware that configures them runs on; firmware
+#   that waits on them waits forever.
+
+machine "nrf52832" {
+  param console = "console"     # UARTE0 — the DK's J-Link VCOM
+  param seed    = 1
+
+  osc hfclk = 64000000 Hz
+  osc lfclk = 32768 Hz
+
+  space mem { width = 32 }
+
+  object cpu "cpu.arm.v7m" {
+    clock         = hfclk
+    space         = mem
+    part          = "cortex-m4f"
+    priority-bits = 3               # __NVIC_PRIO_BITS
+  }
+
+  object ram  "ram"      { size = 64K }
+  object nvmc "nrf.nvmc" { id = 30, size = 512K, image = "firmware" }
+  object ficr "nrf.ficr" {
+    part = 0x52832, variant = "AAE0", package = 0x2000
+    ram-kb = 64, flash-kb = 512, seed = seed
+  }
+  object ppi  "nrf.ppi"  { space = mem }
+
+  object power  "nrf.power" { id = 0, ppi = ppi }
+  object uarte0 "nrf.serial" { id = 2, ppi = ppi, space = mem, clock = hfclk / 4, kind = "uart", port = console }
+  object serial0 "nrf.serial" { id = 3, ppi = ppi, space = mem, clock = hfclk / 4, kind = "spi-twi", spi = "spi0", i2c = "i2c0" }
+  object serial1 "nrf.serial" { id = 4, ppi = ppi, space = mem, clock = hfclk / 4, kind = "spi-twi", spi = "spi1", i2c = "i2c1" }
+  object gpio   "nrf.gpio"  { id = 6, ppi = ppi }
+  object timer0 "nrf.timer" { id = 8, ppi = ppi, clock = hfclk / 4 }
+  object timer1 "nrf.timer" { id = 9, ppi = ppi, clock = hfclk / 4 }
+  object timer2 "nrf.timer" { id = 10, ppi = ppi, clock = hfclk / 4 }
+  object rtc0   "nrf.rtc"   { id = 11, ppi = ppi, clock = lfclk, cc = 3 }
+  object temp   "nrf.temp"  { id = 12, ppi = ppi }
+  object rng    "nrf.rng"   { id = 13, ppi = ppi, clock = hfclk / 4, seed = seed }
+  object ecb    "nrf.ecb"   { id = 14, ppi = ppi, space = mem }
+  object wdt    "nrf.wdt"   { id = 16, ppi = ppi, clock = lfclk }
+  object rtc1   "nrf.rtc"   { id = 17, ppi = ppi, clock = lfclk }
+  object egu0   "nrf.egu"   { id = 20, ppi = ppi }
+  object egu1   "nrf.egu"   { id = 21, ppi = ppi }
+  object egu2   "nrf.egu"   { id = 22, ppi = ppi }
+  object egu3   "nrf.egu"   { id = 23, ppi = ppi }
+  object egu4   "nrf.egu"   { id = 24, ppi = ppi }
+  object egu5   "nrf.egu"   { id = 25, ppi = ppi }
+  object timer3 "nrf.timer" { id = 26, ppi = ppi, clock = hfclk / 4, cc = 6 }
+  object timer4 "nrf.timer" { id = 27, ppi = ppi, clock = hfclk / 4, cc = 6 }
+  object serial2 "nrf.serial" { id = 35, ppi = ppi, space = mem, clock = hfclk / 4, kind = "spi", spi = "spi2" }
+  object rtc2   "nrf.rtc"   { id = 36, ppi = ppi, clock = lfclk }
+
+  # What is on the die and not in the model; see the header.
+  object radio  "nrf.absent" { }
+  object nfct   "nrf.absent" { }
+  object saadc  "nrf.absent" { }
+  object qdec   "nrf.absent" { }
+  object comp   "nrf.absent" { }
+  object pwm0   "nrf.absent" { }
+  object pdm    "nrf.absent" { }
+  object mwu    "nrf.absent" { }
+  object pwm1   "nrf.absent" { }
+  object pwm2   "nrf.absent" { }
+  object i2s    "nrf.absent" { }
+  object fpu    "nrf.absent" { }
+  object ccm    "nrf.absent" { }   # CCM and AAR
+  # Undocumented pages Nordic's start-up code writes for errata workarounds.
+  object errata "nrf.absent" { }
+
+  # ---------------------------------------------------------------------
+  # The map: PS §9 and the instantiation table
+  # ---------------------------------------------------------------------
+  map mem 0x00000000 size 512K = nvmc.flash
+  map mem 0x00800000 size 64K  = ram          # the Code RAM alias
+  map mem 0x10000000 size 4K   = ficr
+  map mem 0x10001000 size 4K   = nvmc.uicr
+  map mem 0x20000000 size 64K  = ram
+
+  map mem 0x40000000 size 4K = power
+  map mem 0x40001000 size 4K = radio
+  map mem 0x40002000 size 4K = uarte0
+  map mem 0x40003000 size 4K = serial0
+  map mem 0x40004000 size 4K = serial1
+  map mem 0x40005000 size 4K = nfct
+  map mem 0x40006000 size 4K = gpio
+  map mem 0x40007000 size 4K = saadc
+  map mem 0x40008000 size 4K = timer0
+  map mem 0x40009000 size 4K = timer1
+  map mem 0x4000a000 size 4K = timer2
+  map mem 0x4000b000 size 4K = rtc0
+  map mem 0x4000c000 size 4K = temp
+  map mem 0x4000d000 size 4K = rng
+  map mem 0x4000e000 size 4K = ecb
+  map mem 0x4000f000 size 4K = ccm
+  map mem 0x40010000 size 4K = wdt
+  map mem 0x40011000 size 4K = rtc1
+  map mem 0x40012000 size 4K = qdec
+  map mem 0x40013000 size 4K = comp
+  map mem 0x40014000 size 4K = egu0
+  map mem 0x40015000 size 4K = egu1
+  map mem 0x40016000 size 4K = egu2
+  map mem 0x40017000 size 4K = egu3
+  map mem 0x40018000 size 4K = egu4
+  map mem 0x40019000 size 4K = egu5
+  map mem 0x4001a000 size 4K = timer3
+  map mem 0x4001b000 size 4K = timer4
+  map mem 0x4001c000 size 4K = pwm0
+  map mem 0x4001d000 size 4K = pdm
+  map mem 0x4001e000 size 4K = nvmc
+  map mem 0x4001f000 size 4K = ppi
+  map mem 0x40020000 size 4K = mwu
+  map mem 0x40021000 size 4K = pwm1
+  map mem 0x40022000 size 4K = pwm2
+  map mem 0x40023000 size 4K = serial2
+  map mem 0x40024000 size 4K = rtc2
+  map mem 0x40025000 size 4K = i2s
+  map mem 0x40026000 size 4K = fpu
+  map mem 0x4006e000 size 4K = errata
+  map mem 0x50000500 size 0x300 = gpio.p0   # P0 at 0x50000000; OUT is at +0x504
+
+  # ---------------------------------------------------------------------
+  # Interrupts: interrupt n is instance n (nrf52832_vectors.h)
+  # ---------------------------------------------------------------------
+  wire power.irq   -> cpu.irq0     # POWER_CLOCK
+  wire uarte0.irq  -> cpu.irq2     # UARTE0_UART0
+  wire serial0.irq -> cpu.irq3     # SPIM0_SPIS0_TWIM0_TWIS0_SPI0_TWI0
+  wire serial1.irq -> cpu.irq4     # SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1
+  wire gpio.irq    -> cpu.irq6     # GPIOTE
+  wire timer0.irq  -> cpu.irq8
+  wire timer1.irq  -> cpu.irq9
+  wire timer2.irq  -> cpu.irq10
+  wire rtc0.irq    -> cpu.irq11
+  wire temp.irq    -> cpu.irq12
+  wire rng.irq     -> cpu.irq13
+  wire ecb.irq     -> cpu.irq14
+  wire wdt.irq     -> cpu.irq16
+  wire rtc1.irq    -> cpu.irq17
+  wire egu0.irq    -> cpu.irq20    # SWI0_EGU0
+  wire egu1.irq    -> cpu.irq21
+  wire egu2.irq    -> cpu.irq22
+  wire egu3.irq    -> cpu.irq23
+  wire egu4.irq    -> cpu.irq24
+  wire egu5.irq    -> cpu.irq25
+  wire timer3.irq  -> cpu.irq26
+  wire timer4.irq  -> cpu.irq27
+  wire serial2.irq -> cpu.irq35    # SPIM2_SPIS2_SPI2
+  wire rtc2.irq    -> cpu.irq36
+
+  # Resets: RESETREAS records which, and nrf.power resets the machine.
+  wire wdt.reset       -> power.dog
+  wire cpu.sysresetreq -> power.sreq
+}

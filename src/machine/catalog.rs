@@ -718,6 +718,31 @@ pub static STM32L4S5: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32l4s5.machine"),
 };
 
+/// A Nordic nRF52832-QFAA, as on the nRF52 DK: a Cortex-M4F at 64 MHz that
+/// boots straight from flash at zero, with UARTE0 as the console. The
+/// `firmware` slot takes the flash image. The RADIO is not modelled.
+#[cfg(feature = "machine-nrf52832")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-nrf52832")))]
+pub static NRF52832: CatalogEntry = CatalogEntry {
+    name: "nrf52832",
+    summary: "nRF52832-QFAA: Cortex-M4F at 64 MHz, 512 KiB flash, 64 KiB RAM, PPI, UARTE0 (no RADIO)",
+    media: &["firmware"],
+    source: include_str!("../../machines/nrf52832.machine"),
+};
+
+/// A Nordic nRF52840-QIAA, as on the nRF52840 DK: the 52832's core with
+/// 1 MiB of flash, 256 KiB of RAM, a second GPIO port and more instances. The
+/// `firmware` slot takes the flash image. The RADIO, USBD and QSPI are not
+/// modelled.
+#[cfg(feature = "machine-nrf52840")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-nrf52840")))]
+pub static NRF52840: CatalogEntry = CatalogEntry {
+    name: "nrf52840",
+    summary: "nRF52840-QIAA: Cortex-M4F at 64 MHz, 1 MiB flash, 256 KiB RAM, P0/P1, PPI, UARTE0/1 (no RADIO, USBD, QSPI)",
+    media: &["firmware"],
+    source: include_str!("../../machines/nrf52840.machine"),
+};
+
 /// A minimal Z80 board, when this build has a Z80.
 ///
 /// A synthetic board rather than a product: ROM at the reset vector, RAM above
@@ -1286,6 +1311,10 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32H743);
     #[cfg(feature = "machine-stm32l4s5")]
     out.push(&STM32L4S5);
+    #[cfg(feature = "machine-nrf52832")]
+    out.push(&NRF52832);
+    #[cfg(feature = "machine-nrf52840")]
+    out.push(&NRF52840);
     #[cfg(feature = "machine-rp2350a")]
     out.push(&RP2350A);
     #[cfg(feature = "machine-rp2350a-riscv")]
@@ -1638,6 +1667,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::stm32::register(&mut reg)?;
     #[cfg(feature = "dev-rp2350")]
     crate::dev::rp2::register(&mut reg)?;
+    #[cfg(feature = "dev-nrf52")]
+    crate::dev::nrf52::register(&mut reg)?;
     #[cfg(feature = "dev-lcdc")]
     crate::dev::lcd::register(&mut reg)?;
     #[cfg(any(
@@ -1856,6 +1887,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::stm32::bind(&mut b)?;
     #[cfg(feature = "dev-rp2350")]
     crate::dev::rp2::bind(&mut b)?;
+    #[cfg(feature = "dev-nrf52")]
+    crate::dev::nrf52::bind(&mut b)?;
     #[cfg(feature = "dev-lcdc")]
     crate::dev::lcd::bind(&mut b)?;
     #[cfg(any(
@@ -2101,6 +2134,10 @@ pub fn classes() -> ClassTable {
     }
     #[cfg(feature = "dev-rp2350")]
     for schema in crate::dev::rp2::schemas() {
+        table.insert(schema);
+    }
+    #[cfg(feature = "dev-nrf52")]
+    for schema in crate::dev::nrf52::schemas() {
         table.insert(schema);
     }
     #[cfg(feature = "cpu-x86")]
@@ -3189,6 +3226,15 @@ mod tests {
             ("stm32l4s5", "firmware") => &[
                 0x00, 0x00, 0x03, 0x20, // SP = 0x20030000
                 0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            // An nRF52 boots straight from flash at zero; the stack is the
+            // top of the 52832's 64 KiB of RAM, which the 52840 has too.
+            // `tests/nrf52_board.rs` has the programs that do something.
+            #[cfg(any(feature = "machine-nrf52832", feature = "machine-nrf52840"))]
+            ("nrf52832" | "nrf52840", "firmware") => &[
+                0x00, 0x00, 0x01, 0x20, // SP = 0x20010000
+                0x09, 0x00, 0x00, 0x00, // PC = 0x00000008 | 1
                 0xfe, 0xe7, // b .
             ],
             // An RP2350 boots a mask ROM at zero. The real one is not ours to
