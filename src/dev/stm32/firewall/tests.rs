@@ -1267,9 +1267,12 @@ fn the_fast_path_decides_exactly_what_the_lock_does() {
         let b = step(&slow, op, at, len, value);
         assert_eq!(a, b, "step {n}: op {op} at {at:#x}/{len}, from {state:?}");
         assert_eq!(fast.resets(), slow.resets(), "step {n}: reset pulses");
+        // One state lock at a time: the two rigs' locks share a rank, and
+        // `core::sync` refuses to nest them.
+        let after_fast = *fast.fw.shared.state.lock();
+        let after_slow = *slow.fw.shared.state.lock();
         assert_eq!(
-            *fast.fw.shared.state.lock(),
-            *slow.fw.shared.state.lock(),
+            after_fast, after_slow,
             "step {n}: op {op} at {at:#x}/{len}, from {state:?}"
         );
         if fast.fw.is_open() {
