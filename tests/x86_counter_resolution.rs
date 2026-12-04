@@ -752,7 +752,22 @@ fn no_counter_runs_backwards_across_a_round_boundary() {
 }
 
 /// A read at one's own position involves nobody else, so dispatching the round
-/// over a task pool cannot change a single sample.
+/// over a task pool cannot change how far a counter moves between two
+/// samples — and moves where it started by at most one of its own ticks.
+///
+/// That second half is not the reads' doing. A deterministic round ends at an
+/// event a device takes on while a processor runs (`TickCursor::settle`): the
+/// 8254 loads a written count on its next clock, and that is an event inside
+/// the round. A dispatched round delivers every event at its end and is not
+/// cut. So the write that starts the HPET's main counter is made in a round
+/// that began somewhere else in the one mode than in the other, and placing a
+/// write from the processor's crystal on the HPET's (`LazyHandle::writer_tick`)
+/// rounds against where the round began: measured, the HPET read one tick
+/// higher in every deterministic sample than in the dispatched one, with
+/// every gap between samples equal. The same rounding moves the 8254's start
+/// by one of its clocks between rounds of a millisecond and of twenty
+/// microseconds, with no mid-round stop involved at all
+/// (`a_timer_armed_early_in_a_round_fires_inside_it_whatever_the_quantum`).
 #[test]
 fn the_same_program_reads_the_same_counters_under_a_dispatched_round() {
     let mut a = board(
@@ -772,11 +787,20 @@ fn the_same_program_reads_the_same_counters_under_a_dispatched_round() {
     run(&mut a);
     run(&mut b);
     for field in 0..FIELDS as usize {
+        let (det, par) = (samples(&mut a, field), samples(&mut b, field));
+        println!("-- column {field}: deterministic {det:?}, dispatched {par:?}");
         assert_eq!(
-            samples(&mut a, field),
-            samples(&mut b, field),
-            "column {field} differs between the deterministic and the \
+            gaps(&det),
+            gaps(&par),
+            "column {field} moves differently between the deterministic and the \
              dispatched round"
+        );
+        assert!(
+            det.iter()
+                .zip(&par)
+                .all(|(d, p)| (d.wrapping_sub(*p) as i32).abs() <= 1),
+            "column {field} starts more than a tick apart between the \
+             deterministic and the dispatched round: {det:?} against {par:?}"
         );
     }
 }
@@ -988,6 +1012,176 @@ fn a_timer_armed_on_a_shared_crystal_fires_its_whole_interval_after_the_arming_i
             SHARED_SPINS.len(),
             "{source:?}: the spins were meant to arm in six different rounds"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// a timer armed early in a round fires inside that round
+// ---------------------------------------------------------------------------
+
+/// The spin before arming for
+/// [`a_timer_armed_early_in_a_round_fires_inside_it_whatever_the_quantum`]:
+/// short, so the arming access lands early in the first millisecond round
+/// and the interval it arms ends inside that same round.
+#[cfg(feature = "dev-q35")]
+const EARLY_SPIN: u32 = 100;
+
+/// The alarm program on `board`, as [`alarm_run`] runs it but with the spin
+/// [`EARLY_SPIN`], rounds of `quantum_ns` and the core on `engine`: what it
+/// recorded, and the machine's state hash.
+#[cfg(feature = "dev-q35")]
+fn alarm_on(
+    board: AlarmBoard,
+    source: Alarm,
+    wait: Wait,
+    quantum_ns: u64,
+    engine: &str,
+) -> (Fired, u64) {
+    let AlarmBoard {
+        name,
+        text,
+        socket,
+        imcr,
+    } = board;
+    let text = text.replace("engine  = \"interp\"", &format!("engine  = \"{engine}\""));
+    let mut options = rsemu::machine::catalog::build_options().expect("this build's classes");
+    options
+        .realize
+        .media
+        .insert("bios", alarm(socket, source, imcr, wait, EARLY_SPIN));
+    for slot in ["vgabios", "hd0", "hd1", "floppy", "cdrom"] {
+        options.realize.media.insert(slot, Vec::new());
+    }
+    options.realize.threading = Some(ThreadingMode::Deterministic);
+    options.realize.scheduler.quantum = GlobalTime::from_nanos(quantum_ns);
+    let registry = rsemu::machine::catalog::registry().expect("this build's registry");
+    let mut m = build(name, &text, &registry, &options)
+        .unwrap_or_else(|e| panic!("{name} does not realize: {e}"));
+    m.reset(ResetKind::Cold);
+    m.sweep();
+    m.run_for(GlobalTime::from_nanos(4_000_000))
+        .expect("the machine runs");
+    let mem = m.space("mem").expect("the memory space");
+    let peek = |at: u32| {
+        mem.read(u64::from(at), Width::U64, MemAttrs::DEBUG)
+            .expect("a mapped word")
+    };
+    let armed_at = peek(ARMED_AT);
+    let fired = Fired {
+        taken: peek(TAKEN) as u32,
+        armed_at,
+        latency: peek(SEEN_AT).wrapping_sub(armed_at),
+    };
+    println!(
+        "-- {name:<16} {source:?} {wait:?} {engine} quantum {quantum_ns} ns: taken {}, armed at \
+         cycle {}, {} cycles after arming",
+        fired.taken, fired.armed_at, fired.latency
+    );
+    (
+        fired,
+        m.state_hash().expect("a deterministic machine hashes"),
+    )
+}
+
+/// The engines this build has for the core.
+#[cfg(feature = "dev-q35")]
+fn x86_engines() -> Vec<&'static str> {
+    let mut out = vec!["interp"];
+    if cfg!(all(feature = "cpu-x86-lift", feature = "jit")) {
+        out.extend(["jit", "jit-host"]);
+    }
+    out
+}
+
+/// A timer armed early in a round fires its interval after the arming
+/// instruction, inside that round — not where the round was planned to end.
+///
+/// A round's end is fixed before the processor runs, from the events the
+/// board's lazily-advanced devices have then. The write that arms a timer
+/// gives a device an event the round was not bounded by, and a device is
+/// delivered its own events at a round's end — so the interrupt waited for
+/// that end unless the processor asked, after the access, whether it had
+/// moved the end of its budget in (`core::sched::TickCursor::settle`). The
+/// tests above arm late enough in a round that the interval always ends in
+/// the next one, which is why they never saw it.
+///
+/// Rounds of twenty microseconds put the event at the start of a round the
+/// scheduler plans with it, which was always exact; rounds of a millisecond
+/// are where it was not. Measured before the core asked, on one-millisecond
+/// rounds and every engine: the APIC 22 812 cycles after the arming access,
+/// the HPET 22 649 and the 8254 22 724 — each at the end of the first round
+/// — against 12 643, 12 641 and 12 642 on twenty-microsecond rounds.
+#[cfg(feature = "dev-q35")]
+#[test]
+fn a_timer_armed_early_in_a_round_fires_inside_it_whatever_the_quantum() {
+    for engine in x86_engines() {
+        for wait in [Wait::Spin, Wait::Halt] {
+            for (source, floor) in alarms(16) {
+                let (short, _) = alarm_on(Q35_ALARM, source, wait, 20_000, engine);
+                let (long, _) = alarm_on(Q35_ALARM, source, wait, 1_000_000, engine);
+                assert_eq!(short.taken, 1, "{source:?} interrupted exactly once");
+                assert!(
+                    (floor..=floor + 400).contains(&short.latency),
+                    "{source:?}, {wait:?}, {engine}: on twenty-microsecond rounds it \
+                     fired {} cycles after arming, not its {floor}",
+                    short.latency
+                );
+                assert!(
+                    short.armed_at + floor < 25_000,
+                    "{source:?}: the interval was meant to end inside the first round"
+                );
+                // The cycle the handler ran on, and to within one clock of
+                // the slowest timer rather than exactly. An `RDTSC` reads a
+                // counter held at the grant while the instruction that
+                // overruns it executes (`State::tsc`), and on rounds of five
+                // hundred cycles either of the two reads can be that
+                // instruction: measured, the arming read four short on the
+                // short rounds and the handler's read one short for the
+                // HPET. And the 8254 loads its count on its next clock after
+                // the arming write, a clock of 21 core cycles, which landed
+                // one clock earlier on the short rounds than on the long
+                // ones before this test's defect was repaired as well as
+                // after. A timer waiting for its round's end is twenty
+                // thousand cycles out, not twenty.
+                let seen = |f: Fired| f.armed_at + f.latency;
+                assert_eq!(long.taken, 1, "{source:?} interrupted exactly once");
+                assert!(
+                    seen(long).abs_diff(seen(short)) <= 24,
+                    "{source:?}, {wait:?}, {engine}: on one-millisecond rounds the timer \
+                     fired at cycle {}, and on twenty-microsecond ones at {} — where the \
+                     round it was armed in ended",
+                    seen(long),
+                    seen(short)
+                );
+                assert!(
+                    (floor..=floor + 400).contains(&long.latency),
+                    "{source:?}, {wait:?}, {engine}: on one-millisecond rounds it fired \
+                     {} cycles after arming, not its {floor}",
+                    long.latency
+                );
+            }
+        }
+    }
+}
+
+/// Every engine stops on the same instruction where the end of its budget
+/// moves in, and so takes the interrupt on the same one: one machine,
+/// whichever engine ran it.
+#[cfg(all(feature = "dev-q35", feature = "cpu-x86-lift", feature = "jit"))]
+#[test]
+fn every_engine_takes_an_early_armed_timer_on_the_same_instruction() {
+    for wait in [Wait::Spin, Wait::Halt] {
+        for (source, _) in alarms(16) {
+            let (want, want_hash) = alarm_on(Q35_ALARM, source, wait, 1_000_000, "interp");
+            for engine in ["jit", "jit-host"] {
+                let (got, hash) = alarm_on(Q35_ALARM, source, wait, 1_000_000, engine);
+                assert_eq!(got, want, "{source:?}, {wait:?}: {engine} fired elsewhere");
+                assert_eq!(
+                    hash, want_hash,
+                    "{source:?}, {wait:?}: {engine} and the interpreter part company"
+                );
+            }
+        }
     }
 }
 
