@@ -91,6 +91,11 @@ machine "stm32l476" {
   object pclk2   "clock" { clock = hclk }
   object timclk1 "clock" { clock = pclk1 }
   object timclk2 "clock" { clock = pclk2 }
+  # RTCCLK, what `RCC_BDCR.RTCSEL` picks: LSE, LSI or HSE / 32 (RM0351
+  # §6.2.14). It hangs off the LSE, the RTC's own can; RCC re-rates it to
+  # the source chosen and holds `rtcen` low until `RTCEN` is set and that
+  # source runs, which out of a backup-domain reset is never.
+  object rtcclk  "clock" { clock = lse }
 
   space mem { width = 32 }
 
@@ -121,6 +126,7 @@ machine "stm32l476" {
     sysclk  = "sysclk", hclk = "hclk"
     pclk1   = "pclk1", pclk2 = "pclk2"
     timclk1 = "timclk1", timclk2 = "timclk2"
+    rtcclk  = "rtcclk"
     # The reset controller: a cause resets the whole chip, not the core alone.
     system-reset = true
   }
@@ -206,7 +212,7 @@ machine "stm32l476" {
   # `RNG_CR` is RNGEN and IE alone: no CED. The RNG has its own clock; its
   # numbers come from `seed`, not the host.
   object rng  "st.rng"  { clock = hse, seed = seed }
-  object rtc  "st.rtc"  { clock = lse, epoch = "2024-01-01T00:00:00" }
+  object rtc  "st.rtc"  { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # ADC1-3 and their common registers, one kilobyte at `ADC1_BASE`
   # (ADC2 +0x100, ADC3 +0x200, `ADC123_COMMON_BASE` +0x300). Every wait is

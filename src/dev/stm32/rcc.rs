@@ -106,6 +106,31 @@
 //! of the HSE crystal rather than as independent cans, and an output of zero
 //! leaves its domain where it was rather than stopping it.
 //!
+//! **RTCCLK is a domain and a pin.** It is zero in the normal course of
+//! things — out of a backup-domain reset `BDCR.RTCSEL` is "no clock" and
+//! `RTCEN` is clear, and selecting an oscillator that has not been started
+//! gives nothing either (RM0351 §6.2.14 and §6.4.29; `rtc_hz` has each
+//! family's selector). So the `rtcclk` domain carries the *rate* whatever
+//! source `RTCSEL` picked, and the `rtcen` pin says whether there is a clock
+//! at all: it is high while `RTCEN` is set **and** the selected source is
+//! running. An `st.rtc` hung off both, rather than off an `osc lse` of its
+//! own, keeps the time the part would:
+//!
+//! ```text
+//! osc lse = 32768 Hz
+//! object rtcclk "clock" { clock = lse }
+//! object rcc "st.rcc" { …, lse = 32768, rtcclk = "rtcclk" }
+//! object rtc "st.rtc" { clock = rtcclk }
+//! wire rcc.rtcen -> rtc.rtcen
+//! ```
+//!
+//! Unlike every other output it is a ratio of the **`lse`** reference, and
+//! hangs off that crystal in the machine file: the RTC keeps a can of its own,
+//! as on the part, rather than becoming a device on the core's crystal. LSI
+//! and HSE / n are exact ratios of it — the deviation below, again. The pin
+//! rather than a gated domain, because a device's domain is a child of the
+//! node it names and a gate does not reach a domain's children.
+//!
 //! # Sources
 //!
 //! * *STM32F405/415, STM32F407/417, STM32F427/437 and STM32F429/439 advanced
@@ -538,7 +563,8 @@ pub const DBP_PIN: &str = "dbp";
 /// depends on (RM0434 §6.4.9).
 pub const SMPSEN_PIN: &str = "smpsen";
 
-/// The name of the RTC clock-enable output (`BDCR.RTCEN`).
+/// The name of the RTC clock-enable output: `BDCR.RTCEN`, high only while the
+/// clock `RTCSEL` selects is running too, so an RTC on it stops with its clock.
 pub const RTCEN_PIN: &str = "rtcen";
 
 /// The name of the backup-domain reset output (`BDCR.BDRST`).
@@ -650,6 +676,7 @@ pub const OUTPUT_TREE: &[(ClockOutput, &str)] = &[
     (ClockOutput::PCLK4, "pclk4"),
     (ClockOutput::HCLK2, "hclk2"),
     (ClockOutput::HCLK4, "hclk4"),
+    (ClockOutput::RTCCLK, "rtcclk"),
 ];
 
 /// Which output `out` hangs off, or `None` when it hangs off the crystal.
@@ -3181,6 +3208,10 @@ impl Registers {
     /// [`ClockForest::set_gated`](crate::core::clock::ClockForest::set_gated)'s
     /// business and belongs with the peripheral clock-enable half of the
     /// problem, not here.
+    ///
+    /// `RTCCLK` is zero in the normal course of things, so it has the `rtcen`
+    /// pin for that instead (see `refresh_outputs`): the domain carries the
+    /// rate, the pin says whether there is one.
     fn drive_domains(&self, rates: &[Rational; ClockOutput::COUNT]) {
         let control = self.control.lock().clone();
         let Some(control) = control else { return };
@@ -3209,7 +3240,17 @@ impl Registers {
             // Up the tree until something this instance drives is found: that
             // domain is the parent the machine file must have given it, so that
             // is what the ratio is against.
-            let mut against = reference;
+            //
+            // RTCCLK is the exception: it hangs off the LSE crystal, not the
+            // HSE, so that an RTC keeps the separate can it has on the part
+            // and is not a device on the core's crystal. LSI and HSE / n are
+            // then exact ratios of the LSE, the same deviation the HSI is of
+            // the HSE. With no LSE fitted there is nothing to rate against.
+            let mut against = if *out == ClockOutput::RTCCLK {
+                Rational::integer(self.freq.lse)
+            } else {
+                reference
+            };
             let mut cursor = *out;
             while let Some(parent) = parent_output(cursor) {
                 if outputs.iter().any(|(o, _)| *o == parent) {
@@ -3257,7 +3298,10 @@ impl Registers {
     /// back into this device, and a level a net is already at is not delivered
     /// at all, so refreshing every connected pin is cheaper than diffing.
     fn refresh_outputs(&self) {
-        let words = self.state.lock().words;
+        let (words, rtc_clocked) = {
+            let state = self.state.lock();
+            (state.words, !self.rtc_hz(&state).is_zero())
+        };
         let bdcr = words[(self.layout.bdcr / 4) as usize];
         let pending: Vec<(WireSource, Level)> = {
             let outputs = self.outputs.lock();
@@ -3265,7 +3309,10 @@ impl Registers {
                 .iter()
                 .map(|(key, source)| {
                     let high = match *key {
-                        KEY_RTCEN => bdcr & (1 << 15) != 0,
+                        // `RTCEN` with something behind it: `rtc_hz` is zero
+                        // while the bit is clear, and while `RTCSEL` names no
+                        // clock or an oscillator that is not ready.
+                        KEY_RTCEN => rtc_clocked,
                         KEY_BDRST => bdcr & (1 << 16) != 0,
                         KEY_IRQ => self.layout.interrupts.pending(&words),
                         key => match self.key_source(key) {
@@ -4229,6 +4276,14 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the object whose clock domain is HCLK4 (a WB's shared AHB4 and flash, \
                       SYSCLK / SHDHPRE); it must hang off `sysclk`",
+        },
+        PropertySpec {
+            name: "rtcclk",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the object whose clock domain is RTCCLK, what BDCR.RTCSEL selects; it \
+                      must hang off the LSE crystal (`lse`). While there is no RTCCLK it keeps \
+                      its last rate and `rtcen` is low",
         },
     ],
     construct: |props| Ok(Box::new(Rcc::new(props)?)),

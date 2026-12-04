@@ -505,6 +505,11 @@ def body(name, p):
     w("  object pclk2   \"clock\" { clock = hclk }")
     w("  object timclk1 \"clock\" { clock = pclk1 }")
     w("  object timclk2 \"clock\" { clock = pclk2 }")
+    w("  # RTCCLK, what `RCC_BDCR.RTCSEL` picks: LSE, LSI or HSE / 32 (RM0351")
+    w("  # §6.2.14). It hangs off the LSE, the RTC's own can; RCC re-rates it to")
+    w("  # the source chosen and holds `rtcen` low until `RTCEN` is set and that")
+    w("  # source runs, which out of a backup-domain reset is never.")
+    w("  object rtcclk  \"clock\" { clock = lse }")
     w("")
     w("  space mem { width = 32 }")
     if fw:
@@ -547,6 +552,7 @@ def body(name, p):
     w("    sysclk  = \"sysclk\", hclk = \"hclk\"")
     w("    pclk1   = \"pclk1\", pclk2 = \"pclk2\"")
     w("    timclk1 = \"timclk1\", timclk2 = \"timclk2\"")
+    w("    rtcclk  = \"rtcclk\"")
     w("    # The reset controller: a cause resets the whole chip, not the core alone.")
     w("    system-reset = true")
     w("  }")
@@ -693,7 +699,7 @@ def body(name, p):
         w("  # `RNG_CR` is RNGEN and IE alone: no CED. The RNG has its own clock; its")
         w("  # numbers come from `seed`, not the host.")
         w("  object rng  \"st.rng\"  { clock = hse, seed = seed }")
-    w("  object rtc  \"st.rtc\"  { clock = lse, epoch = \"2024-01-01T00:00:00\" }")
+    w("  object rtc  \"st.rtc\"  { clock = rtcclk, epoch = \"2024-01-01T00:00:00\" }")
     w("")
     if l4p:
         w("  # ADC1 alone, and its common registers at +0x300 (`ADC1_BASE`,")

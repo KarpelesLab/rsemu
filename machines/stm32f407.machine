@@ -309,7 +309,8 @@ machine "stm32f407" {
   # prescalers. Those are RCC's, and `st.rcc` computes every one of them as an
   # exact rational and publishes it — but it drives no domain, so a guest that
   # reprograms the PLL changes what RCC reports and changes no rate below. See
-  # the header. The ratios here are what a configured F407 runs at.
+  # the header. The ratios here are what a configured F407 runs at. RTCCLK is
+  # the one exception, below.
   osc hse = 8000000 Hz
 
   # The low-speed internal RC, which is the only thing the independent watchdog
@@ -324,6 +325,12 @@ machine "stm32f407" {
   # picked for looks: the RTC divides it by 128 and then by 256, so one calendar
   # second is exactly 32768 of these ticks and nothing rounds. RM0090 §7.2.4.
   osc lse = 32768 Hz
+
+  # RTCCLK, which RCC *does* drive: `RCC_BDCR.RTCSEL` picks the LSE, the LSI
+  # or HSE / `RTCPRE`, RCC re-rates this node to whichever it is, as a ratio of
+  # the LSE it hangs off, and holds `rtcen` low until `RTCEN` is set and that
+  # source runs.
+  object rtcclk "clock" { clock = lse }
 
   # The USART's own can. One tick of a USART's clock domain is one *character*
   # time, so this is divided down to the character rate rather than to the baud
@@ -452,6 +459,7 @@ machine "stm32f407" {
     clock   = hse
     variant = "f4"
     hse     = 8000000
+    rtcclk  = "rtcclk"
   }
 
   # `PWR_CR.DBP` is the only thing on this board with a consumer: it is what
@@ -689,7 +697,7 @@ machine "stm32f407" {
   # host: a board seeded from `now()` replays differently every run and its
   # snapshot hash would mean nothing. Leaving `epoch` out gets RM0090 §26's own
   # reset value, 1 January 2000.
-  object rtc "st.rtc" { clock = lse, epoch = "2024-01-01T00:00:00" }
+  object rtc "st.rtc" { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # -- the GPIO ports --------------------------------------------------------
   #

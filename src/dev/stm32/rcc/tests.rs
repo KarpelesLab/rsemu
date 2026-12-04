@@ -617,6 +617,94 @@ fn bdrst_clears_the_backup_domain() {
 }
 
 #[test]
+fn rtcen_is_high_only_while_the_selected_rtc_clock_runs() {
+    // RM0351 §6.4.29: RTCSEL picks the source, RTCEN lets it through. With
+    // the source not running there is no RTCCLK however RTCEN stands, and the
+    // pin an RTC stops on says so.
+    const L4_BDCR: u64 = 0x90;
+    const L4_CSR: u64 = 0x94;
+    let rcc = l4();
+    let (_w, source, probe) = probe();
+    Device::connect(&rcc, RTCEN_PIN, source).expect("rtcen");
+    assert!(!probe.is_high(), "out of reset: no clock selected");
+
+    poke(&rcc, L4_BDCR, (1 << 15) | (0b01 << 8));
+    tick(&rcc, 100 * DELAY);
+    assert!(
+        !probe.is_high(),
+        "RTCEN and LSE selected, but LSEON never set"
+    );
+    assert_eq!(rcc.clocks().rate(ClockOutput::RTCCLK), Rational::integer(0));
+
+    poke(&rcc, L4_BDCR, (1 << 15) | (0b01 << 8) | 1);
+    assert!(!probe.is_high(), "the LSE is still starting");
+    tick(&rcc, DELAY);
+    assert!(probe.is_high(), "LSERDY: the RTC has its clock");
+    assert_eq!(
+        rcc.clocks().rate(ClockOutput::RTCCLK),
+        Rational::integer(32_768)
+    );
+
+    poke(&rcc, L4_BDCR, (0b01 << 8) | 1);
+    assert!(!probe.is_high(), "RTCEN clear");
+
+    // The LSI lives in CSR; choosing it needs a backup-domain reset first.
+    poke(&rcc, L4_BDCR, 1 << 16);
+    poke(&rcc, L4_BDCR, (1 << 15) | (0b10 << 8));
+    tick(&rcc, DELAY);
+    assert!(!probe.is_high(), "LSI selected, not started");
+    poke(&rcc, L4_CSR, 1);
+    tick(&rcc, DELAY);
+    assert!(probe.is_high(), "LSIRDY");
+    assert_eq!(
+        rcc.clocks().rate(ClockOutput::RTCCLK),
+        Rational::integer(32_000)
+    );
+}
+
+#[test]
+fn the_rtcclk_domain_is_rated_against_the_lse_crystal() {
+    // `RTCSEL` = 11 on an L4 is HSE / 32 (RM0351 §6.4.29): an 8 MHz can is
+    // 250 kHz, rated against the LSE crystal the domain hangs off.
+    const L4_BDCR: u64 = 0x90;
+    let rcc = Rcc::with_outputs(
+        Variant::L4,
+        Frequencies::default(),
+        DELAY,
+        alloc::vec![(ClockOutput::RTCCLK, String::from("rtcclk"))],
+    );
+    let mut forest = crate::core::clock::ClockForest::new();
+    let lse = forest
+        .add_oscillator("lse", Rational::integer(32_768))
+        .expect("a crystal");
+    let rtcclk = forest.add_domain("rtcclk", lse, 1, 1).expect("32768 Hz");
+    *rcc.regs.domains.lock() = alloc::vec![(ClockOutput::RTCCLK, rtcclk)];
+    let control = Arc::new(ClockControl::new());
+    Device::attach_clock_control(&rcc, Arc::clone(&control));
+    assert!(
+        control.take().is_empty(),
+        "no RTCCLK out of reset: the domain keeps its declared shape"
+    );
+
+    poke(&rcc, CR, peek(&rcc, CR) | CR_HSEON);
+    tick(&rcc, DELAY);
+    let _ = control.take();
+    poke(&rcc, L4_BDCR, (1 << 15) | (0b11 << 8));
+    let batch = control.take();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].domain, rtcclk);
+    assert_eq!(batch[0].ratio(), Rational::new(250_000, 32_768).unwrap());
+
+    // And the LSE itself, once it is running: unity.
+    poke(&rcc, L4_BDCR, 1 << 16);
+    poke(&rcc, L4_BDCR, (1 << 15) | (0b01 << 8) | 1);
+    tick(&rcc, DELAY);
+    let batch = control.take();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].ratio(), Rational::ONE);
+}
+
+#[test]
 fn a_warm_reset_keeps_the_backup_domain_and_a_cold_one_does_not() {
     let rcc = f4();
     rcc.set_dbp(true);

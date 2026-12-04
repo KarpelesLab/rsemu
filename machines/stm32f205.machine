@@ -119,6 +119,10 @@ machine "stm32f205" {
   object pclk2   "clock" { clock = hclk }
   object timclk1 "clock" { clock = pclk1 }
   object timclk2 "clock" { clock = pclk2 }
+  # RTCCLK, what `RCC_BDCR.RTCSEL` picks: LSE, LSI or HSE / `RTCPRE`. It
+  # hangs off the LSE, the RTC's own can; RCC re-rates it to the source
+  # chosen and holds `rtcen` low until `RTCEN` is set and that source runs.
+  object rtcclk  "clock" { clock = lse }
 
   space mem { width = 32 }
 
@@ -169,6 +173,7 @@ machine "stm32f205" {
     sysclk  = "sysclk", hclk = "hclk"
     pclk1   = "pclk1", pclk2 = "pclk2"
     timclk1 = "timclk1", timclk2 = "timclk2"
+    rtcclk  = "rtcclk"
     # The reset controller: a cause resets the whole chip, not the core alone.
     system-reset = true
   }
@@ -252,7 +257,7 @@ machine "stm32f205" {
   # The RNG runs on PLL48CLK, "≤48 MHz" (RM0033 §5.2), held here as a
   # fixed 48 MHz domain. Its numbers come from `seed`, not the host.
   object rng  "st.rng"  { clock = hse * 6, seed = seed }
-  object rtc  "st.rtc"  { clock = lse, epoch = "2024-01-01T00:00:00" }
+  object rtc  "st.rtc"  { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # I2C1–3 (the v1 block, CCR/TRISE) and SPI1–3 (the block with `CR1.DFF`
   # and no FIFO): placed with nothing on their buses, so a driver
