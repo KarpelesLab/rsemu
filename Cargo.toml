@@ -2849,6 +2849,8 @@ machine-stm32f407 = [
     "dev-stm32-flash",
     "dev-stm32-rtc",
     "dev-stm32-rng",
+    # USB OTG FS at 0x50000000 and OTG HS at 0x40040000, both `usb.dwc2`.
+    "dev-usb-dwc2",
     "dev-at24c",
     # The ST25DV64K on the same two pins, which is the part ST sells on the
     # X-NUCLEO-NFC04A1 shield for exactly this board. It is what makes the
@@ -2896,6 +2898,8 @@ machine-stm32f427 = [
     "dev-stm32-flash",
     "dev-stm32-rtc",
     "dev-stm32-rng",
+    # USB OTG FS and HS, as on the F407 board.
+    "dev-usb-dwc2",
     # The FMC, `variant = "f42x"`, and the panel on its first chip select.
     "dev-stm32-fmc",
     "dev-st77xx",

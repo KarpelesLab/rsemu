@@ -65,13 +65,13 @@
 #   changes what `st.rcc` computes and publishes and changes no scheduler rate.
 #   `core::clock` can re-rate a domain; no seam reaches it from a device yet
 #   (`src/dev/stm32/rcc.rs`, "The clock outputs").
-# * **Nothing consumes the gates.** Every `xxENR` and `xxRSTR` bit is a real
-#   output pin, and no peripheral in this tree has an enable input to wire it
-#   to — which is why there is not one `wire rcc.apb1en...` line below. A
-#   peripheral whose clock the guest never enables still works here.
+# * **Almost nothing consumes the gates.** Every `xxENR` and `xxRSTR` bit is a
+#   real output pin, and only the two USB OTG cores have theirs wired (see
+#   "the USB OTG cores" below). Every other peripheral here works whether or
+#   not the guest ever enables its clock.
 #
-# What is genuinely absent is the rest of the die: SPI, I2C2 and I2C3, the OTG
-# cores, the ADCs, the DAC, CAN, the FSMC, Ethernet and the system memory. They are separate device
+# What is genuinely absent is the rest of the die: SPI, I2C2 and I2C3, the
+# ADCs, the DAC, CAN, the FSMC, Ethernet and the system memory. They are separate device
 # classes and separate `object` lines, and this file is the floor they get added
 # to.
 #
@@ -276,6 +276,7 @@ machine "stm32f407" {
   param dma-off     = 0x6000       # AHB1 + 0x6000, and DMA2 a kilobyte above
   param dma-stride  = 0x400
   param rng-off     = 0x60800      # AHB2 + 0x60800, above CRYP and HASH
+  param otghs-off   = 0x20000      # AHB1 + 0x20000: USB OTG HS
 
   # The one number this board hands to anything that needs "random" bytes.
   #
@@ -619,6 +620,45 @@ machine "stm32f407" {
     seed  = seed
   }
 
+  # -- the USB OTG cores -----------------------------------------------------
+  #
+  # Two instances of the Synopsys core (`usb.dwc2`, `variant = "f4"`), each
+  # the root of its own named USB bus with its device half on port 0: a
+  # host, or a test, opens the same name to be the other end of the cable.
+  # Both on the 48 MHz PLL48CLK, held fixed as the RNG's is.
+  #
+  # * **OTG FS** at 0x50000000 (RM0090 §34): "8 host channels", four
+  #   bidirectional endpoints with endpoint zero, "a dedicated RAM of 1.25
+  #   Kbytes" (320 words), `OTG_FS_CID` "Reset value: 0x0000 1200".
+  # * **OTG HS** at 0x40040000 (§35): "up to 12 host channels", endpoint
+  #   zero and five more each way, "a dedicated 4-Kbyte data RAM" (1024
+  #   words), `OTG_HS_CID` "Reset value: 0x0000 1100". Placed in full speed
+  #   on its embedded PHY (PB14/PB15), which is how a board with no ULPI
+  #   transceiver uses it; one with a ULPI writes `speed = "high"`. Its
+  #   internal DMA (`GAHBCFG.DMAEN`) is not modelled: the core is driven
+  #   through its FIFO windows, as the FS one is.
+  #
+  # Each takes its 256 KiB of address space, so the FIFO windows and the
+  # direct-access RAM at +0x20000 (§35.12.1, Figure 415) answer.
+  object otgfs "usb.dwc2" {
+    clock     = hse * 6
+    bus       = "usb"
+    variant   = "f4"
+    channels  = 8
+    endpoints = 4
+    fifo      = 320
+    cid       = 0x1200
+  }
+  object otghs "usb.dwc2" {
+    clock     = hse * 6
+    bus       = "usbhs"
+    variant   = "f4"
+    channels  = 12
+    endpoints = 6
+    fifo      = 1024
+    cid       = 0x1100
+  }
+
   # -- the watchdogs ---------------------------------------------------------
   #
   # The independent one counts the LSI and `window = false` because an F4 has no
@@ -771,10 +811,13 @@ machine "stm32f407" {
   map mem ahb1-base + flash-off size 0x1c = eflash
   map mem ahb1-base + dma-off + dma-stride * 0 size 0xd0 = dma1
   map mem ahb1-base + dma-off + dma-stride * 1 size 0xd0 = dma2
+  # USB OTG HS, "0x4004 0000 - 0x4007 FFFF" (RM0090 Table 1).
+  map mem ahb1-base + otghs-off size 256K = otghs
 
-  # AHB2, of which this part populates one kilobyte: the RNG at 0x50060800
-  # (RM0090 Table 1). Twelve bytes are decoded and the rest of the kilobyte is a
-  # hole, as everywhere else here.
+  # AHB2: USB OTG FS at its bottom, "0x5000 0000 - 0x5003 FFFF", and the RNG
+  # at 0x50060800 (RM0090 Table 1), of which twelve bytes are decoded and the
+  # rest of the kilobyte is a hole, as everywhere else here.
+  map mem ahb2-base size 256K = otgfs
   map mem ahb2-base + rng-off size 0x0c = rng
 
   # -- the same map as a bus master sees it ----------------------------------
@@ -1098,6 +1141,25 @@ machine "stm32f407" {
   # for one of those reads both status registers in the handler. This part has
   # no CRYP or HASH, so the RNG has it to itself.
   wire rng.irq -> cpu.irq80       # HASH_RNG
+
+  # The OTG cores' global interrupts, Table 62 positions 67 (`OTG_FS`) and 77
+  # (`OTG_HS`). The rest of their vectors are not driven: the wake-ups (42
+  # `OTG_FS_WKUP`, 76 `OTG_HS_WKUP`) come through EXTI lines 18 and 20,
+  # which nothing here raises, and 74/75 (`OTG_HS_EP1_OUT`/`_IN`) are the
+  # dedicated endpoint-1 interrupts the model does not split out.
+  wire otgfs.irq -> cpu.irq67     # OTG_FS
+  wire otghs.irq -> cpu.irq77     # OTG_HS
+
+  # And their clock gates, which unlike every other block on this board are
+  # wired: `AHB2ENR.OTGFSEN` (bit 7) and `AHB1ENR.OTGHSEN` (bit 29), with
+  # their reset bits (RM0090 §7.3.10, §7.3.11, §7.3.5, §7.3.6). A core is
+  # off until firmware enables it, as on the part. The other blocks are left
+  # unwired because test programs written before the gates existed poke them
+  # unclocked (docs/platforms/stm32f407.md); nothing predates these.
+  wire rcc.ahb2en7   -> otgfs.enable
+  wire rcc.ahb2rst7  -> otgfs.reset
+  wire rcc.ahb1en29  -> otghs.enable
+  wire rcc.ahb1rst29 -> otghs.reset
 
   # -- resets ----------------------------------------------------------------
   #
