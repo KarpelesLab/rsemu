@@ -1252,3 +1252,46 @@ fn only_a_wb_has_the_low_power_pins() {
     }
     assert!(schema.port_named("wkup0").is_none());
 }
+
+#[test]
+fn a_c0_has_rm0490_s_reset_values_and_no_voltage_scaling() {
+    let p = pwr(Variant::C0);
+    assert_eq!(Device::region(&p, "").map(|r| r.len()), Some(0x80));
+    assert_eq!(peek(&p, CR), 0x0000_0208, "CR1");
+    assert_eq!(peek(&p, L4_CR3), 0x0000_8000, "CR3: EIWUL");
+    assert_eq!(peek(&p, L4_SR2), C0_SR2_FLASH_RDY, "SR2: FLASH_RDY");
+    // Changing VOS's bits on an L4 would start a transition; a C0 has none.
+    poke(&p, CR, 0x0000_0408);
+    assert_eq!(peek(&p, L4_SR2), C0_SR2_FLASH_RDY);
+    assert_eq!(Device::next_event_tick(&p), None);
+    // The backup registers are storage.
+    poke(&p, 0x7c, 0xdead_beef);
+    assert_eq!(peek(&p, 0x7c), 0xdead_beef);
+}
+
+#[test]
+fn a_c0_snapshot_round_trips_to_identical_state() {
+    let saved = pwr(Variant::C0);
+    poke(&saved, CR, 0x0000_0228);
+    poke(&saved, 0x20, 0x0000_00ff);
+    poke(&saved, 0x70, 0x1234_5678);
+
+    let mut shape = MachineShape::new();
+    shape.add_device("pwr", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("pwr", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let restored = pwr(Variant::C0);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("pwr", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    let words = Variant::C0.register_bytes() / 4;
+    let before: Vec<u32> = (0..words).map(|i| peek_debug(&saved, i * 4)).collect();
+    let after: Vec<u32> = (0..words).map(|i| peek_debug(&restored, i * 4)).collect();
+    assert_eq!(before, after);
+}

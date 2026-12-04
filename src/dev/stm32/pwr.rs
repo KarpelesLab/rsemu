@@ -83,6 +83,7 @@
 //! | `l4` | L4x5, L4x6 | `CR1`…`CR4`, `SR1`/`SR2`, `SCR`, the `PUCRx`/`PDCRx` pull registers |
 //! | `l4plus` | L4+ | as `l4`, plus `CR5` and its `R1MODE` |
 //! | `u5` | U575/U585 | RM0456's map: `VOSR`, `SVMSR`, `DBPR`, `CR3.REGSEL` — see below |
+//! | `c0` | C011, C031 | RM0490 §5.4: the L4's register file without `CR2`, `VOS` or `DBP`; `SR2.FLASH_RDY` reads one; `BKP0R`–`BKP3R` are storage |
 //! | `wb` | WB55 | RM0434's map: the L4's, plus the SMPS, CPU2's `C2CR1`/`C2CR3`, `EXTSCR` and `CR4.C2BOOT` — see below |
 //!
 //! # The U5 variant
@@ -350,6 +351,10 @@ pub enum Variant {
     /// RM0434's STM32WB55 map: the L4's, plus `CR5`'s SMPS, `C2CR1`,
     /// `C2CR3`, `EXTSCR` and `CR4.C2BOOT`.
     WB,
+    /// RM0490's STM32C0 map: the L4's `CR1`, `CR3`, `CR4`, `SR1`, `SR2`,
+    /// `SCR` and pull registers, plus `BKP0R`…`BKP3R`, with no voltage
+    /// scaling and no `DBP`.
+    C0,
 }
 
 impl Variant {
@@ -363,6 +368,7 @@ impl Variant {
             Variant::L4Plus => "l4plus",
             Variant::U5 => "u5",
             Variant::WB => "wb",
+            Variant::C0 => "c0",
         }
     }
 
@@ -385,6 +391,8 @@ impl Variant {
             Variant::U5 => 0x98,
             // Through `EXTSCR` at `+0x88` (ST CMSIS `stm32wb55xx.h`).
             Variant::WB => 0x8c,
+            // Through `BKP3R` at `+0x7c` (ST CMSIS `stm32c011xx.h`).
+            Variant::C0 => 0x80,
         }
     }
 
@@ -402,6 +410,9 @@ impl Variant {
             Variant::L4 | Variant::L4Plus | Variant::WB => 0x0000_0200,
             // Low-power mode bits all clear; `VOS` is not in `CR1` on a U5.
             Variant::U5 => 0,
+            // `FPD_STOP` and the reserved bit 9 (RM0490 §5.4.1, "Reset value:
+            // 0x0000 0208").
+            Variant::C0 => 0x0000_0208,
         }
     }
 
@@ -423,6 +434,9 @@ impl Variant {
             Variant::L4 | Variant::L4Plus | Variant::WB => (9, 2),
             // `VOSR.VOS[17:16]`.
             Variant::U5 => (16, 2),
+            // A C0 has one regulator range and no `VOS`: a field of no bits,
+            // which no write can change.
+            Variant::C0 => (9, 0),
         }
     }
 }
@@ -433,6 +447,8 @@ impl Variant {
 const CR: u64 = 0x00;
 /// F4: `PWR_CSR` at `+0x04`.
 const F4_CSR: u64 = 0x04;
+/// C0: `PWR_SR2.FLASH_RDY`.
+const C0_SR2_FLASH_RDY: u32 = 1 << 7;
 /// L4: `PWR_CR2`.
 const L4_CR2: u64 = 0x04;
 /// L4: `PWR_CR3`.
@@ -749,6 +765,11 @@ impl State {
             if variant == Variant::L4Plus {
                 // `CR5.R1MODE` comes up set: range 1 boost is off.
                 words[(L4_CR5 / 4) as usize] = 0x0000_0100;
+            }
+            if variant == Variant::C0 {
+                // `SR2.FLASH_RDY`: the flash is out of power-down and ready
+                // by the time any instruction runs (RM0490 §5.4.6).
+                words[(L4_SR2 / 4) as usize] = C0_SR2_FLASH_RDY;
             }
         }
         State {
@@ -1433,15 +1454,19 @@ impl Pwr {
     /// one this class does not know was given.
     pub fn new(props: &Props) -> Result<Pwr> {
         let mut r = props.reader();
-        let variant =
-            match r.or_enum("variant", "f4", &["f4", "f42x", "l4", "l4plus", "u5", "wb"])? {
-                "f42x" => Variant::F42x,
-                "u5" => Variant::U5,
-                "wb" => Variant::WB,
-                "l4" => Variant::L4,
-                "l4plus" => Variant::L4Plus,
-                _ => Variant::F4,
-            };
+        let variant = match r.or_enum(
+            "variant",
+            "f4",
+            &["f4", "f42x", "l4", "l4plus", "u5", "wb", "c0"],
+        )? {
+            "f42x" => Variant::F42x,
+            "u5" => Variant::U5,
+            "wb" => Variant::WB,
+            "l4" => Variant::L4,
+            "l4plus" => Variant::L4Plus,
+            "c0" => Variant::C0,
+            _ => Variant::F4,
+        };
         let ready_delay = r.or("ready-delay", DEFAULT_READY_DELAY)?;
         r.finish()?;
         Ok(Pwr::with_config(variant, ready_delay))
@@ -1752,7 +1777,7 @@ pub fn schema() -> ClassSchema {
     let schema = ClassSchema::new(CLASS_NAME)
         .prop(
             PropSchema::new("variant", ValueKind::Str)
-                .values(&["f4", "f42x", "l4", "l4plus", "u5", "wb"]),
+                .values(&["f4", "f42x", "l4", "l4plus", "u5", "wb", "c0"]),
         )
         .prop(PropSchema::new("ready-delay", ValueKind::Uint))
         .region("")
