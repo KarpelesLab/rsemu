@@ -115,7 +115,7 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
 | Component | Class | Notes |
 | --- | --- | --- |
 | Cortex-M33, NVIC (126 vectors, 4 priority bits), SysTick, SCB, PMSAv8 MPU | `cpu.arm.v7m`, `part = "cortex-m33f"` | Armv8-M Mainline without the Security Extension: `MSPLIM`/`PSPLIM` and `STKOF`, the v8-M `EXC_RETURN` (`0xFFFFFFBC` and family), LDA/STL and the exclusives, TT, PMSAv8. `docs/cpu/arm.md` has the rest |
-| Flash, 2 × 1 MiB banks of 8 KiB pages | `st.flash`, `variant = "u5"` | quad-word (128-bit) programming with `WDW`, burst, page/bank/mass erase, the key sequences, WRP; option bytes are storage |
+| Flash, 2 × 1 MiB banks of 8 KiB pages | `st.flash`, `variant = "u5"` | quad-word (128-bit) programming with `WDW`, burst, page/bank/mass erase, the key sequences, WRP; option bytes are storage; the 512-byte OTP area at `0x0BFA0000` (and its alias at `0x0FFA0000` on `stm32u585-tz`), programmed a quad-word at a time and only once, never executable |
 | SRAM1–4, BKPSRAM | `ram` | 192 + 64 + 512 KiB contiguous at `0x20000000`, 16 KiB at `0x28000000`, 2 KiB at `0x40036400` |
 | RCC | `st.rcc`, `variant = "u5"` | MSIS/MSIK/HSI16/HSI48/HSE/LSI/LSE and PLL1–3 ready bits, the `SW`/`SWS` handshake, the gate and reset tree, `CSR` reset flags; drives the clock domains |
 | PWR | `st.pwr`, `variant = "u5"` | voltage scaling (`VOS`/`VOSRDY`/`BOOSTRDY`/`ACTVOS`), SMPS/LDO selection, `DBPR.DBP` |
@@ -145,6 +145,8 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
   and then touches a Secure USART1 and a Secure SRAM block from the
   Non-secure side: both read zero, the write is lost, and the TZIC flags and
   `GTZC_IRQn` are what the Secure side finds.
+- `tests/stm32u5_otp.rs` — always runs: firmware unlocks the flash
+  interface and programs a quad-word of the OTP area, which reads back.
 - `tests/stm32u5_gpdma.rs` and `tests/stm32u5_fmc.rs` — always run: a
   GPDMA1 memory-to-memory copy (and, on `stm32u585-tz`, the same copy
   refused by MPCBB1 because the channel is Non-secure), and an 8080-style

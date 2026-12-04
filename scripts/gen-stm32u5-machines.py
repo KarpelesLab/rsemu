@@ -359,6 +359,9 @@ def body(name, p):
         w("  map mem sram1-base + 0x30000   size 64K  = sram2")
         w("  map mem sram1-base + 0x40000   size 512K = sram3")
         w("  map mem sram4-base             size 16K  = sram4")
+    w("  map mem 0x0bfa0000             size 512   = eflash.otp # the OTP area")
+    if tz:
+        w("  map mem 0x0ffa0000             size 512   = eflash.otp # its alias")
     w("  map mem 0x0bfa0500             size 0x2a4 = devinfo   # PACKAGE_BASE")
     w("")
     maps = [

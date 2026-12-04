@@ -219,6 +219,8 @@ machine "stm32u585-tz" {
   map mem sram1-base + 0x30000 + 0x10000000 size 64K  = gtzc1.sram2
   map mem sram1-base + 0x40000 + 0x10000000 size 512K = gtzc1.sram3
   map mem sram4-base + 0x10000000           size 16K  = gtzc2.sram4
+  map mem 0x0bfa0000             size 512   = eflash.otp # the OTP area
+  map mem 0x0ffa0000             size 512   = eflash.otp # its alias
   map mem 0x0bfa0500             size 0x2a4 = devinfo   # PACKAGE_BASE
 
   map mem apb1-base + 0x0000                size 0x3e4  = gtzc1.tim2

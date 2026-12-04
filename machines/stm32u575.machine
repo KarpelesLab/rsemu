@@ -186,6 +186,7 @@ machine "stm32u575" {
   map mem sram1-base + 0x30000   size 64K  = sram2
   map mem sram1-base + 0x40000   size 512K = sram3
   map mem sram4-base             size 16K  = sram4
+  map mem 0x0bfa0000             size 512   = eflash.otp # the OTP area
   map mem 0x0bfa0500             size 0x2a4 = devinfo   # PACKAGE_BASE
 
   map mem apb1-base + 0x0000   size 0x3e4 = tim2
