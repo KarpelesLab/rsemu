@@ -31,7 +31,7 @@
 //! | `0xB0` | `DIFSEL` | stored |
 //! | `0xB4` | `CALFACT` | `CALFACT_S` 6:0 and `CALFACT_D` 22:16; written by a calibration and by software |
 //! | `0x300` | `CSR` | read-only: ADC1's `ISR` in bits 10:0, ADC2's in bits 26:16 |
-//! | `0x308` | `CCR` | `VREFEN` 22 acts; the rest is stored |
+//! | `0x308` | `CCR` | `VREFEN` 22, `CH17SEL` 23 and `CH18SEL` 24 act; the rest is stored |
 //! | `0x30C` | `CDR` | reads zero |
 //!
 //! "Stored" means read back as written, reserved bits included, with no
@@ -93,6 +93,18 @@
 //!   which is `st.devinfo`'s default VREFINT_CAL, so
 //!   firmware that divides one by the other computes a supply of 3.0 V; a
 //!   board with another supply sets `vdda-mv` and gets that one back.
+//! - **ADC1's and ADC3's channel 17 is the temperature sensor**, and their
+//!   **channel 18 is VBAT**, each connected only while its enable in `CCR` is
+//!   set: `CH17SEL` (bit 23; `TSEN` in CMSIS) and `CH18SEL` (bit 24;
+//!   `VBATEN`). With the enable clear the channel reads zero, as VREFINT's
+//!   does. The level is the channel's entry in `adc1-mv` or `adc3-mv` like
+//!   any other — for channel 17 the sensor's output voltage, for channel 18
+//!   **the voltage on the VBAT pin**, which the converter sees through the
+//!   divide-by-three bridge `CH18SEL` switches in: 3000 mV of battery
+//!   converts as 1000 mV, and a VBAT no list covers is the default level
+//!   below, divided the same way. ADC2's channels 17 and 18 are DAC1's
+//!   internal outputs on both families, not these, and are ordinary channels
+//!   here.
 //! - **Any other channel** reads the entry of its number in `adc1-mv`,
 //!   `adc2-mv` or `adc3-mv` — lists of millivolts indexed by channel, so
 //!   `adc1-mv = [0, 0, 0, 0, 0, 1650]` puts 1.65 V on ADC1's channel 5. Entry
@@ -146,8 +158,9 @@
 //!   on `ADSTART` whatever the trigger configuration), **discontinuous
 //!   mode**, **dual mode** (`CCR.DUAL`, `CDR`) and **DMA** (`CFGR.DMAEN`:
 //!   there is no request output).
-//! - **The temperature sensor and VBAT** (`CCR.TSEN`, `CCR.VBATEN`): their
-//!   channels read what the lists say, like any other.
+//! - **The temperature sensor's physics**: channel 17 converts the level
+//!   the board gives it, with no start-up time and no dependence on any
+//!   temperature.
 //! - **Sampling and conversion time**, as above, and so **overrun**.
 //!
 //! # Against the reference manual
@@ -164,15 +177,27 @@
 //! its first rank (§18.4.17); `SQR1.L` and the `SQ1`–`SQ16` positions
 //! (§18.7.11–§18.7.14); `CSR` as ADC1's flags in 10:0 and ADC2's in 26:16
 //! (§18.8.1); `CCR.VREFEN` at bit 22 gating VREFINT on ADC1's channel 0
-//! (§18.4.34, §18.8.2); the oversampler's ratio, shift and sixteen-bit
-//! truncation (§18.7.5, Table 118). The STM32L4+ manual, **RM0432 Rev 9**
-//! chapter 21, has the same reset values and the same VREFINT channel, with
+//! (§18.4.34, §18.8.2); `CH17SEL` at 23 and `CH18SEL` at 24 gating the
+//! temperature sensor and VBAT/3 on ADC1's and ADC3's channels 17 and 18
+//! (§18.4.11, §18.4.32, §18.4.33, §18.8.2), with VBAT through a bridge
+//! "divider by 3" that `CH18SEL` enables (§18.4.33); the oversampler's
+//! ratio, shift and sixteen-bit truncation (§18.7.5, Table 118). The STM32L4+
+//! manual, **RM0432 Rev 9** chapter 21, has the same reset values, the same
+//! VREFINT channel and the same `CCR` enables (§21.4.11, §21.4.32–§21.4.34,
+//! §21.7.2) — the sensor and VBAT on ADC1 only, there being no ADC3 — with
 //! ADC1 alone on the L4R/L4S and ADC1 and ADC2 on the L4P/L4Q — `adcs = 1`
 //! or `2`.
 //!
 //! Where the model knowingly differs from the manual, on paths that work as
 //! they are:
 //!
+//! - **A disconnected internal channel reads zero.** The manuals say only
+//!   that the analog source "must first be enabled" before it is converted
+//!   (RM0351 §18.4.11 note; RM0432 §21.4.11) and do not give a code for the
+//!   switch left open. Zero is what VREFINT already read here with `VREFEN`
+//!   clear, and it is a value no working sensor, reference or battery
+//!   produces, so a driver that forgot its enable sees that it did rather
+//!   than a plausible reading.
 //! - **The oversampler truncates where the manual rounds.** §18.4.30 rounds
 //!   the shifted sum to nearest using the bits the shift drops (Table 118:
 //!   2x of `0xFFF` shifted by two is `0x0800`); here it is truncated, which
@@ -367,6 +392,18 @@ const CALFACT_VALUE: u32 = 0x20;
 
 /// `CCR.VREFEN`, bit 22: connect VREFINT to ADC1's channel 0.
 const CCR_VREFEN: u32 = 1 << 22;
+/// `CCR.CH17SEL` (`TSEN` in CMSIS), bit 23: connect the temperature sensor to
+/// channel 17 of ADC1 and ADC3. RM0351 §18.8.2, RM0432 §21.7.2.
+const CCR_CH17SEL: u32 = 1 << 23;
+/// `CCR.CH18SEL` (`VBATEN` in CMSIS), bit 24: connect VBAT/3 to channel 18 of
+/// ADC1 and ADC3. RM0351 §18.8.2, RM0432 §21.7.2.
+const CCR_CH18SEL: u32 = 1 << 24;
+/// The temperature sensor's channel.
+const CH_VTS: u32 = 17;
+/// The VBAT monitoring channel.
+const CH_VBAT: u32 = 18;
+/// The bridge VBAT is seen through (RM0351 §18.4.33, RM0432 §21.4.33).
+const VBAT_DIVIDER: u64 = 3;
 
 /// Where ADC2's flags sit in `CSR`.
 const CSR_SLAVE_SHIFT: u32 = 16;
@@ -417,8 +454,30 @@ impl Default for Config {
 impl Config {
     /// A level as the twelve-bit converter reads it against VDDA.
     fn code(&self, mv: u32) -> u32 {
-        let vdda = u64::from(self.vdda_mv.max(1));
-        ((u64::from(mv) * FULL_SCALE + vdda / 2) / vdda).min(FULL_SCALE) as u32
+        self.code_divided(mv, 1)
+    }
+
+    /// A level seen through a resistive divider of `divider`, rounded once
+    /// at the end rather than once in millivolts and again in counts.
+    fn code_divided(&self, mv: u32, divider: u64) -> u32 {
+        let full = u64::from(self.vdda_mv.max(1)) * divider;
+        ((u64::from(mv) * FULL_SCALE + full / 2) / full).min(FULL_SCALE) as u32
+    }
+
+    /// Whether ADC `adc` has the temperature sensor and VBAT on channels 17
+    /// and 18: ADC1 and ADC3 (RM0351 §18.4.11). ADC2's are DAC1's outputs,
+    /// and the L4+ has no ADC3 (RM0432 §21.4.11).
+    fn has_sensors(adc: usize) -> bool {
+        adc == 0 || adc == 2
+    }
+
+    /// The level the list, or the default, puts on a channel.
+    fn level(&self, adc: usize, channel: u32) -> u32 {
+        self.channels[adc]
+            .get(channel as usize)
+            .copied()
+            .or(self.default_mv)
+            .unwrap_or(self.vdda_mv / 2)
     }
 
     /// What channel `channel` of ADC `adc` converts to, given `CCR`.
@@ -431,12 +490,17 @@ impl Config {
                 0
             };
         }
-        let mv = self.channels[adc]
-            .get(channel as usize)
-            .copied()
-            .or(self.default_mv)
-            .unwrap_or(self.vdda_mv / 2);
-        self.code(mv)
+        if Self::has_sensors(adc) {
+            // Each internal source is behind a switch in `CCR`; open, the
+            // channel converts zero (see the module note).
+            match channel {
+                CH_VTS if ccr & CCR_CH17SEL == 0 => return 0,
+                CH_VBAT if ccr & CCR_CH18SEL == 0 => return 0,
+                CH_VBAT => return self.code_divided(self.level(adc, channel), VBAT_DIVIDER),
+                _ => {}
+            }
+        }
+        self.code(self.level(adc, channel))
     }
 }
 
@@ -1145,7 +1209,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::List,
             required: false,
             summary: "ADC1's channel levels in millivolts, indexed by channel number; entry 0 \
-                      is VREFINT's place and is not used",
+                      is VREFINT's place and is not used, entry 17 is the temperature sensor's \
+                      output and entry 18 the VBAT pin (converted divided by three)",
         },
         PropertySpec {
             name: "adc2-mv",
@@ -1157,7 +1222,9 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "adc3-mv",
             kind: ValueKind::List,
             required: false,
-            summary: "ADC3's channel levels in millivolts, indexed by channel number",
+            summary: "ADC3's channel levels in millivolts, indexed by channel number; entry 17 \
+                      is the temperature sensor's output and entry 18 the VBAT pin (converted \
+                      divided by three)",
         },
     ],
     construct: |props| Ok(Box::new(Adc123::new(props)?)),
@@ -1532,6 +1599,78 @@ mod tests {
         enable(&d, 0);
         write(&d, CCR, CCR_VREFEN);
         assert_eq!(convert(&d, 0, 0), 1504);
+    }
+
+    /// A block whose ADC1 and ADC3 have a sensor level on channel 17 and a
+    /// battery on channel 18, and whose ADC2 has DAC levels in the same places.
+    fn with_sensors() -> Adc123 {
+        let mut levels = alloc::vec![0u32; 19];
+        levels[17] = 750; // the sensor's VTS
+        levels[18] = 3000; // the battery itself, before the bridge
+        let mut dac = alloc::vec![0u32; 19];
+        dac[17] = 1500;
+        dac[18] = 2250;
+        let d = Adc123::build(Config {
+            channels: [levels.clone(), dac, levels],
+            ..Config::default()
+        });
+        enable(&d, 0);
+        enable(&d, ADC2);
+        enable(&d, ADC3);
+        d
+    }
+
+    #[test]
+    fn the_temperature_sensor_is_connected_only_while_ch17sel_is_set() {
+        let d = with_sensors();
+        assert_eq!(convert(&d, 0, 17), 0, "the switch is open");
+        assert_eq!(convert(&d, ADC3, 17), 0);
+        // The other two enables do not close this one.
+        write(&d, CCR, CCR_VREFEN | CCR_CH18SEL);
+        assert_eq!(convert(&d, 0, 17), 0);
+        write(&d, CCR, CCR_CH17SEL);
+        assert_eq!(convert(&d, 0, 17), 1024, "750 mV at 3000");
+        assert_eq!(convert(&d, ADC3, 17), 1024);
+        write(&d, CCR, 0);
+        assert_eq!(convert(&d, 0, 17), 0, "and open again");
+    }
+
+    #[test]
+    fn vbat_is_connected_only_while_ch18sel_is_set_and_through_a_divide_by_three() {
+        let d = with_sensors();
+        assert_eq!(convert(&d, 0, 18), 0, "the bridge is off");
+        assert_eq!(convert(&d, ADC3, 18), 0);
+        write(&d, CCR, CCR_VREFEN | CCR_CH17SEL);
+        assert_eq!(convert(&d, 0, 18), 0);
+        write(&d, CCR, CCR_CH18SEL);
+        // 3000 mV of battery is 1000 mV at the converter: a third of scale.
+        assert_eq!(convert(&d, 0, 18), 1365);
+        assert_eq!(convert(&d, ADC3, 18), 1365);
+        write(&d, CCR, 0);
+        assert_eq!(convert(&d, ADC3, 18), 0);
+
+        // A battery above VDDA is what the bridge is for: 3.6 V on a 3.0 V
+        // supply still converts, as 1.2 V.
+        let mut levels = alloc::vec![0u32; 19];
+        levels[18] = 3600;
+        let d = Adc123::build(Config {
+            channels: [levels, Vec::new(), Vec::new()],
+            ..Config::default()
+        });
+        enable(&d, 0);
+        write(&d, CCR, CCR_CH18SEL);
+        assert_eq!(convert(&d, 0, 18), 1638);
+    }
+
+    #[test]
+    fn adc2_channels_17_and_18_ignore_the_sensor_enables() {
+        // They are DAC1's internal outputs, not the sensor and the battery.
+        let d = with_sensors();
+        assert_eq!(convert(&d, ADC2, 17), 2048);
+        assert_eq!(convert(&d, ADC2, 18), 3071);
+        write(&d, CCR, CCR_CH17SEL | CCR_CH18SEL);
+        assert_eq!(convert(&d, ADC2, 17), 2048);
+        assert_eq!(convert(&d, ADC2, 18), 3071, "and no bridge");
     }
 
     #[test]
