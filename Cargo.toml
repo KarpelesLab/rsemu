@@ -2517,7 +2517,9 @@ dev-stm32-hash = []
 # pages, the L4 double word with CFGBSY and the PES/PESD suspension, two PCROP
 # areas in 2 KiB units, and CPU2's secure area from SFR.SFSA to the end of the
 # array, which CPU1 cannot read (zeroes and RDERR), program, erase or debug
-# (bus errors), defaulting to where ST's full BLE stack installs. Written from
+# (bus errors), defaulting to where ST's full BLE stack installs. `variant =
+# "f42x"` is the F427/429's: the five-bit SNB that names bank 2's sectors
+# 12-23, MER1, and DB1M splitting a 1 MiB part into two 512 KiB banks. Written from
 # ST RM0090 §3, ST RM0351 §3, ST RM0456 §7 and ST RM0434 §3 with the ST CMSIS
 # stm32u585xx.h and stm32wb55xx.h offsets (Apache-2.0); no emulator source was
 # consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.

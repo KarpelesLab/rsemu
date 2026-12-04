@@ -155,37 +155,158 @@ fn the_f4_sector_map_has_four_small_sectors_one_medium_and_the_rest_large() {
     ];
     for (snb, want) in expect.iter().enumerate() {
         assert_eq!(
-            f4_sector(F4_SIZE, snb as u32),
+            f4_sector(F4_SIZE, BANK, snb as u32),
             Some(*want),
             "sector {snb} of a 1 MiB F4"
         );
     }
     // The sectors tile the part exactly and there is no sector 12 on 1 MiB.
-    assert_eq!(f4_sector(F4_SIZE, 12), None);
+    assert_eq!(f4_sector(F4_SIZE, BANK, 12), None);
     let total: u64 = expect.iter().map(|&(_, len)| len).sum();
     assert_eq!(total, F4_SIZE);
 
     // A 2 MiB part repeats the pattern from sector 12 (RM0090 Table 6).
-    assert_eq!(f4_sector(2 * BANK, 12), Some((BANK, 16 * 1024)));
-    assert_eq!(f4_sector(2 * BANK, 16), Some((BANK + 0x1_0000, 64 * 1024)));
-    assert_eq!(f4_sector(2 * BANK, 23), Some((BANK + 0xe_0000, 128 * 1024)));
-    assert_eq!(f4_sector(2 * BANK, 24), None);
+    assert_eq!(f4_sector(2 * BANK, BANK, 12), Some((BANK, 16 * 1024)));
+    assert_eq!(
+        f4_sector(2 * BANK, BANK, 16),
+        Some((BANK + 0x1_0000, 64 * 1024))
+    );
+    assert_eq!(
+        f4_sector(2 * BANK, BANK, 23),
+        Some((BANK + 0xe_0000, 128 * 1024))
+    );
+    assert_eq!(f4_sector(2 * BANK, BANK, 24), None);
 
     // And a half-megabyte part simply stops.
-    assert_eq!(f4_sector(512 * 1024, 7), Some((0x6_0000, 128 * 1024)));
-    assert_eq!(f4_sector(512 * 1024, 8), None);
+    assert_eq!(f4_sector(512 * 1024, BANK, 7), Some((0x6_0000, 128 * 1024)));
+    assert_eq!(f4_sector(512 * 1024, BANK, 8), None);
 }
 
 #[test]
 fn a_sector_lookup_finds_the_right_unequal_sector() {
-    assert_eq!(f4_sector_of(F4_SIZE, 0), Some(0));
-    assert_eq!(f4_sector_of(F4_SIZE, 16 * 1024 - 1), Some(0));
-    assert_eq!(f4_sector_of(F4_SIZE, 16 * 1024), Some(1));
-    assert_eq!(f4_sector_of(F4_SIZE, 0x1_0000), Some(4));
-    assert_eq!(f4_sector_of(F4_SIZE, 0x1_ffff), Some(4));
-    assert_eq!(f4_sector_of(F4_SIZE, 0x2_0000), Some(5));
-    assert_eq!(f4_sector_of(F4_SIZE, F4_SIZE - 1), Some(11));
-    assert_eq!(f4_sector_of(F4_SIZE, F4_SIZE), None);
+    assert_eq!(f4_sector_of(F4_SIZE, BANK, 0), Some(0));
+    assert_eq!(f4_sector_of(F4_SIZE, BANK, 16 * 1024 - 1), Some(0));
+    assert_eq!(f4_sector_of(F4_SIZE, BANK, 16 * 1024), Some(1));
+    assert_eq!(f4_sector_of(F4_SIZE, BANK, 0x1_0000), Some(4));
+    assert_eq!(f4_sector_of(F4_SIZE, BANK, 0x1_ffff), Some(4));
+    assert_eq!(f4_sector_of(F4_SIZE, BANK, 0x2_0000), Some(5));
+    assert_eq!(f4_sector_of(F4_SIZE, BANK, F4_SIZE - 1), Some(11));
+    assert_eq!(f4_sector_of(F4_SIZE, BANK, F4_SIZE), None);
+}
+
+/// An F42x of `size` bytes, with `optcr` as its programmed option word.
+fn f42x(size: u64, optcr: Option<u64>) -> Flash {
+    let mut props = Props::new()
+        .with("variant", Value::Str(String::from("f42x")))
+        .with("size", Value::Uint(size));
+    if let Some(optcr) = optcr {
+        props = props.with("optr", Value::Uint(optcr));
+    }
+    Flash::new(&props).expect("an F42x flash")
+}
+
+/// Erase with `cr` (`SER`/`MER`/`MER1` and an `SNB`) and say what happened:
+/// `Some(range)` for the bytes that went to `0xFF`, `None` for a `PGSERR`.
+fn erase_f4(flash: &Flash, cr: u32) -> Option<(u64, u64)> {
+    let size = flash.shared.size;
+    flash
+        .load_image(0, &alloc::vec![0u8; size as usize])
+        .unwrap();
+    clear_sr(flash);
+    flash.poke(F4_CR, cr | CR_STRT).unwrap();
+    if sr(flash) & SR_PGSERR != 0 {
+        clear_sr(flash);
+        return None;
+    }
+    settle(flash);
+    let erased = |at: u64| word(flash, at) == 0xffff_ffff;
+    let first = (0..size).step_by(0x4000).find(|&at| erased(at))?;
+    let end = (first..size)
+        .step_by(0x4000)
+        .find(|&at| !erased(at))
+        .unwrap_or(size);
+    Some((first, end - first))
+}
+
+#[test]
+fn an_f42x_names_bank_2_sectors_with_a_five_bit_snb() {
+    let flash = f42x(2 * BANK, None);
+    unlock(&flash);
+    // RM0090 §3.9.7: SNB[4:0] = 0-11 for bank 1, 16-27 for sectors 12-23.
+    assert_eq!(erase_f4(&flash, F4_CR_SER), Some((0, 0x4000)));
+    assert_eq!(
+        erase_f4(&flash, F4_CR_SER | (11 << 3)),
+        Some((0xe_0000, 0x2_0000))
+    );
+    assert_eq!(
+        erase_f4(&flash, F4_CR_SER | (16 << 3)),
+        Some((BANK, 0x4000)),
+        "sector 12"
+    );
+    assert_eq!(
+        erase_f4(&flash, F4_CR_SER | (27 << 3)),
+        Some((BANK + 0xe_0000, 0x2_0000)),
+        "sector 23"
+    );
+    for nothing in [12, 15, 28, 31] {
+        assert_eq!(
+            erase_f4(&flash, F4_CR_SER | (nothing << 3)),
+            None,
+            "{nothing}"
+        );
+    }
+    // MER is bank 1, MER1 bank 2, both the whole array.
+    assert_eq!(erase_f4(&flash, F4_CR_MER), Some((0, BANK)));
+    assert_eq!(erase_f4(&flash, F4_CR_MER1), Some((BANK, BANK)));
+    assert_eq!(
+        erase_f4(&flash, F4_CR_MER | F4_CR_MER1),
+        Some((0, 2 * BANK))
+    );
+
+    // An F405/407 decodes four bits: SNB 16 is sector 0 with bit 7 dropped.
+    let f407 = build(Variant::F4, F4_SIZE, None);
+    unlock(&f407);
+    assert_eq!(erase_f4(&f407, F4_CR_SER | (16 << 3)), Some((0, 0x4000)));
+}
+
+#[test]
+fn db1m_splits_a_1_mib_f42x_into_two_banks_of_eight_sectors() {
+    // Factory option word with DB1M (bit 30) programmed.
+    let flash = f42x(BANK, Some(0x0fff_aaed | (1 << 30)));
+    unlock(&flash);
+    let half = BANK / 2;
+    assert_eq!(
+        erase_f4(&flash, F4_CR_SER | (7 << 3)),
+        Some((0x6_0000, 0x2_0000))
+    );
+    assert_eq!(erase_f4(&flash, F4_CR_SER | (8 << 3)), None, "no sector 8");
+    assert_eq!(
+        erase_f4(&flash, F4_CR_SER | (16 << 3)),
+        Some((half, 0x4000)),
+        "sector 12 opens bank 2"
+    );
+    assert_eq!(
+        erase_f4(&flash, F4_CR_SER | (23 << 3)),
+        Some((half + 0x6_0000, 0x2_0000)),
+        "sector 19 ends it"
+    );
+    assert_eq!(
+        erase_f4(&flash, F4_CR_SER | (24 << 3)),
+        None,
+        "no sector 20"
+    );
+    assert_eq!(erase_f4(&flash, F4_CR_MER), Some((0, half)));
+    assert_eq!(erase_f4(&flash, F4_CR_MER1), Some((half, half)));
+
+    // Without DB1M the same part is one bank of twelve sectors, and MER1
+    // has nothing to erase.
+    let single = f42x(BANK, None);
+    unlock(&single);
+    assert_eq!(
+        erase_f4(&single, F4_CR_SER | (8 << 3)),
+        Some((0x8_0000, 0x2_0000))
+    );
+    assert_eq!(erase_f4(&single, F4_CR_MER1), None);
 }
 
 // ---------------------------------------------------------------------------

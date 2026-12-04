@@ -167,6 +167,25 @@
 //! way; what is missing is the window in which a part is already programmed
 //! and not yet reloaded.
 //!
+//! # The F42x/F43x (`variant = "f42x"`)
+//!
+//! The same register file as `"f4"`, with what RM0090 adds for the parts
+//! that can have two banks (§3.9.7, §3.9.8, Table 6):
+//!
+//! * **`SNB` is five bits**, `CR[7:3]`: `0`–`11` are sectors 0–11 of bank 1
+//!   and `16`–`27` sectors 12–23 of bank 2; `12`–`15` and `28`–`31` name no
+//!   sector and a `SER` of one is `PGSERR`. An F405/407's `SNB` is the four
+//!   bits `CR[6:3]`, which is what `"f4"` decodes.
+//! * **`MER1`** erases bank 2 as `MER` erases bank 1, and both together the
+//!   whole array.
+//! * **`DB1M`**, `OPTCR` bit 30, on a 1 MiB part: when the programmed option
+//!   byte has it set the array is two banks of 512 KiB, sectors 0–7 and
+//!   12–19, so `MER`/`MER1` and the sector numbers of the upper half follow
+//!   RM0090's 1 Mbyte dual-bank organisation table. It has no effect on a 2 MiB part, which is
+//!   always dual-bank. It is read from the programmed option byte, not the
+//!   `OPTCR` latch, for the same reason a real part only reloads it at an
+//!   option-byte load.
+//!
 //! # What is not modelled
 //!
 //! * **The caches.** `ACR.ICEN`, `DCEN`, `PRFTEN`, `ICRST` and `DCRST` read
@@ -174,10 +193,13 @@
 //!   ([`Flash::latency`]) and costs no time. There is no instruction prefetch
 //!   queue here to flush.
 //! * **The F4's `PCROP`.** `OPTCR.SPRMOD`, and the inverted `nWRPi` meaning it
-//!   brings, are an F42x/F43x feature (RM0090 §3.9.8); this variant decodes an
-//!   F405/407 — four-bit `SNB`, no second-bank sector numbers. The four
-//!   `pcrop*` properties are refused on `variant = "f4"` rather than silently
-//!   accepted. The F4's `RDP` *is* modelled, because every F4 has it.
+//!   brings, are an F42x/F43x feature (RM0090 §3.9.8); it is stored and not
+//!   enforced. The four `pcrop*` properties are refused on `variant = "f4"`
+//!   and `"f42x"` rather than silently accepted. The F4's `RDP` *is* modelled,
+//!   because every F4 has it.
+//! * **`BFB2` and `SYSCFG_MEMRMP.FB_MODE`.** Booting from, or swapping in,
+//!   the second bank of an F42x is stored in the option bytes and moves
+//!   nothing: bank 1 is always at the bottom of the array.
 //! * **What `RDP` erases besides flash.** "The backup registers (RTC_BKPxR in
 //!   the RTC) and the SRAM2 are also erased" by a level 1 → 0 regression
 //!   (RM0351 §3.5.1). Those belong to other devices and this one has no wire
@@ -1026,6 +1048,10 @@ const PCROP_GRAIN: u64 = 8;
 /// A megabyte, the F4's bank size.
 const BANK: u64 = 1 << 20;
 
+/// Every spelling `variant` takes. `f42x` is [`Variant::F4`] with the
+/// F42x/F43x additions (see the module docs).
+const VARIANT_NAMES: &[&str] = &["f4", "f42x", "l4", "l4plus", "u5", "wb", "c0"];
+
 /// A U5 page: 8 KiB (RM0456 §7.3.1).
 const U5_PAGE: u64 = 8 * 1024;
 
@@ -1033,17 +1059,20 @@ const U5_PAGE: u64 = 8 * 1024;
 // Geometry
 // ---------------------------------------------------------------------------
 
-/// Where sector `snb` of an F4 lives, as `(offset, length)`.
+/// Where sector `snb` of an F4 lives, as `(offset, length)`, in an array of
+/// `size` bytes whose banks are `bank` bytes each.
 ///
 /// **The sectors are not equal** (RM0090 Table 5, "Flash module organization"):
-/// four of 16 KiB, one of 64 KiB, then 128 KiB to the end of the megabyte. A
-/// 2 MiB part repeats the pattern in a second bank whose sectors are numbered
-/// from 12 (Table 6), which is why the bank is factored out rather than the
-/// table being written twice.
+/// four of 16 KiB, one of 64 KiB, then 128 KiB to the end of the bank. A
+/// dual-bank part repeats the pattern in a second bank whose sectors are
+/// numbered from 12 (Table 6, and the 1 Mbyte dual-bank table beside it), which is why the bank is factored out
+/// rather than the table being written twice. `bank` is a megabyte except on
+/// a 1 MiB F42x with `DB1M` set, where it is 512 KiB and each bank has eight
+/// sectors.
 ///
 /// `None` if the part has no such sector.
-fn f4_sector(size: u64, snb: u32) -> Option<(u64, u64)> {
-    let (bank, index) = if snb < 12 {
+fn f4_sector(size: u64, bank: u64, snb: u32) -> Option<(u64, u64)> {
+    let (which, index) = if snb < 12 {
         (0u64, snb)
     } else {
         (1u64, snb - 12)
@@ -1054,16 +1083,22 @@ fn f4_sector(size: u64, snb: u32) -> Option<(u64, u64)> {
         5..=11 => (u64::from(index - 4) * 128 * 1024, 128 * 1024),
         _ => return None,
     };
-    let offset = bank * BANK + within;
+    if within + len > bank {
+        return None;
+    }
+    let offset = which * bank + within;
     (offset.checked_add(len)? <= size).then_some((offset, len))
 }
 
 /// Which sector an F4 offset is in, for the write-protection check.
-fn f4_sector_of(size: u64, offset: u64) -> Option<u32> {
+fn f4_sector_of(size: u64, bank: u64, offset: u64) -> Option<u32> {
     (0..24).find(|&snb| {
-        f4_sector(size, snb).is_some_and(|(base, len)| offset >= base && offset - base < len)
+        f4_sector(size, bank, snb).is_some_and(|(base, len)| offset >= base && offset - base < len)
     })
 }
+
+/// F42x `OPTCR.DB1M`: "Dual-bank on 1 Mbyte flash memory devices".
+const F4_OPTCR_DB1M: u32 = 1 << 30;
 
 /// Where page `pnb` of `bank` lives on an L4, as `(offset, length)`.
 ///
@@ -1395,6 +1430,8 @@ fn wb_default_secure(size: u64) -> (u32, u32) {
 struct Shared {
     state: Mutex<State>,
     variant: Variant,
+    /// `variant = "f42x"`: an F4 with the five-bit `SNB` and `DB1M`.
+    f42x: bool,
     /// The array. Reads and fetches come straight off this store; writes
     /// arrive through [`Program`] and land here only if the rules allow it.
     array: Arc<RamStore>,
@@ -2092,15 +2129,26 @@ impl Shared {
         false
     }
 
+    /// How large one F4 bank is: a megabyte, or half of one on a 1 MiB F42x
+    /// whose programmed option byte has `DB1M` set (RM0090, the 1 Mbyte dual-bank organisation).
+    fn f4_bank(&self, state: &State) -> u64 {
+        if self.f42x && self.size == BANK && state.stored[0] & F4_OPTCR_DB1M != 0 {
+            BANK / 2
+        } else {
+            BANK
+        }
+    }
+
     /// `OPTCR.nWRP` / `OPTCR1.nWRP`: a **zero** protects its sector
     /// (RM0090 §3.9.8, "nWRP: Not write protect").
     fn f4_protected(&self, state: &State, offset: u64, len: u64) -> bool {
         let mut at = offset;
         while at < offset.saturating_add(len) {
-            let Some(snb) = f4_sector_of(self.size, at) else {
+            let bank = self.f4_bank(state);
+            let Some(snb) = f4_sector_of(self.size, bank, at) else {
                 return false;
             };
-            let (base, sector_len) = match f4_sector(self.size, snb) {
+            let (base, sector_len) = match f4_sector(self.size, bank, snb) {
                 Some(pair) => pair,
                 None => return false,
             };
@@ -2160,9 +2208,10 @@ impl Shared {
         if !self.variant.is_f4() {
             return FlashLayout::uniform(self.size, self.page);
         }
+        let bank = self.f4_bank(&self.state.lock());
         let mut blocks: Vec<EraseBlocks> = Vec::new();
         for snb in 0..24 {
-            let Some((offset, len)) = f4_sector(self.size, snb) else {
+            let Some((offset, len)) = f4_sector(self.size, bank, snb) else {
                 continue;
             };
             match blocks.last_mut() {
@@ -2685,18 +2734,28 @@ impl Shared {
             self.fail(state, SR_PGSERR);
             return;
         }
-        let range = if value & F4_CR_MER != 0 {
-            Some((0, self.size.min(BANK)))
-        } else if value & F4_CR_MER1 != 0 {
-            Some((BANK, self.size.saturating_sub(BANK)))
+        let bank = self.f4_bank(state);
+        let mer = value & F4_CR_MER != 0;
+        let mer1 = value & F4_CR_MER1 != 0;
+        let range = if mer && mer1 {
+            // "MER and MER1 set: both banks" (RM0090 §3.9.7).
+            Some((0, self.size))
+        } else if mer {
+            Some((0, self.size.min(bank)))
+        } else if mer1 {
+            Some((bank, self.size.saturating_sub(bank)))
         } else if value & F4_CR_SER != 0 {
-            // `SNB[6:3]`, four bits, as an F405/407 has it (RM0090 §3.9.7).
-            // An F42x/F43x widens the field to reach its second bank's
-            // sectors 12-23; this model does not decode that width, so on a
-            // 2 MiB part those sectors are reachable through `MER1` and not
-            // one at a time. `f4_sector` describes them regardless, because
-            // the geometry is Table 6 and the field width is this variant.
-            f4_sector(self.size, (value >> 3) & 0b1111)
+            if self.f42x {
+                // `SNB[7:3]`, five bits: 0-11 bank 1, 16-27 bank 2's 12-23.
+                match (value >> 3) & 0b1_1111 {
+                    snb @ 0..=11 => f4_sector(self.size, bank, snb),
+                    snb @ 16..=27 => f4_sector(self.size, bank, snb - 4),
+                    _ => None,
+                }
+            } else {
+                // `SNB[6:3]`, four bits, as an F405/407 has it (§3.9.7).
+                f4_sector(self.size, bank, (value >> 3) & 0b1111)
+            }
         } else {
             None
         };
@@ -3614,7 +3673,9 @@ impl Flash {
     /// that does not fit.
     pub fn new(props: &Props) -> Result<Flash> {
         let mut r = props.reader();
-        let variant = match r.or_enum("variant", "f4", &["f4", "l4", "l4plus", "u5", "wb", "c0"])? {
+        let variant_name = r.or_enum("variant", "f4", VARIANT_NAMES)?;
+        let f42x = variant_name == "f42x";
+        let variant = match variant_name {
             "l4" => Variant::L4,
             "l4plus" => Variant::L4Plus,
             "u5" => Variant::U5,
@@ -3826,6 +3887,7 @@ impl Flash {
         let shared = Arc::new(Shared {
             state: Mutex::with_rank(LockRank::DEVICE, state),
             variant,
+            f42x,
             array: Arc::clone(&array_store),
             size,
             page,
@@ -4395,10 +4457,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     ClassSchema::new(CLASS_NAME)
-        .prop(
-            PropSchema::new("variant", ValueKind::Str)
-                .values(&["f4", "l4", "l4plus", "u5", "wb", "c0"]),
-        )
+        .prop(PropSchema::new("variant", ValueKind::Str).values(VARIANT_NAMES))
         .prop(PropSchema::new("size", ValueKind::Uint).required())
         .prop(PropSchema::new("image", ValueKind::Media))
         .prop(PropSchema::new("optr", ValueKind::Uint))
