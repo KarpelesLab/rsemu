@@ -166,8 +166,22 @@ fn boot(case: Case, skip: bool, engine: &str) -> Board {
     let captured: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
     let kept = Arc::clone(&captured);
     let mut bindings = catalog::bindings().expect("this build's bindings");
+    let requested = engine.to_string();
     bindings.replace("cpu.arm.v7m", move |props| {
-        let cpu = Arc::new(ArmV7m::from_props(props)?);
+        // The engine as named, not as the property resolves it: `jit` is the
+        // interpreter from a machine file (`Engine::effective`), and this
+        // test is about the translated engines leaving the guest where the
+        // interpreter does.
+        let cpu = ArmV7m::from_props(props)?;
+        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+        let cpu = cpu.with_engine(match requested.as_str() {
+            "jit" => rsemu::cpu::arm::v7m::Engine::Jit,
+            "jit-host" => rsemu::cpu::arm::v7m::Engine::JitHost,
+            _ => rsemu::cpu::arm::v7m::Engine::Interp,
+        });
+        #[cfg(not(all(feature = "cpu-arm-v7m-lift", feature = "jit")))]
+        let _ = &requested;
+        let cpu = Arc::new(cpu);
         cpu.set_idle_skip(skip);
         kept.push(&cpu);
         Ok(cpu)
