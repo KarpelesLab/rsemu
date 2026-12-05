@@ -797,6 +797,20 @@ pub static NRF52840: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/nrf52840.machine"),
 };
 
+/// A Microchip ATSAMD51J20A, the BitBox02's part: a Cortex-M4F that boots
+/// straight from flash at zero on the 48 MHz DFLL, with SERCOM0 as the
+/// console and the USB device on the `usb` bus. The `firmware` slot takes the
+/// flash image.
+#[cfg(feature = "machine-samd51j20a")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-samd51j20a")))]
+pub static SAMD51J20A: CatalogEntry = CatalogEntry {
+    name: "samd51j20a",
+    summary: "ATSAMD51J20A: Cortex-M4F up to 120 MHz, 1 MiB flash, 256 KiB SRAM, SERCOM, USB device, \
+              TRNG, AES, ICM",
+    media: &["firmware"],
+    source: include_str!("../../machines/samd51j20a.machine"),
+};
+
 /// A minimal Z80 board, when this build has a Z80.
 ///
 /// A synthetic board rather than a product: ROM at the reset vector, RAM above
@@ -1377,6 +1391,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&NRF52832);
     #[cfg(feature = "machine-nrf52840")]
     out.push(&NRF52840);
+    #[cfg(feature = "machine-samd51j20a")]
+    out.push(&SAMD51J20A);
     #[cfg(feature = "machine-rp2350a")]
     out.push(&RP2350A);
     #[cfg(feature = "machine-rp2350a-riscv")]
@@ -3411,6 +3427,15 @@ mod tests {
             #[cfg(any(feature = "machine-nrf52832", feature = "machine-nrf52840"))]
             ("nrf52832" | "nrf52840", "firmware") => &[
                 0x00, 0x00, 0x01, 0x20, // SP = 0x20010000
+                0x09, 0x00, 0x00, 0x00, // PC = 0x00000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            // A SAM D51 boots straight from flash at zero; the stack is the
+            // top of its 256 KiB of SRAM. `tests/samd51_board.rs` has the
+            // programs that do something.
+            #[cfg(feature = "machine-samd51j20a")]
+            ("samd51j20a", "firmware") => &[
+                0x00, 0x00, 0x04, 0x20, // SP = 0x20040000
                 0x09, 0x00, 0x00, 0x00, // PC = 0x00000008 | 1
                 0xfe, 0xe7, // b .
             ],

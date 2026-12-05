@@ -1,0 +1,135 @@
+# ATSAMD51J20A
+
+One board, `samd51j20a`: Microchip's ATSAMD51J20A, a Cortex-M4F with
+FPv4-SP-D16 at up to 120 MHz, 1 MiB of flash in two banks, 256 KiB of SRAM
+and 8 KiB of backup RAM, in the 64-pin package. It is the part the BitBox02
+and BitBox02 Nova are built on (issue #140), and the board is the chip: the
+BitBox's own peripherals — the secure chip on an I²C SERCOM, the OLED on an
+SPI SERCOM, the microSD slot — are things a machine file adds around it.
+
+```
+rsemu run samd51j20a --media firmware=app.bin
+```
+
+The `firmware` slot is the flash image from address zero: the vector table
+first, as a SAM D51 application or boot loader is linked. SERCOM0, as a
+USART, is the console; the USB device is on the USB bus `usb`.
+
+## Sources
+
+* Microchip **SAM D5x/E5x Family Data Sheet**, DS60001507N: the memory map
+  (§9.2), the NVM user row, calibration area and serial number (§9.4–9.6),
+  the interrupt lines (Table 10-1), the core's configuration (§10.1.3), and
+  the chapter of every block modelled, which each module's documentation
+  cites.
+* Microchip's **SAMD51 device family pack**, `Microchip.SAMD51_DFP` 3.10.283:
+  `samd51a/include/samd51j20a.h`, `component/*.h`, `instance/*.h` and
+  `pio/samd51j20a.h`. **Apache-2.0**, © 2026 Microchip Technology Inc.; the
+  pack's `LICENSE.txt` and each header's own notice were checked before it
+  was opened. Base addresses, register offsets and field positions, reset
+  values, interrupt numbers, generic clock channel and DMA trigger numbers,
+  `CHIP_DSU_DID` and the EIC pin functions came from there. No code from it
+  is reproduced.
+* FIPS-197 and NIST SP 800-38A for the AES modes (through `purecrypto`,
+  tested against their vectors); FIPS 180-4 for the SHA compression the ICM
+  runs (written out in `icm.rs`, tested against the DS's own example).
+
+No emulator source of any licence was consulted, and no vendor driver
+(ASF4, Harmony) or BitBox02 firmware source was read (`ROADMAP.md` §1).
+
+## How the model is put together
+
+`src/dev/samd51/periph.rs` is the shape the SAM D5x blocks share, written
+once. Their registers are packed 8-, 16- and 32-bit fields — a SERCOM's
+`INTENCLR`, `INTENSET` and `INTFLAG` sit in one word — so a store is
+decoded **by byte lane** and never merged into a read-back of the whole
+word: a byte written to `INTENSET` must not write the word's `INTENCLR` lane
+with what it reads. Each block says which interrupt lines it has and which
+are high; a SERCOM has four, the DMAC five, the EIC sixteen, as the NVIC
+table gives them. Blocks that run on a clock are advanced lazily, an enabled
+interrupt's flag being the event.
+
+Every `SYNCBUSY` reads zero: writes land at once, so a firmware's wait for
+synchronisation ends at its first read.
+
+## The clocks
+
+`samd51.clocks` is OSCCTRL, OSC32KCTRL, GCLK and MCLK as one device with
+four windows, because the rates depend on all four. It computes every
+generator, peripheral channel and `CLK_CPU` as an exact rational — XOSC0/1
+at the board's crystal rates, the DFLL48M at 48 MHz open loop or
+`MUL × channel 0` closed loop, each DPLL at `f_ref × (LDR + 1 + LDRFRAC/32)`
+from XOSC32K, an XOSC divided by `2 × (DIV + 1)`, or channel 1/2 — and
+re-rates the clock objects the machine file names: `cpuclk`, and the
+`gclk_*` channel clocks the timers, SERCOMs and USB count on. A generator or
+channel that stops leaves its domain where it was, as `st.rcc` does.
+Oscillators are ready, and PLLs locked, the moment they are enabled.
+
+The RTC keeps a 32.768 kHz can of its own; `OSC32KCTRL.RTCCTRL` choosing a
+1.024 kHz source reaches it on the `rtc1k` wire. The watchdog counts the
+1.024 kHz `CLK_WDT_OSC`, a 32nd of the 32.768 kHz oscillator it is given.
+
+## What is modelled
+
+| Block | Class | Notes |
+| --- | --- | --- |
+| OSCCTRL, OSC32KCTRL, GCLK, MCLK | `samd51.clocks` | above; clock failure detection never fires, bus masks are storage |
+| SUPC | `samd51.supc` | ideal supply: always ready, never browns out |
+| PM | `samd51.pm` | `SLEEPCFG`/`SLEEPRDY`; every sleep mode idles in `WFI` |
+| RSTC | `samd51.rstc` | `RCAUSE`; `SYSRESETREQ`, the watchdog and `RESETN` reset the machine |
+| WDT | `samd51.wdt` | normal and window modes, early warning, `CLEAR` key; the user row's start-up values are not loaded |
+| NVMCTRL | `samd51.nvmctrl` | flash, auxiliary space (CB, user row, signature pages, serial number from the seed), page buffer through `PBLDATA`, `WP`/`WQW`/`EB`/`EP`, automatic write modes, region locks, `BOOTPROT`, the security bit, bank swap; commands complete at once |
+| DSU | `samd51.dsu` | `DID` (`0x60060304`), CRC32 over the bus, debug channels, CoreSight ROM table; chip erase and MBIST are not modelled |
+| PAC | `samd51.pac` | protection state per peripheral; not enforced |
+| CMCC, RAMECC | `samd51.cmcc`, `samd51.ramecc` | registers; no cache to keep, no RAM error ever |
+| PORT | `samd51.port` | groups A and B, a wire per pin, pulls, `WRCONFIG`, the EIC lines a pin on function A feeds |
+| EIC | `samd51.eic` | sixteen lines and the NMI, edge or level, immediate (no filter or debounce latency) |
+| EVSYS | `samd51.evsys` | the multiplexers and software events; no event is routed |
+| SERCOM0–5 | `samd51.sercom` | USART on a character port (timed by `BAUD`), SPI master, I²C master (smart mode), DMA requests |
+| TC0–TC5 | `samd51.tc` | 8/16/32-bit counters, prescaler, compares, overflow, one-shot, buffers; no waveform pins, capture or events |
+| TCC0–TCC4 | `samd51.tcc` | the same as counters, 24 or 16 bits; no PWM features |
+| RTC | `samd51.rtc` | 32/16-bit counters with compares, clock/calendar with alarms, periodic flags, backup registers |
+| DMAC | `samd51.dmac` | 32 channels, linked descriptors in SRAM, software and peripheral triggers, block/burst/transaction actions; transfers complete at once; no CRC engine |
+| USB | `samd51.usb` | device mode at full speed on a USB bus: endpoint descriptors in SRAM, SETUP/IN/OUT, multi-packet, stalls, reset, SOF |
+| AES | `samd51.aes` | AES-128/192/256 in ECB, CBC, OFB, CFB-128, CTR; no GCM |
+| TRNG | `samd51.trng` | a word every 84 APB cycles from the board's seed; entropy meter |
+| ICM | `samd51.icm` | SHA-1/224/256 over descriptor regions, one pass, digest written or compared |
+
+Every class has a save/load round trip in its unit tests, and every MMIO
+read a debugger makes is free of side effects.
+
+## What is not here
+
+* **The PTC** touch controller, which drives the BitBox's sliders: Microchip
+  documents it only inside its QTouch library, so a model has to be a
+  black-box account of what the image's linked library does to ADC0. Not
+  started; ADC0 is a placeholder.
+* **PUKCC**, the public-key coprocessor used through its ROM library: its
+  ROM, RAM and register block are not mapped.
+* **SDHC0** (the microSD slot), **QSPI**, the SmartEEPROM, the ADCs, the
+  DAC, AC, FREQM, PDEC, CCL, I2S and PCC are read-as-zero placeholders.
+* Event routing (EVSYS users), every waveform output, capture, GCM, the DMAC's
+  CRC engine, and PAC enforcement, as the table says.
+* `CTRLB.DETACH` and `DADD` are the only USB signalling beyond
+  transactions: no suspend, resume, remote wakeup or LPM.
+
+## Tests
+
+`tests/samd51_board.rs` runs bare-metal programs assembled from the source
+written out beside their bytes:
+
+* the clocks switched to XOSC32K and DPLL0 at 119.996 MHz for the core and
+  a generator dividing the DFLL to 1 MHz for TC0, whose overflow interrupt
+  toggles PA15 every millisecond while the core sleeps;
+* SERCOM0 echoing as a USART at 115200 baud;
+* NVMCTRL loading, writing, reading back and erasing a page;
+* the TRNG's words the same for the same seed and different for another;
+* a DMAC block from flash to SRAM on a software trigger;
+* the USB device attaching, taking the host's reset and answering
+  GET_DESCRIPTOR(device);
+* a snapshot taken mid-blink restoring to the same state hash and running
+  on alike.
+
+Each runs under the interpreter, and under `engine = "jit"` and
+`"jit-host"` with `RSEMU_V7M_ENGINE` set (`--features
+cpu-arm-v7m-lift,jit,jit-x86`).

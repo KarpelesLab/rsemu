@@ -211,6 +211,7 @@ features! {
     "machine-stm32wb35",
     "machine-nrf52832",
     "machine-nrf52840",
+    "machine-samd51j20a",
     "machine-stm32l476",
     "machine-stm32c011",
     "machine-stm32f205",
