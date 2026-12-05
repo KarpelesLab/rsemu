@@ -38,8 +38,24 @@ const TIM2: u64 = 0x4000_0000;
 /// SP, PC = 0x08000008 | 1, then `b .`.
 const IDLE: [u8; 10] = [0x00, 0x00, 0x03, 0x20, 0x09, 0x00, 0x00, 0x08, 0xfe, 0xe7];
 
+/// The core's execution engine for this run: the board's default, the
+/// interpreter, unless `RSEMU_V7M_ENGINE` names another — which is how every
+/// test in this file is run again under `engine = "jit"` and `"jit-host"`,
+/// the translated engines that must leave the guest exactly where the
+/// interpreter does (`cpu::arm::v7m::engine`). The L4S5's core sits behind
+/// the firewall's filter, as the L496's does.
+fn engine_from_env(options: &mut rsemu::machine::BuildOptions) {
+    if let Ok(engine) = std::env::var("RSEMU_V7M_ENGINE") {
+        options
+            .resolve
+            .params
+            .push((String::from("engine"), engine));
+    }
+}
+
 fn build(source: &str, image: &[u8]) -> Machine {
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    engine_from_env(&mut options);
     options.realize.media.insert("firmware", image.to_vec());
     let registry = catalog::registry().expect("a registry");
     rsemu::machine::build(BOARD, source, &registry, &options)

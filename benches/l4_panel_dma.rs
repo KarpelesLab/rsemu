@@ -48,7 +48,13 @@
 //! cargo bench --bench l4_panel_dma
 //! cargo bench --bench l4_panel_dma -- --runs 5 --millis 200 --only frames
 //! cargo bench --bench l4_panel_dma -- --smoke
+//! cargo bench --bench l4_panel_dma --features jit,jit-x86 -- --engine jit-host
 //! ```
+//!
+//! `--engine` sets the board's `engine` parameter — `interp` (the default),
+//! `jit` or `jit-host` (the last two need `cpu-arm-v7m-lift` and `jit`). The
+//! `stm32l496`'s core sits behind the firewall's filter, so this is also the
+//! bench for a translated core there.
 //!
 //! # The firmware
 //!
@@ -200,8 +206,12 @@ fn image(mode: u32) -> Vec<u8> {
     bytes
 }
 
-fn boot(link: Link, idle: bool, mode: u32) -> Machine {
+fn boot(link: Link, idle: bool, mode: u32, engine: &str) -> Machine {
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options
+        .resolve
+        .params
+        .push((String::from("engine"), String::from(engine)));
     let per_edge = link == Link::Edges;
     options.bindings.replace("stm32.spi", move |props| {
         let spi = Arc::new(Stm32Spi::new(props)?);
@@ -247,7 +257,7 @@ fn measure(args: &Args, link: Link, idle: bool, mode: u32, label: &str) -> Measu
     } else {
         (args.runs, args.millis)
     };
-    let mut m = boot(link, idle, mode);
+    let mut m = boot(link, idle, mode, &args.engine);
     m.run_for(GlobalTime::from_nanos(WARM_UP_MS * 1_000_000))
         .expect("it runs");
     let mut out = Measured {
@@ -290,6 +300,7 @@ fn main() {
     };
     println!("rsemu STM32L496 SSD1306-by-DMA benchmark (issues #87, #124)");
     println!("  profile   {}", profile());
+    println!("  engine    {}", args.engine);
     println!(
         "  {runs} run(s) of {ms} ms of virtual time per row, after {WARM_UP_MS} ms of warm-up, core at 80 MHz"
     );
@@ -340,6 +351,7 @@ struct Args {
     millis: u64,
     only: Option<String>,
     smoke: bool,
+    engine: String,
 }
 
 impl Args {
@@ -349,6 +361,7 @@ impl Args {
             millis: 50,
             only: None,
             smoke: false,
+            engine: String::from("interp"),
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -356,6 +369,12 @@ impl Args {
                 "--millis" => out.millis = number(args.next(), "--millis").max(1),
                 "--only" => out.only = args.next(),
                 "--smoke" => out.smoke = true,
+                "--engine" => {
+                    out.engine = args.next().unwrap_or_else(|| {
+                        eprintln!("--engine takes `interp`, `jit` or `jit-host`");
+                        std::process::exit(2);
+                    });
+                }
                 // `cargo bench` passes this to every bench target.
                 "--bench" => {}
                 other => {

@@ -54,6 +54,14 @@
 //! so every instruction fetched from flash is a call into a device model,
 //! and the gap between `busy` and `busy-ram` is what that costs.
 //!
+//! `--bus fw` puts the bare core where an STM32L496's or L4S5's is — the
+//! Coldcard parts — behind an `st.firewall`'s `bus` filter, with the
+//! firewall enabled and its three segments where none of the guests reach
+//! (the `l4_status_polls` firmware's, a code and a data segment in flash and
+//! a volatile one in SRAM). Every access then crosses the filter, or the
+//! pass-through it publishes (`core::space`'s `passage`). The digests are
+//! the `mem` bus's, since the firewall has nothing to say about any of it.
+//!
 //! Idle skipping (`core::idle`) is off throughout: it is a different
 //! mechanism, and a benchmark that let it fire would be timing how long it
 //! takes to not run the guest.
@@ -71,6 +79,7 @@
 //! cargo bench --bench v7m_dispatch -- --guest mem
 //! cargo bench --bench v7m_dispatch -- --smoke
 //! cargo bench --bench v7m_dispatch --features jit,jit-x86 -- --engine jit-host
+//! cargo bench --bench v7m_dispatch --features jit,jit-x86 -- --engine jit-host --bus fw
 //! ```
 
 use std::sync::Arc;
@@ -93,6 +102,19 @@ const STACK: u32 = 0x4000;
 const SRAM: u32 = 0x2000_0000;
 /// The device register pair the `mmio` guest polls.
 const DEVICE: u32 = 0x4002_0000;
+/// Where `--bus fw` maps the firewall's registers (RM0351 §4.4).
+#[cfg(feature = "dev-stm32-firewall")]
+const FW: u64 = 0x4001_1c00;
+
+/// Where the core sits: `--bus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bus {
+    /// On the memory map.
+    Mem,
+    /// Behind an enabled firewall's filter.
+    #[cfg(feature = "dev-stm32-firewall")]
+    Fw,
+}
 
 /// A two-register device: reads answer zero, writes are counted and dropped.
 #[derive(Debug, Default)]
@@ -277,7 +299,7 @@ fn guests() -> Vec<Guest> {
 
 /// A core with the guest loaded, the reset sequence consumed and the PC at
 /// [`ENTRY`].
-fn core(guest: &Guest, engine: Engine) -> (Arc<ArmV7m>, Arc<Status>) {
+fn core(guest: &Guest, engine: Engine, bus: Bus) -> (Arc<ArmV7m>, Arc<Status>) {
     let ram = Arc::new(RamStore::new(u64::from(STACK)));
     let put = |at: u32, bytes: &[u8]| ram.write_at(u64::from(at), bytes).expect("in RAM");
     put(0, &STACK.to_le_bytes());
@@ -309,12 +331,59 @@ fn core(guest: &Guest, engine: Engine) -> (Arc<ArmV7m>, Arc<Status>) {
         )
         .expect("maps");
     drop(topology);
+    let space = space.into_shared();
+    let space = match bus {
+        Bus::Mem => space,
+        #[cfg(feature = "dev-stm32-firewall")]
+        Bus::Fw => firewalled(space),
+    };
     let cpu = Arc::new(ArmV7m::new(guest.cfg).with_engine(engine));
-    cpu.attach_space(Arc::new(space));
+    cpu.attach_space(space);
     cpu.step();
     cpu.set_pc(ENTRY);
     (guest.setup)(&cpu);
     (cpu, device)
+}
+
+/// The core's space for `--bus fw`: nothing but the `bus` filter of a
+/// firewall fencing `mem`, enabled, with its segments where no guest goes.
+/// The firewall and `mem` are kept alive by the regions that hold them.
+#[cfg(feature = "dev-stm32-firewall")]
+fn firewalled(mem: Arc<AddressSpace>) -> Arc<AddressSpace> {
+    use rsemu::core::device::Device;
+    use rsemu::core::space::{Mapping, Perms};
+    use rsemu::core::value::Width;
+    use rsemu::dev::stm32::firewall::Firewall;
+
+    let fw = Arc::new(Firewall::build(0x0800_0000, u64::from(SRAM), 1 << 32));
+    mem.topology()
+        .map(Device::region(fw.as_ref(), "regs").expect("regs"), FW)
+        .expect("maps");
+    fw.attach_bus(&mem);
+    // `FW_CSSA`, `FW_CSL`, `FW_NVDSSA`, `FW_NVDSL`, `FW_VDSSA`, `FW_VDSL`:
+    // `l4_status_polls`'s segments, then `FWDIS` cleared.
+    for (offset, value) in [
+        (0x00, 0x7_0000),
+        (0x04, 0x100),
+        (0x08, 0x7_1000),
+        (0x0c, 0x100),
+        (0x10, 0x8000),
+        (0x14, 0x400),
+    ] {
+        mem.write(FW + offset, Width::U32, value, MemAttrs::DEFAULT)
+            .expect("a segment register");
+    }
+    fw.set_fwdis(false);
+    let cpu = AddressSpace::new("cpubus", 32).into_shared();
+    cpu.topology()
+        .map_with(
+            Mapping::new(Device::region(fw.as_ref(), "bus").expect("bus"), 0)
+                .with_perms(Perms::RWX),
+        )
+        .expect("the filter covers the bus");
+    // The filter holds `mem` weakly, as a board's does; the board holds it.
+    std::mem::forget(mem);
+    cpu
 }
 
 /// A digest of everything the run left in the core: FNV-1a over the
@@ -361,9 +430,9 @@ fn main() {
     let args = Args::parse(std::env::args().skip(1));
     println!(
         "rsemu v7m dispatch benchmark — {} guest instructions per run, {} runs per cell, \
-         quantum {} cycles, engine {:?}; M = 10^6 per wall second, [min..max] beside each \
-         median\n",
-        args.insns, args.reps, args.quantum, args.engine
+         quantum {} cycles, engine {:?}, bus {:?}; M = 10^6 per wall second, [min..max] \
+         beside each median\n",
+        args.insns, args.reps, args.quantum, args.engine, args.bus
     );
     println!(
         "{:<8} {:<10} {:>28} {:>28} {:>6}  digest",
@@ -388,7 +457,7 @@ fn bare(guest: &Guest, args: &Args) {
     let mut cycles = 0;
     let mut seen = 0;
     for _ in 0..args.reps {
-        let (cpu, _device) = core(guest, args.engine);
+        let (cpu, _device) = core(guest, args.engine, args.bus);
         let start = cpu.cycles();
         let t = Instant::now();
         for _ in 0..args.insns {
@@ -418,7 +487,7 @@ fn bare(guest: &Guest, args: &Args) {
     let mut insn_rate = Vec::new();
     let mut cycle_rate = Vec::new();
     for _ in 0..args.reps {
-        let (cpu, _device) = core(guest, args.engine);
+        let (cpu, _device) = core(guest, args.engine, args.bus);
         let t = Instant::now();
         for _ in 0..rounds {
             assert_eq!(cpu.run_budget(args.quantum), args.quantum);
@@ -702,6 +771,7 @@ struct Args {
     #[cfg_attr(not(feature = "machine-stm32wb55"), allow(dead_code))]
     board_ms: u64,
     engine: Engine,
+    bus: Bus,
 }
 
 impl Args {
@@ -713,6 +783,7 @@ impl Args {
             guest: String::new(),
             board_ms: 1_000,
             engine: Engine::Interp,
+            bus: Bus::Mem,
         };
         while let Some(arg) = argv.next() {
             let mut number = |what: &str| -> u64 {
@@ -736,6 +807,16 @@ impl Args {
                         other => panic!(
                             "--engine {other:?}: `interp`, or `jit`/`jit-host` in a build \
                              with `cpu-arm-v7m-lift` and `jit`"
+                        ),
+                    };
+                }
+                "--bus" => {
+                    args.bus = match argv.next().as_deref() {
+                        Some("mem") => Bus::Mem,
+                        #[cfg(feature = "dev-stm32-firewall")]
+                        Some("fw") => Bus::Fw,
+                        other => panic!(
+                            "--bus {other:?}: `mem`, or `fw` in a build with `dev-stm32-firewall`"
                         ),
                     };
                 }
