@@ -112,6 +112,29 @@
 //! peripherals instead. `PA11_RMP`/`PA12_RMP` and `CFGR3` change which GPIO
 //! reaches a package pin, which on this model is the board's wiring.
 //!
+//! # The H7
+//!
+//! `variant = "h7"` is RM0433 Rev 9 §12 (`SYSCFG_TypeDef` in ST CMSIS
+//! `stm32h743xx.h`, Apache-2.0), the STM32H742/H743/H753's block at
+//! `0x5800_0400`. It has no `MEMRMP`: the boot address is `BOOT_ADD0`/
+//! `BOOT_ADD1` in the flash's option bytes, so `+0x00` is reserved and there
+//! is no `boot` alias.
+//!
+//! | Offset | Register | Here |
+//! | --- | --- | --- |
+//! | `0x04` | `PMCR` | the fast-mode-plus drives, `BOOSTEN`, `EPIS_SEL`, the analog switches: storage |
+//! | `0x08`–`0x14` | `EXTICR1`–`EXTICR4` | the F4's four-bit fields, A–K |
+//! | `0x18` | `CFGR` | the ECC-error lock bits, **set-only** ("cleared only by a system reset", §12.3.6) |
+//! | `0x20` | `CCCSR` | `EN`, `CS`, `HSLV`; `READY` reads as `EN` — no settling time and no check of the CSI the cell needs |
+//! | `0x24` | `CCVR` | reads zero: the cell's own code is not computed |
+//! | `0x28` | `CCCR` | `PCC`/`NCC`, storage |
+//! | `0x2c` | `PWRCR` | `ODEN`, storage — the over-drive that takes VCORE to VOS0 is not modelled by `st.pwr` |
+//! | `0x124` | `PKGR` | the `package` property (0 LQFP100, 2 TQFP144, …) |
+//! | `0x300`–`0x344` | `UR0`–`UR17` | the factory option bytes: `RDP` 0xAA and `BKS` in `UR0`, `BOOT_ADD0` 0x0800 in `UR2`, `BOOT_ADD1` 0x1FF0 in `UR3`, the rest zero |
+//!
+//! The `UR` words are fixed: they mirror option bytes `st.flash-h7` holds,
+//! and a guest that reprograms those sees the change there, not here.
+//!
 //! # `MEMRMP`, and why the boot alias is a window rather than a mapping
 //!
 //! `MEMRMP.MEM_MODE` picks what answers at address zero: the main flash, the
@@ -194,7 +217,8 @@
 //!
 //! ST **RM0090** rev 21 §9 "System configuration controller (SYSCFG)", ST
 //! **RM0351** rev 9 §9 for the L4 block, and ST **RM0434** rev 16 §11 and §20
-//! with ST CMSIS `stm32wb55xx.h` v1.12.4 (Apache-2.0) for the WB. No emulator source of any licence was
+//! with ST CMSIS `stm32wb55xx.h` v1.12.4 (Apache-2.0) for the WB, and ST **RM0433**
+//! Rev 9 §12 with `stm32h743xx.h` (Apache-2.0) for the H7. No emulator source of any licence was
 //! consulted (`ROADMAP.md` §1).
 //!
 //! [`AddressSpace::topology`]: crate::core::space::AddressSpace::topology
@@ -270,6 +294,54 @@ const C0_CFGR1_MASK: u32 = 0x3 | (0x7 << 3) | (0x3 << 6) | (0x1f << 16) | (0x7 <
 const C0_CFGR2_MASK: u32 = 1;
 /// A C0's `CFGR3`: `PINMUX0`…`PINMUX5`, two bits each.
 const C0_CFGR3_MASK: u32 = 0x0fff;
+
+/// An H7's block is the kilobyte at `SYSCFG_BASE` (0x5800_0400; `SPI6_BASE`
+/// is the next peripheral but one, and `EXTI_BASE` the one before): `UR17` at
+/// `+0x344` is the last register.
+const H7_BYTES: u64 = 0x400;
+/// H7 `PMCR`'s bits (`SYSCFG_PMCR_*_Pos` in `stm32h743xx.h`): the `I2Cx_FMP`
+/// and `I2C_PBx_FMP` fast-mode-plus drives (7:0), `BOOSTEN` 8,
+/// `BOOSTVDDSEL` 9, `EPIS_SEL` 23:21 and the analog switches `PA0SO`,
+/// `PA1SO`, `PC2SO`, `PC3SO` (27:24).
+const H7_PMCR_MASK: u32 = 0x0fe0_03ff;
+/// H7 `CFGR`'s ECC-error lock bits (`PVDL` 2, `FLASHL` 3, `CM7L` 6, `BKRAML`
+/// 7, `SRAM4L` 9 … `AXISRAML` 15): "set by software and cleared only by a
+/// system reset" (RM0433 §12.3.6).
+const H7_CFGR_MASK: u32 = 0xfecc;
+/// H7 `CCCSR`: `EN` 0, `CS` 1 and `HSLV` 16 are written; `READY` 8 is the
+/// cell's (RM0433 §12.3.7).
+const H7_CCCSR_RW: u32 = 0x0001_0003;
+/// `CCCSR.READY`.
+const H7_CCCSR_READY: u32 = 1 << 8;
+/// H7 `CCCR`: `PCC[3:0]` and `NCC[3:0]` (RM0433 §12.3.9).
+const H7_CCCR_MASK: u32 = 0xff;
+/// What `UR0`…`UR17` read: the factory option bytes they mirror. `UR0` is
+/// `RDP` = `0xAA` (level 0) and `BKS` = 1 (banks not swapped); `UR2` is
+/// `BOOT_ADD0` = `0x0800` (flash, 0x0800_0000) with `BORH` off; `UR3` is
+/// `BOOT_ADD1` = `0x1FF0` (the system memory); everything else zero, which
+/// is no protected area, no secure area and no write protection (RM0433
+/// §12.3.12–§12.3.28 for the fields, §4.4 and Table 21 for the factory
+/// values).
+const H7_UR: [u32; 18] = [
+    0x00aa_0001,
+    0,
+    0x0800_0000,
+    0x0000_1ff0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
 
 /// WB `CFGR1` out of reset: `FPU_IE[4:0]` and the reserved bit 0 (RM0434
 /// §11.2.2, "Reset value: 0x7C00 0001").
@@ -350,6 +422,10 @@ pub enum Variant {
     /// `CFGR3` and the `ITLINEx` status words — and no `EXTICR`, which a C0
     /// keeps in EXTI.
     C0,
+    /// The H7 block (RM0433 §12): no `MEMRMP` (the boot address is an option
+    /// byte), `PMCR`, `EXTICR`, `CFGR`, the I/O compensation cell, `PWRCR`'s
+    /// over-drive, `PKGR` and the read-only `UR0`…`UR17`.
+    H7,
 }
 
 impl Variant {
@@ -361,6 +437,7 @@ impl Variant {
             Variant::L4 => "l4",
             Variant::Wb => "wb",
             Variant::C0 => "c0",
+            Variant::H7 => "h7",
         }
     }
 
@@ -377,6 +454,7 @@ impl Variant {
             Variant::L4 => L4_BYTES,
             Variant::Wb => WB_BYTES,
             Variant::C0 => C0_BYTES,
+            Variant::H7 => H7_BYTES,
         }
     }
 
@@ -396,6 +474,9 @@ impl Variant {
             // `PA12_RMP`, `IR_POL`, `IR_MOD[1:0]`, the `I2C_Px_FMP` bits and
             // `I2C1_FMP` (`SYSCFG_CFGR1_*_Pos` in `stm32c011xx.h`).
             Variant::C0 => C0_CFGR1_MASK,
+            // `+0x00` is reserved on an H7: the boot address is
+            // `BOOT_ADD0`/`BOOT_ADD1`, which the flash's option bytes hold.
+            Variant::H7 => 0,
         }
     }
 
@@ -414,13 +495,15 @@ impl Variant {
             Variant::Wb => 0xfc5f_0100,
             // `+0x04` is reserved on a C0.
             Variant::C0 => 0,
+            // `PMCR` (RM0433 §12.3.1).
+            Variant::H7 => H7_PMCR_MASK,
         }
     }
 
     /// `EXTICRx`'s writable bits: four four-bit fields, or the WB's three.
     const fn exticr_mask(self) -> u32 {
         match self {
-            Variant::F4 | Variant::L4 => 0xffff,
+            Variant::F4 | Variant::L4 | Variant::H7 => 0xffff,
             Variant::Wb => WB_EXTICR_MASK,
             // A C0's `EXTICR` is in EXTI (RM0490 §14.5.11).
             Variant::C0 => 0,
@@ -561,6 +644,8 @@ struct Registers {
     /// `MEMRMP`'s reset value — the BOOT pins decide it, and a board says
     /// which.
     memrmp_reset: u32,
+    /// H7 `PKGR.PKG`: which package the die is bonded in.
+    package: u32,
     /// The sixteen line outputs, connected at realize time.
     out: Mutex<[Option<WireSource>; LINES as usize]>,
     /// What `MEMRMP` points at address zero.
@@ -613,7 +698,7 @@ impl Registers {
                 Variant::F4 => 0,
                 Variant::L4 => CFGR1_FWDIS,
                 Variant::Wb => WB_CFGR1_RESET,
-                Variant::C0 => 0,
+                Variant::C0 | Variant::H7 => 0,
             },
             vref_csr: if self.variant == Variant::Wb {
                 VREF_CSR_RESET
@@ -707,6 +792,34 @@ impl Registers {
     fn read_register(&self, offset: u64) -> u32 {
         let state = self.state.lock();
         match (self.variant, offset) {
+            // The H7 keeps `CFGR` in the L4's `CFGR2` field, `CCCSR`'s
+            // written bits in `SWPR`'s, `CCCR` in `SWPR2`'s and
+            // `PWRCR.ODEN` in `CMPCR`'s power-down latch, as the C0 does
+            // with its own registers: the chunk keeps one shape.
+            (Variant::H7, 0x00) => 0,
+            (Variant::H7, 0x18) => state.cfgr2,
+            (Variant::H7, 0x20) => {
+                // `READY` follows `EN`: the cell has no settling time here,
+                // and the CSI it needs is not checked (RM0433 §12.3.7).
+                let ready = if state.swpr & 1 != 0 {
+                    H7_CCCSR_READY
+                } else {
+                    0
+                };
+                state.swpr | ready
+            }
+            // `CCVR`: the cell's own code, which this model does not
+            // compute; a driver only copies it into `CCCR`.
+            (Variant::H7, 0x24) => 0,
+            (Variant::H7, 0x28) => state.swpr2,
+            (Variant::H7, 0x2c) => u32::from(state.cmp_pd),
+            (Variant::H7, 0x124) => self.package,
+            (Variant::H7, 0x300..=0x344) => H7_UR[((offset - 0x300) / 4) as usize],
+            (Variant::H7, 0x08..=0x14) | (Variant::H7, 0x04) => match offset {
+                0x04 => state.cfgr1,
+                _ => state.exticr[((offset - 0x08) / 4) as usize],
+            },
+            (Variant::H7, _) => 0,
             (_, 0x00) => state.memrmp,
             // A C0 keeps `CFGR2` (`+0x18`) in the L4's `CFGR2` field and
             // `CFGR3` (`+0x3c`) in `SWPR`'s, which it has no other use for.
@@ -764,6 +877,19 @@ impl Registers {
     fn write_register(&self, offset: u64, value: u32) -> bool {
         let mut state = self.state.lock();
         match (self.variant, offset) {
+            (Variant::H7, 0x00) => {}
+            // Set-only: "cleared only by a system reset".
+            (Variant::H7, 0x18) => state.cfgr2 |= value & H7_CFGR_MASK,
+            (Variant::H7, 0x20) => state.swpr = value & H7_CCCSR_RW,
+            (Variant::H7, 0x28) => state.swpr2 = value & H7_CCCR_MASK,
+            (Variant::H7, 0x2c) => state.cmp_pd = value & 1 != 0,
+            (Variant::H7, 0x04) => state.cfgr1 = value & H7_PMCR_MASK,
+            (Variant::H7, 0x08..=0x14) => {
+                state.exticr[((offset - 0x08) / 4) as usize] = value & self.variant.exticr_mask();
+                return true;
+            }
+            // `CCVR`, `PKGR` and `URx` are read-only.
+            (Variant::H7, _) => {}
             (_, 0x00) => {
                 state.memrmp = value & self.variant.memrmp_mask();
                 // Moving the window is a relaxed store into the decoder, so it
@@ -964,14 +1090,16 @@ impl Syscfg {
             "l4" => Variant::L4,
             "wb" => Variant::Wb,
             "c0" => Variant::C0,
+            "h7" => Variant::H7,
             other => {
                 return Err(Error::Property(format!(
-                    "`variant` is `f4`, `l4`, `wb` or `c0`, not `{other}`"
+                    "`variant` is `f4`, `l4`, `wb`, `c0` or `h7`, not `{other}`"
                 )));
             }
         };
         let ports = r.or_range("ports", u64::from(MAX_PORTS), 1..=u64::from(MAX_PORTS))? as u32;
         let memrmp = r.or_range("memrmp-reset", 0u64, 0..=u64::from(u32::MAX))? as u32;
+        let package = r.optional::<u64>("package")?;
         let boot_size = r.or_size("boot-size", 0)?;
         let mut sources = [NO_SOURCE; MEM_MODES];
         if let Some(list) = r.optional_list("boot-sources")? {
@@ -996,27 +1124,50 @@ impl Syscfg {
                  alias has no window to decode: give it the size of the widest source",
             )));
         }
-        Ok(Syscfg::build_with_boot(
-            variant, ports, memrmp, boot_size, sources,
-        ))
+        let package = match package {
+            None => 0,
+            Some(p) if variant == Variant::H7 && p <= 0xf => p as u32,
+            Some(p) => {
+                return Err(Error::Property(format!(
+                    "`package` is the H7's four-bit `PKGR.PKG` (RM0433 §12.3.11), not {p} on \
+                     a `{}` SYSCFG",
+                    variant.name()
+                )));
+            }
+        };
+        let syscfg = Syscfg::build_full(variant, ports, memrmp, boot_size, sources, package);
+        Ok(syscfg)
     }
 
     /// Build one directly — the route a test takes.
     #[must_use]
     pub fn build(variant: Variant, ports: u32, memrmp_reset: u32) -> Syscfg {
-        Syscfg::build_with_boot(variant, ports, memrmp_reset, 0, [NO_SOURCE; MEM_MODES])
+        Syscfg::build_full(variant, ports, memrmp_reset, 0, [NO_SOURCE; MEM_MODES], 0)
     }
 
     /// Build one with a boot alias of `boot_size` bytes over `sources`.
     ///
     /// `sources` is indexed by `MEM_MODE`; [`NO_SOURCE`] is an encoding with no
     /// memory behind it.
+    #[cfg(test)]
     fn build_with_boot(
         variant: Variant,
         ports: u32,
         memrmp_reset: u32,
         boot_size: u64,
         sources: [u64; MEM_MODES],
+    ) -> Syscfg {
+        Syscfg::build_full(variant, ports, memrmp_reset, boot_size, sources, 0)
+    }
+
+    /// The same, with the H7's `PKGR.PKG` (zero on every other map).
+    fn build_full(
+        variant: Variant,
+        ports: u32,
+        memrmp_reset: u32,
+        boot_size: u64,
+        sources: [u64; MEM_MODES],
+        package: u32,
     ) -> Syscfg {
         let ports = ports.clamp(1, MAX_PORTS);
         let boot = Arc::new(BootAlias::new(sources));
@@ -1025,6 +1176,7 @@ impl Syscfg {
             variant,
             ports,
             memrmp_reset,
+            package,
             out: Mutex::with_rank(LockRank::WIRE, [const { None }; LINES as usize]),
             boot: Arc::clone(&boot),
             fwdis_out: Mutex::with_rank(LockRank::WIRE, None),
@@ -1206,6 +1358,7 @@ impl Device for Syscfg {
             Variant::L4 => 1,
             Variant::Wb => 2,
             Variant::C0 => 3,
+            Variant::H7 => 4,
         })?;
         w.write_u32(self.regs.ports)?;
         w.write_u32(state.memrmp)?;
@@ -1241,6 +1394,7 @@ impl Device for Syscfg {
             1 => Variant::L4,
             2 => Variant::Wb,
             3 => Variant::C0,
+            4 => Variant::H7,
             other => {
                 return Err(Error::State(format!(
                     "snapshot has SYSCFG variant {other}, which this build does not know"
@@ -1392,7 +1546,15 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "variant",
             kind: ValueKind::Str,
             required: false,
-            summary: "which family's register map: `f4` (default), `l4` or `wb` (RM0434)",
+            summary: "which family's register map: `f4` (default), `l4`, `wb` (RM0434), `c0` \
+                      (RM0490) or `h7` (RM0433)",
+        },
+        PropertySpec {
+            name: "package",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "H7 only: what PKGR.PKG reads — 0 LQFP100, 2 TQFP144, 5 TQFP176/UFBGA176, \
+                      8 LQFP208/TFBGA240 (default 0)",
         },
         PropertySpec {
             name: "ports",
@@ -1444,7 +1606,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "wb", "c0"]))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "wb", "c0", "h7"]))
+        .prop(PropSchema::new("package", ValueKind::Uint).range(0, 0xf))
         .prop(PropSchema::new("ports", ValueKind::Uint).range(1, u64::from(MAX_PORTS)))
         .prop(PropSchema::new("memrmp-reset", ValueKind::Uint).range(0, u64::from(u32::MAX)))
         .prop(PropSchema::new("boot-size", ValueKind::Size))
@@ -2518,5 +2681,86 @@ mod tests {
             .load("syscfg", CLASS_NAME, STATE_VERSION, &Migrations::new())
             .unwrap();
         assert!(Device::load(&Syscfg::build(Variant::Wb, 6, 0), &mut chunk.reader()).is_err());
+    }
+
+    #[test]
+    fn an_h7_has_pmcr_exticr_the_compensation_cell_and_the_user_registers() {
+        let s = Syscfg::new(
+            &Props::new()
+                .with("variant", Value::from("h7"))
+                .with("package", Value::from(2u64)),
+        )
+        .expect("an H7 SYSCFG");
+        assert_eq!(s.variant(), Variant::H7);
+        assert_eq!(s.variant().register_bytes(), 0x400);
+        // No MEMRMP: the boot address is an option byte.
+        poke(&s, 0x00, u32::MAX);
+        assert_eq!(peek(&s, 0x00), 0);
+        poke(&s, 0x04, u32::MAX);
+        assert_eq!(peek(&s, 0x04), 0x0fe0_03ff, "PMCR's bits");
+        // EXTICR is where an F4 has it, four bits a line.
+        poke(&s, 0x14, 0x2000);
+        assert_eq!(peek(&s, 0x14), 0x2000);
+        assert_eq!(s.selected_port(15), Some(2));
+        // CFGR's locks are set-only.
+        poke(&s, 0x18, 0x8000);
+        poke(&s, 0x18, 0);
+        assert_eq!(peek(&s, 0x18), 0x8000);
+        // The compensation cell is ready once it is enabled, which is what
+        // HAL_EnableCompensationCell waits on.
+        assert_eq!(peek(&s, 0x20), 0);
+        poke(&s, 0x20, 1);
+        assert_eq!(peek(&s, 0x20), 0x101);
+        poke(&s, 0x28, 0x1ff);
+        assert_eq!(peek(&s, 0x28), 0xff);
+        // PWRCR.ODEN, on the way to VOS0.
+        poke(&s, 0x2c, 1);
+        assert_eq!(peek(&s, 0x2c), 1);
+        // Read-only identification.
+        assert_eq!(peek(&s, 0x124), 2, "TQFP144");
+        poke(&s, 0x124, 0);
+        assert_eq!(peek(&s, 0x124), 2);
+        assert_eq!(peek(&s, 0x300), 0x00aa_0001, "RDP level 0, banks unswapped");
+        assert_eq!(peek(&s, 0x308) >> 16, 0x0800, "BOOT_ADD0");
+        assert_eq!(peek(&s, 0x30c), 0x1ff0, "BOOT_ADD1");
+        // `package` belongs to the H7.
+        assert!(Syscfg::new(&Props::new().with("package", Value::from(2u64))).is_err());
+    }
+
+    #[test]
+    fn an_h7_snapshot_round_trips_to_identical_state() {
+        let saved = Syscfg::build(Variant::H7, 11, 0);
+        poke(&saved, 0x04, 0x0000_0101);
+        poke(&saved, 0x08, 0x4321);
+        poke(&saved, 0x18, 0x0004);
+        poke(&saved, 0x20, 0x0001_0001);
+        poke(&saved, 0x28, 0x77);
+        poke(&saved, 0x2c, 1);
+        let save = |s: &Syscfg| {
+            let mut shape = MachineShape::new();
+            shape.add_device("syscfg", CLASS_NAME).unwrap();
+            let mut w = StateWriter::new(shape);
+            {
+                let mut chunk = w.chunk("syscfg", CLASS_NAME, STATE_VERSION).unwrap();
+                Device::save(s, &mut chunk).unwrap();
+            }
+            w.to_vec().unwrap()
+        };
+        let bytes = save(&saved);
+        let restored = Syscfg::build(Variant::H7, 11, 0);
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("syscfg", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        Device::load(&restored, &mut chunk.reader()).unwrap();
+        assert_eq!(save(&restored), bytes, "identical state");
+        for offset in [0x04, 0x08, 0x18, 0x20, 0x28, 0x2c] {
+            assert_eq!(peek(&saved, offset), peek(&restored, offset), "{offset:#x}");
+        }
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("syscfg", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        assert!(Device::load(&Syscfg::build(Variant::F4, 11, 0), &mut chunk.reader()).is_err());
     }
 }

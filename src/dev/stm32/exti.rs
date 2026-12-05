@@ -5,10 +5,11 @@
 //! "data ready" line an external chip raises, and the RTC alarm and USB wakeup
 //! lines, reach the NVIC through here and nowhere else.
 //!
-//! Three register maps, chosen by `variant`: `"f4"` (the default, and `"l4"`,
+//! Four register maps, chosen by `variant`: `"f4"` (the default, and `"l4"`,
 //! which is the same map) is the RM0090/RM0351 block described first below;
 //! `"u5"` is the STM32U5's, which ST redesigned — see "The U5", further down;
-//! `"wb"` is the dual-core STM32WB55/WB35's — see "The WB".
+//! `"wb"` is the dual-core STM32WB55/WB35's — see "The WB"; `"h7"` is the
+//! STM32H742/H743/H753's — see "The H7".
 //!
 //! # The registers
 //!
@@ -193,9 +194,54 @@
 //! wire exti.irq13    -> cpu.irq40     # EXTI15_10_IRQn
 //! ```
 //!
+//! # The H7
+//!
+//! RM0433 Rev 9 §20 is the WB's idea grown to three banks of 32 lines and a
+//! D3 power domain. `variant = "h7"` models a single-core H742/H743/H753; the
+//! offsets are `EXTI_TypeDef` in ST CMSIS `stm32h743xx.h` (Apache-2.0) and
+//! RM0433 §20.6:
+//!
+//! | Offset | Register | What it does |
+//! | --- | --- | --- |
+//! | `0x00`/`0x20`/`0x40` | `RTSR1`–`RTSR3` | latch on a rising edge (configurable lines only) |
+//! | `0x04`/`0x24`/`0x44` | `FTSR1`–`FTSR3` | latch on a falling edge |
+//! | `0x08`/`0x28`/`0x48` | `SWIER1`–`SWIER3` | write one: an event from software; **reads zero** |
+//! | `0x0c`/`0x2c`/`0x4c` | `D3PMR1`–`D3PMR3` | the D3 domain's pending masks — stored |
+//! | `0x10`/`0x14`, … | `D3PCRxL`/`D3PCRxH` | which DMAMUX2 trigger clears the D3 pending bit — stored |
+//! | `0x80`/`0x90`/`0xa0` | `CPUIMR1`–`CPUIMR3` | the CPU's interrupt masks |
+//! | `0x84`/`0x94`/`0xa4` | `CPUEMR1`–`CPUEMR3` | the CPU's event masks |
+//! | `0x88`/`0x98`/`0xa8` | `CPUPR1`–`CPUPR3` | the pending bits, **write one to clear** |
+//!
+//! * **Configurable and direct lines.** A configurable line (0–21 — the GPIO
+//!   lines, PVD/AVD, the RTC, the comparators — and 49, 51, 82, 84–86) has an
+//!   edge selection and a pending bit; `EXTI_RTSRx_TR_Msk` in the header is
+//!   the list. A *direct* line (22–48 bar the reserved ones, 50, 52–76, 87: a
+//!   peripheral's wakeup) has neither: "the interrupt pending status is
+//!   provided by the peripheral generating the event" (§20.1, §20.3.3). Unlike
+//!   the WB's, an H7 direct line **does** reach the NVIC through EXTI —
+//!   Table 150's "Connection to NVIC: Yes", `OTG_HS_WKUP_IRQn` "USB OTG HS
+//!   Wakeup through EXTI" — so `irq{n}` of a direct line is its input level
+//!   gated by `CPUIMR`, and drops when the peripheral drops it. A line with no
+//!   `CPUIMR` bit is reserved and has no pin.
+//! * **The pending bit is latched only for an unmasked interrupt** (§20.3.1:
+//!   "The CPU pending register will only be set for an unmasked CPU
+//!   interrupt"), and an event "will not" set it.
+//! * **The masks reset to "direct lines enabled"**: `CPUIMR1` `0xFFC0_0000`,
+//!   `CPUIMR2` `0xFFF5_FFFF`, `CPUIMR3` `0x018B_FFFF` (§20.6.19, .22, .25) —
+//!   cut here to the bits `EXTI_IMRx_IM_Msk` says exist.
+//! * **Word access only** (§20.6: "A byte or half-word cannot be read or
+//!   written").
+//! * The D3 domain's autonomous mode — `D3PMR`, `D3PCR`, the wakeup of D3
+//!   on a pending bit and its clearing by a DMAMUX2 trigger — is register
+//!   storage: no D3 low-power behaviour is modelled.
+//! * The GPIO mux is `st.syscfg`'s (`variant = "h7"`), as on an F4. The
+//!   vectors are the F4's: EXTI0–4 at 6–10, EXTI9_5 at 23, EXTI15_10 at 40
+//!   (`IRQn_Type` in `stm32h743xx.h`).
+//!
 //! # Sources
 //!
-//! ST **RM0090** rev 21 §12 "Interrupts and events", §12.3 for the register
+//! ST **RM0433** Rev 9 §20 and ST CMSIS `stm32h743xx.h` (Apache-2.0) for the
+//! H7; ST **RM0090** rev 21 §12 "Interrupts and events", §12.3 for the register
 //! map and the write-one-to-clear behaviour of `PR`; ST **RM0351** rev 9 §13
 //! for the second bank and for the lines an L4 puts above 32; ST **RM0456**
 //! §22 and ST CMSIS `stm32u585xx.h` (Apache-2.0) for the U5; ST **RM0434**
@@ -312,6 +358,54 @@ pub const WB55_DIRECT_LINES: u64 = 0x0001_7cf0_73c0_0000;
 /// have (RM0434 Table 75; `EXTI_IMR2_IM43` is absent from `stm32wb35xx.h`).
 pub const WB35_DIRECT_LINES: u64 = WB55_DIRECT_LINES & !(1 << 43);
 
+/// How many banks of 32 lines the widest map has: the H7's three.
+const BANKS: usize = 3;
+
+/// The same for an H7 snapshot.
+const H7_SNAPSHOT_TAG: u32 = 0x0300_0000;
+
+/// How many lines an H742/H743/H753 has: event inputs 0–87 (RM0433 Rev 9
+/// Table 150; 88 is reserved, and `EXTI_IMR3_IM87` is the last mask bit in
+/// `stm32h743xx.h`). The widest of every map here, so it also sizes the
+/// schema's banks.
+pub const H7_LINES: u32 = 88;
+
+/// How many bytes the H7 block decodes: the kilobyte before `SYSCFG_BASE`
+/// (`EXTI_BASE` 0x5800_0000, `SYSCFG_BASE` 0x5800_0400). Every offset past
+/// `CPUPR3` (`+0xA8`) reads zero — the `C2` bank at `+0xC0` is the dual-core
+/// H745/H747's, not this part's.
+const H7_BYTES: u64 = 0x400;
+
+/// The H7's configurable lines, per bank: `EXTI_RTSR1_TR_Msk` = `0x003F_FFFF`
+/// (lines 0–21), `EXTI_RTSR2_TR_Msk` = `0x000A_0000` (49 and 51, the LPTIM2
+/// and LPTIM3 outputs) and `EXTI_RTSR3_TR_Msk` = `0x0074_0000` (82, 84, 85,
+/// 86) in `stm32h743xx.h`. RM0433 Table 150 calls 82 and 84 reserved; the
+/// header's mask is what decides which bits hold a value, so it is used.
+const H7_CONFIG: [u32; BANKS] = [0x003f_ffff, 0x000a_0000, 0x0074_0000];
+
+/// The bits of `CPUIMRx`/`CPUEMRx` that exist (`EXTI_IMR1_IM_Msk`
+/// `0xFFFF_FFFF`, `EXTI_IMR2_IM_Msk` `0xFFFF_DFFF`, `EXTI_IMR3_IM_Msk`
+/// `0x00F5_FFFF`). They are also the lines this part has: a line with no mask
+/// bit is reserved and has no pin.
+const H7_IMR_BITS: [u32; BANKS] = [u32::MAX, 0xffff_dfff, 0x00f5_ffff];
+
+/// `CPUIMR1`–`CPUIMR3` out of reset, the direct lines unmasked: RM0433
+/// §20.6.19 (`0xFFC0_0000`), §20.6.22 (`0xFFF5_FFFF`) and §20.6.25
+/// (`0x018B_FFFF`), each cut to the bits that exist.
+const H7_IMR_RESET: [u32; BANKS] = [
+    0xffc0_0000,
+    0xfff5_ffff & H7_IMR_BITS[1],
+    0x018b_ffff & H7_IMR_BITS[2],
+];
+
+/// `D3PMR1`–`D3PMR3`'s bits (`EXTI_D3PMR1_MR*`, `EXTI_D3PMR2_MR*` in
+/// `stm32h743xx.h`; bank 3 has none).
+const H7_D3PMR_BITS: [u32; BANKS] = [0x0138_ffff, 0x003f_020c, 0];
+
+/// `D3PCR1L`, `D3PCR1H`, `D3PCR2L`, `D3PCR2H`, `D3PCR3L`, `D3PCR3H`'s bits:
+/// two per line the D3 domain can be woken by.
+const H7_D3PCR_BITS: [u32; 6] = [u32::MAX, 0x000c_0fc0, 0x000c_00f0, 0x0000_0fff, 0, 0];
+
 /// A CPU1 event is owed — the `event` pin pulses.
 const EV_C1: u8 = 1 << 0;
 
@@ -331,6 +425,10 @@ pub enum Variant {
     /// RM0434 §16: shared trigger and pending registers, a mask bank per
     /// CPU, configurable and direct lines, the mux in `st.syscfg`.
     Wb,
+    /// RM0433 §20: three banks of trigger registers, the D3 pending masks,
+    /// and the CPU's `CPUIMR`/`CPUEMR`/`CPUPR` at `+0x80`; the mux in
+    /// `st.syscfg`.
+    H7,
 }
 
 // ---------------------------------------------------------------------------
@@ -344,12 +442,12 @@ pub enum Variant {
 /// `RPR1` and `fpr` is `FPR1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct State {
-    imr: [u32; 2],
-    emr: [u32; 2],
-    rtsr: [u32; 2],
-    ftsr: [u32; 2],
-    swier: [u32; 2],
-    pr: [u32; 2],
+    imr: [u32; BANKS],
+    emr: [u32; BANKS],
+    rtsr: [u32; BANKS],
+    ftsr: [u32; BANKS],
+    swier: [u32; BANKS],
+    pr: [u32; BANKS],
     /// The level each line is latched at.
     ///
     /// **Saved**, unlike `st.gpio`'s pad levels, and deliberately: this is not
@@ -359,7 +457,7 @@ struct State {
     /// line that had been high was driven low the detector would see no edge —
     /// or, worse, the first re-drive high would look like an edge that never
     /// happened and post an interrupt out of nowhere.
-    input: [u32; 2],
+    input: [u32; BANKS],
     /// U5 `FPR1`.
     fpr: u32,
     /// U5 `PRIVCFGR1`.
@@ -373,9 +471,14 @@ struct State {
     /// `st.syscfg` saves its copy.
     ports: [u16; MAX_PORTS as usize],
     /// WB `C2IMR1`/`C2IMR2`; `imr` is CPU1's.
-    c2imr: [u32; 2],
+    c2imr: [u32; BANKS],
     /// WB `C2EMR1`/`C2EMR2`; `emr` is CPU1's.
-    c2emr: [u32; 2],
+    c2emr: [u32; BANKS],
+    /// H7 `D3PMR1`–`D3PMR3`: stored, since no D3-domain autonomous mode is
+    /// modelled.
+    d3pmr: [u32; BANKS],
+    /// H7 `D3PCR1L`, `D3PCR1H`, … `D3PCR3H`: stored, for the same reason.
+    d3pcr: [u32; 6],
 }
 
 /// The event bitmask for "CPU1 owed one" and "CPU2 owed one".
@@ -397,10 +500,10 @@ struct Registers {
     state: Mutex<State>,
     variant: Variant,
     /// One bit per line that exists, per bank.
-    valid: [u32; 2],
+    valid: [u32; BANKS],
     /// Bits `IMR` reads back as ones however it is written — an L4 reserves
     /// some of its `IMR1` that way (RM0351 §13.5.1).
-    imr_ones: [u32; 2],
+    imr_ones: [u32; BANKS],
     /// `l4`: `imr_ones` is only `IMR`'s reset value, and its bits are
     /// read-write (RM0351 Rev 11 §14.5.1, §14.5.7).
     imr_rw: bool,
@@ -417,7 +520,7 @@ struct Registers {
     c2event: Mutex<Option<WireSource>>,
     /// WB: one bit per *direct* line — an input with no edge selection, no
     /// pending bit and no EXTI interrupt (RM0434 §16.4.2). Zero elsewhere.
-    direct: [u32; 2],
+    direct: [u32; BANKS],
 }
 
 impl fmt::Debug for Registers {
@@ -455,21 +558,34 @@ impl Registers {
         if self.variant == Variant::Wb {
             // Both CPUs' interrupt masks come up with the direct lines enabled
             // (RM0434 §16.6.9, §16.6.10, §16.6.13, §16.6.14).
-            state.imr = WB_IMR_RESET;
-            state.c2imr = WB_IMR_RESET;
+            state.imr = [WB_IMR_RESET[0], WB_IMR_RESET[1], 0];
+            state.c2imr = state.imr;
+        }
+        if self.variant == Variant::H7 {
+            // The direct lines come out of reset unmasked (RM0433 §20.6.19,
+            // §20.6.22, §20.6.25).
+            state.imr = H7_IMR_RESET;
         }
         state
     }
 
     /// One bit per line whose request is asserted — what `irq{n}` carries.
-    fn irq_levels(&self, state: &State) -> [u32; 2] {
+    fn irq_levels(&self, state: &State) -> [u32; BANKS] {
         match self.variant {
-            Variant::Classic => [state.pr[0] & state.imr[0], state.pr[1] & state.imr[1]],
-            Variant::U5 => [(state.pr[0] | state.fpr) & state.imr[0], 0],
+            Variant::Classic => [state.pr[0] & state.imr[0], state.pr[1] & state.imr[1], 0],
+            Variant::U5 => [(state.pr[0] | state.fpr) & state.imr[0], 0, 0],
             // The pending bit *is* the request: it was only latched because
             // one CPU's mask let it through, and the one `exti(n)` interrupt
             // then goes to both NVICs (RM0434 Table 79, note 1).
             Variant::Wb => state.pr,
+            // A configurable line's request is its pending bit, latched only
+            // through `CPUIMR`; a direct line has no pending bit and its
+            // request is the peripheral's level through `CPUIMR` (RM0433
+            // §20.3.1, §20.3.3: "the interrupt pending status is provided by
+            // the peripheral generating the event").
+            Variant::H7 => core::array::from_fn(|b| {
+                state.pr[b] | (state.input[b] & self.direct[b] & state.imr[b])
+            }),
         }
     }
 
@@ -489,7 +605,7 @@ impl Registers {
     /// Called with **no lock held**: a sink is free to call back into this
     /// device, so the outward call happens after the critical section
     /// (`CLAUDE.md`, "Concurrency").
-    fn drive(&self, levels: [u32; 2]) {
+    fn drive(&self, levels: [u32; BANKS]) {
         let sources: Vec<Option<WireSource>> = self.irq.lock().clone();
         for (n, source) in sources.iter().enumerate() {
             let Some(source) = source else { continue };
@@ -537,6 +653,7 @@ impl Registers {
         match self.variant {
             Variant::U5 => return self.read_u5(offset),
             Variant::Wb => return self.read_wb(offset),
+            Variant::H7 => return self.read_h7(offset),
             Variant::Classic => {}
         }
         let Some((bank, reg)) = self.decode(offset) else {
@@ -583,6 +700,7 @@ impl Registers {
         match self.variant {
             Variant::U5 => return self.write_u5(offset, value),
             Variant::Wb => return self.write_wb(offset, value, lanes),
+            Variant::H7 => return self.write_h7(offset, value),
             Variant::Classic => {}
         }
         let Some((bank, reg)) = self.decode(offset) else {
@@ -719,6 +837,82 @@ impl Registers {
         events(bits & state.emr[bank] != 0, bits & state.c2emr[bank] != 0)
     }
 
+    /// Read one H7 register (RM0433 §20.6, Table 152). Nothing here clears on
+    /// read.
+    fn read_h7(&self, offset: u64) -> u32 {
+        let state = self.state.lock();
+        match offset {
+            0x00..=0x5c => {
+                let bank = (offset / 0x20) as usize;
+                match offset % 0x20 {
+                    0x00 => state.rtsr[bank],
+                    0x04 => state.ftsr[bank],
+                    // `SWIERx` "will always return 0 when read".
+                    0x0c => state.d3pmr[bank],
+                    0x10 => state.d3pcr[bank * 2],
+                    0x14 => state.d3pcr[bank * 2 + 1],
+                    _ => 0,
+                }
+            }
+            0x80..=0xac => {
+                let bank = ((offset - 0x80) / 0x10) as usize;
+                match offset % 0x10 {
+                    0x0 => state.imr[bank],
+                    0x4 => state.emr[bank],
+                    0x8 => state.pr[bank],
+                    _ => 0,
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Write one H7 register. Returns the events owed.
+    fn write_h7(&self, offset: u64, value: u32) -> u8 {
+        let mut state = self.state.lock();
+        match offset {
+            0x00..=0x5c => {
+                let bank = (offset / 0x20) as usize;
+                let config = H7_CONFIG[bank];
+                match offset % 0x20 {
+                    0x00 => state.rtsr[bank] = value & config,
+                    0x04 => state.ftsr[bank] = value & config,
+                    // "Writing a 1 to this bit will trigger an event on line
+                    // x. This bit is auto cleared by HW" (RM0433 §20.6.3): a
+                    // strobe, on configurable lines only, judged by the masks
+                    // an edge is.
+                    0x08 => return self.h7_trigger(&mut state, bank, value & config),
+                    0x0c => state.d3pmr[bank] = value & H7_D3PMR_BITS[bank],
+                    0x10 => state.d3pcr[bank * 2] = value & H7_D3PCR_BITS[bank * 2],
+                    0x14 => state.d3pcr[bank * 2 + 1] = value & H7_D3PCR_BITS[bank * 2 + 1],
+                    _ => {}
+                }
+            }
+            0x80..=0xac => {
+                let bank = ((offset - 0x80) / 0x10) as usize;
+                match offset % 0x10 {
+                    0x0 => state.imr[bank] = value & H7_IMR_BITS[bank],
+                    0x4 => state.emr[bank] = value & H7_IMR_BITS[bank],
+                    // "Cleared by writing a 1 into the bit" — configurable
+                    // lines only; a direct line has no pending bit.
+                    0x8 => state.pr[bank] &= !(value & H7_CONFIG[bank]),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        0
+    }
+
+    /// An active edge (or a `SWIER` strobe) on the configurable lines `bits`
+    /// of `bank`. "The CPU pending register will only be set for an unmasked
+    /// CPU interrupt", and an unmasked CPU event "will not set" it (RM0433
+    /// §20.3.1).
+    fn h7_trigger(&self, state: &mut State, bank: usize, bits: u32) -> u8 {
+        state.pr[bank] |= bits & state.imr[bank];
+        events(bits & state.emr[bank] != 0, false)
+    }
+
     /// The level the U5 mux presents to GPIO line `n`: the pin of the port
     /// `EXTICR` names, or low if it names a port the package does not bond.
     fn mux_level(&self, state: &State, n: u32) -> bool {
@@ -760,6 +954,15 @@ impl Registers {
             // edge selects nothing here: it has no pending bit and no EXTI
             // interrupt, only the wakeup this model does not need.
             return self.wb_trigger(state, bank, latched);
+        }
+        if self.variant == Variant::H7 {
+            if self.direct[bank] & bit != 0 {
+                // A direct line: "fixed rising edge active trigger" and no
+                // pending bit. Its interrupt is its level (`irq_levels`); a
+                // rising edge still makes a CPU event through `CPUEMR`.
+                return events(high && state.emr[bank] & bit != 0, false);
+            }
+            return self.h7_trigger(state, bank, latched);
         }
         if self.variant == Variant::U5 && !high {
             state.fpr |= latched;
@@ -916,17 +1119,19 @@ impl Exti {
     /// on the classic map, which has no mux.
     pub fn new(props: &Props) -> Result<Exti> {
         let mut r = props.reader();
-        let name = r.or_enum("variant", "f4", &["f4", "l4", "u5", "wb"])?;
+        let name = r.or_enum("variant", "f4", &["f4", "l4", "u5", "wb", "h7"])?;
         let l4 = name == "l4";
         let variant = match name {
             "u5" => Variant::U5,
             "wb" => Variant::Wb,
+            "h7" => Variant::H7,
             _ => Variant::Classic,
         };
         let default_lines = match variant {
             Variant::Classic => DEFAULT_LINES,
             Variant::U5 => U5_LINES,
             Variant::Wb => WB_LINES,
+            Variant::H7 => H7_LINES,
         };
         let (min_lines, max_lines) = match variant {
             Variant::Classic => (1, MAX_LINES),
@@ -936,6 +1141,8 @@ impl Exti {
             // The WB's register map *is* its 49 lines; a smaller part says
             // which of them it lacks with `direct-lines`, not with a count.
             Variant::Wb => (WB_LINES, WB_LINES),
+            // Likewise the H7's 88: its masks say which lines exist.
+            Variant::H7 => (H7_LINES, H7_LINES),
         };
         let lines = r.or_range(
             "lines",
@@ -956,16 +1163,17 @@ impl Exti {
         if variant != Variant::Wb && direct.is_some() {
             return refuse("`direct-lines` names the WB's direct event inputs; only `wb` has them");
         }
-        if variant == Variant::Wb {
+        if matches!(variant, Variant::Wb | Variant::H7) {
             if ports.is_some() {
                 return refuse(
-                    "`ports` sizes the U5's EXTICR mux; on a WB the mux is `st.syscfg`'s",
+                    "`ports` sizes the U5's EXTICR mux; on a WB or an H7 the mux is \
+                     `st.syscfg`'s",
                 );
             }
             if imr0 != 0 || imr1 != 0 {
                 return refuse(
-                    "`imr-reset` and `imr2-reset` are the L4's read-as-one bits; a WB's masks are \
-                     read-write and reset to RM0434's values",
+                    "`imr-reset` and `imr2-reset` are the L4's read-as-one bits; a WB's or an \
+                     H7's masks are read-write and reset to the manual's values",
                 );
             }
         }
@@ -1010,7 +1218,16 @@ impl Exti {
                 }
                 Ok(Exti::wb(direct))
             }
+            Variant::H7 => Ok(Exti::h7()),
         }
+    }
+
+    /// Build an STM32H742/H743/H753 controller (RM0433 §20): 88 lines, the
+    /// configurable and direct ones `stm32h743xx.h`'s masks name.
+    #[must_use]
+    pub fn h7() -> Exti {
+        let direct = core::array::from_fn(|b| H7_IMR_BITS[b] & !H7_CONFIG[b]);
+        Exti::build(Variant::H7, H7_LINES, 0, [0; BANKS], direct)
     }
 
     /// Build a WB controller whose direct lines are `direct` (one bit per
@@ -1022,7 +1239,13 @@ impl Exti {
             (direct as u32) & !WB_CONFIG[0],
             ((direct >> 32) as u32) & !WB_CONFIG[1] & bank_mask(WB_LINES, 1),
         ];
-        Exti::build(Variant::Wb, WB_LINES, 0, [0, 0], direct)
+        Exti::build(
+            Variant::Wb,
+            WB_LINES,
+            0,
+            [0; BANKS],
+            [direct[0], direct[1], 0],
+        )
     }
 
     /// Build one with `lines` lines and the given `IMR` reserved-ones — the
@@ -1033,8 +1256,8 @@ impl Exti {
             Variant::Classic,
             lines.clamp(1, MAX_LINES),
             0,
-            imr_ones,
-            [0, 0],
+            [imr_ones[0], imr_ones[1], 0],
+            [0; BANKS],
         )
     }
 
@@ -1046,8 +1269,8 @@ impl Exti {
             Variant::Classic,
             lines.clamp(1, MAX_LINES),
             0,
-            imr_reset,
-            [0, 0],
+            [imr_reset[0], imr_reset[1], 0],
+            [0; BANKS],
             true,
         )
     }
@@ -1060,8 +1283,8 @@ impl Exti {
             Variant::U5,
             lines.clamp(GPIO_LINES, 32),
             ports.clamp(1, MAX_PORTS),
-            [imr_ones, 0],
-            [0, 0],
+            [imr_ones, 0, 0],
+            [0; BANKS],
         )
     }
 
@@ -1069,8 +1292,8 @@ impl Exti {
         variant: Variant,
         lines: u32,
         ports: u32,
-        imr_ones: [u32; 2],
-        direct: [u32; 2],
+        imr_ones: [u32; BANKS],
+        direct: [u32; BANKS],
     ) -> Exti {
         Exti::build_with(variant, lines, ports, imr_ones, direct, false)
     }
@@ -1079,16 +1302,17 @@ impl Exti {
         variant: Variant,
         lines: u32,
         ports: u32,
-        imr_ones: [u32; 2],
-        direct: [u32; 2],
+        imr_ones: [u32; BANKS],
+        direct: [u32; BANKS],
         imr_rw: bool,
     ) -> Exti {
         // A WB's lines are not a prefix: the reserved ones (26, 27, 32, 34,
         // 35, 47, and 43 on a WB35) have no register bit and no pin.
-        let valid = if variant == Variant::Wb {
-            [WB_CONFIG[0] | direct[0], WB_CONFIG[1] | direct[1]]
-        } else {
-            [bank_mask(lines, 0), bank_mask(lines, 1)]
+        let valid = match variant {
+            Variant::Wb => [WB_CONFIG[0] | direct[0], WB_CONFIG[1] | direct[1], 0],
+            // An H7's lines are the ones with a mask bit.
+            Variant::H7 => H7_IMR_BITS,
+            _ => core::array::from_fn(|b| bank_mask(lines, b as u32)),
         };
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::default()),
@@ -1096,7 +1320,7 @@ impl Exti {
             valid,
             // A reserved one outside the lines the part has would read back as
             // a line that does not exist.
-            imr_ones: [imr_ones[0] & valid[0], imr_ones[1] & valid[1]],
+            imr_ones: core::array::from_fn(|b| imr_ones[b] & valid[b]),
             imr_rw,
             lines,
             ports,
@@ -1109,6 +1333,7 @@ impl Exti {
         let bytes = match variant {
             Variant::U5 => U5_BYTES,
             Variant::Wb => WB_BYTES,
+            Variant::H7 => H7_BYTES,
             Variant::Classic if lines > 32 => TWO_BANK_BYTES,
             Variant::Classic => BANK_BYTES,
         };
@@ -1137,6 +1362,7 @@ impl Exti {
             Variant::Classic => 0,
             Variant::U5 => U5_SNAPSHOT_TAG,
             Variant::Wb => WB_SNAPSHOT_TAG,
+            Variant::H7 => H7_SNAPSHOT_TAG,
         }
     }
 
@@ -1253,8 +1479,12 @@ impl Device for Exti {
         let state = *self.regs.state.lock();
         let u5 = self.regs.variant == Variant::U5;
         let wb = self.regs.variant == Variant::Wb;
+        let h7 = self.regs.variant == Variant::H7;
         w.write_u32(self.regs.lines | self.snapshot_tag())?;
-        for bank in 0..2 {
+        // Two banks for every map but the H7's, so their chunks keep the
+        // shape they had before the third bank existed.
+        let banks = if h7 { BANKS } else { 2 };
+        for bank in 0..banks {
             for value in [
                 state.imr[bank],
                 state.emr[bank],
@@ -1286,7 +1516,12 @@ impl Device for Exti {
             // load into a WB35.
             w.write_u32(self.regs.direct[0])?;
             w.write_u32(self.regs.direct[1])?;
-            for value in state.c2imr.into_iter().chain(state.c2emr) {
+            for value in state.c2imr[..2].iter().chain(&state.c2emr[..2]) {
+                w.write_u32(*value)?;
+            }
+        }
+        if h7 {
+            for value in state.d3pmr.into_iter().chain(state.d3pcr) {
                 w.write_u32(value)?;
             }
         }
@@ -1296,12 +1531,14 @@ impl Device for Exti {
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         let u5 = self.regs.variant == Variant::U5;
         let wb = self.regs.variant == Variant::Wb;
+        let h7 = self.regs.variant == Variant::H7;
         let tag = self.snapshot_tag();
         let lines = r.read_u32()?;
         if lines != self.regs.lines | tag {
             let map = |tag: u32| match tag {
                 U5_SNAPSHOT_TAG => " on the U5 map",
                 WB_SNAPSHOT_TAG => " on the WB map",
+                H7_SNAPSHOT_TAG => " on the H7 map",
                 _ => "",
             };
             return Err(Error::State(format!(
@@ -1313,7 +1550,8 @@ impl Device for Exti {
             )));
         }
         let mut state = State::default();
-        for bank in 0..2 {
+        let banks = if h7 { BANKS } else { 2 };
+        for bank in 0..banks {
             state.imr[bank] = r.read_u32()?;
             state.emr[bank] = r.read_u32()?;
             state.rtsr[bank] = r.read_u32()?;
@@ -1347,7 +1585,7 @@ impl Device for Exti {
             }
         }
         if wb {
-            let direct = [r.read_u32()?, r.read_u32()?];
+            let direct = [r.read_u32()?, r.read_u32()?, 0];
             if direct != self.regs.direct {
                 return Err(Error::State(format!(
                     "snapshot has a WB EXTI whose direct lines are {:#x}, this one's are {:#x}",
@@ -1355,7 +1593,15 @@ impl Device for Exti {
                     (u64::from(self.regs.direct[1]) << 32) | u64::from(self.regs.direct[0]),
                 )));
             }
-            for value in state.c2imr.iter_mut().chain(state.c2emr.iter_mut()) {
+            for value in state.c2imr[..2]
+                .iter_mut()
+                .chain(state.c2emr[..2].iter_mut())
+            {
+                *value = r.read_u32()?;
+            }
+        }
+        if h7 {
+            for value in state.d3pmr.iter_mut().chain(state.d3pcr.iter_mut()) {
                 *value = r.read_u32()?;
             }
         }
@@ -1389,6 +1635,14 @@ impl Device for Exti {
                 }
             ),
         })?;
+        if self.regs.variant == Variant::H7 && self.regs.valid[split(n).0] & split(n).1 == 0 {
+            return Err(Error::Config {
+                at: port.to_string(),
+                message: format!(
+                    "H7 EXTI line {n} is reserved: it has no CPUIMR bit (RM0433 Table 150)"
+                ),
+            });
+        }
         if self.regs.variant == Variant::Wb {
             let (bank, bit) = split(n);
             if (self.regs.valid[bank] & !self.regs.direct[bank]) & bit == 0 {
@@ -1433,7 +1687,7 @@ impl Device for Exti {
             return Some(SinkPin { sink, line: pin });
         }
         let n = port_index(port, "line", self.regs.lines)?;
-        if self.regs.variant == Variant::Wb {
+        if matches!(self.regs.variant, Variant::Wb | Variant::H7) {
             // A reserved line has no input to drive.
             let (bank, bit) = split(n);
             if self.regs.valid[bank] & bit == 0 {
@@ -1468,15 +1722,15 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "variant",
             kind: ValueKind::Str,
             required: false,
-            summary: "which register map: `f4` (default; `l4` is the same map), `u5` (RM0456) \
-                      or `wb` (RM0434)",
+            summary: "which register map: `f4` (default; `l4` is the same map), `u5` (RM0456), \
+                      `wb` (RM0434) or `h7` (RM0433)",
         },
         PropertySpec {
             name: "lines",
             kind: ValueKind::Uint,
             required: false,
             summary: "how many EXTI lines the part has (23 on an F4, up to 40 on an L4, 24 on a \
-                      U5, 49 on a WB)",
+                      U5, 49 on a WB, 88 on an H7)",
         },
         PropertySpec {
             name: "direct-lines",
@@ -1530,8 +1784,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "u5", "wb"]))
-        .prop(PropSchema::new("lines", ValueKind::Uint).range(1, u64::from(WB_LINES)))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "u5", "wb", "h7"]))
+        .prop(PropSchema::new("lines", ValueKind::Uint).range(1, u64::from(H7_LINES)))
         .prop(PropSchema::new("direct-lines", ValueKind::Uint))
         .prop(PropSchema::new("ports", ValueKind::Uint).range(1, u64::from(MAX_PORTS)))
         .prop(PropSchema::new("imr-reset", ValueKind::Uint).range(0, u64::from(u32::MAX)))
@@ -1542,8 +1796,8 @@ pub fn schema() -> ClassSchema {
         // what the *device* accepts, and the validator cannot see a property's
         // value. A machine that wires `line30` of a 23-line EXTI is caught by
         // the device, which is where the number lives.
-        .port_bank("line", PortDir::In, WB_LINES)
-        .port_bank("irq", PortDir::Out, WB_LINES)
+        .port_bank("line", PortDir::In, H7_LINES)
+        .port_bank("irq", PortDir::Out, H7_LINES)
         .port("event", PortDir::Out)
         // CPU2's event output; the device refuses it on a single-core map.
         .port("c2event", PortDir::Out);
@@ -2067,13 +2321,13 @@ mod tests {
         }
         assert!(schema.port_named("event").is_some());
         assert!(schema.port_named("c2event").is_some());
-        // The banks are declared at the widest map's size, the WB's 49.
+        // The banks are declared at the widest map's size, the H7's 88.
         assert!(
             schema
-                .port_named(&format!("line{}", WB_LINES - 1))
+                .port_named(&format!("line{}", H7_LINES - 1))
                 .is_some()
         );
-        assert!(schema.port_named(&format!("line{WB_LINES}")).is_none());
+        assert!(schema.port_named(&format!("line{H7_LINES}")).is_none());
         assert!(Device::sink(&e, &format!("line{MAX_LINES}"), &[src]).is_none());
         assert!(Device::region(&e, "").is_some());
         assert!(Device::region(&e, "regs").is_some());
@@ -2633,5 +2887,181 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // The H7 (RM0433 §20)
+    // -----------------------------------------------------------------------
+
+    const H7_RTSR1: u64 = 0x00;
+    const H7_FTSR1: u64 = 0x04;
+    const H7_SWIER1: u64 = 0x08;
+    const H7_D3PMR1: u64 = 0x0c;
+    const H7_D3PCR1H: u64 = 0x14;
+    const H7_RTSR2: u64 = 0x20;
+    const H7_RTSR3: u64 = 0x40;
+    const H7_CPUIMR1: u64 = 0x80;
+    const H7_CPUEMR1: u64 = 0x84;
+    const H7_CPUPR1: u64 = 0x88;
+    const H7_CPUIMR2: u64 = 0x90;
+    const H7_CPUIMR3: u64 = 0xa0;
+    const H7_CPUPR3: u64 = 0xa8;
+
+    fn h7() -> Exti {
+        Exti::new(&Props::new().with("variant", Value::from("h7"))).expect("an H7 EXTI")
+    }
+
+    #[test]
+    fn an_h7_has_88_lines_the_rm0433_map_and_its_reset_masks() {
+        let e = h7();
+        assert_eq!(e.variant(), Variant::H7);
+        assert_eq!(e.lines(), H7_LINES);
+        assert_eq!(e.register_bytes(), 0x400);
+        // RM0433 §20.6.19, §20.6.22, §20.6.25, cut to the header's bits.
+        assert_eq!(peek(&e, H7_CPUIMR1), 0xffc0_0000);
+        assert_eq!(peek(&e, H7_CPUIMR2), 0xfff5_dfff);
+        assert_eq!(peek(&e, H7_CPUIMR3), 0x0081_ffff);
+        // Only configurable lines take an edge selection.
+        poke(&e, H7_RTSR1, u32::MAX);
+        poke(&e, H7_RTSR2, u32::MAX);
+        poke(&e, H7_RTSR3, u32::MAX);
+        assert_eq!(peek(&e, H7_RTSR1), 0x003f_ffff);
+        assert_eq!(peek(&e, H7_RTSR2), 0x000a_0000);
+        assert_eq!(peek(&e, H7_RTSR3), 0x0074_0000);
+        poke(&e, H7_D3PMR1, u32::MAX);
+        poke(&e, H7_D3PCR1H, u32::MAX);
+        assert_eq!(peek(&e, H7_D3PMR1), 0x0138_ffff);
+        assert_eq!(peek(&e, H7_D3PCR1H), 0x000c_0fc0);
+        // Nothing past CPUPR3, and SWIER reads zero.
+        poke(&e, H7_SWIER1, 1);
+        assert_eq!(peek(&e, H7_SWIER1), 0);
+        assert_eq!(peek(&e, 0xc0), 0);
+        // The properties of other maps are refused.
+        for (name, value) in [("ports", 8u64), ("imr-reset", 1), ("lines", 40)] {
+            let props = Props::new()
+                .with("variant", Value::from("h7"))
+                .with(name, Value::from(value));
+            assert!(Exti::new(&props).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_h7_gpio_edge_sets_cpupr_only_when_cpuimr_lets_it_through() {
+        let e = h7();
+        let irq = watch(&e, "irq13");
+        poke(&e, H7_RTSR1, 1 << 13);
+        // Masked: "the CPU pending register will only be set for an unmasked
+        // CPU interrupt" (RM0433 §20.3.1).
+        e.set_line(13, true);
+        assert!(!e.pending(13));
+        e.set_line(13, false);
+        poke(&e, H7_CPUIMR1, peek(&e, H7_CPUIMR1) | 1 << 13);
+        e.set_line(13, true);
+        assert!(e.pending(13));
+        assert_eq!(peek(&e, H7_CPUPR1), 1 << 13);
+        assert!(high(&irq));
+        // Write one to clear.
+        poke(&e, H7_CPUPR1, 1 << 13);
+        assert!(!e.pending(13));
+        assert!(!high(&irq));
+        // A falling edge needs FTSR.
+        e.set_line(13, false);
+        assert!(!e.pending(13));
+        poke(&e, H7_FTSR1, 1 << 13);
+        e.set_line(13, true);
+        poke(&e, H7_CPUPR1, u32::MAX);
+        e.set_line(13, false);
+        assert!(e.pending(13));
+    }
+
+    #[test]
+    fn an_h7_swier_is_a_strobe_and_an_event_sets_no_pending_bit() {
+        let e = h7();
+        let event = watch(&e, "event");
+        poke(&e, H7_CPUIMR1, 1 << 3);
+        poke(&e, H7_SWIER1, 1 << 3);
+        assert!(e.pending(3), "a software trigger through CPUIMR");
+        assert_eq!(peek(&e, H7_SWIER1), 0);
+        poke(&e, H7_CPUPR1, 1 << 3);
+        poke(&e, H7_CPUIMR1, 0);
+        poke(&e, H7_CPUEMR1, 1 << 4);
+        poke(&e, H7_SWIER1, 1 << 4);
+        assert!(!e.pending(4), "an event is not a pending bit");
+        assert!(event.edges.load(Ordering::Relaxed) > 0, "but it pulses");
+        // A direct line cannot be triggered from software.
+        poke(&e, H7_CPUIMR1, 1 << 25);
+        poke(&e, H7_SWIER1, 1 << 25);
+        assert!(!e.pending(25));
+    }
+
+    #[test]
+    fn an_h7_direct_line_is_a_level_through_cpuimr_and_has_no_pending_bit() {
+        let e = h7();
+        // Line 43, the USB1 wakeup: direct, unmasked out of reset.
+        let irq = watch(&e, "irq43");
+        e.set_line(43, true);
+        assert!(high(&irq));
+        assert!(!e.pending(43));
+        assert_eq!(peek(&e, 0x98), 0, "CPUPR2 holds nothing for it");
+        e.set_line(43, false);
+        assert!(!high(&irq), "the peripheral clears it, not EXTI");
+        // A reserved line is neither an input nor an output.
+        assert!(Device::sink(&e, "line45", &[WireId::new(1)]).is_none());
+        assert!(Device::connect(&e, "irq45", dummy_source()).is_err());
+        // Line 86, the Ethernet wakeup, is configurable and pends in bank 3.
+        poke(&e, H7_RTSR3, 1 << 22);
+        poke(&e, H7_CPUIMR3, 1 << 22);
+        e.set_line(86, true);
+        assert_eq!(peek(&e, H7_CPUPR3), 1 << 22);
+    }
+
+    #[test]
+    fn an_h7_snapshot_round_trips_to_identical_state() {
+        let saved = h7();
+        poke(&saved, H7_RTSR1, 0x0000_ffff);
+        poke(&saved, H7_CPUIMR1, 0xffc0_00ff);
+        poke(&saved, H7_CPUEMR1, 0x0000_0f00);
+        poke(&saved, H7_D3PMR1, 0x0000_0003);
+        poke(&saved, H7_RTSR3, 0x0040_0000);
+        poke(&saved, H7_CPUIMR3, 0x0040_0000);
+        saved.set_line(2, true);
+        saved.set_line(86, true);
+        saved.set_line(43, true);
+        assert!(saved.pending(2) && saved.pending(86));
+
+        let save = |e: &Exti| {
+            let mut shape = MachineShape::new();
+            shape.add_device("exti", CLASS_NAME).unwrap();
+            let mut w = StateWriter::new(shape);
+            {
+                let mut chunk = w.chunk("exti", CLASS_NAME, STATE_VERSION).unwrap();
+                Device::save(e, &mut chunk).unwrap();
+            }
+            w.to_vec().unwrap()
+        };
+        let load = |e: &Exti, bytes: &[u8]| {
+            let reader = StateReader::new(bytes).unwrap();
+            let chunk = reader
+                .load("exti", CLASS_NAME, STATE_VERSION, &Migrations::new())
+                .unwrap();
+            Device::load(e, &mut chunk.reader())
+        };
+        let bytes = save(&saved);
+        let restored = h7();
+        load(&restored, &bytes).unwrap();
+        assert_eq!(save(&restored), bytes, "identical state");
+        assert!(
+            restored.irq_asserted(43),
+            "the direct line's level came back"
+        );
+        assert!(restored.pending(86));
+        // The detector's memory came across: line 2 is already high.
+        poke(&restored, H7_CPUPR1, u32::MAX);
+        restored.set_line(2, true);
+        assert!(!restored.pending(2));
+        // No other map loads it.
+        assert!(load(&exti(), &bytes).is_err());
+        assert!(load(&wb(), &bytes).is_err());
+        assert!(load(&h7(), &save(&wb())).is_err());
     }
 }
