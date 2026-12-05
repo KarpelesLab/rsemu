@@ -73,6 +73,8 @@ fn a_bare_metal_app_drives_the_uart_timer_gpio_display_and_app_cpu() {
         "painted"
     );
     assert_eq!(hash, FRAME);
+    // The whole glass, down to its last row.
+    assert!(b.row_painted(0) && b.row_painted(b.size.1 - 1));
 }
 
 #[test]

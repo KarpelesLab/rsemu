@@ -33,8 +33,7 @@
 #
 # The octal PSRAM is modelled as an array on the memory SPI bus: firmware
 # that programs the MSPI's octal timing and reads the PSRAM's mode registers
-# through SPI1 sees a QSPI part's answers. GP-SPI2's DMA through GDMA is not
-# connected: its transactions use the W buffers.
+# through SPI1 sees a QSPI part's answers.
 #
 # Placeholders, plain `ram` labelled at their map lines: IO_MUX, RTC IO,
 # SENS, EXTMEM's cache control (the MMU itself is modelled), the permission
@@ -111,8 +110,8 @@ machine "esp32s3" {
   object systimer "esp32s3.systimer" { clock = stclk }
   object spi0     "esp32.spi"  { layout = "esp32s3-mem", bus = "flash" }
   object spi1     "esp32.spi"  { layout = "esp32s3-mem", bus = "flash" }
-  object spi2     "esp32.spi"  { layout = "esp32s3", bus = "spi2" }
-  object spi3     "esp32.spi"  { layout = "esp32s3", bus = "spi3" }
+  object spi2     "esp32.spi"  { layout = "esp32s3", bus = "spi2", dma = "gdma", dma-peripheral = 0 }
+  object spi3     "esp32.spi"  { layout = "esp32s3", bus = "spi3", dma = "gdma", dma-peripheral = 1 }
   object i2c0     "esp32.i2c"  { chip = "esp32s3", bus = "i2c0" }
   object i2c1     "esp32.i2c"  { chip = "esp32s3", bus = "i2c1" }
   object ledc     "esp32.ledc" { chip = "esp32s3" }

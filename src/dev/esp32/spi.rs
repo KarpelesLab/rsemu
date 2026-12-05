@@ -62,8 +62,17 @@
 //! and the owner bits handed back to the CPU. `INLINK_START` likewise takes
 //! the read data into the in-link's buffers, with `IN_DONE` and `IN_SUC_EOF`.
 //! The DMA interrupt quartet is at `0x110`. The device masters the address
-//! space named by `space` for this. The S3's GP-SPI DMA goes through GDMA
-//! and is not connected here: its transactions use the `W` buffers.
+//! space named by `space` for this.
+//!
+//! # The S3's GP-SPI DMA (TRM v1.8 §30.5, through GDMA, chapter 3)
+//!
+//! With `dma = "gdma"` (and `dma-peripheral` 0 for SPI2, 1 for SPI3), a
+//! transaction with `SPI_DMA_CONF.DMA_TX_ENA` (bit 28) set pulls its write
+//! data from the GDMA TX channel whose `PERI_OUT_SEL` names the controller,
+//! until the phase's length or the list's `suc_eof`; with `DMA_RX_ENA` (bit
+//! 27) its read data is pushed into the RX channel, closing the descriptor
+//! with `suc_eof`. The GDMA walks the descriptors, writes them back and
+//! raises its own interrupts.
 //!
 //! Everything else — clock dividers, the I/O modes (dual/quad lines are
 //! carried to the slave, but bit timing is not), slave mode, CRC — is
@@ -75,6 +84,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
+use super::gdma::{self, GdmaLink, Peripheral};
 use super::{Block, IntBits, OutPin, Window, merge};
 use crate::bus::spi::{ChipSelect, SpiBus, buses};
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
@@ -283,6 +293,8 @@ const OUT_EOF: u32 = 1 << 7;
 const OUT_TOTAL_EOF: u32 = 1 << 8;
 const TRANS_DONE: u32 = 1 << 4;
 const S3_TRANS_DONE: u32 = 1 << 12;
+/// The S3 GP-SPI's `SPI_DMA_CONF_REG`.
+const S3_DMA_CONF: u32 = 0x30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct State {
@@ -384,6 +396,8 @@ struct Shared {
     irq: OutPin,
     space: Mutex<Option<(Arc<AddressSpace>, RequesterId)>>,
     space_name: Option<String>,
+    /// The S3 GP-SPI's GDMA link and its peripheral number.
+    gdma: Option<(Arc<GdmaLink>, Peripheral)>,
 }
 
 impl fmt::Debug for Shared {
@@ -558,9 +572,27 @@ impl Shared {
         let in_link = s.reg(DMA_IN_LINK);
         let dma_out = m.esp32_dma && out_link & LINK_START != 0 && mosi_len > 0;
         let dma_in = m.esp32_dma && in_link & LINK_START != 0 && miso_len > 0;
+        // The S3 GP-SPI's DMA_CONF: DMA_TX_ENA (bit 28) and DMA_RX_ENA (27).
+        let gdma = self.gdma.as_ref().filter(|_| m.s3_ints.is_some());
+        let conf = s.reg(S3_DMA_CONF);
+        let gdma_tx = gdma.filter(|_| conf & (1 << 28) != 0 && mosi_len > 0);
+        let gdma_rx = gdma.filter(|_| conf & (1 << 27) != 0 && miso_len > 0);
         let lead = tx.len();
         if mosi_len > 0 {
-            if dma_out {
+            if let Some((link, peri)) = gdma_tx {
+                // Pull until the phase's length or the list's end.
+                let mut data = Vec::with_capacity(mosi_len);
+                while data.len() < mosi_len {
+                    let chunk = link.pull(*peri, mosi_len - data.len());
+                    let short = chunk.data.is_empty();
+                    data.extend_from_slice(&chunk.data);
+                    if chunk.eof || short {
+                        break;
+                    }
+                }
+                data.resize(mosi_len, 0);
+                tx.extend_from_slice(&data);
+            } else if dma_out {
                 let mut data = self.gather(0x3ff0_0000 | (out_link & 0xf_ffff));
                 data.resize(mosi_len, 0);
                 tx.extend_from_slice(&data);
@@ -584,7 +616,9 @@ impl Shared {
             } else {
                 miso_len
             })];
-            if dma_in {
+            if let Some((link, peri)) = gdma_rx {
+                link.push(*peri, data, true);
+            } else if dma_in {
                 self.scatter(0x3ff0_0000 | (in_link & 0xf_ffff), data);
                 s.set(DMA_IN_LINK, in_link & !LINK_START);
                 s.dma_ints.raw |= IN_DONE | IN_SUC_EOF;
@@ -785,10 +819,15 @@ impl Spi {
     /// A controller with `layout` on `bus`.
     #[must_use]
     pub fn with_bus(layout: Layout, bus: Arc<SpiBus>) -> Spi {
-        Spi::build(layout, bus, None)
+        Spi::build(layout, bus, None, None)
     }
 
-    fn build(layout: Layout, bus: Arc<SpiBus>, space_name: Option<String>) -> Spi {
+    fn build(
+        layout: Layout,
+        bus: Arc<SpiBus>,
+        space_name: Option<String>,
+        gdma: Option<(Arc<GdmaLink>, Peripheral)>,
+    ) -> Spi {
         let shared = Arc::new(Shared {
             layout,
             bus,
@@ -796,6 +835,7 @@ impl Spi {
             irq: OutPin::default(),
             space: Mutex::new(None),
             space_name,
+            gdma,
         });
         let region: RegionRef = Arc::new(Region::io(
             CLASS_NAME,
@@ -805,8 +845,10 @@ impl Spi {
         Spi { shared, region }
     }
 
-    /// Build one from properties: `layout`, `bus` (the SPI bus name) and
-    /// `space` (the address space its DMA masters; optional).
+    /// Build one from properties: `layout`, `bus` (the SPI bus name),
+    /// `space` (the address space the ESP32's SPI DMA masters; optional),
+    /// and for the S3's GP-SPI `dma` (the GDMA link, e.g. `"gdma"`) and
+    /// `dma-peripheral` (0 for SPI2, 1 for SPI3).
     ///
     /// # Errors
     ///
@@ -816,9 +858,15 @@ impl Spi {
         let layout = Layout::from_name(r.or_enum("layout", "esp32", Layout::NAMES)?);
         let bus_name = r.require_str("bus")?.to_string();
         let space_name = r.optional_str("space")?.map(ToString::to_string);
+        let dma = r.optional_str("dma")?.map(ToString::to_string);
+        let peripheral = r.or_range("dma-peripheral", 0u64, 0..=1)? as u8;
         r.finish()?;
         let bus = buses::attach(props, &bus_name)?;
-        Ok(Spi::build(layout, bus, space_name))
+        let gdma = match dma {
+            Some(name) => Some((gdma::attach(props, &name)?, Peripheral(peripheral))),
+            None => None,
+        };
+        Ok(Spi::build(layout, bus, space_name, gdma))
     }
 
     /// Give the DMA its address space.
@@ -856,6 +904,18 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "the address space its DMA reads and writes (ESP32 layout)",
+        },
+        PropertySpec {
+            name: "dma",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the GDMA link the S3's GP-SPI moves data through",
+        },
+        PropertySpec {
+            name: "dma-peripheral",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "its GDMA peripheral number: 0 for SPI2, 1 for SPI3",
         },
     ],
     construct: |props| Ok(Box::new(Spi::new(props)?)),
@@ -959,6 +1019,8 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("layout", ValueKind::Str).values(Layout::NAMES))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("space", ValueKind::Str))
+        .prop(PropSchema::new("dma", ValueKind::Str))
+        .prop(PropSchema::new("dma-peripheral", ValueKind::Uint).range(0, 1))
         .region("")
         .region("regs")
         .port("irq", PortDir::Out)

@@ -6,8 +6,8 @@
 //! UART0 out of a flash-mapped string, reads the eFuse MAC, calls into
 //! flash-mapped code, drives a GPIO, maps a PSRAM page through the MMU and
 //! writes it, takes three system-timer alarms through the interrupt matrix
-//! while sleeping in `WAITI`, paints a square on the ST7789 through SPI2's
-//! buffer, and starts core 1. The test reads back what each step left, hashes
+//! while sleeping in `WAITI`, paints the ST7789 through SPI2 and GDMA, and
+//! starts core 1. The test reads back what each step left, hashes
 //! the panel, and snapshots mid-run to resume to the same state.
 
 #![cfg(all(feature = "machine-esp32s3", feature = "std"))]
@@ -24,7 +24,7 @@ use program::{APP_MAGIC, ESP32S3, IROM_MAGIC, PSRAM_MAGIC, expected, image, slot
 
 /// The panel's hash once the program has painted it. Recorded from this
 /// model; any change to it is a change in what reaches the glass.
-const FRAME: u64 = 0xca5f_70e9_9291_99d5;
+const FRAME: u64 = 0xf50d_0c50_827b_77de;
 
 fn jade() -> Board {
     board(
@@ -81,6 +81,8 @@ fn a_bare_metal_app_drives_the_uart_timer_gpio_psram_display_and_core_1() {
         "painted"
     );
     assert_eq!(hash, FRAME);
+    // The whole glass, down to its last row.
+    assert!(b.row_painted(0) && b.row_painted(b.size.1 - 1));
 }
 
 #[test]

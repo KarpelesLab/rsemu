@@ -16,8 +16,8 @@
 //! 6. takes three timer interrupts routed through the interrupt matrix to CPU
 //!    interrupt 9 (level 1), sleeping in `WAITI` between them; the handler
 //!    prints `T` each time;
-//! 7. initialises the ST7789 over SPI2 and paints it — the whole glass by SPI
-//!    DMA on the ESP32, a 32x32 square through the `W` buffer on the S3;
+//! 7. initialises the ST7789 over SPI2 and paints the whole glass by DMA —
+//!    the ESP32's SPI DMA, the S3's GDMA;
 //! 8. starts the APP CPU: `ets_set_appcpu_boot_addr` (the stand-in ROM's)
 //!    with the APP entry, then the core's clock, stall and reset bits; the
 //!    APP CPU writes a marker and its `PRID` and sleeps in `WAITI`; the PRO
@@ -268,6 +268,13 @@ fn main(chip: Chip, drom: u32, spans: [(u32, u32); 3], irom_func: u32) -> Vec<u8
     if chip.esp32 {
         consts.extend([0x3ff0_013c, 0x3ff5_f010, 0x3ff5_f098, 0x3ff5_f020]);
     } else {
+        // GDMA: the block, the out-link start, SPI DMA_CONF, the chunk.
+        consts.extend([
+            0x6003_f000,
+            (1 << 21) | (desc & 0xf_ffff),
+            3 | (1 << 28),
+            27200 * 8 - 1,
+        ]);
         // Matrix map for source 57, SYSTIMER target0 conf/hi/lo, comp load,
         // INT_ENA; the MMU entry for DBUS page 16 and its PSRAM value; the
         // PSRAM window there.
@@ -405,7 +412,7 @@ fn main(chip: Chip, drom: u32, spans: [(u32, u32); 3], irom_func: u32) -> Vec<u8
     // RAMWR, then pixels -------------------------------------------------
     let cmd = a.label();
     let (w, h, col, row) = chip.panel;
-    let (pw, ph) = if chip.esp32 { (w, h) } else { (32, 32) };
+    let (pw, ph) = (w, h);
     let sequence: Vec<(u32, Vec<u32>)> = vec![
         (0x11, vec![]),
         (0x3a, vec![0x55]),
@@ -499,26 +506,47 @@ fn main(chip: Chip, drom: u32, spans: [(u32, u32); 3], irom_func: u32) -> Vec<u8
         a.s32i(5, 8, 0);
         a.memw();
     } else {
-        // 32 rows of 64 bytes through the W buffer.
-        pool.ld(&mut a, 4, fb);
-        a.movi(10, 32);
-        let row_loop = a.mark();
-        for wd in 0..16u32 {
-            a.l32i(5, 4, 4 * wd);
-            a.s32i(5, 8, chip.spi_w0 + 4 * wd);
-        }
+        // GDMA: 27 descriptors on the one buffer (enough for 108800 bytes),
+        // out channel 0 on SPI2 (peripheral 0); then four transactions of
+        // 27200 bytes each, DMA_TX_ENA set.
+        pool.ld(&mut a, 4, desc);
+        a.movi(5, 0);
+        let link = a.mark();
+        pool.ld(&mut a, 6, (1 << 31) | (4050 << 12) | 4052);
+        a.movi(7, 26);
+        let not_last = a.label();
+        a.bne(5, 7, not_last);
+        pool.ld(&mut a, 6, (1 << 31) | (1 << 30) | (4050 << 12) | 4052);
+        a.bind(not_last);
+        a.s32i(6, 4, 0);
+        pool.ld(&mut a, 6, fb);
+        a.s32i(6, 4, 4);
+        a.addi(6, 4, 12);
+        a.s32i(6, 4, 8);
+        a.addi(4, 4, 12);
+        a.addi(5, 5, 1);
+        a.movi(7, 27);
+        a.bltu(5, 7, link);
+        pool.ld(&mut a, 4, 0x6003_f000);
+        a.movi(5, 0);
+        a.s32i(5, 4, 0xa8); // OUT_PERI_SEL_CH0 = SPI2
+        pool.ld(&mut a, 5, (1 << 21) | (desc & 0xf_ffff));
+        a.s32i(5, 4, 0x80); // OUT_LINK_CH0: start
+        pool.ld(&mut a, 5, 3 | (1 << 28));
+        a.s32i(5, 8, 0x30); // SPI_DMA_CONF: DMA_TX_ENA
+        a.movi(10, 4);
+        let chunk = a.mark();
         a.movi(5, 1);
         a.slli(5, 5, 27);
         a.s32i(5, 8, chip.spi_user);
-        a.movi(5, 511);
+        pool.ld(&mut a, 5, 27200 * 8 - 1);
         a.s32i(5, 8, chip.spi_mosi_dlen);
         a.movi(5, 1);
         a.slli(5, 5, 24);
         a.s32i(5, 8, 0);
         a.memw();
-        a.addi(4, 4, 64);
         a.addi(10, 10, -1);
-        a.bnez(10, row_loop);
+        a.bnez(10, chunk);
     }
 
     // -- the APP CPU ---------------------------------------------------------

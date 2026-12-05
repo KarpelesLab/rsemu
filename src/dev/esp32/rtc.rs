@@ -7,7 +7,7 @@
 //!
 //! * `RTC_CNTL_RESET_STATE`: `RESET_CAUSE_PROCPU` (bits 5:0) and
 //!   `RESET_CAUSE_APPCPU` (bits 11:6) from the board's
-//!   [`ResetCause`](super::ResetCause) — power-on after a cold start, and
+//!   `ResetCause` record — power-on after a cold start, and
 //!   whatever the watchdogs and the software resets below recorded.
 //! * `RTC_CNTL_OPTIONS0`: `SW_SYS_RST` (bit 31) resets the whole machine
 //!   (warm: RTC_CNTL and the retention registers survive, reason 3);

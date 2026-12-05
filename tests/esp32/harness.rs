@@ -67,10 +67,22 @@ impl Board {
             .expect("a mapped word") as u32
     }
 
-    /// The panel's picture, hashed.
-    pub(crate) fn frame_hash(&self) -> u64 {
+    /// The panel's picture.
+    pub(crate) fn frame(&self) -> Surface {
         let mut surface = Surface::new(PixelFormat::RGB888, self.size.0, self.size.1);
         self.panel.capture(&mut surface);
-        surface.hash()
+        surface
+    }
+
+    /// The panel's picture, hashed.
+    pub(crate) fn frame_hash(&self) -> u64 {
+        self.frame().hash()
+    }
+
+    /// Whether row `y` of the picture has anything on it.
+    pub(crate) fn row_painted(&self, y: u32) -> bool {
+        self.frame()
+            .row(y)
+            .is_some_and(|r| r.iter().any(|b| *b != 0))
     }
 }

@@ -92,7 +92,7 @@ initialised its data may not work, since the direct boot skips it.
 | eFuse | `esp32.efuse` | same | minted from `seed`: MAC, package, revision 3; flash-encryption and secure-boot keys as data |
 | cache MMU | `esp32.cache` | `esp32s3.cache` | per-CPU tables on the ESP32, one shared on the S3; normal PSRAM mode |
 | flash, PSRAM | `flash.spinor` cs 0, `psram.qspi` cs 1 | same | the S3's octal PSRAM answers as a QSPI part on the bus |
-| SPI | `esp32.spi` SPI0–3 | memory SPI0/1, GP-SPI2/3 | user transactions, flash commands, the ESP32's SPI DMA |
+| SPI | `esp32.spi` SPI0–3 | memory SPI0/1, GP-SPI2/3 | user transactions, flash commands, the ESP32's SPI DMA, the S3's GDMA |
 | UART0–2 | `esp32.uart` | same | 128-byte FIFOs on character ports |
 | timer groups | `esp32.timg` | same | two timers, MWDT, slow-clock calibration |
 | system timer | — | `esp32s3.systimer` | two units, three comparators |
@@ -115,12 +115,11 @@ image built with the Xtensa core's own assembler (`tests/esp32/program.rs`)
 and check that it prints a banner on UART0 out of a flash-mapped string, reads
 the eFuse MAC, calls flash-mapped code, drives GPIO 2, takes three timer
 alarms (TIMG0 on the ESP32, the system timer on the S3) through the interrupt
-matrix to CPU interrupt 9 while sleeping in `WAITI`, paints the ST7789 (the
-whole glass by SPI DMA on the ESP32, a 32×32 square through SPI2's buffer on
-the S3), and starts the APP core through the stand-in
+matrix to CPU interrupt 9 while sleeping in `WAITI`, paints the whole ST7789
+glass by DMA (the ESP32's SPI DMA, the S3's GDMA), and starts the APP core through the stand-in
 `ets_set_appcpu_boot_addr` and DPORT/SYSTEM; the S3 also maps a PSRAM page and
 reads it back. The panel's picture hashes to `0x834e46faeaf94cf5` (ESP32) and
-`0xca5f70e9929199d5` (S3), and each board snapshots mid-run and resumes to the
+`0xf50d0c50827b77de` (S3), and each board snapshots mid-run and resumes to the
 same state hash.
 
 ## What is left
@@ -132,8 +131,7 @@ same state hash.
   boot-time state.
 - Transparent flash decryption and external memory encryption; secure boot
   verification. The eFuses carry the keys as data only.
-- The S3's GP-SPI DMA through GDMA (its `W` buffer works), the octal PSRAM's
-  own command set, EXTMEM's cache control registers (storage), HMAC and the
+- The octal PSRAM's own command set, EXTMEM's cache control registers (storage), HMAC and the
   Digital Signature peripheral, the S3's DMA-mode SHA and AES.
 - USB OTG on the S3 (a dwc2-class core): a placeholder. Jade Plus's TinyUSB
   CDC console needs it; the USB Serial/JTAG console works.
