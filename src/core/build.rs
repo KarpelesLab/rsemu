@@ -125,6 +125,7 @@ features! {
     "dev-st21nfc",
     "dev-pca9420",
     "dev-bq2560x",
+    "dev-gm65",
     "dev-sharp-memlcd",
     "dev-axp192",
     "dev-adp5587",

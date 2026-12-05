@@ -223,6 +223,15 @@
 //!   and reaches its own clock domain, so a frame is handed over after this
 //!   device's critical section ends, as every outward call here is.
 //!
+//! # A link to another device
+//!
+//! `link = "<name>"` puts the USART on one end (`side`, default `"a"`) of a
+//! [`bus::uart`](crate::bus::uart) link instead of a character port: the
+//! serial line runs to another chip on the same board — a barcode scanner,
+//! a modem — rather than out of the machine, so nothing on it is recorded
+//! as host input. The bytes the other end has sent and this USART has not
+//! taken are on the board's wire, and travel in this device's snapshot.
+//!
 //! # Sources
 //!
 //! ST **RM0090** rev 21 §30 ("Universal synchronous asynchronous receiver
@@ -270,8 +279,9 @@ const CLASS_NAME: &str = "st.usart";
 ///
 /// Version 2 added the idle-line detector's armed flag; a version-1 chunk is
 /// refused rather than guessed at. Version 3 appended `RTOR` for the `f7`
-/// file, the receiver timeout and the single wire ([`migrations`]).
-const STATE_VERSION: u32 = 3;
+/// file, the receiver timeout and the single wire; version 4 the bytes in
+/// flight toward this end of a `link` ([`migrations`]).
+const STATE_VERSION: u32 = 4;
 
 /// The character port a machine file gets if it names none.
 const DEFAULT_PORT: &str = "console";
@@ -796,6 +806,9 @@ struct Registers {
     /// `kernel-hz`: the kernel clock's frequency, which turns a tick into the
     /// time an SWI part measures pulses in. Zero without `swi`.
     kernel_hz: u64,
+    /// `link = "<name>"`: [`Registers::port`] is this end of a link to
+    /// another device, whose bytes in flight are machine state.
+    link: Option<Arc<crate::bus::uart::LinkEnd>>,
 }
 
 impl fmt::Debug for Registers {
@@ -2224,7 +2237,16 @@ impl Usart {
         let smartcard_echo = r.or("smartcard-echo", false)?;
         let swi: Option<String> = r.optional("swi")?;
         let kernel_hz: Option<u64> = r.optional("kernel-hz")?;
+        let link: Option<String> = r.optional("link")?;
+        let side = r.or_enum("side", "a", &["a", "b"])?;
         r.finish()?;
+        if link.is_some() && (port_given.is_some() || swi.is_some() || kernel_hz.is_some()) {
+            return Err(Error::Property(
+                "`link` is a line of its own: a USART on a link to another device has no `port`, \
+                 `swi` or `kernel-hz`"
+                    .to_string(),
+            ));
+        }
         if lpuart && variant == Variant::F4 {
             return Err(Error::Property(
                 "`lpuart` needs `variant = \"f7\"` or `\"u5\"`: no part with the `f4` register \
@@ -2233,6 +2255,12 @@ impl Usart {
             ));
         }
         let usart = match swi {
+            None if link.is_some() => {
+                let name = link.unwrap_or_default();
+                let side = crate::bus::uart::Side::parse(side).unwrap_or(crate::bus::uart::Side::A);
+                let end = crate::bus::uart::links::attach(props, &name)?.end(side);
+                Usart::on_link(end, format!("link:{name}"), variant, lpuart)
+            }
             None => {
                 if kernel_hz.is_some() {
                     return Err(Error::Property(
@@ -2309,6 +2337,37 @@ impl Usart {
         Usart::build(port, port_name, variant, false)
     }
 
+    /// Build one on an end of a link to another device on the board — what
+    /// the `link` property does. Unlike [`Usart::with_port`] the USART knows
+    /// its line is a link, so the bytes on their way to it travel in its
+    /// snapshot.
+    #[must_use]
+    pub fn on_link(
+        end: Arc<crate::bus::uart::LinkEnd>,
+        port_name: String,
+        variant: Variant,
+        lpuart: bool,
+    ) -> Usart {
+        let Usart { regs, region } = Usart::build(
+            Arc::clone(&end) as Arc<dyn CharDevice>,
+            port_name,
+            variant,
+            lpuart,
+        );
+        drop(region);
+        let Ok(mut regs) = Arc::try_unwrap(regs) else {
+            unreachable!("the register block is shared only once realized");
+        };
+        regs.link = Some(end);
+        let regs = Arc::new(regs);
+        let region = Arc::new(Region::io(
+            "usart",
+            regs.variant.register_bytes(),
+            Arc::clone(&regs) as Arc<dyn MemOps>,
+        ));
+        Usart { regs, region }
+    }
+
     fn build(
         port: Arc<dyn CharDevice>,
         port_name: String,
@@ -2334,6 +2393,7 @@ impl Usart {
             lazy: Mutex::with_rank(LockRank::WIRE, None),
             swi: None,
             kernel_hz: 0,
+            link: None,
         });
         let region = Arc::new(Region::io(
             "usart",
@@ -2523,10 +2583,12 @@ impl Device for Usart {
         w.write_u32(state.line.rx_err)?;
         w.write_u64(state.line.rto_at)?;
         w.write_u64(state.line.swi_at)?;
-        Ok(())
-        // The port's queues are deliberately absent: what a user has typed and
+        // Version 4: what the far end of a `link` has sent and this USART has
+        // not taken, which is on the board's wire and in no other chunk. The
+        // port's queues are deliberately absent: what a user has typed and
         // not yet been read, and what the terminal has shown, are the host's
         // state and not the machine's (`ROADMAP.md` §4.5).
+        crate::bus::uart::save_in_flight(self.regs.link.as_deref(), w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -2582,6 +2644,7 @@ impl Device for Usart {
         state.line.rx_err = r.read_u32()? & (SR_FE | SR_NF | SR_PE);
         state.line.rto_at = r.read_u64()?;
         state.line.swi_at = r.read_u64()?;
+        crate::bus::uart::load_in_flight(self.regs.link.as_deref(), r)?;
         {
             let mut guard = self.regs.state.lock();
             *guard = state;
@@ -2750,6 +2813,18 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the kernel clock's frequency in Hz, with swi: what turns a tick into the pulse widths a single-wire part measures",
         },
+        PropertySpec {
+            name: "link",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "a serial link to another device on the board, by name, instead of a character port",
+        },
+        PropertySpec {
+            name: "side",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "which end of the `link` this is: \"a\" (the default) or \"b\"",
+        },
     ],
     construct: |props| Ok(Box::new(Usart::new(props)?)),
 };
@@ -2788,6 +2863,11 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// it as zero, no frame carried an error, and neither event was scheduled.
 /// A `u5` saved its `RTOR` earlier in the chunk, and `load` keeps that one.
 ///
+/// # v3 -> v4: a link's bytes in flight
+///
+/// v4 appends the bytes on their way to this end of a `link` as a byte
+/// string. A v3 build had no `link`, so the step appends an empty one.
+///
 /// # Errors
 ///
 /// [`Error::State`] if a step is already registered for this class.
@@ -2799,6 +2879,11 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         out.write_u32(0)?;
         out.write_u64(NO_EVENT)?;
         out.write_u64(NO_EVENT)
+    })?;
+    migrations.register(CLASS_NAME, 3, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_bytes(&[])
     })
 }
 
@@ -2813,6 +2898,8 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("smartcard-echo", ValueKind::Bool))
         .prop(PropSchema::new("swi", ValueKind::Str))
         .prop(PropSchema::new("kernel-hz", ValueKind::Uint))
+        .prop(PropSchema::new("link", ValueKind::Str))
+        .prop(PropSchema::new("side", ValueKind::Str).values(&["a", "b"]))
         .region("")
         .region("regs")
         // An M-profile board wires this straight to the core: `wire
@@ -4420,7 +4507,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v2_snapshot_upgrades_to_v3() {
+    fn a_v2_snapshot_upgrades_to_v4() {
         let (saved, port, map) = timed(Variant::F7);
         poke(&saved, map.brr, 16);
         enable(&saved, map);
@@ -4433,27 +4520,66 @@ mod tests {
             let mut chunk = w.chunk("usart", CLASS_NAME, STATE_VERSION).unwrap();
             Device::save(&saved, &mut chunk).unwrap();
         }
-        let v3 = w.to_vec().unwrap();
-        let reader = StateReader::new(&v3).unwrap();
+        let v4 = w.to_vec().unwrap();
+        let reader = StateReader::new(&v4).unwrap();
         let (_, _, body) = reader.load_raw("usart").unwrap();
-        // A v2 build wrote everything but the 24-byte tail.
-        let mut w = StateWriter::new(shape);
-        w.raw_chunk("usart", CLASS_NAME, 2, &body[..body.len() - 24])
-            .unwrap();
-        let v2 = w.to_vec().unwrap();
+        // v4's tail is an empty byte string on a host port.
+        let mut empty = Vec::new();
+        empty.write_bytes(&[]).unwrap();
+        // A v2 build wrote everything but the 24-byte v3 tail and v4's; a v3
+        // build everything but v4's.
+        for (version, cut) in [(2, 24 + empty.len()), (3, empty.len())] {
+            let mut w = StateWriter::new(shape.clone());
+            w.raw_chunk("usart", CLASS_NAME, version, &body[..body.len() - cut])
+                .unwrap();
+            let old = w.to_vec().unwrap();
 
-        let mut steps = Migrations::new();
-        migrations(&mut steps).unwrap();
-        let (restored, _, _) = timed(Variant::F7);
-        let reader = StateReader::new(&v2).unwrap();
+            let mut steps = Migrations::new();
+            migrations(&mut steps).unwrap();
+            let (restored, _, _) = timed(Variant::F7);
+            let reader = StateReader::new(&old).unwrap();
+            let chunk = reader
+                .load("usart", CLASS_NAME, STATE_VERSION, &steps)
+                .unwrap();
+            assert!(chunk.migrated());
+            Device::load(&restored, &mut chunk.reader()).unwrap();
+            let want = *saved.regs.state.lock();
+            let got = *restored.regs.state.lock();
+            assert_eq!(got, want, "from v{version}");
+        }
+    }
+
+    #[test]
+    fn a_link_carries_the_bytes_in_flight_to_it_in_its_snapshot() {
+        use crate::bus::uart::{Side, UartLink};
+        let link = Arc::new(UartLink::new());
+        let usart = Usart::on_link(link.end(Side::A), "link:t".to_string(), Variant::F4, false);
+        link.end(Side::B).write(b"hi");
+        let mut shape = MachineShape::new();
+        shape.add_device("usart", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("usart", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(&usart, &mut chunk).unwrap();
+        }
+        let bytes = w.to_vec().unwrap();
+        let fresh = Arc::new(UartLink::new());
+        let back = Usart::on_link(fresh.end(Side::A), "link:t".to_string(), Variant::F4, false);
+        let reader = StateReader::new(&bytes).unwrap();
         let chunk = reader
-            .load("usart", CLASS_NAME, STATE_VERSION, &steps)
+            .load("usart", CLASS_NAME, STATE_VERSION, &Migrations::new())
             .unwrap();
-        assert!(chunk.migrated());
-        Device::load(&restored, &mut chunk.reader()).unwrap();
-        let want = *saved.regs.state.lock();
-        let got = *restored.regs.state.lock();
-        assert_eq!(got, want);
+        Device::load(&back, &mut chunk.reader()).unwrap();
+        assert_eq!(fresh.in_flight(Side::A), b"hi");
+        // A USART on a host port refuses them.
+        let (other, _, _) = wired(Variant::F4);
+        let chunk = reader
+            .load("usart", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        assert!(Device::load(&other, &mut chunk.reader()).is_err());
+        // `link` and `port` are two different lines.
+        let props = Props::new().with("link", "a").with("port", "b");
+        assert!(Usart::new(&props).is_err());
     }
 
     // -- swi = "<link>" ------------------------------------------------------

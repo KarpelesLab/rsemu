@@ -242,6 +242,7 @@ full = [
     "dev-st21nfc",
     "dev-pca9420",
     "dev-bq2560x",
+    "dev-gm65",
     "dev-sharp-memlcd",
     "dev-axp192",
     "dev-adp5587",
@@ -1863,6 +1864,17 @@ dev-pca9420 = ["bus-i2c"]
 # dependencies beyond the I2C bus.
 dev-bq2560x = ["bus-i2c"]
 
+# A GROW GM65-class serial barcode/QR scanner module (src/dev/gm65.rs,
+# `grow.gm65`), as Specter DIY and the Specter Shield carry: one end of a
+# `bus-uart` link to the host's UART (st.usart's `link`), with its zone-bit
+# command protocol (read, write and save, CRC-CCITT or `AB CD`, answered
+# `02 00 00 ...`), the manual, command, continuous and sensing modes with the
+# command trigger and the `trig` pin, the output prefix, suffix and CR/CRLF/TAB
+# terminator, and EEPROM-saved settings. What the camera sees arrives as
+# decoded strings from a named host port through record/replay, so a test can
+# scan a PSBT QR deterministically. `no_std + alloc`, no dependencies.
+dev-gm65 = ["bus-uart"]
+
 # A Sharp Memory-in-Pixel LCD (src/dev/sharp_memlcd.rs, `sharp.memlcd`): the
 # LS013B7DH03, LS018B7DH02 and their family, one bit a pixel held in the glass
 # itself. The mode byte (data update, VCOM, all clear), LSB-first line
@@ -2495,9 +2507,10 @@ cpu-arm-v7m-lift = ["cpu-arm-v7m", "ir"]
 # emulator source was consulted (ROADMAP.md §1). The USART can also be the
 # host end of a `bus-swi` link (`swi = "..."`), the single-wire half-duplex
 # line an ATECC sits on, so this feature turns that fabric on: it is in-tree
-# and has no dependencies either. `no_std + alloc`, no `unsafe`, no
-# dependencies.
-dev-stm32 = ["bus-swi"]
+# and has no dependencies either. Likewise the other end of a `bus-uart` link
+# (`link = "..."`), a serial line to another device on the board such as a
+# barcode scanner module. `no_std + alloc`, no `unsafe`, no dependencies.
+dev-stm32 = ["bus-swi", "bus-uart"]
 
 # The STM32 DMA controllers (src/dev/stm32/dma.rs): one transfer engine behind
 # both of the family's register faces, chosen by a `variant` property. "stream"

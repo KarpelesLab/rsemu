@@ -375,6 +375,10 @@ pub mod pca9420;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bq2560x")))]
 pub mod bq2560x;
 
+#[cfg(feature = "dev-gm65")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-gm65")))]
+pub mod gm65;
+
 #[cfg(feature = "dev-sharp-memlcd")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sharp-memlcd")))]
 pub mod sharp_memlcd;
