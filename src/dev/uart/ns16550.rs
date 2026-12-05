@@ -50,6 +50,41 @@
 //! byte stays in the holding register, `THRE` reads clear, and the guest waits
 //! exactly as it would on real hardware. Dropping the byte instead would make
 //! the emulated machine faster than any real one and lose output under load.
+//!
+//! # The timed transmitter, for a wrapper that keeps time
+//!
+//! `uart.ns16550` itself has no notion of a bit clock: the character rate is
+//! whatever its clock domain says. A class that puts this chip inside a SoC
+//! and wants line-rate behaviour — `k210.uart`, a DesignWare `DW_apb_uart` —
+//! keeps the time itself and switches the register file into its **timed**
+//! mode ([`Uart16550::set_timed`]), exactly as `rp.uart` does with the PL011.
+//! Timed, the chip has what the data sheet describes and the untimed model
+//! folds away:
+//!
+//! * a **transmit FIFO** of [`FIFO_DEPTH`] (one holding register with the
+//!   FIFOs off) that the wrapper drains a character at a time into the
+//!   shift register ([`Uart16550::tx_pop`], [`Uart16550::tx_done`]). `THRE`
+//!   is the FIFO empty, `TEMT` the FIFO and the shift register empty, and the
+//!   transmitter-empty interrupt latches when the FIFO empties;
+//! * the **receiver trigger level** of `FCR` bits 7:6 (1, 4, 8 or 14 bytes):
+//!   received-data-available is raised at the level, not at the first byte,
+//!   and the **character timeout** (`IIR` = `0xc`, PC16550D table 4) is what
+//!   reports fewer — raised by the wrapper after four character times
+//!   without input or a read ([`Uart16550::raise_timeout`]). Changing
+//!   `FCR.FIFOE` clears both FIFOs.
+//!
+//! With the DesignWare extensions on as well (`set_timed(true, true)`) the
+//! register file is the `DW_apb_uart`'s view of the same registers (Synopsys
+//! DW_apb_uart databook, "Programmable THRE Interrupt"): `IER` bit 7, `PTIME`,
+//! with the FIFOs enabled turns `LSR.THRE` into *transmit FIFO full* and
+//! makes the transmitter-empty interrupt latch when the FIFO falls to the
+//! `FCR.TET` threshold (empty, 2, a quarter, half) rather than to empty, and
+//! clear when writes take it above. The DesignWare-only registers (`USR`,
+//! `TFL`, `RFL`, the shadows, `DLF`, ...) are the wrapper's; it reaches the
+//! state they reflect through this type's accessors.
+//!
+//! An untimed `uart.ns16550` is exactly as described above, and its snapshot
+//! is unchanged.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -63,7 +98,7 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{Budget, Consumed};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicBool, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireSource};
 use crate::host::chardev::{CharDevice, ports};
@@ -117,6 +152,13 @@ const IER_ETBEI: u8 = 0x02;
 const IER_ELSI: u8 = 0x04;
 /// The four bits an IER write may set; the top nibble is reserved.
 const IER_MASK: u8 = 0x0f;
+/// `PTIME`, the DesignWare programmable THRE interrupt mode (IER bit 7).
+pub const IER_PTIME: u8 = 0x80;
+
+// -- FCR (offset 2, write) ---------------------------------------------------
+
+/// FIFO enable.
+pub const FCR_FIFOE: u8 = 0x01;
 
 // -- IIR (offset 2) ---------------------------------------------------------
 
@@ -129,6 +171,9 @@ const IIR_RLS: u8 = 0x06;
 const IIR_RDA: u8 = 0x04;
 /// Transmitter holding register empty.
 const IIR_THRE: u8 = 0x02;
+/// Character timeout: bytes below the trigger level, and four character
+/// times without input or a read (PC16550D table 4). Timed only.
+pub const IIR_CTI: u8 = 0x0c;
 /// Both top bits set while the FIFOs are enabled, which is how software tells
 /// a 16550A from a 16450.
 const IIR_FIFO_ENABLED: u8 = 0xc0;
@@ -145,12 +190,17 @@ const MCR_LOOP: u8 = 0x10;
 const MCR_MASK: u8 = 0x1f;
 
 /// Everything the guest can see or change.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct State {
     /// Received bytes waiting to be read.
     rx: VecDeque<u8>,
-    /// The byte the transmitter is holding because the host would not take it.
-    tx_hold: Option<u8>,
+    /// Untimed: the byte the transmitter is holding because the host would
+    /// not take it — never more than one. Timed: the transmit FIFO.
+    tx: VecDeque<u8>,
+    /// Timed: a character is in the shift register.
+    shifting: bool,
+    /// Timed: the character timeout is pending (`IIR` = `0xc`).
+    timeout: bool,
     ier: u8,
     lcr: u8,
     mcr: u8,
@@ -170,6 +220,11 @@ struct State {
 /// The register block, as something an address space can dispatch to.
 struct Registers {
     state: Mutex<State>,
+    /// The timed transmitter (module docs). Configuration, set once before
+    /// use, not state.
+    timed: AtomicBool,
+    /// The DesignWare `DW_apb_uart` view of the registers, with `timed`.
+    designware: AtomicBool,
     /// The interrupt output, at [`LockRank::LEAF`] so it can be taken with
     /// nothing else held.
     out: Mutex<Option<WireSource>>,
@@ -230,6 +285,8 @@ impl Uart16550 {
     pub fn with_port(port: Arc<dyn CharDevice>, port_name: String, frequency_hz: u32) -> Uart16550 {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::default()),
+            timed: AtomicBool::new(false),
+            designware: AtomicBool::new(false),
             out: Mutex::with_rank(LockRank::LEAF, None),
             port,
             port_name,
@@ -280,22 +337,80 @@ impl Uart16550 {
     /// Whether the interrupt output is currently asserted.
     #[must_use]
     pub fn irq_asserted(&self) -> bool {
-        Registers::interrupt(&self.regs.state.lock()) != IIR_NONE
+        let state = self.regs.state.lock();
+        self.regs.interrupt(&state) != IIR_NONE
     }
 }
 
 impl Registers {
+    fn timed(&self) -> bool {
+        self.timed.load(Ordering::Relaxed)
+    }
+
+    fn designware(&self) -> bool {
+        self.designware.load(Ordering::Relaxed)
+    }
+
+    /// The `DW_apb_uart`'s programmable THRE mode: `IER.PTIME` with the
+    /// FIFOs enabled (module docs).
+    fn ptime(&self, state: &State) -> bool {
+        self.designware() && state.ier & IER_PTIME != 0 && state.fcr & FCR_FIFOE != 0
+    }
+
+    /// How many characters each FIFO holds: one with the FIFOs off, timed.
+    fn depth(&self, state: &State) -> usize {
+        if self.timed() && state.fcr & FCR_FIFOE == 0 {
+            1
+        } else {
+            FIFO_DEPTH
+        }
+    }
+
+    /// The receiver trigger level of `FCR` bits 7:6 (PC16550D table 4), and
+    /// one with the FIFOs off.
+    fn rx_trigger(state: &State) -> usize {
+        if state.fcr & FCR_FIFOE == 0 {
+            return 1;
+        }
+        match state.fcr >> 6 {
+            0 => 1,
+            1 => 4,
+            2 => 8,
+            _ => 14,
+        }
+    }
+
+    /// The transmit-empty threshold of `FCR` bits 5:4 (`TET`) under
+    /// programmable THRE: empty, two, a quarter, half.
+    fn tx_threshold(state: &State) -> usize {
+        match (state.fcr >> 4) & 3 {
+            0 => 0,
+            1 => 2,
+            2 => FIFO_DEPTH / 4,
+            _ => FIFO_DEPTH / 2,
+        }
+    }
+
     /// Which interrupt is being reported, in IIR's encoding.
     ///
-    /// The priorities are the data sheet's: line status, then received data,
-    /// then transmitter empty. Modem status is not modelled — nothing on this
-    /// board has a modem.
-    fn interrupt(state: &State) -> u8 {
+    /// The priorities are the data sheet's: line status, then received data
+    /// (and, timed, the character timeout beside it), then transmitter
+    /// empty. Modem status is not modelled — nothing on these boards has a
+    /// modem.
+    fn interrupt(&self, state: &State) -> u8 {
         if state.ier & IER_ELSI != 0 && state.errors != 0 {
             return IIR_RLS;
         }
-        if state.ier & IER_ERBFI != 0 && !state.rx.is_empty() {
-            return IIR_RDA;
+        if state.ier & IER_ERBFI != 0 {
+            if !self.timed() {
+                if !state.rx.is_empty() {
+                    return IIR_RDA;
+                }
+            } else if state.rx.len() >= Self::rx_trigger(state) {
+                return IIR_RDA;
+            } else if state.timeout && !state.rx.is_empty() {
+                return IIR_CTI;
+            }
         }
         if state.ier & IER_ETBEI != 0 && state.thre_latch {
             return IIR_THRE;
@@ -313,44 +428,58 @@ impl Registers {
 
     /// Recompute and drive the interrupt line from the current state.
     fn refresh(&self) {
-        let asserted = Self::interrupt(&self.state.lock()) != IIR_NONE;
+        let asserted = {
+            let state = self.state.lock();
+            self.interrupt(&state) != IIR_NONE
+        };
         self.drive(asserted);
     }
 
-    /// Offer the holding byte to the host, reporting whether it went.
+    /// Untimed: offer the holding byte to the host, reporting whether it
+    /// went.
     ///
     /// In loopback the byte never reaches the host at all: it arrives in this
     /// chip's own receiver, which is what the mode is for and what a driver's
     /// self-test depends on.
     fn flush_tx(&self, state: &mut State) -> bool {
-        let Some(byte) = state.tx_hold else {
+        if self.timed() {
+            // The wrapper's transmitter takes the FIFO, on its own time.
+            return false;
+        }
+        let Some(&byte) = state.tx.front() else {
             return false;
         };
         if state.mcr & MCR_LOOP != 0 {
-            state.tx_hold = None;
-            Self::receive(state, byte);
+            state.tx.clear();
+            self.receive(state, byte);
             state.thre_latch = true;
             return true;
         }
         if !self.port.write_byte(byte) {
             return false;
         }
-        state.tx_hold = None;
+        state.tx.clear();
         state.thre_latch = true;
         true
     }
 
     /// Push one received byte into the FIFO, or record an overrun.
-    fn receive(state: &mut State, byte: u8) {
-        if state.rx.len() >= FIFO_DEPTH {
+    fn receive(&self, state: &mut State, byte: u8) {
+        if state.rx.len() >= self.depth(state) {
             state.errors |= LSR_OE;
             return;
         }
         state.rx.push_back(byte);
+        // A character in restarts the timeout's count.
+        state.timeout = false;
     }
 
     /// Fill the receive FIFO from the host and retry a refused transmission.
+    /// Untimed only: timed, the wrapper is the host's end of the line.
     fn pump(&self) {
+        if self.timed() {
+            return;
+        }
         {
             let mut state = self.state.lock();
             self.flush_tx(&mut state);
@@ -367,17 +496,62 @@ impl Registers {
     }
 
     /// The line status register, as a read would produce it.
-    fn lsr(state: &State) -> u8 {
+    fn lsr(&self, state: &State) -> u8 {
         let mut lsr = state.errors;
         if !state.rx.is_empty() {
             lsr |= LSR_DR;
         }
-        if state.tx_hold.is_none() {
-            // Nothing is held and nothing is shifting: both bits, because this
-            // model's transmitter is either empty or blocked.
-            lsr |= LSR_THRE | LSR_TEMT;
+        if self.ptime(state) {
+            // DW_apb_uart, programmable THRE: bit 5 is "transmit FIFO full".
+            if state.tx.len() >= FIFO_DEPTH {
+                lsr |= LSR_THRE;
+            }
+        } else if state.tx.is_empty() {
+            lsr |= LSR_THRE;
+        }
+        if state.tx.is_empty() && !state.shifting {
+            // Untimed, nothing held is nothing shifting: that model's
+            // transmitter is either empty or blocked.
+            lsr |= LSR_TEMT;
         }
         lsr
+    }
+
+    /// Read the receive buffer: pop a byte, or peek for a debugger.
+    fn read_rbr(state: &mut State, debug: bool) -> u8 {
+        if debug {
+            return state.rx.front().copied().unwrap_or(0);
+        }
+        // A read restarts the timeout's count, and clears it.
+        state.timeout = false;
+        state.rx.pop_front().unwrap_or(0)
+    }
+
+    /// Write the transmit holding register (or, timed, the FIFO).
+    fn write_thr(&self, state: &mut State, value: u8) {
+        if !self.timed() {
+            // Writing THR while it is full overwrites the holding register
+            // and loses a byte, as real hardware does: there is nowhere else
+            // for it to go.
+            state.tx.clear();
+            state.tx.push_back(value);
+            self.flush_tx(state);
+            // A write clears the latch whether or not the byte went: the
+            // interrupt said "give me a byte" and it has one.
+            state.thre_latch = state.tx.is_empty();
+            return;
+        }
+        if state.tx.len() < self.depth(state) {
+            state.tx.push_back(value);
+        } else if state.fcr & FCR_FIFOE == 0 {
+            // A full holding register is overwritten; a full FIFO drops the
+            // byte.
+            state.tx.clear();
+            state.tx.push_back(value);
+        }
+        if !self.ptime(state) || state.tx.len() > Self::tx_threshold(state) {
+            state.thre_latch = false;
+        }
     }
 
     /// Read one register. `debug` suppresses every side effect.
@@ -386,16 +560,11 @@ impl Registers {
         let dlab = state.lcr & LCR_DLAB != 0;
         match index {
             0 if dlab => state.divisor as u8,
-            0 => {
-                if debug {
-                    return state.rx.front().copied().unwrap_or(0);
-                }
-                state.rx.pop_front().unwrap_or(0)
-            }
+            0 => Self::read_rbr(&mut state, debug),
             1 if dlab => (state.divisor >> 8) as u8,
             1 => state.ier,
             2 => {
-                let iir = Self::interrupt(&state);
+                let iir = self.interrupt(&state);
                 if !debug && iir == IIR_THRE {
                     // Reading IIR clears a transmitter-empty interrupt, which
                     // is the one case where the read is the acknowledgement.
@@ -411,7 +580,7 @@ impl Registers {
             3 => state.lcr,
             4 => state.mcr,
             5 => {
-                let lsr = Self::lsr(&state);
+                let lsr = self.lsr(&state);
                 if !debug {
                     // The sticky error bits are cleared by the read.
                     state.errors = 0;
@@ -446,45 +615,32 @@ impl Registers {
             let dlab = state.lcr & LCR_DLAB != 0;
             match index {
                 0 if dlab => state.divisor = (state.divisor & 0xff00) | u16::from(value),
-                0 => {
-                    if state.tx_hold.is_some() {
-                        // The guest wrote THR while it was full. Real hardware
-                        // overwrites the holding register and loses a byte;
-                        // there is nowhere else for it to go.
-                        state.tx_hold = Some(value);
-                    } else {
-                        state.tx_hold = Some(value);
-                        self.flush_tx(&mut state);
-                    }
-                    // A write clears the latch whether or not the byte went:
-                    // the interrupt said "give me a byte" and it has one.
-                    state.thre_latch = state.tx_hold.is_none();
-                }
+                0 => self.write_thr(&mut state, value),
                 1 if dlab => {
                     state.divisor = (state.divisor & 0x00ff) | (u16::from(value) << 8);
                 }
                 1 => {
                     let was = state.ier;
-                    state.ier = value & IER_MASK;
+                    let mask = if self.designware() {
+                        IER_MASK | IER_PTIME
+                    } else {
+                        IER_MASK
+                    };
+                    state.ier = value & mask;
                     // Enabling the transmit interrupt with the holding register
                     // already empty raises one immediately — which is how a
-                    // driver starts a transmission at all.
-                    if state.ier & IER_ETBEI != 0 && was & IER_ETBEI == 0 && state.tx_hold.is_none()
-                    {
+                    // driver starts a transmission at all. Under programmable
+                    // THRE, "empty" is "at or below the threshold".
+                    let empty = if self.ptime(&state) {
+                        state.tx.len() <= Self::tx_threshold(&state)
+                    } else {
+                        state.tx.is_empty()
+                    };
+                    if state.ier & IER_ETBEI != 0 && was & IER_ETBEI == 0 && empty {
                         state.thre_latch = true;
                     }
                 }
-                2 => {
-                    state.fcr = value;
-                    // Bits 1 and 2 clear the receive and transmit FIFOs.
-                    if value & 0x02 != 0 {
-                        state.rx.clear();
-                    }
-                    if value & 0x04 != 0 {
-                        state.tx_hold = None;
-                        state.thre_latch = true;
-                    }
-                }
+                2 => self.write_fcr(&mut state, value),
                 3 => state.lcr = value,
                 4 => {
                     state.mcr = value & MCR_MASK;
@@ -498,6 +654,293 @@ impl Registers {
             }
         }
         self.refresh();
+    }
+
+    /// Write FCR, with its two self-clearing FIFO resets.
+    fn write_fcr(&self, state: &mut State, value: u8) {
+        let was = state.fcr;
+        state.fcr = value;
+        // Timed, changing FCR.FIFOE clears both FIFOs (PC16550D, FCR bit 0).
+        let toggled = self.timed() && (was ^ value) & FCR_FIFOE != 0;
+        // Bits 1 and 2 clear the receive and transmit FIFOs.
+        if value & 0x02 != 0 || toggled {
+            state.rx.clear();
+            state.timeout = false;
+        }
+        if value & 0x04 != 0 || toggled {
+            state.tx.clear();
+            state.thre_latch = true;
+        }
+    }
+}
+
+/// What a wrapper that keeps the time reads of the chip (module docs, "The
+/// timed transmitter").
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Levels {
+    /// Characters in the transmit FIFO (the holding register, FIFOs off).
+    pub tx: usize,
+    /// Characters in the receive FIFO.
+    pub rx: usize,
+    /// A character is in the shift register.
+    pub shifting: bool,
+    /// The character timeout is pending.
+    pub timeout: bool,
+    /// How many characters each FIFO holds as configured.
+    pub depth: usize,
+    /// `LCR`, `MCR`, `FCR` (write-only on the bus, stored here) and the
+    /// 16-bit divisor latch.
+    pub lcr: u8,
+    /// `MCR`.
+    pub mcr: u8,
+    /// `FCR`.
+    pub fcr: u8,
+    /// `DLL` and `DLH`.
+    pub divisor: u16,
+    /// The receiver trigger level, in characters.
+    pub rx_trigger: usize,
+    /// The programmable THRE threshold, in characters.
+    pub tx_threshold: usize,
+    /// `IER`.
+    pub ier: u8,
+}
+
+impl Uart16550 {
+    /// Put the register file in its timed mode, and with `designware` the
+    /// `DW_apb_uart`'s view of it (module docs). Configuration: set once,
+    /// before use.
+    #[doc(hidden)]
+    pub fn set_timed(&self, timed: bool, designware: bool) {
+        self.regs.timed.store(timed, Ordering::Relaxed);
+        self.regs
+            .designware
+            .store(timed && designware, Ordering::Relaxed);
+    }
+
+    /// Timed: take the next character from the transmit FIFO into the shift
+    /// register, latching the transmitter-empty interrupt if that empties
+    /// the FIFO (or, under programmable THRE, takes it to the threshold).
+    /// Does not drive `irq`: call [`Uart16550::refresh_irq`] after.
+    #[doc(hidden)]
+    pub fn tx_pop(&self) -> Option<u8> {
+        let mut state = self.regs.state.lock();
+        let byte = state.tx.pop_front()?;
+        state.shifting = true;
+        let after = state.tx.len();
+        // The level, crossed on the way down: one more was above it.
+        let level = if self.regs.ptime(&state) {
+            Registers::tx_threshold(&state)
+        } else {
+            0
+        };
+        if after == level {
+            state.thre_latch = true;
+        }
+        Some(byte)
+    }
+
+    /// Timed: the character in the shift register has gone.
+    #[doc(hidden)]
+    pub fn tx_done(&self) {
+        self.regs.state.lock().shifting = false;
+    }
+
+    /// Timed: a character arrives at the receiver — from the host's end of
+    /// the line, or from the transmitter in loopback. An overrun if the
+    /// FIFO is full. Does not drive `irq`.
+    #[doc(hidden)]
+    pub fn receive_byte(&self, byte: u8) {
+        let mut state = self.regs.state.lock();
+        self.regs.receive(&mut state, byte);
+    }
+
+    /// Timed: four character times have passed with characters in the
+    /// receive FIFO and none in or out. Does not drive `irq`.
+    #[doc(hidden)]
+    pub fn raise_timeout(&self) {
+        let mut state = self.regs.state.lock();
+        if !state.rx.is_empty() {
+            state.timeout = true;
+        }
+    }
+
+    /// Recompute and drive `irq`. Called with no lock held.
+    #[doc(hidden)]
+    pub fn refresh_irq(&self) {
+        self.regs.refresh();
+    }
+
+    /// What the wrapper needs to know of the chip.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn levels(&self) -> Levels {
+        let state = self.regs.state.lock();
+        Levels {
+            tx: state.tx.len(),
+            rx: state.rx.len(),
+            shifting: state.shifting,
+            timeout: state.timeout,
+            depth: self.regs.depth(&state),
+            lcr: state.lcr,
+            mcr: state.mcr,
+            fcr: state.fcr,
+            divisor: state.divisor,
+            rx_trigger: Registers::rx_trigger(&state),
+            tx_threshold: Registers::tx_threshold(&state),
+            ier: state.ier,
+        }
+    }
+
+    /// The register at `index` (0 to 7), as the bus would read or write it,
+    /// for a wrapper that decodes its own addresses. A read with `debug`
+    /// has no side effect; a write drives `irq`.
+    #[doc(hidden)]
+    pub fn read_index(&self, index: u8, debug: bool) -> u8 {
+        let value = self.regs.read_register(index & 7, debug);
+        if !debug {
+            self.regs.refresh();
+        }
+        value
+    }
+
+    /// See [`Uart16550::read_index`].
+    #[doc(hidden)]
+    pub fn write_index(&self, index: u8, value: u8) {
+        self.regs.write_register(index & 7, value);
+    }
+
+    /// `RBR` whatever `LCR.DLAB` says: the DesignWare shadow `SRBR`.
+    #[doc(hidden)]
+    pub fn read_rbr(&self, debug: bool) -> u8 {
+        let value = Registers::read_rbr(&mut self.regs.state.lock(), debug);
+        if !debug {
+            self.regs.refresh();
+        }
+        value
+    }
+
+    /// `THR` whatever `LCR.DLAB` says: the DesignWare shadow `STHR`.
+    #[doc(hidden)]
+    pub fn write_thr(&self, value: u8) {
+        {
+            let mut state = self.regs.state.lock();
+            self.regs.write_thr(&mut state, value);
+        }
+        self.regs.refresh();
+    }
+
+    /// Replace the bits of `FCR`, `MCR` and `LCR` under each mask, without
+    /// the side effects a bus write has — what the DesignWare shadow
+    /// registers (`SRT`, `STET`, `SDMAM`, `SRTS`, `SBCR`) do. `SFE` is a
+    /// real `FIFOE` change and goes through [`Uart16550::write_fcr_fifoe`].
+    #[doc(hidden)]
+    pub fn set_fields(&self, fcr: (u8, u8), mcr: (u8, u8), lcr: (u8, u8)) {
+        {
+            let mut state = self.regs.state.lock();
+            state.fcr = (state.fcr & !fcr.0) | (fcr.1 & fcr.0);
+            state.mcr = (state.mcr & !mcr.0) | (mcr.1 & mcr.0 & MCR_MASK);
+            state.lcr = (state.lcr & !lcr.0) | (lcr.1 & lcr.0);
+        }
+        self.regs.refresh();
+    }
+
+    /// Set or clear `FCR.FIFOE` as an `FCR` write would, FIFO resets
+    /// included, keeping the other fields.
+    #[doc(hidden)]
+    pub fn write_fcr_fifoe(&self, on: bool) {
+        {
+            let mut state = self.regs.state.lock();
+            let value = (state.fcr & !(FCR_FIFOE | 0x06)) | u8::from(on);
+            self.regs.write_fcr(&mut state, value);
+        }
+        self.regs.refresh();
+    }
+
+    /// Empty the receive FIFO, the transmit FIFO or both (the DesignWare
+    /// `SRR.RFR`/`XFR`), or with `all` put every register back to its reset
+    /// value (`SRR.UR`). Drives `irq`.
+    #[doc(hidden)]
+    pub fn soft_reset(&self, all: bool, rx: bool, tx: bool) {
+        {
+            let mut state = self.regs.state.lock();
+            if all {
+                *state = State::default();
+            }
+            if rx {
+                state.rx.clear();
+                state.timeout = false;
+            }
+            if tx {
+                state.tx.clear();
+                state.thre_latch = true;
+            }
+        }
+        self.regs.refresh();
+    }
+
+    /// Write the whole state, FIFOs and all, for a wrapper's snapshot.
+    ///
+    /// # Errors
+    ///
+    /// As the writer's.
+    #[doc(hidden)]
+    pub fn save_timed(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        let state = self.regs.state.lock().clone();
+        for fifo in [&state.rx, &state.tx] {
+            w.write_seq_len(fifo.len() as u64)?;
+            for byte in fifo {
+                w.write_u8(*byte)?;
+            }
+        }
+        for byte in [
+            state.ier,
+            state.lcr,
+            state.mcr,
+            state.fcr,
+            state.scr,
+            state.errors,
+        ] {
+            w.write_u8(byte)?;
+        }
+        w.write_u16(state.divisor)?;
+        w.write_bool(state.thre_latch)?;
+        w.write_bool(state.shifting)?;
+        w.write_bool(state.timeout)
+    }
+
+    /// Read what [`Uart16550::save_timed`] wrote. Does not drive `irq`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] for a FIFO deeper than the chip's.
+    #[doc(hidden)]
+    pub fn load_timed(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        let mut state = State::default();
+        for fifo in [&mut state.rx, &mut state.tx] {
+            let count = r.read_seq_len(1)? as usize;
+            if count > FIFO_DEPTH {
+                return Err(Error::State(alloc::format!(
+                    "snapshot has {count} byte(s) in a {FIFO_DEPTH}-byte FIFO"
+                )));
+            }
+            for _ in 0..count {
+                fifo.push_back(r.read_u8()?);
+            }
+        }
+        state.ier = r.read_u8()?;
+        state.lcr = r.read_u8()?;
+        state.mcr = r.read_u8()? & MCR_MASK;
+        state.fcr = r.read_u8()?;
+        state.scr = r.read_u8()?;
+        state.errors = r.read_u8()?;
+        state.divisor = r.read_u16()?;
+        state.thre_latch = r.read_bool()?;
+        state.shifting = r.read_bool()?;
+        state.timeout = r.read_bool()?;
+        *self.regs.state.lock() = state;
+        Ok(())
     }
 }
 
@@ -647,7 +1090,8 @@ impl Device for Uart16550 {
         for byte in &state.rx {
             w.write_u8(*byte)?;
         }
-        match state.tx_hold {
+        // The holding register: untimed, never more than one byte.
+        match state.tx.front().copied() {
             None => w.write_bool(false)?,
             Some(byte) => {
                 w.write_bool(true)?;
@@ -681,11 +1125,9 @@ impl Device for Uart16550 {
         for _ in 0..count {
             state.rx.push_back(r.read_u8()?);
         }
-        state.tx_hold = if r.read_bool()? {
-            Some(r.read_u8()?)
-        } else {
-            None
-        };
+        if r.read_bool()? {
+            state.tx.push_back(r.read_u8()?);
+        }
         state.ier = r.read_u8()?;
         state.lcr = r.read_u8()?;
         state.mcr = r.read_u8()?;
