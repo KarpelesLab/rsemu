@@ -81,6 +81,7 @@
 //! cargo bench --bench v7m_dispatch -- --insns 5000000 --reps 7 --quantum 3200
 //! cargo bench --bench v7m_dispatch -- --guest mem
 //! cargo bench --bench v7m_dispatch -- --smoke
+//! cargo bench --bench v7m_dispatch -- --no-step --guest alu
 //! cargo bench --bench v7m_dispatch --features jit,jit-x86 -- --engine jit-host
 //! cargo bench --bench v7m_dispatch --features jit,jit-x86 -- --engine jit-host --bus fw
 //! ```
@@ -481,7 +482,20 @@ fn bare(guest: &Guest, args: &Args) {
     let mut cycle_rate = Vec::new();
     let mut cycles = 0;
     let mut seen = 0;
-    for _ in 0..args.reps {
+    if !args.step {
+        // Only the cycle count is wanted from the stepped run: at most a
+        // hundred thousand steps of it, untimed, scaled up — so that a
+        // profile or an instruction count is `run_budget`'s. Every guest is
+        // a loop, so the ratio of cycles to instructions is the whole run's.
+        let (cpu, _device) = core(guest, args.engine, args.bus);
+        let start = cpu.cycles();
+        let part = args.insns.clamp(1, 100_000);
+        for _ in 0..part {
+            cpu.step();
+        }
+        cycles = (cpu.cycles() - start) * args.insns / part;
+    }
+    for _ in 0..args.reps * usize::from(args.step) {
         let (cpu, _device) = core(guest, args.engine, args.bus);
         let start = cpu.cycles();
         let t = Instant::now();
@@ -495,13 +509,15 @@ fn bare(guest: &Guest, args: &Args) {
         insn_rate.push(args.insns as f64 / secs / 1e6);
         cycle_rate.push(cycles as f64 / secs / 1e6);
     }
-    row(
-        guest.name,
-        "step",
-        spread(insn_rate),
-        spread(cycle_rate),
-        seen,
-    );
+    if args.step {
+        row(
+            guest.name,
+            "step",
+            spread(insn_rate),
+            spread(cycle_rate),
+            seen,
+        );
+    }
 
     // `run_budget`: the scheduler's door. The same number of cycles the
     // stepped run charged, in whole quanta, so the instruction count is the
@@ -797,6 +813,8 @@ struct Args {
     board_ms: u64,
     engine: Engine,
     bus: Bus,
+    /// Whether to time the `step` door; `--no-step` leaves `run_budget`.
+    step: bool,
 }
 
 impl Args {
@@ -809,6 +827,7 @@ impl Args {
             board_ms: 1_000,
             engine: Engine::Interp,
             bus: Bus::Mem,
+            step: true,
         };
         while let Some(arg) = argv.next() {
             let mut number = |what: &str| -> u64 {
@@ -845,6 +864,9 @@ impl Args {
                         ),
                     };
                 }
+                // Time `run_budget` alone: what a translated engine is for,
+                // and a profile of it the `step` door does not drown.
+                "--no-step" => args.step = false,
                 // CI: prove every guest still runs, not how fast.
                 "--smoke" => {
                     args.insns = 20_000;
