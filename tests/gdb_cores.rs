@@ -24,7 +24,8 @@
         feature = "cpu-sm83",
         feature = "cpu-arm-v7m",
         feature = "cpu-m68k",
-        feature = "cpu-mips"
+        feature = "cpu-mips",
+        feature = "cpu-xtensa"
     )
 ))]
 
@@ -400,5 +401,26 @@ fn mips_is_deliberately_unmapped() {
         "`cpu.mips` has a register map now — good. Delete this test and the \
          paragraph above `SM83` in `src/host/gdb/arch.rs` that explains why it \
          did not."
+    );
+}
+
+/// `cpu.xtensa` has no map yet, and this says so out loud.
+///
+/// Espressif ships a debugger built per chip (`xtensa-esp32-elf-gdb`,
+/// `xtensa-esp32s3-elf-gdb`), and the `g`-packet register layout it expects
+/// is a property of that build: neither the *Xtensa ISA Reference Manual*
+/// nor Espressif's technical reference manuals publish it, and the sources
+/// that do are GPL ones this project may not read (CLAUDE.md, provenance).
+/// Until the layout can be established black-box — by running that debugger
+/// against a stub and observing what it asks for — no map this crate could
+/// ship would be honest.
+///
+/// When one lands, this test fails and points here.
+#[cfg(feature = "cpu-xtensa")]
+#[test]
+fn xtensa_is_deliberately_unmapped() {
+    assert!(
+        rsemu::host::gdb::arch::for_class("cpu.xtensa").is_none(),
+        "`cpu.xtensa` has a register map now — good. Delete this test."
     );
 }

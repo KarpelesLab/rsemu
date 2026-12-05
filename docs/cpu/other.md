@@ -12,6 +12,7 @@ plus a machine description.
 | SuperH (SH-2/SH-4) | Renesas SH-2 and SH-4 hardware manuals; the SH-4A core (`cpu-sh4a`) is implemented from the *SH-4A Software Manual* (REJ09B0003) | Saturn, Dreamcast, R-Car realtime cores |
 | 65816 | see [`65816.md`](65816.md) — the W65C816S core is implemented | SNES, Apple IIGS |
 | V850 | Renesas/NEC V850 architecture manuals | Automotive; see `../ghidra_v850` |
+| Xtensa (LX6/LX7) | Tensilica *Xtensa ISA Reference Manual* (2010) and Cadence *Xtensa ISA Summary* (2022); Espressif's ESP32/ESP32-S3 TRMs for the interrupt table; the core (`cpu-xtensa`) is implemented in the ESP32 and ESP32-S3 configurations — see `src/cpu/xtensa/mod.rs` | ESP32 hardware wallets (Blockstream Jade, Jade Plus) |
 | Z80 / 8080 | see [`z80-sm83.md`](z80-sm83.md) | |
 
 ## General

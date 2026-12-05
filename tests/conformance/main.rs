@@ -907,6 +907,10 @@ const LEDGERS: &[(&str, bool)] = &[
     // what `src/cpu/arm/v7m/v8mtests.rs` and the built corpus deliberately
     // leave out -- TrustZone first.
     ("cpu-arm-v8m", true),
+    // The Xtensa core: no Xtensa corpus exists to download, so this is keyed
+    // by the hand-encoded programs in `src/cpu/xtensa/conformance.rs`, whose
+    // runner reads this file and enforces both halves of the shrink-only rule.
+    ("cpu-xtensa", true),
     ("riscv-arch-test", true),
     ("sst-6502", false),
     ("sst-65816", false),

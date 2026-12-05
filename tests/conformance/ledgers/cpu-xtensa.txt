@@ -1,0 +1,32 @@
+# Known failures: cpu-xtensa, the Xtensa LX6/LX7 core in the ESP32 and
+# ESP32-S3 configurations (src/cpu/xtensa).
+#
+# There is no permissively licensed Xtensa conformance corpus to download, and
+# no Xtensa assembler on the build hosts, so this ledger is keyed by the names
+# of the hand-encoded, self-checking programs in
+# src/cpu/xtensa/conformance.rs. That runner enforces both halves of the rule:
+# a program that fails and is not listed here fails the run, and a program
+# listed here that passes fails it too, naming the line to delete. Every entry
+# below is a program written to what the *Xtensa ISA Reference Manual* says
+# should happen, failing because this core does not do it yet. **This file
+# only ever shrinks.**
+#
+# Deliberate exclusions that no program here can measure, recorded in the
+# module documentation rather than as entries: the ESP32-S3's PIE vector
+# instructions (their encodings are published only as figures in the S3 TRM;
+# an op0 14/15 word raises IllegalInstructionCause), and the ESP32's
+# undocumented double-precision helper instructions (their user registers,
+# F64R_LO/F64R_HI/F64S, exist and read back).
+#
+# ---------------------------------------------------------------------------
+# 2026-12-06: the initial landing. 18 programs; 14 pass, the 4 below fail.
+# ---------------------------------------------------------------------------
+
+debug-ibreak    # IBREAKA/IBREAKENABLE are stored and read back, but an
+                # instruction breakpoint never fires (Debug Option, §4.7.6.3).
+debug-icount    # ICOUNT/ICOUNTLEVEL are stored, but the instruction counter
+                # does not count or raise its debug exception (§4.7.6.5).
+debug-dbreak    # DBREAKA/DBREAKC are stored, but a data breakpoint never
+                # fires (§4.7.6.3).
+extern-regs     # RER/WER to the processor-external register bus raise
+                # IllegalInstructionCause: no ERI bus is modelled (§4.7.2).

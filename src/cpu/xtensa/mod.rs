@@ -79,7 +79,8 @@
 //!
 //! # What is deliberately not here
 //!
-//! The ESP32-S3's PIE vector instructions (32-bit encodings, `op0`
+//! Each is a line in `tests/conformance/ledgers/cpu-xtensa.txt`, which only
+//! shrinks: the ESP32-S3's PIE vector instructions (32-bit encodings, `op0`
 //! 14/15 — they raise `IllegalInstructionCause`); the ESP32's undocumented
 //! double-precision helper instructions (their user registers exist); the
 //! Debug Option's breakpoint, watchpoint and instruction-count *triggers*
@@ -119,6 +120,9 @@ mod asm;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod conformance;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
