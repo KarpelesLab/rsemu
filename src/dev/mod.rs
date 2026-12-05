@@ -47,6 +47,7 @@
 //! | [`bcm2835`] | `dev-bcm2835` | Broadcom BCM2835 peripherals (Raspberry Pi Zero): interrupt controller, timers, GPIO, UARTs, SPI, I2C, DMA, EMMC, the mailbox and a VideoCore property model, and the firmware hand-off |
 //! | [`rcar`] | `dev-rcar` | Renesas SH-4A/R-Car peripherals: the SCIF/HSCIF serial port, the TMU timer unit and the R-Car Display Unit |
 //! | [`q35`] | `dev-q35` | the q35 chipset: an 82Q35 (G)MCH, an ICH9 LPC bridge, ECAM, and the ACPI table generator |
+//! | [`k210`] | `dev-k210` | the Kendryte K210's peripherals: SYSCTL, FPIOA, GPIO, UARTs, SPI, I2C, DMAC, timers, crypto, DVP and the boot ROM |
 //! | [`riscv`] | `dev-riscv` | the RISC-V `virt` board: CLINT, PLIC, and the device tree generator |
 //! | [`virtio`] | `dev-virtio` | virtio: split virtqueues, the MMIO transport, and block and entropy devices |
 //! | [`uart`] | `dev-uart-ns16550` | serial ports that belong to no board: a National Semiconductor 16550 |
@@ -311,6 +312,10 @@ pub mod stm32;
 #[cfg(feature = "dev-rp2350")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-rp2350")))]
 pub mod rp2;
+
+#[cfg(feature = "dev-k210")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-k210")))]
+pub mod k210;
 
 #[cfg(feature = "dev-nrf52")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nrf52")))]

@@ -1769,6 +1769,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::stm32::register(&mut reg)?;
     #[cfg(feature = "dev-rp2350")]
     crate::dev::rp2::register(&mut reg)?;
+    #[cfg(feature = "dev-k210")]
+    crate::dev::k210::register(&mut reg)?;
     #[cfg(feature = "dev-nrf52")]
     crate::dev::nrf52::register(&mut reg)?;
     #[cfg(feature = "dev-samd51")]
@@ -2015,6 +2017,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::stm32::bind(&mut b)?;
     #[cfg(feature = "dev-rp2350")]
     crate::dev::rp2::bind(&mut b)?;
+    #[cfg(feature = "dev-k210")]
+    crate::dev::k210::bind(&mut b)?;
     #[cfg(feature = "dev-nrf52")]
     crate::dev::nrf52::bind(&mut b)?;
     #[cfg(feature = "dev-samd51")]
@@ -2292,6 +2296,10 @@ pub fn classes() -> ClassTable {
     }
     #[cfg(feature = "dev-rp2350")]
     for schema in crate::dev::rp2::schemas() {
+        table.insert(schema);
+    }
+    #[cfg(feature = "dev-k210")]
+    for schema in crate::dev::k210::schemas() {
         table.insert(schema);
     }
     #[cfg(feature = "dev-nrf52")]

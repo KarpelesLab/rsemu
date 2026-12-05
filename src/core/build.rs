@@ -224,6 +224,8 @@ features! {
     "dev-samd51",
     "machine-rp2350a",
     "machine-rp2350a-riscv",
+    "dev-k210",
+    "machine-k210",
     "cpu-z80",
     "machine-z80-mini",
     "machine-usb-mini",
