@@ -55,7 +55,14 @@ fn wr(m: &Machine, addr: u64, value: u64) {
 
 #[test]
 fn the_h7_dcmi_is_gated_and_sees_frames_once_enabled() {
-    for name in ["stm32h743", "stm32h753"] {
+    // The H753 is its own feature on top of the H743's; a build with only
+    // `machine-stm32h743` ships just the one board.
+    let names: &[&str] = if cfg!(feature = "machine-stm32h753") {
+        &["stm32h743", "stm32h753"]
+    } else {
+        &["stm32h743"]
+    };
+    for &name in names {
         let mut m = boot(name);
         wr(&m, DCMI + 0x0c, 0x18);
         assert_eq!(
