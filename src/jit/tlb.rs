@@ -808,6 +808,7 @@ impl Tlb {
     /// code cannot produce: it took the fast path only after finding a host
     /// address, and an entry has one only when it resolves to RAM. A caller
     /// that gets `None` anyway has a code-generation bug, not a guest one.
+    #[inline]
     pub fn note_fast_store(&mut self, addr: u64, bytes: u64) -> Option<u64> {
         let index = self.index(addr);
         let entry = &self.sets[set_of(AccessKind::Store)][index];

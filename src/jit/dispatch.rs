@@ -321,6 +321,7 @@ impl DirtyPages {
 }
 
 impl StoreLog for DirtyPages {
+    #[inline]
     fn drain_dirty(&mut self, sink: &mut dyn FnMut(u64)) {
         // Said first, because it is the answer at most block boundaries: a
         // block that stored nothing has nothing to drain, and a `Drain` over
