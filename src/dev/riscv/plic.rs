@@ -805,8 +805,9 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// instance, so the pins are declared up to a number comfortably past what a
 /// board of this shape uses. A `wire … -> plic.irq99` on a 31-source block is
 /// still refused — by [`Device::sink`], at realize time, with the source count
-/// in hand.
-pub const SCHEMA_SOURCES: u32 = 63;
+/// in hand. 65 is the Kendryte K210's count, the largest a shipped board
+/// wires.
+pub const SCHEMA_SOURCES: u32 = 65;
 
 /// What the validator should know about `riscv.plic`.
 #[must_use]

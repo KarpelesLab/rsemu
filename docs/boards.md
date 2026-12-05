@@ -500,6 +500,14 @@ reading and writing the other over I2C. A blank C011 boots ST's I2C system
 bootloader, modelled from AN4221 and AN2606 rather than from a ROM, so the
 other chip can install its firmware the way a product's main MCU does.
 `docs/platforms/stm32c0.md` has the account. `rsemu run stm32c011 --media firmware=app.bin`.
+`k210` is a **Kendryte K210**, the chip under the Maix modules and the
+M5StickV that Krux runs on: two RV64GC harts whose privileged architecture is
+specification 1.9.1 (`part = "k210"`), 8 MiB of SRAM, a boot ROM modelled
+behaviourally that loads a kflash image from a 16 MiB SPI NOR and releases
+the second hart on an IPI, a SYSCTL that re-rates the clock tree as firmware
+programs the PLLs, the FPIOA pin mux, and an ST7789 on SPI0 with D/CX on a
+GPIOHS pin. `docs/platforms/k210.md` has the account.
+`rsemu run k210 --media firmware=maixpy.bin`.
 `stm32h743` is the first Cortex-M7: an **STM32H743ZI**, the NUCLEO-H743ZI2's
 part, with the M7's 16 KiB instruction and data caches, its 64 KiB ITCM at
 zero and 128 KiB DTCM, 2 MiB of flash in two banks of 128 KiB sectors
