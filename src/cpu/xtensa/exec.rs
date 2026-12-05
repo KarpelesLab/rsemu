@@ -418,6 +418,13 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// Whether the configuration's `LSIP`-slot instructions post-increment
+    /// (the current Floating-Point Coprocessor Option) rather than
+    /// pre-update (the older option's `LSIU`).
+    pub(super) fn cfg_fp_post_increment(&self) -> bool {
+        self.cfg.options.fp_post_increment
+    }
+
     /// Reset the per-step bookkeeping, so one borrow can run many steps.
     fn begin(&mut self) {
         self.used = 0;

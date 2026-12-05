@@ -4621,13 +4621,13 @@ machine-mips-mini = ["cpu-mips"]
 # overhead loops, the XEA2 exception architecture with seven interrupt levels,
 # the NMI, EPC/EPS/EXCSAVE per level and VECBASE, CCOUNT with three CCOMPARE
 # timers, MUL16/MUL32/DIV32, MAC16, the Boolean registers, region protection,
-# and S32C1I. The floating-point coprocessor is not here yet: its instructions
-# raise IllegalInstructionCause.
+# S32C1I, and the single-precision floating-point coprocessor (with its divide
+# and square-root helpers) on the `float` software IEEE-754, behind CPENABLE.
 # Which part is a construction property (`variant = "esp32"` or `"esp32s3"`),
 # not a build flag. Ships a disassembler generated from the same instruction
 # table and the syscall/breakpoint/fault exit seam. Adds no dependencies and
 # is `no_std + alloc`.
-cpu-xtensa = []
+cpu-xtensa = ["float"]
 
 # The Renesas SH-4A core (src/cpu/sh4a): a 32-bit SuperH interpreter of the
 # PVR.VER = H'20 SH-4A in the SH-4A Software Manual -- every user and

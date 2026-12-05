@@ -1326,9 +1326,181 @@ fn xsr_rsil_threadptr_prid() {
 // The floating-point coprocessor
 // ---------------------------------------------------------------------------
 
+#[test]
+fn a_float_instruction_with_cpenable_clear_raises_coprocessor0_disabled() {
+    let r = run(|a| a.fp0(0, 0, 1, 2));
+    r.parking_vectors();
+    r.steps(1);
+    assert_eq!(r.cpu.sr(EXCCAUSE), Some(cause::COPROCESSOR0_DISABLED));
+    // So does RUR.FCR — it is coprocessor 0's state.
+    let r = run(|a| a.rur(2, 232));
+    r.parking_vectors();
+    r.steps(1);
+    assert_eq!(r.cpu.sr(EXCCAUSE), Some(cause::COPROCESSOR0_DISABLED));
+}
+
+fn fp(n: usize, f: impl FnOnce(&mut Asm)) -> Rig {
+    let r = run(f);
+    r.cpu.set_sr(CPENABLE, 1);
+    r.steps(n);
+    r
+}
+
+#[test]
+fn float_arithmetic_conversion_and_comparison() {
+    let r = fp(15, |a| {
+        a.movi(2, 3);
+        a.fp0(12, 0, 2, 0); // float.s f0, a2, 0  -> 3.0
+        a.movi(3, 1);
+        a.fp0(12, 1, 3, 2); // float.s f1, a3, 2  -> 0.25
+        a.fp0(0, 2, 0, 1); // add.s f2 = 3.25
+        a.fp0(2, 3, 2, 1); // mul.s f3 = 0.8125
+        a.fp0(9, 4, 2, 4); // trunc.s a4, f2, 4 -> 52
+        a.fp1op(6, 5, 2); // neg.s f5 = -3.25
+        a.fp0(14, 5, 5, 0); // utrunc.s a5, f5, 0 -> as trunc.s: -3
+        a.fp1(4, 0, 5, 2); // olt.s b0, f5, f2 -> 1
+        a.fp1(2, 1, 2, 5); // oeq.s b1 -> 0
+        a.rsr(6, BR);
+        a.fp0(4, 2, 0, 0); // madd.s f2 += 3*3 -> 12.25
+        a.rfr(7, 2);
+        a.fp1op(3, 8, 2); // const.s f8, 2 (2.0)
+    });
+    let c = &r.cpu;
+    assert_eq!(c.fr(0), 0x4040_0000);
+    assert_eq!(c.fr(1), 0x3e80_0000);
+    assert_eq!(c.fr(3), 0x3f50_0000);
+    assert_eq!(c.a(4), 52);
+    assert_eq!(c.a(5), -3i32 as u32);
+    assert_eq!(c.a(6) & 3, 0b01);
+    assert_eq!(c.a(7), 0x4144_0000);
+    assert_eq!(c.fr(8), 0x4000_0000);
+    let (_, fsr) = c.fcr_fsr();
+    assert_eq!(fsr & (1 << 7), 1 << 7, "utrunc.s of -3.25 was inexact");
+}
+
+#[test]
+fn float_conversions_saturate_as_the_summary_says() {
+    let r = fp(8, |a| {
+        a.movi(2, 0x7f);
+        a.slli(2, 2, 24);
+        a.wfr(0, 2); // 0x7f000000, huge
+        a.fp0(9, 3, 0, 0); // trunc.s -> 0x7fffffff
+        a.fp0(14, 4, 0, 0); // utrunc.s -> 0xffffffff
+        a.fp1op(6, 1, 0); // neg.s
+        a.fp0(9, 5, 1, 0); // trunc.s -> 0x80000000
+        a.rur(6, 233);
+    });
+    let c = &r.cpu;
+    assert_eq!(c.a(3), 0x7fff_ffff);
+    assert_eq!(c.a(4), 0xffff_ffff);
+    assert_eq!(c.a(5), 0x8000_0000);
+    assert_ne!(c.a(6) & (1 << 11), 0, "invalid");
+}
+
+#[test]
+fn rounding_follows_fcr_rm() {
+    // 1 / 3 rounds differently up and down.
+    for (rm, want) in [
+        (0u32, 0x3eaa_aaab),
+        (1, 0x3eaa_aaaa),
+        (2, 0x3eaa_aaab),
+        (3, 0x3eaa_aaaa),
+    ] {
+        let r = fp(6, |a| {
+            a.movi(2, rm as i32);
+            a.wur(2, 232);
+            a.movi(3, 1);
+            a.fp0(12, 0, 3, 0);
+            a.movi(4, 3);
+            a.fp0(12, 1, 4, 0);
+        });
+        // Run the published divide sequence through real instructions.
+        let seq = |a: &mut Asm| {
+            // f0 = a (1.0), f1 = b (3.0); result in f6.
+            a.fp1op(7, 2, 1); // div0.s y0(f2), b
+            a.fp1op(11, 3, 1); // nexp01.s bN(f3), b
+            a.fp1op(3, 4, 1); // const.s e(f4), 1
+            a.fp0(6, 4, 3, 2); // maddn.s e, bN, y0
+            a.fp1op(0, 5, 2); // mov.s y(f5), y0
+            a.fp1op(0, 7, 1); // mov.s ex(f7), b
+            a.fp1op(11, 8, 0); // nexp01.s aN(f8), a
+            a.fp0(6, 5, 4, 2); // maddn.s y, e, y0
+            a.fp1op(3, 4, 1); // const.s e, 1
+            a.fp1op(3, 6, 0); // const.s q(f6), 0
+            a.fp1op(6, 9, 8); // neg.s r(f9), aN
+            a.fp0(6, 4, 3, 5); // maddn.s e, bN, y
+            a.fp0(6, 6, 9, 2); // maddn.s q, r, y0
+            a.fp1op(13, 7, 0); // mkdadj.s ex, a
+            a.fp0(6, 5, 4, 5); // maddn.s y, e, y
+            a.fp0(6, 9, 3, 6); // maddn.s r, bN, q
+            a.fp1op(3, 4, 1); // const.s e, 1
+            a.fp0(6, 4, 3, 5); // maddn.s e, bN, y
+            a.fp0(6, 6, 9, 5); // maddn.s q, r, y
+            a.fp1op(6, 9, 8); // neg.s r, aN
+            a.fp0(6, 5, 4, 5); // maddn.s y, e, y
+            a.fp0(6, 9, 3, 6); // maddn.s r, bN, q
+            a.fp1op(15, 6, 7); // addexpm.s q, ex
+            a.fp1op(14, 5, 7); // addexp.s y, ex
+            a.fp0(7, 6, 9, 5); // divn.s q, r, y
+        };
+        r.asm_at(0x4000_0400 + 6 * 3, seq);
+        r.steps(25);
+        assert_eq!(r.cpu.fr(6), want, "rm {rm}");
+    }
+}
+
+#[test]
+fn lsip_post_increments_and_lsi_does_not() {
+    let r = run(|a| {
+        a.lsip(0, 2, 8);
+        a.lsi(1, 2, 0);
+        a.ssip(1, 3, 4);
+        a.ssi(0, 3, 0);
+    });
+    r.cpu.set_sr(CPENABLE, 1);
+    r.cpu.set_a(2, DRAM);
+    r.cpu.set_a(3, DRAM + 0x100);
+    r.w32(DRAM, 0x1111);
+    r.w32(DRAM + 8, 0x2222);
+    r.steps(4);
+    assert_eq!(
+        r.cpu.fr(0),
+        0x1111,
+        "post-increment loads from the old base"
+    );
+    assert_eq!(r.cpu.a(2), DRAM + 8);
+    assert_eq!(r.cpu.fr(1), 0x2222);
+    assert_eq!(r.r32(DRAM + 0x100), 0x2222);
+    assert_eq!(r.cpu.a(3), DRAM + 0x104);
+    assert_eq!(r.r32(DRAM + 0x104), 0x1111);
+}
+
 // ---------------------------------------------------------------------------
 // The two configurations
 // ---------------------------------------------------------------------------
+
+#[test]
+fn the_s3_has_coprocessor_3_and_not_the_esp32s_double_precision_registers() {
+    let r = Rig::new(Config::ESP32S3);
+    r.normal_ps();
+    r.cpu.set_sr(CPENABLE, 0xff);
+    assert_eq!(r.cpu.sr(CPENABLE), Some(0xff));
+    r.parking_vectors();
+    r.program(|a| a.rur(2, 234));
+    r.steps(1);
+    assert_eq!(r.cpu.sr(EXCCAUSE), Some(cause::ILLEGAL));
+    // The ESP32 has them.
+    let r = Rig::esp32();
+    r.normal_ps();
+    r.cpu.set_sr(CPENABLE, 1);
+    r.program(|a| {
+        a.movi(2, 77);
+        a.wur(2, 234);
+        a.rur(3, 234);
+    });
+    r.steps(3);
+    assert_eq!(r.cpu.a(3), 77);
+}
 
 #[test]
 fn from_props_picks_the_variant_and_prid() {
@@ -1370,6 +1542,7 @@ fn load_into(cpu: &Cpu, bytes: &[u8]) -> Result<()> {
 fn a_snapshot_round_trips_to_identical_bytes_and_identical_futures() -> Result<()> {
     let a = recursion(30);
     a.cpu.set_sr(CPENABLE, 1);
+    a.cpu.set_fr(3, 0x4049_0fdb);
     a.cpu.set_sr(INTENABLE, 0x1234);
     for _ in 0..700 {
         a.cpu.step();

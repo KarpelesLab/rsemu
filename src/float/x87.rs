@@ -506,6 +506,18 @@ pub fn round_to(v: F80, spec: Spec, env: Env) -> (F80, Flags) {
 /// is a first-class one and the kernel supports it, so an FMA extension over
 /// 80-bit values has an implementation waiting rather than a gap.
 pub fn fma(a: F80, b: F80, c: F80, pc: Precision, env: Env) -> (F80, Flags) {
+    fma_to(a, b, c, pc.spec(), env)
+}
+
+/// `a * b + c`, rounded once to `spec`.
+///
+/// The fused operation with the result's exponent range and subnormal grid
+/// chosen by the caller, as the other `*_to` functions do. An Xtensa
+/// `DIVN.S` needs exactly this: a single-precision multiply-add whose
+/// operands carry exponent adjustments far outside binary32's range, rounded
+/// once onto binary32's grid — which no binary32 operation can express and
+/// no wider one can round without rounding twice.
+pub fn fma_to(a: F80, b: F80, c: F80, spec: Spec, env: Env) -> (F80, Flags) {
     let (pa, fa) = unpack(a, env);
     let (pb, fb) = unpack(b, env);
     let (pc_parts, fc) = unpack(c, env);
@@ -513,7 +525,7 @@ pub fn fma(a: F80, b: F80, c: F80, pc: Precision, env: Env) -> (F80, Flags) {
         let f = kernel::with_operand_flags(Flags::INVALID, fa | fb | fc, true, env);
         return (encode(Outcome::DefaultNan, env), f);
     };
-    let (out, f) = kernel::fma(pa, pb, pc_parts, pc.spec(), env);
+    let (out, f) = kernel::fma(pa, pb, pc_parts, spec, env);
     let f = kernel::with_operand_flags(f, fa | fb | fc, out.is_nan(), env);
     (encode(out, env), f)
 }

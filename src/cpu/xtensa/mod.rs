@@ -42,6 +42,7 @@
 //! ```
 //! use rsemu::cpu::xtensa::Config;
 //!
+//! assert!(Config::ESP32.options.fp);
 //! assert!(Config::ESP32.options.mac16);
 //! assert_eq!(Config::ESP32.interrupts.level(16), 5); // CCOMPARE2
 //! assert_eq!(Config::ESP32S3.options.coprocessors, 0b1001);
@@ -296,10 +297,8 @@ impl Options {
         sext: true,
         clamps: true,
         booleans: true,
-        // The floating-point coprocessor is the next step; until it lands
-        // the configuration says so and its instructions are illegal.
-        fp: false,
-        fp_div: false,
+        fp: true,
+        fp_div: true,
         fp_post_increment: true,
         dfp_regs: false,
         sync: true,
