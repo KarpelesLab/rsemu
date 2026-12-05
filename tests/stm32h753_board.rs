@@ -32,9 +32,24 @@ const CRYP: u64 = 0x4802_1000;
 const HASH: u64 = 0x4802_1400;
 const HASH_DIGEST: u64 = 0x4802_1710;
 
+/// The core's execution engine for this run: the board's default, the
+/// interpreter, unless `RSEMU_V7M_ENGINE` names another — which is how every
+/// test in this file is run again under `engine = "jit"` and `"jit-host"`,
+/// the translated engines that must leave the guest exactly where the
+/// interpreter does (`cpu::arm::v7m::engine`).
+fn engine_from_env(options: &mut rsemu::machine::BuildOptions) {
+    if let Ok(engine) = std::env::var("RSEMU_V7M_ENGINE") {
+        options
+            .resolve
+            .params
+            .push((String::from("engine"), engine));
+    }
+}
+
 fn boot() -> Machine {
     let entry = catalog::machine(BOARD).expect("this build ships the board");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    engine_from_env(&mut options);
     options.realize.media.insert("firmware", IDLE.to_vec());
     let registry = catalog::registry().expect("a registry");
     rsemu::machine::build(entry.name, entry.source, &registry, &options)
