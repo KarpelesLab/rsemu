@@ -1449,14 +1449,27 @@ impl Shared {
     fn announce_all(&self) {
         let (sck, nss) = {
             let state = self.state.lock();
-            (
-                state.format().mode.idle_level(),
-                Level::from_bool(!state.nss_low),
-            )
+            (self.sck_level(&state), Level::from_bool(!state.nss_low))
         };
         self.emit(Emit::Sck(sck));
         self.emit(Emit::Nss(nss));
         self.publish_irq();
+    }
+
+    /// The level `SCK` stands at: idle between frames, and inside a wired one
+    /// wherever its last edge left it — away from idle after an odd number of
+    /// edges.
+    ///
+    /// Re-driving idle instead, as a `CR1` write that keeps the frame going
+    /// (`CRCNEXT`) or the sweep after a snapshot load does, would hand every
+    /// part on the clock an edge the frame never made.
+    fn sck_level(&self, state: &State) -> Level {
+        let idle = state.format().mode.idle_level();
+        if self.link == Link::Wired && state.busy && state.edges % 2 == 1 {
+            idle.inverted()
+        } else {
+            idle
+        }
     }
 
     /// Whether any enabled interrupt source is asserting (§28.3.11's table).
@@ -1521,7 +1534,8 @@ impl Shared {
         }
     }
 
-    /// Re-drive `NSS` from a snapshot, without pretending the line just moved.
+    /// Put the transactional bus's chip select back from a snapshot, without
+    /// pretending the line just moved.
     ///
     /// The restore twin of [`Shared::drive_nss`], and the difference is the
     /// whole point. A fresh bus has nothing selected, so re-driving a `low`
@@ -1532,9 +1546,10 @@ impl Shared {
     /// and tells nobody, which is right because nothing moved.
     ///
     /// A deselected peripheral claims nothing: the other master on the bus may
-    /// hold the line, and its own load restores that.
+    /// hold the line, and its own load restores that. The `NSS` *wire* is not
+    /// driven here, for the same reason on the wired side: the load restores
+    /// the net, and the sweep after it re-announces the output.
     fn restore_nss(&self, low: bool) {
-        self.emit(Emit::Nss(Level::from_bool(!low)));
         if low
             && self.link == Link::Transactional
             && let Some(bus) = &self.bus
@@ -2624,8 +2639,19 @@ impl Device for Stm32Spi {
             self.shared.publish(&mut slot);
         }
         self.pins.restore(pins);
+        // The transactional bus's chip select, which is no wire. The wired
+        // outputs are left alone: the parts they reach may already be
+        // restored, and driving `SCK` or `NSS` at them before the nets are
+        // put back would be an edge in the middle of their saved frame. The
+        // load restores the nets and the sweep after it re-announces each
+        // output from the state just loaded (`Device::announce`).
         self.shared.restore_nss(state.nss_low);
-        self.shared.announce_all();
+        // The interrupt and the DMA requests are wires too, and a DMA already
+        // restored would take a level driven at it now for a fresh request.
+        // Only the debugger's copy of the level is put back here.
+        self.shared
+            .irq_level
+            .store(Shared::irq_state(&state), Ordering::Relaxed);
         Ok(())
     }
 
