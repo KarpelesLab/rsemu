@@ -7,6 +7,111 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.27](https://github.com/KarpelesLab/rsemu/compare/v0.0.26...v0.0.27) - 2026-12-05
+
+### Added
+
+- *(machine)* TAMP on the U5 boards, SAES and hash.dma on the U585s
+- *(dev-stm32-saes)* the STM32U5's secure AES coprocessor, as st.saes
+- *(dev-stm32-tamp)* the STM32U5's tamper and backup registers, as st.tamp
+- *(cpu-xtensa)* couple to the scheduler -- WAITI parks, held inputs, an interleave
+- *(dev-esp32)* the S3 GP-SPI's DMA through GDMA, and no_std imports
+- *(machine)* the esp32 and esp32s3 boards, for the Blockstream Jade and Jade Plus
+- *(dev-esp32)* the boot stand-in, the S3's system timer and USB Serial/JTAG
+- *(dev-esp32)* the S3's GDMA and LCD_CAM camera, and the ESP32's I2S camera mode
+- *(dev-esp32)* the cache MMUs over flash and PSRAM, and the SPI controllers
+- *(dev-esp32)* the I2C masters and the LED PWM controller
+- *(dev-esp32)* RTC_CNTL -- reset reasons, software resets, the RTC watchdog and timer
+- *(dev-esp32)* the SHA, AES and RSA accelerators
+- *(dev-esp32)* UARTs, timer groups, GPIO, the RNG and the eFuse controller
+- *(dev-esp32)* the interrupt matrix, the ESP32's DPORT and the S3's SYSTEM
+- *(cpu-xtensa)* a hold input, a board-set reset address, and the instruction bus's word rule
+- *(machine)* SPI1-SPI3 on the U5 boards
+- *(dev-stm32-spi)* the STM32U5's SPI as variant "u5" of stm32.spi-h7
+- *(machine)* I2C1-4, OTG_FS and GPDMA1's request lines on the U5 boards
+- *(dev-usb-dwc2)* the STM32U5's OTG_FS as variant "u5"
+- *(dev-stm32-i2c-v2)* the STM32U5's I2C as variant "u5"
+- *(machine)* the k210 board, a Kendryte K210 for Krux
+- *(dev-k210)* the six-channel DMAC, DW_axi_dmac mastering the bus
+- *(dev-k210)* the SPI0/SPI1/SPI3 masters, DW_apb_ssi with the enhanced formats
+- *(dev-k210)* the digital video port, its SCCB master and a sensor seam
+- *(dev-k210)* the OTP fuse block, readable, with a serial number
+- *(dev-k210)* the AES accelerator with ECB, CBC and GCM
+- *(dev-k210)* the SHA-256 accelerator over software-padded blocks
+- *(dev-k210)* I2C0-2 as the shared DW_apb_i2c in the K210's configuration
+- *(dev-k210)* UART1-3 as the tree's 16550 in a timed DesignWare mode
+- *(dev-k210)* the RTC, a Gregorian calendar advanced from its count
+- *(dev-k210)* WDT0/WDT1, a DW_apb_wdt that interrupts and then resets the chip
+- *(dev-k210)* TIMER0-2, four DW_apb_timers channels on two interrupt lines
+- *(dev-k210)* the UARTHS high-speed UART with timed frames and host input
+- *(dev-k210)* the system controller's PLLs, clock tree, resets and DMA routing
+- *(dev-k210)* the APB GPIO block, a DW_apb_gpio with eight pins
+- *(dev-k210)* the GPIOHS block with per-pin interrupts
+- *(dev-k210)* the FPIOA pad matrix and its function routing
+- *(dev-k210)* the boot ROM, behaviourally, and a SHA-256 for the K210's blocks
+- *(cpu-riscv)* part = "k210", the privileged specification 1.9.1 as a hart configuration
+- *(machine)* the dev-k210 and machine-k210 features and the K210 module skeleton
+- *(machine)* an ATSAMD51J20A board
+- *(dev-samd51)* Microchip SAM D5x peripherals
+- *(cpu-arm)* a bit-band property on cpu.arm.v7m
+- *(machine)* the raspi0 board, a Raspberry Pi Zero for SeedSigner
+- *(dev-bcm2835)* the firmware's hand-off off the SD card's FAT partition
+- *(dev-fdt)* read a device tree back and edit it
+- *(dev-bcm2835)* the VideoCore framebuffer reaches the host display
+- *(dev-bcm2835)* the mailbox and a model of the VideoCore property interface
+- *(dev-bcm2835)* the power manager's watchdog, the clock manager and the RNG
+- *(dev-bcm2835)* the DMA engines and the EMMC SD host
+- *(dev-bcm2835)* the AUX mini UART and SPIs, SPI0, the BSC I2C masters and PWM
+- *(dev-bcm2835)* the interrupt controller, system timer, ARM timer and GPIO
+- *(cpu-arm)* the ARM1176JZF-S as a named part
+- *(machine)* the DCMI on the STM32H743, H753 and F469 boards
+- *(dev-stm32-dcmi)* the camera interface, fed by a sensor, emptied by DMA
+- *(dev-camera)* DVP camera sensors on SCCB with host-supplied frames
+- *(cpu-xtensa)* the floating-point coprocessor on software IEEE-754
+- *(cpu-xtensa)* the interpreter -- windows, exceptions, interrupts, timers, loops, MAC16
+- *(cpu-xtensa)* the Xtensa instruction table and its disassembler
+- *(dev-gm65)* a GROW GM65-class serial QR scanner module, with host-supplied codes
+- *(dev-sharp-memlcd)* a Sharp Memory-in-Pixel LCD on its serial interface
+- *(dev-axp192)* an X-Powers AXP192 / AXP173 power-management IC on I2C
+- *(dev-adp5587)* an Analog Devices ADP5587 keypad decoder and I/O expander on I2C
+- *(machine)* QUADSPI and a 16 MiB NOR flash on the STM32F469
+- *(machine)* an STM32F469 with a DSI Host and OTM8009A/NT35510 panels
+- *(dev-stm32-fmc)* SDRAM devices behind an F42x's SDRAM controller
+- *(machine)* the H743's SPIs, QUADSPI, ADCs, EXTI, OTG and DMAMUX1, and an stm32h753
+- *(dev-usb-dwc2)* the STM32H7's OTG_HS core as variant "h7"
+- *(dev-stm32-adc)* the STM32H7's sixteen-bit ADC as variant "h7"
+- *(dev-stm32-cryp)* the CRYP processor, AES/DES/TDES with GCM and CCM
+- *(dev-stm32-quadspi)* the STM32H7 QUADSPI, its FIFO and memory-mapped window
+- *(dev-stm32-spi)* the STM32H7 SPI as its own class, stm32.spi-h7
+- *(dev-stm32-exti)* the STM32H7's EXTI and SYSCFG register maps
+- *(dev-ssd1322)* the Solomon SSD1322 256x64 greyscale OLED on 8080 and SPI
+- *(bus-i8080)* a GPIO-pin front end with bit-banged D[7:0], WRX, RDX, D/CX and CSX
+- *(machine)* an engine param on the STM32F205, F407, F427 and H743 boards
+
+### Fixed
+
+- *(dev-k210)* hold the DVP's and the ESP32 SPI's DMA space weakly
+- rename bcm2835's aux.rs and gate the hash DMA test by its boards
+- *(dev-st77xx)* apply RAMCTRL's ENDIAN, EPF and MDT on the ST7789
+- *(dev-stm32-hash)* keep the DMA request up at sixteen words
+- *(dev-st77xx)* let COLMOD's control-interface bits pick the pixel format
+- list the raspi0 features, order FEATURES, and tidy an MPU test helper
+- *(cpu-arm)* resolve a v7-M engine property to the interpreter where translation is slower
+- *(dev-atecc)* enforce key-use restrictions only once the data zone is locked
+
+### Other
+
+- *(machine)* boot the H753 in the DCMI test only when its feature is on
+- *(machine)* record the esp32 and esp32s3 frame hashes after RAMCTRL's EPF
+- *(jit)* give jit::arm64 what the v7-M lift needs from a host backend
+- *(dev-k210)* pull the 16550 core UART1-3 wrap
+- *(dev-rp2350)* move the DW_apb_i2c controller out of rp.i2c
+- *(cpu-xtensa)* a self-checking program corpus and its known-failures ledger
+- *(cpu-arm)* build the MPU cache tests without cpu-arm-v8m
+- *(machine)* run the stm32h753 board tests under RSEMU_V7M_ENGINE too
+- *(cpu-arm)* keep the MPU's answer by span instead of walking the regions
+- *(cpu-arm)* let one v7-M advance chain 1024 blocks
+
 ## [0.0.26](https://github.com/KarpelesLab/rsemu/compare/v0.0.25...v0.0.26) - 2026-12-05
 
 ### Added
