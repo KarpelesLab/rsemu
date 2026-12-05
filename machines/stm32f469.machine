@@ -18,12 +18,14 @@
 # Sources: ST **RM0386** (reference manual for STM32F469xx/F479xx) — the
 # memory map (SRAM1 at 0x20000000, SRAM2 at 0x20028000, SRAM3 at 0x20030000,
 # the LTDC at 0x40016800, the DSI Host at 0x40016C00, SDRAM bank 1 at
-# 0xC0000000), the FMC and DSI Host chapters, the vector table (`LTDC` 88,
-# `LTDC_ER` 89, `DMA2D` 90, `DSI` 92) and the RCC chapter's
-# `APB2ENR.LTDCEN` (26) and `DSIEN` (27) and `AHB3ENR.FMCEN` (0); ST's
+# 0xC0000000, QUADSPI at 0xA0001000 and 0x90000000), the FMC, QUADSPI and
+# DSI Host chapters, the vector table (`LTDC` 88, `LTDC_ER` 89, `DMA2D` 90,
+# `QUADSPI` 91, `DSI` 92) and the RCC chapter's `APB2ENR.LTDCEN` (26) and
+# `DSIEN` (27) and `AHB3ENR.FMCEN` (0) and `QSPIEN` (1); ST's
 # **DS11189** (STM32F469xx datasheet) for the part's memories and `DEV_ID`;
 # ST's **UM1932** (the STM32F469I-DISCO user manual) for what the board
-# fits — the 128-Mbit 32-bit SDRAM on `SDNE0`, the DSI display module, the
+# fits — the 128-Mbit 32-bit SDRAM on `SDNE0`, the N25Q128A on QUADSPI, the
+# DSI display module, the
 # FT6x06 touch controller on I2C1 with its interrupt on PJ5; and the CMSIS
 # device header `stm32f469xx.h` (Apache-2.0) for every base address and bit,
 # checked against RM0386. The panel controller's facts are in
@@ -47,7 +49,10 @@
 #   **OTM8009A** (`orise.otm8009a`). The host shows the panel, not the LTDC.
 # * **The touch controller**, an FT6x06 on I2C1 with `INT` on PJ5.
 #
-# What is still absent: QUADSPI (and the N25Q128A behind it), SAI1 and its
+# * **QUADSPI** (`stm32.quadspi`) with a 16 MiB NOR flash on it, the
+#   N25Q128A's JEDEC ID, its window at 0x90000000.
+#
+# What is still absent: SAI1 and its
 # CS43L22, CAN, Ethernet, DCMI, the ADCs and the DAC; the panel's reset line
 # (PH7 on the board) drives nothing. The clock tree is the F427 board's
 # 168 MHz configuration, and the PLLSAI that makes the LTDC's clock and the
@@ -660,6 +665,29 @@ machine "stm32f469" {
     sdram1  = sdram
   }
 
+  # -- QUADSPI and the NOR flash on it --------------------------------------
+  #
+  # QUADSPI (`stm32.quadspi`, RM0386's QUADSPI chapter, the H7's block in the
+  # same words): indirect, status-polling and memory-mapped modes, its
+  # registers at `QSPI_R_BASE` 0xA0001000 and its window at 0x90000000, where
+  # a read is a real frame to the flash. UM1932 fits a Micron N25Q128A, 16
+  # MiB, on its chip select 0: here a `flash.spinor` answering with the
+  # N25Q128A's JEDEC ID (20h BAh 18h). The array comes from the optional
+  # `qspi` media slot and is erased (all ones) without it.
+  param qspi-bus = "qspi"
+  param qspi     = 16M
+
+  object quadspi "stm32.quadspi" { link = "transactional", bus = qspi-bus, window = qspi }
+  object qspiflash "flash.spinor" {
+    size         = qspi
+    bus          = qspi-bus
+    cs           = 0
+    manufacturer = 0x20
+    type         = 0xba
+    capacity     = 0x18
+    image        = "qspi?"
+  }
+
   # -- the display: LTDC, DSI Host and the panel ------------------------------
   #
   # The LTDC (`st.ltdc`, RM0386's LTDC chapter, the F429's block) composes its
@@ -823,6 +851,11 @@ machine "stm32f469" {
   map mem sdram-base size 256M = fmc.sdram1
   map mem apb2-base + ltdc-off size 0x400 = ltdc
   map mem apb2-base + dsi-off  size 0x800 = dsi
+
+  # QUADSPI: `QSPI_R_BASE`, and the flash at `QSPI_BASE`, which code may run
+  # out of.
+  map mem 0xa0001000 size 0x34 = quadspi
+  map mem 0x90000000 size qspi = quadspi.mem { perms = "r-x" }
 
   # -- the same map as a bus master sees it ----------------------------------
   #
@@ -1163,6 +1196,7 @@ machine "stm32f469" {
   wire ltdc.irq -> cpu.irq88       # LTDC
   wire ltdc.err -> cpu.irq89       # LTDC_ER
   wire dsi.irq  -> cpu.irq92       # DSI
+  wire quadspi.irq -> cpu.irq91    # QUADSPI
 
   # Their clocks, and the FMC's: `RCC_APB2ENR.LTDCEN` (26) and `DSIEN` (27),
   # `RCC_AHB3ENR.FMCEN` (0), and the `RSTR` bits at the same positions.
@@ -1172,6 +1206,8 @@ machine "stm32f469" {
   wire rcc.apb2rst27 -> dsi.reset
   wire rcc.ahb3en0   -> fmc.enable     # FMCEN
   wire rcc.ahb3rst0  -> fmc.reset
+  wire rcc.ahb3en1   -> quadspi.enable # QSPIEN
+  wire rcc.ahb3rst1  -> quadspi.reset
 
   # The OTG cores' global interrupts, Table 62 positions 67 (`OTG_FS`) and 77
   # (`OTG_HS`). The rest of their vectors are not driven: the wake-ups (42

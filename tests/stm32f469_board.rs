@@ -281,12 +281,23 @@ fn firmware(read_id: u32) -> Vec<u8> {
 }
 
 fn boot(image: &[u8], params: &[(&str, &str)]) -> (Machine, PanelScanout) {
+    boot_with_qspi(image, params, None)
+}
+
+fn boot_with_qspi(
+    image: &[u8],
+    params: &[(&str, &str)],
+    qspi: Option<&[u8]>,
+) -> (Machine, PanelScanout) {
     let entry = catalog::machine(BOARD).expect("this build ships the board");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
     for (name, value) in params {
         options = options.with_param(*name, (*value).to_string());
     }
     options.realize.media.insert("firmware", image.to_vec());
+    if let Some(bytes) = qspi {
+        options.realize.media.insert("qspi", bytes.to_vec());
+    }
     capture::install(&mut options).expect("the interception installs");
     let registry = catalog::registry().expect("a registry");
     let machine = rsemu::machine::build(entry.name, entry.source, &registry, &options)
@@ -380,5 +391,77 @@ fn the_snapshot_of_a_running_board_round_trips() {
     assert_eq!(
         restored.state_hash().expect("a hash"),
         m.state_hash().expect("a hash")
+    );
+}
+
+/// `RCC_AHB3ENR.QSPIEN`, bit 1; `QSPI_R_BASE` and `QSPI_BASE`.
+const QUADSPI: u32 = 0xa000_1000;
+const QSPI_WINDOW: u32 = 0x9000_0000;
+
+#[test]
+fn quadspi_reads_the_nor_flash_indirectly_and_memory_mapped() {
+    // `b .` at the reset vector: the test drives the registers itself.
+    let idle = {
+        let mut image = vec![0u8; 0x102];
+        image[0..4].copy_from_slice(&STACK.to_le_bytes());
+        image[4..8].copy_from_slice(&(ENTRY | 1).to_le_bytes());
+        image[0x100..0x102].copy_from_slice(&0xe7fe_u16.to_le_bytes());
+        image
+    };
+    let flash: Vec<u8> = (0..0x2000u32).map(|i| (i * 7 + 3) as u8).collect();
+    let (m, _panel) = boot_with_qspi(&idle, &[], Some(&flash));
+    let mem = m.space("mem").expect("the memory space");
+    let wr = |addr: u32, value: u32| {
+        mem.write(
+            u64::from(addr),
+            Width::U32,
+            u64::from(value),
+            MemAttrs::DEFAULT,
+        )
+        .expect("a register write");
+    };
+    let rd = |addr: u32, width: Width| {
+        mem.read(u64::from(addr), width, MemAttrs::DEFAULT)
+            .expect("a read")
+    };
+
+    // Gated until QSPIEN: the window decodes nothing.
+    assert!(
+        mem.read(u64::from(QSPI_WINDOW), Width::U32, MemAttrs::DEFAULT)
+            .is_err()
+    );
+    wr(RCC_AHB3ENR, 1 | (1 << 1));
+    wr(QUADSPI + 0x04, 23 << 16); // DCR.FSIZE: 2^24 bytes
+    wr(QUADSPI, 1); // CR.EN
+
+    // Indirect read of the JEDEC ID: 9Fh on one line, three data bytes. With
+    // no address the CCR write starts it.
+    wr(QUADSPI + 0x10, 2); // DLR
+    wr(QUADSPI + 0x14, (1 << 26) | (1 << 24) | (1 << 8) | 0x9f);
+    let id = rd(QUADSPI + 0x20, Width::U32);
+    assert_eq!(id & 0xff_ffff, 0x18_ba20, "the N25Q128A's 20h BAh 18h");
+    assert_ne!(rd(QUADSPI + 0x08, Width::U32) & (1 << 1), 0, "SR.TCF");
+    wr(QUADSPI + 0x0c, 0x1b); // FCR
+
+    // Memory-mapped: 0Bh fast read, 24-bit address, eight dummy clocks, all
+    // on one line.
+    wr(
+        QUADSPI + 0x14,
+        (3 << 26) | (1 << 24) | (8 << 18) | (2 << 12) | (1 << 10) | (1 << 8) | 0x0b,
+    );
+    let word = rd(QSPI_WINDOW + 0x1234, Width::U32);
+    let want = u32::from_le_bytes(flash[0x1234..0x1238].try_into().unwrap());
+    assert_eq!(word, u64::from(want));
+    assert_eq!(rd(QSPI_WINDOW + 0x10, Width::U8), u64::from(flash[0x10]));
+    // Past the array the part was given, the erased state.
+    assert_eq!(rd(QSPI_WINDOW + 0x10_0000, Width::U8), 0xff);
+    // Past FSIZE, a bus error.
+    assert!(
+        mem.read(
+            u64::from(QSPI_WINDOW) + (16 << 20),
+            Width::U8,
+            MemAttrs::DEFAULT
+        )
+        .is_err()
     );
 }

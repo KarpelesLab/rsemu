@@ -3153,13 +3153,17 @@ machine-stm32f427 = [
 # adds: IDCODE 0x434, 160 + 32 + 128 KiB of SRAM, every port of the TFBGA216
 # on the EXTI mux, 16 MiB of SDRAM on the FMC's SDNE0, the LTDC scanning out
 # of it, the DSI Host carrying its frames to an Orise OTM8009A 480x800 panel,
-# and an FT6x06 touch controller on I2C1. Adds no dependencies.
+# an FT6x06 touch controller on I2C1, and QUADSPI with a 16 MiB NOR flash
+# (the N25Q128A's JEDEC ID) at 0x90000000. Adds no dependencies.
 machine-stm32f469 = [
     "machine-stm32f427",
     "dev-stm32-ltdc",
     "dev-stm32-dsi",
     "dev-dsi-panel",
     "dev-ft6x06",
+    # QUADSPI at 0xA0001000/0x90000000, and the board's 16 MiB NOR on it.
+    "dev-stm32-quadspi",
+    "dev-flash-spinor",
 ]
 
 # The STM32U575 board (machines/stm32u575.machine plus the classes it names):
