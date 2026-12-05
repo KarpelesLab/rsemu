@@ -361,7 +361,7 @@ fn a_board_snapshot_resumes_into_the_same_state() {
 }
 
 /// The state hash after the two-hart program runs 2.03 ms.
-const TWO_HART_HASH: u64 = 0xd6c8_f49c_607e_215b;
+const TWO_HART_HASH: u64 = 0x2f4e_657f_b839_567b;
 
 #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
 #[test]

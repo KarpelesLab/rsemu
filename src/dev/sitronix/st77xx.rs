@@ -75,11 +75,32 @@
 //! `COLMOD` decides how an incoming stream is expanded into it (§8.2.33, and
 //! §6's data-colour-coding tables):
 //!
-//! | `COLMOD` | Stream | Into 18 bits |
+//! | `COLMOD & 07h` | Stream | Into 18 bits |
 //! | --- | --- | --- |
-//! | `55h` | 16-bit 5-6-5, two bytes MSB first | 5→6 and 5→6 by replicating the top bit |
-//! | `66h` | 18-bit, three bytes, low two bits ignored | straight through |
-//! | `53h` | 12-bit 4-4-4, three bytes per **two** pixels | 4→6 by replicating the top two bits |
+//! | `5` | 16-bit 5-6-5, two bytes MSB first | 5→6 and 5→6 by replicating the top bit |
+//! | `6` | 18-bit, three bytes, low two bits ignored | straight through |
+//! | `3` | 12-bit 4-4-4, three bytes per **two** pixels | 4→6 by replicating the top two bits |
+//!
+//! **Only `D2`–`D0` count.** ST7789VW §9.1.32 splits the byte in two: `D6`–`D4`
+//! are the *RGB interface* colour format and `D2`–`D0` the *control
+//! interface* one — the MCU bus, which is every interface this model has
+//! (8080 and both SPI framings). The datasheet's own data-colour-coding
+//! headings write the MCU formats as `3Ah = 03h`, `05h`, `06h` (§8.8), so a
+//! host that sends `05h` gets 5-6-5 pixels, as it does `55h`. The RGB bits are
+//! kept, as storage: `RDDCOLMOD` (`0Ch`, §9.1.7) reads them back with `D7`
+//! and `D3` as zero. The ST7735 and ST7735S have only `IFPF[2:0]` there
+//! (ST7735S §10.1.29/§10.1.33: `D7`–`D3` don't care, and `RDDCOLMOD` drives
+//! them as zero), so on that variant the upper bits are not kept at all.
+//!
+//! The codes outside the table are a decision. `111` is "16M truncated" on the
+//! ST7789 and "not used" on the ST7735; the ST7789's §8.8 gives it no
+//! data-colour-coding table of its own, and "truncated" says what it is — eight
+//! bits a channel, cut to the six frame memory holds — which is the 18-bit
+//! stream's wire shape exactly (three bytes, low two bits ignored). `000`,
+//! `001`, `010` and `100` are "no define and invalid" (§9.1.7); this model
+//! takes them, too, as three bytes a pixel, the power-on format (`06h` on both
+//! parts), rather than inventing a fourth shape. Both are recorded here because
+//! the datasheet does not decide them.
 //!
 //! Expanding those six bits to the eight [`Panel::read_row`] hands out
 //! replicates the high bits into the low ones — `0x3f` becomes `0xff` rather
@@ -113,11 +134,11 @@
 //! lines are ignored, and **pixel data uses all sixteen**, which changes the
 //! assembly per `COLMOD` (the datasheet's 16-bit data-colour-coding tables):
 //!
-//! | `COLMOD` | Strobes | `D[15:0]` |
+//! | `COLMOD & 07h` | Strobes | `D[15:0]` |
 //! | --- | --- | --- |
-//! | `55h` | one per pixel | `RRRRRGGG GGGBBBBB` |
-//! | `53h` | one per pixel | `xxxxRRRR GGGGBBBB` |
-//! | `66h` | three per **two** pixels | `R1 G1`, `B1 R2`, `G2 B2`, each channel in the top six bits of its byte |
+//! | `5` | one per pixel | `RRRRRGGG GGGBBBBB` |
+//! | `3` | one per pixel | `xxxxRRRR GGGGBBBB` |
+//! | `6`, and the rest | three per **two** pixels | `R1 G1`, `B1 R2`, `G2 B2`, each channel in the top six bits of its byte |
 //!
 //! Reads go the same way. `RDDID`, `RDDST` and `GSCAN` drive one byte per
 //! `RDX` strobe on `D[7:0]`, after the dummy read. `RAMRD`/`RDMEMC` drive the
@@ -343,6 +364,8 @@ pub const IDMON: u8 = 0x39;
 pub const COLMOD: u8 = 0x3a;
 /// Write memory continue (§8.2.34).
 pub const WRMEMC: u8 = 0x3c;
+/// Read display pixel format (ST7789VW §9.1.7).
+pub const RDDCOLMOD: u8 = 0x0c;
 /// Read memory continue (§8.2.35).
 pub const RDMEMC: u8 = 0x3e;
 /// Set tear scanline (§8.2.36).
@@ -392,12 +415,23 @@ pub const MADCTL_RGB: u8 = 1 << 3;
 /// `MADCTL` bit 2: horizontal refresh order. Not observable; recorded.
 pub const MADCTL_MH: u8 = 1 << 2;
 
-/// `COLMOD` 12-bit, 4-4-4 (§8.2.33).
+/// `COLMOD` 12-bit, 4-4-4 (§8.2.33). The MCU interface reads only the low
+/// three bits ([`COLMOD_MCU`]); this is the byte a driver usually sends.
 pub const COLMOD_12BIT: u8 = 0x53;
 /// `COLMOD` 16-bit, 5-6-5.
 pub const COLMOD_16BIT: u8 = 0x55;
 /// `COLMOD` 18-bit, 6-6-6.
 pub const COLMOD_18BIT: u8 = 0x66;
+/// `COLMOD`'s control-interface (MCU) format field, `D2`–`D0` (ST7789VW
+/// §9.1.32). `D6`–`D4` are the RGB interface's, which this model has not.
+pub const COLMOD_MCU: u8 = 0x07;
+/// `COLMOD` after a hardware reset: RGB-interface bits clear, 18-bit on the
+/// control interface (ST7789VW §9.1.7's default, `0000-0110`; ST7735S the same).
+pub const COLMOD_RESET: u8 = 0x06;
+
+/// The control-interface format codes, `COLMOD & 07h` (ST7789VW §9.1.32).
+const MCU_12BIT: u8 = COLMOD_12BIT & COLMOD_MCU;
+const MCU_16BIT: u8 = COLMOD_16BIT & COLMOD_MCU;
 
 // ---------------------------------------------------------------------------
 // Variants
@@ -560,7 +594,8 @@ pub struct Registers {
     pub row: (u16, u16),
     /// `36h`, whole.
     pub madctl: u8,
-    /// `3Ah`, whole.
+    /// `3Ah`: whole on an ST7789 (only `D2`–`D0` decide the pixel format;
+    /// `D6`–`D4` are storage), `IFPF[2:0]` alone on an ST7735.
     pub colmod: u8,
     /// `21h`/`20h`.
     pub inverted: bool,
@@ -609,10 +644,10 @@ impl Registers {
             column: (0, 0),
             row: (0, 0),
             madctl: 0,
-            // §8.2.33: the reset value is 18-bit for the parallel interface and
-            // 16-bit is what every SPI driver sets first; the datasheet's reset
-            // table gives 066h.
-            colmod: COLMOD_18BIT,
+            // ST7789VW §9.1.7/§9.1.32: 18-bit on the control interface and
+            // the RGB-interface field clear — `RDDCOLMOD` reads `06h` after a
+            // power-on or hardware reset. ST7735S §10.1.7 agrees.
+            colmod: COLMOD_RESET,
             inverted: false,
             display_on: false,
             // §8.2.12: the part comes up in sleep-in mode.
@@ -1194,11 +1229,19 @@ impl Shared {
         let mut visible = true;
         match cmd {
             NOP => visible = false,
-            SWRESET => self.software_reset(state),
+            SWRESET => self.software_reset(state, false),
             RDDID => {
                 // §9.1: a dummy clock first, then the three bytes.
                 state.out.push(0x00);
                 state.out.extend_from_slice(&self.id);
+                visible = false;
+            }
+            RDDCOLMOD => {
+                // ST7789VW §9.1.7: a dummy, then `0 D6 D5 D4 0 D2 D1 D0` — both
+                // fields, `D7` and `D3` as zero. The ST7735 keeps only `D2`–`D0`
+                // ([`Shared::parameter`]), so the same mask serves it.
+                state.out.push(0x00);
+                state.out.push(state.regs.colmod & 0x77);
                 visible = false;
             }
             RDDST => {
@@ -1305,7 +1348,14 @@ impl Shared {
                 state.regs.madctl = byte;
                 state.generation = state.generation.wrapping_add(1);
             }
-            COLMOD if index == 0 => state.regs.colmod = byte,
+            // ST7735S §10.1.29: only `IFPF[2:0]` exists there; the ST7789
+            // keeps the RGB-interface field too (ST7789VW §9.1.32).
+            COLMOD if index == 0 => {
+                state.regs.colmod = match self.variant {
+                    Variant::St7735 => byte & COLMOD_MCU,
+                    _ => byte,
+                };
+            }
             // §8.2.25: PSL[15:0], PEL[15:0].
             PTLAR => {
                 let area = &mut state.regs.partial_area;
@@ -1389,8 +1439,17 @@ impl Shared {
     /// §8.2.2 says a software reset does not change frame memory, and the
     /// datasheet's own initialisation flow clears the screen afterwards
     /// precisely because of that.
-    fn software_reset(&self, state: &mut State) {
+    ///
+    /// `hardware` is `RESX` or a machine reset rather than `SWRESET`. The one
+    /// register that tells them apart is `COLMOD`: ST7789VW §9.1.7/§9.1.32 and
+    /// ST7735S §10.1.7 give it "no change" across a software reset and `06h`
+    /// after a hardware one.
+    fn software_reset(&self, state: &mut State, hardware: bool) {
+        let colmod = state.regs.colmod;
         state.regs = reset_registers(self.mem_width, self.mem_height);
+        if !hardware {
+            state.regs.colmod = colmod;
+        }
         // Back in sleep, with the output off: the scan stops where it is.
         state.te = None;
         state.scan.te = None;
@@ -1488,10 +1547,10 @@ impl Shared {
 
     /// One byte of a pixel stream.
     fn write_pixel_byte(&self, state: &mut State, byte: u8) {
-        let want = match state.regs.colmod & 0x77 {
-            COLMOD_16BIT => 2,
-            COLMOD_12BIT => 3,
-            // 18-bit, and anything the datasheet does not define: three bytes.
+        let want = match state.regs.colmod & COLMOD_MCU {
+            MCU_16BIT => 2,
+            // 12-bit (two pixels in three), 18-bit, 16M truncated, and the
+            // undefined codes (the module docs): three bytes.
             _ => 3,
         };
         state.pixel[state.pixel_len as usize] = byte;
@@ -1501,8 +1560,8 @@ impl Shared {
         }
         let bytes = state.pixel;
         state.pixel_len = 0;
-        match state.regs.colmod & 0x77 {
-            COLMOD_16BIT => {
+        match state.regs.colmod & COLMOD_MCU {
+            MCU_16BIT => {
                 // §6: RRRRRGGG GGGBBBBB, MSB first. 5→6 replicates the top bit.
                 let v = (u16::from(bytes[0]) << 8) | u16::from(bytes[1]);
                 let r = ((v >> 11) & 0x1f) as u8;
@@ -1510,7 +1569,7 @@ impl Shared {
                 let b = (v & 0x1f) as u8;
                 self.store(state, [(r << 1) | (r >> 4), g, (b << 1) | (b >> 4)]);
             }
-            COLMOD_12BIT => {
+            MCU_12BIT => {
                 // §6: three bytes carry *two* pixels — RRRRGGGG BBBBRRRR
                 // GGGGBBBB. 4→6 replicates the top two bits.
                 let widen = |v: u8| -> u8 { (v << 2) | (v >> 2) };
@@ -1537,8 +1596,8 @@ impl Shared {
     /// One pixel-data strobe on the sixteen-bit parallel bus (the module docs'
     /// table).
     fn write_pixel_word(&self, state: &mut State, data: u16) {
-        match state.regs.colmod & 0x77 {
-            COLMOD_16BIT => {
+        match state.regs.colmod & COLMOD_MCU {
+            MCU_16BIT => {
                 // A whole 5-6-5 pixel; a byte half-gathered by an earlier
                 // byte strobe is abandoned, as the next pixel boundary would.
                 state.pixel_len = 0;
@@ -1547,7 +1606,7 @@ impl Shared {
                 let b = (data & 0x1f) as u8;
                 self.store(state, [(r << 1) | (r >> 4), g, (b << 1) | (b >> 4)]);
             }
-            COLMOD_12BIT => {
+            MCU_12BIT => {
                 state.pixel_len = 0;
                 let widen = |v: u16| -> u8 {
                     let v = (v & 0xf) as u8;
@@ -2059,7 +2118,7 @@ impl WireSink for ControlSink {
                 // does. Modelled on the falling edge, which is when a board's
                 // power-on circuit and a driver's GPIO pulse both do it.
                 if was.is_high() && level.is_low() {
-                    self.shared.software_reset(&mut state);
+                    self.shared.software_reset(&mut state, true);
                 }
                 self.shared.after_command(state);
             }
@@ -2084,7 +2143,7 @@ impl Device for St77xx {
     fn reset(&self, _kind: ResetKind) {
         {
             let mut state = self.shared.state.lock();
-            self.shared.software_reset(&mut state);
+            self.shared.software_reset(&mut state, true);
             state.cmd = NOP;
             state.param = 0;
             // Frame memory survives, for the reason §8.2.2 gives. The scan's

@@ -314,6 +314,162 @@ fn a_12_bit_stream_carries_two_pixels_in_three_bytes() {
     assert_eq!(dev.memory_pixel(1, 0), Some([0x3f, 0x00, 0x00]));
 }
 
+/// Two 5-6-5 pixels, red then blue, after `COLMOD = colmod`, fed through the
+/// command interpreter one byte at a time.
+fn two_565_pixels(dev: &St77xx, colmod: u8) {
+    wake(dev);
+    send(dev, COLMOD, &[colmod]);
+    window(dev, (0, 1), (0, 0));
+    cmd(dev, RAMWR);
+    for byte in rgb565(0x1f, 0, 0).into_iter().chain(rgb565(0, 0, 0x1f)) {
+        arg(dev, byte);
+    }
+}
+
+#[test]
+fn colmod_05h_is_16_bit_on_both_spi_framings() {
+    // ST7789VW §9.1.32: D2-D0 are the control-interface format, and SPI is a
+    // control interface; §8.8's headings write it `3Ah = 05h`. The Trezor
+    // Safe 5 sends exactly that.
+    let four = build(&[("interface", Value::from("spi4"))]);
+    let slave = four.spi_slave();
+    four.set_dc(Level::Low);
+    exchange(&*slave, u32::from(SLPOUT));
+    exchange(&*slave, u32::from(COLMOD));
+    four.set_dc(Level::High);
+    exchange(&*slave, 0x05);
+    four.set_dc(Level::Low);
+    exchange(&*slave, u32::from(RAMWR));
+    four.set_dc(Level::High);
+    for byte in rgb565(0x1f, 0, 0).into_iter().chain(rgb565(0, 0, 0x1f)) {
+        exchange(&*slave, u32::from(byte));
+    }
+    assert_eq!(four.memory_pixel(0, 0), Some([0x3f, 0, 0]));
+    assert_eq!(four.memory_pixel(1, 0), Some([0, 0, 0x3f]));
+    assert_eq!(four.in_progress(), (RAMWR, 4), "two bytes a pixel");
+
+    let three = build(&[("interface", Value::from("spi3"))]);
+    let slave = three.spi_slave();
+    exchange(&*slave, u32::from(COLMOD));
+    exchange(&*slave, 0x100 | 0x05);
+    exchange(&*slave, u32::from(RAMWR));
+    for byte in rgb565(0, 0x3f, 0)
+        .into_iter()
+        .chain(rgb565(0x1f, 0x3f, 0x1f))
+    {
+        exchange(&*slave, 0x100 | u32::from(byte));
+    }
+    assert_eq!(three.memory_pixel(0, 0), Some([0, 0x3f, 0]));
+    assert_eq!(three.memory_pixel(1, 0), Some([0x3f, 0x3f, 0x3f]));
+}
+
+#[test]
+fn only_d2_d0_pick_the_pixel_format() {
+    // The RGB-interface field is storage: `05h`, `55h`, `35h` and `D5h` are all
+    // 16-bit on the MCU interface…
+    for colmod in [0x05, 0x55, 0x35, 0xd5] {
+        let dev = tft();
+        two_565_pixels(&dev, colmod);
+        assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]), "{colmod:#04x}");
+        assert_eq!(dev.memory_pixel(1, 0), Some([0, 0, 0x3f]), "{colmod:#04x}");
+    }
+    // …and `56h` (RGB 16-bit, MCU 18-bit) is three bytes a pixel.
+    let dev = tft();
+    wake(&dev);
+    send(&dev, COLMOD, &[0x56]);
+    window(&dev, (0, 1), (0, 0));
+    cmd(&dev, RAMWR);
+    for byte in [0xfc, 0x80, 0x04] {
+        arg(&dev, byte);
+    }
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0x20, 0x01]));
+    assert_eq!(dev.in_progress(), (RAMWR, 3));
+}
+
+#[test]
+fn the_12_18_and_truncated_codes_and_the_undefined_ones() {
+    // `03h`: 4-4-4, two pixels in three bytes.
+    let dev = tft();
+    wake(&dev);
+    send(&dev, COLMOD, &[0x03]);
+    window(&dev, (0, 1), (0, 0));
+    cmd(&dev, RAMWR);
+    for byte in [0xf0, 0x0f, 0x00] {
+        arg(&dev, byte);
+    }
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0x00, 0x00]));
+    assert_eq!(dev.memory_pixel(1, 0), Some([0x3f, 0x00, 0x00]));
+    // `06h` (18-bit), `07h` (16M truncated: eight bits a channel cut to six)
+    // and the undefined `00h`/`01h`/`02h`/`04h`: three bytes, low two bits
+    // dropped — the module docs record why the last five are decided so.
+    for colmod in [0x06, 0x07, 0x00, 0x01, 0x02, 0x04, 0x60] {
+        let dev = tft();
+        wake(&dev);
+        send(&dev, COLMOD, &[colmod]);
+        window(&dev, (0, 1), (0, 0));
+        cmd(&dev, RAMWR);
+        for byte in [0xfc, 0x80, 0x07, 0x03, 0x7f, 0xff] {
+            arg(&dev, byte);
+        }
+        assert_eq!(
+            dev.memory_pixel(0, 0),
+            Some([0x3f, 0x20, 0x01]),
+            "{colmod:#04x}"
+        );
+        assert_eq!(
+            dev.memory_pixel(1, 0),
+            Some([0x00, 0x1f, 0x3f]),
+            "{colmod:#04x}"
+        );
+    }
+}
+
+/// `RDDCOLMOD`'s answer after the dummy clock (ST7789VW §9.1.7).
+fn rddcolmod(dev: &St77xx) -> u8 {
+    cmd(dev, RDDCOLMOD);
+    assert_eq!(dev.read_byte(), 0x00, "the dummy clock");
+    dev.read_byte()
+}
+
+#[test]
+fn rddcolmod_reads_back_both_fields() {
+    let dev = tft();
+    // §9.1.7: `0000-0110` after a power-on.
+    assert_eq!(rddcolmod(&dev), COLMOD_RESET);
+    // Both fields read back, `D7` and `D3` as zero.
+    send(&dev, COLMOD, &[0x53]);
+    assert_eq!(rddcolmod(&dev), 0x53);
+    send(&dev, COLMOD, &[0xff]);
+    assert_eq!(rddcolmod(&dev), 0x77);
+    send(&dev, COLMOD, &[0x65]);
+    assert_eq!(rddcolmod(&dev), 0x65);
+    // §9.1.32's default table: "no change" across `SWRESET`…
+    cmd(&dev, SWRESET);
+    assert_eq!(rddcolmod(&dev), 0x65);
+    // …and `06h` again after `RESX`, or a machine reset.
+    let sink = Device::sink(&dev, pin::RES, &[]).expect("the part has a RESX pin");
+    sink.sink
+        .set_level(WireId::new(1), pin::RES_LINE, Level::High);
+    sink.sink
+        .set_level(WireId::new(1), pin::RES_LINE, Level::Low);
+    assert_eq!(rddcolmod(&dev), COLMOD_RESET);
+    send(&dev, COLMOD, &[0x55]);
+    Device::reset(&dev, ResetKind::Cold);
+    assert_eq!(rddcolmod(&dev), COLMOD_RESET);
+
+    // The ST7735S has only `IFPF[2:0]` (§10.1.29), and `RDDCOLMOD` drives the
+    // rest as zero (§10.1.7). Its 16-bit code is the same `5`.
+    let small = build(&[("variant", Value::from("st7735"))]);
+    assert_eq!(rddcolmod(&small), COLMOD_RESET);
+    send(&small, COLMOD, &[0x55]);
+    assert_eq!(rddcolmod(&small), 0x05);
+    assert_eq!(small.registers().colmod, 0x05);
+    let small = build(&[("variant", Value::from("st7735"))]);
+    two_565_pixels(&small, 0x05);
+    assert_eq!(small.memory_pixel(0, 0), Some([0x3f, 0, 0]));
+    assert_eq!(small.memory_pixel(1, 0), Some([0, 0, 0x3f]));
+}
+
 // ---------------------------------------------------------------------------
 // Output modes
 // ---------------------------------------------------------------------------
@@ -930,6 +1086,58 @@ fn sixteen_bit_12_and_18_bit_pixels_assemble_per_colmod() {
     }
     assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]));
     assert_eq!(dev.memory_pixel(1, 0), Some([0x3f, 0x20, 0x01]));
+}
+
+#[test]
+fn colmod_05h_is_16_bit_on_both_8080_buses() {
+    // ST7789VW §9.1.32 / §8.8.3 and §8.8.10: `3Ah = 05h` is the 16-bit format
+    // on the eight- and sixteen-bit MCU buses — what the Trezor Safe 5 sends.
+    let dev = parallel(16);
+    pinit(&dev, 0x05, (0, 1), (0, 0));
+    pcmd(&dev, RAMWR);
+    for (r, g, b) in [(0x1f, 0, 0), (0, 0, 0x1f)] {
+        let word = u16::from_be_bytes(rgb565(r, g, b));
+        store(&dev, DCX, &word.to_le_bytes());
+    }
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]));
+    assert_eq!(dev.memory_pixel(1, 0), Some([0, 0, 0x3f]));
+    assert_eq!(dev.in_progress(), (RAMWR, 2), "one strobe a pixel");
+
+    let dev = parallel(8);
+    pinit(&dev, 0x05, (0, 1), (0, 0));
+    pcmd(&dev, RAMWR);
+    for byte in rgb565(0x1f, 0, 0).into_iter().chain(rgb565(0, 0, 0x1f)) {
+        parg(&dev, byte);
+    }
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]));
+    assert_eq!(dev.memory_pixel(1, 0), Some([0, 0, 0x3f]));
+
+    // `03h` on the sixteen-bit bus is 4-4-4, one strobe a pixel.
+    let dev = parallel(16);
+    pinit(&dev, 0x03, (0, 0), (0, 0));
+    pcmd(&dev, RAMWR);
+    store(&dev, DCX, &0x0f80u16.to_le_bytes());
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0x22, 0]));
+}
+
+#[test]
+fn rddcolmod_reads_back_over_the_parallel_bus() {
+    for bits in [8u32, 16] {
+        let dev = parallel(bits);
+        psend(&dev, COLMOD, &[0x65]);
+        pcmd(&dev, RDDCOLMOD);
+        let len = (bits / 8) as usize;
+        let at = data_at(&dev);
+        // A debugger read moves nothing.
+        assert_eq!(load(&dev, at, len, MemAttrs::DEBUG), 0x00);
+        assert_eq!(load(&dev, at, len, MemAttrs::DEBUG), 0x00);
+        assert_eq!(load(&dev, at, len, MemAttrs::DEFAULT), 0x00, "dummy");
+        assert_eq!(
+            load(&dev, at, len, MemAttrs::DEFAULT),
+            0x65,
+            "{bits}-bit bus"
+        );
+    }
 }
 
 #[test]
