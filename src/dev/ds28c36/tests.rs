@@ -754,8 +754,9 @@ fn generate_key_pair_writes_a_matching_public_key_and_locks_the_private() {
     let peer = EcdsaPublicKey::from_sec1(&sec1).unwrap();
     assert!(host.diffie_hellman(&peer).is_ok());
     assert_eq!(dev.protection(PAGE_PRIVKEY_A), Some(PROT_WP));
+    // The lock keeps a plain write off the private key…
     assert_eq!(
-        status(&dev, &bus, OP_GENERATE_KEY, &[0x40]),
+        write_memory(&dev, &bus, PAGE_PRIVKEY_A, &[1; 32]),
         RESULT_PROTECTED
     );
     // Key pairs other than A are not modelled.
@@ -763,6 +764,42 @@ fn generate_key_pair_writes_a_matching_public_key_and_locks_the_private() {
         status(&dev, &bus, OP_GENERATE_KEY, &[0x41]),
         RESULT_BAD_PARAM
     );
+}
+
+#[test]
+fn provisioning_cut_off_before_the_lockdown_can_be_redone() {
+    // Spec §6.2: "Everything before step 10 can be redone with new values.
+    // After it, the state is permanent." Step 4 is `CB(0x40)`, lock bit set,
+    // so a part that lost power after it must take a second `CB(0x40)`.
+    let (dev, bus) = blank();
+    assert_eq!(write_memory(&dev, &bus, 26, &[0xbb; 32]), RESULT_OK);
+    assert_eq!(status(&dev, &bus, OP_GENERATE_KEY, &[0x40]), RESULT_OK);
+    let first = dev.page(PAGE_PRIVKEY_A).unwrap();
+    assert_eq!(write_memory(&dev, &bus, 23, &[0; 32]), RESULT_OK);
+    // Power lost mid-setup; the next boot starts §6.2 again.
+    dev.reset(ResetKind::Cold);
+    let _ = read_memory(&dev, &bus, PAGE_ROM_OPTIONS);
+    assert_eq!(write_memory(&dev, &bus, 26, &[0xbc; 32]), RESULT_OK);
+    // Not the first run's key: a run that drew differently since.
+    write_buffer(&bus, &[0; 32]);
+    let _ = call(&dev, &bus, OP_ENCRYPTED_READ, &[0], 42);
+    assert_eq!(status(&dev, &bus, OP_GENERATE_KEY, &[0x40]), RESULT_OK);
+    let second = dev.page(PAGE_PRIVKEY_A).unwrap();
+    assert_ne!(second, first, "a new key pair A");
+    let public = xy(&EcdsaPrivateKey::from_bytes(&second).unwrap());
+    assert_eq!(read_memory(&dev, &bus, 16), array32(&public[..32]));
+    assert_eq!(read_memory(&dev, &bus, 17), array32(&public[32..]));
+
+    // Step 10 sets WP on page 16; from there the key pair is permanent.
+    assert_eq!(
+        status(&dev, &bus, OP_SET_PROTECTION, &[PAGE_PUBKEY_A, PROT_WP]),
+        RESULT_OK
+    );
+    assert_eq!(
+        status(&dev, &bus, OP_GENERATE_KEY, &[0x40]),
+        RESULT_PROTECTED
+    );
+    assert_eq!(dev.page(PAGE_PRIVKEY_A), Some(second));
 }
 
 // ---------------------------------------------------------------------------

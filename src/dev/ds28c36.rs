@@ -1183,8 +1183,12 @@ impl Shared {
         if param & !0x40 != 0 {
             return fail(RESULT_BAD_PARAM);
         }
-        let targets = [PAGE_PRIVKEY_A, PAGE_PUBKEY_A, PAGE_PUBKEY_A + 1];
-        if targets
+        // Only the public key's protection refuses a new pair. §6.2 says
+        // provisioning "can be redone with new values" until step 10, and its
+        // step 4 is this command with the lock bit set, so the lock this model
+        // puts on page 22 cannot be what stops a second one; step 10's WP on
+        // page 16 is where the spec says the pair becomes permanent.
+        if [PAGE_PUBKEY_A, PAGE_PUBKEY_A + 1]
             .iter()
             .any(|p| state.protection[usize::from(*p)] & PROT_WP != 0)
         {
@@ -1203,7 +1207,8 @@ impl Shared {
         if lock {
             // Which pages the lock bit protects is open (§4.4). The private key
             // page is the one the host never protects itself, so that is the
-            // one this model locks; the host sets WP on page 16 on its own.
+            // one this model locks against a plain write; the host sets WP on
+            // page 16 on its own. It does not refuse a regeneration (above).
             state.protection[usize::from(PAGE_PRIVKEY_A)] |= PROT_WP;
         }
         fail(RESULT_OK)
