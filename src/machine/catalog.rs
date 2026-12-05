@@ -1593,6 +1593,8 @@ pub fn registry() -> Result<Registry> {
     crate::cpu::m68k::register(&mut reg)?;
     #[cfg(feature = "cpu-mips")]
     crate::cpu::mips::register(&mut reg)?;
+    #[cfg(feature = "cpu-xtensa")]
+    crate::cpu::xtensa::register(&mut reg)?;
     #[cfg(feature = "cpu-sh4a")]
     crate::cpu::sh4a::register(&mut reg)?;
     #[cfg(feature = "cpu-riscv")]
@@ -1831,6 +1833,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::cpu::m68k::bind(&mut b)?;
     #[cfg(feature = "cpu-mips")]
     crate::cpu::mips::bind(&mut b)?;
+    #[cfg(feature = "cpu-xtensa")]
+    crate::cpu::xtensa::bind(&mut b)?;
     #[cfg(feature = "cpu-sh4a")]
     crate::cpu::sh4a::bind(&mut b)?;
     #[cfg(feature = "cpu-riscv")]
@@ -2082,6 +2086,8 @@ pub fn classes() -> ClassTable {
     table.insert(crate::cpu::m68k::schema());
     #[cfg(feature = "cpu-mips")]
     table.insert(crate::cpu::mips::schema());
+    #[cfg(feature = "cpu-xtensa")]
+    table.insert(crate::cpu::xtensa::schema());
     #[cfg(feature = "cpu-sh4a")]
     table.insert(crate::cpu::sh4a::schema());
     #[cfg(feature = "cpu-riscv")]

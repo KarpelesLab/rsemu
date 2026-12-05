@@ -19,7 +19,7 @@
 //! | `m68k` | `cpu-m68k` | MC68000 interpreter with a modelled prefetch queue, exceptions, disassembler; 68010, 68020 and 68EC020 as models of it |
 //! | `spc700` | `cpu-spc700` | Sony SPC700 (SNES audio CPU) interpreter, every opcode, bus-trace exact against `SingleStepTests/spc700`, disassembler |
 //! | `mips` | `cpu-mips` | MIPS I / R3000A interpreter: branch and load delay slots, CP0, the 64-entry TLB, disassembler |
-//! | `xtensa` | `cpu-xtensa` | Xtensa LX6/LX7 (ESP32, ESP32-S3) instruction table and disassembler; the interpreter follows |
+//! | `xtensa` | `cpu-xtensa` | Xtensa LX6/LX7 interpreter in the ESP32 and ESP32-S3 configurations: register windows, seven interrupt levels, loops, MAC16, disassembler |
 //! | `sh4a` | `cpu-sh4a` | Renesas SH-4A interpreter: banked registers, delay slots, exceptions and interrupts, software-IEEE FPU, UTLB/ITLB/PMB MMU, disassembler |
 
 //! | `arm::a64` | `cpu-arm-a64` | AArch64 A64 interpreter: EL0/EL1, the VBAR_EL1 vector table, the VMSAv8-64 MMU, scalar floating point in software IEEE-754, `FEAT_LSE`/`FEAT_CRC32`/`FEAT_FP` as instance properties |

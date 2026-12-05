@@ -4614,11 +4614,19 @@ cpu-mips = []
 # Adds no dependencies.
 machine-mips-mini = ["cpu-mips"]
 
-# The Xtensa core (src/cpu/xtensa), first step: the Xtensa LX6/LX7 instruction
-# set described once -- the core ISA in its 24- and 16-bit encodings and every
-# option the ESP32 and ESP32-S3 were generated with, each row gated by the
-# option it needs -- and the disassembler generated from that table. The
-# interpreter follows. Adds no dependencies and is `no_std + alloc`.
+# The Xtensa core (src/cpu/xtensa): a Cadence/Tensilica Xtensa LX6/LX7
+# interpreter in the ESP32 and ESP32-S3 configurations -- the core ISA in its
+# 24- and 16-bit encodings, the windowed register file (64 registers,
+# CALL4/8/12, ENTRY, RETW, the overflow and underflow exceptions), zero-
+# overhead loops, the XEA2 exception architecture with seven interrupt levels,
+# the NMI, EPC/EPS/EXCSAVE per level and VECBASE, CCOUNT with three CCOMPARE
+# timers, MUL16/MUL32/DIV32, MAC16, the Boolean registers, region protection,
+# and S32C1I. The floating-point coprocessor is not here yet: its instructions
+# raise IllegalInstructionCause.
+# Which part is a construction property (`variant = "esp32"` or `"esp32s3"`),
+# not a build flag. Ships a disassembler generated from the same instruction
+# table and the syscall/breakpoint/fault exit seam. Adds no dependencies and
+# is `no_std + alloc`.
 cpu-xtensa = []
 
 # The Renesas SH-4A core (src/cpu/sh4a): a 32-bit SuperH interpreter of the
