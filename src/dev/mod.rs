@@ -317,6 +317,10 @@ pub mod rp2;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-k210")))]
 pub mod k210;
 
+/// The Synopsys `DW_apb_i2c` controller both of those chips carry.
+#[cfg(any(feature = "dev-rp2350", feature = "dev-k210"))]
+pub(crate) mod dw_apb_i2c;
+
 #[cfg(feature = "dev-nrf52")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nrf52")))]
 pub mod nrf52;

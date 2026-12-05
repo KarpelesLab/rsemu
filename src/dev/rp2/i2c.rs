@@ -6,6 +6,10 @@
 //! holds the bus instead of ending the transfer** — a STOP happens only
 //! where a command asks for one. This is that block as a master on
 //! [`crate::bus::i2c`], behind the bus interposer the UARTs and SPIs share.
+//! The controller itself is `dev::dw_apb_i2c`, which the K210's
+//! `k210.i2c` shares; this module is the RP2350 around it — the
+//! interposer, the pins and the `RESETS` line — and the reference
+//! description of how the controller behaves.
 //!
 //! # The command FIFO (§12.2.7)
 //!
@@ -333,30 +337,26 @@
 //! consulted.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Deref;
 
-use crate::bus::i2c::{
-    Ack, Address, BYTE_HALF_PERIODS, Direction, GENERAL_CALL, I2cBus, START_HALF_PERIODS,
-    STOP_HALF_PERIODS, Transaction, buses,
-};
-use crate::core::device::{
-    Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin,
-};
+use crate::bus::i2c::{I2cBus, buses};
+use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
-use crate::core::sched::{LazyHandle, LazyLink};
+use crate::core::sched::LazyHandle;
 use crate::core::space::{MemAttrs, MemResult, Region, RegionRef};
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
-use crate::dev::rp2::pins::{FUNCSEL_I2C, PIN_BANK, PinBank, PinClient, PinFunction, table};
-use crate::core::wire::{Level, WireId, WireSource};
+use crate::core::state::{ChunkReader, ChunkWriter};
+use crate::core::sync::{LockRank, Mutex, Ordering};
+use crate::core::wire::{WireId, WireSource};
+use crate::dev::dw_apb_i2c::{self as dw, Config, Engine};
 use crate::dev::rp2::alias::{AliasOp, Aliased, BLOCK_BYTES, RegBlock};
+use crate::dev::rp2::pins::{FUNCSEL_I2C, PIN_BANK, PinBank, PinClient, PinFunction, table};
 use crate::dev::rp2::resetin::{self, ResetInput, Resettable};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 use crate::machine::{BindCtx, Instance};
@@ -385,1893 +385,37 @@ pub const TX_DREQ_PIN: &str = "tx-dreq";
 /// `IC_DMA_RDLR`.
 pub const RX_DREQ_PIN: &str = "rx-dreq";
 
-const IC_CON: u64 = 0x00;
-const IC_TAR: u64 = 0x04;
-const IC_SAR: u64 = 0x08;
-const IC_DATA_CMD: u64 = 0x10;
-const IC_SS_SCL_HCNT: u64 = 0x14;
-const IC_SS_SCL_LCNT: u64 = 0x18;
-const IC_FS_SCL_HCNT: u64 = 0x1c;
-const IC_FS_SCL_LCNT: u64 = 0x20;
-const IC_INTR_STAT: u64 = 0x2c;
-const IC_INTR_MASK: u64 = 0x30;
-const IC_RAW_INTR_STAT: u64 = 0x34;
-const IC_RX_TL: u64 = 0x38;
-const IC_TX_TL: u64 = 0x3c;
-const IC_CLR_INTR: u64 = 0x40;
-const IC_CLR_RX_UNDER: u64 = 0x44;
-const IC_CLR_RX_OVER: u64 = 0x48;
-const IC_CLR_TX_OVER: u64 = 0x4c;
-const IC_CLR_RD_REQ: u64 = 0x50;
-const IC_CLR_TX_ABRT: u64 = 0x54;
-const IC_CLR_RX_DONE: u64 = 0x58;
-const IC_CLR_ACTIVITY: u64 = 0x5c;
-const IC_CLR_STOP_DET: u64 = 0x60;
-const IC_CLR_START_DET: u64 = 0x64;
-const IC_CLR_GEN_CALL: u64 = 0x68;
-const IC_ENABLE: u64 = 0x6c;
-const IC_STATUS: u64 = 0x70;
-const IC_TXFLR: u64 = 0x74;
-const IC_RXFLR: u64 = 0x78;
-const IC_SDA_HOLD: u64 = 0x7c;
-const IC_TX_ABRT_SOURCE: u64 = 0x80;
-const IC_SLV_DATA_NACK_ONLY: u64 = 0x84;
-const IC_DMA_CR: u64 = 0x88;
-const IC_DMA_TDLR: u64 = 0x8c;
-const IC_DMA_RDLR: u64 = 0x90;
-const IC_SDA_SETUP: u64 = 0x94;
-const IC_ACK_GENERAL_CALL: u64 = 0x98;
-const IC_ENABLE_STATUS: u64 = 0x9c;
-const IC_FS_SPKLEN: u64 = 0xa0;
-const IC_CLR_RESTART_DET: u64 = 0xa8;
-const IC_COMP_VERSION: u64 = 0xf8;
-const IC_COMP_TYPE: u64 = 0xfc;
-
-const CON_MASTER_MODE: u32 = 1 << 0;
-const CON_SPEED_SHIFT: u32 = 1;
-const CON_10BITADDR_SLAVE: u32 = 1 << 3;
-const CON_10BITADDR_MASTER: u32 = 1 << 4;
-const CON_RESTART_EN: u32 = 1 << 5;
-const CON_SLAVE_DISABLE: u32 = 1 << 6;
-const CON_STOP_DET_IFADDRESSED: u32 = 1 << 7;
-const CON_RX_FIFO_FULL_HLD: u32 = 1 << 9;
-const CON_TX_EMPTY_CTRL: u32 = 1 << 8;
-/// `IC_CON`'s writable bits; `STOP_DET_IF_MASTER_ACTIVE` is read-only zero.
-const CON_MASK: u32 = 0x3ff;
-const CON_RESET: u32 = 0x65;
-/// `IC_CON.SPEED`: this configuration's `IC_MAX_SPEED_MODE`, fast (§12.2.2),
-/// which hardware writes in place of 0 or of high speed.
-const CON_SPEED_MASK: u32 = 3 << CON_SPEED_SHIFT;
-const CON_SPEED_FAST: u32 = 2 << CON_SPEED_SHIFT;
-/// The least `*_HCNT` and `*_LCNT` hold: a smaller write becomes this.
-const HCNT_MIN: u32 = 6;
-const LCNT_MIN: u32 = 8;
-
-const TAR_GC_OR_START: u32 = 1 << 10;
-const TAR_SPECIAL: u32 = 1 << 11;
-
-const CMD_READ: u16 = 1 << 8;
-const CMD_STOP: u16 = 1 << 9;
-const CMD_RESTART: u16 = 1 << 10;
-/// `IC_DATA_CMD.FIRST_DATA_BYTE`, on the read side.
-const DATA_FIRST: u16 = 1 << 11;
-
-const INT_RX_UNDER: u32 = 1 << 0;
-const INT_RX_OVER: u32 = 1 << 1;
-const INT_RX_FULL: u32 = 1 << 2;
-const INT_TX_OVER: u32 = 1 << 3;
-const INT_TX_EMPTY: u32 = 1 << 4;
-const INT_RD_REQ: u32 = 1 << 5;
-const INT_TX_ABRT: u32 = 1 << 6;
-const INT_RX_DONE: u32 = 1 << 7;
-const INT_ACTIVITY: u32 = 1 << 8;
-const INT_STOP_DET: u32 = 1 << 9;
-const INT_START_DET: u32 = 1 << 10;
-const INT_GEN_CALL: u32 = 1 << 11;
-const INT_RESTART_DET: u32 = 1 << 12;
-const INT_MASK: u32 = 0x1fff;
-/// The bits that latch until software clears them; `RX_FULL` and `TX_EMPTY`
-/// are levels.
-const INT_LATCHED: u32 = INT_MASK & !(INT_RX_FULL | INT_TX_EMPTY);
-/// What `ic_en` falling clears — once the block, disabled, has gone idle
-/// (`IC_RAW_INTR_STAT`: each of these "keeps its level until the master or
-/// slave state machines go into idle"; `GEN_CALL` "stays set until ...
-/// disabling").
-const INT_CLEARED_BY_DISABLE: u32 =
-    INT_RX_UNDER | INT_RX_OVER | INT_TX_OVER | INT_ACTIVITY | INT_GEN_CALL;
-const INTR_MASK_RESET: u32 = 0x8ff;
-
-const ENABLE_ENABLE: u32 = 1 << 0;
-const ENABLE_ABORT: u32 = 1 << 1;
-const ENABLE_TX_CMD_BLOCK: u32 = 1 << 2;
-
-const STATUS_ACTIVITY: u32 = 1 << 0;
-const STATUS_TFNF: u32 = 1 << 1;
-const STATUS_TFE: u32 = 1 << 2;
-const STATUS_RFNE: u32 = 1 << 3;
-const STATUS_RFF: u32 = 1 << 4;
-const STATUS_MST_ACTIVITY: u32 = 1 << 5;
-const STATUS_SLV_ACTIVITY: u32 = 1 << 6;
-
-const ENSTAT_SLV_DISABLED_WHILE_BUSY: u32 = 1 << 1;
-const ENSTAT_SLV_RX_DATA_LOST: u32 = 1 << 2;
-
-const ABRT_7B_ADDR_NOACK: u32 = 1 << 0;
-const ABRT_10ADDR1_NOACK: u32 = 1 << 1;
-const ABRT_10ADDR2_NOACK: u32 = 1 << 2;
-const ABRT_TXDATA_NOACK: u32 = 1 << 3;
-const ABRT_GCALL_NOACK: u32 = 1 << 4;
-const ABRT_GCALL_READ: u32 = 1 << 5;
-const ABRT_SBYTE_ACKDET: u32 = 1 << 7;
-const ABRT_SBYTE_NORSTRT: u32 = 1 << 9;
-const ABRT_10B_RD_NORSTRT: u32 = 1 << 10;
-const ABRT_ARB_LOST: u32 = 1 << 12;
-const ABRT_SLVFLUSH_TXFIFO: u32 = 1 << 13;
-const ABRT_SLV_ARBLOST: u32 = 1 << 14;
-const ABRT_SLVRD_INTX: u32 = 1 << 15;
-const ABRT_USER_ABRT: u32 = 1 << 16;
-const ABRT_FLUSH_CNT_SHIFT: u32 = 23;
-/// Everything in `IC_TX_ABRT_SOURCE` but `TX_FLUSH_CNT`.
-const ABRT_SOURCES: u32 = 0x1_ffff;
-
-const DMA_RDMAE: u32 = 1 << 0;
-const DMA_TDMAE: u32 = 1 << 1;
-
-const COMP_VERSION: u32 = 0x3230_312a;
-const COMP_TYPE: u32 = 0x4457_0140;
-
-/// Both FIFOs' depth.
+/// Both FIFOs' depth (§12.2.2).
 const FIFO_DEPTH: usize = 16;
 
-/// [`State::wire_step`] changed what the master drives.
-const WIRE_DROVE: u8 = 1;
-/// [`State::wire_step`] ended the command in an abort.
-const WIRE_ABORTED: u8 = 2;
-
-/// "No deadline".
-const NEVER: u64 = u64::MAX;
-
-/// What a command did on the bus, to be shown in the registers when its time
-/// has passed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Outcome {
-    /// The byte a read command received.
-    rx: Option<u8>,
-    /// `IC_TX_ABRT_SOURCE` bits, if it aborted.
-    abort: u32,
-    /// A STOP was issued at some point.
-    stop_det: bool,
-    /// The transaction is still open afterwards.
-    open: bool,
-    /// The direction the transaction was left in.
-    read: bool,
-}
-
-/// A command on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Flight {
-    /// When it began.
-    start: u64,
-    /// When it ends; [`NEVER`] until the bus has been asked.
-    done_at: u64,
-    outcome: Option<Outcome>,
-    /// The command as SCL and SDA edges, while the lines are observed: it
-    /// then ends when the pins say so.
-    wire: Option<Wire>,
-}
-
-/// One thing a master does on the lines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Item {
-    /// A START, or a repeated one if the master holds the clock.
-    Start,
-    /// A STOP.
-    Stop,
-    /// Eight bits out and the acknowledge in. `ack` is whether a target on
-    /// the named bus acknowledges — it then pulls SDA low in the ninth slot
-    /// — and `nack` the abort source if nobody does.
-    Tx { byte: u8, ack: bool, nack: u32 },
-    /// Eight bits in and the acknowledge out. `byte` is what a target on
-    /// the named bus sends (`0xff`, the pull-up, for none) and `ack` whether
-    /// the master acknowledges. `wait`: the command has no STOP, so whether
-    /// to acknowledge depends on the command after it — if there is none
-    /// yet, the master holds SCL low after the eighth bit until there is
-    /// (§12.2.7.1, Figure 82).
-    Rx { byte: u8, ack: bool, wait: bool },
-}
-
-/// The most [`Item`]s one command stands for: a START and the START byte,
-/// a ten-bit read's (repeated) START, two address bytes, repeated START and
-/// third address byte, the data byte, a STOP. (A STOP in place of a
-/// repeated START needs `IC_RESTART_EN` clear, which the START byte and a
-/// ten-bit read refuse.)
-const MAX_ITEMS: usize = 10;
-
-/// The START byte (§12.2.6.4): seven zeros and a one, which no hardware
-/// receiver acknowledges.
-const START_BYTE: u8 = 0x01;
-
-/// Phases of an [`Item`] on the lines, in order. Every item begins with the
-/// clock held low: put SDA where it belongs, release SCL, wait for it to be
-/// high — another master's low time or a slave stretching may keep it down —
-/// and then do what the item is for.
-const PH_SDA: u8 = 0;
-const PH_RELEASE: u8 = 1;
-const PH_HIGH: u8 = 2;
-const PH_ACT: u8 = 3;
-const PH_END: u8 = 4;
-/// Holding SCL low before a received byte's acknowledge, the TX FIFO empty.
-const PH_HOLD: u8 = 5;
-
-/// A command being played on SCL and SDA.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Wire {
-    items: [Item; MAX_ITEMS],
-    len: u8,
-    idx: u8,
-    phase: u8,
-    /// The bit slot of a byte item, 0 to 8.
-    bit: u8,
-    /// The bits a receive has sampled.
-    shift: u8,
-    acked: bool,
-    /// The tick the phase is due on; [`NEVER`] while waiting for SCL.
-    at: u64,
-    out: Outcome,
-}
-
-impl Wire {
-    fn push(&mut self, item: Item) {
-        if usize::from(self.len) < MAX_ITEMS {
-            self.items[usize::from(self.len)] = item;
-            self.len += 1;
-        }
-    }
-
-    /// Go on to the next item, due at `at`.
-    fn next(&mut self, at: u64) {
-        self.idx += 1;
-        self.phase = PH_SDA;
-        self.bit = 0;
-        self.shift = 0;
-        self.at = at;
-    }
-}
-
-/// Where the slave's state machine is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum SlavePhase {
-    /// The bus is free.
-    Idle = 0,
-    /// A transfer that is somebody else's: wait for a START or a STOP.
-    Ignore = 1,
-    /// Shifting in an address byte.
-    Addr = 2,
-    /// Acknowledging it.
-    AddrAck = 3,
-    /// Shifting in a data byte.
-    Rx = 4,
-    /// Acknowledging it.
-    RxAck = 5,
-    /// Shifting out a data byte.
-    Tx = 6,
-    /// Reading the master's acknowledge.
-    TxAck = 7,
-}
-
-impl SlavePhase {
-    fn from_u8(value: u8) -> SlavePhase {
-        match value {
-            1 => SlavePhase::Ignore,
-            2 => SlavePhase::Addr,
-            3 => SlavePhase::AddrAck,
-            4 => SlavePhase::Rx,
-            5 => SlavePhase::RxAck,
-            6 => SlavePhase::Tx,
-            7 => SlavePhase::TxAck,
-            _ => SlavePhase::Idle,
-        }
-    }
-}
-
-/// Nothing is holding the clock.
-const HOLD_NONE: u8 = 0;
-/// The clock is held until software supplies a byte to send (`RD_REQ`).
-const HOLD_TX: u8 = 1;
-/// The clock is held until the RX FIFO has room (`RX_FIFO_FULL_HLD_CTRL`).
-const HOLD_RX: u8 = 2;
-
-/// The slave (`IC_CON.IC_SLAVE_DISABLE` clear): what the lines have clocked
-/// in and out. It has no clock of its own; every step is an edge on a pin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Slave {
-    /// SCL and SDA as last seen.
-    scl: bool,
-    sda: bool,
-    phase: SlavePhase,
-    /// Bits of the byte in progress, and those bits.
-    count: u8,
-    shift: u8,
-    /// The transfer is a read: this block transmits.
-    read: bool,
-    /// Addressed by `IC_SAR`, as opposed to the general call.
-    addressed: bool,
-    /// The next received byte is the first after the address.
-    first: bool,
-    /// A ten-bit address: its first byte matched and the second is due; the
-    /// whole of it matched, which a read's repeated START relies on.
-    ten_second: bool,
-    ten_matched: bool,
-    /// The master acknowledged the byte just sent.
-    acked: bool,
-    /// What the slave means to pull low.
-    sda_low: bool,
-    scl_low: bool,
-    /// What it pulls low on the pins now: each follows its wish at the
-    /// tick in `sda_at`/`scl_at` ([`NEVER`] when it already has). SDA moves
-    /// no sooner than `IC_SDA_TX_HOLD` after SCL fell, and a clock held for
-    /// `RD_REQ` is let go `IC_SDA_SETUP - 1` cycles after the byte's first
-    /// bit is on SDA.
-    sda_pin: bool,
-    scl_pin: bool,
-    sda_at: u64,
-    scl_at: u64,
-    /// When SCL last fell on the pins, before the filter: what the hold
-    /// time counts from.
-    fell_at: u64,
-    /// Why SCL is held, and the byte waiting for room in the RX FIFO.
-    hold: u8,
-    pending: u8,
-    /// The byte being sent.
-    tx: u8,
-}
-
-impl Slave {
-    const IDLE: Slave = Slave {
-        scl: true,
-        sda: true,
-        phase: SlavePhase::Idle,
-        count: 0,
-        shift: 0,
-        read: false,
-        addressed: false,
-        first: false,
-        ten_second: false,
-        ten_matched: false,
-        acked: false,
-        sda_low: false,
-        scl_low: false,
-        sda_pin: false,
-        scl_pin: false,
-        sda_at: NEVER,
-        scl_at: NEVER,
-        fell_at: 0,
-        hold: HOLD_NONE,
-        pending: 0,
-        tx: 0,
-    };
-
-    /// Whether the state machine is away from idle.
-    fn active(&self) -> bool {
-        !matches!(self.phase, SlavePhase::Idle | SlavePhase::Ignore)
-    }
-
-    /// Whether it is taking in an address, or the bytes of a write — what
-    /// a disable turns into a NACK (`IC_ENABLE_STATUS.SLV_DISABLED_WHILE_BUSY`,
-    /// cases (a) and (b)).
-    fn receiving(&self) -> bool {
-        match self.phase {
-            SlavePhase::Addr | SlavePhase::AddrAck => true,
-            SlavePhase::Rx | SlavePhase::RxAck => !self.read,
-            _ => false,
-        }
-    }
-
-    /// Let go of both lines and forget the transfer, keeping what the lines
-    /// were last seen at and what is on the pins until the timing lets it
-    /// go ([`State::slave_settle`]).
-    fn release(&mut self, phase: SlavePhase) {
-        *self = Slave {
-            scl: self.scl,
-            sda: self.sda,
-            phase,
-            sda_pin: self.sda_pin,
-            scl_pin: self.scl_pin,
-            sda_at: self.sda_at,
-            scl_at: self.scl_at,
-            fell_at: self.fell_at,
-            ..Slave::IDLE
-        };
-    }
-
-    /// The earliest tick a line of the slave's is due to move on.
-    fn due(&self) -> u64 {
-        self.sda_at.min(self.scl_at)
-    }
-}
-
-/// One input line's spike filter (§12.2.11): what the pin shows, and since
-/// when it has differed from the filtered level the slave and the bus
-/// monitor go by ([`Slave::scl`], [`Slave::sda`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Filter {
-    raw: bool,
-    /// The tick the pin last moved away from the filtered level, or
-    /// [`NEVER`] while the two agree.
-    since: u64,
-}
-
-impl Filter {
-    const IDLE: Filter = Filter {
-        raw: true,
-        since: NEVER,
-    };
-}
-
-/// How to address the target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
-    Seven(u8),
-    Ten(u16),
-    GeneralCall,
-}
-
-/// What a popped command asks of the bus. Built under the state lock, run
-/// without it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Plan {
-    /// A STOP first: a repeated START with `IC_RESTART_EN` clear.
-    stop_first: bool,
-    /// A START and this address before the byte.
-    address: Option<Target>,
-    read: bool,
-    /// The byte to send, for a write.
-    data: u8,
-    /// Whether a received byte is acknowledged.
-    ack: bool,
-    /// A STOP after the byte.
-    stop: bool,
-    /// Nothing but an abort: `IC_ENABLE.ABORT`, or a read under general call.
-    abort: u32,
-    /// Whether the transaction was open when the plan was made.
-    was_open: bool,
-    was_read: bool,
-    /// A START byte before the address (`IC_TAR.SPECIAL` and
-    /// `GC_OR_START`; §12.2.6.4).
-    sbyte: bool,
-}
-
-/// Everything the guest can see or change, plus the device's place in time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct State {
-    con: u32,
-    tar: u32,
-    sar: u32,
-    ss_hcnt: u32,
-    ss_lcnt: u32,
-    fs_hcnt: u32,
-    fs_lcnt: u32,
-    intr_mask: u32,
-    /// The latched bits of `IC_RAW_INTR_STAT`.
-    raw: u32,
-    rx_tl: u32,
-    tx_tl: u32,
-    /// `ENABLE` and `TX_CMD_BLOCK`; `ABORT` is `abort_req`.
-    enable: u32,
-    sda_hold: u32,
-    abrt_source: u32,
-    slv_data_nack: u32,
-    dma_cr: u32,
-    dma_tdlr: u32,
-    dma_rdlr: u32,
-    sda_setup: u32,
-    ack_general_call: u32,
-    fs_spklen: u32,
-    /// Commands: `DAT`, `CMD`, `STOP`, `RESTART`.
-    tx: VecDeque<u16>,
-    /// Received bytes, with `FIRST_DATA_BYTE`.
-    rx: VecDeque<u16>,
-    flight: Option<Flight>,
-    /// A START has happened and no STOP since.
-    open: bool,
-    /// The direction the open transaction runs in.
-    open_read: bool,
-    /// The next command is addressed whatever the bus state: the block was
-    /// enabled since the last one.
-    need_start: bool,
-    /// The next received byte is the first after an address.
-    first_rx: bool,
-    /// `IC_ENABLE.ABORT` is set.
-    abort_req: bool,
-    /// Where the command that follows a completed one starts. Only ever set
-    /// inside one catch-up, so it is not in a snapshot.
-    chain_at: Option<u64>,
-    /// What the master does to each line: `true` is released, `false`
-    /// pulled low. Both released except while a command is on observed
-    /// lines, or between two commands of a transfer that is.
-    scl_out: bool,
-    sda_out: bool,
-    /// The tick the master last pulled SCL low on.
-    scl_t0: u64,
-    /// Somebody else's START has been seen on the lines and no STOP since.
-    bus_busy: bool,
-    /// The tick that START happened on: a master whose own START falls
-    /// within the input path's delay of it (`IC_FS_SPKLEN + 2`, §12.2.14.1)
-    /// cannot have seen it, and contends (§12.2.8).
-    busy_at: u64,
-    /// SCL's and SDA's spike filters, for the slave.
-    filter: [Filter; 2],
-    /// `IC_ENABLE_STATUS.SLV_DISABLED_WHILE_BUSY` and `SLV_RX_DATA_LOST`.
-    enable_status: u32,
-    slave: Slave,
-    /// The tick this device has been advanced to.
-    tick: u64,
-}
-
-impl State {
-    fn power_on() -> State {
-        State {
-            con: CON_RESET,
-            tar: 0x55,
-            sar: 0x55,
-            ss_hcnt: 0x28,
-            ss_lcnt: 0x2f,
-            fs_hcnt: 0x06,
-            fs_lcnt: 0x0d,
-            intr_mask: INTR_MASK_RESET,
-            raw: 0,
-            rx_tl: 0,
-            tx_tl: 0,
-            enable: 0,
-            sda_hold: 1,
-            abrt_source: 0,
-            slv_data_nack: 0,
-            dma_cr: 0,
-            dma_tdlr: 0,
-            dma_rdlr: 0,
-            sda_setup: 0x64,
-            ack_general_call: 1,
-            fs_spklen: 7,
-            tx: VecDeque::with_capacity(FIFO_DEPTH),
-            rx: VecDeque::with_capacity(FIFO_DEPTH),
-            flight: None,
-            open: false,
-            open_read: false,
-            need_start: true,
-            first_rx: false,
-            abort_req: false,
-            chain_at: None,
-            scl_out: true,
-            sda_out: true,
-            scl_t0: 0,
-            bus_busy: false,
-            busy_at: 0,
-            filter: [Filter::IDLE; 2],
-            enable_status: 0,
-            slave: Slave::IDLE,
-            tick: 0,
-        }
-    }
-
-    fn enabled(&self) -> bool {
-        self.enable & ENABLE_ENABLE != 0
-    }
-
-    /// The `HCNT`/`LCNT` pair `IC_CON.SPEED` selects.
-    fn counts(&self) -> (u64, u64) {
-        let (h, l) = if (self.con >> CON_SPEED_SHIFT) & 3 == 1 {
-            (self.ss_hcnt, self.ss_lcnt)
-        } else {
-            (self.fs_hcnt, self.fs_lcnt)
-        };
-        (u64::from(h), u64::from(l))
-    }
-
-    /// How long the master holds SCL high, in ticks of clk_sys: datasheet
-    /// §12.2.14.1, "the DW_apb_i2c adds `IC_*_SPKLEN + 7` cycles to the
-    /// programmed `*_HCNT` value".
-    fn high_ticks(&self) -> u64 {
-        self.counts().0 + u64::from(self.fs_spklen) + 7
-    }
-
-    /// How long it holds SCL low: "the counting logic for SCL low counts to
-    /// `*_LCNT + 1`".
-    fn low_ticks(&self) -> u64 {
-        self.counts().1 + 1
-    }
-
-    /// How long after SCL falls the master moves SDA: `IC_SDA_TX_HOLD`,
-    /// inside the low time.
-    fn hold_ticks(&self) -> u64 {
-        u64::from(self.sda_hold & 0xffff).clamp(1, self.low_ticks().saturating_sub(1).max(1))
-    }
-
-    /// One SCL period in ticks of clk_sys.
-    fn scl_ticks(&self) -> u64 {
-        self.high_ticks() + self.low_ticks()
-    }
-
-    /// The longest pulse the spike filters suppress (§12.2.11):
-    /// `IC_FS_SPKLEN`, which is never below one.
-    fn spike_ticks(&self) -> u64 {
-        u64::from(self.fs_spklen.max(1))
-    }
-
-    /// How long an input takes from the pin to the logic behind the
-    /// filter: "the digital filtering applied to the SCL line incurs a
-    /// delay of `SPKLEN + 2` ic_clk cycles" (§12.2.14.1) — the two-stage
-    /// synchroniser and the filter's count (§12.2.11).
-    fn input_ticks(&self) -> u64 {
-        self.spike_ticks() + 2
-    }
-
-    /// How long after SCL falls the slave moves SDA: `IC_SDA_TX_HOLD`, of
-    /// which "seven cycles in slave mode" is the least that is implemented
-    /// (`IC_SDA_HOLD`, Table 1137's description).
-    fn slave_hold_ticks(&self) -> u64 {
-        u64::from(self.sda_hold & 0xffff).max(7)
-    }
-
-    /// How long a slave transmitter that held SCL for `RD_REQ` keeps it
-    /// low after putting the first bit on SDA: `(IC_SDA_SETUP - 1)` cycles,
-    /// as the register's note computes the setup time.
-    fn setup_ticks(&self) -> u64 {
-        u64::from(self.sda_setup).saturating_sub(1)
-    }
-
-    /// Whether `IC_TAR` asks for a START byte before each address
-    /// (`SPECIAL` and `GC_OR_START`).
-    fn start_byte(&self) -> bool {
-        self.tar & (TAR_SPECIAL | TAR_GC_OR_START) == TAR_SPECIAL | TAR_GC_OR_START
-    }
-
-    /// The slave half not disabled, and the block enabled — or disabled
-    /// in the middle of a transfer it is still seeing out.
-    fn slave_on(&self) -> bool {
-        self.con & CON_SLAVE_DISABLE == 0 && (self.enabled() || self.slave.active())
-    }
-
-    /// Whether the master state machine is away from idle: a command on
-    /// the bus, or a transfer left open — the master holding the clock low
-    /// until the next command (§12.2.7.1).
-    fn master_active(&self) -> bool {
-        self.flight.is_some() || self.open
-    }
-
-    /// The core's `ic_en`, which `IC_ENABLE_STATUS.IC_EN` reads: set with
-    /// `IC_ENABLE.ENABLE`, and falling only once both state machines are
-    /// idle. A master disabled mid-command finishes the command before
-    /// `ic_en` falls (DW_apb_i2c databook, signal `ic_en`), and one disabled
-    /// while it holds the bus
-    /// for a command without STOP "continues to remain active, holding the
-    /// SCL line low" (§12.2.10.3), until it is enabled again or reset.
-    fn ic_en(&self) -> bool {
-        self.enabled() || self.master_active() || self.slave.active()
-    }
-
-    /// Clear what `ic_en` falling clears, once it has. Idempotent: a
-    /// disabled, idle block sets none of those bits.
-    fn settle_en(&mut self) {
-        if !self.ic_en() {
-            self.raw &= !INT_CLEARED_BY_DISABLE;
-            self.bus_busy = false;
-        }
-    }
-
-    fn raw_intr(&self) -> u32 {
-        let mut raw = self.raw;
-        if self.enabled() {
-            if self.rx.len() > self.rx_tl as usize {
-                raw |= INT_RX_FULL;
-            }
-            let shifted = self.con & CON_TX_EMPTY_CTRL == 0
-                || self
-                    .flight
-                    .is_none_or(|f| f.wire.is_some_and(|w| w.phase == PH_HOLD));
-            if self.tx.len() <= self.tx_tl as usize && shifted {
-                raw |= INT_TX_EMPTY;
-            }
-        } else if self.ic_en() {
-            // "The TX FIFO looks like it has no data within it, so this bit
-            // is set to 1, provided there is activity in the master or slave
-            // state machines" (IC_RAW_INTR_STAT.TX_EMPTY).
-            raw |= INT_TX_EMPTY;
-        }
-        raw
-    }
-
-    fn status(&self) -> u32 {
-        let mut status = 0;
-        if self.master_active() {
-            status |= STATUS_ACTIVITY | STATUS_MST_ACTIVITY;
-        }
-        if self.slave.active() {
-            status |= STATUS_ACTIVITY | STATUS_SLV_ACTIVITY;
-        }
-        if self.tx.len() < FIFO_DEPTH {
-            status |= STATUS_TFNF;
-        }
-        if self.tx.is_empty() {
-            status |= STATUS_TFE;
-        }
-        if !self.rx.is_empty() {
-            status |= STATUS_RFNE;
-        }
-        if self.rx.len() == FIFO_DEPTH {
-            status |= STATUS_RFF;
-        }
-        status
-    }
-
-    fn target(&self) -> Target {
-        if self.tar & TAR_SPECIAL != 0 && self.tar & TAR_GC_OR_START == 0 {
-            Target::GeneralCall
-        } else if self.con & CON_10BITADDR_MASTER != 0 {
-            Target::Ten((self.tar & 0x3ff) as u16)
-        } else {
-            Target::Seven((self.tar & 0x7f) as u8)
-        }
-    }
-
-    /// Show what a finished command did.
-    fn complete(&mut self, flight: Flight, outcome: Outcome) {
-        self.flight = None;
-        self.chain_at = Some(flight.done_at);
-        if let Some(byte) = outcome.rx {
-            self.receive(byte);
-        }
-        if outcome.stop_det {
-            self.raw |= INT_STOP_DET;
-        }
-        self.open = outcome.open;
-        self.open_read = outcome.read;
-        if outcome.abort != 0 {
-            let flushed = (self.tx.len() as u32) << ABRT_FLUSH_CNT_SHIFT;
-            self.abrt_source = (self.abrt_source & ABRT_SOURCES) | outcome.abort | flushed;
-            self.raw |= INT_TX_ABRT;
-            self.tx.clear();
-            self.rx.clear();
-            self.abort_req = false;
-        }
-    }
-
-    /// A byte a read command received, into the RX FIFO — which, the block
-    /// disabled, is held in reset and takes nothing.
-    fn receive(&mut self, byte: u8) {
-        if !self.enabled() {
-            return;
-        }
-        if self.rx.len() < FIFO_DEPTH {
-            let first = if core::mem::take(&mut self.first_rx) {
-                DATA_FIRST
-            } else {
-                0
-            };
-            self.rx.push_back(u16::from(byte) | first);
-        } else {
-            self.raw |= INT_RX_OVER;
-        }
-    }
-
-    /// Run the engine as far as it goes at `self.tick` without an outward
-    /// call: `Some` is a command to put on the bus. `scl` and `sda` are
-    /// whether each line is there and idle high.
-    fn step(&mut self, scl: bool, sda: bool) -> Option<Plan> {
-        if let Some(flight) = self.flight {
-            let outcome = flight.outcome?;
-            if flight.done_at > self.tick {
-                return None;
-            }
-            self.complete(flight, outcome);
-        }
-        let ready = self.enabled() && self.con & CON_MASTER_MODE != 0;
-        let base = Plan {
-            stop_first: false,
-            address: None,
-            read: false,
-            data: 0,
-            ack: false,
-            stop: false,
-            abort: 0,
-            was_open: self.open,
-            was_read: self.open_read,
-            sbyte: false,
-        };
-        let plan = if ready && self.abort_req {
-            Plan {
-                stop: self.open,
-                abort: ABRT_USER_ABRT,
-                ..base
-            }
-        } else if ready
-            && self.raw & INT_TX_ABRT == 0
-            && self.enable & ENABLE_TX_CMD_BLOCK == 0
-            // A clock line that is not high is a clock being stretched: the
-            // command waits in the FIFO for it.
-            && scl
-            && let Some(cmd) = self.tx.pop_front()
-        {
-            let read = cmd & CMD_READ != 0;
-            let stop = cmd & CMD_STOP != 0;
-            let target = self.target();
-            let addressed = !self.open
-                || self.need_start
-                || cmd & CMD_RESTART != 0
-                || self.open_read != read;
-            if !sda {
-                // A one sent and a zero read back.
-                Plan {
-                    stop: self.open,
-                    abort: ABRT_ARB_LOST,
-                    ..base
-                }
-            } else if read && target == Target::GeneralCall {
-                Plan {
-                    stop: self.open,
-                    abort: ABRT_GCALL_READ,
-                    ..base
-                }
-            } else if addressed && self.con & CON_RESTART_EN == 0 && self.start_byte() {
-                // A START byte is followed by a repeated START, which the
-                // master may not send (IC_CON.IC_RESTART_EN's description).
-                Plan {
-                    stop: self.open,
-                    abort: ABRT_SBYTE_NORSTRT,
-                    ..base
-                }
-            } else if addressed
-                && read
-                && self.con & CON_RESTART_EN == 0
-                && matches!(target, Target::Ten(_))
-            {
-                // A ten-bit read turns the bus round with a repeated START.
-                Plan {
-                    stop: self.open,
-                    abort: ABRT_10B_RD_NORSTRT,
-                    ..base
-                }
-            } else {
-                // The last byte of a read is the one the master does not
-                // acknowledge.
-                let turns = self
-                    .tx
-                    .front()
-                    .is_some_and(|next| next & CMD_RESTART != 0 || next & CMD_READ == 0);
-                if addressed {
-                    self.need_start = false;
-                    self.first_rx = read;
-                }
-                Plan {
-                    stop_first: addressed && self.open && self.con & CON_RESTART_EN == 0,
-                    sbyte: addressed && self.start_byte(),
-                    address: addressed.then_some(target),
-                    read,
-                    data: cmd as u8,
-                    ack: !(stop || turns),
-                    stop,
-                    ..base
-                }
-            }
-        } else {
-            self.chain_at = None;
-            // A disabled master that has just finished its command is idle.
-            self.settle_en();
-            return None;
-        };
-        self.flight = Some(Flight {
-            start: self.chain_at.take().unwrap_or(self.tick),
-            done_at: NEVER,
-            outcome: None,
-            wire: None,
-        });
-        if plan.abort == 0 {
-            self.raw |= INT_ACTIVITY;
-            if plan.address.is_some() {
-                self.raw |= INT_START_DET;
-            }
-        }
-        Some(plan)
-    }
-
-    /// `IC_ENABLE.ENABLE` fell (§12.2.10.3; the `IC_ENABLE.ENABLE` field;
-    /// DW_apb_i2c databook, "Registers and Field Descriptions" and signal
-    /// `ic_en`). Both FIFOs are flushed and held in reset, `RX_FULL` drops
-    /// with them, and `TX_FLUSH_CNT` clears — at once. Nothing else stops
-    /// here: a master finishes the command it is on (a read's byte is
-    /// NACKed, a STOP goes out only if the command asked for one), and a
-    /// slave sees its transfer through to the next acknowledge, which it
-    /// refuses. The interrupts that wait for idle clear when `ic_en` falls
-    /// ([`State::settle_en`]).
-    fn disable(&mut self) {
-        self.tx.clear();
-        self.rx.clear();
-        self.abrt_source &= ABRT_SOURCES;
-        self.abort_req = false;
-        self.first_rx = false;
-        // IC_ENABLE_STATUS, cases (a) and (b): an address or a write's data
-        // coming in will be NACKed; "the data phase of the I2C transfer has
-        // been entered" is a received byte lost.
-        if self.slave_on() && self.slave.receiving() {
-            self.enable_status |= ENSTAT_SLV_DISABLED_WHILE_BUSY;
-            if matches!(self.slave.phase, SlavePhase::Rx | SlavePhase::RxAck) {
-                self.enable_status |= ENSTAT_SLV_RX_DATA_LOST;
-            }
-        }
-        match self.slave.hold {
-            // A byte waiting for room in a FIFO now held in reset is the one
-            // refused; a read request waiting for a byte nobody can now
-            // write is given none. Either way the clock goes.
-            HOLD_RX | HOLD_TX => self.slave.release(SlavePhase::Ignore),
-            _ => {}
-        }
-        self.settle_en();
-    }
-
-    /// Play the command in flight on the lines as far as it goes at `now`,
-    /// `scl` and `sda` being what the pins show. Returns [`WIRE_DROVE`] if
-    /// it changed what the master drives — the caller puts that on the
-    /// pins and calls again with what they then show — and
-    /// [`WIRE_ABORTED`] if the command ended in an abort.
-    fn wire_step(&mut self, now: u64, scl: bool, sda: bool) -> u8 {
-        let (low, high, hold) = (self.low_ticks(), self.high_ticks(), self.hold_ticks());
-        let Some(mut flight) = self.flight else {
-            return 0;
-        };
-        let Some(mut w) = flight.wire else {
-            return 0;
-        };
-        // Disabled, there is no next command to wait for: the byte in hand
-        // is the last, and "does not acknowledge the transfer" (the
-        // `IC_ENABLE.ENABLE` field).
-        let next_due = self.enabled() && !self.abort_req;
-        let mut result = 0;
-        loop {
-            if w.idx >= w.len {
-                flight.outcome = Some(w.out);
-                flight.done_at = self.tick;
-                flight.wire = None;
-                self.flight = Some(flight);
-                if w.out.abort != 0 {
-                    result |= WIRE_ABORTED;
-                }
-                return result;
-            }
-            let item = w.items[usize::from(w.idx)];
-            if w.phase == PH_SDA && w.bit == 0 && self.scl_out {
-                // The master is not holding the clock.
-                match item {
-                    // A START on a free bus is SDA falling, at once.
-                    Item::Start => w.phase = PH_ACT,
-                    // Nothing of ours is open on the lines.
-                    Item::Stop => {
-                        w.out.stop_det = true;
-                        w.out.open = false;
-                        w.next(now);
-                        continue;
-                    }
-                    // A transfer begun while nobody watched: take the clock.
-                    Item::Tx { .. } | Item::Rx { .. } => {
-                        self.scl_out = false;
-                        self.scl_t0 = now;
-                        w.at = now.saturating_add(hold);
-                        result |= WIRE_DROVE;
-                        break;
-                    }
-                }
-            }
-            if let Item::Rx { wait: true, .. } = item
-                && w.bit == 8
-                && w.phase == PH_SDA
-                && w.at <= now
-                && self.tx.is_empty()
-                && next_due
-            {
-                // The byte is in; the acknowledge waits for the next
-                // command, and so does the clock.
-                if let Some(byte) = w.out.rx.take() {
-                    self.receive(byte);
-                }
-                w.phase = PH_HOLD;
-                w.at = NEVER;
-            }
-            if w.phase == PH_HOLD {
-                if self.tx.is_empty() && next_due {
-                    break;
-                }
-                w.phase = PH_SDA;
-                w.at = now;
-            }
-            if let Item::Rx { byte, wait: true, .. } = item
-                && w.bit == 8
-                && w.phase == PH_SDA
-                && w.at <= now
-            {
-                // Another read without RESTART goes on with this target;
-                // anything else ends the read with a NACK.
-                let ack = next_due
-                    && self
-                        .tx
-                        .front()
-                        .is_some_and(|next| next & CMD_READ != 0 && next & CMD_RESTART == 0);
-                w.items[usize::from(w.idx)] = Item::Rx {
-                    byte,
-                    ack,
-                    wait: false,
-                };
-                continue;
-            }
-            if w.phase == PH_HIGH {
-                if !scl {
-                    // Another master's low time, or a slave stretching.
-                    w.at = NEVER;
-                    break;
-                }
-                w.phase = PH_ACT;
-                w.at = now.saturating_add(high);
-            }
-            if w.at > now {
-                break;
-            }
-            match w.phase {
-                PH_SDA => {
-                    let level = match item {
-                        Item::Start => true,
-                        Item::Stop => false,
-                        Item::Tx { byte, ack, .. } | Item::Rx { byte, ack, .. } => {
-                            if w.bit < 8 {
-                                (byte >> (7 - w.bit)) & 1 != 0
-                            } else {
-                                !ack
-                            }
-                        }
-                    };
-                    w.phase = PH_RELEASE;
-                    w.at = self
-                        .scl_t0
-                        .saturating_add(low)
-                        .max(now.saturating_add(low - hold.min(low)));
-                    if self.sda_out != level {
-                        self.sda_out = level;
-                        result |= WIRE_DROVE;
-                        break;
-                    }
-                }
-                PH_RELEASE => {
-                    self.scl_out = true;
-                    w.phase = PH_HIGH;
-                    w.at = now;
-                    result |= WIRE_DROVE;
-                    break;
-                }
-                PH_ACT => {
-                    match item {
-                        Item::Start => {
-                            self.sda_out = false;
-                            // Ours now, whoever else started with us.
-                            self.bus_busy = false;
-                            w.phase = PH_END;
-                            w.at = now.saturating_add(high);
-                        }
-                        Item::Stop => {
-                            self.sda_out = true;
-                            w.out.stop_det = true;
-                            w.out.open = false;
-                            w.phase = PH_END;
-                            w.at = now.saturating_add(low);
-                        }
-                        Item::Tx { byte, nack, .. } => {
-                            if w.bit < 8 {
-                                if (byte >> (7 - w.bit)) & 1 != 0 && !sda {
-                                    // A one sent and a zero read back:
-                                    // another master has the bus (§12.2.8),
-                                    // and the output stages go off.
-                                    self.scl_out = true;
-                                    self.sda_out = true;
-                                    // The bus is the winner's until its STOP.
-                                    self.bus_busy = true;
-                                    self.busy_at = 0;
-                                    w.out.abort = ABRT_ARB_LOST;
-                                    w.out.open = false;
-                                    w.idx = w.len;
-                                    result |= WIRE_DROVE;
-                                    break;
-                                }
-                            } else {
-                                w.acked = !sda;
-                            }
-                            self.scl_out = false;
-                            self.scl_t0 = now;
-                            w.bit += 1;
-                            // The START byte's acknowledge is a dummy that
-                            // nobody may give (§12.2.6.4): one given is the
-                            // abort.
-                            let refused = if nack == ABRT_SBYTE_ACKDET {
-                                w.acked
-                            } else {
-                                !w.acked
-                            };
-                            if w.bit == 9 {
-                                if refused {
-                                    // Nobody answered: a STOP, and nothing
-                                    // else of the command.
-                                    w.out.abort = nack;
-                                    w.items[usize::from(w.idx) + 1] = Item::Stop;
-                                    w.len = w.idx + 2;
-                                }
-                                w.next(now.saturating_add(hold));
-                            } else {
-                                w.phase = PH_SDA;
-                                w.at = now.saturating_add(hold);
-                            }
-                        }
-                        Item::Rx { .. } => {
-                            if w.bit < 8 {
-                                w.shift = (w.shift << 1) | u8::from(sda);
-                                if w.bit == 7 {
-                                    w.out.rx = Some(w.shift);
-                                }
-                            }
-                            self.scl_out = false;
-                            self.scl_t0 = now;
-                            w.bit += 1;
-                            if w.bit == 9 {
-                                w.next(now.saturating_add(hold));
-                            } else {
-                                w.phase = PH_SDA;
-                                w.at = now.saturating_add(hold);
-                            }
-                        }
-                    }
-                    result |= WIRE_DROVE;
-                    break;
-                }
-                _ => match item {
-                    Item::Start => {
-                        self.scl_out = false;
-                        self.scl_t0 = now;
-                        w.out.open = true;
-                        w.next(now.saturating_add(hold));
-                        result |= WIRE_DROVE;
-                        break;
-                    }
-                    // After a STOP the bus has been free for a low time.
-                    _ => w.next(now),
-                },
-            }
-        }
-        flight.wire = Some(w);
-        self.flight = Some(flight);
-        result
-    }
-
-    /// The lines as the logic behind the input filters now has them, the
-    /// pins having moved at tick `at`: an edge for the slave, and for a
-    /// master keeping track of whose bus it is. Returns whether anything
-    /// software can see moved.
-    fn edge(&mut self, at: u64, now: u64, scl: bool, sda: bool) -> bool {
-        let (scl_was, sda_was) = (self.slave.scl, self.slave.sda);
-        self.slave.scl = scl;
-        self.slave.sda = sda;
-        if !self.ic_en() {
-            return false;
-        }
-        let before = (self.raw, self.rx.len(), self.tx.len());
-        if scl != scl_was {
-            // With both lines moving at once the clock is taken first, and
-            // SDA is then not moving under a high clock.
-            if self.slave_on() {
-                if scl {
-                    self.slave_rise(sda);
-                } else {
-                    self.slave_fall(now);
-                }
-            }
-        } else if sda != sda_was && scl {
-            // SDA moving under a high clock: a START or a STOP.
-            if !self.flight.is_some_and(|f| f.wire.is_some()) {
-                self.bus_busy = !sda;
-                if !sda {
-                    self.busy_at = at;
-                }
-                // Somebody else's: START_DET is "regardless of whether
-                // DW_apb_i2c is operating in slave or master mode", and a
-                // master "issues the STOP_DET interrupt irrespective of
-                // whether master is active or not" (IC_CON bit 10, read-only
-                // zero; IC_RAW_INTR_STAT).
-                if self.con & CON_MASTER_MODE != 0 {
-                    self.raw |= if sda { INT_STOP_DET } else { INT_START_DET };
-                }
-            }
-            if self.slave_on() {
-                if sda {
-                    self.slave_stop();
-                } else {
-                    self.slave_start();
-                }
-            }
-        }
-        self.settle_en();
-        before != (self.raw, self.rx.len(), self.tx.len())
-    }
-
-    fn slave_start(&mut self) {
-        self.raw |= INT_START_DET | INT_ACTIVITY;
-        if self.slave.addressed {
-            self.raw |= INT_RESTART_DET;
-        }
-        let ten = self.slave.ten_matched;
-        self.slave.release(SlavePhase::Addr);
-        self.slave.ten_matched = ten;
-    }
-
-    fn slave_stop(&mut self) {
-        if self.slave.addressed || self.con & CON_STOP_DET_IFADDRESSED == 0 {
-            self.raw |= INT_STOP_DET;
-        }
-        self.slave.release(SlavePhase::Idle);
-    }
-
-    /// SCL rose: the receiver's sampling edge.
-    fn slave_rise(&mut self, sda: bool) {
-        match self.slave.phase {
-            SlavePhase::Addr | SlavePhase::Rx if self.slave.count < 8 => {
-                self.slave.shift = (self.slave.shift << 1) | u8::from(sda);
-                self.slave.count += 1;
-            }
-            SlavePhase::TxAck => self.slave.acked = !sda,
-            // A one sent and a zero on the line as the clock rises: "the
-            // slave transmitter has lost arbitration" (IC_TX_ABRT_SOURCE
-            // bits 14 and 12) — another transmitter is answering too.
-            // (Only with a byte loaded: a slave still waiting for `RD_REQ`'s
-            // byte sends nothing to lose.)
-            SlavePhase::Tx
-                if self.slave.hold == HOLD_NONE
-                    && self.slave.count < 8
-                    && !self.slave.sda_low
-                    && !self.slave.sda_pin
-                    && !sda =>
-            {
-                self.slave_abort(ABRT_SLV_ARBLOST | ABRT_ARB_LOST);
-                self.slave.release(SlavePhase::Ignore);
-            }
-            _ => {}
-        }
-    }
-
-    /// SCL fell: the transmitter's edge, and where a whole byte is acted on.
-    fn slave_fall(&mut self, now: u64) {
-        let quitting = !self.enabled()
-            && match self.slave.phase {
-                SlavePhase::AddrAck | SlavePhase::RxAck | SlavePhase::TxAck => true,
-                SlavePhase::Rx => self.slave.count == 8,
-                _ => false,
-            };
-        if quitting {
-            // Disabled: an acknowledge given before is finished, and the
-            // transfer goes no further — the next byte in is refused, no
-            // byte more goes out, and what the remote master does next is
-            // its own business (DW_apb_i2c databook, IC_ENABLE_STATUS).
-            if self.slave.phase == SlavePhase::TxAck && !self.slave.acked {
-                self.raw |= INT_RX_DONE;
-            }
-            self.slave.release(SlavePhase::Ignore);
-            return;
-        }
-        match self.slave.phase {
-            SlavePhase::Addr if self.slave.count == 8 => self.slave_address(),
-            SlavePhase::AddrAck => {
-                self.slave.sda_low = false;
-                self.slave.count = 0;
-                self.slave.shift = 0;
-                if self.slave.ten_second {
-                    self.slave.phase = SlavePhase::Addr;
-                } else if self.slave.read {
-                    self.slave_request(true, now);
-                } else {
-                    self.slave.phase = SlavePhase::Rx;
-                    self.slave.first = true;
-                }
-            }
-            SlavePhase::Rx if self.slave.count == 8 => {
-                let byte = self.slave.shift;
-                self.slave.count = 0;
-                self.slave.shift = 0;
-                if self.rx.len() >= FIFO_DEPTH && self.con & CON_RX_FIFO_FULL_HLD != 0 {
-                    // §12.2.10.1.3: "holds the I2C SCL line low until the
-                    // Rx FIFO has some space".
-                    self.slave.hold = HOLD_RX;
-                    self.slave.pending = byte;
-                    self.slave.scl_low = true;
-                } else {
-                    self.slave_take(byte);
-                }
-            }
-            SlavePhase::RxAck => {
-                self.slave.sda_low = false;
-                self.slave.phase = SlavePhase::Rx;
-            }
-            SlavePhase::Tx => {
-                self.slave.count += 1;
-                if self.slave.count < 8 {
-                    self.slave.sda_low = (self.slave.tx >> (7 - self.slave.count)) & 1 == 0;
-                } else {
-                    self.slave.sda_low = false;
-                    self.slave.acked = false;
-                    self.slave.phase = SlavePhase::TxAck;
-                }
-            }
-            SlavePhase::TxAck => {
-                if self.slave.acked {
-                    self.slave_request(false, now);
-                } else {
-                    // The master has all it wants (§12.2.10.1.4).
-                    self.raw |= INT_RX_DONE;
-                    if !self.tx.is_empty() {
-                        self.slave_flush();
-                    }
-                    self.slave.phase = SlavePhase::Ignore;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// A whole address byte is in: is it ours?
-    fn slave_address(&mut self) {
-        let byte = self.slave.shift;
-        self.slave.count = 0;
-        self.slave.shift = 0;
-        // UM10204 §3.1.11: `11110xx0`, then the low eight bits; a read
-        // repeats the START and sends `11110xx1` alone.
-        let header = 0xf0 | ((self.sar >> 7) as u8 & 0x06);
-        let mut matched = false;
-        let mut second = false;
-        if !self.enabled() {
-            // Disabled while the address came in: NACKed, whoever it is for
-            // (IC_ENABLE_STATUS.SLV_DISABLED_WHILE_BUSY, case (a)/(b)).
-            self.slave.release(SlavePhase::Ignore);
-            return;
-        }
-        if core::mem::take(&mut self.slave.ten_second) {
-            if byte == self.sar as u8 {
-                matched = true;
-                self.slave.ten_matched = true;
-                self.slave.addressed = true;
-                self.slave.read = false;
-            }
-        } else if self.con & CON_10BITADDR_SLAVE != 0 {
-            if byte == header {
-                second = true;
-                self.slave.ten_matched = false;
-            } else if byte == header | 1 && self.slave.ten_matched {
-                matched = true;
-                self.slave.addressed = true;
-                self.slave.read = true;
-            }
-        } else if byte >> 1 == (self.sar & 0x7f) as u8 {
-            matched = true;
-            self.slave.addressed = true;
-            self.slave.read = byte & 1 != 0;
-        }
-        if !matched && !second && byte == 0 && self.ack_general_call & 1 != 0 {
-            matched = true;
-            self.slave.addressed = false;
-            self.slave.read = false;
-            self.raw |= INT_GEN_CALL;
-        }
-        if matched || second {
-            self.slave.ten_second = second;
-            self.slave.sda_low = true;
-            self.slave.phase = SlavePhase::AddrAck;
-            self.raw |= INT_ACTIVITY;
-        } else {
-            self.slave.ten_matched = false;
-            self.slave.phase = SlavePhase::Ignore;
-        }
-    }
-
-    /// A received data byte: into the RX FIFO, and acknowledged.
-    fn slave_take(&mut self, byte: u8) {
-        if self.slv_data_nack & 1 != 0 {
-            // "The data transfer is aborted and the data received is not
-            // pushed to the receive buffer."
-            self.slave.phase = SlavePhase::Ignore;
-            return;
-        }
-        let first = if core::mem::take(&mut self.slave.first) {
-            DATA_FIRST
-        } else {
-            0
-        };
-        if self.rx.len() < FIFO_DEPTH {
-            self.rx.push_back(u16::from(byte) | first);
-        } else {
-            self.raw |= INT_RX_OVER;
-        }
-        self.slave.sda_low = true;
-        self.slave.phase = SlavePhase::RxAck;
-    }
-
-    /// A transmit abort for `source`: `TX_ABRT`, and both FIFOs flushed —
-    /// "whenever there is a transmit abort caused by any of the events
-    /// tracked by the IC_TX_ABRT_SOURCE register" (IC_RAW_INTR_STAT.TX_ABRT;
-    /// IC_RXFLR) — with the commands thrown away in `TX_FLUSH_CNT`.
-    fn slave_abort(&mut self, source: u32) {
-        let flushed = (self.tx.len() as u32) << ABRT_FLUSH_CNT_SHIFT;
-        self.abrt_source = (self.abrt_source & ABRT_SOURCES) | source | flushed;
-        self.raw |= INT_TX_ABRT;
-        self.tx.clear();
-        self.rx.clear();
-    }
-
-    /// Throw away what the TX FIFO holds, as a transmit abort.
-    fn slave_flush(&mut self) {
-        self.slave_abort(ABRT_SLVFLUSH_TXFIFO);
-    }
-
-    /// The master wants a byte: the first of a read (`first`), or another
-    /// after acknowledging the last.
-    fn slave_request(&mut self, first: bool, now: u64) {
-        if first && !self.tx.is_empty() {
-            // §12.2.10.1.2 step 4: old data is flushed with a TX_ABRT.
-            self.slave_flush();
-        }
-        self.slave.phase = SlavePhase::Tx;
-        self.slave.count = 0;
-        self.slave.sda_low = false;
-        if self.tx.is_empty() || self.raw & INT_TX_ABRT != 0 {
-            // "Asserts the RD_REQ interrupt and holds the SCL line low. It
-            // remains in a wait state until software responds."
-            self.raw |= INT_RD_REQ;
-            self.slave.hold = HOLD_TX;
-            self.slave.scl_low = true;
-        } else {
-            self.slave_load(now);
-        }
-    }
-
-    /// Take the next byte to send from the TX FIFO and put its first bit on
-    /// SDA at `now`, letting go of the clock — `IC_SDA_SETUP - 1` cycles
-    /// later if it was held for the byte (`IC_SDA_SETUP`: "the amount of
-    /// time delay introduced in the rising edge of SCL - relative to SDA
-    /// changing - when DW_apb_i2c services a read request in
-    /// slave-transmitter operation").
-    fn slave_load(&mut self, now: u64) {
-        let Some(word) = self.tx.pop_front() else {
-            return;
-        };
-        self.slave.tx = word as u8;
-        self.slave.count = 0;
-        self.slave.sda_low = self.slave.tx & 0x80 == 0;
-        self.slave.hold = HOLD_NONE;
-        self.slave.scl_low = false;
-        if self.slave.scl_pin {
-            self.slave.scl_at = now.saturating_add(self.setup_ticks());
-        }
-    }
-
-    /// After a register access at `now`: let go of a clock held for
-    /// something software has now done.
-    fn slave_service(&mut self, now: u64) {
-        match self.slave.hold {
-            HOLD_TX if !self.tx.is_empty() && self.raw & INT_TX_ABRT == 0 => self.slave_load(now),
-            HOLD_RX if self.rx.len() < FIFO_DEPTH => {
-                self.slave.hold = HOLD_NONE;
-                self.slave.scl_low = false;
-                self.slave_take(self.slave.pending);
-            }
-            _ => {}
-        }
-    }
-
-    /// Put what the slave means to pull low on the pins, as far as the
-    /// timing allows at `now`, and say when the rest is due.
-    fn slave_settle(&mut self, now: u64) {
-        let hold = self.slave_hold_ticks();
-        let slave = &mut self.slave;
-        if slave.sda_low == slave.sda_pin {
-            slave.sda_at = NEVER;
-        } else {
-            // "The hold time of SDA during transmit ... after SCL goes from
-            // HIGH to LOW" (IC_SDA_HOLD).
-            let due = now.max(slave.fell_at.saturating_add(hold));
-            if due <= now {
-                slave.sda_pin = slave.sda_low;
-                slave.sda_at = NEVER;
-            } else {
-                slave.sda_at = due;
-            }
-        }
-        if slave.scl_low == slave.scl_pin {
-            slave.scl_at = NEVER;
-        } else if slave.scl_low || slave.scl_at == NEVER || slave.scl_at <= now {
-            // Holding the clock is at once; letting it go waits out the
-            // data setup time, if a byte was just put on SDA.
-            slave.scl_pin = slave.scl_low;
-            slave.scl_at = NEVER;
-        }
-    }
-
-    /// The earliest tick a filtered edge or a line of the slave's is due
-    /// on, or [`NEVER`].
-    fn timer_due(&self) -> u64 {
-        let delay = self.input_ticks();
-        let mut due = self.slave.due();
-        for filter in &self.filter {
-            if filter.since != NEVER {
-                due = due.min(filter.since.saturating_add(delay));
-            }
-        }
-        due
-    }
-
-    /// The filter's level of line 0 (SCL) or 1 (SDA) becomes `level`, the
-    /// pin having moved at `at`; taken at `now`.
-    fn apply(&mut self, line: usize, level: bool, at: u64, now: u64) -> bool {
-        let (scl, sda) = if line == 0 {
-            (level, self.slave.sda)
-        } else {
-            (self.slave.scl, level)
-        };
-        let moved = self.edge(at, now, scl, sda);
-        self.slave_settle(now);
-        moved
-    }
-
-    /// Everything the filters and the slave's lines owe up to `now`, in
-    /// the order it falls due. Returns whether anything was due — the
-    /// caller then puts the slave's lines on the pins and drives the
-    /// outputs.
-    fn timers(&mut self, now: u64) -> bool {
-        let mut moved = false;
-        loop {
-            let delay = self.input_ticks();
-            let due = |f: &Filter| {
-                if f.since == NEVER {
-                    NEVER
-                } else {
-                    f.since.saturating_add(delay)
-                }
-            };
-            let (scl_due, sda_due) = (due(&self.filter[0]), due(&self.filter[1]));
-            // Two lines due together are taken in the order that makes no
-            // START or STOP of them, as the master drives them: the clock
-            // first when it is falling, SDA first otherwise.
-            let line = if scl_due < sda_due || (scl_due == sda_due && !self.filter[0].raw) {
-                0
-            } else {
-                1
-            };
-            let filter_due = scl_due.min(sda_due);
-            let slave_due = self.slave.due();
-            if filter_due <= now && filter_due <= slave_due {
-                let filter = &mut self.filter[line];
-                let (level, at) = (filter.raw, filter.since);
-                filter.since = NEVER;
-                self.apply(line, level, at, filter_due);
-                // Whatever it did, the slave's lines may have moved.
-                moved = true;
-            } else if slave_due <= now {
-                self.slave_settle(slave_due);
-                moved = true;
-            } else {
-                return moved;
-            }
-        }
-    }
-
-    /// SCL and SDA are now `scl` and `sda` on the pins, having moved at
-    /// `now`: through the spike filters (§12.2.11) to the slave and the bus
-    /// monitor — straight through only while the block is off, or is a
-    /// master alone playing its own command, which needs no monitor to tell
-    /// it what it drives. Returns whether anything moved.
-    fn raw_edge(&mut self, now: u64, scl: bool, sda: bool) -> bool {
-        let mut moved = self.timers(now);
-        if !scl && self.filter[0].raw {
-            self.slave.fell_at = now;
-        }
-        let own = self.flight.is_some_and(|f| f.wire.is_some());
-        if !self.slave_on() && (own || !self.ic_en()) {
-            self.filter = [
-                Filter {
-                    raw: scl,
-                    since: NEVER,
-                },
-                Filter {
-                    raw: sda,
-                    since: NEVER,
-                },
-            ];
-            return moved | self.edge(now, now, scl, sda);
-        }
-        let spike = self.spike_ticks();
-        for (line, level) in [(0, scl), (1, sda)] {
-            let filter = self.filter[line];
-            if filter.raw == level {
-                continue;
-            }
-            self.filter[line].raw = level;
-            if filter.since == NEVER {
-                // Away from the filtered level: it follows if the pin stays.
-                self.filter[line].since = now;
-                continue;
-            }
-            // Back where the filter has it before the count ran out: a
-            // spike, if no longer than IC_FS_SPKLEN. A pulse longer than
-            // that is passed now (up to the synchroniser's two cycles
-            // early), and a pulse of no length — two levels presented at one
-            // instant, whose times nobody gave — is passed too rather than
-            // judged; its end then waits its turn.
-            self.filter[line].since = NEVER;
-            let width = now.saturating_sub(filter.since);
-            if width == 0 || width > spike {
-                moved |= self.apply(line, !level, filter.since, now);
-                self.filter[line].since = now;
-            }
-        }
-        self.settle_en();
-        moved
-    }
-
-    fn read(&mut self, offset: u64, debug: bool) -> u32 {
-        // What a read of an `IC_CLR_*` register clears.
-        let clears = match offset {
-            IC_CLR_INTR => INT_LATCHED,
-            IC_CLR_RX_UNDER => INT_RX_UNDER,
-            IC_CLR_RX_OVER => INT_RX_OVER,
-            IC_CLR_TX_OVER => INT_TX_OVER,
-            IC_CLR_RD_REQ => INT_RD_REQ,
-            IC_CLR_TX_ABRT => INT_TX_ABRT,
-            IC_CLR_RX_DONE => INT_RX_DONE,
-            IC_CLR_ACTIVITY => INT_ACTIVITY,
-            IC_CLR_STOP_DET => INT_STOP_DET,
-            IC_CLR_START_DET => INT_START_DET,
-            IC_CLR_GEN_CALL => INT_GEN_CALL,
-            IC_CLR_RESTART_DET => INT_RESTART_DET,
-            _ => 0,
-        };
-        if clears != 0 {
-            if !debug {
-                // IC_CLR_ACTIVITY "clears the ACTIVITY interrupt if the I2C
-                // is not active anymore"; IC_CLR_INTR clears it regardless
-                // (Table 1107 has ACTIVITY cleared by software — where the
-                // DW_apb_i2c databook's Table 12 has it set and cleared by
-                // hardware, the datasheet wins).
-                let clears = if offset == IC_CLR_ACTIVITY && self.status() & STATUS_ACTIVITY != 0 {
-                    0
-                } else {
-                    clears
-                };
-                self.raw &= !clears;
-                if clears & INT_TX_ABRT != 0 {
-                    let sbyte = self.abrt_source & ABRT_SBYTE_NORSTRT != 0;
-                    self.abrt_source = 0;
-                    if sbyte && self.con & CON_RESTART_EN == 0 && self.start_byte() {
-                        // "If the source of the ABRT_SBYTE_NORSTRT is not
-                        // fixed before attempting to clear this bit, bit 9
-                        // clears for one cycle and then gets reasserted."
-                        self.abrt_source = ABRT_SBYTE_NORSTRT;
-                        self.raw |= INT_TX_ABRT;
-                    }
-                }
-            }
-            return 0;
-        }
-        match offset {
-            IC_CON => self.con,
-            IC_TAR => self.tar,
-            IC_SAR => self.sar,
-            IC_DATA_CMD => {
-                if debug {
-                    return u32::from(self.rx.front().copied().unwrap_or(0));
-                }
-                match self.rx.pop_front() {
-                    Some(word) => u32::from(word),
-                    None => {
-                        if self.enabled() {
-                            self.raw |= INT_RX_UNDER;
-                        }
-                        0
-                    }
-                }
-            }
-            IC_SS_SCL_HCNT => self.ss_hcnt,
-            IC_SS_SCL_LCNT => self.ss_lcnt,
-            IC_FS_SCL_HCNT => self.fs_hcnt,
-            IC_FS_SCL_LCNT => self.fs_lcnt,
-            IC_INTR_STAT => self.raw_intr() & self.intr_mask,
-            IC_INTR_MASK => self.intr_mask,
-            IC_RAW_INTR_STAT => self.raw_intr(),
-            IC_RX_TL => self.rx_tl,
-            IC_TX_TL => self.tx_tl,
-            IC_ENABLE => {
-                self.enable
-                    | if self.abort_req {
-                        ENABLE_ABORT
-                    } else {
-                        0
-                    }
-            }
-            IC_STATUS => self.status(),
-            IC_TXFLR => self.tx.len() as u32,
-            IC_RXFLR => self.rx.len() as u32,
-            IC_SDA_HOLD => self.sda_hold,
-            IC_TX_ABRT_SOURCE => self.abrt_source,
-            IC_SLV_DATA_NACK_ONLY => self.slv_data_nack,
-            IC_DMA_CR => self.dma_cr,
-            IC_DMA_TDLR => self.dma_tdlr,
-            IC_DMA_RDLR => self.dma_rdlr,
-            IC_SDA_SETUP => self.sda_setup,
-            IC_ACK_GENERAL_CALL => self.ack_general_call,
-            // "If IC_ENABLE[0] has been set to 1, bits 2:1 are forced to 0,
-            // and bit 0 is forced to 1."
-            IC_ENABLE_STATUS if self.enabled() => 1,
-            IC_ENABLE_STATUS => u32::from(self.ic_en()) | self.enable_status,
-            IC_FS_SPKLEN => self.fs_spklen,
-            IC_COMP_VERSION => COMP_VERSION,
-            IC_COMP_TYPE => COMP_TYPE,
-            // IC_COMP_PARAM_1 reads zero on this configuration; the rest
-            // are holes.
-            _ => 0,
-        }
-    }
-
-    fn write(&mut self, offset: u64, value: u32) {
-        self.write_field(offset, value);
-        self.settle_en();
-    }
-
-    fn write_field(&mut self, offset: u64, value: u32) {
-        let disabled = !self.enabled();
-        match offset {
-            IC_CON if disabled => {
-                // "Hardware protects against illegal values being programmed"
-                // in SPEED: 0, and high speed, which this configuration does
-                // not have, become IC_MAX_SPEED_MODE.
-                let con = value & CON_MASK;
-                self.con = match con & CON_SPEED_MASK {
-                    0 | CON_SPEED_MASK => (con & !CON_SPEED_MASK) | CON_SPEED_FAST,
-                    _ => con,
-                };
-            }
-            // Disabled, or (DW_apb_i2c databook, "Dynamic IC_TAR Update")
-            // enabled as a master that is not engaged in a transfer — the
-            // datasheet's note lifts the databook's empty-TX-FIFO condition.
-            IC_TAR if disabled || (self.con & CON_MASTER_MODE != 0 && !self.master_active()) => {
-                self.tar = value & 0xfff;
-            }
-            IC_SAR if disabled => self.sar = value & 0x3ff,
-            IC_DATA_CMD => {
-                // Disabled, the FIFO is held in reset; after an abort it is
-                // held flushed until IC_CLR_TX_ABRT is read.
-                if disabled || self.raw & INT_TX_ABRT != 0 {
-                    return;
-                }
-                if self.con & CON_MASTER_MODE == 0 && value & u32::from(CMD_READ) != 0 {
-                    // A read command from a slave: `ABRT_SLVRD_INTX`.
-                    self.slave_abort(ABRT_SLVRD_INTX);
-                    return;
-                }
-                if self.tx.len() < FIFO_DEPTH {
-                    self.tx.push_back(value as u16 & 0x7ff);
-                } else {
-                    self.raw |= INT_TX_OVER;
-                }
-            }
-            // "The minimum valid value is 6 [8]; hardware prevents values
-            // less than this being written, and if attempted results in 6 [8]
-            // being set" (each register's description).
-            IC_SS_SCL_HCNT if disabled => self.ss_hcnt = (value & 0xffff).max(HCNT_MIN),
-            IC_SS_SCL_LCNT if disabled => self.ss_lcnt = (value & 0xffff).max(LCNT_MIN),
-            IC_FS_SCL_HCNT if disabled => self.fs_hcnt = (value & 0xffff).max(HCNT_MIN),
-            IC_FS_SCL_LCNT if disabled => self.fs_lcnt = (value & 0xffff).max(LCNT_MIN),
-            IC_INTR_MASK => self.intr_mask = value & INT_MASK,
-            IC_RX_TL => self.rx_tl = (value & 0xff).min(FIFO_DEPTH as u32 - 1),
-            IC_TX_TL => self.tx_tl = (value & 0xff).min(FIFO_DEPTH as u32 - 1),
-            IC_ENABLE => {
-                let was = self.enabled();
-                self.enable = value & (ENABLE_ENABLE | ENABLE_TX_CMD_BLOCK);
-                match (was, self.enabled()) {
-                    (true, false) => self.disable(),
-                    (false, true) => {
-                        self.need_start = true;
-                        self.enable_status = 0;
-                    }
-                    _ => {}
-                }
-                // "The software can set this bit only when ENABLE is already
-                // set", and cannot clear it.
-                if was && self.enabled() && value & ENABLE_ABORT != 0 {
-                    self.abort_req = true;
-                }
-            }
-            IC_SDA_HOLD if disabled => self.sda_hold = value & 0x00ff_ffff,
-            // "A write can occur on this register if both ... DW_apb_i2c is
-            // disabled ... Slave part is inactive (IC_STATUS[6] = 0)".
-            IC_SLV_DATA_NACK_ONLY if disabled && !self.slave.active() => {
-                self.slv_data_nack = value & 1;
-            }
-            IC_DMA_CR => self.dma_cr = value & 0x3,
-            IC_DMA_TDLR => self.dma_tdlr = value & 0xf,
-            IC_DMA_RDLR => self.dma_rdlr = value & 0xf,
-            IC_SDA_SETUP if disabled => self.sda_setup = value & 0xff,
-            IC_ACK_GENERAL_CALL => self.ack_general_call = value & 1,
-            // "Attempting to program a value smaller than one results in the
-            // value one being written" (§12.2.11).
-            IC_FS_SPKLEN if disabled => self.fs_spklen = (value & 0xff).max(1),
-            _ => {}
-        }
-    }
-}
-
-fn save_outcome(w: &mut ChunkWriter<'_>, outcome: Outcome) -> Result<()> {
-    w.write_bool(outcome.rx.is_some())?;
-    w.write_u8(outcome.rx.unwrap_or(0))?;
-    w.write_u32(outcome.abort)?;
-    w.write_bool(outcome.stop_det)?;
-    w.write_bool(outcome.open)?;
-    w.write_bool(outcome.read)
-}
-
-fn load_outcome(r: &mut ChunkReader<'_>) -> Result<Outcome> {
-    let has_rx = r.read_bool()?;
-    let rx = r.read_u8()?;
-    Ok(Outcome {
-        rx: has_rx.then_some(rx),
-        abort: r.read_u32()?,
-        stop_det: r.read_bool()?,
-        open: r.read_bool()?,
-        read: r.read_bool()?,
-    })
-}
-
-/// The three outputs, once a board connects them.
-#[derive(Debug, Default)]
-struct Outputs {
-    irq: Option<WireSource>,
-    tx_dreq: Option<WireSource>,
-    rx_dreq: Option<WireSource>,
-}
-
-/// The register block and the engine behind it.
-struct Shared {
-    state: Mutex<State>,
-    bus: Arc<I2cBus>,
-    outputs: Mutex<Outputs>,
-    /// The lock-free half of the lazy contract.
-    tick: AtomicU64,
-    next_event: AtomicU64,
-    lazy: LazyLink,
-    /// The `RESETS` line.
-    reset: ResetInput,
-    /// The pins, once a board has said which bank they are in.
-    io: Mutex<Option<Arc<Pins>>>,
-    /// A command is waiting for a line: a pin moving is worth a look.
-    waiting: AtomicBool,
-    /// Enabled: an edge on a line may be a START, a STOP or a slave's clock.
-    live: AtomicBool,
-    /// The lines carry something of this block's — a command bit by bit, a
-    /// clock held, a slave listening — so a register access says when it is
-    /// made ([`PinBank::mark`]).
-    marks: AtomicBool,
-    /// [`Shared::pump_at`] is running, and was asked for again meanwhile: a
-    /// level it drove came back through the pins.
-    pumping: AtomicBool,
-    again: AtomicBool,
-}
-
+/// The RP2350's configuration of the DW_apb_i2c (§12.2.2 and the register
+/// listing): sixteen-entry FIFOs, an empty TX FIFO holding the bus, fast
+/// mode plus at most, `RESTART_DET`, and the listing's component registers
+/// (`IC_COMP_PARAM_1` reads zero).
+static RP2350: Config = Config {
+    depth: FIFO_DEPTH,
+    hold_on_empty: true,
+    tar_10bit: false,
+    max_speed: 2,
+    con_mask: 0x3ff,
+    con_reset: 0x65,
+    int_mask: 0x1fff,
+    holes: &[],
+    comp_param_1: 0,
+    comp_version: 0x3230_312a,
+    comp_type: 0x4457_0140,
+};
 /// Where the controller's lines are: Bank 0's pins, and the QSPI bank's
 /// too once a board has said where that is.
 #[derive(Debug, Clone)]
 struct Pins {
-    banks: Vec<Lines>,
+    banks: Vec<BankLines>,
 }
 
 /// One bank the lines are on: the bank, pin function 3 on it and the pins
 /// each line is on.
 #[derive(Debug, Clone)]
-struct Lines {
+struct BankLines {
     bank: Arc<PinBank>,
     function: Arc<PinFunction>,
     sda: u64,
@@ -2308,7 +452,11 @@ impl Pins {
     /// The latest instant anybody has said the pins were at
     /// ([`PinBank::latest`]).
     fn latest(&self) -> u64 {
-        self.banks.iter().map(|l| l.bank.latest()).max().unwrap_or(0)
+        self.banks
+            .iter()
+            .map(|l| l.bank.latest())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Say that the lines move at tick `at` ([`PinBank::mark`]).
@@ -2337,610 +485,67 @@ impl Pins {
     }
 }
 
+impl dw::Lines for Pins {
+    fn levels(&self) -> (bool, bool) {
+        Pins::levels(self)
+    }
+
+    fn observed(&self) -> bool {
+        Pins::observed(self)
+    }
+
+    fn latest(&self) -> u64 {
+        Pins::latest(self)
+    }
+
+    fn mark(&self, at: u64) {
+        Pins::mark(self, at);
+    }
+
+    fn now(&self, requester: u32) -> u64 {
+        Pins::now(self, requester)
+    }
+
+    fn pulled_low(&self) -> Option<(bool, bool)> {
+        // What this controller drives, as the first bank has it: every
+        // bank is driven alike.
+        let first = self.banks.first()?;
+        let (_, oe) = first.function.levels();
+        Some((oe & first.scl != 0, oe & first.sda != 0))
+    }
+
+    fn pull(&self, scl: bool, low: bool) {
+        Pins::pull(self, scl, low);
+    }
+}
+
+/// The controller with what the RP2350 puts around it: the `RESETS` line
+/// and the pins. Dereferences to the [`Engine`].
+struct Shared {
+    engine: Engine,
+    /// The `RESETS` line.
+    reset: ResetInput,
+    /// The pins, once a board has said which bank they are in.
+    pins: Mutex<Option<Arc<Pins>>>,
+}
+
+impl Deref for Shared {
+    type Target = Engine;
+
+    fn deref(&self) -> &Engine {
+        &self.engine
+    }
+}
+
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = f.debug_struct("Shared");
-        match self.state.try_lock() {
-            Some(state) => s.field("state", &*state),
-            None => s.field("state", &"<locked>"),
-        };
-        s.finish()
+        self.engine.fmt(f)
     }
 }
 
 impl Shared {
-    fn next_event_tick(&self) -> Option<u64> {
-        match self.next_event.load(Ordering::Relaxed) {
-            NEVER => None,
-            at => Some(at),
-        }
-    }
-
-    /// Republish what the lock-free lazy surface reads.
-    fn republish(&self, state: &State) {
-        self.tick.store(state.tick, Ordering::Relaxed);
-        let wire = state.flight.and_then(|f| f.wire);
-        // A command on the lines is due when its next edge is, however long
-        // ago that should have been.
-        let next = match wire {
-            Some(wire) if wire.at != NEVER => wire.at.max(state.tick.saturating_add(1)),
-            Some(_) => NEVER,
-            None => state.flight.map_or(NEVER, |f| f.done_at),
-        }
-        .min(match state.timer_due() {
-            NEVER => NEVER,
-            due => due.max(state.tick.saturating_add(1)),
-        });
-        self.next_event.store(
-            if next > state.tick { next } else { NEVER },
-            Ordering::Relaxed,
-        );
-        self.live.store(state.ic_en(), Ordering::Release);
-        self.marks.store(
-            wire.is_some() || !state.scl_out || state.slave_on(),
-            Ordering::Release,
-        );
-    }
-
-    /// Drive the three outputs from the state. **No lock held.**
-    fn refresh_outputs(&self) {
-        let (irq, tx, rx) = {
-            let state = self.state.lock();
-            (
-                state.raw_intr() & state.intr_mask != 0,
-                state.enabled()
-                    && state.dma_cr & DMA_TDMAE != 0
-                    && state.raw & INT_TX_ABRT == 0
-                    && state.tx.len() <= state.dma_tdlr as usize,
-                state.dma_cr & DMA_RDMAE != 0 && state.rx.len() > state.dma_rdlr as usize,
-            )
-        };
-        let (irq_pin, tx_pin, rx_pin) = {
-            let outputs = self.outputs.lock();
-            (
-                outputs.irq.clone(),
-                outputs.tx_dreq.clone(),
-                outputs.rx_dreq.clone(),
-            )
-        };
-        for (pin, level) in [(irq_pin, irq), (tx_pin, tx), (rx_pin, rx)] {
-            if let Some(pin) = pin {
-                pin.set(Level::from_bool(level));
-            }
-        }
-    }
-
-    /// Put `plan` on the bus. Returns what happened and how many SCL half
-    /// periods it took. **No lock held.**
-    fn run(&self, plan: Plan) -> (Outcome, u64) {
-        let bus = &*self.bus;
-        let mut half = 0u64;
-        let mut out = Outcome {
-            open: plan.was_open,
-            read: plan.was_read,
-            ..Outcome::default()
-        };
-        let stop = |out: &mut Outcome, half: &mut u64| {
-            bus.stop();
-            *half += u64::from(STOP_HALF_PERIODS);
-            out.stop_det = true;
-            out.open = false;
-        };
-        if plan.abort != 0 {
-            out.abort = plan.abort;
-            if plan.stop {
-                stop(&mut out, &mut half);
-            }
-            return (out, half);
-        }
-        if plan.stop_first {
-            stop(&mut out, &mut half);
-        }
-        if let Some(target) = plan.address {
-            let dir = if plan.read {
-                Direction::Read
-            } else {
-                Direction::Write
-            };
-            if plan.sbyte {
-                // A START, `0000 0001`, a dummy acknowledge nobody gives,
-                // and the repeated START the address then follows
-                // (§12.2.6.4). Hardware receivers do not respond to it, so
-                // the targets on the named bus are not told of it.
-                half += u64::from(START_HALF_PERIODS + BYTE_HALF_PERIODS);
-            }
-            half += u64::from(START_HALF_PERIODS + BYTE_HALF_PERIODS);
-            out.open = true;
-            out.read = plan.read;
-            let nack = match target {
-                Target::Seven(a) => bus
-                    .start(Address::Seven(a), dir)
-                    .is_ack()
-                    .then_some(())
-                    .ok_or(ABRT_7B_ADDR_NOACK),
-                Target::GeneralCall => bus
-                    .start(GENERAL_CALL, Direction::Write)
-                    .is_ack()
-                    .then_some(())
-                    .ok_or(ABRT_GCALL_NOACK),
-                Target::Ten(a) => {
-                    // UM10204 §3.1.11: the header, the second byte, and for
-                    // a read a repeated START with the header again.
-                    let address = Address::Ten(a);
-                    half += u64::from(BYTE_HALF_PERIODS);
-                    if !bus.ten_bit_header((a >> 8) as u8 & 0b11).is_ack() {
-                        Err(ABRT_10ADDR1_NOACK)
-                    } else if !bus.start(address, Direction::Write).is_ack() {
-                        Err(ABRT_10ADDR2_NOACK)
-                    } else if plan.read {
-                        half += u64::from(START_HALF_PERIODS + BYTE_HALF_PERIODS);
-                        bus.start(address, Direction::Read)
-                            .is_ack()
-                            .then_some(())
-                            .ok_or(ABRT_10ADDR1_NOACK)
-                    } else {
-                        Ok(())
-                    }
-                }
-            };
-            if let Err(source) = nack {
-                out.abort = source;
-                stop(&mut out, &mut half);
-                return (out, half);
-            }
-        }
-        half += u64::from(BYTE_HALF_PERIODS);
-        if plan.read {
-            let ack = if plan.ack { Ack::Ack } else { Ack::Nack };
-            out.rx = Some(bus.read(ack));
-        } else if !bus.write(plan.data).is_ack() {
-            out.abort = ABRT_TXDATA_NOACK;
-            stop(&mut out, &mut half);
-            return (out, half);
-        }
-        if plan.stop {
-            stop(&mut out, &mut half);
-        }
-        (out, half)
-    }
-
-    fn io(&self) -> Option<Arc<Pins>> {
-        self.io.lock().clone()
-    }
-
-    /// Whether SCL and SDA are each on a pin and idle high. **No lock
-    /// held.**
-    fn lines(&self) -> (bool, bool) {
-        match self.io() {
-            Some(pins) => pins.levels(),
-            None => (true, true),
-        }
-    }
-
-    /// The tick a line that has just moved moved on: the latest instant
-    /// anybody gave for the pins, or where the scheduler or this block
-    /// stand if later.
-    fn edge_tick(&self, pins: &Pins) -> u64 {
-        let present = self.lazy.handle().map_or(0, |h| h.present_tick());
-        pins.latest()
-            .max(present)
-            .max(self.tick.load(Ordering::Relaxed))
-    }
-
-    /// Put on the pins what the master and the slave between them pull low.
-    /// One line at a time, in the order that makes no START or STOP of it:
-    /// the clock first when it is going low, SDA first otherwise. **No lock
-    /// held.**
-    fn drive_pins(&self) {
-        let Some(pins) = self.io() else {
-            return;
-        };
-        let (scl_low, sda_low) = {
-            let state = self.state.lock();
-            (
-                !state.scl_out || state.slave.scl_pin,
-                !state.sda_out || state.slave.sda_pin,
-            )
-        };
-        let Some(first) = pins.banks.first() else {
-            return;
-        };
-        let (_, oe) = first.function.levels();
-        let (scl_was, sda_was) = (oe & first.scl != 0, oe & first.sda != 0);
-        let scl = |low: bool| {
-            if low != scl_was {
-                pins.pull(true, low);
-            }
-        };
-        let sda = |low: bool| {
-            if low != sda_was {
-                pins.pull(false, low);
-            }
-        };
-        if scl_low && !scl_was {
-            scl(scl_low);
-            sda(sda_low);
-        } else {
-            sda(sda_low);
-            scl(scl_low);
-        }
-    }
-
-    /// What `plan` is on the lines, item by item, with what the targets on
-    /// the named bus contribute to each: they are asked here, in order, as
-    /// [`Shared::run`] asks them — but a byte nobody on the named bus
-    /// acknowledges is not the end of it, because something on the pins
-    /// may. **No lock held.**
-    fn script(&self, plan: Plan) -> Wire {
-        let bus = &*self.bus;
-        let mut wire = Wire {
-            items: [Item::Stop; MAX_ITEMS],
-            len: 0,
-            idx: 0,
-            phase: PH_SDA,
-            bit: 0,
-            shift: 0,
-            acked: false,
-            at: 0,
-            out: Outcome {
-                open: plan.was_open,
-                read: plan.was_read,
-                ..Outcome::default()
-            },
-        };
-        if plan.abort != 0 {
-            wire.out.abort = plan.abort;
-            if plan.stop {
-                bus.stop();
-                wire.push(Item::Stop);
-            }
-            return wire;
-        }
-        if plan.stop_first {
-            bus.stop();
-            wire.push(Item::Stop);
-        }
-        if let Some(target) = plan.address {
-            let dir = if plan.read {
-                Direction::Read
-            } else {
-                Direction::Write
-            };
-            wire.out.read = plan.read;
-            if plan.sbyte {
-                // §12.2.6.4, Figure 79: the START byte and its dummy
-                // acknowledge, after which the address's START is a
-                // repeated one.
-                wire.push(Item::Start);
-                wire.push(Item::Tx {
-                    byte: START_BYTE,
-                    ack: false,
-                    nack: ABRT_SBYTE_ACKDET,
-                });
-            }
-            wire.push(Item::Start);
-            match target {
-                Target::Seven(a) => wire.push(Item::Tx {
-                    byte: (a << 1) | dir.bit(),
-                    ack: bus.start(Address::Seven(a), dir).is_ack(),
-                    nack: ABRT_7B_ADDR_NOACK,
-                }),
-                Target::GeneralCall => wire.push(Item::Tx {
-                    byte: 0,
-                    ack: bus.start(GENERAL_CALL, Direction::Write).is_ack(),
-                    nack: ABRT_GCALL_NOACK,
-                }),
-                Target::Ten(a) => {
-                    let address = Address::Ten(a);
-                    let high = (a >> 8) as u8 & 0b11;
-                    let header = 0xf0 | (high << 1);
-                    wire.push(Item::Tx {
-                        byte: header,
-                        ack: bus.ten_bit_header(high).is_ack(),
-                        nack: ABRT_10ADDR1_NOACK,
-                    });
-                    wire.push(Item::Tx {
-                        byte: a as u8,
-                        ack: bus.start(address, Direction::Write).is_ack(),
-                        nack: ABRT_10ADDR2_NOACK,
-                    });
-                    if plan.read {
-                        wire.push(Item::Start);
-                        wire.push(Item::Tx {
-                            byte: header | 1,
-                            ack: bus.start(address, Direction::Read).is_ack(),
-                            nack: ABRT_10ADDR1_NOACK,
-                        });
-                    }
-                }
-            }
-        }
-        if plan.read {
-            let ack = if plan.ack { Ack::Ack } else { Ack::Nack };
-            wire.push(Item::Rx {
-                byte: bus.read(ack),
-                ack: plan.ack,
-                wait: !plan.stop,
-            });
-        } else {
-            wire.push(Item::Tx {
-                byte: plan.data,
-                ack: bus.write(plan.data).is_ack(),
-                nack: ABRT_TXDATA_NOACK,
-            });
-        }
-        if plan.stop {
-            bus.stop();
-            wire.push(Item::Stop);
-        }
-        wire
-    }
-
-    /// Run the engine up to the tick the state stands at. **No lock held**:
-    /// the bus is an outward call.
-    fn pump(&self) {
-        self.pump_at(None);
-    }
-
-    /// [`Shared::pump`] for a register write: `writer` is where the
-    /// processor making it stands, which is where an edge it causes
-    /// happens.
-    fn pump_at(&self, writer: Option<u64>) {
-        if self.pumping.swap(true, Ordering::AcqRel) {
-            // Reached from inside itself: an edge this drove came back
-            // through the pins. The pass under way goes round again.
-            self.again.store(true, Ordering::Release);
-            return;
-        }
-        loop {
-            self.again.store(false, Ordering::Release);
-            self.pump_once(writer);
-            if !self.again.load(Ordering::Acquire) {
-                break;
-            }
-        }
-        self.pumping.store(false, Ordering::Release);
-        {
-            let state = self.state.lock();
-            self.republish(&state);
-        }
-        self.refresh_outputs();
-    }
-
-    fn pump_once(&self, writer: Option<u64>) {
-        let pins = self.io();
-        // The latest instant anybody has given for the pins: this write's,
-        // or the one whose effect on a line brought the engine here.
-        let hint = writer
-            .unwrap_or(0)
-            .max(pins.as_ref().map_or(0, |pins| pins.latest()));
-        // What the slave's filters and timed lines owe up to this instant.
-        let timed = {
-            let mut state = self.state.lock();
-            let now = state.tick.max(hint);
-            state.timers(now)
-        };
-        if timed {
-            self.drive_pins();
-        }
-        loop {
-            // The command on the lines, as far as it goes now.
-            if let Some(pins) = &pins {
-                loop {
-                    let (scl, sda) = pins.levels();
-                    let (result, now) = {
-                        let mut state = self.state.lock();
-                        if state.flight.is_none_or(|f| f.wire.is_none()) {
-                            break;
-                        }
-                        let now = state.tick.max(hint);
-                        (state.wire_step(now, scl, sda), now)
-                    };
-                    if result & WIRE_ABORTED != 0 {
-                        // The named bus was not told when its own targets
-                        // declined: the transfer went on for the pins.
-                        self.bus.stop();
-                    }
-                    if result & WIRE_DROVE == 0 {
-                        break;
-                    }
-                    // Whoever the edge reaches learns when it happened.
-                    pins.mark(now);
-                    self.drive_pins();
-                }
-            }
-            let (scl, sda) = self.lines();
-            let wired = pins.as_ref().is_some_and(|pins| pins.observed());
-            let plan = {
-                let mut state = self.state.lock();
-                // A master holding the clock between two commands is not
-                // waiting for it, and what SDA shows is then its own affair;
-                // on observed lines somebody else's transfer is a busy bus —
-                // unless it began too recently for this master's input path
-                // to have seen it, in which case the two START together and
-                // contend (§12.2.8).
-                let held = !state.scl_out;
-                let now = state.tick.max(hint);
-                let unseen = wired
-                    && state.bus_busy
-                    && now < state.busy_at.saturating_add(state.input_ticks());
-                let free = !(wired && state.bus_busy) || unseen;
-                let scl = (scl && free) || held;
-                let plan = state.step(scl, sda || held || unseen);
-                let waiting = !scl && plan.is_none() && !state.tx.is_empty();
-                self.waiting.store(waiting, Ordering::Release);
-                plan
-            };
-            let Some(plan) = plan else { break };
-            if wired {
-                let mut wire = self.script(plan);
-                let mut state = self.state.lock();
-                let (held_at, hold) = (state.scl_t0, state.hold_ticks());
-                let idle = state.scl_out;
-                if let Some(flight) = &mut state.flight
-                    && flight.outcome.is_none()
-                {
-                    wire.at = if idle {
-                        flight.start.max(hint)
-                    } else {
-                        held_at.saturating_add(hold)
-                    };
-                    flight.wire = Some(wire);
-                }
-                continue;
-            }
-            // Nobody is watching: the lines show their idle levels, and a
-            // clock held for a transfer that was watched is let go.
-            let held = {
-                let mut state = self.state.lock();
-                let held = !(state.scl_out && state.sda_out);
-                state.scl_out = true;
-                state.sda_out = true;
-                held
-            };
-            if held {
-                self.drive_pins();
-            }
-            let (outcome, half) = self.run(plan);
-            let mut state = self.state.lock();
-            let ticks = (half * state.scl_ticks()).div_ceil(2);
-            if let Some(flight) = &mut state.flight
-                && flight.outcome.is_none()
-            {
-                flight.done_at = flight.start.saturating_add(ticks);
-                flight.outcome = Some(outcome);
-            }
-        }
-        let stretched = self
-            .state
-            .lock()
-            .flight
-            .is_some_and(|f| f.wire.is_some_and(|w| w.at == NEVER));
-        if stretched {
-            self.waiting.store(true, Ordering::Release);
-        }
-    }
-
-    /// The lines moved: an edge for the slave and for the bus-busy watch —
-    /// through the spike filters while the slave listens, when its time
-    /// comes. **No lock held.**
-    fn edges(&self, pins: &Pins) {
-        let (scl, sda) = pins.levels();
-        let now = self.edge_tick(pins);
-        let (moved, due) = {
-            let mut state = self.state.lock();
-            let before = self.next_event.load(Ordering::Relaxed);
-            let moved = state.raw_edge(now, scl, sda);
-            // A filtered edge now due, or one this edge consumed: either way
-            // the event published before is not the device's any more, and
-            // a stale one would stop the next catch-up short of it.
-            self.republish(&state);
-            let due = state.timer_due() != NEVER
-                || self.next_event.load(Ordering::Relaxed) != before;
-            (moved, due)
-        };
-        self.drive_pins();
-        if moved {
-            self.refresh_outputs();
-        }
-        if due && let Some(handle) = self.lazy.handle() {
-            // A filtered edge or a slave's line is due: the round must end
-            // there.
-            handle.event_moved();
-        }
-    }
-
-    /// Take the lines as they are, without making an edge of the difference
-    /// from what was last seen: after a reset, an enable or a change of the
-    /// mux. §12.2.10.1.1 warns that the part itself can take a false START
-    /// there; the model does not.
-    fn resync(&self) {
-        let Some(pins) = self.io() else {
-            return;
-        };
-        let (scl, sda) = pins.levels();
-        let moved = {
-            let mut state = self.state.lock();
-            state.slave.scl = scl;
-            state.slave.sda = sda;
-            state.filter = [
-                Filter {
-                    raw: scl,
-                    since: NEVER,
-                },
-                Filter {
-                    raw: sda,
-                    since: NEVER,
-                },
-            ];
-            // A filtered edge that was due is gone with it: what was
-            // published must not stop the next catch-up short.
-            let before = self.next_event.load(Ordering::Relaxed);
-            self.republish(&state);
-            self.next_event.load(Ordering::Relaxed) != before
-        };
-        if moved && let Some(handle) = self.lazy.handle() {
-            handle.event_moved();
-        }
-    }
-
-    fn advance_to(&self, tick: u64) {
-        // An edge on the lines happens at its own tick, which a jump past
-        // several of them must not move: stop at each.
-        loop {
-            {
-                let mut state = self.state.lock();
-                if tick <= state.tick {
-                    return;
-                }
-                if state.flight.is_none()
-                    && state.tx.is_empty()
-                    && !state.abort_req
-                    && state.timer_due() == NEVER
-                {
-                    // Idle: nothing the engine could start or finish, and
-                    // every output a function of registers that did not
-                    // move. This is every round of a board whose firmware
-                    // does not use the block.
-                    state.tick = tick;
-                    self.tick.store(tick, Ordering::Relaxed);
-                    return;
-                }
-                let edge = state
-                    .flight
-                    .and_then(|f| f.wire)
-                    .map_or(NEVER, |w| w.at)
-                    .min(state.timer_due())
-                    .max(state.tick.saturating_add(1));
-                state.tick = tick.min(edge);
-            }
-            self.pump();
-        }
-    }
-}
-
-impl Shared {
-    /// Every register back to its reset value, for a machine reset or the
-    /// `RESETS` line. Called with no lock held.
-    fn reset_registers(&self) {
-        let open = {
-            let mut state = self.state.lock();
-            let open = state.open;
-            *state = State {
-                tick: state.tick,
-                ..State::power_on()
-            };
-            self.republish(&state);
-            open
-        };
-        self.waiting.store(false, Ordering::Release);
-        if open {
-            // The lines are released, which the targets see as a STOP.
-            self.bus.stop();
-        }
-        self.resync();
-        self.drive_pins();
-        self.refresh_outputs();
+    fn pins(&self) -> Option<Arc<Pins>> {
+        self.pins.lock().clone()
     }
 }
 
@@ -2949,7 +554,7 @@ impl Shared {
     /// has a target on it (module documentation, "What pulls a line up").
     /// Called with no lock held.
     fn board_pull_ups(&self) {
-        let Some(pins) = self.io() else {
+        let Some(pins) = self.pins() else {
             return;
         };
         for bank in &pins.banks {
@@ -2962,28 +567,15 @@ impl Shared {
             bank.bank.set_board_pull_ups(lines, on);
         }
     }
-
-    /// A line may have come up: let a command that was waiting for it go.
-    fn lines_moved(&self) {
-        if self.waiting.load(Ordering::Acquire) {
-            self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
-            self.pump();
-            // The engine may have an edge due that no register access
-            // armed: the round must end there.
-            if let Some(handle) = self.lazy.handle() {
-                handle.event_moved();
-            }
-        }
-    }
 }
 
 impl PinClient for Shared {
     fn inputs_changed(&self, _inputs: u64, changed: u64) {
         if self.live.load(Ordering::Acquire)
-            && let Some(pins) = self.io()
+            && let Some(pins) = self.pins()
             && pins.concerns(changed)
         {
-            self.edges(&pins);
+            self.edges(&*pins);
         }
         self.lines_moved();
     }
@@ -3011,92 +603,22 @@ impl Resettable for Shared {
     }
 }
 
-impl Shared {
-    /// Where the processor making this access stands on the pins' clock,
-    /// noted for whoever the access moves a line under
-    /// ([`PinBank::mark`]) — asked only while the lines carry something
-    /// of this block's or somebody watches them.
-    fn mark(&self, attrs: MemAttrs) -> Option<u64> {
-        let pins = self.io()?;
-        if !self.marks.load(Ordering::Acquire) && !pins.observed() {
-            return None;
-        }
-        let at = pins.now(attrs.requester.0);
-        pins.mark(at);
-        Some(at)
-    }
-}
-
 impl RegBlock for Shared {
     fn held_in_reset(&self) -> bool {
         self.reset.held()
     }
 
     fn read_reg(&self, offset: u64, attrs: MemAttrs) -> core::result::Result<u32, BusError> {
-        if attrs.debug {
-            // Answered from where the device stands; a debug read changes
-            // nothing.
-            return Ok(self.state.lock().read(offset, true));
-        }
-        self.lazy.sync(self.tick.load(Ordering::Relaxed));
-        let at = self.mark(attrs);
-        let (value, held) = {
-            let mut state = self.state.lock();
-            let now = state.tick.max(at.unwrap_or(0));
-            // What the filters owed before this instant, first.
-            let timed = state.timers(now);
-            let value = state.read(offset, false);
-            // A read that made room in the RX FIFO lets a held clock go.
-            let held = state.slave.hold != HOLD_NONE;
-            state.slave_service(now);
-            state.slave_settle(now);
-            (value, held || timed)
-        };
-        if held {
-            self.drive_pins();
-        }
-        // Reading IC_CLR_TX_ABRT lets the FIFO go, and a command may be
-        // waiting behind TX_CMD_BLOCK or an abort request.
-        self.pump_at(at);
-        self.lazy.settle(self.next_event_tick());
-        Ok(value)
+        Ok(self.engine.reg_read(offset, attrs))
     }
 
     fn write_reg(&self, offset: u64, wdata: u32, op: AliasOp, attrs: MemAttrs) -> MemResult {
-        if attrs.debug {
-            // A debug write could put a command on the bus; refused rather
-            // than guessed at.
-            return Err(BusError::BadAccess);
-        }
-        self.lazy.sync(self.tick.load(Ordering::Relaxed));
-        let at = self.mark(attrs);
-        let enabled = {
-            let mut state = self.state.lock();
-            let now = state.tick.max(at.unwrap_or(0));
-            state.timers(now);
-            let value = match op {
-                AliasOp::Write => wdata,
-                // The interposer's read-modify-write, its read half without
-                // side effects: see the module docs.
-                _ => op.apply(state.read(offset, true), wdata),
-            };
-            let was = state.ic_en();
-            state.write(offset, value);
-            state.slave_service(now);
-            state.slave_settle(now);
-            // Enabled from idle: whatever is on the lines is where the input
-            // path starts. A block enabled again before it went idle has been
-            // following them all along.
-            !was && state.enabled()
-        };
-        if enabled {
-            // Whatever is on the lines is where they start from.
-            self.resync();
-        }
-        self.drive_pins();
-        self.pump_at(at);
-        self.lazy.settle(self.next_event_tick());
-        Ok(())
+        // The interposer's read-modify-write, its read half without side
+        // effects: see the module docs.
+        self.engine.reg_write(offset, attrs, |current| match op {
+            AliasOp::Write => wdata,
+            _ => op.apply(current, wdata),
+        })
     }
 }
 
@@ -3153,28 +675,34 @@ impl I2c {
     /// listening for it in both banks. `false` if they already are there,
     /// or if the lines are on no Bank 0 yet ([`I2c::attach`] first).
     pub fn attach_qspi(&self, bank: &Arc<PinBank>, unit: u32) -> bool {
-        let (sda, scl) = (table::i2c(unit, false) & 0xff, table::i2c(unit, true) & 0xff);
+        let (sda, scl) = (
+            table::i2c(unit, false) & 0xff,
+            table::i2c(unit, true) & 0xff,
+        );
         self.attach_lines(bank, sda, scl, true)
     }
 
     fn attach_lines(&self, bank: &Arc<PinBank>, sda: u64, scl: u64, second: bool) -> bool {
         // Claimed before the leaf lock: the bank's own is a device lock.
-        let lines = Lines {
+        let lines = BankLines {
             bank: Arc::clone(bank),
             function: bank.function(FUNCSEL_I2C),
             sda,
             scl,
         };
-        {
-            let mut io = self.shared.io.lock();
+        let pins = {
+            let mut io = self.shared.pins.lock();
             let mut pins = match (&*io, second) {
                 (None, false) => Pins { banks: Vec::new() },
                 (Some(pins), true) if pins.banks.len() == 1 => (**pins).clone(),
                 _ => return false,
             };
             pins.banks.push(lines);
-            *io = Some(Arc::new(pins));
-        }
+            let pins = Arc::new(pins);
+            *io = Some(Arc::clone(&pins));
+            pins
+        };
+        self.shared.set_lines(Some(pins as Arc<dyn dw::Lines>));
         bank.watch(
             Arc::downgrade(&self.shared) as Weak<dyn PinClient>,
             sda | scl,
@@ -3187,19 +715,9 @@ impl I2c {
     #[must_use]
     pub fn with_bus(bus: Arc<I2cBus>) -> I2c {
         let shared = Arc::new(Shared {
-            state: Mutex::with_rank(LockRank::DEVICE, State::power_on()),
-            bus,
-            outputs: Mutex::with_rank(LockRank::WIRE, Outputs::default()),
-            tick: AtomicU64::new(0),
-            next_event: AtomicU64::new(NEVER),
-            lazy: LazyLink::new(),
+            engine: Engine::new(bus, &RP2350),
             reset: ResetInput::new(),
-            io: Mutex::with_rank(LockRank::LEAF, None),
-            waiting: AtomicBool::new(false),
-            live: AtomicBool::new(false),
-            marks: AtomicBool::new(false),
-            pumping: AtomicBool::new(false),
-            again: AtomicBool::new(false),
+            pins: Mutex::with_rank(LockRank::LEAF, None),
         });
         let region = Arc::new(Region::io(
             "i2c",
@@ -3238,258 +756,12 @@ impl Device for I2c {
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         // First, so that everything `load` derives sees it (`resetin`).
         self.shared.reset.save(w)?;
-        let state = self.shared.state.lock().clone();
-        for word in [
-            state.con,
-            state.tar,
-            state.sar,
-            state.ss_hcnt,
-            state.ss_lcnt,
-            state.fs_hcnt,
-            state.fs_lcnt,
-            state.intr_mask,
-            state.raw,
-            state.rx_tl,
-            state.tx_tl,
-            state.enable,
-            state.sda_hold,
-            state.abrt_source,
-            state.slv_data_nack,
-            state.dma_cr,
-            state.dma_tdlr,
-            state.dma_rdlr,
-            state.sda_setup,
-            state.ack_general_call,
-            state.fs_spklen,
-        ] {
-            w.write_u32(word)?;
-        }
-        for fifo in [&state.tx, &state.rx] {
-            w.write_u8(fifo.len() as u8)?;
-            for word in fifo {
-                w.write_u16(*word)?;
-            }
-        }
-        let flight = state
-            .flight
-            .filter(|f| f.outcome.is_some() || f.wire.is_some());
-        w.write_bool(flight.is_some())?;
-        let (start, done_at, outcome) = flight.map_or((0, NEVER, Outcome::default()), |f| {
-            (f.start, f.done_at, f.outcome.unwrap_or_default())
-        });
-        w.write_u64(start)?;
-        w.write_u64(done_at)?;
-        save_outcome(w, outcome)?;
-        // The command on the lines, if it is there.
-        let wire = flight.and_then(|f| f.wire);
-        w.write_bool(wire.is_some())?;
-        if let Some(wire) = wire {
-            for item in wire.items {
-                let (kind, byte, ack, nack) = match item {
-                    Item::Start => (0, 0, false, 0),
-                    Item::Stop => (1, 0, false, 0),
-                    Item::Tx { byte, ack, nack } => (2, byte, ack, nack),
-                    Item::Rx { byte, ack, wait } => (3, byte, ack, u32::from(wait)),
-                };
-                w.write_u8(kind)?;
-                w.write_u8(byte)?;
-                w.write_bool(ack)?;
-                w.write_u32(nack)?;
-            }
-            for byte in [wire.len, wire.idx, wire.phase, wire.bit, wire.shift] {
-                w.write_u8(byte)?;
-            }
-            w.write_bool(wire.acked)?;
-            w.write_u64(wire.at)?;
-            save_outcome(w, wire.out)?;
-        }
-        w.write_bool(state.scl_out)?;
-        w.write_bool(state.sda_out)?;
-        w.write_u64(state.scl_t0)?;
-        w.write_bool(state.bus_busy)?;
-        w.write_u64(state.busy_at)?;
-        for filter in state.filter {
-            w.write_bool(filter.raw)?;
-            w.write_u64(filter.since)?;
-        }
-        w.write_u32(state.enable_status)?;
-        let slave = state.slave;
-        for flag in [
-            slave.scl,
-            slave.sda,
-            slave.read,
-            slave.addressed,
-            slave.first,
-            slave.ten_second,
-            slave.ten_matched,
-            slave.acked,
-            slave.sda_low,
-            slave.scl_low,
-            slave.sda_pin,
-            slave.scl_pin,
-        ] {
-            w.write_bool(flag)?;
-        }
-        for at in [slave.sda_at, slave.scl_at, slave.fell_at] {
-            w.write_u64(at)?;
-        }
-        for byte in [
-            slave.phase as u8,
-            slave.count,
-            slave.shift,
-            slave.hold,
-            slave.pending,
-            slave.tx,
-        ] {
-            w.write_u8(byte)?;
-        }
-        for flag in [
-            state.open,
-            state.open_read,
-            state.need_start,
-            state.first_rx,
-            state.abort_req,
-        ] {
-            w.write_bool(flag)?;
-        }
-        w.write_u64(state.tick)?;
-        // Which targets took the open transfer is routing the fabric holds
-        // and no device's chunk does (`I2cBus::restore_transaction`).
-        Transaction::save(self.shared.bus.transaction(), w)?;
-        // Not a register, and not derivable: it says what the last look at
-        // the lines found, and decides whether the next pin edge is one.
-        w.write_bool(self.shared.waiting.load(Ordering::Acquire))
-        // The output wires are wiring, not chip state.
+        self.shared.save_state(w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         self.shared.reset.load(r)?;
-        let mut state = State::power_on();
-        state.con = r.read_u32()? & CON_MASK;
-        state.tar = r.read_u32()? & 0xfff;
-        state.sar = r.read_u32()? & 0x3ff;
-        state.ss_hcnt = r.read_u32()? & 0xffff;
-        state.ss_lcnt = r.read_u32()? & 0xffff;
-        state.fs_hcnt = r.read_u32()? & 0xffff;
-        state.fs_lcnt = r.read_u32()? & 0xffff;
-        state.intr_mask = r.read_u32()? & INT_MASK;
-        state.raw = r.read_u32()? & INT_LATCHED;
-        state.rx_tl = r.read_u32()?.min(FIFO_DEPTH as u32 - 1);
-        state.tx_tl = r.read_u32()?.min(FIFO_DEPTH as u32 - 1);
-        state.enable = r.read_u32()? & (ENABLE_ENABLE | ENABLE_TX_CMD_BLOCK);
-        state.sda_hold = r.read_u32()? & 0x00ff_ffff;
-        state.abrt_source = r.read_u32()?;
-        state.slv_data_nack = r.read_u32()? & 1;
-        state.dma_cr = r.read_u32()? & 0x3;
-        state.dma_tdlr = r.read_u32()? & 0xf;
-        state.dma_rdlr = r.read_u32()? & 0xf;
-        state.sda_setup = r.read_u32()? & 0xff;
-        state.ack_general_call = r.read_u32()? & 1;
-        state.fs_spklen = r.read_u32()? & 0xff;
-        for fifo in [&mut state.tx, &mut state.rx] {
-            let len = usize::from(r.read_u8()?);
-            if len > FIFO_DEPTH {
-                return Err(Error::State("an I2C snapshot overfills a FIFO".to_string()));
-            }
-            for _ in 0..len {
-                fifo.push_back(r.read_u16()? & 0xfff);
-            }
-        }
-        let in_flight = r.read_bool()?;
-        let start = r.read_u64()?;
-        let done_at = r.read_u64()?;
-        let outcome = load_outcome(r)?;
-        let wire = if r.read_bool()? {
-            let mut items = [Item::Stop; MAX_ITEMS];
-            for item in &mut items {
-                let (kind, byte, ack, nack) =
-                    (r.read_u8()?, r.read_u8()?, r.read_bool()?, r.read_u32()?);
-                *item = match kind {
-                    0 => Item::Start,
-                    2 => Item::Tx { byte, ack, nack },
-                    3 => Item::Rx {
-                        byte,
-                        ack,
-                        wait: nack != 0,
-                    },
-                    _ => Item::Stop,
-                };
-            }
-            Some(Wire {
-                items,
-                len: r.read_u8()?.min(MAX_ITEMS as u8),
-                idx: r.read_u8()?.min(MAX_ITEMS as u8),
-                phase: r.read_u8()?.min(PH_HOLD),
-                bit: r.read_u8()?.min(8),
-                shift: r.read_u8()?,
-                acked: r.read_bool()?,
-                at: r.read_u64()?,
-                out: load_outcome(r)?,
-            })
-        } else {
-            None
-        };
-        state.flight = in_flight.then_some(Flight {
-            start,
-            done_at,
-            // A command on the lines has no outcome until they give it one.
-            outcome: wire.is_none().then_some(outcome),
-            wire,
-        });
-        state.scl_out = r.read_bool()?;
-        state.sda_out = r.read_bool()?;
-        state.scl_t0 = r.read_u64()?;
-        state.bus_busy = r.read_bool()?;
-        state.busy_at = r.read_u64()?;
-        for filter in &mut state.filter {
-            *filter = Filter {
-                raw: r.read_bool()?,
-                since: r.read_u64()?,
-            };
-        }
-        state.enable_status =
-            r.read_u32()? & (ENSTAT_SLV_DISABLED_WHILE_BUSY | ENSTAT_SLV_RX_DATA_LOST);
-        state.slave = Slave {
-            scl: r.read_bool()?,
-            sda: r.read_bool()?,
-            read: r.read_bool()?,
-            addressed: r.read_bool()?,
-            first: r.read_bool()?,
-            ten_second: r.read_bool()?,
-            ten_matched: r.read_bool()?,
-            acked: r.read_bool()?,
-            sda_low: r.read_bool()?,
-            scl_low: r.read_bool()?,
-            sda_pin: r.read_bool()?,
-            scl_pin: r.read_bool()?,
-            sda_at: r.read_u64()?,
-            scl_at: r.read_u64()?,
-            fell_at: r.read_u64()?,
-            phase: SlavePhase::from_u8(r.read_u8()?),
-            count: r.read_u8()?.min(8),
-            shift: r.read_u8()?,
-            hold: r.read_u8()?.min(HOLD_RX),
-            pending: r.read_u8()?,
-            tx: r.read_u8()?,
-        };
-        state.open = r.read_bool()?;
-        state.open_read = r.read_bool()?;
-        state.need_start = r.read_bool()?;
-        state.first_rx = r.read_bool()?;
-        state.abort_req = r.read_bool()?;
-        state.tick = r.read_u64()?;
-        let transaction = Transaction::load(r)?;
-        self.shared.waiting.store(r.read_bool()?, Ordering::Release);
-        {
-            let mut held = self.shared.state.lock();
-            *held = state;
-            self.shared.republish(&held);
-        }
-        if let Some(transaction) = transaction {
-            self.shared.bus.restore_transaction(transaction);
-        }
-        self.shared.refresh_outputs();
-        Ok(())
+        self.shared.load_state(r)
     }
 
     fn after_load(&self) {
@@ -3507,23 +779,20 @@ impl Device for I2c {
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
-        {
-            let mut outputs = self.shared.outputs.lock();
-            match port {
-                IRQ_PIN => outputs.irq = Some(source),
-                TX_DREQ_PIN => outputs.tx_dreq = Some(source),
-                RX_DREQ_PIN => outputs.rx_dreq = Some(source),
-                _ => {
-                    return Err(Error::Config {
-                        at: port.to_string(),
-                        message: format!(
-                            "the I2C drives `{IRQ_PIN}`, `{TX_DREQ_PIN}` and `{RX_DREQ_PIN}`"
-                        ),
-                    });
-                }
+        let which = match port {
+            IRQ_PIN => 0,
+            TX_DREQ_PIN => 1,
+            RX_DREQ_PIN => 2,
+            _ => {
+                return Err(Error::Config {
+                    at: port.to_string(),
+                    message: format!(
+                        "the I2C drives `{IRQ_PIN}`, `{TX_DREQ_PIN}` and `{RX_DREQ_PIN}`"
+                    ),
+                });
             }
-        }
-        self.shared.refresh_outputs();
+        };
+        self.shared.set_output(which, source);
         Ok(())
     }
 
@@ -3659,7 +928,8 @@ pub fn schemas() -> Vec<ClassSchema> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bus::i2c::I2cSlave;
+    use crate::bus::i2c::{Ack, Address, Direction, I2cSlave};
+    use crate::dev::dw_apb_i2c::*;
     use crate::dev::rp2::tickin::probe::watch;
 
     const XOR: u64 = 0x1000;
@@ -4158,11 +1428,18 @@ mod tests {
             INT_START_DET | INT_ACTIVITY,
             "TX_EMPTY waits for the byte with TX_EMPTY_CTRL"
         );
-        assert_eq!(rd(&dev, IC_STATUS) & STATUS_MST_ACTIVITY, STATUS_MST_ACTIVITY);
+        assert_eq!(
+            rd(&dev, IC_STATUS) & STATUS_MST_ACTIVITY,
+            STATUS_MST_ACTIVITY
+        );
         assert_eq!(Device::next_event_tick(&dev), Some(START + 2 * BYTE));
         assert_eq!(wait_raw(&dev, INT_TX_EMPTY), START + 2 * BYTE);
         // A read with STOP: one byte and the STOP.
-        wr(&dev, IC_DATA_CMD, u32::from(CMD_READ | CMD_STOP | CMD_RESTART));
+        wr(
+            &dev,
+            IC_DATA_CMD,
+            u32::from(CMD_READ | CMD_STOP | CMD_RESTART),
+        );
         let before = Device::current_tick(&dev);
         assert_eq!(
             Device::next_event_tick(&dev),
@@ -4276,7 +1553,10 @@ mod tests {
         assert_eq!(rd(&dev, IC_TX_ABRT_SOURCE), 0);
         assert!(!irq.is_high());
         wr(&dev, IC_DATA_CMD, 0x05 | u32::from(CMD_STOP));
-        assert_eq!(rd(&dev, IC_STATUS) & STATUS_MST_ACTIVITY, STATUS_MST_ACTIVITY);
+        assert_eq!(
+            rd(&dev, IC_STATUS) & STATUS_MST_ACTIVITY,
+            STATUS_MST_ACTIVITY
+        );
     }
 
     #[test]
@@ -4429,7 +1709,6 @@ mod tests {
         assert_eq!(rd(&restored, IC_STATUS), 0x6);
     }
 
-
     // -- on the lines --------------------------------------------------------
 
     use crate::core::wire::{Pull, Wire};
@@ -4554,7 +1833,10 @@ mod tests {
     fn a_master_writes_and_reads_a_slave_over_jumpers() {
         let (master, slave, io, _nets) = wired();
         let mut m = Mem::default();
-        assert!(io.bank().pin_level(4) && io.bank().pin_level(5), "idle high");
+        assert!(
+            io.bank().pin_level(4) && io.bank().pin_level(5),
+            "idle high"
+        );
         // i2c_write_blocking(i2c0, SLAVE, {3, 0xa1, 0xb2, 0xc3}, 4, false).
         wr(&master, IC_ENABLE, 0);
         wr(&master, IC_TAR, u32::from(SLAVE));
@@ -4617,7 +1899,11 @@ mod tests {
         wr(master, IC_TAR, addr);
         wr(master, IC_ENABLE, 1);
         for (i, byte) in bytes.iter().enumerate() {
-            let stop = if i == bytes.len() - 1 { u32::from(CMD_STOP) } else { 0 };
+            let stop = if i == bytes.len() - 1 {
+                u32::from(CMD_STOP)
+            } else {
+                0
+            };
             wr(master, IC_DATA_CMD, u32::from(*byte) | stop);
         }
     }
@@ -4648,7 +1934,11 @@ mod tests {
         assert_eq!(rd(&slave, IC_RXFLR), 16);
         assert!(!io.bank().pin_level(5), "SCL held low by the slave");
         assert_eq!(rd(&master, IC_RAW_INTR_STAT) & INT_STOP_DET, 0);
-        assert_eq!(rd(&master, IC_TX_ABRT_SOURCE), 0, "a stretched clock is no abort");
+        assert_eq!(
+            rd(&master, IC_TX_ABRT_SOURCE),
+            0,
+            "a stretched clock is no abort"
+        );
         // Reading makes room: the held byte goes in, the rest follow.
         let mut got = Vec::new();
         for _ in 0..100_000 {
@@ -4694,7 +1984,10 @@ mod tests {
         while rd(&master, IC_RAW_INTR_STAT) & INT_TX_ABRT == 0 {
             both(&master, &slave, 1);
         }
-        assert_eq!(rd(&master, IC_TX_ABRT_SOURCE) & ABRT_SOURCES, ABRT_GCALL_NOACK);
+        assert_eq!(
+            rd(&master, IC_TX_ABRT_SOURCE) & ABRT_SOURCES,
+            ABRT_GCALL_NOACK
+        );
         assert_eq!(rd(&slave, IC_RXFLR), 0);
         // START_DET and STOP_DET rise on a slave whoever is addressed,
         // unless STOP_DET_IFADDRESSED says otherwise (pico-sdk leaves it).
@@ -4725,7 +2018,11 @@ mod tests {
         assert_eq!(m.addr, 2, "two bytes asked for");
         // The next read carries RESTART: the held byte is NACKed, and a
         // repeated START begins a new read from where the slave is.
-        wr(&master, IC_DATA_CMD, u32::from(CMD_READ | CMD_RESTART | CMD_STOP));
+        wr(
+            &master,
+            IC_DATA_CMD,
+            u32::from(CMD_READ | CMD_RESTART | CMD_STOP),
+        );
         run_pair(&master, &slave, &mut m, |m| {
             rd(m, IC_RAW_INTR_STAT) & INT_STOP_DET != 0
         });
@@ -4784,7 +2081,14 @@ mod tests {
             let after = restored.shared.state.lock().clone();
             assert_eq!(before, after);
         }
-        assert!(master.shared.state.lock().flight.is_some_and(|f| f.wire.is_some()));
+        assert!(
+            master
+                .shared
+                .state
+                .lock()
+                .flight
+                .is_some_and(|f| f.wire.is_some())
+        );
         let mut m = Mem::default();
         run_pair(&master, &slave, &mut m, |m| {
             rd(m, IC_RAW_INTR_STAT) & INT_STOP_DET != 0
@@ -4945,10 +2249,7 @@ mod tests {
         assert_eq!(rd(&a, IC_TX_ABRT_SOURCE), 0);
         assert_eq!(regs.take().len(), 3, "I2C0's transfer, whole");
         // Then I2C1's own, to an address nobody has.
-        assert_eq!(
-            rd(&b, IC_TX_ABRT_SOURCE) & ABRT_SOURCES,
-            ABRT_7B_ADDR_NOACK
-        );
+        assert_eq!(rd(&b, IC_TX_ABRT_SOURCE) & ABRT_SOURCES, ABRT_7B_ADDR_NOACK);
     }
 
     #[test]
@@ -4956,7 +2257,11 @@ mod tests {
         let (dev, regs) = board();
         i2c_init(&dev);
         wr(&dev, IC_ENABLE, 0);
-        wr(&dev, IC_TAR, TAR_SPECIAL | TAR_GC_OR_START | u32::from(ADDR));
+        wr(
+            &dev,
+            IC_TAR,
+            TAR_SPECIAL | TAR_GC_OR_START | u32::from(ADDR),
+        );
         wr(&dev, IC_ENABLE, 1);
         wr(&dev, IC_DATA_CMD, 0x03 | u32::from(CMD_STOP));
         let waited = wait_raw(&dev, INT_STOP_DET);
@@ -4964,7 +2269,11 @@ mod tests {
         // and a byte more than the transfer would have.
         assert_eq!(
             regs.take(),
-            [Event::Start(Direction::Write), Event::Write(0x03), Event::Stop]
+            [
+                Event::Start(Direction::Write),
+                Event::Write(0x03),
+                Event::Stop
+            ]
         );
         assert_eq!(rd(&dev, IC_TX_ABRT_SOURCE), 0);
         let plain = START + 2 * BYTE + STOP;
@@ -5178,13 +2487,19 @@ mod tests {
         let mut m = Mem::default();
         m.mem[..6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
         queue_write(&master, u32::from(SLAVE), &[0]);
-        run_pair(&master, &slave, &mut m, |m| rd(m, IC_RAW_INTR_STAT) & INT_STOP_DET != 0);
+        run_pair(&master, &slave, &mut m, |m| {
+            rd(m, IC_RAW_INTR_STAT) & INT_STOP_DET != 0
+        });
         rd(&master, IC_CLR_INTR);
         wr(&master, IC_DATA_CMD, u32::from(CMD_READ | CMD_RESTART));
         wr(&master, IC_DATA_CMD, u32::from(CMD_READ | CMD_STOP));
-        run_pair(&master, &slave, &mut m, |m| rd(m, IC_RAW_INTR_STAT) & (INT_STOP_DET|INT_TX_ABRT) != 0);
+        run_pair(&master, &slave, &mut m, |m| {
+            rd(m, IC_RAW_INTR_STAT) & (INT_STOP_DET | INT_TX_ABRT) != 0
+        });
         let a = rd(&master, IC_TX_ABRT_SOURCE);
-        let got: Vec<u32> = (0..rd(&master, IC_RXFLR)).map(|_| rd(&master, IC_DATA_CMD) & 0xff).collect();
+        let got: Vec<u32> = (0..rd(&master, IC_RXFLR))
+            .map(|_| rd(&master, IC_DATA_CMD) & 0xff)
+            .collect();
         assert_eq!((a, got), (0, vec![1, 2]));
     }
 
@@ -5238,7 +2553,11 @@ mod tests {
 
         wr(&master, IC_TAR, u32::from(SLAVE));
         wr(&master, IC_ENABLE, 1);
-        wr(&master, IC_DATA_CMD, u32::from(CMD_READ | CMD_RESTART | CMD_STOP));
+        wr(
+            &master,
+            IC_DATA_CMD,
+            u32::from(CMD_READ | CMD_RESTART | CMD_STOP),
+        );
         run_pair(&master, &slave, &mut m, |d| {
             rd(d, IC_RAW_INTR_STAT) & INT_STOP_DET != 0
         });
@@ -5278,7 +2597,9 @@ mod tests {
         both(&master, &slave, START + BYTE / 2);
         wr(&master, IC_ENABLE, 0);
         assert_eq!(rd(&master, IC_ENABLE_STATUS), 1);
-        until(&master, &slave, || rd(&master, IC_RAW_INTR_STAT) & INT_STOP_DET != 0);
+        until(&master, &slave, || {
+            rd(&master, IC_RAW_INTR_STAT) & INT_STOP_DET != 0
+        });
         assert_eq!(rd(&master, IC_ENABLE_STATUS), 0);
         assert!(io.bank().pin_level(5) && io.bank().pin_level(4));
     }
@@ -5423,7 +2744,9 @@ mod tests {
         wr(&master, IC_TAR, u32::from(SLAVE));
         wr(&master, IC_ENABLE, 1);
         wr(&master, IC_DATA_CMD, u32::from(CMD_READ | CMD_STOP));
-        until(&master, &slave, || rd(&slave, IC_RAW_INTR_STAT) & INT_RD_REQ != 0);
+        until(&master, &slave, || {
+            rd(&slave, IC_RAW_INTR_STAT) & INT_RD_REQ != 0
+        });
         rd(&slave, IC_CLR_RD_REQ);
         wr(&slave, IC_DATA_CMD, 0xff);
         wr(&slave, IC_DATA_CMD, 0xfe);
