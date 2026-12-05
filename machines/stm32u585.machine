@@ -181,6 +181,15 @@ machine "stm32u585" {
   object i2c3 "st.i2c-v2" { clock = pclk3, variant = "u5", link = "transactional", bus = "i2c3" }
   object i2c4 "st.i2c-v2" { clock = pclk1, variant = "u5", link = "transactional", bus = "i2c4" }
 
+  # SPI1-SPI3 (RM0456 §68): the H7's IP one revision on. Each masters a
+  # named transactional bus, `spi1`..`spi3`, for a board fragment's
+  # display or flash. SPI3 is the limited instance: an 8-byte FIFO,
+  # 8- or 16-bit frames (Table 696). PCLK is the kernel clock, the RCC
+  # default (CCIPR1/CCIPR2/CCIPR3 `SPIxSEL = 00`).
+  object spi1 "stm32.spi-h7" { clock = pclk2, variant = "u5", fifo = 16, link = "transactional", bus = "spi1" }
+  object spi2 "stm32.spi-h7" { clock = pclk1, variant = "u5", fifo = 16, link = "transactional", bus = "spi2" }
+  object spi3 "stm32.spi-h7" { clock = pclk3, variant = "u5", fifo = 8, link = "transactional", bus = "spi3" }
+
   # USB OTG_FS (RM0456 §72): the DWC2 core in the U5's revision -- twelve
   # host channels, six endpoints, 1.25 KiB of FIFO, CID 0x3000 -- on the
   # named bus `usb`, its 48 MHz a fixed domain (HSI48, hse * 3).
@@ -217,6 +226,7 @@ machine "stm32u585" {
   map mem apb1-base + 0x1400   size 0x3e4 = tim7
   map mem apb1-base + 0x2c00   size 0x0c  = wwdg
   map mem apb1-base + 0x3000   size 0x18  = iwdg
+  map mem apb1-base + 0x3800   size 0x50  = spi2
   map mem apb1-base + 0x4400   size 0x34  = usart2
   map mem apb1-base + 0x4800   size 0x34  = usart3
   map mem apb1-base + 0x4c00   size 0x34  = uart4
@@ -225,6 +235,7 @@ machine "stm32u585" {
   map mem apb1-base + 0x5800   size 0x30  = i2c2
   map mem apb1-base + 0x8400   size 0x30  = i2c4
   map mem apb2-base + 0x2c00   size 0x3e4 = tim1
+  map mem apb2-base + 0x3000   size 0x50  = spi1
   map mem apb2-base + 0x3400   size 0x3e4 = tim8
   map mem apb2-base + 0x3800   size 0x34  = usart1
   map mem apb2-base + 0x4000   size 0x3e4 = tim15
@@ -251,6 +262,7 @@ machine "stm32u585" {
   map mem ahb2-base + 0xb0400  size 0x120 = fmc
   map mem 0x60000000           size 256M  = fmc.bank1   # NE1-NE4
   map mem ahb2-base + 0xa0800  size 0x14  = rng
+  map mem apb3-base + 0x2000   size 0x50  = spi3
   map mem apb3-base + 0x2400   size 0x34  = lpuart1
   map mem apb3-base + 0x2800   size 0x30  = i2c3
   map mem ahb3-base + 0x0800   size 0x98  = pwr
@@ -289,6 +301,8 @@ machine "stm32u585" {
   wire i2c1.er       -> cpu.irq56   # I2C1_ER
   wire i2c2.ev       -> cpu.irq57   # I2C2_EV
   wire i2c2.er       -> cpu.irq58   # I2C2_ER
+  wire spi1.irq      -> cpu.irq59   # SPI1
+  wire spi2.irq      -> cpu.irq60   # SPI2
   wire usart1.irq    -> cpu.irq61   # USART1
   wire usart2.irq    -> cpu.irq62   # USART2
   wire usart3.irq    -> cpu.irq63   # USART3
@@ -312,6 +326,7 @@ machine "stm32u585" {
   wire i2c3.er       -> cpu.irq89   # I2C3_ER
   wire rng.irq       -> cpu.irq94   # RNG
   wire hash.irq      -> cpu.irq96   # HASH
+  wire spi3.irq      -> cpu.irq99   # SPI3
   wire i2c4.er       -> cpu.irq100  # I2C4_ER
   wire i2c4.ev       -> cpu.irq101  # I2C4_EV
   wire icache.irq    -> cpu.irq107  # ICACHE
@@ -328,6 +343,12 @@ machine "stm32u585" {
   # ---------------------------------------------------------------------
   wire tim6.dma-up      -> gpdma1.req4   # tim6_upd_dma
   wire tim7.dma-up      -> gpdma1.req5   # tim7_upd_dma
+  wire spi1.dma-rx      -> gpdma1.req6   # spi1_rx_dma
+  wire spi1.dma-tx      -> gpdma1.req7   # spi1_tx_dma
+  wire spi2.dma-rx      -> gpdma1.req8   # spi2_rx_dma
+  wire spi2.dma-tx      -> gpdma1.req9   # spi2_tx_dma
+  wire spi3.dma-rx      -> gpdma1.req10  # spi3_rx_dma
+  wire spi3.dma-tx      -> gpdma1.req11  # spi3_tx_dma
   wire i2c1.rx-drq      -> gpdma1.req12  # i2c1_rx_dma
   wire i2c1.tx-drq      -> gpdma1.req13  # i2c1_tx_dma
   wire i2c1.evc-drq     -> gpdma1.req14  # i2c1_evc_dma
@@ -453,6 +474,8 @@ machine "stm32u585" {
   wire rcc.apb1rst4  -> tim6.reset
   wire rcc.apb1en5  -> tim7.enable
   wire rcc.apb1rst5  -> tim7.reset
+  wire rcc.apb1en14 -> spi2.enable
+  wire rcc.apb1rst14 -> spi2.reset
   wire rcc.apb1en17 -> usart2.enable
   wire rcc.apb1rst17 -> usart2.reset
   wire rcc.apb1en18 -> usart3.enable
@@ -469,6 +492,8 @@ machine "stm32u585" {
   wire rcc.apb1rstb1  -> i2c4.reset
   wire rcc.apb2en11 -> tim1.enable
   wire rcc.apb2rst11 -> tim1.reset
+  wire rcc.apb2en12 -> spi1.enable
+  wire rcc.apb2rst12 -> spi1.reset
   wire rcc.apb2en13 -> tim8.enable
   wire rcc.apb2rst13 -> tim8.reset
   wire rcc.apb2en14 -> usart1.enable
@@ -479,6 +504,8 @@ machine "stm32u585" {
   wire rcc.apb2rst17 -> tim16.reset
   wire rcc.apb2en18 -> tim17.enable
   wire rcc.apb2rst18 -> tim17.reset
+  wire rcc.apb3en5  -> spi3.enable
+  wire rcc.apb3rst5  -> spi3.reset
   wire rcc.apb3en6  -> lpuart1.enable
   wire rcc.apb3rst6  -> lpuart1.reset
   wire rcc.apb3en7  -> i2c3.enable

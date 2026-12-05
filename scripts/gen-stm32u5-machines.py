@@ -42,11 +42,11 @@ PARTS = {
 # (Table 5) or not securable, and is mapped straight at both aliases.
 GTZC1_GATED = {
     "tim2", "tim3", "tim4", "tim5", "tim6", "tim7", "wwdg", "iwdg",
-    "usart2", "usart3", "uart4", "uart5", "i2c1", "i2c2", "i2c4", "tim1",
-    "tim8", "usart1", "tim15", "tim16", "tim17", "crc", "icache", "dcache1",
-    "otgfs", "hash", "rng", "fmc", "dma2d",
+    "spi2", "usart2", "usart3", "uart4", "uart5", "i2c1", "i2c2", "i2c4",
+    "tim1", "spi1", "tim8", "usart1", "tim15", "tim16", "tim17", "crc",
+    "icache", "dcache1", "otgfs", "hash", "rng", "fmc", "dma2d",
 }
-GTZC2_GATED = {"lpuart1", "i2c3"}
+GTZC2_GATED = {"spi3", "lpuart1", "i2c3"}
 
 # The gate a GTZC names differently from the object behind it: GTZC's
 # `otg` port (`GTZC_CFGR3_OTG_Pos`) is the `otgfs` object.
@@ -330,6 +330,14 @@ def body(name, p):
     for n, clk in (("i2c1", "pclk1"), ("i2c2", "pclk1"), ("i2c3", "pclk3"), ("i2c4", "pclk1")):
         w(f"  object {n} \"st.i2c-v2\" {{ clock = {clk}, variant = \"u5\", link = \"transactional\", bus = \"{n}\" }}")
     w("")
+    w("  # SPI1-SPI3 (RM0456 §68): the H7's IP one revision on. Each masters a")
+    w("  # named transactional bus, `spi1`..`spi3`, for a board fragment's")
+    w("  # display or flash. SPI3 is the limited instance: an 8-byte FIFO,")
+    w("  # 8- or 16-bit frames (Table 696). PCLK is the kernel clock, the RCC")
+    w("  # default (CCIPR1/CCIPR2/CCIPR3 `SPIxSEL = 00`).")
+    for n, clk, fifo in (("spi1", "pclk2", 16), ("spi2", "pclk1", 16), ("spi3", "pclk3", 8)):
+        w(f"  object {n} \"stm32.spi-h7\" {{ clock = {clk}, variant = \"u5\", fifo = {fifo}, link = \"transactional\", bus = \"{n}\" }}")
+    w("")
     w("  # USB OTG_FS (RM0456 §72): the DWC2 core in the U5's revision -- twelve")
     w("  # host channels, six endpoints, 1.25 KiB of FIFO, CID 0x3000 -- on the")
     w("  # named bus `usb`, its 48 MHz a fixed domain (HSI48, hse * 3).")
@@ -407,6 +415,7 @@ def body(name, p):
         ("apb1-base + 0x1400", "0x3e4", "tim7"),
         ("apb1-base + 0x2c00", "0x0c", "wwdg"),
         ("apb1-base + 0x3000", "0x18", "iwdg"),
+        ("apb1-base + 0x3800", "0x50", "spi2"),
         ("apb1-base + 0x4400", "0x34", "usart2"),
         ("apb1-base + 0x4800", "0x34", "usart3"),
         ("apb1-base + 0x4c00", "0x34", "uart4"),
@@ -415,6 +424,7 @@ def body(name, p):
         ("apb1-base + 0x5800", "0x30", "i2c2"),
         ("apb1-base + 0x8400", "0x30", "i2c4"),
         ("apb2-base + 0x2c00", "0x3e4", "tim1"),
+        ("apb2-base + 0x3000", "0x50", "spi1"),
         ("apb2-base + 0x3400", "0x3e4", "tim8"),
         ("apb2-base + 0x3800", "0x34", "usart1"),
         ("apb2-base + 0x4000", "0x3e4", "tim15"),
@@ -436,6 +446,7 @@ def body(name, p):
     maps.append(("ahb2-base + 0xb0400", "0x120", "fmc"))
     maps += [
         ("ahb2-base + 0xa0800", "0x14", "rng"),
+        ("apb3-base + 0x2000", "0x50", "spi3"),
         ("apb3-base + 0x2400", "0x34", "lpuart1"),
         ("apb3-base + 0x2800", "0x30", "i2c3"),
         ("ahb3-base + 0x0800", "0x98", "pwr"),
@@ -500,6 +511,9 @@ def body(name, p):
         ("i2c4.er", 100, "I2C4_ER"),
         ("i2c4.ev", 101, "I2C4_EV"),
         ("otgfs.irq", 73, "OTG_FS"),
+        ("spi1.irq", 59, "SPI1"),
+        ("spi2.irq", 60, "SPI2"),
+        ("spi3.irq", 99, "SPI3"),
         ("usart1.irq", 61, "USART1"),
         ("usart2.irq", 62, "USART2"),
         ("usart3.irq", 63, "USART3"),
@@ -536,6 +550,8 @@ def body(name, p):
     w("  # Each is a level the peripheral holds while it wants service.")
     w("  # ---------------------------------------------------------------------")
     reqs = [("tim6.dma-up", 4, "tim6_upd"), ("tim7.dma-up", 5, "tim7_upd")]
+    for i, n in enumerate(("spi1", "spi2", "spi3")):
+        reqs += [(f"{n}.dma-rx", 6 + 2 * i, f"{n}_rx"), (f"{n}.dma-tx", 7 + 2 * i, f"{n}_tx")]
     for i, n in enumerate(("i2c1", "i2c2", "i2c3", "i2c4")):
         reqs += [
             (f"{n}.rx-drq", 12 + 3 * i, f"{n}_rx"),
@@ -585,6 +601,7 @@ def body(name, p):
     gates.append(("ahb2", 18, "rng"))
     gates += [("apb1", i, f"tim{i + 2}") for i in range(6)]
     gates += [
+        ("apb1", 14, "spi2"),
         ("apb1", 17, "usart2"),
         ("apb1", 18, "usart3"),
         ("apb1", 19, "uart4"),
@@ -593,11 +610,13 @@ def body(name, p):
         ("apb1", 22, "i2c2"),
         ("apb1b", 1, "i2c4"),
         ("apb2", 11, "tim1"),
+        ("apb2", 12, "spi1"),
         ("apb2", 13, "tim8"),
         ("apb2", 14, "usart1"),
         ("apb2", 16, "tim15"),
         ("apb2", 17, "tim16"),
         ("apb2", 18, "tim17"),
+        ("apb3", 5, "spi3"),
         ("apb3", 6, "lpuart1"),
         ("apb3", 7, "i2c3"),
         ("ahb2b", 0, "fmc"),

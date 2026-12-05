@@ -3325,6 +3325,8 @@ machine-stm32u575 = [
     "dev-stm32-i2c-v2",
     # USB OTG_FS at 0x42040000, `usb.dwc2` with `variant = "u5"`.
     "dev-usb-dwc2",
+    # SPI1-SPI3, `stm32.spi-h7` with `variant = "u5"`, on named buses.
+    "dev-stm32-spi-h7",
 ]
 
 # The STM32U585 board (machines/stm32u585.machine): the U575 with its crypto
