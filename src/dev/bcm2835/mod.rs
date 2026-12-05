@@ -20,6 +20,9 @@
 //! | [`pwm`] | `bcm2835.pwm` | the PWM block's registers and FIFO, and its DMA request |
 //! | [`dma`] | `bcm2835.dma` | the DMA controller: sixteen channels walking control-block chains in bus addresses, paced by the peripherals' DREQ lines |
 //! | [`emmc`] | `bcm2835.emmc` | the EMMC (Arasan SDHCI) SD host: command engine, PIO data port, DMA request, driving a `sd.card` |
+//! | [`pm`] | `bcm2835.pm` | the power manager's watchdog, which resets the board, and the reset status it keeps |
+//! | [`cm`] | `bcm2835.cm` | the clock manager: password-guarded control/divisor registers with the BUSY handshake |
+//! | [`rng`] | `bcm2835.rng` | the hardware RNG: a seeded, reproducible stream |
 //!
 //! # Sources
 //!
@@ -37,22 +40,28 @@ use crate::machine::validate::ClassSchema;
 pub mod armtimer;
 pub mod aux;
 pub mod bsc;
+pub mod cm;
 pub mod dma;
 pub mod emmc;
 pub mod gpio;
 pub mod intc;
+pub mod pm;
 pub mod pwm;
+pub mod rng;
 pub mod spi;
 pub mod systimer;
 
 pub use armtimer::ArmTimer;
 pub use aux::Aux;
 pub use bsc::Bsc;
+pub use cm::Cm;
 pub use dma::Dma;
 pub use emmc::Emmc;
 pub use gpio::Gpio;
 pub use intc::Intc;
+pub use pm::Pm;
 pub use pwm::Pwm;
+pub use rng::Rng;
 pub use spi::Spi;
 pub use systimer::SysTimer;
 
@@ -65,11 +74,14 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     armtimer::register(registry)?;
     aux::register(registry)?;
     bsc::register(registry)?;
+    cm::register(registry)?;
     dma::register(registry)?;
     emmc::register(registry)?;
     gpio::register(registry)?;
     intc::register(registry)?;
+    pm::register(registry)?;
     pwm::register(registry)?;
+    rng::register(registry)?;
     spi::register(registry)?;
     systimer::register(registry)
 }
@@ -83,11 +95,14 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     armtimer::bind(bindings)?;
     aux::bind(bindings)?;
     bsc::bind(bindings)?;
+    cm::bind(bindings)?;
     dma::bind(bindings)?;
     emmc::bind(bindings)?;
     gpio::bind(bindings)?;
     intc::bind(bindings)?;
+    pm::bind(bindings)?;
     pwm::bind(bindings)?;
+    rng::bind(bindings)?;
     spi::bind(bindings)?;
     systimer::bind(bindings)
 }
@@ -99,11 +114,14 @@ pub fn schemas() -> Vec<ClassSchema> {
         armtimer::schema(),
         aux::schema(),
         bsc::schema(),
+        cm::schema(),
         dma::schema(),
         emmc::schema(),
         gpio::schema(),
         intc::schema(),
+        pm::schema(),
         pwm::schema(),
+        rng::schema(),
         spi::schema(),
         systimer::schema(),
     ]
