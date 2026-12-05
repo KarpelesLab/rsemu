@@ -1,0 +1,264 @@
+# esp32 - an Espressif ESP32-D0WDQ6-V3 wired as the Blockstream Jade v1.1.
+#
+#   rsemu run esp32 --media flash=jade-flash.bin
+#   rsemu run esp32 --media flash=app.bin -p app-offset=0
+#   rsemu run esp32 --media flash=... --media rom=esp32-rom.bin   (your own ROM dump)
+#
+# Two Xtensa LX6 cores at 240 MHz (PRO and APP), 520 KiB of internal SRAM,
+# 4 MiB of SPI flash and 4 MiB of PSRAM behind the cache, and the Jade's
+# 135x240 ST7789 on SPI2 with its D/C on GPIO 13 (Jade's configs/
+# sdkconfig_dev_jade_v1_1.defaults and main/Kconfig.projbuild, MIT, read for
+# the board's pins and sizes).
+#
+# ---------------------------------------------------------------------------
+# How it boots
+# ---------------------------------------------------------------------------
+#
+# rsemu ships no part of Espressif's mask ROM. `boot` (esp32.boot) does
+# instead what the ROM and the second-stage bootloader leave behind for an
+# app: it reads the ESP-IDF app image at flash offset `app-offset` (0x10000,
+# the first app slot of the usual partition table), maps its flash segments
+# through the cache MMU on both cores' tables, copies the rest into RAM and
+# starts the PRO CPU at the entry with a ROM-like stack. Jade's published
+# firmware is exactly such an app image, with no bootloader.
+#
+# The APP CPU is held in reset until the PRO CPU releases it through DPORT,
+# and then starts at the address ets_set_appcpu_boot_addr was given - the one
+# ROM function the stand-in ROM has, at its published address. Any other ROM
+# function is an illegal instruction unless `--media rom=` supplies a ROM
+# image (raw, the user's own dump; never committed, never fetched).
+#
+# ---------------------------------------------------------------------------
+# What is modelled, and what is a placeholder
+# ---------------------------------------------------------------------------
+#
+# Modelled: both cores; DPORT with the interrupt matrix and the APP CPU's
+# controls; RTC_CNTL; the eFuses (minted from `seed`; `flash-encryption`
+# and `secure-boot` burn their keys as data only); the cache MMU over the
+# flash and PSRAM; SPI0/1 (flash commands) and SPI2/3 (with SPI DMA); UART0-2;
+# the timer groups and their watchdogs; GPIO; I2C0/1; LEDC; I2S0/1 (camera
+# mode); SHA, AES and RSA; SYSCON; the RNG.
+#
+# Placeholders, plain `ram` labelled at their map lines: IO_MUX, RTC IO and
+# SENS, which store pad and analog settings this model does not act on; and
+# the radio blocks (Wi-Fi MAC, baseband, BT), which are not here. An access
+# anywhere else is a bus fault; `-p unassigned=read-as-zeros` lets bring-up
+# run through the holes.
+
+machine "esp32" {
+  param console = "console"
+  param flash-size = 4M
+  param psram-size = 4M
+  param app-offset = 0x10000
+  param seed = 1
+  param flash-encryption = false
+  param secure-boot = false
+  param camera = "ov2640"
+
+  # -- clocks ----------------------------------------------------------------
+  #
+  # The cores at 240 MHz, the APB at 80 MHz (the timer groups count it), the
+  # RTC's 150 kHz RC slow clock, and the camera's 20 MHz pixel clock. The
+  # UARTs and USB pump the host at 100 kHz.
+  osc cpuclk  = 240000000 Hz
+  osc apb     = 80000000 Hz
+  osc slowclk = 150000 Hz
+  osc pclk    = 20000000 Hz
+  osc pump    = 100000 Hz
+
+  param unassigned = "fault"
+  param log-unassigned = false
+  space mem { width = 32, unassigned = unassigned, log-unassigned = log-unassigned }
+
+  # -- the cores ---------------------------------------------------------------
+  object cpu0 "cpu.xtensa" { clock = cpuclk, space = mem, variant = "esp32", prid = 0xcdcd }
+  object cpu1 "cpu.xtensa" { clock = cpuclk, space = mem, variant = "esp32", prid = 0xabab }
+
+  # -- memory ------------------------------------------------------------------
+  #
+  # Internal SRAM 0 (192 KiB, instruction bus), SRAM 1 (128 KiB, data bus;
+  # its word-reversed instruction-bus view at 0x400a0000 is not mapped) and
+  # SRAM 2 (200 KiB, data bus); RTC FAST (8 KiB, on both buses) and RTC SLOW
+  # (8 KiB). TRM v5.9 Table 3.3-2.
+  object sram0   "ram" { size = 192K }
+  object sram1   "ram" { size = 128K }
+  object sram2   "ram" { size = 200K }
+  object rtcfast "ram" { size = 8K }
+  object rtcslow "ram" { size = 8K }
+
+  # -- flash, PSRAM and the cache ----------------------------------------------
+  object flash "flash.spinor" { size = flash-size, bus = "flash", cs = 0, image = "flash" }
+  object psram "psram.qspi"   { size = psram-size, bus = "flash", cs = 1 }
+  object cache "esp32.cache"  { bus = "flash", processors = [cpu0, cpu1] }
+
+  # -- system blocks -----------------------------------------------------------
+  object dport  "esp32.dport" { }
+  object rtc    "esp32.rtc-cntl" { chip = "esp32", clock = slowclk }
+  object efuse  "esp32.efuse" {
+    chip = "esp32", seed = seed
+    flash-encryption = flash-encryption, secure-boot = secure-boot
+  }
+  object syscon "esp32.syscon" { chip = "esp32" }
+  object rng    "esp32.rng" { seed = seed }
+
+  # -- peripherals ---------------------------------------------------------------
+  object gpio  "esp32.gpio" { chip = "esp32" }
+  object uart0 "esp32.uart" { chip = "esp32", port = console, clock = pump }
+  object uart1 "esp32.uart" { chip = "esp32", port = "uart1", clock = pump }
+  object uart2 "esp32.uart" { chip = "esp32", port = "uart2", clock = pump }
+  object timg0 "esp32.timg" { chip = "esp32", index = 0, clock = apb }
+  object timg1 "esp32.timg" { chip = "esp32", index = 1, clock = apb }
+  object spi0  "esp32.spi"  { layout = "esp32", bus = "flash" }
+  object spi1  "esp32.spi"  { layout = "esp32", bus = "flash" }
+  object spi2  "esp32.spi"  { layout = "esp32", bus = "spi2", space = mem }
+  object spi3  "esp32.spi"  { layout = "esp32", bus = "spi3", space = mem }
+  object i2c0  "esp32.i2c"  { chip = "esp32", bus = "i2c0" }
+  object i2c1  "esp32.i2c"  { chip = "esp32", bus = "i2c1" }
+  object ledc  "esp32.ledc" { chip = "esp32" }
+  object i2s0  "esp32.i2s"  { clock = pclk, space = mem, sensor = "dvp0" }
+  object i2s1  "esp32.i2s"  { clock = pclk, space = mem, sensor = "dvp1" }
+  object sha   "esp32.sha"  { chip = "esp32" }
+  object aes   "esp32.aes"  { chip = "esp32" }
+  object rsa   "esp32.rsa"  { chip = "esp32" }
+
+  # -- the board: Jade's display and camera ----------------------------------
+  #
+  # The 1.14" 135x240 ST7789 sits in the controller's 240x320 frame memory at
+  # column 52, row 40, on SPI2 chip select 0 with D/C on GPIO 13. The camera
+  # (`camera`, an OV2640 by default: the v1.1 build keeps that driver and
+  # drops the others) answers SCCB on I2C1 and drives I2S0's DVP input.
+  object tft "sitronix.st77xx" {
+    variant = "st7789", interface = "spi4"
+    width = 135, height = 240, col-offset = 52, row-offset = 40
+    bus = "spi2", cs = 0
+  }
+  object camsensor "camera.sensor" { model = camera, bus = "i2c1", port = "dvp0" }
+
+  # -- placeholders: storage, not models (see the header) ---------------------
+  object iomux "ram" { size = 4K }      # 0x3ff49000: IO_MUX pad configuration
+  object rtcio "ram" { size = 1K }      # 0x3ff48400: RTC IO
+  object sens  "ram" { size = 1K }      # 0x3ff48800: SENS (ADC, touch, DAC)
+  object fe    "ram" { size = 8K }      # 0x3ff45000: radio front end (not here)
+  object bt    "ram" { size = 4K }      # 0x3ff51000: Bluetooth (not here)
+  object bb    "ram" { size = 4K }      # 0x3ff5d000: baseband (not here)
+  object wifi  "ram" { size = 8K }      # 0x3ff73000: Wi-Fi MAC (not here)
+
+  # -- the boot stand-in, last: it writes into the RAM above at every reset ---
+  object boot "esp32.boot" {
+    chip = "esp32", space = mem, bus = "flash", app-offset = app-offset
+    processors = [cpu0, cpu1], rom = "rom?", rom-data = "rom-data?"
+  }
+
+  # -- the memory map (TRM v5.9 Tables 3.3-1 to 3.3-6) ------------------------
+  map mem 0x3f400000 size 4M        = cache.drom
+  map mem 0x3f800000 size 4M        = cache.psram
+  map mem 0x3ff00000 size 4K        = dport
+  map mem 0x3ff01000 size 4K        = aes
+  map mem 0x3ff02000 size 4K        = rsa
+  map mem 0x3ff03000 size 4K        = sha
+  map mem 0x3ff10000 size 16K       = cache.mmu
+  map mem 0x3ff40000 size 0x100     = uart0
+  map mem 0x3ff42000 size 0x400     = spi1
+  map mem 0x3ff43000 size 0x400     = spi0
+  map mem 0x3ff44000 size 0x800     = gpio
+  map mem 0x3ff45000 size 8K        = fe
+  map mem 0x3ff48000 size 0x400     = rtc
+  map mem 0x3ff48400 size 1K        = rtcio
+  map mem 0x3ff48800 size 1K        = sens
+  map mem 0x3ff49000 size 4K        = iomux
+  map mem 0x3ff4f000 size 4K        = i2s0
+  map mem 0x3ff50000 size 0x100     = uart1
+  map mem 0x3ff51000 size 4K        = bt
+  map mem 0x3ff53000 size 4K        = i2c0
+  map mem 0x3ff59000 size 4K        = ledc
+  map mem 0x3ff5a000 size 0x200     = efuse
+  map mem 0x3ff5d000 size 4K        = bb
+  map mem 0x3ff5f000 size 0x100     = timg0
+  map mem 0x3ff60000 size 0x100     = timg1
+  map mem 0x3ff64000 size 0x400     = spi2
+  map mem 0x3ff65000 size 0x400     = spi3
+  map mem 0x3ff66000 size 0x400     = syscon
+  map mem 0x3ff67000 size 4K        = i2c1
+  map mem 0x3ff6d000 size 4K        = i2s1
+  map mem 0x3ff6e000 size 0x100     = uart2
+  map mem 0x3ff73000 size 8K        = wifi
+  map mem 0x3ff75144 size 4         = rng
+  map mem 0x3ff80000 size 8K        = rtcfast
+  map mem 0x3ff90000 size 64K       = boot.rom-data
+  map mem 0x3ffae000 size 200K      = sram2
+  map mem 0x3ffe0000 size 128K      = sram1
+  map mem 0x40000000 size 384K      = boot.rom
+  map mem 0x40060000 size 0x100     = boot.trampoline
+  map mem 0x40070000 size 192K      = sram0
+  map mem 0x400c0000 size 8K        = rtcfast
+  map mem 0x400c2000 size 0xb3e000  = cache.irom
+  map mem 0x50000000 size 8K        = rtcslow
+  # The AHB views of the UART and I2C FIFOs.
+  map mem 0x60000000 size 0x100     = uart0
+  map mem 0x60010000 size 0x100     = uart1
+  map mem 0x6001301c size 4         = i2c0.fifo
+  map mem 0x6002701c size 4         = i2c1.fifo
+  map mem 0x6002e000 size 0x100     = uart2
+
+  # -- the cores' controls ---------------------------------------------------------
+  wire dport.app-reset -> cpu1.reset
+  wire dport.app-hold  -> cpu1.hold
+  wire rtc.pro-reset   -> cpu0.reset
+  wire rtc.app-reset   -> cpu1.reset
+  wire rtc.pro-stall   -> cpu0.hold
+  wire rtc.app-stall   -> cpu1.hold
+  wire timg0.cpu-reset -> cpu0.reset
+  wire timg1.cpu-reset -> cpu1.reset
+
+  # -- the interrupt matrix's outputs: every peripheral CPU interrupt --------
+  #
+  # 0-5, 8-10, 12-14, 17-28, 30 and 31 (TRM §8.3.3); 6, 7, 11, 15, 16 and 29
+  # are the cores' own.
+  for n in 0..6 {
+    wire dport.pro-int${n} -> cpu0.int${n}
+    wire dport.app-int${n} -> cpu1.int${n}
+  }
+  for n in 8..11 {
+    wire dport.pro-int${n} -> cpu0.int${n}
+    wire dport.app-int${n} -> cpu1.int${n}
+  }
+  for n in 12..15 {
+    wire dport.pro-int${n} -> cpu0.int${n}
+    wire dport.app-int${n} -> cpu1.int${n}
+  }
+  for n in 17..29 {
+    wire dport.pro-int${n} -> cpu0.int${n}
+    wire dport.app-int${n} -> cpu1.int${n}
+  }
+  for n in 30..32 {
+    wire dport.pro-int${n} -> cpu0.int${n}
+    wire dport.app-int${n} -> cpu1.int${n}
+  }
+
+  # -- the sources (TRM Table 8.3-1) -----------------------------------------
+  wire timg0.t0  -> dport.src14
+  wire timg0.t1  -> dport.src15
+  wire timg0.wdt -> dport.src16
+  wire timg1.t0  -> dport.src18
+  wire timg1.t1  -> dport.src19
+  wire timg1.wdt -> dport.src20
+  wire gpio.irq  -> dport.src22
+  wire spi0.irq  -> dport.src28
+  wire spi1.irq  -> dport.src29
+  wire spi2.irq  -> dport.src30
+  wire spi3.irq  -> dport.src31
+  wire i2s0.irq  -> dport.src32
+  wire i2s1.irq  -> dport.src33
+  wire uart0.irq -> dport.src34
+  wire uart1.irq -> dport.src35
+  wire uart2.irq -> dport.src36
+  wire ledc.irq  -> dport.src43
+  wire efuse.irq -> dport.src44
+  wire rtc.irq   -> dport.src46
+  wire i2c0.irq  -> dport.src49
+  wire i2c1.irq  -> dport.src50
+  wire rsa.irq   -> dport.src51
+
+  # -- the board -------------------------------------------------------------
+  wire gpio.out13 -> tft.dc
+}

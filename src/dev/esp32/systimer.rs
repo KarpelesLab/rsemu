@@ -269,7 +269,7 @@ impl Block for Regs {
             o @ REAL_TARGET_LO..=0x88 => {
                 let c = ((o - REAL_TARGET_LO) / 8) as usize;
                 let t = s.comps[c].target;
-                if (o - REAL_TARGET_LO) % 8 == 0 {
+                if (o - REAL_TARGET_LO).is_multiple_of(8) {
                     t as u32
                 } else {
                     (t >> 32) as u32

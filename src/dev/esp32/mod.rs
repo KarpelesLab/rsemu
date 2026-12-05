@@ -28,6 +28,7 @@
 //! | [`rtc`] | `esp32.rtc-cntl` | RTC_CNTL: reset reasons, software resets and stalls, the RTC watchdog and timer, retention registers, a minimal sleep |
 //! | [`sha`] | `esp32.sha` | the SHA accelerator: SHA-1, SHA-2 and (S3) SHA-512/t, one block per start, the chaining state hidden (ESP32) or in registers (S3) |
 //! | [`spi`] | `esp32.spi` | the SPI controllers as masters: user transactions, the flash commands, the ESP32's SPI DMA |
+//! | [`syscon`] | `esp32.syscon` | SYSCON/APB_CTRL: stored clock configuration, the ESP32's ECO revision bit |
 //! | [`system`] | `esp32s3.system` | the ESP32-S3's SYSTEM: core 1's control, the cross-core interrupts, clock and reset enables |
 //! | [`systimer`] | `esp32s3.systimer` | the ESP32-S3's system timer: two 52-bit counters, three comparators |
 //! | [`timg`] | `esp32.timg` | a timer group: two 64-bit timers with alarms, the main watchdog, slow-clock calibration |
@@ -79,6 +80,7 @@ pub mod rsa;
 pub mod rtc;
 pub mod sha;
 pub mod spi;
+pub mod syscon;
 pub mod system;
 pub mod systimer;
 pub mod timg;
@@ -448,6 +450,7 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     rtc::register(registry)?;
     sha::register(registry)?;
     spi::register(registry)?;
+    syscon::register(registry)?;
     system::register(registry)?;
     systimer::register(registry)?;
     timg::register(registry)?;
@@ -479,6 +482,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     rtc::bind(bindings)?;
     sha::bind(bindings)?;
     spi::bind(bindings)?;
+    syscon::bind(bindings)?;
     system::bind(bindings)?;
     systimer::bind(bindings)?;
     timg::bind(bindings)?;
@@ -507,6 +511,7 @@ pub fn schemas() -> Vec<ClassSchema> {
         rtc::schema(),
         sha::schema(),
         spi::schema(),
+        syscon::schema(),
         system::schema(),
         systimer::schema(),
         timg::schema(),

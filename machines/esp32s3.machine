@@ -1,0 +1,278 @@
+# esp32s3 - an Espressif ESP32-S3-PICO-1-N8R8 wired as the Blockstream Jade
+# Plus.
+#
+#   rsemu run esp32s3 --media flash=jadeplus-flash.bin
+#   rsemu run esp32s3 --media flash=app.bin -p app-offset=0
+#
+# Two Xtensa LX7 cores at 240 MHz, 512 KiB of internal SRAM, and in the
+# package 8 MiB of flash and 8 MiB of octal PSRAM, both behind the cache MMU;
+# the Jade Plus's 320x170 ST7789 on SPI2 with its D/C on GPIO 48 (Jade's
+# configs/sdkconfig_dev_jade_v2.defaults and main/Kconfig.projbuild, MIT, for
+# the board's pins and sizes), and its camera on LCD_CAM.
+#
+# ---------------------------------------------------------------------------
+# How it boots
+# ---------------------------------------------------------------------------
+#
+# As `esp32` does: `boot` (esp32.boot) maps and loads the ESP-IDF app image at
+# flash offset `app-offset` and starts core 0 at its entry. Core 1 is held in
+# reset until core 0 releases it through SYSTEM, and starts at the address
+# the stand-in ROM's ets_set_appcpu_boot_addr kept in
+# SYSTEM_CORE_1_CONTROL_1. No part of Espressif's ROM is shipped.
+#
+# ---------------------------------------------------------------------------
+# What is modelled, and what is a placeholder
+# ---------------------------------------------------------------------------
+#
+# Modelled: both cores; SYSTEM; the interrupt matrix; RTC_CNTL; the eFuses;
+# the cache MMU over the flash and the PSRAM (the MMU's SPIRAM bit picks the
+# PSRAM); the memory SPI controllers (flash commands) and GP-SPI2/3; UART0-2;
+# the timer groups; the system timer; GPIO; I2C0/1; LEDC; GDMA; LCD_CAM's
+# camera side; the USB Serial/JTAG controller's serial endpoint; SHA, AES and
+# RSA; APB_CTRL; the RNG.
+#
+# The octal PSRAM is modelled as an array on the memory SPI bus: firmware
+# that programs the MSPI's octal timing and reads the PSRAM's mode registers
+# through SPI1 sees a QSPI part's answers. GP-SPI2's DMA through GDMA is not
+# connected: its transactions use the W buffers.
+#
+# Placeholders, plain `ram` labelled at their map lines: IO_MUX, RTC IO,
+# SENS, EXTMEM's cache control (the MMU itself is modelled), the permission
+# controller, the HMAC and Digital Signature blocks, the USB OTG controller
+# (a dwc2-class core, not here) and the radio (not here). An access anywhere
+# else is a bus fault; `-p unassigned=read-as-zeros` lets bring-up run
+# through the holes.
+
+machine "esp32s3" {
+  param console = "console"
+  param usb-serial = "usb-serial"
+  param flash-size = 8M
+  param psram-size = 8M
+  param app-offset = 0x10000
+  param seed = 1
+  param flash-encryption = false
+  param secure-boot = false
+  param camera = "gc0308"
+
+  # -- clocks ----------------------------------------------------------------
+  #
+  # The cores at 240 MHz, the APB at 80 MHz, the system timer's 16 MHz, the
+  # RTC's 136 kHz RC slow clock, and the camera's 20 MHz pixel clock.
+  osc cpuclk  = 240000000 Hz
+  osc apb     = 80000000 Hz
+  osc stclk   = 16000000 Hz
+  osc slowclk = 136000 Hz
+  osc pclk    = 20000000 Hz
+  osc pump    = 100000 Hz
+
+  param unassigned = "fault"
+  param log-unassigned = false
+  space mem { width = 32, unassigned = unassigned, log-unassigned = log-unassigned }
+
+  # -- the cores ---------------------------------------------------------------
+  object cpu0 "cpu.xtensa" { clock = cpuclk, space = mem, variant = "esp32s3", prid = 0xcdcd }
+  object cpu1 "cpu.xtensa" { clock = cpuclk, space = mem, variant = "esp32s3", prid = 0xabab }
+
+  # -- memory ------------------------------------------------------------------
+  #
+  # Internal SRAM 0 (32 KiB, instruction bus), SRAM 1 (416 KiB, on both buses
+  # in the same order), SRAM 2 (64 KiB, data bus), RTC FAST and SLOW (8 KiB
+  # each). TRM v1.8 Table 4.3-1.
+  object sram0   "ram" { size = 32K }
+  object sram1   "ram" { size = 416K }
+  object sram2   "ram" { size = 64K }
+  object rtcfast "ram" { size = 8K }
+  object rtcslow "ram" { size = 8K }
+
+  # -- flash, PSRAM and the cache ----------------------------------------------
+  object flash "flash.spinor"   { size = flash-size, bus = "flash", cs = 0, image = "flash" }
+  object psram "psram.qspi"     { size = psram-size, bus = "flash", cs = 1 }
+  object cache "esp32s3.cache"  { bus = "flash", processors = [cpu0, cpu1] }
+
+  # -- system blocks -----------------------------------------------------------
+  object system "esp32s3.system" { }
+  object intmatrix "esp32s3.intmatrix" { }
+  object rtc    "esp32.rtc-cntl" { chip = "esp32s3", clock = slowclk }
+  object efuse  "esp32.efuse" {
+    chip = "esp32s3", seed = seed
+    flash-encryption = flash-encryption, secure-boot = secure-boot
+  }
+  object syscon "esp32.syscon" { chip = "esp32s3" }
+  object rng    "esp32.rng" { seed = seed }
+
+  # -- peripherals ---------------------------------------------------------------
+  object gpio     "esp32.gpio" { chip = "esp32s3", strap = 0x8 }
+  object uart0    "esp32.uart" { chip = "esp32s3", port = console, clock = pump }
+  object uart1    "esp32.uart" { chip = "esp32s3", port = "uart1", clock = pump }
+  object uart2    "esp32.uart" { chip = "esp32s3", port = "uart2", clock = pump }
+  object usj      "esp32s3.usb-serial-jtag" { port = usb-serial, clock = pump }
+  object timg0    "esp32.timg" { chip = "esp32s3", index = 0, clock = apb }
+  object timg1    "esp32.timg" { chip = "esp32s3", index = 1, clock = apb }
+  object systimer "esp32s3.systimer" { clock = stclk }
+  object spi0     "esp32.spi"  { layout = "esp32s3-mem", bus = "flash" }
+  object spi1     "esp32.spi"  { layout = "esp32s3-mem", bus = "flash" }
+  object spi2     "esp32.spi"  { layout = "esp32s3", bus = "spi2" }
+  object spi3     "esp32.spi"  { layout = "esp32s3", bus = "spi3" }
+  object i2c0     "esp32.i2c"  { chip = "esp32s3", bus = "i2c0" }
+  object i2c1     "esp32.i2c"  { chip = "esp32s3", bus = "i2c1" }
+  object ledc     "esp32.ledc" { chip = "esp32s3" }
+  object gdma     "esp32s3.gdma" { space = mem }
+  object lcdcam   "esp32s3.lcd-cam" { clock = pclk, sensor = "dvp0" }
+  object sha      "esp32.sha"  { chip = "esp32s3" }
+  object aes      "esp32.aes"  { chip = "esp32s3" }
+  object rsa      "esp32.rsa"  { chip = "esp32s3" }
+
+  # -- the board: Jade Plus's display and camera -----------------------------
+  #
+  # The 1.9" 320x170 ST7789, used in landscape: glass 170 wide in portrait,
+  # at column 35 of the controller's 240x320 frame memory, on SPI2 chip
+  # select 0 with D/C on GPIO 48. The camera (`camera`, a GC0308 by default:
+  # the v2 build drops the OV2640 driver) answers SCCB on I2C1 and drives
+  # LCD_CAM's DVP input.
+  object tft "sitronix.st77xx" {
+    variant = "st7789", interface = "spi4"
+    width = 170, height = 320, col-offset = 35, row-offset = 0
+    bus = "spi2", cs = 0
+  }
+  object camsensor "camera.sensor" { model = camera, bus = "i2c1", port = "dvp0" }
+
+  # -- placeholders: storage, not models (see the header) ---------------------
+  object iomux     "ram" { size = 4K }    # 0x60009000: IO_MUX pad configuration
+  object rtcio     "ram" { size = 1K }    # 0x60008400: RTC IO
+  object sens      "ram" { size = 1K }    # 0x60008800: SENS
+  object extmem    "ram" { size = 4K }    # 0x600c4000: EXTMEM cache control
+  object sensitive "ram" { size = 4K }    # 0x600c1000: the permission controller
+  object hmac      "ram" { size = 4K }    # 0x6003e000: HMAC (not here)
+  object ds        "ram" { size = 4K }    # 0x6003d000: Digital Signature (not here)
+  object usbwrap   "ram" { size = 4K }    # 0x60039000: the USB PHY wrapper
+  object usbotg    "ram" { size = 256K }  # 0x60080000: USB OTG, dwc2-class (not here)
+  object bt        "ram" { size = 4K }    # 0x60011000: Bluetooth (not here)
+  object wifi      "ram" { size = 8K }    # 0x60033000: Wi-Fi MAC (not here)
+
+  # -- the boot stand-in, last ----------------------------------------------------
+  object boot "esp32.boot" {
+    chip = "esp32s3", space = mem, bus = "flash", app-offset = app-offset
+    processors = [cpu0, cpu1], rom = "rom?"
+  }
+
+  # -- the memory map (TRM v1.8 Tables 4.3-1 to 4.3-3) ------------------------
+  map mem 0x3c000000 size 32M       = cache.dbus
+  map mem 0x3fc88000 size 416K      = sram1
+  map mem 0x3fcf0000 size 64K       = sram2
+  map mem 0x3ff00000 size 128K      = boot.rom-data
+  map mem 0x40000000 size 384K      = boot.rom
+  map mem 0x40060000 size 0x100     = boot.trampoline
+  map mem 0x40370000 size 32K       = sram0
+  map mem 0x40378000 size 416K      = sram1
+  map mem 0x42000000 size 32M       = cache.ibus
+  map mem 0x50000000 size 8K        = rtcslow
+  map mem 0x60000000 size 0x100     = uart0
+  map mem 0x60002000 size 0x400     = spi1
+  map mem 0x60003000 size 0x400     = spi0
+  map mem 0x60004000 size 0x800     = gpio
+  map mem 0x60007000 size 0x200     = efuse
+  map mem 0x60008000 size 0x400     = rtc
+  map mem 0x60008400 size 1K        = rtcio
+  map mem 0x60008800 size 1K        = sens
+  map mem 0x60009000 size 4K        = iomux
+  map mem 0x60010000 size 0x100     = uart1
+  map mem 0x60011000 size 4K        = bt
+  map mem 0x60013000 size 4K        = i2c0
+  map mem 0x60019000 size 4K        = ledc
+  map mem 0x6001f000 size 0x100     = timg0
+  map mem 0x60020000 size 0x100     = timg1
+  map mem 0x60023000 size 0x100     = systimer
+  map mem 0x60024000 size 0x400     = spi2
+  map mem 0x60025000 size 0x400     = spi3
+  map mem 0x60026000 size 0x400     = syscon
+  map mem 0x60027000 size 4K        = i2c1
+  map mem 0x6002e000 size 0x100     = uart2
+  map mem 0x60033000 size 8K        = wifi
+  map mem 0x6003507c size 4         = rng
+  map mem 0x60038000 size 0x100     = usj
+  map mem 0x60039000 size 4K        = usbwrap
+  map mem 0x6003a000 size 4K        = aes
+  map mem 0x6003b000 size 4K        = sha
+  map mem 0x6003c000 size 4K        = rsa
+  map mem 0x6003d000 size 4K        = ds
+  map mem 0x6003e000 size 4K        = hmac
+  map mem 0x6003f000 size 4K        = gdma
+  map mem 0x60041000 size 4K        = lcdcam
+  map mem 0x60080000 size 256K      = usbotg
+  map mem 0x600c0000 size 4K        = system
+  map mem 0x600c1000 size 4K        = sensitive
+  map mem 0x600c2000 size 4K        = intmatrix
+  map mem 0x600c4000 size 4K        = extmem
+  map mem 0x600c5000 size 0x800     = cache.mmu
+  map mem 0x600fe000 size 8K        = rtcfast
+
+  # -- the cores' controls ---------------------------------------------------------
+  wire system.app-reset -> cpu1.reset
+  wire system.app-hold  -> cpu1.hold
+  wire rtc.pro-reset    -> cpu0.reset
+  wire rtc.app-reset    -> cpu1.reset
+  wire rtc.pro-stall    -> cpu0.hold
+  wire rtc.app-stall    -> cpu1.hold
+  wire timg0.cpu-reset  -> cpu0.reset
+  wire timg1.cpu-reset  -> cpu1.reset
+
+  # -- the interrupt matrix's outputs (S3 TRM §9.3) ---------------------------
+  for n in 0..6 {
+    wire intmatrix.pro-int${n} -> cpu0.int${n}
+    wire intmatrix.app-int${n} -> cpu1.int${n}
+  }
+  for n in 8..11 {
+    wire intmatrix.pro-int${n} -> cpu0.int${n}
+    wire intmatrix.app-int${n} -> cpu1.int${n}
+  }
+  for n in 12..15 {
+    wire intmatrix.pro-int${n} -> cpu0.int${n}
+    wire intmatrix.app-int${n} -> cpu1.int${n}
+  }
+  for n in 17..29 {
+    wire intmatrix.pro-int${n} -> cpu0.int${n}
+    wire intmatrix.app-int${n} -> cpu1.int${n}
+  }
+  for n in 30..32 {
+    wire intmatrix.pro-int${n} -> cpu0.int${n}
+    wire intmatrix.app-int${n} -> cpu1.int${n}
+  }
+
+  # -- the sources (soc/interrupts.h's numbering, S3 TRM Table 9.3-1) --------
+  wire gpio.irq        -> intmatrix.src16
+  wire spi1.irq        -> intmatrix.src20
+  wire spi2.irq        -> intmatrix.src21
+  wire spi3.irq        -> intmatrix.src22
+  wire lcdcam.irq      -> intmatrix.src24
+  wire uart0.irq       -> intmatrix.src27
+  wire uart1.irq       -> intmatrix.src28
+  wire uart2.irq       -> intmatrix.src29
+  wire ledc.irq        -> intmatrix.src35
+  wire efuse.irq       -> intmatrix.src36
+  wire rtc.irq         -> intmatrix.src39
+  wire i2c0.irq        -> intmatrix.src42
+  wire i2c1.irq        -> intmatrix.src43
+  wire timg0.t0        -> intmatrix.src50
+  wire timg0.t1        -> intmatrix.src51
+  wire timg0.wdt       -> intmatrix.src52
+  wire timg1.t0        -> intmatrix.src53
+  wire timg1.t1        -> intmatrix.src54
+  wire timg1.wdt       -> intmatrix.src55
+  wire systimer.target0 -> intmatrix.src57
+  wire systimer.target1 -> intmatrix.src58
+  wire systimer.target2 -> intmatrix.src59
+  for n in 0..5 {
+    wire gdma.in-irq${n}  -> intmatrix.src${66 + n}
+    wire gdma.out-irq${n} -> intmatrix.src${71 + n}
+  }
+  wire rsa.irq         -> intmatrix.src76
+  wire aes.irq         -> intmatrix.src77
+  wire sha.irq         -> intmatrix.src78
+  for n in 0..4 {
+    wire system.from-cpu${n} -> intmatrix.src${79 + n}
+  }
+  wire usj.irq         -> intmatrix.src96
+
+  # -- the board -------------------------------------------------------------
+  wire gpio.out48 -> tft.dc
+}

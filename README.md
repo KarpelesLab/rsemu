@@ -50,6 +50,7 @@ Early, but it runs things. A machine is a `.machine` file under
 | RISC-V and AArch64 | `riscv-virt`, `arm64-virt` (and `-smp`) | boot Linux, single and dual processor |
 | ARM embedded | `stm32f205`, `stm32f407`, `stm32f427`, `stm32f469`, `stm32l476`, `stm32l496`, `stm32l4s5`, `stm32c011`, `stm32h743`, `stm32h753`, `stm32u575`, `stm32u585`, `stm32u585-tz`, `stm32wb55`, `stm32wb35`, `nrf52832`, `nrf52840`, `samd51j20a`, `rp2350a`, `arm926` | run vendor HAL firmware; the WB boards include a model of the BLE coprocessor; `rp2350a` boots Raspberry Pi's own mask ROM into pico-sdk firmware |
 | Raspberry Pi | `raspi0` | a Pi Zero (BCM2835, ARM1176JZF-S): the SeedSigner OS card boots Linux to its init process |
+| Espressif | `esp32`, `esp32s3` | the Blockstream Jade and Jade Plus parts (two Xtensa cores each): an ESP-IDF app image boots straight off the flash, with no Espressif ROM shipped |
 
 Plus a set of small synthetic boards that give one subsystem somewhere to run
 (`nvme-mini`, `xhci-mini`, `usb-mini`, …).

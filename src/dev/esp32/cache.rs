@@ -282,7 +282,7 @@ impl fmt::Debug for Table {
 
 impl MemOps for Table {
     fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
-        if dst.len() != 4 || offset % 4 != 0 {
+        if dst.len() != 4 || !offset.is_multiple_of(4) {
             return Err(BusError::BadAccess);
         }
         let v = *self
@@ -296,7 +296,7 @@ impl MemOps for Table {
     }
 
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
-        if src.len() != 4 || offset % 4 != 0 || attrs.debug {
+        if src.len() != 4 || !offset.is_multiple_of(4) || attrs.debug {
             return Err(BusError::BadAccess);
         }
         let v = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);

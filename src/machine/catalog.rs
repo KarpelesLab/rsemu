@@ -330,6 +330,32 @@ pub static RASPI0: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/raspi0.machine"),
 };
 
+/// An Espressif ESP32-D0WDQ6-V3 wired as the Blockstream Jade v1.1: two
+/// Xtensa LX6 cores, 4 MiB of flash and 4 MiB of PSRAM behind the cache, the
+/// Jade's ST7789. `flash` takes the flash contents; the ESP-IDF app image at
+/// `app-offset` boots directly, with no part of Espressif's ROM. `rom` takes
+/// the user's own ROM image for firmware that calls into it.
+#[cfg(feature = "machine-esp32")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-esp32")))]
+pub static ESP32: CatalogEntry = CatalogEntry {
+    name: "esp32",
+    summary: "Espressif ESP32 (Blockstream Jade v1.1): two Xtensa LX6 cores, an ESP-IDF app image booted off the flash",
+    media: &["flash", "rom", "rom-data"],
+    source: include_str!("../../machines/esp32.machine"),
+};
+
+/// An Espressif ESP32-S3-PICO-1-N8R8 wired as the Blockstream Jade Plus: two
+/// Xtensa LX7 cores, 8 MiB of flash and 8 MiB of PSRAM in the package behind
+/// the cache MMU, the Jade Plus's ST7789 and camera interface.
+#[cfg(feature = "machine-esp32s3")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-esp32s3")))]
+pub static ESP32S3: CatalogEntry = CatalogEntry {
+    name: "esp32s3",
+    summary: "Espressif ESP32-S3 (Blockstream Jade Plus): two Xtensa LX7 cores, flash and PSRAM behind the MMU",
+    media: &["flash", "rom"],
+    source: include_str!("../../machines/esp32s3.machine"),
+};
+
 /// The PC/AT, when this build has an x86 core and the board's chips.
 ///
 /// Held out of the catalog until now for one reason: the x86 core was registered
@@ -1298,6 +1324,10 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&ARM926);
     #[cfg(feature = "machine-raspi0")]
     out.push(&RASPI0);
+    #[cfg(feature = "machine-esp32")]
+    out.push(&ESP32);
+    #[cfg(feature = "machine-esp32s3")]
+    out.push(&ESP32S3);
     #[cfg(feature = "machine-beneater")]
     out.push(&BENEATER_6502);
     #[cfg(feature = "machine-gameboy")]
@@ -3297,6 +3327,14 @@ mod tests {
             // `tests/raspi0_board.rs` has the programs that do something.
             #[cfg(feature = "machine-raspi0")]
             ("raspi0", "kernel") => &[0xfe, 0xff, 0xff, 0xea],
+            // A blank flash: the boot finds no app image and leaves the cores
+            // at the stand-in ROM's reset vector, which parks. No ROM image,
+            // which is the board this repository can ship. `tests/
+            // esp32_board.rs` builds the app images that do something.
+            #[cfg(feature = "machine-esp32")]
+            ("esp32", "flash" | "rom" | "rom-data") => &[],
+            #[cfg(feature = "machine-esp32s3")]
+            ("esp32s3", "flash" | "rom") => &[],
             // The same `B .` at the reset vector: the real image is a dump of
             // a proprietary NOR, which nothing in this tree may carry.
             #[cfg(feature = "machine-alphard-navi")]
