@@ -97,6 +97,41 @@
 //!   may raise its line from inside its own register handler, with its own lock
 //!   held, and cannot be re-entered by the controller.
 //!
+//! # Served on demand
+//!
+//! A beat moved in the controller's turn lands wherever the scheduler's round
+//! puts that turn: the controller runs a whole round before or after the
+//! processor beside it on the crystal, so *where a round ends* decides at
+//! which of the processor's cycles a request was answered — when it sees
+//! `CNDTR` move, a byte arrive in memory, or the peripheral's `TXE` drop. Two
+//! runs that cut rounds differently disagree about it, which is what kept a
+//! wired `stm32.spi` at one scheduler event per `SCK` edge whenever a channel
+//! was enabled (#87).
+//!
+//! So a driver that can be re-entered safely asks to be served **on demand**
+//! instead: at realize it claims its pin (`RequestPin::serve_on_demand`), and
+//! from then on, whenever it has driven the line high, it says so through the
+//! handle it got back, with no lock of its own held. The controller then moves
+//! every beat that request buys, there and then, in priority order among the
+//! units served this way. A beat is then a function of the peripheral's own
+//! timeline — the frame boundary or the register access that raised the
+//! request — and of nothing the scheduler chose. The same happens when a
+//! register write arms or re-routes a unit whose line is already up (RM0351
+//! §42.4.9 note 4: "the DMA arbitration process starts just after the TXDMAEN
+//! bit is set"), and when the clock gate opens on one.
+//!
+//! A unit is served on demand when it is peripheral-driven, every driver of
+//! every pin it listens to has claimed it, and no [`DmaPeripheral`] is polled
+//! for its readiness. A controller whose enabled units are all of that kind has
+//! nothing to do in a turn and says so ([`Device::run_idle`]), so it does not
+//! crowd the processor's crystal. Every other unit — memory-to-memory, a
+//! USART's line — keeps its turn exactly as before.
+//!
+//! The beats take no time of the controller's own here, where a turn charges a
+//! tick each; the part takes a few bus cycles. What the processor can observe
+//! is ordered the same either way: the beat is done before it executes another
+//! instruction past the request.
+//!
 //! # `CHSEL`, and why a request pin carries a channel number
 //!
 //! RM0090 Table 43 is a **matrix**, not a list. Every request reaches a
@@ -523,6 +558,17 @@ impl Candidate {
     };
 }
 
+/// Which units a beat may be moved for ([`Shared::step_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Serve {
+    /// Any unit: the runnable's turn.
+    Any,
+    /// A unit whose peripheral is requesting: `prompt = true`.
+    Requested,
+    /// A unit served on demand whose peripheral is requesting.
+    OnDemand,
+}
+
 /// A single beat, planned with the lock held and executed without it.
 #[derive(Debug, Clone, Copy)]
 struct Beat {
@@ -577,6 +623,18 @@ struct Shared {
     /// `RCC_AHB1ENR`'s `DMAxEN` and `RCC_AHB1RSTR`'s `DMAxRST`, as a board's
     /// wires deliver them.
     gate: ClockGate,
+    /// Per unit and per selector slot: the pin has a driver. Wiring, set at
+    /// realize, in no snapshot.
+    driven: [[AtomicBool; SLOTS]; MAX_UNITS],
+    /// Per unit and per selector slot: every driver of the pin is served on
+    /// demand ([`RequestPin::serve_on_demand`]). Wiring, in no snapshot.
+    on_demand: [[AtomicBool; SLOTS]; MAX_UNITS],
+    /// Per unit: a [`DmaPeripheral`] was attached, whose `dma_ready` is part
+    /// of the request and is asked rather than told.
+    has_peer: [AtomicBool; MAX_UNITS],
+    /// [`Shared::serve_on_demand`] is running on this stack, so a request
+    /// raised by one of its own beats is picked up by its loop.
+    serving: AtomicBool,
 }
 
 impl fmt::Debug for Shared {
@@ -604,6 +662,10 @@ impl Shared {
             bus: Mutex::with_rank(LockRank::LEAF, None),
             gate: ClockGate::new(),
             prompt: AtomicBool::new(false),
+            driven: core::array::from_fn(|_| core::array::from_fn(|_| AtomicBool::new(false))),
+            on_demand: core::array::from_fn(|_| core::array::from_fn(|_| AtomicBool::new(false))),
+            has_peer: core::array::from_fn(|_| AtomicBool::new(false)),
+            serving: AtomicBool::new(false),
         }
     }
 
@@ -1182,7 +1244,7 @@ impl Shared {
     /// release, touch the bus, retake the lock to commit, release, and only
     /// then drive a wire.
     fn step(&self, bus: &AddressSpace, attrs: MemAttrs) -> bool {
-        self.step_from(bus, attrs, false)
+        self.step_from(bus, attrs, Serve::Any)
     }
 
     /// Serve every peripheral request standing now, and nothing else.
@@ -1207,9 +1269,88 @@ impl Shared {
         };
         let attrs = MemAttrs::DEFAULT.with_requester(requester);
         let mut beats = 0;
-        while beats < MAX_BEATS_PER_RUN && self.step_from(&bus, attrs, true) {
+        while beats < MAX_BEATS_PER_RUN && self.step_from(&bus, attrs, Serve::Requested) {
             beats += 1;
         }
+    }
+
+    /// Whether `unit`, listening on selector `sel`, is served on demand: a
+    /// peripheral-driven unit every one of whose wired request pins is driven
+    /// only by peripherals that ask for service at the instant they raise it
+    /// ([`RequestPin::serve_on_demand`]), and with no [`DmaPeripheral`] whose
+    /// readiness would have to be polled. Wiring and configuration only.
+    fn unit_on_demand(&self, unit: usize, sel: u8, mem2mem: bool) -> bool {
+        if mem2mem || self.has_peer[unit].load(Ordering::Relaxed) {
+            return false;
+        }
+        // At least one wired pin, and every wired pin claimed. A unit with no
+        // driver at all is asked only through `Dma::set_request` — a test,
+        // or a board that drives the latch by hand — and keeps its turn.
+        let mut wired = false;
+        for slot in Shared::slots_for(sel) {
+            if slot >= SLOTS || !self.driven[unit][slot].load(Ordering::Relaxed) {
+                continue;
+            }
+            if !self.on_demand[unit][slot].load(Ordering::Relaxed) {
+                return false;
+            }
+            wired = true;
+        }
+        wired
+    }
+
+    /// Serve, now, every request standing on a unit that is served on demand
+    /// ([`Shared::unit_on_demand`]), in priority order, until none stands.
+    ///
+    /// # Why at once
+    ///
+    /// A request raised by a peripheral is served within a few bus cycles on
+    /// the part (RM0351 §11.4.3: the arbiter grants it and the beat follows).
+    /// The runnable answers it in its turn instead, once a round, after or
+    /// before the processor has run the whole of that round — so *where the
+    /// scheduler ends a round* decided when the processor saw `CNDTR` move, a
+    /// byte land in memory or `TXE` drop, and two machines that differ only in
+    /// how they cut rounds disagreed about it. That is what kept a wired
+    /// `stm32.spi` at one scheduler event per edge whenever a channel was
+    /// enabled (#87). Served here, at the instant the peripheral raises the
+    /// request, a beat is a function of the peripheral's own timeline, which
+    /// both a per-edge and a frame-level link reproduce exactly.
+    ///
+    /// # When it runs
+    ///
+    /// When a driver that has asked for this says its request is up
+    /// ([`OnDemand::serve`]), with no lock of its own held; when a register
+    /// write may have armed or re-routed a unit; and when the clock gate
+    /// opens. Never inside [`WireSink::set_level`]: a wire is mid-delivery
+    /// there, and the level a beat makes the peripheral drop would reach this
+    /// controller only after the beat after it.
+    ///
+    /// Re-entrant by refusal: a beat's own access to the peripheral raises
+    /// or drops its request and asks again, and that inner call returns at
+    /// once — the loop here re-reads the levels before every beat.
+    fn serve_on_demand(&self) {
+        if !self.gate.live() || self.serving.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Some((bus, requester)) = self.bus() {
+            let attrs = MemAttrs::DEFAULT.with_requester(requester);
+            let mut beats = 0;
+            while beats < MAX_BEATS_PER_RUN && self.step_from(&bus, attrs, Serve::OnDemand) {
+                beats += 1;
+            }
+        }
+        self.serving.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether every enabled unit is served on demand, so that the runnable
+    /// has nothing to do in a turn ([`Device::run_idle`]).
+    fn all_on_demand(&self, state: &State) -> bool {
+        (0..self.units).all(|unit| {
+            state.unit[unit].cr & CR_EN == 0
+                || self
+                    .config(state, unit)
+                    .is_none_or(|cfg| self.unit_on_demand(unit, cfg.sel, cfg.mem2mem))
+        })
     }
 
     /// Whether a unit is enabled with its peripheral requesting — what
@@ -1224,9 +1365,8 @@ impl Shared {
             .any(|cand| cand.needs_request && self.requesting(cand.unit, cand.sel))
     }
 
-    /// One beat, as [`Shared::step`]; with `requested_only`, only for a unit
-    /// whose peripheral is requesting.
-    fn step_from(&self, bus: &AddressSpace, attrs: MemAttrs, requested_only: bool) -> bool {
+    /// One beat, as [`Shared::step`], for the units `serve` admits.
+    fn step_from(&self, bus: &AddressSpace, attrs: MemAttrs, serve: Serve) -> bool {
         if !self.gate.live() {
             // No `DMAxEN`, or `DMAxRST` standing: the engine has no clock to
             // arbitrate or move a beat on. Every unit keeps `NDTR` and its
@@ -1239,8 +1379,15 @@ impl Shared {
         };
         let mut chosen = None;
         for cand in &cands[..len] {
-            if requested_only && !cand.needs_request {
-                continue;
+            match serve {
+                Serve::Any => {}
+                Serve::Requested if !cand.needs_request => continue,
+                Serve::OnDemand
+                    if !self.unit_on_demand(cand.unit, cand.sel, !cand.needs_request) =>
+                {
+                    continue;
+                }
+                _ => {}
             }
             if !cand.needs_request || self.requesting(cand.unit, cand.sel) {
                 chosen = Some(*cand);
@@ -1333,11 +1480,62 @@ impl Shared {
 /// in [`Shared`] holds, and a load is followed by the machine re-announcing
 /// every net.
 #[derive(Debug)]
-struct RequestPin {
+pub(crate) struct RequestPin {
     shared: Arc<Shared>,
     unit: usize,
     slot: usize,
     drivers: FanIn,
+    /// Every driver the realizer named.
+    sources: Vec<WireId>,
+    /// The drivers that have asked to be served on demand.
+    claimed: Mutex<Vec<WireId>>,
+}
+
+impl RequestPin {
+    /// The driver `src` asks for its request to be served **at the instant
+    /// it says so** ([`OnDemand::serve`]), rather than in the controller's
+    /// turn; once every driver of the pin has, the unit listening to it is
+    /// served on demand ([`Shared::serve_on_demand`]) and needs no turn.
+    ///
+    /// What the driver promises by asking: it drives this line, and calls
+    /// [`OnDemand::serve`], with no lock of its own held, and an access to its
+    /// data register made from inside that call — the beat — is one it
+    /// answers where it stands. A wired `stm32.spi` asks for both of its
+    /// lines (#87). A driver that never asks keeps the turn it always had.
+    pub(crate) fn serve_on_demand(&self, src: WireId) -> Option<OnDemand> {
+        if !self.sources.contains(&src) {
+            return None;
+        }
+        let all = {
+            let mut claimed = self.claimed.lock();
+            if !claimed.contains(&src) {
+                claimed.push(src);
+            }
+            self.sources.iter().all(|s| claimed.contains(s))
+        };
+        self.shared.on_demand[self.unit][self.slot].store(all, Ordering::Relaxed);
+        Some(OnDemand {
+            shared: Arc::downgrade(&self.shared),
+        })
+    }
+}
+
+/// A driver's way of saying "my request is up, serve it now" to the
+/// controller on the other end of a request line it was granted
+/// ([`RequestPin::serve_on_demand`]).
+#[derive(Debug, Clone)]
+pub(crate) struct OnDemand {
+    shared: Weak<Shared>,
+}
+
+impl OnDemand {
+    /// Serve every request standing on a unit served on demand. Call with no
+    /// lock held, after the line has been driven.
+    pub(crate) fn serve(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.serve_on_demand();
+        }
+    }
 }
 
 impl WireSink for RequestPin {
@@ -1349,6 +1547,10 @@ impl WireSink for RequestPin {
         self.shared
             .set_request(self.unit, self.slot, self.drivers.resolve(Resolve::Or));
     }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,6 +1560,17 @@ impl WireSink for RequestPin {
 impl Gated for Shared {
     fn clock_gate(&self) -> &ClockGate {
         &self.gate
+    }
+
+    /// A request that stood while the clock was off is served as it comes
+    /// back ([`Shared::serve_on_demand`]): nothing else would, the runnable
+    /// having no turn for a unit served on demand.
+    fn gate_enable(&self, high: bool) {
+        let was = self.gate.live();
+        self.gate.set_enable(high);
+        if !was && self.gate.live() {
+            self.serve_on_demand();
+        }
     }
 
     fn gate_reset(&self) {
@@ -1439,6 +1652,10 @@ impl MemOps for Registers {
             .shared
             .write_register(offset & !3, u32::from_le_bytes([*a, *b, *c, *d]));
         self.shared.refresh_mask(touched);
+        // `EN` set, or `CSELR` pointed a unit at a line that is already up:
+        // "the DMA arbitration process starts" at once (RM0351 §42.4.9,
+        // note 4), and a unit served on demand has no turn to wait for.
+        self.shared.serve_on_demand();
         Ok(())
     }
 
@@ -1726,11 +1943,16 @@ impl Device for Dma {
             return Some(pin);
         }
         let (unit, slot) = self.req_pin(port)?;
+        if !sources.is_empty() {
+            self.shared.driven[unit][slot].store(true, Ordering::Relaxed);
+        }
         let pin = Arc::new(RequestPin {
             shared: Arc::clone(&self.shared),
             unit,
             slot,
             drivers: FanIn::new(sources),
+            sources: sources.to_vec(),
+            claimed: Mutex::with_rank(LockRank::LEAF, Vec::new()),
         });
         self.pins.lock().push(Arc::clone(&pin));
         Some(SinkPin { sink: pin, line: 0 })
@@ -1741,6 +1963,7 @@ impl Device for Dma {
         // feeding it at a time, whichever of its eight channels is selected.
         if let Some((unit, _)) = self.req_pin(port) {
             *self.shared.peer[unit].lock() = Some(peer);
+            self.shared.has_peer[unit].store(true, Ordering::Relaxed);
         }
     }
 
@@ -1758,10 +1981,14 @@ impl Device for Dma {
         // contract (`Runnable::idle`). It is what keeps a board's processor
         // from sharing its crystal with a controller that is switched off,
         // which is every round of firmware that does not use DMA.
+        //
+        // A unit served on demand needs no turn either: its beats happen when
+        // its peripheral raises the request ([`Shared::serve_on_demand`]).
+        // Whether a unit is one changes with `EN`, `CSELR`/`CHSEL` and
+        // `MEM2MEM`/`DIR` — writes here, again — and with the wiring, which is
+        // fixed once the machine is realized.
         let state = self.shared.state.lock();
-        state.unit[..self.shared.units]
-            .iter()
-            .all(|u| u.cr & CR_EN == 0)
+        self.shared.all_on_demand(&state)
     }
 
     fn run(&self, budget: Budget) -> Consumed {

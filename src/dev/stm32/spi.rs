@@ -272,6 +272,16 @@
 //! RM0432 and RM0434 likewise). Which DMA channel or DMAMUX input a request reaches is
 //! the part's request table, and that is the board file's to say.
 //!
+//! An `st.dma` request pin on either line is asked, at the realize sweep, to
+//! serve this peripheral **on demand** (`st.dma`, *Served on demand*): when a
+//! request rises — at the frame boundary or the register access that raised
+//! it — the controller moves its beats there and then, rather than in a turn
+//! the scheduler places. Nothing of ours is held when it is asked, and the
+//! beat's `DR` access, made from inside the catch-up that raised the request,
+//! lands where the catch-up stands. That is what keeps a DMA-fed wired link
+//! at one scheduler event per frame (#87). A request that passes through
+//! `st.dmamux` is served in the controller's turn, as before.
+//!
 //! # What is not modelled, and says so
 //!
 //! `I2SCFGR` and `I2SPR` are stored and read back — a driver that probes them
@@ -1119,6 +1129,12 @@ struct Pins {
 struct DmaPins {
     rx: Option<WireSource>,
     tx: Option<WireSource>,
+    /// The controllers on each line that serve it on demand
+    /// ([`Shared::claim_on_demand`]). Wiring, never saved.
+    #[cfg(feature = "dev-stm32-dma")]
+    rx_demand: Vec<crate::dev::stm32::dma::OnDemand>,
+    #[cfg(feature = "dev-stm32-dma")]
+    tx_demand: Vec<crate::dev::stm32::dma::OnDemand>,
 }
 
 /// Everything both halves of the device reach.
@@ -1419,6 +1435,13 @@ impl Shared {
     /// the next and the round's length *is* behaviour — a DMA controller
     /// serving a frame-long round after the core is not the one serving an
     /// edge-long round, and the core can tell (`LazyHandle::crowded`).
+    ///
+    /// A controller that serves this peripheral's own requests is not such a
+    /// runnable: it serves them on demand, at the frame boundary that raised
+    /// them ([`Shared::serve_on_demand`]), and takes no turn for them. What
+    /// still crowds a round is a unit that keeps its turn — another
+    /// peripheral's line, a memory-to-memory copy — and for that the edges
+    /// stay events.
     fn scheduled_event(&self) -> u64 {
         if self.delivery.load(Ordering::Relaxed) == DELIVERY_FRAMES
             && !self.crowded.load(Ordering::Relaxed)
@@ -1575,6 +1598,15 @@ impl Shared {
         // A refusal means catch-up is already running further up the stack;
         // answering from where the peripheral stands is the only defined thing
         // to do.
+        if !attrs.debug && self.advancing.load(Ordering::Relaxed) {
+            // An access from inside this peripheral's own catch-up: a DMA
+            // controller serving the request the catch-up has just raised
+            // (`Shared::serve_on_demand`). It happens at the instant the
+            // catch-up stands on, which is the instant the request rose;
+            // carrying the peripheral anywhere first would move it under the
+            // loop that is driving its edges.
+            return;
+        }
         let _ = handle.sync(kind);
         if attrs.debug {
             return;
@@ -1624,7 +1656,10 @@ impl Shared {
         };
         self.emit(Emit::Sck(sck));
         self.emit(Emit::Nss(nss));
-        self.publish_irq();
+        // Levels only: a sweep — after a `CR1` write or a snapshot load —
+        // re-states what stands, and serves nothing a request that stood
+        // was not already served for.
+        self.publish_levels();
     }
 
     /// The level `SCK` stands at: idle between frames, and inside a wired one
@@ -1671,6 +1706,89 @@ impl Shared {
     /// now say. Called with no lock held, after every path that can move a
     /// flag or an enable.
     fn publish_irq(&self) {
+        let (rx, tx) = self.publish_levels();
+        #[cfg(feature = "dev-stm32-dma")]
+        if rx || tx {
+            self.serve_on_demand(rx, tx);
+        }
+        #[cfg(not(feature = "dev-stm32-dma"))]
+        let _ = (rx, tx);
+    }
+
+    /// Ask the controllers that serve this peripheral's requests on demand to
+    /// serve the ones that are up (`st.dma`, `RequestPin::serve_on_demand`).
+    ///
+    /// Here and not in the wire: a request is served the instant it is
+    /// raised — at the frame boundary or the register access that raised it,
+    /// whichever catch-up or access that happens in — so a beat is a function
+    /// of this peripheral's own timeline and not of where the scheduler cut
+    /// its rounds, and a frame-level link and a per-edge one serve it at the
+    /// same tick (#87). Nothing of ours is held; the beat's access to `DR`
+    /// lands where the peripheral stands ([`Shared::sync`]).
+    #[cfg(feature = "dev-stm32-dma")]
+    fn serve_on_demand(&self, rx: bool, tx: bool) {
+        let (rx_demand, tx_demand) = {
+            let dma = self.dma.lock();
+            if dma.rx_demand.is_empty() && dma.tx_demand.is_empty() {
+                return;
+            }
+            (
+                if rx {
+                    dma.rx_demand.clone()
+                } else {
+                    Vec::new()
+                },
+                if tx {
+                    dma.tx_demand.clone()
+                } else {
+                    Vec::new()
+                },
+            )
+        };
+        for controller in rx_demand.iter().chain(&tx_demand) {
+            controller.serve();
+        }
+    }
+
+    /// Ask every DMA request pin on `dma-rx` and `dma-tx` to serve this
+    /// peripheral on demand, and keep the handles that come back. Called from
+    /// the realize sweep, once the whole graph is built.
+    ///
+    /// What this peripheral promises by asking holds by construction: the
+    /// lines are driven from [`Shared::publish_levels`] with no lock held, the
+    /// handles are called after it, and a `DR` access made from inside its own
+    /// catch-up lands where the catch-up stands ([`Shared::sync`]).
+    #[cfg(feature = "dev-stm32-dma")]
+    fn claim_on_demand(&self) {
+        use crate::dev::stm32::dma::RequestPin;
+        let claim = |port: &Option<WireSource>| {
+            let mut out = Vec::new();
+            if let Some(port) = port {
+                let id = port.id();
+                port.wire().all_sinks(|sink, _| {
+                    if let Some(pin) = sink.as_any().and_then(|a| a.downcast_ref::<RequestPin>())
+                        && let Some(handle) = pin.serve_on_demand(id)
+                    {
+                        out.push(handle);
+                    }
+                    true
+                });
+            }
+            out
+        };
+        let (rx, tx) = {
+            let dma = self.dma.lock();
+            (dma.rx.clone(), dma.tx.clone())
+        };
+        let (rx_demand, tx_demand) = (claim(&rx), claim(&tx));
+        let mut dma = self.dma.lock();
+        dma.rx_demand = rx_demand;
+        dma.tx_demand = tx_demand;
+    }
+
+    /// Drive the interrupt and both DMA request outputs from the flags, and
+    /// return the request levels, `(rx, tx)`.
+    fn publish_levels(&self) -> (bool, bool) {
         let (irq, (rx, tx)) = {
             let state = self.state.lock();
             (Shared::irq_state(&state), Shared::dma_requests(&state))
@@ -1692,7 +1810,9 @@ impl Shared {
             if let Some(port) = tx_port {
                 port.set(Level::from_bool(tx));
             }
+            return (rx, tx);
         }
+        (false, false)
     }
 
     /// Move the NSS output and, transactionally, the bus's chip select.
@@ -2933,7 +3053,7 @@ impl Device for Stm32Spi {
                     }
                 }
                 self.shared.dma_wired.store(true, Ordering::Relaxed);
-                self.shared.publish_irq();
+                self.shared.publish_levels();
                 return Ok(());
             }
             _ => {}
@@ -2977,6 +3097,10 @@ impl Device for Stm32Spi {
             .delivery
             .store(DELIVERY_UNKNOWN, Ordering::Relaxed);
         self.shared.decide();
+        #[cfg(feature = "dev-stm32-dma")]
+        if port == pin::DMA_RX || port == pin::DMA_TX {
+            self.shared.claim_on_demand();
+        }
         if port == pin::MISO_OUT {
             self.pins.publish_miso();
         } else {

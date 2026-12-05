@@ -41,6 +41,14 @@
 //!   board, brings them level, and the core's own chunk — compared at every
 //!   cut — is what such an access would have shown.
 //!
+//! The DMA cases feed the SPIs from DMA1, as the Coldcard Mk3 draws its
+//! panel (#114): a whole frame on SPI1's transmit channel, a receive and
+//! transmit pair on SPI2, transfers cut short by the channel, `SPE` and the
+//! chip select. DMA1 serves those requests at the instant the SPI raises
+//! them (`st.dma`, *Served on demand*), so it takes no turn beside the core
+//! and the SPI's frames stay one event each; each case asserts that it saw
+//! one in flight while a channel was enabled.
+//!
 //! A snapshot taken mid-frame is restored into a fresh board, of each
 //! delivery, which must then match the original after every slice.
 //!
@@ -116,6 +124,16 @@ const DMA1_CNDTR5: u32 = 0x4002_005c;
 const DMA1_CPAR5: u32 = 0x4002_0060;
 const DMA1_CMAR5: u32 = 0x4002_0064;
 const TCIF4: u32 = 1 << 13;
+/// Channel 3 on request 1: SPI1's transmit, the Coldcard Mk3's display path.
+const CSELR_SPI1_TX: u32 = 1 << 8;
+const DMA1_CCR3: u32 = 0x4002_0030;
+const DMA1_CNDTR3: u32 = 0x4002_0034;
+const DMA1_CPAR3: u32 = 0x4002_0038;
+const DMA1_CMAR3: u32 = 0x4002_003c;
+const TCIF3: u32 = 1 << 9;
+/// What the Mk3's firmware writes to `CCR3`: `EN`, `TCIE`, `HTIE`, `TEIE`,
+/// `DIR`, `MINC` (no NVIC line is enabled here, so nothing is taken).
+const CCR_TX_MK3: u32 = 0x9f;
 /// `MINC`, `EN`: peripheral to memory, a byte at a time.
 const CCR_RX: u32 = 0x81;
 /// `DIR`, `MINC`, `EN`: memory to peripheral.
@@ -163,6 +181,9 @@ const ISR_DONE: u32 = 0x2000_0208;
 /// Buffers: what goes out, what comes back by DMA.
 const TX_BUF: u32 = 0x2000_1000;
 const RX_BUF: u32 = 0x2000_1100;
+/// A whole 128×64 SSD1306 frame, as the Mk3 keeps one.
+const FRAME_BUF: u32 = 0x2000_2000;
+const FRAME_BYTES: usize = 1024;
 /// Where the script says it has finished.
 const PHASE: u32 = 0x2000_0300;
 const DONE: u32 = 9;
@@ -451,6 +472,11 @@ struct Outcome {
     skips: u64,
     /// Whether each SPI of the `frames` board delivered frame-level.
     frame_level: Vec<bool>,
+    /// Whether each SPI of the `frames` board was seen delivering
+    /// frame-level with a frame in flight while a DMA1 channel was enabled —
+    /// a round the controller would once have crowded into one event per
+    /// edge.
+    dma_frame_level: Vec<bool>,
 }
 
 /// A machine's snapshot, hashed two ways.
@@ -478,8 +504,9 @@ fn machine_state(m: &Machine) -> MachineState {
             // Which runnable goes first next round. It moves on once a round,
             // so it counts the rounds run — and running fewer of them is the
             // whole of what frame-level delivery changes. On this board one
-            // runnable executes per round (the DMA controllers sit idle or
-            // wait on a request), so which goes first decides nothing.
+            // runnable executes per round — DMA1 serves the SPIs' requests as
+            // they rise and takes no turn — so which goes first decides
+            // nothing.
             data[CURSOR_AT].fill(0);
         }
         for byte in info.path.bytes().chain(data.iter().copied()) {
@@ -540,6 +567,7 @@ fn agree(case: &str, script: &mut Script, routed: bool) -> Outcome {
         .map(|&d| boot(&image, routed, d))
         .collect();
     let (mut compared, mut mid_frame, mut at_ns) = (0, 0, 0);
+    let mut dma_frame_level = vec![false; boards[1].spis.len()];
     for n in 0.. {
         assert!(n < 20_000, "{case}: the script did not finish");
         at_ns += SLICE_NS[n % SLICE_NS.len()];
@@ -594,6 +622,14 @@ fn agree(case: &str, script: &mut Script, routed: bool) -> Outcome {
                 mid_frame += 1;
             }
         }
+        if dma1_enabled(&boards[1].machine) {
+            let edges = spi_edges(&boards[1].machine);
+            for (i, spi) in boards[1].spis.iter().enumerate() {
+                if edges.get(i).copied().flatten().is_some() && spi.frame_level() {
+                    dma_frame_level[i] = true;
+                }
+            }
+        }
         if peek(&boards[0].machine, PHASE) == u64::from(DONE) {
             break;
         }
@@ -616,6 +652,7 @@ fn agree(case: &str, script: &mut Script, routed: bool) -> Outcome {
             .to_vec(),
         skips: boards[2].cpu.idle_stats().0,
         frame_level: boards[1].spis.iter().map(|s| s.frame_level()).collect(),
+        dma_frame_level,
     }
 }
 
@@ -702,12 +739,17 @@ fn a_dma_transfer_is_the_same_frame_by_frame() {
         .take(RX_BUF + 3);
     let out = agree("dma", &mut s, false);
     assert_eq!(out.log, [0xef, 0x40, 0x14], "the JEDEC id came in by DMA");
-    // While a channel is enabled DMA1 takes turns with the core on its
-    // crystal, where a round's end is behaviour, and SPI2 keeps one event per
-    // edge for those rounds (`LazyHandle::crowded`). Without that this case
-    // fails: at the same cycle the core's poll loads a different value than
-    // on a per-edge board, because DMA1 serves a frame-long round only after
-    // the core has run all of it.
+    assert!(
+        out.dma_frame_level[1],
+        "SPI2 delivered frame-level while its channels were enabled"
+    );
+    // DMA1 serves SPI2's requests at the instant SPI2 raises them, so it
+    // takes no turn on the core's crystal and the frames stay one event
+    // each. Served in its turn instead, as it once was, this case fails
+    // twice over: SPI2 drops to one event per edge for every crowded round,
+    // and at the same cycle the core's poll loads a different value than on
+    // a per-edge board, because DMA1 served a frame-long round only after
+    // the core had run all of it.
 }
 
 #[test]
@@ -823,6 +865,151 @@ fn spi_edges(m: &Machine) -> [Option<u32>; 3] {
         let edges = u32::from_le_bytes(data[41..45].try_into().expect("four bytes"));
         (data[31] != 0).then_some(edges)
     })
+}
+
+/// Whether any DMA1 channel has `EN` set.
+fn dma1_enabled(m: &Machine) -> bool {
+    (0..7).any(|n| peek(m, 0x4002_0008 + 0x14 * n) & 1 != 0)
+}
+
+/// The pattern the panel's frame buffer is filled with.
+fn frame_pattern() -> Vec<u8> {
+    (0..FRAME_BYTES)
+        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+        .collect()
+}
+
+/// Arm DMA1 channel 3 to send `count` bytes from `FRAME_BUF` to SPI1's `DR`,
+/// the Mk3's way: `CSELR`, the count, the two addresses, then `TXDMAEN` and
+/// `CCR3`.
+fn panel_dma(s: &mut Script, count: u32) {
+    s.write(DMA1_CCR3, 0)
+        .write(DMA1_CSELR, CSELR_SPI1_TX)
+        .write(DMA1_CNDTR3, count)
+        .write(DMA1_CPAR3, SPI1 + DR)
+        .write(DMA1_CMAR3, FRAME_BUF)
+        .write(SPI1 + CR2, DS8 | FRXTH | TXDMAEN)
+        .write(DMA1_CCR3, CCR_TX_MK3);
+}
+
+/// What the Coldcard Mk3 does to draw (#114): commands polled with `D/C̅`
+/// low, then the whole frame by DMA1 channel 3 with `D/C̅` high and `CS̅` from
+/// GPIOA, waiting on `TCIF3` and then `BSY`.
+#[test]
+fn a_whole_panel_frame_by_dma_is_the_same_frame_by_frame() {
+    let mut s = script();
+    let frame = frame_pattern();
+    s.buffer(FRAME_BUF, &frame).write(RCC_AHB1ENR, AHB1ENR_DMA1);
+    panel_on(&mut s, 0, 0, BR4);
+    panel_send(&mut s, false, &PANEL_INIT);
+    s.write(GPIOA_BSRR, DC).write(GPIOA_BSRR, CS << 16);
+    panel_dma(&mut s, FRAME_BYTES as u32);
+    // Polled the way a driver waits for its transfer: a loop on `ISR` that
+    // `core::idle` may skip, bounded by the SPI's frame ends.
+    s.until_set(DMA1_ISR, TCIF3)
+        .until_clear(SPI1 + SR, BSY)
+        .write(GPIOA_BSRR, CS)
+        .write(DMA1_CCR3, 0)
+        .write(SPI1 + CR2, DS8 | FRXTH);
+    let out = agree("panel by dma", &mut s, false);
+    assert!(
+        out.dma_frame_level[0],
+        "SPI1 delivered frame-level while DMA1 fed it"
+    );
+    assert!(
+        out.panel.windows(64).any(|w| w == &frame[256..320]),
+        "the panel's GDDRAM holds the frame"
+    );
+    assert!(out.skips > 0, "the wait on `TCIF3` was skipped");
+}
+
+/// A read of the NOR flash by an RX and TX channel pair, long enough to span
+/// many of the scheduler's rounds: a page programmed by polling first, then
+/// read back by DMA while the core polls `CNDTR4`.
+#[test]
+fn a_dma_flash_read_is_the_same_frame_by_frame() {
+    let data: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(29) ^ 0x5a).collect();
+    let mut s = script();
+    let cr1 = MSTR | BR4;
+    flash_command(&mut s, cr1, DS8 | FRXTH | SSOE, &[0x06, 0], false);
+    let mut program = vec![0x02, 0, 0x20, 0];
+    program.extend_from_slice(&data);
+    flash_command(&mut s, cr1, DS8 | FRXTH | SSOE, &program, false);
+    let mut read = vec![0x03, 0, 0x20, 0];
+    read.extend(std::iter::repeat_n(0, data.len()));
+    let count = read.len() as u32;
+    s.buffer(TX_BUF, &read)
+        .write(RCC_AHB1ENR, AHB1ENR_DMA1)
+        .write(DMA1_CSELR, CSELR_SPI2)
+        .write(SPI2 + CR2, DS8 | FRXTH | SSOE | RXDMAEN)
+        .write(DMA1_CPAR4, SPI2 + DR)
+        .write(DMA1_CMAR4, RX_BUF)
+        .write(DMA1_CNDTR4, count)
+        .write(DMA1_CCR4, CCR_RX)
+        .write(DMA1_CPAR5, SPI2 + DR)
+        .write(DMA1_CMAR5, TX_BUF)
+        .write(DMA1_CNDTR5, count)
+        .write(DMA1_CCR5, CCR_TX)
+        .write(SPI2 + CR2, DS8 | FRXTH | SSOE | RXDMAEN | TXDMAEN)
+        .write(SPI2 + CR1, cr1 | SPE)
+        // `CNDTR4` polled while the pair is moving: every value it passes
+        // through is loaded at a cycle the boards must agree on.
+        .until_clear(DMA1_CNDTR4, 0xffff)
+        .until_clear(SPI2 + SR, BSY)
+        .write(SPI2 + CR1, cr1)
+        .write(DMA1_CCR4, 0)
+        .write(DMA1_CCR5, 0);
+    for i in 0..data.len() as u32 {
+        s.take(RX_BUF + 4 + i);
+    }
+    let out = agree("flash read by dma", &mut s, false);
+    assert_eq!(
+        out.log[out.log.len() - data.len()..],
+        data[..],
+        "the page came back by DMA"
+    );
+    assert!(out.dma_frame_level[1], "SPI2 frame-level under DMA");
+}
+
+/// A DMA transfer to the panel stopped under a frame three ways: the channel
+/// disabled, `SPE` cleared, and the chip select raised from the GPIO — each
+/// at a sweep of moments, so some land mid-frame and some between frames.
+#[test]
+fn a_dma_transfer_cut_short_is_the_same_frame_by_frame() {
+    let mut s = script();
+    s.buffer(FRAME_BUF, &frame_pattern()[..256])
+        .write(RCC_AHB1ENR, AHB1ENR_DMA1);
+    panel_on(&mut s, 0, 0, BR64);
+    s.write(GPIOA_BSRR, DC);
+    for delay in [1, 4, 9, 17] {
+        // The channel disabled: the FIFO drains what it was given.
+        s.write(GPIOA_BSRR, CS << 16);
+        panel_dma(&mut s, 64);
+        s.spin(GPIOA_BSRR, delay)
+            .write(DMA1_CCR3, 0)
+            .until_clear(SPI1 + SR, BSY)
+            .write(GPIOA_BSRR, CS);
+        // `SPE` cleared: the frame stops where it is and the channel waits.
+        s.write(GPIOA_BSRR, CS << 16);
+        panel_dma(&mut s, 64);
+        s.spin(GPIOA_BSRR, delay)
+            .write(SPI1 + CR1, MSTR | SSM | SSI | BR64)
+            .write(DMA1_CCR3, 0)
+            .write(GPIOA_BSRR, CS)
+            .write(SPI1 + CR1, MSTR | SSM | SSI | BR64 | SPE);
+        // The chip select raised under the transfer, which goes on: the
+        // panel takes the bits before it and ignores the rest.
+        s.write(GPIOA_BSRR, CS << 16);
+        panel_dma(&mut s, 16);
+        s.spin(GPIOA_BSRR, delay)
+            .write(GPIOA_BSRR, CS)
+            .until_set(DMA1_ISR, TCIF3)
+            .until_clear(SPI1 + SR, BSY)
+            .write(DMA1_CCR3, 0);
+    }
+    s.write(SPI1 + CR2, DS8 | FRXTH);
+    let out = agree("dma cut short", &mut s, false);
+    assert!(out.dma_frame_level[0], "SPI1 frame-level under DMA");
 }
 
 #[test]

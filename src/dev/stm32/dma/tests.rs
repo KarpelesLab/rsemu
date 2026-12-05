@@ -1364,3 +1364,82 @@ fn a_prompt_controller_serves_a_standing_request_before_a_register_read() {
             .load(Ordering::Relaxed)
     );
 }
+
+// ---------------------------------------------------------------------------
+// served on demand
+// ---------------------------------------------------------------------------
+
+/// The request pin behind a sink, as a driver finds it on its net.
+fn request_pin(pin: &SinkPin) -> &RequestPin {
+    pin.sink
+        .as_any()
+        .and_then(|a| a.downcast_ref::<RequestPin>())
+        .expect("a request pin says what it is")
+}
+
+#[test]
+fn a_unit_served_on_demand_takes_no_turn_and_moves_when_asked() {
+    let rig = Rig::stream();
+    let ids = WireIdAllocator::new();
+    let (spi, other) = (ids.alloc(), ids.alloc());
+    let periph = RAM_BASE + 0x20;
+    let mem = RAM_BASE + 0x100;
+    rig.put(periph, Width::U8, 0x3c);
+
+    // Stream 0's line has one driver, and it claims the pin; stream 1's has
+    // two, and only one of them does.
+    let alone = Device::sink(&rig.dma, "req0", &[spi]).expect("req0");
+    let shared = Device::sink(&rig.dma, "req1", &[spi, other]).expect("req1");
+    let handle = request_pin(&alone)
+        .serve_on_demand(spi)
+        .expect("a driver of the pin");
+    assert!(request_pin(&shared).serve_on_demand(spi).is_some());
+    assert!(
+        request_pin(&alone).serve_on_demand(other).is_none(),
+        "only a driver of the pin may claim it"
+    );
+
+    arm_p2m(&rig, periph, mem, 4, 0);
+    assert!(
+        Device::run_idle(&rig.dma),
+        "a unit served on demand needs no turn of the runnable"
+    );
+
+    // The level alone moves nothing: the wire is mid-delivery there.
+    alone.sink.set_level(spi, 0, Level::High);
+    assert_eq!(rig.dma.remaining(0), 4);
+    // Asked, the controller serves the held request until the count is out.
+    handle.serve();
+    assert_eq!(rig.dma.remaining(0), 0, "served there and then");
+    assert_eq!(rig.byte(mem + 3), 0x3c);
+
+    // Stream 1 listens to a line `other` also drives without asking, so it
+    // keeps its turn — and the controller is not idle while it runs.
+    rig.poke(s_par(1), periph as u32);
+    rig.poke(s_m0ar(1), (mem + 0x10) as u32);
+    rig.poke(s_ndtr(1), 2);
+    rig.poke(s_cr(1), S_CR_MINC | CR_EN);
+    assert!(!Device::run_idle(&rig.dma), "a unit with a turn to take");
+    shared.sink.set_level(spi, 0, Level::High);
+    handle.serve();
+    assert_eq!(rig.dma.remaining(1), 2, "not served on demand");
+    assert_eq!(rig.dma.pump(16), 2, "served in the turn instead");
+}
+
+#[test]
+fn a_unit_armed_while_its_request_stands_is_served_at_the_write() {
+    // RM0351 §42.4.9 note 4: arbitration starts as soon as the request is
+    // enabled, so `EN` written with the line already up moves the beats then.
+    let rig = Rig::stream();
+    let ids = WireIdAllocator::new();
+    let spi = ids.alloc();
+    let periph = RAM_BASE + 0x20;
+    let mem = RAM_BASE + 0x100;
+    rig.put(periph, Width::U8, 0x99);
+    let pin = Device::sink(&rig.dma, "req0", &[spi]).expect("req0");
+    assert!(request_pin(&pin).serve_on_demand(spi).is_some());
+    pin.sink.set_level(spi, 0, Level::High);
+    arm_p2m(&rig, periph, mem, 3, 0);
+    assert_eq!(rig.dma.remaining(0), 0, "the write armed and served it");
+    assert_eq!(rig.byte(mem + 2), 0x99);
+}
