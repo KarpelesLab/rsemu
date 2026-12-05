@@ -87,8 +87,8 @@
 //! (the registers are stored, `BREAK` works); `RER`/`WER` to the
 //! processor-external register bus; the caches' test instructions, which no
 //! ESP32 has; a JIT. The Unaligned behaviour is the configuration's
-//! (`core-isa.h`: hardware handles it), and a board whose instruction RAM
-//! refuses narrow accesses does so through its own region constraints.
+//! (`core-isa.h`: hardware handles it), except on the instruction bus, where
+//! both parts take data only as aligned words ([`Config::word_only`]).
 //!
 //! # Sources
 //!
@@ -130,7 +130,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::core::device::{
-    Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+    Device, DeviceClass, Export, ExportId, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use crate::core::error::{Error, Result};
 use crate::core::exec::{Exit, ExitMask, ExitingCore, Run};
@@ -139,7 +139,7 @@ use crate::core::registry::Registry;
 use crate::core::sched::{Budget, Consumed};
 use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{self, AtomicBool, AtomicU32, LockRank, Ordering};
+use crate::core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Ordering};
 use crate::core::value::Width;
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink};
 
@@ -503,6 +503,16 @@ pub struct Config {
     pub reset_vector: u32,
     /// This processor's identity in `MemAttrs::requester`.
     pub requester: RequesterId,
+    /// An address range in which a data load or store must be an aligned
+    /// 32-bit access: anything else raises `LoadStoreErrorCause`. Both
+    /// Espressif parts reach their instruction bus (`0x4000_0000` up to
+    /// `0x5000_0000`) this way — "The CPU can read and write data through the
+    /// instruction bus, but only in a word aligned manner; non-word-aligned
+    /// access will cause a CPU exception" (ESP32 TRM v5.9 §3.3.1; ESP32-S3
+    /// TRM v1.8 §4.3.1 says the same). The TRM does not name the cause; this
+    /// core raises the one the ISA gives for an access the memory system
+    /// refuses (*ISA Reference Manual* Table 4–64). `None` for no such rule.
+    pub word_only: Option<(u32, u32)>,
 }
 
 impl Config {
@@ -519,6 +529,7 @@ impl Config {
         prid: 0xcdcd,
         reset_vector: 0x4000_0400,
         requester: RequesterId::ANONYMOUS,
+        word_only: Some(INSTRUCTION_BUS),
     };
 
     /// The ESP32-S3's core 0: Xtensa LX7, with coprocessor 3 (the vector
@@ -534,6 +545,7 @@ impl Config {
         prid: 0xcdcd,
         reset_vector: 0x4000_0400,
         requester: RequesterId::ANONYMOUS,
+        word_only: Some(INSTRUCTION_BUS),
     };
 
     /// Every preset, with the name a machine file uses.
@@ -576,7 +588,19 @@ impl Config {
         self.requester = id;
         self
     }
+
+    /// The same configuration with a different word-only data range
+    /// ([`Config::word_only`]); `None` lifts the rule.
+    #[must_use]
+    pub const fn with_word_only(mut self, range: Option<(u32, u32)>) -> Self {
+        self.word_only = range;
+        self
+    }
 }
+
+/// The instruction-bus window both Espressif parts allow only aligned 32-bit
+/// data accesses into ([`Config::word_only`]).
+pub const INSTRUCTION_BUS: (u32, u32) = (0x4000_0000, 0x5000_0000);
 
 impl Default for Config {
     fn default() -> Self {
@@ -596,6 +620,7 @@ pub struct Lines {
     pins: AtomicU32,
     edges: AtomicU32,
     reset: AtomicBool,
+    hold: AtomicBool,
     exceptions: crate::core::trace::Exceptions,
 }
 
@@ -605,6 +630,7 @@ impl Default for Lines {
             pins: AtomicU32::new(0),
             edges: AtomicU32::new(0),
             reset: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
             exceptions: crate::core::trace::Exceptions::new(trace_code::WIDTH),
         }
     }
@@ -657,6 +683,20 @@ impl Lines {
     /// Take a latched reset request, if there is one.
     pub fn take_reset_request(&self) -> bool {
         self.reset.swap(false, Ordering::Relaxed)
+    }
+
+    /// Hold the processor, or let it go. A held processor executes nothing
+    /// and its `CCOUNT` stands still: its clock is gated, it is stalled, or
+    /// it is held in reset — the three ways an ESP32 parks its APP CPU
+    /// (`DPORT_APPCPU_CTRL_A..C`, TRM v5.9 §12.3.6).
+    pub fn set_hold(&self, held: bool) {
+        self.hold.store(held, Ordering::Relaxed);
+    }
+
+    /// Whether the processor is held.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        self.hold.load(Ordering::Relaxed)
     }
 
     /// Count one exception or interrupt taken into the guest.
@@ -719,6 +759,10 @@ struct Session {
 pub struct Cpu {
     cfg: Config,
     lines: Arc<Lines>,
+    /// Where a reset starts the processor, when the board says
+    /// ([`ExportId::RESET_ADDRESS`]); [`NO_RESET_ADDRESS`] means the
+    /// configuration's vector.
+    reset_address: Arc<AtomicU64>,
     session: sync::Mutex<Session>,
     exits: AtomicU32,
     requester: AtomicU32,
@@ -730,6 +774,7 @@ pub struct Cpu {
 struct Pins {
     interrupts: Vec<(u32, Arc<InterruptPin>)>,
     reset: Option<Arc<ResetPin>>,
+    hold: Option<Arc<HoldPin>>,
 }
 
 impl Cpu {
@@ -738,6 +783,7 @@ impl Cpu {
     pub fn new(cfg: Config) -> Cpu {
         Cpu {
             lines: Arc::new(Lines::default()),
+            reset_address: Arc::new(AtomicU64::new(NO_RESET_ADDRESS)),
             session: sync::Mutex::with_rank(
                 LockRank::BUS,
                 Session {
@@ -795,8 +841,30 @@ impl Cpu {
     }
 
     fn effective_config(&self) -> Config {
-        self.cfg
-            .with_requester(RequesterId(self.requester.load(Ordering::Relaxed)))
+        let cfg = self
+            .cfg
+            .with_requester(RequesterId(self.requester.load(Ordering::Relaxed)));
+        match self.reset_address.load(Ordering::Relaxed) {
+            NO_RESET_ADDRESS => cfg,
+            at => cfg.with_reset_vector(at as u32),
+        }
+    }
+
+    /// Where the board has said a reset starts this processor, if it has
+    /// ([`ExportId::RESET_ADDRESS`]).
+    #[must_use]
+    pub fn reset_address(&self) -> Option<u32> {
+        match self.reset_address.load(Ordering::Relaxed) {
+            NO_RESET_ADDRESS => None,
+            at => Some(at as u32),
+        }
+    }
+
+    /// Say where a reset starts this processor; `None` returns it to the
+    /// configuration's vector. Takes effect at the next reset.
+    pub fn set_reset_address(&self, at: Option<u32>) {
+        self.reset_address
+            .store(at.map_or(NO_RESET_ADDRESS, u64::from), Ordering::Relaxed);
     }
 
     /// The processor's inputs, for a board that wires them directly.
@@ -940,6 +1008,10 @@ impl Cpu {
             session.state = State::new(&cfg);
             session.state.cycles = cycles;
             session.state.debt = debt;
+        }
+        if self.lines.held() {
+            // Parked: time passes, nothing inside the processor moves.
+            return (if single { 0 } else { allowance }, None);
         }
         let Session { state, space } = &mut *session;
         let Some(space) = space.as_deref() else {
@@ -1099,6 +1171,11 @@ impl Device for Cpu {
             pins.reset = Some(Arc::clone(&pin));
             return Some(SinkPin { sink: pin, line: 0 });
         }
+        if port == "hold" {
+            let pin = Arc::new(HoldPin::new(Arc::clone(&self.lines), sources));
+            pins.hold = Some(Arc::clone(&pin));
+            return Some(SinkPin { sink: pin, line: 0 });
+        }
         let n = pin_number(port)?;
         let pin = Arc::new(InterruptPin::new(Arc::clone(&self.lines), n, sources));
         pins.interrupts.push((n, Arc::clone(&pin)));
@@ -1115,6 +1192,10 @@ impl Device for Cpu {
 
     fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
         Some(self.lines.exception_report())
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        (which == ExportId::RESET_ADDRESS).then(|| Export::Cell(Arc::clone(&self.reset_address)))
     }
 
     fn reset(&self, kind: ResetKind) {
@@ -1391,7 +1472,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
     for port in PORTS {
         schema = schema.port(port, PortDir::In);
     }
-    schema.port("reset", PortDir::In)
+    schema.port("reset", PortDir::In).port("hold", PortDir::In)
 }
 
 /// One of the 32 interrupt inputs, as something a wire can drive.
@@ -1461,6 +1542,37 @@ impl WireSink for ResetPin {
         }
     }
 }
+
+/// The processor's hold input, as something a wire can drive: while any
+/// driver holds it high the processor executes nothing ([`Lines::set_hold`]).
+#[derive(Debug)]
+pub struct HoldPin {
+    lines: Arc<Lines>,
+    inputs: FanIn,
+}
+
+impl HoldPin {
+    /// Connect the hold input to a net driven by `sources`.
+    #[must_use]
+    pub fn new(lines: Arc<Lines>, sources: &[WireId]) -> HoldPin {
+        HoldPin {
+            lines,
+            inputs: FanIn::new(sources),
+        }
+    }
+}
+
+impl WireSink for HoldPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.inputs.set(src, level);
+        self.lines
+            .set_hold(self.inputs.resolve(Resolve::Or).is_high());
+    }
+}
+
+/// [`ExportId::RESET_ADDRESS`]'s "no address": a reset takes the
+/// configuration's vector.
+pub const NO_RESET_ADDRESS: u64 = u64::MAX;
 
 /// A description of this core for `rsemu describe cpu.xtensa`, built from
 /// [`isa::TABLE`] so it cannot drift from what the interpreter implements.

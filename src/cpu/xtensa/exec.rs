@@ -770,12 +770,23 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// Whether a data access of `bytes` at `vaddr` breaks the configuration's
+    /// word-only window ([`Config::word_only`]).
+    fn word_only_refuses(&self, vaddr: u32, bytes: u32) -> bool {
+        self.cfg
+            .word_only
+            .is_some_and(|(lo, hi)| (lo..hi).contains(&vaddr) && (bytes != 4 || vaddr & 3 != 0))
+    }
+
     /// Load `bytes` (1, 2 or 4) from `vaddr`, zero-extended.
     pub(super) fn load(&mut self, vaddr: u32, bytes: u32) -> Result<u32, Trap> {
         if self.cfg.options.region_protection
             && !Self::rights(self.st.dtlb[(vaddr >> 29) as usize]).0
         {
             return Err(Trap::at(cause::LOAD_PROHIBITED, vaddr));
+        }
+        if self.word_only_refuses(vaddr, bytes) {
+            return Err(Trap::at(cause::LOAD_STORE_ERROR, vaddr));
         }
         let addr = self.align(vaddr, bytes)?;
         self.charge();
@@ -795,6 +806,9 @@ impl<'a> Exec<'a> {
             && !Self::rights(self.st.dtlb[(vaddr >> 29) as usize]).1
         {
             return Err(Trap::at(cause::STORE_PROHIBITED, vaddr));
+        }
+        if self.word_only_refuses(vaddr, bytes) {
+            return Err(Trap::at(cause::LOAD_STORE_ERROR, vaddr));
         }
         let addr = self.align(vaddr, bytes)?;
         self.charge();

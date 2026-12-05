@@ -1610,3 +1610,84 @@ fn describe_lists_every_row() {
     assert_eq!(text.lines().count(), isa::TABLE.len());
     assert!(text.contains("retw.n"));
 }
+
+#[test]
+fn a_narrow_or_misaligned_access_to_the_instruction_bus_is_a_load_store_error() {
+    // The test board's IRAM is at 0x4000_0000, on the instruction bus: a
+    // word load is fine and a byte load raises LoadStoreErrorCause.
+    for (load, addr) in [(true, IRAM + 0x200), (false, IRAM + 0x202)] {
+        let r = run(|a| {
+            if load {
+                a.l32i(4, 3, 0);
+                a.l8ui(5, 3, 0);
+            } else {
+                a.nop();
+                a.s32i(4, 3, 0);
+            }
+        });
+        r.w32(IRAM + 0x200, 0x1122_3344);
+        r.cpu.set_a(3, addr);
+        r.steps(1);
+        if load {
+            assert_eq!(r.cpu.a(4), 0x1122_3344);
+        }
+        r.steps(1);
+        assert_eq!(r.cpu.sr(EXCCAUSE), Some(cause::LOAD_STORE_ERROR));
+        assert_eq!(r.cpu.sr(EXCVADDR), Some(addr));
+        assert_eq!(r.cpu.pc(), USER_VEC);
+    }
+
+    // A board can lift the rule.
+    let r = Rig::new(Config::ESP32.with_word_only(None));
+    r.normal_ps();
+    r.w32(IRAM + 0x200, 0x1122_3344);
+    r.cpu.set_a(3, IRAM + 0x200);
+    r.program(|a| {
+        a.l8ui(5, 3, 1);
+        a.s8i(5, 3, 0);
+    });
+    r.steps(2);
+    assert_eq!(r.cpu.a(5), 0x33);
+    assert_eq!(r.r32(IRAM + 0x200), 0x1122_3333);
+}
+
+#[test]
+fn a_held_processor_executes_nothing_and_its_count_stands_still() {
+    let r = run(|a| {
+        a.movi(2, 7);
+        a.movi(3, 9);
+    });
+    r.cpu.lines().set_hold(true);
+    assert_eq!(r.cpu.run_budget(1000), 1000, "the budget passes");
+    assert_eq!(r.cpu.pc(), 0x4000_0400);
+    assert_eq!(r.cpu.cycles(), 0);
+    r.cpu.lines().set_hold(false);
+    r.steps(2);
+    assert_eq!((r.cpu.a(2), r.cpu.a(3)), (7, 9));
+}
+
+#[test]
+fn a_reset_address_from_the_board_replaces_the_vector() {
+    use crate::core::device::{Export, ExportId};
+    use crate::core::sync::Ordering;
+
+    let r = Rig::esp32();
+    r.asm_at(IRAM + 0x800, |a| a.movi(2, 42));
+    let Some(Export::Cell(cell)) = r.cpu.export(ExportId::RESET_ADDRESS) else {
+        panic!("the core publishes its reset address");
+    };
+    assert_eq!(cell.load(Ordering::Relaxed), super::NO_RESET_ADDRESS);
+    cell.store(u64::from(IRAM + 0x800), Ordering::Relaxed);
+    r.cpu.reset(ResetKind::Cold);
+    assert_eq!(r.cpu.pc(), IRAM + 0x800);
+    r.steps(1);
+    assert_eq!(r.cpu.a(2), 42);
+    // A reset request on the pin goes there too.
+    r.cpu.request_reset();
+    r.steps(1);
+    assert_eq!(r.cpu.pc(), IRAM + 0x803);
+    assert_eq!(r.cpu.reset_address(), Some(IRAM + 0x800));
+    r.cpu.set_reset_address(None);
+    r.cpu.reset(ResetKind::Warm);
+    assert_eq!(r.cpu.pc(), 0x4000_0400);
+}
