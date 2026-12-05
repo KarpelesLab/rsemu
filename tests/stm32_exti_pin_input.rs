@@ -34,6 +34,7 @@ use std::sync::Arc;
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::device::ResetKind;
 use rsemu::core::hosts::HostObjects;
+#[cfg(feature = "machine-stm32f427")]
 use rsemu::core::record::{InputLog, Recorder};
 use rsemu::core::space::MemAttrs;
 use rsemu::core::value::Width;
