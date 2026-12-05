@@ -1270,25 +1270,15 @@ impl Dispatcher {
                         // promises a slot write is a store into its array is
                         // compiled exits that make the store themselves,
                         // rather than a call per guest register the block
-                        // wrote. The x86-64 backend's alone for now, which is
-                        // why this is spelled against it and not against
-                        // `jit::host`.
-                        #[cfg(all(
-                            feature = "jit-x86",
-                            target_os = "linux",
-                            target_arch = "x86_64"
-                        ))]
+                        // wrote — and, where it answers `FastMem::links`,
+                        // a block that is a whole loop goes round without
+                        // one. Both backends take both.
                         engine.set_exits(match host.slot_store_plan() {
-                            Some(plan) => crate::jit::x86::Exits::Stored {
+                            Some(plan) => crate::jit::host::Exits::Stored {
                                 slots: u32::try_from(plan.len).unwrap_or(u32::MAX),
                             },
-                            None => crate::jit::x86::Exits::Published,
+                            None => crate::jit::host::Exits::Published,
                         });
-                        #[cfg(all(
-                            feature = "jit-x86",
-                            target_os = "linux",
-                            target_arch = "x86_64"
-                        ))]
                         engine.set_links(host.links());
                         match engine.compile(block) {
                             Ok(code) => Some(code),
