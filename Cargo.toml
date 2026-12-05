@@ -242,6 +242,7 @@ full = [
     "dev-st21nfc",
     "dev-pca9420",
     "dev-bq2560x",
+    "dev-axp192",
     "dev-adp5587",
     "dev-linux-printk",
     "dev-sgx",
@@ -1860,6 +1861,18 @@ dev-pca9420 = ["bus-i2c"]
 # through; nothing is charged and no timer runs. `no_std + alloc`, no
 # dependencies beyond the I2C bus.
 dev-bq2560x = ["bus-i2c"]
+
+# An X-Powers AXP192 or AXP173 power-management IC on I2C (src/dev/axp192.rs,
+# `xpowers.axp192`, `variant` picks the part): the register file with the data
+# sheets' reset values, the DC-DC and LDO enables and voltages (and the enables
+# as output wires, for a backlight on LDO2/LDO3), shutdown through 32h, the
+# power and charge status and the ADC (battery voltage and current, VBUS, ACIN,
+# APS, temperature) from a fixed battery the board gives as properties, IRQ
+# enables and write-one-to-clear status on the active-low `irq` wire, and the
+# power key's short, long and power-off presses from a named host port through
+# record/replay, timed by the scheduler. Nothing charges. `no_std + alloc`, no
+# dependencies beyond the I2C bus.
+dev-axp192 = ["bus-i2c"]
 
 # An Analog Devices ADP5587 keypad decoder and I/O expander on I2C
 # (src/dev/adp5587.rs, `adi.adp5587`): an 8x10 key matrix fed by a named host

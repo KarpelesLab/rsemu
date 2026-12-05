@@ -373,6 +373,10 @@ pub mod pca9420;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bq2560x")))]
 pub mod bq2560x;
 
+#[cfg(feature = "dev-axp192")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-axp192")))]
+pub mod axp192;
+
 #[cfg(feature = "dev-adp5587")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-adp5587")))]
 pub mod adp5587;
