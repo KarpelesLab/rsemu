@@ -4776,15 +4776,17 @@ cpu-xtensa = ["float"]
 # and PSRAM caches' MMUs over `flash.spinor` and `psram.qspi` arrays, the SPI
 # controllers (user transactions, flash commands, DMA), UART0-2 on character
 # ports, the timer groups with their watchdogs, GPIO with pins as wires, the
-# RNG, the S3's system timer and USB Serial/JTAG serial endpoint, and
-# `esp32.boot`: a stand-in for the mask ROM (none of Espressif's ROM is
-# shipped) and a direct boot of an ESP-IDF app image off the flash, and the
-# SHA, AES and RSA accelerators (CPU-driven modes; the S3's DMA modes are
-# stored, not run). Written from Espressif's ESP32 and ESP32-S3 Technical
-# Reference Manuals and ESP-IDF's Apache-2.0 register headers. `no_std +
-# alloc`; pulls `purecrypto` -- permitted -- for the AES cipher (and, in
-# tests, the reference hashes).
-dev-esp32 = ["bus-spi", "bus-uart", "bus-i2c", "dev-flash-spinor", "dev-psram-qspi", "dep:purecrypto"]
+# RNG, the S3's system timer and USB Serial/JTAG serial endpoint, the SHA,
+# AES and RSA accelerators (CPU-driven modes; the S3's DMA modes are stored,
+# not run), the S3's GDMA (the linked-list DMA its peripherals share), the
+# cameras -- the S3's LCD_CAM and the ESP32's I2S camera mode, each capturing
+# a `camera.sensor`'s frames into RAM by DMA (so this brings `dev-camera`) --
+# and `esp32.boot`: a stand-in for the mask ROM (none of Espressif's ROM is
+# shipped) and a direct boot of an ESP-IDF app image off the flash. Written
+# from Espressif's ESP32 and ESP32-S3 Technical Reference Manuals and
+# ESP-IDF's Apache-2.0 register headers. `no_std + alloc`; pulls `purecrypto`
+# -- permitted -- for the AES cipher (and, in tests, the reference hashes).
+dev-esp32 = ["bus-spi", "bus-uart", "bus-i2c", "dev-flash-spinor", "dev-psram-qspi", "dev-camera", "dep:purecrypto"]
 
 # The `esp32` board (machines/esp32.machine): an ESP32-D0WDQ6-V3, two Xtensa
 # LX6 cores at 240 MHz, 520 KiB of SRAM, 4 MiB of flash and 4 MiB of PSRAM

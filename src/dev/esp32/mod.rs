@@ -15,9 +15,12 @@
 //! | [`cache`] | `esp32.cache`, `esp32s3.cache` | the flash and PSRAM caches' MMUs: virtual pages onto the SPI flash and PSRAM arrays |
 //! | [`dport`] | `esp32.dport` | the ESP32's DPORT: the APP CPU's reset, clock gate, stall and boot address, the cross-core interrupts, the interrupt matrix, cache control |
 //! | [`efuse`] | `esp32.efuse` | the eFuse controller: the blocks as data (MAC, chip revision, keys), read and program commands |
+//! | [`gdma`] | `esp32s3.gdma` | the ESP32-S3's general DMA: five RX and five TX channels walking linked-list descriptors, and the [`gdma::GdmaLink`] seam its peripherals push to and pull from |
 //! | [`gpio`] | `esp32.gpio` | GPIO: pins as wires both ways, the output and enable latches, pin interrupts, the matrix's select registers |
 //! | [`i2c`] | `esp32.i2c` | an I2C controller in master mode: the command list, the 32-byte TX/RX FIFOs, the interrupts, on a [`crate::bus::i2c`] bus (both parts) |
+//! | [`i2s`] | `esp32.i2s` | the ESP32's I2S0/I2S1 in camera slave mode: DVP frames through the in-link DMA (audio and the out-link are registers only) |
 //! | [`intmatrix`] | `esp32s3.intmatrix` | the interrupt matrix: peripheral sources routed to each core's 32 interrupt inputs (the ESP32's lives in [`dport`]) |
+//! | [`lcdcam`] | `esp32s3.lcd-cam` | the ESP32-S3's LCD_CAM: the DVP camera receiver into the GDMA, with its VSYNC and line interrupts (the LCD side is registers only) |
 //! | [`ledc`] | `esp32.ledc` | the LED PWM controller: timers and channels as registers, duty updates and fades, a level per channel for a backlight (both parts) |
 //! | [`rng`] | `esp32.rng` | the random number register, a seeded stream |
 //! | [`rsa`] | `esp32.rsa` | the RSA accelerator: Montgomery modular exponentiation and multiplication, big-number multiplication |
@@ -58,10 +61,15 @@ pub mod aes;
 pub mod cache;
 pub mod dport;
 pub mod efuse;
+pub mod gdma;
 pub mod gpio;
 pub mod i2c;
+pub mod i2s;
 pub mod intmatrix;
+pub mod lcdcam;
 pub mod ledc;
+mod camrx;
+mod dmadesc;
 pub mod rng;
 pub mod rsa;
 pub mod rtc;
@@ -105,6 +113,7 @@ impl Chip {
     }
 
     /// Read the `chip` property, defaulting to the ESP32.
+    // For the classes both parts share; none in this build reads it yet.
     pub(crate) fn from_reader(r: &mut crate::core::props::Reader<'_>) -> Result<Chip> {
         let name = r.or_enum("chip", "esp32", Chip::NAMES)?;
         Ok(Chip::from_name(name).unwrap_or(Chip::Esp32))
@@ -420,9 +429,12 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     cache::register(registry)?;
     dport::register(registry)?;
     efuse::register(registry)?;
+    gdma::register(registry)?;
     gpio::register(registry)?;
     i2c::register(registry)?;
+    i2s::register(registry)?;
     intmatrix::register(registry)?;
+    lcdcam::register(registry)?;
     ledc::register(registry)?;
     rng::register(registry)?;
     rsa::register(registry)?;
@@ -445,9 +457,12 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     cache::bind(bindings)?;
     dport::bind(bindings)?;
     efuse::bind(bindings)?;
+    gdma::bind(bindings)?;
     gpio::bind(bindings)?;
     i2c::bind(bindings)?;
+    i2s::bind(bindings)?;
     intmatrix::bind(bindings)?;
+    lcdcam::bind(bindings)?;
     ledc::bind(bindings)?;
     rng::bind(bindings)?;
     rsa::bind(bindings)?;
@@ -467,9 +482,12 @@ pub fn schemas() -> Vec<ClassSchema> {
         aes::schema(),
         dport::schema(),
         efuse::schema(),
+        gdma::schema(),
         gpio::schema(),
         i2c::schema(),
+        i2s::schema(),
         intmatrix::schema(),
+        lcdcam::schema(),
         ledc::schema(),
         rng::schema(),
         rsa::schema(),
