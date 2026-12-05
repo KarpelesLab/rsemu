@@ -15,10 +15,12 @@
 //! | [`dport`] | `esp32.dport` | the ESP32's DPORT: the APP CPU's reset, clock gate, stall and boot address, the cross-core interrupts, the interrupt matrix, cache control |
 //! | [`efuse`] | `esp32.efuse` | the eFuse controller: the blocks as data (MAC, chip revision, keys), read and program commands |
 //! | [`gpio`] | `esp32.gpio` | GPIO: pins as wires both ways, the output and enable latches, pin interrupts, the matrix's select registers |
+//! | [`i2c`] | `esp32.i2c` | an I2C controller in master mode: the command list, the 32-byte TX/RX FIFOs, the interrupts, on a [`crate::bus::i2c`] bus (both parts) |
 //! | [`intmatrix`] | `esp32s3.intmatrix` | the interrupt matrix: peripheral sources routed to each core's 32 interrupt inputs (the ESP32's lives in [`dport`]) |
+//! | [`ledc`] | `esp32.ledc` | the LED PWM controller: timers and channels as registers, duty updates and fades, a level per channel for a backlight (both parts) |
 //! | [`rng`] | `esp32.rng` | the random number register, a seeded stream |
-//! | [`rtc`] | `esp32.rtc-cntl` | RTC_CNTL: reset reasons, software resets and stalls, the RTC watchdog and timer, retention registers, a minimal sleep |
 //! | [`rsa`] | `esp32.rsa` | the RSA accelerator: Montgomery modular exponentiation and multiplication, big-number multiplication |
+//! | [`rtc`] | `esp32.rtc-cntl` | RTC_CNTL: reset reasons, software resets and stalls, the RTC watchdog and timer, retention registers, a minimal sleep |
 //! | [`sha`] | `esp32.sha` | the SHA accelerator: SHA-1, SHA-2 and (S3) SHA-512/t, one block per start, the chaining state hidden (ESP32) or in registers (S3) |
 //! | [`system`] | `esp32s3.system` | the ESP32-S3's SYSTEM: core 1's control, the cross-core interrupts, clock and reset enables |
 //! | [`timg`] | `esp32.timg` | a timer group: two 64-bit timers with alarms, the main watchdog, slow-clock calibration |
@@ -54,7 +56,9 @@ pub mod aes;
 pub mod dport;
 pub mod efuse;
 pub mod gpio;
+pub mod i2c;
 pub mod intmatrix;
+pub mod ledc;
 pub mod rng;
 pub mod rsa;
 pub mod rtc;
@@ -412,10 +416,12 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     dport::register(registry)?;
     efuse::register(registry)?;
     gpio::register(registry)?;
+    i2c::register(registry)?;
     intmatrix::register(registry)?;
+    ledc::register(registry)?;
     rng::register(registry)?;
-    rtc::register(registry)?;
     rsa::register(registry)?;
+    rtc::register(registry)?;
     sha::register(registry)?;
     system::register(registry)?;
     timg::register(registry)?;
@@ -433,10 +439,12 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     dport::bind(bindings)?;
     efuse::bind(bindings)?;
     gpio::bind(bindings)?;
+    i2c::bind(bindings)?;
     intmatrix::bind(bindings)?;
+    ledc::bind(bindings)?;
     rng::bind(bindings)?;
-    rtc::bind(bindings)?;
     rsa::bind(bindings)?;
+    rtc::bind(bindings)?;
     sha::bind(bindings)?;
     system::bind(bindings)?;
     timg::bind(bindings)?;
@@ -452,10 +460,12 @@ pub fn schemas() -> Vec<ClassSchema> {
         dport::schema(),
         efuse::schema(),
         gpio::schema(),
+        i2c::schema(),
         intmatrix::schema(),
+        ledc::schema(),
         rng::schema(),
-        rtc::schema(),
         rsa::schema(),
+        rtc::schema(),
         sha::schema(),
         system::schema(),
         timg::schema(),
