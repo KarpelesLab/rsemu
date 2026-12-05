@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.25](https://github.com/KarpelesLab/rsemu/compare/v0.0.24...v0.0.25) - 2026-12-05
+
+### Added
+
+- *(machine)* the flash interface's Secure half on stm32u585-tz
+- *(dev-stm32-flash)* the STM32U5's Secure register set, with `tzen = true`
+- *(machine)* DMA2D on the STM32U5 boards
+- *(dev-stm32-gtzc)* a securable master's accesses carry what the TZSC says
+- *(machine)* the OTP area on the STM32U5 boards
+- *(dev-stm32-flash)* the STM32U5's OTP area
+- *(machine)* the FSMC on the STM32U5 boards
+- *(dev-stm32-fmc)* the STM32U5's FSMC, as variant = "u5"
+- *(machine)* GPDMA1 on the STM32U5 boards
+- *(dev-stm32-gpdma)* the STM32U5 GPDMA1, as st.gpdma
+- *(machine)* stm32u585-tz, the STM32U585 with TrustZone enabled
+- *(dev-stm32-gtzc)* the STM32U5 global TrustZone controller, as st.gtzc
+- *(cpu-arm-v8m)* the STM32U5's IDAU, as idau = "stm32u5"
+- *(dev-stm32-rcc)* drive the RTC from RTCCLK, as RTCSEL selects it
+- *(dev-st77xx)* drive the ST7789's tearing-effect output from its scan
+- *(dev-stm32-adc)* gate the temperature sensor and VBAT on CCR, VBAT through ÷3
+- *(machine)* the STM32C011 boots ST's I2C bootloader when it should
+- *(dev-stm32-sysboot)* the system-memory bootloader on I2C, as st.sysboot
+- *(dev-stm32)* MEM_MODE's reset value from a boot decoder's inputs
+- *(dev-stm32-flash)* a port for the chip's system bootloader
+- *(dev-st25dv)* the ST25DVxxKC series
+- *(machine)* the OneKey display path on the STM32H743: DMA2D, LTDC and SDRAM
+- *(dev-stm32-ltdc)* the LCD-TFT display controller, as st.ltdc
+- *(dev-stm32-fmc)* the H7 FMC, with SDRAM that answers
+- *(machine)* place the STM32F427's other serial blocks and GPIOF-K
+- *(machine)* USB OTG FS and HS on the STM32F407 and F427
+- *(machine)* map the L4 and L4+ option-byte areas and the system memory
+- *(machine)* optional media slots, named with a trailing `?`
+- *(machine)* map the F2/F4 option bytes, OTP area and device signature
+- *(dev-usb-dwc2)* the direct-access FIFO RAM window at +0x20000
+- *(machine)* place DMA2D on the STM32F427
+- *(dev-stm32-dma2d)* the Chrom-ART accelerator, as st.dma2d
+- *(dev-stm32-flash)* publish the option-byte areas and program the F2/F4 OTP
+- *(machine)* gnd and vcc rails, so a push-button to ground can be written
+- *(dev-st77xx)* drive the TE pin from a frame clock
+- *(dev-atecc)* the single-wire GPIO and its authorisation output
+- *(dev-stm32-spi)* DMA request outputs, wired on the L4, L4+, WB and F205
+- *(dev-atecc)* keep the part in a host file between runs, and a serial property
+- *(dev-atecc)* key policy, DeriveKey, the SWI GPIO, a fixed serial and a persistent EEPROM
+- *(machine)* nRF52832 and nRF52840 boards
+- *(dev-nrf52)* Nordic nRF52 peripherals, PPI and EasyDMA
+
+### Fixed
+
+- *(cpu-arm)* the default map's execute-never on Armv8-M, and System space under any MPU region
+- *(cpu-arm)* let SHCSR writes set and clear the active bits with both security states
+- *(cpu-arm)* decide SEVONPEND by the SCR of the state an interrupt targets
+- *(cpu-arm)* the default memory map's execute-never regions
+- *(cpu-arm)* let SHCSR writes set and clear the active bits
+- *(cpu-arm-v8m)* keep the fetch run in range at the top of the address space
+- *(cpu-arm)* derived faults on exception entry and return
+- *(dev-stm32-rcc)* make RTCSEL write-once until a backup-domain reset
+- *(dev-stm32)* an edge on gpioX.in{n} reaches the EXTI mux, not just IDR
+- *(cpu-arm)* wake WFI and WFE on their own conditions, and honour SEVONPEND and SLEEPONEXIT
+- *(dev-stm32-sdmmc)* send no command for a CMDTRANS write with no data length
+- *(dev-st25dv)* acknowledge RFSwitchOff during an RF write and defer it
+- *(dev-stm32-sdmmc)* clear CPSMEN once the command path is idle again
+- *(dev-stm32)* land a single-wire token where the receiver samples it
+- *(dev-stm32-flash)* stall an F2/F4 flash access during an operation
+- *(dev-stm32-i2c)* hear our own edges on an unwired pin pair
+- *(dev-stm32-firewall)* let idle skipping see through the bus filter
+- *(dev-stm32-i2c)* generate a STOP requested during an address event
+- *(core)* list the nRF52 features in core::build::FEATURES
+- *(dev-usb-dwc2)* move to a new address after the SET_ADDRESS status stage on the f4 variant
+- *(dev-psram-qspi)* accept 02h in QPI mode as a quad write
+- *(dev-stm32)* decode USART_RQR on the f7 variant
+- *(cpu-arm)* take the SCS privilege rule to the Non-secure alias
+- *(cpu-arm)* fault unprivileged access to the System Control Space
+- *(dev-atecc)* the provisioning and login paths a stock Coldcard takes
+
+### Other
+
+- gate an Armv8-M test and the EXTI replay imports by their features
+- *(cpu-arm)* cite the latitude derived faults on entry are taken in
+- *(dev-st77xx)* check the TE model against the ST7789VW datasheet
+- *(dev-stm32)* RNG, SPI and timed USART status registers read steady
+- *(dev-stm32-adc)* say what ADC3's channels 14 and 15 carry on the L4
+- *(dev-stm32-firewall)* hold one rig's state lock at a time in the fast-path walk
+- *(dev-stm32)* gate the SWI test helpers with the test that uses them
+- *(dev-stm32-spi)* cite the reference manuals for the DMA requests, and the CRC they do not send
+- *(dev-stm32-firewall)* decide most accesses without the lock, and let idle skipping through
+- *(dev-stm32)* let idle skipping confirm RNG, SPI and USART status polls
+- *(machine)* a bench of an STM32L476 firmware polling its peripherals
+
 ## [0.0.24](https://github.com/KarpelesLab/rsemu/compare/v0.0.23...v0.0.24) - 2026-12-04
 
 ### Added
