@@ -75,7 +75,10 @@
 //! undone by a failed one on the same slot ("The SWI GPIO", below);
 //! `ReqRandom` wants a `TempKey` the part made itself; a `LimitedUse` key
 //! counts `Counter[0]` up on every use and fails, with `Counter` itself, at
-//! the `CountMatch` value. `DeriveKey` rolls or creates a key, with the
+//! the `CountMatch` value. None of the three applies before the data zone
+//! is locked (§2.2.5: "When the data zone is unlocked, these restrictions do
+//! not apply"), which is the window a factory provisions the part in.
+//! `DeriveKey` rolls or creates a key, with the
 //! authorising MAC when the target asks for one (DS20005927A §9.4).
 //!
 //! **One departure from the ATECC508A sheet is deliberate and open.**
@@ -2278,6 +2281,18 @@ impl Shared {
     /// `HMAC`, `SHA`'s HMAC start, `DeriveKey`, `Sign`, `ECDH`, `AES` — and not
     /// to the target of a `Read` or `Write`, whose policy is `SlotConfig`'s:
     /// a Coldcard reads slot 9 (AuthKey 3) right after authorising slot 1.
+    ///
+    /// And they apply **only once the data zone is locked**. DS20005927A
+    /// §2.2.5: the KeyConfig element "is interpreted according to the table
+    /// below when the data zone is locked. When the data zone is unlocked,
+    /// these restrictions do not apply"; §2.2.1 says the same of SlotConfig,
+    /// where `LimitedUse` lives ("these restrictions generally do not
+    /// apply"). Each of the three helpers below checks it, so `DeriveKey`,
+    /// which calls them one by one, gets the same window. A stock Coldcard
+    /// Mk4 or Q factory bootloader depends on it: it `GenDig`s slot 3
+    /// (`ReqRandom`, `ReqAuth` with AuthKey 1) before the data zone is locked
+    /// and with no `CheckMac` behind it (rsemu #126). Before data lock a
+    /// `LimitedUse` key neither counts nor runs out.
     fn use_key(
         &self,
         state: &mut State,
@@ -2294,6 +2309,9 @@ impl Shared {
     /// `KeyConfig.ReqAuth` of `slot`: `AuthValid`, with `AuthKeyID` the slot
     /// its `AuthKey` names.
     fn check_auth(state: &State, slot: usize) -> core::result::Result<(), u8> {
+        if !state.data_locked() {
+            return Ok(());
+        }
         let key_config = state.key_config(slot);
         if key_config & 0x0080 != 0 {
             let auth = ((key_config >> 8) & 0x0f) as u8;
@@ -2306,6 +2324,9 @@ impl Shared {
 
     /// `KeyConfig.ReqRandom` of `slot`: a `TempKey` the part made itself.
     fn check_random(state: &State, slot: usize) -> core::result::Result<(), u8> {
+        if !state.data_locked() {
+            return Ok(());
+        }
         if state.key_config(slot) & 0x0040 != 0
             && (!state.temp_key_valid || state.temp_key_from_input)
         {
@@ -2321,6 +2342,9 @@ impl Shared {
     /// will occur" — the limit being [`COUNTER_MAX`], or the 608's
     /// `CountMatch` value.
     fn spend_limited_use(state: &mut State, slot: usize) -> core::result::Result<(), u8> {
+        if !state.data_locked() {
+            return Ok(());
+        }
         if state.slot_config(slot) & 0x0020 != 0 {
             let used = state.counters[0];
             if used >= COUNTER_MAX || state.count_match().is_some_and(|m| used >= m) {

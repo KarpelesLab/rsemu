@@ -1996,6 +1996,24 @@ const COPYRIGHT: &[u8; 32] = b"(C) 2018 by Coinkite Inc. ......";
 /// and 4 locked **before** the data zone, `GenKey` into slot 7, then the
 /// data lock `81`.
 fn self_provisioned() -> (Atecc, Arc<I2cBus>) {
+    let (dev, bus) = provisioned_short_of_the_data_lock();
+    lock_the_data_zone(&dev, &bus);
+    (dev, bus)
+}
+
+/// The `GenKey` into slot 7 and the data lock `81` that end the Mk4
+/// bootloader's provisioning.
+fn lock_the_data_zone(dev: &Atecc, bus: &I2cBus) {
+    let _ = call(dev, bus, &command(OP_GENKEY, 0x04, 0x0007, &[0; 3]));
+    assert_eq!(
+        status(dev, bus, &command(OP_LOCK, 0x81, 0x0000, &[])),
+        STATUS_OK
+    );
+}
+
+/// [`self_provisioned`] up to its slot locks: the configuration zone and
+/// slots 0, 2 and 4 locked, the data zone not (`LockValue` still `55`).
+fn provisioned_short_of_the_data_lock() -> (Atecc, Arc<I2cBus>) {
     let (dev, bus) = build(&[
         ("watchdog-ticks", Value::Uint(0)),
         ("interface", Value::Str("swi".into())),
@@ -2063,11 +2081,7 @@ fn self_provisioned() -> (Atecc, Arc<I2cBus>) {
             "slot {slot} locks before the data zone"
         );
     }
-    let _ = call(&dev, &bus, &command(OP_GENKEY, 0x04, 0x0007, &[0; 3]));
-    assert_eq!(
-        status(&dev, &bus, &command(OP_LOCK, 0x81, 0x0000, &[])),
-        STATUS_OK
-    );
+    assert_eq!(dev.config()[LOCKVALUE_OFFSET], UNLOCKED);
     (dev, bus)
 }
 
@@ -2859,6 +2873,96 @@ fn req_auth_wants_a_checkmac_on_its_auth_key_until_one_fails_or_the_part_sleeps(
         status(&dev, &bus, &command(OP_GENDIG, 0x02, 0x0001, &[])),
         STATUS_EXEC
     );
+}
+
+#[test]
+fn key_use_restrictions_wait_for_the_data_lock() {
+    // rsemu #126: the Mk4 and Q factory bootloaders `GenDig` slot 3 —
+    // `0x438F`/`0x01FC`, ReqRandom and ReqAuth with AuthKey 1 — with the
+    // data zone unlocked and no `CheckMac` behind it. DS20005927A §2.2.5:
+    // "When the data zone is unlocked, these restrictions do not apply".
+    let (dev, bus) = provisioned_short_of_the_data_lock();
+    assert_eq!(MK4_SLOTS[3], (0x438f, 0x01fc));
+    assert_eq!(
+        status(&dev, &bus, &command(OP_WRITE, 0x82, 0x0018, &[0; 32])),
+        STATUS_OK
+    );
+    let temp = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_GENDIG, 0x02, 0x0003, &[])),
+        STATUS_OK,
+        "ReqAuth is not enforced before the data lock"
+    );
+    // And the digest is the ordinary one over the slot's zeros (§9.6).
+    let mut msg = vec![0u8; 32];
+    msg.extend_from_slice(&[OP_GENDIG, 0x02, 0x03, 0x00, 0xee, 0x01, 0x23]);
+    msg.extend_from_slice(&[0; 25]);
+    msg.extend_from_slice(&temp);
+    let mut want = [0u8; 32];
+    want.copy_from_slice(Sha256::digest(&msg).as_ref());
+    assert_eq!(dev.temp_key_for_test(), Some(want));
+    // ReqRandom is not either: a host-chosen TempKey is taken too.
+    assert_eq!(
+        status(&dev, &bus, &command(OP_NONCE, 0x03, 0x0000, &[7; 32])),
+        STATUS_OK
+    );
+    assert_eq!(
+        status(&dev, &bus, &command(OP_GENDIG, 0x02, 0x0003, &[])),
+        STATUS_OK
+    );
+
+    // Once the data zone is locked, both are back.
+    lock_the_data_zone(&dev, &bus);
+    let _ = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_GENDIG, 0x02, 0x0003, &[])),
+        STATUS_EXEC,
+        "no CheckMac on slot 1"
+    );
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    let _ = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_GENDIG, 0x02, 0x0003, &[])),
+        STATUS_OK
+    );
+    assert_eq!(
+        status(&dev, &bus, &command(OP_NONCE, 0x03, 0x0000, &[7; 32])),
+        STATUS_OK
+    );
+    assert_eq!(
+        status(&dev, &bus, &command(OP_GENDIG, 0x02, 0x0003, &[])),
+        STATUS_EXEC,
+        "ReqRandom refuses a host-chosen TempKey"
+    );
+}
+
+#[test]
+fn limited_use_does_not_count_before_the_data_lock() {
+    // Slot 4 is LimitedUse (SlotConfig bit 5) and ReqAuth. Before the data
+    // lock neither applies (DS20005927A §2.2.1, §2.2.5): the key works
+    // without authorisation, as often as the host likes, and Counter[0]
+    // stays where it was — a factory that exercises the key does not spend
+    // the unit's PIN attempts.
+    let (dev, bus) = provisioned_short_of_the_data_lock();
+    assert_ne!(MK4_SLOTS[4].0 & 0x0020, 0, "slot 4 is LimitedUse");
+    for n in 0..40 {
+        assert_eq!(
+            status(&dev, &bus, &command(OP_SHA, 0x04, 0x0004, &[])),
+            STATUS_OK,
+            "use {n}"
+        );
+    }
+    assert_eq!(counter0(&dev, &bus), 0);
+
+    lock_the_data_zone(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_SHA, 0x04, 0x0004, &[])),
+        STATUS_EXEC,
+        "ReqAuth, once locked"
+    );
+    assert_eq!(counter0(&dev, &bus), 0, "a refused use counts nothing");
+    assert_eq!(host_hmac_start(&dev, &bus, 4), STATUS_OK);
+    assert_eq!(counter0(&dev, &bus), 1, "and now each use counts");
 }
 
 #[test]
