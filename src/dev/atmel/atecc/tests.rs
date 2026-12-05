@@ -3464,6 +3464,69 @@ fn bit_14_alone_makes_a_slot_encrypt_whatever_bit_15_says() {
     );
 }
 
+#[test]
+fn an_encrypted_write_needs_a_session_over_its_own_write_key() {
+    // §2.2.3 Table 2-8: an Encrypt slot's data "must be encrypted by the
+    // system with WriteKey". A session key from a GenDig over another slot
+    // is refused even with a MAC that is right for it (rsemu #76,
+    // "session-key binding").
+    let (dev, bus) = self_provisioned();
+    let plain = [0x19u8; 32];
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    let other = host_gendig(&dev, &bus, 5, &[0; 32]);
+    assert_eq!(write_under(&dev, &bus, (9, 0), &other, &plain), STATUS_EXEC);
+    assert_eq!(dev.slot(9).unwrap()[..32], [0; 32]);
+    // Slot 9's WriteKey is 3.
+    assert_eq!(host_checkmac(&dev, &bus, 1, &PAIRING), STATUS_OK);
+    let own = host_gendig(&dev, &bus, 3, &[0; 32]);
+    assert_eq!(write_under(&dev, &bus, (9, 0), &own, &plain), STATUS_OK);
+    assert_eq!(dev.slot(9).unwrap()[..32], plain);
+}
+
+#[test]
+fn a_block_that_runs_past_its_slot_reads_none_of_the_next_one() {
+    // Block 2 of a 72-byte slot holds eight bytes and block 1 of a 36-byte
+    // one four; the rest of the 32 is not the next slot's first bytes (rsemu
+    // #27's comment, §6 "Block 2 of 72-byte slots"). The next slots here are
+    // full of a pattern, so a read that strayed into them would show it.
+    let mut data = data_image();
+    let slot = |n: usize| slot_offset(n) as usize..(slot_offset(n) + SLOT_SIZES[n]) as usize;
+    data[slot(5)].fill(0x55);
+    data[slot(6)].fill(0xa6);
+    data[slot(9)].fill(0x99);
+    data[slot(10)].fill(0xaa);
+    let (dev, bus) = locked_with(config_with(&[(5, 0, 0), (6, 0, 0)]), data);
+    let mut want = vec![0x99u8; 8];
+    want.extend_from_slice(&[0; 24]);
+    assert_eq!(
+        call(
+            &dev,
+            &bus,
+            &command(OP_READ, 0x82, (2 << 8) | (9 << 3), &[])
+        ),
+        want
+    );
+    let mut want = vec![0x55u8; 4];
+    want.extend_from_slice(&[0; 28]);
+    assert_eq!(
+        call(
+            &dev,
+            &bus,
+            &command(OP_READ, 0x82, (1 << 8) | (5 << 3), &[])
+        ),
+        want
+    );
+    // And a block wholly past the end is no block at all.
+    assert_eq!(
+        status(
+            &dev,
+            &bus,
+            &command(OP_READ, 0x82, (3 << 8) | (9 << 3), &[])
+        ),
+        STATUS_PARSE
+    );
+}
+
 /// What DS20005927A §9.4 says `DeriveKey` writes: SHA-256 of the source key,
 /// opcode, mode, `param2`, SN<8>, SN<0:1>, 25 zeros and `TempKey`.
 fn derived(source: &[u8; 32], mode: u8, target: u16, temp: &[u8; 32]) -> Vec<u8> {
