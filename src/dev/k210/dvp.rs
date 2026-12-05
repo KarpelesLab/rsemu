@@ -126,7 +126,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -547,7 +547,10 @@ struct Sccb {
 
 #[derive(Debug)]
 struct Binding {
-    space: Option<Arc<AddressSpace>>,
+    // Weak: the space maps this block's registers, so a strong reference
+    // here would close a cycle through `Registers` and keep the whole
+    // machine alive after it is dropped (tests/machine_teardown.rs).
+    space: Option<Weak<AddressSpace>>,
     requester: RequesterId,
 }
 
@@ -665,7 +668,7 @@ impl Registers {
         let pixels = decode(&bytes, pixels, c.format);
         let (space, requester) = {
             let b = self.binding.lock();
-            (b.space.clone(), b.requester)
+            (b.space.as_ref().and_then(Weak::upgrade), b.requester)
         };
         let Some(space) = space else {
             return;
@@ -1029,7 +1032,7 @@ impl Instance for Dvp {
             message: String::from("the DVP needs the space it writes frames into (`space = mem`)"),
         })?;
         let mut binding = self.regs.binding.lock();
-        binding.space = Some(Arc::clone(space));
+        binding.space = Some(Arc::downgrade(space));
         binding.requester = ctx.requester();
         Ok(())
     }
@@ -1197,7 +1200,7 @@ mod tests {
             .topology()
             .map(Region::ram("sram", Arc::new(RamStore::new(0x4_0000))), RAM)
             .unwrap();
-        dvp.regs.binding.lock().space = Some(Arc::clone(&space));
+        dvp.regs.binding.lock().space = Some(Arc::downgrade(&space));
         let ids = WireIdAllocator::new();
         let id = ids.alloc();
         let probe = Arc::new(Probe::default());

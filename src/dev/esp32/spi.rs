@@ -80,7 +80,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -394,7 +394,10 @@ struct Shared {
     bus: Arc<SpiBus>,
     state: Mutex<State>,
     irq: OutPin,
-    space: Mutex<Option<(Arc<AddressSpace>, RequesterId)>>,
+    // Weak: the space maps these registers, so holding it strongly would
+    // close a cycle through `Shared` and keep the machine alive after it is
+    // dropped (tests/machine_teardown.rs).
+    space: Mutex<Option<(Weak<AddressSpace>, RequesterId)>>,
     space_name: Option<String>,
     /// The S3 GP-SPI's GDMA link and its peripheral number.
     gdma: Option<(Arc<GdmaLink>, Peripheral)>,
@@ -417,8 +420,14 @@ impl Shared {
         MemAttrs::DEFAULT.with_requester(requester)
     }
 
+    /// The space the DMA masters, while the machine that owns it lives.
+    fn space(&self) -> Option<(Arc<AddressSpace>, RequesterId)> {
+        let (space, req) = self.space.lock().clone()?;
+        Some((space.upgrade()?, req))
+    }
+
     fn read_word(&self, at: u32) -> Option<u32> {
-        let space = self.space.lock().clone()?;
+        let space = self.space()?;
         space
             .0
             .read(u64::from(at), Width::U32, Self::attrs(space.1))
@@ -427,7 +436,7 @@ impl Shared {
     }
 
     fn write_word(&self, at: u32, v: u32) {
-        let space = self.space.lock().clone();
+        let space = self.space();
         if let Some((space, req)) = space {
             let _ = space.write(u64::from(at), Width::U32, u64::from(v), Self::attrs(req));
         }
@@ -445,7 +454,7 @@ impl Shared {
     /// Walk an out-link, collecting its bytes and handing the descriptors
     /// back to the CPU.
     fn gather(&self, first: u32) -> Vec<u8> {
-        let space = self.space.lock().clone();
+        let space = self.space();
         let Some((space, req)) = space else {
             return Vec::new();
         };
@@ -469,7 +478,7 @@ impl Shared {
 
     /// Scatter `bytes` into an in-link's buffers, writing the lengths back.
     fn scatter(&self, first: u32, bytes: &[u8]) {
-        let space = self.space.lock().clone();
+        let space = self.space();
         let Some((space, req)) = space else {
             return;
         };
@@ -871,7 +880,7 @@ impl Spi {
 
     /// Give the DMA its address space.
     pub fn attach_space(&self, space: Arc<AddressSpace>, requester: RequesterId) {
-        *self.shared.space.lock() = Some((space, requester));
+        *self.shared.space.lock() = Some((Arc::downgrade(&space), requester));
     }
 
     /// A register as a debugger reads it.
