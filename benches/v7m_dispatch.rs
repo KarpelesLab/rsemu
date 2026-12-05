@@ -44,6 +44,9 @@
 //!   arithmetic that feeds the next pair.
 //! * **`fp`** — three single-precision operations, a `VLDR` and a `VSTR`
 //!   (with `cpu-arm-v7m-fp`).
+//! * **`dsp`** — the DSP extension a fixed-point filter is made of: the
+//!   halfword and dual multiply-accumulates, a saturating add, a parallel add
+//!   and the `SEL` it feeds, both saturations and a pack.
 //!
 //! The board table runs three firmwares on a `stm32wb55` clocked at 64 MHz
 //! with a 1 kHz SysTick: `busy` (RAM and arithmetic, no peripheral), `poll`
@@ -199,6 +202,19 @@ const MMIO: &[u16] = &[
     0xe7fa, // b .-8
 ];
 
+/// `dsp`.
+const DSP: &[u16] = &[
+    0xfb11, 0x4402, // smlabb r4, r1, r2, r4
+    0xfb21, 0x4402, // smlad r4, r1, r2, r4
+    0xfa80, 0xf084, // qadd r0, r4, r0
+    0xfa91, 0xf102, // sadd16 r1, r1, r2
+    0xfaa1, 0xf582, // sel r5, r1, r2
+    0xf304, 0x030f, // ssat r3, #16, r4
+    0xf3a5, 0x0604, // usat16 r6, #4, r5
+    0xeac2, 0x1243, // pkhbt r2, r2, r3, lsl #5
+    0xe7ee, // b .-32
+];
+
 /// The SysTick handler: count in the first word of [`SRAM`].
 const TICK_HANDLER: &[u16] = &[
     0xf240, 0x0000, // movw r0, #0
@@ -264,6 +280,15 @@ fn guests() -> Vec<Guest> {
             setup: |cpu| {
                 cpu.set_reg(0, 0x1234_5678);
                 cpu.set_reg(1, 7);
+            },
+        },
+        Guest {
+            name: "dsp",
+            cfg: Config::CORTEX_M4,
+            code: DSP,
+            setup: |cpu| {
+                cpu.set_reg(1, 0x0003_7ff9);
+                cpu.set_reg(2, 0x7ffe_8001);
             },
         },
         Guest {
