@@ -2399,9 +2399,11 @@ dev-stm32-spi = ["bus-spi"]
 # (SPI1-3, 4-to-32-bit frames) or 8 bytes (SPI4-6, to 16 bits), FTHLV packets,
 # hardware NSS with SSIOP/SSOM/MIDI/MSSI, the mode fault, and `dma-rx`/`dma-tx`
 # request levels for `st.dmamux`. A master on `bus-spi`, transactional or
-# wired. Slave mode, the CRC and I2S are stored, not modelled. Written from ST
-# RM0433 and the CMSIS stm32h743xx.h (Apache-2.0). `no_std + alloc`, no
-# dependencies.
+# wired. Slave mode, the CRC and I2S are stored, not modelled. `variant = "u5"`
+# is the STM32U5's revision of the same IP (RM0456 S68): no TSER, CFG1.BPASS,
+# RDIOM/RDIOP, AUTOCR, no I2S, and `fifo = 8` as the limited SPI3. Written from
+# ST RM0433, ST RM0456 and the CMSIS stm32h743xx.h/stm32u585xx.h (Apache-2.0).
+# `no_std + alloc`, no dependencies.
 dev-stm32-spi-h7 = ["bus-spi"]
 
 # The OCTOSPI controller (src/dev/stm32/octospi.rs): the indirect mode, which

@@ -17,7 +17,7 @@
 //! | [`sdio`] | `stm32.sdio` | the F2/F4/F7 SDIO and the L1/L4 SDMMC1: the older block, its thirty-two-word FIFO and an **external** DMA request |
 //! | [`dcmi`] | `st.dcmi` | the camera interface of the F2/F4/F7/H7: hardware or embedded sync, 8–14-bit packing, crop, JPEG, its FIFO and a DMA request, fed by a `camera.sensor` |
 //! | [`spi`] | `stm32.spi` | an SPI master and slave in either generation by `variant`: RM0090 §28's F4 block, or RM0351 §42's with its FIFO and programmable `DS` |
-//! | [`spi_h7`] | `stm32.spi-h7` | the STM32H7's SPI (RM0433 §50), a different IP: `CFG1`/`CFG2`, byte FIFOs with packed `TXDR`/`RXDR`, `TSIZE`/`EOT`, 4-to-32-bit frames |
+//! | [`spi_h7`] | `stm32.spi-h7` | the STM32H7's SPI (RM0433 §50), a different IP: `CFG1`/`CFG2`, byte FIFOs with packed `TXDR`/`RXDR`, `TSIZE`/`EOT`, 4-to-32-bit frames; and by `variant = "u5"` the U5's (RM0456 §68) |
 //! | [`gpdma`] | `st.gpdma` | the U5's GPDMA1: sixteen channels, linked lists, packing, 2D addressing on 12–15, and a TrustZone state per channel (RM0456 §17) |
 //! | [`dma`] | `st.dma` | a DMA controller in either family layout: eight streams (RM0090 §10) or seven channels (RM0351 §11) |
 //! | [`dsi`] | `st.dsi` | the F469's DSI Host and wrapper: generic/DCS packets to a panel, video and adapted command mode from the LTDC, TE, the regulator and PLL (RM0386) |

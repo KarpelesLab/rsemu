@@ -569,3 +569,141 @@ fn the_jedec_id_of_a_spinor_comes_back() {
     // `EFh 40h 14h`: a Winbond W25Q of 1 MiB.
     assert_eq!(h.read(RXDR).to_le_bytes(), [0xff, 0xef, 0x40, 0x14]);
 }
+
+// ---------------------------------------------------------------------------
+// The STM32U5's SPI (`variant = "u5"`, RM0456 Rev 7 §68)
+// ---------------------------------------------------------------------------
+
+/// A U5 SPI1/SPI2 (`fifo` 16) or SPI3 (`fifo` 8) with an [`Echo`] of `bits`.
+fn u5_with_echo(fifo: u8, bits: u8) -> (Harness, Arc<Echo>) {
+    let bus = Arc::new(SpiBus::new());
+    let spi = Stm32SpiH7::with_variant(
+        Link::Transactional,
+        Some(Arc::clone(&bus)),
+        ChipSelect(0),
+        fifo,
+        Variant::U5,
+    );
+    let regs = match spi.region("regs").expect("the block").kind() {
+        RegionKind::Io(ops) => Arc::clone(ops),
+        _ => unreachable!("MMIO"),
+    };
+    let echo = Echo::new(bits);
+    bus.attach(ChipSelect(0), Arc::clone(&echo) as Arc<dyn SpiSlave>)
+        .expect("cs0 is free");
+    let h = Harness {
+        spi,
+        regs,
+        bus,
+        now: core::cell::Cell::new(0),
+    };
+    (h, echo)
+}
+
+#[test]
+fn a_u5_spi_has_no_tser_and_ends_at_tsize() {
+    let (h, echo) = u5_with_echo(16, 8);
+    assert_eq!(h.read(CFG1), 0x0007_0007, "RM0456 §68.8.3");
+    assert_eq!(h.read(SR), 0x0000_1002, "§68.8.6");
+    h.write(CR2, 2 | (1 << 16));
+    assert_eq!(h.read(CR2), 2, "§68.8.2: TSIZE[15:0] alone");
+    h.write(CFG2, CFG2_MASTER | CFG2_SSOE);
+    h.write(CR1, CR1_SPE);
+    h.write(CR2, 7);
+    assert_eq!(h.read(CR2), 2, "and only while SPE is clear");
+    h.write(IER, 0xffff_ffff);
+    assert_eq!(h.read(IER), 0x3ff, "no TSERFIE");
+    h.write(TXDR, 0x0033_2211);
+    h.write(CR1, CR1_SPE | CR1_CSTART);
+    h.run(32);
+    let sr = h.sr();
+    assert_ne!(sr & SR_EOT, 0, "two frames, then EOT");
+    assert_eq!(sr & SR_TSERF, 0);
+    assert_eq!(echo.seen(), [0x11, 0x22], "the third byte was never taken");
+}
+
+#[test]
+fn bpass_makes_a_bit_one_kernel_clock() {
+    let (h, echo) = u5_with_echo(16, 8);
+    // The Safe 3's OLED setting is MBR = 3 (/16): 128 ticks a byte.
+    h.write(CFG1, 0x3000_0007);
+    h.master(1);
+    h.write_bytes(TXDR, &[0x5a]);
+    h.write(CR1, CR1_SPE | CR1_CSTART);
+    h.run(127);
+    assert_eq!(h.sr() & SR_EOT, 0);
+    h.run(1);
+    assert_ne!(h.sr() & SR_EOT, 0, "8 bits at /16");
+    // BPASS: the prescaler is bypassed, a bit is one tick.
+    h.write(CR1, 0);
+    h.write(CFG1, 0xb000_0007);
+    assert_eq!(h.read(CFG1), 0xb000_0007);
+    h.write(IFCR, SR_EOT | SR_TXTF);
+    h.write(CR1, CR1_SPE);
+    h.write_bytes(TXDR, &[0xa5]);
+    h.write(CR1, CR1_SPE | CR1_CSTART);
+    h.run(7);
+    assert_eq!(h.sr() & SR_EOT, 0);
+    h.run(1);
+    assert_ne!(h.sr() & SR_EOT, 0, "8 bits, 8 ticks");
+    assert_eq!(echo.seen(), [0x5a, 0xa5]);
+}
+
+#[test]
+fn a_u5_spi_has_autocr_rdio_and_no_i2scfgr() {
+    let (h, _echo) = u5_with_echo(16, 8);
+    h.write(AUTOCR, 0xffff_ffff);
+    assert_eq!(h.read(AUTOCR), 0x003f_0000, "§68.8.8");
+    h.write(I2SCFGR, 0xffff_ffff);
+    assert_eq!(h.read(I2SCFGR), 0, "no I2S on a U5");
+    h.write(CFG2, 0xffff_ffff);
+    assert_eq!(h.read(CFG2), 0xf7fe_e0ff, "RDIOM and RDIOP store");
+    h.write(CR1, CR1_SPE);
+    h.write(AUTOCR, 0);
+    assert_eq!(
+        h.read(AUTOCR),
+        0x001f_0000,
+        "TRIGSEL/TRIGPOL are SPE-protected, TRIGEN is not"
+    );
+    // The H7 has neither AUTOCR nor RDIOM/RDIOP.
+    let h7 = harness(16);
+    h7.write(AUTOCR, 0xffff_ffff);
+    assert_eq!(h7.read(AUTOCR), 0);
+    h7.write(CFG2, 0xffff_ffff);
+    assert_eq!(h7.read(CFG2), CFG2_MASK);
+}
+
+#[test]
+fn the_limited_spi3_keeps_its_fixed_bits_and_has_no_ctsize() {
+    let (h, _echo) = u5_with_echo(8, 8);
+    h.write(CFG1, 0x0000_01e0);
+    assert_eq!(
+        h.read(CFG1),
+        0x0007_0067,
+        "DSIZE[2:0] and CRCSIZE[2:0] fixed to 1, FTHLV[3:2] reserved"
+    );
+    h.write(CFG1, 0x0000_000f);
+    assert_eq!(
+        h.read(CFG1) & CFG1_DSIZE_MASK,
+        0x0f,
+        "sixteen bits is the other size"
+    );
+    h.write(CR2, 0xffff);
+    assert_eq!(h.read(CR2), 0x3ff, "TSIZE to 1023");
+    h.write(CFG2, CFG2_MASTER | CFG2_SSOE);
+    h.write(CR1, CR1_SPE);
+    assert_eq!(h.sr() >> SR_CTSIZE_SHIFT, 0, "no CTSIZE on SPI3");
+}
+
+#[test]
+fn a_u5_snapshot_carries_autocr() {
+    let (h, _echo) = u5_with_echo(16, 8);
+    h.write(AUTOCR, 0x0025_0000);
+    h.write(CFG1, 0xb000_0007);
+    let bytes = snapshot(&h.spi);
+    let (other, _) = u5_with_echo(16, 8);
+    restore(&other.spi, &bytes);
+    assert_eq!(snapshot(&other.spi), bytes, "identical state");
+    assert_eq!(other.read(AUTOCR), 0x0025_0000);
+    assert_eq!(other.read(CFG1), 0xb000_0007);
+}

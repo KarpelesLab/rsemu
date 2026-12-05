@@ -114,6 +114,41 @@
 //! SPI2 on 39/40, SPI3 on 61/62, SPI4 on 83/84 and SPI5 on 85/86 (SPI6 is on
 //! DMAMUX2 and the BDMA).
 //!
+//! # The STM32U5's SPI: `variant = "u5"`
+//!
+//! The U575/U585's SPI (ST **RM0456** Rev 7, chapter **68**) is the same IP
+//! one revision on, so it is this class with `variant = "u5"` rather than a
+//! class of its own; `"h7"` is the default. Against RM0433 §50 its register
+//! map (Table 703, §68.8) differs in exactly these places, and the variant
+//! has exactly these differences:
+//!
+//! * **No `TSER`**: `CR2` is `TSIZE[15:0]` alone (§68.8.2), so `TSERF` (`SR`
+//!   bit 10) and `TSERFIE` (`IER` bit 10) are reserved and a transfer ends at
+//!   `TSIZE` with `EOT`.
+//! * **`CFG1.BPASS`** (bit 31, §68.8.3): the master clock bypasses the
+//!   prescaler, so a bit costs one tick of `spi_ker_ck` rather than
+//!   `2^(MBR + 1)`. `UDRDET` (12:11) is gone. On a `wired` link a bit cannot
+//!   be shorter than its two edges, so there a bypassed bit costs two ticks.
+//! * **`CFG2.RDIOM`/`RDIOP`** (13, 14): the RDY pin's management and
+//!   polarity, stored. No RDY input is modelled; the slave is always ready,
+//!   which is what `RDIOM = 0` says anyway.
+//! * **`SPI_AUTOCR`** at `0x1C` (§68.8.8): `TRIGSEL[3:0]`, `TRIGPOL` and
+//!   `TRIGEN`, the first two writable only while `SPE = 0`. Stored: no
+//!   `spi_trg` line is wired, so `CSTART` is never triggered by hardware.
+//! * **No I²S**: `I2SCFGR` at `0x50` reads zero and ignores writes.
+//!
+//! Table 696 gives SPI1 and SPI2 the full set — sixteen-byte FIFOs, 4- to
+//! 32-bit frames, `TSIZE` to 65535 — and **SPI3 the limited one**, which a
+//! board writes as `fifo = 8`: an eight-byte FIFO, frames of 8 or 16 bits
+//! only (`DSIZE[2:0]` and `CRCSIZE[2:0]` "fixed to 1", their bit 4 reserved),
+//! `FTHLV` up to four frames, `TSIZE` to 1023, and no `CTSIZE` (it reads
+//! zero).
+//!
+//! The DMA requests are the H7's. On a U5 they go straight to GPDMA1:
+//! RM0456 Table 137 has SPI1 on requests 6/7, SPI2 on 8/9 and SPI3 on 10/11
+//! (rx/tx). The snapshot of a `"u5"` block carries `AUTOCR` where an H7's
+//! carries `I2SCFGR`, so neither encoding moved.
+//!
 //! # Both link models
 //!
 //! `link` is required, as for every SPI master in the tree
@@ -206,6 +241,11 @@ const CR1_STORED: u32 = CR1_MASRX | CR1_HDDIR | CR1_SSI | CR1_CRC33_17 | CR1_RCR
 
 // `CFG1`, §50.11.3.
 const CFG1_DSIZE_MASK: u32 = 0x1f;
+/// `CFG1.BPASS` on a U5 (RM0456 §68.8.3): the prescaler is bypassed.
+const CFG1_BPASS: u32 = 1 << 31;
+/// Every defined `CFG1` bit on a U5: `BPASS`, `MBR`, `CRCEN`, `CRCSIZE`, the
+/// DMA enables, `UDRCFG`, `FTHLV`, `DSIZE` (§68.8.3).
+const CFG1_MASK_U5: u32 = 0xf05f_c3ff;
 const CFG1_FTHLV_SHIFT: u32 = 5;
 const CFG1_RXDMAEN: u32 = 1 << 14;
 const CFG1_TXDMAEN: u32 = 1 << 15;
@@ -231,6 +271,16 @@ const CFG2_SSOE: u32 = 1 << 29;
 const CFG2_SSOM: u32 = 1 << 30;
 /// Every defined `CFG2` bit.
 const CFG2_MASK: u32 = 0xf7fe_80ff;
+/// Every defined `CFG2` bit on a U5: the H7's plus `RDIOM` (13) and `RDIOP`
+/// (14), RM0456 §68.8.4.
+const CFG2_MASK_U5: u32 = 0xf7fe_e0ff;
+
+/// `SPI_AUTOCR`'s offset, a U5 register (RM0456 §68.8.8).
+const AUTOCR: u64 = 0x1c;
+/// `TRIGSEL[3:0]`, `TRIGPOL` and `TRIGEN`.
+const AUTOCR_MASK: u32 = 0x003f_0000;
+/// `TRIGSEL` and `TRIGPOL`: "can be written only when SPE = 0".
+const AUTOCR_SPE_LOCKED: u32 = 0x001f_0000;
 
 /// `COMM`: full duplex.
 const COMM_FULL: u32 = 0;
@@ -264,6 +314,8 @@ const IER_TXPIE: u32 = 1 << 1;
 const IER_DXPIE: u32 = 1 << 2;
 const IER_EOTIE: u32 = 1 << 3;
 const IER_MASK: u32 = 0x7ff;
+/// A U5's `IER`: no `TSERFIE` (RM0456 §68.8.5).
+const IER_MASK_U5: u32 = 0x3ff;
 
 /// `IFCR` bits 11:3, which clear the `SR` bits in the same places.
 const IFCR_MASK: u32 = 0xff8;
@@ -275,6 +327,42 @@ const I2SCFGR_MASK: u32 = 0x03ff_7fbf;
 
 /// "Nothing scheduled".
 const NO_EVENT: u64 = u64::MAX;
+
+/// Whose revision of the IP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Variant {
+    /// The STM32H742/743/753's (RM0433 §50). The default.
+    #[default]
+    H7,
+    /// The STM32U575/U585's (RM0456 §68): no `TSER`, `BPASS`, `RDIOM`/`RDIOP`,
+    /// `AUTOCR`, no I²S.
+    U5,
+}
+
+impl Variant {
+    /// Every spelling a machine file may write.
+    pub const NAMES: &'static [&'static str] = &["h7", "u5"];
+
+    /// The spelling a machine file writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Variant::H7 => "h7",
+            Variant::U5 => "u5",
+        }
+    }
+
+    /// The variant a machine file names, or `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Variant> {
+        match name {
+            "h7" => Some(Variant::H7),
+            "u5" => Some(Variant::U5),
+            _ => None,
+        }
+    }
+}
 
 /// The pin names a machine description wires.
 pub mod pin {
@@ -309,6 +397,8 @@ pub mod pin {
 struct State {
     /// The FIFO depth in bytes. Construction, not chip state.
     fifo: u8,
+    /// Whether this is the U5's revision. Construction, not chip state.
+    u5: bool,
     /// Domain ticks simulated.
     ticks: u64,
     cr1: u32,
@@ -321,6 +411,8 @@ struct State {
     crcpoly: u32,
     udrdr: u32,
     i2scfgr: u32,
+    /// `AUTOCR`, a U5 register (zero on an H7).
+    autocr: u32,
     tx_fifo: Vec<u32>,
     rx_fifo: Vec<u32>,
     /// Frames left in the current `TSIZE` session (`CTSIZE`).
@@ -353,9 +445,10 @@ struct State {
 }
 
 impl State {
-    fn new(fifo: u8) -> State {
+    fn new(fifo: u8, variant: Variant) -> State {
         State {
             fifo,
+            u5: variant == Variant::U5,
             ticks: 0,
             cr1: 0,
             cr2: 0,
@@ -366,6 +459,7 @@ impl State {
             crcpoly: CRCPOLY_RESET,
             udrdr: 0,
             i2scfgr: 0,
+            autocr: 0,
             tx_fifo: Vec::new(),
             rx_fifo: Vec::new(),
             ctsize: 0,
@@ -452,9 +546,40 @@ impl State {
         }
     }
 
-    /// Half an `SCK` period in domain ticks: the divisor is `2^(MBR + 1)`.
+    /// An `SCK` period in domain ticks: the divisor is `2^(MBR + 1)`, or one
+    /// with a U5's `BPASS`.
+    fn period(&self) -> u64 {
+        if self.cfg1 & CFG1_BPASS != 0 {
+            1
+        } else {
+            2u64 << ((self.cfg1 >> CFG1_MBR_SHIFT) & 7)
+        }
+    }
+
+    /// Half an `SCK` period in domain ticks, for the wired link's edges: never
+    /// less than one, so a bypassed bit takes two ticks there.
     fn half(&self) -> u64 {
-        1u64 << ((self.cfg1 >> CFG1_MBR_SHIFT) & 7)
+        (self.period() / 2).max(1)
+    }
+
+    /// Whether this is a U5's limited instance (SPI3, RM0456 Table 696).
+    fn limited(&self) -> bool {
+        self.u5 && !self.wide()
+    }
+
+    /// `TSIZE`'s width: ten bits on a U5's limited instance, sixteen otherwise.
+    fn tsize_mask(&self) -> u32 {
+        if self.limited() { 0x3ff } else { 0xffff }
+    }
+
+    /// `TSER`, an H7 field; a U5 has none.
+    fn tser(&self) -> u32 {
+        if self.u5 { 0 } else { self.cr2 >> 16 }
+    }
+
+    /// `IER`'s defined bits.
+    fn ier_mask(&self) -> u32 {
+        if self.u5 { IER_MASK_U5 } else { IER_MASK }
     }
 
     fn format(&self) -> Format {
@@ -472,7 +597,7 @@ impl State {
     /// The tick a transactional frame ends on.
     fn end_tick(&self) -> u64 {
         self.started
-            .saturating_add(u64::from(self.bits()) * 2 * self.half())
+            .saturating_add(u64::from(self.bits()) * self.period())
     }
 
     /// Frames the next `TXP` asks room for.
@@ -527,13 +652,19 @@ impl State {
         } else if self.bits() <= 16 {
             sr |= (self.rx_fifo.len().min(3) as u32) << SR_RXPLVL_SHIFT;
         }
+        if self.limited() {
+            // "CTSIZE[15:0] bits are not available in instances with limited
+            // set of features" (RM0456 §68.8.6).
+            return sr;
+        }
         sr | ((self.ctsize & 0xffff) << SR_CTSIZE_SHIFT)
     }
 
     /// The interrupt output.
     fn irq(&self) -> bool {
         let sr = self.sr();
-        sr & self.ier & IER_MASK != 0 || (self.ier & IER_EOTIE != 0 && sr & (SR_SUSP | SR_TXC) != 0)
+        sr & self.ier & self.ier_mask() != 0
+            || (self.ier & IER_EOTIE != 0 && sr & (SR_SUSP | SR_TXC) != 0)
     }
 
     /// The two DMA request levels, `(rx, tx)`.
@@ -620,6 +751,7 @@ struct Pins {
 struct Shared {
     state: Mutex<State>,
     fifo: u8,
+    variant: Variant,
     link: Link,
     bus: Option<Arc<SpiBus>>,
     cs: ChipSelect,
@@ -641,6 +773,7 @@ impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Shared");
         s.field("fifo", &self.fifo)
+            .field("variant", &self.variant)
             .field("link", &self.link)
             .field("cs", &self.cs);
         match self.state.try_lock() {
@@ -661,7 +794,9 @@ impl Stm32SpiH7 {
     /// * `cs` — the chip select on that bus the `NSS` output stands for
     ///   (default 0).
     /// * `fifo` — the FIFO depth in bytes, 16 (SPI1–3, frames to 32 bits) or 8
-    ///   (SPI4–6, frames to 16 bits). Default 16. RM0433 Table 422.
+    ///   (SPI4–6, frames to 16 bits). Default 16. RM0433 Table 422. On a U5,
+    ///   8 is the limited instance, SPI3 (RM0456 Table 696).
+    /// * `variant` — `"h7"` (default) or `"u5"`; see [`Variant`].
     ///
     /// # Errors
     ///
@@ -674,7 +809,15 @@ impl Stm32SpiH7 {
         let bus_name = r.optional_str("bus")?.map(String::from);
         let cs = r.or_range("cs", 0u64, 0..=(MAX_CHIP_SELECTS as u64 - 1))?;
         let fifo: u64 = r.or("fifo", 16)?;
+        let variant_name = r.or_str("variant", "h7")?.to_string();
         r.finish()?;
+        let variant = Variant::from_name(&variant_name).ok_or_else(|| Error::Config {
+            at: String::from(CLASS_NAME),
+            message: alloc::format!(
+                "`variant` is `{variant_name}`; it must be one of {:?}",
+                Variant::NAMES
+            ),
+        })?;
         let link = Link::from_name(&link_name).ok_or_else(|| Error::Config {
             at: String::from(CLASS_NAME),
             message: alloc::format!(
@@ -686,7 +829,8 @@ impl Stm32SpiH7 {
             return Err(Error::Config {
                 at: String::from(CLASS_NAME),
                 message: alloc::format!(
-                    "`fifo` is {fifo}; an H7 SPI has a 16-byte (SPI1-3) or an 8-byte (SPI4-6) FIFO"
+                    "`fifo` is {fifo}; an SPI of this IP has a 16-byte (H7 SPI1-3, U5 SPI1-2) or \
+                     an 8-byte (H7 SPI4-6, U5 SPI3) FIFO"
                 ),
             });
         }
@@ -703,11 +847,12 @@ impl Stm32SpiH7 {
             .as_deref()
             .map(|name| buses::attach(props, name))
             .transpose()?;
-        Ok(Stm32SpiH7::with_bus(
+        Ok(Stm32SpiH7::with_variant(
             link,
             bus,
             ChipSelect(cs as u8),
             fifo as u8,
+            variant,
         ))
     }
 
@@ -715,10 +860,23 @@ impl Stm32SpiH7 {
     /// (8 or 16; anything else is taken as 16).
     #[must_use]
     pub fn with_bus(link: Link, bus: Option<Arc<SpiBus>>, cs: ChipSelect, fifo: u8) -> Stm32SpiH7 {
+        Stm32SpiH7::with_variant(link, bus, cs, fifo, Variant::H7)
+    }
+
+    /// [`Stm32SpiH7::with_bus`] for a given [`Variant`].
+    #[must_use]
+    pub fn with_variant(
+        link: Link,
+        bus: Option<Arc<SpiBus>>,
+        cs: ChipSelect,
+        fifo: u8,
+        variant: Variant,
+    ) -> Stm32SpiH7 {
         let fifo = if fifo == 8 { 8 } else { 16 };
         let shared = Arc::new(Shared {
-            state: Mutex::with_rank(LockRank::DEVICE, State::new(fifo)),
+            state: Mutex::with_rank(LockRank::DEVICE, State::new(fifo, variant)),
             fifo,
+            variant,
             link,
             bus,
             cs,
@@ -976,9 +1134,7 @@ impl Shared {
         };
         state.tx = tx & mask;
         state.busy = true;
-        state.started = state
-            .ticks
-            .saturating_add(u64::from(gap) * 2 * state.half());
+        state.started = state.ticks.saturating_add(u64::from(gap) * state.period());
         state.edges = 0;
         state.shift_in = 0;
         if link == Link::Wired {
@@ -1004,7 +1160,7 @@ impl Shared {
         if !state.endless {
             state.ctsize = state.ctsize.saturating_sub(1);
             if state.ctsize == 0 {
-                let tser = state.cr2 >> 16;
+                let tser = state.tser();
                 if tser != 0 {
                     // §50.4.11 *Transaction handling*: TSER reloads TSIZE.
                     state.ctsize = tser;
@@ -1197,7 +1353,7 @@ impl Gated for Shared {
             *state = State {
                 ticks,
                 nss_in,
-                ..State::new(self.fifo)
+                ..State::new(self.fifo, self.variant)
             };
             self.publish(&state);
             release
@@ -1238,7 +1394,8 @@ impl RegisterBlock {
             SR => state.sr(),
             CRCPOLY => state.crcpoly & if narrow { 0xffff } else { u32::MAX },
             UDRDR => state.udrdr & if narrow { 0xffff } else { u32::MAX },
-            I2SCFGR => state.i2scfgr,
+            I2SCFGR if !state.u5 => state.i2scfgr,
+            AUTOCR if state.u5 => state.autocr,
             // Write-only, or (the CRC) not computed: see the module docs.
             IFCR | TXDR | TXCRC | RXCRC => 0,
             _ => 0,
@@ -1333,7 +1490,7 @@ impl RegisterBlock {
                     Shared::disable(&mut state, &mut out);
                 } else if !enabled && want {
                     state.ctsize = state.cr2 & 0xffff;
-                    state.total = (state.cr2 & 0xffff) + (state.cr2 >> 16);
+                    state.total = (state.cr2 & 0xffff) + state.tser();
                     state.accepted = 0;
                     state.first = true;
                     state.endless = state.ctsize == 0;
@@ -1347,7 +1504,7 @@ impl RegisterBlock {
                     if state.ctsize == 0 && state.cr2 & 0xffff != 0 {
                         // A new session after `EOT` without a re-enable.
                         state.ctsize = state.cr2 & 0xffff;
-                        state.total = state.ctsize + (state.cr2 >> 16);
+                        state.total = state.ctsize + state.tser();
                         state.accepted = 0;
                     }
                     state.endless = state.ctsize == 0;
@@ -1365,6 +1522,14 @@ impl RegisterBlock {
                         state.cr1 &= !CR1_CSTART;
                         state.flags |= SR_SUSP;
                     }
+                }
+            }
+            CR2 if state.u5 => {
+                // RM0456 §68.8.2: `TSIZE` alone, and "when these bits are
+                // changed by software, the SPI must be disabled".
+                if !enabled {
+                    state.cr2 = value & state.tsize_mask();
+                    state.ctsize = state.cr2;
                 }
             }
             CR2 => {
@@ -1390,19 +1555,27 @@ impl RegisterBlock {
                 if enabled {
                     state.cfg1 = (state.cfg1 & !dma) | (value & dma);
                 } else {
-                    let mut mask = CFG1_MASK;
+                    let mut mask = if state.u5 { CFG1_MASK_U5 } else { CFG1_MASK };
                     if narrow {
                         mask &= !(0x10 | (0x10 << CFG1_CRCSIZE_SHIFT));
                     }
                     state.cfg1 = value & mask;
+                    if state.limited() {
+                        // RM0456 §68.8.3: on the limited instance `DSIZE[2:0]`
+                        // and `CRCSIZE[2:0]` "are fixed to 1" and `FTHLV[3:2]`
+                        // is reserved.
+                        state.cfg1 = (state.cfg1 & !(0xc << CFG1_FTHLV_SHIFT))
+                            | 0x7
+                            | (0x7 << CFG1_CRCSIZE_SHIFT);
+                    }
                 }
             }
             CFG2 => {
                 if !enabled && state.cr1 & CR1_IOLOCK == 0 {
-                    state.cfg2 = value & CFG2_MASK;
+                    state.cfg2 = value & if state.u5 { CFG2_MASK_U5 } else { CFG2_MASK };
                 }
             }
-            IER => state.ier = value & IER_MASK,
+            IER => state.ier = value & state.ier_mask(),
             IFCR => state.flags &= !(value & IFCR_MASK),
             CRCPOLY if !enabled => {
                 state.crcpoly = value & if narrow { 0xffff } else { u32::MAX };
@@ -1410,7 +1583,11 @@ impl RegisterBlock {
             UDRDR if !enabled => {
                 state.udrdr = value & if narrow { 0xffff } else { u32::MAX };
             }
-            I2SCFGR if !enabled => state.i2scfgr = value & I2SCFGR_MASK,
+            I2SCFGR if !enabled && !state.u5 => state.i2scfgr = value & I2SCFGR_MASK,
+            AUTOCR if state.u5 => {
+                let locked = if enabled { AUTOCR_SPE_LOCKED } else { 0 };
+                state.autocr = (state.autocr & locked) | (value & AUTOCR_MASK & !locked);
+            }
             _ => {}
         }
         self.shared.publish(&state);
@@ -1559,7 +1736,7 @@ impl Device for Stm32SpiH7 {
             *state = State {
                 ticks,
                 nss_in,
-                ..State::new(self.shared.fifo)
+                ..State::new(self.shared.fifo, self.shared.variant)
             };
             self.shared.publish(&state);
             release
@@ -1583,7 +1760,12 @@ impl Device for Stm32SpiH7 {
             state.flags,
             state.crcpoly,
             state.udrdr,
-            state.i2scfgr,
+            // A U5 has no I2SCFGR and an H7 no AUTOCR: one slot serves both.
+            if state.u5 {
+                state.autocr
+            } else {
+                state.i2scfgr
+            },
         ] {
             w.write_u32(word)?;
         }
@@ -1610,7 +1792,7 @@ impl Device for Stm32SpiH7 {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
-        let mut state = State::new(self.shared.fifo);
+        let mut state = State::new(self.shared.fifo, self.shared.variant);
         state.ticks = r.read_u64()?;
         state.cr1 = r.read_u32()?;
         state.cr2 = r.read_u32()?;
@@ -1620,7 +1802,11 @@ impl Device for Stm32SpiH7 {
         state.flags = r.read_u32()?;
         state.crcpoly = r.read_u32()?;
         state.udrdr = r.read_u32()?;
-        state.i2scfgr = r.read_u32()?;
+        if state.u5 {
+            state.autocr = r.read_u32()? & AUTOCR_MASK;
+        } else {
+            state.i2scfgr = r.read_u32()?;
+        }
         for rx in [false, true] {
             let len = usize::from(r.read_u8()?).min(usize::from(self.shared.fifo));
             let mut fifo = Vec::with_capacity(len);
@@ -1758,7 +1944,8 @@ impl Instance for Stm32SpiH7 {}
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "STM32H7 SPI (RM0433 §50) as a master: CR1/CR2/CFG1/CFG2, 8- or 16-byte \
+    summary: "STM32H7 SPI (RM0433 §50), or the U5's by `variant` (RM0456 §68), as a master: \
+              CR1/CR2/CFG1/CFG2, 8- or 16-byte \
               FIFOs with packed TXDR/RXDR access, 4-to-32-bit frames, FTHLV packets and \
               TXP/RXP/DXP, TSIZE/TSER with EOT/TXTF/TSERF, CSTART/CSUSP/MASRX, hardware \
               NSS with SSOM/MIDI/MSSI, the mode fault, and the DMA request outputs",
@@ -1786,6 +1973,13 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Uint,
             required: false,
             summary: "FIFO bytes: 16 for SPI1-3 (32-bit frames), 8 for SPI4-6 (16-bit). Default 16",
+        },
+        PropertySpec {
+            name: "variant",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "`h7` (default, RM0433 §50) or `u5` (RM0456 §68: no TSER, BPASS, AUTOCR, \
+                      no I2S; `fifo = 8` is the limited SPI3)",
         },
     ],
     construct: |props| Ok(Box::new(Stm32SpiH7::new(props)?)),
@@ -1821,6 +2015,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
         .prop(PropSchema::new("fifo", ValueKind::Uint).range(8, 16))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(Variant::NAMES))
         .port(pin::SCK, PortDir::Out)
         .port(pin::MOSI, PortDir::Out)
         .port(pin::NSS, PortDir::Out)
