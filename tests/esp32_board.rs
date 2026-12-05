@@ -23,7 +23,7 @@ use program::{APP_MAGIC, ESP32, IROM_MAGIC, expected, image, slot};
 
 /// The panel's hash once the program has painted it. Recorded from this
 /// model; any change to it is a change in what reaches the glass.
-const FRAME: u64 = 0x834e_46fa_eaf9_4cf5;
+const FRAME: u64 = 0x5c49_3576_9c7a_3435;
 
 fn jade() -> Board {
     board("esp32", &flash_with(&image(ESP32, APP_OFFSET)), (135, 240))

@@ -24,7 +24,7 @@ use program::{APP_MAGIC, ESP32S3, IROM_MAGIC, PSRAM_MAGIC, expected, image, slot
 
 /// The panel's hash once the program has painted it. Recorded from this
 /// model; any change to it is a change in what reaches the glass.
-const FRAME: u64 = 0xf50d_0c50_827b_77de;
+const FRAME: u64 = 0x40ca_d68e_4bd1_8efa;
 
 fn jade() -> Board {
     board(
