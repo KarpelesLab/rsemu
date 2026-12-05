@@ -1546,6 +1546,8 @@ fn install_capture(
     rsemu::host::display::mac::capture::install(options)?;
     #[cfg(feature = "dev-rcar")]
     rsemu::host::display::rcar::capture::install(options)?;
+    #[cfg(feature = "dev-bcm2835")]
+    rsemu::host::display::bcm2835::capture::install(options)?;
     // The pointer. Unconditional for the same reason a display is: the
     // interception constructs the same device from the same properties and
     // keeps an `Arc`, so whether a frontend is listening cannot change what was
@@ -1689,6 +1691,12 @@ fn take_scanout(
     // frame is `(HCR + 1) x (VCR + 1)` dots of it.
     #[cfg(feature = "dev-rcar")]
     if let Some(s) = rsemu::host::display::rcar::capture::take(hosts, machine) {
+        return Some(Box::new(s));
+    }
+    // A BCM2835's framebuffer needs the machine for its frame clock's rate:
+    // one tick of the mailbox's domain is one frame.
+    #[cfg(feature = "dev-bcm2835")]
+    if let Some(s) = rsemu::host::display::bcm2835::capture::take(hosts, machine) {
         return Some(Box::new(s));
     }
     // Last, because it is the generic one: a board with a console's own video
