@@ -1413,11 +1413,12 @@ fn an_l4_snapshot_round_trips_and_comes_back_onto_the_bus() {
     );
 }
 #[test]
-fn a_variant_is_f4_unless_a_board_says_l4_or_h7() {
+fn a_variant_is_f4_unless_a_board_says_l4_h7_or_u5() {
     assert_eq!(Variant::from_name("l4"), Some(Variant::L4));
     assert_eq!(Variant::from_name("f4"), Some(Variant::F4));
     assert_eq!(Variant::from_name("h7"), Some(Variant::H7));
-    assert_eq!(Variant::from_name("u5"), None);
+    assert_eq!(Variant::from_name("u5"), Some(Variant::U5));
+    assert_eq!(Variant::from_name("g4"), None);
     assert_eq!(Variant::default(), Variant::F4);
     assert_eq!(gadget().controller.core().variant(), Variant::F4);
     assert_eq!(l4().controller.core().variant(), Variant::L4);
@@ -2005,4 +2006,115 @@ fn an_h7_snapshot_round_trips_its_own_registers() {
         .load("dwc2", CLASS_NAME, STATE_VERSION, &Migrations::new())
         .expect("the chunk is there");
     assert!(g.controller.load(&mut chunk.reader()).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// The STM32U575/U585 OTG_FS core (`variant = "u5"`, RM0456 Rev 7 §72)
+// ---------------------------------------------------------------------------
+
+/// A U585's OTG_FS as a board builds it: `variant = "u5"` and nothing else.
+fn u5() -> Fixture {
+    let controller = Dwc2Controller::new(&Props::new().with("bus", "usb").with("variant", "u5"))
+        .expect("a u5 core");
+    let bus = Arc::clone(controller.core().bus());
+    let region = controller.region("").expect("the register block");
+    let ops = match region.kind() {
+        RegionKind::Io(ops) => Arc::clone(ops),
+        other => panic!("expected an io region, got {other:?}"),
+    };
+    Fixture {
+        controller,
+        bus,
+        ops,
+    }
+}
+
+#[test]
+fn a_u5_comes_out_of_reset_with_rm0456s_values() {
+    let g = u5();
+    assert_eq!(g.controller.core().variant(), Variant::U5);
+    assert_eq!(
+        g.read(CID),
+        0x0000_3000,
+        "§72.15.16: reset value 0x0000 3000"
+    );
+    assert_eq!(
+        g.read(GUSBCFG),
+        0x0000_1440,
+        "§72.15.4: 0b0X00 0000 0000 0000 0001 0100 0100 0000"
+    );
+    assert_eq!(g.read(GRSTCTL), RSTCTL_AHBIDL, "§72.15.5: 0x8000 0000");
+    assert_eq!(g.read(GCCFG) & 0xffff_0000, 0, "§72.15.15: 0x0000 XXXX");
+    assert_eq!(g.read(GLPMCFG), 0, "§72.15.17");
+    assert_eq!(g.read(HPTXFSIZ), 0x0200_0400, "§72.15.18");
+    for x in 0..5u32 {
+        assert_eq!(
+            g.read(DIEPTXF_BASE + 4 * u64::from(x)),
+            0x0200_0400 + 0x200 * x,
+            "§72.15.19: DIEPTXF{}",
+            x + 1
+        );
+    }
+}
+
+#[test]
+fn a_u5_has_six_endpoints_twelve_channels_curmod_and_glpmcfg() {
+    let g = u5();
+    g.write(GUSBCFG, 0x0000_1440 | USBCFG_FDMOD);
+    g.write(diep(5), 64 | EPCTL_USBAEP);
+    assert_eq!(g.read(diep(5)) & 0x7ff, 64, "EP5 is the sixth (Table 749)");
+    g.write(diep(6), 64 | EPCTL_USBAEP);
+    assert_eq!(g.read(diep(6)), 0, "and there is no seventh");
+    assert_eq!(
+        g.read(GOTGCTL) & OTGCTL_H7_CURMOD,
+        0,
+        "§72.15.1: device mode"
+    );
+    g.write(GUSBCFG, 0x0000_1440 | USBCFG_FHMOD);
+    assert_ne!(g.read(GOTGCTL) & OTGCTL_H7_CURMOD, 0, "CURMOD: host mode");
+    g.write(hcchar(11) + 0x0c, 0x7ff);
+    assert_eq!(
+        g.read(hcchar(11) + 0x0c),
+        0x7ff,
+        "channel 11 is the twelfth"
+    );
+    g.write(GCCFG, 0xffff_ffff);
+    assert_eq!(
+        g.read(GCCFG),
+        0x003f_0000,
+        "RM0351's GCCFG layout (§72.15.15)"
+    );
+    g.write(GLPMCFG, 0xffff_ffff);
+    assert_eq!(
+        g.read(GLPMCFG),
+        0x10fe_1fff,
+        "§72.15.17: the control bits only"
+    );
+    // PHYSEL is the FS core's fixed one, as on the L4; no DMAEN either.
+    g.write(GAHBCFG, AHBCFG_DMAEN);
+    assert_eq!(g.read(GAHBCFG), 0);
+}
+
+#[test]
+fn a_u5_device_connects_on_its_b_session_override() {
+    let g = u5();
+    g.write(GRSTCTL, RSTCTL_CSRST);
+    g.write(GCCFG, CCFG_L4_PWRDWN);
+    g.write(GUSBCFG, 0x0000_1440 | USBCFG_FDMOD);
+    g.write(DCTL, 0);
+    assert!(!g.bus.connected(ROOT_PORT), "no B-session yet");
+    g.write(GOTGCTL, OTGCTL_BVALOEN | OTGCTL_BVALOVAL);
+    assert!(g.bus.connected(ROOT_PORT));
+}
+
+#[test]
+fn a_u5_snapshot_round_trips_its_glpmcfg() {
+    let g = u5();
+    g.write(GLPMCFG, 0x1000_0001);
+    g.write(GCCFG, CCFG_L4_PWRDWN);
+    let bytes = snapshot(&g);
+    let restored = u5();
+    restore(&restored, &bytes);
+    assert_eq!(snapshot(&restored), bytes, "the state hash");
+    assert_eq!(restored.read(GLPMCFG), 0x1000_0001);
 }

@@ -183,6 +183,8 @@
 //! unchanged, and `variant = "f4"` — the default — is this file as it was.
 //! `variant = "h7"` is the STM32H742/743/753's OTG_HS core as **RM0433 Rev 9
 //! §57** describes it: the L4's behaviour plus what [`Variant::H7`] lists.
+//! `variant = "u5"` is the STM32U575/U585's OTG_FS as **RM0456 Rev 7 §72**
+//! describes it: the L4's again, plus what [`Variant::U5`] lists.
 //!
 //! # The clock gate
 //!
@@ -874,6 +876,25 @@ pub enum Variant {
     /// bidirectional endpoints (including EP0): 9"), which are the `h7`
     /// defaults of `channels`, `endpoints` and `fifo`.
     H7,
+    /// The STM32U575/U585's OTG_FS, from **RM0456 Rev 7 §72**. `GCCFG` is
+    /// RM0351's bit for bit (§72.15.15: `VBDEN` 21, `SDEN`, `PDEN`, `DCDEN`,
+    /// `BCDEN`, `PWRDWN` 16, the detector results at 3:0), as are
+    /// `GUSBCFG`'s reset value (§72.15.4, `0x0000_1440`), `HPTXFSIZ`'s
+    /// (§72.15.18, `0x0200_0400`), the five `DIEPTXFx` (§72.15.19) and the
+    /// B-session override in `GOTGCTL`, so it is [`Variant::L4`] in every
+    /// respect listed there, and differs in these:
+    ///
+    /// * **`GOTGCTL.CURMOD`** (bit 21, §72.15.1: "Current mode of operation
+    ///   … 1: Host mode") reads one in host mode, as on the H7.
+    /// * **`GLPMCFG`** is at `0x54` (§72.15.17, the H7's layout) and stores
+    ///   its control bits; no LPM transaction is modelled.
+    /// * **`CID` resets to `0x0000_3000`** (§72.15.16) when the board does not
+    ///   set `cid`.
+    ///
+    /// The counts default to the part's (§72.3, Table 749): 12 host channels,
+    /// 6 bidirectional endpoints including EP0, and 320 words (1.25 KiB) of
+    /// FIFO RAM.
+    U5,
 }
 
 impl Variant {
@@ -884,6 +905,7 @@ impl Variant {
             "f4" => Some(Variant::F4),
             "l4" => Some(Variant::L4),
             "h7" => Some(Variant::H7),
+            "u5" => Some(Variant::U5),
             _ => None,
         }
     }
@@ -892,7 +914,13 @@ impl Variant {
     /// session-sensing `GCCFG` and soft-reset rules are RM0351 §47's:
     /// [`Variant::L4`] or [`Variant::H7`].
     const fn senses_sessions(self) -> bool {
-        matches!(self, Variant::L4 | Variant::H7)
+        matches!(self, Variant::L4 | Variant::H7 | Variant::U5)
+    }
+
+    /// Whether `GOTGCTL.CURMOD` and `GLPMCFG` exist: [`Variant::H7`] and
+    /// [`Variant::U5`].
+    const fn has_curmod_and_lpm(self) -> bool {
+        matches!(self, Variant::H7 | Variant::U5)
     }
 }
 
@@ -1146,7 +1174,7 @@ impl State {
     /// The documented reset state of `variant`'s block.
     fn reset_for(params: Params, variant: Variant) -> State {
         let mut state = State::reset(params);
-        if variant == Variant::L4 {
+        if matches!(variant, Variant::L4 | Variant::U5) {
             state.gusbcfg = USBCFG_RESET_VALUE_L4;
             // RM0351 §47.15.20: "Reset value: 0x0200 0400".
             state.hptxfsiz = 0x0200_0400;
@@ -1473,7 +1501,7 @@ impl Dwc2 {
     fn phy_powered(&self, state: &State) -> bool {
         match self.variant {
             Variant::F4 => true,
-            Variant::L4 | Variant::H7 => state.gccfg & CCFG_L4_PWRDWN != 0,
+            Variant::L4 | Variant::H7 | Variant::U5 => state.gccfg & CCFG_L4_PWRDWN != 0,
         }
     }
 
@@ -1487,7 +1515,7 @@ impl Dwc2 {
     fn b_session_valid(&self, state: &State) -> bool {
         match self.variant {
             Variant::F4 => true,
-            Variant::L4 | Variant::H7 => {
+            Variant::L4 | Variant::H7 | Variant::U5 => {
                 if state.gotgctl & OTGCTL_BVALOEN != 0 {
                     state.gotgctl & OTGCTL_BVALOVAL != 0
                 } else {
@@ -2262,7 +2290,7 @@ impl Dwc2 {
                         value |= OTGCTL_BSVLD;
                     }
                 }
-                if self.variant == Variant::H7 && Dwc2::host_mode(&state) {
+                if self.variant.has_curmod_and_lpm() && Dwc2::host_mode(&state) {
                     value |= OTGCTL_H7_CURMOD;
                 }
                 value
@@ -2319,7 +2347,7 @@ impl Dwc2 {
             }
             GCCFG => state.gccfg,
             CID => state.cid,
-            GLPMCFG if self.variant == Variant::H7 => state.glpmcfg,
+            GLPMCFG if self.variant.has_curmod_and_lpm() => state.glpmcfg,
             GDFIFOCFG if self.variant == Variant::H7 => state.gdfifocfg,
             HPTXFSIZ => state.hptxfsiz,
             HCFG => {
@@ -2508,7 +2536,7 @@ impl Dwc2 {
             GNPTXFSIZ => state.gnptxfsiz = value,
             GCCFG => match self.variant {
                 Variant::F4 => state.gccfg = value,
-                Variant::L4 | Variant::H7 => {
+                Variant::L4 | Variant::H7 | Variant::U5 => {
                     state.gccfg = value & CCFG_L4_WRITABLE;
                     // `PWRDWN` and `VBDEN` both decide whether the device half
                     // is on the bus.
@@ -2516,7 +2544,7 @@ impl Dwc2 {
                 }
             },
             CID => state.cid = value,
-            GLPMCFG if self.variant == Variant::H7 => {
+            GLPMCFG if self.variant.has_curmod_and_lpm() => {
                 state.glpmcfg = value & LPMCFG_WRITABLE_H7;
             }
             GDFIFOCFG if self.variant == Variant::H7 => state.gdfifocfg = value,
@@ -2574,14 +2602,14 @@ impl Dwc2 {
     fn otgctl_writable(&self) -> u32 {
         match self.variant {
             Variant::F4 => OTGCTL_WRITABLE,
-            Variant::L4 | Variant::H7 => OTGCTL_WRITABLE_L4,
+            Variant::L4 | Variant::H7 | Variant::U5 => OTGCTL_WRITABLE_L4,
         }
     }
 
     /// `GAHBCFG`'s writable bits on this variant.
     fn ahbcfg_writable(&self) -> u32 {
         match self.variant {
-            Variant::F4 | Variant::L4 => AHBCFG_WRITABLE,
+            Variant::F4 | Variant::L4 | Variant::U5 => AHBCFG_WRITABLE,
             Variant::H7 => AHBCFG_WRITABLE | AHBCFG_DMAEN,
         }
     }
@@ -2589,7 +2617,7 @@ impl Dwc2 {
     /// `GUSBCFG`'s writable bits on this variant.
     fn usbcfg_writable(&self) -> u32 {
         match self.variant {
-            Variant::F4 | Variant::L4 => USBCFG_WRITABLE,
+            Variant::F4 | Variant::L4 | Variant::U5 => USBCFG_WRITABLE,
             Variant::H7 => USBCFG_WRITABLE_H7,
         }
     }
@@ -2601,7 +2629,7 @@ impl Dwc2 {
     fn after_session_write(&self) -> After {
         match self.variant {
             Variant::F4 => After::Nothing,
-            Variant::L4 | Variant::H7 => After::Gadget,
+            Variant::L4 | Variant::H7 | Variant::U5 => After::Gadget,
         }
     }
 
@@ -2769,6 +2797,10 @@ impl Dwc2 {
             w.write_u32(state.glpmcfg)?;
             w.write_u32(state.gdfifocfg)?;
         }
+        // A U5's one, likewise.
+        if self.variant == Variant::U5 {
+            w.write_u32(state.glpmcfg)?;
+        }
         Ok(())
     }
 
@@ -2858,6 +2890,14 @@ impl Dwc2 {
                 )));
             }
         }
+        if self.variant == Variant::U5 {
+            restored.glpmcfg = r.read_u32()?;
+            if restored.glpmcfg & !LPMCFG_WRITABLE_H7 != 0 {
+                return Err(Error::State(String::from(
+                    "usb.dwc2: a GLPMCFG with bits no write sets",
+                )));
+            }
+        }
 
         {
             let mut state = self.state.lock();
@@ -2911,9 +2951,10 @@ impl Dwc2Controller {
     ///   behind a high-speed PHY.
     /// * `cid` — what the vendor's user-ID register reads. Defaults to zero,
     ///   because the value belongs to the part rather than to the core — except
-    ///   on `h7`, the one variant that is a single part: `0x0000_2300`.
-    /// * `variant` — whose instance of the core: `"f4"` (default), `"l4"` or
-    ///   `"h7"`. See [`Variant`].
+    ///   on `h7` and `u5`, the variants that are single parts: `0x0000_2300`
+    ///   and `0x0000_3000`.
+    /// * `variant` — whose instance of the core: `"f4"` (default), `"l4"`,
+    ///   `"h7"` or `"u5"`. See [`Variant`].
     ///
     /// # Errors
     ///
@@ -2928,8 +2969,8 @@ impl Dwc2Controller {
             return Err(Error::Config {
                 at: String::from(CLASS_NAME),
                 message: alloc::format!(
-                    "`variant` is whose instance of the core this is, so it is `f4`, `l4` or \
-                     `h7`, not `{name}`"
+                    "`variant` is whose instance of the core this is, so it is `f4`, `l4`, \
+                     `h7` or `u5`, not `{name}`"
                 ),
             });
         };
@@ -2937,6 +2978,9 @@ impl Dwc2Controller {
         // `CID` 0x2300 (RM0433 §57.2, §57.14.16).
         let (channels, endpoints, fifo, cid) = match variant {
             Variant::H7 => (16u64, 9u64, 1024u64, 0x2300u64),
+            // The U5's OTG_FS: 12 channels, 6 endpoints, 1.25 KiB and `CID`
+            // 0x3000 (RM0456 §72.3 Table 749, §72.15.16).
+            Variant::U5 => (12, 6, 320, 0x3000),
             Variant::F4 | Variant::L4 => (8, 4, 320, 0),
         };
         let channels = r.or_range("channels", channels, 1..=MAX_CHANNELS as u64)?;
@@ -3266,8 +3310,8 @@ static DWC2_PROPERTIES: &[PropertySpec] = &[
         name: "variant",
         kind: ValueKind::Str,
         required: false,
-        summary: "whose instance of the core: `f4` (default, RM0090), `l4` (RM0351) or `h7` \
-                  (RM0433 §57, the OTG_HS core)",
+        summary: "whose instance of the core: `f4` (default, RM0090), `l4` (RM0351), `h7` \
+                  (RM0433 §57, the OTG_HS core) or `u5` (RM0456 §72)",
     },
 ];
 
@@ -3328,7 +3372,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("phyclock", ValueKind::Uint).range(1, u64::from(u32::MAX)))
         .prop(PropSchema::new("speed", ValueKind::Str).values(&["full", "high"]))
         .prop(PropSchema::new("cid", ValueKind::Uint).range(0, u64::from(u32::MAX)))
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "h7"]))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "h7", "u5"]))
         .port(pin::IRQ, PortDir::Out)
         .port(gate::ENABLE_PIN, PortDir::In)
         .port(gate::RESET_PIN, PortDir::In)

@@ -426,7 +426,7 @@ impl DeviceState {
     /// The documented reset state of `variant`'s block.
     pub(super) fn reset_for(variant: Variant) -> DeviceState {
         let mut dev = DeviceState::reset();
-        if variant == Variant::L4 {
+        if matches!(variant, Variant::L4 | Variant::U5) {
             // RM0351 §47.15.21: "Reset value: Block 1: 0x0200 0400 … Block 2:
             // 0x0200 0600 … Block 3: 0x0200 0800 … Block 4: 0x0200 0A00 …
             // Block 5: 0x0200 0C00" — each FIFO starts where the one before
@@ -1051,7 +1051,7 @@ pub(super) fn load<'a, S: Source<'a> + ?Sized>(r: &mut S, variant: Variant) -> R
         // Before version 4 the variant decided: an F4 moved at every `DCFG`
         // write and an L4 at the next endpoint-zero `IN`, which is what
         // `status_due` clear and set reproduce exactly.
-        STATUS_DUE_FROM_V3 => variant == Variant::L4,
+        STATUS_DUE_FROM_V3 => matches!(variant, Variant::L4 | Variant::U5),
         other => {
             return Err(Error::State(alloc::format!(
                 "usb.dwc2: a pending status stage of {other}, not a flag"
