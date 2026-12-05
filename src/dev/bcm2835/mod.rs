@@ -1,0 +1,74 @@
+//! Broadcom BCM2835 on-chip peripherals: the SoC of the Raspberry Pi Zero.
+//!
+//! The BCM2835 is a VideoCore IV media processor with an ARM1176JZF-S beside
+//! it. The ARM sees the peripherals at physical `0x20000000`; Broadcom's
+//! document gives every address as the VideoCore *bus* address, `0x7e000000`
+//! upwards, and a DMA engine is programmed with bus addresses too. So each
+//! module here names its registers by their offset in the block, and the
+//! machine file (`machines/raspi0.machine`) places the block at the ARM
+//! physical address — bus address minus `0x5e000000`.
+//!
+//! | Module | Class | Covers |
+//! | --- | --- | --- |
+//! | [`intc`] | `bcm2835.intc` | the ARM interrupt controller: 64 GPU and 8 ARM sources, the shortcut bits, one FIQ source |
+//! | [`systimer`] | `bcm2835.systimer` | the System Timer: a 64-bit 1 MHz counter and four compare channels, lazily advanced |
+//! | [`armtimer`] | `bcm2835.armtimer` | the ARM Timer: an SP804-style down-counter on the APB clock with a pre-divider and a free-running counter |
+//! | [`gpio`] | `bcm2835.gpio` | GPIO: 54 pins, function select, output latch, event detection, the pull sequence |
+//!
+//! # Sources
+//!
+//! Broadcom, *BCM2835 ARM Peripherals* (2012), cited by chapter in each file,
+//! and the public errata list maintained alongside it; the Raspberry Pi
+//! Foundation's public documentation of the boot process, `config.txt`, and
+//! the mailbox property interface. No Linux driver, firmware, boot loader or
+//! emulator source of any licence was consulted (`ROADMAP.md` §1).
+
+use alloc::vec::Vec;
+
+use crate::core::error::Result;
+use crate::machine::validate::ClassSchema;
+
+pub mod armtimer;
+pub mod gpio;
+pub mod intc;
+pub mod systimer;
+
+pub use armtimer::ArmTimer;
+pub use gpio::Gpio;
+pub use intc::Intc;
+pub use systimer::SysTimer;
+
+/// Add every class here to a registry.
+///
+/// # Errors
+///
+/// If something already claimed one of the names.
+pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+    armtimer::register(registry)?;
+    gpio::register(registry)?;
+    intc::register(registry)?;
+    systimer::register(registry)
+}
+
+/// Bind every class here into the machine graph.
+///
+/// # Errors
+///
+/// If one of the names is already bound.
+pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+    armtimer::bind(bindings)?;
+    gpio::bind(bindings)?;
+    intc::bind(bindings)?;
+    systimer::bind(bindings)
+}
+
+/// Every class's validator schema.
+#[must_use]
+pub fn schemas() -> Vec<ClassSchema> {
+    alloc::vec![
+        armtimer::schema(),
+        gpio::schema(),
+        intc::schema(),
+        systimer::schema(),
+    ]
+}
