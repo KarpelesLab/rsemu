@@ -511,6 +511,7 @@ unsafe extern "C" fn flush_thunk<H: IrHost + FastMem>(raw: *mut c_void, lo: u64,
                 prev: earlier,
                 last: mark,
                 after: u64::from(after),
+                count: u64::from(count),
             });
             return 0;
         }

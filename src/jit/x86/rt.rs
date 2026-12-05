@@ -655,6 +655,7 @@ unsafe extern "sysv64" fn flush_thunk<H: IrHost + FastMem>(
                 prev: earlier,
                 last: mark,
                 after: u64::from(after),
+                count: u64::from(count),
             });
             return 0;
         }

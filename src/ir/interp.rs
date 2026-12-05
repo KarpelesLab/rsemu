@@ -133,6 +133,7 @@ use alloc::vec::Vec;
 /// nothing but charges around them. See [`IrHost::headroom`] for when one is
 /// used and what a host promises by accepting it.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Stretch<'a> {
     /// The ticks charged ahead of [`Stretch::last`], summed.
     pub before: u64,
@@ -144,6 +145,11 @@ pub struct Stretch<'a> {
     pub last: &'a InsnStart,
     /// The ticks charged after [`Stretch::last`], summed.
     pub after: u64,
+    /// How many boundaries the stretch passes, [`Stretch::last`] among them:
+    /// at least one. A host whose boundaries keep nothing but the last two
+    /// needs no more than that; one that counts its boundaries — a core
+    /// whose every instruction closes a step of its own — needs this too.
+    pub count: u64,
 }
 
 /// Everything the IR cannot do for itself.
@@ -318,6 +324,18 @@ pub trait IrHost {
     ///   boundaries**, and reads no tick count but the one current when the
     ///   *last* of a run is announced. So a run of boundaries with only
     ///   charges between them may be announced as its last two.
+    ///
+    /// A host may also answer **less** than its distance to `spent` — never
+    /// more. A backend compares the headroom with what a stretch needs and
+    /// nothing else, so an understated one only ever sends a stretch to the
+    /// event loop that could have been taken whole; it is how a host says a
+    /// stretch past some point would be one it cannot take in one call
+    /// (`cpu::arm::v7m`'s, whose every instruction closes a step of its own,
+    /// bounds it by where SysTick would wrap). And a host whose boundaries
+    /// keep more than the last two — that one closes a step at every
+    /// boundary — owes the third promise only for its own
+    /// [`IrHost::stretch`], which it then overrides, reading
+    /// [`Stretch::count`].
     ///
     /// All four engines in `cpu/` satisfy these by construction — a tick
     /// counter that only adds, and a boundary record that is one or two PCs —
