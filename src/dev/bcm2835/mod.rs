@@ -24,6 +24,8 @@
 //! | [`pm`] | `bcm2835.pm` | the power manager's watchdog, which resets the board, and the reset status it keeps |
 //! | [`cm`] | `bcm2835.cm` | the clock manager: password-guarded control/divisor registers with the BUSY handshake |
 //! | [`rng`] | `bcm2835.rng` | the hardware RNG: a seeded, reproducible stream |
+//! | [`boot`] | `bcm2835.boot` | the firmware's hand-off: kernel, device tree, command line and `config.txt` off the SD card's FAT partition, and the stub that enters the kernel |
+//! | [`fat`] | — | a read-only FAT12/16/32 reader for the boot partition (no class) |
 //!
 //! # Sources
 //!
@@ -40,10 +42,12 @@ use crate::machine::validate::ClassSchema;
 
 pub mod armtimer;
 pub mod aux;
+pub mod boot;
 pub mod bsc;
 pub mod cm;
 pub mod dma;
 pub mod emmc;
+pub mod fat;
 pub mod gpio;
 pub mod intc;
 pub mod mbox;
@@ -55,6 +59,7 @@ pub mod systimer;
 
 pub use armtimer::ArmTimer;
 pub use aux::Aux;
+pub use boot::Boot;
 pub use bsc::Bsc;
 pub use cm::Cm;
 pub use dma::Dma;
@@ -76,6 +81,7 @@ pub use systimer::SysTimer;
 pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     armtimer::register(registry)?;
     aux::register(registry)?;
+    boot::register(registry)?;
     bsc::register(registry)?;
     cm::register(registry)?;
     dma::register(registry)?;
@@ -98,6 +104,7 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     armtimer::bind(bindings)?;
     aux::bind(bindings)?;
+    boot::bind(bindings)?;
     bsc::bind(bindings)?;
     cm::bind(bindings)?;
     dma::bind(bindings)?;
@@ -118,6 +125,7 @@ pub fn schemas() -> Vec<ClassSchema> {
     alloc::vec![
         armtimer::schema(),
         aux::schema(),
+        boot::schema(),
         bsc::schema(),
         cm::schema(),
         dma::schema(),
