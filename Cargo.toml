@@ -305,6 +305,7 @@ full = [
     "dev-stm32-usbfs",
     "dev-stm32-hash",
     "dev-stm32-cryp",
+    "dev-stm32-saes",
     "dev-stm32-flash",
     "dev-stm32-rtc",
     "dev-stm32-tamp",
@@ -2929,6 +2930,23 @@ dev-stm32-hash = []
 # `no_std + alloc`, no `unsafe`. Pulls `purecrypto` -- permitted -- for the AES
 # and DES block primitives; the chaining is the peripheral's and lives here.
 dev-stm32-cryp = ["dep:purecrypto"]
+
+# The STM32U5 secure AES coprocessor (src/dev/stm32/saes.rs): one class,
+# `st.saes`, which Trezor's Safe 5 firmware polls for CCF. AES-128/256 in ECB
+# and CBC with the Mode 2 key preparation, the DATATYPE swaps, the four-word
+# DINR/DOUTR phases with RDERR/WRERR, IER/ISR/ICR, IPRST, and the key sources
+# of RM0456 S50.4.12: the registers (written in order or KEIF), the DHUK, the
+# boot hardware key from an `st.tamp` it links (over the published
+# DeviceSecrets cell), their XOR and the test key; KEYPROT and the hardware
+# keys' security-context check; wrapped and shared keys unwrapped straight into
+# the key registers; erasure on a confirmed tamper; level DMA requests for
+# GPDMA1 lines 103/104. The RHUK is drawn from the board's `seed` and the DHUK
+# is SHA-256 of it and the documented context -- ST publishes neither, so the
+# model keeps what firmware can observe. Written from ST RM0456 S50 and CMSIS
+# stm32u585xx.h (Apache-2.0), tested against FIPS 197 and SP 800-38A. No
+# emulator, HAL or TF-M source was consulted (ROADMAP.md S1). `no_std +
+# alloc`, no `unsafe`. Pulls `purecrypto` -- permitted -- for AES and SHA-256.
+dev-stm32-saes = ["dep:purecrypto"]
 
 # The STM32 embedded flash interface (src/dev/stm32/flash.rs): the controller
 # at 0x4002_3C00 on an F4 and 0x4002_2000 on an L4, and **the array behind

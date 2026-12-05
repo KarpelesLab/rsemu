@@ -40,6 +40,7 @@
 //! | [`crc`] | `st.crc` | the CRC calculation unit, fixed on an F4 and programmable from the F0/F3/F7/L4 on |
 //! | [`usbfs`] | `st.usbfs` | the USB full-speed **device** peripheral (the STM32F0x2 and STM32WB `USB` block), on the USB bus |
 //! | [`hash`] | `st.hash` | the hash processor: SHA-1/MD5 (plus SHA-224/256 on `v2`), HMAC, and the `CSR` context swap |
+//! | [`saes`] | `st.saes` | the U5's secure AES coprocessor: ECB/CBC, the DHUK, BHK and test keys, key protection, wrapped keys (RM0456 §50) |
 //! | [`cryp`] | `st.cryp` | the CRYP processor: AES ECB/CBC/CTR/GCM/GMAC/CCM with key preparation, DES/TDES ECB/CBC, FIFOs, DMA and the GCM/CCM context swap (RM0433 §35) |
 //! | [`iwdg`] | `st.iwdg` | the independent watchdog: a down-counter on the LSI that resets the board |
 //! | [`wwdg`] | `st.wwdg` | the window watchdog, which also resets the board when a kick comes *early* |
@@ -202,6 +203,10 @@ pub mod hash;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-cryp")))]
 pub mod cryp;
 
+#[cfg(feature = "dev-stm32-saes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-saes")))]
+pub mod saes;
+
 #[cfg(feature = "dev-stm32-flash")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-flash")))]
 pub mod flash;
@@ -363,6 +368,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     hash::register(registry)?;
     #[cfg(feature = "dev-stm32-cryp")]
     cryp::register(registry)?;
+    #[cfg(feature = "dev-stm32-saes")]
+    saes::register(registry)?;
     #[cfg(feature = "dev-stm32-flash")]
     flash::register(registry)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
@@ -464,6 +471,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     hash::bind(bindings)?;
     #[cfg(feature = "dev-stm32-cryp")]
     cryp::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-saes")]
+    saes::bind(bindings)?;
     #[cfg(feature = "dev-stm32-flash")]
     flash::bind(bindings)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
@@ -564,6 +573,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(hash::schema());
     #[cfg(feature = "dev-stm32-cryp")]
     out.push(cryp::schema());
+    #[cfg(feature = "dev-stm32-saes")]
+    out.push(saes::schema());
     #[cfg(feature = "dev-stm32-flash")]
     out.push(flash::schema());
     #[cfg(feature = "dev-stm32-flash-h7")]
