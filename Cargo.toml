@@ -3705,8 +3705,11 @@ machine-rp2350a-riscv = [
 # Sources: the K210 datasheet and the Kendryte standalone SDK's Apache-2.0
 # register headers. `no_std + alloc`, no `unsafe`, no dependencies. Needs
 # `bus-spi` and `bus-i2c` because the SPI and I2C controllers are masters on
-# those buses, and the DVP's SCCB is an I2C master too.
-dev-k210 = ["bus-spi", "bus-i2c"]
+# those buses, and the DVP's SCCB is an I2C master too. The I2C
+# controller is the DW_apb_i2c core the RP2350 shares (src/dev/dw_apb_i2c.rs,
+# compiled for either chip); `dev-uart-ns16550` is the 16550 core UART1-3
+# wrap rather than copy.
+dev-k210 = ["bus-spi", "bus-i2c", "dev-uart-ns16550"]
 
 # The Kendryte K210 board (machines/k210.machine): two RV64GC harts with the
 # privileged specification 1.9.1 the chip implements (`part = "k210"`: `sptbr`
