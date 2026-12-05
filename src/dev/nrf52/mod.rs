@@ -12,6 +12,8 @@
 //! | [`gpio`] | `nrf.gpio` | GPIO P0/P1 and GPIOTE: pin configuration, SENSE/LATCH/DETECT, eight task and event channels, a wire per pin |
 //! | [`ppi`] | `nrf.ppi` | the Programmable Peripheral Interconnect: 32 channels, forks, groups, the 12 pre-programmed channels |
 //! | [`absent`] | `nrf.absent` | a block not modelled: reads zero, ignores writes |
+//! | [`radio`] | `nrf.radio` | the 2.4 GHz RADIO at packet level: state machine, shortcuts, bit-rate timing, TIFS, EasyDMA, CRC, device address match |
+//! | [`air`] | — | the RADIO's door to the embedder: packets out, packets in through the record/replay seam |
 //! | [`ccm`] | `nrf.ccm` | CCM and AAR on ID 15: Bluetooth LE AES-CCM packets, resolvable-address resolution |
 //! | [`ecb`] | `nrf.ecb` | AES-128 ECB by EasyDMA |
 //! | [`egu`] | `nrf.egu` | EGU0–5 / SWI0–5: sixteen trigger tasks and their events |
@@ -25,7 +27,7 @@
 //! | [`timer`] | `nrf.timer` | TIMER0–4: timer and counter modes, prescaler, bit modes, compare/capture, shortcuts |
 //! | [`wdt`] | `nrf.wdt` | the watchdog: reload requests, `TIMEOUT`, the chip reset |
 //!
-//! Not here: the RADIO, the analogue blocks, NFCT, I2S, PDM, PWM, QDEC, MWU, and on the
+//! Not here: the analogue blocks, NFCT, I2S, PDM, PWM, QDEC, MWU, and on the
 //! nRF52840 USBD, QSPI and CryptoCell; boards map them as `nrf.absent`.
 //! `docs/platforms/nrf52.md` has the account.
 //!
@@ -40,7 +42,7 @@
 //!   opened — for register offsets, reset values and interrupt numbers. None
 //!   of its code is reproduced.
 //!
-//! * For [`ccm`]: the **nRF52840 Product
+//! * For [`radio`], [`air`] and [`ccm`]: the **nRF52840 Product
 //!   Specification** v1.1 (§6.20, §6.4, §6.2) and the MDK's `nrf52.svd` and
 //!   `nrf52840.svd` as shipped in **nrfx 2.0.0** (BSD-3-Clause, © Nordic
 //!   Semiconductor ASA); the **Bluetooth Core Specification** v5.4 for the
@@ -90,6 +92,7 @@ macro_rules! glue {
     };
 }
 
+pub mod air;
 pub mod periph;
 
 /// Declare the class modules and the three aggregators over them. One name
@@ -138,6 +141,7 @@ classes! {
     nvmc,
     power,
     ppi,
+    radio,
     rng,
     rtc,
     serial,

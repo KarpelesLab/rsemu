@@ -179,6 +179,13 @@ impl<'a> Ctx<'a> {
         self.hub.common.lock().inten
     }
 
+    /// `SHORTS` as it stands, for a block whose behaviour depends on which
+    /// shortcuts are set beyond running them (the RADIO's TIFS).
+    #[must_use]
+    pub fn shorts(&self) -> u32 {
+        self.hub.common.lock().shorts
+    }
+
     /// Drive output `line` (an index into [`Peripheral::outputs`]) to `level`
     /// once the call is over.
     pub fn drive(&mut self, line: u32, level: Level) {
@@ -416,6 +423,21 @@ impl<P: Peripheral> Shared<P> {
         let mut ctx = Ctx::new(&self.hub);
         f(&self.p, &mut ctx);
         self.settle(ctx);
+    }
+
+    /// Run `f` as an input that arrives from outside the address space — a
+    /// host door delivering at a scheduling round's boundary: the block is
+    /// brought up to the present first, exactly as for a guest access, so
+    /// `f` sees the instant the input arrives at, and the scheduler is told
+    /// of the block's next event afterwards.
+    pub fn input(&self, f: impl FnOnce(&P, &mut Ctx<'_>)) {
+        if P::LAZY {
+            self.hub.lazy.sync(self.published_tick());
+        }
+        self.run(f);
+        if P::LAZY {
+            self.hub.lazy.settle(self.published_next());
+        }
     }
 
     /// Publish where the peripheral stands and its next event, for the
