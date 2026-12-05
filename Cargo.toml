@@ -259,6 +259,7 @@ full = [
     "dev-keypad-matrix",
     "dev-stm32-sdmmc",
     "dev-stm32-sdio",
+    "dev-stm32-dcmi",
     "dev-flash-spinor",
     "dev-psram-qspi",
     "bus-i2c",
@@ -2120,6 +2121,20 @@ dev-stm32-sdmmc = ["dev-sd-card"]
 # consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-sdio = ["dev-sd-card"]
 
+# The STM32 camera interface (src/dev/stm32/dcmi.rs, `st.dcmi`): the F2/F4
+# block of RM0090 S15 and, with `variant = "f7"`, the F7/H7 one of
+# RM0385/RM0433 with its byte and line select. CR/SR/RIS/IER/MIS/ICR, embedded
+# (BT.656, ESCR/ESUR) or hardware sync with both polarities, 8/10/12/14-bit
+# packing, the crop window, JPEG mode, snapshot and continuous capture with
+# FCRC, the eight-word FIFO with its overrun, and the FRAME/OVR/ERR/VSYNC/LINE
+# interrupts, on a clock domain that *is* the pixel clock (lazily advanced).
+# Frames come from a `camera.sensor` (`dev-camera`, implied) through a named DVP
+# port. The `dma` request output is served on demand by `st.dma`
+# (`dev-stm32-dma`, not implied: the CPU path works without one). Written from
+# ST RM0090, RM0385 and RM0433; no emulator source was consulted (ROADMAP.md
+# S1). `no_std + alloc`, no `unsafe`, no dependencies.
+dev-stm32-dcmi = ["dev-stm32", "dev-camera"]
+
 # Serial NOR flash (src/dev/flash/spinor.rs): a Winbond **W25Q**-class SPI part
 # -- the chip on the back of nearly every board with an SoC on the front. The
 # JEDEC id (9Fh), read (03h), fast read (0Bh) and the dual/quad forms, page
@@ -3153,6 +3168,9 @@ machine-stm32f407 = [
     # drives a DMA request line: `sdio.dma -> dma2.req3`. It brings `dev-sd-card`
     # with it, because a controller with nothing to talk to is a register model.
     "dev-stm32-sdio",
+    # The DCMI (`st.dcmi`) on AHB2, with no sensor fitted; it brings
+    # `dev-camera`, so a board adding a `camera.sensor` needs nothing more.
+    "dev-stm32-dcmi",
     "dev-stm32-exti",
     "dev-stm32-crc",
     "dev-stm32-wdg",
@@ -3206,6 +3224,8 @@ machine-stm32f427 = [
     # SPI1-SPI6 (`stm32.spi`, the F4 block), placed with nothing on their pins.
     "dev-stm32-spi",
     "dev-stm32-sdio",
+    # The DCMI, with no sensor fitted; it brings `dev-camera`.
+    "dev-stm32-dcmi",
     "dev-stm32-exti",
     "dev-stm32-crc",
     "dev-stm32-wdg",

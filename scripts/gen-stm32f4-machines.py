@@ -102,8 +102,9 @@ HEADER = """\
 #   on the part; they are not here either. I2C1 is placed with nothing on
 #   its bus yet — a touch controller is a board's to add.
 #
-# What is still absent: SAI1, the ADCs, the DAC, CAN, Ethernet, DCMI, the
-# F429's LTDC, and the CRYP/HASH an F437 would have. GPIOF–K's pins reach
+# What is still absent: SAI1, the ADCs, the DAC, CAN, Ethernet, the F429's
+# LTDC, and the CRYP/HASH an F437 would have. The DCMI is the F407 board's,
+# with no sensor fitted. GPIOF–K's pins reach
 # no EXTI line: the LQFP100 bonds none of them (SYSCFG keeps `ports = 8`), so
 # a board on a bigger package wires the ones it has. `SYSCFG` is the F407's
 # block: `MEMRMP`'s `FB_MODE` and `SWP_FMC` read back zero and swap nothing.
@@ -284,12 +285,12 @@ EDITS = [
         "  # of this file. Then CRC, RCC, and the two DMA controllers.\n",
     ),
     (
-        "  # (`dma`). The ADC, DAC, SPI, USART, I²C, DCMI, CRYP and HASH rows are absent\n"
-        "  # because those models drive nothing yet, not because the table omits them;\n",
-        "  # (`dma`) — and the SPI and U(S)ART rows, which are at the end of this file\n"
-        "  # with the blocks they belong to. The ADC, DAC, I²C, DCMI, CRYP and HASH\n"
-        "  # rows are absent because those models drive nothing yet, not because the\n"
-        "  # table omits them;\n",
+        "  # `st.dcmi` (`dma`). The ADC, DAC, SPI, USART, I²C, CRYP and HASH rows are\n"
+        "  # absent because those models drive nothing yet, not because the table omits them;\n",
+        "  # `st.dcmi` (`dma`) — and the SPI and U(S)ART rows, which are at the end of\n"
+        "  # this file with the blocks they belong to. The ADC, DAC, I²C, CRYP and\n"
+        "  # HASH rows are absent because those models drive nothing yet, not because\n"
+        "  # the table omits them;\n",
     ),
 ]
 

@@ -142,6 +142,7 @@ features! {
     "dev-keypad-matrix",
     "dev-stm32-sdmmc",
     "dev-stm32-sdio",
+    "dev-stm32-dcmi",
     "dev-flash-spinor",
     "dev-psram-qspi",
     "bus-i2c",

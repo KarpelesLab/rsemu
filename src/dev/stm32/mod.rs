@@ -15,6 +15,7 @@
 //! | [`usart`] | `st.usart` | a USART/UART on the character-device seam, in both the F4 and the F7/H7 register layouts |
 //! | [`sdmmc`] | `stm32.sdmmc` | the H7 family's SDMMC host controller, its FIFO and its internal DMA |
 //! | [`sdio`] | `stm32.sdio` | the F2/F4/F7 SDIO and the L1/L4 SDMMC1: the older block, its thirty-two-word FIFO and an **external** DMA request |
+//! | [`dcmi`] | `st.dcmi` | the camera interface of the F2/F4/F7/H7: hardware or embedded sync, 8–14-bit packing, crop, JPEG, its FIFO and a DMA request, fed by a `camera.sensor` |
 //! | [`spi`] | `stm32.spi` | an SPI master and slave in either generation by `variant`: RM0090 §28's F4 block, or RM0351 §42's with its FIFO and programmable `DS` |
 //! | [`spi_h7`] | `stm32.spi-h7` | the STM32H7's SPI (RM0433 §50), a different IP: `CFG1`/`CFG2`, byte FIFOs with packed `TXDR`/`RXDR`, `TSIZE`/`EOT`, 4-to-32-bit frames |
 //! | [`gpdma`] | `st.gpdma` | the U5's GPDMA1: sixteen channels, linked lists, packing, 2D addressing on 12–15, and a TrustZone state per channel (RM0456 §17) |
@@ -102,6 +103,10 @@ pub mod sdmmc;
 #[cfg(feature = "dev-stm32-sdio")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-sdio")))]
 pub mod sdio;
+
+#[cfg(feature = "dev-stm32-dcmi")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dcmi")))]
+pub mod dcmi;
 
 #[cfg(feature = "dev-stm32-dma")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dma")))]
@@ -313,6 +318,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     sdmmc::register(registry)?;
     #[cfg(feature = "dev-stm32-sdio")]
     sdio::register(registry)?;
+    #[cfg(feature = "dev-stm32-dcmi")]
+    dcmi::register(registry)?;
     #[cfg(feature = "dev-stm32-i2c")]
     i2c::register(registry)?;
     #[cfg(feature = "dev-stm32-i2c-v2")]
@@ -410,6 +417,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     sdmmc::bind(bindings)?;
     #[cfg(feature = "dev-stm32-sdio")]
     sdio::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-dcmi")]
+    dcmi::bind(bindings)?;
     #[cfg(feature = "dev-stm32-i2c")]
     i2c::bind(bindings)?;
     #[cfg(feature = "dev-stm32-i2c-v2")]
@@ -508,6 +517,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.extend([sdmmc::schema()]);
     #[cfg(feature = "dev-stm32-sdio")]
     out.extend([sdio::schema()]);
+    #[cfg(feature = "dev-stm32-dcmi")]
+    out.push(dcmi::schema());
     #[cfg(feature = "dev-stm32-i2c")]
     out.extend([i2c::schema()]);
     #[cfg(feature = "dev-stm32-i2c-v2")]

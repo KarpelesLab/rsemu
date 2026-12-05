@@ -1479,7 +1479,10 @@ impl Shared {
 /// cache of what the drivers last said, the resolved level is what the latch
 /// in [`Shared`] holds, and a load is followed by the machine re-announcing
 /// every net.
-#[cfg_attr(not(feature = "dev-stm32-spi"), allow(dead_code))] // only stm32.spi claims on-demand service today
+#[cfg_attr(
+    not(any(feature = "dev-stm32-spi", feature = "dev-stm32-dcmi")),
+    allow(dead_code)
+)] // only stm32.spi and st.dcmi claim on-demand service today
 #[derive(Debug)]
 pub(crate) struct RequestPin {
     shared: Arc<Shared>,
@@ -1492,7 +1495,10 @@ pub(crate) struct RequestPin {
     claimed: Mutex<Vec<WireId>>,
 }
 
-#[cfg_attr(not(feature = "dev-stm32-spi"), allow(dead_code))] // only stm32.spi claims on-demand service today
+#[cfg_attr(
+    not(any(feature = "dev-stm32-spi", feature = "dev-stm32-dcmi")),
+    allow(dead_code)
+)] // only stm32.spi and st.dcmi claim on-demand service today
 impl RequestPin {
     /// The driver `src` asks for its request to be served **at the instant
     /// it says so** ([`OnDemand::serve`]), rather than in the controller's
@@ -1525,13 +1531,19 @@ impl RequestPin {
 /// A driver's way of saying "my request is up, serve it now" to the
 /// controller on the other end of a request line it was granted
 /// ([`RequestPin::serve_on_demand`]).
-#[cfg_attr(not(feature = "dev-stm32-spi"), allow(dead_code))] // only stm32.spi claims on-demand service today
+#[cfg_attr(
+    not(any(feature = "dev-stm32-spi", feature = "dev-stm32-dcmi")),
+    allow(dead_code)
+)] // only stm32.spi and st.dcmi claim on-demand service today
 #[derive(Debug, Clone)]
 pub(crate) struct OnDemand {
     shared: Weak<Shared>,
 }
 
-#[cfg_attr(not(feature = "dev-stm32-spi"), allow(dead_code))] // only stm32.spi claims on-demand service today
+#[cfg_attr(
+    not(any(feature = "dev-stm32-spi", feature = "dev-stm32-dcmi")),
+    allow(dead_code)
+)] // only stm32.spi and st.dcmi claim on-demand service today
 impl OnDemand {
     /// Serve every request standing on a unit served on demand. Call with no
     /// lock held, after the line has been driven.
