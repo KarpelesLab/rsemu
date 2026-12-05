@@ -3,8 +3,11 @@
 Two boards, `nrf52832` and `nrf52840`: Nordic's Cortex-M4F Bluetooth parts,
 as on the nRF52 DK (PCA10040) and the nRF52840 DK (PCA10056). They exist for
 wallets whose Bluetooth co-processor is an nRF52 talking to the main MCU over
-a UART or SPI (issue #72). The RADIO is not modelled yet, so they run
-everything an nRF52 application does except talk over the air.
+a UART or SPI (issue #72). The RADIO is modelled at packet level: what the
+board transmits reaches the embedder, and what the embedder puts on the air —
+through the record/replay seam — the board receives, timed at the bit rate.
+Nothing RF is modelled, and the bridge to a real host's Bluetooth stack is the
+embedder's.
 
 ```
 rsemu run nrf52832 --media firmware=app.bin
@@ -29,6 +32,13 @@ UARTE0 is the console.
   interrupt numbers and the FICR's enumerations and factory calibration words
   came from there. No code from it is reproduced.
 * FIPS-197 for the AES the ECB block runs (through `purecrypto`).
+* For the RADIO, CCM and AAR: the **nRF52840 Product Specification** v1.1
+  (§6.20 RADIO, §6.4 CCM, §6.2 AAR) and the MDK's `nrf52.svd` and
+  `nrf52840.svd` as shipped in **nrfx 2.0.0** (BSD-3-Clause, the same terms).
+  The **Bluetooth Core Specification** v5.4 for the CCM nonce and block
+  formats (Vol 6 Part E §2), the encryption sample data the CCM is tested
+  against (Vol 6 Part C §1), and the `ah` function the AAR computes (Vol 3
+  Part H §2.2.2).
 
 No emulator source of any licence was consulted (`ROADMAP.md` §1).
 
@@ -76,19 +86,25 @@ with its next compare, character or timeout as its next event; nothing polls.
 | `nrf.temp` | TEMP | A fixed die temperature (`celsius`, default 25). |
 | `nrf.egu` | EGU0–5 / SWI0–5 | Sixteen trigger tasks and their events. |
 | `nrf.serial` | UARTE/UART, SPIM, SPIS, TWIM | One class per shared ID, `ENABLE` picks the peripheral. UART(E) timed per character on a character port; SPIM and TWIM run a transaction inside its task on an SPI or I²C bus; SPIS is a slave with the semaphore. |
+| `nrf.radio` | RADIO (ID 1) | Packet level: the PS's state machine and `STATE`, the shortcuts, `MODE` sampled at `TXEN`/`RXEN`, ramp-up 140 µs (40 µs fast), `tTXDIS` 6/4 µs, 1 or 2 Mbit/s bit timing, `PCNF0`/`PCNF1` packing with `MAXLEN` truncation and `PDUSTAT`, logical addresses, the CRC of `CRCCNF`/`CRCPOLY`/`CRCINIT`, TIFS enforced through `END_DISABLE` + `DISABLED_TXEN`/`RXEN`, device address match, RSSI. Packets go to and come from an air door (`air = "radio"`). |
+| `nrf.ccm` | CCM + AAR (ID 15) | `ENABLE` picks: the CCM reads the PS's data structure (key, 39-bit counter, direction, IV) at `KSGEN` and encrypts or decrypts a packet at `CRYPT` as Bluetooth LE's AES-CCM, with `MICSTATUS`; the AAR resolves the address at `ADDRPTR + 3` against `NIRK` IRKs. Both inside the task. |
 | `nrf.absent` | everything else | Reads zero, ignores writes. |
 
 ## Not here
 
-* **The RADIO.** Item 3 of #72 — packet-level BLE advertising and connections
-  to an emulated host — is not done. `0x40001000` is an `nrf.absent`, so a
-  stack that waits for `EVENTS_READY` waits forever; the pre-programmed PPI
-  channels that name it write into nothing.
-* **CCM and AAR** (ID 15). The PS's CCM data structure (key, packet counter,
-  direction and IV, and their byte order) could not be checked against the
-  Product Specification while this was written, and a guessed layout that
-  encrypts plausibly but differently from the part is worse than an absent
-  block. ECB, which the SoftDevice and the BLE stacks also use, is modelled.
+* **RF.** No noise, collisions, sensitivity, modulation or whitening of the
+  bits (both ends of a packet-level link are taken to whiten alike; what the
+  transmitter was set to is reported). The long-range and IEEE 802.15.4
+  modes are timed as 1 Mbit/s and their events (`PHYEND`, `CCA*`, `ED*`,
+  `FRAMESTART`, `RATEBOOST`, `MHRMATCH`) are never generated; the bit counter
+  (`BCMATCH`) is not modelled.
+* **Byte orders the PS does not state.** The CCM's `KEY` and the AAR's IRKs
+  are fed to AES most significant byte first, as the ECB's key is — the order
+  under which the Core Specification's sample data comes out. The PS's tables
+  do not say; the counter and IV orders, which they do, are as tabulated.
+* **CCM timing.** `KSGEN` and `CRYPT` finish inside the task, not in the PS's
+  `tkgen`; the radio reads and writes a packet whole at `ADDRESS`, which keeps
+  the PS's on-the-fly orderings (`READY` → `KSGEN`, `ADDRESS` → `CRYPT`).
 * SAADC, COMP/LPCOMP, QDEC, PWM, PDM, I2S, NFCT, MWU; on the 52840 USBD, QSPI
   and CryptoCell. All `nrf.absent`.
 * The legacy SPI and TWI masters and TWIS; with one enabled, a serial instance
@@ -104,6 +120,34 @@ with its next compare, character or timeout as its next event; nothing polls.
   through the PPI and a GPIOTE task while the core sits in `WFI`; UARTE0
   receives four bytes into RAM by EasyDMA and echoes them; the FICR and P1 are
   where each part has them.
+* `tests/nrf52_radio.rs`, on both boards: an image sends an ADV_IND on
+  channel 37 from a TIMER compare through the PPI, and the air door sees the
+  exact PDU with its first and last bits at the ticks the PS's timing gives,
+  checked against the TIMER's captures of `READY` and `END` and an absolute
+  instant; a connection-style exchange transmits, turns around through the
+  shortcuts and hears the peer's packet — posted through the record/replay
+  seam — starting exactly TIFS after its own last bit, with `CRCSTATUS` set;
+  the exchange recorded and replayed reaches the same state hash.
 * Every class has a snapshot round-trip test and the unit tests beside it,
-  including the RNG's reproducibility from its seed and FIPS-197's AES vector
-  through ECB.
+  including the RNG's reproducibility from its seed, FIPS-197's AES vector
+  through ECB, and the Bluetooth Core Specification's encryption sample data
+  through the CCM, both ways.
+
+## The air
+
+`nrf.radio` opens a host object of kind `nrf-radio` under the name its `air`
+property gives (`"radio"` on both boards). The embedder opens the same name
+(`rsemu::dev::nrf52::air::open`) and:
+
+* collects each transmitted packet — carrier, access address, PDU bytes, CRC,
+  first and last bit in 16 MHz ticks — with `Air::poll`/`Air::drain`, and
+  each reception with `Air::heard`;
+* puts packets on the air by posting `Injection::encode` payloads to
+  `air::channel(name)` on the machine's `Recorder`. They are delivered at a
+  round boundary and wait on the air until the radio listens on their
+  frequency, rate and address; a receiver already listening hears one at
+  once.
+
+A peer that must answer within the 150 µs turnaround runs the machine at a
+scheduler quantum shorter than that, since it can only post between rounds.
+`src/dev/nrf52/air.rs` has the payload format and the argument.
