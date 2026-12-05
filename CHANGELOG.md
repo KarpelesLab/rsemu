@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.26](https://github.com/KarpelesLab/rsemu/compare/v0.0.25...v0.0.26) - 2026-12-05
+
+### Added
+
+- *(ir)* pure helper calls, which jit::x86 compiles as ordinary calls
+- *(sched)* a read-change tick that bounds an idle skip and ends no round
+- *(sched)* tell a lazy device when its crystal is crowded
+- *(wire)* let a driver ask who is listening on its net
+- *(machine)* the v7-M translated engines on the STM32L4 boards, held to the interpreter
+- *(cpu-arm)* lift ARMv7-M Thumb-2 into the IR, with the interpreter as its host
+- *(machine)* the RADIO and CCM/AAR on the nRF52 boards
+- *(dev-nrf52)* the RADIO at packet level, with an air door for the embedder
+- *(dev-nrf52)* CCM and AAR on instance 15
+- *(dev-ds28c36)* keep the part between runs through a `drive`
+
+### Fixed
+
+- *(jit)* give the aarch64 context the helper fields the x86 one gained
+- *(cpu-arm)* ask for batched v7-M runs only where a host backend takes them
+- *(dev-stm32-dma)* allow the on-demand service as dead code without stm32.spi
+- *(cpu-arm)* gate the lift's TLB size and verify import by what uses them
+- *(cpu-arm)* decode a fixed-point VCVT with more fraction bits than bits as no instruction
+- *(cpu-arm)* charge a long multiply an IT block skips its one cycle, not two
+- *(dev-stm32-dma)* serve a wired SPI's requests the instant they rise
+- *(dev-stm32-spi)* restore a wired frame without handing its parts an edge
+- *(dev-atecc)* WriteConfig and DeriveKey as DS20005927A Tables 2-8 and 2-9 have them
+- *(dev-ds28c36)* let Generate ECC Key Pair run again before the lockdown
+
+### Other
+
+- *(jit)* let a v7-M loop that is one block go round without a call
+- *(cpu-arm)* keep the v7-M engine's per-run and per-entry paths out of calls
+- *(cpu-arm)* owe the v7-M steps' epilogues across runs and pay once
+- *(cpu-arm)* time v7m_dispatch's run_budget door alone with --no-step
+- *(cpu-arm)* lift the v7-M DSP extension and SSAT/USAT, with Q and GE slots
+- *(cpu-arm)* lift the v7-M floating-point conversions
+- *(cpu-arm)* lift the v7-M floating-point arithmetic as pure helper calls
+- *(cpu-arm)* S0-S31 and FPSCR as v7-M lift slots, with the FP moves and transfers
+- *(cpu-arm)* the v7-M FP and DSP arithmetic as functions of register values
+- *(jit)* fill the software TLB through a filter's pass-through, so v7-M RAM is inline behind the firewall
+- *(cpu-arm)* measure and hold the v7-M engines with the firewall in the core's path
+- *(jit)* lower div and rem in the x86 backend, so v7-M divides stay in native blocks
+- *(cpu-arm)* keep the v7-M registers in a slot array generated code reads in place
+- *(cpu-arm)* serve plain RAM from v7-M generated code through a software TLB
+- *(dev-stm32-rng)* a word is an event only while CR.IE is set
+- *(bench)* a Mk3-like SSD1306 redraw by DMA on stm32l496
+- *(dev-stm32-spi)* one scheduler event per frame on a wired link
+- *(bus-spi)* let a wired master clock its parts a frame at a time
+- *(cpu-arm)* close a run of v7-M instruction boundaries with one epilogue
+- *(dev-stm32-firewall)* publish what the filters let through untouched
+- *(space)* let a filter region publish where accesses pass straight through
+- *(dev-atecc)* a short block reads no byte of the next slot, and a write is bound to its WriteKey
+
 ## [0.0.25](https://github.com/KarpelesLab/rsemu/compare/v0.0.24...v0.0.25) - 2026-12-05
 
 ### Added
