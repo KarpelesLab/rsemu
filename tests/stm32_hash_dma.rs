@@ -28,7 +28,28 @@
 //! box. A CPU-fed run of the same message on each board is the regression for
 //! the path that never involved a request.
 
-#![cfg(feature = "cpu-arm-v7m")]
+#![cfg(all(
+    feature = "cpu-arm-v7m",
+    any(
+        all(
+            feature = "dev-stm32-hash",
+            feature = "dev-stm32-rng",
+            feature = "dev-stm32-dma"
+        ),
+        all(feature = "machine-stm32u585", feature = "dev-stm32-gpdma")
+    )
+))]
+// With only one of the two boards built, the other's helpers go unused.
+#![cfg_attr(
+    not(all(
+        feature = "dev-stm32-hash",
+        feature = "dev-stm32-rng",
+        feature = "dev-stm32-dma",
+        feature = "machine-stm32u585",
+        feature = "dev-stm32-gpdma"
+    )),
+    allow(dead_code)
+)]
 
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::space::MemAttrs;

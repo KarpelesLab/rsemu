@@ -41,6 +41,9 @@ use crate::core::error::Result;
 use crate::machine::validate::ClassSchema;
 
 pub mod armtimer;
+// `aux` is a reserved device name on Windows, so the file cannot be called
+// `aux.rs` (a checkout there fails); the module keeps its name.
+#[path = "auxiliary.rs"]
 pub mod aux;
 pub mod boot;
 pub mod bsc;
