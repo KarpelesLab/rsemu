@@ -92,6 +92,29 @@
 //! `DCAL` the FIFO is empty, so a `while (SR & BUSY)` loop exits on its first
 //! read.
 //!
+//! # The DMA request
+//!
+//! With `CR.DMAE` set the `dma` output is high, **full FIFO included**. The
+//! write that makes the core take a held block is the seventeenth — RM0090
+//! §25.3.3: `HASH_DIN` and the sixteen-word FIFO "form a FIFO of a 17-word
+//! length", and a block's processing starts once its last word is in and the
+//! next one arrives; RM0456 §51.4.4 says the same of the U5 — so a request
+//! that fell at sixteen words would wait for a word only the DMA it had just
+//! stopped could write, and a DMA-fed digest longer than one block would hang
+//! after its first sixty-four bytes (issue #148). On the part the request
+//! drops while a block is being compressed (`BUSY` in RM0456 §51.6.6's sense)
+//! and during the final digest; both take no virtual time here, so the line
+//! simply follows `DMAE`. `DINIS` keeps its own meaning, and so does this
+//! model's `BUSY` (a complete block not yet taken), which is **not** what
+//! gates the request.
+//!
+//! Not modelled: the DMA's "last data" signal. With `MDMAT` clear the part
+//! sets `DCAL` itself and clears `DMAE` when the controller transfers the
+//! message's last word (RM0090 §25.3.3 and the `DMAE` note in §25.4.1; RM0456
+//! §51.4.5 and §51.6.1). No controller here tells a peripheral which beat is
+//! its last, so the guest's own `DCAL` ends the message, as it does on the
+//! part with `MDMAT` set.
+//!
 //! # The context block
 //!
 //! `CSR0..CSR53` is fifty-four words the reference manual declines to break
@@ -200,7 +223,8 @@ const REGISTER_BYTES: u64 = 0x330;
 pub mod pin {
     /// The interrupt request, shared with the RNG on an F4's vector 80.
     pub const IRQ: &str = "irq";
-    /// The DMA request: high while `DMAE` is set and `DIN` has room.
+    /// The DMA request: high while `DMAE` is set, a full FIFO included —
+    /// the module note on the DMA request says why.
     pub const DMA: &str = "dma";
 }
 
@@ -805,8 +829,12 @@ impl State {
         (self.dinis() && self.imr & IMR_DINIE != 0) || (self.dcis && self.imr & IMR_DCIE != 0)
     }
 
-    fn dma_request(&self) -> bool {
-        self.cr & CR_DMAE != 0 && self.dinis()
+    /// The module note on the DMA request: `DIN` takes a seventeenth word,
+    /// and that word is what starts the held block, so the request stays up
+    /// at sixteen. Compression and the final digest cost no virtual time, so
+    /// nothing else lowers it.
+    const fn dma_request(&self) -> bool {
+        self.cr & CR_DMAE != 0
     }
 
     /// RM0090 §25.3.3: reverse the word's units, then feed it MSB first.

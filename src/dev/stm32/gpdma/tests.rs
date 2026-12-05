@@ -236,6 +236,50 @@ fn a_hardware_request_paces_the_channel() {
 }
 
 #[test]
+fn a_request_raised_through_a_wire_latches_without_the_state_lock() {
+    // A pin's `set_level` runs inside the wire's delivery, under the wire's
+    // lock, so the edge latch cannot take the `DEVICE`-ranked state lock:
+    // `core::sync`'s rank check panics on exactly that (#148, a hash
+    // processor raising its request from its own `DIN` write).
+    let (d, _space, ram) = board(false);
+    fill(&ram, 0x100, &[9, 8, 7, 6]);
+    program(&d, 3, TR1_SINC | TR1_DINC, 4, 0x100, 0x200, NSU);
+    wr(&d, ch(3, TR2), 89, NSU);
+    wr(&d, ch(3, CR), CR_EN, NSU);
+    let ids = WireIdAllocator::new();
+    let id = ids.alloc();
+    let pin = Device::sink(&d, "req89", &[id]).expect("a request pin");
+    let wire = Wire::builder()
+        .source(id)
+        .sink(Arc::clone(&pin.sink), pin.line)
+        .build_shared();
+    let source = WireSource::new(wire, id);
+    source.set(Level::High);
+    source.set(Level::Low);
+    assert_eq!(d.pump(4), 1, "the pulse was latched");
+
+    // And the latch is state: it survives a snapshot.
+    source.set(Level::High);
+    source.set(Level::Low);
+    let mut shape = MachineShape::new();
+    shape.add_device("gpdma1", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("gpdma1", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&d, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let (other, _s, _r) = board(false);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("gpdma1", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&other, &mut chunk.reader()).unwrap();
+    assert_eq!(other.shared.pending_word(), 1u128 << 89);
+    assert_eq!(d.shared.pending_word(), 1u128 << 89);
+}
+
+#[test]
 fn a_secure_channel_is_invisible_to_the_non_secure_world() {
     let (d, space, ram) = board(true);
     // Only a Secure privileged agent allocates a channel.

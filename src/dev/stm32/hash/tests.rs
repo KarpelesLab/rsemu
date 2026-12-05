@@ -679,12 +679,113 @@ fn dmae_sets_dmas_and_asks_a_controller_for_service() {
     assert!(probe.high.load(Ordering::Relaxed));
     assert!(d.dma_requesting());
 
-    // A full FIFO drops the request without touching `DMAS`.
+    // A full FIFO keeps it up: the seventeenth word is what starts the held
+    // block (RM0090 §25.3.3), and only the controller can write it (#148).
     for _ in 0..FIFO_WORDS {
         poke(&d, R_DIN, 0);
     }
-    assert!(!probe.high.load(Ordering::Relaxed));
+    assert!(probe.high.load(Ordering::Relaxed), "up at sixteen words");
     assert_eq!(peek(&d, R_SR) & SR_DMAS, SR_DMAS);
+    poke(&d, R_DIN, 0);
+    assert_eq!((peek(&d, R_CR) >> CR_NBW_SHIFT) & 0xf, 1, "the block went");
+    assert!(probe.high.load(Ordering::Relaxed));
+
+    // `DMAE` is what lowers it.
+    poke(&d, R_CR, peek(&d, R_CR) & !CR_DMAE);
+    assert!(!probe.high.load(Ordering::Relaxed));
+    assert!(!d.dma_requesting());
+}
+
+/// A controller that moves a word whenever the line is up, as `st.dma` and
+/// `st.gpdma` do, until `words` run out. Returns how many it moved.
+fn serve(d: &Hash, words: &[u32]) -> usize {
+    let mut moved = 0;
+    for w in words {
+        if !d.dma_requesting() {
+            break;
+        }
+        poke(d, R_DIN, *w);
+        moved += 1;
+    }
+    moved
+}
+
+/// The words a byte-buffer DMA source reads for `msg`, little-endian.
+fn le_words(msg: &[u8]) -> Vec<u32> {
+    msg.chunks(4)
+        .map(|c| {
+            let mut w = [0u8; 4];
+            w[..c.len()].copy_from_slice(c);
+            u32::from_le_bytes(w)
+        })
+        .collect()
+}
+
+#[test]
+fn a_dma_fed_digest_runs_past_its_first_block_on_every_variant() {
+    // Two hundred bytes: fifty words, three whole blocks and two words, so
+    // the request has to survive three sixteen-word stops (#148).
+    let msg = alloc::vec![b'a'; 200];
+    let words = le_words(&msg);
+    let cases = [
+        (
+            Variant::F4,
+            Algo::Sha1,
+            "e61cfffe0d9195a525fc6cf06ca2d77119c24a40",
+        ),
+        (
+            Variant::V2,
+            Algo::Sha256,
+            "c2a908d98f5df987ade41b5fce213067efbcc21ef2240212a41e54b5e7c28ae5",
+        ),
+        (
+            Variant::U5,
+            Algo::Sha256,
+            "c2a908d98f5df987ade41b5fce213067efbcc21ef2240212a41e54b5e7c28ae5",
+        ),
+    ];
+    for (variant, algo, want) in cases {
+        let d = Hash::build(variant);
+        let mut cr = CR_INIT | CR_DMAE | (2 << CR_DATATYPE_SHIFT);
+        cr |= match variant {
+            Variant::U5 => algo.bits() << CR_ALGO_U5_SHIFT,
+            _ => {
+                let mut bits = 0;
+                if algo.bits() & 1 != 0 {
+                    bits |= CR_ALGO0;
+                }
+                if algo.bits() & 2 != 0 {
+                    bits |= CR_ALGO1;
+                }
+                bits
+            }
+        };
+        if variant != Variant::F4 {
+            cr |= CR_MDMAT;
+        }
+        poke(&d, R_CR, cr);
+        assert_eq!(serve(&d, &words), words.len(), "{variant:?}: every word");
+        poke(&d, R_STR, STR_DCAL);
+        assert_eq!(digest_of(&d, algo), hex(want), "{variant:?}");
+    }
+}
+
+#[test]
+fn without_dmae_there_is_no_request_and_the_cpu_still_feeds_it() {
+    let msg = alloc::vec![b'a'; 200];
+    let d = v2();
+    let probe = watch(&d, pin::DMA);
+    start(&d, Algo::Sha256, 2, false, false);
+    for w in le_words(&msg) {
+        assert!(!probe.high.load(Ordering::Relaxed));
+        poke(&d, R_DIN, w);
+    }
+    poke(&d, R_STR, STR_DCAL);
+    assert!(!d.dma_requesting());
+    assert_eq!(
+        digest_of(&d, Algo::Sha256),
+        hex("c2a908d98f5df987ade41b5fce213067efbcc21ef2240212a41e54b5e7c28ae5")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,7 +1114,7 @@ fn a_gated_processor_drives_neither_of_its_two_outputs() {
         irq.high.load(Ordering::Relaxed),
         "`DINIS` is set and enabled"
     );
-    assert!(drq.high.load(Ordering::Relaxed), "and `DIN` has room");
+    assert!(drq.high.load(Ordering::Relaxed), "and `DMAE` is set");
 
     let (enable, id) = gate_pin(&d, gate::ENABLE_PIN);
     // RCC driving `enable` low does not call back into the peripheral — the

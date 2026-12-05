@@ -391,8 +391,6 @@ struct State {
     privcfgr: u32,
     lock: u32,
     ch: [Channel; CHANNELS],
-    /// A rising edge seen on each request line and not yet served.
-    pending: [u128; 1],
     /// Which channel was served last, for the round-robin within a priority.
     last: u8,
     /// Bumped by every register write that changes a channel's program, so a
@@ -407,7 +405,6 @@ impl State {
             privcfgr: 0,
             lock: 0,
             ch: [Channel::reset(); CHANNELS],
-            pending: [0],
             last: CHANNELS as u8 - 1,
             generation: [0; CHANNELS],
         }
@@ -431,6 +428,15 @@ struct Shared {
     state: Mutex<State>,
     /// Each request line's level, from its pin.
     held: [AtomicBool; REQUESTS],
+    /// A rising edge seen on each request line and not yet served.
+    ///
+    /// An atomic per line rather than a field of [`State`], because a
+    /// request pin's `set_level` runs inside the wire's delivery, with the
+    /// driving wire's lock held: taking the `DEVICE`-ranked state lock there
+    /// is a lock-order violation (`core::sync`), which a hash processor
+    /// raising its request from its own `DIN` write was the first to hit
+    /// (#148). `st.dma`'s request latch is likewise lock-free.
+    pending: [AtomicBool; REQUESTS],
     irq: Vec<Mutex<Option<WireSource>>>,
     bus: Mutex<Option<(Weak<AddressSpace>, RequesterId)>>,
     gate: ClockGate,
@@ -451,6 +457,7 @@ impl Gated for Shared {
 
     fn gate_reset(&self) {
         *self.state.lock() = State::reset();
+        self.clear_pending();
         for n in 0..CHANNELS {
             self.refresh_irq(n);
         }
@@ -689,13 +696,10 @@ impl Shared {
             return true;
         }
         let line = (ch.tr2 & TR2_REQSEL) as usize;
-        let bit = 1u128 << line;
-        let seen = self.held[line].load(Ordering::SeqCst) || state.pending[0] & bit != 0;
-        if seen {
-            state.pending[0] &= !bit;
-            if ch.tr2 & TR2_BREQ != 0 {
-                state.ch[n].block_go = true;
-            }
+        let held = self.held[line].load(Ordering::SeqCst);
+        let seen = self.pending[line].swap(false, Ordering::SeqCst) || held;
+        if seen && ch.tr2 & TR2_BREQ != 0 {
+            state.ch[n].block_go = true;
         }
         seen
     }
@@ -1008,10 +1012,29 @@ impl Shared {
         moved
     }
 
+    /// Every latched edge, as one word: bit `n` is request line `n`.
+    fn pending_word(&self) -> u128 {
+        self.pending
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.load(Ordering::SeqCst))
+            .fold(0, |w, (n, _)| w | 1u128 << n)
+    }
+
+    fn set_pending_word(&self, word: u128) {
+        for (n, p) in self.pending.iter().enumerate() {
+            p.store(word & (1u128 << n) != 0, Ordering::SeqCst);
+        }
+    }
+
+    fn clear_pending(&self) {
+        self.set_pending_word(0);
+    }
+
     fn set_request(&self, line: usize, level: bool) {
         let was = self.held[line].swap(level, Ordering::SeqCst);
         if level && !was {
-            self.state.lock().pending[0] |= 1u128 << line;
+            self.pending[line].store(true, Ordering::SeqCst);
         }
     }
 }
@@ -1120,6 +1143,7 @@ impl Gpdma {
             tzen,
             state: Mutex::with_rank(LockRank::DEVICE, State::reset()),
             held: [const { AtomicBool::new(false) }; REQUESTS],
+            pending: [const { AtomicBool::new(false) }; REQUESTS],
             irq: (0..CHANNELS)
                 .map(|_| Mutex::with_rank(LockRank::WIRE, None))
                 .collect(),
@@ -1168,6 +1192,7 @@ impl Device for Gpdma {
 
     fn reset(&self, _kind: ResetKind) {
         *self.shared.state.lock() = State::reset();
+        self.shared.clear_pending();
         for n in 0..CHANNELS {
             self.shared.refresh_irq(n);
         }
@@ -1178,7 +1203,7 @@ impl Device for Gpdma {
         w.write_u32(state.seccfgr)?;
         w.write_u32(state.privcfgr)?;
         w.write_u32(state.lock)?;
-        w.write_u128(state.pending[0])?;
+        w.write_u128(self.shared.pending_word())?;
         w.write_u8(state.last)?;
         for ch in &state.ch {
             for v in [
@@ -1206,7 +1231,7 @@ impl Device for Gpdma {
         state.seccfgr = r.read_u32()? & 0xffff;
         state.privcfgr = r.read_u32()? & 0xffff;
         state.lock = r.read_u32()? & 0xffff;
-        state.pending[0] = r.read_u128()?;
+        let pending = r.read_u128()?;
         state.last = r.read_u8()? % CHANNELS as u8;
         for ch in &mut state.ch {
             for v in [
@@ -1240,6 +1265,7 @@ impl Device for Gpdma {
             ch.fifo.copy_from_slice(r.take(32)?);
         }
         *self.shared.state.lock() = state;
+        self.shared.set_pending_word(pending);
         for n in 0..CHANNELS {
             self.shared.refresh_irq(n);
         }
