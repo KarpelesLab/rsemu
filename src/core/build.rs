@@ -83,6 +83,7 @@ features! {
     "dev-st7272a",
     "dev-ssd1306",
     "dev-ssd16xx",
+    "dev-ssd1322",
     "dev-st77xx",
     "dev-uc81xx",
     "dev-ili9488",

@@ -206,6 +206,7 @@ full = [
     "dev-st7272a",
     "dev-ssd1306",
     "dev-ssd16xx",
+    "dev-ssd1322",
     "dev-st77xx",
     "dev-uc81xx",
     "dev-ili9488",
@@ -1147,6 +1148,22 @@ dev-ssd1306 = ["bus-spi", "bus-i2c"]
 # only stored, and list where the model and the data sheets differ. 4-wire SPI
 # with a D/C pin. Needs `bus-spi`. `no_std + alloc`, no dependencies.
 dev-ssd16xx = ["bus-spi"]
+
+# The Solomon Systech SSD1322 (src/dev/solomon/ssd1322.rs): the 480x128
+# sixteen-level greyscale OLED controller, here on the 256x64 module a KeepKey
+# carries. A smart panel like `dev-ssd1306` -- GDDRAM is the controller's, four
+# bits a pixel -- presenting the device-owned framebuffer seam of
+# `src/dev/lcd/panel.rs`. Covers Table 9-1's command set with its parameters
+# sent as data: the column/row window and its wrap in both increment modes, the
+# nibble and column re-maps of Figure 10-5, COM scan direction, start line,
+# offset and multiplex ratio, display modes A4h-A7h, sleep, the greyscale table
+# (B8h then 00h, or B9h) through contrast and master current, the command lock,
+# and GDDRAM reads after 5Dh with their dummy read. Transports: the 8-bit 8080
+# bus through `bus-i8080` -- a mapped port, or the GPIO pins an STM32F205 in
+# LQFP64 bit-bangs -- 4-wire SPI with a D/C# pin, and 3-wire SPI. Written from
+# the SSD1322 datasheet Rev 1.2. Needs `bus-spi` and `bus-i8080`.
+# `no_std + alloc`, no dependencies.
+dev-ssd1322 = ["bus-spi", "bus-i8080"]
 
 # The Sitronix ST7789/ST7789V and ST7735/ST7735S (src/dev/sitronix/st77xx.rs):
 # the 240x320 and 128x160 colour TFT controllers on every small IPS module. Like

@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | [`scanout`] | `dev-lcdc` | a generic parallel-RGB scanout engine: geometry, pixel format, framebuffer base, frame period |
 //! | [`demo`] | `dev-lcdc` | the `spi-panel` board's demo firmware, assembled at compile time |
-//! | [`panel`] | `dev-ssd1306`, `dev-ssd16xx`, `dev-st77xx`, `dev-uc81xx`, `dev-ili9488`, `dev-stm32-ltdc` | the seam a **smart panel** presents: a controller that owns its own framebuffer — and the one an STM32 LTDC presents its composed layers through |
+//! | [`panel`] | `dev-ssd1306`, `dev-ssd1322`, `dev-ssd16xx`, `dev-st77xx`, `dev-uc81xx`, `dev-ili9488`, `dev-stm32-ltdc` | the seam a **smart panel** presents: a controller that owns its own framebuffer — and the one an STM32 LTDC presents its composed layers through |
 //!
 //! Those are the two kinds of display device and they need different seams —
 //! [`panel`] is where the difference is written down.
@@ -14,6 +14,7 @@
 #[cfg(any(
     feature = "dev-ssd1306",
     feature = "dev-ssd16xx",
+    feature = "dev-ssd1322",
     feature = "dev-st77xx",
     feature = "dev-uc81xx",
     feature = "dev-ili9488",
@@ -24,6 +25,7 @@
     doc(cfg(any(
         feature = "dev-ssd1306",
         feature = "dev-ssd16xx",
+        feature = "dev-ssd1322",
         feature = "dev-st77xx",
         feature = "dev-uc81xx",
         feature = "dev-ili9488",

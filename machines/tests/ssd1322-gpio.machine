@@ -1,0 +1,57 @@
+# ssd1322-gpio - a 256x64 SSD1322 OLED on an 8080 bus bit-banged from GPIO.
+#
+# It models no product and it is deliberately not in the catalog: like the
+# other files in `machines/tests/`, it exists for one test,
+# `tests/ssd1322_gpio.rs`, which includes it by path.
+#
+# ---------------------------------------------------------------------------
+# Why it exists
+# ---------------------------------------------------------------------------
+#
+# The KeepKey's display is a 256x64 greyscale OLED on an SSD1322, and its
+# STM32F205RG is LQFP64, which has no FSMC (DS6329 Table 2): the panel's
+# 8080 bus is driven from GPIO. This board is that arrangement and nothing
+# else -- two F205 GPIO ports at their AHB1 addresses (RM0033 Table 1) and
+# the panel on their pins -- so `solomon.ssd1322` can be exercised through a
+# real `st.gpio` without a catalog machine. As on `st7789-gpio`, there is no
+# processor: the test makes a driver's register accesses directly.
+#
+# The pin assignment is this file's own, not the KeepKey's:
+#
+#   PC0..PC7  D0..D7
+#   PB5       CS#
+#   PB6       D/C#
+#   PB7       WR#
+#   PB8       RD#
+#   PB9       RES#
+#
+# BS[1:0] = 10 is the 8080 bus (SSD1322 Table 7-2), which is `interface`.
+
+machine "ssd1322-gpio" {
+  space mem { width = 32 }
+
+  object gpiob "st.gpio" { }
+  object gpioc "st.gpio" { }
+
+  object oled "solomon.ssd1322" {
+    interface = "i8080"
+    width     = 256
+    height    = 64
+  }
+
+  map mem 0x40020400 size 0x28 = gpiob
+  map mem 0x40020800 size 0x28 = gpioc
+
+  # Bidirectional data lines: wired both ways, resolved, pulled up.
+  for n in 0..8 {
+    wire gpioc.p${n} -> oled.d${n} { pull = "up" }
+    wire oled.d${n}  -> gpioc.in${n}
+  }
+
+  # Pulled up so a GPIO pin's input state out of reset is not a strobe.
+  wire gpiob.p5 -> oled.csx { pull = "up" }
+  wire gpiob.p6 -> oled.dcx { pull = "up" }
+  wire gpiob.p7 -> oled.wrx { pull = "up" }
+  wire gpiob.p8 -> oled.rdx { pull = "up" }
+  wire gpiob.p9 -> oled.res { pull = "up" }
+}
