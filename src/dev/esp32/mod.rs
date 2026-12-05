@@ -12,6 +12,7 @@
 //! | Module | Class | Covers |
 //! | --- | --- | --- |
 //! | [`aes`] | `esp32.aes` | the AES accelerator: one AES-128/192/256 block per start, the ESP32's key and text byte orders; the S3's Typical mode |
+//! | [`boot`] | `esp32.boot` | the mask ROM's part done in the open: a stand-in ROM, and a direct boot of an app image off the flash |
 //! | [`cache`] | `esp32.cache`, `esp32s3.cache` | the flash and PSRAM caches' MMUs: virtual pages onto the SPI flash and PSRAM arrays |
 //! | [`dport`] | `esp32.dport` | the ESP32's DPORT: the APP CPU's reset, clock gate, stall and boot address, the cross-core interrupts, the interrupt matrix, cache control |
 //! | [`efuse`] | `esp32.efuse` | the eFuse controller: the blocks as data (MAC, chip revision, keys), read and program commands |
@@ -28,8 +29,10 @@
 //! | [`sha`] | `esp32.sha` | the SHA accelerator: SHA-1, SHA-2 and (S3) SHA-512/t, one block per start, the chaining state hidden (ESP32) or in registers (S3) |
 //! | [`spi`] | `esp32.spi` | the SPI controllers as masters: user transactions, the flash commands, the ESP32's SPI DMA |
 //! | [`system`] | `esp32s3.system` | the ESP32-S3's SYSTEM: core 1's control, the cross-core interrupts, clock and reset enables |
+//! | [`systimer`] | `esp32s3.systimer` | the ESP32-S3's system timer: two 52-bit counters, three comparators |
 //! | [`timg`] | `esp32.timg` | a timer group: two 64-bit timers with alarms, the main watchdog, slow-clock calibration |
 //! | [`uart`] | `esp32.uart` | UART0–2: 128-byte FIFOs on a character port, the interrupt registers |
+//! | [`usj`] | `esp32s3.usb-serial-jtag` | the ESP32-S3's USB Serial/JTAG controller's serial endpoint, on a character port |
 //!
 //! # Sources
 //!
@@ -58,7 +61,10 @@ use crate::core::wire::{Level, WireSource};
 use crate::machine::validate::ClassSchema;
 
 pub mod aes;
+pub mod boot;
 pub mod cache;
+mod camrx;
+mod dmadesc;
 pub mod dport;
 pub mod efuse;
 pub mod gdma;
@@ -68,16 +74,16 @@ pub mod i2s;
 pub mod intmatrix;
 pub mod lcdcam;
 pub mod ledc;
-mod camrx;
-mod dmadesc;
 pub mod rng;
 pub mod rsa;
 pub mod rtc;
 pub mod sha;
 pub mod spi;
 pub mod system;
+pub mod systimer;
 pub mod timg;
 pub mod uart;
+pub mod usj;
 
 /// Which part a shared class is laid out for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -426,6 +432,7 @@ pub(crate) fn port_index(port: &str, prefix: &str, limit: usize) -> Option<usize
 /// If something already claimed one of the names.
 pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     aes::register(registry)?;
+    boot::register(registry)?;
     cache::register(registry)?;
     dport::register(registry)?;
     efuse::register(registry)?;
@@ -442,8 +449,10 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     sha::register(registry)?;
     spi::register(registry)?;
     system::register(registry)?;
+    systimer::register(registry)?;
     timg::register(registry)?;
     uart::register(registry)?;
+    usj::register(registry)?;
     Ok(())
 }
 
@@ -454,6 +463,7 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// If one of the names is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     aes::bind(bindings)?;
+    boot::bind(bindings)?;
     cache::bind(bindings)?;
     dport::bind(bindings)?;
     efuse::bind(bindings)?;
@@ -470,8 +480,10 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     sha::bind(bindings)?;
     spi::bind(bindings)?;
     system::bind(bindings)?;
+    systimer::bind(bindings)?;
     timg::bind(bindings)?;
     uart::bind(bindings)?;
+    usj::bind(bindings)?;
     Ok(())
 }
 
@@ -480,6 +492,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schemas() -> Vec<ClassSchema> {
     let mut all = alloc::vec![
         aes::schema(),
+        boot::schema(),
         dport::schema(),
         efuse::schema(),
         gdma::schema(),
@@ -495,8 +508,10 @@ pub fn schemas() -> Vec<ClassSchema> {
         sha::schema(),
         spi::schema(),
         system::schema(),
+        systimer::schema(),
         timg::schema(),
         uart::schema(),
+        usj::schema(),
     ];
     all.extend(cache::schemas());
     all

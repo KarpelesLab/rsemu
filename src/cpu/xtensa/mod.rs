@@ -115,8 +115,11 @@ mod exec;
 mod fpu;
 pub mod isa;
 
+#[doc(hidden)]
+pub mod asm;
+
 #[cfg(test)]
-mod asm;
+mod rig;
 
 #[cfg(test)]
 mod tests;

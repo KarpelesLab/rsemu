@@ -34,8 +34,9 @@ use alloc::vec::Vec;
 
 use crate::float::{self, B32};
 
-use super::asm::{Asm, DRAM, IRAM, RESULT, Rig, STACK};
+use super::asm::Asm;
 use super::fpu::{DEFAULT_NAN, ENV};
+use super::rig::{DRAM, IRAM, RESULT, Rig, STACK};
 use super::{Config, ps};
 
 const MISC0: u32 = 244;

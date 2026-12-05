@@ -14,8 +14,9 @@ use crate::core::error::Result;
 use crate::core::exec::{ExitMask, ExitReason, ExitingCore};
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
-use super::asm::{Asm, DRAM, IRAM, Rig, STACK};
+use super::asm::Asm;
 use super::isa::{self, Op};
+use super::rig::{DRAM, IRAM, Rig, STACK};
 use super::{CLASS, Config, Cpu, cause, debugcause, ps};
 
 const PS: u32 = 230;
