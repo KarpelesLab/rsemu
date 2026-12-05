@@ -99,6 +99,31 @@
 //! Everything in that list reads back what was written, so a driver that
 //! programs it and then checks does not see a wrong answer — it sees no effect.
 //!
+//! # The STM32U5's block: `variant = "u5"`
+//!
+//! The U575/U585's I²C (ST **RM0456** Rev 7, chapter **65**) is this block
+//! with three additions, and `variant = "u5"` has exactly those; `"v2"`, the
+//! default, is the block as RM0351 describes it.
+//!
+//! * **`CR1.ADDRACLR` (bit 30) and `CR1.STOPFACLR` (bit 31)**, §65.9.1: with
+//!   either set, "ADDR flag remains cleared by hardware" (and the address match
+//!   stretches nothing), and likewise `STOPF`. The match and the STOP still
+//!   happen; only the flag is never latched.
+//! * **`I2C_AUTOCR` at `0x2C`** (§65.9.12), so the register file is `0x30`
+//!   bytes: `TCDMAEN` (6), `TCRDMAEN` (7), `TRIGSEL[3:0]` (19:16), `TRIGPOL`
+//!   (20) and `TRIGEN` (21), `TRIGSEL` and `TRIGPOL` writable only while
+//!   `PE = 0`.
+//! * **The control-event DMA request**, `evc-drq`: §65.7.3's "I2C_EVC (I2C
+//!   control event) DMA request", high while `TCDMAEN` and `TC`, or
+//!   `TCRDMAEN` and `TCR`, stand, so a DMA channel can write the next `CR2`
+//!   command. RM0456 Table 137 puts it on GPDMA1 requests 14, 17, 20 and 23
+//!   for I2C1–I2C4.
+//!
+//! **The trigger input is not modelled**: no `i2c_trg` line is wired, so
+//! `TRIGEN` is stored and no START is ever launched by one. The snapshot of a
+//! `"u5"` controller appends `AUTOCR` after everything the `"v2"` one writes,
+//! so the default's encoding is what it was.
+//!
 //! # The clock gate
 //!
 //! Two *inputs* arrive from the reset and clock controller: `enable`, which is
@@ -174,6 +199,55 @@ const STATE_VERSION: u32 = 3;
 /// file `mirror()`s the region across whatever window the SoC decodes.
 pub const REGISTER_BYTES: u64 = 0x2c;
 
+/// The register file of `variant = "u5"`: through `AUTOCR` at `0x2C`.
+pub const REGISTER_BYTES_U5: u64 = 0x30;
+
+/// Whose instance of the block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Variant {
+    /// The block as RM0351 §39 describes it: F0/F3/F7/L0/L4/G0/G4/H7. The
+    /// default.
+    #[default]
+    V2,
+    /// The STM32U5's (RM0456 §65): `ADDRACLR`/`STOPFACLR`, `AUTOCR` and the
+    /// control-event DMA request.
+    U5,
+}
+
+impl Variant {
+    /// Every spelling a machine file may write.
+    pub const NAMES: &'static [&'static str] = &["v2", "u5"];
+
+    /// The spelling a machine file writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Variant::V2 => "v2",
+            Variant::U5 => "u5",
+        }
+    }
+
+    /// The variant a machine file names, or `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Variant> {
+        match name {
+            "v2" => Some(Variant::V2),
+            "u5" => Some(Variant::U5),
+            _ => None,
+        }
+    }
+
+    /// How many bytes of registers the variant decodes.
+    #[must_use]
+    pub const fn register_bytes(self) -> u64 {
+        match self {
+            Variant::V2 => REGISTER_BYTES,
+            Variant::U5 => REGISTER_BYTES_U5,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CR1 (§39.7.1)
 // ---------------------------------------------------------------------------
@@ -208,6 +282,29 @@ const CR1_GCEN: u32 = 1 << 19;
 const CR1_PECEN: u32 = 1 << 23;
 /// Everything `CR1` defines: bits 0–12, 14–23. Bit 13 and 24–31 are reserved.
 const CR1_MASK: u32 = 0x00ff_dfff;
+/// `CR1` bit 30 on a U5: `ADDRACLR`, "ADDR flag remains cleared by hardware"
+/// (RM0456 §65.9.1).
+const CR1_ADDRACLR: u32 = 1 << 30;
+/// `CR1` bit 31 on a U5: `STOPFACLR`, likewise for `STOPF`.
+const CR1_STOPFACLR: u32 = 1 << 31;
+/// What `CR1` defines on a U5: the v2 set plus the two automatic clears.
+const CR1_MASK_U5: u32 = CR1_MASK | CR1_ADDRACLR | CR1_STOPFACLR;
+
+// ---------------------------------------------------------------------------
+// AUTOCR (RM0456 §65.9.12, the U5 only)
+// ---------------------------------------------------------------------------
+
+/// `AUTOCR`'s offset.
+const AUTOCR: u64 = 0x2c;
+/// `AUTOCR` bit 6: `TCDMAEN`, the control-event DMA request on `TC`.
+const AUTOCR_TCDMAEN: u32 = 1 << 6;
+/// `AUTOCR` bit 7: `TCRDMAEN`, the control-event DMA request on `TCR`.
+const AUTOCR_TCRDMAEN: u32 = 1 << 7;
+/// `TRIGSEL[3:0]` (19:16) and `TRIGPOL` (20): "can be written only when PE = 0".
+const AUTOCR_PE_LOCKED: u32 = 0x001f_0000;
+/// Everything `AUTOCR` defines: the two DMA enables, `TRIGSEL`, `TRIGPOL`,
+/// `TRIGEN` (21).
+const AUTOCR_MASK: u32 = AUTOCR_TCDMAEN | AUTOCR_TCRDMAEN | AUTOCR_PE_LOCKED | (1 << 21);
 
 // ---------------------------------------------------------------------------
 // CR2 (§39.7.2)
@@ -338,6 +435,9 @@ pub mod pin {
     pub const TX_DRQ: &str = "tx-drq";
     /// The receive DMA request, raised while `RXDMAEN` and `RXNE` are both set.
     pub const RX_DRQ: &str = "rx-drq";
+    /// `variant = "u5"`: the control-event DMA request (`I2C_EVC`), raised
+    /// while `AUTOCR.TCDMAEN` and `TC`, or `AUTOCR.TCRDMAEN` and `TCR`, stand.
+    pub const EVC_DRQ: &str = "evc-drq";
 }
 
 /// "Nothing scheduled".
@@ -537,12 +637,16 @@ struct Shared {
     er: Mutex<Option<WireSource>>,
     tx_drq: Mutex<Option<WireSource>>,
     rx_drq: Mutex<Option<WireSource>>,
+    evc_drq: Mutex<Option<WireSource>>,
     /// The levels they are held at, so a debug read is free and the realize
     /// sweep has an answer.
     ev_level: AtomicBool,
     er_level: AtomicBool,
     tx_drq_level: AtomicBool,
     rx_drq_level: AtomicBool,
+    evc_drq_level: AtomicBool,
+    /// Whose instance of the block. Construction, not chip state.
+    variant: Variant,
     /// The catch-up handle the register block syncs through.
     lazy: Mutex<Option<LazyHandle>>,
     /// The peripheral's clock-enable and reset bits, as a board's wires deliver
@@ -604,6 +708,11 @@ struct State {
     /// Whether the half period about to elapse is the high one. It alternates,
     /// so one bit costs `t_SCLL + t_SCLH` however `TIMINGR` splits the two.
     high_half: bool,
+    /// `AUTOCR`, `variant = "u5"` only (zero otherwise).
+    autocr: u32,
+    /// Whether this is the U5's block: construction, carried here so the
+    /// flag functions below can ask. Never saved.
+    u5: bool,
 }
 
 impl Default for State {
@@ -631,6 +740,8 @@ impl Default for State {
             halves_left: 0,
             next_edge: 0,
             high_half: false,
+            autocr: 0,
+            u5: false,
         }
     }
 }
@@ -785,6 +896,36 @@ impl State {
         self.cr1 & CR1_RXDMAEN != 0 && self.any(ISR_RXNE)
     }
 
+    /// The level the control-event DMA request should be at (RM0456 §65.7.3).
+    const fn evc_drq(&self) -> bool {
+        self.u5
+            && ((self.autocr & AUTOCR_TCDMAEN != 0 && self.any(ISR_TC))
+                || (self.autocr & AUTOCR_TCRDMAEN != 0 && self.any(ISR_TCR)))
+    }
+
+    /// `CR1`'s defined bits for this block.
+    const fn cr1_mask(&self) -> u32 {
+        if self.u5 { CR1_MASK_U5 } else { CR1_MASK }
+    }
+
+    /// `STOPF`, unless `STOPFACLR` keeps it cleared (RM0456 §65.9.1).
+    const fn stopf(&self) -> u32 {
+        if self.cr1 & CR1_STOPFACLR != 0 {
+            0
+        } else {
+            ISR_STOPF
+        }
+    }
+
+    /// `ADDR`, unless `ADDRACLR` keeps it cleared (RM0456 §65.9.1).
+    const fn addr_flag(&self) -> u32 {
+        if self.cr1 & CR1_ADDRACLR != 0 {
+            0
+        } else {
+            ISR_ADDR
+        }
+    }
+
     /// The acknowledge slave byte control asks for, for the byte just taken.
     ///
     /// §39.4.9. Without `SBC` a slave acknowledges whatever it has room for,
@@ -878,6 +1019,7 @@ impl Stm32I2cV2 {
     ///   `transactional`. A `wired` controller drives its lines instead, but a
     ///   bus named here still carries its **slave face**, so a machine may put
     ///   one on both fabrics deliberately.
+    /// * `variant` — `"v2"` (default) or `"u5"`; see [`Variant`].
     ///
     /// # Errors
     ///
@@ -888,7 +1030,15 @@ impl Stm32I2cV2 {
         let mut r = props.reader();
         let link_name = alloc::string::ToString::to_string(r.require_str("link")?);
         let bus_name = r.optional_str("bus")?.map(String::from);
+        let variant_name = alloc::string::ToString::to_string(r.or_str("variant", "v2")?);
         r.finish()?;
+        let variant = Variant::from_name(&variant_name).ok_or_else(|| Error::Config {
+            at: String::from(CLASS_NAME),
+            message: alloc::format!(
+                "`variant` is `{variant_name}`; it must be one of {:?}",
+                Variant::NAMES
+            ),
+        })?;
 
         let link = Link::from_name(&link_name).ok_or_else(|| Error::Config {
             at: String::from(CLASS_NAME),
@@ -911,7 +1061,7 @@ impl Stm32I2cV2 {
             .as_deref()
             .map(|name| buses::attach(props, name))
             .transpose()?;
-        Stm32I2cV2::with_bus(link, bus)
+        Stm32I2cV2::with_variant(link, bus, variant)
     }
 
     /// A controller on a bus the caller already holds.
@@ -931,8 +1081,27 @@ impl Stm32I2cV2 {
     /// [`Error::Config`] if the bus already holds
     /// [`MAX_SLAVES`](crate::bus::i2c::MAX_SLAVES) devices.
     pub fn with_bus(link: Link, bus: Option<Arc<I2cBus>>) -> Result<Stm32I2cV2> {
+        Stm32I2cV2::with_variant(link, bus, Variant::V2)
+    }
+
+    /// [`Stm32I2cV2::with_bus`] for a given [`Variant`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Stm32I2cV2::with_bus`].
+    pub fn with_variant(
+        link: Link,
+        bus: Option<Arc<I2cBus>>,
+        variant: Variant,
+    ) -> Result<Stm32I2cV2> {
         let shared = Arc::new(Shared {
-            state: Mutex::with_rank(STATE_RANK, State::default()),
+            state: Mutex::with_rank(
+                STATE_RANK,
+                State {
+                    u5: variant == Variant::U5,
+                    ..State::default()
+                },
+            ),
             link,
             bus: bus.clone(),
             wires: Arc::new(ControllerWires::new()),
@@ -942,10 +1111,13 @@ impl Stm32I2cV2 {
             er: Mutex::with_rank(LockRank::WIRE, None),
             tx_drq: Mutex::with_rank(LockRank::WIRE, None),
             rx_drq: Mutex::with_rank(LockRank::WIRE, None),
+            evc_drq: Mutex::with_rank(LockRank::WIRE, None),
             ev_level: AtomicBool::new(false),
             er_level: AtomicBool::new(false),
             tx_drq_level: AtomicBool::new(false),
             rx_drq_level: AtomicBool::new(false),
+            evc_drq_level: AtomicBool::new(false),
+            variant,
             lazy: Mutex::with_rank(LockRank::WIRE, None),
             gate: ClockGate::new(),
         });
@@ -963,7 +1135,11 @@ impl Stm32I2cV2 {
         let port = Arc::new(RegisterPort {
             shared: Arc::clone(&shared),
         });
-        let region = Arc::new(Region::io("i2c", REGISTER_BYTES, port as Arc<dyn MemOps>));
+        let region = Arc::new(Region::io(
+            "i2c",
+            variant.register_bytes(),
+            port as Arc<dyn MemOps>,
+        ));
         Ok(Stm32I2cV2 { shared, region })
     }
 
@@ -1147,14 +1323,21 @@ impl Shared {
     /// controller or a DMA controller, which is another device (the re-entrancy
     /// contract).
     fn update_outputs(&self) {
-        let (ev, er, tx, rx) = {
+        let (ev, er, tx, rx, evc) = {
             let state = self.state.lock();
-            (state.ev(), state.er(), state.tx_drq(), state.rx_drq())
+            (
+                state.ev(),
+                state.er(),
+                state.tx_drq(),
+                state.rx_drq(),
+                state.evc_drq(),
+            )
         };
         self.ev_level.store(ev, Ordering::Relaxed);
         self.er_level.store(er, Ordering::Relaxed);
         self.tx_drq_level.store(tx, Ordering::Relaxed);
         self.rx_drq_level.store(rx, Ordering::Relaxed);
+        self.evc_drq_level.store(evc, Ordering::Relaxed);
         // Each guard is taken and dropped on its own statement: four
         // `LockRank::WIRE` locks alive at once inside one array expression is a
         // ladder violation, and the debug ladder catches it on the first test.
@@ -1162,7 +1345,14 @@ impl Shared {
         let er_port = self.er.lock().clone();
         let tx_port = self.tx_drq.lock().clone();
         let rx_port = self.rx_drq.lock().clone();
-        for (port, level) in [(ev_port, ev), (er_port, er), (tx_port, tx), (rx_port, rx)] {
+        let evc_port = self.evc_drq.lock().clone();
+        for (port, level) in [
+            (ev_port, ev),
+            (er_port, er),
+            (tx_port, tx),
+            (rx_port, rx),
+            (evc_port, evc),
+        ] {
             if let Some(port) = port {
                 port.set(Level::from_bool(level));
             }
@@ -1390,7 +1580,8 @@ impl Shared {
                 state.op = None;
                 // §39.4.7: `STOPF` is set when a STOP is detected, and the
                 // transfer register is flushed.
-                state.set(ISR_STOPF | ISR_TXE);
+                let stopf = state.stopf();
+                state.set(stopf | ISR_TXE);
                 state.clear(ISR_TXIS);
                 state.cr2 &= !(CR2_START | CR2_STOP);
                 state.count = 0;
@@ -1659,6 +1850,7 @@ impl Gated for Shared {
             let ticks = state.ticks;
             *state = State {
                 ticks,
+                u5: state.u5,
                 ..State::default()
             };
             self.publish(&state);
@@ -1748,7 +1940,8 @@ impl I2cSlave for SlaveFace {
                     // when an address match event occurs", and `DIR` says which
                     // way the master asked to go.
                     state.clear(ISR_ADDCODE_MASK | ISR_DIR);
-                    state.set(ISR_ADDR | (u32::from(code) << ISR_ADDCODE_SHIFT));
+                    let addr = state.addr_flag();
+                    state.set(addr | (u32::from(code) << ISR_ADDCODE_SHIFT));
                     if dir == Direction::Read {
                         state.set(ISR_DIR);
                         if state.any(ISR_TXE) {
@@ -1854,7 +2047,8 @@ impl I2cSlave for SlaveFace {
                 return;
             }
             state.slave_active = false;
-            state.set(ISR_STOPF | ISR_TXE);
+            let stopf = state.stopf();
+            state.set(stopf | ISR_TXE);
             state.clear(ISR_TXIS | ISR_DIR);
         }
         shared.update_outputs();
@@ -1942,6 +2136,7 @@ impl RegisterPort {
                 (value, After::Pump)
             }
             0x28 => (u32::from(state.txdr), After::Nothing),
+            AUTOCR if state.u5 => (state.autocr, After::Nothing),
             _ => (0, After::Nothing),
         }
     }
@@ -1953,7 +2148,7 @@ impl RegisterPort {
         match offset {
             0x00 => {
                 let was_enabled = state.enabled();
-                state.cr1 = value & CR1_MASK;
+                state.cr1 = value & state.cr1_mask();
                 if was_enabled && !state.enabled() {
                     // §39.4.1: "PE=0 ... the I2C performs a software reset" —
                     // the flags go, the lines are released, and the
@@ -1966,6 +2161,8 @@ impl RegisterPort {
                         oar2: state.oar2,
                         timingr: state.timingr,
                         timeoutr: state.timeoutr,
+                        autocr: state.autocr,
+                        u5: state.u5,
                         ..State::default()
                     };
                     let held = state.stage != Stage::Idle;
@@ -2039,6 +2236,13 @@ impl RegisterPort {
             }
             // §39.7.9, §39.7.11: `PECR` and `RXDR` are read-only.
             0x20 | 0x24 => After::Nothing,
+            AUTOCR if state.u5 => {
+                // RM0456 §65.9.12: `TRIGSEL` and `TRIGPOL` "can be written
+                // only when PE = 0".
+                let locked = if state.enabled() { AUTOCR_PE_LOCKED } else { 0 };
+                state.autocr = (state.autocr & locked) | (value & AUTOCR_MASK & !locked);
+                After::Pump
+            }
             0x28 => {
                 // §39.7.12: `TXDR` is written when `TXE` is set. A write with
                 // the register already loaded is dropped rather than
@@ -2160,6 +2364,7 @@ impl Device for Stm32I2cV2 {
             let ticks = state.ticks;
             *state = State {
                 ticks,
+                u5: state.u5,
                 ..State::default()
             };
             self.shared.publish(&state);
@@ -2199,6 +2404,10 @@ impl Device for Stm32I2cV2 {
         w.write_u64(state.next_edge)?;
         w.write_bool(state.high_half)?;
         self.shared.wires.snapshot().write(w)?;
+        if state.u5 {
+            // The U5's one extra register, after everything a "v2" writes.
+            w.write_u32(state.autocr)?;
+        }
         // The fabric's routing, which is nobody else's to save: without it a
         // restored machine's next byte goes to no device at all. Asked for
         // with no lock of ours held — the fabric ranks above the state.
@@ -2238,8 +2447,18 @@ impl Device for Stm32I2cV2 {
             halves_left: r.read_u32()?,
             next_edge: r.read_u64()?,
             high_half: r.read_bool()?,
+            autocr: 0,
+            u5: self.shared.variant == Variant::U5,
         };
         let wires = ControllerWiresState::read(r)?;
+        let state = if state.u5 {
+            State {
+                autocr: r.read_u32()? & AUTOCR_MASK,
+                ..state
+            }
+        } else {
+            state
+        };
         let open = Transaction::load(r)?;
         {
             let mut slot = self.shared.state.lock();
@@ -2285,6 +2504,9 @@ impl Device for Stm32I2cV2 {
             pin::ER => *self.shared.er.lock() = Some(source),
             pin::TX_DRQ => *self.shared.tx_drq.lock() = Some(source),
             pin::RX_DRQ => *self.shared.rx_drq.lock() = Some(source),
+            pin::EVC_DRQ if self.shared.variant == Variant::U5 => {
+                *self.shared.evc_drq.lock() = Some(source);
+            }
             _ => {
                 return Err(Error::Config {
                     at: String::from(port),
@@ -2364,6 +2586,13 @@ pub static ST_I2C_V2_CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the named I2C bus this controller drives, for `transactional`",
         },
+        PropertySpec {
+            name: "variant",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "`v2` (default) or `u5`: the STM32U5's block, with AUTOCR, \
+                      ADDRACLR/STOPFACLR and the control-event DMA request",
+        },
     ],
     construct: |props| Ok(Box::new(Stm32I2cV2::new(props)?)),
 };
@@ -2397,6 +2626,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
                 .values(Link::NAMES),
         )
         .prop(PropSchema::new("bus", ValueKind::Str))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(Variant::NAMES))
         // Both bus lines are open drain, so each is an input *and* an output.
         .port(line::SCL_NAME, PortDir::InOut)
         .port(line::SDA_NAME, PortDir::InOut)
@@ -2404,6 +2634,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .port(pin::ER, PortDir::Out)
         .port(pin::TX_DRQ, PortDir::Out)
         .port(pin::RX_DRQ, PortDir::Out)
+        .port(pin::EVC_DRQ, PortDir::Out)
         .region("")
         .region("regs");
     // The peripheral's `xxENR` and `xxRSTR` bits.

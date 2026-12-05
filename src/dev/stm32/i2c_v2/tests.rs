@@ -120,17 +120,22 @@ struct Board {
 
 impl Board {
     fn new(link: Link) -> Board {
+        Board::with_variant(link, Variant::V2)
+    }
+
+    fn with_variant(link: Link, variant: Variant) -> Board {
         let bus = Arc::new(I2cBus::new());
         let p = Props::new();
         let eeprom = At24c::new(&p).expect("an EEPROM");
         let ctrl = match link {
             Link::Transactional => {
                 bus.attach(eeprom.slave()).expect("room on the bus");
-                Stm32I2cV2::with_bus(Link::Transactional, Some(Arc::clone(&bus)))
+                Stm32I2cV2::with_variant(Link::Transactional, Some(Arc::clone(&bus)), variant)
                     .expect("room for the controller's own slave face")
             }
             Link::Wired => {
-                let ctrl = Stm32I2cV2::with_bus(Link::Wired, None).expect("a wired controller");
+                let ctrl = Stm32I2cV2::with_variant(Link::Wired, None, variant)
+                    .expect("a wired controller");
                 wire_up(&ctrl, &eeprom);
                 ctrl
             }
@@ -2100,4 +2105,116 @@ fn a_dropped_controller_is_freed_with_its_slave_face() {
         bus.stop();
         assert_eq!(bus.peek(), 0xff);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The STM32U5's block (RM0456 §65)
+// ---------------------------------------------------------------------------
+
+const AUTOCR_OFF: u64 = 0x2c;
+
+#[test]
+fn the_u5_block_has_autocr_and_the_v2_block_does_not() {
+    let v2 = Stm32I2cV2::with_bus(Link::Wired, None).unwrap();
+    assert_eq!(
+        regs(&v2).len(),
+        REGISTER_BYTES,
+        "TXDR is the v2 block's last word"
+    );
+    let u5 = Stm32I2cV2::with_variant(Link::Wired, None, Variant::U5).unwrap();
+    let r = regs(&u5);
+    assert_eq!(
+        r.len(),
+        REGISTER_BYTES_U5,
+        "AUTOCR at 0x2C is the U5's last"
+    );
+    assert_eq!(peek(&r, AUTOCR_OFF), 0, "§65.9.12: reset value 0");
+    poke(&r, AUTOCR_OFF, 0xffff_ffff);
+    assert_eq!(peek(&r, AUTOCR_OFF), 0x003f_00c0, "the defined bits only");
+    // TRIGSEL and TRIGPOL "can be written only when PE = 0".
+    poke(&r, CR1, CR1_PE);
+    poke(&r, AUTOCR_OFF, 0);
+    assert_eq!(
+        peek(&r, AUTOCR_OFF),
+        0x001f_0000,
+        "TRIGEN and the DMA enables move with PE set; TRIGSEL/TRIGPOL do not"
+    );
+    // The two automatic clears are the U5's CR1 bits; the v2 block drops them.
+    poke(&r, CR1, CR1_PE | CR1_ADDRACLR | CR1_STOPFACLR);
+    assert_eq!(peek(&r, CR1), CR1_PE | CR1_ADDRACLR | CR1_STOPFACLR);
+    let r2 = regs(&v2);
+    poke(&r2, CR1, CR1_PE | CR1_ADDRACLR | CR1_STOPFACLR);
+    assert_eq!(peek(&r2, CR1), CR1_PE);
+}
+
+#[test]
+fn stopfaclr_keeps_stopf_cleared_after_an_autoend_write() {
+    let mut board = Board::with_variant(Link::Wired, Variant::U5);
+    poke(&board.region, TIMINGR, TIMINGR_USED);
+    poke(&board.region, CR1, CR1_PE | CR1_STOPFACLR);
+    poke(
+        &board.region,
+        CR2,
+        sadd(0x50) | nb(1) | CR2_AUTOEND | CR2_START,
+    );
+    board.wait(ISR_TXIS);
+    poke(&board.region, TXDR, 0x00);
+    // The STOP goes out; the bus goes idle; STOPF never latches.
+    for _ in 0..400 {
+        board.step(1);
+    }
+    assert_eq!(
+        board.isr() & ISR_STOPF,
+        0,
+        "STOPFACLR: STOPF remains cleared"
+    );
+    assert_eq!(board.isr() & ISR_BUSY, 0, "and the transfer did end");
+}
+
+#[test]
+fn the_control_event_request_follows_tc_under_tcdmaen() {
+    let mut board = Board::with_variant(Link::Wired, Variant::U5);
+    board.init();
+    poke(&board.region, AUTOCR_OFF, AUTOCR_TCDMAEN);
+    poke(&board.region, CR2, sadd(0x50) | nb(1) | CR2_START);
+    board.wait(ISR_TXIS);
+    assert!(!board.ctrl.shared.state.lock().evc_drq(), "no TC yet");
+    poke(&board.region, TXDR, 0x00);
+    board.wait(ISR_TC);
+    assert!(
+        board.ctrl.shared.state.lock().evc_drq(),
+        "§65.7.3: the I2C_EVC request is generated when TC is set"
+    );
+    // The DMA's next CR2 command clears TC, and the request with it.
+    poke(&board.region, CR2, sadd(0x50) | nb(0) | CR2_STOP);
+    assert!(!board.ctrl.shared.state.lock().evc_drq());
+    // The v2 block has no such request, whatever 0x2C would hold.
+    let v2 = Board::new(Link::Wired);
+    assert!(!v2.ctrl.shared.state.lock().evc_drq());
+}
+
+#[test]
+fn a_u5_controller_round_trips_with_its_autocr() {
+    let board = Board::with_variant(Link::Wired, Variant::U5);
+    poke(&board.region, AUTOCR_OFF, AUTOCR_TCRDMAEN | (5 << 16));
+    let other = Stm32I2cV2::with_variant(Link::Wired, None, Variant::U5).unwrap();
+    carry(&board.ctrl, &other);
+    assert_eq!(peek(&regs(&other), AUTOCR_OFF), AUTOCR_TCRDMAEN | (5 << 16));
+    // And the bytes are a fixed point: save, load, save is the same chunk.
+    let third = Stm32I2cV2::with_variant(Link::Wired, None, Variant::U5).unwrap();
+    carry(&other, &third);
+    let save = |d: &Stm32I2cV2| {
+        let mut shape = MachineShape::new();
+        shape.add_device("d", ST_I2C_V2_CLASS.name).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w
+                .chunk("d", ST_I2C_V2_CLASS.name, ST_I2C_V2_CLASS.version)
+                .unwrap();
+            d.save(&mut chunk).unwrap();
+        }
+        w.to_vec().unwrap()
+    };
+    assert_eq!(save(&other), save(&third), "an identical state hash");
+    assert_eq!(save(&board.ctrl), save(&other));
 }
