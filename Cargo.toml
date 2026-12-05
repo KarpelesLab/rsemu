@@ -5124,3 +5124,14 @@ required-features = ["machine-rp2350a"]
 name             = "l4_status_polls"
 harness          = false
 required-features = ["machine-stm32l476", "dev-stm32-firewall"]
+
+[[bench]]
+# What a Coldcard-Mk3-like display loop costs the host (issues #87, #124): a
+# firmware assembled in the bench redraws a 1 KiB SSD1306 frame back to back
+# over a wired SPI1 by DMA1 channel 3 on the catalog `stm32l496`, waiting by
+# polling or in WFI, with SPI1 delivered per edge, per frame, or on the
+# transactional link. Reported as host seconds per virtual second.
+# `harness = false` for the reason the others give.
+name             = "l4_panel_dma"
+harness          = false
+required-features = ["machine-stm32l496", "dev-ssd1306"]
