@@ -18,6 +18,8 @@
 //! | [`spi`] | `bcm2835.spi` | SPI0: the SPI master with 64-byte FIFOs, interrupt and DMA modes, LoSSI words |
 //! | [`bsc`] | `bcm2835.bsc` | one BSC I2C master: 16-byte FIFO, interrupts, NACK as `ERR` |
 //! | [`pwm`] | `bcm2835.pwm` | the PWM block's registers and FIFO, and its DMA request |
+//! | [`dma`] | `bcm2835.dma` | the DMA controller: sixteen channels walking control-block chains in bus addresses, paced by the peripherals' DREQ lines |
+//! | [`emmc`] | `bcm2835.emmc` | the EMMC (Arasan SDHCI) SD host: command engine, PIO data port, DMA request, driving a `sd.card` |
 //!
 //! # Sources
 //!
@@ -35,6 +37,8 @@ use crate::machine::validate::ClassSchema;
 pub mod armtimer;
 pub mod aux;
 pub mod bsc;
+pub mod dma;
+pub mod emmc;
 pub mod gpio;
 pub mod intc;
 pub mod pwm;
@@ -44,6 +48,8 @@ pub mod systimer;
 pub use armtimer::ArmTimer;
 pub use aux::Aux;
 pub use bsc::Bsc;
+pub use dma::Dma;
+pub use emmc::Emmc;
 pub use gpio::Gpio;
 pub use intc::Intc;
 pub use pwm::Pwm;
@@ -59,6 +65,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     armtimer::register(registry)?;
     aux::register(registry)?;
     bsc::register(registry)?;
+    dma::register(registry)?;
+    emmc::register(registry)?;
     gpio::register(registry)?;
     intc::register(registry)?;
     pwm::register(registry)?;
@@ -75,6 +83,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     armtimer::bind(bindings)?;
     aux::bind(bindings)?;
     bsc::bind(bindings)?;
+    dma::bind(bindings)?;
+    emmc::bind(bindings)?;
     gpio::bind(bindings)?;
     intc::bind(bindings)?;
     pwm::bind(bindings)?;
@@ -89,6 +99,8 @@ pub fn schemas() -> Vec<ClassSchema> {
         armtimer::schema(),
         aux::schema(),
         bsc::schema(),
+        dma::schema(),
+        emmc::schema(),
         gpio::schema(),
         intc::schema(),
         pwm::schema(),
