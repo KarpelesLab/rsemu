@@ -14,6 +14,10 @@
 //! | [`systimer`] | `bcm2835.systimer` | the System Timer: a 64-bit 1 MHz counter and four compare channels, lazily advanced |
 //! | [`armtimer`] | `bcm2835.armtimer` | the ARM Timer: an SP804-style down-counter on the APB clock with a pre-divider and a free-running counter |
 //! | [`gpio`] | `bcm2835.gpio` | GPIO: 54 pins, function select, output latch, event detection, the pull sequence |
+//! | [`aux`] | `bcm2835.aux` | the AUX block: the mini UART on a character port, and the SPI1/SPI2 masters |
+//! | [`spi`] | `bcm2835.spi` | SPI0: the SPI master with 64-byte FIFOs, interrupt and DMA modes, LoSSI words |
+//! | [`bsc`] | `bcm2835.bsc` | one BSC I2C master: 16-byte FIFO, interrupts, NACK as `ERR` |
+//! | [`pwm`] | `bcm2835.pwm` | the PWM block's registers and FIFO, and its DMA request |
 //!
 //! # Sources
 //!
@@ -29,13 +33,21 @@ use crate::core::error::Result;
 use crate::machine::validate::ClassSchema;
 
 pub mod armtimer;
+pub mod aux;
+pub mod bsc;
 pub mod gpio;
 pub mod intc;
+pub mod pwm;
+pub mod spi;
 pub mod systimer;
 
 pub use armtimer::ArmTimer;
+pub use aux::Aux;
+pub use bsc::Bsc;
 pub use gpio::Gpio;
 pub use intc::Intc;
+pub use pwm::Pwm;
+pub use spi::Spi;
 pub use systimer::SysTimer;
 
 /// Add every class here to a registry.
@@ -45,8 +57,12 @@ pub use systimer::SysTimer;
 /// If something already claimed one of the names.
 pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     armtimer::register(registry)?;
+    aux::register(registry)?;
+    bsc::register(registry)?;
     gpio::register(registry)?;
     intc::register(registry)?;
+    pwm::register(registry)?;
+    spi::register(registry)?;
     systimer::register(registry)
 }
 
@@ -57,8 +73,12 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// If one of the names is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     armtimer::bind(bindings)?;
+    aux::bind(bindings)?;
+    bsc::bind(bindings)?;
     gpio::bind(bindings)?;
     intc::bind(bindings)?;
+    pwm::bind(bindings)?;
+    spi::bind(bindings)?;
     systimer::bind(bindings)
 }
 
@@ -67,8 +87,12 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schemas() -> Vec<ClassSchema> {
     alloc::vec![
         armtimer::schema(),
+        aux::schema(),
+        bsc::schema(),
         gpio::schema(),
         intc::schema(),
+        pwm::schema(),
+        spi::schema(),
         systimer::schema(),
     ]
 }
