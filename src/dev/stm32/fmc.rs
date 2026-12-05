@@ -139,12 +139,22 @@
 //!
 //! The F42x/F43x FMC adds the SDRAM controller at `0x140`: `SDCR1`/`SDCR2`
 //! (reset `0x0000 02D0`), `SDTR1`/`SDTR2` (`0x0FFF FFFF`), `SDCMR`, `SDRTR` and
-//! `SDSR` (all zero). **They are registers only**, as the NAND controller is:
-//! stored and read back, no SDRAM answers at `0xC000_0000`/`0xD000_0000`, a
-//! mode command in `SDCMR` changes nothing, and `SDSR` reads zero — "normal
-//! mode" on both banks and never `BUSY`, which is what a driver's
-//! initialisation polls for and so lets it run to completion. `SDRTR.CRE` is
-//! a write-one-to-clear of a flag nothing sets.
+//! `SDSR` (all zero). **They drive SDRAM devices as the H7's do** (the next
+//! section): RM0090 §37.7 and RM0386's FMC chapter give the same command
+//! encodings, the same `SDCRx` geometry fields and the same `SDSR.MODESx`,
+//! and an F4 board — the STM32F469I-DISCO's IS42S32400F on `SDNE0` — fits a
+//! part with `sdram1`/`sdram2` exactly as an H7 board does. What differs:
+//!
+//! * there is no `FMCEN`: the SDRAM windows answer whenever the RCC clock is
+//!   on, subject to the other checks below;
+//! * `SDCMR.MRD` is thirteen bits, not fourteen;
+//! * `SDSR.BUSY` (bit 5) exists and never sets: a command completes in the
+//!   store that issues it, which is what a driver's initialisation polls for
+//!   and so lets it run to completion.
+//!
+//! `SDRTR.CRE` is a write-one-to-clear of a flag nothing sets. On a board with
+//! no SDRAM fitted (the STM32F427's LQFP100 does not bond the pins) the
+//! registers still answer, and a window a board did not map is not reached.
 //!
 //! The interrupt is still vector position 48 (`FSMC_IRQn`/`FMC_IRQn` in the
 //! F4 headers), and it is high while any of the three banks has a flag and its
@@ -405,7 +415,8 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 const CLASS_NAME: &str = "st.fmc";
 
 /// Snapshot layout version.
-const STATE_VERSION: u32 = 1;
+/// Version 2: an F42x's chunk carries the SDRAM devices, as an H7's does.
+const STATE_VERSION: u32 = 2;
 
 /// The name of the interrupt output: the "FMC global interrupt".
 pub const IRQ_PIN: &str = "irq";
@@ -591,7 +602,7 @@ impl Variant {
     /// Whether SDRAM devices answer behind the controller: the `sdram1` and
     /// `sdram2` windows, the command register's effects and `SDSR`'s modes.
     const fn has_sdram_devices(self) -> bool {
-        matches!(self, Variant::H7)
+        matches!(self, Variant::F42x | Variant::H7)
     }
 
     /// The writable bits of `SDCMR`: `MRD` is thirteen bits on an F42x
@@ -917,11 +928,9 @@ impl Registers {
             0x148 | 0x14c => state.sdtr[((offset - 0x148) >> 2) as usize],
             0x150 => state.sdcmr,
             0x154 => state.sdrtr,
-            // `SDSR`. On an F42x: normal mode on both banks, not busy, no
-            // refresh error — nothing there runs an SDRAM, so nothing changes
-            // it. On an H7 the modes follow the commands.
-            0x158 if self.variant.has_sdram_devices() => state.sdsr(),
-            0x158 => 0,
+            // `SDSR`: the modes follow the commands; `BUSY` (an F42x's bit 5)
+            // never sets and nothing here refreshes, so `RE` stays clear.
+            0x158 => state.sdsr(),
             _ => return Err(BusError::BadAccess),
         })
     }
@@ -978,9 +987,7 @@ impl Registers {
             0x148 | 0x14c => {
                 state.sdtr[((offset - 0x148) >> 2) as usize] = latch(BTR_RESET, SDTR_MASK, value);
             }
-            // On an F42x a command is stored and performed by nothing: there
-            // is no SDRAM there to initialise, refresh or put to sleep. An H7
-            // performs the ones a guest can see the effect of.
+            // The commands a guest can see the effect of are performed.
             0x150 => {
                 state.sdcmr = value & self.variant.sdcmr_mask();
                 if self.variant.has_sdram_devices() {
@@ -1077,7 +1084,7 @@ impl Registers {
             return Err(BusError::BadAccess);
         }
         let mut state = self.state.lock();
-        if state.bcr[0] & BCR1_FMCEN == 0 {
+        if self.variant.has_fmcen() && state.bcr[0] & BCR1_FMCEN == 0 {
             return Err(BusError::Unassigned);
         }
         if !state.sdready[bank] {
@@ -1385,7 +1392,7 @@ impl Fmc {
             if !variant.has_sdram_devices() {
                 return Err(bad(format!(
                     "the `{}` register file has no SDRAM device behind it; an SDRAM is fitted \
-                     to an `h7`",
+                     to an `f42x` or an `h7`",
                     variant.name()
                 )));
             }
@@ -1551,8 +1558,7 @@ impl Device for Fmc {
             w.write_u32(state.pcscntr)?;
         }
         if self.variant.has_sdram_devices() {
-            // The devices, after the registers, so an F42x's chunk is what it
-            // was. An SDRAM is not guest RAM some other object saves: it
+            // The devices, after the registers. An SDRAM is not guest RAM some other object saves: it
             // belongs to this controller's bank and is saved here.
             for bank in 0..2 {
                 w.write_u8(state.sdmode[bank])?;
@@ -1713,20 +1719,20 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "the register file: l4 (default, RM0351), f4 (F405/407 FSMC), f42x \
-                      (F427/429 FMC, with the SDRAM controller's registers) or h7 (RM0433, \
-                      with SDRAM devices behind them)",
+                      (F427/429/469 FMC) or h7 (RM0433); the last two with SDRAM devices \
+                      behind their SDRAM controller",
         },
         PropertySpec {
             name: "sdram1",
             kind: ValueKind::Size,
             required: false,
-            summary: "h7: the SDRAM fitted to SDRAM bank 1 (SDNE0), in bytes; 0 (default) for none",
+            summary: "f42x, h7: the SDRAM fitted to SDRAM bank 1 (SDNE0), in bytes; 0 (default) for none",
         },
         PropertySpec {
             name: "sdram2",
             kind: ValueKind::Size,
             required: false,
-            summary: "h7: the SDRAM fitted to SDRAM bank 2 (SDNE1), in bytes; 0 (default) for none",
+            summary: "f42x, h7: the SDRAM fitted to SDRAM bank 2 (SDNE1), in bytes; 0 (default) for none",
         },
     ],
     construct: |props| Ok(Box::new(Fmc::new(props)?)),
@@ -2438,7 +2444,8 @@ mod tests {
             Device::save(d, &mut chunk).unwrap();
         }
         let bytes = w.to_vec().unwrap();
-        let restored = Fmc::build_variant(d.variant());
+        let sizes = [0, 1].map(|bank| d.sdram(bank).map_or(0, |s| s.len()));
+        let restored = Fmc::with_sdram(d.variant(), sizes).unwrap();
         let reader = StateReader::new(&bytes).unwrap();
         let chunk = reader
             .load("fmc", CLASS_NAME, STATE_VERSION, &Migrations::new())
@@ -2628,6 +2635,54 @@ mod tests {
                 .expect("bank 2 maps");
         }
         mem
+    }
+
+    #[test]
+    fn an_f42x_sdram_answers_after_its_init_with_no_fmcen() {
+        // The F469I-DISCO's 16 MiB on SDNE0: a 32-bit part, 8 column and 12
+        // row bits, four internal banks (RM0386's FMC chapter, UM1932).
+        let d = Fmc::with_sdram(Variant::F42x, [16 << 20, 0]).expect("16 MiB fits");
+        let mem = sdram_space(&d);
+        let sdcr1 = (2 << 10) | (1 << 12) | (1 << 2) | (2 << 4) | (1 << 6) | (3 << 7);
+        // Uninitialised, the bank faults.
+        assert!(
+            mem.read(0xc000_0000, Width::U32, MemAttrs::DEFAULT)
+                .is_err()
+        );
+        poke(&d, SDCR1, sdcr1 | SDCR_WP);
+        poke(&d, SDCMR, command(0b001, true, false));
+        poke(&d, SDCMR, command(0b010, true, false));
+        poke(&d, SDCMR, command(0b011, true, false) | (3 << 5));
+        poke(&d, SDCMR, command(0b100, true, false) | (0x230 << 9));
+        assert_eq!(peek(&d, SDSR) & (1 << 5), 0, "never BUSY");
+        // Readable, and still write-protected out of reset.
+        assert_eq!(mem.read(0xc000_0000, Width::U32, MemAttrs::DEFAULT), Ok(0));
+        assert!(
+            mem.write(0xc000_0000, Width::U32, 1, MemAttrs::DEFAULT)
+                .is_err()
+        );
+        poke(&d, SDCR1, sdcr1);
+        mem.write(0xc0ff_fffc, Width::U32, 0x1234_5678, MemAttrs::DEFAULT)
+            .unwrap();
+        assert_eq!(
+            mem.read(0xc0ff_fffc, Width::U32, MemAttrs::DEBUG),
+            Ok(0x1234_5678)
+        );
+        // Past what the geometry addresses (16 MiB here) is a fault.
+        assert!(mem.read(0xc100_0000, Width::U32, MemAttrs::DEBUG).is_err());
+        // Self-refresh shows in SDSR's MODES1, and the bytes survive a
+        // snapshot.
+        poke(&d, SDCMR, command(0b101, true, false));
+        assert_eq!(peek(&d, SDSR), 1 << 1);
+        let restored = round_trip(&d);
+        assert_eq!(peek(&restored, SDSR), 1 << 1);
+        let mut word = [0u8; 4];
+        restored
+            .sdram(0)
+            .unwrap()
+            .read_at(0xff_fffc, &mut word)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(word), 0x1234_5678);
     }
 
     #[test]
@@ -2881,7 +2936,7 @@ mod tests {
     }
 
     #[test]
-    fn an_sdram_is_fitted_to_an_h7_only_and_sized_as_a_part_is() {
+    fn an_sdram_is_fitted_to_an_f42x_or_an_h7_and_sized_as_a_part_is() {
         let fitted = |variant: &str, size: u64| {
             Fmc::new(
                 &Props::new()
@@ -2891,14 +2946,16 @@ mod tests {
         };
         assert!(fitted("h7", 32 << 20).is_ok());
         assert!(fitted("h7", 0).is_ok());
+        assert!(fitted("f42x", 16 << 20).is_ok(), "an F469I-DISCO's");
         assert!(
-            fitted("f42x", 32 << 20).is_err(),
-            "an F42x's are registers only"
+            fitted("f4", 16 << 20).is_err(),
+            "an FSMC has no SDRAM controller"
         );
         assert!(fitted("h7", 3 << 20).is_err(), "not a power of two");
         assert!(fitted("h7", 512 << 20).is_err(), "larger than the bank");
-        // The windows are an H7's.
-        assert!(Device::region(&Fmc::build_variant(Variant::F42x), "sdram1").is_none());
+        // The windows are an F42x's and an H7's.
+        assert!(Device::region(&Fmc::build_variant(Variant::F4), "sdram1").is_none());
+        assert!(Device::region(&Fmc::build_variant(Variant::F42x), "sdram1").is_some());
         let h7 = Fmc::build_variant(Variant::H7);
         assert_eq!(
             Device::region(&h7, "sdram2").map(|r| r.len()),
