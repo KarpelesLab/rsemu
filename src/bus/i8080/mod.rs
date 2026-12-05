@@ -21,6 +21,15 @@
 //! width chosen by `MWID`, an access wider than that split into consecutive
 //! cycles. No emulator source of any licence was consulted (`ROADMAP.md` §1).
 //!
+//! # Two front ends, one slave
+//!
+//! A part with no external memory controller drives the same panel from GPIO:
+//! its firmware toggles `CSX`, `D/CX`, `WRX` and `RDX` and moves `D[n:0]`
+//! itself. [`Pins`] is that front end — a set of wire inputs (and data-line
+//! outputs, for reads) around the same [`I8080Slave`] a [`Port`] takes — so a
+//! panel model never knows which one a board chose. The [`pins`] module has
+//! the edges, the wiring and why the nets want pulls.
+//!
 //! # The attachment
 //!
 //! A peripheral implements [`I8080Slave`] — one call per strobe, with the
@@ -76,10 +85,11 @@
 //!
 //! # What is not modelled
 //!
-//! The strobe timing (`tWC`, `tRDL`…) and `CSX` as a level: a chip select is
-//! the mapping, and a strobe's cost is whatever the forwarding controller
-//! charges. The 9- and 18-bit buses: they exist on the same parts (IM pins)
-//! and slot in as two more [`BusWidth`] values once a target needs them.
+//! The strobe timing (`tWC`, `tRDL`…), on either front end. On a [`Port`],
+//! `CSX` as a level too: a chip select is the mapping, and a strobe's cost is
+//! whatever the forwarding controller charges. [`Pins`] has `CSX` as a wire.
+//! The 9- and 18-bit buses: they exist on the same parts (IM pins) and slot in
+//! as two more [`BusWidth`] values once a target needs them.
 
 use alloc::sync::Arc;
 use core::fmt;
@@ -87,6 +97,10 @@ use core::fmt;
 use crate::core::error::BusError;
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult};
 use crate::core::value::{Endian, Width};
+
+pub mod pins;
+
+pub use pins::{Pins, pin};
 
 #[cfg(test)]
 mod tests;

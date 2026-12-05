@@ -10,7 +10,7 @@
 //!
 //! | Module | Feature | Covers |
 //! | --- | --- | --- |
-//! | [`i8080`] | `bus-i8080` | the 8080-series MCU parallel interface: a panel on an external memory bus, `D/CX` on an address line |
+//! | [`i8080`] | `bus-i8080` | the 8080-series MCU parallel interface: a panel on an external memory bus with `D/CX` on an address line, or on GPIO pins a guest bit-bangs |
 //! | [`pci`] | `bus-pci` | PCI: configuration space, bus/device/function addressing, the `0xcf8`/`0xcfc` mechanism, master aborts |
 //! | [`spi`] | `bus-spi` | SPI: chip selects, the four modes, word size, bit order, full duplex — modelled transactionally *or* as clocked wires |
 //! | [`swi`] | `bus-swi` | SWI: Microchip CryptoAuthentication's single self-clocked wire, one UART frame per logical bit |

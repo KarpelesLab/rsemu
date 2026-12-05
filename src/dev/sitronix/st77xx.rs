@@ -99,6 +99,12 @@
 //! `FMC_A16` on a sixteen-bit STM32 bank. Each access that reaches the region
 //! is one `WRX` or `RDX` strobe.
 //!
+//! A board with no external memory controller wires the **pins** instead:
+//! `csx`, `dcx`, `wrx`, `rdx` and `d0`…`d7` (or `d15`), driven from GPIO
+//! through [`crate::bus::i8080::Pins`]. Both front ends make the same
+//! [`I8080Slave`] calls, so everything below holds for either; `dcx-bit` is
+//! then left out, and without it there is no `i8080` region.
+//!
 //! **Only the transport differs**; the command interpreter is the one the SPI
 //! faces feed. `D/CX` low is a command, high a parameter, exactly as on the
 //! serial bus. On the eight-bit bus every strobe is one byte of the same
@@ -243,7 +249,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::bus::i8080::{BusWidth, I8080Slave, MAX_DCX_BIT, Port};
+use crate::bus::i8080::{
+    BusWidth, I8080Slave, MAX_DCX_BIT, Pins as I8080Pins, Port, pin as i8080_pin,
+};
 use crate::bus::spi::{
     BitOrder, ChipSelect, Format, MAX_CHIP_SELECTS, Mode, SlavePins, SpiSlave, buses as spi_buses,
     pin as spi_pin,
@@ -269,8 +277,9 @@ const CLASS_NAME: &str = "sitronix.st77xx";
 ///
 /// v2 (released) appended a frame clock that ran active lines first; v3
 /// replaces that tail with the scan below, which runs the blanking first and
-/// knows `STE`'s line. [`migrations`] carries v1 and v2 chunks up.
-const STATE_VERSION: u32 = 3;
+/// knows `STE`'s line; v4 appends the 8080 pin front end. [`migrations`]
+/// carries v1, v2 and v3 chunks up.
+const STATE_VERSION: u32 = 4;
 
 /// The size of the v2 tail, which [`migrations`] strips off a v2 chunk:
 /// `FRCTRL2`, `PORCTRL`'s five bytes, the domain tick, and the frame clock.
@@ -638,8 +647,11 @@ pub struct St77xx {
     /// The `dc` and `res` pins handed out by [`Device::sink`], kept alive
     /// because a net refers to its sinks weakly (`core::device`).
     control: Mutex<Vec<Arc<ControlSink>>>,
-    /// The 8080 port, on the two parallel interfaces.
+    /// The 8080 port, on the two parallel interfaces with a `dcx-bit`.
     i8080: Option<RegionRef>,
+    /// The 8080 pins. Present whatever the interface is, so the snapshot has
+    /// one layout; only a parallel interface offers them to a board.
+    gpio: Arc<I8080Pins>,
 }
 
 /// Everything both halves of the device reach.
@@ -793,8 +805,9 @@ impl St77xx {
     /// * `id` — the three bytes `RDDID` answers, as one number. The variant's
     ///   own by default.
     /// * `bus`, `cs` — the named SPI bus and chip select. SPI interfaces only.
-    /// * `dcx-bit` — on the two 8080 interfaces, and required there: which bit
-    ///   of the byte offset within the `i8080` region's mapping is `D/CX`.
+    /// * `dcx-bit` — on the two 8080 interfaces: which bit of the byte offset
+    ///   within the `i8080` region's mapping is `D/CX`. Without it there is no
+    ///   region, and a board drives the part through its 8080 pins.
     /// * `te` — drive the tearing-effect output (ST7789 only). Makes the device
     ///   lazily advanced, so the machine must give it a `clock`: the part's
     ///   internal oscillator, 10 MHz nominal. Unset, a `clock` implies it.
@@ -806,8 +819,8 @@ impl St77xx {
     /// [`Error::Property`] for an unknown property; [`Error::Config`] for an
     /// unknown variant or interface, a zero dimension, glass that does not fit
     /// in frame memory at the given offset, an `id` above 24 bits, a chip
-    /// select out of range, a `dcx-bit` missing from an 8080 interface or
-    /// given to an SPI one, `te = true` on an ST7735, or a `clock-hz` of zero
+    /// select out of range, a `dcx-bit` above [`MAX_DCX_BIT`] or given to an
+    /// SPI interface, `te = true` on an ST7735, or a `clock-hz` of zero
     /// or above `u32::MAX`.
     pub fn new(props: &Props) -> Result<St77xx> {
         let mut r = props.reader();
@@ -866,13 +879,9 @@ impl St77xx {
                     "`dcx-bit` is {bit}; an 8080 port decodes D/CX from offset bits 0-{MAX_DCX_BIT}"
                 )));
             }
-            (Some(_), None) => {
-                return Err(bad(alloc::format!(
-                    "`interface = \"{}\"` needs `dcx-bit`: which bit of the byte offset the board \
-                     wired to D/CX (17 for FMC_A16 on a sixteen-bit STM32 bank)",
-                    interface.name()
-                )));
-            }
+            // No `dcx-bit`: the board drives the pins rather than mapping a
+            // port, and there is no region to publish.
+            (Some(_), None) => None,
             (None, Some(_)) => {
                 return Err(bad(String::from(
                     "`dcx-bit` is for the 8080 interfaces; on SPI, D/CX is the `dc` pin or the \
@@ -978,11 +987,17 @@ impl St77xx {
             ))
         });
 
+        let gpio = Arc::new(I8080Pins::new(
+            Arc::clone(&shared) as Arc<dyn I8080Slave>,
+            interface.parallel().unwrap_or(BusWidth::D8),
+        ));
+
         Ok(St77xx {
             shared,
             pins,
             control: Mutex::with_rank(LockRank::WIRE, Vec::new()),
             i8080,
+            gpio,
         })
     }
 
@@ -1043,10 +1058,17 @@ impl St77xx {
         Arc::clone(&self.shared) as Arc<dyn I8080Slave>
     }
 
-    /// The `i8080` region, on the two parallel interfaces.
+    /// The `i8080` region, on the two parallel interfaces given a `dcx-bit`.
     #[must_use]
     pub fn i8080_region(&self) -> Option<RegionRef> {
         self.i8080.clone()
+    }
+
+    /// The 8080 pins, for a test or an embedder that drives them directly.
+    /// A board reaches them only on a parallel interface.
+    #[must_use]
+    pub fn i8080_pins(&self) -> &Arc<I8080Pins> {
+        &self.gpio
     }
 
     /// This part as an SPI slave, for a test or an embedder that owns its bus.
@@ -2072,6 +2094,7 @@ impl Device for St77xx {
         self.shared.timing_cmd.store(false, Ordering::Relaxed);
         self.shared.drive_te(false);
         self.pins.reset();
+        self.gpio.reset();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -2139,7 +2162,10 @@ impl Device for St77xx {
             state.te,
             &state.scan,
             state.ticks,
-        )
+        )?;
+        drop(state);
+        // v4: the 8080 pins, last, so [`migrations`] appends them alone.
+        self.gpio.save(w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -2206,6 +2232,8 @@ impl Device for St77xx {
         scan.te = has_latched.then_some(latched);
         scan.level = r.read_bool()?;
         let ticks = r.read_u64()?;
+        // v4's tail. Re-drives the data lines, so no lock may be held here.
+        self.gpio.load(r)?;
 
         {
             let mut state = self.shared.state.lock();
@@ -2285,6 +2313,8 @@ impl Device for St77xx {
             // `D/CX` is a pin only on the 4-line framing; on the 3-line one the
             // bit travels in the word and the pin is tied low (§9.1).
             pin::DC if self.shared.interface == Interface::Spi4 => Some(control(pin::DC_LINE)),
+            // The 8080 pins, for a board that drives them from GPIO.
+            _ if self.shared.interface.parallel().is_some() => self.gpio.port_sink(port),
             _ => None,
         }
     }
@@ -2306,12 +2336,18 @@ impl Device for St77xx {
             self.shared.drive_te(level);
             return Ok(());
         }
+        if self.shared.interface.parallel().is_some()
+            && self.gpio.connect_port(port, source.clone())
+        {
+            return Ok(());
+        }
         if port != spi_pin::MISO_NAME {
             return Err(Error::Config {
                 at: String::from(port),
                 message: alloc::format!(
                     "an ST77xx drives `{}` — on the real part it is `SDA` shared with `{}` on a \
-                     3-line bus, split here because a wire has fixed drivers — and `{}`",
+                     3-line bus, split here because a wire has fixed drivers — `{}`, and on an \
+                     8080 interface its data lines `d0`…",
                     spi_pin::MISO_NAME,
                     spi_pin::MOSI_NAME,
                     pin::TE
@@ -2328,6 +2364,8 @@ impl Device for St77xx {
         } else if port == pin::TE {
             let level = self.te_level();
             self.shared.drive_te(level);
+        } else {
+            self.gpio.announce_port(port);
         }
     }
 
@@ -2500,7 +2538,8 @@ pub static ST77XX_CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Uint,
             required: false,
             summary: "8080 interfaces: which bit of the byte offset within the `i8080` mapping is \
-                      D/CX (17 for FMC_A16 on a 16-bit STM32 bank). Required there",
+                      D/CX (17 for FMC_A16 on a 16-bit STM32 bank). Without it, no region: the \
+                      board drives the csx/dcx/wrx/rdx/d pins from GPIO",
         },
         PropertySpec {
             name: "te",
@@ -2578,6 +2617,13 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .port(pin::DC, PortDir::In)
         .port(pin::RES, PortDir::In)
         .port(pin::TE, PortDir::Out)
+        // The 8080 pins (`crate::bus::i8080::pins`). The data lines go both
+        // ways: written by the host, driven by the part during a read.
+        .port(i8080_pin::CSX_NAME, PortDir::In)
+        .port(i8080_pin::DCX_NAME, PortDir::In)
+        .port(i8080_pin::WRX_NAME, PortDir::In)
+        .port(i8080_pin::RDX_NAME, PortDir::In)
+        .port_bank(i8080_pin::DATA_PREFIX, PortDir::InOut, 16)
 }
 
 /// Add `sitronix.st77xx`'s snapshot upgrade steps to `migrations`.
@@ -2590,11 +2636,19 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
 ///   left unlatched, so [`Device::load`] starts a frame at the restored tick
 ///   if the part is awake. v2 ran its frames active lines first, and its
 ///   position within one has no counterpart to carry.
+/// * v3 → v4 appends the 8080 pin front end as one that has seen nothing:
+///   `CSX` low, both strobes high, no read in progress. A v3 part had no
+///   pins, so there is no edge in flight to lose.
 ///
 /// # Errors
 ///
 /// [`Error::State`] if a step is already registered.
 pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 3, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        I8080Pins::save_fresh(out)
+    })?;
     migrations.register(CLASS_NAME, 1, |r, out| {
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);

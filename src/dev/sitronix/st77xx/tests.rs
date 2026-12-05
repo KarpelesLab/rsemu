@@ -950,6 +950,57 @@ fn rddid_reads_back_over_the_parallel_bus() {
     }
 }
 
+/// One strobe on the 8080 pins, as GPIO firmware makes it: data and `D/CX`
+/// first, then a `WRX` pulse.
+fn gpio_write(dev: &St77xx, dcx: bool, byte: u8) {
+    use crate::bus::i8080::pin as p;
+    let pins = dev.i8080_pins();
+    let host = WireId(1);
+    for n in 0..8 {
+        pins.drive(host, p::D0 + n, Level::from_bool(byte & (1 << n) != 0));
+    }
+    pins.drive(host, p::DCX, Level::from_bool(dcx));
+    pins.drive(host, p::WRX, Level::Low);
+    pins.drive(host, p::WRX, Level::High);
+}
+
+/// One `RDX` pulse with `D/CX` high; what the part drove while it was low.
+fn gpio_read(dev: &St77xx) -> Option<u16> {
+    use crate::bus::i8080::pin as p;
+    let pins = dev.i8080_pins();
+    let host = WireId(1);
+    pins.drive(host, p::DCX, Level::High);
+    pins.drive(host, p::RDX, Level::Low);
+    let value = pins.driving();
+    pins.drive(host, p::RDX, Level::High);
+    value
+}
+
+#[test]
+fn the_pins_front_end_reaches_the_same_command_interpreter() {
+    let dev = build(&[("interface", Value::from("i8080-8"))]);
+    gpio_write(&dev, false, RDDID);
+    let read: alloc::vec::Vec<Option<u16>> = (0..4).map(|_| gpio_read(&dev)).collect();
+    assert_eq!(read, [Some(0x00), Some(0x85), Some(0x85), Some(0x52)]);
+    assert_eq!(dev.i8080_pins().driving(), None, "released after RDX rises");
+
+    gpio_write(&dev, false, SLPOUT);
+    gpio_write(&dev, false, COLMOD);
+    gpio_write(&dev, true, COLMOD_16BIT);
+    gpio_write(&dev, false, CASET);
+    for b in [0, 0, 0, 0] {
+        gpio_write(&dev, true, b);
+    }
+    gpio_write(&dev, false, RASET);
+    for b in [0, 0, 0, 0] {
+        gpio_write(&dev, true, b);
+    }
+    gpio_write(&dev, false, RAMWR);
+    gpio_write(&dev, true, 0xf8);
+    gpio_write(&dev, true, 0x00);
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]));
+}
+
 #[test]
 fn ramrd_over_sixteen_bits_is_a_dummy_then_two_channels_per_strobe() {
     let dev = parallel(16);
@@ -985,10 +1036,14 @@ fn ramrd_over_sixteen_bits_is_a_dummy_then_two_channels_per_strobe() {
 }
 
 #[test]
-fn a_parallel_description_must_say_where_dcx_is_and_only_there() {
+fn a_dcx_bit_is_for_a_parallel_part_and_without_one_there_is_no_region() {
     let mut p = Props::new();
     p.insert("interface", Value::from("i8080-16"));
-    assert!(St77xx::new(&p).is_err(), "an 8080 part without dcx-bit");
+    let pinned = St77xx::new(&p).expect("an 8080 part on pins needs no dcx-bit");
+    assert!(pinned.i8080_region().is_none());
+    assert!(pinned.region(I8080_REGION).is_none());
+    assert!(pinned.sink("wrx", &[]).is_some());
+    assert!(pinned.sink("d15", &[]).is_some());
     p.insert("dcx-bit", Value::from(40u64));
     assert!(St77xx::new(&p).is_err(), "beyond any address line");
     p.insert("dcx-bit", Value::from(17u64));
@@ -998,6 +1053,13 @@ fn a_parallel_description_must_say_where_dcx_is_and_only_there() {
     let spi = build(&[]);
     assert!(spi.i8080_region().is_none());
     assert!(spi.region(I8080_REGION).is_none());
+    assert!(
+        spi.sink("wrx", &[]).is_none(),
+        "an SPI part has no 8080 pins"
+    );
+    let narrow = build(&[("interface", Value::from("i8080-8"))]);
+    assert!(narrow.sink("d7", &[]).is_some());
+    assert!(narrow.sink("d8", &[]).is_none(), "eight data lines");
     let mut p = Props::new();
     p.insert("dcx-bit", Value::from(17u64));
     assert!(St77xx::new(&p).is_err(), "dcx-bit on an SPI part");
@@ -1409,16 +1471,43 @@ fn an_st7735_discards_what_would_be_an_st7789s_frame_rate() {
 /// The size of the v3 tail [`write_scan_tail`] appends.
 const V3_TAIL: usize = 1 + 1 + 1 + 1 + 2 + 5 * 8 + 1 + 2 + 1 + 8;
 
-/// `dev`'s chunk with its v3 tail cut off: the v1 body.
-fn v1_body(dev: &St77xx) -> alloc::vec::Vec<u8> {
+/// `dev`'s current chunk, whole.
+fn v4_body(dev: &St77xx) -> alloc::vec::Vec<u8> {
     let bytes = saved(dev);
     let reader = StateReader::new(&bytes).unwrap();
     let chunk = reader
         .load("tft", ST77XX_CLASS.name, STATE_VERSION, &Migrations::new())
         .unwrap();
     let mut r = chunk.reader();
-    let all = r.take(r.remaining()).unwrap().to_vec();
+    r.take(r.remaining()).unwrap().to_vec()
+}
+
+/// `dev`'s chunk with its v4 tail cut off: the v3 body.
+fn v3_body(dev: &St77xx) -> alloc::vec::Vec<u8> {
+    let all = v4_body(dev);
+    all[..all.len() - I8080Pins::SAVED_LEN].to_vec()
+}
+
+/// `dev`'s chunk with its v3 and v4 tails cut off: the v1 body.
+fn v1_body(dev: &St77xx) -> alloc::vec::Vec<u8> {
+    let all = v3_body(dev);
     all[..all.len() - V3_TAIL].to_vec()
+}
+
+#[test]
+fn a_v3_snapshot_loads_with_pins_that_have_seen_nothing() {
+    let dev = parallel(8);
+    pinit(&dev, COLMOD_16BIT, (0, 1), (0, 0));
+    let other = build(&[("interface", Value::from("i8080-8"))]);
+    load_old(&other, 3, &v3_body(&dev));
+    assert_eq!(other.registers(), dev.registers());
+    assert_eq!(other.i8080_pins().driving(), None);
+    let fresh = build(&[("interface", Value::from("i8080-8"))]);
+    assert_eq!(v4_body(&other)[..], v4_body(&dev)[..], "and it saves as v4");
+    assert_eq!(
+        v4_body(&other)[v4_body(&other).len() - I8080Pins::SAVED_LEN..],
+        v4_body(&fresh)[v4_body(&fresh).len() - I8080Pins::SAVED_LEN..]
+    );
 }
 
 /// A snapshot holding `body` as a chunk of `version`, loaded into `into`

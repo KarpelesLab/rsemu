@@ -158,3 +158,215 @@ fn a_debug_write_is_refused() {
     assert_eq!(port.write(0, &[0, 0], DEBUG), Err(BusError::BadAccess));
     assert!(probe.take().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// The GPIO front end
+// ---------------------------------------------------------------------------
+
+use crate::core::state::ChunkReader;
+use crate::core::wire::{Level, Pull, Wire, WireBuilder, WireId, WireSource};
+
+/// The host: whatever drives the pins in these tests.
+const HOST: WireId = WireId(1);
+
+fn pins(width: BusWidth) -> (Arc<Probe>, Arc<Pins>) {
+    let probe = Probe::new();
+    let pins = Arc::new(Pins::new(Arc::clone(&probe) as Arc<dyn I8080Slave>, width));
+    (probe, pins)
+}
+
+/// Present `value` on the data lines, one line at a time, as a GPIO port does.
+fn present(pins: &Pins, bits: u32, value: u16) {
+    for n in 0..bits {
+        pins.drive(HOST, pin::D0 + n, Level::from_bool(value & (1 << n) != 0));
+    }
+}
+
+fn level(pins: &Pins, line: u32, high: bool) {
+    pins.drive(HOST, line, Level::from_bool(high));
+}
+
+/// One write cycle: data and `D/CX` first, then a `WRX` pulse.
+fn strobe_write(pins: &Pins, dcx: bool, value: u16) {
+    present(pins, 8, value);
+    level(pins, pin::DCX, dcx);
+    level(pins, pin::WRX, false);
+    level(pins, pin::WRX, true);
+}
+
+/// A resolved, pulled-up net the part's output `id` and the host share.
+fn data_net(id: WireId) -> Arc<Wire> {
+    Arc::new(
+        WireBuilder::new()
+            .source(id)
+            .source(HOST)
+            .resolved(Pull::Up)
+            .build(),
+    )
+}
+
+#[test]
+fn a_wrx_rising_edge_with_csx_low_is_one_write_of_the_data_lines() {
+    let (probe, pins) = pins(BusWidth::D8);
+    // An unwired CSX is tied low.
+    strobe_write(&pins, false, 0x04);
+    strobe_write(&pins, true, 0xa5);
+    assert_eq!(
+        probe.take(),
+        [
+            Strobe::Write {
+                dcx: false,
+                data: 0x04
+            },
+            Strobe::Write {
+                dcx: true,
+                data: 0xa5
+            },
+        ]
+    );
+    // The falling edge and a level that does not move do nothing.
+    level(&pins, pin::WRX, false);
+    level(&pins, pin::WRX, false);
+    assert!(probe.take().is_empty());
+}
+
+#[test]
+fn nothing_strobes_while_csx_is_high() {
+    let (probe, pins) = pins(BusWidth::D8);
+    level(&pins, pin::CSX, true);
+    strobe_write(&pins, true, 0x11);
+    level(&pins, pin::RDX, false);
+    level(&pins, pin::RDX, true);
+    assert!(probe.take().is_empty(), "a deselected part sees no strobe");
+    assert_eq!(pins.driving(), None);
+    level(&pins, pin::CSX, false);
+    strobe_write(&pins, true, 0x22);
+    assert_eq!(
+        probe.take(),
+        [Strobe::Write {
+            dcx: true,
+            data: 0x22
+        }]
+    );
+}
+
+#[test]
+fn a_read_drives_the_data_lines_from_rdx_falling_to_rdx_rising() {
+    let (probe, pins) = pins(BusWidth::D8);
+    let d0 = data_net(WireId(100));
+    let d2 = data_net(WireId(102));
+    assert!(pins.connect_port("d0", WireSource::new(Arc::clone(&d0), WireId(100))));
+    assert!(pins.connect_port("d2", WireSource::new(Arc::clone(&d2), WireId(102))));
+    assert!(!pins.connect_port("d8", WireSource::new(Arc::clone(&d0), WireId(100))));
+    // Released and pulled up before anything is read.
+    assert!(d0.resolve_net().is_high());
+
+    level(&pins, pin::DCX, true);
+    level(&pins, pin::RDX, false);
+    assert_eq!(probe.take(), [Strobe::Read { dcx: true }]);
+    // The probe answers 0x34: D0 low, D2 high.
+    assert_eq!(pins.driving(), Some(0x34));
+    assert!(d0.resolve_net().is_low());
+    assert!(d2.resolve_net().is_high());
+
+    level(&pins, pin::RDX, true);
+    assert_eq!(pins.driving(), None);
+    assert!(d0.resolve_net().is_high(), "released, the pull-up decides");
+
+    // CSX rising ends a read as well.
+    level(&pins, pin::RDX, false);
+    assert!(pins.driving().is_some());
+    level(&pins, pin::CSX, true);
+    assert_eq!(pins.driving(), None);
+}
+
+#[test]
+fn the_parts_own_drive_is_not_sampled_as_host_data() {
+    let (probe, pins) = pins(BusWidth::D8);
+    let own = WireId(100);
+    let wire = Arc::new(WireBuilder::new().source(own).source(HOST).build());
+    assert!(pins.connect_port("d0", WireSource::new(wire, own)));
+    present(&pins, 8, 0x01);
+    // An event that names our own output is ours, whatever it says.
+    pins.drive(own, pin::D0, Level::Low);
+    assert_eq!(pins.data_in(), 0x01);
+    level(&pins, pin::WRX, false);
+    level(&pins, pin::WRX, true);
+    assert_eq!(
+        probe.take(),
+        [Strobe::Write {
+            dcx: false,
+            data: 0x01
+        }]
+    );
+}
+
+#[test]
+fn a_sixteen_bit_front_end_has_sixteen_data_pins() {
+    let (probe, pins) = pins(BusWidth::D16);
+    assert!(pins.is_port("d15"));
+    assert!(pins.is_port("csx"));
+    assert!(!pins.is_port("d16"));
+    assert!(!pins.is_port("d01"));
+    for n in 0..16 {
+        level(&pins, pin::D0 + n, (0xbeefu16 >> n) & 1 != 0);
+    }
+    level(&pins, pin::DCX, true);
+    level(&pins, pin::WRX, false);
+    level(&pins, pin::WRX, true);
+    assert_eq!(
+        probe.take(),
+        [Strobe::Write {
+            dcx: true,
+            data: 0xbeef
+        }]
+    );
+    let (_, eight) = self::pins(BusWidth::D8);
+    assert!(!eight.is_port("d8"));
+}
+
+#[test]
+fn pins_reached_through_the_sinks_a_device_hands_out_strobe_the_same_way() {
+    let (probe, pins) = pins(BusWidth::D8);
+    let wrx = pins.port_sink("wrx").expect("a pin");
+    let d7 = pins.port_sink("d7").expect("a pin");
+    d7.sink.set_level(HOST, d7.line, Level::High);
+    wrx.sink.set_level(HOST, wrx.line, Level::Low);
+    wrx.sink.set_level(HOST, wrx.line, Level::High);
+    assert_eq!(
+        probe.take(),
+        [Strobe::Write {
+            dcx: false,
+            data: 0x80
+        }]
+    );
+    assert!(pins.port_sink("e0").is_none());
+}
+
+#[test]
+fn the_pin_state_round_trips_mid_read() {
+    let (_probe, pins) = pins(BusWidth::D8);
+    present(&pins, 8, 0x5a);
+    level(&pins, pin::DCX, true);
+    level(&pins, pin::RDX, false);
+    let mut buf = Vec::new();
+    pins.save(&mut buf).unwrap();
+    assert_eq!(buf.len(), Pins::SAVED_LEN);
+
+    let (probe, other) = self::pins(BusWidth::D8);
+    other.load(&mut ChunkReader::new(&buf)).unwrap();
+    assert_eq!(other.driving(), pins.driving());
+    assert_eq!(other.data_in(), 0x5a);
+    // RDX was low when saved, so raising it is an edge that releases the bus
+    // and not a fresh read.
+    level(&other, pin::RDX, true);
+    assert_eq!(other.driving(), None);
+    assert!(probe.take().is_empty());
+
+    let mut fresh = Vec::new();
+    Pins::save_fresh(&mut fresh).unwrap();
+    let (_, blank) = self::pins(BusWidth::D8);
+    let mut blank_buf = Vec::new();
+    blank.save(&mut blank_buf).unwrap();
+    assert_eq!(fresh, blank_buf);
+}

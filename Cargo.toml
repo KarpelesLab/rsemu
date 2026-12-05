@@ -881,9 +881,14 @@ bus-spi = []
 # `st.fmc` chip select today, and behind any other controller that forwards a
 # cycle with its offset and width. The board says which offset bit is D/CX;
 # 8- and 16-bit buses, accesses wider than the bus split lowest address first,
-# debug reads that consume nothing. Written from the Sitronix ST7789V datasheet's
-# MCU interface section and ST RM0090's FMC chapter; no emulator source was
-# consulted (ROADMAP.md S1). `no_std + alloc`, no dependencies.
+# debug reads that consume nothing. The same slave also sits behind `Pins`, the
+# GPIO front end: CSX, D/CX, WRX, RDX and D[7:0] (or D[15:0]) as wires, latched
+# on WRX's rising edge and driven back while RDX is low, for a part with no
+# external memory controller whose firmware bit-bangs the bus (an STM32F205 in
+# LQFP64). Written from the Sitronix ST7789V datasheet's MCU interface section,
+# the Solomon SSD1322 datasheet's 8080 timing and ST RM0090's FMC chapter; no
+# emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
+# dependencies.
 bus-i8080 = []
 
 # The USB bus (src/bus/usb): the fabric, the device seam, descriptors and the
@@ -1160,7 +1165,8 @@ dev-ssd16xx = ["bus-spi"]
 # desynchronise the stream. Both SPI framings: 4-line with a D/CX wire and
 # 3-line with D/CX as the first of nine bits -- and the 8080-series parallel
 # interface (`interface = "i8080-8"` / `"i8080-16"`), a `bus-i8080` port a board
-# maps behind an external-memory chip select with D/CX on an address line, where
+# maps behind an external-memory chip select with D/CX on an address line, or
+# the same bus on csx/dcx/wrx/rdx/d0..d15 pins a board drives from GPIO, where
 # a sixteen-bit bus carries a whole RGB565 (or 4-4-4) pixel per strobe and
 # RDDID/RAMRD read back over the same lines. With `te = true` (or, as before,
 # just a clock domain) an ST7789 drives its tearing-effect output from a

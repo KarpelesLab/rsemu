@@ -1,0 +1,63 @@
+# st7789-gpio - an ST7789V on an 8080 bus that GPIO firmware bit-bangs.
+#
+# It models no product and it is deliberately not in the catalog: like the
+# other files in `machines/tests/`, it exists for one test,
+# `tests/i8080_gpio.rs`, which includes it by path.
+#
+# ---------------------------------------------------------------------------
+# Why it exists
+# ---------------------------------------------------------------------------
+#
+# An STM32F205 in LQFP64 has no FSMC (DS6329 Table 2), so a board built on one
+# -- the KeepKey is -- drives an 8080 panel from two GPIO ports: eight data
+# lines on one, the strobes on the other. `bus::i8080::Pins` is the front end
+# for that, and this board is the shortest path that puts a real `st.gpio`
+# between the guest's register writes and the panel's pins.
+#
+# There is no processor, on purpose, as on `tft-spi`: the test makes the same
+# `MODER`/`ODR`/`BSRR`/`IDR` accesses a driver makes, straight through the
+# address space, so a failure is about the pins and never about a hand-built
+# Thumb program. The two ports sit at the F205's AHB1 addresses (RM0033
+# Table 1) and behave as its GPIO does (RM0033 §6).
+#
+# The pin assignment is this file's own, not a product's:
+#
+#   PC0..PC7  D0..D7
+#   PB5       CSX
+#   PB6       D/CX
+#   PB7       WRX
+#   PB8       RDX
+#   PB9       RESX
+
+machine "st7789-gpio" {
+  space mem { width = 32 }
+
+  object gpiob "st.gpio" { }
+  object gpioc "st.gpio" { }
+
+  object lcd "sitronix.st77xx" {
+    variant   = "st7789"
+    interface = "i8080-8"
+    width     = 240
+    height    = 240
+  }
+
+  map mem 0x40020400 size 0x28 = gpiob
+  map mem 0x40020800 size 0x28 = gpioc
+
+  # The data lines go both ways, so each is wired twice and its net resolves:
+  # the port's pad drives it for a write, the panel for a read, and the pull
+  # holds it while neither does.
+  for n in 0..8 {
+    wire gpioc.p${n} -> lcd.d${n} { pull = "up" }
+    wire lcd.d${n}   -> gpioc.in${n}
+  }
+
+  # The strobes and selects are pulled up: an input pin out of reset must not
+  # read low, or the `MODER` write that makes WRX an output is a strobe.
+  wire gpiob.p5 -> lcd.csx { pull = "up" }
+  wire gpiob.p6 -> lcd.dcx { pull = "up" }
+  wire gpiob.p7 -> lcd.wrx { pull = "up" }
+  wire gpiob.p8 -> lcd.rdx { pull = "up" }
+  wire gpiob.p9 -> lcd.res { pull = "up" }
+}
