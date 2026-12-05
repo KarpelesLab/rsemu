@@ -403,6 +403,9 @@ full = [
     "cpu-mips",
     "machine-mips-mini",
     "cpu-xtensa",
+    "dev-esp32",
+    "machine-esp32",
+    "machine-esp32s3",
     "cpu-sh4a",
     "machine-m68k-mini",
     "dev-mac",
@@ -4764,6 +4767,35 @@ machine-mips-mini = ["cpu-mips"]
 # table and the syscall/breakpoint/fault exit seam. Adds no dependencies and
 # is `no_std + alloc`.
 cpu-xtensa = ["float"]
+
+# Espressif ESP32 and ESP32-S3 on-chip peripherals (src/dev/esp32), the SoCs
+# of the Blockstream Jade and Jade Plus: the interrupt matrix, the ESP32's
+# DPORT and the S3's SYSTEM (the APP CPU held in reset until released, the
+# cross-core interrupts), RTC_CNTL (reset reasons, software resets, the RTC
+# watchdog and timer), the eFuse controller with its blocks as data, the flash
+# and PSRAM caches' MMUs over `flash.spinor` and `psram.qspi` arrays, the SPI
+# controllers (user transactions, flash commands, DMA), UART0-2 on character
+# ports, the timer groups with their watchdogs, GPIO with pins as wires, the
+# RNG, the S3's system timer and USB Serial/JTAG serial endpoint, and
+# `esp32.boot`: a stand-in for the mask ROM (none of Espressif's ROM is
+# shipped) and a direct boot of an ESP-IDF app image off the flash. Written
+# from Espressif's ESP32 and ESP32-S3 Technical Reference Manuals and
+# ESP-IDF's Apache-2.0 register headers. `no_std + alloc`, no dependencies.
+dev-esp32 = ["bus-spi", "bus-uart", "bus-i2c", "dev-flash-spinor", "dev-psram-qspi"]
+
+# The `esp32` board (machines/esp32.machine): an ESP32-D0WDQ6-V3, two Xtensa
+# LX6 cores at 240 MHz, 520 KiB of SRAM, 4 MiB of flash and 4 MiB of PSRAM
+# behind the cache, wired as the Blockstream Jade v1.1 wires its ST7789
+# display. Boots an ESP-IDF app image directly off the flash. Adds no
+# dependencies.
+machine-esp32 = ["cpu-xtensa", "dev-esp32", "dev-st77xx"]
+
+# The `esp32s3` board (machines/esp32s3.machine): an ESP32-S3-PICO-1-N8R8, two
+# Xtensa LX7 cores at 240 MHz, 512 KiB of SRAM, 8 MiB of flash and 8 MiB of
+# PSRAM in the package behind the cache MMU, wired as the Jade Plus wires its
+# ST7789 display. Boots an ESP-IDF app image directly off the flash. Adds no
+# dependencies.
+machine-esp32s3 = ["cpu-xtensa", "dev-esp32", "dev-st77xx"]
 
 # The Renesas SH-4A core (src/cpu/sh4a): a 32-bit SuperH interpreter of the
 # PVR.VER = H'20 SH-4A in the SH-4A Software Manual -- every user and

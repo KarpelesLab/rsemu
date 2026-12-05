@@ -1658,6 +1658,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::rcar::register(&mut reg)?;
     #[cfg(feature = "dev-bcm2835")]
     crate::dev::bcm2835::register(&mut reg)?;
+    #[cfg(feature = "dev-esp32")]
+    crate::dev::esp32::register(&mut reg)?;
     #[cfg(feature = "dev-watchdog-pin")]
     crate::dev::watchdog::register(&mut reg)?;
     #[cfg(feature = "dev-i2c-regfile")]
@@ -1906,6 +1908,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::rcar::bind(&mut b)?;
     #[cfg(feature = "dev-bcm2835")]
     crate::dev::bcm2835::bind(&mut b)?;
+    #[cfg(feature = "dev-esp32")]
+    crate::dev::esp32::bind(&mut b)?;
     #[cfg(feature = "dev-watchdog-pin")]
     crate::dev::watchdog::bind(&mut b)?;
     #[cfg(feature = "dev-i2c-regfile")]
@@ -2173,6 +2177,10 @@ pub fn classes() -> ClassTable {
     }
     #[cfg(feature = "dev-bcm2835")]
     for schema in crate::dev::bcm2835::schemas() {
+        table.insert(schema);
+    }
+    #[cfg(feature = "dev-esp32")]
+    for schema in crate::dev::esp32::schemas() {
         table.insert(schema);
     }
     #[cfg(feature = "dev-watchdog-pin")]

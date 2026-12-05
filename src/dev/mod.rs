@@ -45,6 +45,7 @@
 //! | [`sitronix`] | `dev-st7272a`, `dev-st77xx` | the ST7272A TFT panel driver, which holds no picture, and the ST7789/ST7735, which hold theirs |
 //! | [`stm32`] | `dev-stm32` | STM32 peripherals: a GPIO port, a USART, and — under their own features — the reset/clock and power controllers |
 //! | [`bcm2835`] | `dev-bcm2835` | Broadcom BCM2835 peripherals (Raspberry Pi Zero): interrupt controller, timers, GPIO, UARTs, SPI, I2C, DMA, EMMC, the mailbox and a VideoCore property model, and the firmware hand-off |
+//! | [`esp32`] | `dev-esp32` | Espressif ESP32 and ESP32-S3 peripherals (Blockstream Jade, Jade Plus): interrupt matrix, DPORT/SYSTEM, RTC_CNTL, eFuse, the flash and PSRAM cache MMUs, SPI, UARTs, timer groups, GPIO, RNG, the S3's system timer and USB Serial/JTAG, and a direct boot of an app image |
 //! | [`rcar`] | `dev-rcar` | Renesas SH-4A/R-Car peripherals: the SCIF/HSCIF serial port, the TMU timer unit and the R-Car Display Unit |
 //! | [`q35`] | `dev-q35` | the q35 chipset: an 82Q35 (G)MCH, an ICH9 LPC bridge, ECAM, and the ACPI table generator |
 //! | [`k210`] | `dev-k210` | the Kendryte K210's peripherals: SYSCTL, FPIOA, GPIO, UARTs, SPI, I2C, DMAC, timers, crypto, DVP and the boot ROM |
@@ -340,6 +341,9 @@ pub mod navi;
 #[cfg(feature = "dev-bcm2835")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bcm2835")))]
 pub mod bcm2835;
+#[cfg(feature = "dev-esp32")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-esp32")))]
+pub mod esp32;
 
 #[cfg(feature = "dev-rcar")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-rcar")))]
