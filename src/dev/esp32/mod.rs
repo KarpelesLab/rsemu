@@ -11,11 +11,14 @@
 //!
 //! | Module | Class | Covers |
 //! | --- | --- | --- |
-//! | [`intmatrix`] | `esp32s3.intmatrix` | the interrupt matrix: peripheral sources routed to each core's 32 interrupt inputs (the ESP32's lives in [`dport`]) |
+//! | [`aes`] | `esp32.aes` | the AES accelerator: one AES-128/192/256 block per start, the ESP32's key and text byte orders; the S3's Typical mode |
 //! | [`dport`] | `esp32.dport` | the ESP32's DPORT: the APP CPU's reset, clock gate, stall and boot address, the cross-core interrupts, the interrupt matrix, cache control |
 //! | [`efuse`] | `esp32.efuse` | the eFuse controller: the blocks as data (MAC, chip revision, keys), read and program commands |
 //! | [`gpio`] | `esp32.gpio` | GPIO: pins as wires both ways, the output and enable latches, pin interrupts, the matrix's select registers |
+//! | [`intmatrix`] | `esp32s3.intmatrix` | the interrupt matrix: peripheral sources routed to each core's 32 interrupt inputs (the ESP32's lives in [`dport`]) |
 //! | [`rng`] | `esp32.rng` | the random number register, a seeded stream |
+//! | [`rsa`] | `esp32.rsa` | the RSA accelerator: Montgomery modular exponentiation and multiplication, big-number multiplication |
+//! | [`sha`] | `esp32.sha` | the SHA accelerator: SHA-1, SHA-2 and (S3) SHA-512/t, one block per start, the chaining state hidden (ESP32) or in registers (S3) |
 //! | [`system`] | `esp32s3.system` | the ESP32-S3's SYSTEM: core 1's control, the cross-core interrupts, clock and reset enables |
 //! | [`timg`] | `esp32.timg` | a timer group: two 64-bit timers with alarms, the main watchdog, slow-clock calibration |
 //! | [`uart`] | `esp32.uart` | UART0–2: 128-byte FIFOs on a character port, the interrupt registers |
@@ -46,11 +49,14 @@ use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireSource};
 use crate::machine::validate::ClassSchema;
 
+pub mod aes;
 pub mod dport;
 pub mod efuse;
 pub mod gpio;
 pub mod intmatrix;
 pub mod rng;
+pub mod rsa;
+pub mod sha;
 pub mod system;
 pub mod timg;
 pub mod uart;
@@ -400,11 +406,14 @@ pub(crate) fn port_index(port: &str, prefix: &str, limit: usize) -> Option<usize
 ///
 /// If something already claimed one of the names.
 pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+    aes::register(registry)?;
     dport::register(registry)?;
     efuse::register(registry)?;
     gpio::register(registry)?;
     intmatrix::register(registry)?;
     rng::register(registry)?;
+    rsa::register(registry)?;
+    sha::register(registry)?;
     system::register(registry)?;
     timg::register(registry)?;
     uart::register(registry)?;
@@ -417,11 +426,14 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 ///
 /// If one of the names is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+    aes::bind(bindings)?;
     dport::bind(bindings)?;
     efuse::bind(bindings)?;
     gpio::bind(bindings)?;
     intmatrix::bind(bindings)?;
     rng::bind(bindings)?;
+    rsa::bind(bindings)?;
+    sha::bind(bindings)?;
     system::bind(bindings)?;
     timg::bind(bindings)?;
     uart::bind(bindings)?;
@@ -431,16 +443,19 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// Every class's validator schema.
 #[must_use]
 pub fn schemas() -> Vec<ClassSchema> {
-    let mut all = Vec::new();
-    all.push(dport::schema());
-    all.push(efuse::schema());
-    all.push(gpio::schema());
-    all.push(intmatrix::schema());
-    all.push(rng::schema());
-    all.push(system::schema());
-    all.push(timg::schema());
-    all.push(uart::schema());
-    all
+    alloc::vec![
+        aes::schema(),
+        dport::schema(),
+        efuse::schema(),
+        gpio::schema(),
+        intmatrix::schema(),
+        rng::schema(),
+        rsa::schema(),
+        sha::schema(),
+        system::schema(),
+        timg::schema(),
+        uart::schema(),
+    ]
 }
 
 #[cfg(test)]
