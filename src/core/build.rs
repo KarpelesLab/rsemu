@@ -175,6 +175,7 @@ features! {
     "dev-stm32-fmc",
     "dev-stm32-usbfs",
     "dev-stm32-hash",
+    "dev-stm32-cryp",
     "dev-stm32-flash",
     "dev-stm32-sysboot",
     "dev-stm32-flash-h7",

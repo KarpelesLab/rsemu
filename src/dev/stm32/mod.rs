@@ -37,6 +37,7 @@
 //! | [`crc`] | `st.crc` | the CRC calculation unit, fixed on an F4 and programmable from the F0/F3/F7/L4 on |
 //! | [`usbfs`] | `st.usbfs` | the USB full-speed **device** peripheral (the STM32F0x2 and STM32WB `USB` block), on the USB bus |
 //! | [`hash`] | `st.hash` | the hash processor: SHA-1/MD5 (plus SHA-224/256 on `v2`), HMAC, and the `CSR` context swap |
+//! | [`cryp`] | `st.cryp` | the CRYP processor: AES ECB/CBC/CTR/GCM/GMAC/CCM with key preparation, DES/TDES ECB/CBC, FIFOs, DMA and the GCM/CCM context swap (RM0433 §35) |
 //! | [`iwdg`] | `st.iwdg` | the independent watchdog: a down-counter on the LSI that resets the board |
 //! | [`wwdg`] | `st.wwdg` | the window watchdog, which also resets the board when a kick comes *early* |
 //! | [`dbgmcu`] | `st.dbgmcu` | the debug unit: `IDCODE` and the freeze bits that stop a peripheral while a debugger has the core halted |
@@ -183,6 +184,10 @@ pub mod usbfs;
 #[cfg(feature = "dev-stm32-hash")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-hash")))]
 pub mod hash;
+
+#[cfg(feature = "dev-stm32-cryp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-cryp")))]
+pub mod cryp;
 
 #[cfg(feature = "dev-stm32-flash")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-flash")))]
@@ -335,6 +340,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     usbfs::register(registry)?;
     #[cfg(feature = "dev-stm32-hash")]
     hash::register(registry)?;
+    #[cfg(feature = "dev-stm32-cryp")]
+    cryp::register(registry)?;
     #[cfg(feature = "dev-stm32-flash")]
     flash::register(registry)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
@@ -428,6 +435,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     usbfs::bind(bindings)?;
     #[cfg(feature = "dev-stm32-hash")]
     hash::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-cryp")]
+    cryp::bind(bindings)?;
     #[cfg(feature = "dev-stm32-flash")]
     flash::bind(bindings)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
@@ -520,6 +529,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(usbfs::schema());
     #[cfg(feature = "dev-stm32-hash")]
     out.push(hash::schema());
+    #[cfg(feature = "dev-stm32-cryp")]
+    out.push(cryp::schema());
     #[cfg(feature = "dev-stm32-flash")]
     out.push(flash::schema());
     #[cfg(feature = "dev-stm32-flash-h7")]

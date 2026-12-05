@@ -292,6 +292,7 @@ full = [
     "dev-stm32-fmc",
     "dev-stm32-usbfs",
     "dev-stm32-hash",
+    "dev-stm32-cryp",
     "dev-stm32-flash",
     "dev-stm32-rtc",
     "dev-stm32-rcc",
@@ -2738,6 +2739,25 @@ dev-stm32-usbfs = ["bus-usb"]
 # including the proof that it shares vector 80 with the RNG. No emulator source
 # was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-hash = []
+
+# The STM32 CRYP cryptographic processor (src/dev/stm32/cryp.rs): one class,
+# `st.cryp`, the AES/DES/TDES engine of the STM32H753 that Foundation
+# Passport's firmware uses for storage encryption. AES-128/192/256 in ECB, CBC
+# and CTR with the key-preparation step an ECB/CBC decryption needs (the model
+# leaves the end of the FIPS 197 key schedule in the write-only key registers,
+# so a driver that skips it decrypts wrongly, as on the part); GCM/GMAC and CCM
+# through their init/header/payload/final phases with the context-swap
+# registers and NPBLB; DES and TDES in ECB and CBC; the eight-word IN and OUT
+# FIFOs with their flags, the DATATYPE swaps, FFLUSH, IV registers that move
+# after every block, the INMIS/OUTMIS interrupt, and level DMA requests for
+# DMAMUX1 lines 76/77. Blocks are processed the moment the FIFOs allow, so BUSY
+# is never seen set. Written from ST RM0433 Rev 9 S35 and the CMSIS
+# stm32h753xx.h (Apache-2.0), with FIPS 197, FIPS 46-3 and SP 800-38A/C/D for
+# the algorithms, and tested against their published vectors (and SP 800-20's
+# DES ones). No emulator, HAL or driver source was consulted (ROADMAP.md S1).
+# `no_std + alloc`, no `unsafe`. Pulls `purecrypto` -- permitted -- for the AES
+# and DES block primitives; the chaining is the peripheral's and lives here.
+dev-stm32-cryp = ["dep:purecrypto"]
 
 # The STM32 embedded flash interface (src/dev/stm32/flash.rs): the controller
 # at 0x4002_3C00 on an F4 and 0x4002_2000 on an L4, and **the array behind
