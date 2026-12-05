@@ -411,18 +411,46 @@ fn a_transactional_frame_is_one_scheduler_event_on_the_f4_block_too() {
     }
 }
 
-/// On the wire the edges are the events, two a bit, because something on the
-/// other end of `SCK` is watching them.
+/// On the wire the edges are the events, two a bit, when something on the
+/// other end of `SCK` may be watching them — here, because the peripheral is
+/// told to assume so.
 #[test]
 fn a_wired_frame_keeps_an_event_for_every_edge() {
     for br in [0u16, 3] {
         for bits in [8u8, 9] {
             let h = harness_with(Variant::Fifo, Link::Wired);
+            h.spi.deliver_per_edge(true);
+            assert!(!h.spi.frame_level());
             h.set_ds(bits);
             h.enable_master(br << CR1_BR_SHIFT);
             let frame = u64::from(bits) * (1u64 << (br + 1));
             h.send_frame(bits, 0x0a);
             assert_eq!(h.walk(frame), 2 * u32::from(bits), "BR={br}, {bits} bits");
+            assert_eq!(h.read(0x08) & SR_BSY, 0, "BR={br}, {bits} bits");
+        }
+    }
+}
+
+/// With nothing on its nets nothing can watch an edge, and a wired frame is
+/// one event, at its end — where `SR` and the requests move (`bus::spi`,
+/// *Frame-level delivery*).
+#[test]
+fn a_wired_frame_nothing_watches_is_one_event() {
+    for br in [0u16, 3] {
+        for bits in [8u8, 9] {
+            let h = harness_with(Variant::Fifo, Link::Wired);
+            assert!(h.spi.frame_level(), "nothing on the nets");
+            h.set_ds(bits);
+            h.enable_master(br << CR1_BR_SHIFT);
+            let frame = u64::from(bits) * (1u64 << (br + 1));
+            h.send_frame(bits, 0x0a);
+            assert_eq!(h.walk(frame - 1), 0, "BR={br}, {bits} bits");
+            assert_ne!(
+                h.read(0x08) & SR_BSY,
+                0,
+                "BR={br}, {bits} bits: still going"
+            );
+            assert_eq!(h.walk(1), 1, "BR={br}, {bits} bits");
             assert_eq!(h.read(0x08) & SR_BSY, 0, "BR={br}, {bits} bits");
         }
     }
