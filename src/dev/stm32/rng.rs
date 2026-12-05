@@ -95,9 +95,32 @@
 //! real duration rather than a number of scheduler rounds.
 //!
 //! The block is [lazily advanced](crate::core::sched): it registers no event
-//! loop, publishes the tick its next word is due, and the scheduler catches it
-//! up before the guest's poll of `SR` is answered. Nothing here sleeps and
-//! nothing reads the host clock.
+//! loop, and the scheduler catches it up before the guest's poll of `SR` is
+//! answered. Nothing here sleeps and nothing reads the host clock.
+//!
+//! # When a word's instant is published
+//!
+//! Only when something has to see the word land *at* its instant (#125). A
+//! word changes `SR.DRDY` and `DR`, and nothing else unless `CR.IE` is set:
+//! then the interrupt line rises with it, and the scheduler has to come back
+//! at that tick to raise it. With `IE` clear, every observer of the word is
+//! a read, and a read catches the block up to where its maker stands before
+//! it is answered — through the live view of a processor on its own crystal,
+//! and at the accessor's position ([`LazyLink::accessor_tick`]) on a crystal
+//! it shares, as `st.tim` and `st.iwdg` place theirs. So `DRDY` reads set
+//! from exactly the tick it always did, and the word is the stream's next
+//! either way. Publishing the instant anyway cost a scheduler round per word,
+//! which a firmware drawing a megabyte by polling `DRDY` paid a quarter of a
+//! million times.
+//!
+//! The other observer is [`core::idle`](crate::core::idle). A poll of `SR` is
+//! steady ([`MemOps::steady_read`]), and a skip of it is exact only if it
+//! stops short of the tick `DRDY` sets. So the word's instant is still
+//! published, as the tick a read's answer next changes
+//! ([`Device::next_read_change_tick`]): a skip stops short of that, and a
+//! round does not end at it. Skipping on or off, the rounds are the same.
+//! The seed and clock errors need no event of their own: both set on the
+//! `RNGEN` write that starts the block.
 //!
 //! # The clock
 //!
@@ -184,7 +207,7 @@ use crate::core::rand::{Stream, derive_seed};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
@@ -390,9 +413,17 @@ struct Registers {
     /// [`LockRank::LEAF`](crate::core::sync::LockRank::LEAF), so that call may
     /// not take a lock.
     tick: AtomicU64,
-    /// The absolute tick of the next word, or [`u64::MAX`] for none. Same
-    /// no-lock rule.
+    /// The absolute tick of the next word, or [`u64::MAX`] for none —
+    /// whether or not anything needs it at its instant. Same no-lock rule.
+    next_word: AtomicU64,
+    /// [`Registers::next_word`] when something needs the word at its
+    /// instant (`Registers::publish`), and [`u64::MAX`] otherwise: the event
+    /// the scheduler is told. Same no-lock rule.
     next_event: AtomicU64,
+    /// Publish every word's instant whatever `IE` says: what this block did
+    /// before #125, kept so that a test can hold the two to each other
+    /// ([`Rng::set_eager_events`]). Not machine state.
+    eager: AtomicBool,
     /// `RCC_AHB2ENR.RNGEN` and `RCC_AHB2RSTR.RNGRST`, as a board's wires
     /// deliver them.
     gate: ClockGate,
@@ -425,12 +456,21 @@ impl Registers {
         self.tick.store(state.tick, Ordering::Relaxed);
         // The contract says a reported event is strictly in the future, or
         // catch-up makes no progress and the device stalls where it stands.
-        let next = if state.ready_at <= state.tick {
+        //
+        let word = if state.ready_at <= state.tick {
             NO_DEADLINE
         } else {
             state.ready_at
         };
-        self.next_event.store(next, Ordering::Relaxed);
+        self.next_word.store(word, Ordering::Relaxed);
+        // And an *event* only if something needs the word at its instant
+        // (the module's *When a word's instant is published*): the
+        // interrupt. A write that sets `IE` with a word pending republishes
+        // on its way out, and the access's settle ends the writer's round
+        // at the word.
+        let needed = state.cr & CR_IE != 0 || self.eager.load(Ordering::Relaxed);
+        let event = if needed { word } else { NO_DEADLINE };
+        self.next_event.store(event, Ordering::Relaxed);
     }
 
     /// Arm the next word, if anything should be coming.
@@ -498,9 +538,19 @@ impl Registers {
             // A debug access advances nothing (`ROADMAP.md` §15, invariant 5).
             return;
         }
+        // Asked first, with no lock held: where the accessor stands, when
+        // that is not where catch-up puts the block — on a crystal the
+        // accessor shares, where catch-up stops at the round's start. Without
+        // a published event to end that round at, a word would otherwise
+        // show up only when the round did. `None` on a crystal the core has
+        // to itself, where catch-up already gets there.
+        let at = self.lazy.accessor_tick(attrs.requester.0);
         // A refusal means catch-up for this device is already running further
         // up the stack; the access is answered from where the device stands.
         self.lazy.sync(self.tick.load(Ordering::Relaxed));
+        if let Some(at) = at {
+            self.advance_to(at);
+        }
     }
 
     /// The other half of [`Registers::sync`], at the end of the access it was for:
@@ -513,6 +563,15 @@ impl Registers {
     /// The absolute tick of the next event, as the scheduler is told it.
     fn next_event_tick(&self) -> Option<u64> {
         match self.next_event.load(Ordering::Relaxed) {
+            NO_DEADLINE => None,
+            at => Some(at),
+        }
+    }
+
+    /// The absolute tick of the next word, event or not: where a read of
+    /// `SR` next answers differently.
+    fn next_word_tick(&self) -> Option<u64> {
+        match self.next_word.load(Ordering::Relaxed) {
             NO_DEADLINE => None,
             at => Some(at),
         }
@@ -677,6 +736,20 @@ impl Gated for Registers {
         }
         self.refresh_irq();
     }
+
+    fn gate_enable(&self, high: bool) {
+        if self.gate.clocked() == high {
+            // Not an edge: a board's first drive of the pin, or RCC
+            // republishing every gate after a load.
+            self.gate.set_enable(high);
+            return;
+        }
+        // The ticks before the edge are counted by the level they had. With
+        // no event published the block can stand well behind the edge, and
+        // caught up after it would count those ticks under the new level.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        self.gate.set_enable(high);
+    }
 }
 
 impl Registers {
@@ -762,7 +835,8 @@ impl MemOps for Registers {
     /// No read of `CR`, `SR`, `NSCR` or `HTCR` has a side effect, and what
     /// they say moves only through a write on the bus or at this block's own
     /// event — `DRDY` setting at `ready_at`, which is published as
-    /// [`Device::next_event_tick`] and so bounds any skip. The catch-up a
+    /// [`Device::next_read_change_tick`] whether or not it is an event the
+    /// scheduler stops at (#125), and so bounds any skip. The catch-up a
     /// read makes first only brings the block to the instant of the read,
     /// where the scheduler would have brought it anyway.
     ///
@@ -843,7 +917,9 @@ impl Rng {
             irq: Mutex::with_rank(LockRank::WIRE, None),
             lazy: LazyLink::new(),
             tick: AtomicU64::new(0),
+            next_word: AtomicU64::new(NO_DEADLINE),
             next_event: AtomicU64::new(NO_DEADLINE),
+            eager: AtomicBool::new(false),
             gate: ClockGate::new(),
             meter: Arc::new(EntropyMeter::new()),
         });
@@ -924,6 +1000,17 @@ impl Rng {
     #[must_use]
     pub fn entropy_meter(&self) -> &Arc<EntropyMeter> {
         &self.regs.meter
+    }
+
+    /// Publish every word's instant as this block's next event, whether or
+    /// not `CR.IE` asks for it — what the block did before #125, and a
+    /// scheduler round per word. For a test that holds the two behaviours
+    /// to each other; nothing guest-visible differs.
+    #[doc(hidden)]
+    pub fn set_eager_events(&self, on: bool) {
+        self.regs.eager.store(on, Ordering::Relaxed);
+        let state = self.regs.state.lock();
+        self.regs.publish(&state);
     }
 
     /// Take the interrupt output.
@@ -1071,7 +1158,16 @@ impl Device for Rng {
         self.regs.next_event_tick()
     }
 
+    fn next_read_change_tick(&self) -> Option<u64> {
+        // The next word whether or not it is an event: `SR` is steady until
+        // then, and a skip of a poll on it has to stop short (#125).
+        self.regs.next_word_tick()
+    }
+
     fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access can be placed where its maker stands
+        // (`Registers::sync`).
+        handle.read_at_readers();
         self.regs.lazy.attach(handle);
     }
 }
@@ -1411,6 +1507,52 @@ mod tests {
             .build_shared();
         Device::connect(d, IRQ_PIN, WireSource::new(wire, id)).expect("the irq pin");
         probe
+    }
+
+    #[test]
+    fn a_word_is_an_event_only_while_ie_is_set() {
+        // #125: with `IE` clear nothing needs the word at its instant, so it
+        // is no event — but `SR` still changes there, which a skip of a poll
+        // on it has to know.
+        let d = rng_at_seed(4);
+        let probe = watch(&d);
+        write(&d, CR, CR_RNGEN);
+        let due = d.latency();
+        assert_eq!(Device::next_event_tick(&d), None);
+        assert_eq!(Device::next_read_change_tick(&d), Some(due));
+
+        // Setting `IE` with the word pending makes it one, at the same tick.
+        d.advance_to(due - 1);
+        write(&d, CR, CR_RNGEN | CR_IE);
+        assert_eq!(Device::next_event_tick(&d), Some(due));
+        assert_eq!(Device::next_read_change_tick(&d), Some(due));
+        assert!(!probe.high.load(Ordering::Relaxed));
+        d.advance_to(due);
+        assert!(probe.high.load(Ordering::Relaxed), "the word, on its tick");
+        assert_eq!(Device::next_event_tick(&d), None, "nothing more is coming");
+
+        // And clearing it takes the next word's event away again.
+        read(&d, DR);
+        assert_eq!(Device::next_event_tick(&d), Some(2 * due));
+        write(&d, CR, CR_RNGEN);
+        assert_eq!(Device::next_event_tick(&d), None);
+        assert_eq!(Device::next_read_change_tick(&d), Some(2 * due));
+        // A catch-up straight past it lands the word all the same.
+        d.advance_to(5 * due);
+        assert_eq!(read(&d, SR) & SR_DRDY, SR_DRDY);
+        assert_eq!(Device::next_read_change_tick(&d), None);
+    }
+
+    #[test]
+    fn eager_events_publish_every_word() {
+        // What the block did before #125, for a test to hold the two to
+        // each other.
+        let d = rng_at_seed(4);
+        d.set_eager_events(true);
+        write(&d, CR, CR_RNGEN);
+        assert_eq!(Device::next_event_tick(&d), Some(d.latency()));
+        d.set_eager_events(false);
+        assert_eq!(Device::next_event_tick(&d), None);
     }
 
     #[test]
