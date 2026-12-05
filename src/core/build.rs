@@ -220,6 +220,7 @@ features! {
     "machine-stm32l4s5",
     "dev-rp2350",
     "dev-nrf52",
+    "dev-samd51",
     "machine-rp2350a",
     "machine-rp2350a-riscv",
     "cpu-z80",

@@ -316,6 +316,10 @@ pub mod rp2;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nrf52")))]
 pub mod nrf52;
 
+#[cfg(feature = "dev-samd51")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-samd51")))]
+pub mod samd51;
+
 #[cfg(feature = "dev-q35")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-q35")))]
 pub mod q35;

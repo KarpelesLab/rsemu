@@ -1755,6 +1755,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::rp2::register(&mut reg)?;
     #[cfg(feature = "dev-nrf52")]
     crate::dev::nrf52::register(&mut reg)?;
+    #[cfg(feature = "dev-samd51")]
+    crate::dev::samd51::register(&mut reg)?;
     #[cfg(feature = "dev-lcdc")]
     crate::dev::lcd::register(&mut reg)?;
     #[cfg(any(
@@ -1999,6 +2001,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::rp2::bind(&mut b)?;
     #[cfg(feature = "dev-nrf52")]
     crate::dev::nrf52::bind(&mut b)?;
+    #[cfg(feature = "dev-samd51")]
+    crate::dev::samd51::bind(&mut b)?;
     #[cfg(feature = "dev-lcdc")]
     crate::dev::lcd::bind(&mut b)?;
     #[cfg(any(
@@ -2276,6 +2280,10 @@ pub fn classes() -> ClassTable {
     }
     #[cfg(feature = "dev-nrf52")]
     for schema in crate::dev::nrf52::schemas() {
+        table.insert(schema);
+    }
+    #[cfg(feature = "dev-samd51")]
+    for schema in crate::dev::samd51::schemas() {
         table.insert(schema);
     }
     #[cfg(feature = "cpu-x86")]

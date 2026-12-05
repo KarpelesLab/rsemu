@@ -334,6 +334,7 @@ full = [
     "machine-stm32h753",
     "machine-stm32l4s5",
     "dev-nrf52",
+    "dev-samd51",
     "machine-nrf52832",
     "machine-nrf52840",
     "dev-rp2350",
@@ -3630,6 +3631,16 @@ dev-rp2350 = ["dev-arm", "bus-spi", "bus-i2c", "bus-usb", "dev-medium"]
 # (permitted) for the AES behind ECB, CCM and AAR. `no_std + alloc`, no
 # `unsafe`.
 dev-nrf52 = ["bus-spi", "bus-i2c", "dep:purecrypto"]
+
+# Microchip SAM D5x peripherals (src/dev/samd51/): the byte-lane register
+# decode and INTENCLR/INTENSET/INTFLAG shape every SAM D5x block shares,
+# written once, and the blocks an ATSAMD51 firmware such as the BitBox02's
+# talks to. Written from Microchip's SAM D5x/E5x Family Data Sheet
+# (DS60001507), with register offsets from the Apache-2.0 SAMD51 device family
+# pack. Needs `bus-spi`, `bus-i2c` and `bus-usb` for the SERCOMs and the USB
+# device, and `purecrypto` (permitted) for the AES and ICM hashes. `no_std +
+# alloc`, no `unsafe`.
+dev-samd51 = ["bus-spi", "bus-i2c", "bus-usb", "dep:purecrypto"]
 
 # The RP2350A board (machines/rp2350a.machine plus the classes it names): a
 # Raspberry Pi RP2350A as a Pico 2 carries it -- two Cortex-M33 cores with
