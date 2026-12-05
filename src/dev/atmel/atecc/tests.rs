@@ -244,10 +244,9 @@ fn a_command_this_model_does_not_implement_says_so_rather_than_guessing() {
     let (dev, bus) = provisioned();
     wake(&bus);
     let _ = read_packet(&bus);
-    // `DeriveKey`, `KDF` and `SecureBoot` are the three the module docs admit
-    // to. A parse error is the honest answer; an invented message layout would
-    // not be.
-    for op in [OP_DERIVEKEY, OP_KDF, OP_SECUREBOOT] {
+    // `KDF` and `SecureBoot` are the two the module docs admit to. A parse
+    // error is the honest answer; an invented message layout would not be.
+    for op in [OP_KDF, OP_SECUREBOOT] {
         assert_eq!(
             status(&dev, &bus, &command(op, 0x00, 0x0000, &[0u8; 32])),
             STATUS_PARSE
@@ -3377,4 +3376,237 @@ fn the_serial_property_lands_in_config_bytes_0_to_3_and_8_to_12() {
             "`{bad}` is not a serial"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// WriteConfig and DeriveKey, against DS20005927A Tables 2-8 and 2-9
+// ---------------------------------------------------------------------------
+
+/// `config_image` with `SlotConfig`/`KeyConfig` replaced for some slots.
+fn config_with(slots: &[(usize, u16, u16)]) -> Vec<u8> {
+    let mut config = config_image();
+    for (slot, slot_config, key_config) in slots {
+        config[SLOTCONFIG_OFFSET + slot * 2..][..2].copy_from_slice(&slot_config.to_le_bytes());
+        config[KEYCONFIG_OFFSET + slot * 2..][..2].copy_from_slice(&key_config.to_le_bytes());
+    }
+    config
+}
+
+/// A part with `config` and `data`, both zones locked, held awake and woken.
+fn locked_with(config: Vec<u8>, data: Vec<u8>) -> (Atecc, Arc<I2cBus>) {
+    let (dev, bus) = build(&[
+        ("config", Value::Media(Media::new("config", config))),
+        ("data", Value::Media(Media::new("data", data))),
+        ("lock", Value::Str("data".into())),
+        ("watchdog-ticks", Value::Uint(0)),
+    ]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    (dev, bus)
+}
+
+/// An encrypted 32-byte write of block `b` of slot `s` under `session`, with
+/// the integrity MAC of §4.2 I: the status.
+fn write_under(
+    dev: &Atecc,
+    bus: &I2cBus,
+    (s, b): (u16, u16),
+    session: &[u8; 32],
+    plain: &[u8; 32],
+) -> u8 {
+    let mut data: Vec<u8> = plain.iter().zip(session).map(|(p, k)| p ^ k).collect();
+    let mut msg = session.to_vec();
+    msg.extend_from_slice(&[OP_WRITE, 0x82, (s << 3) as u8, b as u8, 0xee, 0x01, 0x23]);
+    msg.extend_from_slice(&[0; 25]);
+    msg.extend_from_slice(plain);
+    data.extend_from_slice(Sha256::digest(&msg).as_ref());
+    status(
+        dev,
+        bus,
+        &command(OP_WRITE, 0x82, (b << 8) | (s << 3), &data),
+    )
+}
+
+#[test]
+fn bit_14_alone_makes_a_slot_encrypt_whatever_bit_15_says() {
+    // DS20005927A Table 2-8: `0000` Always, `0001` PubInvalid, `001X` and
+    // `10XX` Never, `X1XX` Encrypt.
+    for bits in 0u8..16 {
+        let want = match bits {
+            0b0000 => WriteConfig::Always,
+            0b0001 => WriteConfig::PubInvalid,
+            0b0100..=0b0111 | 0b1100..=0b1111 => WriteConfig::Encrypt,
+            _ => WriteConfig::Never,
+        };
+        assert_eq!(WriteConfig::decode(bits), want, "WriteConfig {bits:04b}");
+    }
+    // End to end: slot 10 is `1100` under its own key, slot 11 `1000`.
+    let (dev, bus) = locked_with(
+        config_with(&[(10, 0xca00, 0), (11, 0x8b00, 0)]),
+        data_image(),
+    );
+    let plain = [0x6du8; 32];
+    assert_eq!(
+        status(&dev, &bus, &command(OP_WRITE, 0x82, 10 << 3, &plain)),
+        STATUS_EXEC,
+        "an Encrypt slot takes nothing in the clear"
+    );
+    let session = host_gendig(&dev, &bus, 10, &[0; 32]);
+    assert_eq!(
+        write_under(&dev, &bus, (10, 0), &session, &plain),
+        STATUS_OK
+    );
+    assert_eq!(dev.slot(10).unwrap()[..32], plain);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_WRITE, 0x82, 11 << 3, &plain)),
+        STATUS_EXEC,
+        "`1000` is Never"
+    );
+}
+
+/// What DS20005927A §9.4 says `DeriveKey` writes: SHA-256 of the source key,
+/// opcode, mode, `param2`, SN<8>, SN<0:1>, 25 zeros and `TempKey`.
+fn derived(source: &[u8; 32], mode: u8, target: u16, temp: &[u8; 32]) -> Vec<u8> {
+    let mut msg = source.to_vec();
+    msg.extend_from_slice(&[OP_DERIVEKEY, mode, target as u8, (target >> 8) as u8]);
+    msg.extend_from_slice(&[0xee, 0x01, 0x23]);
+    msg.extend_from_slice(&[0; 25]);
+    msg.extend_from_slice(temp);
+    Sha256::digest(&msg).as_ref().to_vec()
+}
+
+#[test]
+fn derivekey_creates_on_bit_12_rolls_without_it_and_checks_the_bit_15_mac() {
+    // Table 2-9: bit 13 allows it, bit 12 takes the parent (`WriteKey`)
+    // rather than the target, bit 15 wants an authorising MAC; bit 14 is
+    // "X". Slot 11 is the parent, `LimitedUse`, and `ReqAuth` on slot 0.
+    const PARENT: [u8; 32] = [0xb1; 32];
+    const T10: [u8; 32] = [0x10; 32];
+    const T12: [u8; 32] = [0x12; 32];
+    const T13: [u8; 32] = [0x13; 32];
+    let mut data = data_image();
+    for (slot, bytes) in [(10, T10), (11, PARENT), (12, T12), (13, T13)] {
+        let at = slot_offset(slot) as usize;
+        data[at..at + 32].copy_from_slice(&bytes);
+    }
+    let secret = 0x0080;
+    let (dev, bus) = locked_with(
+        config_with(&[
+            // `0011`: create from slot 11.
+            (10, 0x3b00 | secret, 0),
+            (11, 0x0020 | secret, 0x0080),
+            // `1010`: roll, with a MAC under slot 11.
+            (12, 0xab00 | secret, 0),
+            // `0110`: roll — bit 14 is not the create bit — and LimitedUse,
+            // which a roll ignores on its target.
+            (13, 0x6b20 | secret, 0),
+            // A P-256 private key is never a DeriveKey target.
+            (14, 0x2000 | secret, 0x0001 | (4 << 2)),
+        ]),
+        data,
+    );
+    let counter = |dev: &Atecc| {
+        let out = call(dev, &bus, &command(OP_COUNTER, 0x00, 0x0000, &[]));
+        u32::from_le_bytes([out[0], out[1], out[2], out[3]])
+    };
+
+    // Roll: the target's own bytes, and no count for its LimitedUse.
+    let temp = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 13, &[])),
+        STATUS_OK
+    );
+    assert_eq!(dev.slot(13).unwrap()[..32], derived(&T13, 0, 13, &temp)[..]);
+    assert_eq!(
+        counter(&dev),
+        0,
+        "\"DeriveKey always ignores LimitedUse for the target key\""
+    );
+
+    // Create: the parent's ReqAuth first...
+    let _ = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 10, &[])),
+        STATUS_EXEC
+    );
+    assert_eq!(host_checkmac(&dev, &bus, 0, &KEY0), STATUS_OK);
+    let temp = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 10, &[])),
+        STATUS_OK
+    );
+    // ...and then the parent's bytes, and one use of the limited parent.
+    assert_eq!(
+        dev.slot(10).unwrap()[..32],
+        derived(&PARENT, 0, 10, &temp)[..]
+    );
+    assert_eq!(counter(&dev), 1);
+
+    // The MAC: missing, wrong, right.
+    let temp = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 12, &[])),
+        STATUS_PARSE
+    );
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 12, &[0; 32])),
+        STATUS_MISCOMPARE
+    );
+    assert_eq!(
+        dev.slot(12).unwrap()[..32],
+        T12,
+        "a wrong MAC derives nothing"
+    );
+    let mut msg = PARENT.to_vec();
+    msg.extend_from_slice(&[OP_DERIVEKEY, 0x00, 12, 0x00, 0xee, 0x01, 0x23]);
+    let mac = Sha256::digest(&msg).as_ref().to_vec();
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 12, &mac)),
+        STATUS_OK
+    );
+    assert_eq!(dev.slot(12).unwrap()[..32], derived(&T12, 0, 12, &temp)[..]);
+
+    // The refusals of §9.4 and Table 9-14.
+    let _ = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 14, &[])),
+        STATUS_EXEC,
+        "an ECC private key"
+    );
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x01, 13, &[])),
+        STATUS_PARSE,
+        "mode bits 1-0 must be zero"
+    );
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x04, 13, &[])),
+        STATUS_EXEC,
+        "Mode<2> against a random TempKey"
+    );
+}
+
+#[test]
+fn derivekey_needs_only_the_configuration_zone_locked() {
+    // §9.4: "DeriveKey always returns an error if ... the configuration zone
+    // has not been locked" — that zone, not the data zone.
+    let (dev, bus) = build(&[
+        (
+            "config",
+            Value::Media(Media::new("config", config_with(&[(13, 0x2d80, 0)]))),
+        ),
+        ("data", Value::Media(Media::new("data", data_image()))),
+        ("lock", Value::Str("config".into())),
+        ("watchdog-ticks", Value::Uint(0)),
+    ]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    let temp = host_nonce(&dev, &bus);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 13, &[])),
+        STATUS_OK
+    );
+    assert_eq!(
+        dev.slot(13).unwrap()[..32],
+        derived(&[0; 32], 0, 13, &temp)[..]
+    );
 }

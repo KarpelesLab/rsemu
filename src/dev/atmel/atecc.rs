@@ -75,8 +75,20 @@
 //! undone by a failed one on the same slot ("The SWI GPIO", below);
 //! `ReqRandom` wants a `TempKey` the part made itself; a `LimitedUse` key
 //! counts `Counter[0]` up on every use and fails, with `Counter` itself, at
-//! the `CountMatch` value. `DeriveKey` rolls or creates a key (without the
-//! authorising-MAC variant). The 608's message-digest buffer is filled by
+//! the `CountMatch` value. `DeriveKey` rolls or creates a key, with the
+//! authorising MAC when the target asks for one (DS20005927A §9.4).
+//!
+//! **One departure from the ATECC508A sheet is deliberate and open.**
+//! DS20005927A §2.2.5 clears `AuthValid` when "Any command is executed that
+//! uses a key requiring prior authorization", and sets `AuthKeyID` only from
+//! a `CheckMac` "run with Mode<1> set to one". This model keeps the
+//! authorisation until sleep or a miss on that slot, and takes it from any
+//! matching `CheckMac`: the only firmware it is checked against authorises
+//! with `CheckMac` mode `01` (bit 1 clear) on 608 parts that work in
+//! production (rsemu #27's comment, §4.2 B), and the 608's own sheet, which
+//! would say whether it changed the rule, is not public. A model that
+//! followed the 508A text would refuse that firmware's PIN path outright.
+//! The 608's message-digest buffer is filled by
 //! `Nonce` and `SHA` target `01` and read by `Sign` mode bit 5. An SWI part's
 //! **GPIO** is `Info` mode 3 under config byte 16, on the `gpio` wire ("The
 //! SWI GPIO", below). The `ATECC608C` is a part.
@@ -158,15 +170,21 @@
 //!   does yet.
 //! * `KDF`, `SecureBoot` and the 608's `KDF`-adjacent modes. They answer a
 //!   parse error, and the module says so rather than inventing a message
-//!   layout. `DeriveKey` is modelled without the authorising MAC of
-//!   `WriteConfig` bit 3.
+//!   layout.
 //! * The `VolatileKey`, `SecureBootPersistent` and `IO protection key` (608)
-//!   features.
+//!   features, and the 508A's `LastKeyUse` limit on slot 15 (DS20005927A
+//!   §3.2.6): a `LimitedUse` slot 15 counts `Counter[0]` like the others.
+//! * `GenKey`'s restrictions once the data zone is locked (DS20005927A §9.7:
+//!   `SlotConfig` bit 13 for a new key, `KeyConfig.PubInfo` for a public key,
+//!   `ReqAuth` for both). `GenKey` here checks only `KeyConfig.Private` and
+//!   `SlotLocked`.
 //! * **The monotonic counters' representation.** They are values here, and on
 //!   the die they are configuration bytes 52–67 in a packed encoding designed
 //!   so that a count can only go up as bits are burned. A host reads them with
 //!   `Counter`, which is exact; a host that reads *configuration bytes 52–67*
-//!   sees zeros rather than that encoding.
+//!   sees whatever was written there before the zone locked (zeros on a part
+//!   nobody wrote, a provisioning template's bytes otherwise), never the
+//!   live count.
 //! * **`ChipMode`'s watchdog selection.** tWATCHDOG is the `watchdog-ticks`
 //!   property rather than a field decoded out of the configuration zone,
 //!   because the period is in *this board's* clock domain and a configuration
@@ -1602,17 +1620,32 @@ fn slot_offset(slot: usize) -> u64 {
 // Slot policy (§2.2.5 SlotConfig, §2.2.6 KeyConfig)
 // ---------------------------------------------------------------------------
 
-/// What `SlotConfig.WriteConfig` permits.
-///
 /// What `SlotConfig.WriteConfig` permits a `Write`.
 ///
-/// §2.2.5's table for the `Write` command: `0000` always, `0001` PubInvalid,
-/// `01xx` encrypted, and `001x` and `1xxx` never. Bit 1 is not "encrypted":
-/// it is what *`DeriveKey`* and *`GenKey`* read, which is why a Coldcard's
-/// slot 1 (`0010`,
-/// the DeriveKey target it destroys to brick itself) is never written after
-/// the lock, while slots 3, 5, 6 and 8–14 (`0100`) take every encrypted write
-/// its PIN code makes (rsemu #27's comment, §3.2 and §6).
+/// DS20005927A §2.2.3, Table 2-8 ("Write Configuration Bits: Write
+/// Command"), bits 15:12 of `SlotConfig`:
+///
+/// ```text
+///   0 0 0 0  Always      "Clear text writes are always permitted on this slot."
+///   0 0 0 1  PubInvalid  "If a validated public key is stored in the slot,
+///                         writes are prohibited."
+///   0 0 1 X  Never       "Writes are never permitted on this slot using the
+///                         Write command."
+///   1 0 X X  Never       (the same)
+///   X 1 X X  Encrypt     "Writes to this slot require a properly computed MAC,
+///                         and the input data must be encrypted by the system
+///                         with WriteKey"
+/// ```
+///
+/// So bit 14 alone makes a slot `Encrypt`, whatever bit 15 says — "the
+/// tables overlap: for example, a code of 0110 indicates a slot which can be
+/// written in encrypted form using the Write command and can also be the
+/// target of an unauthorized DeriveKey command" (§2.2.3). Bit 13 is not
+/// "encrypted": it is what *`DeriveKey`* and *`GenKey`* read, which is why a
+/// Coldcard's slot 1 (`0010`, the DeriveKey target it destroys to brick
+/// itself) is never written after the lock, while slots 3, 5, 6 and 8–14
+/// (`0100`) take every encrypted write its PIN code makes (rsemu #27's
+/// comment, §3.2 and §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteConfig {
     Always,
@@ -1626,7 +1659,7 @@ impl WriteConfig {
         match bits & 0x0f {
             0b0000 => WriteConfig::Always,
             0b0001 => WriteConfig::PubInvalid,
-            0b0100..=0b0111 => WriteConfig::Encrypt,
+            bits if bits & 0b0100 != 0 => WriteConfig::Encrypt,
             _ => WriteConfig::Never,
         }
     }
@@ -2251,6 +2284,16 @@ impl Shared {
         slot: usize,
         with_temp_key: bool,
     ) -> core::result::Result<(), u8> {
+        Shared::check_auth(state, slot)?;
+        if with_temp_key {
+            Shared::check_random(state, slot)?;
+        }
+        Shared::spend_limited_use(state, slot)
+    }
+
+    /// `KeyConfig.ReqAuth` of `slot`: `AuthValid`, with `AuthKeyID` the slot
+    /// its `AuthKey` names.
+    fn check_auth(state: &State, slot: usize) -> core::result::Result<(), u8> {
         let key_config = state.key_config(slot);
         if key_config & 0x0080 != 0 {
             let auth = ((key_config >> 8) & 0x0f) as u8;
@@ -2258,12 +2301,26 @@ impl Shared {
                 return Err(STATUS_EXEC);
             }
         }
-        if with_temp_key
-            && key_config & 0x0040 != 0
+        Ok(())
+    }
+
+    /// `KeyConfig.ReqRandom` of `slot`: a `TempKey` the part made itself.
+    fn check_random(state: &State, slot: usize) -> core::result::Result<(), u8> {
+        if state.key_config(slot) & 0x0040 != 0
             && (!state.temp_key_valid || state.temp_key_from_input)
         {
             return Err(STATUS_EXEC);
         }
+        Ok(())
+    }
+
+    /// `SlotConfig.LimitedUse` of `slot`: DS20005927A §3.2.5, "any use of
+    /// the keys will cause the counter to increment automatically prior to
+    /// the operation being performed. If the counter has reached its limit,
+    /// then the command will return an error code, and no counter change
+    /// will occur" — the limit being [`COUNTER_MAX`], or the 608's
+    /// `CountMatch` value.
+    fn spend_limited_use(state: &mut State, slot: usize) -> core::result::Result<(), u8> {
         if state.slot_config(slot) & 0x0020 != 0 {
             let used = state.counters[0];
             if used >= COUNTER_MAX || state.count_match().is_some_and(|m| used >= m) {
@@ -2684,22 +2741,29 @@ impl Shared {
         Ok(alloc::vec![STATUS_OK])
     }
 
-    /// `DeriveKey` (§9.2): replace a slot's key with a digest of its parent
-    /// and `TempKey`.
+    /// `DeriveKey`: replace a slot's key with a digest of a key and
+    /// `TempKey`.
     ///
-    /// The target's `WriteConfig` says whether it may be derived and from
-    /// what (§2.2.5's table for `DeriveKey`): bit 1 set allows it, bit 2 set
-    /// takes the parent from the target's `WriteKey` ("create") and clear
-    /// from the target itself ("roll"), and bit 0 set with bit 1 is invalid.
-    /// The new key is SHA-256 of `ParentKey ‖ Opcode ‖ Mode ‖ Param2[2] ‖
-    /// SN[8] ‖ SN[0:1] ‖ 0x00 × 25 ‖ TempKey`, the `GenDig` layout, which is
-    /// the reading rsemu #27's comment leaves open (§6, "DeriveKey") and the
-    /// only thing a host can observe of it is that the old key stops working:
-    /// a Coldcard destroys its pairing key this way to brick itself, rolling
-    /// slot 1 under a random nonce whose `TempKey` it never computes.
+    /// DS20005927A §9.4, the ATECC508A complete data sheet, whose `DeriveKey`
+    /// the 608 keeps under the same opcode. The target's `WriteConfig` decides
+    /// (Table 2-9, "Write Configuration Bits: DeriveKey Command"):
     ///
-    /// Bit 3 — an authorising MAC in the data — is not modelled, and such a
-    /// slot answers an execution error rather than a guessed MAC check.
+    /// ```text
+    ///   Bit 15 Bit 14 Bit 13 Bit 12  Source
+    ///     0      X      1      0     Target  "can be run without authorizing MAC. (Roll)"
+    ///     1      X      1      0     Target  "Authorizing MAC required ... (Roll)"
+    ///     0      X      1      1     Parent  "can be run without authorizing MAC. (Create)"
+    ///     1      X      1      1     Parent  "Authorizing MAC required ... (Create)"
+    ///     X      X      0      X     —       "may not be used as the target"
+    /// ```
+    ///
+    /// and §9.4 the rest, quoted at each check below. The new key is
+    /// SHA-256 of "Target or Parent key (depending upon SlotConfig<12>) ‖
+    /// Opcode ‖ Param1 ‖ Param2 ‖ SN<8> ‖ SN<0:1> ‖ 25 bytes Zeros ‖
+    /// TempKey.value" (§9.4, the table after Table 9-15). A Coldcard
+    /// destroys its pairing key this way to brick itself: slot 1 is `0010`,
+    /// a roll with no MAC, under a random nonce whose `TempKey` it never
+    /// computes (rsemu #27's comment, §4.2 N).
     fn op_derivekey(
         &self,
         state: &mut State,
@@ -2707,32 +2771,79 @@ impl Shared {
         param2: u16,
         data: &[u8],
     ) -> core::result::Result<Vec<u8>, u8> {
-        if !data.is_empty() {
+        // Table 9-14: Mode "Bits 7-3: Must be zero ... Bits 1-0: Must be
+        // zero"; the data is "0 or 32" bytes, the optional MAC.
+        if mode & !0x04 != 0 || !(data.is_empty() || data.len() == 32) {
             return Err(STATUS_PARSE);
-        }
-        if !state.data_locked() || !state.temp_key_valid {
-            return Err(STATUS_EXEC);
         }
         let target = usize::from(param2 & 0x0f);
         let write_config = (state.slot_config(target) >> 12) as u8;
-        if write_config & 0b0010 == 0 || write_config & 0b1001 != 0 {
+        // "SlotConfig<TargetKey>.Bit13 must be set or DeriveKey will return
+        // an error. DeriveKey always returns an error if KeyConfig indicates
+        // that the slot contains an ECC private key, if the configuration
+        // zone has not been locked, or if the TargetKey slot is individually
+        // locked using SlotLocked."
+        if write_config & 0b0010 == 0
+            || state.is_private(target)
+            || !state.config_locked()
+            || state.slot_locked(target)
+        {
             return Err(STATUS_EXEC);
         }
-        if state.slot_locked(target) {
+        // "the Nonce command must have been run to create a valid nonce in
+        // TempKey ... In all cases, Mode<2> must match the state of
+        // TempKey.SourceFlag or the command will return an error."
+        if !state.temp_key_valid || (mode & 0x04 != 0) != state.temp_key_from_input {
             return Err(STATUS_EXEC);
         }
-        // Mode bit 2 must agree with `TempKey.SourceFlag`, as in `MAC`.
-        if (mode & 0x04 != 0) != state.temp_key_from_input {
-            return Err(STATUS_EXEC);
+        let create = write_config & 0b0001 != 0;
+        let needs_mac = write_config & 0b1000 != 0;
+        // "where the ParentKey ID is always SlotConfig<TargetKey>.WriteKey".
+        let parent = state.write_key(target);
+        let source = if create { parent } else { target };
+        // "If KeyConfig.ReqRandom is one for the source key, this nonce must
+        // have been created with the internal RNG".
+        Shared::check_random(state, source)?;
+        // "If performing a Roll Key operation and KeyConfig<TargetKey>.ReqAuth
+        // is one, then the appropriate authorization must have been performed
+        // using KeyConfig<TargetKey>.AuthKey"; for a Create Key operation, and
+        // "If an input MAC is required", the parent's.
+        if !create {
+            Shared::check_auth(state, target)?;
         }
-        let parent = if write_config & 0b0100 != 0 {
-            state.write_key(target)
-        } else {
-            target
-        };
-        self.use_key(state, target, true)?;
+        if create || needs_mac {
+            Shared::check_auth(state, parent)?;
+            // "If a parent key is involved in the operation ... and
+            // SlotConfig<ParentKey>.LimitedUse is also set, DeriveKey returns
+            // an error if Counter<0> has reached its limit. DeriveKey always
+            // ignores LimitedUse for the target key." Counted as any other
+            // use of a limited key is (§3.2.5).
+            Shared::spend_limited_use(state, parent)?;
+        }
+        if needs_mac {
+            // "an input MAC must be present and have been computed as
+            // follows: SHA-256(ParentKey, Opcode, Param1, Param2, SN<8>,
+            // SN<0:1>)". Which status a wrong one answers is not said; this
+            // model answers the miscompare `CheckMac` does.
+            if data.len() != 32 {
+                return Err(STATUS_PARSE);
+            }
+            let mut msg = Vec::with_capacity(39);
+            msg.extend_from_slice(&state.key_bytes(parent));
+            msg.push(OP_DERIVEKEY);
+            msg.push(mode);
+            msg.extend_from_slice(&param2.to_le_bytes());
+            msg.push(state.serial[8]);
+            msg.extend_from_slice(&state.serial[0..2]);
+            if Sha256::digest(&msg).as_ref() != data {
+                return Err(STATUS_MISCOMPARE);
+            }
+        }
+        // A MAC sent to a slot that does not ask for one is not checked:
+        // Table 9-14 allows the field either way, and §9.4 checks it only
+        // "If SlotConfig<TargetKey>.Bit15 is set".
         let mut msg = Vec::with_capacity(96);
-        msg.extend_from_slice(&state.key_bytes(parent));
+        msg.extend_from_slice(&state.key_bytes(source));
         msg.push(OP_DERIVEKEY);
         msg.push(mode);
         msg.extend_from_slice(&param2.to_le_bytes());
