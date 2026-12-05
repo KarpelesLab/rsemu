@@ -283,4 +283,42 @@ pub trait FastMem {
     /// divergence, which `ROADMAP.md` §0 makes a state-hash divergence, which
     /// the differential harnesses fail on.
     fn note_fast_load(&mut self) {}
+
+    /// Whether a block that goes back to its own entry may do it without a
+    /// call — `jit::x86`'s direct self-link — and so whether a backend asks
+    /// [`FastMem::link_room`] at all.
+    ///
+    /// `true` is two promises, one about the frontend this host runs under
+    /// and one about the host:
+    ///
+    /// * a block that leaves through [`Opcode::GOTO_TB`] to its own entry PC
+    ///   is entered again under the key it was lifted under, and the
+    ///   frontend's `enter` has nothing to do there that
+    ///   [`FastMem::link_room`] has not already answered for;
+    /// * a run of boundaries handed to [`IrHost::stretch`] is the same run
+    ///   whenever it is handed over, as long as nothing reaches the host in
+    ///   between — so a backend may let a block go round several times and
+    ///   hand over every run it owes, in order, at its next call into the
+    ///   host.
+    ///
+    /// [`Opcode::GOTO_TB`]: crate::ir::Opcode::GOTO_TB
+    /// [`IrHost::stretch`]: crate::ir::IrHost::stretch
+    fn links(&self) -> bool {
+        false
+    }
+
+    /// How many ticks a block may charge going back to its own entry,
+    /// round after round, without a call into this host: each round's
+    /// [`IrHost::headroom`] question answered ahead of time, so that the run
+    /// it owes would have been taken whole, the allowance is not spent at
+    /// the boundary it goes back through, and nothing this host still has
+    /// to say at a block's entry is pending. Zero for none.
+    ///
+    /// Asked once per block entered through a chain, at the first round's
+    /// end, and only of a host that answers [`FastMem::links`].
+    ///
+    /// [`IrHost::headroom`]: crate::ir::IrHost::headroom
+    fn link_room(&mut self) -> u64 {
+        0
+    }
 }

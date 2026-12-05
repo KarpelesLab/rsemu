@@ -516,6 +516,11 @@ impl Engine {
             helper_args: [0; super::abi::HELPER_ARGS],
             helper_out: [0; 2],
             helper_error: core::ptr::null_mut(),
+            link_room: 0,
+            link_budget: 0,
+            owed: 0,
+            linked: 0,
+            linked_insns: 0,
         };
 
         // SAFETY: `offset` names the first byte of a function this buffer

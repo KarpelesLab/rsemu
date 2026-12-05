@@ -248,6 +248,19 @@ pub struct Ctx {
     pub helper_out: [u64; 2],
     /// See [`Ctx::helper_args`].
     pub helper_error: *mut c_void,
+    /// `jit::x86::rt::Ctx::link_room` and the four after it: the x86
+    /// backend's direct self-link. Kept here so the two contexts stay one
+    /// layout; **this backend never reads them** — it emits no link — and
+    /// its runtime leaves them zero.
+    pub link_room: u64,
+    /// See [`Ctx::link_room`].
+    pub link_budget: u64,
+    /// See [`Ctx::link_room`].
+    pub owed: u64,
+    /// See [`Ctx::link_room`].
+    pub linked: u64,
+    /// See [`Ctx::link_room`].
+    pub linked_insns: u64,
 }
 
 /// How many operand cells [`Ctx::helper_args`] has: the x86 backend's
@@ -858,6 +871,11 @@ mod tests {
             core::mem::offset_of!(Ctx, helper_error),
             core::mem::offset_of!(crate::jit::x86::rt::Ctx, helper_error)
         );
+        assert_eq!(core::mem::offset_of!(Ctx, link_room) as i32, x86::LINK_ROOM);
+        assert_eq!(
+            core::mem::offset_of!(Ctx, linked_insns) as i32,
+            x86::LINKED_INSNS
+        );
         assert_eq!(
             core::mem::size_of::<Ctx>(),
             core::mem::size_of::<crate::jit::x86::rt::Ctx>(),
@@ -1014,6 +1032,11 @@ mod tests {
                 helper_args: [0; HELPER_ARGS],
                 helper_out: [0; 2],
                 helper_error: core::ptr::null_mut(),
+                link_room: 0,
+                link_budget: 0,
+                owed: 0,
+                linked: 0,
+                linked_insns: 0,
             };
             let mut stopped = None;
             for (i, &(lo, hi)) in ranges.iter().enumerate() {

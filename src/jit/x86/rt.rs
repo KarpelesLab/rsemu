@@ -72,7 +72,7 @@ use crate::jit::dispatch::{Chain, Frontend, Step, StoreLog};
 use crate::jit::{BlockId, CodeRef, FastMem};
 
 use super::buf::{CodeBuf, DEFAULT_CAPACITY};
-use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_under};
+use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_linked};
 
 /// Why a compiled block stopped, as generated code reports it in `rax`.
 ///
@@ -341,7 +341,29 @@ pub struct Ctx {
     /// run then ends in ([`status::HELPER`]). A local of the call that
     /// entered generated code, live for the whole of it.
     pub helper_error: *mut Option<Error>,
+    /// The ticks a block may still charge going back to its own entry
+    /// without a call — the direct self-link `compile` emits at a
+    /// `goto_tb` to the block's entry (its "Direct self-links"). Zero for
+    /// none: an unchained run, a host that does not answer
+    /// [`FastMem::links`], a chain with an exit flag. [`LINK_UNASKED`] until
+    /// the first round of a chained entry asks the host
+    /// ([`Vtable::link`]).
+    pub link_room: u64,
+    /// How many more rounds the chain's budget allows ([`Chain::link_budget`]).
+    pub link_budget: u64,
+    /// Rounds taken through the link whose runs the host has not been
+    /// handed. `flush_thunk` hands them over before anything else.
+    pub owed: u64,
+    /// Rounds taken through the link that the chain has not counted, and
+    /// the guest instructions they retired. `chain_thunk` counts them
+    /// before anything else.
+    pub linked: u64,
+    /// See [`Ctx::linked`].
+    pub linked_insns: u64,
 }
+
+/// [`Ctx::link_room`] before the host has been asked.
+pub const LINK_UNASKED: u64 = u64::MAX;
 
 /// Byte offsets into [`Ctx`], as generated code bakes them in.
 ///
@@ -394,6 +416,18 @@ pub mod off {
     pub const HELPER_ARGS: i32 = 232;
     /// [`Ctx::helper_out`](super::Ctx::helper_out).
     pub const HELPER_OUT: i32 = 264;
+    /// [`Ctx::blocks_run`](super::Ctx::blocks_run).
+    pub const BLOCKS_RUN: i32 = 216;
+    /// [`Ctx::link_room`](super::Ctx::link_room).
+    pub const LINK_ROOM: i32 = 288;
+    /// [`Ctx::link_budget`](super::Ctx::link_budget).
+    pub const LINK_BUDGET: i32 = 296;
+    /// [`Ctx::owed`](super::Ctx::owed).
+    pub const OWED: i32 = 304;
+    /// [`Ctx::linked`](super::Ctx::linked).
+    pub const LINKED: i32 = 312;
+    /// [`Ctx::linked_insns`](super::Ctx::linked_insns).
+    pub const LINKED_INSNS: i32 = 320;
 }
 
 /// The direct-link thunk: what a block calls at its exit instead of returning.
@@ -470,6 +504,11 @@ pub struct Vtable {
     /// count, the operands in [`Ctx::helper_args`] and the results to
     /// [`Ctx::helper_out`]. Returns zero, or non-zero when the helper failed.
     pub helper: unsafe extern "sysv64" fn(*mut c_void, u64, u64) -> u64,
+    /// [`FastMem::link_room`], stored in [`Ctx::link_room`] and returned.
+    pub link: unsafe extern "sysv64" fn(*mut c_void) -> u64,
+    /// Hand the host the runs [`Ctx::owed`] counts, the second argument
+    /// naming the summary of the flush they are rounds of.
+    pub hand_over: unsafe extern "sysv64" fn(*mut c_void, u64),
 }
 
 /// Byte offsets into [`Vtable`], as generated code bakes them in.
@@ -488,6 +527,10 @@ pub mod vt {
     pub const FAST_STORE: i32 = 40;
     /// [`Vtable::helper`](super::Vtable::helper).
     pub const HELPER: i32 = 48;
+    /// [`Vtable::link`](super::Vtable::link).
+    pub const LINK: i32 = 56;
+    /// [`Vtable::hand_over`](super::Vtable::hand_over).
+    pub const HAND_OVER: i32 = 64;
 }
 
 /// Reconstitute the context a thunk was handed.
@@ -690,6 +733,108 @@ unsafe extern "sysv64" fn flush_thunk<H: IrHost + FastMem>(
         replay::<H>(raw, lo, hi)
     }
 }
+
+/// Hand the host the runs of the rounds a block went round through its
+/// direct self-link ([`Ctx::owed`]), one [`IrHost::stretch`] per round, in
+/// order — the stretches `flush_thunk` would have made at each round's
+/// exit, and the same ones, because nothing reached the host in between.
+///
+/// Called by the block itself, ahead of the flush at its `goto_tb` when the
+/// link is not taken — a block compiled with a link has that one flush and
+/// no other call, so nothing else could reach the host first — and `lo` is
+/// that flush's summary: `compile` emits a link only for a range with one.
+/// [`FastMem::link_room`] answered for every round's headroom ahead of
+/// time.
+unsafe extern "sysv64" fn hand_over_thunk<H: IrHost + FastMem>(raw: *mut c_void, lo: u64) {
+    // SAFETY: as `flush_thunk`: `raw` is the live context, `c.block` and
+    // `c.events` the block and event table it is running.
+    unsafe {
+        let c = ctx(raw);
+        let block = &*c.block;
+        let all = core::slice::from_raw_parts(c.events, c.event_count as usize);
+        hand_over::<H>(c, block, all, lo);
+    }
+}
+
+/// [`hand_over_thunk`]'s body.
+fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], lo: u64) {
+    let owed = core::mem::take(&mut c.owed);
+    let Some(&Event::Head {
+        before,
+        after,
+        count,
+        last,
+        ..
+    }) = all.get(lo as usize)
+    else {
+        return;
+    };
+    let Some(head) = block.marks().get(..=last as usize) else {
+        return;
+    };
+    let [.., mark] = head else {
+        return;
+    };
+    let earlier = match head {
+        [.., earlier, _] if count > 1 => Some(earlier),
+        _ => None,
+    };
+    // SAFETY: `c.host` is the `&mut H` the run was entered with, live for
+    // the whole call and borrowed by nothing else while a thunk runs.
+    let host = unsafe { host_of::<H>(c) };
+    for _ in 0..owed {
+        host.stretch(&Stretch {
+            before: u64::from(before),
+            prev: earlier,
+            last: mark,
+            after: u64::from(after),
+            count: u64::from(count),
+        });
+    }
+}
+
+/// Ask how far a block may go round through its direct self-link: the
+/// chain's budget ([`Chain::link_budget`]) and the host's room
+/// ([`FastMem::link_room`]), kept in [`Ctx::link_budget`] and
+/// [`Ctx::link_room`]; the room is returned. Asked by a block's first round
+/// after a chained entry, so an entry into a block with no link pays
+/// nothing for it but the store that marks the room unasked.
+unsafe extern "sysv64" fn link_thunk<F, H>(raw: *mut c_void) -> u64
+where
+    F: Frontend<H> + ?Sized,
+    H: IrHost + StoreLog + FastMem,
+{
+    // SAFETY: as `chain_thunk`: `raw` is the live context, `c.host` its
+    // host and `c.chain_ctl` the `&mut Chain` the same call was given, three
+    // distinct objects.
+    unsafe {
+        let c = ctx(raw);
+        let chain = &*c.chain_ctl.cast::<Chain<'_, F, H>>();
+        let budget = chain.link_budget();
+        let host = host_of::<H>(c);
+        let room = if budget != 0 && host.links() {
+            host.link_room()
+        } else {
+            0
+        };
+        c.link_budget = budget;
+        c.link_room = room;
+        room
+    }
+}
+
+/// [`Vtable::link`] outside a chain, which has no links: never asked, since
+/// [`Ctx::link_room`] is zero there rather than unasked.
+unsafe extern "sysv64" fn no_link_thunk(raw: *mut c_void) -> u64 {
+    // SAFETY: `raw` is the live context, as for every thunk.
+    unsafe {
+        ctx(raw).link_room = 0;
+    }
+    0
+}
+
+/// The thunk that answers [`Vtable::link`] under a chain.
+pub type LinkFn = unsafe extern "sysv64" fn(*mut c_void) -> u64;
 
 /// The event-by-event replay: every range a host is not handed whole.
 ///
@@ -957,6 +1102,17 @@ where
     unsafe {
         let c = ctx(raw);
         let block = &*c.block;
+        let chain = &mut *c.chain_ctl.cast::<Chain<'_, F, H>>();
+        // The rounds a direct self-link took, which are steps this chain did
+        // not make; their runs were handed over by the flush at this
+        // block's exit, which every way out of it passes first.
+        debug_assert_eq!(c.owed, 0, "a block left with runs it never handed over");
+        if c.linked != 0 {
+            chain.linked(
+                core::mem::take(&mut c.linked),
+                core::mem::take(&mut c.linked_insns),
+            );
+        }
         let temps = temps_of(c, block.temp_count());
         let host = host_of::<H>(c);
         // Before anything can observe guest state — the drain below reaches a
@@ -966,7 +1122,6 @@ where
         // instruction, and exactly one exit is reached, so this is what
         // retired — at a fault too.
         let retired = c.boundaries.saturating_sub(1) as usize;
-        let chain = &mut *c.chain_ctl.cast::<Chain<'_, F, H>>();
         let next = match c.out_status {
             status::GOTO | status::LOOKUP => Some(c.out_pc),
             status::EXIT => Some(host_of::<H>(c).read_slot(chain.pc_slot()) as u64),
@@ -1005,6 +1160,9 @@ where
         c.mark = -1;
         c.committed = 0;
         c.blocks_run = c.blocks_run.wrapping_add(1);
+        // A new entry, so the budget and the host are asked afresh, by the
+        // block's first round, if it has a link at all.
+        c.link_room = LINK_UNASKED;
         // Four of `Engine::run`'s fields are deliberately not reset.
         // `out_pc`, `fault_at` and `fault_error` are written by the path that
         // reads them and by no other — a terminator and the fault sequence —
@@ -1027,6 +1185,8 @@ impl Vtable {
             fast_tick: fast_tick_thunk::<H>,
             fast_store: fast_store_thunk::<H>,
             helper: helper_thunk::<H>,
+            link: no_link_thunk,
+            hand_over: hand_over_thunk::<H>,
         }
     }
 }
@@ -1082,6 +1242,9 @@ pub struct Engine {
     /// stores in place at an exit — the largest
     /// [`Compiled::stores_slots`] among them. Cleared with the buffer.
     stored: u32,
+    /// Whether blocks compiled from now on may go back to their own entry
+    /// without a call ([`compile_linked`]).
+    links: bool,
     ticks: u64,
     boundaries: u64,
     mark: Option<u32>,
@@ -1109,6 +1272,7 @@ impl Engine {
             in_place: false,
             exits: Exits::default(),
             stored: 0,
+            links: false,
             ticks: 0,
             boundaries: 0,
             mark: None,
@@ -1159,6 +1323,17 @@ impl Engine {
     /// code, and the caller interprets the block.
     pub fn set_exits(&mut self, exits: Exits) {
         self.exits = exits;
+    }
+
+    /// Whether blocks compiled from now on may go back to their own entry
+    /// without a call: for a host that answers
+    /// [`FastMem::links`], which
+    /// [`Dispatcher`](crate::jit::Dispatcher) asks as it asks for
+    /// [`Engine::set_exits`]. A block compiled this way still asks the host
+    /// at run time ([`FastMem::link_room`]), so running it against one that
+    /// says no is only the exit it always was.
+    pub fn set_links(&mut self, links: bool) {
+        self.links = links;
     }
 
     /// Fill the temporary frame with `value`, for a differential that needs to
@@ -1262,7 +1437,7 @@ impl Engine {
     ///
     /// [`Refusal`], naming the op or the shape that stopped it.
     pub fn compile(&mut self, block: &Block) -> core::result::Result<CodeRef, Refusal> {
-        let compiled = match compile_under(block, self.regs, self.slots, self.exits) {
+        let compiled = match compile_linked(block, self.regs, self.slots, self.exits, self.links) {
             Ok(c) => c,
             Err(e) => {
                 self.stats.refused += 1;
@@ -1353,7 +1528,7 @@ impl Engine {
         // SAFETY: `block` is a live reference held for the whole call, and no
         // chain hook is given, so nothing re-points the context at anything
         // else.
-        unsafe { self.enter_at(core::ptr::from_ref(block), code, host, None) }
+        unsafe { self.enter_at(core::ptr::from_ref(block), code, host, None, None) }
     }
 
     /// Execute the block `id` names, and let it **jump straight on** to its
@@ -1401,15 +1576,17 @@ impl Engine {
             chain_thunk::<F, H> as ChainFn,
             core::ptr::from_mut(chain).cast::<c_void>(),
         );
+        let links = link_thunk::<F, H> as LinkFn;
         // SAFETY: `block` names a `Block` the chain's own cache holds, and the
         // chain outlives this call. What keeps it valid for the whole run is
         // `Chain::step`'s contract: it never inserts, so the cache's slot
         // vector never reallocates, and it re-points the context at its
         // successor before anything can invalidate the block it replaced.
-        unsafe { self.enter_at(block, code, host, Some(hook)) }
+        unsafe { self.enter_at(block, code, host, Some(hook), Some(links)) }
     }
 
-    /// Enter `block`'s compiled code, with or without a link hook.
+    /// Enter `block`'s compiled code, with or without a link hook — and, with
+    /// one, `links`: the thunk that answers [`Vtable::link`] for that chain.
     ///
     /// # Safety
     ///
@@ -1423,6 +1600,7 @@ impl Engine {
         code: CodeRef,
         host: &mut H,
         chain: Option<(ChainFn, *mut c_void)>,
+        links: Option<LinkFn>,
     ) -> Option<Result<Outcome>> {
         if !self.is_live(code) {
             return None;
@@ -1501,7 +1679,10 @@ impl Engine {
         // pointer is valid until the TLB is flushed, and a flush happens at a
         // block boundary (`Tlb::sync`) — never inside one.
         let (plan, stores) = host.mem_plans();
-        let vt = Vtable::of::<H>();
+        let mut vt = Vtable::of::<H>();
+        if let Some(link) = links {
+            vt.link = link;
+        }
         let mut helper_error: Option<Error> = None;
         let mut ctx = Ctx {
             temps: self.temps.as_mut_ptr(),
@@ -1536,7 +1717,16 @@ impl Engine {
             helper_args: [0; HELPER_ARGS],
             helper_out: [0; 2],
             helper_error: &raw mut helper_error,
+            link_room: 0,
+            link_budget: 0,
+            owed: 0,
+            linked: 0,
+            linked_insns: 0,
         };
+        // Links only under a chain, which is what counts them.
+        if links.is_some() {
+            ctx.link_room = LINK_UNASKED;
+        }
 
         // SAFETY: `offset` names the first byte of a function this buffer
         // holds, in the current generation (`is_live` above), emitted by
@@ -1706,6 +1896,21 @@ mod tests {
             off::OUT_STATUS
         );
         assert_eq!(core::mem::offset_of!(Ctx, slots) as i32, off::SLOTS);
+        assert_eq!(
+            core::mem::offset_of!(Ctx, blocks_run) as i32,
+            off::BLOCKS_RUN
+        );
+        assert_eq!(core::mem::offset_of!(Ctx, link_room) as i32, off::LINK_ROOM);
+        assert_eq!(
+            core::mem::offset_of!(Ctx, link_budget) as i32,
+            off::LINK_BUDGET
+        );
+        assert_eq!(core::mem::offset_of!(Ctx, owed) as i32, off::OWED);
+        assert_eq!(core::mem::offset_of!(Ctx, linked) as i32, off::LINKED);
+        assert_eq!(
+            core::mem::offset_of!(Ctx, linked_insns) as i32,
+            off::LINKED_INSNS
+        );
         assert_eq!(
             core::mem::offset_of!(Ctx, helper_args) as i32,
             off::HELPER_ARGS

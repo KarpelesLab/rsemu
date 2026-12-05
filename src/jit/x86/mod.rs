@@ -100,7 +100,7 @@ mod tests;
 
 pub use buf::{CodeBuf, DEFAULT_CAPACITY};
 pub use compile::{
-    Compiled, Exits, Refusal, Regs, Slots, compile, compile_for, compile_under, compile_with,
-    compiles,
+    Compiled, Exits, Refusal, Regs, Slots, compile, compile_for, compile_linked, compile_under,
+    compile_with, compiles,
 };
 pub use rt::{ChainFn, Ctx, Engine, EngineStats, Event, Linkage, Vtable};

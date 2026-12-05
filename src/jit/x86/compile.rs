@@ -102,6 +102,48 @@
 //! boundary is known well enough to do that, and what happens otherwise —
 //! the call, exactly as before.
 //!
+//! ### Direct self-links
+//!
+//! A block that leaves through [`Opcode::GOTO_TB`] to its own entry — a loop
+//! that is one block — can go round again without leaving generated code:
+//! [`compile_linked`], for a host that answers
+//! [`FastMem::links`](crate::jit::FastMem::links). Every round otherwise
+//! costs the exit's flush (the host is handed the round's run) and the chain
+//! thunk (the dispatcher's step at the boundary), and when the block reaches
+//! nothing else in the host, every one of those calls only says *yes, go
+//! round*. The link asks once and counts instead:
+//!
+//! * **Which blocks.** The terminator is a `goto_tb` naming the entry, the
+//!   exit stores its boundary itself ([`Exits::Stored`]), and nothing in the
+//!   block reaches the host — no access, no slot read by a call, no helper,
+//!   no fence, no `brcond` — so the exit's flush is the block's only call,
+//!   over every event it has, with a summary. Between two rounds, then,
+//!   generated code touches only the temporary frame, the slot array and the
+//!   context.
+//! * **What is asked.** At the end of a round, ahead of the exit's flush,
+//!   [`off::LINK_ROOM`] is compared with what one round charges. It starts
+//!   each chained entry unasked, and the first round asks
+//!   ([`Vtable::link`](super::rt::Vtable::link)): the chain's block budget,
+//!   and [`FastMem::link_room`](crate::jit::FastMem::link_room), the host's
+//!   headroom with nothing pending at an entry. More room than the round
+//!   charges means the round's run would have been taken whole and the
+//!   allowance is not spent at the boundary it goes back through — the two
+//!   questions the flush and the step would have asked — and the budget
+//!   means the step would not have ended the chain on its count.
+//! * **What is owed.** A round taken this way adds one to [`off::OWED`] and
+//!   [`off::LINKED`] and jumps back to the chain entry, having stored the
+//!   exit boundary as the exit would; the per-block context fields are left
+//!   as entry made them, since no flush ran. When a round's link is not
+//!   taken, the block hands the host every owed run first, in order
+//!   ([`Vtable::hand_over`](super::rt::Vtable::hand_over)), then flushes and
+//!   leaves as it always did; the chain thunk counts the owed steps before it
+//!   makes its own. What the host is handed is therefore exactly what the
+//!   rounds' flushes would have handed it, later — and nothing reached it in
+//!   between, which is the second half of what `links` promises.
+//!
+//! The exit flag is the one question a round cannot answer without a call,
+//! so a chain with one has no links ([`Chain::link_budget`](crate::jit::dispatch::Chain::link_budget)).
+//!
 //! ### The flush answers, and generated code has to listen
 //!
 //! One thing has been added back, and it is per *region* rather than per guest
@@ -653,8 +695,27 @@ pub fn compile_under(
     slots: Slots,
     exits: Exits,
 ) -> Result<Compiled, Refusal> {
+    compile_linked(block, regs, slots, exits, false)
+}
+
+/// [`compile_under`] for a host that answers
+/// [`FastMem::links`](crate::jit::FastMem::links) or not: with `links`, a
+/// block that goes back to its own entry may do it without a call — see the
+/// module docs' "Direct self-links".
+///
+/// # Errors
+///
+/// As [`compile`].
+pub fn compile_linked(
+    block: &Block,
+    regs: Regs,
+    slots: Slots,
+    exits: Exits,
+    links: bool,
+) -> Result<Compiled, Refusal> {
     let mut compiler = Compiler::new(block, regs, slots)?;
     compiler.exit_policy = exits;
+    compiler.links = links;
     compiler.run()
 }
 
@@ -1158,6 +1219,9 @@ struct Compiler<'a> {
     exit_policy: Exits,
     /// One more than the highest slot an exit emitted so far stores in place.
     stored: u32,
+    /// Whether the host this is compiled for answers
+    /// [`FastMem::links`](crate::jit::FastMem::links).
+    links: bool,
 }
 
 /// The stack this backend reserves below its saved registers.
@@ -1274,6 +1338,7 @@ impl<'a> Compiler<'a> {
             chain: 0,
             exit_policy: Exits::Published,
             stored: 0,
+            links: false,
         })
     }
 
@@ -1288,7 +1353,13 @@ impl<'a> Compiler<'a> {
         // second set of pushes would grow the host stack once per guest
         // branch.
         self.chain = self.asm.here() as u64;
+        let link = self.self_link();
         for (at, inst) in insts.iter().enumerate() {
+            if let Some((link_at, ticks, insns)) = link
+                && link_at == at
+            {
+                self.link(at, ticks, insns);
+            }
             // Before the position a branch lands on, so the taken path skips
             // the range it did not execute — see the module docs.
             if let Some((lo, hi)) = self.plan.at[at] {
@@ -1425,15 +1496,15 @@ impl<'a> Compiler<'a> {
     /// A flush that answers *spent* never gets here: its `jcc` leaves for the
     /// pad first, with the boundary it stopped at unpublished, and the
     /// run-time publishes that one.
-    fn publish_exit(&mut self, at: usize) {
+    fn publish_exit(&mut self, at: usize) -> bool {
         let Exits::Stored { slots: limit } = self.exit_policy else {
-            return;
+            return false;
         };
         let Some((lo, hi)) = self.plan.at[at] else {
-            return;
+            return false;
         };
         if self.branches.iter().any(|&(_, target)| target == at) {
-            return;
+            return false;
         }
         let pending = self.plan.events[lo as usize..hi as usize]
             .iter()
@@ -1443,13 +1514,13 @@ impl<'a> Compiler<'a> {
                 _ => None,
             });
         let Some(record) = pending.and_then(|mark| self.block.marks().get(mark as usize)) else {
-            return;
+            return false;
         };
         let temps = self.block.temp_count();
         if record.live.iter().any(|&(slot, temp)| {
             u32::from(slot.0) >= limit || temp.index() >= temps || !self.alloc.frame_backed(temp)
         }) {
-            return;
+            return false;
         }
         if !record.live.is_empty() {
             self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::SLOTS);
@@ -1461,6 +1532,108 @@ impl<'a> Compiler<'a> {
             self.stored = self.stored.max(u32::from(slot.0) + 1);
         }
         self.asm.mov_mi(Reg::Rbx, off::PUBLISHED, 1);
+        true
+    }
+
+    /// Where this block may go back to its own entry without a call, and
+    /// what one round charges and retires: `(at, ticks, insns)`, `at` being
+    /// its `goto_tb`. See the module docs' "Direct self-links" for why each
+    /// condition is there.
+    fn self_link(&self) -> Option<(usize, u32, u32)> {
+        if !self.links || !matches!(self.exit_policy, Exits::Stored { .. }) {
+            return None;
+        }
+        let insts = self.block.insts();
+        let at = insts.len().checked_sub(1)?;
+        let last = &insts[at];
+        if last.op != Opcode::GOTO_TB
+            || last.imm.map(|k| k.bits() as u64) != Some(self.block.entry_pc)
+        {
+            return None;
+        }
+        // Nothing in the block reaches the host but the flush at its exit:
+        // no access, no slot read by a call, no helper, no fence, no branch.
+        if insts[..at].iter().zip(&self.in_place).any(|(inst, &pure)| {
+            (calls_inside(inst.op) && !pure)
+                || matches!(inst.op, Opcode::BRCOND | Opcode::FENCE)
+                || inst.op.is_terminator()
+        }) {
+            return None;
+        }
+        // One flush, over every event the block has, with a summary.
+        if self.plan.at[..at].iter().any(Option::is_some) {
+            return None;
+        }
+        let (lo, hi) = self.plan.at[at]?;
+        if lo != 0 || hi as usize != self.plan.events.len() {
+            return None;
+        }
+        let Event::Head {
+            before,
+            after,
+            count,
+            ..
+        } = self.plan.events[0]
+        else {
+            return None;
+        };
+        // Every boundary but the exit's begins a guest instruction.
+        Some((
+            at,
+            u32::from(before) + u32::from(after),
+            u32::from(count).saturating_sub(1),
+        ))
+    }
+
+    /// The direct self-link, emitted ahead of the exit's flush: where the
+    /// host has answered for this round ([`off::LINK_ROOM`] above what it
+    /// charges) and the chain's budget allows another, owe the round's run
+    /// to the next flush and its step to the next chain step, store the exit
+    /// boundary as the exit would, and jump back to this block's own chain
+    /// entry. Otherwise fall through into the exit as it always was.
+    fn link(&mut self, at: usize, ticks: u32, insns: u32) {
+        let ticks = i32::try_from(ticks).unwrap_or(i32::MAX);
+        let insns = i32::try_from(insns).unwrap_or(i32::MAX);
+        let mut slow = Vec::new();
+        self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::LINK_ROOM);
+        // Not asked yet in this entry: ask. A call where the exit's flush is
+        // one anyway, so the allocator has kept nothing in a volatile
+        // register across this point.
+        self.asm.alu_ri(Alu::Cmp, Reg::Rax, -1);
+        let asked = self.asm.jcc(Cc::Ne);
+        self.ctx_to_rdi();
+        self.call(vt::LINK);
+        self.asm.bind(asked);
+        // More room than the round charges: its run would have been taken
+        // whole, and the allowance is not spent at the boundary the round
+        // goes back through.
+        self.asm.alu_ri(Alu::Cmp, Reg::Rax, ticks);
+        slow.push(self.asm.jcc(Cc::Be));
+        self.asm.alu_mi(Alu::Cmp, Reg::Rbx, off::LINK_BUDGET, 0);
+        slow.push(self.asm.jcc(Cc::E));
+        self.asm.alu_ri(Alu::Sub, Reg::Rax, ticks);
+        self.asm.mov_mr(Reg::Rbx, off::LINK_ROOM, Reg::Rax);
+        self.asm.alu_mi(Alu::Sub, Reg::Rbx, off::LINK_BUDGET, 1);
+        self.bump(off::OWED);
+        self.bump(off::LINKED);
+        self.asm
+            .alu_mi(Alu::Add, Reg::Rbx, off::LINKED_INSNS, insns);
+        self.bump(off::BLOCKS_RUN);
+        let stored = self.publish_exit(at);
+        debug_assert!(stored, "a self-link whose exit is not stored in place");
+        let back = self.asm.jmp();
+        self.asm.bind_to(back, self.chain as usize);
+        for f in slow {
+            self.asm.bind(f);
+        }
+        // Not taken: the rounds that were are the host's before this one,
+        // which the flush that follows hands over.
+        self.asm.alu_mi(Alu::Cmp, Reg::Rbx, off::OWED, 0);
+        let none = self.asm.jcc(Cc::E);
+        self.ctx_to_rdi();
+        self.asm.mov_ri(Reg::Rsi, 0);
+        self.call(vt::HAND_OVER);
+        self.asm.bind(none);
     }
 
     /// Leave the block with `code` in `rax`.

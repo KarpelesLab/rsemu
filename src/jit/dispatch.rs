@@ -427,6 +427,10 @@ pub struct DispatchStats {
     /// unmeasured is a backend whose coverage rots, which is why it is
     /// counted rather than assumed.
     pub compiled: u64,
+    /// Of [`DispatchStats::linked`], the blocks that went back to their own
+    /// entry without a call at all — a backend's direct self-link
+    /// ([`FastMem::links`](crate::jit::FastMem::links)).
+    pub self_linked: u64,
 }
 
 /// A block boundary a chain got past and could not follow.
@@ -595,6 +599,45 @@ where
     #[must_use]
     pub fn block(&self, id: BlockId) -> Option<&Block> {
         self.cache.block(id)
+    }
+
+    /// How many more blocks the block now running may go back to its own
+    /// entry without a [`Chain::step`] — a backend's direct self-link — or
+    /// zero where it may not at all.
+    ///
+    /// A step at that block's exit would count the block against the
+    /// caller's budget, ask the exit flag and the host, look the successor
+    /// up and ask the frontend about it. The link is the step's answer when
+    /// none of that can say no: the budget is what this returns, the host
+    /// says so through [`FastMem::link_room`], the frontend through
+    /// [`FastMem::links`], and the successor is the block itself. The exit
+    /// flag is the one question a block cannot ask without a call, so a
+    /// chain with one has no links.
+    #[inline]
+    #[must_use]
+    pub fn link_budget(&self) -> u64 {
+        if self.exit.is_some() {
+            return 0;
+        }
+        // The block that is about to run is one more, as `step` counts it.
+        self.remaining.saturating_sub(self.blocks + 1) as u64
+    }
+
+    /// Count `blocks` direct self-links of the block now running, which
+    /// retired `insns` guest instructions between them, as the
+    /// [`Chain::step`] each of them stood in for would have.
+    #[inline]
+    pub fn linked(&mut self, blocks: u64, insns: u64) {
+        let blocks = usize::try_from(blocks).unwrap_or(usize::MAX);
+        self.stats.blocks += blocks as u64;
+        self.stats.chained += blocks as u64;
+        self.stats.compiled += blocks as u64;
+        self.stats.linked += blocks as u64;
+        self.stats.self_linked += blocks as u64;
+        self.blocks = self.blocks.saturating_add(blocks);
+        self.insns = self
+            .insns
+            .saturating_add(usize::try_from(insns).unwrap_or(usize::MAX));
     }
 
     /// The block the last [`Step::Go`] named, where the cache holds it.
@@ -1241,6 +1284,12 @@ impl Dispatcher {
                             },
                             None => crate::jit::x86::Exits::Published,
                         });
+                        #[cfg(all(
+                            feature = "jit-x86",
+                            target_os = "linux",
+                            target_arch = "x86_64"
+                        ))]
+                        engine.set_links(host.links());
                         match engine.compile(block) {
                             Ok(code) => Some(code),
                             // A refusal is not an error — the block is
