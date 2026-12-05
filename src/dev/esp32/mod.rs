@@ -13,7 +13,12 @@
 //! | --- | --- | --- |
 //! | [`intmatrix`] | `esp32s3.intmatrix` | the interrupt matrix: peripheral sources routed to each core's 32 interrupt inputs (the ESP32's lives in [`dport`]) |
 //! | [`dport`] | `esp32.dport` | the ESP32's DPORT: the APP CPU's reset, clock gate, stall and boot address, the cross-core interrupts, the interrupt matrix, cache control |
+//! | [`efuse`] | `esp32.efuse` | the eFuse controller: the blocks as data (MAC, chip revision, keys), read and program commands |
+//! | [`gpio`] | `esp32.gpio` | GPIO: pins as wires both ways, the output and enable latches, pin interrupts, the matrix's select registers |
+//! | [`rng`] | `esp32.rng` | the random number register, a seeded stream |
 //! | [`system`] | `esp32s3.system` | the ESP32-S3's SYSTEM: core 1's control, the cross-core interrupts, clock and reset enables |
+//! | [`timg`] | `esp32.timg` | a timer group: two 64-bit timers with alarms, the main watchdog, slow-clock calibration |
+//! | [`uart`] | `esp32.uart` | UART0–2: 128-byte FIFOs on a character port, the interrupt registers |
 //!
 //! # Sources
 //!
@@ -33,14 +38,22 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::core::error::{BusError, Error, Result};
+use crate::core::hosts::HostKind;
+use crate::core::props::Props;
+use crate::core::sched::{AccessKind, LazyHandle};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{Level, WireSource};
 use crate::machine::validate::ClassSchema;
 
 pub mod dport;
+pub mod efuse;
+pub mod gpio;
 pub mod intmatrix;
+pub mod rng;
 pub mod system;
+pub mod timg;
+pub mod uart;
 
 /// Which part a shared class is laid out for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -246,6 +259,127 @@ impl OutPin {
     }
 }
 
+/// Why each core last left reset, as `RTC_CNTL_RESET_STATE_REG` reports it
+/// (`soc/reset_reasons.h`: 1 power-on, 3 software system reset, 7/8 a timer
+/// group's watchdog resetting the digital core, 0x0b/0x11 one resetting a
+/// CPU, 0x0c a software CPU reset, 0x0d/0x10 the RTC watchdog).
+///
+/// The devices that reset something write the code here before they act,
+/// and `esp32.rtc-cntl` reads it: a rendezvous of the build, because the
+/// watchdogs live in the timer groups and the register in RTC_CNTL. It is
+/// guest-visible state, saved in RTC_CNTL's snapshot chunk.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct ResetCause {
+    cause: [AtomicU32; 2],
+}
+
+impl Default for ResetCause {
+    fn default() -> ResetCause {
+        ResetCause {
+            cause: [AtomicU32::new(POWER_ON), AtomicU32::new(POWER_ON)],
+        }
+    }
+}
+
+/// `RESET_REASON_CHIP_POWER_ON`.
+pub const POWER_ON: u32 = 0x01;
+
+impl ResetCause {
+    /// The kind the rendezvous is filed under.
+    pub const KIND: HostKind = HostKind::rendezvous("esp32-reset-cause");
+
+    /// The build's one record.
+    ///
+    /// # Errors
+    ///
+    /// If another kind of host object holds the name.
+    pub fn attach(props: &Props) -> Result<Arc<ResetCause>> {
+        props.host(Self::KIND, "reset-cause", ResetCause::default)
+    }
+
+    /// Core `core`'s last reset reason.
+    #[must_use]
+    pub fn get(&self, core: usize) -> u32 {
+        self.cause[core & 1].load(Ordering::Relaxed)
+    }
+
+    /// Record `code` for core `core`.
+    pub fn set(&self, core: usize, code: u32) {
+        self.cause[core & 1].store(code, Ordering::Relaxed);
+    }
+
+    /// Record `code` for both cores.
+    pub fn set_all(&self, code: u32) {
+        self.set(0, code);
+        self.set(1, code);
+    }
+}
+
+/// The scheduler side of a lazily advanced block: the tick reached, the next
+/// event, and the handle a register access catches up through.
+#[derive(Debug)]
+pub(crate) struct Lazy {
+    handle: Mutex<Option<LazyHandle>>,
+    tick: AtomicU64,
+    next: AtomicU64,
+}
+
+/// "No event" for [`Lazy::publish`].
+pub(crate) const NEVER: u64 = u64::MAX;
+
+impl Default for Lazy {
+    fn default() -> Lazy {
+        Lazy {
+            handle: Mutex::new(None),
+            tick: AtomicU64::new(0),
+            next: AtomicU64::new(NEVER),
+        }
+    }
+}
+
+impl Lazy {
+    /// Catch the device up to the guest's position, before an access. Call
+    /// with no lock of the device's held.
+    pub(crate) fn sync(&self, debug: bool) {
+        let handle = self.handle.lock().clone();
+        if let Some(handle) = handle {
+            let kind = if debug {
+                AccessKind::Debug
+            } else {
+                AccessKind::Guest
+            };
+            let _ = handle.sync(kind);
+        }
+    }
+
+    /// The tick reached.
+    pub(crate) fn now(&self) -> u64 {
+        self.tick.load(Ordering::Relaxed)
+    }
+
+    /// Record the tick reached.
+    pub(crate) fn set_now(&self, tick: u64) {
+        self.tick.store(tick, Ordering::Relaxed);
+    }
+
+    /// Publish the next event's tick ([`NEVER`] for none).
+    pub(crate) fn publish(&self, next: u64) {
+        self.next.store(next, Ordering::Relaxed);
+    }
+
+    /// The next event, for `Device::next_event_tick`.
+    pub(crate) fn next(&self) -> Option<u64> {
+        let n = self.next.load(Ordering::Relaxed);
+        (n != NEVER).then_some(n)
+    }
+
+    /// Keep the scheduler's handle.
+    pub(crate) fn attach(&self, handle: LazyHandle) {
+        *self.handle.lock() = Some(handle);
+    }
+}
+
 /// An error naming a port this class does not have.
 pub(crate) fn no_port(class: &str, port: &str, have: &str) -> Error {
     Error::Config {
@@ -267,8 +401,13 @@ pub(crate) fn port_index(port: &str, prefix: &str, limit: usize) -> Option<usize
 /// If something already claimed one of the names.
 pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     dport::register(registry)?;
+    efuse::register(registry)?;
+    gpio::register(registry)?;
     intmatrix::register(registry)?;
+    rng::register(registry)?;
     system::register(registry)?;
+    timg::register(registry)?;
+    uart::register(registry)?;
     Ok(())
 }
 
@@ -279,8 +418,13 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// If one of the names is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     dport::bind(bindings)?;
+    efuse::bind(bindings)?;
+    gpio::bind(bindings)?;
     intmatrix::bind(bindings)?;
+    rng::bind(bindings)?;
     system::bind(bindings)?;
+    timg::bind(bindings)?;
+    uart::bind(bindings)?;
     Ok(())
 }
 
@@ -289,8 +433,13 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schemas() -> Vec<ClassSchema> {
     let mut all = Vec::new();
     all.push(dport::schema());
+    all.push(efuse::schema());
+    all.push(gpio::schema());
     all.push(intmatrix::schema());
+    all.push(rng::schema());
     all.push(system::schema());
+    all.push(timg::schema());
+    all.push(uart::schema());
     all
 }
 
