@@ -258,7 +258,7 @@ fn a_bare_metal_image_reads_idcode_0x419_bank_2_and_drives_the_panel() {
     let info = picture.info();
     assert_eq!((info.width, info.height), (240, 240));
     let surface = frame(&picture);
-    assert_eq!(surface.get(0, 0), Some([0xff, 0, 0]));
+    assert_eq!(surface.get(0, 0), Some([0xfb, 0, 0]));
     assert_eq!(surface.get(1, 0), Some([0, 0, 0]));
 }
 
@@ -308,9 +308,11 @@ fn a_sixteen_bit_bank_carries_a_whole_pixel_per_cycle() {
     // first (RM0090's FMC chapter): two pixels, blue then red.
     store(&m, LCD_DATA16, Width::U32, 0xf800_001f);
     let surface = frame(&picture);
-    assert_eq!(surface.get(0, 0), Some([0, 0xff, 0]));
-    assert_eq!(surface.get(1, 0), Some([0, 0, 0xff]));
-    assert_eq!(surface.get(2, 0), Some([0xff, 0, 0]));
+    // `RAMCTRL.EPF = 11` (ST7789VW §9.2.1): red and blue take green's low
+    // bit as their sixth — 1 for 07E0h, 0 for the other two.
+    assert_eq!(surface.get(0, 0), Some([4, 0xff, 4]));
+    assert_eq!(surface.get(1, 0), Some([0, 0, 0xfb]));
+    assert_eq!(surface.get(2, 0), Some([0xfb, 0, 0]));
     assert_eq!(surface.get(3, 0), Some([0, 0, 0]));
 }
 

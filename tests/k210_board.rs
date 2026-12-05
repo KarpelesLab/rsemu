@@ -361,7 +361,7 @@ fn a_board_snapshot_resumes_into_the_same_state() {
 }
 
 /// The state hash after the two-hart program runs 2.03 ms.
-const TWO_HART_HASH: u64 = 0x2f4e_657f_b839_567b;
+const TWO_HART_HASH: u64 = 0x79df_f694_3997_4624;
 
 #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
 #[test]
@@ -503,8 +503,10 @@ fn spi0_paints_the_panel_with_d_cx_from_a_gpiohs_pin() {
 
     let mut surface = Surface::new(PixelFormat::RGB888, 240, 320);
     picture.capture(&mut surface);
-    assert_eq!(surface.get(0, 0), Some([0, 0xff, 0]));
-    assert_eq!(surface.get(SQUARE - 1, SQUARE - 1), Some([0, 0xff, 0]));
+    // 07E0h's green low bit is 1, so `RAMCTRL.EPF = 11` (the reset) gives red
+    // and blue a sixth bit of 1: 01h, which widens to 04h (ST7789VW §9.2.1).
+    assert_eq!(surface.get(0, 0), Some([4, 0xff, 4]));
+    assert_eq!(surface.get(SQUARE - 1, SQUARE - 1), Some([4, 0xff, 4]));
     assert_eq!(surface.get(SQUARE, 0), Some([0, 0, 0]));
     assert_eq!(surface.get(0, SQUARE), Some([0, 0, 0]));
 }

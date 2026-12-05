@@ -168,9 +168,10 @@ fn a_windowed_ramwr_down_the_spi_link_reaches_the_scanout_seam() {
     paint(&mut machine);
 
     let surface = frame(&picture);
-    // 1Fh of red widened to eight bits is FFh, because the expansion replicates
-    // the high bits — the convention that keeps white white.
-    let red = Some([0xff, 0, 0]);
+    // 1Fh of red is 3Eh in frame memory: `RAMCTRL.EPF` resets to `11`, which
+    // gives red green's low bit, here 0, as its sixth (ST7789VW §9.2.1). 3Eh
+    // widened to eight bits, replicating the high bits, is FBh.
+    let red = Some([0xfb, 0, 0]);
     let black = Some([0, 0, 0]);
     let mut wrong = 0usize;
     for y in 0..HEIGHT {
@@ -215,8 +216,8 @@ fn the_panel_answers_rddid_and_ramrd_back_down_the_miso_wire() {
     assert_eq!(word(&mut machine, 0x1ff), 0x00, "the dummy byte");
     assert_eq!(
         word(&mut machine, 0x1ff),
-        0xfc,
-        "6 bits of red, left aligned"
+        0xf8,
+        "6 bits of red (3Eh, EPF = 11), left aligned"
     );
     assert_eq!(word(&mut machine, 0x1ff), 0x00);
     assert_eq!(word(&mut machine, 0x1ff), 0x00);

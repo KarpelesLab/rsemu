@@ -193,14 +193,16 @@ fn pixel_writes_through_the_gpio_ports_reach_the_picture() {
             surface.pixels()[at + 2],
         ]
     };
-    assert_eq!(px(0, 0), [0xff, 0, 0]);
+    // 1Fh of red is 3Eh in frame memory under `RAMCTRL.EPF = 11`, the reset
+    // (ST7789VW §9.2.1), and 3Eh widens to FBh.
+    assert_eq!(px(0, 0), [0xfb, 0, 0]);
     assert_eq!(
         px(u32::from(SQUARE) - 1, u32::from(SQUARE) - 1),
-        [0xff, 0, 0]
+        [0xfb, 0, 0]
     );
     assert_eq!(px(u32::from(SQUARE), 0), [0, 0, 0]);
     // The whole picture, pinned: the square and nothing else.
-    assert_eq!(surface.hash(), 0x1462_6308_e3b5_f425);
+    assert_eq!(surface.hash(), 0x42a8_dbb4_b50a_0425);
 }
 
 #[test]

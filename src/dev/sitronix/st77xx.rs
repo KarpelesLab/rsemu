@@ -40,8 +40,8 @@
 //! passes for a *structural* reason rather than because a table has the right
 //! number in it. The panel-tuning commands `B0h`-`E0h` are therefore accepted
 //! and their parameters discarded, with no count to get wrong — bar the two
-//! that time the tearing-effect output, which are recorded byte by byte the
-//! same way.
+//! that time the tearing-effect output and `RAMCTRL`, which are recorded byte
+//! by byte the same way.
 //!
 //! # Frame memory and the write window
 //!
@@ -77,7 +77,7 @@
 //!
 //! | `COLMOD & 07h` | Stream | Into 18 bits |
 //! | --- | --- | --- |
-//! | `5` | 16-bit 5-6-5, two bytes MSB first | 5→6 and 5→6 by replicating the top bit |
+//! | `5` | 16-bit 5-6-5, two bytes MSB first (`RAMCTRL.ENDIAN` below) | green straight through; red and blue gain a sixth bit per `RAMCTRL.EPF` — by default green's low bit |
 //! | `6` | 18-bit, three bytes, low two bits ignored | straight through |
 //! | `3` | 12-bit 4-4-4, three bytes per **two** pixels | 4→6 by replicating the top two bits |
 //!
@@ -101,6 +101,42 @@
 //! takes them, too, as three bytes a pixel, the power-on format (`06h` on both
 //! parts), rather than inventing a fourth shape. Both are recorded here because
 //! the datasheet does not decide them.
+//!
+//! # `RAMCTRL` (`B0h`), on the ST7789
+//!
+//! ST7789VW §9.2.1. Two parameter bytes, reset `00h`/`F0h` by power-on, `RESX`
+//! and `SWRESET` alike, and three of their fields change how pixels arrive:
+//!
+//! * **`ENDIAN`** (second byte, bit 3): `0` is the normal MSB-first order,
+//!   `1` "Little Endian (LSB first)", and the datasheet's note limits it:
+//!   "Little Endian only can be supported in 65K 8-bit and 9-bit interface".
+//!   So it swaps the two bytes of a 5-6-5 pixel on `i8080-8` and nowhere
+//!   else: the sixteen-bit bus carries a whole pixel per strobe, and the
+//!   serial interfaces are neither of the two §8.8 names (§8.8.36 and §8.8.40
+//!   are the 3- and 4-line serial interfaces), so on `spi3`/`spi4` the bit is
+//!   stored and does nothing. The Trezor Model T's 2.5 releases set it
+//!   (issue #150).
+//! * **`EPF[1:0]`** (second byte, bits 5:4): how a 5-6-5 pixel becomes the
+//!   eighteen bits of frame memory — §9.2.1's figure for the 65K format
+//!   (and §8.8.3's "look-up table for 65k color data mapping"). Red and blue
+//!   have five bits and get a sixth, low one: `00` a zero, `01` a one, `10`
+//!   a copy of that channel's own top bit, and `11` — the reset value — a
+//!   copy of **green's** low bit, `G0`, for both. Green passes straight
+//!   through. The figure gives the 4K format no mapping, so a 4-4-4 pixel
+//!   keeps the top-bits replication below.
+//! * **`MDT[1:0]`** (second byte, bits 1:0): how an 18-bit pixel crosses the
+//!   sixteen-bit bus, §8.8.11–§8.8.14. `00` (reset) is three strobes per two
+//!   pixels, the table above; `01` two strobes a pixel, `R`/`G` then `B`, each
+//!   in its byte's top six bits; `10` two strobes, `R G B[5:2]` across
+//!   `D[15:0]` then `B[1:0]` on `D[15:14]`; `11` two strobes, `R[5:4]` on
+//!   `D[1:0]` then `R[3:0] G B` on `D[15:0]`. §8.8 lists `MDT` for no other
+//!   bus, so the eight-bit and serial streams ignore it.
+//!
+//! `RM` and `DM[1:0]` (first byte) hand the RAM and the display timing to the
+//! RGB or VSYNC interface, which this model does not have; `RIM` is that
+//! interface's width. They are stored and inert. The ST7735 has no `RAMCTRL`
+//! (`B0h` is not in its command list), so there the bytes are discarded with
+//! the rest of the panel-tuning block.
 //!
 //! Expanding those six bits to the eight [`Panel::read_row`] hands out
 //! replicates the high bits into the low ones — `0x3f` becomes `0xff` rather
@@ -138,7 +174,7 @@
 //! | --- | --- | --- |
 //! | `5` | one per pixel | `RRRRRGGG GGGBBBBB` |
 //! | `3` | one per pixel | `xxxxRRRR GGGGBBBB` |
-//! | `6`, and the rest | three per **two** pixels | `R1 G1`, `B1 R2`, `G2 B2`, each channel in the top six bits of its byte |
+//! | `6`, and the rest | three per **two** pixels at `RAMCTRL.MDT = 00` (the reset; the other three below) | `R1 G1`, `B1 R2`, `G2 B2`, each channel in the top six bits of its byte |
 //!
 //! Reads go the same way. `RDDID`, `RDDST` and `GSCAN` drive one byte per
 //! `RDX` strobe on `D[7:0]`, after the dummy read. `RAMRD`/`RDMEMC` drive the
@@ -156,7 +192,8 @@
 //! *Modelled* — visible in a picture: the window and its wrap, `MADCTL`,
 //! `COLMOD`, `INVON`/`INVOFF`, `DISPON`/`DISPOFF`, `SLPIN`/`SLPOUT`,
 //! `PTLON`/`PTLAR` partial mode, `VSCRDEF`/`VSCSAD` vertical scroll,
-//! `IDMON` idle mode's eight-colour reduction, and `SWRESET`.
+//! `IDMON` idle mode's eight-colour reduction, `RAMCTRL`'s `ENDIAN`, `EPF` and
+//! `MDT` on the ST7789, and `SWRESET`.
 //!
 //! *Recorded and inert*: `GAMSET` and the rest of the `B0h`-`E0h`
 //! panel-tuning block (gate, power, gamma — analogue settings with no digital
@@ -298,9 +335,9 @@ const CLASS_NAME: &str = "sitronix.st77xx";
 ///
 /// v2 (released) appended a frame clock that ran active lines first; v3
 /// replaces that tail with the scan below, which runs the blanking first and
-/// knows `STE`'s line; v4 appends the 8080 pin front end. [`migrations`]
-/// carries v1, v2 and v3 chunks up.
-const STATE_VERSION: u32 = 4;
+/// knows `STE`'s line; v4 appends the 8080 pin front end; v5 appends
+/// `RAMCTRL`. [`migrations`] carries v1 to v4 chunks up.
+const STATE_VERSION: u32 = 5;
 
 /// The size of the v2 tail, which [`migrations`] strips off a v2 chunk:
 /// `FRCTRL2`, `PORCTRL`'s five bytes, the domain tick, and the frame clock.
@@ -380,6 +417,9 @@ pub const WRCTRLD: u8 = 0x53;
 pub const WRCACE: u8 = 0x55;
 /// Write CABC minimum brightness (§8.2.44).
 pub const WRCABCMB: u8 = 0x5e;
+/// RAM control, ST7789 (ST7789VW §9.2.1): `RM`/`DM` and `EPF`/`ENDIAN`/`RIM`/
+/// `MDT`.
+pub const RAMCTRL: u8 = 0xb0;
 /// Porch setting, ST7789 (ST7789VW §9.2.3): `BPA`, `FPA`, `PSEN`, and the
 /// idle and partial porches.
 pub const PORCTRL: u8 = 0xb2;
@@ -432,6 +472,17 @@ pub const COLMOD_RESET: u8 = 0x06;
 /// The control-interface format codes, `COLMOD & 07h` (ST7789VW §9.1.32).
 const MCU_12BIT: u8 = COLMOD_12BIT & COLMOD_MCU;
 const MCU_16BIT: u8 = COLMOD_16BIT & COLMOD_MCU;
+
+// ---------------------------------------------------------------------------
+// RAMCTRL's second byte (ST7789VW §9.2.1)
+/// `ENDIAN`: the two bytes of a 5-6-5 pixel arrive LSB first, on `i8080-8`.
+pub const RAMCTRL_ENDIAN: u8 = 1 << 3;
+/// `EPF[1:0]`, the 65K-to-18-bit mapping.
+pub const RAMCTRL_EPF_SHIFT: u32 = 4;
+/// `MDT[1:0]`, the 18-bit transfer on the sixteen-bit bus.
+pub const RAMCTRL_MDT: u8 = 0x03;
+/// `RAMCTRL` after any reset: `00h`, `F0h` (EPF = 11, MDT = 00, MSB first).
+pub const RAMCTRL_RESET: (u8, u8) = (0x00, 0xf0);
 
 // ---------------------------------------------------------------------------
 // Variants
@@ -622,6 +673,8 @@ pub struct Registers {
     pub porch: (u8, u8),
     /// `C6h` on an ST7789, whole: `NLA[2:0]` and `RTNA[4:0]`.
     pub frame_rate: u8,
+    /// `B0h` on an ST7789, both bytes as written (§9.2.1).
+    pub ram_control: (u8, u8),
     /// `26h`. Recorded; inert.
     pub gamma_curve: u8,
     /// `51h`. Recorded; inert — there is no backlight here.
@@ -663,6 +716,7 @@ impl Registers {
             // on power-on, software and hardware reset alike.
             porch: (0x0c, 0x0c),
             frame_rate: 0x0f,
+            ram_control: RAMCTRL_RESET,
             gamma_curve: 0x01,
             brightness: 0,
             ctrl_display: 0,
@@ -1424,6 +1478,15 @@ impl Shared {
             FRCTRL2 if self.variant == Variant::St7789 && index == 0 => {
                 state.regs.frame_rate = byte;
             }
+            // §9.2.1: two bytes, both kept whole; the module docs say which
+            // fields act.
+            RAMCTRL if self.variant == Variant::St7789 && index < 2 => {
+                if index == 0 {
+                    state.regs.ram_control.0 = byte;
+                } else {
+                    state.regs.ram_control.1 = byte;
+                }
+            }
             GAMSET if index == 0 => state.regs.gamma_curve = byte,
             WRDISBV if index == 0 => state.regs.brightness = byte,
             WRCTRLD if index == 0 => state.regs.ctrl_display = byte,
@@ -1562,12 +1625,17 @@ impl Shared {
         state.pixel_len = 0;
         match state.regs.colmod & COLMOD_MCU {
             MCU_16BIT => {
-                // §6: RRRRRGGG GGGBBBBB, MSB first. 5→6 replicates the top bit.
-                let v = (u16::from(bytes[0]) << 8) | u16::from(bytes[1]);
-                let r = ((v >> 11) & 0x1f) as u8;
-                let g = ((v >> 5) & 0x3f) as u8;
-                let b = (v & 0x1f) as u8;
-                self.store(state, [(r << 1) | (r >> 4), g, (b << 1) | (b >> 4)]);
+                // §6: RRRRRGGG GGGBBBBB, MSB first — or LSB first on the
+                // eight-bit parallel bus when `RAMCTRL.ENDIAN` says so.
+                let [first, second] = [bytes[0], bytes[1]];
+                let (hi, lo) = if self.little_endian(&state.regs) {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                let v = (u16::from(hi) << 8) | u16::from(lo);
+                let pixel = expand565(&state.regs, v);
+                self.store(state, pixel);
             }
             MCU_12BIT => {
                 // §6: three bytes carry *two* pixels — RRRRGGGG BBBBRRRR
@@ -1600,11 +1668,10 @@ impl Shared {
             MCU_16BIT => {
                 // A whole 5-6-5 pixel; a byte half-gathered by an earlier
                 // byte strobe is abandoned, as the next pixel boundary would.
+                // `ENDIAN` does not reach this bus (§9.2.1's note).
                 state.pixel_len = 0;
-                let r = ((data >> 11) & 0x1f) as u8;
-                let g = ((data >> 5) & 0x3f) as u8;
-                let b = (data & 0x1f) as u8;
-                self.store(state, [(r << 1) | (r >> 4), g, (b << 1) | (b >> 4)]);
+                let pixel = expand565(&state.regs, data);
+                self.store(state, pixel);
             }
             MCU_12BIT => {
                 state.pixel_len = 0;
@@ -1614,13 +1681,59 @@ impl Shared {
                 };
                 self.store(state, [widen(data >> 8), widen(data >> 4), widen(data)]);
             }
-            // 18-bit: three strobes carry two pixels, each strobe two bytes of
-            // the same R, G, B stream the eight-bit bus carries one at a time.
-            _ => {
-                self.write_pixel_byte(state, (data >> 8) as u8);
-                self.write_pixel_byte(state, data as u8);
-            }
+            // 18-bit, per `RAMCTRL.MDT` (§8.8.11–§8.8.14).
+            _ => match state.regs.ram_control.1 & RAMCTRL_MDT {
+                // Three strobes carry two pixels, each strobe two bytes of the
+                // same R, G, B stream the eight-bit bus carries one at a time.
+                0 => {
+                    self.write_pixel_byte(state, (data >> 8) as u8);
+                    self.write_pixel_byte(state, data as u8);
+                }
+                mdt => {
+                    // Two strobes a pixel: hold the first in the gather buffer
+                    // (as two bytes, so a snapshot keeps it), finish on the
+                    // second.
+                    if state.pixel_len < 2 {
+                        state.pixel[0] = (data >> 8) as u8;
+                        state.pixel[1] = data as u8;
+                        state.pixel_len = 2;
+                        return;
+                    }
+                    state.pixel_len = 0;
+                    let first = (u16::from(state.pixel[0]) << 8) | u16::from(state.pixel[1]);
+                    let six = |v: u16| (v & 0x3f) as u8;
+                    let pixel = match mdt {
+                        // §8.8.12: R on D[15:10], G on D[7:2]; then B on
+                        // D[15:10].
+                        1 => [six(first >> 10), six(first >> 2), six(data >> 10)],
+                        // §8.8.13: R D[15:10], G D[9:4], B[5:2] D[3:0]; then
+                        // B[1:0] on D[15:14].
+                        2 => [
+                            six(first >> 10),
+                            six(first >> 4),
+                            (((first & 0xf) << 2) | ((data >> 14) & 0x3)) as u8,
+                        ],
+                        // §8.8.14: R[5:4] on D[1:0]; then R[3:0] D[15:12],
+                        // G D[11:6], B D[5:0].
+                        _ => [
+                            (((first & 0x3) << 4) | ((data >> 12) & 0xf)) as u8,
+                            six(data >> 6),
+                            six(data),
+                        ],
+                    };
+                    self.store(state, pixel);
+                }
+            },
         }
+    }
+
+    /// `RAMCTRL.ENDIAN` in force: set, on the one interface §9.2.1's note
+    /// lets it reach — the eight-bit parallel bus (the nine-bit one is not
+    /// modelled).
+    fn little_endian(&self, regs: &Registers) -> bool {
+        self.variant == Variant::St7789
+            && self.interface == Interface::I8080x8
+            && regs.ram_control.1 & RAMCTRL_ENDIAN != 0
     }
 
     /// Put one pixel at the write pointer and advance it.
@@ -1681,6 +1794,23 @@ impl Shared {
 /// `0x3f` becomes `0xff` rather than `0xfc` — the convention
 /// [`FbFormat::decode`](crate::dev::lcd::scanout::FbFormat::decode) uses, and
 /// the one that keeps white white.
+/// One 5-6-5 pixel into frame memory's eighteen bits, red and blue gaining
+/// their sixth bit as `RAMCTRL.EPF` says (ST7789VW §9.2.1's 65K figure): `00`
+/// a zero, `01` a one, `10` the channel's own top bit, `11` green's low bit.
+/// On an ST7735, which has no `RAMCTRL`, the register stays at its reset `11`.
+const fn expand565(regs: &Registers, v: u16) -> [u8; 3] {
+    let r = ((v >> 11) & 0x1f) as u8;
+    let g = ((v >> 5) & 0x3f) as u8;
+    let b = (v & 0x1f) as u8;
+    let (lr, lb) = match (regs.ram_control.1 >> RAMCTRL_EPF_SHIFT) & 0x3 {
+        0 => (0, 0),
+        1 => (1, 1),
+        2 => (r >> 4, b >> 4),
+        _ => (g & 1, g & 1),
+    };
+    [(r << 1) | lr, g, (b << 1) | lb]
+}
+
 const fn widen6(v: u8) -> u8 {
     (v << 2) | (v >> 4)
 }
@@ -2223,8 +2353,12 @@ impl Device for St77xx {
             state.ticks,
         )?;
         drop(state);
-        // v4: the 8080 pins, last, so [`migrations`] appends them alone.
-        self.gpio.save(w)
+        // v4: the 8080 pins, so [`migrations`] appends them alone.
+        self.gpio.save(w)?;
+        // v5: RAMCTRL, last for the same reason.
+        let (a, b) = self.shared.state.lock().regs.ram_control;
+        w.write_u8(a)?;
+        w.write_u8(b)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -2293,6 +2427,8 @@ impl Device for St77xx {
         let ticks = r.read_u64()?;
         // v4's tail. Re-drives the data lines, so no lock may be held here.
         self.gpio.load(r)?;
+        // v5's.
+        regs.ram_control = (r.read_u8()?, r.read_u8()?);
 
         {
             let mut state = self.shared.state.lock();
@@ -2703,6 +2839,14 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
 ///
 /// [`Error::State`] if a step is already registered.
 pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 4, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        // RAMCTRL at its reset value, which is what a guest that never sent
+        // `B0h` has; v4 discarded whatever one did send.
+        out.write_u8(RAMCTRL_RESET.0)?;
+        out.write_u8(RAMCTRL_RESET.1)
+    })?;
     migrations.register(CLASS_NAME, 3, |r, out| {
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);

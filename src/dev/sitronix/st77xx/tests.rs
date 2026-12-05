@@ -132,8 +132,9 @@ fn a_ten_pixel_ramwr_lands_in_the_caset_raset_window() {
     for i in 0..10u32 {
         let r = (i as u8) + 1;
         let b = 0x1f - i as u8;
-        // 5→6 replicates the top bit; green is already six bits.
-        let want = [(r << 1) | (r >> 4), 0x20, (b << 1) | (b >> 4)];
+        // `RAMCTRL.EPF` resets to `11`: red and blue take green's low bit
+        // as their sixth, here 0; green is already six bits (§9.2.1).
+        let want = [r << 1, 0x20, b << 1];
         assert_eq!(
             dev.memory_pixel(10 + i, 5),
             Some(want),
@@ -180,7 +181,7 @@ fn ramwr_wraps_to_the_next_row_at_the_window_edge_and_to_the_window_start_at_the
     let red = rgb565(0x1f, 0, 0);
     arg(&dev, red[0]);
     arg(&dev, red[1]);
-    assert_eq!(dev.memory_pixel(4, 2), Some([0x3f, 0, 0]));
+    assert_eq!(dev.memory_pixel(4, 2), Some([0x3e, 0, 0]));
 
     // §8.2.34: `WRMEMC` continues where the pointer is, `RAMWR` rewinds it.
     cmd(&dev, WRMEMC);
@@ -188,14 +189,14 @@ fn ramwr_wraps_to_the_next_row_at_the_window_edge_and_to_the_window_start_at_the
     arg(&dev, red[1]);
     assert_eq!(
         dev.memory_pixel(5, 2),
-        Some([0x3f, 0, 0]),
+        Some([0x3e, 0, 0]),
         "WRMEMC continued"
     );
     cmd(&dev, RAMWR);
     let green = rgb565(0, 0x3f, 0);
     arg(&dev, green[0]);
     arg(&dev, green[1]);
-    assert_eq!(dev.memory_pixel(4, 2), Some([0, 0x3f, 0]), "RAMWR rewound");
+    assert_eq!(dev.memory_pixel(4, 2), Some([1, 0x3f, 1]), "RAMWR rewound");
 }
 
 // ---------------------------------------------------------------------------
@@ -269,13 +270,13 @@ fn the_rgb_bit_swaps_red_and_blue_on_output() {
     let red = rgb565(0x1f, 0, 0);
     arg(&dev, red[0]);
     arg(&dev, red[1]);
-    assert_eq!(pixel(&dev, 0, 0), seen(0x3f, 0, 0));
+    assert_eq!(pixel(&dev, 0, 0), seen(0x3e, 0, 0));
 
     // §8.2.29 bit 3 is the panel's colour filter order. Applied on the way out,
     // so frame memory — and therefore `RAMRD` — still says red.
     send(&dev, MADCTL, &[MADCTL_RGB]);
-    assert_eq!(pixel(&dev, 0, 0), seen(0, 0, 0x3f));
-    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]));
+    assert_eq!(pixel(&dev, 0, 0), seen(0, 0, 0x3e));
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3e, 0, 0]));
 }
 
 // ---------------------------------------------------------------------------
@@ -344,8 +345,8 @@ fn colmod_05h_is_16_bit_on_both_spi_framings() {
     for byte in rgb565(0x1f, 0, 0).into_iter().chain(rgb565(0, 0, 0x1f)) {
         exchange(&*slave, u32::from(byte));
     }
-    assert_eq!(four.memory_pixel(0, 0), Some([0x3f, 0, 0]));
-    assert_eq!(four.memory_pixel(1, 0), Some([0, 0, 0x3f]));
+    assert_eq!(four.memory_pixel(0, 0), Some([0x3e, 0, 0]));
+    assert_eq!(four.memory_pixel(1, 0), Some([0, 0, 0x3e]));
     assert_eq!(four.in_progress(), (RAMWR, 4), "two bytes a pixel");
 
     let three = build(&[("interface", Value::from("spi3"))]);
@@ -359,7 +360,7 @@ fn colmod_05h_is_16_bit_on_both_spi_framings() {
     {
         exchange(&*slave, 0x100 | u32::from(byte));
     }
-    assert_eq!(three.memory_pixel(0, 0), Some([0, 0x3f, 0]));
+    assert_eq!(three.memory_pixel(0, 0), Some([1, 0x3f, 1]));
     assert_eq!(three.memory_pixel(1, 0), Some([0x3f, 0x3f, 0x3f]));
 }
 
@@ -370,8 +371,8 @@ fn only_d2_d0_pick_the_pixel_format() {
     for colmod in [0x05, 0x55, 0x35, 0xd5] {
         let dev = tft();
         two_565_pixels(&dev, colmod);
-        assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]), "{colmod:#04x}");
-        assert_eq!(dev.memory_pixel(1, 0), Some([0, 0, 0x3f]), "{colmod:#04x}");
+        assert_eq!(dev.memory_pixel(0, 0), Some([0x3e, 0, 0]), "{colmod:#04x}");
+        assert_eq!(dev.memory_pixel(1, 0), Some([0, 0, 0x3e]), "{colmod:#04x}");
     }
     // …and `56h` (RGB 16-bit, MCU 18-bit) is three bytes a pixel.
     let dev = tft();
@@ -466,8 +467,8 @@ fn rddcolmod_reads_back_both_fields() {
     assert_eq!(small.registers().colmod, 0x05);
     let small = build(&[("variant", Value::from("st7735"))]);
     two_565_pixels(&small, 0x05);
-    assert_eq!(small.memory_pixel(0, 0), Some([0x3f, 0, 0]));
-    assert_eq!(small.memory_pixel(1, 0), Some([0, 0, 0x3f]));
+    assert_eq!(small.memory_pixel(0, 0), Some([0x3e, 0, 0]));
+    assert_eq!(small.memory_pixel(1, 0), Some([0, 0, 0x3e]));
 }
 
 // ---------------------------------------------------------------------------
@@ -484,11 +485,11 @@ fn invon_inverts_output_without_changing_memory_and_ramrd_proves_it() {
     let red = rgb565(0x1f, 0, 0);
     arg(&dev, red[0]);
     arg(&dev, red[1]);
-    assert_eq!(pixel(&dev, 0, 0), seen(0x3f, 0, 0));
+    assert_eq!(pixel(&dev, 0, 0), seen(0x3e, 0, 0));
 
     cmd(&dev, INVON); // §8.2.17
     assert!(dev.registers().inverted);
-    assert_eq!(pixel(&dev, 0, 0), seen(0, 0x3f, 0x3f));
+    assert_eq!(pixel(&dev, 0, 0), seen(1, 0x3f, 0x3f));
 
     // §8.2.24: `RAMRD` reads *frame memory*, which inversion never touched.
     // Eighteen bits whatever `COLMOD` said about writes, left-aligned in a
@@ -496,12 +497,12 @@ fn invon_inverts_output_without_changing_memory_and_ramrd_proves_it() {
     window(&dev, (0, 0), (0, 0));
     cmd(&dev, RAMRD);
     assert_eq!(dev.read_byte(), 0x00, "the dummy byte of §9.1");
-    assert_eq!(dev.read_byte(), 0x3f << 2);
+    assert_eq!(dev.read_byte(), 0x3e << 2);
     assert_eq!(dev.read_byte(), 0x00);
     assert_eq!(dev.read_byte(), 0x00);
 
     cmd(&dev, INVOFF);
-    assert_eq!(pixel(&dev, 0, 0), seen(0x3f, 0, 0));
+    assert_eq!(pixel(&dev, 0, 0), seen(0x3e, 0, 0));
 }
 
 #[test]
@@ -663,7 +664,7 @@ fn a_panel_tuning_command_with_fourteen_parameters_does_not_desynchronise_the_st
     let red = rgb565(0x1f, 0, 0);
     arg(&dev, red[0]);
     arg(&dev, red[1]);
-    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]));
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3e, 0, 0]));
 
     // And the other half of the same property: a command arriving part-way
     // through another's parameters simply replaces it, keeping whatever the
@@ -1040,10 +1041,11 @@ fn sixteen_bit_ramwr_is_one_strobe_per_rgb565_pixel() {
             "one strobe, one pixel"
         );
     }
-    assert_eq!(pixel(&dev, 0, 0), seen(0x3f, 0, 0));
-    assert_eq!(pixel(&dev, 1, 0), seen(0, 0x3f, 0));
-    assert_eq!(pixel(&dev, 2, 0), seen(0, 0, 0x3f));
-    assert_eq!(pixel(&dev, 3, 0), seen(0x21, 0x20, 0x10));
+    assert_eq!(pixel(&dev, 0, 0), seen(0x3e, 0, 0));
+    // Green's low bit fills red's and blue's sixth (`EPF = 11`, §9.2.1).
+    assert_eq!(pixel(&dev, 1, 0), seen(1, 0x3f, 1));
+    assert_eq!(pixel(&dev, 2, 0), seen(0, 0, 0x3e));
+    assert_eq!(pixel(&dev, 3, 0), seen(0x20, 0x20, 0x10));
 }
 
 #[test]
@@ -1059,12 +1061,12 @@ fn eight_bit_ramwr_needs_two_strobes_per_rgb565_pixel() {
         "half a pixel is nothing yet"
     );
     parg(&dev, lo);
-    assert_eq!(pixel(&dev, 0, 0), seen(0x3f, 0x3f, 0));
+    assert_eq!(pixel(&dev, 0, 0), seen(0x3f, 0x3f, 1));
     // A halfword store on the eight-bit bus is two strobes, lowest address
     // first, so the high byte of the pixel goes at the lower address.
     let [hi, lo] = rgb565(0, 0, 0x1f);
     store(&dev, data_at(&dev), &[hi, lo]);
-    assert_eq!(pixel(&dev, 1, 0), seen(0, 0, 0x3f));
+    assert_eq!(pixel(&dev, 1, 0), seen(0, 0, 0x3e));
 }
 
 #[test]
@@ -1099,8 +1101,8 @@ fn colmod_05h_is_16_bit_on_both_8080_buses() {
         let word = u16::from_be_bytes(rgb565(r, g, b));
         store(&dev, DCX, &word.to_le_bytes());
     }
-    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]));
-    assert_eq!(dev.memory_pixel(1, 0), Some([0, 0, 0x3f]));
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3e, 0, 0]));
+    assert_eq!(dev.memory_pixel(1, 0), Some([0, 0, 0x3e]));
     assert_eq!(dev.in_progress(), (RAMWR, 2), "one strobe a pixel");
 
     let dev = parallel(8);
@@ -1109,8 +1111,8 @@ fn colmod_05h_is_16_bit_on_both_8080_buses() {
     for byte in rgb565(0x1f, 0, 0).into_iter().chain(rgb565(0, 0, 0x1f)) {
         parg(&dev, byte);
     }
-    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]));
-    assert_eq!(dev.memory_pixel(1, 0), Some([0, 0, 0x3f]));
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3e, 0, 0]));
+    assert_eq!(dev.memory_pixel(1, 0), Some([0, 0, 0x3e]));
 
     // `03h` on the sixteen-bit bus is 4-4-4, one strobe a pixel.
     let dev = parallel(16);
@@ -1206,7 +1208,7 @@ fn the_pins_front_end_reaches_the_same_command_interpreter() {
     gpio_write(&dev, false, RAMWR);
     gpio_write(&dev, true, 0xf8);
     gpio_write(&dev, true, 0x00);
-    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0, 0]));
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3e, 0, 0]));
 }
 
 #[test]
@@ -1232,11 +1234,13 @@ fn ramrd_over_sixteen_bits_is_a_dummy_then_two_channels_per_strobe() {
         "the dummy read"
     );
     // A debug read sees the next strobe's value and consumes nothing.
-    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEBUG), 0xfc00);
+    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEBUG), 0xf800);
     // R1 G1, B1 R2, G2 B2 — channels left-aligned in their byte (§8.2.24).
-    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEFAULT), 0xfc00);
-    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEBUG), 0x0000);
-    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEFAULT), 0x0000);
+    // Red is `3Eh` and the second pixel's red `01h`: `EPF = 11` took green's
+    // low bit for both (§9.2.1).
+    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEFAULT), 0xf800);
+    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEBUG), 0x0004);
+    assert_eq!(load(&dev, DCX, 2, MemAttrs::DEFAULT), 0x0004);
     assert_eq!(load(&dev, DCX, 2, MemAttrs::DEBUG), 0xfcfc);
     assert_eq!(load(&dev, DCX, 2, MemAttrs::DEFAULT), 0xfcfc);
     // A read with D/CX low is the undriven bus, and takes nothing.
@@ -1680,7 +1684,7 @@ fn an_st7735_discards_what_would_be_an_st7789s_frame_rate() {
 const V3_TAIL: usize = 1 + 1 + 1 + 1 + 2 + 5 * 8 + 1 + 2 + 1 + 8;
 
 /// `dev`'s current chunk, whole.
-fn v4_body(dev: &St77xx) -> alloc::vec::Vec<u8> {
+fn body(dev: &St77xx) -> alloc::vec::Vec<u8> {
     let bytes = saved(dev);
     let reader = StateReader::new(&bytes).unwrap();
     let chunk = reader
@@ -1688,6 +1692,13 @@ fn v4_body(dev: &St77xx) -> alloc::vec::Vec<u8> {
         .unwrap();
     let mut r = chunk.reader();
     r.take(r.remaining()).unwrap().to_vec()
+}
+
+/// `dev`'s chunk with its v5 tail, `RAMCTRL`'s two bytes, cut off: the v4
+/// body.
+fn v4_body(dev: &St77xx) -> alloc::vec::Vec<u8> {
+    let all = body(dev);
+    all[..all.len() - 2].to_vec()
 }
 
 /// `dev`'s chunk with its v4 tail cut off: the v3 body.
@@ -1862,4 +1873,219 @@ fn porctrl_keeps_seven_bits_of_bpa_and_fpa() {
     let dev = te_part();
     send(&dev, PORCTRL, &[0xff, 0x8c]);
     assert_eq!(dev.registers().porch, (0x7f, 0x0c));
+}
+
+// ---------------------------------------------------------------------------
+// RAMCTRL (ST7789VW §9.2.1)
+// ---------------------------------------------------------------------------
+
+/// A red, a green and a blue 5-6-5 pixel after `RAMCTRL = 00h, ramctrl` and
+/// `COLMOD = 05h`, each pixel as its two bytes MSB first or, with
+/// `lsb_first`, LSB first, one byte a strobe through `cmd_fn`/`arg_fn`.
+/// Returns the frame hash.
+fn rgb_through(
+    dev: &St77xx,
+    ramctrl: u8,
+    lsb_first: bool,
+    cmd_fn: &dyn Fn(&St77xx, u8),
+    arg_fn: &dyn Fn(&St77xx, u8),
+) -> u64 {
+    let send = |c: u8, args: &[u8]| {
+        cmd_fn(dev, c);
+        for a in args {
+            arg_fn(dev, *a);
+        }
+    };
+    send(SLPOUT, &[]);
+    send(DISPON, &[]);
+    send(RAMCTRL, &[0x00, ramctrl]);
+    send(COLMOD, &[0x05]);
+    send(CASET, &[0, 0, 0, 2]);
+    send(RASET, &[0, 0, 0, 0]);
+    send(RAMWR, &[]);
+    for (r, g, b) in [(0x1f, 0, 0), (0, 0x3f, 0), (0, 0, 0x1f)] {
+        let [hi, lo] = rgb565(r, g, b);
+        let (first, second) = if lsb_first { (lo, hi) } else { (hi, lo) };
+        arg_fn(dev, first);
+        arg_fn(dev, second);
+    }
+    frame_hash(dev)
+}
+
+/// A command byte on the 4-line SPI framing: `D/CX` low.
+fn spi_cmd(dev: &St77xx, byte: u8) {
+    dev.set_dc(Level::Low);
+    exchange(&*dev.spi_slave(), u32::from(byte));
+}
+
+/// A parameter byte on the 4-line SPI framing: `D/CX` high.
+fn spi_arg(dev: &St77xx, byte: u8) {
+    dev.set_dc(Level::High);
+    exchange(&*dev.spi_slave(), u32::from(byte));
+}
+
+#[test]
+fn ramctrl_resets_to_00h_f0h_and_an_st7735_has_none() {
+    let dev = tft();
+    assert_eq!(dev.registers().ram_control, RAMCTRL_RESET);
+    send(&dev, RAMCTRL, &[0x11, 0xc9]);
+    assert_eq!(dev.registers().ram_control, (0x11, 0xc9));
+    // §9.2.1's default table: `00h/F0h` after a software reset too.
+    cmd(&dev, SWRESET);
+    assert_eq!(dev.registers().ram_control, RAMCTRL_RESET);
+    // `B0h` is not an ST7735 command; its bytes go with the tuning block.
+    let small = build(&[("variant", Value::from("st7735"))]);
+    send(&small, RAMCTRL, &[0x11, 0xf8]);
+    assert_eq!(small.registers().ram_control, RAMCTRL_RESET);
+}
+
+#[test]
+fn endian_swaps_a_565_pixels_bytes_on_the_eight_bit_bus() {
+    // §9.2.1: ENDIAN = 1 is "Little Endian (LSB first)", supported "in 65K
+    // 8-bit and 9-bit interface". The Trezor Model T 2.5's set-up (#150).
+    let normal = parallel(8);
+    let msb = rgb_through(&normal, 0xf0, false, &pcmd, &parg);
+    assert_eq!(normal.memory_pixel(0, 0), Some([0x3e, 0, 0]));
+    assert_eq!(normal.memory_pixel(1, 0), Some([1, 0x3f, 1]));
+    assert_eq!(normal.memory_pixel(2, 0), Some([0, 0, 0x3e]));
+
+    // ENDIAN set, the bytes sent LSB first: the same picture.
+    let little = parallel(8);
+    let lsb = rgb_through(&little, 0xf0 | RAMCTRL_ENDIAN, true, &pcmd, &parg);
+    assert_eq!(little.memory_pixel(0, 0), Some([0x3e, 0, 0]));
+    assert_eq!(little.memory_pixel(1, 0), Some([1, 0x3f, 1]));
+    assert_eq!(little.memory_pixel(2, 0), Some([0, 0, 0x3e]));
+    assert_eq!(lsb, msb);
+
+    // LSB-first bytes with ENDIAN clear: the colours #150 saw. Red's `F8 00`
+    // sent as `00 F8` reads as 0x00F8 — green 07h, blue 18h.
+    let wrong = parallel(8);
+    let swapped = rgb_through(&wrong, 0xf0, true, &pcmd, &parg);
+    assert_ne!(swapped, msb);
+    assert_eq!(wrong.memory_pixel(0, 0), Some([0x01, 0x07, 0x31]));
+
+    // And MSB-first bytes with ENDIAN set are the same swap the other way.
+    let other = parallel(8);
+    assert_ne!(
+        rgb_through(&other, 0xf0 | RAMCTRL_ENDIAN, false, &pcmd, &parg),
+        msb
+    );
+}
+
+#[test]
+fn endian_does_not_reach_the_sixteen_bit_bus_or_spi() {
+    // A whole pixel per strobe has no byte order to choose…
+    let words = |dev: &St77xx| {
+        pinit(dev, 0x05, (0, 1), (0, 0));
+        pcmd(dev, RAMWR);
+        for (r, g, b) in [(0x1f, 0, 0), (0, 0, 0x1f)] {
+            let word = u16::from_be_bytes(rgb565(r, g, b));
+            store(dev, DCX, &word.to_le_bytes());
+        }
+        frame_hash(dev)
+    };
+    let clear = parallel(16);
+    let set = parallel(16);
+    psend(&set, RAMCTRL, &[0x00, 0xf0 | RAMCTRL_ENDIAN]);
+    assert_eq!(words(&set), words(&clear));
+    assert_eq!(set.memory_pixel(0, 0), Some([0x3e, 0, 0]));
+
+    // …and §9.2.1's note names the 8- and 9-bit parallel interfaces only;
+    // §8.8.36/§8.8.40's serial interfaces stay MSB first.
+    let spi = || build(&[("interface", Value::from("spi4"))]);
+    let a = spi();
+    let msb = rgb_through(&a, 0xf0, false, &spi_cmd, &spi_arg);
+    let b = spi();
+    let with_endian = rgb_through(&b, 0xf0 | RAMCTRL_ENDIAN, false, &spi_cmd, &spi_arg);
+    assert_eq!(with_endian, msb);
+    assert_eq!(b.memory_pixel(0, 0), Some([0x3e, 0, 0]));
+    // LSB-first bytes on SPI are wrong whatever ENDIAN says.
+    let c = spi();
+    assert_ne!(
+        rgb_through(&c, 0xf0 | RAMCTRL_ENDIAN, true, &spi_cmd, &spi_arg),
+        msb
+    );
+}
+
+#[test]
+fn epf_picks_red_and_blues_sixth_bit() {
+    // §9.2.1's 65K figure, on R = 10001b, G = 000001b, B = 10000b.
+    let cases: [([u8; 2], u8, [u8; 3]); 6] = [
+        (rgb565(0x11, 0x01, 0x10), 0b00, [0x22, 0x01, 0x20]), // a zero
+        (rgb565(0x11, 0x01, 0x10), 0b01, [0x23, 0x01, 0x21]), // a one
+        (rgb565(0x11, 0x01, 0x10), 0b10, [0x23, 0x01, 0x21]), // own MSB
+        (rgb565(0x11, 0x01, 0x10), 0b11, [0x23, 0x01, 0x21]), // green's LSB
+        // Where the last two part: MSBs set, green's LSB clear.
+        (rgb565(0x10, 0x02, 0x10), 0b10, [0x21, 0x02, 0x21]),
+        (rgb565(0x10, 0x02, 0x10), 0b11, [0x20, 0x02, 0x20]),
+    ];
+    for (pixel, epf, want) in cases {
+        let dev = tft();
+        wake(&dev);
+        send(&dev, RAMCTRL, &[0x00, 0xc0 | (epf << RAMCTRL_EPF_SHIFT)]);
+        send(&dev, COLMOD, &[COLMOD_16BIT]);
+        window(&dev, (0, 0), (0, 0));
+        send(&dev, RAMWR, &pixel);
+        assert_eq!(dev.memory_pixel(0, 0), Some(want), "EPF = {epf:02b}");
+    }
+}
+
+#[test]
+fn mdt_picks_the_18_bit_transfer_on_the_sixteen_bit_bus() {
+    // The same two pixels, (3Fh, 15h, 2Ah) and (01h, 3Eh, 20h), in each of
+    // §8.8.11–§8.8.14's layouts.
+    let want = [[0x3f, 0x15, 0x2a], [0x01, 0x3e, 0x20]];
+    let cases: [(u8, &[u16]); 4] = [
+        // MDT 00: R1 G1, B1 R2, G2 B2, each in its byte's top six bits.
+        (0, &[0xfc54, 0xa804, 0xf880]),
+        // MDT 01: R G, then B — two strobes a pixel.
+        (1, &[0xfc54, 0xa800, 0x04f8, 0x8000]),
+        // MDT 10: R G B[5:2] across D15..0, then B[1:0] on D15..14.
+        (2, &[0xfd5a, 0x8000, 0x07e8, 0x0000]),
+        // MDT 11: R[5:4] on D1..0, then R[3:0] G B.
+        (3, &[0x0003, 0xf56a, 0x0000, 0x1fa0]),
+    ];
+    for (mdt, strobes) in cases {
+        let dev = parallel(16);
+        psend(&dev, RAMCTRL, &[0x00, 0xf0 | mdt]);
+        pinit(&dev, COLMOD_18BIT, (0, 1), (0, 0));
+        pcmd(&dev, RAMWR);
+        for w in strobes {
+            store(&dev, DCX, &w.to_le_bytes());
+        }
+        assert_eq!(dev.memory_pixel(0, 0), Some(want[0]), "MDT = {mdt:02b}");
+        assert_eq!(dev.memory_pixel(1, 0), Some(want[1]), "MDT = {mdt:02b}");
+    }
+    // The eight-bit bus has no MDT: three bytes a pixel whatever it says.
+    let dev = parallel(8);
+    psend(&dev, RAMCTRL, &[0x00, 0xf1]);
+    pinit(&dev, COLMOD_18BIT, (0, 0), (0, 0));
+    psend(&dev, RAMWR, &[0xfc, 0x54, 0xa8]);
+    assert_eq!(dev.memory_pixel(0, 0), Some(want[0]));
+}
+
+#[test]
+fn a_snapshot_between_mdt_strobes_resumes_the_pixel() {
+    let dev = parallel(16);
+    psend(&dev, RAMCTRL, &[0x00, 0xf2]);
+    pinit(&dev, COLMOD_18BIT, (0, 0), (0, 0));
+    pcmd(&dev, RAMWR);
+    store(&dev, DCX, &0xfd5au16.to_le_bytes());
+    let other = parallel(16);
+    restore(&other, &saved(&dev));
+    assert_eq!(other.registers(), dev.registers());
+    store(&other, DCX, &0x8000u16.to_le_bytes());
+    assert_eq!(other.memory_pixel(0, 0), Some([0x3f, 0x15, 0x2a]));
+}
+
+#[test]
+fn a_v4_snapshot_loads_with_ramctrl_at_its_reset_value() {
+    let dev = parallel(8);
+    pinit(&dev, COLMOD_16BIT, (0, 1), (0, 0));
+    let other = build(&[("interface", Value::from("i8080-8"))]);
+    send(&other, RAMCTRL, &[0x11, 0xf8]);
+    load_old(&other, 4, &v4_body(&dev));
+    assert_eq!(other.registers(), dev.registers());
+    assert_eq!(other.registers().ram_control, RAMCTRL_RESET);
+    assert_eq!(body(&other), body(&dev), "and it saves as v5");
 }
