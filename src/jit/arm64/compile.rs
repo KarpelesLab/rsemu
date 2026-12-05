@@ -20,7 +20,7 @@
 //!   two register banks — `SAVED` and `VOLATILE` — and its `calls_inside`
 //!   map.
 //! * **Precise state at a fault is a write-through**, not a side table: a
-//!   temporary an [`InsnStart`](crate::ir::InsnStart) names goes to its host
+//!   temporary an [`InsnStart`] names goes to its host
 //!   register *and* to its frame slot, once, at its definition. The exception
 //!   path reads the frame. `jit::x86::compile`'s "Precise state at a fault"
 //!   has the measurement that chose this, and none of it is x86-specific.
@@ -79,8 +79,33 @@
 //!   *bounded* retry requirement, and inlining one means deciding in generated
 //!   code what happens when the exclusive monitor is lost. `ROADMAP.md` §9.1's
 //!   sixth mechanism, and not this round's.
-//! * **`rotlc`/`rotrc`, the divides, `addc`/`subb`, `mulhsu`, `call_helper`,
-//!   `phi`** — as in the x86 backend, for its reasons.
+//! * **`rotlc`/`rotrc`, `addc`/`subb`, `mulhsu`, a `call_helper` that is not
+//!   pure, `phi`** — as in the x86 backend, for its reasons.
+//!
+//! # What the ARMv7-M lift needs, and what it is on this host
+//!
+//! `cpu::arm::v7m`'s translated engine leans on five things the x86 backend
+//! grew for it, and this backend has the same five, with the same semantics —
+//! the x86 lowering is the reference for each, and only the instructions
+//! differ:
+//!
+//! * **`div`/`rem`** (`Compiler::divide`). A64's `UDIV`/`SDIV` do not trap,
+//!   so where x86 guards `#DE` this needs no guard at all for the quotient:
+//!   the architecture answers a zero divisor with zero and `MIN / -1` with
+//!   `MIN`, which are the answers the x86 lowering gives. The remainder is an
+//!   `MSUB` of the quotient, kept at zero for a zero divisor as x86 keeps it.
+//! * **Pure helper calls** (`Compiler::helper`): operands through
+//!   [`Ctx::helper_args`](super::abi::Ctx::helper_args), one call, results
+//!   back out — a call the allocator is told about and not a point the host
+//!   can observe, so no flush ahead of it.
+//! * **Slot reads in place** ([`Slots::InPlace`]): a read that cannot publish
+//!   is two loads out of the host's array, and no longer a region boundary.
+//! * **Exits that store their own boundary** ([`Exits::Stored`]).
+//! * **The direct self-link** ([`compile_linked`]): a block that is a whole
+//!   loop goes round without a call while the host's room and the chain's
+//!   budget allow it.
+//!
+//! The software TLB above is the sixth, and it was here first.
 //!
 //! # Two refusals that expired, and what expired them
 //!
@@ -136,8 +161,8 @@ use alloc::vec::Vec;
 
 use crate::core::value::Width;
 use crate::ir::{
-    Allocation, Block, CallSites, Cond, Home, Inst, Liveness, MemOp, MemSpace, Opcode, RegBanks,
-    Sign, Temp, Type, bitfield_parts, linear_scan,
+    Allocation, Block, CallSites, Cond, Home, InsnStart, Inst, Liveness, MemOp, MemSpace, Opcode,
+    RegBanks, Sign, Temp, Type, bitfield_parts, linear_scan,
 };
 use crate::jit::PAGE_MASK;
 use crate::jit::tlb::FastSet;
@@ -216,6 +241,10 @@ pub fn compiles(op: Opcode) -> bool {
             | Opcode::POPCOUNT
             | Opcode::MULU2
             | Opcode::MULS2
+            | Opcode::DIV_S
+            | Opcode::DIV_U
+            | Opcode::REM_S
+            | Opcode::REM_U
             | Opcode::SETCOND
             | Opcode::MOVCOND
             | Opcode::BRCOND
@@ -227,6 +256,7 @@ pub fn compiles(op: Opcode) -> bool {
             | Opcode::LOOKUP_AND_GOTO
             | Opcode::CHARGE
             | Opcode::INSN_START
+            | Opcode::CALL_HELPER
     )
 }
 
@@ -258,6 +288,11 @@ pub struct Compiled {
     /// standing in, so it must start here instead. See
     /// [`Compiler::epilogue`]'s chain pad.
     chain: u64,
+    /// Whether any slot read was compiled to read the host's array in place,
+    /// which makes this code unsafe to enter against a host with none.
+    in_place: bool,
+    /// One more than the highest slot an exit stores in place, or zero.
+    stored: u32,
 }
 
 impl Compiled {
@@ -318,6 +353,23 @@ impl Compiled {
         self.alloc.frame_backed(temp)
     }
 
+    /// One more than the highest slot an exit of this block stores into the
+    /// host's array itself ([`Exits::Stored`]), or zero when every exit
+    /// publishes through the call.
+    #[inline]
+    #[must_use]
+    pub fn stores_slots(&self) -> u32 {
+        self.stored
+    }
+
+    /// Whether this code reads a slot out of the host's array
+    /// ([`Slots::InPlace`]) rather than through the call.
+    #[inline]
+    #[must_use]
+    pub fn reads_slots_in_place(&self) -> bool {
+        self.in_place
+    }
+
     /// How many temporaries the allocator kept in host registers.
     #[must_use]
     pub fn in_registers(&self) -> usize {
@@ -348,21 +400,42 @@ pub enum Regs {
 }
 
 /// How a compiled block reads a guest state slot — `jit::x86::compile`'s
-/// switch, offered under the same name so that code written against
-/// `jit::host` builds on either backend.
+/// switch, with the same meaning.
 ///
-/// **This backend accepts both and compiles the same code for both**: every
-/// slot read is a call to the thunk. Reading a slot in place is two loads of
-/// generated code, and generated code is the half of this backend that
-/// cannot be executed on the host it is developed on, so it is not emitted
-/// until something can run it.
+/// A property of the **host** a block will run against, decided before the
+/// block is compiled, because it changes what the block *is*: a slot read
+/// that is a call is a place the host can observe, and one that is two loads
+/// is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Slots {
-    /// Every slot read calls the host.
+    /// Every [`Opcode::GET_SLOT`] calls
+    /// [`IrHost::read_slot`](crate::ir::IrHost::read_slot).
     #[default]
     Called,
-    /// The host publishes its slot array. Accepted, and not acted on.
+    /// A read that cannot publish — see `reads_in_place` — loads the slot
+    /// out of the array the host published, with no call and no flush ahead
+    /// of it. Code compiled this way **must not be run against a host that
+    /// publishes no array**; `rt::Engine` refuses to.
     InPlace,
+}
+
+/// How a compiled block materializes guest state when it is left through a
+/// terminator — `jit::x86::compile`'s switch, with the same meaning and the
+/// same three conditions (`Compiler::publish_exit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Exits {
+    /// The run-time publishes, through the call.
+    #[default]
+    Published,
+    /// An exit stores its boundary's live mapping into the array the host
+    /// published. Code compiled this way **must not be run against a host
+    /// whose array is shorter than the slots it stores**; `rt::Engine`
+    /// refuses to.
+    Stored {
+        /// How many slots, from zero, the host's promise covers —
+        /// [`SlotStorePlan::len`](crate::jit::SlotStorePlan::len).
+        slots: u32,
+    },
 }
 
 /// Compile `block`, or say why not.
@@ -380,7 +453,53 @@ pub fn compile(block: &Block) -> Result<Compiled, Refusal> {
 ///
 /// [`Refusal`], naming the op, type or shape that stopped it.
 pub fn compile_with(block: &Block, regs: Regs) -> Result<Compiled, Refusal> {
-    Compiler::new(block, regs)?.run()
+    compile_for(block, regs, Slots::Called)
+}
+
+/// The same, for a host whose slots are read as `slots` says.
+///
+/// # Errors
+///
+/// [`Refusal`], naming the op, type or shape that stopped it.
+pub fn compile_for(block: &Block, regs: Regs, slots: Slots) -> Result<Compiled, Refusal> {
+    compile_under(block, regs, slots, Exits::Published)
+}
+
+/// The same, for a host whose slots are read as `slots` says and written at
+/// an exit as `exits` says.
+///
+/// # Errors
+///
+/// [`Refusal`], naming the op, type or shape that stopped it.
+pub fn compile_under(
+    block: &Block,
+    regs: Regs,
+    slots: Slots,
+    exits: Exits,
+) -> Result<Compiled, Refusal> {
+    compile_linked(block, regs, slots, exits, false)
+}
+
+/// [`compile_under`] for a host that answers
+/// [`FastMem::links`](crate::jit::FastMem::links) or not: with `links`, a
+/// block that goes back to its own entry may do it without a call —
+/// `jit::x86::compile`'s "Direct self-links", which this backend's
+/// `Compiler::link` transcribes.
+///
+/// # Errors
+///
+/// As [`compile`].
+pub fn compile_linked(
+    block: &Block,
+    regs: Regs,
+    slots: Slots,
+    exits: Exits,
+    links: bool,
+) -> Result<Compiled, Refusal> {
+    let mut compiler = Compiler::new(block, regs, slots)?;
+    compiler.exit_policy = exits;
+    compiler.links = links;
+    compiler.run()
 }
 
 /// The context pointer, for the body of a block.
@@ -447,8 +566,22 @@ const fn reg_of(n: u8) -> Reg {
 /// is the region's flush, which is [`CallSites::before`]. [`Opcode::FENCE`] is
 /// not here either, because it emits an instruction and not a call — it still
 /// starts a region, so the allocator hears about it through the same array.
+///
+/// A slot read is a call unless [`reads_in_place`] names it, which every
+/// caller of this asks as well. A pure helper is a call and nothing more.
 const fn calls_inside(op: Opcode) -> bool {
-    matches!(op, Opcode::LD | Opcode::ST | Opcode::GET_SLOT)
+    matches!(
+        op,
+        Opcode::LD | Opcode::ST | Opcode::GET_SLOT | Opcode::CALL_HELPER
+    )
+}
+
+/// Whether `op`'s call is one the host can observe anything through, and so
+/// a point [`plan`] ends a region at: every call [`calls_inside`] names but
+/// a pure helper's. Only pure helpers are compiled (`Compiler::helper`), so
+/// the opcode is the answer.
+const fn observed_call(op: Opcode) -> bool {
+    calls_inside(op) && !matches!(op, Opcode::CALL_HELPER)
 }
 
 /// The deferred bookkeeping of one block, and where each region of it is
@@ -482,8 +615,9 @@ impl Plan {
 ///
 /// The rule, which is `jit::x86::compile`'s rule and is written out in full
 /// there: an instruction is a **region boundary** when it can let the host
-/// observe something ([`calls_inside`] or [`Opcode::FENCE`]), when it is a
-/// terminator, when it is a `brcond`, or when a `brcond` targets it. At a
+/// observe something ([`observed_call`], unless it is a slot read made in
+/// place, or [`Opcode::FENCE`]), when it is a terminator, when it is a
+/// `brcond`, or when a `brcond` targets it. At a
 /// boundary the pending range is flushed if it holds anything, and a new
 /// region starts at that instruction whether or not anything was flushed. So
 /// no branch and no branch target lies strictly inside a region, every path
@@ -495,7 +629,7 @@ impl Plan {
 /// [`Refusal`] for a charge with no tick count or a boundary marker that
 /// points at no record — the interpreter reports such a block as an error, and
 /// the two engines have to agree about that too.
-fn plan(block: &Block) -> Result<Plan, Refusal> {
+fn plan(block: &Block, in_place: &[bool]) -> Result<Plan, Refusal> {
     let insts = block.insts();
     let n = insts.len();
     let mut target = vec![false; n];
@@ -511,8 +645,10 @@ fn plan(block: &Block) -> Result<Plan, Refusal> {
     let mut region = 0u32;
     for (i, inst) in insts.iter().enumerate() {
         let op = inst.op;
+        // A slot read made in place is not a call and lets the host observe
+        // nothing, so it is an ordinary instruction inside its region.
         if target[i]
-            || calls_inside(op)
+            || (observed_call(op) && !in_place[i])
             || op == Opcode::FENCE
             || op == Opcode::BRCOND
             || op.is_terminator()
@@ -635,6 +771,43 @@ fn summary(range: &[Event]) -> Option<Event> {
     })
 }
 
+/// Which instructions of `block` are slot reads this backend makes **in
+/// place** — out of the array the host published — rather than by a call.
+///
+/// `jit::x86::compile`'s `reads_in_place`, which has the whole argument:
+/// none under [`Slots::Called`]; under [`Slots::InPlace`], every
+/// [`Opcode::GET_SLOT`] whose slot no boundary *ahead of it* binds, because
+/// control flow is forward only and so the pending boundary is among those,
+/// and the call would then have found nothing to publish.
+fn reads_in_place(block: &Block, slots: Slots) -> Vec<bool> {
+    let insts = block.insts();
+    let mut out = vec![false; insts.len()];
+    if slots != Slots::InPlace {
+        return out;
+    }
+    // The slots bound so far, sorted. A sorted `Vec` rather than a map:
+    // nothing may hash where the answer decides what code is emitted.
+    let mut bound: Vec<u16> = Vec::new();
+    for (i, inst) in insts.iter().enumerate() {
+        match inst.op {
+            Opcode::INSN_START => {
+                if let Some(mark) = block.marks().get(inst.aux as usize) {
+                    for &(slot, _) in &mark.live {
+                        if let Err(at) = bound.binary_search(&slot.0) {
+                            bound.insert(at, slot.0);
+                        }
+                    }
+                }
+            }
+            Opcode::GET_SLOT => {
+                out[i] = bound.binary_search(&((inst.aux & 0xffff) as u16)).is_err();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The `mem` table, collected before anything is emitted so its addresses are
 /// final.
 fn descriptors(block: &Block) -> Box<[MemOp]> {
@@ -662,6 +835,9 @@ struct Compiler<'a> {
     starts: Vec<usize>,
     /// The deferred bookkeeping and where it is replayed, from [`plan`].
     plan: Plan,
+    /// Which instructions are slot reads made in place rather than by a call.
+    /// See [`reads_in_place`].
+    in_place: Vec<bool>,
     /// Branches whose target is an IR instruction index.
     branches: Vec<(Fixup, usize)>,
     /// Jumps to the epilogue.
@@ -674,6 +850,13 @@ struct Compiler<'a> {
     /// [`Compiler::run`]: an address this backend cannot form is a refusal,
     /// and the interpreter runs the block.
     unreachable_offset: bool,
+    /// How this block's exits materialize guest state.
+    exit_policy: Exits,
+    /// One more than the highest slot an exit emitted so far stores in place.
+    stored: u32,
+    /// Whether the host this is compiled for answers
+    /// [`FastMem::links`](crate::jit::FastMem::links).
+    links: bool,
 }
 
 /// The stack frame this backend reserves.
@@ -701,7 +884,7 @@ const PARKED: u64 = 8;
 const SAVE_AT: u64 = 32;
 
 impl<'a> Compiler<'a> {
-    fn new(block: &'a Block, regs: Regs) -> Result<Compiler<'a>, Refusal> {
+    fn new(block: &'a Block, regs: Regs, slots: Slots) -> Result<Compiler<'a>, Refusal> {
         // A temporary's frame slot is reached with A64's unsigned scaled
         // 12-bit immediate, so the last one has to be inside 4095 words.
         if block.temp_count() > 4095 {
@@ -733,12 +916,18 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        let plan = plan(block)?;
+        let in_place = reads_in_place(block, slots);
+        let plan = plan(block, &in_place)?;
         let alloc = match regs {
             Regs::Frame => Allocation::none(block),
             Regs::Scan => {
                 let live = Liveness::compute(block);
-                let inside: Vec<bool> = block.insts().iter().map(|i| calls_inside(i.op)).collect();
+                let inside: Vec<bool> = block
+                    .insts()
+                    .iter()
+                    .zip(&in_place)
+                    .map(|(i, &pure)| calls_inside(i.op) && !pure)
+                    .collect();
                 let before: Vec<bool> = plan.at.iter().map(Option::is_some).collect();
                 linear_scan(
                     block,
@@ -762,11 +951,15 @@ impl<'a> Compiler<'a> {
             next_mem: 0,
             starts: Vec::with_capacity(block.insts().len()),
             plan,
+            in_place,
             branches: Vec::new(),
             exits: Vec::new(),
             spent: Vec::new(),
             chain: 0,
             unreachable_offset: false,
+            exit_policy: Exits::Published,
+            stored: 0,
+            links: false,
         })
     }
 
@@ -780,7 +973,13 @@ impl<'a> Compiler<'a> {
         // again: it is standing in the frame its predecessor built, and a
         // second set of saves would grow the host stack once per guest branch.
         self.chain = self.asm.here() as u64;
+        let link = self.self_link();
         for (at, inst) in insts.iter().enumerate() {
+            if let Some((link_at, ticks, insns)) = link
+                && link_at == at
+            {
+                self.link(at, ticks, insns);
+            }
             // Before the position a branch lands on, so the taken path skips
             // the range it did not execute.
             if let Some((lo, hi)) = self.plan.at[at] {
@@ -813,6 +1012,8 @@ impl<'a> Compiler<'a> {
             alloc: self.alloc,
             offset: 0,
             chain: self.chain,
+            in_place: self.in_place.contains(&true),
+            stored: self.stored,
         })
     }
 
@@ -891,6 +1092,208 @@ impl<'a> Compiler<'a> {
         self.asm.bind(off_);
         self.asm.bind(end);
         self.load_ctx(Reg::X0, off::OUT_STATUS);
+    }
+
+    /// Materialize the exit boundary's live mapping from the block's own
+    /// code, where that boundary is known here — [`Exits::Stored`].
+    ///
+    /// `jit::x86::compile`'s `publish_exit`, with its three conditions, each
+    /// a case that publishes through the call instead: the terminator has a
+    /// flush of its own with a boundary in it; no branch lands on the
+    /// terminator; and every slot the boundary names is below the host's
+    /// limit and every temporary it names is frame-backed. A fourth is this
+    /// host's: every slot's cell is one `STR` with a scaled 12-bit offset
+    /// away from the array's base, which a boundary naming slot 4096 or above
+    /// is not — that one publishes through the call too.
+    fn publish_exit(&mut self, at: usize) -> bool {
+        let Some(record) = self.stored_exit(at) else {
+            return false;
+        };
+        if !record.live.is_empty() {
+            self.load_ctx(B, off::SLOTS);
+        }
+        for &(slot, temp) in &record.live {
+            // The frame cell rather than `load_temp`: see the third condition.
+            if !self.asm.ldr(A, FRAME, Self::frame_slot(temp)) {
+                self.unreachable_offset = true;
+            }
+            if !self.asm.str(A, B, u64::from(slot.0) * 8) {
+                self.unreachable_offset = true;
+            }
+            self.stored = self.stored.max(u32::from(slot.0) + 1);
+        }
+        self.store_ctx_imm(off::PUBLISHED, 1);
+        true
+    }
+
+    /// The boundary the terminator at `at` would store for itself, where all
+    /// of [`Compiler::publish_exit`]'s conditions hold; `None` where the exit
+    /// publishes through the call.
+    ///
+    /// Asked by [`Compiler::self_link`] as well, which is what keeps a link
+    /// from being emitted for an exit that could not store its boundary: a
+    /// round that went back without storing it would leave the host's array
+    /// one round stale for the next round's in-place reads.
+    fn stored_exit(&self, at: usize) -> Option<&'a InsnStart> {
+        let Exits::Stored { slots: limit } = self.exit_policy else {
+            return None;
+        };
+        let (lo, hi) = self.plan.at[at]?;
+        if self.branches.iter().any(|&(_, target)| target == at) {
+            return None;
+        }
+        let pending = self.plan.events[lo as usize..hi as usize]
+            .iter()
+            .rev()
+            .find_map(|event| match *event {
+                Event::Boundary { mark, .. } => Some(mark),
+                _ => None,
+            });
+        let block: &'a Block = self.block;
+        let record = pending.and_then(|mark| block.marks().get(mark as usize))?;
+        let temps = block.temp_count();
+        if record.live.iter().any(|&(slot, temp)| {
+            u32::from(slot.0) >= limit
+                || slot.0 > 4095
+                || temp.index() >= temps
+                || !self.alloc.frame_backed(temp)
+        }) {
+            return None;
+        }
+        Some(record)
+    }
+
+    /// Where this block may go back to its own entry without a call, and
+    /// what one round charges and retires: `(at, ticks, insns)`, `at` being
+    /// its `goto_tb`. `jit::x86::compile`'s `self_link`, condition for
+    /// condition; its module docs' "Direct self-links" says why each is
+    /// there.
+    fn self_link(&self) -> Option<(usize, u32, u32)> {
+        if !self.links || !matches!(self.exit_policy, Exits::Stored { .. }) {
+            return None;
+        }
+        let insts = self.block.insts();
+        let at = insts.len().checked_sub(1)?;
+        let last = &insts[at];
+        if last.op != Opcode::GOTO_TB
+            || last.imm.map(|k| k.bits() as u64) != Some(self.block.entry_pc)
+        {
+            return None;
+        }
+        // Nothing in the block reaches the host but the flush at its exit:
+        // no access, no slot read by a call, no helper, no fence, no branch.
+        if insts[..at].iter().zip(&self.in_place).any(|(inst, &pure)| {
+            (calls_inside(inst.op) && !pure)
+                || matches!(inst.op, Opcode::BRCOND | Opcode::FENCE)
+                || inst.op.is_terminator()
+        }) {
+            return None;
+        }
+        // One flush, over every event the block has, with a summary.
+        if self.plan.at[..at].iter().any(Option::is_some) {
+            return None;
+        }
+        let (lo, hi) = self.plan.at[at]?;
+        if lo != 0 || hi as usize != self.plan.events.len() {
+            return None;
+        }
+        let Event::Head {
+            before,
+            after,
+            count,
+            ..
+        } = self.plan.events[0]
+        else {
+            return None;
+        };
+        // The exit stores its own boundary, which each round does too.
+        self.stored_exit(at)?;
+        // Every boundary but the exit's begins a guest instruction.
+        Some((
+            at,
+            u32::from(before) + u32::from(after),
+            u32::from(count).saturating_sub(1),
+        ))
+    }
+
+    /// Put `value` in `reg` for an arithmetic operand: nothing to emit for a
+    /// value an `ADD`/`SUB`/`CMP` immediate holds, the constant otherwise.
+    /// `None` means the immediate form fits.
+    fn small(&mut self, reg: Reg, value: u32) -> Option<Reg> {
+        if value < 4096 {
+            None
+        } else {
+            self.asm.mov_imm(reg, u64::from(value));
+            Some(reg)
+        }
+    }
+
+    /// The direct self-link, emitted ahead of the exit's flush —
+    /// `jit::x86::compile`'s `link`, instruction for instruction where A64
+    /// has one and in the A64 idiom where it does not: where the host has
+    /// answered for this round ([`off::LINK_ROOM`] above what it charges) and
+    /// the chain's budget allows another, owe the round's run to the next
+    /// flush and its step to the next chain step, store the exit boundary as
+    /// the exit would, and branch back to this block's own chain entry.
+    /// Otherwise fall through into the exit as it always was.
+    ///
+    /// The call to [`vt::LINK`] here destroys every volatile register, and
+    /// that is safe for the reason it is on x86: the exit's flush right after
+    /// this is a call site the allocator was told about
+    /// ([`CallSites::before`]), so nothing live across this point is in one.
+    fn link(&mut self, at: usize, ticks: u32, insns: u32) {
+        let mut slow = Vec::new();
+        self.load_ctx(A, off::LINK_ROOM);
+        // Not asked yet in this entry: ask. `LINK_UNASKED` is all ones, so
+        // one more than it is zero, and that is the test — no compare with a
+        // 64-bit immediate, which A64 does not have.
+        self.asm.add_imm(64, B, A, 1);
+        let asked = self.asm.cbz(64, B, false);
+        self.ctx_to_arg();
+        self.call(vt::LINK);
+        self.asm.mov(64, A, Reg::X0);
+        self.asm.bind(asked);
+        // More room than the round charges: its run would have been taken
+        // whole, and the allowance is not spent at the boundary the round
+        // goes back through. `B.LS` is unsigned lower-or-same, x86's `jbe`.
+        match self.small(C, ticks) {
+            None => self.asm.cmp_imm(64, A, ticks),
+            Some(r) => self.asm.cmp(64, A, r),
+        }
+        slow.push(self.asm.b_cond(Cc::Ls));
+        self.load_ctx(B, off::LINK_BUDGET);
+        slow.push(self.asm.cbz(64, B, true));
+        match self.small(C, ticks) {
+            None => self.asm.sub_imm(64, A, A, ticks),
+            Some(r) => self.asm.sub(64, A, A, r),
+        }
+        self.store_ctx(A, off::LINK_ROOM);
+        self.asm.sub_imm(64, B, B, 1);
+        self.store_ctx(B, off::LINK_BUDGET);
+        self.bump(off::OWED);
+        self.bump(off::LINKED);
+        self.load_ctx(A, off::LINKED_INSNS);
+        match self.small(C, insns) {
+            None => self.asm.add_imm(64, A, A, insns),
+            Some(r) => self.asm.add(64, A, A, r),
+        }
+        self.store_ctx(A, off::LINKED_INSNS);
+        self.bump(off::BLOCKS_RUN);
+        let stored = self.publish_exit(at);
+        debug_assert!(stored, "a self-link whose exit is not stored in place");
+        let back = self.asm.b();
+        self.asm.bind_to(back, self.chain as usize);
+        for f in slow {
+            self.asm.bind(f);
+        }
+        // Not taken: the rounds that were are the host's before this one,
+        // which the flush that follows hands over.
+        self.load_ctx(A, off::OWED);
+        let none = self.asm.cbz(64, A, true);
+        self.ctx_to_arg();
+        self.asm.mov_imm(Reg::X1, 0);
+        self.call(vt::HAND_OVER);
+        self.asm.bind(none);
     }
 
     /// Leave the block with `code` in `x0`.
@@ -1193,10 +1596,28 @@ impl<'a> Compiler<'a> {
                 self.write(inst, acc)?;
             }
             Opcode::GET_SLOT => {
-                self.ctx_to_arg();
-                self.asm.mov_imm(Reg::X1, u64::from(inst.aux & 0xffff));
-                self.call(vt::GET_SLOT);
-                self.write(inst, Reg::X0)?;
+                let slot = u64::from(inst.aux & 0xffff);
+                if self.in_place[at] {
+                    // The host's own array, read where it is: no call, and so
+                    // no flush ahead of this either (`plan`). `reads_in_place`
+                    // is why this read may skip the thunk, and `rt::Engine`
+                    // is why `Ctx::slots` is not null here. A slot past what
+                    // one scaled offset reaches is an add away.
+                    self.load_ctx(A, off::SLOTS);
+                    if !self.asm.ldr(A, A, slot * 8) {
+                        self.asm.mov_imm(B, slot * 8);
+                        self.asm.add(64, A, A, B);
+                        if !self.asm.ldr(A, A, 0) {
+                            self.unreachable_offset = true;
+                        }
+                    }
+                    self.write(inst, A)?;
+                } else {
+                    self.ctx_to_arg();
+                    self.asm.mov_imm(Reg::X1, slot);
+                    self.call(vt::GET_SLOT);
+                    self.write(inst, Reg::X0)?;
+                }
             }
             Opcode::EXT_S => {
                 let s = self.src(at, 0)?;
@@ -1399,6 +1820,9 @@ impl<'a> Compiler<'a> {
                 self.write(inst, acc)?;
             }
             Opcode::MULU2 | Opcode::MULS2 => self.widening_multiply(at, inst, w)?,
+            Opcode::DIV_S | Opcode::DIV_U | Opcode::REM_S | Opcode::REM_U => {
+                self.divide(at, inst, w)?;
+            }
             Opcode::SETCOND => {
                 let cond = inst
                     .cond
@@ -1447,19 +1871,121 @@ impl<'a> Compiler<'a> {
                     .imm
                     .ok_or(Refusal::Shape("a goto_tb needs its successor's PC"))?
                     .bits() as u64;
+                self.publish_exit(at);
                 self.store_ctx_imm(off::OUT_PC, pc);
                 self.leave(status::GOTO);
             }
-            Opcode::EXIT_TB => self.leave(status::EXIT),
+            Opcode::EXIT_TB => {
+                self.publish_exit(at);
+                self.leave(status::EXIT);
+            }
             Opcode::LOOKUP_AND_GOTO => {
                 let s = self.src(at, 0)?;
+                self.publish_exit(at);
                 self.load_temp(A, s);
                 self.store_ctx(A, off::OUT_PC);
                 self.leave(status::LOOKUP);
             }
+            Opcode::CALL_HELPER => self.helper(at, inst)?,
             other => return Err(Refusal::Op(other)),
         }
         Ok(())
+    }
+
+    /// A pure helper: its operands into the context, one call, and its
+    /// results out of the context — `jit::x86::compile`'s `helper`.
+    ///
+    /// Not a region boundary ([`observed_call`]): nothing is flushed ahead of
+    /// it, nothing published, nothing committed, which is what `ir::Interp`
+    /// does for a helper whose `aux` carries
+    /// [`HELPER_PURE`](crate::ir::HELPER_PURE). A helper that is not pure
+    /// would owe all three, and is refused rather than half-lowered. A
+    /// failing helper leaves the block with [`status::HELPER`], and the run
+    /// ends in its error.
+    fn helper(&mut self, at: usize, inst: &Inst) -> Result<(), Refusal> {
+        if !crate::ir::helper_is_pure(inst.aux) {
+            return Err(Refusal::Shape(
+                "only a pure helper is compiled; any other is a barrier this backend does not lower",
+            ));
+        }
+        let srcs = self.block.srcs(at);
+        if srcs.len() > super::abi::HELPER_ARGS {
+            return Err(Refusal::Shape(
+                "a helper has more operands than the context holds",
+            ));
+        }
+        for (k, &s) in srcs.iter().enumerate() {
+            let ty = self
+                .block
+                .type_of(s)
+                .ok_or(Refusal::Shape("the operand was never allocated"))?;
+            check_type(ty)?;
+            let r = self.operand(A, s);
+            self.store_ctx(r, off::HELPER_ARGS + 8 * k as u64);
+        }
+        self.ctx_to_arg();
+        self.asm
+            .mov_imm(Reg::X1, u64::from(crate::ir::helper_id(inst.aux)));
+        self.asm.mov_imm(Reg::X2, srcs.len() as u64);
+        self.call(vt::HELPER);
+        let ok = self.asm.cbz(64, Reg::X0, true);
+        self.leave(status::HELPER);
+        self.asm.bind(ok);
+        if inst.dst.is_some() {
+            self.load_ctx(A, off::HELPER_OUT);
+            self.write(inst, A)?;
+        }
+        if let Some(dst2) = inst.dst2 {
+            // Masked to its own type, which is all `Interp::set` does to it.
+            let ty = self
+                .block
+                .type_of(dst2)
+                .ok_or(Refusal::Shape("the destination was never allocated"))?;
+            check_type(ty)?;
+            self.load_ctx(A, off::HELPER_OUT + 8);
+            self.mask(A, ty);
+            self.commit(dst2, A);
+        }
+        Ok(())
+    }
+
+    /// `div_s`, `div_u`, `rem_s` and `rem_u`, as `ir::Interp` computes them
+    /// and as `jit::x86::compile`'s `divide` lowers them: at the op's width,
+    /// the quotient truncated toward zero, the remainder with the dividend's
+    /// sign, and the one signed overflow — the most negative value over
+    /// minus one — wrapping to itself with a remainder of zero. A zero
+    /// divisor, which the IR leaves to a frontend's guard and the interpreter
+    /// reports as an error, is answered with zero for both, as the x86
+    /// backend answers it.
+    ///
+    /// Shorter than the x86 lowering because the architecture already gives
+    /// those answers (DDI 0487 C6.2, *SDIV* and *UDIV*): neither instruction
+    /// traps, a zero divisor's quotient is zero, and `MIN / -1` is `MIN`.
+    /// Below sixty-four bits both operands are widened — sign-extended for
+    /// the signed pair, already zero-extended for the unsigned one — and the
+    /// divide is a 64-bit one, whose quotient of a narrow `MIN / -1` fits and
+    /// truncates to the wrapped answer, as on x86. The remainder is
+    /// `a - q × b` (`MSUB`), which at sixty-four bits is `MIN - MIN = 0` for
+    /// the overflow and `a` for a zero divisor — the one case it has to be
+    /// told, with a `CSEL` of zero.
+    fn divide(&mut self, at: usize, inst: &Inst, w: u32) -> Result<(), Refusal> {
+        let a = self.src_typed(at, 0, inst.ty)?;
+        let b = self.src_typed(at, 1, inst.ty)?;
+        let signed = matches!(inst.op, Opcode::DIV_S | Opcode::REM_S);
+        let remainder = matches!(inst.op, Opcode::REM_S | Opcode::REM_U);
+        self.load_temp(A, a);
+        self.load_temp(B, b);
+        if signed {
+            self.sext(A, w);
+            self.sext(B, w);
+        }
+        self.asm.div(64, signed, C, A, B);
+        if remainder {
+            self.asm.msub(64, C, C, B, A);
+            self.asm.cmp_imm(64, B, 0);
+            self.asm.csel(64, C, C, Reg::ZR, Cc::Ne);
+        }
+        self.write(inst, C)
     }
 
     /// `CMP` the two operands and return the condition to branch on.

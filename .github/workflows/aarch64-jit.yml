@@ -1,0 +1,116 @@
+name: aarch64 JIT
+
+# The ARMv7-M translated engines on a native aarch64 host: `jit::arm64`'s
+# own executed differential, the lift against the interpreter in lockstep
+# (`liftdiff`), the L4 lockstep suites and the board tests under
+# `jit-host` and `jit`, and a short `v7m_dispatch` run comparing the three
+# engines. A workflow of its own rather than another step of `ci.yml`'s
+# `aarch64` job so that a branch can run it — `ci.yml` runs on master only —
+# and so that what it costs is paid only where the code it tests moved.
+# `jit::arm64` cannot execute a single instruction it emits on the x86-64
+# machines this project is mostly developed on; this is where it does.
+
+on:
+  push:
+    branches: [master, main, 'aarch64-jit/**']
+    paths:
+      - 'src/jit/**'
+      - 'src/ir/**'
+      - 'src/cpu/arm/v7m/**'
+      - 'benches/v7m_dispatch.rs'
+      - '.github/workflows/aarch64-jit.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  CARGO_INCREMENTAL: 0
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  v7m-engines:
+    name: aarch64 (v7-M translated engines)
+    runs-on: ubuntu-24.04-arm
+    env:
+      LIFT: cpu-arm-v7m-lift,jit,jit-arm64
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-jit
+      - name: preflight
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          echo "uname -m: $arch, rustc host: $host, $(nproc) cores"
+          if [ "$arch" != aarch64 ] || [ "$host" != aarch64-unknown-linux-gnu ]; then
+            echo "::error title=aarch64 JIT::not a native aarch64 Linux host; nothing below would execute A64"
+            exit 1
+          fi
+      # The backend's own differential against `ir::Interp`, which exists
+      # only on this host (`jit::arm64::tests::executed`), and the
+      # dispatcher's tests that attach a host backend.
+      - name: jit::arm64 and the dispatcher, executed
+        run: cargo test --release --features "$LIFT" --lib -- jit::arm64 jit::dispatch
+      # The lift against the interpreter in lockstep, interp/jit/jit-host,
+      # every case — the directed ones for owed epilogues and one-block
+      # loops included — and the rest of the v7-M unit tests.
+      - name: liftdiff and the v7-M unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test --release --features "$LIFT" --lib cpu::arm::v7m
+      - name: liftdiff without a firewall or FP
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --no-default-features \
+            --features std,cpu-arm-v7m,cpu-arm-v7m-lift,jit,jit-arm64 \
+            --lib cpu::arm::v7m::liftdiff
+      # The L4 lockstep suites run every engine themselves.
+      - name: L4 lockstep suites
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --features "$LIFT" \
+            --test stm32l476_idle_skip --test stm32l4_firewall_idle \
+            --test stm32l4_rng_events --test stm32l4_steady_polls
+      - name: board tests under jit-host and jit
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          for engine in jit-host jit; do
+            echo "::group::RSEMU_V7M_ENGINE=$engine"
+            RSEMU_V7M_ENGINE=$engine cargo test --release --features "$LIFT" \
+              --test stm32l4_board --test stm32l496_board --test stm32l4s5_board \
+              --test stm32f205_board --test stm32f407_board --test stm32f427_board \
+              --test stm32h743_board --test stm32h753_board
+            echo "::endgroup::"
+          done
+      # The other frontends whose hosts publish a slot array, which this
+      # backend now reads in place and stores exits into for them too.
+      - name: the other frontends on this backend
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --all-features \
+            --test a64_engines --test a64_lift_differential \
+            --test riscv_virt_engines --test riscv_lift_differential \
+            --test x86_engines --test x86_lift_differential \
+            --test m68k_lift_differential --test engine_longrun
+          cargo test --release --all-features --lib -- \
+            cpu::riscv::engine cpu::arm::a64::engine cpu::x86::engine cpu::m68k::engine
+      # Not a gate — a shared runner's wall clock moves — but the number
+      # this job exists to produce: guest Mcycles per wall second for the
+      # three engines, on the memory map and behind the firewall.
+      - name: v7m_dispatch, interp against jit and jit-host
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          for bus in mem fw; do
+            for engine in interp jit jit-host; do
+              echo "== engine $engine, bus $bus"
+              cargo bench --bench v7m_dispatch --features "$LIFT" -- \
+                --no-step --insns 5000000 --reps 5 --engine "$engine" --bus "$bus"
+            done
+          done

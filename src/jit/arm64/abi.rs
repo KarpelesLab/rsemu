@@ -46,7 +46,7 @@
 
 use core::ffi::c_void;
 
-use crate::core::error::BusError;
+use crate::core::error::{BusError, Error};
 use crate::ir::{Block, InsnStart, IrHost, MemOp, RegSlot, Stretch};
 use crate::jit::FastMem;
 
@@ -69,6 +69,9 @@ pub mod status {
     /// The host's tick allowance was spent at a boundary, and the block left
     /// there. The context's `boundary_pc` is where the guest is standing.
     pub const SPENT: u64 = 4;
+    /// A pure helper's [`IrHost::call_helper`](crate::ir::IrHost::call_helper)
+    /// failed. The run ends in that error, as `ir::Interp`'s does.
+    pub const HELPER: u64 = 5;
 }
 
 /// The bus errors, as generated code passes them back.
@@ -229,39 +232,48 @@ pub struct Ctx {
     pub out_status: u64,
     /// How many blocks the chain executed inside generated code.
     pub blocks_run: u64,
-    /// The host's guest state slots, or null.
+    /// The host's guest state slots, or null when it published none.
     ///
-    /// `jit::x86::rt::Ctx::slots`, kept here so the two contexts stay one
-    /// layout. **This backend never reads it** and its runtime leaves it
-    /// null: inlining a slot read is code generation, and code this backend
-    /// generates cannot be executed on the host it is developed on.
+    /// [`FastMem::slot_plan`]'s answer, taken once when the run is entered;
+    /// the host is borrowed, so cannot move, for as long as this context
+    /// exists. Code compiled under `Slots::InPlace` reads slot `n` at
+    /// `slots + 8 × n`, and the engine does not enter such code while this
+    /// is null. Code compiled under `Exits::Stored` also **writes** through
+    /// it, and then it is [`FastMem::slot_store_plan`]'s pointer that is
+    /// here — the same array, which the engine checks before entering.
+    /// `jit::x86::rt::Ctx::slots` has the argument, and it is the same one.
     pub slots: *const u64,
-    /// `jit::x86::rt::Ctx::helper_args`, `helper_out` and `helper_error`:
-    /// where the x86 backend passes a pure helper's operands, results and
-    /// error. Kept here so the two contexts stay one layout, as
-    /// [`Ctx::slots`] is. **This backend never reads them**: it does not
-    /// compile [`Opcode::CALL_HELPER`](crate::ir::Opcode::CALL_HELPER), so a
-    /// block that calls one runs on the IR interpreter, and its runtime
-    /// leaves them zero and null.
+    /// A pure helper's operands, stored here by generated code ahead of
+    /// [`Vtable::helper`].
     pub helper_args: [u64; HELPER_ARGS],
-    /// See [`Ctx::helper_args`].
+    /// Its two results, stored by the thunk and read back by generated code.
     pub helper_out: [u64; 2],
-    /// See [`Ctx::helper_args`].
-    pub helper_error: *mut c_void,
-    /// `jit::x86::rt::Ctx::link_room` and the four after it: the x86
-    /// backend's direct self-link. Kept here so the two contexts stay one
-    /// layout; **this backend never reads them** — it emits no link — and
-    /// its runtime leaves them zero.
+    /// Where the thunk puts the error a failing helper returned, which the
+    /// run then ends in ([`status::HELPER`]). A local of the call that
+    /// entered generated code, live for the whole of it.
+    pub helper_error: *mut Option<Error>,
+    /// The ticks a block may still charge going back to its own entry
+    /// without a call — the direct self-link `compile` emits at a `goto_tb`
+    /// to the block's entry (`jit::x86::compile`'s "Direct self-links" has
+    /// the argument, and this backend's link is the same one). Zero for
+    /// none; [`LINK_UNASKED`] until a chained entry's first round asks
+    /// ([`Vtable::link`]).
     pub link_room: u64,
-    /// See [`Ctx::link_room`].
+    /// How many more rounds the chain's budget allows.
     pub link_budget: u64,
-    /// See [`Ctx::link_room`].
+    /// Rounds taken through the link whose runs the host has not been
+    /// handed. The block hands them over ahead of its exit's flush.
     pub owed: u64,
-    /// See [`Ctx::link_room`].
+    /// Rounds taken through the link that the chain has not counted, and
+    /// the guest instructions they retired. `chain_thunk` counts them
+    /// before anything else.
     pub linked: u64,
-    /// See [`Ctx::link_room`].
+    /// See [`Ctx::linked`].
     pub linked_insns: u64,
 }
+
+/// [`Ctx::link_room`] before the host has been asked.
+pub const LINK_UNASKED: u64 = u64::MAX;
 
 /// How many operand cells [`Ctx::helper_args`] has: the x86 backend's
 /// `jit::x86::rt::HELPER_ARGS`, which the layout test holds this to.
@@ -274,10 +286,11 @@ pub const HELPER_ARGS: usize = 4;
 /// immediate — A64's only offset form, and the reason this backend needs the
 /// context to be small and flat rather than merely `#[repr(C)]`.
 ///
-/// Six fields have no entry, exactly as in the x86 backend: [`Ctx::ticks`],
-/// [`Ctx::retired`], [`Ctx::boundaries`], [`Ctx::boundary_pc`], [`Ctx::mark`]
-/// and [`Ctx::published`] are written only by `flush_thunk`, in Rust,
-/// through the struct.
+/// Five fields have no entry, exactly as in the x86 backend: [`Ctx::ticks`],
+/// [`Ctx::retired`], [`Ctx::boundaries`], [`Ctx::boundary_pc`] and
+/// [`Ctx::mark`] are written only by `flush_thunk`, in Rust, through the
+/// struct. [`Ctx::published`] is cleared only by a flush, and set by the
+/// run-time's publish or by an exit that stored its own boundary.
 pub mod off {
     /// [`Ctx::temps`](super::Ctx::temps).
     pub const TEMPS: u64 = 0;
@@ -311,6 +324,26 @@ pub mod off {
     pub const CHAIN: u64 = 192;
     /// [`Ctx::out_status`](super::Ctx::out_status).
     pub const OUT_STATUS: u64 = 208;
+    /// [`Ctx::published`](super::Ctx::published).
+    pub const PUBLISHED: u64 = 128;
+    /// [`Ctx::blocks_run`](super::Ctx::blocks_run).
+    pub const BLOCKS_RUN: u64 = 216;
+    /// [`Ctx::slots`](super::Ctx::slots).
+    pub const SLOTS: u64 = 224;
+    /// [`Ctx::helper_args`](super::Ctx::helper_args).
+    pub const HELPER_ARGS: u64 = 232;
+    /// [`Ctx::helper_out`](super::Ctx::helper_out).
+    pub const HELPER_OUT: u64 = 264;
+    /// [`Ctx::link_room`](super::Ctx::link_room).
+    pub const LINK_ROOM: u64 = 288;
+    /// [`Ctx::link_budget`](super::Ctx::link_budget).
+    pub const LINK_BUDGET: u64 = 296;
+    /// [`Ctx::owed`](super::Ctx::owed).
+    pub const OWED: u64 = 304;
+    /// [`Ctx::linked`](super::Ctx::linked).
+    pub const LINKED: u64 = 312;
+    /// [`Ctx::linked_insns`](super::Ctx::linked_insns).
+    pub const LINKED_INSNS: u64 = 320;
 }
 
 /// The direct-link thunk: what a block calls at its exit instead of returning.
@@ -354,6 +387,15 @@ pub struct Vtable {
     pub fast_tick: unsafe extern "C" fn(*mut c_void),
     /// [`FastMem::note_fast_store`], for a store the backend served itself.
     pub fast_store: unsafe extern "C" fn(*mut c_void, u64, u64),
+    /// [`IrHost::call_helper`] for a **pure** helper: the id and the operand
+    /// count, the operands in [`Ctx::helper_args`] and the results to
+    /// [`Ctx::helper_out`]. Returns zero, or non-zero when the helper failed.
+    pub helper: unsafe extern "C" fn(*mut c_void, u64, u64) -> u64,
+    /// [`FastMem::link_room`], stored in [`Ctx::link_room`] and returned.
+    pub link: unsafe extern "C" fn(*mut c_void) -> u64,
+    /// Hand the host the runs [`Ctx::owed`] counts, the second argument
+    /// naming the summary of the flush they are rounds of.
+    pub hand_over: unsafe extern "C" fn(*mut c_void, u64),
 }
 
 /// Byte offsets into [`Vtable`], as generated code bakes them in.
@@ -370,6 +412,12 @@ pub mod vt {
     pub const FAST_TICK: u64 = 32;
     /// [`Vtable::fast_store`](super::Vtable::fast_store).
     pub const FAST_STORE: u64 = 40;
+    /// [`Vtable::helper`](super::Vtable::helper).
+    pub const HELPER: u64 = 48;
+    /// [`Vtable::link`](super::Vtable::link).
+    pub const LINK: u64 = 56;
+    /// [`Vtable::hand_over`](super::Vtable::hand_over).
+    pub const HAND_OVER: u64 = 64;
 }
 
 /// Reconstitute the context a thunk was handed.
@@ -719,6 +767,113 @@ unsafe extern "C" fn fast_store_thunk<H: IrHost + FastMem>(
     }
 }
 
+/// A pure helper: [`IrHost::call_helper`], and nothing else.
+///
+/// No publish and no commit, which is what `ir::Interp` does for a helper
+/// whose `aux` carries [`HELPER_PURE`](crate::ir::HELPER_PURE) — and no flush
+/// ahead of it either, because a pure helper is not a point at which the host
+/// can observe anything (`compile`'s `plan`). Only pure helpers are compiled,
+/// so this is the only helper thunk there is. `jit::x86::rt`'s twin.
+unsafe extern "C" fn helper_thunk<H: IrHost + FastMem>(
+    raw: *mut c_void,
+    id: u64,
+    count: u64,
+) -> u64 {
+    // SAFETY: as `flush_thunk`. `helper_error` is the local `enter_at`
+    // pointed it at, live for the whole run and reached by nothing else
+    // while this thunk runs.
+    unsafe {
+        let c = ctx_of(raw);
+        let mut args = [0u128; HELPER_ARGS];
+        let count = (count as usize).min(HELPER_ARGS);
+        for (arg, &v) in args.iter_mut().zip(&c.helper_args[..count]) {
+            *arg = u128::from(v);
+        }
+        match host_of::<H>(c).call_helper(id as u32, &args[..count]) {
+            Ok((first, second)) => {
+                c.helper_out = [first as u64, second as u64];
+                0
+            }
+            Err(e) => {
+                if let Some(slot) = c.helper_error.as_mut() {
+                    *slot = Some(e);
+                }
+                1
+            }
+        }
+    }
+}
+
+/// Hand the host the runs of the rounds a block went round through its
+/// direct self-link ([`Ctx::owed`]), one [`IrHost::stretch`] per round, in
+/// order — the stretches `flush_thunk` would have made at each round's
+/// exit, and the same ones, because nothing reached the host in between.
+///
+/// Called by the block itself, ahead of the flush at its `goto_tb` when the
+/// link is not taken, and `lo` is that flush's summary: `compile` emits a
+/// link only for a range with one. `jit::x86::rt`'s twin.
+unsafe extern "C" fn hand_over_thunk<H: IrHost + FastMem>(raw: *mut c_void, lo: u64) {
+    // SAFETY: as `flush_thunk`: `raw` is the live context, `c.block` and
+    // `c.events` the block and event table it is running.
+    unsafe {
+        let c = ctx_of(raw);
+        let block = &*c.block;
+        let all = core::slice::from_raw_parts(c.events, c.event_count as usize);
+        hand_over::<H>(c, block, all, lo);
+    }
+}
+
+/// [`hand_over_thunk`]'s body.
+fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], lo: u64) {
+    let owed = core::mem::take(&mut c.owed);
+    let Some(&Event::Head {
+        before,
+        after,
+        count,
+        last,
+        ..
+    }) = all.get(lo as usize)
+    else {
+        return;
+    };
+    let Some(head) = block.marks().get(..=last as usize) else {
+        return;
+    };
+    let [.., mark] = head else {
+        return;
+    };
+    let earlier = match head {
+        [.., earlier, _] if count > 1 => Some(earlier),
+        _ => None,
+    };
+    // SAFETY: `c.host` is the `&mut H` the run was entered with, live for
+    // the whole call and borrowed by nothing else while a thunk runs.
+    let host = unsafe { host_of::<H>(c) };
+    for _ in 0..owed {
+        host.stretch(&Stretch {
+            before: u64::from(before),
+            prev: earlier,
+            last: mark,
+            after: u64::from(after),
+            count: u64::from(count),
+        });
+    }
+}
+
+/// [`Vtable::link`] outside a chain, which has no links: never asked, since
+/// [`Ctx::link_room`] is zero there rather than unasked.
+unsafe extern "C" fn no_link_thunk(raw: *mut c_void) -> u64 {
+    // SAFETY: `raw` is the live context, as for every thunk.
+    unsafe {
+        ctx_of(raw).link_room = 0;
+    }
+    0
+}
+
+/// The thunk that answers [`Vtable::link`] under a chain — `rt`'s
+/// `link_thunk`, monomorphised over the chain's frontend and host.
+pub type LinkFn = unsafe extern "C" fn(*mut c_void) -> u64;
+
 impl Vtable {
     /// The thunks for one host type.
     #[must_use]
@@ -730,6 +885,9 @@ impl Vtable {
             store: store_thunk::<H>,
             fast_tick: fast_tick_thunk::<H>,
             fast_store: fast_store_thunk::<H>,
+            helper: helper_thunk::<H>,
+            link: no_link_thunk,
+            hand_over: hand_over_thunk::<H>,
         }
     }
 }
@@ -771,6 +929,31 @@ mod tests {
             core::mem::offset_of!(Ctx, out_status) as u64,
             off::OUT_STATUS
         );
+        assert_eq!(core::mem::offset_of!(Ctx, published) as u64, off::PUBLISHED);
+        assert_eq!(
+            core::mem::offset_of!(Ctx, blocks_run) as u64,
+            off::BLOCKS_RUN
+        );
+        assert_eq!(core::mem::offset_of!(Ctx, slots) as u64, off::SLOTS);
+        assert_eq!(
+            core::mem::offset_of!(Ctx, helper_args) as u64,
+            off::HELPER_ARGS
+        );
+        assert_eq!(
+            core::mem::offset_of!(Ctx, helper_out) as u64,
+            off::HELPER_OUT
+        );
+        assert_eq!(core::mem::offset_of!(Ctx, link_room) as u64, off::LINK_ROOM);
+        assert_eq!(
+            core::mem::offset_of!(Ctx, link_budget) as u64,
+            off::LINK_BUDGET
+        );
+        assert_eq!(core::mem::offset_of!(Ctx, owed) as u64, off::OWED);
+        assert_eq!(core::mem::offset_of!(Ctx, linked) as u64, off::LINKED);
+        assert_eq!(
+            core::mem::offset_of!(Ctx, linked_insns) as u64,
+            off::LINKED_INSNS
+        );
     }
 
     #[test]
@@ -798,6 +981,18 @@ mod tests {
             off::FAST_WRITES,
             off::CHAIN,
             off::OUT_STATUS,
+            off::PUBLISHED,
+            off::BLOCKS_RUN,
+            off::SLOTS,
+            off::HELPER_ARGS,
+            off::HELPER_ARGS + 8 * (HELPER_ARGS as u64 - 1),
+            off::HELPER_OUT,
+            off::HELPER_OUT + 8,
+            off::LINK_ROOM,
+            off::LINK_BUDGET,
+            off::OWED,
+            off::LINKED,
+            off::LINKED_INSNS,
         ] {
             assert!(at.is_multiple_of(8) && at / 8 <= 4095, "{at} is reachable");
         }
@@ -816,6 +1011,12 @@ mod tests {
         assert_eq!(
             core::mem::offset_of!(Vtable, fast_store) as u64,
             vt::FAST_STORE
+        );
+        assert_eq!(core::mem::offset_of!(Vtable, helper) as u64, vt::HELPER);
+        assert_eq!(core::mem::offset_of!(Vtable, link) as u64, vt::LINK);
+        assert_eq!(
+            core::mem::offset_of!(Vtable, hand_over) as u64,
+            vt::HAND_OVER
         );
     }
 
@@ -858,6 +1059,31 @@ mod tests {
         assert_eq!(off::ST_MASK as i32, x86::ST_MASK);
         assert_eq!(off::ST_TAG as i32, x86::ST_TAG);
         assert_eq!(off::FAST_WRITES as i32, x86::FAST_WRITES);
+        assert_eq!(off::CHAIN as i32, x86::CHAIN);
+        assert_eq!(off::OUT_STATUS as i32, x86::OUT_STATUS);
+        assert_eq!(off::PUBLISHED as i32, x86::PUBLISHED);
+        assert_eq!(off::BLOCKS_RUN as i32, x86::BLOCKS_RUN);
+        assert_eq!(off::SLOTS as i32, x86::SLOTS);
+        assert_eq!(off::HELPER_ARGS as i32, x86::HELPER_ARGS);
+        assert_eq!(off::HELPER_OUT as i32, x86::HELPER_OUT);
+        assert_eq!(off::LINK_ROOM as i32, x86::LINK_ROOM);
+        assert_eq!(off::LINK_BUDGET as i32, x86::LINK_BUDGET);
+        assert_eq!(off::OWED as i32, x86::OWED);
+        assert_eq!(off::LINKED as i32, x86::LINKED);
+        assert_eq!(off::LINKED_INSNS as i32, x86::LINKED_INSNS);
+        assert_eq!(LINK_UNASKED, crate::jit::x86::rt::LINK_UNASKED);
+        {
+            use crate::jit::x86::rt::vt as x86vt;
+            assert_eq!(vt::FLUSH as i32, x86vt::FLUSH);
+            assert_eq!(vt::GET_SLOT as i32, x86vt::GET_SLOT);
+            assert_eq!(vt::LOAD as i32, x86vt::LOAD);
+            assert_eq!(vt::STORE as i32, x86vt::STORE);
+            assert_eq!(vt::FAST_TICK as i32, x86vt::FAST_TICK);
+            assert_eq!(vt::FAST_STORE as i32, x86vt::FAST_STORE);
+            assert_eq!(vt::HELPER as i32, x86vt::HELPER);
+            assert_eq!(vt::LINK as i32, x86vt::LINK);
+            assert_eq!(vt::HAND_OVER as i32, x86vt::HAND_OVER);
+        }
         assert_eq!(HELPER_ARGS, crate::jit::x86::rt::HELPER_ARGS);
         assert_eq!(
             core::mem::offset_of!(Ctx, helper_args) as i32,
@@ -1095,5 +1321,6 @@ mod tests {
         assert_eq!(status::LOOKUP, x86::LOOKUP);
         assert_eq!(status::FAULT, x86::FAULT);
         assert_eq!(status::SPENT, x86::SPENT);
+        assert_eq!(status::HELPER, x86::HELPER);
     }
 }

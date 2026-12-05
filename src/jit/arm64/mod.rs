@@ -79,18 +79,35 @@
 //! with a per-thread state machine that the `CodeBuf` design here does not
 //! express. It is a separate piece of work with its own design review, not a
 //! `cfg` on this one. Until then an Apple-silicon build gets what it has
-//! always had, the IR interpreter.
+//! always had, the IR interpreter — and for a core whose engine property
+//! resolves the request (`cpu::arm::v7m::Engine::effective`), the guest's
+//! own interpreter, which is faster.
 //!
-//! # What has not been measured
+//! # What has been measured, and where
 //!
-//! **Nothing.** There is no throughput number in this module and there will
-//! not be one until it is taken on an aarch64 host: this backend was written
-//! on an x86-64 machine, where it cannot execute a single instruction it
-//! emits. `benches/jit_dispatch.rs` and `benches/a64_dispatch.rs` already have
-//! the `+compiled` column that would answer it — they are gated on
-//! `jit-x86` and would need the same `cfg` widened — and the honest state of
-//! the question is that the mechanism is in place and the number is unknown.
-//! Saying otherwise would be inventing it.
+//! This backend is written on an x86-64 machine, where it cannot execute a
+//! single instruction it emits, so everything that runs generated code is in
+//! `tests/executed.rs` and runs on the `aarch64 JIT` workflow's native arm64
+//! runner, with `liftdiff`, the L4 lockstep suites and the board tests.
+//!
+//! The one throughput number is the ARMv7-M lift's, from that workflow
+//! (`benches/v7m_dispatch.rs --no-step`, 5 M instructions, GitHub's
+//! `ubuntu-24.04-arm`, guest Mcycles per wall second, `--bus mem`):
+//!
+//! | guest | interp | `jit` | `jit-host` | `jit-host` / interp |
+//! | --- | ---: | ---: | ---: | ---: |
+//! | alu | 47.3 | 15.2 | 411.2 | 8.7× |
+//! | mem | 64.4 | 29.8 | 141.2 | 2.2× |
+//! | call | 80.9 | 22.4 | 128.2 | 1.6× |
+//! | mmio | 50.9 | 27.4 | 69.3 | 1.4× |
+//! | div | 85.8 | 26.6 | 252.8 | 2.9× |
+//! | dsp | 53.4 | 27.1 | 164.5 | 3.1× |
+//! | systick | 44.5 | 15.3 | 342.4 | 7.7× |
+//! | fp | 45.9 | 26.1 | 78.7 | 1.7× |
+//!
+//! Behind the firewall (`--bus fw`) the rows are the same but `mmio`, 30.5
+//! against 35.9 (1.2×). `benches/jit_dispatch.rs` and
+//! `benches/a64_dispatch.rs` are still gated on `jit-x86`.
 
 pub mod abi;
 pub mod compile;
@@ -108,7 +125,10 @@ pub mod rt;
 mod tests;
 
 pub use abi::{ChainFn, Ctx, Event, Vtable};
-pub use compile::{Compiled, Refusal, Regs, Slots, compile, compile_with, compiles};
+pub use compile::{
+    Compiled, Exits, Refusal, Regs, Slots, compile, compile_for, compile_linked, compile_under,
+    compile_with, compiles,
+};
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use buf::{CodeBuf, DEFAULT_CAPACITY};

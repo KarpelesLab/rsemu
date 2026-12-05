@@ -582,6 +582,43 @@ impl Asm {
         self.mulh(true, dst, a, b);
     }
 
+    /// `UDIV`/`SDIV Rd, Rn, Rm` — DDI 0487 C6.2, *UDIV* and *SDIV*, in the
+    /// *Data-processing (2 source)* group (C4.1).
+    ///
+    /// `sf 0 0 11010110 Rm(5) 00001 o1 Rn(5) Rd(5)`, `o1` set for the signed
+    /// form. **Neither traps**, which is the difference from x86's `div` and
+    /// `idiv` that matters here: the pseudocode answers a zero divisor with
+    /// zero, and the one signed overflow — the most negative value over minus
+    /// one — is `RoundTowardsZero` of a quotient that is then taken modulo
+    /// 2^datasize, which is the most negative value again.
+    pub fn div(&mut self, bits: u32, signed: bool, dst: Reg, a: Reg, b: Reg) {
+        let o1 = if signed { 1 << 10 } else { 0 };
+        self.word(
+            Self::sf(bits)
+                | 0x1ac0_0800
+                | o1
+                | (u32::from(b.0) << 16)
+                | (u32::from(a.0) << 5)
+                | u32::from(dst.0),
+        );
+    }
+
+    /// `MSUB Rd, Rn, Rm, Ra` — `Rd = Ra - Rn × Rm`, wrapping (DDI 0487 C6.2,
+    /// *MSUB*). What a remainder is made of once the quotient is known.
+    ///
+    /// `sf 00 11011 000 Rm(5) 1 Ra(5) Rn(5) Rd(5)` — [`Asm::mul`]'s `MADD`
+    /// with `o0` set.
+    pub fn msub(&mut self, bits: u32, dst: Reg, a: Reg, b: Reg, acc: Reg) {
+        self.word(
+            Self::sf(bits)
+                | 0x1b00_8000
+                | (u32::from(b.0) << 16)
+                | (u32::from(acc.0) << 10)
+                | (u32::from(a.0) << 5)
+                | u32::from(dst.0),
+        );
+    }
+
     /// One of the six logical operations — DDI 0487 C4.1.6, *Logical (shifted
     /// register)*.
     ///
@@ -1179,6 +1216,25 @@ mod tests {
         // `umulh x11, x9, x10` — the register fields, which is where this
         // backend actually uses it.
         assert_eq!(one(|a| a.umulh(Reg::X11, Reg::X9, Reg::X10)), 0x9bca_7d2b);
+        // `udiv x0, x1, x2`, `sdiv x0, x1, x2` and `udiv w0, w1, w2`: `o1` at
+        // bit 10 is the one bit between a signed quotient and an unsigned one.
+        assert_eq!(
+            one(|a| a.div(64, false, Reg::X0, Reg::X1, Reg::X2)),
+            0x9ac2_0820
+        );
+        assert_eq!(
+            one(|a| a.div(64, true, Reg::X0, Reg::X1, Reg::X2)),
+            0x9ac2_0c20
+        );
+        assert_eq!(
+            one(|a| a.div(32, false, Reg::X0, Reg::X1, Reg::X2)),
+            0x1ac2_0820
+        );
+        // `msub x0, x1, x2, x3`: `x3 - x1 * x2`, with `Ra` in bits 10..15.
+        assert_eq!(
+            one(|a| a.msub(64, Reg::X0, Reg::X1, Reg::X2, Reg::X3)),
+            0x9b02_8c20
+        );
         assert_eq!(one(|a| a.add_imm(64, Reg::SP, Reg::SP, 0)), 0x9100_03ff);
         assert_eq!(one(|a| a.cmp_imm(64, Reg::X9, 64)), 0xf101_013f);
 

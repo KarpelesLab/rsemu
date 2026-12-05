@@ -34,9 +34,11 @@ use crate::ir::{Block, Fault, IrHost, Outcome};
 use crate::jit::dispatch::{Chain, Frontend, Step, StoreLog};
 use crate::jit::{BlockId, CodeRef, FastMem};
 
-use super::abi::{ChainFn, Ctx, Event, Vtable, error_of, publish, status};
+use super::abi::{
+    ChainFn, Ctx, Event, HELPER_ARGS, LINK_UNASKED, LinkFn, Vtable, error_of, publish, status,
+};
 use super::buf::{CodeBuf, DEFAULT_CAPACITY};
-use super::compile::{Compiled, Refusal, Regs, compile_with};
+use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_linked};
 
 /// What an engine has been asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,6 +106,17 @@ where
     unsafe {
         let c = super::abi::ctx_of(raw);
         let block = &*c.block;
+        let chain = &mut *c.chain_ctl.cast::<Chain<'_, F, H>>();
+        // The rounds a direct self-link took, which are steps this chain did
+        // not make; their runs were handed over ahead of this block's exit
+        // flush, which every way out of it passes first.
+        debug_assert_eq!(c.owed, 0, "a block left with runs it never handed over");
+        if c.linked != 0 {
+            chain.linked(
+                core::mem::take(&mut c.linked),
+                core::mem::take(&mut c.linked_insns),
+            );
+        }
         let temps = super::abi::temps_of(c, block.temp_count());
         // Before anything can observe guest state — the drain below reaches a
         // host, and a fault path reads the boundary's slots.
@@ -113,7 +126,6 @@ where
         // instruction, and exactly one exit is reached, so this is what
         // retired — at a fault too.
         let retired = c.boundaries.saturating_sub(1) as usize;
-        let chain = &mut *c.chain_ctl.cast::<Chain<'_, F, H>>();
         let next = match c.out_status {
             status::GOTO | status::LOOKUP => Some(c.out_pc),
             status::EXIT => Some(super::abi::host_of::<H>(c).read_slot(chain.pc_slot()) as u64),
@@ -154,12 +166,45 @@ where
         c.mark = -1;
         c.committed = 0;
         c.blocks_run = c.blocks_run.wrapping_add(1);
-        // Four of `Engine::run`'s twenty-eight fields are deliberately not
-        // reset. `out_pc`, `fault_at` and `fault_error` are written by the
-        // path that reads them and by no other — a terminator and the fault
-        // sequence — so a leftover is never read; and `published` is already
-        // one, because the publish above set it.
+        // A new entry, so the budget and the host are asked afresh, by the
+        // block's first round, if it has a link at all.
+        c.link_room = LINK_UNASKED;
+        // Four of `Engine::run`'s fields are deliberately not reset.
+        // `out_pc`, `fault_at` and `fault_error` are written by the path that
+        // reads them and by no other — a terminator and the fault sequence —
+        // so a leftover is never read; and `published` is already one,
+        // because the publish above set it or the exit that got here had
+        // stored its own boundary and said so.
         entry
+    }
+}
+
+/// Ask how far a block may go round through its direct self-link: the
+/// chain's budget ([`Chain::link_budget`]) and the host's room
+/// ([`FastMem::link_room`]), kept in the context; the room is returned.
+/// `jit::x86::rt`'s twin, asked by a block's first round after a chained
+/// entry.
+unsafe extern "C" fn link_thunk<F, H>(raw: *mut c_void) -> u64
+where
+    F: Frontend<H> + ?Sized,
+    H: IrHost + StoreLog + FastMem,
+{
+    // SAFETY: as `chain_thunk`: `raw` is the live context, `c.host` its host
+    // and `c.chain_ctl` the `&mut Chain` the same call was given, three
+    // distinct objects.
+    unsafe {
+        let c = super::abi::ctx_of(raw);
+        let chain = &*c.chain_ctl.cast::<Chain<'_, F, H>>();
+        let budget = chain.link_budget();
+        let host = super::abi::host_of::<H>(c);
+        let room = if budget != 0 && host.links() {
+            host.link_room()
+        } else {
+            0
+        };
+        c.link_budget = budget;
+        c.link_room = room;
+        room
     }
 }
 
@@ -185,6 +230,19 @@ pub struct Engine {
     /// temporaries that code wrote into the frame.
     last: Option<CodeRef>,
     regs: Regs,
+    /// How blocks compiled from now on read a guest state slot.
+    slots: Slots,
+    /// Whether any block in the buffer was compiled under
+    /// [`Slots::InPlace`]. Cleared with the buffer.
+    in_place: bool,
+    /// How blocks compiled from now on materialize guest state at an exit.
+    exits: Exits,
+    /// How many of a host's slots, from zero, some block in the buffer
+    /// stores in place at an exit. Cleared with the buffer.
+    stored: u32,
+    /// Whether blocks compiled from now on may go back to their own entry
+    /// without a call ([`compile_linked`]).
+    links: bool,
     ticks: u64,
     boundaries: u64,
     mark: Option<u32>,
@@ -208,6 +266,11 @@ impl Engine {
             temps: Vec::new(),
             last: None,
             regs: Regs::default(),
+            slots: Slots::default(),
+            in_place: false,
+            exits: Exits::default(),
+            stored: 0,
+            links: false,
             ticks: 0,
             boundaries: 0,
             mark: None,
@@ -233,11 +296,33 @@ impl Engine {
 
     /// How blocks compiled from now on read a guest state slot.
     ///
-    /// `jit::x86::rt::Engine::set_slots`, so that a dispatcher written
-    /// against `jit::host` builds here. It changes nothing: see
-    /// [`Slots`](super::compile::Slots).
-    pub fn set_slots(&mut self, slots: super::compile::Slots) {
-        let _ = slots;
+    /// [`Slots::InPlace`] is for a host that publishes a
+    /// [`FastMem::slot_plan`], and the dispatcher sets it from the host it
+    /// is about to compile for. Blocks already compiled keep what they were
+    /// compiled under, and this engine will not enter one that reads in
+    /// place against a host with no array: [`Engine::run`] answers `None`,
+    /// as for stale code, and the caller interprets the block.
+    pub fn set_slots(&mut self, slots: Slots) {
+        self.slots = slots;
+    }
+
+    /// How blocks compiled from now on materialize guest state at an exit.
+    ///
+    /// [`Exits::Stored`] is for a host that publishes a
+    /// [`FastMem::slot_store_plan`]; the dispatcher sets it as it sets
+    /// [`Engine::set_slots`]. This engine will not enter code that stores a
+    /// slot in place against a host whose array does not reach it.
+    pub fn set_exits(&mut self, exits: Exits) {
+        self.exits = exits;
+    }
+
+    /// Whether blocks compiled from now on may go back to their own entry
+    /// without a call: for a host that answers [`FastMem::links`]. A block
+    /// compiled this way still asks the host at run time
+    /// ([`FastMem::link_room`]), so running it against one that says no is
+    /// only the exit it always was.
+    pub fn set_links(&mut self, links: bool) {
+        self.links = links;
     }
 
     /// Fill the temporary frame with `value`, for a differential that needs to
@@ -309,7 +394,7 @@ impl Engine {
     ///
     /// [`Refusal`], naming the op or the shape that stopped it.
     pub fn compile(&mut self, block: &Block) -> core::result::Result<CodeRef, Refusal> {
-        let compiled = match compile_with(block, self.regs) {
+        let compiled = match compile_linked(block, self.regs, self.slots, self.exits, self.links) {
             Ok(c) => c,
             Err(e) => {
                 self.stats.refused += 1;
@@ -321,6 +406,8 @@ impl Engine {
             None => {
                 self.buf.reset();
                 self.arena.clear();
+                self.in_place = false;
+                self.stored = 0;
                 self.stats.resets += 1;
                 self.buf
                     .push(compiled.code())
@@ -328,6 +415,8 @@ impl Engine {
             }
         };
         let index = u32::try_from(self.arena.len()).map_err(|_| Refusal::CodeBufferFull)?;
+        self.in_place |= compiled.reads_slots_in_place();
+        self.stored = self.stored.max(compiled.stores_slots());
         let placed = compiled.at(offset);
         let chain = placed.chain_entry();
         self.arena.push(placed);
@@ -395,7 +484,7 @@ impl Engine {
         // SAFETY: `block` is a live reference held for the whole call, and no
         // chain hook is given, so nothing re-points the context at anything
         // else.
-        unsafe { self.enter_at(core::ptr::from_ref(block), code, host, None) }
+        unsafe { self.enter_at(core::ptr::from_ref(block), code, host, None, None) }
     }
 
     /// Execute the block `id` names, and let it **branch straight on** to its
@@ -431,15 +520,17 @@ impl Engine {
             chain_thunk::<F, H> as ChainFn,
             core::ptr::from_mut(chain).cast::<c_void>(),
         );
+        let links = link_thunk::<F, H> as LinkFn;
         // SAFETY: `block` names a `Block` the chain's own cache holds, and the
         // chain outlives this call. What keeps it valid for the whole run is
         // `Chain::step`'s contract: it never inserts, so the cache's slot
         // vector never reallocates, and it re-points the context at its
         // successor before anything can invalidate the block it replaced.
-        unsafe { self.enter_at(block, code, host, Some(hook)) }
+        unsafe { self.enter_at(block, code, host, Some(hook), Some(links)) }
     }
 
-    /// Enter `block`'s compiled code, with or without a link hook.
+    /// Enter `block`'s compiled code, with or without a link hook — and, with
+    /// one, `links`: the thunk that answers [`Vtable::link`] for that chain.
     ///
     /// # Safety
     ///
@@ -453,9 +544,34 @@ impl Engine {
         code: CodeRef,
         host: &mut H,
         chain: Option<(ChainFn, *mut c_void)>,
+        links: Option<LinkFn>,
     ) -> Option<Result<Outcome>> {
         if !self.is_live(code) {
             return None;
+        }
+        // The host's slot array, or null — asked first, because it decides
+        // whether this code may be entered at all. `jit::x86::rt`'s
+        // `enter_at` has the argument for both checks: a chain can reach any
+        // block in the buffer, so if any was compiled to read a slot in place
+        // and this host published no array, none is run; and if any stores a
+        // slot at an exit, this host's store promise has to cover it, through
+        // the same array the reads come out of.
+        let mut slots = host.slot_plan().map_or(core::ptr::null(), |p| p.base);
+        if self.in_place && slots.is_null() {
+            return None;
+        }
+        if self.stored != 0 {
+            match host.slot_store_plan() {
+                Some(plan)
+                    if plan.len >= self.stored as usize
+                        && (slots.is_null() || core::ptr::eq(slots, plan.base)) =>
+                {
+                    // The pointer handed over for writing, in place of the
+                    // one handed over for reading.
+                    slots = plan.base.cast_const();
+                }
+                _ => return None,
+            }
         }
         // SAFETY: the caller's obligation, stated above. Nothing has run yet,
         // so this is the reference the caller handed over. It is read out here
@@ -482,7 +598,11 @@ impl Engine {
         // pointer is valid until the TLB is flushed, and a flush happens at a
         // block boundary (`Tlb::sync`) — never inside one.
         let (plan, stores) = host.mem_plans();
-        let vt = Vtable::of::<H>();
+        let mut vt = Vtable::of::<H>();
+        if let Some(link) = links {
+            vt.link = link;
+        }
+        let mut helper_error: Option<Error> = None;
         let mut ctx = Ctx {
             temps: self.temps.as_mut_ptr(),
             vt: &raw const vt,
@@ -512,16 +632,20 @@ impl Engine {
             chain_ctl: chain.map_or(core::ptr::null_mut(), |(_, c)| c),
             out_status: 0,
             blocks_run: 0,
-            slots: core::ptr::null(),
-            helper_args: [0; super::abi::HELPER_ARGS],
+            slots,
+            helper_args: [0; HELPER_ARGS],
             helper_out: [0; 2],
-            helper_error: core::ptr::null_mut(),
+            helper_error: &raw mut helper_error,
             link_room: 0,
             link_budget: 0,
             owed: 0,
             linked: 0,
             linked_insns: 0,
         };
+        // Links only under a chain, which is what counts them.
+        if links.is_some() {
+            ctx.link_room = LINK_UNASKED;
+        }
 
         // SAFETY: `offset` names the first byte of a function this buffer
         // holds, in the current generation (`is_live` above), emitted by
@@ -546,6 +670,16 @@ impl Engine {
         // forbids — writing without marking the store dirty — is paid by
         // `FastMem::note_fast_store`, called on the same path before anything
         // can observe the write.
+        //
+        // And it reads the host's own slot array through `ctx.slots`, where
+        // the host published one, and — where a block stores a slot at an
+        // exit — writes it: whole `u64` cells at indices below the `len` of
+        // the host's `slot_store_plan`, which the guard at the top checked
+        // against every index any block in the buffer stores at, through the
+        // pointer that plan carried for writing. The cells are in `*host`,
+        // borrowed mutably by this function for the whole call, and nothing
+        // else touches them while generated code runs: one thread, and the
+        // block is not running while a thunk holds the `&mut H`.
         let entry = unsafe { self.buf.entry(offset) }?;
         // SAFETY: as above. `ctx` is a live, initialized `Ctx` and the pointer
         // does not escape the call.
@@ -585,6 +719,9 @@ impl Engine {
             status::SPENT => Ok(Outcome::Spent {
                 pc: ctx.boundary_pc,
             }),
+            status::HELPER => Err(helper_error
+                .take()
+                .unwrap_or(Error::Unimplemented("a helper failed and said nothing"))),
             _ => {
                 let error = error_of(ctx.fault_error);
                 if error == BusError::Retry && ctx.committed != 0 {

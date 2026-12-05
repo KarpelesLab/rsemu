@@ -29,11 +29,11 @@ use crate::core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region, Un
 use crate::core::value::Width;
 use crate::ir::{
     AccessKind, Block, BlockBuilder, Cond, Const, InsnStart, Interp, IrHost, MemOp, Opcode,
-    RegSlot, Sign, Temp, Type, bitfield_aux, verify,
+    RegSlot, Sign, Stretch, Temp, Type, bitfield_aux, verify,
 };
-use crate::jit::{Context, FastMem, MemPlan, Tlb};
+use crate::jit::{Context, FastMem, MemPlan, SlotPlan, SlotStorePlan, Tlb};
 
-use super::super::compile::Regs;
+use super::super::compile::{Exits, Regs, Slots};
 use super::super::rt::Engine;
 
 /// Where the test machine's RAM lives.
@@ -84,7 +84,38 @@ struct Scratch {
     inlined_stores: Vec<(u64, u64)>,
     /// The tick allowance, or `None` for a host that never stops a block.
     allowance: Option<u64>,
+    /// Whether this host answers [`IrHost::headroom`], and so lets the
+    /// backend hand it a whole stretch of bookkeeping at once.
+    batched: bool,
+    /// The last two boundaries announced, oldest first.
+    seen: [Option<u64>; 2],
+    /// [`Scratch::ticks`] when the last boundary was announced.
+    at_last: u64,
+    /// The slots again, as the array a host that publishes a
+    /// [`FastMem::slot_plan`] keeps them in, kept in step by `write_slot`.
+    mirror: Vec<u64>,
+    /// Whether [`Scratch::mirror`] is offered to the backend for reading.
+    planned: bool,
+    /// Whether [`Scratch::mirror`] is offered to the backend for writing
+    /// ([`FastMem::slot_store_plan`]). This host does more than store on a
+    /// `write_slot` — it logs it — which is deliberate: the log then shows
+    /// which writes stopped being calls, and the mirror is what such a run
+    /// is compared on.
+    stored: bool,
 }
+
+/// How many slots [`Scratch::mirror`] covers.
+const MIRROR: u16 = 64;
+
+/// What a slot nothing has written reads as: specific to its number.
+fn unseeded(slot: u16) -> u128 {
+    u128::from(slot) * 0x1000_0001 + 3
+}
+
+/// The pure helper the generated blocks call: a mix of its operands.
+const MIXER: u32 = 7;
+/// A pure helper that always fails.
+const FAILING: u32 = 9;
 
 impl Scratch {
     fn new(inline: bool) -> Scratch {
@@ -115,7 +146,37 @@ impl Scratch {
             log: Vec::new(),
             inlined_stores: Vec::new(),
             allowance: None,
+            batched: false,
+            seen: [None, None],
+            at_last: 0,
+            mirror: (0..MIRROR)
+                .map(|s| {
+                    if s < SLOTS {
+                        u64::from(s) * 0x1111 + 7
+                    } else {
+                        unseeded(s) as u64
+                    }
+                })
+                .collect(),
+            planned: false,
+            stored: false,
         }
+    }
+
+    /// The ticks, the last two boundaries and the ticks as of the last one:
+    /// everything a host that answers [`IrHost::headroom`] may still depend
+    /// on (`jit::x86::tests`' `standing`).
+    fn standing(&self) -> (u64, [Option<u64>; 2], u64) {
+        (self.ticks, self.seen, self.at_last)
+    }
+
+    /// The slots this host was asked to publish, in order.
+    fn published(&self) -> Vec<Event> {
+        self.log
+            .iter()
+            .filter(|e| matches!(e, Event::Publish(..)))
+            .cloned()
+            .collect()
     }
 
     /// The same host, leaving a block at the first boundary past `ticks`.
@@ -135,15 +196,42 @@ impl Scratch {
 }
 
 impl IrHost for Scratch {
+    /// Pure: logs nothing, because a pure helper is not something a host may
+    /// observe (`crate::ir::HELPER_PURE`), and the two engines call it at
+    /// different points relative to the bookkeeping.
+    fn call_helper(&mut self, id: u32, args: &[u128]) -> crate::core::error::Result<(u128, u128)> {
+        match id {
+            MIXER => {
+                let mut a = 0x6a09_e667_f3bc_c908u64;
+                let mut sum = 0u64;
+                for (k, &v) in args.iter().enumerate() {
+                    let v = v as u64;
+                    a = (a ^ v)
+                        .rotate_left(13 + k as u32)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    sum = sum.wrapping_add(v);
+                }
+                Ok((
+                    u128::from(a) | (1 << 64),
+                    u128::from(sum ^ (args.len() as u64)),
+                ))
+            }
+            _ => Err(crate::core::error::Error::Unimplemented("no such helper")),
+        }
+    }
+
     fn read_slot(&mut self, slot: RegSlot) -> u128 {
         self.slots
             .get(&slot.0)
             .copied()
-            .unwrap_or_else(|| u128::from(slot.0) * 0x1000_0001 + 3)
+            .unwrap_or_else(|| unseeded(slot.0))
     }
 
     fn write_slot(&mut self, slot: RegSlot, value: u128) {
         self.slots.insert(slot.0, value);
+        if let Some(cell) = self.mirror.get_mut(usize::from(slot.0)) {
+            *cell = value as u64;
+        }
         self.log.push(Event::Publish(slot.0, value));
     }
 
@@ -180,10 +268,32 @@ impl IrHost for Scratch {
 
     fn insn_start(&mut self, mark: &InsnStart) {
         self.log.push(Event::Boundary(mark.pc));
+        self.seen = [self.seen[1], Some(mark.pc)];
+        self.at_last = self.ticks;
     }
 
     fn spent(&self) -> bool {
         self.allowance.is_some_and(|a| self.ticks >= a)
+    }
+
+    fn headroom(&self) -> Option<u64> {
+        self.batched.then(|| match self.allowance {
+            Some(a) => a.saturating_sub(self.ticks),
+            None => u64::MAX,
+        })
+    }
+
+    fn stretch(&mut self, stretch: &Stretch<'_>) {
+        if stretch.before != 0 {
+            self.charge(stretch.before);
+        }
+        if let Some(prev) = stretch.prev {
+            self.insn_start(prev);
+        }
+        self.insn_start(stretch.last);
+        if stretch.after != 0 {
+            self.charge(stretch.after);
+        }
     }
 }
 
@@ -200,6 +310,19 @@ impl FastMem for Scratch {
     fn store_plan(&mut self) -> Option<MemPlan> {
         self.inline
             .then(|| self.tlb.plan(AccessKind::Store, STORE_WORLD))
+    }
+
+    fn slot_plan(&mut self) -> Option<SlotPlan> {
+        self.planned.then_some(SlotPlan {
+            base: self.mirror.as_ptr(),
+        })
+    }
+
+    fn slot_store_plan(&mut self) -> Option<SlotStorePlan> {
+        self.stored.then_some(SlotStorePlan {
+            base: self.mirror.as_mut_ptr(),
+            len: self.mirror.len(),
+        })
     }
 
     fn note_fast_store(&mut self, addr: u64, bytes: u64) {
@@ -417,6 +540,196 @@ fn agree_under(block: &Block, inline: bool, regs: Regs, allowance: Option<u64>) 
         host.inlined_stores, other.inlined_stores,
         "the inlined stores moved with the frame\n{block}"
     );
+
+    // ---- and none of it depended on being told one event at a time --------
+    //
+    // `jit::x86::tests`' three further runs, which say the same things here:
+    // the same code against a host that takes summarised ranges whole; the
+    // block compiled to read its slots in place; and compiled again to store
+    // its exits' slots itself. Each must leave everything the guest and the
+    // host can see as the one before it did.
+    let (ticks, boundaries, mark) = (engine.ticks(), engine.boundaries(), engine.mark());
+    let mut batched = Scratch {
+        batched: true,
+        ..scratch(inline)
+    };
+    let stretched = engine
+        .run(block, code, &mut batched)
+        .expect("the code was compiled in this generation");
+    match (&again, &stretched) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "the outcome moved with batching\n{block}"),
+        (Err(a), Err(b)) => assert_eq!(
+            alloc::format!("{a}"),
+            alloc::format!("{b}"),
+            "the error moved with batching\n{block}"
+        ),
+        _ => panic!("batching decided whether the block failed\n{block}"),
+    }
+    assert_eq!(
+        other.slots, batched.slots,
+        "guest state moved with batching\n{block}"
+    );
+    assert_eq!(
+        other.standing(),
+        batched.standing(),
+        "the ticks, or the boundary the host is standing at, moved with batching\n{block}"
+    );
+    assert_eq!(
+        other.published(),
+        batched.published(),
+        "different slots were published, or in a different order\n{block}"
+    );
+    assert_eq!(
+        other.bytes(),
+        batched.bytes(),
+        "guest memory moved with batching\n{block}"
+    );
+    assert_eq!(
+        (ticks, boundaries, mark),
+        (engine.ticks(), engine.boundaries(), engine.mark()),
+        "the charged column, the retired count or the boundary moved with batching\n{block}"
+    );
+
+    for inst in block.insts() {
+        assert!(
+            inst.op != Opcode::GET_SLOT || inst.aux & 0xffff < u32::from(MIRROR),
+            "slot {} is past the mirror\n{block}",
+            inst.aux
+        );
+    }
+    let mut placed = Engine::with_capacity(1 << 18).expect("a code buffer");
+    placed.set_regs(regs);
+    placed.set_slots(Slots::InPlace);
+    let in_place = placed
+        .compile(block)
+        .expect("a block that compiled with its slot reads called compiles with them in place");
+    placed.seed_frame(POISON, block.temp_count());
+    let mut arrayed = Scratch {
+        batched: true,
+        planned: true,
+        ..scratch(inline)
+    };
+    let read = placed
+        .run(block, in_place, &mut arrayed)
+        .expect("the code was compiled in this generation");
+    match (&stretched, &read) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "the outcome moved with reading in place\n{block}"),
+        (Err(a), Err(b)) => assert_eq!(
+            alloc::format!("{a}"),
+            alloc::format!("{b}"),
+            "the error moved with reading in place\n{block}"
+        ),
+        _ => panic!("reading in place decided whether the block failed\n{block}"),
+    }
+    assert_eq!(
+        batched.slots, arrayed.slots,
+        "guest state moved with reading in place\n{block}"
+    );
+    assert_eq!(
+        batched.standing(),
+        arrayed.standing(),
+        "the ticks, or the boundary the host is standing at, moved with reading in place\n{block}"
+    );
+    assert_eq!(
+        batched.published(),
+        arrayed.published(),
+        "different slots were published, or in a different order\n{block}"
+    );
+    assert_eq!(
+        batched.bytes(),
+        arrayed.bytes(),
+        "guest memory moved with reading in place\n{block}"
+    );
+    assert_eq!(
+        (ticks, boundaries, mark),
+        (placed.ticks(), placed.boundaries(), placed.mark()),
+        "the charged column, the retired count or the boundary moved with reading in place\n{block}"
+    );
+    let reads = super::super::compile::compile_for(block, Regs::Scan, Slots::InPlace)
+        .expect("compiles")
+        .reads_slots_in_place();
+    assert!(
+        !reads || placed.run(block, in_place, &mut scratch(inline)).is_none(),
+        "code that reads a slot in place ran against a host with nowhere to read it\n{block}"
+    );
+
+    let mut direct = Engine::with_capacity(1 << 18).expect("a code buffer");
+    direct.set_regs(regs);
+    direct.set_slots(Slots::InPlace);
+    direct.set_exits(Exits::Stored {
+        slots: u32::from(MIRROR),
+    });
+    let storing = direct
+        .compile(block)
+        .expect("a block that compiled publishing through the call compiles storing for itself");
+    direct.seed_frame(POISON, block.temp_count());
+    let mut written = Scratch {
+        batched: true,
+        planned: true,
+        stored: true,
+        ..scratch(inline)
+    };
+    let stored = direct
+        .run(block, storing, &mut written)
+        .expect("the code was compiled in this generation");
+    match (&read, &stored) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "the outcome moved with storing at the exit\n{block}"),
+        (Err(a), Err(b)) => assert_eq!(
+            alloc::format!("{a}"),
+            alloc::format!("{b}"),
+            "the error moved with storing at the exit\n{block}"
+        ),
+        _ => panic!("storing at the exit decided whether the block failed\n{block}"),
+    }
+    assert_eq!(
+        arrayed.mirror, written.mirror,
+        "guest state moved with storing at the exit\n{block}"
+    );
+    assert_eq!(
+        arrayed.standing(),
+        written.standing(),
+        "the ticks, or the boundary the host is standing at, moved with storing at the exit\n{block}"
+    );
+    assert_eq!(
+        arrayed.bytes(),
+        written.bytes(),
+        "guest memory moved with storing at the exit\n{block}"
+    );
+    assert_eq!(
+        (ticks, boundaries, mark),
+        (direct.ticks(), direct.boundaries(), direct.mark()),
+        "the charged column, the retired count or the boundary moved with storing at the exit\n{block}"
+    );
+    let (mut before, after) = (arrayed.published().into_iter(), written.published());
+    assert!(
+        after.iter().all(|e| before.any(|b| b == *e)),
+        "storing at the exit published something the call never did, or out of order\n{block}"
+    );
+    let stores = super::super::compile::compile_under(
+        block,
+        regs,
+        Slots::InPlace,
+        Exits::Stored {
+            slots: u32::from(MIRROR),
+        },
+    )
+    .expect("compiles")
+    .stores_slots();
+    assert!(
+        stores == 0
+            || direct
+                .run(
+                    block,
+                    storing,
+                    &mut Scratch {
+                        planned: true,
+                        ..scratch(inline)
+                    }
+                )
+                .is_none(),
+        "code that stores a slot in place ran against a host with nowhere to store it\n{block}"
+    );
+
     for (t, was) in kept.iter().enumerate() {
         let temp = Temp(t as u32);
         match (was, engine.temp_value(temp)) {
@@ -632,7 +945,7 @@ fn emit_one(b: &mut BlockBuilder, r: &mut Rng, pool: &[(Temp, Type)]) -> Vec<(Te
     let w = ty.bits();
     let any = |r: &mut Rng| of_type(r, pool, ty);
 
-    match r.below(20) {
+    match r.below(22) {
         0 => {
             let op = r.pick(&[
                 Opcode::ADD,
@@ -876,6 +1189,39 @@ fn emit_one(b: &mut BlockBuilder, r: &mut Rng, pool: &[(Temp, Type)]) -> Vec<(Te
             b.emit_raw(op, ty, Some(low), Some(high), &[x, y], None, None, 0);
             vec![(low, ty), (high, ty)]
         }
+        20 => {
+            // A divide. The IR leaves a zero divisor to the frontend's guard
+            // and the interpreter reports reaching one as an error, so the
+            // divisor is made nonzero the way a guard would leave it: with
+            // its low bit set, which keeps every sign and both extremes.
+            let op = r.pick(&[Opcode::DIV_S, Opcode::DIV_U, Opcode::REM_S, Opcode::REM_U]);
+            let x = any(r);
+            let one = b.imm(ty, Const::Int(1));
+            let y = b.binary(Opcode::OR, ty, any(r), one);
+            vec![(b.binary(op, ty, x, y), ty)]
+        }
+        21 => {
+            // A pure helper: zero to four operands of either width, one or
+            // two results. A call that is no region boundary, so values live
+            // across it need a saved register although no flush is near.
+            let n = r.below(5) as usize;
+            let args: Vec<Temp> = (0..n)
+                .map(|_| {
+                    let ty = r.pick(&[Type::I32, Type::I64]);
+                    of_type(r, pool, ty)
+                })
+                .collect();
+            let first = r.pick(&[Type::I32, Type::I64]);
+            let second = r.pick(&[None, Some(Type::I1), Some(Type::I32), Some(Type::I64)]);
+            let (a, b2) = b.call_pure(first, second, MIXER, &args);
+            let mut out = vec![(a, first)];
+            if let (Some(t), Some(ty)) = (b2, second)
+                && ty != Type::I1
+            {
+                out.push((t, ty));
+            }
+            out
+        }
         _ => {
             let ty = r.pick(&[Type::I32, Type::I64]);
             vec![(b.imm(ty, Const::Int(u128::from(r.next()))), ty)]
@@ -995,6 +1341,149 @@ fn the_inlined_probe_really_serves_the_accesses() {
         "an inlined store reported a width it did not write: {:?}",
         host.inlined_stores
     );
+}
+
+/// Values a divide's edges are made of: both extremes of both widths,
+/// powers of two either side of them, and the small ones.
+const EDGES: [u64; 20] = [
+    0,
+    1,
+    2,
+    31,
+    32,
+    33,
+    63,
+    64,
+    65,
+    0x7f,
+    0x80,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_ffff,
+    0x1_0000_0000,
+    0xffff_ffff_7fff_ffff,
+    0xffff_ffff_8000_0000,
+    0x8000_0000_0000_0000,
+    u64::MAX - 1,
+    u64::MAX,
+];
+
+/// One block dividing `lhs` by `rhs` at `ty` with each of the four divide
+/// ops, both operands opaque to the compiler, and publishing every result.
+fn divides(ty: Type, lhs: u64, rhs: u64) -> Block {
+    let mut b = BlockBuilder::new(BASE, 0);
+    b.insn_start(InsnStart {
+        pc: BASE,
+        next_pc: BASE + 4,
+        ticks: 0,
+        live: Vec::new(),
+    });
+    b.charge(1);
+    // A slot read XORed back to the value wanted, so neither operand is a
+    // constant, then narrowed to `ty`.
+    let mut operand = |slot: u16, value: u64| {
+        let wide = b.get_slot(Type::I64, RegSlot(slot));
+        let seeded = u128::from(u64::from(slot) * 0x1111 + 7);
+        let key = b.imm(Type::I64, Const::Int(seeded ^ u128::from(value)));
+        let wide = b.binary(Opcode::XOR, Type::I64, wide, key);
+        b.unary(Opcode::TRUNC, ty, wide)
+    };
+    let x = operand(0, lhs);
+    let y = operand(1, rhs);
+    let out: Vec<Temp> = [Opcode::DIV_S, Opcode::DIV_U, Opcode::REM_S, Opcode::REM_U]
+        .into_iter()
+        .map(|op| b.binary(op, ty, x, y))
+        .collect();
+    b.insn_start(InsnStart {
+        pc: BASE + 4,
+        next_pc: BASE + 8,
+        ticks: 1,
+        live: out
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (RegSlot(2 + i as u16), *t))
+            .collect(),
+    });
+    b.exit_tb();
+    b.finish()
+}
+
+#[test]
+fn every_divide_agrees_with_the_interpreter_at_its_edges() {
+    // Each edge by each nonzero one, at both widths: the signed overflow
+    // (`MIN / -1`), remainders of both signs, and divisors that only look
+    // nonzero before narrowing.
+    let mut blocks = 0;
+    for ty in [Type::I32, Type::I64] {
+        let mask = if ty == Type::I32 {
+            0xffff_ffff
+        } else {
+            u64::MAX
+        };
+        for &lhs in &EDGES {
+            for &rhs in &EDGES {
+                if rhs & mask == 0 {
+                    continue;
+                }
+                assert!(
+                    agree(&divides(ty, lhs, rhs), true),
+                    "a divide did not compile: {lhs:#x} / {rhs:#x} at {ty:?}"
+                );
+                blocks += 1;
+            }
+        }
+    }
+    assert!(blocks > 600, "{blocks} blocks");
+}
+
+#[test]
+fn a_helper_that_is_not_pure_is_refused_and_a_failing_one_ends_the_run_in_its_error() {
+    let block = |aux: u32| {
+        let mut b = BlockBuilder::new(BASE, 0);
+        b.insn_start(InsnStart {
+            pc: BASE,
+            next_pc: BASE + 4,
+            ticks: 0,
+            live: Vec::new(),
+        });
+        let x = b.imm(Type::I64, Const::Int(5));
+        let dst = b.temp(Type::I64);
+        b.emit_raw(
+            Opcode::CALL_HELPER,
+            Type::I64,
+            Some(dst),
+            None,
+            &[x],
+            None,
+            None,
+            aux,
+        );
+        b.insn_start(InsnStart {
+            pc: BASE + 4,
+            next_pc: BASE + 4,
+            ticks: 0,
+            live: vec![(RegSlot(0), dst)],
+        });
+        b.exit_tb();
+        b.finish()
+    };
+    assert!(matches!(
+        super::super::compile::compile(&block(MIXER)),
+        Err(super::super::Refusal::Shape(_))
+    ));
+    let failing = block(FAILING | crate::ir::HELPER_PURE);
+    let want = Interp::new()
+        .run(&failing, &mut Scratch::new(false))
+        .expect_err("the interpreter fails");
+    let mut engine = Engine::with_capacity(1 << 18).expect("a code buffer");
+    let code = engine.compile(&failing).expect("a pure helper compiles");
+    let got = engine
+        .run(&failing, code, &mut Scratch::new(false))
+        .expect("the code was compiled in this generation")
+        .expect_err("the compiled block fails");
+    assert_eq!(alloc::format!("{want}"), alloc::format!("{got}"));
+    let mixing = block(MIXER | crate::ir::HELPER_PURE);
+    assert!(agree(&mixing, true));
 }
 
 #[test]

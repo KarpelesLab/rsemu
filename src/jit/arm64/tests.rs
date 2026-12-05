@@ -120,6 +120,10 @@ fn every_op_the_backend_claims_it_lowers_has_a_lowering() {
         Opcode::POPCOUNT,
         Opcode::MULU2,
         Opcode::MULS2,
+        Opcode::DIV_S,
+        Opcode::DIV_U,
+        Opcode::REM_S,
+        Opcode::REM_U,
         Opcode::SETCOND,
         Opcode::MOVCOND,
         Opcode::BRCOND,
@@ -131,6 +135,7 @@ fn every_op_the_backend_claims_it_lowers_has_a_lowering() {
         Opcode::LOOKUP_AND_GOTO,
         Opcode::CHARGE,
         Opcode::INSN_START,
+        Opcode::CALL_HELPER,
     ] {
         assert!(compiles(op), "`{op}` is in the list");
     }
@@ -140,11 +145,9 @@ fn every_op_the_backend_claims_it_lowers_has_a_lowering() {
     for op in [
         Opcode::ROTLC,
         Opcode::ROTRC,
-        Opcode::DIV_U,
-        Opcode::DIV_S,
+        Opcode::MULHSU,
         Opcode::LD_EXCL,
         Opcode::ST_EXCL,
-        Opcode::CALL_HELPER,
         Opcode::PHI,
     ] {
         assert!(!compiles(op), "`{op}` is refused");
@@ -162,10 +165,48 @@ fn an_op_the_backend_does_not_lower_is_refused_and_not_miscompiled() {
     });
     let x = b.imm(Type::I64, Const::Int(0xff));
     let y = b.imm(Type::I64, Const::Int(3));
-    let _ = b.binary(Opcode::DIV_U, Type::I64, x, y);
+    let _ = b.binary(Opcode::MULHSU, Type::I64, x, y);
     b.exit_tb();
     let block = b.finish();
-    assert_eq!(compile(&block).err(), Some(Refusal::Op(Opcode::DIV_U)));
+    assert_eq!(compile(&block).err(), Some(Refusal::Op(Opcode::MULHSU)));
+}
+
+/// A divide is the architecture's `SDIV`/`UDIV`, with no guard ahead of it,
+/// and a remainder is that and an `MSUB` with the zero-divisor `CSEL`.
+#[test]
+fn a_divide_is_one_instruction_and_a_remainder_three_more() {
+    fn code_for(op: Opcode) -> Vec<u32> {
+        let mut b = BlockBuilder::new(BASE, 0);
+        b.insn_start(InsnStart {
+            pc: BASE,
+            next_pc: BASE + 4,
+            ticks: 0,
+            live: Vec::new(),
+        });
+        let x = b.get_slot(Type::I64, RegSlot(0));
+        let y = b.get_slot(Type::I64, RegSlot(1));
+        let q = b.binary(op, Type::I64, x, y);
+        b.insn_start(InsnStart {
+            pc: BASE + 4,
+            next_pc: BASE + 4,
+            ticks: 0,
+            live: vec![(RegSlot(2), q)],
+        });
+        b.exit_tb();
+        words(compile(&b.finish()).expect("a divide compiles").code())
+    }
+    // `udiv`/`sdiv x11, x9, x10`, by the encoder's own tests' field layout.
+    let udiv = 0x9aca_092b;
+    let sdiv = 0x9aca_0d2b;
+    assert!(code_for(Opcode::DIV_U).contains(&udiv));
+    assert!(code_for(Opcode::DIV_S).contains(&sdiv));
+    let rem = code_for(Opcode::REM_S);
+    let at = rem.iter().position(|w| *w == sdiv).expect("the quotient");
+    // `msub x11, x11, x10, x9`: the dividend less the quotient times the
+    // divisor, then `cmp x10, #0` and `csel x11, x11, xzr, ne`.
+    assert_eq!(rem[at + 1], 0x9b0a_a56b);
+    assert_eq!(rem[at + 2], 0xf100_015f);
+    assert_eq!(rem[at + 3], 0x9a9f_116b);
 }
 
 /// The one lowering in this backend that leaves the integer unit.
@@ -582,7 +623,10 @@ fn a_charge_is_fused_into_the_boundary_it_follows() {
 /// duplication is the point: a single shared constant would make the test and
 /// the compiler agree with a wrong answer.
 fn a_call_site(op: Opcode) -> bool {
-    matches!(op, Opcode::LD | Opcode::ST | Opcode::GET_SLOT)
+    matches!(
+        op,
+        Opcode::LD | Opcode::ST | Opcode::GET_SLOT | Opcode::CALL_HELPER
+    )
 }
 
 /// Where the backend replays a region's deferred bookkeeping, worked out again
