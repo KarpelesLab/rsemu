@@ -55,11 +55,26 @@ const DBGMCU_IDCODE: u64 = 0xE004_2000;
 /// SP at the top of SRAM2, PC = 0x08000008 | 1, then `b .`.
 const IDLE: [u8; 10] = [0x00, 0x00, 0x02, 0x20, 0x09, 0x00, 0x00, 0x08, 0xfe, 0xe7];
 
+/// The core's execution engine for this run: the board's default, the
+/// interpreter, unless `RSEMU_V7M_ENGINE` names another — which is how every
+/// test in this file is run again under `engine = "jit"` and `"jit-host"`,
+/// the translated engines that must leave the guest exactly where the
+/// interpreter does (`cpu::arm::v7m::engine`).
+fn engine_from_env(options: &mut rsemu::machine::BuildOptions) {
+    if let Ok(engine) = std::env::var("RSEMU_V7M_ENGINE") {
+        options
+            .resolve
+            .params
+            .push((String::from("engine"), engine));
+    }
+}
+
 /// The board running `image` from the start of flash, and the far end of
 /// USART2, the console.
 fn boot(image: &[u8]) -> (Machine, Arc<CharPort>) {
     let entry = catalog::machine(BOARD).expect("this build ships the board");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    engine_from_env(&mut options);
     options.realize.media.insert("firmware", image.to_vec());
     let registry = catalog::registry().expect("a registry");
     let m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
@@ -469,6 +484,7 @@ mod set_address {
     fn boot_usb() -> (Machine, Arc<UsbBus>) {
         let entry = catalog::machine(BOARD).expect("this build ships the board");
         let mut options = catalog::build_options().expect("the catalog agrees with itself");
+        super::engine_from_env(&mut options);
         options.realize.media.insert("firmware", IDLE.to_vec());
         let bus = buses::open(&options.realize.hosts, "usb", 1).expect("a USB bus");
         let registry = catalog::registry().expect("a registry");
@@ -638,6 +654,7 @@ fn boot_with_flash(image: &[u8], extra: &str) -> Machine {
         .source
         .replacen(anchor, &format!("{anchor}{extra}\n"), 1);
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    engine_from_env(&mut options);
     options.realize.media.insert("firmware", image.to_vec());
     let registry = catalog::registry().expect("a registry");
     rsemu::machine::build(entry.name, &source, &registry, &options)

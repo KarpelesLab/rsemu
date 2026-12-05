@@ -163,6 +163,20 @@ fn firmware() -> Vec<u8> {
     image
 }
 
+/// The core's execution engine for this run: the board's default, the
+/// interpreter, unless `RSEMU_V7M_ENGINE` names another — which is how every
+/// test in this file is run again under `engine = "jit"` and `"jit-host"`,
+/// the translated engines that must leave the guest exactly where the
+/// interpreter does (`cpu::arm::v7m::engine`).
+fn engine_from_env(options: &mut rsemu::machine::BuildOptions) {
+    if let Ok(engine) = std::env::var("RSEMU_V7M_ENGINE") {
+        options
+            .resolve
+            .params
+            .push((String::from("engine"), engine));
+    }
+}
+
 /// Build the board out of the catalog with `params` and the image above, and
 /// take a handle on the panel's picture.
 fn boot(params: &[(&str, &str)]) -> (Machine, PanelScanout) {
@@ -179,6 +193,7 @@ fn boot_with(params: &[(&str, &str)], image: Vec<u8>) -> (Machine, PanelScanout)
             .params
             .push((String::from(*name), String::from(*value)));
     }
+    engine_from_env(&mut options);
     options.realize.media.insert("firmware", image);
     capture::install(&mut options).expect("the interception installs");
     let registry = catalog::registry().expect("a registry");

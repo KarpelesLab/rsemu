@@ -77,6 +77,10 @@ machine "stm32h743" {
   param cache   = "coherent"
   # SDMMC1's card slot. Empty unless a host opens it.
   param sd-slot = "sd0"
+  # Which execution engine the core runs on: `interp`, `jit` or `jit-host`
+  # (`cpu.arm.v7m`'s `engine`, which needs `cpu-arm-v7m-lift` and `jit`).
+  # All three reach the same state hash; the interpreter is the oracle.
+  param engine  = "interp"
   # The SDRAM on each FMC SDRAM bank, in bytes; 0 for none (the NUCLEO's).
   param sdram1 = 0
   param sdram2 = 0
@@ -152,6 +156,7 @@ machine "stm32h743" {
     dcache        = 16K
     itcm          = 64K
     dtcm          = 128K
+    engine        = engine
   }
 
   object itcm    "ram" { size = 64K }

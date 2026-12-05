@@ -238,11 +238,26 @@ fn firmware() -> Vec<u8> {
     image
 }
 
+/// The core's execution engine for this run: the board's default, the
+/// interpreter, unless `RSEMU_V7M_ENGINE` names another — which is how every
+/// test in this file is run again under `engine = "jit"` and `"jit-host"`,
+/// the translated engines that must leave the guest exactly where the
+/// interpreter does (`cpu::arm::v7m::engine`).
+fn engine_from_env(options: &mut rsemu::machine::BuildOptions) {
+    if let Ok(engine) = std::env::var("RSEMU_V7M_ENGINE") {
+        options
+            .resolve
+            .params
+            .push((String::from("engine"), engine));
+    }
+}
+
 /// Build the board out of the catalog, with the firmware in its `firmware`
 /// slot and the far end of its console in hand.
 fn boot() -> (Machine, std::sync::Arc<rsemu::host::chardev::CharPort>) {
     let entry = catalog::machine("stm32f407").expect("this build ships stm32f407");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    engine_from_env(&mut options);
     options.realize.media.insert("firmware", firmware());
     let registry = catalog::registry().expect("a registry");
     let machine = match rsemu::machine::build(entry.name, entry.source, &registry, &options) {
