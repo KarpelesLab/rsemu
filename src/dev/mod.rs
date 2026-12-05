@@ -373,6 +373,10 @@ pub mod pca9420;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bq2560x")))]
 pub mod bq2560x;
 
+#[cfg(feature = "dev-adp5587")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-adp5587")))]
+pub mod adp5587;
+
 #[cfg(feature = "dev-linux-printk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-linux-printk")))]
 pub mod linux_printk;

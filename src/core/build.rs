@@ -125,6 +125,7 @@ features! {
     "dev-st21nfc",
     "dev-pca9420",
     "dev-bq2560x",
+    "dev-adp5587",
     "dev-linux-printk",
     "dev-sgx",
     "dev-navi",

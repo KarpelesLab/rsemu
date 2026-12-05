@@ -242,6 +242,7 @@ full = [
     "dev-st21nfc",
     "dev-pca9420",
     "dev-bq2560x",
+    "dev-adp5587",
     "dev-linux-printk",
     "dev-sgx",
     "dev-navi",
@@ -1859,6 +1860,16 @@ dev-pca9420 = ["bus-i2c"]
 # through; nothing is charged and no timer runs. `no_std + alloc`, no
 # dependencies beyond the I2C bus.
 dev-bq2560x = ["bus-i2c"]
+
+# An Analog Devices ADP5587 keypad decoder and I/O expander on I2C
+# (src/dev/adp5587.rs, `adi.adp5587`): an 8x10 key matrix fed by a named host
+# key port through record/replay, scanned every 25 ms in virtual time with the
+# part's two-sample debounce, a ten-deep press/release event FIFO with its
+# overflow modes, INT_STAT and the active-low INT pin, the keypad lock, and the
+# eighteen row/column pins as GPIO wires (outputs, pull-ups, GPI interrupts and
+# GPI events). Lets a keypad driver that drains KEY_EVENT on INT see real keys.
+# `no_std + alloc`, no dependencies beyond the I2C bus.
+dev-adp5587 = ["bus-i2c"]
 
 # A debugging tap (src/dev/linux_printk.rs, `linux.printk`): gives a Linux
 # kernel whose printk was compiled to a stub its log back, by patching the stub
