@@ -120,6 +120,8 @@ features! {
     "dev-ak77xx",
     "dev-bu21023",
     "dev-ft6x06",
+    "dev-camera",
+    "camera-png",
     "dev-rx8581",
     "dev-stc3115",
     "dev-st21nfc",

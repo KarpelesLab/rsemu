@@ -237,6 +237,8 @@ full = [
     "dev-bu21023",
     "dev-ft6x06",
     "dev-dsi-panel",
+    "dev-camera",
+    "camera-png",
     "dev-rx8581",
     "dev-stc3115",
     "dev-st21nfc",
@@ -1826,6 +1828,27 @@ dev-ft6x06 = ["bus-i2c"]
 # drivers' constants; no emulator source was consulted (ROADMAP.md S1).
 # `no_std + alloc`, no dependencies.
 dev-dsi-panel = ["bus-dsi"]
+
+# DVP camera sensors on SCCB (src/dev/camera, `camera.sensor`): the OmniVision
+# OVM7690, OV7740 and OV2640 and the GalaxyCore GC0308, GC0328 and GC2145, one
+# register map per model -- chip ID, soft reset, pages, output format (YUV422
+# in four byte orders, RGB565, Y8, 8/10-bit RAW, and JPEG passed through),
+# window and crop, mirror/flip, sync polarities, blanking, test pattern -- with
+# `pwdn`/`resetb` pins and the rest of a vendor init table stored as written.
+# The picture in front of the lens is host-supplied through a named scene on
+# the record/replay seam (`camera:<name>`), converted with BT.601's integer
+# equations, and offered to a parallel receiver (the STM32 DCMI, `st.dcmi`)
+# as typed frames through a named DVP port rather than pins: what a QR-code
+# wallet -- Passport, Jade, Krux -- needs to take a PSBT. Written from the
+# OV2640, GC0308 and GC2145 datasheets, and for the parts whose datasheet was
+# not to hand from permissive (MIT/Apache-2.0) register facts, each named in
+# its file. `no_std + alloc`, no `unsafe`, no dependencies beyond the I2C bus.
+dev-camera = ["bus-i2c"]
+
+# Load a still PNG as a camera picture (`camera::Image::from_png`), so a test
+# or a front end can put a rendered QR code in front of a `camera.sensor`.
+# Adds `oxideav-png`, the permitted decoder, and needs `std`.
+camera-png = ["dev-camera", "std", "dep:oxideav-png"]
 
 # An Epson RX-8581 real-time clock on I2C (src/dev/rx8581.rs, `epson.rx8581`):
 # the BCD calendar counting on its own 32.768 kHz crystal from a `time`

@@ -1619,6 +1619,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::ft6x06::register(&mut reg)?;
     #[cfg(feature = "dev-dsi-panel")]
     crate::dev::dsipanel::register(&mut reg)?;
+    #[cfg(feature = "dev-camera")]
+    crate::dev::camera::sensor::register(&mut reg)?;
     #[cfg(feature = "dev-rx8581")]
     crate::dev::rx8581::register(&mut reg)?;
     #[cfg(feature = "dev-stc3115")]
@@ -1859,6 +1861,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::ft6x06::bind(&mut b)?;
     #[cfg(feature = "dev-dsi-panel")]
     crate::dev::dsipanel::bind(&mut b)?;
+    #[cfg(feature = "dev-camera")]
+    crate::dev::camera::sensor::bind(&mut b)?;
     #[cfg(feature = "dev-rx8581")]
     crate::dev::rx8581::bind(&mut b)?;
     #[cfg(feature = "dev-stc3115")]
@@ -2120,6 +2124,8 @@ pub fn classes() -> ClassTable {
     for schema in crate::dev::dsipanel::schemas() {
         table.insert(schema);
     }
+    #[cfg(feature = "dev-camera")]
+    table.insert(crate::dev::camera::sensor::schema());
     #[cfg(feature = "dev-rx8581")]
     table.insert(crate::dev::rx8581::schema());
     #[cfg(feature = "dev-stc3115")]

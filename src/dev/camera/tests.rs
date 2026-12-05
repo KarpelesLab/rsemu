@@ -1,0 +1,318 @@
+use alloc::string::ToString;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::dvp::CameraSensor;
+use super::*;
+use crate::bus::i2c::{Ack, Address, Direction};
+use crate::core::device::Device;
+use crate::core::hosts::HostObjects;
+use crate::core::props::Props;
+use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use crate::core::wire::{Level, WireId};
+
+fn sensor(model: &str) -> Sensor {
+    Sensor::new(&Props::new().with("model", model)).expect("a model this tree has")
+}
+
+fn write(s: &Sensor, bytes: &[u8]) {
+    let t = s.slave();
+    let addr = Address::Seven(s.model().address());
+    assert_eq!(t.address(addr, Direction::Write), Ack::Ack);
+    for b in bytes {
+        t.write(*b);
+    }
+    t.stop();
+}
+
+fn read(s: &Sensor, reg: u8) -> u8 {
+    let t = s.slave();
+    let addr = Address::Seven(s.model().address());
+    t.address(addr, Direction::Write);
+    t.write(reg);
+    t.address(addr, Direction::Read);
+    let v = t.read();
+    t.read_ack(Ack::Nack);
+    t.stop();
+    v
+}
+
+/// What each model's ID registers read, as a driver probes them.
+#[test]
+fn every_model_reports_its_chip_id() {
+    let ov = |m: &str| {
+        let s = sensor(m);
+        if m == "ov2640" {
+            write(&s, &[0xff, 0x01]);
+        }
+        (
+            u16::from(read(&s, 0x0a)) << 8 | u16::from(read(&s, 0x0b)),
+            read(&s, 0x1c),
+            read(&s, 0x1d),
+        )
+    };
+    assert_eq!(ov("ovm7690"), (0x7691, 0x7f, 0xa2));
+    assert_eq!(ov("ov7740"), (0x7740, 0x7f, 0xa2));
+    assert_eq!(ov("ov2640"), (0x2641, 0x7f, 0xa2));
+
+    assert_eq!(read(&sensor("gc0308"), 0x00), 0x9b);
+    let gc0328 = sensor("gc0328");
+    write(&gc0328, &[0xfe, 0x00]);
+    assert_eq!(read(&gc0328, 0xf0), 0x9d);
+    let gc2145 = sensor("gc2145");
+    write(&gc2145, &[0xfe, 0x02]);
+    assert_eq!(
+        (
+            read(&gc2145, 0xf0),
+            read(&gc2145, 0xf1),
+            read(&gc2145, 0xfe)
+        ),
+        (0x21, 0x45, 0x02),
+        "the system registers are in every page"
+    );
+
+    for m in Model::ALL {
+        assert_eq!(Model::parse(m.name()).unwrap(), m);
+        assert!(m.address() < 0x80);
+    }
+    assert!(Model::parse("ov5640").is_err());
+    let s = Sensor::new(
+        &Props::new()
+            .with("model", "gc2145")
+            .with("chip-id", 0x2155u64),
+    )
+    .unwrap();
+    assert_eq!(
+        (read(&s, 0xf0), read(&s, 0xf1)),
+        (0x21, 0x55),
+        "the datasheet's ID"
+    );
+}
+
+#[test]
+fn id_registers_are_read_only_and_a_soft_reset_restores_defaults() {
+    let s = sensor("ov7740");
+    write(&s, &[0x0a, 0x00, 0x00]);
+    assert_eq!(read(&s, 0x0a), 0x77);
+    write(&s, &[0x31, 0x50]);
+    assert_eq!(read(&s, 0x31), 0x50);
+    write(&s, &[0x12, 0x80]);
+    assert_eq!(read(&s, 0x31), 0xa0, "COM7/REG12 SRST");
+
+    let g = sensor("gc0308");
+    write(&g, &[0x24, 0x06]);
+    write(&g, &[0xfe, 0x80]);
+    assert_eq!(read(&g, 0x24), 0xa2, "0xFE soft reset");
+}
+
+#[test]
+fn pwdn_and_resetb_silence_the_part() {
+    let s = sensor("ovm7690");
+    let pwdn = s.sink(sensor::PWDN_PIN, &[WireId(1)]).unwrap();
+    pwdn.sink.set_level(WireId(1), pwdn.line, Level::High);
+    assert_eq!(
+        s.slave().address(Address::Seven(0x21), Direction::Write),
+        Ack::Nack
+    );
+    assert!(s.core().frame().is_none());
+    pwdn.sink.set_level(WireId(1), pwdn.line, Level::Low);
+    assert!(s.core().frame().is_some());
+
+    write(&s, &[0xcd, 0x40]);
+    let rst = s.sink(sensor::RESETB_PIN, &[WireId(2)]).unwrap();
+    rst.sink.set_level(WireId(2), rst.line, Level::Low);
+    assert!(s.core().frame().is_none());
+    rst.sink.set_level(WireId(2), rst.line, Level::High);
+    assert_eq!(read(&s, 0xcd), 0x80, "held at defaults while in reset");
+}
+
+#[test]
+fn bt601_converts_the_extremes() {
+    assert_eq!(luma(0, 0, 0), 16);
+    assert_eq!(luma(255, 255, 255), 235);
+    assert_eq!(
+        (chroma_b(128, 128, 128), chroma_r(128, 128, 128)),
+        (128, 128)
+    );
+    assert_eq!(chroma_b(0, 0, 255), 240);
+    assert_eq!(chroma_r(255, 0, 0), 240);
+}
+
+#[test]
+fn render_converts_scales_and_orients() {
+    // A 2x1 picture: red, then blue.
+    let img = Image::rgb888(2, 1, vec![255, 0, 0, 0, 0, 255]).unwrap();
+    let rgb = render(
+        Some(&img),
+        &Render::new(PixelFormat::Rgb565 { swap: false }, 4, 2),
+    );
+    assert_eq!(rgb.len(), 2);
+    assert_eq!(rgb[0], vec![0xf8, 0x00, 0xf8, 0x00, 0x00, 0x1f, 0x00, 0x1f]);
+    let mirrored = render(
+        Some(&img),
+        &Render::new(PixelFormat::Rgb565 { swap: true }, 2, 1).oriented(true, false),
+    );
+    assert_eq!(mirrored[0], vec![0x1f, 0x00, 0x00, 0xf8]);
+
+    let yuv = render(
+        Some(&img),
+        &Render::new(PixelFormat::Yuv422(YuvOrder::Yuyv), 2, 1),
+    );
+    let (y0, y1) = (luma(255, 0, 0), luma(0, 0, 255));
+    assert_eq!(yuv[0][0], u16::from(y0));
+    assert_eq!(yuv[0][2], u16::from(y1));
+    let uyvy = render(
+        Some(&img),
+        &Render::new(PixelFormat::Yuv422(YuvOrder::Uyvy), 2, 1),
+    );
+    assert_eq!((uyvy[0][1], uyvy[0][3]), (u16::from(y0), u16::from(y1)));
+
+    let grey = Image::gray8(1, 1, vec![200]).unwrap();
+    let y8 = render(Some(&grey), &Render::new(PixelFormat::Y8, 3, 3));
+    assert!(
+        y8.iter()
+            .flatten()
+            .all(|&v| v == u16::from(luma(200, 200, 200)))
+    );
+    let raw10 = render(
+        Some(&grey),
+        &Render::new(PixelFormat::Raw10(Bayer::Bggr), 2, 2),
+    );
+    assert_eq!(raw10[0][0], (200 << 2) | (200 >> 6));
+
+    let bars = render(
+        None,
+        &Render::new(PixelFormat::Y8, 8, 1).with_test_pattern(true),
+    );
+    assert_eq!(bars[0][0], u16::from(luma(255, 255, 255)));
+    assert_eq!(bars[0][7], u16::from(luma(0, 0, 0)));
+    assert!(
+        render(None, &Render::new(PixelFormat::Y8, 2, 1))[0]
+            .iter()
+            .all(|&v| v == 16)
+    );
+}
+
+#[test]
+fn jpeg_is_passed_through_never_made() {
+    let jpeg = Image::jpeg(4, 4, (0u8..20).collect());
+    let lines = render(Some(&jpeg), &Render::new(PixelFormat::Jpeg, 4, 4));
+    assert_eq!(lines.len(), 3, "chunks of 2 x width bytes");
+    assert_eq!(flatten(&lines), (0u8..20).collect::<Vec<_>>());
+    let not_jpeg = Image::gray8(1, 1, vec![0]).unwrap();
+    assert!(render(Some(&not_jpeg), &Render::new(PixelFormat::Jpeg, 4, 4)).is_empty());
+
+    // The OV2640 in JPEG mode.
+    let s = sensor("ov2640");
+    write(&s, &[0xff, 0x00]);
+    write(&s, &[0x05, 0x00]);
+    write(&s, &[0xda, 0x10]);
+    s.core().scene().show(Some(jpeg));
+    let frame = s.core().frame().unwrap();
+    assert!(frame.jpeg);
+    assert_eq!(
+        frame.line_samples,
+        352 * 2,
+        "the line period stays the window's"
+    );
+}
+
+#[test]
+fn an_image_survives_its_payload() {
+    for img in [
+        Image::rgb888(2, 2, (0u8..12).collect()).unwrap(),
+        Image::gray8(3, 1, vec![1, 2, 3]).unwrap(),
+        Image::jpeg(9, 9, vec![0xff, 0xd8, 0xff, 0xd9]),
+    ] {
+        assert_eq!(Image::decode(&img.encode()).unwrap(), img);
+    }
+    assert!(Image::decode(&[1, 0]).is_err());
+    assert!(Image::rgb888(2, 2, vec![0; 11]).is_err());
+    assert!(Image::gray8(0, 1, vec![]).is_err());
+}
+
+#[test]
+fn the_scene_is_one_object_per_name_and_a_recorded_payload_shows_it() {
+    let hosts = Arc::new(HostObjects::new());
+    let props = Props::new()
+        .with("model", "gc0308")
+        .with("scene", "qr")
+        .with_hosts(Arc::clone(&hosts));
+    let s = Sensor::new(&props).unwrap();
+    let scene = scene::open(&hosts, "qr").unwrap();
+    assert!(Arc::ptr_eq(&scene, s.core().scene()));
+    let img = Image::gray8(2, 2, vec![255, 0, 0, 255]).unwrap();
+    scene::sink(&scene).deliver(&scene::payload(Some(&img)));
+    assert_eq!(scene.image().as_deref(), Some(&img));
+    scene::sink(&scene).deliver(&[]);
+    assert!(scene.image().is_none());
+    assert_eq!(scene::channel("qr").to_string(), "camera:qr");
+}
+
+#[test]
+fn gc0308_streams_only_with_its_outputs_enabled_and_decodes_its_window() {
+    let s = sensor("gc0308");
+    assert!(s.core().frame().is_none(), "output_en is 0 at reset");
+    write(&s, &[0x25, 0x0f]);
+    let frame = s.core().frame().unwrap();
+    assert_eq!((frame.lines.len(), frame.line_samples), (480, 640 * 2));
+    assert_eq!(frame.timing.h_blank, 0x6a);
+    assert!(frame.timing.hsync_high_valid && !frame.timing.vsync_high_blank);
+    // A 160x120 RGB565 crop.
+    write(&s, &[0x24, 0x06]);
+    write(&s, &[0x46, 0x80, 0, 0, 0, 120, 0, 160]);
+    let (r, _, _) = s.core().output();
+    assert_eq!(
+        (r.format, r.width, r.height),
+        (PixelFormat::Rgb565 { swap: false }, 160, 120)
+    );
+}
+
+#[test]
+fn the_frame_follows_the_scene_and_is_cached_until_it_changes() {
+    let s = sensor("ov7740");
+    let a = s.core().frame().unwrap();
+    let b = s.core().frame().unwrap();
+    assert!(Arc::ptr_eq(&a, &b), "converted once");
+    s.core()
+        .scene()
+        .show(Some(Image::gray8(1, 1, vec![255]).unwrap()));
+    let c = s.core().frame().unwrap();
+    assert!(!Arc::ptr_eq(&a, &c));
+    assert_eq!(c.lines[0][0], u16::from(luma(255, 255, 255)));
+}
+
+fn save(s: &Sensor) -> Vec<u8> {
+    let mut shape = MachineShape::new();
+    shape.add_device("cam", CLASS.name).unwrap();
+    let mut wr = StateWriter::new(shape);
+    {
+        let mut chunk = wr.chunk("cam", CLASS.name, CLASS.version).unwrap();
+        s.save(&mut chunk).unwrap();
+    }
+    wr.to_vec().unwrap()
+}
+
+#[test]
+fn a_snapshot_round_trips_with_the_picture() {
+    for model in MODEL_NAMES {
+        let s = sensor(model);
+        write(&s, &[0xfe, 0x01]);
+        write(&s, &[0x12, 0x04]);
+        write(&s, &[0x40, 0x55]);
+        s.core()
+            .scene()
+            .show(Some(Image::gray8(2, 1, vec![9, 99]).unwrap()));
+        let bytes = save(&s);
+        let back = sensor(model);
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("cam", CLASS.name, CLASS.version, &Migrations::new())
+            .unwrap();
+        back.load(&mut chunk.reader()).unwrap();
+        assert_eq!(save(&back), bytes, "{model}");
+        assert_eq!(back.core().scene().image(), s.core().scene().image());
+        assert_eq!(back.core().frame(), s.core().frame(), "{model}");
+    }
+}

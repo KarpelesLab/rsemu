@@ -355,6 +355,10 @@ pub mod ft6x06;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-dsi-panel")))]
 pub mod dsipanel;
 
+#[cfg(feature = "dev-camera")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-camera")))]
+pub mod camera;
+
 #[cfg(feature = "dev-rx8581")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-rx8581")))]
 pub mod rx8581;
