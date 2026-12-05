@@ -318,6 +318,7 @@ full = [
     "dev-stm32-flash-h7",
     "dev-stm32-sysboot",
     "machine-stm32h743",
+    "machine-stm32h753",
     "machine-stm32l4s5",
     "dev-nrf52",
     "machine-nrf52832",
@@ -3333,8 +3334,9 @@ machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall", "dev-stm32-crs"]
 # firmware must write before it changes VOS, and the data cache is the coherent
 # model unless the board's `cache` parameter says "incoherent". The display
 # path the OneKey Touch/Pro use is here: DMA2D, the LTDC on a host-visible
-# panel, and the FMC's SDRAM banks, fitted with `-p sdram1=`/`sdram2=`. What
-# has no class (EXTI, MDMA, DMAMUX, QUADSPI, the SPIs and more) is left
+# panel, and the FMC's SDRAM banks, fitted with `-p sdram1=`/`sdram2=`. The
+# SPIs, QUADSPI, ADC1-3, the EXTI and SYSCFG, USB OTG1/2 and DMAMUX1 are
+# there too; what has no class (MDMA, BDMA, DCMI and more) is left
 # unmapped. Written from ST RM0433 and the CMSIS stm32h743xx.h (Apache-2.0).
 # Adds no dependencies.
 machine-stm32h743 = [
@@ -3365,7 +3367,32 @@ machine-stm32h743 = [
     "dev-stm32-dma2d",
     # The LCD-TFT controller, `st.ltdc`, at 0x50001000.
     "dev-stm32-ltdc",
+    # The EXTI's `h7` map and SYSCFG's, with its EXTICR pin mux.
+    "dev-stm32-exti",
+    # DMAMUX1, routing peripheral requests onto DMA1/DMA2's streams.
+    "dev-stm32-dmamux",
+    # SPI1-SPI6, the H7's own SPI block.
+    "dev-stm32-spi-h7",
+    # QUADSPI and its memory-mapped window at 0x90000000.
+    "dev-stm32-quadspi",
+    # So a board file or a host can fit the quad NOR the QUADSPI and SPIs
+    # talk to, as Passport and the OneKey boards carry.
+    "dev-flash-spinor",
+    # ADC1-3, the sixteen-bit `h7` variant.
+    "dev-stm32-adc",
+    # USB OTG1 and OTG2, `usb.dwc2`'s `h7` variant.
+    "dev-usb-dwc2",
 ]
+
+# The STM32H753 board (machines/stm32h753.machine): an STM32H753VI, the part
+# in Foundation Passport -- the H743's die with its cryptographic accelerators
+# bonded in, so the H743 board plus CRYP (`st.cryp`: AES, DES and TDES with
+# their FIFOs, key, IV and context registers) and HASH (`st.hash`'s `v2`
+# map, SHA-1/-224/-256, MD5 and HMAC), both on DMAMUX1, in the LQFP100.
+# Written from ST RM0433 (S35, S36), DS12117 and the CMSIS stm32h753xx.h
+# (Apache-2.0). Adds no dependencies beyond the already-permitted
+# `purecrypto` that `dev-stm32-cryp` brings.
+machine-stm32h753 = ["machine-stm32h743", "dev-stm32-cryp", "dev-stm32-hash"]
 
 # The STM32L4S5 board (machines/stm32l4s5.machine, the third entry in
 # scripts/gen-stm32l4-machines.py): an STM32L4S5VI -- the STM32L4+ of RM0432,

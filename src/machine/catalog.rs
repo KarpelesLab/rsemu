@@ -716,6 +716,18 @@ pub static STM32H743: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32h743.machine"),
 };
 
+/// An STM32H753VI, the part in Foundation Passport: the H743 with its CRYP
+/// and HASH accelerators, in the LQFP100. The `firmware` slot takes the flash
+/// image.
+#[cfg(feature = "machine-stm32h753")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32h753")))]
+pub static STM32H753: CatalogEntry = CatalogEntry {
+    name: "stm32h753",
+    summary: "STM32H753VI: the H743 with CRYP (AES/DES/TDES) and HASH (SHA-1/2, MD5, HMAC)",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32h753.machine"),
+};
+
 /// An STM32L4S5VI: the STM32L4+ of RM0432, with 2 MiB of dual-bank flash,
 /// 640 KiB of SRAM in one run, the Firewall in the core's bus path, and both
 /// OCTOSPIs behind their I/O manager, whose port 1 is the SPI bus `ospi-p1`.
@@ -1324,6 +1336,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32L496);
     #[cfg(feature = "machine-stm32h743")]
     out.push(&STM32H743);
+    #[cfg(feature = "machine-stm32h753")]
+    out.push(&STM32H753);
     #[cfg(feature = "machine-stm32l4s5")]
     out.push(&STM32L4S5);
     #[cfg(feature = "machine-nrf52832")]
@@ -3265,6 +3279,14 @@ mod tests {
             // `tests/stm32h743_board.rs` has the programs that do something.
             #[cfg(feature = "machine-stm32h743")]
             ("stm32h743", "firmware") => &[
+                0x00, 0x00, 0x02, 0x20, // SP = 0x20020000
+                0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            // The H753 is the same board with the crypto blocks;
+            // `tests/stm32h753_board.rs` drives them.
+            #[cfg(feature = "machine-stm32h753")]
+            ("stm32h753", "firmware") => &[
                 0x00, 0x00, 0x02, 0x20, // SP = 0x20020000
                 0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
                 0xfe, 0xe7, // b .

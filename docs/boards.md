@@ -503,8 +503,17 @@ to a panel a host shows through `host::display::panel` (`lcd-width` x
 `lcd-height`, 24 MHz pixel clock), and the FMC's SDRAM banks at 0xC0000000
 and 0xD0000000, which answer once firmware has initialised them if the board
 fits a part with `-p sdram1=32M` or `-p sdram2=32M` (the NUCLEO has none).
-The machine file lists what has no class yet (EXTI, MDMA, DMAMUX, QUADSPI,
-the SPIs, DCMI, JPEG, USB OTG). `rsemu run stm32h743 --media firmware=app.bin`.
+SPI1-6 (`stm32.spi-h7`), QUADSPI with its memory-mapped window at 0x90000000
+(`stm32.quadspi`), ADC1-3 (`st.adc`'s sixteen-bit `h7` variant), the EXTI
+and SYSCFG (`h7` variants), USB OTG1 and OTG2 (`usb.dwc2`'s `h7`) and
+DMAMUX1 in front of the DMA streams are placed; a flash part goes on the
+`qspi` or an `spiN` bus from a board file. The machine file lists what has
+no class yet (MDMA, BDMA, DCMI, JPEG and more).
+`rsemu run stm32h743 --media firmware=app.bin`.
+`stm32h753` is the same board as an **STM32H753VI**, Foundation Passport's
+part: the H743 with CRYP (`st.cryp`: AES-128/192/256 in ECB, CBC, CTR, GCM
+and CCM, DES and TDES) and HASH (`st.hash`'s `v2`), both on DMAMUX1.
+`rsemu run stm32h753 --media firmware=app.bin`.
 
 `stm32f205` is the F4's predecessor: an **STM32F205RE**, a Cortex-M3 at up to
 120 MHz with no FPU, 512 KiB of flash and 112 + 16 KiB of SRAM, on the F4's
