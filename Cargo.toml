@@ -273,6 +273,7 @@ full = [
     "cpu-arm-v7m-fp",
     "cpu-arm-v8m",
     "cpu-arm-v6m",
+    "cpu-arm-v7m-lift",
     "dev-stm32",
     "dev-stm32-dma",
     "dev-stm32-dma2d",
@@ -2326,6 +2327,40 @@ cpu-arm-v8m = ["cpu-arm-v7m"]
 # (DDI 0419E) and the Cortex-M0/M0+ TRMs. `no_std + alloc`, no `unsafe`, no
 # dependencies.
 cpu-arm-v6m = ["cpu-arm-v7m"]
+
+# The ARMv7-M IR frontend (src/cpu/arm/v7m/lift.rs, engine.rs): lifting Thumb
+# and Thumb-2 into `ir::Block`s -- the **fifth** frontend for the translation
+# IR, and the first for a core whose step owes the rest of the machine as much
+# as its instruction does: SysTick and `DWT_CYCCNT` advance after every one,
+# an access that reaches a device may move the scheduler's stop or stall the
+# core, and an idle-loop tracker watches every step. A documented subset of
+# the integer instruction set a Cortex-M4 firmware spends its time in, done
+# exactly: the data-processing, shift and move families with the flag rules
+# (and `IT`'s suppression of them), MUL/MLA/MLS and the long multiplies,
+# UDIV/SDIV where the host backend lowers a divide, CLZ/RBIT/REV*, the
+# bitfield and plain extend instructions, every load and store addressing
+# mode with LDRD/STRD, LDM/STM/PUSH/POP, B/BL/CBZ/CBNZ/TBB/TBH, BX/BLX and
+# every PC-writing load, and `IT` blocks. It reads the decoder the interpreter
+# and the disassembler read, so there is one description of the instruction
+# set and not a second.
+#
+# Every access a block makes, every fault it takes and every interworking
+# branch it ends on is the interpreter's own code, called where the
+# interpreter calls it -- so `CCR`, the MPU, bit-banding, the private
+# peripheral bus, device stalls and the idle tracker's hooks are exact by
+# construction rather than by a second implementation. Deliberately **not**
+# here, each ending the block in front of the instruction and handing it to
+# the interpreter, which stays the oracle (CLAUDE.md, "CPU cores"): MSR/MRS,
+# CPS, WFI/WFE/SEV, SVC, BKPT, UDF, the barriers, the exclusives, LDRT/STRT,
+# the coprocessor and floating-point instructions, and the DSP extension; and
+# the cores it will not run blocks for at all -- ARMv6-M, Armv8-M and a
+# Cortex-M7 whose data cache holds lines.
+#
+# `engine = "jit"` and `engine = "jit-host"` on `cpu.arm.v7m` select it and
+# both want `jit` beside this feature, which builds the engine; the
+# interpreter is the default. Needs `cpu-arm-v7m` for the core and `ir` for
+# the block types. Adds no dependencies and is `no_std + alloc`.
+cpu-arm-v7m-lift = ["cpu-arm-v7m", "ir"]
 
 # STM32 peripherals (src/dev/stm32): a GPIO port and a USART, as separate
 # classes a `.machine` file places at the addresses its reference manual gives

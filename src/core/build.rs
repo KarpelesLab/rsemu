@@ -156,6 +156,7 @@ features! {
     "cpu-arm-v7m-fp",
     "cpu-arm-v8m",
     "cpu-arm-v6m",
+    "cpu-arm-v7m-lift",
     "dev-stm32",
     "dev-stm32-dma",
     "dev-stm32-dma2d",
