@@ -17,6 +17,7 @@
 //! | [`gpio`] | `esp32.gpio` | GPIO: pins as wires both ways, the output and enable latches, pin interrupts, the matrix's select registers |
 //! | [`intmatrix`] | `esp32s3.intmatrix` | the interrupt matrix: peripheral sources routed to each core's 32 interrupt inputs (the ESP32's lives in [`dport`]) |
 //! | [`rng`] | `esp32.rng` | the random number register, a seeded stream |
+//! | [`rtc`] | `esp32.rtc-cntl` | RTC_CNTL: reset reasons, software resets and stalls, the RTC watchdog and timer, retention registers, a minimal sleep |
 //! | [`rsa`] | `esp32.rsa` | the RSA accelerator: Montgomery modular exponentiation and multiplication, big-number multiplication |
 //! | [`sha`] | `esp32.sha` | the SHA accelerator: SHA-1, SHA-2 and (S3) SHA-512/t, one block per start, the chaining state hidden (ESP32) or in registers (S3) |
 //! | [`system`] | `esp32s3.system` | the ESP32-S3's SYSTEM: core 1's control, the cross-core interrupts, clock and reset enables |
@@ -56,6 +57,7 @@ pub mod gpio;
 pub mod intmatrix;
 pub mod rng;
 pub mod rsa;
+pub mod rtc;
 pub mod sha;
 pub mod system;
 pub mod timg;
@@ -412,6 +414,7 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     gpio::register(registry)?;
     intmatrix::register(registry)?;
     rng::register(registry)?;
+    rtc::register(registry)?;
     rsa::register(registry)?;
     sha::register(registry)?;
     system::register(registry)?;
@@ -432,6 +435,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     gpio::bind(bindings)?;
     intmatrix::bind(bindings)?;
     rng::bind(bindings)?;
+    rtc::bind(bindings)?;
     rsa::bind(bindings)?;
     sha::bind(bindings)?;
     system::bind(bindings)?;
@@ -450,6 +454,7 @@ pub fn schemas() -> Vec<ClassSchema> {
         gpio::schema(),
         intmatrix::schema(),
         rng::schema(),
+        rtc::schema(),
         rsa::schema(),
         sha::schema(),
         system::schema(),
