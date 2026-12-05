@@ -20,6 +20,7 @@
 //! | [`pwm`] | `bcm2835.pwm` | the PWM block's registers and FIFO, and its DMA request |
 //! | [`dma`] | `bcm2835.dma` | the DMA controller: sixteen channels walking control-block chains in bus addresses, paced by the peripherals' DREQ lines |
 //! | [`emmc`] | `bcm2835.emmc` | the EMMC (Arasan SDHCI) SD host: command engine, PIO data port, DMA request, driving a `sd.card` |
+//! | [`mbox`] | `bcm2835.mbox` | the ARM/VideoCore mailbox, and a behavioural model of the firmware's property interface and framebuffer |
 //! | [`pm`] | `bcm2835.pm` | the power manager's watchdog, which resets the board, and the reset status it keeps |
 //! | [`cm`] | `bcm2835.cm` | the clock manager: password-guarded control/divisor registers with the BUSY handshake |
 //! | [`rng`] | `bcm2835.rng` | the hardware RNG: a seeded, reproducible stream |
@@ -45,6 +46,7 @@ pub mod dma;
 pub mod emmc;
 pub mod gpio;
 pub mod intc;
+pub mod mbox;
 pub mod pm;
 pub mod pwm;
 pub mod rng;
@@ -59,6 +61,7 @@ pub use dma::Dma;
 pub use emmc::Emmc;
 pub use gpio::Gpio;
 pub use intc::Intc;
+pub use mbox::Mbox;
 pub use pm::Pm;
 pub use pwm::Pwm;
 pub use rng::Rng;
@@ -79,6 +82,7 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     emmc::register(registry)?;
     gpio::register(registry)?;
     intc::register(registry)?;
+    mbox::register(registry)?;
     pm::register(registry)?;
     pwm::register(registry)?;
     rng::register(registry)?;
@@ -100,6 +104,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     emmc::bind(bindings)?;
     gpio::bind(bindings)?;
     intc::bind(bindings)?;
+    mbox::bind(bindings)?;
     pm::bind(bindings)?;
     pwm::bind(bindings)?;
     rng::bind(bindings)?;
@@ -119,6 +124,7 @@ pub fn schemas() -> Vec<ClassSchema> {
         emmc::schema(),
         gpio::schema(),
         intc::schema(),
+        mbox::schema(),
         pm::schema(),
         pwm::schema(),
         rng::schema(),
