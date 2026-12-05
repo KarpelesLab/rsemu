@@ -10,7 +10,9 @@
 use super::*;
 use crate::core::props::Value;
 use crate::core::registry::Registry;
-use crate::core::space::{AccessPurpose, Mapping, Perms, RamStore, RequesterId};
+use crate::core::space::{
+    AccessCache, AccessPurpose, Mapping, MonitorSlot, Perms, RamStore, ReadCache, RequesterId,
+};
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 use crate::core::sync::{AtomicU32, Ordering};
 use crate::core::wire::{Wire, WireIdAllocator};
@@ -92,7 +94,7 @@ impl Rig {
         }
         fw.attach_bus(&mem);
 
-        let cpu = Arc::new(AddressSpace::new("cpubus", 32));
+        let cpu = AddressSpace::new("cpubus", 32).into_shared();
         {
             let mut topo = cpu.topology();
             topo.map_with(
@@ -102,7 +104,7 @@ impl Rig {
             .expect("the filter covers everything the core can address");
         }
 
-        let dma = Arc::new(AddressSpace::new("dmabus", 32));
+        let dma = AddressSpace::new("dmabus", 32).into_shared();
         {
             let mut topo = dma.topology();
             topo.map_with(
@@ -1357,4 +1359,238 @@ fn the_filter_answers_for_steady_reads_and_plain_writes_it_lets_through() {
     assert!(steady(SRAM) && steady(NVDS));
     assert!(!rig.cpu.steady_fetch(SRAM, Width::U16));
     assert!(rig.fw.is_open());
+}
+
+// ---------------------------------------------------------------------------
+// The pass-through
+// ---------------------------------------------------------------------------
+
+/// A core's and a master's own ways to memory, as `cpu-arm-v7m` keeps them:
+/// what the pass-through is for, since only a cache skips the filter.
+#[derive(Default)]
+struct Caches {
+    data: AccessCache,
+    code: AccessCache,
+    pages: ReadCache,
+    dma: AccessCache,
+}
+
+/// [`step`], with every access the walk makes through `caches` — so wherever
+/// the firewall publishes a range clear, through the memory behind it and
+/// not through the filter. Fetches go through the page cache or an access
+/// cache by turns, as the core's two paths do.
+fn step_cached(
+    rig: &Rig,
+    caches: &mut Caches,
+    op: u64,
+    at: u64,
+    len: u64,
+    value: u32,
+) -> MemResult<u64> {
+    let width = if len == 2 { Width::U16 } else { Width::U32 };
+    let fetch = MemAttrs {
+        purpose: AccessPurpose::FETCH,
+        ..MemAttrs::DEFAULT
+    };
+    let fetch_at = |caches: &mut Caches, at: u64, width: Width| {
+        if value & 1 == 0 {
+            caches.pages.read(&rig.cpu, at, width, fetch)
+        } else {
+            caches.code.fetch(&rig.cpu, at, width, fetch)
+        }
+    };
+    match op {
+        0..=39 => fetch_at(caches, at, width),
+        40..=59 => caches.data.load(&rig.cpu, at, width, MemAttrs::DEFAULT),
+        60..=69 => caches
+            .data
+            .write(&rig.cpu, at, width, u64::from(value), MemAttrs::DEFAULT)
+            .map(|()| 0),
+        70..=79 => caches.dma.read(&rig.dma, at, width, MemAttrs::DEFAULT),
+        80..=83 => {
+            let second = fetch_at(caches, GATE, Width::U32);
+            let third = fetch_at(caches, GATE_3RD, Width::U32);
+            second.and(third)
+        }
+        84..=87 => caches
+            .data
+            .write(
+                &rig.cpu,
+                FW + 0x20,
+                Width::U32,
+                u64::from(value & CR_MASK),
+                MemAttrs::DEFAULT,
+            )
+            .map(|()| 0),
+        _ => step(rig, op, at, len, value),
+    }
+}
+
+#[test]
+fn the_pass_through_decides_exactly_what_the_filter_does() {
+    // The transparency is derived state, and the contract is that skipping
+    // the filter where it publishes a range clear is unobservable. So a rig
+    // whose accesses go through caches — which take the memory behind the
+    // filter wherever it is clear — and a rig with no fast path and nothing
+    // published, handed the same walk, must answer the same, pulse reset the
+    // same number of times, stand in the same state after every step, and
+    // hold the same bytes at the end.
+    let fast = Rig::new();
+    let slow = Rig::new();
+    slow.fw.shared.fast.off.store(true, Ordering::Relaxed);
+    slow.fw.shared.publish(&slow.fw.shared.state.lock());
+    assert!(slow.fw.shared.cpu_clear.clear().is_empty());
+    for rig in [&fast, &slow] {
+        rig.arm();
+    }
+    let mut caches = Caches::default();
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        seed >> 33
+    };
+    let (mut clear, mut open) = (0u32, 0u32);
+    for n in 0..40_000 {
+        let op = next() % 100;
+        let at = PROBES[(next() % PROBES.len() as u64) as usize];
+        let len = if next() % 2 == 0 { 2 } else { 4 };
+        let value = next() as u32;
+        let state = *fast.fw.shared.state.lock();
+        let need = match op {
+            0..=39 => Perms::EXEC,
+            40..=59 => Perms::READ,
+            60..=69 => Perms::WRITE,
+            _ => Perms::NONE,
+        };
+        if !need.is_none() && fast.fw.shared.cpu_clear.grants(at, len).contains(need) {
+            clear += 1;
+        }
+        let a = step_cached(&fast, &mut caches, op, at, len, value);
+        let b = step(&slow, op, at, len, value);
+        assert_eq!(a, b, "step {n}: op {op} at {at:#x}/{len}, from {state:?}");
+        assert_eq!(fast.resets(), slow.resets(), "step {n}: reset pulses");
+        let after_fast = *fast.fw.shared.state.lock();
+        let after_slow = *slow.fw.shared.state.lock();
+        assert_eq!(
+            after_fast, after_slow,
+            "step {n}: op {op} at {at:#x}/{len}, from {state:?}"
+        );
+        if fast.fw.is_open() {
+            open += 1;
+        }
+    }
+    for at in PROBES {
+        let word = |rig: &Rig| rig.mem.read(*at & !3, Width::U32, MemAttrs::DEBUG);
+        assert_eq!(word(&fast), word(&slow), "the bytes at {at:#x}");
+    }
+    // Not vacuous: a good share of the walk was clear, and it reached the open
+    // state and pulsed reset along the way.
+    assert!(clear > 4_000, "only {clear} accesses were clear");
+    assert!(open > 100, "open after only {open} steps");
+    assert!(fast.resets() > 100, "{} resets", fast.resets());
+}
+
+#[test]
+fn a_cache_reaches_the_memory_behind_the_filter_where_it_is_clear() {
+    let rig = Rig::new();
+    let span = |addr, need| rig.cpu.direct_span(addr, 4, need).is_some();
+    // Disabled: everything, the segments included.
+    assert!(span(OUTSIDE, Perms::EXEC) && span(CODE, Perms::EXEC) && span(SRAM, Perms::READ));
+    // The firewall's own registers are a device, filter or no filter.
+    assert!(!span(FW, Perms::READ));
+    rig.arm();
+    assert!(span(OUTSIDE, Perms::EXEC) && span(SRAM, Perms::READ));
+    for inside in [CODE, GATE, INSIDE_CODE, NVDS, VDS] {
+        assert!(!span(inside, Perms::READ), "{inside:#x}");
+        assert!(!span(inside, Perms::EXEC), "{inside:#x}");
+    }
+    // Half way through the gate, no fetch is clear anywhere.
+    assert!(rig.fetch(GATE).is_ok());
+    assert!(!span(OUTSIDE, Perms::EXEC));
+    assert!(span(SRAM, Perms::READ));
+    // Open: data anywhere, a fetch only inside the protected code.
+    assert!(rig.fetch(GATE_3RD).is_ok());
+    assert!(span(NVDS, Perms::READ) && span(INSIDE_CODE, Perms::EXEC));
+    assert!(!span(OUTSIDE, Perms::EXEC));
+    // A master is fenced out of every segment in every state.
+    let dma = |addr| rig.dma.direct_span(addr, 4, Perms::READ).is_some();
+    assert!(dma(SRAM) && !dma(CODE) && !dma(VDS));
+    // And a reset takes it all back to disabled.
+    Device::reset(rig.fw.as_ref(), ResetKind::Cold);
+    assert!(span(CODE, Perms::EXEC) && dma(CODE));
+    // The caches really do go round the filter: with its forwarding cut,
+    // the filter refuses, and a cache that has the memory still reads it.
+    let mut data = AccessCache::new();
+    let mut pages = ReadCache::new();
+    let fetch = MemAttrs {
+        purpose: AccessPurpose::FETCH,
+        ..MemAttrs::DEFAULT
+    };
+    assert!(
+        data.load(&rig.cpu, SRAM, Width::U32, MemAttrs::DEFAULT)
+            .is_ok()
+    );
+    assert!(pages.read(&rig.cpu, OUTSIDE, Width::U16, fetch).is_ok());
+    *rig.fw.shared.downstream.lock() = None;
+    assert!(rig.cpu.read(SRAM, Width::U32, MemAttrs::DEFAULT).is_err());
+    assert!(
+        data.load(&rig.cpu, SRAM, Width::U32, MemAttrs::DEFAULT)
+            .is_ok()
+    );
+    assert!(
+        data.load(&rig.cpu, CODE, Width::U32, MemAttrs::DEFAULT)
+            .is_ok()
+    );
+    assert!(pages.read(&rig.cpu, OUTSIDE, Width::U16, fetch).is_ok());
+}
+
+#[test]
+fn a_kept_span_goes_stale_when_the_firewall_or_the_memory_moves() {
+    let rig = Rig::new();
+    let mut data = AccessCache::new();
+    rig.poke(SRAM, 0x1234_5678);
+    assert_eq!(
+        data.load(&rig.cpu, SRAM, Width::U32, MemAttrs::DEFAULT),
+        Ok(0x1234_5678)
+    );
+    let kept = rig.cpu.direct_span(CODE, 4, Perms::EXEC).expect("clear");
+    // Switching the firewall on moves the generation the span was taken at.
+    rig.arm();
+    assert_ne!(kept.generation(), rig.cpu.generation());
+    // Remapping the memory behind the filter does too: the cache now reads
+    // the new store, as the filter would.
+    let other = Arc::new(RamStore::new(0x4000));
+    other.write_u8(0, 0xa5).unwrap();
+    let before = rig.cpu.generation();
+    {
+        let mut topo = rig.mem.topology();
+        topo.map_with(
+            Mapping::new(
+                Arc::new(Region::ram("other", Arc::clone(&other))) as RegionRef,
+                SRAM,
+            )
+            .with_priority(1),
+        )
+        .expect("an overlay");
+    }
+    assert_ne!(rig.cpu.generation(), before);
+    assert_eq!(
+        data.load(&rig.cpu, SRAM, Width::U8, MemAttrs::DEFAULT),
+        Ok(0xa5)
+    );
+    // A store through the cache lands where the filter would put it.
+    data.write(&rig.cpu, SRAM + 4, Width::U32, 7, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(other.read_u8(4), Ok(7));
+    // Once somebody is registered in the memory's monitor, a store goes
+    // round by the filter, whose forwarded write tells it.
+    let before = rig.cpu.generation();
+    let slot = MonitorSlot::new(Arc::clone(&rig.mem), 3).expect("a slot");
+    assert_ne!(rig.cpu.generation(), before);
+    slot.reserve(SRAM + 8);
+    data.write(&rig.cpu, SRAM + 8, Width::U32, 9, MemAttrs::DEFAULT)
+        .unwrap();
+    assert!(!slot.holds(), "the store broke the reservation");
 }

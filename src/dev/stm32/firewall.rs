@@ -219,6 +219,29 @@
 //! construction. An unwired `clken` is clocked, which is the right default for
 //! a board that did not model its RCC.
 //!
+//! # What being in the bus path costs, and where it does not
+//!
+//! A filter is a call on every access, and a core whose space holds nothing
+//! but a device has nothing for its caches to keep: issue #87 measured a core
+//! behind `fw.bus` at about a quarter of the speed of one on `mem`, with the
+//! firewall switched off. Almost none of those judgements has anything to
+//! decide — the firewall is disabled, or the access is nowhere near a segment
+//! — so the filters say so in advance. Each publishes a
+//! [`Transparency`]: the ranges where its verdict would be `Allow` and would
+//! move nothing, for loads, stores and fetches separately (`Shared::clears`
+//! states each case). A core's caches go straight to the memory behind the
+//! filter there, host stores and all, and everything else still reaches the
+//! filter: the segments while the firewall is closed, every fetch outside
+//! the protected code while it is open (one of them is the exit), every fetch
+//! anywhere while a call gate is half walked, and every reset.
+//!
+//! What is published is recomputed under the state lock on every change of
+//! state — a register write, `FWDIS`, the gate, open and closed, a reset, a
+//! snapshot load — before the access that made the change returns, and a
+//! change bumps the generation of the spaces the filter is mapped in. That
+//! is the contract `core::space` states for a filter; it is derived state,
+//! and never serialized.
+//!
 //! # What is not modelled
 //!
 //! * **`FW_CR`'s own access rule.** RM0351 §4.3.5: while `NVDSL` is non-zero
@@ -254,7 +277,8 @@ use crate::core::error::{Error, Result};
 use crate::core::idle::StoreKind;
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{
-    AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region, RegionRef,
+    AccessConstraints, AddressSpace, Clear, MemAttrs, MemOps, MemResult, Perms, Region, RegionRef,
+    Transparency,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU8, AtomicU64, LockRank, Mutex, Ordering};
@@ -427,6 +451,8 @@ struct Shared {
     sram_base: u64,
     /// `FW_VDSSA`/`FW_VDSL`'s writable bits, from `vds-bits`.
     vds_mask: u32,
+    /// How much address space the two filters cover.
+    bus_size: u64,
     /// The memory map the filter forwards to, once bound.
     ///
     /// Cloned out and the lock released before the forwarded access: that
@@ -467,6 +493,19 @@ struct Shared {
     /// set was a tenth of the run. Written under the state lock by
     /// [`Shared::publish`]; derived, so not serialized.
     fast: Fast,
+    /// What the processor's filter lets through without being asked
+    /// ([`Transparency`]): the ranges where [`Shared::judge`] would say
+    /// `Allow` and move nothing, for each kind of access. Published by
+    /// [`Shared::publish`] beside [`Fast`], from the same state, so it is
+    /// derived and not serialized either.
+    ///
+    /// `Fast` spares a filtered access the state lock; this spares the
+    /// access the filter, and with it the second walk of `mem`. A core whose
+    /// space is nothing but `fw.bus` keeps its fetch and data caches on the
+    /// memory behind it wherever the firewall has nothing to say.
+    cpu_clear: Arc<Transparency>,
+    /// The same for a bus master's filter, judged by [`Shared::judge_master`].
+    dma_clear: Arc<Transparency>,
 }
 
 // ---------------------------------------------------------------------------
@@ -639,6 +678,100 @@ impl Shared {
             fast.segments[k][1].store(end, Ordering::Relaxed);
         }
         fast.mode.store(mode, Ordering::Release);
+        let (cpu, dma) = self.clears(state);
+        self.cpu_clear.publish(cpu);
+        self.dma_clear.publish(dma);
+    }
+
+    /// The ranges each filter lets through unjudged in `state`: what
+    /// [`Shared::cpu_clear`] and [`Shared::dma_clear`] publish.
+    ///
+    /// The segments' edges cut the filtered range into runs that each lie
+    /// wholly inside the same segments, so within a run every access is
+    /// judged alike, and one address — the run's first — stands for all of
+    /// it. Each run is asked of [`Shared::cpu_clear_at`] and
+    /// [`Shared::dma_clear_at`], which state Table 18 in the terms of a
+    /// clear range, and runs that answer alike are merged.
+    fn clears(&self, state: &State) -> (Vec<Clear>, Vec<Clear>) {
+        #[cfg(test)]
+        if self.fast.off.load(Ordering::Relaxed) {
+            return (Vec::new(), Vec::new());
+        }
+        let mut edges = alloc::vec![0, self.bus_size];
+        for (start, len) in [self.code(state), self.nvds(state), self.vds(state)] {
+            if len != 0 {
+                edges.push(start.min(self.bus_size));
+                edges.push(start.saturating_add(len).min(self.bus_size));
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        let (mut cpu, mut dma): (Vec<Clear>, Vec<Clear>) = (Vec::new(), Vec::new());
+        for run in edges.windows(2) {
+            let (start, len) = (run[0], run[1] - run[0]);
+            let segment = self.segment_of(state, start, 1);
+            for (list, perms) in [
+                (&mut cpu, Shared::cpu_clear_at(state, segment)),
+                (&mut dma, Shared::dma_clear_at(state, segment)),
+            ] {
+                if perms.is_none() {
+                    continue;
+                }
+                match list.last_mut() {
+                    Some(last)
+                        if last.perms == perms && last.start.saturating_add(last.len) == start =>
+                    {
+                        last.len += len;
+                    }
+                    _ => list.push(Clear::new(start, len, perms)),
+                }
+            }
+        }
+        (cpu, dma)
+    }
+
+    /// Which processor accesses to an address in `segment` pass unjudged in
+    /// `state`: those [`Shared::judge_locked`] allows with the state left as
+    /// it found it, for every address of the run.
+    ///
+    /// * **Disabled**: everything, before anything is looked at.
+    /// * **Open**: every data access ("open, and either a data access … or a
+    ///   fetch that has not left"), and a fetch inside the protected code —
+    ///   the code segment, and the volatile one while it is executable and
+    ///   unshared. A fetch anywhere else is the one that leaves.
+    /// * **Closed, no gate half walked**: anything outside every segment, and
+    ///   anything in a shared volatile segment ("Read/write/execute accesses
+    ///   allowed if VDS = 1", Table 18). A fetch there runs the gate sequence
+    ///   and stores `Gate::Idle` over `Gate::Idle`: the gate words are inside
+    ///   the code segment or an unshared volatile segment, never here.
+    /// * **Closed, half way through a gate**: the same data accesses, and no
+    ///   fetch — any fetch but the gate's own word throws the sequence away.
+    fn cpu_clear_at(state: &State, segment: Segment) -> Perms {
+        let shared_vds = segment == Segment::Vds && state.cr & CR_VDS != 0;
+        if state.disabled {
+            Perms::RWX
+        } else if state.open {
+            let inside = segment == Segment::Code
+                || (segment == Segment::Vds && Shared::vds_is_protected_code(state));
+            if inside { Perms::RWX } else { Perms::RW }
+        } else if segment != Segment::Unprotected && !shared_vds {
+            Perms::NONE
+        } else if state.gate == Gate::Idle {
+            Perms::RWX
+        } else {
+            Perms::RW
+        }
+    }
+
+    /// Which master accesses to an address in `segment` pass unjudged:
+    /// everything while disabled, and everything outside every segment
+    /// otherwise — "whatever the Firewall state" (§4.3.4).
+    fn dma_clear_at(state: &State, segment: Segment) -> Perms {
+        if state.disabled || segment == Segment::Unprotected {
+            Perms::RWX
+        } else {
+            Perms::NONE
+        }
     }
 
     /// Whether the register block has a clock.
@@ -1129,6 +1262,17 @@ impl MemOps for Filter {
         AccessConstraints::ANY
     }
 
+    /// The filter forwards every access it allows to `mem` at the offset it
+    /// was given, unchanged, and publishes what it allows unjudged
+    /// ([`Shared::clears`]) under the state lock, before the access or call
+    /// that changed the state returns — which is the contract.
+    fn transparency(&self) -> Option<Arc<Transparency>> {
+        Some(Arc::clone(match self.master {
+            Master::Cpu => &self.shared.cpu_clear,
+            Master::Dma => &self.shared.dma_clear,
+        }))
+    }
+
     // The three idle-tracking questions (`core::idle`) are each two: whether
     // the firewall lets the access through with no effect of its own
     // (`Shared::passes`), and whether the memory behind it answers as the
@@ -1239,11 +1383,17 @@ impl Firewall {
             flash_base,
             sram_base,
             vds_mask: vds_mask(vds_bits.clamp(17, 18)),
+            bus_size,
             downstream: Mutex::with_rank(LockRank::LEAF, None),
             reset_out: Mutex::with_rank(LockRank::WIRE, None),
             clken_wired: AtomicBool::new(false),
             fast: Fast::new(),
+            cpu_clear: Arc::new(Transparency::new()),
+            dma_clear: Arc::new(Transparency::new()),
         });
+        // `State::default`'s answer — disabled, everything clear — published
+        // before any space can map the filters.
+        shared.publish(&shared.state.lock());
         let regs = Arc::new(Region::io(
             "firewall",
             REGISTER_BYTES,
@@ -1286,6 +1436,8 @@ impl Firewall {
     /// everything behind the filter. See the `downstream` field on `Shared`.
     pub fn attach_bus(&self, space: &Arc<AddressSpace>) {
         *self.shared.downstream.lock() = Some(Arc::downgrade(space));
+        self.shared.cpu_clear.attach(space);
+        self.shared.dma_clear.attach(space);
     }
 
     /// Whether `SYSCFG_CFGR1.FWDIS` still has the firewall switched off.
