@@ -1,0 +1,128 @@
+# `raspi0` — a Raspberry Pi Zero, for SeedSigner
+
+Consumed by [`machines/raspi0.machine`](../../machines/raspi0.machine),
+[`src/dev/bcm2835`](../../src/dev/bcm2835) and
+[`tests/raspi0_board.rs`](../../tests/raspi0_board.rs). The core is
+[`cpu.arm`](../../src/cpu/arm/aprofile) configured as an ARM1176JZF-S.
+
+## Why the board exists
+
+[SeedSigner](https://seedsigner.com) (MIT) is a Bitcoin signing device built
+from a Raspberry Pi Zero, a Waveshare 1.3″ ST7789 HAT with a joystick and three
+keys, and a camera. Its `pi0` SeedSigner OS image is an SD card: a FAT
+partition holding the Raspberry Pi firmware, `config.txt`, `cmdline.txt`, the
+bcm2708 device trees and a Linux `zImage` with the whole root filesystem in its
+initramfs. This board is what that card is put into (issue #146).
+
+## The core
+
+`cpu = "arm1176jzf-s"`: ARMv6KZ — the media instructions and the v6K
+exclusives, the Security Extensions, a VFPv2 unit — and no Thumb-2. Its CP15 is
+the ARMv7 register file configured as the part
+([`cp15v7.rs`](../../src/cpu/arm/aprofile/cp15v7.rs), "The ARM1176JZF-S"):
+both VMSAv6 page-table formats (`SCTLR.XP`), `SCTLR.U` unaligned access, the
+FCSE, CP15 wait-for-interrupt (the part's `WFI` instruction is a `NOP`), the
+ARMv6 cache and TLB operations, and a c15 performance monitor whose cycle
+counter counts. TrustZone is Secure-only: the firmware enters the kernel in
+the Secure state and nothing on this board executes `SMC`.
+
+## The memory map
+
+| ARM physical | Bus | Block | Class |
+| --- | --- | --- | --- |
+| `0x00000000` | `0x40000000`/`0xc0000000` aliases | SDRAM, 512 MiB, the top `gpu-mem` the VideoCore's | `ram` |
+| `0x20003000` | `0x7e003000` | System Timer | `bcm2835.systimer` |
+| `0x20007000` | `0x7e007000` | DMA channels 0–14 (channel 15 at `0x20e05000`) | `bcm2835.dma` |
+| `0x2000b200` | `0x7e00b200` | interrupt controller | `bcm2835.intc` |
+| `0x2000b400` | `0x7e00b400` | ARM Timer | `bcm2835.armtimer` |
+| `0x2000b880` | `0x7e00b880` | mailbox, with the VideoCore model behind it | `bcm2835.mbox` |
+| `0x20100000` | `0x7e100000` | power manager / watchdog | `bcm2835.pm` |
+| `0x20101000` | `0x7e101000` | clock manager | `bcm2835.cm` |
+| `0x20104000` | `0x7e104000` | RNG | `bcm2835.rng` |
+| `0x20200000` | `0x7e200000` | GPIO | `bcm2835.gpio` |
+| `0x20201000` | `0x7e201000` | PL011 (`console`) | `uart.pl011` |
+| `0x20204000` | `0x7e204000` | SPI0 (bus `spi0`) | `bcm2835.spi` |
+| `0x20205000`, `0x20804000`, `0x20805000` | | BSC0–2 (buses `i2c0`–`i2c2`) | `bcm2835.bsc` |
+| `0x2020c000` | `0x7e20c000` | PWM | `bcm2835.pwm` |
+| `0x20215000` | `0x7e215000` | AUX: mini UART (`serial1`), SPI1, SPI2 | `bcm2835.aux` |
+| `0x20300000` | `0x7e300000` | EMMC (Arasan SDHCI), the card in `sd0` | `bcm2835.emmc` |
+
+Placeholders (storage that reads back, labelled in the machine file): the SD
+host controller at `0x20202000` that the kernel's tree enables and Broadcom
+does not document, I2S, the thermal sensor, the DWC OTG controller and its
+second window, the VCHIQ doorbells and the power manager's second window.
+
+## How it boots
+
+`bcm2835.boot` ([`boot.rs`](../../src/dev/bcm2835/boot.rs)) stands in for
+`bootcode.bin` and `start.elf`, which are VideoCore programs. It reads the
+card's first FAT partition ([`fat.rs`](../../src/dev/bcm2835/fat.rs)) as the
+firmware does — `config.txt`, then the kernel (`kernel=`, at
+`kernel_address`, `0x8000` by default), the device tree (`device_tree=` or
+the board's `bcm2708-rpi-zero.dtb`), `cmdline.txt` and an `initramfs` — edits
+the tree the way the firmware's public documentation says it does
+(`dtparam=` through `__overrides__`, `/memory`, `/chosen/bootargs`,
+`/system`), and leaves a stub at the reset vector that enters the kernel with
+`r0 = 0`, `r1 = 0xc42`, `r2` = the tree. Without a tree it builds ATAGs.
+`dtoverlay=` is reported and not applied. `--media kernel=...` replaces the
+card's kernel, which is how a bare-metal program runs.
+
+```text
+  rsemu run raspi0 --drive sd=seedsigner_os.0.8.7.pi0.img \
+      -p cmdline-extra="console=ttyAMA0,115200" --console console
+```
+
+## The VideoCore
+
+The firmware's other half — the property interface the kernel and userland
+ask for clocks, power, memory, the board's identity and a framebuffer — is a
+behavioural model in [`mbox.rs`](../../src/dev/bcm2835/mbox.rs), written from
+the firmware wiki's public description of the tags. The framebuffer it
+allocates in the VideoCore's share of SDRAM is scanned out to the host display
+([`host/display/bcm2835.rs`](../../src/host/display/bcm2835.rs)).
+
+## What runs
+
+The bare-metal program in [`tests/raspi0`](../../tests/raspi0) runs to the end:
+the PL011, three system-timer interrupts taken from CP15 wait-for-interrupt,
+GPIO 47, a mailbox framebuffer drawn and hashed through the scanout, and an SD
+sector read through the EMMC; and the board snapshots mid-run and resumes to
+the same state hash.
+
+The SeedSigner OS 0.8.7 `pi0` card boots: the hand-off reads its
+`config.txt` (`kernel=zImage`, `dtparam=spi=on`), the 28 MB `zImage`
+decompresses itself, and Linux 5.15.92 reaches `Run /init as init process`
+— the SeedSigner application's Python starting — about 4.5 virtual seconds in,
+some 45 host seconds on a release build (`tests/raspi0_board.rs`,
+`seedsigner_os_boots_linux_to_userspace`, behind `RSEMU_RASPI0_IMAGE`; the
+image is fetched by `scripts/fetch-testdata.sh seedsigner`). Along the way the
+kernel identifies the core (`ARMv6-compatible processor [410fb767] revision
+7`, the VFP11, six breakpoint registers through CP14), takes its clocksource
+and tick from the system timer, talks to the firmware model through the
+mailbox, locks the clock manager's PLLs, registers the RNG and SPI0.
+
+That kernel is built with **no serial driver** — neither the PL011 nor the
+mini UART — so it prints nothing on any port, and the test reads its log ring
+out of guest memory instead. Expected noise in that log: `bcm2708_fb` asks for
+a display count the firmware wiki does not document; `vchiq` finds no
+VideoCore to talk to; the SD host placeholder divides by a zero clock and
+times out its commands (the root filesystem is the initramfs, so nothing waits
+on it).
+
+Learnt by running the image, black-box: the clock manager's PLL lock word at
+`0x20101114`, which the kernel polls and Broadcom does not document, and the
+ARM1176's unified-cache no-ops (`c7, c15, 0`) and CP14 debug ID, which the
+kernel touches before it has a console.
+
+## What is left
+
+- The SeedSigner HAT: the ST7789 on SPI0 (`dev-st77xx` exists) and the
+  joystick and keys on GPIO, as a `seedsigner` machine file over this one.
+- The camera: CSI/Unicam and the ISP are reachable only through VCHIQ/MMAL,
+  which would be a named high-level boundary; the camera sensors themselves are
+  #137's.
+- The SD host controller (`sdhost`), which the stock tree prefers over the
+  EMMC for the card, and USB (the Pi's DWC OTG runs in DMA mode, which the
+  STM32-shaped `usb.dwc2` does not).
+- `dtoverlay=`.
+- HDMI, composite, audio, VCHIQ.

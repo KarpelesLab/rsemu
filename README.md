@@ -49,13 +49,14 @@ Early, but it runs things. A machine is a `.machine` file under
 | PC | `pc-at`, `pc64`, `q35`, `q35-linux`, `q35-uefi` | FreeDOS on `pc-at`; Linux on `q35-linux`, also SMP |
 | RISC-V and AArch64 | `riscv-virt`, `arm64-virt` (and `-smp`) | boot Linux, single and dual processor |
 | ARM embedded | `stm32f205`, `stm32f407`, `stm32f427`, `stm32f469`, `stm32l476`, `stm32l496`, `stm32l4s5`, `stm32c011`, `stm32h743`, `stm32h753`, `stm32u575`, `stm32u585`, `stm32u585-tz`, `stm32wb55`, `stm32wb35`, `nrf52832`, `nrf52840`, `rp2350a`, `arm926` | run vendor HAL firmware; the WB boards include a model of the BLE coprocessor; `rp2350a` boots Raspberry Pi's own mask ROM into pico-sdk firmware |
+| Raspberry Pi | `raspi0` | a Pi Zero (BCM2835, ARM1176JZF-S): the SeedSigner OS card boots Linux to its init process |
 
 Plus a set of small synthetic boards that give one subsystem somewhere to run
 (`nvme-mini`, `xhci-mini`, `usb-mini`, …).
 
 CPU cores: MOS 6502/65C02, WDC 65C816, Zilog Z80, Sharp SM83, Sony SPC700,
 Intel x86 (8086 to x86-64), Motorola 680x0 with the 68881/68882, MIPS R3000A,
-SuperH SH-4A, RISC-V RV64GC, and ARM (ARMv5TE to ARMv7-A, ARMv6-M/v7-M/v8-M,
+SuperH SH-4A, RISC-V RV64GC, and ARM (ARMv5TE, ARMv6KZ and ARMv7-A, ARMv6-M/v7-M/v8-M,
 AArch64). Each ships with a conformance suite and a known-failures ledger;
 the measured results are in [`docs/status.md`](docs/status.md).
 

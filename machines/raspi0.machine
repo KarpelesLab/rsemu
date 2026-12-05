@@ -1,0 +1,220 @@
+# raspi0 - a Raspberry Pi Zero: Broadcom BCM2835, ARM1176JZF-S, 512 MiB.
+#
+#   rsemu run raspi0 --drive sd=seedsigner_os.0.8.7.pi0.img
+#   rsemu run raspi0 --drive sd=card.img -p cmdline-extra="console=ttyAMA0,115200"
+#   rsemu run raspi0 --media kernel=kernel.img          (bare metal, no card)
+#
+# The machine SeedSigner runs on. The SoC's peripherals are at ARM physical
+# 0x20000000 (Broadcom's document gives them at VideoCore bus address
+# 0x7e000000; every map line below is the bus address minus 0x5e000000), and
+# SDRAM is at 0, its top `gpu-mem` the VideoCore's.
+#
+# ---------------------------------------------------------------------------
+# How it boots
+# ---------------------------------------------------------------------------
+#
+# On the board the ARM is held in reset while the VideoCore runs its boot ROM,
+# bootcode.bin and start.elf off the card. Those are closed VideoCore
+# programs, so `boot` below does instead what they are documented to do for
+# the ARM: read config.txt off the card's FAT partition, load the kernel it
+# names at 0x8000 and the device tree it names (dtparam= applied, /memory,
+# /chosen/bootargs from cmdline.txt and /system filled in), and leave a stub at
+# the reset vector that enters the kernel with r0 = 0, r1 = 0xc42 and r2 = the
+# tree. With `--media kernel=...` the kernel comes from there instead, which
+# is how a bare-metal kernel.img runs with no card at all.
+#
+# ---------------------------------------------------------------------------
+# What is modelled, and what is a placeholder
+# ---------------------------------------------------------------------------
+#
+# Modelled: the core (ARMv6KZ, VFPv2, the VMSAv6 MMU, CP15 wait-for-interrupt,
+# the cycle counter), the interrupt controller, the system timer, the ARM
+# timer, GPIO, the PL011 and the mini UART, SPI0 and the AUX SPIs, the three
+# BSC I2C masters, the DMA engines, the EMMC (SDHCI) with a card, PWM, the
+# watchdog, the clock manager's handshake, the RNG, and the mailbox with a
+# behavioural model of the VideoCore's property interface and the framebuffer
+# it allocates (`--screenshot`, `--vnc`, the window).
+#
+# Placeholders: the blocks the Linux kernel probes and this model does not
+# implement are plain `ram` -- storage that reads back what was written -- each
+# labelled at its map line: the SD host controller the kernel's tree prefers
+# over the EMMC (undocumented by Broadcom), the thermal sensor, the USB OTG
+# controller (whose driver then finds no core ID and gives up), the VCHIQ
+# doorbells and the second power-manager window. An access anywhere else is a
+# bus fault, as on the board; `-p unassigned=read-as-zeros` lets bring-up run
+# through the holes.
+
+machine "raspi0" {
+  # -- clocks ----------------------------------------------------------------
+  #
+  # The core at its Zero rating. The APB/VPU clock is 250 MHz, the ARM timer's
+  # source; the system timer counts at 1 MHz; the firmware sets the UART clock
+  # to 48 MHz. The mailbox model refreshes the framebuffer once a frame, and
+  # the watchdog counts in 16 us ticks.
+  param cpu-hz = 1000000000
+  osc cpuclk  = cpu-hz Hz
+  osc apbclk  = 250000000 Hz
+  osc stclk   = 1000000 Hz
+  osc uartclk = 48000000 Hz
+  osc frame   = 60 Hz
+  osc wdogclk = 65536 Hz
+
+  param unassigned = "fault"
+  param log-unassigned = false
+  space mem { width = 32, unassigned = unassigned, log-unassigned = log-unassigned }
+
+  # -- the core --------------------------------------------------------------
+  param engine = "interp"
+  object cpu "cpu.arm" {
+    clock  = cpuclk
+    space  = mem
+    cpu    = "arm1176jzf-s"
+    engine = engine
+  }
+
+  # -- memory and the firmware's hand-off --------------------------------------
+  #
+  # 512 MiB of SDRAM. `gpu-mem` is the VideoCore's share at the top, and both
+  # the hand-off (/memory in the tree) and the mailbox (its ARM-memory answer)
+  # read it, so they agree. config.txt's gpu_mem is reported, not obeyed.
+  param gpu-mem = 64M
+  param board-revision = 0x900093
+  param serial = 0x00000000c0ffee00
+  param cmdline-extra = ""
+  object sdram "ram" { size = 512M }
+
+  param sd-slot = "sd0"
+  object card "sd.card" { drive = "sd", slot = sd-slot }
+
+  object boot "bcm2835.boot" {
+    space          = mem
+    slot           = sd-slot
+    kernel         = "kernel"
+    ram-size       = 512M
+    gpu-mem        = gpu-mem
+    board-revision = board-revision
+    serial         = serial
+    cmdline-extra  = cmdline-extra
+  }
+
+  # -- the interrupt controller and the timers -------------------------------
+  object intc     "bcm2835.intc"     { }
+  object systimer "bcm2835.systimer" { clock = stclk }
+  object armtimer "bcm2835.armtimer" { clock = apbclk }
+
+  # -- the VideoCore's side --------------------------------------------------
+  object mbox "bcm2835.mbox" {
+    clock          = frame
+    space          = mem
+    ram-size       = 512M
+    gpu-mem        = gpu-mem
+    board-revision = board-revision
+    serial         = serial
+    core-hz        = 250000000
+  }
+  object pm  "bcm2835.pm"  { clock = wdogclk }
+  object cm  "bcm2835.cm"  { }
+  object rng "bcm2835.rng" { }
+
+  # -- GPIO, serial, SPI, I2C, PWM -------------------------------------------
+  object gpio "bcm2835.gpio" { }
+  object uart0 "uart.pl011" { clock = uartclk / 16, port = console, clock-hz = 48000000 }
+  object aux  "bcm2835.aux" { clock = apbclk / 1024, port = "serial1", spi1-bus = "spi1", spi2-bus = "spi2" }
+  object spi0 "bcm2835.spi" { bus = "spi0" }
+  object bsc0 "bcm2835.bsc" { bus = "i2c0" }
+  object bsc1 "bcm2835.bsc" { bus = "i2c1" }
+  object bsc2 "bcm2835.bsc" { bus = "i2c2" }
+  object pwm  "bcm2835.pwm" { }
+
+  # -- DMA and the SD card ---------------------------------------------------
+  object dma  "bcm2835.dma"  { clock = apbclk / 1024, space = mem }
+  object emmc "bcm2835.emmc" { slot = sd-slot }
+
+  # -- placeholders: storage, not models (see the header) ---------------------
+  object sdhost  "ram" { size = 256 }    # 0x20202000: the SD host the kernel's tree enables
+  object thermal "ram" { size = 4K }     # 0x20212000: the thermal sensor
+  object usb     "ram" { size = 64K }    # 0x20980000: the DWC OTG controller
+  object usbmph  "ram" { size = 4K }     # 0x20006000: its second window
+  object vchiq   "ram" { size = 0x40 }   # 0x2000b840: the VCHIQ doorbells
+  object pmasb   "ram" { size = 0x24 }   # 0x2000a000: the power manager's second window
+  object i2s     "ram" { size = 0x24 }   # 0x20203000: PCM/I2S
+
+  # -- the memory map --------------------------------------------------------
+  map mem 0x00000000 size 512M   = sdram
+  map mem 0x20003000 size 0x1c   = systimer
+  map mem 0x20006000 size 4K     = usbmph
+  map mem 0x20007000 size 4K     = dma
+  map mem 0x2000a000 size 0x24   = pmasb
+  map mem 0x2000b200 size 0x28   = intc
+  map mem 0x2000b400 size 0x24   = armtimer
+  map mem 0x2000b840 size 0x40   = vchiq
+  map mem 0x2000b880 size 0x40   = mbox
+  map mem 0x20100000 size 4K     = pm
+  map mem 0x20101000 size 8K     = cm
+  map mem 0x20104000 size 4K     = rng
+  map mem 0x20200000 size 0xb4   = gpio
+  map mem 0x20201000 size 4K     = uart0
+  map mem 0x20202000 size 256    = sdhost
+  map mem 0x20203000 size 0x24   = i2s
+  map mem 0x20204000 size 0x18   = spi0
+  map mem 0x20205000 size 0x20   = bsc0
+  map mem 0x2020c000 size 0x28   = pwm
+  map mem 0x20212000 size 4K     = thermal
+  map mem 0x20215000 size 0x100  = aux
+  map mem 0x20300000 size 0x100  = emmc
+  map mem 0x20804000 size 0x20   = bsc1
+  map mem 0x20805000 size 0x20   = bsc2
+  map mem 0x20980000 size 64K    = usb
+  map mem 0x20e05000 size 0x100  = dma.ch15
+
+  # -- the wires -------------------------------------------------------------
+  #
+  # GPU interrupt numbers from Peripherals §7.5; the DMA channels' and the
+  # rest's from the kernel's own device tree, read as data.
+  wire systimer.m0 -> intc.gpu0
+  wire systimer.m1 -> intc.gpu1
+  wire systimer.m2 -> intc.gpu2
+  wire systimer.m3 -> intc.gpu3
+  wire dma.irq0    -> intc.gpu16
+  wire dma.irq1    -> intc.gpu17
+  wire dma.irq2    -> intc.gpu18
+  wire dma.irq3    -> intc.gpu19
+  wire dma.irq4    -> intc.gpu20
+  wire dma.irq5    -> intc.gpu21
+  wire dma.irq6    -> intc.gpu22
+  wire dma.irq7    -> intc.gpu23
+  wire dma.irq8    -> intc.gpu24
+  wire dma.irq9    -> intc.gpu25
+  wire dma.irq10   -> intc.gpu26
+  # Channels 11 to 14 share one line.
+  object dmashared "wire.or" { inputs = 4 }
+  wire dma.irq11   -> dmashared.in0
+  wire dma.irq12   -> dmashared.in1
+  wire dma.irq13   -> dmashared.in2
+  wire dma.irq14   -> dmashared.in3
+  wire dmashared.out -> intc.gpu27
+  wire aux.irq     -> intc.gpu29
+  wire gpio.irq0   -> intc.gpu49
+  wire gpio.irq1   -> intc.gpu50
+  wire gpio.irq2   -> intc.gpu51
+  wire gpio.irq3   -> intc.gpu52
+  # The three BSC masters share one line too.
+  object bscshared "wire.or" { inputs = 3 }
+  wire bsc0.irq    -> bscshared.in0
+  wire bsc1.irq    -> bscshared.in1
+  wire bsc2.irq    -> bscshared.in2
+  wire bscshared.out -> intc.gpu53
+  wire spi0.irq    -> intc.gpu54
+  wire uart0.irq   -> intc.gpu57
+  wire emmc.irq    -> intc.gpu62
+  wire armtimer.irq -> intc.arm-timer
+  wire mbox.irq    -> intc.mailbox
+  wire intc.irq    -> cpu.irq
+  wire intc.fiq    -> cpu.fiq
+
+  # DMA requests (Peripherals §4.2.1.3's peripheral numbers).
+  wire pwm.dreq     -> dma.dreq5
+  wire spi0.dreq-tx -> dma.dreq6
+  wire spi0.dreq-rx -> dma.dreq7
+  wire emmc.dreq    -> dma.dreq11
+}

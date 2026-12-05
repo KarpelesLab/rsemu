@@ -230,6 +230,7 @@ full = [
     "machine-arm926",
     "machine-alphard-navi",
     "dev-bcm2835",
+    "machine-raspi0",
     "dev-uart-ns16550",
     "dev-rcar",
     "dev-watchdog-pin",
@@ -1791,6 +1792,12 @@ dev-rcar = ["dev-sd-card", "bus-uart", "bus-spi", "bus-i2c"]
 # public boot and mailbox documentation. `no_std + alloc`, no dependencies.
 dev-bcm2835 = ["dev-sd-card", "dev-fdt", "bus-uart", "bus-spi", "bus-i2c"]
 
+# The `raspi0` board (machines/raspi0.machine): a Raspberry Pi Zero -- a
+# BCM2835 with its ARM1176JZF-S (ARMv6KZ, VFPv2, the VMSAv6 MMU), 512 MiB of
+# SDRAM split with the VideoCore, the PL011 and mini UART, and an SD card
+# whose FAT partition the modelled firmware hand-off boots a Linux kernel
+# from, as the SeedSigner OS `pi0` image does. Adds no dependencies.
+machine-raspi0 = ["cpu-arm-aprofile-vfp", "dev-arm", "dev-bcm2835"]
 
 # An external watchdog kicked by a pin (src/dev/watchdog.rs, `watchdog.pin`):
 # the supervisor chip or companion MCU that pulls a SoC's reset when the GPIO

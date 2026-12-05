@@ -230,6 +230,16 @@ readonly BUSYBOX_X86_SHA="6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb85
 # exactly like the RISC-V kernel above: booting it as an emulated guest is
 # ordinary use, committing it here would be redistribution, and its source is
 # off limits (ROADMAP.md 1).
+# The SeedSigner OS image for the Raspberry Pi Zero (the `pi0` build): an MBR
+# card image whose FAT partition holds config.txt, cmdline.txt, the Linux
+# zImage (with its initramfs) and the bcm2708 device trees -- what
+# tests/raspi0_board.rs boots on the `raspi0` board. SeedSigner is MIT; the
+# image also carries the Raspberry Pi firmware blobs and a GPL-2.0 kernel, so
+# it is fetched and run, never committed. Pinned to the 0.8.7 release and its
+# published SHA-256.
+readonly SEEDSIGNER_IMG="https://github.com/SeedSigner/seedsigner/releases/download/0.8.7/seedsigner_os.0.8.7.pi0.img"
+readonly SEEDSIGNER_SHA="67f005c7ace26500a78be3f4d97eaf02d76d018550ec54df011741dde1933ce9"
+
 readonly FREEDOS_ZIP="https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/1.3/official/FD13-FloppyEdition.zip"
 # From upstream's own verify.txt beside the archive. FreeDOS 1.3 is a released
 # version and is not rebuilt, so a mismatch means the wrong file. Fatal.
@@ -845,6 +855,32 @@ freedos_sha() {
 	x86DSK04.img) printf '%s' "$FREEDOS_DSK04_SHA" ;;
 	x86DSK05.img) printf '%s' "$FREEDOS_DSK05_SHA" ;;
 	esac
+}
+
+fetch_seedsigner() {
+	need curl
+	local dest="${DEST_ROOT}/seedsigner"
+	local img="${dest}/seedsigner_os.0.8.7.pi0.img"
+	if [ "$FORCE" = 0 ] && [ -f "$img" ] \
+		&& [ "$(sha256_of "$img")" = "$SEEDSIGNER_SHA" ]; then
+		ok "seedsigner already present and verified"
+	else
+		mkdir -p "$dest"
+		note "  downloading seedsigner_os.0.8.7.pi0.img (50 MiB) ..."
+		download "$SEEDSIGNER_IMG" "$img"
+		verify "$img" "$SEEDSIGNER_SHA" fatal
+		ok "seedsigner: $(wc -c <"$img" | tr -d ' ') bytes"
+	fi
+	write_notice "$dest" "SeedSigner OS 0.8.7 for the Raspberry Pi Zero (pi0)
+from https://github.com/SeedSigner/seedsigner/releases/tag/0.8.7
+
+Licence: SeedSigner is MIT; the image also carries the Raspberry Pi firmware
+(its own terms) and a GPL-2.0 Linux kernel. FETCH AND RUN ONLY -- do not commit
+this image. Booting it as an emulated guest is ordinary use; no source in it was
+read (ROADMAP.md 1).
+
+  RSEMU_RASPI0_IMAGE=${img} \\
+    cargo test --release --features machine-raspi0 --test raspi0_board seedsigner"
 }
 
 fetch_freedos() {
@@ -3543,6 +3579,8 @@ Suites:
   sms            ZEXALL-SMS, the Z80 exerciser  (GPL-2.0, FETCH-ONLY)
   wozmon         the Apple 1 monitor           (licence unclear, BRING YOUR OWN)
   freedos        FreeDOS 1.3 boot diskette      (GPL-2.0, FETCH-ONLY)
+  seedsigner     SeedSigner OS pi0 SD image     (MIT + firmware + GPL-2.0 kernel,
+                 FETCH-ONLY; 50 MB, so --all leaves it out)
   opensbi        RISC-V firmware for riscv-virt (BSD-2-Clause, redistributable)
   a64-tests      the AArch64 suite this repository BUILDS rather than
                  fetches -- nothing is downloaded and nothing is committed.
@@ -3664,7 +3702,7 @@ list_present() {
 	fi
 	local suite
 	for suite in sst-65x02 sst-65816 sst-spc700 mips-r3000 nestest accuracycoin gb-blargg gb-mooneye \
-		sms-zexall apple1 riscv riscv-arch-test a64-tests arm64 freedos x86 stm32u5-hal stm32wb-ble rp2350; do
+		sms-zexall apple1 riscv riscv-arch-test a64-tests arm64 freedos seedsigner x86 stm32u5-hal stm32wb-ble rp2350; do
 		if [ -d "${DEST_ROOT}/${suite}" ]; then
 			printf '  %-14s %s\n' "$suite" \
 				"$(du -sh "${DEST_ROOT}/${suite}" 2>/dev/null | cut -f1) present"
@@ -3718,6 +3756,7 @@ for suite in "${SUITES[@]}"; do
 		sms|mastersystem) fetch_sms ;;
 		wozmon|apple1) fetch_wozmon ;;
 		freedos|dos) fetch_freedos ;;
+		seedsigner|raspi0) fetch_seedsigner ;;
 		opensbi|riscv) fetch_opensbi ;;
 		a64-tests|a64) build_a64_tests ;;
 		usermode-guests|usermode) build_usermode_guests ;;

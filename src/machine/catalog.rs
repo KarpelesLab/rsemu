@@ -316,6 +316,20 @@ pub static ALPHARD_NAVI: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/alphard-navi.machine"),
 };
 
+/// A Raspberry Pi Zero: a Broadcom BCM2835 with its ARM1176JZF-S and 512 MiB,
+/// the board SeedSigner runs on. The SD card (`--drive sd=...`) boots as the
+/// Pi's firmware would boot it — config.txt, the kernel and the device tree
+/// off its FAT partition — and the `kernel` slot takes a bare-metal
+/// `kernel.img` instead.
+#[cfg(feature = "machine-raspi0")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-raspi0")))]
+pub static RASPI0: CatalogEntry = CatalogEntry {
+    name: "raspi0",
+    summary: "Raspberry Pi Zero: BCM2835, ARM1176JZF-S, booting Linux off an SD card's FAT partition",
+    media: &["kernel"],
+    source: include_str!("../../machines/raspi0.machine"),
+};
+
 /// The PC/AT, when this build has an x86 core and the board's chips.
 ///
 /// Held out of the catalog until now for one reason: the x86 core was registered
@@ -1253,6 +1267,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&ALPHARD_NAVI);
     #[cfg(feature = "machine-arm926")]
     out.push(&ARM926);
+    #[cfg(feature = "machine-raspi0")]
+    out.push(&RASPI0);
     #[cfg(feature = "machine-beneater")]
     out.push(&BENEATER_6502);
     #[cfg(feature = "machine-gameboy")]
@@ -3219,6 +3235,11 @@ mod tests {
             // `tests/arm926_board.rs` supplies the one that does something.
             #[cfg(feature = "machine-arm926")]
             ("arm926", "firmware") => &[0xfe, 0xff, 0xff, 0xea],
+            // `B .` loaded at 0x8000 and entered through the hand-off's stub:
+            // a Pi with no card and the smallest kernel.img there is.
+            // `tests/raspi0_board.rs` has the programs that do something.
+            #[cfg(feature = "machine-raspi0")]
+            ("raspi0", "kernel") => &[0xfe, 0xff, 0xff, 0xea],
             // The same `B .` at the reset vector: the real image is a dump of
             // a proprietary NOR, which nothing in this tree may carry.
             #[cfg(feature = "machine-alphard-navi")]
