@@ -409,7 +409,7 @@ fn permitted(csrs: &Csrs, pte: u64, kind: Access, mode: Priv) -> bool {
             if user_page {
                 // A supervisor may never *execute* from a user page, and may
                 // only read or write one when SUM permits it.
-                if kind == Access::Fetch || csrs.mstatus & status::SUM == 0 {
+                if kind == Access::Fetch || !csrs.supervisor_user_access() {
                     return false;
                 }
             }

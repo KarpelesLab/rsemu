@@ -39,6 +39,32 @@
 //! `hazard3_irq_ctrl.v`, `hazard3_pmp.v`, `hazard3_power_ctrl.v`), read as
 //! hardware documentation: nothing of it is transcribed. Each rule taken from
 //! the RTL rather than the datasheet says so where it is applied.
+//!
+//! # K210: privileged specification 1.9.1
+//!
+//! [`Part::K210`] is the Kendryte K210's core: an RV64GC hart whose
+//! *unprivileged* ISA is the ratified one and whose privileged architecture is
+//! the older **version 1.9.1** (*The RISC-V Instruction Set Manual, Volume II:
+//! Privileged Architecture, Version 1.9.1*, CC-BY-4.0), which the Kendryte
+//! standalone SDK's `encoding.h` (Apache-2.0) also spells out. It is a
+//! configuration of this file rather than a second CSR file, because 1.9.1 and
+//! the current specification agree on almost every register; where they do
+//! not, the difference is one of these, each applied where the register is:
+//!
+//! | 1.9.1 | Current | Here |
+//! | --- | --- | --- |
+//! | `sptbr` (0x180): the root page number, no `MODE` | `satp`, with `MODE` | the number is `satp`'s, its `MODE` follows `mstatus.VM` |
+//! | `mstatus.VM` (bits 28:24): Mbare 0, Sv39 9 | absent | stored in `mstatus`; WARL over the two this core walks |
+//! | `mstatus.PUM` (bit 18): S-mode may *not* touch U pages | `SUM`, the inverse | the same bit, read inverted ([`Csrs::supervisor_user_access`]) |
+//! | no `TVM`, `TW`, `TSR`, `UBE`, `UXL`, `SXL` | present | read-only zero |
+//! | `mucounteren` (0x320), `mscounteren` (0x321) | `mcounteren` (0x306), `scounteren` (0x106), `mcountinhibit` (0x320) | U-mode gate in [`Csrs::scounteren`], S-mode gate in [`Csrs::mcounteren`]; the new three trap |
+//! | no `menvcfg`, `senvcfg`, `mconfigptr`, PMP | present | trap |
+//! | `mtvec`/`stvec` have no `MODE` | direct or vectored | direct only |
+//! | `sfence.vm rs1` (0x10400073) | `sfence.vma rs1, rs2` | each is illegal on the other (`exec`) |
+//!
+//! `mbadaddr`/`sbadaddr` are `mtval`/`stval` at the same numbers and need
+//! nothing. The SDK traps misaligned loads and stores and emulates them in
+//! its handler (`syscalls.c`), so the part traps them (`Config::k210`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -220,6 +246,25 @@ pub mod status {
     pub const TW: u64 = 1 << 21;
     /// Trap `SRET`.
     pub const TSR: u64 = 1 << 22;
+    /// Privileged specification 1.9.1 only: protect user memory — set, a
+    /// supervisor access to a page with `U` faults. The bit is [`SUM`]'s,
+    /// with the opposite meaning.
+    pub const PUM: u64 = 1 << 18;
+    /// Shift of the 1.9.1 virtualization-management field.
+    pub const VM_SHIFT: u32 = 24;
+    /// Privileged specification 1.9.1 only: the virtualization-management
+    /// field, which selects the translation scheme `satp.MODE` later took over.
+    pub const VM: u64 = 0x1f << VM_SHIFT;
+    /// `VM` = Mbare: no translation.
+    pub const VM_MBARE: u64 = 0;
+    /// `VM` = Sv39.
+    pub const VM_SV39: u64 = 9;
+    /// Every bit a write to a 1.9.1 `mstatus` may change: no `UBE`, `TVM`,
+    /// `TW` or `TSR`, and `VM`.
+    pub const M_WRITABLE_1_9_1: u64 =
+        SIE | MIE | SPIE | MPIE | SPP | MPP | FS | MPRV | PUM | MXR | VM;
+    /// Every bit a write to a 1.9.1 `sstatus` may change.
+    pub const S_WRITABLE_1_9_1: u64 = SIE | SPIE | SPP | FS | PUM | MXR;
     /// Shift of the user XLEN field (RV64 only).
     pub const UXL_SHIFT: u32 = 32;
     /// Shift of the supervisor XLEN field (RV64 only).
@@ -298,6 +343,11 @@ pub mod num {
     pub const MENVCFGH: u32 = 0x31a;
     /// Machine counter inhibit.
     pub const MCOUNTINHIBIT: u32 = 0x320;
+    /// Privileged specification 1.9.1: the user counter-enable register, at
+    /// the number `mcountinhibit` later took.
+    pub const MUCOUNTEREN: u32 = 0x320;
+    /// Privileged specification 1.9.1: the supervisor counter-enable register.
+    pub const MSCOUNTEREN: u32 = 0x321;
     /// Machine scratch.
     pub const MSCRATCH: u32 = 0x340;
     /// Machine exception program counter.
@@ -1121,6 +1171,9 @@ pub enum Part {
     Generic,
     /// Hazard3 v1.0-rc1 as the RP2350 configures it (RP2350 datasheet §3.8).
     Hazard3,
+    /// The Kendryte K210's RV64GC core, which implements the privileged
+    /// architecture of specification version 1.9.1 (see the module docs).
+    K210,
 }
 
 impl Part {
@@ -1130,6 +1183,7 @@ impl Part {
         match self {
             Part::Generic => "generic",
             Part::Hazard3 => "hazard3",
+            Part::K210 => "k210",
         }
     }
 }
@@ -1324,6 +1378,12 @@ impl Csrs {
     ) -> Csrs {
         let mut csrs = Csrs::generic(xlen, ext, hartid, pmp_count);
         csrs.part = part;
+        if part == Part::K210 {
+            // 1.9.1 has no `UXL`/`SXL`: those bits are WPRI and read zero.
+            // It has no PMP either.
+            csrs.mstatus &= !((3 << status::UXL_SHIFT) | (3 << status::SXL_SHIFT));
+            csrs.pmp_count = 0;
+        }
         if part == Part::Hazard3 {
             // `MPP` resets to machine mode on this part, user mode or no
             // (RP2350 datasheet, `MSTATUS`).
@@ -1419,6 +1479,40 @@ impl Csrs {
     #[must_use]
     pub const fn is_hazard3(&self) -> bool {
         matches!(self.part, Part::Hazard3)
+    }
+
+    /// Whether this hart implements privileged specification 1.9.1 — a K210.
+    #[inline]
+    #[must_use]
+    pub const fn is_k210(&self) -> bool {
+        matches!(self.part, Part::K210)
+    }
+
+    /// Whether a supervisor load or store may reach a page with `U` set:
+    /// `SUM` set, or under 1.9.1 `PUM` clear.
+    #[inline]
+    #[must_use]
+    pub const fn supervisor_user_access(&self) -> bool {
+        if self.is_k210() {
+            self.mstatus & status::PUM == 0
+        } else {
+            self.mstatus & status::SUM != 0
+        }
+    }
+
+    /// The 1.9.1 `sptbr` root page number: 38 bits on RV64 (version 1.9.1,
+    /// "Supervisor Page-Table Base Register"). The `ASID` field above it is
+    /// not implemented and reads zero.
+    const SPTBR_PPN: u64 = (1 << 38) - 1;
+
+    /// Make `satp.MODE` follow a 1.9.1 `mstatus.VM`.
+    fn sync_vm(&mut self) {
+        let mode = if (self.mstatus & status::VM) >> status::VM_SHIFT == status::VM_SV39 {
+            8u64 << 60
+        } else {
+            0
+        };
+        self.satp = (self.satp & Self::SPTBR_PPN) | mode;
     }
 
     // -----------------------------------------------------------------
@@ -1765,6 +1859,16 @@ impl Csrs {
     /// next implemented privilege mode (S-mode if implemented, otherwise
     /// U-mode)" (Volume II, "Machine Counter-Enable Register").
     fn counter_enabled(&self, bit: u32) -> bool {
+        // 1.9.1 gives each mode its own enable, `mscounteren` (stored in
+        // `mcounteren`) and `mucounteren` (stored in `scounteren`), and
+        // neither depends on the other ("Counter-Enable Registers").
+        if self.is_k210() {
+            return match self.priv_mode {
+                Priv::Machine => true,
+                Priv::Supervisor => self.mcounteren & (1 << bit) != 0,
+                Priv::User => self.scounteren & (1 << bit) != 0,
+            };
+        }
         let m = self.mcounteren & (1 << bit) != 0;
         match self.priv_mode {
             Priv::Machine => true,
@@ -1784,6 +1888,21 @@ impl Csrs {
             return None;
         }
         let mask = self.xmask();
+        if self.is_k210() {
+            match num {
+                num::SATP => return self.s_reg(self.satp & Self::SPTBR_PPN),
+                num::MUCOUNTEREN => return Some(self.scounteren),
+                num::MSCOUNTEREN => return Some(self.mcounteren),
+                num::MCOUNTEREN
+                | num::SCOUNTEREN
+                | num::MENVCFG
+                | num::SENVCFG
+                | num::MCONFIGPTR
+                | num::PMPCFG0..=num::PMPCFG15
+                | num::PMPADDR0..=num::PMPADDR63 => return None,
+                _ => {}
+            }
+        }
         let v = match num {
             num::FFLAGS => {
                 if !self.fp_enabled() {
@@ -2092,6 +2211,11 @@ impl Csrs {
             return None;
         }
         let value = value & self.xmask();
+        if self.is_k210()
+            && let Some(done) = self.write_1_9_1(num, value)
+        {
+            return done.then_some(None);
+        }
         let mut new_pending = None;
         match num {
             num::FFLAGS => {
@@ -2368,6 +2492,81 @@ impl Csrs {
             _ => return None,
         }
         Some(new_pending)
+    }
+
+    /// A write a 1.9.1 hart treats differently from the current
+    /// specification: `Some(true)` done, `Some(false)` illegal, `None` the
+    /// ordinary path.
+    fn write_1_9_1(&mut self, num: u32, value: u64) -> Option<bool> {
+        match num {
+            num::SATP => {
+                if !self.ext.s {
+                    return Some(false);
+                }
+                // `sptbr`: the page number only; the scheme is `mstatus.VM`'s.
+                self.satp = (self.satp & !Self::SPTBR_PPN) | (value & Self::SPTBR_PPN);
+                self.bump_translation();
+            }
+            num::MSTATUS => {
+                let old_vm = self.mstatus & status::VM;
+                let writable = status::M_WRITABLE_1_9_1;
+                self.mstatus = (self.mstatus & !writable) | (value & writable);
+                // `VM` is WARL over the schemes implemented, Mbare and Sv39:
+                // anything else keeps the old one, as an unsupported
+                // `satp.MODE` does on a current hart.
+                let vm = (self.mstatus & status::VM) >> status::VM_SHIFT;
+                if vm != status::VM_MBARE && vm != status::VM_SV39 {
+                    self.mstatus = (self.mstatus & !status::VM) | old_vm;
+                }
+                // `MPP` holds only an implemented mode, as on a current hart.
+                let held = Priv::from_bits((self.mstatus & status::MPP) >> status::MPP_SHIFT);
+                if !held.is_some_and(|mode| self.implements(mode)) {
+                    self.mstatus |= status::MPP;
+                }
+                if !self.ext.s {
+                    self.mstatus &= !(status::SPP
+                        | status::SIE
+                        | status::SPIE
+                        | status::PUM
+                        | status::MXR
+                        | status::VM);
+                }
+                if !self.ext.u {
+                    self.mstatus &= !status::MPRV;
+                }
+                if !self.ext.f && !self.ext.s {
+                    self.mstatus &= !status::FS;
+                }
+                self.sync_vm();
+                self.bump_translation();
+            }
+            num::SSTATUS => {
+                if !self.ext.s {
+                    return Some(false);
+                }
+                let writable = status::S_WRITABLE_1_9_1;
+                self.mstatus = (self.mstatus & !writable) | (value & writable);
+                self.bump_translation();
+            }
+            // No vectored mode in 1.9.1: the two low bits are zero.
+            num::MTVEC => self.mtvec = value & !3,
+            num::STVEC => {
+                if !self.ext.s {
+                    return Some(false);
+                }
+                self.stvec = value & !3;
+            }
+            num::MUCOUNTEREN => self.scounteren = value & 0xffff_ffff,
+            num::MSCOUNTEREN => self.mcounteren = value & 0xffff_ffff,
+            num::MCOUNTEREN
+            | num::SCOUNTEREN
+            | num::MENVCFG
+            | num::SENVCFG
+            | num::PMPCFG0..=num::PMPCFG15
+            | num::PMPADDR0..=num::PMPADDR63 => return Some(false),
+            _ => return None,
+        }
+        Some(true)
     }
 
     /// Whether the `MODE` field of a proposed `satp` names a scheme this core

@@ -286,6 +286,8 @@ pub enum Fmt {
     Bextm,
     /// `rd, rs1, shamt, nbits` — Hazard3's `h3.bextmi`.
     Bextmi,
+    /// `rs1` — privileged 1.9.1's `SFENCE.VM` and its one address.
+    SfenceVm,
 }
 
 /// One row of the instruction description.
@@ -604,6 +606,9 @@ isa! {
     0xffffffff 0x30200073 Mret      "mret"       None   Priv Any "return from a machine trap";
     0xffffffff 0x10500073 Wfi       "wfi"        None   Priv Any "wait for an interrupt";
     0xfe007fff 0x12000073 SfenceVma "sfence.vma" Sfence Priv Any "order address-translation structure updates";
+    // Privileged specification 1.9.1's fence, which the current one replaced
+    // with `sfence.vma`: decoded always, legal only on a 1.9.1 hart (`exec`).
+    0xfff07fff 0x10400073 SfenceVm  "sfence.vm"  SfenceVm Priv Any "order address-translation structure updates (privileged 1.9.1)";
     0x0000707f 0x00001073 Csrrw  "csrrw"  Csr    Zicsr Any "read a CSR and write a register into it";
     0x0000707f 0x00002073 Csrrs  "csrrs"  Csr    Zicsr Any "read a CSR and set the bits a register names";
     0x0000707f 0x00003073 Csrrc  "csrrc"  Csr    Zicsr Any "read a CSR and clear the bits a register names";

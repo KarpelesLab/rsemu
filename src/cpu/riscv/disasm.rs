@@ -234,6 +234,7 @@ fn format_decoded(op: Op, fmt: Fmt, mnemonic: &str, word: u32, pc: u64, xlen: Xl
         ),
         Fmt::None => mnemonic.to_string(),
         Fmt::Sfence => format!("{mnemonic} {}, {}", xn(rs1), xn(rs2)),
+        Fmt::SfenceVm => format!("{mnemonic} {}", xn(rs1)),
         Fmt::Csr => format!(
             "{mnemonic} {}, {}, {}",
             xn(rd),

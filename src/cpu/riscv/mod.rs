@@ -28,13 +28,19 @@
 //!
 //! # A particular processor
 //!
-//! `part = "hazard3"` is the one this core knows: the processor of the
-//! RP2350, as that chip configures it ([`Config::hazard3`]). It is the same
-//! interpreter with [`csr::Part::Hazard3`] selected, which changes the
-//! corners the specification leaves to an implementation — and adds the
-//! part's four custom extensions, its external interrupt controller, its
-//! `unblock` pins and its published instruction timings. `csr` and `exec`
-//! say what each is taken from.
+//! `part = "hazard3"` is the processor of the RP2350, as that chip
+//! configures it ([`Config::hazard3`]). It is the same interpreter with
+//! [`csr::Part::Hazard3`] selected, which changes the corners the
+//! specification leaves to an implementation — and adds the part's four
+//! custom extensions, its external interrupt controller, its `unblock` pins
+//! and its published instruction timings. `csr` and `exec` say what each is
+//! taken from.
+//!
+//! `part = "k210"` is the Kendryte K210's core ([`Config::k210`]): RV64GC
+//! whose privileged architecture is specification **1.9.1** — `sptbr` and
+//! `mstatus.VM` rather than `satp`, `PUM` rather than `SUM`, `mucounteren`
+//! and `mscounteren`, `sfence.vm`. [`csr`]'s module docs have the table. It
+//! has no published timings, so unlike a Hazard3 it runs on every engine.
 //!
 //! # Floating point is software, and that is the point
 //!
@@ -118,6 +124,8 @@ pub mod mmu;
 
 #[cfg(test)]
 mod h3tests;
+#[cfg(test)]
+mod k210tests;
 #[cfg(test)]
 mod tests;
 
@@ -272,6 +280,29 @@ impl Config {
             misaligned: false,
             requester: RequesterId::ANONYMOUS,
             part: Part::Hazard3,
+        }
+    }
+
+    /// A Kendryte K210 core: RV64GC with machine, supervisor and user mode,
+    /// the privileged architecture of specification 1.9.1 ([`Part::K210`]),
+    /// no PMP, and misaligned loads and stores raising their exceptions —
+    /// the Kendryte standalone SDK emulates them in its trap handler
+    /// (`lib/bsp/syscalls.c`, Apache-2.0), which it would not if the core
+    /// performed them.
+    ///
+    /// The reset vector is the boot ROM's base, 0x88000000 (SDK
+    /// `platform.h`, `ROM_BASE_ADDR`).
+    #[must_use]
+    pub const fn k210() -> Config {
+        Config {
+            xlen: Xlen::Rv64,
+            ext: Extensions::GC,
+            hartid: 0,
+            reset_vector: 0x8800_0000,
+            pmp_count: 0,
+            misaligned: false,
+            requester: RequesterId::ANONYMOUS,
+            part: Part::K210,
         }
     }
 
@@ -665,10 +696,12 @@ impl Hart {
         // machine file that names one may not also set those.
         let part = match r.or_enum("part", "generic", PARTS)? {
             "hazard3" => Part::Hazard3,
+            "k210" => Part::K210,
             _ => Part::Generic,
         };
         let preset = match part {
             Part::Hazard3 => Some(Config::hazard3()),
+            Part::K210 => Some(Config::k210()),
             Part::Generic => None,
         };
         if preset.is_some() {
@@ -817,7 +850,10 @@ impl Hart {
                 part,
             },
         };
-        if want_jit && preset.is_some() {
+        // A K210 has no published pipeline timing to model, and the lifted
+        // subset is unprivileged code whose meaning 1.9.1 does not change:
+        // every CSR access and fence leaves the block for the interpreter.
+        if want_jit && part == Part::Hazard3 {
             return Err(Error::Property(alloc::format!(
                 "`part = \"{}\"` runs on the interpreter only: the part is charged \
                  by its pipeline, which the translated engines do not model",
@@ -1628,7 +1664,7 @@ impl Hart {
 }
 
 /// The processors `part = …` names.
-const PARTS: &[&str] = &["generic", "hazard3"];
+const PARTS: &[&str] = &["generic", "hazard3", "k210"];
 
 /// The `cpu.riscv` device class.
 pub static CLASS: DeviceClass = DeviceClass {
@@ -1641,7 +1677,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "a particular processor: `hazard3` is the RP2350's, with its extensions, \
-                      CSRs, interrupt controller and instruction timings (default `generic`)",
+                      CSRs, interrupt controller and instruction timings; `k210` the Kendryte K210's RV64GC \
+                      with privileged specification 1.9.1 (default `generic`)",
         },
         PropertySpec {
             name: "idle-skip",

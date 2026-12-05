@@ -2389,6 +2389,17 @@ impl<'a> Exec<'a> {
                 self.st.wfi = true;
                 self.h3_sleep();
             }
+            // Each fence exists only on its own privileged specification:
+            // `sfence.vm` is 1.9.1's (and so a K210's), `sfence.vma` the
+            // current one's. On the other, either is an unassigned encoding.
+            Op::SfenceVm => {
+                if !self.st.csrs.is_k210() || self.st.csrs.priv_mode == Priv::User {
+                    return Err(Trap::illegal(encoding));
+                }
+                // One address or all of them; over-invalidating is safe.
+                self.st.csrs.bump_translation();
+            }
+            Op::SfenceVma if self.st.csrs.is_k210() => return Err(Trap::illegal(encoding)),
             Op::SfenceVma => {
                 if self.st.csrs.priv_mode == Priv::User
                     || (self.st.csrs.priv_mode == Priv::Supervisor

@@ -25,6 +25,26 @@ a `PPN` mask one hex digit too wide would then move the root page table out
 from under it. `docs/platforms/riscv-virt.md` records what that looked like
 from the guest's side.
 
+## Privileged specification 1.9.1 (the K210)
+
+The Kendryte K210's two cores implement the ratified unprivileged ISA and the
+**1.9.1** privileged architecture, which predates `satp`. `part = "k210"` is
+that, as a configuration of the one CSR file rather than a fork of it:
+`sptbr` holds only the root page number and `mstatus.VM` (bits 28:24, Mbare 0
+or Sv39 9) picks the scheme; `mstatus.PUM` is `SUM`'s bit with the opposite
+sense; `TVM`, `TW`, `TSR`, `UBE`, `UXL` and `SXL` read zero; `mucounteren`
+(0x320) and `mscounteren` (0x321) gate U-mode and S-mode counter reads each on
+their own, where `mcounteren`/`scounteren`/`mcountinhibit` do not exist; no
+PMP, `menvcfg`, `senvcfg` or `mconfigptr`; `mtvec` is direct-only; and
+`sfence.vm rs1` (0x10400073) is the fence, `sfence.vma` illegal. Misaligned
+accesses trap, because the Kendryte SDK's trap handler emulates them.
+`src/cpu/riscv/csr.rs` has the table, `k210tests.rs` a test per row.
+
+| Source | Covers | Licence |
+| --- | --- | --- |
+| *The RISC-V Instruction Set Manual, Volume II: Privileged Architecture, Version 1.9.1* | the 1.9.1 CSR map, `mstatus` layout, `sptbr`, the counter enables, `SFENCE.VM` | CC-BY-4.0 |
+| [kendryte-standalone-sdk](https://github.com/kendryte/kendryte-standalone-sdk) `lib/bsp/include/encoding.h` | the CSR numbers and `mstatus` masks the K210's firmware is built against | Apache-2.0 |
+
 ## Firmware
 
 | Source | Notes |

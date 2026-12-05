@@ -204,6 +204,20 @@ fn a_generated_corpus_agrees_on_a_hart_that_traps_misaligned_accesses() {
 }
 
 #[test]
+fn a_generated_corpus_agrees_on_a_k210_core() {
+    // `part = "k210"`: RV64GC with privileged specification 1.9.1, no PMP
+    // and misaligned accesses trapping. Nothing the lifter emits changes
+    // meaning under 1.9.1, which is what makes the part legal on the
+    // translated engines; this is the corpus saying so.
+    let (agreed, trapped, _) = sweep(Config::k210(), 0x5eed_0210, 2_000);
+    assert!(
+        agreed > 500,
+        "only {agreed} of 2000 cases ran to completion"
+    );
+    assert!(trapped > 0, "a K210 traps misaligned accesses somewhere");
+}
+
+#[test]
 fn a_generated_corpus_agrees_on_a_core_with_compressed_instructions() {
     // With `C` the lifter takes two extra paths: `isa::expand`, and `JALR`,
     // whose target alignment is only discharged when a two-byte target is
@@ -360,6 +374,17 @@ fn the_cached_path_agrees_on_a_hart_that_traps_misaligned_accesses_too() {
     let mut strict = Config::rv64i();
     strict.misaligned = false;
     let (agreed, trapped, _, _) = cached_sweep(strict, 0x5eed_0002, 1_000, 8);
+    assert!(
+        agreed > 200,
+        "only {agreed} of 1000 cases ran to completion"
+    );
+    assert!(trapped > 0, "the fault column was never tested");
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn the_cached_path_agrees_on_a_k210_core() {
+    let (agreed, trapped, _, _) = cached_sweep(Config::k210(), 0x5eed_0211, 1_000, 8);
     assert!(
         agreed > 200,
         "only {agreed} of 1000 cases ran to completion"
