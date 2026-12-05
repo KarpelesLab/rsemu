@@ -275,6 +275,7 @@ features! {
     "cpu-m68k-lift",
     "cpu-mips",
     "machine-mips-mini",
+    "cpu-xtensa",
     "cpu-sh4a",
     "machine-m68k-mini",
     "dev-mac",

@@ -393,6 +393,7 @@ full = [
     "cpu-m68k-lift",
     "cpu-mips",
     "machine-mips-mini",
+    "cpu-xtensa",
     "cpu-sh4a",
     "machine-m68k-mini",
     "dev-mac",
@@ -4612,6 +4613,13 @@ cpu-mips = []
 # segment map is exercised by a real board rather than only by unit tests.
 # Adds no dependencies.
 machine-mips-mini = ["cpu-mips"]
+
+# The Xtensa core (src/cpu/xtensa), first step: the Xtensa LX6/LX7 instruction
+# set described once -- the core ISA in its 24- and 16-bit encodings and every
+# option the ESP32 and ESP32-S3 were generated with, each row gated by the
+# option it needs -- and the disassembler generated from that table. The
+# interpreter follows. Adds no dependencies and is `no_std + alloc`.
+cpu-xtensa = []
 
 # The Renesas SH-4A core (src/cpu/sh4a): a 32-bit SuperH interpreter of the
 # PVR.VER = H'20 SH-4A in the SH-4A Software Manual -- every user and
