@@ -43,6 +43,8 @@ struct Echo {
 enum Word {
     Select(bool),
     Transfer(u32),
+    /// The master was asked to catch up ([`SpiUpstream::catch_up`]).
+    CaughtUp,
 }
 
 impl Echo {
@@ -505,6 +507,203 @@ fn a_wire_reaches_a_slaves_pin() {
     // A fresh net idles low, which for an active-low chip select is asserted.
     cs.set(src, Level::High);
     cs.set(src, Level::Low);
+    assert_eq!(echo.take_log(), vec![Word::Select(true)]);
+}
+
+// ---------------------------------------------------------------------------
+// Frame-level delivery
+// ---------------------------------------------------------------------------
+
+/// [`Echo`], saying it may be clocked a frame at a time.
+#[derive(Debug)]
+struct Framed(Arc<Echo>);
+
+impl SpiSlave for Framed {
+    fn format(&self) -> Format {
+        self.0.format()
+    }
+    fn select(&self, selected: bool) {
+        self.0.select(selected);
+    }
+    fn transfer(&self, mosi: u32) -> u32 {
+        self.0.transfer(mosi)
+    }
+    fn peek(&self) -> u32 {
+        self.0.peek()
+    }
+    fn frame_level(&self) -> bool {
+        true
+    }
+}
+
+/// A master that writes down when it was asked to catch up.
+struct Upstream(Arc<Echo>);
+
+impl SpiUpstream for Upstream {
+    fn catch_up(&self) {
+        self.0.log.lock().push(Word::CaughtUp);
+    }
+}
+
+/// A net driven by `src` alone, into each `(sink, line)`.
+fn net(src: WireId, sinks: Vec<(Arc<dyn WireSink>, u32)>) -> Arc<Wire> {
+    let mut b = Wire::builder().source(src);
+    for (sink, line) in sinks {
+        b = b.sink(sink, line);
+    }
+    b.build_shared()
+}
+
+fn framed_pins() -> (Arc<Echo>, Arc<SlavePins>) {
+    let echo = Echo::new(Format::DEFAULT, &[]);
+    let pins = Arc::new(SlavePins::new(
+        Arc::new(Framed(Arc::clone(&echo))) as Arc<dyn SpiSlave>
+    ));
+    (echo, pins)
+}
+
+fn nobody(_: &dyn WireSink, _: u32) -> bool {
+    false
+}
+
+#[test]
+fn a_net_of_frame_level_parts_is_clocked_a_frame_at_a_time() {
+    let (_, pins) = framed_pins();
+    let sck = net(WireId::new(1), vec![(pins.sink(pin::SCK), pin::SCK)]);
+    let mosi = net(WireId::new(2), vec![(pins.sink(pin::MOSI), pin::MOSI)]);
+    let nets = MasterNets {
+        outputs: &[&sck, &mosi],
+        miso_sources: &[],
+    };
+    let peers = frame_peers(nets, &nobody).expect("frame-level");
+    assert_eq!(peers.len(), 1);
+    assert!(Arc::ptr_eq(&peers[0], &pins));
+    // Nothing on the nets at all is frame-level too: nothing can look.
+    let bare = net(WireId::new(3), Vec::new());
+    let nets = MasterNets {
+        outputs: &[&bare],
+        miso_sources: &[],
+    };
+    assert_eq!(frame_peers(nets, &nobody).map(|p| p.len()), Some(0));
+}
+
+#[test]
+fn anything_else_on_a_net_keeps_the_edges() {
+    let (_, pins) = framed_pins();
+    // A part that has not said it may be clocked late.
+    let plain = Arc::new(SlavePins::new(
+        Echo::new(Format::DEFAULT, &[]) as Arc<dyn SpiSlave>
+    ));
+    let sck = net(
+        WireId::new(1),
+        vec![
+            (pins.sink(pin::SCK), pin::SCK),
+            (plain.sink(pin::SCK), pin::SCK),
+        ],
+    );
+    let nets = MasterNets {
+        outputs: &[&sck],
+        miso_sources: &[],
+    };
+    assert!(
+        frame_peers(nets, &nobody).is_none(),
+        "a part that did not say"
+    );
+
+    // A sink that is not a slave's pin at all — a GPIO pad, a probe.
+    let (_, pins) = framed_pins();
+    let probe = Arc::new(crate::core::wire::EdgeLatch::new(Level::High));
+    let sck = net(
+        WireId::new(1),
+        vec![
+            (pins.sink(pin::SCK), pin::SCK),
+            (probe as Arc<dyn WireSink>, 0),
+        ],
+    );
+    let nets = MasterNets {
+        outputs: &[&sck],
+        miso_sources: &[],
+    };
+    assert!(frame_peers(nets, &nobody).is_none(), "a probe on the clock");
+
+    // A second driver on the clock.
+    let (_, pins) = framed_pins();
+    let sck = Wire::builder()
+        .sources(&[WireId::new(1), WireId::new(2)])
+        .sink(pins.sink(pin::SCK), pin::SCK)
+        .build();
+    let nets = MasterNets {
+        outputs: &[&sck],
+        miso_sources: &[],
+    };
+    assert!(frame_peers(nets, &nobody).is_none(), "two drivers");
+
+    // A part whose clock pin is also on a net the master does not drive.
+    let (_, pins) = framed_pins();
+    let ours = net(WireId::new(1), vec![(pins.sink(pin::SCK), pin::SCK)]);
+    let _theirs = net(WireId::new(2), vec![(pins.sink(pin::SCK), pin::SCK)]);
+    let nets = MasterNets {
+        outputs: &[&ours],
+        miso_sources: &[],
+    };
+    assert!(
+        frame_peers(nets, &nobody).is_none(),
+        "clocked from elsewhere"
+    );
+}
+
+#[test]
+fn miso_must_be_the_parts_and_heard_by_the_master_alone() {
+    let (_, pins) = framed_pins();
+    let sck = net(WireId::new(1), vec![(pins.sink(pin::SCK), pin::SCK)]);
+    let miso_id = WireId::new(9);
+    // The master's MISO input, as the test recognises it by line.
+    let own = Arc::new(crate::core::wire::EdgeLatch::new(Level::High));
+    let miso = net(miso_id, vec![(Arc::clone(&own) as Arc<dyn WireSink>, 7)]);
+    pins.connect_miso(crate::core::wire::WireSource::new(
+        Arc::clone(&miso),
+        miso_id,
+    ));
+    let is_own = |_: &dyn WireSink, line: u32| line == 7;
+    let nets = MasterNets {
+        outputs: &[&sck],
+        miso_sources: &[miso_id],
+    };
+    assert!(
+        frame_peers(nets, &is_own).is_some(),
+        "the part's MISO, heard by us"
+    );
+    assert!(
+        frame_peers(nets, &nobody).is_none(),
+        "heard by somebody else"
+    );
+    // A driver of the master's MISO that is no part on its nets.
+    let nets = MasterNets {
+        outputs: &[&sck],
+        miso_sources: &[miso_id, WireId::new(10)],
+    };
+    assert!(frame_peers(nets, &is_own).is_none(), "a stranger on MISO");
+}
+
+#[test]
+fn a_chip_select_from_elsewhere_catches_the_master_up_first() {
+    let (echo, pins) = framed_pins();
+    let upstream: Arc<dyn SpiUpstream> = Arc::new(Upstream(Arc::clone(&echo)));
+    pins.set_upstream(Some(Arc::downgrade(&upstream)));
+    pins.drive(pin::CS, Level::Low);
+    pins.drive(pin::CS, Level::High);
+    assert_eq!(
+        echo.take_log(),
+        vec![
+            Word::CaughtUp,
+            Word::Select(true),
+            Word::CaughtUp,
+            Word::Select(false)
+        ]
+    );
+    // Released, the pins ask nobody.
+    pins.set_upstream(None);
+    pins.drive(pin::CS, Level::Low);
     assert_eq!(echo.take_log(), vec![Word::Select(true)]);
 }
 

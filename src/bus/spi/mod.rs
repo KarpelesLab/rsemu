@@ -76,6 +76,50 @@
 //! width field in its registers uses anyway. `docs/buses/low-speed.md` records
 //! it as the seam's remaining limit.
 //!
+//! # Frame-level delivery on a wired link
+//!
+//! A wired link costs one scheduler event per edge — sixteen for an eight-bit
+//! frame — because something outside the master *might* be watching the
+//! lines. Usually nothing is: the only parties on the nets are this module's
+//! own [`SlavePins`], which react to the *sequence* of levels they are given
+//! and to nothing about the instant. Then the master may let its edges fall
+//! due without being woken for each: it publishes the frame's end as its next
+//! event and, whenever it is caught up — at that end, at a register access, at
+//! a round's close — drives every edge that has fallen due, in order, exactly
+//! as it would have one wake-up at a time. Every net, shift register and
+//! status flag is then where per-edge delivery would have put it at every
+//! instant anything can look, which is what makes the two interchangeable
+//! rather than merely close.
+//!
+//! [`frame_peers`] is the test a master applies, and it is deliberately
+//! narrow. Every sink on every net the master drives must be a [`SlavePins`]
+//! pin of a part that says [`SpiSlave::frame_level`]; the master must be the
+//! only driver of those nets; every driver of its MISO input must be one of
+//! those parts' MISO outputs, listened to by nothing but the master; and each
+//! such part's clock and data pins must be on the master's nets and nowhere
+//! else. A GPIO pad, an EXTI line, a logic probe, a second master or a timer
+//! on any of those nets fails it, and the master keeps one event per edge.
+//!
+//! What a part may still be given from elsewhere is an input that is not its
+//! clock or its data — a chip select from a GPIO, a `D/C̅` line. Before acting
+//! on one it asks its master to catch up ([`SlavePins::catch_up`], through
+//! [`SpiUpstream`]), so the edges that fell before the level moved reach it
+//! before the level does — what a per-edge link gets by construction. A part
+//! with such a pin of its own (the SSD1306's `D/C̅`) calls it itself; the
+//! chip select is [`SlavePins`]' and it calls it there.
+//!
+//! **Where rounds end is behaviour on a shared crystal.** When two runnables
+//! take turns on the master's crystal — a processor and a DMA controller with
+//! a channel enabled — each executes a whole round before the other, so a
+//! round an edge long and a round a frame long interleave them differently,
+//! and the guest can tell. A master therefore keeps one event per edge for
+//! any round the scheduler says is crowded
+//! ([`LazyHandle::crowded`](crate::core::sched::LazyHandle::crowded)), and
+//! goes back to one per frame when it is not. On a round with the crystal to
+//! itself the catch-up a part asks for lands where the guest stands, so a
+//! level it gives a part mid-frame lands between the same two edges either
+//! way.
+//!
 //! # Finding each other
 //!
 //! A controller and its slaves are separate objects in a machine description and
@@ -105,7 +149,7 @@ use core::fmt;
 
 use crate::core::space::RamStore;
 use crate::core::sync::{AtomicBool, AtomicU32, LockRank, Mutex, Ordering};
-use crate::core::wire::{Level, WireId, WireSink, WireSource};
+use crate::core::wire::{Level, Wire, WireId, WireSink, WireSource};
 
 // ---------------------------------------------------------------------------
 // Framing
@@ -533,6 +577,35 @@ pub trait SpiSlave: Send + Sync + fmt::Debug {
     fn memory(&self) -> Option<MemoryArray> {
         None
     }
+
+    /// Whether this part may be clocked a frame at a time on a wired link.
+    ///
+    /// Saying yes promises three things about what the part does with the
+    /// levels its [`SlavePins`] are given. Its state after a run of `SCK`,
+    /// `MOSI` and chip-select levels depends on the **order** of those levels
+    /// and not the instants they arrived at — it reads no clock and keeps no
+    /// event. It drives nothing in response but its MISO, through its
+    /// [`SlavePins`]. And every input pin it has besides those three calls
+    /// [`SlavePins::catch_up`] before acting on a new level. The module docs'
+    /// *Frame-level delivery* says what a master does with the answer.
+    ///
+    /// `false`, the default, keeps a wired master at one event per edge
+    /// whenever this part is on its nets, which is always correct.
+    fn frame_level(&self) -> bool {
+        false
+    }
+}
+
+/// The master a [`SlavePins`] is clocked by, as the pins see it when a frame
+/// is delivered late ([`SlavePins::set_upstream`]).
+pub trait SpiUpstream: Send + Sync {
+    /// Drive every edge that has fallen due by the present, before the caller
+    /// acts on a pin the master does not drive.
+    ///
+    /// Called with no lock of the caller's held, from inside a wire's
+    /// delivery. A master already driving its edges further up the stack
+    /// answers at once: it is the one moving the levels.
+    fn catch_up(&self);
 }
 
 /// A serial memory's array, as [`SpiSlave::memory`] hands it out.
@@ -1338,6 +1411,10 @@ pub struct SlavePins {
     /// arrangement, and the device owning its own pins is exactly what §4.3
     /// intends.
     pins: Mutex<Vec<Arc<PinSink>>>,
+    /// The master delivering this part's frames late, if one is
+    /// ([`SlavePins::set_upstream`]). Weak: the master holds these pins
+    /// through its nets already, and a strong edge back would be a cycle.
+    upstream: Mutex<Option<Weak<dyn SpiUpstream>>>,
 }
 
 impl fmt::Debug for SlavePins {
@@ -1363,7 +1440,41 @@ impl SlavePins {
             miso: Mutex::with_rank(LockRank::WIRE, None),
             miso_level: AtomicBool::new(true),
             pins: Mutex::with_rank(LockRank::WIRE, Vec::new()),
+            upstream: Mutex::with_rank(LockRank::WIRE, None),
         }
+    }
+
+    /// Name the master whose edges reach these pins late, or `None` for one
+    /// that delivers each at its instant.
+    ///
+    /// What a master does once [`frame_peers`] has passed it; derived state,
+    /// never in a snapshot, and set again whenever the master decides again.
+    pub fn set_upstream(&self, upstream: Option<Weak<dyn SpiUpstream>>) {
+        *self.upstream.lock() = upstream;
+    }
+
+    /// Bring the master up to the present before acting on a pin it does not
+    /// drive.
+    ///
+    /// Free when no master is delivering late. A part that declares
+    /// [`SpiSlave::frame_level`] calls this from every input pin of its own —
+    /// a `D/C̅`, a reset — before it acts on the level; the chip select calls
+    /// it here.
+    pub fn catch_up(&self) {
+        let upstream = self.upstream.lock().as_ref().and_then(Weak::upgrade);
+        if let Some(upstream) = upstream {
+            upstream.catch_up();
+        }
+    }
+
+    /// The MISO output, if one is connected.
+    fn miso_port(&self) -> Option<WireSource> {
+        self.miso.lock().clone()
+    }
+
+    /// How many of the pins handed out answer `line`.
+    fn handed_out(&self, line: u32) -> usize {
+        self.pins.lock().iter().filter(|p| p.line == line).count()
     }
 
     /// The device these pins belong to.
@@ -1410,6 +1521,9 @@ impl SlavePins {
                 return;
             }
             pin::CS => {
+                // A chip select may come from a GPIO rather than the master,
+                // and the edges that fell before it moved must land first.
+                self.catch_up();
                 // CS is active low on the pin: the ST7272A's frame runs from
                 // the falling edge to the next rising one (datasheet §7.1(b)).
                 let selected = level.is_low();
@@ -1538,4 +1652,100 @@ impl WireSink for PinSink {
             pins.drive(self.line, level);
         }
     }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame-level delivery
+// ---------------------------------------------------------------------------
+
+/// The nets a wired master drives and listens on, as [`frame_peers`] asks
+/// about them.
+#[derive(Debug, Clone, Copy)]
+pub struct MasterNets<'a> {
+    /// Every output net the master drives: `SCK`, `MOSI` and each chip
+    /// select it has connected.
+    pub outputs: &'a [&'a Wire],
+    /// The drivers of the master's MISO input, as the realizer named them to
+    /// its sink. Empty when nothing is wired there.
+    pub miso_sources: &'a [WireId],
+}
+
+/// The parts a wired master may clock a frame at a time, or `None` when
+/// something on its nets would see the difference.
+///
+/// The module docs' *Frame-level delivery* gives the rule in prose; this is
+/// it in code. `own_miso` recognises the master's own MISO input among the
+/// sinks of a part's MISO net, by [`WireSink::as_any`] and the pin's line.
+///
+/// Only a decision: the caller names itself to each returned part through
+/// [`SlavePins::set_upstream`].
+#[must_use]
+pub fn frame_peers(
+    nets: MasterNets<'_>,
+    own_miso: &dyn Fn(&dyn WireSink, u32) -> bool,
+) -> Option<Vec<Arc<SlavePins>>> {
+    let mut peers: Vec<Arc<SlavePins>> = Vec::new();
+    // How many of each part's clock and data pins were found on the master's
+    // nets, index for index with `peers`.
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for wire in nets.outputs {
+        if wire.sources().len() != 1 {
+            // A second driver: what the part sees is no longer only ours.
+            return None;
+        }
+        let ok = wire.all_sinks(|sink, _line| {
+            let Some(pin) = sink.as_any().and_then(|a| a.downcast_ref::<PinSink>()) else {
+                return false;
+            };
+            let Some(pins) = pin.pins.upgrade() else {
+                // A pad with nothing behind it observes nothing.
+                return true;
+            };
+            if !pins.slave.frame_level() {
+                return false;
+            }
+            let at = if let Some(at) = peers.iter().position(|p| Arc::ptr_eq(p, &pins)) {
+                at
+            } else {
+                peers.push(pins);
+                found.push((0, 0));
+                peers.len() - 1
+            };
+            match pin.line {
+                pin::SCK => found[at].0 += 1,
+                pin::MOSI => found[at].1 += 1,
+                _ => {}
+            }
+            true
+        });
+        if !ok {
+            return None;
+        }
+    }
+    // Each part's clock and data come from this master and nothing else: a
+    // `SCK` pin it handed out to some other net would be clocked at instants.
+    for (pins, &(sck, mosi)) in peers.iter().zip(&found) {
+        if pins.handed_out(pin::SCK) != sck || pins.handed_out(pin::MOSI) != mosi {
+            return None;
+        }
+    }
+    // MISO: driven by these parts and nobody else, and heard by the master
+    // alone — anything else listening would hear each bit at the instant the
+    // part shifted it, and that instant is late.
+    let misos: Vec<WireSource> = peers.iter().filter_map(|p| p.miso_port()).collect();
+    let ours = |id: &WireId| misos.iter().any(|port| port.id() == *id);
+    for port in &misos {
+        let wire = port.wire();
+        if !wire.sources().iter().all(ours) || !wire.all_sinks(|sink, line| own_miso(sink, line)) {
+            return None;
+        }
+    }
+    if !nets.miso_sources.iter().all(ours) {
+        return None;
+    }
+    Some(peers)
 }

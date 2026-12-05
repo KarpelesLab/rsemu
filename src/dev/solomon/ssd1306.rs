@@ -1346,6 +1346,13 @@ impl SpiSlave for Shared {
     fn peek(&self) -> u32 {
         u32::MAX
     }
+
+    /// Yes: GDDRAM and the register file move with the order of the bits and
+    /// nothing timed, the SPI face has no output at all, and `D/C̅` and `RES̅`
+    /// catch the master up before they land ([`ControlSink`]).
+    fn frame_level(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1418,6 +1425,9 @@ impl I2cSlave for Shared {
 /// One of the panel's two control inputs.
 struct ControlSink {
     shared: Arc<Shared>,
+    /// The SPI pins, so a level here can catch up a master delivering a frame
+    /// late before it lands (`crate::bus::spi`, *Frame-level delivery*).
+    pins: Arc<SlavePins>,
     line: u32,
 }
 
@@ -1431,6 +1441,10 @@ impl fmt::Debug for ControlSink {
 
 impl WireSink for ControlSink {
     fn set_level(&self, _src: WireId, _line: u32, level: Level) {
+        // `D/C̅` is sampled with a byte's last bit, and `RES̅` throws away the
+        // byte in flight: either way the bits before this level moved must
+        // arrive first.
+        self.pins.catch_up();
         let mut state = self.shared.state.lock();
         match self.line {
             pin::DC_LINE => state.dc = level,
@@ -1619,6 +1633,7 @@ impl Device for Ssd1306 {
         let control = |line: u32| -> SinkPin {
             let pin = Arc::new(ControlSink {
                 shared: Arc::clone(&self.shared),
+                pins: Arc::clone(&self.pins),
                 line,
             });
             // Kept, because a net refers to its sinks weakly.

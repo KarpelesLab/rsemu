@@ -1086,6 +1086,13 @@ impl SpiSlave for Shared {
         u32::from(self.state.lock().out)
     }
 
+    /// Yes: the part's whole state is its array and its command decoder,
+    /// moved by the order of the bits and by nothing timed, and its one
+    /// output is MISO (`crate::bus::spi`, *Frame-level delivery*).
+    fn frame_level(&self) -> bool {
+        true
+    }
+
     fn memory(&self) -> Option<MemoryArray> {
         // Read-only to a mapper: the array changes through a program or an
         // erase frame and nothing else.
