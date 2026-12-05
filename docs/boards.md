@@ -459,8 +459,11 @@ SHA-256, each checked. `stm32u585-tz` is the U585 with TrustZone **on**: the
 core boots Secure at `0x0C000000`, every memory and peripheral answers at its
 Secure alias too, the GTZC gates peripherals and SRAM blocks by security
 and privilege, and the flash interface has its Secure register set, with the
-watermarks deciding which pages each world may program. `docs/platforms/stm32u5.md` lists what is not there yet, the
-RTC and the peripherals' DMA requests first.
+watermarks deciding which pages each world may program. All three have the
+I2Cs, SPIs and OTG_FS on named buses a board fragment fills, GPDMA1 paced by
+their DMA requests, and TAMP's backup registers and tamper inputs; the U585s
+add SAES with its hardware keys. `docs/platforms/stm32u5.md` lists what is not
+there yet, the RTC first.
 
 `snes-ntsc` and `snes-pal` are the **Super Nintendo**: a 65C816 core that
 passes every one of SingleStepTests' five million vectors, the 5A22's DMA,

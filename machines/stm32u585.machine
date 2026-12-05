@@ -6,8 +6,10 @@
 # 1 MiB banks, 768 KiB of SRAM in four blocks plus 2 KiB of backup SRAM, in
 # the UFBGA169 package used on ST's B-U585I-IOT02A Discovery kit.
 # It is the U575 plus the HASH processor (SHA-1/SHA-224/SHA-256/MD5,
-# HMAC) at AHB2 + 0xa0400. The AES, SAES, PKA and OTFDEC units the U585
-# also has are not modelled; their addresses are unmapped.
+# HMAC) at AHB2 + 0xa0400 and the secure AES coprocessor (SAES) at
+# AHB2 + 0xa0c00, its boot hardware key in TAMP's backup registers. The
+# AES, PKA and OTFDEC units the U585 also has are not modelled; their
+# addresses are unmapped.
 #
 # Generated, with its sibling, by scripts/gen-stm32u5-machines.py: the two
 # parts differ only in their crypto blocks, so both files come from one
@@ -194,7 +196,14 @@ machine "stm32u585" {
   # host channels, six endpoints, 1.25 KiB of FIFO, CID 0x3000 -- on the
   # named bus `usb`, its 48 MHz a fixed domain (HSI48, hse * 3).
   object otgfs "usb.dwc2" { clock = hse * 3, bus = "usb", variant = "u5" }
+  # TAMP (RM0456 §64): the backup registers and tamper detection the U5's
+  # RTC no longer carries, in the backup domain. TAMP_IN1 is PC13
+  # (§63.3.3); the other tamper pins are the board's to wire.
+  object tamp "st.tamp" { tzen = false }
   object hash "st.hash" { variant = "u5" }
+  # SAES (RM0456 §50): its RHUK, and so its DHUK, from `seed`; its boot
+  # hardware key from TAMP_BKP0R..BKP7R over the dedicated bus.
+  object saes "st.saes" { seed = seed, tamp = tamp }
   # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same
   # bus as the core.
   object gpdma1 "st.gpdma" { clock = hclk, space = mem, tzen = false }
@@ -258,6 +267,7 @@ machine "stm32u585" {
   map mem ahb2-base + 0x1c00   size 0x34  = gpioh
   map mem ahb2-base + 0x2000   size 0x34  = gpioi
   map mem ahb2-base + 0xa0400  size 0x330 = hash
+  map mem ahb2-base + 0xa0c00  size 0x400 = saes
   map mem ahb2-base + 0x20000  size 256K  = otgfs
   map mem ahb2-base + 0xb0400  size 0x120 = fmc
   map mem 0x60000000           size 256M  = fmc.bank1   # NE1-NE4
@@ -265,6 +275,7 @@ machine "stm32u585" {
   map mem apb3-base + 0x2000   size 0x50  = spi3
   map mem apb3-base + 0x2400   size 0x34  = lpuart1
   map mem apb3-base + 0x2800   size 0x30  = i2c3
+  map mem apb3-base + 0x7c00   size 0x400 = tamp
   map mem ahb3-base + 0x0800   size 0x98  = pwr
   map mem ahb3-base + 0x0c00   size 0x118 = rcc
   map mem ahb3-base + 0x2000   size 0x88  = exti
@@ -274,9 +285,11 @@ machine "stm32u585" {
   # Interrupts: `IRQn_Type` in stm32u585xx.h, interrupt n -> cpu.irq{n}
   # ---------------------------------------------------------------------
   wire wwdg.ewi      -> cpu.irq0    # WWDG
+  wire tamp.irq      -> cpu.irq4    # TAMP
   wire eflash.irq    -> cpu.irq6    # FLASH
   wire rcc.irq       -> cpu.irq9    # RCC
   wire iwdg.irq      -> cpu.irq27   # IWDG (early wakeup)
+  wire saes.irq      -> cpu.irq28   # SAES
   wire gpdma1.irq0   -> cpu.irq29   # GPDMA1_Channel0
   wire gpdma1.irq1   -> cpu.irq30   # GPDMA1_Channel1
   wire gpdma1.irq2   -> cpu.irq31   # GPDMA1_Channel2
@@ -414,6 +427,9 @@ machine "stm32u585" {
   wire tim16.dma-up     -> gpdma1.req83  # tim16_upd_dma
   wire tim17.dma-ch1    -> gpdma1.req84  # tim17_cc1_dma
   wire tim17.dma-up     -> gpdma1.req85  # tim17_upd_dma
+  wire hash.dma         -> gpdma1.req89  # hash_in_dma
+  wire saes.dma-in      -> gpdma1.req103 # saes_in_dma
+  wire saes.dma-out     -> gpdma1.req104 # saes_out_dma
 
   # Every pin of every port into the EXTI mux; EXTICR picks one per line.
   for n in 0..16 { wire gpioa.p${n} -> exti.pa${n} }
@@ -458,6 +474,8 @@ machine "stm32u585" {
   wire rcc.ahb2rst8  -> gpioi.reset
   wire rcc.ahb2en17 -> hash.enable
   wire rcc.ahb2rst17 -> hash.reset
+  wire rcc.ahb2en20 -> saes.enable
+  wire rcc.ahb2rst20 -> saes.reset
   wire rcc.ahb2en14 -> otgfs.enable
   wire rcc.ahb2rst14 -> otgfs.reset
   wire rcc.ahb2en18 -> rng.enable
@@ -510,11 +528,17 @@ machine "stm32u585" {
   wire rcc.apb3rst6  -> lpuart1.reset
   wire rcc.apb3en7  -> i2c3.enable
   wire rcc.apb3rst7  -> i2c3.reset
+  wire rcc.apb3en21 -> tamp.enable
   wire rcc.ahb2enb0  -> fmc.enable
   wire rcc.ahb2rstb0  -> fmc.reset
 
   # Backup-domain write protection: PWR_DBPR.DBP unlocks RCC_BDCR.
   wire pwr.dbp -> rcc.dbp
+  wire pwr.dbp -> tamp.dbp
+  # RCC_BDCR.BDRST resets the backup domain, TAMP's registers with it.
+  wire rcc.bdrst -> tamp.bdrst
+  # PC13 is TAMP_IN1 whatever the port does with it (§63.3.3).
+  wire gpioc.p13 -> tamp.in1
 
   # Resets. Each watchdog latches its own cause in RCC_CSR; they meet at a
   # wire.or rather than sharing a net, so firmware can still tell which one

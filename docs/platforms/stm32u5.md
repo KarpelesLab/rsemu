@@ -150,7 +150,9 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
 | IWDG, WWDG | `st.iwdg` `variant = "u5"`, `st.wwdg` | the four-bit prescaler and early wakeup; the three-bit `WDGTB` |
 | CRC | `st.crc`, `variant = "u5"` | |
 | RNG | `st.rng`, `variant = "u5"` | the `CONDRST` handshake; numbers from the board's `seed` |
-| HASH (U585 only) | `st.hash`, `variant = "u5"` | SHA-1/224/256, MD5, HMAC; `ALGO` at bits 18:17, which is *not* the `v2` layout |
+| HASH (U585 only) | `st.hash`, `variant = "u5"` | SHA-1/224/256, MD5, HMAC; `ALGO` at bits 18:17, which is *not* the `v2` layout; its DMA request on GPDMA1 request 89 |
+| SAES (U585 only) | `st.saes` | at `0x420C0C00`, `SAES_IRQn` = 28, `RCC_AHB2ENR1.SAESEN` (bit 20): AES-128/256 ECB and CBC with Mode 2's key preparation, the `DATATYPE` swaps, `RDERR`/`WRERR`, `IPRST`; keys from the registers (in order, or `KEIF`), the DHUK, the BHK in TAMP's `BKP0R`–`BKP7R`, their XOR or the test key, with `KEYPROT` and the hardware keys' security-context check; wrapped and shared keys unwrapped into the key registers; erased by a confirmed tamper. The RHUK comes from the board's `seed` and the DHUK is this model's derivation of it (ST publishes neither). GPDMA1 requests 103/104; behind GTZC1 (`SECCFGR3` bit 15) on `stm32u585-tz` |
+| TAMP | `st.tamp` | at `0x46007C00`, `TAMP_IRQn` = 4, clocked by `RCC_APB3ENR.RTCAPBEN`, write-protected by `PWR_DBPR.DBP`, reset by `RCC_BDCR.BDRST` and nothing else: thirty-two backup registers that survive a system reset, with the TrustZone zones (`BKPRWSEC`/`BKPWSEC`), `TAMPSEC`/`TAMPPRIV`, `CNT1SEC`/`CNT1PRIV` on `stm32u585-tz`; eight tamper inputs (`TAMP_IN1` wired from PC13) in edge or level detection, confirmed (erase) or potential (block) mode, `TAMPxMSK`, `BKERASE`, `BKBLOCK`; the monotonic counter and its overflow as `ITAMP8`; `BHKLOCK` and the boot hardware key's bus to SAES. Active tamper mode and the other internal tampers' sources are storage |
 | DBGMCU | `st.dbgmcu`, `variant = "u5"` | at `0xE0044000`, `DEV_ID = 0x482`; the watchdog freeze bits are wired |
 | Device signature | `st.devinfo` | `FLASH_SIZE`, the UID (seeded) and the package word at `0x0BFA0500` |
 | GTZC1, GTZC2 (`stm32u585-tz` only) | `st.gtzc`, `variant = "u5-gtzc1"`/`"u5-gtzc2"` | TZSC, TZIC and MPCBB1–4, and the gates in front of every securable peripheral and SRAM; above |
@@ -194,6 +196,17 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
 - `tests/stm32u5_spi.rs` — always runs, on all three boards: SPI1 reads the
   JEDEC ID of a NOR flash put on the `spi1` bus, four frames in one packed
   `TXDR` write and one `RXDR` read (`tests/fixtures/stm32u5/spi-jedec.S`).
+- `tests/stm32u5_tamp.rs` — always runs, on all three boards: firmware
+  writes TAMP's backup registers and its monotonic counter, the test resets
+  the machine (a system reset) — after saving it and restoring the snapshot
+  into a fresh machine that must hash the same — and the firmware finds them
+  kept, enables tamper 1 and drives PC13 high: `TAMP1F`, the backup
+  registers erased, the counter kept (`tests/fixtures/stm32u5/tamp.S`).
+- `tests/stm32u5_saes.rs` — always runs, on the two U585 boards: firmware
+  encrypts and decrypts FIPS 197 Appendix C.1 through SAES, polling `CCF`
+  (`tests/fixtures/stm32u5/saes.S`). The unit tests carry FIPS 197 C.3,
+  SP 800-38A CBC, the DHUK's contexts, a wrap/unwrap round trip and the BHK
+  from TAMP.
 - `tests/stm32u5_hal.rs` — **ST's own HAL**, built by
   `scripts/fetch-testdata.sh stm32u5-hal` from pinned commits with
   `arm-none-eabi-gcc` and our app in `tests/fixtures/stm32u5-hal/`. It runs
@@ -216,18 +229,18 @@ again while its own handler ran.
 
 - **TrustZone** on `stm32u575`/`stm32u585`, above; on `stm32u585-tz`, the
   Secure register banks of the TrustZone-aware peripherals other than the
-  flash interface, and the MPCWM watermarks. `SAES` on all three.
+  flash interface and TAMP, and the MPCWM watermarks.
 - **The SPIs' and I2Cs' trigger inputs** (`AUTOCR.TRIGEN`) and the SPI
   `RDY` pin: stored, never driven.
 - **LPDMA1**, GPDMA1's triggers, and the request lines of the blocks the
   board does not model (the ADCs, DACs, SAIs, OCTOSPIs, MDF/ADF, LPTIMs,
   CORDIC, FMAC, UCPD, DCMI).
-- **The RTC and TAMP.** The U5 RTC is the newer layout (`ICSR`, `SR`/`MISR`/
-  `SCR`, tamper split out) and `st.rtc` is the F4/L4 one; unmapped rather than
-  wrong.
+- **The RTC.** The U5 RTC is the newer layout (`ICSR`, `SR`/`MISR`/`SCR`,
+  `PRIVCFGR`/`SECCFGR`, the tamper and backup registers split out into TAMP)
+  and `st.rtc` is the F4/L4 one; unmapped rather than wrong. TAMP is placed.
 - **SYSCFG**, the ADCs, DACs, comparators, op-amps, OCTOSPI,
   SDMMC, FDCAN, UCPD, SAI, MDF/ADF, DCMI, CORDIC, FMAC,
-  LPTIMs, TSC, RAMCFG, and on the U585 AES/SAES/PKA/OTFDEC. Several have
+  LPTIMs, TSC, RAMCFG, and on the U585 AES/PKA/OTFDEC. Several have
   models in the tree for other families (`stm32.octospi`, `stm32.sdmmc`);
   placing them needs their U5 deltas checked first.
   An access to any of these addresses is a BusFault.

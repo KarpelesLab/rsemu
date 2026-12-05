@@ -44,7 +44,7 @@ GTZC1_GATED = {
     "tim2", "tim3", "tim4", "tim5", "tim6", "tim7", "wwdg", "iwdg",
     "spi2", "usart2", "usart3", "uart4", "uart5", "i2c1", "i2c2", "i2c4",
     "tim1", "spi1", "tim8", "usart1", "tim15", "tim16", "tim17", "crc",
-    "icache", "dcache1", "otgfs", "hash", "rng", "fmc", "dma2d",
+    "icache", "dcache1", "otgfs", "hash", "rng", "saes", "fmc", "dma2d",
 }
 GTZC2_GATED = {"spi3", "lpuart1", "i2c3"}
 
@@ -61,11 +61,13 @@ def header(name, p):
     other = "stm32u585" if name == "stm32u575" else "stm32u575"
     crypto = (
         "It is the U575 plus the HASH processor (SHA-1/SHA-224/SHA-256/MD5,\n"
-        "# HMAC) at AHB2 + 0xa0400. The AES, SAES, PKA and OTFDEC units the U585\n"
-        "# also has are not modelled; their addresses are unmapped."
+        "# HMAC) at AHB2 + 0xa0400 and the secure AES coprocessor (SAES) at\n"
+        "# AHB2 + 0xa0c00, its boot hardware key in TAMP's backup registers. The\n"
+        "# AES, PKA and OTFDEC units the U585 also has are not modelled; their\n"
+        "# addresses are unmapped."
         if p["hash"]
         else "The U585 is the same die with the crypto blocks bonded out: see\n"
-        f"# machines/{other}.machine, which adds the HASH unit."
+        f"# machines/{other}.machine, which adds the HASH unit and SAES."
     )
     return f"""# {name} — an {p['title']}.
 #
@@ -168,6 +170,8 @@ def header_tz(name, p):
 #   with its own keys, lock, flags and interrupt (FLASH_S_IRQn, 7), and the
 #   SECWMx watermarks — every page Secure from the factory — deciding which
 #   pages each set may program and erase.
+# * **TAMP** has its TrustZone half (`tzen = true` on `st.tamp`, RM0456
+#   §64.4.5): TAMPSEC, CNT1SEC and the backup registers' Secure zones.
 # * **Not modelled**: the other TrustZone-aware peripherals' own Secure
 #   registers (GPIO, RCC, PWR, EXTI) — they answer both worlds as on the
 #   TZEN = 0 part — and the watermark controllers' hold on the external
@@ -342,8 +346,15 @@ def body(name, p):
     w("  # host channels, six endpoints, 1.25 KiB of FIFO, CID 0x3000 -- on the")
     w("  # named bus `usb`, its 48 MHz a fixed domain (HSI48, hse * 3).")
     w("  object otgfs \"usb.dwc2\" { clock = hse * 3, bus = \"usb\", variant = \"u5\" }")
+    w("  # TAMP (RM0456 §64): the backup registers and tamper detection the U5's")
+    w("  # RTC no longer carries, in the backup domain. TAMP_IN1 is PC13")
+    w("  # (§63.3.3); the other tamper pins are the board's to wire.")
+    w(f"  object tamp \"st.tamp\" {{ tzen = {'true' if tz else 'false'} }}")
     if p["hash"]:
         w("  object hash \"st.hash\" { variant = \"u5\" }")
+        w("  # SAES (RM0456 §50): its RHUK, and so its DHUK, from `seed`; its boot")
+        w("  # hardware key from TAMP_BKP0R..BKP7R over the dedicated bus.")
+        w("  object saes \"st.saes\" { seed = seed, tamp = tamp }")
     w("  # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same")
     w("  # bus as the core.")
     w(f"  object gpdma1 \"st.gpdma\" {{ clock = hclk, space = mem, tzen = {'true' if tz else 'false'} }}")
@@ -442,6 +453,7 @@ def body(name, p):
         maps.append((f"ahb2-base + 0x{i * 0x400:04x}", "0x34", f"gpio{c}"))
     if p["hash"]:
         maps.append(("ahb2-base + 0xa0400", "0x330", "hash"))
+        maps.append(("ahb2-base + 0xa0c00", "0x400", "saes"))
     maps.append(("ahb2-base + 0x20000", "256K", "otgfs"))
     maps.append(("ahb2-base + 0xb0400", "0x120", "fmc"))
     maps += [
@@ -449,6 +461,7 @@ def body(name, p):
         ("apb3-base + 0x2000", "0x50", "spi3"),
         ("apb3-base + 0x2400", "0x34", "lpuart1"),
         ("apb3-base + 0x2800", "0x30", "i2c3"),
+        ("apb3-base + 0x7c00", "0x400", "tamp"),
         ("ahb3-base + 0x0800", "0x98", "pwr"),
         ("ahb3-base + 0x0c00", "0x118", "rcc"),
         ("ahb3-base + 0x2000", "0x88", "exti"),
@@ -484,6 +497,7 @@ def body(name, p):
     irqs = [
         ("wwdg.ewi", 0, "WWDG"),
         ("eflash.irq", 6, "FLASH"),
+        ("tamp.irq", 4, "TAMP"),
         ("rcc.irq", 9, "RCC"),
         ("iwdg.irq", 27, "IWDG (early wakeup)"),
     ]
@@ -531,6 +545,7 @@ def body(name, p):
     ]
     if p["hash"]:
         irqs.append(("hash.irq", 96, "HASH"))
+        irqs.append(("saes.irq", 28, "SAES"))
     if tz:
         irqs.append(("eflash.irq-s", 7, "FLASH_S"))
         irqs.append(("gtzcirq.out", 8, "GTZC"))
@@ -580,6 +595,12 @@ def body(name, p):
         for pin, label in extra:
             reqs.append((f"{tim}.{pin}", k, f"{tim}_{label}"))
             k += 1
+    if p["hash"]:
+        reqs += [
+            ("hash.dma", 89, "hash_in"),
+            ("saes.dma-in", 103, "saes_in"),
+            ("saes.dma-out", 104, "saes_out"),
+        ]
     reqs.sort(key=lambda t: t[1])
     for src, n, label in reqs:
         w(f"  wire {src:<16} -> gpdma1.req{n:<3} # {label}_dma")
@@ -597,6 +618,7 @@ def body(name, p):
     gates += [("ahb2", i, f"gpio{c}") for i, c in enumerate(PORTS)]
     if p["hash"]:
         gates.append(("ahb2", 17, "hash"))
+        gates.append(("ahb2", 20, "saes"))
     gates.append(("ahb2", 14, "otgfs"))
     gates.append(("ahb2", 18, "rng"))
     gates += [("apb1", i, f"tim{i + 2}") for i in range(6)]
@@ -619,6 +641,8 @@ def body(name, p):
         ("apb3", 5, "spi3"),
         ("apb3", 6, "lpuart1"),
         ("apb3", 7, "i2c3"),
+        # RTCAPBEN clocks the RTC's and TAMP's APB; it has no reset bit.
+        ("apb3", 21, "tamp"),
         ("ahb2b", 0, "fmc"),
     ]
     for bus, bit, dev in gates:
@@ -626,11 +650,16 @@ def body(name, p):
         en, rst = (f"{bus[:-1]}enb", f"{bus[:-1]}rstb") if bus.endswith("b") else (f"{bus}en", f"{bus}rst")
         w(f"  wire rcc.{en}{bit:<2} -> {dev}.enable")
         # PWR has no reset bit in AHB3RSTR.
-        if dev != "pwr":
+        if dev not in ("pwr", "tamp"):
             w(f"  wire rcc.{rst}{bit:<2} -> {dev}.reset")
     w("")
     w("  # Backup-domain write protection: PWR_DBPR.DBP unlocks RCC_BDCR.")
     w("  wire pwr.dbp -> rcc.dbp")
+    w("  wire pwr.dbp -> tamp.dbp")
+    w("  # RCC_BDCR.BDRST resets the backup domain, TAMP's registers with it.")
+    w("  wire rcc.bdrst -> tamp.bdrst")
+    w("  # PC13 is TAMP_IN1 whatever the port does with it (§63.3.3).")
+    w("  wire gpioc.p13 -> tamp.in1")
     w("")
     w("  # Resets. Each watchdog latches its own cause in RCC_CSR; they meet at a")
     w("  # wire.or rather than sharing a net, so firmware can still tell which one")

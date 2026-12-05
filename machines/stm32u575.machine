@@ -6,7 +6,7 @@
 # 1 MiB banks, 768 KiB of SRAM in four blocks plus 2 KiB of backup SRAM, in
 # the LQFP144 package used on ST's NUCLEO-U575ZI-Q.
 # The U585 is the same die with the crypto blocks bonded out: see
-# machines/stm32u585.machine, which adds the HASH unit.
+# machines/stm32u585.machine, which adds the HASH unit and SAES.
 #
 # Generated, with its sibling, by scripts/gen-stm32u5-machines.py: the two
 # parts differ only in their crypto blocks, so both files come from one
@@ -193,6 +193,10 @@ machine "stm32u575" {
   # host channels, six endpoints, 1.25 KiB of FIFO, CID 0x3000 -- on the
   # named bus `usb`, its 48 MHz a fixed domain (HSI48, hse * 3).
   object otgfs "usb.dwc2" { clock = hse * 3, bus = "usb", variant = "u5" }
+  # TAMP (RM0456 §64): the backup registers and tamper detection the U5's
+  # RTC no longer carries, in the backup domain. TAMP_IN1 is PC13
+  # (§63.3.3); the other tamper pins are the board's to wire.
+  object tamp "st.tamp" { tzen = false }
   # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same
   # bus as the core.
   object gpdma1 "st.gpdma" { clock = hclk, space = mem, tzen = false }
@@ -262,6 +266,7 @@ machine "stm32u575" {
   map mem apb3-base + 0x2000   size 0x50  = spi3
   map mem apb3-base + 0x2400   size 0x34  = lpuart1
   map mem apb3-base + 0x2800   size 0x30  = i2c3
+  map mem apb3-base + 0x7c00   size 0x400 = tamp
   map mem ahb3-base + 0x0800   size 0x98  = pwr
   map mem ahb3-base + 0x0c00   size 0x118 = rcc
   map mem ahb3-base + 0x2000   size 0x88  = exti
@@ -271,6 +276,7 @@ machine "stm32u575" {
   # Interrupts: `IRQn_Type` in stm32u585xx.h, interrupt n -> cpu.irq{n}
   # ---------------------------------------------------------------------
   wire wwdg.ewi      -> cpu.irq0    # WWDG
+  wire tamp.irq      -> cpu.irq4    # TAMP
   wire eflash.irq    -> cpu.irq6    # FLASH
   wire rcc.irq       -> cpu.irq9    # RCC
   wire iwdg.irq      -> cpu.irq27   # IWDG (early wakeup)
@@ -504,11 +510,17 @@ machine "stm32u575" {
   wire rcc.apb3rst6  -> lpuart1.reset
   wire rcc.apb3en7  -> i2c3.enable
   wire rcc.apb3rst7  -> i2c3.reset
+  wire rcc.apb3en21 -> tamp.enable
   wire rcc.ahb2enb0  -> fmc.enable
   wire rcc.ahb2rstb0  -> fmc.reset
 
   # Backup-domain write protection: PWR_DBPR.DBP unlocks RCC_BDCR.
   wire pwr.dbp -> rcc.dbp
+  wire pwr.dbp -> tamp.dbp
+  # RCC_BDCR.BDRST resets the backup domain, TAMP's registers with it.
+  wire rcc.bdrst -> tamp.bdrst
+  # PC13 is TAMP_IN1 whatever the port does with it (§63.3.3).
+  wire gpioc.p13 -> tamp.in1
 
   # Resets. Each watchdog latches its own cause in RCC_CSR; they meet at a
   # wire.or rather than sharing a net, so firmware can still tell which one
