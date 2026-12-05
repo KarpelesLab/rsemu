@@ -181,6 +181,8 @@
 //! [`Variant::L4`]; the register-by-register comparison is the table in
 //! `docs/platforms/stm32l4.md`. Everything not listed there is the F4 model
 //! unchanged, and `variant = "f4"` — the default — is this file as it was.
+//! `variant = "h7"` is the STM32H742/743/753's OTG_HS core as **RM0433 Rev 9
+//! §57** describes it: the L4's behaviour plus what [`Variant::H7`] lists.
 //!
 //! # The clock gate
 //!
@@ -361,6 +363,10 @@ const GNPTXSTS: u64 = 0x02c;
 const GCCFG: u64 = 0x038;
 /// The vendor's user-ID slot — ST calls it `CID`.
 const CID: u64 = 0x03c;
+/// `GLPMCFG`, the LPM configuration ([`Variant::H7`]; RM0433 §57.14.17).
+const GLPMCFG: u64 = 0x054;
+/// `GDFIFOCFG`, the DMA FIFO split ([`Variant::H7`]; RM0433 §57.14.18).
+const GDFIFOCFG: u64 = 0x05c;
 /// Host periodic transmit FIFO size.
 const HPTXFSIZ: u64 = 0x100;
 /// Host configuration: the PHY clock select.
@@ -414,6 +420,18 @@ const OTGINT_SEDET: u32 = 1 << 2;
 /// `AVALOVAL`, `BVALOEN`, `BVALOVAL`), `EHEN` at 12 and `OTGVER` at 20 —
 /// every bit RM0351 §47.15.1's layout marks `rw`.
 const OTGCTL_WRITABLE_L4: u32 = OTGCTL_WRITABLE | (0x3f << 2) | (1 << 12) | (1 << 20);
+/// `CURMOD`, bit 21 of an H7's `GOTGCTL`: "Current mode of operation …
+/// 1: Host mode" (RM0433 §57.14.1). Read-only.
+const OTGCTL_H7_CURMOD: u32 = 1 << 21;
+
+/// `GLPMCFG`'s bits software may set on [`Variant::H7`] (RM0433 §57.14.17):
+/// `LPMEN` … `L1DSEN` at 12:0, `LPMCHIDX` 20:17, `LPMRCNT` 23:21 and `ENBESL`
+/// 28. The status fields read zero — no LPM transaction is modelled — and
+/// `SNDLPM` (24), which hardware clears when the transaction it starts is
+/// over, reads zero for the same reason.
+const LPMCFG_WRITABLE_H7: u32 = 0x1fff | (0xf << 17) | (0x7 << 21) | (1 << 28);
+/// `GDFIFOCFG` out of reset (RM0433 §57.14.18).
+const GDFIFOCFG_RESET_H7: u32 = 0x03b8_0400;
 
 // -- GAHBCFG ----------------------------------------------------------------
 
@@ -421,6 +439,9 @@ const OTGCTL_WRITABLE_L4: u32 = OTGCTL_WRITABLE | (0x3f << 2) | (1 << 12) | (1 <
 const AHBCFG_GINTMSK: u32 = 1 << 0;
 /// What software may set. `DMAEN` is not in it — this core has no DMA.
 const AHBCFG_WRITABLE: u32 = AHBCFG_GINTMSK | (0xf << 1) | (1 << 7) | (1 << 8);
+/// `DMAEN`, bit 5, which [`Variant::H7`] stores (RM0433 §57.14.3) and which
+/// no transfer here reads: the internal DMA is not modelled.
+const AHBCFG_DMAEN: u32 = 1 << 5;
 
 // -- GUSBCFG ----------------------------------------------------------------
 
@@ -446,6 +467,17 @@ const USBCFG_RESET_VALUE: u32 = 0x0000_0a00 | USBCFG_PHYSEL;
 /// `GUSBCFG` out of reset on [`Variant::L4`]: RM0351 §47.15.4, "Reset value:
 /// 0b0X00 0000 0000 0000 0001 0100 0100 0000" — `TRDT` is 5 rather than 2.
 const USBCFG_RESET_VALUE_L4: u32 = 0x0000_1400 | USBCFG_PHYSEL;
+/// `GUSBCFG` out of reset on [`Variant::H7`]: RM0433 §57.14.4, "Reset value:
+/// 0b0X00 0000 0000 0000 0001 0100 0001 0000" — `TRDT` 5, `PHYSEL` clear,
+/// and bit 4, reserved, set.
+const USBCFG_RESET_VALUE_H7: u32 = 0x0000_1410;
+/// Bit 4 of an H7's `GUSBCFG`: "Res." in §57.14.4's layout, one in its reset
+/// value, so it reads one and keeps it.
+const USBCFG_H7_FIXED: u32 = 1 << 4;
+/// What software may set on [`Variant::H7`]: the F4's set plus `PHYLPC` (15)
+/// and the ULPI controls at 25:17 (`ULPIFSLS` … `ULPIIPD`), stored — no ULPI
+/// PHY is modelled (§57.14.4).
+const USBCFG_WRITABLE_H7: u32 = USBCFG_WRITABLE | (1 << 15) | (0x1ff << 17);
 /// `SRPCAP`, bit 8.
 const USBCFG_SRPCAP: u32 = 1 << 8;
 /// `HNPCAP`, bit 9.
@@ -807,6 +839,41 @@ pub enum Variant {
     /// host channels, 6 endpoints and 1.25 KiB of FIFO RAM (§47.2.2, Table
     /// 322, §47.2.1), and `CID` resets to `0x0000_2000` (§47.15.16).
     L4,
+    /// The STM32H742/743/753's OTG_HS core, from **RM0433 Rev 9 §57**. Both
+    /// of an H743's controllers are this core — OTG1 at `0x4004_0000` and
+    /// OTG2 at `0x4008_0000` — and a board says which one is which through
+    /// `speed` and the counts. It is [`Variant::L4`] in every respect listed
+    /// there (the `GCCFG` layout and `PWRDWN`, the B-session sensing and
+    /// override, `SRQINT`/`SEDET`, the `GOTGCTL` override bits, and the bits
+    /// a core soft reset keeps — §57.14.5's list is RM0351's), and differs
+    /// in these:
+    ///
+    /// * **`GUSBCFG` resets to `0x0000_1410`** (§57.14.4): `PHYSEL` is a
+    ///   plain read-write bit, clear out of reset, whatever `speed` says —
+    ///   the HS core selects its embedded full-speed PHY by setting it.
+    ///   `PHYLPC` and the ULPI controls (25:17) store; reserved bit 4 reads
+    ///   one.
+    /// * **`GAHBCFG.DMAEN` stores** (§57.14.3), with `HBSTLEN`. The internal
+    ///   DMA is **not modelled**: a driver that sets `DMAEN` still moves its
+    ///   packets through the FIFO windows here, and one that relies on the
+    ///   core mastering the bus will see nothing arrive.
+    /// * **`GOTGCTL.CURMOD`** (bit 21) reads one in host mode (§57.14.1).
+    /// * **`GLPMCFG`** (`0x54`, §57.14.17) stores its control bits and
+    ///   **`GDFIFOCFG`** (`0x5C`, §57.14.18) resets to `0x03B8_0400` and
+    ///   stores; no LPM transaction is modelled.
+    /// * **`HPTXFSIZ` resets to `0x0400_0800`** (§57.14.19) and **`DIEPTXFx`
+    ///   to `0x0200_0400` + `0x200` × (*x* − 1)** for *x* = 1 to 8
+    ///   (§57.14.20, "Block 1" to "Block 8").
+    /// * **`CID` resets to `0x0000_2300`** (§57.14.16) when the board does
+    ///   not set `cid`.
+    ///
+    /// The part's counts are properties, as for the L4: the OTG_HS core has
+    /// 16 host channels, 9 bidirectional endpoints including EP0 and 4 KiB
+    /// of FIFO RAM (§57.2, "It features a dedicated RAM of 4 Kbytes",
+    /// "Up to 16 host channels", and the implementation table's "Device
+    /// bidirectional endpoints (including EP0): 9"), which are the `h7`
+    /// defaults of `channels`, `endpoints` and `fifo`.
+    H7,
 }
 
 impl Variant {
@@ -816,8 +883,16 @@ impl Variant {
         match name {
             "f4" => Some(Variant::F4),
             "l4" => Some(Variant::L4),
+            "h7" => Some(Variant::H7),
             _ => None,
         }
+    }
+
+    /// Whether this is one of the later instances of the core whose
+    /// session-sensing `GCCFG` and soft-reset rules are RM0351 §47's:
+    /// [`Variant::L4`] or [`Variant::H7`].
+    const fn senses_sessions(self) -> bool {
+        matches!(self, Variant::L4 | Variant::H7)
     }
 }
 
@@ -1048,6 +1123,9 @@ struct State {
     hprt: u32,
     haintmsk: u32,
     pcgcctl: u32,
+    /// `GLPMCFG` and `GDFIFOCFG`, [`Variant::H7`] only.
+    glpmcfg: u32,
+    gdfifocfg: u32,
     /// Sixteen always, whatever [`Params::channels`] is: a snapshot's shape
     /// must not depend on a construction property, or a state saved by one
     /// board would not load into another built from the same class.
@@ -1072,6 +1150,12 @@ impl State {
             state.gusbcfg = USBCFG_RESET_VALUE_L4;
             // RM0351 §47.15.20: "Reset value: 0x0200 0400".
             state.hptxfsiz = 0x0200_0400;
+        }
+        if variant == Variant::H7 {
+            state.gusbcfg = USBCFG_RESET_VALUE_H7;
+            // RM0433 §57.14.19: "Reset value: 0x0400 0800".
+            state.hptxfsiz = 0x0400_0800;
+            state.gdfifocfg = GDFIFOCFG_RESET_H7;
         }
         state.dev = device::DeviceState::reset_for(variant);
         state
@@ -1107,6 +1191,8 @@ impl State {
             hprt: 0,
             haintmsk: 0,
             pcgcctl: 0,
+            glpmcfg: 0,
+            gdfifocfg: 0,
             channels: core::array::from_fn(|_| Channel::default()),
             rx: RxFifo::default(),
             dev: device::DeviceState::reset(),
@@ -1387,7 +1473,7 @@ impl Dwc2 {
     fn phy_powered(&self, state: &State) -> bool {
         match self.variant {
             Variant::F4 => true,
-            Variant::L4 => state.gccfg & CCFG_L4_PWRDWN != 0,
+            Variant::L4 | Variant::H7 => state.gccfg & CCFG_L4_PWRDWN != 0,
         }
     }
 
@@ -1401,7 +1487,7 @@ impl Dwc2 {
     fn b_session_valid(&self, state: &State) -> bool {
         match self.variant {
             Variant::F4 => true,
-            Variant::L4 => {
+            Variant::L4 | Variant::H7 => {
                 if state.gotgctl & OTGCTL_BVALOEN != 0 {
                     state.gotgctl & OTGCTL_BVALOVAL != 0
                 } else {
@@ -2176,10 +2262,17 @@ impl Dwc2 {
                         value |= OTGCTL_BSVLD;
                     }
                 }
+                if self.variant == Variant::H7 && Dwc2::host_mode(&state) {
+                    value |= OTGCTL_H7_CURMOD;
+                }
                 value
             }
             GOTGINT => state.gotgint,
-            GAHBCFG => state.gahbcfg & AHBCFG_WRITABLE,
+            GAHBCFG => state.gahbcfg & self.ahbcfg_writable(),
+            GUSBCFG if self.variant == Variant::H7 => {
+                // `PHYSEL` is the guest's to choose on the HS core.
+                (state.gusbcfg & USBCFG_WRITABLE_H7) | USBCFG_H7_FIXED
+            }
             GUSBCFG => {
                 let mut value = state.gusbcfg & USBCFG_WRITABLE;
                 if self.params.max_speed != Speed::High {
@@ -2226,6 +2319,8 @@ impl Dwc2 {
             }
             GCCFG => state.gccfg,
             CID => state.cid,
+            GLPMCFG if self.variant == Variant::H7 => state.glpmcfg,
+            GDFIFOCFG if self.variant == Variant::H7 => state.gdfifocfg,
             HPTXFSIZ => state.hptxfsiz,
             HCFG => {
                 let mut value = state.hcfg & HCFG_FSLSPCS_MASK;
@@ -2355,10 +2450,10 @@ impl Dwc2 {
                 after = self.after_session_write();
             }
             GOTGINT => state.gotgint &= !value,
-            GAHBCFG => state.gahbcfg = value & AHBCFG_WRITABLE,
+            GAHBCFG => state.gahbcfg = value & self.ahbcfg_writable(),
             GUSBCFG => {
                 let was_host = Dwc2::host_mode(&state);
-                state.gusbcfg = value & USBCFG_WRITABLE;
+                state.gusbcfg = value & self.usbcfg_writable();
                 if Dwc2::host_mode(&state) != was_host {
                     state.gintsts |= GINT_CIDSCHG;
                     after = After::Port;
@@ -2413,7 +2508,7 @@ impl Dwc2 {
             GNPTXFSIZ => state.gnptxfsiz = value,
             GCCFG => match self.variant {
                 Variant::F4 => state.gccfg = value,
-                Variant::L4 => {
+                Variant::L4 | Variant::H7 => {
                     state.gccfg = value & CCFG_L4_WRITABLE;
                     // `PWRDWN` and `VBDEN` both decide whether the device half
                     // is on the bus.
@@ -2421,6 +2516,10 @@ impl Dwc2 {
                 }
             },
             CID => state.cid = value,
+            GLPMCFG if self.variant == Variant::H7 => {
+                state.glpmcfg = value & LPMCFG_WRITABLE_H7;
+            }
+            GDFIFOCFG if self.variant == Variant::H7 => state.gdfifocfg = value,
             HPTXFSIZ => state.hptxfsiz = value,
             HCFG => state.hcfg = value & HCFG_FSLSPCS_MASK,
             HFIR => state.hfir = value & 0xffff,
@@ -2452,7 +2551,7 @@ impl Dwc2 {
             _ => {}
         }
 
-        if self.variant == Variant::L4 && after != After::CoreReset {
+        if self.variant.senses_sessions() && after != After::CoreReset {
             // RM0351 §47.6.2: `SRQINT` as the B-session becomes valid in
             // device mode, `SEDET` as it is lost.
             match (session, self.device_session(&state)) {
@@ -2475,7 +2574,23 @@ impl Dwc2 {
     fn otgctl_writable(&self) -> u32 {
         match self.variant {
             Variant::F4 => OTGCTL_WRITABLE,
-            Variant::L4 => OTGCTL_WRITABLE_L4,
+            Variant::L4 | Variant::H7 => OTGCTL_WRITABLE_L4,
+        }
+    }
+
+    /// `GAHBCFG`'s writable bits on this variant.
+    fn ahbcfg_writable(&self) -> u32 {
+        match self.variant {
+            Variant::F4 | Variant::L4 => AHBCFG_WRITABLE,
+            Variant::H7 => AHBCFG_WRITABLE | AHBCFG_DMAEN,
+        }
+    }
+
+    /// `GUSBCFG`'s writable bits on this variant.
+    fn usbcfg_writable(&self) -> u32 {
+        match self.variant {
+            Variant::F4 | Variant::L4 => USBCFG_WRITABLE,
+            Variant::H7 => USBCFG_WRITABLE_H7,
         }
     }
 
@@ -2486,7 +2601,7 @@ impl Dwc2 {
     fn after_session_write(&self) -> After {
         match self.variant {
             Variant::F4 => After::Nothing,
-            Variant::L4 => After::Gadget,
+            Variant::L4 | Variant::H7 => After::Gadget,
         }
     }
 
@@ -2529,7 +2644,8 @@ impl Dwc2 {
                 ram: core::mem::take(&mut state.ram),
                 ..State::reset_for(self.params, self.variant)
             };
-            if self.variant == Variant::L4 {
+            if self.variant.senses_sessions() {
+                // RM0351 §47.15.5 and RM0433 §57.14.5 give the same list.
                 fresh.gccfg = state.gccfg;
                 // `STPPCLK` and `GATEHCLK`.
                 fresh.pcgcctl = state.pcgcctl & 0x3;
@@ -2647,6 +2763,12 @@ impl Dwc2 {
         for &word in &state.ram {
             w.write_u32(word)?;
         }
+        // An H7's two registers no other variant has, last, so the F4's and
+        // the L4's encodings are what they were.
+        if self.variant == Variant::H7 {
+            w.write_u32(state.glpmcfg)?;
+            w.write_u32(state.gdfifocfg)?;
+        }
         Ok(())
     }
 
@@ -2675,6 +2797,8 @@ impl Dwc2 {
             hprt: r.read_u32()?,
             haintmsk: r.read_u32()?,
             pcgcctl: r.read_u32()?,
+            glpmcfg: 0,
+            gdfifocfg: 0,
             channels: core::array::from_fn(|_| Channel::default()),
             rx: RxFifo::default(),
             dev: device::DeviceState::reset(),
@@ -2725,6 +2849,15 @@ impl Dwc2 {
                 *word = r.read_u32()?;
             }
         }
+        if self.variant == Variant::H7 {
+            restored.glpmcfg = r.read_u32()?;
+            restored.gdfifocfg = r.read_u32()?;
+            if restored.glpmcfg & !LPMCFG_WRITABLE_H7 != 0 {
+                return Err(Error::State(String::from(
+                    "usb.dwc2: a GLPMCFG with bits no write sets",
+                )));
+            }
+        }
 
         {
             let mut state = self.state.lock();
@@ -2764,22 +2897,23 @@ impl Dwc2Controller {
     ///
     /// * `bus` — the named [`UsbBus`] this controller is the root of. Required.
     /// * `channels` — how many host channels, 1 to 16. Defaults to 8, which is
-    ///   what STM32's OTG_FS has.
+    ///   what STM32's OTG_FS has, and to 16 on `h7`.
     /// * `endpoints` — how many device-mode endpoints, 1 to 16. Defaults to 4,
-    ///   which is what STM32's OTG_FS has.
+    ///   which is what STM32's OTG_FS has, and to 9 on `h7`.
     /// * `port` — which port of `bus` the device half plugs into when firmware
     ///   selects device mode. Defaults to 0, the port a host controller on the
     ///   same bus roots.
     /// * `fifo` — 32-bit words of dedicated FIFO RAM. Defaults to 320, which is
-    ///   the 1.25 KiB of an OTG_FS.
+    ///   the 1.25 KiB of an OTG_FS, and to 1024 (4 KiB) on `h7`.
     /// * `phyclock` — clock-domain ticks in one PHY clock. Defaults to 1, the
     ///   controller sitting on its own 48 MHz domain.
     /// * `speed` — `"full"` (default) for an OTG_FS, `"high"` for the same core
     ///   behind a high-speed PHY.
     /// * `cid` — what the vendor's user-ID register reads. Defaults to zero,
-    ///   because the value belongs to the part rather than to the core.
-    /// * `variant` — whose instance of the core: `"f4"` (default) or `"l4"`.
-    ///   See [`Variant`].
+    ///   because the value belongs to the part rather than to the core — except
+    ///   on `h7`, the one variant that is a single part: `0x0000_2300`.
+    /// * `variant` — whose instance of the core: `"f4"` (default), `"l4"` or
+    ///   `"h7"`. See [`Variant`].
     ///
     /// # Errors
     ///
@@ -2789,25 +2923,30 @@ impl Dwc2Controller {
     pub fn new(props: &Props) -> Result<Dwc2Controller> {
         let mut r = props.reader();
         let bus_name = r.require_str("bus")?.to_string();
-        let channels = r.or_range("channels", 8u64, 1..=MAX_CHANNELS as u64)?;
-        let endpoints = r.or_range("endpoints", 4u64, 1..=MAX_ENDPOINTS as u64)?;
-        let port = r.or_range("port", u64::from(ROOT_PORT), 0..=u64::from(u8::MAX))?;
-        let fifo = r.or_range("fifo", 320u64, 1..=u64::from(FIFO_DEPTH_MASK))?;
-        let phyclock = r.or_range("phyclock", 1u64, 1..=u64::from(u32::MAX))?;
-        let speed = r.or_str("speed", "full")?.to_string();
-        let cid = r.or_range("cid", 0u64, 0..=u64::from(u32::MAX))?;
-        let variant = r.or_str("variant", "f4")?.to_string();
-        r.finish()?;
-
-        let Some(variant) = Variant::from_name(&variant) else {
+        let name = r.or_str("variant", "f4")?.to_string();
+        let Some(variant) = Variant::from_name(&name) else {
             return Err(Error::Config {
                 at: String::from(CLASS_NAME),
                 message: alloc::format!(
-                    "`variant` is whose instance of the core this is, so it is `f4` or `l4`, \
-                     not `{variant}`"
+                    "`variant` is whose instance of the core this is, so it is `f4`, `l4` or \
+                     `h7`, not `{name}`"
                 ),
             });
         };
+        // The H7's OTG_HS core: 16 channels, 9 endpoints, 4 KiB of FIFO and
+        // `CID` 0x2300 (RM0433 §57.2, §57.14.16).
+        let (channels, endpoints, fifo, cid) = match variant {
+            Variant::H7 => (16u64, 9u64, 1024u64, 0x2300u64),
+            Variant::F4 | Variant::L4 => (8, 4, 320, 0),
+        };
+        let channels = r.or_range("channels", channels, 1..=MAX_CHANNELS as u64)?;
+        let endpoints = r.or_range("endpoints", endpoints, 1..=MAX_ENDPOINTS as u64)?;
+        let port = r.or_range("port", u64::from(ROOT_PORT), 0..=u64::from(u8::MAX))?;
+        let fifo = r.or_range("fifo", fifo, 1..=u64::from(FIFO_DEPTH_MASK))?;
+        let phyclock = r.or_range("phyclock", 1u64, 1..=u64::from(u32::MAX))?;
+        let speed = r.or_str("speed", "full")?.to_string();
+        let cid = r.or_range("cid", cid, 0..=u64::from(u32::MAX))?;
+        r.finish()?;
 
         let max_speed = match speed.as_str() {
             "full" => Speed::Full,
@@ -3127,7 +3266,8 @@ static DWC2_PROPERTIES: &[PropertySpec] = &[
         name: "variant",
         kind: ValueKind::Str,
         required: false,
-        summary: "whose instance of the core: `f4` (default, RM0090) or `l4` (RM0351)",
+        summary: "whose instance of the core: `f4` (default, RM0090), `l4` (RM0351) or `h7` \
+                  (RM0433 §57, the OTG_HS core)",
     },
 ];
 
@@ -3188,7 +3328,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("phyclock", ValueKind::Uint).range(1, u64::from(u32::MAX)))
         .prop(PropSchema::new("speed", ValueKind::Str).values(&["full", "high"]))
         .prop(PropSchema::new("cid", ValueKind::Uint).range(0, u64::from(u32::MAX)))
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4"]))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "h7"]))
         .port(pin::IRQ, PortDir::Out)
         .port(gate::ENABLE_PIN, PortDir::In)
         .port(gate::RESET_PIN, PortDir::In)

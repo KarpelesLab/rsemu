@@ -1413,10 +1413,11 @@ fn an_l4_snapshot_round_trips_and_comes_back_onto_the_bus() {
     );
 }
 #[test]
-fn a_variant_is_f4_unless_a_board_says_l4() {
+fn a_variant_is_f4_unless_a_board_says_l4_or_h7() {
     assert_eq!(Variant::from_name("l4"), Some(Variant::L4));
     assert_eq!(Variant::from_name("f4"), Some(Variant::F4));
-    assert_eq!(Variant::from_name("h7"), None);
+    assert_eq!(Variant::from_name("h7"), Some(Variant::H7));
+    assert_eq!(Variant::from_name("u5"), None);
     assert_eq!(Variant::default(), Variant::F4);
     assert_eq!(gadget().controller.core().variant(), Variant::F4);
     assert_eq!(l4().controller.core().variant(), Variant::L4);
@@ -1822,4 +1823,186 @@ fn an_l4_raises_srqint_as_its_b_session_becomes_valid_and_sedet_as_it_ends() {
     f4.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
     f4.write(GCCFG, 0x003f_0000);
     assert_eq!(f4.read(GINTSTS) & SRQINT, 0);
+}
+
+// ---------------------------------------------------------------------------
+// The STM32H742/743/753 OTG_HS core (`variant = "h7"`, RM0433 Rev 9 §57)
+// ---------------------------------------------------------------------------
+
+use super::super::{
+    AHBCFG_DMAEN, GDFIFOCFG, GLPMCFG, OTGCTL_H7_CURMOD, USBCFG_FHMOD, USBCFG_RESET_VALUE_H7,
+};
+use crate::core::props::Props;
+
+/// An H743's OTG controller as a board builds it: the class with
+/// `variant = "h7"` and nothing else, so every count and `CID` is the
+/// variant's default.
+fn h7() -> Fixture {
+    let controller = Dwc2Controller::new(&Props::new().with("bus", "usb").with("variant", "h7"))
+        .expect("an h7 core");
+    let bus = Arc::clone(controller.core().bus());
+    let region = controller.region("").expect("the register block");
+    let ops = match region.kind() {
+        RegionKind::Io(ops) => Arc::clone(ops),
+        other => panic!("expected an io region, got {other:?}"),
+    };
+    Fixture {
+        controller,
+        bus,
+        ops,
+    }
+}
+
+#[test]
+fn an_h7_comes_out_of_reset_with_rm0433s_values() {
+    let g = h7();
+    assert_eq!(
+        g.read(GUSBCFG),
+        USBCFG_RESET_VALUE_H7,
+        "§57.14.4: 0b0X00 0000 0000 0000 0001 0100 0001 0000"
+    );
+    assert_eq!(g.read(GUSBCFG) & USBCFG_PHYSEL, 0, "PHYSEL clear");
+    assert_eq!(g.read(GRSTCTL), RSTCTL_AHBIDL, "§57.14.5: 0x8000 0000");
+    assert_eq!(g.read(GAHBCFG), 0, "§57.14.3");
+    assert_eq!(g.read(GCCFG) & 0xffff_0000, 0, "§57.14.15: 0x0000 XXXX");
+    assert_eq!(g.read(CID), 0x0000_2300, "§57.14.16, the variant's default");
+    assert_eq!(g.read(GLPMCFG), 0, "§57.14.17");
+    assert_eq!(g.read(GDFIFOCFG), 0x03b8_0400, "§57.14.18");
+    assert_eq!(g.read(HPTXFSIZ), 0x0400_0800, "§57.14.19");
+    for x in 0..8u32 {
+        assert_eq!(
+            g.read(DIEPTXF_BASE + 4 * u64::from(x)),
+            0x0200_0400 + 0x200 * x,
+            "§57.14.20: DIEPTXF{}",
+            x + 1
+        );
+    }
+    let core = g.controller.core();
+    assert_eq!(core.variant(), Variant::H7);
+    // The F4 and the L4 have no GLPMCFG or GDFIFOCFG here.
+    for other in [gadget(), l4()] {
+        other.write(GLPMCFG, 1);
+        assert_eq!(other.read(GLPMCFG), 0);
+        assert_eq!(other.read(GDFIFOCFG), 0);
+    }
+}
+
+#[test]
+fn an_h7_has_nine_endpoints_and_sixteen_channels() {
+    let g = h7();
+    g.write(GUSBCFG, USBCFG_RESET_VALUE_H7 | USBCFG_FDMOD);
+    g.write(diep(8), 64 | EPCTL_USBAEP);
+    assert_eq!(g.read(diep(8)) & 0x7ff, 64, "EP8 is the ninth");
+    g.write(diep(9), 64 | EPCTL_USBAEP);
+    assert_eq!(g.read(diep(9)), 0);
+    g.write(GUSBCFG, USBCFG_RESET_VALUE_H7);
+    g.write(hcchar(15) + 0x0c, 0x7ff);
+    assert_eq!(g.read(hcchar(15) + 0x0c), 0x7ff, "channel 15");
+}
+
+#[test]
+fn an_h7_stores_what_rm0433_marks_rw() {
+    let g = h7();
+    g.write(GCCFG, 0xffff_ffff);
+    assert_eq!(g.read(GCCFG), 0x003f_0000, "the L4's layout (§57.14.15)");
+    g.write(GAHBCFG, 0xffff_ffff);
+    assert_eq!(
+        g.read(GAHBCFG),
+        0x1bf,
+        "PTXFELVL, TXFELVL, DMAEN, HBSTLEN and GINTMSK"
+    );
+    assert_ne!(g.read(GAHBCFG) & AHBCFG_DMAEN, 0);
+    // PHYSEL is the guest's, and so are the ULPI controls.
+    g.write(
+        GUSBCFG,
+        USBCFG_RESET_VALUE_H7 | USBCFG_PHYSEL | (1 << 25) | (1 << 15),
+    );
+    assert_eq!(
+        g.read(GUSBCFG),
+        USBCFG_RESET_VALUE_H7 | USBCFG_PHYSEL | (1 << 25) | (1 << 15)
+    );
+    g.write(GUSBCFG, 0);
+    assert_eq!(g.read(GUSBCFG), 1 << 4, "reserved bit 4 reads one");
+    g.write(GLPMCFG, 0xffff_ffff);
+    assert_eq!(g.read(GLPMCFG), 0x10fe_1fff, "the control bits only");
+    g.write(GDFIFOCFG, 0x0123_4567);
+    assert_eq!(g.read(GDFIFOCFG), 0x0123_4567);
+    // CURMOD follows the role (§57.14.1).
+    g.write(GUSBCFG, USBCFG_FHMOD);
+    assert_ne!(g.read(GOTGCTL) & OTGCTL_H7_CURMOD, 0, "host");
+    g.write(GUSBCFG, USBCFG_FDMOD);
+    assert_eq!(g.read(GOTGCTL) & OTGCTL_H7_CURMOD, 0, "device");
+    // And the L4 still forces PHYSEL and drops DMAEN.
+    let l = l4();
+    l.write(GAHBCFG, AHBCFG_DMAEN);
+    assert_eq!(l.read(GAHBCFG), 0);
+}
+
+#[test]
+fn an_h7_core_soft_reset_completes_at_once_and_keeps_gccfg() {
+    let g = h7();
+    g.write(GCCFG, CCFG_L4_PWRDWN | CCFG_L4_VBDEN);
+    g.write(GINTMSK, 0xffff_ffff);
+    g.write(
+        GUSBCFG,
+        USBCFG_RESET_VALUE_H7 | USBCFG_PHYSEL | USBCFG_FDMOD,
+    );
+    g.write(GLPMCFG, 1);
+    // `USB_CoreReset`: wait for AHBIDL, set CSRST, wait for it to clear,
+    // and AHBIDL again before going on (§57.14.5).
+    assert_ne!(g.read(GRSTCTL) & RSTCTL_AHBIDL, 0);
+    g.write(GRSTCTL, RSTCTL_CSRST);
+    assert_eq!(
+        g.read(GRSTCTL),
+        RSTCTL_AHBIDL,
+        "CSRST self-cleared, AHB idle"
+    );
+    assert_eq!(g.read(GINTMSK), 0, "the CSRs are reset");
+    assert_eq!(g.read(GUSBCFG), USBCFG_RESET_VALUE_H7);
+    assert_eq!(g.read(GLPMCFG), 0);
+    assert_eq!(
+        g.read(GCCFG),
+        CCFG_L4_PWRDWN | CCFG_L4_VBDEN,
+        "OTG_GCCFG is on §57.14.5's list"
+    );
+}
+
+#[test]
+fn an_h7_device_comes_onto_the_bus_like_an_l4() {
+    let g = h7();
+    g.write(GRSTCTL, RSTCTL_CSRST);
+    g.write(GCCFG, CCFG_L4_PWRDWN);
+    g.write(
+        GUSBCFG,
+        USBCFG_RESET_VALUE_H7 | USBCFG_PHYSEL | USBCFG_FDMOD,
+    );
+    g.write(DCTL, 0);
+    assert!(!g.bus.connected(ROOT_PORT), "no B-session yet");
+    g.write(GOTGCTL, OTGCTL_BVALOEN | OTGCTL_BVALOVAL);
+    assert!(g.bus.connected(ROOT_PORT));
+    assert_ne!(g.read(GOTGCTL) & OTGCTL_BSVLD, 0);
+}
+
+#[test]
+fn an_h7_snapshot_round_trips_its_own_registers() {
+    let g = h7();
+    g.write(GLPMCFG, 0x1000_0003);
+    g.write(GDFIFOCFG, 0x0300_0200);
+    g.write(GAHBCFG, AHBCFG_DMAEN | AHBCFG_GINTMSK);
+    g.write(GCCFG, CCFG_L4_PWRDWN);
+    let bytes = snapshot(&g);
+    let restored = h7();
+    restore(&restored, &bytes);
+    assert_eq!(snapshot(&restored), bytes, "the state hash");
+    assert_eq!(restored.read(GLPMCFG), 0x1000_0003);
+    assert_eq!(restored.read(GDFIFOCFG), 0x0300_0200);
+    assert_eq!(restored.read(GAHBCFG), AHBCFG_DMAEN | AHBCFG_GINTMSK);
+    // A snapshot a different board took — an L4's, with no H7 words at its
+    // end — is refused rather than read short.
+    let theirs = snapshot(&l4());
+    let reader = StateReader::new(&theirs).expect("it decodes");
+    let chunk = reader
+        .load("dwc2", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .expect("the chunk is there");
+    assert!(g.controller.load(&mut chunk.reader()).is_err());
 }

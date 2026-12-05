@@ -436,6 +436,13 @@ impl DeviceState {
                 *slot = 0x0200_0000 | (0x0200 * (x as u32 + 1));
             }
         }
+        if variant == Variant::H7 {
+            // RM0433 §57.14.20: the same rule for eight FIFOs, "Block 1:
+            // 0x0200 0400" to "Block 8: 0x0200 1200".
+            for (x, slot) in dev.dieptxf.iter_mut().enumerate().take(9).skip(1) {
+                *slot = 0x0200_0000 | (0x0200 * (x as u32 + 1));
+            }
+        }
         dev
     }
 
