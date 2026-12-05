@@ -1627,6 +1627,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::pca9420::register(&mut reg)?;
     #[cfg(feature = "dev-bq2560x")]
     crate::dev::bq2560x::register(&mut reg)?;
+    #[cfg(feature = "dev-sharp-memlcd")]
+    crate::dev::sharp_memlcd::register(&mut reg)?;
     #[cfg(feature = "dev-axp192")]
     crate::dev::axp192::register(&mut reg)?;
     #[cfg(feature = "dev-adp5587")]
@@ -1861,6 +1863,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::pca9420::bind(&mut b)?;
     #[cfg(feature = "dev-bq2560x")]
     crate::dev::bq2560x::bind(&mut b)?;
+    #[cfg(feature = "dev-sharp-memlcd")]
+    crate::dev::sharp_memlcd::bind(&mut b)?;
     #[cfg(feature = "dev-axp192")]
     crate::dev::axp192::bind(&mut b)?;
     #[cfg(feature = "dev-adp5587")]
@@ -2116,6 +2120,8 @@ pub fn classes() -> ClassTable {
     table.insert(crate::dev::pca9420::schema());
     #[cfg(feature = "dev-bq2560x")]
     table.insert(crate::dev::bq2560x::schema());
+    #[cfg(feature = "dev-sharp-memlcd")]
+    table.insert(crate::dev::sharp_memlcd::schema());
     #[cfg(feature = "dev-axp192")]
     table.insert(crate::dev::axp192::schema());
     #[cfg(feature = "dev-adp5587")]

@@ -242,6 +242,7 @@ full = [
     "dev-st21nfc",
     "dev-pca9420",
     "dev-bq2560x",
+    "dev-sharp-memlcd",
     "dev-axp192",
     "dev-adp5587",
     "dev-linux-printk",
@@ -1861,6 +1862,17 @@ dev-pca9420 = ["bus-i2c"]
 # through; nothing is charged and no timer runs. `no_std + alloc`, no
 # dependencies beyond the I2C bus.
 dev-bq2560x = ["bus-i2c"]
+
+# A Sharp Memory-in-Pixel LCD (src/dev/sharp_memlcd.rs, `sharp.memlcd`): the
+# LS013B7DH03, LS018B7DH02 and their family, one bit a pixel held in the glass
+# itself. The mode byte (data update, VCOM, all clear), LSB-first line
+# addresses from 1, multi-line frames, the 16-bit header with the LS018B7DH02's
+# nine-bit address, active-high SCS, VCOM from M1 or the EXTCOMIN pin (counted,
+# so a firmware that never reverses it shows), DISP, and the panel size and
+# layout chosen by a `model` property. Presents the device-owned framebuffer
+# seam of `src/dev/lcd/panel.rs`, so a host shows it like any smart panel.
+# Needs `bus-spi`. `no_std + alloc`, no dependencies.
+dev-sharp-memlcd = ["bus-spi"]
 
 # An X-Powers AXP192 or AXP173 power-management IC on I2C (src/dev/axp192.rs,
 # `xpowers.axp192`, `variant` picks the part): the register file with the data

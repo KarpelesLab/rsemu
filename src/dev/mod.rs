@@ -36,7 +36,7 @@
 //! | [`pc`] | `dev-pc` | an IBM PC/AT board's chips: 8259A, 8254, 8042, MC146818, 8237A, the firmware socket |
 //! | [`ppu`] | `dev-nes-ppu` | the RP2C02 picture unit: the per-dot pipeline |
 //! | [`psram`] | `dev-psram-qspi` | QSPI pseudo-static RAM: an APS6404L-class part, quad frames and tCEM |
-//! | [`lcd`] | `dev-lcdc`, `dev-ssd1306`, `dev-ssd1322`, `dev-ssd16xx`, `dev-st77xx`, `dev-uc81xx`, `dev-ili9488` | display controllers: a generic RGB scanout engine, and the device-owned-framebuffer seam every smart panel presents |
+//! | [`lcd`] | `dev-lcdc`, `dev-ssd1306`, `dev-ssd1322`, `dev-ssd16xx`, `dev-st77xx`, `dev-uc81xx`, `dev-ili9488`, `dev-sharp-memlcd` | display controllers: a generic RGB scanout engine, and the device-owned-framebuffer seam every smart panel presents |
 //! | [`dsipanel`] | `dev-dsi-panel` | MIPI DSI panel controllers, the OTM8009A and NT35510: 480×800 of their own frame memory, DCS over a DSI link |
 //! | [`ilitek`] | `dev-ili9488` | the ILI9488 320×480 TFT controller: its own frame memory over a 3-line serial interface |
 //! | [`solomon`] | `dev-ssd1306`, `dev-ssd1322`, `dev-ssd16xx` | the SSD1306/SSD1309 and SH1106 monochrome OLED: its own GDDRAM over SPI or I²C; the SSD1322 greyscale OLED on the 8080 bus or SPI; and an SSD16xx-class e-paper controller |
@@ -191,6 +191,7 @@ pub mod ppu;
     feature = "dev-st77xx",
     feature = "dev-uc81xx",
     feature = "dev-ili9488",
+    feature = "dev-sharp-memlcd",
     feature = "dev-stm32-ltdc",
     feature = "dev-dsi-panel"
 ))]
@@ -204,6 +205,7 @@ pub mod ppu;
         feature = "dev-st77xx",
         feature = "dev-uc81xx",
         feature = "dev-ili9488",
+        feature = "dev-sharp-memlcd",
         feature = "dev-stm32-ltdc",
         feature = "dev-dsi-panel"
     )))
@@ -372,6 +374,10 @@ pub mod pca9420;
 #[cfg(feature = "dev-bq2560x")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bq2560x")))]
 pub mod bq2560x;
+
+#[cfg(feature = "dev-sharp-memlcd")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-sharp-memlcd")))]
+pub mod sharp_memlcd;
 
 #[cfg(feature = "dev-axp192")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-axp192")))]
