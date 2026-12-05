@@ -236,7 +236,23 @@ pub struct Ctx {
     /// null: inlining a slot read is code generation, and code this backend
     /// generates cannot be executed on the host it is developed on.
     pub slots: *const u64,
+    /// `jit::x86::rt::Ctx::helper_args`, `helper_out` and `helper_error`:
+    /// where the x86 backend passes a pure helper's operands, results and
+    /// error. Kept here so the two contexts stay one layout, as
+    /// [`Ctx::slots`] is. **This backend never reads them**: it does not
+    /// compile [`Opcode::CALL_HELPER`](crate::ir::Opcode::CALL_HELPER), so a
+    /// block that calls one runs on the IR interpreter, and its runtime
+    /// leaves them zero and null.
+    pub helper_args: [u64; HELPER_ARGS],
+    /// See [`Ctx::helper_args`].
+    pub helper_out: [u64; 2],
+    /// See [`Ctx::helper_args`].
+    pub helper_error: *mut c_void,
 }
+
+/// How many operand cells [`Ctx::helper_args`] has: the x86 backend's
+/// `jit::x86::rt::HELPER_ARGS`, which the layout test holds this to.
+pub const HELPER_ARGS: usize = 4;
 
 /// Byte offsets into [`Ctx`], as generated code bakes them in.
 ///
@@ -829,6 +845,19 @@ mod tests {
         assert_eq!(off::ST_MASK as i32, x86::ST_MASK);
         assert_eq!(off::ST_TAG as i32, x86::ST_TAG);
         assert_eq!(off::FAST_WRITES as i32, x86::FAST_WRITES);
+        assert_eq!(HELPER_ARGS, crate::jit::x86::rt::HELPER_ARGS);
+        assert_eq!(
+            core::mem::offset_of!(Ctx, helper_args) as i32,
+            x86::HELPER_ARGS
+        );
+        assert_eq!(
+            core::mem::offset_of!(Ctx, helper_out) as i32,
+            x86::HELPER_OUT
+        );
+        assert_eq!(
+            core::mem::offset_of!(Ctx, helper_error),
+            core::mem::offset_of!(crate::jit::x86::rt::Ctx, helper_error)
+        );
         assert_eq!(
             core::mem::size_of::<Ctx>(),
             core::mem::size_of::<crate::jit::x86::rt::Ctx>(),
@@ -982,6 +1011,9 @@ mod tests {
                 out_status: 0,
                 blocks_run: 0,
                 slots: core::ptr::null(),
+                helper_args: [0; HELPER_ARGS],
+                helper_out: [0; 2],
+                helper_error: core::ptr::null_mut(),
             };
             let mut stopped = None;
             for (i, &(lo, hi)) in ranges.iter().enumerate() {
