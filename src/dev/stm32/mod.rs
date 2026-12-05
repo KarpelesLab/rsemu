@@ -23,6 +23,7 @@
 //! | [`dma2d`] | `st.dma2d` | the Chrom-ART accelerator of the F42x/F7/U5: fills, copies, pixel-format conversion and blending as a bus master, both CLUTs (RM0090 §11) |
 //! | [`dmamux`] | `st.dmamux` | the DMA request multiplexer of the L4+/G4/WB (RM0432 §14): `CxCR` routing, synchronization and the four request generators |
 //! | [`octospi`] | `st.octospi` | the L4+/H7A3/L5/U5 OCTOSPI, indirect and memory-mapped |
+//! | [`quadspi`] | `stm32.quadspi` | the H7's QUADSPI (RM0433 §23): its 32-byte FIFO, indirect and status-polling modes, and the memory-mapped window |
 //! | [`octospim`] | `st.octospim` | the L4+ OCTOSPI I/O manager: which controller drives which port's pins |
 //! | [`tim`] | `st.tim` | a TIM timer in its basic, general-purpose or advanced form |
 //! | [`exti`] | `st.exti` | the external interrupt/event controller: what turns a pin edge into an NVIC request |
@@ -70,7 +71,8 @@
 //! That applies with force to [`octospi`]: **RM0433's STM32H7 has a QUADSPI,
 //! not an OCTOSPI.** The OCTOSPI manuals are RM0432 (L4+), RM0455 and RM0468
 //! (H7A3/H7B3, H723), RM0438 (L5) and RM0456 (U5). Reaching for RM0433 because
-//! it says "H7" is the first mistake this peripheral invites.
+//! it says "H7" is the first mistake this peripheral invites. The H7's block
+//! is [`quadspi`], a class of its own.
 //!
 //! `no_std + alloc`, no `unsafe`, no dependencies.
 //!
@@ -138,6 +140,10 @@ pub mod octospi;
 #[cfg(feature = "dev-stm32-octospi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-octospi")))]
 pub mod octospim;
+
+#[cfg(feature = "dev-stm32-quadspi")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-quadspi")))]
+pub mod quadspi;
 
 #[cfg(feature = "dev-stm32-exti")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-exti")))]
@@ -253,6 +259,8 @@ pub use octospi::Octospi;
 pub use octospim::Octospim;
 #[cfg(feature = "dev-stm32-pwr")]
 pub use pwr::Pwr;
+#[cfg(feature = "dev-stm32-quadspi")]
+pub use quadspi::Quadspi;
 #[cfg(feature = "dev-stm32-rcc")]
 pub use rcc::{ClockOutput, Clocks, Rcc};
 #[cfg(feature = "dev-stm32-rtc")]
@@ -305,6 +313,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     octospi::register(registry)?;
     #[cfg(feature = "dev-stm32-octospi")]
     octospim::register(registry)?;
+    #[cfg(feature = "dev-stm32-quadspi")]
+    quadspi::register(registry)?;
     #[cfg(feature = "dev-stm32-tim")]
     tim::register(registry)?;
     #[cfg(feature = "dev-stm32-exti")]
@@ -396,6 +406,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     octospi::bind(bindings)?;
     #[cfg(feature = "dev-stm32-octospi")]
     octospim::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-quadspi")]
+    quadspi::bind(bindings)?;
     #[cfg(feature = "dev-stm32-tim")]
     tim::bind(bindings)?;
     #[cfg(feature = "dev-stm32-exti")]
@@ -488,6 +500,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(octospi::schema());
     #[cfg(feature = "dev-stm32-octospi")]
     out.push(octospim::schema());
+    #[cfg(feature = "dev-stm32-quadspi")]
+    out.push(quadspi::schema());
     #[cfg(feature = "dev-stm32-tim")]
     out.push(tim::schema());
     #[cfg(feature = "dev-stm32-exti")]

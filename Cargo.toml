@@ -268,6 +268,7 @@ full = [
     "dev-stm32-spi",
     "dev-stm32-spi-h7",
     "dev-stm32-octospi",
+    "dev-stm32-quadspi",
     "dev-stm32-tim",
     "machine-spi-flash",
     "machine-riscv-virt",
@@ -2263,6 +2264,17 @@ dev-stm32-spi-h7 = ["bus-spi"]
 # the matrix that gives each controller a set of pins, from RM0432 §20.
 # `no_std + alloc`, no dependencies.
 dev-stm32-octospi = ["bus-spi"]
+
+# The QUADSPI controller of the STM32H742/743/753/750 (src/dev/stm32/quadspi.rs,
+# class `stm32.quadspi`): its single-register command (`CCR`), the 32-byte FIFO
+# with its threshold and four-vacant-bytes refill rule, indirect read and
+# write, automatic status polling, and the memory-mapped window a core
+# executes out of, every access a real frame down `bus-spi` to the
+# `flash.spinor` (or any other part) a board puts there. Its own class rather
+# than an `stm32.octospi` variant because the register file is a different one
+# (the OCTOSPI is its successor). Written from ST RM0433 Rev 9 S23 and the
+# CMSIS stm32h743xx.h (Apache-2.0). `no_std + alloc`, no dependencies.
+dev-stm32-quadspi = ["bus-spi"]
 
 # The STM32 TIM timers (src/dev/stm32/tim.rs): one `st.tim` class covering the
 # basic (TIM6/TIM7), general-purpose (TIM2-TIM5) and advanced-control

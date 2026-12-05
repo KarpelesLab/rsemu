@@ -76,7 +76,7 @@ SRAM1 of the 256K-flash WB55 parts is DS11929 Table 2.
 | SRAM2a | `0x2003_0000` | 32K | `ram` |
 | SRAM2b | `0x2003_8000` | 32K | `ram` |
 | SRAM2 mirror | `0x1000_0000` | 64K | the same two `ram`s, mapped twice |
-| QUADSPI memory | `0x9000_0000` | 256M | no class (`stm32.octospi` is not the QUADSPI) |
+| QUADSPI memory | `0x9000_0000` | 256M | not placed (`stm32.quadspi` is the RM0433 block; `stm32.octospi` is not the QUADSPI) |
 
 The secure parts of SRAM2a/SRAM2b (`SRRVR.SBRSA`/`SNBRSA`, 1K pages; DS11929
 chapter 5: CPU2-only, no CPU1 or DMA access) are not enforced by any object.

@@ -151,6 +151,7 @@ features! {
     "dev-stm32-spi",
     "dev-stm32-spi-h7",
     "dev-stm32-octospi",
+    "dev-stm32-quadspi",
     "dev-stm32-tim",
     "machine-spi-flash",
     "machine-riscv-virt",
