@@ -688,8 +688,9 @@ HEADER_F469 = """\
 # * **QUADSPI** (`stm32.quadspi`) with a 16 MiB NOR flash on it, the
 #   N25Q128A's JEDEC ID, its window at 0x90000000.
 #
-# What is still absent: SAI1 and its
-# CS43L22, CAN, Ethernet, DCMI, the ADCs and the DAC; the panel's reset line
+# The DCMI is the F427 board's, with no camera fitted. What is still absent:
+# SAI1 and its
+# CS43L22, CAN, Ethernet, the ADCs and the DAC; the panel's reset line
 # (PH7 on the board) drives nothing. The clock tree is the F427 board's
 # 168 MHz configuration, and the PLLSAI that makes the LTDC's clock and the
 # DSI PLL that makes the lane byte clock are not modelled: both rates are

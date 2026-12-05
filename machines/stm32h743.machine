@@ -62,7 +62,7 @@
 # What is not here
 # ---------------------------------------------------------------------------
 #
-# MDMA, BDMA, DMAMUX2, the DAC, DCMI, JPEG, Ethernet, FDCAN, SAI, SPDIFRX,
+# MDMA, BDMA, DMAMUX2, the DAC, JPEG, Ethernet, FDCAN, SAI, SPDIFRX,
 # DFSDM, HRTIM, LPTIMs, the comparators, HSEM and the RAMECC monitors: none
 # has a class here, and an access to any of their addresses is a BusFault.
 # So SPI6's DMA (DMAMUX2 and the BDMA) and QUADSPI's (the MDMA) are not
@@ -293,6 +293,14 @@ machine "stm32h743" {
   object crc  "st.crc"  { variant = "v2" }
   # The RNG; its numbers come from `seed`, not the host.
   object rng  "st.rng"  { clock = hse, seed = seed }
+  # The camera interface (RM0433 §34), the F7/H7 block with byte and line
+  # select. Its clock domain is the sensor's pixel clock, fixed at 12 MHz: a
+  # sensor's XCLK comes from MCO and its PLL is not modelled. No sensor is
+  # fitted; a board adds a `camera.sensor` on an I2C bus with `port = "dvp0"`
+  # (src/dev/camera) — Passport's OVM7690 is one. Its request is DMAMUX1's
+  # line 75, `dcmi_dma` (Table 124), so a stream any DMAMUX1 channel selects
+  # serves it, in the controller's turn.
+  object dcmi "st.dcmi" { clock = hse * 3 / 2, variant = "h7", sensor = "dvp0" }
   object rtc  "st.rtc"  { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # I2C1–I2C4: the TIMINGR block, with nothing on their buses.
@@ -420,6 +428,7 @@ machine "stm32h743" {
   map mem d2-ahb1 + 0x0800 size 0x148 = dmamux1     # DMAMUX1_BASE, through RGCFR
   map mem d2-ahb1 + 0x2000 size 1K    = adc12       # ADC1_BASE: ADC1, ADC2, ADC12_COMMON
   map mem d2-ahb2 + 0x1800 size 0x0c  = rng
+  map mem d2-ahb2 + 0x0000 size 0x2c  = dcmi      # DCMI_BASE
   map mem d1-apb1 + 0x1000 size 4K    = ltdc        # LTDC_BASE
   map mem d1-apb1 + 0x3000 size 0x0c  = wwdg
   map mem d1-ahb1 + 0x1000 size 0xc00 = dma2d       # DMA2D_BASE; CLUTs at +0x400/+0x800
@@ -508,6 +517,7 @@ machine "stm32h743" {
   wire i2c3.ev       -> cpu.irq72  # I2C3_EV
   wire i2c3.er       -> cpu.irq73  # I2C3_ER
   wire rng.irq       -> cpu.irq80  # RNG
+  wire dcmi.irq      -> cpu.irq78  # DCMI
   wire uart7.irq     -> cpu.irq82  # UART7
   wire uart8.irq     -> cpu.irq83  # UART8
   wire ltdc.irq      -> cpu.irq88  # LTDC
@@ -775,6 +785,7 @@ machine "stm32h743" {
   wire spi4.dma-tx   -> dmamux1.req84  # spi4_tx_dma
   wire spi5.dma-rx   -> dmamux1.req85  # spi5_rx_dma
   wire spi5.dma-tx   -> dmamux1.req86  # spi5_tx_dma
+  wire dcmi.dma      -> dmamux1.req75  # dcmi_dma
   wire dmamux1.ch0  -> dma1.req0
   wire dmamux1.ch1  -> dma1.req1
   wire dmamux1.ch2  -> dma1.req2
@@ -813,6 +824,8 @@ machine "stm32h743" {
   wire rcc.ahb4rst24 -> adc3.reset
   wire rcc.ahb2en6  -> rng.enable
   wire rcc.ahb2rst6 -> rng.reset
+  wire rcc.ahb2en0  -> dcmi.enable   # DCMIEN
+  wire rcc.ahb2rst0 -> dcmi.reset    # DCMIRST
   wire rcc.ahb3en4   -> dma2d.enable
   wire rcc.ahb3rst4  -> dma2d.reset
   wire rcc.ahb3en12  -> fmc.enable

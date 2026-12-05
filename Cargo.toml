@@ -3531,6 +3531,8 @@ machine-stm32h743 = [
     "dev-stm32-exti",
     # DMAMUX1, routing peripheral requests onto DMA1/DMA2's streams.
     "dev-stm32-dmamux",
+    # The DCMI (`st.dcmi`, variant "h7") on DMAMUX1 line 75, no sensor fitted.
+    "dev-stm32-dcmi",
     # SPI1-SPI6, the H7's own SPI block.
     "dev-stm32-spi-h7",
     # QUADSPI and its memory-mapped window at 0x90000000.

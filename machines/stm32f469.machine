@@ -52,8 +52,9 @@
 # * **QUADSPI** (`stm32.quadspi`) with a 16 MiB NOR flash on it, the
 #   N25Q128A's JEDEC ID, its window at 0x90000000.
 #
-# What is still absent: SAI1 and its
-# CS43L22, CAN, Ethernet, DCMI, the ADCs and the DAC; the panel's reset line
+# The DCMI is the F427 board's, with no camera fitted. What is still absent:
+# SAI1 and its
+# CS43L22, CAN, Ethernet, the ADCs and the DAC; the panel's reset line
 # (PH7 on the board) drives nothing. The clock tree is the F427 board's
 # 168 MHz configuration, and the PLLSAI that makes the LTDC's clock and the
 # DSI PLL that makes the lane byte clock are not modelled: both rates are
@@ -173,6 +174,7 @@ machine "stm32f469" {
   param dma-off     = 0x6000       # AHB1 + 0x6000, and DMA2 a kilobyte above
   param dma-stride  = 0x400
   param rng-off     = 0x60800      # AHB2 + 0x60800, above CRYP and HASH
+  param dcmi-off    = 0x50000      # AHB2 + 0x50000: the camera interface
   param otghs-off   = 0x20000      # AHB1 + 0x20000: USB OTG HS
 
   # The one number this board hands to anything that needs "random" bytes.
@@ -583,6 +585,28 @@ machine "stm32f469" {
     cid       = 0x1100
   }
 
+  # -- the camera interface --------------------------------------------------
+  #
+  # DCMI (RM0090 §15), on AHB2 at 0x50050000: a parallel receiver for a camera
+  # sensor's 8-14-bit data bus, packing what it latches into an eight-word FIFO
+  # that DMA2 empties through `DCMI_DR` (src/dev/stm32/dcmi.rs). The F405 has
+  # none; the F407 and every F42x do.
+  #
+  # Its clock domain is the sensor's **pixel clock**, as an LTDC's is its dot
+  # clock: a sensor's XCLK usually comes from MCO1, and its PLL and dividers
+  # are not modelled, so the board fixes `PIXCLK` at 12 MHz (`hse * 3 / 2`)
+  # and a frame takes the time its lines and blanking take at that rate.
+  #
+  # No sensor is fitted: a board that carries one adds a `camera.sensor` on
+  # its I2C bus with `port = "dvp0"`, the port named here, and the host shows
+  # it pictures through the scene that sensor names (src/dev/camera). With
+  # nothing plugged in the interface waits for frames that never come.
+  object dcmi "st.dcmi" {
+    clock   = hse * 3 / 2
+    variant = "f4"
+    sensor  = "dvp0"
+  }
+
   # -- the watchdogs ---------------------------------------------------------
   #
   # The independent one counts the LSI and `window = false` because an F4 has no
@@ -856,6 +880,7 @@ machine "stm32f469" {
   # out of.
   map mem 0xa0001000 size 0x34 = quadspi
   map mem 0x90000000 size qspi = quadspi.mem { perms = "r-x" }
+  map mem ahb2-base + dcmi-off size 0x2c = dcmi
 
   # -- the same map as a bus master sees it ----------------------------------
   #
@@ -914,6 +939,8 @@ machine "stm32f469" {
   map dmabus fmc-bank1 size 256M = fmc.bank1
   # SDRAM, which DMA2D draws into and the LTDC scans out of.
   map dmabus sdram-base size 256M = fmc.sdram1
+  # And the DCMI, whose `DR` is where DMA2 stream 1 or 7 reads a frame from.
+  map dmabus ahb2-base + dcmi-off size 0x2c = dcmi
 
   # -- interrupts ------------------------------------------------------------
   #
@@ -1089,11 +1116,11 @@ machine "stm32f469" {
   # statements into the same pin — see stream 6 channel 3 below.
   #
   # Only the rows whose peripheral publishes a request output can be here:
-  # `st.tim` (`dma-up`, `dma-ch1`–`dma-ch4`, `dma-trg`) and `stm32.sdio`
-  # (`dma`) — and the SPI and U(S)ART rows, which are at the end of this file
-  # with the blocks they belong to. The ADC, DAC, I²C, DCMI, CRYP and HASH
-  # rows are absent because those models drive nothing yet, not because the
-  # table omits them;
+  # `st.tim` (`dma-up`, `dma-ch1`–`dma-ch4`, `dma-trg`), `stm32.sdio` and
+  # `st.dcmi` (`dma`) — and the SPI and U(S)ART rows, which are at the end of
+  # this file with the blocks they belong to. The ADC, DAC, I²C, CRYP and
+  # HASH rows are absent because those models drive nothing yet, not because
+  # the table omits them;
   # their streams still serve memory-to-memory transfers. `st.tim` publishes no
   # COM-event pin either, so the two cells that OR a `TIMx_COM` in — DMA2
   # stream 4 channel 6 and stream 7 channel 7 — carry the rest of their cell
@@ -1158,6 +1185,11 @@ machine "stm32f469" {
   # `SD_SDIO_DMA_STREAM` default is stream 3.
   wire sdio.dma     -> dma2.req3c4
   wire sdio.dma     -> dma2.req6c4
+
+  # DMA2, channel 1 — the DCMI, on **streams 1 and 7** both, as the SDIO's
+  # request reaches two; `CHSEL = 1` and the stream a driver arms decide.
+  wire dcmi.dma     -> dma2.req1c1
+  wire dcmi.dma     -> dma2.req7c1
 
   # DMA2, channel 6 — TIM1. `TIM1_CH1` is on streams 1 and 3; stream 4's cell
   # is `TIM1_CH4`/`TIM1_TRIG`/`TIM1_COM`, of which this board can drive two.
@@ -1227,6 +1259,13 @@ machine "stm32f469" {
   wire rcc.ahb2rst7  -> otgfs.reset
   wire rcc.ahb1en29  -> otghs.enable
   wire rcc.ahb1rst29 -> otghs.reset
+
+  # The DCMI: Table 62 position 78 (`DCMI`), and its gate, which is wired
+  # for the reason the OTG cores' are — nothing predates it. `AHB2ENR.DCMIEN`
+  # and `AHB2RSTR.DCMIRST` are bit 0 (RM0090 §7.3.11, §7.3.6).
+  wire dcmi.irq       -> cpu.irq78     # DCMI
+  wire rcc.ahb2en0    -> dcmi.enable
+  wire rcc.ahb2rst0   -> dcmi.reset
 
   # -- resets ----------------------------------------------------------------
   #
