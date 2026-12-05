@@ -149,6 +149,7 @@ features! {
     "dev-stm32-i2c",
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",
+    "dev-stm32-spi-h7",
     "dev-stm32-octospi",
     "dev-stm32-tim",
     "machine-spi-flash",

@@ -266,6 +266,7 @@ full = [
     "dev-stm32-i2c",
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",
+    "dev-stm32-spi-h7",
     "dev-stm32-octospi",
     "dev-stm32-tim",
     "machine-spi-flash",
@@ -2239,6 +2240,19 @@ dev-stm32-i2c-v2 = ["dev-stm32", "bus-i2c"]
 # `RXNE`, `TXDMAEN` and `TXE`) for one of `st.dma`'s `req` inputs
 # (`dev-stm32-dma`, not implied). `no_std + alloc`, no dependencies.
 dev-stm32-spi = ["bus-spi"]
+
+# The STM32H7 SPI (src/dev/stm32/spi_h7.rs, class `stm32.spi-h7`): RM0433 S50's
+# new IP, which shares nothing of `stm32.spi`'s register map -- CR1 with
+# CSTART/CSUSP/MASRX, CR2's TSIZE/TSER transfer counter, CFG1/CFG2, IER/SR/IFCR
+# with the TXP/RXP/DXP packet flags, EOT, TXTF, TSERF and SUSP, and split
+# TXDR/RXDR whose access width packs one, two or four frames. Byte FIFOs of 16
+# (SPI1-3, 4-to-32-bit frames) or 8 bytes (SPI4-6, to 16 bits), FTHLV packets,
+# hardware NSS with SSIOP/SSOM/MIDI/MSSI, the mode fault, and `dma-rx`/`dma-tx`
+# request levels for `st.dmamux`. A master on `bus-spi`, transactional or
+# wired. Slave mode, the CRC and I2S are stored, not modelled. Written from ST
+# RM0433 and the CMSIS stm32h743xx.h (Apache-2.0). `no_std + alloc`, no
+# dependencies.
+dev-stm32-spi-h7 = ["bus-spi"]
 
 # The OCTOSPI controller (src/dev/stm32/octospi.rs): the indirect mode, which
 # is another way to drive a serial flash, and the **memory-mapped** mode, which

@@ -16,6 +16,7 @@
 //! | [`sdmmc`] | `stm32.sdmmc` | the H7 family's SDMMC host controller, its FIFO and its internal DMA |
 //! | [`sdio`] | `stm32.sdio` | the F2/F4/F7 SDIO and the L1/L4 SDMMC1: the older block, its thirty-two-word FIFO and an **external** DMA request |
 //! | [`spi`] | `stm32.spi` | an SPI master and slave in either generation by `variant`: RM0090 §28's F4 block, or RM0351 §42's with its FIFO and programmable `DS` |
+//! | [`spi_h7`] | `stm32.spi-h7` | the STM32H7's SPI (RM0433 §50), a different IP: `CFG1`/`CFG2`, byte FIFOs with packed `TXDR`/`RXDR`, `TSIZE`/`EOT`, 4-to-32-bit frames |
 //! | [`gpdma`] | `st.gpdma` | the U5's GPDMA1: sixteen channels, linked lists, packing, 2D addressing on 12–15, and a TrustZone state per channel (RM0456 §17) |
 //! | [`dma`] | `st.dma` | a DMA controller in either family layout: eight streams (RM0090 §10) or seven channels (RM0351 §11) |
 //! | [`ltdc`] | `st.ltdc` | the LCD-TFT display controller of the F429/F7/H7: two blended layers of guest memory scanned out on the pixel clock, shadow registers, line and reload interrupts (RM0433 §32) |
@@ -125,6 +126,10 @@ pub mod i2c_v2;
 #[cfg(feature = "dev-stm32-spi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-spi")))]
 pub mod spi;
+
+#[cfg(feature = "dev-stm32-spi-h7")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-spi-h7")))]
+pub mod spi_h7;
 
 #[cfg(feature = "dev-stm32-octospi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-octospi")))]
@@ -254,6 +259,8 @@ pub use rcc::{ClockOutput, Clocks, Rcc};
 pub use rtc::Rtc;
 #[cfg(feature = "dev-stm32-spi")]
 pub use spi::Stm32Spi;
+#[cfg(feature = "dev-stm32-spi-h7")]
+pub use spi_h7::Stm32SpiH7;
 #[cfg(feature = "dev-stm32-tim")]
 pub use tim::Tim;
 
@@ -292,6 +299,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     i2c_v2::register(registry)?;
     #[cfg(feature = "dev-stm32-spi")]
     spi::register(registry)?;
+    #[cfg(feature = "dev-stm32-spi-h7")]
+    spi_h7::register(registry)?;
     #[cfg(feature = "dev-stm32-octospi")]
     octospi::register(registry)?;
     #[cfg(feature = "dev-stm32-octospi")]
@@ -381,6 +390,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     i2c_v2::bind(bindings)?;
     #[cfg(feature = "dev-stm32-spi")]
     spi::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-spi-h7")]
+    spi_h7::bind(bindings)?;
     #[cfg(feature = "dev-stm32-octospi")]
     octospi::bind(bindings)?;
     #[cfg(feature = "dev-stm32-octospi")]
@@ -471,6 +482,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.extend([i2c_v2::schema()]);
     #[cfg(feature = "dev-stm32-spi")]
     out.extend([spi::schema()]);
+    #[cfg(feature = "dev-stm32-spi-h7")]
+    out.push(spi_h7::schema());
     #[cfg(feature = "dev-stm32-octospi")]
     out.push(octospi::schema());
     #[cfg(feature = "dev-stm32-octospi")]
