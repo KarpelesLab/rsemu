@@ -1692,3 +1692,33 @@ fn a_reset_address_from_the_board_replaces_the_vector() {
     r.cpu.reset(ResetKind::Warm);
     assert_eq!(r.cpu.pc(), 0x4000_0400);
 }
+
+#[test]
+fn a_core_asleep_in_waiti_says_how_long_it_is_parked() {
+    // CCOMPARE0 (interrupt 6, level 1) 500 cycles on, enabled; WAITI 0.
+    let r = run(|a| {
+        a.movi(2, 500);
+        a.wsr(2, CCOMPARE0);
+        a.movi(2, 1 << 6);
+        a.wsr(2, INTENABLE);
+        a.waiti(0);
+    });
+    assert_eq!(r.cpu.parked(), None, "awake");
+    r.steps(5);
+    assert!(r.cpu.is_waiting());
+    let left = r.cpu.parked().expect("parked");
+    let ccount = r.cpu.sr(CCOUNT).unwrap();
+    assert_eq!(left, u64::from(500 - ccount));
+    // A pin that would wake it, raised, ends the park.
+    r.cpu.lines().set_pin(0, true);
+    assert_eq!(r.cpu.parked(), None, "an edge waits to be taken");
+    let r = run(|a| a.waiti(0));
+    r.steps(1);
+    assert_eq!(
+        r.cpu.parked(),
+        Some(u64::MAX),
+        "nothing of its own wakes it"
+    );
+    r.cpu.lines().set_hold(true);
+    assert_eq!(r.cpu.parked(), Some(u64::MAX));
+}

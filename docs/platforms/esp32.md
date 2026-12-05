@@ -28,6 +28,11 @@ the S3 through `SYSTEM_CORE_1_CONTROL_0`. Both drive the core's `reset` input
 and its `hold` input, which parks it — nothing executes and `CCOUNT` stands
 still — while it is in reset, gated or stalled. RTC_CNTL's software stall and
 CPU resets, and the timer groups' watchdog CPU resets, reach the same inputs.
+The two cores are **coupled** to the scheduler (`interleave = 1000`): a core
+asleep in `WAITI` reports itself parked until its next enabled `CCOMPARE`
+match and takes its turn last, an input one core raises for the other (a
+cross-core interrupt, the release from reset) reaches it at the instruction
+that raised it, and two cores both awake run at most 1000 cycles apart.
 
 Both parts take data from the instruction bus (`0x4000_0000`–`0x5000_0000`)
 only as aligned words ("non-word-aligned access will cause a CPU exception",

@@ -77,6 +77,13 @@
 //! stepping, which is exact because nothing inside the processor moves while
 //! it waits.
 //!
+//! With `interleave` set the core is coupled to the scheduler
+//! ([`Cpu::set_interleave`]): asleep in `WAITI` it reports itself parked
+//! until its next enabled `CCOMPARE` match, takes its turn last, and is woken
+//! on the cycle another runnable raises one of its inputs, whose writes are
+//! held back while it waits for its turn — how the second core of an ESP32
+//! sees a cross-core interrupt where the first core raised it.
+//!
 //! # What is deliberately not here
 //!
 //! Each is a line in `tests/conformance/ledgers/cpu-xtensa.txt`, which only
@@ -625,6 +632,36 @@ pub struct Lines {
     reset: AtomicBool,
     hold: AtomicBool,
     exceptions: crate::core::trace::Exceptions,
+    /// Whether the processor asked the scheduler to couple it
+    /// ([`Cpu::set_interleave`]); one relaxed load on every input write
+    /// when it did not.
+    coupled: AtomicBool,
+    /// The inputs held back from a processor waiting for its turn.
+    gate: sync::Mutex<Gate>,
+    /// The pins whose rising would end the processor's sleep, as of the
+    /// last time it said it was parked.
+    wakes: AtomicU32,
+}
+
+/// The scheduler's hold on a coupled processor's inputs (`TickCursor::couple`).
+///
+/// While the scheduler holds a waiting processor's inputs back, every write
+/// lands in [`Held`] instead of the pins the processor samples, and letting go
+/// copies the levels over: what is held is where each input *stands*, so a
+/// raise and a drop inside the hold cancel out as on the wire.
+#[derive(Debug, Default)]
+struct Gate {
+    cursor: Option<crate::core::sched::TickCursor>,
+    held: Option<Held>,
+}
+
+/// The inputs as their drivers have them while a [`Gate`] holds them.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    pins: u32,
+    edges: u32,
+    hold: bool,
+    reset: bool,
 }
 
 impl Default for Lines {
@@ -635,17 +672,81 @@ impl Default for Lines {
             reset: AtomicBool::new(false),
             hold: AtomicBool::new(false),
             exceptions: crate::core::trace::Exceptions::new(trace_code::WIDTH),
+            coupled: AtomicBool::new(false),
+            gate: sync::Mutex::with_rank(LockRank::LEAF, Gate::default()),
+            wakes: AtomicU32::new(0),
         }
     }
 }
 
 impl Lines {
+    /// Couple these inputs to the scheduler through `cursor`.
+    fn couple(&self, cursor: &crate::core::sched::TickCursor) {
+        self.gate.lock().cursor = Some(cursor.clone());
+        self.coupled.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a write is to be kept from the processor for now, and if a
+    /// [`Held`] is to keep it, put it there with `apply`.
+    #[inline]
+    fn defer(&self, wakes: bool, apply: impl FnOnce(&mut Held)) -> bool {
+        if !self.coupled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut gate = self.gate.lock();
+        let hold = gate.cursor.as_ref().is_some_and(|c| c.hold_input(wakes));
+        if gate.held.is_none() {
+            if !hold {
+                return false;
+            }
+            gate.held = Some(Held {
+                pins: self.pins(),
+                edges: 0,
+                hold: self.held(),
+                reset: false,
+            });
+        }
+        if let Some(held) = gate.held.as_mut() {
+            apply(held);
+        }
+        hold
+    }
+
+    /// Show the processor what was held back: the scheduler's call as the
+    /// round it was held in closes.
+    fn release(&self) {
+        let Some(held) = self.gate.lock().held.take() else {
+            return;
+        };
+        self.pins.store(held.pins, Ordering::Relaxed);
+        if held.edges != 0 {
+            self.edges.fetch_or(held.edges, Ordering::Relaxed);
+        }
+        self.hold.store(held.hold, Ordering::Relaxed);
+        if held.reset {
+            self.reset.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Drive interrupt input `n` (0..31).
     pub fn set_pin(&self, n: u32, asserted: bool) {
         if n >= 32 {
             return;
         }
         let bit = 1u32 << n;
+        let wakes = asserted && self.wakes.load(Ordering::Relaxed) & bit != 0;
+        if self.defer(wakes, |held| {
+            if asserted {
+                if held.pins & bit == 0 {
+                    held.edges |= bit;
+                }
+                held.pins |= bit;
+            } else {
+                held.pins &= !bit;
+            }
+        }) {
+            return;
+        }
         // Relaxed: a pin level is a standalone fact; the processor samples it
         // once per instruction.
         let old = if asserted {
@@ -680,6 +781,9 @@ impl Lines {
 
     /// Latch a reset request; it takes effect at the next step.
     pub fn request_reset(&self) {
+        if self.defer(true, |held| held.reset = true) {
+            return;
+        }
         self.reset.store(true, Ordering::Relaxed);
     }
 
@@ -693,6 +797,9 @@ impl Lines {
     /// it is held in reset — the three ways an ESP32 parks its APP CPU
     /// (`DPORT_APPCPU_CTRL_A..C`, TRM v5.9 §12.3.6).
     pub fn set_hold(&self, held: bool) {
+        if self.defer(true, |h| h.hold = held) {
+            return;
+        }
         self.hold.store(held, Ordering::Relaxed);
     }
 
@@ -766,6 +873,9 @@ pub struct Cpu {
     /// ([`ExportId::RESET_ADDRESS`]); [`NO_RESET_ADDRESS`] means the
     /// configuration's vector.
     reset_address: Arc<AtomicU64>,
+    /// Zero, or the slice in cycles this core is coupled to the board's other
+    /// runnables at ([`Cpu::set_interleave`]).
+    interleave: AtomicU64,
     session: sync::Mutex<Session>,
     exits: AtomicU32,
     requester: AtomicU32,
@@ -787,6 +897,7 @@ impl Cpu {
         Cpu {
             lines: Arc::new(Lines::default()),
             reset_address: Arc::new(AtomicU64::new(NO_RESET_ADDRESS)),
+            interleave: AtomicU64::new(0),
             session: sync::Mutex::with_rank(
                 LockRank::BUS,
                 Session {
@@ -815,10 +926,11 @@ impl Cpu {
         let prid = r.or_range("prid", u64::from(cfg.prid), 0..=0xffff_ffff)?;
         let reset = r.or_range("reset", u64::from(cfg.reset_vector), 0..=0xffff_ffff)?;
         let _ = r.or_enum("engine", "interp", &["interp"])?;
+        let interleave = r.or_range("interleave", 0u64, 0..=u64::MAX)?;
         r.finish()?;
-        Ok(Cpu::new(
-            cfg.with_prid(prid as u32).with_reset_vector(reset as u32),
-        ))
+        let cpu = Cpu::new(cfg.with_prid(prid as u32).with_reset_vector(reset as u32));
+        cpu.set_interleave(interleave);
+        Ok(cpu)
     }
 
     /// This processor's configuration.
@@ -851,6 +963,92 @@ impl Cpu {
             NO_RESET_ADDRESS => cfg,
             at => cfg.with_reset_vector(at as u32),
         }
+    }
+
+    /// Couple this core to the other runnables on its board that ask the
+    /// same, at a slice of `cycles`; zero, the default, leaves it as it was.
+    /// Takes effect when the machine layer attaches the scheduler's cursor.
+    ///
+    /// Coupled (`core::sched::TickCursor::couple` has the rules): an input
+    /// another runnable changes reaches this core at the instruction that
+    /// changed it — a cross-core interrupt, the other core's release of this
+    /// one from reset — because the inputs of a core waiting for its turn are
+    /// held back and the round ends there; a core asleep in `WAITI` takes its
+    /// turn last and is woken on the cycle of its wake-up
+    /// ([`Cpu::parked`]); and two cores both awake run at most `cycles`
+    /// apart. Deterministic threading only.
+    pub fn set_interleave(&self, cycles: u64) {
+        self.interleave.store(cycles, Ordering::Relaxed);
+    }
+
+    /// Keep the scheduler's cursor and, if this core is coupled, couple it.
+    pub fn attach_cursor(&self, cursor: &crate::core::sched::TickCursor) {
+        let slice = self.interleave.load(Ordering::Relaxed);
+        if slice != 0 {
+            // Weak, because the cursor is kept by the inputs it lets go of.
+            let lines = Arc::downgrade(&self.lines);
+            cursor.couple(
+                slice,
+                Arc::new(move || {
+                    if let Some(lines) = lines.upgrade() {
+                        lines.release();
+                    }
+                }),
+            );
+            self.lines.couple(cursor);
+        }
+    }
+
+    /// Whether the core is asleep with nothing to wake it but an input, and
+    /// for how many of its own cycles from where its clock domain stands
+    /// (`core::sched::Runnable::parked`).
+    ///
+    /// Held, it is parked indefinitely: nothing but the `hold` input falling
+    /// ends that. Otherwise it is parked only in `WAITI` with no reset
+    /// latched, no NMI pending and no edge waiting to be folded in, and with
+    /// no interrupt pending that the next step would take. The answer is good
+    /// until the first `CCOMPARE` match whose interrupt is enabled above the
+    /// level `WAITI` left — the one wake-up the core arranges for itself —
+    /// or for ever. The pins whose rising would wake it are published for the
+    /// inputs to test ([`Lines`]). Asking changes nothing.
+    #[must_use]
+    pub fn parked(&self) -> Option<u64> {
+        if self.lines.held() {
+            return Some(u64::MAX);
+        }
+        let cfg = self.effective_config();
+        let session = self.session.lock();
+        let st = &session.state;
+        if !st.waiting
+            || st.nmi_pending
+            || self.lines.reset.load(Ordering::Relaxed)
+            || self.lines.edges.load(Ordering::Relaxed) != 0
+        {
+            return None;
+        }
+        let ints = &cfg.interrupts;
+        let cint = st.cintlevel(&cfg);
+        let mut wakes = ints.nmi_mask();
+        for i in 0..32 {
+            if st.intenable & (1 << i) != 0 && u32::from(ints.level(i)) > cint {
+                wakes |= 1 << i;
+            }
+        }
+        self.lines.wakes.store(wakes, Ordering::Relaxed);
+        if st.interrupt_reg(&cfg, self.lines.pins()) & wakes & !ints.nmi_mask() != 0 {
+            return None;
+        }
+        let mut until = u64::MAX;
+        for t in 0..usize::from(cfg.options.ccompare) {
+            if wakes & (1 << ints.timer[t]) == 0 {
+                continue;
+            }
+            let d = st.ccompare[t].wrapping_sub(st.ccount);
+            let d = if d == 0 { 1u64 << 32 } else { u64::from(d) };
+            until = until.min(d);
+        }
+        // Cycles already spent ahead of the domain shift the match later.
+        Some(until.saturating_add(st.debt))
     }
 
     /// Where the board has said a reset starts this processor, if it has
@@ -1136,6 +1334,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "which execution engine; only `interp` exists",
         },
+        PropertySpec {
+            name: "interleave",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "couple this core to the board's other coupled runnables: an input another one changes arrives at the instruction that changed it, a core asleep in WAITI is woken on the cycle of its wake-up, and two cores both awake run at most this many cycles apart (deterministic threading; 0, the default, is off)",
+        },
     ],
     construct: |props| Ok(Box::new(Cpu::from_props(props)?)),
 };
@@ -1191,6 +1395,14 @@ impl Device for Cpu {
 
     fn run(&self, budget: Budget) -> Consumed {
         Consumed::new(self.run_budget(budget.ticks))
+    }
+
+    fn run_parked(&self) -> Option<u64> {
+        self.parked()
+    }
+
+    fn attach_cursor(&self, cursor: crate::core::sched::TickCursor) {
+        Cpu::attach_cursor(self, &cursor);
     }
 
     fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
@@ -1471,7 +1683,8 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("variant", ValueKind::Str).values(&["esp32", "esp32s3"]))
         .prop(PropSchema::new("prid", ValueKind::Uint))
         .prop(PropSchema::new("reset", ValueKind::Uint))
-        .prop(PropSchema::new("engine", ValueKind::Str).values(&["interp"]));
+        .prop(PropSchema::new("engine", ValueKind::Str).values(&["interp"]))
+        .prop(PropSchema::new("interleave", ValueKind::Uint));
     for port in PORTS {
         schema = schema.port(port, PortDir::In);
     }

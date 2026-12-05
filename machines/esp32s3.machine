@@ -69,8 +69,14 @@ machine "esp32s3" {
   space mem { width = 32, unassigned = unassigned, log-unassigned = log-unassigned }
 
   # -- the cores ---------------------------------------------------------------
-  object cpu0 "cpu.xtensa" { clock = cpuclk, space = mem, variant = "esp32s3", prid = 0xcdcd }
-  object cpu1 "cpu.xtensa" { clock = cpuclk, space = mem, variant = "esp32s3", prid = 0xabab }
+  #
+  # Coupled (`interleave`, cycles): a cross-core interrupt or a release from
+  # reset reaches the other core at the instruction that made it, a core
+  # asleep in WAITI is woken on the cycle of its wake-up, and two cores both
+  # awake run at most this far apart. 0 turns it off.
+  param interleave = 1000
+  object cpu0 "cpu.xtensa" { clock = cpuclk, space = mem, variant = "esp32s3", prid = 0xcdcd, interleave = interleave }
+  object cpu1 "cpu.xtensa" { clock = cpuclk, space = mem, variant = "esp32s3", prid = 0xabab, interleave = interleave }
 
   # -- memory ------------------------------------------------------------------
   #
