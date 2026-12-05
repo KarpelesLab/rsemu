@@ -324,10 +324,12 @@ impl core::fmt::Display for Refusal {
 ///   mapping (`ir`'s decision 4). Cheap to add later; nothing emits one yet.
 /// * **`phi`** — cannot be executed as defined, in this backend or the
 ///   interpreter (`ir`'s "Known gaps").
-/// * **`div`/`rem`, `addc`/`subb`, `mulhsu`** — no frontend in the tree emits
-///   one. Lowering an op nothing exercises would mean shipping untested code
+/// * **`addc`/`subb`, `mulhsu`** — no frontend in the tree emits one.
+///   Lowering an op nothing exercises would mean shipping untested code
 ///   generation, which is worse than shipping none: the differential harnesses
-///   cannot reach it.
+///   cannot reach it. `div` and `rem` were on this list until
+///   `cpu::arm::v7m::lift` emitted them for `UDIV`/`SDIV`, and its `liftdiff`
+///   is what reaches them now.
 #[must_use]
 pub fn compiles(op: Opcode) -> bool {
     matches!(
@@ -346,6 +348,10 @@ pub fn compiles(op: Opcode) -> bool {
             | Opcode::NEG
             | Opcode::MULU2
             | Opcode::MULS2
+            | Opcode::DIV_S
+            | Opcode::DIV_U
+            | Opcode::REM_S
+            | Opcode::REM_U
             | Opcode::AND
             | Opcode::OR
             | Opcode::XOR
@@ -2014,6 +2020,9 @@ impl<'a> Compiler<'a> {
                 self.write(inst, acc)?;
             }
             Opcode::MULU2 | Opcode::MULS2 => self.widening_multiply(at, inst, w)?,
+            Opcode::DIV_S | Opcode::DIV_U | Opcode::REM_S | Opcode::REM_U => {
+                self.divide(at, inst, w)?;
+            }
             Opcode::SHL | Opcode::SHR | Opcode::SAR => self.shift(at, inst, w)?,
             Opcode::ROTL | Opcode::ROTR => {
                 if w != 32 && w != 64 {
@@ -2433,6 +2442,68 @@ impl<'a> Compiler<'a> {
         self.mask(Reg::Rsi, high_ty);
         self.commit(high, Reg::Rsi);
         Ok(())
+    }
+
+    /// `div_s`, `div_u`, `rem_s` and `rem_u`, as `ir::Interp` computes them:
+    /// at the op's width, the quotient truncated toward zero, the remainder
+    /// with the dividend's sign, and the one signed overflow — the most
+    /// negative value over minus one — wrapping to itself with a remainder of
+    /// zero.
+    ///
+    /// x86's `div` and `idiv` raise `#DE` on the two cases the IR leaves to
+    /// a frontend, so both are kept from them here rather than trusted to a
+    /// guard. A **zero divisor** is a frontend's bug (`ir::Opcode::DIV_S`:
+    /// "a frontend wraps this in a guard"), which the interpreter reports as
+    /// an error; a host exception in generated code would take the process
+    /// with it, so this backend answers zero instead — a block that reaches
+    /// one is already wrong, and is wrong here without crashing. The
+    /// **overflow** is defined, and only reachable at sixty-four bits: below
+    /// that both operands are sign-extended into a 64-bit `idiv`, where
+    /// `MIN / -1` of the narrower type fits and its truncation is the
+    /// wrapped answer the interpreter gives.
+    ///
+    /// Operands are canonical (zero-extended to the op's width) like every
+    /// temporary here, so an unsigned divide of any width is the 64-bit one
+    /// with `rdx` cleared.
+    fn divide(&mut self, at: usize, inst: &Inst, w: u32) -> Result<(), Refusal> {
+        let a = self.src_typed(at, 0, inst.ty)?;
+        let b = self.src_typed(at, 1, inst.ty)?;
+        let signed = matches!(inst.op, Opcode::DIV_S | Opcode::REM_S);
+        let remainder = matches!(inst.op, Opcode::REM_S | Opcode::REM_U);
+        self.load_temp(Reg::Rax, a);
+        self.load_temp(Reg::Rcx, b);
+        if signed {
+            self.sext(Reg::Rax, w);
+            self.sext(Reg::Rcx, w);
+        }
+        self.asm.test_rr(Reg::Rcx, Reg::Rcx);
+        let by_zero = self.asm.jcc(Cc::E);
+        let by_minus_one = (signed && w == 64).then(|| {
+            self.asm.alu_ri(Alu::Cmp, Reg::Rcx, -1);
+            self.asm.jcc(Cc::E)
+        });
+        if signed {
+            self.asm.cqo();
+            self.asm.idiv(Reg::Rcx);
+        } else {
+            self.asm.alu_rr(Alu::Xor, Reg::Rdx, Reg::Rdx);
+            self.asm.div(Reg::Rcx);
+        }
+        let mut done = alloc::vec![self.asm.jmp()];
+        if let Some(fixup) = by_minus_one {
+            // `a / -1` is `-a`, wrapping, and nothing is left over.
+            self.asm.bind(fixup);
+            self.asm.neg(Reg::Rax);
+            self.asm.alu_rr(Alu::Xor, Reg::Rdx, Reg::Rdx);
+            done.push(self.asm.jmp());
+        }
+        self.asm.bind(by_zero);
+        self.asm.alu_rr(Alu::Xor, Reg::Rax, Reg::Rax);
+        self.asm.alu_rr(Alu::Xor, Reg::Rdx, Reg::Rdx);
+        for fixup in done {
+            self.asm.bind(fixup);
+        }
+        self.write(inst, if remainder { Reg::Rdx } else { Reg::Rax })
     }
 
     // ---- memory --------------------------------------------------------

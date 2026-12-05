@@ -1631,13 +1631,13 @@ mod tests {
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
         all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
     ))]
-    struct Dividing;
+    struct Refused;
 
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
         all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
     ))]
-    impl<H: ?Sized> Frontend<H> for Dividing {
+    impl<H: ?Sized> Frontend<H> for Refused {
         fn epoch(&mut self) -> Epoch {
             Epoch::default()
         }
@@ -1659,7 +1659,7 @@ mod tests {
             b.charge(1);
             let n = b.imm(Type::I64, Const::Int(84));
             let d = b.imm(Type::I64, Const::Int(2));
-            let _ = b.binary(Opcode::DIV_U, Type::I64, n, d);
+            let _ = b.binary(Opcode::MULHSU, Type::I64, n, d);
             let t = b.imm(Type::I64, Const::Int(u128::from(next)));
             b.insn_start(InsnStart {
                 pc: next,
@@ -1691,13 +1691,13 @@ mod tests {
     #[test]
     fn a_refused_block_is_not_offered_to_the_backend_again() {
         assert!(
-            !crate::jit::host::compiles(Opcode::DIV_U),
+            !crate::jit::host::compiles(Opcode::MULHSU),
             "this test needs an op the backend refuses"
         );
         let mut d = Dispatcher::new()
             .with_backend(crate::jit::host::Engine::new().expect("a W^X code buffer"));
         let mut host = Host::default();
-        let run = d.run(&mut Dividing, &mut host, 0x1000, 40).expect("runs");
+        let run = d.run(&mut Refused, &mut host, 0x1000, 40).expect("runs");
         assert_eq!((run.blocks, run.insns), (40, 40));
         assert_eq!(run.stop, Stop::Budget);
         assert_eq!(host.ticks, 40, "interpreted, and charged as such");
@@ -1711,7 +1711,7 @@ mod tests {
 
         // And a different backend is asked afresh.
         let mut d = d.with_backend(crate::jit::host::Engine::new().expect("a W^X code buffer"));
-        d.run(&mut Dividing, &mut host, 0x1000, 40).expect("runs");
+        d.run(&mut Refused, &mut host, 0x1000, 40).expect("runs");
         assert_eq!(d.backend().expect("attached above").stats().refused, 2);
     }
 

@@ -40,6 +40,8 @@
 //! * **`systick`** — the `alu` loop under a SysTick interrupt every 1000
 //!   cycles, whose handler counts in RAM: exception entry and return, and the
 //!   pending scan with something in it.
+//! * **`div`** — `UDIV` and `SDIV` by a nonzero register, and the
+//!   arithmetic that feeds the next pair.
 //! * **`fp`** — three single-precision operations, a `VLDR` and a `VSTR`
 //!   (with `cpu-arm-v7m-fp`).
 //!
@@ -127,6 +129,15 @@ const ALU: &[u16] = &[
     0x00d3, // lsls r3, r2, #3
     0x1ae4, // subs r4, r4, r3
     0xeb05, 0x0580, // add.w r5, r5, r0, lsl #2
+    0xe7f8, // b .-12
+];
+
+/// `div`: `r1` is the divisor, never zero.
+const DIV: &[u16] = &[
+    0xfbb0, 0xf2f1, // udiv r2, r0, r1
+    0xfb92, 0xf3f1, // sdiv r3, r2, r1
+    0x18c0, // adds r0, r0, r3
+    0x3007, // adds r0, #7
     0xe7f8, // b .-12
 ];
 
@@ -222,6 +233,15 @@ fn guests() -> Vec<Guest> {
             setup: |cpu| {
                 cpu.set_reg(1, DEVICE);
                 cpu.set_reg(2, 1);
+            },
+        },
+        Guest {
+            name: "div",
+            cfg: Config::CORTEX_M4,
+            code: DIV,
+            setup: |cpu| {
+                cpu.set_reg(0, 0x1234_5678);
+                cpu.set_reg(1, 7);
             },
         },
         Guest {

@@ -477,6 +477,26 @@ impl Asm {
         self.group3(5, r);
     }
 
+    /// `div r64` — `rax = rdx:rax / r`, `rdx = rdx:rax % r`, unsigned.
+    ///
+    /// Raises `#DE` for a zero divisor or a quotient that does not fit, so a
+    /// caller rules both out before it reaches this.
+    pub fn div(&mut self, r: Reg) {
+        self.group3(6, r);
+    }
+
+    /// `idiv r64` — [`Asm::div`], signed, with the same `#DE` cases:
+    /// a zero divisor, and `i64::MIN / -1`.
+    pub fn idiv(&mut self, r: Reg) {
+        self.group3(7, r);
+    }
+
+    /// `cqo` — `rdx` filled with the sign of `rax`, ahead of an `idiv`.
+    pub fn cqo(&mut self) {
+        self.byte(0x48);
+        self.byte(0x99);
+    }
+
     fn group3(&mut self, digit: u8, r: Reg) {
         self.rex(true, 0, r.high());
         self.byte(0xf7);

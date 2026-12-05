@@ -3153,13 +3153,13 @@ fn an_op_the_backend_does_not_lower_is_refused_and_not_miscompiled() {
     });
     let x = b.imm(Type::I64, Const::Int(3));
     let y = b.imm(Type::I64, Const::Int(4));
-    let _ = b.binary(Opcode::DIV_U, Type::I64, x, y);
+    let _ = b.binary(Opcode::MULHSU, Type::I64, x, y);
     b.exit_tb();
     let block = b.finish();
     let mut engine = Engine::with_capacity(1 << 16).expect("a code buffer");
     assert_eq!(
         engine.compile(&block),
-        Err(super::Refusal::Op(Opcode::DIV_U))
+        Err(super::Refusal::Op(Opcode::MULHSU))
     );
     assert_eq!(engine.stats().refused, 1);
 }
@@ -3768,4 +3768,73 @@ fn every_bitfield_position_and_length_agrees_with_the_interpreter() {
         }
     }
     assert_eq!(blocks, 2 * (22 + 87));
+}
+
+/// One block dividing `lhs` by `rhs` at `ty` with each of the four divide
+/// ops, both operands opaque to the compiler, and publishing every result.
+fn divides(ty: Type, lhs: u64, rhs: u64) -> Block {
+    let mut b = BlockBuilder::new(BASE, 0);
+    b.insn_start(InsnStart {
+        pc: BASE,
+        next_pc: BASE + 4,
+        ticks: 0,
+        live: Vec::new(),
+    });
+    b.charge(1);
+    // A slot read XORed back to the value wanted, so neither operand is a
+    // constant the compiler could see, then narrowed to `ty`.
+    let mut operand = |slot: u16, value: u64| {
+        let wide = b.get_slot(Type::I64, RegSlot(slot));
+        let key = b.imm(Type::I64, Const::Int(unseeded(slot) ^ u128::from(value)));
+        let wide = b.binary(Opcode::XOR, Type::I64, wide, key);
+        b.unary(Opcode::TRUNC, ty, wide)
+    };
+    let x = operand(0, lhs);
+    let y = operand(1, rhs);
+    let out: Vec<Temp> = [Opcode::DIV_S, Opcode::DIV_U, Opcode::REM_S, Opcode::REM_U]
+        .into_iter()
+        .map(|op| b.binary(op, ty, x, y))
+        .collect();
+    b.insn_start(InsnStart {
+        pc: BASE + 4,
+        next_pc: BASE + 8,
+        ticks: 1,
+        live: out
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (RegSlot(2 + i as u16), *t))
+            .collect(),
+    });
+    b.exit_tb();
+    b.finish()
+}
+
+#[test]
+fn every_divide_agrees_with_the_interpreter_at_its_edges() {
+    // Each edge by each nonzero one, at both widths: the signed overflow
+    // (`MIN / -1`, which `idiv` would trap on at sixty-four bits), remainders
+    // of both signs, and divisors that only look nonzero before narrowing.
+    let mut blocks = 0;
+    for ty in [Type::I32, Type::I64] {
+        let mask = if ty == Type::I32 {
+            0xffff_ffff
+        } else {
+            u64::MAX
+        };
+        for &lhs in &EDGES {
+            for &rhs in &EDGES {
+                if rhs & mask == 0 {
+                    // The IR leaves a zero divisor to the frontend's guard,
+                    // and the interpreter reports reaching one as an error.
+                    continue;
+                }
+                assert!(
+                    agree(&divides(ty, lhs, rhs), true),
+                    "a divide did not compile: {lhs:#x} / {rhs:#x} at {ty:?}"
+                );
+                blocks += 1;
+            }
+        }
+    }
+    assert!(blocks > 600, "{blocks} blocks");
 }
