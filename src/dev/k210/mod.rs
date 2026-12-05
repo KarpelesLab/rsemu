@@ -82,6 +82,8 @@ macro_rules! classes {
     };
 }
 
+pub(crate) mod digest;
+
 classes! {
     sysctl,
     fpioa,
@@ -105,7 +107,6 @@ classes! {
 /// What every block's snapshot test does: save `saved`, load it into
 /// `restored`. The caller then compares the two.
 #[cfg(test)]
-#[allow(dead_code)] // until the first block's snapshot test lands
 pub(crate) fn round_trip(
     saved: &dyn crate::core::device::Device,
     restored: &dyn crate::core::device::Device,
