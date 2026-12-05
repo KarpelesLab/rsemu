@@ -572,8 +572,8 @@ mod verify;
 pub use block::{Block, BlockBuilder, InsnStart, Inst, RegSlot};
 pub use interp::{Fault, Interp, IrHost, Outcome, Stretch};
 pub use op::{
-    AccessKind, Align, Cond, Endian, MemOp, MemSpace, Opcode, SegId, Sign, bitfield_aux,
-    bitfield_parts,
+    AccessKind, Align, Cond, Endian, HELPER_PURE, MemOp, MemSpace, Opcode, SegId, Sign,
+    bitfield_aux, bitfield_parts, helper_id, helper_is_pure,
 };
 pub use pass::{Liveness, TempLife, eliminate_dead_code, hoist_slot_reads};
 pub use regalloc::{

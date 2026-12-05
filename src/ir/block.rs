@@ -398,6 +398,31 @@ impl BlockBuilder {
         self.emit(op, ty, &[a])
     }
 
+    /// Call a pure helper ([`HELPER_PURE`](crate::ir::HELPER_PURE)) of id
+    /// `id` on `srcs`, yielding its result of type `ty` and, where `second`
+    /// names a type, its second result.
+    pub fn call_pure(
+        &mut self,
+        ty: Type,
+        second: Option<Type>,
+        id: u32,
+        srcs: &[Temp],
+    ) -> (Temp, Option<Temp>) {
+        let dst = self.temp(ty);
+        let dst2 = second.map(|t| self.temp(t));
+        self.push(
+            Opcode::CALL_HELPER,
+            ty,
+            Some(dst),
+            dst2,
+            srcs,
+            None,
+            None,
+            id | crate::ir::HELPER_PURE,
+        );
+        (dst, dst2)
+    }
+
     /// Add or subtract with a carry in, yielding `(result, carry_out)`.
     ///
     /// The shape the flag machines need: the 6502's only add is `ADC`, and

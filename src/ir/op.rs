@@ -217,7 +217,9 @@ impl Opcode {
     /// Call a helper.
     ///
     /// Where breadth lives. Every soft-float entry point returns a value *and*
-    /// its exception flags, so a helper may produce two results.
+    /// its exception flags, so a helper may produce two results. `aux` is the
+    /// helper's id, with [`HELPER_PURE`] set for a helper that is a function
+    /// of its operands and nothing else.
     pub const CALL_HELPER: Opcode = Opcode(0x63);
     /// Charge guest ticks.
     ///
@@ -347,6 +349,37 @@ impl fmt::Display for Opcode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
+}
+
+/// The bit of an [`Opcode::CALL_HELPER`]'s `aux` that marks the helper
+/// **pure**: its results are a function of its operands, it reads and writes
+/// no guest state, and it calls nothing on the host that the host could
+/// observe. The rest of `aux` is the id the host is handed.
+///
+/// A helper without it is arbitrary Rust and a barrier (`ir`'s decision 4):
+/// the pending boundary is published ahead of it, it commits the guest
+/// instruction, and a backend that defers its bookkeeping replays it first.
+/// A pure one is none of those things — it is arithmetic too wide for an
+/// opcode, which is what a soft-float operation or a saturating DSP multiply
+/// is — so an engine runs it like any other instruction: no publish, no
+/// commit, and nothing a slot read may not cross. Calling a helper that is
+/// not pure with this bit set is the frontend's bug, and one no engine can
+/// detect.
+pub const HELPER_PURE: u32 = 1 << 31;
+
+/// Whether a [`Opcode::CALL_HELPER`] with this `aux` is pure ([`HELPER_PURE`]).
+#[inline]
+#[must_use]
+pub const fn helper_is_pure(aux: u32) -> bool {
+    aux & HELPER_PURE != 0
+}
+
+/// The id a [`Opcode::CALL_HELPER`] with this `aux` hands the host: `aux`
+/// without [`HELPER_PURE`].
+#[inline]
+#[must_use]
+pub const fn helper_id(aux: u32) -> u32 {
+    aux & !HELPER_PURE
 }
 
 /// Pack a bitfield position and length into an instruction's `aux`.

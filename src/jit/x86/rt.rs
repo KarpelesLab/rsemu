@@ -37,8 +37,9 @@
 //! * [`IrHost::insn_start`] is called at every boundary, after the boundary's
 //!   own bookkeeping and before anything that follows it.
 //! * Guest state is materialized **lazily**, at exactly the three points the
-//!   interpreter lists: on the way out of a run, before a helper (which this
-//!   backend refuses to compile), and before a [`Opcode::GET_SLOT`] that reads
+//!   interpreter lists: on the way out of a run, before a helper that is not
+//!   pure (which this backend refuses to compile; a pure one publishes
+//!   nothing), and before a [`Opcode::GET_SLOT`] that reads
 //!   a slot the pending boundary shadows. The first of those is made by the
 //!   block itself where the host lets it ([`Exits::Stored`]) — the same
 //!   slots, the same values, the same moment, without the calls.
@@ -88,7 +89,14 @@ pub mod status {
     /// The host's tick allowance was spent at a boundary, and the block left
     /// there. The context's `boundary_pc` is where the guest is standing.
     pub const SPENT: u64 = 4;
+    /// A pure helper's [`IrHost::call_helper`](crate::ir::IrHost::call_helper)
+    /// failed. The run ends in that error, as `ir::Interp`'s does.
+    pub const HELPER: u64 = 5;
 }
+
+/// How many operands a compiled [`Opcode::CALL_HELPER`] may take: the
+/// context has a cell for each ([`Ctx::helper_args`]).
+pub const HELPER_ARGS: usize = 4;
 
 /// The bus errors, as generated code passes them back.
 ///
@@ -211,8 +219,8 @@ const _: () = assert!(core::mem::size_of::<Event>() == 16);
 
 /// The execution context a compiled block runs against.
 ///
-/// Every field is a `u64` or a pointer, so generated code writes each one with
-/// a single `mov` and no sub-register aliasing. The layout is load-bearing:
+/// Every field is a `u64`, an array of them or a pointer, so generated code
+/// writes each one with a single `mov` and no sub-register aliasing. The layout is load-bearing:
 /// see the module docs.
 #[repr(C)]
 #[derive(Debug)]
@@ -323,6 +331,16 @@ pub struct Ctx {
     /// a claim about that pointer. One field for the two rather than one
     /// each, so the layout a second backend mirrors does not move.
     pub slots: *const u64,
+    /// A pure helper's operands, stored here by generated code ahead of
+    /// [`Vtable::helper`] — memory rather than argument registers, so that
+    /// moving them in is one store each whatever register holds them.
+    pub helper_args: [u64; HELPER_ARGS],
+    /// Its two results, stored by the thunk and read back by generated code.
+    pub helper_out: [u64; 2],
+    /// Where the thunk puts the error a failing helper returned, which the
+    /// run then ends in ([`status::HELPER`]). A local of the call that
+    /// entered generated code, live for the whole of it.
+    pub helper_error: *mut Option<Error>,
 }
 
 /// Byte offsets into [`Ctx`], as generated code bakes them in.
@@ -372,6 +390,10 @@ pub mod off {
     pub const OUT_STATUS: i32 = 208;
     /// [`Ctx::slots`](super::Ctx::slots).
     pub const SLOTS: i32 = 224;
+    /// [`Ctx::helper_args`](super::Ctx::helper_args).
+    pub const HELPER_ARGS: i32 = 232;
+    /// [`Ctx::helper_out`](super::Ctx::helper_out).
+    pub const HELPER_OUT: i32 = 264;
 }
 
 /// The direct-link thunk: what a block calls at its exit instead of returning.
@@ -444,6 +466,10 @@ pub struct Vtable {
     /// dirty log, the broken reservation — is a function of exactly those two
     /// and the table the plan named.
     pub fast_store: unsafe extern "sysv64" fn(*mut c_void, u64, u64),
+    /// [`IrHost::call_helper`] for a **pure** helper: the id and the operand
+    /// count, the operands in [`Ctx::helper_args`] and the results to
+    /// [`Ctx::helper_out`]. Returns zero, or non-zero when the helper failed.
+    pub helper: unsafe extern "sysv64" fn(*mut c_void, u64, u64) -> u64,
 }
 
 /// Byte offsets into [`Vtable`], as generated code bakes them in.
@@ -460,6 +486,8 @@ pub mod vt {
     pub const FAST_TICK: i32 = 32;
     /// [`Vtable::fast_store`](super::Vtable::fast_store).
     pub const FAST_STORE: i32 = 40;
+    /// [`Vtable::helper`](super::Vtable::helper).
+    pub const HELPER: i32 = 48;
 }
 
 /// Reconstitute the context a thunk was handed.
@@ -862,6 +890,43 @@ unsafe extern "sysv64" fn fast_store_thunk<H: IrHost + FastMem>(
     }
 }
 
+/// A pure helper: [`IrHost::call_helper`], and nothing else.
+///
+/// No publish and no commit, which is what `ir::Interp` does for a helper
+/// whose `aux` carries [`HELPER_PURE`](crate::ir::HELPER_PURE) — and no
+/// flush ahead of it either, because a pure helper is not a point at which
+/// the host can observe anything (`compile`'s `plan`). Only pure helpers are
+/// compiled, so this is the only helper thunk there is.
+unsafe extern "sysv64" fn helper_thunk<H: IrHost + FastMem>(
+    raw: *mut c_void,
+    id: u64,
+    count: u64,
+) -> u64 {
+    // SAFETY: as `charge_thunk`. `helper_error` is the local `enter_at`
+    // pointed it at, live for the whole run and reached by nothing else
+    // while this thunk runs.
+    unsafe {
+        let c = ctx(raw);
+        let mut args = [0u128; HELPER_ARGS];
+        let count = (count as usize).min(HELPER_ARGS);
+        for (arg, &v) in args.iter_mut().zip(&c.helper_args[..count]) {
+            *arg = u128::from(v);
+        }
+        match host_of::<H>(c).call_helper(id as u32, &args[..count]) {
+            Ok((first, second)) => {
+                c.helper_out = [first as u64, second as u64];
+                0
+            }
+            Err(e) => {
+                if let Some(slot) = c.helper_error.as_mut() {
+                    *slot = Some(e);
+                }
+                1
+            }
+        }
+    }
+}
+
 /// The direct link, from the inside: close the block that just exited, and
 /// open the one a [`Chain`] hands back.
 ///
@@ -961,6 +1026,7 @@ impl Vtable {
             store: store_thunk::<H>,
             fast_tick: fast_tick_thunk::<H>,
             fast_store: fast_store_thunk::<H>,
+            helper: helper_thunk::<H>,
         }
     }
 }
@@ -1436,6 +1502,7 @@ impl Engine {
         // block boundary (`Tlb::sync`) — never inside one.
         let (plan, stores) = host.mem_plans();
         let vt = Vtable::of::<H>();
+        let mut helper_error: Option<Error> = None;
         let mut ctx = Ctx {
             temps: self.temps.as_mut_ptr(),
             vt: &raw const vt,
@@ -1466,6 +1533,9 @@ impl Engine {
             out_status: 0,
             blocks_run: 0,
             slots,
+            helper_args: [0; HELPER_ARGS],
+            helper_out: [0; 2],
+            helper_error: &raw mut helper_error,
         };
 
         // SAFETY: `offset` names the first byte of a function this buffer
@@ -1554,6 +1624,9 @@ impl Engine {
             status::SPENT => Ok(Outcome::Spent {
                 pc: ctx.boundary_pc,
             }),
+            status::HELPER => Err(helper_error
+                .take()
+                .unwrap_or(Error::Unimplemented("a helper failed and said nothing"))),
             _ => {
                 let error = error_of(ctx.fault_error);
                 if error == BusError::Retry && ctx.committed != 0 {
@@ -1633,6 +1706,14 @@ mod tests {
             off::OUT_STATUS
         );
         assert_eq!(core::mem::offset_of!(Ctx, slots) as i32, off::SLOTS);
+        assert_eq!(
+            core::mem::offset_of!(Ctx, helper_args) as i32,
+            off::HELPER_ARGS
+        );
+        assert_eq!(
+            core::mem::offset_of!(Ctx, helper_out) as i32,
+            off::HELPER_OUT
+        );
 
         // The five the bookkeeping took back are still where a displacement
         // *would* have reached them. They are asserted anyway, and not out of
@@ -1662,6 +1743,7 @@ mod tests {
             core::mem::offset_of!(Vtable, fast_store) as i32,
             vt::FAST_STORE
         );
+        assert_eq!(core::mem::offset_of!(Vtable, helper) as i32, vt::HELPER);
     }
 
     #[test]

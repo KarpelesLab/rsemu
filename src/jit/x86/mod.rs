@@ -40,8 +40,9 @@
 //! *block*. A [`Refusal`] always names what stopped it, because a backend
 //! whose coverage is unmeasured is a backend whose coverage rots.
 //!
-//! Refused today: the atomics and `fence`, `call_helper`, `phi`, the divides,
-//! `addc`/`subb`, `mulhsu`, anything wider than 64 bits, and both float types.
+//! Refused today: the atomics, a `call_helper` that is not pure, `phi`,
+//! `addc`/`subb`, `mulhsu`, anything wider than 64 bits, and both float
+//! types.
 //! Every one of them is either a seam this backend deliberately does not
 //! inline, or an op no frontend in the tree emits — and lowering an op nothing
 //! emits would mean shipping code generation the differential harnesses cannot

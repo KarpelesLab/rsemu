@@ -120,7 +120,9 @@ use crate::core::space::MemResult;
 use crate::core::sync::Ordering;
 use crate::core::value::Width;
 use crate::ir::block::{Block, InsnStart, Inst, RegSlot};
-use crate::ir::op::{AccessKind, Cond, MemOp, Opcode, Sign, bitfield_parts};
+use crate::ir::op::{
+    AccessKind, Cond, MemOp, Opcode, Sign, bitfield_parts, helper_id, helper_is_pure,
+};
 use crate::ir::types::{Temp, Type};
 use alloc::format;
 use alloc::vec::Vec;
@@ -1189,13 +1191,18 @@ impl Interp {
                     let v = self.get(src(i)?, at, op)?;
                     self.args.push(v);
                 }
-                self.committed = true;
                 // A helper is arbitrary Rust and may read the guest's registers
                 // — a mode change is a helper call and a barrier for exactly
                 // this reason (the `ir` module docs, decision 4) — so the
-                // pending boundary is written out before it runs.
-                self.publish(block, host);
-                let (first, second) = host.call_helper(inst.aux, &self.args)?;
+                // pending boundary is written out before it runs. A pure one
+                // reads nothing but its operands and changes nothing the world
+                // sees, so it neither publishes nor commits
+                // (`crate::ir::HELPER_PURE`).
+                if !helper_is_pure(inst.aux) {
+                    self.committed = true;
+                    self.publish(block, host);
+                }
+                let (first, second) = host.call_helper(helper_id(inst.aux), &self.args)?;
                 if let Some(dst) = inst.dst {
                     self.set(block, dst, first, at, op)?;
                 }
@@ -1457,6 +1464,8 @@ mod tests {
         published: Vec<(u16, u128)>,
         faults: BTreeMap<u64, BusError>,
         helpers: Vec<(u32, Vec<u128>)>,
+        /// How many slots had been published when each helper ran.
+        published_at_helper: Vec<usize>,
         fences: u32,
         reserved: Option<u64>,
     }
@@ -1578,6 +1587,7 @@ mod tests {
 
         fn call_helper(&mut self, id: u32, args: &[u128]) -> Result<(u128, u128)> {
             self.helpers.push((id, args.to_vec()));
+            self.published_at_helper.push(self.published.len());
             // A soft-float shape: a value and its flags. Deterministic, so the
             // test can assert both results reached their temporaries.
             let sum = args.iter().copied().fold(0u128, u128::wrapping_add);
@@ -2607,6 +2617,45 @@ mod tests {
         assert_eq!(i.temp_value(value), Some(11));
         // The second result: soft-float returns a value and its flags.
         assert_eq!(i.temp_value(flags), Some(2));
+    }
+
+    #[test]
+    fn a_pure_helper_publishes_nothing_and_takes_its_id_without_the_flag() {
+        // A boundary binding slot 3, then two helpers: the one that is not
+        // pure writes the binding out first, the pure one does not, and the
+        // host is handed the id without `HELPER_PURE` either way.
+        for (aux, published) in [(42, true), (42 | crate::ir::HELPER_PURE, false)] {
+            let mut host = Host::default();
+            let mut b = BlockBuilder::new(0x1000, 0);
+            let x = b.imm(Type::I64, Const::Int(9));
+            b.insn_start(InsnStart {
+                pc: 0x1000,
+                next_pc: 0x1004,
+                ticks: 0,
+                live: vec![(RegSlot(3), x)],
+            });
+            let value = b.temp(Type::I64);
+            b.emit_raw(
+                Opcode::CALL_HELPER,
+                Type::I64,
+                Some(value),
+                None,
+                &[x],
+                None,
+                None,
+                aux,
+            );
+            let (i, outcome) = {
+                b.exit_tb();
+                run(b, &mut host)
+            };
+            assert_eq!(outcome, Outcome::Exit);
+            assert_eq!(host.helpers, vec![(42, vec![9])]);
+            assert_eq!(i.temp_value(value), Some(9));
+            // Published ahead of the helper, or only once the run ends.
+            assert_eq!(host.published_at_helper, vec![usize::from(published)]);
+            assert_eq!(host.published, vec![(3, 9)]);
+        }
     }
 
     #[test]

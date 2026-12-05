@@ -320,8 +320,13 @@ impl core::fmt::Display for Refusal {
 ///   them and no longer does: a fence carries no address, no value and no
 ///   result, so there is nothing about it for a seam to decide — see its
 ///   lowering.
-/// * **`call_helper`** — arbitrary Rust, and a barrier for the register
-///   mapping (`ir`'s decision 4). Cheap to add later; nothing emits one yet.
+/// * **`call_helper` that is not pure** — arbitrary Rust, and a barrier for
+///   the register mapping (`ir`'s decision 4), which would owe a flush, a
+///   publish and a commit ahead of it; nothing emits one. A **pure** one
+///   ([`HELPER_PURE`](crate::ir::HELPER_PURE)) is compiled — `compiles`
+///   answers for the opcode, and the lowering refuses the other kind — as a
+///   call that is no region boundary: `cpu::arm::v7m::lift`'s soft-float and
+///   DSP arithmetic.
 /// * **`phi`** — cannot be executed as defined, in this backend or the
 ///   interpreter (`ir`'s "Known gaps").
 /// * **`addc`/`subb`, `mulhsu`** — no frontend in the tree emits one.
@@ -378,6 +383,7 @@ pub fn compiles(op: Opcode) -> bool {
             | Opcode::LOOKUP_AND_GOTO
             | Opcode::CHARGE
             | Opcode::INSN_START
+            | Opcode::CALL_HELPER
     )
 }
 
@@ -713,8 +719,17 @@ const fn calls_inside(op: Opcode) -> bool {
         // fast path is taken at run time, and the fast path has its own call
         // to `note_fast_load`. A slot read is a call unless it is one
         // `reads_in_place` names, which every caller of this asks as well.
-        Opcode::LD | Opcode::ST | Opcode::GET_SLOT
+        // A pure helper is a call and nothing more.
+        Opcode::LD | Opcode::ST | Opcode::GET_SLOT | Opcode::CALL_HELPER
     )
+}
+
+/// Whether `op`'s call is one the host can observe anything through, and so
+/// a point [`plan`] ends a region at: every call [`calls_inside`] names but
+/// a pure helper's, which the host answers from its operands alone. Only pure
+/// helpers are compiled (`Compiler::helper`), so the opcode is the answer.
+const fn observed_call(op: Opcode) -> bool {
+    calls_inside(op) && !matches!(op, Opcode::CALL_HELPER)
 }
 
 /// The deferred bookkeeping of one block, and where each region of it is
@@ -757,7 +772,7 @@ impl Plan {
 ///
 /// See the module docs for why a static range is exactly what ran. The rule is
 /// one pass: an instruction is a **region boundary** when it can let the host
-/// observe something ([`calls_inside`] or [`Opcode::FENCE`]), when it is a
+/// observe something ([`observed_call`] or [`Opcode::FENCE`]), when it is a
 /// terminator, when it is a `brcond`, or when a `brcond` targets it. At a
 /// boundary the pending range is flushed if it holds anything, and a new
 /// region starts at that instruction whether or not anything was flushed —
@@ -803,7 +818,7 @@ fn plan(block: &Block, in_place: &[bool]) -> Result<Plan, Refusal> {
         // A slot read made in place is not a call and lets the host observe
         // nothing, so it is an ordinary instruction inside its region.
         if target[i]
-            || (calls_inside(op) && !in_place[i])
+            || (observed_call(op) && !in_place[i])
             || op == Opcode::FENCE
             || op == Opcode::BRCOND
             || op.is_terminator()
@@ -2141,7 +2156,70 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_mr(Reg::Rbx, off::OUT_PC, Reg::Rax);
                 self.leave(status::LOOKUP);
             }
+            Opcode::CALL_HELPER => self.helper(at, inst)?,
             other => return Err(Refusal::Op(other)),
+        }
+        Ok(())
+    }
+
+    /// A pure helper: its operands into the context, one call, and its
+    /// results out of the context.
+    ///
+    /// Not a region boundary ([`observed_call`]): nothing is flushed ahead of
+    /// it, nothing published, nothing committed — exactly what `ir::Interp`
+    /// does for a helper whose `aux` carries
+    /// [`HELPER_PURE`](crate::ir::HELPER_PURE). A helper that is not pure
+    /// would owe all three, and is refused rather than half-lowered.
+    ///
+    /// The operands go through memory, one `mov` pair each, rather than
+    /// through argument registers: a value whose home is `r8` or `r9` would
+    /// otherwise have to be moved in an order that does not overwrite
+    /// another operand first. A failing helper leaves the block with
+    /// [`status::HELPER`], and the run ends in its error.
+    fn helper(&mut self, at: usize, inst: &Inst) -> Result<(), Refusal> {
+        if !crate::ir::helper_is_pure(inst.aux) {
+            return Err(Refusal::Shape(
+                "only a pure helper is compiled; any other is a barrier this backend does not lower",
+            ));
+        }
+        let srcs = self.block.srcs(at);
+        if srcs.len() > super::rt::HELPER_ARGS {
+            return Err(Refusal::Shape(
+                "a helper has more operands than the context holds",
+            ));
+        }
+        for (k, &s) in srcs.iter().enumerate() {
+            let ty = self
+                .block
+                .type_of(s)
+                .ok_or(Refusal::Shape("the operand was never allocated"))?;
+            check_type(ty)?;
+            self.load_temp(Reg::Rax, s);
+            self.asm
+                .mov_mr(Reg::Rbx, off::HELPER_ARGS + 8 * k as i32, Reg::Rax);
+        }
+        self.ctx_to_rdi();
+        self.asm.mov_ri32(Reg::Rsi, crate::ir::helper_id(inst.aux));
+        self.asm.mov_ri32(Reg::Rdx, srcs.len() as u32);
+        self.call(vt::HELPER);
+        self.asm.test_rr(Reg::Rax, Reg::Rax);
+        let ok = self.asm.jcc(Cc::E);
+        self.leave(status::HELPER);
+        self.asm.bind(ok);
+        if inst.dst.is_some() {
+            self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::HELPER_OUT);
+            self.write(inst, Reg::Rax)?;
+        }
+        if let Some(dst2) = inst.dst2 {
+            // Masked to its own type, which is all `Interp::set` does to it.
+            let ty = self
+                .block
+                .type_of(dst2)
+                .ok_or(Refusal::Shape("the destination was never allocated"))?;
+            check_type(ty)?;
+            self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::HELPER_OUT + 8);
+            self.mask(Reg::Rax, ty);
+            self.commit(dst2, Reg::Rax);
         }
         Ok(())
     }
@@ -2816,8 +2894,8 @@ const fn check_type(ty: Type) -> Result<(), Refusal> {
         Type::I1 | Type::I32 | Type::I64 => Ok(()),
         // `i128` needs a register pair and the widening multiplies produce
         // their high half separately, so nothing in the tree asks for one;
-        // the float types exist to be carried into a helper call, and helper
-        // calls are refused.
+        // the float types exist to be carried into a helper call, and the
+        // one frontend that calls helpers hands them bit patterns in `i32`.
         other => Err(Refusal::Type(other)),
     }
 }

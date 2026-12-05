@@ -57,7 +57,7 @@
 //! the IR has no label-defining op.
 
 use crate::ir::block::{Block, InsnStart, RegSlot};
-use crate::ir::op::{MemOp, Opcode};
+use crate::ir::op::{MemOp, Opcode, helper_is_pure};
 use crate::ir::types::Temp;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -416,7 +416,9 @@ fn seed_boundary(mark: &InsnStart, needed: &mut [bool]) {
 ///    saved replay is paid back as a call the guest did not need.
 /// 3. **Never above a [`Opcode::CALL_HELPER`].** A helper is arbitrary Rust
 ///    that may write the guest's registers (`ir`'s decision 4), so the slot's
-///    value is not the same on both sides of one.
+///    value is not the same on both sides of one. A pure helper
+///    ([`HELPER_PURE`](crate::ir::HELPER_PURE)) touches no guest state, and
+///    is crossed like arithmetic.
 /// 4. **Never at all when an earlier boundary binds the same slot.** Reading a
 ///    slot some boundary's [`InsnStart::live`] mapping names is what makes a
 ///    backend *publish*, and a publish at an earlier boundary writes an
@@ -478,7 +480,7 @@ pub fn hoist_slot_reads(block: &Block) -> Block {
     for (i, inst) in insts.iter().enumerate() {
         if targeted[i]
             || inst.op == Opcode::BRCOND
-            || inst.op == Opcode::CALL_HELPER
+            || (inst.op == Opcode::CALL_HELPER && !helper_is_pure(inst.aux))
             || inst.op.is_terminator()
         {
             floor = i + 1;
@@ -1104,6 +1106,38 @@ mod tests {
 
         let out = hoist_slot_reads(&block);
         assert_eq!(slot_reads(&out), slot_reads(&block), "{out}");
+    }
+
+    #[test]
+    fn a_read_below_a_pure_helper_call_moves_above_it() {
+        // A pure helper touches no guest state, so it is crossed like
+        // arithmetic.
+        let mut b = BlockBuilder::new(0x1000, 0);
+        b.insn_start(mark(0x1000, 0, &[]));
+        b.charge(1);
+        let _ = b.call_pure(Type::I64, None, 7, &[]);
+        let x1 = b.get_slot(Type::I64, X1);
+        b.insn_start(mark(0x1002, 1, &[(X2, x1)]));
+        b.exit_tb();
+        let block = b.finish();
+        verify(&block).expect("well formed");
+
+        let out = hoist_slot_reads(&block);
+        let read = |block: &Block| {
+            block
+                .insts()
+                .iter()
+                .position(|i| i.op == Opcode::GET_SLOT)
+                .expect("a read")
+        };
+        let helper = |block: &Block| {
+            block
+                .insts()
+                .iter()
+                .position(|i| i.op == Opcode::CALL_HELPER)
+                .expect("a helper")
+        };
+        assert!(read(&out) < helper(&out), "{out}");
     }
 
     #[test]

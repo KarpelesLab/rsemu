@@ -246,7 +246,36 @@ impl Scratch {
     }
 }
 
+/// The pure helper the generated blocks call: a mix of its operands.
+const MIXER: u32 = 7;
+/// A pure helper that always fails.
+const FAILING: u32 = 9;
+
 impl IrHost for Scratch {
+    /// Pure: logs nothing, because a pure helper is not something a host may
+    /// observe (`crate::ir::HELPER_PURE`), and the two engines call it at
+    /// different points relative to the bookkeeping.
+    fn call_helper(&mut self, id: u32, args: &[u128]) -> crate::core::error::Result<(u128, u128)> {
+        match id {
+            MIXER => {
+                let mut a = 0x6a09_e667_f3bc_c908u64;
+                let mut sum = 0u64;
+                for (k, &v) in args.iter().enumerate() {
+                    let v = v as u64;
+                    a = (a ^ v)
+                        .rotate_left(13 + k as u32)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    sum = sum.wrapping_add(v);
+                }
+                Ok((
+                    u128::from(a) | (1 << 64),
+                    u128::from(sum ^ (args.len() as u64)),
+                ))
+            }
+            _ => Err(crate::core::error::Error::Unimplemented("no such helper")),
+        }
+    }
+
     fn read_slot(&mut self, slot: RegSlot) -> u128 {
         self.reads += 1;
         self.slots
@@ -1078,7 +1107,7 @@ fn emit_one(b: &mut BlockBuilder, r: &mut Rng, pool: &[(Temp, Type)]) -> Vec<(Te
     let w = ty.bits();
     let any = |r: &mut Rng| of_type(r, pool, ty);
 
-    match r.below(22) {
+    match r.below(23) {
         0 => {
             let op = r.pick(&[
                 Opcode::ADD,
@@ -1313,6 +1342,29 @@ fn emit_one(b: &mut BlockBuilder, r: &mut Rng, pool: &[(Temp, Type)]) -> Vec<(Te
             b.emit_raw(Opcode::FENCE, Type::I64, None, None, &[], None, None, 0);
             Vec::new()
         }
+        21 => {
+            // A pure helper: zero to four operands of either width, one or
+            // two results of any width the backend holds. A call that is no
+            // region boundary, so values live across it need a saved
+            // register although no flush is anywhere near.
+            let n = r.below(5) as usize;
+            let args: Vec<Temp> = (0..n)
+                .map(|_| {
+                    let ty = r.pick(&[Type::I32, Type::I64]);
+                    of_type(r, pool, ty)
+                })
+                .collect();
+            let first = r.pick(&[Type::I32, Type::I64]);
+            let second = r.pick(&[None, Some(Type::I1), Some(Type::I32), Some(Type::I64)]);
+            let (a, b2) = b.call_pure(first, second, MIXER, &args);
+            let mut out = vec![(a, first)];
+            if let (Some(t), Some(ty)) = (b2, second)
+                && ty != Type::I1
+            {
+                out.push((t, ty));
+            }
+            out
+        }
         _ => {
             // Half of them from the values an immediate operand turns on:
             // sixty-four random bits are never a shift amount in range and
@@ -1378,6 +1430,8 @@ fn the_call_map_the_allocator_is_given_matches_what_the_lowerings_emit() {
     // it moves a flush and the count below has to follow.
     b.emit_raw(Opcode::FENCE, Type::I64, None, None, &[], None, None, 0);
     b.store(Type::I64, addr, value, MemOp::store(Width::U64));
+    // A pure helper: one call, and no flush ahead of it.
+    let _ = b.call_pure(Type::I64, Some(Type::I32), MIXER, &[value, sum]);
     b.insn_start(InsnStart {
         pc: BASE + 4,
         next_pc: BASE + 8,
@@ -1396,7 +1450,7 @@ fn the_call_map_the_allocator_is_given_matches_what_the_lowerings_emit() {
     let mut want = 0usize;
     for inst in block.insts() {
         want += match inst.op {
-            Opcode::GET_SLOT => 1,
+            Opcode::GET_SLOT | Opcode::CALL_HELPER => 1,
             // An access carries the slow path's call whatever happens, and the
             // inlined probe adds its own — `note_fast_load` for a load,
             // `note_fast_store` for a store — on top of it.
@@ -1427,7 +1481,10 @@ fn the_call_map_the_allocator_is_given_matches_what_the_lowerings_emit() {
 /// below checks the allocator was given it. A single shared constant would
 /// make both of them agree with a wrong answer.
 fn a_call_site(op: Opcode) -> bool {
-    matches!(op, Opcode::LD | Opcode::ST | Opcode::GET_SLOT)
+    matches!(
+        op,
+        Opcode::LD | Opcode::ST | Opcode::GET_SLOT | Opcode::CALL_HELPER
+    )
 }
 
 /// Where the backend replays a region's deferred bookkeeping, worked out again
@@ -1449,9 +1506,11 @@ fn a_flush_before(block: &Block) -> Vec<bool> {
     // `Opcode::FENCE` starts a region without being a call site — the one
     // place the two arrays `CallSites` carries come apart for a reason other
     // than a call. See `compile::plan`.
+    // A pure helper is the other way round: a call site that is not a
+    // region boundary, because the host can observe nothing through it.
     let boundary = |i: usize| {
         is_target[i]
-            || a_call_site(insts[i].op)
+            || (a_call_site(insts[i].op) && insts[i].op != Opcode::CALL_HELPER)
             || insts[i].op == Opcode::FENCE
             || insts[i].op == Opcode::BRCOND
             || insts[i].op.is_terminator()
@@ -2894,6 +2953,59 @@ fn a_barrier_is_ordered_against_the_bookkeeping_it_follows() {
         first_call < fence_at,
         "the fence was emitted ahead of the flush that replays the boundary before it"
     );
+}
+
+#[test]
+fn a_helper_that_is_not_pure_is_refused_and_a_failing_one_ends_the_run_in_its_error() {
+    let block = |aux: u32| {
+        let mut b = BlockBuilder::new(BASE, 0);
+        b.insn_start(InsnStart {
+            pc: BASE,
+            next_pc: BASE + 4,
+            ticks: 0,
+            live: Vec::new(),
+        });
+        let x = b.imm(Type::I64, Const::Int(5));
+        let dst = b.temp(Type::I64);
+        b.emit_raw(
+            Opcode::CALL_HELPER,
+            Type::I64,
+            Some(dst),
+            None,
+            &[x],
+            None,
+            None,
+            aux,
+        );
+        b.insn_start(InsnStart {
+            pc: BASE + 4,
+            next_pc: BASE + 4,
+            ticks: 0,
+            live: vec![(RegSlot(0), dst)],
+        });
+        b.exit_tb();
+        b.finish()
+    };
+    assert!(matches!(
+        super::compile::compile(&block(MIXER)),
+        Err(super::Refusal::Shape(_))
+    ));
+    // A failing helper ends the run in its error on both engines. Only the
+    // error is compared: the bookkeeping a run that failed had made is not
+    // a state anybody resumes from, and the backend defers it past the call.
+    let failing = block(FAILING | crate::ir::HELPER_PURE);
+    let want = Interp::new()
+        .run(&failing, &mut Scratch::new(false))
+        .expect_err("the interpreter fails");
+    let mut engine = Engine::with_capacity(1 << 18).expect("a code buffer");
+    let code = engine.compile(&failing).expect("a pure helper compiles");
+    let got = engine
+        .run(&failing, code, &mut Scratch::new(false))
+        .expect("the code was compiled in this generation")
+        .expect_err("the compiled block fails");
+    assert_eq!(alloc::format!("{want}"), alloc::format!("{got}"));
+    let mixing = block(MIXER | crate::ir::HELPER_PURE);
+    assert!(agree(&mixing, true));
 }
 
 #[test]
