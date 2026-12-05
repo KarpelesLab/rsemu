@@ -63,11 +63,26 @@ const STACK: u32 = 0x2001_8000;
 /// SP, PC = 0x08000008 | 1, then `b .`.
 const IDLE: [u8; 10] = [0x00, 0x80, 0x01, 0x20, 0x09, 0x00, 0x00, 0x08, 0xfe, 0xe7];
 
+/// The core's execution engine for this run: the board's default, the
+/// interpreter, unless `RSEMU_V7M_ENGINE` names another — which is how every
+/// test in this file is run again under `engine = "jit"` and `"jit-host"`,
+/// the translated engines that must leave the guest exactly where the
+/// interpreter does (`cpu::arm::v7m::engine`).
+fn engine_from_env(options: &mut rsemu::machine::BuildOptions) {
+    if let Ok(engine) = std::env::var("RSEMU_V7M_ENGINE") {
+        options
+            .resolve
+            .params
+            .push((String::from("engine"), engine));
+    }
+}
+
 /// The board running `image` from the start of flash, and the far end of
 /// USART2, the console.
 fn boot(image: &[u8]) -> (Machine, Arc<CharPort>) {
     let entry = catalog::machine(BOARD).expect("this build ships the board");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    engine_from_env(&mut options);
     options.realize.media.insert("firmware", image.to_vec());
     let registry = catalog::registry().expect("a registry");
     let m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
@@ -1002,6 +1017,8 @@ mod otg_fs {
     fn board_running(image: &[u8]) -> (Machine, Arc<UsbBus>) {
         let entry = catalog::machine(BOARD).expect("this build ships the board");
         let mut options = catalog::build_options().expect("the catalog agrees with itself");
+        engine_from_env(&mut options);
+        engine_from_env(&mut options);
         options.realize.media.insert("firmware", image.to_vec());
         let registry = catalog::registry().expect("a registry");
         let m = rsemu::machine::build(entry.name, entry.source, &registry, &options)

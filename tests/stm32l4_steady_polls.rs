@@ -36,11 +36,18 @@ use rsemu::core::Captured;
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::space::MemAttrs;
 use rsemu::core::value::Width;
-use rsemu::cpu::arm::v7m::ArmV7m;
+use rsemu::cpu::arm::v7m::{ArmV7m, Engine};
 use rsemu::host::chardev::{CharPort, ports};
 use rsemu::machine::{Machine, catalog};
 
 const BOARD: &str = "stm32l476";
+
+/// The engines every case runs: the interpreter, and the translated ones the
+/// build has, each held to the interpreter's hash after every slice.
+#[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+const ENGINES: &[Engine] = &[Engine::Interp, Engine::Jit, Engine::JitHost];
+#[cfg(not(all(feature = "cpu-arm-v7m-lift", feature = "jit")))]
+const ENGINES: &[Engine] = &[Engine::Interp];
 
 const RCC_AHB1ENR: u32 = 0x4002_1048;
 const RCC_AHB2ENR: u32 = 0x4002_104c;
@@ -214,7 +221,7 @@ struct Board {
     port: Arc<CharPort>,
 }
 
-fn boot(wait: Wait, dma: bool, skip: bool) -> Board {
+fn boot(wait: Wait, dma: bool, skip: bool, engine: Engine) -> Board {
     let entry = catalog::machine(BOARD).expect("this build ships the board");
     let source = entry
         .source
@@ -228,7 +235,7 @@ fn boot(wait: Wait, dma: bool, skip: bool) -> Board {
     let kept = Arc::clone(&cores);
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
     options.bindings.replace("cpu.arm.v7m", move |props| {
-        let cpu = Arc::new(ArmV7m::from_props(props)?);
+        let cpu = Arc::new(ArmV7m::from_props(props)?.with_engine(engine));
         cpu.set_idle_skip(skip);
         kept.push(&cpu);
         Ok(cpu)
@@ -263,14 +270,46 @@ const SLICE_NS: [u64; 4] = [271_000, 1_000, 733_000, 97_300];
 /// return the skipping machine's log and its skips made while waiting.
 fn agree(wait: Wait, dma: bool) -> (Vec<u8>, u64) {
     let case = format!("{wait:?}, dma {dma}");
-    let mut off = boot(wait, dma, false);
-    let mut on = boot(wait, dma, true);
+    let mut off = boot(wait, dma, false, Engine::Interp);
+    let mut on = boot(wait, dma, true, Engine::Interp);
+    // The translated engines, skipping off and on, held to the interpreter.
+    let mut others: Vec<(Engine, bool, Board)> = ENGINES[1..]
+        .iter()
+        .flat_map(|&e| {
+            [
+                (e, false, boot(wait, dma, false, e)),
+                (e, true, boot(wait, dma, true, e)),
+            ]
+        })
+        .collect();
     let mut waiting_skips = 0;
     for n in 0.. {
         assert!(n < 400, "{case}: the script did not finish");
         let slice = GlobalTime::from_nanos(SLICE_NS[n % SLICE_NS.len()]);
-        for b in [&mut off, &mut on] {
+        for b in [&mut off, &mut on]
+            .into_iter()
+            .chain(others.iter_mut().map(|(_, _, b)| b))
+        {
             b.machine.run_for(slice).expect("it runs");
+        }
+        for (engine, skip, b) in &others {
+            assert_eq!(
+                (off.cpu.cycles(), off.cpu.pc()),
+                (b.cpu.cycles(), b.cpu.pc()),
+                "{case}: (cycles, pc) after slice {n}, interp and {engine:?} skip {skip}"
+            );
+            assert_eq!(
+                off.machine.state_hash().expect("deterministic"),
+                b.machine.state_hash().expect("deterministic"),
+                "{case}: the state hash after slice {n}, interp and {engine:?} skip {skip}"
+            );
+            if *skip {
+                assert_eq!(
+                    on.cpu.idle_stats().0,
+                    b.cpu.idle_stats().0,
+                    "{case}: {engine:?} skipped a different number of times"
+                );
+            }
         }
         assert_eq!(
             (off.cpu.cycles(), off.cpu.pc()),
@@ -288,11 +327,15 @@ fn agree(wait: Wait, dma: bool) -> (Vec<u8>, u64) {
         waiting_skips = on.cpu.idle_stats().0;
     }
     assert_eq!(off.cpu.idle_stats().0, 0, "skipping is off");
-    assert_eq!(
-        off.port.drain(),
-        on.port.drain(),
-        "{case}: what the host got"
-    );
+    let got = on.port.drain();
+    assert_eq!(off.port.drain(), got, "{case}: what the host got");
+    for (engine, skip, b) in &others {
+        assert_eq!(
+            b.port.drain(),
+            got,
+            "{case}: what the host got, {engine:?} skip {skip}"
+        );
+    }
     let logged = (0..peek(&on.machine, u64::from(COUNT)))
         .map(|i| {
             on.machine
@@ -342,7 +385,7 @@ fn poll_wall_time() {
     for wait in [Wait::Rng, Wait::Spi, Wait::Usart] {
         for dma in [false, true] {
             for skip in [false, true] {
-                let mut b = boot(wait, dma, skip);
+                let mut b = boot(wait, dma, skip, Engine::Interp);
                 let start = std::time::Instant::now();
                 let mut n = 0;
                 while peek(&b.machine, u64::from(PHASE)) != u64::from(DONE) {

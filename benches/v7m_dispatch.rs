@@ -1,13 +1,20 @@
 //! How fast the M-profile interpreter runs, in guest instructions and guest
 //! cycles per wall second.
 //!
-//! The fourth dispatch benchmark, and the odd one out: `cpu::arm::v7m` has no
-//! IR frontend, so there is no mechanism ladder to climb. What it measures
-//! instead is the interpreter itself, through the two doors a caller has —
-//! [`ArmV7m::step`], one instruction a call, and [`ArmV7m::run_budget`], which
-//! is what a machine's scheduler calls — and then the same core inside a whole
-//! `stm32wb55` board, where the scheduler and every device model are in the
-//! loop too.
+//! The fourth dispatch benchmark. What it measures is the core through the
+//! two doors a caller has — [`ArmV7m::step`], one instruction a call, and
+//! [`ArmV7m::run_budget`], which is what a machine's scheduler calls — and
+//! then the same core inside a whole `stm32wb55` board, where the scheduler
+//! and every device model are in the loop too.
+//!
+//! `--engine` picks the execution engine: `interp` (the default), and in a
+//! build with `cpu-arm-v7m-lift` and `jit`, `jit` (Thumb-2 lifted into the IR
+//! and run on its portable backend) and `jit-host` (the host code generator,
+//! with `jit-x86` on an x86-64 Linux host). The digest column is the same
+//! number under all three, which is the point of it: the engines are a speed
+//! knob and never a semantic one. A translated core's `step` door runs one
+//! block's first instruction a call, so it is the `run_budget` rows that say
+//! what translating buys.
 //!
 //! # The line this is measured against
 //!
@@ -61,6 +68,7 @@
 //! cargo bench --bench v7m_dispatch -- --insns 5000000 --reps 7 --quantum 3200
 //! cargo bench --bench v7m_dispatch -- --guest mem
 //! cargo bench --bench v7m_dispatch -- --smoke
+//! cargo bench --bench v7m_dispatch --features jit,jit-x86 -- --engine jit-host
 //! ```
 
 use std::sync::Arc;
@@ -68,7 +76,7 @@ use std::time::Instant;
 
 use rsemu::core::space::UnassignedPolicy;
 use rsemu::core::space::{AddressSpace, MemAttrs, MemOps, MemResult, RamStore, Region};
-use rsemu::cpu::arm::v7m::{ArmV7m, Config};
+use rsemu::cpu::arm::v7m::{ArmV7m, Config, Engine};
 
 /// The real-time line: guest cycles per wall second.
 const LINE: f64 = 70e6;
@@ -249,7 +257,7 @@ fn guests() -> Vec<Guest> {
 
 /// A core with the guest loaded, the reset sequence consumed and the PC at
 /// [`ENTRY`].
-fn core(guest: &Guest) -> (Arc<ArmV7m>, Arc<Status>) {
+fn core(guest: &Guest, engine: Engine) -> (Arc<ArmV7m>, Arc<Status>) {
     let ram = Arc::new(RamStore::new(u64::from(STACK)));
     let put = |at: u32, bytes: &[u8]| ram.write_at(u64::from(at), bytes).expect("in RAM");
     put(0, &STACK.to_le_bytes());
@@ -281,7 +289,7 @@ fn core(guest: &Guest) -> (Arc<ArmV7m>, Arc<Status>) {
         )
         .expect("maps");
     drop(topology);
-    let cpu = Arc::new(ArmV7m::new(guest.cfg));
+    let cpu = Arc::new(ArmV7m::new(guest.cfg).with_engine(engine));
     cpu.attach_space(Arc::new(space));
     cpu.step();
     cpu.set_pc(ENTRY);
@@ -333,8 +341,9 @@ fn main() {
     let args = Args::parse(std::env::args().skip(1));
     println!(
         "rsemu v7m dispatch benchmark — {} guest instructions per run, {} runs per cell, \
-         quantum {} cycles; M = 10^6 per wall second, [min..max] beside each median\n",
-        args.insns, args.reps, args.quantum
+         quantum {} cycles, engine {:?}; M = 10^6 per wall second, [min..max] beside each \
+         median\n",
+        args.insns, args.reps, args.quantum, args.engine
     );
     println!(
         "{:<8} {:<10} {:>28} {:>28} {:>6}  digest",
@@ -359,7 +368,7 @@ fn bare(guest: &Guest, args: &Args) {
     let mut cycles = 0;
     let mut seen = 0;
     for _ in 0..args.reps {
-        let (cpu, _device) = core(guest);
+        let (cpu, _device) = core(guest, args.engine);
         let start = cpu.cycles();
         let t = Instant::now();
         for _ in 0..args.insns {
@@ -389,7 +398,7 @@ fn bare(guest: &Guest, args: &Args) {
     let mut insn_rate = Vec::new();
     let mut cycle_rate = Vec::new();
     for _ in 0..args.reps {
-        let (cpu, _device) = core(guest);
+        let (cpu, _device) = core(guest, args.engine);
         let t = Instant::now();
         for _ in 0..rounds {
             assert_eq!(cpu.run_budget(args.quantum), args.quantum);
@@ -672,6 +681,7 @@ struct Args {
     guest: String,
     #[cfg_attr(not(feature = "machine-stm32wb55"), allow(dead_code))]
     board_ms: u64,
+    engine: Engine,
 }
 
 impl Args {
@@ -682,6 +692,7 @@ impl Args {
             quantum: 64_000,
             guest: String::new(),
             board_ms: 1_000,
+            engine: Engine::Interp,
         };
         while let Some(arg) = argv.next() {
             let mut number = |what: &str| -> u64 {
@@ -695,6 +706,19 @@ impl Args {
                 "--quantum" => args.quantum = number("--quantum").max(1),
                 "--board-ms" => args.board_ms = number("--board-ms").max(1),
                 "--guest" => args.guest = argv.next().expect("--guest takes a name"),
+                "--engine" => {
+                    args.engine = match argv.next().as_deref() {
+                        Some("interp") => Engine::Interp,
+                        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+                        Some("jit") => Engine::Jit,
+                        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+                        Some("jit-host") => Engine::JitHost,
+                        other => panic!(
+                            "--engine {other:?}: `interp`, or `jit`/`jit-host` in a build \
+                             with `cpu-arm-v7m-lift` and `jit`"
+                        ),
+                    };
+                }
                 // CI: prove every guest still runs, not how fast.
                 "--smoke" => {
                     args.insns = 20_000;

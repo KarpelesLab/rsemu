@@ -20,6 +20,13 @@
 //! filter, each workload alone and together, and UART4 in both of
 //! `st.usart`'s timing models: `tick`, the catalog's, and `brr`, where a
 //! frame in flight has an end the skip must stop short of.
+//!
+//! In a build with the ARMv7-M frontend and `jit`, every case also runs the
+//! translated engines — `engine = "jit"` and `"jit-host"`, skipping off and
+//! on — in the same lockstep, and holds them to the interpreter's hash and
+//! trace after every slice: a block leaves where an access moved an input,
+//! where SysTick pends, where the scheduler's round moved in, and where the
+//! idle tracker needs the registers, or one of those columns parts company.
 
 #![cfg(all(
     feature = "machine-stm32l476",
@@ -147,7 +154,15 @@ fn source(case: Case) -> String {
     text
 }
 
-fn boot(case: Case, skip: bool) -> Board {
+/// The engines every case runs: the interpreter, and the translated ones the
+/// build has.
+const ENGINES: &[&str] = if cfg!(all(feature = "cpu-arm-v7m-lift", feature = "jit")) {
+    &["interp", "jit", "jit-host"]
+} else {
+    &["interp"]
+};
+
+fn boot(case: Case, skip: bool, engine: &str) -> Board {
     let captured: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
     let kept = Arc::clone(&captured);
     let mut bindings = catalog::bindings().expect("this build's bindings");
@@ -160,6 +175,10 @@ fn boot(case: Case, skip: bool) -> Board {
     let mut options = rsemu::machine::BuildOptions::new()
         .with_classes(catalog::classes())
         .with_bindings(bindings);
+    options
+        .resolve
+        .params
+        .push((String::from("engine"), String::from(engine)));
     let mut image: Vec<u8> = IMAGE.iter().flat_map(|h| h.to_le_bytes()).collect();
     image[MODE..MODE + 4].copy_from_slice(&case.mode.to_le_bytes());
     options.realize.media.insert("firmware", image);
@@ -200,12 +219,25 @@ const BRR_AT_SLICE: usize = 4;
 /// Run `case` with idle skipping off and on, in step; require the two to
 /// agree after every slice. Returns how many skips the skipping core made.
 fn agree(case: Case) -> u64 {
-    let mut off = boot(case, false);
-    let mut on = boot(case, true);
+    let mut off = boot(case, false, "interp");
+    let mut on = boot(case, true, "interp");
+    // The translated engines, skipping off and on, held to the interpreter.
+    let mut others: Vec<(&str, bool, Board)> = ENGINES[1..]
+        .iter()
+        .flat_map(|&e| {
+            [
+                (e, false, boot(case, false, e)),
+                (e, true, boot(case, true, e)),
+            ]
+        })
+        .collect();
     let mut at = 0u64;
     for n in 0..SLICES {
         if case.brr && n == BRR_AT_SLICE {
-            for b in [&off, &on] {
+            for b in [&off, &on]
+                .into_iter()
+                .chain(others.iter().map(|(_, _, b)| b))
+            {
                 b.machine
                     .space("mem")
                     .expect("mem")
@@ -215,7 +247,10 @@ fn agree(case: Case) -> u64 {
         }
         let slice = SLICE_NS[n % SLICE_NS.len()];
         at += slice;
-        for b in [&mut off, &mut on] {
+        for b in [&mut off, &mut on]
+            .into_iter()
+            .chain(others.iter_mut().map(|(_, _, b)| b))
+        {
             b.machine
                 .run_for(GlobalTime::from_nanos(slice))
                 .expect("it runs");
@@ -225,11 +260,48 @@ fn agree(case: Case) -> u64 {
             trace(&on),
             "{case:?}: (pc, cycles, counters) at {at} ns, off and on"
         );
+        let want = off.machine.state_hash().expect("deterministic");
         assert_eq!(
-            off.machine.state_hash().expect("deterministic"),
+            want,
             on.machine.state_hash().expect("deterministic"),
             "{case:?}: the state hash at {at} ns, slice {n}"
         );
+        for (engine, skip, b) in &others {
+            assert_eq!(
+                trace(&off),
+                trace(b),
+                "{case:?}: (pc, cycles, counters) at {at} ns, interp and {engine} skip {skip}"
+            );
+            assert_eq!(
+                want,
+                b.machine.state_hash().expect("deterministic"),
+                "{case:?}: the state hash at {at} ns, slice {n}, interp and {engine} skip {skip}"
+            );
+        }
+    }
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    for (engine, skip, b) in &others {
+        let stats = b.cpu.jit_stats().expect("a translated core ran");
+        if std::env::var("RSEMU_V7M_JIT_STATS").is_ok() {
+            eprintln!("{case:?} {engine} skip {skip}: {stats:?}");
+        }
+        // Behind the firewall's filter too: the filter publishes the ranges
+        // it lets through untouched (`core::space::passage`), so the code
+        // pages outside its segments are plain memory to the fetch cache and
+        // the engine admits blocks there as it does on the memory map.
+        assert!(
+            stats.retired > stats.interpreted,
+            "{case:?}: {engine} ran nearly nothing in blocks: {stats:?}"
+        );
+    }
+    for (engine, skip, b) in &others {
+        if *skip {
+            assert_eq!(
+                b.cpu.idle_stats().0,
+                on.cpu.idle_stats().0,
+                "{case:?}: {engine} skipped a different number of times"
+            );
+        }
     }
     let [ms, passes, _, timeouts] = counters(&on.machine);
     assert!(

@@ -37,11 +37,18 @@ use rsemu::core::Captured;
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::space::MemAttrs;
 use rsemu::core::value::Width;
-use rsemu::cpu::arm::v7m::ArmV7m;
+use rsemu::cpu::arm::v7m::{ArmV7m, Engine};
 use rsemu::machine::{Machine, catalog};
 
 /// The board, which is not in the catalog and is included by path.
 const BOARD: &str = include_str!("../machines/tests/stm32l4-firewall.machine");
+
+/// The engines every case runs: the interpreter, and the translated ones the
+/// build has, each held to the interpreter's hash after every slice.
+#[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+const ENGINES: &[Engine] = &[Engine::Interp, Engine::Jit, Engine::JitHost];
+#[cfg(not(all(feature = "cpu-arm-v7m-lift", feature = "jit")))]
+const ENGINES: &[Engine] = &[Engine::Interp];
 
 const FLASH: u32 = 0x0800_0000;
 const SRAM: u32 = 0x2000_0000;
@@ -131,17 +138,24 @@ fn code(m: &Machine, at: u32, halfwords: &[u16]) {
     }
 }
 
-fn board(fence: Fence, program: &[u16], skip: bool) -> Board {
-    board_from(BOARD, fence, program, skip, 10_006)
+fn board(fence: Fence, program: &[u16], skip: bool, engine: Engine) -> Board {
+    board_from(BOARD, fence, program, skip, 10_006, engine)
 }
 
 /// [`board`] from `source`, with SysTick reloading at `reload`.
-fn board_from(source: &str, fence: Fence, program: &[u16], skip: bool, reload: u32) -> Board {
+fn board_from(
+    source: &str,
+    fence: Fence,
+    program: &[u16],
+    skip: bool,
+    reload: u32,
+    engine: Engine,
+) -> Board {
     let cores: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
     let kept = Arc::clone(&cores);
     let mut bindings = catalog::bindings().expect("this build's bindings");
     bindings.replace("cpu.arm.v7m", move |props| {
-        let cpu = Arc::new(ArmV7m::from_props(props)?);
+        let cpu = Arc::new(ArmV7m::from_props(props)?.with_engine(engine));
         cpu.set_idle_skip(skip);
         kept.push(&cpu);
         Ok(cpu)
@@ -218,14 +232,46 @@ const SLICES: usize = 24;
 /// Run `program` in `fence` with skipping off and on, in step; return the
 /// skipping copy's skips and the SysTick count.
 fn agree(fence: Fence, program: &[u16]) -> (u64, u32) {
-    let mut off = board(fence, program, false);
-    let mut on = board(fence, program, true);
+    let mut off = board(fence, program, false, Engine::Interp);
+    let mut on = board(fence, program, true, Engine::Interp);
+    // The translated engines, skipping off and on, held to the interpreter.
+    let mut others: Vec<(Engine, bool, Board)> = ENGINES[1..]
+        .iter()
+        .flat_map(|&e| {
+            [
+                (e, false, board(fence, program, false, e)),
+                (e, true, board(fence, program, true, e)),
+            ]
+        })
+        .collect();
     for n in 0..SLICES {
         let slice = SLICE_NS[n % SLICE_NS.len()];
-        for b in [&mut off, &mut on] {
+        for b in [&mut off, &mut on]
+            .into_iter()
+            .chain(others.iter_mut().map(|(_, _, b)| b))
+        {
             b.machine
                 .run_for(GlobalTime::from_nanos(slice))
                 .expect("it runs");
+        }
+        for (engine, skip, b) in &others {
+            assert_eq!(
+                (off.cpu.cycles(), off.cpu.pc()),
+                (b.cpu.cycles(), b.cpu.pc()),
+                "{fence:?}: (cycles, pc) after slice {n}, interp and {engine:?} skip {skip}"
+            );
+            assert_eq!(
+                off.machine.state_hash().expect("deterministic"),
+                b.machine.state_hash().expect("deterministic"),
+                "{fence:?}: the state hash after slice {n}, interp and {engine:?} skip {skip}"
+            );
+            if *skip {
+                assert_eq!(
+                    on.cpu.idle_stats().0,
+                    b.cpu.idle_stats().0,
+                    "{fence:?}: {engine:?} skipped a different number of times"
+                );
+            }
         }
         assert_eq!(
             (off.cpu.cycles(), off.cpu.pc()),
@@ -309,7 +355,7 @@ fn poll_loop_wall_time() {
         ("firewall closed", fast.as_str(), Fence::Closed),
     ] {
         for skip in [false, true] {
-            let mut b = board_from(source, fence, &POLL, skip, 79_999);
+            let mut b = board_from(source, fence, &POLL, skip, 79_999, Engine::Interp);
             let start = std::time::Instant::now();
             b.machine
                 .run_for(GlobalTime::from_nanos(VIRTUAL_MS * 1_000_000))

@@ -34,12 +34,27 @@ const RCC: u64 = 0x4002_1000;
 const RCC_CSR: u64 = RCC + 0x94;
 const RCC_CRRCR: u64 = RCC + 0x98;
 
+/// The core's execution engine for this run: the board's default, the
+/// interpreter, unless `RSEMU_V7M_ENGINE` names another — which is how every
+/// test in this file is run again under `engine = "jit"` and `"jit-host"`,
+/// the translated engines that must leave the guest exactly where the
+/// interpreter does (`cpu::arm::v7m::engine`).
+fn engine_from_env(options: &mut rsemu::machine::BuildOptions) {
+    if let Ok(engine) = std::env::var("RSEMU_V7M_ENGINE") {
+        options
+            .resolve
+            .params
+            .push((String::from("engine"), engine));
+    }
+}
+
 /// SP, PC = 0x08000008 | 1, then `b .`.
 const IDLE: [u8; 10] = [0x00, 0x00, 0x04, 0x20, 0x09, 0x00, 0x00, 0x08, 0xfe, 0xe7];
 
 fn boot(image: &[u8]) -> Machine {
     let entry = catalog::machine(BOARD).expect("this build ships the board");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    engine_from_env(&mut options);
     options.realize.media.insert("firmware", image.to_vec());
     let registry = catalog::registry().expect("a registry");
     rsemu::machine::build(entry.name, entry.source, &registry, &options)
@@ -445,6 +460,7 @@ fn the_option_bytes_and_the_system_memory_read_as_a_boot_loader_hashes_them() {
 fn a_dump_bound_to_sysmem_replaces_the_fill() {
     let entry = catalog::machine(BOARD).expect("this build ships the board");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    engine_from_env(&mut options);
     options.realize.media.insert("firmware", IDLE.to_vec());
     options
         .realize

@@ -43,7 +43,14 @@
 //! cargo bench --bench l4_status_polls -- --runs 5 --millis 200 --only fw
 //! cargo bench --bench l4_status_polls -- --smoke
 //! cargo bench --bench l4_status_polls -- --dump /tmp/poll.bin
+//! cargo bench --bench l4_status_polls --features jit,jit-x86 -- --engine jit-host
 //! ```
+//!
+//! `--engine` sets the board's `engine` parameter — `interp`, `jit` or
+//! `jit-host` (the last two need `cpu-arm-v7m-lift` and `jit`). Behind the
+//! firewall's filter every fetch is a device access, so the translated
+//! engines admit no block there and the `fw` rows are the interpreter's
+//! whichever is asked for (`cpu::arm::v7m::engine`).
 //!
 //! # Why it checks the guest
 //!
@@ -204,8 +211,12 @@ fn image(mode: u32) -> Vec<u8> {
     bytes
 }
 
-fn boot(bus: Bus, idle: bool, mode: u32) -> Machine {
+fn boot(bus: Bus, idle: bool, mode: u32, engine: &str) -> Machine {
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options
+        .resolve
+        .params
+        .push((String::from("engine"), String::from(engine)));
     options.realize.media.insert("firmware", image(mode));
     let registry = catalog::registry().expect("a registry");
     rsemu::machine::build("stm32l476", &source(bus, idle), &registry, &options)
@@ -273,8 +284,13 @@ struct Measured {
     passes: u64,
 }
 
-fn measure(bus: Bus, idle: bool, mode: u32, label: &str, runs: usize, ms: u64) -> Measured {
-    let mut m = boot(bus, idle, mode);
+fn measure(args: &Args, bus: Bus, idle: bool, mode: u32, label: &str) -> Measured {
+    let (runs, ms) = if args.smoke {
+        (1, 5)
+    } else {
+        (args.runs, args.millis)
+    };
+    let mut m = boot(bus, idle, mode, &args.engine);
     m.run_for(nanos(WARM_UP_MS * 1_000_000)).expect("it runs");
     let mut out = Measured {
         cost: Vec::new(),
@@ -316,6 +332,7 @@ fn main() {
     };
     println!("rsemu STM32L476 status-poll benchmark (issue #87)");
     println!("  profile   {}", profile());
+    println!("  engine    {}", args.engine);
     println!(
         "  {runs} run(s) of {ms} ms of virtual time per row, after {WARM_UP_MS} ms of warm-up, core at 80 MHz"
     );
@@ -337,7 +354,7 @@ fn main() {
                     continue;
                 }
                 ran += 1;
-                let got = measure(bus, idle, mode, &label, runs, ms);
+                let got = measure(&args, bus, idle, mode, &label);
                 let (cost, lo, hi) = spread(&got.cost);
                 let (rate, _, _) = spread(&got.rate);
                 println!(
@@ -369,6 +386,7 @@ struct Args {
     only: Option<String>,
     smoke: bool,
     dump: Option<String>,
+    engine: String,
 }
 
 impl Args {
@@ -379,6 +397,7 @@ impl Args {
             only: None,
             smoke: false,
             dump: None,
+            engine: String::from("interp"),
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -386,6 +405,12 @@ impl Args {
                 "--millis" => out.millis = number(args.next(), "--millis").max(1),
                 "--only" => out.only = args.next(),
                 "--dump" => out.dump = args.next(),
+                "--engine" => {
+                    out.engine = args.next().unwrap_or_else(|| {
+                        eprintln!("--engine takes `interp`, `jit` or `jit-host`");
+                        std::process::exit(2);
+                    });
+                }
                 "--smoke" => out.smoke = true,
                 // `cargo bench` passes this to every bench target.
                 "--bench" => {}

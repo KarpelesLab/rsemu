@@ -65,6 +65,10 @@ machine "stm32l496" {
   # SDMMC1's card slot. Empty unless a host opens it; an empty socket
   # answers every command with CTIMEOUT.
   param sd-slot = "sd0"
+  # Which execution engine the core runs on: `interp`, `jit` or `jit-host`
+  # (`cpu.arm.v7m`'s `engine`, which needs `cpu-arm-v7m-lift` and `jit`).
+  # All three reach the same state hash; the interpreter is the oracle.
+  param engine  = "interp"
 
   # The memory map: `FLASH_BASE`, `SRAM1_BASE`, `SRAM2_BASE` and the
   # `xxxPERIPH_BASE` definitions of stm32l496xx.h.
@@ -116,6 +120,7 @@ machine "stm32l496" {
     space         = cpubus
     part          = "cortex-m4f"
     priority-bits = 4
+    engine        = engine
   }
 
   object eflash "st.flash" {

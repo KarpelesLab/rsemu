@@ -466,6 +466,10 @@ def body(name, p):
     w("  # SDMMC1's card slot. Empty unless a host opens it; an empty socket")
     w("  # answers every command with CTIMEOUT.")
     w('  param sd-slot = "sd0"')
+    w("  # Which execution engine the core runs on: `interp`, `jit` or `jit-host`")
+    w("  # (`cpu.arm.v7m`'s `engine`, which needs `cpu-arm-v7m-lift` and `jit`).")
+    w("  # All three reach the same state hash; the interpreter is the oracle.")
+    w('  param engine  = "interp"')
     if l4p:
         w("  # The SPI buses the OCTOSPI I/O manager's two ports are. A board's")
         w("  # serial memory goes on one of them (see \"OCTOSPI1, OCTOSPI2\" below).")
@@ -530,6 +534,7 @@ def body(name, p):
     w(f"    space         = {'cpubus' if fw else 'mem'}")
     w("    part          = \"cortex-m4f\"")
     w("    priority-bits = 4")
+    w("    engine        = engine")
     w("  }")
     w("")
     w("  object eflash \"st.flash\" {")
