@@ -1,4 +1,4 @@
-//! The STM32L4 analog-to-digital converters.
+//! The STM32L4 and STM32H7 analog-to-digital converters.
 //!
 //! One class, `st.adc`: the kilobyte an STM32L47x gives its three
 //! successive-approximation ADCs and the registers they share. Firmware
@@ -6,6 +6,10 @@
 //! board without one is a driver's enable sequence faulting on its first
 //! write to `ADC_CR` — or, with plain memory there instead, spinning on an
 //! `ADCAL` that never clears.
+//!
+//! `variant = "l4"` (the default) is that block and everything below up to
+//! "The H7". `variant = "h7"` is the STM32H742/743/753's sixteen-bit ADC,
+//! described in its own section.
 //!
 //! # The register map
 //!
@@ -158,8 +162,8 @@
 //! - **Differential inputs** (`DIFSEL`), **the analog watchdogs** (`AWD1`–
 //!   `AWD3` never set), **external triggers** (`EXTEN`: a conversion starts
 //!   on `ADSTART` whatever the trigger configuration), **discontinuous
-//!   mode**, **dual mode** (`CCR.DUAL`, `CDR`) and **DMA** (`CFGR.DMAEN`:
-//!   there is no request output).
+//!   mode**, **dual mode** (`CCR.DUAL`, `CDR`) and, on the L4, **DMA**
+//!   (`CFGR.DMAEN`: the `adcN-dma` outputs never rise; the H7 has them, below).
 //! - **The temperature sensor's physics**: channel 17 converts the level
 //!   the board gives it, with no start-up time and no dependence on any
 //!   temperature.
@@ -213,6 +217,82 @@
 //!   read in time; here the next conversion completes at the read of `DR`,
 //!   so `OVR` never sets.
 //!
+//! # The H7
+//!
+//! ST **RM0433** Rev 9 §25 and `ADC_TypeDef`/`ADC_Common_TypeDef` in ST
+//! CMSIS `stm32h743xx.h` (cmsis-device-h7, Apache-2.0). The same sequencer,
+//! flags and enable/stop commands as above; what differs:
+//!
+//! | Offset | L4 | H7 |
+//! | --- | --- | --- |
+//! | `0x1C` | — | `PCSEL`, stored |
+//! | `0x20`/`0x24` | `TR1`/`TR2` | `LTR1`/`HTR1` (26 bits; `HTRx` resets to `0x03FF_FFFF`) |
+//! | `0x28` | `TR3` | — |
+//! | `0xB0`–`0xBC` | `DIFSEL`, `CALFACT` at `0xB0`/`0xB4` | `LTR2`, `HTR2`, `LTR3`, `HTR3` |
+//! | `0xC0`–`0xC8` | — | `DIFSEL`, `CALFACT` (11-bit factors), `CALFACT2` |
+//! | `0x310` | — | `CDR2`, reads zero |
+//!
+//! * **Sixteen bits.** A level converts as `round(mv × 65535 / vdda-mv)`,
+//!   and `vdda-mv` defaults to 3300, the supply §25.4.35 says VREFINT_CAL is
+//!   taken at. `CFGR.RES[4:2]` keeps the top 16 (`000`), 14 (`001`, `101`),
+//!   12 (`010`, `110`), 10 (`011`) or 8 (`100`, `111`) bits: §25.6.4 gives
+//!   revision Y's codes and revision V's "optimised" ones, and both are
+//!   accepted, at the same width. Data is right-aligned (`ALIGN` is gone);
+//!   `CFGR2.LSHIFT` shifts the result left; `DR` is 32 bits wide.
+//! * **Offsets** (§25.6.17, §25.4.27): an `OFRy` is enabled by a non-zero
+//!   `OFFSET[25:0]` — there is no enable bit — and subtracts on the
+//!   sixteen-bit scale; the result is signed, and saturated to the
+//!   resolution when `SSATE` is set.
+//! * **The oversampler** (§25.4.31) sums `OSVR[25:16] + 1` conversions (up
+//!   to 1024) and shifts right by `OVSS`. The offset is not applied to an
+//!   oversampled result here.
+//! * **`CR`** stores `ADCALLIN` (16), `BOOST[9:8]` (revision V's two bits;
+//!   revision Y has bit 8 alone) and `LINCALRDYW1`–`W6` (27:22) besides the
+//!   L4's three. Setting `ADVREGEN` raises **`ISR.LDORDY`** (bit 12, read
+//!   only) at once, and clearing it or writing `DEEPPWD` drops it; `ADCAL`
+//!   with `ADCALLIN` set completes the linearity calibration as well and
+//!   sets all six `LINCALRDYWx`, which then read back as software writes
+//!   them — the save/restore handshake of §25.4.8 with no wait in it.
+//!   `CALFACT2` keeps what is written. `CSR` mirrors flags 10:0 only.
+//! * **`CFGR.DMNGT[1:0]`**: with `01` (DMA one-shot) or `11` (DMA circular)
+//!   the ADC's **`adcN-dma`** output is high while `DR` holds a result
+//!   nobody has taken, so a DMA reading `DR` takes each result as the
+//!   conversion that follows it completes. `00` and `10` (DFSDM) request
+//!   nothing. One-shot and circular are the same here: the DMA, not the
+//!   ADC, decides when to stop.
+//! * **Internal channels** (§25.4.4, Figures 138–140). ADC1 and ADC2 have
+//!   none — ADC2's channels 16 and 17 are DAC1's outputs, and no DAC is
+//!   modelled behind them, so they read their list entries like a pad.
+//!   **ADC3's channel 17 is VBAT/4, 18 VSENSE and 19 VREFINT**, connected
+//!   while `CCR.VBATEN` (24), `TSEN` (23) and `VREFEN` (22) are set;
+//!   VBAT is the level of `adc3-mv[17]` through §25.4.34's divider by four.
+//!
+//! On an H743 ADC1 and ADC2 share one interface at `0x4002_2000` with their
+//! common block at `+0x300`, and ADC3 is a separate interface at
+//! `0x5802_6000` with a common block of its own. So ADC3 is a second
+//! object, `first = 3`: its file is at `0x000`, and its pins and channel
+//! list keep ADC3's name.
+//!
+//! ```text
+//! object adc12 "st.adc" { variant = "h7", adcs = 2, adc1-mv = [0, 0, 0, 0, 0, 1650] }
+//! object adc3  "st.adc" { variant = "h7", first = 3, adc3-mv = [...] }
+//! map mem 0x40022000 size 0x400 = adc12
+//! map mem 0x58026000 size 0x400 = adc3
+//! wire adc12.adc1-irq -> cpu.irq18     # ADC_IRQn
+//! wire adc12.adc2-irq -> cpu.irq18
+//! wire adc3.adc3-irq  -> cpu.irq127    # ADC3_IRQn
+//! wire adc12.adc1-dma -> dmamux1.req9  # RM0433 Table 124
+//! wire adc12.adc2-dma -> dmamux1.req10
+//! wire adc3.adc3-dma  -> dmamux1.req115
+//! wire rcc.ahb1en5    -> adc12.enable  # RCC_AHB1ENR.ADC12EN
+//! wire rcc.ahb4en24   -> adc3.enable   # RCC_AHB4ENR.ADC3EN
+//! ```
+//!
+//! Not modelled on the H7, besides the L4's list below: the dual modes
+//! (`CCR.DUAL`/`DAMDF`, `CDR`, `CDR2`), `RSHIFTx`, triggered and
+//! injected oversampling, the clock (`CKMODE`/`PRESC` are stored) and the
+//! linearity factors' values.
+//!
 //! # Sources
 //!
 //! ST **RM0351** (the STM32L47x/L48x/L49x/L4Ax reference manual), the ADC
@@ -221,12 +301,15 @@
 //! the reset values. ST
 //! CMSIS `stm32l476xx.h` (cmsis-device-l4 v1.7.5, Apache-2.0) for the
 //! offsets, the field positions, the interrupt numbers and the RCC bits. ST
-//! **DS10198** (the STM32L476xx data sheet) for VREFINT's typical value. No
+//! **DS10198** (the STM32L476xx data sheet) for VREFINT's typical value,
+//! which is also the H7's default: a board with its part's figure sets
+//! `vrefint-mv`. ST **RM0433** Rev 9 §25 and CMSIS `stm32h743xx.h`
+//! (Apache-2.0) for the H7, as in "The H7". No
 //! emulator source of any licence was consulted (`ROADMAP.md` §1).
 
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
@@ -258,6 +341,16 @@ pub const ADC3_IRQ_PIN: &str = "adc3-irq";
 
 /// The three outputs, by ADC.
 const PINS: [&str; ADCS] = [ADC1_IRQ_PIN, ADC2_IRQ_PIN, ADC3_IRQ_PIN];
+
+/// ADC1's DMA request (`adc1_dma`, DMAMUX1 input 9 on an H743). H7 only.
+pub const ADC1_DMA_PIN: &str = "adc1-dma";
+/// ADC2's DMA request (`adc2_dma`, DMAMUX1 input 10 on an H743). H7 only.
+pub const ADC2_DMA_PIN: &str = "adc2-dma";
+/// ADC3's DMA request (`adc3_dma`, DMAMUX1 input 115 on an H743). H7 only.
+pub const ADC3_DMA_PIN: &str = "adc3-dma";
+
+/// The DMA request outputs, by ADC.
+const DMA_PINS: [&str; ADCS] = [ADC1_DMA_PIN, ADC2_DMA_PIN, ADC3_DMA_PIN];
 
 /// The property that lists each ADC's channel levels, by ADC.
 const CHANNEL_PROPS: [&str; ADCS] = ["adc1-mv", "adc2-mv", "adc3-mv"];
@@ -421,6 +514,107 @@ const DEFAULT_VREFINT_MV: u32 = 1212;
 const MAX_MV: u64 = 100_000;
 
 // ---------------------------------------------------------------------------
+// The H7's register file (RM0433 Rev 9 §25.6, §25.7; `ADC_TypeDef` and
+// `ADC_Common_TypeDef` in `stm32h743xx.h`)
+// ---------------------------------------------------------------------------
+
+/// `ADC_PCSEL`, the channel preselection.
+const H7_PCSEL: u64 = 0x1c;
+/// `ADC_LTR1` and `ADC_HTR1`, where the L4 has `TR1` and `TR2`.
+const H7_LTR1: u64 = 0x20;
+const H7_HTR1: u64 = 0x24;
+/// `ADC_LTR2`/`HTR2`/`LTR3`/`HTR3`, where the L4 has `DIFSEL` and `CALFACT`.
+const H7_LTR2: u64 = 0xb0;
+const H7_HTR2: u64 = 0xb4;
+const H7_LTR3: u64 = 0xb8;
+const H7_HTR3: u64 = 0xbc;
+/// `ADC_DIFSEL`, `ADC_CALFACT` and `ADC_CALFACT2`.
+const H7_DIFSEL: u64 = 0xc0;
+const H7_CALFACT: u64 = 0xc4;
+const H7_CALFACT2: u64 = 0xc8;
+/// `ADCx_CDR2`, the 32-bit dual-mode data register.
+const H7_C_CDR2: u64 = 0x10;
+
+/// `ISR.LDORDY`, bit 12: the converter's LDO is up (§25.6.1). Read-only.
+const H7_ISR_LDORDY: u32 = 1 << 12;
+/// `CR.BOOST[1:0]`, bits 9:8 on revision V (one bit, 8, on revision Y).
+const H7_CR_BOOST: u32 = 0x3 << 8;
+/// `CR.ADCALLIN`, bit 16: calibrate linearity as well.
+const H7_CR_ADCALLIN: u32 = 1 << 16;
+/// `CR.LINCALRDYW1`…`LINCALRDYW6`, bits 27:22.
+const H7_CR_LINCALRDY: u32 = 0x3f << 22;
+/// The `CR` bits the H7 keeps as written.
+const H7_CR_STORED: u32 =
+    CR_ADVREGEN | CR_DEEPPWD | CR_ADCALDIF | H7_CR_ADCALLIN | H7_CR_BOOST | H7_CR_LINCALRDY;
+/// `HTRx` out of reset: the 26-bit threshold at its maximum (§25.6.10).
+const H7_HTR_RESET: u32 = 0x03ff_ffff;
+/// `CFGR.DMNGT[1:0]`, bits 1:0: `01` DMA one-shot, `11` DMA circular — the
+/// two codes with bit 0 set ask for DMA (§25.6.4).
+const H7_CFGR_DMNGT_DMA: u32 = 1 << 0;
+/// `CFGR.RES[2:0]`, bits 4:2.
+const H7_CFGR_RES_SHIFT: u32 = 2;
+const H7_CFGR_RES_MASK: u32 = 0x7;
+/// `CFGR2.OSVR[9:0]`, bits 25:16: the ratio is `OSVR + 1`.
+const H7_CFGR2_OSVR_SHIFT: u32 = 16;
+const H7_CFGR2_OSVR_MASK: u32 = 0x3ff;
+/// `CFGR2.LSHIFT[3:0]`, bits 31:28.
+const H7_CFGR2_LSHIFT_SHIFT: u32 = 28;
+/// `OFRy.SSATE`, bit 31: saturate the signed result to the resolution.
+const H7_OFR_SSATE: u32 = 1 << 31;
+/// `OFRy.OFFSET[25:0]`; zero disables the offset (§25.6.17).
+const H7_OFR_OFFSET_MASK: u32 = 0x03ff_ffff;
+/// `CALFACT_S[10:0]` and `CALFACT_D[26:16]`.
+const H7_CALFACT_MASK: u32 = 0x07ff_07ff;
+/// `CALFACT2.LINCALFACT[29:0]`.
+const H7_CALFACT2_MASK: u32 = 0x3fff_ffff;
+/// `CCR.TSEN` (VSENSEEN), bit 23, and `CCR.VBATEN`, bit 24 (§25.7.2).
+const H7_CCR_TSEN: u32 = 1 << 23;
+const H7_CCR_VBATEN: u32 = 1 << 24;
+/// ADC3's internal channels (§25.4.4, Figure 140): VBAT/4, VSENSE, VREFINT.
+const H7_CH_VBAT: u32 = 17;
+const H7_CH_VSENSE: u32 = 18;
+const H7_CH_VREFINT: u32 = 19;
+/// The bridge VBAT is seen through on the H7 (§25.4.34: "divider by 4").
+const H7_VBAT_DIVIDER: u64 = 4;
+/// Sixteen bits of full scale.
+const H7_FULL_SCALE: u64 = 0xffff;
+/// The supply VREFINT_CAL is taken at on the H7 (§25.4.35: "VDDA = 3.3 V").
+const H7_DEFAULT_VDDA_MV: u32 = 3300;
+
+/// Which family's ADC this block is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Variant {
+    /// RM0351 / RM0432: the STM32L4 and L4+ block, twelve bits.
+    #[default]
+    L4,
+    /// RM0433 §25: the STM32H742/743/753 block — sixteen bits, `PCSEL`, the
+    /// 26-bit thresholds, `DMNGT`, the linearity calibration.
+    H7,
+}
+
+impl Variant {
+    /// The spelling a `.machine` file uses.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Variant::L4 => "l4",
+            Variant::H7 => "h7",
+        }
+    }
+
+    /// The variant a machine description names, or `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Variant> {
+        match name {
+            "l4" => Some(Variant::L4),
+            "h7" => Some(Variant::H7),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
@@ -437,8 +631,14 @@ pub struct Config {
     /// What a channel no list covers reads, in millivolts; `None` is half of
     /// [`Config::vdda_mv`].
     pub default_mv: Option<u32>,
-    /// Each ADC's channel levels in millivolts, indexed by channel number.
+    /// Each ADC's channel levels in millivolts, indexed by ADC (0 for ADC1)
+    /// and then by channel number.
     pub channels: [Vec<u32>; ADCS],
+    /// Whose register file this is.
+    pub variant: Variant,
+    /// Which ADC the first register file is, from 0 for ADC1. Always 0 on the
+    /// L4; 2 on an H7's separately placed ADC3.
+    pub first: usize,
 }
 
 impl Default for Config {
@@ -449,12 +649,33 @@ impl Default for Config {
             vrefint_mv: DEFAULT_VREFINT_MV,
             default_mv: None,
             channels: [Vec::new(), Vec::new(), Vec::new()],
+            variant: Variant::L4,
+            first: 0,
         }
     }
 }
 
 impl Config {
-    /// A level as the twelve-bit converter reads it against VDDA.
+    /// The H7 defaults: three converters from ADC1, the 3.3 V supply
+    /// VREFINT_CAL is taken at.
+    #[must_use]
+    pub fn h7() -> Config {
+        Config {
+            vdda_mv: H7_DEFAULT_VDDA_MV,
+            variant: Variant::H7,
+            ..Config::default()
+        }
+    }
+
+    /// The converter's full scale.
+    fn full_scale(&self) -> u64 {
+        match self.variant {
+            Variant::H7 => H7_FULL_SCALE,
+            Variant::L4 => FULL_SCALE,
+        }
+    }
+
+    /// A level as the converter reads it against VDDA.
     fn code(&self, mv: u32) -> u32 {
         self.code_divided(mv, 1)
     }
@@ -463,7 +684,32 @@ impl Config {
     /// at the end rather than once in millivolts and again in counts.
     fn code_divided(&self, mv: u32, divider: u64) -> u32 {
         let full = u64::from(self.vdda_mv.max(1)) * divider;
-        ((u64::from(mv) * FULL_SCALE + full / 2) / full).min(FULL_SCALE) as u32
+        let scale = self.full_scale();
+        ((u64::from(mv) * scale + full / 2) / full).min(scale) as u32
+    }
+
+    /// What channel `channel` of the H7's ADC `adc` (0 for ADC1) converts
+    /// to, sixteen bits, given `CCR`.
+    ///
+    /// RM0433 §25.4.4: ADC1 and ADC2 have no internal source — their
+    /// channels 16 and 17 on ADC2 are DAC1's outputs, and no DAC is
+    /// modelled, so they read their list entries like a pad. ADC3's
+    /// channels 17, 18 and 19 are VBAT/4, VSENSE and VREFINT (Figure 140),
+    /// switched in by `VBATEN`, `TSEN` and `VREFEN` (§25.7.2).
+    fn sample_h7(&self, adc: usize, channel: u32, ccr: u32) -> u32 {
+        if adc == 2 {
+            match channel {
+                H7_CH_VREFINT if ccr & CCR_VREFEN == 0 => return 0,
+                H7_CH_VREFINT => return self.code(self.vrefint_mv),
+                H7_CH_VSENSE if ccr & H7_CCR_TSEN == 0 => return 0,
+                H7_CH_VBAT if ccr & H7_CCR_VBATEN == 0 => return 0,
+                H7_CH_VBAT => {
+                    return self.code_divided(self.level(adc, channel), H7_VBAT_DIVIDER);
+                }
+                _ => {}
+            }
+        }
+        self.code(self.level(adc, channel))
     }
 
     /// Whether ADC `adc` has the temperature sensor and VBAT on channels 17
@@ -484,6 +730,9 @@ impl Config {
 
     /// What channel `channel` of ADC `adc` converts to, given `CCR`.
     fn sample(&self, adc: usize, channel: u32, ccr: u32) -> u32 {
+        if self.variant == Variant::H7 {
+            return self.sample_h7(adc, channel, ccr);
+        }
         if adc == 0 && channel == 0 {
             // VREFINT, and only while its buffer is switched on.
             return if ccr & CCR_VREFEN != 0 {
@@ -530,10 +779,30 @@ struct Adc {
     calfact: u32,
     /// Which conversion of the regular sequence `DR` holds, from zero.
     rank: u32,
+    /// H7 only: `PCSEL`.
+    pcsel: u32,
+    /// H7 only: `HTR1`–`HTR3`; `tr` holds `LTR1`–`LTR3` there.
+    htr: [u32; 3],
+    /// H7 only: `CALFACT2`.
+    calfact2: u32,
 }
 
 impl Adc {
-    /// The register file out of reset.
+    /// The register file out of reset, as `variant` has it.
+    const fn reset_for(variant: Variant) -> Adc {
+        match variant {
+            Variant::L4 => Adc::reset(),
+            // RM0433 §25.6: `CR` 0x2000_0000, `CFGR` 0x8000_0000, `HTRx`
+            // 0x03FF_FFFF, everything else zero.
+            Variant::H7 => Adc {
+                tr: [0; 3],
+                htr: [H7_HTR_RESET; 3],
+                ..Adc::reset()
+            },
+        }
+    }
+
+    /// The L4's register file out of reset.
     const fn reset() -> Adc {
         Adc {
             isr: 0,
@@ -552,6 +821,9 @@ impl Adc {
             difsel: 0,
             calfact: 0,
             rank: 0,
+            pcsel: 0,
+            htr: [0; 3],
+            calfact2: 0,
         }
     }
 
@@ -622,9 +894,60 @@ impl Adc {
         placed.cast_unsigned() & DR_MASK
     }
 
+    /// The H7's result: a sixteen-bit `raw` conversion as `DR` presents it.
+    ///
+    /// RM0433 §25.4.23 and §25.6.4: `CFGR.RES` keeps the top 16, 14, 12, 10
+    /// or 8 bits, revision V's optimised codes (`101`, `110`, `111`) giving
+    /// the same width as its standard-mode ones. §25.4.27: data is always
+    /// right-aligned, an offset with `OFFSET` non-zero is subtracted on the
+    /// sixteen-bit scale (Table 215: its low bits are the resolution's
+    /// zeros) and the result is signed, saturated to the resolution when
+    /// `SSATE` is set; `CFGR2.LSHIFT` shifts the final result left. §25.4.31:
+    /// the oversampler sums `OSVR + 1` conversions and shifts the sum right
+    /// by `OVSS` — the sum of equal conversions here, without the offset.
+    fn result_h7(&self, raw: u32, channel: u32) -> u32 {
+        let bits: u32 = match (self.cfgr >> H7_CFGR_RES_SHIFT) & H7_CFGR_RES_MASK {
+            0b000 => 16,
+            0b001 | 0b101 => 14,
+            0b010 | 0b110 => 12,
+            0b011 => 10,
+            _ => 8,
+        };
+        let dropped = 16 - bits;
+        let data = raw >> dropped;
+        let lshift = self.cfgr2 >> H7_CFGR2_LSHIFT_SHIFT;
+        if self.cfgr2 & CFGR2_ROVSE != 0 {
+            let ratio = ((self.cfgr2 >> H7_CFGR2_OSVR_SHIFT) & H7_CFGR2_OSVR_MASK) + 1;
+            let shift = (self.cfgr2 >> CFGR2_OVSS_SHIFT) & CFGR2_OVSS_MASK;
+            // At most 0xFFFF x 1024, under 2^26: no product overflows.
+            return ((data * ratio) >> shift) << lshift;
+        }
+        let offset = self.ofr.iter().find(|ofr| {
+            **ofr & H7_OFR_OFFSET_MASK != 0 && (**ofr >> OFR_CH_SHIFT) & SQ_MASK == channel
+        });
+        let Some(ofr) = offset else {
+            return data << lshift;
+        };
+        // Both operands are under 2^26, so the difference fits an i32.
+        let mut diff = ((data << dropped) as i32 - (ofr & H7_OFR_OFFSET_MASK) as i32) >> dropped;
+        if ofr & H7_OFR_SSATE != 0 {
+            let top = (1i32 << (bits - 1)) - 1;
+            diff = diff.clamp(-top - 1, top);
+        }
+        diff.cast_unsigned() << lshift
+    }
+
     /// Whether this ADC's interrupt is asserted.
     const fn irq_pending(&self) -> bool {
         self.isr & self.ier != 0
+    }
+
+    /// Whether this ADC asks the DMA for its result: on an H7, `DMNGT` is
+    /// one of the two DMA codes and `DR` holds a result nobody has taken.
+    const fn dma_pending(&self, variant: Variant) -> bool {
+        matches!(variant, Variant::H7)
+            && self.cfgr & H7_CFGR_DMNGT_DMA != 0
+            && self.isr & ISR_EOC != 0
     }
 }
 
@@ -637,10 +960,16 @@ struct State {
 }
 
 impl State {
-    /// The block out of reset.
+    /// The L4 block out of reset.
+    #[cfg(test)]
     const fn reset() -> State {
+        State::reset_for(Variant::L4)
+    }
+
+    /// `variant`'s block out of reset.
+    const fn reset_for(variant: Variant) -> State {
         State {
-            adc: [Adc::reset(); ADCS],
+            adc: [Adc::reset_for(variant); ADCS],
             ccr: 0,
         }
     }
@@ -655,8 +984,10 @@ struct Registers {
     state: Mutex<State>,
     /// What the board said.
     config: Config,
-    /// The interrupt outputs, by ADC, taken at realize.
+    /// The interrupt outputs, by register file, taken at realize.
     irq: Mutex<[Option<WireSource>; ADCS]>,
+    /// The DMA request outputs, by register file (H7 only).
+    dma: Mutex<[Option<WireSource>; ADCS]>,
     /// `RCC_AHB2ENR.ADCEN` and `RCC_AHB2RSTR.ADCRST`, as a board's wires
     /// deliver them.
     gate: ClockGate,
@@ -680,12 +1011,22 @@ impl Registers {
     /// Called with **no lock of this device held**, as the re-entrancy
     /// contract requires.
     fn refresh_irq(&self) {
-        let levels = {
+        let variant = self.config.variant;
+        let (levels, requests) = {
             let state = self.state.lock();
-            state.adc.map(|adc| adc.irq_pending())
+            (
+                state.adc.map(|adc| adc.irq_pending()),
+                state.adc.map(|adc| adc.dma_pending(variant)),
+            )
         };
         let sources = self.irq.lock().clone();
         for (source, high) in sources.iter().zip(levels) {
+            if let Some(source) = source {
+                source.set(Level::from_bool(high));
+            }
+        }
+        let sources = self.dma.lock().clone();
+        for (source, high) in sources.iter().zip(requests) {
             if let Some(source) = source {
                 source.set(Level::from_bool(high));
             }
@@ -697,8 +1038,11 @@ impl Registers {
         let ccr = state.ccr;
         let adc = &mut state.adc[i];
         let channel = adc.channel(adc.rank);
-        let raw = self.config.sample(i, channel, ccr);
-        adc.dr = adc.result(raw, channel);
+        let raw = self.config.sample(self.config.first + i, channel, ccr);
+        adc.dr = match self.config.variant {
+            Variant::H7 => adc.result_h7(raw, channel),
+            Variant::L4 => adc.result(raw, channel),
+        };
         adc.isr |= ISR_EOSMP | ISR_EOC;
         if adc.rank >= adc.last_rank() {
             adc.isr |= ISR_EOS;
@@ -732,21 +1076,40 @@ impl Registers {
     /// A write to ADC `i`'s `CR`: three stored bits and a set of commands,
     /// each of which is over by the time the write returns.
     fn write_cr(&self, state: &mut State, i: usize, value: u32) {
+        let h7 = self.config.variant == Variant::H7;
+        let stored = if h7 { H7_CR_STORED } else { CR_STORED };
+        let calfact_mask = if h7 { H7_CALFACT_MASK } else { CALFACT_MASK };
         let adc = &mut state.adc[i];
-        adc.cr = (adc.cr & !CR_STORED) | (value & CR_STORED);
+        adc.cr = (adc.cr & !stored) | (value & stored);
         if value & CR_DEEPPWD != 0 {
             // RM0351 Rev 11 §18.4.6: writing `DEEPPWD` = 1 switches the
             // regulator off and clears `ADVREGEN` with it.
             adc.cr &= !CR_ADVREGEN;
         }
+        if h7 {
+            // RM0433 §25.6.1: `LDORDY` follows the regulator, which this
+            // model starts in no time (§25.4.6's start-up is not counted).
+            if adc.cr & CR_ADVREGEN != 0 {
+                adc.isr |= H7_ISR_LDORDY;
+            } else {
+                adc.isr &= !H7_ISR_LDORDY;
+            }
+        }
         if value & CR_ADCAL != 0 {
             // The calibration runs and finishes: `ADCAL` is never seen set,
             // and the factor for the input mode asked for is in `CALFACT`.
             adc.calfact = if value & CR_ADCALDIF != 0 {
-                (adc.calfact & !(CALFACT_MASK & !0xffff)) | (CALFACT_VALUE << CALFACT_D_SHIFT)
+                (adc.calfact & !(calfact_mask & !0xffff)) | (CALFACT_VALUE << CALFACT_D_SHIFT)
             } else {
-                (adc.calfact & !(CALFACT_MASK & 0xffff)) | CALFACT_VALUE
+                (adc.calfact & !(calfact_mask & 0xffff)) | CALFACT_VALUE
             };
+            if h7 && value & H7_CR_ADCALLIN != 0 {
+                // RM0433 §25.6.3: "When the linearity calibration is
+                // complete, this bit is set" — all six words are ready.
+                // `CALFACT2` keeps what it holds: the factors' values are
+                // the silicon's and are only saved and restored.
+                adc.cr |= H7_CR_LINCALRDY;
+            }
         }
         if value & CR_ADEN != 0 {
             adc.cr |= CR_ADEN;
@@ -772,24 +1135,32 @@ impl Registers {
     /// is false.
     fn read_register(&self, offset: u64, debug: bool) -> core::result::Result<u32, BusError> {
         let mut state = self.state.lock();
+        let h7 = self.config.variant == Variant::H7;
         if offset >= COMMON_BASE {
             return match offset - COMMON_BASE {
                 C_CSR => {
+                    // The H7's `CSR` mirrors flags 10:0 only; `LDORDY` is
+                    // not in it (RM0433 §25.7.1).
+                    let mask = if h7 { ISR_MASK } else { u32::MAX };
                     let slave = if self.config.adcs > 1 {
-                        state.adc[1].isr << CSR_SLAVE_SHIFT
+                        (state.adc[1].isr & mask) << CSR_SLAVE_SHIFT
                     } else {
                         0
                     };
-                    Ok(state.adc[0].isr | slave)
+                    Ok((state.adc[0].isr & mask) | slave)
                 }
                 C_CCR => Ok(state.ccr),
                 C_CDR => Ok(0),
+                H7_C_CDR2 if h7 => Ok(0),
                 _ => Err(BusError::BadAccess),
             };
         }
         let i = (offset / ADC_STRIDE) as usize;
         if i >= self.config.adcs {
             return Err(BusError::BadAccess);
+        }
+        if h7 {
+            return self.read_h7(&mut state, i, offset % ADC_STRIDE, debug);
         }
         let adc = &state.adc[i];
         Ok(match offset % ADC_STRIDE {
@@ -825,23 +1196,112 @@ impl Registers {
         })
     }
 
+    /// Read one register of an H7 ADC's file.
+    fn read_h7(
+        &self,
+        state: &mut State,
+        i: usize,
+        offset: u64,
+        debug: bool,
+    ) -> core::result::Result<u32, BusError> {
+        let adc = &state.adc[i];
+        Ok(match offset {
+            R_ISR => adc.isr,
+            R_IER => adc.ier,
+            R_CR => adc.cr,
+            R_CFGR => adc.cfgr,
+            R_CFGR2 => adc.cfgr2,
+            R_SMPR1 => adc.smpr[0],
+            R_SMPR2 => adc.smpr[1],
+            H7_PCSEL => adc.pcsel,
+            H7_LTR1 => adc.tr[0],
+            H7_HTR1 => adc.htr[0],
+            R_SQR1 => adc.sqr[0],
+            R_SQR2 => adc.sqr[1],
+            R_SQR3 => adc.sqr[2],
+            R_SQR4 => adc.sqr[3],
+            R_DR if debug => adc.dr,
+            R_DR => self.take_result(state, i),
+            R_JSQR => adc.jsqr,
+            R_OFR1 => adc.ofr[0],
+            R_OFR2 => adc.ofr[1],
+            R_OFR3 => adc.ofr[2],
+            R_OFR4 => adc.ofr[3],
+            R_JDR1 | R_JDR2 | R_JDR3 | R_JDR4 => 0,
+            R_AWD2CR => adc.awd2cr,
+            R_AWD3CR => adc.awd3cr,
+            H7_LTR2 => adc.tr[1],
+            H7_HTR2 => adc.htr[1],
+            H7_LTR3 => adc.tr[2],
+            H7_HTR3 => adc.htr[2],
+            H7_DIFSEL => adc.difsel,
+            H7_CALFACT => adc.calfact,
+            H7_CALFACT2 => adc.calfact2,
+            _ => return Err(BusError::BadAccess),
+        })
+    }
+
+    /// Write one register of an H7 ADC's file.
+    fn write_h7(&self, state: &mut State, i: usize, offset: u64, value: u32) -> MemResult {
+        let adc = &mut state.adc[i];
+        match offset {
+            // Flags 10:0 are `rc_w1`; `LDORDY` is the hardware's.
+            R_ISR => adc.isr &= !(value & ISR_MASK),
+            R_IER => adc.ier = value & ISR_MASK,
+            R_CR => self.write_cr(state, i, value),
+            R_CFGR => adc.cfgr = value,
+            R_CFGR2 => adc.cfgr2 = value,
+            R_SMPR1 => adc.smpr[0] = value,
+            R_SMPR2 => adc.smpr[1] = value,
+            H7_PCSEL => adc.pcsel = value,
+            H7_LTR1 => adc.tr[0] = value,
+            H7_HTR1 => adc.htr[0] = value,
+            R_SQR1 => adc.sqr[0] = value,
+            R_SQR2 => adc.sqr[1] = value,
+            R_SQR3 => adc.sqr[2] = value,
+            R_SQR4 => adc.sqr[3] = value,
+            R_JSQR => adc.jsqr = value,
+            R_OFR1 => adc.ofr[0] = value,
+            R_OFR2 => adc.ofr[1] = value,
+            R_OFR3 => adc.ofr[2] = value,
+            R_OFR4 => adc.ofr[3] = value,
+            R_AWD2CR => adc.awd2cr = value,
+            R_AWD3CR => adc.awd3cr = value,
+            H7_LTR2 => adc.tr[1] = value,
+            H7_HTR2 => adc.htr[1] = value,
+            H7_LTR3 => adc.tr[2] = value,
+            H7_HTR3 => adc.htr[2] = value,
+            H7_DIFSEL => adc.difsel = value,
+            H7_CALFACT => adc.calfact = value & H7_CALFACT_MASK,
+            H7_CALFACT2 => adc.calfact2 = value & H7_CALFACT2_MASK,
+            R_DR | R_JDR1 | R_JDR2 | R_JDR3 | R_JDR4 => {}
+            _ => return Err(BusError::BadAccess),
+        }
+        Ok(())
+    }
+
     /// Write one register.
     fn write_register(&self, offset: u64, value: u32) -> MemResult {
         let mut state = self.state.lock();
+        let h7 = self.config.variant == Variant::H7;
         if offset >= COMMON_BASE {
             return match offset - COMMON_BASE {
                 C_CCR => {
                     state.ccr = value;
                     Ok(())
                 }
-                // Read-only, both of them.
+                // Read-only, all of them.
                 C_CSR | C_CDR => Ok(()),
+                H7_C_CDR2 if h7 => Ok(()),
                 _ => Err(BusError::BadAccess),
             };
         }
         let i = (offset / ADC_STRIDE) as usize;
         if i >= self.config.adcs {
             return Err(BusError::BadAccess);
+        }
+        if h7 {
+            return self.write_h7(&mut state, i, offset % ADC_STRIDE, value);
         }
         let adc = &mut state.adc[i];
         match offset % ADC_STRIDE {
@@ -886,7 +1346,7 @@ impl Gated for Registers {
         // `RCC_AHB2RSTR.ADCRST`: all three register files and the common
         // block back to their reset values, which is what `Device::reset`
         // does.
-        *self.state.lock() = State::reset();
+        *self.state.lock() = State::reset_for(self.config.variant);
         self.refresh_irq();
     }
 }
@@ -981,9 +1441,27 @@ impl Adc123 {
     /// one this class does not know was given.
     pub fn new(props: &Props) -> Result<Adc123> {
         let mut r = props.reader();
+        let name = r.or_str("variant", "l4")?.to_string();
+        let Some(variant) = Variant::from_name(&name) else {
+            return Err(Error::Property(format!(
+                "`variant` is `l4` or `h7`, not `{name}`"
+            )));
+        };
+        let first = r.or_range("first", 1, 1..=ADCS as u64)? as usize - 1;
+        if first != 0 && variant != Variant::H7 {
+            return Err(Error::Property(String::from(
+                "`first` places a block that starts past ADC1, which only an H7 has (its ADC3)",
+            )));
+        }
+        let room = (ADCS - first) as u64;
+        let base = match variant {
+            Variant::H7 => Config::h7(),
+            Variant::L4 => Config::default(),
+        };
         let mut config = Config {
-            adcs: r.or_range("adcs", ADCS as u64, 1..=ADCS as u64)? as usize,
-            ..Config::default()
+            adcs: r.or_range("adcs", room, 1..=room)? as usize,
+            first,
+            ..base
         };
         if let Some(mv) = optional_millivolts(&mut r, "vdda-mv")? {
             if mv == 0 {
@@ -1001,11 +1479,12 @@ impl Adc123 {
             let Some(items) = r.optional_list(prop)? else {
                 continue;
             };
-            if i >= config.adcs {
+            if i < config.first || i >= config.first + config.adcs {
                 return Err(Error::Property(format!(
-                    "`{prop}` is for ADC{}, and `adcs` is {}",
+                    "`{prop}` is for ADC{}, and this block holds ADC{} to ADC{}",
                     i + 1,
-                    config.adcs
+                    config.first + 1,
+                    config.first + config.adcs
                 )));
             }
             if items.len() > CHANNELS {
@@ -1028,9 +1507,10 @@ impl Adc123 {
     #[must_use]
     pub fn build(config: Config) -> Adc123 {
         let regs = Arc::new(Registers {
-            state: Mutex::with_rank(LockRank::DEVICE, State::reset()),
+            state: Mutex::with_rank(LockRank::DEVICE, State::reset_for(config.variant)),
             config,
             irq: Mutex::with_rank(LockRank::WIRE, [None, None, None]),
+            dma: Mutex::with_rank(LockRank::WIRE, [None, None, None]),
             gate: ClockGate::new(),
         });
         let region = Arc::new(Region::io(
@@ -1047,7 +1527,8 @@ impl Adc123 {
         &self.regs.config
     }
 
-    /// The level ADC `adc`'s interrupt (0 for ADC1) is driven to.
+    /// The level the interrupt of register file `adc` (0 for the first:
+    /// ADC1, or an H7's separately placed ADC3) is driven to.
     ///
     /// # Panics
     ///
@@ -1055,6 +1536,32 @@ impl Adc123 {
     #[must_use]
     pub fn irq_level(&self, adc: usize) -> Level {
         Level::from_bool(self.regs.state.lock().adc[adc].irq_pending())
+    }
+
+    /// The level the DMA request of register file `adc` is driven to.
+    ///
+    /// # Panics
+    ///
+    /// If `adc` is not below [`ADCS`].
+    #[must_use]
+    pub fn dma_level(&self, adc: usize) -> Level {
+        let variant = self.regs.config.variant;
+        Level::from_bool(self.regs.state.lock().adc[adc].dma_pending(variant))
+    }
+
+    /// Which register file pin `port` belongs to, and whether it is a DMA
+    /// request. Pins are named by the ADC's own number, so on an H7's ADC3
+    /// block `adc3-irq` is file 0.
+    fn pin(&self, port: &str) -> Option<(usize, bool)> {
+        let (n, dma) = match PINS.iter().position(|p| *p == port) {
+            Some(n) => (n, false),
+            None => (DMA_PINS.iter().position(|p| *p == port)?, true),
+        };
+        if dma && self.regs.config.variant != Variant::H7 {
+            return None;
+        }
+        n.checked_sub(self.regs.config.first)
+            .map(|slot| (slot, dma))
     }
 }
 
@@ -1072,7 +1579,7 @@ impl Device for Adc123 {
     fn reset(&self, _kind: ResetKind) {
         // Both kinds: AHB register state with no battery behind it. What the
         // channels read is the outside world's and is configuration.
-        *self.regs.state.lock() = State::reset();
+        *self.regs.state.lock() = State::reset_for(self.regs.config.variant);
         self.regs.refresh_irq();
     }
 
@@ -1093,11 +1600,23 @@ impl Device for Adc123 {
                 w.write_u32(word)?;
             }
         }
-        w.write_u32(state.ccr)
+        w.write_u32(state.ccr)?;
+        // The H7's registers the L4 has no place for, after the L4's
+        // encoding so that one stays what it was.
+        if self.regs.config.variant == Variant::H7 {
+            for adc in state.adc {
+                for word in [adc.pcsel, adc.htr[0], adc.htr[1], adc.htr[2], adc.calfact2] {
+                    w.write_u32(word)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
-        let mut state = State::reset();
+        let variant = self.regs.config.variant;
+        let h7 = variant == Variant::H7;
+        let mut state = State::reset_for(variant);
         for (n, adc) in state.adc.iter_mut().enumerate() {
             adc.isr = r.read_u32()?;
             adc.ier = r.read_u32()?;
@@ -1120,10 +1639,25 @@ impl Device for Adc123 {
             // What no sequence of writes produces: a flag or an enable
             // outside the eleven, a result wider than `DR`, a rank past the
             // sixteenth, or a command bit that never reads back set.
-            let cr_readable = CR_ADEN | CR_ADSTART | CR_STORED;
-            if (adc.isr | adc.ier) & !ISR_MASK != 0
-                || adc.dr & !DR_MASK != 0
-                || adc.calfact & !CALFACT_MASK != 0
+            let (cr_readable, isr_mask, dr_mask, calfact_mask) = if h7 {
+                (
+                    CR_ADEN | CR_ADSTART | H7_CR_STORED,
+                    ISR_MASK | H7_ISR_LDORDY,
+                    u32::MAX,
+                    H7_CALFACT_MASK,
+                )
+            } else {
+                (
+                    CR_ADEN | CR_ADSTART | CR_STORED,
+                    ISR_MASK,
+                    DR_MASK,
+                    CALFACT_MASK,
+                )
+            };
+            if adc.isr & !isr_mask != 0
+                || adc.ier & !ISR_MASK != 0
+                || adc.dr & !dr_mask != 0
+                || adc.calfact & !calfact_mask != 0
                 || adc.cr & !cr_readable != 0
                 || adc.rank > SQR1_L_MASK
             {
@@ -1134,6 +1668,21 @@ impl Device for Adc123 {
             }
         }
         state.ccr = r.read_u32()?;
+        if h7 {
+            for (n, adc) in state.adc.iter_mut().enumerate() {
+                adc.pcsel = r.read_u32()?;
+                for slot in &mut adc.htr {
+                    *slot = r.read_u32()?;
+                }
+                adc.calfact2 = r.read_u32()?;
+                if adc.calfact2 & !H7_CALFACT2_MASK != 0 {
+                    return Err(Error::State(format!(
+                        "snapshot has file {} with a CALFACT2 no write produces",
+                        n + 1
+                    )));
+                }
+            }
+        }
         *self.regs.state.lock() = state;
         self.regs.refresh_irq();
         Ok(())
@@ -1144,21 +1693,27 @@ impl Device for Adc123 {
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
-        let Some(n) = PINS.iter().position(|p| *p == port) else {
+        let Some((n, dma)) = self.pin(port) else {
             return Err(Error::Config {
                 at: String::from(port),
                 message: format!(
-                    "an ADC block drives `{ADC1_IRQ_PIN}`, `{ADC2_IRQ_PIN}` and `{ADC3_IRQ_PIN}`"
+                    "an ADC block drives `adcN-irq` for each ADC N it holds (from ADC{}), and \
+                     on an H7 `adcN-dma` as well",
+                    self.regs.config.first + 1
                 ),
             });
         };
-        self.regs.irq.lock()[n] = Some(source);
+        if dma {
+            self.regs.dma.lock()[n] = Some(source);
+        } else {
+            self.regs.irq.lock()[n] = Some(source);
+        }
         self.regs.refresh_irq();
         Ok(())
     }
 
     fn announce(&self, port: &str) {
-        if PINS.contains(&port) {
+        if self.pin(port).is_some() {
             self.regs.refresh_irq();
         }
     }
@@ -1176,14 +1731,28 @@ impl Instance for Adc123 {}
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "STM32L4 ADC block: ADC1-3 and the common registers, converting what the board \
-              puts on each channel",
+    summary: "STM32L4 or H7 ADC block: ADC1-3 and the common registers, converting what the \
+              board puts on each channel",
     properties: &[
+        PropertySpec {
+            name: "variant",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "whose block: \"l4\" (default; RM0351, twelve bits) or \"h7\" (RM0433 \
+                      §25, sixteen bits, DMNGT and its DMA requests)",
+        },
+        PropertySpec {
+            name: "first",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "which ADC the first register file is, 1 to 3 (default 1); an H7's ADC3, \
+                      placed apart from ADC1/2 with its own common block, is first = 3",
+        },
         PropertySpec {
             name: "adcs",
             kind: ValueKind::Uint,
             required: false,
-            summary: "how many ADCs the part has, 1 to 3 from ADC1 up (default 3)",
+            summary: "how many ADCs this block holds, from `first` up (default: up to ADC3)",
         },
         PropertySpec {
             name: "vdda-mv",
@@ -1254,6 +1823,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["l4", "h7"]))
+        .prop(PropSchema::new("first", ValueKind::Uint).range(1, ADCS as u64))
         .prop(PropSchema::new("adcs", ValueKind::Uint).range(1, ADCS as u64))
         .prop(PropSchema::new("vdda-mv", ValueKind::Uint).range(1, MAX_MV))
         .prop(PropSchema::new("vrefint-mv", ValueKind::Uint).range(0, MAX_MV))
@@ -1262,7 +1833,7 @@ pub fn schema() -> ClassSchema {
         schema = schema.prop(PropSchema::new(prop, ValueKind::List));
     }
     schema = schema.region("").region("regs");
-    for pin in PINS {
+    for pin in PINS.into_iter().chain(DMA_PINS) {
         schema = schema.port(pin, PortDir::Out);
     }
     // `RCC_AHB2ENR.ADCEN` and `RCC_AHB2RSTR.ADCRST`.
@@ -2118,6 +2689,7 @@ mod tests {
                 vrefint_mv: 1200,
                 default_mv: Some(100),
                 channels: [vec![0, 1650], Vec::new(), vec![3300]],
+                ..Config::default()
             }
         );
         enable(&d, 0);
@@ -2151,5 +2723,346 @@ mod tests {
         ] {
             assert!(Adc123::new(&props).is_err(), "{props:?}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // The H7 (RM0433 §25)
+    // -----------------------------------------------------------------------
+
+    const H7_CR_ADCAL_LIN: u32 = CR_ADCAL | H7_CR_ADCALLIN;
+
+    fn list(mv: &[(usize, u64)]) -> Value {
+        let len = mv.iter().map(|(n, _)| n + 1).max().unwrap_or(0);
+        let mut out = vec![Value::Uint(0); len];
+        for (n, v) in mv {
+            out[*n] = Value::Uint(*v);
+        }
+        Value::List(out)
+    }
+
+    /// An H7 ADC1/ADC2 block, 1.65 V on ADC1's channel 5 and 0.825 V on
+    /// ADC2's channel 3, at the default 3.3 V supply.
+    fn h7() -> Adc123 {
+        Adc123::new(
+            &Props::new()
+                .with("variant", "h7")
+                .with("adcs", 2u64)
+                .with("adc1-mv", list(&[(5, 1650)]))
+                .with("adc2-mv", list(&[(3, 825)])),
+        )
+        .unwrap()
+    }
+
+    /// The H7's ADC3, placed apart with its own common block.
+    fn h7_adc3() -> Adc123 {
+        Adc123::new(
+            &Props::new()
+                .with("variant", "h7")
+                .with("first", 3u64)
+                .with("adc3-mv", list(&[(4, 3300), (17, 3000), (18, 620)])),
+        )
+        .unwrap()
+    }
+
+    /// RM0433 §25.4.6–§25.4.9 as ST's HAL runs it: leave deep power-down,
+    /// start the regulator and wait for `LDORDY`, calibrate with linearity,
+    /// enable and wait for `ADRDY`.
+    fn h7_enable(d: &Adc123, base: u64) {
+        write(d, base + R_CR, 0);
+        write(d, base + R_CR, CR_ADVREGEN | H7_CR_BOOST);
+        assert_ne!(read(d, base + R_ISR) & H7_ISR_LDORDY, 0, "LDORDY");
+        write(d, base + R_CR, CR_ADVREGEN | H7_CR_BOOST | H7_CR_ADCAL_LIN);
+        assert_eq!(read(d, base + R_CR) & CR_ADCAL, 0, "ADCAL is over");
+        // `SET_BIT(CR, ADEN)`: a read-modify-write, as every driver does.
+        write(d, base + R_CR, read(d, base + R_CR) | CR_ADEN);
+        assert_ne!(read(d, base + R_ISR) & ISR_ADRDY, 0, "ADRDY");
+    }
+
+    fn h7_convert(d: &Adc123, base: u64, channel: u32) -> u32 {
+        write(d, base + R_SQR1, sqr1(&[channel]));
+        write(d, base + R_CR, CR_ADVREGEN | CR_ADSTART);
+        assert_ne!(read(d, base + R_ISR) & ISR_EOC, 0, "EOC");
+        read(d, base + R_DR)
+    }
+
+    #[test]
+    fn h7_reset_values_are_rm0433s() {
+        let d = h7();
+        for base in [0, ADC2] {
+            assert_eq!(read(&d, base + R_CR), 0x2000_0000, "deep power-down");
+            assert_eq!(read(&d, base + R_CFGR), 0x8000_0000, "JQDIS");
+            for offset in [H7_HTR1, H7_HTR2, H7_HTR3] {
+                assert_eq!(read(&d, base + offset), 0x03ff_ffff, "{offset:#x}");
+            }
+            for offset in [
+                R_ISR,
+                R_IER,
+                R_CFGR2,
+                R_SMPR1,
+                R_SMPR2,
+                H7_PCSEL,
+                H7_LTR1,
+                H7_LTR2,
+                H7_LTR3,
+                R_SQR1,
+                R_SQR4,
+                R_DR,
+                R_JSQR,
+                R_OFR1,
+                R_OFR4,
+                R_JDR1,
+                R_AWD2CR,
+                R_AWD3CR,
+                H7_DIFSEL,
+                H7_CALFACT,
+                H7_CALFACT2,
+            ] {
+                assert_eq!(read(&d, base + offset), 0, "{offset:#x}");
+            }
+        }
+        for offset in [CSR, CCR, CDR, CSR + H7_C_CDR2] {
+            assert_eq!(read(&d, offset), 0);
+        }
+        let mut buf = [0u8; 4];
+        for offset in [0x28, 0x2c, 0x44, 0xa8, 0xac, 0xcc, 0x304, 0x314, ADC3] {
+            assert!(
+                d.regs.read(offset, &mut buf, MemAttrs::DEFAULT).is_err(),
+                "{offset:#x}"
+            );
+        }
+        assert_eq!(d.config().variant, Variant::H7);
+        assert_eq!(d.config().vdda_mv, 3300, "VREFINT_CAL's supply");
+    }
+
+    #[test]
+    fn h7_registers_read_back_as_written() {
+        let d = h7();
+        for (offset, value) in [
+            (H7_PCSEL, 0x000f_ffff),
+            (H7_LTR1, 0x0123_4567),
+            (H7_HTR2, 0x0000_1234),
+            (H7_LTR3, 0x0000_0042),
+            (H7_DIFSEL, 0x0000_0300),
+            (R_CFGR2, 0xf3ff_7fe3),
+        ] {
+            write(&d, ADC2 + offset, value);
+            assert_eq!(read(&d, ADC2 + offset), value, "{offset:#x}");
+        }
+        write(&d, H7_CALFACT, u32::MAX);
+        assert_eq!(read(&d, H7_CALFACT), 0x07ff_07ff);
+        write(&d, H7_CALFACT2, u32::MAX);
+        assert_eq!(read(&d, H7_CALFACT2), 0x3fff_ffff);
+        // `LDORDY` is the hardware's, not the guest's to clear.
+        write(&d, R_CR, CR_ADVREGEN);
+        write(&d, R_ISR, u32::MAX);
+        assert_eq!(read(&d, R_ISR), H7_ISR_LDORDY);
+        write(&d, R_CR, CR_DEEPPWD);
+        assert_eq!(read(&d, R_ISR), 0, "the regulator is off");
+        assert_eq!(read(&d, R_CR), CR_DEEPPWD);
+    }
+
+    #[test]
+    fn h7_calibration_fills_both_factors_and_the_linearity_words() {
+        let d = h7();
+        h7_enable(&d, 0);
+        let cr = read(&d, R_CR);
+        assert_eq!(cr & H7_CR_LINCALRDY, H7_CR_LINCALRDY, "all six words ready");
+        assert_eq!(cr & H7_CR_BOOST, H7_CR_BOOST, "BOOST[1:0] kept");
+        assert_eq!(read(&d, H7_CALFACT), CALFACT_VALUE);
+        // A guest clearing LINCALRDYW1 to read the first word sees it clear.
+        write(&d, R_CR, (cr & !CR_ADEN) & !(1 << 22));
+        assert_eq!(read(&d, R_CR) & H7_CR_LINCALRDY, 0x3e << 22);
+        write(&d, R_CR, CR_ADVREGEN | CR_ADCALDIF | CR_ADCAL);
+        assert_eq!(read(&d, H7_CALFACT), CALFACT_VALUE | (CALFACT_VALUE << 16));
+    }
+
+    #[test]
+    fn h7_converts_sixteen_bits_and_res_narrows_it() {
+        let d = h7();
+        h7_enable(&d, 0);
+        h7_enable(&d, ADC2);
+        // 1.65 V of 3.3 V is half of 0xFFFF, rounded.
+        assert_eq!(h7_convert(&d, 0, 5), 0x8000);
+        assert_eq!(h7_convert(&d, ADC2, 3), 0x4000);
+        // A channel no list covers is mid-scale, whatever the ADC.
+        assert_eq!(h7_convert(&d, 0, 19), 0x8000, "ADC1 has no VREFINT");
+        for (res, value) in [
+            (0b001, 0x2000),
+            (0b101, 0x2000),
+            (0b010, 0x0800),
+            (0b110, 0x0800),
+            (0b011, 0x0200),
+            (0b100, 0x0080),
+            (0b111, 0x0080),
+        ] {
+            write(&d, R_CFGR, CFGR_RESET | (res << H7_CFGR_RES_SHIFT));
+            assert_eq!(h7_convert(&d, 0, 5), value, "RES {res:#05b}");
+        }
+    }
+
+    #[test]
+    fn h7_offset_lshift_and_oversampling() {
+        let d = h7();
+        h7_enable(&d, 0);
+        // An offset is enabled by a non-zero OFFSET and is signed.
+        write(&d, R_OFR2, (5 << OFR_CH_SHIFT) | 0x9000);
+        assert_eq!(h7_convert(&d, 0, 5), (-0x1000i32).cast_unsigned());
+        write(&d, R_OFR2, H7_OFR_SSATE | (5 << OFR_CH_SHIFT) | 0x0001);
+        // OFFSET zero: OFR1 is disabled even though it names the channel.
+        write(&d, R_OFR1, 5 << OFR_CH_SHIFT);
+        assert_eq!(h7_convert(&d, 0, 5), 0x7fff, "saturated to sixteen bits");
+        write(&d, R_OFR2, 0);
+        // LSHIFT moves the result left.
+        write(&d, R_CFGR2, 4 << H7_CFGR2_LSHIFT_SHIFT);
+        assert_eq!(h7_convert(&d, 0, 5), 0x8_0000);
+        // 16x oversampling, shifted right by four: the conversion again.
+        write(
+            &d,
+            R_CFGR2,
+            CFGR2_ROVSE | (15 << H7_CFGR2_OSVR_SHIFT) | (4 << CFGR2_OVSS_SHIFT),
+        );
+        assert_eq!(h7_convert(&d, 0, 5), 0x8000);
+        write(&d, R_CFGR2, CFGR2_ROVSE | (1023 << H7_CFGR2_OSVR_SHIFT));
+        assert_eq!(h7_convert(&d, 0, 5), 0x8000 * 1024, "a 26-bit DR");
+    }
+
+    #[test]
+    fn h7_adc3_internal_channels_follow_ccr() {
+        let d = h7_adc3();
+        h7_enable(&d, 0);
+        for channel in [17, 18, 19] {
+            assert_eq!(h7_convert(&d, 0, channel), 0, "channel {channel} is open");
+        }
+        write(&d, CCR, CCR_VREFEN | H7_CCR_TSEN | H7_CCR_VBATEN);
+        // VREFINT's 1212 mV, VSENSE's 620 mV, and 3.0 V of VBAT through /4.
+        assert_eq!(h7_convert(&d, 0, 19), 24069);
+        assert_eq!(h7_convert(&d, 0, 18), 12313);
+        assert_eq!(h7_convert(&d, 0, 17), 14894);
+        assert_eq!(h7_convert(&d, 0, 4), 0xffff, "a pad at full scale");
+        assert_eq!(read(&d, CSR) & ISR_ADRDY, ISR_ADRDY, "its own CSR");
+    }
+
+    #[test]
+    fn h7_adc3_is_a_block_of_its_own() {
+        let d = h7_adc3();
+        assert_eq!(d.config().first, 2);
+        assert_eq!(d.config().adcs, 1);
+        let mut buf = [0u8; 4];
+        assert!(
+            d.regs
+                .read(ADC2 + R_CR, &mut buf, MemAttrs::DEFAULT)
+                .is_err()
+        );
+        let id = WireId::new(9);
+        let dummy = || WireSource::new(Wire::builder().source(id).build_shared(), id);
+        assert!(Device::connect(&d, ADC3_IRQ_PIN, dummy()).is_ok());
+        assert!(Device::connect(&d, ADC3_DMA_PIN, dummy()).is_ok());
+        assert!(Device::connect(&d, ADC1_IRQ_PIN, dummy()).is_err());
+        assert!(Device::connect(&d, ADC2_DMA_PIN, dummy()).is_err());
+        for props in [
+            Props::new()
+                .with("variant", "h7")
+                .with("first", 3u64)
+                .with("adcs", 2u64),
+            Props::new()
+                .with("variant", "h7")
+                .with("first", 3u64)
+                .with("adc1-mv", list(&[(1, 1)])),
+            Props::new().with("first", 3u64),
+            Props::new().with("variant", "f4"),
+            Props::new().with("variant", "h7").with("first", 0u64),
+        ] {
+            assert!(Adc123::new(&props).is_err(), "{props:?}");
+        }
+        assert_eq!(
+            Adc123::new(&Props::new().with("variant", "h7").with("first", 2u64))
+                .unwrap()
+                .config()
+                .adcs,
+            2,
+            "ADC2 and ADC3"
+        );
+    }
+
+    #[test]
+    fn h7_dmngt_raises_a_dma_request_while_dr_holds_a_result() {
+        let d = h7();
+        let ids = WireIdAllocator::new();
+        let probes: Vec<Arc<Probe>> = DMA_PINS[..2]
+            .iter()
+            .map(|pin| {
+                let id = ids.alloc();
+                let probe = Arc::new(Probe::default());
+                let wire = Wire::builder()
+                    .source(id)
+                    .sink(Arc::clone(&probe) as Arc<dyn WireSink>, 0)
+                    .build_shared();
+                Device::connect(&d, pin, WireSource::new(wire, id)).expect("a DMA output");
+                probe
+            })
+            .collect();
+        h7_enable(&d, 0);
+        // DMNGT = 00: DR only.
+        write(&d, R_SQR1, sqr1(&[5]));
+        write(&d, R_CR, CR_ADVREGEN | CR_ADSTART);
+        assert!(!probes[0].high());
+        assert_eq!(d.dma_level(0), Level::Low);
+        read(&d, R_DR);
+        // DMNGT = 11, circular: a two-rank sequence asks once per result.
+        write(&d, R_CFGR, CFGR_RESET | 0b11);
+        write(&d, R_SQR1, sqr1(&[5, 3]));
+        write(&d, R_CR, CR_ADVREGEN | CR_ADSTART);
+        assert!(probes[0].high(), "the first result");
+        assert_eq!(peek(&d, R_DR), 0x8000);
+        assert!(probes[0].high(), "a debug read takes nothing");
+        assert_eq!(read(&d, R_DR), 0x8000);
+        assert!(probes[0].high(), "the second result");
+        read(&d, R_DR);
+        assert!(!probes[0].high(), "the sequence is over");
+        assert!(!probes[1].high(), "ADC2 asked for nothing");
+        // DMNGT = 10 (DFSDM) is not a DMA request.
+        write(&d, R_CFGR, CFGR_RESET | 0b10);
+        write(&d, R_CR, CR_ADVREGEN | CR_ADSTART);
+        assert!(!probes[0].high());
+
+        // The L4 block has no DMA output.
+        let id = WireId::new(9);
+        let dummy = WireSource::new(Wire::builder().source(id).build_shared(), id);
+        assert!(Device::connect(&adc(), ADC1_DMA_PIN, dummy).is_err());
+    }
+
+    #[test]
+    fn h7_a_snapshot_round_trips_to_an_identical_state() {
+        let saved = h7();
+        h7_enable(&saved, 0);
+        write(&saved, CCR, CCR_VREFEN | 0x0003_0000);
+        write(&saved, R_CFGR, CFGR_RESET | CFGR_CONT | 0b01);
+        write(&saved, R_SQR1, sqr1(&[5, 3, 19]));
+        write(&saved, R_CR, CR_ADVREGEN | CR_ADSTART);
+        read(&saved, R_DR);
+        for (n, offset) in [
+            H7_PCSEL, H7_LTR1, H7_HTR1, H7_LTR2, H7_HTR2, H7_LTR3, H7_HTR3,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            write(&saved, ADC2 + offset, 0x0015_0000 | n as u32);
+        }
+        write(&saved, ADC2 + H7_CALFACT2, 0x1234_5678);
+        let bytes = snapshot(&saved);
+
+        let restored = h7();
+        restore(&restored, &bytes).unwrap();
+        let before = *saved.regs.state.lock();
+        let after = *restored.regs.state.lock();
+        assert_eq!(after, before);
+        assert_eq!(snapshot(&restored), bytes, "the state hash");
+        assert_eq!(read(&restored, R_DR), read(&saved, R_DR));
+        assert_eq!(snapshot(&restored), snapshot(&saved));
+
+        // An L4 snapshot is not an H7 one: it is five words a file short.
+        let l4 = snapshot(&adc());
+        assert_eq!(bytes.len(), l4.len() + 3 * 5 * 4);
+        assert!(restore(&h7(), &l4).is_err());
     }
 }

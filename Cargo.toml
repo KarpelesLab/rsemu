@@ -2972,11 +2972,15 @@ dev-stm32-crs = []
 # against `vdda-mv`. ADC1's channel 0 is VREFINT (`vrefint-mv`) behind
 # CCR.VREFEN, which with `st.devinfo`'s VREFINT_CAL lets firmware compute its
 # supply. Nothing takes time: every wait is over at the write that starts it.
-# Injected conversions, the analog watchdogs, dual mode and DMA are not
-# modelled. An interrupt output per ADC, and the RCC clock gate. Written from
-# ST RM0351's ADC chapter and ST CMSIS stm32l476xx.h (Apache-2.0); no
-# emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
-# `unsafe`, no dependencies.
+# Injected conversions, the analog watchdogs and dual mode are not modelled.
+# An interrupt output per ADC, and the RCC clock gate. `variant = "h7"` is the
+# STM32H742/743/753's sixteen-bit block (RM0433 S25): PCSEL, the 26-bit
+# thresholds, RES down to eight bits, LSHIFT and the 1024x oversampler, the
+# LDORDY/linearity-calibration handshake, DMNGT with a DMA request output per
+# ADC, and ADC3's VBAT/4, VSENSE and VREFINT; `first = 3` places ADC3 as an
+# object of its own. Written from ST RM0351's and RM0433's ADC chapters and ST
+# CMSIS stm32l476xx.h/stm32h743xx.h (Apache-2.0); no emulator source was
+# consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-adc = []
 
 # The STM32WB's second core, CPU2, as the firmware on it behaves

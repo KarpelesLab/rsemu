@@ -45,7 +45,7 @@
 //! | [`icache`] | `st.icache` | the U5 ICACHE and DCACHE control blocks: invalidation and clean commands with their busy and end flags, no actual caching |
 //! | [`pwr`] | `st.pwr` | the power controller: `DBP`, voltage scaling and the F42x over-drive |
 //! | [`rng`] | `st.rng` | the random number generator: `CR`/`SR`/`DR`, both error paths, and a stream the machine seeds |
-//! | [`adc`] | `st.adc` | the STM32L4 ADC block: ADC1–3 and their common registers, converting the levels a board puts on each channel |
+//! | [`adc`] | `st.adc` | the STM32L4 ADC block or, by `variant = "h7"`, the H7's sixteen-bit one: ADC1–3 and their common registers, converting the levels a board puts on each channel |
 //! | [`hsem`] | `st.hsem` | the STM32WB hardware semaphore: thirty-two locks CPU1 and CPU2 share, clear-by-key, and a free interrupt per core |
 //! | [`crs`] | `st.crs` | the clock recovery system: the HSI48 trim and sync configuration registers, a software sync that is always in step, and its interrupt |
 //! | [`wb_cpu2`] | `st.wb-cpu2` | the STM32WB's CPU2 as its firmware behaves: the SRAM2 mailbox, the system channel, and a BLE stack that answers every HCI/ACI command with no radio behind it |
