@@ -19,6 +19,7 @@
 //! | [`spi_h7`] | `stm32.spi-h7` | the STM32H7's SPI (RM0433 §50), a different IP: `CFG1`/`CFG2`, byte FIFOs with packed `TXDR`/`RXDR`, `TSIZE`/`EOT`, 4-to-32-bit frames |
 //! | [`gpdma`] | `st.gpdma` | the U5's GPDMA1: sixteen channels, linked lists, packing, 2D addressing on 12–15, and a TrustZone state per channel (RM0456 §17) |
 //! | [`dma`] | `st.dma` | a DMA controller in either family layout: eight streams (RM0090 §10) or seven channels (RM0351 §11) |
+//! | [`dsi`] | `st.dsi` | the F469's DSI Host and wrapper: generic/DCS packets to a panel, video and adapted command mode from the LTDC, TE, the regulator and PLL (RM0386) |
 //! | [`ltdc`] | `st.ltdc` | the LCD-TFT display controller of the F429/F7/H7: two blended layers of guest memory scanned out on the pixel clock, shadow registers, line and reload interrupts (RM0433 §32) |
 //! | [`dma2d`] | `st.dma2d` | the Chrom-ART accelerator of the F42x/F7/U5: fills, copies, pixel-format conversion and blending as a bus master, both CLUTs (RM0090 §11) |
 //! | [`dmamux`] | `st.dmamux` | the DMA request multiplexer of the L4+/G4/WB (RM0432 §14): `CxCR` routing, synchronization and the four request generators |
@@ -113,6 +114,10 @@ pub mod dma2d;
 #[cfg(feature = "dev-stm32-ltdc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-ltdc")))]
 pub mod ltdc;
+
+#[cfg(feature = "dev-stm32-dsi")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dsi")))]
+pub mod dsi;
 
 #[cfg(feature = "dev-stm32-dmamux")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dmamux")))]
@@ -300,6 +305,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     dma2d::register(registry)?;
     #[cfg(feature = "dev-stm32-ltdc")]
     ltdc::register(registry)?;
+    #[cfg(feature = "dev-stm32-dsi")]
+    dsi::register(registry)?;
     #[cfg(feature = "dev-stm32-dmamux")]
     dmamux::register(registry)?;
     #[cfg(feature = "dev-stm32-sdmmc")]
@@ -395,6 +402,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     dma2d::bind(bindings)?;
     #[cfg(feature = "dev-stm32-ltdc")]
     ltdc::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-dsi")]
+    dsi::bind(bindings)?;
     #[cfg(feature = "dev-stm32-dmamux")]
     dmamux::bind(bindings)?;
     #[cfg(feature = "dev-stm32-sdmmc")]
@@ -491,6 +500,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(dma2d::schema());
     #[cfg(feature = "dev-stm32-ltdc")]
     out.push(ltdc::schema());
+    #[cfg(feature = "dev-stm32-dsi")]
+    out.push(dsi::schema());
     #[cfg(feature = "dev-stm32-dmamux")]
     out.push(dmamux::schema());
     #[cfg(feature = "dev-stm32-sdmmc")]

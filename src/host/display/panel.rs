@@ -192,6 +192,10 @@ pub mod capture {
             crate::dev::rp2::dvi::DVI_PANEL,
             #[cfg(feature = "dev-stm32-ltdc")]
             crate::dev::stm32::ltdc::LTDC_PANEL,
+            #[cfg(feature = "dev-dsi-panel")]
+            crate::dev::dsipanel::OTM8009A_PANEL,
+            #[cfg(feature = "dev-dsi-panel")]
+            crate::dev::dsipanel::NT35510_PANEL,
         ]
     }
 

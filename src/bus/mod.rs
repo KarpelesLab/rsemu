@@ -10,6 +10,7 @@
 //!
 //! | Module | Feature | Covers |
 //! | --- | --- | --- |
+//! | [`dsi`] | `bus-dsi` | MIPI DSI at the transaction level: packets, read responses and a video feed between a host controller and a panel |
 //! | [`i8080`] | `bus-i8080` | the 8080-series MCU parallel interface: a panel on an external memory bus with `D/CX` on an address line, or on GPIO pins a guest bit-bangs |
 //! | [`pci`] | `bus-pci` | PCI: configuration space, bus/device/function addressing, the `0xcf8`/`0xcfc` mechanism, master aborts |
 //! | [`spi`] | `bus-spi` | SPI: chip selects, the four modes, word size, bit order, full duplex — modelled transactionally *or* as clocked wires |
@@ -45,6 +46,10 @@
 //! That is a seam, and it is marked as one. When `core::bus` lands, the table
 //! becomes the fabric's registry and every device-facing signature here stays
 //! as it is.
+
+#[cfg(feature = "bus-dsi")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bus-dsi")))]
+pub mod dsi;
 
 #[cfg(feature = "bus-i2c")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-i2c")))]

@@ -170,8 +170,17 @@
 //!
 //! * Per-pixel fetch timing, the layer FIFOs and an AXI-starved underrun.
 //! * Dithering, the polarities, and the register access stalls of Table 273.
-//! * A DSI host (RM0399 §33): this is the parallel-RGB controller alone, with
-//!   the panel taken to be wired straight to it.
+//!
+//! # Feeding a DSI host
+//!
+//! On a part with a DSI Host (the F469/F479, RM0386) the controller's output
+//! goes to the host instead of to pins. With `bus-dsi` built the device
+//! publishes it as
+//! [`ExportId::PIXEL_SOURCE`](crate::core::device::ExportId::PIXEL_SOURCE):
+//! the active area as the timing registers stand, composed a line at a time
+//! by the same debug reads as above, whatever glass `width`/`height` give the
+//! controller's own panel. `st.dsi` names it (`ltdc = ltdc`) and streams it
+//! or sends it as memory writes.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -1278,12 +1287,19 @@ impl Ltdc {
         self.shared.state.lock().timing().frame_ticks()
     }
 
+    /// Compose row `y` of the glass into `dst`. See the module docs.
+    fn compose_row(&self, y: u32, dst: &mut [[u8; 3]]) {
+        compose(&self.shared, self.width, self.height, y, dst);
+    }
+}
+
+impl Shared {
     /// The registers and CLUTs a capture needs, or `None` for a black screen.
     fn frame(&self) -> Option<Frame> {
-        if !self.shared.gate.live() {
+        if !self.gate.live() {
             return None;
         }
-        let st = self.shared.state.lock();
+        let st = self.state.lock();
         if !st.running() {
             return None;
         }
@@ -1303,46 +1319,73 @@ impl Ltdc {
             ],
         })
     }
+}
 
-    /// Compose row `y` of the glass into `dst`. See the module docs.
-    fn compose_row(&self, y: u32, dst: &mut [[u8; 3]]) {
-        for pixel in dst.iter_mut() {
-            *pixel = [0, 0, 0];
-        }
-        if y >= self.height {
-            return;
-        }
-        let Some(frame) = self.frame() else {
-            return;
-        };
-        if y >= frame.active_h {
-            return;
-        }
-        let row_y = frame.avbp + 1 + y;
-        let count = (dst.len() as u32).min(self.width).min(frame.active_w) as usize;
-        let bus = self.shared.bus();
+/// Compose row `y` of a `width` × `height` glass into `dst`: the active area
+/// in its top-left corner, black elsewhere. See the module docs.
+fn compose(shared: &Shared, width: u32, height: u32, y: u32, dst: &mut [[u8; 3]]) {
+    for pixel in dst.iter_mut() {
+        *pixel = [0, 0, 0];
+    }
+    if y >= height {
+        return;
+    }
+    let Some(frame) = shared.frame() else {
+        return;
+    };
+    if y >= frame.active_h {
+        return;
+    }
+    let row_y = frame.avbp + 1 + y;
+    let count = (dst.len() as u32).min(width).min(frame.active_w) as usize;
+    let bus = shared.bus();
 
-        // Each layer's line: one debug read, or nothing to fetch.
-        let lines: Vec<Option<Vec<u8>>> = frame
-            .layers
-            .iter()
-            .map(|(layer, _)| fetch_line(bus.as_ref(), layer, row_y))
-            .collect();
+    // Each layer's line: one debug read, or nothing to fetch.
+    let lines: Vec<Option<Vec<u8>>> = frame
+        .layers
+        .iter()
+        .map(|(layer, _)| fetch_line(bus.as_ref(), layer, row_y))
+        .collect();
 
-        let bg = [
-            (frame.bccr >> 16) & 0xff,
-            (frame.bccr >> 8) & 0xff,
-            frame.bccr & 0xff,
-        ];
-        for (i, out) in dst.iter_mut().take(count).enumerate() {
-            let x = frame.ahbp + 1 + i as u32;
-            let mut cs = bg;
-            for ((layer, clut), line) in frame.layers.iter().zip(&lines) {
-                let c = layer_pixel(layer, clut, line.as_deref(), x);
-                cs = blend(c, cs, layer);
-            }
-            *out = [cs[0] as u8, cs[1] as u8, cs[2] as u8];
+    let bg = [
+        (frame.bccr >> 16) & 0xff,
+        (frame.bccr >> 8) & 0xff,
+        frame.bccr & 0xff,
+    ];
+    for (i, out) in dst.iter_mut().take(count).enumerate() {
+        let x = frame.ahbp + 1 + i as u32;
+        let mut cs = bg;
+        for ((layer, clut), line) in frame.layers.iter().zip(&lines) {
+            let c = layer_pixel(layer, clut, line.as_deref(), x);
+            cs = blend(c, cs, layer);
         }
+        *out = [cs[0] as u8, cs[1] as u8, cs[2] as u8];
+    }
+}
+
+/// The controller's output as a DSI host takes it: the active area, whatever
+/// glass the board gave the controller itself. Published as
+/// [`ExportId::PIXEL_SOURCE`](crate::core::device::ExportId::PIXEL_SOURCE).
+#[cfg(feature = "bus-dsi")]
+#[derive(Debug)]
+struct Output {
+    shared: Arc<Shared>,
+}
+
+#[cfg(feature = "bus-dsi")]
+impl crate::bus::dsi::PixelSource for Output {
+    fn active_size(&self) -> (u32, u32) {
+        self.shared
+            .frame()
+            .map_or((0, 0), |f| (f.active_w, f.active_h))
+    }
+
+    fn generation(&self) -> u64 {
+        self.shared.frames.load(Ordering::Relaxed)
+    }
+
+    fn read_line(&self, y: u32, dst: &mut [[u8; 3]]) {
+        compose(&self.shared, u32::MAX, u32::MAX, y, dst);
     }
 }
 
@@ -1540,6 +1583,19 @@ impl Device for Ltdc {
         // The timing generator runs on the pixel clock, and the scheduler
         // owns time.
         true
+    }
+
+    #[cfg(feature = "bus-dsi")]
+    fn export(&self, which: crate::core::device::ExportId) -> Option<crate::core::device::Export> {
+        // The output a DSI host streams or sends as memory writes.
+        (which == crate::core::device::ExportId::PIXEL_SOURCE).then(|| {
+            let port = crate::bus::dsi::SourcePort(Arc::new(Output {
+                shared: Arc::clone(&self.shared),
+            }));
+            crate::core::device::Export::Opaque(
+                Arc::new(port) as Arc<dyn core::any::Any + Send + Sync>
+            )
+        })
     }
 
     fn current_tick(&self) -> u64 {

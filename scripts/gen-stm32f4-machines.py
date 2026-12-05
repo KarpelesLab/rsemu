@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Derive machines/stm32f427.machine from machines/stm32f407.machine.
+"""Derive machines/stm32f427.machine from machines/stm32f407.machine, and
+machines/stm32f469.machine from the F427 that derives.
 
 Usage: scripts/gen-stm32f4-machines.py machines
        scripts/gen-stm32f4-machines.py --check machines
@@ -20,7 +21,12 @@ rather than letting the two drift silently. A `.machine` file has no include
 the catalog can resolve (see gen-stm32wb-machines.py), so the derivation
 happens here.
 
-Edit this script, not machines/stm32f427.machine.
+The STM32F469 (RM0386) is the F427 grown again — the same core, buses,
+peripheral addresses and vector numbers, with more SRAM, a bigger package,
+SDRAM, the LTDC and a DSI Host — so it is the F427's text edited the same
+way, by `derive_f469` below.
+
+Edit this script, not machines/stm32f427.machine or stm32f469.machine.
 
 `--check` writes nothing: it derives the file in memory and fails if what is
 on disk differs, so the script and its output cannot drift apart without a
@@ -622,6 +628,296 @@ def derive(src):
     return HEADER + "\n" + body
 
 
+# ---------------------------------------------------------------------------
+# The STM32F469NI, from the F427
+# ---------------------------------------------------------------------------
+
+HEADER_F469 = """\
+# stm32f469 — an STMicroelectronics STM32F469NIH6 on an STM32F469I-DISCO:
+# SDRAM on the FMC, and a 480x800 MIPI DSI panel behind the LTDC and the DSI
+# Host.
+#
+#   rsemu run stm32f469 --media firmware=app.bin
+#
+# A Cortex-M4F at 168 MHz, **2 MiB of dual-bank flash**, 160 + 32 + 128 KiB of
+# SRAM (SRAM1, SRAM2 and SRAM3, 320 KiB contiguous) plus 64 KiB of
+# core-coupled memory, in the TFBGA216. It is the board Specter DIY is built
+# on, and the display path below is there for the reason that firmware has
+# one: DMA2D draws into SDRAM, the LTDC composes a frame out of it, and the
+# DSI Host carries the frame to an Orise OTM8009A.
+#
+# Derived from machines/stm32f427.machine — itself derived from the F407 board
+# — by scripts/gen-stm32f4-machines.py: everything the parts share is that
+# file's, and is explained there. Edit the script, not this file.
+#
+# Sources: ST **RM0386** (reference manual for STM32F469xx/F479xx) — the
+# memory map (SRAM1 at 0x20000000, SRAM2 at 0x20028000, SRAM3 at 0x20030000,
+# the LTDC at 0x40016800, the DSI Host at 0x40016C00, SDRAM bank 1 at
+# 0xC0000000), the FMC and DSI Host chapters, the vector table (`LTDC` 88,
+# `LTDC_ER` 89, `DMA2D` 90, `DSI` 92) and the RCC chapter's
+# `APB2ENR.LTDCEN` (26) and `DSIEN` (27) and `AHB3ENR.FMCEN` (0); ST's
+# **DS11189** (STM32F469xx datasheet) for the part's memories and `DEV_ID`;
+# ST's **UM1932** (the STM32F469I-DISCO user manual) for what the board
+# fits — the 128-Mbit 32-bit SDRAM on `SDNE0`, the DSI display module, the
+# FT6x06 touch controller on I2C1 with its interrupt on PJ5; and the CMSIS
+# device header `stm32f469xx.h` (Apache-2.0) for every base address and bit,
+# checked against RM0386. The panel controller's facts are in
+# src/dev/dsipanel.rs. No emulator source of any licence was consulted
+# (ROADMAP.md §1).
+#
+# ---------------------------------------------------------------------------
+# What is different from machines/stm32f427.machine
+# ---------------------------------------------------------------------------
+#
+# * **IDCODE.** `DBGMCU_IDCODE.DEV_ID` is 0x434, the F469/F479's.
+# * **More SRAM**: 160 KiB of SRAM1, 32 KiB of SRAM2 and 128 KiB of SRAM3.
+# * **Every GPIO port reaches EXTI**: the TFBGA216 bonds ports A to K, so
+#   SYSCFG has `ports = 11` and every pin of every port is wired to its mux.
+# * **SDRAM on the FMC**: 16 MiB on `SDNE0` (`-p sdram=0` for none), at
+#   0xC0000000 in both views, answering once firmware has run the controller's
+#   initialisation sequence (src/dev/stm32/fmc.rs). The FMC's clock is gated
+#   by `RCC_AHB3ENR.FMCEN`. No panel on NE1: the F427 board's ST7789V is gone.
+# * **The LTDC** (`st.ltdc`) at 0x40016800, scanning out of `dmabus` on a fixed
+#   pixel clock, and **the DSI Host** (`st.dsi`) at 0x40016C00 feeding the
+#   **OTM8009A** (`orise.otm8009a`). The host shows the panel, not the LTDC.
+# * **The touch controller**, an FT6x06 on I2C1 with `INT` on PJ5.
+#
+# What is still absent: QUADSPI (and the N25Q128A behind it), SAI1 and its
+# CS43L22, CAN, Ethernet, DCMI, the ADCs and the DAC; the panel's reset line
+# (PH7 on the board) drives nothing. The clock tree is the F427 board's
+# 168 MHz configuration, and the PLLSAI that makes the LTDC's clock and the
+# DSI PLL that makes the lane byte clock are not modelled: both rates are
+# fixed below.
+"""
+
+FMC_F469 = """\
+  # -- the FMC and the SDRAM on it -------------------------------------------
+  #
+  # The flexible memory controller, `variant = "f42x"` (RM0386's FMC is the
+  # F42x's): the NOR/PSRAM and NAND banks' registers, and an SDRAM controller
+  # with a part behind it. UM1932 fits a 128-Mbit, 32-bit SDRAM on `SDNE0`:
+  # 16 MiB at 0xC0000000, which firmware initialises — clock enable, PALL,
+  # auto-refresh, load mode register — before anything reads it, and which is
+  # write-protected until `SDCR1.WP` is cleared. `sdram` is its size; 0 fits
+  # none. Nothing is on the NOR/PSRAM bus (`fmcbus`).
+  param fmc-regs   = 0xA0000000
+  param fmc-bank1  = 0x60000000
+  param sdram-base = 0xC0000000
+  param sdram      = 16M
+
+  space fmcbus { width = 28, unassigned = read-as-zeros }
+  object fmc "st.fmc" {
+    variant = "f42x"
+    bus     = "fmcbus"
+    sdram1  = sdram
+  }
+
+  # -- the display: LTDC, DSI Host and the panel ------------------------------
+  #
+  # The LTDC (`st.ltdc`, RM0386's LTDC chapter, the F429's block) composes its
+  # two layers out of `dmabus` — SDRAM, where the frame buffers live on this
+  # board — at its pixel clock. On the part that clock is PLLSAI's R output
+  # divided by `DCKCFGR.PLLSAIDIVR`, which the RCC model computes and drives
+  # nothing with; it is fixed here at 8 MHz x 417 / 80 = 41.7 MHz. `width` and
+  # `height` are the controller's own glass, which on this board nobody looks
+  # at: the picture goes to the DSI Host.
+  #
+  # The DSI Host (`st.dsi`, src/dev/stm32/dsi.rs) carries the LTDC's output —
+  # as a video stream, or a frame at a time in adapted command mode — and the
+  # generic/DCS packets firmware writes, to the panel it names. Its clock
+  # domain is the lane byte clock, fixed at 62.5 MHz (8 MHz x 125 / 16): the
+  # DSI PLL's `NDIV`/`IDF`/`ODF` are stored, not run, and a PLL programmed for
+  # 500 Mbit/s a lane gives exactly that.
+  #
+  # The panel is an **Orise OTM8009A** (`orise.otm8009a`), 480 x 800 of its own
+  # frame memory, declared after the LTDC so that it is the screen a host
+  # shows. A later DISCO revision carries a Novatek NT35510, which answers
+  # `RDID2` with 80h where the OTM8009A answers `RDID1` with 40h: `lcd-id1`,
+  # `lcd-id2` and `lcd-id3` set what the read-ID registers say, so `-p
+  # lcd-id1=0 -p lcd-id2=0x80` is the board a driver takes for an NT35510.
+  param ltdc-off = 0x6800          # APB2 + 0x6800
+  param dsi-off  = 0x6c00          # APB2 + 0x6C00
+  param lcd-id1  = 0x40
+  param lcd-id2  = 0x00
+  param lcd-id3  = 0x00
+
+  object ltdc "st.ltdc" {
+    clock  = hse * 417 / 80
+    space  = dmabus
+    width  = 480
+    height = 800
+  }
+  object dsi "st.dsi" {
+    clock = hse * 125 / 16
+    panel = lcd
+    ltdc  = ltdc
+  }
+  object lcd "orise.otm8009a" {
+    id1 = lcd-id1
+    id2 = lcd-id2
+    id3 = lcd-id3
+  }
+
+"""
+
+EXTRA_MAPS_F469 = """\
+
+  # SDRAM bank 1, SDNE0; the LTDC (its registers end with layer 2's
+  # `L2CLUTWR` at +0x144, the rest of its kilobyte a hole) and the DSI Host
+  # (the host to `TDCCR` at +0x190, the wrapper from `WCFGR` at +0x400 to
+  # `WRPCR` at +0x430).
+  map mem sdram-base size 256M = fmc.sdram1
+  map mem apb2-base + ltdc-off size 0x400 = ltdc
+  map mem apb2-base + dsi-off  size 0x800 = dsi
+"""
+
+EXTRA_DMA_MAPS_F469 = """\
+  # SDRAM, which DMA2D draws into and the LTDC scans out of.
+  map dmabus sdram-base size 256M = fmc.sdram1
+"""
+
+EXTRA_WIRES_F469 = """\
+
+  # The display's interrupts, RM0386's vector table: `LTDC_IRQn` 88,
+  # `LTDC_ER_IRQn` 89, `DSI_IRQn` 92.
+  wire ltdc.irq -> cpu.irq88       # LTDC
+  wire ltdc.err -> cpu.irq89       # LTDC_ER
+  wire dsi.irq  -> cpu.irq92       # DSI
+
+  # Their clocks, and the FMC's: `RCC_APB2ENR.LTDCEN` (26) and `DSIEN` (27),
+  # `RCC_AHB3ENR.FMCEN` (0), and the `RSTR` bits at the same positions.
+  wire rcc.apb2en26  -> ltdc.enable    # LTDCEN
+  wire rcc.apb2rst26 -> ltdc.reset
+  wire rcc.apb2en27  -> dsi.enable     # DSIEN
+  wire rcc.apb2rst27 -> dsi.reset
+  wire rcc.ahb3en0   -> fmc.enable     # FMCEN
+  wire rcc.ahb3rst0  -> fmc.reset
+"""
+
+TOUCH_F469 = """\
+  # -- I2C -------------------------------------------------------------------
+  #
+  # The interrupt pair, and the board's touch controller on `i2cbus`: an
+  # FT6x06-class part (UM1932) reporting the panel's 480 x 800, its two
+  # open-drain nets drawn as machines/stm32f407.machine draws its EEPROM's.
+  # Its address is the part's 0x38 (`touch-address` for a board strapped
+  # otherwise). `INT` is on PJ5, to the port's input and the EXTI mux, pulled
+  # up as the open-drain line is on the board.
+  param touch-address = 0x38
+
+  object touch "focaltech.ft6x06" {
+    clock   = hse / 8
+    address = touch-address
+    width   = 480
+    height  = 800
+  }
+  wire i2c1.ev -> cpu.irq31
+  wire i2c1.er -> cpu.irq32
+  wire i2c1.scl  -> touch.scl
+  wire touch.scl -> i2c1.scl
+  wire i2c1.sda  -> touch.sda
+  wire touch.sda -> i2c1.sda
+  wire touch.int -> gpioj.in5 { pull = "up" }
+  wire touch.int -> syscfg.pj5
+"""
+
+
+def exti_wires():
+    """PH2-PH15 and every pin of ports F, G, I, J and K into SYSCFG's mux:
+    the TFBGA216 bonds them all."""
+    out = []
+    for n in range(2, 16):
+        out.append(f"  wire gpioh.p{n:<2} -> syscfg.ph{n}\n")
+    for port in "fgijk":
+        for n in range(16):
+            out.append(f"  wire gpio{port}.p{n:<2} -> syscfg.p{port}{n}\n")
+    return "".join(out)
+
+
+# (old, new): each `old` must occur exactly once in the derived F427 body.
+EDITS_F469 = [
+    ('machine "stm32f427" {', 'machine "stm32f469" {'),
+    (
+        "  # How much flash the part has: 2 MiB on the -VI suffix, 1 MiB on a -VG\n",
+        "  # How much flash the part has: 2 MiB on the -NI suffix, 1 MiB on an -NG\n",
+    ),
+    (
+        "  param sram1 = 112K\n  param sram2 = 16K\n  param sram3 = 64K\n",
+        "  param sram1 = 160K\n  param sram2 = 32K\n  param sram3 = 128K\n",
+    ),
+    (
+        "  # F427/437/429/439's `0x419` (RM0090's DBGMCU_IDCODE) and `rev-id` is\n",
+        "  # F469/F479's `0x434` (RM0386's DBGMCU_IDCODE) and `rev-id` is\n",
+    ),
+    (
+        '  object dbgmcu "st.dbgmcu" { dev-id = 0x419, rev-id = 0x1000 }\n',
+        '  object dbgmcu "st.dbgmcu" { dev-id = 0x434, rev-id = 0x1000 }\n',
+    ),
+    (
+        "  # remapping it to zero reaches NE1 — the panel, on this board.\n",
+        "  # remapping it to zero reaches NE1, with nothing on it on this board.\n",
+    ),
+    ("    ports        = 8\n", "    ports        = 11\n"),
+    (
+        "  # GPIOH is two lines rather than sixteen: the LQFP100 bonds PH0 and PH1 (the\n"
+        "  # OSC_IN/OSC_OUT pair) and nothing else of port H, so there are no other pins\n"
+        "  # to be an interrupt source.\n",
+        "  # The TFBGA216 bonds all eleven ports, so every pin of every one is here:\n"
+        "  # A to E and PH0/PH1 as on the F427 board, then the rest of H and ports F,\n"
+        "  # G, I, J and K after them.\n",
+    ),
+    (
+        "  wire gpioh.p1  -> syscfg.ph1\n",
+        "  wire gpioh.p1  -> syscfg.ph1\n" + "@EXTI@",
+    ),
+    (
+        "for the\n  # panel to work on the part; here it does not, and nothing checks.\n",
+        "for the\n  # SDRAM to work on the part; here it does not, and nothing checks.\n",
+    ),
+    (
+        "  map mem fmc-bank1 size 256M  = fmc.bank1\n",
+        "  map mem fmc-bank1 size 256M  = fmc.bank1\n" + EXTRA_MAPS_F469,
+    ),
+    (
+        "  # The FMC's bank 1, because a DMA stream feeding the panel's data address\n"
+        "  # is how a driver pushes a frame without the core.\n"
+        "  map dmabus fmc-bank1 size 256M = fmc.bank1\n",
+        "  # The FMC's bank 1, because a DMA stream is how a driver moves a block to\n"
+        "  # or from a device on NE1 without the core.\n"
+        "  map dmabus fmc-bank1 size 256M = fmc.bank1\n" + EXTRA_DMA_MAPS_F469,
+    ),
+    (
+        "  wire fmc.irq -> cpu.irq48       # FMC\n",
+        "  wire fmc.irq -> cpu.irq48       # FMC\n" + EXTRA_WIRES_F469,
+    ),
+]
+
+
+def derive_f469(f427):
+    """The F469 board's text, from the F427 board's."""
+    body = f427[f427.index('machine "stm32f427" {'):]
+    # The FMC section: from its heading to the memory map's.
+    start = "  # -- the FMC and the panel on it ---"
+    if body.count(start) != 1 or body.count(FMC_ANCHOR) != 1:
+        sys.exit("the derived F427 board lost its FMC section")
+    a, b = body.index(start), body.index(FMC_ANCHOR)
+    body = body[:a] + FMC_F469 + body[b:]
+    for old, new in EDITS_F469:
+        n = body.count(old)
+        if n != 1:
+            sys.exit(f"the derived F427 board no longer has exactly one of:\n{old}\n(found {n})")
+        body = body.replace(old, new)
+    body = body.replace("@EXTI@", exti_wires())
+    # The I2C section, which the F427 board leaves with nothing on the bus.
+    i2c = "  # -- I2C ---"
+    serial = "  # -- the rest of the serial blocks, and ports F to K ---"
+    if body.count(i2c) != 1 or body.count(serial) != 1:
+        sys.exit("the derived F427 board lost its I2C section")
+    a, b = body.index(i2c), body.index(serial)
+    body = body[:a] + TOUCH_F469 + "\n" + body[b:]
+    return HEADER_F469 + "\n" + body
+
+
 def main():
     args = sys.argv[1:]
     check = bool(args) and args[0] == "--check"
@@ -631,19 +927,23 @@ def main():
         sys.exit(__doc__)
     with open(f"{args[0]}/stm32f407.machine", encoding="utf-8") as f:
         src = f.read()
-    path = f"{args[0]}/stm32f427.machine"
-    text = derive(src)
-    if check:
-        try:
-            with open(path, encoding="utf-8") as f:
-                on_disk = f.read()
-        except FileNotFoundError:
-            on_disk = None
-        if on_disk != text:
-            sys.exit(f"{path} is not what scripts/gen-stm32f4-machines.py writes")
-        return
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
+    f427 = derive(src)
+    outputs = {
+        f"{args[0]}/stm32f427.machine": f427,
+        f"{args[0]}/stm32f469.machine": derive_f469(f427),
+    }
+    for path, text in outputs.items():
+        if check:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    on_disk = f.read()
+            except FileNotFoundError:
+                on_disk = None
+            if on_disk != text:
+                sys.exit(f"{path} is not what scripts/gen-stm32f4-machines.py writes")
+            continue
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
 
 
 if __name__ == "__main__":

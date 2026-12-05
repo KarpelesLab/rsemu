@@ -193,6 +193,7 @@ full = [
     "bus-pci",
     "bus-spi",
     "bus-i8080",
+    "bus-dsi",
     "bus-usb",
     "dev-usb-ehci",
     "dev-usb-chipidea",
@@ -235,6 +236,7 @@ full = [
     "dev-ak77xx",
     "dev-bu21023",
     "dev-ft6x06",
+    "dev-dsi-panel",
     "dev-rx8581",
     "dev-stc3115",
     "dev-st21nfc",
@@ -281,6 +283,7 @@ full = [
     "dev-stm32-dma",
     "dev-stm32-dma2d",
     "dev-stm32-ltdc",
+    "dev-stm32-dsi",
     "dev-stm32-dmamux",
     "dev-stm32-exti",
     "dev-stm32-firewall",
@@ -306,6 +309,7 @@ full = [
     "dev-stm32-wb-cpu2",
     "machine-stm32f407",
     "machine-stm32f427",
+    "machine-stm32f469",
     "machine-stm32u575",
     "machine-stm32u585",
     "machine-stm32u585-tz",
@@ -895,6 +899,19 @@ bus-spi = []
 # emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
 # dependencies.
 bus-i8080 = []
+
+# MIPI DSI at the transaction level (src/bus/dsi): the seam between a DSI host
+# controller and the panel controller on its link. A peripheral implements
+# `DsiPeripheral` -- a packet in (virtual channel, data type, payload), a read
+# response out, a video-mode feed of a display controller's pixels -- and
+# publishes it for the host to name; a display controller publishes its output
+# as a `PixelSource`. The DSI data types and the DCS command numbers, the
+# 16/18/24-bit pixel packings and their quantisation. No D-PHY: lanes, escape
+# mode and bus turnaround are invisible to a guest. Written from ST RM0386's
+# DSI Host chapter and the OTM8009A/NT35510 datasheets' restatement of MIPI
+# DSI/DCS; no emulator or driver source was consulted (ROADMAP.md S1).
+# `no_std + alloc`, no dependencies.
+bus-dsi = []
 
 # The USB bus (src/bus/usb): the fabric, the device seam, descriptors and the
 # default control pipe. **Controller-agnostic**, which is the whole point
@@ -1790,6 +1807,21 @@ dev-bu21023 = ["bus-i2c"]
 # no dependencies beyond the I2C bus.
 dev-ft6x06 = ["bus-i2c"]
 
+# MIPI DSI panel controllers (src/dev/dsipanel.rs): the Orise OTM8009A
+# (`orise.otm8009a`) and the Novatek NT35510 (`novatek.nt35510`), the 480x800
+# TFT drivers of the STM32F469I-DISCO's display module, on a `bus-dsi` link.
+# The DCS command set -- sleep, display on/off, inversion, CASET/PASET windowed
+# RAMWR/RAMWRC into their own frame memory, MADCTL's rotations and BGR, COLMOD
+# at 16/18/24 bits, TEON, brightness and CABC stored -- the manufacturer
+# registers (the OTM8009A's address shift, the NT35510's F0h pages) stored and
+# read back, the read-ID registers drivers use to tell the two apart, the
+# maximum return packet size, and video mode, where the glass shows the host's
+# stream. Presents the device-owned framebuffer seam, so a host shows the
+# panel. From the datasheets' DCS numbering and ST's BSD-3-Clause component
+# drivers' constants; no emulator source was consulted (ROADMAP.md S1).
+# `no_std + alloc`, no dependencies.
+dev-dsi-panel = ["bus-dsi"]
+
 # An Epson RX-8581 real-time clock on I2C (src/dev/rx8581.rs, `epson.rx8581`):
 # the BCD calendar counting on its own 32.768 kHz crystal from a `time`
 # property, flags and the STOP bit; alarm and timer are storage. The navi's
@@ -2506,6 +2538,22 @@ dev-stm32-dma2d = []
 # (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-ltdc = []
 
+# The STM32 DSI Host (src/dev/stm32/dsi.rs), class `st.dsi`: the MIPI DSI
+# controller and wrapper of the STM32F469/F479 (RM0386, DSI Host chapter), at
+# the transaction level of `bus-dsi`. The generic interface -- `GHCR`/`GPDR`,
+# short and long generic and DCS writes and reads, the read FIFO, `GPSR` --
+# toward the panel the machine file names (`panel = lcd`); video mode, which
+# hands the panel the LTDC's output as a stream; adapted command mode, where
+# `WCR.LTDCEN` sends one frame of the LTDC (`ltdc = ltdc`) as DCS memory
+# writes in the time the lanes take and raises the end-of-refresh flag; the
+# TE report; the regulator and the D-PHY PLL with their ready and lock flags
+# as scheduler events on the lane byte clock; one `irq` output and the RCC
+# gate pins. No D-PHY timing, low-power transmission or ULPS. Written from
+# RM0386 and CMSIS `stm32f469xx.h` (Apache-2.0); no emulator, driver or HAL
+# source was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no
+# dependencies.
+dev-stm32-dsi = ["bus-dsi"]
+
 # The STM32 DMAMUX (src/dev/stm32/dmamux.rs), class `st.dmamux`: the request
 # multiplexer that the L4+/G0/G4/WB/H7/L5/U5 put between their peripherals and
 # their DMA controllers. On an F4 the request matrix is fixed in silicon --
@@ -3097,6 +3145,21 @@ machine-stm32f427 = [
     # The FMC, `variant = "f42x"`, and the panel on its first chip select.
     "dev-stm32-fmc",
     "dev-st77xx",
+]
+
+# The STM32F469 board (machines/stm32f469.machine plus the classes it names):
+# an STM32F469NIH6 on an STM32F469I-DISCO -- the board Specter DIY is built on
+# -- derived from the F427 board by scripts/gen-stm32f4-machines.py. What it
+# adds: IDCODE 0x434, 160 + 32 + 128 KiB of SRAM, every port of the TFBGA216
+# on the EXTI mux, 16 MiB of SDRAM on the FMC's SDNE0, the LTDC scanning out
+# of it, the DSI Host carrying its frames to an Orise OTM8009A 480x800 panel,
+# and an FT6x06 touch controller on I2C1. Adds no dependencies.
+machine-stm32f469 = [
+    "machine-stm32f427",
+    "dev-stm32-ltdc",
+    "dev-stm32-dsi",
+    "dev-dsi-panel",
+    "dev-ft6x06",
 ]
 
 # The STM32U575 board (machines/stm32u575.machine plus the classes it names):

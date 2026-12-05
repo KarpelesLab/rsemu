@@ -433,6 +433,19 @@ to the address with A16 set; the panel publishes a `bus::i8080` port that the
 board maps behind the chip select, and every FMC cycle becomes one write or
 read strobe. `rsemu run stm32f427 --media firmware=app.bin` shows the picture.
 
+`stm32f469` grows it once more, into the **STM32F469NIH6** of an
+STM32F469I-DISCO, the board Specter DIY runs on, and is derived from the F427
+board by the same script. It reads IDCODE `0x434`, has 320 KiB of SRAM, bonds
+all eleven GPIO ports to the EXTI mux, and fits **16 MiB of SDRAM** on the
+FMC's `SDNE0` at `0xC0000000`. Its screen is a **MIPI DSI panel**: DMA2D draws
+into SDRAM, the LTDC composes the frame, and the **DSI Host** (`st.dsi`)
+carries it — streamed in video mode, or a frame per `WCR.LTDCEN` in adapted
+command mode — to an **Orise OTM8009A** (`orise.otm8009a`), which keeps the
+picture in its own frame memory and answers the generic/DCS packets the
+firmware sends, read-ID included. A later board revision's Novatek NT35510 is
+`-p lcd-id1=0 -p lcd-id2=0x80`, and `novatek.nt35510` is a class of its own.
+An FT6x06 touch controller sits on I2C1 with its interrupt on PJ5.
+
 `stm32u575` and `stm32u585` are its Armv8-M successors: an **STM32U575** (the
 NUCLEO-U575ZI-Q's part) and an **STM32U585** (the B-U585I-IOT02A's, which adds a
 HASH unit), each a Cortex-M33 with TrustZone left off as the factory ships it.

@@ -559,6 +559,21 @@ pub static STM32F427: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32f427.machine"),
 };
 
+/// An STM32F469NIH6 on an STM32F469I-DISCO: the F427 board grown into an
+/// F469 — IDCODE 0x434, 320 KiB of SRAM, 16 MiB of SDRAM on the FMC — with
+/// the LTDC and the DSI Host driving an Orise OTM8009A 480x800 panel, and an
+/// FT6x06 touch controller. Derived from `stm32f427` by
+/// `scripts/gen-stm32f4-machines.py`. The `firmware` slot takes the flash
+/// image.
+#[cfg(feature = "machine-stm32f469")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32f469")))]
+pub static STM32F469: CatalogEntry = CatalogEntry {
+    name: "stm32f469",
+    summary: "STM32F469NIH6 (STM32F469I-DISCO): Cortex-M4F at 168 MHz, 2 MiB flash, 320 + 64 KiB SRAM, 16 MiB SDRAM, LTDC + DSI Host to an OTM8009A 480x800 panel",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32f469.machine"),
+};
+
 /// An STM32U575ZIT6Q microcontroller, when this build has a Cortex-M33.
 ///
 /// The NUCLEO-U575ZI-Q's part, with TrustZone off: a Cortex-M33 that boots
@@ -1312,6 +1327,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32F407);
     #[cfg(feature = "machine-stm32f427")]
     out.push(&STM32F427);
+    #[cfg(feature = "machine-stm32f469")]
+    out.push(&STM32F469);
     #[cfg(feature = "machine-stm32u575")]
     out.push(&STM32U575);
     #[cfg(feature = "machine-stm32u585")]
@@ -1598,6 +1615,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::bu21023::register(&mut reg)?;
     #[cfg(feature = "dev-ft6x06")]
     crate::dev::ft6x06::register(&mut reg)?;
+    #[cfg(feature = "dev-dsi-panel")]
+    crate::dev::dsipanel::register(&mut reg)?;
     #[cfg(feature = "dev-rx8581")]
     crate::dev::rx8581::register(&mut reg)?;
     #[cfg(feature = "dev-stc3115")]
@@ -1826,6 +1845,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::bu21023::bind(&mut b)?;
     #[cfg(feature = "dev-ft6x06")]
     crate::dev::ft6x06::bind(&mut b)?;
+    #[cfg(feature = "dev-dsi-panel")]
+    crate::dev::dsipanel::bind(&mut b)?;
     #[cfg(feature = "dev-rx8581")]
     crate::dev::rx8581::bind(&mut b)?;
     #[cfg(feature = "dev-stc3115")]
@@ -2073,6 +2094,10 @@ pub fn classes() -> ClassTable {
     table.insert(crate::dev::bu21023::schema());
     #[cfg(feature = "dev-ft6x06")]
     table.insert(crate::dev::ft6x06::schema());
+    #[cfg(feature = "dev-dsi-panel")]
+    for schema in crate::dev::dsipanel::schemas() {
+        table.insert(schema);
+    }
     #[cfg(feature = "dev-rx8581")]
     table.insert(crate::dev::rx8581::schema());
     #[cfg(feature = "dev-stc3115")]
@@ -3206,6 +3231,14 @@ mod tests {
             #[cfg(feature = "machine-stm32f427")]
             ("stm32f427", "firmware") => &[
                 0x00, 0x00, 0x03, 0x20, // SP = 0x20030000, the top of SRAM3
+                0x09, 0x00, 0x00, 0x00, // PC = 0x00000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            // The F469's SRAM3 tops out at 0x20050000.
+            // `tests/stm32f469_board.rs` has the programs that do something.
+            #[cfg(feature = "machine-stm32f469")]
+            ("stm32f469", "firmware") => &[
+                0x00, 0x00, 0x05, 0x20, // SP = 0x20050000, the top of SRAM3
                 0x09, 0x00, 0x00, 0x00, // PC = 0x00000008 | 1
                 0xfe, 0xe7, // b .
             ],

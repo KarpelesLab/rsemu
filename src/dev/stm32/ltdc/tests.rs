@@ -716,3 +716,33 @@ fn the_class_is_registrable_and_agrees_with_its_schema() {
     let built = (LTDC_PANEL.construct)(&Props::new()).unwrap();
     assert_eq!(built.panel.geometry(), (480, 272));
 }
+
+#[cfg(feature = "bus-dsi")]
+#[test]
+fn the_pixel_source_is_the_active_area_whatever_the_glass() {
+    use crate::bus::dsi::SourcePort;
+    use crate::core::device::{Export, ExportId};
+    // A glass narrower than the active area: the panel seam crops, the DSI
+    // output does not.
+    let rig = Rig::new(2, 2);
+    let Some(Export::Opaque(handle)) = Device::export(&rig.dev, ExportId::PIXEL_SOURCE) else {
+        panic!("an LTDC publishes its output");
+    };
+    let source = Arc::clone(&handle.downcast::<SourcePort>().unwrap().0);
+    assert_eq!(source.active_size(), (0, 0), "not running");
+    rig.timings(8, 4);
+    rgb565_gradient(&rig, FB1);
+    rig.layer(L1, FB1, PF_RGB565, 8, 4);
+    rig.poke(SRCR, SRCR_IMR);
+    rig.poke(GCR, GCR_LTDCEN);
+    assert_eq!(source.active_size(), (8, 4));
+    let mut line = vec![[0u8; 3]; 8];
+    source.read_line(3, &mut line);
+    let mut glass = vec![[0u8; 3]; 8];
+    Panel::read_row(&rig.dev, 1, &mut glass);
+    assert_eq!(glass[2..], [[0; 3]; 6], "the glass is two wide");
+    let mut wide = vec![[0u8; 3]; 8];
+    compose(&rig.dev.shared, 8, 4, 3, &mut wide);
+    assert_eq!(line, wide);
+    assert_ne!(line[7], [0; 3], "the last column is there");
+}
