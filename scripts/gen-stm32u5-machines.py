@@ -42,11 +42,15 @@ PARTS = {
 # (Table 5) or not securable, and is mapped straight at both aliases.
 GTZC1_GATED = {
     "tim2", "tim3", "tim4", "tim5", "tim6", "tim7", "wwdg", "iwdg",
-    "usart2", "usart3", "uart4", "uart5", "tim1", "tim8", "usart1",
-    "tim15", "tim16", "tim17", "crc", "icache", "dcache1", "hash", "rng",
-    "fmc", "dma2d",
+    "usart2", "usart3", "uart4", "uart5", "i2c1", "i2c2", "i2c4", "tim1",
+    "tim8", "usart1", "tim15", "tim16", "tim17", "crc", "icache", "dcache1",
+    "otgfs", "hash", "rng", "fmc", "dma2d",
 }
-GTZC2_GATED = {"lpuart1"}
+GTZC2_GATED = {"lpuart1", "i2c3"}
+
+# The gate a GTZC names differently from the object behind it: GTZC's
+# `otg` port (`GTZC_CFGR3_OTG_Pos`) is the `otgfs` object.
+GATE_NAME = {"otgfs": "otg"}
 
 PORTS = "abcdefghi"
 
@@ -317,6 +321,19 @@ def body(name, p):
     w("  # The RNG runs on HSI48. Its numbers come from `seed`, not from the host:")
     w("  # docs/platforms/stm32f407.md has why.")
     w("  object rng  \"st.rng\"  { clock = hse * 3, seed = seed, variant = \"u5\" }")
+    w("")
+    w("  # I2C1-I2C4 (RM0456 §65): the v2 block with the U5's AUTOCR and its")
+    w("  # control-event DMA request. Each drives a named transactional bus,")
+    w("  # `i2c1`..`i2c4`, which a board fragment puts its parts on: a touch")
+    w("  # controller, a secure element. The kernel clock is PCLK, the RCC")
+    w("  # default (CCIPR1/CCIPR3 `I2CxSEL = 00`).")
+    for n, clk in (("i2c1", "pclk1"), ("i2c2", "pclk1"), ("i2c3", "pclk3"), ("i2c4", "pclk1")):
+        w(f"  object {n} \"st.i2c-v2\" {{ clock = {clk}, variant = \"u5\", link = \"transactional\", bus = \"{n}\" }}")
+    w("")
+    w("  # USB OTG_FS (RM0456 §72): the DWC2 core in the U5's revision -- twelve")
+    w("  # host channels, six endpoints, 1.25 KiB of FIFO, CID 0x3000 -- on the")
+    w("  # named bus `usb`, its 48 MHz a fixed domain (HSI48, hse * 3).")
+    w("  object otgfs \"usb.dwc2\" { clock = hse * 3, bus = \"usb\", variant = \"u5\" }")
     if p["hash"]:
         w("  object hash \"st.hash\" { variant = \"u5\" }")
     w("  # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same")
@@ -342,8 +359,8 @@ def body(name, p):
         w("  object gtzc1 \"st.gtzc\" {")
         w("    variant = \"u5-gtzc1\", tzen = true")
         line = "   "
-        for n in g1 + ["sram1", "sram2", "sram3"]:
-            item = f" {n} = {n},"
+        for n in sorted(g1, key=lambda n: GATE_NAME.get(n, n)) + ["sram1", "sram2", "sram3"]:
+            item = f" {GATE_NAME.get(n, n)} = {n},"
             if len(line) + len(item) > 76:
                 w(line.rstrip(","))
                 line = "   "
@@ -394,6 +411,9 @@ def body(name, p):
         ("apb1-base + 0x4800", "0x34", "usart3"),
         ("apb1-base + 0x4c00", "0x34", "uart4"),
         ("apb1-base + 0x5000", "0x34", "uart5"),
+        ("apb1-base + 0x5400", "0x30", "i2c1"),
+        ("apb1-base + 0x5800", "0x30", "i2c2"),
+        ("apb1-base + 0x8400", "0x30", "i2c4"),
         ("apb2-base + 0x2c00", "0x3e4", "tim1"),
         ("apb2-base + 0x3400", "0x3e4", "tim8"),
         ("apb2-base + 0x3800", "0x34", "usart1"),
@@ -412,10 +432,12 @@ def body(name, p):
         maps.append((f"ahb2-base + 0x{i * 0x400:04x}", "0x34", f"gpio{c}"))
     if p["hash"]:
         maps.append(("ahb2-base + 0xa0400", "0x330", "hash"))
+    maps.append(("ahb2-base + 0x20000", "256K", "otgfs"))
     maps.append(("ahb2-base + 0xb0400", "0x120", "fmc"))
     maps += [
         ("ahb2-base + 0xa0800", "0x14", "rng"),
         ("apb3-base + 0x2400", "0x34", "lpuart1"),
+        ("apb3-base + 0x2800", "0x30", "i2c3"),
         ("ahb3-base + 0x0800", "0x98", "pwr"),
         ("ahb3-base + 0x0c00", "0x118", "rcc"),
         ("ahb3-base + 0x2000", "0x88", "exti"),
@@ -434,9 +456,9 @@ def body(name, p):
             continue
         target = dev
         if dev in GTZC1_GATED:
-            target = f"gtzc1.{dev}"
+            target = f"gtzc1.{GATE_NAME.get(dev, dev)}"
         elif dev in GTZC2_GATED:
-            target = f"gtzc2.{dev}"
+            target = f"gtzc2.{GATE_NAME.get(dev, dev)}"
         w(f"  map mem {base:<33} size {size:<6} = {target}")
         # DBGMCU is beside the PPB, which has no Secure alias.
         if dev != "dbgmcu":
@@ -469,6 +491,15 @@ def body(name, p):
         ("tim8.irq-up", 52, "TIM8_UP"),
         ("tim8.irq-trg", 53, "TIM8_TRG_COM"),
         ("tim8.irq-cc", 54, "TIM8_CC"),
+        ("i2c1.ev", 55, "I2C1_EV"),
+        ("i2c1.er", 56, "I2C1_ER"),
+        ("i2c2.ev", 57, "I2C2_EV"),
+        ("i2c2.er", 58, "I2C2_ER"),
+        ("i2c3.ev", 88, "I2C3_EV"),
+        ("i2c3.er", 89, "I2C3_ER"),
+        ("i2c4.er", 100, "I2C4_ER"),
+        ("i2c4.ev", 101, "I2C4_EV"),
+        ("otgfs.irq", 73, "OTG_FS"),
         ("usart1.irq", 61, "USART1"),
         ("usart2.irq", 62, "USART2"),
         ("usart3.irq", 63, "USART3"),
@@ -500,6 +531,43 @@ def body(name, p):
     w("    wire exti.irq${n} -> cpu.irq${n + 11}")
     w("  }")
     w("")
+    w("  # ---------------------------------------------------------------------")
+    w("  # GPDMA1's request lines: RM0456 Table 137, `CxTR2.REQSEL` n -> req<n>.")
+    w("  # Each is a level the peripheral holds while it wants service.")
+    w("  # ---------------------------------------------------------------------")
+    reqs = [("tim6.dma-up", 4, "tim6_upd"), ("tim7.dma-up", 5, "tim7_upd")]
+    for i, n in enumerate(("i2c1", "i2c2", "i2c3", "i2c4")):
+        reqs += [
+            (f"{n}.rx-drq", 12 + 3 * i, f"{n}_rx"),
+            (f"{n}.tx-drq", 13 + 3 * i, f"{n}_tx"),
+            (f"{n}.evc-drq", 14 + 3 * i, f"{n}_evc"),
+        ]
+    for i, n in enumerate(("usart1", "usart2", "usart3", "uart4", "uart5", "lpuart1")):
+        reqs += [(f"{n}.dma-rx", 24 + 2 * i, f"{n}_rx"), (f"{n}.dma-tx", 25 + 2 * i, f"{n}_tx")]
+    # TIMx_COM has a request of its own on the part (48, 55, 81); st.tim
+    # folds commutation into its trigger and drives no `dma-com`.
+    for tim, first, chans, extra in (
+        ("tim1", 42, 4, (("dma-up", "upd"), ("dma-trg", "trg"))),
+        ("tim8", 49, 4, (("dma-up", "upd"), ("dma-trg", "trg"))),
+        ("tim2", 56, 4, (("dma-up", "upd"),)),
+        ("tim3", 61, 4, (("dma-up", "upd"), ("dma-trg", "trg"))),
+        ("tim4", 67, 4, (("dma-up", "upd"),)),
+        ("tim5", 72, 4, (("dma-up", "upd"), ("dma-trg", "trg"))),
+        ("tim15", 78, 1, (("dma-up", "upd"), ("dma-trg", "trg"))),
+        ("tim16", 82, 1, (("dma-up", "upd"),)),
+        ("tim17", 84, 1, (("dma-up", "upd"),)),
+    ):
+        k = first
+        for c in range(1, chans + 1):
+            reqs.append((f"{tim}.dma-ch{c}", k, f"{tim}_cc{c}"))
+            k += 1
+        for pin, label in extra:
+            reqs.append((f"{tim}.{pin}", k, f"{tim}_{label}"))
+            k += 1
+    reqs.sort(key=lambda t: t[1])
+    for src, n, label in reqs:
+        w(f"  wire {src:<16} -> gpdma1.req{n:<3} # {label}_dma")
+    w("")
     w("  # Every pin of every port into the EXTI mux; EXTICR picks one per line.")
     for c in PORTS:
         w(f"  for n in 0..16 {{ wire gpio{c}.p${{n}} -> exti.p{c}${{n}} }}")
@@ -513,6 +581,7 @@ def body(name, p):
     gates += [("ahb2", i, f"gpio{c}") for i, c in enumerate(PORTS)]
     if p["hash"]:
         gates.append(("ahb2", 17, "hash"))
+    gates.append(("ahb2", 14, "otgfs"))
     gates.append(("ahb2", 18, "rng"))
     gates += [("apb1", i, f"tim{i + 2}") for i in range(6)]
     gates += [
@@ -520,6 +589,9 @@ def body(name, p):
         ("apb1", 18, "usart3"),
         ("apb1", 19, "uart4"),
         ("apb1", 20, "uart5"),
+        ("apb1", 21, "i2c1"),
+        ("apb1", 22, "i2c2"),
+        ("apb1b", 1, "i2c4"),
         ("apb2", 11, "tim1"),
         ("apb2", 13, "tim8"),
         ("apb2", 14, "usart1"),
@@ -527,6 +599,7 @@ def body(name, p):
         ("apb2", 17, "tim16"),
         ("apb2", 18, "tim17"),
         ("apb3", 6, "lpuart1"),
+        ("apb3", 7, "i2c3"),
         ("ahb2b", 0, "fmc"),
     ]
     for bus, bit, dev in gates:

@@ -170,6 +170,21 @@ machine "stm32u585" {
   # The RNG runs on HSI48. Its numbers come from `seed`, not from the host:
   # docs/platforms/stm32f407.md has why.
   object rng  "st.rng"  { clock = hse * 3, seed = seed, variant = "u5" }
+
+  # I2C1-I2C4 (RM0456 §65): the v2 block with the U5's AUTOCR and its
+  # control-event DMA request. Each drives a named transactional bus,
+  # `i2c1`..`i2c4`, which a board fragment puts its parts on: a touch
+  # controller, a secure element. The kernel clock is PCLK, the RCC
+  # default (CCIPR1/CCIPR3 `I2CxSEL = 00`).
+  object i2c1 "st.i2c-v2" { clock = pclk1, variant = "u5", link = "transactional", bus = "i2c1" }
+  object i2c2 "st.i2c-v2" { clock = pclk1, variant = "u5", link = "transactional", bus = "i2c2" }
+  object i2c3 "st.i2c-v2" { clock = pclk3, variant = "u5", link = "transactional", bus = "i2c3" }
+  object i2c4 "st.i2c-v2" { clock = pclk1, variant = "u5", link = "transactional", bus = "i2c4" }
+
+  # USB OTG_FS (RM0456 §72): the DWC2 core in the U5's revision -- twelve
+  # host channels, six endpoints, 1.25 KiB of FIFO, CID 0x3000 -- on the
+  # named bus `usb`, its 48 MHz a fixed domain (HSI48, hse * 3).
+  object otgfs "usb.dwc2" { clock = hse * 3, bus = "usb", variant = "u5" }
   object hash "st.hash" { variant = "u5" }
   # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same
   # bus as the core.
@@ -206,6 +221,9 @@ machine "stm32u585" {
   map mem apb1-base + 0x4800   size 0x34  = usart3
   map mem apb1-base + 0x4c00   size 0x34  = uart4
   map mem apb1-base + 0x5000   size 0x34  = uart5
+  map mem apb1-base + 0x5400   size 0x30  = i2c1
+  map mem apb1-base + 0x5800   size 0x30  = i2c2
+  map mem apb1-base + 0x8400   size 0x30  = i2c4
   map mem apb2-base + 0x2c00   size 0x3e4 = tim1
   map mem apb2-base + 0x3400   size 0x3e4 = tim8
   map mem apb2-base + 0x3800   size 0x34  = usart1
@@ -229,10 +247,12 @@ machine "stm32u585" {
   map mem ahb2-base + 0x1c00   size 0x34  = gpioh
   map mem ahb2-base + 0x2000   size 0x34  = gpioi
   map mem ahb2-base + 0xa0400  size 0x330 = hash
+  map mem ahb2-base + 0x20000  size 256K  = otgfs
   map mem ahb2-base + 0xb0400  size 0x120 = fmc
   map mem 0x60000000           size 256M  = fmc.bank1   # NE1-NE4
   map mem ahb2-base + 0xa0800  size 0x14  = rng
   map mem apb3-base + 0x2400   size 0x34  = lpuart1
+  map mem apb3-base + 0x2800   size 0x30  = i2c3
   map mem ahb3-base + 0x0800   size 0x98  = pwr
   map mem ahb3-base + 0x0c00   size 0x118 = rcc
   map mem ahb3-base + 0x2000   size 0x88  = exti
@@ -265,6 +285,10 @@ machine "stm32u585" {
   wire tim8.irq-up   -> cpu.irq52   # TIM8_UP
   wire tim8.irq-trg  -> cpu.irq53   # TIM8_TRG_COM
   wire tim8.irq-cc   -> cpu.irq54   # TIM8_CC
+  wire i2c1.ev       -> cpu.irq55   # I2C1_EV
+  wire i2c1.er       -> cpu.irq56   # I2C1_ER
+  wire i2c2.ev       -> cpu.irq57   # I2C2_EV
+  wire i2c2.er       -> cpu.irq58   # I2C2_ER
   wire usart1.irq    -> cpu.irq61   # USART1
   wire usart2.irq    -> cpu.irq62   # USART2
   wire usart3.irq    -> cpu.irq63   # USART3
@@ -274,6 +298,7 @@ machine "stm32u585" {
   wire tim15.irq     -> cpu.irq69   # TIM15
   wire tim16.irq     -> cpu.irq70   # TIM16
   wire tim17.irq     -> cpu.irq71   # TIM17
+  wire otgfs.irq     -> cpu.irq73   # OTG_FS
   wire fmc.irq       -> cpu.irq75   # FMC
   wire gpdma1.irq8   -> cpu.irq80   # GPDMA1_Channel8
   wire gpdma1.irq9   -> cpu.irq81   # GPDMA1_Channel9
@@ -283,8 +308,12 @@ machine "stm32u585" {
   wire gpdma1.irq13  -> cpu.irq85   # GPDMA1_Channel13
   wire gpdma1.irq14  -> cpu.irq86   # GPDMA1_Channel14
   wire gpdma1.irq15  -> cpu.irq87   # GPDMA1_Channel15
+  wire i2c3.ev       -> cpu.irq88   # I2C3_EV
+  wire i2c3.er       -> cpu.irq89   # I2C3_ER
   wire rng.irq       -> cpu.irq94   # RNG
   wire hash.irq      -> cpu.irq96   # HASH
+  wire i2c4.er       -> cpu.irq100  # I2C4_ER
+  wire i2c4.ev       -> cpu.irq101  # I2C4_EV
   wire icache.irq    -> cpu.irq107  # ICACHE
   wire dcache1.irq   -> cpu.irq111  # DCACHE1
   wire dma2d.irq     -> cpu.irq118  # DMA2D
@@ -292,6 +321,78 @@ machine "stm32u585" {
   for n in 0..16 {
     wire exti.irq${n} -> cpu.irq${n + 11}
   }
+
+  # ---------------------------------------------------------------------
+  # GPDMA1's request lines: RM0456 Table 137, `CxTR2.REQSEL` n -> req<n>.
+  # Each is a level the peripheral holds while it wants service.
+  # ---------------------------------------------------------------------
+  wire tim6.dma-up      -> gpdma1.req4   # tim6_upd_dma
+  wire tim7.dma-up      -> gpdma1.req5   # tim7_upd_dma
+  wire i2c1.rx-drq      -> gpdma1.req12  # i2c1_rx_dma
+  wire i2c1.tx-drq      -> gpdma1.req13  # i2c1_tx_dma
+  wire i2c1.evc-drq     -> gpdma1.req14  # i2c1_evc_dma
+  wire i2c2.rx-drq      -> gpdma1.req15  # i2c2_rx_dma
+  wire i2c2.tx-drq      -> gpdma1.req16  # i2c2_tx_dma
+  wire i2c2.evc-drq     -> gpdma1.req17  # i2c2_evc_dma
+  wire i2c3.rx-drq      -> gpdma1.req18  # i2c3_rx_dma
+  wire i2c3.tx-drq      -> gpdma1.req19  # i2c3_tx_dma
+  wire i2c3.evc-drq     -> gpdma1.req20  # i2c3_evc_dma
+  wire i2c4.rx-drq      -> gpdma1.req21  # i2c4_rx_dma
+  wire i2c4.tx-drq      -> gpdma1.req22  # i2c4_tx_dma
+  wire i2c4.evc-drq     -> gpdma1.req23  # i2c4_evc_dma
+  wire usart1.dma-rx    -> gpdma1.req24  # usart1_rx_dma
+  wire usart1.dma-tx    -> gpdma1.req25  # usart1_tx_dma
+  wire usart2.dma-rx    -> gpdma1.req26  # usart2_rx_dma
+  wire usart2.dma-tx    -> gpdma1.req27  # usart2_tx_dma
+  wire usart3.dma-rx    -> gpdma1.req28  # usart3_rx_dma
+  wire usart3.dma-tx    -> gpdma1.req29  # usart3_tx_dma
+  wire uart4.dma-rx     -> gpdma1.req30  # uart4_rx_dma
+  wire uart4.dma-tx     -> gpdma1.req31  # uart4_tx_dma
+  wire uart5.dma-rx     -> gpdma1.req32  # uart5_rx_dma
+  wire uart5.dma-tx     -> gpdma1.req33  # uart5_tx_dma
+  wire lpuart1.dma-rx   -> gpdma1.req34  # lpuart1_rx_dma
+  wire lpuart1.dma-tx   -> gpdma1.req35  # lpuart1_tx_dma
+  wire tim1.dma-ch1     -> gpdma1.req42  # tim1_cc1_dma
+  wire tim1.dma-ch2     -> gpdma1.req43  # tim1_cc2_dma
+  wire tim1.dma-ch3     -> gpdma1.req44  # tim1_cc3_dma
+  wire tim1.dma-ch4     -> gpdma1.req45  # tim1_cc4_dma
+  wire tim1.dma-up      -> gpdma1.req46  # tim1_upd_dma
+  wire tim1.dma-trg     -> gpdma1.req47  # tim1_trg_dma
+  wire tim8.dma-ch1     -> gpdma1.req49  # tim8_cc1_dma
+  wire tim8.dma-ch2     -> gpdma1.req50  # tim8_cc2_dma
+  wire tim8.dma-ch3     -> gpdma1.req51  # tim8_cc3_dma
+  wire tim8.dma-ch4     -> gpdma1.req52  # tim8_cc4_dma
+  wire tim8.dma-up      -> gpdma1.req53  # tim8_upd_dma
+  wire tim8.dma-trg     -> gpdma1.req54  # tim8_trg_dma
+  wire tim2.dma-ch1     -> gpdma1.req56  # tim2_cc1_dma
+  wire tim2.dma-ch2     -> gpdma1.req57  # tim2_cc2_dma
+  wire tim2.dma-ch3     -> gpdma1.req58  # tim2_cc3_dma
+  wire tim2.dma-ch4     -> gpdma1.req59  # tim2_cc4_dma
+  wire tim2.dma-up      -> gpdma1.req60  # tim2_upd_dma
+  wire tim3.dma-ch1     -> gpdma1.req61  # tim3_cc1_dma
+  wire tim3.dma-ch2     -> gpdma1.req62  # tim3_cc2_dma
+  wire tim3.dma-ch3     -> gpdma1.req63  # tim3_cc3_dma
+  wire tim3.dma-ch4     -> gpdma1.req64  # tim3_cc4_dma
+  wire tim3.dma-up      -> gpdma1.req65  # tim3_upd_dma
+  wire tim3.dma-trg     -> gpdma1.req66  # tim3_trg_dma
+  wire tim4.dma-ch1     -> gpdma1.req67  # tim4_cc1_dma
+  wire tim4.dma-ch2     -> gpdma1.req68  # tim4_cc2_dma
+  wire tim4.dma-ch3     -> gpdma1.req69  # tim4_cc3_dma
+  wire tim4.dma-ch4     -> gpdma1.req70  # tim4_cc4_dma
+  wire tim4.dma-up      -> gpdma1.req71  # tim4_upd_dma
+  wire tim5.dma-ch1     -> gpdma1.req72  # tim5_cc1_dma
+  wire tim5.dma-ch2     -> gpdma1.req73  # tim5_cc2_dma
+  wire tim5.dma-ch3     -> gpdma1.req74  # tim5_cc3_dma
+  wire tim5.dma-ch4     -> gpdma1.req75  # tim5_cc4_dma
+  wire tim5.dma-up      -> gpdma1.req76  # tim5_upd_dma
+  wire tim5.dma-trg     -> gpdma1.req77  # tim5_trg_dma
+  wire tim15.dma-ch1    -> gpdma1.req78  # tim15_cc1_dma
+  wire tim15.dma-up     -> gpdma1.req79  # tim15_upd_dma
+  wire tim15.dma-trg    -> gpdma1.req80  # tim15_trg_dma
+  wire tim16.dma-ch1    -> gpdma1.req82  # tim16_cc1_dma
+  wire tim16.dma-up     -> gpdma1.req83  # tim16_upd_dma
+  wire tim17.dma-ch1    -> gpdma1.req84  # tim17_cc1_dma
+  wire tim17.dma-up     -> gpdma1.req85  # tim17_upd_dma
 
   # Every pin of every port into the EXTI mux; EXTICR picks one per line.
   for n in 0..16 { wire gpioa.p${n} -> exti.pa${n} }
@@ -336,6 +437,8 @@ machine "stm32u585" {
   wire rcc.ahb2rst8  -> gpioi.reset
   wire rcc.ahb2en17 -> hash.enable
   wire rcc.ahb2rst17 -> hash.reset
+  wire rcc.ahb2en14 -> otgfs.enable
+  wire rcc.ahb2rst14 -> otgfs.reset
   wire rcc.ahb2en18 -> rng.enable
   wire rcc.ahb2rst18 -> rng.reset
   wire rcc.apb1en0  -> tim2.enable
@@ -358,6 +461,12 @@ machine "stm32u585" {
   wire rcc.apb1rst19 -> uart4.reset
   wire rcc.apb1en20 -> uart5.enable
   wire rcc.apb1rst20 -> uart5.reset
+  wire rcc.apb1en21 -> i2c1.enable
+  wire rcc.apb1rst21 -> i2c1.reset
+  wire rcc.apb1en22 -> i2c2.enable
+  wire rcc.apb1rst22 -> i2c2.reset
+  wire rcc.apb1enb1  -> i2c4.enable
+  wire rcc.apb1rstb1  -> i2c4.reset
   wire rcc.apb2en11 -> tim1.enable
   wire rcc.apb2rst11 -> tim1.reset
   wire rcc.apb2en13 -> tim8.enable
@@ -372,6 +481,8 @@ machine "stm32u585" {
   wire rcc.apb2rst18 -> tim17.reset
   wire rcc.apb3en6  -> lpuart1.enable
   wire rcc.apb3rst6  -> lpuart1.reset
+  wire rcc.apb3en7  -> i2c3.enable
+  wire rcc.apb3rst7  -> i2c3.reset
   wire rcc.ahb2enb0  -> fmc.enable
   wire rcc.ahb2rstb0  -> fmc.reset
 

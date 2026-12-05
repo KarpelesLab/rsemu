@@ -3319,6 +3319,10 @@ machine-stm32u575 = [
     "dev-stm32-dma2d",
     # The FSMC's registers at 0x420D0400 and bank 1 at 0x60000000.
     "dev-stm32-fmc",
+    # I2C1-I2C4, `variant = "u5"`, each on a named transactional bus.
+    "dev-stm32-i2c-v2",
+    # USB OTG_FS at 0x42040000, `usb.dwc2` with `variant = "u5"`.
+    "dev-usb-dwc2",
 ]
 
 # The STM32U585 board (machines/stm32u585.machine): the U575 with its crypto

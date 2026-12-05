@@ -142,7 +142,9 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
 | USART1–3, UART4/5, LPUART1 | `st.usart`, `variant = "u5"` | `TEACK`/`REACK`, the 8-deep FIFO mode, `PRESC`, `AUTOCR` |
 | TIM1/8 (advanced), TIM2–5 (TIM2/5 32-bit), TIM6/7 (basic), TIM15–17 | `st.tim`, `layout = "u5"` | the U5 register map with `CCR5`… `OR1` and `DCR`/`DMAR` at `0x3dc` |
 | DMA2D | `st.dma2d`, `variant = "u5"` | the Chrom-ART accelerator at `0x4002B000`: fills, copies, pixel-format conversion, blending and the U5's fixed-colour blends, both CLUTs; a pixel access per HCLK cycle; `RCC_AHB1ENR.DMA2DEN` (bit 18), `DMA2D_IRQn` = 118. On `stm32u585-tz` it is a securable peripheral behind GTZC1 (`SECCFGR3`/`PRIVCFGR3` bit 5), and, not being TrustZone-aware, its own accesses are Secure and privileged exactly when those bits say so (`src/dev/stm32/master.rs`) |
-| GPDMA1 | `st.gpdma` | sixteen channels at `0x40020000`, direct or linked-list programming, `PAM` padding/truncation/packing, the exchanges, 2D addressing and repeated blocks on 12–15, link step mode, suspend/abort, a Secure and privileged state per channel; a beat per HCLK cycle; `req<n>` request inputs, though no peripheral here drives one yet. Triggers are not modelled |
+| GPDMA1 | `st.gpdma` | sixteen channels at `0x40020000`, direct or linked-list programming, `PAM` padding/truncation/packing, the exchanges, 2D addressing and repeated blocks on 12–15, link step mode, suspend/abort, a Secure and privileged state per channel; a beat per HCLK cycle. The request lines of RM0456 Table 137 are wired for every block the board models — the U(S)ARTs (24–35), I2C1–4 with their control-event requests (12–23), the timers' channel, update and trigger requests (4, 5, 42–85; `st.tim` has no separate `COM` request, so 48, 55 and 81 are unwired) — so a `REQSEL` channel is paced by its peripheral. Triggers are not modelled |
+| I2C1–I2C4 | `st.i2c-v2`, `variant = "u5"` | at `0x40005400`, `0x40005800`, `0x46002800` and `0x40008400`; the v2 block plus `AUTOCR` at `0x2C`, `ADDRACLR`/`STOPFACLR` and the control-event DMA request (RM0456 §65); each masters a named transactional bus, `i2c1`…`i2c4`, which a board fragment puts its parts on; PCLK as the kernel clock; `I2Cx_EV`/`ER` at 55/56, 57/58, 88/89 and 101/100; `RCC_APB1ENR1` bits 21/22, `APB3ENR` bit 7, `APB1ENR2` bit 1. Behind GTZC1 (`SECCFGR1` bits 13, 14, 16) and GTZC2 (`SECCFGR1` bit 2, I2C3) on `stm32u585-tz` |
+| USB OTG_FS | `usb.dwc2`, `variant = "u5"` | at `0x42040000` on the named bus `usb`: the L4's core with `GOTGCTL.CURMOD`, `GLPMCFG` and `CID` = `0x3000` (RM0456 §72), twelve host channels, six endpoints, 1.25 KiB of FIFO; `OTG_FS_IRQn` = 73, `RCC_AHB2ENR1.OTGEN` (bit 14); behind GTZC1 (`SECCFGR3` bit 10) on `stm32u585-tz` |
 | FSMC | `st.fmc`, `variant = "u5"` | registers at `0x420D0400`, bank 1's NE1–NE4 at `0x60000000` forwarded into the `fmcbus` space, which is empty: a board fragment maps a panel (an `i8080` port) or an SRAM there. `FMCEN` gates it; timing costs nothing; the NAND bank is registers only |
 | IWDG, WWDG | `st.iwdg` `variant = "u5"`, `st.wwdg` | the four-bit prescaler and early wakeup; the three-bit `WDGTB` |
 | CRC | `st.crc`, `variant = "u5"` | |
@@ -181,6 +183,13 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
   the same fill refused by MPCBB1 because the DMA2D is a Non-secure,
   unprivileged master out of reset, and landing once the Secure image sets
   its bit in `GTZC1_TZSC_SECCFGR3` and `PRIVCFGR3`.
+- `tests/stm32u5_i2c_otg.rs` — always runs, on all three boards: I2C1 reads
+  an FT6x06's `FOCALTECH_ID` from a touch controller put on the `i2c1` bus,
+  OTG_FS answers `CID` = `0x3000` and takes a core soft reset, and GPDMA1
+  channel 0 copies a string into `USART1_TDR` paced by `usart1_tx_dma`
+  (request 25). On `stm32u585-tz` I2C1 is then made Secure in GTZC1 and a
+  Non-secure read of it is refused (`tests/fixtures/stm32u5/i2c-otg.S`,
+  `dma-usart.S`).
 - `tests/stm32u5_hal.rs` — **ST's own HAL**, built by
   `scripts/fetch-testdata.sh stm32u5-hal` from pinned commits with
   `arm-none-eabi-gcc` and our app in `tests/fixtures/stm32u5-hal/`. It runs
@@ -204,18 +213,17 @@ again while its own handler ran.
 - **TrustZone** on `stm32u575`/`stm32u585`, above; on `stm32u585-tz`, the
   Secure register banks of the TrustZone-aware peripherals other than the
   flash interface, and the MPCWM watermarks. `SAES` on all three.
-- **LPDMA1**, and every peripheral's DMA request: GPDMA1 is there
-  (`tests/stm32u5_gpdma.rs` copies memory to memory with it), but no U5
-  peripheral model raises a request line yet, and GPDMA1's triggers are not
-  wired.
+- **LPDMA1**, GPDMA1's triggers, and the request lines of the blocks the
+  board does not model (the ADCs, DACs, SAIs, OCTOSPIs, MDF/ADF, LPTIMs,
+  CORDIC, FMAC, UCPD, DCMI).
 - **The RTC and TAMP.** The U5 RTC is the newer layout (`ICSR`, `SR`/`MISR`/
   `SCR`, tamper split out) and `st.rtc` is the F4/L4 one; unmapped rather than
   wrong.
-- **SYSCFG**, the ADCs, DACs, comparators, op-amps, I²C, SPI, OCTOSPI,
-  SDMMC, FDCAN, USB OTG, UCPD, SAI, MDF/ADF, DCMI, CORDIC, FMAC,
+- **SYSCFG**, the ADCs, DACs, comparators, op-amps, SPI, OCTOSPI,
+  SDMMC, FDCAN, UCPD, SAI, MDF/ADF, DCMI, CORDIC, FMAC,
   LPTIMs, TSC, RAMCFG, and on the U585 AES/SAES/PKA/OTFDEC. Several have
   models in the tree for other families (`stm32.spi`, `stm32.octospi`,
-  `stm32.sdmmc`, `st.i2c-v2`); placing them needs their U5 deltas checked first.
+  `stm32.sdmmc`); placing them needs their U5 deltas checked first.
   An access to any of these addresses is a BusFault.
 - **Timer interconnect.** `ITRx` routing differs from the F4's and is not
   wired.
