@@ -65,6 +65,14 @@
 //! pass-through it publishes (`core::space`'s `passage`). The digests are
 //! the `mem` bus's, since the firewall has nothing to say about any of it.
 //!
+//! `--mpu` runs every bare-core guest with the MPU on, as firmware that
+//! protects itself keeps it (#127): the code and stack RAM read/write and
+//! executable, a no-access guard below the stack, the data RAM and the
+//! peripheral region execute-never, and the background region for
+//! privileged code. Nothing any guest does is refused, so the digests are
+//! the ones without it, and the difference between the two runs is what
+//! the MPU's checks cost.
+//!
 //! Idle skipping (`core::idle`) is off throughout: it is a different
 //! mechanism, and a benchmark that let it fire would be timing how long it
 //! takes to not run the guest.
@@ -82,6 +90,7 @@
 //! cargo bench --bench v7m_dispatch -- --guest mem
 //! cargo bench --bench v7m_dispatch -- --smoke
 //! cargo bench --bench v7m_dispatch -- --no-step --guest alu
+//! cargo bench --bench v7m_dispatch -- --mpu
 //! cargo bench --bench v7m_dispatch --features jit,jit-x86 -- --engine jit-host
 //! cargo bench --bench v7m_dispatch --features jit,jit-x86 -- --engine jit-host --bus fw
 //! ```
@@ -325,7 +334,8 @@ fn guests() -> Vec<Guest> {
 
 /// A core with the guest loaded, the reset sequence consumed and the PC at
 /// [`ENTRY`].
-fn core(guest: &Guest, engine: Engine, bus: Bus) -> (Arc<ArmV7m>, Arc<Status>) {
+fn core(guest: &Guest, args: &Args) -> (Arc<ArmV7m>, Arc<Status>) {
+    let (engine, bus) = (args.engine, args.bus);
     let ram = Arc::new(RamStore::new(u64::from(STACK)));
     let put = |at: u32, bytes: &[u8]| ram.write_at(u64::from(at), bytes).expect("in RAM");
     put(0, &STACK.to_le_bytes());
@@ -368,7 +378,37 @@ fn core(guest: &Guest, engine: Engine, bus: Bus) -> (Arc<ArmV7m>, Arc<Status>) {
     cpu.step();
     cpu.set_pc(ENTRY);
     (guest.setup)(&cpu);
+    if args.mpu {
+        protect(&cpu);
+    }
     (cpu, device)
+}
+
+/// `--mpu`: the MPU on, in the shape firmware gives it (DDI 0403E.d B3.5:
+/// `RBAR` and `RASR`, a region's size as `SIZE + 1` bits, `AP` at bits
+/// 26:24, `XN` at 28, `TEX`/`S`/`C`/`B` at 21:16).
+fn protect(cpu: &ArmV7m) {
+    let rasr = |size_bits: u32, ap: u32, xn: bool, srd: u32, attrs: u32| {
+        (u32::from(xn) << 28) | (ap << 24) | (attrs << 16) | (srd << 8) | ((size_bits - 1) << 1) | 1
+    };
+    cpu.with_sys(|sys| {
+        // The code, the vectors and the stack: 16 KiB of normal memory,
+        // read/write for everybody, executable.
+        sys.mpu_rbar[0] = 0;
+        sys.mpu_rasr[0] = rasr(14, 0b011, false, 0, 0b00_0010);
+        // A 256-byte no-access guard at 8 KiB, under the stack.
+        sys.mpu_rbar[1] = 0x2000;
+        sys.mpu_rasr[1] = rasr(8, 0b000, true, 0, 0b00_0010);
+        // The data RAM: read/write, execute-never, with its last eighth
+        // switched out to the background.
+        sys.mpu_rbar[2] = SRAM;
+        sys.mpu_rasr[2] = rasr(12, 0b011, true, 0x80, 0b00_0110);
+        // The peripheral region: device memory, execute-never.
+        sys.mpu_rbar[3] = 0x4000_0000;
+        sys.mpu_rasr[3] = rasr(29, 0b011, true, 0, 0b00_0101);
+        // ENABLE | PRIVDEFENA.
+        sys.mpu_ctrl = 0b101;
+    });
 }
 
 /// The core's space for `--bus fw`: nothing but the `bus` filter of a
@@ -456,9 +496,14 @@ fn main() {
     let args = Args::parse(std::env::args().skip(1));
     println!(
         "rsemu v7m dispatch benchmark — {} guest instructions per run, {} runs per cell, \
-         quantum {} cycles, engine {:?}, bus {:?}; M = 10^6 per wall second, [min..max] \
+         quantum {} cycles, engine {:?}, bus {:?}, MPU {}; M = 10^6 per wall second, [min..max] \
          beside each median\n",
-        args.insns, args.reps, args.quantum, args.engine, args.bus
+        args.insns,
+        args.reps,
+        args.quantum,
+        args.engine,
+        args.bus,
+        if args.mpu { "on" } else { "off" }
     );
     println!(
         "{:<8} {:<10} {:>28} {:>28} {:>6}  digest",
@@ -487,7 +532,7 @@ fn bare(guest: &Guest, args: &Args) {
         // hundred thousand steps of it, untimed, scaled up — so that a
         // profile or an instruction count is `run_budget`'s. Every guest is
         // a loop, so the ratio of cycles to instructions is the whole run's.
-        let (cpu, _device) = core(guest, args.engine, args.bus);
+        let (cpu, _device) = core(guest, args);
         let start = cpu.cycles();
         let part = args.insns.clamp(1, 100_000);
         for _ in 0..part {
@@ -496,7 +541,7 @@ fn bare(guest: &Guest, args: &Args) {
         cycles = (cpu.cycles() - start) * args.insns / part;
     }
     for _ in 0..args.reps * usize::from(args.step) {
-        let (cpu, _device) = core(guest, args.engine, args.bus);
+        let (cpu, _device) = core(guest, args);
         let start = cpu.cycles();
         let t = Instant::now();
         for _ in 0..args.insns {
@@ -528,7 +573,7 @@ fn bare(guest: &Guest, args: &Args) {
     let mut insn_rate = Vec::new();
     let mut cycle_rate = Vec::new();
     for _ in 0..args.reps {
-        let (cpu, _device) = core(guest, args.engine, args.bus);
+        let (cpu, _device) = core(guest, args);
         let t = Instant::now();
         for _ in 0..rounds {
             assert_eq!(cpu.run_budget(args.quantum), args.quantum);
@@ -815,6 +860,8 @@ struct Args {
     bus: Bus,
     /// Whether to time the `step` door; `--no-step` leaves `run_budget`.
     step: bool,
+    /// `--mpu`: the bare-core guests run with the MPU on.
+    mpu: bool,
 }
 
 impl Args {
@@ -828,6 +875,7 @@ impl Args {
             engine: Engine::Interp,
             bus: Bus::Mem,
             step: true,
+            mpu: false,
         };
         while let Some(arg) = argv.next() {
             let mut number = |what: &str| -> u64 {
@@ -867,6 +915,7 @@ impl Args {
                 // Time `run_budget` alone: what a translated engine is for,
                 // and a profile of it the `step` door does not drown.
                 "--no-step" => args.step = false,
+                "--mpu" => args.mpu = true,
                 // CI: prove every guest still runs, not how fast.
                 "--smoke" => {
                     args.insns = 20_000;
