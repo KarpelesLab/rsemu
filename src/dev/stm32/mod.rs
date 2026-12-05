@@ -10,6 +10,7 @@
 //! | --- | --- | --- |
 //! | [`gate`] | — | the peripheral clock gate: the `enable` and `reset` pins RCC's `xxENR`/`xxRSTR` bits drive, and what a gated block does |
 //! | [`master`] | — | the security and privilege a TrustZone-unaware bus master's accesses carry, which the U5's TZSC decides |
+//! | [`secrets`] | — | the U5's device secrets between TAMP and SAES: the boot hardware key's bus, the block and the erasure a tamper causes |
 //! | [`devinfo`] | `st.devinfo` | the factory signature: flash size, the 96-bit unique ID and the package code, at the family's own offsets |
 //! | [`gpio`] | `st.gpio` | one general-purpose I/O port: `MODER`…`AFR`, the atomic `BSRR`, and the pin mux |
 //! | [`usart`] | `st.usart` | a USART/UART on the character-device seam, in both the F4 and the F7/H7 register layouts |
@@ -53,6 +54,7 @@
 //! | [`wb_cpu2`] | `st.wb-cpu2` | the STM32WB's CPU2 as its firmware behaves: the SRAM2 mailbox, the system channel, and a BLE stack that answers every HCI/ACI command with no radio behind it |
 //! | [`ipcc`] | `st.ipcc` | the STM32WB inter-processor mailbox doorbells: six channels each way between CPU1 and CPU2, and their four interrupts |
 //! | [`rtc`] | `st.rtc` | the real-time clock: a BCD calendar, both alarms, the wakeup timer and the thirty-two backup registers |
+//! | [`tamp`] | `st.tamp` | the U5's tamper and backup registers: backup words with TrustZone zones, tamper inputs, the monotonic counter, the boot hardware key (RM0456 §64) |
 //!
 //! # Which part
 //!
@@ -83,6 +85,7 @@
 
 pub mod gate;
 pub mod master;
+pub mod secrets;
 
 #[cfg(feature = "dev-stm32")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32")))]
@@ -242,6 +245,10 @@ pub mod rng;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-rtc")))]
 pub mod rtc;
 
+#[cfg(feature = "dev-stm32-tamp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-tamp")))]
+pub mod tamp;
+
 #[cfg(feature = "dev-stm32-ipcc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-ipcc")))]
 pub mod ipcc;
@@ -378,6 +385,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     rng::register(registry)?;
     #[cfg(feature = "dev-stm32-rtc")]
     rtc::register(registry)?;
+    #[cfg(feature = "dev-stm32-tamp")]
+    tamp::register(registry)?;
     #[cfg(feature = "dev-stm32-ipcc")]
     ipcc::register(registry)?;
     #[cfg(feature = "dev-stm32-hsem")]
@@ -477,6 +486,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     rng::bind(bindings)?;
     #[cfg(feature = "dev-stm32-rtc")]
     rtc::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-tamp")]
+    tamp::bind(bindings)?;
     #[cfg(feature = "dev-stm32-ipcc")]
     ipcc::bind(bindings)?;
     #[cfg(feature = "dev-stm32-hsem")]
@@ -573,6 +584,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(rng::schema());
     #[cfg(feature = "dev-stm32-rtc")]
     out.push(rtc::schema());
+    #[cfg(feature = "dev-stm32-tamp")]
+    out.push(tamp::schema());
     #[cfg(feature = "dev-stm32-ipcc")]
     out.push(ipcc::schema());
     #[cfg(feature = "dev-stm32-hsem")]

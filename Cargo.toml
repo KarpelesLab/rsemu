@@ -307,6 +307,7 @@ full = [
     "dev-stm32-cryp",
     "dev-stm32-flash",
     "dev-stm32-rtc",
+    "dev-stm32-tamp",
     "dev-stm32-rcc",
     "dev-stm32-pwr",
     "dev-stm32-icache",
@@ -3014,6 +3015,21 @@ dev-stm32-flash-h7 = []
 # RM0090 §26; no emulator source was consulted (ROADMAP.md §1). `no_std +
 # alloc`, no `unsafe`, no dependencies.
 dev-stm32-rtc = []
+
+# The STM32U5 tamper and backup registers (src/dev/stm32/tamp.rs): one class,
+# `st.tamp`, which on a U5 holds what the RTC used to -- thirty-two backup
+# words in the backup domain, surviving a system reset and erased by
+# `bdrst` -- with RM0456 S64's TrustZone zones (BKPRWSEC/BKPWSEC and their
+# privilege bits), TAMPSEC/TAMPPRIV and CNT1SEC/CNT1PRIV, eight tamper inputs
+# in edge or level detection, confirmed (erase) or potential (block) mode,
+# TAMPxMSK, BKERASE and BKBLOCK, the monotonic counter with its overflow as
+# internal tamper 8, the BHKLOCK'd boot hardware key it publishes for
+# `st.saes`, PWR_DBPR.DBP write protection and `TAMP_IRQn`. Active tamper mode
+# and the other internal tampers' sources are storage. Written from ST RM0456
+# S64 and CMSIS stm32u585xx.h (Apache-2.0); no emulator, HAL or TF-M source
+# was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no
+# dependencies.
+dev-stm32-tamp = []
 # The STM32 reset and clock controller (src/dev/stm32/rcc.rs): the chip every
 # vendor startup sequence talks to first, and the one a board cannot fake with
 # RAM. `SystemInit` sets CR.HSEON and spins on HSERDY, sets PLLON and spins on

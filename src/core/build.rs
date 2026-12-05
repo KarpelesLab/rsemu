@@ -192,6 +192,7 @@ features! {
     "dev-stm32-sysboot",
     "dev-stm32-flash-h7",
     "dev-stm32-rtc",
+    "dev-stm32-tamp",
     "dev-stm32-rcc",
     "dev-stm32-pwr",
     "dev-stm32-icache",
