@@ -69,6 +69,36 @@
 //! another tag refuses to load. A Coldcard main-PIN digest depends on it
 //! (§6.4), so changing it strands every persisted device's PIN.
 //!
+//! # Keeping the part between runs
+//!
+//! A Coldcard checks this part against its own flash at every boot (spec
+//! §6.1: the ROM ID and a MAC keyed by secret A), and the main PIN digest
+//! runs through secret B, page 14, page 27 and the ROM ID (§6.4, §7.1). So a
+//! part provisioned in one run has to be the same part in the next, or the
+//! bootloader locks up at the SE2 error screen. `drive = "se2"` names the
+//! slot a host medium is looked for under — what `rsemu run … --drive
+//! se2=se2.bin` installs, as `atmel.atecc` does. It is read once, at
+//! construction, and [`Device::flush`], which a run ends with, writes back
+//! whatever changed.
+//!
+//! The file is [`DRIVE_BYTES`] long:
+//!
+//! | bytes | holds |
+//! | --- | --- |
+//! | 0–31 | [`COMPUTE_S_TAG`], zero-padded |
+//! | 32–959 | pages 0 to 28, end to end |
+//! | 960–988 | the protection bytes of pages 0 to 28 |
+//! | 989 | `01` once page 27 has had its one plain write, else `00` |
+//!
+//! The tag is the "version or format tag on persisted SE2 state" spec §7.2 (B)
+//! asks for: a part whose main-PIN digest came from another Compute S
+//! construction is refused at construction rather than quietly answering
+//! with different PIN digests (§7.3 point 4). A file that is all zeroes, as
+//! `,new=990` makes one, is a blank part (§7.2 (A)) built from the properties,
+//! and all of it is written at the first flush. Any other file is the part and
+//! wins over `image`, `protection` and `rom-id`. Pages 30/31, the buffer and
+//! secret S are volatile (§6.6) and not in it.
+//!
 //! # Randomness and determinism
 //!
 //! **Every byte this part calls random comes from the board's seed**
@@ -133,6 +163,7 @@ use crate::core::sched::LazyHandle;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{WireId, WireSource};
+use crate::dev::medium::{self, Medium};
 use crate::machine::realize::Instance;
 
 #[cfg(test)]
@@ -274,6 +305,22 @@ const MAX_FRAME: usize = MAX_BUFFER + 2;
 /// PIN digest (spec §7.2 (B), §7.3 point 4).
 pub const COMPUTE_S_TAG: &[u8] = b"rsemu/ds28c36/compute-s/v1";
 
+/// Pages 0 to 28: what an `image` or a drive holds. GPIO (29) is not
+/// modelled and 30/31 are volatile.
+const PERSISTENT_PAGES: usize = PAGE_GPIO as usize;
+
+/// Where a drive's pieces start (see "Keeping the part between runs").
+const DRIVE_PAGES: usize = 32;
+const DRIVE_PROTECTION: usize = DRIVE_PAGES + PERSISTENT_PAGES * PAGE_BYTES;
+const DRIVE_COUNTER: usize = DRIVE_PROTECTION + PERSISTENT_PAGES;
+
+/// The length of a drive: the tag, pages 0–28, their protection bytes and
+/// the counter's written flag.
+pub const DRIVE_BYTES: usize = DRIVE_COUNTER + 1;
+
+// The tag has to fit the 32 bytes a drive gives it.
+const _: () = assert!(COMPUTE_S_TAG.len() <= DRIVE_PAGES);
+
 /// "Nothing scheduled".
 const NO_EVENT: u64 = u64::MAX;
 
@@ -380,6 +427,10 @@ struct Shared {
     lazy: Mutex<Option<LazyHandle>>,
     /// What the part's commands have drawn (see "The entropy meter").
     meter: Arc<EntropyMeter>,
+    /// The host medium the part came from and goes back to, if any.
+    media: Option<Arc<dyn Medium>>,
+    /// What that medium holds as of the last read or write-back.
+    on_medium: Mutex<Vec<u8>>,
 }
 
 /// Everything a snapshot has to carry.
@@ -466,12 +517,17 @@ impl Ds28c36 {
     ///   minted one.
     /// * `exec-scale` — a multiplier on [`BusyTimes`], for a domain that is not
     ///   1 MHz. Defaults to 1.
+    /// * `drive` — the name a host medium holding the whole part is looked
+    ///   for under: read here and written back by [`Device::flush`] (see
+    ///   "Keeping the part between runs" in the module docs). A file that
+    ///   already holds a part wins over `image`, `protection` and `rom-id`.
     /// * `bus` — the named [`I2cBus`] to hang off.
     ///
     /// # Errors
     ///
     /// [`Error::Property`] for an unknown property, [`Error::Config`] for an
-    /// image or protection block that is too long, or an `exec-scale` of 0.
+    /// image or protection block that is too long, an `exec-scale` of 0, or a
+    /// drive that is not a part this class could have written.
     pub fn new(props: &Props) -> Result<Ds28c36> {
         let mut r = props.reader();
         let seed: u64 = r.or("seed", 0u64)?;
@@ -483,6 +539,7 @@ impl Ds28c36 {
             .map(crate::core::props::Media::to_bytes);
         let rom_id: Option<u64> = r.optional("rom-id")?;
         let exec_scale: u64 = r.or("exec-scale", 1u64)?;
+        let drive = r.optional_str("drive")?.map(String::from);
         let bus_name = r.optional_str("bus")?.map(String::from);
         r.finish()?;
 
@@ -498,7 +555,7 @@ impl Ds28c36 {
         }
         // Pages 29–31 are not image material: GPIO is not modelled and 30/31
         // are volatile.
-        let persistent = usize::from(PAGE_GPIO);
+        let persistent = PERSISTENT_PAGES;
         let mut pages = blank_pages();
         let mut counter_written = false;
         let image_given = image.is_some();
@@ -528,35 +585,69 @@ impl Ds28c36 {
         if let Some(id) = rom_id {
             pages[usize::from(PAGE_ROM_OPTIONS)][ROM_ID_FIELD].copy_from_slice(&id.to_be_bytes());
         }
+        let mut state = State {
+            ticks: 0,
+            pages,
+            protection: prot,
+            counter_written,
+            buffer: Vec::new(),
+            secret_s: [0; 32],
+            s_from_ecdh: false,
+            phase: Phase::Idle,
+            rx: Vec::new(),
+            tx: Vec::new(),
+            tx_pos: 0,
+            busy: false,
+            busy_until: 0,
+            stream: Stream::new(seed),
+        };
+
+        // A file the host installed under the drive's name and, unless it is
+        // blank, the part itself, which wins over the properties above.
+        let supplied = match (props.hosts(), drive.as_deref()) {
+            (Some(hosts), Some(name)) => medium::get(hosts, name)?.and_then(|slot| slot.take()),
+            _ => None,
+        };
+        let mut on_medium = Vec::new();
+        let mut from_drive = false;
+        if let Some(media) = &supplied {
+            if media.capacity() != DRIVE_BYTES as u64 {
+                return Err(bad(alloc::format!(
+                    "the medium bound to this part ({}) holds {} byte(s); the part is \
+                     {DRIVE_BYTES}, and its backing file is all of it",
+                    media.describe(),
+                    media.capacity()
+                )));
+            }
+            let mut image = alloc::vec![0u8; DRIVE_BYTES];
+            media
+                .read_at(0, &mut image)
+                .map_err(|e| medium::error_at(0, e))?;
+            if image.iter().any(|byte| *byte != 0) {
+                state.apply_image(&image).map_err(|why| {
+                    bad(alloc::format!(
+                        "the medium bound to this part ({}) {why}, so it is not a part this \
+                         class wrote",
+                        media.describe()
+                    ))
+                })?;
+                from_drive = true;
+            }
+            on_medium = image;
+        }
 
         let shared = Arc::new(Shared {
-            state: Mutex::with_rank(
-                LockRank::DEVICE,
-                State {
-                    ticks: 0,
-                    pages,
-                    protection: prot,
-                    counter_written,
-                    buffer: Vec::new(),
-                    secret_s: [0; 32],
-                    s_from_ecdh: false,
-                    phase: Phase::Idle,
-                    rx: Vec::new(),
-                    tx: Vec::new(),
-                    tx_pos: 0,
-                    busy: false,
-                    busy_until: 0,
-                    stream: Stream::new(seed),
-                },
-            ),
+            state: Mutex::with_rank(LockRank::DEVICE, state),
             exec_scale,
             board_seed: seed,
-            rom_id_given: image_given || rom_id.is_some(),
-            field_given: image_given,
+            rom_id_given: from_drive || image_given || rom_id.is_some(),
+            field_given: from_drive || image_given,
             ticks: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
             meter: Arc::new(EntropyMeter::new()),
+            media: supplied,
+            on_medium: Mutex::with_rank(LockRank::LEAF, on_medium),
         });
         let bus = bus_name
             .as_deref()
@@ -664,6 +755,70 @@ impl Ds28c36 {
         self.shared.state.lock().stream.seed()
     }
 
+    /// The host medium the part came from and goes back to, if the run
+    /// installed one.
+    #[must_use]
+    pub fn medium(&self) -> Option<&Arc<dyn Medium>> {
+        self.shared.media.as_ref()
+    }
+
+    /// Everything the part keeps through a power cycle, laid out as a drive
+    /// holds it ([`DRIVE_BYTES`], "Keeping the part between runs").
+    ///
+    /// What [`write_back`](Ds28c36::write_back) writes, and what a host that
+    /// keeps the part somewhere other than a medium can save and later hand
+    /// back through `drive`.
+    #[must_use]
+    pub fn image(&self) -> Vec<u8> {
+        self.shared.state.lock().image()
+    }
+
+    /// Write whatever changed back to the host medium, if the run installed
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] if the medium is read only and the part changed, or
+    /// it refused a write or the flush.
+    pub fn write_back(&self) -> Result<()> {
+        let Some(media) = &self.shared.media else {
+            return Ok(());
+        };
+        // Each lock alone, and neither across the medium: a host file has
+        // locks of its own.
+        let image = self.shared.state.lock().image();
+        let held = self.shared.on_medium.lock().clone();
+        if held == image {
+            return Ok(());
+        }
+        if media.is_read_only() {
+            return Err(Error::State(alloc::format!(
+                "this secure authenticator's medium ({}) is read only and the guest changed the \
+                 part",
+                media.describe()
+            )));
+        }
+        // Only the runs that differ, so a trick-PIN slot rewrites one page
+        // and not the whole part.
+        let mut at = 0;
+        while at < DRIVE_BYTES {
+            if image[at] == held[at] {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < DRIVE_BYTES && image[at] != held[at] {
+                at += 1;
+            }
+            media
+                .write_at(start as u64, &image[start..at])
+                .map_err(|e| medium::error_at(start as u64, e))?;
+        }
+        media.flush().map_err(|e| medium::error_at(0, e))?;
+        *self.shared.on_medium.lock() = image;
+        Ok(())
+    }
+
     /// Re-seed from the board seed and this instance's path, and mint what a
     /// blank part's factory state needs: the ROM ID and the first random field.
     ///
@@ -685,6 +840,54 @@ impl Ds28c36 {
             let mut field_stream = Stream::new(derive_seed(derived, "rom-field"));
             field_stream.fill(&mut state.pages[rom][ROM_RANDOM_FIELD]);
         }
+    }
+}
+
+impl State {
+    /// The non-volatile part, as a drive holds it ([`DRIVE_BYTES`]).
+    fn image(&self) -> Vec<u8> {
+        let mut out = alloc::vec![0u8; DRIVE_BYTES];
+        out[..COMPUTE_S_TAG.len()].copy_from_slice(COMPUTE_S_TAG);
+        for (i, page) in self.pages[..PERSISTENT_PAGES].iter().enumerate() {
+            let at = DRIVE_PAGES + i * PAGE_BYTES;
+            out[at..at + PAGE_BYTES].copy_from_slice(page);
+        }
+        out[DRIVE_PROTECTION..DRIVE_COUNTER].copy_from_slice(&self.protection[..PERSISTENT_PAGES]);
+        out[DRIVE_COUNTER] = u8::from(self.counter_written);
+        out
+    }
+
+    /// Take the non-volatile part from a drive, or say why it is not one and
+    /// change nothing.
+    fn apply_image(&mut self, image: &[u8]) -> core::result::Result<(), String> {
+        if image.len() != DRIVE_BYTES {
+            return Err(alloc::format!("holds {} byte(s)", image.len()));
+        }
+        let (tag, pad) = image[..DRIVE_PAGES].split_at(COMPUTE_S_TAG.len());
+        if tag != COMPUTE_S_TAG || pad.iter().any(|byte| *byte != 0) {
+            return Err(String::from(
+                "does not start with this model's Compute S tag, and a part made under \
+                 another construction would answer with different main-PIN digests (issue \
+                 #28 spec §7.3)",
+            ));
+        }
+        let counter_written = match image[DRIVE_COUNTER] {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(alloc::format!(
+                    "has {other:#04x} as the counter's written flag, which is neither 00 nor 01"
+                ));
+            }
+        };
+        for (i, page) in self.pages[..PERSISTENT_PAGES].iter_mut().enumerate() {
+            let at = DRIVE_PAGES + i * PAGE_BYTES;
+            page.copy_from_slice(&image[at..at + PAGE_BYTES]);
+        }
+        self.protection[..PERSISTENT_PAGES]
+            .copy_from_slice(&image[DRIVE_PROTECTION..DRIVE_COUNTER]);
+        self.counter_written = counter_written;
+        Ok(())
     }
 }
 
@@ -1426,6 +1629,12 @@ impl Device for Ds28c36 {
         self.wires.reset();
     }
 
+    fn flush(&self) -> Result<()> {
+        // What a run ends with: nothing else writes the pages and the
+        // protections back to the file they came from.
+        self.write_back()
+    }
+
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         let state = self.shared.state.lock();
         // The Compute S tag first: a device whose main-PIN digest came from
@@ -1625,6 +1834,13 @@ pub static DS28C36_CLASS: DeviceClass = DeviceClass {
             summary: "multiplier on the busy times, for a domain that is not 1 MHz",
         },
         PropertySpec {
+            name: "drive",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "host medium slot holding the whole part, read at construction and written \
+                      back at the end of a run",
+        },
+        PropertySpec {
             name: "bus",
             kind: ValueKind::Str,
             required: false,
@@ -1662,6 +1878,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("protection", ValueKind::Media))
         .prop(PropSchema::new("rom-id", ValueKind::Uint))
         .prop(PropSchema::new("exec-scale", ValueKind::Uint))
+        .prop(PropSchema::new("drive", ValueKind::Str))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .port(line::SCL_NAME, PortDir::InOut)
         .port(line::SDA_NAME, PortDir::InOut)

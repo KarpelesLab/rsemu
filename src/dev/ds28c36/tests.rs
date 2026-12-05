@@ -16,7 +16,7 @@ use crate::core::device::{Deferred, Device, ExportId, ResetKind};
 use crate::core::entropy::EntropyMeter;
 use crate::core::hosts::HostObjects;
 use crate::core::props::{Media, Value};
-use crate::core::space::RequesterId;
+use crate::core::space::{RamStore, RequesterId};
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 // ---------------------------------------------------------------------------
@@ -996,6 +996,156 @@ fn realize_mixes_the_path_in() {
         dev.stream_seed(),
         crate::core::rand::derive_seed(1, "board/se2")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Keeping the part between runs (spec §7)
+// ---------------------------------------------------------------------------
+
+/// A part behind a host medium installed as `se2`, as `--drive se2=…` does.
+fn backed(medium: Arc<dyn Medium>, props: &[(&str, Value)]) -> Result<(Ds28c36, Arc<I2cBus>)> {
+    let hosts = Arc::new(HostObjects::new());
+    crate::dev::medium::install(&hosts, "se2", medium).expect("nothing else claimed the slot");
+    let mut p = Props::new()
+        .with("drive", "se2")
+        .with("seed", Value::Uint(1))
+        .with_hosts(hosts);
+    for (name, value) in props {
+        p.insert(*name, value.clone());
+    }
+    let dev = Ds28c36::new(&p)?;
+    dev.seed_from_path("ds28c36");
+    let bus = Arc::new(I2cBus::new());
+    bus.attach(dev.slave()).expect("room on the bus");
+    Ok((dev, bus))
+}
+
+/// What a medium holds, all of it.
+fn file(medium: &Arc<dyn Medium>) -> Vec<u8> {
+    let mut out = vec![0u8; medium.capacity() as usize];
+    medium.read_at(0, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn a_part_provisioned_in_one_run_passes_the_boot_probe_in_the_next() {
+    // Spec §7.2 (A): a blank part the bootloader provisions. The next run's
+    // boot probe (§6.1) checks the ROM ID and a MAC keyed by secret A against
+    // the MCU's flash, which a run keeps, so the part has to be kept too —
+    // with the main-PIN inputs of §7.1 and the protections of §5.2.
+    let medium: Arc<dyn Medium> = Arc::new(RamStore::new(DRIVE_BYTES as u64));
+    let (dev, bus) = backed(Arc::clone(&medium), &[]).unwrap();
+    let romid = read_memory(&dev, &bus, PAGE_ROM_OPTIONS)[ROM_ID_FIELD].to_vec();
+    let a = [0x5a; 32];
+    assert_eq!(write_memory(&dev, &bus, PAGE_SECRET_A, &a), RESULT_OK);
+    assert_eq!(
+        write_memory(&dev, &bus, PAGE_SECRET_B, &[0xbb; 32]),
+        RESULT_OK
+    );
+    assert_eq!(status(&dev, &bus, OP_GENERATE_KEY, &[0x40]), RESULT_OK);
+    assert_eq!(write_memory(&dev, &bus, 14, &[0xee; 32]), RESULT_OK);
+    for (page, flags) in [(25, PROT_WP), (26, PROT_WP), (14, PROT_EPH)] {
+        assert_eq!(
+            status(&dev, &bus, OP_SET_PROTECTION, &[page, flags]),
+            RESULT_OK
+        );
+    }
+    let mut counter = read_memory(&dev, &bus, PAGE_COUNTER);
+    counter[..3].copy_from_slice(&[0x80, 0, 0]);
+    assert_eq!(write_memory(&dev, &bus, PAGE_COUNTER, &counter), RESULT_OK);
+    // Volatile state is not part of the drive.
+    assert_eq!(write_memory(&dev, &bus, 30, &[3; 32]), RESULT_OK);
+    let pin = |dev: &Ds28c36, bus: &I2cBus| {
+        write_buffer(bus, &ramp::<32>(1));
+        assert_eq!(status(dev, bus, OP_COMPUTE_S, &[0x9e, 0x00]), RESULT_OK);
+        page_auth(dev, bus, 0x5b, &ramp::<32>(2))
+    };
+    let digest = pin(&dev, &bus);
+    Device::flush(&dev).unwrap();
+    let held = file(&medium);
+    assert_eq!(held, dev.image());
+    assert_eq!(&held[..COMPUTE_S_TAG.len()], COMPUTE_S_TAG);
+
+    // The next run, another seed and path: the same part.
+    let (next, bus) = backed(Arc::clone(&medium), &[("seed", Value::Uint(99))]).unwrap();
+    next.seed_from_path("elsewhere");
+    let rom = read_memory(&next, &bus, PAGE_ROM_OPTIONS);
+    assert_eq!(rom[ROM_ID_FIELD], romid[..]);
+    let challenge = ramp::<32>(0x42);
+    let romid: [u8; 8] = romid.try_into().unwrap();
+    assert_eq!(
+        page_auth(&next, &bus, 0x1c, &challenge),
+        page_auth_mac(&a, &romid, &rom, &challenge, PAGE_ROM_OPTIONS),
+        "§6.1: the boot probe passes"
+    );
+    assert_eq!(pin(&next, &bus), digest, "§6.4: the main PIN still works");
+    assert_eq!(next.protection(25), Some(PROT_WP));
+    assert_eq!(next.protection(14), Some(PROT_EPH));
+    assert_eq!(next.protection(PAGE_PRIVKEY_A), Some(PROT_WP));
+    assert_eq!(next.page(16), dev.page(16));
+    assert_eq!(next.page(30), Some([0; 32]));
+    assert_eq!(
+        write_memory(&next, &bus, PAGE_COUNTER, &counter),
+        RESULT_PROTECTED,
+        "§5.3: the counter's one write was in the last run"
+    );
+    // The probe's `69(28)` re-rolled the random field, which §7.1 lists as
+    // state the part keeps, so the flush writes it; then a page.
+    Device::flush(&next).unwrap();
+    let after_probe = file(&medium);
+    assert_eq!(after_probe, next.image());
+    assert_eq!(
+        after_probe[32 + 28 * 32..][ROM_RANDOM_FIELD],
+        rom[ROM_RANDOM_FIELD]
+    );
+    assert_ne!(after_probe, held);
+    assert_eq!(write_memory(&next, &bus, 5, &[5; 32]), RESULT_OK);
+    Device::flush(&next).unwrap();
+    assert_eq!(file(&medium), next.image());
+    assert_eq!(&file(&medium)[32 + 5 * 32..32 + 6 * 32], &[5; 32]);
+}
+
+#[test]
+fn a_drive_that_is_not_this_model_s_part_is_refused() {
+    // Wrong size.
+    let short: Arc<dyn Medium> = Arc::new(RamStore::new(DRIVE_BYTES as u64 - 1));
+    assert!(backed(short, &[]).is_err());
+    // Another Compute S construction (spec §7.2 (B), §7.3 point 4): loading
+    // it would hand the host a different main-PIN digest.
+    let (dev, _) = blank();
+    let mut image = dev.image();
+    image[COMPUTE_S_TAG.len() - 1] ^= 1;
+    assert!(backed(crate::dev::medium::from_bytes(&image), &[]).is_err());
+    // A counter flag that is neither 0 nor 1.
+    let mut image = dev.image();
+    *image.last_mut().unwrap() = 2;
+    assert!(backed(crate::dev::medium::from_bytes(&image), &[]).is_err());
+    // A part a read-only medium holds loads; changing it then fails the flush.
+    let image = dev.image();
+    let ro = Arc::new(ReadOnly(crate::dev::medium::from_bytes(&image)));
+    let (dev, bus) = backed(ro, &[]).unwrap();
+    Device::flush(&dev).unwrap();
+    assert_eq!(write_memory(&dev, &bus, 5, &[5; 32]), RESULT_OK);
+    assert!(Device::flush(&dev).is_err());
+}
+
+/// A medium that refuses writes, as a file opened `,ro` does.
+#[derive(Debug)]
+struct ReadOnly(Arc<dyn Medium>);
+
+impl Medium for ReadOnly {
+    fn capacity(&self) -> u64 {
+        self.0.capacity()
+    }
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> crate::core::space::MemResult {
+        self.0.read_at(offset, dst)
+    }
+    fn write_at(&self, _offset: u64, _src: &[u8]) -> crate::core::space::MemResult {
+        Err(crate::core::error::BusError::Protected)
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
 }
 
 /// One device's chunk, on its own.

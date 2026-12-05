@@ -2165,10 +2165,12 @@ dev-tropic01 = ["bus-spi", "dep:purecrypto"]
 # ECDSA Public Key with the ECDH into secret S, and Compute S, whose construction
 # is emulator-defined and frozen by a snapshot tag); the 32-page map and the
 # one-way page protections. Read RNG, Decrement, Read Buffer, sign/verify, the
-# ECDSA write and GPIO are not in any usable source and answer a failure. Needs
-# `bus-i2c` and pulls `purecrypto` for SHA-256, HMAC and P-256; every random
-# byte, the ROM ID and the generated key come from the board's `seed`.
-dev-ds28c36 = ["bus-i2c", "dep:purecrypto"]
+# ECDSA write and GPIO are not in any usable source and answer a failure. A
+# `drive` keeps the provisioned part in a host file between runs, tagged with
+# the Compute S construction. Needs `bus-i2c` and `dev-medium`, and pulls
+# `purecrypto` for SHA-256, HMAC and P-256; every random byte, the ROM ID and
+# the generated key come from the board's `seed`.
+dev-ds28c36 = ["bus-i2c", "dev-medium", "dep:purecrypto"]
 
 # The STM32 I2C peripheral, **v1** -- the F1/F2/F4/L1 block with
 # CR1/CR2/OAR1/DR/SR1/SR2/CCR, not the completely different F0/F3/F7/H7 one with
