@@ -1373,6 +1373,56 @@ struct Caches {
     code: AccessCache,
     pages: ReadCache,
     dma: AccessCache,
+    /// The software TLB a translated core's generated code serves plain
+    /// memory from, which resolves a page through the filter where the
+    /// whole page is clear (`jit::Tlb`), and is emptied when the core's
+    /// space's generation moves — as the v7-M engine's is, at every block
+    /// boundary and after every access.
+    #[cfg(feature = "jit")]
+    tlb: Option<crate::jit::Tlb>,
+}
+
+/// The access a TLB makes for `kind`: a hit served from the memory behind
+/// the filter, anything else through the space (and the filter), after
+/// resynchronising to the space's generation as its owner does.
+#[cfg(feature = "jit")]
+fn through_tlb(
+    rig: &Rig,
+    caches: &mut Caches,
+    kind: crate::ir::AccessKind,
+    at: u64,
+    width: Width,
+    value: u32,
+) -> MemResult<u64> {
+    use crate::jit::{Context, Epoch, Tlb};
+    let world = Context {
+        level: 0,
+        translating: false,
+    };
+    let tlb = caches
+        .tlb
+        .get_or_insert_with(|| Tlb::with_entries(Arc::clone(&rig.cpu), 64));
+    tlb.sync(Epoch {
+        topology: rig.cpu.generation(),
+        translation: 0,
+    });
+    match kind {
+        crate::ir::AccessKind::Store => tlb
+            .write(at, at, width, u64::from(value), world, MemAttrs::DEFAULT)
+            .map(|()| 0),
+        crate::ir::AccessKind::Fetch => tlb.read(
+            kind,
+            at,
+            at,
+            width,
+            world,
+            MemAttrs {
+                purpose: AccessPurpose::FETCH,
+                ..MemAttrs::DEFAULT
+            },
+        ),
+        crate::ir::AccessKind::Load => tlb.read(kind, at, at, width, world, MemAttrs::DEFAULT),
+    }
 }
 
 /// [`step`], with every access the walk makes through `caches` — so wherever
@@ -1399,6 +1449,20 @@ fn step_cached(
             caches.code.fetch(&rig.cpu, at, width, fetch)
         }
     };
+    // A third of the loads, stores and fetches go through the software TLB.
+    #[cfg(feature = "jit")]
+    if value.is_multiple_of(3) {
+        use crate::ir::AccessKind;
+        let kind = match op {
+            0..=39 => Some(AccessKind::Fetch),
+            40..=59 => Some(AccessKind::Load),
+            60..=69 => Some(AccessKind::Store),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return through_tlb(rig, caches, kind, at, width, value);
+        }
+    }
     match op {
         0..=39 => fetch_at(caches, at, width),
         40..=59 => caches.data.load(&rig.cpu, at, width, MemAttrs::DEFAULT),
@@ -1490,6 +1554,13 @@ fn the_pass_through_decides_exactly_what_the_filter_does() {
     assert!(clear > 4_000, "only {clear} accesses were clear");
     assert!(open > 100, "open after only {open} steps");
     assert!(fast.resets() > 100, "{} resets", fast.resets());
+    // And the software TLB served a good share of its accesses from the
+    // memory behind the filter.
+    #[cfg(feature = "jit")]
+    {
+        let stats = caches.tlb.as_ref().expect("the walk used it").stats();
+        assert!(stats.hits > 1_000, "{stats:?}");
+    }
 }
 
 #[test]

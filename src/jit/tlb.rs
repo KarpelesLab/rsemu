@@ -71,6 +71,7 @@ use alloc::vec::Vec;
 
 use crate::core::space::{
     AccessConstraints, AddressSpace, EntryKind, FlatTarget, MemAttrs, MemResult, Perms, RamStore,
+    SpaceView,
 };
 use crate::core::value::{Endian, Width};
 use crate::ir::AccessKind;
@@ -679,6 +680,19 @@ impl Tlb {
 
     /// Ask the address space what backs `phys`, under the conditions
     /// [`Tlb::fill`] documents. `None` means "not cacheable".
+    ///
+    /// A page in a **passage** — a filter region that publishes where it
+    /// lets accesses through untouched, as the STM32 Firewall's `bus` does
+    /// (`core::space`'s `passage` module) — is resolved through to the
+    /// memory behind it when the filter publishes the whole page clear for
+    /// this kind of access, under the same conditions applied there, and
+    /// only while this space's generation is still the one the table is
+    /// synchronised to. That is the contract a filter keeps: what it
+    /// publishes clear is unobservable to skip, and any change to it bumps
+    /// this space's generation before it takes effect, which empties the
+    /// table at its next [`Tlb::sync`]. Every other access to the page —
+    /// another kind, or any while the filter publishes it otherwise — still
+    /// reaches the filter.
     fn probe_space(
         &self,
         kind: AccessKind,
@@ -689,18 +703,6 @@ impl Tlb {
             return None;
         }
         let page = phys & !PAGE_MASK;
-        let view = self.space.try_view()?;
-        let entry = view.flat_view().entry(view.locate(page)?)?;
-        if entry.start() > page || entry.end() < page.checked_add(PAGE_SIZE)? {
-            return None;
-        }
-        if !entry.is_direct_ram() {
-            return None;
-        }
-        let leaf = entry.leaf()?;
-        if leaf.is_rebasable() || leaf.period().is_some() {
-            return None;
-        }
         let need = match kind {
             // `FlatLeaf::read` checks EXEC rather than READ for a read the
             // master marked as a fetch, and this path exists to agree with it:
@@ -710,17 +712,19 @@ impl Tlb {
             AccessKind::Load => Perms::READ,
             AccessKind::Store => Perms::WRITE,
         };
-        if !leaf.perms().contains(need) || !permissive(leaf.constraints()) {
+        let view = self.space.try_view()?;
+        let index = view.locate(page)?;
+        if let Some(found) = direct_ram(&view, index, page, need) {
+            return Some(found);
+        }
+        // Not plain RAM here; the memory behind a filter, perhaps.
+        let through = view.through_passage(index, page, PAGE_SIZE, need)?;
+        if through.generation != self.epoch.topology {
             return None;
         }
-        let FlatTarget::Ram(store) = leaf.target() else {
-            return None;
-        };
-        Some((
-            Arc::clone(store),
-            leaf.offset_of(page - entry.start()),
-            entry.endian(),
-        ))
+        let down = through.down.try_view()?;
+        let (store, offset, _) = direct_ram(&down, down.locate(through.addr)?, through.addr, need)?;
+        Some((store, offset, through.endian))
     }
 
     /// The index of `store` in the addend table, adding it if there is room.
@@ -965,6 +969,40 @@ enum Probe {
     },
     Slow,
     Miss,
+}
+
+/// The RAM behind the whole page at `page`, flat entry `index` of `view`,
+/// for an access that needs `need`: one leaf, plain RAM with no separate
+/// write target, not rebasable, not repeating, granting `need`, with no
+/// constraint left to check. [`Tlb::fill`] has why each condition is one.
+fn direct_ram(
+    view: &SpaceView<'_>,
+    index: usize,
+    page: u64,
+    need: Perms,
+) -> Option<(Arc<RamStore>, u64, Endian)> {
+    let entry = view.flat_view().entry(index)?;
+    if entry.start() > page || entry.end() < page.checked_add(PAGE_SIZE)? {
+        return None;
+    }
+    if !entry.is_direct_ram() {
+        return None;
+    }
+    let leaf = entry.leaf()?;
+    if leaf.is_rebasable() || leaf.period().is_some() {
+        return None;
+    }
+    if !leaf.perms().contains(need) || !permissive(leaf.constraints()) {
+        return None;
+    }
+    let FlatTarget::Ram(store) = leaf.target() else {
+        return None;
+    };
+    Some((
+        Arc::clone(store),
+        leaf.offset_of(page - entry.start()),
+        entry.endian(),
+    ))
 }
 
 /// The set an access type reads.
