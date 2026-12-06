@@ -130,7 +130,8 @@ nothing listens to is advanced as lazily as before.
 | FREQM | `samd51.freqm` | generic clock channel 5 counted against channel 6 for `REFNUM` periods, from the exact rates `samd51.clocks` computes; `OVF` past 24 bits |
 | AES | `samd51.aes` | AES-128/192/256 in ECB, CBC, OFB, CFB (8 to 128-bit segments), CTR (16-bit counter), CCM (CTR or CBC-MAC with `LOD`) and GCM (hash key, GHASH, `GFMUL`, `EOM` and `CIPLEN`), `XORKEY`, the two DMA requests |
 | TRNG | `samd51.trng` | a word every 84 APB cycles from the board's seed; entropy meter |
-| ICM | `samd51.icm` | SHA-1/224/256 over descriptor regions, one pass, digest written or compared |
+| ICM | `samd51.icm` | SHA-1/224/256 over descriptor regions, one pass, digest written or compared; a pass ending on `EOM` leaves it idle for the next |
+| PUKCC | `samd51.pukcc` | the PUKCL's services behind a stub ROM of ours (below) |
 | QSPI | `samd51.qspi` | SPI mode with real word timing (`CSMODE`, `WDRBT`, `LOOPEN`, delays); serial memory mode with the 16 MiB window: instruction frames, `READ`/`READMEMORY`/`WRITE`/`WRITEMEMORY`, continuous read, `SMEMREG`; DMA requests. Option and dummy phases round up to whole bytes; scrambling uses a keystream of the model's own (the DS gives no algorithm) |
 | PDEC | `samd51.pdec` | QDEC (X4, X2 and the secure configurations: angular and revolution counters, the index, quadrature and index errors, direction confirmed on its second step, velocity), HALL (code check, `MC0` on `CC0[2:0]`, the window counter and `WINERR`, direction) and COUNTER (prescaled clock or event counting, retrigger, period, compares) modes on pins or events; buffers with `LUPD`/`ALOCK`; event outputs. No input filter, no auto-correction, no HALL delay counter |
 | CCL | `samd51.ccl` | four LUTs over pins, events (strobes), the TCs' and TCCs' waveforms, `LINK` and `FEEDBACK`; the edge detector; the D and JK flip-flops clocked by `GCLK_CCL`, D and RS latches; outputs to pins and events. The filter adds no delay; the AC inputs follow the comparators, the SERCOM inputs are pins nothing drives |
@@ -240,16 +241,38 @@ smart mode set `SB` inside the read that asked for it, so ASF4's "read
 model knew a wake only as an I²C address and could not come up with slots
 locked.
 
+## PUKCC
+
+The public-key coprocessor is used only through the PUKCL, a library in its
+ROM (DS §43), and the coprocessor's own register block is undocumented. So
+`samd51.pukcc` models the **library**: firmware calls a service through the
+jump table at `0x0200_0000` with a parameter block, and the class computes
+the service — GF(p) arithmetic, modular reduction and exponentiation,
+elliptic-curve point arithmetic, ECDSA generation and verification — on the
+operands in the 4 KiB Crypto RAM at `0x0201_1000`, writing the results,
+flags and status the data sheet defines. The ROM is a stub of ours: each
+jump-table slot stores its offset and the block's address to two registers
+of the model, and returns. **No Microchip ROM content is in the tree.**
+
+The interface the data sheet leaves out — the jump-table offsets, the Crypto
+RAM's address and 16-bit pointers, `PUKCCSR`, the service codes and the
+parameter blocks' layouts — is taken, as facts only and by the owner's
+decision, from Microchip's PUKCL headers. BitBox's boot loader v1.0.1
+(Apache-2.0) is the end-to-end check: run unmodified, it double-hashes
+through the ICM and verifies a released firmware's root and firmware P-256
+signatures through `ZpEcDsaVerifyFast`, refuses the random-hash sanity
+checks, and starts the application (`tests/bitbox02_boot.rs`, gated on the
+two binaries). `src/dev/samd51/pukcc.rs` lists the services and what is
+left out: the GF(2ⁿ) ones, CRT, prime generation, `Rng` and
+`ZpEccQuickDualMulFast` answer `PUKCL_UNKNOWN_SERVICE`; a computed point
+comes back with `Z = 1`, a valid Jacobian representation of it; and the
+fast reduction's constant `Cns` is the model's own, since no service here
+reads it and the data sheet does not define it.
+
 ## What is not here
 
-* **PUKCC**, the public-key coprocessor used through its ROM library: its
-  ROM, RAM and register block are not mapped. The data sheet (§43)
-  documents the library's services but not the interface firmware reaches
-  them through — the ROM entry points, the Crypto RAM's address, the status
-  register — and the register block itself is undocumented, so neither a
-  model of the library nor a user-supplied ROM image can run without facts
-  published only under Microchip's own (non-open) licence. That is an open
-  question for the project owner.
+* Of the PUKCL, the GF(2ⁿ) services, CRT exponentiation, prime
+  generation, the X9.31 generator and `ZpEccQuickDualMulFast` (below).
 * SDHC0 has no e.MMC boot operation, SDIO card interrupt or suspend/resume
   command handling; the QSPI's DDR reads take the same (zero) time as SDR.
 * Of the event system's generators and users, those of blocks that are

@@ -23,9 +23,13 @@
 # What is not here
 # ---------------------------------------------------------------------------
 #
-# HMATRIX and PUKCC are placeholders (`samd51.absent`): they read zero and ignore writes, so a firmware that
-# only configures them runs on and one that waits on them waits forever. The
-# CMCC's own RAM (0x03000000) and PUKCC's ROM and RAM are not mapped.
+# HMATRIX is a placeholder (`samd51.absent`): it reads zero and ignores
+# writes. The CMCC's own RAM (0x03000000) is not mapped.
+#
+# PUKCC's ROM at 0x02000000 is a stub of ours, not Microchip's library: its
+# jump table leads into `samd51.pukcc`, which computes the PUKCL services
+# itself on the parameter block the caller passes, in the Crypto RAM at
+# 0x02011000 (src/dev/samd51/pukcc.rs).
 # docs/platforms/samd51.md says what each modelled block leaves out.
 #
 # The QSPI drives the SPI bus `qspi-bus` names, its memory window at
@@ -202,7 +206,7 @@ machine "samd51j20a" {
 
   # What is on the die and not in the model; see the header.
   object hmatrix "samd51.absent" { }
-  object pukcc   "samd51.absent" { }
+  object pukcc   "samd51.pukcc"   { space = mem, pac = pac, perid = 76 }
 
   # ---------------------------------------------------------------------
   # The map: DS Table 9-1 and the DFP's `*_BASE_ADDRESS`
@@ -258,6 +262,8 @@ machine "samd51j20a" {
   map mem 0x42002800 size 0x400 = trng
   map mem 0x42002c00 size 0x400 = icm
   map mem 0x42003000 size 0x400 = pukcc
+  map mem 0x02000000 size 0x200 = pukcc.rom
+  map mem 0x02011000 size 0x1000 = pukcc.cram
   map mem 0x42003400 size 0x400 = qspi
   map mem 0x42003800 size 0x400 = ccl
   # Bridge D

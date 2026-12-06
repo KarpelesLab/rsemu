@@ -30,6 +30,7 @@
 //! | [`pdec`] | `samd51.pdec` | the position decoder: quadrature, Hall and counter modes on pins or events |
 //! | [`pm`] | `samd51.pm` | the power manager: sleep configuration, `SLEEPRDY` |
 //! | [`port`] | `samd51.port` | the I/O pin controller: direction, output, input, pulls, multiplexing, a wire per pin, the EIC lines |
+//! | [`pukcc`] | `samd51.pukcc` | the PUKCC as its ROM library: GF(p) arithmetic, ECC and ECDSA services behind a stub ROM of ours |
 //! | [`qspi`] | `samd51.qspi` | the quad SPI interface: an SPI host, or a serial-memory controller with the memory window at `0x04000000`, on an SPI bus |
 //! | [`ramecc`] | `samd51.ramecc` | the RAM ECC monitor, which never sees an error |
 //! | [`rstc`] | `samd51.rstc` | the reset controller: `RCAUSE`, and the inputs that reset the machine |
@@ -161,6 +162,7 @@ classes! {
     pdec,
     pm,
     port,
+    pukcc,
     qspi,
     ramecc,
     rstc,

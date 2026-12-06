@@ -3495,9 +3495,10 @@ machine-nrf52840 = ["machine-nrf52832"]
 # device on a USB bus the embedder reaches, SDHC0 on an SD card socket and the
 # QSPI on an SPI bus for a serial flash. The clock system re-rates the core
 # and the generic clocks as the firmware programs them; ADC0 carries the PTC
-# touch controller, touched through the `ptc` port. PUKCC and HMATRIX are
-# read-as-zero placeholders. docs/platforms/samd51.md has the account. Adds
-# no dependencies beyond `dev-samd51`'s.
+# touch controller, touched through the `ptc` port; PUKCC answers the PUKCL's
+# services behind a stub ROM of ours. HMATRIX is a read-as-zero placeholder.
+# docs/platforms/samd51.md has the account. Adds no dependencies beyond
+# `dev-samd51`'s.
 machine-samd51j20a = ["cpu-arm-v7m", "cpu-arm-v7m-fp", "dev-samd51"]
 
 # The BitBox02 board (machines/bitbox02.machine): the ATSAMD51J20A board with
