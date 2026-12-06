@@ -539,6 +539,24 @@ no class yet (MDMA, BDMA, DCMI, JPEG and more).
 part: the H743 with CRYP (`st.cryp`: AES-128/192/256 in ECB, CBC, CTR, GCM
 and CCM, DES and TDES) and HASH (`st.hash`'s `v2`), both on DMAMUX1.
 `rsemu run stm32h753 --media firmware=app.bin`.
+`stm32h747` is the H743 board as an **STM32H747XI**, modelled from its
+Cortex-M7's side (RM0399): what the H747 adds is a **MIPI DSI Host**
+(`st.dsi`) at 0x50000000, the slot before the LTDC that is a hole on an H743,
+carrying the LTDC's output — as a video stream or a frame at a time in
+adapted command mode — and DCS packets to the 480 x 800 OTM8009A of ST's
+STM32H747I-DISCO display module (`orise.otm8009a`, which the host shows);
+the hardware semaphore (`st.hsem`'s `h7` variant); and the dual-core
+controllers as the M7 sees them — RCC's `GCR` and the M4's `RCC_C2_` gate
+bank (`cores = 2`), PWR's SMPS supply configuration and `CPU2CR` (`smps =
+true`), and the flash's `BOOT4` and `BCM4`/`BCM7` option bytes. The
+Cortex-M4 is not modelled: the board's option bytes hold it (`BCM4` clear,
+`-p boot-cm4=true` for the factory value), and `RCC_GCR.BOOT_C2` releasing it
+is stored. OneKey's published Pro bootloader runs on it past the display
+restart that faulted on `stm32h743` (`DSI_CR`), as far as its GT911 touch
+probe — rsemu has no GT911 model.
+`rsemu run stm32h747 --media firmware=app.bin`.
+`stm32h757` is the same board as an **STM32H757XI**: the H747 with the H753's
+CRYP and HASH. `rsemu run stm32h757 --media firmware=app.bin`.
 
 `stm32f205` is the F4's predecessor: an **STM32F205RE**, a Cortex-M3 at up to
 120 MHz with no FPU, 512 KiB of flash and 112 + 16 KiB of SRAM, on the F4's

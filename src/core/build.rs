@@ -225,6 +225,8 @@ features! {
     "machine-stm32l496",
     "machine-stm32h743",
     "machine-stm32h753",
+    "machine-stm32h747",
+    "machine-stm32h757",
     "machine-stm32l4s5",
     "dev-rp2350",
     "dev-nrf52",

@@ -860,6 +860,31 @@ pub static STM32H753: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32h753.machine"),
 };
 
+/// An STM32H747XI, as on ST's STM32H747I-DISCO, from its Cortex-M7's side:
+/// the H743's blocks plus the MIPI DSI Host at 0x50000000 driving a 480x800
+/// DSI panel, the hardware semaphore, and the dual-core RCC, PWR and flash
+/// option bytes. The Cortex-M4 is held. The `firmware` slot takes the flash
+/// image.
+#[cfg(feature = "machine-stm32h747")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32h747")))]
+pub static STM32H747: CatalogEntry = CatalogEntry {
+    name: "stm32h747",
+    summary: "STM32H747XI (M7 side): the H743's blocks plus the MIPI DSI Host and a 480x800 DSI panel, HSEM",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32h747.machine"),
+};
+
+/// An STM32H757XI: the H747 board with its CRYP and HASH accelerators, as the
+/// H753 is the H743. The `firmware` slot takes the flash image.
+#[cfg(feature = "machine-stm32h757")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32h757")))]
+pub static STM32H757: CatalogEntry = CatalogEntry {
+    name: "stm32h757",
+    summary: "STM32H757XI (M7 side): the H747 board with CRYP (AES/DES/TDES) and HASH (SHA-1/2, MD5, HMAC)",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32h757.machine"),
+};
+
 /// An STM32L4S5VI: the STM32L4+ of RM0432, with 2 MiB of dual-bank flash,
 /// 640 KiB of SRAM in one run, the Firewall in the core's bus path, and both
 /// OCTOSPIs behind their I/O manager, whose port 1 is the SPI bus `ospi-p1`.
@@ -1506,6 +1531,10 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32H743);
     #[cfg(feature = "machine-stm32h753")]
     out.push(&STM32H753);
+    #[cfg(feature = "machine-stm32h747")]
+    out.push(&STM32H747);
+    #[cfg(feature = "machine-stm32h757")]
+    out.push(&STM32H757);
     #[cfg(feature = "machine-stm32l4s5")]
     out.push(&STM32L4S5);
     #[cfg(feature = "machine-nrf52832")]
@@ -3572,6 +3601,20 @@ mod tests {
             // `tests/stm32h753_board.rs` drives them.
             #[cfg(feature = "machine-stm32h753")]
             ("stm32h753", "firmware") => &[
+                0x00, 0x00, 0x02, 0x20, // SP = 0x20020000
+                0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            // The H747 and H757 boot their M7 through `BOOT_CM7_ADD0` =
+            // 0x0800 as the H743 does; `tests/stm32h747_board.rs` drives them.
+            #[cfg(feature = "machine-stm32h747")]
+            ("stm32h747", "firmware") => &[
+                0x00, 0x00, 0x02, 0x20, // SP = 0x20020000
+                0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
+                0xfe, 0xe7, // b .
+            ],
+            #[cfg(feature = "machine-stm32h757")]
+            ("stm32h757", "firmware") => &[
                 0x00, 0x00, 0x02, 0x20, // SP = 0x20020000
                 0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
                 0xfe, 0xe7, // b .

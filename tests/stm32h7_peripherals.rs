@@ -40,11 +40,18 @@ const GPIOC: u64 = 0x5802_0800;
 const SYSCFG: u64 = 0x5800_0400;
 const EXTI: u64 = 0x5800_0000;
 
-/// The boards this build has: the H743, and the H753 when it is built.
+/// The boards this build has: the H743, and the H753, H747 and H757 when
+/// they are built — the last two carry the H743's blocks at its addresses.
 fn boards() -> Vec<&'static str> {
     let mut out = vec!["stm32h743"];
     if cfg!(feature = "machine-stm32h753") {
         out.push("stm32h753");
+    }
+    if cfg!(feature = "machine-stm32h747") {
+        out.push("stm32h747");
+    }
+    if cfg!(feature = "machine-stm32h757") {
+        out.push("stm32h757");
     }
     out
 }

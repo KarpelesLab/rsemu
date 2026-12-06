@@ -338,6 +338,8 @@ full = [
     "dev-stm32-sysboot",
     "machine-stm32h743",
     "machine-stm32h753",
+    "machine-stm32h747",
+    "machine-stm32h757",
     "machine-stm32l4s5",
     "dev-nrf52",
     "dev-samd51",
@@ -2712,10 +2714,11 @@ dev-stm32-ltdc = []
 # writes in the time the lanes take and raises the end-of-refresh flag; the
 # TE report; the regulator and the D-PHY PLL with their ready and lock flags
 # as scheduler events on the lane byte clock; one `irq` output and the RCC
-# gate pins. No D-PHY timing, low-power transmission or ULPS. Written from
-# RM0386 and CMSIS `stm32f469xx.h` (Apache-2.0); no emulator, driver or HAL
-# source was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no
-# dependencies.
+# gate pins. No D-PHY timing, low-power transmission or ULPS. The H747/H757's
+# host (RM0399 §34) is the same block at 0x50000000. Written from RM0386,
+# RM0399 and CMSIS `stm32f469xx.h`/`stm32h747xx.h` (Apache-2.0); no emulator,
+# driver or HAL source was consulted (ROADMAP.md S1). `no_std + alloc`, no
+# `unsafe`, no dependencies.
 dev-stm32-dsi = ["bus-dsi"]
 
 # The STM32 DMAMUX (src/dev/stm32/dmamux.rs), class `st.dmamux`: the request
@@ -3066,9 +3069,11 @@ dev-stm32-sysboot = ["dev-stm32-flash", "bus-i2c"]
 # OPTSTART commits, with RM0433 Table 21's factory values; RDP, PCROP and the
 # secure areas are stored and not enforced. The array is a store on its read
 # side, as `st.flash`'s is, so a fetch never calls the device. Written from ST
-# RM0433 §4 with the CMSIS stm32h743xx.h offsets (Apache-2.0); no emulator
-# source was consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no
-# dependencies.
+# RM0433 §4 with the CMSIS stm32h743xx.h offsets (Apache-2.0). `cores = 2` is
+# the dual-core H745/747/755/757's option block (RM0399 §4): the M4's BOOT4
+# and OPTSR's BCM4/BCM7 and D2 options, with Table 20's factory values and a
+# `boot-cm4` property for a part whose M4 is held. No emulator source was
+# consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-flash-h7 = []
 # The STM32 real-time clock (src/dev/stm32/rtc.rs): one class, `st.rtc`, and
 # the only peripheral on the die that keeps its state across a system reset --
@@ -3129,8 +3134,10 @@ dev-stm32-tamp = []
 # boot, PLL1 with FRACN, CFGR1-3, the LSI in BDCR, APB3) and WB (RM0434: the
 # STM32WB55's CPU2 clock HCLK2 and shared HCLK4, the HPREF/C2HPREF/SHDHPREF
 # handshakes, HSEPRE, LSI1/LSI2, keyed HSECR, CPU2's c2* gate banks) layouts,
-# selected by a construction property. `no_std + alloc`, no `unsafe`, no
-# dependencies.
+# selected by a construction property, and the H7's (RM0433 §8), with
+# `cores = 2` for the dual-core H747/H757 as its M7 sees it (RM0399 §9: GCR,
+# the M4's RCC_C2_ gate bank, its reset flags). `no_std + alloc`, no
+# `unsafe`, no dependencies.
 dev-stm32-rcc = []
 
 # The STM32 power controller (src/dev/stm32/pwr.rs): DBP, which is what opens
@@ -3144,7 +3151,10 @@ dev-stm32-rcc = []
 # SVMSR.REGS and DBPR.DBP are what ST's U5 HAL spins on -- and wb from RM0434,
 # the STM32WB55: SR2.VOSF/REGLPF/SMPSF, CPU2's C2CR1/C2CR3 and EXTSCR, a
 # `c2boot` output that follows CR4.C2BOOT for the CPU2 model's boot input and
-# an `smpsen` output (CR5.SMPSEN) that the RCC's SMPSSWS reads.
+# an `smpsen` output (CR5.SMPSEN) that the RCC's SMPSSWS reads. And h7 from
+# RM0433 §6, the written-once supply configuration and D3CR.VOSRDY, with
+# `smps = true` for the dual-core H747/H757's (RM0399 §7): the SMPS step-down
+# converter's configurations of Table 33, SDEXTRDY and CPU2CR.
 # `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-pwr = []
 
@@ -3197,8 +3207,10 @@ dev-stm32-rng = []
 # `unsafe`, no dependencies.
 dev-stm32-ipcc = []
 
-# The STM32WB hardware semaphore (src/dev/stm32/hsem.rs): one class,
-# `st.hsem`, thirty-two locks the WB's two cores share. ST's WB firmware takes
+# The STM32WB and STM32H7 hardware semaphore (src/dev/stm32/hsem.rs): one
+# class, `st.hsem`, thirty-two locks the WB's two cores share -- or, with
+# `variant = "h7"`, the H745/747/755/757's M7 (COREID 3) and M4 (COREID 1),
+# from RM0399 §11. ST's WB firmware takes
 # one around everything both cores touch -- the RCC clock switch, flash, the
 # RNG -- so a board without it is a HAL_Init spinning on its first
 # LL_HSEM_1StepLock. Both lock protocols (the two-step write-then-read of Rn
@@ -3727,6 +3739,33 @@ machine-stm32h743 = [
 # (Apache-2.0). Adds no dependencies beyond the already-permitted
 # `purecrypto` that `dev-stm32-cryp` brings.
 machine-stm32h753 = ["machine-stm32h743", "dev-stm32-cryp", "dev-stm32-hash"]
+
+# The STM32H747 board (machines/stm32h747.machine): an STM32H747XI as on ST's
+# STM32H747I-DISCO, modelled from its Cortex-M7's side (RM0399) -- the H743
+# board's blocks, plus the MIPI DSI Host and wrapper at 0x50000000 in front
+# of the LTDC, carrying its frames to the DISCO's 480x800 OTM8009A panel; the
+# hardware semaphore HSEM (`st.hsem`, `h7` variant); and the dual-core
+# controllers as the M7 sees them: RCC's `GCR` and CPU2 gate bank (`st.rcc`
+# with `cores = 2`), PWR's SMPS supply configuration and `CPU2CR` (`st.pwr`
+# with `smps = true`), and the flash's BOOT7/BOOT4 option bytes with `BCM4`/
+# `BCM7` (`st.flash-h7` with `cores = 2`). The Cortex-M4 is not modelled: the
+# option bytes have `BCM4` clear, so it is held until the M7 sets
+# `RCC_GCR.BOOT_C2`, and that is stored. Written from ST RM0399 Rev 5 and
+# the CMSIS stm32h747xx.h (Apache-2.0). Adds no dependencies.
+machine-stm32h747 = [
+    "machine-stm32h743",
+    "dev-stm32-dsi",
+    "dev-dsi-panel",
+    "dev-stm32-hsem",
+]
+
+# The STM32H757 board (machines/stm32h757.machine): the H747 board's part
+# with the cryptographic accelerators bonded in, as the H753 is the H743's --
+# CRYP and HASH on DMAMUX1, at the H753's addresses and vectors. Written
+# from RM0399 Rev 5 and the CMSIS stm32h757xx.h (Apache-2.0). Adds no
+# dependencies beyond the already-permitted `purecrypto` that
+# `dev-stm32-cryp` brings.
+machine-stm32h757 = ["machine-stm32h747", "dev-stm32-cryp", "dev-stm32-hash"]
 
 # The STM32L4S5 board (machines/stm32l4s5.machine, the third entry in
 # scripts/gen-stm32l4-machines.py): an STM32L4S5VI -- the STM32L4+ of RM0432,
