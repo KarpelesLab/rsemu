@@ -13,6 +13,7 @@
 //! | [`ac`] | `samd51.ac` | the analog comparators: two comparators of millivolt levels, the VDDANA scalers, filters, hysteresis, window mode, events and output pins |
 //! | [`adc`] | `samd51.adc` | ADC0/ADC1: 12-bit conversions of millivolt levels, averaging, offset/gain correction, the window monitor, DMA sequencing, start/flush events |
 //! | [`aes`] | `samd51.aes` | the AES engine: AES-128/192/256 in ECB, CBC, OFB, CFB, CTR, CCM and GCM, with DMA requests |
+//! | [`ccl`] | `samd51.ccl` | the configurable custom logic: four lookup tables, edge detectors and sequencers on pins, events and timer outputs |
 //! | [`clocks`] | `samd51.clocks` | OSCCTRL, OSC32KCTRL, GCLK and MCLK: oscillators, DFLL48M, DPLLs, generators, channels, `CLK_CPU`, and the clock domains they re-rate |
 //! | [`cmcc`] | `samd51.cmcc` | the cache controller's registers |
 //! | [`dac`] | `samd51.dac` | the DAC controller: two 12-bit DACs or one differential, the conversion pipeline, dithering, SINC interpolation, events and DMA; DAC0 as the AC's and the ADCs' internal input |
@@ -140,6 +141,7 @@ classes! {
     ac,
     adc,
     aes,
+    ccl,
     clocks,
     cmcc,
     dac,
