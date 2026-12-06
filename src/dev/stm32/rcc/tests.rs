@@ -3126,7 +3126,8 @@ fn a_dual_core_h7_snapshot_round_trips_to_identical_state() {
         .load("rcc", CLASS_NAME, STATE_VERSION, &Migrations::new())
         .unwrap();
     Device::load(&restored, &mut chunk.reader()).unwrap();
-    assert_eq!(*saved.regs.state.lock(), *restored.regs.state.lock());
+    let held = *saved.regs.state.lock();
+    assert_eq!(held, *restored.regs.state.lock());
     assert_eq!(peek(&restored, H7_C2_APB3ENR), 1 << 4);
     assert_eq!(peek(&restored, H7_GCR), 1 << 3);
 }

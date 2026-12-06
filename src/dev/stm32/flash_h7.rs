@@ -1892,7 +1892,8 @@ mod tests {
             .load("flash", CLASS_NAME, STATE_VERSION, &Migrations::new())
             .unwrap();
         Device::load(&restored, &mut chunk.reader()).unwrap();
-        assert_eq!(*saved.shared.state.lock(), *restored.shared.state.lock());
+        let held = saved.shared.state.lock().clone();
+        assert_eq!(held, *restored.shared.state.lock());
         assert_eq!(restored.peek(BOOT4_CUR), 0x1000_0830);
         assert_eq!(restored.peek(OPTSR_CUR) & OPTSR_BCM4, 0);
     }

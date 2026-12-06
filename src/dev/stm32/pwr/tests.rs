@@ -1564,7 +1564,8 @@ fn an_smps_h7_snapshot_round_trips_with_its_lock() {
         .load("pwr", CLASS_NAME, STATE_VERSION, &Migrations::new())
         .unwrap();
     Device::load(&restored, &mut chunk.reader()).unwrap();
-    assert_eq!(*saved.regs.state.lock(), *restored.regs.state.lock());
+    let held = *saved.regs.state.lock();
+    assert_eq!(held, *restored.regs.state.lock());
     poke(&restored, H7_CR3, 0x2);
     assert_eq!(peek(&restored, H7_CR3) & 0x3f, 0x4, "the lock came with it");
     tick(&restored, DELAY);
