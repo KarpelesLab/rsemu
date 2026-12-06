@@ -254,8 +254,10 @@ machine "stm32l476" {
   # are dropped. Bank 2's copy at 0x1FFF8000 is not mapped.
   object sysmem "rom" { size = 28K, fill = 0xff, image = "sysmem?" }
 
-  # SDMMC1: the older SDIO block under its L4 name.
-  object sdmmc1 "stm32.sdio" { slot = sd-slot }
+  # SDMMC1: the older SDIO block under its L4 name. `clock` is its 48 MHz
+  # kernel clock (RM0351 §45.3): a polled card-to-host transfer crosses
+  # DAT at `SDMMC_CK`, that clock / (CLKDIV + 2).
+  object sdmmc1 "stm32.sdio" { clock = hse * 6, slot = sd-slot }
 
   # DMA1/DMA2, seven channels each, with `CSELR` at +0xA8
   # (`DMA1_CSELR_BASE`), which picks one request per channel.

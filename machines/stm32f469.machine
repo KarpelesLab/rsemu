@@ -474,7 +474,10 @@ machine "stm32f469" {
   # register block is mapped into `dmabus` below as well as into `mem` — the
   # stream's beat is an ordinary bus read at `CPAR`, and `CPAR` points at this
   # peripheral's FIFO.
-  object sdio "stm32.sdio" { slot = sd-slot }
+  #
+  # `clock` is SDIOCLK, the 48 MHz PLL48CLK (RM0090 §31.3): a polled
+  # card-to-host transfer crosses DAT at `SDIO_CK`, SDIOCLK / (CLKDIV + 2).
+  object sdio "stm32.sdio" { clock = hse * 6, slot = sd-slot }
 
   # -- the external-interrupt path -------------------------------------------
   #

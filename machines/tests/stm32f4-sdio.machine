@@ -31,6 +31,10 @@ machine "stm32f4-sdio-test" {
   # of virtual time and slow enough that the firmware's wait loop really waits.
   osc dmaclk = 25000000 Hz
 
+  # SDIOCLK, the 48 MHz PLL48CLK of a real F4. The block is lazily advanced in
+  # it; its DMA transfers stay zero time, which is what this board tests.
+  osc sdioclk = 48000000 Hz
+
   space mem { width = 32 }
 
   object cpu "cpu.riscv" {
@@ -57,7 +61,7 @@ machine "stm32f4-sdio-test" {
   # The older SD host: RM0090 §31, not the H7's SDMMC. It takes no `space`,
   # because it is not a bus master — that is the whole difference, and it is why
   # there is a second object below.
-  object sdio "stm32.sdio" { slot = slot }
+  object sdio "stm32.sdio" { clock = sdioclk, slot = slot }
 
   # DMA2 in the stream face. It masters `mem`, which is how it reaches both the
   # SDIO's FIFO and the guest's RAM.

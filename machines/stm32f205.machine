@@ -275,8 +275,10 @@ machine "stm32f205" {
   object spi2 "stm32.spi" { clock = pclk1, variant = "f4", link = "wired" }
   object spi3 "stm32.spi" { clock = pclk1, variant = "f4", link = "wired" }
 
-  # The older SD host of the F2/F4 generation (RM0033 §26).
-  object sdio "stm32.sdio" { slot = sd-slot }
+  # The older SD host of the F2/F4 generation (RM0033 §26). `clock` is
+  # SDIOCLK, the 48 MHz PLL48CLK: a polled card-to-host transfer crosses DAT
+  # at `SDIO_CK`, SDIOCLK / (CLKDIV + 2).
+  object sdio "stm32.sdio" { clock = hse * 6, slot = sd-slot }
 
   # DMA1/DMA2, eight streams of eight channels each. With no CCM there is
   # no memory the core sees and the DMA does not, so they share `mem`.

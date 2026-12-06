@@ -407,8 +407,8 @@ fn reading_the_fifo_too_slowly_does_not_lose_data_and_raises_no_rxoverr() {
     // The other half of what the issue asked for, and the honest half. The card
     // only hands over a word when there is room for it, so the FIFO cannot
     // overrun and `RXOVERR` is unreachable — the same claim `stm32.sdmmc` makes
-    // about the same flag, for the same reason, and it stops being true the day
-    // this block gets a clock domain. What *is* testable is that a reader as
+    // about the same flag, for the same reason, and it stays true on a clocked
+    // block, where a full FIFO holds the card's clock. What *is* testable is that a reader as
     // slow as it likes still gets every byte, in order.
     let rig = rig();
     let want = pattern(0x11);
@@ -993,8 +993,9 @@ fn a_snapshot_carries_a_transfer_in_flight_and_the_words_in_the_fifo() {
 fn a_snapshot_with_an_impossible_fifo_is_refused() {
     let rig = rig();
     let mut bytes = snapshot(&rig.dev);
-    // The FIFO length is the first `u64` after the fourteen register words.
-    let at = bytes.len() - 8 - 1;
+    // The FIFO length is the first `u64` after the fourteen register words,
+    // ahead of the transfer flag and v2's tick and data phase.
+    let at = bytes.len() - V2_TAIL - 8 - 1;
     bytes[at] = 0xff;
     let reader = StateReader::new(&bytes).expect("a snapshot");
     let chunk = reader
@@ -1214,4 +1215,261 @@ fn a_reset_level_that_did_not_move_is_not_an_edge() {
         power,
         "a low that was already low resets nothing"
     );
+}
+
+// ---------------------------------------------------------------------------
+// #160: a polled card-to-host transfer, paced by SDIO_CK
+// ---------------------------------------------------------------------------
+
+/// The bytes v2 appends: the tick, the paced flag, the phase kind, its
+/// deadline and its word.
+const V2_TAIL: usize = 8 + 1 + 1 + 8 + 4;
+
+/// A controller with a clock, so a polled read is paced, and a card in its
+/// socket.
+fn clocked_rig() -> Rig {
+    let slot = Arc::new(Slot::new());
+    let card = card_of(8 * 1024 * 1024, true);
+    slot.insert(Arc::clone(&card)).expect("an empty socket");
+    Rig {
+        dev: Sdio::with_slot_clocked(slot, "sd0".to_string(), true),
+        card,
+    }
+}
+
+/// Let `ticks` of `SDIOCLK` pass, as the scheduler would between two polls.
+fn wait(dev: &Sdio, ticks: u64) {
+    let now = Device::current_tick(dev);
+    Device::advance_to(dev, now + ticks);
+}
+
+/// `ACMD51`, armed the way ST's L4 HAL arms it: eight bytes, an eight-byte
+/// block, card to host, no DMA, at the identification clock on one line.
+fn send_scr(dev: &Sdio, rca: u32) -> u32 {
+    poke(dev, R_CLKCR, 118);
+    poke(dev, R_DTIMER, 0x00ff_ffff);
+    poke(dev, R_DLEN, 8);
+    poke(
+        dev,
+        R_DCTRL,
+        (3 << DCTRL_DBLOCKSIZE_SHIFT) | DCTRL_DTDIR | DCTRL_DTEN,
+    );
+    command(dev, 55, rca << 16, WAITRESP_SHORT);
+    command(dev, 51, 0, WAITRESP_SHORT)
+}
+
+#[test]
+fn a_polled_scr_read_sees_its_words_before_dbckend() {
+    // RM0351 §45.3.1 and §45.8.10: the DPSM moves the data off DAT at the card
+    // clock and DATAEND sets once DCOUNT has counted it all; DBCKEND once the
+    // block's CRC has crossed too. The HAL's loop is "until DBCKEND (or an
+    // error), read the FIFO whenever RXDAVL", and it must leave with the SCR.
+    let rig = clocked_rig();
+    let dev = &rig.dev;
+    let rca = bring_up(dev);
+    let sta = send_scr(dev, rca);
+    assert_ne!(sta & STA_CMDREND, 0);
+    assert_eq!(
+        sta & (STA_DBCKEND | STA_DATAEND | STA_RXDAVL),
+        0,
+        "nothing has crossed DAT inside the write that sent the command"
+    );
+    assert_ne!(sta & STA_RXACT, 0, "the DPSM is receiving");
+    assert_eq!(peek(dev, R_DCOUNT), 8);
+
+    let mut scr = Vec::new();
+    let mut polls = 0;
+    loop {
+        let sta = peek(dev, R_STA);
+        if sta & (STA_RXOVERR | STA_DCRCFAIL | STA_DTIMEOUT | STA_DBCKEND) != 0 {
+            break;
+        }
+        if sta & STA_RXDAVL != 0 {
+            scr.extend_from_slice(&peek(dev, R_FIFO).to_le_bytes());
+        }
+        // A HAL loop iteration is well under a microsecond; a word at
+        // 400 kHz on one line is 80 us.
+        wait(dev, 20);
+        polls += 1;
+        assert!(polls < 100_000, "DBCKEND never came");
+    }
+    assert_eq!(scr, rig.card.identity().scr, "the SCR the card sent");
+    let sta = peek(dev, R_STA);
+    assert_ne!(sta & STA_DATAEND, 0);
+    assert_eq!(sta & (STA_RXDAVL | STA_RXACT | STA_DTIMEOUT), 0);
+    assert_eq!(peek(dev, R_DCOUNT), 0);
+}
+
+#[test]
+fn a_paced_word_lands_after_its_bits_and_dbckend_after_the_crc() {
+    // At CLKDIV = 118 a bit is 120 ticks: the start bit and 32 data bits on
+    // one line put the first word 33 bits after the command, the second 32
+    // after that, and DBCKEND 17 bits (CRC16, end bit) after the last.
+    let rig = clocked_rig();
+    let dev = &rig.dev;
+    let rca = bring_up(dev);
+    send_scr(dev, rca);
+    let bit = 120;
+    wait(dev, 33 * bit - 1);
+    assert_eq!(peek(dev, R_STA) & STA_RXDAVL, 0, "a tick early");
+    assert_eq!(peek(dev, R_FIFOCNT), 2);
+    wait(dev, 1);
+    assert_ne!(peek(dev, R_STA) & STA_RXDAVL, 0, "the first word");
+    assert_eq!(peek(dev, R_DCOUNT), 4, "DCOUNT follows the data");
+    // A slow reader: the second word lands behind the first, and the block
+    // closes, whether or not the FIFO has been read.
+    wait(dev, 32 * bit);
+    assert_eq!(peek(dev, R_DCOUNT), 0);
+    assert_eq!(
+        peek(dev, R_STA) & STA_DBCKEND,
+        0,
+        "the CRC is still crossing"
+    );
+    wait(dev, 17 * bit - 1);
+    assert_eq!(peek(dev, R_STA) & STA_DBCKEND, 0);
+    wait(dev, 1);
+    let sta = peek(dev, R_STA);
+    assert_ne!(sta & STA_DBCKEND, 0);
+    assert_ne!(sta & STA_DATAEND, 0);
+    assert_ne!(sta & STA_RXDAVL, 0, "with both words still in the FIFO");
+    let mut scr = Vec::new();
+    while peek(dev, R_STA) & STA_RXDAVL != 0 {
+        scr.extend_from_slice(&peek(dev, R_FIFO).to_le_bytes());
+    }
+    assert_eq!(scr, rig.card.identity().scr);
+}
+
+#[test]
+fn a_polled_block_read_fills_the_fifo_over_time_and_holds_the_card_when_full() {
+    // ST's F4 HAL polled read: "while not DATAEND, if RXFIFOHF read eight",
+    // then drain what RXDAVL says is left.
+    let rig = clocked_rig();
+    let dev = &rig.dev;
+    let want = pattern(0x77);
+    rig.card.write_media(0, &want).expect("inside the card");
+    bring_up(dev);
+    arm_data(dev, BLOCK as u32, true, 0);
+    command(dev, 17, 0, WAITRESP_SHORT);
+    assert_eq!(peek(dev, R_STA) & STA_RXDAVL, 0, "zero time is gone");
+
+    // Four lines at CLKDIV = 1: three ticks a bit, 24 a word. Nobody reads
+    // for long enough to move the whole block: the FIFO fills and stops.
+    wait(dev, 10_000);
+    let sta = peek(dev, R_STA);
+    assert_ne!(sta & STA_RXFIFOF, 0);
+    assert_eq!(sta & (STA_RXOVERR | STA_DATAEND), 0, "held, not overrun");
+    assert_eq!(peek(dev, R_DCOUNT), (BLOCK - 32 * 4) as u32);
+
+    let mut got = Vec::new();
+    let mut polls = 0;
+    while peek(dev, R_STA) & STA_DATAEND == 0 {
+        if peek(dev, R_STA) & STA_RXFIFOHF != 0 {
+            for _ in 0..8 {
+                got.extend_from_slice(&peek(dev, R_FIFO).to_le_bytes());
+            }
+        }
+        wait(dev, 7);
+        polls += 1;
+        assert!(polls < 100_000, "DATAEND never came");
+    }
+    while peek(dev, R_STA) & STA_RXDAVL != 0 {
+        got.extend_from_slice(&peek(dev, R_FIFO).to_le_bytes());
+    }
+    assert_eq!(got, want);
+    assert_eq!(peek(dev, R_STA) & (STA_RXOVERR | STA_DTIMEOUT), 0);
+}
+
+#[test]
+fn a_dma_transfer_on_a_clocked_block_is_still_zero_time() {
+    // `DMAEN`: the stream drains the FIFO, and the request line converges
+    // exactly as on a block with no clock.
+    let rig = clocked_rig();
+    let dev = &rig.dev;
+    let want = pattern(0x21);
+    rig.card.write_media(0, &want).expect("inside the card");
+    bring_up(dev);
+    arm_data(dev, BLOCK as u32, true, DCTRL_DMAEN);
+    let sta = command(dev, 17, 0, WAITRESP_SHORT);
+    assert_ne!(sta & STA_RXFIFOF, 0, "filled inside the command, as before");
+    assert!(dev.dma_requesting());
+    let mut got = Vec::new();
+    while dev.dma_requesting() {
+        got.extend_from_slice(&peek(dev, R_FIFO).to_le_bytes());
+    }
+    assert_eq!(got, want);
+    assert_ne!(peek(dev, R_STA) & STA_DATAEND, 0);
+}
+
+#[test]
+fn a_debug_read_does_not_advance_a_paced_transfer() {
+    let rig = clocked_rig();
+    let dev = &rig.dev;
+    let rca = bring_up(dev);
+    send_scr(dev, rca);
+    wait(dev, 33 * 120);
+    let word = peek_debug(dev, R_FIFO);
+    assert_eq!(peek_debug(dev, R_FIFO), word, "the word is still there");
+    assert_eq!(peek_debug(dev, R_DCOUNT), 4);
+    assert_eq!(peek(dev, R_FIFO), word, "and the guest gets it");
+}
+
+#[test]
+fn a_snapshot_carries_a_paced_transfer_part_way_across_dat() {
+    let rig = clocked_rig();
+    let dev = &rig.dev;
+    let rca = bring_up(dev);
+    send_scr(dev, rca);
+    wait(dev, 33 * 120 + 50);
+    let saved = snapshot(dev);
+
+    let other = clocked_rig();
+    // The card's own state is its own device's chunk; this one only has to
+    // carry what has left it, so the second card is put in the same place.
+    let rca2 = bring_up(&other.dev);
+    send_scr(&other.dev, rca2);
+    restore(&other.dev, &saved);
+    assert_eq!(snapshot(&other.dev), saved, "identical state");
+    assert_eq!(Device::current_tick(&other.dev), Device::current_tick(dev));
+    // Both go on the same way: the second word, then the CRC.
+    for d in [dev, &other.dev] {
+        wait(d, 32 * 120 + 17 * 120);
+        assert_ne!(peek(d, R_STA) & STA_DBCKEND, 0);
+    }
+    let words = |d: &Sdio| (peek(d, R_FIFO), peek(d, R_FIFO));
+    assert_eq!(words(dev), words(&other.dev));
+
+    // A paced transfer cannot be restored into a block with no clock.
+    let unclocked = rig_with(None);
+    let reader = StateReader::new(&saved).expect("a snapshot");
+    let chunk = reader
+        .load("sdio", CLASS.name, CLASS.version, &Migrations::new())
+        .expect("the chunk is there");
+    assert!(unclocked.dev.load(&mut chunk.reader()).is_err());
+}
+
+#[test]
+fn a_v1_snapshot_upgrades_to_an_unpaced_v2() {
+    let first = rig();
+    bring_up(&first.dev);
+    arm_data(&first.dev, BLOCK as u32, true, 0);
+    let v2 = snapshot(&first.dev);
+    let reader = StateReader::new(&v2).expect("a snapshot");
+    let (_, _, body) = reader.load_raw("sdio").expect("the chunk");
+    let mut shape = MachineShape::new();
+    shape.add_device("sdio", CLASS.name).expect("a fresh shape");
+    let mut w = StateWriter::new(shape);
+    w.raw_chunk("sdio", CLASS.name, 1, &body[..body.len() - V2_TAIL])
+        .expect("a v1 chunk");
+    let v1 = w.to_vec().expect("a snapshot");
+
+    let mut steps = Migrations::new();
+    migrations(&mut steps).expect("registers once");
+    let reader = StateReader::new(&v1).expect("a snapshot");
+    let chunk = reader
+        .load("sdio", CLASS.name, STATE_VERSION, &steps)
+        .expect("upgrades");
+    assert!(chunk.migrated());
+    let other = rig();
+    other.dev.load(&mut chunk.reader()).expect("loads");
+    assert_eq!(snapshot(&other.dev), v2, "and saves as the v2 it now is");
 }

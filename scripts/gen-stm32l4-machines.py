@@ -774,8 +774,10 @@ def body(name, p):
         w("  # (RM0432 §54). It masters the bus through the firewall's DMA window.")
         w(f"  object sdmmc1 \"stm32.sdmmc\" {{ slot = sd-slot, space = {dspace} }}")
     else:
-        w("  # SDMMC1: the older SDIO block under its L4 name.")
-        w("  object sdmmc1 \"stm32.sdio\" { slot = sd-slot }")
+        w("  # SDMMC1: the older SDIO block under its L4 name. `clock` is its 48 MHz")
+        w("  # kernel clock (RM0351 §45.3): a polled card-to-host transfer crosses")
+        w("  # DAT at `SDMMC_CK`, that clock / (CLKDIV + 2).")
+        w("  object sdmmc1 \"stm32.sdio\" { clock = hse * 6, slot = sd-slot }")
     w("")
     if l4p:
         w("  # DMA1/DMA2, seven channels each, with no `CSELR`: their requests come")
