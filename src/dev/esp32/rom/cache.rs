@@ -39,10 +39,10 @@ pub(super) fn functions(t: &mut Vec<(&'static str, Func)>) {
         ("Cache_Dbus_MMU_Set", s3_mmu_set),
         ("ROM_Boot_Cache_Init", ok),
         ("Cache_Owner_Init", ok),
-        ("Cache_Disable_ICache", ret_zero),
-        ("Cache_Disable_DCache", ret_zero),
-        ("Cache_Enable_ICache", ok),
-        ("Cache_Enable_DCache", ok),
+        ("Cache_Disable_ICache", s3_disable),
+        ("Cache_Disable_DCache", s3_disable),
+        ("Cache_Enable_ICache", s3_enable),
+        ("Cache_Enable_DCache", s3_enable),
         ("rom_Cache_Suspend_ICache", ret_zero),
         ("rom_Cache_Suspend_DCache", ret_zero),
         ("Cache_Resume_ICache", ok),
@@ -97,6 +97,39 @@ pub(super) fn functions(t: &mut Vec<(&'static str, Func)>) {
         ("Cache_Address_Through_ICache", ret_one),
         ("Cache_Address_Through_DCache", ret_one),
     ]);
+}
+
+/// EXTMEM's cache control register for the S3 ROM function at `pc`: the
+/// ICache's or the DCache's (S3 TRM v1.8 chapter 4; ESP-IDF's
+/// `soc/extmem_reg.h`).
+fn s3_ctrl(rom: &Rom, pc: u32) -> u32 {
+    let name = rom.funcs.get(&pc).map_or("", |f| f.0);
+    let off = if name.contains("ICache") {
+        crate::dev::esp32::extmem::ICACHE_CTRL
+    } else {
+        crate::dev::esp32::extmem::DCACHE_CTRL
+    };
+    0x600c_4000 + off
+}
+
+/// `Cache_Enable_ICache(autoload)` / `Cache_Enable_DCache(autoload)`: set
+/// the enable bit.
+fn s3_enable(rom: &Rom, c: &mut NativeCall<'_, '_>) -> Outcome {
+    let reg = s3_ctrl(rom, c.pc());
+    let v = c.read(reg, 4).unwrap_or(0);
+    c.write(reg, 4, v | 1);
+    c.ret(0);
+    Outcome::Done
+}
+
+/// `Cache_Disable_ICache()` / `Cache_Disable_DCache()`: clear it, and return
+/// the autoload setting (none here).
+fn s3_disable(rom: &Rom, c: &mut NativeCall<'_, '_>) -> Outcome {
+    let reg = s3_ctrl(rom, c.pc());
+    let v = c.read(reg, 4).unwrap_or(0);
+    c.write(reg, 4, v & !1);
+    c.ret(0);
+    Outcome::Done
 }
 
 fn ok(_: &Rom, c: &mut NativeCall<'_, '_>) -> Outcome {

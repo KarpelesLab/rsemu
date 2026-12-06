@@ -5,12 +5,20 @@
 //! rsemu's caches hold no lines (`super::cache` reads the arrays directly),
 //! so every operation the cache controller would carry out — sync, lock,
 //! occupy, preload, autoload, freeze — is finished the moment it is asked
-//! for. Everything is stored, and every "done" flag reads set: `LOCK_DONE`,
-//! `SYNC_DONE`, `OCCUPY_DONE`, `PRELOAD_DONE`, `AUTOLOAD_DONE` and
-//! `FREEZE_DONE` in their control registers, and `EXTMEM_CACHE_STATE`
+//! for. Everything is stored, every "done" flag reads set — `LOCK_DONE`,
+//! `SYNC_DONE`, `OCCUPY_DONE`, `PRELOAD_DONE` and `AUTOLOAD_DONE` in their
+//! control registers — `FREEZE_DONE` follows `FREEZE_EN` (frozen, then
+//! thawed, both of which ESP-IDF waits for), and `EXTMEM_CACHE_STATE`
 //! (`0x130`) shows both caches idle (state 1 in `ICACHE_STATE`, bits 11:0,
 //! and `DCACHE_STATE`, bits 23:12), which ESP-IDF polls before it touches a
 //! cache.
+//!
+//! The registers come out of reset as the mask ROM leaves them for the
+//! image it boots: both caches enabled (`EXTMEM_DCACHE_CTRL_REG` and
+//! `EXTMEM_ICACHE_CTRL_REG` bit 0), which ESP-IDF's
+//! `spi_flash_cache_enabled()` reads before its SPI master will take a
+//! buffer in PSRAM. The ROM model's `Cache_Enable_*`/`Cache_Disable_*`
+//! set and clear them from there.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -47,12 +55,25 @@ const DONE: &[(u32, u32)] = &[
     (0x088, 1 << 1),
     (0x094, 1 << 1),
     (0x0a0, 1 << 3),
-    (0x150, 1 << 2),
-    (0x154, 1 << 2),
 ];
+/// `EXTMEM_ICACHE_FREEZE_REG` and `EXTMEM_DCACHE_FREEZE_REG`.
+const FREEZE_I: u32 = 0x150;
+const FREEZE_D: u32 = 0x154;
 /// `EXTMEM_CACHE_STATE_REG`, both caches idle.
 const CACHE_STATE: u32 = 0x130;
 const IDLE: u32 = (1 << 12) | 1;
+/// `EXTMEM_DCACHE_CTRL_REG` and `EXTMEM_ICACHE_CTRL_REG`, whose bit 0 is
+/// the cache's enable.
+pub(crate) const DCACHE_CTRL: u32 = 0x000;
+pub(crate) const ICACHE_CTRL: u32 = 0x060;
+
+/// The words as the ROM leaves them: both caches enabled.
+fn booted() -> Vec<u32> {
+    let mut words = alloc::vec![0; WORDS];
+    words[(DCACHE_CTRL / 4) as usize] = 1;
+    words[(ICACHE_CTRL / 4) as usize] = 1;
+    words
+}
 
 struct Regs {
     words: Mutex<Vec<u32>>,
@@ -69,6 +90,13 @@ impl Block for Regs {
         let v = self.words.lock()[(offset / 4) as usize];
         if offset == CACHE_STATE {
             return IDLE;
+        }
+        // A freeze (`EXTMEM_ICACHE_FREEZE_REG`, `EXTMEM_DCACHE_FREEZE_REG`):
+        // `FREEZE_DONE` (bit 2) follows `FREEZE_EN` (bit 0), set once the
+        // cache has frozen and clear once it has thawed — ESP-IDF waits for
+        // both.
+        if matches!(offset, FREEZE_I | FREEZE_D) {
+            return (v & !(1 << 2)) | ((v & 1) << 2);
         }
         match DONE.iter().find(|(o, _)| *o == offset) {
             Some(&(_, bit)) => v | bit,
@@ -106,7 +134,7 @@ impl Extmem {
     #[must_use]
     pub fn fresh() -> Extmem {
         let regs = Arc::new(Regs {
-            words: Mutex::with_rank(LockRank::DEVICE, alloc::vec![0; WORDS]),
+            words: Mutex::with_rank(LockRank::DEVICE, booted()),
         });
         let region: RegionRef = Arc::new(Region::io(
             CLASS_NAME,
@@ -152,7 +180,7 @@ impl Device for Extmem {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        self.regs.words.lock().fill(0);
+        *self.regs.words.lock() = booted();
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -212,6 +240,12 @@ mod tests {
     fn every_operation_is_done_and_the_caches_idle() {
         let a = Extmem::fresh();
         assert_eq!(a.peek(CACHE_STATE), IDLE);
+        assert_eq!(a.peek(DCACHE_CTRL) & 1, 1, "the ROM leaves the dcache on");
+        assert_eq!(a.peek(ICACHE_CTRL) & 1, 1, "and the icache");
+        a.regs.write(FREEZE_D, 1, !0);
+        assert_eq!(a.peek(FREEZE_D) & 4, 4, "frozen");
+        a.regs.write(FREEZE_D, 0, !0);
+        assert_eq!(a.peek(FREEZE_D) & 4, 0, "thawed");
         a.regs.write(0x028, 1, !0);
         assert_eq!(a.peek(0x028), 1 | (1 << 3), "sync done");
         a.regs.write(0x200, 0x1234, !0);
