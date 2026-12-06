@@ -20,9 +20,18 @@
 //! | `0x98`, `0x9c` | `GPPUDCLK0`/`1` | the pull clocks |
 //! | `0xb0` | test | stored |
 //!
-//! The block is at bus address `0x7e200000` (ARM `0x20200000`); the region is
-//! `0xb4` bytes. 32-bit accesses only (§6.1: "All accesses are assumed to be
-//! 32-bit"). Bits for pins past 53 read zero and ignore writes.
+//! The block is at bus address `0x7e200000` (ARM `0x20200000`); its registers
+//! end at `0xb4` and the block answers the whole 4 KiB page, as a `mmap` of
+//! `/dev/gpiomem` sees it. Past the test register, every word reads
+//! [`UNIMPLEMENTED`], `0x6770696f` — the block's name, "gpio", in ASCII — and
+//! ignores writes: that is what the part answers there, and user-space GPIO
+//! libraries read the BCM2711's pull registers (`0xe4`–`0xf0`) and compare
+//! against it to tell a BCM2711 from its predecessors. Learnt from the
+//! hardware's observed behaviour, which the Raspberry Pi community documents;
+//! a bus fault there kills SeedSigner's button handling at start-up. The
+//! reserved gaps inside the documented map read zero. 32-bit accesses only
+//! (§6.1: "All accesses are assumed to be 32-bit"). Bits for pins past 53 read
+//! zero and ignore writes.
 //!
 //! # Pins and levels
 //!
@@ -119,9 +128,12 @@ pub const CLASS_NAME: &str = "bcm2835.gpio";
 /// The snapshot chunk version. Bump with the encoding, never on its own.
 const STATE_VERSION: u32 = 1;
 
-/// How much address space the block answers: `GPFSEL0` through the test
-/// register.
-pub const REGISTER_WINDOW_LEN: u64 = 0xb4;
+/// How much address space the block answers: one 4 KiB page, `GPFSEL0`
+/// through the test register and then [`UNIMPLEMENTED`].
+pub const REGISTER_WINDOW_LEN: u64 = 0x1000;
+
+/// What a word past the documented registers reads: "gpio", little-endian.
+pub const UNIMPLEMENTED: u32 = 0x6770_696f;
 
 /// How many pins there are.
 pub const PINS: u32 = 54;
@@ -246,6 +258,8 @@ impl State {
             GPPUD => self.pud,
             o @ (GPPUDCLK0 | 0x9c) => half(self.pudclk, (o - GPPUDCLK0) / 4),
             TEST => self.test,
+            // Past the documented registers the block answers its name.
+            o if o > TEST => UNIMPLEMENTED,
             // GPSET and GPCLR are write-only; the gaps are reserved.
             _ => 0,
         }
@@ -716,6 +730,26 @@ mod tests {
 
     fn up(p: &Probe) -> bool {
         p.level.load(Ordering::Relaxed) != 0
+    }
+
+    #[test]
+    fn past_the_registers_the_page_reads_the_block_name() {
+        let g = Gpio::with_pulls(0);
+        let mut word = [0u8; 4];
+        for at in [0xb4, 0xe4, 0xf0, 0xffc] {
+            g.regs.read(at, &mut word, MemAttrs::DEFAULT).unwrap();
+            assert_eq!(u32::from_le_bytes(word), UNIMPLEMENTED, "{at:#x}");
+            assert_eq!(&word, b"oipg", "\"gpio\" as a little-endian word");
+        }
+        g.regs
+            .write(0xf0, &[1, 2, 3, 4], MemAttrs::DEFAULT)
+            .unwrap();
+        g.regs.read(0xf0, &mut word, MemAttrs::DEFAULT).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(word),
+            UNIMPLEMENTED,
+            "writes are ignored"
+        );
     }
 
     #[test]

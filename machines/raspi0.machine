@@ -186,7 +186,7 @@ machine "raspi0" {
   map mem 0x20100000 size 4K     = pm
   map mem 0x20101000 size 8K     = cm
   map mem 0x20104000 size 4K     = rng
-  map mem 0x20200000 size 0xb4   = gpio
+  map mem 0x20200000 size 4K     = gpio
   map mem 0x20201000 size 4K     = uart0
   map mem 0x20202000 size 256    = sdhost
   map mem 0x20203000 size 0x24   = i2s
