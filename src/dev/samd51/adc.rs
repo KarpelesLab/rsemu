@@ -123,20 +123,56 @@
 //! `ADCn_INSTANCE_ID`), every register but `INTFLAG` is guarded by the PAC
 //! (§45.5.8).
 //!
+//! # The PTC
+//!
+//! ADC0 serves the peripheral touch controller (§45.1's note; the DFP's
+//! `ADC0_TOUCH_IMPLEMENTED`, and `MUXPOS` 0x1F, "PTC output (only on ADC0)").
+//! Microchip documents the PTC's registers only inside its QTouch library
+//! (§50.6), so this is a **black-box model of what that library does to
+//! ADC0**, taken from the BitBox02's released firmware (v9.29.0) run
+//! unmodified with ADC0's accesses traced. No Microchip QTouch code or header
+//! was read or disassembled; the library was observed only through the bus.
+//!
+//! What the trace shows, per measurement of one sensor node: the library
+//! writes the Y lines to measure to `0x28` (one bit per line — the
+//! BitBox02's eight are `Y20`, `Y21`, `Y26`–`Y31`), the X lines to `0x24`
+//! (zero: self-capacitance), a compensation setting to `0x1c` (low 16 bits;
+//! the bits above change as the library tunes them), `INPUTCTRL` with
+//! `MUXPOS` = PTC, `CTRLB` = 10-bit, `AVGCTRL` = 512 samples and `SAMPCTRL`;
+//! it enables ADC0, triggers one conversion with `SWTRIG.START`, waits for
+//! `RESRDY` and reads `RESULT`. That result is the node's signal. Offsets
+//! `0x15`–`0x2b` (reserved in §45.7) are storage that reads back; `0x18` and
+//! `0x20` are written as configuration and do nothing here.
+//!
+//! The model makes `MUXPOS` = PTC sample a level that depends on what was
+//! latched at the conversion's start: the selected lines' sensor
+//! capacitance (8 pF each for self-capacitance, 2 pF for a mutual node),
+//! plus — or, mutual, minus — the finger on them, against the compensation
+//! capacitor, at mid-scale when they balance and 205 12-bit codes per pF
+//! either side, clamped to the converter's range. The compensation setting is
+//! read as four digits, a nibble each, worth 6.75 fF, 67.5 fF, 675 fF and
+//! 6.75 pF (the top one two bits wide). All of those numbers are the
+//! model's, chosen so that the library's own tuning lands where a real
+//! sensor would put it: what was observed is that with a constant zero the
+//! library walks the setting down nibble by nibble (`0x1234`, `0x0014`,
+//! `0x0004`) — the signal rises as compensation falls — and with this
+//! response it settles at its first setting and runs its normal scan, and a
+//! 2 pF finger on one line for a third of a second is a tap the firmware
+//! acts on. A different silicon gain would move the setting the library
+//! picks, not what firmware does with it.
+//!
+//! The fingers are [`Electrodes`]: femtofarads per Y line, a host object
+//! named by the `ptc` property (ADC0 only) and touched through the
+//! record/replay seam ([`ptc`]), and carried in the snapshot.
+//!
 //! # Not modelled
 //!
 //! * **Host–client operation** (`ADC1.CTRLA.SLAVEEN`, `ADC0.CTRLA.DUALSEL`,
 //!   §45.6.3.5): `SLAVEEN` is storage on ADC1 (and reads zero on ADC0); ADC1
 //!   is never driven from ADC0's controls.
-//! * The **PTC**. ADC0 serves the touch controller (§45.1's note; the DFP's
-//!   `ADC0_TOUCH_IMPLEMENTED`, and `MUXPOS` 0x1F, "PTC output (only on
-//!   ADC0)"), whose registers Microchip publishes only inside its QTouch
-//!   library (§50.6). Run black-box, the BitBox02's released firmware and
-//!   boot loader reset ADC0 and write `0xfc300000` to offset `0x20`, inside
-//!   the span §45.7 marks reserved. That span is kept as storage on ADC0, so
-//!   what the library writes reads back; nothing in it acts, and the PTC
-//!   input reads zero volts. `docs/platforms/samd51.md` says why no more is
-//!   modelled.
+//! * Of the PTC, anything the library does not observably depend on: the
+//!   charge-transfer timing, the series resistors and prescaler the bits of
+//!   `0x18`, `0x1c` and `0x20` may select, the driven shield, and noise.
 //! * Rail-to-rail operation, reference compensation, `CALIB`'s bias trims,
 //!   the debugger halt (`DBGCTRL`), on-demand and standby behaviour: storage
 //!   with no effect on an ideal converter.
@@ -165,7 +201,7 @@ use alloc::format;
 use alloc::sync::{Arc, Weak};
 
 const CLASS_NAME: &str = "samd51.adc";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 // CTRLA.
 const SWRST: u32 = 1 << 0;
@@ -246,6 +282,24 @@ const R_PTC: u32 = 0x100;
 const PTC_FIRST: u32 = 0x15;
 const PTC_LAST: u32 = 0x2b;
 const PTC_BYTES: usize = (PTC_LAST - PTC_FIRST + 1) as usize;
+
+/// `MUXPOS` selecting the PTC's output (the DFP: "PTC output (only on
+/// ADC0)").
+const MUX_PTC: u32 = 0x1f;
+/// How many Y lines the PTC has (`Y[31:0]`, DS Table 5-1).
+pub const PTC_LINES: usize = 32;
+/// Where the QTouch library writes the Y lines it measures (a bit each).
+const PTC_Y: u32 = 0x28;
+/// Where it writes the X lines: zero for a self-capacitance measurement.
+const PTC_X: u32 = 0x24;
+/// Where it writes the compensation capacitor.
+const PTC_CC: u32 = 0x1c;
+/// A self-capacitance sensor's own capacitance, in femtofarads.
+const PTC_SELF_FF: i64 = 8_000;
+/// A mutual-capacitance node's, in femtofarads.
+const PTC_MUTUAL_FF: i64 = 2_000;
+/// 12-bit codes per picofarad of imbalance.
+const PTC_GAIN: i64 = 205;
 
 fn layout(at: u32) -> Option<periph::Place> {
     Some(match at {
@@ -328,6 +382,8 @@ struct Analog {
     ptat: u32,
     ctat: u32,
     dac0: u32,
+    /// What a finger adds to each PTC Y line, in femtofarads.
+    touch: [u32; PTC_LINES],
 }
 
 impl Analog {
@@ -382,6 +438,7 @@ impl Analog {
             ptat: w[AIN + 8],
             ctat: w[AIN + 9],
             dac0: w[AIN + 10],
+            touch: [0; PTC_LINES],
         }
     }
 
@@ -435,6 +492,11 @@ struct Conf {
     gaincorr: u32,
     offsetcorr: u32,
     prescaler: u32,
+    /// ADC0's PTC: the Y lines, the X lines and the compensation capacitor
+    /// the library selected (module docs, "The PTC").
+    ptc_y: u32,
+    ptc_x: u32,
+    ptc_cc: u32,
 }
 
 impl Conf {
@@ -491,8 +553,39 @@ impl Conf {
         }
     }
 
+    /// The PTC's output, as a 12-bit code: see the module docs.
+    fn ptc_code(&self, analog: &Analog) -> i64 {
+        let (y, x, cc) = (self.ptc_y, self.ptc_x, self.ptc_cc);
+        if y == 0 {
+            return 0;
+        }
+        // The compensation capacitor, in hundredths of a femtofarad: four
+        // binary-coded digits, each worth ten of the one below (the
+        // assumption the module docs state).
+        let comp = i64::from(cc & 0xf) * 675
+            + i64::from(cc >> 4 & 0xf) * 6_750
+            + i64::from(cc >> 8 & 0xf) * 67_500
+            + i64::from(cc >> 12 & 3) * 675_000;
+        let finger: i64 = (0..PTC_LINES)
+            .filter(|&n| y >> n & 1 != 0)
+            .map(|n| i64::from(analog.touch[n]))
+            .sum();
+        let lines = i64::from(y.count_ones());
+        // Self capacitance: the sensor and a finger against the
+        // compensation; mutual: a finger takes charge away.
+        let sensed = if x == 0 {
+            lines * PTC_SELF_FF + finger
+        } else {
+            lines * PTC_MUTUAL_FF - finger
+        } * 100;
+        (2048 + (sensed - comp) * PTC_GAIN / 100_000).clamp(0, 4095)
+    }
+
     /// One sample of `analog`, as a signed code of `bits()` bits.
     fn sample(&self, analog: &Analog) -> i32 {
+        if !self.diff() && self.inputctrl & 0x1f == MUX_PTC {
+            return (self.ptc_code(analog) >> (12 - self.bits())) as i32;
+        }
         let vref = i64::from(analog.reference(self.refctrl & 0xf));
         let vp = i64::from(analog.positive(self.inputctrl & 0x1f));
         let code = if self.diff() {
@@ -641,7 +734,17 @@ impl State {
             gaincorr: self.gaincorr,
             offsetcorr: self.offsetcorr,
             prescaler: self.ctrla >> 8 & 7,
+            ptc_y: self.ptc_reg(PTC_Y, 4),
+            ptc_x: self.ptc_reg(PTC_X, 4),
+            ptc_cc: self.ptc_reg(PTC_CC, 2),
         }
+    }
+
+    /// A PTC register of the window, `len` bytes little-endian from `at`.
+    fn ptc_reg(&self, at: u32, len: u32) -> u32 {
+        (0..len).fold(0, |v, i| {
+            v | u32::from(self.ptc[(at + i - PTC_FIRST) as usize]) << (8 * i)
+        })
     }
 
     /// Start a conversion now, or note one for when the one in flight ends.
@@ -784,6 +887,133 @@ impl State {
     }
 }
 
+/// ADC0's PTC electrodes: what a finger adds to each Y line, in
+/// femtofarads. A host object, shared by the device that reads it and the
+/// host that touches it (`ptc::open`), so the touch crosses into the machine
+/// through the record/replay seam and nowhere else.
+#[derive(Debug)]
+pub struct Electrodes {
+    touch: Mutex<[u32; PTC_LINES]>,
+}
+
+impl Default for Electrodes {
+    fn default() -> Electrodes {
+        Electrodes::new()
+    }
+}
+
+impl Electrodes {
+    /// Nothing touching.
+    #[must_use]
+    pub fn new() -> Electrodes {
+        Electrodes {
+            touch: Mutex::with_rank(LockRank::DEVICE, [0; PTC_LINES]),
+        }
+    }
+
+    /// Put `femtofarads` of finger on Y line `line` (0 lifts it). A line
+    /// past `Y31` is ignored. Takes effect at the next conversion to end.
+    pub fn set(&self, line: usize, femtofarads: u32) {
+        if let Some(slot) = self.touch.lock().get_mut(line) {
+            *slot = femtofarads;
+        }
+    }
+
+    /// What every Y line has on it, `Y0` first.
+    #[must_use]
+    pub fn levels(&self) -> [u32; PTC_LINES] {
+        *self.touch.lock()
+    }
+
+    fn restore(&self, levels: [u32; PTC_LINES]) {
+        *self.touch.lock() = levels;
+    }
+}
+
+/// The build's named PTC touch ports — the same rendezvous `keypad::keys`
+/// and `ft6x06::touch` use: a name travels from the machine file into
+/// ADC0's constructor, and the host and the device resolve it against the
+/// build's own [`HostObjects`](crate::core::hosts::HostObjects).
+pub mod ptc {
+    use super::{Electrodes, PTC_LINES};
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+
+    use crate::core::error::Result;
+    use crate::core::hosts::{HostKind, HostObjects};
+    use crate::core::props::Props;
+    use crate::core::record::{Channel, FnSink, InputSink};
+
+    /// The kind a touch port is filed under in a build's [`HostObjects`].
+    pub const KIND: HostKind = HostKind::door("ptc", make_sink);
+
+    /// How many bytes one recorded change is: the Y line, then the
+    /// femtofarads on it as a little-endian `u32`. A level: the payload says
+    /// what is on the line now. A longer payload is several, in order; a
+    /// trailing partial one is discarded.
+    pub const RECORD_BYTES: usize = 5;
+
+    /// The port `name` in `hosts`, created on first mention: the host side.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Config`] if another kind of host object holds the name.
+    pub fn open(hosts: &HostObjects, name: &str) -> Result<Arc<Electrodes>> {
+        hosts.open(KIND, name, Electrodes::new)
+    }
+
+    /// The port `name` in the build `props` belong to: the device side. A
+    /// `Props` that belongs to no build gets private electrodes.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`].
+    pub fn attach(props: &Props, name: &str) -> Result<Arc<Electrodes>> {
+        props.host(KIND, name, Electrodes::new)
+    }
+
+    /// Every open name, in order.
+    #[must_use]
+    pub fn names(hosts: &HostObjects) -> Vec<String> {
+        hosts.names(KIND)
+    }
+
+    /// One change, encoded for [`channel`].
+    #[must_use]
+    pub fn contact(line: u8, femtofarads: u32) -> [u8; RECORD_BYTES] {
+        let [a, b, c, d] = femtofarads.to_le_bytes();
+        [line, a, b, c, d]
+    }
+
+    /// The record/replay channel the port `name` is touched through:
+    /// `ptc:<name>`.
+    #[must_use]
+    pub fn channel(name: &str) -> Channel {
+        Channel::new(KIND, name)
+    }
+
+    /// The [`InputSink`] that applies a recorded payload to `electrodes`.
+    /// No rewind hook: a finger is a level, and the level is in ADC0's
+    /// snapshot.
+    #[must_use]
+    pub fn sink(electrodes: &Arc<Electrodes>) -> Arc<dyn InputSink> {
+        let electrodes = Arc::clone(electrodes);
+        Arc::new(FnSink::new("ptc", move |payload: &[u8]| {
+            let (changes, _partial) = payload.as_chunks::<RECORD_BYTES>();
+            for [line, a, b, c, d] in changes {
+                if usize::from(*line) < PTC_LINES {
+                    electrodes.set(usize::from(*line), u32::from_le_bytes([*a, *b, *c, *d]));
+                }
+            }
+        }))
+    }
+
+    fn make_sink(object: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn InputSink>> {
+        Some(sink(&Arc::clone(object).downcast::<Electrodes>().ok()?))
+    }
+}
+
 /// What a `samd51.adc` publishes for a sibling that drives one of its
 /// internal levels — the DAC, whose output 0 is the `DAC0` input: an opaque
 /// handle to the block, downcast to `Shared<Adc>`, whose
@@ -801,9 +1031,18 @@ pub struct Adc {
     state: Mutex<State>,
     /// The shared half, for [`ADC_PORT`].
     me: Mutex<Weak<Shared<Adc>>>,
+    /// ADC0's PTC electrodes, the host object `ptc` names; `None` on a
+    /// board that names none, whose sensors nobody ever touches.
+    electrodes: Option<Arc<Electrodes>>,
 }
 
 impl Adc {
+    /// The PTC electrodes this ADC reads, if the board named some.
+    #[must_use]
+    pub fn electrodes(&self) -> Option<&Arc<Electrodes>> {
+        self.electrodes.as_ref()
+    }
+
     /// Set what external input `AINn` reads, in millivolts. Takes effect at
     /// the next conversion to end. An input past `AIN15` is ignored.
     pub fn set_millivolts(&self, channel: usize, mv: u32) {
@@ -1073,12 +1312,21 @@ impl Peripheral for Adc {
             conf.gaincorr,
             conf.offsetcorr,
             conf.prescaler,
+            conf.ptc_y,
+            conf.ptc_x,
+            conf.ptc_cc,
         ] {
             w.write_u32(v)?;
         }
         w.write_u64(end)?;
         w.write_u64(s.tick)?;
         for v in self.analog.lock().words() {
+            w.write_u32(v)?;
+        }
+        // Where the fingers are is machine state like any level: a restore
+        // puts them back.
+        let touch = self.electrodes.as_ref().map(|e| e.levels()).unwrap_or_default();
+        for v in touch {
             w.write_u32(v)?;
         }
         Ok(())
@@ -1130,6 +1378,9 @@ impl Peripheral for Adc {
             gaincorr: r.read_u32()? & 0xfff,
             offsetcorr: r.read_u32()? & 0xfff,
             prescaler: r.read_u32()? & 7,
+            ptc_y: r.read_u32()?,
+            ptc_x: r.read_u32()?,
+            ptc_cc: r.read_u32()? & 0xffff,
         };
         let end = r.read_u64()?;
         if flags & 32 != 0 {
@@ -1141,6 +1392,13 @@ impl Peripheral for Adc {
             *v = r.read_u32()?;
         }
         *self.analog.lock() = Analog::from_words(&words);
+        let mut touch = [0u32; PTC_LINES];
+        for v in &mut touch {
+            *v = r.read_u32()?;
+        }
+        if let Some(e) = &self.electrodes {
+            e.restore(touch);
+        }
         *self.state.lock() = s;
         Ok(())
     }
@@ -1155,8 +1413,11 @@ impl Peripheral for Adc {
     }
 
     fn advance(&self, ctx: &mut Ctx<'_>, to: u64) {
-        // The levels first: the two locks share a rank and are never nested.
-        let analog = *self.analog.lock();
+        // The levels first: the locks share a rank and are never nested.
+        let mut analog = *self.analog.lock();
+        if let Some(e) = &self.electrodes {
+            analog.touch = e.levels();
+        }
         let events = {
             let mut s = self.state.lock();
             if to <= s.tick {
@@ -1203,6 +1464,12 @@ pub static CLASS: DeviceClass = DeviceClass {
     version: STATE_VERSION,
     summary: "SAM D5x ADC: 12-bit conversions of millivolt levels, averaging, correction, window, DMA sequencing",
     properties: &[
+        PropertySpec {
+            name: "ptc",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "ADC0 only: the host object the PTC's electrodes are touched through (`ptc::open`)",
+        },
         PropertySpec {
             name: "client",
             kind: ValueKind::Bool,
@@ -1299,7 +1566,7 @@ fn millivolts(prop: &str, v: u64) -> Result<u32> {
 }
 
 fn build(props: &Props) -> Result<Block<Adc>> {
-    periph::build(props, |r, _| {
+    periph::build(props, |r, props| {
         let client = r.or("client", false)?;
         let mut ain = [0u32; AIN];
         if let Some(items) = r.optional_list("ain-mv")? {
@@ -1333,12 +1600,26 @@ fn build(props: &Props) -> Result<Block<Adc>> {
             ptat: mv("ptat-mv", 0)?,
             ctat: mv("ctat-mv", 0)?,
             dac0: mv("dac-mv", 0)?,
+            touch: [0; PTC_LINES],
+        };
+        let electrodes = match r.optional_str("ptc")? {
+            Some(_) if client => {
+                return Err(crate::core::error::Error::Config {
+                    at: alloc::string::String::from(CLASS_NAME),
+                    message: alloc::string::String::from(
+                        "`ptc` is ADC0's: ADC1 has no touch block (ADC1_TOUCH_IMPLEMENTED is 0)",
+                    ),
+                });
+            }
+            Some(name) => Some(ptc::attach(props, name)?),
+            None => None,
         };
         Ok(Adc {
             client,
             analog: Mutex::with_rank(LockRank::DEVICE, analog),
             state: Mutex::with_rank(LockRank::DEVICE, State::fresh(0, 0, false, false)),
             me: Mutex::with_rank(LockRank::WIRE, Weak::new()),
+            electrodes,
         })
     })
 }
@@ -1346,6 +1627,7 @@ fn build(props: &Props) -> Result<Block<Adc>> {
 glue!(build, {
     let mut s = periph::schema(CLASS_NAME, &["other", "resrdy"])
         .prop(PropSchema::new("client", ValueKind::Bool))
+        .prop(PropSchema::new("ptc", ValueKind::Str))
         .prop(PropSchema::new("ain-mv", ValueKind::List));
     for (name, _) in MV_PROPS {
         s = s.prop(PropSchema::new(name, ValueKind::Uint));
@@ -1591,6 +1873,58 @@ mod tests {
         let c = adc(Props::new());
         periph::round_trip(&a, &c);
         assert_eq!(c.peek(0x20), 0xfc30_0000);
+    }
+
+    /// One PTC measurement as the QTouch library makes it (module docs):
+    /// Y lines, no X lines, a compensation setting, `MUXPOS` = PTC, 10-bit,
+    /// 512 samples.
+    fn ptc_measure(a: &Block<Adc>, y: u32, cc: u32) -> u32 {
+        a.poke(0x28, y);
+        a.poke(0x24, 0);
+        a.poke(0x1c, 0x000b_0000 | cc);
+        a.poke_n(0x04, 2, 0x181f);
+        a.poke_n(0x06, 2, 0x0010);
+        a.poke_n(0x0a, 1, 0x09);
+        a.poke_n(0x00, 2, ENABLE);
+        convert(a)
+    }
+
+    #[test]
+    fn the_ptc_balances_the_sensor_against_compensation_and_a_finger_raises_it() {
+        let hosts = Arc::new(crate::core::hosts::HostObjects::new());
+        let a = adc(Props::new().with("ptc", "ptc").with_hosts(Arc::clone(&hosts)));
+        let e = ptc::open(&hosts, "ptc").unwrap();
+        // 0x1234 is 8.33 pF of compensation against 8 pF: just under
+        // mid-scale; less compensation reads higher.
+        let at_1234 = ptc_measure(&a, 1 << 26, 0x1234);
+        let at_1134 = ptc_measure(&a, 1 << 26, 0x1134);
+        assert!(at_1234 < 8192 && at_1234 > 7000, "{at_1234}");
+        assert!(at_1134 > at_1234);
+        // A 2 pF finger on Y26: 410 12-bit codes, a 16th of them per 10-bit
+        // code accumulated sixteenfold.
+        e.set(26, 2000);
+        let touched = ptc_measure(&a, 1 << 26, 0x1234);
+        assert_eq!(touched - at_1234, 410 / 4 * 16, "{touched}");
+        // On another line it is not seen.
+        assert_eq!(ptc_measure(&a, 1 << 27, 0x1234), at_1234);
+        // A recorded contact lifts it.
+        let sink = ptc::sink(&e);
+        sink.deliver(&ptc::contact(26, 0));
+        assert_eq!(ptc_measure(&a, 1 << 26, 0x1234), at_1234);
+        // No lines selected: nothing measured.
+        assert_eq!(ptc_measure(&a, 0, 0x1234), 0);
+    }
+
+    #[test]
+    fn the_fingers_are_in_the_snapshot_and_adc1_has_no_ptc() {
+        let hosts = Arc::new(crate::core::hosts::HostObjects::new());
+        let a = adc(Props::new().with("ptc", "ptc").with_hosts(Arc::clone(&hosts)));
+        ptc::open(&hosts, "ptc").unwrap().set(30, 1500);
+        let other = Arc::new(crate::core::hosts::HostObjects::new());
+        let b = adc(Props::new().with("ptc", "ptc").with_hosts(Arc::clone(&other)));
+        periph::round_trip(&a, &b);
+        assert_eq!(ptc::open(&other, "ptc").unwrap().levels()[30], 1500);
+        assert!(build(&Props::new().with("client", true).with("ptc", "ptc")).is_err());
     }
 
     #[test]

@@ -23,9 +23,7 @@
 # What is not here
 # ---------------------------------------------------------------------------
 #
-# HMATRIX, PUKCC and the PTC touch controller (which works through ADC0,
-# and reads 0 V there) are placeholders
-# (`samd51.absent`): they read zero and ignore writes, so a firmware that
+# HMATRIX and PUKCC are placeholders (`samd51.absent`): they read zero and ignore writes, so a firmware that
 # only configures them runs on and one that waits on them waits forever. The
 # CMCC's own RAM (0x03000000) and PUKCC's ROM and RAM are not mapped.
 # docs/platforms/samd51.md says what each modelled block leaves out.
@@ -184,7 +182,9 @@ machine "samd51j20a" {
 
   # The ADCs convert millivolt levels: every AINn reads 0 V until the object
   # is given `ain-mv` or the host sets it; the supplies are the 3.3 V board's.
-  object adc0 "samd51.adc" { clock = gclk_adc0, pac = pac, perid = 103 }
+  # ADC0 also serves the PTC touch controller, whose electrodes a host
+  # touches through the touch port `ptc` (samd51.adc, "The PTC").
+  object adc0 "samd51.adc" { clock = gclk_adc0, pac = pac, perid = 103, ptc = "ptc" }
   object adc1 "samd51.adc" { clock = gclk_adc1, client = true, pac = pac, perid = 104 }
 
   # The comparators compare millivolt levels too (AIN0..3 at 0 V until set),
