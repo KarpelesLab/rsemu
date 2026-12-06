@@ -11,7 +11,10 @@
 //! program checks its own results: the values it compares against are either
 //! worked out from the manual and written down, or computed on the host by
 //! an independent model (`crate::float` for the floating-point ones, plain
-//! Rust integer arithmetic for the rest).
+//! Rust integer arithmetic for the rest). The one exception to hand
+//! encoding is `s3/pie-vectors`, whose vector instructions are words the GNU
+//! assembler produced (run once, as a tool, off the build hosts) and are
+//! written beside the source lines they came from.
 //!
 //! Each program runs on a fresh processor at the reset vector, sets up `PS`
 //! and its stack as boot code does, and reports by storing to `RESULT`: 1 is
@@ -726,6 +729,80 @@ fn extern_regs(a: &mut Asm) {
     pass(a);
 }
 
+/// The PIE program's two vectors: bytes that saturate both ways when added.
+fn pie_data() -> ([i8; 16], [i8; 16]) {
+    let x = core::array::from_fn(|i| ((i as i32 * 53) % 256 - 128) as i8);
+    let y = core::array::from_fn(|i| ((i as i32 * 97 + 31) % 256 - 128) as i8);
+    (x, y)
+}
+
+fn pie_setup(r: &Rig) {
+    let (x, y) = pie_data();
+    r.load(DATA, &x.map(|b| b as u8));
+    r.load(DATA + 16, &y.map(|b| b as u8));
+}
+
+/// A host model of the PIE program: the halfword dot product, the
+/// saturating byte sums, and the byte products saturated through `QACC`
+/// (ESP32-S3 TRM v1.8 §1.8, `EE.VMULAS.S16.ACCX`, `EE.VADDS.S8`,
+/// `EE.VMULAS.S8.QACC` and `EE.SRCMB.S8.QACC`).
+fn pie_model() -> (u32, [u32; 4], [u32; 4]) {
+    let (x, y) = pie_data();
+    let half = |v: &[i8; 16], i: usize| {
+        i64::from(i16::from_le_bytes([v[2 * i] as u8, v[2 * i + 1] as u8]))
+    };
+    let dot: i64 = (0..8).map(|i| half(&x, i) * half(&y, i)).sum();
+    let bytes = |f: &dyn Fn(usize) -> i64| -> [u32; 4] {
+        core::array::from_fn(|w| {
+            (0..4).fold(0, |acc, k| {
+                acc | (u32::from(f(4 * w + k).clamp(-128, 127) as i8 as u8) << (8 * k))
+            })
+        })
+    };
+    let sums = bytes(&|i| i64::from(x[i]) + i64::from(y[i]));
+    let products = bytes(&|i| i64::from(x[i]) * i64::from(y[i]));
+    (
+        dot.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 as u32,
+        sums,
+        products,
+    )
+}
+
+/// The S3's vector unit (coprocessor 3) end to end: load two vectors, a
+/// dot product into `ACCX`, saturating adds, multiply-accumulate into
+/// `QACC` and its saturating read-out, stored and checked word by word.
+/// The PIE words are the GNU assembler's (run as a tool) for the lines
+/// beside them.
+fn pie_vectors(a: &mut Asm) {
+    boot(a);
+    a.movi(3, 0b1000);
+    a.wsr(3, CPENABLE);
+    a.isync();
+    li(a, 2, DATA);
+    a.movi(4, 0);
+    a.w3(0x830124); // ee.vld.128.ip q0, a2, 16
+    a.w3(0x838124); // ee.vld.128.ip q1, a2, 16
+    a.w3(0x250804); // ee.zero.accx
+    a.w3(0x1a0884); // ee.vmulas.s16.accx q0, q1
+    a.w3(0x7e1544); // ee.srs.accx a5, a4, 0
+    a.w3(0x9e0884); // ee.vadds.s8 q2, q0, q1
+    a.w3(0x9a0124); // ee.vst.128.ip q2, a2, 16
+    a.w3(0x250844); // ee.zero.qacc
+    a.w3(0x1a28c4); // ee.vmulas.s8.qacc q0, q1
+    a.w3(0xddfa44); // ee.srcmb.s8.qacc q3, a4, 0
+    a.w3(0x9a8124); // ee.vst.128.ip q3, a2, 16
+    let (dot, sums, products) = pie_model();
+    check_const(a, 5, dot, 2);
+    li(a, 7, DATA + 32);
+    for (k, w) in sums.iter().chain(products.iter()).enumerate() {
+        a.l32i(6, 7, 4 * k as u32);
+        check_const(a, 6, *w, 3 + k as i32);
+    }
+    li(a, 7, DATA + 64);
+    check_eq(a, 2, 7, 11);
+    pass(a);
+}
+
 fn fail_on_exception(r: &Rig) {
     let v = r.cpu.config().vectors;
     for off in [v.user, v.kernel, v.double] {
@@ -797,6 +874,11 @@ fn corpus() -> Vec<Program> {
             ..p(name, body)
         });
     }
+    v.push(Program {
+        cfg: Config::ESP32S3,
+        setup: pie_setup,
+        ..p("s3/pie-vectors", pie_vectors)
+    });
     v
 }
 

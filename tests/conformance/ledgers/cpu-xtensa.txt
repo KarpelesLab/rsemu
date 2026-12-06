@@ -12,11 +12,11 @@
 # only ever shrinks.**
 #
 # Deliberate exclusions that no program here can measure, recorded in the
-# module documentation rather than as entries: the ESP32-S3's PIE vector
-# instructions (their encodings are published only as figures in the S3 TRM;
-# an op0 14/15 word raises IllegalInstructionCause), and the ESP32's
-# undocumented double-precision helper instructions (their user registers,
-# F64R_LO/F64R_HI/F64S, exist and read back).
+# module documentation rather than as entries: the ESP32's undocumented
+# double-precision helper instructions (their user registers,
+# F64R_LO/F64R_HI/F64S, exist and read back). The ESP32-S3's PIE vector
+# instructions, once listed here, are all decoded and executed now
+# (src/cpu/xtensa/pie); s3/pie-vectors exercises them and passes.
 #
 # ---------------------------------------------------------------------------
 # 2026-12-06: the initial landing. 18 programs; 14 pass, the 4 below fail.
