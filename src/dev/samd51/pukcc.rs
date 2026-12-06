@@ -29,7 +29,10 @@
 //!   `ZpEcDsaVerifyFast` with the Crypto RAM laid out by hand and the
 //!   modular constant `Cns` left unset — and its boot loader v1.0.1, run
 //!   black-box on the `bitbox02` board, verifies the released firmware's
-//!   P-256 signatures through this model (`tests/bitbox02_board.rs`).
+//!   P-256 signatures through this model (`tests/bitbox02_boot.rs`).
+//! * Test vectors: RFC 6979 §A.2 (P-256, K-163 and B-163 signatures), FIPS
+//!   186-4 §D.1 (the curves), FIPS 186-2 Appendix 5 (the `G` function), and
+//!   HAC §4.2.3 for Miller–Rabin.
 //!
 //! No emulator source of any licence was consulted.
 //!
@@ -59,11 +62,13 @@
 //! # What a service computes
 //!
 //! Numbers are little-endian byte strings, as the library keeps them, with
-//! the zero padding words §43.3.3.4 asks for. Every result is exact: where the
-//! library's fast reduction may return a value congruent to the true one
-//! plus a small multiple of the modulus, this returns the reduced value, which
-//! is one of the values the data sheet allows. Points are Jacobian projective
-//! (`X/Z²`, `Y/Z³`, §43.3.6.1); a point the model *computes* comes back with
+//! the zero padding words §43.3.3.4 asks for; a GF(2ⁿ) polynomial is the
+//! same string read as coefficients (§43.3.3.3). Every result is exact:
+//! where the library's fast reduction may return a value congruent to the
+//! true one plus a small multiple of the modulus, this returns the reduced
+//! value, which is one of the values the data sheet allows. GF(p) points are
+//! Jacobian (`X/Z²`, `Y/Z³`, §43.3.6.1) and GF(2ⁿ) points López–Dahab
+//! (`X/Z`, `Y/Z²`, §43.3.7.1.2); a point the model *computes* comes back with
 //! `Z = 1`, which is a valid representation of it, and the point at infinity
 //! with `Z = 0`.
 //!
@@ -75,33 +80,65 @@
 //! | Div, GCD | quotient and remainder; GCD into Z with the inverse of X modulo Y into A when it exists |
 //! | RedMod | setup writes the model's own `Cns` (below); reduction and normalisation are exact |
 //! | ExpMod | `X^Exp mod N` into X; the exponent follows its zero spill word and is unmasked with `u1Blinding` (§43.3.5.2.4) |
-//! | ZpEccAddFast, ZpEccAddSubFast, ZpEccDblFast, ZpEccMulFast | over y² = x³ + ax + b mod p, for any p and a |
+//! | CRT | `X^D mod P·Q` from EP, EQ and the caller's `Rval = P⁻¹ mod Q`, by Garner's recombination (§43.3.5.4) |
+//! | PrimeGen | Miller–Rabin with `u1MillerRabinIterations` bases (at least one); generation tries the odd numbers from N up to `N + u2MaxIncrement` |
+//! | Rng | `PUKCL_RNG_GET`: bytes from the model's stream (below); `PUKCL_RNG_X931_GET`: FIPS 186-2 Change Notice 1's generator, below |
+//! | ZpEccAddFast, ZpEccAddSubFast, ZpEccDblFast, ZpEccMulFast, ZpEccQuickDualMulFast | over y² = x³ + ax + b mod p, for any p and a; QuickDualMul's `K1·A + K2·B` goes to `pu1AWorkBase + u2ModLength + 4` (Table 43-74, Figure 43-10) |
 //! | ZpEcConvProjToAffine, ZpEcConvAffineToProjective, ZpEcRandomiseCoordinate, ZpEcPointIsOnCurve | randomising multiplies by the given λ: (λ²X, λ³Y, λZ) |
 //! | ZpEcDsaGenerateFast, ZpEcDsaVerifyFast, ZpEcDsaQuickVerify | FIPS 186 ECDSA with the caller's hash and k |
+//! | GF2NEccAddFast, GF2NEccDblFast, GF2NEccMulFast | over y² + xy = x³ + ax² + b mod `P[X]`, affine underneath |
+//! | GF2NEcConvProjToAffine, GF2NEcConvAffineToProjective, GF2NEcRandomiseCoordinate, GF2NEcPointIsOnCurve | randomising gives (λX, λ²Y, λZ) |
+//! | GF2NEcDsaGenerateFast, GF2NEcDsaVerifyFast | FIPS 186 ECDSA; R and S come back at the place of A, `u2ModLength + 4` bytes each (§43.3.7.9) |
 //!
-//! `Cns`, the "setup constant" the fast reduction uses, is not defined by
-//! the data sheet beyond its length; the model writes ⌊2^(8·(2L+8)) / N⌋
-//! truncated to its `u2ModLength + 12` bytes, and no service here reads it.
+//! With `Specific.Gf2n` set, Smult, Fmult, Square, Comp, Div, GCD and RedMod
+//! work on polynomials: sums are XORs, products carry-less, and reductions
+//! polynomial. The data sheet does not say what the carry options mean
+//! there; the model adds the carry operand's parity (so `CarryIn`, `1 +
+//! CarryIn` and the rest each come down to 0 or 1) and never sets
+//! `CarryOut`. Comp orders polynomials as bit strings.
 //!
-//! **Not modelled**, answered `PUKCL_UNKNOWN_SERVICE`: the GF(2ⁿ) services,
-//! CRT exponentiation, prime generation, the ANSI X9.31 generator (`Rng`) and
-//! `ZpEccQuickDualMulFast`, whose result placement the data sheet does not
-//! pin down. The parameter checks are the alignment, length and
-//! Crypto-RAM-placement ones; overlaps between areas are not refused.
-//! Computation takes no time.
+//! # What the sources leave to the model
+//!
+//! * `Cns`, the "setup constant" the fast reduction uses, is not defined by
+//!   the data sheet beyond its length; the model writes ⌊2^(8·(2L+8)) / N⌋
+//!   (over GF(2ⁿ), the polynomial quotient) truncated to its
+//!   `u2ModLength + 12` bytes, and no service here reads it.
+//! * The randomness `Rng`'s hardware option returns and `PrimeGen` draws its
+//!   bases from is a [`Stream`] derived from the board's `seed` and this
+//!   object's path, as the TRNG's is (a reset rewinds it, a snapshot carries
+//!   it): the library reads the TRNG, but the TRNG block holds one word per
+//!   84 cycles, and a service takes no time.
+//! * The X9.31 generator follows FIPS 186-2 Change Notice 1, Algorithm 1:
+//!   two rounds of `XVAL = XKEY + XSEED[i]`, `wᵢ = G(t, XVAL)`,
+//!   `XKEY = 1 + XKEY + wᵢ` (mod 2^b, b = 8·`u2XKeyLength`), then
+//!   `x = (w₀ ‖ w₁) mod Q`, written to R and over XSeed's first 20 bytes. The
+//!   data sheet calls it the X9.31 form and says equal seeds give FIPS
+//!   186-2's; `u2X9_31Rounds`, which neither source explains, is taken as the
+//!   number of outputs to run (at least one), the last returned.
+//! * CRT's `u1Blinding` is an 8-bit mask, as the header's field and
+//!   ExpMod's description have it; the CRT section of the data sheet calls
+//!   it 32-bit.
+//!
+//! The parameter checks are the alignment, length and Crypto-RAM-placement
+//! ones; overlaps between areas are not refused. Computation takes no time.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{DeviceClass, ResetKind};
+use crate::core::device::{DeviceClass, PropertySpec, RealizeCtx, ResetKind};
 use crate::core::error::Result;
-use crate::core::props::Props;
+use crate::core::props::{Props, ValueKind};
+use crate::core::rand::{Stream, derive_seed};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
+use crate::dev::samd51::icm::compress1;
 use crate::dev::samd51::periph::{self, Block, Ctx, Peripheral};
+use crate::machine::validate::PropSchema;
+
+mod gf2;
 
 const CLASS_NAME: &str = "samd51.pukcc";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// Where the jump table is.
 pub const ROM_BASE: u32 = 0x0200_0000;
@@ -138,11 +175,14 @@ const POINT_AT_INFINITY: u16 = 0x8001;
 const WRONG_SIGNATURE: u16 = 0x8002;
 const WRONG_SELECT_NUMBER: u16 = 0x8003;
 const NOT_ON_CURVE: u16 = 0x8004;
+const NUMBER_IS_NOT_PRIME: u16 = 0x4001;
+const NUMBER_IS_PRIME: u16 = 0x4002;
 
 // `Specific` flag bits.
 const CARRY_IN: u32 = 1 << 0;
 const CARRY_OUT: u32 = 1 << 1;
 const ZERO: u32 = 1 << 2;
+const GF2N: u32 = 1 << 3;
 const VIOLATION: u32 = 1 << 4;
 
 /// A service: its code in the header and its jump-table offset.
@@ -597,13 +637,16 @@ impl Curve {
 struct State {
     cram: Vec<u8>,
     entry: u32,
+    /// What `Rng` and `PrimeGen` draw from in place of the TRNG.
+    stream: Stream,
 }
 
 impl State {
-    fn fresh() -> State {
+    fn fresh(stream: Stream) -> State {
         State {
             cram: vec![0; CRAM_BYTES],
             entry: 0,
+            stream,
         }
     }
 }
@@ -611,6 +654,7 @@ impl State {
 /// A SAM D5x PUKCC with the PUKCL as a behavioural model.
 #[derive(Debug)]
 pub struct Pukcc {
+    seed: u64,
     state: Mutex<State>,
 }
 
@@ -622,6 +666,7 @@ type Fail = u16;
 struct Call<'a, 'b> {
     ctx: &'a mut Ctx<'b>,
     cram: &'a mut Vec<u8>,
+    stream: &'a mut Stream,
     block: u32,
     option: u16,
     specific: u32,
@@ -785,7 +830,12 @@ impl Call<'_, '_> {
         if xlen > ylen {
             return Err(WRONG_LENGTH);
         }
-        let xv = self.get(x, xlen)?.add(&N::from_u64(u64::from(self.specific & CARRY_IN)));
+        let cin = N::from_u64(u64::from(self.specific & CARRY_IN));
+        let xv = self.get(x, xlen)?;
+        // Over GF(2ⁿ) the carry is added as a polynomial; the order the
+        // flags report is still that of the bit strings, which agrees with
+        // comparing degrees (§43.3.7.1.1) whenever the degrees differ.
+        let xv = if self.gf2n() { gf2::add(&xv, &cin) } else { xv.add(&cin) };
         let yv = self.get(y, ylen)?;
         let borrow = yv.cmp(&xv) == core::cmp::Ordering::Less;
         self.flags(borrow, yv == xv);
@@ -816,6 +866,19 @@ impl Call<'_, '_> {
     /// Fmult and Square: the operation from the multiplier option.
     fn accumulate(&mut self, product: &N, z: Option<u16>, len: usize) -> core::result::Result<N, Fail> {
         let carry = self.carry_operand()?;
+        if self.gf2n() {
+            // Over GF(2ⁿ) every sum is an XOR, so the carry operand is the
+            // GF(2) sum of its terms — its parity — and nothing carries out.
+            let term = gf2::add(product, &N::from_u64(u64::from(carry & 1 != 0)));
+            let value = match (self.option & 3, z) {
+                (1, _) => term,
+                (2 | 3, Some(zb)) => gf2::add(&self.get(zb, len)?, &term),
+                _ => return Err(UNEXPLOITABLE_OPTIONS),
+            };
+            let value = N::from_le(&value.to_le(len));
+            self.flags(false, value.is_zero());
+            return Ok(value);
+        }
         let wrap = N(core::iter::repeat_n(0u32, len / 4).chain(core::iter::once(1)).collect());
         let mut term = product.clone();
         let mut negative = false;
@@ -880,6 +943,20 @@ impl Call<'_, '_> {
         Ok(Some((nb, nlen, n)))
     }
 
+    fn gf2n(&self) -> bool {
+        self.specific & GF2N != 0
+    }
+
+    /// `a · b` in the field `Specific.Gf2n` picks.
+    fn product(&self, a: &N, b: &N) -> N {
+        if self.gf2n() { gf2::mul(a, b) } else { a.mul(b) }
+    }
+
+    /// `v mod n` in the field `Specific.Gf2n` picks.
+    fn modulo(&self, v: &N, n: &N) -> N {
+        if self.gf2n() { gf2::rem(v, n) } else { v.rem(n) }
+    }
+
     /// Smult: with a reduction the result goes to X and R is left holding
     /// the unreduced value (§43.3.4.7.4, notes 2 and 3).
     fn smult(&mut self) -> core::result::Result<u16, Fail> {
@@ -887,11 +964,11 @@ impl Call<'_, '_> {
         let xlen = Self::length(self.u16_at(14), 4)?;
         let rlen = Self::length(rlen_raw, 4)?;
         let mul = N::from_u64(u64::from(self.u32_at(16)));
-        let product = self.get(x, xlen)?.mul(&mul);
+        let product = self.product(&self.get(x, xlen)?, &mul);
         let value = self.accumulate(&product, Some(z), rlen)?;
         self.put(r, rlen, &value)?;
         if let Some((_, nlen, n)) = self.reduction(0, 4)? {
-            self.put(x, nlen + 4, &value.rem(&n))?;
+            self.put(x, nlen + 4, &self.modulo(&value, &n))?;
         }
         Ok(OK)
     }
@@ -900,10 +977,10 @@ impl Call<'_, '_> {
         let (x, y, z, r) = (self.u16_at(6), self.u16_at(8), self.u16_at(10), self.u16_at(12));
         let xlen = Self::length(self.u16_at(14), 4)?;
         let ylen = Self::length(self.u16_at(16), 4)?;
-        let product = self.get(x, xlen)?.mul(&self.get(y, ylen)?);
+        let product = self.product(&self.get(x, xlen)?, &self.get(y, ylen)?);
         let value = self.accumulate(&product, Some(z), xlen + ylen)?;
         match self.reduction(0, 4)? {
-            Some((_, nlen, n)) => self.put(x, nlen + 4, &value.rem(&n))?,
+            Some((_, nlen, n)) => self.put(x, nlen + 4, &self.modulo(&value, &n))?,
             None => self.put(r, xlen + ylen, &value)?,
         }
         Ok(OK)
@@ -913,9 +990,9 @@ impl Call<'_, '_> {
         let (x, z, r) = (self.u16_at(6), self.u16_at(10), self.u16_at(12));
         let xlen = Self::length(self.u16_at(16), 4)?;
         let xv = self.get(x, xlen)?;
-        let value = self.accumulate(&xv.mul(&xv), Some(z), 2 * xlen)?;
+        let value = self.accumulate(&self.product(&xv, &xv), Some(z), 2 * xlen)?;
         match self.reduction(0, 4)? {
-            Some((_, nlen, n)) => self.put(x, nlen + 4, &value.rem(&n))?,
+            Some((_, nlen, n)) => self.put(x, nlen + 4, &self.modulo(&value, &n))?,
             None => self.put(r, 2 * xlen, &value)?,
         }
         Ok(OK)
@@ -938,7 +1015,8 @@ impl Call<'_, '_> {
         if d.is_zero() {
             return Err(DIVISION_BY_ZERO);
         }
-        let (q, rem) = self.get(num, nlen)?.divrem(&d);
+        let numv = self.get(num, nlen)?;
+        let (q, rem) = if self.gf2n() { gf2::divrem(&numv, &d) } else { numv.divrem(&d) };
         if quo != 0 {
             self.put(quo, nlen - mlen + 4, &q)?;
         }
@@ -953,7 +1031,11 @@ impl Call<'_, '_> {
         if yv.is_zero() {
             return Err(DIVISION_BY_ZERO);
         }
-        let (g, inv) = xv.rem(&yv).gcd_inv(&yv);
+        let (g, inv) = if self.gf2n() {
+            gf2::gcd_inv(&xv, &yv)
+        } else {
+            xv.rem(&yv).gcd_inv(&yv)
+        };
         self.put(z, len + 4, &g)?;
         self.put(a, len, &inv)?;
         Ok(OK)
@@ -977,15 +1059,16 @@ impl Call<'_, '_> {
                 // The model's constant: ⌊2^(8·(2L+8)) / N⌋, see the docs.
                 let mut big = vec![0u32; (2 * nlen + 8) / 4];
                 big.push(1);
-                let c = N(big).divrem(&n).0;
+                let big = N(big);
+                let c = if self.gf2n() { gf2::divrem(&big, &n).0 } else { big.divrem(&n).0 };
                 self.put(cns, nlen + 12, &c)?;
             }
             0x0200 => {
-                let v = self.get(x, 2 * nlen + 8)?.rem(&n);
+                let v = self.modulo(&self.get(x, 2 * nlen + 8)?, &n);
                 self.put(r, nlen + 4, &v)?;
             }
             0x0400 => {
-                let v = self.get(x, nlen + 4)?.rem(&n);
+                let v = self.modulo(&self.get(x, nlen + 4)?, &n);
                 self.put(r, nlen + 4, &v)?;
             }
             _ => return Err(UNEXPLOITABLE_OPTIONS),
@@ -1323,16 +1406,443 @@ impl Call<'_, '_> {
         self.put(ga + 2 * (slen + 4) as u16, len + 4, &N::zero())?;
         Ok(OK)
     }
+
+    // -- GF(2ⁿ) curves (§43.3.7) --------------------------------------------
+
+    /// The modulus polynomial `P[X]`, `len + 4` bytes at `nb`, which must
+    /// have a degree of at least one.
+    fn poly_modulus(&self, nb: u16, len: usize) -> core::result::Result<N, Fail> {
+        let p = self.get(nb, len + 4)?;
+        if p.bits() < 2 {
+            return Err(MALFORMED_MODULUS);
+        }
+        Ok(p)
+    }
+
+    /// The curve: `P[X]` at `nb`, and `a` and `b` at the given places (a
+    /// service that does not need one gets zero).
+    fn bin_curve(&self, nb: u16, len: usize, a: Option<u16>, b: Option<u16>) -> core::result::Result<gf2::Bin, Fail> {
+        let p = self.poly_modulus(nb, len)?;
+        let get = |at: Option<u16>| -> core::result::Result<N, Fail> {
+            Ok(match at {
+                Some(at) => gf2::rem(&self.get(at, len + 4)?, &p),
+                None => N::zero(),
+            })
+        };
+        let (a, b) = (get(a)?, get(b)?);
+        Ok(gf2::Bin { p, a, b })
+    }
+
+    /// The López–Dahab point at `at`, reduced, as `(X, Y, Z)`.
+    fn ld_point(&self, c: &gf2::Bin, at: u16, len: usize) -> core::result::Result<(N, N, N), Fail> {
+        let pt = self.point(at, len)?;
+        Ok((gf2::rem(&pt.x, &c.p), gf2::rem(&pt.y, &c.p), gf2::rem(&pt.z, &c.p)))
+    }
+
+    fn bin_point(&self, c: &gf2::Bin, at: u16, len: usize) -> core::result::Result<gf2::Pt, Fail> {
+        let (x, y, z) = self.ld_point(c, at, len)?;
+        Ok(c.ld_to_affine(&x, &y, &z))
+    }
+
+    /// Write an affine point back as `(x, y, 1)`, or infinity as `(1, 1, 0)`.
+    fn put_bin_point(&mut self, at: u16, len: usize, pt: &gf2::Pt) -> core::result::Result<(), Fail> {
+        let one = N::from_u64(1);
+        let out = match pt {
+            Some((x, y)) => Jac {
+                x: x.clone(),
+                y: y.clone(),
+                z: one,
+            },
+            None => Jac {
+                x: one.clone(),
+                y: one,
+                z: N::zero(),
+            },
+        };
+        self.put_point(at, len, &out)
+    }
+
+    fn gf2_add(&mut self) -> core::result::Result<u16, Fail> {
+        let (a, b, nb, ab) = (self.u16_at(0), self.u16_at(2), self.u16_at(4), self.u16_at(12));
+        let len = Self::length(self.u16_at(8), 12)?;
+        let c = self.bin_curve(nb, len, Some(ab), None)?;
+        let out = c.add(&self.bin_point(&c, a, len)?, &self.bin_point(&c, b, len)?);
+        self.put_bin_point(a, len, &out)?;
+        Ok(OK)
+    }
+
+    fn gf2_dbl(&mut self) -> core::result::Result<u16, Fail> {
+        let (a, nb, ab) = (self.u16_at(0), self.u16_at(2), self.u16_at(6));
+        let len = Self::length(self.u16_at(10), 12)?;
+        let c = self.bin_curve(nb, len, Some(ab), Some(ab + (len + 4) as u16))?;
+        let out = c.dbl(&self.bin_point(&c, a, len)?);
+        self.put_bin_point(a, len, &out)?;
+        Ok(OK)
+    }
+
+    fn gf2_mul(&mut self) -> core::result::Result<u16, Fail> {
+        let (a, nb, kb, ab) = (self.u16_at(0), self.u16_at(2), self.u16_at(6), self.u16_at(8));
+        let len = Self::length(self.u16_at(12), 12)?;
+        let klen = Self::length(self.u16_at(14), 4)?;
+        let c = self.bin_curve(nb, len, Some(ab), Some(ab + (len + 4) as u16))?;
+        let k = self.get(kb, klen + 4)?;
+        let out = c.mul(&k, &self.bin_point(&c, a, len)?);
+        self.put_bin_point(a, len, &out)?;
+        Ok(OK)
+    }
+
+    /// The two conversions and the randomisation share a layout: P at 0,
+    /// its length at 4, the point at 6, the random number at 8.
+    fn gf2_to_affine(&mut self) -> core::result::Result<u16, Fail> {
+        let (nb, len_raw, a) = (self.u16_at(0), self.u16_at(4), self.u16_at(6));
+        let len = Self::length(len_raw, 12)?;
+        let c = self.bin_curve(nb, len, None, None)?;
+        let pt = self.bin_point(&c, a, len)?;
+        if pt.is_none() {
+            return Ok(POINT_AT_INFINITY);
+        }
+        self.put_bin_point(a, len, &pt)?;
+        Ok(OK)
+    }
+
+    fn gf2_to_projective(&mut self) -> core::result::Result<u16, Fail> {
+        let (nb, len_raw, a) = (self.u16_at(0), self.u16_at(4), self.u16_at(6));
+        let len = Self::length(len_raw, 12)?;
+        let c = self.bin_curve(nb, len, None, None)?;
+        let (x, y, _) = self.ld_point(&c, a, len)?;
+        self.put_bin_point(a, len, &Some((x, y)))?;
+        Ok(OK)
+    }
+
+    fn gf2_randomise(&mut self) -> core::result::Result<u16, Fail> {
+        let (nb, len_raw, a, rb) = (self.u16_at(0), self.u16_at(4), self.u16_at(6), self.u16_at(8));
+        let len = Self::length(len_raw, 12)?;
+        let c = self.bin_curve(nb, len, None, None)?;
+        let p = &c.p;
+        let l = gf2::rem(&self.get(rb, len + 4)?, p);
+        if l.is_zero() {
+            return Err(UNEXPLOITABLE_OPTIONS);
+        }
+        let (x, y, z) = self.ld_point(&c, a, len)?;
+        // (λX, λ²Y, λZ) stands for the same (X/Z, Y/Z²).
+        let out = Jac {
+            x: gf2::mulmod(&x, &l, p),
+            y: gf2::mulmod(&y, &gf2::mulmod(&l, &l, p), p),
+            z: gf2::mulmod(&z, &l, p),
+        };
+        self.put_point(a, len, &out)?;
+        Ok(OK)
+    }
+
+    fn gf2_on_curve(&mut self) -> core::result::Result<u16, Fail> {
+        let (nb, len_raw, ab, bb, pt) = (
+            self.u16_at(0),
+            self.u16_at(4),
+            self.u16_at(6),
+            self.u16_at(8),
+            self.u16_at(10),
+        );
+        let len = Self::length(len_raw, 12)?;
+        let c = self.bin_curve(nb, len, Some(ab), Some(bb))?;
+        let Some((x, y)) = self.bin_point(&c, pt, len)? else {
+            return Ok(POINT_AT_INFINITY);
+        };
+        Ok(if c.on_curve(&x, &y) { OK } else { NOT_ON_CURVE })
+    }
+
+    /// The ECDSA blocks over GF(2ⁿ): the generator at 0, its order at 2, P
+    /// at 4, the key (private or public) at 8, k or the signature at 10, a
+    /// and b at 12, the hash at 14, the lengths at 18 and 20.
+    fn gf2_dsa_common(&mut self) -> core::result::Result<(gf2::Bin, gf2::Pt, N, usize, usize), Fail> {
+        let (ga, ob, nb, ab) = (self.u16_at(0), self.u16_at(2), self.u16_at(4), self.u16_at(12));
+        let len = Self::length(self.u16_at(18), 12)?;
+        let slen = Self::length(self.u16_at(20), 4)?;
+        let c = self.bin_curve(nb, len, Some(ab), Some(ab + (len + 4) as u16))?;
+        let n = self.get(ob, slen + 4)?;
+        if n.is_zero() {
+            return Err(MALFORMED_MODULUS);
+        }
+        let g = self.bin_point(&c, ga, len)?;
+        Ok((c, g, n, len, slen))
+    }
+
+    fn gf2_dsa_generate(&mut self) -> core::result::Result<u16, Fail> {
+        let (ga, db, kb, hb) = (self.u16_at(0), self.u16_at(8), self.u16_at(10), self.u16_at(14));
+        let (c, g, n, len, slen) = self.gf2_dsa_common()?;
+        let k = self.get(kb, slen + 4)?;
+        if k.is_zero() || k.cmp(&n) != core::cmp::Ordering::Less {
+            return Ok(WRONG_SELECT_NUMBER);
+        }
+        // r is x(kG) read as an integer, modulo n (FIPS 186-4 §6.4).
+        let Some((x, _)) = c.mul(&k, &g) else {
+            return Ok(WRONG_SELECT_NUMBER);
+        };
+        let r = x.rem(&n);
+        let Some(kinv) = k.invmod(&n) else {
+            return Ok(WRONG_SELECT_NUMBER);
+        };
+        let (d, e) = (self.get(db, slen + 4)?, self.get(hb, slen + 4)?);
+        let s = kinv.mulmod(&e.rem(&n).addmod(&d.mulmod(&r, &n), &n), &n);
+        if r.is_zero() || s.is_zero() {
+            return Ok(WRONG_SELECT_NUMBER);
+        }
+        // R and S at the place of A, each u2ModLength + 4 bytes
+        // (§43.3.7.9).
+        self.put(ga, len + 4, &r)?;
+        self.put(ga + (len + 4) as u16, len + 4, &s)?;
+        Ok(OK)
+    }
+
+    fn gf2_dsa_verify(&mut self) -> core::result::Result<u16, Fail> {
+        let (qb, sig, hb) = (self.u16_at(8), self.u16_at(10), self.u16_at(14));
+        let (c, g, n, len, slen) = self.gf2_dsa_common()?;
+        let q = self.bin_point(&c, qb, len)?;
+        let r = self.get(sig, slen + 4)?;
+        let s = self.get(sig + (slen + 4) as u16, slen + 4)?;
+        let e = self.get(hb, slen + 4)?;
+        let one = N::from_u64(1);
+        let in_range = |v: &N| v.cmp(&one) != core::cmp::Ordering::Less && v.cmp(&n) == core::cmp::Ordering::Less;
+        let good = in_range(&r)
+            && in_range(&s)
+            && s.invmod(&n).is_some_and(|w| {
+                let u1 = e.rem(&n).mulmod(&w, &n);
+                let u2 = r.mulmod(&w, &n);
+                c.add(&c.mul(&u1, &g), &c.mul(&u2, &q))
+                    .is_some_and(|(x, _)| x.rem(&n) == r)
+            });
+        Ok(if good { OK } else { WRONG_SIGNATURE })
+    }
+
+    // -- CRT, PrimeGen, Rng, QuickDualMul ------------------------------------
+
+    /// RSA with the Chinese remainder theorem (§43.3.5.4): P and Q at
+    /// `nu1ModBase`, each `u2ModLength + 4`; EP and EQ at `pfu1ExpBase`,
+    /// each behind a zero spill word; `Rval = P⁻¹ mod Q` at the start of
+    /// `nu1PrecompBase`; X on `2·u2ModLength` bytes at `nu1XBase`, which
+    /// receives the result (Figures 43-2 to 43-5). The result is Garner's
+    /// recombination with the caller's `Rval`.
+    fn crt(&mut self) -> core::result::Result<u16, Fail> {
+        let (x, mb, pre) = (self.u16_at(0), self.u16_at(2), self.u16_at(4));
+        let exp_at = self.u32_at(8);
+        let len = Self::length(self.u16_at(12), 12)?;
+        let elen = Self::length(self.u16_at(14), 4)?;
+        if self.option & 0x05 == 0 || self.option & 0x05 == 0x05 {
+            return Err(UNEXPLOITABLE_OPTIONS);
+        }
+        let p = self.get(mb, len + 4)?;
+        let q = self.get(mb + (len + 4) as u16, len + 4)?;
+        if p.is_zero() || q.is_zero() {
+            return Err(MALFORMED_MODULUS);
+        }
+        let rval = self.get(pre, len)?;
+        let e = self.exponent(exp_at, 2 * elen + 8)?;
+        let (ep, eq) = (N::from_le(&e[4..4 + elen]), N::from_le(&e[elen + 8..]));
+        let xv = self.get(x, 2 * len)?;
+        let m1 = xv.powmod(&ep, &p);
+        let m2 = xv.powmod(&eq, &q);
+        let h = rval.mulmod(&m2.submod(&m1.rem(&q), &q), &q);
+        let out = m1.add(&h.mul(&p));
+        self.put(x, 2 * len + 8, &out)?;
+        Ok(OK)
+    }
+
+    /// Miller–Rabin with `rounds` bases drawn from the stream (HAC §4.2.3,
+    /// Algorithm 4.24).
+    fn probably_prime(&mut self, n: &N, rounds: u8) -> bool {
+        let two = N::from_u64(2);
+        if n.cmp(&N::from_u64(4)) == core::cmp::Ordering::Less {
+            return n.cmp(&two) != core::cmp::Ordering::Less;
+        }
+        if !n.bit(0) {
+            return false;
+        }
+        let one = N::from_u64(1);
+        let n1 = n.sub(&one);
+        let s = (0..n1.bits()).find(|&i| n1.bit(i)).unwrap_or(0);
+        let mut d = n1.clone();
+        for _ in 0..s {
+            d = d.divrem(&two).0;
+        }
+        let span = n.sub(&N::from_u64(3));
+        let width = n.bits().div_ceil(8) + 8;
+        for _ in 0..rounds.max(1) {
+            let mut raw = vec![0u8; width];
+            self.stream.fill(&mut raw);
+            // A base in [2, n − 2].
+            let a = N::from_le(&raw).rem(&span).add(&two);
+            let mut y = a.powmod(&d, n);
+            if y == one || y == n1 {
+                continue;
+            }
+            let mut witness = true;
+            for _ in 1..s {
+                y = y.mulmod(&y, n);
+                if y == n1 {
+                    witness = false;
+                    break;
+                }
+            }
+            if witness {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// PrimeGen (§43.3.5.3): test N, or search upwards from it for a
+    /// probable prime — odd candidates only, stopping past `u2MaxIncrement`
+    /// or past `u2NLength` bytes.
+    fn prime_gen(&mut self) -> core::result::Result<u16, Fail> {
+        let nb = self.u16_at(2);
+        let len = Self::length(self.u16_at(12), 12)?;
+        let mut rounds = [0u8; 1];
+        self.read_at(self.block + 16 + 16, &mut rounds);
+        let max_inc = N::from_u64(u64::from(self.u16_at(18)));
+        if self.option & 0x05 == 0x05 {
+            return Err(UNEXPLOITABLE_OPTIONS);
+        }
+        let seed = self.get(nb, len + 4)?;
+        if self.option & 0x02 != 0 {
+            return Ok(if self.probably_prime(&seed, rounds[0]) {
+                NUMBER_IS_PRIME
+            } else {
+                NUMBER_IS_NOT_PRIME
+            });
+        }
+        let mut cand = if seed.bit(0) { seed.clone() } else { seed.add(&N::from_u64(1)) };
+        let limit = seed.add(&max_inc);
+        while cand.cmp(&limit) != core::cmp::Ordering::Greater && cand.bits() <= 8 * len {
+            if self.probably_prime(&cand, rounds[0]) {
+                self.put(nb, len + 4, &cand)?;
+                return Ok(NUMBER_IS_PRIME);
+            }
+            cand = cand.add(&N::from_u64(2));
+        }
+        Ok(NUMBER_IS_NOT_PRIME)
+    }
+
+    /// `G(t, c)` of FIPS 186-2 Appendix 3.3: one SHA-1 compression of `c`
+    /// (big-endian on `b_bytes`, zero-padded to 512 bits) from `t`, the
+    /// SHA-1 initial value; the 160-bit result as an integer.
+    fn g_sha1(c: &N, b_bytes: usize) -> N {
+        let mut block = [0u8; 64];
+        for (dst, byte) in block.iter_mut().zip(c.to_le(b_bytes).iter().rev()) {
+            *dst = *byte;
+        }
+        let mut h = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+        compress1(&mut h, &block);
+        let mut le: Vec<u8> = h.iter().flat_map(|w| w.to_be_bytes()).collect();
+        le.reverse();
+        N::from_le(&le)
+    }
+
+    /// Rng (§43.3.4.13): random words from the model's stream, or the
+    /// deterministic generator — FIPS 186-2 Change Notice 1, Algorithm 1,
+    /// with its two inner rounds taking `XSeed[0]` and `XSeed[1]` (equal
+    /// seeds being FIPS 186-2's own form, as the data sheet says).
+    fn rng(&mut self) -> core::result::Result<u16, Fail> {
+        match self.option {
+            0x02 => {
+                let rb = self.u16_at(12);
+                let len = Self::length(self.u16_at(14), 4)?;
+                let mut out = vec![0u8; len];
+                self.stream.fill(&mut out);
+                self.put_bytes(rb, &out)?;
+                Ok(OK)
+            }
+            0x04 => {
+                let (xk, xs, w2, qb, rb) = (
+                    self.u16_at(0),
+                    self.u16_at(6),
+                    self.u16_at(8),
+                    self.u16_at(10),
+                    self.u16_at(12),
+                );
+                let klen = self.u16_at(4);
+                if !(20..=64).contains(&klen) || !klen.is_multiple_of(4) {
+                    return Err(WRONG_LENGTH);
+                }
+                if !w2.is_multiple_of(256) {
+                    return Err(BAD_ALIGNMENT);
+                }
+                let klen = usize::from(klen);
+                let q = self.get(qb, 20)?;
+                if q.is_zero() {
+                    return Err(MALFORMED_MODULUS);
+                }
+                let mut xkey = self.get(xk, klen)?;
+                let seeds = [self.get(xs, klen)?, self.get(xs + klen as u16, klen)?];
+                let wrap = |v: N| N::from_le(&v.to_le(klen));
+                let mut x = N::zero();
+                for _ in 0..self.u16_at(16).max(1) {
+                    let mut w = [N::zero(), N::zero()];
+                    for (wi, seed) in w.iter_mut().zip(&seeds) {
+                        *wi = Self::g_sha1(&wrap(xkey.add(seed)), klen);
+                        xkey = wrap(xkey.add(wi).add(&N::from_u64(1)));
+                    }
+                    // x = (w₀ ‖ w₁) mod q.
+                    let mut both = w[1].to_le(20);
+                    both.extend(w[0].to_le(20));
+                    x = N::from_le(&both).rem(&q);
+                }
+                self.put(xk, klen, &xkey)?;
+                self.put(rb, 20, &x)?;
+                self.put(xs, 20, &x)?;
+                Ok(OK)
+            }
+            _ => Err(UNEXPLOITABLE_OPTIONS),
+        }
+    }
+
+    /// QuickDualMul (§43.3.6.6): `K1·A + K2·B`, with 32-bit pointers — P
+    /// with `Cns` behind it, A, B, the scalars (K1, then K2 at
+    /// `u2KLength + 4`), and `a` with the workspace behind it. The result
+    /// goes to `pu1AWorkBase + u2ModLength + 4`, where the parameter table
+    /// (Table 43-74) and Figure 43-10 place it.
+    fn quick_dual_mul(&mut self) -> core::result::Result<u16, Fail> {
+        let ptrs: Vec<u32> = (0..5).map(|i| self.u32_at(4 * i)).collect();
+        let len = Self::length(self.u16_at(20), 12)?;
+        let klen = Self::length(self.u16_at(22), 4)?;
+        let (wa, wb) = (self.option & 0x0f, (self.option >> 4) & 0x0f);
+        if !(2..=15).contains(&wa) || !(2..=15).contains(&wb) {
+            return Err(UNEXPLOITABLE_OPTIONS);
+        }
+        let nu1 = |addr: u32| -> core::result::Result<u16, Fail> {
+            if addr & 0xffff_0000 != NU1_HIGH {
+                return Err(NOT_IN_CRAM);
+            }
+            Ok(addr as u16)
+        };
+        let (mb, pa, pb, aw) = (nu1(ptrs[0])?, nu1(ptrs[1])?, nu1(ptrs[2])?, nu1(ptrs[4])?);
+        if !ptrs[3].is_multiple_of(4) {
+            return Err(BAD_ALIGNMENT);
+        }
+        let mut ks = vec![0u8; 2 * klen + 8];
+        if !self.read_at(ptrs[3], &mut ks) {
+            return Err(NOT_IN_CRAM);
+        }
+        let (k1, k2) = (N::from_le(&ks[..klen + 4]), N::from_le(&ks[klen + 4..]));
+        let c = self.curve(mb, len, Some(aw))?;
+        let a = Self::reduce_point(&c, self.point(pa, len)?);
+        let b = Self::reduce_point(&c, self.point(pb, len)?);
+        let out = c.normal(&c.add(&c.mul(&k1, &a), &c.mul(&k2, &b)));
+        self.put_point(aw + (len + 4) as u16, len, &out)?;
+        Ok(OK)
+    }
 }
 
 impl Pukcc {
     /// Run the service the block at `block` names, called through jump-table
     /// offset `entry`.
     fn run(&self, ctx: &mut Ctx<'_>, entry: u32, block: u32) {
-        let mut cram = core::mem::take(&mut self.state.lock().cram);
+        let (mut cram, mut stream) = {
+            let mut s = self.state.lock();
+            (core::mem::take(&mut s.cram), s.stream)
+        };
         let mut call = Call {
             ctx,
             cram: &mut cram,
+            stream: &mut stream,
             block,
             option: 0,
             specific: 0,
@@ -1377,6 +1887,19 @@ impl Pukcc {
                     "ZpEcDsaGenerateFast" => call.dsa_generate(),
                     "ZpEcDsaVerifyFast" => call.dsa_verify(),
                     "ZpEcDsaQuickVerify" => call.dsa_quick_verify(),
+                    "ZpEccQuickDualMulFast" => call.quick_dual_mul(),
+                    "GF2NEccAddFast" => call.gf2_add(),
+                    "GF2NEccDblFast" => call.gf2_dbl(),
+                    "GF2NEccMulFast" => call.gf2_mul(),
+                    "GF2NEcConvProjToAffine" => call.gf2_to_affine(),
+                    "GF2NEcConvAffineToProjective" => call.gf2_to_projective(),
+                    "GF2NEcRandomiseCoordinate" => call.gf2_randomise(),
+                    "GF2NEcPointIsOnCurve" => call.gf2_on_curve(),
+                    "GF2NEcDsaGenerateFast" => call.gf2_dsa_generate(),
+                    "GF2NEcDsaVerifyFast" => call.gf2_dsa_verify(),
+                    "CRT" => call.crt(),
+                    "PrimeGen" => call.prime_gen(),
+                    "Rng" => call.rng(),
                     _ => Err(UNKNOWN_SERVICE),
                 },
             };
@@ -1386,7 +1909,9 @@ impl Pukcc {
             tail[4..6].copy_from_slice(&status.to_le_bytes());
             call.write_at(block + 4, &tail);
         }
-        self.state.lock().cram = cram;
+        let mut s = self.state.lock();
+        s.cram = cram;
+        s.stream = stream;
     }
 }
 
@@ -1453,23 +1978,34 @@ impl Peripheral for Pukcc {
         }
     }
 
+    fn realize(&self, ctx: &mut RealizeCtx<'_>) -> Result<()> {
+        let mut s = self.state.lock();
+        *s = State::fresh(Stream::new(derive_seed(self.seed, ctx.path())));
+        Ok(())
+    }
+
     fn reset(&self, _kind: ResetKind) {
-        *self.state.lock() = State::fresh();
+        let mut s = self.state.lock();
+        let mut stream = s.stream;
+        stream.rewind();
+        *s = State::fresh(stream);
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         let s = self.state.lock().clone();
         w.write_u32(s.entry)?;
-        w.write_bytes(&s.cram)
+        w.write_bytes(&s.cram)?;
+        s.stream.save(w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
-        let mut s = State::fresh();
+        let mut s = self.state.lock().clone();
         s.entry = r.read_u32()? & 0xfc;
         let cram = r.read_bytes()?;
         if cram.len() == CRAM_BYTES {
             s.cram.copy_from_slice(cram);
         }
+        s.stream.load(r)?;
         *self.state.lock() = s;
         Ok(())
     }
@@ -1479,15 +2015,22 @@ impl Peripheral for Pukcc {
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "SAM D5x PUKCC: the PUKCL's services (GF(p) arithmetic, ECC, ECDSA) behind a stub ROM of our own",
-    properties: &[],
+    summary: "SAM D5x PUKCC: the PUKCL's services (GF(p) and GF(2^n) arithmetic, ECC, ECDSA, RSA, primes, RNG) behind a stub ROM of our own",
+    properties: &[PropertySpec {
+        name: "seed",
+        kind: ValueKind::Uint,
+        required: false,
+        summary: "the board's seed; Rng and PrimeGen draw from a stream derived from it and the object's path",
+    }],
     construct: |props| periph::boxed(build(props)),
 };
 
 fn build(props: &Props) -> Result<Block<Pukcc>> {
-    periph::build(props, |_, _| {
+    periph::build(props, |r, _| {
+        let seed = r.or("seed", 1u64)?;
         Ok(Pukcc {
-            state: Mutex::with_rank(LockRank::DEVICE, State::fresh()),
+            seed,
+            state: Mutex::with_rank(LockRank::DEVICE, State::fresh(Stream::new(seed))),
         })
     })
 }
@@ -1495,6 +2038,7 @@ fn build(props: &Props) -> Result<Block<Pukcc>> {
 glue!(
     build,
     periph::schema(CLASS_NAME, &[])
+        .prop(PropSchema::new("seed", ValueKind::Uint))
         .region("rom")
         .region("cram")
 );

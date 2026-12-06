@@ -206,7 +206,7 @@ machine "samd51j20a" {
 
   # What is on the die and not in the model; see the header.
   object hmatrix "samd51.absent" { }
-  object pukcc   "samd51.pukcc"   { space = mem, pac = pac, perid = 76 }
+  object pukcc   "samd51.pukcc"   { space = mem, seed = seed, pac = pac, perid = 76 }
 
   # ---------------------------------------------------------------------
   # The map: DS Table 9-1 and the DFP's `*_BASE_ADDRESS`

@@ -247,9 +247,10 @@ The public-key coprocessor is used only through the PUKCL, a library in its
 ROM (DS §43), and the coprocessor's own register block is undocumented. So
 `samd51.pukcc` models the **library**: firmware calls a service through the
 jump table at `0x0200_0000` with a parameter block, and the class computes
-the service — GF(p) arithmetic, modular reduction and exponentiation,
-elliptic-curve point arithmetic, ECDSA generation and verification — on the
-operands in the 4 KiB Crypto RAM at `0x0201_1000`, writing the results,
+the service — integer and GF(2ⁿ) arithmetic, modular reduction,
+exponentiation with and without the CRT, probable-prime testing and
+generation, the random-number services, point arithmetic and ECDSA over
+GF(p) and GF(2ⁿ) curves — on the operands in the 4 KiB Crypto RAM at `0x0201_1000`, writing the results,
 flags and status the data sheet defines. The ROM is a stub of ours: each
 jump-table slot stores its offset and the block's address to two registers
 of the model, and returns. **No Microchip ROM content is in the tree.**
@@ -262,17 +263,26 @@ decision, from Microchip's PUKCL headers. BitBox's boot loader v1.0.1
 through the ICM and verifies a released firmware's root and firmware P-256
 signatures through `ZpEcDsaVerifyFast`, refuses the random-hash sanity
 checks, and starts the application (`tests/bitbox02_boot.rs`, gated on the
-two binaries). `src/dev/samd51/pukcc.rs` lists the services and what is
-left out: the GF(2ⁿ) ones, CRT, prime generation, `Rng` and
-`ZpEccQuickDualMulFast` answer `PUKCL_UNKNOWN_SERVICE`; a computed point
-comes back with `Z = 1`, a valid Jacobian representation of it; and the
-fast reduction's constant `Cns` is the model's own, since no service here
-reads it and the data sheet does not define it.
+two binaries). The GF(2ⁿ) services are checked against RFC 6979's K-163
+and B-163 signatures, CRT against an RSA decryption, and the deterministic
+`Rng` against FIPS 186-2's own example of its `G` function.
+
+`src/dev/samd51/pukcc.rs` lists every service and the choices the sources
+leave to the model: a computed point comes back with `Z = 1`, a valid
+projective representation of it; the fast reduction's constant `Cns` is the
+model's own, since no service reads it and the data sheet does not define
+it; the "hardware" random numbers of `Rng` and the Miller–Rabin bases of
+`PrimeGen` come from a stream seeded by the board's `seed` (not from the
+TRNG block, whose `DATA` holds one word at a time), so a run replays; the
+carry operand of a GF(2ⁿ) multiplication is its parity, and nothing carries
+out; and the X9.31 generator's `u2X9_31Rounds`, which neither the data
+sheet nor the headers explain, is taken as the number of outputs to run,
+the last being returned.
 
 ## What is not here
 
-* Of the PUKCL, the GF(2ⁿ) services, CRT exponentiation, prime
-  generation, the X9.31 generator and `ZpEccQuickDualMulFast` (below).
+* Of the PUKCC, the time a service takes: every one completes within the
+  call.
 * SDHC0 has no e.MMC boot operation, SDIO card interrupt or suspend/resume
   command handling; the QSPI's DDR reads take the same (zero) time as SDR.
 * Of the event system's generators and users, those of blocks that are

@@ -147,7 +147,7 @@ fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
 }
 
 /// One SHA-1 block, FIPS 180-4 §6.1.2.
-fn compress1(h: &mut [u32; 5], block: &[u8; 64]) {
+pub(super) fn compress1(h: &mut [u32; 5], block: &[u8; 64]) {
     let mut w = [0u32; 80];
     for t in 0..16 {
         w[t] = u32::from_be_bytes(block[4 * t..4 * t + 4].try_into().expect("a word"));
