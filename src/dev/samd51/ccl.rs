@@ -36,11 +36,13 @@
 //! `EDGESEL` turns a table's output into a pulse on its rising edge
 //! (§41.6.2.6). The **sequencers** (§41.6.2.7) take the even LUT's output as
 //! D, J or S and the odd one's as G, K or R, and replace the even LUT's
-//! output: the D flip-flop takes D while G is high, the JK flip-flop sets,
-//! clears, holds — or, with J and K both high, toggles on every `GCLK_CCL`
-//! edge, which is the one behaviour scheduled on the block's `clock` — the D
-//! latch is transparent while G is high and the RS latch sets and clears; a
-//! disabled even LUT clears its sequencer. `OUTn` is a pin output `out0`…
+//! output. The two flip-flops change only on a rising edge of `GCLK_CCL`,
+//! the block's `clock` (Tables 41-2 and 41-3): the D flip-flop takes D if G
+//! is high, the JK flip-flop sets, clears, holds or toggles; so a D that
+//! changes is seen at the next edge and not before, and a JK with J and K
+//! high toggles on every edge. The D latch is transparent while G is high
+//! and the RS latch sets and clears as their inputs change (Tables 41-4,
+//! 41-5). A disabled even LUT clears its sequencer at once. `OUTn` is a pin output `out0`…
 //! `out3` (to `CCL/OUT[n]` on function N) and, with `LUTEO`, an event output
 //! `ev-out0`…`ev-out3` at the same level (`CCL_LUTOUT_n`, generators
 //! 116–119).
@@ -48,8 +50,7 @@
 //! # Not modelled
 //!
 //! The filter and synchroniser (`FILTSEL`) delay an output by two to five
-//! `GCLK_CCL` cycles; here they add none. The D flip-flop is refreshed when
-//! its inputs change rather than on the next `GCLK_CCL` edge. The SERCOM
+//! `GCLK_CCL` cycles; here they add none. The SERCOM
 //! inputs are pins nothing in this tree drives (a SERCOM's transmitter is a
 //! character port, not a line). `ac0`…`ac3` are whatever the board wires:
 //! on the samd51j20a, comparator *n* % 2's output (§41.6.2.4's formula for
@@ -224,19 +225,16 @@ impl State {
                 false
             } else {
                 match self.seqsel(n) {
-                    SEQ_DFF | SEQ_LATCH => {
+                    // The flip-flops change only on a clock edge, in
+                    // `advance`; the latches are transparent.
+                    SEQ_DFF | SEQ_JK => q,
+                    SEQ_LATCH => {
                         if b {
                             a
                         } else {
                             q
                         }
                     }
-                    // J and K both high toggles on the clock, in `advance`.
-                    SEQ_JK => match (a, b) {
-                        (true, false) => true,
-                        (false, true) => false,
-                        _ => q,
-                    },
                     SEQ_RS => match (a, b) {
                         (true, false) => true,
                         (false, true) => false,
@@ -259,6 +257,33 @@ impl State {
             }
         }
         out
+    }
+
+    /// What flip-flop `n` holds after the next `GCLK_CCL` rising edge
+    /// (Tables 41-2 and 41-3), or `None` if it is not a flip-flop.
+    fn clocked(&self, n: usize) -> Option<bool> {
+        if !self.lut_on(2 * n) {
+            return None;
+        }
+        let (a, b) = (self.lut >> (2 * n) & 1 != 0, self.lut >> (2 * n + 1) & 1 != 0);
+        let q = self.seq >> n & 1 != 0;
+        match self.seqsel(n) {
+            SEQ_DFF => Some(if b { a } else { q }),
+            SEQ_JK => Some(match (a, b) {
+                (false, false) => q,
+                (false, true) => false,
+                (true, false) => true,
+                (true, true) => !q,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The flip-flops the next clock edge changes.
+    fn pending(&self) -> u8 {
+        (0..2)
+            .filter(|&n| self.clocked(n).is_some_and(|next| next != (self.seq >> n & 1 != 0)))
+            .fold(0, |m, n| m | 1 << n)
     }
 
     /// The sequencers toggling on every clock: JK with J and K both high.
@@ -296,6 +321,18 @@ fn layout(at: u32) -> Option<periph::Place> {
 }
 
 impl Ccl {
+    /// Whether a toggling sequencer drives an output something listens to,
+    /// or feeds a LUT.
+    fn heard(&self, s: &State, toggling: u8) -> bool {
+        let listened = self.listen.load(Ordering::Relaxed);
+        (0..2).any(|n| {
+            toggling >> n & 1 != 0
+                && (listened >> (2 * n) & 1 != 0
+                    || listened >> (L_EV_OUT + 2 * n as u32) & 1 != 0
+                    || (0..4).any(|x| (0..3).any(|y| s.lutctrl[x] >> (8 + 4 * y) & 0xf == IN_FEEDBACK)))
+        })
+    }
+
     /// `OUT[3:0]` as they stand, for a test or a host.
     #[must_use]
     pub fn outputs_now(&self) -> u8 {
@@ -447,16 +484,13 @@ impl Peripheral for Ccl {
 
     fn next_event(&self) -> Option<u64> {
         let s = self.state.lock();
-        // Only a toggling sequencer anything listens to is worth an event
-        // every clock; a listener-less one is caught up to its parity when
-        // something else touches the block.
+        // A flip-flop the next edge changes is an event, once; a toggling
+        // JK is one every clock only while something listens to it, and is
+        // otherwise caught up to its parity when something touches the block.
         let toggling = s.toggling();
-        let listened = self.listen.load(Ordering::Relaxed);
-        let heard = (0..2).any(|n| {
-            toggling >> n & 1 != 0
-                && (listened >> (2 * n) & 1 != 0 || listened >> (L_EV_OUT + 2 * n as u32) & 1 != 0)
-        });
-        heard.then_some(s.tick + 1)
+        let settling = s.pending() & !toggling;
+        let heard = self.heard(&s, toggling);
+        (settling != 0 || heard).then_some(s.tick + 1)
     }
 
     fn advance(&self, ctx: &mut Ctx<'_>, to: u64) {
@@ -464,12 +498,29 @@ impl Peripheral for Ccl {
         if to <= s.tick {
             return;
         }
-        let edges = to - s.tick;
-        s.tick = to;
         let toggling = s.toggling();
-        if toggling != 0 && edges & 1 == 1 {
-            s.seq ^= toggling;
-            self.drive(&s, ctx, false);
+        if s.pending() & !toggling == 0 && !self.heard(&s, toggling) {
+            // Nothing but unheard toggling: every edge in one step.
+            let edges = to - s.tick;
+            s.tick = to;
+            if toggling != 0 && edges & 1 == 1 {
+                s.seq ^= toggling;
+                self.change(&mut s, ctx, 0);
+            }
+            return;
+        }
+        // One edge: every flip-flop takes its next state at once, and what
+        // that changes settles before the next.
+        s.tick += 1;
+        let mut seq = s.seq;
+        for n in 0..2 {
+            if let Some(next) = s.clocked(n) {
+                seq = seq & !(1 << n) | u8::from(next) << n;
+            }
+        }
+        if seq != s.seq {
+            s.seq = seq;
+            self.change(&mut s, ctx, 0);
         }
     }
 
@@ -628,6 +679,31 @@ mod tests {
         set(&c, L_EV, true);
         assert_eq!(c.peripheral().outputs_now(), 0, "a strobe, not a level");
         assert!(c.peripheral().state.lock().input(L_EV));
+    }
+
+    #[test]
+    fn a_d_flip_flop_takes_d_only_at_the_clock_edge() {
+        let c = ccl();
+        // D = pin IN0 through LUT0, G = pin IN3 through LUT1.
+        c.poke(0x0c, 0x02 << 24 | IN_IO << 8 | LUT_ENABLE);
+        c.poke_n(0x04, 1, SEQ_DFF);
+        c.poke(0x08, 0x02 << 24 | IN_IO << 8 | LUT_ENABLE);
+        c.poke_n(0x00, 1, ENABLE);
+        set(&c, L_IO, true);
+        set(&c, L_IO + 3, true);
+        assert_eq!(c.peripheral().outputs_now() & 1, 0, "no edge yet");
+        periph::run_for(&c, 1);
+        assert_eq!(c.peripheral().outputs_now() & 1, 1, "captured at the edge");
+        // G low: D falling is not taken, at any edge.
+        set(&c, L_IO + 3, false);
+        set(&c, L_IO, false);
+        periph::run_for(&c, 3);
+        assert_eq!(c.peripheral().outputs_now() & 1, 1, "held");
+        // G high again: the next edge takes D.
+        set(&c, L_IO + 3, true);
+        assert_eq!(c.peripheral().outputs_now() & 1, 1);
+        periph::run_for(&c, 1);
+        assert_eq!(c.peripheral().outputs_now() & 1, 0);
     }
 
     #[test]
