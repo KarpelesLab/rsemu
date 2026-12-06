@@ -149,8 +149,19 @@
 //!   `CAPTMARK` with the ramp index in the counter's top bit.
 //!
 //! `INTFLAG.FAULTx` rises with each valid fault, or in the extremum capture
-//! modes only on an extremum, as Table 49-8 says. Fault inputs act at once:
-//! the `FILTERVAL` input filter is not modelled.
+//! modes only on an extremum, as Table 49-8 says.
+//!
+//! The windows are judged continuously, not only when the input changes: a
+//! fault whose input is present comes into effect the moment its
+//! qualification, ramp or blanking window opens, and leaves it when one
+//! closes, as the figures' "Fault input enabled/disabled" lanes draw it.
+//! While an input is present the counter stops at the channel's matches and
+//! the cycle's edges, and at the tick a blanking ends, to judge again.
+//!
+//! `FCTRLn.FILTERVAL` filters the recoverable inputs and
+//! `DRVCTRL.FILTERVALn` the non-recoverable ones (`EVACTn = FAULT`): a
+//! change must hold that many GCLK cycles, and lands then; a shorter pulse
+//! is dropped (§49.6.3.5, §49.6.3.6).
 //!
 //! # DMA requests (§49.6.5.1)
 //!
@@ -160,12 +171,23 @@
 //! update condition — overflow, underflow or retrigger — or, with
 //! `CTRLA.DMAOS`, only with the first one after a `CMD = DMAOS` command. A
 //! compare channel's request goes with each match, and not at all with
-//! `DMAOS`; a capture channel's with each capture. The circular-buffer
-//! timing of §49.6.5.1 (requests moved to the start of ramp B or the down
-//! count) is not modelled.
+//! `DMAOS`; a capture channel's with each capture.
 //!
-//! **Not modelled**: the recoverable and non-recoverable fault filters, the
-//! debug fault state, and host/client synchronisation (`MSYNC`).
+//! With a circular buffer on in `RAMP2`, `RAMP2A` or `DSBOTH`, the requests
+//! move as §49.6.5.1 says: a circular channel's request goes at the start of
+//! ramp B (of the down count, in `DSBOTH`) rather than at its match, and the
+//! overflow request only at the start of ramp A (of the up count). The data
+//! sheet further conditions that overflow request on "an effective DMA
+//! transfer on previous ramp B"; the controller's acknowledge does not reach
+//! the TCC here, so that condition is not checked.
+//!
+//! The data sheet's time stamp (§49.6.3.7) speaks of a capture "from the
+//! Event System or the I/O pin", but the TCC has no register that selects a
+//! pin as a capture source (no `COPENx` as the TC has): its captures come
+//! from events, and a pin reaches one through the EIC and the EVSYS.
+//!
+//! **Not modelled**: the debug fault state and host/client synchronisation
+//! (`MSYNC`).
 //!
 //! The interrupt lines are `other` (every flag but the matches) and `mc0`…
 //! `mc5`, as the NVIC table gives each TCC (TCC0_OTHER, TCC0_MC0…).
@@ -186,7 +208,7 @@ use crate::dev::samd51::periph::{self, Block, Ctx, Peripheral, merge, read_regs,
 use crate::machine::validate::{PortDir, PropSchema};
 
 const CLASS_NAME: &str = "samd51.tcc";
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 
 /// The most compare channels a TCC has.
 pub const MAX_CC: usize = 6;
@@ -363,6 +385,16 @@ struct State {
     /// going, for the local-extremum modes.
     rf_last: [u32; 2],
     rf_trend: [i8; 2],
+    /// The recoverable faults in effect: present, enabled, and neither
+    /// disqualified nor blanked as things stand.
+    rf_eff: u32,
+    /// The inputs as they arrive, before the fault filters: `ev0`, `ev1`,
+    /// `mcev0`, `mcev1` (`ev_in` holds them as filtered).
+    raw_in: u32,
+    /// The tick each filtered input's pending change lands at; zero, none.
+    fdue: [u64; 4],
+    /// DMA requests raised since they were last driven: `OVF` and `MCx`.
+    dma_req: u32,
 }
 
 impl State {
@@ -402,7 +434,44 @@ impl State {
             rf_alt: 0,
             rf_last: [0; 2],
             rf_trend: [0; 2],
+            rf_eff: 0,
+            raw_in: 0,
+            fdue: [0; 4],
+            dma_req: 0,
         }
+    }
+
+    /// Input line `line`'s filter, in GCLK cycles: `DRVCTRL.FILTERVALn` for
+    /// a non-recoverable fault on `EVn`, `FCTRLn.FILTERVAL` for recoverable
+    /// fault `n` on `MCEn`; zero where no filter applies.
+    fn filter(&self, line: u32) -> u64 {
+        match line {
+            0 | 1 if self.ev_on(line) && self.evact(line) == EV_FAULT => {
+                u64::from(self.drvctrl >> (24 + 4 * line) & 0xf)
+            }
+            2 | 3 if self.fctrl[(line - 2) as usize] & 3 != 0 => {
+                u64::from(self.fctrl[(line - 2) as usize] >> 24 & 0xf)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether the circular buffers move the DMA requests (§49.6.5.1):
+    /// one is on, in `RAMP2`, `RAMP2A` or `DSBOTH`.
+    fn dma_moved(&self) -> bool {
+        self.circular() && (matches!(self.ramp(), 1 | RAMP2A) || self.wavegen() == DSBOTH)
+    }
+
+    /// Channel `x`'s compare request is moved: its circular buffer is on.
+    fn dma_moved_mc(&self, x: usize) -> bool {
+        self.dma_moved() && x < 4 && self.wave >> (8 + x) & 1 != 0
+    }
+
+    /// The compare channels with a circular buffer, as `MCx` bits.
+    fn circular_mcs(&self, ccs: usize) -> u32 {
+        (0..ccs.min(4))
+            .filter(|&x| self.wave >> (8 + x) & 1 != 0)
+            .fold(0, |m, x| m | MC0 << x)
     }
 
     /// The dithering bits: 0, or 4, 5 or 6.
@@ -651,6 +720,26 @@ impl State {
                 self.next_ramp();
             }
         }
+        if self.dma_moved() {
+            // RAMP2/RAMP2A: the compare requests at the start of ramp B,
+            // the overflow request at the start of ramp A. DSBOTH: the
+            // compare requests at the start of the down count (TOP), the
+            // overflow one at the start of the up count (ZERO).
+            let (mc, of) = if self.ramp() != 0 {
+                let b = self.idx();
+                (edge == Edge::Wrap && b, edge == Edge::Wrap && !b)
+            } else {
+                (edge == Edge::Top, edge == Edge::Zero)
+            };
+            if mc {
+                self.dma_req |= self.circular_mcs(shape.ccs);
+            }
+            if of {
+                self.dma_req |= OVF;
+            }
+        } else if ovf {
+            self.dma_req |= OVF;
+        }
         if update && self.ctrlb & LUPD == 0 {
             self.update(shape);
             if edge == Edge::Wrap && self.down() {
@@ -695,6 +784,9 @@ impl State {
                     && self.ramp_ok(x, max, slope.go(c, down, k).1)
                 {
                     self.flag |= MC0 << x;
+                    if !self.dma_moved_mc(x) {
+                        self.dma_req |= MC0 << x;
+                    }
                     if wave == NFRQ || (wave == MFRQ && x != 0) {
                         self.toggle ^= 1 << x;
                     }
@@ -769,7 +861,7 @@ impl State {
     fn counts_to_point(&self, listen: u32, shape: &Shape) -> Option<u64> {
         let watch = self.watched(listen, shape.ccs);
         let wave = listen & LISTEN_WO != 0;
-        if watch == 0 && !wave {
+        if watch == 0 && !wave && !self.rf_watch() {
             return None;
         }
         let max = shape.max;
@@ -788,6 +880,13 @@ impl State {
         }
         if watch & CNT != 0 && self.evctrl >> 6 & 3 == CNTSEL_END {
             take(self.end_value(max));
+        }
+        if self.rf_watch() {
+            // Qualification and edge blanking change at the channel's
+            // matches; the cycle's edges are already taken.
+            for n in 0..2.min(shape.ccs) {
+                take(self.cc_eff(n, max));
+            }
         }
         if wave {
             take(0);
@@ -885,6 +984,24 @@ impl State {
             .min()
     }
 
+    /// The stops besides the counter's: a dead time's end (with an output
+    /// wired), a filtered input's change landing, a present fault's
+    /// blanking ending.
+    fn aux_next(&self, listen: u32, shape: &Shape) -> Option<u64> {
+        let dti = if listen & LISTEN_WO != 0 { self.dti_next(shape) } else { None };
+        [dti, self.filter_next(), self.blank_next(shape)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Where the counter has come to: filtered inputs land, and the faults
+    /// are judged again; the events that raised.
+    fn settle(&mut self, shape: &Shape) -> u32 {
+        let ev = self.filters_due(shape);
+        ev | self.rf_update(shape)
+    }
+
     fn nonrecoverable(&self) -> bool {
         (self.status & STOP != 0 && !self.paused) || self.faulted() || self.status & S_UFS != 0
     }
@@ -933,6 +1050,10 @@ impl State {
         self.paused = false;
         self.sub = 0;
         self.flag |= TRG;
+        // A retrigger is an update condition for the overflow request.
+        if !self.dma_moved() {
+            self.dma_req |= OVF;
+        }
         TRG
     }
 
@@ -967,6 +1088,7 @@ impl State {
         } else {
             self.cc[x] = v << self.dith();
             self.flag |= flag;
+            self.dma_req |= flag;
             flag
         }
     }
@@ -1041,52 +1163,100 @@ impl State {
         blank != 0 && self.since_blank_point(n, shape) < blank
     }
 
-    /// Recoverable fault `n`'s input changed; the events it caused.
-    fn fault_input(&mut self, n: usize, shape: &Shape) -> u32 {
-        let active = self.fault_level(n);
-        let was = self.status & (FAULTAIN << n) != 0;
-        self.status = self.status & !(FAULTAIN << n) | u32::from(active) << (8 + n);
-        if active == was {
-            return 0;
-        }
-        let f = self.fctrl[n];
-        let max = shape.max;
-        if active {
-            if self.ctrla & ENABLE == 0 || self.fault_masked(n, shape) {
-                return 0;
-            }
-            self.status |= S_FAULTA << n;
-            self.rf_clamp |= 1 << n;
-            self.rf_keep &= !(1 << n);
-            let mut ev = self.fault_capture(n, shape);
-            match self.fhalt(n) {
-                HALT_HW | HALT_SW => self.rf_halt |= 1 << n,
-                HALT_NR => self.fault(n as u32),
-                _ => {}
-            }
-            if f & F_RESTART != 0 {
-                if self.rf_halt >> n & 1 != 0 {
-                    self.rf_restart |= 1 << n;
-                } else {
-                    ev |= self.retrigger(max);
+    /// Judge both recoverable faults as things stand, acting on each one
+    /// that came into effect or left it; the events that raised. A fault's
+    /// input may be present while it is disqualified or blanked; it comes
+    /// into effect the moment that ends (§49.6.3.5's "fault input
+    /// enabled/disabled" windows).
+    fn rf_update(&mut self, shape: &Shape) -> u32 {
+        let mut ev = 0;
+        // A restart moves the counter, which can move the windows: settle.
+        for _ in 0..4 {
+            let mut changed = false;
+            for n in 0..2 {
+                let present = self.fault_level(n);
+                self.status = self.status & !(FAULTAIN << n) | u32::from(present) << (8 + n);
+                let eff = present
+                    && self.fctrl[n] & 3 != 0
+                    && self.ctrla & ENABLE != 0
+                    && !self.fault_masked(n, shape);
+                if eff != (self.rf_eff >> n & 1 != 0) {
+                    self.rf_eff ^= 1 << n;
+                    ev |= if eff { self.fault_on(n, shape) } else { self.fault_off(n, shape) };
+                    changed = true;
                 }
             }
-            ev
-        } else {
-            if f & F_KEEP != 0 {
-                self.rf_keep |= 1 << n;
-            } else {
-                self.rf_clamp &= !(1 << n);
+            if !changed {
+                break;
             }
-            let mut ev = 0;
-            if self.fhalt(n) == HALT_HW {
-                ev |= self.release_halt(n, max);
-            }
-            if f & F_KEEP == 0 && self.fhalt(n) != HALT_SW {
-                self.status &= !(S_FAULTA << n);
-            }
-            ev
         }
+        ev
+    }
+
+    /// Whether a recoverable fault's input is present, so that its windows
+    /// need watching.
+    fn rf_watch(&self) -> bool {
+        (0..2).any(|n| self.fctrl[n] & 3 != 0 && self.fault_level(n))
+    }
+
+    /// The tick the blanking of a present fault ends at, if one is blanked.
+    fn blank_next(&self, shape: &Shape) -> Option<u64> {
+        (0..2)
+            .filter(|&n| self.fctrl[n] & 3 != 0 && self.fault_level(n))
+            .filter_map(|n| {
+                let f = self.fctrl[n];
+                let blank = u64::from(f >> 16 & 0xff) * if f >> 15 & 1 != 0 { 64 } else { 1 };
+                let since = self.since_blank_point(n, shape);
+                (blank != 0 && since < blank).then(|| self.tick + (blank - since))
+            })
+            .min()
+    }
+
+    /// The tick a filtered input's change lands at, if one is pending.
+    fn filter_next(&self) -> Option<u64> {
+        self.fdue.iter().copied().filter(|&t| t != 0).min()
+    }
+
+    /// Recoverable fault `n` came into effect; the events it raised.
+    fn fault_on(&mut self, n: usize, shape: &Shape) -> u32 {
+        let f = self.fctrl[n];
+        let max = shape.max;
+        self.status |= S_FAULTA << n;
+        self.rf_clamp |= 1 << n;
+        self.rf_keep &= !(1 << n);
+        let mut ev = self.fault_capture(n, shape);
+        match self.fhalt(n) {
+            HALT_HW | HALT_SW => self.rf_halt |= 1 << n,
+            HALT_NR => self.fault(n as u32),
+            _ => {}
+        }
+        if f & F_RESTART != 0 {
+            if self.rf_halt >> n & 1 != 0 {
+                self.rf_restart |= 1 << n;
+            } else {
+                ev |= self.retrigger(max);
+            }
+        }
+        ev
+    }
+
+    /// Recoverable fault `n` left effect; the events that raised.
+    fn fault_off(&mut self, n: usize, shape: &Shape) -> u32 {
+        let f = self.fctrl[n];
+        let max = shape.max;
+        if f & F_KEEP != 0 {
+            self.rf_keep |= 1 << n;
+        } else {
+            self.rf_clamp &= !(1 << n);
+        }
+        let mut ev = 0;
+        if self.fhalt(n) == HALT_HW {
+            ev |= self.release_halt(n, max);
+        }
+        if f & F_KEEP == 0 && self.fhalt(n) != HALT_SW {
+            self.status &= !(S_FAULTA << n);
+        }
+        ev
     }
 
     /// Fault `n`'s halt ends: counting goes on, or restarts.
@@ -1116,7 +1286,10 @@ impl State {
         let trend = (v > last) as i8 - (v < last) as i8;
         let was = core::mem::replace(&mut self.rf_trend[n], trend);
         let flag = MC0 << ch | fault_flag;
-        let store = |s: &mut State, v: u32| s.cc[ch] = v << d;
+        let store = |s: &mut State, v: u32| {
+            s.cc[ch] = v << d;
+            s.dma_req |= MC0 << ch;
+        };
         match mode {
             CAPT => {
                 store(self, v);
@@ -1162,8 +1335,42 @@ impl State {
         }
     }
 
-    /// Input `line` went to `level`; the events it caused.
+    /// Input `line` went to `level`; the events it caused. A fault input
+    /// with a filter takes the change only once it has held `FILTERVAL`
+    /// GCLK cycles, and drops one that does not ("If the event width is
+    /// less than FILTERVAL (in clock cycles), the event will be discarded. A
+    /// valid event will be delayed by FILTERVAL clock cycles", §49.6.3.5;
+    /// the non-recoverable inputs' `DRVCTRL.FILTERVALn` likewise, §49.6.3.6).
     fn input(&mut self, line: u32, level: bool, shape: &Shape) -> u32 {
+        if line < 4 {
+            self.raw_in = self.raw_in & !(1 << line) | u32::from(level) << line;
+            let f = self.filter(line);
+            if f != 0 {
+                let i = line as usize;
+                self.fdue[i] = if level == (self.ev_in >> line & 1 != 0) { 0 } else { self.tick + f };
+                return 0;
+            }
+            self.fdue[line as usize] = 0;
+        }
+        self.apply_input(line, level, shape)
+    }
+
+    /// Filtered inputs whose change has held long enough take it; the
+    /// events that caused.
+    fn filters_due(&mut self, shape: &Shape) -> u32 {
+        let mut ev = 0;
+        for line in 0..4u32 {
+            let due = self.fdue[line as usize];
+            if due != 0 && due <= self.tick {
+                self.fdue[line as usize] = 0;
+                ev |= self.apply_input(line, self.raw_in >> line & 1 != 0, shape);
+            }
+        }
+        ev
+    }
+
+    /// Input `line` is now, as filtered, at `level`; the events it caused.
+    fn apply_input(&mut self, line: u32, level: bool, shape: &Shape) -> u32 {
         let was = self.ev_in >> line & 1 != 0;
         if was == level {
             return 0;
@@ -1173,7 +1380,7 @@ impl State {
         if line >= 2 {
             let x = (line - 2) as usize;
             if x < 2 && self.fctrl[x] & 3 != 0 {
-                return self.fault_input(x, shape);
+                return self.rf_update(shape);
             }
             if level && self.evctrl & (MCEI0 << x) != 0 {
                 return self.capture_into(x, self.count);
@@ -1243,11 +1450,22 @@ pub struct Tcc {
     state: Mutex<State>,
     /// Which of [`OUTPUTS`] are wired: derived from the machine, never saved.
     listen: AtomicU32,
+    /// The DMA request lines pulsed, for a test.
+    #[cfg(test)]
+    pulses: Mutex<alloc::vec::Vec<u32>>,
 }
 
 impl Tcc {
     fn listen(&self) -> u32 {
         self.listen.load(Ordering::Relaxed)
+    }
+
+    /// Note a DMA request pulse, for a test.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn pulsed(&self, line: u32) {
+        #[cfg(test)]
+        self.pulses.lock().push(line);
+        let _ = line;
     }
 
     /// `WO[0]`…`WO[wo-1]` as they stand, for a test.
@@ -1271,22 +1489,25 @@ impl Tcc {
         }
         let listen = self.listen();
         // The DMA requests, pulses the DMAC latches (§49.6.5.1).
-        if ev & (OVF | TRG) != 0 && listen >> L_DMA_OVF & 1 != 0 {
+        let req = core::mem::replace(&mut s.dma_req, 0);
+        if req & OVF != 0 && listen >> L_DMA_OVF & 1 != 0 {
             let fire = if s.ctrla & DMAOS == 0 {
                 true
             } else {
                 core::mem::replace(&mut s.dmaos, false)
             };
             if fire {
+                self.pulsed(L_DMA_OVF);
                 ctx.pulse(L_DMA_OVF);
             }
         }
         for x in 0..self.shape.ccs {
             let line = L_DMA_MC0 + x as u32;
-            if ev & (MC0 << x) != 0
+            if req & (MC0 << x) != 0
                 && listen >> line & 1 != 0
                 && (s.capture(x) || s.ctrla & DMAOS == 0)
             {
+                self.pulsed(line);
                 ctx.pulse(line);
             }
         }
@@ -1390,9 +1611,10 @@ impl Peripheral for Tcc {
         write_regs(offset, value, mask, layout, |id, v, m| match id {
             0 => {
                 if v & SWRST != 0 {
-                    let ev_in = s.ev_in;
+                    let (ev_in, raw_in) = (s.ev_in, s.raw_in);
                     *s = State::fresh(s.tick, max);
                     s.ev_in = ev_in;
+                    s.raw_in = raw_in;
                     return;
                 }
                 let was = s.ctrla & ENABLE != 0;
@@ -1485,6 +1707,7 @@ impl Peripheral for Tcc {
             }
             _ => {}
         });
+        ev |= s.rf_update(&shape);
         s.normalise(max);
         self.emit(&mut s, ctx, ev);
     }
@@ -1516,7 +1739,8 @@ impl Peripheral for Tcc {
 
     fn set_input(&self, ctx: &mut Ctx<'_>, line: u32, level: Level) {
         let mut s = self.state.lock();
-        let ev = s.input(line, level.is_high(), &self.shape);
+        let mut ev = s.input(line, level.is_high(), &self.shape);
+        ev |= s.rf_update(&self.shape);
         s.normalise(self.shape.max);
         self.emit(&mut s, ctx, ev);
     }
@@ -1535,9 +1759,10 @@ impl Peripheral for Tcc {
 
     fn reset(&self, _kind: ResetKind) {
         let mut s = self.state.lock();
-        let ev_in = s.ev_in;
+        let (ev_in, raw_in) = (s.ev_in, s.raw_in);
         *s = State::fresh(s.tick, self.shape.max);
         s.ev_in = ev_in;
+        s.raw_in = raw_in;
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -1563,7 +1788,13 @@ impl Peripheral for Tcc {
         }
         w.write_bool(s.dmaos)?;
         w.write_u8(s.rf_trend[0] as u8)?;
-        w.write_u8(s.rf_trend[1] as u8)
+        w.write_u8(s.rf_trend[1] as u8)?;
+        w.write_u32(s.rf_eff)?;
+        w.write_u32(s.raw_in)?;
+        for t in s.fdue {
+            w.write_u64(t)?;
+        }
+        w.write_u32(s.dma_req)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -1609,6 +1840,12 @@ impl Peripheral for Tcc {
         s.rf_last = [r.read_u32()? & max, r.read_u32()? & max];
         s.dmaos = r.read_bool()?;
         s.rf_trend = [(r.read_u8()? as i8).signum(), (r.read_u8()? as i8).signum()];
+        s.rf_eff = r.read_u32()? & 3;
+        s.raw_in = r.read_u32()? & 0xf;
+        for t in &mut s.fdue {
+            *t = r.read_u64()?;
+        }
+        s.dma_req = r.read_u32()? & INT_MASK;
         *self.state.lock() = s;
         Ok(())
     }
@@ -1620,7 +1857,7 @@ impl Peripheral for Tcc {
     fn next_event(&self) -> Option<u64> {
         let s = self.state.lock();
         let listen = self.listen();
-        let dti = if listen & LISTEN_WO != 0 { s.dti_next(&self.shape) } else { None };
+        let dti = s.aux_next(listen, &self.shape);
         let point = if s.clocked() {
             s.counts_to_point(listen, &self.shape).and_then(|counts| {
                 let ticks = counts.checked_mul(s.period())?.checked_sub(s.sub)?;
@@ -1642,13 +1879,14 @@ impl Peripheral for Tcc {
         }
         let shape = self.shape;
         let listen = self.listen();
-        let dti = if listen & LISTEN_WO != 0 { s.dti_next(&shape) } else { None };
+        let dti = s.aux_next(listen, &shape);
         if !s.clocked() {
             match dti {
                 Some(at) if at <= to => s.tick = at,
                 _ => s.tick = to,
             }
-            self.emit(&mut s, ctx, 0);
+            let ev = s.settle(&shape);
+            self.emit(&mut s, ctx, ev);
             return;
         }
         let period = s.period();
@@ -1669,23 +1907,27 @@ impl Peripheral for Tcc {
             {
                 s.tick = at;
                 s.sub = 0;
-                let ev = s.run(d, &shape);
+                let mut ev = s.run(d, &shape);
+                ev |= s.settle(&shape);
                 self.emit(&mut s, ctx, ev);
                 return;
             }
-            // A dead time ends before the next point: count up to it.
+            // A dead time, a filter or a blanking ends before the next
+            // point: count up to it.
             let total = s.sub + (stop - s.tick);
             s.sub = total % period;
             s.tick = stop;
             s.run(total / period, &shape);
-            self.emit(&mut s, ctx, 0);
+            let ev = s.settle(&shape);
+            self.emit(&mut s, ctx, ev);
             return;
         }
         let total = s.sub + (to - s.tick);
         s.sub = total % period;
         s.tick = to;
         s.run(total / period, &shape);
-        self.emit(&mut s, ctx, 0);
+        let ev = s.settle(&shape);
+        self.emit(&mut s, ctx, ev);
     }
 }
 
@@ -1742,6 +1984,8 @@ fn build(props: &Props) -> Result<Block<Tcc>> {
             shape: Shape { ccs, wos, max, otmx, dti },
             state: Mutex::with_rank(LockRank::DEVICE, State::fresh(0, max)),
             listen: AtomicU32::new(0),
+            #[cfg(test)]
+            pulses: Mutex::with_rank(LockRank::WIRE, alloc::vec::Vec::new()),
         })
     })
 }
@@ -2191,6 +2435,123 @@ mod tests {
         mcev(&t, 0, false);
         assert_eq!(t.peek(0x4c), 20, "5 is no maximum");
         assert_eq!(t.peek(0x2c) & FAULTA, 0, "and raises nothing");
+    }
+
+    #[test]
+    fn a_fault_filter_drops_a_short_pulse_and_delays_a_long_one() {
+        let t = tcc0();
+        t.poke(0x3c, NPWM);
+        t.poke(0x40, 99);
+        t.poke(0x44, 80);
+        t.poke(0x0c, 1 | 5 << 24); // FCTRLA: SRC ENABLE, FILTERVAL 5
+        t.poke(0x00, ENABLE);
+        periph::run_for(&t, 10);
+        mcev(&t, 0, true);
+        periph::run_for(&t, 3);
+        mcev(&t, 0, false);
+        periph::run_for(&t, 10);
+        assert_eq!(t.peek(0x30) & (S_FAULTA | FAULTAIN), 0, "three cycles: dropped");
+        mcev(&t, 0, true);
+        periph::run_for(&t, 4);
+        assert_eq!(t.peek(0x30) & S_FAULTA, 0, "not yet");
+        periph::run_for(&t, 1);
+        assert_eq!(t.peek(0x30) & S_FAULTA, S_FAULTA, "five cycles on, a fault");
+    }
+
+    #[test]
+    fn a_non_recoverable_filter_delays_the_fault() {
+        let t = tcc0();
+        t.poke(0x18, 4 << 24); // DRVCTRL.FILTERVAL0
+        t.poke(0x20, TCEI0 | EV_FAULT);
+        t.poke(0x00, ENABLE);
+        periph::run_for(&t, 10);
+        t.shared().input(|p, ctx| p.set_input(ctx, 0, Level::High));
+        periph::run_for(&t, 3);
+        assert_eq!(t.peek(0x30) & S_FAULT0, 0);
+        periph::run_for(&t, 1);
+        assert_eq!(t.peek(0x30) & S_FAULT0, S_FAULT0);
+    }
+
+    #[test]
+    fn a_present_fault_takes_effect_when_its_window_opens() {
+        let t = tcc0();
+        t.poke(0x3c, NPWM);
+        t.poke(0x40, 99);
+        t.poke(0x44, 50);
+        t.poke(0x0c, 1 | F_QUAL);
+        t.poke(0x00, ENABLE);
+        periph::run_for(&t, 60);
+        mcev(&t, 0, true);
+        assert_eq!(t.peek(0x30) & S_FAULTA, 0, "the output is inactive: disqualified");
+        periph::run_for(&t, 39);
+        assert_eq!(t.peek(0x30) & S_FAULTA, 0);
+        periph::run_for(&t, 1);
+        assert_eq!(t.peek(0x34), 0);
+        assert_eq!(t.peek(0x30) & S_FAULTA, S_FAULTA, "the new cycle opens the window");
+        periph::run_for(&t, 50);
+        assert_eq!(t.peek(0x30) & S_FAULTA, 0, "and the match closes it");
+    }
+
+    #[test]
+    fn a_present_fault_takes_effect_when_its_blanking_ends() {
+        let t = tcc0();
+        t.poke(0x3c, NPWM);
+        t.poke(0x40, 99);
+        t.poke(0x44, 80);
+        t.poke(0x0c, 1 | 20 << 16); // blanking 20 cycles from the start
+        t.poke(0x00, ENABLE);
+        periph::run_for(&t, 10);
+        mcev(&t, 0, true);
+        assert_eq!(t.peek(0x30) & S_FAULTA, 0, "blanked");
+        assert_eq!(t.next_event_tick(), Some(20), "the blanking's end is a stop");
+        periph::run_for(&t, 10);
+        assert_eq!(t.peek(0x30) & S_FAULTA, S_FAULTA);
+    }
+
+    #[test]
+    fn circular_buffers_move_the_dma_requests() {
+        let t = tcc0();
+        listen_all(&t);
+        // RAMP2 with CC0's circular buffer.
+        t.poke(0x3c, 1 << 4 | 1 << 8 | NPWM);
+        t.poke(0x40, 9);
+        t.poke(0x44, 3);
+        t.poke(0x48, 5);
+        t.poke(0x00, ENABLE);
+        t.peripheral().pulses.lock().clear();
+        periph::run_for(&t, 40);
+        let pulses = core::mem::take(&mut *t.peripheral().pulses.lock());
+        let mc0 = pulses.iter().filter(|&&l| l == L_DMA_MC0).count();
+        let mc1 = pulses.iter().filter(|&&l| l == L_DMA_MC0 + 1).count();
+        let ovf = pulses.iter().filter(|&&l| l == L_DMA_OVF).count();
+        // Four wraps, starting B, A, B, A: CC0's request at the two starts
+        // of B, CC1's at each of its four matches, the overflow's at the
+        // two starts of A.
+        assert_eq!(mc0, 2, "{pulses:?}");
+        assert_eq!(mc1, 4, "{pulses:?}");
+        assert_eq!(ovf, 2, "{pulses:?}");
+        // Without the circular buffer: each match and each wrap.
+        t.poke(0x00, 0);
+        t.poke(0x3c, NPWM);
+        t.poke(0x34, 0);
+        t.poke(0x00, ENABLE);
+        t.peripheral().pulses.lock().clear();
+        periph::run_for(&t, 40);
+        let pulses = core::mem::take(&mut *t.peripheral().pulses.lock());
+        assert_eq!(pulses.iter().filter(|&&l| l == L_DMA_MC0).count(), 4);
+        assert_eq!(pulses.iter().filter(|&&l| l == L_DMA_OVF).count(), 4);
+    }
+
+    #[test]
+    fn a_retrigger_is_an_overflow_request() {
+        let t = tcc0();
+        listen_all(&t);
+        t.poke(0x40, 99);
+        t.poke(0x00, ENABLE);
+        periph::run_for(&t, 10);
+        t.peripheral().pulses.lock().clear();
+        t.poke_n(0x05, 1, 1 << 5); // CMD = RETRIGGER
+        assert_eq!(*t.peripheral().pulses.lock(), [L_DMA_OVF]);
     }
 
     #[test]

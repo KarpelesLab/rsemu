@@ -119,8 +119,8 @@ nothing listens to is advanced as lazily as before.
 | EIC | `samd51.eic` | sixteen lines and the NMI, edge or level, immediate (no filter or debounce latency); event outputs |
 | EVSYS | `samd51.evsys` | 32 channels routing generators to users: asynchronous, or edge-detected with `EVD`; software events |
 | SERCOM0–5 | `samd51.sercom` | USART on a character port (timed by `BAUD`), SPI master, I²C master (smart mode), DMA requests |
-| TC0–TC5 | `samd51.tc` | 8/16/32-bit counters, prescaler, compares, overflow, one-shot, buffers, the four waveforms on `WO[0..1]`, capture, event inputs and outputs, overflow and match DMA requests |
-| TCC0–TCC4 | `samd51.tcc` | 24 or 16 bits; single- and dual-slope waveforms (`CCx[MSB]` ramp selection), `RAMP2`/`RAMP2A`/`RAMP2C`, dithering, polarity, output matrix, dead time, swap, pattern, `DRVCTRL`, circular buffers, capture, event inputs and outputs, recoverable faults (keep, restart, halts, qualification, blanking, capture actions) and non-recoverable ones, overflow and match DMA requests with `DMAOS` |
+| TC0–TC5 | `samd51.tc` | 8/16/32-bit counters, prescaler, compares, overflow, one-shot, buffers, the four waveforms on `WO[0..1]`, capture from events or from the pins (`COPENx`), event inputs and outputs, overflow (with retriggers) and match DMA requests |
+| TCC0–TCC4 | `samd51.tcc` | 24 or 16 bits; single- and dual-slope waveforms (`CCx[MSB]` ramp selection), `RAMP2`/`RAMP2A`/`RAMP2C`, dithering, polarity, output matrix, dead time, swap, pattern, `DRVCTRL`, circular buffers, capture, event inputs and outputs, recoverable faults (filters, keep, restart, halts, qualification and blanking judged continuously, capture actions) and non-recoverable ones with their filters, overflow and match DMA requests with `DMAOS` and the circular buffers' moved timing |
 | RTC | `samd51.rtc` | 32/16-bit counters with compares, clock/calendar with alarms, periodic flags, backup registers, event outputs |
 | DMAC | `samd51.dmac` | 32 channels, linked descriptors in SRAM, software and peripheral triggers, block/burst/transaction actions; an action completes at once, a software trigger inside its write and a peripheral request one CPU clock after it rises; event inputs on channels 0–7 and outputs on 0–3; a request a peripheral pulses is latched until an action takes it; the CRC engine: CRC-16 and CRC-32 from `CRCDATAIN` or a channel, memory CRC generation and monitoring |
 | USB | `samd51.usb` | device mode at full speed on a USB bus: endpoint descriptors in SRAM, SETUP/IN/OUT, multi-packet, stalls, reset, SOF |
@@ -241,9 +241,13 @@ locked.
 * Of the event system's generators and users, those of blocks that are
   placeholders (the CM4 trace) are not wired;
   neither are the TRNG's `READY` or the RTC's tamper input. The TCC's
-  host/client mode and fault input filters (`FILTERVAL`), the circular
-  buffers' moved DMA request timing, capture from pins, and the latency of an
-  event crossing clock domains are not modelled.
+  host/client mode and the latency of an event crossing clock domains are
+  not modelled. The TCC has no capture from pins: §49.6.3.7 mentions one,
+  but no TCC register selects a pin as a capture source (the TC's
+  `COPENx` has no TCC counterpart), so a pin reaches a TCC capture through
+  the EIC and EVSYS. A circular buffer's overflow request is not held back
+  for want of a DMA transfer in the previous ramp B, a condition the DMAC's
+  acknowledge would have to carry back.
 * `CTRLB.DETACH` and `DADD` are the only USB signalling beyond
   transactions: no suspend, resume, remote wakeup or LPM.
 
@@ -294,8 +298,9 @@ event action; TCC2's 25% single-slope PWM read back on PA14; and a snapshot
 restoring the routing.
 
 `tests/samd51_timers.rs` has TC0's overflow request move one word a
-21.3 ms period through the DMAC, and TCC0's, under `CTRLA.DMAOS`, let a
-single request through for one `CMD = DMAOS`.
+21.3 ms period through the DMAC, TCC0's, under `CTRLA.DMAOS`, let a
+single request through for one `CMD = DMAOS`, and TC2 capture from PA12 as
+its pull switches up.
 
 `tests/samd51_misc.rs` covers the rest: the CCL inverting PA04 onto PA07
 through function N; the PDEC decoding a quadrature pattern the program
