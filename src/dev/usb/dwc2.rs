@@ -15,11 +15,12 @@
 //!   windows, with received packets announced one at a time by a status word
 //!   read out of `GRXSTSP`.
 //!
-//! There is no schedule in memory, no descriptor, and — in the full-speed
-//! configuration modelled here — **no DMA at all**. The core never reads guest
-//! memory, so unlike [`crate::dev::usb::ehci`] it needs no `space =` in a
-//! machine file: the bytes reach it because the *CPU* wrote them into a FIFO
-//! window.
+//! There is no schedule in memory, no descriptor, and — in the STM32
+//! configurations — **no DMA at all**. The core never reads guest memory, so
+//! unlike [`crate::dev::usb::ehci`] it needs no `space =` in a machine file:
+//! the bytes reach it because the *CPU* wrote them into a FIFO window. (The
+//! BCM2835's core has a bus master for the same packets, and [`dma`] is where
+//! it is; it still walks no schedule.)
 //!
 //! ```text
 //!   guest                     this controller                 fabric
@@ -151,10 +152,13 @@
 //!
 //! # What is not modelled, said plainly
 //!
-//! * **DMA.** `GAHBCFG.DMAEN` reads zero, which is what a core with no DMA
-//!   reports and what makes a driver take the slave-mode path this file
-//!   implements. The high-speed core's buffer DMA, and `HCDMAn` with it, is not
-//!   here.
+//! * **DMA, except on the BCM2835.** On the STM32 variants `GAHBCFG.DMAEN`
+//!   reads zero (or, on the H7, stores and is not acted on), which is what
+//!   makes a driver take the slave-mode path this file implements. The
+//!   [`Variant::Bcm2835`] core has the internal *buffer* DMA and the host
+//!   channels use it: see [`dma`]. Descriptor DMA (`HCFG.DESCDMA`) is not
+//!   modelled on any variant, and the device half moves its packets through
+//!   the FIFO windows whatever `DMAEN` says.
 //! * **Split transactions.** `HCSPLTn` stores and reads back and does nothing:
 //!   splits reach a low-speed device *through a hub*, and there is no hub device
 //!   in this tree ([`crate::bus::usb`] says so). A low-speed device plugged
@@ -185,6 +189,9 @@
 //! §57** describes it: the L4's behaviour plus what [`Variant::H7`] lists.
 //! `variant = "u5"` is the STM32U575/U585's OTG_FS as **RM0456 Rev 7 §72**
 //! describes it: the L4's again, plus what [`Variant::U5`] lists.
+//! `variant = "bcm2835"` is the Raspberry Pi's core — the same Synopsys IP in
+//! its high-speed, internal-DMA configuration, which a Broadcom SoC wraps
+//! with no vendor registers of its own: what [`Variant::Bcm2835`] lists.
 //!
 //! # The clock gate
 //!
@@ -223,6 +230,7 @@
 //! Linux driver still was not opened, and no emulator's.
 
 pub mod device;
+pub mod dma;
 pub mod gate;
 
 #[cfg(test)]
@@ -249,7 +257,7 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::Width;
 use crate::core::wire::{Level, WireId, WireSource};
-use crate::machine::realize::Instance;
+use crate::machine::realize::{BindCtx, Instance};
 
 /// The class name a machine description writes.
 const CLASS_NAME: &str = "usb.dwc2";
@@ -264,7 +272,9 @@ const CLASS_NAME: &str = "usb.dwc2";
 /// decides on both variants whether a `DAD` write moves the address at once
 /// ([`migrations`] upgrades a version 3 chunk). Version 5 appended the
 /// direct-access RAM behind [`DIRECT_BASE`]; a version 4 chunk upgrades to
-/// one with no words in it, which loads as RAM reading zero.
+/// one with no words in it, which loads as RAM reading zero. A
+/// [`Variant::Bcm2835`] chunk ends with every channel's `HCDMAn` ([`dma`]);
+/// no other variant has them, and a variant that is new needs no version.
 pub const STATE_VERSION: u32 = 5;
 
 pub use device::{Dwc2Gadget, MAX_ENDPOINTS};
@@ -369,6 +379,13 @@ const CID: u64 = 0x03c;
 const GLPMCFG: u64 = 0x054;
 /// `GDFIFOCFG`, the DMA FIFO split ([`Variant::H7`]; RM0433 §57.14.18).
 const GDFIFOCFG: u64 = 0x05c;
+/// `GSNPSID`, the Synopsys ID ([`Variant::Bcm2835`]; FreeBSD `dwc_otgreg.h`).
+const GSNPSID: u64 = 0x040;
+/// `GHWCFG1`, the first of four hardware-configuration words
+/// ([`Variant::Bcm2835`]); `GHWCFG2` to `GHWCFG4` follow it.
+const GHWCFG1: u64 = 0x044;
+/// The last of them.
+const GHWCFG4: u64 = 0x050;
 /// Host periodic transmit FIFO size.
 const HPTXFSIZ: u64 = 0x100;
 /// Host configuration: the PHY clock select.
@@ -473,6 +490,11 @@ const USBCFG_RESET_VALUE_L4: u32 = 0x0000_1400 | USBCFG_PHYSEL;
 /// 0b0X00 0000 0000 0000 0001 0100 0001 0000" — `TRDT` 5, `PHYSEL` clear,
 /// and bit 4, reserved, set.
 const USBCFG_RESET_VALUE_H7: u32 = 0x0000_1410;
+/// `GUSBCFG` out of reset on [`Variant::Bcm2835`]. No document gives it;
+/// this is `TRDT` 5, the turnaround the later cores reset to, with `PHYSEL`
+/// clear — the UTMI+ PHY selected, which is the only PHY that part has.
+/// Every driver programs the register before it relies on it.
+const USBCFG_RESET_VALUE_BCM2835: u32 = 0x0000_1400;
 /// Bit 4 of an H7's `GUSBCFG`: "Res." in §57.14.4's layout, one in its reset
 /// value, so it reads one and keeps it.
 const USBCFG_H7_FIXED: u32 = 1 << 4;
@@ -509,8 +531,9 @@ const RSTCTL_RXFFLSH: u32 = 1 << 4;
 const RSTCTL_TXFFLSH: u32 = 1 << 5;
 /// Which FIFO `TXFFLSH` flushes; `0x10` means all of them.
 const RSTCTL_TXFNUM_SHIFT: u32 = 6;
-/// The AHB master is idle — always, here, because this core has no bus master
-/// to be busy. A driver spins on it after asking for a reset.
+/// The AHB master is idle — always, here: the STM32 cores have no bus master
+/// to be busy, and the BCM2835's finishes every access inside the frame that
+/// made it. A driver spins on it after asking for a reset.
 const RSTCTL_AHBIDL: u32 = 1 << 31;
 
 // -- GINTSTS / GINTMSK ------------------------------------------------------
@@ -895,7 +918,59 @@ pub enum Variant {
     /// 6 bidirectional endpoints including EP0, and 320 words (1.25 KiB) of
     /// FIFO RAM.
     U5,
+    /// The Broadcom BCM2835's core — the Raspberry Pi's USB controller, at
+    /// bus address `0x7e980000`. The same Synopsys IP synthesised as a
+    /// high-speed OTG core with a UTMI+ PHY and the internal DMA, and
+    /// wrapped with no vendor registers. Broadcom's *ARM Peripherals*
+    /// document does not describe it (§15, "USB", only points at the
+    /// Synopsys databook), so every difference from [`Variant::F4`] below is
+    /// a fact about the core the part reports, not a page of a manual:
+    ///
+    /// * **The identification registers read what the part reports**:
+    ///   `GSNPSID` (`0x40`) is `0x4f54_280a`, core release 2.80a — the value
+    ///   FreeBSD's `dwc_otgreg.h` (BSD-2-Clause, Aleksandr Rybalko) records
+    ///   as "RPi model B" — and `GHWCFG1` to `GHWCFG4` (`0x44`…`0x50`) are
+    ///   the BCM2835's published values, decoded by that header's field
+    ///   layout in [`BCM2835_GHWCFG`]. The STM32 variants read zero there,
+    ///   as before.
+    /// * **`GAHBCFG.DMAEN` stores and is acted on**: with it set the host
+    ///   channels move their data through `HCDMAn` (`+0x14` in each
+    ///   channel's block) and the bus master rather than through the FIFO
+    ///   windows — the core's *buffer DMA* mode, whose host-side behaviour
+    ///   is in [`dma`] with its sources. That needs a `space =` naming what
+    ///   the core masters; a board without one gets transaction errors.
+    /// * **`GUSBCFG`** stores the PHY and ULPI controls the H7 stores, and
+    ///   `PHYSEL` is the guest's (the UTMI+ PHY is selected with it clear).
+    /// * The counts default to the part's — 8 host channels, 8 device
+    ///   endpoints, 4080 words of FIFO RAM (`GHWCFG2.NUMHSTCHNL`,
+    ///   `NUMDEVEPS`, `GHWCFG3.DFIFODEPTH`) — and `speed` to `"high"`.
+    ///
+    /// Everything else is [`Variant::F4`]: no session sensing, no `GCCFG`
+    /// layout, nothing kept across a core soft reset.
+    Bcm2835,
 }
+
+/// `GSNPSID` on [`Variant::Bcm2835`]: the "OT" signature and core release
+/// 2.80a (FreeBSD `dwc_otgreg.h`, `DOTG_GSNPSID_REV_2_80a`).
+pub const BCM2835_GSNPSID: u32 = 0x4f54_280a;
+
+/// `GHWCFG1` to `GHWCFG4` on [`Variant::Bcm2835`], as the part reports them.
+///
+/// Decoded with the field layout FreeBSD's `dwc_otgreg.h` gives:
+///
+/// * `GHWCFG1` `0x0000_0000`: every device endpoint bidirectional.
+/// * `GHWCFG2` `0x228d_dd50`: `OTGMODE` 0 (HNP- and SRP-capable OTG),
+///   `OTGARCH` 2 (internal DMA), `HSPHYTYPE` 1 (UTMI+), `FSPHYTYPE` 1,
+///   `NUMDEVEPS` 7 (eight endpoints), `NUMHSTCHNL` 7 (eight channels),
+///   periodic support, dynamic FIFO sizing, request-queue depths 2/2 and a
+///   token-queue depth of 8.
+/// * `GHWCFG3` `0x0ff0_00e8`: `DFIFODEPTH` 4080 words, `OTGEN`, 1024-packet
+///   (10-bit) packet counters and 19-bit transfer-size counters, no optional
+///   features.
+/// * `GHWCFG4` `0x1ff0_0020`: eight IN endpoints, every session and ID
+///   filter, no control-only endpoints, an 8-bit PHY data width and
+///   `AHBFREQ`.
+pub const BCM2835_GHWCFG: [u32; 4] = [0x0000_0000, 0x228d_dd50, 0x0ff0_00e8, 0x1ff0_0020];
 
 impl Variant {
     /// The variant a machine description names, or `None`.
@@ -906,6 +981,7 @@ impl Variant {
             "l4" => Some(Variant::L4),
             "h7" => Some(Variant::H7),
             "u5" => Some(Variant::U5),
+            "bcm2835" => Some(Variant::Bcm2835),
             _ => None,
         }
     }
@@ -937,6 +1013,9 @@ struct Channel {
     hcint: u32,
     hcintmsk: u32,
     hctsiz: u32,
+    /// `HCDMAn`: where the channel's next byte goes or comes from in buffer
+    /// DMA mode ([`Variant::Bcm2835`]). Advanced as the data moves.
+    hcdma: u32,
     /// Bytes written into this channel's FIFO window and not yet transmitted.
     ///
     /// A queue rather than a slice because the guest fills it a word at a time
@@ -1179,6 +1258,9 @@ impl State {
             // RM0351 §47.15.20: "Reset value: 0x0200 0400".
             state.hptxfsiz = 0x0200_0400;
         }
+        if variant == Variant::Bcm2835 {
+            state.gusbcfg = USBCFG_RESET_VALUE_BCM2835;
+        }
         if variant == Variant::H7 {
             state.gusbcfg = USBCFG_RESET_VALUE_H7;
             // RM0433 §57.14.19: "Reset value: 0x0400 0800".
@@ -1317,6 +1399,9 @@ struct Job {
     /// endpoint's maximum packet size whatever comes back, because that is what
     /// the host had to reserve (USB 2.0 §5.11.3).
     want: u32,
+    /// Where buffer DMA fetched this packet from or stores it to: `HCDMAn`
+    /// when the transaction was decided. Zero in slave mode.
+    addr: u32,
 }
 
 /// The three things a transaction can be, which is also the whole of
@@ -1370,6 +1455,9 @@ pub struct Dwc2 {
     /// Whether it is currently plugged in. Not serialized — it is derived from
     /// `GUSBCFG` and `DCTL` and is restored from them.
     attached: AtomicU32,
+    /// The space buffer DMA masters ([`dma`]), when the board gave one.
+    /// Wiring, not state.
+    dma: dma::DmaPort,
 }
 
 impl fmt::Debug for Dwc2 {
@@ -1421,6 +1509,7 @@ impl Dwc2 {
             gadget: Arc::new(Dwc2Gadget::new(me.clone())),
             gadget_port,
             attached: AtomicU32::new(0),
+            dma: dma::DmaPort::new(),
         })
     }
 
@@ -1500,7 +1589,7 @@ impl Dwc2 {
     /// power-down" (RM0351 §47.15.15).
     fn phy_powered(&self, state: &State) -> bool {
         match self.variant {
-            Variant::F4 => true,
+            Variant::F4 | Variant::Bcm2835 => true,
             Variant::L4 | Variant::H7 | Variant::U5 => state.gccfg & CCFG_L4_PWRDWN != 0,
         }
     }
@@ -1514,7 +1603,7 @@ impl Dwc2 {
     /// for the quotations and for what is assumed about the cable.
     fn b_session_valid(&self, state: &State) -> bool {
         match self.variant {
-            Variant::F4 => true,
+            Variant::F4 | Variant::Bcm2835 => true,
             Variant::L4 | Variant::H7 | Variant::U5 => {
                 if state.gotgctl & OTGCTL_BVALOEN != 0 {
                     state.gotgctl & OTGCTL_BVALOVAL != 0
@@ -1828,13 +1917,20 @@ impl Dwc2 {
     // The frame's work
     // -----------------------------------------------------------------
 
+    /// Whether the host channels move their data by buffer DMA ([`dma`]):
+    /// the variant has the bus master and `GAHBCFG.DMAEN` turned it on.
+    fn buffer_dma(&self, state: &State) -> bool {
+        self.variant == Variant::Bcm2835 && state.gahbcfg & AHBCFG_DMAEN != 0
+    }
+
     /// Execute as many transactions as this frame has room for.
     fn service(&self) {
-        let (enabled, speed) = {
+        let (enabled, speed, dma) = {
             let state = self.state.lock();
             (
                 state.hprt & HPRT_PENA != 0 && Dwc2::host_mode(&state),
                 pspd_speed(state.hprt),
+                self.buffer_dma(&state),
             )
         };
         if !enabled {
@@ -1852,7 +1948,12 @@ impl Dwc2 {
                 .enumerate()
                 .take(usize::from(self.params.channels))
             {
-                let Some(job) = self.prepare(channel, *served) else {
+                let job = if dma {
+                    dma::prepare(self, channel, *served)
+                } else {
+                    self.prepare(channel, *served)
+                };
+                let Some(job) = job else {
                     continue;
                 };
                 let cost = job.cost();
@@ -1866,7 +1967,11 @@ impl Dwc2 {
                     *served = true;
                 }
                 let (completion, data) = self.execute(&job);
-                self.retire(channel, &job, completion, &data);
+                if dma {
+                    dma::retire(self, channel, &job, completion, &data);
+                } else {
+                    self.retire(channel, &job, completion, &data);
+                }
                 moved = true;
                 executed += 1;
                 if executed >= MAX_TRANSACTIONS_PER_FRAME {
@@ -1914,6 +2019,7 @@ impl Dwc2 {
                 kind: JobKind::In,
                 periodic,
                 want: mps,
+                addr: 0,
             });
         }
 
@@ -1940,6 +2046,7 @@ impl Dwc2 {
                 kind: JobKind::Setup(SetupPacket::decode(&raw)),
                 periodic,
                 want: SetupPacket::SIZE as u32,
+                addr: 0,
             });
         }
 
@@ -1955,6 +2062,7 @@ impl Dwc2 {
             kind: JobKind::Out(data),
             periodic,
             want,
+            addr: 0,
         })
     }
 
@@ -2273,8 +2381,9 @@ impl Dwc2 {
                 0x08 => channel.hcint,
                 0x0c => channel.hcintmsk,
                 0x10 => channel.hctsiz,
-                // `HCDMAn`: this core has no DMA, and the register does not
-                // exist on the full-speed part.
+                // `HCDMAn`, on the one variant with a bus master. The STM32
+                // full-speed parts have no such register.
+                0x14 if self.variant == Variant::Bcm2835 => channel.hcdma,
                 _ => 0,
             };
         }
@@ -2297,6 +2406,7 @@ impl Dwc2 {
             }
             GOTGINT => state.gotgint,
             GAHBCFG => state.gahbcfg & self.ahbcfg_writable(),
+            GUSBCFG if self.variant == Variant::Bcm2835 => state.gusbcfg & USBCFG_WRITABLE_H7,
             GUSBCFG if self.variant == Variant::H7 => {
                 // `PHYSEL` is the guest's to choose on the HS core.
                 (state.gusbcfg & USBCFG_WRITABLE_H7) | USBCFG_H7_FIXED
@@ -2349,6 +2459,10 @@ impl Dwc2 {
             CID => state.cid,
             GLPMCFG if self.variant.has_curmod_and_lpm() => state.glpmcfg,
             GDFIFOCFG if self.variant == Variant::H7 => state.gdfifocfg,
+            GSNPSID if self.variant == Variant::Bcm2835 => BCM2835_GSNPSID,
+            GHWCFG1..=GHWCFG4 if self.variant == Variant::Bcm2835 => {
+                BCM2835_GHWCFG[((offset - GHWCFG1) / 4) as usize]
+            }
             HPTXFSIZ => state.hptxfsiz,
             HCFG => {
                 let mut value = state.hcfg & HCFG_FSLSPCS_MASK;
@@ -2463,6 +2577,9 @@ impl Dwc2 {
                     0x08 => channel.hcint &= !(value & HCINT_MASK),
                     0x0c => channel.hcintmsk = value & HCINT_MASK,
                     0x10 => channel.hctsiz = value,
+                    // Word-aligned, as a buffer-DMA address must be (the
+                    // core moves whole words over the AHB).
+                    0x14 if self.variant == Variant::Bcm2835 => channel.hcdma = value & !0x3,
                     _ => {}
                 }
             }
@@ -2535,7 +2652,7 @@ impl Dwc2 {
             GRXFSIZ => state.grxfsiz = value & FIFO_DEPTH_MASK,
             GNPTXFSIZ => state.gnptxfsiz = value,
             GCCFG => match self.variant {
-                Variant::F4 => state.gccfg = value,
+                Variant::F4 | Variant::Bcm2835 => state.gccfg = value,
                 Variant::L4 | Variant::H7 | Variant::U5 => {
                     state.gccfg = value & CCFG_L4_WRITABLE;
                     // `PWRDWN` and `VBDEN` both decide whether the device half
@@ -2601,7 +2718,7 @@ impl Dwc2 {
     /// `GOTGCTL`'s writable bits on this variant.
     fn otgctl_writable(&self) -> u32 {
         match self.variant {
-            Variant::F4 => OTGCTL_WRITABLE,
+            Variant::F4 | Variant::Bcm2835 => OTGCTL_WRITABLE,
             Variant::L4 | Variant::H7 | Variant::U5 => OTGCTL_WRITABLE_L4,
         }
     }
@@ -2610,7 +2727,7 @@ impl Dwc2 {
     fn ahbcfg_writable(&self) -> u32 {
         match self.variant {
             Variant::F4 | Variant::L4 | Variant::U5 => AHBCFG_WRITABLE,
-            Variant::H7 => AHBCFG_WRITABLE | AHBCFG_DMAEN,
+            Variant::H7 | Variant::Bcm2835 => AHBCFG_WRITABLE | AHBCFG_DMAEN,
         }
     }
 
@@ -2618,7 +2735,7 @@ impl Dwc2 {
     fn usbcfg_writable(&self) -> u32 {
         match self.variant {
             Variant::F4 | Variant::L4 | Variant::U5 => USBCFG_WRITABLE,
-            Variant::H7 => USBCFG_WRITABLE_H7,
+            Variant::H7 | Variant::Bcm2835 => USBCFG_WRITABLE_H7,
         }
     }
 
@@ -2628,7 +2745,7 @@ impl Dwc2 {
     /// condition.
     fn after_session_write(&self) -> After {
         match self.variant {
-            Variant::F4 => After::Nothing,
+            Variant::F4 | Variant::Bcm2835 => After::Nothing,
             Variant::L4 | Variant::H7 | Variant::U5 => After::Gadget,
         }
     }
@@ -2801,6 +2918,12 @@ impl Dwc2 {
         if self.variant == Variant::U5 {
             w.write_u32(state.glpmcfg)?;
         }
+        // A BCM2835's sixteen `HCDMAn`, likewise last: only it has them.
+        if self.variant == Variant::Bcm2835 {
+            for channel in &state.channels {
+                w.write_u32(channel.hcdma)?;
+            }
+        }
         Ok(())
     }
 
@@ -2898,6 +3021,11 @@ impl Dwc2 {
                 )));
             }
         }
+        if self.variant == Variant::Bcm2835 {
+            for channel in &mut restored.channels {
+                channel.hcdma = r.read_u32()? & !0x3;
+            }
+        }
 
         {
             let mut state = self.state.lock();
@@ -2970,7 +3098,7 @@ impl Dwc2Controller {
                 at: String::from(CLASS_NAME),
                 message: alloc::format!(
                     "`variant` is whose instance of the core this is, so it is `f4`, `l4`, \
-                     `h7` or `u5`, not `{name}`"
+                     `h7`, `u5` or `bcm2835`, not `{name}`"
                 ),
             });
         };
@@ -2982,13 +3110,25 @@ impl Dwc2Controller {
             // 0x3000 (RM0456 §72.3 Table 749, §72.15.16).
             Variant::U5 => (12, 6, 320, 0x3000),
             Variant::F4 | Variant::L4 => (8, 4, 320, 0),
+            // The BCM2835's: 8 channels, 8 endpoints, 4080 words
+            // ([`BCM2835_GHWCFG`]). `GUID` is the board's to say.
+            Variant::Bcm2835 => (8, 8, 4080, 0),
         };
         let channels = r.or_range("channels", channels, 1..=MAX_CHANNELS as u64)?;
         let endpoints = r.or_range("endpoints", endpoints, 1..=MAX_ENDPOINTS as u64)?;
         let port = r.or_range("port", u64::from(ROOT_PORT), 0..=u64::from(u8::MAX))?;
         let fifo = r.or_range("fifo", fifo, 1..=u64::from(FIFO_DEPTH_MASK))?;
         let phyclock = r.or_range("phyclock", 1u64, 1..=u64::from(u32::MAX))?;
-        let speed = r.or_str("speed", "full")?.to_string();
+        let speed = r
+            .or_str(
+                "speed",
+                if variant == Variant::Bcm2835 {
+                    "high"
+                } else {
+                    "full"
+                },
+            )?
+            .to_string();
         let cid = r.or_range("cid", cid, 0..=u64::from(u32::MAX))?;
         r.finish()?;
 
@@ -3236,22 +3376,30 @@ impl Device for Dwc2Controller {
     }
 }
 
-/// Nothing to bind: this core is not a bus master.
+/// A `space =`, when there is one, is what buffer DMA masters.
 ///
-/// That is worth a sentence rather than an empty impl, because it is the
-/// clearest difference between this controller and the EHCI beside it. An EHCI
-/// *must* be given `space =` — it reads its own work out of guest memory. A
-/// dwc2 in slave mode never issues a memory access at all: every byte it moves
-/// was put there by the CPU, one word at a time, through a FIFO window.
-impl Instance for Dwc2Controller {}
+/// Optional, and that is the clearest difference between this controller and
+/// the EHCI beside it. An EHCI *must* be given `space =` — it reads its own
+/// work out of guest memory. A dwc2 in slave mode never issues a memory access
+/// at all: every byte it moves was put there by the CPU, one word at a time,
+/// through a FIFO window. Only [`Variant::Bcm2835`] has the bus master, and
+/// only it is given a space.
+impl Instance for Dwc2Controller {
+    fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
+        if let Some(space) = ctx.space() {
+            self.core.dma.attach(space, ctx.requester());
+        }
+        Ok(())
+    }
+}
 
 /// The `usb.dwc2` device class.
 pub static DWC2_CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "a Synopsys DesignWare USB 2.0 OTG host controller (dwc2), as STM32's OTG_FS \
-              instantiates it: host channels and a shared FIFO, with no DMA and no schedule \
-              in guest memory",
+    summary: "a Synopsys DesignWare USB 2.0 OTG controller (dwc2), as STM32's OTG blocks and \
+              the BCM2835 instantiate it: host channels and a shared FIFO, buffer DMA on the \
+              BCM2835's, and no schedule in guest memory",
     properties: DWC2_PROPERTIES,
     construct: |props| Ok(Box::new(Dwc2Controller::new(props)?)),
 };
@@ -3311,7 +3459,8 @@ static DWC2_PROPERTIES: &[PropertySpec] = &[
         kind: ValueKind::Str,
         required: false,
         summary: "whose instance of the core: `f4` (default, RM0090), `l4` (RM0351), `h7` \
-                  (RM0433 §57, the OTG_HS core) or `u5` (RM0456 §72)",
+                  (RM0433 §57, the OTG_HS core), `u5` (RM0456 §72) or `bcm2835` (the \
+                  Raspberry Pi's, with buffer DMA)",
     },
 ];
 
@@ -3372,7 +3521,9 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("phyclock", ValueKind::Uint).range(1, u64::from(u32::MAX)))
         .prop(PropSchema::new("speed", ValueKind::Str).values(&["full", "high"]))
         .prop(PropSchema::new("cid", ValueKind::Uint).range(0, u64::from(u32::MAX)))
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "h7", "u5"]))
+        .prop(
+            PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "h7", "u5", "bcm2835"]),
+        )
         .port(pin::IRQ, PortDir::Out)
         .port(gate::ENABLE_PIN, PortDir::In)
         .port(gate::RESET_PIN, PortDir::In)

@@ -19,7 +19,7 @@ use crate::bus::usb::{
 };
 use alloc::vec;
 
-use crate::core::space::RegionKind;
+use crate::core::space::{AddressSpace, RegionKind};
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 /// A frame, in domain ticks. The smallest interval this model will honour, so
@@ -1166,4 +1166,263 @@ fn a_v4_snapshot_upgrades_to_v5_with_the_direct_access_ram_zeroed() {
     g.controller.load(&mut chunk.reader()).unwrap();
     assert_eq!(g.read(DIRECT_BASE), 0, "the RAM a version 4 chunk lacked");
     assert_eq!(snapshot(&g), v5, "and it saves as the version 5 it now is");
+}
+
+// ---------------------------------------------------------------------------
+// The BCM2835's core: identification and buffer DMA
+// ---------------------------------------------------------------------------
+
+/// Where the DMA fixture's RAM starts, and how big it is.
+const DMA_RAM: u64 = 0x1_0000;
+const DMA_RAM_SIZE: u64 = 0x1_0000;
+
+/// A [`Variant::Bcm2835`] core, a high-speed widget on its root port, and RAM
+/// for its bus master — kept alive here, because the core holds it weakly.
+struct DmaFixture {
+    f: Fixture,
+    space: Arc<AddressSpace>,
+}
+
+fn dma_fixture() -> DmaFixture {
+    use crate::core::space::{RamStore, RequesterId};
+    let bus = Arc::new(UsbBus::new(1));
+    let widget = Arc::new(Widget::new(Speed::High));
+    let device: Arc<dyn UsbDevice> =
+        Arc::new(Peripheral::new(Arc::clone(&widget) as Arc<dyn Function>));
+    bus.attach(ROOT_PORT, device).expect("an empty port");
+    let controller = Dwc2Controller::with_variant(
+        Arc::clone(&bus),
+        Params {
+            channels: 8,
+            endpoints: 8,
+            fifo_words: 4080,
+            phy_ticks: 1,
+            max_speed: Speed::High,
+            cid: 0,
+        },
+        ROOT_PORT,
+        Variant::Bcm2835,
+    );
+    let space = AddressSpace::new("vcbus", 32);
+    space
+        .topology()
+        .map(
+            Region::ram("ram", Arc::new(RamStore::new(DMA_RAM_SIZE))),
+            DMA_RAM,
+        )
+        .expect("the map fits");
+    let space = Arc::new(space);
+    controller.core().dma.attach(&space, RequesterId(7));
+    let region = controller.region("").expect("the register block");
+    let ops = match region.kind() {
+        RegionKind::Io(ops) => Arc::clone(ops),
+        other => panic!("expected an io region, got {other:?}"),
+    };
+    DmaFixture {
+        f: Fixture {
+            controller,
+            bus,
+            widget,
+            ops,
+        },
+        space,
+    }
+}
+
+fn hcdma(channel: u64) -> u64 {
+    hcchar(channel) + 0x14
+}
+
+impl DmaFixture {
+    fn poke(&self, addr: u64, bytes: &[u8]) {
+        self.space
+            .write_bytes(addr, bytes, MemAttrs::DEBUG)
+            .expect("RAM");
+    }
+
+    fn peek(&self, addr: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        self.space
+            .read_bytes(addr, &mut out, MemAttrs::DEBUG)
+            .expect("RAM");
+        out
+    }
+
+    /// What a buffer-DMA driver does: the slave-mode bring-up with
+    /// `GAHBCFG.DMAEN` set too, and only `CHH` unmasked.
+    fn bring_up(&self) {
+        self.f.bring_up();
+        self.f.write(GAHBCFG, AHBCFG_GINTMSK | AHBCFG_DMAEN);
+        self.f.write(GINTMSK, GINT_HCINT);
+        self.f.write(HAINTMSK, 0xff);
+        for channel in 0..8 {
+            self.f.write(hcintmsk(channel), HCINT_CHH);
+        }
+    }
+
+    /// Arm channel [`CH`] for one control stage at `addr` and let a frame
+    /// run; the `HCINTn` it ended with, cleared afterwards.
+    fn stage(&self, address: u8, dir_in: bool, size: u32, dpid: u32, addr: u32) -> u32 {
+        let packets = size.div_ceil(64).max(1);
+        self.f.write(hctsiz(CH), size_word(size, packets, dpid));
+        self.f.write(hcdma(CH), addr);
+        self.f.write(
+            hcchar(CH),
+            channel_word(address, 0, dir_in, TransferType::Control, 64),
+        );
+        self.f.advance(1);
+        let status = self.f.read(hcint(CH));
+        self.f.write(hcint(CH), HCINT_MASK);
+        status
+    }
+}
+
+#[test]
+fn the_bcm2835_core_reports_its_identity_and_the_stm32_ones_do_not() {
+    let d = dma_fixture();
+    assert_eq!(d.f.read(GSNPSID), 0x4f54_280a, "core release 2.80a");
+    assert_eq!(d.f.read(GHWCFG1 + 4), 0x228d_dd50);
+    assert_eq!(d.f.read(GHWCFG1 + 8) >> 16, 4080, "DFIFODEPTH");
+    assert_eq!(d.f.read(GHWCFG4), 0x1ff0_0020);
+    assert_eq!(d.f.read(HCFG) & HCFG_FSLSS, 0, "a high-speed PHY");
+    d.f.write(GAHBCFG, AHBCFG_DMAEN);
+    assert_eq!(
+        d.f.read(GAHBCFG) & AHBCFG_DMAEN,
+        AHBCFG_DMAEN,
+        "DMAEN stores"
+    );
+
+    let f = fixture();
+    assert_eq!(f.read(GSNPSID), 0);
+    assert_eq!(f.read(GHWCFG1 + 4), 0);
+    f.write(GAHBCFG, AHBCFG_DMAEN);
+    assert_eq!(f.read(GAHBCFG) & AHBCFG_DMAEN, 0, "an F4 has no DMA");
+    f.write(hcdma(0), 0x1234);
+    assert_eq!(f.read(hcdma(0)), 0, "nor HCDMAn");
+}
+
+#[test]
+fn a_control_transfer_by_buffer_dma_reads_a_device_descriptor_into_ram() {
+    let d = dma_fixture();
+    d.bring_up();
+    assert_eq!(
+        (d.f.read(HPRT) >> HPRT_PSPD_SHIFT) & 3,
+        PSPD_HIGH,
+        "a high-speed device on a high-speed port"
+    );
+
+    let setup = SetupPacket {
+        request_type: Direction::BIT,
+        request: request::GET_DESCRIPTOR,
+        value: 0x0100,
+        index: 0,
+        length: 18,
+    };
+    d.poke(DMA_RAM, &setup.encode());
+    let status = d.stage(0, false, 8, DPID_SETUP, DMA_RAM as u32);
+    assert_eq!(
+        status & (HCINT_XFRC | HCINT_CHH),
+        HCINT_XFRC | HCINT_CHH,
+        "a buffer-DMA transfer ends with the channel halting itself"
+    );
+    assert_eq!(d.f.read(hcdma(CH)), DMA_RAM as u32 + 8, "HCDMAn advanced");
+    assert_eq!(d.f.read(hcchar(CH)) & HCCHAR_CHENA, 0);
+
+    // The data stage asks for 64 and gets the 18 there are: a short packet,
+    // which ends the transfer.
+    let status = d.stage(0, true, 64, DPID_DATA1, DMA_RAM as u32 + 0x100);
+    assert_eq!(status & (HCINT_XFRC | HCINT_CHH), HCINT_XFRC | HCINT_CHH);
+    let descriptor = d.peek(DMA_RAM + 0x100, 18);
+    assert_eq!(descriptor[0], 18);
+    assert_eq!(descriptor[1], 1, "bDescriptorType: DEVICE");
+    assert_eq!(u16::from_le_bytes([descriptor[8], descriptor[9]]), 0xdead);
+    assert_eq!(
+        d.f.read(hctsiz(CH)) & TSIZ_XFRSIZ_MASK,
+        64 - 18,
+        "what was not filled"
+    );
+    assert_eq!(d.f.read(GINTSTS) & GINT_RXFLVL, 0, "nothing in the FIFO");
+
+    let status = d.stage(0, false, 0, DPID_DATA1, DMA_RAM as u32);
+    assert_eq!(status & (HCINT_XFRC | HCINT_CHH), HCINT_XFRC | HCINT_CHH);
+}
+
+#[test]
+fn buffer_dma_bulk_out_retries_naks_and_an_interrupt_in_nak_halts() {
+    let d = dma_fixture();
+    d.bring_up();
+    // Still in the default state: the widget answers at zero, its bulk
+    // endpoints included.
+    d.poke(DMA_RAM, b"0123456789abcdef");
+    d.f.write(hctsiz(1), size_word(16, 2, DPID_DATA0));
+    d.f.write(hcdma(1), DMA_RAM as u32);
+    d.f.write(
+        hcchar(1),
+        channel_word(0, EP_OUT, false, TransferType::Bulk, EP_MPS),
+    );
+    d.f.advance(1);
+    assert_eq!(d.f.widget.log.lock().written, b"0123456789abcdef");
+    assert_eq!(
+        d.f.read(hcint(1)) & (HCINT_XFRC | HCINT_CHH),
+        HCINT_XFRC | HCINT_CHH
+    );
+
+    // A bulk IN with nothing to give: NAKed, and the channel stays armed.
+    d.f.write(hctsiz(2), size_word(8, 1, DPID_DATA0));
+    d.f.write(hcdma(2), DMA_RAM as u32 + 0x200);
+    d.f.write(
+        hcchar(2),
+        channel_word(0, EP_IN, true, TransferType::Bulk, EP_MPS),
+    );
+    d.f.advance(1);
+    assert_eq!(d.f.read(hcint(2)) & HCINT_CHH, 0, "the core retries a NAK");
+    assert_ne!(d.f.read(hcchar(2)) & HCCHAR_CHENA, 0);
+    d.f.widget.log.lock().pending = Some(b"hello".to_vec());
+    d.f.advance(1);
+    assert_eq!(
+        d.f.read(hcint(2)) & (HCINT_XFRC | HCINT_CHH),
+        HCINT_XFRC | HCINT_CHH
+    );
+    assert_eq!(d.peek(DMA_RAM + 0x200, 5), b"hello");
+
+    // An interrupt IN with nothing to say halts, with NAK.
+    d.f.write(hctsiz(3), size_word(8, 1, DPID_DATA0));
+    d.f.write(hcdma(3), DMA_RAM as u32 + 0x300);
+    d.f.write(
+        hcchar(3),
+        channel_word(0, EP_INT, true, TransferType::Interrupt, EP_MPS),
+    );
+    d.f.advance(1);
+    assert_eq!(
+        d.f.read(hcint(3)) & (HCINT_NAK | HCINT_CHH),
+        HCINT_NAK | HCINT_CHH
+    );
+    assert_eq!(
+        d.f.controller.core().irq_level(),
+        Level::High,
+        "CHH is unmasked"
+    );
+}
+
+#[test]
+fn a_buffer_dma_address_with_nothing_behind_it_halts_with_ahberr() {
+    let d = dma_fixture();
+    d.bring_up();
+    let status = d.stage(0, false, 8, DPID_SETUP, 0x10);
+    assert_eq!(
+        status & (dma::HCINT_AHBERR | HCINT_CHH),
+        dma::HCINT_AHBERR | HCINT_CHH
+    );
+}
+
+#[test]
+fn a_bcm2835_snapshot_carries_hcdma_and_round_trips() {
+    let d = dma_fixture();
+    d.bring_up();
+    d.f.write(hcdma(5), 0x8000_1234);
+    let saved = snapshot(&d.f);
+    let e = dma_fixture();
+    restore(&e.f, &saved);
+    assert_eq!(e.f.read(hcdma(5)), 0x8000_1234);
+    assert_eq!(snapshot(&e.f), saved, "identical state");
 }

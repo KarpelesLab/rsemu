@@ -993,7 +993,10 @@ dev-usb-chipidea = ["dev-usb-ehci"]
 # transaction errors halting a channel, the root port with its reset and its
 # write-1-to-clear traps, and the GINTSTS/HAINT/HCINTn interrupt tree. Full
 # **and low** speed, which an EHCI cannot drive at all; a device faster than the
-# transceiver leaves the port disabled rather than pretending.
+# transceiver leaves the port disabled rather than pretending. `variant =
+# "bcm2835"` is the Raspberry Pi's high-speed core with its internal buffer DMA:
+# GSNPSID/GHWCFG as the part reports them, and host channels that move their
+# data through HCDMAn and a `space =` instead of the FIFO windows.
 #
 # **Both roles.** GUSBCFG.FDMOD selects the device side, where the *guest* is the
 # peripheral and somebody else enumerates it — the DCFG/DCTL/DSTS register file,
