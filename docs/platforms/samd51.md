@@ -115,7 +115,7 @@ nothing listens to is advanced as lazily as before.
 | DSU | `samd51.dsu` | `DID` (`0x60060304`), CRC32 over the bus, debug channels, CoreSight ROM table; chip erase and MBIST are not modelled |
 | PAC | `samd51.pac` | protection per peripheral, enforced (below); access-error flags and interrupt; `INTFLAGAHB` never sets, the `ERR` event is not routed |
 | CMCC, RAMECC | `samd51.cmcc`, `samd51.ramecc` | registers; no cache to keep, no RAM error ever |
-| PORT | `samd51.port` | groups A and B, a wire per pin, pulls, `WRCONFIG`, the EIC lines a pin on function A feeds, peripheral-function inputs (the TC and TCC waveforms), event actions |
+| PORT | `samd51.port` | groups A and B, a wire per pin, pulls, `WRCONFIG`, the EIC lines a pin on function A feeds, peripheral-function inputs (the TC and TCC waveforms, the CCL's outputs) and outputs (`mux*`: the CCL, PDEC, PCC and I2S input pins, each live only on its own function), event actions |
 | EIC | `samd51.eic` | sixteen lines and the NMI, edge or level, immediate (no filter or debounce latency); event outputs |
 | EVSYS | `samd51.evsys` | 32 channels routing generators to users: asynchronous, or edge-detected with `EVD`; software events |
 | SERCOM0–5 | `samd51.sercom` | USART on a character port (timed by `BAUD`), SPI master, I²C master (smart mode), DMA requests |
@@ -132,6 +132,10 @@ nothing listens to is advanced as lazily as before.
 | TRNG | `samd51.trng` | a word every 84 APB cycles from the board's seed; entropy meter |
 | ICM | `samd51.icm` | SHA-1/224/256 over descriptor regions, one pass, digest written or compared |
 | QSPI | `samd51.qspi` | SPI mode with real word timing (`CSMODE`, `WDRBT`, `LOOPEN`, delays); serial memory mode with the 16 MiB window: instruction frames, `READ`/`READMEMORY`/`WRITE`/`WRITEMEMORY`, continuous read, `SMEMREG`; DMA requests. Option and dummy phases round up to whole bytes; scrambling uses a keystream of the model's own (the DS gives no algorithm) |
+| PDEC | `samd51.pdec` | QDEC (X4, X2 and the secure configurations: angular and revolution counters, the index, quadrature and index errors, direction confirmed on its second step, velocity), HALL (code check, `MC0` on `CC0[2:0]`, the window counter and `WINERR`, direction) and COUNTER (prescaled clock or event counting, retrigger, period, compares) modes on pins or events; buffers with `LUPD`/`ALOCK`; event outputs. No input filter, no auto-correction, no HALL delay counter |
+| CCL | `samd51.ccl` | four LUTs over pins, events (strobes), the TCs' and TCCs' waveforms, `LINK` and `FEEDBACK`; the edge detector; the D and JK flip-flops (JK toggling on `GCLK_CCL`), D and RS latches; outputs to pins and events. The filter adds no delay; the AC inputs follow the comparators, the SERCOM inputs are pins nothing drives |
+| I2S | `samd51.i2s` | a slot at a time: the transmit serializer on clock unit 0, the receive serializer on either, slot timing from `SLOTSIZE` and `MCKDIV`, slot disables, mono, compact stereo, `BITREV`, `TXSAME`, underrun and overrun, loopback, the four DMA requests by slot parity; the far end a host link (`samd51::i2s::I2sLink`). Pins not driven; client mode timed as host mode; both units count `GCLK_I2S_0` |
+| PCC | `samd51.pcc` | capture from its pins (`clk`, `DATA[9:0]`, `DEN1`/`DEN2` through the PORT) or a host link (`samd51::pcc::PccLink`) clocked at the board's `pclk`; `ALWYS`, `HALFS`/`FRSTS`, `ISIZE` with `SCALE`, `DSIZE` packing, `CID`, overrun, `WPMR`; the DMA request |
 | SDHC0 | `samd51.sdhc` | SD Host Controller 3.00 registers driving a `sd.card`: PIO, SDMA with boundaries, 32-bit ADMA2, Auto CMD12/CMD23, stop at block gap, card detect; commands and transfers take no time |
 
 Every class has a save/load round trip in its unit tests, and every MMIO
@@ -189,11 +193,10 @@ reset the PAC protects the DSU, as `STATUSB`'s reset value says.
   is the same trace taken once a firmware runs to its main loop.
 * **PUKCC**, the public-key coprocessor used through its ROM library: its
   ROM, RAM and register block are not mapped.
-* PDEC, CCL, I2S and PCC are read-as-zero placeholders.
 * SDHC0 has no e.MMC boot operation, SDIO card interrupt or suspend/resume
   command handling; the QSPI's DDR reads take the same (zero) time as SDR.
 * Of the event system's generators and users, those of blocks that are
-  placeholders (PDEC, CCL, the CM4 trace) are not wired;
+  placeholders (the CM4 trace) are not wired;
   neither are the TRNG's `READY` or the RTC's tamper input. The TCC's
   host/client mode and fault input filters (`FILTERVAL`), the circular
   buffers' moved DMA request timing, capture from pins, and the latency of an
@@ -250,6 +253,13 @@ restoring the routing.
 `tests/samd51_timers.rs` has TC0's overflow request move one word a
 21.3 ms period through the DMAC, and TCC0's, under `CTRLA.DMAOS`, let a
 single request through for one `CMD = DMAOS`.
+
+`tests/samd51_misc.rs` covers the rest: the CCL inverting PA04 onto PA07
+through function N; the PDEC decoding a quadrature pattern the program
+drives onto PA24/PA25's pulls, twelve steps forward and two back with the
+change of direction; the PCC packing bytes from its host link into words a
+DMAC channel takes on its request; and the I2S sending two slots to its
+link and receiving two from it.
 
 Each runs under the interpreter, and under `engine = "jit"` and
 `"jit-host"` with `RSEMU_V7M_ENGINE` set (`--features

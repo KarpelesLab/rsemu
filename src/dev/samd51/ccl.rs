@@ -51,8 +51,9 @@
 //! `GCLK_CCL` cycles; here they add none. The D flip-flop is refreshed when
 //! its inputs change rather than on the next `GCLK_CCL` edge. The SERCOM
 //! inputs are pins nothing in this tree drives (a SERCOM's transmitter is a
-//! character port, not a line), and the AC is a placeholder, so `ac0`…`ac3`
-//! read low unless a board drives them.
+//! character port, not a line). `ac0`…`ac3` are whatever the board wires:
+//! on the samd51j20a, comparator *n* % 2's output (§41.6.2.4's formula for
+//! a part with two comparators).
 //!
 //! Sources: the DS chapter above; offsets from the SAMD51 DFP's
 //! `component/ccl.h`, the generator and user numbers from §31 and the pins

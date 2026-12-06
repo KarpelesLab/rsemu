@@ -23,8 +23,8 @@
 # What is not here
 # ---------------------------------------------------------------------------
 #
-# HMATRIX, PDEC, PUKCC, CCL, I2S, PCC and the PTC touch controller (which
-# works through ADC0, and reads 0 V there) are placeholders
+# HMATRIX, PUKCC and the PTC touch controller (which works through ADC0,
+# and reads 0 V there) are placeholders
 # (`samd51.absent`): they read zero and ignore writes, so a firmware that
 # only configures them runs on and one that waits on them waits forever. The
 # CMCC's own RAM (0x03000000) and PUKCC's ROM and RAM are not mapped.
@@ -35,6 +35,11 @@
 # this one, attaches the serial flash (a `flash.spinor` at chip select 0).
 # SDHC0 drives the card socket `sdhc0`, into which `--drive sd=card.img` puts
 # a card; without one the socket is empty.
+#
+# The I2S's far end is the host link `i2s-link` names (`samd51::i2s::I2sLink`),
+# the PCC's sensor side the one `pcc-link` names, clocked in at the 1 MHz of
+# `pclk`; the PCC's and the PDEC's and the CCL's pins come through the PORT's
+# function selections (`port.mux*`) as well.
 #
 # Every modelled block on a peripheral bridge names the PAC and its PAC
 # peripheral identifier (`pac = pac, perid = N`, the DFP's ID_* numbers), and
@@ -52,6 +57,8 @@ machine "samd51j20a" {
   param seed    = 1
   param usb-bus = "usb"         # the USB device port's far end
   param qspi-bus = "qspi"       # the QSPI's SPI bus, where a serial flash goes
+  param i2s-link = "i2s"        # the I2S's far end, a host link
+  param pcc-link = "pcc"        # the PCC's sensor side, a host link
   # Which execution engine the core runs on: `interp`, `jit` or `jit-host`
   # (`cpu.arm.v7m`'s `engine`, which needs `cpu-arm-v7m-lift` and `jit`).
   # All three reach the same state hash; the interpreter is the oracle.
@@ -64,6 +71,8 @@ machine "samd51j20a" {
   osc ref48   = 48000000 Hz
   osc xosc32k = 32768 Hz
   osc ulp32k  = 32768 Hz
+  # The pixel clock a sensor on the PCC would drive, for data from the link.
+  osc pclk    = 1000000 Hz
 
   # CLK_CPU, and the generic clock channels the modelled blocks count on
   # (the `*_GCLK_ID` numbers of the DFP's instance headers). Each starts at
@@ -88,6 +97,9 @@ machine "samd51j20a" {
   object gclk_freqm "clock" { clock = ref48 }   # pch 6, FREQM's reference
   object gclk_ac    "clock" { clock = ref48 }   # pch 32, AC
   object gclk_dac   "clock" { clock = ref48 }   # pch 42, DAC
+  object gclk_pdec  "clock" { clock = ref48 }   # pch 31, PDEC
+  object gclk_ccl   "clock" { clock = ref48 }   # pch 33, CCL
+  object gclk_i2s0  "clock" { clock = ref48 }   # pch 43, I2S clock unit 0
 
   space mem { width = 32 }
 
@@ -121,6 +133,8 @@ machine "samd51j20a" {
       pch40 = "gclk_adc0", pch41 = "gclk_adc1",
       pch6  = "gclk_freqm", pch32 = "gclk_ac",
       pch42 = "gclk_dac",
+      pch31 = "gclk_pdec", pch33 = "gclk_ccl",
+      pch43 = "gclk_i2s0",
     }
   }
   object nvmctrl "samd51.nvmctrl" { size = 1M, image = "firmware", seed = seed, pac = pac, perid = 34 }
@@ -180,14 +194,15 @@ machine "samd51j20a" {
   object ac    "samd51.ac"    { clock = gclk_ac, pac = pac, perid = 72 }
   object dac   "samd51.dac"   { clock = gclk_dac, adc0 = adc0, adc1 = adc1, ac = ac, pac = pac, perid = 105 }
   object freqm "samd51.freqm" { clock = gclk_freqm, clocks = clocks, pac = pac, perid = 11 }
+  object pdec "samd51.pdec" { clock = gclk_pdec, pac = pac, perid = 71 }
+  object ccl  "samd51.ccl"  { clock = gclk_ccl, pac = pac, perid = 78 }
+  # Both clock units count GCLK_I2S_0 (docs/platforms/samd51.md).
+  object i2s  "samd51.i2s"  { clock = gclk_i2s0, link = i2s-link, pac = pac, perid = 106 }
+  object pcc  "samd51.pcc"  { clock = pclk, link = pcc-link, pac = pac, perid = 107 }
 
   # What is on the die and not in the model; see the header.
   object hmatrix "samd51.absent" { }
-  object pdec    "samd51.absent" { }
   object pukcc   "samd51.absent" { }
-  object ccl     "samd51.absent" { }
-  object i2s     "samd51.absent" { }
-  object pcc     "samd51.absent" { }
 
   # ---------------------------------------------------------------------
   # The map: DS Table 9-1 and the DFP's `*_BASE_ADDRESS`
@@ -359,6 +374,11 @@ machine "samd51j20a" {
   wire tc5.irq           -> cpu.irq112
   wire adc0.other        -> cpu.irq118
   wire adc0.resrdy       -> cpu.irq119
+  wire pdec.other        -> cpu.irq115
+  wire pdec.mc0          -> cpu.irq116
+  wire pdec.mc1          -> cpu.irq117
+  wire i2s.irq           -> cpu.irq128
+  wire pcc.irq           -> cpu.irq129
   wire adc1.other        -> cpu.irq120
   wire adc1.resrdy       -> cpu.irq121
   wire freqm.irq         -> cpu.irq28
@@ -471,6 +491,12 @@ machine "samd51j20a" {
   wire dac.dma-empty1  -> dmac.trig73
   wire dac.dma-resrdy0 -> dmac.trig74
   wire dac.dma-resrdy1 -> dmac.trig75
+  # The I2S's (I2S_DMAC_ID_RX/TX_0/1) and the PCC's (PCC_DMAC_ID_RX).
+  wire i2s.dma-rx0 -> dmac.trig76
+  wire i2s.dma-rx1 -> dmac.trig77
+  wire i2s.dma-tx0 -> dmac.trig78
+  wire i2s.dma-tx1 -> dmac.trig79
+  wire pcc.dma-rx  -> dmac.trig80
 
   # The RTC follows OSC32KCTRL's choice of a 1.024 kHz source; the DSU's
   # STATUSB.PROT follows the NVMCTRL's security bit.
@@ -521,6 +547,12 @@ machine "samd51j20a" {
   wire dmac.ev-ch2     -> evsys.gen36
   wire dmac.ev-ch3     -> evsys.gen37
   wire pac.ev-accerr   -> evsys.gen38
+  wire pdec.ev-ovf      -> evsys.gen97
+  wire pdec.ev-err      -> evsys.gen98
+  wire pdec.ev-dir      -> evsys.gen99
+  wire pdec.ev-vlc      -> evsys.gen100
+  wire pdec.ev-mc0      -> evsys.gen101
+  wire pdec.ev-mc1      -> evsys.gen102
   wire adc0.ev-resrdy   -> evsys.gen103
   wire adc0.ev-winmon   -> evsys.gen104
   wire adc1.ev-resrdy   -> evsys.gen105
@@ -628,6 +660,9 @@ machine "samd51j20a" {
   wire evsys.user47  -> tc3.evu
   wire evsys.user48  -> tc4.evu
   wire evsys.user49  -> tc5.evu
+  wire evsys.user52  -> pdec.ev0
+  wire evsys.user53  -> pdec.ev1
+  wire evsys.user54  -> pdec.ev2
   wire evsys.user55  -> adc0.start
   wire evsys.user56  -> adc0.flush
   wire evsys.user57  -> adc1.start
@@ -642,6 +677,21 @@ machine "samd51j20a" {
   wire ac.cmp0 -> port.fnm_pa18
   wire ac.cmp1 -> port.fnm_pa13
   wire ac.cmp1 -> port.fnm_pa19
+  wire evsys.user63  -> ccl.ev0
+  wire evsys.user64  -> ccl.ev1
+  wire evsys.user65  -> ccl.ev2
+  wire evsys.user66  -> ccl.ev3
+  wire ccl.ev-out0   -> evsys.gen116
+  wire ccl.ev-out1   -> evsys.gen117
+  wire ccl.ev-out2   -> evsys.gen118
+  wire ccl.ev-out3   -> evsys.gen119
+
+  # The comparators' outputs as the CCL's AC inputs: LUT n takes
+  # CMP[n % 2] (DS §41.6.2.4).
+  wire ac.cmp0 -> ccl.ac0
+  wire ac.cmp1 -> ccl.ac1
+  wire ac.cmp0 -> ccl.ac2
+  wire ac.cmp1 -> ccl.ac3
 
   # The waveform outputs onto the pins that carry them, on the function
   # the I/O multiplexing table gives (pio/samd51j20a.h): E for the TCs,
@@ -734,4 +784,76 @@ machine "samd51j20a" {
   wire tcc4.wo0  -> port.fnf_pb30
   wire tcc4.wo1  -> port.fnf_pb15
   wire tcc4.wo1  -> port.fnf_pb31
+
+  # ---------------------------------------------------------------------
+  # The CCL, the PDEC and the PCC: their input pins through the PORT's
+  # function selections (port.MUX_INPUTS, from pio/samd51j20a.h), the CCL's
+  # outputs onto function N, and the timer outputs the CCL can take.
+  # ---------------------------------------------------------------------
+  wire port.muxn_pa4 -> ccl.io0
+  wire port.muxn_pa16 -> ccl.io0
+  wire port.muxn_pb22 -> ccl.io0
+  wire port.muxn_pa5 -> ccl.io1
+  wire port.muxn_pa17 -> ccl.io1
+  wire port.muxn_pb0 -> ccl.io1
+  wire port.muxn_pb15 -> ccl.io10
+  wire port.muxn_pb10 -> ccl.io11
+  wire port.muxn_pb16 -> ccl.io11
+  wire port.muxn_pa6 -> ccl.io2
+  wire port.muxn_pa18 -> ccl.io2
+  wire port.muxn_pb1 -> ccl.io2
+  wire port.muxn_pa8 -> ccl.io3
+  wire port.muxn_pa30 -> ccl.io3
+  wire port.muxn_pa9 -> ccl.io4
+  wire port.muxn_pa10 -> ccl.io5
+  wire port.muxn_pa22 -> ccl.io6
+  wire port.muxn_pb6 -> ccl.io6
+  wire port.muxn_pa23 -> ccl.io7
+  wire port.muxn_pb7 -> ccl.io7
+  wire port.muxn_pa24 -> ccl.io8
+  wire port.muxn_pb8 -> ccl.io8
+  wire port.muxn_pb14 -> ccl.io9
+  wire port.muxk_pa14 -> pcc.clk
+  wire port.muxk_pa16 -> pcc.d0
+  wire port.muxk_pa17 -> pcc.d1
+  wire port.muxk_pa18 -> pcc.d2
+  wire port.muxk_pa19 -> pcc.d3
+  wire port.muxk_pa20 -> pcc.d4
+  wire port.muxk_pa21 -> pcc.d5
+  wire port.muxk_pa22 -> pcc.d6
+  wire port.muxk_pa23 -> pcc.d7
+  wire port.muxk_pb14 -> pcc.d8
+  wire port.muxk_pb15 -> pcc.d9
+  wire port.muxk_pa12 -> pcc.den1
+  wire port.muxk_pa13 -> pcc.den2
+  wire port.muxg_pa24 -> pdec.qdi0
+  wire port.muxg_pb23 -> pdec.qdi0
+  wire port.muxg_pa25 -> pdec.qdi1
+  wire port.muxg_pb22 -> pdec.qdi2
+  wire ccl.out0 -> port.fnn_pa7
+  wire ccl.out0 -> port.fnn_pa19
+  wire ccl.out0 -> port.fnn_pb2
+  wire ccl.out0 -> port.fnn_pb23
+  wire ccl.out1 -> port.fnn_pa11
+  wire ccl.out1 -> port.fnn_pa31
+  wire ccl.out1 -> port.fnn_pb11
+  wire ccl.out2 -> port.fnn_pa25
+  wire ccl.out2 -> port.fnn_pb9
+  wire ccl.out3 -> port.fnn_pb17
+  wire tc0.wo0 -> ccl.tc0
+  wire tc1.wo0 -> ccl.tc1
+  wire tc2.wo0 -> ccl.tc2
+  wire tc3.wo0 -> ccl.tc3
+  wire tc4.wo0 -> ccl.tc4
+  wire tcc0.wo0 -> ccl.tcc0_wo0
+  wire tcc0.wo1 -> ccl.tcc0_wo1
+  wire tcc0.wo2 -> ccl.tcc0_wo2
+  wire tcc1.wo0 -> ccl.tcc1_wo0
+  wire tcc1.wo1 -> ccl.tcc1_wo1
+  wire tcc1.wo2 -> ccl.tcc1_wo2
+  wire tcc2.wo0 -> ccl.tcc2_wo0
+  wire tcc2.wo1 -> ccl.tcc2_wo1
+  wire tcc2.wo2 -> ccl.tcc2_wo2
+  wire tcc3.wo0 -> ccl.tcc3_wo0
+  wire tcc3.wo1 -> ccl.tcc3_wo1
 }
