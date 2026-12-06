@@ -30,13 +30,18 @@
 #   STM32F469I-DISCO before it). `lcd-id1`/`lcd-id2`/`lcd-id3` set its read-ID
 #   registers, so `-p lcd-id1=0 -p lcd-id2=0x80` is the module's later NT35510
 #   as far as a driver can tell. The host shows that panel. Its clock domain
-#   is the lane byte clock, fixed at 62.5 MHz (8 MHz x 125 / 16, what a DSI
-#   PLL programmed for 500 Mbit/s a lane gives): `NDIV`/`IDF`/`ODF` are
-#   stored, not run.
+#   is the lane byte clock, fixed at 62.5 MHz (what a DSI PLL programmed for
+#   500 Mbit/s a lane gives): `NDIV`/`IDF`/`ODF` are stored, not run.
 # * **HSEM** (`st.hsem`, `variant = "h7"`, RM0399 §11) at `HSEM_BASE`
 #   0x58026400: the thirty-two semaphores the two cores share, the M7 taking
 #   them as `COREID` 3, behind `RCC_AHB4ENR.HSEMEN` (25), on `HSEM1_IRQn`
 #   125.
+# * **A Goodix GT911 touch controller** (`goodix.gt911`) on I2C1 at 0x5D
+#   (`touch-address`): where OneKey's Pro bootloader looks for its own —
+#   I2C1 on PB6/PB7, address 0xBA/0xBB, read black-box from what it sends.
+#   Fingers come from the host's touch port. Its `INT` is not drawn: that
+#   bootloader polls the coordinate buffer and arms no EXTI line, so which
+#   pin carries it is not something running it shows.
 # * **The dual-core controllers as the M7 sees them.** `st.rcc` with
 #   `cores = 2`: `RCC_GCR` (`BOOT_C1`/`BOOT_C2`, `WWxRSC`), the M4's gate bank
 #   `RCC_C2_*` at +0x190 — a peripheral either core allocates is clocked —
@@ -57,13 +62,20 @@
 # falling as it enters Stop) waits for ever. `-p boot-cm4=true` gives the
 # factory option bytes (both cores boot); still no M4 runs.
 #
-# The H747 has the H743's identity: `DBGMCU_IDCODE.DEV_ID` = 0x450, "STM32H745/755
-# and STM32H747/757" (RM0399 §63.5.8), revision V's REV_ID 0x2003. The package is the TFBGA240+25
-# (`SYSCFG_PKGR` = 8); the die's registers do not change with it. The
-# reference oscillator is the H743 board's 8 MHz, so the two boards share
-# their clock arithmetic: the STM32H747I-DISCO's own crystal is 25 MHz, and
-# firmware built for it that derives its PLLs from the HSE runs at 8/25 of
-# its intended rates. USART3 is still the console.
+# The H747 has the H743's identity: `DBGMCU_IDCODE.DEV_ID` = 0x450,
+# "STM32H745/755 and STM32H747/757" (RM0399 §63.5.8), revision V's REV_ID
+# 0x2003. The package is the TFBGA240+25 (`SYSCFG_PKGR` = 8); the die's
+# registers do not change with it. USART3 is still the console.
+#
+# The HSE crystal is the board parameter `hse` (in Hz), 25 MHz by default:
+# the STM32H747I-DISCO's, and the value OneKey's Pro bootloader 2.8.4 is
+# built for — its clock code computes `SYSCLK` from an `HSE_VALUE` of
+# 25 000 000 (a black-box reading of the published image; it is also ST's
+# H7 HAL default, so it is evidence rather than proof, and the bootloader
+# itself never starts the HSE). `-p hse=8000000` is the NUCLEO's. Every
+# fixed rate on the board — the HSI's 64 MHz, the pixel clock, the USB and
+# camera clocks, the DSI lane byte clock — is written as an exact ratio of
+# whatever `hse` is.
 #
 # Firmware must write the supply configuration (`HAL_PWREx_ConfigSupply`)
 # before it changes the voltage scale: an image that skips it spins on
@@ -171,10 +183,12 @@ machine "stm32h757" {
   param d3-apb1     = 0x58000000
   param d3-ahb1     = 0x58020000
 
-  # The reference oscillator. 8 MHz is what the NUCLEO-H743ZI2's ST-LINK
-  # gives the HSE from its MCO; `st.rcc`'s `hse` below has to agree. Every
-  # internal source is an exact ratio of it: the HSI's 64 MHz is hse * 8.
-  osc hse = 8000000 Hz
+  # The reference oscillator: the HSE crystal, in Hz — 25 MHz on the
+  # STM32H747I-DISCO and, by its firmware's reckoning, the OneKey Pro.
+  # `st.rcc`'s `hse` below follows it. Every internal source is an exact
+  # ratio of it: the HSI's 64 MHz is hse-osc * 64000000 / hse.
+  param hse = 25000000
+  osc hse-osc = hse Hz
   osc lsi = 32000 Hz
   osc lse = 32768 Hz
   # One tick of a USART's domain is one character time: 115200 baud, 10
@@ -184,7 +198,7 @@ machine "stm32h757" {
   # The clock tree RCC drives, at its reset values: SYSCLK on the HSI at
   # 64 MHz, every prescaler at /1. The core runs on `cpuclk`, which
   # D1CPRE divides from SYSCLK and HPRE divides into HCLK.
-  object sysclk  "clock" { clock = hse * 8 }
+  object sysclk  "clock" { clock = hse-osc * 64000000 / hse }
   object cpuclk  "clock" { clock = sysclk }
   object hclk    "clock" { clock = cpuclk }
   object pclk1   "clock" { clock = hclk }
@@ -195,7 +209,7 @@ machine "stm32h757" {
   object timclk2 "clock" { clock = hclk }
   # The LTDC's pixel clock, `ltdc_ker_ck` (RM0433 Table 271), which PLL3's R
   # output makes on the part. PLL3 is not modelled, so it is fixed here.
-  object pixclk  "clock" { clock = hse * 3 }
+  object pixclk  "clock" { clock = hse-osc * 24000000 / hse }
   # RTCCLK, what `RCC_BDCR.RTCSEL` picks: LSE, LSI or HSE / `RTCPRE`. It
   # hangs off the LSE, the RTC's own can; RCC re-rates it to the source
   # chosen and holds `rtcen` low until `RTCEN` is set and that source runs.
@@ -244,9 +258,9 @@ machine "stm32h757" {
   }
 
   object rcc "st.rcc" {
-    clock   = hse
+    clock   = hse-osc
     variant = "h7"
-    hse     = 8000000
+    hse     = hse
     lsi     = 32000
     lse     = 32768
     sysclk  = "sysclk", cpuclk = "cpuclk", hclk = "hclk"
@@ -259,7 +273,7 @@ machine "stm32h757" {
     cores = 2
   }
   # The SMPS supply configuration in CR3, and PWR_CPU2CR (RM0399 §7.8).
-  object pwr "st.pwr" { clock = hse, variant = "h7", smps = true }
+  object pwr "st.pwr" { clock = hse-osc, variant = "h7", smps = true }
 
   # SYSCFG (RM0433 §12): `EXTICR`, the GPIO mux in front of the EXTI; the
   # compensation cell `HAL_EnableCompensationCell` waits on; `PWRCR.ODEN` on
@@ -339,7 +353,7 @@ machine "stm32h757" {
   # The programmable CRC unit.
   object crc  "st.crc"  { variant = "v2" }
   # The RNG; its numbers come from `seed`, not the host.
-  object rng  "st.rng"  { clock = hse, seed = seed }
+  object rng  "st.rng"  { clock = hse-osc, seed = seed }
 
   # The crypto blocks (RM0433 §35, §36), the H753's difference from the
   # H743. CRYP: AES, DES and TDES with its 8-word FIFOs, key, IV and
@@ -354,7 +368,7 @@ machine "stm32h757" {
   # (src/dev/camera) — Passport's OVM7690 is one. Its request is DMAMUX1's
   # line 75, `dcmi_dma` (Table 124), so a stream any DMAMUX1 channel selects
   # serves it, in the controller's turn.
-  object dcmi "st.dcmi" { clock = hse * 3 / 2, variant = "h7", sensor = "dvp0" }
+  object dcmi "st.dcmi" { clock = hse-osc * 12000000 / hse, variant = "h7", sensor = "dvp0" }
   object rtc  "st.rtc"  { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # I2C1–I2C4: the TIMINGR block, with nothing on their buses.
@@ -405,8 +419,8 @@ machine "stm32h757" {
   # it does on a board that fits none; neither core's internal DMA
   # (`GAHBCFG.DMAEN`) is modelled. The 48 MHz clock is fixed: the RCC's
   # `D2CCIP2R.USBSEL` is not modelled.
-  object otg1 "usb.dwc2" { clock = hse * 6, bus = usb1-bus, variant = "h7", speed = "full" }
-  object otg2 "usb.dwc2" { clock = hse * 6, bus = usb2-bus, variant = "h7", speed = "full" }
+  object otg1 "usb.dwc2" { clock = hse-osc * 48000000 / hse, bus = usb1-bus, variant = "h7", speed = "full" }
+  object otg2 "usb.dwc2" { clock = hse-osc * 48000000 / hse, bus = usb2-bus, variant = "h7", speed = "full" }
 
   # SDMMC1, the H7's own host controller with its internal DMA.
   object sdmmc1 "stm32.sdmmc" { slot = sd-slot }
@@ -443,7 +457,7 @@ machine "stm32h757" {
   # LTDC so that the panel is the screen a host shows. The lane byte clock
   # is 62.5 MHz: what the DSI PLL makes for 500 Mbit/s a lane.
   object dsi "st.dsi" {
-    clock = hse * 125 / 16
+    clock = hse-osc * 62500000 / hse
     panel = lcd
     ltdc  = ltdc
   }
@@ -455,6 +469,18 @@ machine "stm32h757" {
 
   # The hardware semaphore (RM0399 §11), the M7 as COREID 3.
   object hsem "st.hsem" { variant = "h7" }
+
+  # A Goodix GT911 touch controller on I2C1 at 0x5D (`touch-address`), where
+  # the OneKey Pro's bootloader looks for its own: it reports the panel's
+  # span, and fingers come from the host's touch port. Nothing else is on
+  # I2C1, so firmware that never addresses 0x5D never meets it.
+  param touch-address = 0x5d
+  object touch "goodix.gt911" {
+    clock   = hse-osc * 1000000 / hse
+    address = touch-address
+    width   = lcd-width
+    height  = lcd-height
+  }
 
   # ---------------------------------------------------------------------
   # The map
@@ -563,6 +589,10 @@ machine "stm32h757" {
   wire tim4.irq      -> cpu.irq30  # TIM4
   wire i2c1.ev       -> cpu.irq31  # I2C1_EV
   wire i2c1.er       -> cpu.irq32  # I2C1_ER
+  wire i2c1.scl  -> touch.scl
+  wire touch.scl -> i2c1.scl
+  wire i2c1.sda  -> touch.sda
+  wire touch.sda -> i2c1.sda
   wire i2c2.ev       -> cpu.irq33  # I2C2_EV
   wire i2c2.er       -> cpu.irq34  # I2C2_ER
   wire usart1.irq    -> cpu.irq37  # USART1

@@ -3764,7 +3764,9 @@ machine-stm32h753 = ["machine-stm32h743", "dev-stm32-cryp", "dev-stm32-hash"]
 # controllers as the M7 sees them: RCC's `GCR` and CPU2 gate bank (`st.rcc`
 # with `cores = 2`), PWR's SMPS supply configuration and `CPU2CR` (`st.pwr`
 # with `smps = true`), and the flash's BOOT7/BOOT4 option bytes with `BCM4`/
-# `BCM7` (`st.flash-h7` with `cores = 2`). The Cortex-M4 is not modelled: the
+# `BCM7` (`st.flash-h7` with `cores = 2`); a Goodix GT911 on I2C1 at 0x5D, the
+# OneKey Pro's touch controller; the HSE crystal as `-p hse=` (25 MHz by
+# default). The Cortex-M4 is not modelled: the
 # option bytes have `BCM4` clear, so it is held until the M7 sets
 # `RCC_GCR.BOOT_C2`, and that is stored. Written from ST RM0399 Rev 5 and
 # the CMSIS stm32h747xx.h (Apache-2.0). Adds no dependencies.
@@ -3773,6 +3775,8 @@ machine-stm32h747 = [
     "dev-stm32-dsi",
     "dev-dsi-panel",
     "dev-stm32-hsem",
+    # The OneKey Pro's touch controller, on I2C1 at 0x5D.
+    "dev-gt911",
 ]
 
 # The STM32H757 board (machines/stm32h757.machine): the H747 board's part

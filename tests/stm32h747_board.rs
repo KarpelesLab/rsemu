@@ -14,9 +14,11 @@
 //! * The H757's CRYP and HASH, as on the H753.
 //! * With `RSEMU_ONEKEY_PRO_BOOTLOADER` naming OneKey's published Pro
 //!   bootloader image (the `.signed.bin`, linked at 0x08020000), that image
-//!   runs past its display set-up — it stops the DSI Host and the LTDC the
-//!   boot stub started and starts them again — without a fault. The image is
-//!   not in the repository and is run as a black box.
+//!   runs without a fault through its display restart — the DSI Host and the
+//!   LTDC the boot stub started, stopped and started again — and its GT911
+//!   set-up, to its eMMC probe, where the board has no eMMC; its fatal-error
+//!   screen then takes a tap through the GT911 and restarts the device. The
+//!   image is not in the repository and is run as a black box.
 //!
 //! Every address and bit is `stm32h747xx.h`'s (cmsis-device-h7, Apache-2.0),
 //! checked against RM0399 Rev 5; the H757's are `stm32h757xx.h`'s. The
@@ -443,6 +445,18 @@ fn the_dual_core_blocks_answer_as_the_m7_sees_them() {
 }
 
 #[test]
+fn the_hse_crystal_is_a_parameter() {
+    for hse in ["25000000", "8000000"] {
+        let (mut m, _) = boot("stm32h747", &idle(), &[("hse", hse)]);
+        run_us(&mut m, 10);
+        // RCC_CR.HSEON, then HSERDY: the crystal the board fits starts.
+        wr(&m, 0x5802_4400, rd(&m, 0x5802_4400) | (1 << 16));
+        run_us(&mut m, 10);
+        assert_ne!(rd(&m, 0x5802_4400) & (1 << 17), 0, "hse = {hse}: HSERDY");
+    }
+}
+
+#[test]
 fn boot_cm4_gives_the_factory_option_bytes() {
     let (mut m, _) = boot("stm32h747", &idle(), &[("boot-cm4", "true")]);
     run_us(&mut m, 10);
@@ -512,7 +526,7 @@ fn boardloader_stand_in(vectors: u32) -> Vec<u8> {
 }
 
 #[test]
-fn the_onekey_pro_bootloader_runs_past_its_display_set_up() {
+fn the_onekey_pro_bootloader_runs_to_its_emmc_and_restarts_on_a_tap() {
     let Ok(path) = std::env::var("RSEMU_ONEKEY_PRO_BOOTLOADER") else {
         eprintln!("RSEMU_ONEKEY_PRO_BOOTLOADER is not set; skipped");
         return;
@@ -543,8 +557,8 @@ fn the_onekey_pro_bootloader_runs_past_its_display_set_up() {
     let cpu = captured.all().remove(0);
 
     // The bootloader restarts the display path the boardloader left running:
-    // the DSI Host stopped (DSI_CR.EN and WCR.DSIEN fall) and the LTDC off, then
-    // both back on. DSI_CR is sampled every microsecond for the first 200 ms.
+    // the DSI Host stopped (DSI_CR.EN and WCR.DSIEN fall) and the LTDC off,
+    // then both back on. DSI_CR is sampled every microsecond for 200 ms.
     let mut seen: Vec<u64> = Vec::new();
     for _ in 0..200_000 {
         m.run_for(GlobalTime::from_nanos(1_000)).expect("it runs");
@@ -565,18 +579,58 @@ fn the_onekey_pro_bootloader_runs_past_its_display_set_up() {
         Some(1),
         "LTDC_GCR.LTDCEN"
     );
-    // And on, with no access refused: as far as a board with no touch
-    // controller goes (its GT911 probe is what stops it, at a fatal-error
-    // screen the bootloader draws into SDRAM).
+
+    // Then its GT911 on I2C1 at 0x5D: it reads the identity and the
+    // configuration, writes its own configuration back and commits it.
+    let touch = rsemu::dev::gt911::touch::get(&options.realize.hosts, "touch")
+        .expect("a GT911 port")
+        .expect("the board's GT911");
     for _ in 0..20 {
         m.run_for(GlobalTime::from_nanos(5_000_000))
             .expect("it runs");
         assert!(!cpu.is_locked_up(), "locked up at {:#010x}", cpu.pc());
     }
-    assert_eq!(cpu.bus_faults().0, 0, "no bus fault");
-    assert!(
-        (0x0802_0400..0x0806_0000).contains(&cpu.pc()),
-        "in the bootloader: {:#010x}",
-        cpu.pc()
+    assert_eq!(touch.register(0x8100), 1, "Config_Fresh written");
+
+    // Then the eMMC on SDMMC1: CMD1 with an eMMC's OCR (sector mode, the
+    // 2.7-3.6 V window). There is no eMMC model, so the bootloader stops at
+    // its fatal-error screen, which polls the touch controller.
+    for _ in 0..200 {
+        m.run_for(GlobalTime::from_nanos(5_000_000))
+            .expect("it runs");
+        assert!(!cpu.is_locked_up(), "locked up at {:#010x}", cpu.pc());
+    }
+    assert_eq!(
+        peek(&m, 0x5200_7008),
+        Some(0xc0ff_8000),
+        "SDMMC_ARGR: CMD1's OCR"
     );
+    assert_eq!(
+        peek(&m, 0x5200_700c).map(|c| c & 0x3f),
+        Some(1),
+        "SDMMC_CMDR: CMD1"
+    );
+    assert_eq!(cpu.bus_faults().0, 0, "no bus fault");
+    assert_eq!(
+        peek(&m, 0x5802_44d0).map(|r| r & (1 << 24)),
+        Some(0),
+        "no software reset yet"
+    );
+
+    // A tap reaches the bootloader through the GT911 — it reads the report
+    // and clears the buffer status — and on that screen a tap restarts the
+    // device: RCC_RSR.SFT1RSTF.
+    touch.press(240, 400);
+    m.run_for(GlobalTime::from_nanos(100_000_000))
+        .expect("it runs");
+    assert_eq!(touch.register(0x814e) & 0x80, 0, "the host read the report");
+    touch.release();
+    m.run_for(GlobalTime::from_nanos(300_000_000))
+        .expect("it runs");
+    assert_ne!(
+        peek(&m, 0x5802_44d0).map(|r| r & (1 << 24)),
+        Some(0),
+        "SFT1RSTF: the tap restarted it"
+    );
+    assert!(!cpu.is_locked_up());
 }
