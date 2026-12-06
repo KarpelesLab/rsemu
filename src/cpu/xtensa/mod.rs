@@ -91,8 +91,9 @@
 //! 14/15 — they raise `IllegalInstructionCause`); the ESP32's undocumented
 //! double-precision helper instructions (their user registers exist); the
 //! Debug Option's breakpoint, watchpoint and instruction-count *triggers*
-//! (the registers are stored, `BREAK` works); `RER`/`WER` to the
-//! processor-external register bus; the caches' test instructions, which no
+//! (the registers are stored, `BREAK` works); any device behind the
+//! processor-external register bus (`RER` reads zero, [`Options::extern_regs`]);
+//! the caches' test instructions, which no
 //! ESP32 has; a JIT. The Unaligned behaviour is the configuration's
 //! (`core-isa.h`: hardware handles it), except on the instruction bus, where
 //! both parts take data only as aligned words ([`Config::word_only`]).
@@ -121,6 +122,7 @@ pub mod disasm;
 mod exec;
 mod fpu;
 pub mod isa;
+pub mod native;
 
 #[doc(hidden)]
 pub mod asm;
@@ -256,6 +258,24 @@ pub struct Options {
     pub misc: u8,
     /// What a misaligned access does.
     pub unaligned: Unaligned,
+    /// `MEMCTL` (special register 97): a configuration with a
+    /// zero-overhead loop buffer has one, its bit 0 the buffer's enable
+    /// (`core.h`: `XCHAL_USE_MEMCTL` when `XCHAL_LOOP_BUFFER_SIZE > 0`;
+    /// both Espressif parts have a 256-byte buffer, and ESP-IDF writes
+    /// `MEMCTL` at boot for erratum 572). Stored; there is no loop buffer to
+    /// switch.
+    pub memctl: bool,
+    /// `RER`/`WER` to the processor-external register bus (§4.7.2). The
+    /// bus's devices on an ESP32 are the debug module's (OCD, TRAX, the
+    /// performance monitor), none of which is modelled: every register
+    /// reads zero — which is what ESP-IDF's "is a debugger attached" test
+    /// (`DSR`, ERI `0x10200c`, bit 0) needs to hear — and a write is
+    /// dropped.
+    pub extern_regs: bool,
+    /// `SALT`/`SALTU`, set-if-less-than (Cadence, *Xtensa ISA Summary for
+    /// all Xtensa LX Processors*, 2022): the LX7's, which ESP-IDF's
+    /// compiler emits for the S3. The 2010 manual predates them.
+    pub salt: bool,
 }
 
 impl Options {
@@ -283,9 +303,8 @@ impl Options {
             Req::Region => self.region_protection,
             Req::Windowed => self.windowed,
             Req::Debug => self.debug,
-            // The processor-external register bus is not modelled; see the
-            // module documentation.
-            Req::ExternRegs => false,
+            Req::ExternRegs => self.extern_regs,
+            Req::Salt => self.salt,
             Req::DensityWindowed => self.density && self.windowed,
             Req::DensityDebug => self.density && self.debug,
         }
@@ -326,6 +345,9 @@ impl Options {
         ccompare: 3,
         misc: 4,
         unaligned: Unaligned::Hardware,
+        memctl: true,
+        extern_regs: true,
+        salt: false,
     };
 }
 
@@ -548,6 +570,7 @@ impl Config {
         release: Release::Lx7,
         options: Options {
             coprocessors: 0b1001,
+            salt: true,
             ..Options::ESPRESSIF
         },
         interrupts: Interrupts::ESPRESSIF,
@@ -880,6 +903,9 @@ pub struct Cpu {
     exits: AtomicU32,
     requester: AtomicU32,
     pins: sync::Mutex<Pins>,
+    /// The board's native stand-in for code at fixed addresses
+    /// ([`native`]), published as [`ExportId::NATIVE_CODE`].
+    native: Arc<native::NativeSlot>,
 }
 
 /// The sinks this processor has published, kept alive here.
@@ -908,6 +934,7 @@ impl Cpu {
             exits: AtomicU32::new(ExitMask::NONE.bits()),
             requester: AtomicU32::new(cfg.requester.0),
             pins: sync::Mutex::new(Pins::default()),
+            native: Arc::new(native::NativeSlot::new()),
             cfg,
         }
     }
@@ -1203,6 +1230,7 @@ impl Cpu {
     fn advance(&self, allowance: u64, single: bool) -> (u64, Option<Exit>) {
         let cfg = self.effective_config();
         let exits = self.exit_mask();
+        let native = self.native.get();
         let mut session = self.session.lock();
         if self.lines.take_reset_request() {
             let (cycles, debt) = (session.state.cycles, session.state.debt);
@@ -1218,7 +1246,8 @@ impl Cpu {
         let Some(space) = space.as_deref() else {
             return (0, None);
         };
-        let mut ex = Exec::new(state, space, &cfg, &self.lines, exits);
+        let mut ex =
+            Exec::new(state, space, &cfg, &self.lines, exits).with_native(native.as_deref());
         let mut used = 0u64;
         loop {
             if !single && ex.idle() {
@@ -1360,7 +1389,7 @@ fn pin_number(port: &str) -> Option<u32> {
 }
 
 /// Snapshot format version of [`Cpu`]'s chunk.
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 impl Device for Cpu {
     fn class(&self) -> &'static DeviceClass {
@@ -1410,7 +1439,13 @@ impl Device for Cpu {
     }
 
     fn export(&self, which: ExportId) -> Option<Export> {
-        (which == ExportId::RESET_ADDRESS).then(|| Export::Cell(Arc::clone(&self.reset_address)))
+        match which {
+            ExportId::RESET_ADDRESS => Some(Export::Cell(Arc::clone(&self.reset_address))),
+            ExportId::NATIVE_CODE => Some(Export::Opaque(
+                Arc::clone(&self.native) as Arc<dyn core::any::Any + Send + Sync>
+            )),
+            _ => None,
+        }
     }
 
     fn reset(&self, kind: ResetKind) {
@@ -1501,6 +1536,7 @@ impl Device for Cpu {
         // The inputs are architectural: a restored machine whose timer was
         // already asserting must still see it.
         w.write_u32(self.lines.pins())?;
+        w.write_u32(s.memctl)?;
         Ok(())
     }
 
@@ -1602,6 +1638,7 @@ impl Device for Cpu {
         s.debt = r.read_u64()?;
         s.faults = r.read_u64()?;
         let pins = r.read_u32()?;
+        s.memctl = r.read_u32()?;
         self.session.lock().state = s;
         self.lines.set_all_pins(pins);
         Ok(())

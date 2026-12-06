@@ -111,6 +111,8 @@ pub enum Req {
     DensityWindowed,
     /// The Code Density Option *and* the Debug Option: `BREAK.N`.
     DensityDebug,
+    /// `SALT`/`SALTU`, the LX7's set-if-less-than.
+    Salt,
 }
 
 impl Req {
@@ -144,6 +146,7 @@ impl Req {
             Req::ExternRegs => "extreg",
             Req::DensityWindowed => "density+window",
             Req::DensityDebug => "density+debug",
+            Req::Salt => "salt",
         }
     }
 
@@ -530,6 +533,8 @@ isa! {
     0xff000f 0x220000 3 Orb      "orb"      Bool3    Boolean    "boolean OR";
     0xff000f 0x320000 3 Orbc     "orbc"     Bool3    Boolean    "boolean OR with complement";
     0xff000f 0x420000 3 Xorb     "xorb"     Bool3    Boolean    "boolean exclusive-OR";
+    0xff000f 0x620000 3 Saltu    "saltu"    Rrr      Salt       "set to 1 if less than, unsigned";
+    0xff000f 0x720000 3 Salt     "salt"     Rrr      Salt       "set to 1 if less than, signed";
     0xff000f 0x820000 3 Mull     "mull"     Rrr      Mul32      "multiply, low 32 bits";
     0xff000f 0xa20000 3 Muluh    "muluh"    Rrr      Mul32High  "multiply unsigned, high 32 bits";
     0xff000f 0xb20000 3 Mulsh    "mulsh"    Rrr      Mul32High  "multiply signed, high 32 bits";

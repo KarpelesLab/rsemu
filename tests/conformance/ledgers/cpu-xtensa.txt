@@ -28,5 +28,3 @@ debug-icount    # ICOUNT/ICOUNTLEVEL are stored, but the instruction counter
                 # does not count or raise its debug exception (§4.7.6.5).
 debug-dbreak    # DBREAKA/DBREAKC are stored, but a data breakpoint never
                 # fires (§4.7.6.3).
-extern-regs     # RER/WER to the processor-external register bus raise
-                # IllegalInstructionCause: no ERI bus is modelled (§4.7.2).

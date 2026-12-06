@@ -217,6 +217,8 @@ pub(super) struct State {
     pub dbreakc: [u32; 2],
     /// `DDR`.
     pub ddr: u32,
+    /// `MEMCTL`.
+    pub memctl: u32,
     /// The region-protection attributes of the eight instruction regions.
     pub itlb: [u8; 8],
     /// The region-protection attributes of the eight data regions.
@@ -284,6 +286,7 @@ impl State {
             dbreaka: [0; 2],
             dbreakc: [0; 2],
             ddr: 0,
+            memctl: 0,
             itlb: [2; 8],
             dtlb: [2; 8],
             fr: [0; 16],
@@ -389,6 +392,10 @@ pub(super) struct Exec<'a> {
     pc: u32,
     /// Its length.
     len: u32,
+    /// The board's native stand-in, if it installed one.
+    native: Option<&'a dyn super::native::Native>,
+    /// Where a native call sent the core, once it has.
+    native_next: Option<u32>,
 }
 
 impl<'a> Exec<'a> {
@@ -415,7 +422,35 @@ impl<'a> Exec<'a> {
             cc0,
             pc,
             len: 3,
+            native: None,
+            native_next: None,
         }
+    }
+
+    /// Consult `native` before taking an illegal-instruction exception.
+    pub(super) fn with_native(mut self, native: Option<&'a dyn super::native::Native>) -> Self {
+        self.native = native;
+        self
+    }
+
+    /// This configuration's `PRID`.
+    pub(super) fn prid(&self) -> u32 {
+        self.cfg.prid
+    }
+
+    /// Spend `n` cycles on a native call's behalf.
+    pub(super) fn charge_cycles(&mut self, n: u64) {
+        self.charge_n(n);
+    }
+
+    /// The space and the attributes this core's accesses carry.
+    pub(super) fn space_and_attrs(&self) -> (&AddressSpace, MemAttrs) {
+        (self.space, self.attrs)
+    }
+
+    /// Where a native call continues.
+    pub(super) fn set_next_pc(&mut self, to: u32) {
+        self.native_next = Some(to);
     }
 
     /// Whether the configuration's `LSIP`-slot instructions post-increment
@@ -632,6 +667,23 @@ impl<'a> Exec<'a> {
     /// Deliver a trap: as an exit if the consumer armed one, otherwise into
     /// the guest.
     fn raise(&mut self, trap: Trap) {
+        if let Trap::General {
+            cause: cause::ILLEGAL,
+            ..
+        } = trap
+            && let Some(native) = self.native
+            && native.covers(self.pc)
+        {
+            self.native_next = None;
+            let pc = self.pc;
+            let outcome = native.call(&mut super::native::NativeCall::new(self, pc));
+            if outcome == super::native::Outcome::Done {
+                // A handler that set nothing parks the core where it was,
+                // which re-runs the call: say where to go instead.
+                self.st.pc = self.native_next.take().unwrap_or(pc);
+                return;
+            }
+        }
         if let Some(exit) = self.exit_for(trap) {
             // The faulting instruction is re-executed: the program counter
             // stays on it.
@@ -1148,6 +1200,15 @@ impl<'a> Exec<'a> {
                     self.st.set_a(r, v);
                 }
             }
+            Op::Salt | Op::Saltu => {
+                let (x, y) = (self.st.a(s), self.st.a(t));
+                let less = if insn.op == Op::Salt {
+                    (x as i32) < (y as i32)
+                } else {
+                    x < y
+                };
+                self.st.set_a(r, u32::from(less));
+            }
             Op::Min | Op::Max | Op::Minu | Op::Maxu => {
                 let (x, y) = (self.st.a(s), self.st.a(t));
                 let v = match insn.op {
@@ -1291,7 +1352,13 @@ impl<'a> Exec<'a> {
                 let v = self.st.a(t);
                 self.write_ur(isa::sr(w), v)?;
             }
-            Op::Rer | Op::Wer => return Err(Trap::cause(cause::ILLEGAL)),
+            // Nothing is behind the external register bus: a read is zero,
+            // a write is dropped ([`super::Options::extern_regs`]).
+            Op::Rer => {
+                self.charge();
+                self.st.set_a(t, 0);
+            }
+            Op::Wer => self.charge(),
 
             // -- region protection ---------------------------------------
             Op::Witlb | Op::Wdtlb => {
@@ -1651,6 +1718,7 @@ impl<'a> Exec<'a> {
             72 if o.windowed => st.windowbase,
             73 if o.windowed => st.windowstart,
             96 if o.debug => st.ibreakenable,
+            97 if o.memctl => st.memctl,
             104 if o.debug => st.ddr,
             128 | 129 if o.debug => st.ibreaka[(n - 128) as usize],
             144 | 145 if o.debug => st.dbreaka[(n - 144) as usize],
@@ -1703,6 +1771,7 @@ impl<'a> Exec<'a> {
             72 if o.windowed => st.windowbase = v & 15,
             73 if o.windowed => st.windowstart = v & 0xffff,
             96 if o.debug => st.ibreakenable = v & 3,
+            97 if o.memctl => st.memctl = v,
             104 if o.debug => st.ddr = v,
             128 | 129 if o.debug => st.ibreaka[(n - 128) as usize] = v,
             144 | 145 if o.debug => st.dbreaka[(n - 144) as usize] = v,
