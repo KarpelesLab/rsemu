@@ -41,35 +41,33 @@
 //! guest bit-banging GPIO pins — because [`SlavePins`] gives the word-level
 //! model its bit-level front end for free (`docs/buses/low-speed.md`).
 //!
-//! # One data line, and what that costs
+//! # Lines, clocks and bytes
 //!
 //! The dual and quad commands (`3Bh`, `BBh`, `6Bh`, `EBh`) exist on this part
 //! because everything real uses them, and they are decoded here: the opcode is
 //! accepted, the address, mode and dummy phases are consumed, the `QE` bit
-//! gates the quad ones on a W25Q, and the **byte stream is exactly right**. What is not
-//! modelled is that their address and data phases take a half or a quarter of
-//! the clocks, so every command here costs single-line time.
+//! gates the quad ones on a W25Q, and the **byte stream is exactly right**.
+//! What is not modelled is that their address and data phases take a half or
+//! a quarter of the clocks, so every command here costs single-line time.
 //!
-//! That is now this part's choice rather than the fabric's limit.
-//! `bus::spi` carries a per-phase [`Lines`](crate::bus::spi::Lines) on
-//! [`SpiSlave::transfer_wide`], and
-//! [`psram.qspi`](crate::dev::psram) reads it — it has to, because its command
-//! set stops being decodable in the wrong width. A NOR flash's does not: every
-//! opcode here is a one-line opcode and the width only changes what the frame
-//! *costs*. Reading it would mean this part refusing a controller that clocked
-//! `EBh` on one wire, which would break the boards in this tree that do
-//! exactly that and gain nothing a timing model does not already owe.
+//! The fabric moves bytes, and [`SpiSlave::transfer_wide`] says how many lines
+//! each one went out on. Every opcode here is a one-line opcode and an address
+//! or data byte is a byte at any width, so only the **mode and dummy phases**
+//! read it: the datasheet counts them in *clocks*, and a byte on `n` lines is
+//! `8 / n` clocks. Counting clocks is what keeps this part agreeing with every
+//! controller about where the data starts, whatever width the controller
+//! clocks its dummy phase at — `stm32.quadspi` and `stm32.octospi` at the data
+//! phase's width, `k210.spi` and `samd51.qspi` at the address phase's, a
+//! one-line controller at one (§8.1.3, Instruction Set Table 2):
 //!
-//! The dummy phases follow from converting the datasheet's *clock* counts into
-//! *bytes* at the line count each phase uses, which is the only conversion
-//! that keeps a controller and this part agreeing about where the data starts
-//! (§8.1.3, Instruction Set Table 2):
+//! | Command | Datasheet | Clocks here | Bytes, quad / dual / single |
+//! | --- | --- | --- | --- |
+//! | `0Bh`, `3Bh`, `6Bh` | 8 dummy clocks | 8 | 4 / 2 / 1 |
+//! | `BBh` | 4 mode clocks on two lines, no dummy | 4 | — / 1 / — |
+//! | `EBh` | 2 mode clocks on four lines, then 4 dummy clocks | 6 | 3 / — / — |
 //!
-//! | Command | Datasheet | Bytes here |
-//! | --- | --- | --- |
-//! | `0Bh`, `3Bh`, `6Bh` | 8 dummy clocks on one line | 1 |
-//! | `BBh` | 4 mode clocks on two lines, no dummy | 1 |
-//! | `EBh` | 2 mode clocks on four lines, then 4 dummy clocks | 3 |
+//! A byte that runs past the last dummy clock still ends the phase: a
+//! controller that agrees with the datasheet never sends one.
 //!
 //! **`M7-M0` has no effect on this part.** The `JV` generation dropped the
 //! `FV`'s continuous-read latch: the datasheet's only statements about the
@@ -94,11 +92,9 @@
 //!   (`85h`/`81h`), `0000` and `1111` both meaning the default: 8 clocks, or
 //!   10 for `EBh` and for every fast read in quad I/O protocol (Command Set
 //!   table, note 5; the SFDP table's 1-4-4 entry, nine dummy clocks and one
-//!   mode clock, agrees). There is no separate mode byte. The clocks become
-//!   bytes at the **data** phase's width, which is how `stm32.quadspi` and
-//!   `stm32.octospi` clock a dummy phase: `EBh`'s default ten on four lines
-//!   are five bytes, the one quad alternate byte and eight dummy cycles a
-//!   driver programs.
+//!   mode clock, agrees). There is no separate mode byte; the clocks count as
+//!   on a W25Q, so `EBh`'s default ten are the one quad alternate byte (two
+//!   clocks) and eight dummy cycles a driver programs.
 //! * **XIP.** With VCR bit 3 clear, a fast read whose first dummy clock has
 //!   `0` on DQ0 (the XIP confirmation bit, bit `8 - lines` of the first dummy
 //!   byte) makes every following frame that read with no instruction: the
@@ -204,8 +200,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::bus::spi::{
-    BitOrder, ChipSelect, Format, MAX_CHIP_SELECTS, MemoryArray, Mode, SlavePins, SpiSlave, buses,
-    pin as spi_pin,
+    BitOrder, ChipSelect, Format, Lines, MAX_CHIP_SELECTS, MemoryArray, Mode, SlavePins, SpiSlave,
+    buses, pin as spi_pin,
 };
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{Error, Result};
@@ -738,7 +734,8 @@ struct State {
     addr: u64,
     /// How many address bytes have arrived.
     got: u8,
-    /// How many mode or dummy bytes are still to come.
+    /// How many mode or dummy **clocks** are still to come. A byte on `n`
+    /// lines is `8 / n` of them.
     dummy: u8,
     /// The granule an erase opcode named, waiting for its address. Zero when
     /// the frame is not an erase — which is also why an erase whose address
@@ -777,8 +774,6 @@ struct State {
     xip: u8,
     /// The fast-read opcode of the current frame, or 0.
     read_cmd: u8,
-    /// How many lines the current fast read's dummy and data phases use.
-    lines: u8,
     /// The next dummy byte is the first, the one carrying the XIP
     /// confirmation bit.
     first_dummy: bool,
@@ -821,7 +816,6 @@ impl State {
             fsr: 0,
             xip: 0,
             read_cmd: 0,
-            lines: 1,
             first_dummy: false,
         };
         state.load_configuration();
@@ -887,7 +881,6 @@ impl State {
         self.sr_in_len = 0;
         self.out = IDLE_BYTE;
         self.read_cmd = 0;
-        self.lines = 1;
         self.first_dummy = false;
     }
 }
@@ -1059,7 +1052,7 @@ impl Shared {
     }
 
     /// One word has been exchanged: fold `mosi` into the frame.
-    fn step(&self, state: &mut State, mosi: u8) {
+    fn step(&self, state: &mut State, mosi: u8, lines: u8) {
         match state.phase {
             Phase::Opcode => self.opcode(state, mosi),
             Phase::Address => {
@@ -1078,12 +1071,15 @@ impl Shared {
                 if state.first_dummy {
                     state.first_dummy = false;
                     if self.family == Family::N25q {
-                        confirm_xip(state, mosi);
+                        confirm_xip(state, mosi, lines);
                     }
                 }
-                if state.dummy > 0 {
-                    state.dummy -= 1;
-                }
+                // A byte on `lines` wires is `8 / lines` clocks. A byte that
+                // runs past the last dummy clock still ends the phase here:
+                // the fabric moves whole bytes, and a controller that agrees
+                // with the datasheet never sends one.
+                let clocks = 8 / lines.clamp(1, 8);
+                state.dummy = state.dummy.saturating_sub(clocks);
                 if state.dummy == 0 {
                     state.phase = Phase::Data;
                     state.count = 0;
@@ -1175,24 +1171,23 @@ impl Shared {
                 };
             }
             CMD_READ => start_read(state, 0),
-            CMD_FAST_READ | CMD_FAST_READ_DUAL_OUT => start_read(state, 1),
+            CMD_FAST_READ | CMD_FAST_READ_DUAL_OUT => start_read(state, 8),
             CMD_FAST_READ_QUAD_OUT => {
                 if state.sr2 & SR2_QE == 0 {
                     state.phase = Phase::Ignored;
                 } else {
-                    start_read(state, 1);
+                    start_read(state, 8);
                 }
             }
-            // The I/O forms carry a mode byte where the dummy would be, and
-            // `EBh` two more bytes of dummy clocks after it. Byte counts, not
-            // clock counts: the module docs give the conversion and what this
-            // one-line fabric costs.
-            CMD_FAST_READ_DUAL_IO => start_read(state, 1),
+            // The I/O forms carry the `M7-M0` mode bits where the dummy would
+            // be — four clocks on two lines for `BBh`, two on four for `EBh`,
+            // which then has four dummy clocks more (§8.1.3, Table 2).
+            CMD_FAST_READ_DUAL_IO => start_read(state, 4),
             CMD_FAST_READ_QUAD_IO => {
                 if state.sr2 & SR2_QE == 0 {
                     state.phase = Phase::Ignored;
                 } else {
-                    start_read(state, 3);
+                    start_read(state, 6);
                 }
             }
             CMD_PAGE_PROGRAM | CMD_QUAD_PAGE_PROGRAM => {
@@ -1244,13 +1239,14 @@ impl Shared {
             CMD_UNIQUE_ID => {
                 state.stream = Stream::UniqueId;
                 state.phase = Phase::Dummy;
-                state.dummy = 4;
+                // Four dummy bytes: 32 clocks.
+                state.dummy = 32;
             }
             CMD_READ_SFDP => {
                 state.stream = Stream::Sfdp;
                 state.phase = Phase::Address;
                 state.got = state.addr_bytes().saturating_sub(3);
-                state.dummy = 1;
+                state.dummy = 8;
             }
             CMD_POWER_DOWN => {
                 state.staged = Staged::PowerDown;
@@ -1263,7 +1259,8 @@ impl Shared {
                 // wake-up. Both are the same frame.
                 state.stream = Stream::JustDeviceId;
                 state.phase = Phase::Dummy;
-                state.dummy = 3;
+                // Three dummy bytes: 24 clocks.
+                state.dummy = 24;
             }
             CMD_ENABLE_RESET => {
                 state.staged = Staged::EnableReset;
@@ -1468,7 +1465,17 @@ impl SpiSlave for Shared {
         // Full duplex: what goes out is what was already in the shift register
         // when this word began, which is what `present` last put there.
         let presented = state.out;
-        self.step(&mut state, mosi as u8);
+        self.step(&mut state, mosi as u8, 1);
+        u32::from(presented)
+    }
+
+    /// The same exchange, knowing how many lines the controller clocked it
+    /// on. Only the mode and dummy phases care: they are counted in clocks,
+    /// and a byte on `n` lines is `8 / n` of them.
+    fn transfer_wide(&self, mosi: u32, lines: Lines) -> u32 {
+        let mut state = self.state.lock();
+        let presented = state.out;
+        self.step(&mut state, mosi as u8, lines.count());
         u32::from(presented)
     }
 
@@ -1645,9 +1652,7 @@ const STATUS_NVCR: u8 = 7;
 /// The dummy clocks are VCR bits 7:4, or by default 8 — 10 for `EBh`, and for
 /// every fast read in quad I/O protocol (Command Set table, note 5; the SFDP
 /// table's 1-4-4 entry is nine dummy clocks and one mode clock, the same
-/// ten). They become bytes at the width of the data phase, which is the width
-/// a controller clocks a dummy phase at (`stm32.quadspi`, `stm32.octospi`):
-/// `EBh`'s ten clocks on four lines are five bytes.
+/// ten). They are counted in clocks, like every dummy phase here.
 fn n25q_start_fast_read(state: &mut State, cmd: u8) -> bool {
     let protocol = state.protocol_lines();
     let own = match cmd {
@@ -1660,7 +1665,6 @@ fn n25q_start_fast_read(state: &mut State, cmd: u8) -> bool {
     if (own == 2 && protocol == 4) || (own == 4 && protocol == 2) {
         return false;
     }
-    let lines = own.max(protocol);
     let setting = state.vcr >> VCR_DUMMY_SHIFT;
     let clocks: u32 = if setting == 0 || setting == 0x0f {
         if cmd == CMD_FAST_READ_QUAD_IO || protocol == 4 {
@@ -1673,25 +1677,24 @@ fn n25q_start_fast_read(state: &mut State, cmd: u8) -> bool {
     };
     state.stream = Stream::Array;
     state.phase = Phase::Address;
-    state.dummy = (clocks * u32::from(lines)).div_ceil(8) as u8;
+    state.dummy = clocks as u8;
     state.read_cmd = cmd;
-    state.lines = lines;
     state.first_dummy = true;
     true
 }
 
 /// The XIP confirmation bit: DQ0 in the first dummy clock (XIP Mode,
-/// Confirmation Bit Settings). In a byte that clock carries the top `lines`
-/// bits, so DQ0 is bit `8 - lines`.
+/// Confirmation Bit Settings). A byte on `lines` wires carries that clock
+/// in its top `lines` bits, so DQ0 is bit `8 - lines`.
 ///
 /// `0` with XIP enabled (VCR bit 3 clear) or already running makes the next
 /// frame this read without its opcode; `1` while it runs ends it, and the
 /// part sets VCR bit 3 again.
-fn confirm_xip(state: &mut State, first: u8) {
+fn confirm_xip(state: &mut State, first: u8, lines: u8) {
     if state.read_cmd == 0 {
         return;
     }
-    let xb = (first >> (8 - u32::from(state.lines.clamp(1, 8)))) & 1;
+    let xb = (first >> (8 - u32::from(lines.clamp(1, 8)))) & 1;
     if xb == 0 {
         if state.xip != 0 || state.vcr & VCR_XIP == 0 {
             state.xip = state.read_cmd;
@@ -1706,7 +1709,7 @@ fn confirm_xip(state: &mut State, first: u8) {
 // the erase granule
 // ---------------------------------------------------------------------------
 
-/// Begin an array read: `dummy` bytes between the address and the data.
+/// Begin an array read: `dummy` clocks between the address and the data.
 fn start_read(state: &mut State, dummy: u8) {
     state.stream = Stream::Array;
     state.phase = Phase::Address;
@@ -2190,7 +2193,6 @@ impl Device for SpiNor {
         w.write_u8(state.fsr)?;
         w.write_u8(state.xip)?;
         w.write_u8(state.read_cmd)?;
-        w.write_u8(state.lines)?;
         w.write_bool(state.first_dummy)
     }
 
@@ -2328,7 +2330,6 @@ impl Device for SpiNor {
         let fsr = r.read_u8()?;
         let xip = r.read_u8()?;
         let read_cmd = r.read_u8()?;
-        let lines = r.read_u8()?.clamp(1, 8);
         let first_dummy = r.read_bool()?;
 
         {
@@ -2357,7 +2358,6 @@ impl Device for SpiNor {
                 fsr,
                 xip,
                 read_cmd,
-                lines,
                 first_dummy,
             };
         }
@@ -2572,9 +2572,26 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
     // what a part leaves the factory with — the factory NVCR, the volatile
     // pair loaded from it, no flags, no XIP and no read in flight — which is
     // what every v2 part, W25Q or N25Q, was running with.
+    //
+    // v3 also counts the dummy field in clocks where v2 counted bytes. A v2
+    // part can only have been caught inside a dummy phase by a controller
+    // that stops mid-frame — a bit-banged link or a hand-driven chip select,
+    // one line both — where a byte is eight clocks, so the field is scaled
+    // by eight. It sits after the length-prefixed contents and phase, stream,
+    // status number, output byte, a u64 address and the address count.
     migrations.register(CLASS_NAME, 2, |r, out| {
         let body = r.take(r.remaining())?;
+        let start = out.len();
         out.extend_from_slice(body);
+        if let Some(len) = body.get(..8) {
+            let len = u64::from_le_bytes(len.try_into().unwrap_or([0xff; 8]));
+            let at = usize::try_from(len)
+                .ok()
+                .and_then(|len| len.checked_add(8 + 4 + 8 + 1));
+            if let Some(byte) = at.and_then(|at| out.get_mut(start + at)) {
+                *byte = byte.saturating_mul(8);
+            }
+        }
         let factory = State::new(3, false, NVCR_FACTORY);
         out.write_u8(factory.vcr)?;
         out.write_u8(factory.evcr)?;
@@ -2582,7 +2599,6 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         out.write_u8(0)?;
         out.write_u8(0)?;
         out.write_u8(0)?;
-        out.write_u8(1)?;
         out.write_bool(false)
     })
 }

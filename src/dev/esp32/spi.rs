@@ -93,7 +93,7 @@ use core::fmt;
 
 use super::gdma::{self, GdmaLink, Peripheral};
 use super::{Block, IntBits, OutPin, Window, merge};
-use crate::bus::spi::{ChipSelect, SpiBus, buses};
+use crate::bus::spi::{ChipSelect, Lines, SpiBus, buses};
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
@@ -516,14 +516,33 @@ impl Shared {
 
     /// One frame on the bus: `tx` out, the bytes read back returned.
     fn frame(&self, cs: Option<ChipSelect>, tx: &[u8], rx_len: usize, duplex: bool) -> Vec<u8> {
+        self.frame_wide(cs, tx, rx_len, duplex, None)
+    }
+
+    /// [`Self::frame`], with the bytes of `tx` in `wide`'s range clocked on
+    /// its lines: the dummy phase of a dual or quad flash read, which a
+    /// serial part counts in clocks, so a quad dummy byte is two of them.
+    fn frame_wide(
+        &self,
+        cs: Option<ChipSelect>,
+        tx: &[u8],
+        rx_len: usize,
+        duplex: bool,
+        wide: Option<(core::ops::Range<usize>, Lines)>,
+    ) -> Vec<u8> {
         let Some(cs) = cs else {
             return alloc::vec![0; rx_len];
         };
         self.bus.select(Some(cs));
         let mut rx = Vec::with_capacity(rx_len);
         let mut echoed = Vec::new();
-        for b in tx {
-            let r = self.bus.transfer(u32::from(*b)) as u8;
+        for (i, b) in tx.iter().enumerate() {
+            let r = match &wide {
+                Some((range, lines)) if range.contains(&i) => {
+                    self.bus.transfer_wide(u32::from(*b), *lines) as u8
+                }
+                _ => self.bus.transfer(u32::from(*b)) as u8,
+            };
             if duplex {
                 echoed.push(r);
             }
@@ -547,6 +566,8 @@ impl Shared {
         let user1 = s.reg(m.user1);
         let user2 = s.reg(m.user2);
         let mut tx = Vec::new();
+        // The dummy phase's bytes and the lines they go out on.
+        let mut dummy = None;
         if user & (1 << 31) != 0 {
             let bits = ((user2 >> 28) & 0xf) + 1;
             let value = user2 & 0xffff;
@@ -589,7 +610,9 @@ impl Shared {
             } else {
                 1
             };
+            let start = tx.len();
             tx.extend(core::iter::repeat_n(0u8, (cycles * lines / 8) as usize));
+            dummy = Some((start..tx.len(), Lines(lines as u8)));
         }
         let duplex = user & 1 != 0;
         let mosi_bits = if user & (1 << 27) != 0 {
@@ -641,10 +664,10 @@ impl Shared {
         }
         let cs = s.chip_select(m);
         let rx = if duplex {
-            let all = self.frame(cs, &tx, tx.len(), true);
+            let all = self.frame_wide(cs, &tx, tx.len(), true, dummy);
             all[lead.min(all.len())..].to_vec()
         } else {
-            self.frame(cs, &tx, miso_len, false)
+            self.frame_wide(cs, &tx, miso_len, false, dummy)
         };
         if miso_len > 0 || duplex {
             let data = &rx[..rx.len().min(if duplex {

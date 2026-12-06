@@ -5,7 +5,7 @@
 //! has. `contents()` is used to *check* the array, never to change it.
 
 use super::*;
-use crate::bus::spi::{SpiBus, exchange, pin as spi_pin};
+use crate::bus::spi::{Lines, SpiBus, exchange, exchange_wide, pin as spi_pin};
 use crate::core::props::Value;
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 use crate::core::wire::Level;
@@ -45,6 +45,19 @@ fn frame(part: &SpiNor, bytes: &[u8]) -> Vec<u8> {
     let out = bytes
         .iter()
         .map(|b| exchange(&*slave, u32::from(*b)) as u8)
+        .collect();
+    slave.select(false);
+    out
+}
+
+/// A frame with every byte on `lines` wires, as a quad or dual controller
+/// clocks one. Only the mode and dummy phases read the width.
+fn frame_on(part: &SpiNor, lines: u8, bytes: &[u8]) -> Vec<u8> {
+    let slave = part.slave();
+    slave.select(true);
+    let out = bytes
+        .iter()
+        .map(|b| exchange_wide(&*slave, u32::from(*b), Lines(lines)) as u8)
         .collect();
     slave.select(false);
     out
@@ -350,22 +363,45 @@ fn the_memory_type_byte_decides_whether_quad_enable_is_fixed() {
 fn the_io_reads_consume_their_mode_byte_and_forget_it() {
     let part = new_part();
     program(&part, 0x20, &[0xc3, 0x3c]);
-    // `BBh`: four mode clocks on two lines, which is one byte here, and no
+    // `BBh`: four mode clocks on two lines, which is one dual byte, and no
     // further dummy — so the data starts at byte 5.
-    let out = frame(&part, &[CMD_FAST_READ_DUAL_IO, 0, 0, 0x20, 0xff, 0, 0]);
+    let out = frame_on(&part, 2, &[CMD_FAST_READ_DUAL_IO, 0, 0, 0x20, 0xff, 0, 0]);
     assert_eq!(&out[5..], &[0xc3, 0x3c]);
     // `EBh`: two mode clocks plus four dummy clocks on four lines, which is
-    // three bytes, so the data starts at byte 7.
-    let out = frame(
+    // three quad bytes, so the data starts at byte 7.
+    let out = frame_on(
         &part,
+        4,
         &[CMD_FAST_READ_QUAD_IO, 0, 0, 0x20, 0xff, 0, 0, 0, 0],
     );
     assert_eq!(&out[7..], &[0xc3, 0x3c]);
     // And the mode byte leaves nothing behind: the frame after it still needs
     // its opcode. This generation has no continuous-read latch, whatever the
     // `FV` family did.
-    let out = frame(&part, &[0, 0, 0x20, 0xff, 0, 0]);
+    let out = frame_on(&part, 4, &[0, 0, 0x20, 0xff, 0, 0]);
     assert_ne!(out[5], 0xc3, "no opcode, no read");
+}
+
+#[test]
+fn dummy_phases_count_clocks_whatever_width_they_are_clocked_at() {
+    // Eight dummy clocks are one byte on one line, two on two and four on
+    // four: the stm32 QSPI controllers clock `6Bh`'s at quad width and
+    // `3Bh`'s at dual, a one-line controller at one.
+    let part = new_part();
+    program(&part, 0x30, b"clk");
+    for (cmd, lines, bytes) in [
+        (CMD_FAST_READ, 1u8, 1usize),
+        (CMD_FAST_READ_QUAD_OUT, 4, 4),
+        (CMD_FAST_READ_QUAD_OUT, 1, 1),
+        (CMD_FAST_READ_DUAL_OUT, 2, 2),
+        (CMD_FAST_READ_DUAL_OUT, 1, 1),
+    ] {
+        let mut req = alloc::vec![cmd, 0, 0, 0x30];
+        req.extend(core::iter::repeat_n(0xffu8, bytes));
+        req.extend([0, 0, 0]);
+        let out = frame_on(&part, lines, &req);
+        assert_eq!(&out[4 + bytes..], b"clk", "{cmd:02x}h on {lines} line(s)");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -746,9 +782,8 @@ fn a_snapshot_taken_mid_word_carries_the_bits_already_clocked_in() {
 // migration
 // ---------------------------------------------------------------------------
 
-/// The v3 suffix: vcr, evcr, nvcr (u16), fsr, xip, read_cmd, lines, and
-/// first_dummy.
-const V3_BYTES: usize = 1 + 1 + 2 + 1 + 1 + 1 + 1 + 1;
+/// The v3 suffix: vcr, evcr, nvcr (u16), fsr, xip, read_cmd and first_dummy.
+const V3_BYTES: usize = 1 + 1 + 2 + 1 + 1 + 1 + 1;
 /// The v2 suffix: u32 + u32 + u8 + four bools.
 const SHIFTER_BYTES: usize = 4 + 4 + 1 + 4;
 
@@ -804,6 +839,51 @@ fn a_v2_chunk_loads_with_the_factory_configuration() {
     assert_eq!(chunk.stored_version(), 2);
     other.load(&mut chunk.reader()).expect("and it loads");
     assert_eq!(snapshot(&other), v3, "the same state, byte for byte");
+}
+
+#[test]
+fn a_v2_chunk_caught_in_a_dummy_phase_counts_its_bytes_as_clocks() {
+    // v2 counted the dummy phase in bytes and v3 counts clocks. A part can
+    // only be caught mid-frame by a one-line controller, where a byte is
+    // eight clocks, which is what the migration assumes.
+    let part = new_part();
+    program(&part, 0x50, b"mid");
+    let slave = part.slave();
+    slave.select(true);
+    for b in [CMD_FAST_READ, 0, 0, 0x50] {
+        exchange(&*slave, u32::from(b));
+    }
+    let v3 = snapshot(&part);
+    let mut v2 = as_version(&v3, 2);
+    // Put back the byte count a v2 build wrote: one dummy byte to come.
+    let reader = StateReader::new(&v2).expect("a v2 snapshot");
+    let (_, _, data) = reader.load_raw("nor").expect("the chunk");
+    let len = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
+    let at_in_chunk = 8 + len + 4 + 8 + 1;
+    assert_eq!(data[at_in_chunk], 8, "v3 says eight clocks");
+    let chunk_start = v2
+        .windows(data.len())
+        .position(|w| w == data)
+        .expect("the chunk's bytes are in the snapshot");
+    v2[chunk_start + at_in_chunk] = 1;
+    let other = new_part();
+    let reader = StateReader::new(&v2).expect("still well framed");
+    let chunk = reader
+        .load(
+            "nor",
+            CLASS.name,
+            CLASS.version,
+            &crate::machine::default_migrations().expect("the shipped table"),
+        )
+        .expect("a v2 chunk upgrades");
+    other.load(&mut chunk.reader()).expect("and it loads");
+    let slave = other.slave();
+    let out: Vec<u8> = [0xffu32, 0, 0, 0]
+        .iter()
+        .map(|b| exchange(&*slave, *b) as u8)
+        .collect();
+    slave.select(false);
+    assert_eq!(&out[1..], b"mid", "one dummy byte, then the data");
 }
 
 #[test]
@@ -1053,12 +1133,20 @@ fn n25q() -> SpiNor {
 
 /// A fast read of `len` bytes at `addr` with `dummy` dummy bytes, the first
 /// being `first` (the one carrying the XIP confirmation bit).
-fn fast_read(part: &SpiNor, cmd: u8, addr: u32, first: u8, dummy: usize, len: usize) -> Vec<u8> {
+fn fast_read(
+    part: &SpiNor,
+    cmd: u8,
+    lines: u8,
+    addr: u32,
+    first: u8,
+    dummy: usize,
+    len: usize,
+) -> Vec<u8> {
     let mut req = alloc::vec![cmd, (addr >> 16) as u8, (addr >> 8) as u8, addr as u8];
     req.push(first);
     req.extend(core::iter::repeat_n(0xffu8, dummy - 1));
     req.extend(core::iter::repeat_n(0u8, len));
-    frame(part, &req)[4 + dummy..].to_vec()
+    frame_on(part, lines, &req)[4 + dummy..].to_vec()
 }
 
 /// A write-register frame after `06h`.
@@ -1099,24 +1187,27 @@ fn an_n25q_takes_quad_io_reads_with_no_quad_enable_bit_and_ten_dummy_clocks() {
     );
     // `EBh`: ten dummy clocks on four lines are five bytes.
     assert_eq!(
-        fast_read(&part, CMD_FAST_READ_QUAD_IO, 0x1230, 0xff, 5, 8),
+        fast_read(&part, CMD_FAST_READ_QUAD_IO, 4, 0x1230, 0xff, 5, 8),
         b"quad io!"
     );
     // `6Bh`: eight on four lines, four bytes; `3Bh` and `BBh` eight on two,
     // two; `0Bh` eight on one, one.
     assert_eq!(
-        fast_read(&part, CMD_FAST_READ_QUAD_OUT, 0x1230, 0xff, 4, 4),
+        fast_read(&part, CMD_FAST_READ_QUAD_OUT, 4, 0x1230, 0xff, 4, 4),
         b"quad"
     );
     assert_eq!(
-        fast_read(&part, CMD_FAST_READ_DUAL_OUT, 0x1230, 0xff, 2, 4),
+        fast_read(&part, CMD_FAST_READ_DUAL_OUT, 2, 0x1230, 0xff, 2, 4),
         b"quad"
     );
     assert_eq!(
-        fast_read(&part, CMD_FAST_READ_DUAL_IO, 0x1230, 0xff, 2, 4),
+        fast_read(&part, CMD_FAST_READ_DUAL_IO, 2, 0x1230, 0xff, 2, 4),
         b"quad"
     );
-    assert_eq!(fast_read(&part, CMD_FAST_READ, 0x1230, 0xff, 1, 4), b"quad");
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ, 1, 0x1230, 0xff, 1, 4),
+        b"quad"
+    );
 }
 
 #[test]
@@ -1152,11 +1243,11 @@ fn the_volatile_configuration_register_sets_the_dummy_count() {
     assert_eq!(part.configuration().0, 0x6b, "bit 2 is a fixed zero");
     assert_eq!(part.status(1) & SR1_WEL, 0, "the latch clears");
     assert_eq!(
-        fast_read(&part, CMD_FAST_READ_QUAD_IO, 0x40, 0xff, 3, 3),
+        fast_read(&part, CMD_FAST_READ_QUAD_IO, 4, 0x40, 0xff, 3, 3),
         b"vcr"
     );
     assert_eq!(
-        fast_read(&part, CMD_FAST_READ, 0x40, 0xff, 1, 3),
+        fast_read(&part, CMD_FAST_READ, 1, 0x40, 0xff, 1, 3),
         b"vcr",
         "6 clocks, 1 byte"
     );
@@ -1167,21 +1258,21 @@ fn xip_starts_on_a_zero_confirmation_bit_and_ends_on_a_one() {
     let part = n25q();
     program(&part, 0x80, b"xip");
     // A zero confirmation bit with XIP disabled changes nothing.
-    fast_read(&part, CMD_FAST_READ_QUAD_IO, 0x80, 0x00, 5, 1);
+    fast_read(&part, CMD_FAST_READ_QUAD_IO, 4, 0x80, 0x00, 5, 1);
     assert_eq!(read(&part, 0x80, 3), b"xip", "03h is still an instruction");
     // VCR bit 3 clear enables it; DQ0 of the first quad dummy clock is bit 4.
     write_register(&part, CMD_WRITE_VCR, &[0xf3]);
     assert_eq!(
-        fast_read(&part, CMD_FAST_READ_QUAD_IO, 0x80, 0xef, 5, 3),
+        fast_read(&part, CMD_FAST_READ_QUAD_IO, 4, 0x80, 0xef, 5, 3),
         b"xip"
     );
     assert_eq!(part.shared.state.lock().xip, CMD_FAST_READ_QUAD_IO);
     // Now a frame is an address, dummies, data: no opcode.
     let mut req = alloc::vec![0x00, 0x00, 0x81, 0x00, 0xff, 0xff, 0xff, 0xff, 0, 0];
-    assert_eq!(&frame(&part, &req)[8..], b"ip");
+    assert_eq!(&frame_on(&part, 4, &req)[8..], b"ip");
     // A one there ends it, and VCR bit 3 sets again.
     req[3] = 0x10;
-    assert_eq!(&frame(&part, &req)[8..], b"ip", "the last XIP read");
+    assert_eq!(&frame_on(&part, 4, &req)[8..], b"ip", "the last XIP read");
     assert_eq!(part.shared.state.lock().xip, 0);
     assert_eq!(part.configuration().0 & VCR_XIP, VCR_XIP);
     assert_eq!(read(&part, 0x80, 3), b"xip");
@@ -1194,10 +1285,13 @@ fn the_enhanced_register_s_quad_protocol_changes_widths_and_defaults() {
     assert_eq!(frame(&part, &[CMD_READ_EVCR, 0])[1], 0xdf);
     write_register(&part, CMD_WRITE_EVCR, &[0x5f]);
     // `0Bh` is now four lines and ten clocks: five bytes.
-    assert_eq!(fast_read(&part, CMD_FAST_READ, 0x10, 0xff, 5, 5), b"proto");
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ, 4, 0x10, 0xff, 5, 5),
+        b"proto"
+    );
     // The dual commands are not quad-protocol commands, nor is `03h`.
     assert_eq!(
-        fast_read(&part, CMD_FAST_READ_DUAL_OUT, 0x10, 0xff, 2, 2),
+        fast_read(&part, CMD_FAST_READ_DUAL_OUT, 2, 0x10, 0xff, 2, 2),
         [0xff; 2]
     );
     assert_eq!(read(&part, 0x10, 2), [0xff; 2]);
@@ -1231,7 +1325,7 @@ fn the_nonvolatile_register_is_what_a_reset_loads_and_its_lock_holds() {
     );
     assert_eq!(part.shared.state.lock().xip, CMD_FAST_READ_QUAD_IO);
     // Out of XIP (a one in the first of three dummy bytes) to send commands.
-    frame(&part, &[0, 0, 0, 0x10, 0xff, 0xff, 0]);
+    frame_on(&part, 4, &[0, 0, 0, 0x10, 0xff, 0xff, 0]);
     assert_eq!(part.shared.state.lock().xip, 0);
     // Clearing bit 0 locks it.
     write_register(&part, CMD_WRITE_NVCR, &[0xfe, 0xff]);
@@ -1272,7 +1366,7 @@ fn read_wrap_keeps_a_read_inside_its_aligned_bytes() {
     let data: Vec<u8> = (0..32u8).collect();
     program(&part, 0, &data);
     write_register(&part, CMD_WRITE_VCR, &[0xf8]); // 16-byte wrap
-    let got = fast_read(&part, CMD_FAST_READ, 14, 0xff, 1, 4);
+    let got = fast_read(&part, CMD_FAST_READ, 1, 14, 0xff, 1, 4);
     assert_eq!(got, [14, 15, 0, 1]);
 }
 
@@ -1282,13 +1376,13 @@ fn an_n25q_mid_xip_round_trips_through_a_snapshot() {
     program(&part, 0, b"snap");
     write_register(&part, CMD_WRITE_VCR, &[0x63]);
     write_register(&part, CMD_WRITE_EVCR, &[0xd7]);
-    fast_read(&part, CMD_FAST_READ_QUAD_IO, 0, 0x00, 3, 1);
+    fast_read(&part, CMD_FAST_READ_QUAD_IO, 4, 0, 0x00, 3, 1);
     let bytes = snapshot(&part);
     let other = n25q();
     restore(&other, &bytes);
     assert_eq!(snapshot(&other), bytes);
     let req = [0u8, 0, 1, 0xef, 0xff, 0xff, 0, 0];
-    assert_eq!(frame(&other, &req), frame(&part, &req));
+    assert_eq!(frame_on(&other, 4, &req), frame_on(&part, 4, &req));
 }
 
 #[test]
@@ -1296,7 +1390,7 @@ fn a_winbond_part_still_gates_quad_on_qe() {
     let part = programmable_quad_part();
     program(&part, 0, b"w");
     assert_eq!(
-        fast_read(&part, CMD_FAST_READ_QUAD_IO, 0, 0xff, 3, 1),
+        fast_read(&part, CMD_FAST_READ_QUAD_IO, 4, 0, 0xff, 3, 1),
         [0xff]
     );
     assert_eq!(

@@ -14,11 +14,13 @@
 //! unrelated change on the board — a new device, a moved region, a different
 //! demo firmware — none of which has anything to do with migration, all of
 //! which would rewrite it. What is committed instead is the *rule* that makes
-//! one derivable: `flash.spinor` v1 is a byte-for-byte **prefix** of v2, so the
-//! v1 snapshot an older build would have written is this build's snapshot with
-//! the thirteen appended shifter bytes removed. `the_v1_tail_is_the_shifter_at_rest`
+//! one derivable: `flash.spinor` v1 is a byte-for-byte **prefix** of v2 and v2
+//! of v3, so the v1 snapshot an older build would have written is this build's
+//! snapshot with the eight appended v3 bytes and the thirteen shifter bytes
+//! before them removed — and its dummy count put back from clocks into the
+//! one-line bytes v1 and v2 counted. `the_v1_tail_is_the_shifter_at_rest`
 //! checks that claim against the bytes rather than asserting it, and it is the
-//! test that fails first if v2's layout ever stops being an append.
+//! test that fails first if the layout ever stops being an append.
 //!
 //! # Why both machines run afterwards
 //!
@@ -40,6 +42,15 @@ const FLASH: &str = "nor";
 
 /// The trailing fields `flash.spinor` v2 added: rx, tx, count, and four bools.
 const SHIFTER_BYTES: usize = 4 + 4 + 1 + 4;
+
+/// The trailing fields v3 added after them: an N25Q's VCR, EVCR, NVCR (u16)
+/// and flag status, the XIP opcode, the frame's read opcode and the
+/// first-dummy flag.
+const V3_BYTES: usize = 1 + 1 + 2 + 1 + 1 + 1 + 1;
+
+/// What those are on a part that has never been told otherwise: the factory
+/// configuration (VCR `FBh`, EVCR `DFh`, NVCR `FFFFh`), no flags, no XIP.
+const V3_FACTORY: [u8; V3_BYTES] = [0xfb, 0xdf, 0xff, 0xff, 0, 0, 0, 0];
 
 /// Long enough for the demo firmware to be part way through talking to the
 /// flash, which is the only state worth migrating.
@@ -76,14 +87,21 @@ fn downgrade_flash_to_v1(bytes: &[u8]) -> Vec<u8> {
         let (class, version, data) = reader.load_raw(info.path).expect("a listed chunk");
         let (version, data) = if info.path == FLASH {
             assert_eq!(
-                version, 2,
-                "this file knows how to undo v2 and nothing else"
+                version, 3,
+                "this file knows how to undo v3 and nothing else"
             );
-            (1, &data[..data.len() - SHIFTER_BYTES])
+            let mut old = data[..data.len() - V3_BYTES - SHIFTER_BYTES].to_vec();
+            // v3 counts the dummy phase in clocks and v1 in bytes; this
+            // board's flash is on a one-line SPI, eight clocks a byte. The
+            // field follows the length-prefixed array and phase, stream,
+            // status number, output byte, a u64 address and the address count.
+            let len = u64::from_le_bytes(old[..8].try_into().unwrap()) as usize;
+            old[8 + len + 4 + 8 + 1] /= 8;
+            (1, old)
         } else {
-            (version, data)
+            (version, data.to_vec())
         };
-        w.raw_chunk(info.path, class, version, data)
+        w.raw_chunk(info.path, class, version, &data)
             .expect("one chunk per path");
     }
     w.to_vec().expect("a snapshot with an older flash in it")
@@ -104,7 +122,14 @@ fn the_v1_tail_is_the_shifter_at_rest() {
     let mut machine = boot();
     machine.run_for(SPAN).expect("it runs");
     let (version, chunk) = flash_chunk(&machine.save().expect("it snapshots"));
-    assert_eq!(version, 2, "this build ships flash.spinor v2");
+    assert_eq!(version, 3, "this build ships flash.spinor v3");
+    let (rest, v3) = chunk.split_at(chunk.len() - V3_BYTES);
+    assert_eq!(
+        v3, V3_FACTORY,
+        "a W25Q never moves the N25Q registers off their factory values, and \
+         this board's demo never stops inside a fast read"
+    );
+    let chunk = rest;
     assert_eq!(
         &chunk[chunk.len() - SHIFTER_BYTES..],
         &[0u8; SHIFTER_BYTES],
@@ -126,12 +151,12 @@ fn a_v1_save_state_loads_and_the_board_runs_on() {
     // migration table without being asked. Nothing here registers anything.
     restored
         .load(&old)
-        .expect("a v1 save state loads into a v2 build");
+        .expect("a v1 save state loads into a v3 build");
 
     // Re-saving is the weak check, and it is still worth making: the migrated
     // machine must be at *this* build's version and describe the same state.
     let again = restored.save().expect("and snapshots again");
-    assert_eq!(flash_chunk(&again).0, 2, "restored at the current version");
+    assert_eq!(flash_chunk(&again).0, 3, "restored at the current version");
     assert_eq!(
         again, current,
         "the migrated board re-saves what it restored"
@@ -192,7 +217,7 @@ fn a_snapshot_from_a_newer_build_is_refused_rather_than_guessed_at() {
 
     let e = boot()
         .load(&future)
-        .expect_err("a v3 chunk means nothing to a v2 build")
+        .expect_err("a v4 chunk means nothing to a v3 build")
         .to_string();
     assert!(e.contains("never downgraded"), "{e}");
 }

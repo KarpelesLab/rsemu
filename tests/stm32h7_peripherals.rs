@@ -259,6 +259,48 @@ fn quadspi_maps_its_flash_at_0x90000000() {
     }
 }
 
+#[test]
+fn quadspi_quad_and_dual_output_reads_wait_eight_dummy_clocks_of_a_w25q() {
+    // W25Q128JV §8.1.3: Fast Read Quad Output (6Bh) and Dual Output (3Bh)
+    // both have eight dummy clocks. QUADSPI clocks a dummy phase at the data
+    // phase's width (RM0433 §23.3.3, "determined by DMODE"), so DCYC = 8 is
+    // four bytes on four lines or two on two, and the part has to count the
+    // clocks, not the bytes, for the data to start where the driver expects.
+    for board in boards() {
+        let image: Vec<u8> = (0..4096u32).map(|i| (i * 11 + 1) as u8).collect();
+        let mut m = boot_media(board, &nor_on("qspi"), &[("nor", image.clone())]);
+        run_us(&mut m, 10);
+        set(&m, RCC_AHB3ENR, 1 << 14); // QSPIEN
+        wr(&m, QUADSPI + 0x04, 19 << 16); // DCR.FSIZE: 2^20 bytes
+        wr(&m, QUADSPI, 1); // CR.EN
+        for (op, dmode) in [(0x6bu64, 0b11u64), (0x3b, 0b10)] {
+            // Memory-mapped, single-line instruction and 24-bit address,
+            // eight dummy cycles, data on DMODE's lines.
+            wr(&m, QUADSPI, 1 | (1 << 1)); // CR.ABORT, out of the last mode
+            wr(
+                &m,
+                QUADSPI + 0x14,
+                (0b11 << 26)
+                    | (dmode << 24)
+                    | (8 << 18)
+                    | (0b10 << 12)
+                    | (0b01 << 10)
+                    | (0b01 << 8)
+                    | op,
+            );
+            for offset in [0u64, 0x40, 0x7fc] {
+                let at = offset as usize;
+                let want = u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
+                assert_eq!(
+                    rd(&m, QSPI_WINDOW + offset),
+                    u64::from(want),
+                    "{board}: {op:02x}h at {offset:#x}"
+                );
+            }
+        }
+    }
+}
+
 const RCC_AHB1ENR: u64 = RCC + 0xd8;
 const ADC1: u64 = 0x4002_2000;
 const OTG1: u64 = 0x4004_0000;
