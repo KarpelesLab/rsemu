@@ -145,6 +145,7 @@ features! {
     "dev-fdt",
     "dev-flash-cfi",
     "dev-sd-card",
+    "dev-emmc",
     "dev-keypad-matrix",
     "dev-stm32-sdmmc",
     "dev-stm32-sdio",

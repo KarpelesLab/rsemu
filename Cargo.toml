@@ -262,6 +262,7 @@ full = [
     "dev-fdt",
     "dev-flash-cfi",
     "dev-sd-card",
+    "dev-emmc",
     "dev-keypad-matrix",
     "dev-stm32-sdmmc",
     "dev-stm32-sdio",
@@ -2144,6 +2145,18 @@ dev-flash-cfi = ["dev-medium"]
 # machine runs, through the same seam every other drive uses.
 dev-sd-card = ["dev-medium"]
 
+# An eMMC (src/dev/sd/emmc.rs), `mmc.emmc`: the SD card model's protocol with
+# the MMC differences JEDEC JESD84-B51 draws -- CMD1 SEND_OP_COND with the
+# sector-mode OCR, the host-given RCA of CMD3, CMD8 SEND_EXT_CSD and CMD6
+# SWITCH over the EXT_CSD modes segment (bus width, HS timing, partition
+# config), the MMC CID and CSD, and the boot and RPMB partitions
+# PARTITION_ACCESS selects (RPMB's authenticated frames are not modelled).
+# Multi-block transfers and CMD23 are the card model's. The user area comes
+# from a media slot (`--media emmc=`) or a run's drive; the partitions and
+# the EXT_CSD modes are in the snapshot. Soldered: it sits in its named slot
+# with no card detect. `no_std + alloc`, no `unsafe`, no dependencies.
+dev-emmc = ["dev-sd-card"]
+
 # A GPIO matrix keypad (src/dev/keypad.rs): R row conductors, C column
 # conductors, and a switch contact at each crossing that -- while it is held --
 # shorts its row net to its column net. That is the whole part; a keypad matrix
@@ -3780,8 +3793,9 @@ machine-stm32h753 = ["machine-stm32h743", "dev-stm32-cryp", "dev-stm32-hash"]
 # with `cores = 2`), PWR's SMPS supply configuration and `CPU2CR` (`st.pwr`
 # with `smps = true`), and the flash's BOOT7/BOOT4 option bytes with `BCM4`/
 # `BCM7` (`st.flash-h7` with `cores = 2`); a Goodix GT911 on I2C1 at 0x5D, the
-# OneKey Pro's touch controller; the HSE crystal as `-p hse=` (25 MHz by
-# default). The Cortex-M4 is not modelled: the
+# OneKey Pro's touch controller; an eMMC on SDMMC1, as the OneKey Pro has;
+# the HSE crystal as `-p hse=` (25 MHz by default). The Cortex-M4 is not
+# modelled: the
 # option bytes have `BCM4` clear, so it is held until the M7 sets
 # `RCC_GCR.BOOT_C2`, and that is stored. Written from ST RM0399 Rev 5 and
 # the CMSIS stm32h747xx.h (Apache-2.0). Adds no dependencies.
@@ -3792,6 +3806,8 @@ machine-stm32h747 = [
     "dev-stm32-hsem",
     # The OneKey Pro's touch controller, on I2C1 at 0x5D.
     "dev-gt911",
+    # The OneKey Pro's eMMC, on SDMMC1.
+    "dev-emmc",
 ]
 
 # The STM32H757 board (machines/stm32h757.machine): the H747 board's part

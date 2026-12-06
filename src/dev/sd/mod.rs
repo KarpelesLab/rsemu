@@ -26,6 +26,9 @@
 //! transport. Section references are on the items they justify.
 
 pub mod card;
+#[cfg(feature = "dev-emmc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-emmc")))]
+pub mod emmc;
 
 pub use card::{BusMode, CardDevice, Data, Identity, IdentityText, Phase, Reply, SdCard};
 
@@ -194,7 +197,10 @@ pub mod slots {
 ///
 /// [`crate::Error::Config`] if something already claimed one of the names.
 pub fn register(registry: &mut crate::core::Registry) -> crate::core::error::Result<()> {
-    card::register(registry)
+    card::register(registry)?;
+    #[cfg(feature = "dev-emmc")]
+    emmc::register(registry)?;
+    Ok(())
 }
 
 /// Bind every `sd` class into the machine graph.
@@ -203,11 +209,18 @@ pub fn register(registry: &mut crate::core::Registry) -> crate::core::error::Res
 ///
 /// [`crate::Error::Config`] if a class is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> crate::core::error::Result<()> {
-    card::bind(bindings)
+    card::bind(bindings)?;
+    #[cfg(feature = "dev-emmc")]
+    emmc::bind(bindings)?;
+    Ok(())
 }
 
 /// What the validator should know about the `sd` classes.
 #[must_use]
 pub fn schemas() -> alloc::vec::Vec<crate::machine::validate::ClassSchema> {
-    alloc::vec![card::schema()]
+    alloc::vec![
+        card::schema(),
+        #[cfg(feature = "dev-emmc")]
+        emmc::schema(),
+    ]
 }

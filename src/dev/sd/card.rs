@@ -74,6 +74,17 @@
 //!   (the card status), §4.10.2 (the SD status), §5.1 (`OCR`), §5.2 (`CID`),
 //!   §5.3.2 and §5.3.3 (`CSD` versions 1.0 and 2.0), and §5.6 (`SCR`).
 //!
+//! # eMMC
+//!
+//! An eMMC is the same protocol's other branch (JEDEC JESD84-B51), and the
+//! `mmc.emmc` class ([`super::emmc`]) is this card with an `MmcParts`: the
+//! CID and CSD in their MMC layouts, `CMD1` instead of `ACMD41`, `CMD3`
+//! taking the address the host gives rather than publishing one, `CMD8`
+//! sending the 512-byte `EXT_CSD`, `CMD6` writing a byte of it, and the
+//! partitions `PARTITION_CONFIG` selects. Everything else — the state
+//! machine, the transfers, `CMD23`, the status — is this file's, shared.
+//! [`super::emmc`] has the account and its sources.
+//!
 //! No emulator source of any licence was consulted, and none of this came from
 //! an operating system's MMC subsystem.
 
@@ -149,8 +160,22 @@ pub const CARD_IS_LOCKED: u32 = 1 << 25;
 /// `LOCK_UNLOCK_FAILED`: a `CMD42` password or sequence was wrong.
 pub const LOCK_UNLOCK_FAILED: u32 = 1 << 24;
 
+/// `SWITCH_ERROR`, an eMMC's: the last `CMD6` was refused (JESD84-B51
+/// §6.13, card status bit 7).
+pub const SWITCH_ERROR: u32 = 1 << 7;
+
 /// Where the state machine's position sits in the card status.
 const STATE_SHIFT: u32 = 9;
+
+/// How many bytes of an eMMC's `EXT_CSD` are its modes segment, the part
+/// `CMD6` may write (JESD84-B51 §7.4: bytes 0-191; 192-511 are properties).
+pub(crate) const EXT_MODES: usize = 192;
+/// `EXT_CSD[179]`, `PARTITION_CONFIG`; bits 2:0 are `PARTITION_ACCESS`.
+pub(crate) const EXT_PARTITION_CONFIG: usize = 179;
+/// `EXT_CSD[183]`, `BUS_WIDTH`.
+pub(crate) const EXT_BUS_WIDTH: usize = 183;
+/// `EXT_CSD[185]`, `HS_TIMING`.
+pub(crate) const EXT_HS_TIMING: usize = 185;
 
 /// The error bits that are cleared once they have been reported, which is
 /// every one this model raises. §4.10.1's "clear condition" column calls them
@@ -398,6 +423,9 @@ struct Transfer {
     buf: Vec<u8>,
     /// A `CMD42` data block rather than a write to the array.
     lock_unlock: bool,
+    /// An eMMC's partition the transfer moves: 0 the user area, 1 and 2 the
+    /// boot partitions, 3 RPMB. Always 0 on an SD card.
+    part: u8,
 }
 
 impl Transfer {
@@ -413,6 +441,7 @@ impl Transfer {
             left: None,
             buf: Vec::new(),
             lock_unlock: false,
+            part: 0,
         }
     }
 }
@@ -453,6 +482,9 @@ struct Volatile {
     password: Vec<u8>,
     /// Whether the card is locked.
     locked: bool,
+    /// An eMMC's `EXT_CSD` modes segment, bytes 0-191: what `CMD6` writes.
+    /// All zero, and unused, on an SD card.
+    ext: [u8; EXT_MODES],
 }
 
 impl Volatile {
@@ -462,6 +494,7 @@ impl Volatile {
         let mut v = Volatile::power_on(self.next_rca);
         v.password = self.password.clone();
         v.locked = self.locked;
+        v.ext = Self::ext_after_reset(&self.ext);
         v
     }
 
@@ -471,7 +504,21 @@ impl Volatile {
         let mut v = Volatile::power_on(first_rca);
         v.password = self.password.clone();
         v.locked = !self.password.is_empty();
+        v.ext = Self::ext_after_reset(&self.ext);
         v
+    }
+
+    /// An eMMC's modes segment after `CMD0` or a power cycle: the bus width,
+    /// the timing interface and the partition being accessed go back to the
+    /// user area at one bit and backwards-compatible timing; the
+    /// non-volatile fields — `PARTITION_CONFIG`'s boot bits among them —
+    /// stay (JESD84-B51 §7.4, the "R/W/E" and "R/W/E_P" fields).
+    fn ext_after_reset(ext: &[u8; EXT_MODES]) -> [u8; EXT_MODES] {
+        let mut out = *ext;
+        out[EXT_BUS_WIDTH] = 0;
+        out[EXT_HS_TIMING] = 0;
+        out[EXT_PARTITION_CONFIG] &= !0x07;
+        out
     }
 
     fn power_on(next_rca: u16) -> Volatile {
@@ -490,6 +537,7 @@ impl Volatile {
             transfer: None,
             password: Vec::new(),
             locked: false,
+            ext: [0; EXT_MODES],
         }
     }
 }
@@ -640,7 +688,24 @@ impl Backing {
     }
 }
 
-/// An SD memory card.
+/// What only an eMMC has: its boot and RPMB partitions and its `EXT_CSD`.
+///
+/// The partitions are arrays of their own beside the user area, which is the
+/// card's ordinary backing. The `EXT_CSD` here is the whole 512 bytes as the
+/// card leaves the factory; the modes segment a host changes lives in the
+/// card's volatile state.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "dev-emmc"), allow(dead_code))]
+pub(crate) struct MmcParts {
+    /// `BOOT1` and `BOOT2`.
+    pub(crate) boot: [Arc<RamStore>; 2],
+    /// The replay-protected memory block's array.
+    pub(crate) rpmb: Arc<RamStore>,
+    /// The `EXT_CSD`, factory values.
+    pub(crate) ext_csd: [u8; 512],
+}
+
+/// An SD memory card — or, with `MmcParts`, an eMMC.
 ///
 /// Construct it with [`SdCard::new`] from machine-description properties, or
 /// with [`SdCard::with_identity`] directly.
@@ -651,6 +716,8 @@ pub struct SdCard {
     state: Mutex<Volatile>,
     /// The first address `CMD3` publishes, so a reset is reproducible.
     first_rca: u16,
+    /// An eMMC's own parts; `None` for an SD card.
+    mmc: Option<MmcParts>,
 }
 
 impl fmt::Debug for SdCard {
@@ -782,6 +849,7 @@ impl SdCard {
             media,
             state: Mutex::with_rank(LockRank::DEVICE, Volatile::power_on(first_rca)),
             first_rca,
+            mmc: None,
         })
     }
 
@@ -813,7 +881,47 @@ impl SdCard {
             media: Backing::Drive(medium),
             state: Mutex::with_rank(LockRank::DEVICE, Volatile::power_on(first_rca)),
             first_rca,
+            mmc: None,
         })
+    }
+
+    /// An eMMC: `id` with the MMC CID and CSD, the user area in host memory
+    /// or on `medium`, and `parts`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SdCard::with_identity`] and [`SdCard::with_medium`].
+    #[cfg_attr(not(feature = "dev-emmc"), allow(dead_code))]
+    pub(crate) fn emmc(
+        id: Identity,
+        medium: Option<Arc<dyn Medium>>,
+        parts: MmcParts,
+    ) -> Result<SdCard> {
+        let mut card = match medium {
+            Some(m) => SdCard::with_medium(id, BusMode::Sd, 1, m)?,
+            None => SdCard::with_identity(id, BusMode::Sd, 1)?,
+        };
+        let mut modes = [0u8; EXT_MODES];
+        modes.copy_from_slice(&parts.ext_csd[..EXT_MODES]);
+        card.state.get_mut().ext = modes;
+        card.mmc = Some(parts);
+        Ok(card)
+    }
+
+    /// Whether this is an eMMC rather than an SD card.
+    #[must_use]
+    pub fn is_mmc(&self) -> bool {
+        self.mmc.is_some()
+    }
+
+    /// The `EXT_CSD` as `CMD8` would send it now, or `None` on an SD card.
+    /// Has no side effect.
+    #[must_use]
+    pub fn ext_csd(&self) -> Option<[u8; 512]> {
+        let parts = self.mmc.as_ref()?;
+        let mut out = parts.ext_csd;
+        out[..EXT_MODES].copy_from_slice(&self.state.lock().ext);
+        Some(out)
     }
 
     /// The card's fixed identity: capacity, addressing, CID, CSD and SCR.
@@ -842,10 +950,20 @@ impl SdCard {
         self.state.lock().rca
     }
 
-    /// The data bus width `ACMD6` selected: 1 or 4.
+    /// The data bus width `ACMD6` selected: 1 or 4 — or on an eMMC, the one
+    /// `EXT_CSD[183]` selects: 1, 4 or 8.
     #[must_use]
     pub fn bus_width(&self) -> u8 {
-        self.state.lock().bus_width
+        let state = self.state.lock();
+        if self.mmc.is_some() {
+            match state.ext[EXT_BUS_WIDTH] & 0x0f {
+                1 | 5 => 4,
+                2 | 6 => 8,
+                _ => 1,
+            }
+        } else {
+            state.bus_width
+        }
     }
 
     /// The card status **without** clearing anything.
@@ -980,6 +1098,9 @@ impl SdCard {
         }
         let app = state.app_cmd;
         state.app_cmd = false;
+        if self.mmc.is_some() {
+            return self.mmc_command(&mut state, index, arg);
+        }
         if app {
             self.app_command(&mut state, index, arg)
         } else {
@@ -1012,8 +1133,7 @@ impl SdCard {
                     true
                 }
                 None => self
-                    .media
-                    .read_at(t.addr + u64::from(t.done), &mut dst[at..at + run])
+                    .part_read(t.part, t.addr + u64::from(t.done), &mut dst[at..at + run])
                     .is_ok(),
             };
             if !ok {
@@ -1055,6 +1175,7 @@ impl SdCard {
             at += run;
             if t.buf.len() as u32 == t.len {
                 let addr = t.addr;
+                let part = t.part;
                 let lock_unlock = t.lock_unlock;
                 let block = core::mem::take(&mut t.buf);
                 t.done = t.len;
@@ -1064,7 +1185,7 @@ impl SdCard {
                     state.phase = Phase::Transfer;
                     return Data::Moved;
                 }
-                if !self.program(&mut state, addr, &block) {
+                if !self.program(&mut state, part, addr, &block) {
                     return Data::Ended;
                 }
                 Self::settle_after_write(&mut state);
@@ -1127,6 +1248,7 @@ impl SdCard {
                     left: None,
                     buf: Vec::new(),
                     lock_unlock: true,
+                    part: 0,
                 });
                 state.phase = Phase::ReceiveData;
                 Reply::Short {
@@ -1486,7 +1608,14 @@ impl SdCard {
         if !to_host && !self.id.high_capacity && u64::from(state.block_len) != BLOCK {
             return refuse(state, BLOCK_LEN_ERROR);
         }
-        if addr >= self.id.capacity || addr + u64::from(len) > self.id.capacity {
+        // An eMMC moves whichever partition `PARTITION_ACCESS` selects.
+        let part = if self.mmc.is_some() {
+            state.ext[EXT_PARTITION_CONFIG] & 0x07
+        } else {
+            0
+        };
+        let capacity = self.part_capacity(part);
+        if addr >= capacity || addr + u64::from(len) > capacity {
             return refuse(state, OUT_OF_RANGE);
         }
         // READ_BLK_MISALIGN and WRITE_BLK_MISALIGN are both clear, so a
@@ -1517,6 +1646,7 @@ impl SdCard {
             left,
             buf: Vec::new(),
             lock_unlock: false,
+            part,
         });
         state.phase = if to_host {
             Phase::SendingData
@@ -1582,7 +1712,7 @@ impl SdCard {
     }
 
     /// Program one whole block. Returns whether the transfer may continue.
-    fn program(&self, state: &mut Volatile, addr: u64, block: &[u8]) -> bool {
+    fn program(&self, state: &mut Volatile, part: u8, addr: u64, block: &[u8]) -> bool {
         let fail = |state: &mut Volatile, bit: u32| {
             state.sticky |= bit;
             state.transfer = None;
@@ -1592,10 +1722,38 @@ impl SdCard {
         if self.id.read_only {
             return fail(state, WP_VIOLATION);
         }
-        if self.media.write_at(addr, block).is_err() {
+        if self.part_write(part, addr, block).is_err() {
             return fail(state, OUT_OF_RANGE);
         }
         true
+    }
+
+    /// Read from partition `part`'s array: the user area, or one of an
+    /// eMMC's own.
+    fn part_read(&self, part: u8, offset: u64, dst: &mut [u8]) -> crate::core::space::MemResult {
+        match (part, &self.mmc) {
+            (1 | 2, Some(mmc)) => mmc.boot[usize::from(part - 1)].read_at(offset, dst),
+            (3, Some(mmc)) => mmc.rpmb.read_at(offset, dst),
+            _ => self.media.read_at(offset, dst),
+        }
+    }
+
+    /// Write to partition `part`'s array.
+    fn part_write(&self, part: u8, offset: u64, src: &[u8]) -> crate::core::space::MemResult {
+        match (part, &self.mmc) {
+            (1 | 2, Some(mmc)) => mmc.boot[usize::from(part - 1)].write_at(offset, src),
+            (3, Some(mmc)) => mmc.rpmb.write_at(offset, src),
+            _ => self.media.write_at(offset, src),
+        }
+    }
+
+    /// How many bytes partition `part` holds.
+    fn part_capacity(&self, part: u8) -> u64 {
+        match (part, &self.mmc) {
+            (1 | 2, Some(mmc)) => mmc.boot[usize::from(part - 1)].len(),
+            (3, Some(mmc)) => mmc.rpmb.len(),
+            _ => self.id.capacity,
+        }
     }
 
     /// Carry out a `CMD42` data block (§4.3.7): byte 0 holds the `ERASE`,
@@ -1718,7 +1876,7 @@ impl SdCard {
     /// clears.
     fn take_status(state: &mut Volatile) -> u32 {
         let status = Self::status_of(state);
-        state.sticky &= !CLEAR_ON_READ;
+        state.sticky &= !(CLEAR_ON_READ | SWITCH_ERROR);
         status
     }
 
@@ -1792,9 +1950,259 @@ impl SdCard {
         out
     }
 
+    // -- the eMMC command set (JESD84-B51 §6.10.4, Table 49 onwards) --------
+
+    /// One command to an eMMC: the ones whose meaning differs from an SD
+    /// card's, and the shared ones handed to [`Self::basic_command`].
+    fn mmc_command(&self, state: &mut Volatile, index: u8, arg: u32) -> Reply {
+        /// `SEND_OP_COND`.
+        const SEND_OP_COND: u8 = 1;
+        /// `SET_RELATIVE_ADDR`: the host gives the address.
+        const SET_RELATIVE_ADDR: u8 = 3;
+        /// `SWITCH`: write one byte of the `EXT_CSD` modes segment.
+        const SWITCH: u8 = 6;
+        /// `SEND_EXT_CSD`.
+        const SEND_EXT_CSD: u8 = 8;
+        match index {
+            cmd::GO_IDLE_STATE => {
+                // 0 is GO_IDLE_STATE, 0xF0F0F0F0 GO_PRE_IDLE_STATE and
+                // 0xFFFFFFFA BOOT_INITIATION (§6.4); boot operation is not
+                // modelled, so each is a reset to idle.
+                *state = state.go_idle();
+                Reply::None
+            }
+            SEND_OP_COND => {
+                if !matches!(state.phase, Phase::Idle | Phase::Ready) {
+                    return Reply::None;
+                }
+                // A zero voltage window asks without starting (§6.4.2); a
+                // window the card does not share leaves it inactive (§6.4.3).
+                let window = arg & 0x00ff_8080;
+                let ready = window != 0;
+                if ready && window & self.mmc_ocr(false) == 0 {
+                    state.phase = Phase::Inactive;
+                    return Reply::None;
+                }
+                if ready {
+                    // Ready on the first poll, as an SD card's ACMD41 is.
+                    state.phase = Phase::Ready;
+                }
+                Reply::Short {
+                    index: 0x3f,
+                    value: self.mmc_ocr(ready),
+                    busy: false,
+                }
+            }
+            SET_RELATIVE_ADDR => {
+                if state.phase != Phase::Identification {
+                    return self.mmc_illegal(state);
+                }
+                // The address is taken as written — 0 included, which the
+                // standard reserves (§6.4.4) and which a host sends when it
+                // drives an eMMC with an SD card's CMD3 (argument 0, the R6
+                // parsed for an address). The card then answers to 0, by the
+                // same address match that makes every other RCA its own.
+                let rca = (arg >> 16) as u16;
+                let value = Self::take_status(state);
+                state.rca = rca;
+                state.phase = Phase::Standby;
+                Reply::Short {
+                    index,
+                    value,
+                    busy: false,
+                }
+            }
+            SWITCH => {
+                if state.phase != Phase::Transfer {
+                    return self.mmc_illegal(state);
+                }
+                let value = Self::take_status(state);
+                if !Self::mmc_switch(state, arg) {
+                    state.sticky |= SWITCH_ERROR;
+                }
+                Reply::Short {
+                    index,
+                    value,
+                    busy: true,
+                }
+            }
+            SEND_EXT_CSD => {
+                if state.phase != Phase::Transfer {
+                    return self.mmc_illegal(state);
+                }
+                let Some(parts) = &self.mmc else {
+                    return Reply::None;
+                };
+                let mut payload = parts.ext_csd.to_vec();
+                payload[..EXT_MODES].copy_from_slice(&state.ext);
+                let value = Self::take_status(state);
+                state.transfer = Some(Transfer::payload(payload));
+                state.phase = Phase::SendingData;
+                Reply::Short {
+                    index,
+                    value,
+                    busy: false,
+                }
+            }
+            // An SD card's application commands, `SEND_IF_COND` and
+            // `SEND_RELATIVE_ADDR`'s SD meaning have no eMMC counterpart.
+            cmd::APP_CMD => self.mmc_illegal(state),
+            cmd::SELECT_CARD => {
+                // By address match alone: a card whose RCA is 0 is selected
+                // by CMD7 to 0, which otherwise deselects every card.
+                if (arg >> 16) as u16 != state.rca || state.phase == Phase::Idle {
+                    if matches!(state.phase, Phase::Transfer | Phase::Programming) {
+                        state.phase = Phase::Standby;
+                    }
+                    return Reply::None;
+                }
+                let value = Self::take_status(state);
+                if state.phase == Phase::Standby {
+                    state.phase = Phase::Transfer;
+                }
+                Reply::Short {
+                    index,
+                    value,
+                    busy: true,
+                }
+            }
+            cmd::SEND_STATUS => {
+                if (arg >> 16) as u16 != state.rca
+                    || matches!(
+                        state.phase,
+                        Phase::Idle | Phase::Ready | Phase::Identification
+                    )
+                {
+                    return Reply::None;
+                }
+                Reply::Short {
+                    index,
+                    value: Self::take_status(state),
+                    busy: false,
+                }
+            }
+            _ => self.basic_command(state, index, arg),
+        }
+    }
+
+    /// A command an eMMC refuses in its state: no response, and
+    /// `ILLEGAL_COMMAND` in the next status (§6.13).
+    fn mmc_illegal(&self, state: &mut Volatile) -> Reply {
+        state.sticky |= ILLEGAL_COMMAND;
+        Reply::None
+    }
+
+    /// An eMMC's OCR (§7.1, Table 54): the 2.7-3.6 V window and the 1.70-1.95 V
+    /// bit, the access mode in bits 30:29 — `10b` sector, `00b` byte — and
+    /// bit 31 once power-up has finished.
+    fn mmc_ocr(&self, ready: bool) -> u32 {
+        let mut ocr = 0x00ff_8080;
+        if self.id.high_capacity {
+            ocr |= 0b10 << 29;
+        }
+        if ready {
+            ocr |= 1 << 31;
+        }
+        ocr
+    }
+
+    /// Carry out a `CMD6` (§6.6.1): `ACCESS[25:24]` — `01b` set bits, `10b`
+    /// clear bits, `11b` write the byte; `00b` would change the command set,
+    /// which there is one of — `INDEX[23:16]` and `VALUE[15:8]`. Only the
+    /// modes segment's writable bytes take a write, and of them the fields
+    /// the model acts on check their values: `BUS_WIDTH` (0, 1, 2, or 5 and 6 for DDR),
+    /// `HS_TIMING` (0 or 1: the device type offers high speed and nothing
+    /// faster) and `PARTITION_ACCESS` (the user area, two boot partitions and
+    /// RPMB; no general-purpose ones). Returns whether it was taken.
+    fn mmc_switch(state: &mut Volatile, arg: u32) -> bool {
+        let access = (arg >> 24) & 0b11;
+        let index = ((arg >> 16) & 0xff) as usize;
+        let value = ((arg >> 8) & 0xff) as u8;
+        if access == 0 || index >= EXT_MODES {
+            return false;
+        }
+        let old = state.ext[index];
+        let new = match access {
+            0b01 => old | value,
+            0b10 => old & !value,
+            _ => value,
+        };
+        let ok = match index {
+            EXT_BUS_WIDTH => matches!(new, 0 | 1 | 2 | 5 | 6),
+            EXT_HS_TIMING => matches!(new & 0x0f, 0 | 1),
+            EXT_PARTITION_CONFIG => new & 0x07 <= 3,
+            // FLUSH_CACHE, CACHE_CTRL, POWER_OFF_NOTIFICATION, HPI_MGMT,
+            // RST_n_FUNCTION, BKOPS_EN, BKOPS_START, WR_REL_SET, USER_WP,
+            // BOOT_WP, ERASE_GROUP_DEF, BOOT_BUS_CONDITIONS, POWER_CLASS:
+            // stored. Every other byte of the segment is read-only (§7.4).
+            32 | 33 | 34 | 161 | 162 | 163 | 164 | 167 | 171 | 173 | 175 | 177 | 187 => true,
+            _ => false,
+        };
+        if ok {
+            state.ext[index] = new;
+        }
+        ok
+    }
+
+    /// An eMMC's own snapshot state, after the card's: the modes segment,
+    /// the partition an in-flight transfer moves, and the boot and RPMB
+    /// arrays.
+    #[cfg_attr(not(feature = "dev-emmc"), allow(dead_code))]
+    pub(crate) fn save_mmc(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        let Some(parts) = &self.mmc else {
+            return Ok(());
+        };
+        {
+            let state = self.state.lock();
+            w.write_all(&state.ext)?;
+            w.write_u8(state.transfer.as_ref().map_or(0, |t| t.part))?;
+        }
+        for store in parts.boot.iter().chain(core::iter::once(&parts.rpmb)) {
+            let mut bytes = alloc::vec![0u8; store.len() as usize];
+            let _ = store.read_at(0, &mut bytes);
+            w.write_bytes(&bytes)?;
+        }
+        Ok(())
+    }
+
+    /// The other half of [`Self::save_mmc`].
+    #[cfg_attr(not(feature = "dev-emmc"), allow(dead_code))]
+    pub(crate) fn load_mmc(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        let Some(parts) = &self.mmc else {
+            return Ok(());
+        };
+        let mut ext = [0u8; EXT_MODES];
+        ext.copy_from_slice(r.take(EXT_MODES)?);
+        let part = r.read_u8()?;
+        if part > 3 {
+            return Err(Error::State(format!(
+                "{part} is not a partition this eMMC has"
+            )));
+        }
+        for store in parts.boot.iter().chain(core::iter::once(&parts.rpmb)) {
+            let bytes = r.read_bytes()?;
+            if bytes.len() as u64 != store.len() {
+                return Err(Error::State(format!(
+                    "the snapshot holds an eMMC partition of {} byte(s), this one holds {}",
+                    bytes.len(),
+                    store.len()
+                )));
+            }
+            store
+                .write_at(0, bytes)
+                .map_err(|_| Error::State(String::from("the eMMC refused the snapshot")))?;
+        }
+        let mut state = self.state.lock();
+        state.ext = ext;
+        if let Some(t) = state.transfer.as_mut() {
+            t.part = part;
+        }
+        Ok(())
+    }
+
     // -- snapshots ---------------------------------------------------------
 
-    fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+    pub(crate) fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         // The array, exactly as `dev-flash-cfi` saves its own: a card's
         // contents are guest-visible state, and a snapshot that restored to
         // different bytes would be a snapshot of a different machine.
@@ -1848,7 +2256,7 @@ impl SdCard {
         w.write_bool(state.locked)
     }
 
-    fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+    pub(crate) fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         let bytes: &[u8] = r.read_bytes()?;
         let by_reference = bytes.is_empty() && self.media.is_drive();
         if !by_reference && bytes.len() as u64 != self.id.capacity {
@@ -1903,6 +2311,7 @@ impl SdCard {
                 left,
                 buf,
                 lock_unlock,
+                part: 0,
             })
         } else {
             None
@@ -1924,6 +2333,9 @@ impl SdCard {
                 "{bus_width} is not an SD data bus width"
             )));
         }
+        // The eMMC modes segment is not in this encoding (`emmc` saves it
+        // after); what a loaded card held stays until that overwrites it.
+        let ext = self.state.lock().ext;
         *self.state.lock() = Volatile {
             phase,
             rca,
@@ -1939,6 +2351,7 @@ impl SdCard {
             transfer,
             password,
             locked,
+            ext,
         };
         Ok(())
     }
