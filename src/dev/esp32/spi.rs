@@ -285,6 +285,10 @@ const fn map(layout: Layout) -> Map {
     }
 }
 
+/// `SPI_CTRL` / `SPI_MEM_CTRL`: the read mode, at the same offset on both
+/// parts' flash controllers.
+const CTRL: u32 = 0x08;
+
 // The ESP32 SPI DMA registers and interrupt bits.
 const DMA_OUT_LINK: u32 = 0x104;
 const DMA_IN_LINK: u32 = 0x108;
@@ -569,7 +573,23 @@ impl Shared {
         }
         if user & (1 << 29) != 0 {
             let cycles = (user1 & m.dummy_mask) + 1;
-            tx.extend(core::iter::repeat_n(0u8, (cycles / 8) as usize));
+            // A flash controller's dummy phase runs as wide as its read
+            // mode: CTRL's FREAD_QIO (bit 24) or FREAD_DIO (bit 23) put the
+            // address, the mode bits and the dummy cycles on four or two
+            // lines (ESP-IDF's `spi_mem_reg.h` and `spi_reg.h`), so the six
+            // cycles ESP-IDF gives a quad I/O read (`EBh`) are the mode
+            // byte and two dummy bytes a quad part expects.
+            let ctrl = s.reg(CTRL);
+            let lines = if !m.flash_cmds {
+                1
+            } else if ctrl & (1 << 24) != 0 {
+                4
+            } else if ctrl & (1 << 23) != 0 {
+                2
+            } else {
+                1
+            };
+            tx.extend(core::iter::repeat_n(0u8, (cycles * lines / 8) as usize));
         }
         let duplex = user & 1 != 0;
         let mosi_bits = if user & (1 << 27) != 0 {
@@ -807,7 +827,12 @@ impl Block for Regs {
             }
             let mut kept = v & !usr & !(1 << 23);
             if m.flash_cmds {
-                kept &= !0xfff8_0000;
+                // The command bits, and bit 17 with them: the S3's
+                // SPI_MEM_FLASH_PE, set with SPI_MEM_USR for a user-mode
+                // program or erase and "cleared once the operation done"
+                // (ESP-IDF's `spi_mem_reg.h`), the ESP32's FLASH_PER
+                // likewise; ESP-IDF waits for the whole register to read 0.
+                kept &= !0xfffa_0000;
             }
             st.set(0, kept);
             *sh.state.lock() = st;
@@ -1142,6 +1167,10 @@ mod tests {
         w(&s, 0, 1 << 27);
         assert_eq!(s.peek(0x2c) & 0xff, u32::from(*rec.next.lock()));
         assert_eq!(s.peek(0), 0);
+        // A user-mode program or erase sets SPI_MEM_FLASH_PE (bit 17) with
+        // SPI_MEM_USR, and ESP-IDF waits for the whole register to clear.
+        w(&s, 0, (1 << 18) | (1 << 17));
+        assert_eq!(s.peek(0), 0, "SPI_MEM_FLASH_PE clears with SPI_MEM_USR");
     }
 
     #[test]
