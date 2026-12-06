@@ -39,12 +39,17 @@ cross-core interrupt, the release from reset) reaches it at the instruction
 that raised it, and two cores both awake run at most 1000 cycles apart.
 
 The S3's LX7 carries the **Processor Instruction Extensions** (PIE) as
-coprocessor 3 (`src/cpu/xtensa/pie.rs`; S3 TRM v1.8 chapter 1): the register
+coprocessor 3 (`src/cpu/xtensa/pie`; S3 TRM v1.8 chapter 1): the register
 file — `q0`–`q7`, `QACC_H`/`QACC_L`, `ACCX`, `SAR_BYTE`, `FFT_BIT_WIDTH`,
-`UA_STATE`, with their `RUR`/`WUR` user registers 0–18 — and the 50
-instructions that move data, which the toolchain's `memset` and `memcpy` and
-ESP-IDF's coprocessor-3 context switch run. The vector arithmetic (`VMULAS`,
-`VADDS`, the FFT family) is not decoded yet.
+`UA_STATE`, with their `RUR`/`WUR` user registers 0–18 — and all 220
+instructions: the loads, stores and moves the toolchain's `memset`/`memcpy`
+and ESP-IDF's coprocessor-3 context switch run, and the vector arithmetic
+(the `VADDS`/`VSUBS`/`VMUL`/`VMULAS` families, the FFT and complex-multiply
+instructions, compares, min/max, ReLU, zips), every encoding checked against
+the GNU assembler run as a tool; the manual's misprints are listed in the
+module's documentation. The four GPIO instructions keep their output port
+as a register: no board routes it to pins. Jade Plus's QR scanning (its
+camera feed and decoder) runs without the arithmetic.
 
 Both parts take data from the instruction bus (`0x4000_0000`–`0x5000_0000`)
 only as aligned words ("non-word-aligned access will cause a CPU exception",
@@ -247,9 +252,6 @@ of Jade's source is read.
   running Blockstream's firmware) is a register-file stand-in: its protocol
   is documented nowhere this project may read, so battery and charge
   readings are zeros.
-- PIE's vector arithmetic (`VMULAS`, `VADDS`, `VMUL`, the FFT family,
-  compares, min/max, zips): IllegalInstructionCause until decoded. Jade's
-  QR scanning may use it.
 - ROM functions outside what ESP-IDF's bootloader, `hello_world` and Jade's
   startup call: each reports itself by name when reached. The newlib stdio
   model drops a read stream's unread input on a flush rather than seeking
