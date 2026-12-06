@@ -26,8 +26,14 @@
 //! Detection is immediate: the majority-vote filter, the debouncer and the
 //! synchronous detection's latency of a few EIC clocks (Table 23-2) are not
 //! modelled, so `FILTEN`, `ASYNCH`, `DEBOUNCEN` and `DPRESCALER` are storage,
-//! and `PINSTATE` reads the pins as they are. The event outputs (`EVCTRL`)
-//! drive no event system.
+//! and `PINSTATE` reads the pins as they are.
+//!
+//! The event outputs `ev-extint0`…`ev-extint15` are the generators
+//! `EIC_EXTINTx` (§23.6.7): with `EVCTRL.EXTINTEOx` set and the EIC
+//! enabled, a line on an edge sense pulses its output on each edge `SENSE`
+//! selects, and a line on a level sense holds its output high while the
+//! level does — the event system's asynchronous path carries that level to
+//! its users.
 //!
 //! Each line is its own interrupt, `irq0`…`irq15`, as the NVIC table
 //! gives them (EIC_EXTINT_0 … 15, IRQ 12 to 27).
@@ -47,6 +53,15 @@ use crate::machine::validate::PortDir;
 
 const CLASS_NAME: &str = "samd51.eic";
 const STATE_VERSION: u32 = 1;
+
+/// The outputs: the NMI, then the event generators.
+const OUTPUTS: [&str; 17] = [
+    "nmi-out", "ev-extint0", "ev-extint1", "ev-extint2", "ev-extint3", "ev-extint4", "ev-extint5",
+    "ev-extint6", "ev-extint7", "ev-extint8", "ev-extint9", "ev-extint10", "ev-extint11",
+    "ev-extint12", "ev-extint13", "ev-extint14", "ev-extint15",
+];
+/// The first event output's line.
+const L_EV: u32 = 1;
 
 const SWRST: u32 = 1 << 0;
 const ENABLE: u32 = 1 << 1;
@@ -153,6 +168,22 @@ impl State {
         }
     }
 
+    /// The event outputs a level sense holds high, bit *n* for line *n*.
+    fn event_levels(&self) -> u32 {
+        if !self.enabled() {
+            return 0;
+        }
+        (0..16)
+            .filter(|&line| {
+                let now = self.pins >> line & 1 != 0;
+                let sense = self.sense(line);
+                self.evctrl >> line & 1 != 0
+                    && (sense == SENSE_HIGH || sense == SENSE_LOW)
+                    && State::fires(sense, now, now)
+            })
+            .fold(0, |m, line| m | 1 << line)
+    }
+
     /// Set the flags the lines' current levels hold for the level senses.
     fn levels(&mut self) {
         if self.enabled() {
@@ -176,6 +207,16 @@ impl State {
 #[derive(Debug)]
 pub struct Eic {
     state: Mutex<State>,
+}
+
+impl Eic {
+    /// Hold each event output at the level its level sense says; an edge
+    /// sense's output rests low between pulses.
+    fn drive_events(ctx: &mut Ctx<'_>, levels: u32) {
+        for line in 0..16 {
+            ctx.drive(L_EV + line, Level::from_bool(levels >> line & 1 != 0));
+        }
+    }
 }
 
 impl Peripheral for Eic {
@@ -242,9 +283,10 @@ impl Peripheral for Eic {
                 _ => {}
             });
             s.levels();
-            s.nmiflag
+            (s.nmiflag, s.event_levels())
         };
-        ctx.drive(0, Level::from_bool(nmi));
+        ctx.drive(0, Level::from_bool(nmi.0));
+        Eic::drive_events(ctx, nmi.1);
     }
 
     fn irq_lines(&self) -> &'static [&'static str] {
@@ -257,7 +299,7 @@ impl Peripheral for Eic {
     }
 
     fn outputs(&self) -> &[&'static str] {
-        &["nmi-out"]
+        &OUTPUTS
     }
 
     fn input(&self, port: &str) -> Option<u32> {
@@ -285,14 +327,24 @@ impl Peripheral for Eic {
                 }
             } else if s.enabled() && State::fires(s.sense(line), was, now) {
                 s.intflag |= bit;
+                let sense = s.sense(line);
+                if s.evctrl & bit != 0 && sense != SENSE_HIGH && sense != SENSE_LOW {
+                    ctx.pulse(L_EV + line);
+                }
             }
-            s.nmiflag
+            (s.nmiflag, s.event_levels())
         };
-        ctx.drive(0, Level::from_bool(nmi));
+        ctx.drive(0, Level::from_bool(nmi.0));
+        Eic::drive_events(ctx, nmi.1);
     }
 
     fn announce(&self, ctx: &mut Ctx<'_>) {
-        ctx.drive(0, Level::from_bool(self.state.lock().nmiflag));
+        let (nmi, events) = {
+            let s = self.state.lock();
+            (s.nmiflag, s.event_levels())
+        };
+        ctx.drive(0, Level::from_bool(nmi));
+        Eic::drive_events(ctx, events);
     }
 
     fn reset(&self, _kind: ResetKind) {
@@ -365,6 +417,7 @@ glue!(
         .port_bank(alloc::string::String::from("extint"), PortDir::In, 16)
         .port("nmi", PortDir::In)
         .port("nmi-out", PortDir::Out)
+        .port_bank(alloc::string::String::from("ev-extint"), PortDir::Out, 16)
 );
 
 #[cfg(test)]
@@ -377,6 +430,22 @@ mod tests {
 
     fn pin(e: &Block<Eic>, line: u32, high: bool) {
         e.shared().run(|p, ctx| p.set_input(ctx, line, Level::from_bool(high)));
+    }
+
+    #[test]
+    fn event_outputs_pulse_on_edges_and_follow_levels() {
+        let e = eic();
+        // EXTINT2 rising, EXTINT3 high level; both event outputs on.
+        e.poke(0x1c, SENSE_RISE << 8 | SENSE_HIGH << 12);
+        e.poke(0x08, 1 << 2 | 1 << 3);
+        e.poke_n(0x00, 1, ENABLE);
+        let drives = e.shared().run(|p, ctx| {
+            p.set_input(ctx, 2, Level::High);
+            p.set_input(ctx, 3, Level::High);
+            alloc::format!("{ctx:?}")
+        });
+        assert!(drives.contains("(3, High), (3, Low)"), "a pulse on ev-extint2: {drives}");
+        assert_eq!(e.peripheral().state.lock().event_levels(), 1 << 3);
     }
 
     #[test]

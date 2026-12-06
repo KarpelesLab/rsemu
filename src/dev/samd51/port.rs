@@ -23,9 +23,19 @@
 //! every pin whose input buffer is enabled (`PINCFG.INEN`), and zero for the
 //! rest (§32.6.1: "If … INEN is '0', the input value will not be sampled");
 //! `CTRL.SAMPLING`'s two-cycle synchroniser delay is not modelled. A pin
-//! handed to a peripheral (`PMUXEN`) is not driven by `OUT` — the peripheral
-//! signals are not routed through the pins here; a SERCOM, say, talks to its
-//! bus directly.
+//! handed to a peripheral (`PMUXEN`) is not driven by `OUT`.
+//!
+//! # Peripheral functions
+//!
+//! A peripheral output that reaches a pin through the multiplexer — a TC's
+//! or a TCC's `WO[x]` — is wired to an input named for the function and
+//! the pin: `fne_pa4` is function E on PA04 (`TC0/WO[0]`), `fnf_pa8`
+//! function F on PA08 (`TCC0/WO[0]`), `fna_pa0`…`fnn_pb31` in all. A pin
+//! with `PMUXEN` set and that function selected in `PMUXn` is high while
+//! its peripheral drives it high (or an outside driver or a pull holds it
+//! there); a pin on another function, or not multiplexed, ignores it. The
+//! pin table is the DFP's `pio/samd51j20a.h`. The serial blocks are not
+//! routed this way: a SERCOM talks to its bus directly.
 //!
 //! The one peripheral function that *is* routed is the EIC's, because
 //! firmware decides at run time which pin raises which external interrupt:
@@ -35,8 +45,12 @@
 //! and the NMI for PA08 (the I/O multiplexing table, as the DFP's
 //! `pio/samd51j20a.h` lists it). A board wires them to `samd51.eic`.
 //!
-//! The event inputs (`EVCTRL`) are storage: no event system user drives the
-//! pins. A J-package part has two groups; the `groups` property says how
+//! # Events (§32.6.4)
+//!
+//! The inputs `ev0`…`ev3` are the event users `PORT_EV0`…`3`. Each group's
+//! `EVCTRL` byte *k* — `PIDk` (4:0), `EVACTk` (6:5), `PORTEIk` (7) — says
+//! what event *k* does to one of its pins: `OUT` copies the event's level to
+//! the pin's `OUT` bit, and `SET`, `CLR` and `TGL` act on its rising edge. A J-package part has two groups; the `groups` property says how
 //! many are decoded.
 //!
 //! Sources: the DS section above; offsets from the SAMD51 DFP's
@@ -54,7 +68,7 @@ use crate::dev::samd51::periph::{self, Block, Ctx, Peripheral, merge};
 use crate::machine::validate::{PortDir, PropSchema};
 
 const CLASS_NAME: &str = "samd51.port";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// The most pin groups decoded.
 pub const MAX_GROUPS: usize = 2;
@@ -79,6 +93,14 @@ const OUTPUTS: [&str; 81] = [
 const EXTINT_LINE: u32 = 64;
 const NMI_LINE: u32 = 80;
 
+/// The peripheral functions, A to N.
+const FUNCTIONS: usize = 14;
+/// The input line of event *k*.
+const EV_INPUT: u32 = 64;
+/// The input line of function *f* on pin *n* of group *g*:
+/// `FN_INPUT + 64 f + 32 g + n`.
+const FN_INPUT: u32 = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Group {
     dir: u32,
@@ -89,6 +111,8 @@ struct Group {
     pincfg: [u8; 32],
     /// The levels driven onto the pins from outside.
     ext: u32,
+    /// The levels each peripheral function drives, by function.
+    func: [u32; FUNCTIONS],
 }
 
 impl Group {
@@ -100,6 +124,7 @@ impl Group {
         pmux: [0; 16],
         pincfg: [0; 32],
         ext: 0,
+        func: [0; FUNCTIONS],
     };
 
     /// Each pin's pad level.
@@ -108,7 +133,10 @@ impl Group {
         for pin in 0..32 {
             let bit = 1u32 << pin;
             let cfg = self.pincfg[pin];
-            let high = if self.dir & bit != 0 && cfg & PMUXEN == 0 {
+            let peripheral = cfg & PMUXEN != 0 && self.func[self.pmux(pin) as usize % FUNCTIONS] & bit != 0;
+            let high = if peripheral {
+                true
+            } else if self.dir & bit != 0 && cfg & PMUXEN == 0 {
                 self.out & bit != 0
             } else if self.ext & bit != 0 {
                 true
@@ -137,6 +165,8 @@ impl Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct State {
     groups: [Group; MAX_GROUPS],
+    /// The event inputs' levels.
+    ev_in: u32,
 }
 
 impl State {
@@ -313,6 +343,25 @@ impl Peripheral for Port {
     }
 
     fn input(&self, port: &str) -> Option<u32> {
+        if let Some(k) = crate::machine::validate::port_index(port, "ev", 4) {
+            return Some(EV_INPUT + k);
+        }
+        if let Some(rest) = port.strip_prefix("fn") {
+            let mut chars = rest.chars();
+            let f = u32::from(chars.next()?).checked_sub(u32::from('a'))?;
+            let rest = chars.as_str();
+            let (g, pin) = if let Some(pin) = rest.strip_prefix("_pa") {
+                (0, pin)
+            } else {
+                (1, rest.strip_prefix("_pb")?)
+            };
+            let pin: u32 = pin.parse().ok()?;
+            let ok = (f as usize) < FUNCTIONS
+                && g < self.groups
+                && pin < 32
+                && alloc::format!("fn{}_p{}{pin}", char::from(b'a' + f as u8), char::from(b'a' + g as u8)) == port;
+            return ok.then_some(FN_INPUT + 64 * f + 32 * g as u32 + pin);
+        }
         let (g, rest) = if let Some(rest) = port.strip_prefix("in_pa") {
             (0, rest)
         } else {
@@ -326,12 +375,38 @@ impl Peripheral for Port {
         let before = {
             let mut s = self.state.lock();
             let before = s.lines(self.groups);
-            let g = &mut s.groups[(line / 32) as usize];
-            let bit = 1 << (line % 32);
-            if level.is_high() {
-                g.ext |= bit;
+            let high = level.is_high();
+            if line >= FN_INPUT {
+                let f = ((line - FN_INPUT) / 64) as usize;
+                let g = &mut s.groups[((line - FN_INPUT) / 32 % 2) as usize];
+                let bit = 1 << (line % 32);
+                g.func[f] = if high { g.func[f] | bit } else { g.func[f] & !bit };
+            } else if line >= EV_INPUT {
+                let k = line - EV_INPUT;
+                let rose = high && s.ev_in >> k & 1 == 0;
+                s.ev_in = s.ev_in & !(1 << k) | u32::from(high) << k;
+                for g in s.groups.iter_mut().take(self.groups) {
+                    let byte = g.evctrl >> (8 * k) & 0xff;
+                    if byte & 0x80 == 0 {
+                        continue;
+                    }
+                    let bit = 1 << (byte & 0x1f);
+                    match byte >> 5 & 3 {
+                        0 => g.out = if high { g.out | bit } else { g.out & !bit },
+                        1 if rose => g.out |= bit,
+                        2 if rose => g.out &= !bit,
+                        3 if rose => g.out ^= bit,
+                        _ => {}
+                    }
+                }
             } else {
-                g.ext &= !bit;
+                let g = &mut s.groups[(line / 32) as usize];
+                let bit = 1 << (line % 32);
+                if high {
+                    g.ext |= bit;
+                } else {
+                    g.ext &= !bit;
+                }
             }
             before
         };
@@ -346,9 +421,10 @@ impl Peripheral for Port {
     fn reset(&self, _kind: ResetKind) {
         let mut s = self.state.lock();
         for g in &mut s.groups {
-            let ext = g.ext;
+            let (ext, func) = (g.ext, g.func);
             *g = Group::RESET;
             g.ext = ext;
+            g.func = func;
         }
     }
 
@@ -362,13 +438,17 @@ impl Peripheral for Port {
             w.write_bytes(&g.pmux)?;
             w.write_bytes(&g.pincfg)?;
             w.write_u32(g.ext)?;
+            for f in g.func {
+                w.write_u32(f)?;
+            }
         }
-        Ok(())
+        w.write_u32(s.ev_in)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         let mut s = State {
             groups: [Group::RESET; MAX_GROUPS],
+            ev_in: 0,
         };
         for g in &mut s.groups {
             g.dir = r.read_u32()?;
@@ -388,7 +468,11 @@ impl Peripheral for Port {
                 *d = v & PINCFG_MASK;
             }
             g.ext = r.read_u32()?;
+            for f in &mut g.func {
+                *f = r.read_u32()?;
+            }
         }
+        s.ev_in = r.read_u32()? & 0xf;
         *self.state.lock() = s;
         Ok(())
     }
@@ -418,15 +502,15 @@ fn build(props: &Props) -> Result<Block<Port>> {
                 LockRank::DEVICE,
                 State {
                     groups: [Group::RESET; MAX_GROUPS],
+                    ev_in: 0,
                 },
             ),
         })
     })
 }
 
-glue!(
-    build,
-    periph::schema(CLASS_NAME, &[])
+fn schema() -> crate::machine::validate::ClassSchema {
+    let mut s = periph::schema(CLASS_NAME, &[])
         .prop(PropSchema::new("groups", ValueKind::Uint).range(1, MAX_GROUPS as u64))
         .port_bank(alloc::string::String::from("pa"), PortDir::Out, 32)
         .port_bank(alloc::string::String::from("pb"), PortDir::Out, 32)
@@ -434,7 +518,16 @@ glue!(
         .port("nmi", PortDir::Out)
         .port_bank(alloc::string::String::from("in_pa"), PortDir::In, 32)
         .port_bank(alloc::string::String::from("in_pb"), PortDir::In, 32)
-);
+        .port_bank(alloc::string::String::from("ev"), PortDir::In, 4);
+    for f in 0..FUNCTIONS as u8 {
+        for g in ['a', 'b'] {
+            s = s.port_bank(alloc::format!("fn{}_p{g}", char::from(b'a' + f)), PortDir::In, 32);
+        }
+    }
+    s
+}
+
+glue!(build, schema());
 
 #[cfg(test)]
 mod tests {
@@ -496,6 +589,38 @@ mod tests {
         p.poke_n(0x48, 1, u32::from(PMUXEN | INEN));
         p.shared().run(|port, ctx| port.set_input(ctx, 8, Level::High));
         assert!(p.peripheral().state.lock().lines(2).2);
+    }
+
+    #[test]
+    fn a_peripheral_function_drives_its_pin() {
+        let p = port();
+        let line = p.peripheral().input("fnf_pa8").unwrap();
+        assert_eq!(p.peripheral().input("fnf_pa08"), None);
+        p.shared().run(|port, ctx| port.set_input(ctx, line, Level::High));
+        assert!(!p.peripheral().pad(0, 8), "not multiplexed yet");
+        p.poke_n(0x34, 1, 5); // PMUX4: PA08 on function F
+        p.poke_n(0x48, 1, u32::from(PMUXEN));
+        assert!(p.peripheral().pad(0, 8));
+        p.poke_n(0x34, 1, 6); // function G instead
+        assert!(!p.peripheral().pad(0, 8));
+    }
+
+    #[test]
+    fn events_act_on_the_pins_evctrl_names() {
+        let p = port();
+        p.poke(0x08, 1 << 7 | 1 << 9);
+        // EV0 toggles PA07; EV1 copies its level to PA09.
+        p.poke(0x2c, (0x80 | 3 << 5 | 7) | (0x80 | 9) << 8);
+        let ev = |k: u32, high| p.shared().run(|port, ctx| port.set_input(ctx, EV_INPUT + k, Level::from_bool(high)));
+        ev(0, true);
+        ev(0, false);
+        assert!(p.peripheral().pad(0, 7));
+        ev(0, true);
+        assert!(!p.peripheral().pad(0, 7));
+        ev(1, true);
+        assert!(p.peripheral().pad(0, 9));
+        ev(1, false);
+        assert!(!p.peripheral().pad(0, 9));
     }
 
     #[test]

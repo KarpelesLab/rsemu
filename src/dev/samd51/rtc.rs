@@ -36,10 +36,20 @@
 //! The block is advanced lazily: a flag whose interrupt is enabled is an
 //! event, everything else is caught up when read.
 //!
+//! # Events (§21.6.6)
+//!
+//! The outputs `ev-per0`…`ev-per7`, `ev-cmp0`…`ev-cmp3` (`ALARM0`/`1` in
+//! mode 2), `ev-tamper` and `ev-ovf` are the event generators `RTC_PERx`,
+//! `RTC_CMPx`, `RTC_TAMPER` and `RTC_OVF`: with the matching `EVCTRL` bit
+//! set — `PEREOx`, `CMPEOx`, `TAMPEREO`, `OVFEO`, at the `INTFLAG` bit's
+//! position — each time the flag's condition occurs the output pulses, at
+//! the exact `CLK_RTC_OSC` cycle, scheduled only while it is wired. Tamper
+//! detection is not modelled, so `ev-tamper` never pulses, and the tamper
+//! event input (`TAMPEVEI`) has nothing to act on.
+//!
 //! The backup and general-purpose registers keep their values across a warm
 //! reset — they are on the backup supply — and clear at power-on. Frequency
-//! correction (`FREQCORR`), tamper detection, the timestamp and the event
-//! outputs are storage; `COUNTSYNC` and `CLOCKSYNC` change nothing, as every
+//! correction (`FREQCORR`), tamper detection and the timestamp are storage; `COUNTSYNC` and `CLOCKSYNC` change nothing, as every
 //! read is current.
 //!
 //! Sources: the DS section above; offsets from the SAMD51 DFP's
@@ -50,13 +60,20 @@ use crate::core::device::{DeviceClass, ResetKind};
 use crate::core::error::Result;
 use crate::core::props::Props;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicU32, LockRank, Mutex, Ordering};
 use crate::core::wire::Level;
 use crate::dev::samd51::periph::{self, Block, Ctx, Peripheral, merge, read_regs, write_regs};
 use crate::machine::validate::PortDir;
 
 const CLASS_NAME: &str = "samd51.rtc";
 const STATE_VERSION: u32 = 1;
+
+/// The event outputs, by line; line *l* is `INTFLAG` bit [`EV_BITS`]`[l]`.
+const OUTPUTS: [&str; 14] = [
+    "ev-per0", "ev-per1", "ev-per2", "ev-per3", "ev-per4", "ev-per5", "ev-per6", "ev-per7",
+    "ev-cmp0", "ev-cmp1", "ev-cmp2", "ev-cmp3", "ev-tamper", "ev-ovf",
+];
+const EV_BITS: [u32; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15];
 
 const SWRST: u32 = 1 << 0;
 const ENABLE: u32 = 1 << 1;
@@ -168,6 +185,9 @@ struct State {
     /// Clock ticks since the last whole `CLK_RTC_OSC` cycle.
     sub: u64,
     tick: u64,
+    /// The flags raised by the run under way, whether or not they were
+    /// already set: what its event outputs pulse for. Never saved.
+    seen: u32,
 }
 
 impl State {
@@ -193,7 +213,41 @@ impl State {
             osc: 0,
             sub: 0,
             tick,
+            seen: 0,
         }
+    }
+
+    /// Raise `flags`.
+    fn raise(&mut self, flags: u32) {
+        self.flag |= flags;
+        self.seen |= flags;
+    }
+
+    /// The flags something waits for: enabled interrupts whose flag is
+    /// clear, and event outputs that are on and wired (`listen`, by line).
+    fn watched(&self, listen: u32) -> u32 {
+        let eo = (0..EV_BITS.len())
+            .filter(|&l| listen >> l & 1 != 0)
+            .fold(0, |m, l| m | 1 << EV_BITS[l]);
+        (self.inten & !self.flag) | (self.evctrl & eo & 0xcfff)
+    }
+
+    /// The `CLK_RTC_OSC` cycle the next flag `armed` names is raised at.
+    fn next_osc(&self, armed: u32) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        if let Some(counts) = self.counts_to_event(armed) {
+            let div = self.div();
+            best = Some((self.osc / div + counts) * div);
+        }
+        let armed_per = armed & self.per_mask();
+        for n in 0..8 {
+            if armed_per >> n & 1 != 0 {
+                let period = 1u64 << (n + 3);
+                let target = (self.osc / period + 1) * period;
+                best = Some(best.map_or(target, |b| b.min(target)));
+            }
+        }
+        best
     }
 
     fn mode(&self) -> u32 {
@@ -220,8 +274,8 @@ impl State {
 
     /// Counts from here until the counter does something an enabled, clear
     /// flag cares about; `None` if nothing does.
-    fn counts_to_event(&self) -> Option<u64> {
-        let armed = self.inten & !self.flag & 0xff00;
+    fn counts_to_event(&self, armed: u32) -> Option<u64> {
+        let armed = armed & 0xff00;
         if armed == 0 {
             return None;
         }
@@ -276,11 +330,11 @@ impl State {
                 let wrapped = next.is_none();
                 self.count = next.unwrap_or(0x0021_0000);
                 if wrapped {
-                    self.flag |= OVF;
+                    self.raise(OVF);
                 }
                 for n in 0..2 {
                     if alarm_match(self.count, self.alarm[n], self.mask[n]) {
-                        self.flag |= CMP0 << n;
+                        self.raise(CMP0 << n);
                         if n == 0 && self.ctrla & MATCHCLR != 0 {
                             self.count = 0x0021_0000;
                         }
@@ -291,12 +345,12 @@ impl State {
                 let c = self.count & 0xffff;
                 for n in 0..4 {
                     if c == self.comp[n] & 0xffff {
-                        self.flag |= CMP0 << n;
+                        self.raise(CMP0 << n);
                     }
                 }
                 if c == self.per & 0xffff {
                     self.count = 0;
-                    self.flag |= OVF;
+                    self.raise(OVF);
                 } else {
                     self.count = (c + 1) & 0xffff;
                 }
@@ -305,17 +359,17 @@ impl State {
                 let c = self.count;
                 for n in 0..2 {
                     if c == self.comp[n] {
-                        self.flag |= CMP0 << n;
+                        self.raise(CMP0 << n);
                     }
                 }
                 if self.ctrla & MATCHCLR != 0 && c == self.comp[0] {
                     self.count = 0;
-                    self.flag |= OVF;
+                    self.raise(OVF);
                 } else {
                     let (next, wrapped) = c.overflowing_add(1);
                     self.count = next;
                     if wrapped {
-                        self.flag |= OVF;
+                        self.raise(OVF);
                     }
                 }
             }
@@ -334,7 +388,7 @@ impl State {
         for n in 0..8 {
             let period = 1u64 << (n + 3);
             if to / period > from / period {
-                self.flag |= (1 << n) & self.per_mask();
+                self.raise((1 << n) & self.per_mask());
             }
         }
         let div = self.div();
@@ -350,11 +404,11 @@ impl State {
             if counts > 2 * period {
                 let skip = (counts / period - 1) * period;
                 counts -= skip;
-                self.flag |= OVF;
+                self.raise(OVF);
                 let slots = if self.mode() == MODE1 { 4 } else { 2 };
                 for n in 0..slots {
                     if u64::from(self.comp[n]) < period {
-                        self.flag |= CMP0 << n;
+                        self.raise(CMP0 << n);
                     }
                 }
             }
@@ -453,9 +507,24 @@ fn alarm_match(clock: u32, alarm: u32, mask: u32) -> bool {
 #[derive(Debug)]
 pub struct Rtc {
     state: Mutex<State>,
+    /// Which of [`OUTPUTS`] are wired: derived from the machine, never saved.
+    listen: AtomicU32,
 }
 
 impl Rtc {
+    fn listen(&self) -> u32 {
+        self.listen.load(Ordering::Relaxed)
+    }
+
+    /// Pulse the event outputs for the flags `seen` names that are on.
+    fn emit(s: &State, ctx: &mut Ctx<'_>, seen: u32) {
+        for (line, bit) in EV_BITS.iter().enumerate() {
+            if seen >> bit & 1 != 0 && s.evctrl >> bit & 1 != 0 {
+                ctx.pulse(line as u32);
+            }
+        }
+    }
+
     /// `COUNT` (or `CLOCK`), for a test.
     #[must_use]
     pub fn count(&self) -> u32 {
@@ -567,6 +636,20 @@ impl Peripheral for Rtc {
         (port == "osc1k").then_some(0)
     }
 
+    fn outputs(&self) -> &[&'static str] {
+        &OUTPUTS
+    }
+
+    fn announce(&self, ctx: &mut Ctx<'_>) {
+        let listen = (0..OUTPUTS.len() as u32)
+            .filter(|&l| ctx.connected(l))
+            .fold(0, |m, l| m | 1 << l);
+        self.listen.store(listen, Ordering::Relaxed);
+        for line in 0..OUTPUTS.len() as u32 {
+            ctx.drive(line, Level::Low);
+        }
+    }
+
     fn set_input(&self, _ctx: &mut Ctx<'_>, _line: u32, level: Level) {
         let mut s = self.state.lock();
         if s.osc1k != level.is_high() {
@@ -646,26 +729,12 @@ impl Peripheral for Rtc {
             return None;
         }
         let tpo = s.ticks_per_osc();
-        let mut best: Option<u64> = None;
-        if let Some(counts) = s.counts_to_event() {
-            let div = s.div();
-            let target = (s.osc / div + counts) * div;
-            best = Some(target);
-        }
-        let armed_per = s.inten & !s.flag & s.per_mask();
-        for n in 0..8 {
-            if armed_per >> n & 1 != 0 {
-                let period = 1u64 << (n + 3);
-                let target = (s.osc / period + 1) * period;
-                best = Some(best.map_or(target, |b| b.min(target)));
-            }
-        }
-        let cycles = best? - s.osc;
+        let cycles = s.next_osc(s.watched(self.listen()))? - s.osc;
         let ticks = cycles.checked_mul(tpo)?.checked_sub(s.sub)?;
         s.tick.checked_add(ticks.max(1))
     }
 
-    fn advance(&self, _ctx: &mut Ctx<'_>, to: u64) {
+    fn advance(&self, ctx: &mut Ctx<'_>, to: u64) {
         let mut s = self.state.lock();
         if to <= s.tick {
             return;
@@ -677,6 +746,19 @@ impl Peripheral for Rtc {
         let tpo = s.ticks_per_osc();
         let total = s.sub + (to - s.tick);
         let cycles = total / tpo;
+        s.seen = 0;
+        // An event output goes out at its own cycle: stop there.
+        if let Some(at) = s.next_osc(s.watched(self.listen())) {
+            let d = at - s.osc;
+            if d <= cycles {
+                s.tick += d * tpo - s.sub;
+                s.sub = 0;
+                s.run(d);
+                let seen = s.seen;
+                Rtc::emit(&s, ctx, seen);
+                return;
+            }
+        }
         s.sub = total % tpo;
         s.tick = to;
         s.run(cycles);
@@ -696,13 +778,19 @@ fn build(props: &Props) -> Result<Block<Rtc>> {
     periph::build(props, |_, _| {
         Ok(Rtc {
             state: Mutex::with_rank(LockRank::DEVICE, State::fresh(0)),
+            listen: AtomicU32::new(0),
         })
     })
 }
 
 glue!(
     build,
-    periph::schema(CLASS_NAME, &[periph::IRQ_PIN]).port("osc1k", PortDir::In)
+    periph::schema(CLASS_NAME, &[periph::IRQ_PIN])
+        .port("osc1k", PortDir::In)
+        .port_bank(alloc::string::String::from("ev-per"), PortDir::Out, 8)
+        .port_bank(alloc::string::String::from("ev-cmp"), PortDir::Out, 4)
+        .port("ev-tamper", PortDir::Out)
+        .port("ev-ovf", PortDir::Out)
 );
 
 #[cfg(test)]
@@ -770,6 +858,20 @@ mod tests {
         assert_eq!(now >> 17 & 0x1f, 29, "the 29th of February");
         assert_eq!(now & 0x1_ffff, 0, "midnight");
         assert_eq!(r.irq(), 1, "the alarm");
+    }
+
+    #[test]
+    fn a_wired_period_event_is_scheduled_at_its_cycle() {
+        let r = rtc();
+        // PER2 every 32 cycles, PEREO2 on, nothing enabled to interrupt.
+        r.poke_n(0x04, 4, 1 << 2);
+        r.poke_n(0x00, 2, 1 << 8 | ENABLE);
+        assert_eq!(r.next_event_tick(), None, "not wired");
+        r.peripheral().listen.store(1 << 2, Ordering::Relaxed);
+        r.shared().reschedule();
+        assert_eq!(r.next_event_tick(), Some(32));
+        r.advance_to(32);
+        assert_eq!(r.next_event_tick(), Some(64), "every period, flag set or not");
     }
 
     #[test]

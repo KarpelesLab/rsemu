@@ -282,6 +282,22 @@ impl<'a> Ctx<'a> {
         self.drives.push((line, level));
     }
 
+    /// Pulse output `line` once the call is over: high, then straight back
+    /// low — an event strobe, which the event system and every event user
+    /// here takes on its rising edge.
+    pub fn pulse(&mut self, line: u32) {
+        self.drives.push((line, Level::High));
+        self.drives.push((line, Level::Low));
+    }
+
+    /// Whether output `line` is wired to anything. A block asks so as to
+    /// schedule an event output or a waveform edge only when something
+    /// listens: configuration, not state.
+    #[must_use]
+    pub fn connected(&self, line: u32) -> bool {
+        self.hub.outs.lock().contains_key(&line)
+    }
+
     /// The space this block masters, and the attributes its accesses carry.
     #[must_use]
     pub fn bus(&self) -> Option<(Arc<AddressSpace>, MemAttrs)> {
