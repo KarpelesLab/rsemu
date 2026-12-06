@@ -150,16 +150,19 @@
 //! `samd51j20a.h` (Apache-2.0, © Microchip Technology Inc.). No emulator
 //! source of any licence was consulted.
 
-use crate::core::device::{DeviceClass, PropertySpec, ResetKind};
+use crate::core::device::{DeviceClass, Export, ExportId, PropertySpec, ResetKind};
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
 use crate::core::wire::Level;
-use crate::dev::samd51::periph::{self, Block, Ctx, Ints, Peripheral, merge, read_regs, write_regs};
+use crate::dev::samd51::periph::{
+    self, Block, Ctx, Ints, Peripheral, Shared, merge, read_regs, write_regs,
+};
 use crate::machine::validate::{PortDir, PropSchema};
 
 use alloc::format;
+use alloc::sync::{Arc, Weak};
 
 const CLASS_NAME: &str = "samd51.adc";
 const STATE_VERSION: u32 = 1;
@@ -781,6 +784,12 @@ impl State {
     }
 }
 
+/// What a `samd51.adc` publishes for a sibling that drives one of its
+/// internal levels — the DAC, whose output 0 is the `DAC0` input: an opaque
+/// handle to the block, downcast to `Shared<Adc>`, whose
+/// [`Adc::set_level`] it calls.
+pub const ADC_PORT: ExportId = ExportId(0x5602);
+
 /// A SAM D5x ADC.
 #[derive(Debug)]
 pub struct Adc {
@@ -790,6 +799,8 @@ pub struct Adc {
     /// snapshot to carry.
     analog: Mutex<Analog>,
     state: Mutex<State>,
+    /// The shared half, for [`ADC_PORT`].
+    me: Mutex<Weak<Shared<Adc>>>,
 }
 
 impl Adc {
@@ -839,6 +850,18 @@ impl Peripheral for Adc {
 
     fn class(&self) -> &'static DeviceClass {
         &CLASS
+    }
+
+    fn attached(&self, shared: &Arc<Shared<Self>>) {
+        *self.me.lock() = Arc::downgrade(shared);
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        if which != ADC_PORT {
+            return None;
+        }
+        let me = self.me.lock().upgrade()?;
+        Some(Export::Opaque(me))
     }
 
     fn pac_exempt(&self, offset: u32) -> u32 {
@@ -1315,6 +1338,7 @@ fn build(props: &Props) -> Result<Block<Adc>> {
             client,
             analog: Mutex::with_rank(LockRank::DEVICE, analog),
             state: Mutex::with_rank(LockRank::DEVICE, State::fresh(0, 0, false, false)),
+            me: Mutex::with_rank(LockRank::WIRE, Weak::new()),
         })
     })
 }

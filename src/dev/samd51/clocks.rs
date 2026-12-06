@@ -95,17 +95,17 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use crate::core::clock::{ClockControl, DomainId, Rational};
-use crate::core::device::{DeviceClass, PropertySpec, ResetKind};
+use crate::core::device::{DeviceClass, Export, ExportId, PropertySpec, ResetKind};
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
 use crate::core::wire::Level;
-use crate::dev::samd51::periph::{self, Block, Ctx, Ints, Peripheral, merge};
+use crate::dev::samd51::periph::{self, Block, Ctx, Ints, Peripheral, Shared, merge};
 use crate::machine::realize::BindCtx;
 use crate::machine::validate::PropSchema;
 
@@ -452,7 +452,15 @@ pub struct Clocks {
     /// The rates last asked of each domain, so a write that changes nothing
     /// asks nothing. Derived; never saved.
     driven: Mutex<Vec<(Output, Rational)>>,
+    /// The shared half, for [`CLOCKS_PORT`].
+    me: Mutex<Weak<Shared<Clocks>>>,
 }
+
+/// What a `samd51.clocks` publishes for a sibling that needs the rates
+/// themselves rather than a clock domain re-rated to them — the FREQM, which
+/// measures one generic clock against another: an opaque handle to the
+/// block, downcast to `Shared<Clocks>`, whose [`Clocks::rates`] it asks.
+pub const CLOCKS_PORT: ExportId = ExportId(0x5601);
 
 /// One rate the device can drive a domain from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -498,6 +506,7 @@ impl Clocks {
             domains: Mutex::with_rank(LockRank::WIRE, Vec::new()),
             control: Mutex::with_rank(LockRank::WIRE, None),
             driven: Mutex::with_rank(LockRank::WIRE, Vec::new()),
+            me: Mutex::with_rank(LockRank::WIRE, Weak::new()),
         }
     }
 
@@ -744,6 +753,18 @@ const IRQS: [&str; 7] = ["mclk", "xosc0", "xosc1", "dfll", "dpll0", "dpll1", "os
 impl Peripheral for Clocks {
     fn class(&self) -> &'static DeviceClass {
         &CLASS
+    }
+
+    fn attached(&self, shared: &Arc<Shared<Self>>) {
+        *self.me.lock() = Arc::downgrade(shared);
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        if which != CLOCKS_PORT {
+            return None;
+        }
+        let me = self.me.lock().upgrade()?;
+        Some(Export::Opaque(me))
     }
 
     fn window_perid(&self, window: usize) -> Option<u32> {

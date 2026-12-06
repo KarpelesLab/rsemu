@@ -10,14 +10,17 @@
 //! | --- | --- | --- |
 //! | [`periph`] | — | byte-lane register decode, interrupt lines, bus mastering, lazy advance, snapshot framing |
 //! | [`absent`] | `samd51.absent` | a block not modelled: reads zero, ignores writes |
+//! | [`ac`] | `samd51.ac` | the analog comparators: two comparators of millivolt levels, the VDDANA scalers, filters, hysteresis, window mode, events and output pins |
 //! | [`adc`] | `samd51.adc` | ADC0/ADC1: 12-bit conversions of millivolt levels, averaging, offset/gain correction, the window monitor, DMA sequencing, start/flush events |
 //! | [`aes`] | `samd51.aes` | the AES engine: AES-128/192/256 in ECB, CBC, OFB, CFB, CTR, CCM and GCM, with DMA requests |
 //! | [`clocks`] | `samd51.clocks` | OSCCTRL, OSC32KCTRL, GCLK and MCLK: oscillators, DFLL48M, DPLLs, generators, channels, `CLK_CPU`, and the clock domains they re-rate |
 //! | [`cmcc`] | `samd51.cmcc` | the cache controller's registers |
+//! | [`dac`] | `samd51.dac` | the DAC controller: two 12-bit DACs or one differential, the conversion pipeline, dithering, SINC interpolation, events and DMA; DAC0 as the AC's and the ADCs' internal input |
 //! | [`dmac`] | `samd51.dmac` | the DMAC: 32 channels of linked descriptors, software and peripheral triggers, block/burst/transaction actions, the CRC engine |
 //! | [`dsu`] | `samd51.dsu` | the device service unit: DID, CRC32, the debug channels, the CoreSight ROM table |
 //! | [`eic`] | `samd51.eic` | the external interrupt controller: sixteen lines and the NMI, edge or level, fed by the PORT |
 //! | [`evsys`] | `samd51.evsys` | the event system: 32 channels routing generator events to users, asynchronous or edge-detected, and software events |
+//! | [`freqm`] | `samd51.freqm` | the frequency meter: generic clock channel 5 counted against channel 6, exactly |
 //! | [`icm`] | `samd51.icm` | the integrity check monitor: SHA-1/224/256 over memory regions by descriptor |
 //! | [`nvmctrl`] | `samd51.nvmctrl` | the NVMCTRL with the flash and auxiliary space: page buffer, write/erase/lock commands, BOOTPROT, the security bit, the user row and serial number, the SmartEEPROM |
 //! | [`pac`] | `samd51.pac` | the peripheral access controller: write protection, which each block enforces on its stores, and the access-error flags |
@@ -134,14 +137,17 @@ macro_rules! classes {
 
 classes! {
     absent,
+    ac,
     adc,
     aes,
     clocks,
     cmcc,
+    dac,
     dmac,
     dsu,
     eic,
     evsys,
+    freqm,
     icm,
     nvmctrl,
     pac,
