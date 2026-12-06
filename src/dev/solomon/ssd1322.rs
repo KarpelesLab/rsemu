@@ -67,19 +67,55 @@
 //! leftmost pixel is column address `1Ch` (`SEG112`): that is `col-offset`, in
 //! column addresses, and its default centres the glass.
 //!
-//! # Rows (§10.1.6-§10.1.8, §10.1.25)
+//! # Rows (§10.1.6-§10.1.8, §10.1.25, Figures 10-6 and 10-7)
 //!
-//! Glass row *y* is `COM`*y*. With a multiplex ratio *N* (`CAh`), display
-//! offset *O* (`A2h`) and start line *S* (`A1h`), a COM pin *c* shows scan line
-//! *s* = (*c* + *O*) mod 128 — blank if *s* ≥ *N* — which is RAM row
-//! (*S* + *s*) mod 128. Figures 10-8 and 10-9 are that formula's examples, at
-//! 128 and 90 MUX. `A0h`'s `A[4]` scans `COM[N-1]` to `COM0`, so it reflects
-//! *c* within the *N* enabled lines first.
+//! A row of glass is wired to one or two COM **pads**, and which logical COM
+//! line a pad carries is `A0h`'s business. The die has two banks of 64 pads,
+//! one either side of the `SEG`s; counting each bank outward from the `SEG`s,
+//! pad *j* of the right bank is `COM`*j* and pad *j* of the left bank is
+//! `COM`(64 + *j*) (§10.1.6, the `A[5] = 0` pin order). Then:
 //!
-//! The odd/even COM split (`A[5]`) and dual-COM mode (`B[4]`) say how the
-//! *glass* is bonded to the COM pads (Figures 10-6 and 10-7); a module is built
-//! for one arrangement, and its firmware selects that one. They are recorded,
-//! and the glass is assumed to match.
+//! * **`A[5]`**, odd/even split, re-labels the banks: the right carries the
+//!   even lines, `COM`2*j*, and the left the odd ones, `COM`(2*j* + 1).
+//! * **`B[4]`**, dual COM line mode, drives the left bank with the *same*
+//!   lines as the right (Figure 10-7: `COM`*j* and `COM`(64 + *j*) both run to
+//!   `ROW`*j*). The datasheet requires `A[5] = 0` and `CAh` ≤ 63 with it; past
+//!   that envelope the model keeps the same rule — the left bank copies the
+//!   right, whatever the right carries, and a line past 63 reaches no pad.
+//!
+//! How the glass's rows are bonded to the pads is a module fact, the
+//! `com-layout` property, one of the datasheet's three drawings:
+//!
+//! | `com-layout` | Figure | glass row *g* (from the die) is wired to |
+//! | --- | --- | --- |
+//! | `sequential` | 10-6, case 1 | right pad *g* below 64, left pad *g* − 64 above |
+//! | `odd-even` | 10-6, case 2 | right pad *g*/2 if *g* is even, left pad (*g* − 1)/2 if odd |
+//! | `dual` | 10-7 | right pad *g* **and** left pad *g* (at most 64 rows) |
+//!
+//! — so firmware that selects its module's arrangement sees `ROW`*k* on
+//! `COM`*k*, and firmware that selects another sees what the glass would
+//! show: interleaved, doubled or half-blank rows. A row wired to two pads that
+//! carry different scanned lines is lit by both; the model shows the brighter
+//! of the two per pixel. The default is `dual` for glass of 64 rows or fewer
+//! (the 256×64 module, whose firmware sets `B[4]`) and `sequential` above.
+//!
+//! Figures 10-6 and 10-7 draw the die *below* the glass and `ROW0` — the row
+//! on `COM0`'s pad, routed without crossing — as the glass row nearest it, the
+//! scan running upward. That is `com0-at = "bottom"`, the default: the usual
+//! module, die and tail along its lower edge, on which a driver sets `A[4]`
+//! (scan `COM[N-1]` to `COM0`) so that RAM row 0 is the top of the picture —
+//! the KeepKey's `A0h 14h 11h`. `com0-at = "top"` is the same glass mounted
+//! the other way up, which is how Figure 10-8's display examples are drawn
+//! (`COM0` the first line); the arithmetic below holds for either, *g* simply
+//! being counted from the other edge.
+//!
+//! Each pad's line *c* then becomes a picture row as before: with a
+//! multiplex ratio *N* (`CAh`), display offset *O* (`A2h`) and start line *S*
+//! (`A1h`), *c* shows scan line *s* = (*c* + *O*) mod 128 — blank if *s* ≥ *N*
+//! — which is RAM row (*S* + *s*) mod 128. Figures 10-8 and 10-9 are that
+//! formula's examples, at 128 and 90 MUX. `A[4]` scans `COM[N-1]` to `COM0`,
+//! so it reflects *c* within the *N* enabled lines first; Figure 10-5's
+//! `A[4] = 1` column (RAM row 0 on `COM127` at 128 MUX) is its example.
 //!
 //! # Grey
 //!
@@ -249,6 +285,9 @@ pub const REMAP_NIBBLE: u8 = 1 << 2;
 pub const REMAP_COM: u8 = 1 << 4;
 /// `A0h`'s first parameter: odd/even COM split.
 pub const REMAP_COM_SPLIT: u8 = 1 << 5;
+/// `A0h`'s second parameter: dual COM line mode. The parameter's other bits
+/// are fixed (`* * 0 B4 0 0 0 1`, Table 9-1) and do nothing here.
+pub const REMAP_DUAL_COM: u8 = 1 << 4;
 
 /// The linear table `B9h` loads and reset leaves (Figure 8-13): `GS0` and
 /// `GS1` zero, then eight DCLKs a level up to `GS15`'s 112.
@@ -309,6 +348,87 @@ impl Interface {
     pub const fn is_spi(self) -> bool {
         matches!(self, Interface::Spi4 | Interface::Spi3)
     }
+}
+
+/// How the glass's rows are bonded to the COM pads (Figures 10-6 and 10-7).
+///
+/// **A module fact, not a register**: `A[5]` and `B[4]` say what the pads
+/// carry, and firmware sets them to match the glass it was built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ComLayout {
+    /// Figure 10-6, case 1: rows 0-63 on the right bank, 64-127 on the left.
+    Sequential,
+    /// Figure 10-6, case 2: even rows on the right bank, odd on the left.
+    OddEven,
+    /// Figure 10-7: every row on both banks, at most 64 of them.
+    Dual,
+}
+
+impl ComLayout {
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<ComLayout> {
+        match name {
+            "sequential" => Some(ComLayout::Sequential),
+            "odd-even" => Some(ComLayout::OddEven),
+            "dual" => Some(ComLayout::Dual),
+            _ => None,
+        }
+    }
+
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ComLayout::Sequential => "sequential",
+            ComLayout::OddEven => "odd-even",
+            ComLayout::Dual => "dual",
+        }
+    }
+
+    /// Every spelling, for the validator.
+    pub const NAMES: &'static [&'static str] = &["sequential", "odd-even", "dual"];
+}
+
+/// Which edge of the picture the glass row on `COM0`'s pad is.
+///
+/// **A board fact**: Figures 10-6 and 10-7 draw the die below the glass and
+/// `ROW0` nearest it, which is [`Com0At::Bottom`]; a module mounted the other
+/// way up is [`Com0At::Top`], Figure 10-8's drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Com0At {
+    /// The die along the lower edge, as Figures 10-6 and 10-7 draw it: a
+    /// driver sets `A[4]` to put RAM row 0 at the top.
+    #[default]
+    Bottom,
+    /// The die along the upper edge: `A[4] = 0` puts RAM row 0 at the top.
+    Top,
+}
+
+impl Com0At {
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Com0At> {
+        match name {
+            "bottom" => Some(Com0At::Bottom),
+            "top" => Some(Com0At::Top),
+            _ => None,
+        }
+    }
+
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Com0At::Bottom => "bottom",
+            Com0At::Top => "top",
+        }
+    }
+
+    /// Every spelling, for the validator.
+    pub const NAMES: &'static [&'static str] = &["bottom", "top"];
 }
 
 /// The pin names a machine description wires, beyond the buses' own.
@@ -481,6 +601,10 @@ struct Shared {
     height: u32,
     /// The column address of the glass's leftmost pixel.
     col_offset: u32,
+    /// How the glass's rows meet the COM pads.
+    com_layout: ComLayout,
+    /// Which edge of the picture `COM0`'s row is.
+    com0_at: Com0At,
 }
 
 impl fmt::Debug for Shared {
@@ -488,7 +612,9 @@ impl fmt::Debug for Shared {
         let mut s = f.debug_struct("Shared");
         s.field("interface", &self.interface)
             .field("width", &self.width)
-            .field("height", &self.height);
+            .field("height", &self.height)
+            .field("com_layout", &self.com_layout)
+            .field("com0_at", &self.com0_at);
         match self.state.try_lock() {
             Some(state) => s.field("regs", &state.regs).finish(),
             None => s.field("regs", &"<in use>").finish(),
@@ -539,6 +665,11 @@ impl Ssd1322 {
     /// * `col-offset` — the column address of the glass's leftmost pixel. By
     ///   default the glass is centred on the 480 `SEG`s, which for 256 pixels
     ///   is `1Ch`.
+    /// * `com-layout` — `sequential`, `odd-even` or `dual`: how the glass's
+    ///   rows are bonded to the COM pads ([`ComLayout`]). `dual` by default
+    ///   for 64 rows or fewer, `sequential` above.
+    /// * `com0-at` — `bottom` (the default) or `top`: which edge of the
+    ///   picture the row on `COM0`'s pad is ([`Com0At`]).
     /// * `bus`, `cs` — the named SPI bus and chip select, for `spi4`/`spi3`.
     /// * `dcx-bit` — for `i8080`: which bit of the byte offset within the
     ///   `i8080` region's mapping is `D/C#`. Without it there is no region and
@@ -548,7 +679,8 @@ impl Ssd1322 {
     ///
     /// [`Error::Property`] for an unknown property; [`Error::Config`] for an
     /// unknown interface, a zero or oversized dimension, glass that does not
-    /// fit the `SEG`s at its offset, a chip select out of range, a bus given
+    /// fit the `SEG`s at its offset, an unknown `com-layout` or `com0-at`, a
+    /// `dual` layout on more than 64 rows, a chip select out of range, a bus given
     /// to `i8080` or a `dcx-bit` given to SPI, or a `dcx-bit` beyond
     /// [`MAX_DCX_BIT`].
     pub fn new(props: &Props) -> Result<Ssd1322> {
@@ -557,6 +689,8 @@ impl Ssd1322 {
         let width: u64 = r.or("width", DEFAULT_WIDTH)?;
         let height: u64 = r.or("height", DEFAULT_HEIGHT)?;
         let col_offset = r.optional::<u64>("col-offset")?;
+        let com_layout_name = r.optional_str("com-layout")?.map(String::from);
+        let com0_at_name = r.or("com0-at", String::from("bottom"))?;
         let bus_name = r.optional_str("bus")?.map(String::from);
         let cs: u64 = r.or("cs", 0)?;
         let dcx_bit = r.optional::<u64>("dcx-bit")?;
@@ -593,6 +727,29 @@ impl Ssd1322 {
                 SEGS - 1
             )));
         }
+        let com_layout = match com_layout_name {
+            None if height <= u64::from(RAM_ROWS / 2) => ComLayout::Dual,
+            None => ComLayout::Sequential,
+            Some(name) => ComLayout::from_name(&name).ok_or_else(|| {
+                bad(alloc::format!(
+                    "`com-layout` is `{name}`; Figures 10-6 and 10-7 bond the glass one of \
+                     {:?} ways",
+                    ComLayout::NAMES
+                ))
+            })?,
+        };
+        if com_layout == ComLayout::Dual && height > u64::from(RAM_ROWS / 2) {
+            return Err(bad(alloc::format!(
+                "the glass is {height} rows high and `com-layout` is `dual`, which puts every row \
+                 on a pad of each bank: 64 rows at most (Figure 10-7)"
+            )));
+        }
+        let com0_at = Com0At::from_name(&com0_at_name).ok_or_else(|| {
+            bad(alloc::format!(
+                "`com0-at` is `{com0_at_name}`; COM0's row is at one of {:?} edges",
+                Com0At::NAMES
+            ))
+        })?;
         if interface.is_spi() && cs >= MAX_CHIP_SELECTS as u64 {
             return Err(bad(alloc::format!(
                 "`cs` is {cs}; an SPI bus routes {MAX_CHIP_SELECTS} chip selects"
@@ -645,6 +802,8 @@ impl Ssd1322 {
             width: width as u32,
             height: height as u32,
             col_offset: col_offset as u32,
+            com_layout,
+            com0_at,
         });
 
         let pins = Arc::new(SlavePins::new(Arc::clone(&shared) as Arc<dyn SpiSlave>));
@@ -682,6 +841,18 @@ impl Ssd1322 {
             i8080,
             control: Mutex::with_rank(LockRank::WIRE, Vec::new()),
         })
+    }
+
+    /// How the glass's rows are bonded to the COM pads.
+    #[must_use]
+    pub fn com_layout(&self) -> ComLayout {
+        self.shared.com_layout
+    }
+
+    /// Which edge of the picture the row on `COM0`'s pad is.
+    #[must_use]
+    pub fn com0_at(&self) -> Com0At {
+        self.shared.com0_at
     }
 
     /// Which transport the board strapped.
@@ -1023,6 +1194,53 @@ impl Shared {
         state.generation = state.generation.wrapping_add(1);
     }
 
+    /// The RAM rows picture row `y` shows: one for each COM pad its glass row
+    /// is bonded to, `None` where that pad's line is not scanned (module
+    /// docs, *Rows*).
+    fn ram_rows(&self, regs: &Registers, y: u32) -> [Option<u32>; 2] {
+        // The glass row, counted from the die.
+        let g = match self.com0_at {
+            Com0At::Bottom => self.height - 1 - y,
+            Com0At::Top => y,
+        };
+        let bank = RAM_ROWS / 2;
+        let split = regs.remap.0 & REMAP_COM_SPLIT != 0;
+        let dual = regs.remap.1 & REMAP_DUAL_COM != 0;
+        // The line each bank's pad `j` carries (§10.1.6, Figure 10-7).
+        let right = |j: u32| if split { 2 * j } else { j };
+        let left = |j: u32| {
+            if dual {
+                right(j)
+            } else if split {
+                2 * j + 1
+            } else {
+                bank + j
+            }
+        };
+        let pads = match self.com_layout {
+            ComLayout::Sequential if g < bank => [Some(right(g)), None],
+            ComLayout::Sequential => [Some(left(g - bank)), None],
+            ComLayout::OddEven if g % 2 == 0 => [Some(right(g / 2)), None],
+            ComLayout::OddEven => [Some(left(g / 2)), None],
+            ComLayout::Dual => [Some(right(g)), Some(left(g))],
+        };
+        pads.map(|com| com.and_then(|com| Self::scanned(regs, com)))
+    }
+
+    /// The RAM row `COM`*com* shows, if its line is scanned at all
+    /// (§10.1.6-§10.1.8, §10.1.25).
+    fn scanned(regs: &Registers, com: u32) -> Option<u32> {
+        let mux = u32::from(regs.mux) + 1;
+        // `A[4]`: `COM[N-1]` to `COM0`.
+        let com = if regs.remap.0 & REMAP_COM != 0 {
+            (mux + RAM_ROWS - 1 - com) % RAM_ROWS
+        } else {
+            com
+        };
+        let scan = (com + u32::from(regs.offset)) % RAM_ROWS;
+        (scan < mux).then(|| (u32::from(regs.start_line) + scan) % RAM_ROWS)
+    }
+
     /// The intensity one greyscale level lights at (§8.6, §8.8).
     fn intensity(regs: &Registers, level: u8) -> u8 {
         if level == 0 {
@@ -1088,22 +1306,17 @@ impl Panel for Shared {
             return;
         }
         // The rows: module docs, *Rows*.
-        let mux = u32::from(regs.mux) + 1;
-        let com = if regs.remap.0 & REMAP_COM != 0 {
-            (mux + RAM_ROWS - 1 - y) % RAM_ROWS
-        } else {
-            y
+        let rows = match self.ram_rows(regs, y) {
+            [Some(a), Some(b)] if a == b => [Some(a), None],
+            [None, b] => [b, None],
+            rows => rows,
         };
-        let scan = (com + u32::from(regs.offset)) % RAM_ROWS;
-        if scan >= mux {
+        let Some(first) = rows[0] else {
             dst[..width].fill([0; 3]);
             return;
-        }
-        let row = (u32::from(regs.start_line) + scan) % RAM_ROWS;
+        };
         let column_remap = regs.remap.0 & REMAP_COLUMN != 0;
-        for (x, out) in dst[..width].iter_mut().enumerate() {
-            let seg = self.col_offset * 4 + x as u32;
-            let at = if column_remap { SEGS - 1 - seg } else { seg };
+        let lit = |row: u32, at: u32| -> u8 {
             let stored = nibble(&state.ram, row, at);
             let level = match regs.mode {
                 cmd::ALL_OFF => 0,
@@ -1111,7 +1324,16 @@ impl Panel for Shared {
                 cmd::INVERSE => 15 - stored,
                 _ => stored,
             };
-            let i = Self::intensity(regs, level);
+            Self::intensity(regs, level)
+        };
+        for (x, out) in dst[..width].iter_mut().enumerate() {
+            let seg = self.col_offset * 4 + x as u32;
+            let at = if column_remap { SEGS - 1 - seg } else { seg };
+            // A row on two pads scanning different lines: the brighter.
+            let i = match rows[1] {
+                Some(second) => lit(first, at).max(lit(second, at)),
+                None => lit(first, at),
+            };
             *out = [i, i, i];
         }
     }
@@ -1498,6 +1720,20 @@ pub static SSD1322_CLASS: DeviceClass = DeviceClass {
             summary: "the column address of the leftmost pixel (default: centred, 0x1c for 256)",
         },
         PropertySpec {
+            name: "com-layout",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "sequential, odd-even or dual: how the glass's rows are bonded to the COM \
+                      pads, Figures 10-6/10-7 (default dual for <= 64 rows, else sequential)",
+        },
+        PropertySpec {
+            name: "com0-at",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "bottom (default, Figures 10-6/10-7: the die below the glass) or top: \
+                      which edge of the picture COM0's row is",
+        },
+        PropertySpec {
             name: "bus",
             kind: ValueKind::Str,
             required: false,
@@ -1561,6 +1797,8 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("width", ValueKind::Uint).range(1, u64::from(SEGS)))
         .prop(PropSchema::new("height", ValueKind::Uint).range(1, u64::from(RAM_ROWS)))
         .prop(PropSchema::new("col-offset", ValueKind::Uint).range(0, u64::from(RAM_COLUMNS) - 1))
+        .prop(PropSchema::new("com-layout", ValueKind::Str).values(ComLayout::NAMES))
+        .prop(PropSchema::new("com0-at", ValueKind::Str).values(Com0At::NAMES))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
         .prop(PropSchema::new("dcx-bit", ValueKind::Uint).range(0, u64::from(MAX_DCX_BIT)))

@@ -336,6 +336,8 @@ fn column_remap_mirrors_the_scan_and_not_the_ram() {
     let dev = build(&[
         ("width", Value::from(480u64)),
         ("col-offset", Value::from(0u64)),
+        // RAM row 0 on the top line, with `A[4] = 0`.
+        ("com0-at", Value::from("top")),
     ]);
     init(&dev);
     send(&dev, cmd::SET_COLUMN, &[0, 0]);
@@ -355,8 +357,14 @@ fn column_remap_mirrors_the_scan_and_not_the_ram() {
 
 #[test]
 fn start_line_offset_and_mux_follow_figures_10_8_and_10_9() {
-    let dev = build(&[("height", Value::from(128u64))]);
+    // Figure 10-8 draws COM0 as the first line, and 128 rows want single-COM
+    // glass and `B[4] = 0`.
+    let dev = build(&[
+        ("height", Value::from(128u64)),
+        ("com0-at", Value::from("top")),
+    ]);
     init(&dev);
+    send(&dev, cmd::REMAP, &[REMAP_NIBBLE, 0x01]);
     send(&dev, cmd::MUX, &[127]);
     // A table whose fifteen lit levels are all distinct and non-zero, and one
     // lit pixel at the left of every RAM row r at level `tag(r)`, so a row
@@ -401,16 +409,223 @@ fn start_line_offset_and_mux_follow_figures_10_8_and_10_9() {
 
 #[test]
 fn com_remap_scans_from_the_last_enabled_line() {
+    // Figure 10-7's glass as drawn: COM0's row is the bottom one.
     let dev = oled();
     init(&dev);
     send(&dev, cmd::SET_COLUMN, &[0x1c, 0x1c]);
     send(&dev, cmd::SET_ROW, &[0, 0]);
     send(&dev, cmd::WRITE_RAM, &[]);
     data(&dev, &[0xf0, 0x00]);
-    assert_eq!(shown(&dev, 0, 0), 255);
+    assert_eq!(shown(&dev, 0, 63), 255, "ROW0 on COM0, nearest the die");
     send(&dev, cmd::REMAP, &[REMAP_NIBBLE | REMAP_COM, 0x11]);
-    assert_eq!(shown(&dev, 0, 0), 0);
-    assert_eq!(shown(&dev, 0, 63), 255, "64 MUX: ROW0 on COM63");
+    assert_eq!(shown(&dev, 0, 63), 0);
+    assert_eq!(shown(&dev, 0, 0), 255, "64 MUX: ROW0 on COM63");
+}
+
+/// Mark every RAM row `r` with its own number in the glass's first eight
+/// pixels: pixel `i` lit at `GS15` when bit `i` of `r` is set, and pixel 7
+/// always, so a blank row is told from row 0. Written under `A[2] = 1`.
+fn number_rows(dev: &Ssd1322) {
+    let col = dev.col_offset() as u8;
+    send(dev, cmd::SET_COLUMN, &[col, col + 1]);
+    send(dev, cmd::SET_ROW, &[0, 127]);
+    send(dev, cmd::WRITE_RAM, &[]);
+    for r in 0..128u8 {
+        let px = |i: u8| -> u8 { if i == 7 || r & (1 << i) != 0 { 15 } else { 0 } };
+        for pair in 0..4u8 {
+            data(dev, &[(px(2 * pair) << 4) | px(2 * pair + 1)]);
+        }
+    }
+}
+
+/// The RAM row picture row `y` shows, by its number; `None` when blank. Two
+/// rows on one glass row read as the bitwise OR of their numbers.
+fn row_at(dev: &Ssd1322, y: u32) -> Option<u32> {
+    if shown(dev, 7, y) == 0 {
+        return None;
+    }
+    Some(
+        (0..7)
+            .filter(|i| shown(dev, *i, y) != 0)
+            .map(|i| 1 << i)
+            .sum(),
+    )
+}
+
+/// Every picture row's RAM row, top to bottom.
+fn rows(dev: &Ssd1322) -> alloc::vec::Vec<Option<u32>> {
+    (0..dev.size().1).map(|y| row_at(dev, y)).collect()
+}
+
+#[test]
+fn keepkeys_a0_14_11_puts_ram_row_0_at_the_top() {
+    // The bootloader's and firmware's bring-up, byte for byte (issue #178).
+    let dev = oled();
+    for (c, args) in [
+        (0xfd, &[0x12][..]),
+        (0xae, &[]),
+        (0xb3, &[0x91]),
+        (0xca, &[0x3f]),
+        (0xa2, &[0x00]),
+        (0xa1, &[0x00]),
+        (0x75, &[0x00, 0x3f]),
+        (0x15, &[0x1c, 0x5b]),
+        (0xa0, &[0x14, 0x11]),
+        (0xb5, &[0x00]),
+        (0xab, &[0x01]),
+        (0xb4, &[0xa0, 0xfd]),
+        (0xc1, &[0xff]),
+        (0xc7, &[0x0f]),
+        (0xb9, &[]),
+        (0xb1, &[0xe2]),
+        (0xd1, &[0x82, 0x20]),
+        (0xbb, &[0x1f]),
+        (0xb6, &[0x08]),
+        (0xbe, &[0x07]),
+        (0xa6, &[]),
+        (0xaf, &[]),
+    ] {
+        send(&dev, c, args);
+    }
+    assert_eq!(dev.com_layout(), ComLayout::Dual);
+    assert_eq!(dev.com0_at(), Com0At::Bottom);
+    // The firmware streams the frame from row 0 down.
+    number_rows(&dev);
+    let upright: alloc::vec::Vec<_> = (0..64).map(Some).collect();
+    assert_eq!(rows(&dev), upright, "RAM row y on picture row y");
+}
+
+#[test]
+fn com_scan_direction_a4_reverses_the_enabled_lines() {
+    let flipped: fn(u32) -> u32 = |y| 63 - y;
+    let straight: fn(u32) -> u32 = |y| y;
+    for (at, a4, expect) in [
+        ("bottom", false, flipped),
+        ("bottom", true, straight),
+        ("top", false, straight),
+        ("top", true, flipped),
+    ] {
+        let dev = build(&[("com0-at", Value::from(at))]);
+        init(&dev);
+        number_rows(&dev);
+        let a = REMAP_NIBBLE | if a4 { REMAP_COM } else { 0 };
+        send(&dev, cmd::REMAP, &[a, 0x11]);
+        let want: alloc::vec::Vec<_> = (0..64).map(|y| Some(expect(y))).collect();
+        assert_eq!(rows(&dev), want, "com0-at {at}, A[4] = {a4}");
+    }
+}
+
+/// 128 rows of the given layout, COM0's row at the top so that picture row
+/// `y` is glass row `g`, at 128 MUX with `A0h a b`.
+fn tall(layout: &str, a: u8, b: u8, mux: u8) -> Ssd1322 {
+    let dev = build(&[
+        ("height", Value::from(128u64)),
+        ("com-layout", Value::from(layout)),
+        ("com0-at", Value::from("top")),
+    ]);
+    init(&dev);
+    send(&dev, cmd::MUX, &[mux]);
+    number_rows(&dev);
+    send(&dev, cmd::REMAP, &[a, b]);
+    dev
+}
+
+#[test]
+fn odd_even_split_a5_relabels_the_banks_per_figure_10_6() {
+    // Case 1 glass, case 1 setting: ROWg on COMg.
+    let dev = tall("sequential", REMAP_NIBBLE, 0x01, 127);
+    assert_eq!(
+        rows(&dev),
+        (0..128).map(Some).collect::<alloc::vec::Vec<_>>()
+    );
+    // Case 2 glass, case 2 setting: the same.
+    let dev = tall("odd-even", REMAP_NIBBLE | REMAP_COM_SPLIT, 0x01, 127);
+    assert_eq!(
+        rows(&dev),
+        (0..128).map(Some).collect::<alloc::vec::Vec<_>>()
+    );
+    // Case 2 glass without the split: the right bank is COM0-63, the left
+    // COM64-127, and the glass alternates between them.
+    let dev = tall("odd-even", REMAP_NIBBLE, 0x01, 127);
+    let r = rows(&dev);
+    assert_eq!(r[..4], [Some(0), Some(64), Some(1), Some(65)]);
+    assert_eq!(r[126..], [Some(63), Some(127)]);
+    // Case 1 glass with it: the right bank carries the even lines.
+    let dev = tall("sequential", REMAP_NIBBLE | REMAP_COM_SPLIT, 0x01, 127);
+    let r = rows(&dev);
+    assert_eq!(r[..3], [Some(0), Some(2), Some(4)]);
+    assert_eq!(r[63..66], [Some(126), Some(1), Some(3)]);
+    assert_eq!(r[127], Some(127));
+    // The split and the scan direction compose: COM[N-1] first.
+    let dev = tall(
+        "odd-even",
+        REMAP_NIBBLE | REMAP_COM_SPLIT | REMAP_COM,
+        0x01,
+        127,
+    );
+    assert_eq!(
+        rows(&dev),
+        (0..128).rev().map(Some).collect::<alloc::vec::Vec<_>>()
+    );
+}
+
+#[test]
+fn dual_com_b4_drives_the_left_bank_with_the_right_banks_lines() {
+    // B[4] is the *second* byte's bit 4; the first byte's is A[4].
+    let dev = tall("sequential", REMAP_NIBBLE, REMAP_DUAL_COM | 0x01, 63);
+    assert_eq!(dev.registers().remap, (REMAP_NIBBLE, 0x11));
+    let r = rows(&dev);
+    // Left pad j now carries COMj, so the upper half repeats the lower.
+    assert_eq!(r[..64], r[64..]);
+    assert_eq!(r[64], Some(0));
+    // Without it, at 64 MUX, the left bank's COM64-127 are not scanned.
+    let dev = tall("sequential", REMAP_NIBBLE | REMAP_COM, 0x01, 63);
+    let r = rows(&dev);
+    assert_eq!(r[0], Some(63), "A[4]: COM0 shows the last line");
+    assert!(r[64..].iter().all(Option::is_none));
+
+    // Figure 10-7's glass: at 64 MUX the left bank adds nothing either way.
+    for b in [0x01, 0x11] {
+        let dev = oled();
+        init(&dev);
+        number_rows(&dev);
+        send(&dev, cmd::REMAP, &[REMAP_NIBBLE | REMAP_COM, b]);
+        assert_eq!(
+            rows(&dev),
+            (0..64).map(Some).collect::<alloc::vec::Vec<_>>()
+        );
+    }
+    // At 128 MUX without B[4], glass row g is also on COM(64 + g), a line
+    // that is now scanned. Blank RAM row 1 and row 1 of the glass still shows
+    // RAM row 65 through its left pad; with B[4] both pads carry COM1.
+    let dev = build(&[("com0-at", Value::from("top"))]);
+    init(&dev);
+    send(&dev, cmd::MUX, &[127]);
+    number_rows(&dev);
+    send(&dev, cmd::SET_COLUMN, &[0x1c, 0x1d]);
+    send(&dev, cmd::SET_ROW, &[1, 1]);
+    send(&dev, cmd::WRITE_RAM, &[]);
+    data(&dev, &[0; 4]);
+    send(&dev, cmd::REMAP, &[REMAP_NIBBLE, 0x01]);
+    assert_eq!(row_at(&dev, 1), Some(65));
+    send(&dev, cmd::REMAP, &[REMAP_NIBBLE, 0x11]);
+    assert_eq!(row_at(&dev, 1), None);
+}
+
+#[test]
+fn the_glass_properties_are_validated() {
+    assert!(bad(&[("com-layout", Value::from("interleaved"))]));
+    assert!(bad(&[("com0-at", Value::from("left"))]));
+    assert!(
+        bad(&[
+            ("height", Value::from(65u64)),
+            ("com-layout", Value::from("dual"))
+        ]),
+        "Figure 10-7: 64 rows at most"
+    );
+    let tall = build(&[("height", Value::from(128u64))]);
+    assert_eq!(tall.com_layout(), ComLayout::Sequential);
+    assert_eq!(oled().com_layout(), ComLayout::Dual);
 }
 
 // ---------------------------------------------------------------------------

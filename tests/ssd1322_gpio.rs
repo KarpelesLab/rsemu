@@ -175,8 +175,9 @@ fn a_gradient_fill_through_the_gpio_ports_reaches_the_picture() {
     let surface = frame(&picture);
     assert_eq!(level_at(&surface, 0, 0), 0);
     assert_eq!(level_at(&surface, 255, 63), 255);
-    // COM remap with 64 MUX scans the glass bottom-up; the ramp is the same on
-    // every row, so it reads left to right either way.
+    // COM remap with 64 MUX on the default glass (COM0's row at the bottom,
+    // Figure 10-7) puts RAM row 0 at the top; the ramp is the same on every
+    // row, so it reads left to right whichever way up.
     assert!((0..WIDTH - 1).all(|x| level_at(&surface, x, 31) <= level_at(&surface, x + 1, 31)));
     // The same value the unit test pins over `read_frame`: one picture.
     assert_eq!(surface.hash(), 0xd665_2c1a_90a1_0b25);
