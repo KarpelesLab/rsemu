@@ -152,6 +152,10 @@
 //!   store that issues it, which is what a driver's initialisation polls for
 //!   and so lets it run to completion.
 //!
+//! On every variant `SDCMR`'s `MODE`, `CTB2` and `CTB1` are write-only and
+//! read back as zero (the drawings mark them "w"): the write issues the
+//! command, and what a guest reads is `NRFS` and `MRD` alone.
+//!
 //! `SDRTR.CRE` is a write-one-to-clear of a flag nothing sets. On a board with
 //! no SDRAM fitted (the STM32F427's LQFP100 does not bond the pins) the
 //! registers still answer, and a window a board did not map is not reached.
@@ -513,6 +517,8 @@ pub const SDCR_RESET: u32 = 0x0000_02d0;
 const SDTR_MASK: u32 = 0x0fff_ffff;
 /// `SDCMR`: `MODE`, `CTB2`, `CTB1`, `NRFS`, `MRD` — bits 21:0.
 const SDCMR_MASK: u32 = 0x003f_ffff;
+/// `SDCMR.MODE`, `CTB2`, `CTB1`: write-only, read as zero.
+const SDCMR_WRITE_ONLY: u32 = 0x1f;
 /// H7 `SDCMR`: `MRD` is "Bits 22:9 MRD[13:0]".
 const H7_SDCMR_MASK: u32 = 0x007f_ffff;
 /// `SDCRx.WP`: "1: Write accesses ignored" — an AXI slave error, by §22.5.
@@ -926,7 +932,12 @@ impl Registers {
         Ok(match offset {
             0x140 | 0x144 => state.sdcr[((offset - 0x140) >> 2) as usize],
             0x148 | 0x14c => state.sdtr[((offset - 0x148) >> 2) as usize],
-            0x150 => state.sdcmr,
+            // `MODE`, `CTB2` and `CTB1` are write-only ("w" in RM0090
+            // §37.7.6, RM0433 and RM0399's register drawings): a command is
+            // issued by the write and reads back as zero. Drivers rely on it
+            // -- one that ORs each command into the register it read would
+            // otherwise issue `001 | 010` = Auto-refresh where it meant PALL.
+            0x150 => state.sdcmr & !SDCMR_WRITE_ONLY,
             0x154 => state.sdrtr,
             // `SDSR`: the modes follow the commands; `BUSY` (an F42x's bit 5)
             // never sets and nothing here refreshes, so `RE` stays clear.
@@ -2874,8 +2885,9 @@ mod tests {
         poke(&d, SDCMR, command(0b000, true, false));
         assert_eq!(peek(&d, SDSR), 0);
         // MRD is fourteen bits on an H7.
+        // And the command and its targets read back as zero.
         poke(&d, SDCMR, !0x7);
-        assert_eq!(peek(&d, SDCMR), 0x007f_fff8);
+        assert_eq!(peek(&d, SDCMR), 0x007f_ffe0);
     }
 
     #[test]
