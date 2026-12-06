@@ -71,8 +71,9 @@
 # no EXTI line: the LQFP100 bonds none of them (SYSCFG keeps `ports = 8`), so
 # a board on a bigger package wires the ones it has. `SYSCFG` is the F407's
 # block: `MEMRMP`'s `FB_MODE` and `SWP_FMC` read back zero and swap nothing.
-# The clock tree is the F407 board's 168 MHz configuration; 180 MHz needs
-# over-drive, which PWR answers but nothing re-rates.
+# The clock tree is the F407 board's: RCC re-rates the core and both APB
+# clocks to what the firmware programs, from the HSI out of reset. 180 MHz
+# needs over-drive, which PWR answers; RCC re-rates to it either way.
 
 machine "stm32f427" {
   # Which character port USART2's console attaches to, so two of these can run
@@ -134,12 +135,13 @@ machine "stm32f427" {
   # firmware for one does not run on the other -- so it is a separate class
   # rather than a property. `src/dev/stm32/i2c.rs` sets out the fork.
   #
-  # On APB1, which the clock tree puts at SYSCLK/4 = 42 MHz (RM0090 7.2). The
-  # peripheral's `CR2.FREQ` field is firmware telling the hardware that number;
-  # the number the *emulator* acts on is this clock, which is why `FREQ` is
-  # register storage and this line is not.
+  # On APB1: PCLK1, whatever `RCC_CFGR.PPRE1` makes it (RM0090 §7.2) — 42 MHz
+  # in the Discovery configuration. The peripheral's `CR2.FREQ` field is
+  # firmware telling the hardware that number; the number the *emulator* acts
+  # on is this clock, which is why `FREQ` is register storage and this line is
+  # not.
   object i2c1 "st.i2c" {
-    clock = hse * 21 / 4
+    clock = pclk1
     link  = i2clink
     bus   = i2cbus
   }
@@ -218,13 +220,20 @@ machine "stm32f427" {
   # rather than as a frequency, because that is what keeps it exact: whatever
   # HSE turns out to be, the core runs at 21 times it (ROADMAP.md §4.2).
   #
-  # What is *not* here: HSI, the PLL's own registers, and the AHB/APB
-  # prescalers. Those are RCC's, and `st.rcc` computes every one of them as an
-  # exact rational and publishes it — but it drives no domain, so a guest that
-  # reprograms the PLL changes what RCC reports and changes no rate below. See
-  # the header. The ratios here are what a configured F407 runs at. RTCCLK is
-  # the one exception, below.
+  # The PLL and the prescalers are RCC's: `st.rcc` computes every rate as an
+  # exact rational and re-rates the clock nodes below to it. They start where
+  # the part starts, SYSCLK on the HSI at 16 MHz and every prescaler at /1
+  # (RM0090 §7.2, §7.3.3); the HSI is written as an exact ratio of the crystal
+  # (`src/dev/stm32/rcc.rs`, `drive_domains`, says what that does and does
+  # not model). TIMCLK1/TIMCLK2 are what the timers count: PCLK, doubled when
+  # its prescaler is not /1 (§7.2).
   osc hse = 8000000 Hz
+  object sysclk  "clock" { clock = hse * 2 }
+  object hclk    "clock" { clock = sysclk }
+  object pclk1   "clock" { clock = hclk }
+  object pclk2   "clock" { clock = hclk }
+  object timclk1 "clock" { clock = pclk1 }
+  object timclk2 "clock" { clock = pclk2 }
 
   # The low-speed internal RC, which is the only thing the independent watchdog
   # counts — that is what makes it independent: it is not on the APB and
@@ -287,6 +296,14 @@ machine "stm32f427" {
   space mem    { width = 32 }
   space dmabus { width = 32 }
 
+  # The two AHB-to-APB bridges (RM0090 §2.1.11), each on the APB clock it
+  # feeds. The core's mappings of the APB peripherals sit behind them
+  # (`{ bridge = "apb1" }` below), so a read costs two PCLK cycles from the
+  # first PCLK edge after it and a write is posted (`src/dev/apb_bridge.rs`).
+  # `dmabus`'s mappings do not: the bus matrix is not modelled per master.
+  object apb1 "amba.apb-bridge" { clock = pclk1 }
+  object apb2 "amba.apb-bridge" { clock = pclk2 }
+
   # -- the core --------------------------------------------------------------
   #
   # A Cortex-M4 with the DSP extension and an eight-region MPU, and **four**
@@ -305,7 +322,7 @@ machine "stm32f427" {
   # with the option left out — `CPACR` reads zero and a `VMOV` is a NOCP
   # UsageFault — and is what this board said before the unit landed.
   object cpu "cpu.arm.v7m" {
-    clock         = hse * 21
+    clock         = hclk
     space         = mem
     part          = "cortex-m4f"
     priority-bits = 4
@@ -374,6 +391,9 @@ machine "stm32f427" {
     clock   = hse
     variant = "f4"
     hse     = 8000000
+    sysclk  = "sysclk", hclk = "hclk"
+    pclk1   = "pclk1", pclk2 = "pclk2"
+    timclk1 = "timclk1", timclk2 = "timclk2"
     rtcclk  = "rtcclk"
   }
 
@@ -399,26 +419,25 @@ machine "stm32f427" {
   #
   # The clock is **`CK_INT`, not the APB bus clock**, and on an F4 the two are
   # not the same number: RM0090 §7.2 says that when an APB prescaler is other
-  # than 1 the timer clocks are *twice* the APB clock. This board runs the
-  # documented 168 MHz configuration — HPRE = 1, PPRE1 = 4, PPRE2 = 2 — so
-  # PCLK1 is 42 MHz and an APB1 timer counts at 84 MHz, PCLK2 is 84 MHz and an
-  # APB2 timer counts at 168 MHz. The doubling is applied here rather than in
-  # the device, because which half of that rule applies is a property of how the
-  # board programmed RCC and the device cannot see it.
-  object tim1  "st.tim" { clock = hse * 21,     variant = "advanced", channels = 4 }
-  object tim2  "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 4, width = 32 }
-  object tim3  "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 4 }
-  object tim4  "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 4 }
-  object tim5  "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 4, width = 32 }
-  object tim6  "st.tim" { clock = hse * 21 / 2, variant = "basic" }
-  object tim7  "st.tim" { clock = hse * 21 / 2, variant = "basic" }
-  object tim8  "st.tim" { clock = hse * 21,     variant = "advanced", channels = 4 }
-  object tim9  "st.tim" { clock = hse * 21,     variant = "general",  channels = 2 }
-  object tim10 "st.tim" { clock = hse * 21,     variant = "general",  channels = 1 }
-  object tim11 "st.tim" { clock = hse * 21,     variant = "general",  channels = 1 }
-  object tim12 "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 2 }
-  object tim13 "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 1 }
-  object tim14 "st.tim" { clock = hse * 21 / 2, variant = "general",  channels = 1 }
+  # than 1 the timer clocks are *twice* the APB clock. RCC computes that as
+  # TIMCLK1 and TIMCLK2 and re-rates them: in the documented 168 MHz
+  # configuration — HPRE = 1, PPRE1 = 4, PPRE2 = 2 — PCLK1 is 42 MHz and an
+  # APB1 timer counts at 84 MHz, PCLK2 is 84 MHz and an APB2 timer counts at
+  # 168 MHz.
+  object tim1  "st.tim" { clock = timclk2,     variant = "advanced", channels = 4 }
+  object tim2  "st.tim" { clock = timclk1, variant = "general",  channels = 4, width = 32 }
+  object tim3  "st.tim" { clock = timclk1, variant = "general",  channels = 4 }
+  object tim4  "st.tim" { clock = timclk1, variant = "general",  channels = 4 }
+  object tim5  "st.tim" { clock = timclk1, variant = "general",  channels = 4, width = 32 }
+  object tim6  "st.tim" { clock = timclk1, variant = "basic" }
+  object tim7  "st.tim" { clock = timclk1, variant = "basic" }
+  object tim8  "st.tim" { clock = timclk2,     variant = "advanced", channels = 4 }
+  object tim9  "st.tim" { clock = timclk2,     variant = "general",  channels = 2 }
+  object tim10 "st.tim" { clock = timclk2,     variant = "general",  channels = 1 }
+  object tim11 "st.tim" { clock = timclk2,     variant = "general",  channels = 1 }
+  object tim12 "st.tim" { clock = timclk1, variant = "general",  channels = 2 }
+  object tim13 "st.tim" { clock = timclk1, variant = "general",  channels = 1 }
+  object tim14 "st.tim" { clock = timclk1, variant = "general",  channels = 1 }
 
   # -- the DMA controllers ---------------------------------------------------
   #
@@ -455,8 +474,8 @@ machine "stm32f427" {
   # rows of the table are missing rather than wrong; `st.tim` and `stm32.sdio`
   # are the two that do, and between them they cover most of both tables. Every
   # unwired `req` input still serves memory-to-memory transfers.
-  object dma1 "st.dma" { clock = hse * 21 / 4, space = dmabus, variant = "stream" }
-  object dma2 "st.dma" { clock = hse * 21 / 4, space = dmabus, variant = "stream" }
+  object dma1 "st.dma" { clock = hclk / 4, space = dmabus, variant = "stream" }
+  object dma2 "st.dma" { clock = hclk / 4, space = dmabus, variant = "stream" }
 
   # -- the Chrom-ART accelerator ---------------------------------------------
   #
@@ -469,7 +488,7 @@ machine "stm32f427" {
   # (`DMA2D_IRQn`), and its clock is `RCC_AHB1ENR.DMA2DEN`, bit 23: until the
   # firmware sets it, the block reads zero and drops writes.
   param dma2d-off = 0xb000       # AHB1 + 0xB000
-  object dma2d "st.dma2d" { clock = hse * 21, space = dmabus, variant = "f4" }
+  object dma2d "st.dma2d" { clock = hclk, space = dmabus, variant = "f4" }
   wire dma2d.irq     -> cpu.irq90     # DMA2D
   wire rcc.ahb1en23  -> dma2d.enable  # DMA2DEN
   wire rcc.ahb1rst23 -> dma2d.reset   # DMA2DRST
@@ -632,7 +651,7 @@ machine "stm32f427" {
   #
   # Both drive `reset`, and both are wired to the core's reset input below.
   object iwdg "st.iwdg" { clock = lsi,           window = false }
-  object wwdg "st.wwdg" { clock = hse * 21 / 4,  wdgtb-shift = 7 }
+  object wwdg "st.wwdg" { clock = pclk1,         wdgtb-shift = 7 }
 
   # -- the debug block -------------------------------------------------------
   #
@@ -776,21 +795,21 @@ machine "stm32f427" {
   #
   # APB1 from the bottom: the nine timers it carries, the two watchdogs, the
   # USART, I2C1 and the power controller.
-  map mem apb1-base + tim-stride * 0 size 0x64 = tim2
-  map mem apb1-base + tim-stride * 1 size 0x64 = tim3
-  map mem apb1-base + tim-stride * 2 size 0x64 = tim4
-  map mem apb1-base + tim-stride * 3 size 0x64 = tim5
-  map mem apb1-base + tim-stride * 4 size 0x64 = tim6
-  map mem apb1-base + tim-stride * 5 size 0x64 = tim7
-  map mem apb1-base + tim-stride * 6 size 0x64 = tim12
-  map mem apb1-base + tim-stride * 7 size 0x64 = tim13
-  map mem apb1-base + tim-stride * 8 size 0x64 = tim14
-  map mem apb1-base + wwdg-off   size 0x0c = wwdg
-  map mem apb1-base + iwdg-off   size 0x14 = iwdg
-  map mem apb1-base + usart2-off size 0x2c = usart2
-  map mem apb1-base + i2c1-off   size 0x28 = i2c1
-  map mem apb1-base + pwr-off    size 0x08 = pwr
-  map mem apb1-base + rtc-off    size 0xd0 = rtc
+  map mem apb1-base + tim-stride * 0 size 0x64 = tim2 { bridge = "apb1" }
+  map mem apb1-base + tim-stride * 1 size 0x64 = tim3 { bridge = "apb1" }
+  map mem apb1-base + tim-stride * 2 size 0x64 = tim4 { bridge = "apb1" }
+  map mem apb1-base + tim-stride * 3 size 0x64 = tim5 { bridge = "apb1" }
+  map mem apb1-base + tim-stride * 4 size 0x64 = tim6 { bridge = "apb1" }
+  map mem apb1-base + tim-stride * 5 size 0x64 = tim7 { bridge = "apb1" }
+  map mem apb1-base + tim-stride * 6 size 0x64 = tim12 { bridge = "apb1" }
+  map mem apb1-base + tim-stride * 7 size 0x64 = tim13 { bridge = "apb1" }
+  map mem apb1-base + tim-stride * 8 size 0x64 = tim14 { bridge = "apb1" }
+  map mem apb1-base + wwdg-off   size 0x0c = wwdg { bridge = "apb1" }
+  map mem apb1-base + iwdg-off   size 0x14 = iwdg { bridge = "apb1" }
+  map mem apb1-base + usart2-off size 0x2c = usart2 { bridge = "apb1" }
+  map mem apb1-base + i2c1-off   size 0x28 = i2c1 { bridge = "apb1" }
+  map mem apb1-base + pwr-off    size 0x08 = pwr { bridge = "apb1" }
+  map mem apb1-base + rtc-off    size 0xd0 = rtc { bridge = "apb1" }
 
   # And the debug block, which is on neither APB. It is in `mem` and **not** in
   # `dmabus`: the private peripheral bus belongs to the processor that owns it
@@ -800,14 +819,14 @@ machine "stm32f427" {
 
   # APB2: the two advanced timers at the bottom, then SYSCFG and EXTI, then the
   # TIM9/TIM10/TIM11 run four kilobytes up.
-  map mem apb2-base + tim-stride * 0 size 0x64 = tim1
-  map mem apb2-base + tim-stride * 1 size 0x64 = tim8
-  map mem apb2-base + syscfg-off size 0x24 = syscfg
-  map mem apb2-base + exti-off   size 0x18 = exti
-  map mem apb2-base + sdio-off   size 0x400 = sdio
-  map mem apb2-base + tim9-off + tim-stride * 0 size 0x64 = tim9
-  map mem apb2-base + tim9-off + tim-stride * 1 size 0x64 = tim10
-  map mem apb2-base + tim9-off + tim-stride * 2 size 0x64 = tim11
+  map mem apb2-base + tim-stride * 0 size 0x64 = tim1 { bridge = "apb2" }
+  map mem apb2-base + tim-stride * 1 size 0x64 = tim8 { bridge = "apb2" }
+  map mem apb2-base + syscfg-off size 0x24 = syscfg { bridge = "apb2" }
+  map mem apb2-base + exti-off   size 0x18 = exti { bridge = "apb2" }
+  map mem apb2-base + sdio-off   size 0x400 = sdio { bridge = "apb2" }
+  map mem apb2-base + tim9-off + tim-stride * 0 size 0x64 = tim9 { bridge = "apb2" }
+  map mem apb2-base + tim9-off + tim-stride * 1 size 0x64 = tim10 { bridge = "apb2" }
+  map mem apb2-base + tim9-off + tim-stride * 2 size 0x64 = tim11 { bridge = "apb2" }
 
   # AHB1. The six GPIO ports the LQFP100 bonds, at A + n * 0x400: A, B, C, D, E,
   # then H, which is 7. F, G, I, J and K exist on the die and have no pins in
@@ -1476,15 +1495,15 @@ machine "stm32f427" {
   object uart7  "st.usart" { clock = uartclk / 160, variant = "f4", port = "uart7" }
   object uart8  "st.usart" { clock = uartclk / 160, variant = "f4", port = "uart8" }
 
-  object spi1 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
-  object spi2 "stm32.spi" { clock = hse * 21 / 4, variant = "f4", link = "wired" }
-  object spi3 "stm32.spi" { clock = hse * 21 / 4, variant = "f4", link = "wired" }
-  object spi4 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
-  object spi5 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
-  object spi6 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
+  object spi1 "stm32.spi" { clock = pclk2, variant = "f4", link = "wired" }
+  object spi2 "stm32.spi" { clock = pclk1, variant = "f4", link = "wired" }
+  object spi3 "stm32.spi" { clock = pclk1, variant = "f4", link = "wired" }
+  object spi4 "stm32.spi" { clock = pclk2, variant = "f4", link = "wired" }
+  object spi5 "stm32.spi" { clock = pclk2, variant = "f4", link = "wired" }
+  object spi6 "stm32.spi" { clock = pclk2, variant = "f4", link = "wired" }
 
-  object i2c2 "st.i2c" { clock = hse * 21 / 4, link = i2clink, bus = "i2c2" }
-  object i2c3 "st.i2c" { clock = hse * 21 / 4, link = i2clink, bus = "i2c3" }
+  object i2c2 "st.i2c" { clock = pclk1, link = i2clink, bus = "i2c2" }
+  object i2c3 "st.i2c" { clock = pclk1, link = i2clink, bus = "i2c3" }
 
   # GPIOF–K: register files on the die and no pins in the LQFP100 (the
   # datasheet's pinout), so nothing outside drives them and none of their
@@ -1500,21 +1519,21 @@ machine "stm32f427" {
   # Each block at its own size and the rest of its kilobyte a hole, as above:
   # a U(S)ART's F4 face stops at `GTPR` (+0x18), an SPI's at `I2SPR` (+0x20),
   # an I2C's at `FLTR` (+0x24), a port's at `AFRH` (+0x24).
-  map mem apb2-base + usart1-off size 0x1c = usart1
-  map mem apb2-base + usart6-off size 0x1c = usart6
-  map mem apb2-base + spi1-off   size 0x24 = spi1
-  map mem apb2-base + spi4-off   size 0x24 = spi4
-  map mem apb2-base + spi5-off   size 0x24 = spi5
-  map mem apb2-base + spi6-off   size 0x24 = spi6
-  map mem apb1-base + spi2-off   size 0x24 = spi2
-  map mem apb1-base + spi3-off   size 0x24 = spi3
-  map mem apb1-base + usart3-off size 0x1c = usart3
-  map mem apb1-base + uart4-off  size 0x1c = uart4
-  map mem apb1-base + uart5-off  size 0x1c = uart5
-  map mem apb1-base + i2c2-off   size 0x28 = i2c2
-  map mem apb1-base + i2c3-off   size 0x28 = i2c3
-  map mem apb1-base + uart7-off  size 0x1c = uart7
-  map mem apb1-base + uart8-off  size 0x1c = uart8
+  map mem apb2-base + usart1-off size 0x1c = usart1 { bridge = "apb2" }
+  map mem apb2-base + usart6-off size 0x1c = usart6 { bridge = "apb2" }
+  map mem apb2-base + spi1-off   size 0x24 = spi1 { bridge = "apb2" }
+  map mem apb2-base + spi4-off   size 0x24 = spi4 { bridge = "apb2" }
+  map mem apb2-base + spi5-off   size 0x24 = spi5 { bridge = "apb2" }
+  map mem apb2-base + spi6-off   size 0x24 = spi6 { bridge = "apb2" }
+  map mem apb1-base + spi2-off   size 0x24 = spi2 { bridge = "apb1" }
+  map mem apb1-base + spi3-off   size 0x24 = spi3 { bridge = "apb1" }
+  map mem apb1-base + usart3-off size 0x1c = usart3 { bridge = "apb1" }
+  map mem apb1-base + uart4-off  size 0x1c = uart4 { bridge = "apb1" }
+  map mem apb1-base + uart5-off  size 0x1c = uart5 { bridge = "apb1" }
+  map mem apb1-base + i2c2-off   size 0x28 = i2c2 { bridge = "apb1" }
+  map mem apb1-base + i2c3-off   size 0x28 = i2c3 { bridge = "apb1" }
+  map mem apb1-base + uart7-off  size 0x1c = uart7 { bridge = "apb1" }
+  map mem apb1-base + uart8-off  size 0x1c = uart8 { bridge = "apb1" }
   map mem ahb1-base + gpio-stride * 5  size 0x28 = gpiof
   map mem ahb1-base + gpio-stride * 6  size 0x28 = gpiog
   map mem ahb1-base + gpio-stride * 8  size 0x28 = gpioi

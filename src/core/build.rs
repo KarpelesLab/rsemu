@@ -118,6 +118,7 @@ features! {
     "machine-raspi0",
     "machine-seedsigner",
     "dev-watchdog-pin",
+    "dev-apb-bridge",
     "dev-i2c-regfile",
     "dev-ak77xx",
     "dev-bu21023",

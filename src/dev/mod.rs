@@ -360,6 +360,10 @@ pub mod riscv;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-watchdog-pin")))]
 pub mod watchdog;
 
+#[cfg(feature = "dev-apb-bridge")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-apb-bridge")))]
+pub mod apb_bridge;
+
 #[cfg(feature = "dev-i2c-regfile")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-i2c-regfile")))]
 pub mod i2c_regfile;

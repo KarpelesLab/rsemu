@@ -118,10 +118,11 @@ struct Board {
 const BOARDS: &[Board] = &[
     Board {
         name: "stm32f407",
-        hclk: 168_000_000,
-        timclk: 84_000_000,
+        // Out of reset, on the 16 MHz HSI with every prescaler at /1.
+        hclk: 16_000_000,
+        timclk: 16_000_000,
         tim2en: 0x4002_3840, // RCC_APB1ENR
-        pclk1: 42_000_000,
+        pclk1: 16_000_000,
         bdcr: 0x4002_3870,
         pwr_cr: 0x4000_7000,
         dma_en: (0x4002_3830, 1 << 21), // RCC_AHB1ENR.DMA1EN
@@ -1236,7 +1237,9 @@ fn a_timer_started_by_a_write_counts_from_it_in_short_slices() {
 /// that moved it was made, and takes the edge where the round began.
 #[test]
 fn a_timer_without_its_clock_stands_still_and_goes_on() {
-    for board in one_to_one() {
+    // The F407 board wires no peripheral's clock gate but the USB cores'
+    // (docs/platforms/stm32f407.md): its TIM2 counts with `TIM2EN` clear.
+    for board in one_to_one().filter(|b| b.name != "stm32f407") {
         let burn = board.round() * 3 / 8;
         // At four cycles a trip: about 80 and 200 counts of the period.
         let gate = Some((board.round() / 48, board.round() / 20));

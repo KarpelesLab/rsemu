@@ -79,9 +79,10 @@ const SHORT_RLR: u16 = 0x00ff;
 const SHORT_TIMEOUT_NS: u64 = 32_000_000;
 
 /// The `WWDG`'s timeout from `T = 0x7F` with `WDGTB = 0`: 64 decrements of
-/// 4096 PCLK1 cycles each, and the board's PCLK1 is HSE × 21/4 = 42 MHz, so
-/// 262144 / 42e6 s ≈ 6.241 ms (RM0090 §20.3).
-const WWDG_TIMEOUT_NS: u64 = 6_241_523;
+/// 4096 PCLK1 cycles each, and nothing here programs RCC, so PCLK1 is the
+/// 16 MHz HSI the part comes out of reset on: 262144 / 16e6 s = 16.384 ms
+/// (RM0090 §20.3, §7.2).
+const WWDG_TIMEOUT_NS: u64 = 16_384_000;
 
 // ---------------------------------------------------------------------------
 // The same very small Thumb-2 assembler the other two board files use
@@ -323,7 +324,7 @@ fn an_unkicked_iwdg_resets_the_core_and_firmware_reads_iwdgrstf() {
 fn an_unkicked_wwdg_resets_the_core_and_firmware_reads_wwdgrstf() {
     let mut m = boot_with(firmware(&arm_wwdg()));
 
-    // Well short of 6.24 ms.
+    // Well short of 16.4 ms.
     run(&mut m, 4_000_000);
     assert_eq!(
         peek(&m, RCC + CSR) & WWDGRSTF,

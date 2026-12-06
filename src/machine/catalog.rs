@@ -1770,6 +1770,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::esp32::register(&mut reg)?;
     #[cfg(feature = "dev-watchdog-pin")]
     crate::dev::watchdog::register(&mut reg)?;
+    #[cfg(feature = "dev-apb-bridge")]
+    crate::dev::apb_bridge::register(&mut reg)?;
     #[cfg(feature = "dev-i2c-regfile")]
     crate::dev::i2c_regfile::register(&mut reg)?;
     #[cfg(feature = "dev-ak77xx")]
@@ -2020,6 +2022,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::esp32::bind(&mut b)?;
     #[cfg(feature = "dev-watchdog-pin")]
     crate::dev::watchdog::bind(&mut b)?;
+    #[cfg(feature = "dev-apb-bridge")]
+    crate::dev::apb_bridge::bind(&mut b)?;
     #[cfg(feature = "dev-i2c-regfile")]
     crate::dev::i2c_regfile::bind(&mut b)?;
     #[cfg(feature = "dev-ak77xx")]
@@ -2293,6 +2297,8 @@ pub fn classes() -> ClassTable {
     }
     #[cfg(feature = "dev-watchdog-pin")]
     table.insert(crate::dev::watchdog::schema());
+    #[cfg(feature = "dev-apb-bridge")]
+    table.insert(crate::dev::apb_bridge::schema());
     #[cfg(feature = "dev-i2c-regfile")]
     table.insert(crate::dev::i2c_regfile::schema());
     #[cfg(feature = "dev-ak77xx")]

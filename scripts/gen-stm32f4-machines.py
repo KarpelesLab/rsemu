@@ -108,8 +108,9 @@ HEADER = """\
 # no EXTI line: the LQFP100 bonds none of them (SYSCFG keeps `ports = 8`), so
 # a board on a bigger package wires the ones it has. `SYSCFG` is the F407's
 # block: `MEMRMP`'s `FB_MODE` and `SWP_FMC` read back zero and swap nothing.
-# The clock tree is the F407 board's 168 MHz configuration; 180 MHz needs
-# over-drive, which PWR answers but nothing re-rates.
+# The clock tree is the F407 board's: RCC re-rates the core and both APB
+# clocks to what the firmware programs, from the HSI out of reset. 180 MHz
+# needs over-drive, which PWR answers; RCC re-rates to it either way.
 """
 
 # DMA2D, which the F407 does not have: placed after the two DMA controllers.
@@ -126,7 +127,7 @@ DMA2D = """\
   # (`DMA2D_IRQn`), and its clock is `RCC_AHB1ENR.DMA2DEN`, bit 23: until the
   # firmware sets it, the block reads zero and drops writes.
   param dma2d-off = 0xb000       # AHB1 + 0xB000
-  object dma2d "st.dma2d" { clock = hse * 21, space = dmabus, variant = "f4" }
+  object dma2d "st.dma2d" { clock = hclk, space = dmabus, variant = "f4" }
   wire dma2d.irq     -> cpu.irq90     # DMA2D
   wire rcc.ahb1en23  -> dma2d.enable  # DMA2DEN
   wire rcc.ahb1rst23 -> dma2d.reset   # DMA2DRST
@@ -268,8 +269,8 @@ EDITS = [
         "  # panel to work on the part; here it does not, and nothing checks.\n",
     ),
     (
-        '  object dma2 "st.dma" { clock = hse * 21 / 4, space = dmabus, variant = "stream" }\n',
-        '  object dma2 "st.dma" { clock = hse * 21 / 4, space = dmabus, variant = "stream" }\n'
+        '  object dma2 "st.dma" { clock = hclk / 4, space = dmabus, variant = "stream" }\n',
+        '  object dma2 "st.dma" { clock = hclk / 4, space = dmabus, variant = "stream" }\n'
         + DMA2D,
     ),
     (
@@ -361,15 +362,15 @@ SERIAL = """\
   object uart7  "st.usart" { clock = uartclk / 160, variant = "f4", port = "uart7" }
   object uart8  "st.usart" { clock = uartclk / 160, variant = "f4", port = "uart8" }
 
-  object spi1 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
-  object spi2 "stm32.spi" { clock = hse * 21 / 4, variant = "f4", link = "wired" }
-  object spi3 "stm32.spi" { clock = hse * 21 / 4, variant = "f4", link = "wired" }
-  object spi4 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
-  object spi5 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
-  object spi6 "stm32.spi" { clock = hse * 21 / 2, variant = "f4", link = "wired" }
+  object spi1 "stm32.spi" { clock = pclk2, variant = "f4", link = "wired" }
+  object spi2 "stm32.spi" { clock = pclk1, variant = "f4", link = "wired" }
+  object spi3 "stm32.spi" { clock = pclk1, variant = "f4", link = "wired" }
+  object spi4 "stm32.spi" { clock = pclk2, variant = "f4", link = "wired" }
+  object spi5 "stm32.spi" { clock = pclk2, variant = "f4", link = "wired" }
+  object spi6 "stm32.spi" { clock = pclk2, variant = "f4", link = "wired" }
 
-  object i2c2 "st.i2c" { clock = hse * 21 / 4, link = i2clink, bus = "i2c2" }
-  object i2c3 "st.i2c" { clock = hse * 21 / 4, link = i2clink, bus = "i2c3" }
+  object i2c2 "st.i2c" { clock = pclk1, link = i2clink, bus = "i2c2" }
+  object i2c3 "st.i2c" { clock = pclk1, link = i2clink, bus = "i2c3" }
 
   # GPIOF–K: register files on the die and no pins in the LQFP100 (the
   # datasheet's pinout), so nothing outside drives them and none of their
@@ -385,21 +386,21 @@ SERIAL = """\
   # Each block at its own size and the rest of its kilobyte a hole, as above:
   # a U(S)ART's F4 face stops at `GTPR` (+0x18), an SPI's at `I2SPR` (+0x20),
   # an I2C's at `FLTR` (+0x24), a port's at `AFRH` (+0x24).
-  map mem apb2-base + usart1-off size 0x1c = usart1
-  map mem apb2-base + usart6-off size 0x1c = usart6
-  map mem apb2-base + spi1-off   size 0x24 = spi1
-  map mem apb2-base + spi4-off   size 0x24 = spi4
-  map mem apb2-base + spi5-off   size 0x24 = spi5
-  map mem apb2-base + spi6-off   size 0x24 = spi6
-  map mem apb1-base + spi2-off   size 0x24 = spi2
-  map mem apb1-base + spi3-off   size 0x24 = spi3
-  map mem apb1-base + usart3-off size 0x1c = usart3
-  map mem apb1-base + uart4-off  size 0x1c = uart4
-  map mem apb1-base + uart5-off  size 0x1c = uart5
-  map mem apb1-base + i2c2-off   size 0x28 = i2c2
-  map mem apb1-base + i2c3-off   size 0x28 = i2c3
-  map mem apb1-base + uart7-off  size 0x1c = uart7
-  map mem apb1-base + uart8-off  size 0x1c = uart8
+  map mem apb2-base + usart1-off size 0x1c = usart1 { bridge = "apb2" }
+  map mem apb2-base + usart6-off size 0x1c = usart6 { bridge = "apb2" }
+  map mem apb2-base + spi1-off   size 0x24 = spi1 { bridge = "apb2" }
+  map mem apb2-base + spi4-off   size 0x24 = spi4 { bridge = "apb2" }
+  map mem apb2-base + spi5-off   size 0x24 = spi5 { bridge = "apb2" }
+  map mem apb2-base + spi6-off   size 0x24 = spi6 { bridge = "apb2" }
+  map mem apb1-base + spi2-off   size 0x24 = spi2 { bridge = "apb1" }
+  map mem apb1-base + spi3-off   size 0x24 = spi3 { bridge = "apb1" }
+  map mem apb1-base + usart3-off size 0x1c = usart3 { bridge = "apb1" }
+  map mem apb1-base + uart4-off  size 0x1c = uart4 { bridge = "apb1" }
+  map mem apb1-base + uart5-off  size 0x1c = uart5 { bridge = "apb1" }
+  map mem apb1-base + i2c2-off   size 0x28 = i2c2 { bridge = "apb1" }
+  map mem apb1-base + i2c3-off   size 0x28 = i2c3 { bridge = "apb1" }
+  map mem apb1-base + uart7-off  size 0x1c = uart7 { bridge = "apb1" }
+  map mem apb1-base + uart8-off  size 0x1c = uart8 { bridge = "apb1" }
   map mem ahb1-base + gpio-stride * 5  size 0x28 = gpiof
   map mem ahb1-base + gpio-stride * 6  size 0x28 = gpiog
   map mem ahb1-base + gpio-stride * 8  size 0x28 = gpioi
@@ -691,8 +692,8 @@ HEADER_F469 = """\
 # The DCMI is the F427 board's, with no camera fitted. What is still absent:
 # SAI1 and its
 # CS43L22, CAN, Ethernet, the ADCs and the DAC; the panel's reset line
-# (PH7 on the board) drives nothing. The clock tree is the F427 board's
-# 168 MHz configuration, and the PLLSAI that makes the LTDC's clock and the
+# (PH7 on the board) drives nothing. The clock tree is the F427 board's,
+# re-rated by RCC, and the PLLSAI that makes the LTDC's clock and the
 # DSI PLL that makes the lane byte clock are not modelled: both rates are
 # fixed below.
 """
@@ -797,8 +798,8 @@ EXTRA_MAPS_F469 = """\
   # (the host to `TDCCR` at +0x190, the wrapper from `WCFGR` at +0x400 to
   # `WRPCR` at +0x430).
   map mem sdram-base size 256M = fmc.sdram1
-  map mem apb2-base + ltdc-off size 0x400 = ltdc
-  map mem apb2-base + dsi-off  size 0x800 = dsi
+  map mem apb2-base + ltdc-off size 0x400 = ltdc { bridge = "apb2" }
+  map mem apb2-base + dsi-off  size 0x800 = dsi { bridge = "apb2" }
 
   # QUADSPI: `QSPI_R_BASE`, and the flash at `QSPI_BASE`, which code may run
   # out of.

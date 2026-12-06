@@ -235,6 +235,7 @@ full = [
     "dev-uart-ns16550",
     "dev-rcar",
     "dev-watchdog-pin",
+    "dev-apb-bridge",
     "dev-i2c-regfile",
     "dev-ak77xx",
     "dev-bu21023",
@@ -1835,6 +1836,14 @@ machine-seedsigner = ["machine-raspi0", "dev-st77xx", "dev-keypad-matrix"]
 # `no_std + alloc`, no dependencies.
 dev-watchdog-pin = []
 
+# An AHB-to-APB bridge (src/dev/apb_bridge.rs, `amba.apb-bridge`): what a
+# processor's access to an APB peripheral costs. A `map` statement puts a
+# peripheral behind it (`{ bridge = "apb1" }`), and each access is charged to
+# its master: a read for its whole SETUP/ACCESS transfer in the bridge's
+# clock, a write posted. Lazily advanced on the APB clock, so the cost follows
+# the prescaler. `no_std + alloc`, no dependencies.
+dev-apb-bridge = []
+
 # A stand-in I2C target (src/dev/i2c_regfile.rs, `i2c.regfile`): a 256-byte
 # register file with an auto-incrementing pointer at each address it lists,
 # so a board's unmodelled codecs, decoders and serializers acknowledge and
@@ -3267,6 +3276,8 @@ dev-stm32-wb-cpu2 = ["dev-stm32-ipcc", "dep:purecrypto"]
 # loses a peripheral. Adds no dependencies.
 machine-stm32f407 = [
     "cpu-arm-v7m",
+    # The AHB-to-APB bridges the APB peripherals sit behind (issue #153).
+    "dev-apb-bridge",
     # An F407 has FPv4-SP-D16, and firmware built `-mfloat-abi=hard` needs it
     # from its first function call. The board file asks for it by name
     # (`part = "cortex-m4f"`), which the validator refuses without this.
@@ -3324,6 +3335,8 @@ machine-stm32f407 = [
 # Adds no dependencies.
 machine-stm32f427 = [
     "cpu-arm-v7m",
+    # The AHB-to-APB bridges the APB peripherals sit behind (issue #153).
+    "dev-apb-bridge",
     # FPv4-SP-D16, which `part = "cortex-m4f"` asks for by name.
     "cpu-arm-v7m-fp",
     "dev-stm32",

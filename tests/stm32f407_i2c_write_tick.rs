@@ -17,9 +17,9 @@
 //! The firmware stamps `DWT_CYCCNT` after the store to `CR1` that asks for
 //! a START and after the read of `SR1` that finds `SB`, and again after the
 //! store of the address to `DR` and the read that finds `AF`, and keeps both
-//! differences for every transfer. The core runs at `HSE × 21` = 168 MHz and
-//! `I2C1` at `HSE × 21 / 4` = 42 MHz (the board file), so one `PCLK1` tick is
-//! four core clocks.
+//! differences for every transfer. Nothing here programs RCC, so the core
+//! and `I2C1` run where the part comes out of reset: on the 16 MHz HSI with
+//! every prescaler at /1 (RM0090 §7.2), one `PCLK1` tick a core clock.
 #![cfg(feature = "machine-stm32f407")]
 
 use rsemu::core::clock::GlobalTime;
@@ -39,9 +39,9 @@ const I2C_CCR: u64 = 0x1c;
 const RESULT: u64 = 0x2000_0100;
 
 /// Core clocks a second.
-const HZ: u64 = 168_000_000;
+const HZ: u64 = 16_000_000;
 /// Core clocks a `PCLK1` tick.
-const PER_TICK: u64 = 4;
+const PER_TICK: u64 = 1;
 /// How long each run lasts, in microseconds.
 const US: u64 = 2_000;
 
@@ -142,7 +142,7 @@ fn boot(quantum_ns: u64, dma: bool, ccr: u64) -> Machine {
         wr(&m, S0CR, 1 << 10 | 1 << 8 | 1);
     }
     wr(&m, RCC_APB1ENR, rd(&m, RCC_APB1ENR) | 1 << 21);
-    wr(&m, I2C1 + I2C_CR2, 42); // FREQ: the 42 MHz APB1 this board has
+    wr(&m, I2C1 + I2C_CR2, 16); // FREQ: APB1 out of reset, 16 MHz
     wr(&m, I2C1 + I2C_CCR, ccr); // F/S = 0: standard mode
     wr(&m, I2C1, 1); // CR1.PE
     m
@@ -166,7 +166,7 @@ fn drive(m: &mut Machine, slice_ns: Option<u64>) {
     assert_eq!(
         m.clocks().ticks(cpu).expect("a tick count"),
         US * HZ / 1_000_000,
-        "the core is at 168 MHz and at the deadline"
+        "the core is at 16 MHz and at the deadline"
     );
 }
 
@@ -186,23 +186,24 @@ fn record(m: &Machine) -> Vec<(u64, u64)> {
 /// `tests/stm32f407_i2c.rs` quote). The controller charges a START four half
 /// periods and a byte with its acknowledge eighteen (`bus::i2c`,
 /// `START_HALF_PERIODS` and `BYTE_HALF_PERIODS`, after UM10204 §3.1.4–§3.1.6),
-/// so `SB` follows the store to `CR1` by `16 × CCR` core clocks and `AF` the
-/// store to `DR` by `72 × CCR`. What the firmware measures adds its own few
-/// clocks of polling, and the store lands on a `PCLK1` tick, a quarter of
-/// the way to four core clocks at worst — so each latency is within
+/// so `SB` follows the store to `CR1` by `4 × CCR` `PCLK1` ticks and `AF`
+/// the store to `DR` by `18 × CCR`. What the firmware measures adds its own
+/// few clocks of polling, each read of `SR1` held for its APB transfer
+/// behind the bridge — so each latency is within
 /// `[bus - 4, bus + 12)`, and every transfer of every run must report the
 /// same sequence as the reference: a one-millisecond quantum run in one call
 /// with the DMA idle, where the core is alone on its crystal and catch-up
 /// follows it.
 ///
-/// Before the controller placed a write at its writer, the runs with a DMA
-/// stream enabled read: at a millisecond quantum, not one transfer in two
+/// Before the controller placed a write at its writer — on the board's old
+/// fixed 168 MHz tree, `PCLK1` at 42 MHz — the runs with a DMA stream
+/// enabled read: at a millisecond quantum, not one transfer in two
 /// milliseconds; at five microseconds, 133 transfers at either `CCR`, every
 /// START taking 822 or 828 core clocks — a SCL edge per round — and at
 /// `CCR` = 20 every address byte 1 434, less than the 1 440 its bits take.
 #[test]
 fn an_i2c_start_and_address_take_their_bit_times_whatever_the_quantum() {
-    for (ccr, transfers) in [(10, 335), (20, 171)] {
+    for (ccr, transfers) in [(10, 110), (20, 59)] {
         let start = 4 * ccr * PER_TICK;
         let byte = 18 * ccr * PER_TICK;
         let mut reference = boot(1_000_000, false, ccr);

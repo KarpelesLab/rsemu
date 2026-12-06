@@ -338,7 +338,8 @@ fn a_dma2d_frame_reaches_the_dsi_panel_through_the_ltdc() {
             .all(|p| *p == [0; 3]),
         "asleep and dark out of reset"
     );
-    m.run_for(GlobalTime::from_nanos(30_000_000))
+    // The firmware leaves the core and DMA2D on the 16 MHz HSI.
+    m.run_for(GlobalTime::from_nanos(300_000_000))
         .expect("it runs");
 
     // The end of the refresh, with its interrupt pending, and RDID1.
