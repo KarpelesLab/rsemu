@@ -24,6 +24,7 @@
 //! | [`pm`] | `bcm2835.pm` | the power manager's watchdog, which resets the board, and the reset status it keeps |
 //! | [`cm`] | `bcm2835.cm` | the clock manager: password-guarded control/divisor registers with the BUSY handshake |
 //! | [`rng`] | `bcm2835.rng` | the hardware RNG: a seeded, reproducible stream |
+//! | [`sdhost`] | `bcm2835.sdhost` | the SD host controller Broadcom does not document, the one the stock device tree gives the card: command engine, FIFO, DMA request |
 //! | [`boot`] | `bcm2835.boot` | the firmware's hand-off: kernel, device tree, command line and `config.txt` off the SD card's FAT partition, and the stub that enters the kernel |
 //! | [`fat`] | — | a read-only FAT12/16/32 reader for the boot partition (no class) |
 //!
@@ -57,6 +58,7 @@ pub mod mbox;
 pub mod pm;
 pub mod pwm;
 pub mod rng;
+pub mod sdhost;
 pub mod spi;
 pub mod systimer;
 
@@ -73,6 +75,7 @@ pub use mbox::Mbox;
 pub use pm::Pm;
 pub use pwm::Pwm;
 pub use rng::Rng;
+pub use sdhost::SdHost;
 pub use spi::Spi;
 pub use systimer::SysTimer;
 
@@ -95,6 +98,7 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     pm::register(registry)?;
     pwm::register(registry)?;
     rng::register(registry)?;
+    sdhost::register(registry)?;
     spi::register(registry)?;
     systimer::register(registry)
 }
@@ -118,6 +122,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     pm::bind(bindings)?;
     pwm::bind(bindings)?;
     rng::bind(bindings)?;
+    sdhost::bind(bindings)?;
     spi::bind(bindings)?;
     systimer::bind(bindings)
 }
@@ -139,6 +144,7 @@ pub fn schemas() -> Vec<ClassSchema> {
         pm::schema(),
         pwm::schema(),
         rng::schema(),
+        sdhost::schema(),
         spi::schema(),
         systimer::schema(),
     ]

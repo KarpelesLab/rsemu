@@ -10,8 +10,9 @@
 //! test reads back what each step should have left behind.
 //!
 //! A real Linux boot is the last test: the SeedSigner OS `pi0` image off its
-//! own FAT partition, to its init process,, behind `RSEMU_RASPI0_IMAGE` (fetched by
-//! `scripts/fetch-testdata.sh seedsigner`; never committed).
+//! own FAT partition, to its init process and to the card read back through
+//! the SDHOST as `mmcblk0` with its partition, behind `RSEMU_RASPI0_IMAGE`
+//! (fetched by `scripts/fetch-testdata.sh seedsigner`; never committed).
 
 #![cfg(all(feature = "machine-raspi0", feature = "std"))]
 
@@ -220,7 +221,7 @@ fn the_board_snapshots_mid_run_and_resumes_to_the_same_end() {
 }
 
 /// The whole machine's state hash after 20 ms of the bare-metal program.
-const END_STATE_HASH: u64 = 0x9faf_9761_7a73_f832;
+const END_STATE_HASH: u64 = 0x4aee_979a_0737_dd1e;
 
 /// The core's sixteen registers and the CPSR, read out of its snapshot chunk
 /// (`cpu.arm` writes them first), for a progress line on a long boot.
@@ -274,8 +275,20 @@ fn seedsigner_os_boots_linux_to_userspace() {
         &[("cmdline-extra", "console=ttyAMA0,115200")],
     );
     let mut out = Vec::new();
-    let wanted = std::env::var("RSEMU_RASPI0_EXPECT")
-        .unwrap_or_else(|_| String::from("Run /init as init process"));
+    // By default both userspace and the card: the kernel's SD host driver
+    // probes asynchronously, so either may come first.
+    let (wanted, card) = match std::env::var("RSEMU_RASPI0_EXPECT") {
+        Ok(w) => (w, None),
+        Err(_) => (
+            String::from("Run /init as init process"),
+            Some("mmcblk0: p1"),
+        ),
+    };
+    let seen = |log: &str, out: &[u8]| {
+        let out = String::from_utf8_lossy(out);
+        (log.contains(&wanted) || out.contains(&wanted))
+            && card.is_none_or(|c| log.contains(c) || out.contains(c))
+    };
     let trace = std::env::var_os("RSEMU_RASPI0_TRACE").is_some();
     let mut log = String::new();
     for step in 0..seconds * 10 {
@@ -295,7 +308,7 @@ fn seedsigner_os_boots_linux_to_userspace() {
         }
         if step % 5 == 4 {
             log = kernel_log(&b.machine);
-            if log.contains(&wanted) || String::from_utf8_lossy(&out).contains(&wanted) {
+            if seen(&log, &out) {
                 break;
             }
         }
@@ -305,8 +318,8 @@ fn seedsigner_os_boots_linux_to_userspace() {
     }
     eprintln!("{log}");
     assert!(
-        log.contains(&wanted) || String::from_utf8_lossy(&out).contains(&wanted),
-        "no {wanted:?} in the kernel's log"
+        seen(&log, &out),
+        "no {wanted:?} (and {card:?}) in the kernel's log"
     );
 }
 

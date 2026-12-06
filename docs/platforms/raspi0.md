@@ -41,16 +41,31 @@ the Secure state and nothing on this board executes `SMC`.
 | `0x20104000` | `0x7e104000` | RNG | `bcm2835.rng` |
 | `0x20200000` | `0x7e200000` | GPIO | `bcm2835.gpio` |
 | `0x20201000` | `0x7e201000` | PL011 (`console`) | `uart.pl011` |
+| `0x20202000` | `0x7e202000` | SDHOST, the card in `sd0` (the host the stock tree uses) | `bcm2835.sdhost` |
 | `0x20204000` | `0x7e204000` | SPI0 (bus `spi0`) | `bcm2835.spi` |
 | `0x20205000`, `0x20804000`, `0x20805000` | | BSC0–2 (buses `i2c0`–`i2c2`) | `bcm2835.bsc` |
 | `0x2020c000` | `0x7e20c000` | PWM | `bcm2835.pwm` |
 | `0x20215000` | `0x7e215000` | AUX: mini UART (`serial1`), SPI1, SPI2 | `bcm2835.aux` |
-| `0x20300000` | `0x7e300000` | EMMC (Arasan SDHCI), the card in `sd0` | `bcm2835.emmc` |
+| `0x20300000` | `0x7e300000` | EMMC (Arasan SDHCI), the same card in `sd0` | `bcm2835.emmc` |
 
-Placeholders (storage that reads back, labelled in the machine file): the SD
-host controller at `0x20202000` that the kernel's tree enables and Broadcom
-does not document, I2S, the thermal sensor, the DWC OTG controller and its
-second window, the VCHIQ doorbells and the power manager's second window.
+Placeholders (storage that reads back, labelled in the machine file): I2S,
+the thermal sensor, the DWC OTG controller and its second window, the VCHIQ
+doorbells and the power manager's second window.
+
+Both SD hosts hold the one socket. On the board GPIO 48–53's function select
+gives the slot's lines to the SDHOST (ALT0) or the EMMC (ALT3); the model does
+not route them, and whichever host the guest drives reaches the card. The
+stock tree enables the SDHOST and disables the EMMC.
+
+The SDHOST ([`sdhost.rs`](../../src/dev/bcm2835/sdhost.rs)) is not in
+Broadcom's document. Its register map is taken from FreeBSD's
+BSD-2-Clause `bcm2835_sdhost.c`, attributed in the file; what Linux needs of
+the parts that leaves open — the state field it polls for the end of a
+transfer, which completion flags latch — was learnt black-box against the
+SeedSigner kernel. The clock manager comes out of reset with the VPU clock
+running (its generator at `0x20101008` was identified the same way), because
+the SDHOST driver divides by that rate; it runs off the oscillator at
+19.2 MHz rather than PLLC's 250 MHz, the PLL registers being undocumented.
 
 ## How it boots
 
@@ -99,15 +114,17 @@ image is fetched by `scripts/fetch-testdata.sh seedsigner`). Along the way the
 kernel identifies the core (`ARMv6-compatible processor [410fb767] revision
 7`, the VFP11, six breakpoint registers through CP14), takes its clocksource
 and tick from the system timer, talks to the firmware model through the
-mailbox, locks the clock manager's PLLs, registers the RNG and SPI0.
+mailbox, locks the clock manager's PLLs, registers the RNG and SPI0, and
+reads the card through the SDHOST by PIO (`mmc0: new high speed SD card`,
+`mmcblk0: p1`) — the test waits for that as well as for init.
 
 That kernel is built with **no serial driver** — neither the PL011 nor the
 mini UART — so it prints nothing on any port, and the test reads its log ring
 out of guest memory instead. Expected noise in that log: `bcm2708_fb` asks for
 a display count the firmware wiki does not document; `vchiq` finds no
-VideoCore to talk to; the SD host placeholder divides by a zero clock and
-times out its commands (the root filesystem is the initramfs, so nothing waits
-on it).
+VideoCore to talk to; the SDHOST driver finds no DMA channel and falls back
+to PIO — this kernel never reads the DMA controller's registers at all, so no
+DMA engine driver appears to bind (SPI0 reports the same missing channel).
 
 Learnt by running the image, black-box: the clock manager's PLL lock word at
 `0x20101114`, which the kernel polls and Broadcom does not document, and the
@@ -121,8 +138,9 @@ kernel touches before it has a console.
 - The camera: CSI/Unicam and the ISP are reachable only through VCHIQ/MMAL,
   which would be a named high-level boundary; the camera sensors themselves are
   #137's.
-- The SD host controller (`sdhost`), which the stock tree prefers over the
-  EMMC for the card, and USB (the Pi's DWC OTG runs in DMA mode, which the
-  STM32-shaped `usb.dwc2` does not).
+- USB (the Pi's DWC OTG runs in DMA mode, which the STM32-shaped `usb.dwc2`
+  does not).
+- The SDHOST's DMA path is modelled (`dreq` on DMA request 13) and unit
+  tested, but not yet exercised by a guest: the SeedSigner kernel uses PIO.
 - `dtoverlay=`.
 - HDMI, composite, audio, VCHIQ.

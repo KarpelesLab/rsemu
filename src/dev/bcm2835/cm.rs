@@ -31,6 +31,10 @@
 //!   the note on `LOCK` for where that offset comes from: a black-box trace,
 //!   since Broadcom's document omits the PLLs).
 //!
+//! * the VPU clock generator at `0x08`/`0x0c` comes out of reset running, as
+//!   the firmware leaves it for the ARM, so a kernel that derives a
+//!   peripheral's rate from it computes one (see `as_firmware_leaves_it`).
+//!
 //! # Sources
 //!
 //! Broadcom, *BCM2835 ARM Peripherals*, §6.3 and Tables 6-34 and 6-35; the
@@ -96,6 +100,37 @@ const LOCK: u64 = 0x114;
 
 /// What the lock status word reports: every PLL locked.
 const LOCKED: u32 = 0x0000_1f00;
+
+/// The VPU (core) clock generator's control and divisor registers.
+///
+/// Not in Broadcom's document either. Identified black-box: the kernel's
+/// clock driver reads this control word when it registers the clock it then
+/// asks the firmware the core clock's maximum rate for, and the SD host's
+/// driver divides by the rate it computes from it.
+const VPU_CTL: u64 = 0x08;
+const VPU_DIV: u64 = 0x0c;
+
+/// `CM_xxCTL.SRC = 1`: the oscillator (Table 6-34's source list).
+const SRC_OSCILLATOR: u32 = 1;
+
+/// `CM_xxDIV.DIVI = 1` (Table 6-35: the integer part in bits 23:12).
+const DIVI_ONE: u32 = 1 << 12;
+
+/// The block as the VideoCore firmware hands it to the ARM.
+///
+/// The firmware has the VPU clock running before the ARM leaves reset, and a
+/// kernel computes its peripherals' rates from it — the SD host divides by
+/// it. On the board it runs off PLLC at the firmware's core rate; the PLL
+/// registers are undocumented, so here the generator is left running off
+/// the documented oscillator source, undivided: 19.2 MHz rather than 250 MHz.
+/// No model times anything by it; what matters is that a driver computes a
+/// rate rather than dividing by zero.
+fn as_firmware_leaves_it() -> Vec<u32> {
+    let mut words = vec![0; WORDS];
+    words[(VPU_CTL / 4) as usize] = SRC_OSCILLATOR | ENAB | BUSY;
+    words[(VPU_DIV / 4) as usize] = DIVI_ONE;
+    words
+}
 
 struct Regs {
     words: Mutex<Vec<u32>>,
@@ -167,7 +202,7 @@ impl Cm {
     pub fn new(props: &Props) -> Result<Cm> {
         props.reader().finish()?;
         let regs = Arc::new(Regs {
-            words: Mutex::with_rank(LockRank::DEVICE, vec![0; WORDS]),
+            words: Mutex::with_rank(LockRank::DEVICE, as_firmware_leaves_it()),
         });
         let region: RegionRef = Arc::new(Region::io(
             CLASS_NAME,
@@ -197,7 +232,7 @@ impl Device for Cm {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        self.regs.words.lock().fill(0);
+        *self.regs.words.lock() = as_firmware_leaves_it();
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
@@ -316,6 +351,16 @@ mod tests {
         // An A2W word at a control-register-shaped offset is not one.
         w(&c, 0x1100, PASSWORD | ENAB);
         assert_eq!(r(&c, 0x1100), ENAB);
+    }
+
+    #[test]
+    fn the_vpu_clock_comes_out_of_reset_running_off_the_oscillator() {
+        let c = Cm::new(&Props::new()).unwrap();
+        assert_eq!(r(&c, VPU_CTL), SRC_OSCILLATOR | ENAB | BUSY);
+        assert_eq!(r(&c, VPU_DIV) >> 12, 1, "DIVI = 1");
+        w(&c, VPU_CTL, PASSWORD);
+        c.reset(ResetKind::Cold);
+        assert_eq!(r(&c, VPU_CTL), SRC_OSCILLATOR | ENAB | BUSY, "and again");
     }
 
     #[test]

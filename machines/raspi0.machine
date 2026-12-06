@@ -30,15 +30,15 @@
 # Modelled: the core (ARMv6KZ, VFPv2, the VMSAv6 MMU, CP15 wait-for-interrupt,
 # the cycle counter), the interrupt controller, the system timer, the ARM
 # timer, GPIO, the PL011 and the mini UART, SPI0 and the AUX SPIs, the three
-# BSC I2C masters, the DMA engines, the EMMC (SDHCI) with a card, PWM, the
-# watchdog, the clock manager's handshake, the RNG, and the mailbox with a
-# behavioural model of the VideoCore's property interface and the framebuffer
-# it allocates (`--screenshot`, `--vnc`, the window).
+# BSC I2C masters, the DMA engines, both SD hosts -- the EMMC (SDHCI) and the
+# SDHOST the kernel's tree gives the card -- PWM, the watchdog, the clock
+# manager's handshake, the RNG, and the mailbox with a behavioural model of
+# the VideoCore's property interface and the framebuffer it allocates
+# (`--screenshot`, `--vnc`, the window).
 #
 # Placeholders: the blocks the Linux kernel probes and this model does not
 # implement are plain `ram` -- storage that reads back what was written -- each
-# labelled at its map line: the SD host controller the kernel's tree prefers
-# over the EMMC (undocumented by Broadcom), the thermal sensor, the USB OTG
+# labelled at its map line: the thermal sensor, the USB OTG
 # controller (whose driver then finds no core ID and gives up), the VCHIQ
 # doorbells and the second power-manager window. An access anywhere else is a
 # bus fault, as on the board; `-p unassigned=read-as-zeros` lets bring-up run
@@ -127,11 +127,17 @@ machine "raspi0" {
   object pwm  "bcm2835.pwm" { }
 
   # -- DMA and the SD card ---------------------------------------------------
-  object dma  "bcm2835.dma"  { clock = apbclk / 1024, space = mem }
-  object emmc "bcm2835.emmc" { slot = sd-slot }
+  #
+  # Two SD hosts, one slot. On the board GPIO 48-53's function select routes
+  # the slot's lines to one of them (ALT0 the SDHOST, ALT3 the EMMC); here both
+  # hold the socket and the one the guest drives reaches the card. The stock
+  # Linux tree enables the SDHOST and disables the EMMC; a bare-metal program
+  # may use either.
+  object dma    "bcm2835.dma"    { clock = apbclk / 1024, space = mem }
+  object emmc   "bcm2835.emmc"   { slot = sd-slot }
+  object sdhost "bcm2835.sdhost" { slot = sd-slot }
 
   # -- placeholders: storage, not models (see the header) ---------------------
-  object sdhost  "ram" { size = 256 }    # 0x20202000: the SD host the kernel's tree enables
   object thermal "ram" { size = 4K }     # 0x20212000: the thermal sensor
   object usb     "ram" { size = 64K }    # 0x20980000: the DWC OTG controller
   object usbmph  "ram" { size = 4K }     # 0x20006000: its second window
@@ -206,6 +212,7 @@ machine "raspi0" {
   wire bscshared.out -> intc.gpu53
   wire spi0.irq    -> intc.gpu54
   wire uart0.irq   -> intc.gpu57
+  wire sdhost.irq  -> intc.gpu56
   wire emmc.irq    -> intc.gpu62
   wire armtimer.irq -> intc.arm-timer
   wire mbox.irq    -> intc.mailbox
@@ -217,4 +224,5 @@ machine "raspi0" {
   wire spi0.dreq-tx -> dma.dreq6
   wire spi0.dreq-rx -> dma.dreq7
   wire emmc.dreq    -> dma.dreq11
+  wire sdhost.dreq  -> dma.dreq13
 }
