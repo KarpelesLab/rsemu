@@ -278,4 +278,42 @@ fn seedsigner_os_draws_on_the_hat() {
     tap(&mut machine, "right");
     screen.capture(&mut s);
     assert_ne!(s.hash(), before, "the joystick moved nothing");
+
+    // Back to Scan and into it: the scanner shows the camera's live picture,
+    // here a field of pure green, through picamera, VCHIQ and MMAL.
+    let scene = rsemu::dev::camera::scene::open(&options.realize.hosts, "camera")
+        .expect("the camera's scene");
+    let (w, h) = (64u32, 48u32);
+    let green = (0..w * h).flat_map(|_| [0u8, 255, 0]).collect();
+    scene.show(Some(
+        rsemu::dev::camera::Image::rgb888(w, h, green).expect("a picture"),
+    ));
+    tap(&mut machine, "left");
+    tap(&mut machine, "press");
+    let mut greens = 0;
+    for _ in 0..30 {
+        machine
+            .run_for(GlobalTime::from_nanos(1_000_000_000))
+            .expect("it runs");
+        screen.capture(&mut s);
+        greens = (0..240)
+            .flat_map(|y| (0..240).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                s.get(*x, *y)
+                    .is_some_and(|[r, g, b]| g > 200 && r < 60 && b < 60)
+            })
+            .count();
+        if greens > 10_000 {
+            break;
+        }
+    }
+    #[cfg(feature = "display-png")]
+    if let Ok(png) = std::env::var("RSEMU_SEEDSIGNER_SCAN_PNG") {
+        let bytes = rsemu::host::display::png::encode(&s).expect("a PNG");
+        std::fs::write(&png, bytes).expect("the PNG");
+    }
+    assert!(
+        greens > 10_000,
+        "the scanner shows no camera picture ({greens} green pixels)"
+    );
 }

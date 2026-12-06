@@ -297,7 +297,9 @@ boots Linux, the SeedSigner application starts, shows its splash and settles
 on its home menu (Scan, Seeds, Tools, Settings) on the HAT's panel, about 30
 virtual seconds in (`seedsigner_os_draws_on_the_hat`, behind
 `RSEMU_RASPI0_IMAGE`; `RSEMU_SEEDSIGNER_PNG` writes the picture out), and
-the joystick moves its selection. Getting
+the joystick moves its selection; pressing Scan opens the QR scanner, which
+shows the host camera scene live through picamera, VCHIQ and MMAL
+(`RSEMU_SEEDSIGNER_SCAN_PNG` writes that screen out). Getting
 there took three fixes, each learnt by running the image:
 
 - the A-profile core now publishes its position through the scheduler's
