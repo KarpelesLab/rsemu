@@ -62,7 +62,11 @@
 //! * `CTRLB.CMD` = 1 sends a repeated start with `ADDR` again, 2 reads the
 //!   next byte (`SB`), 3 sends a stop and leaves the bus idle;
 //! * in smart mode (`SMEN`) a read of `DATA` sends `ACKACT` and, if that is
-//!   an acknowledge, reads the next byte.
+//!   an acknowledge, reads the next byte — which, like `CMD` = 2's, sets `SB`
+//!   only after the nine SCL periods it takes on the wire (`BAUD`'s
+//!   `10 + BAUD + BAUDLOW` generic clock cycles each, §36.6.2.4.1). A driver
+//!   that reads `DATA` and then writes `SB` to clear the flag it served (as
+//!   ASF4-generated code does) would otherwise clear the next byte's too.
 //!
 //! `BUSSTATE` is `IDLE` after a stop, `OWNER` during a transaction, and
 //! firmware's write of `IDLE` out of the reset's `UNKNOWN` is honoured. The
@@ -99,7 +103,10 @@ use crate::host::chardev::{CharDevice, ports};
 use crate::machine::validate::{PortDir, PropSchema};
 
 const CLASS_NAME: &str = "samd51.sercom";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
+
+/// "No byte in flight" in [`State::sb_due`].
+const NO_BYTE: u64 = u64::MAX;
 
 const SWRST: u32 = 1 << 0;
 const ENABLE: u32 = 1 << 1;
@@ -175,6 +182,9 @@ struct State {
     /// I²C: the byte in `DATA`, and whether the transaction reads.
     data: u32,
     reading: bool,
+    /// I²C: the tick a byte the controller is clocking in lands on, setting
+    /// `SB`, or [`NO_BYTE`].
+    sb_due: u64,
     /// SPI: the `ss` input is low.
     ss_low: bool,
     tick: u64,
@@ -200,9 +210,20 @@ impl State {
             rx_next: 0,
             data: 0,
             reading: false,
+            sb_due: NO_BYTE,
             ss_low: false,
             tick,
         }
+    }
+
+    /// I²C: how long a byte and its acknowledge take, in ticks of the
+    /// SERCOM's generic clock: nine SCL periods of `10 + BAUD + BAUDLOW`, or
+    /// `10 + 2 × BAUD` when `BAUDLOW` is zero (§36.6.2.4.1; the rise time
+    /// term is the board's and is left out).
+    fn i2c_byte_ticks(&self) -> u64 {
+        let baud = u64::from(self.baud & 0xff);
+        let low = u64::from(self.baud >> 8 & 0xff);
+        9 * (10 + baud + if low == 0 { baud } else { low })
     }
 
     fn mode(&self) -> u32 {
@@ -398,10 +419,16 @@ impl Sercom {
                     s.flag |= MB;
                 }
                 I2cOp::Read => {
+                    // The next byte takes nine SCL periods to arrive: `SB`
+                    // rises then, not inside the access that asked for it.
+                    // A driver that reads `DATA` and then writes `SB` to
+                    // clear the flag it just served (ASF4's does) would
+                    // otherwise clear the next byte's flag too, and wait for
+                    // it forever.
                     let b = bus.read(Ack::Ack);
                     let mut s = self.state.lock();
                     s.data = u32::from(b);
-                    s.flag |= SB;
+                    s.sb_due = s.tick + s.i2c_byte_ticks();
                 }
                 I2cOp::Stop => {
                     bus.stop();
@@ -702,7 +729,8 @@ impl Peripheral for Sercom {
         w.write_u64(s.rx_next)?;
         w.write_bool(s.reading)?;
         w.write_bool(s.ss_low)?;
-        w.write_u64(s.tick)
+        w.write_u64(s.tick)?;
+        w.write_u64(s.sb_due)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -734,6 +762,7 @@ impl Peripheral for Sercom {
         s.reading = r.read_bool()?;
         s.ss_low = r.read_bool()?;
         s.tick = r.read_u64()?;
+        s.sb_due = r.read_u64()?;
         if let Some((bus, cs)) = self.spi.as_ref()
             && s.ss_low
         {
@@ -749,6 +778,9 @@ impl Peripheral for Sercom {
 
     fn next_event(&self) -> Option<u64> {
         let s = self.state.lock();
+        if s.enabled() && s.mode() == MODE_I2C_MASTER && s.sb_due != NO_BYTE {
+            return Some(s.sb_due.max(s.tick + 1));
+        }
         if !s.enabled() || !s.usart() {
             return None;
         }
@@ -767,6 +799,18 @@ impl Peripheral for Sercom {
         {
             let mut s = self.state.lock();
             if to <= s.tick {
+                return;
+            }
+            if s.sb_due != NO_BYTE {
+                if s.sb_due > to {
+                    s.tick = to;
+                    return;
+                }
+                s.tick = s.sb_due.max(s.tick);
+                s.sb_due = NO_BYTE;
+                if s.enabled() && s.mode() == MODE_I2C_MASTER {
+                    s.flag |= SB;
+                }
                 return;
             }
             let next = if s.enabled() && s.usart() {
@@ -1075,6 +1119,14 @@ mod tests {
         b.poke(0x24, 0x60 << 1 | 1);
         assert_eq!(b.peek_n(0x18, 1), SB);
         assert_eq!(b.peek_n(0x28, 1), 0x11);
+        // Smart mode clocks the next byte in: SB comes nine SCL periods
+        // later (BAUD 0: 10 cycles each), so a driver that writes SB to clear
+        // the flag it served does not clear the next byte's.
+        b.poke_n(0x18, 1, SB);
+        assert_eq!(b.peek_n(0x18, 1), 0, "not yet");
+        periph::run_for(&b, 89);
+        assert_eq!(b.peek_n(0x18, 1), 0, "one cycle short");
+        periph::run_for(&b, 1);
         assert_eq!(b.peek_n(0x18, 1), SB, "smart mode read the next byte");
         b.poke(0x04, SMEN | ACKACT | 3 << 16);
         assert_eq!(b.peek_n(0x28, 1), 0x22);
