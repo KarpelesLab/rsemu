@@ -782,6 +782,11 @@ pub struct Block<P: Peripheral> {
     shared: Arc<Shared<P>>,
     regs: RegionRef,
     windows: Vec<(&'static str, RegionRef)>,
+    /// The input pins handed out by [`Device::sink`]. A net holds its sinks
+    /// weakly ([`SinkPin`]'s contract), so the strong reference has to live
+    /// here: without it every input pin was dropped the moment the machine
+    /// wired it, and no level ever arrived.
+    inputs: Mutex<Vec<Arc<dyn WireSink>>>,
 }
 
 impl<P: Peripheral> fmt::Debug for Block<P> {
@@ -838,6 +843,7 @@ impl<P: Peripheral> Block<P> {
             shared,
             regs,
             windows,
+            inputs: Mutex::with_rank(LockRank::WIRE, Vec::new()),
         }
     }
 
@@ -979,13 +985,12 @@ impl<P: Peripheral> Device for Block<P> {
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
         let line = self.shared.p.input(port)?;
-        Some(SinkPin {
-            sink: Arc::new(Input {
-                shared: Arc::clone(&self.shared),
-                fan: FanIn::new(sources),
-            }),
-            line,
-        })
+        let sink: Arc<dyn WireSink> = Arc::new(Input {
+            shared: Arc::clone(&self.shared),
+            fan: FanIn::new(sources),
+        });
+        self.inputs.lock().push(Arc::clone(&sink));
+        Some(SinkPin { sink, line })
     }
 
     fn export(&self, which: ExportId) -> Option<Export> {
