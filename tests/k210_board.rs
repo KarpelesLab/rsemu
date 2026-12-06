@@ -126,6 +126,15 @@ impl Asm {
         });
         self
     }
+    fn beq(&mut self, rs1: u32, rs2: u32, label: &'static str) -> &mut Self {
+        self.items.push(Item::Branch {
+            funct3: 0,
+            rs1,
+            rs2,
+            label,
+        });
+        self
+    }
     fn j(&mut self, label: &'static str) -> &mut Self {
         self.items.push(Item::Jump { label });
         self
@@ -927,4 +936,101 @@ fn spi3_reads_the_flash_as_memory_through_xip() {
         7 | (2 << 22),
         "ctrlr0, with XIP off"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Idle-loop skipping: exact, and it happens
+// ---------------------------------------------------------------------------
+
+/// The board with `idle-skip` as given, its two harts captured.
+fn board_with_harts(
+    idle_skip: bool,
+    image: Vec<u8>,
+) -> (Machine, Vec<std::sync::Arc<rsemu::cpu::riscv::Hart>>) {
+    use std::sync::Arc;
+
+    use rsemu::core::Captured;
+    use rsemu::cpu::riscv::Hart;
+
+    let harts: Arc<Captured<Hart>> = Arc::new(Captured::new());
+    let kept = Arc::clone(&harts);
+    let mut bindings = catalog::bindings().expect("this build's bindings");
+    bindings.replace("cpu.riscv", move |props| {
+        let hart = Arc::new(Hart::from_props(props)?);
+        kept.push(&hart);
+        Ok(hart)
+    });
+    let mut options = rsemu::machine::BuildOptions::new()
+        .with_classes(catalog::classes())
+        .with_bindings(bindings);
+    options.realize.media.insert("firmware", image);
+    options.realize.media.insert("flash", Vec::new());
+    options.resolve.params.push((
+        String::from("idle-skip"),
+        String::from(if idle_skip { "true" } else { "false" }),
+    ));
+    let entry = catalog::machine("k210").expect("this build ships the board");
+    let registry = catalog::registry().expect("a registry");
+    let machine = rsemu::machine::build(entry.name, entry.source, &registry, &options)
+        .unwrap_or_else(|e| panic!("k210 does not realize: {e}"));
+    let harts = harts.all();
+    assert_eq!(harts.len(), 2);
+    (machine, harts)
+}
+
+/// Hart 1 waits on a flag in SRAM the way MaixPy's second core waits for
+/// work — a load and a branch, back to the load — while hart 0 counts a
+/// register down and then sets the flag; hart 1 then leaves a mark.
+fn flag_wait_program() -> Vec<u8> {
+    const COUNT: i32 = 1800;
+    let mut a = Asm::default();
+    a.csrr(A0, MHARTID).bne(A0, ZERO, "hart1");
+    a.li(T0, COUNT as u64);
+    a.label("count")
+        .word(i_type(0x13, 0, T0, T0, -1))
+        .bne(T0, ZERO, "count");
+    a.li(T0, 600);
+    a.label("count2")
+        .word(i_type(0x13, 0, T0, T0, -1))
+        .bne(T0, ZERO, "count2");
+    a.li(A1, MAILBOX).li(T1, 1).sd(T1, A1, 48);
+    a.label("idle").wfi().j("idle");
+    a.label("hart1");
+    a.li(A1, MAILBOX);
+    a.label("spin")
+        .word(i_type(0x03, 3, T1, A1, 48)) // ld t1, 48(a1)
+        .beq(T1, ZERO, "spin");
+    a.li(T1, 1).sd(T1, A1, 56);
+    a.label("idle1").wfi().j("idle1");
+    a.bytes()
+}
+
+#[test]
+fn an_idle_loop_is_skipped_and_the_board_is_where_running_it_leaves_it() {
+    // `core::idle` on the K210's harts: the same board, the same program,
+    // with idle skipping off and on, in step a slice of guest time at a time
+    // — slices that fall inside the harts' 300-cycle turns as well as on
+    // them — and the whole machine's state hash equal after every one.
+    let (mut off, off_harts) = board_with_harts(false, flag_wait_program());
+    let (mut on, on_harts) = board_with_harts(true, flag_wait_program());
+    let slices = [1_300u64, 170, 2_900, 61];
+    for n in 0..60 {
+        let ns = slices[n % slices.len()];
+        for m in [&mut off, &mut on] {
+            m.run_for(GlobalTime::from_nanos(ns)).expect("it runs");
+        }
+        assert_eq!(
+            off.state_hash().unwrap(),
+            on.state_hash().unwrap(),
+            "slice {n}: the state hash, idle skipping off and on"
+        );
+    }
+    assert_eq!(
+        peek(&on, MAILBOX + 48, Width::U64),
+        1,
+        "hart 0 set the flag"
+    );
+    assert_eq!(peek(&on, MAILBOX + 56, Width::U64), 1, "hart 1 saw it");
+    assert_eq!(off_harts[1].idle_stats().0, 0, "skipping is off");
+    assert!(on_harts[1].idle_stats().0 > 0, "hart 1's wait was skipped");
 }

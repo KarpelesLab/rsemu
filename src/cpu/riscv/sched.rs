@@ -34,6 +34,14 @@
 //!   so the cycles up to the next thing that could change that are charged in
 //!   one step ([`Hart::skip_sleep`]). Exact: cycle counts and state are what
 //!   stepping would have left.
+//! * **So is an idle loop.** With `idle-skip`, the steps are reported to a
+//!   `core::idle` tracker — loads, stores and anything that taints an
+//!   iteration (a trap, a CSR instruction, an atomic, `WFI`, a fetch from
+//!   memory that is not steady) — and at the head of a confirmed loop the
+//!   iterations up to the end of the stretch or the next device event are
+//!   charged in one step ([`Hart::skip_idle_loop`]), `mcycle` and
+//!   `minstret` with them. Exact for the same reason; the tracker module
+//!   has the argument. MaixPy's second core waits for work this way.
 //! * **Coupling.** `core::sched::TickCursor::couple` has the rules; the
 //!   hart's half is [`Hart::parked`], [`csr::Lines`]' gate, and the question
 //!   it asks as it goes to sleep (`Exec::park`).
@@ -297,6 +305,8 @@ enum Paused {
     Asleep,
     /// The `hold` input is asserted: nothing executes.
     Held,
+    /// The hart sits at the head of a confirmed idle loop (`core::idle`).
+    IdleLoop,
 }
 
 impl Hart {
@@ -332,6 +342,14 @@ impl Hart {
     #[must_use]
     pub fn sleep_skipped(&self) -> u64 {
         self.session.lock().skipped
+    }
+
+    /// Diagnostics for idle-loop skipping (`core::idle`): `(skips, cycles
+    /// skipped, the last load that kept a candidate loop from being
+    /// confirmed)`. No part of the hart's state.
+    #[must_use]
+    pub fn idle_stats(&self) -> (u64, u64, Option<u64>) {
+        self.session.lock().idle.stats()
     }
 
     /// The scheduler's cursor has arrived: a coupled hart hands it the means
@@ -428,6 +446,11 @@ impl Hart {
         let owed = {
             let mut session = self.session.lock();
             session.spin.refresh();
+            // The world outside the hart may have moved since the last budget
+            // (`core::idle`): a candidate is re-examined, not trusted.
+            let idle_skip = self.idle_skip;
+            session.idle.set_enabled(idle_skip);
+            session.idle.restart();
             let owed = session.state.debt;
             // Where this hart stands in its own domain is where the forest
             // says the call began, plus the cycles it has already run that
@@ -515,6 +538,7 @@ impl Hart {
                     time_src,
                     timing,
                     spin,
+                    idle,
                     decode,
                     offset,
                     stops,
@@ -534,6 +558,7 @@ impl Hart {
                 )
                 .with_timing(timing)
                 .with_spin(spin)
+                .with_idle(idle)
                 .with_decode(decode)
                 .with_stretch(offset.unwrap_or(0), stops.as_ref(), allowance, used);
                 // The latches are taken when the inputs have been written
@@ -563,10 +588,14 @@ impl Hart {
                         exec.st.csrs.mtime = timer.load(Ordering::Relaxed);
                     }
                     exec.rearm();
+                    let before = exec.st.pc;
                     let n = exec.step();
                     used += n;
                     if n == 0 {
                         break Paused::Stop;
+                    }
+                    if self.idle_skip && exec.idle_step(before, n) && used >= ask_from {
+                        break Paused::IdleLoop;
                     }
                     if exec.unblock {
                         break Paused::Pulse;
@@ -618,6 +647,16 @@ impl Hart {
                     Self::hold_for(&mut session, rest);
                     used += rest;
                 }
+                Paused::IdleLoop => {
+                    let n = self.skip_idle_loop(&mut session, allowance.saturating_sub(used));
+                    used += n;
+                    if n == 0 {
+                        ask_from = used.saturating_add(backoff);
+                        backoff = (backoff * 2).min(SKIP_BACKOFF_MAX);
+                    } else {
+                        backoff = 1;
+                    }
+                }
                 Paused::Asleep => {
                     let n = Self::skip_sleep(&mut session, allowance.saturating_sub(used));
                     used += n;
@@ -631,6 +670,64 @@ impl Hart {
             }
         }
         (used, allowance)
+    }
+
+    /// Skip iterations of the confirmed idle loop the hart sits at the head
+    /// of (`core::idle`): as many whole iterations as fit in `max_cycles`
+    /// and short of the next tick at which a lazily advanced device has an
+    /// event of its own — the only thing, inside one budget, that can change
+    /// what an iteration reads or an input of the hart — always leaving the
+    /// last one to be run. Returns the cycles skipped.
+    ///
+    /// The state after is what running them leaves: the registers and
+    /// memory are an iteration's fixed point, and the cycle count, `mcycle`
+    /// and `minstret` advance by what the iterations charged and retired.
+    /// Nothing happens while an interrupt the next step would take is
+    /// pending, so it is taken where stepping takes it.
+    fn skip_idle_loop(&self, session: &mut Session, max_cycles: u64) -> u64 {
+        let Some(found) = session.idle.confirmed() else {
+            return 0;
+        };
+        if !session
+            .idle
+            .holds(session.state.pc, &session.state.idle_snap())
+        {
+            return 0;
+        }
+        let st = &session.state;
+        // An interrupt both pending and enabled is taken by the next step.
+        // (A Hazard3's external interrupts are its own controller's, which
+        // the lines alone do not say: such a hart is not skipped.)
+        if st.wfi || st.blocked || self.cfg.ext.xh3irq || st.csrs.mie & self.lines.pending() != 0 {
+            return 0;
+        }
+        let period = found.cycles.max(1);
+        let mut iterations = (max_cycles / period).saturating_sub(1);
+        if iterations == 0 {
+            return 0;
+        }
+        if let (Some(cursor), Some(offset)) = (&session.timing.cursor, session.offset) {
+            let at = offset.wrapping_add(session.state.cycles);
+            let deadline = cursor.next_device_event(at);
+            if deadline != u64::MAX {
+                iterations = iterations.min(deadline.saturating_sub(at).saturating_sub(1) / period);
+            }
+        }
+        let n = iterations * period;
+        if n == 0 {
+            return 0;
+        }
+        session.idle.note_skip(n);
+        let retired = iterations * found.steps.len() as u64;
+        let st = &mut session.state;
+        st.cycles = st.cycles.wrapping_add(n);
+        if st.csrs.mcountinhibit & 1 == 0 {
+            st.csrs.mcycle = st.csrs.mcycle.wrapping_add(n);
+        }
+        if st.csrs.mcountinhibit & 0b100 == 0 {
+            st.csrs.minstret = st.csrs.minstret.wrapping_add(retired);
+        }
+        n
     }
 
     /// Pass `cycles` with the `hold` input asserted: the hart's place in its

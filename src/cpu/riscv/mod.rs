@@ -547,6 +547,9 @@ struct Session {
     /// and a snapshot restore replaces it again, and neither must unplug a
     /// detector the machine attached.
     spin: spin::Watch,
+    /// The idle-loop tracker (`core::idle`): derived, like `spin` — never
+    /// saved, restarted every budget — and enabled with `idle-skip`.
+    idle: crate::core::idle::Tracker<exec::IdleSnap>,
     /// What the interpreter has decoded lately, keyed on the encoding
     /// ([`isa::DecodeCache`]). Derived state, and unlike the TLB it is about
     /// no address space and no guest state at all, so nothing ever has to
@@ -667,6 +670,7 @@ impl Hart {
                     skipped: 0,
                     timing: Timing::default(),
                     spin: spin::Watch::new(cfg.requester),
+                    idle: crate::core::idle::Tracker::new(),
                     #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
                     jit: None,
                 },
@@ -1684,8 +1688,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "idle-skip",
             kind: ValueKind::Bool,
             required: false,
-            summary: "step over the time a hart spends asleep in `wfi` or `h3.block` \
-                      (default false)",
+            summary: "step over the time a hart spends asleep in `wfi` or `h3.block`, and \
+                      the iterations of a confirmed idle loop (default false)",
         },
         PropertySpec {
             name: "interleave",

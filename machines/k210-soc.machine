@@ -56,7 +56,9 @@ machine "k210-soc" {
   param console = "console"     # UARTHS: the MaixPy/Krux REPL, 115200 baud
   param engine  = "interp"
   # How the two harts share the host (src/cpu/riscv/sched.rs): `idle-skip`
-  # passes the time a hart sleeps in `wfi` in one step, and `interleave`
+  # passes the time a hart sleeps in `wfi` in one step, and the iterations of
+  # an idle loop (`core::idle`: MaixPy's second core waiting on a flag) in
+  # one step each, exactly; `interleave`
   # couples them so that an IPI reaches a sleeping hart on the cycle it was
   # sent and an executing one within that many cycles. Both act on the
   # interpreter only; a translated engine runs whole quanta, so a run meant

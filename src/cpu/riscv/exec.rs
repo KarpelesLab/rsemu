@@ -54,6 +54,7 @@
 
 use super::Timing;
 use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
+use crate::core::idle;
 use crate::core::sched::Stops;
 use crate::core::space::{
     AccessPurpose, AddressSpace, BusLockGuard, DirectSpan, MemAttrs, MonitorSlot,
@@ -158,6 +159,49 @@ pub(super) struct State {
 /// odd address.
 pub(super) const NO_BRANCH: u64 = u64::MAX;
 
+/// What an idle loop's iteration must leave as it found it
+/// (`core::idle`): every register an instruction can read, and the state
+/// beside them a step moves — the reservation, the timing model's branch
+/// and load-use memory, the sleep flags. The CSRs are not in it: a CSR
+/// instruction, a trap or anything else that writes one taints the
+/// iteration, except `mstatus.FS` and `fcsr`, which floating-point
+/// arithmetic moves, and the counters, which a skip advances.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct IdleSnap {
+    x: [u64; 32],
+    f: [u64; 32],
+    reservation: Option<u64>,
+    btb: u64,
+    load_rd: u8,
+    jumped: bool,
+    wfi: bool,
+    blocked: bool,
+    unblocked: bool,
+    priv_mode: Priv,
+    mstatus: u64,
+    fcsr: u64,
+}
+
+impl State {
+    /// The [`IdleSnap`] of this state.
+    pub(super) fn idle_snap(&self) -> IdleSnap {
+        IdleSnap {
+            x: self.x,
+            f: self.f,
+            reservation: self.reservation,
+            btb: self.btb,
+            load_rd: self.load_rd,
+            jumped: self.jumped,
+            wfi: self.wfi,
+            blocked: self.blocked,
+            unblocked: self.unblocked,
+            priv_mode: self.csrs.priv_mode,
+            mstatus: self.csrs.mstatus,
+            fcsr: self.csrs.fcsr,
+        }
+    }
+}
+
 impl State {
     /// The reset state for a given configuration.
     pub(super) fn new(cfg: &Config) -> State {
@@ -226,6 +270,8 @@ pub(super) struct Exec<'a> {
     /// The cost on the load path is a null test against a niche-packed
     /// reference, ahead of the watch's own disarmed test.
     spin: Option<&'a mut Watch>,
+    /// The idle-loop tracker, when the session lent one (`core::idle`).
+    idle: Option<&'a mut idle::Tracker<IdleSnap>>,
     /// The hart's decode memo, when the borrow was lent one
     /// ([`Exec::with_decode`]).
     decode: Option<&'a mut isa::DecodeCache>,
@@ -386,6 +432,7 @@ impl<'a> Exec<'a> {
             attrs,
             data_attrs: attrs,
             spin: None,
+            idle: None,
             monitor,
             used: 0,
             next_pc: this_pc,
@@ -558,6 +605,39 @@ impl<'a> Exec<'a> {
     pub(super) fn with_spin(mut self, spin: &'a mut Watch) -> Exec<'a> {
         self.spin = Some(spin);
         self
+    }
+
+    /// Lend this borrow the hart's idle-loop tracker (`core::idle`), which
+    /// the accesses and the traps of the steps it makes are reported to.
+    pub(super) fn with_idle(mut self, idle: &'a mut idle::Tracker<IdleSnap>) -> Exec<'a> {
+        self.idle = Some(idle);
+        self
+    }
+
+    /// The idle-loop tracker, while it is recording an iteration.
+    #[inline]
+    fn idle_recording(&mut self) -> Option<&mut idle::Tracker<IdleSnap>> {
+        self.idle.as_deref_mut().filter(|t| t.recording())
+    }
+
+    /// Tell the idle-loop tracker that something outside the register file
+    /// moved: this iteration is no fixed point.
+    #[inline]
+    fn idle_taint(&mut self) {
+        if let Some(t) = self.idle_recording() {
+            t.taint();
+        }
+    }
+
+    /// Tell the idle-loop tracker about the step just made, from `before`,
+    /// charging `n` cycles; whether the hart now sits at the head of a
+    /// confirmed idle loop.
+    pub(super) fn idle_step(&mut self, before: u64, n: u64) -> bool {
+        let Some(t) = self.idle.as_deref_mut() else {
+            return false;
+        };
+        let st = &*self.st;
+        t.step(before, st.pc, n, || st.idle_snap(), self.space)
     }
 
     /// Tell the cursor where this hart has got to, immediately before an
@@ -1212,6 +1292,13 @@ impl<'a> Exec<'a> {
     /// One write that does not cross a page boundary.
     fn write_once(&mut self, vaddr: u64, width: Width, value: u64) -> Result<(), Trap> {
         let phys = self.translate(vaddr, Access::Store, width.bytes())?;
+        let space = self.space;
+        if let Some(t) = self.idle.as_deref_mut()
+            && t.watching_stores()
+        {
+            let kind = space.store_kind(phys, width);
+            t.store(phys, width.bytes() as u8, kind, space);
+        }
         if !self.paid {
             self.charge();
         }
@@ -1436,8 +1523,21 @@ impl<'a> Exec<'a> {
             // (`core::spin`). The misaligned path below is not watched — it is
             // eight separate byte reads, and a poll loop is not misaligned.
             let phys = self.translate(vaddr, Access::Load, bytes)?;
-            let value = self.read_at(vaddr, phys, width, Access::Load)?;
             let space = self.space;
+            let steady = match self.idle_recording() {
+                Some(t) => {
+                    let steady = space.steady_read(phys, width);
+                    t.load(phys, steady);
+                    Some(steady)
+                }
+                None => None,
+            };
+            let value = self.read_at(vaddr, phys, width, Access::Load)?;
+            if steady == Some(true)
+                && let Some(t) = self.idle_recording()
+            {
+                t.loaded_value(phys, bytes as u8, value);
+            }
             let pc = self.this_pc;
             if let Some(watch) = self.spin.as_deref_mut() {
                 watch.load(space, pc, vaddr, phys, value);
@@ -1450,6 +1550,8 @@ impl<'a> Exec<'a> {
                 tval: vaddr,
             });
         }
+        // Byte by byte, unwatched: no idle loop is misaligned.
+        self.idle_taint();
         let mut value = 0u64;
         for i in 0..bytes {
             // In the guest's width: Volume I, "The memory address space is
@@ -1582,6 +1684,12 @@ impl<'a> Exec<'a> {
     #[inline]
     fn fetch_half(&mut self, pc: u64) -> Result<u64, Trap> {
         let phys = self.translate_fetch(pc, 2)?;
+        let space = self.space;
+        if let Some(t) = self.idle_recording()
+            && !space.steady_fetch(phys, Width::U16)
+        {
+            t.taint();
+        }
         self.read_at(pc, phys, Width::U16, Access::Fetch)
     }
 
@@ -1765,6 +1873,8 @@ impl<'a> Exec<'a> {
     /// into `xPP`, and the hart moves to the handling privilege. Delegation
     /// decides which of the two register sets is used.
     pub(super) fn enter_trap(&mut self, trap: Trap, interrupt: bool) {
+        // An exception, synchronous or not, is no part of an idle loop here.
+        self.idle_taint();
         // Taking a trap ends any load streak: a loop waiting on a handler that
         // is legitimately slow is not stuck (`core::spin`).
         if let Some(watch) = self.spin.as_deref_mut() {
@@ -2227,10 +2337,11 @@ impl<'a> Exec<'a> {
             // and the one case it leaves uncovered, are in that module's
             // documentation.
             Op::Fence => sync::fence(sync::Ordering::SeqCst),
-            Op::FenceI => {}
+            Op::FenceI => self.idle_taint(),
 
             // -- A ---------------------------------------------------------
             Op::LrW | Op::LrD => {
+                self.idle_taint();
                 // The load-reserved takes the bus, and the reason is not the
                 // one a lock is usually taken for — there is no write here to
                 // make indivisible. It is that *claiming the granule and
@@ -2283,6 +2394,7 @@ impl<'a> Exec<'a> {
                 self.st.load_rd = rd as u8 | 0x80;
             }
             Op::ScW | Op::ScD => {
+                self.idle_taint();
                 // Consulting the reservation and storing are two acts, and the
                 // bus lock is what makes them one. Without it two harts reserve
                 // the same word, both read their monitors as still holding, and
@@ -2338,6 +2450,7 @@ impl<'a> Exec<'a> {
             | Op::AmomaxD
             | Op::AmominuD
             | Op::AmomaxuD => {
+                self.idle_taint();
                 if self.h3 {
                     // Four cycles an attempt (§3.8.7.3); this model's AMO
                     // never loses its reservation, so there is one.
@@ -2362,6 +2475,7 @@ impl<'a> Exec<'a> {
                 });
             }
             Op::Mret => {
+                self.idle_taint();
                 if self.st.csrs.priv_mode != Priv::Machine {
                     return Err(Trap::illegal(encoding));
                 }
@@ -2369,6 +2483,7 @@ impl<'a> Exec<'a> {
                 self.h3_jump();
             }
             Op::Sret => {
+                self.idle_taint();
                 if self.st.csrs.priv_mode < Priv::Supervisor || !self.cfg.ext.s {
                     return Err(Trap::illegal(encoding));
                 }
@@ -2382,6 +2497,7 @@ impl<'a> Exec<'a> {
                 self.trap_return(false);
             }
             Op::Wfi => {
+                self.idle_taint();
                 if self.st.csrs.priv_mode != Priv::Machine && self.st.csrs.mstatus & status::TW != 0
                 {
                     return Err(Trap::illegal(encoding));
@@ -2393,6 +2509,7 @@ impl<'a> Exec<'a> {
             // `sfence.vm` is 1.9.1's (and so a K210's), `sfence.vma` the
             // current one's. On the other, either is an unassigned encoding.
             Op::SfenceVm => {
+                self.idle_taint();
                 if !self.st.csrs.is_k210() || self.st.csrs.priv_mode == Priv::User {
                     return Err(Trap::illegal(encoding));
                 }
@@ -2401,6 +2518,7 @@ impl<'a> Exec<'a> {
             }
             Op::SfenceVma if self.st.csrs.is_k210() => return Err(Trap::illegal(encoding)),
             Op::SfenceVma => {
+                self.idle_taint();
                 if self.st.csrs.priv_mode == Priv::User
                     || (self.st.csrs.priv_mode == Priv::Supervisor
                         && self.st.csrs.mstatus & status::TVM != 0)
@@ -2414,6 +2532,9 @@ impl<'a> Exec<'a> {
                 self.st.csrs.bump_translation();
             }
             Op::Csrrw | Op::Csrrs | Op::Csrrc | Op::Csrrwi | Op::Csrrsi | Op::Csrrci => {
+                // A CSR may be a counter, a device's view or a mode: none of
+                // it is in the snapshot an idle loop is checked against.
+                self.idle_taint();
                 self.csr_access(insn.op, word, encoding)?;
             }
 
