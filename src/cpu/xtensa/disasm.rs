@@ -187,6 +187,7 @@ pub fn disassemble(word: u32, pc: u32) -> String {
             2 + ((t >> 2) & 1)
         ),
         Fmt::MacLd => format!("m{}, {}", r & 3, a(s)),
+        Fmt::Pie => super::pie::operands_text(insn.op, w),
     };
     if ops.is_empty() {
         mnemonic

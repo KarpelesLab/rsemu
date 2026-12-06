@@ -219,6 +219,8 @@ pub(super) struct State {
     pub ddr: u32,
     /// `MEMCTL`.
     pub memctl: u32,
+    /// The ESP32-S3's PIE register file (coprocessor 3).
+    pub pie: super::pie::PieState,
     /// The region-protection attributes of the eight instruction regions.
     pub itlb: [u8; 8],
     /// The region-protection attributes of the eight data regions.
@@ -287,6 +289,7 @@ impl State {
             dbreakc: [0; 2],
             ddr: 0,
             memctl: 0,
+            pie: super::pie::PieState::default(),
             itlb: [2; 8],
             dtlb: [2; 8],
             fr: [0; 16],
@@ -899,7 +902,8 @@ impl<'a> Exec<'a> {
             self.st.faults = self.st.faults.wrapping_add(1);
             return Err(Trap::at(cause::INSTR_FETCH_ERROR, pc));
         };
-        let len = u32::from(isa::length(b0 as u8, self.cfg.options.density));
+        let o = &self.cfg.options;
+        let len = u32::from(isa::length_with(b0 as u8, o.density, o.pie));
         self.len = len;
         let mut word = b0;
         for i in 1..len {
@@ -954,6 +958,9 @@ impl<'a> Exec<'a> {
             Op::Entry => return callinc,
             _ => {}
         }
+        if insn.fmt == isa::Fmt::Pie {
+            return super::pie::ar_quad(insn.op, w);
+        }
         let f = insn.fmt.ar_fields();
         let mut q = 0;
         if f & isa::ar::R != 0 {
@@ -972,6 +979,10 @@ impl<'a> Exec<'a> {
     fn dispatch(&mut self, insn: &Insn, w: u32) -> Result<Flow, Trap> {
         let (r, s, t) = (isa::r(w), isa::s(w), isa::t(w));
         let pc = self.pc;
+        if insn.fmt == isa::Fmt::Pie {
+            self.pie_op(insn.op, w)?;
+            return Ok(Flow::Next);
+        }
         match insn.op {
             // -- control -------------------------------------------------
             Op::Ill | Op::IllN => return Err(Trap::cause(cause::ILLEGAL)),
@@ -1813,6 +1824,12 @@ impl<'a> Exec<'a> {
     /// `RUR`.
     fn read_ur(&self, n: u32) -> Result<u32, Trap> {
         let o = &self.cfg.options;
+        if o.pie && n <= 18 {
+            if self.st.cpenable & (1 << 3) == 0 {
+                return Err(Trap::cause(cause::COPROCESSOR0_DISABLED + 3));
+            }
+            return self.st.pie.ur(n).ok_or(Trap::cause(cause::ILLEGAL));
+        }
         match n {
             231 if o.threadptr => Ok(self.st.threadptr),
             232..=236 if o.fp => {
@@ -1837,9 +1854,249 @@ impl<'a> Exec<'a> {
         }
     }
 
+    // -----------------------------------------------------------------
+    // The ESP32-S3's PIE (pie.rs; TRM v1.8 §1.8)
+    // -----------------------------------------------------------------
+
+    /// Load `words` little-endian words from `addr`, aligned down to their
+    /// combined size.
+    fn load_wide(&mut self, addr: u32, words: u32) -> Result<u128, Trap> {
+        let base = addr & !(words * 4 - 1);
+        let mut v = 0u128;
+        for i in 0..words {
+            v |= u128::from(self.load(base.wrapping_add(4 * i), 4)?) << (32 * i);
+        }
+        Ok(v)
+    }
+
+    /// Store the low `words` words of `v` at `addr`, aligned down likewise.
+    fn store_wide(&mut self, addr: u32, words: u32, v: u128) -> Result<(), Trap> {
+        let base = addr & !(words * 4 - 1);
+        for i in 0..words {
+            self.store(base.wrapping_add(4 * i), 4, (v >> (32 * i)) as u32)?;
+        }
+        Ok(())
+    }
+
+    /// Execute one PIE row. The coprocessor-3 check has been made.
+    fn pie_op(&mut self, op: Op, w: u32) -> Result<(), Trap> {
+        use super::pie::{F, field, funnel, offset, pair_shl, pair_shr};
+        let f = |x: F| field(op, w, x);
+        let q = |x: F| f(x) as usize & 7;
+        let a = |x: F| f(x) & 15;
+        let off = offset(op, w);
+        let as_ = a(F::As);
+        let base = self.st.a(as_);
+        // `as += offset` (`.IP`) or `as += ad` (`.XP`), after the access.
+        let bump = |ex: &mut Self, by: u32| {
+            ex.st.set_a(as_, base.wrapping_add(by));
+        };
+        match op {
+            Op::EeZeroQ => self.st.pie.q[q(F::Qa)] = 0,
+            Op::EeZeroQacc => {
+                self.st.pie.qacc_h = [0; 5];
+                self.st.pie.qacc_l = [0; 5];
+            }
+            Op::EeZeroAccx => self.st.pie.accx = 0,
+            Op::EeMovi32Q => {
+                let sh = 32 * f(F::Sel4);
+                let r = &mut self.st.pie.q[q(F::Qu)];
+                *r = (*r & !(0xffff_ffff_u128 << sh)) | (u128::from(base) << sh);
+            }
+            Op::EeMovi32A => {
+                let v = (self.st.pie.q[q(F::Qs)] >> (32 * f(F::Sel4))) as u32;
+                self.st.set_a(a(F::Au), v);
+            }
+            Op::MvQr => self.st.pie.q[q(F::Qu)] = self.st.pie.q[q(F::Qs)],
+            Op::EeAndq | Op::EeOrq | Op::EeXorq => {
+                let (x, y) = (self.st.pie.q[q(F::Qx)], self.st.pie.q[q(F::Qy)]);
+                self.st.pie.q[q(F::Qa)] = match op {
+                    Op::EeAndq => x & y,
+                    Op::EeOrq => x | y,
+                    _ => x ^ y,
+                };
+            }
+            Op::EeNotq => self.st.pie.q[q(F::Qa)] = !self.st.pie.q[q(F::Qx)],
+            Op::EeVld128Ip | Op::EeVld128Xp | Op::EeLd128UsarIp | Op::EeLd128UsarXp => {
+                let v = self.load_wide(base, 4)?;
+                self.st.pie.q[q(F::Qu)] = v;
+                if matches!(op, Op::EeLd128UsarIp | Op::EeLd128UsarXp) {
+                    self.st.pie.sar_byte = base & 15;
+                }
+                let by = if matches!(op, Op::EeVld128Xp | Op::EeLd128UsarXp) {
+                    self.st.a(a(F::Ad))
+                } else {
+                    off
+                };
+                bump(self, by);
+            }
+            Op::EeVldL64Ip | Op::EeVldL64Xp | Op::EeVldH64Ip | Op::EeVldH64Xp => {
+                let v = self.load_wide(base, 2)?;
+                let high = matches!(op, Op::EeVldH64Ip | Op::EeVldH64Xp);
+                let r = &mut self.st.pie.q[q(F::Qu)];
+                *r = if high {
+                    (*r & u128::from(u64::MAX)) | (v << 64)
+                } else {
+                    (*r & !u128::from(u64::MAX)) | v
+                };
+                let by = if matches!(op, Op::EeVldL64Xp | Op::EeVldH64Xp) {
+                    self.st.a(a(F::Ad))
+                } else {
+                    off
+                };
+                bump(self, by);
+            }
+            Op::EeVst128Ip | Op::EeVst128Xp => {
+                self.store_wide(base, 4, self.st.pie.q[q(F::Qv)])?;
+                let by = if op == Op::EeVst128Xp { self.st.a(a(F::Ad)) } else { off };
+                bump(self, by);
+            }
+            Op::EeVstL64Ip | Op::EeVstL64Xp | Op::EeVstH64Ip | Op::EeVstH64Xp => {
+                let v = self.st.pie.q[q(F::Qv)];
+                let v = if matches!(op, Op::EeVstH64Ip | Op::EeVstH64Xp) { v >> 64 } else { v };
+                self.store_wide(base, 2, v)?;
+                let by = if matches!(op, Op::EeVstL64Xp | Op::EeVstH64Xp) {
+                    self.st.a(a(F::Ad))
+                } else {
+                    off
+                };
+                bump(self, by);
+            }
+            Op::LdQr => {
+                let v = self.load_wide(base.wrapping_add(off), 4)?;
+                self.st.pie.q[q(F::Qu)] = v;
+            }
+            Op::StQr => self.store_wide(base.wrapping_add(off), 4, self.st.pie.q[q(F::Qs)])?,
+            Op::EeVldbc8 => {
+                let b = u128::from(self.load(base, 1)? as u8);
+                self.st.pie.q[q(F::Qu)] = b * 0x0101_0101_0101_0101_0101_0101_0101_0101;
+            }
+            Op::EeVldbc16 => {
+                let h = u128::from(self.load(base & !1, 2)? as u16);
+                self.st.pie.q[q(F::Qu)] = h * 0x0001_0001_0001_0001_0001_0001_0001_0001;
+            }
+            Op::EeVldbc32 => {
+                let x = u128::from(self.load(base & !3, 4)?);
+                self.st.pie.q[q(F::Qu)] = x * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+            }
+            Op::EeSrcQ | Op::EeSrcQQup => {
+                let (lo, hi) = (self.st.pie.q[q(F::Qs0)], self.st.pie.q[q(F::Qs1)]);
+                self.st.pie.q[q(F::Qa)] = funnel(lo, hi, self.st.pie.sar_byte);
+                if op == Op::EeSrcQQup {
+                    self.st.pie.q[q(F::Qs0)] = hi;
+                }
+            }
+            Op::EeSrcQLdIp | Op::EeSrcQLdXp => {
+                let (lo, hi) = (self.st.pie.q[q(F::Qs0)], self.st.pie.q[q(F::Qs1)]);
+                let shifted = funnel(lo, hi, self.st.pie.sar_byte);
+                let v = self.load_wide(base, 4)?;
+                self.st.pie.q[q(F::Qs0)] = shifted;
+                self.st.pie.q[q(F::Qu)] = v;
+                let by = if op == Op::EeSrcQLdXp { self.st.a(a(F::Ad)) } else { off };
+                bump(self, by);
+            }
+            Op::EeSlci2q | Op::EeSrci2q | Op::EeSlcxxp2q | Op::EeSrcxxp2q => {
+                let bytes = match op {
+                    Op::EeSlci2q | Op::EeSrci2q => f(F::Sar16) + 1,
+                    _ => (base & 15) + 1,
+                };
+                let (i0, i1) = (q(F::Qs0), q(F::Qs1));
+                let (lo, hi) = (self.st.pie.q[i0], self.st.pie.q[i1]);
+                let (lo, hi) = if matches!(op, Op::EeSlci2q | Op::EeSlcxxp2q) {
+                    pair_shl(lo, hi, bytes)
+                } else {
+                    pair_shr(lo, hi, bytes)
+                };
+                self.st.pie.q[i0] = lo;
+                self.st.pie.q[i1] = hi;
+                if matches!(op, Op::EeSlcxxp2q | Op::EeSrcxxp2q) {
+                    bump(self, self.st.a(a(F::Ad)));
+                }
+            }
+            Op::EeLdAccxIp => {
+                let v = self.load_wide(base, 2)? as u64;
+                self.st.pie.accx = v & super::pie::ACCX_MASK;
+                bump(self, off);
+            }
+            Op::EeStAccxIp => {
+                self.store_wide(base, 2, u128::from(self.st.pie.accx))?;
+                bump(self, off);
+            }
+            Op::EeLdUaStateIp => {
+                self.st.pie.ua_state = self.load_wide(base, 4)?;
+                bump(self, off);
+            }
+            Op::EeStUaStateIp => {
+                self.store_wide(base, 4, self.st.pie.ua_state)?;
+                bump(self, off);
+            }
+            Op::EeLdQaccHH32Ip | Op::EeLdQaccLH32Ip => {
+                let v = self.load(base & !3, 4)?;
+                if op == Op::EeLdQaccHH32Ip {
+                    self.st.pie.qacc_h[4] = v;
+                } else {
+                    self.st.pie.qacc_l[4] = v;
+                }
+                bump(self, off);
+            }
+            Op::EeLdQaccHL128Ip | Op::EeLdQaccLL128Ip => {
+                let v = self.load_wide(base, 4)?;
+                let r = if op == Op::EeLdQaccHL128Ip {
+                    &mut self.st.pie.qacc_h
+                } else {
+                    &mut self.st.pie.qacc_l
+                };
+                for (i, word) in r.iter_mut().take(4).enumerate() {
+                    *word = (v >> (32 * i)) as u32;
+                }
+                bump(self, off);
+            }
+            Op::EeStQaccHH32Ip | Op::EeStQaccLH32Ip => {
+                let v = if op == Op::EeStQaccHH32Ip {
+                    self.st.pie.qacc_h[4]
+                } else {
+                    self.st.pie.qacc_l[4]
+                };
+                self.store(base & !3, 4, v)?;
+                bump(self, off);
+            }
+            Op::EeStQaccHL128Ip | Op::EeStQaccLL128Ip => {
+                let r = if op == Op::EeStQaccHL128Ip {
+                    self.st.pie.qacc_h
+                } else {
+                    self.st.pie.qacc_l
+                };
+                let v = r.iter().take(4).enumerate().fold(0u128, |acc, (i, w)| acc | (u128::from(*w) << (32 * i)));
+                self.store_wide(base, 4, v)?;
+                bump(self, off);
+            }
+            Op::EeSrsAccx => {
+                // Arithmetic shift of the 40-bit ACCX by as[5:0], then a
+                // 32-bit signed saturation into au.
+                let signed = ((self.st.pie.accx << 24) as i64) >> 24;
+                let shifted = signed >> (base & 63).min(63);
+                self.st.pie.accx = shifted as u64 & super::pie::ACCX_MASK;
+                let sat = shifted.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                self.st.set_a(a(F::Au), sat as u32);
+            }
+            _ => return Err(Trap::cause(cause::ILLEGAL)),
+        }
+        Ok(())
+    }
+
     /// `WUR`.
     fn write_ur(&mut self, n: u32, v: u32) -> Result<(), Trap> {
         let o = self.cfg.options;
+        if o.pie && n <= 18 {
+            if self.st.cpenable & (1 << 3) == 0 {
+                return Err(Trap::cause(cause::COPROCESSOR0_DISABLED + 3));
+            }
+            return if self.st.pie.set_ur(n, v) {
+                Ok(())
+            } else {
+                Err(Trap::cause(cause::ILLEGAL))
+            };
+        }
         match n {
             231 if o.threadptr => self.st.threadptr = v,
             232..=236 if o.fp => {

@@ -113,6 +113,9 @@ pub enum Req {
     DensityDebug,
     /// `SALT`/`SALTU`, the LX7's set-if-less-than.
     Salt,
+    /// The ESP32-S3's Processor Instruction Extensions, coprocessor 3
+    /// (`pie.rs`).
+    Pie,
 }
 
 impl Req {
@@ -147,6 +150,7 @@ impl Req {
             Req::DensityWindowed => "density+window",
             Req::DensityDebug => "density+debug",
             Req::Salt => "salt",
+            Req::Pie => "pie",
         }
     }
 
@@ -157,6 +161,7 @@ impl Req {
     pub const fn coprocessor(self) -> Option<u32> {
         match self {
             Req::Fp | Req::FpDiv => Some(0),
+            Req::Pie => Some(3),
             _ => None,
         }
     }
@@ -300,6 +305,8 @@ pub enum Fmt {
     MacDdLd,
     /// `mw, as` — `LDINC`, `LDDEC`.
     MacLd,
+    /// An ESP32-S3 PIE row: its fields and operand order are in `pie.rs`.
+    Pie,
 }
 
 /// The address-register fields a format reads or writes.
@@ -371,7 +378,8 @@ impl Fmt {
             | Fmt::FConst
             | Fmt::FCmp
             | Fmt::FMovB
-            | Fmt::MacDd => 0,
+            | Fmt::MacDd
+            | Fmt::Pie => 0,
         }
     }
 }
@@ -386,7 +394,7 @@ pub struct Insn {
     pub mask: u32,
     /// What those bits must be.
     pub bits: u32,
-    /// The encoded length in bytes: 2 or 3.
+    /// The encoded length in bytes: 2, 3, or 4 for a wide PIE row.
     pub len: u8,
     /// Operand layout, and therefore the disassembly.
     pub fmt: Fmt,
@@ -640,6 +648,58 @@ isa! {
     // One row per operation *family*: the low two bits of `op1` pick the
     // operand halves (LL, HL, LH, HH), which the interpreter reads from the
     // word and the disassembler spells out in place of the `*`.
+    // ESP32-S3 PIE, coprocessor 3 (pie.rs; TRM v1.8 §1.8). The S3 carries
+    // MAC16 too, and a PIE word is never a valid MAC16 one; the MAC16 rows
+    // below leave fields free that a real MAC16 instruction holds at zero, so
+    // PIE's more specific rows come first.
+    0xcf730f 0xcd3004 3 EeAndq                 "ee.andq"                  Pie      Pie        "ESP32-S3 PIE, TRM 1.8.1";
+    0x8f000f 0x810004 3 EeLd128UsarIp          "ee.ld.128.usar.ip"        Pie      Pie        "ESP32-S3 PIE, TRM 1.8.17";
+    0xcf700f 0x8d0004 3 EeLd128UsarXp          "ee.ld.128.usar.xp"        Pie      Pie        "ESP32-S3 PIE, TRM 1.8.18";
+    0xbf800f 0x0e0004 3 EeLdAccxIp             "ee.ld.accx.ip"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.19";
+    0xbf800f 0x1e0004 3 EeLdQaccHH32Ip         "ee.ld.qacc_h.h.32.ip"     Pie      Pie        "ESP32-S3 PIE, TRM 1.8.20";
+    0xbf800f 0x060004 3 EeLdQaccHL128Ip        "ee.ld.qacc_h.l.128.ip"    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.21";
+    0xbf800f 0x160004 3 EeLdQaccLH32Ip         "ee.ld.qacc_l.h.32.ip"     Pie      Pie        "ESP32-S3 PIE, TRM 1.8.22";
+    0xbf800f 0x000004 3 EeLdQaccLL128Ip        "ee.ld.qacc_l.l.128.ip"    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.23";
+    0xbf800f 0x100004 3 EeLdUaStateIp          "ee.ld.ua_state.ip"        Pie      Pie        "ESP32-S3 PIE, TRM 1.8.24";
+    0xcf730f 0xcd7104 3 EeMovi32A              "ee.movi.32.a"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.42";
+    0xcf730f 0xcd3204 3 EeMovi32Q              "ee.movi.32.q"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.43";
+    0xcf7f2f 0xcd7f04 3 EeNotq                 "ee.notq"                  Pie      Pie        "ESP32-S3 PIE, TRM 1.8.44";
+    0xcf730f 0xcd7004 3 EeOrq                  "ee.orq"                   Pie      Pie        "ESP32-S3 PIE, TRM 1.8.45";
+    0xcf0f0f 0xcc0604 3 EeSlci2q               "ee.slci.2q"               Pie      Pie        "ESP32-S3 PIE, TRM 1.8.47";
+    0xcf000f 0x860004 3 EeSlcxxp2q             "ee.slcxxp.2q"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.48";
+    0xcf0f8f 0xcc0304 3 EeSrcQ                 "ee.src.q"                 Pie      Pie        "ESP32-S3 PIE, TRM 1.8.49";
+    0xcf0f8f 0xcc0704 3 EeSrcQQup              "ee.src.q.qup"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.52";
+    0xcf0f0f 0xcc0a04 3 EeSrci2q               "ee.srci.2q"               Pie      Pie        "ESP32-S3 PIE, TRM 1.8.53";
+    0xcf000f 0xc60004 3 EeSrcxxp2q             "ee.srcxxp.2q"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.57";
+    0xfff00f 0x7e1004 3 EeSrsAccx              "ee.srs.accx"              Pie      Pie        "ESP32-S3 PIE, TRM 1.8.58";
+    0xbf800f 0x020004 3 EeStAccxIp             "ee.st.accx.ip"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.59";
+    0xbf800f 0x120004 3 EeStQaccHH32Ip         "ee.st.qacc_h.h.32.ip"     Pie      Pie        "ESP32-S3 PIE, TRM 1.8.60";
+    0xbf800f 0x0d0004 3 EeStQaccHL128Ip        "ee.st.qacc_h.l.128.ip"    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.61";
+    0xbf800f 0x1d0004 3 EeStQaccLH32Ip         "ee.st.qacc_l.h.32.ip"     Pie      Pie        "ESP32-S3 PIE, TRM 1.8.62";
+    0xbf800f 0x0c0004 3 EeStQaccLL128Ip        "ee.st.qacc_l.l.128.ip"    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.63";
+    0xbf800f 0x1c0004 3 EeStUaStateIp          "ee.st.ua_state.ip"        Pie      Pie        "ESP32-S3 PIE, TRM 1.8.64";
+    0x8f000f 0x830004 3 EeVld128Ip             "ee.vld.128.ip"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.88";
+    0xcf700f 0x8d2004 3 EeVld128Xp             "ee.vld.128.xp"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.89";
+    0x8f000f 0x880004 3 EeVldH64Ip             "ee.vld.h.64.ip"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.90";
+    0xcf700f 0x8d6004 3 EeVldH64Xp             "ee.vld.h.64.xp"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.91";
+    0x8f000f 0x890004 3 EeVldL64Ip             "ee.vld.l.64.ip"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.92";
+    0xcf700f 0x8d3004 3 EeVldL64Xp             "ee.vld.l.64.xp"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.93";
+    0xcf7f0f 0xcd7304 3 EeVldbc16              "ee.vldbc.16"              Pie      Pie        "ESP32-S3 PIE, TRM 1.8.94";
+    0xcf7f0f 0xcd7704 3 EeVldbc32              "ee.vldbc.32"              Pie      Pie        "ESP32-S3 PIE, TRM 1.8.97";
+    0xcf7f0f 0xcd3b04 3 EeVldbc8               "ee.vldbc.8"               Pie      Pie        "ESP32-S3 PIE, TRM 1.8.100";
+    0x8f000f 0x8a0004 3 EeVst128Ip             "ee.vst.128.ip"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.192";
+    0xcf700f 0x8d7004 3 EeVst128Xp             "ee.vst.128.xp"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.193";
+    0x8f000f 0x8b0004 3 EeVstH64Ip             "ee.vst.h.64.ip"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.194";
+    0xcf700f 0xcd0004 3 EeVstH64Xp             "ee.vst.h.64.xp"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.195";
+    0x8f000f 0x840004 3 EeVstL64Ip             "ee.vst.l.64.ip"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.196";
+    0xcf700f 0xcd4004 3 EeVstL64Xp             "ee.vst.l.64.xp"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.197";
+    0xcf730f 0xcd3104 3 EeXorq                 "ee.xorq"                  Pie      Pie        "ESP32-S3 PIE, TRM 1.8.214";
+    0xffffff 0x250804 3 EeZeroAccx             "ee.zero.accx"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.215";
+    0xcf7fff 0xcd7fa4 3 EeZeroQ                "ee.zero.q"                Pie      Pie        "ESP32-S3 PIE, TRM 1.8.216";
+    0xffffff 0x250844 3 EeZeroQacc             "ee.zero.qacc"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.217";
+    0xcf700f 0xcd2004 3 LdQr                   "ld.qr"                    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.218";
+    0xcf700f 0xcd6004 3 StQr                   "st.qr"                    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.219";
+    0xcf73bf 0x8f0004 3 MvQr                   "mv.qr"                    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.220";
     0xfc000f 0x080004 3 MulaDdLdinc "mula.dd.*.ldinc" MacDdLd Mac16 "multiply-accumulate two MAC16 registers, load with increment";
     0xfc000f 0x180004 3 MulaDdLddec "mula.dd.*.lddec" MacDdLd Mac16 "multiply-accumulate two MAC16 registers, load with decrement";
     0xfc000f 0x240004 3 MulDd    "mul.dd.*"  MacDd   Mac16      "multiply two MAC16 registers";
@@ -713,6 +773,9 @@ isa! {
     0x00f0ff 0x00f02d 2 BreakN   "break.n"  NarrowBreak DensityDebug "raise a debug exception, narrow";
     0x00ffff 0x00f03d 2 NopN     "nop.n"    None       Density  "no operation, narrow";
     0x00ffff 0x00f06d 2 IllN     "ill.n"    None       Density  "illegal instruction, narrow";
+    // ESP32-S3 PIE, 32 bits wide: op0 is 111x, the low bit a register field.
+    0xfc000c0e 0xe000000e 4 EeSrcQLdIp             "ee.src.q.ld.ip"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.50";
+    0xff88300e 0xe800000e 4 EeSrcQLdXp             "ee.src.q.ld.xp"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.51";
 }
 
 /// Where each `op0`'s rows start and end in [`TABLE`].
@@ -732,7 +795,7 @@ const fn build_index(table: &[Insn]) -> [(u16, u16); 16] {
         let mut found = false;
         let mut i = 0usize;
         while i < table.len() {
-            if (table[i].bits & 0xf) as usize == op0 {
+            if (op0 as u32 & table[i].mask & 0xf) == table[i].bits & 0xf {
                 if !found {
                     first = i as u16;
                     found = true;
@@ -757,7 +820,19 @@ const fn build_index(table: &[Insn]) -> [(u16, u16); 16] {
 #[inline]
 #[must_use]
 pub const fn length(byte0: u8, density: bool) -> u8 {
+    length_with(byte0, density, false)
+}
+
+/// [`length`], on a core that also has the ESP32-S3's PIE, whose wide
+/// instructions are four bytes with `op0` 14 or 15 (TRM v1.8 §1.8: every
+/// 32-bit PIE encoding ends `111x`).
+#[inline]
+#[must_use]
+pub const fn length_with(byte0: u8, density: bool, pie: bool) -> u8 {
     let op0 = byte0 & 0xf;
+    if pie && op0 >= 14 {
+        return 4;
+    }
     if density && op0 >= 8 && op0 <= 13 {
         2
     } else {
@@ -1113,6 +1188,25 @@ pub const fn sr_name(n: u32) -> Option<&'static str> {
 #[must_use]
 pub const fn ur_name(n: u32) -> Option<&'static str> {
     Some(match n {
+        // The ESP32-S3's PIE state (ESP-IDF's `tie-asm.h` for the S3).
+        0 => "accx_0",
+        1 => "accx_1",
+        2 => "qacc_h_0",
+        3 => "qacc_h_1",
+        4 => "qacc_h_2",
+        5 => "qacc_h_3",
+        6 => "qacc_h_4",
+        7 => "qacc_l_0",
+        8 => "qacc_l_1",
+        9 => "qacc_l_2",
+        10 => "qacc_l_3",
+        11 => "qacc_l_4",
+        13 => "sar_byte",
+        14 => "fft_bit_width",
+        15 => "ua_state_0",
+        16 => "ua_state_1",
+        17 => "ua_state_2",
+        18 => "ua_state_3",
         231 => "threadptr",
         232 => "fcr",
         233 => "fsr",
@@ -1187,7 +1281,7 @@ mod tests {
     fn a_rows_length_agrees_with_its_op0() {
         for insn in TABLE {
             assert_eq!(
-                length(insn.bits as u8, true),
+                length_with(insn.bits as u8, true, insn.req == Req::Pie),
                 insn.len,
                 "{}",
                 insn.op.mnemonic()
@@ -1200,7 +1294,12 @@ mod tests {
         for insn in TABLE {
             assert_eq!(insn.bits & !insn.mask, 0, "{}", insn.op.mnemonic());
             let width = u32::from(insn.len) * 8;
-            assert_eq!(insn.mask >> width, 0, "{}", insn.op.mnemonic());
+            assert_eq!(
+                insn.mask.checked_shr(width).unwrap_or(0),
+                0,
+                "{}",
+                insn.op.mnemonic()
+            );
         }
     }
 

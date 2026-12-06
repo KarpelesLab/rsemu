@@ -122,6 +122,7 @@ pub mod disasm;
 mod exec;
 mod fpu;
 pub mod isa;
+mod pie;
 pub mod native;
 
 #[doc(hidden)]
@@ -276,6 +277,9 @@ pub struct Options {
     /// all Xtensa LX Processors*, 2022): the LX7's, which ESP-IDF's
     /// compiler emits for the S3. The 2010 manual predates them.
     pub salt: bool,
+    /// The ESP32-S3's Processor Instruction Extensions (`pie.rs`; TRM v1.8
+    /// chapter 1): the vector unit, as coprocessor 3.
+    pub pie: bool,
 }
 
 impl Options {
@@ -305,6 +309,7 @@ impl Options {
             Req::Debug => self.debug,
             Req::ExternRegs => self.extern_regs,
             Req::Salt => self.salt,
+            Req::Pie => self.pie,
             Req::DensityWindowed => self.density && self.windowed,
             Req::DensityDebug => self.density && self.debug,
         }
@@ -348,6 +353,7 @@ impl Options {
         memctl: true,
         extern_regs: true,
         salt: false,
+        pie: false,
     };
 }
 
@@ -571,6 +577,7 @@ impl Config {
         options: Options {
             coprocessors: 0b1001,
             salt: true,
+            pie: true,
             ..Options::ESPRESSIF
         },
         interrupts: Interrupts::ESPRESSIF,
@@ -1389,7 +1396,7 @@ fn pin_number(port: &str) -> Option<u32> {
 }
 
 /// Snapshot format version of [`Cpu`]'s chunk.
-const SNAPSHOT_VERSION: u32 = 2;
+const SNAPSHOT_VERSION: u32 = 3;
 
 impl Device for Cpu {
     fn class(&self) -> &'static DeviceClass {
@@ -1537,6 +1544,19 @@ impl Device for Cpu {
         // already asserting must still see it.
         w.write_u32(self.lines.pins())?;
         w.write_u32(s.memctl)?;
+        let p = &s.pie;
+        for q in p.q {
+            w.write_u64(q as u64)?;
+            w.write_u64((q >> 64) as u64)?;
+        }
+        for v in p.qacc_h.iter().chain(p.qacc_l.iter()) {
+            w.write_u32(*v)?;
+        }
+        w.write_u64(p.accx)?;
+        w.write_u32(p.sar_byte)?;
+        w.write_u32(p.fft_bit_width)?;
+        w.write_u64(p.ua_state as u64)?;
+        w.write_u64((p.ua_state >> 64) as u64)?;
         Ok(())
     }
 
@@ -1639,6 +1659,20 @@ impl Device for Cpu {
         s.faults = r.read_u64()?;
         let pins = r.read_u32()?;
         s.memctl = r.read_u32()?;
+        for q in &mut s.pie.q {
+            let lo = r.read_u64()?;
+            let hi = r.read_u64()?;
+            *q = u128::from(lo) | (u128::from(hi) << 64);
+        }
+        for v in s.pie.qacc_h.iter_mut().chain(s.pie.qacc_l.iter_mut()) {
+            *v = r.read_u32()?;
+        }
+        s.pie.accx = r.read_u64()? & pie::ACCX_MASK;
+        s.pie.sar_byte = r.read_u32()? & 0xf;
+        s.pie.fft_bit_width = r.read_u32()? & 0xf;
+        let lo = r.read_u64()?;
+        let hi = r.read_u64()?;
+        s.pie.ua_state = u128::from(lo) | (u128::from(hi) << 64);
         self.session.lock().state = s;
         self.lines.set_all_pins(pins);
         Ok(())
