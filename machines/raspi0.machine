@@ -36,13 +36,14 @@
 # manager's handshake, the RNG, the USB OTG controller (the Synopsys core as a
 # high-speed host with buffer DMA), and the mailbox with a behavioural model
 # of the VideoCore's property interface and the framebuffer it allocates
-# (`--screenshot`, `--vnc`, the window).
+# (`--screenshot`, `--vnc`, the window), and -- a second behavioural stand-in
+# for the VideoCore -- VCHIQ with an MMAL camera fed from a host scene.
 #
 # Placeholders: the blocks the Linux kernel probes and this model does not
 # implement are plain `ram` -- storage that reads back what was written -- each
 # labelled at its map line: the thermal sensor, the USB controller's second
-# window (the MPHI, which only a driver's FIQ path uses), the VCHIQ doorbells
-# and the second power-manager window. An access anywhere else is a
+# window (the MPHI, which only a driver's FIQ path uses) and the second
+# power-manager window. An access anywhere else is a
 # bus fault, as on the board; `-p unassigned=read-as-zeros` lets bring-up run
 # through the holes.
 
@@ -122,7 +123,16 @@ machine "raspi0" {
     board-revision = board-revision
     serial         = serial
     core-hz        = 250000000
+    vchiq          = vchiq
   }
+
+  # VCHIQ, the VideoCore's message queue, and the camera behind it: a
+  # behavioural stand-in for the firmware at the MMAL boundary (the sensor,
+  # CSI-2 and the ISP are the VideoCore's and are not modelled). The kernel
+  # hands it the slot memory through the mailbox (`vchiq` above); it works in
+  # bus addresses, so it masters `vcbus`. The picture in front of the lens is
+  # the host scene `camera`; frames are timed on the system timer's 1 MHz.
+  object vchiq "bcm2835.vchiq" { clock = stclk, space = vcbus, scene = "camera" }
   object pm  "bcm2835.pm"  { clock = wdogclk }
   object cm  "bcm2835.cm"  { }
   object rng "bcm2835.rng" { }
@@ -169,7 +179,6 @@ machine "raspi0" {
   # -- placeholders: storage, not models (see the header) ---------------------
   object thermal "ram" { size = 4K }     # 0x20212000: the thermal sensor
   object usbmph  "ram" { size = 4K }     # 0x20006000: the USB core's MPHI window
-  object vchiq   "ram" { size = 0x40 }   # 0x2000b840: the VCHIQ doorbells
   object pmasb   "ram" { size = 0x24 }   # 0x2000a000: the power manager's second window
   object i2s     "ram" { size = 0x24 }   # 0x20203000: PCM/I2S
 
@@ -254,6 +263,7 @@ machine "raspi0" {
   wire emmc.irq    -> intc.gpu62
   wire armtimer.irq -> intc.arm-timer
   wire mbox.irq    -> intc.mailbox
+  wire vchiq.irq   -> intc.doorbell0
   wire intc.irq    -> cpu.irq
   wire intc.fiq    -> cpu.fiq
 

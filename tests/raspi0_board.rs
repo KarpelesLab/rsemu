@@ -21,6 +21,8 @@ use std::sync::Arc;
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::space::MemAttrs;
 use rsemu::core::value::Width;
+use rsemu::dev::camera::Image;
+use rsemu::dev::camera::scene::{self, Scene};
 use rsemu::dev::medium;
 use rsemu::host::chardev::{CharPort, ports};
 use rsemu::host::display::Scanout;
@@ -42,6 +44,8 @@ struct Board {
     machine: Machine,
     console: Arc<CharPort>,
     screen: Option<Bcm2835Scanout>,
+    /// What is in front of the camera.
+    scene: Arc<Scene>,
 }
 
 /// Build the catalog's `raspi0` with `kernel` in its slot, `card` in the SD
@@ -59,6 +63,7 @@ fn board(kernel: &[u8], card: Option<Vec<u8>>, params: &[(&str, &str)]) -> Board
             .expect("the drive slot");
     }
     capture::install(&mut options).expect("the mailbox capture");
+    let scene = scene::open(&options.realize.hosts, "camera").expect("the camera's scene");
     let registry = catalog::registry().expect("a registry");
     let machine = match rsemu::machine::build(entry.name, entry.source, &registry, &options) {
         Ok(m) => m,
@@ -68,6 +73,7 @@ fn board(kernel: &[u8], card: Option<Vec<u8>>, params: &[(&str, &str)]) -> Board
         console: ports::open(&options.realize.hosts, "console").expect("the PL011 opened it"),
         screen: capture::take(&options.realize.hosts, &machine),
         machine,
+        scene,
     }
 }
 
@@ -258,7 +264,7 @@ fn a_bare_metal_usb_host_enumerates_a_mouse_by_buffer_dma() {
 }
 
 /// The whole machine's state hash after 20 ms of the bare-metal program.
-const END_STATE_HASH: u64 = 0x8eca_c4b8_cf67_880c;
+const END_STATE_HASH: u64 = 0x3eea_431e_1d94_06ed;
 
 /// The core's sixteen registers and the CPSR, read out of its snapshot chunk
 /// (`cpu.arm` writes them first), for a progress line on a long boot.
@@ -437,4 +443,78 @@ fn seedsigner_os_overlays_apply_to_its_tree() {
     let cam = symbols.prop_str("cam_node").expect("ov5647's label");
     assert!(tree.node(cam).is_some(), "{cam} is in the merged tree");
     FdtTree::parse(&tree.to_dtb().expect("it encodes")).expect("and decodes");
+}
+
+/// `tests/raspi0/camtest.py`, zlib-compressed and base64-encoded so that it
+/// fits on the kernel command line without a space in it. Regenerate after
+/// editing the script with
+/// `python3 -c "import zlib,base64;print(base64.b64encode(zlib.compress(open('tests/raspi0/camtest.py','rb').read(),9)).decode())"`.
+const CAMTEST: &str = "eNpVUltv2yAYfedX8BIBKqJ22k1bKj80WTVNyi7a8tZVEcGfE+ILCHDSTPvxw3birJIlznfjHI4/XVvjAjYeGS/qsjE5Jbdl7beEJ2aavE8S3hVkCTkcaMrTlDFUZsZCMzaSI2EohwJb6tmsFEenA1CyePy6evq1wuTG35DfDWEPpSiq1u8oQ8GdZgjrgVyFkwWP8DIbkFh8Wi7pN9MAQ7gwDnue84B1Q+mGRBmhtoUnfENuY9CdY47x2GGdUX31AvqzL/mTP09G1J1DgrHZUtSmbQLtqXjCz+xnhVYrWYOT/AKEdE6eEFbZmPmhFz2gDryp2qBNk9F36ZTffbhnvHB9MUCWTuO9lpLOwuiNEg4O2sfumJbZW4J46c/P88cOUsW9/gPXK2O7Ekra0Dqgkkefahkystk6wlsP64POwaw7+dnKtb2V2ag78veK8MQPH5nQQvidtMAr7QMtnhOevLBLMI17cJfEBLuaog3C+0wbMT8F8F++0zeK9qOivYUtGd7cQTzJB74qrtBebCEcZNUCZYz/Hz3P7l/EDl5pRwmvCmzAc+nhqYfRLiw9husSBScVbKQqHywdsRg0rOM8ZdFoW8UC7ZaRk7/xt6PLsK4BHXe6ApzOukD4CsDSjwz9A/RdAEs=";
+
+/// The picture in front of the lens for the camera test: red across, green
+/// down, blue constant, so any pixel says where it came from.
+fn camera_scene() -> Image {
+    let (w, h) = (64u32, 48u32);
+    let rgb = (0..h)
+        .flat_map(|y| (0..w).flat_map(move |x| [(x * 4) as u8, (y * 5) as u8, 200]))
+        .collect();
+    Image::rgb888(w, h, rgb).expect("a picture")
+}
+
+/// SeedSigner's camera path, end to end: picamera 1.13 on the image's own
+/// Python, through libmmal and the kernel's VCHIQ, to `bcm2835.vchiq`'s MMAL
+/// camera and back. The kernel is started with Python as its init
+/// (`tests/raspi0/camtest.py`), which captures one BGR frame through the
+/// video port — what SeedSigner's QR scanner does — and one JPEG through the
+/// still port, and writes what it got to the kernel log.
+///
+/// Behind `RSEMU_RASPI0_IMAGE` and `RSEMU_RASPI0_CAMERA`: the frame arrives
+/// about 14 virtual seconds in, some two host minutes on a release build.
+#[test]
+fn seedsigner_os_takes_a_picture_through_picamera() {
+    let Some(image) = seedsigner_image() else {
+        eprintln!("skipped: set RSEMU_RASPI0_IMAGE to a SeedSigner OS pi0 image");
+        return;
+    };
+    if std::env::var_os("RSEMU_RASPI0_CAMERA").is_none() {
+        eprintln!("skipped: set RSEMU_RASPI0_CAMERA as well, for the long camera run");
+        return;
+    }
+    // The firmware puts its own words before ours, and the kernel takes
+    // `KEY=value` before `--` as init's environment: Python's hash seed is
+    // set so it does not wait for an entropy pool that is not ready yet.
+    let cmdline = format!(
+        "PYTHONHASHSEED=0 rdinit=/usr/bin/python3 -- -c \
+         exec(__import__('zlib').decompress(__import__('base64').b64decode('{CAMTEST}')))"
+    );
+    let mut b = board(&[], Some(image), &[("cmdline-extra", cmdline.as_str())]);
+    b.scene.show(Some(camera_scene()));
+    let mut out = Vec::new();
+    let mut log = String::new();
+    for step in 0..1500 {
+        run(&mut b, 100, &mut out);
+        if step % 10 == 9 {
+            log = kernel_log(&b.machine);
+            if log.contains("CAMTEST jpeg") || log.contains("Traceback") {
+                break;
+            }
+        }
+    }
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("CAMTEST")).collect();
+    eprintln!("{}", lines.join("\n"));
+    assert!(
+        log.contains("CAMTEST open ov5647"),
+        "picamera opened the camera"
+    );
+    // The frame is the scene scaled to 512x384, in BGR: (0, 0) is the
+    // scene's (0, 0); row 200, column 300 is the scene's (37, 25).
+    assert!(
+        log.contains("CAMTEST frame (384, 512, 3) [200, 0, 0] [200, 125, 148]"),
+        "the BGR frame"
+    );
+    assert!(
+        log.contains("CAMTEST jpeg "),
+        "a JPEG through the still port"
+    );
+    assert!(log.contains(" ffd8ffe0"), "that starts like a JFIF file");
 }

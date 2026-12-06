@@ -35,6 +35,7 @@ the Secure state and nothing on this board executes `SMC`.
 | `0x20007000` | `0x7e007000` | DMA channels 0–14 (channel 15 at `0x20e05000`) | `bcm2835.dma` |
 | `0x2000b200` | `0x7e00b200` | interrupt controller | `bcm2835.intc` |
 | `0x2000b400` | `0x7e00b400` | ARM Timer | `bcm2835.armtimer` |
+| `0x2000b840` | `0x7e00b840` | VCHIQ doorbells, with the VideoCore's VCHIQ and MMAL camera behind them | `bcm2835.vchiq` |
 | `0x2000b880` | `0x7e00b880` | mailbox, with the VideoCore model behind it | `bcm2835.mbox` |
 | `0x20100000` | `0x7e100000` | power manager / watchdog | `bcm2835.pm` |
 | `0x20101000` | `0x7e101000` | clock manager | `bcm2835.cm` |
@@ -50,8 +51,8 @@ the Secure state and nothing on this board executes `SMC`.
 | `0x20980000` | `0x7e980000` | USB OTG (Synopsys DesignWare, buffer DMA), bus `usb` | `usb.dwc2`, `variant = "bcm2835"` |
 
 Placeholders (storage that reads back, labelled in the machine file): I2S,
-the thermal sensor, the USB core's second window (the MPHI at `0x20006000`),
-the VCHIQ doorbells and the power manager's second window.
+the thermal sensor, the USB core's second window (the MPHI at `0x20006000`)
+and the power manager's second window.
 
 A second space, `vcbus`, is what the VideoCore-side bus masters see: SDRAM at
 bus `0x00000000`, `0x40000000`, `0x80000000` and `0xc0000000`, the four cache
@@ -112,6 +113,78 @@ the firmware wiki's public description of the tags. The framebuffer it
 allocates in the VideoCore's share of SDRAM is scanned out to the host display
 ([`host/display/bcm2835.rs`](../../src/host/display/bcm2835.rs)).
 
+## The camera, through VCHIQ and MMAL — a recorded shortcut
+
+The Pi's camera is not the ARM's: the sensor is on the VideoCore's CSI-2
+receiver, its pictures go through the VideoCore's ISP, and the closed firmware
+(`start_x.elf`, which SeedSigner's `config.txt` selects with `start_x=1`)
+drives all of it. The ARM asks for frames through **MMAL** components whose
+messages travel over **VCHIQ**, message rings in ARM memory with a doorbell
+each way. `bcm2835.vchiq` ([`vchiq/`](../../src/dev/bcm2835/vchiq)) stands in
+for the firmware at that boundary — the VCHIQ slot protocol, and an MMAL
+worker with the components a camera client uses — and fills camera buffers
+from a host **scene** (`camera:<name>` on the record/replay seam, the same
+input `camera.sensor` reads). Nothing below MMAL — CSI-2, Unicam, the ISP,
+the sensor's I²C — exists in the model; that is the shortcut, taken because
+the VideoCore program is not ours to run.
+
+| Component | Here |
+| --- | --- |
+| `camera_info` | one camera, an OV5647 (2592×1944), no flash |
+| `ril.camera` | preview, video and still outputs; preview always runs, video and still while `MMAL_PARAMETER_CAPTURE` is set (a still is one frame); frames at the port's frame rate on the device's clock |
+| `ril.video_splitter` | each enabled output gets the frame in its own encoding and size |
+| `ril.resize`, `ril.isp` | as the splitter, one output |
+| `ril.image_encode` | baseline JFIF, YCbCr 4:4:4, the T.81 Annex K tables scaled by `JPEG_Q_FACTOR` ([`jpeg.rs`](../../src/dev/bcm2835/vchiq/jpeg.rs)); a scene that *is* a JPEG passes through as it is |
+| `ril.video_encode`, `ril.video_render`, `null_sink` | accept and discard |
+
+Raw encodings delivered: I420, RGB24, BGR24, RGBA, BGRA, at the port's crop
+size, the scene scaled nearest-neighbour; rows are padded to 16 pixels (32
+for I420) and the height to 16, which is the frame size picamera expects.
+Parameters are stored per port and read back; the ones a client reads before
+it sets them (`CAMERA_INFO`, `CAMERA_CONFIG`, `CAMERA_SETTINGS`, `FPS_RANGE`,
+`SUPPORTED_ENCODINGS`) have defaults.
+
+Other services: `GCMD` answers every command with status 0 and no text
+(`bcm_host_init`'s `set_vll_dir`); `SMEM`, the VideoCore shared-memory
+service, is accepted so the kernel's `vc-sm-cma` registers `/dev/vcsm-cma`,
+which libmmal opens and, without zero copy, does not otherwise use. Every
+other service a client opens (`DISP`, `TVSV`, `CECS`, `UPDH`, …) is refused,
+which the clients survive.
+
+**Sources.** MMAL — message ids, the reply structures, port, format and
+buffer-header layouts, parameter ids, encodings — is from the Raspberry Pi
+`userland` repository's headers (BSD 3-clause; the notice is below), and
+which components and parameters a client uses from picamera 1.13 (BSD
+3-clause, Copyright 2013–2015 Dave Jones), the library SeedSigner uses. The
+VCHIQ slot protocol is documented nowhere permissively licensed; it was
+learnt **black-box** from what the SeedSigner OS kernel writes and accepts,
+and is recorded in `vchiq/mod.rs`. No Linux, firmware or emulator source was
+opened.
+
+> Copyright (c) 2012, Broadcom Europe Ltd. All rights reserved.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions are met:
+> Redistributions of source code must retain the above copyright notice, this
+> list of conditions and the following disclaimer. Redistributions in binary
+> form must reproduce the above copyright notice, this list of conditions and
+> the following disclaimer in the documentation and/or other materials
+> provided with the distribution. Neither the name of the copyright holder nor
+> the names of its contributors may be used to endorse or promote products
+> derived from this software without specific prior written permission.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+> AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+> IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+> ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+> LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+> CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+> SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+> INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+> CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+> ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+> POSSIBILITY OF SUCH DAMAGE.
+
 ## USB
 
 The Zero's one USB socket is an OTG port on the SoC's Synopsys DesignWare
@@ -166,10 +239,19 @@ reads the card through the SDHOST by PIO (`mmc0: new high speed SD card`,
 That kernel is built with **no serial driver** — neither the PL011 nor the
 mini UART — so it prints nothing on any port, and the test reads its log ring
 out of guest memory instead. Expected noise in that log: `bcm2708_fb` asks for
-a display count the firmware wiki does not document; `vchiq` finds no
-VideoCore to talk to; the SDHOST driver finds no DMA channel and falls back
+a display count the firmware wiki does not document; the SDHOST driver finds no DMA channel and falls back
 to PIO — this kernel never reads the DMA controller's registers at all, so no
 DMA engine driver appears to bind (SPI0 reports the same missing channel).
+
+The camera runs end to end on that image. At boot the kernel's own
+`bcm2835-v4l2` driver finds the OV5647 through MMAL and registers `video0`,
+and `vc-sm-cma` its shared-memory device. `seedsigner_os_takes_a_picture_through_picamera`
+(behind `RSEMU_RASPI0_IMAGE` and `RSEMU_RASPI0_CAMERA`) starts the kernel with
+the image's Python as init ([`tests/raspi0/camtest.py`](../../tests/raspi0/camtest.py)),
+which opens picamera 1.13 at 512x384, 12 fps — SeedSigner's scanner settings —
+captures one BGR frame through the video port and one JPEG through the still
+port: the frame is the test's scene pixel for pixel, about 14 virtual seconds
+in, two host minutes on a release build.
 
 Learnt by running the image, black-box: the clock manager's PLL lock word at
 `0x20101114`, which the kernel polls and Broadcom does not document, and the
@@ -236,9 +318,10 @@ there took three fixes, each learnt by running the image:
 
 ## What is left
 
-- The camera: CSI/Unicam and the ISP are reachable only through VCHIQ/MMAL,
-  which would be a named high-level boundary; the camera sensors themselves are
-  #137's.
+- The camera is the MMAL boundary above, so the camera sensors of #137 are
+  not on this board's I²C: the VideoCore owns the Pi camera's bus. Video
+  encoding (`ril.video_encode`), the preview renderer's output, zero-copy
+  buffers and VCHIQ's synchronous slot are not modelled.
 - USB, past what the bare-metal host uses: the Raspberry Pi kernel's own
   `dwc_otg` driver is untried (no image this board runs has it), and its FIQ
   path, which signals the IRQ side through the MPHI window at `0x20006000`,
@@ -247,4 +330,4 @@ there took three fixes, each learnt by running the image:
   and device-mode DMA are not modelled.
 - The SDHOST's DMA path is modelled (`dreq` on DMA request 13) and unit
   tested, but not yet exercised by a guest: the SeedSigner kernel uses PIO.
-- HDMI, composite, audio, VCHIQ.
+- HDMI, composite, audio.
