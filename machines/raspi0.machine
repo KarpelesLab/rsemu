@@ -245,6 +245,10 @@ machine "raspi0" {
   wire bsc2.irq    -> bscshared.in2
   wire bscshared.out -> intc.gpu53
   wire spi0.irq    -> intc.gpu54
+  # SPI0's chip enables are GPIO 8 and 7: a driver that runs them as plain
+  # GPIOs (Linux's cs-gpios) selects through the pin (src/dev/bcm2835/spi.rs).
+  wire gpio.out8   -> spi0.ce0
+  wire gpio.out7   -> spi0.ce1
   wire uart0.irq   -> intc.gpu57
   wire sdhost.irq  -> intc.gpu56
   wire emmc.irq    -> intc.gpu62

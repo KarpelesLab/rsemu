@@ -47,6 +47,18 @@
 //! electrical polarity, which a logical select on the bus already abstracts;
 //! they are stored and do not change who is selected.
 //!
+//! # Chip selects driven as GPIOs
+//!
+//! `CE0` and `CE1` are GPIO 8 and 7 in their alternate function, and a
+//! driver may instead make them plain GPIO outputs and drive them itself,
+//! programming `CS` to 3 so the block asserts nothing of its own (Linux's
+//! `cs-gpios`, which the Raspberry Pi trees use). The pin is then the select.
+//! So `ce0` and `ce1` are inputs the board wires from those pins: while `TA`
+//! is set and `CS` is 3, the slave whose wired `ce` line is low is the one
+//! selected. With `CS` naming a line, the block's own select wins, as the
+//! pin would then be in its alternate function. An unwired `ce` selects
+//! nothing.
+//!
 //! In LoSSI mode (`LEN`, bit 13) a FIFO write is a nine-bit word, the
 //! command/parameter flag above the byte, and goes to the slave as such. The
 //! automated LoSSI read commands (§10.3.3–10.3.5) are not modelled: every
@@ -97,14 +109,14 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::bus::spi::{ChipSelect, SpiBus, buses};
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
 use crate::core::value::Width;
-use crate::core::wire::{Level, WireSource};
+use crate::core::wire::{Level, WireId, WireSink, WireSource};
 use crate::machine::realize::Instance;
 
 /// The class name a machine description writes.
@@ -316,6 +328,9 @@ struct Registers {
     outs: Mutex<[Option<WireSource>; 3]>,
     /// The chip select last put on the bus.
     driven_select: Mutex<Option<u8>>,
+    /// The `ce0`/`ce1` inputs: `None` while unwired, else the pin's level.
+    /// Another device's output, so not saved: the wire sweep re-announces it.
+    ce: Mutex<[Option<Level>; 2]>,
 }
 
 impl fmt::Debug for Registers {
@@ -327,6 +342,18 @@ impl fmt::Debug for Registers {
 }
 
 impl Registers {
+    /// The slave selected now: `CS`'s line, or with `CS` = 3 a wired `ce`
+    /// pin held low (see the module docs).
+    fn selected(&self, s: &State) -> Option<u8> {
+        if !s.active() {
+            return None;
+        }
+        s.selected().or_else(|| {
+            let ce = self.ce.lock();
+            (0..2u8).find(|n| ce[usize::from(*n)].is_some_and(Level::is_low))
+        })
+    }
+
     /// Put `cs` on the bus if it changed. No lock held.
     fn select(&self, cs: Option<u8>) {
         let changed = {
@@ -351,7 +378,7 @@ impl Registers {
                 let Some(entry) = s.tx.pop_front() else {
                     break;
                 };
-                (entry, s.selected())
+                (entry, self.selected(&s))
             };
             // Select before the first clock, outside the lock.
             self.select(cs);
@@ -368,7 +395,10 @@ impl Registers {
                 }
             }
         }
-        let cs = self.state.lock().selected();
+        let cs = {
+            let s = self.state.lock();
+            self.selected(&s)
+        };
         self.select(cs);
         self.refresh();
     }
@@ -465,6 +495,8 @@ impl MemOps for Registers {
 pub struct Spi {
     regs: Arc<Registers>,
     region: RegionRef,
+    /// The `ce0`/`ce1` sink, kept because a net holds its sinks weakly.
+    ce: Arc<CePin>,
 }
 
 impl Spi {
@@ -492,13 +524,17 @@ impl Spi {
             state: Mutex::with_rank(LockRank::DEVICE, State::reset()),
             outs: Mutex::with_rank(LockRank::LEAF, [None, None, None]),
             driven_select: Mutex::with_rank(LockRank::LEAF, None),
+            ce: Mutex::with_rank(LockRank::LEAF, [None, None]),
         });
         let region: RegionRef = Arc::new(Region::io(
             CLASS_NAME,
             REGISTER_WINDOW_LEN,
             Arc::clone(&regs) as Arc<dyn MemOps>,
         ));
-        Spi { regs, region }
+        let ce = Arc::new(CePin {
+            regs: Arc::clone(&regs),
+        });
+        Spi { regs, region, ce }
     }
 
     /// Whether the interrupt output is asserted.
@@ -524,6 +560,35 @@ pub static CLASS: DeviceClass = DeviceClass {
 
 const PINS: [&str; 3] = [IRQ_PIN, DREQ_TX_PIN, DREQ_RX_PIN];
 
+/// The chip-enable inputs, GPIO 8 and 7 as the board wires them.
+const CE_PINS: [&str; 2] = ["ce0", "ce1"];
+
+/// The `ce0`/`ce1` sink; `line` is which.
+struct CePin {
+    regs: Arc<Registers>,
+}
+
+impl fmt::Debug for CePin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CePin").finish_non_exhaustive()
+    }
+}
+
+impl WireSink for CePin {
+    fn set_level(&self, _src: WireId, line: u32, level: Level) {
+        if let Some(slot) = self.regs.ce.lock().get_mut(line as usize) {
+            *slot = Some(level);
+        }
+        let cs = {
+            let s = self.regs.state.lock();
+            self.regs.selected(&s)
+        };
+        self.regs.select(cs);
+        // A select arriving with bytes queued lets them shift.
+        self.regs.pump();
+    }
+}
+
 impl Device for Spi {
     fn class(&self) -> &'static DeviceClass {
         &CLASS
@@ -541,6 +606,15 @@ impl Device for Spi {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+    }
+
+    fn sink(&self, port: &str, _sources: &[WireId]) -> Option<SinkPin> {
+        let line = CE_PINS.iter().position(|p| *p == port)?;
+        self.regs.ce.lock()[line] = Some(Level::High);
+        Some(SinkPin {
+            sink: Arc::clone(&self.ce) as Arc<dyn WireSink>,
+            line: line as u32,
+        })
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
@@ -591,7 +665,7 @@ impl Device for Spi {
             return Err(Error::State(String::from("an SPI0 FIFO holds 64 bytes")));
         }
         s.rx = rx.iter().copied().collect();
-        let selected = s.selected();
+        let selected = self.regs.selected(&s);
         *self.regs.state.lock() = s;
         // The select is a line this master holds: put it back without an
         // edge (`SpiBus::restore_select`).
@@ -635,6 +709,8 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .port(IRQ_PIN, PortDir::Out)
         .port(DREQ_TX_PIN, PortDir::Out)
         .port(DREQ_RX_PIN, PortDir::Out)
+        .port(CE_PINS[0], PortDir::In)
+        .port(CE_PINS[1], PortDir::In)
 }
 
 #[cfg(test)]
@@ -736,6 +812,23 @@ mod tests {
         w(&s, CS, 0);
         assert_eq!(*echo.log.lock(), [-1, 0x9f, 0, 0, -2]);
         assert_eq!(r(&s, CS) & CS_DONE, 0, "DONE is 0 with TA clear");
+    }
+
+    #[test]
+    fn a_gpio_chip_select_selects_while_cs_is_3() {
+        let (s, echo, _) = master();
+        let pin = s.sink("ce0", &[]).expect("ce0 is an input");
+        let id = WireId(0);
+        // CS = 3: the block asserts nothing of its own.
+        w(&s, CS, CS_TA | 3);
+        w(&s, FIFO, 0x11);
+        assert_eq!(r(&s, FIFO), 0xff, "nobody selected: MISO floats high");
+        pin.sink.set_level(id, pin.line, Level::Low);
+        w(&s, FIFO, 0x22);
+        assert_eq!(r(&s, FIFO), 0xdd, "the slave behind ce0 answered");
+        pin.sink.set_level(id, pin.line, Level::High);
+        w(&s, CS, 0);
+        assert_eq!(*echo.log.lock(), [-1, 0x22, -2]);
     }
 
     #[test]
