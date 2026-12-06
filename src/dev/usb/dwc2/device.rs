@@ -54,13 +54,20 @@
 //!
 //! # Soft connect is what puts the device on the bus
 //!
-//! `DCTL.SDIS` resets **set** — the core comes up soft-disconnected, and RM0090
-//! gives `DCTL` the reset value `0x0000_0002` for that reason. So a board that
-//! instantiates this class does not have a device on the bus until its firmware
-//! clears that bit, which is exactly what a real board does with the pull-up on
-//! D+. Clearing it is what calls
-//! [`UsbBus::attach`](crate::bus::usb::UsbBus::attach); setting it again, or
-//! selecting host mode, is what calls `detach`.
+//! On the L4, H7, U5 and BCM2835 variants `DCTL.SDIS` resets **set** — the
+//! core comes up soft-disconnected; RM0351 gives `DCTL` the reset value
+//! `0x0000_0002` for that reason. So a board with one of those cores does not
+//! have a device on the bus until its firmware clears that bit, which is
+//! exactly what a real board does with the pull-up on D+. Clearing it is what
+//! calls [`UsbBus::attach`](crate::bus::usb::UsbBus::attach); setting it again,
+//! or selecting host mode, is what calls `detach`.
+//!
+//! The F2/F4 core is the exception: RM0033 and RM0090 give `DCTL` the reset
+//! value `0x0000_0000`, and a `GRSTCTL.CSRST` "clears ... all the CSR register
+//! bits" bar a list `DCTL` is not on. So [`Variant::F4`] is soft-connected
+//! out of reset and after a core soft reset, and attaches as soon as
+//! `GUSBCFG.FDMOD` puts it in device mode; `SDIS` is set only by firmware.
+//! Firmware written for that silicon need not touch `SDIS` at all.
 //!
 //! # What is deliberately not here
 //!
@@ -176,7 +183,8 @@ const DCFG_WRITABLE: u32 =
 
 /// Remote wakeup signalling.
 const DCTL_RWUSIG: u32 = 1 << 0;
-/// **Soft disconnect.** Set out of reset: the core comes up off the bus.
+/// **Soft disconnect.** Set out of reset on the L4, H7, U5 and BCM2835
+/// variants, where the core comes up off the bus; clear on the F2/F4.
 pub(super) const DCTL_SDIS: u32 = 1 << 1;
 /// Global `IN` NAK is in effect. Read-only; `SGINAK`/`CGINAK` drive it.
 const DCTL_GINSTS: u32 = 1 << 2;
@@ -193,8 +201,13 @@ const DCTL_CGONAK: u32 = 1 << 10;
 /// The bits software may set directly: wakeup signalling, soft disconnect, the
 /// test control field and "power-on programming done".
 const DCTL_WRITABLE: u32 = DCTL_RWUSIG | DCTL_SDIS | (0x7 << 4) | (1 << 11);
-/// `DCTL` out of reset (RM0090): soft-disconnected.
-const DCTL_RESET_VALUE: u32 = DCTL_SDIS;
+/// `DCTL` out of reset on [`Variant::F4`]: RM0033 Rev 10 (OTG_FS_DCTL, p.
+/// 1001) and RM0090 Rev 23 (OTG_FS_DCTL and OTG_HS_DCTL) both give "Reset
+/// value: 0x0000 0000", so the F2/F4 core is soft-*connected*.
+const DCTL_RESET_VALUE_F4: u32 = 0;
+/// `DCTL` out of reset on the later cores: RM0351 §47.15.29 (and RM0433,
+/// RM0456) give "Reset value: 0x0000 0002", soft-disconnected.
+const DCTL_RESET_VALUE_SDIS: u32 = DCTL_SDIS;
 
 // -- DSTS -------------------------------------------------------------------
 
@@ -403,11 +416,11 @@ pub(super) struct DeviceState {
 }
 
 impl DeviceState {
-    /// The documented reset state.
+    /// The documented reset state of a [`Variant::F4`] block.
     pub(super) fn reset() -> DeviceState {
         DeviceState {
             dcfg: 0,
-            dctl: DCTL_RESET_VALUE,
+            dctl: DCTL_RESET_VALUE_F4,
             diepmsk: 0,
             doepmsk: 0,
             daintmsk: 0,
@@ -426,6 +439,11 @@ impl DeviceState {
     /// The documented reset state of `variant`'s block.
     pub(super) fn reset_for(variant: Variant) -> DeviceState {
         let mut dev = DeviceState::reset();
+        if variant != Variant::F4 {
+            // Every core after the F2/F4's comes up soft-disconnected. The
+            // BCM2835 keeps the value this model always gave it.
+            dev.dctl = DCTL_RESET_VALUE_SDIS;
+        }
         if matches!(variant, Variant::L4 | Variant::U5) {
             // RM0351 §47.15.21: "Reset value: Block 1: 0x0200 0400 … Block 2:
             // 0x0200 0600 … Block 3: 0x0200 0800 … Block 4: 0x0200 0A00 …

@@ -516,9 +516,12 @@ OTG_FS — like the host's channel count.
 Two behaviours are worth singling out because they are the ones a half-built
 device controller gets wrong:
 
-- **`DCTL.SDIS` is the pull-up on D+**, and it resets *set*. So a board with this
-  class on it does not have a device on the bus until its firmware says so, and
-  clearing that bit is literally what calls `UsbBus::attach`. Setting it again,
+- **`DCTL.SDIS` is the pull-up on D+**, and on the L4/H7/U5/BCM2835 cores it
+  resets *set*. So a board with one of those does not have a device on the bus
+  until its firmware says so, and clearing that bit is literally what calls
+  `UsbBus::attach`. The F2/F4 core is the exception: RM0033 and RM0090 give
+  `DCTL` the reset value `0x0000_0000`, so variant `f4` attaches as soon as
+  `GUSBCFG.FDMOD` selects device mode. Setting it again,
   or selecting host mode, or a core reset, is what calls `detach` — and a host
   core on the same bus sees the port disable, which is tested.
 - **NAK is the whole synchronisation story.** A transaction arrives

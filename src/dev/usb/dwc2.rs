@@ -945,8 +945,10 @@ pub enum Variant {
     ///   endpoints, 4080 words of FIFO RAM (`GHWCFG2.NUMHSTCHNL`,
     ///   `NUMDEVEPS`, `GHWCFG3.DFIFODEPTH`) — and `speed` to `"high"`.
     ///
-    /// Everything else is [`Variant::F4`]: no session sensing, no `GCCFG`
-    /// layout, nothing kept across a core soft reset.
+    /// Everything else is [`Variant::F4`] — no session sensing, no `GCCFG`
+    /// layout, nothing kept across a core soft reset — except that `DCTL`
+    /// resets with `SDIS` set, as the later STM32 cores' does, where the
+    /// F2/F4's resets to zero.
     Bcm2835,
 }
 
@@ -2802,8 +2804,9 @@ impl Dwc2 {
         }
         self.bus.set_enabled(ROOT_PORT, false);
         self.settle_port();
-        // `DCTL.SDIS` is set again, so the gadget comes off the bus: a core
-        // reset really does unplug the device, which is what a host sees.
+        // `GUSBCFG.FDMOD` is clear again (and on every variant but the F4,
+        // `DCTL.SDIS` set), so the gadget comes off the bus: a core reset
+        // really does unplug the device, which is what a host sees.
         self.settle_gadget();
         self.refresh_irq();
     }
@@ -3306,7 +3309,7 @@ impl Device for Dwc2Controller {
         // A `map` statement places the region and a `wire` statement connects
         // the interrupt, so neither of those is here. What *is* an outward
         // action is the device half plugging into the bus — and out of reset
-        // `DCTL.SDIS` is set, so realize plugs nothing in. It is here because
+        // `GUSBCFG.FDMOD` is clear, so realize plugs nothing in. It is here because
         // this is where an outward action belongs, and a `load` before the
         // first register write must find the fabric already agreeing with the
         // registers.

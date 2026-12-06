@@ -217,20 +217,51 @@ fn restore(g: &Fixture, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_core_out_of_reset_is_soft_disconnected_and_is_not_on_the_bus() {
+fn a_core_out_of_reset_is_not_on_the_bus() {
     let g = gadget();
-    assert_ne!(
-        g.read(DCTL) & DCTL_SDIS,
-        0,
-        "DCTL resets with soft disconnect set (RM0090), so nothing is on the bus yet"
-    );
-    assert!(!g.bus.connected(ROOT_PORT));
+    assert!(!g.bus.connected(ROOT_PORT), "host mode out of reset");
     assert!(!g.controller.core().is_attached());
+}
+
+#[test]
+fn an_f4_resets_dctl_to_zero_and_attaches_on_device_mode_alone() {
+    // RM0033 Rev 10 (OTG_FS_DCTL, p. 1001) and RM0090 Rev 23 (OTG_FS_DCTL,
+    // OTG_HS_DCTL): "Reset value: 0x0000 0000". A firmware for the F2/F4
+    // that never touches SDIS is on the bus once FDMOD selects device mode.
+    let g = gadget();
+    assert_eq!(g.read(DCTL), 0, "DCTL's reset value on an F2/F4");
+    g.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
+    assert!(g.bus.connected(ROOT_PORT), "soft-connected out of reset");
+    assert!(g.controller.core().is_attached());
+
+    // GRSTCTL.CSRST "Clears the interrupts and all the CSR register bits
+    // except for" a list DCTL is not on: a firmware-set SDIS goes back to 0.
+    g.write(DCTL, DCTL_SDIS);
+    assert!(!g.bus.connected(ROOT_PORT));
+    g.write(GRSTCTL, RSTCTL_CSRST);
+    assert_eq!(g.read(DCTL), 0, "DCTL after a core soft reset");
+    assert!(!g.bus.connected(ROOT_PORT), "FDMOD went with it");
+    g.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
+    assert!(g.bus.connected(ROOT_PORT), "and device mode reattaches");
+
+    // A power-on reset does the same.
+    g.write(DCTL, DCTL_SDIS);
+    g.controller.reset(ResetKind::Cold);
+    assert_eq!(g.read(DCTL), 0);
+
+    // The later cores keep RM0351's 0x0000_0002 (§47.15.29), at reset and,
+    // as §47.15.5 lists SDIS among the bits kept, across CSRST.
+    let l = l4();
+    assert_eq!(l.read(DCTL), DCTL_SDIS);
+    l.write(GRSTCTL, RSTCTL_CSRST);
+    assert_eq!(l.read(DCTL), DCTL_SDIS);
 }
 
 #[test]
 fn clearing_soft_disconnect_is_what_puts_the_device_on_the_bus() {
     let g = gadget();
+    // Soft-disconnected first: an F4 comes out of reset connected.
+    g.write(DCTL, DCTL_SDIS);
     g.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
     assert!(
         !g.bus.connected(ROOT_PORT),
@@ -262,7 +293,7 @@ fn a_core_reset_unplugs_the_device() {
     g.controller.reset(ResetKind::Cold);
     assert!(
         !g.bus.connected(ROOT_PORT),
-        "a reset puts `DCTL.SDIS` back, and that is a disconnect a host sees"
+        "a reset clears `GUSBCFG.FDMOD`, and that is a disconnect a host sees"
     );
 }
 
