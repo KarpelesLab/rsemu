@@ -25,6 +25,7 @@
 //! | [`icm`] | `samd51.icm` | the integrity check monitor: SHA-1/224/256 over memory regions by descriptor |
 //! | [`nvmctrl`] | `samd51.nvmctrl` | the NVMCTRL with the flash and auxiliary space: page buffer, write/erase/lock commands, BOOTPROT, the security bit, the user row and serial number, the SmartEEPROM |
 //! | [`pac`] | `samd51.pac` | the peripheral access controller: write protection, which each block enforces on its stores, and the access-error flags |
+//! | [`pdec`] | `samd51.pdec` | the position decoder: quadrature, Hall and counter modes on pins or events |
 //! | [`pm`] | `samd51.pm` | the power manager: sleep configuration, `SLEEPRDY` |
 //! | [`port`] | `samd51.port` | the I/O pin controller: direction, output, input, pulls, multiplexing, a wire per pin, the EIC lines |
 //! | [`qspi`] | `samd51.qspi` | the quad SPI interface: an SPI host, or a serial-memory controller with the memory window at `0x04000000`, on an SPI bus |
@@ -153,6 +154,7 @@ classes! {
     icm,
     nvmctrl,
     pac,
+    pdec,
     pm,
     port,
     qspi,
