@@ -450,8 +450,10 @@ fn a_board_snapshot_resumes_into_the_same_state() {
 /// #166 by three intended changes: the program itself (hart 1 now arrives
 /// with hart 0 and they meet on mailbox flags), the boot ROM (UARTHS set up,
 /// stacks, both harts released), and the board's new `xip-spi3` net and
-/// 16 MiB SPI3 window.
-const TWO_HART_HASH: u64 = 0x3d93_0609_e596_238d;
+/// 16 MiB SPI3 window. Moved again by the bottom page (`page0`) the chip
+/// gained for the M5StickV's MaixPy; splitting the board into `k210-soc` and
+/// `k210` alone leaves it where it was.
+const TWO_HART_HASH: u64 = 0xa483_4b6f_ebc5_022e;
 
 #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
 #[test]

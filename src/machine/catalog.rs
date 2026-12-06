@@ -719,19 +719,43 @@ pub static RP2350A_RISCV: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/rp2350a-riscv.machine"),
 };
 
-/// A Kendryte K210: two RV64GC harts of the privileged specification 1.9.1,
-/// 8 MiB of SRAM, a 16 MiB boot flash on SPI3 and an ST7789 panel on SPI0 —
-/// the chip under the Maix modules, the M5StickV and the other boards Krux
-/// runs on. The `firmware` slot takes an application `.bin`, loaded as the
-/// boot ROM would load it; the `flash` slot takes the whole flash, which the
-/// ROM reads.
+/// A Kendryte K210 on its own: two RV64GC harts of the privileged
+/// specification 1.9.1, 8 MiB of SRAM and a 16 MiB boot flash on SPI3, with
+/// no display — the base [`K210`] and [`M5STICKV`] extend. The `firmware`
+/// slot takes an application `.bin`, loaded as the boot ROM would load it;
+/// the `flash` slot takes the whole flash, which the ROM reads.
+#[cfg(feature = "machine-k210")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-k210")))]
+pub static K210_SOC: CatalogEntry = CatalogEntry {
+    name: "k210-soc",
+    summary: "Kendryte K210 alone: two RV64GC harts (privileged 1.9.1), 8 MiB SRAM, 16 MiB SPI flash; the base the K210 boards extend",
+    media: &["firmware", "flash"],
+    source: include_str!("../../machines/k210-soc.machine"),
+};
+
+/// A Kendryte K210 on a Sipeed Maix Dock/Go: [`K210_SOC`] with an ST7789
+/// panel on SPI0 — the chip under the Maix modules and the other boards Krux
+/// runs on. Its description `include`s k210-soc's and `extends` it.
 #[cfg(feature = "machine-k210")]
 #[cfg_attr(docsrs, doc(cfg(feature = "machine-k210")))]
 pub static K210: CatalogEntry = CatalogEntry {
     name: "k210",
-    summary: "Kendryte K210 (Maix, M5StickV, Krux boards): two RV64GC harts (privileged 1.9.1), 8 MiB SRAM, 16 MiB SPI flash, ST7789 panel",
+    summary: "Kendryte K210 (Maix, Krux boards): two RV64GC harts (privileged 1.9.1), 8 MiB SRAM, 16 MiB SPI flash, ST7789 panel",
     media: &["firmware", "flash"],
     source: include_str!("../../machines/k210.machine"),
+};
+
+/// M5Stack's StickV: [`K210_SOC`] with its 1.14" 135x240 ST7789 IPS panel,
+/// the AXP192 power-management IC on I2C and the A and B buttons — the
+/// smallest board Krux runs on. Its description `include`s k210-soc's and
+/// `extends` it.
+#[cfg(feature = "machine-m5stickv")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-m5stickv")))]
+pub static M5STICKV: CatalogEntry = CatalogEntry {
+    name: "m5stickv",
+    summary: "M5Stack StickV: a K210 with a 135x240 ST7789 IPS panel, an AXP192 PMU and two buttons (Krux's M5StickV)",
+    media: &["firmware", "flash"],
+    source: include_str!("../../machines/m5stickv.machine"),
 };
 
 /// An STM32U585AII6Q microcontroller: the U575 plus the HASH processor, as on
@@ -1550,7 +1574,11 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     #[cfg(feature = "machine-rp2350a-riscv")]
     out.push(&RP2350A_RISCV);
     #[cfg(feature = "machine-k210")]
+    out.push(&K210_SOC);
+    #[cfg(feature = "machine-k210")]
     out.push(&K210);
+    #[cfg(feature = "machine-m5stickv")]
+    out.push(&M5STICKV);
     #[cfg(feature = "machine-usb-mini")]
     out.push(&USB_MINI);
     #[cfg(feature = "machine-xhci-mini")]
@@ -3667,7 +3695,9 @@ mod tests {
             // finds a blank flash and parks both harts, which is enough to
             // prove the board realizes. `tests/k210_board.rs` boots firmware.
             #[cfg(feature = "machine-k210")]
-            ("k210", "firmware" | "flash") => &[],
+            ("k210" | "k210-soc", "firmware" | "flash") => &[],
+            #[cfg(feature = "machine-m5stickv")]
+            ("m5stickv", "firmware" | "flash") => &[],
             // `jal x0, 0` — the RV32 jump-to-itself, which is the whole
             // four-byte program needed to prove the board realizes and the hart
             // fetches. `tests/usb_msd.rs` supplies the one that enumerates a

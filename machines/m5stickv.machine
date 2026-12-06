@@ -1,0 +1,71 @@
+# m5stickv — M5Stack's StickV (SKU K027): a Kendryte K210 with its 1.14"
+# ST7789 IPS panel, an AXP192 power-management IC and two buttons.
+#
+#   rsemu run m5stickv --media flash=krux-flash.bin --window
+#   rsemu run m5stickv --media flash=flash.bin --screenshot shot.png
+#
+# machines/k210-soc.machine — the chip, its 26 MHz crystal and its 16 MiB
+# boot flash on SPI3 — with what M5Stack puts around it. The `firmware` slot
+# (an application, loaded as the ROM would) and the `flash` slot (the whole
+# part) are the base's; Krux's release is a flash: Kboot at 0, MaixPy at
+# 0x80000.
+#
+# Sources: M5Stack's StickV schematic (`k210_CAMv2.pdf`, linked from
+# docs.m5stack.com/en/core/m5stickv) for every pad and part below, and the
+# product page for the panel (1.14", 135 x 240, ST7789), the PMU (AXP192)
+# and the camera (OV7740). Hardware facts only; no driver source.
+#
+# ---------------------------------------------------------------------------
+# The wiring (schematic, sheet "K210_IO")
+# ---------------------------------------------------------------------------
+#
+#   LCD   SDA IO18   SCL IO19   RS (D/CX) IO20   RST IO21   CS IO22
+#   PMU   INTL_SCL IO28   INTL_SDA IO29 (the AXP192's SCK/SDA, and the MPU6886's)
+#   keys  USER1_KEY IO37   USER2_KEY IO36, each a switch to ground
+#
+# SDA, SCL and CS are SPI0's own signals, which reach the panel over the
+# named bus `spi0`; D/CX and RST are GPIOHS pins the firmware routes to IO20
+# and IO21 through the FPIOA, so they are wires from those pads. The PMU is
+# on the I2C controller firmware routes to IO28/IO29 (I2C0), at the AXP192's
+# fixed address 0x34; the I2C controllers reach their buses by name.
+#
+# Not modelled: the OV7740 camera (Krux starts without one and says "Camera
+# not found"; the DVP's colour bars stand in for its frames), the MPU6886 IMU, the MAX98357 speaker amplifier and the microphone, the RGBW
+# LED, the TF-card slot, and the AXP192's own power key (PEK) as a host key.
+
+include "k210-soc.machine"
+
+machine "m5stickv" extends "k210-soc" {
+  # -- the panel ---------------------------------------------------------------
+  #
+  # 135 x 240 of glass on the ST7789's 240 x 320 memory, 52 columns and 40
+  # rows in from its corner (where a 1.14" 135 x 240 module sits on the
+  # controller), IPS and so normally black.
+  object lcd "sitronix.st77xx" {
+    variant = "st7789", interface = "spi4", glass = "normally-black"
+    width = 135, height = 240, col-offset = 52, row-offset = 40
+    bus = "spi0", cs = 3
+  }
+  wire fpioa.io20 -> lcd.dc
+  wire fpioa.io21 -> lcd.res
+
+  # -- power ---------------------------------------------------------------------
+  #
+  # USB's 5 V reaches the AXP192 on ACIN (the schematic's VUSB net); the
+  # 200 mAh cell is the battery its ADC reads. Its clock domain ticks a
+  # millisecond, from the crystal.
+  object clk_pmu "clock" { clock = xtal / 26000 }
+  object pmu "xpowers.axp192" {
+    bus = "i2c0", clock = clk_pmu, acin-mv = 5000, acin-ma = 100
+  }
+
+  # -- the buttons ---------------------------------------------------------------
+  #
+  # A (the front key, USER2_KEY on IO36) and B (the side key, USER1_KEY on
+  # IO37) close to ground; the net carries the pull-up the firmware turns on
+  # at the pad. A host presses them as `a` and `b` (src/host/input/keypad.rs).
+  object buttons "keypad.matrix" { rows = 1, cols = 2, layout = "A,B" }
+  wire gnd -> buttons.row0
+  wire buttons.col0 -> fpioa.io36 { pull = "up" }   # A
+  wire buttons.col1 -> fpioa.io37 { pull = "up" }   # B
+}

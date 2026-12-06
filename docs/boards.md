@@ -507,11 +507,18 @@ other chip can install its firmware the way a product's main MCU does.
 `k210` is a **Kendryte K210**, the chip under the Maix modules and the
 M5StickV that Krux runs on: two RV64GC harts whose privileged architecture is
 specification 1.9.1 (`part = "k210"`), 8 MiB of SRAM, a boot ROM modelled
-behaviourally that loads a kflash image from a 16 MiB SPI NOR and releases
-the second hart on an IPI, a SYSCTL that re-rates the clock tree as firmware
-programs the PLLs, the FPIOA pin mux, and an ST7789 on SPI0 with D/CX on a
-GPIOHS pin. `docs/platforms/k210.md` has the account.
+behaviourally that loads a kflash image from a 16 MiB SPI NOR (read through
+SPI3's XIP window too), starts both harts and answers Kboot's `printf`, a
+SYSCTL that re-rates the clock tree as firmware programs the PLLs, the FPIOA
+pin mux, and a Maix Dock's ST7789 on SPI0 with D/CX on a GPIOHS pin. The chip
+alone is `k210-soc`, which `k210` and `m5stickv` extend.
+`docs/platforms/k210.md` has the account.
 `rsemu run k210 --media firmware=maixpy.bin`.
+`m5stickv` is **M5Stack's StickV**: the K210 with its 1.14" 135x240 ST7789
+IPS panel, the AXP192 PMU on I2C0 and the A and B buttons (host keys `a` and
+`b`), from M5Stack's schematic. A Krux release's flash boots through Kboot
+and MaixPy to Krux's home menu.
+`rsemu run m5stickv --media flash=krux-flash.bin --window`.
 `stm32h743` is the first Cortex-M7: an **STM32H743ZI**, the NUCLEO-H743ZI2's
 part, with the M7's 16 KiB instruction and data caches, its 64 KiB ITCM at
 zero and 128 KiB DTCM, 2 MiB of flash in two banks of 128 KiB sectors

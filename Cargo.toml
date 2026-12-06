@@ -352,6 +352,7 @@ full = [
     "machine-rp2350a-riscv",
     "dev-k210",
     "machine-k210",
+    "machine-m5stickv",
     "dev-snes-cart",
     "dev-snes-scpu",
     "machine-snes",
@@ -3885,7 +3886,8 @@ machine-rp2350a-riscv = [
 # wrap rather than copy.
 dev-k210 = ["bus-spi", "bus-i2c", "dev-uart-ns16550"]
 
-# The Kendryte K210 board (machines/k210.machine): two RV64GC harts with the
+# The Kendryte K210 (machines/k210-soc.machine, and machines/k210.machine on a
+# Maix Dock's board): two RV64GC harts with the
 # privileged specification 1.9.1 the chip implements (`part = "k210"`: `sptbr`
 # and `mstatus.VM` rather than `satp`, `PUM` rather than `SUM`, `mucounteren`
 # and `mscounteren`, `sfence.vm`), 6 MiB of SRAM and the 2 MiB AI SRAM, the
@@ -3903,6 +3905,13 @@ machine-k210 = [
     # The panel on SPI0.
     "dev-st77xx",
 ]
+
+# M5Stack's StickV (machines/m5stickv.machine): the K210 of `machine-k210`
+# (its chip-only base, machines/k210-soc.machine) with the StickV's 1.14"
+# 135x240 ST7789 IPS panel, its AXP192 power-management IC on I2C0 and its A
+# and B buttons on GPIO -- the board Krux's `maixpy_m5stickv` build runs on.
+# Adds no dependencies.
+machine-m5stickv = ["machine-k210", "dev-axp192", "dev-keypad-matrix"]
 
 # The Zilog Z80 core (src/cpu/z80): a cycle-accurate interpreter covering the
 # base, CB, ED, DD/FD and DDCB/FDCB pages, the undocumented IX/IY halves, SLL

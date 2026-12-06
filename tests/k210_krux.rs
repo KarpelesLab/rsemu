@@ -1,4 +1,4 @@
-//! Krux on the `k210` board, from its own flash layout: Kboot's two stages
+//! Krux on the K210 boards, from its own flash layout: Kboot's two stages
 //! (`printf` from the boot ROM, the second stage and the application read
 //! through SPI3's XIP window, both harts released together), then MaixPy,
 //! whose first boot formats SPIFFS with 4096-frame quad reads of the flash
@@ -16,10 +16,20 @@
 //! wrapped as `kflash.py` wraps an image (an AES flag of 0, the length, the
 //! data, a SHA-256 over them).
 //!
-//! How far it gets is the check: Kboot's banner and its hand-off, MaixPy's
-//! SPIFFS format and mount, and MaixPy's start-up report. Krux's own start
-//! stops after that on an M5StickV image, because the board's AXP192 PMU is
-//! not on this board.
+//! Two tests:
+//!
+//! * on `k210` (a Maix board), how far the M5StickV image gets: Kboot's
+//!   banner and its hand-off, MaixPy's SPIFFS format and mount, and MaixPy's
+//!   start-up report. Krux's own start stops after that, because a Maix board
+//!   has no AXP192 PMU;
+//! * on `m5stickv`, the board the image is for: Krux's UI on the panel, and
+//!   its menus driven by the A and B buttons — the disclaimer, the "Use it at
+//!   your own risk" menu with B moving the selection, and A on "I
+//!   understand" reaching the home menu with the PMU's battery in its status
+//!   bar.
+//!
+//! Each runs about ten seconds of the board's time; `--release` makes that a
+//! few seconds of the host's.
 
 #![cfg(feature = "machine-k210")]
 
@@ -168,4 +178,90 @@ fn kboot_starts_maixpy_which_formats_spiffs_over_dma() {
     ] {
         assert!(out.contains(line), "no {line:?} in:\n{out}");
     }
+}
+
+/// A pixel of the M5StickV's glass, as the panel shows it now.
+#[cfg(feature = "machine-m5stickv")]
+fn pixel(picture: &dyn rsemu::host::display::Scanout, x: u32, y: u32) -> [u8; 3] {
+    use rsemu::host::display::{PixelFormat, Surface};
+    let mut surface = Surface::new(PixelFormat::RGB888, 135, 240);
+    picture.capture(&mut surface);
+    surface.get(x, y).expect("on the glass")
+}
+
+#[cfg(feature = "machine-m5stickv")]
+#[test]
+fn krux_reaches_its_home_menu_on_an_m5stickv_with_its_buttons() {
+    use rsemu::host::display::panel::capture;
+
+    let Ok(dir) = std::env::var("RSEMU_K210_KRUX_KFPKG") else {
+        eprintln!("RSEMU_K210_KRUX_KFPKG is not set; nothing to run");
+        return;
+    };
+    let entry = catalog::machine("m5stickv").expect("this build ships the board");
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options.realize.media.insert("firmware", Vec::new());
+    options
+        .realize
+        .media
+        .insert("flash", flash(Path::new(&dir)));
+    capture::install(&mut options).expect("the interception installs");
+    let registry = catalog::registry().expect("a registry");
+    let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
+        .unwrap_or_else(|e| panic!("m5stickv does not realize: {e}"));
+    let picture = capture::take(&options.realize.hosts).expect("the board has a panel");
+    let console = ports::open(&options.realize.hosts, "console").expect("UARTHS opened it");
+    let keys = rsemu::dev::keypad::keys::get(&options.realize.hosts, "keypad")
+        .expect("a keypad port")
+        .expect("the buttons are on it");
+    let run = |m: &mut rsemu::machine::Machine, ms: u64| {
+        m.run_for(GlobalTime::from_nanos(ms * 1_000_000))
+            .expect("it runs");
+    };
+    let tap = |m: &mut rsemu::machine::Machine, key: &str| {
+        assert!(keys.press(key, true), "{key}");
+        run(m, 200);
+        keys.press(key, false);
+        run(m, 1500);
+    };
+    const WHITE: [u8; 3] = [0xff; 3];
+    const BLACK: [u8; 3] = [0; 3];
+    // The menu rows, on a 135-pixel-wide glass: a selected row is a white
+    // band across it, an unselected one black at its left edge.
+    let first = |p: &dyn rsemu::host::display::Scanout| pixel(p, 2, 75);
+    let second = |p: &dyn rsemu::host::display::Scanout| pixel(p, 2, 100);
+
+    // Kboot, MaixPy, the PMU found, and Krux's disclaimer on the glass.
+    run(&mut m, 9000);
+    let out = String::from_utf8_lossy(&console.drain()).into_owned();
+    assert!(out.contains("* Starting at 0x80000000"), "{out}");
+    assert!(!out.contains("PMU not found"), "{out}");
+    assert!(!out.contains("Traceback"), "{out}");
+    let lit = |p: &dyn rsemu::host::display::Scanout| {
+        use rsemu::host::display::{PixelFormat, Surface};
+        let mut surface = Surface::new(PixelFormat::RGB888, 135, 240);
+        p.capture(&mut surface);
+        (0..240)
+            .flat_map(|y| (0..135).map(move |x| (x, y)))
+            .filter(|&(x, y)| surface.get(x, y) == Some(WHITE))
+            .count()
+    };
+    assert!(lit(&picture) > 1000, "the disclaimer's text is drawn");
+
+    // A: the "Use it at your own risk" menu, "I understand" selected.
+    tap(&mut m, "A");
+    assert_eq!(first(&picture), WHITE, "I understand, selected");
+    assert_eq!(second(&picture), BLACK);
+    // B moves the selection to "Shutdown", and round again.
+    tap(&mut m, "B");
+    assert_eq!(first(&picture), BLACK);
+    assert_eq!(second(&picture), WHITE, "Shutdown, selected");
+    tap(&mut m, "B");
+    assert_eq!(first(&picture), WHITE, "and back to I understand");
+    // A on "I understand": the home menu, "Load Mnemonic" selected under a
+    // grey status bar whose battery icon is the PMU's (green: on USB power).
+    tap(&mut m, "A");
+    assert_eq!(pixel(&picture, 2, 50), WHITE, "Load Mnemonic, selected");
+    assert_eq!(pixel(&picture, 2, 5), [0x41; 3], "the status bar");
+    assert_eq!(pixel(&picture, 125, 8), [4, 0xff, 4], "the battery icon");
 }
