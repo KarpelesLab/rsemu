@@ -46,17 +46,37 @@
 //! - §1.5.1.2 has `FFT_BIT_WIDTH` 0..7 meaning 3- to 10-bit; `EE.BITREV`'s
 //!   operation compares it with 3..10. The operation is what is modelled.
 //!
+//! # Reading the operations
+//!
+//! Where the pseudocode leaves a width open, this module takes the one that
+//! loses nothing: products and the sums inside a butterfly are computed at
+//! full precision, shifted (arithmetically for signed data, logically for
+//! unsigned), and only then truncated to the destination lane — the
+//! wraparound §1.5.4 specifies for every result not marked as saturating.
+//! Register operands are all read before any is written, as in any TIE
+//! operation, and the memory access comes first, so a faulting access
+//! leaves the register file as it was. Where the manual leaves a value
+//! undefined, the pattern of the defined ones is continued:
+//! `EE.FFT.CMUL.S16.LD.XP`'s `sel8` 6 and 7 and `.ST.XP`'s 0..5 pick the
+//! complex pair `sel8 >> 1` as their siblings do, and `.ST.XP`'s `upd4` 3
+//! stores as 0 does. `EE.BITREV` with an `FFT_BIT_WIDTH` outside 3..10
+//! leaves `qa` alone (and still steps `as`).
+//!
+//! `EE.LDF.*` and `EE.STF.*` move the floating-point registers, which are
+//! coprocessor 0's: they need `CPENABLE[0]` as well as `CPENABLE[3]`, so
+//! a lazily switched FPU context is never read or written behind its
+//! owner's back.
+//!
 //! # The dedicated-GPIO instructions
 //!
-//! `EE.GET_GPIO_IN` and the three `GPIO_OUT` writes touch no coprocessor-3
-//! state (`tie.h` lists no `GPIO_OUT` in any save area), so their rows are
-//! not gated by `CPENABLE[3]` (requirement [`Req::PieGpio`]).
-//!
-//! # What runs
-//!
-//! Every row decodes and disassembles. The data-movement rows execute; the
-//! arithmetic ones (the `VMULAS`/`VADDS`/`FFT` families and the rest) still
-//! raise `IllegalInstructionCause`, which names the gap in a panic dump.
+//! `EE.GET_GPIO_IN`, `EE.SET_BIT_GPIO_OUT`, `EE.CLR_BIT_GPIO_OUT` and
+//! `EE.WR_MASK_GPIO_OUT` drive an 8-bit port that the GPIO matrix routes to
+//! pins (§1.5.2). The port is not wired out of the core here: `GPIO_OUT` is
+//! held as processor state (and snapshotted) and `GPIO_IN` reads 0. A
+//! board that routes the port would read and drive it through the core;
+//! none does yet. The instructions touch no coprocessor-3
+//! state (`tie.h` lists no `GPIO_OUT` in any save area), so they are not
+//! gated by `CPENABLE[3]` (requirement [`Req::PieGpio`]).
 //!
 //! # How the description is laid out
 //!
@@ -64,7 +84,8 @@
 //! layout `Pie`); this module carries what the generic layouts cannot: each
 //! row's split operand fields and its assembler operand order, both
 //! generated from the manual's encoding and syntax lines, so the decoder,
-//! the interpreter and the disassembler read the same description.
+//! the interpreter and the disassembler read the same description — and
+//! the arithmetic, as pure functions on the 128-bit registers.
 //!
 //! [`Req::PieGpio`]: super::isa::Req::PieGpio
 
@@ -689,10 +710,213 @@ pub(super) fn operands_text(op: Op, w: u32) -> alloc::string::String {
 }
 
 // ---------------------------------------------------------------------------
+// The arithmetic families
+// ---------------------------------------------------------------------------
+
+/// The memory half of a row that pairs an operation with an access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mem {
+    /// No access.
+    None,
+    /// `.LD.INCP`: load 16 bytes at `as` (aligned) into `qu`, `as += 16`.
+    LdIncp,
+    /// `.ST.INCP`: store `qv` at `as` (aligned), `as += 16`.
+    StIncp,
+    /// `.LD.IP`: load 16 bytes into `qu`, `as +=` the scaled offset.
+    LdIp,
+    /// `.LD.XP`: load 16 bytes into `qu`, `as += ad`.
+    LdXp,
+    /// `.LDBC.INCP`: load one element and broadcast it into `qu`, `as +=`
+    /// the element's size.
+    LdbcIncp,
+}
+
+/// An element-wise operation on two `q` registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Bin {
+    /// `EE.VADDS`: saturating add.
+    Adds,
+    /// `EE.VSUBS`: saturating subtract.
+    Subs,
+    /// `EE.VMAX`.
+    Max,
+    /// `EE.VMIN`.
+    Min,
+    /// `EE.VCMP.EQ`: all ones where equal.
+    Eq,
+    /// `EE.VCMP.GT`.
+    Gt,
+    /// `EE.VCMP.LT`.
+    Lt,
+    /// `EE.VMUL.S*`: signed product, arithmetically shifted by `SAR`.
+    MulS,
+    /// `EE.VMUL.U*`: unsigned product, logically shifted by `SAR`.
+    MulU,
+    /// `EE.CMUL.S16`: complex product of one half, shifted by `SAR`.
+    Cmul,
+}
+
+/// The element-wise rows: operation, element width and memory half.
+pub(super) fn binop(op: Op) -> Option<(Bin, u32, Mem)> {
+    Some(match op {
+        Op::EeCmulS16 => (Bin::Cmul, 16, Mem::None),
+        Op::EeCmulS16LdIncp => (Bin::Cmul, 16, Mem::LdIncp),
+        Op::EeCmulS16StIncp => (Bin::Cmul, 16, Mem::StIncp),
+        Op::EeVaddsS16 => (Bin::Adds, 16, Mem::None),
+        Op::EeVaddsS16LdIncp => (Bin::Adds, 16, Mem::LdIncp),
+        Op::EeVaddsS16StIncp => (Bin::Adds, 16, Mem::StIncp),
+        Op::EeVaddsS32 => (Bin::Adds, 32, Mem::None),
+        Op::EeVaddsS32LdIncp => (Bin::Adds, 32, Mem::LdIncp),
+        Op::EeVaddsS32StIncp => (Bin::Adds, 32, Mem::StIncp),
+        Op::EeVaddsS8 => (Bin::Adds, 8, Mem::None),
+        Op::EeVaddsS8LdIncp => (Bin::Adds, 8, Mem::LdIncp),
+        Op::EeVaddsS8StIncp => (Bin::Adds, 8, Mem::StIncp),
+        Op::EeVcmpEqS16 => (Bin::Eq, 16, Mem::None),
+        Op::EeVcmpEqS32 => (Bin::Eq, 32, Mem::None),
+        Op::EeVcmpEqS8 => (Bin::Eq, 8, Mem::None),
+        Op::EeVcmpGtS16 => (Bin::Gt, 16, Mem::None),
+        Op::EeVcmpGtS32 => (Bin::Gt, 32, Mem::None),
+        Op::EeVcmpGtS8 => (Bin::Gt, 8, Mem::None),
+        Op::EeVcmpLtS16 => (Bin::Lt, 16, Mem::None),
+        Op::EeVcmpLtS32 => (Bin::Lt, 32, Mem::None),
+        Op::EeVcmpLtS8 => (Bin::Lt, 8, Mem::None),
+        Op::EeVmaxS16 => (Bin::Max, 16, Mem::None),
+        Op::EeVmaxS16LdIncp => (Bin::Max, 16, Mem::LdIncp),
+        Op::EeVmaxS16StIncp => (Bin::Max, 16, Mem::StIncp),
+        Op::EeVmaxS32 => (Bin::Max, 32, Mem::None),
+        Op::EeVmaxS32LdIncp => (Bin::Max, 32, Mem::LdIncp),
+        Op::EeVmaxS32StIncp => (Bin::Max, 32, Mem::StIncp),
+        Op::EeVmaxS8 => (Bin::Max, 8, Mem::None),
+        Op::EeVmaxS8LdIncp => (Bin::Max, 8, Mem::LdIncp),
+        Op::EeVmaxS8StIncp => (Bin::Max, 8, Mem::StIncp),
+        Op::EeVminS16 => (Bin::Min, 16, Mem::None),
+        Op::EeVminS16LdIncp => (Bin::Min, 16, Mem::LdIncp),
+        Op::EeVminS16StIncp => (Bin::Min, 16, Mem::StIncp),
+        Op::EeVminS32 => (Bin::Min, 32, Mem::None),
+        Op::EeVminS32LdIncp => (Bin::Min, 32, Mem::LdIncp),
+        Op::EeVminS32StIncp => (Bin::Min, 32, Mem::StIncp),
+        Op::EeVminS8 => (Bin::Min, 8, Mem::None),
+        Op::EeVminS8LdIncp => (Bin::Min, 8, Mem::LdIncp),
+        Op::EeVminS8StIncp => (Bin::Min, 8, Mem::StIncp),
+        Op::EeVmulS16 => (Bin::MulS, 16, Mem::None),
+        Op::EeVmulS16LdIncp => (Bin::MulS, 16, Mem::LdIncp),
+        Op::EeVmulS16StIncp => (Bin::MulS, 16, Mem::StIncp),
+        Op::EeVmulS8 => (Bin::MulS, 8, Mem::None),
+        Op::EeVmulS8LdIncp => (Bin::MulS, 8, Mem::LdIncp),
+        Op::EeVmulS8StIncp => (Bin::MulS, 8, Mem::StIncp),
+        Op::EeVmulU16 => (Bin::MulU, 16, Mem::None),
+        Op::EeVmulU16LdIncp => (Bin::MulU, 16, Mem::LdIncp),
+        Op::EeVmulU16StIncp => (Bin::MulU, 16, Mem::StIncp),
+        Op::EeVmulU8 => (Bin::MulU, 8, Mem::None),
+        Op::EeVmulU8LdIncp => (Bin::MulU, 8, Mem::LdIncp),
+        Op::EeVmulU8StIncp => (Bin::MulU, 8, Mem::StIncp),
+        Op::EeVsubsS16 => (Bin::Subs, 16, Mem::None),
+        Op::EeVsubsS16LdIncp => (Bin::Subs, 16, Mem::LdIncp),
+        Op::EeVsubsS16StIncp => (Bin::Subs, 16, Mem::StIncp),
+        Op::EeVsubsS32 => (Bin::Subs, 32, Mem::None),
+        Op::EeVsubsS32LdIncp => (Bin::Subs, 32, Mem::LdIncp),
+        Op::EeVsubsS32StIncp => (Bin::Subs, 32, Mem::StIncp),
+        Op::EeVsubsS8 => (Bin::Subs, 8, Mem::None),
+        Op::EeVsubsS8LdIncp => (Bin::Subs, 8, Mem::LdIncp),
+        Op::EeVsubsS8StIncp => (Bin::Subs, 8, Mem::StIncp),
+        _ => return None,
+    })
+}
+
+/// A multiply-accumulate row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Mac {
+    /// Element width: 8 or 16.
+    pub bits: u32,
+    /// Signed elements and a signed accumulator.
+    pub signed: bool,
+    /// Accumulate the sum into `ACCX`, rather than each product into its
+    /// `QACC` lane.
+    pub accx: bool,
+    /// `EE.VSMULAS`: one element of `qy`, chosen by `sel`, times every
+    /// element of `qx`.
+    pub scalar: bool,
+    /// The access the row makes alongside.
+    pub mem: Mem,
+    /// `.QUP`: also funnel `{qs1, qs0}` by `SAR_BYTE` into `qs0`.
+    pub qup: bool,
+}
+
+const fn mac(bits: u32, signed: bool, accx: bool, scalar: bool, mem: Mem, qup: bool) -> Mac {
+    Mac {
+        bits,
+        signed,
+        accx,
+        scalar,
+        mem,
+        qup,
+    }
+}
+
+/// The multiply-accumulate rows (`EE.VMULAS.*`, `EE.VSMULAS.*`).
+pub(super) fn mac_of(op: Op) -> Option<Mac> {
+    Some(match op {
+        Op::EeVmulasS16Accx => mac(16, true, true, false, Mem::None, false),
+        Op::EeVmulasS16AccxLdIp => mac(16, true, true, false, Mem::LdIp, false),
+        Op::EeVmulasS16AccxLdIpQup => mac(16, true, true, false, Mem::LdIp, true),
+        Op::EeVmulasS16AccxLdXp => mac(16, true, true, false, Mem::LdXp, false),
+        Op::EeVmulasS16AccxLdXpQup => mac(16, true, true, false, Mem::LdXp, true),
+        Op::EeVmulasS16Qacc => mac(16, true, false, false, Mem::None, false),
+        Op::EeVmulasS16QaccLdIp => mac(16, true, false, false, Mem::LdIp, false),
+        Op::EeVmulasS16QaccLdIpQup => mac(16, true, false, false, Mem::LdIp, true),
+        Op::EeVmulasS16QaccLdXp => mac(16, true, false, false, Mem::LdXp, false),
+        Op::EeVmulasS16QaccLdXpQup => mac(16, true, false, false, Mem::LdXp, true),
+        Op::EeVmulasS16QaccLdbcIncp => mac(16, true, false, false, Mem::LdbcIncp, false),
+        Op::EeVmulasS16QaccLdbcIncpQup => mac(16, true, false, false, Mem::LdbcIncp, true),
+        Op::EeVmulasS8Accx => mac(8, true, true, false, Mem::None, false),
+        Op::EeVmulasS8AccxLdIp => mac(8, true, true, false, Mem::LdIp, false),
+        Op::EeVmulasS8AccxLdIpQup => mac(8, true, true, false, Mem::LdIp, true),
+        Op::EeVmulasS8AccxLdXp => mac(8, true, true, false, Mem::LdXp, false),
+        Op::EeVmulasS8AccxLdXpQup => mac(8, true, true, false, Mem::LdXp, true),
+        Op::EeVmulasS8Qacc => mac(8, true, false, false, Mem::None, false),
+        Op::EeVmulasS8QaccLdIp => mac(8, true, false, false, Mem::LdIp, false),
+        Op::EeVmulasS8QaccLdIpQup => mac(8, true, false, false, Mem::LdIp, true),
+        Op::EeVmulasS8QaccLdXp => mac(8, true, false, false, Mem::LdXp, false),
+        Op::EeVmulasS8QaccLdXpQup => mac(8, true, false, false, Mem::LdXp, true),
+        Op::EeVmulasS8QaccLdbcIncp => mac(8, true, false, false, Mem::LdbcIncp, false),
+        Op::EeVmulasS8QaccLdbcIncpQup => mac(8, true, false, false, Mem::LdbcIncp, true),
+        Op::EeVmulasU16Accx => mac(16, false, true, false, Mem::None, false),
+        Op::EeVmulasU16AccxLdIp => mac(16, false, true, false, Mem::LdIp, false),
+        Op::EeVmulasU16AccxLdIpQup => mac(16, false, true, false, Mem::LdIp, true),
+        Op::EeVmulasU16AccxLdXp => mac(16, false, true, false, Mem::LdXp, false),
+        Op::EeVmulasU16AccxLdXpQup => mac(16, false, true, false, Mem::LdXp, true),
+        Op::EeVmulasU16Qacc => mac(16, false, false, false, Mem::None, false),
+        Op::EeVmulasU16QaccLdIp => mac(16, false, false, false, Mem::LdIp, false),
+        Op::EeVmulasU16QaccLdIpQup => mac(16, false, false, false, Mem::LdIp, true),
+        Op::EeVmulasU16QaccLdXp => mac(16, false, false, false, Mem::LdXp, false),
+        Op::EeVmulasU16QaccLdXpQup => mac(16, false, false, false, Mem::LdXp, true),
+        Op::EeVmulasU16QaccLdbcIncp => mac(16, false, false, false, Mem::LdbcIncp, false),
+        Op::EeVmulasU16QaccLdbcIncpQup => mac(16, false, false, false, Mem::LdbcIncp, true),
+        Op::EeVmulasU8Accx => mac(8, false, true, false, Mem::None, false),
+        Op::EeVmulasU8AccxLdIp => mac(8, false, true, false, Mem::LdIp, false),
+        Op::EeVmulasU8AccxLdIpQup => mac(8, false, true, false, Mem::LdIp, true),
+        Op::EeVmulasU8AccxLdXp => mac(8, false, true, false, Mem::LdXp, false),
+        Op::EeVmulasU8AccxLdXpQup => mac(8, false, true, false, Mem::LdXp, true),
+        Op::EeVmulasU8Qacc => mac(8, false, false, false, Mem::None, false),
+        Op::EeVmulasU8QaccLdIp => mac(8, false, false, false, Mem::LdIp, false),
+        Op::EeVmulasU8QaccLdIpQup => mac(8, false, false, false, Mem::LdIp, true),
+        Op::EeVmulasU8QaccLdXp => mac(8, false, false, false, Mem::LdXp, false),
+        Op::EeVmulasU8QaccLdXpQup => mac(8, false, false, false, Mem::LdXp, true),
+        Op::EeVmulasU8QaccLdbcIncp => mac(8, false, false, false, Mem::LdbcIncp, false),
+        Op::EeVmulasU8QaccLdbcIncpQup => mac(8, false, false, false, Mem::LdbcIncp, true),
+        Op::EeVsmulasS16Qacc => mac(16, true, false, true, Mem::None, false),
+        Op::EeVsmulasS16QaccLdIncp => mac(16, true, false, true, Mem::LdIncp, false),
+        Op::EeVsmulasS8Qacc => mac(8, true, false, true, Mem::None, false),
+        Op::EeVsmulasS8QaccLdIncp => mac(8, true, false, true, Mem::LdIncp, false),
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // The register file
 // ---------------------------------------------------------------------------
 
-/// The PIE register file.
+/// The PIE register file, and the dedicated-GPIO output port.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PieState {
     /// `q0`..`q7`.
@@ -709,10 +933,37 @@ pub(crate) struct PieState {
     pub fft_bit_width: u32,
     /// `UA_STATE`, 128 bits.
     pub ua_state: u128,
+    /// `GPIO_OUT`, 8 bits (§1.5.2.1).
+    pub gpio_out: u32,
 }
 
 /// `ACCX`'s 40 bits.
 pub(super) const ACCX_MASK: u64 = (1 << 40) - 1;
+
+/// `bits` (at most 40) of a 160-bit accumulator half, from bit `pos`.
+fn get160(words: &[u32; 5], pos: u32, bits: u32) -> u64 {
+    let first = (pos / 32) as usize;
+    let mut acc = 0u128;
+    for (k, w) in words.iter().skip(first).take(3).enumerate() {
+        acc |= u128::from(*w) << (32 * k);
+    }
+    ((acc >> (pos % 32)) as u64) & mask(bits)
+}
+
+/// Write `bits` of `v` into a 160-bit accumulator half at bit `pos`.
+fn set160(words: &mut [u32; 5], pos: u32, bits: u32, v: u64) {
+    let first = (pos / 32) as usize;
+    let sh = pos % 32;
+    let mut acc = 0u128;
+    for (k, w) in words.iter().skip(first).take(3).enumerate() {
+        acc |= u128::from(*w) << (32 * k);
+    }
+    let m = u128::from(mask(bits)) << sh;
+    acc = (acc & !m) | ((u128::from(v) << sh) & m);
+    for (k, w) in words.iter_mut().skip(first).take(3).enumerate() {
+        *w = (acc >> (32 * k)) as u32;
+    }
+}
 
 impl PieState {
     /// User register `n` (`tie-asm.h`'s numbering), if it is one of PIE's.
@@ -745,6 +996,362 @@ impl PieState {
             _ => return false,
         }
         true
+    }
+
+    /// `QACC` lane `i`, `bits` (20 or 40) wide, as raw bits: lanes
+    /// `0..160/bits` are `QACC_L`'s, the rest `QACC_H`'s.
+    pub(super) fn qacc_lane(&self, bits: u32, i: u32) -> u64 {
+        let half = 160 / bits;
+        if i < half {
+            get160(&self.qacc_l, i * bits, bits)
+        } else {
+            get160(&self.qacc_h, (i - half) * bits, bits)
+        }
+    }
+
+    /// Write `QACC` lane `i`, truncating `v` to `bits`.
+    pub(super) fn set_qacc_lane(&mut self, bits: u32, i: u32, v: u64) {
+        let half = 160 / bits;
+        if i < half {
+            set160(&mut self.qacc_l, i * bits, bits, v);
+        } else {
+            set160(&mut self.qacc_h, (i - half) * bits, bits, v);
+        }
+    }
+
+    /// `EE.MOV.*.QACC` and `EE.LDQA.*`: each `bits`-wide element of `v`,
+    /// sign- or zero-extended into its `QACC` lane (20 bits for bytes, 40
+    /// for halfwords).
+    pub(super) fn set_qacc_from(&mut self, v: u128, bits: u32, signed: bool) {
+        let acc = acc_bits(bits);
+        for i in 0..128 / bits {
+            let e = if signed {
+                lane_s(v, bits, i) as u64
+            } else {
+                lane_u(v, bits, i)
+            };
+            self.set_qacc_lane(acc, i, e);
+        }
+    }
+
+    /// `EE.VMULAS.*.QACC` and `EE.VSMULAS`: each product into its `QACC`
+    /// lane, saturated to the lane.
+    pub(super) fn mac_qacc(&mut self, x: u128, y: u128, bits: u32, signed: bool) {
+        let acc = acc_bits(bits);
+        for i in 0..128 / bits {
+            let old = self.qacc_lane(acc, i);
+            let v = if signed {
+                let sum = sext(old, acc) + lane_s(x, bits, i) * lane_s(y, bits, i);
+                sat_s(sum, acc) as u64
+            } else {
+                (old + lane_u(x, bits, i) * lane_u(y, bits, i)).min(mask(acc))
+            };
+            self.set_qacc_lane(acc, i, v);
+        }
+    }
+
+    /// `EE.SRCMB.S8.QACC` (`bits` 8) and `.S16` (16): every `QACC` lane
+    /// shifted right arithmetically by `shift` and written back, and the
+    /// lanes saturated to `bits` into the result.
+    pub(super) fn srcmb(&mut self, bits: u32, shift: u32) -> u128 {
+        let acc = acc_bits(bits);
+        let mut out = 0;
+        for i in 0..128 / bits {
+            let v = sext(self.qacc_lane(acc, i), acc) >> shift.min(63);
+            self.set_qacc_lane(acc, i, v as u64);
+            out = set_lane(out, bits, i, sat_s(v, bits) as u64);
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lane arithmetic (TRM v1.8 §1.8's operations)
+// ---------------------------------------------------------------------------
+
+/// The low `bits` (at most 64) set.
+const fn mask(bits: u32) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1 << bits) - 1
+    }
+}
+
+/// A `QACC` lane's width for `bits`-wide elements (§1.3.3).
+const fn acc_bits(bits: u32) -> u32 {
+    if bits == 8 { 20 } else { 40 }
+}
+
+/// Sign-extend the low `bits` of `v`.
+pub(super) const fn sext(v: u64, bits: u32) -> i64 {
+    ((v << (64 - bits)) as i64) >> (64 - bits)
+}
+
+/// Saturate `v` to a signed `bits`-wide value.
+fn sat_s(v: i64, bits: u32) -> i64 {
+    v.clamp(-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+}
+
+/// Element `i` of `v`, `bits` wide, zero-extended.
+#[inline]
+pub(super) fn lane_u(v: u128, bits: u32, i: u32) -> u64 {
+    ((v >> (bits * i)) as u64) & mask(bits)
+}
+
+/// Element `i` of `v`, `bits` wide, sign-extended.
+#[inline]
+pub(super) fn lane_s(v: u128, bits: u32, i: u32) -> i64 {
+    sext(lane_u(v, bits, i), bits)
+}
+
+/// `v` with element `i` replaced by the low `bits` of `x`.
+#[inline]
+pub(super) fn set_lane(v: u128, bits: u32, i: u32, x: u64) -> u128 {
+    let m = u128::from(mask(bits)) << (bits * i);
+    (v & !m) | ((u128::from(x) << (bits * i)) & m)
+}
+
+/// Element `i` of `v` in every lane.
+pub(super) fn broadcast(v: u128, bits: u32, i: u32) -> u128 {
+    splat(lane_u(v, bits, i), bits)
+}
+
+/// `x`'s low `bits` in every lane.
+pub(super) fn splat(x: u64, bits: u32) -> u128 {
+    (0..128 / bits).fold(0, |acc, i| set_lane(acc, bits, i, x))
+}
+
+/// The element-wise operations. `sar` is `SAR[5:0]`, `sel` `EE.CMUL`'s
+/// `sel4`, and `old` the destination's value, which `EE.CMUL` writes half
+/// of.
+pub(super) fn binary(
+    kind: Bin,
+    bits: u32,
+    x: u128,
+    y: u128,
+    sar: u32,
+    sel: u32,
+    old: u128,
+) -> u128 {
+    if kind == Bin::Cmul {
+        return cmul(x, y, sar, sel, old);
+    }
+    let ones = mask(bits);
+    let mut out = 0;
+    for i in 0..128 / bits {
+        let (a, b) = (lane_s(x, bits, i), lane_s(y, bits, i));
+        let r = match kind {
+            Bin::Adds => sat_s(a + b, bits) as u64,
+            Bin::Subs => sat_s(a - b, bits) as u64,
+            Bin::Max => a.max(b) as u64,
+            Bin::Min => a.min(b) as u64,
+            Bin::Eq => u64::from(a == b) * ones,
+            Bin::Gt => u64::from(a > b) * ones,
+            Bin::Lt => u64::from(a < b) * ones,
+            Bin::MulS => ((a * b) >> sar) as u64,
+            Bin::MulU => (lane_u(x, bits, i) * lane_u(y, bits, i)) >> sar,
+            Bin::Cmul => continue,
+        };
+        out = set_lane(out, bits, i, r);
+    }
+    out
+}
+
+/// `EE.CMUL.S16`: `sel` 0 and 1 multiply the complex pairs of the low and
+/// the high half, 2 and 3 the same by the conjugate; the other half of
+/// `old` is kept.
+fn cmul(x: u128, y: u128, sar: u32, sel: u32, old: u128) -> u128 {
+    let conj = sel & 2 != 0;
+    let mut out = old;
+    for p in [2 * (sel & 1), 2 * (sel & 1) + 1] {
+        let (x0, x1) = (lane_s(x, 16, 2 * p), lane_s(x, 16, 2 * p + 1));
+        let (y0, y1) = (lane_s(y, 16, 2 * p), lane_s(y, 16, 2 * p + 1));
+        let (lo, hi) = if conj {
+            (x0 * y0 + x1 * y1, x0 * y1 - x1 * y0)
+        } else {
+            (x0 * y0 - x1 * y1, x0 * y1 + x1 * y0)
+        };
+        out = set_lane(out, 16, 2 * p, (lo >> sar) as u64);
+        out = set_lane(out, 16, 2 * p + 1, (hi >> sar) as u64);
+    }
+    out
+}
+
+/// `EE.FFT.CMUL.S16`'s complex product of pair `sel >> 1` (16-bit lanes
+/// `2p` and `2p + 1`), by the conjugate of `qy` for an even `sel`, as the
+/// 32-bit `{high, low}` result.
+pub(super) fn fft_cmul(x: u128, y: u128, sar: u32, sel: u32) -> u32 {
+    let p = (sel >> 1) & 3;
+    let (x0, x1) = (lane_s(x, 16, 2 * p), lane_s(x, 16, 2 * p + 1));
+    let (y0, y1) = (lane_s(y, 16, 2 * p), lane_s(y, 16, 2 * p + 1));
+    let (lo, hi) = if sel & 1 == 0 {
+        (x0 * y0 + x1 * y1, x1 * y0 - x0 * y1)
+    } else {
+        (x0 * y0 - x1 * y1, x1 * y0 + x0 * y1)
+    };
+    (((lo >> sar) as u32) & 0xffff) | (((hi >> sar) as u32) << 16)
+}
+
+/// `EE.FFT.AMS.S16`'s butterfly on complex pair `p` (16-bit lanes `2p`,
+/// `2p + 1`) of `qx`, `qy` and the twiddle `qm`: `(sum, difference)` as
+/// 32-bit `{high, low}` pairs — what goes to `qz` (or `at`) and to `qz1`.
+pub(super) fn fft_ams(x: u128, y: u128, m: u128, p: u32, sel: u32, sar: u32) -> (u32, u32) {
+    let l = |v: u128, k: u32| lane_s(v, 16, 2 * p + k);
+    let (x0, x1, y0, y1, m0, m1) = (l(x, 0), l(x, 1), l(y, 0), l(y, 1), l(m, 0), l(m, 1));
+    let t0 = x0 + y0;
+    let t1 = x1 - y1;
+    let (d, s) = (x0 - y0, x1 + y1);
+    let (t2, t3) = if sel & 1 == 0 {
+        ((d * m0 - s * m1) >> sar, (d * m1 + s * m0) >> sar)
+    } else {
+        ((s * m1 + d * m0) >> sar, (s * m0 - d * m1) >> sar)
+    };
+    // Every temporary is 16 bits wide; the sums wrap.
+    let h = |v: i64| (v as u32) & 0xffff;
+    let (t0, t1, t2, t3) = (h(t0), h(t1), h(t2), h(t3));
+    let sum = (t0.wrapping_add(t2) & 0xffff) | (t1.wrapping_add(t3) << 16);
+    let diff = (t0.wrapping_sub(t2) & 0xffff) | (t3.wrapping_sub(t1) << 16);
+    (sum, diff)
+}
+
+/// `EE.FFT.R2BF.S16`: the radix-2 butterfly, `(qa0, qa1)`.
+pub(super) fn r2bf(x: u128, y: u128, sel: u32) -> (u128, u128) {
+    let w = |v: u128, k: u32| (v >> (32 * k)) as u32 as u128;
+    let d = |v: u128, k: u32| (v >> (64 * k)) as u64 as u128;
+    let (a, b) = if sel & 1 == 0 {
+        (d(x, 0) | (d(y, 0) << 64), d(x, 1) | (d(y, 1) << 64))
+    } else {
+        (
+            w(x, 0) | (w(x, 2) << 32) | (w(y, 0) << 64) | (w(y, 2) << 96),
+            w(x, 1) | (w(x, 3) << 32) | (w(y, 1) << 64) | (w(y, 3) << 96),
+        )
+    };
+    let (mut q0, mut q1) = (0, 0);
+    for i in 0..4 {
+        let (a0, b0) = (lane_u(a, 16, i), lane_u(b, 16, i));
+        let (a1, b1) = (lane_u(a, 16, i + 4), lane_u(b, 16, i + 4));
+        q0 = set_lane(q0, 16, i, a0.wrapping_add(b0));
+        q0 = set_lane(q0, 16, i + 4, a0.wrapping_sub(b0));
+        q1 = set_lane(q1, 16, i, a1.wrapping_add(b1));
+        q1 = set_lane(q1, 16, i + 4, a1.wrapping_sub(b1));
+    }
+    (q0, q1)
+}
+
+/// Every 16-bit lane of `v` arithmetically shifted right by `sh`.
+pub(super) fn sra16(v: u128, sh: u32) -> u128 {
+    (0..8).fold(0, |acc, i| {
+        set_lane(acc, 16, i, (lane_s(v, 16, i) >> sh) as u64)
+    })
+}
+
+/// `v` with its four words in the opposite order (the `.R32` forms'
+/// big-endian word order).
+pub(super) fn words_reversed(v: u128) -> u128 {
+    let w = |k: u32| u128::from((v >> (32 * k)) as u32);
+    (w(0) << 96) | (w(1) << 64) | (w(2) << 32) | w(3)
+}
+
+/// `EE.BITREV`: for the eight 16-bit lanes, `max(n, reverse(n))` of the low
+/// `width` bits of `n = base + i` — six lanes and zeros above for a width
+/// of 3. `None` for a width outside 3..=10, which the manual leaves
+/// undefined.
+pub(super) fn bitrev(base: u32, width: u32) -> Option<u128> {
+    if !(3..=10).contains(&width) {
+        return None;
+    }
+    let lanes = if width == 3 { 6 } else { 8 };
+    let mut out = 0;
+    for i in 0..lanes {
+        let n = (base.wrapping_add(i) & 0xffff) & ((1 << width) - 1);
+        let r = n.reverse_bits() >> (32 - width);
+        out = set_lane(out, 16, i, u64::from(n.max(r)));
+    }
+    Some(out)
+}
+
+/// `EE.VZIP`: the elements of `a` (`qs0`) and `b` (`qs1`) interleaved,
+/// `a0 b0 a1 b1 ..`, the low half into the first result.
+pub(super) fn zip(a: u128, b: u128, bits: u32) -> (u128, u128) {
+    let n = 128 / bits;
+    let (mut lo, mut hi) = (0, 0);
+    for k in 0..2 * n {
+        let v = if k % 2 == 0 {
+            lane_u(a, bits, k / 2)
+        } else {
+            lane_u(b, bits, k / 2)
+        };
+        if k < n {
+            lo = set_lane(lo, bits, k, v);
+        } else {
+            hi = set_lane(hi, bits, k - n, v);
+        }
+    }
+    (lo, hi)
+}
+
+/// `EE.VUNZIP`: the even elements of `{b, a}` into the first result, the
+/// odd ones into the second — `zip`'s inverse.
+pub(super) fn unzip(a: u128, b: u128, bits: u32) -> (u128, u128) {
+    let n = 128 / bits;
+    let (mut even, mut odd) = (0, 0);
+    for k in 0..2 * n {
+        let v = if k < n {
+            lane_u(a, bits, k)
+        } else {
+            lane_u(b, bits, k - n)
+        };
+        if k % 2 == 0 {
+            even = set_lane(even, bits, k / 2, v);
+        } else {
+            odd = set_lane(odd, bits, k / 2, v);
+        }
+    }
+    (even, odd)
+}
+
+/// `EE.VPRELU` (and `EE.VRELU`, with `y` one value in every lane): each
+/// element of `x` not greater than 0 becomes `(x * y) >> sh`.
+pub(super) fn prelu(x: u128, y: u128, bits: u32, sh: u32) -> u128 {
+    let mut out = x;
+    for i in 0..128 / bits {
+        let a = lane_s(x, bits, i);
+        if a <= 0 {
+            out = set_lane(out, bits, i, ((a * lane_s(y, bits, i)) >> sh) as u64);
+        }
+    }
+    out
+}
+
+/// `EE.VSL.32` (`left`) and `EE.VSR.32`: each word shifted by `SAR[5:0]`,
+/// zeros in on the left and the sign on the right.
+pub(super) fn shift32(v: u128, sar: u32, left: bool) -> u128 {
+    (0..4).fold(0, |acc, i| {
+        let w = lane_u(v, 32, i);
+        let r = if left {
+            (w << sar) & 0xffff_ffff
+        } else {
+            (sext(w, 32) >> sar) as u64
+        };
+        set_lane(acc, 32, i, r)
+    })
+}
+
+/// `EE.VMULAS.*.ACCX`: the sum of the element products added to `ACCX`
+/// and saturated to 40 bits, signed or unsigned.
+pub(super) fn mac_accx(accx: u64, x: u128, y: u128, bits: u32, signed: bool) -> u64 {
+    let n = 128 / bits;
+    if signed {
+        let sum = (0..n).fold(sext(accx, 40), |s, i| {
+            s + lane_s(x, bits, i) * lane_s(y, bits, i)
+        });
+        sat_s(sum, 40) as u64 & ACCX_MASK
+    } else {
+        let sum = (0..n).fold(accx & ACCX_MASK, |s, i| {
+            s + lane_u(x, bits, i) * lane_u(y, bits, i)
+        });
+        sum.min(ACCX_MASK)
     }
 }
 

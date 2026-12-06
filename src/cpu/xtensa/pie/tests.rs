@@ -1,9 +1,15 @@
-//! The PIE's decode against the GNU assembler's words.
+//! The PIE's decode against the GNU assembler's words, and its operations
+//! against values worked by hand from TRM v1.8 §1.8's pseudocode.
 
 use alloc::vec::Vec;
 
 use super::*;
+use crate::core::device::Device;
+use crate::core::error::Result;
+use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 use crate::cpu::xtensa::isa::{self, Req};
+use crate::cpu::xtensa::rig::{DRAM, Rig};
+use crate::cpu::xtensa::{CLASS, Config, cause};
 
 /// One word per row, as `xtensa-esp32s3-elf-as` (run as a tool, see the
 /// module documentation) assembled the line beside it: each must decode to
@@ -418,4 +424,979 @@ fn the_user_registers_round_trip() {
     assert_eq!(s.ur(18), Some(0x8765_4321));
     assert_eq!(s.ur(12), None);
     assert!(!s.set_ur(19, 0));
+}
+
+// ---------------------------------------------------------------------------
+// The lane arithmetic, against the manual's operations
+// ---------------------------------------------------------------------------
+
+/// A register from its lanes, lane 0 first.
+fn lanes(bits: u32, v: &[i64]) -> u128 {
+    v.iter()
+        .enumerate()
+        .fold(0, |acc, (i, x)| set_lane(acc, bits, i as u32, *x as u64))
+}
+
+/// A register's lanes, sign-extended, lane 0 first.
+fn signed(bits: u32, v: u128) -> Vec<i64> {
+    (0..128 / bits).map(|i| lane_s(v, bits, i)).collect()
+}
+
+#[test]
+fn qacc_lanes_straddle_words_and_halves() {
+    let mut s = PieState::default();
+    // 20-bit lane 1 is QACC_L[39:20], across the first word boundary; lane
+    // 8 is QACC_H[19:0].
+    s.set_qacc_lane(20, 1, 0xabcde);
+    assert_eq!(s.qacc_l[0], 0xcde0_0000);
+    assert_eq!(s.qacc_l[1], 0xab);
+    s.set_qacc_lane(20, 8, 0x12345);
+    assert_eq!(s.qacc_h[0], 0x12345);
+    // 40-bit lane 3 is QACC_L[159:120]: the top byte of word 3 and all of
+    // word 4.
+    s.set_qacc_lane(40, 3, 0x11_2233_4455);
+    assert_eq!(s.qacc_l[3] >> 24, 0x55);
+    assert_eq!(s.qacc_l[4], 0x1122_3344);
+    assert_eq!(s.qacc_lane(40, 3), 0x11_2233_4455);
+    assert_eq!(s.qacc_lane(20, 1), 0xabcde);
+}
+
+#[test]
+fn vadds_and_vsubs_saturate_each_lane() {
+    let x = lanes(8, &[100, -100, 1, 127]);
+    let y = lanes(8, &[100, -100, 2, 1]);
+    assert_eq!(
+        &signed(8, binary(Bin::Adds, 8, x, y, 0, 0, 0))[..4],
+        [127, -128, 3, 127]
+    );
+    let x = lanes(16, &[-32768, 32767, 5]);
+    let y = lanes(16, &[1, -1, 7]);
+    assert_eq!(
+        &signed(16, binary(Bin::Subs, 16, x, y, 0, 0, 0))[..3],
+        [-32768, 32767, -2]
+    );
+    let x = lanes(32, &[i64::from(i32::MAX), -5]);
+    let y = lanes(32, &[1, -6]);
+    assert_eq!(
+        &signed(32, binary(Bin::Adds, 32, x, y, 0, 0, 0))[..2],
+        [i64::from(i32::MAX), -11]
+    );
+}
+
+#[test]
+fn compares_give_all_ones_and_max_min_pick_signed() {
+    let x = lanes(16, &[3, -2, 7, 0]);
+    let y = lanes(16, &[3, 5, -7, 0]);
+    let eq = binary(Bin::Eq, 16, x, y, 0, 0, 0);
+    assert_eq!(&signed(16, eq)[..4], [-1, 0, 0, -1]);
+    assert_eq!(
+        &signed(16, binary(Bin::Gt, 16, x, y, 0, 0, 0))[..4],
+        [0, 0, -1, 0]
+    );
+    assert_eq!(
+        &signed(16, binary(Bin::Lt, 16, x, y, 0, 0, 0))[..4],
+        [0, -1, 0, 0]
+    );
+    assert_eq!(
+        &signed(16, binary(Bin::Max, 16, x, y, 0, 0, 0))[..4],
+        [3, 5, 7, 0]
+    );
+    assert_eq!(
+        &signed(16, binary(Bin::Min, 16, x, y, 0, 0, 0))[..4],
+        [3, -2, -7, 0]
+    );
+}
+
+#[test]
+fn vmul_shifts_the_product_by_sar_and_keeps_the_low_lane() {
+    // 300 * -200 = -60000; >> 4 = -3750.
+    let x = lanes(16, &[300, 2]);
+    let y = lanes(16, &[-200, 3]);
+    assert_eq!(
+        &signed(16, binary(Bin::MulS, 16, x, y, 4, 0, 0))[..2],
+        [-3750, 0]
+    );
+    // Unsigned bytes: 200 * 2 = 400, whose low byte is 0x90; >> 1 is 200.
+    let x = lanes(8, &[200, 200]);
+    let y = lanes(8, &[2, 2]);
+    assert_eq!(lane_u(binary(Bin::MulU, 8, x, y, 0, 0, 0), 8, 0), 0x90);
+    assert_eq!(lane_u(binary(Bin::MulU, 8, x, y, 1, 0, 0), 8, 1), 200);
+}
+
+#[test]
+fn cmul_writes_one_half_and_conjugates_for_sel_2_and_3() {
+    // (3 + 4i)(5 + 6i) in lanes 0/1: the manual's lane 0 is
+    // x0*y0 - x1*y1 = -9, lane 1 x0*y1 + x1*y0 = 38.
+    let x = lanes(16, &[3, 4, 1, 1, 9, 9, 9, 9]);
+    let y = lanes(16, &[5, 6, 1, 1, 9, 9, 9, 9]);
+    let old = lanes(16, &[0, 0, 0, 0, 77, 77, 77, 77]);
+    let r = binary(Bin::Cmul, 16, x, y, 0, 0, old);
+    assert_eq!(signed(16, r), [-9, 38, 0, 2, 77, 77, 77, 77]);
+    let r = binary(Bin::Cmul, 16, x, y, 0, 2, old);
+    assert_eq!(signed(16, r), [39, -2, 2, 0, 77, 77, 77, 77]);
+    // sel 1 is the high half, and SAR shifts.
+    let r = binary(Bin::Cmul, 16, y, y, 1, 1, 0);
+    assert_eq!(&signed(16, r)[4..], [0, 81, 0, 81]);
+}
+
+#[test]
+fn accx_accumulates_the_sum_and_saturates_at_40_bits() {
+    let x = splat(1000, 16);
+    let y = splat((-1000i64) as u64, 16);
+    let a = mac_accx(5, x, y, 16, true);
+    assert_eq!(sext(a, 40), 5 - 8_000_000);
+    // Already at the positive limit, a positive sum stays there.
+    let top = (1u64 << 39) - 1;
+    assert_eq!(mac_accx(top, splat(2, 16), splat(3, 16), 16, true), top);
+    // A negative ACCX is read sign-extended.
+    let neg = ACCX_MASK; // -1
+    assert_eq!(
+        sext(mac_accx(neg, splat(1, 8), splat(1, 8), 8, true), 40),
+        15
+    );
+    // Unsigned: sixteen 255*255 = 1_040_400, and the ceiling is 2^40-1.
+    assert_eq!(
+        mac_accx(0, splat(255, 8), splat(255, 8), 8, false),
+        1_040_400
+    );
+    assert_eq!(
+        mac_accx(ACCX_MASK - 1, splat(1, 8), splat(1, 8), 8, false),
+        ACCX_MASK
+    );
+}
+
+#[test]
+fn qacc_lanes_accumulate_and_saturate_at_20_and_40_bits() {
+    let mut s = PieState::default();
+    s.set_qacc_lane(20, 0, (1 << 19) - 11);
+    s.set_qacc_lane(20, 9, (-5i64) as u64);
+    let x = lanes(8, &[127, 0, 0, 0, 0, 0, 0, 0, 0, -3]);
+    let y = lanes(8, &[127, 0, 0, 0, 0, 0, 0, 0, 0, 4]);
+    s.mac_qacc(x, y, 8, true);
+    assert_eq!(s.qacc_lane(20, 0), (1 << 19) - 1, "saturated to 2^19-1");
+    assert_eq!(sext(s.qacc_lane(20, 9), 20), -17);
+    // Unsigned 16-bit: 65535^2 into a 40-bit lane, which then saturates.
+    let mut s = PieState::default();
+    s.set_qacc_lane(40, 7, (1 << 40) - 2);
+    s.mac_qacc(splat(65535, 16), splat(65535, 16), 16, false);
+    assert_eq!(s.qacc_lane(40, 0), 65535 * 65535);
+    assert_eq!(s.qacc_lane(40, 7), (1 << 40) - 1);
+}
+
+#[test]
+fn srcmb_shifts_the_accumulators_and_saturates_the_lanes() {
+    let mut s = PieState::default();
+    s.set_qacc_lane(40, 0, 0x12345);
+    s.set_qacc_lane(40, 5, (-1_000_000i64) as u64);
+    let q = s.srcmb(16, 4);
+    assert_eq!(signed(16, q)[..6], [0x1234, 0, 0, 0, 0, -32768]);
+    assert_eq!(s.qacc_lane(40, 0), 0x1234, "written back shifted");
+    assert_eq!(sext(s.qacc_lane(40, 5), 40), -62_500);
+    let mut s = PieState::default();
+    s.set_qacc_lane(20, 15, 1000);
+    let q = s.srcmb(8, 2);
+    assert_eq!(lane_s(q, 8, 15), 127);
+    assert_eq!(s.qacc_lane(20, 15), 250);
+}
+
+#[test]
+fn mov_and_ldqa_extend_each_element_into_its_lane() {
+    let mut s = PieState::default();
+    let v = lanes(16, &[-1, 2, 3, 4, 5, 6, -7, 8]);
+    s.set_qacc_from(v, 16, true);
+    assert_eq!(sext(s.qacc_lane(40, 0), 40), -1);
+    assert_eq!(sext(s.qacc_lane(40, 6), 40), -7);
+    s.set_qacc_from(v, 16, false);
+    assert_eq!(s.qacc_lane(40, 0), 0xffff);
+    s.set_qacc_from(lanes(8, &[-128]), 8, true);
+    assert_eq!(s.qacc_lane(20, 0), 0xfff80);
+}
+
+#[test]
+fn zip_interleaves_and_unzip_undoes_it() {
+    let a = lanes(16, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let b = lanes(16, &[10, 11, 12, 13, 14, 15, 16, 17]);
+    let (lo, hi) = zip(a, b, 16);
+    assert_eq!(signed(16, lo), [0, 10, 1, 11, 2, 12, 3, 13]);
+    assert_eq!(signed(16, hi), [4, 14, 5, 15, 6, 16, 7, 17]);
+    assert_eq!(unzip(lo, hi, 16), (a, b));
+    for bits in [8, 32] {
+        let (lo, hi) = zip(a, b, bits);
+        assert_eq!(unzip(lo, hi, bits), (a, b), "{bits}");
+    }
+    // VUNZIP.8's operation: qs0 lane 1 = qs0[23:16], qs1 lane 0 = qs0[15:8].
+    let (e, o) = unzip(0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100, 0, 8);
+    assert_eq!(lane_u(e, 8, 1), 2);
+    assert_eq!(lane_u(o, 8, 0), 1);
+}
+
+#[test]
+fn relu_scales_only_the_non_positive_lanes() {
+    let x = lanes(16, &[-4, 5, 0, -1]);
+    assert_eq!(
+        &signed(16, prelu(x, splat(3, 16), 16, 1))[..4],
+        [-6, 5, 0, -2]
+    );
+    let x = lanes(8, &[-8, 9]);
+    let y = lanes(8, &[2, 100]);
+    assert_eq!(&signed(8, prelu(x, y, 8, 2))[..2], [-4, 9]);
+}
+
+#[test]
+fn vsl_and_vsr_shift_words_by_sar() {
+    let v = lanes(32, &[1, -16, 0x4000_0000, 7]);
+    assert_eq!(signed(32, shift32(v, 4, true)), [16, -256, 0, 112]);
+    assert_eq!(signed(32, shift32(v, 2, false)), [0, -4, 0x1000_0000, 1]);
+    assert_eq!(signed(32, shift32(v, 40, false)), [0, -1, 0, 0]);
+    assert_eq!(shift32(v, 40, true), 0);
+}
+
+#[test]
+fn bitrev_takes_the_larger_of_each_index_and_its_reversal() {
+    // Width 4 from 5: 5,6,..,12 against 10,6,14,1,9,5,13,3.
+    let v = bitrev(5, 4).unwrap();
+    assert_eq!(signed(16, v), [10, 6, 14, 8, 9, 10, 13, 12]);
+    // Width 3 fills six lanes and clears the top two.
+    let v = bitrev(0, 3).unwrap();
+    assert_eq!(signed(16, v), [0, 4, 2, 6, 4, 5, 0, 0]);
+    assert_eq!(bitrev(0, 2), None);
+}
+
+#[test]
+fn the_radix2_butterfly_pairs_halves_or_alternate_words() {
+    let x = lanes(16, &[1, 2, 3, 4, 10, 20, 30, 40]);
+    let y = lanes(16, &[5, 6, 7, 8, 50, 60, 70, 80]);
+    let (a0, a1) = r2bf(x, y, 0);
+    assert_eq!(signed(16, a0), [11, 22, 33, 44, -9, -18, -27, -36]);
+    assert_eq!(signed(16, a1), [55, 66, 77, 88, -45, -54, -63, -72]);
+    // sel 1: op_a = x words 0 and 2, y words 0 and 2; op_b the odd words.
+    let (a0, _) = r2bf(x, y, 1);
+    assert_eq!(signed(16, a0), [4, 6, 40, 60, -2, -2, -20, -20]);
+}
+
+#[test]
+fn the_fft_butterfly_and_complex_products() {
+    // Pair 1 (lanes 2, 3): x = 10 + 20i, y = 4 + 6i, twiddle 1 + 0i, SAR 0.
+    // temp0 = 14, temp1 = 14, temp2 = (6*1 - 26*0) = 6, temp3 = 26.
+    let x = lanes(16, &[0, 0, 10, 20]);
+    let y = lanes(16, &[0, 0, 4, 6]);
+    let m = lanes(16, &[0, 0, 1, 0]);
+    let (sum, diff) = fft_ams(x, y, m, 1, 0, 0);
+    assert_eq!((sum & 0xffff, sum >> 16), (20, 40));
+    assert_eq!((diff & 0xffff, diff >> 16), (8, 12));
+    // sel 1 swaps the roles: temp2 = 26*0 + 6*1 = 6, temp3 = 26*1 - 6*0.
+    assert_eq!(fft_ams(x, y, m, 1, 1, 0), (sum, diff));
+    // FFT.CMUL, sel8 1 (pair 0, plain): (3+4i)(5+6i) = -9 + 38i; sel8 0
+    // by the conjugate: 39 + (20 - 18)i.
+    let x = lanes(16, &[3, 4]);
+    let y = lanes(16, &[5, 6]);
+    assert_eq!(fft_cmul(x, y, 0, 1), 0x0026_fff7);
+    assert_eq!(fft_cmul(x, y, 0, 0), 0x0002_0027);
+    // sel8 7 is pair 3.
+    assert_eq!(fft_cmul(x << 96, y << 96, 0, 7), 0x0026_fff7);
+}
+
+#[test]
+fn words_reverse_and_halfwords_shift() {
+    let v = 0x4444_4444_3333_3333_2222_2222_1111_1111_u128;
+    assert_eq!(words_reversed(v), 0x1111_1111_2222_2222_3333_3333_4444_4444);
+    assert_eq!(signed(16, sra16(lanes(16, &[-3, 5]), 1))[..2], [-2, 2]);
+}
+
+// ---------------------------------------------------------------------------
+// Execution through the core
+// ---------------------------------------------------------------------------
+
+const CPENABLE: u32 = 224;
+const EXCCAUSE: u32 = 232;
+const SAR: u32 = 3;
+
+/// `op`'s encoding with `fields` set, from the same pieces the decoder
+/// reads (the assembler's words above keep those honest).
+fn enc(op: Op, fields: &[(F, u32)]) -> u32 {
+    let insn = isa::TABLE.iter().find(|i| i.op == op).expect("a PIE row");
+    let mut w = insn.bits;
+    for &(f, v) in fields {
+        for &(name, lo, width, pos) in pieces(op) {
+            if name == f {
+                w |= ((v >> lo) & ((1 << width) - 1)) << pos;
+            }
+        }
+    }
+    assert_eq!(isa::decode(w).map(|i| i.op), Some(op));
+    w
+}
+
+/// An S3 with coprocessors 0 and 3 enabled, running `words` from the reset
+/// vector after `setup` has primed it.
+fn s3(words: &[u32], setup: impl FnOnce(&Rig)) -> Rig {
+    let r = Rig::new(Config::ESP32S3);
+    r.normal_ps();
+    assert!(r.cpu.set_sr(CPENABLE, 0b1001));
+    assert!(r.cpu.set_sr(SAR, 0));
+    r.program(|a| {
+        for &w in words {
+            if isa::length_with(w as u8, true, true) == 4 {
+                a.word(w);
+            } else {
+                a.w3(w);
+            }
+        }
+    });
+    setup(&r);
+    r.steps(words.len());
+    r
+}
+
+fn q(r: &Rig, i: usize) -> u128 {
+    r.cpu.session.lock().state.pie.q[i]
+}
+
+fn set_q(r: &Rig, i: usize, v: u128) {
+    r.cpu.session.lock().state.pie.q[i] = v;
+}
+
+fn pie(r: &Rig) -> PieState {
+    r.cpu.session.lock().state.pie.clone()
+}
+
+fn put128(r: &Rig, addr: u32, v: u128) {
+    r.load(addr, &v.to_le_bytes());
+}
+
+fn get128(r: &Rig, addr: u32) -> u128 {
+    (0..4).fold(0, |acc, k| {
+        acc | (u128::from(r.r32(addr + 4 * k)) << (32 * k))
+    })
+}
+
+const BUF: u32 = DRAM + 0x1000;
+
+#[test]
+fn vadds_ld_incp_saturates_and_loads_alongside() {
+    let w = enc(
+        Op::EeVaddsS8LdIncp,
+        &[(F::Qu, 4), (F::As, 3), (F::Qa, 2), (F::Qx, 0), (F::Qy, 1)],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, lanes(8, &[100, -100, 5]));
+        set_q(r, 1, lanes(8, &[100, -100, 6]));
+        put128(r, BUF, 0x1234);
+        r.cpu.set_a(3, BUF + 7);
+    });
+    assert_eq!(&signed(8, q(&r, 2))[..3], [127, -128, 11]);
+    assert_eq!(q(&r, 4), 0x1234, "loaded from the aligned address");
+    assert_eq!(r.cpu.a(3), BUF + 7 + 16);
+}
+
+#[test]
+fn an_st_incp_stores_the_old_qv_even_when_it_is_also_the_result() {
+    let w = enc(
+        Op::EeVsubsS16StIncp,
+        &[(F::Qv, 2), (F::As, 5), (F::Qa, 2), (F::Qx, 0), (F::Qy, 1)],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, lanes(16, &[10]));
+        set_q(r, 1, lanes(16, &[3]));
+        set_q(r, 2, 0xdead_beef);
+        r.cpu.set_a(5, BUF);
+    });
+    assert_eq!(get128(&r, BUF), 0xdead_beef);
+    assert_eq!(lane_s(q(&r, 2), 16, 0), 7);
+    assert_eq!(r.cpu.a(5), BUF + 16);
+}
+
+#[test]
+fn vmul_reads_sar_from_the_core() {
+    let w = enc(Op::EeVmulS16, &[(F::Qz, 3), (F::Qx, 0), (F::Qy, 1)]);
+    let r = s3(&[w], |r| {
+        assert!(r.cpu.set_sr(SAR, 4));
+        set_q(r, 0, lanes(16, &[300]));
+        set_q(r, 1, lanes(16, &[-200]));
+    });
+    assert_eq!(lane_s(q(&r, 3), 16, 0), -3750);
+}
+
+#[test]
+fn vmulas_accx_ld_ip_qup_accumulates_loads_and_funnels() {
+    let w = enc(
+        Op::EeVmulasS16AccxLdIpQup,
+        &[
+            (F::Qu, 5),
+            (F::As, 4),
+            (F::Imm, 0x3e), // -2 * 16
+            (F::Qx, 0),
+            (F::Qy, 1),
+            (F::Qs0, 2),
+            (F::Qs1, 3),
+        ],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, splat(2, 16));
+        set_q(r, 1, splat(3, 16));
+        set_q(r, 2, 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100);
+        set_q(r, 3, 0x1f1e_1d1c_1b1a_1918_1716_1514_1312_1110);
+        r.cpu.session.lock().state.pie.accx = 100;
+        r.cpu.session.lock().state.pie.sar_byte = 1;
+        put128(r, BUF, 0x77);
+        r.cpu.set_a(4, BUF);
+    });
+    assert_eq!(pie(&r).accx, 100 + 8 * 6);
+    assert_eq!(q(&r, 5), 0x77);
+    assert_eq!(r.cpu.a(4), BUF - 32);
+    assert_eq!(q(&r, 2) >> 120, 0x10, "qs0 funnelled by SAR_BYTE");
+}
+
+#[test]
+fn vmulas_qacc_ldbc_incp_broadcasts_the_loaded_halfword() {
+    let w = enc(
+        Op::EeVmulasS16QaccLdbcIncp,
+        &[(F::Qu, 6), (F::As, 2), (F::Qx, 0), (F::Qy, 1)],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, splat((-7i64) as u64, 16));
+        set_q(r, 1, splat(9, 16));
+        r.load(BUF + 2, &[0x34, 0x12]);
+        r.cpu.set_a(2, BUF + 3);
+    });
+    let p = pie(&r);
+    for i in 0..8 {
+        assert_eq!(sext(p.qacc_lane(40, i), 40), -63);
+    }
+    assert_eq!(q(&r, 6), splat(0x1234, 16));
+    assert_eq!(r.cpu.a(2), BUF + 5);
+}
+
+#[test]
+fn vsmulas_multiplies_every_lane_by_one_selected_element() {
+    let w = enc(
+        Op::EeVsmulasS8Qacc,
+        &[(F::Qx, 0), (F::Qy, 1), (F::Sel16, 13)],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, lanes(8, &[1, 2, 3, -4]));
+        set_q(r, 1, set_lane(0, 8, 13, (-5i64) as u64));
+    });
+    let p = pie(&r);
+    let got: Vec<i64> = (0..4).map(|i| sext(p.qacc_lane(20, i), 20)).collect();
+    assert_eq!(got, [-5, -10, -15, 20]);
+}
+
+#[test]
+fn srcmb_takes_its_shift_from_as() {
+    let w = enc(Op::EeSrcmbS16Qacc, &[(F::Qu, 1), (F::As, 7)]);
+    let r = s3(&[w], |r| {
+        r.cpu.set_a(7, 0x44);
+        r.cpu.session.lock().state.pie.set_qacc_lane(40, 2, 0x50);
+    });
+    assert_eq!(lane_s(q(&r, 1), 16, 2), 5);
+}
+
+#[test]
+fn ldqa_and_mov_qacc_fill_the_accumulators() {
+    let ld = enc(Op::EeLdqaS8128Xp, &[(F::As, 2), (F::Ad, 3)]);
+    let r = s3(&[ld], |r| {
+        put128(r, BUF, 0xff00_0000_0000_0000_0000_0000_0000_0080);
+        r.cpu.set_a(2, BUF);
+        r.cpu.set_a(3, 48);
+    });
+    let p = pie(&r);
+    assert_eq!(sext(p.qacc_lane(20, 0), 20), -128);
+    assert_eq!(sext(p.qacc_lane(20, 15), 20), -1);
+    assert_eq!(r.cpu.a(2), BUF + 48);
+    let mov = enc(Op::EeMovU16Qacc, &[(F::Qs, 4)]);
+    let r = s3(&[mov], |r| set_q(r, 4, lanes(16, &[-1])));
+    assert_eq!(pie(&r).qacc_lane(40, 0), 0xffff);
+}
+
+#[test]
+fn zip_and_unzip_run_in_place_on_the_pair() {
+    let zip = enc(Op::EeVzip32, &[(F::Qs0, 1), (F::Qs1, 6)]);
+    let unzip = enc(Op::EeVunzip32, &[(F::Qs0, 1), (F::Qs1, 6)]);
+    let r = s3(&[zip, unzip], |r| {
+        set_q(r, 1, lanes(32, &[0, 1, 2, 3]));
+        set_q(r, 6, lanes(32, &[10, 11, 12, 13]));
+    });
+    assert_eq!(signed(32, q(&r, 1)), [0, 1, 2, 3]);
+    assert_eq!(signed(32, q(&r, 6)), [10, 11, 12, 13]);
+    let r = s3(&[zip], |r| {
+        set_q(r, 1, lanes(32, &[0, 1, 2, 3]));
+        set_q(r, 6, lanes(32, &[10, 11, 12, 13]));
+    });
+    assert_eq!(signed(32, q(&r, 1)), [0, 10, 1, 11]);
+    assert_eq!(signed(32, q(&r, 6)), [2, 12, 3, 13]);
+}
+
+#[test]
+fn vrelu_reads_its_scale_and_shift_from_address_registers() {
+    let w = enc(Op::EeVreluS16, &[(F::Qs, 3), (F::Ax, 4), (F::Ay, 5)]);
+    let r = s3(&[w], |r| {
+        set_q(r, 3, lanes(16, &[-4, 5]));
+        r.cpu.set_a(4, 0xffff_0003);
+        r.cpu.set_a(5, 0x41); // ay[5:0] = 1
+    });
+    assert_eq!(&signed(16, q(&r, 3))[..2], [-6, 5]);
+}
+
+#[test]
+fn bitrev_walks_as_by_eight() {
+    let w = enc(Op::EeBitrev, &[(F::Qa, 0), (F::As, 9)]);
+    let r = s3(&[w], |r| {
+        r.cpu.session.lock().state.pie.fft_bit_width = 4;
+        r.cpu.set_a(9, 5);
+    });
+    assert_eq!(signed(16, q(&r, 0)), [10, 6, 14, 8, 9, 10, 13, 12]);
+    assert_eq!(r.cpu.a(9), 13);
+}
+
+#[test]
+fn fft_ams_ld_r32_decp_reverses_the_words_and_walks_down() {
+    let w = enc(
+        Op::EeFftAmsS16LdR32Decp,
+        &[
+            (F::Qu, 7),
+            (F::As, 2),
+            (F::Qz, 3),
+            (F::Qz1, 4),
+            (F::Qx, 0),
+            (F::Qy, 1),
+            (F::Qm, 5),
+            (F::Sel2, 0),
+        ],
+    );
+    let r = s3(&[w], |r| {
+        // Pair 2 is lanes 4 and 5.
+        set_q(r, 0, lanes(16, &[0, 0, 0, 0, 10, 20]));
+        set_q(r, 1, lanes(16, &[0, 0, 0, 0, 4, 6]));
+        set_q(r, 5, lanes(16, &[0, 0, 0, 0, 1, 0]));
+        set_q(r, 3, u128::MAX);
+        put128(r, BUF, 0x4444_4444_3333_3333_2222_2222_1111_1111);
+        r.cpu.set_a(2, BUF);
+    });
+    assert_eq!(signed(16, q(&r, 3)), [-1, -1, -1, -1, 20, 40, -1, -1]);
+    assert_eq!(&signed(16, q(&r, 4))[4..6], [8, 12]);
+    assert_eq!(q(&r, 7), 0x1111_1111_2222_2222_3333_3333_4444_4444);
+    assert_eq!(r.cpu.a(2), BUF - 16);
+}
+
+#[test]
+fn fft_ams_uaup_funnels_through_ua_state() {
+    let w = enc(
+        Op::EeFftAmsS16LdIncpUaup,
+        &[
+            (F::Qu, 7),
+            (F::As, 2),
+            (F::Qz, 3),
+            (F::Qz1, 4),
+            (F::Qx, 0),
+            (F::Qy, 1),
+            (F::Qm, 5),
+        ],
+    );
+    let r = s3(&[w], |r| {
+        let mut s = r.cpu.session.lock();
+        s.state.pie.ua_state = 0xaa << 120;
+        s.state.pie.sar_byte = 15;
+        drop(s);
+        put128(r, BUF, 0x0102);
+        r.cpu.set_a(2, BUF);
+    });
+    assert_eq!(q(&r, 7), 0x0001_02aa, "{{data, UA_STATE}} >> 120");
+    assert_eq!(pie(&r).ua_state, 0x0102);
+}
+
+#[test]
+fn fft_ams_st_incp_stores_qv_and_at_halved_then_updates_at() {
+    let w = enc(
+        Op::EeFftAmsS16StIncp,
+        &[
+            (F::Qv, 6),
+            (F::Qz1, 4),
+            (F::At, 8),
+            (F::As, 2),
+            (F::Qx, 0),
+            (F::Qy, 1),
+            (F::Qm, 5),
+            (F::Sel2, 0),
+        ],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, lanes(16, &[0, 0, 0, 0, 0, 0, 10, 20]));
+        set_q(r, 1, lanes(16, &[0, 0, 0, 0, 0, 0, 4, 6]));
+        set_q(r, 5, lanes(16, &[0, 0, 0, 0, 0, 0, 1, 0]));
+        set_q(r, 6, lanes(16, &[2, 4, 6, 8, 10, -12, 99, 99]));
+        r.cpu.set_a(8, 0x0010_fffc); // {16, -4}
+        r.cpu.set_a(2, BUF);
+    });
+    assert_eq!(signed(16, get128(&r, BUF)), [-2, 8, 1, 2, 3, 4, 5, -6]);
+    assert_eq!(
+        r.cpu.a(8),
+        (40 << 16) | 20,
+        "{{temp1 + temp3, temp0 + temp2}}"
+    );
+    assert_eq!(&signed(16, q(&r, 4))[6..], [8, 12]);
+    assert_eq!(r.cpu.a(2), BUF + 16);
+}
+
+#[test]
+fn fft_cmul_st_xp_upd4_1_packs_the_shifted_qx() {
+    let w = enc(
+        Op::EeFftCmulS16StXp,
+        &[
+            (F::Qx, 0),
+            (F::Qy, 1),
+            (F::Qv, 2),
+            (F::As, 3),
+            (F::Ad, 4),
+            (F::Sel8, 7),
+            (F::Upd4, 1),
+            (F::Sar4, 1),
+        ],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, lanes(16, &[2, 4, 6, -8, 0, 0, 3, 4]));
+        set_q(r, 1, lanes(16, &[0, 0, 0, 0, 0, 0, 5, 6]));
+        set_q(r, 2, lanes(32, &[0, 0, 0x5555_6666, 0]));
+        r.cpu.set_a(3, BUF);
+        r.cpu.set_a(4, 32);
+    });
+    let v = get128(&r, BUF);
+    assert_eq!(&signed(16, v)[..4], [1, 2, 3, -4]);
+    assert_eq!(lane_u(v, 32, 2), 0x5555_6666);
+    assert_eq!(lane_u(v, 32, 3), 0x0026_fff7);
+    assert_eq!(r.cpu.a(3), BUF + 32);
+}
+
+#[test]
+fn r2bf_st_incp_keeps_the_difference_and_stores_the_shifted_sum() {
+    let w = enc(
+        Op::EeFftR2bfS16StIncp,
+        &[
+            (F::Qa0, 3),
+            (F::Qx, 0),
+            (F::Qy, 1),
+            (F::As, 2),
+            (F::Sar4, 2),
+        ],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, lanes(16, &[32767, -8]));
+        set_q(r, 1, lanes(16, &[1, -8]));
+        r.cpu.set_a(2, BUF);
+    });
+    assert_eq!(&signed(16, q(&r, 3))[..2], [32766, 0]);
+    // 32768 >> 2 at full precision is 8192, not the wrapped -8192.
+    assert_eq!(&signed(16, get128(&r, BUF))[..2], [8192, -4]);
+}
+
+#[test]
+fn vst_r32_decp_stores_big_endian_words_halved() {
+    let w = enc(Op::EeFftVstR32Decp, &[(F::Qv, 1), (F::As, 2), (F::Sar2, 1)]);
+    let r = s3(&[w], |r| {
+        set_q(r, 1, lanes(16, &[2, 4, 6, 8, 10, 12, 14, -16]));
+        r.cpu.set_a(2, BUF + 16);
+    });
+    assert_eq!(signed(16, get128(&r, BUF + 16)), [7, -8, 5, 6, 3, 4, 1, 2]);
+    assert_eq!(r.cpu.a(2), BUF);
+}
+
+#[test]
+fn ldxq_and_stxq_index_by_a_halfword_lane() {
+    let ld = enc(
+        Op::EeLdxq32,
+        &[
+            (F::Qu, 2),
+            (F::Qs, 1),
+            (F::As, 3),
+            (F::Sel4, 2),
+            (F::Sel8, 5),
+        ],
+    );
+    let st = enc(
+        Op::EeStxq32,
+        &[
+            (F::Qv, 2),
+            (F::Qs, 1),
+            (F::As, 3),
+            (F::Sel4, 2),
+            (F::Sel8, 6),
+        ],
+    );
+    let r = s3(&[ld, st], |r| {
+        set_q(r, 1, lanes(16, &[0, 0, 0, 0, 0, 3, 9]));
+        r.w32(BUF + 12, 0xcafe_f00d);
+        r.cpu.set_a(3, BUF + 1);
+    });
+    assert_eq!(lane_u(q(&r, 2), 32, 2), 0xcafe_f00d);
+    assert_eq!(r.r32(BUF + 36), 0xcafe_f00d);
+    assert_eq!(r.cpu.a(3), BUF + 1, "as is not updated");
+}
+
+#[test]
+fn vldhbc_doubles_each_halfword_across_two_registers() {
+    let w = enc(Op::EeVldhbc16Incp, &[(F::Qu, 1), (F::Qu1, 2), (F::As, 3)]);
+    let r = s3(&[w], |r| {
+        put128(r, BUF, lanes(16, &[1, 2, 3, 4, 5, 6, 7, 8]));
+        r.cpu.set_a(3, BUF);
+    });
+    assert_eq!(signed(16, q(&r, 1)), [1, 1, 2, 2, 3, 3, 4, 4]);
+    assert_eq!(signed(16, q(&r, 2)), [5, 5, 6, 6, 7, 7, 8, 8]);
+    assert_eq!(r.cpu.a(3), BUF + 16);
+}
+
+#[test]
+fn vldbc_ip_takes_an_unsigned_scaled_offset() {
+    let w = enc(Op::EeVldbc16Ip, &[(F::Qu, 1), (F::As, 3), (F::Imm, 100)]);
+    let r = s3(&[w], |r| {
+        r.load(BUF, &[0xcd, 0xab]);
+        r.cpu.set_a(3, BUF + 1);
+    });
+    assert_eq!(q(&r, 1), splat(0xabcd, 16));
+    assert_eq!(r.cpu.a(3), BUF + 201);
+}
+
+#[test]
+fn ldf_and_stf_move_four_floating_point_registers() {
+    let ld = enc(
+        Op::EeLdf128Ip,
+        &[
+            (F::F0, 4),
+            (F::F1, 9),
+            (F::F2, 0),
+            (F::F3, 15),
+            (F::As, 2),
+            (F::Imm, 1),
+        ],
+    );
+    let st = enc(
+        Op::EeStf64Xp,
+        &[(F::F0, 15), (F::F1, 4), (F::As, 3), (F::Ad, 5)],
+    );
+    let r = s3(&[ld, st], |r| {
+        put128(r, BUF, 0x4444_4444_3333_3333_2222_2222_1111_1111);
+        r.cpu.set_a(2, BUF);
+        r.cpu.set_a(3, BUF + 0x20);
+        r.cpu.set_a(5, 8);
+    });
+    assert_eq!(
+        [r.cpu.fr(4), r.cpu.fr(9), r.cpu.fr(0), r.cpu.fr(15)],
+        [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444]
+    );
+    assert_eq!(r.cpu.a(2), BUF + 16);
+    assert_eq!(
+        [r.r32(BUF + 0x20), r.r32(BUF + 0x24)],
+        [0x4444_4444, 0x1111_1111]
+    );
+    assert_eq!(r.cpu.a(3), BUF + 0x28);
+}
+
+#[test]
+fn ldf_needs_the_fpu_enabled_too() {
+    let ld = enc(Op::EeLdf64Ip, &[(F::F0, 1), (F::F1, 2), (F::As, 2)]);
+    let r = s3(&[ld], |r| {
+        assert!(r.cpu.set_sr(CPENABLE, 0b1000));
+        r.cpu.set_a(2, BUF);
+    });
+    assert_eq!(r.cpu.sr(EXCCAUSE), Some(cause::COPROCESSOR0_DISABLED));
+    assert_eq!(r.cpu.a(2), BUF);
+}
+
+#[test]
+fn arithmetic_needs_coprocessor_3_and_gpio_does_not() {
+    let add = enc(Op::EeVaddsS32, &[(F::Qa, 1)]);
+    let r = s3(&[add], |r| assert!(r.cpu.set_sr(CPENABLE, 0)));
+    assert_eq!(r.cpu.sr(EXCCAUSE), Some(cause::COPROCESSOR0_DISABLED + 3));
+    let set = enc(Op::EeSetBitGpioOut, &[(F::Imm, 0x81)]);
+    let clr = enc(Op::EeClrBitGpioOut, &[(F::Imm, 0x01)]);
+    let mask = enc(Op::EeWrMaskGpioOut, &[(F::As, 2), (F::Ax, 3)]);
+    let get = enc(Op::EeGetGpioIn, &[(F::Au, 4)]);
+    let r = s3(&[set, clr, mask, get], |r| {
+        assert!(r.cpu.set_sr(CPENABLE, 0));
+        r.cpu.set_a(2, 0x0f);
+        r.cpu.set_a(3, 0x3c);
+        r.cpu.set_a(4, 0xffff_ffff);
+    });
+    // 0x81, then 0x80, then bits 2..5 from 0x0f: 0x80 | 0x0c.
+    assert_eq!(pie(&r).gpio_out, 0x8c);
+    assert_eq!(r.cpu.a(4), 0, "GPIO_IN is not wired: reads 0");
+}
+
+#[test]
+fn a_faulting_access_leaves_the_registers_alone() {
+    let w = enc(
+        Op::EeVaddsS16LdIncp,
+        &[(F::Qu, 4), (F::As, 3), (F::Qa, 2), (F::Qx, 0), (F::Qy, 1)],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, splat(1, 16));
+        set_q(r, 1, splat(2, 16));
+        set_q(r, 2, 0x55);
+        r.cpu.set_a(3, 0x1000_0000); // nothing is mapped there
+    });
+    assert_eq!(r.cpu.sr(EXCCAUSE), Some(cause::LOAD_STORE_ERROR));
+    assert_eq!(q(&r, 2), 0x55);
+    assert_eq!(r.cpu.a(3), 0x1000_0000);
+}
+
+#[test]
+fn vcmp_and_vmax_through_the_core() {
+    let gt = enc(Op::EeVcmpGtS32, &[(F::Qa, 2), (F::Qx, 0), (F::Qy, 1)]);
+    let max = enc(Op::EeVmaxS8, &[(F::Qa, 3), (F::Qx, 0), (F::Qy, 1)]);
+    let r = s3(&[gt, max], |r| {
+        set_q(r, 0, lanes(32, &[5, -5, 7, 0]));
+        set_q(r, 1, lanes(32, &[4, -4, 7, -1]));
+    });
+    assert_eq!(signed(32, q(&r, 2)), [-1, 0, 0, -1]);
+    // Bytewise, the same words: 5 > 4, 0xfb (-5) < 0xfc (-4), 0 > 0xff (-1).
+    assert_eq!(lane_u(q(&r, 3), 32, 1), 0xffff_fffc);
+    assert_eq!(lane_u(q(&r, 3), 32, 3), 0);
+}
+
+#[test]
+fn vmulas_u8_qacc_ld_xp_accumulates_unsigned_bytes() {
+    let w = enc(
+        Op::EeVmulasU8QaccLdXp,
+        &[(F::Qu, 7), (F::As, 2), (F::Ad, 3), (F::Qx, 0), (F::Qy, 1)],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, splat(200, 8));
+        set_q(r, 1, splat(250, 8));
+        r.cpu
+            .session
+            .lock()
+            .state
+            .pie
+            .set_qacc_lane(20, 4, (1 << 20) - 100);
+        put128(r, BUF, 9);
+        r.cpu.set_a(2, BUF);
+        r.cpu.set_a(3, (-48i32) as u32);
+    });
+    let p = pie(&r);
+    assert_eq!(p.qacc_lane(20, 0), 50_000);
+    assert_eq!(p.qacc_lane(20, 4), (1 << 20) - 1, "saturated");
+    assert_eq!(q(&r, 7), 9);
+    assert_eq!(r.cpu.a(2), BUF - 48);
+}
+
+#[test]
+fn fft_cmul_ld_xp_writes_one_word_and_loads() {
+    let w = enc(
+        Op::EeFftCmulS16LdXp,
+        &[
+            (F::Qu, 7),
+            (F::As, 2),
+            (F::Ad, 3),
+            (F::Qz, 4),
+            (F::Qx, 0),
+            (F::Qy, 1),
+            (F::Sel8, 3),
+        ],
+    );
+    let r = s3(&[w], |r| {
+        // Pair 1 (lanes 2, 3), plain: (3+4i)(5+6i) = -9 + 38i.
+        set_q(r, 0, lanes(16, &[0, 0, 3, 4]));
+        set_q(r, 1, lanes(16, &[0, 0, 5, 6]));
+        set_q(r, 4, u128::MAX);
+        put128(r, BUF, 0xabc);
+        r.cpu.set_a(2, BUF);
+        r.cpu.set_a(3, 16);
+    });
+    assert_eq!(signed(16, q(&r, 4)), [-1, -1, -9, 38, -1, -1, -1, -1]);
+    assert_eq!(q(&r, 7), 0xabc);
+    assert_eq!(r.cpu.a(2), BUF + 16);
+}
+
+#[test]
+fn r2bf_through_the_core_writes_both_registers() {
+    let w = enc(
+        Op::EeFftR2bfS16,
+        &[
+            (F::Qa0, 4),
+            (F::Qa1, 5),
+            (F::Qx, 0),
+            (F::Qy, 1),
+            (F::Sel2, 0),
+        ],
+    );
+    let r = s3(&[w], |r| {
+        set_q(r, 0, lanes(16, &[1, 2, 3, 4, 10, 20, 30, 40]));
+        set_q(r, 1, lanes(16, &[5, 6, 7, 8, 50, 60, 70, 80]));
+    });
+    assert_eq!(signed(16, q(&r, 4)), [11, 22, 33, 44, -9, -18, -27, -36]);
+    assert_eq!(signed(16, q(&r, 5)), [55, 66, 77, 88, -45, -54, -63, -72]);
+}
+
+#[test]
+fn srcq_st_incp_stores_the_unaligned_window() {
+    let w = enc(Op::EeSrcq128StIncp, &[(F::Qs0, 1), (F::Qs1, 2), (F::As, 3)]);
+    let r = s3(&[w], |r| {
+        set_q(r, 1, 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100);
+        set_q(r, 2, 0x1f1e_1d1c_1b1a_1918_1716_1514_1312_1110);
+        r.cpu.session.lock().state.pie.sar_byte = 4;
+        r.cpu.set_a(3, BUF + 4);
+    });
+    assert_eq!(get128(&r, BUF), 0x1312_1110_0f0e_0d0c_0b0a_0908_0706_0504);
+    assert_eq!(r.cpu.a(3), BUF + 20);
+}
+
+#[test]
+fn ldqa_ip_and_vldbc_xp_walk_their_pointers() {
+    let ld = enc(Op::EeLdqaU16128Ip, &[(F::As, 2), (F::Imm, 0xff)]);
+    let bc = enc(Op::EeVldbc32Xp, &[(F::Qu, 3), (F::As, 4), (F::Ad, 5)]);
+    let r = s3(&[ld, bc], |r| {
+        put128(r, BUF, lanes(16, &[-1, 2]));
+        r.w32(BUF + 0x40, 0x89ab_cdef);
+        r.cpu.set_a(2, BUF);
+        r.cpu.set_a(4, BUF + 0x42);
+        r.cpu.set_a(5, 4);
+    });
+    let p = pie(&r);
+    assert_eq!(p.qacc_lane(40, 0), 0xffff, "zero-extended");
+    assert_eq!(p.qacc_lane(40, 1), 2);
+    assert_eq!(r.cpu.a(2), BUF - 16);
+    assert_eq!(q(&r, 3), splat(0x89ab_cdef, 32));
+    assert_eq!(r.cpu.a(4), BUF + 0x46);
+}
+
+#[test]
+fn mv_qr_copies_with_the_corrected_encoding() {
+    let r = s3(&[0x8f8424], |r| set_q(r, 3, 0x1234_5678));
+    assert_eq!(q(&r, 1), 0x1234_5678);
+}
+
+fn save_bytes(cpu: &crate::cpu::xtensa::Cpu) -> Result<Vec<u8>> {
+    let mut shape = MachineShape::new();
+    shape.add_device("cpu", CLASS.name)?;
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("cpu", CLASS.name, CLASS.version)?;
+        cpu.save(&mut chunk)?;
+    }
+    w.to_vec()
+}
+
+#[test]
+fn the_pie_state_round_trips_through_a_snapshot() -> Result<()> {
+    let a = Rig::new(Config::ESP32S3);
+    {
+        let mut s = a.cpu.session.lock();
+        let p = &mut s.state.pie;
+        p.q[5] = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+        p.qacc_h[4] = 0xdead_beef;
+        p.accx = 0xab_cdef_0123;
+        p.sar_byte = 9;
+        p.fft_bit_width = 6;
+        p.ua_state = 42 << 100;
+        p.gpio_out = 0xa5;
+    }
+    let bytes = save_bytes(&a.cpu)?;
+    let b = Rig::new(Config::ESP32S3);
+    let reader = StateReader::new(&bytes)?;
+    let chunk = reader.load("cpu", CLASS.name, CLASS.version, &Migrations::new())?;
+    let mut cr = chunk.reader();
+    b.cpu.load(&mut cr)?;
+    cr.end()?;
+    assert_eq!(pie(&b), pie(&a));
+    assert_eq!(save_bytes(&b.cpu)?, bytes, "identical state after load");
+    Ok(())
 }

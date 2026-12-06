@@ -2095,7 +2095,402 @@ impl<'a> Exec<'a> {
                 let sat = shifted.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                 self.st.set_a(a(F::Au), sat as u32);
             }
+            // The dedicated-GPIO port is not wired out (pie/mod.rs): GPIO_IN
+            // reads 0, GPIO_OUT is held.
+            Op::EeGetGpioIn => self.st.set_a(a(F::Au), 0),
+            Op::EeSetBitGpioOut => self.st.pie.gpio_out |= f(F::Imm) & 0xff,
+            Op::EeClrBitGpioOut => self.st.pie.gpio_out &= !f(F::Imm),
+            Op::EeWrMaskGpioOut => {
+                let m = self.st.a(a(F::Ax)) & 0xff;
+                let g = &mut self.st.pie.gpio_out;
+                *g = (*g & !m) | (base & m);
+            }
+            _ => return self.pie_arith(op, w),
+        }
+        Ok(())
+    }
+
+    /// The memory half ([`Mem`](super::pie::Mem)) of an arithmetic row,
+    /// made before any register is written so that a faulting access leaves
+    /// them as they were. A load's value comes back for the caller to write
+    /// last.
+    fn pie_access(
+        &mut self,
+        op: Op,
+        w: u32,
+        mem: super::pie::Mem,
+        bits: u32,
+    ) -> Result<Option<u128>, Trap> {
+        use super::pie::{F, Mem, field, offset, splat};
+        let as_ = field(op, w, F::As) & 15;
+        let base = self.st.a(as_);
+        let (v, by) = match mem {
+            Mem::None => return Ok(None),
+            Mem::StIncp => {
+                let v = self.st.pie.q[field(op, w, F::Qv) as usize & 7];
+                self.store_wide(base, 4, v)?;
+                self.st.set_a(as_, base.wrapping_add(16));
+                return Ok(None);
+            }
+            Mem::LdIncp => (self.load_wide(base, 4)?, 16),
+            Mem::LdIp => (self.load_wide(base, 4)?, offset(op, w)),
+            Mem::LdXp => {
+                let by = self.st.a(field(op, w, F::Ad) & 15);
+                (self.load_wide(base, 4)?, by)
+            }
+            Mem::LdbcIncp => {
+                let bytes = bits / 8;
+                let e = self.load(base & !(bytes - 1), bytes)?;
+                (splat(u64::from(e), bits), bytes)
+            }
+        };
+        self.st.set_a(as_, base.wrapping_add(by));
+        Ok(Some(v))
+    }
+
+    /// The PIE rows that compute (TRM v1.8 §1.8's operations; the lane
+    /// arithmetic is in `pie/mod.rs`).
+    #[allow(clippy::too_many_lines)]
+    fn pie_arith(&mut self, op: Op, w: u32) -> Result<(), Trap> {
+        use super::pie::{self, Bin, F, field, offset};
+        let f = |x: F| field(op, w, x);
+        let q = |x: F| f(x) as usize & 7;
+        let a = |x: F| f(x) & 15;
+        let sar = self.st.sar & 63;
+        let as_ = a(F::As);
+        let base = self.st.a(as_);
+        let off = offset(op, w);
+        let reg = |ex: &Self, x: F| ex.st.pie.q[q(x)];
+        let bump = |ex: &mut Self, by: u32| ex.st.set_a(as_, base.wrapping_add(by));
+
+        if let Some((kind, bits, mem)) = pie::binop(op) {
+            let dst = if matches!(kind, Bin::MulS | Bin::MulU | Bin::Cmul) {
+                F::Qz
+            } else {
+                F::Qa
+            };
+            let (x, y, old) = (reg(self, F::Qx), reg(self, F::Qy), reg(self, dst));
+            let loaded = self.pie_access(op, w, mem, bits)?;
+            self.st.pie.q[q(dst)] = pie::binary(kind, bits, x, y, sar, f(F::Sel4), old);
+            if let Some(v) = loaded {
+                self.st.pie.q[q(F::Qu)] = v;
+            }
+            return Ok(());
+        }
+        if let Some(m) = pie::mac_of(op) {
+            let (x, mut y) = (reg(self, F::Qx), reg(self, F::Qy));
+            if m.scalar {
+                let sel = if m.bits == 8 { f(F::Sel16) } else { f(F::Sel8) };
+                y = pie::broadcast(y, m.bits, sel);
+            }
+            let (s0, s1) = (reg(self, F::Qs0), reg(self, F::Qs1));
+            let loaded = self.pie_access(op, w, m.mem, m.bits)?;
+            let p = &mut self.st.pie;
+            if m.accx {
+                p.accx = pie::mac_accx(p.accx, x, y, m.bits, m.signed);
+            } else {
+                p.mac_qacc(x, y, m.bits, m.signed);
+            }
+            if m.qup {
+                p.q[q(F::Qs0)] = pie::funnel(s0, s1, p.sar_byte);
+            }
+            if let Some(v) = loaded {
+                p.q[q(F::Qu)] = v;
+            }
+            return Ok(());
+        }
+        match op {
+            Op::EeBitrev => {
+                if let Some(v) = pie::bitrev(base, self.st.pie.fft_bit_width) {
+                    self.st.pie.q[q(F::Qa)] = v;
+                }
+                bump(self, 8);
+            }
+            Op::EeVsl32 | Op::EeVsr32 => {
+                let v = pie::shift32(reg(self, F::Qs), sar, op == Op::EeVsl32);
+                self.st.pie.q[q(F::Qa)] = v;
+            }
+            Op::EeVpreluS16 | Op::EeVpreluS8 => {
+                let (bits, sh) = if op == Op::EeVpreluS16 {
+                    (16, 63)
+                } else {
+                    (8, 31)
+                };
+                let sh = self.st.a(a(F::Ay)) & sh;
+                let v = pie::prelu(reg(self, F::Qx), reg(self, F::Qy), bits, sh);
+                self.st.pie.q[q(F::Qz)] = v;
+            }
+            Op::EeVreluS16 | Op::EeVreluS8 => {
+                let (bits, sh) = if op == Op::EeVreluS16 {
+                    (16, 63)
+                } else {
+                    (8, 31)
+                };
+                let y = pie::splat(u64::from(self.st.a(a(F::Ax))), bits);
+                let sh = self.st.a(a(F::Ay)) & sh;
+                let v = pie::prelu(reg(self, F::Qs), y, bits, sh);
+                self.st.pie.q[q(F::Qs)] = v;
+            }
+            Op::EeVzip8
+            | Op::EeVzip16
+            | Op::EeVzip32
+            | Op::EeVunzip8
+            | Op::EeVunzip16
+            | Op::EeVunzip32 => {
+                let bits = match op {
+                    Op::EeVzip8 | Op::EeVunzip8 => 8,
+                    Op::EeVzip16 | Op::EeVunzip16 => 16,
+                    _ => 32,
+                };
+                let (s0, s1) = (reg(self, F::Qs0), reg(self, F::Qs1));
+                let (lo, hi) = if matches!(op, Op::EeVzip8 | Op::EeVzip16 | Op::EeVzip32) {
+                    pie::zip(s0, s1, bits)
+                } else {
+                    pie::unzip(s0, s1, bits)
+                };
+                self.st.pie.q[q(F::Qs0)] = lo;
+                self.st.pie.q[q(F::Qs1)] = hi;
+            }
+            Op::EeMovS8Qacc | Op::EeMovS16Qacc | Op::EeMovU8Qacc | Op::EeMovU16Qacc => {
+                let bits = if matches!(op, Op::EeMovS8Qacc | Op::EeMovU8Qacc) {
+                    8
+                } else {
+                    16
+                };
+                let signed = matches!(op, Op::EeMovS8Qacc | Op::EeMovS16Qacc);
+                let v = reg(self, F::Qs);
+                self.st.pie.set_qacc_from(v, bits, signed);
+            }
+            Op::EeLdqaS8128Ip
+            | Op::EeLdqaS8128Xp
+            | Op::EeLdqaS16128Ip
+            | Op::EeLdqaS16128Xp
+            | Op::EeLdqaU8128Ip
+            | Op::EeLdqaU8128Xp
+            | Op::EeLdqaU16128Ip
+            | Op::EeLdqaU16128Xp => {
+                let bits = if matches!(
+                    op,
+                    Op::EeLdqaS8128Ip | Op::EeLdqaS8128Xp | Op::EeLdqaU8128Ip | Op::EeLdqaU8128Xp
+                ) {
+                    8
+                } else {
+                    16
+                };
+                let signed = matches!(
+                    op,
+                    Op::EeLdqaS8128Ip | Op::EeLdqaS8128Xp | Op::EeLdqaS16128Ip | Op::EeLdqaS16128Xp
+                );
+                let xp = matches!(
+                    op,
+                    Op::EeLdqaS8128Xp | Op::EeLdqaS16128Xp | Op::EeLdqaU8128Xp | Op::EeLdqaU16128Xp
+                );
+                let by = if xp { self.st.a(a(F::Ad)) } else { off };
+                let v = self.load_wide(base, 4)?;
+                self.st.pie.set_qacc_from(v, bits, signed);
+                bump(self, by);
+            }
+            Op::EeSrcmbS8Qacc | Op::EeSrcmbS16Qacc => {
+                let (bits, sh) = if op == Op::EeSrcmbS8Qacc {
+                    (8, base & 31)
+                } else {
+                    (16, base & 63)
+                };
+                let v = self.st.pie.srcmb(bits, sh);
+                self.st.pie.q[q(F::Qu)] = v;
+            }
+            Op::EeSrcq128StIncp => {
+                let v = pie::funnel(reg(self, F::Qs0), reg(self, F::Qs1), self.st.pie.sar_byte);
+                self.store_wide(base, 4, v)?;
+                bump(self, 16);
+            }
+            Op::EeLdxq32 | Op::EeStxq32 => {
+                let index = pie::lane_u(reg(self, F::Qs), 16, f(F::Sel8)) as u32;
+                let at = base.wrapping_add(index << 2) & !3;
+                let word = f(F::Sel4);
+                if op == Op::EeLdxq32 {
+                    let v = self.load(at, 4)?;
+                    let r = &mut self.st.pie.q[q(F::Qu)];
+                    *r = pie::set_lane(*r, 32, word, u64::from(v));
+                } else {
+                    let v = pie::lane_u(reg(self, F::Qv), 32, word) as u32;
+                    self.store(at, 4, v)?;
+                }
+            }
+            Op::EeVldbc8Ip
+            | Op::EeVldbc8Xp
+            | Op::EeVldbc16Ip
+            | Op::EeVldbc16Xp
+            | Op::EeVldbc32Ip
+            | Op::EeVldbc32Xp => {
+                let bits = match op {
+                    Op::EeVldbc8Ip | Op::EeVldbc8Xp => 8,
+                    Op::EeVldbc16Ip | Op::EeVldbc16Xp => 16,
+                    _ => 32,
+                };
+                let xp = matches!(op, Op::EeVldbc8Xp | Op::EeVldbc16Xp | Op::EeVldbc32Xp);
+                let by = if xp { self.st.a(a(F::Ad)) } else { off };
+                let bytes = bits / 8;
+                let e = self.load(base & !(bytes - 1), bytes)?;
+                self.st.pie.q[q(F::Qu)] = pie::splat(u64::from(e), bits);
+                bump(self, by);
+            }
+            Op::EeVldhbc16Incp => {
+                let v = self.load_wide(base, 4)?;
+                let pairs = |half: u32| {
+                    (0..4).fold(0u128, |acc, i| {
+                        let e = pie::lane_u(v, 16, 4 * half + i);
+                        pie::set_lane(pie::set_lane(acc, 16, 2 * i, e), 16, 2 * i + 1, e)
+                    })
+                };
+                self.st.pie.q[q(F::Qu)] = pairs(0);
+                self.st.pie.q[q(F::Qu1)] = pairs(1);
+                bump(self, 16);
+            }
+            Op::EeLdf128Ip | Op::EeLdf128Xp | Op::EeLdf64Ip | Op::EeLdf64Xp => {
+                self.pie_fp_enabled()?;
+                let words = if matches!(op, Op::EeLdf128Ip | Op::EeLdf128Xp) {
+                    4
+                } else {
+                    2
+                };
+                let by = if matches!(op, Op::EeLdf128Xp | Op::EeLdf64Xp) {
+                    self.st.a(a(F::Ad))
+                } else {
+                    off
+                };
+                let v = self.load_wide(base, words)?;
+                let regs = [F::F0, F::F1, F::F2, F::F3];
+                for (i, r) in regs.into_iter().take(words as usize).enumerate() {
+                    self.st.fr[f(r) as usize & 15] = (v >> (32 * i)) as u32;
+                }
+                bump(self, by);
+            }
+            Op::EeStf128Ip | Op::EeStf128Xp | Op::EeStf64Ip | Op::EeStf64Xp => {
+                self.pie_fp_enabled()?;
+                let words = if matches!(op, Op::EeStf128Ip | Op::EeStf128Xp) {
+                    4
+                } else {
+                    2
+                };
+                let by = if matches!(op, Op::EeStf128Xp | Op::EeStf64Xp) {
+                    self.st.a(a(F::Ad))
+                } else {
+                    off
+                };
+                let v = [F::F0, F::F1, F::F2, F::F3]
+                    .into_iter()
+                    .take(words as usize)
+                    .enumerate()
+                    .fold(0u128, |acc, (i, r)| {
+                        acc | (u128::from(self.st.fr[f(r) as usize & 15]) << (32 * i))
+                    });
+                self.store_wide(base, words, v)?;
+                bump(self, by);
+            }
+            Op::EeFftR2bfS16 => {
+                let (a0, a1) = pie::r2bf(reg(self, F::Qx), reg(self, F::Qy), f(F::Sel2));
+                self.st.pie.q[q(F::Qa0)] = a0;
+                self.st.pie.q[q(F::Qa1)] = a1;
+            }
+            Op::EeFftR2bfS16StIncp => {
+                let (x, y) = (reg(self, F::Qx), reg(self, F::Qy));
+                let sh = f(F::Sar4);
+                let (mut diff, mut sum) = (0, 0);
+                for i in 0..8 {
+                    let (l, r) = (pie::lane_s(x, 16, i), pie::lane_s(y, 16, i));
+                    diff = pie::set_lane(diff, 16, i, (l - r) as u64);
+                    sum = pie::set_lane(sum, 16, i, ((l + r) >> sh) as u64);
+                }
+                self.store_wide(base, 4, sum)?;
+                self.st.pie.q[q(F::Qa0)] = diff;
+                bump(self, 16);
+            }
+            Op::EeFftVstR32Decp => {
+                let v = pie::words_reversed(pie::sra16(reg(self, F::Qv), f(F::Sar2)));
+                self.store_wide(base, 4, v)?;
+                bump(self, 16u32.wrapping_neg());
+            }
+            Op::EeFftAmsS16LdIncp | Op::EeFftAmsS16LdIncpUaup | Op::EeFftAmsS16LdR32Decp => {
+                let pair = match op {
+                    Op::EeFftAmsS16LdIncpUaup => 0,
+                    Op::EeFftAmsS16LdIncp => 1,
+                    _ => 2,
+                };
+                let (x, y, m) = (reg(self, F::Qx), reg(self, F::Qy), reg(self, F::Qm));
+                let (sum, diff) = pie::fft_ams(x, y, m, pair, f(F::Sel2), sar);
+                let data = self.load_wide(base, 4)?;
+                let p = &mut self.st.pie;
+                let (loaded, by) = match op {
+                    Op::EeFftAmsS16LdIncpUaup => {
+                        let v = pie::funnel(p.ua_state, data, p.sar_byte);
+                        p.ua_state = data;
+                        (v, 16)
+                    }
+                    Op::EeFftAmsS16LdIncp => (data, 16),
+                    _ => (pie::words_reversed(data), 16u32.wrapping_neg()),
+                };
+                let (z, z1) = (q(F::Qz), q(F::Qz1));
+                p.q[z] = pie::set_lane(p.q[z], 32, pair, u64::from(sum));
+                p.q[z1] = pie::set_lane(p.q[z1], 32, pair, u64::from(diff));
+                p.q[q(F::Qu)] = loaded;
+                bump(self, by);
+            }
+            Op::EeFftAmsS16StIncp => {
+                let (x, y, m) = (reg(self, F::Qx), reg(self, F::Qy), reg(self, F::Qm));
+                let at_ = a(F::At);
+                let at = self.st.a(at_);
+                let sel = f(F::Sel2);
+                let (sum, diff) = pie::fft_ams(x, y, m, 3, sel, sar);
+                // `{qv[95:0], at}`, each halfword halved when `sel2` is 0.
+                let mut v = (reg(self, F::Qv) << 32) | u128::from(at);
+                if sel & 1 == 0 {
+                    v = pie::sra16(v, 1);
+                }
+                self.store_wide(base, 4, v)?;
+                let z1 = q(F::Qz1);
+                self.st.pie.q[z1] = pie::set_lane(self.st.pie.q[z1], 32, 3, u64::from(diff));
+                self.st.set_a(at_, sum);
+                bump(self, 16);
+            }
+            Op::EeFftCmulS16LdXp => {
+                let sel = f(F::Sel8);
+                let r = pie::fft_cmul(reg(self, F::Qx), reg(self, F::Qy), sar, sel);
+                let by = self.st.a(a(F::Ad));
+                let v = self.load_wide(base, 4)?;
+                let z = q(F::Qz);
+                let lane = (sel >> 1) & 3;
+                self.st.pie.q[z] = pie::set_lane(self.st.pie.q[z], 32, lane, u64::from(r));
+                self.st.pie.q[q(F::Qu)] = v;
+                bump(self, by);
+            }
+            Op::EeFftCmulS16StXp => {
+                let x = reg(self, F::Qx);
+                let r = pie::fft_cmul(x, reg(self, F::Qy), sar, f(F::Sel8));
+                let qv = reg(self, F::Qv);
+                let xs = pie::sra16(x, f(F::Sar4));
+                let word = |v: u128, k: u32| u128::from((v >> (32 * k)) as u32);
+                // upd4 1 is the radix-2 "last second stage", 2 the "last
+                // stage"; 0 (and the undefined 3) the normal store.
+                let low = match f(F::Upd4) {
+                    1 => word(xs, 0) | (word(xs, 1) << 32) | (word(qv, 2) << 64),
+                    2 => word(xs, 0) | (word(qv, 2) << 32) | (word(xs, 1) << 64),
+                    _ => qv & ((1 << 96) - 1),
+                };
+                let by = self.st.a(a(F::Ad));
+                self.store_wide(base, 4, low | (u128::from(r) << 96))?;
+                bump(self, by);
+            }
             _ => return Err(Trap::cause(cause::ILLEGAL)),
+        }
+        Ok(())
+    }
+
+    /// `EE.LDF`/`EE.STF` move coprocessor 0's registers, so they need it
+    /// enabled as well (pie/mod.rs).
+    fn pie_fp_enabled(&self) -> Result<(), Trap> {
+        if self.st.cpenable & 1 == 0 {
+            return Err(Trap::cause(cause::COPROCESSOR0_DISABLED));
         }
         Ok(())
     }

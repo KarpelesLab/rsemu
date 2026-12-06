@@ -24,6 +24,7 @@
 //! | the disassembler generated from that table | [`disasm`] |
 //! | the interpreter, the window, exceptions and interrupts | `exec` |
 //! | the floating-point coprocessor | `fpu` |
+//! | the ESP32-S3's vector unit (PIE), coprocessor 3 | `pie` |
 //!
 //! # A configuration, not a fork
 //!
@@ -87,8 +88,7 @@
 //! # What is deliberately not here
 //!
 //! Each is a line in `tests/conformance/ledgers/cpu-xtensa.txt`, which only
-//! shrinks: the ESP32-S3's PIE vector instructions (32-bit encodings, `op0`
-//! 14/15 — they raise `IllegalInstructionCause`); the ESP32's undocumented
+//! shrinks: the ESP32's undocumented
 //! double-precision helper instructions (their user registers exist); the
 //! Debug Option's breakpoint, watchpoint and instruction-count *triggers*
 //! (the registers are stored, `BREAK` works); any device behind the
@@ -1396,7 +1396,7 @@ fn pin_number(port: &str) -> Option<u32> {
 }
 
 /// Snapshot format version of [`Cpu`]'s chunk.
-const SNAPSHOT_VERSION: u32 = 3;
+const SNAPSHOT_VERSION: u32 = 4;
 
 impl Device for Cpu {
     fn class(&self) -> &'static DeviceClass {
@@ -1557,6 +1557,7 @@ impl Device for Cpu {
         w.write_u32(p.fft_bit_width)?;
         w.write_u64(p.ua_state as u64)?;
         w.write_u64((p.ua_state >> 64) as u64)?;
+        w.write_u32(p.gpio_out)?;
         Ok(())
     }
 
@@ -1673,6 +1674,7 @@ impl Device for Cpu {
         let lo = r.read_u64()?;
         let hi = r.read_u64()?;
         s.pie.ua_state = u128::from(lo) | (u128::from(hi) << 64);
+        s.pie.gpio_out = r.read_u32()? & 0xff;
         self.session.lock().state = s;
         self.lines.set_all_pins(pins);
         Ok(())
