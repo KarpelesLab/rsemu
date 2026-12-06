@@ -116,7 +116,8 @@
 //! * **Which blocks.** The terminator is a `goto_tb` naming the entry, the
 //!   exit stores its boundary itself ([`Exits::Stored`]), and nothing in the
 //!   block reaches the host — no access, no slot read by a call, no helper,
-//!   no fence, no `brcond` — so the exit's flush is the block's only call,
+//!   no fence, no `brcond` but the one below — so the exit's flush is the
+//!   block's only call,
 //!   over every event it has, with a summary. Between two rounds, then,
 //!   generated code touches only the temporary frame, the slot array and the
 //!   context.
@@ -140,6 +141,22 @@
 //!   makes its own. What the host is handed is therefore exactly what the
 //!   rounds' flushes would have handed it, later — and nothing reached it in
 //!   between, which is the second half of what `links` promises.
+//!
+//! * **A conditional back edge.** A loop that ends `subs; bne` to its own
+//!   start lifts as its body, a `brcond` that jumps over the taken side when
+//!   the loop does not go round, and the taken side ending in the `goto_tb`
+//!   (the fall-through carries on after it). That block has two flushes on
+//!   the round's path, the `brcond`'s over the body and the exit's over the
+//!   taken side, so the `brcond`'s is **moved onto both of its edges**: on
+//!   the taken side it is made after the link was not taken, ahead of the
+//!   exit's; on the other, in a pad the branch lands on, which hands over
+//!   what is owed, flushes and jumps where the branch would have landed.
+//!   Nothing between the branch and either new place calls anything, so the
+//!   replay still runs before anything the host could observe, and the
+//!   allocator, told of a call ahead of the `brcond`, has kept everything
+//!   live across it out of the volatile registers already. A round then owes
+//!   the host two stretches, the body's and the exit's, both summarised, and
+//!   is handed over as both; its room test is against what the two charge.
 //!
 //! The exit flag is the one question a round cannot answer without a call,
 //! so a chain with one has no links ([`Chain::link_budget`](crate::jit::dispatch::Chain::link_budget)).
@@ -1222,6 +1239,35 @@ struct Compiler<'a> {
     /// Whether the host this is compiled for answers
     /// [`FastMem::links`](crate::jit::FastMem::links).
     links: bool,
+    /// The self-link this block was found to have, if any.
+    link: Option<Link>,
+    /// A conditional back edge's branch, bound to its fall-through pad once
+    /// the block's instructions are emitted.
+    fall: Option<Fixup>,
+}
+
+/// A direct self-link ([`Compiler::self_link`]): the `goto_tb` back to the
+/// entry at `at`, what one round charges and retires, and where a
+/// conditional back edge's branch is.
+#[derive(Debug, Clone, Copy)]
+struct Link {
+    at: usize,
+    ticks: u32,
+    insns: u32,
+    cond: Option<CondLink>,
+}
+
+/// The branch of a loop whose back edge is conditional: the `brcond` at
+/// `br`, which jumps to `target` past the `goto_tb` when the loop does not
+/// go round; the summarised range `body` the flush ahead of it replays,
+/// which is moved onto both of its edges; and where the exit's own
+/// summary is.
+#[derive(Debug, Clone, Copy)]
+struct CondLink {
+    br: usize,
+    target: usize,
+    body: (u32, u32),
+    exit_head: u32,
 }
 
 /// The stack this backend reserves below its saved registers.
@@ -1339,6 +1385,8 @@ impl<'a> Compiler<'a> {
             exit_policy: Exits::Published,
             stored: 0,
             links: false,
+            link: None,
+            fall: None,
         })
     }
 
@@ -1354,19 +1402,29 @@ impl<'a> Compiler<'a> {
         // branch.
         self.chain = self.asm.here() as u64;
         let link = self.self_link();
+        self.link = link;
         for (at, inst) in insts.iter().enumerate() {
-            if let Some((link_at, ticks, insns)) = link
-                && link_at == at
+            if let Some(link) = link
+                && link.at == at
             {
-                self.link(at, ticks, insns);
+                self.link(link);
             }
             // Before the position a branch lands on, so the taken path skips
-            // the range it did not execute — see the module docs.
-            if let Some((lo, hi)) = self.plan.at[at] {
+            // the range it did not execute — see the module docs. A
+            // conditional back edge's own flush is made on both of its
+            // edges instead (`Compiler::link`, `Compiler::fall_pad`).
+            if let Some((lo, hi)) = self.plan.at[at]
+                && link.and_then(|l| l.cond).is_none_or(|c| c.br != at)
+            {
                 self.flush(lo, hi);
             }
             self.starts.push(self.asm.here());
             self.inst(at, inst)?;
+        }
+        // Past the last terminator, which every path leaves through, so
+        // nothing falls into the pad.
+        if let (Some(link), Some(fall)) = (link, self.fall.take()) {
+            self.fall_pad(link, fall);
         }
         self.epilogue();
         for (fixup, target) in core::mem::take(&mut self.branches) {
@@ -1535,54 +1593,94 @@ impl<'a> Compiler<'a> {
         true
     }
 
-    /// Where this block may go back to its own entry without a call, and
-    /// what one round charges and retires: `(at, ticks, insns)`, `at` being
-    /// its `goto_tb`. See the module docs' "Direct self-links" for why each
-    /// condition is there.
-    fn self_link(&self) -> Option<(usize, u32, u32)> {
+    /// Where this block may go back to its own entry without a call, what
+    /// one round charges and retires, and — for a loop whose back edge is
+    /// conditional — where its branch is. See the module docs' "Direct
+    /// self-links" for why each condition is there.
+    fn self_link(&self) -> Option<Link> {
         if !self.links || !matches!(self.exit_policy, Exits::Stored { .. }) {
             return None;
         }
         let insts = self.block.insts();
-        let at = insts.len().checked_sub(1)?;
+        // The `goto_tb` back to the entry: the block's last instruction, or
+        // the first terminator on the taken side of a conditional back edge.
+        let at = insts.iter().position(|i| i.op.is_terminator())?;
         let last = &insts[at];
         if last.op != Opcode::GOTO_TB
             || last.imm.map(|k| k.bits() as u64) != Some(self.block.entry_pc)
         {
             return None;
         }
-        // Nothing in the block reaches the host but the flush at its exit:
-        // no access, no slot read by a call, no helper, no fence, no branch.
-        if insts[..at].iter().zip(&self.in_place).any(|(inst, &pure)| {
-            (calls_inside(inst.op) && !pure)
-                || matches!(inst.op, Opcode::BRCOND | Opcode::FENCE)
-                || inst.op.is_terminator()
-        }) {
+        // Nothing ahead of it reaches the host but the flush at its exit:
+        // no access, no slot read by a call, no helper, no fence — and no
+        // branch but at most one, which must jump over the `goto_tb`.
+        let mut branch = None;
+        for (i, (inst, &pure)) in insts[..at].iter().zip(&self.in_place).enumerate() {
+            if (calls_inside(inst.op) && !pure) || inst.op == Opcode::FENCE {
+                return None;
+            }
+            if inst.op == Opcode::BRCOND {
+                if branch.is_some() || (inst.aux as usize) <= at {
+                    return None;
+                }
+                branch = Some(i);
+            }
+        }
+        if branch.is_none() && at + 1 != insts.len() {
             return None;
         }
-        // One flush, over every event the block has, with a summary.
-        if self.plan.at[..at].iter().any(Option::is_some) {
-            return None;
-        }
-        let (lo, hi) = self.plan.at[at]?;
-        if lo != 0 || hi as usize != self.plan.events.len() {
-            return None;
-        }
-        let Event::Head {
-            before,
-            after,
-            count,
-            ..
-        } = self.plan.events[0]
-        else {
-            return None;
+        // One flush with a summary over everything a round runs — or, with
+        // a branch, two: the one ahead of the branch, over everything up to
+        // it, and the exit's, over the taken side.
+        let head = |lo: u32| match self.plan.events.get(lo as usize) {
+            Some(&Event::Head {
+                before,
+                after,
+                count,
+                ..
+            }) => Some((u32::from(before) + u32::from(after), u32::from(count))),
+            _ => None,
         };
-        // Every boundary but the exit's begins a guest instruction.
-        Some((
+        let (lo, hi) = self.plan.at[at]?;
+        let (exit_ticks, exit_count) = head(lo)?;
+        let Some(br) = branch else {
+            if self.plan.at[..at].iter().any(Option::is_some)
+                || lo != 0
+                || hi as usize != self.plan.events.len()
+            {
+                return None;
+            }
+            // Every boundary but the exit's begins a guest instruction.
+            return Some(Link {
+                at,
+                ticks: exit_ticks,
+                insns: exit_count.saturating_sub(1),
+                cond: None,
+            });
+        };
+        if self.plan.at[..at]
+            .iter()
+            .enumerate()
+            .any(|(i, r)| r.is_some() != (i == br))
+        {
+            return None;
+        }
+        let (blo, bhi) = self.plan.at[br]?;
+        if blo != 0 || lo == 0 {
+            return None;
+        }
+        let (body_ticks, body_count) = head(0)?;
+        Some(Link {
             at,
-            u32::from(before) + u32::from(after),
-            u32::from(count).saturating_sub(1),
-        ))
+            ticks: body_ticks.checked_add(exit_ticks)?,
+            insns: (body_count + exit_count).saturating_sub(1),
+            cond: Some(CondLink {
+                br,
+                target: insts[br].aux as usize,
+                body: (blo, bhi),
+                exit_head: lo,
+            }),
+        })
     }
 
     /// The direct self-link, emitted ahead of the exit's flush: where the
@@ -1590,10 +1688,13 @@ impl<'a> Compiler<'a> {
     /// charges) and the chain's budget allows another, owe the round's run
     /// to the next flush and its step to the next chain step, store the exit
     /// boundary as the exit would, and jump back to this block's own chain
-    /// entry. Otherwise fall through into the exit as it always was.
-    fn link(&mut self, at: usize, ticks: u32, insns: u32) {
-        let ticks = i32::try_from(ticks).unwrap_or(i32::MAX);
-        let insns = i32::try_from(insns).unwrap_or(i32::MAX);
+    /// entry. Otherwise fall through into the exit as it always was — with,
+    /// for a conditional back edge, the flush the branch's own was moved to
+    /// ahead of the exit's.
+    fn link(&mut self, link: Link) {
+        let at = link.at;
+        let ticks = i32::try_from(link.ticks).unwrap_or(i32::MAX);
+        let insns = i32::try_from(link.insns).unwrap_or(i32::MAX);
         let mut slow = Vec::new();
         self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::LINK_ROOM);
         // Not asked yet in this entry: ask. A call where the exit's flush is
@@ -1627,13 +1728,38 @@ impl<'a> Compiler<'a> {
             self.asm.bind(f);
         }
         // Not taken: the rounds that were are the host's before this one,
-        // which the flush that follows hands over.
+        // which the flushes that follow hand over.
+        self.hand_over(link);
+        if let Some(cond) = link.cond {
+            self.flush(cond.body.0, cond.body.1);
+        }
+    }
+
+    /// Hand the host the rounds a self-link owes it, if any: ahead of the
+    /// first flush on every way out of the loop.
+    fn hand_over(&mut self, link: Link) {
         self.asm.alu_mi(Alu::Cmp, Reg::Rbx, off::OWED, 0);
         let none = self.asm.jcc(Cc::E);
         self.ctx_to_rdi();
-        self.asm.mov_ri(Reg::Rsi, 0);
+        let second = link.cond.map_or(0, |c| c.exit_head);
+        self.asm.mov_ri32(Reg::Rsi, second);
         self.call(vt::HAND_OVER);
         self.asm.bind(none);
+    }
+
+    /// Where a conditional back edge's branch lands when it does not go
+    /// round: the rounds owed handed over, the flush that was the branch's
+    /// own, and on to the instruction it targets — past that one's flush,
+    /// as every branch lands.
+    fn fall_pad(&mut self, link: Link, fixup: Fixup) {
+        let Some(cond) = link.cond else {
+            return;
+        };
+        self.asm.bind(fixup);
+        self.hand_over(link);
+        self.flush(cond.body.0, cond.body.1);
+        let f = self.asm.jmp();
+        self.branches.push((f, cond.target));
     }
 
     /// Leave the block with `code` in `rax`.
@@ -2505,7 +2631,11 @@ impl<'a> Compiler<'a> {
             }
         };
         let f = self.asm.jcc(cc);
-        self.branches.push((f, target));
+        if self.link.and_then(|l| l.cond).is_some_and(|c| c.br == at) {
+            self.fall = Some(f);
+        } else {
+            self.branches.push((f, target));
+        }
         Ok(())
     }
 

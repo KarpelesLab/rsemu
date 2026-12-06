@@ -507,7 +507,8 @@ pub struct Vtable {
     /// [`FastMem::link_room`], stored in [`Ctx::link_room`] and returned.
     pub link: unsafe extern "sysv64" fn(*mut c_void) -> u64,
     /// Hand the host the runs [`Ctx::owed`] counts, the second argument
-    /// naming the summary of the flush they are rounds of.
+    /// naming the summary of a conditional back edge's exit flush, or zero
+    /// where a round is the one flush summarised at event zero.
     pub hand_over: unsafe extern "sysv64" fn(*mut c_void, u64),
 }
 
@@ -739,26 +740,57 @@ unsafe extern "sysv64" fn flush_thunk<H: IrHost + FastMem>(
 /// order — the stretches `flush_thunk` would have made at each round's
 /// exit, and the same ones, because nothing reached the host in between.
 ///
-/// Called by the block itself, ahead of the flush at its `goto_tb` when the
-/// link is not taken — a block compiled with a link has that one flush and
-/// no other call, so nothing else could reach the host first — and `lo` is
-/// that flush's summary: `compile` emits a link only for a range with one.
-/// [`FastMem::link_room`] answered for every round's headroom ahead of
-/// time.
-unsafe extern "sysv64" fn hand_over_thunk<H: IrHost + FastMem>(raw: *mut c_void, lo: u64) {
+/// Called by the block itself on every way out of the loop, ahead of the
+/// first flush there — the one at its `goto_tb` when the link is not taken,
+/// or, for a conditional back edge, also the one the branch lands on when
+/// it does not go round. A block compiled with a link has no other call
+/// ahead of those, so nothing else could reach the host first. Every
+/// round's first flush is summarised at event zero (`compile` emits a link
+/// only for ranges with summaries); `second` is the exit's summary of a
+/// conditional back edge, whose rounds made two flushes, and zero
+/// otherwise. [`FastMem::link_room`] answered for every round's headroom
+/// ahead of time.
+unsafe extern "sysv64" fn hand_over_thunk<H: IrHost + FastMem>(raw: *mut c_void, second: u64) {
     // SAFETY: as `flush_thunk`: `raw` is the live context, `c.block` and
     // `c.events` the block and event table it is running.
     unsafe {
         let c = ctx(raw);
         let block = &*c.block;
         let all = core::slice::from_raw_parts(c.events, c.event_count as usize);
-        hand_over::<H>(c, block, all, lo);
+        hand_over::<H>(c, block, all, second);
     }
 }
 
-/// [`hand_over_thunk`]'s body.
-fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], lo: u64) {
+/// [`hand_over_thunk`]'s body. `second` is where the summary of a
+/// conditional back edge's exit is, or zero for a loop whose one flush is
+/// at `lo`: each round then made two flushes, the branch's over the body
+/// and the exit's over the taken side, and is handed over as both.
+fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], second: u64) {
     let owed = core::mem::take(&mut c.owed);
+    let Some(body) = summarised(block, all, 0) else {
+        return;
+    };
+    let exit = if second == 0 {
+        None
+    } else {
+        match summarised(block, all, second) {
+            Some(exit) => Some(exit),
+            None => return,
+        }
+    };
+    // SAFETY: `c.host` is the `&mut H` the run was entered with, live for
+    // the whole call and borrowed by nothing else while a thunk runs.
+    let host = unsafe { host_of::<H>(c) };
+    for _ in 0..owed {
+        host.stretch(&body);
+        if let Some(exit) = &exit {
+            host.stretch(exit);
+        }
+    }
+}
+
+/// The run the summary at `lo` describes, as `flush_thunk` hands it over.
+fn summarised<'b>(block: &'b Block, all: &[Event], lo: u64) -> Option<Stretch<'b>> {
     let Some(&Event::Head {
         before,
         after,
@@ -767,30 +799,23 @@ fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], lo:
         ..
     }) = all.get(lo as usize)
     else {
-        return;
+        return None;
     };
-    let Some(head) = block.marks().get(..=last as usize) else {
-        return;
-    };
+    let head = block.marks().get(..=last as usize)?;
     let [.., mark] = head else {
-        return;
+        return None;
     };
     let earlier = match head {
         [.., earlier, _] if count > 1 => Some(earlier),
         _ => None,
     };
-    // SAFETY: `c.host` is the `&mut H` the run was entered with, live for
-    // the whole call and borrowed by nothing else while a thunk runs.
-    let host = unsafe { host_of::<H>(c) };
-    for _ in 0..owed {
-        host.stretch(&Stretch {
-            before: u64::from(before),
-            prev: earlier,
-            last: mark,
-            after: u64::from(after),
-            count: u64::from(count),
-        });
-    }
+    Some(Stretch {
+        before: u64::from(before),
+        prev: earlier,
+        last: mark,
+        after: u64::from(after),
+        count: u64::from(count),
+    })
 }
 
 /// Ask how far a block may go round through its direct self-link: the
