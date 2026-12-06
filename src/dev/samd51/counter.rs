@@ -170,7 +170,11 @@ mod tests {
 
     #[test]
     fn a_single_slope_wraps_after_top() {
-        let s = Slope { top: 9, max: 0xffff, dual: false };
+        let s = Slope {
+            top: 9,
+            max: 0xffff,
+            dual: false,
+        };
         assert_eq!(s.edge(0, false), 10);
         assert_eq!(s.dist(0, false, 4), Some(4));
         assert_eq!(s.dist(5, false, 4), None, "past it: after the wrap");
@@ -184,7 +188,11 @@ mod tests {
 
     #[test]
     fn a_dual_slope_turns_at_both_ends() {
-        let s = Slope { top: 10, max: 0xffff, dual: true };
+        let s = Slope {
+            top: 10,
+            max: 0xffff,
+            dual: true,
+        };
         assert_eq!(s.edge(4, false), 6);
         assert_eq!(s.go(4, false, 6), (10, true, Edge::Top));
         assert_eq!(s.dist(10, true, 3), Some(7));

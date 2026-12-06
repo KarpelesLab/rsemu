@@ -24,7 +24,7 @@
 //! # Counting (§49.6.2.4)
 //!
 //! Single slope — `NFRQ`, `MFRQ`, `NPWM` — counts as the TC does (see
-//! [`counter`](super::counter)): from zero to `TOP` — `PER`, or `CC0` in
+//! `counter.rs`): from zero to `TOP` — `PER`, or `CC0` in
 //! `MFRQ` — and round with `OVF`, down with `DIR`. Dual slope — `DSCRITICAL`,
 //! `DSBOTTOM`, `DSBOTH`, `DSTOP` — counts from ZERO up to `PER` and back down,
 //! `CTRLB.DIR` following the ramp; `OVF` rises at ZERO, at TOP or at both as

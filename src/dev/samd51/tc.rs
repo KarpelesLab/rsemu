@@ -19,7 +19,7 @@
 //! channel a `samd51.clocks` re-rates), divided by `PRESCALER` (1, 2, 4, 8,
 //! 16, 64, 256 or 1024). Counting up it goes from zero to `TOP` and, at the
 //! next count, back to zero with `INTFLAG.OVF`; counting down (`DIR`) from
-//! `TOP` to zero and back to `TOP`, likewise ([`counter`](super::counter)
+//! `TOP` to zero and back to `TOP`, likewise (`counter.rs`
 //! is the arithmetic, shared with the TCC). `TOP` is `CC0` in the match
 //! modes (`MFRQ`, `MPWM`), `PER` in 8-bit mode, and the counter's maximum
 //! otherwise. `MCx` is set whenever the counter reaches `CCx`. With

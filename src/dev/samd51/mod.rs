@@ -93,8 +93,8 @@ macro_rules! glue {
     };
 }
 
-pub mod periph;
 mod counter;
+pub mod periph;
 
 /// Declare the class modules and the three aggregators over them. One name
 /// per line, so that two changes adding a block each touch different lines.

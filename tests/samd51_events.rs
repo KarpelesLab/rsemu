@@ -112,7 +112,10 @@ fn image(program: &[u8]) -> Vec<u8> {
 /// `RSEMU_V7M_ENGINE` picks the core's engine, as in `samd51_board.rs`.
 fn engine_from_env(options: &mut rsemu::machine::BuildOptions) {
     if let Ok(engine) = std::env::var("RSEMU_V7M_ENGINE") {
-        options.resolve.params.push((String::from("engine"), engine));
+        options
+            .resolve
+            .params
+            .push((String::from("engine"), engine));
     }
 }
 
@@ -127,7 +130,8 @@ fn boot(firmware: Vec<u8>) -> Machine {
 }
 
 fn run_us(m: &mut Machine, us: u64) {
-    m.run_for(GlobalTime::from_nanos(us * 1000)).expect("it runs");
+    m.run_for(GlobalTime::from_nanos(us * 1000))
+        .expect("it runs");
 }
 
 fn peek(m: &Machine, addr: u64) -> u64 {
@@ -174,7 +178,11 @@ fn a_tc_overflow_toggles_a_pin_by_the_ports_event_action() {
         last = now;
     }
     assert_eq!(toggles, 10, "one toggle a millisecond");
-    assert_eq!(peek(&m, EVSYS_CHINTFLAG1) >> 16 & 0x2, 0x2, "CHINTFLAG1.EVD");
+    assert_eq!(
+        peek(&m, EVSYS_CHINTFLAG1) >> 16 & 0x2,
+        0x2,
+        "CHINTFLAG1.EVD"
+    );
 }
 
 #[test]
@@ -207,5 +215,9 @@ fn a_snapshot_restores_the_event_routing() {
     run_us(&mut b, 60_000);
     assert_eq!(peek(&a, TC0_COUNT), peek(&b, TC0_COUNT));
     assert_eq!(peek(&a, PORT_OUT), peek(&b, PORT_OUT));
-    assert_eq!(a.state_hash().expect("a hash"), b.state_hash().expect("a hash"), "and runs on alike");
+    assert_eq!(
+        a.state_hash().expect("a hash"),
+        b.state_hash().expect("a hash"),
+        "and runs on alike"
+    );
 }
