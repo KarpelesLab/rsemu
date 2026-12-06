@@ -2129,8 +2129,11 @@ dev-keypad-matrix = []
 # H7 family rather than the F4's SDIO precisely because of that: the F4 has no
 # internal DMA and needs a DMA2 controller nothing in this tree models yet.
 # Drives an `irq` output from STAR & MASKR. Needs `dev-sd-card` to have
-# anything to talk to. Written from ST's RM0433. `no_std + alloc`, no `unsafe`,
-# no dependencies.
+# anything to talk to. `variant = "u5"` is the STM32U5's SDMMC (RM0456 §31):
+# the same block with the internal DMA in single-buffer or linked-list mode
+# (IDMABASER, IDMALAR, IDMABAR, a 12-bit IDMABNDT) and its bus attributes from
+# GTZC1's TZSC. Written from ST's RM0433 and RM0456. `no_std + alloc`, no
+# `unsafe`, no dependencies.
 dev-stm32-sdmmc = ["dev-sd-card"]
 
 # The STM32 **SDIO** host controller (src/dev/stm32/sdio.rs): the *other* SD

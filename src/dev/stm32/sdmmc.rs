@@ -125,6 +125,33 @@
 //!   tested and left as it is; a driver following the manual uses `CMDTRANS`
 //!   and never meets the difference.
 //!
+//! # The STM32U5's SDMMC: `variant = "u5"`
+//!
+//! RM0456 §31 is this IP one revision on, and everything above holds except
+//! the internal DMA, which trades the double buffer for a **linked list**
+//! (§31.5.6, §31.10.15–§31.10.19):
+//!
+//! * `IDMACTRLR.IDMABMODE` selects single-buffer (one run at `IDMABASER`,
+//!   `0x58`) or linked-list mode; there is no `IDMABACT` and no second base,
+//!   so `0x5c` is reserved.
+//! * `IDMABSIZER.IDMABNDT` is twelve bits, 16:5: up to 64 KiB a buffer.
+//! * `IDMALAR` (`0x64`) holds `ULA`, `ULS`, `ABR` and the item offset
+//!   `IDMALA`; `IDMABAR` (`0x68`) the list's base. When a buffer is used up
+//!   and `ULA` is set, `IDMABTC` rises and, with data left, the next item is
+//!   loaded from `IDMABAR + IDMALA`: its `IDMALAR`, its `IDMABASER` and —
+//!   when the current item's `ULS` is set — its `IDMABSIZER`, the full and
+//!   compacted structures of Figure 201 (whose word order ST's
+//!   `SDMMC_DMALinkNodeTypeDef` confirms). A loaded item with `ABR` clear, a
+//!   list that ends with data left, or an item the bus refuses is `IDMATE`,
+//!   and the transfer stops.
+//! * Not TrustZone-aware, the IDMA takes the security and privilege of its
+//!   accesses from GTZC1's TZSC (`src/dev/stm32/master.rs`), so on a
+//!   `TZEN = 1` part its `SECCFGR3`/`PRIVCFGR3` bit is what lets it into
+//!   Secure SRAM.
+//!
+//! The H7 chunk's snapshot encoding is unchanged; a U5's appends `IDMALAR`
+//! and `IDMABAR`.
+//!
 //! # Sources
 //!
 //! * **ST, RM0433**, *STM32H742, STM32H743/753 and STM32H750 Value line
@@ -134,6 +161,8 @@
 //! * **ST, RM0432** Rev 9, the L4+ reference manual, §54: the same IP as the
 //!   L4S5 carries it. `CMDR` (§54.10.4) and `DLENR` (§54.10.8) agree with the
 //!   H7's word for word.
+//! * **ST, RM0456** Rev 7, the STM32U5 reference manual, §31: the U5's
+//!   register map and its linked-list IDMA.
 //! * The SD Association's *Physical Layer Simplified Specification* for what
 //!   the other end of the link does — but only through
 //!   [`crate::dev::sd`], never here.
@@ -148,6 +177,7 @@ use alloc::sync::{Arc, Weak};
 use core::fmt;
 
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{Export, ExportId};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{
@@ -160,6 +190,7 @@ use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::sd::card::{Data, Reply, SdCard};
 use crate::dev::sd::slots::{self, Slot};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
+use crate::dev::stm32::master::{MasterAttrs, TZSC_MASTER};
 use crate::machine::realize::{BindCtx, Instance};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
@@ -197,6 +228,45 @@ pub const REGISTER_RANK: LockRank = LockRank::new(0x4d00);
 /// call that drives it.
 const CELL_RANK: LockRank = LockRank::new(0x4f00);
 
+/// Whose instance of the IP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Variant {
+    /// The H7's (RM0433 §55) and the L4+'s (RM0432 §54): the internal DMA
+    /// in single- or double-buffer mode, `IDMABASE0R`/`IDMABASE1R`. The
+    /// default.
+    #[default]
+    H7,
+    /// The STM32U5's (RM0456 §31): the internal DMA in single-buffer or
+    /// **linked-list** mode, `IDMABASER`, `IDMALAR`, `IDMABAR`, a 12-bit
+    /// `IDMABNDT`. See the module documentation.
+    U5,
+}
+
+impl Variant {
+    /// Every spelling a machine file may write.
+    pub const NAMES: &'static [&'static str] = &["h7", "u5"];
+
+    /// The spelling a machine file writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Variant::H7 => "h7",
+            Variant::U5 => "u5",
+        }
+    }
+
+    /// The variant a machine file names, or `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Variant> {
+        match name {
+            "h7" => Some(Variant::H7),
+            "u5" => Some(Variant::U5),
+            _ => None,
+        }
+    }
+}
+
 /// The pin names a machine description wires.
 pub mod pin {
     /// The interrupt request the NVIC sees: `STA & MASK` reduced to a level.
@@ -226,6 +296,10 @@ const R_IDMACTRLR: u64 = 0x50;
 const R_IDMABSIZER: u64 = 0x54;
 const R_IDMABASE0R: u64 = 0x58;
 const R_IDMABASE1R: u64 = 0x5c;
+/// `variant = "u5"`: the linked-list item offset (RM0456 §31.10.18).
+const R_IDMALAR: u64 = 0x64;
+/// `variant = "u5"`: the linked-list base (RM0456 §31.10.19).
+const R_IDMABAR: u64 = 0x68;
 const R_FIFOR: u64 = 0x80;
 const R_FIFOR_END: u64 = R_FIFOR + (FIFO_WORDS as u64) * 4;
 
@@ -446,6 +520,18 @@ const IDMA_WRITABLE: u32 = IDMA_EN | IDMA_BMODE;
 /// `IDMABSIZER` bits 12:5, the buffer size in units of eight double words.
 const IDMABSIZE_SHIFT: u32 = 5;
 const IDMABSIZE_MASK: u32 = 0xff;
+/// `variant = "u5"`: `IDMABNDT` is twelve bits, 16:5 (RM0456 §31.10.16).
+const IDMABSIZE_MASK_U5: u32 = 0xfff;
+/// `IDMALAR.ULA`: load the next linked-list item when this buffer is done.
+const IDMALAR_ULA: u32 = 1 << 31;
+/// `IDMALAR.ULS`: the next item carries an `IDMABSIZER` word.
+const IDMALAR_ULS: u32 = 1 << 30;
+/// `IDMALAR.ABR`: a loaded item's buffer is ready.
+const IDMALAR_ABR: u32 = 1 << 29;
+/// `IDMALAR.IDMALA[13:0]`, the word-aligned offset of the next item.
+const IDMALAR_LA: u32 = 0xfffc;
+/// Everything `IDMALAR` keeps.
+const IDMALAR_MASK: u32 = IDMALAR_ULA | IDMALAR_ULS | IDMALAR_ABR | IDMALAR_LA;
 /// How many bytes one unit of `IDMABNDT` is: eight 32-bit transfers.
 const IDMABSIZE_UNIT: u32 = 32;
 
@@ -494,6 +580,10 @@ struct Regs {
     idmactrl: u32,
     idmabsize: u32,
     idmabase: [u32; 2],
+    /// `variant = "u5"`: `IDMALAR`.
+    idmalar: u32,
+    /// `variant = "u5"`: `IDMABAR`.
+    idmabar: u32,
     /// The latched half of `STA`. The FIFO level bits are computed.
     sta: u32,
     mask: u32,
@@ -519,6 +609,8 @@ impl Regs {
             idmactrl: 0,
             idmabsize: 0,
             idmabase: [0; 2],
+            idmalar: 0,
+            idmabar: 0,
             sta: 0,
             mask: 0,
             fifo: VecDeque::with_capacity(FIFO_WORDS),
@@ -612,6 +704,12 @@ struct Shared {
     /// deliver them. Wiring rather than chip state, so it sits beside `regs`
     /// and not in it.
     gate: ClockGate,
+    /// Which IP this is.
+    variant: Variant,
+    /// `variant = "u5"`: the security and privilege GTZC1's TZSC gives the
+    /// internal DMA's accesses (`src/dev/stm32/master.rs`). Derived, never
+    /// saved.
+    master: Arc<MasterAttrs>,
 }
 
 impl fmt::Debug for Shared {
@@ -631,17 +729,30 @@ impl Sdmmc {
     pub fn new(props: &Props) -> Result<Sdmmc> {
         let mut r = props.reader();
         let slot_name = r.or_str("slot", crate::dev::sd::DEFAULT_SLOT)?.to_string();
+        let variant_name = r.or_str("variant", "h7")?.to_string();
         r.finish()?;
+        let variant = Variant::from_name(&variant_name).ok_or_else(|| {
+            Error::Property(alloc::format!(
+                "`variant` is `{variant_name}`; it must be one of {:?}",
+                Variant::NAMES
+            ))
+        })?;
         // Acquiring the socket is allocation, not an outward action: the card
         // may not have been constructed yet, and whichever end runs first
         // creates the rendezvous (`core::hosts`).
         let slot = slots::attach(props, &slot_name)?;
-        Ok(Sdmmc::with_slot(slot, slot_name))
+        Ok(Sdmmc::with_variant(slot, slot_name, variant))
     }
 
-    /// Build a controller around a socket that already exists.
+    /// Build a controller around a socket that already exists: the H7's.
     #[must_use]
     pub fn with_slot(slot: Arc<Slot>, slot_name: String) -> Sdmmc {
+        Sdmmc::with_variant(slot, slot_name, Variant::H7)
+    }
+
+    /// Build a controller of `variant` around a socket that already exists.
+    #[must_use]
+    pub fn with_variant(slot: Arc<Slot>, slot_name: String, variant: Variant) -> Sdmmc {
         let shared = Arc::new(Shared {
             regs: Mutex::with_rank(REGISTER_RANK, Regs::reset()),
             slot,
@@ -650,6 +761,8 @@ impl Sdmmc {
             bus: Mutex::with_rank(CELL_RANK, None),
             requester: Mutex::with_rank(CELL_RANK, RequesterId::ANONYMOUS),
             gate: ClockGate::new(),
+            variant,
+            master: Arc::new(MasterAttrs::new()),
         });
         let port = Arc::new(Port {
             shared: Arc::clone(&shared),
@@ -660,6 +773,12 @@ impl Sdmmc {
             port as Arc<dyn MemOps>,
         ));
         Sdmmc { shared, region }
+    }
+
+    /// Which IP this is.
+    #[must_use]
+    pub fn variant(&self) -> Variant {
+        self.shared.variant
     }
 
     /// The socket this controller is wired to.
@@ -974,11 +1093,17 @@ impl Shared {
             regs.sta |= STA_IDMATE;
             return;
         };
-        let attrs = MemAttrs {
+        let mut attrs = MemAttrs {
             requester: *self.requester.lock(),
             privileged: true,
             ..MemAttrs::DEFAULT
         };
+        if self.variant == Variant::U5 {
+            // Not TrustZone-aware: the TZSC decides (`master.rs`).
+            attrs = self.master.apply(attrs);
+            self.run_idma_u5(regs, card, &space, attrs);
+            return;
+        }
         let double = regs.idmactrl & IDMA_BMODE != 0;
         let buffer_bytes = ((regs.idmabsize >> IDMABSIZE_SHIFT) & IDMABSIZE_MASK) * IDMABSIZE_UNIT;
         // In double-buffer mode the transfer alternates between the two bases
@@ -1041,6 +1166,117 @@ impl Shared {
         }
     }
 
+    /// The U5's internal DMA: one buffer at `IDMABASER`, or a linked list of
+    /// them (RM0456 §31.5.6).
+    ///
+    /// In linked-list mode each buffer is `IDMABNDT × 32` bytes. When one is
+    /// used up and `IDMALAR.ULA` is set, `IDMABTC` is raised and — if data
+    /// remain — the next item is loaded from `IDMABAR + IDMALA`: the new
+    /// `IDMALAR`, the new `IDMABASER` and, when the *current* item's `ULS` is
+    /// set, the new `IDMABSIZER` (Figure 201's full and compacted
+    /// structures). A loaded item whose `ABR` is clear, a list that ends
+    /// (`ULA = 0`) with data left, or an item the bus refuses is an IDMA
+    /// transfer error, and the transfer stops. The registers are left
+    /// holding the last item loaded, as the silicon's are.
+    fn run_idma_u5(&self, regs: &mut Regs, card: &SdCard, space: &AddressSpace, attrs: MemAttrs) {
+        let Some(dpsm) = regs.dpsm else { return };
+        let linked = regs.idmactrl & IDMA_BMODE != 0;
+        let buffer_of = |regs: &Regs| {
+            ((regs.idmabsize >> IDMABSIZE_SHIFT) & IDMABSIZE_MASK_U5) * IDMABSIZE_UNIT
+        };
+        let mut buffer_bytes = buffer_of(regs);
+        if linked && buffer_bytes == 0 {
+            Self::finish(regs);
+            regs.sta |= STA_IDMATE;
+            return;
+        }
+        let mut at = regs.idmabase[0];
+        let mut in_buffer = 0u32;
+        let chunk = dpsm.block.min(dpsm.left).max(1) as usize;
+        let mut buf = alloc::vec![0u8; chunk];
+
+        while regs.dpsm.is_some_and(|d| d.left > 0) {
+            let dpsm = regs.dpsm.expect("still running");
+            let mut run = (dpsm.left as usize).min(chunk);
+            if linked {
+                run = run.min((buffer_bytes - in_buffer) as usize);
+            }
+            let slice = &mut buf[..run];
+            let (card_ok, space_ok) = if dpsm.to_host {
+                let card_ok = card.read_data(slice) != Data::Ended;
+                let space_ok = !card_ok || space.write_bytes(u64::from(at), slice, attrs).is_ok();
+                (card_ok, space_ok)
+            } else {
+                let space_ok = space.read_bytes(u64::from(at), slice, attrs).is_ok();
+                let card_ok = !space_ok || card.write_data(slice) != Data::Ended;
+                (card_ok, space_ok)
+            };
+            if !card_ok {
+                Self::stalled(regs);
+                break;
+            }
+            if !space_ok {
+                Self::finish(regs);
+                regs.sta |= STA_IDMATE;
+                break;
+            }
+            at = at.wrapping_add(run as u32);
+            in_buffer += run as u32;
+            Self::advance(regs, run as u32);
+            if !linked || in_buffer < buffer_bytes {
+                continue;
+            }
+            // This buffer is used up.
+            let running = regs.dpsm.is_some();
+            if regs.idmalar & IDMALAR_ULA == 0 {
+                if running {
+                    // "the linked list ends with ULA = 0 ... and not all SDMMC
+                    // data according DATALENGTH has been transfered": stop.
+                    Self::finish(regs);
+                    regs.sta |= STA_IDMATE;
+                }
+                break;
+            }
+            regs.sta |= STA_IDMABTC;
+            if !running {
+                break;
+            }
+            let item = u64::from(regs.idmabar.wrapping_add(regs.idmalar & IDMALAR_LA));
+            let words = if regs.idmalar & IDMALAR_ULS != 0 {
+                3
+            } else {
+                2
+            };
+            let mut raw = [0u8; 12];
+            if space
+                .read_bytes(item, &mut raw[..words * 4], attrs)
+                .is_err()
+            {
+                Self::finish(regs);
+                regs.sta |= STA_IDMATE;
+                break;
+            }
+            let word = |i: usize| {
+                u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]])
+            };
+            regs.idmalar = word(0) & IDMALAR_MASK;
+            regs.idmabase[0] = word(1) & !0x3;
+            if words == 3 {
+                regs.idmabsize = word(2) & (IDMABSIZE_MASK_U5 << IDMABSIZE_SHIFT);
+            }
+            buffer_bytes = buffer_of(regs);
+            if regs.idmalar & IDMALAR_ABR == 0 || buffer_bytes == 0 {
+                // "When ABR indicates that the new linked list buffer is not
+                // ready, an IDMA transfer error is generated."
+                Self::finish(regs);
+                regs.sta |= STA_IDMATE;
+                break;
+            }
+            at = regs.idmabase[0];
+            in_buffer = 0;
+        }
+    }
+
     // -- the register block ------------------------------------------------
 
     fn read_register(&self, offset: u64, debug: bool) -> u32 {
@@ -1069,7 +1305,9 @@ impl Shared {
             R_IDMACTRLR => regs.idmactrl,
             R_IDMABSIZER => regs.idmabsize,
             R_IDMABASE0R => regs.idmabase[0],
-            R_IDMABASE1R => regs.idmabase[1],
+            R_IDMABASE1R if self.variant == Variant::H7 => regs.idmabase[1],
+            R_IDMALAR if self.variant == Variant::U5 => regs.idmalar,
+            R_IDMABAR if self.variant == Variant::U5 => regs.idmabar,
             // Reserved. Zero, which is what this part answers — and the whole
             // register file is otherwise decoded, so a hole here is a hole in
             // the manual rather than a hole in the model.
@@ -1168,9 +1406,17 @@ impl Shared {
             R_IDMACTRLR => {
                 regs.idmactrl = (regs.idmactrl & IDMA_BACT) | (value & IDMA_WRITABLE);
             }
-            R_IDMABSIZER => regs.idmabsize = value & (IDMABSIZE_MASK << IDMABSIZE_SHIFT),
+            R_IDMABSIZER => {
+                let field = match self.variant {
+                    Variant::H7 => IDMABSIZE_MASK,
+                    Variant::U5 => IDMABSIZE_MASK_U5,
+                };
+                regs.idmabsize = value & (field << IDMABSIZE_SHIFT);
+            }
             R_IDMABASE0R => regs.idmabase[0] = value & !0x3,
-            R_IDMABASE1R => regs.idmabase[1] = value & !0x3,
+            R_IDMABASE1R if self.variant == Variant::H7 => regs.idmabase[1] = value & !0x3,
+            R_IDMALAR if self.variant == Variant::U5 => regs.idmalar = value & IDMALAR_MASK,
+            R_IDMABAR if self.variant == Variant::U5 => regs.idmabar = value & !0x3,
             // RESPCMDR, RESPnR, DCNTR and STAR are read-only; reserved words
             // swallow the write. Neither is an error on this bus.
             _ => {}
@@ -1328,6 +1574,12 @@ impl Device for Sdmmc {
                 w.write_u32(d.block_left)?;
             }
         }
+        // The U5's two linked-list registers follow, and only on a U5: the
+        // H7's chunk stays the encoding it always was.
+        if self.shared.variant == Variant::U5 {
+            w.write_u32(regs.idmalar)?;
+            w.write_u32(regs.idmabar)?;
+        }
         Ok(())
     }
 
@@ -1382,6 +1634,10 @@ impl Device for Sdmmc {
         } else {
             None
         };
+        if self.shared.variant == Variant::U5 {
+            regs.idmalar = r.read_u32()? & IDMALAR_MASK;
+            regs.idmabar = r.read_u32()? & !0x3;
+        }
         *self.shared.regs.lock() = regs;
         self.shared.refresh_irq();
         Ok(())
@@ -1412,6 +1668,12 @@ impl Device for Sdmmc {
         gate::sink(&self.shared, port, sources)
     }
 
+    fn export(&self, which: ExportId) -> Option<Export> {
+        // Only the U5's controller sits behind a TZSC.
+        (which == TZSC_MASTER && self.shared.variant == Variant::U5)
+            .then(|| Export::Opaque(Arc::clone(&self.shared.master) as _))
+    }
+
     fn announce(&self, _port: &str) {
         self.shared.refresh_irq();
     }
@@ -1438,13 +1700,22 @@ impl Instance for Sdmmc {
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "the STM32H7 SDMMC host controller: the register block, the FIFO and the internal DMA",
-    properties: &[PropertySpec {
-        name: "slot",
-        kind: ValueKind::Str,
-        required: false,
-        summary: "the named card slot this controller drives (default `sd0`)",
-    }],
+    summary: "the STM32H7/U5 SDMMC host controller: the register block, the FIFO and the internal \
+              DMA",
+    properties: &[
+        PropertySpec {
+            name: "slot",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the named card slot this controller drives (default `sd0`)",
+        },
+        PropertySpec {
+            name: "variant",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "`h7` (default: double-buffered IDMA) or `u5` (linked-list IDMA, RM0456 §31)",
+        },
+    ],
     construct: |props| Ok(Box::new(Sdmmc::new(props)?)),
 };
 
@@ -1471,6 +1742,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schema() -> ClassSchema {
     let schema = ClassSchema::new(CLASS_NAME)
         .prop(PropSchema::new("slot", ValueKind::Str))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(Variant::NAMES))
         .port(pin::IRQ, PortDir::Out)
         .region("")
         .region("regs");

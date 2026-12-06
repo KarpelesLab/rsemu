@@ -1288,3 +1288,193 @@ fn the_controller_does_not_keep_the_space_it_masters_alive() {
         "an IDMA with no space must raise IDMATE rather than pretend it moved data"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `variant = "u5"`: the linked-list IDMA (RM0456 §31.5.6)
+// ---------------------------------------------------------------------------
+
+/// A U5 controller, a card in its socket, and an address space with RAM in it.
+fn rig_u5() -> Rig {
+    let card = card_of(8 * 1024 * 1024, true);
+    let slot = Arc::new(Slot::new());
+    slot.insert(Arc::clone(&card)).expect("an empty socket");
+    let dev = Sdmmc::with_variant(slot, "sd0".to_string(), Variant::U5);
+    let space = Arc::new(AddressSpace::new("mem", 32).with_unassigned(UnassignedPolicy::FAULT));
+    let ram = Arc::new(crate::core::space::RamStore::new(RAM_BYTES));
+    space
+        .topology()
+        .map(Arc::new(Region::ram("ram", ram)), RAM_BASE)
+        .expect("ram maps");
+    dev.attach_bus(&space, RequesterId::ANONYMOUS);
+    Rig { dev, card, space }
+}
+
+fn ram_word(space: &AddressSpace, addr: u64, value: u32) {
+    ram_write(space, addr, &value.to_le_bytes());
+}
+
+#[test]
+fn the_u5_register_map_has_the_linked_list_registers_and_no_second_base() {
+    let rig = rig_u5();
+    assert_eq!(rig.dev.variant(), Variant::U5);
+    poke(&rig.dev, R_IDMABSIZER, 0xffff_ffff);
+    assert_eq!(
+        peek(&rig.dev, R_IDMABSIZER),
+        0xfff << 5,
+        "IDMABNDT is 12 bits"
+    );
+    poke(&rig.dev, R_IDMALAR, 0xffff_ffff);
+    assert_eq!(peek(&rig.dev, R_IDMALAR), 0xe000_fffc);
+    poke(&rig.dev, R_IDMABAR, 0x2000_0103);
+    assert_eq!(peek(&rig.dev, R_IDMABAR), 0x2000_0100);
+    poke(&rig.dev, R_IDMABASE1R, 0x2000_0000);
+    assert_eq!(peek(&rig.dev, R_IDMABASE1R), 0, "0x5C is reserved on a U5");
+    // And an H7 has neither linked-list register.
+    let h7 = super::tests::rig();
+    poke(&h7.dev, R_IDMALAR, 0xffff_ffff);
+    assert_eq!(peek(&h7.dev, R_IDMALAR), 0);
+}
+
+#[test]
+fn single_buffer_mode_on_a_u5_is_one_run_at_idmabaser() {
+    let rig = rig_u5();
+    let want = pattern(0x11);
+    rig.card.write_media(5 * BLOCK, &want).expect("inside");
+    bring_up(&rig.dev);
+    poke(&rig.dev, R_IDMABASE0R, (RAM_BASE + 0x200) as u32);
+    poke(&rig.dev, R_IDMACTRLR, IDMA_EN);
+    arm_data(&rig.dev, BLOCK as u32, true);
+    command(&rig.dev, 17, 5, WAITRESP_SHORT);
+    let sta = peek(&rig.dev, R_STAR);
+    assert_ne!(sta & STA_DATAEND, 0);
+    assert_eq!(sta & (STA_IDMATE | STA_IDMABTC), 0);
+    assert_eq!(ram_read(&rig.space, RAM_BASE + 0x200, BLOCK as usize), want);
+}
+
+#[test]
+fn a_linked_list_scatters_a_read_across_its_buffers() {
+    let rig = rig_u5();
+    for block in 0..3u64 {
+        rig.card
+            .write_media(block * BLOCK, &pattern(0x60 + block as u8))
+            .expect("inside");
+    }
+    bring_up(&rig.dev);
+    // The list lives at RAM_BASE + 0x100. Item 1 is a full one (its
+    // predecessor's ULS is set) giving a 1 KiB buffer at +0x4000; item 2 a
+    // compacted one, keeping that size, at +0x8000 and the last (ULA = 0).
+    let list = RAM_BASE + 0x100;
+    let ula_uls_abr = IDMALAR_ULA | IDMALAR_ULS | IDMALAR_ABR;
+    ram_word(&rig.space, list, IDMALAR_ULA | IDMALAR_ABR | 0x20);
+    ram_word(&rig.space, list + 4, (RAM_BASE + 0x4000) as u32);
+    ram_word(&rig.space, list + 8, 32 << IDMABSIZE_SHIFT);
+    ram_word(&rig.space, list + 0x20, IDMALAR_ABR);
+    ram_word(&rig.space, list + 0x24, (RAM_BASE + 0x8000) as u32);
+
+    // The first item is the registers: 512 bytes at +0x1000.
+    poke(&rig.dev, R_IDMABAR, list as u32);
+    poke(&rig.dev, R_IDMALAR, ula_uls_abr);
+    poke(&rig.dev, R_IDMABASE0R, (RAM_BASE + 0x1000) as u32);
+    poke(&rig.dev, R_IDMABSIZER, 16 << IDMABSIZE_SHIFT);
+    poke(&rig.dev, R_IDMACTRLR, IDMA_EN | IDMA_BMODE);
+    // Three blocks: one fills the first buffer, two the second (1 KiB); the
+    // third buffer is never reached.
+    arm_data(&rig.dev, 3 * BLOCK as u32, true);
+    command(&rig.dev, 18, 0, WAITRESP_SHORT);
+    let sta = peek(&rig.dev, R_STAR);
+    assert_ne!(sta & STA_DATAEND, 0);
+    assert_eq!(sta & STA_IDMATE, 0);
+    assert_ne!(sta & STA_IDMABTC, 0, "a buffer with ULA set completed");
+    assert_eq!(ram_read(&rig.space, RAM_BASE + 0x1000, 512), pattern(0x60));
+    assert_eq!(ram_read(&rig.space, RAM_BASE + 0x4000, 512), pattern(0x61));
+    assert_eq!(ram_read(&rig.space, RAM_BASE + 0x4200, 512), pattern(0x62));
+    assert_eq!(peek(&rig.dev, R_IDMALAR), IDMALAR_ULA | IDMALAR_ABR | 0x20);
+    assert_eq!(
+        peek(&rig.dev, R_IDMABSIZER),
+        32 << IDMABSIZE_SHIFT,
+        "ULS loaded it"
+    );
+
+    // Again with a fourth block: the compacted item is loaded, keeps the
+    // 1 KiB size, and is the last.
+    command(&rig.dev, 12, 0, WAITRESP_SHORT);
+    poke(&rig.dev, R_ICR, ICR_MASK);
+    for block in 0..4u64 {
+        rig.card
+            .write_media(block * BLOCK, &pattern(0x70 + block as u8))
+            .expect("inside");
+    }
+    poke(&rig.dev, R_IDMALAR, ula_uls_abr);
+    poke(&rig.dev, R_IDMABASE0R, (RAM_BASE + 0x1000) as u32);
+    poke(&rig.dev, R_IDMABSIZER, 16 << IDMABSIZE_SHIFT);
+    arm_data(&rig.dev, 4 * BLOCK as u32, true);
+    command(&rig.dev, 18, 0, WAITRESP_SHORT);
+    assert_ne!(peek(&rig.dev, R_STAR) & STA_DATAEND, 0);
+    assert_eq!(ram_read(&rig.space, RAM_BASE + 0x8000, 512), pattern(0x73));
+    assert_eq!(peek(&rig.dev, R_IDMALAR), IDMALAR_ABR);
+    assert_eq!(peek(&rig.dev, R_IDMABASE0R), (RAM_BASE + 0x8000) as u32);
+}
+
+#[test]
+fn a_list_that_runs_out_or_an_item_not_ready_is_a_transfer_error() {
+    let rig = rig_u5();
+    bring_up(&rig.dev);
+    // ULA = 0 on a 512-byte buffer and two blocks to move.
+    poke(&rig.dev, R_IDMALAR, 0);
+    poke(&rig.dev, R_IDMABASE0R, RAM_BASE as u32);
+    poke(&rig.dev, R_IDMABSIZER, 16 << IDMABSIZE_SHIFT);
+    poke(&rig.dev, R_IDMACTRLR, IDMA_EN | IDMA_BMODE);
+    arm_data(&rig.dev, 2 * BLOCK as u32, true);
+    command(&rig.dev, 18, 0, WAITRESP_SHORT);
+    let sta = peek(&rig.dev, R_STAR);
+    assert_ne!(sta & STA_IDMATE, 0, "the list ended with data left");
+    assert_eq!(sta & STA_DPSMACT, 0, "and the transfer stopped");
+    command(&rig.dev, 12, 0, WAITRESP_SHORT);
+
+    // A loaded item whose ABR is clear.
+    poke(&rig.dev, R_ICR, ICR_MASK);
+    let list = RAM_BASE + 0x100;
+    ram_word(&rig.space, list, IDMALAR_ULA);
+    ram_word(&rig.space, list + 4, (RAM_BASE + 0x2000) as u32);
+    poke(&rig.dev, R_IDMABAR, list as u32);
+    poke(&rig.dev, R_IDMALAR, IDMALAR_ULA | IDMALAR_ABR);
+    arm_data(&rig.dev, 2 * BLOCK as u32, true);
+    command(&rig.dev, 18, 0, WAITRESP_SHORT);
+    let sta = peek(&rig.dev, R_STAR);
+    assert_ne!(sta & STA_IDMABTC, 0, "the first buffer completed");
+    assert_ne!(sta & STA_IDMATE, 0, "the second was not acknowledged");
+    assert_eq!(sta & STA_DPSMACT, 0);
+}
+
+#[test]
+fn a_u5_snapshot_carries_the_linked_list_registers() {
+    let rig = rig_u5();
+    poke(&rig.dev, R_IDMALAR, IDMALAR_ULA | 0x40);
+    poke(&rig.dev, R_IDMABAR, 0x2000_0400);
+    poke(&rig.dev, R_IDMABSIZER, 0x800 << IDMABSIZE_SHIFT);
+    let bytes = snapshot(&rig.dev);
+    let other = rig_u5();
+    restore(&other.dev, &bytes);
+    assert_eq!(snapshot(&other.dev), bytes, "an identical state hash");
+    assert_eq!(peek(&other.dev, R_IDMALAR), IDMALAR_ULA | 0x40);
+    assert_eq!(peek(&other.dev, R_IDMABAR), 0x2000_0400);
+    assert_eq!(peek(&other.dev, R_IDMABSIZER), 0x800 << IDMABSIZE_SHIFT);
+}
+
+#[test]
+fn the_variant_is_a_property() {
+    let props = Props::new().with("variant", crate::core::props::Value::from("u5"));
+    assert_eq!(
+        Sdmmc::new(&props).expect("a U5 SDMMC").variant(),
+        Variant::U5
+    );
+    let props = Props::new().with("variant", crate::core::props::Value::from("f4"));
+    assert!(Sdmmc::new(&props).is_err());
+    assert_eq!(
+        Sdmmc::new(&Props::new()).expect("an H7").variant(),
+        Variant::H7
+    );
+    // Only the U5's sits behind a TZSC.
+    assert!(rig_u5().dev.export(TZSC_MASTER).is_some());
+    assert!(rig().dev.export(TZSC_MASTER).is_none());
+}
