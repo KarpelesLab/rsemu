@@ -65,6 +65,56 @@ pub struct CatalogEntry {
     pub source: &'static str,
 }
 
+/// The include loader over the descriptions this build ships.
+///
+/// `include "raspi0.machine"` finds the raspi0 entry's text: a bare file name, the
+/// stem of a catalog entry plus `.machine`, with an optional `machines/` in
+/// front for a description written beside the tree. It is what lets a board
+/// `extends` another one compiled into the same binary — wasm and the C ABI
+/// included, which have no filesystem — and it is the loader
+/// [`build`](crate::machine::build) uses. Nothing else is reachable through
+/// it: a path that names no shipped machine is an error saying which ones
+/// there are.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShippedIncludes;
+
+impl crate::machine::IncludeLoader for ShippedIncludes {
+    fn load(
+        &mut self,
+        path: &str,
+        _from: &str,
+    ) -> core::result::Result<crate::machine::sources::Included, String> {
+        let file = path.strip_prefix("machines/").unwrap_or(path);
+        let found = file
+            .strip_suffix(".machine")
+            .and_then(|stem| machines().into_iter().find(|m| m.name == stem));
+        match found {
+            Some(entry) => Ok(crate::machine::sources::Included {
+                name: alloc::format!("{}.machine", entry.name),
+                text: String::from(entry.source),
+            }),
+            None => {
+                let mut names = String::new();
+                for (i, m) in machines().into_iter().enumerate() {
+                    if i != 0 {
+                        names.push_str(", ");
+                    }
+                    names.push('`');
+                    names.push_str(m.name);
+                    names.push_str(".machine`");
+                }
+                if names.is_empty() {
+                    names.push_str("none");
+                }
+                Err(alloc::format!(
+                    "cannot include `{path}`: it is not a description this build ships, and \
+                     those are {names}"
+                ))
+            }
+        }
+    }
+}
+
 /// The NTSC NES, when this build has a 6502 and a cartridge to put in it.
 #[cfg(feature = "machine-nes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "machine-nes")))]

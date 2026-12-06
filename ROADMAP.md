@@ -1462,7 +1462,11 @@ Required language features, all driven by "any remotely possible configuration":
 
 - **`param`** with defaults and CLI/env override (`rsemu run nes.machine -p ram=4M`).
 - **`include`** with a search path, so `pc-q35.machine` can pull in
-  `pci-common.machine`.
+  `pci-common.machine`. A build's own `machines/` are on that path for every
+  host, wasm included.
+- **`extends`** — `machine "seedsigner" extends "raspi0" { … }` is the base
+  board's body plus the add-on's, so a board with a HAT or a shield is not a
+  second copy of the board.
 - **`template`** — parameterized reusable subsystems, instantiated N times.
   This is how you get four identical CPU complexes, or two PCI segments.
 - **Loops / indexed instantiation** for `for i in 0..4 { object cpu$i … }`.
