@@ -201,6 +201,10 @@ fn the_registers_a_driver_programs_read_back_what_it_wrote() {
         "reserved bits stay zero"
     );
     assert_eq!(rig.dev.clock_divider(), CLKCR_CLKDIV);
+    // `WIDBUS = 01` is the 4-bit bus every SD driver switches to after ACMD6;
+    // its low bit is bit 14, and it must read back.
+    poke(&rig.dev, R_CLKCR, 0x4000 | 4);
+    assert_eq!(peek(&rig.dev, R_CLKCR), 0x4004, "WIDBUS = 01 reads back");
     poke(&rig.dev, R_ARGR, 0xdead_beef);
     assert_eq!(peek(&rig.dev, R_ARGR), 0xdead_beef);
     poke(&rig.dev, R_DTIMER, 0x1234_5678);

@@ -242,8 +242,10 @@ const POWER_MASK: u32 = 0x1f;
 
 /// `CLKCR` bits 9:0, the clock divider.
 const CLKCR_CLKDIV: u32 = 0x3ff;
-/// Everything `CLKCR` defines up to `SELCLKRX`.
-const CLKCR_MASK: u32 = 0x003f_93ff;
+/// Everything `CLKCR` defines: `CLKDIV` 9:0, `PWRSAV` 12, `WIDBUS` 15:14,
+/// `NEGEDGE`, `HWFC_EN`, `DDR`, `BUSSPEED` and `SELCLKRX` 21:20 (RM0433
+/// §55.10.2, RM0456 §31.10.2).
+const CLKCR_MASK: u32 = 0x003f_d3ff;
 
 // -- CMDR -------------------------------------------------------------------
 
