@@ -6,7 +6,7 @@
 //! UART0 out of a flash-mapped string, reads the eFuse MAC, calls into
 //! flash-mapped code, drives a GPIO, maps a PSRAM page through the MMU and
 //! writes it, takes three system-timer alarms through the interrupt matrix
-//! while sleeping in `WAITI`, paints the ST7789 through SPI2 and GDMA, and
+//! while sleeping in `WAITI`, paints the ST7789 through SPI3 and GDMA, and
 //! starts core 1. The test reads back what each step left, hashes
 //! the panel, and snapshots mid-run to resume to the same state.
 

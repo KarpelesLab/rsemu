@@ -18,9 +18,10 @@ on LCD_CAM. Their published firmware is an ESP-IDF app image with no
 second-stage bootloader (issues #144 and #145). Jade's repository is
 GPL-3.0 as a collection ("individual source components can be used under
 their specific licenses"); this project runs its published binaries as a
-black box and reads none of its source. The boards' pins and sizes come
-from Jade's own `configs/sdkconfig_dev_jade_v1_1.defaults`,
-`configs/sdkconfig_dev_jade_v2.defaults` and `main/Kconfig.projbuild`.
+black box and reads none of its source. The boards' parts and pins come
+from their published hardware design — the schematics and bills of
+materials under `hardware/` in Jade's repository, facts about the boards —
+and from what the firmware does when it runs.
 
 ## The cores
 
@@ -36,6 +37,14 @@ asleep in `WAITI` reports itself parked until its next enabled `CCOMPARE`
 match and takes its turn last, an input one core raises for the other (a
 cross-core interrupt, the release from reset) reaches it at the instruction
 that raised it, and two cores both awake run at most 1000 cycles apart.
+
+The S3's LX7 carries the **Processor Instruction Extensions** (PIE) as
+coprocessor 3 (`src/cpu/xtensa/pie.rs`; S3 TRM v1.8 chapter 1): the register
+file — `q0`–`q7`, `QACC_H`/`QACC_L`, `ACCX`, `SAR_BYTE`, `FFT_BIT_WIDTH`,
+`UA_STATE`, with their `RUR`/`WUR` user registers 0–18 — and the 50
+instructions that move data, which the toolchain's `memset` and `memcpy` and
+ESP-IDF's coprocessor-3 context switch run. The vector arithmetic (`VMULAS`,
+`VADDS`, the FFT family) is not decoded yet.
 
 Both parts take data from the instruction bus (`0x4000_0000`–`0x5000_0000`)
 only as aligned words ("non-word-aligned access will cause a CPU exception",
@@ -146,7 +155,7 @@ vector. This path is untested here, for want of a dump this project may use.
 
 | Block | ESP32 | ESP32-S3 | Notes |
 | --- | --- | --- | --- |
-| interrupt matrix | in DPORT | `esp32s3.intmatrix` | 69 / 99 sources; ORed; the cores' internal numbers disconnected |
+| interrupt matrix | in DPORT | `esp32s3.intmatrix` | 69 / 99 sources; ORed; the cores' internal numbers disconnected; a source one core sees alone (the ESP32's `GPIO_INTERRUPT_PRO`/`APP`) |
 | DPORT / SYSTEM | `esp32.dport` | `esp32s3.system` | APP core control, cross-core interrupts, cache flush done, the rest stored |
 | RTC_CNTL | `esp32.rtc-cntl` | same | reset reasons, software resets and stalls, RTC watchdog and timer, retention, sleep answered with a wake-up |
 | eFuse | `esp32.efuse` | same | minted from `seed`: MAC, package, revision 3; flash-encryption and secure-boot keys as data |
@@ -154,7 +163,7 @@ vector. This path is untested here, for want of a dump this project may use.
 | flash, PSRAM | `flash.spinor` cs 0, `psram.qspi` cs 1 | same | the S3's octal PSRAM answers as a QSPI part on the bus |
 | SPI | `esp32.spi` SPI0–3 | memory SPI0/1, GP-SPI2/3 | user transactions, flash commands, the ESP32's SPI DMA, the S3's GDMA |
 | UART0–2 | `esp32.uart` | same | 128-byte FIFOs on character ports |
-| timer groups | `esp32.timg` | same | two timers, MWDT, slow-clock calibration |
+| timer groups | `esp32.timg` | same | two timers (the ESP32's LAC timer too, which `esp_timer` counts with), MWDT, slow-clock calibration |
 | system timer | — | `esp32s3.systimer` | two units, three comparators |
 | GPIO | `esp32.gpio` | same | pins as wires, simple-output routing, pin interrupts |
 | I2C | `esp32.i2c` | same | master command list |
@@ -162,6 +171,9 @@ vector. This path is untested here, for want of a dump this project may use.
 | camera | `esp32.i2s` (camera mode) | `esp32s3.lcd-cam` + `esp32s3.gdma` | frames from `camera.sensor` into RAM by DMA |
 | SHA, AES, RSA | `esp32.sha/aes/rsa` | same | CPU-driven modes |
 | USB Serial/JTAG | — | `esp32s3.usb-serial-jtag` | the serial endpoint on a character port |
+| USB OTG | — | `usb.dwc2` (`variant = "esp32s3"`) | the part's ID and configuration registers; slave mode, its device half on the bus `usb` |
+| EXTMEM | — | `esp32s3.extmem` | caches enabled out of reset as the ROM leaves them; every operation done at once |
+| board I2C | `xpowers.axp192` (USB on `ACIN`) | `sgmicro.sgm7220`; `i2c.regfile` at 0x66 | the Jade Plus's power MCU is a stand-in (below) |
 | SYSCON, RNG | `esp32.syscon`, `esp32.rng` | same | the ECO bit; a seeded stream |
 
 Everything completes in the register write that starts it except the timers,
@@ -188,22 +200,41 @@ resumes to the same state hash.
 image; nothing it builds is committed), runs from the ROM through the
 bootloader, the partition table and the app's startup to `Hello world!` and
 its restart countdown on both boards, and restarts through the ROM's boot
-again. Given Jade's published firmware (`RSEMU_JADE_FIRMWARE`, the
-decompressed app images; run as a black box, never committed) on the same
-flash, the Jade v1.1 build boots on the `esp32` board, brings up its
-AXP192, PSRAM and display and draws its first frames; the Jade Plus build
-boots on the `esp32s3` board through octal PSRAM and execute-in-place from
-PSRAM. Each needs its partition table where Jade keeps it: 0x9000 on the
-Jade v1.1, 0x8000 on the Jade Plus.
+again.
+
+Given **Jade's published firmware** (`RSEMU_JADE_FIRMWARE`, the decompressed
+app images of the dev builds; run as a black box, never committed) on the
+same flash, both boards reach **Jade's UI** — the main screen of a Jade with
+no wallet, "Set Up Jade" — within fifteen seconds of virtual time, with no
+ROM call unanswered and no restart:
+
+* the **Jade v1.1** build on the `esp32` board: through its PSRAM, its
+  AXP192 (on USB power: the board's `VUSB_VIN` is the PMIC's `ACIN`, and on
+  battery an idle Jade goes to sleep), the one second of entropy it hashes
+  by `esp_timer`'s clock (the LAC timer), and its OV2640 camera, whose
+  `VSYNC` reaches the APP CPU's GPIO interrupt on GPIO 22;
+* the **Jade Plus** build on the `esp32s3` board: through octal PSRAM and
+  execute-in-place from it, PIE in `memcpy`/`memset`, NVS on the flash, its
+  I2C parts at 0x47 and 0x66, TinyUSB on the USB OTG core, and its ST7789 on
+  GP-SPI3.
+
+Each needs its partition table where Jade keeps it: 0x9000 on the Jade
+v1.1, 0x8000 on the Jade Plus; `build-esp-idf-images.sh` lays the images
+out that way. The pins come from the boards' published schematics; nothing
+of Jade's source is read.
 
 ## What is left
 
-- **Jade's UI.** The Jade v1.1 build draws two frames and then stops on a
-  FreeRTOS stack-overflow check in its `idle_timeout` task; the Jade Plus
-  build waits, idle, before it touches its display — on its USB OTG
-  controller (TinyUSB) or on an I2C part at address 0x66, neither of which is
-  modelled. Finding which needs more black-box work, and no source of Jade's
-  is read here.
+- Jade beyond its first screen: no input reaches it yet. The buttons and
+  the v1.1's wheel are GPIOs nobody drives, no USB host enumerates the S3's
+  OTG port (Jade's companion app talks over it), and BLE is not here.
+- The Jade Plus's power-management MCU (an STM32G030 at I2C address 0x66,
+  running Blockstream's firmware) is a register-file stand-in: its protocol
+  is documented nowhere this project may read, so battery and charge
+  readings are zeros.
+- PIE's vector arithmetic (`VMULAS`, `VADDS`, `VMUL`, the FFT family,
+  compares, min/max, zips): IllegalInstructionCause until decoded. Jade's
+  QR scanning may use it.
 - ROM functions outside what ESP-IDF's bootloader, `hello_world` and Jade's
   startup call: each reports itself by name when reached. The newlib stdio
   model drops a read stream's unread input on a flush rather than seeking
@@ -211,22 +242,19 @@ Jade v1.1, 0x8000 on the Jade Plus.
   allocating a buffer.
 - Transparent flash decryption and external memory encryption; secure boot
   verification. The eFuses carry the keys as data only; the ROM's
-  `write_encrypted` family writes plaintext.
+  `write_encrypted` family writes plaintext. Jade's production images are
+  signed for secure boot.
 - The octal PSRAM's own command set beyond its mode registers, HMAC and the
-  Digital Signature peripheral, the S3's DMA-mode SHA and AES.
-- USB OTG on the S3 (a dwc2-class core): a placeholder. Jade Plus's TinyUSB
-  CDC console needs it; the USB Serial/JTAG console works.
+  Digital Signature peripheral, the S3's DMA-mode SHA and AES; the USB OTG
+  core's internal DMA.
 - BLE and Wi-Fi: register placeholders; no radio and no host-facing BLE
   controller model.
 - IO_MUX, RTC IO, SENS, the permission controller, the PID controller,
-  ASSIST_DEBUG, the SAR ADC: storage only. GPIO matrix routing of peripheral
-  signals to pins.
-- The ESP32's GPIO interrupt has one source for both cores here (on silicon
-  each core sees its own `GPIO_INTERRUPT_PRO/APP`), and the ESP32's
-  edge-type timer sources are not driven.
+  ASSIST_DEBUG, the SAR ADC, the USB PHY wrapper: storage only. GPIO matrix
+  routing of peripheral signals to pins.
+- The ESP32's edge-type timer interrupt sources are not driven.
 - Light and deep sleep, the ULP coprocessors, touch, SDIO, Ethernet, RMT,
   MCPWM, PCNT, TWAI.
 - From the core: a gdb register map (Espressif's per-chip layout is not
-  published outside GPL sources), the S3's PIE vector instructions, and the
-  Debug Option's triggers. `param engine` does not apply: there is no Xtensa
-  lift.
+  published outside GPL sources) and the Debug Option's triggers. `param
+  engine` does not apply: there is no Xtensa lift.

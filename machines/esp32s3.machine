@@ -6,7 +6,7 @@
 #
 # Two Xtensa LX7 cores at 240 MHz, 512 KiB of internal SRAM, and in the
 # package 8 MiB of flash and 8 MiB of octal PSRAM, both behind the cache MMU;
-# the Jade Plus's 320x170 ST7789 on SPI2 with its D/C on GPIO 48, and its
+# the Jade Plus's 320x170 ST7789 on SPI3 with its D/C on GPIO 48, and its
 # camera on LCD_CAM.
 #
 # ---------------------------------------------------------------------------
@@ -29,19 +29,20 @@
 # the cache MMU over the flash and the PSRAM (the MMU's SPIRAM bit picks the
 # PSRAM); the memory SPI controllers (flash commands) and GP-SPI2/3; UART0-2;
 # the timer groups; the system timer; GPIO; I2C0/1; LEDC; GDMA; LCD_CAM's
-# camera side; the USB Serial/JTAG controller's serial endpoint; SHA, AES and
-# RSA; APB_CTRL; the RNG.
+# camera side; EXTMEM's cache control (operations complete at once); the USB
+# Serial/JTAG controller's serial endpoint; the USB OTG controller (a dwc2
+# core, slave mode); SHA, AES and RSA; APB_CTRL; the RNG. On the board: the
+# ST7789 panel, the camera, and the SGM7220 USB Type-C controller.
 #
 # The octal PSRAM is modelled as an array on the memory SPI bus: firmware
 # that programs the MSPI's octal timing and reads the PSRAM's mode registers
 # through SPI1 sees a QSPI part's answers.
 #
 # Placeholders, plain `ram` labelled at their map lines: IO_MUX, RTC IO,
-# SENS, EXTMEM's cache control (the MMU itself is modelled), the permission
-# controller, the HMAC and Digital Signature blocks, the USB OTG controller
-# (a dwc2-class core, not here) and the radio (not here). An access anywhere
-# else is a bus fault; `-p unassigned=read-as-zeros` lets bring-up run
-# through the holes.
+# SENS, the permission controller, the HMAC and Digital Signature blocks,
+# the USB PHY wrapper and the radio (not here); and on the board, the power
+# management MCU's I2C registers (below). An access anywhere else is a bus
+# fault; `-p unassigned=read-as-zeros` lets bring-up run through the holes.
 
 machine "esp32s3" {
   param console = "console"
@@ -65,6 +66,7 @@ machine "esp32s3" {
   osc slowclk = 136000 Hz
   osc pclk    = 20000000 Hz
   osc pump    = 100000 Hz
+  osc usbclk  = 48000000 Hz
 
   param unassigned = "fault"
   param log-unassigned = false
@@ -132,16 +134,33 @@ machine "esp32s3" {
   # -- the board: Jade Plus's display and camera -----------------------------
   #
   # The 1.9" 320x170 ST7789, used in landscape: glass 170 wide in portrait,
-  # at column 35 of the controller's 240x320 frame memory, on SPI2 chip
-  # select 0 with D/C on GPIO 48. The camera (`camera`, a GC0308 by default:
-  # the v2 build drops the OV2640 driver) answers SCCB on I2C1 and drives
-  # LCD_CAM's DVP input.
+  # at column 35 of the controller's 240x320 frame memory, on GP-SPI3 chip
+  # select 0 with D/C on GPIO 48 (the board's published schematic, LCD_DC;
+  # the controller is the one Jade's firmware drives it through). The camera
+  # (`camera`, a GC0308 by default: the board's BoM names a GC0308 module)
+  # answers SCCB on I2C1 and drives LCD_CAM's DVP input.
   object tft "sitronix.st77xx" {
     variant = "st7789", interface = "spi4"
     width = 170, height = 320, col-offset = 35, row-offset = 0
-    bus = "spi2", cs = 0
+    bus = "spi3", cs = 0
+    # IPS glass: the firmware's init sequence sends INVON for true colours.
+    glass = "normally-black"
   }
   object camsensor "camera.sensor" { model = camera, bus = "i2c1", port = "dvp0" }
+  # The two I2C parts on the board's system bus (its published schematic and
+  # BoM): the SGM7220 USB Type-C port controller at 0x47 (ADDR low), and at
+  # 0x66 the power-management MCU, an STM32G030 that runs Blockstream's own
+  # firmware and in turn drives the AW32257 charger on a bus of its own.
+  # That firmware's I2C protocol is documented nowhere this project may read
+  # (Jade's sources are GPL), so the MCU is a register-file stand-in: it
+  # answers, and reads back what was written.
+  object typec     "sgmicro.sgm7220" { bus = "i2c0" }
+  object pmcu      "i2c.regfile" { bus = "i2c0", addresses = "0x66" }
+  # 0x60080000: the USB OTG, a Synopsys dwc2 core (the `esp32s3` variant:
+  # the part's ID and configuration registers), full speed off the 48 MHz
+  # USB clock, its device half on the named USB bus `usb` for a host to
+  # open. Jade Plus's firmware runs TinyUSB's device stack on it.
+  object usbotg    "usb.dwc2" { clock = usbclk, bus = "usb", variant = "esp32s3" }
 
   # -- placeholders: storage, not models (see the header) ---------------------
   object iomux     "ram" { size = 4K }    # 0x60009000: IO_MUX pad configuration
@@ -151,7 +170,6 @@ machine "esp32s3" {
   object hmac      "ram" { size = 4K }    # 0x6003e000: HMAC (not here)
   object ds        "ram" { size = 4K }    # 0x6003d000: Digital Signature (not here)
   object usbwrap   "ram" { size = 4K }    # 0x60039000: the USB PHY wrapper
-  object usbotg    "ram" { size = 256K }  # 0x60080000: USB OTG, dwc2-class (not here)
   object bt        "ram" { size = 4K }    # 0x60011000: Bluetooth (not here)
   object wifi      "ram" { size = 8K }    # 0x60033000: Wi-Fi MAC (not here)
   object fe        "ram" { size = 8K }    # 0x60005000: radio front end, FE2 and FE (not here)
@@ -291,6 +309,7 @@ machine "esp32s3" {
     wire system.from-cpu${n} -> intmatrix.src${79 + n}
   }
   wire usj.irq         -> intmatrix.src96
+  wire usbotg.irq      -> intmatrix.src38
 
   # -- the board -------------------------------------------------------------
   wire gpio.out48 -> tft.dc

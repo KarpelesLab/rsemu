@@ -16,8 +16,8 @@
 //! 6. takes three timer interrupts routed through the interrupt matrix to CPU
 //!    interrupt 9 (level 1), sleeping in `WAITI` between them; the handler
 //!    prints `T` each time;
-//! 7. initialises the ST7789 over SPI2 and paints the whole glass by DMA —
-//!    the ESP32's SPI DMA, the S3's GDMA;
+//! 7. initialises the ST7789 over SPI2 (the S3: SPI3) and paints the whole
+//!    glass by DMA — the ESP32's SPI DMA, the S3's GDMA;
 //! 8. starts the APP CPU: `ets_set_appcpu_boot_addr` (the stand-in ROM's)
 //!    with the APP entry, then the core's clock, stall and reset bits; the
 //!    APP CPU writes a marker and its `PRID` and sleeps in `WAITI`; the PRO
@@ -38,8 +38,10 @@ pub(crate) struct Chip {
     pub(crate) efuse_mac: u32,
     pub(crate) gpio: u32,
     pub(crate) gpio_in: u32,
+    /// The panel's SPI controller: SPI2 on the ESP32, SPI3 on the S3 (the
+    /// one Jade Plus's firmware drives its display through).
     pub(crate) spi2: u32,
-    /// SPI2's (USER, USER1/MS_DLEN-for-MOSI, W0, CMD USR bit) offsets.
+    /// Its (USER, USER1/MS_DLEN-for-MOSI, W0, CMD USR bit) offsets.
     pub(crate) spi_user: u32,
     pub(crate) spi_mosi_dlen: u32,
     pub(crate) spi_w0: u32,
@@ -96,7 +98,7 @@ pub(crate) const ESP32S3: Chip = Chip {
     efuse_mac: 0x6000_7044,
     gpio: 0x6000_4000,
     gpio_in: 0x6000_403c,
-    spi2: 0x6002_4000,
+    spi2: 0x6002_5000,
     spi_user: 0x10,
     spi_mosi_dlen: 0x1c,
     spi_w0: 0x98,
@@ -408,8 +410,9 @@ fn main(chip: Chip, drom: u32, spans: [(u32, u32); 3], irom_func: u32) -> Vec<u8
     a.wsr(5, 228);
     a.rsil(5, 0);
 
-    // -- the display: SLPOUT, COLMOD 16-bit, MADCTL, CASET, RASET, DISPON,
-    // RAMWR, then pixels -------------------------------------------------
+    // -- the display: SLPOUT, COLMOD 16-bit, MADCTL, INVON (the boards'
+    // panels are IPS, normally black), CASET, RASET, DISPON, RAMWR, then
+    // pixels --------------------------------------------------------------
     let cmd = a.label();
     let (w, h, col, row) = chip.panel;
     let (pw, ph) = (w, h);
@@ -417,6 +420,7 @@ fn main(chip: Chip, drom: u32, spans: [(u32, u32); 3], irom_func: u32) -> Vec<u8
         (0x11, vec![]),
         (0x3a, vec![0x55]),
         (0x36, vec![0x00]),
+        (0x21, vec![]),
         (
             0x2a,
             vec![
@@ -507,7 +511,7 @@ fn main(chip: Chip, drom: u32, spans: [(u32, u32); 3], irom_func: u32) -> Vec<u8
         a.memw();
     } else {
         // GDMA: 27 descriptors on the one buffer (enough for 108800 bytes),
-        // out channel 0 on SPI2 (peripheral 0); then four transactions of
+        // out channel 0 on SPI3 (peripheral 1); then four transactions of
         // 27200 bytes each, DMA_TX_ENA set.
         pool.ld(&mut a, 4, desc);
         a.movi(5, 0);
@@ -528,8 +532,8 @@ fn main(chip: Chip, drom: u32, spans: [(u32, u32); 3], irom_func: u32) -> Vec<u8
         a.movi(7, 27);
         a.bltu(5, 7, link);
         pool.ld(&mut a, 4, 0x6003_f000);
-        a.movi(5, 0);
-        a.s32i(5, 4, 0xa8); // OUT_PERI_SEL_CH0 = SPI2
+        a.movi(5, 1);
+        a.s32i(5, 4, 0xa8); // OUT_PERI_SEL_CH0 = SPI3
         pool.ld(&mut a, 5, (1 << 21) | (desc & 0xf_ffff));
         a.s32i(5, 4, 0x80); // OUT_LINK_CH0: start
         pool.ld(&mut a, 5, 3 | (1 << 28));

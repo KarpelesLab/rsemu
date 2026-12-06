@@ -42,8 +42,9 @@
 # controls; RTC_CNTL; the eFuses (minted from `seed`; `flash-encryption`
 # and `secure-boot` burn their keys as data only); the cache MMU over the
 # flash and PSRAM; SPI0/1 (flash commands) and SPI2/3 (with SPI DMA); UART0-2;
-# the timer groups and their watchdogs; GPIO; I2C0/1; LEDC; I2S0/1 (camera
-# mode); SHA, AES and RSA; SYSCON; the RNG.
+# the timer groups with their watchdogs and LAC timers; GPIO; I2C0/1; LEDC;
+# I2S0/1 (camera mode); SHA, AES and RSA; SYSCON; the RNG. On the board: the
+# ST7789 panel, the camera (VSYNC to GPIO 22) and the AXP192.
 #
 # Placeholders, plain `ram` labelled at their map lines: IO_MUX, RTC IO and
 # SENS, which store pad and analog settings this model does not act on; and
@@ -146,9 +147,15 @@ machine "esp32" {
     variant = "st7789", interface = "spi4"
     width = 135, height = 240, col-offset = 52, row-offset = 40
     bus = "spi2", cs = 0
+    # IPS glass: the firmware's init sequence sends INVON for true colours.
+    glass = "normally-black"
   }
   object camsensor "camera.sensor" { model = camera, bus = "i2c1", port = "dvp0" }
-  object pmu "xpowers.axp192" { bus = "i2c0", clock = slowclk }
+  # The AXP192, with the board on USB power: the schematic's VUSB_VIN net is
+  # the PMIC's ACIN input, which Jade's firmware reads (ACIN voltage and
+  # current) to decide whether it runs on battery — and on battery an idle
+  # Jade goes to sleep.
+  object pmu "xpowers.axp192" { bus = "i2c0", clock = slowclk, acin-mv = 5000, acin-ma = 100 }
 
   # -- placeholders: storage, not models (see the header) ---------------------
   object iomux "ram" { size = 4K }      # 0x3ff49000: IO_MUX pad configuration
@@ -259,10 +266,15 @@ machine "esp32" {
   wire timg0.t0  -> dport.src14
   wire timg0.t1  -> dport.src15
   wire timg0.wdt -> dport.src16
+  wire timg0.lact -> dport.src17
   wire timg1.t0  -> dport.src18
   wire timg1.t1  -> dport.src19
   wire timg1.wdt -> dport.src20
-  wire gpio.irq  -> dport.src22
+  wire timg1.lact -> dport.src21
+  # GPIO_INTERRUPT_PRO and GPIO_INTERRUPT_APP: source 22 as each core sees
+  # it, per pin as its INT_ENA says.
+  wire gpio.irq     -> dport.pro-src22
+  wire gpio.app-irq -> dport.app-src22
   wire spi0.irq  -> dport.src28
   wire spi1.irq  -> dport.src29
   wire spi2.irq  -> dport.src30
@@ -281,4 +293,8 @@ machine "esp32" {
 
   # -- the board -------------------------------------------------------------
   wire gpio.out13 -> tft.dc
+  # The camera's VSYNC reaches the ESP32 on GPIO 22 (the board's published
+  # schematic, camera connector pin 7), where esp32-camera's driver takes a
+  # GPIO interrupt at each frame start; I2S0 sees it as its DVP input.
+  wire i2s0.vsync -> gpio.in22
 }

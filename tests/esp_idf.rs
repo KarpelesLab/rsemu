@@ -146,13 +146,11 @@ fn esp_idf_hello_world_boots_on_the_esp32s3() {
 }
 
 /// Jade's app at 0x10000 of the ESP-IDF image's flash, booted by its
-/// bootloader. What it reaches today: the bootloader loads it and it runs
-/// through ESP-IDF's startup and its own with no ROM call left unanswered,
-/// for `ms` of virtual time. Its UI is not reached yet - the Jade v1.1 build
-/// aborts on a stack-overflow check after its first frames, the Jade Plus
-/// build waits before it touches its display (docs/platforms/esp32.md,
-/// "What is left"); with `RSEMU_ESP_IDF_FRAME` set, the panel's picture is
-/// saved for a look.
+/// bootloader, must reach its UI within `ms` of virtual time: the main
+/// screen ("Set Up Jade" on a device with no wallet) lights about half the
+/// panel, where the splash lights a seventh of it, with no ROM call left
+/// unanswered and no restart. With `RSEMU_ESP_IDF_FRAME` set, the panel's
+/// picture is saved for a look.
 fn jade(machine: &str, image: &str, app: &str, size: (u32, u32), ms: u64) {
     let (Some(mut flash), Some(fw)) = (
         file("RSEMU_ESP_IDF_IMAGES", image),
@@ -163,35 +161,48 @@ fn jade(machine: &str, image: &str, app: &str, size: (u32, u32), ms: u64) {
     };
     flash[0x1_0000..0x1_0000 + fw.len()].copy_from_slice(&fw);
     let mut b = boot(machine, &flash, size);
-    let text = b.run_until(ms, |t, _| t.contains("rsemu: "));
+    let pixels = (size.0 * size.1) as usize;
+    let text = b.run_until(ms, |t, b| t.contains("rsemu: ") || b.lit() > pixels * 3 / 10);
+    // A little longer, for the frame being drawn to land.
+    b.run_until(500, |_, _| false);
     b.dump(&format!("jade-{machine}"));
-    println!("the panel: {} pixels off its commonest colour", b.lit());
+    println!("the panel: {} of {pixels} pixels off its commonest colour", b.lit());
     println!("{text}");
     assert!(
         text.contains("Loaded app from partition"),
         "it loaded the app"
     );
     assert!(!text.contains("rsemu: "), "no ROM call went unanswered");
+    assert_eq!(
+        text.matches("2nd stage bootloader").count(),
+        1,
+        "it did not restart"
+    );
+    assert!(
+        b.lit() > pixels * 3 / 10,
+        "Jade reached its UI ({} of {pixels} pixels lit)",
+        b.lit()
+    );
 }
 
 #[test]
-fn jade_firmware_starts_up_on_the_esp32() {
+fn jade_firmware_reaches_its_ui_on_the_esp32() {
     jade(
         "esp32",
         "flash-esp32.bin",
         "jade-esp32.bin",
         (135, 240),
-        3000,
+        15_000,
     );
 }
 
 #[test]
-fn jade_plus_firmware_starts_up_on_the_esp32s3() {
+fn jade_plus_firmware_reaches_its_ui_on_the_esp32s3() {
     jade(
         "esp32s3",
         "flash-esp32s3.bin",
         "jade-esp32s3.bin",
         (170, 320),
-        3000,
+        15_000,
     );
 }
