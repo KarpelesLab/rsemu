@@ -454,6 +454,10 @@ machine "samd51j20a" {
   wire dmac.ev-ch2     -> evsys.gen36
   wire dmac.ev-ch3     -> evsys.gen37
   wire pac.ev-accerr   -> evsys.gen38
+  wire adc0.ev-resrdy   -> evsys.gen103
+  wire adc0.ev-winmon   -> evsys.gen104
+  wire adc1.ev-resrdy   -> evsys.gen105
+  wire adc1.ev-winmon   -> evsys.gen106
   wire tcc0.ev-ovf     -> evsys.gen41
   wire tcc0.ev-trg     -> evsys.gen42
   wire tcc0.ev-cnt     -> evsys.gen43
@@ -550,6 +554,10 @@ machine "samd51j20a" {
   wire evsys.user47  -> tc3.evu
   wire evsys.user48  -> tc4.evu
   wire evsys.user49  -> tc5.evu
+  wire evsys.user55  -> adc0.start
+  wire evsys.user56  -> adc0.flush
+  wire evsys.user57  -> adc1.start
+  wire evsys.user58  -> adc1.flush
 
   # The waveform outputs onto the pins that carry them, on the function
   # the I/O multiplexing table gives (pio/samd51j20a.h): E for the TCs,
