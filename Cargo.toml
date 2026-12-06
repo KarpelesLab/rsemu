@@ -5637,3 +5637,14 @@ required-features = ["machine-stm32l476", "dev-stm32-firewall"]
 name             = "l4_panel_dma"
 harness          = false
 required-features = ["machine-stm32l496", "dev-ssd1306"]
+
+[[bench]]
+# What a wallet-shaped Cortex-M4 firmware costs the host against real time
+# (issue #87): a C program compiled for the stm32l496 hashes, multiplies
+# 256-bit numbers, draws and sends a 1 KiB frame over SPI, polls the RNG and
+# a UART, behind the firewall, with the MPU off and on. Reported as host
+# seconds per virtual second. `harness = false` for the reason the others
+# give.
+name             = "l4_wallet"
+harness          = false
+required-features = ["machine-stm32l496"]
