@@ -13,7 +13,22 @@
 //! `ALARM_EN`, and with `AUTORELOAD` reloads the count. The S3's counter is
 //! 54 bits wide.
 //!
-//! The interrupt outputs `t0`, `t1` and `wdt` are the masked status bits —
+//! # The ESP32's LAC timer
+//!
+//! The ESP32's groups have a third 64-bit timer, `LACT` (`TIMG_LACTCONFIG`
+//! `0x70` .. `TIMG_LACTLOAD` `0x94`, ESP-IDF's `soc/timer_group_reg.h`):
+//! the timer ESP-IDF's `esp_timer` counts time with on that chip
+//! (`esp_timer_impl_lac.c`). Its registers are a general timer's laid out
+//! from `0x74` — the count at `0x78`, `UPDATE` at `0x80`, the alarm, the
+//! load value and `LOAD` after it — with its configuration at `0x70` and
+//! `TIMG_LACTRTC` (the light-sleep step length, stored) at `0x74`; the
+//! configuration's `EN`, `INCREASE`, `AUTORELOAD`, `DIVIDER`, `LEVEL_INT_EN`
+//! and `ALARM_EN` are a general timer's bits, and its interrupt is bit 3 of
+//! the quartet. It runs as the other two do; the light-sleep compensation
+//! bits (`LAC_EN`, `CPST_EN`, `RTC_ONLY`) are stored.
+//!
+//! The interrupt outputs `t0`, `t1`, `wdt` and (ESP32) `lact` are the masked
+//! status bits —
 //! the level sources the interrupt matrix routes (ESP32: `TG_T0_LEVEL_INT`
 //! and friends, gated by each timer's `LEVEL_INT_EN`; the ESP32's separate
 //! edge sources are not driven).
@@ -73,7 +88,7 @@ use crate::machine::Instance;
 /// The class name.
 pub const CLASS_NAME: &str = "esp32.timg";
 
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// The register window.
 pub const WINDOW_LEN: u64 = 0x100;
@@ -109,6 +124,45 @@ const CALI_START_CYCLING: u32 = 1 << 12;
 /// `INT_RAW` bits.
 const INT_T0: u32 = 1 << 0;
 const INT_WDT: u32 = 1 << 2;
+/// The ESP32's LAC timer's: `TIMG_LACT_INT_RAW`.
+const INT_LACT: u32 = 1 << 3;
+/// The ESP32's LAC timer: its configuration, and the base its other
+/// registers sit at in a general timer's layout.
+const LACT_CONFIG: u32 = 0x70;
+const LACT_BASE: u32 = 0x74;
+/// The LAC timer's index in [`State::count`].
+const LACT: usize = 2;
+
+/// The timers `chip`'s groups have: the LAC timer on the ESP32 only.
+const fn timers(chip: Chip) -> usize {
+    match chip {
+        Chip::Esp32 => 3,
+        Chip::Esp32S3 => 2,
+    }
+}
+
+/// Timer `t`'s register base, in a general timer's layout.
+const fn base(t: usize) -> u32 {
+    if t == LACT {
+        LACT_BASE
+    } else {
+        t as u32 * TIMER_STRIDE
+    }
+}
+
+/// Timer `t`'s configuration register.
+const fn config_off(t: usize) -> u32 {
+    if t == LACT {
+        LACT_CONFIG
+    } else {
+        base(t) + CONFIG
+    }
+}
+
+/// Timer `t`'s bit in the interrupt quartet.
+const fn int_bit(t: usize) -> u32 {
+    if t == LACT { INT_LACT } else { INT_T0 << t }
+}
 
 /// Non-zero reset values (`soc/timer_group_reg.h`, ESP32).
 const RESET_ESP32: &[(u32, u32)] = &[
@@ -162,7 +216,7 @@ struct Count {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct State {
     regs: Vec<u32>,
-    count: [Count; 2],
+    count: [Count; 3],
     ints: IntBits,
     /// The watchdog's stage and the tick it began.
     stage: u8,
@@ -184,7 +238,7 @@ impl State {
             count: [Count {
                 base: 0,
                 epoch: now,
-            }; 2],
+            }; 3],
             ints: IntBits::default(),
             stage: 0,
             stage_start: now,
@@ -200,7 +254,7 @@ impl State {
     }
 
     fn config(&self, t: usize) -> u32 {
-        self.reg(t as u32 * TIMER_STRIDE + CONFIG)
+        self.reg(config_off(t))
     }
 
     /// The divider in APB ticks per count (§10.2.1).
@@ -220,7 +274,7 @@ impl State {
     }
 
     fn pair(&self, t: usize, lo: u32) -> u64 {
-        let b = t as u32 * TIMER_STRIDE;
+        let b = base(t);
         u64::from(self.reg(b + lo)) | (u64::from(self.reg(b + lo + 4)) << 32)
     }
 
@@ -297,23 +351,24 @@ impl State {
     }
 
     fn next_event(&self, chip: Chip, now: u64) -> u64 {
-        self.alarm_at(chip, 0, now)
-            .min(self.alarm_at(chip, 1, now))
-            .min(self.wdt_at())
+        (0..timers(chip))
+            .map(|t| self.alarm_at(chip, t, now))
+            .fold(self.wdt_at(), u64::min)
     }
 
     fn unlocked(&self) -> bool {
         self.reg(WDTWPROTECT) == WDT_KEY
     }
 
-    /// The three outputs: `t0`, `t1`, `wdt`.
-    fn levels(&self, chip: Chip) -> [bool; 3] {
+    /// The four outputs: `t0`, `t1`, `wdt`, `lact` (the ESP32's).
+    fn levels(&self, chip: Chip) -> [bool; 4] {
         let st = self.ints.st();
         let gate = |t: usize| chip != Chip::Esp32 || self.config(t) & LEVEL_INT_EN != 0;
         [
             st & INT_T0 != 0 && gate(0),
             st & (INT_T0 << 1) != 0 && gate(1),
             st & INT_WDT != 0,
+            chip == Chip::Esp32 && st & INT_LACT != 0 && gate(LACT),
         ]
     }
 }
@@ -333,7 +388,7 @@ struct Shared {
     slow_hz: u64,
     state: Mutex<State>,
     lazy: Lazy,
-    outs: [OutPin; 3],
+    outs: [OutPin; 4],
     cpu_reset: OutPin,
     cause: Arc<ResetCause>,
     machine: Mutex<Option<Arc<MachineReset>>>,
@@ -385,11 +440,11 @@ impl Shared {
 
     /// Whatever falls due at `at`.
     fn fire(&self, s: &mut State, at: u64) -> Action {
-        for t in 0..2 {
+        for t in 0..timers(self.chip) {
             if s.alarm_at(self.chip, t, at) <= at {
                 s.rebase(self.chip, t, at);
-                s.ints.raw |= INT_T0 << t;
-                let cfg_off = t as u32 * TIMER_STRIDE + CONFIG;
+                s.ints.raw |= int_bit(t);
+                let cfg_off = config_off(t);
                 let cfg = s.reg(cfg_off) & !ALARM_EN;
                 s.set(cfg_off, cfg);
                 if cfg & AUTORELOAD != 0 {
@@ -454,6 +509,7 @@ impl Block for Regs {
             o if o == clr => 0,
             UPDATE | LOAD | WDTFEED => 0,
             o if o == TIMER_STRIDE + UPDATE || o == TIMER_STRIDE + LOAD => 0,
+            o if sh.chip == Chip::Esp32 && (o == LACT_BASE + UPDATE || o == LACT_BASE + LOAD) => 0,
             // A cycling calibration (`RTC_CALI_START_CYCLING`, bit 12) has
             // always just finished a round.
             RTCCALICFG if s.reg(RTCCALICFG) & CALI_START_CYCLING != 0 => {
@@ -474,10 +530,20 @@ impl Block for Regs {
                 o if o == ena => s.ints.ena = merge(s.ints.ena, value, mask),
                 o if o == clr => s.ints.raw &= !(value & mask),
                 o if o == raw || o == st => {}
-                o if o < 2 * TIMER_STRIDE => {
-                    let t = (o / TIMER_STRIDE) as usize;
-                    let b = t as u32 * TIMER_STRIDE;
-                    match o - b {
+                o if o < 2 * TIMER_STRIDE
+                    || (sh.chip == Chip::Esp32
+                        && (LACT_CONFIG..=LACT_BASE + LOAD).contains(&o)
+                        && o != LACT_BASE) =>
+                {
+                    let t = if o < 2 * TIMER_STRIDE {
+                        (o / TIMER_STRIDE) as usize
+                    } else {
+                        LACT
+                    };
+                    let b = base(t);
+                    // The LAC timer's configuration sits below its base.
+                    let rel = if o == config_off(t) { CONFIG } else { o - b };
+                    match rel {
                         CONFIG => {
                             s.rebase(sh.chip, t, now);
                             let v = merge(s.reg(o), value, mask);
@@ -693,12 +759,13 @@ impl Device for Timg {
             "t0" => self.shared.outs[0].connect(source),
             "t1" => self.shared.outs[1].connect(source),
             "wdt" => self.shared.outs[2].connect(source),
+            "lact" => self.shared.outs[3].connect(source),
             "cpu-reset" => self.shared.cpu_reset.connect(source),
             _ => {
                 return Err(super::no_port(
                     CLASS_NAME,
                     port,
-                    "`t0`, `t1`, `wdt` and `cpu-reset`",
+                    "`t0`, `t1`, `wdt`, `lact` and `cpu-reset`",
                 ));
             }
         }
@@ -818,6 +885,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .port("t0", PortDir::Out)
         .port("t1", PortDir::Out)
         .port("wdt", PortDir::Out)
+        .port("lact", PortDir::Out)
         .port("cpu-reset", PortDir::Out)
 }
 
@@ -886,6 +954,40 @@ mod tests {
             assert!(!irq.high());
             assert_eq!(t.next_event_tick(), None, "disarmed");
         }
+    }
+
+    #[test]
+    fn the_esp32s_lac_timer_counts_latches_and_alarms() {
+        let (t, _) = timg(Chip::Esp32);
+        let lact = Probe::new();
+        t.connect("lact", probe_wire(&lact)).unwrap();
+        let (ena, raw, _, clr) = int_regs(Chip::Esp32);
+        // As esp_timer sets it up: divider 40 (2 MHz at 80 MHz), counting up.
+        w(&t, LACT_CONFIG, EN | INCREASE | (40 << 13));
+        t.advance_to(4000);
+        w(&t, LACT_BASE + UPDATE, 0);
+        assert_eq!(t.peek(LACT_BASE + LO), 100);
+        // An alarm at count 150, which is tick 6000.
+        w(&t, ena, INT_LACT);
+        w(&t, LACT_BASE + ALARMLO, 150);
+        w(&t, LACT_BASE + ALARMLO + 4, 0);
+        w(
+            &t,
+            LACT_CONFIG,
+            EN | INCREASE | ALARM_EN | LEVEL_INT_EN | (40 << 13),
+        );
+        t.advance_to(5999);
+        assert!(!lact.high());
+        t.advance_to(6000);
+        assert!(lact.high());
+        assert_eq!(t.peek(raw) & INT_LACT, INT_LACT);
+        assert_eq!(t.peek(raw) & INT_WDT, 0, "not the watchdog's bit");
+        w(&t, clr, INT_LACT);
+        assert!(!lact.high());
+        // The S3's groups have none: 0x70 is its interrupt enable.
+        let (s3, _) = timg(Chip::Esp32S3);
+        w(&s3, 0x70, 1);
+        assert_eq!(s3.next_event_tick(), None);
     }
 
     #[test]
