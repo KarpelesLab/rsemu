@@ -23,8 +23,8 @@
 # What is not here
 # ---------------------------------------------------------------------------
 #
-# FREQM, HMATRIX, PDEC, AC, PUKCC, CCL, the DAC, I2S, PCC and the PTC touch
-# controller (which works through ADC0, and reads 0 V there) are placeholders
+# HMATRIX, PDEC, PUKCC, CCL, I2S, PCC and the PTC touch controller (which
+# works through ADC0, and reads 0 V there) are placeholders
 # (`samd51.absent`): they read zero and ignore writes, so a firmware that
 # only configures them runs on and one that waits on them waits forever. The
 # CMCC's own RAM (0x03000000) and PUKCC's ROM and RAM are not mapped.
@@ -85,6 +85,9 @@ machine "samd51j20a" {
   object gclk_tcc4  "clock" { clock = ref48 }   # pch 38, TCC4
   object gclk_adc0  "clock" { clock = ref48 }   # pch 40, ADC0
   object gclk_adc1  "clock" { clock = ref48 }   # pch 41, ADC1
+  object gclk_freqm "clock" { clock = ref48 }   # pch 6, FREQM's reference
+  object gclk_ac    "clock" { clock = ref48 }   # pch 32, AC
+  object gclk_dac   "clock" { clock = ref48 }   # pch 42, DAC
 
   space mem { width = 32 }
 
@@ -116,6 +119,8 @@ machine "samd51j20a" {
       pch34 = "gclk_s4",   pch35 = "gclk_s5",
       pch38 = "gclk_tcc4",
       pch40 = "gclk_adc0", pch41 = "gclk_adc1",
+      pch6  = "gclk_freqm", pch32 = "gclk_ac",
+      pch42 = "gclk_dac",
     }
   }
   object nvmctrl "samd51.nvmctrl" { size = 1M, image = "firmware", seed = seed, pac = pac, perid = 34 }
@@ -168,14 +173,19 @@ machine "samd51j20a" {
   object adc0 "samd51.adc" { clock = gclk_adc0, pac = pac, perid = 103 }
   object adc1 "samd51.adc" { clock = gclk_adc1, client = true, pac = pac, perid = 104 }
 
+  # The comparators compare millivolt levels too (AIN0..3 at 0 V until set),
+  # and DAC0's output is an internal input of both ADCs and the AC: the DAC
+  # hands every change of it to the blocks it links. The FREQM counts
+  # channel 5 against channel 6 from the rates `clocks` computes.
+  object ac    "samd51.ac"    { clock = gclk_ac, pac = pac, perid = 72 }
+  object dac   "samd51.dac"   { clock = gclk_dac, adc0 = adc0, adc1 = adc1, ac = ac, pac = pac, perid = 105 }
+  object freqm "samd51.freqm" { clock = gclk_freqm, clocks = clocks, pac = pac, perid = 11 }
+
   # What is on the die and not in the model; see the header.
-  object freqm   "samd51.absent" { }
   object hmatrix "samd51.absent" { }
   object pdec    "samd51.absent" { }
-  object ac      "samd51.absent" { }
   object pukcc   "samd51.absent" { }
   object ccl     "samd51.absent" { }
-  object dac     "samd51.absent" { }
   object i2s     "samd51.absent" { }
   object pcc     "samd51.absent" { }
 
@@ -351,6 +361,13 @@ machine "samd51j20a" {
   wire adc0.resrdy       -> cpu.irq119
   wire adc1.other        -> cpu.irq120
   wire adc1.resrdy       -> cpu.irq121
+  wire freqm.irq         -> cpu.irq28
+  wire ac.irq            -> cpu.irq122
+  wire dac.other         -> cpu.irq123
+  wire dac.empty0        -> cpu.irq124
+  wire dac.empty1        -> cpu.irq125
+  wire dac.resrdy0       -> cpu.irq126
+  wire dac.resrdy1       -> cpu.irq127
   wire aes.irq           -> cpu.irq130
   wire trng.irq          -> cpu.irq131
   wire icm.irq           -> cpu.irq132
@@ -448,6 +465,13 @@ machine "samd51j20a" {
   wire tcc4.dma-mc0 -> dmac.trig42
   wire tcc4.dma-mc1 -> dmac.trig43
 
+  # The DAC's buffer-empty and filter result requests
+  # (`DAC_DMAC_ID_EMPTY0/1`, `DAC_DMAC_ID_RESRDY0/1`).
+  wire dac.dma-empty0  -> dmac.trig72
+  wire dac.dma-empty1  -> dmac.trig73
+  wire dac.dma-resrdy0 -> dmac.trig74
+  wire dac.dma-resrdy1 -> dmac.trig75
+
   # The RTC follows OSC32KCTRL's choice of a 1.024 kHz source; the DSU's
   # STATUSB.PROT follows the NVMCTRL's security bit.
   wire clocks.rtc1k     -> rtc.osc1k
@@ -501,6 +525,13 @@ machine "samd51j20a" {
   wire adc0.ev-winmon   -> evsys.gen104
   wire adc1.ev-resrdy   -> evsys.gen105
   wire adc1.ev-winmon   -> evsys.gen106
+  wire ac.ev-comp0      -> evsys.gen107
+  wire ac.ev-comp1      -> evsys.gen108
+  wire ac.ev-win0       -> evsys.gen109
+  wire dac.ev-empty0    -> evsys.gen110
+  wire dac.ev-empty1    -> evsys.gen111
+  wire dac.ev-resrdy0   -> evsys.gen112
+  wire dac.ev-resrdy1   -> evsys.gen113
   wire tcc0.ev-ovf     -> evsys.gen41
   wire tcc0.ev-trg     -> evsys.gen42
   wire tcc0.ev-cnt     -> evsys.gen43
@@ -601,6 +632,16 @@ machine "samd51j20a" {
   wire evsys.user56  -> adc0.flush
   wire evsys.user57  -> adc1.start
   wire evsys.user58  -> adc1.flush
+  wire evsys.user59  -> ac.soc0
+  wire evsys.user60  -> ac.soc1
+  wire evsys.user61  -> dac.start0
+  wire evsys.user62  -> dac.start1
+
+  # The comparators' outputs onto the CMPn pins, function M.
+  wire ac.cmp0 -> port.fnm_pa12
+  wire ac.cmp0 -> port.fnm_pa18
+  wire ac.cmp1 -> port.fnm_pa13
+  wire ac.cmp1 -> port.fnm_pa19
 
   # The waveform outputs onto the pins that carry them, on the function
   # the I/O multiplexing table gives (pio/samd51j20a.h): E for the TCs,

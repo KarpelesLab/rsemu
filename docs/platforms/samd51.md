@@ -125,6 +125,9 @@ nothing listens to is advanced as lazily as before.
 | DMAC | `samd51.dmac` | 32 channels, linked descriptors in SRAM, software and peripheral triggers, block/burst/transaction actions; an action completes at once, a software trigger inside its write and a peripheral request one CPU clock after it rises; event inputs on channels 0–7 and outputs on 0–3; a request a peripheral pulses is latched until an action takes it; the CRC engine: CRC-16 and CRC-32 from `CRCDATAIN` or a channel, memory CRC generation and monitoring |
 | USB | `samd51.usb` | device mode at full speed on a USB bus: endpoint descriptors in SRAM, SETUP/IN/OUT, multi-packet, stalls, reset, SOF |
 | ADC0, ADC1 | `samd51.adc` | conversions of millivolt levels (`ain-mv`, the supplies, the bandgap and sensors as properties), 8/10/12 bits, single-ended and differential, averaging and oversampling, offset/gain correction, the window monitor, free-running, DMA requests and DMA sequencing, start/flush event inputs; no host–client pairing |
+| DAC | `samd51.dac` | two 12-bit DACs or one differential, on `GCLK_DAC`: the 24-cycle conversion and 12-cycle pipeline, `DATA` writes or start events moving `DATABUF`, underrun, dithering (16 sub-codes), the third-order SINC interpolator (integrated or standalone into `RESULT`), EMPTY/RESRDY DMA requests and events; outputs in millivolts, DAC0 handed to the ADCs' and the AC's internal input; no start-up time or refresh |
+| AC | `samd51.ac` | two comparators of millivolt levels (`AIN0..3`, the VDDANA scalers, the bandgap, DAC0), sampled on `GCLK_AC`: continuous and single-shot, 3/5-sample majority filters, hysteresis, swap, window mode, `INTSEL`/`WINTSEL` interrupts, level event outputs and start events, the `CMPn` pins |
+| FREQM | `samd51.freqm` | generic clock channel 5 counted against channel 6 for `REFNUM` periods, from the exact rates `samd51.clocks` computes; `OVF` past 24 bits |
 | AES | `samd51.aes` | AES-128/192/256 in ECB, CBC, OFB, CFB (8 to 128-bit segments), CTR (16-bit counter), CCM (CTR or CBC-MAC with `LOD`) and GCM (hash key, GHASH, `GFMUL`, `EOM` and `CIPLEN`), `XORKEY`, the two DMA requests |
 | TRNG | `samd51.trng` | a word every 84 APB cycles from the board's seed; entropy meter |
 | ICM | `samd51.icm` | SHA-1/224/256 over descriptor regions, one pass, digest written or compared |
@@ -186,11 +189,11 @@ reset the PAC protects the DSU, as `STATUSB`'s reset value says.
   is the same trace taken once a firmware runs to its main loop.
 * **PUKCC**, the public-key coprocessor used through its ROM library: its
   ROM, RAM and register block are not mapped.
-* The DAC, AC, FREQM, PDEC, CCL, I2S and PCC are read-as-zero placeholders.
+* PDEC, CCL, I2S and PCC are read-as-zero placeholders.
 * SDHC0 has no e.MMC boot operation, SDIO card interrupt or suspend/resume
   command handling; the QSPI's DDR reads take the same (zero) time as SDR.
 * Of the event system's generators and users, those of blocks that are
-  placeholders (the DAC, AC, PDEC, CCL, the CM4 trace) are not wired;
+  placeholders (PDEC, CCL, the CM4 trace) are not wired;
   neither are the TRNG's `READY` or the RTC's tamper input. The TCC's
   host/client mode and fault input filters (`FILTERVAL`), the circular
   buffers' moved DMA request timing, capture from pins, and the latency of an
@@ -225,6 +228,12 @@ HardFault and the PAC's flag, a store to its `INTFLAG` let through.
 generic clock converting the scaled I/O supply and the bandgap against
 VDDANA, one conversion per RESRDY interrupt while the core sleeps; and ADC0
 free-running into a DMAC channel through its RESRDY request.
+
+`tests/samd51_analog.rs` does the same for the analog blocks: DAC0
+converting a value that ADC0 converts back through its internal input; the
+AC comparing a level the host sets on AIN0 with DAC0, its output on PA12,
+following DAC0 as it moves; the FREQM counting the 48 MHz DFLL against the
+32.768 kHz ultra-low-power oscillator; and a snapshot carrying the levels.
 
 `tests/samd51_storage.rs` does the same for the storage controllers: the
 QSPI reading a W25Q's JEDEC ID through its window, programming a word,
