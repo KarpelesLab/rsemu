@@ -264,16 +264,62 @@ impl<'e, 'a> NativeCall<'e, 'a> {
     }
 
     /// Read `buf.len()` bytes from `addr`, a word access per four bytes.
+    ///
+    /// Memory takes the run whole. A device's registers refuse a run of
+    /// arbitrary length, so there the bytes are read as a `memcpy` reads
+    /// them: aligned words, and single bytes before and after — ESP-IDF
+    /// copies a flash controller's data registers out with the ROM's
+    /// `memcpy`.
     pub fn read_bytes(&mut self, addr: u32, buf: &mut [u8]) -> bool {
         self.ex.charge_cycles(buf.len().div_ceil(4) as u64);
         let (space, attrs) = self.ex.space_and_attrs();
-        space.read_bytes(u64::from(addr), buf, attrs).is_ok()
+        if space.read_bytes(u64::from(addr), buf, attrs).is_ok() {
+            return true;
+        }
+        let mut at = 0usize;
+        while at < buf.len() {
+            let a = addr.wrapping_add(at as u32);
+            if a % 4 == 0 && buf.len() - at >= 4 {
+                let Ok(v) = space.read(u64::from(a), Width::U32, attrs) else {
+                    return false;
+                };
+                buf[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+                at += 4;
+            } else {
+                let Ok(v) = space.read(u64::from(a), Width::U8, attrs) else {
+                    return false;
+                };
+                buf[at] = v as u8;
+                at += 1;
+            }
+        }
+        true
     }
 
-    /// Write `buf` at `addr`, a word access per four bytes.
+    /// Write `buf` at `addr`, a word access per four bytes; to a device's
+    /// registers as [`read_bytes`](Self::read_bytes) reads them.
     pub fn write_bytes(&mut self, addr: u32, buf: &[u8]) -> bool {
         self.ex.charge_cycles(buf.len().div_ceil(4) as u64);
         let (space, attrs) = self.ex.space_and_attrs();
-        space.write_bytes(u64::from(addr), buf, attrs).is_ok()
+        if space.write_bytes(u64::from(addr), buf, attrs).is_ok() {
+            return true;
+        }
+        let mut at = 0usize;
+        while at < buf.len() {
+            let a = addr.wrapping_add(at as u32);
+            if a % 4 == 0 && buf.len() - at >= 4 {
+                let v = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+                if space.write(u64::from(a), Width::U32, u64::from(v), attrs).is_err() {
+                    return false;
+                }
+                at += 4;
+            } else {
+                if space.write(u64::from(a), Width::U8, u64::from(buf[at]), attrs).is_err() {
+                    return false;
+                }
+                at += 1;
+            }
+        }
+        true
     }
 }
