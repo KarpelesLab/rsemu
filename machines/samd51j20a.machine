@@ -357,6 +357,10 @@ machine "samd51j20a" {
   wire sercom5.dma-rx -> dmac.trig14
   wire sercom5.dma-tx -> dmac.trig15
 
+  # The AES engine's input and output requests (AES_DMAC_ID_WR/RD).
+  wire aes.dma-wr -> dmac.trig81
+  wire aes.dma-rd -> dmac.trig82
+
   # The RTC follows OSC32KCTRL's choice of a 1.024 kHz source; the DSU's
   # STATUSB.PROT follows the NVMCTRL's security bit.
   wire clocks.rtc1k     -> rtc.osc1k

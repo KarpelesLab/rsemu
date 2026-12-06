@@ -8,6 +8,8 @@
 //!   its block.
 //! * The TRNG's words are the seed's: the same seed gives the same words.
 //! * A DMAC channel copies a block from flash to SRAM on a software trigger.
+//! * The AES engine encrypts two blocks the DMAC feeds it and takes from it
+//!   on its two DMA requests.
 //! * The USB device attaches, takes the host's reset, and answers the first
 //!   request of an enumeration, GET_DESCRIPTOR(device).
 //! * A snapshot taken mid-run restores to the same state hash.
@@ -387,6 +389,83 @@ const USB: [u8; 180] = [
     0x03, 0x01, 0x00, 0xbf,
 ];
 
+/// ```text
+/// @ AES-128 ECB through the DMAC: channel 0 on AES_DMAC_ID_WR (81) feeds two
+/// @ FIPS-197 C.1 blocks to INDATA four words a burst, channel 1 on
+/// @ AES_DMAC_ID_RD (82) takes each result to 0x20001000; TCMPL on channel 1
+/// @ polled, then 0x600d at 0x20001100.
+///         .syntax unified
+///         .thumb
+///         .equ DMAC, 0x4100a000
+///         .equ AES,  0x42002400
+/// reset:
+///         ldr     r0, =0x20000000         @ the descriptor section
+///         ldr     r1, =0x20000100         @ the write-back section
+///         ldr     r2, =0x00080609         @ BTCNT 8 | SRCINC, words, BLOCKACT INT, VALID
+///         str     r2, [r0, #0]
+///         ldr     r2, =plain_end
+///         str     r2, [r0, #4]            @ SRCADDR: the end of the plaintext
+///         ldr     r2, =AES + 0x38
+///         str     r2, [r0, #8]            @ DSTADDR: INDATA
+///         movs    r2, #0
+///         str     r2, [r0, #12]           @ DESCADDR: the last block
+///         ldr     r2, =0x00080a09         @ BTCNT 8 | DSTINC, words, BLOCKACT INT, VALID
+///         str     r2, [r0, #16]
+///         ldr     r2, =AES + 0x38
+///         str     r2, [r0, #20]           @ SRCADDR: INDATA
+///         ldr     r2, =0x20001020
+///         str     r2, [r0, #24]           @ DSTADDR: the end of the result
+///         movs    r2, #0
+///         str     r2, [r0, #28]
+///         ldr     r3, =DMAC
+///         str     r0, [r3, #0x34]         @ BASEADDR
+///         str     r1, [r3, #0x38]         @ WRBADDR
+///         movs    r2, #2
+///         strh    r2, [r3, #0x00]         @ CTRL: DMAENABLE
+///         ldr     r2, =0x03205102         @ BURSTLEN 4, TRIGACT burst, TRIGSRC 81, ENABLE
+///         str     r2, [r3, #0x40]         @ CHCTRLA0
+///         ldr     r2, =0x03205202         @ the same on TRIGSRC 82
+///         str     r2, [r3, #0x50]         @ CHCTRLA1
+///         ldr     r4, =AES
+///         ldr     r2, =0x03020100         @ the key 000102...0f
+///         str     r2, [r4, #0x0c]
+///         ldr     r2, =0x07060504
+///         str     r2, [r4, #0x10]
+///         ldr     r2, =0x0b0a0908
+///         str     r2, [r4, #0x14]
+///         ldr     r2, =0x0f0e0d0c
+///         str     r2, [r4, #0x18]
+///         movw    r2, #0x0c02             @ STARTMODE auto | CIPHER | ECB | ENABLE
+///         str     r2, [r4, #0x00]
+/// 1:      ldrb    r2, [r3, #0x5e]         @ CHINTFLAG1
+///         tst     r2, #2
+///         beq     1b                      @ until TCMPL
+///         ldr     r4, =0x20001100
+///         movw    r5, #0x600d
+///         str     r5, [r4]
+/// done:   b       done
+///         .ltorg
+///         .align  2
+/// plain:
+///         .word   0x33221100, 0x77665544, 0xbbaa9988, 0xffeeddcc
+///         .word   0x33221100, 0x77665544, 0xbbaa9988, 0xffeeddcc
+/// plain_end:
+/// ```
+const AES_DMA: [u8; 192] = [
+    0x4f, 0xf0, 0x00, 0x50, 0x17, 0x49, 0x18, 0x4a, 0x02, 0x60, 0x18, 0x4a, 0x42, 0x60, 0x18, 0x4a,
+    0x82, 0x60, 0x00, 0x22, 0xc2, 0x60, 0x17, 0x4a, 0x02, 0x61, 0x15, 0x4a, 0x42, 0x61, 0x16, 0x4a,
+    0x82, 0x61, 0x00, 0x22, 0xc2, 0x61, 0x15, 0x4b, 0x58, 0x63, 0x99, 0x63, 0x02, 0x22, 0x1a, 0x80,
+    0x13, 0x4a, 0x1a, 0x64, 0x13, 0x4a, 0x1a, 0x65, 0x13, 0x4c, 0x14, 0x4a, 0xe2, 0x60, 0x14, 0x4a,
+    0x22, 0x61, 0x14, 0x4a, 0x62, 0x61, 0x14, 0x4a, 0xa2, 0x61, 0x40, 0xf6, 0x02, 0x42, 0x22, 0x60,
+    0x93, 0xf8, 0x5e, 0x20, 0x12, 0xf0, 0x02, 0x0f, 0xfa, 0xd0, 0x10, 0x4c, 0x46, 0xf2, 0x0d, 0x05,
+    0x25, 0x60, 0xfe, 0xe7, 0x00, 0x01, 0x00, 0x20, 0x09, 0x06, 0x08, 0x00, 0xc0, 0x04, 0x00, 0x00,
+    0x38, 0x24, 0x00, 0x42, 0x09, 0x0a, 0x08, 0x00, 0x20, 0x10, 0x00, 0x20, 0x00, 0xa0, 0x00, 0x41,
+    0x02, 0x51, 0x20, 0x03, 0x02, 0x52, 0x20, 0x03, 0x00, 0x24, 0x00, 0x42, 0x00, 0x01, 0x02, 0x03,
+    0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x00, 0x11, 0x00, 0x20,
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+];
+
 /// A flash image: the vector table — the stack, the reset vector at
 /// `ENTRY`, and each `(irq, handler)` — then `program` at `ENTRY`.
 fn image(program: &[u8], handlers: &[(usize, u32)]) -> Vec<u8> {
@@ -608,4 +687,24 @@ fn the_usb_device_is_reset_and_enumeration_starts() {
     );
     run_us(&mut m, 2_000);
     assert_eq!(peek(&m, 0x2000_1008), 0x600d, "and TRCPT1");
+}
+
+#[test]
+fn the_dmac_feeds_the_aes_and_takes_its_results() {
+    let (mut m, _port) = boot(image(&AES_DMA, &[]));
+    run_us(&mut m, 2_000);
+    assert_eq!(
+        peek(&m, 0x2000_1100),
+        0x600d,
+        "TCMPL came on the read channel"
+    );
+    // FIPS-197 C.1: 69c4e0d86a7b0430d8cdb78070b4c55a, twice.
+    let expect = [0xd8e0_c469, 0x3004_7b6a, 0x80b7_cdd8, 0x5ac5_b470];
+    for i in 0..8u64 {
+        assert_eq!(
+            peek(&m, 0x2000_1000 + 4 * i),
+            expect[i as usize % 4],
+            "word {i}"
+        );
+    }
 }

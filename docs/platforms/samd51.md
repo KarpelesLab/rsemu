@@ -30,8 +30,9 @@ USART, is the console; the USB device is on the USB bus `usb`.
   values, interrupt numbers, generic clock channel and DMA trigger numbers,
   `CHIP_DSU_DID` and the EIC pin functions came from there. No code from it
   is reproduced.
-* FIPS-197 and NIST SP 800-38A for the AES modes (through `purecrypto`,
-  tested against their vectors); FIPS 180-4 for the SHA compression the ICM
+* FIPS-197 and NIST SP 800-38A and 800-38D for the AES modes (the cipher
+  through `purecrypto`, GHASH written out in `aes.rs`, all tested against
+  their vectors); FIPS 180-4 for the SHA compression the ICM
   runs (written out in `icm.rs`, tested against the DS's own example).
 
 No emulator source of any licence was consulted, and no vendor driver
@@ -89,9 +90,9 @@ The RTC keeps a 32.768 kHz can of its own; `OSC32KCTRL.RTCCTRL` choosing a
 | TC0–TC5 | `samd51.tc` | 8/16/32-bit counters, prescaler, compares, overflow, one-shot, buffers; no waveform pins, capture or events |
 | TCC0–TCC4 | `samd51.tcc` | the same as counters, 24 or 16 bits; no PWM features |
 | RTC | `samd51.rtc` | 32/16-bit counters with compares, clock/calendar with alarms, periodic flags, backup registers |
-| DMAC | `samd51.dmac` | 32 channels, linked descriptors in SRAM, software and peripheral triggers, block/burst/transaction actions; transfers complete at once; no CRC engine |
+| DMAC | `samd51.dmac` | 32 channels, linked descriptors in SRAM, software and peripheral triggers, block/burst/transaction actions; an action completes at once, a software trigger inside its write and a peripheral request one CPU clock after it rises; no CRC engine |
 | USB | `samd51.usb` | device mode at full speed on a USB bus: endpoint descriptors in SRAM, SETUP/IN/OUT, multi-packet, stalls, reset, SOF |
-| AES | `samd51.aes` | AES-128/192/256 in ECB, CBC, OFB, CFB-128, CTR; no GCM |
+| AES | `samd51.aes` | AES-128/192/256 in ECB, CBC, OFB, CFB (8 to 128-bit segments), CTR (16-bit counter), CCM (CTR or CBC-MAC with `LOD`) and GCM (hash key, GHASH, `GFMUL`, `EOM` and `CIPLEN`), `XORKEY`, the two DMA requests |
 | TRNG | `samd51.trng` | a word every 84 APB cycles from the board's seed; entropy meter |
 | ICM | `samd51.icm` | SHA-1/224/256 over descriptor regions, one pass, digest written or compared |
 
@@ -108,7 +109,7 @@ read a debugger makes is free of side effects.
   ROM, RAM and register block are not mapped.
 * **SDHC0** (the microSD slot), **QSPI**, the SmartEEPROM, the ADCs, the
   DAC, AC, FREQM, PDEC, CCL, I2S and PCC are read-as-zero placeholders.
-* Event routing (EVSYS users), every waveform output, capture, GCM, the DMAC's
+* Event routing (EVSYS users), every waveform output, capture, the DMAC's
   CRC engine, and PAC enforcement, as the table says.
 * `CTRLB.DETACH` and `DADD` are the only USB signalling beyond
   transactions: no suspend, resume, remote wakeup or LPM.
