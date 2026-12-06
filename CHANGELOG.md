@@ -7,6 +7,170 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.28](https://github.com/KarpelesLab/rsemu/compare/v0.0.27...v0.0.28) - 2026-12-06
+
+### Added
+
+- *(machine)* two MCUs on one board, with a bit-banged I2C bridge and a shared SPI panel
+- *(machine)* the M5StickV's OV7740, and Krux scans a QR code through it
+- *(dev-atecc)* decode the single wire from a GPIO pin's edges and answer on it
+- *(machine)* stm32h747/h757 fit four THD89 stand-ins on I2C4, and the OneKey Pro bootloader reaches its USB interface
+- *(dev-thd89)* a black-box stand-in for the THD89 secure element
+- *(dev-cst3xx)* a Hynitron CST3xx-class touch controller on I2C at 0x1A
+- *(machine)* stm32h747/h757 fit an eMMC on SDMMC1, and the OneKey Pro bootloader mounts it
+- *(dev-emmc)* an eMMC on the SD/MMC card bus
+- *(dev-stm32-aes)* the L4/L4+ AES accelerator, placed on stm32l4s5
+- *(machine)* stm32h747/h757 take the HSE crystal as a parameter and fit the OneKey Pro's GT911
+- *(dev-gt911)* the Goodix GT911 five-point touch controller
+- *(dev-stm32)* register upgrade steps for the st.rcc, st.pwr and st.flash-h7 snapshot bumps
+- *(machine)* the M5StickV board, and Krux reaches its home menu on it
+- *(machine)* the S3's USB OTG core masters memory for its device DMA
+- *(dev-usb-dwc2)* buffer DMA in device mode for the ESP32-S3 and H7 cores
+- *(cpu-xtensa)* execute the ESP32-S3 PIE arithmetic
+- *(cpu-xtensa)* decode and disassemble all 220 ESP32-S3 PIE instructions
+- *(machine)* operate Jade from the host keyboard on the esp32 boards
+- *(machine)* stm32h747 and stm32h757, the M7 side with the DSI host at 0x50000000
+- *(dev-stm32)* the dual-core H7's RCC, PWR, flash options and HSEM as its M7 sees them
+- *(bus-usb)* snapshot a ControlTransfer mid-flight, and keep a gadget port's enable across a load
+- *(machine)* Jade v1.1 and Jade Plus reach their UI on the esp32 boards
+- *(dev-sgm7220)* the SG Micro SGM7220 USB Type-C port controller
+- *(dev-usb-dwc2)* the ESP32-S3's USB OTG core
+- *(dev-esp32)* interrupt sources one core sees alone
+- *(dev-esp32)* the ESP32 timer groups' LAC timer
+- *(cpu-xtensa)* the ESP32-S3's PIE register file and data movement
+- *(machine)* the camera on raspi0, picamera to a host scene end to end
+- *(dev-bcm2835)* VCHIQ and an MMAL camera behind it, as bcm2835.vchiq
+- *(machine)* place the clock recovery system on the STM32U5 boards
+- *(dev-samd51)* the rest of the PUKCL — GF(2^n), CRT, PrimeGen, Rng, QuickDualMul
+- *(dev-esp32)* a behavioural model of the ESP32 and ESP32-S3 mask ROMs
+- *(cpu-xtensa)* a native-code hook, MEMCTL, the external register bus and SALT
+- *(dev-samd51)* the PUKCC as a behavioural model of its ROM library
+- *(machine)* the BitBox02's SH1107 OLED on SERCOM3
+- *(dev-ssd1306)* the Sino Wealth SH1107 as a variant
+- *(machine)* SeedSigner OS runs on the seedsigner board
+- *(dev-st77xx)* a mount property for a glass fitted turned
+- *(dev-bcm2835)* SPI0 selects through GPIO 8 and 7 as well
+- *(dev-atecc)* the data zone as a plain property, data-hex
+- *(dev-samd51)* TCC fault filters, continuously judged faults, moved circular DMA requests
+- *(dev-samd51)* TC capture from its pins, and a retrigger's DMA request
+- *(machine)* a BitBox02 board that runs a released firmware to its UI
+- *(dev-samd51)* the PTC touch controller behind ADC0
+- *(dev-atecc)* the configuration zone and the counters as plain properties
+- *(dev-atecc)* a wake from the SDA pin, and parts that come up with slots locked
+- *(machine)* the CCL, PDEC, I2S and PCC on the samd51j20a board
+- *(dev-samd51)* the I2S, as samd51.i2s
+- *(dev-samd51)* the PCC, as samd51.pcc
+- *(dev-samd51)* the PDEC, as samd51.pdec
+- *(dev-samd51)* the CCL, as samd51.ccl
+- *(dev-samd51)* the PORT's peripheral input pins as mux outputs
+- *(machine)* the DAC, AC and FREQM on the samd51j20a board
+- *(dev-samd51)* the DAC, the analog comparators and the frequency meter
+- *(dev-samd51)* TC/TCC DMA requests and the TCC's ramps, dithering and recoverable faults
+- *(dev-samd51)* the DMAC's CRC engine, and latched peripheral requests
+- *(machine)* the samd51j20a's ADC events on the EVSYS
+- *(dev-samd51)* the PAC's access error as an event
+- *(dev-samd51)* DMAC event inputs and outputs
+- *(machine)* wire the samd51j20a's events and waveform pins
+- *(dev-samd51)* TC and TCC waveforms, capture and event actions
+- *(dev-samd51)* route events through the EVSYS
+- *(machine)* the seedsigner board, raspi0 with the Waveshare 1.3" HAT
+- *(machine)* `extends`, and includes of the descriptions a build ships
+- *(dev-bcm2835)* apply config.txt's dtoverlay= to the device tree
+- *(machine)* USB on the raspi0, the OTG core as a buffer-DMA host
+- *(dev-usb)* the BCM2835's dwc2 core, with buffer DMA on the host channels
+- *(dev-samd51)* the QSPI and SDHC0 on the samd51j20a board
+- *(dev-bcm2835)* the SDHOST, the SD host the stock tree gives the card
+- *(dev-samd51)* the SAM D5x ADCs, as samd51.adc, on the samd51j20a board
+- *(machine)* the RTC and SDMMC1 on the U5 boards
+- *(dev-stm32-sdmmc)* the STM32U5's SDMMC as variant "u5"
+- *(dev-stm32-rtc)* the STM32U5's RTC as variant "u5" of st.rtc
+- *(dev-samd51)* enforce the PAC's write protection
+- *(dev-samd51)* the SmartEEPROM behind 0x44000000
+- *(dev-samd51)* AES GCM and CCM, narrow CFB segments and DMA requests
+- *(machine)* PKA on the U585 boards
+- *(dev-stm32-pka)* the STM32U5's public key accelerator, as st.pka
+- *(dev-st77xx)* a glass property for the panel's polarity
+- *(jit)* run the arm64 host backend on macOS Apple silicon
+
+### Fixed
+
+- *(dev-stm32-sysboot)* let an acknowledge consume only the byte its read presented
+- *(machine)* pull dev-stm32-crs into machine-stm32u575
+- *(dev-stm32-dma)* gate the on-demand routing on both DMAMUX and the SPI
+- *(dev-flash-spinor)* count dummy phases in clocks at the width they arrive on
+- *(dev-flash-spinor)* model the Micron N25Q so stm32f469's Quad I/O reads answer
+- *(dev-stm32-i2c)* honour POS, so a two-byte master read gets both bytes and BTF
+- *(dev-stm32-sdio)* pace SD transfers on a board, not only in unit tests
+- *(dev-stm32-sdmmc)* hold DATAEND on an unpaced receive until the FIFO is empty
+- *(dev-stm32-sdmmc)* send a no-response command into an empty slot
+- *(dev-stm32-sdmmc)* pace a polled card-to-host transfer by SDMMC_CK
+- *(cpu-xtensa)* decode mv.qr from an odd-numbered source register
+- *(dev-stm32-flash)* program the L4/L4+ OTP area once per double word
+- *(dev-stm32-flash)* an F2/F4 program costs tPROG, from the core's own time
+- *(dev-stm32-flash)* take byte and half-word accesses to the F2/F4 registers
+- *(dev-fmc)* read SDCMR's MODE and CTB bits back as zero
+- *(dev-ssd1322)* wire glass rows through the COM pads per Figures 10-6/10-7
+- *(dev-st25dv)* give an RF command its time on the air, so RF_ACTIVITY reaches GPO
+- *(dev-spi-h7)* a full-duplex DMA transfer clocks its last frame and ends in EOT
+- *(dev-usart)* take byte and half-word accesses on the f4 layout
+- *(dev-k210)* Krux boots to MaixPy: SPI3 DMA keeps pace, XIP, ROM printf, both harts
+- *(sched)* hold a lazy device's peek weakly so its machine is freed
+- *(dev-esp32)* the S3's caches start enabled and a freeze reports thawing
+- *(dev-esp32)* flash user transactions clear FLASH_PE and run dummies at the read width
+- *(cpu-xtensa)* a native handler's byte copies reach device registers
+- *(cpu-xtensa)* F64R_LO/HI and F64S are not coprocessor 0's
+- *(jit)* give the aarch64 context the deferred-load fields the x86 one gained
+- *(dev-stm32-firewall)* judge only what the firewall snoops, flash and SRAM1
+- *(cpu-arm-v7m)* SysTick with CLKSOURCE clear counts the board's reference clock
+- *(dev-stm32-exti)* a reset keeps the level each wired line is at
+- *(machine)* the F4 clock tree follows RCC and an APB read costs its transfer
+- *(dev-stm32-dmamux)* serve an SPI's DMA requests on demand through the DMAMUX
+- *(dev-stm32-sdio)* pace a polled card-to-host transfer by SDIO_CK
+- *(dev-stm32-gpio)* an undriven pin reads its pull resistor
+- *(dev-usb-dwc2)* the F2/F4 core resets DCTL to zero, soft-connected
+- *(dev-samd51)* read ExpMod's exponent behind its spill word and unmask it
+- *(dev-esp32)* what ESP-IDF's startup polls for in the timers, SPI and caches
+- *(dev-stm32-octospi)* start each indirect transfer on the write RM0432 §19.4.8 names
+- *(machine)* the L4+'s option bytes at RM0432 Figure 2's addresses and a word read of FLASH_SIZE
+- *(jit)* fall back to mprotect when macOS refuses the MAP_JIT path
+- *(dev-optiga)* HMAC verify MACs the input data once, and any failure clears Auto
+- *(dev-samd51)* an ICM pass that ends on EOM leaves the ICM idle
+- *(dev-bcm2835)* answer GPIO's whole page, reading "gpio" past the registers
+- *(cpu-arm)* publish the A-profile core's position as it runs
+- *(machine)* a BitBox02 that comes up factory-installed, its keys the secure chip's
+- *(dev-samd51)* an I2C byte the SERCOM clocks in arrives a byte later
+- *(dev-samd51)* an RTC with its prescaler off still counts
+- *(dev-samd51)* put the I2S's and PCC's queued input in the snapshot
+- *(dev-samd51)* clock the CCL's flip-flops on GCLK_CCL
+- *(dev-stm32-sdmmc)* keep CLKCR.WIDBUS's low bit
+- *(dev-samd51)* serve DMAC peripheral requests from the scheduler
+- *(dev-nrf52)* keep each block's input pins alive once wired
+- *(dev-samd51)* keep each block's input pins alive once wired
+
+### Other
+
+- *(cpu-riscv)* skip a confirmed idle loop on the interpreter, exactly
+- *(dev-stm32)* copy the saved state out before locking the restored one
+- the S3's vector unit is complete, and QR scanning runs without its arithmetic
+- *(cpu-xtensa)* an S3 conformance program for the vector unit
+- *(machine)* gate the L4S5 SPI DMA test on its board's feature
+- *(cpu-xtensa)* rustfmt the PIE interpreter and use is_multiple_of
+- *(machine)* SeedSigner's QR scanner shows the camera on the HAT
+- *(dev-stm32-spi)* publish a catch-up's outputs from the lock it holds
+- *(sched)* answer an idle skip's deadline and a writer's tick without locks
+- *(jit)* let a v7-M load the TLB serves stay in generated code
+- *(machine)* boot real ESP-IDF images and Jade's firmware on the ESP32 boards
+- *(dev-stm32-spi)* take a frame's edges under one lock when no pin is connected
+- *(machine)* a wallet-shaped STM32L496 benchmark against real time
+- *(cpu-arm)* ask for fewer device deadlines and reads in a v7-M idle skip
+- *(cpu-arm)* keep the MPU's answers across stretches, and refusals beside the TLB
+- *(dev-stm32-spi)* a frame nothing hears is no scheduler event
+- *(machine)* record raspi0's state hash with SPI0's chip enables wired
+- *(dev-atecc)* is_multiple_of in the hex parser's length check
+- *(cpu-arm)* serve plain RAM from v7-M generated code with the MPU on
+- *(jit)* self-link a v7-M loop whose back edge is conditional
+- rustfmt and plain doc references for the samd51 timers
+
 ## [0.0.27](https://github.com/KarpelesLab/rsemu/compare/v0.0.26...v0.0.27) - 2026-12-05
 
 ### Added
