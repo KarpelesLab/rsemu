@@ -15,10 +15,11 @@
 //! * With `RSEMU_ONEKEY_PRO_BOOTLOADER` naming OneKey's published Pro
 //!   bootloader image (the `.signed.bin`, linked at 0x08020000), that image
 //!   runs without a fault through its display restart — the DSI Host and the
-//!   LTDC the boot stub started, stopped and started again — and its GT911
-//!   set-up, to its eMMC probe, where the board has no eMMC; its fatal-error
-//!   screen then takes a tap through the GT911 and restarts the device. The
-//!   image is not in the repository and is run as a black box.
+//!   LTDC the boot stub started, stopped and started again — its GT911
+//!   set-up, its eMMC's identification and bus switch, and the mount of a
+//!   FAT volume on it, to its secure element on SPI2, which has no model; its
+//!   fatal-error screen then takes a tap through the GT911 and restarts the
+//!   device. The image is not in the repository and is run as a black box.
 //!
 //! Every address and bit is `stm32h747xx.h`'s (cmsis-device-h7, Apache-2.0),
 //! checked against RM0399 Rev 5; the H757's are `stm32h757xx.h`'s. The
@@ -525,8 +526,66 @@ fn boardloader_stand_in(vectors: u32) -> Vec<u8> {
     image(&code)
 }
 
+/// The board's default eMMC user area, 64 MiB.
+const EMMC_BYTES: usize = 64 * 1024 * 1024;
+
+/// A blank FAT16 volume over the whole of a `bytes`-long device, with no
+/// partition table (the "super floppy" layout), as Microsoft's FAT
+/// specification (*FAT: General Overview of On-Disk Format*, v1.03) lays it
+/// out: the BPB in sector 0, two FATs of 128 sectors, a 512-entry root
+/// directory, then 2 KiB clusters. 64 MiB is 32 695 clusters, inside FAT16's
+/// range.
+fn fat16_image(bytes: usize) -> Vec<u8> {
+    const SECTOR: usize = 512;
+    const FAT_SECTORS: usize = 128;
+    let mut img = vec![0u8; bytes];
+    let total = (bytes / SECTOR) as u32;
+    let bs = &mut img[..SECTOR];
+    bs[0..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
+    bs[3..11].copy_from_slice(b"RSEMU   ");
+    bs[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes()); // BPB_BytsPerSec
+    bs[13] = 4; // BPB_SecPerClus
+    bs[14..16].copy_from_slice(&1u16.to_le_bytes()); // BPB_RsvdSecCnt
+    bs[16] = 2; // BPB_NumFATs
+    bs[17..19].copy_from_slice(&512u16.to_le_bytes()); // BPB_RootEntCnt
+    bs[21] = 0xf8; // BPB_Media
+    bs[22..24].copy_from_slice(&(FAT_SECTORS as u16).to_le_bytes()); // BPB_FATSz16
+    bs[24..26].copy_from_slice(&63u16.to_le_bytes());
+    bs[26..28].copy_from_slice(&255u16.to_le_bytes());
+    bs[32..36].copy_from_slice(&total.to_le_bytes()); // BPB_TotSec32
+    bs[36] = 0x80;
+    bs[38] = 0x29;
+    bs[39..43].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    bs[43..54].copy_from_slice(b"NO NAME    ");
+    bs[54..62].copy_from_slice(b"FAT16   ");
+    bs[510] = 0x55;
+    bs[511] = 0xaa;
+    for fat in 0..2 {
+        let at = SECTOR * (1 + fat * FAT_SECTORS);
+        img[at..at + 4].copy_from_slice(&[0xf8, 0xff, 0xff, 0xff]);
+    }
+    img
+}
+
+/// [`fat16_image`] as the one partition of an MBR, starting at sector 2048:
+/// the partition entry's type `0x06` (FAT16 over 32 MiB), its first sector
+/// and its length (the MBR layout as the FAT specification's §3 assumes it).
+fn mbr_fat16_image(bytes: usize) -> Vec<u8> {
+    const START: usize = 2048;
+    let volume = fat16_image(bytes - START * 512);
+    let mut img = vec![0u8; START * 512];
+    let entry = &mut img[446..462];
+    entry[4] = 0x06;
+    entry[8..12].copy_from_slice(&(START as u32).to_le_bytes());
+    entry[12..16].copy_from_slice(&((volume.len() / 512) as u32).to_le_bytes());
+    img[510] = 0x55;
+    img[511] = 0xaa;
+    img.extend_from_slice(&volume);
+    img
+}
+
 #[test]
-fn the_onekey_pro_bootloader_runs_to_its_emmc_and_restarts_on_a_tap() {
+fn the_onekey_pro_bootloader_mounts_its_emmc_and_restarts_on_a_tap() {
     let Ok(path) = std::env::var("RSEMU_ONEKEY_PRO_BOOTLOADER") else {
         eprintln!("RSEMU_ONEKEY_PRO_BOOTLOADER is not set; skipped");
         return;
@@ -550,6 +609,12 @@ fn the_onekey_pro_bootloader_runs_to_its_emmc_and_restarts_on_a_tap() {
         .with_bindings(bindings)
         .with_param("sdram2", "32M".to_string());
     options.realize.media.insert("firmware", flash);
+    // The eMMC's user area: a FAT volume where the bootloader mounts its
+    // data partition. The device's own is formatted at the factory.
+    options
+        .realize
+        .media
+        .insert("emmc", mbr_fat16_image(EMMC_BYTES));
     let registry = catalog::registry().expect("a registry");
     let entry = catalog::machine("stm32h747").expect("the board");
     let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
@@ -579,36 +644,45 @@ fn the_onekey_pro_bootloader_runs_to_its_emmc_and_restarts_on_a_tap() {
         Some(1),
         "LTDC_GCR.LTDCEN"
     );
-
-    // Then its GT911 on I2C1 at 0x5D: it reads the identity and the
-    // configuration, writes its own configuration back and commits it.
-    let touch = rsemu::dev::gt911::touch::get(&options.realize.hosts, "touch")
-        .expect("a GT911 port")
-        .expect("the board's GT911");
     for _ in 0..20 {
         m.run_for(GlobalTime::from_nanos(5_000_000))
             .expect("it runs");
         assert!(!cpu.is_locked_up(), "locked up at {:#010x}", cpu.pc());
     }
+
+    // Its GT911 on I2C1 at 0x5D: it read the identity and the configuration,
+    // and wrote and committed its own.
+    let touch = rsemu::dev::gt911::touch::get(&options.realize.hosts, "touch")
+        .expect("a GT911 port")
+        .expect("the board's GT911");
     assert_eq!(touch.register(0x8100), 1, "Config_Fresh written");
 
-    // Then the eMMC on SDMMC1: CMD1 with an eMMC's OCR (sector mode, the
-    // 2.7-3.6 V window). There is no eMMC model, so the bootloader stops at
-    // its fatal-error screen, which polls the touch controller.
+    // Its eMMC on SDMMC1: identified (CMD1 with a sector-mode OCR, CMD2, the
+    // SD card's CMD3 with argument 0, CMD7 to that address), its EXT_CSD
+    // read, and switched to an eight-bit DDR bus at high speed.
+    let emmc = rsemu::dev::sd::slots::get(&options.realize.hosts, "sd0")
+        .expect("the slot")
+        .expect("opened")
+        .card()
+        .expect("the board's eMMC");
+    assert!(emmc.is_mmc());
+    let ext = emmc.ext_csd().expect("an EXT_CSD");
+    assert_eq!(ext[183], 6, "BUS_WIDTH: 8 bits, DDR");
+    assert_eq!(ext[185], 1, "HS_TIMING: high speed");
+
+    // With the FAT volume, `emmc_fs_mount` succeeds and the bootloader goes
+    // on to its secure element on SPI2 — which has no model — and stops at
+    // its fatal-error screen, which polls the touch controller. (Over a
+    // blank user area it stops at the mount instead, and SPI2 stays off.)
     for _ in 0..200 {
         m.run_for(GlobalTime::from_nanos(5_000_000))
             .expect("it runs");
         assert!(!cpu.is_locked_up(), "locked up at {:#010x}", cpu.pc());
     }
     assert_eq!(
-        peek(&m, 0x5200_7008),
-        Some(0xc0ff_8000),
-        "SDMMC_ARGR: CMD1's OCR"
-    );
-    assert_eq!(
-        peek(&m, 0x5200_700c).map(|c| c & 0x3f),
+        peek(&m, 0x4000_3800).map(|c| c & 1),
         Some(1),
-        "SDMMC_CMDR: CMD1"
+        "SPI2_CR1.SPE: the secure element's bus is up"
     );
     assert_eq!(cpu.bus_faults().0, 0, "no bus fault");
     assert_eq!(

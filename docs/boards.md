@@ -561,10 +561,12 @@ Cortex-M4 is not modelled: the board's option bytes hold it (`BCM4` clear,
 is stored. A Goodix GT911 (`goodix.gt911`) sits on I2C1
 at 0x5D, where the OneKey Pro has its touch controller, and the HSE crystal
 is `-p hse=` (25 MHz by default, the DISCO's and, by its bootloader's clock
-code, the OneKey Pro's). OneKey's published Pro bootloader runs on it through
-the display restart that faulted on `stm32h743` (`DSI_CR`) and its GT911
-set-up to its eMMC probe — there is no eMMC model — and its fatal-error
-screen restarts the device on a tap.
+code, the OneKey Pro's). An eMMC (`mmc.emmc`, 64 MiB by default, `--media emmc=` or `--drive emmc=`)
+is on SDMMC1, where the OneKey Pro has its own. OneKey's published Pro
+bootloader runs on it through the display restart that faulted on
+`stm32h743` (`DSI_CR`), its GT911 set-up and its eMMC's bring-up, and mounts
+a FAT volume there, to its secure element on SPI2, which has no model; its
+fatal-error screen restarts the device on a tap.
 `rsemu run stm32h747 --media firmware=app.bin`.
 `stm32h757` is the same board as an **STM32H757XI**: the H747 with the H753's
 CRYP and HASH. `rsemu run stm32h757 --media firmware=app.bin`.

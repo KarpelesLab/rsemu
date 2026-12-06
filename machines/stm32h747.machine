@@ -33,6 +33,13 @@
 #   Fingers come from the host's touch port. Its `INT` is not drawn: that
 #   bootloader polls the coordinate buffer and arms no EXTI line, so which
 #   pin carries it is not something running it shows.
+# * **An eMMC** (`mmc.emmc`, JESD84-B51) on SDMMC1, where the OneKey Pro has
+#   its own (PC8-PC12 and PD2, AF12, and `CMD1` with a sector-mode OCR seen
+#   from what its bootloader sends): `emmc-size` bytes of user area (64 MiB
+#   by default; `--media emmc=` fills it), sector addressed, 4 MiB boot
+#   partitions and a 4 MiB RPMB without its authentication. OneKey's
+#   bootloader mounts a FAT volume from it (`tests/stm32h747_board.rs`
+#   builds one).
 # * **The dual-core controllers as the M7 sees them.** `st.rcc` with
 #   `cores = 2`: `RCC_GCR` (`BOOT_C1`/`BOOT_C2`, `WWxRSC`), the M4's gate bank
 #   `RCC_C2_*` at +0x190 — a peripheral either core allocates is clocked —
@@ -405,8 +412,12 @@ machine "stm32h747" {
   object otg1 "usb.dwc2" { clock = hse-osc * 48000000 / hse, bus = usb1-bus, variant = "h7", speed = "full" }
   object otg2 "usb.dwc2" { clock = hse-osc * 48000000 / hse, bus = usb2-bus, variant = "h7", speed = "full" }
 
-  # SDMMC1, the H7's own host controller with its internal DMA.
-  object sdmmc1 "stm32.sdmmc" { slot = sd-slot }
+  # SDMMC1, the H7's own host controller with its internal DMA. `clock` is
+  # its kernel clock: RCC_D1CCIPR.SDMMCSEL's reset choice is pll1_q_ck, whose
+  # frequency is the firmware's PLL setting and is not derived here, so it is
+  # fixed at 200 MHz. A polled card-to-host transfer crosses DAT at `SDMMC_CK`,
+  # that clock / (2 x CLKDIV) (RM0433 §55.10.2).
+  object sdmmc1 "stm32.sdmmc" { clock = hse-osc * 200000000 / hse, slot = sd-slot }
 
   # DMA1 and DMA2, the stream controller (RM0433 §16). One beat per AHB
   # cycle.
@@ -457,6 +468,22 @@ machine "stm32h747" {
   # the OneKey Pro's bootloader looks for its own: it reports the panel's
   # span, and fingers come from the host's touch port. Nothing else is on
   # I2C1, so firmware that never addresses 0x5D never meets it.
+  # An eMMC on SDMMC1, in `sd-slot`, where the OneKey Pro has its own: the
+  # user area `emmc-size` bytes, filled from `--media emmc=` when one is
+  # given -- or the host file itself with `--drive emmc=`, whose length then
+  # is the user area -- sector addressed as the bootloader asks for, with
+  # 4 MiB boot partitions and a 4 MiB RPMB. A board file or a test that
+  # wants an SD card instead puts an `sd.card` in another slot and points
+  # SDMMC1 at it.
+  param emmc-size = 64M
+  object emmc "mmc.emmc" {
+    slot        = sd-slot
+    size        = emmc-size
+    image       = "emmc?"
+    drive       = "emmc"
+    sector-mode = true
+  }
+
   param touch-address = 0x5d
   object touch "goodix.gt911" {
     clock   = hse-osc * 1000000 / hse
