@@ -502,7 +502,10 @@ beside another chip — two clock roots, two address spaces, one shared I2C bus
 — and `machines/tests/stm32c011-pair.machine` does exactly that, with one chip
 reading and writing the other over I2C. A blank C011 boots ST's I2C system
 bootloader, modelled from AN4221 and AN2606 rather than from a ROM, so the
-other chip can install its firmware the way a product's main MCU does.
+other chip can install its firmware the way a product's main MCU does. `machines/tests/stm32l4s5-gpu.machine` puts it
+beside an STM32L4S5 instead, the Coldcard Q's pairing: the L4S5 bit-bangs I2C
+to it through an `i2c.bridge` and both drive one ST7789 over shared SPI
+lines.
 `docs/platforms/stm32c0.md` has the account. `rsemu run stm32c011 --media firmware=app.bin`.
 `k210` is a **Kendryte K210**, the chip under the Maix modules and the
 M5StickV that Krux runs on: two RV64GC harts whose privileged architecture is

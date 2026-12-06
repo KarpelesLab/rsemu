@@ -43,6 +43,11 @@ KNOBS = [
         "true",
         "a reset cause resets the whole machine (true) or the core alone",
     ),
+    (
+        "spi1-link",
+        '"transactional"',
+        "SPI1 on spi1-bus (transactional) or on its sck/mosi/nss pins (wired)",
+    ),
 ]
 
 
@@ -177,9 +182,12 @@ def body():
   object crc  "st.crc"  { variant = "u5" }
 
   # I2C1: the v2 block, on a named bus a board shares with whatever else is
-  # on those two wires. SPI1: the 4-to-16-bit block with the FIFO.
+  # on those two wires. SPI1: the 4-to-16-bit block with the FIFO, on its
+  # named bus or, `wired`, on its `sck`/`mosi`/`nss` pins, which a board
+  # takes through the GPIO alternate-function inputs to a panel another
+  # chip also drives.
   object i2c1 "st.i2c-v2" { clock = pclk, link = "transactional", bus = i2c1-bus }
-  object spi1 "stm32.spi" { clock = pclk, variant = "f7", link = "transactional", bus = spi1-bus }
+  object spi1 "stm32.spi" { clock = pclk, variant = "f7", link = spi1-link, bus = spi1-bus }
 
   # ---------------------------------------------------------------------
   # The map

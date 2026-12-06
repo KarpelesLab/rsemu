@@ -120,6 +120,7 @@ features! {
     "dev-watchdog-pin",
     "dev-apb-bridge",
     "dev-i2c-regfile",
+    "dev-i2c-bridge",
     "dev-ak77xx",
     "dev-bu21023",
     "dev-ft6x06",

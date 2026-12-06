@@ -1,0 +1,108 @@
+# stm32l4s5-gpu — two MCUs on one board: an STM32L4S5 and an STM32C011
+# "GPU" co-processor sharing an ST7789 panel.
+#
+# The shape of the Coldcard Q (rsemu#184), cut down to the parts the two
+# chips share. It models no product — the product's own board lives
+# elsewhere — and it is not in the catalog: like the other files in
+# machines/tests/ it exists for one test, tests/stm32l4s5_gpu_board.rs,
+# which includes it by path. What the two chips share follows the owner's
+# clean-room description of the Q's hardware (`hw-reference/gpu.md`,
+# `display.md`, `gpio.md`); nothing here comes from any firmware's source.
+#
+# ---------------------------------------------------------------------------
+# One machine, two chips
+# ---------------------------------------------------------------------------
+#
+# Not two `Machine`s and a bridge between them: one machine with two of
+# everything, the shape machines/tests/heterogeneous.machine set down and
+# machines/tests/stm32c011-pair.machine uses for two C011s. One scheduler
+# orders both cores on one timeline, so a run is deterministic and a
+# snapshot is one state.
+#
+# * **The main chip is the base board.** `extends "stm32l4s5"` is the
+#   catalog L4S5 as it stands, its objects at the top level: `cpu`, `mem`,
+#   `gpioa`, the flash image in the `firmware` slot.
+# * **The co-processor is a template instance.** `instance gpu =
+#   stm32c011(...)` is the whole of machines/stm32c011-chip.machine,
+#   namespaced: `gpu.cpu`, `gpu.mem`, `gpu.gpioa`, its own `gpu.hsi48` RC
+#   as a second clock root. Its flash image is the `gpu-firmware` slot; an
+#   empty one is a blank part, which boots ST's I2C bootloader.
+# * **A reset stays on its chip** for the C011 (`system-reset = false`). The
+#   L4S5 keeps its catalog behaviour: a reset cause there resets the
+#   machine, the C011 included. On the Q the C011 has its own reset line
+#   (`G_RESET`, PE6), which this board does not wire.
+#
+# ---------------------------------------------------------------------------
+# What they share
+# ---------------------------------------------------------------------------
+#
+# **I2C, bit-banged.** The L4S5 reaches the C011 on PB6 (SCL) and PB7 (SDA)
+# as plain open-drain GPIO — gpio.md: "I2C1 — NFC + GPU is SOFTWARE
+# bit-banged", "plain open-drain PB6/PB7". Two nets with pull-ups. On the
+# C011's side the pads are an `i2c.bridge`: what the bit-banging host
+# clocks onto the nets is forwarded to the C011's I2C1 bus, `gpu-i2c`,
+# where the system bootloader answers at 0x64 and the C011's own I2C1
+# answers its slave address. The bridge polls a stretching bus on the
+# bootloader's 1 MHz clock.
+#
+# **The panel's SPI lines.** Both chips drive the ST7789's SCK, MOSI, CS and
+# D/C (display.md, gpu.md): the L4S5 on PA5/PA7 from SPI1 (AF5) with CS on
+# PA4 and D/C on PA8, the C011 on its own SPI1 — `spi1-link = "wired"` — and
+# two GPIOs. Each line is one resolved net with both chips' pads on it, so
+# the panel sees whichever one drives and a pad in input mode is not
+# driving. Two pads fighting is counted on the net (`Wire::contention`),
+# not resolved by fiat. Who drives is the firmware's business, settled the
+# Q's way: `G_CTRL` (L4S5 PE5, open-drain, pulled up) high means the main
+# chip owns the bus, low lets the GPU draw, and the GPU holds `G_BUSY` (L4S5
+# PE2, pulled down) high while it does.
+#
+# The C011 pins are this file's own choice — the description gives the
+# L4S5's, not the C011's:
+#
+#   C011 PB6/PB7  I2C1 (the bridge: the pads the bootloader answers on)
+#   C011 PA5      SPI1_SCK    C011 PA7  SPI1_MOSI
+#   C011 PA4      panel CS    C011 PA6  panel D/C
+#   C011 PA0      G_CTRL in   C011 PA3  G_BUSY out
+#
+# `LCD_TEAR` and the backlight are not wired: nothing here waits for them.
+
+include "stm32l4s5.machine"
+include "stm32c011-chip.machine"
+
+machine "stm32l4s5-gpu" extends "stm32l4s5" {
+  instance gpu = stm32c011(
+    firmware = "gpu-firmware", console = "gpu-console", usart1-port = "gpu-usart1",
+    i2c1-bus = "gpu-i2c", spi1-bus = "gpu-spi1", spi1-link = "wired",
+    system-reset = false
+  )
+
+  # -- I2C: PB6/PB7 bit-banged onto the C011's bus ---------------------------
+  object gpui2c "i2c.bridge" { clock = gpu.blclk, bus = "gpu-i2c" }
+  wire gpiob.p6 -> gpui2c.scl { pull = "up" }
+  wire gpui2c.scl -> gpiob.in6
+  wire gpiob.p7 -> gpui2c.sda { pull = "up" }
+  wire gpui2c.sda -> gpiob.in7
+
+  # -- the panel ---------------------------------------------------------------
+  object lcd "sitronix.st77xx" { variant = "st7789", interface = "spi4", width = 240, height = 320 }
+
+  # Each SPI block reaches its pins through its port's alternate function.
+  wire spi1.sck      -> gpioa.af5
+  wire spi1.mosi     -> gpioa.af7
+  wire gpu.spi1.sck  -> gpu.gpioa.af5
+  wire gpu.spi1.mosi -> gpu.gpioa.af7
+
+  # One net per panel line, both chips' pads on it.
+  wire gpioa.p5     -> lcd.sck  { pull = "down" }
+  wire gpu.gpioa.p5 -> lcd.sck
+  wire gpioa.p7     -> lcd.mosi { pull = "down" }
+  wire gpu.gpioa.p7 -> lcd.mosi
+  wire gpioa.p4     -> lcd.cs   { pull = "up" }
+  wire gpu.gpioa.p4 -> lcd.cs
+  wire gpioa.p8     -> lcd.dc   { pull = "up" }
+  wire gpu.gpioa.p6 -> lcd.dc
+
+  # -- bus ownership -------------------------------------------------------------
+  wire gpioe.p5     -> gpu.gpioa.in0 { pull = "up" }     # G_CTRL
+  wire gpu.gpioa.p3 -> gpioe.in2     { pull = "down" }   # G_BUSY
+}

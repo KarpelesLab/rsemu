@@ -161,6 +161,41 @@ they look like details and are not:
   then refuses to start never sends anything at all. `OpenDrain::learn_sources`
   sets every slot high when it builds the fan.
 
+### A bridge between the two links
+
+One bus is sometimes both. A host that **bit-bangs** I²C on two GPIO pins is
+a wired master — the pins are nets and the edges are all there is — while the
+chip it talks to answers **transactionally**: `st.sysboot` (the STM32C011's
+system bootloader) has no pins, only a face on a named `I2cBus`, and the C011's
+own `st.i2c-v2` answers its slave address there too. `i2c.bridge`
+(`dev-i2c-bridge`) is the seam: a `SlaveWires` on the board's two nets whose
+face forwards every call onto the bus as its master — START and address to
+`I2cBus::start`, bytes to `write`, a read split into `read_byte` (the falling
+edge that starts the byte) and `read_ack` (the ninth clock), STOP to `stop`.
+A slave behind it sees exactly the calls a transactional master would make.
+
+Three things it had to settle:
+
+- **Its bit lock sits under the fabric** (`BRIDGE_RANK`, `0x4480`). A device's
+  `SlaveWires` holds `WIRES_RANK` across the call into its face, and a bridge's
+  face takes the fabric's own lock inside that call; see "Lock order".
+- **A stretch is polled.** On the transactional side stretching is a question,
+  `I2cBus::stretching`; on the wire it is SCL held low. The engine pulls SCL
+  down at the end of a byte while the bus says so, and the bridge — lazily
+  advanced on the clock the board gives it — looks again every `poll` ticks and
+  lets go when the answer changes. Between stretches it has no events.
+- **Time passes between a byte and its acknowledge.** A transactional read takes
+  both at one instant; a bit-banged one takes nine clocks. `st.sysboot` used to
+  decide again at the acknowledge whether the byte it had put out was the
+  answer or a BUSY, so an erase that finished inside those nine clocks had its
+  ACK consumed by the acknowledge of a BUSY and the host's next poll read the
+  pull-up. It now remembers what it presented (state version 2).
+
+`OpenDrain` presents a released pin as `Drive::HiZ` on a net that resolves
+itself (`{ pull = "up" }`) rather than as a strong high, so a bridge sharing a
+net with a GPIO pad does not count a fight every time the pad pulls low.
+`machines/tests/stm32l4s5-gpu.machine` is the board that needed it.
+
 ### A wake pulse, on a bus that has no such thing
 
 The ATECC508A/608 (`atmel.atecc`) is woken by holding **SDA low for at least
@@ -290,6 +325,8 @@ device. `bus::spi` takes two ranks of its own between `BUS` and `DEVICE`
 (`FABRIC_RANK`, `SHIFTER_RANK`), which is what `LockRank::new` is for. Any other
 low-speed fabric will need the same, and the debug ladder catches it on the
 first test rather than at the first deadlock. `bus::swi` is the third in that
-band (`0x4600`, after SPI's `0x4400` and I²C's `0x4500`), and it needs only one:
+band (`0x4600`, after SPI's `0x4400` and I²C's `0x4500`; an I²C bridge's bit
+engine sits just under the latter at `0x4480`, because its face calls the
+fabric from inside its lock), and it needs only one:
 a single wire has no bit engine under it, because the frame the host sends *is*
 the bit.

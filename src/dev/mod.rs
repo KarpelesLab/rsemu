@@ -369,6 +369,10 @@ pub mod apb_bridge;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-i2c-regfile")))]
 pub mod i2c_regfile;
 
+#[cfg(feature = "dev-i2c-bridge")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-i2c-bridge")))]
+pub mod i2c_bridge;
+
 #[cfg(feature = "dev-ak77xx")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ak77xx")))]
 pub mod ak77xx;

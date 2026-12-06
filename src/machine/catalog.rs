@@ -1831,6 +1831,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::apb_bridge::register(&mut reg)?;
     #[cfg(feature = "dev-i2c-regfile")]
     crate::dev::i2c_regfile::register(&mut reg)?;
+    #[cfg(feature = "dev-i2c-bridge")]
+    crate::dev::i2c_bridge::register(&mut reg)?;
     #[cfg(feature = "dev-ak77xx")]
     crate::dev::ak77xx::register(&mut reg)?;
     #[cfg(feature = "dev-bu21023")]
@@ -2091,6 +2093,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::apb_bridge::bind(&mut b)?;
     #[cfg(feature = "dev-i2c-regfile")]
     crate::dev::i2c_regfile::bind(&mut b)?;
+    #[cfg(feature = "dev-i2c-bridge")]
+    crate::dev::i2c_bridge::bind(&mut b)?;
     #[cfg(feature = "dev-ak77xx")]
     crate::dev::ak77xx::bind(&mut b)?;
     #[cfg(feature = "dev-bu21023")]
@@ -2374,6 +2378,8 @@ pub fn classes() -> ClassTable {
     table.insert(crate::dev::apb_bridge::schema());
     #[cfg(feature = "dev-i2c-regfile")]
     table.insert(crate::dev::i2c_regfile::schema());
+    #[cfg(feature = "dev-i2c-bridge")]
+    table.insert(crate::dev::i2c_bridge::schema());
     #[cfg(feature = "dev-ak77xx")]
     table.insert(crate::dev::ak77xx::schema());
     #[cfg(feature = "dev-bu21023")]

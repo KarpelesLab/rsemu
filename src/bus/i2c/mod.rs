@@ -561,6 +561,7 @@ impl fmt::Display for Link {
 ///
 /// ```text
 ///   CPU session (BUS 0x4000)
+///     → a bridge's bit engine (0x4480, BRIDGE_RANK)
 ///     → I2cBus routing        (0x4500, here)
 ///       → the wire bit engine (0x4900, WIRES_RANK)
 ///         → the slave's own state (DEVICE 0x5000)
@@ -576,6 +577,21 @@ pub const FABRIC_RANK: LockRank = LockRank::new(0x4500);
 /// one step, and dropping the lock in the middle would let a second edge
 /// interleave. See [`FABRIC_RANK`] for the whole ladder.
 pub const WIRES_RANK: LockRank = LockRank::new(0x4900);
+
+/// The rank the bit engine of a **bridge** takes: wired pins whose face
+/// forwards each byte onto an [`I2cBus`] as that bus's master.
+///
+/// A device's own [`wires::SlaveWires`] holds its bit lock across the call
+/// into its face, at [`WIRES_RANK`]. A bridge's face calls
+/// [`I2cBus::start`] and the rest from inside that call, and they take
+/// [`FABRIC_RANK`], which is lower — so the bridge's engine sits beneath the
+/// fabric instead, and above [`LockRank::BUS_LOCK`] because a guest's GPIO
+/// write is what reaches it, with the core's session held. Nothing under it
+/// changes: the fabric still releases its lock before it calls a slave, and
+/// the slaves take their own ranks from there.
+///
+/// [`LockRank::BUS_LOCK`]: crate::core::sync::LockRank::BUS_LOCK
+pub const BRIDGE_RANK: LockRank = LockRank::new(0x4480);
 
 /// How many devices one bus routes.
 ///
@@ -943,16 +959,32 @@ impl I2cBus {
     ///
     /// With nothing addressed the answer is `0xff`: the pull-up.
     pub fn read(&self, ack: Ack) -> u8 {
-        let addressed = self.addressed();
+        let byte = self.read_byte();
+        self.read_ack(ack);
+        byte
+    }
+
+    /// The byte the addressed slave puts on the bus for a master read, before
+    /// the acknowledge.
+    ///
+    /// [`read`](I2cBus::read) in two halves, for a master that learns the
+    /// acknowledge only after the eight data bits have gone — a wired one, or
+    /// a bridge that forwards a wired master ([`BRIDGE_RANK`]). Like
+    /// [`I2cSlave::read`] it advances nothing; [`read_ack`](I2cBus::read_ack)
+    /// does. With nothing addressed it is `0xff`, the pull-up.
+    pub fn read_byte(&self) -> u8 {
         // Two transmitters is a short, not a wiring style; the general call is
         // write-only, so this can only be a machine bug and `conflicts` has
         // already counted it. The first device wins, deterministically.
-        let Some(slave) = addressed.first() else {
-            return 0xff;
-        };
-        let byte = slave.read();
-        slave.read_ack(ack);
-        byte
+        self.addressed().first().map_or(0xff, |slave| slave.read())
+    }
+
+    /// What the master did with the byte [`read_byte`](I2cBus::read_byte)
+    /// handed over: the ninth clock (§3.1.6). Goes to the device that sent it.
+    pub fn read_ack(&self, ack: Ack) {
+        if let Some(slave) = self.addressed().first() {
+            slave.read_ack(ack);
+        }
     }
 
     /// What a read would return, without transferring anything.

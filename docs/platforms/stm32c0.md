@@ -154,6 +154,54 @@ firmware sends inverted. Building it found a defect in `st.i2c-v2` — a slave
 transmitter held SCL after the master's final NACK, so a read between two of
 these blocks never ended — which is fixed.
 
+## Beside a different chip, sharing a panel
+
+`machines/tests/stm32l4s5-gpu.machine` is the Coldcard Q's arrangement
+(rsemu#184): an STM32L4S5 main MCU with this chip as its display
+co-processor, one machine, one scheduler. The main chip is the base board
+and the C011 an instance:
+
+```text
+include "stm32l4s5.machine"
+include "stm32c011-chip.machine"
+
+machine "stm32l4s5-gpu" extends "stm32l4s5" {
+  instance gpu = stm32c011(
+    firmware = "gpu-firmware", i2c1-bus = "gpu-i2c", spi1-bus = "gpu-spi1",
+    spi1-link = "wired", system-reset = false, …
+  )
+  object gpui2c "i2c.bridge" { clock = gpu.blclk, bus = "gpu-i2c" }
+  wire gpiob.p6 -> gpui2c.scl { pull = "up" }
+  wire gpui2c.scl -> gpiob.in6
+  …
+  wire gpioa.p5     -> lcd.sck { pull = "down" }
+  wire gpu.gpioa.p5 -> lcd.sck
+  …
+}
+```
+
+* **I2C, bit-banged.** The main chip drives PB6/PB7 as open-drain GPIO, not
+  through an I2C block. `i2c.bridge` is the C011's two pads on those nets: it
+  forwards what the host clocks onto them to `gpu-i2c`, where the bootloader
+  answers at 0x64 and I2C1's slave face at its own address, and turns a
+  stretching bus into SCL held low (`docs/buses/low-speed.md`).
+* **One panel, two masters.** `spi1-link = "wired"` (default
+  `"transactional"`) puts SPI1 on its `sck`/`mosi`/`nss` pins, which the board
+  takes through the GPIO alternate-function inputs. Each panel line is one
+  resolved net with both chips' pads on it: a pad in input mode is not
+  driving, so the panel follows whichever chip drives, and two pads fighting
+  is counted on the net (`Wire::contention`) and resolves as the wire does —
+  nothing panics. Who drives is the firmware's protocol, here the Q's
+  `G_CTRL`/`G_BUSY` pair on two more nets.
+* `tests/stm32l4s5_gpu_board.rs` runs it: the main chip installs the C011's
+  firmware through the bootloader over the bit-banged bus (Get ID, the
+  bootloader ID, the mass erase, two blocks, a page read back, Go), both chips
+  draw on the ST7789 in turn with the frame hashed after each, and a snapshot
+  between the two owners resumes into the same state.
+
+The C011's reset line (`G_RESET`) is not wired on that board: a reset cause on
+the L4S5 resets the machine, the C011 included.
+
 ## Known deviations
 
 * The bootloader's protection commands (Write Protect/Unprotect, Readout

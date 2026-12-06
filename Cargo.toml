@@ -237,6 +237,7 @@ full = [
     "dev-watchdog-pin",
     "dev-apb-bridge",
     "dev-i2c-regfile",
+    "dev-i2c-bridge",
     "dev-ak77xx",
     "dev-bu21023",
     "dev-ft6x06",
@@ -1859,6 +1860,16 @@ dev-apb-bridge = []
 # read back instead of timing their drivers out. A placeholder by name.
 # `no_std + alloc`, no dependencies beyond the I2C bus.
 dev-i2c-regfile = ["bus-i2c"]
+
+# An I2C bridge (src/dev/i2c_bridge.rs, `i2c.bridge`): two open-drain pins on
+# a board's nets whose traffic -- START, address, bytes, acknowledges, STOP --
+# is forwarded onto a named transactional I2C bus as its master, with the
+# bus's clock stretching shown as SCL held low. What lets a host that
+# bit-bangs I2C on GPIO reach a chip whose targets answer transactionally:
+# the STM32C011 system bootloader and the C011's own I2C slave, from the main
+# MCU of a two-chip board. `no_std + alloc`, no dependencies beyond the I2C
+# bus.
+dev-i2c-bridge = ["bus-i2c"]
 
 # An AKM AK77xx-family audio DSP's I2C command set (src/dev/ak77xx.rs,
 # `akm.ak77xx`): control registers, coefficient and program RAM downloads and

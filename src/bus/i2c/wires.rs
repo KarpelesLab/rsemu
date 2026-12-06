@@ -91,7 +91,7 @@ use super::{Ack, Address, Direction, I2cSlave, WIRES_RANK};
 use crate::core::error::Result;
 use crate::core::state::{Sink, Source};
 use crate::core::sync::{AtomicBool, LockRank, Mutex, Ordering};
-use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
+use crate::core::wire::{Drive, FanIn, Level, Resolve, WireId, WireSink, WireSource};
 
 // ---------------------------------------------------------------------------
 // Pins
@@ -230,6 +230,14 @@ impl OpenDrain {
         // every sink on the net (the re-entrancy contract in `core::device`).
         let port = self.port.lock().clone();
         match port {
+            // On a net that resolves itself (`{ pull = "up" }`) a released
+            // pin is not driving at all, which is what it is on the board:
+            // presenting a strong high there would read the same and count a
+            // fight against every other stage pulling low. On a per-sink net
+            // a level is all there is, and the fan-in ANDs it.
+            Some(port) if port.wire().mode().is_resolved() => {
+                port.drive(Drive::open_drain(level));
+            }
             Some(port) => {
                 port.set(level);
             }
@@ -764,9 +772,23 @@ impl SlaveWires {
     /// Pins for `slave`.
     #[must_use]
     pub fn new(slave: Arc<dyn I2cSlave>) -> SlaveWires {
+        SlaveWires::with_rank(slave, WIRES_RANK)
+    }
+
+    /// Pins for `slave`, with the bit lock at `rank` rather than
+    /// [`WIRES_RANK`].
+    ///
+    /// For a face that is not a device but a way onto other devices: an
+    /// [`I2cSlave`] that forwards to an [`I2cBus`](super::I2cBus) takes the
+    /// fabric's routing lock, [`FABRIC_RANK`](super::FABRIC_RANK), from
+    /// inside the call, and that rank is *below* [`WIRES_RANK`]. Such a face
+    /// gives [`BRIDGE_RANK`](super::BRIDGE_RANK), which sits under the
+    /// fabric; the ladder is in [`FABRIC_RANK`](super::FABRIC_RANK)'s docs.
+    #[must_use]
+    pub fn with_rank(slave: Arc<dyn I2cSlave>, rank: LockRank) -> SlaveWires {
         SlaveWires {
             slave,
-            core: SlaveCore::new(),
+            core: SlaveCore::with_rank(rank),
             lines: Lines::new(),
         }
     }
@@ -873,8 +895,13 @@ struct SlaveCore {
 impl SlaveCore {
     /// An idle machine.
     fn new() -> SlaveCore {
+        SlaveCore::with_rank(WIRES_RANK)
+    }
+
+    /// An idle machine whose bit lock takes `rank`.
+    fn with_rank(rank: LockRank) -> SlaveCore {
         SlaveCore {
-            bits: Mutex::with_rank(WIRES_RANK, SlaveBits::default()),
+            bits: Mutex::with_rank(rank, SlaveBits::default()),
         }
     }
 
