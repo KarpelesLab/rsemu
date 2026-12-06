@@ -631,18 +631,31 @@ fn the_data_path_times_out_when_the_card_stops_talking_mid_transfer() {
 
 #[test]
 fn a_short_transfer_lands_wholly_inside_the_fifo() {
-    // ACMD51's eight bytes and CMD6's sixty-four both fit, so DATAEND is set
-    // before the guest reads a word — which is what lets a driver wait for it
-    // and then drain, the way ST's own SCR read does.
+    // ACMD51's eight bytes and CMD6's sixty-four both fit, so on the unpaced
+    // path the block is across — DBCKEND — before the guest reads a word; a
+    // driver that waits for it and then drains, the way ST's own SCR read
+    // does, gets both words. DATAEND waits for the FIFO to empty (RM0432
+    // Table 400), so a driver that reads until DATAEND gets them too.
     let rig = rig();
     let rca = bring_up(&rig.dev);
     arm_data(&rig.dev, 8, true);
     command(&rig.dev, 55, rca << 16, WAITRESP_SHORT);
     command(&rig.dev, 51, 0, WAITRESP_SHORT);
     let sta = peek(&rig.dev, R_STAR);
-    assert_ne!(sta & STA_DATAEND, 0);
+    assert_ne!(sta & STA_DBCKEND, 0);
+    assert_eq!(sta & STA_DATAEND, 0, "two words still in the FIFO");
     let lo = peek(&rig.dev, R_FIFOR).to_le_bytes();
+    assert_eq!(
+        peek(&rig.dev, R_STAR) & STA_DATAEND,
+        0,
+        "one word still in it"
+    );
     let hi = peek(&rig.dev, R_FIFOR).to_le_bytes();
+    assert_ne!(
+        peek(&rig.dev, R_STAR) & STA_DATAEND,
+        0,
+        "and now it is empty"
+    );
     let mut scr = [0u8; 8];
     scr[..4].copy_from_slice(&lo);
     scr[4..].copy_from_slice(&hi);

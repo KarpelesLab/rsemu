@@ -147,11 +147,13 @@
 //!
 //! # Where this knowingly differs from the manual
 //!
-//! * **`DBCKEND` and `DATAEND` on the zero-time paths.** A receive that is
-//!   not paced (no `clock`, or `IDMAEN`) latches `DBCKEND` at each block and
-//!   `DATAEND` as the card's last word enters the FIFO, as this model always
-//!   did; Table 400 has `DBCKEND` only ahead of a read wait and `DATAEND`
-//!   once the FIFO is empty. The paced path follows the table.
+//! * **`DBCKEND` on the zero-time paths.** A receive that is not paced (no
+//!   `clock`, or `IDMAEN`) latches `DBCKEND` at each block, as this model
+//!   always did; Table 400 has it only ahead of a read wait. `DATAEND`
+//!   follows the table on every path: it sets once the card has handed over
+//!   the last word **and the FIFO is empty**, so a driver that reads until
+//!   `DATAEND` — ST's H7 HAL does, and reads nothing after — gets every word
+//!   of the block.
 //! * **A command is sent while `DTEN` is set.** RM0433 §55.10.4 (RM0432
 //!   §54.10.4) says that "when DTEN = 1, no command is transfered nor boot
 //!   procedure is started. CPSMEN is cleared to 0", and §55.10.9 that `DTEN`
@@ -1447,6 +1449,13 @@ impl Shared {
             dpsm.block_left = block.min(dpsm.left);
         }
         if dpsm.left == 0 {
+            // A receive ends once the FIFO is empty too: Table 400's "all
+            // data has been read (DATACOUNT = 0 and FIFO is empty)". The
+            // card's last word has only just entered the FIFO here, so the
+            // DPSM stays until a read empties it (`Shared::read_fifo`).
+            if dpsm.to_host && !regs.fifo.is_empty() {
+                return;
+            }
             regs.sta |= STA_DATAEND;
             Self::finish(regs);
         }
@@ -1726,6 +1735,16 @@ impl Shared {
             // Draining made room, so the card streams the next words in. This
             // is what keeps the modelled FIFO exactly sixteen words deep.
             self.pump(&mut regs, card);
+        }
+        // An unpaced receive whose card has handed over everything ends with
+        // the read that empties the FIFO (`advance`).
+        if regs.fifo.is_empty()
+            && regs
+                .dpsm
+                .is_some_and(|d| !d.paced && d.to_host && d.left == 0)
+        {
+            regs.sta |= STA_DATAEND;
+            Self::finish(&mut regs);
         }
         word
     }
