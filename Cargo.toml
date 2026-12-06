@@ -1804,10 +1804,14 @@ dev-rcar = ["dev-sd-card", "bus-uart", "bus-spi", "bus-i2c"]
 # clocks, power, board revision and serial, framebuffer allocation) and the
 # framebuffer it scans out to the host display. Plus `bcm2835.boot`, the
 # firmware's hand-off: kernel, device tree, command line and `config.txt` read
-# straight off the SD image's FAT partition. Written from Broadcom's *BCM2835
-# ARM Peripherals* and its public errata, and the Raspberry Pi Foundation's
-# public boot and mailbox documentation. `no_std + alloc`, no dependencies.
-dev-bcm2835 = ["dev-sd-card", "dev-fdt", "bus-uart", "bus-spi", "bus-i2c"]
+# straight off the SD image's FAT partition. And `bcm2835.vchiq`, VCHIQ and
+# an MMAL camera behind it -- a behavioural stand-in for the VideoCore at the
+# MMAL boundary, frames from a host camera scene (hence `dev-camera`), so
+# picamera and the kernel's V4L2 driver get pictures. Written from Broadcom's
+# *BCM2835 ARM Peripherals* and its public errata, the Raspberry Pi
+# Foundation's public boot and mailbox documentation, and for MMAL the BSD
+# `userland` headers. `no_std + alloc`, no dependencies.
+dev-bcm2835 = ["dev-sd-card", "dev-fdt", "bus-uart", "bus-spi", "bus-i2c", "dev-camera"]
 
 # The `raspi0` board (machines/raspi0.machine): a Raspberry Pi Zero -- a
 # BCM2835 with its ARM1176JZF-S (ARMv6KZ, VFPv2, the VMSAv6 MMU), 512 MiB of

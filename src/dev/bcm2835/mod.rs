@@ -21,6 +21,7 @@
 //! | [`dma`] | `bcm2835.dma` | the DMA controller: sixteen channels walking control-block chains in bus addresses, paced by the peripherals' DREQ lines |
 //! | [`emmc`] | `bcm2835.emmc` | the EMMC (Arasan SDHCI) SD host: command engine, PIO data port, DMA request, driving a `sd.card` |
 //! | [`mbox`] | `bcm2835.mbox` | the ARM/VideoCore mailbox, and a behavioural model of the firmware's property interface and framebuffer |
+//! | [`vchiq`] | `bcm2835.vchiq` | VCHIQ, the VideoCore's end: the slot protocol and doorbells, and an MMAL camera fed from a host scene (a high-level boundary) |
 //! | [`pm`] | `bcm2835.pm` | the power manager's watchdog, which resets the board, and the reset status it keeps |
 //! | [`cm`] | `bcm2835.cm` | the clock manager: password-guarded control/divisor registers with the BUSY handshake |
 //! | [`rng`] | `bcm2835.rng` | the hardware RNG: a seeded, reproducible stream |
@@ -33,8 +34,11 @@
 //! Broadcom, *BCM2835 ARM Peripherals* (2012), cited by chapter in each file,
 //! and the public errata list maintained alongside it; the Raspberry Pi
 //! Foundation's public documentation of the boot process, `config.txt`, and
-//! the mailbox property interface. No Linux driver, firmware, boot loader or
-//! emulator source of any licence was consulted (`ROADMAP.md` §1).
+//! the mailbox property interface. For [`vchiq`], the Raspberry Pi `userland`
+//! headers (BSD 3-clause) for MMAL, and black-box observation of the
+//! SeedSigner OS kernel for the VCHIQ slot protocol, as that module records.
+//! No Linux driver, firmware, boot loader or emulator source of any licence
+//! was consulted (`ROADMAP.md` §1).
 
 use alloc::vec::Vec;
 
@@ -61,6 +65,7 @@ pub mod rng;
 pub mod sdhost;
 pub mod spi;
 pub mod systimer;
+pub mod vchiq;
 
 pub use armtimer::ArmTimer;
 pub use aux::Aux;
@@ -100,7 +105,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     rng::register(registry)?;
     sdhost::register(registry)?;
     spi::register(registry)?;
-    systimer::register(registry)
+    systimer::register(registry)?;
+    vchiq::register(registry)
 }
 
 /// Bind every class here into the machine graph.
@@ -124,7 +130,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     rng::bind(bindings)?;
     sdhost::bind(bindings)?;
     spi::bind(bindings)?;
-    systimer::bind(bindings)
+    systimer::bind(bindings)?;
+    vchiq::bind(bindings)
 }
 
 /// Every class's validator schema.
@@ -147,5 +154,6 @@ pub fn schemas() -> Vec<ClassSchema> {
         sdhost::schema(),
         spi::schema(),
         systimer::schema(),
+        vchiq::schema(),
     ]
 }

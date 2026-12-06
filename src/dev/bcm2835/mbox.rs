@@ -50,7 +50,8 @@
 //!   because bare-metal programs still use it.
 //! * Every other channel is unanswered: a power-management, LED, VCHIQ or
 //!   touch-screen request gets no reply, which is what a firmware without
-//!   that service does.
+//!   that service does. (VCHIQ itself is set up through a property tag, the
+//!   hand-off below, not through its channel.)
 //!
 //! The data word is an address whose top two bits select a VideoCore cache
 //! alias (`accessing-mailboxes`): it is cleared to get the ARM physical
@@ -80,6 +81,7 @@
 //! | Display | EDID → status 1 (no display attached); cursor info/state → accepted |
 //! | LEDs | get/test/set onboard LED status |
 //! | Framebuffer | every tag of the wiki's list, with its all-in-one-operation rules |
+//! | VCHIQ | the hand-off `0x00048010`: the slot memory's bus address, passed to the linked `bcm2835.vchiq`, answered with its status |
 //!
 //! *Execute code* is deliberately unanswered: there is no VideoCore to run it
 //! on, and a fabricated `r0` would be a lie the caller cannot detect.
@@ -474,6 +476,12 @@ fn tags(buf: &[u8]) -> (Vec<Tag>, bool) {
     }
 }
 
+/// The VCHIQ hand-off: one word, the bus address of the slot memory the
+/// ARM has laid out; the answer is zero when the VideoCore took it. Not in
+/// the firmware wiki's tag list; learnt from what the Linux kernel on the
+/// SeedSigner OS image sends and accepts, black-box (`bcm2835::vchiq`).
+pub const VCHIQ_INIT: u32 = 0x0004_8010;
+
 const FB_ALLOCATE: u32 = 0x0004_0001;
 /// Release buffer: a Set-numbered tag whose nibble-cleared form is
 /// [`FB_ALLOCATE`]'s, so it is matched by its full id.
@@ -558,6 +566,9 @@ impl Board {
     /// Answer one property buffer in place.
     fn property(&self, s: &mut State, buf: &mut [u8]) {
         let (list, well_formed) = tags(buf);
+        // The VCHIQ hand-off sits in the framebuffer's tag group by number
+        // and is not a framebuffer tag; `Shared::property` answered it.
+        let list: Vec<Tag> = list.into_iter().filter(|t| t.id != VCHIQ_INIT).collect();
         let fb_tags: Vec<&Tag> = list.iter().filter(|t| t.fb_kind().is_some()).collect();
         let has_test = fb_tags.iter().any(|t| t.fb_kind() == Some(4));
         let has_get_set = fb_tags.iter().any(|t| t.fb_kind() != Some(4));
@@ -832,6 +843,8 @@ struct Shared {
     irq: Mutex<Option<WireSource>>,
     bus: Mutex<Option<Weak<AddressSpace>>>,
     requester: Mutex<RequesterId>,
+    /// The VideoCore's VCHIQ end, when the machine links one (`vchiq`).
+    vchiq: Mutex<Option<Arc<super::vchiq::VideoCore>>>,
     /// Frames: the tick of the device's one-per-frame clock.
     tick: AtomicU64,
     next_event: AtomicU64,
@@ -922,6 +935,7 @@ impl Shared {
             return false;
         }
         if rd(&buf, 4) == 0 {
+            self.vchiq_handoff(&mut buf);
             let mut s = self.state.lock();
             self.board.property(&mut s, &mut buf);
             self.publish(&s);
@@ -930,6 +944,22 @@ impl Shared {
             wr(&mut buf, 4, RESPONSE_ERROR);
         }
         space.write_bytes(addr, &buf, attrs).is_ok()
+    }
+
+    /// Answer a VCHIQ hand-off tag, if the request has one, by giving the
+    /// slot memory to the linked `bcm2835.vchiq`. Outside the state lock: the
+    /// VideoCore end reads and writes guest memory and its own lock.
+    fn vchiq_handoff(&self, buf: &mut [u8]) {
+        let (list, _) = tags(buf);
+        for tag in list.iter().filter(|t| t.id == VCHIQ_INIT) {
+            let peer = self.vchiq.lock().clone();
+            // With nothing linked the tag stays unanswered, as a firmware
+            // without VCHIQ leaves it.
+            if let Some(peer) = peer {
+                let status = peer.handoff(tag.arg(buf, 0));
+                tag.respond_words(buf, &[status]);
+            }
+        }
     }
 
     /// Answer the channel-1 structure at `addr`.
@@ -1066,6 +1096,8 @@ pub struct FbInfo {
 pub struct Mbox {
     shared: Arc<Shared>,
     region: RegionRef,
+    /// The `bcm2835.vchiq` the hand-off tag goes to, by path.
+    vchiq: Option<String>,
 }
 
 impl Mbox {
@@ -1098,6 +1130,7 @@ impl Mbox {
         let width = r.or_range("width", 640u64, 1..=u64::from(MAX_DIM))?;
         let height = r.or_range("height", 480u64, 1..=u64::from(MAX_DIM))?;
         let depth = r.or("depth", 16u64)?;
+        let vchiq = r.optional_link("vchiq")?.map(|l| String::from(l.as_str()));
         r.finish()?;
         if ram_size > 1 << 30 || gpu_mem == 0 || gpu_mem >= ram_size {
             return Err(Error::Config {
@@ -1159,6 +1192,7 @@ impl Mbox {
             irq: Mutex::with_rank(LockRank::LEAF, None),
             bus: Mutex::with_rank(LockRank::LEAF, None),
             requester: Mutex::with_rank(LockRank::LEAF, RequesterId::ANONYMOUS),
+            vchiq: Mutex::with_rank(LockRank::LEAF, None),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NEVER),
         });
@@ -1169,7 +1203,11 @@ impl Mbox {
                 shared: Arc::clone(&shared),
             }) as Arc<dyn MemOps>,
         ));
-        Ok(Mbox { shared, region })
+        Ok(Mbox {
+            shared,
+            region,
+            vchiq,
+        })
     }
 
     /// Give it the space property buffers and the framebuffer live in, as
@@ -1400,6 +1438,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the framebuffer's depth until the guest sets one (default 16)",
         },
+        PropertySpec {
+            name: "vchiq",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the `bcm2835.vchiq` the VCHIQ hand-off tag gives the slot memory to (default none: the tag goes unanswered)",
+        },
     ],
     construct: |props| Ok(Box::new(Mbox::new(props)?)),
 };
@@ -1571,6 +1615,10 @@ impl Instance for Mbox {
         })?;
         self.attach_space(space);
         *self.shared.requester.lock() = ctx.requester();
+        if let Some(path) = &self.vchiq {
+            let peer = ctx.export_as::<super::vchiq::VideoCore>(path, super::vchiq::VCHIQ_PORT)?;
+            *self.shared.vchiq.lock() = Some(peer);
+        }
         Ok(())
     }
 }
@@ -1617,6 +1665,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("width", ValueKind::Uint).range(1, u64::from(MAX_DIM)))
         .prop(PropSchema::new("height", ValueKind::Uint).range(1, u64::from(MAX_DIM)))
         .prop(PropSchema::new("depth", ValueKind::Uint).range(8, 32))
+        .prop(PropSchema::new("vchiq", ValueKind::Link))
         .region("")
         .region("regs")
         .port(IRQ_PIN, PortDir::Out)
