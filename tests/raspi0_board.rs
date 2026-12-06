@@ -32,6 +32,11 @@ mod baremetal_image;
 
 use baremetal_image::BAREMETAL;
 
+#[path = "raspi0/usb_image.rs"]
+mod usb_image;
+
+use usb_image::USB;
+
 /// A board, its console and its framebuffer.
 struct Board {
     machine: Machine,
@@ -220,8 +225,40 @@ fn the_board_snapshots_mid_run_and_resumes_to_the_same_end() {
     assert_eq!(end_a, END_STATE_HASH);
 }
 
+#[test]
+fn a_bare_metal_usb_host_enumerates_a_mouse_by_buffer_dma() {
+    // `tests/raspi0/usb.s`: the OTG core in buffer-DMA mode, polled. The
+    // mouse is a high-speed `usb.mouse` in the Zero's OTG port.
+    let mut b = board(USB, None, &[("usb-mouse", "1")]);
+    let mut out = Vec::new();
+    run(&mut b, 100, &mut out);
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(
+        text,
+        "raspi0 usb\r\n\
+         I 4f54280a\r\n\
+         P 0000100f\r\n\
+         D 02000112 00000000\r\n\
+         A 00000023\r\n\
+         E 02000112 00000000\r\n\
+         done\r\n",
+        "the core's ID; the port connected and enabled (both changes still \
+         latched) at high speed; the device \
+         descriptor (bLength 18, DEVICE, USB 2.00) through HCDMA at address 0, \
+         SET_ADDRESS's status stage (XFRC, CHH, ACK), and the descriptor again \
+         at 5"
+    );
+
+    // Without the mouse the port never sees a connection.
+    let mut b = board(USB, None, &[]);
+    let mut out = Vec::new();
+    run(&mut b, 30, &mut out);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("P 00001000\r\n"), "{text}");
+}
+
 /// The whole machine's state hash after 20 ms of the bare-metal program.
-const END_STATE_HASH: u64 = 0x4aee_979a_0737_dd1e;
+const END_STATE_HASH: u64 = 0xd38e_9140_fd18_1916;
 
 /// The core's sixteen registers and the CPSR, read out of its snapshot chunk
 /// (`cpu.arm` writes them first), for a progress line on a long boot.

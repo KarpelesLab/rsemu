@@ -47,10 +47,16 @@ the Secure state and nothing on this board executes `SMC`.
 | `0x2020c000` | `0x7e20c000` | PWM | `bcm2835.pwm` |
 | `0x20215000` | `0x7e215000` | AUX: mini UART (`serial1`), SPI1, SPI2 | `bcm2835.aux` |
 | `0x20300000` | `0x7e300000` | EMMC (Arasan SDHCI), the same card in `sd0` | `bcm2835.emmc` |
+| `0x20980000` | `0x7e980000` | USB OTG (Synopsys DesignWare, buffer DMA), bus `usb` | `usb.dwc2`, `variant = "bcm2835"` |
 
 Placeholders (storage that reads back, labelled in the machine file): I2S,
-the thermal sensor, the DWC OTG controller and its second window, the VCHIQ
-doorbells and the power manager's second window.
+the thermal sensor, the USB core's second window (the MPHI at `0x20006000`),
+the VCHIQ doorbells and the power manager's second window.
+
+A second space, `vcbus`, is what the VideoCore-side bus masters see: SDRAM at
+bus `0x00000000`, `0x40000000`, `0x80000000` and `0xc0000000`, the four cache
+aliases of Peripherals §1.2.4. The USB core masters it; the kernel's tree
+gives DMA masters the `0x80000000` alias (`dma-ranges`).
 
 Both SD hosts hold the one socket. On the board GPIO 48–53's function select
 gives the slot's lines to the SDHOST (ALT0) or the EMMC (ALT3); the model does
@@ -96,6 +102,35 @@ the firmware wiki's public description of the tags. The framebuffer it
 allocates in the VideoCore's share of SDRAM is scanned out to the host display
 ([`host/display/bcm2835.rs`](../../src/host/display/bcm2835.rs)).
 
+## USB
+
+The Zero's one USB socket is an OTG port on the SoC's Synopsys DesignWare
+core, which Broadcom's document does not describe (§15 points at the Synopsys
+databook, which is not public). It is [`usb.dwc2`](../../src/dev/usb/dwc2.rs)
+with `variant = "bcm2835"`: the same register model as the STM32 boards' OTG
+blocks, plus what this part has and theirs do not —
+
+- `GSNPSID` `0x4f54280a` (core release 2.80a) and the four `GHWCFG` words as
+  the part reports them, decoded with FreeBSD's `dwc_otgreg.h` (BSD-2-Clause):
+  a high-speed OTG core with a UTMI+ PHY, eight host channels, eight device
+  endpoints, 4080 words of FIFO RAM and the internal DMA;
+- **buffer DMA** ([`dwc2/dma.rs`](../../src/dev/usb/dwc2/dma.rs)): with
+  `GAHBCFG.DMAEN` set each host channel moves its data through `HCDMAn` and
+  `vcbus` instead of the FIFO windows, halts itself with `CHH` beside
+  whatever ended the transfer, retries a non-periodic `NAK` on its own and
+  reports a fault of its own access as `AHBERR` — the buffer-DMA host
+  behaviour of ST's RM0090 OTG_HS chapter, the same IP.
+
+The core's interrupt is GPU interrupt 9 (the kernel's tree, read as data).
+Nothing is in the port unless `-p usb-mouse=1` plugs a high-speed
+`usb.mouse` into it: SeedSigner is air-gapped by design, and the 0.8.7 `pi0`
+kernel is built with **no USB host stack at all** — no `dwc_otg`, no `dwc2`,
+no `usbcore`; read black-box, its decompressed image carries no such strings
+— so nothing on that card ever touches this block. What exercises it is the
+bare-metal host in [`tests/raspi0/usb.s`](../../tests/raspi0/usb.s), which
+powers and resets the port, reads the mouse's device descriptor by buffer
+DMA, gives it an address and reads the descriptor again there.
+
 ## What runs
 
 The bare-metal program in [`tests/raspi0`](../../tests/raspi0) runs to the end:
@@ -138,8 +173,12 @@ kernel touches before it has a console.
 - The camera: CSI/Unicam and the ISP are reachable only through VCHIQ/MMAL,
   which would be a named high-level boundary; the camera sensors themselves are
   #137's.
-- USB (the Pi's DWC OTG runs in DMA mode, which the STM32-shaped `usb.dwc2`
-  does not).
+- USB, past what the bare-metal host uses: the Raspberry Pi kernel's own
+  `dwc_otg` driver is untried (no image this board runs has it), and its FIQ
+  path, which signals the IRQ side through the MPHI window at `0x20006000`,
+  would need that block modelled from a black-box trace of such a kernel.
+  Descriptor DMA, split transactions through a hub's transaction translator
+  and device-mode DMA are not modelled.
 - The SDHOST's DMA path is modelled (`dreq` on DMA request 13) and unit
   tested, but not yet exercised by a guest: the SeedSigner kernel uses PIO.
 - `dtoverlay=`.
