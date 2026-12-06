@@ -41,8 +41,14 @@ machine "seedsigner" extends "raspi0" {
   #
   # An IPS panel (Waveshare: "1.3inch IPS LCD"), so normally black: the
   # module's init sequence sends INVON and the picture is right side out.
+  # The module sits on the HAT a quarter turn anticlockwise from the glass's
+  # own orientation; SeedSigner's driver sets MADCTL's MV and MX to stand its
+  # picture up on it, so the host's view is turned the same way the person
+  # holding the HAT sees it (`mount`). Found by running SeedSigner OS: with
+  # `mount = "normal"` its menu draws on its side.
   object lcd "sitronix.st77xx" {
     variant = "st7789", interface = "spi4", glass = "normally-black"
+    mount = "anticlockwise"
     width = 240, height = 240, col-offset = 0, row-offset = 0
     bus = "spi0", cs = 0
   }

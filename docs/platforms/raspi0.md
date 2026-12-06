@@ -189,7 +189,7 @@ Wiring, from Waveshare's wiki for the HAT, by BCM GPIO:
 
 | HAT | Pi | Model |
 | --- | --- | --- |
-| LCD SCLK/DIN/CS | SPI0 SCLK, MOSI, CE0 (GPIO 11, 10, 8) | `sitronix.st77xx`, ST7789, 240x240 IPS (`glass = "normally-black"`), on bus `spi0`, `cs = 0` |
+| LCD SCLK/DIN/CS | SPI0 SCLK, MOSI, CE0 (GPIO 11, 10, 8) | `sitronix.st77xx`, ST7789, 240x240 IPS (`glass = "normally-black"`), fitted a quarter turn anticlockwise (`mount = "anticlockwise"`), on bus `spi0`, `cs = 0`; CE0 also selects as GPIO 8 when the kernel drives it as a `cs-gpios` line |
 | LCD DC | GPIO 25 | `gpio.out25 -> lcd.dc` |
 | LCD RST | GPIO 27 | not wired, read as held high: GPIO 27 powers on pulled low, and a net that starts low never tells a panel that starts high, so wired it would reset the panel only on a snapshot restore. The driver's `SWRESET` does the same work |
 | LCD BL | GPIO 24 | not wired: a backlight is not part of the picture |
@@ -209,6 +209,26 @@ HAT shows the HAT. The host keyboard presses the buttons by layout name
 Return (PRESS), and `1`–`3` or F1–F3 (KEY1–KEY3).
 [`tests/seedsigner_board.rs`](../../tests/seedsigner_board.rs) draws through
 SPI0 and two GPIOs and reads every button back through `GPLEV0`.
+
+**SeedSigner runs.** With the SeedSigner OS 0.8.7 card in it, the board
+boots Linux, the SeedSigner application starts, shows its splash and settles
+on its home menu (Scan, Seeds, Tools, Settings) on the HAT's panel, about 30
+virtual seconds in (`seedsigner_os_draws_on_the_hat`, behind
+`RSEMU_RASPI0_IMAGE`; `RSEMU_SEEDSIGNER_PNG` writes the picture out), and
+the joystick moves its selection. Getting
+there took three fixes, each learnt by running the image:
+
+- the A-profile core now publishes its position through the scheduler's
+  tick cursor, so the system timer — Linux's clocksource — moves inside a
+  quantum. Without it the kernel's jitter entropy collector saw one counter
+  value, `crng init` never completed, and Python blocked in `getrandom()`;
+- GPIO answers its whole 4 KiB page, reading `0x6770696f` ("gpio") past the
+  documented registers, which user-space GPIO libraries probe to tell a
+  BCM2711 from a BCM2835 (`/dev/gpiomem`); the bus fault there killed the
+  button set-up;
+- SPI0's chip selects are also wired from GPIO 8 and 7 (`ce0`, `ce1`): the
+  kernel's tree gives SPI0 `cs-gpios`, so the driver programs `CS` = 3 and
+  selects through the pin.
 
 ```text
   rsemu run seedsigner --drive sd=seedsigner_os.0.8.7.pi0.img --window

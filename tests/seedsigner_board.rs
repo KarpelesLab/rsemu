@@ -146,14 +146,17 @@ fn spi0_and_two_gpios_draw_on_the_hat_panel() {
 
     let mut s = Surface::for_scanout(&b.screen);
     b.screen.capture(&mut s);
-    // Full red; the exact top value is the panel's 5-to-8-bit expansion.
+    // The glass is fitted a quarter turn anticlockwise, so glass (x, y) is
+    // seen at (y, 239 - x). Full red; the exact top value is the panel's
+    // 5-to-8-bit expansion.
+    let seen = |x: u32, y: u32| s.get(y, 239 - x);
     assert!(
-        matches!(s.get(15, 25), Some([r, 0, 0]) if r >= 0xf8),
+        matches!(seen(15, 25), Some([r, 0, 0]) if r >= 0xf8),
         "inside the window: {:?}",
-        s.get(15, 25)
+        seen(15, 25)
     );
-    assert_eq!(s.get(9, 25), Some([0, 0, 0]), "left of it");
-    assert_eq!(s.get(15, 30), Some([0, 0, 0]), "below it");
+    assert_eq!(seen(9, 25), Some([0, 0, 0]), "left of it");
+    assert_eq!(seen(15, 30), Some([0, 0, 0]), "below it");
 }
 
 #[test]
@@ -208,6 +211,11 @@ fn seedsigner_os_draws_on_the_hat() {
         .unwrap_or_else(|e| panic!("seedsigner does not build: {e}"));
     let screen = capture::take(&options.realize.hosts).expect("the HAT's panel");
     let mut lit = 0usize;
+    let mut first_lit: Option<u64> = None;
+    let settle: u64 = std::env::var("RSEMU_SEEDSIGNER_SETTLE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
     let mut s = Surface::for_scanout(&screen);
     for second in 0..seconds {
         machine
@@ -226,8 +234,13 @@ fn seedsigner_os_draws_on_the_hat() {
             second + 1,
             screen.frame_counter()
         );
+        // The splash fades in: once something is drawn, give it a few
+        // seconds to settle before the picture is taken.
         if lit > 1000 {
-            break;
+            let since = *first_lit.get_or_insert(second);
+            if second >= since + settle {
+                break;
+            }
         }
     }
     #[cfg(feature = "display-png")]
@@ -246,4 +259,23 @@ fn seedsigner_os_draws_on_the_hat() {
         std::fs::write(&path, ram).expect("the dump");
     }
     assert!(lit > 1000, "SeedSigner drew nothing on the panel");
+
+    // And it listens: the joystick moves the menu's selection, which redraws.
+    let keys = rsemu::dev::keypad::keys::get(&options.realize.hosts, "keypad")
+        .expect("a keypad port")
+        .expect("the HAT opened it");
+    let before = s.hash();
+    let tap = |machine: &mut rsemu::machine::Machine, name: &str| {
+        keys.press(name, true);
+        machine
+            .run_for(GlobalTime::from_nanos(300_000_000))
+            .expect("it runs");
+        keys.press(name, false);
+        machine
+            .run_for(GlobalTime::from_nanos(3_000_000_000))
+            .expect("it runs");
+    };
+    tap(&mut machine, "right");
+    screen.capture(&mut s);
+    assert_ne!(s.hash(), before, "the joystick moved nothing");
 }
