@@ -161,7 +161,7 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
 pub const CLASS_NAME: &str = "st.sysboot";
 
 /// The snapshot chunk version. Bump it with the encoding, never on its own.
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// "ACK = 0x79" (AN4221 §2).
 pub const ACK: u8 = 0x79;
@@ -416,6 +416,17 @@ struct State {
     /// Whether the device is addressed, and for a read.
     addressed: bool,
     reading: bool,
+    /// Whether the byte the last read put on the bus was one its acknowledge
+    /// consumes: a queued byte or a ready answer, and not a BUSY.
+    ///
+    /// The acknowledge comes nine clocks after the byte was put out, and on a
+    /// wired bus — a host bit-banging through `i2c.bridge` — time passes in
+    /// between. Deciding again at the acknowledge would let an answer that
+    /// fell due in those nine clocks be consumed by the acknowledge of the
+    /// BUSY that went out before it, and the host's next poll would read the
+    /// pull-up. A transactional read takes both in one instant, where the two
+    /// decisions agree.
+    presented: bool,
 }
 
 impl State {
@@ -433,6 +444,7 @@ impl State {
             go: Go::Idle,
             addressed: false,
             reading: false,
+            presented: false,
         }
     }
 
@@ -1033,12 +1045,14 @@ impl I2cSlave for Shared {
     }
 
     fn read(&self) -> u8 {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
         if !state.addressed || !state.reading {
             return 0xff;
         }
         let now = self.now(&state);
-        state.next_byte(now).0
+        let (byte, consumed) = state.next_byte(now);
+        state.presented = consumed;
+        byte
     }
 
     fn read_ack(&self, _ack: Ack) {
@@ -1048,8 +1062,7 @@ impl I2cSlave for Shared {
                 return;
             }
             let now = self.now(&state);
-            let (_, consumed) = state.next_byte(now);
-            if !consumed {
+            if !core::mem::take(&mut state.presented) {
                 return;
             }
             if state.tx_pos < state.tx.len() {
@@ -1392,7 +1405,8 @@ impl Device for Sysboot {
         w.write_bool(sp_due)?;
         w.write_bool(pc_due)?;
         w.write_bool(s.addressed)?;
-        w.write_bool(s.reading)
+        w.write_bool(s.reading)?;
+        w.write_bool(s.presented)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -1434,6 +1448,7 @@ impl Device for Sysboot {
         };
         let addressed = r.read_bool()?;
         let reading = r.read_bool()?;
+        let presented = r.read_bool()?;
         let state = State {
             tick,
             active,
@@ -1447,6 +1462,7 @@ impl Device for Sysboot {
             go,
             addressed,
             reading,
+            presented,
         };
         let mut held = self.shared.state.lock();
         *held = state;
@@ -1627,6 +1643,23 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// If the class is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Sysboot::new(props)?)))
+}
+
+/// Register the snapshot migrations for `st.sysboot`.
+///
+/// * v1 → v2 appends `presented` as false: no read is waiting for its
+///   acknowledge. A v1 device decided again at the acknowledge, which is
+///   what a v2 device does for a read it has not presented.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 1, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_bool(false)
+    })
 }
 
 /// What the validator should know about `st.sysboot`.

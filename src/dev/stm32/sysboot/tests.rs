@@ -468,6 +468,22 @@ fn mass_erase_leaves_the_array_erased() {
 }
 
 #[test]
+fn an_answer_due_between_a_busy_and_its_acknowledge_is_not_lost() {
+    // A wired host's read: the byte goes out on one clock edge and the
+    // acknowledge comes back nine clocks later. When the erase ends in
+    // between, the acknowledge belongs to the BUSY that went out, and the
+    // ACK is still there for the next poll.
+    let rig = Rig::blank();
+    rig.mass_erase(0x45);
+    assert!(rig.bus.start(Rig::addr(), Direction::Read).is_ack());
+    assert_eq!(rig.bus.read_byte(), BUSY);
+    rig.run(DEFAULT_MASS_ERASE_US);
+    rig.bus.read_ack(Ack::Nack);
+    rig.bus.stop();
+    assert_eq!(rig.reply(), ACK, "the answer waited for its own read");
+}
+
+#[test]
 fn a_page_erase_takes_the_pages_it_names() {
     let rig = Rig::with(
         flash(Some(0x3fef_feaa & !u64::from(OPTR_NBOOT0))),
@@ -627,6 +643,37 @@ fn restore(dev: &Sysboot, bytes: &[u8]) {
         .load("sysboot", CLASS_NAME, STATE_VERSION, &Migrations::new())
         .unwrap();
     Device::load(dev, &mut chunk.reader()).unwrap();
+}
+
+#[test]
+fn a_version_1_snapshot_migrates_with_nothing_presented() {
+    let rig = Rig::blank();
+    rig.command(0x02);
+    // v1 is v2 without its last byte, `presented`.
+    let now = snapshot(&rig.boot);
+    let reader = StateReader::new(&now).unwrap();
+    let chunk = reader
+        .load("sysboot", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    let mut r = chunk.reader();
+    let body = r.take(r.remaining()).unwrap().to_vec();
+    let mut shape = MachineShape::new();
+    shape.add_device("sysboot", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("sysboot", CLASS_NAME, 1).unwrap();
+        chunk.write_all(&body[..body.len() - 1]).unwrap();
+    }
+    let old = w.to_vec().unwrap();
+    let mut migrations = Migrations::new();
+    super::migrations(&mut migrations).unwrap();
+    let reader = StateReader::new(&old).unwrap();
+    let chunk = reader
+        .load("sysboot", CLASS_NAME, STATE_VERSION, &migrations)
+        .unwrap();
+    let back = Rig::blank();
+    Device::load(&back.boot, &mut chunk.reader()).unwrap();
+    assert_eq!(snapshot(&back.boot), now);
 }
 
 #[test]
