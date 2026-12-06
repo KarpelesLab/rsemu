@@ -82,9 +82,10 @@
 //!
 //! # Time
 //!
-//! **A polled card-to-host transfer is paced by `SDMMC_CK`** when the board
-//! gives the block a `clock` (its kernel clock, `SDMMC_KER_CK`); everything
-//! else below is zero time, as it always was.
+//! **A polled card-to-host transfer is paced by `SDMMC_CK`.** The board gives
+//! the block its kernel clock, `SDMMC_KER_CK`, as `clock`, and must: the
+//! block is lazily advanced, so a machine file without one does not build.
+//! Everything else below is zero time, as it always was.
 //!
 //! RM0433 §55.5.3 (RM0432 §54.5.3, RM0456 §31.5.3) has the DPSM move data
 //! off DAT into the FIFO at the card clock, and `DCNTR` (§55.10.10) count
@@ -880,10 +881,6 @@ impl Sdmmc {
         let mut r = props.reader();
         let slot_name = r.or_str("slot", crate::dev::sd::DEFAULT_SLOT)?.to_string();
         let variant_name = r.or_str("variant", "h7")?.to_string();
-        // The clock domain is the machine builder's; what this block needs to
-        // know is only whether it has one (the module's *Time*).
-        let clocked = props.contains("clock");
-        r.touch("clock");
         r.finish()?;
         let variant = Variant::from_name(&variant_name).ok_or_else(|| {
             Error::Property(alloc::format!(
@@ -895,9 +892,11 @@ impl Sdmmc {
         // may not have been constructed yet, and whichever end runs first
         // creates the rendezvous (`core::hosts`).
         let slot = slots::attach(props, &slot_name)?;
-        Ok(Sdmmc::with_variant_clocked(
-            slot, slot_name, variant, clocked,
-        ))
+        // Built from a machine file, the block is always clocked: it is lazily
+        // advanced, so the builder requires its `clock` (the module's
+        // *Time*). The resolver consumes `clock` itself; it never reaches
+        // `props`, which is why this is not a test of the property.
+        Ok(Sdmmc::with_variant_clocked(slot, slot_name, variant, true))
     }
 
     /// Build a controller around a socket that already exists: the H7's.

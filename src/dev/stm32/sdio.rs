@@ -124,9 +124,10 @@
 //! A command completes inside the write to `CMD`, as in the H7 model. The data
 //! path is where time can be seen, and only on one of its four shapes.
 //!
-//! **A polled card-to-host transfer is paced by `SDIO_CK`** when the board
-//! gives the block a clock (`clock = hse * 6`, the 48 MHz `SDIOCLK`/SDMMC
-//! kernel clock). RM0351 Rev 11 §45.3.1 has the DPSM move data from DAT into
+//! **A polled card-to-host transfer is paced by `SDIO_CK`.** The board gives
+//! the block its clock (`clock = hse * 6`, the 48 MHz `SDIOCLK`/SDMMC kernel
+//! clock), and must: the block is lazily advanced, so a machine file without
+//! a `clock` on it does not build. RM0351 Rev 11 §45.3.1 has the DPSM move data from DAT into
 //! the FIFO at the card clock, and §45.8.10 has `DCOUNT` count down "as data
 //! is transferred" until it reaches zero and `DATAEND` sets; RM0090 §31.4.3 and
 //! §31.9.8 say the same. So here each word lands in the FIFO `32 / width` bit
@@ -146,7 +147,8 @@
 //! The other three shapes are still **zero** time: a transfer started with
 //! `DMAEN` set (whoever drains the FIFO is the stream, and the request line
 //! converges as the module note on DMA says), any host-to-card transfer, and
-//! every transfer on a block with no `clock`. There the FIFO is paced by
+//! every transfer on a block a test builds with no clock
+//! ([`Sdio::with_slot`]). There the FIFO is paced by
 //! whoever drains or fills it, so its occupancy is always the real depth of a
 //! real thirty-two-word FIFO, and `TXUNDERR` and `RXOVERR` are unreachable:
 //! the card only moves a word when somebody asks for one. A driver that
@@ -848,20 +850,20 @@ impl Sdio {
     pub fn new(props: &Props) -> Result<Sdio> {
         let mut r = props.reader();
         let slot_name = r.or_str("slot", crate::dev::sd::DEFAULT_SLOT)?.to_string();
-        // The clock domain is the machine builder's; what this block needs to
-        // know is only whether it has one (the module's *Time*).
-        let clocked = props.contains("clock");
-        r.touch("clock");
         r.finish()?;
+        // Built from a machine file, the block is always clocked: it is lazily
+        // advanced, so the builder requires its `clock` (the module's
+        // *Time*). The resolver consumes `clock` itself; it never reaches
+        // `props`, which is why this is not a test of the property.
         // Acquiring the socket is allocation, not an outward action: the card
         // may not have been constructed yet, and whichever end runs first
         // creates the rendezvous (`core::hosts`).
         let slot = slots::attach(props, &slot_name)?;
-        Ok(Sdio::with_slot_clocked(slot, slot_name, clocked))
+        Ok(Sdio::with_slot_clocked(slot, slot_name, true))
     }
 
     /// Build a controller around a socket that already exists, with no clock:
-    /// every transfer is zero time.
+    /// every transfer is zero time. Only a test builds one so.
     #[must_use]
     pub fn with_slot(slot: Arc<Slot>, slot_name: String) -> Sdio {
         Sdio::with_slot_clocked(slot, slot_name, false)

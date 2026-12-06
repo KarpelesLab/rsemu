@@ -58,6 +58,8 @@ machine "stm32-sdmmc-test" {
   param slot = "sd0"
 
   osc sysclk = 100000000 Hz
+  # The SDMMC's kernel clock, which the block is advanced in.
+  osc sdmmcclk = 200000000 Hz
   space mem { width = 32 }
 
   object cpu "cpu.riscv" {
@@ -85,6 +87,7 @@ machine "stm32-sdmmc-test" {
   # A bus master: its internal DMA reads and writes guest memory itself, so it
   # declares the space that DMA traverses (ROADMAP.md §4.4).
   object sdmmc "stm32.sdmmc" {
+    clock = sdmmcclk
     space = mem
     slot  = slot
   }
