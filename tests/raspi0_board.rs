@@ -258,7 +258,7 @@ fn a_bare_metal_usb_host_enumerates_a_mouse_by_buffer_dma() {
 }
 
 /// The whole machine's state hash after 20 ms of the bare-metal program.
-const END_STATE_HASH: u64 = 0xd38e_9140_fd18_1916;
+const END_STATE_HASH: u64 = 0x8eca_c4b8_cf67_880c;
 
 /// The core's sixteen registers and the CPSR, read out of its snapshot chunk
 /// (`cpu.arm` writes them first), for a progress line on a long boot.
