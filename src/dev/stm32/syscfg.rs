@@ -135,6 +135,14 @@
 //! The `UR` words are fixed: they mirror option bytes `st.flash-h7` holds,
 //! and a guest that reprograms those sees the change there, not here.
 //!
+//! A dual-core H7 (STM32H745/747/755/757, RM0399 §13) has the same block and
+//! a boot address per core, so `cores = 2` changes three mirrors to RM0399
+//! Table 20's factory values: `UR1` carries `BCM4` (bit 0) and `BCM7` (16),
+//! both set; `UR3`'s high half is `BCM4_ADD0` = `0x0810` beside `BCM7_ADD1`;
+//! `UR4`'s low half is `BCM4_ADD1` = `0x1000` (`SYSCFG_UR1_BCM4_Pos` …
+//! `SYSCFG_UR4_BCM4_ADD1_Pos` in `stm32h747xx.h`). `boot-cm4 = false`
+//! clears `BCM4`, to agree with an `st.flash-h7` given the same.
+//!
 //! # `MEMRMP`, and why the boot alias is a window rather than a mapping
 //!
 //! `MEMRMP.MEM_MODE` picks what answers at address zero: the main flash, the
@@ -322,6 +330,17 @@ const H7_CCCR_MASK: u32 = 0xff;
 /// is no protected area, no secure area and no write protection (RM0433
 /// §12.3.12–§12.3.28 for the fields, §4.4 and Table 21 for the factory
 /// values).
+/// A dual-core H7's mirrors, with `BCM4` as given: `UR1`'s `BCM4` and
+/// `BCM7`, `UR3`'s `BCM4_ADD0`, `UR4`'s `BCM4_ADD1` (RM0399 §13 and Table
+/// 20), the rest as the single-core part's.
+const fn h7_dual_ur(bcm4: bool) -> [u32; 18] {
+    let mut ur = H7_UR;
+    ur[1] = (1 << 16) | if bcm4 { 1 } else { 0 };
+    ur[3] |= 0x0810 << 16;
+    ur[4] = 0x1000;
+    ur
+}
+
 const H7_UR: [u32; 18] = [
     0x00aa_0001,
     0,
@@ -646,6 +665,8 @@ struct Registers {
     memrmp_reset: u32,
     /// H7 `PKGR.PKG`: which package the die is bonded in.
     package: u32,
+    /// What an H7's `UR0`…`UR17` read.
+    ur: [u32; 18],
     /// The sixteen line outputs, connected at realize time.
     out: Mutex<[Option<WireSource>; LINES as usize]>,
     /// What `MEMRMP` points at address zero.
@@ -814,7 +835,7 @@ impl Registers {
             (Variant::H7, 0x28) => state.swpr2,
             (Variant::H7, 0x2c) => u32::from(state.cmp_pd),
             (Variant::H7, 0x124) => self.package,
-            (Variant::H7, 0x300..=0x344) => H7_UR[((offset - 0x300) / 4) as usize],
+            (Variant::H7, 0x300..=0x344) => self.ur[((offset - 0x300) / 4) as usize],
             (Variant::H7, 0x08..=0x14) | (Variant::H7, 0x04) => match offset {
                 0x04 => state.cfgr1,
                 _ => state.exticr[((offset - 0x08) / 4) as usize],
@@ -1100,6 +1121,8 @@ impl Syscfg {
         let ports = r.or_range("ports", u64::from(MAX_PORTS), 1..=u64::from(MAX_PORTS))? as u32;
         let memrmp = r.or_range("memrmp-reset", 0u64, 0..=u64::from(u32::MAX))? as u32;
         let package = r.optional::<u64>("package")?;
+        let cores = r.or("cores", 1u64)?;
+        let boot_cm4 = r.optional::<bool>("boot-cm4")?;
         let boot_size = r.or_size("boot-size", 0)?;
         let mut sources = [NO_SOURCE; MEM_MODES];
         if let Some(list) = r.optional_list("boot-sources")? {
@@ -1135,14 +1158,32 @@ impl Syscfg {
                 )));
             }
         };
-        let syscfg = Syscfg::build_full(variant, ports, memrmp, boot_size, sources, package);
+        let ur = match (variant, cores, boot_cm4) {
+            (Variant::H7, 1, None) => H7_UR,
+            (Variant::H7, 2, bcm4) => h7_dual_ur(bcm4.unwrap_or(true)),
+            (_, 1, None) => H7_UR,
+            _ => {
+                return Err(Error::Property(String::from(
+                    "`cores` is 1 or 2, and `cores = 2` and `boot-cm4` are the dual-core H7's \
+                     option-byte mirrors (RM0399): they need `variant = \"h7\"`",
+                )));
+            }
+        };
+        let syscfg = Syscfg::build_full(variant, ports, memrmp, boot_size, sources, (package, ur));
         Ok(syscfg)
     }
 
     /// Build one directly — the route a test takes.
     #[must_use]
     pub fn build(variant: Variant, ports: u32, memrmp_reset: u32) -> Syscfg {
-        Syscfg::build_full(variant, ports, memrmp_reset, 0, [NO_SOURCE; MEM_MODES], 0)
+        Syscfg::build_full(
+            variant,
+            ports,
+            memrmp_reset,
+            0,
+            [NO_SOURCE; MEM_MODES],
+            (0, H7_UR),
+        )
     }
 
     /// Build one with a boot alias of `boot_size` bytes over `sources`.
@@ -1157,17 +1198,18 @@ impl Syscfg {
         boot_size: u64,
         sources: [u64; MEM_MODES],
     ) -> Syscfg {
-        Syscfg::build_full(variant, ports, memrmp_reset, boot_size, sources, 0)
+        Syscfg::build_full(variant, ports, memrmp_reset, boot_size, sources, (0, H7_UR))
     }
 
-    /// The same, with the H7's `PKGR.PKG` (zero on every other map).
+    /// The same, with the H7's `PKGR.PKG` (zero on every other map) and the
+    /// option-byte mirrors its `UR` words read.
     fn build_full(
         variant: Variant,
         ports: u32,
         memrmp_reset: u32,
         boot_size: u64,
         sources: [u64; MEM_MODES],
-        package: u32,
+        (package, ur): (u32, [u32; 18]),
     ) -> Syscfg {
         let ports = ports.clamp(1, MAX_PORTS);
         let boot = Arc::new(BootAlias::new(sources));
@@ -1177,6 +1219,7 @@ impl Syscfg {
             ports,
             memrmp_reset,
             package,
+            ur,
             out: Mutex::with_rank(LockRank::WIRE, [const { None }; LINES as usize]),
             boot: Arc::clone(&boot),
             fwdis_out: Mutex::with_rank(LockRank::WIRE, None),
@@ -1557,6 +1600,19 @@ pub static CLASS: DeviceClass = DeviceClass {
                       8 LQFP208/TFBGA240 (default 0)",
         },
         PropertySpec {
+            name: "cores",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "H7 only: 2 for a dual-core part (RM0399), whose UR1/UR3/UR4 mirror BCM4, \
+                      BCM7 and the M4's boot addresses (default 1)",
+        },
+        PropertySpec {
+            name: "boot-cm4",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "a dual-core H7's BCM4 as UR1 mirrors it (default true, the factory value)",
+        },
+        PropertySpec {
             name: "ports",
             kind: ValueKind::Uint,
             required: false,
@@ -1608,6 +1664,8 @@ pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
         .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "wb", "c0", "h7"]))
         .prop(PropSchema::new("package", ValueKind::Uint).range(0, 0xf))
+        .prop(PropSchema::new("cores", ValueKind::Uint).range(1, 2))
+        .prop(PropSchema::new("boot-cm4", ValueKind::Bool))
         .prop(PropSchema::new("ports", ValueKind::Uint).range(1, u64::from(MAX_PORTS)))
         .prop(PropSchema::new("memrmp-reset", ValueKind::Uint).range(0, u64::from(u32::MAX)))
         .prop(PropSchema::new("boot-size", ValueKind::Size))
@@ -2762,5 +2820,33 @@ mod tests {
             .load("syscfg", CLASS_NAME, STATE_VERSION, &Migrations::new())
             .unwrap();
         assert!(Device::load(&Syscfg::build(Variant::F4, 11, 0), &mut chunk.reader()).is_err());
+    }
+
+    #[test]
+    fn a_dual_core_h7_mirrors_bcm4_bcm7_and_the_m4s_boot_addresses() {
+        use crate::core::props::Value;
+        let h7 = |cores: u64| {
+            Props::new()
+                .with("variant", Value::from("h7"))
+                .with("cores", Value::from(cores))
+        };
+        let s = Syscfg::new(&h7(2)).unwrap();
+        assert_eq!(peek(&s, 0x304), 0x0001_0001, "UR1: BCM7, BCM4");
+        assert_eq!(peek(&s, 0x30c), 0x0810_1ff0, "UR3: BCM4_ADD0, BCM7_ADD1");
+        assert_eq!(peek(&s, 0x310), 0x0000_1000, "UR4: BCM4_ADD1");
+        assert_eq!(peek(&s, 0x308), 0x0800_0000, "UR2: BCM7_ADD0, as BOOT_ADD0");
+        let held = Syscfg::new(&h7(2).with("boot-cm4", Value::from(false))).unwrap();
+        assert_eq!(peek(&held, 0x304), 0x0001_0000, "UR1: BCM7 alone");
+        // The single-core part's mirrors are unchanged, and the dual-core
+        // properties are the H7's.
+        let single = Syscfg::new(&h7(1)).unwrap();
+        assert_eq!(peek(&single, 0x304), 0);
+        assert_eq!(peek(&single, 0x30c), 0x0000_1ff0);
+        assert!(Syscfg::new(&h7(1).with("boot-cm4", Value::from(true))).is_err());
+        assert!(Syscfg::new(&h7(3)).is_err());
+        let f4 = Props::new()
+            .with("variant", Value::from("f4"))
+            .with("cores", Value::from(2u64));
+        assert!(Syscfg::new(&f4).is_err());
     }
 }

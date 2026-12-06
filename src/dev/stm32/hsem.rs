@@ -1,4 +1,4 @@
-//! The STM32WB hardware semaphore.
+//! The STM32WB and STM32H7 hardware semaphore.
 //!
 //! One class, `st.hsem`: thirty-two locks that both of the WB's cores — the
 //! application Cortex-M4 (CPU1) and the radio Cortex-M0+ (CPU2) — can take
@@ -104,6 +104,20 @@
 //! where it shares line 19 with the IPCC's and the PKA's (Table 73). The
 //! board file draws those wires.
 //!
+//! # The H7
+//!
+//! `variant = "h7"` is the same block on the STM32H745/747/755/757 (RM0399
+//! Rev 5 chapter 11), between the Cortex-M7 (CPU1) and the Cortex-M4
+//! (CPU2): the same thirty-two semaphores, the same register map from `R0`
+//! to `KEYR` and the same rules, with two differences. The bus-master ids
+//! are **3 for CPU1 and 1 for CPU2** (RM0399 §11.3.8, Table 96;
+//! `HSEM_CPU1_COREID`/`HSEM_CPU2_COREID` in `stm32h747xx.h` agree), and
+//! the identification block is not there: RM0399's map (Table 97) stops at
+//! `KEYR`, so `0x3EC`-`0x3FC` read as zero like the rest of the gaps. On an
+//! H747 `c1-irq` is `HSEM1_IRQn`, 125, and `c2-irq` the M4's `HSEM2_IRQn`,
+//! 126; the clock is `RCC_AHB4ENR.HSEMEN`, bit 25, and its reset
+//! `RCC_AHB4RSTR.HSEMRST` (`RCC_AHB4ENR_HSEMEN_Pos`).
+//!
 //! # The clock
 //!
 //! `enable` is `RCC_AHB3ENR.HSEMEN`, bit 19, and `reset` is
@@ -120,7 +134,9 @@
 //! the same offsets and field positions as names; ST `STM32WB55_CM4.svd`
 //! (Apache-2.0) for the identification values, which RM0434 does not list.
 //! ST's BSD-3 WB HAL (`stm32wbxx_hal_hsem.c`) and LL (`stm32wbxx_ll_hsem.h`)
-//! were read for what firmware writes and compares, not copied. No emulator
+//! were read for what firmware writes and compares, not copied. ST
+//! **RM0399 Rev 5** chapter 11 and CMSIS `stm32h747xx.h` (Apache-2.0) for
+//! the H7 variant. No emulator
 //! source of any licence was consulted (`ROADMAP.md` §1).
 
 use alloc::boxed::Box;
@@ -163,10 +179,37 @@ pub const REGISTER_BYTES: u64 = 0x400;
 /// How many semaphores (`HWCFGR1.NBSEM`).
 pub const SEMAPHORES: usize = 32;
 
-/// CPU1's `COREID`, its AHB bus-master id.
+/// CPU1's `COREID`, its AHB bus-master id, on a WB.
 pub const COREID_CPU1: u32 = 0x4;
-/// CPU2's.
+/// CPU2's, on a WB.
 pub const COREID_CPU2: u32 = 0x8;
+/// CPU1's `COREID` on an H7, the Cortex-M7 (RM0399 Table 96).
+pub const H7_COREID_CPU1: u32 = 0x3;
+/// CPU2's on an H7, the Cortex-M4.
+pub const H7_COREID_CPU2: u32 = 0x1;
+
+/// Which family's block this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Variant {
+    /// RM0434's STM32WB block: bus-master ids 4 and 8, and the
+    /// identification registers at the top of the kilobyte.
+    WB,
+    /// RM0399's STM32H745/747/755/757 block: bus-master ids 3 (the M7) and
+    /// 1 (the M4), and no identification registers.
+    H7,
+}
+
+impl Variant {
+    /// The `COREID`s of CPU1 and CPU2.
+    #[must_use]
+    pub fn core_ids(self) -> (u32, u32) {
+        match self {
+            Variant::WB => (COREID_CPU1, COREID_CPU2),
+            Variant::H7 => (H7_COREID_CPU1, H7_COREID_CPU2),
+        }
+    }
+}
 
 /// `Rn.LOCK`, bit 31.
 const R_LOCK: u32 = 1 << 31;
@@ -268,6 +311,8 @@ impl State {
 /// The register block, as something an address space can dispatch to.
 struct Registers {
     state: Mutex<State>,
+    /// Which family's block.
+    variant: Variant,
     /// The requester id that is CPU2, if the board named one.
     cpu2: Option<RequesterId>,
     /// The two interrupt outputs, by core, taken at realize.
@@ -280,6 +325,7 @@ struct Registers {
 impl fmt::Debug for Registers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Registers");
+        s.field("variant", &self.variant);
         s.field("cpu2", &self.cpu2);
         match self.state.try_lock() {
             Some(state) => s.field("state", &*state),
@@ -292,10 +338,11 @@ impl fmt::Debug for Registers {
 impl Registers {
     /// The `COREID` of whoever made this access.
     fn core_of(&self, attrs: MemAttrs) -> u32 {
+        let (cpu1, cpu2) = self.variant.core_ids();
         if self.cpu2 == Some(attrs.requester) {
-            COREID_CPU2
+            cpu2
         } else {
-            COREID_CPU1
+            cpu1
         }
     }
 
@@ -335,6 +382,8 @@ impl Registers {
             0x118 => state.isr[1],
             0x11c => state.misr(1),
             0x144 => state.keyr,
+            // RM0399's map ends at `KEYR`: an H7 has no identification block.
+            0x3ec..=0x3fc if self.variant == Variant::H7 => 0,
             0x3ec => HWCFGR2,
             0x3f0 => HWCFGR1,
             0x3f4 => VERR,
@@ -436,7 +485,7 @@ impl MemOps for Registers {
 // The device
 // ---------------------------------------------------------------------------
 
-/// An STM32WB hardware semaphore block.
+/// An STM32WB or STM32H7 hardware semaphore block.
 #[derive(Debug)]
 pub struct Hsem {
     regs: Arc<Registers>,
@@ -452,6 +501,10 @@ impl Hsem {
     /// one this class does not know was given.
     pub fn new(props: &Props) -> Result<Hsem> {
         let mut r = props.reader();
+        let variant = match r.or_enum("variant", "wb", &["wb", "h7"])? {
+            "h7" => Variant::H7,
+            _ => Variant::WB,
+        };
         let cpu2 = r.optional::<u64>("cpu2-requester")?;
         r.touch("clock");
         r.finish()?;
@@ -463,15 +516,23 @@ impl Hsem {
                 ))
             })?)),
         };
-        Ok(Hsem::build(cpu2))
+        Ok(Hsem::with_variant(variant, cpu2))
     }
 
-    /// Build one directly — the route a test takes. `cpu2` is the requester
-    /// whose accesses carry `COREID` 8; every other one is CPU1's.
+    /// Build a WB block directly — the route a test takes. `cpu2` is the
+    /// requester whose accesses carry `COREID` 8; every other one is CPU1's.
     #[must_use]
     pub fn build(cpu2: Option<RequesterId>) -> Hsem {
+        Hsem::with_variant(Variant::WB, cpu2)
+    }
+
+    /// Build one of `variant`'s blocks directly. `cpu2` is the requester whose
+    /// accesses carry CPU2's `COREID`; every other one is CPU1's.
+    #[must_use]
+    pub fn with_variant(variant: Variant, cpu2: Option<RequesterId>) -> Hsem {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::default()),
+            variant,
             cpu2,
             irq: Mutex::with_rank(LockRank::WIRE, [None, None]),
             gate: ClockGate::new(),
@@ -593,14 +654,23 @@ impl Instance for Hsem {}
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "STM32WB hardware semaphore: 32 locks shared by CPU1 and CPU2, and a free interrupt",
-    properties: &[PropertySpec {
-        name: "cpu2-requester",
-        kind: ValueKind::Uint,
-        required: false,
-        summary: "the bus requester id that is CPU2 (COREID 8); unset, every access is CPU1's \
-                  (COREID 4)",
-    }],
+    summary: "STM32WB/H7 hardware semaphore: 32 locks shared by CPU1 and CPU2, and a free interrupt",
+    properties: &[
+        PropertySpec {
+            name: "variant",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "\"wb\" (the default: COREIDs 4 and 8, RM0434) or \"h7\" (COREIDs 3 and 1, \
+                      RM0399)",
+        },
+        PropertySpec {
+            name: "cpu2-requester",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the bus requester id that is CPU2 (COREID 8, or 1 on an H7); unset, every \
+                      access is CPU1's (COREID 4, or 3 on an H7)",
+        },
+    ],
     construct: |props| Ok(Box::new(Hsem::new(props)?)),
 };
 
@@ -626,6 +696,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     let schema = ClassSchema::new(CLASS_NAME)
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["wb", "h7"]))
         .prop(PropSchema::new("cpu2-requester", ValueKind::Uint))
         .region("")
         .region("regs")
@@ -1112,5 +1183,29 @@ mod tests {
         assert!(Hsem::new(&Props::new().with("cpu2-requester", 1u64 << 40)).is_err());
         assert!(Hsem::new(&Props::new().with("semaphores", 32u64)).is_err());
         assert!(Hsem::new(&Props::new().with("clock", 64_000_000u64)).is_ok());
+    }
+
+    #[test]
+    fn an_h7_block_records_the_m7_as_3_and_the_m4_as_1_and_has_no_id_block() {
+        let d = Hsem::with_variant(Variant::H7, Some(CPU2));
+        // The M7's one-step lock: COREID 3, PROCID 0.
+        assert_eq!(read(&d, rlr(0)), locked(H7_COREID_CPU1, 0));
+        // The two-step lock only takes the writer's own COREID: the M7 writing
+        // the WB's 4 is refused, writing 3 wins.
+        write(&d, r(1), locked(COREID_CPU1, 0x22));
+        assert_eq!(read(&d, r(1)), 0, "COREID 4 is not the M7's");
+        write(&d, r(1), locked(H7_COREID_CPU1, 0x22));
+        assert_eq!(read(&d, r(1)), locked(H7_COREID_CPU1, 0x22));
+        // The M4 is COREID 1.
+        assert_eq!(read_as(&d, true, rlr(2)), locked(H7_COREID_CPU2, 0));
+        // Clear by key frees the M7's semaphores and leaves the M4's.
+        write(&d, 0x140, H7_COREID_CPU1 << COREID_SHIFT);
+        assert_eq!(read(&d, r(0)), 0);
+        assert_eq!(read(&d, r(1)), 0);
+        assert_eq!(read(&d, r(2)), locked(H7_COREID_CPU2, 0));
+        // RM0399's map stops at KEYR.
+        for id in [0x3ec, 0x3f0, 0x3f4, 0x3f8, 0x3fc] {
+            assert_eq!(read(&d, id), 0, "{id:#x}");
+        }
     }
 }

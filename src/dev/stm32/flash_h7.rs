@@ -80,6 +80,23 @@
 //! (`PRAR`) and the secure areas (`SCAR`) are stored and **not enforced**, and
 //! `SWAP_BANK` is stored and swaps nothing.
 //!
+//! # The dual-core parts: `cores = 2`
+//!
+//! The STM32H745/747/755/757 (RM0399 §4) have the same interface with a boot
+//! address per core: `BOOT7_CUR`/`BOOT7_PRG` at `+0x40`/`+0x44` (the
+//! H743's `BOOT_CUR`/`BOOT_PRG`, now the Cortex-M7's) and **`BOOT4_CUR`/
+//! `BOOT4_PRG` at `+0x48`/`+0x4C`** for the Cortex-M4, and `OPTSR` gains
+//! **`BCM4`** (22) and **`BCM7`** (23) — whether each core boots or is held
+//! until the other sets its `RCC_GCR.BOOT_Cx` — with `IWDG2_SW` (5),
+//! `NRST_STOP_D2` (24) and `NRST_STBY_D2` (25) for the second domain. With
+//! `cores = 2` those are option bytes like the rest, and their factory
+//! values are RM0399 Table 20's: `OPTSR` `0x03C6_AAF0` (both cores boot, the
+//! D2 reset-on-low-power options off) and `BOOT4` `0x1000_0810` (`BOOT_CM4_ADD0`
+//! = `0x0810_0000`, bank 2; `ADD1` the SRAM at `0x1000_0000`). `boot-cm4 =
+//! false` fits a part whose `BCM4` was cleared — the M7 alone boots and the
+//! M4 waits for `BOOT_C2`. The bits are stored: which core runs is the
+//! board's to model, not this controller's.
+//!
 //! # What is not modelled
 //!
 //! The flash CRC unit (`CRCCRx`, `CRCSADDx`, `CRCEADDx`, `CRCDATA` are
@@ -96,7 +113,10 @@
 //! §4.3.10 erase, §4.4.4 Table 21 the option bytes and their factory values,
 //! §4.5.1 the locks, §4.7 the errors, §4.9 every register and reset value),
 //! and ST's CMSIS header `stm32h743xx.h` (`FLASH_TypeDef`, `FLASH_*_Pos`;
-//! Apache-2.0), which agree. No emulator source of any licence was consulted
+//! Apache-2.0), which agree. ST **RM0399** Rev 5 §4.4 (Table 20) and §4.9
+//! with CMSIS `stm32h747xx.h` (`FLASH_TypeDef`'s `BOOT7_*`/`BOOT4_*`,
+//! `FLASH_OPTSR_BCM4_Pos`/`BCM7_Pos`) for the dual-core option bytes. No
+//! emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
 use alloc::boxed::Box;
@@ -125,8 +145,8 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 /// The class name a machine description writes.
 const CLASS_NAME: &str = "st.flash-h7";
 
-/// The snapshot chunk version.
-const STATE_VERSION: u32 = 1;
+/// The snapshot chunk version. Version 2 added the M4's boot address.
+const STATE_VERSION: u32 = 2;
 
 /// The interrupt output: any bank's flag with its enable set.
 pub const IRQ_PIN: &str = "irq";
@@ -178,6 +198,9 @@ const WPSN_CUR: u64 = 0x38;
 const WPSN_PRG: u64 = 0x3c;
 const BOOT_CUR: u64 = 0x40;
 const BOOT_PRG: u64 = 0x44;
+/// A dual-core part's `BOOT4_CUR`/`BOOT4_PRG`: the Cortex-M4's boot address.
+const BOOT4_CUR: u64 = 0x48;
+const BOOT4_PRG: u64 = 0x4c;
 const CRCCR: u64 = 0x50;
 const CRCSADD: u64 = 0x54;
 const CRCEADD: u64 = 0x58;
@@ -223,11 +246,58 @@ const OPTCR_OPTCHANGEERRIE: u32 = 1 << 30;
 /// `NRST_STBY_D1`, `RDP`, `FZ_IWDG_STOP`, `FZ_IWDG_SDBY`, `ST_RAM_SIZE`,
 /// `SECURITY`, `IO_HSLV`, `SWAP_BANK_OPT`.
 const OPTSR_WRITABLE: u32 = 0xa03e_ffdc;
+/// What a dual-core part adds: `IWDG2_SW` (5), `BCM4` (22), `BCM7` (23),
+/// `NRST_STOP_D2` (24), `NRST_STBY_D2` (25) (RM0399 §4.9.8).
+const OPTSR_DUAL: u32 = 0x03c0_0020;
+/// `OPTSR.BCM4`: the Cortex-M4 boots without waiting for `BOOT_C2`.
+const OPTSR_BCM4: u32 = 1 << 22;
 
 // -- factory option bytes (RM0433 §4.4.4, Table 21) ---------------------------
 
 const OPTSR_FACTORY: u32 = 0x0006_aaf0;
 const BOOT_FACTORY: u32 = 0x1ff0_0800;
+/// A dual-core part's (RM0399 §4.4.4, Table 20): `BCM4`, `BCM7`,
+/// `NRST_STOP_D2` and `NRST_STBY_D2` set beside the single-core part's.
+const OPTSR_DUAL_FACTORY: u32 = 0x03c6_aaf0;
+/// `BOOT_CM4_ADD1` = `0x1000`, `BOOT_CM4_ADD0` = `0x0810` (Table 20).
+const BOOT4_FACTORY: u32 = 0x1000_0810;
+
+/// Which option-byte block the part has, and the values it leaves the
+/// factory with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Options {
+    /// A dual-core part: `BOOT4` and the second core's `OPTSR` bits.
+    dual: bool,
+    optsr: u32,
+}
+
+impl Options {
+    const SINGLE: Options = Options {
+        dual: false,
+        optsr: OPTSR_FACTORY,
+    };
+
+    /// A dual-core part, `BCM4` as given.
+    fn dual(bcm4: bool) -> Options {
+        Options {
+            dual: true,
+            optsr: if bcm4 {
+                OPTSR_DUAL_FACTORY
+            } else {
+                OPTSR_DUAL_FACTORY & !OPTSR_BCM4
+            },
+        }
+    }
+
+    /// `OPTSR`'s option bits a guest can program.
+    fn writable(self) -> u32 {
+        if self.dual {
+            OPTSR_WRITABLE | OPTSR_DUAL
+        } else {
+            OPTSR_WRITABLE
+        }
+    }
+}
 const PRAR_FACTORY: u32 = 0x0000_00ff;
 const SCAR_FACTORY: u32 = 0x8000_00ff;
 const WPSN_FACTORY: u32 = 0x0000_00ff;
@@ -340,11 +410,15 @@ struct State {
     optcr: u32,
     optkey: u8,
     optfused: bool,
-    /// `OPTSR_CUR`, `BOOT_CUR` — non-volatile.
+    /// `OPTSR_CUR`, `BOOT_CUR`, `BOOT4_CUR` — non-volatile.
     optsr_cur: u32,
     boot_cur: u32,
     optsr_prg: u32,
     boot_prg: u32,
+    /// A dual-core part's `BOOT4_CUR` and `BOOT4_PRG`; on a single-core one
+    /// they hold the factory value and nothing reads them.
+    boot4_cur: u32,
+    boot4_prg: u32,
     banks: [Bank; 2],
     /// One bit per flash word: its ECC no longer matches its cells.
     poisoned: Vec<u64>,
@@ -353,17 +427,19 @@ struct State {
 }
 
 impl State {
-    fn new(words: usize) -> State {
+    fn new(words: usize, options: Options) -> State {
         State {
             // "0x0000 0037": seven wait states, `WRHIGHFREQ` = 3 (§4.9.1).
             acr: 0x37,
             optcr: OPTCR_OPTLOCK,
             optkey: 0,
             optfused: false,
-            optsr_cur: OPTSR_FACTORY,
+            optsr_cur: options.optsr,
             boot_cur: BOOT_FACTORY,
-            optsr_prg: OPTSR_FACTORY,
+            optsr_prg: options.optsr,
             boot_prg: BOOT_FACTORY,
+            boot4_cur: BOOT4_FACTORY,
+            boot4_prg: BOOT4_FACTORY,
             banks: [Bank::new(), Bank::new()],
             poisoned: vec![0; words.div_ceil(64)],
             tick: 0,
@@ -388,6 +464,8 @@ struct Shared {
     state: Mutex<State>,
     array: Arc<RamStore>,
     size: u64,
+    /// The option-byte block: single- or dual-core, and its factory values.
+    options: Options,
     program_time: u64,
     erase_time: u64,
     mass_erase_time: u64,
@@ -690,6 +768,8 @@ impl Shared {
             WPSN_PRG => bank.wpsn_prg,
             BOOT_CUR => state.boot_cur,
             BOOT_PRG => state.boot_prg,
+            BOOT4_CUR if self.options.dual => state.boot4_cur,
+            BOOT4_PRG if self.options.dual => state.boot4_prg,
             CRCCR => bank.crc[0],
             CRCSADD => bank.crc[1],
             CRCEADD => bank.crc[2],
@@ -742,13 +822,14 @@ impl Shared {
                     }
                 }
                 OPTCR => self.write_optcr(&mut state, value),
-                OPTSR_PRG => state.optsr_prg = value & OPTSR_WRITABLE,
+                OPTSR_PRG => state.optsr_prg = value & self.options.writable(),
                 // `CLR_OPTCHANGEERR`.
                 OPTCCR => state.optsr_cur &= !(value & (1 << 30)),
                 PRAR_PRG => state.banks[n].prar_prg = value & 0x8fff_0fff,
                 SCAR_PRG => state.banks[n].scar_prg = value & 0x8fff_0fff,
                 WPSN_PRG => state.banks[n].wpsn_prg = value & 0xff,
                 BOOT_PRG => state.boot_prg = value,
+                BOOT4_PRG if self.options.dual => state.boot4_prg = value,
                 CRCCR => state.banks[n].crc[0] = value,
                 CRCSADD => state.banks[n].crc[1] = value,
                 CRCEADD => state.banks[n].crc[2] = value,
@@ -812,8 +893,10 @@ impl Shared {
         state.optcr = value & OPTCR_OPTCHANGEERRIE;
         if value & OPTCR_OPTSTART != 0 {
             // Program the option bytes: `_PRG` becomes `_CUR`.
-            state.optsr_cur = (state.optsr_cur & !OPTSR_WRITABLE) | state.optsr_prg;
+            let writable = self.options.writable();
+            state.optsr_cur = (state.optsr_cur & !writable) | state.optsr_prg;
             state.boot_cur = state.boot_prg;
+            state.boot4_cur = state.boot4_prg;
             for bank in &mut state.banks {
                 bank.prar_cur = bank.prar_prg;
                 bank.scar_cur = bank.scar_prg;
@@ -979,11 +1062,29 @@ impl FlashH7 {
         let program_time = r.or("program-time", DEFAULT_PROGRAM_TIME)?;
         let erase_time = r.or("erase-time", DEFAULT_ERASE_TIME)?;
         let mass_erase_time = r.or("mass-erase-time", DEFAULT_MASS_ERASE_TIME)?;
+        let cores = r.or("cores", 1u64)?;
+        let boot_cm4 = r.optional::<bool>("boot-cm4")?;
         r.finish()?;
-        let device = FlashH7::with_config(
+        let options = match (cores, boot_cm4) {
+            (1, None) => Options::SINGLE,
+            (1, Some(_)) => {
+                return Err(Error::Property(String::from(
+                    "st.flash-h7: `boot-cm4` is a dual-core part's option byte; it needs \
+                     `cores = 2`",
+                )));
+            }
+            (2, bcm4) => Options::dual(bcm4.unwrap_or(true)),
+            (n, _) => {
+                return Err(Error::Property(format!(
+                    "st.flash-h7: `cores` is 1 or 2, not {n}"
+                )));
+            }
+        };
+        let device = FlashH7::build(
             size,
             read_guard,
             [program_time, erase_time, mass_erase_time],
+            options,
         )?;
         if let Some(image) = image {
             device.load_image(0, &image)?;
@@ -999,6 +1100,25 @@ impl FlashH7 {
     /// [`Error::Config`] for a size that is not two banks of whole sectors,
     /// at most eight each.
     pub fn with_config(size: u64, read_guard: bool, times: [u64; 3]) -> Result<FlashH7> {
+        FlashH7::build(size, read_guard, times, Options::SINGLE)
+    }
+
+    /// A dual-core part's interface (`cores = 2`), built directly: the
+    /// M4's boot address in `BOOT4`, and `OPTSR.BCM4` as `boot_cm4` says.
+    ///
+    /// # Errors
+    ///
+    /// As [`FlashH7::with_config`].
+    pub fn dual_core(
+        size: u64,
+        read_guard: bool,
+        times: [u64; 3],
+        boot_cm4: bool,
+    ) -> Result<FlashH7> {
+        FlashH7::build(size, read_guard, times, Options::dual(boot_cm4))
+    }
+
+    fn build(size: u64, read_guard: bool, times: [u64; 3], options: Options) -> Result<FlashH7> {
         if size == 0 || !size.is_multiple_of(2 * SECTOR) || size / 2 / SECTOR > 8 {
             return Err(config(format!(
                 "an H7 array is two banks of up to eight 128 KiB sectors (RM0433 §4.3.4), and \
@@ -1012,10 +1132,11 @@ impl FlashH7 {
         let shared = Arc::new(Shared {
             state: Mutex::with_rank(
                 LockRank::DEVICE,
-                State::new((size / FLASH_WORD as u64) as usize),
+                State::new((size / FLASH_WORD as u64) as usize, options),
             ),
             array: Arc::clone(&store),
             size,
+            options,
             program_time: times[0],
             erase_time: times[1],
             mass_erase_time: times[2],
@@ -1146,12 +1267,14 @@ impl Device for FlashH7 {
         // erase in flight is lost, as a reset aborts it on the part.
         {
             let mut state = self.shared.state.lock();
-            let mut fresh = State::new(0);
+            let mut fresh = State::new(0, self.shared.options);
             fresh.tick = state.tick;
             fresh.optsr_cur = state.optsr_cur;
             fresh.optsr_prg = state.optsr_cur;
             fresh.boot_cur = state.boot_cur;
             fresh.boot_prg = state.boot_cur;
+            fresh.boot4_cur = state.boot4_cur;
+            fresh.boot4_prg = state.boot4_cur;
             fresh.banks = [state.banks[0].reset(), state.banks[1].reset()];
             fresh.poisoned = core::mem::take(&mut state.poisoned);
             *state = fresh;
@@ -1172,6 +1295,8 @@ impl Device for FlashH7 {
             state.optsr_prg,
             state.boot_cur,
             state.boot_prg,
+            state.boot4_cur,
+            state.boot4_prg,
         ] {
             w.write_u32(v)?;
         }
@@ -1220,13 +1345,18 @@ impl Device for FlashH7 {
                 self.shared.size
             )));
         }
-        let mut state = State::new((self.shared.size / FLASH_WORD as u64) as usize);
+        let mut state = State::new(
+            (self.shared.size / FLASH_WORD as u64) as usize,
+            self.shared.options,
+        );
         state.acr = r.read_u32()? & 0x3f;
         state.optcr = r.read_u32()?;
         state.optsr_cur = r.read_u32()?;
         state.optsr_prg = r.read_u32()?;
         state.boot_cur = r.read_u32()?;
         state.boot_prg = r.read_u32()?;
+        state.boot4_cur = r.read_u32()?;
+        state.boot4_prg = r.read_u32()?;
         state.optkey = r.read_u8()? & 1;
         state.optfused = r.read_bool()?;
         for bank in &mut state.banks {
@@ -1409,6 +1539,20 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "ticks a bank or mass erase takes (default 512)",
         },
+        PropertySpec {
+            name: "cores",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "2 for a dual-core part (RM0399): BOOT4 and OPTSR's BCM4/BCM7 and D2 \
+                      options (default 1)",
+        },
+        PropertySpec {
+            name: "boot-cm4",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "a dual-core part's OPTSR.BCM4: false holds the M4 until the M7 sets \
+                      RCC_GCR.BOOT_C2 (default true, the factory value)",
+        },
     ],
     construct: |props| Ok(Box::new(FlashH7::new(props)?)),
 };
@@ -1441,6 +1585,8 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("program-time", ValueKind::Uint))
         .prop(PropSchema::new("erase-time", ValueKind::Uint))
         .prop(PropSchema::new("mass-erase-time", ValueKind::Uint))
+        .prop(PropSchema::new("cores", ValueKind::Uint))
+        .prop(PropSchema::new("boot-cm4", ValueKind::Bool))
         .region("")
         .region("regs")
         .region("array")
@@ -1674,5 +1820,95 @@ mod tests {
         assert!(FlashH7::with_config(3 * SECTOR, false, [1, 1, 1]).is_err());
         assert!(FlashH7::with_config(18 * SECTOR, false, [1, 1, 1]).is_err());
         assert!(FlashH7::with_config(2 * SECTOR, false, [1, 1, 1]).is_ok());
+    }
+    fn dual(boot_cm4: bool) -> FlashH7 {
+        FlashH7::dual_core(2 * 1024 * 1024, false, [8, 64, 512], boot_cm4).unwrap()
+    }
+
+    fn unlock_options(f: &FlashH7) {
+        f.poke(OPTKEYR, OPTKEY1);
+        f.poke(OPTKEYR, OPTKEY2);
+    }
+
+    #[test]
+    fn a_dual_core_part_has_rm0399s_factory_options_and_the_m4s_boot_address() {
+        let f = dual(true);
+        assert_eq!(
+            f.peek(OPTSR_CUR),
+            0x03c6_aaf0,
+            "BCM4, BCM7 and the D2 options set"
+        );
+        assert_eq!(f.peek(BOOT_CUR), BOOT_FACTORY, "BOOT_CM7_ADD0 = 0x0800");
+        assert_eq!(f.peek(BOOT4_CUR), 0x1000_0810, "BOOT_CM4_ADD0 = 0x0810");
+        assert_eq!(f.peek(BOOT4_PRG), 0x1000_0810);
+        // The M4 held: BCM4 clear, the rest as the factory leaves it.
+        assert_eq!(dual(false).peek(OPTSR_CUR), 0x0386_aaf0);
+        // A single-core part has no BOOT4.
+        let single = flash();
+        assert_eq!(single.peek(BOOT4_CUR), 0);
+        single.poke(BOOT4_PRG, 0x1234_5678);
+        assert_eq!(single.peek(BOOT4_PRG), 0);
+    }
+
+    #[test]
+    fn a_dual_core_part_programs_bcm4_and_boot4_and_keeps_them_over_a_reset() {
+        let f = dual(true);
+        unlock_options(&f);
+        f.poke(OPTSR_PRG, f.peek(OPTSR_CUR) & !OPTSR_BCM4);
+        f.poke(BOOT4_PRG, 0x1000_0820);
+        assert_eq!(f.peek(BOOT4_CUR), 0x1000_0810, "not before OPTSTART");
+        f.poke(OPTCR, OPTCR_OPTSTART);
+        assert_eq!(f.peek(OPTSR_CUR) & OPTSR_BCM4, 0);
+        assert_eq!(f.peek(BOOT4_CUR), 0x1000_0820);
+        Device::reset(&f, ResetKind::Cold);
+        assert_eq!(f.peek(OPTSR_CUR) & OPTSR_BCM4, 0, "option bytes are flash");
+        assert_eq!(f.peek(BOOT4_CUR), 0x1000_0820);
+        assert_eq!(f.peek(BOOT4_PRG), 0x1000_0820);
+        // On a single-core part the same bit is reserved and does not take.
+        let single = flash();
+        unlock_options(&single);
+        single.poke(OPTSR_PRG, single.peek(OPTSR_CUR) | OPTSR_BCM4);
+        single.poke(OPTCR, OPTCR_OPTSTART);
+        assert_eq!(single.peek(OPTSR_CUR) & OPTSR_BCM4, 0);
+    }
+
+    #[test]
+    fn a_dual_core_snapshot_round_trips_its_boot4() {
+        let saved = dual(false);
+        unlock_options(&saved);
+        saved.poke(BOOT4_PRG, 0x1000_0830);
+        saved.poke(OPTCR, OPTCR_OPTSTART);
+        let mut shape = MachineShape::new();
+        shape.add_device("flash", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("flash", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(&saved, &mut chunk).unwrap();
+        }
+        let bytes = w.to_vec().unwrap();
+        let restored = dual(true);
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("flash", CLASS_NAME, STATE_VERSION, &Migrations::new())
+            .unwrap();
+        Device::load(&restored, &mut chunk.reader()).unwrap();
+        assert_eq!(*saved.shared.state.lock(), *restored.shared.state.lock());
+        assert_eq!(restored.peek(BOOT4_CUR), 0x1000_0830);
+        assert_eq!(restored.peek(OPTSR_CUR) & OPTSR_BCM4, 0);
+    }
+
+    #[test]
+    fn boot_cm4_needs_two_cores() {
+        use crate::core::props::Value;
+        let base = || Props::new().with("size", Value::from(2u64 * 1024 * 1024));
+        assert!(FlashH7::new(&base().with("boot-cm4", Value::from(false))).is_err());
+        assert!(FlashH7::new(&base().with("cores", Value::from(3u64))).is_err());
+        let f = FlashH7::new(
+            &base()
+                .with("cores", Value::from(2u64))
+                .with("boot-cm4", Value::from(false)),
+        )
+        .unwrap();
+        assert_eq!(f.peek(OPTSR_CUR) & OPTSR_BCM4, 0);
     }
 }

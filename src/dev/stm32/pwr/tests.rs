@@ -1455,3 +1455,130 @@ fn an_h7_snapshot_round_trips_mid_transition() {
     tick(&restored, 2 * DELAY);
     assert_ne!(peek(&restored, H7_D3CR) & H7_D3CR_VOSRDY_BIT, 0);
 }
+
+// -- the SMPS H7 (RM0399 §7.8) ---------------------------------------------------
+
+fn h7_smps() -> Pwr {
+    Pwr::h7_smps(DELAY)
+}
+
+/// `CR3.SDEXTRDY`.
+const H7_SDEXTRDY_BIT: u32 = 1 << 16;
+
+#[test]
+fn an_smps_h7_comes_up_in_the_default_configuration_and_takes_direct_smps() {
+    let pwr = h7_smps();
+    assert_eq!(
+        peek(&pwr, H7_CR3),
+        0x0000_0046,
+        "SDEN, LDOEN, rev V's bit 6"
+    );
+    assert_eq!(peek(&pwr, H7_CSR1) & H7_CSR1_ACTVOSRDY_BIT, 0, "Run*");
+    // Direct SMPS (Table 33, configuration 2): SDEN alone.
+    poke(&pwr, H7_CR3, 0x4);
+    assert_eq!(peek(&pwr, H7_CR3) & 0x3f, 0x4);
+    tick(&pwr, DELAY);
+    assert_ne!(peek(&pwr, H7_CSR1) & H7_CSR1_ACTVOSRDY_BIT, 0);
+    assert_eq!(peek(&pwr, H7_CR3) & H7_SDEXTRDY_BIT, 0, "no external level");
+    // Written once: the LDO is refused now.
+    poke(&pwr, H7_CR3, 0x2);
+    assert_eq!(peek(&pwr, H7_CR3) & 0x3f, 0x4);
+    // The scale moves once the levels are there.
+    poke(&pwr, H7_D3CR, 0b11 << 14);
+    tick(&pwr, DELAY);
+    assert_ne!(peek(&pwr, H7_D3CR) & H7_D3CR_VOSRDY_BIT, 0);
+}
+
+#[test]
+fn an_smps_h7_reports_sdextrdy_for_an_external_level_and_refuses_table_33s_illegal_rows() {
+    // Configuration 3, the SMPS at 1.8 V supplying the LDO.
+    let pwr = h7_smps();
+    poke(&pwr, H7_CR3, (0b01 << 4) | 0x6);
+    tick(&pwr, DELAY);
+    assert_ne!(peek(&pwr, H7_CSR1) & H7_CSR1_ACTVOSRDY_BIT, 0);
+    assert_ne!(peek(&pwr, H7_CR3) & H7_SDEXTRDY_BIT, 0);
+    // A guest cannot write SDEXTRDY.
+    let fresh = h7_smps();
+    poke(&fresh, H7_CR3, H7_SDEXTRDY_BIT | 0x2);
+    assert_eq!(peek(&fresh, H7_CR3) & H7_SDEXTRDY_BIT, 0);
+    // Illegal: the default written back (SDLEVEL 00 with SDEN and LDOEN),
+    // LDOEN with BYPASS, nothing at all, and direct SMPS forced on. Each
+    // locks with the default kept, and the levels never come.
+    for bad in [0x6, 0x3, 0x0, (1 << 3) | 0x4] {
+        let pwr = h7_smps();
+        poke(&pwr, H7_CR3, bad);
+        assert_eq!(peek(&pwr, H7_CR3) & 0x3f, 0x6, "{bad:#x}: default kept");
+        poke(&pwr, H7_CR3, 0x2);
+        assert_eq!(peek(&pwr, H7_CR3) & 0x3f, 0x6, "{bad:#x}: and locked");
+        tick(&pwr, 10 * DELAY);
+        assert_eq!(peek(&pwr, H7_CSR1) & H7_CSR1_ACTVOSRDY_BIT, 0, "{bad:#x}");
+    }
+}
+
+#[test]
+fn an_smps_h7_has_the_m4s_cpu2cr_and_keeps_its_lock_over_a_warm_reset() {
+    let pwr = h7_smps();
+    // CPU1CR's HOLD2 and CPU2CR's HOLD1 are storage; CSSF reads 0.
+    poke(&pwr, 0x10, (1 << 10) | (1 << 9) | 0x7);
+    assert_eq!(peek(&pwr, 0x10), (1 << 10) | 0x7);
+    poke(&pwr, 0x14, (1 << 11) | (1 << 10) | 0x1);
+    assert_eq!(peek(&pwr, 0x14), (1 << 11) | (1 << 10) | 0x1);
+    poke(&pwr, H7_CR3, (0b10 << 4) | 0x6);
+    tick(&pwr, DELAY);
+    Device::reset(&pwr, ResetKind::Warm);
+    assert_eq!(peek(&pwr, H7_CR3) & 0x3f, 0x26, "CR3 is reset by POR only");
+    assert_eq!(
+        peek(&pwr, H7_CR3) & H7_SDEXTRDY_BIT,
+        0,
+        "until the levels return"
+    );
+    poke(&pwr, H7_CR3, 0x2);
+    assert_eq!(peek(&pwr, H7_CR3) & 0x3f, 0x26, "still locked");
+    tick(&pwr, DELAY);
+    assert_ne!(peek(&pwr, H7_CR3) & H7_SDEXTRDY_BIT, 0);
+    Device::reset(&pwr, ResetKind::Cold);
+    assert_eq!(peek(&pwr, H7_CR3), 0x46);
+    poke(&pwr, H7_CR3, 0x2);
+    assert_eq!(
+        peek(&pwr, H7_CR3) & 0x3f,
+        0x2,
+        "a power-on reset unlocks it"
+    );
+}
+
+#[test]
+fn an_smps_h7_snapshot_round_trips_with_its_lock() {
+    let saved = h7_smps();
+    poke(&saved, H7_CR3, 0x4);
+    let mut shape = MachineShape::new();
+    shape.add_device("pwr", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("pwr", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let restored = h7_smps();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("pwr", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    assert_eq!(*saved.regs.state.lock(), *restored.regs.state.lock());
+    poke(&restored, H7_CR3, 0x2);
+    assert_eq!(peek(&restored, H7_CR3) & 0x3f, 0x4, "the lock came with it");
+    tick(&restored, DELAY);
+    assert_ne!(peek(&restored, H7_CSR1) & H7_CSR1_ACTVOSRDY_BIT, 0);
+}
+
+#[test]
+fn smps_is_the_h7s_alone() {
+    let props = Props::new()
+        .with("variant", Value::from("u5"))
+        .with("smps", Value::from(true));
+    assert!(Pwr::new(&props).is_err());
+    let props = Props::new()
+        .with("variant", Value::from("h7"))
+        .with("smps", Value::from(true));
+    assert!(Pwr::new(&props).is_ok());
+}

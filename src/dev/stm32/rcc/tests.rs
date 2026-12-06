@@ -3020,3 +3020,113 @@ fn an_h7_snapshot_round_trips_to_identical_state() {
     tick(&restored, DELAY);
     assert_ne!(peek(&restored, h7::CR) & (1 << 29), 0, "PLL3RDY");
 }
+
+// -- the dual-core H7 (RM0399 §9.7; `stm32h747xx.h`) ----------------------------
+
+fn h7_dual() -> Rcc {
+    Rcc::h7_dual_core(
+        Frequencies {
+            hsi: 64_000_000,
+            ..Frequencies::default()
+        },
+        DELAY,
+    )
+}
+
+/// `RCC_GCR`, and the M4's `RCC_C2_RSR` and `RCC_C2_APB3ENR`.
+const H7_GCR: u64 = 0xa0;
+const H7_C2_RSR: u64 = 0x190;
+const H7_APB3ENR: u64 = 0xe4;
+const H7_C2_APB3ENR: u64 = 0x1a4;
+
+#[test]
+fn a_dual_core_h7_clocks_a_peripheral_either_core_allocates() {
+    let rcc = h7_dual();
+    let (_wire, source, probe) = probe();
+    // `APB3ENR` bit 4 is DSIEN (`RCC_APB3ENR_DSIEN_Pos`).
+    Device::connect(&rcc, "apb3en4", source).expect("apb3en4");
+    assert!(!probe.is_high(), "gated out of reset");
+    // The M4's allocation alone clocks it.
+    poke(&rcc, H7_C2_APB3ENR, 1 << 4);
+    assert_eq!(
+        peek(&rcc, H7_C2_APB3ENR),
+        1 << 4,
+        "the M4's bank is storage"
+    );
+    assert_eq!(peek(&rcc, H7_APB3ENR), 0, "and is not the M7's");
+    assert!(probe.is_high());
+    assert_eq!(rcc.gate("apb3en", 4), Some(true));
+    // So does the M7's, through the common word or its C1 alias.
+    poke(&rcc, H7_C2_APB3ENR, 0);
+    assert!(!probe.is_high());
+    poke(&rcc, H7_APB3ENR + 0x60, 1 << 4);
+    assert_eq!(
+        peek(&rcc, H7_APB3ENR),
+        1 << 4,
+        "RCC_C1_APB3ENR is the M7's word"
+    );
+    assert!(probe.is_high());
+}
+
+#[test]
+fn a_dual_core_h7_gcr_is_set_only_and_its_m4_reset_flags_clear_with_rmvf() {
+    let rcc = h7_dual();
+    assert_eq!(peek(&rcc, H7_GCR), 0);
+    // BOOT_C2: the M7 releases a held M4. "rw1": a zero clears nothing.
+    poke(&rcc, H7_GCR, 1 << 3);
+    poke(&rcc, H7_GCR, 0);
+    assert_eq!(peek(&rcc, H7_GCR), 1 << 3);
+    poke(&rcc, H7_GCR, 0xffff_ffff);
+    assert_eq!(peek(&rcc, H7_GCR), 0xf, "four bits, the rest reserved");
+    // RSR comes up as on the single core; RCC_C2_RSR is the same word, and the
+    // M4's flags are flags RMVF clears.
+    assert_eq!(peek(&rcc, h7::RSR), 0x00fe_0000);
+    assert_eq!(peek(&rcc, H7_C2_RSR), 0x00fe_0000);
+    poke(&rcc, h7::RSR, 1 << 16);
+    assert_eq!(peek(&rcc, H7_C2_RSR), 0);
+    // A warm reset clears GCR ("cleared by hardware after a system reset").
+    Device::reset(&rcc, ResetKind::Warm);
+    assert_eq!(peek(&rcc, H7_GCR), 0);
+}
+
+#[test]
+fn a_single_core_h7_has_no_m4_bank_and_cores_2_needs_the_h7_map() {
+    let f4 = Props::new()
+        .with("variant", Value::from("f4"))
+        .with("cores", Value::from(2u64));
+    assert!(Rcc::new(&f4).is_err(), "an F4 has one core's map");
+    let h7 = |cores: u64| {
+        Props::new()
+            .with("variant", Value::from("h7"))
+            .with("cores", Value::from(cores))
+    };
+    assert!(Rcc::new(&h7(3)).is_err());
+    let rcc = Rcc::new(&h7(2)).expect("a dual-core H7");
+    assert_eq!(rcc.region.len(), 0x1e0);
+    assert_eq!(h7::rcc().region.len(), 0x180);
+}
+
+#[test]
+fn a_dual_core_h7_snapshot_round_trips_to_identical_state() {
+    let saved = h7_dual();
+    h7::pll_480(&saved);
+    poke(&saved, H7_GCR, 1 << 3);
+    poke(&saved, H7_C2_APB3ENR, 1 << 4);
+    let mut shape = MachineShape::new();
+    shape.add_device("rcc", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("rcc", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let restored = h7_dual();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("rcc", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    assert_eq!(*saved.regs.state.lock(), *restored.regs.state.lock());
+    assert_eq!(peek(&restored, H7_C2_APB3ENR), 1 << 4);
+    assert_eq!(peek(&restored, H7_GCR), 1 << 3);
+}

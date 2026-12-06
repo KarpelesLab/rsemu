@@ -87,7 +87,17 @@
 //! # The clock gate
 //!
 //! `enable` and `reset` are `RCC_APB2ENR.DSIEN` and `RCC_APB2RSTR.DSIRST`
-//! (bit 27 of each on an F469), as [`gate`] describes them.
+//! (bit 27 of each on an F469), as [`gate`] describes them; on an H747/H757
+//! they are `RCC_APB3ENR.DSIEN` and `RCC_APB3RSTR.DSIRST`, bit 4.
+//!
+//! # The H747/H757
+//!
+//! ST **RM0399** Rev 5 §34 gives the STM32H747/H757's DSI Host the same
+//! register map — host `VR` … `TDCCR`, wrapper `WCFGR` … `WRPCR` — the same
+//! `DSI_VR` (`0x3133302A`) and the same behaviour, and CMSIS
+//! `stm32h747xx.h`'s `DSI_TypeDef` lays it out offset for offset as
+//! `stm32f469xx.h`'s does, so the one class serves both: at `DSI_BASE`
+//! 0x50000000 there, on `DSI_IRQn` 123.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;

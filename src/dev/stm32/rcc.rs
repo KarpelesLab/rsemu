@@ -445,6 +445,39 @@
 //! bits and its reset value) and ST's CMSIS header `stm32h743xx.h`
 //! (`RCC_TypeDef`, `RCC_*_Pos`; Apache-2.0), which agree.
 //!
+//! # The dual-core H7: `cores = 2`
+//!
+//! The STM32H745/747/755/757 (RM0399) put a Cortex-M4 beside the M7, and the
+//! RCC gives each core its own copy of the gate banks. `variant = "h7"` with
+//! **`cores = 2`** is that block as the M7 sees it:
+//!
+//! * The common `xxxENR` words at `+0xd4`… and the `RCC_C1_` aliases at
+//!   `+0x130`… are both the **M7's** allocation bits: "CPU1 can allocate a
+//!   peripheral for itself by setting the dedicated PERxEN bit in
+//!   RCC_DnxxxxENR registers or RCC_C1_DnxxxxENR registers" (RM0399
+//!   §9.5.10).
+//! * **`RCC_C2_RSR` … `RCC_C2_APB4LPENR` at `+0x190`–`+0x1DC`** are the M4's
+//!   allocation bits, which the M7 may set for it ("CPU1 can also allocate a
+//!   peripheral for CPU2 by setting the dedicated PERxEN bit in registers
+//!   RCC_C2_DnxxxxENR"). They are storage, and a peripheral's `enable` pin is
+//!   high while **either** core has it allocated — a peripheral is clocked
+//!   "when its PERxEN bit is set to '1' by the CPU1 and/or CPU2". The window is
+//!   `0x1e0` bytes.
+//! * **`GCR`** at `+0xa0`: `WW1RSC` (0), `WW2RSC` (1), `BOOT_C1` (2) and
+//!   `BOOT_C2` (3), each "rw1" — software sets it, only a reset clears it
+//!   (RM0399 §9.7.36). They are stored: `BOOT_C2` is the M7 releasing a held
+//!   M4, and no M4 is modelled to release.
+//! * `RSR` carries the second core's flags too: `C2RSTF` (18), `SFT2RSTF`
+//!   (25), `IWDG2RSTF` (27), `WWDG2RSTF` (29) and `LPWR2RSTF` (31) are reset
+//!   flags `RMVF` clears, beside the M7's (§9.7.38). `RCC_C2_RSR` at `+0x190`
+//!   is the same word: each core's private copy of the flags is not modelled,
+//!   and with one core running they do not differ.
+//!
+//! Everything else is the single-core H7's. From ST **RM0399** Rev 5 §9.4.4,
+//! §9.5.10, §9.7.36 and §9.7.38, and CMSIS `stm32h747xx.h` (`RCC_TypeDef`,
+//! `RCC_Core_TypeDef`, `RCC_C1_BASE` `+0x130`, `RCC_C2_BASE` `+0x190`,
+//! `RCC_GCR_*_Pos`; Apache-2.0).
+//!
 //! # Known deviations
 //!
 //! * The `*LPENR` (F4) and `*SMENR` (L4) low-power gate registers are storage
@@ -532,14 +565,16 @@ const CLASS_NAME: &str = "st.rcc";
 ///
 /// Version 2 widened the register file to the U5's seventy words and the
 /// ready-bit table to twelve deadlines; version 3 widened it again to the
-/// WB's ninety-eight and added the prescaler-flag deadline. An older chunk is
-/// refused rather than guessed at.
-const STATE_VERSION: u32 = 3;
+/// WB's ninety-eight and added the prescaler-flag deadline; version 4 to the
+/// dual-core H7's hundred and twenty. An older chunk is refused rather than
+/// guessed at.
+const STATE_VERSION: u32 = 4;
 
-/// How many 32-bit words the widest layout occupies. The WB map ends at
-/// `C2APB3SMENR` (`+0x184`), so ninety-eight words covers every family and
-/// the snapshot encoding is one shape whatever the variant.
-const WORDS: usize = 0x62;
+/// How many 32-bit words the widest layout occupies. The dual-core H7's map
+/// ends at `RCC_C2_APB4LPENR` (`+0x1dc`), so a hundred and twenty words
+/// covers every family and the snapshot encoding is one shape whatever the
+/// variant.
+const WORDS: usize = 0x78;
 
 /// How many `xxxON`/`xxxRDY` pairs the widest layout has — the U5's twelve.
 const MAX_READY: usize = 12;
@@ -2162,6 +2197,21 @@ const H7_C1_SHIFT: u64 = 0x60;
 const H7_CR_HSIDIV: u32 = 0b11 << 3;
 /// `CR.HSIDIVF`: the divider has taken effect.
 const H7_CR_HSIDIVF: u32 = 1 << 5;
+/// `RCC_GCR` on a dual-core H7: `WW1RSC`, `WW2RSC`, `BOOT_C1`, `BOOT_C2`.
+const H7_GCR: u64 = 0xa0;
+/// `GCR`'s four "rw1" bits (RM0399 §9.7.36).
+const H7_GCR_BITS: u32 = 0xf;
+/// Where the M4's `RCC_C2_` bank starts on a dual-core H7, and how far above
+/// the common registers its words sit (`RCC_C2_BASE`, `+0x190`).
+const H7_C2_BASE: u64 = 0x190;
+const H7_C2_SHIFT: u64 = 0xc0;
+/// How many bytes a dual-core H7's block decodes: through `RCC_C2_APB4LPENR`
+/// at `+0x1dc`.
+pub const H7_DUAL_REGISTER_BYTES: u64 = 0x1e0;
+/// The dual-core H7's reset flags: the single-core ones plus `C2RSTF` (18),
+/// `SFT2RSTF` (25), `IWDG2RSTF` (27), `WWDG2RSTF` (29) and `LPWR2RSTF` (31)
+/// (`RCC_RSR_*_Pos` in `stm32h747xx.h`).
+const H7_DUAL_RESET_FLAGS: u32 = 0xfffe_0000;
 /// `CR.D1CKRDY` and `D2CKRDY`: both domains are clocked.
 const H7_CR_DXCKRDY: u32 = (1 << 14) | (1 << 15);
 
@@ -2441,6 +2491,9 @@ const KEY_IRQ: u32 = 0xffff_0002;
 struct Registers {
     state: Mutex<State>,
     variant: Variant,
+    /// A dual-core H7 (`cores = 2`): `GCR`, the M4's gate bank, and its reset
+    /// flags.
+    dual: bool,
     layout: &'static Layout,
     freq: Frequencies,
     ready_delay: u64,
@@ -2483,6 +2536,7 @@ impl fmt::Debug for Registers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Registers");
         s.field("variant", &self.variant)
+            .field("dual", &self.dual)
             .field("freq", &self.freq)
             .field("ready-delay", &self.ready_delay);
         match self.state.try_lock() {
@@ -3295,6 +3349,38 @@ impl Registers {
         Some((reg, bit))
     }
 
+    /// The word a gate pin's bit is read from: the register itself, or on a
+    /// dual-core H7 an enable bank ORed with the M4's copy of it, since a
+    /// peripheral either core allocates is clocked (RM0399 §9.5.10).
+    fn gate_word(&self, words: &[u32; WORDS], key: u32, reg: u64) -> u32 {
+        let own = words[(reg / 4) as usize];
+        let is_enable = ((key / BANK_WIDTH) as usize) < self.layout.enable.len();
+        if self.dual && is_enable {
+            own | words[((reg + H7_C2_SHIFT) / 4) as usize]
+        } else {
+            own
+        }
+    }
+
+    /// The reset flags of the layout's `CSR` (`RSR`): the variant's, and on a
+    /// dual-core H7 the M4's beside them.
+    fn reset_flags(&self) -> u32 {
+        if self.dual {
+            H7_DUAL_RESET_FLAGS
+        } else {
+            self.variant.reset_flags()
+        }
+    }
+
+    /// How many bytes of the block decode.
+    fn register_bytes(&self) -> u64 {
+        if self.dual {
+            H7_DUAL_REGISTER_BYTES
+        } else {
+            self.variant.register_bytes()
+        }
+    }
+
     /// Drive every connected gate pin to whatever the registers now say.
     ///
     /// Called with **no lock held**. The state is copied out first, the wire
@@ -3320,7 +3406,7 @@ impl Registers {
                         KEY_BDRST => bdcr & (1 << 16) != 0,
                         KEY_IRQ => self.layout.interrupts.pending(&words),
                         key => match self.key_source(key) {
-                            Some((reg, bit)) => words[(reg / 4) as usize] & (1 << bit) != 0,
+                            Some((reg, bit)) => self.gate_word(&words, key, reg) & (1 << bit) != 0,
                             None => false,
                         },
                     };
@@ -3350,7 +3436,7 @@ impl Registers {
         }
         if offset == self.layout.csr {
             // The reset flags, which only `RMVF` clears.
-            mask |= self.variant.reset_flags();
+            mask |= self.reset_flags();
         }
         if self.variant == Variant::H7 && offset == H7_CR {
             mask |= H7_CR_HSIDIVF | H7_CR_DXCKRDY;
@@ -3369,10 +3455,15 @@ impl Registers {
     }
 
     /// Where an access to `offset` lands: on an H7, the `C1_` aliases at
-    /// `+0x130` are the registers `0x60` below them; everywhere else,
-    /// itself.
+    /// `+0x130` are the registers `0x60` below them; on a dual-core one the
+    /// `C2_` bank from `+0x190` is its own words, but for `RCC_C2_RSR`, which
+    /// is `RSR`; everywhere else, itself.
     fn alias(&self, offset: u64) -> u64 {
-        if self.variant == Variant::H7 && offset >= H7_C1_BASE {
+        if self.dual && offset == H7_C2_BASE {
+            H7_RSR
+        } else if self.dual && offset > H7_C2_BASE {
+            offset
+        } else if self.variant == Variant::H7 && offset >= H7_C1_BASE {
             offset - H7_C1_SHIFT
         } else {
             offset
@@ -3416,6 +3507,9 @@ impl Registers {
                 self.write_bdcr(&mut state, value);
             } else if self.variant == Variant::WB && offset == WB_HSECR {
                 Self::write_hsecr(&mut state, value);
+            } else if self.dual && offset == H7_GCR {
+                // "rw1": software sets a bit, only a reset clears it.
+                *state.word_mut(offset) = before | (value & H7_GCR_BITS);
             } else if self.layout.interrupts.write(&mut state, offset, value) {
                 // One of `CIR`/`CIER`/`CIFR`/`CICR`, whose rules are neither a
                 // plain register's nor `BDCR`'s.
@@ -3426,7 +3520,7 @@ impl Registers {
 
             if offset == self.layout.csr && value & (1 << self.layout.rmvf) != 0 {
                 // "RMVF: remove reset flag … cleared by software by writing 1."
-                *state.word_mut(offset) &= !(self.variant.reset_flags() | 1 << self.layout.rmvf);
+                *state.word_mut(offset) &= !(self.reset_flags() | 1 << self.layout.rmvf);
             }
 
             self.arm_ready_bits(&mut state, offset, before);
@@ -3854,8 +3948,23 @@ impl Rcc {
             }
         }
         let system_reset = r.or("system-reset", false)?;
+        let cores = r.or("cores", 1u64)?;
         r.finish()?;
-        let rcc = Rcc::with_outputs(variant, freq, ready_delay, named);
+        let dual = match (cores, variant) {
+            (1, _) => false,
+            (2, Variant::H7) => true,
+            (2, _) => {
+                return Err(Error::Property(String::from(
+                    "st.rcc: `cores = 2` is the dual-core H7's map, and needs `variant = \"h7\"`",
+                )));
+            }
+            (n, _) => {
+                return Err(Error::Property(format!(
+                    "st.rcc: `cores` is 1 or 2, not {n}"
+                )));
+            }
+        };
+        let rcc = Rcc::build(variant, dual, freq, ready_delay, named);
         rcc.regs
             .system_reset
             .store(u32::from(system_reset), Ordering::Relaxed);
@@ -3881,10 +3990,28 @@ impl Rcc {
         ready_delay: u64,
         named: Vec<(ClockOutput, String)>,
     ) -> Rcc {
+        Rcc::build(variant, false, freq, ready_delay, named)
+    }
+
+    /// A dual-core H7's controller as its Cortex-M7 sees it — `variant =
+    /// "h7"` with `cores = 2` — built directly, the route a test takes.
+    #[must_use]
+    pub fn h7_dual_core(freq: Frequencies, ready_delay: u64) -> Rcc {
+        Rcc::build(Variant::H7, true, freq, ready_delay, Vec::new())
+    }
+
+    fn build(
+        variant: Variant,
+        dual: bool,
+        freq: Frequencies,
+        ready_delay: u64,
+        named: Vec<(ClockOutput, String)>,
+    ) -> Rcc {
         let layout = variant.layout();
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::reset(layout)),
             variant,
+            dual,
             layout,
             freq,
             ready_delay,
@@ -3905,7 +4032,7 @@ impl Rcc {
         regs.recompute();
         let region = Arc::new(Region::io(
             "rcc",
-            variant.register_bytes(),
+            regs.register_bytes(),
             Arc::clone(&regs) as Arc<dyn MemOps>,
         ));
         Rcc {
@@ -3939,7 +4066,8 @@ impl Rcc {
     pub fn gate(&self, bank: &str, bit: u32) -> Option<bool> {
         let key = bank_key(self.regs.layout, bank, bit)?;
         let (reg, _) = self.regs.key_source(key)?;
-        Some(self.regs.state.lock().word(reg) & (1 << bit) != 0)
+        let words = self.regs.state.lock().words;
+        Some(self.regs.gate_word(&words, key, reg) & (1 << bit) != 0)
     }
 
     /// Set `PWR_CR.DBP` directly, for a test with no wire in hand.
@@ -4228,6 +4356,13 @@ pub static CLASS: DeviceClass = DeviceClass {
                       become ready (default 16)",
         },
         PropertySpec {
+            name: "cores",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "2 for a dual-core H7 (RM0399) seen from its M7: `GCR`, the M4's gate bank \
+                      at +0x190 and its reset flags; `variant = \"h7\"` only (default 1)",
+        },
+        PropertySpec {
             name: "system-reset",
             kind: ValueKind::Bool,
             required: false,
@@ -4338,6 +4473,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("lsi", ValueKind::Uint))
         .prop(PropSchema::new("ready-delay", ValueKind::Uint))
         .prop(PropSchema::new("system-reset", ValueKind::Bool))
+        .prop(PropSchema::new("cores", ValueKind::Uint))
         .region("")
         .region("regs")
         .port(RTCEN_PIN, PortDir::Out)

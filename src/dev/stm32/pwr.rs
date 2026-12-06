@@ -117,6 +117,36 @@
 //! is not modelled. The H7's PWR has no clock enable in the RCC, so a board
 //! draws no `enable` wire.
 //!
+//! ## The SMPS parts: `smps = true`
+//!
+//! The STM32H745/747/755/757 (RM0399) add a step-down converter and a second
+//! core, and `variant = "h7"` with **`smps = true`** is that block as the
+//! Cortex-M7 sees it. What changes:
+//!
+//! * `CR3`'s low byte is the SMPS's configuration as well as the LDO's:
+//!   `BYPASS` (0), `LDOEN` (1), **`SDEN`** (2, where the H743 has `SCUEN`),
+//!   **`SDEXTHP`** (3) and **`SDLEVEL`** (5:4) (RM0399 §7.8.4). It resets to
+//!   `0x0000_0046` — `SDEN` and `LDOEN`, the default configuration, and bit 6
+//!   for a rev V part — and is still written once: there is no `SCUEN` to say
+//!   so, so the model keeps the lock itself, and a snapshot carries it.
+//! * The write is judged against Table 33: LDO (`SDEN`, `LDOEN`, `BYPASS` =
+//!   `010`), direct SMPS (`100`, `SDEXTHP` clear), SMPS supplying the LDO
+//!   (`110` with `SDLEVEL` ≠ 0, `SDEXTHP` either way), SMPS supplying an
+//!   external source with the LDO bypassed (`101` with `SDLEVEL` ≠ 0 and
+//!   `SDEXTHP`), or bypass (`001`). Anything else — the default
+//!   configuration written back included — is "ignored … the written-once
+//!   mechanism will lock the register", and `ACTVOSRDY` never rises, as on
+//!   the single-core part.
+//! * **`SDEXTRDY`** (16), the "external supply ready" flag that monitors
+//!   `VFBSMPS`, rises with `ACTVOSRDY` when the accepted configuration runs
+//!   the SMPS at an external level (`SDEN` with `SDLEVEL` ≠ 0); the model
+//!   reads the manual's "external supply from the SMPS step-down converter"
+//!   as exactly that.
+//! * `CPUCR` (the M7's, RM0399's `PWR_CPU1CR`) gains `HOLD2` (10), and
+//!   **`CPU2CR`** at `+0x14` is the M4's copy with `HOLD1` (§7.8.5, §7.8.6):
+//!   `PDDS_Dx`, `HOLDx` and `RUN_D3` are storage, `CSSF` reads 0, and the
+//!   flags are never set — no domain is ever in Stop or Standby here.
+//!
 //! Not modelled: "write accesses to the RAMs are not permitted" in Run\*
 //! mode. A store to SRAM before the supply configuration lands, where the
 //! part would drop it. CMSIS startup code zeroes `.bss` before `main`, so a
@@ -321,7 +351,7 @@
 
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
@@ -346,8 +376,9 @@ const CLASS_NAME: &str = "st.pwr";
 
 /// The snapshot chunk version. Bump it with the encoding, never on its own.
 ///
-/// Version 2 widened the register file to the U5's thirty-eight words.
-const STATE_VERSION: u32 = 3;
+/// Version 2 widened the register file to the U5's thirty-eight words;
+/// version 4 added the SMPS H7's supply-configuration lock.
+const STATE_VERSION: u32 = 4;
 
 /// How many 32-bit words the widest layout occupies: the U5 map ends at
 /// `PDCRI` (`+0x94`), so thirty-eight words covers every variant and the
@@ -602,6 +633,23 @@ const H7_CR3_USB33DEN: u32 = 1 << 24;
 const H7_CR3_USB33RDY: u32 = 1 << 26;
 /// `CPUCR`'s writable bits: `PDDS_D1`…`PDDS_D3` and `RUN_D3`.
 const H7_CPUCR_WRITABLE: u32 = 0b111 | (1 << 11);
+/// The SMPS H7's `PWR_CPU1CR`/`PWR_CPU2CR` writable bits: `PDDS_D1`…`PDDS_D3`,
+/// `HOLD2`/`HOLD1` (10) and `RUN_D3` (RM0399 §7.8.5, §7.8.6). `CSSF` (9)
+/// clears flags nothing sets and reads 0.
+const H7_SMPS_CPUCR_WRITABLE: u32 = 0b111 | (1 << 10) | (1 << 11);
+/// The SMPS H7: `PWR_CPU2CR`, the M4's copy of `CPUCR`.
+const H7_CPU2CR: u64 = 0x14;
+/// The SMPS H7's `CR3.SDEN`, where the H743 has `SCUEN`.
+const H7_CR3_SDEN: u32 = 1 << 2;
+/// The SMPS H7's `CR3.SDEXTHP`.
+const H7_CR3_SDEXTHP: u32 = 1 << 3;
+/// The SMPS H7's `CR3.SDLEVEL`.
+const H7_CR3_SDLEVEL: u32 = 0b11 << 4;
+/// The SMPS H7's written-once supply fields: `SDLEVEL`, `SDEXTHP`, `SDEN`,
+/// `LDOEN`, `BYPASS`.
+const H7_CR3_SUPPLY: u32 = 0x3f;
+/// The SMPS H7's `CR3.SDEXTRDY`, read-only.
+const H7_CR3_SDEXTRDY: u32 = 1 << 16;
 /// `WKUPEPR`'s writable bits: `WKUPEN1`…`6`, `WKUPP1`…`6`, `WKUPPUPD1`…`6`.
 const H7_WKUPEPR_WRITABLE: u32 = 0x0fff_3f3f;
 
@@ -752,6 +800,9 @@ struct State {
     /// `PIN_RTC` and `PIN_C1STOP`. State, because an edge is a comparison
     /// with the level before it.
     pins: u8,
+    /// An SMPS H7: `CR3`'s supply configuration has had its one write. The
+    /// single-core H7 says so in `CR3.SCUEN`; this part has no such bit.
+    supply_locked: bool,
 }
 
 /// What a change of an input asks of the world once the lock is released.
@@ -916,6 +967,7 @@ impl State {
             mode: MODE_RUN,
             leaving: MODE_RUN,
             pins: 0,
+            supply_locked: false,
         }
     }
 
@@ -938,6 +990,8 @@ impl State {
 struct Registers {
     state: Mutex<State>,
     variant: Variant,
+    /// An H7 with the SMPS and the second core (`smps = true`, RM0399).
+    smps: bool,
     ready_delay: u64,
     /// The `DBP` output, connected at realize time.
     dbp: Mutex<Option<WireSource>>,
@@ -965,6 +1019,7 @@ impl fmt::Debug for Registers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Registers");
         s.field("variant", &self.variant)
+            .field("smps", &self.smps)
             .field("ready-delay", &self.ready_delay);
         match self.state.try_lock() {
             Some(state) => s.field("tick", &state.tick),
@@ -1225,6 +1280,11 @@ impl Registers {
             let at = state.od_at;
             state.od_at = NO_DEADLINE;
             *state.word_mut(H7_CSR1) |= H7_CSR1_ACTVOSRDY;
+            let cr3 = state.word(H7_CR3);
+            if self.smps && cr3 & H7_CR3_SDEN != 0 && cr3 & H7_CR3_SDLEVEL != 0 {
+                // The SMPS at an external level has reached it.
+                *state.word_mut(H7_CR3) |= H7_CR3_SDEXTRDY;
+            }
             if state.word(H7_D3CR) & H7_D3CR_VOSRDY == 0 {
                 // A scale change written in Run* mode starts now.
                 state.vos_at = at.saturating_add(self.ready_delay);
@@ -1244,6 +1304,27 @@ impl Registers {
     fn h7_supply_valid(cr3: u32) -> bool {
         let pair = cr3 & (H7_CR3_LDOEN | H7_CR3_BYPASS);
         pair == H7_CR3_LDOEN || pair == H7_CR3_BYPASS
+    }
+
+    /// Whether `cr3`'s supply fields are one of RM0399 Table 33's legal
+    /// configurations, 1 to 6. The default configuration (0) is the reset
+    /// value, and writing it is in the table's illegal rows.
+    fn h7_smps_supply_valid(cr3: u32) -> bool {
+        let level = cr3 & H7_CR3_SDLEVEL != 0;
+        let exthp = cr3 & H7_CR3_SDEXTHP != 0;
+        let pick = |bit: u32| u8::from(cr3 & bit != 0);
+        match (pick(H7_CR3_SDEN), pick(H7_CR3_LDOEN), pick(H7_CR3_BYPASS)) {
+            // 1: the LDO; 6: bypass, the SMPS off.
+            (0, 1, 0) | (0, 0, 1) => true,
+            // 2: direct SMPS.
+            (1, 0, 0) => !exthp,
+            // 3 and 4: the SMPS supplies the LDO (and, forced on, external
+            // circuits).
+            (1, 1, 0) => level,
+            // 5: the SMPS supplies an external source, the LDO bypassed.
+            (1, 0, 1) => level && exthp,
+            _ => false,
+        }
     }
 
     /// The WB's three transitions finishing: `VOSF` clears, `REGLPF` and the
@@ -1515,6 +1596,25 @@ impl Registers {
                 let brrdy = if value & 1 != 0 { H7_CR2_BRRDY } else { 0 };
                 *state.word_mut(H7_CR2) = (value & H7_CR2_WRITABLE) | brrdy;
             }
+            H7_CR3 if self.smps => {
+                let mut next = (before & !H7_CR3_UPPER) | (value & H7_CR3_UPPER);
+                if !state.supply_locked {
+                    // The one write (RM0399 §7.8.4): a legal configuration is
+                    // taken and its levels come up; an illegal one is dropped
+                    // and the lock closes all the same.
+                    let candidate = (before & !H7_CR3_SUPPLY) | (value & H7_CR3_SUPPLY);
+                    if Self::h7_smps_supply_valid(candidate) {
+                        next = (next & !H7_CR3_SUPPLY) | (value & H7_CR3_SUPPLY);
+                        state.od_at = deadline;
+                    }
+                    state.supply_locked = true;
+                }
+                next &= !H7_CR3_USB33RDY;
+                if next & H7_CR3_USB33DEN != 0 {
+                    next |= H7_CR3_USB33RDY;
+                }
+                *state.word_mut(H7_CR3) = next;
+            }
             H7_CR3 => {
                 let mut next = (before & !H7_CR3_UPPER) | (value & H7_CR3_UPPER);
                 if before & H7_CR3_SCUEN != 0 {
@@ -1535,6 +1635,9 @@ impl Registers {
                     next |= H7_CR3_USB33RDY;
                 }
                 *state.word_mut(H7_CR3) = next;
+            }
+            H7_CPUCR | H7_CPU2CR if self.smps => {
+                *state.word_mut(offset) = value & H7_SMPS_CPUCR_WRITABLE;
             }
             H7_CPUCR => *state.word_mut(H7_CPUCR) = value & H7_CPUCR_WRITABLE,
             H7_D3CR => {
@@ -1716,16 +1819,35 @@ impl Pwr {
             _ => Variant::F4,
         };
         let ready_delay = r.or("ready-delay", DEFAULT_READY_DELAY)?;
+        let smps = r.or("smps", false)?;
         r.finish()?;
-        Ok(Pwr::with_config(variant, ready_delay))
+        if smps && variant != Variant::H7 {
+            return Err(Error::Property(String::from(
+                "st.pwr: `smps = true` is the dual-core H7's map (RM0399), and needs \
+                 `variant = \"h7\"`",
+            )));
+        }
+        Ok(Pwr::build(variant, smps, ready_delay))
+    }
+
+    /// An SMPS H7's controller (`variant = "h7"`, `smps = true`) as its
+    /// Cortex-M7 sees it, built directly — the route a test takes.
+    #[must_use]
+    pub fn h7_smps(ready_delay: u64) -> Pwr {
+        Pwr::build(Variant::H7, true, ready_delay)
     }
 
     /// Build one directly — the route a test takes.
     #[must_use]
     pub fn with_config(variant: Variant, ready_delay: u64) -> Pwr {
+        Pwr::build(variant, false, ready_delay)
+    }
+
+    fn build(variant: Variant, smps: bool, ready_delay: u64) -> Pwr {
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::reset(variant)),
             variant,
+            smps,
             ready_delay,
             dbp: Mutex::with_rank(LockRank::WIRE, None),
             c2boot: Mutex::with_rank(LockRank::WIRE, None),
@@ -1829,8 +1951,17 @@ impl Device for Pwr {
                 let (tick, cr3) = (state.tick, state.word(H7_CR3));
                 let mut fresh = State::reset(Variant::H7);
                 fresh.tick = tick;
-                *fresh.word_mut(H7_CR3) = cr3;
-                if cr3 & H7_CR3_SCUEN == 0 && Registers::h7_supply_valid(cr3) {
+                let came_up = if self.regs.smps {
+                    // `SDEXTRDY` comes back with the levels, as `ACTVOSRDY`
+                    // does.
+                    *fresh.word_mut(H7_CR3) = cr3 & !H7_CR3_SDEXTRDY;
+                    fresh.supply_locked = state.supply_locked;
+                    state.supply_locked && Registers::h7_smps_supply_valid(cr3)
+                } else {
+                    *fresh.word_mut(H7_CR3) = cr3;
+                    cr3 & H7_CR3_SCUEN == 0 && Registers::h7_supply_valid(cr3)
+                };
+                if came_up {
                     fresh.od_at = tick.saturating_add(self.regs.ready_delay);
                 }
                 fresh
@@ -1856,7 +1987,8 @@ impl Device for Pwr {
         w.write_u64(state.tick)?;
         w.write_u8(state.mode)?;
         w.write_u8(state.leaving)?;
-        w.write_u8(state.pins)
+        w.write_u8(state.pins)?;
+        w.write_bool(state.supply_locked)
         // The wire handle is the machine's wiring, not the chip's state.
     }
 
@@ -1872,6 +2004,7 @@ impl Device for Pwr {
         state.mode = r.read_u8()?;
         state.leaving = r.read_u8()?;
         state.pins = r.read_u8()?;
+        state.supply_locked = r.read_bool()?;
         if state.mode > MODE_SHUTDOWN || state.leaving > MODE_SHUTDOWN {
             return Err(Error::State(format!(
                 "st.pwr: power mode {}/{} is not one of run, stop, standby, shutdown",
@@ -2008,6 +2141,13 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "how many ticks of this device's clock domain a regulator transition \
                       takes (default 8)",
         },
+        PropertySpec {
+            name: "smps",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "the dual-core H7's block (RM0399): the SMPS supply configuration in CR3, \
+                      SDEXTRDY and CPU2CR; `variant = \"h7\"` only (default false)",
+        },
     ],
     construct: |props| Ok(Box::new(Pwr::new(props)?)),
 };
@@ -2039,6 +2179,7 @@ pub fn schema() -> ClassSchema {
                 .values(&["f2", "f4", "f42x", "l4", "l4plus", "u5", "wb", "c0", "h7"]),
         )
         .prop(PropSchema::new("ready-delay", ValueKind::Uint))
+        .prop(PropSchema::new("smps", ValueKind::Bool))
         .region("")
         .region("regs")
         // `wire pwr.dbp -> rcc.dbp`: the backup domain opens when this goes
