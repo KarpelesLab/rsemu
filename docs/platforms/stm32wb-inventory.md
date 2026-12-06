@@ -70,7 +70,7 @@ SRAM1 of the 256K-flash WB55 parts is DS11929 Table 2.
 | Boot alias (CPU1 `0x0000_0000`) | `0x0000_0000` | 1M | `st.syscfg` `boot` region, `boot-sources = [0x08000000, 0x1FFF0000, 0, 0x20000000, 0, 0, 0x90000000]` (MEM_MODE 0 flash, 1 system, 3 SRAM1, 6 QUADSPI) |
 | System memory (bootloader) | `0x1FFF_0000` | 28K | `rom`, if an image is supplied |
 | OTP | `0x1FFF_7000` | 1K | not modelled |
-| Signature | `0x1FFF_7500` | `0xE2` | `st.devinfo` (below) |
+| Signature | `0x1FFF_7500` | `0xE4` | `st.devinfo` (below) |
 | Option bytes | `0x1FFF_8000` | 128 B | not modelled (the controller's option registers are) |
 | SRAM1 | `0x2000_0000` | 192K / 64K / 32K | `ram` |
 | SRAM2a | `0x2003_0000` | 32K | `ram` |
@@ -140,7 +140,7 @@ RCC registers are offsets in `RCC_TypeDef`: `AHB1ENR` `0x48`, `AHB2ENR`
 | SAI1 | `0x4001_5400` | 1K | **no class** | 38 `SAI1_IRQn` | `APB2ENR.SAI1EN` 21 / 21 |
 | Radio (BLE/802.15.4/RF ctrl) | `0x6000_0000`–`0x6000_1FFF` | | CPU2's (`st.wb-cpu2`) | — | no enable bit in `stm32wb55xx.h`; `APB3RSTR.RFRST` 0 |
 | DBGMCU | `0xE004_2000` | `0x54` | `st.dbgmcu` `variant = "wb"` (`DEV_ID` `0x495`, `REV_ID` `0x2001` by default) | — | — |
-| Signature | `0x1FFF_7500` | `0xE2` | `st.devinfo` `size = 0xE2`, `package-offset = 0`, `package` per part, `uid64-offset = 0x80`, `uid-offset = 0x90`, `flash-size-offset = 0xE0`, `flash-kb` per part, `seed = seed` | — | — |
+| Signature | `0x1FFF_7500` | `0xE4` | `st.devinfo` `size = 0xE4`, `package-offset = 0`, `package` per part, `uid64-offset = 0x80`, `uid-offset = 0x90`, `flash-size-offset = 0xE0`, `flash-kb` per part, `seed = seed` | — | — |
 | CPU2 | — | — | `st.wb-cpu2` (other workstream) | — | — |
 
 TIM1–TIM17 use the default `layout = "f4"`: the WB's `TIM_TypeDef` is the

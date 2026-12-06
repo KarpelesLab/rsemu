@@ -150,9 +150,10 @@ machine "stm32wb35" {
 
   # The factory signature at 0x1FFF7500: PACKAGE (+0), UID64 (+0x80, which
   # ST's stack builds the public BD address from), UID96 (+0x90) and
-  # FLASH_SIZE (+0xE0). The UIDs are drawn from `seed`.
+  # FLASH_SIZE (+0xE0), and a word past it for LL_GetFlashSize()'s 32-bit
+  # load (issue #158). The UIDs are drawn from `seed`.
   object devinfo "st.devinfo" {
-    size = 0xe2, flash-kb = 512, seed = seed, package = 0x0a
+    size = 0xe4, flash-kb = 512, seed = seed, package = 0x0a
     package-offset = 0x0, uid64-offset = 0x80, uid-offset = 0x90, flash-size-offset = 0xe0
   }
   object dbgmcu "st.dbgmcu" { variant = "wb" }
@@ -221,7 +222,7 @@ machine "stm32wb35" {
   map mem sram2-mirror          size 32K   = sram2a
   map mem sram2-mirror + 0x8000 size 32K   = sram2b
   map mem 0x1fff7000            size 1K    = otp       # OTP_AREA_BASE
-  map mem 0x1fff7500            size 0xe2  = devinfo   # PACKAGE_BASE
+  map mem 0x1fff7500            size 0xe4  = devinfo   # PACKAGE_BASE
 
   map mem apb1-base + 0x0000 size 0x64  = tim2
   map mem apb1-base + 0x2800 size 0xd0  = rtc

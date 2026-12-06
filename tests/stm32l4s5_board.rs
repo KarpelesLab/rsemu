@@ -443,8 +443,9 @@ fn octospi1_memory_mapped_writes_and_reads_the_psram_on_port_1() {
 }
 
 /// Issue #97 on the L4+: RM0432 Rev 9 §3.4.1 Table 14 moves the option-byte
-/// areas to 0x1FF00000 and 0x1FF01000 — not the L4's 0x1FFF7800 — each word
-/// followed by its complement; the system memory is the L4's 28 KiB at
+/// areas to 0x1FF00000 and 0x1FF01000 — while its Figure 2 keeps the L4's
+/// 0x1FFF7800, which answers as well (issue #158) — each word followed by
+/// its complement; the system memory is the L4's 28 KiB at
 /// 0x1FFF0000 (Table 6), a fixed fill.
 #[test]
 fn the_option_bytes_answer_where_rm0432_moves_them_and_the_system_memory_reads() {
@@ -455,10 +456,50 @@ fn the_option_bytes_answer_where_rm0432_moves_them_and_the_system_memory_reads()
     assert_eq!(rd(&m, 0x1FF0_0004), !optr & 0xffff_ffff);
     assert_eq!(rd(&m, 0x1FF0_1000), 0xffff_ffff, "bank 2's unused row");
     assert_eq!(rd(&m, 0x1FF0_1008), rd(&m, 0x4002_2000 + 0x44), "PCROP2SR");
-    assert!(
-        try_rd(&m, 0x1FFF_7800).is_none(),
-        "nothing at the L4's address"
-    );
+    assert_eq!(rd(&m, 0x1FFF_7800), optr, "and at Figure 2's address too");
     assert_eq!(rd(&m, 0x1FFF_0000), 0xffff_ffff);
     assert_eq!(rd(&m, 0x1FFF_6FFC), 0xffff_ffff);
+}
+
+/// Issue #158: the stock Coldcard Mk4 bootloader hashes 0x28 bytes of option
+/// bytes at RM0432's Figure 2/3 addresses, 0x1FFF7800 and 0x1FFFF800, and
+/// its firmware reads `FLASHSIZE_BASE` (0x1FFF75E0) with ST's LL
+/// `LL_GetFlashSize()`, a 32-bit load masked to its low half. On silicon
+/// all of them return data; each `ldr` here must too.
+///
+/// ```text
+/// 08000008: f04f 5700  mov.w r7, #0x20000000      @ results
+/// 0800000c: 4806       ldr   r0, =0x1FFF7800
+/// 0800000e: 6801       ldr   r1, [r0]
+/// 08000010: 6039       str   r1, [r7, #0]
+/// 08000012: 6a41       ldr   r1, [r0, #0x24]      @ the last word of 0x28
+/// 08000014: 6079       str   r1, [r7, #4]
+/// 08000016: 4805       ldr   r0, =0x1FFFF800
+/// 08000018: 6801       ldr   r1, [r0]
+/// 0800001a: 60b9       str   r1, [r7, #8]
+/// 0800001c: 4804       ldr   r0, =0x1FFF75E0      @ FLASHSIZE_BASE
+/// 0800001e: 6801       ldr   r1, [r0]
+/// 08000020: 60f9       str   r1, [r7, #12]
+/// 08000022: 2101       movs  r1, #1               @ no fault on the way
+/// 08000024: 6139       str   r1, [r7, #16]
+/// 08000026: e7fe       b     .
+/// ```
+const INFO_BLOCK_READS: [u8; 52] = [
+    0x00, 0x00, 0x03, 0x20, 0x09, 0x00, 0x00, 0x08, 0x4f, 0xf0, 0x00, 0x57, //
+    0x06, 0x48, 0x01, 0x68, 0x39, 0x60, 0x41, 0x6a, 0x79, 0x60, 0x05, 0x48, //
+    0x01, 0x68, 0xb9, 0x60, 0x04, 0x48, 0x01, 0x68, 0xf9, 0x60, 0x01, 0x21, //
+    0x39, 0x61, 0xfe, 0xe7, 0x00, 0x78, 0xff, 0x1f, 0x00, 0xf8, 0xff, 0x1f, //
+    0xe0, 0x75, 0xff, 0x1f, //
+];
+
+#[test]
+fn the_figure_2_option_bytes_and_a_word_read_of_flashsize_answer_a_load() {
+    let mut m = boot(&INFO_BLOCK_READS);
+    run_ms(&mut m, 1);
+    let at = |off: u64| rd(&m, 0x2000_0000 + off);
+    assert_eq!(at(16), 1, "every load came back without a fault");
+    assert_eq!(at(0), rd(&m, 0x1FF0_0000), "bank 1's first word");
+    assert_eq!(at(4), rd(&m, 0x1FF0_0024), "bank 1's last word");
+    assert_eq!(at(8), rd(&m, 0x1FF0_1000), "bank 2's first word");
+    assert_eq!(at(12) & 0xffff, 0x0800, "FLASH_SIZE: 2048 KiB");
 }

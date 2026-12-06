@@ -62,7 +62,7 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 | System memory, 28 KiB | `0x1FFF0000` | `rom`, `fill = 0xff`, optional slot `sysmem` | — | — |
 | OTP area, 1 KiB | `0x1FFF7000` | `rom`, `fill = 0xff` | — | — |
 | Device signature | `0x1FFF7500` | `st.devinfo` | — | — |
-| Option bytes, bank 1 and 2, `0x28` each | `0x1FFF7800`, `0x1FFFF800` (L4+: `0x1FF00000`, `0x1FF01000`) | `st.flash` (`options`, `options2`) | — | — |
+| Option bytes, bank 1 and 2, `0x28` each | `0x1FFF7800`, `0x1FFFF800` (L4+: also `0x1FF00000`, `0x1FF01000`, RM0432's Table 14; its Figures 2/3 keep the L4's addresses and silicon answers there, issue #158) | `st.flash` (`options`, `options2`) | — | — |
 | RCC | `0x40021000` | `st.rcc`, `variant = "l4"`, `system-reset = true` | 5 | — |
 | PWR | `0x40007000` | `st.pwr`, `variant = "l4"` | — | APB1ENR1 28 |
 | SYSCFG | `0x40010000` | `st.syscfg`, `variant = "l4"`, eight ports | — | APB2ENR 0 |

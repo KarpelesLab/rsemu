@@ -616,9 +616,11 @@ def body(name, p):
     w("  # (+0), the 96-bit UID at `UID_BASE` (+0x90) and the flash size in KiB at")
     w("  # `FLASHSIZE_BASE` (+0xE0). The UID is drawn from `seed`. The ADC's")
     w("  # VREFINT_CAL at 0x1FFF75AA (+0xAA, ST's LL ADC `VREFINT_CAL_ADDR`), its")
-    w("  # typical value.")
+    w("  # typical value. The block runs to 0x1FFF75E4, a word past the flash")
+    w("  # size: ST's LL `LL_GetFlashSize()` reads the 16-bit field with a 32-bit")
+    w("  # load and masks the low half (issue #158).")
     w("  object devinfo \"st.devinfo\" {")
-    w(f"    size = 0xe2, flash-kb = {p['flash_kb']}, seed = seed, package = 0x{p['package_code']:02x}")
+    w(f"    size = 0xe4, flash-kb = {p['flash_kb']}, seed = seed, package = 0x{p['package_code']:02x}")
     w("    package-offset = 0x0, uid-offset = 0x90, flash-size-offset = 0xe0, vrefint-cal-offset = 0xaa")
     w("  }")
     if l4p:
@@ -836,14 +838,21 @@ def body(name, p):
         w(f"  map mem sram1-base + {p['sram1']} size {p['sram2']} = sram2   # RM0432 §2.4: SRAM2's alias")
         w(f"  map mem sram3-base  size {p['sram3']}  = sram3")
     w(f"  map mem 0x1fff7000  size 1K    = otp       # {'RM0432 Table 6' if l4p else 'RM0351 Table 8'}: the OTP area")
-    w("  map mem 0x1fff7500  size 0xe2  = devinfo   # PACKAGE_BASE")
+    w("  map mem 0x1fff7500  size 0xe4  = devinfo   # PACKAGE_BASE")
     w(f"  map mem 0x1fff0000  size 28K   = sysmem    # {manual}: the system memory")
     # The option bytes, each word followed by its complement, mirroring what
     # the last OPTSTRT stored (src/dev/stm32/flash.rs, "The option-byte
-    # areas"). The L4+ moves them (RM0432 Rev 9 §3.4.1 Table 14).
+    # areas"). RM0432 Rev 9 contradicts itself on the L4+: §3.4.1 Table 14
+    # and Tables 7-12 move them to 0x1FF00000/0x1FF01000, while the memory
+    # map (Figures 2 and 3) keeps the L4's 0x1FFF7800/0x1FFFF800. Silicon
+    # answers at both: the stock Coldcard Mk4 bootloader hashes 0x28 bytes
+    # at each of the Figure 2 addresses on every boot (issue #158), so both
+    # pairs are read-only views of one array.
     if l4p:
         w("  map mem 0x1ff00000  size 0x28  = eflash.options    # RM0432 Table 14: option bytes, bank 1")
         w("  map mem 0x1ff01000  size 0x28  = eflash.options2   # and bank 2")
+        w("  map mem 0x1fff7800  size 0x28  = eflash.options    # RM0432 Figure 2: the same, at the L4's address")
+        w("  map mem 0x1ffff800  size 0x28  = eflash.options2   # Figure 3: and bank 2's")
     else:
         w("  map mem 0x1fff7800  size 0x28  = eflash.options    # RM0351 Table 13: option bytes, bank 1")
         w("  map mem 0x1ffff800  size 0x28  = eflash.options2   # and bank 2")

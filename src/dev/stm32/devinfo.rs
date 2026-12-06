@@ -19,7 +19,12 @@
 //! | --- | --- | --- | --- | --- | --- |
 //! | STM32U5 (RM0456 §75, the CMSIS `PACKAGE_BASE`/`UID_BASE`/`FLASHSIZE_BASE`) | `0x0BFA0500` | `0x200` | `0x2a0` | `0x0` | `0x2a4` |
 //! | STM32F4 (RM0090 §39) | `0x1FFF7A10` | `0x0` | `0x12` | — | `0x14` |
-//! | STM32WB55/WB35 (RM0434 §42, §3.5) | `0x1FFF7500` | `0x90` | `0xe0` | `0x0` | `0xe2` |
+//! | STM32WB55/WB35 (RM0434 §42, §3.5) | `0x1FFF7500` | `0x90` | `0xe0` | `0x0` | `0xe4` |
+//! | STM32L4/L4+ (RM0351 §48, RM0432 §57) | `0x1FFF7500` | `0x90` | `0xe0` | `0x0` | `0xe4` |
+//!
+//! The WB and L4 blocks run a half-word past the 16-bit flash size because
+//! ST's LL `LL_GetFlashSize()` reads it with a 32-bit load and masks the low
+//! half; a block that ended at `0xe2` bus-faulted that load (issue #158).
 //!
 //! A WB adds `uid64-offset = 0x80`: RM0434 §3.5's 64-bit unique ID at
 //! `UID64_BASE` (`0x1FFF7580`), a 32-bit "unique device number" (seeded, as
