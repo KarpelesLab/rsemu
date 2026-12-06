@@ -432,26 +432,44 @@ fn a_wired_frame_keeps_an_event_for_every_edge() {
 }
 
 /// With nothing on its nets nothing can watch an edge, and a wired frame is
-/// one event, at its end — where `SR` and the requests move (`bus::spi`,
-/// *Frame-level delivery*).
+/// delivered whole (`bus::spi`, *Frame-level delivery*). With no interrupt
+/// or DMA enable either, nothing hears its end but a read of the block, so
+/// the end is no event at all — only where `SR` next reads differently
+/// (module docs, *A frame nobody hears is no event*). An interrupt enable
+/// makes it one event again, at the end.
 #[test]
 fn a_wired_frame_nothing_watches_is_one_event() {
     for br in [0u16, 3] {
         for bits in [8u8, 9] {
-            let h = harness_with(Variant::Fifo, Link::Wired);
-            assert!(h.spi.frame_level(), "nothing on the nets");
-            h.set_ds(bits);
-            h.enable_master(br << CR1_BR_SHIFT);
-            let frame = u64::from(bits) * (1u64 << (br + 1));
-            h.send_frame(bits, 0x0a);
-            assert_eq!(h.walk(frame - 1), 0, "BR={br}, {bits} bits");
-            assert_ne!(
-                h.read(0x08) & SR_BSY,
-                0,
-                "BR={br}, {bits} bits: still going"
-            );
-            assert_eq!(h.walk(1), 1, "BR={br}, {bits} bits");
-            assert_eq!(h.read(0x08) & SR_BSY, 0, "BR={br}, {bits} bits");
+            for (cr2, events) in [(0u16, 0u32), (CR2_RXNEIE, 1)] {
+                let h = harness_with(Variant::Fifo, Link::Wired);
+                assert!(h.spi.frame_level(), "nothing on the nets");
+                h.set_ds(bits);
+                h.enable_master(br << CR1_BR_SHIFT);
+                if cr2 != 0 {
+                    let ds = h.read(0x04) & !CR2_RXNEIE;
+                    h.write(0x04, ds | cr2);
+                }
+                let frame = u64::from(bits) * (1u64 << (br + 1));
+                let start = Device::current_tick(&h.spi);
+                h.send_frame(bits, 0x0a);
+                let end = Device::next_read_change_tick(&h.spi);
+                assert_eq!(h.walk(frame - 1), 0, "BR={br}, {bits} bits");
+                assert_ne!(
+                    h.read(0x08) & SR_BSY,
+                    0,
+                    "BR={br}, {bits} bits: still going"
+                );
+                assert_eq!(h.walk(1), events, "BR={br}, {bits} bits, CR2 {cr2:#x}");
+                assert_eq!(h.read(0x08) & SR_BSY, 0, "BR={br}, {bits} bits");
+                if cr2 == 0 {
+                    assert_eq!(
+                        end,
+                        Some(start + frame),
+                        "BR={br}, {bits} bits: `SR` reads differently at the end"
+                    );
+                }
+            }
         }
     }
 }

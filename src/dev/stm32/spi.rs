@@ -282,6 +282,32 @@
 //! at one scheduler event per frame (#87). A request that passes through
 //! `st.dmamux` is served in the controller's turn, as before.
 //!
+//! # A frame nobody hears is no event
+//!
+//! A frame's end moves `TXE`, `RXNE`, `BSY` and the FIFO levels, and a
+//! master's register reads catch it up to the reader before they answer. So
+//! the end needs the scheduler to stop there only if something else sees it
+//! at its instant: the interrupt line (`TXEIE`, `RXNEIE`, `ERRIE`), a DMA
+//! request (`TXDMAEN`, `RXDMAEN`), or a part on the link that takes the word.
+//! With none of those — a wired master with nothing on its nets, frames
+//! delivered whole, no other runnable on the crystal, every interrupt and
+//! DMA enable clear — a frame's end is only where a read of the block next
+//! answers differently (`Device::next_read_change_tick`), the `st.rng`
+//! shape: a skip of a loop polling `TXE` or `BSY` stops short of it, and a
+//! round does not end at every byte. A driver that sends to an unconnected
+//! port, or a board that leaves the panel out, polls through a frame of
+//! bytes within one round instead of one round each (#87). Turning an
+//! enable on is a register write, which the scheduler asks about at once
+//! (`LazyHandle::sync`), so the next frame's end is an event again from the
+//! instruction that made it one.
+//!
+//! What moves is where rounds end, and with them nothing this block or the
+//! core can see. A peripheral on another crystal can: one whose ticks are
+//! long — a USART counting character times — is placed to within one of
+//! them by where rounds fall, and so may start a character a tick earlier
+//! or later than when every byte here ended a round. That is the latitude
+//! every change to where events fall already has.
+//!
 //! # What is not modelled, and says so
 //!
 //! `I2SCFGR` and `I2SPR` are stored and read back — a driver that probes them
@@ -1158,6 +1184,16 @@ struct Shared {
     /// delivered whole ([`Shared::decide`]) and no other runnable shares the
     /// crystal this round (`crowded`).
     next_frame: AtomicU64,
+    /// Whether a frame's end may pass unheard: no interrupt or DMA enable
+    /// is set in `CR2`, as the last publish found it. With `listened`
+    /// clear and frames delivered whole on an uncrowded round, the end is
+    /// no event (module docs, *A frame nobody hears is no event*).
+    quiet: AtomicBool,
+    /// Whether anything on the link takes the words: a part a wired frame
+    /// reaches ([`Shared::decide`]'s peers), any transactional link, or a
+    /// wired one whose edges are delivered one by one. Derived, decided with
+    /// `delivery`.
+    listened: AtomicBool,
     /// Whether this round's turn-taking makes every instant behaviour
     /// ([`LazyHandle::crowded`]), kept by the scheduler
     /// ([`LazyHandle::mirror_crowded`]) so the lock-free event question can
@@ -1168,6 +1204,10 @@ struct Shared {
     /// The interrupt output level, published for a debug read.
     irq_level: AtomicBool,
     pins: Mutex<Pins>,
+    /// Whether any of `SCK`, `MOSI` and `NSS` is connected: what
+    /// [`Shared::emit`] asks before it looks for the port. Set at realize
+    /// time, never cleared.
+    pins_wired: AtomicBool,
     /// The interrupt output, connected at realize time.
     irq: Mutex<Option<WireSource>>,
     /// The two DMA request outputs, `(rx, tx)`, connected at realize time.
@@ -1175,6 +1215,15 @@ struct Shared {
     /// Whether either DMA request is connected, so that a board which wires
     /// neither pays nothing for them on every register access.
     dma_wired: AtomicBool,
+    /// The three levels [`Shared::publish_levels`] last drove — bit 0 the
+    /// interrupt, bits 1 and 2 the DMA requests — or [`LEVELS_UNKNOWN`].
+    /// Driving a wire to the level it already has delivers nothing
+    /// (`Wire::set`), so a publish that finds the same three skips the two
+    /// locks and three handle copies it would take to say so: a status poll
+    /// publishes after every `SR` read. Derived; forgotten wherever an output
+    /// is (re)connected or the state is restored, so the next publish drives
+    /// every line.
+    levels: AtomicU8,
     /// The catch-up handle the register block syncs through.
     lazy: Mutex<Option<LazyHandle>>,
     /// This instance's `RCC_xxENR` and `RCC_xxRSTR` bits, as a board's wires
@@ -1281,13 +1330,17 @@ impl Stm32Spi {
             ticks: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
             next_frame: AtomicU64::new(NO_EVENT),
+            quiet: AtomicBool::new(false),
+            listened: AtomicBool::new(true),
             crowded: Arc::new(AtomicBool::new(false)),
             miso: AtomicBool::new(true),
             irq_level: AtomicBool::new(false),
             pins: Mutex::with_rank(LockRank::WIRE, Pins::default()),
+            pins_wired: AtomicBool::new(false),
             irq: Mutex::with_rank(LockRank::WIRE, None),
             dma: Mutex::with_rank(LockRank::WIRE, DmaPins::default()),
             dma_wired: AtomicBool::new(false),
+            levels: AtomicU8::new(LEVELS_UNKNOWN),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
             gate: ClockGate::new(),
             this: Weak::clone(this),
@@ -1402,6 +1455,10 @@ impl Stm32Spi {
 // the engine
 // ---------------------------------------------------------------------------
 
+/// [`Shared::levels`] before anything has been driven: no code the three
+/// levels make.
+const LEVELS_UNKNOWN: u8 = 0xff;
+
 /// One wire action the engine wants performed once the state lock is released.
 #[derive(Debug, Clone, Copy)]
 enum Emit {
@@ -1424,6 +1481,23 @@ impl Shared {
         let (edge, frame) = self.next_events(state);
         self.next_event.store(edge, Ordering::Relaxed);
         self.next_frame.store(frame, Ordering::Relaxed);
+        self.quiet.store(
+            state.cr2 & (CR2_TXEIE | CR2_RXNEIE | CR2_ERRIE | CR2_TXDMAEN | CR2_RXDMAEN) == 0,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Where a read of the block may next answer differently: the event
+    /// the round is bounded by, or — where a frame's end is no event
+    /// ([`Shared::scheduled_event`]) — that end.
+    fn read_change(&self) -> u64 {
+        if self.delivery.load(Ordering::Relaxed) == DELIVERY_FRAMES
+            && !self.crowded.load(Ordering::Relaxed)
+        {
+            self.next_frame.load(Ordering::Relaxed)
+        } else {
+            self.next_event.load(Ordering::Relaxed)
+        }
     }
 
     /// The next event the scheduler is to bound a round with: the frame's
@@ -1442,10 +1516,18 @@ impl Shared {
     /// still crowds a round is a unit that keeps its turn — another
     /// peripheral's line, a memory-to-memory copy — and for that the edges
     /// stay events.
+    ///
+    /// And no event at all where nothing hears the frame end — no part on
+    /// the link, no interrupt or DMA enable — on such a round: a register
+    /// read is the only thing that sees it, and it catches up by itself
+    /// (module docs, *A frame nobody hears is no event*).
     fn scheduled_event(&self) -> u64 {
         if self.delivery.load(Ordering::Relaxed) == DELIVERY_FRAMES
             && !self.crowded.load(Ordering::Relaxed)
         {
+            if !self.listened.load(Ordering::Relaxed) && self.quiet.load(Ordering::Relaxed) {
+                return NO_EVENT;
+            }
             self.next_frame.load(Ordering::Relaxed)
         } else {
             self.next_event.load(Ordering::Relaxed)
@@ -1559,6 +1641,12 @@ impl Shared {
             }
             None => DELIVERY_EDGES,
         };
+        // Before the delivery, which is what the lock-free question reads
+        // first.
+        self.listened.store(
+            self.link != Link::Wired || peers.as_ref().is_none_or(|p| !p.is_empty()),
+            Ordering::Relaxed,
+        );
         self.delivery.store(delivery, Ordering::Relaxed);
     }
 
@@ -1632,6 +1720,12 @@ impl Shared {
     }
 
     fn emit(&self, action: Emit) {
+        if !self.pins_wired.load(Ordering::Relaxed) {
+            // Nothing connected to `SCK`, `MOSI` or `NSS`: a frame's edges
+            // drive no net, and the lock below would be taken sixteen times
+            // a byte to find that out.
+            return;
+        }
         let port = {
             let pins = self.pins.lock();
             match action {
@@ -1658,7 +1752,8 @@ impl Shared {
         self.emit(Emit::Nss(nss));
         // Levels only: a sweep — after a `CR1` write or a snapshot load —
         // re-states what stands, and serves nothing a request that stood
-        // was not already served for.
+        // was not already served for. Every line, whatever was last driven.
+        self.levels.store(LEVELS_UNKNOWN, Ordering::Relaxed);
         self.publish_levels();
     }
 
@@ -1795,6 +1890,11 @@ impl Shared {
         };
         let level = Level::from_bool(irq);
         self.irq_level.store(level.is_high(), Ordering::Relaxed);
+        let wired = self.dma_wired.load(Ordering::Relaxed);
+        let code = u8::from(irq) | u8::from(wired && rx) << 1 | u8::from(wired && tx) << 2;
+        if self.levels.swap(code, Ordering::Relaxed) == code {
+            return if wired { (rx, tx) } else { (false, false) };
+        }
         let port = self.irq.lock().clone();
         if let Some(port) = port {
             port.set(level);
@@ -2272,16 +2372,23 @@ struct After {
 impl RegisterBlock {
     /// Read one register. `debug` suppresses every side effect.
     fn read_register(&self, offset: u64, debug: bool) -> u16 {
+        self.read_register_moved(offset, debug).0
+    }
+
+    /// [`RegisterBlock::read_register`], and whether the read moved a flag
+    /// of `SR` — which a read of `SR` or `DR` can, and nothing else.
+    fn read_register_moved(&self, offset: u64, debug: bool) -> (u16, bool) {
         if offset == 0x0c && self.shared.variant.has_fifo() {
             // The FIFO's `DR` is not a register with a value — how much it
             // moves depends on the access width. [`MemOps::read`] calls
             // [`RegisterBlock::read_dr_fifo`] with the real one; anything that
             // arrives here without one gets the half-word semantics, which is
             // what ST's own headers do by default.
-            return self.read_dr_fifo(2, debug);
+            return (self.read_dr_fifo(2, debug), true);
         }
         let mut state = self.shared.state.lock();
-        match offset {
+        let before = state.sr;
+        let value = match offset {
             0x00 => state.cr1,
             0x04 => state.cr2,
             0x08 => {
@@ -2330,7 +2437,8 @@ impl RegisterBlock {
             0x1c => state.i2scfgr,
             0x20 => state.i2spr,
             _ => 0,
-        }
+        };
+        (value, state.sr != before)
     }
 
     /// Pop `DR` on an `"f7"`, where the access width is part of the meaning.
@@ -2583,14 +2691,16 @@ impl MemOps for RegisterBlock {
             }
             return Ok(());
         }
-        let value = u32::from(self.read_register(register, attrs.debug));
-        let bytes = value.to_le_bytes();
+        let (value, moved) = self.read_register_moved(register, attrs.debug);
+        let bytes = u32::from(value).to_le_bytes();
         for (i, byte) in dst.iter_mut().enumerate() {
             *byte = bytes[(within as usize + i).min(3)];
         }
-        if !attrs.debug {
+        if !attrs.debug && moved {
             // A read of `DR` or `SR` clears flags, and a cleared flag can drop
-            // the interrupt line.
+            // the interrupt line. A read that cleared nothing leaves every
+            // output where the catch-up ahead of it put them (`Shared::sync`
+            // publishes), and a status poll is that read over and over.
             self.shared.publish_irq();
         }
         Ok(())
@@ -2908,6 +3018,7 @@ impl Device for Stm32Spi {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.shared.levels.store(LEVELS_UNKNOWN, Ordering::Relaxed);
         let mut state = State {
             // Not in the chunk: it is a construction property, and a snapshot
             // restored into a differently built machine is a machine-shape
@@ -3040,6 +3151,7 @@ impl Device for Stm32Spi {
             }
             "irq" => {
                 *self.shared.irq.lock() = Some(source);
+                self.shared.levels.store(LEVELS_UNKNOWN, Ordering::Relaxed);
                 self.shared.publish_irq();
                 return Ok(());
             }
@@ -3053,10 +3165,14 @@ impl Device for Stm32Spi {
                     }
                 }
                 self.shared.dma_wired.store(true, Ordering::Relaxed);
+                self.shared.levels.store(LEVELS_UNKNOWN, Ordering::Relaxed);
                 self.shared.publish_levels();
                 return Ok(());
             }
             _ => {}
+        }
+        if matches!(port, pin::SCK | pin::MOSI | pin::NSS) {
+            self.shared.pins_wired.store(true, Ordering::Relaxed);
         }
         let mut pins = self.shared.pins.lock();
         match port {
@@ -3127,6 +3243,16 @@ impl Device for Stm32Spi {
 
     fn next_event_tick(&self) -> Option<u64> {
         match self.shared.scheduled_event() {
+            NO_EVENT => None,
+            tick => Some(tick),
+        }
+    }
+
+    /// The frame's end where that is no event: `TXE`, `RXNE`, `BSY` and
+    /// the FIFO levels move there, so `SR` is steady only until then (module
+    /// docs, *A frame nobody hears is no event*).
+    fn next_read_change_tick(&self) -> Option<u64> {
+        match self.shared.read_change() {
             NO_EVENT => None,
             tick => Some(tick),
         }
