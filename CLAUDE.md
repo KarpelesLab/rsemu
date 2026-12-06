@@ -120,13 +120,13 @@ Roadmap §1 has the long form. When in doubt, ask **before** reading.
   lost the L1/L2 metadata that finds its own data clusters. Weigh an eighth the
   same way: what exactly is lost by refusing it?
 - **One libSystem exception, inside the JIT code buffer.** On macOS the
-  aarch64 code buffer (`src/jit/arm64/buf_macos.rs`) calls `mmap` with
-  `MAP_JIT`, `pthread_jit_write_protect_np` and `sys_icache_invalidate`
+  aarch64 code buffer (`src/jit/arm64/buf_macos.rs`) calls `mmap` (with
+  `MAP_JIT` where the system offers it), `mprotect` (where it does not),
+  `munmap`, `pthread_jit_write_protect_np` and `sys_icache_invalidate`
   through `extern "C"` declarations resolved against libSystem. The owner
-  approved it, and it is not an eighth subsystem: Apple silicon executes only
-  signed or `MAP_JIT` pages, the W^X toggle is a libSystem function rather
-  than a syscall, and raw syscalls are not a stable ABI on Darwin, so there
-  is no raw-syscall spelling of it. No crate, no `libc`; nothing outside that
+  approved it, and it is not an eighth subsystem: the `MAP_JIT` W^X toggle
+  is a libSystem function rather than a syscall, and raw syscalls are not a
+  stable ABI on Darwin, so there is no raw-syscall spelling of it. No crate, no `libc`; nothing outside that
   file declares a libSystem symbol.
 - Every `unsafe` block carries a `// SAFETY:` comment stating the invariant and
   who upholds it. No exceptions, including in the hot path.

@@ -74,16 +74,18 @@
 //! The two hosts share everything but `buf`. On Linux it is the
 //! `mmap`/`mprotect` window by raw syscall, with the cache maintenance spelled
 //! out by hand. On macOS (`buf_macos.rs`, mounted under the same name so `rt`
-//! cannot tell) Apple silicon only executes signed pages or `MAP_JIT` ones,
-//! W^X is a per-*thread* toggle (`pthread_jit_write_protect_np`) rather than
-//! a per-page protection, and the cache maintenance is
-//! `sys_icache_invalidate` — all three reached through libSystem, because
-//! Darwin's syscall numbers are not a stable ABI and two of the three are not
-//! syscalls at all. CLAUDE.md's `unsafe` section records that exception; it
-//! is inside this same subsystem, not an eighth. A hardened-runtime binary
-//! additionally needs the `com.apple.security.cs.allow-jit` entitlement, and
-//! without it `CodeBuf::new` answers `None` and the engine falls back to the
-//! interpreter as on any other host without a backend.
+//! cannot tell) the preferred mapping is `MAP_JIT`, whose W^X is a
+//! per-*thread* toggle (`pthread_jit_write_protect_np`) rather than a
+//! per-page protection; where the system does not offer that toggle (GitHub's
+//! macOS runners do not) it falls back to an ordinary mapping and `mprotect`.
+//! The cache maintenance is `sys_icache_invalidate`. All of it is reached
+//! through libSystem, because Darwin's syscall numbers are not a stable ABI
+//! and two of the calls are not syscalls at all. CLAUDE.md's `unsafe` section
+//! records that exception; it is inside this same subsystem, not an eighth. A
+//! hardened-runtime binary needs the `com.apple.security.cs.allow-jit`
+//! entitlement for the `MAP_JIT` path, and where neither path is granted
+//! `CodeBuf::new` answers `None` and the engine falls back to the interpreter
+//! as on any other host without a backend.
 //!
 //! # What has been measured, and where
 //!
