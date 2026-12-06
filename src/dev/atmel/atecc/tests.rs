@@ -2445,11 +2445,14 @@ fn a_v2_snapshot_upgrades_through_every_version_to_the_current_one() {
     let tail = encoded_len(|w| Tail::default().write(w).unwrap());
     // v6's SDA tick, after everything else: a part not mid-pulse.
     let sda = encoded_len(|w| w.write_u64(u64::MAX).unwrap());
+    // v7's pin engine, last: a line at its pull-up, nothing in flight.
+    let pin = encoded_len(|w| PinTail::default().write(w).unwrap());
     // v2 wrote everything but the tails; v3 everything but the GPIO one and
-    // v6's; v5 everything but v6's.
-    assert_eq!(upgraded(&older(&now, gpio + tail + sda, 2)), now);
-    assert_eq!(upgraded(&older(&now, gpio + sda, 3)), now);
-    assert_eq!(upgraded(&older(&now, sda, 5)), now);
+    // v6's and v7's; v5 everything but v6's and v7's; v6 all but v7's.
+    assert_eq!(upgraded(&older(&now, gpio + tail + sda + pin, 2)), now);
+    assert_eq!(upgraded(&older(&now, gpio + sda + pin, 3)), now);
+    assert_eq!(upgraded(&older(&now, sda + pin, 5)), now);
+    assert_eq!(upgraded(&older(&now, pin, 6)), now);
 }
 
 /// `v_now` as a v4 build wrote it: everything before v5's GPIO tail, then
@@ -2457,9 +2460,10 @@ fn a_v2_snapshot_upgrades_through_every_version_to_the_current_one() {
 fn as_v4(v_now: &[u8], auth: u8, level: u8) -> Vec<u8> {
     let gpio = encoded_len(|w| GpioTail::default().write(w).unwrap());
     let sda = encoded_len(|w| w.write_u64(u64::MAX).unwrap());
+    let pin = encoded_len(|w| PinTail::default().write(w).unwrap());
     let reader = StateReader::new(v_now).unwrap();
     let (_, _, body) = reader.load_raw("atecc").unwrap();
-    let mut old = body[..body.len() - gpio - sda].to_vec();
+    let mut old = body[..body.len() - gpio - sda - pin].to_vec();
     old.extend_from_slice(&[auth, level]);
     let mut shape = MachineShape::new();
     shape.add_device("atecc", CLASS_NAME).unwrap();
@@ -2852,7 +2856,10 @@ fn a_v3_snapshot_of_a_single_wire_part_reads_its_pin_at_the_next_wake() {
     let (dev, _, _, _, _) = gpio_part(0x07);
     let now = save(&dev);
     let gpio = encoded_len(|w| GpioTail::default().write(w).unwrap());
-    let v3 = older(&now, gpio, 3);
+    // v3 stopped short of the GPIO tail and of v6's and v7's after it.
+    let sda = encoded_len(|w| w.write_u64(u64::MAX).unwrap());
+    let pin = encoded_len(|w| PinTail::default().write(w).unwrap());
+    let v3 = older(&now, gpio + sda + pin, 3);
     let mut steps = Migrations::new();
     migrations(&mut steps).unwrap();
     let (other, bus, source, _, _) = gpio_part(0x07);
@@ -3865,4 +3872,266 @@ fn derivekey_needs_only_the_configuration_zone_locked() {
         dev.slot(13).unwrap()[..32],
         derived(&[0; 32], 0, 13, &temp)[..]
     );
+}
+
+// ---------------------------------------------------------------------------
+// The single wire on a pin
+// ---------------------------------------------------------------------------
+
+/// The host's open-drain output on the bench net.
+const PIN_HOST: WireId = WireId::new(40);
+/// The part's.
+const PIN_PART: WireId = WireId::new(41);
+
+/// A host bit-banging a single-wire part's `sda` pin: one open-drain net with
+/// a pull-up, the host's output stage and the part's on it, timed in the
+/// part's own ticks — a microsecond each, at the default `exec-scale`.
+struct PinBench {
+    dev: Atecc,
+    net: Arc<Wire>,
+    host: WireSource,
+    now: u64,
+}
+
+impl PinBench {
+    fn new() -> PinBench {
+        PinBench::around(swi_part())
+    }
+
+    fn around(dev: Atecc) -> PinBench {
+        let ids = [PIN_HOST, PIN_PART];
+        let pin = dev.sink(line::SDA_NAME, &ids).expect("an sda pin");
+        let net = Wire::builder()
+            .sources(&ids)
+            .sink(pin.sink, pin.line)
+            .resolved(crate::core::wire::Pull::Up)
+            .build_shared();
+        dev.connect(line::SDA_NAME, WireSource::new(Arc::clone(&net), PIN_PART))
+            .expect("the part drives sda");
+        let host = WireSource::new(Arc::clone(&net), PIN_HOST);
+        host.release();
+        dev.announce(line::SDA_NAME);
+        let now = dev.ticks();
+        PinBench {
+            dev,
+            net,
+            host,
+            now,
+        }
+    }
+
+    fn at(&mut self, t: u64) {
+        assert!(t >= self.now, "the bench only goes forward");
+        self.dev.advance_to(t);
+        self.now = t;
+    }
+
+    fn line_low(&self) -> bool {
+        self.net.resolve_net() == Level::Low
+    }
+
+    fn pull(&mut self, t: u64) {
+        self.at(t);
+        self.host.drive(Drive::Low);
+    }
+
+    fn let_go(&mut self, t: u64) {
+        self.at(t);
+        self.host.release();
+    }
+
+    /// The line held low for `us`, then tWHI before anything else.
+    fn wake(&mut self, us: u64) {
+        let t = self.now + 10;
+        self.pull(t);
+        self.let_go(t + us);
+        self.at(t + us + 1_500);
+    }
+
+    /// One token from here: a 4 µs start pulse and, for a zero, a second
+    /// one 9 µs after the first; the next token 39 µs on (DS40002025A
+    /// Table 5-1, at the 230.4 kBaud of DS40002249B §8.1).
+    fn token(&mut self, bit: bool) {
+        let t = self.now;
+        self.pull(t);
+        self.let_go(t + 4);
+        if !bit {
+            self.pull(t + 9);
+            self.let_go(t + 13);
+        }
+        self.at(t + 39);
+    }
+
+    fn byte(&mut self, byte: u8) {
+        for i in 0..8 {
+            self.token((byte >> i) & 1 != 0);
+        }
+    }
+
+    /// Sample the line every tick for `ticks`, returning each change as
+    /// `(tick, low)`.
+    fn listen(&mut self, ticks: u64) -> Vec<(u64, bool)> {
+        let mut out = Vec::new();
+        let mut was = self.line_low();
+        for _ in 0..ticks {
+            let t = self.now + 1;
+            self.at(t);
+            let low = self.line_low();
+            if low != was {
+                out.push((t, low));
+                was = low;
+            }
+        }
+        out
+    }
+}
+
+/// A single-wire part held awake.
+fn swi_part() -> Atecc {
+    build(&[
+        ("interface", Value::Str("swi".into())),
+        ("watchdog-ticks", Value::Uint(0)),
+    ])
+    .0
+}
+
+/// The bytes an answer's edges carry: one falling edge per token, and a
+/// second inside half a frame making it a zero; least significant bit first.
+fn decode_pin(edges: &[(u64, bool)]) -> Vec<u8> {
+    let falls: Vec<u64> = edges.iter().filter(|e| e.1).map(|e| e.0).collect();
+    let mut bits = Vec::new();
+    let mut i = 0;
+    while i < falls.len() {
+        if i + 1 < falls.len() && falls[i + 1] - falls[i] < 20 {
+            bits.push(false);
+            i += 2;
+        } else {
+            bits.push(true);
+            i += 1;
+        }
+    }
+    bits.chunks(8)
+        .map(|c| {
+            c.iter()
+                .enumerate()
+                .fold(0u8, |b, (k, &v)| b | (u8::from(v) << k))
+        })
+        .collect()
+}
+
+#[test]
+fn a_host_bit_banging_the_pin_wakes_the_part_and_reads_its_wake_token() {
+    let mut b = PinBench::new();
+    // Too short for a wake (`wake-low-ns`, 30 µs by default), and a data
+    // token to a sleeping part is ignored (§8.1).
+    b.wake(20);
+    assert!(!b.dev.awake());
+    b.wake(100);
+    assert!(
+        b.dev.awake(),
+        "100 µs low is past tWLO (DS40002249B §7.1.1)"
+    );
+
+    b.byte(Flag::TRANSMIT.0);
+    // The flag's last token began 39 µs ago; the answer is a turnaround
+    // after it has gone (§8.2).
+    let flag_end = b.now;
+    let edges = b.listen(32 * 39 + 200);
+    assert_eq!(decode_pin(&edges), WAKE_TOKEN.to_vec());
+    let first = edges[0].0;
+    assert!(
+        first >= flag_end + 64,
+        "the answer began {} µs after the flag, inside tTURNAROUND",
+        first - flag_end
+    );
+    // The part's pulses are the host's: a start bit low, and a zero's second
+    // low bit after one high one. `0x04`'s first token is a zero.
+    assert_eq!(edges[1].0 - edges[0].0, 4, "tSTART");
+    assert_eq!(edges[2].0 - edges[0].0, 9, "tSTART + tZHI");
+    assert_eq!(edges[3].0 - edges[2].0, 4, "tZLO");
+    assert_eq!(edges[4].0 - edges[0].0, 39, "one token frame");
+    assert!(!b.line_low(), "and the line is the pull-up's again");
+}
+
+#[test]
+fn a_bit_banged_command_reads_the_configuration_zone() {
+    let mut b = PinBench::new();
+    b.wake(100);
+    b.byte(Flag::COMMAND.0);
+    for byte in command(OP_READ, 0x80, 0x0000, &[]) {
+        b.byte(byte);
+    }
+    assert!(b.dev.busy(), "§9.4: the group's last token ran the command");
+    let t = b.now + 5_000;
+    b.at(t);
+    b.byte(Flag::TRANSMIT.0);
+    let edges = b.listen(35 * 8 * 39 + 200);
+    let answer = decode_pin(&edges);
+    assert_eq!(body(&answer), b.dev.config()[..32].to_vec());
+    assert_eq!(answer[1 + I2C_ENABLE_OFFSET], 0x00, "a single-wire part");
+}
+
+#[test]
+fn the_pin_and_the_uart_link_carry_the_same_packets() {
+    // One packet layer: what a bit-banged host reads is what a UART host on
+    // an identically built part reads.
+    let mut b = PinBench::new();
+    b.wake(100);
+    b.byte(Flag::TRANSMIT.0);
+    let _ = b.listen(32 * 39 + 200);
+    b.byte(Flag::COMMAND.0);
+    for byte in command(OP_RANDOM, 0x00, 0x0000, &[]) {
+        b.byte(byte);
+    }
+    let t = b.now + 30_000;
+    b.at(t);
+    b.byte(Flag::TRANSMIT.0);
+    let by_pin = decode_pin(&b.listen(35 * 8 * 39 + 200));
+
+    let dev = swi_part();
+    let link = wire(&dev);
+    swi_wake(&link);
+    swi_wake_token(&link);
+    let by_link = swi_call(&dev, &link, &command(OP_RANDOM, 0x00, 0x0000, &[]));
+    assert_eq!(body(&by_pin), by_link);
+}
+
+#[test]
+fn a_bit_banged_answer_snapshotted_mid_token_finishes_on_the_restored_part() {
+    let mut a = PinBench::new();
+    a.wake(100);
+    a.byte(Flag::TRANSMIT.0);
+    // Into the answer, inside the low half of a token.
+    let before = a.listen(64 + 39 * 3 + 2);
+    assert!(a.line_low(), "cut while the part holds the line");
+    let saved = save(&a.dev);
+
+    let other = swi_part();
+    let reader = StateReader::new(&saved).unwrap();
+    let chunk = reader
+        .load("atecc", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&other, &mut chunk.reader()).unwrap();
+    let mut b = PinBench::around(other);
+    assert_eq!(save(&b.dev), saved, "the state round-trips");
+    assert!(b.line_low(), "the restored part holds the line too");
+
+    let rest_a = a.listen(32 * 39);
+    let rest_b = b.listen(32 * 39);
+    assert_eq!(rest_a, rest_b);
+    let mut all = before;
+    all.extend(rest_b);
+    assert_eq!(decode_pin(&all), WAKE_TOKEN.to_vec());
+}
+
+#[test]
+fn an_i2c_parts_sda_is_not_a_single_wire() {
+    // The pin engine is the single-wire part's: on an I²C part the same port
+    // still feeds the bit-level I²C front end and the SDA wake.
+    let (dev, _) = build(&[("watchdog-ticks", Value::Uint(0))]);
+    let mut b = PinBench::around(dev);
+    b.wake(100);
+    assert!(b.dev.awake(), "the SDA wake (§6.1)");
+    b.byte(Flag::TRANSMIT.0);
+    assert!(b.listen(32 * 39 + 200).is_empty(), "no single wire here");
 }

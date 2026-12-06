@@ -76,11 +76,13 @@
 //!   **device** drove, so a test reads what the part said rather than what it
 //!   just asked; a UART model that has a half-duplex mode hears its own frames
 //!   by that mode, as `st.usart` does.
-//! * **Edges.** There is no wired, bit-banged front end here the way
-//!   [`crate::bus::i2c::wires`] is one, because SWI's own data sheet defines
-//!   the timings as UART frames. A guest that bit-bangs SWI through GPIO would
-//!   need one; nothing in the tree does yet, and inventing the pulse-width
-//!   decoder before something needs it would be guessing.
+//! * **Edges.** This fabric carries frames, because SWI's own data sheet
+//!   defines the timings as UART frames. A guest that bit-bangs the wire on a
+//!   GPIO reaches the part through the part's own pin instead: the ATECC
+//!   model decodes the edges on a single-wire part's `sda` into the same
+//!   tokens and drives its answer back on it
+//!   (`dev::atmel::atecc`, "The single wire on a pin"). The
+//!   timings live with the part, as tWLO does here.
 //! * **Time.** Like [`crate::bus::i2c::I2cBus`], this fabric holds no clock:
 //!   *time belongs to the host*, which is the only end with a baud generator.
 //!   A UART model that drives this link charges its own scheduler a frame time

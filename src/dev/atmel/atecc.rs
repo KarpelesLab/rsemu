@@ -41,6 +41,10 @@
 //!   stream stops making sense. It is a *front end*, not a second device: the
 //!   group it assembles goes into the same `start_command` the word address
 //!   `0x03` path does, and the answer comes out of the same buffer.
+//! * **The single wire on a pin**: the same tokens decoded from the edges a
+//!   host bit-banging a GPIO puts on a single-wire part's `sda`, and the
+//!   answer driven back on that pin, open drain, at the instants the token
+//!   timings put its edges ("The single wire on a pin", below).
 //! * **The power state machine** (§6): sleep, idle and awake, the wake token
 //!   `04 11 33 43` a freshly woken part answers with, and the **watchdog**
 //!   (§6.3) that puts the part back to sleep by itself after tWATCHDOG whether
@@ -169,11 +173,6 @@
 //! * **Two corners of the SWI GPIO** (below): a falling edge on the pin
 //!   clearing the intrusion latch, and the pin as an input while something
 //!   else drives it in the same instant the part lets go of it.
-//! * **A bit-banged SWI front end.** The data sheet defines the line's timings
-//!   as UART frames (§9.3.2), so [`crate::bus::swi`] carries frames. Firmware
-//!   that toggles the pulse widths through a GPIO would need an edge-level
-//!   engine the way [`crate::bus::i2c::wires`] is one; nothing in the tree
-//!   does yet.
 //! * `KDF`, `SecureBoot` and the 608's `KDF`-adjacent modes. They answer a
 //!   parse error, and the module says so rather than inventing a message
 //!   layout.
@@ -196,6 +195,47 @@
 //!   because the period is in *this board's* clock domain and a configuration
 //!   byte cannot know what that domain runs at. The default is the datasheet's
 //!   1.3 s for a 1 MHz domain.
+//!
+//! # The single wire on a pin
+//!
+//! [`crate::bus::swi`] carries UART frames, which is the host the data sheet
+//! designs the wire for. A host can equally **bit-bang** it on one GPIO —
+//! the OneKey Touch bootloader drives its part on `PD13` of its STM32 — and
+//! for that a single-wire part (`interface = "swi"`) reads its `sda` pin as
+//! the wire itself, the way [`crate::bus::i2c::wires`] is the edge-level face
+//! of the I²C fabric:
+//!
+//! ```text
+//!   wire gpiod.p13 -> atecc.sda { pull = "up" }   # the host drives, the part senses
+//!   wire atecc.sda -> gpiod.in13                  # the part drives: one net
+//! ```
+//!
+//! The token definition is DS40002025A Table 5-1's in UART terms at the
+//! 230.4 kBaud DS40002249B §8.1 designs the timings around, read as pulses:
+//! a token starts on a falling edge with one bit time low, 4.34 µs; a one is
+//! nothing more, a zero a second low bit after one high; a token every frame,
+//! 39 µs. The pin engine decodes exactly that from the edges, on this
+//! device's own clock, with the margins a busy-looping host needs: a second
+//! falling edge inside half a frame makes the token a zero, and none makes it
+//! a one once the half frame has passed — there is no stop condition, so that
+//! silence is the only thing that says so. Any low pulse of `wake-low-ns` or
+//! more is the wake, as on the UART link. The decoded tokens go to the same
+//! packet layer the UART link feeds, so the two front ends cannot disagree.
+//!
+//! The answer goes back on the same pin, open drain, after a transmit flag:
+//! [`TURNAROUND_NS`] after the flag's last
+//! token, then one token per frame in the same pulse widths, each edge an
+//! event on this device's timeline — so a host sampling the pin in a loop
+//! sees it at the virtual instant it happens, and the core's own run ends
+//! there for it. The part's own edges are not news to its decoder: it only
+//! transmits once the host has turned the wire round (§8.2).
+//!
+//! The pin is timed in ticks of this device's clock domain, whose rate
+//! `exec-scale` gives in ticks per microsecond (1 MHz by default, where a
+//! 4.34 µs pulse is four ticks). What a host does to the line while the part
+//! holds it low is not modelled: the part is not listening then, and on
+//! silicon that is a collision the host's own protocol avoids. On an I²C
+//! part `sda` stays the I²C pin, with its wake watcher (`SdaWake`).
 //!
 //! # Keeping the part between runs
 //!
@@ -320,7 +360,9 @@ use purecrypto::hash::{Digest, HmacSha256, Sha256};
 
 use crate::bus::i2c::wires::{SlaveWires, SlaveWiresState, pin as line};
 use crate::bus::i2c::{Ack, Address, Direction, I2cBus, I2cSlave, buses};
-use crate::bus::swi::{Flag, SwiLink, SwiSlave, TOKEN_BITS, Token, links};
+use crate::bus::swi::{
+    BAUD, Flag, SwiLink, SwiSlave, TOKEN_BITS, TOKEN_FRAME_PS, TURNAROUND_NS, Token, bit_ps, links,
+};
 use crate::core::device::{
     Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
 };
@@ -331,7 +373,7 @@ use crate::core::rand::{Stream, derive_seed};
 use crate::core::sched::LazyHandle;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::{Drive, Level, WireSource};
+use crate::core::wire::{Drive, FanIn, Level, WireId, WireSource};
 use crate::dev::medium::{self, Medium};
 use crate::machine::realize::Instance;
 
@@ -346,8 +388,9 @@ const CLASS_NAME: &str = "atmel.atecc";
 /// 2 adds the single-wire front end's framing state; 3 appends the HMAC
 /// context, the session binding and the message-digest buffer; 4 the
 /// authorised slot and a GPIO level; 5 replaces that with the GPIO pin and
-/// the authorisation registers ([`migrations`]).
-const STATE_VERSION: u32 = 6;
+/// the authorisation registers; 6 the I²C SDA pin's low-since tick; 7 the
+/// single-wire pin engine ([`migrations`]).
+const STATE_VERSION: u32 = 7;
 
 /// The port the SWI GPIO — `SCL` on a single-wire part — drives (see "The
 /// SWI GPIO" in the module docs).
@@ -720,7 +763,9 @@ pub enum Interface {
     #[default]
     I2c,
     /// One self-clocked wire with a UART at the far end (DS40002249B §8).
-    /// `I2C_Enable` bit 0 clear, and SCL becomes a GPIO (§8.4).
+    /// `I2C_Enable` bit 0 clear, and SCL becomes a GPIO (§8.4). The `sda`
+    /// pin is then the single wire itself, decoded from its edges for a host
+    /// that bit-bangs it ("The single wire on a pin" in the module docs).
     Swi,
 }
 
@@ -935,6 +980,8 @@ pub struct Atecc {
     /// The SDA sinks handed out: a net holds its sinks weakly, so the device
     /// keeps them.
     sda_sinks: Mutex<Vec<Arc<SdaWake>>>,
+    /// The same for a single-wire part's `sda` pin.
+    swi_pins: Mutex<Vec<Arc<SwiPin>>>,
     /// The bus to hook onto at realize time, if the machine named one.
     bus: Option<Arc<I2cBus>>,
     /// The single wire to hook onto at realize time, likewise.
@@ -982,6 +1029,9 @@ struct Shared {
     on_medium: Mutex<Vec<u8>>,
     /// The [`GPIO_PIN`] output, once the machine has wired one.
     gpio: Mutex<Option<WireSource>>,
+    /// A single-wire part's `sda` output, once the machine has wired one: the
+    /// open-drain stage the pin engine answers through.
+    pin: Mutex<Option<WireSource>>,
 }
 
 /// "Nothing scheduled".
@@ -1077,6 +1127,34 @@ struct State {
     /// The tick the I²C part's SDA pin went low on, while it is low, or
     /// [`NO_EVENT`]: how long it stays there decides a wake (§6.1).
     sda_low_since: u64,
+    /// Set by a transmit flag for the one front end that turns the wire round
+    /// on a schedule, the pin engine, which clears it in the same critical
+    /// section ([`Shared::pin_token`]). Never true outside one, so not in the
+    /// snapshot.
+    swi_turned: bool,
+
+    // -- the single wire on a pin (DS40002249B §8.1) ------------------------
+    /// Whether the host holds the line low, as the pin engine last saw it.
+    pin_line_low: bool,
+    /// The tick it last went low on.
+    pin_low_since: u64,
+    /// The tick the token being received began on, or [`NO_EVENT`].
+    pin_tok_start: u64,
+    /// Whether that token's second low pulse has begun: it is a zero.
+    pin_tok_zero: bool,
+    /// How long its start pulse held the line low, in nanoseconds.
+    pin_tok_low_ns: u64,
+    /// The tick the answer's next edge falls on, or [`NO_EVENT`] when the part
+    /// is not transmitting on the pin.
+    pin_out_at: u64,
+    /// Which edge of the token being sent that is (`PIN_OUT_*`).
+    pin_out_step: u8,
+    /// The tick the token being sent began on.
+    pin_out_tok: u64,
+    /// Whether the token being sent is a zero.
+    pin_out_zero: bool,
+    /// Whether the part is pulling the pin low.
+    pin_driving: bool,
     /// The deterministic byte source everything "random" comes from.
     stream: Stream,
 }
@@ -1272,6 +1350,17 @@ impl Atecc {
             swi_out_bit: 0,
             swi_timeout_at: NO_EVENT,
             sda_low_since: NO_EVENT,
+            swi_turned: false,
+            pin_line_low: false,
+            pin_low_since: 0,
+            pin_tok_start: NO_EVENT,
+            pin_tok_zero: false,
+            pin_tok_low_ns: 0,
+            pin_out_at: NO_EVENT,
+            pin_out_step: PIN_OUT_START,
+            pin_out_tok: 0,
+            pin_out_zero: false,
+            pin_driving: false,
             stream: Stream::new(seed),
         };
         let config = match (config, config_hex.as_deref()) {
@@ -1426,6 +1515,7 @@ impl Atecc {
             media: supplied,
             on_medium: Mutex::with_rank(LockRank::LEAF, on_medium),
             gpio: Mutex::with_rank(LockRank::WIRE, None),
+            pin: Mutex::with_rank(LockRank::WIRE, None),
         });
         shared.write_fixed_config();
         let bus = bus_name
@@ -1441,6 +1531,7 @@ impl Atecc {
             shared,
             wires,
             sda_sinks: Mutex::with_rank(LockRank::WIRE, Vec::new()),
+            swi_pins: Mutex::with_rank(LockRank::WIRE, Vec::new()),
             bus,
             swi,
         })
@@ -2127,22 +2218,56 @@ impl Shared {
         if state.swi_timeout_at != NO_EVENT {
             next = next.min(state.swi_timeout_at.max(state.ticks.saturating_add(1)));
         }
+        // And the pin engine's: a token to decide, or an edge of the answer,
+        // each of which has to land on its own tick for a host sampling the
+        // line to see it there.
+        let pin = self.pin_next_event(state);
+        if pin != NO_EVENT {
+            next = next.min(pin.max(state.ticks.saturating_add(1)));
+        }
         self.next_event.store(next, Ordering::Relaxed);
     }
 
     /// Simulate forward.
+    ///
+    /// One pin-engine event at a time, each on its own tick, driving the pin
+    /// between them with no lock held: an edge of the answer reaches the
+    /// host's GPIO, which is a device with a lock of its own.
     fn advance_to(&self, target: u64) {
-        let mut state = self.state.lock();
-        if target <= state.ticks {
-            return;
+        loop {
+            let drive = {
+                let mut state = self.state.lock();
+                let event = self.pin_next_event(&state);
+                if event > target {
+                    if target <= state.ticks {
+                        return;
+                    }
+                    state.ticks = target;
+                    if state.busy && target >= state.busy_until {
+                        state.busy = false;
+                    }
+                    self.expire_watchdog(&mut state, target);
+                    self.expire_swi_timeout(&mut state, target);
+                    self.publish(&state);
+                    return;
+                }
+                let at = event.max(state.ticks);
+                state.ticks = at;
+                if state.busy && at >= state.busy_until {
+                    state.busy = false;
+                }
+                self.expire_watchdog(&mut state, at);
+                self.expire_swi_timeout(&mut state, at);
+                let drive = self.pin_step(&mut state, at);
+                self.publish(&state);
+                drive
+            };
+            if let Some(low) = drive {
+                self.drive_pin(low);
+            }
+            // A token decided here may have completed a group and run it.
+            self.refresh_gpio();
         }
-        state.ticks = target;
-        if state.busy && target >= state.busy_until {
-            state.busy = false;
-        }
-        self.expire_watchdog(&mut state, target);
-        self.expire_swi_timeout(&mut state, target);
-        self.publish(&state);
     }
 
     /// Where this device's clock domain has got to.
@@ -4008,6 +4133,7 @@ impl Shared {
                 state.tx_pos = 0;
                 state.swi_out_bit = 0;
                 state.swi_out = !state.tx.is_empty();
+                state.swi_turned = true;
             }
             Flag::IDLE => {
                 self.go_idle(state);
@@ -4126,21 +4252,23 @@ impl crate::core::wire::WireSink for SdaWake {
     }
 }
 
-impl SwiSlave for Shared {
-    fn token(&self, token: Token, low_ns: u64) {
-        let mut state = self.state.lock();
-        let now = self.now(&state);
-        self.expire_watchdog(&mut state, now);
-        self.expire_swi_timeout(&mut state, now);
+impl Shared {
+    /// One token from the host, whichever front end decoded it, at `now`.
+    ///
+    /// The packet layer of the single wire: the UART link's
+    /// [`SwiSlave::token`] and the pin engine ([`Shared::pin_edge`]) both end
+    /// here, so the two cannot disagree about what a token means. The caller
+    /// publishes and refreshes the GPIO afterwards.
+    fn swi_token(&self, state: &mut State, token: Token, low_ns: u64, now: u64) {
+        self.expire_watchdog(state, now);
+        self.expire_swi_timeout(state, now);
 
         // §8.1: the wake token is the one frame recognised in every state,
         // because what marks it is a pulse width rather than a value — "an
         // extra long low pulse on the SDA pin, which cannot be confused with
         // the shorter low pulses that occur during a data token".
         if low_ns >= self.wake_low_ns {
-            self.wake(&mut state, now);
-            drop(state);
-            self.refresh_gpio();
+            self.wake(state, now);
             return;
         }
 
@@ -4149,9 +4277,8 @@ impl SwiSlave for Shared {
         // the device is busy executing a command, it ignores the SDA pin and
         // any flags that are sent by the system." Not sampling the pin means
         // the framing starts again afterwards, rather than resuming mid-byte.
-        if state.power != Power::Awake || self.is_busy(&state, now) {
-            self.swi_reset(&mut state);
-            self.publish(&state);
+        if state.power != Power::Awake || self.is_busy(state, now) {
+            self.swi_reset(state);
             return;
         }
 
@@ -4159,9 +4286,8 @@ impl SwiSlave for Shared {
             // §8.3.1: an illegal token does not fail anything on the spot. It
             // starts tTIMEOUT-SWI, after which the part sleeps — which is how
             // the two ends resynchronise.
-            self.swi_reset(&mut state);
-            self.arm_swi_timeout(&mut state, now);
-            self.publish(&state);
+            self.swi_reset(state);
+            self.arm_swi_timeout(state, now);
             return;
         };
 
@@ -4174,24 +4300,18 @@ impl SwiSlave for Shared {
             state.swi_acc = 0;
             state.swi_bits = 0;
             match state.swi_phase {
-                SwiPhase::Flag => self.swi_flag(&mut state, Flag(byte), now),
-                SwiPhase::Group => self.swi_group_byte(&mut state, byte, now),
+                SwiPhase::Flag => self.swi_flag(state, Flag(byte), now),
+                SwiPhase::Group => self.swi_group_byte(state, byte, now),
             }
         }
-        self.swi_retime(&mut state, now);
-        self.publish(&state);
-        drop(state);
-        // A group that completed has run its command, which may have moved
-        // the pin.
-        self.refresh_gpio();
+        self.swi_retime(state, now);
     }
 
-    fn next_token(&self) -> Option<Token> {
-        let mut state = self.state.lock();
-        let now = self.now(&state);
-        self.expire_watchdog(&mut state, now);
-        self.expire_swi_timeout(&mut state, now);
-        if !state.swi_out || state.power != Power::Awake || self.is_busy(&state, now) {
+    /// The next token the part drives back, at `now`, if it is transmitting.
+    fn swi_next_token(&self, state: &mut State, now: u64) -> Option<Token> {
+        self.expire_watchdog(state, now);
+        self.expire_swi_timeout(state, now);
+        if !state.swi_out || state.power != Power::Awake || self.is_busy(state, now) {
             return None;
         }
         let Some(byte) = state.tx.get(state.tx_pos).copied() else {
@@ -4207,8 +4327,31 @@ impl SwiSlave for Shared {
                 state.swi_out = false;
             }
         }
-        self.publish(&state);
         Some(Token::of(bit))
+    }
+}
+
+impl SwiSlave for Shared {
+    fn token(&self, token: Token, low_ns: u64) {
+        let mut state = self.state.lock();
+        let now = self.now(&state);
+        self.swi_token(&mut state, token, low_ns, now);
+        // The UART link turns the wire round by being asked for tokens, not
+        // by a schedule, so the pin engine's cue is not this front end's.
+        state.swi_turned = false;
+        self.publish(&state);
+        drop(state);
+        // A wake brings the pin up, and a group that completed has run its
+        // command; either may have moved it.
+        self.refresh_gpio();
+    }
+
+    fn next_token(&self) -> Option<Token> {
+        let mut state = self.state.lock();
+        let now = self.now(&state);
+        let token = self.swi_next_token(&mut state, now);
+        self.publish(&state);
+        token
     }
 
     fn peek_token(&self) -> Option<Token> {
@@ -4225,6 +4368,363 @@ impl SwiSlave for Shared {
         }
         let byte = state.tx.get(state.tx_pos).copied()?;
         Some(Token::of((byte >> state.swi_out_bit) & 1 != 0))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The single wire on a pin (DS40002249B §8.1)
+// ---------------------------------------------------------------------------
+
+/// One bit time of the single wire, in picoseconds: how long a token's start
+/// pulse lasts, and a zero's high gap and second low pulse.
+///
+/// DS40002249B §8.1 designs the token timings around "a standard UART running
+/// at 230.4 kBaud", one frame per token, and DS40002025A Table 5-1 writes the
+/// tokens down as such frames: a one is the start bit alone low, a zero is the
+/// start bit, one high bit, then a second low bit (`0x7D`, least significant
+/// bit first). So every pulse on the wire is a whole bit of that UART, 4.34 µs.
+const PIN_BIT_PS: u64 = bit_ps(BAUD);
+
+/// How long after a token's falling edge a second falling edge still makes it
+/// a zero, in picoseconds: half a token frame, 19.5 µs.
+///
+/// A zero's second pulse falls two bit times after its first (8.7 µs at the
+/// token rate), and the next token begins a whole frame (39 µs) after the
+/// start of this one. Half a frame sits well clear of both, which is what a
+/// host bit-banging the wire from busy loops — off the nominal figures by a
+/// microsecond either way — needs. It is also when a token with no second
+/// pulse is decided as a one: there is no stop condition on this wire, so the
+/// silence after the start pulse is the only thing that says so.
+const PIN_ZERO_WINDOW_PS: u64 = TOKEN_FRAME_PS / 2;
+
+/// Where the answer's edge machine is within one token ([`State::pin_out_step`]).
+const PIN_OUT_START: u8 = 0;
+const PIN_OUT_RELEASE: u8 = 1;
+const PIN_OUT_ZERO_LOW: u8 = 2;
+const PIN_OUT_ZERO_RELEASE: u8 = 3;
+
+impl Shared {
+    /// `ps` picoseconds in ticks of this device's clock domain, to the
+    /// nearest, and never less than one.
+    ///
+    /// `exec-scale` is the domain's rate in ticks per microsecond — the
+    /// multiplier that turns the data sheet's microsecond execution times into
+    /// ticks — so it is the conversion for the wire's timings too.
+    fn pin_ticks(&self, ps: u64) -> u64 {
+        (ps.saturating_mul(self.exec_scale).saturating_add(500_000) / 1_000_000).max(1)
+    }
+
+    /// `ticks` of this device's domain in nanoseconds.
+    fn ticks_ns(&self, ticks: u64) -> u64 {
+        ticks.saturating_mul(1000) / self.exec_scale
+    }
+
+    /// The tick the token being received is decided as a one on, or
+    /// [`NO_EVENT`]: one is pending, its start pulse is over, and no second
+    /// pulse has begun.
+    fn pin_deadline(&self, state: &State) -> u64 {
+        if state.pin_tok_start == NO_EVENT || state.pin_tok_zero || state.pin_line_low {
+            return NO_EVENT;
+        }
+        state
+            .pin_tok_start
+            .saturating_add(self.pin_ticks(PIN_ZERO_WINDOW_PS))
+    }
+
+    /// The pin engine's next event: a token to decide, or an edge to drive.
+    fn pin_next_event(&self, state: &State) -> u64 {
+        self.pin_deadline(state).min(state.pin_out_at)
+    }
+
+    /// A token the pin decoded, which began on tick `start`, goes to the
+    /// packet layer at `now` — and if it completed a transmit flag, the wire
+    /// turns round.
+    ///
+    /// DS40002249B §8.2, "Transmit Flag": the part waits "for a bus
+    /// turnaround time and then start[s] transmitting". The wait is
+    /// [`TURNAROUND_NS`] after the flag's last token has gone, which is a
+    /// whole token frame after it began.
+    fn pin_token(&self, state: &mut State, token: Token, low_ns: u64, start: u64, now: u64) {
+        state.pin_tok_start = NO_EVENT;
+        state.pin_tok_zero = false;
+        state.pin_tok_low_ns = 0;
+        state.swi_turned = false;
+        self.swi_token(state, token, low_ns, now);
+        if core::mem::take(&mut state.swi_turned) && state.swi_out {
+            let gap = TOKEN_FRAME_PS.saturating_add(TURNAROUND_NS.saturating_mul(1000));
+            let at = start.saturating_add(self.pin_ticks(gap));
+            state.pin_out_at = at.max(now.saturating_add(1));
+            state.pin_out_step = PIN_OUT_START;
+        }
+    }
+
+    /// The host moved the line to `low` at `now`.
+    ///
+    /// The receiving half of the token definition (DS40002249B §8.1,
+    /// DS40002025A Table 5-1), measured from the edges: a falling edge starts
+    /// a token; a second falling edge inside [`PIN_ZERO_WINDOW_PS`] makes it
+    /// a zero, decided when that pulse ends; no second pulse makes it a one,
+    /// decided at the end of the window ([`Shared::pin_step`]). Any low pulse
+    /// of `wake-low-ns` or more is the wake, whatever it interrupted — "an
+    /// extra long low pulse on the SDA pin, which cannot be confused with the
+    /// shorter low pulses that occur during a data token" (§8.1).
+    fn pin_edge(&self, state: &mut State, low: bool, now: u64) {
+        // A one whose window closed before this edge is decided where it
+        // closed, so the edge cannot be mistaken for its second pulse.
+        let due = self.pin_deadline(state);
+        if due <= now {
+            let (start, held) = (state.pin_tok_start, state.pin_tok_low_ns);
+            self.pin_token(state, Token::ONE, held, start, due);
+        }
+        let window = self.pin_ticks(PIN_ZERO_WINDOW_PS);
+        if low {
+            state.pin_line_low = true;
+            state.pin_low_since = now;
+            let start = state.pin_tok_start;
+            if start != NO_EVENT && !state.pin_tok_zero && now < start.saturating_add(window) {
+                // The zero's second pulse.
+                state.pin_tok_zero = true;
+                return;
+            }
+            if start != NO_EVENT {
+                // A token still open — a zero whose second pulse never ended
+                // inside its window. It was a zero; the new edge is the next
+                // token.
+                let held = state.pin_tok_low_ns;
+                self.pin_token(state, Token::ZERO, held, start, now);
+            }
+            state.pin_tok_start = now;
+            state.pin_tok_zero = false;
+            state.pin_tok_low_ns = 0;
+            return;
+        }
+        state.pin_line_low = false;
+        let held = self.ticks_ns(now.saturating_sub(state.pin_low_since));
+        if held >= self.wake_low_ns {
+            self.pin_token(state, Token::WAKE, held, now, now);
+            return;
+        }
+        let start = state.pin_tok_start;
+        if start == NO_EVENT {
+            // The line coming up with no token open: the pull-up taking over
+            // from a driver that held it low before anything was listening.
+            return;
+        }
+        if state.pin_tok_zero {
+            let held = held.max(state.pin_tok_low_ns);
+            self.pin_token(state, Token::ZERO, held, start, now);
+        } else if now >= start.saturating_add(window) {
+            // A start pulse too long for a token and too short for a wake:
+            // §8.3.1's illegal token, which the packet layer answers with
+            // tTIMEOUT-SWI.
+            self.pin_token(state, Token::MALFORMED, held, start, now);
+        } else {
+            state.pin_tok_low_ns = held;
+        }
+    }
+
+    /// Whatever the pin engine owes at `now`, its event tick: the host's
+    /// token decided as a one, or the next edge of the answer.
+    ///
+    /// Returns the drive to put on the pin, `Some(true)` for low and
+    /// `Some(false)` to let go, for the caller to apply with no lock held.
+    /// The answer is the sending half of the token definition: a falling edge
+    /// every token frame, held low one bit, and for a zero a second low bit
+    /// after one high (DS40002025A Table 5-1), each token taken from the same
+    /// buffer the UART link reads ([`Shared::swi_next_token`]).
+    fn pin_step(&self, state: &mut State, now: u64) -> Option<bool> {
+        if self.pin_deadline(state) <= now {
+            let (start, held) = (state.pin_tok_start, state.pin_tok_low_ns);
+            self.pin_token(state, Token::ONE, held, start, now);
+        }
+        if state.pin_out_at > now {
+            return None;
+        }
+        let base = state.pin_out_tok;
+        let after = |bits: u64| base.saturating_add(self.pin_ticks(bits * PIN_BIT_PS));
+        let frame = base.saturating_add(self.pin_ticks(TOKEN_FRAME_PS));
+        let (drive, step, at) = match state.pin_out_step {
+            PIN_OUT_START => {
+                let Some(token) = self.swi_next_token(state, now) else {
+                    // The whole group has gone, or the part stopped
+                    // transmitting (a wake, sleep, the watchdog): the line is
+                    // the pull-up's again.
+                    state.pin_out_at = NO_EVENT;
+                    state.pin_out_step = PIN_OUT_START;
+                    state.pin_driving = false;
+                    return Some(false);
+                };
+                state.pin_out_tok = now;
+                state.pin_out_zero = token == Token::ZERO;
+                let at = now.saturating_add(self.pin_ticks(PIN_BIT_PS));
+                (true, PIN_OUT_RELEASE, at)
+            }
+            PIN_OUT_RELEASE if state.pin_out_zero => (false, PIN_OUT_ZERO_LOW, after(2)),
+            PIN_OUT_RELEASE => (false, PIN_OUT_START, frame),
+            PIN_OUT_ZERO_LOW => (true, PIN_OUT_ZERO_RELEASE, after(3)),
+            _ => (false, PIN_OUT_START, frame),
+        };
+        state.pin_driving = drive;
+        state.pin_out_step = step;
+        state.pin_out_at = at.max(now.saturating_add(1));
+        Some(drive)
+    }
+
+    /// Put `low` on the single-wire pin, or let go of it: open drain, so the
+    /// part only ever pulls down and the board's pull-up does the rest.
+    /// Called with no lock held (`CLAUDE.md`, re-entrancy).
+    fn drive_pin(&self, low: bool) {
+        let source = self.pin.lock().clone();
+        if let Some(source) = source {
+            source.drive(if low { Drive::Low } else { Drive::HiZ });
+        }
+    }
+
+    /// Drive the single-wire pin to what the state says.
+    fn refresh_pin(&self) {
+        let low = self.state.lock().pin_driving;
+        self.drive_pin(low);
+    }
+}
+
+/// The `sda` pin of a single-wire part, as the host's GPIO drives it: the
+/// edges the pin engine decodes tokens from ([`Shared::pin_edge`]).
+///
+/// The level is the wired-AND of whatever drives the net, which on a net that
+/// resolves itself is the net's own level delivered from every source. The
+/// part's own pull-downs reach it too, and are not news: while the part holds
+/// the line it is not listening (DS40002249B §8.2, the part transmits only
+/// after the host has turned the wire round).
+struct SwiPin {
+    inputs: FanIn,
+    shared: Arc<Shared>,
+}
+
+impl core::fmt::Debug for SwiPin {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SwiPin").finish_non_exhaustive()
+    }
+}
+
+impl crate::core::wire::WireSink for SwiPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.inputs.set(src, level);
+        let low = !self.inputs.all_high();
+        let news = |state: &State| !state.pin_driving && state.pin_line_low != low;
+        // Asked before the catch-up, so the part's own edges — delivered back
+        // to it from inside its own `advance_to` — cost nothing.
+        if !news(&self.shared.state.lock()) {
+            return;
+        }
+        // The edge's time is the point, so bring the part to the present
+        // first, as a bus access would ([`SdaWake`] does the same).
+        let handle = self.shared.lazy.lock().clone();
+        if let Some(handle) = handle {
+            let _ = handle.sync(crate::core::sched::AccessKind::Guest);
+        }
+        {
+            let mut state = self.shared.state.lock();
+            if !news(&state) {
+                return;
+            }
+            let now = self.shared.now(&state);
+            self.shared.pin_edge(&mut state, low, now);
+            self.shared.publish(&state);
+        }
+        // A wake brings the GPIO up and a completed group runs its command.
+        self.shared.refresh_gpio();
+    }
+}
+
+/// The pin engine's state, appended to the snapshot by version 7.
+#[derive(Debug, Clone, Copy)]
+struct PinTail {
+    line_low: bool,
+    low_since: u64,
+    tok_start: u64,
+    tok_zero: bool,
+    tok_low_ns: u64,
+    out_at: u64,
+    out_step: u8,
+    out_tok: u64,
+    out_zero: bool,
+    driving: bool,
+}
+
+impl Default for PinTail {
+    /// A line at its pull-up with nothing in flight either way.
+    fn default() -> PinTail {
+        PinTail {
+            line_low: false,
+            low_since: 0,
+            tok_start: NO_EVENT,
+            tok_zero: false,
+            tok_low_ns: 0,
+            out_at: NO_EVENT,
+            out_step: PIN_OUT_START,
+            out_tok: 0,
+            out_zero: false,
+            driving: false,
+        }
+    }
+}
+
+impl PinTail {
+    fn of(state: &State) -> PinTail {
+        PinTail {
+            line_low: state.pin_line_low,
+            low_since: state.pin_low_since,
+            tok_start: state.pin_tok_start,
+            tok_zero: state.pin_tok_zero,
+            tok_low_ns: state.pin_tok_low_ns,
+            out_at: state.pin_out_at,
+            out_step: state.pin_out_step,
+            out_tok: state.pin_out_tok,
+            out_zero: state.pin_out_zero,
+            driving: state.pin_driving,
+        }
+    }
+
+    fn write<S: Sink + ?Sized>(&self, w: &mut S) -> Result<()> {
+        w.write_bool(self.line_low)?;
+        w.write_u64(self.low_since)?;
+        w.write_u64(self.tok_start)?;
+        w.write_bool(self.tok_zero)?;
+        w.write_u64(self.tok_low_ns)?;
+        w.write_u64(self.out_at)?;
+        w.write_u8(self.out_step)?;
+        w.write_u64(self.out_tok)?;
+        w.write_bool(self.out_zero)?;
+        w.write_bool(self.driving)
+    }
+
+    fn read<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<PinTail> {
+        Ok(PinTail {
+            line_low: r.read_bool()?,
+            low_since: r.read_u64()?,
+            tok_start: r.read_u64()?,
+            tok_zero: r.read_bool()?,
+            tok_low_ns: r.read_u64()?,
+            out_at: r.read_u64()?,
+            // A snapshot is untrusted input: there are four steps.
+            out_step: r.read_u8()? & 0x03,
+            out_tok: r.read_u64()?,
+            out_zero: r.read_bool()?,
+            driving: r.read_bool()?,
+        })
+    }
+
+    fn apply(self, state: &mut State) {
+        state.pin_line_low = self.line_low;
+        state.pin_low_since = self.low_since;
+        state.pin_tok_start = self.tok_start;
+        state.pin_tok_zero = self.tok_zero;
+        state.pin_tok_low_ns = self.tok_low_ns;
+        state.pin_out_at = self.out_at;
+        state.pin_out_step = self.out_step;
+        state.pin_out_tok = self.out_tok;
+        state.pin_out_zero = self.out_zero;
+        state.pin_driving = self.driving;
     }
 }
 
@@ -4262,6 +4762,8 @@ impl Device for Atecc {
             self.shared.go_to_sleep(&mut state);
             // §7: the pin is an input from power-up to the first wake.
             state.gpio_power_down();
+            // And the single wire is let go of, mid-token or not.
+            PinTail::default().apply(&mut state);
             state.awake_until = 0;
             state.busy_until = 0;
             // The stream goes back to its seed, so a reset-and-rerun deals the
@@ -4270,6 +4772,7 @@ impl Device for Atecc {
             self.shared.publish(&state);
         }
         self.shared.refresh_gpio();
+        self.shared.refresh_pin();
         self.wires.reset();
     }
 
@@ -4321,13 +4824,15 @@ impl Device for Atecc {
         let tail = Tail::of(&state);
         let gpio = GpioTail::of(&state);
         let sda_low_since = state.sda_low_since;
+        let pin = PinTail::of(&state);
         drop(state);
         self.wires.snapshot().write(w)?;
         // Version 3's tail, after everything version 2 wrote, version 5's
-        // after that, and version 6's last (`migrations`).
+        // after that, then version 6's and version 7's (`migrations`).
         tail.write(w)?;
         gpio.write(w)?;
-        w.write_u64(sda_low_since)
+        w.write_u64(sda_low_since)?;
+        pin.write(w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -4412,13 +4917,18 @@ impl Device for Atecc {
         let tail = Tail::read(r)?;
         let gpio = GpioTail::read(r)?;
         let sda_low_since = r.read_u64()?;
+        let pin = PinTail::read(r)?;
         {
             let mut state = self.shared.state.lock();
             tail.apply(&mut state);
             gpio.apply(&mut state);
             state.sda_low_since = sda_low_since;
+            pin.apply(&mut state);
+            state.swi_turned = false;
+            self.shared.publish(&state);
         }
         self.shared.refresh_gpio();
+        self.shared.refresh_pin();
         Ok(())
     }
 
@@ -4436,6 +4946,20 @@ impl Device for Atecc {
                 sink: self.wires.sink(line::SCL, sources),
                 line: line::SCL,
             }),
+            line::SDA_NAME if self.shared.interface == Interface::Swi => {
+                // On a single-wire part `sda` is the wire (DS40002249B §8):
+                // the pin engine listens to it.
+                let pin = Arc::new(SwiPin {
+                    inputs: FanIn::with_drive(sources, Drive::High),
+                    shared: Arc::clone(&self.shared),
+                });
+                self.swi_pins.lock().push(Arc::clone(&pin));
+                let sink: Arc<dyn crate::core::wire::WireSink> = pin;
+                Some(crate::core::device::SinkPin {
+                    sink,
+                    line: line::SDA,
+                })
+            }
             line::SDA_NAME => {
                 let wake = Arc::new(SdaWake {
                     inner: self.wires.sink(line::SDA, sources),
@@ -4456,6 +4980,9 @@ impl Device for Atecc {
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
         match port {
             line::SCL_NAME => self.wires.connect(line::SCL, source),
+            line::SDA_NAME if self.shared.interface == Interface::Swi => {
+                *self.shared.pin.lock() = Some(source);
+            }
             line::SDA_NAME => self.wires.connect(line::SDA, source),
             GPIO_PIN => *self.shared.gpio.lock() = Some(source),
             _ => {
@@ -4477,6 +5004,8 @@ impl Device for Atecc {
     fn announce(&self, port: &str) {
         if port == GPIO_PIN {
             self.shared.refresh_gpio();
+        } else if port == line::SDA_NAME && self.shared.interface == Interface::Swi {
+            self.shared.refresh_pin();
         } else {
             self.wires.announce();
         }
@@ -4830,10 +5359,30 @@ impl GpioTail {
 ///   an input until the part next wakes, when it reads byte 16 the way a
 ///   power-up's first wake does.
 ///
+/// # v5 -> v6: the SDA pin's low-since tick
+///
+/// v6 appends the tick an I²C part's SDA pin went low on, for the wake it
+/// watches for there; a v5 part was never mid-pulse, because nothing watched
+/// the pin.
+///
+/// # v6 -> v7: the single wire on a pin
+///
+/// v7 appends the pin engine's state (`PinTail`): the line as the host last
+/// drove it, the token being received and the edge of the answer being sent.
+/// A v6 build had no pin engine, so the step appends a line at its pull-up
+/// with nothing in flight either way.
+///
 /// # Errors
 ///
 /// [`Error::State`] if a step is already registered for this class.
 pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    // Version 7 appended the single-wire pin engine; a version 6 part had
+    // none, so its line is at the pull-up with nothing in flight.
+    migrations.register(CLASS_NAME, 6, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        PinTail::default().write(out)
+    })?;
     // Version 6 appended the SDA pin's low-since tick; a version 5 part was
     // never mid-pulse, because nothing watched the pin.
     migrations.register(CLASS_NAME, 5, |r, out| {
