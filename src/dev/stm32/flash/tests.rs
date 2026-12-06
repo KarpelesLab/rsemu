@@ -1099,10 +1099,18 @@ fn an_impossible_geometry_is_refused() {
 }
 
 #[test]
-fn the_register_block_is_word_only() {
+fn the_register_block_is_word_only_except_where_rm0090_says_otherwise() {
     let flash = f4();
     let regs = Registers {
         shared: Arc::clone(&flash.shared),
+    };
+    // RM0090 §3.9: the F2/F4 registers take bytes and half-words too.
+    assert_eq!(regs.constraints().min, Width::U8);
+    assert_eq!(regs.constraints().max, Width::U32);
+    assert!(regs.constraints().natural_alignment);
+    let l4 = l4();
+    let regs = Registers {
+        shared: Arc::clone(&l4.shared),
     };
     assert_eq!(
         regs.constraints(),
@@ -1117,6 +1125,134 @@ fn the_register_block_is_word_only() {
         Some(F4_SIZE)
     );
     assert!(Device::region(&flash, "nowhere").is_none());
+}
+
+/// The F4's register file at `FLASH_R_BASE`, as `stm32f4xxxx.h` places it.
+fn f4_regs_mapped(flash: &Flash) -> AddressSpace {
+    let space = AddressSpace::new("mem", 32).with_unassigned(UnassignedPolicy::FAULT);
+    let region = Device::region(flash, "regs").expect("the register region");
+    space.topology().map(region, 0x4002_3c00).unwrap();
+    space
+}
+
+#[test]
+fn an_f4_takes_byte_and_half_word_accesses_to_its_registers() {
+    // rsemu#171: `strb` of the latency into `ACR_BYTE0_ADDRESS`, then each
+    // `OPTCR` byte through `OPTCR_BYTE0..3_ADDRESS`, as ST's drivers and
+    // Specter DIY's boot loader do.
+    let flash = f4();
+    let space = f4_regs_mapped(&flash);
+    let base = 0x4002_3c00u64;
+    flash.poke(ACR, (1 << 8) | (1 << 9)).unwrap();
+    space
+        .write(base, Width::U8, 5, MemAttrs::DEFAULT)
+        .expect("a byte store into ACR");
+    assert_eq!(flash.latency(), 5);
+    assert_eq!(
+        flash.peek(ACR),
+        5 | (1 << 8) | (1 << 9),
+        "the untouched lanes keep their value"
+    );
+    assert_eq!(space.read(base, Width::U8, MemAttrs::DEFAULT).unwrap(), 5);
+    assert_eq!(
+        space.read(base + 1, Width::U8, MemAttrs::DEFAULT).unwrap(),
+        3
+    );
+    assert_eq!(
+        space.read(base, Width::U16, MemAttrs::DEFAULT).unwrap(),
+        0x0305
+    );
+
+    // OPTCR, byte by byte: nWRP (byte 2) first, which must not start a
+    // program, then RDP (byte 1), then OPTSTRT through byte 0.
+    opt_unlock(&flash);
+    let optcr = base + F4_OPTCR;
+    let before = flash.peek(F4_OPTCR);
+    space
+        .write(optcr + 2, Width::U8, 0xfe, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(flash.peek(F4_OPTCR), (before & !0x00ff_0000) | 0x00fe_0000);
+    assert_eq!(
+        sr(&flash) & SR_BSY,
+        0,
+        "a byte without OPTSTRT starts nothing"
+    );
+    space
+        .write(optcr + 1, Width::U8, 0xbb, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!((flash.peek(F4_OPTCR) >> 8) & 0xff, 0xbb);
+    assert_eq!(sr(&flash) & SR_BSY, 0);
+    let byte0 = space.read(optcr, Width::U8, MemAttrs::DEFAULT).unwrap();
+    space
+        .write(optcr, Width::U8, byte0 | 2, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(sr(&flash) & SR_BSY, SR_BSY, "OPTSTRT starts the program");
+    settle(&flash);
+    assert_eq!(
+        flash.shared.state.lock().stored[0] & 0x00ff_ff00,
+        0x00fe_bb00
+    );
+
+    // SR's flags are write-1-to-clear: a byte clears only its own lane.
+    clear_sr(&flash);
+    unlock(&flash);
+    flash.poke(F4_CR, F4_CR_SER | CR_STRT).unwrap(); // SNB 0 under nWRP0 = 0
+    assert_eq!(sr(&flash) & SR_WRPERR, SR_WRPERR);
+    flash.store(0, &[0]).unwrap(); // PG clear: PGSERR
+    assert_eq!(sr(&flash) & (SR_WRPERR | SR_PGSERR), SR_WRPERR | SR_PGSERR);
+    space
+        .write(
+            base + F4_SR,
+            Width::U8,
+            u64::from(SR_PGSERR),
+            MemAttrs::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(sr(&flash) & (SR_WRPERR | SR_PGSERR), SR_WRPERR);
+
+    // A half-word store into CR's top half: STRT and SER's sector come from
+    // what is stored, and the erase starts.
+    clear_sr(&flash);
+    flash.poke(F4_CR, F4_CR_SER | (5 << 3)).unwrap();
+    space
+        .write(base + F4_CR + 2, Width::U16, 1, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(sr(&flash) & (SR_BSY | F4_ERRORS), SR_BSY);
+}
+
+#[test]
+fn an_f4_key_register_is_word_only_and_an_l4_register_file_is_too() {
+    let flash = f4();
+    let space = f4_regs_mapped(&flash);
+    let keyr = 0x4002_3c00 + F4_KEYR;
+    assert!(
+        space
+            .write(keyr, Width::U8, 0x23, MemAttrs::DEFAULT)
+            .is_err(),
+        "RM0090 §3.9.2: KEYR is word access"
+    );
+    assert!(
+        space
+            .write(keyr + 4, Width::U16, 0x2a3b, MemAttrs::DEFAULT)
+            .is_err()
+    );
+    // And a debugger still cannot store into any of them.
+    assert!(
+        space
+            .write(0x4002_3c00, Width::U8, 5, MemAttrs::DEBUG)
+            .is_err()
+    );
+    assert_eq!(flash.latency(), 0);
+
+    let flash = l4();
+    let space = AddressSpace::new("mem", 32).with_unassigned(UnassignedPolicy::FAULT);
+    let region = Device::region(&flash, "regs").expect("the register region");
+    space.topology().map(region, 0x4002_2000).unwrap();
+    assert!(
+        space
+            .write(0x4002_2000, Width::U8, 4, MemAttrs::DEFAULT)
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------

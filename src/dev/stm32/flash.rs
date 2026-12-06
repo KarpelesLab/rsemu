@@ -4322,22 +4322,58 @@ struct Registers {
     shared: Arc<Shared>,
 }
 
+impl Registers {
+    /// Whether the register at word `offset` takes a byte or half-word
+    /// access as well as a word.
+    ///
+    /// RM0090 §3.9 (RM0033 §2.5 on the F2) gives each register an access
+    /// line: `FLASH_ACR`, `FLASH_SR`, `FLASH_CR`, `FLASH_OPTCR` and
+    /// `FLASH_OPTCR1` are "word, half-word and byte access", the two key
+    /// registers "word access" only. ST's CMSIS headers lean on the former —
+    /// `ACR_BYTE0_ADDRESS` and `OPTCR_BYTE0_ADDRESS`..`OPTCR_BYTE3_ADDRESS` in
+    /// every `stm32f4xxxx.h` — and so does firmware built on them, which sets
+    /// `LATENCY` with a `strb` (rsemu#171). The other variants keep the word
+    /// access their constraints declare.
+    fn narrow_ok(&self, offset: u64) -> bool {
+        self.shared.variant.is_f4() && matches!(offset, ACR | F4_SR | F4_CR | F4_OPTCR | F4_OPTCR1)
+    }
+
+    /// What the bytes a narrow write does not carry stand for, so that the
+    /// write changes those bytes of the register exactly as a byte-lane
+    /// write on the bus does — not at all.
+    ///
+    /// The register as stored, which is what reads back, except `SR`: its
+    /// flags are write-1-to-clear, so an untouched lane is zeroes. `CR.STRT`
+    /// and `OPTCR.OPTSTRT` are strobes the device never stores, so a write
+    /// that does not carry their byte cannot start anything.
+    fn merge_base(&self, offset: u64) -> u32 {
+        if offset == F4_SR {
+            return 0;
+        }
+        self.shared.state.lock().word(offset)
+    }
+}
+
 impl MemOps for Registers {
     fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
-        let [a, b, c, d] = dst else {
+        let len = dst.len();
+        let word = offset & !3;
+        if !(len == 4 || (matches!(len, 1 | 2) && self.narrow_ok(word))) {
             return Err(BusError::BadAccess);
-        };
+        }
         self.shared.sync(attrs);
-        let value = self.shared.read_register(offset & !3, attrs);
-        let bytes = value.to_le_bytes();
-        (*a, *b, *c, *d) = (bytes[0], bytes[1], bytes[2], bytes[3]);
+        let value = self.shared.read_register(word, attrs);
+        let lane = (offset & 3) as usize;
+        dst.copy_from_slice(&value.to_le_bytes()[lane..lane + len]);
         Ok(())
     }
 
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
-        let [a, b, c, d] = src else {
+        let len = src.len();
+        let word = offset & !3;
+        if !(len == 4 || (matches!(len, 1 | 2) && self.narrow_ok(word))) {
             return Err(BusError::BadAccess);
-        };
+        }
         if attrs.debug {
             // A debug write to `KEYR` would unlock the array and a debug write
             // to `CR` would start an erase. Refused rather than guessed at, as
@@ -4345,9 +4381,15 @@ impl MemOps for Registers {
             return Err(BusError::BadAccess);
         }
         self.shared.sync(attrs);
-        let after =
-            self.shared
-                .write_register(offset & !3, u32::from_le_bytes([*a, *b, *c, *d]), attrs)?;
+        let value = if len == 4 {
+            u32::from_le_bytes([src[0], src[1], src[2], src[3]])
+        } else {
+            let lane = (offset & 3) as usize;
+            let mut bytes = self.merge_base(word).to_le_bytes();
+            bytes[lane..lane + len].copy_from_slice(src);
+            u32::from_le_bytes(bytes)
+        };
+        let after = self.shared.write_register(word, value, attrs)?;
         if after.reset {
             self.shared.pulse_reset();
         }
@@ -4355,7 +4397,18 @@ impl MemOps for Registers {
     }
 
     fn constraints(&self) -> AccessConstraints {
-        AccessConstraints::word(Width::U32, Endian::Little)
+        let word = AccessConstraints::word(Width::U32, Endian::Little);
+        if self.shared.variant.is_f4() {
+            // Bytes and half-words reach the device, naturally aligned, which
+            // then refuses them where RM0090 says "word access" only
+            // ([`Registers::narrow_ok`]).
+            AccessConstraints {
+                min: Width::U8,
+                ..word
+            }
+        } else {
+            word
+        }
     }
 }
 
