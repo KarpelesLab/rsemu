@@ -2177,6 +2177,47 @@ impl Shared {
                                 Step::Word(state.shift)
                             }
                         }
+                        Link::Wired if !self.pins_wired.load(Ordering::Relaxed) => {
+                            // Nothing on `SCK`, `MOSI` or `NSS`: an edge
+                            // drives no net, so there is nothing to do with
+                            // the lock released between two of them, and
+                            // `MISO` can only move through some other device,
+                            // which nothing here gives a turn to. The edges up
+                            // to the target or the frame's end are taken
+                            // under this one lock, each as the arm below takes
+                            // it.
+                            let format = state.format();
+                            let idle = format.mode.idle_level();
+                            let miso = Level::from_bool(self.miso.load(Ordering::Relaxed));
+                            let total = state.total_edges();
+                            loop {
+                                let edge_at = state
+                                    .started
+                                    .saturating_add((u64::from(state.edges) + 1) * half);
+                                if edge_at > target {
+                                    state.ticks = target;
+                                    self.publish(&mut state);
+                                    break Step::Done;
+                                }
+                                state.ticks = edge_at;
+                                let k = state.edges;
+                                let level = if k.is_multiple_of(2) {
+                                    idle.inverted()
+                                } else {
+                                    idle
+                                };
+                                if format.mode.samples_on(level) {
+                                    Shared::capture(&mut state, k / 2, miso);
+                                }
+                                state.edges += 1;
+                                if state.edges >= total {
+                                    let received = state.shift_in as u16;
+                                    Shared::finish(&mut state, received);
+                                    self.publish(&mut state);
+                                    break Step::Edges([None, None], true);
+                                }
+                            }
+                        }
                         Link::Wired => {
                             let edge_at = state
                                 .started
