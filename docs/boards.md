@@ -507,6 +507,18 @@ beside an STM32L4S5 instead, the Coldcard Q's pairing: the L4S5 bit-bangs I2C
 to it through an `i2c.bridge` and both drive one ST7789 over shared SPI
 lines.
 `docs/platforms/stm32c0.md` has the account. `rsemu run stm32c011 --media firmware=app.bin`.
+
+`st31h320` is a secure microcontroller rather than a general-purpose one: an
+**ST31H320**, an Arm SecurCore SC000 at about 27.5 MHz with 320 KiB of flash,
+10 KiB of RAM, AES, DES and a big-number coprocessor, whose only data line
+is an ISO 7816 IO pin. A bad address resets it rather than faulting the
+core, as on silicon. Its boot ROM is mostly unreadable, so the entry points
+firmware jumps into hold a `b .`, and the core performs that work in Rust.
+User code runs with no vendor image at all. IO0 is the uart link `iso7816`,
+the same link the STM32 USART takes in Smartcard mode, and the chip also
+ships as a `template` (`machines/st31h320-chip.machine`) for a board that
+pairs it with a host MCU. `docs/platforms/st31h320.md` has the account.
+`rsemu run st31h320 --media st31-flash=flash.bin`.
 `k210` is a **Kendryte K210**, the chip under the Maix modules and the
 M5StickV that Krux runs on: two RV64GC harts whose privileged architecture is
 specification 1.9.1 (`part = "k210"`), 8 MiB of SRAM, a boot ROM modelled

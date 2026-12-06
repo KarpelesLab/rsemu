@@ -295,6 +295,7 @@ full = [
     "dev-optiga",
     "dev-tropic01",
     "dev-ds28c36",
+    "dev-st31",
     "dev-stm32-i2c",
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",
@@ -351,6 +352,7 @@ full = [
     "machine-stm32wb35",
     "machine-stm32l476",
     "machine-stm32c011",
+    "machine-st31h320",
     "machine-stm32f205",
     "machine-stm32l496",
     "dev-stm32-flash-h7",
@@ -2480,6 +2482,17 @@ dev-tropic01 = ["bus-spi", "dep:purecrypto"]
 # the generated key come from the board's `seed`.
 dev-ds28c36 = ["bus-i2c", "dev-medium", "dep:purecrypto"]
 
+# The STMicroelectronics ST31H320 secure microcontroller's blocks
+# (src/dev/st31/): `st31.core` (the SC000 core, `cpu.arm.v7m` with the vendor
+# boot-ROM and system-area entry points serviced in Rust, so no vendor image is
+# needed), the boot ROM and flash with its controller, the security controller
+# (resets, TRNG, address errors), three timers, the watchdog, CRC, AES, DES/3DES
+# (EDES), the NESCRYPT big-number coprocessor, the ISO 7816 IART on a uart link,
+# and the register files that only hold state. Written from hardware notes and
+# measurements on an ST31H320; docs/platforms/st31h320.md has the account. Needs
+# the ARMv6-M core and `bus-uart`, and pulls `purecrypto` for AES and DES.
+dev-st31 = ["cpu-arm-v6m", "bus-uart", "dep:purecrypto"]
+
 # The STM32 I2C peripheral, **v1** -- the F1/F2/F4/L1 block with
 # CR1/CR2/OAR1/DR/SR1/SR2/CCR, not the completely different F0/F3/F7/H7 one with
 # TIMINGR and ISR/ICR. Master mode: the event sequence of RM0090 25.3.3 with its
@@ -3721,6 +3734,13 @@ machine-stm32c011 = [
     # The ST system bootloader on I2C1, which a blank part boots into.
     "dev-stm32-sysboot",
 ]
+
+# The ST31H320 board (machines/st31h320.machine): the secure MCU on its own,
+# its CLK at 7.5 MHz and IO0 on the uart link `iso7816` for a host or a test to
+# drive, and the chip as a `template` (machines/st31h320-chip.machine) for a
+# board that carries it beside another chip. Boots with no vendor image: the
+# ROM and system area have stand-ins. Adds what `dev-st31` adds.
+machine-st31h320 = ["dev-st31"]
 
 # The STM32F205 board (machines/stm32f205.machine): an STM32F205RE -- the F4's
 # predecessor, a Cortex-M3 at up to 120 MHz with no FPU and no DSP extension,

@@ -777,6 +777,15 @@ fn nmi_rom() -> alloc::vec::Vec<u8> {
 
 /// Something plausible to bind to a media slot, so the catalog can be
 /// realized without a corpus.
+/// An ST31H320 user flash: erased up to the entry point, then `b .`.
+#[cfg(feature = "machine-st31h320")]
+static ST31_FLASH: [u8; 0x102] = {
+    let mut f = [0xff; 0x102];
+    f[0x100] = 0xfe;
+    f[0x101] = 0xe7;
+    f
+};
+
 fn fixture(machine: &str, slot: &str) -> &'static [u8] {
     match (machine, slot) {
         // Three machines take a slot called `cart` and they are not the
@@ -1054,6 +1063,14 @@ fn fixture(machine: &str, slot: &str) -> &'static [u8] {
         ],
         #[cfg(feature = "machine-rp2350a")]
         ("rp2350a", "firmware") => &[],
+        // The ST31H320's boot stand-in enters user flash at 0x100: an
+        // erased header, then `b .`. The ROM and the system area are
+        // optional, and an empty image is no image: both have stand-ins.
+        // `tests/st31h320_board.rs` has the programs that do something.
+        #[cfg(feature = "machine-st31h320")]
+        ("st31h320", "st31-flash") => &ST31_FLASH,
+        #[cfg(feature = "machine-st31h320")]
+        ("st31h320", "st31-rom" | "st31-sys") => &[],
         // The Hazard3 pair resets to 0x7dfc, the last word of the ROM's
         // RISC-V half. With no ROM that is a fetch of nothing, an
         // illegal instruction, and a trap to `mtvec` — more of the same —

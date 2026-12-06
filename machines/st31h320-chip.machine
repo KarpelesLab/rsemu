@@ -1,0 +1,187 @@
+# st31h320-chip — an STMicroelectronics ST31H320 secure microcontroller.
+#
+#   include "st31h320-chip.machine"  then  instance se = st31h320(...)
+#
+# A contact-only (ISO 7816) secure MCU: an Arm SecurCore SC000 (ARMv6-M) at
+# the ~27.5 MHz of its internal AutoRun oscillator, 10 KiB of RAM, 320 KiB of
+# flash, and the ST31 peripheral set less the contactless blocks. The board
+# gives it its supply, its CLK pin and its RST pin; IO0 is a byte-level UART
+# link a reader's USART sits on the other end of.
+#
+# Sources: clean-room hardware notes on the ST31 family (register map, reset
+# values) and what was measured on an ST31H320 with probe programs of our
+# own, which wins where the two disagree; for the blocks the notes call
+# "driver-owned", the user-readable part of the boot ROM, read as a
+# disassembly. docs/platforms/st31h320.md has the account. No emulator
+# source of any licence was consulted (ROADMAP.md §1).
+#
+# * **Boot.** The ROM vector table at 0 sends reset into the unreadable part
+#   of the boot ROM; `rom.hidden` holds only a `b .` there, and `st31.core`
+#   does the boot's work in Rust and enters user flash at 0x0010_0100
+#   (src/dev/st31/core.rs). After power-on the chip waits for RST high.
+# * **Bad addresses** reset the chip rather than fault the core: every block
+#   pulses `addr-err` into `sec`, and `sec.trap` sits under the whole map at
+#   priority -1 to catch everything nothing else decodes.
+# * **CLK_PARK** gates the CRC, NESCRYPT, AES, IART, EDES and code-signature
+#   blocks; a parked block's registers are bad addresses.
+# * **Not modelled:** the clock tree's effect on speed (the core runs at
+#   AutoRun whatever CLK_CTRL says), standby's power saving (it stops the
+#   clocks and nothing more), RAM parity and scrambling,
+#   flash encryption/EDC, the environmental sensors, the code signature's
+#   CRC, and the crypto engines' timing (they finish at once).
+#
+# Arguments:
+#
+#   rom (default "st31-rom?"): media slot with the readable boot ROM, 0x0-0x37FF;
+#     optional: without it a stand-in vector table (src/dev/st31/rom.rs)
+#   flash (default "st31-flash"): media slot with user flash, 0x0010_0000-0x0014_FFFF
+#   sys (default "st31-sys?"): media slot with the vendor area/system flash,
+#     0x0080_0000-0x0080_6FFF; optional: without it src/dev/st31/sysarea.rs
+#     stands in (traceability data and the flash services firmware calls)
+#   link (default "iso7816"): the uart link IO0 is on
+#   side (default "b"): which end of it
+#   ext-hz (default 7500000): the CLK pin's frequency
+#   cpu-hz (default 27500000): the AutoRun oscillator (measured 27.36-27.5 MHz)
+#   seed (default 1): TRNG and hidden-key seed
+
+template st31h320(rom = "st31-rom?", flash = "st31-flash", sys = "st31-sys?", link = "iso7816", side = "b", ext-hz = 7500000, cpu-hz = 27500000, seed = 1) {
+  osc autorun = cpu-hz Hz
+  osc extclk  = ext-hz Hz
+
+  object cpuclk "clock" { clock = autorun }
+  object clk    "clock" { clock = extclk }
+
+  space mem { width = 32 }
+
+  # SecurCore SC000 r0p0: CPUID 0x410CC300, VTOR, 8-region MPU, 2 priority
+  # bits, SYST_CALIB 0x8000_0000 (all observed).
+  # st31.core is cpu.arm.v7m with the stand-in vendor entry points (the
+  # hidden reset entry, the system-area service slots) serviced in Rust.
+  object cpu "st31.core" {
+    clock         = cpuclk
+    space         = mem
+    part          = "sc000"
+    priority-bits = 2
+    syst-calib    = 0x80000000
+  }
+
+  object rom      "st31.rom"      { image = rom }
+  object nvm      "st31.nvm"      { image = flash, sys-image = sys, seed = seed }
+  object sram     "ram"           { size = 10K }
+  object sec      "st31.sec"      { clock = cpuclk, seed = seed }
+  object tim1     "st31.timer"    { clock = cpuclk, cpu-hz = cpu-hz, ext-hz = ext-hz }
+  object tim2     "st31.timer"    { clock = cpuclk, cpu-hz = cpu-hz, ext-hz = ext-hz }
+  object tim3     "st31.timer"    { clock = cpuclk, cpu-hz = cpu-hz, ext-hz = ext-hz }
+  object wdt      "st31.wdt"      { clock = cpuclk }
+  object crc      "st31.crc"      { }
+  object nescrypt "st31.nescrypt" { }
+  object aes      "st31.aes"      { }
+  object edes     "st31.edes"     { seed = seed }
+  object iart     "st31.iart"     { clock = clk, link = link, side = side }
+  object clkgen   "st31.clk"      { }
+  object sysinfo  "st31.sysinfo"  { }
+  object stby     "st31.stby"     { }
+  object cs       "st31.cs"       { }
+
+  # -------------------------------------------------------------------
+  # The map (docs/platforms/st31h320.md, "Memory map")
+  # -------------------------------------------------------------------
+  map mem 0x00000000 size 0x100000000 = sec.trap { priority = -1 }
+  map mem 0x00000000 size 0x3800  = rom.rom
+  map mem 0x00003800 size 0xfc800 = rom.hidden
+  map mem 0x00100000 size 320K    = nvm.flash
+  map mem 0x00800000 size 0x7000  = nvm.sys
+  map mem 0x00807000 size 0xf80   = nvm.protected
+  map mem 0x00807f80 size 0x80    = nvm.otp
+  map mem 0x20000000 size 10K     = sram
+  map mem 0x30000000 size 0x1c    = cs
+  map mem 0x40001400 size 0x4     = nvm.faux
+  map mem 0x40002000 size 0x20    = tim1
+  map mem 0x40002080 size 0x20    = tim2
+  map mem 0x40002100 size 0x20    = tim3
+  map mem 0x40002180 size 0x38    = sec
+  map mem 0x40002200 size 0x10    = crc
+  map mem 0x40002300 size 0x28    = nescrypt
+  map mem 0x40002380 size 0x1c    = aes
+  map mem 0x40002400 size 0x1c    = nvm
+  map mem 0x40002500 size 0x38    = iart
+  map mem 0x40002600 size 0x34    = edes
+  map mem 0x40002780 size 0x8     = stby
+  map mem 0x40002880 size 0x14    = sysinfo
+  map mem 0x40002b00 size 0x14    = wdt
+  map mem 0x40005580 size 0x28    = clkgen
+  map mem 0x41000000 size 0x800   = nescrypt.ram
+  map mem 0x4100c000 size 260     = iart.ram
+
+  # -------------------------------------------------------------------
+  # Interrupts (docs/platforms/st31h320.md, "Core and interrupts"); IRQ 1, 2 (RF) absent
+  # -------------------------------------------------------------------
+  wire sec.irq      -> cpu.irq0
+  wire iart.irq     -> cpu.irq3
+  wire tim1.irq     -> cpu.irq5
+  wire tim2.irq     -> cpu.irq6
+  wire tim3.irq     -> cpu.irq7
+  wire nescrypt.irq -> cpu.irq8
+  wire sec.nmi      -> cpu.nmi
+  wire aes.event      -> cpu.rxev
+  wire edes.event     -> cpu.rxev
+  wire nescrypt.event -> cpu.rxev
+
+  # Standby (docs/platforms/st31h320.md, "Power, reset and standby"): WFE with SLEEPDEEP
+  # stops every clock, and a character starting on IO wakes the chip.
+  wire cpu.sleepdeep -> tim1.standby
+  wire cpu.sleepdeep -> tim2.standby
+  wire cpu.sleepdeep -> tim3.standby
+  wire cpu.sleepdeep -> wdt.standby
+  wire iart.wake     -> cpu.rxev
+  wire iart.wake     -> stby.iart-wake
+
+  # -------------------------------------------------------------------
+  # Resets: sec is the controller
+  # -------------------------------------------------------------------
+  wire sec.chip-rst  -> cpu.hold
+  wire sec.cpu-reset -> cpu.reset
+  wire sec.chip-rst -> tim1.rst
+  wire sec.chip-rst -> tim2.rst
+  wire sec.chip-rst -> tim3.rst
+  wire sec.chip-rst -> wdt.rst
+  wire sec.chip-rst -> crc.rst
+  wire sec.chip-rst -> nescrypt.rst
+  wire sec.chip-rst -> aes.rst
+  wire sec.chip-rst -> edes.rst
+  wire sec.chip-rst -> iart.rst
+  wire sec.chip-rst -> nvm.rst
+  wire sec.chip-rst -> clkgen.rst
+  wire sec.chip-rst -> sysinfo.rst
+  wire sec.chip-rst -> stby.rst
+  wire sec.chip-rst -> cs.rst
+  wire rom.addr-err -> sec.addr-err
+  wire nvm.addr-err -> sec.addr-err
+  wire tim1.addr-err -> sec.addr-err
+  wire tim2.addr-err -> sec.addr-err
+  wire tim3.addr-err -> sec.addr-err
+  wire wdt.addr-err -> sec.addr-err
+  wire crc.addr-err -> sec.addr-err
+  wire nescrypt.addr-err -> sec.addr-err
+  wire aes.addr-err -> sec.addr-err
+  wire edes.addr-err -> sec.addr-err
+  wire iart.addr-err -> sec.addr-err
+  wire clkgen.addr-err -> sec.addr-err
+  wire sysinfo.addr-err -> sec.addr-err
+  wire stby.addr-err -> sec.addr-err
+  wire cs.addr-err -> sec.addr-err
+  wire wdt.wdg-err -> sec.wdg-err
+  wire nvm.nvm-err -> sec.nvm-err
+  wire sec.step    -> wdt.step
+  wire sec.io-en   -> iart.io-en
+
+  # -------------------------------------------------------------------
+  # CLK_PARK (docs/platforms/st31h320.md, "Clocks")
+  # -------------------------------------------------------------------
+  wire clkgen.park4  -> crc.park
+  wire clkgen.park6  -> nescrypt.park
+  wire clkgen.park7  -> aes.park
+  wire clkgen.park10 -> iart.park
+  wire clkgen.park12 -> edes.park
+  wire clkgen.park31 -> cs.park
+}

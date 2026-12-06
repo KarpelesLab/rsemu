@@ -85,13 +85,17 @@ impl crate::machine::IncludeLoader for ShippedIncludes {
         _from: &str,
     ) -> core::result::Result<crate::machine::sources::Included, String> {
         let file = path.strip_prefix("machines/").unwrap_or(path);
-        let found = file
-            .strip_suffix(".machine")
-            .and_then(|stem| machines().into_iter().find(|m| m.name == stem));
+        let found = file.strip_suffix(".machine").and_then(|stem| {
+            machines()
+                .into_iter()
+                .map(|m| (m.name, m.source))
+                .chain(templates())
+                .find(|(name, _)| *name == stem)
+        });
         match found {
-            Some(entry) => Ok(crate::machine::sources::Included {
-                name: alloc::format!("{}.machine", entry.name),
-                text: String::from(entry.source),
+            Some((name, source)) => Ok(crate::machine::sources::Included {
+                name: alloc::format!("{name}.machine"),
+                text: String::from(source),
             }),
             None => {
                 let mut names = String::new();
@@ -832,6 +836,20 @@ pub static STM32C011: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32c011.machine"),
 };
 
+/// An ST31H320 secure microcontroller on its own: IO0 on the uart link
+/// `iso7816`, which a host opens. Only `st31-flash`, the user flash, is
+/// required; the boot ROM (`st31-rom`) and the system area (`st31-sys`) have
+/// stand-ins.
+#[cfg(feature = "machine-st31h320")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-st31h320")))]
+pub static ST31H320: CatalogEntry = CatalogEntry {
+    name: "st31h320",
+    summary: "ST31H320: SC000 secure MCU at 27.5 MHz, 320 KiB flash, 10 KiB RAM, ISO 7816 IO0, \
+              AES, DES, NESCRYPT",
+    media: &["st31-flash", "st31-rom", "st31-sys"],
+    source: include_str!("../../machines/st31h320.machine"),
+};
+
 /// An STM32F205RE: the F4's predecessor, a Cortex-M3 with no FPU that boots on
 /// the 16 MHz HSI through the alias at zero, with USART2 as the console, USB
 /// OTG FS as a device and SPI1 free for an OLED. The `firmware` slot takes the
@@ -1424,6 +1442,24 @@ pub static ARM64_VIRT_SMP: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/arm64-virt-smp.machine"),
 };
 
+/// The chip templates this build ships, as `(stem, text)`: descriptions that
+/// hold only a `template`, for a board to `include` and instantiate.
+///
+/// They are not [`machines`] — there is nothing in one to run — but
+/// [`ShippedIncludes`] finds them, so a catalog board can be the chip plus
+/// its surroundings without a copy of the chip in its own file.
+#[allow(unused_mut, clippy::vec_init_then_push)]
+#[must_use]
+pub fn templates() -> Vec<(&'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+    #[cfg(feature = "machine-st31h320")]
+    out.push((
+        "st31h320-chip",
+        include_str!("../../machines/st31h320-chip.machine"),
+    ));
+    out
+}
+
 /// Every machine this build can realize, in catalog order.
 // One `#[cfg]`-gated push per shipped machine, which is what the lint is
 // complaining about: a `vec![]` literal cannot carry an attribute on one of its
@@ -1547,6 +1583,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32L476);
     #[cfg(feature = "machine-stm32c011")]
     out.push(&STM32C011);
+    #[cfg(feature = "machine-st31h320")]
+    out.push(&ST31H320);
     #[cfg(feature = "machine-stm32f205")]
     out.push(&STM32F205);
     #[cfg(feature = "machine-stm32l496")]
@@ -1785,6 +1823,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::tropic::register(&mut reg)?;
     #[cfg(feature = "dev-ds28c36")]
     crate::dev::ds28c36::register(&mut reg)?;
+    #[cfg(feature = "dev-st31")]
+    crate::dev::st31::register(&mut reg)?;
     #[cfg(feature = "dev-apple1")]
     crate::dev::apple1::register(&mut reg)?;
     #[cfg(feature = "dev-amiga")]
@@ -2047,6 +2087,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::tropic::bind(&mut b)?;
     #[cfg(feature = "dev-ds28c36")]
     crate::dev::ds28c36::bind(&mut b)?;
+    #[cfg(feature = "dev-st31")]
+    crate::dev::st31::bind(&mut b)?;
     #[cfg(feature = "dev-apple1")]
     crate::dev::apple1::bind(&mut b)?;
     #[cfg(feature = "dev-amiga")]
@@ -2308,6 +2350,10 @@ pub fn classes() -> ClassTable {
     }
     #[cfg(feature = "dev-ds28c36")]
     table.insert(crate::dev::ds28c36::schema());
+    #[cfg(feature = "dev-st31")]
+    for schema in crate::dev::st31::schemas() {
+        table.insert(schema);
+    }
     #[cfg(feature = "dev-amiga")]
     for schema in crate::dev::amiga::schemas() {
         table.insert(schema);

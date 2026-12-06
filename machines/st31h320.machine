@@ -1,0 +1,19 @@
+# st31h320 — an ST31H320 on its own: power, a CLK, and IO0 on a uart link.
+#
+#   rsemu run st31h320 --media st31-flash=flash.bin
+#   rsemu run st31h320 --media st31-flash=flash.bin --media st31-rom=rom.bin --media st31-sys=sys.bin
+#
+# The chip as a board of its own, for driving its ISO 7816 line from a test
+# or a host tool: IO0 is end `b` of the uart link `iso7816`, and nothing is
+# on end `a` unless the embedder opens it. RST is not wired, so it reads
+# high and the chip boots at power-on. The chip itself is
+# st31h320-chip.machine.
+
+include "st31h320-chip.machine"
+
+machine "st31h320" {
+  param ext-hz = 7500000   # the CLK pin (7.5 MHz on the measured unit)
+  param seed = 1           # TRNG and hidden-key seed
+
+  instance se = st31h320(ext-hz = ext-hz, seed = seed)
+}
