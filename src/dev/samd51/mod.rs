@@ -14,7 +14,7 @@
 //! | [`aes`] | `samd51.aes` | the AES engine: AES-128/192/256 in ECB, CBC, OFB, CFB, CTR, CCM and GCM, with DMA requests |
 //! | [`clocks`] | `samd51.clocks` | OSCCTRL, OSC32KCTRL, GCLK and MCLK: oscillators, DFLL48M, DPLLs, generators, channels, `CLK_CPU`, and the clock domains they re-rate |
 //! | [`cmcc`] | `samd51.cmcc` | the cache controller's registers |
-//! | [`dmac`] | `samd51.dmac` | the DMAC: 32 channels of linked descriptors, software and peripheral triggers, block/burst/transaction actions |
+//! | [`dmac`] | `samd51.dmac` | the DMAC: 32 channels of linked descriptors, software and peripheral triggers, block/burst/transaction actions, the CRC engine |
 //! | [`dsu`] | `samd51.dsu` | the device service unit: DID, CRC32, the debug channels, the CoreSight ROM table |
 //! | [`eic`] | `samd51.eic` | the external interrupt controller: sixteen lines and the NMI, edge or level, fed by the PORT |
 //! | [`evsys`] | `samd51.evsys` | the event system: 32 channels routing generator events to users, asynchronous or edge-detected, and software events |
@@ -30,8 +30,8 @@
 //! | [`sdhc`] | `samd51.sdhc` | the SD/MMC host controller: SD Host Controller 3.00 registers, PIO, SDMA and ADMA2, driving a `sd.card` |
 //! | [`sercom`] | `samd51.sercom` | SERCOM0–5: a USART on a character port, an SPI master or an I²C master, with DMA requests |
 //! | [`supc`] | `samd51.supc` | the supply controller: BOD33, regulator and references, always ready |
-//! | [`tc`] | `samd51.tc` | TC0–TC7: 8/16/32-bit counters on a generic clock, prescaler, compare match, overflow, one-shot, double buffering, waveforms, capture, events |
-//! | [`tcc`] | `samd51.tcc` | TCC0–TCC4: single- and dual-slope waveforms with the output matrix, dead time, swap and pattern stages, capture, events, non-recoverable faults |
+//! | [`tc`] | `samd51.tc` | TC0–TC7: 8/16/32-bit counters on a generic clock, prescaler, compare match, overflow, one-shot, double buffering, waveforms, capture, events, DMA requests |
+//! | [`tcc`] | `samd51.tcc` | TCC0–TCC4: single- and dual-slope waveforms, ramps and dithering, with the output matrix, dead time, swap and pattern stages, capture, events, recoverable and non-recoverable faults, DMA requests |
 //! | [`trng`] | `samd51.trng` | the TRNG: a seeded word every 84 APB cycles |
 //! | [`usb`] | `samd51.usb` | the USB controller in device mode: eight endpoints, descriptors in SRAM, full speed, on a USB bus |
 //! | [`wdt`] | `samd51.wdt` | the watchdog: normal and window modes, early warning, the reset output |

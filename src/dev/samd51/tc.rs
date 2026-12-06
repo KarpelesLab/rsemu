@@ -80,8 +80,20 @@
 //!
 //! The 32-bit mode (`COUNT32`) counts 32 bits in this instance, but the
 //! odd-numbered partner it borrows on the part is not told it is a client.
-//! Capture from the pins (`COPENx`), the overflow value `STAMP` captures,
-//! and the DMA requests are not modelled.
+//! Capture from the pins (`COPENx`) and the overflow value `STAMP` captures
+//! are not modelled.
+//!
+//! # DMA requests (§48.6.4)
+//!
+//! `dma-ovf`, `dma-mc0` and `dma-mc1` are `TCn_DMAC_ID_OVF` and `_MCx`. The
+//! overflow request is set at each overflow or underflow (a retrigger, which
+//! the data sheet counts as an update condition too, raises none here) and a
+//! match request at each compare match or capture; each is
+//! "cleared by hardware on DMA acknowledge", so each is a pulse here, which
+//! the DMAC latches until an action on that trigger takes it. A capture
+//! channel's request is cleared when `CCx` is read on the part — the read the
+//! DMA transfer itself makes — so the pulse serves it too. Like the event
+//! outputs, a request is scheduled only while its output is wired.
 //!
 //! Sources: the DS section above; offsets and reset values from the SAMD51
 //! DFP's `component/tc.h` (Apache-2.0, © Microchip Technology Inc.). No
@@ -142,10 +154,12 @@ const WAVE_MFRQ: u32 = 1;
 const WAVE_NPWM: u32 = 2;
 
 /// The outputs besides `irq`, by line.
-const OUTPUTS: [&str; 5] = ["ev-ovf", "ev-mc0", "ev-mc1", "wo0", "wo1"];
+const OUTPUTS: [&str; 8] = ["ev-ovf", "ev-mc0", "ev-mc1", "wo0", "wo1", "dma-ovf", "dma-mc0", "dma-mc1"];
 const L_EV_OVF: u32 = 0;
 const L_EV_MC0: u32 = 1;
 const L_WO0: u32 = 3;
+const L_DMA_OVF: u32 = 5;
+const L_DMA_MC0: u32 = 6;
 /// The listened-to lines that make a waveform edge an event.
 const LISTEN_WO: u32 = 0b11 << L_WO0;
 
@@ -385,8 +399,14 @@ impl State {
         if self.evctrl & OVFEO != 0 && listen >> L_EV_OVF & 1 != 0 {
             w |= OVF;
         }
+        if listen >> L_DMA_OVF & 1 != 0 {
+            w |= OVF;
+        }
         for i in 0..2 {
             if self.evctrl & (MCEO0 << i) != 0 && listen >> (L_EV_MC0 + i as u32) & 1 != 0 {
+                w |= MC0 << i;
+            }
+            if listen >> (L_DMA_MC0 + i as u32) & 1 != 0 {
                 w |= MC0 << i;
             }
         }
@@ -592,7 +612,18 @@ impl Tc {
                 ctx.pulse(L_EV_MC0 + i);
             }
         }
+        // The DMA requests (§48.6.4): set at the update condition and at
+        // each match or capture, cleared by the DMAC's acknowledge — a pulse
+        // the DMAC latches until an action takes it.
         let listen = self.listen();
+        if ev & OVF != 0 && listen >> L_DMA_OVF & 1 != 0 {
+            ctx.pulse(L_DMA_OVF);
+        }
+        for i in 0..2 {
+            if ev & (MC0 << i) != 0 && listen >> (L_DMA_MC0 + i) & 1 != 0 {
+                ctx.pulse(L_DMA_MC0 + i);
+            }
+        }
         for x in 0..2 {
             if listen >> (L_WO0 + x) & 1 != 0 {
                 ctx.drive(L_WO0 + x, Level::from_bool(s.wo(x as usize)));
@@ -773,7 +804,7 @@ impl Peripheral for Tc {
             .filter(|&l| ctx.connected(l))
             .fold(0, |m, l| m | 1 << l);
         self.listen.store(listen, Ordering::Relaxed);
-        for line in L_EV_OVF..L_WO0 {
+        for line in (L_EV_OVF..L_WO0).chain(L_DMA_OVF..L_DMA_MC0 + 2) {
             ctx.drive(line, Level::Low);
         }
         let s = self.state.lock();
@@ -900,6 +931,8 @@ glue!(
         .port("ev-ovf", PortDir::Out)
         .port_bank(alloc::string::String::from("ev-mc"), PortDir::Out, 2)
         .port_bank(alloc::string::String::from("wo"), PortDir::Out, 2)
+        .port("dma-ovf", PortDir::Out)
+        .port_bank(alloc::string::String::from("dma-mc"), PortDir::Out, 2)
         .port("evu", PortDir::In)
 );
 

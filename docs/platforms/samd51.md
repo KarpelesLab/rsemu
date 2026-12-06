@@ -119,10 +119,10 @@ nothing listens to is advanced as lazily as before.
 | EIC | `samd51.eic` | sixteen lines and the NMI, edge or level, immediate (no filter or debounce latency); event outputs |
 | EVSYS | `samd51.evsys` | 32 channels routing generators to users: asynchronous, or edge-detected with `EVD`; software events |
 | SERCOM0–5 | `samd51.sercom` | USART on a character port (timed by `BAUD`), SPI master, I²C master (smart mode), DMA requests |
-| TC0–TC5 | `samd51.tc` | 8/16/32-bit counters, prescaler, compares, overflow, one-shot, buffers, the four waveforms on `WO[0..1]`, capture, event inputs and outputs |
-| TCC0–TCC4 | `samd51.tcc` | 24 or 16 bits; single- and dual-slope waveforms, polarity, output matrix, dead time, swap, pattern, `DRVCTRL`, circular buffers, capture, event inputs and outputs, non-recoverable faults |
+| TC0–TC5 | `samd51.tc` | 8/16/32-bit counters, prescaler, compares, overflow, one-shot, buffers, the four waveforms on `WO[0..1]`, capture, event inputs and outputs, overflow and match DMA requests |
+| TCC0–TCC4 | `samd51.tcc` | 24 or 16 bits; single- and dual-slope waveforms (`CCx[MSB]` ramp selection), `RAMP2`/`RAMP2A`/`RAMP2C`, dithering, polarity, output matrix, dead time, swap, pattern, `DRVCTRL`, circular buffers, capture, event inputs and outputs, recoverable faults (keep, restart, halts, qualification, blanking, capture actions) and non-recoverable ones, overflow and match DMA requests with `DMAOS` |
 | RTC | `samd51.rtc` | 32/16-bit counters with compares, clock/calendar with alarms, periodic flags, backup registers, event outputs |
-| DMAC | `samd51.dmac` | 32 channels, linked descriptors in SRAM, software and peripheral triggers, block/burst/transaction actions; an action completes at once, a software trigger inside its write and a peripheral request one CPU clock after it rises; event inputs on channels 0–7 and outputs on 0–3; no CRC engine |
+| DMAC | `samd51.dmac` | 32 channels, linked descriptors in SRAM, software and peripheral triggers, block/burst/transaction actions; an action completes at once, a software trigger inside its write and a peripheral request one CPU clock after it rises; event inputs on channels 0–7 and outputs on 0–3; a request a peripheral pulses is latched until an action takes it; the CRC engine: CRC-16 and CRC-32 from `CRCDATAIN` or a channel, memory CRC generation and monitoring |
 | USB | `samd51.usb` | device mode at full speed on a USB bus: endpoint descriptors in SRAM, SETUP/IN/OUT, multi-packet, stalls, reset, SOF |
 | ADC0, ADC1 | `samd51.adc` | conversions of millivolt levels (`ain-mv`, the supplies, the bandgap and sensors as properties), 8/10/12 bits, single-ended and differential, averaging and oversampling, offset/gain correction, the window monitor, free-running, DMA requests and DMA sequencing, start/flush event inputs; no host–client pairing |
 | AES | `samd51.aes` | AES-128/192/256 in ECB, CBC, OFB, CFB (8 to 128-bit segments), CTR (16-bit counter), CCM (CTR or CBC-MAC with `LOD`) and GCM (hash key, GHASH, `GFMUL`, `EOM` and `CIPLEN`), `XORKEY`, the two DMA requests |
@@ -189,13 +189,12 @@ reset the PAC protects the DSU, as `STATUSB`'s reset value says.
 * The DAC, AC, FREQM, PDEC, CCL, I2S and PCC are read-as-zero placeholders.
 * SDHC0 has no e.MMC boot operation, SDIO card interrupt or suspend/resume
   command handling; the QSPI's DDR reads take the same (zero) time as SDR.
-* The DMAC's CRC engine, as the table says.
 * Of the event system's generators and users, those of blocks that are
   placeholders (the DAC, AC, PDEC, CCL, the CM4 trace) are not wired;
   neither are the TRNG's `READY` or the RTC's tamper input. The TCC's
-  recoverable faults, dithering, ramps and host/client mode, the TC's and
-  TCC's DMA requests and capture from pins, and the latency of an event
-  crossing clock domains are not modelled.
+  host/client mode and fault input filters (`FILTERVAL`), the circular
+  buffers' moved DMA request timing, capture from pins, and the latency of an
+  event crossing clock domains are not modelled.
 * `CTRLB.DETACH` and `DADD` are the only USB signalling beyond
   transactions: no suspend, resume, remote wakeup or LPM.
 
@@ -238,6 +237,10 @@ counted by TC0 through an asynchronous channel; TC1's millisecond overflow,
 edge-detected on a resynchronised channel, toggling PA16 by the PORT's
 event action; TCC2's 25% single-slope PWM read back on PA14; and a snapshot
 restoring the routing.
+
+`tests/samd51_timers.rs` has TC0's overflow request move one word a
+21.3 ms period through the DMAC, and TCC0's, under `CTRLA.DMAOS`, let a
+single request through for one `CMD = DMAOS`.
 
 Each runs under the interpreter, and under `engine = "jit"` and
 `"jit-host"` with `RSEMU_V7M_ENGINE` set (`--features

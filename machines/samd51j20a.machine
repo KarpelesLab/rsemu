@@ -405,6 +405,49 @@ machine "samd51j20a" {
   wire adc1.dma-resrdy -> dmac.trig70
   wire adc1.dma-seq    -> dmac.trig71
 
+  # The TC and TCC overflow and match requests (`TCn_DMAC_ID_OVF`, `_MCx`;
+  # `TCCn_DMAC_ID_OVF`, `_MCx`): pulses the DMAC latches until it acts.
+  wire tc0.dma-ovf  -> dmac.trig44
+  wire tc0.dma-mc0  -> dmac.trig45
+  wire tc0.dma-mc1  -> dmac.trig46
+  wire tc1.dma-ovf  -> dmac.trig47
+  wire tc1.dma-mc0  -> dmac.trig48
+  wire tc1.dma-mc1  -> dmac.trig49
+  wire tc2.dma-ovf  -> dmac.trig50
+  wire tc2.dma-mc0  -> dmac.trig51
+  wire tc2.dma-mc1  -> dmac.trig52
+  wire tc3.dma-ovf  -> dmac.trig53
+  wire tc3.dma-mc0  -> dmac.trig54
+  wire tc3.dma-mc1  -> dmac.trig55
+  wire tc4.dma-ovf  -> dmac.trig56
+  wire tc4.dma-mc0  -> dmac.trig57
+  wire tc4.dma-mc1  -> dmac.trig58
+  wire tc5.dma-ovf  -> dmac.trig59
+  wire tc5.dma-mc0  -> dmac.trig60
+  wire tc5.dma-mc1  -> dmac.trig61
+  wire tcc0.dma-ovf -> dmac.trig22
+  wire tcc0.dma-mc0 -> dmac.trig23
+  wire tcc0.dma-mc1 -> dmac.trig24
+  wire tcc0.dma-mc2 -> dmac.trig25
+  wire tcc0.dma-mc3 -> dmac.trig26
+  wire tcc0.dma-mc4 -> dmac.trig27
+  wire tcc0.dma-mc5 -> dmac.trig28
+  wire tcc1.dma-ovf -> dmac.trig29
+  wire tcc1.dma-mc0 -> dmac.trig30
+  wire tcc1.dma-mc1 -> dmac.trig31
+  wire tcc1.dma-mc2 -> dmac.trig32
+  wire tcc1.dma-mc3 -> dmac.trig33
+  wire tcc2.dma-ovf -> dmac.trig34
+  wire tcc2.dma-mc0 -> dmac.trig35
+  wire tcc2.dma-mc1 -> dmac.trig36
+  wire tcc2.dma-mc2 -> dmac.trig37
+  wire tcc3.dma-ovf -> dmac.trig38
+  wire tcc3.dma-mc0 -> dmac.trig39
+  wire tcc3.dma-mc1 -> dmac.trig40
+  wire tcc4.dma-ovf -> dmac.trig41
+  wire tcc4.dma-mc0 -> dmac.trig42
+  wire tcc4.dma-mc1 -> dmac.trig43
+
   # The RTC follows OSC32KCTRL's choice of a 1.024 kHz source; the DSU's
   # STATUSB.PROT follows the NVMCTRL's security bit.
   wire clocks.rtc1k     -> rtc.osc1k
