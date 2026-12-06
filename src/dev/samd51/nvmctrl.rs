@@ -15,7 +15,7 @@
 //!
 //! # The arrays
 //!
-//! The device publishes two regions besides its registers: `flash`, the
+//! The device publishes three regions besides its registers: `flash`, the
 //! main array (1 MiB on a J20A, mapped at zero), and `aux`, the 32 KiB
 //! auxiliary space at `0x00800000` (§25.6.2): the calibration page (CB) at
 //! `+0x0000` with the software calibration area at `+0x80` (§9.5), the
@@ -24,7 +24,7 @@
 //! `0x008061fc`, `0x00806010`, `0x00806014`, `0x00806018`). Each region is a
 //! RAM store that answers reads and fetches, overlapped by a write-only
 //! handler that applies the controller's rules — the shape `nrf.nvmc` and
-//! `st.flash` use.
+//! `st.flash` use. The third, `seeprom`, is the SmartEEPROM window (below).
 //!
 //! # Programming (§25.6.6)
 //!
@@ -61,9 +61,63 @@
 //!   the machine.
 //!
 //! Every command completes at once: `READY` never falls, and `DONE` is set
-//! by each command, including the automatic writes. The SmartEEPROM
-//! commands complete and do nothing; the SmartEEPROM itself and the ECC are
-//! not modelled.
+//! by each command, including the automatic writes. The ECC is not
+//! modelled: no error is ever corrected or logged.
+//!
+//! # The SmartEEPROM (§25.6.8)
+//!
+//! `seeprom` is the 128 KiB `SEEPROM` window (`0x44000000` on the part): the
+//! virtual EEPROM's data at zero, as big as Table 25-6 makes `SBLK` and
+//! `PSZ`, and the 20-byte register area at `0x10000`. Both fields come from
+//! the user row's second word (bits 3:0 and 6:4, Table 9-2) at start-up and
+//! read back in `SEESTAT`; an `SBLK` of zero, or above ten, configures none.
+//! An access past the data, or past the register area, is a bus fault
+//! ("throws an hardfault exception", §25.6.8.4).
+//!
+//! The data lives in the two sectors (SEES) of `SBLK` blocks each at the
+//! end of the main array (`PARAM.NVMP × 512 − 2 × SBLK × 8192`, §25.6.2 —
+//! the end of whichever bank is on top, which is the end of the array
+//! either way). **The format in them is this model's own**: the DS describes
+//! the algorithm (virtual pages mapped onto SEEPs by an index, a fresh SEEP
+//! whenever a page needs a bit set again) but not the bytes, so here the
+//! active sector holds the virtual data **flat**, byte *n* at offset *n*,
+//! and erased bytes read as `0xff`. The data therefore persists with the
+//! flash image, and a firmware that reads the raw sectors directly (which
+//! the part forbids) sees something else than on silicon. What is kept of
+//! the algorithm is its accounting, because that is what firmware can see:
+//!
+//! * a write that only clears bits of a virtual page with a SEEP stays in
+//!   place; any other change takes a new SEEP, of Table 25-7's half (the
+//!   wear-levelling factor is "two times the maximum SEEP number");
+//! * when the sector's SEEPs are used up it is **reallocated** — the other
+//!   sector erased, the data copied over, `ASEES` swapped (§25.6.8.7) —
+//!   unless `SEECFG.APRDIS`, which raises `SEESFULL` instead; then a change
+//!   finding no SEEP is lost with `SEESOVF` until `SEERALOC`;
+//! * `SEECFG.WMODE` buffered holds one NVM page's worth of changes in the
+//!   page buffer (`SEESTAT.LOAD`) until a store to another page or
+//!   `SEEFLUSH`; a reset or a `SEERALOC` loses it, as the DS warns.
+//!   `SEEWRC` is raised by every completed store.
+//!
+//! `ASEES0`/`ASEES1` set the active-sector fuse and `LSEE`/`USEE` the data
+//! lock (`SEESTAT.LOCK`), both non-volatile across resets; `LSEER`/`USEER`
+//! the volatile register-area lock (`RLOCK`). A store to locked data is
+//! discarded with a bus fault, as is one to the register area under either
+//! lock. The register area's contents are not described by the DS: it reads
+//! zero and keeps nothing. A flash image carries the sectors but not the
+//! `ASEES` fuse, so at power-on it is recovered from them: sector 1 if it
+//! holds data and sector 0 is erased, which is what a reallocation into
+//! sector 1 leaves (the vacated sector is erased at once here, where the
+//! part waits for the next reallocation). Which pages hold a SEEP is
+//! likewise rebuilt from the active sector at start-up.
+//!
+//! A command whose `ADDR` lands in the sectors is discarded with `ADDRE`,
+//! and a store to them through the main array is a bus fault (§25.6.2). A
+//! *load* there is not refused: the array is a plain store so that code
+//! fetches stay fast, and refusing loads would mean remapping it whenever
+//! the user row changes. `BUSY` never rises. `BKSWRST` keeps the sectors at
+//! the end of the array. A debugger's read of buffered data flushes nothing
+//! (the part's does, §25.5.5) and a debugger's store writes the sector
+//! directly.
 //!
 //! # Start-up from the user row
 //!
@@ -92,7 +146,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::core::device::{DeviceClass, MachineReset, PropertySpec, RealizeCtx, ResetKind};
-use crate::core::error::{Error, Result};
+use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
 use crate::core::space::{
@@ -105,7 +159,7 @@ use crate::dev::samd51::periph::{self, Block, Ctx, Ints, Peripheral, merge};
 use crate::machine::validate::{PortDir, PropSchema};
 
 const CLASS_NAME: &str = "samd51.nvmctrl";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// A page.
 pub const PAGE: u64 = 512;
@@ -137,12 +191,23 @@ const CELCK: u32 = 0x18;
 const CEULCK: u32 = 0x19;
 const SBPDIS: u32 = 0x1a;
 const CBPDIS: u32 = 0x1b;
+const ASEES0: u32 = 0x30;
+const ASEES1: u32 = 0x31;
+const SEERALOC: u32 = 0x32;
+const SEEFLUSH: u32 = 0x33;
+const LSEE: u32 = 0x34;
+const USEE: u32 = 0x35;
+const LSEER: u32 = 0x36;
+const USEER: u32 = 0x37;
 
 // INTFLAG.
 const DONE: u32 = 1 << 0;
 const ADDRE: u32 = 1 << 1;
 const PROGE: u32 = 1 << 2;
 const LOCKE: u32 = 1 << 3;
+const SEESFULL: u32 = 1 << 8;
+const SEESOVF: u32 = 1 << 9;
+const SEEWRC: u32 = 1 << 10;
 const INT_MASK: u32 = 0x07ff;
 
 // STATUS.
@@ -171,6 +236,51 @@ const SW0_DEFAULT: [u32; 2] = [
     0xffff_e000 | 6 << 10 | 0x19 << 5 | 0x09,
 ];
 
+/// The SmartEEPROM window's size (`SEEPROM_SIZE`): the data area at zero
+/// and the register area at [`SEE_REGS`].
+pub const SEE_WINDOW: u64 = 0x2_0000;
+/// Where the SmartEEPROM register area starts in the window (§25.6.8.2).
+pub const SEE_REGS: u64 = 0x1_0000;
+/// The register area's size: "20B" (§25.6.8.2).
+const SEE_REGS_BYTES: u64 = 20;
+/// The most virtual pages a SmartEEPROM has (§25.6.8.3).
+const SEE_MAX_PAGES: usize = 128;
+
+/// Table 25-6: the virtual size in bytes, by `SBLK` (row) and `PSZ`
+/// (column, 4 to 512 bytes).
+const SEE_VIRTUAL: [[u32; 8]; 11] = [
+    [0; 8],
+    [512, 1024, 2048, 4096, 4096, 4096, 4096, 4096],
+    [512, 1024, 2048, 4096, 8192, 8192, 8192, 8192],
+    [512, 1024, 2048, 4096, 8192, 16384, 16384, 16384],
+    [512, 1024, 2048, 4096, 8192, 16384, 16384, 16384],
+    [512, 1024, 2048, 4096, 8192, 16384, 32768, 32768],
+    [512, 1024, 2048, 4096, 8192, 16384, 32768, 32768],
+    [512, 1024, 2048, 4096, 8192, 16384, 32768, 32768],
+    [512, 1024, 2048, 4096, 8192, 16384, 32768, 32768],
+    [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536],
+    [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536],
+];
+
+/// Table 25-7 halved: the SmartEEPROM pages (SEEP) one sector holds, by
+/// `SBLK` and `PSZ`. The table gives the wear-levelling factor, "two times
+/// the maximum SEEP number" (§25.6.8.5); Table 25-8's free pages after a
+/// reallocation are exactly this less the virtual pages, which is the check
+/// that the halving reads it right.
+const SEE_SEEP: [[u32; 8]; 11] = [
+    [0; 8],
+    [144, 144, 144, 144, 95, 47, 23, 11],
+    [144, 144, 144, 144, 144, 111, 55, 27],
+    [144, 144, 144, 144, 144, 144, 87, 43],
+    [144, 144, 144, 144, 144, 144, 119, 59],
+    [144, 144, 144, 144, 144, 144, 119, 75],
+    [144, 144, 144, 144, 144, 144, 119, 91],
+    [144, 144, 144, 144, 144, 144, 119, 107],
+    [144, 144, 144, 144, 144, 144, 119, 123],
+    [144, 144, 144, 144, 144, 144, 144, 139],
+    [144, 144, 144, 144, 144, 144, 144, 144],
+];
+
 /// Where the serial number's four words are, within the auxiliary space.
 pub const SERIAL: [u64; 4] = [0x61fc, 0x6010, 0x6014, 0x6018];
 
@@ -191,6 +301,78 @@ struct State {
     ssb: bool,
     secured: bool,
     celck: bool,
+    see: See,
+}
+
+/// The SmartEEPROM's state beside the flash it keeps its data in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct See {
+    /// `SEESTAT.SBLK` and `SEESTAT.PSZ`, loaded from the user row at start-up.
+    sblk: u32,
+    psz: u32,
+    /// The active sector (`SEESTAT.ASEES`) and the data lock
+    /// (`SEESTAT.LOCK`): fuses, kept through every reset.
+    asees: bool,
+    lock: bool,
+    /// `SEESTAT.RLOCK`: volatile.
+    rlock: bool,
+    /// The NVM page (of the data area) the page buffer holds in buffered
+    /// mode, and its bytes as they will be written; `SEESTAT.LOAD` is
+    /// whether there is one.
+    pending: Option<(u32, Vec<u8>)>,
+    /// Which virtual pages have a SEEP in the active sector, and how many
+    /// SEEPs the sector has used.
+    alloc: Vec<bool>,
+    used: u32,
+}
+
+impl See {
+    fn fresh() -> See {
+        See {
+            sblk: 0,
+            psz: 0,
+            asees: false,
+            lock: false,
+            rlock: false,
+            pending: None,
+            alloc: vec![false; SEE_MAX_PAGES],
+            used: 0,
+        }
+    }
+
+    /// `SBLK`, or zero where it configures no SmartEEPROM ("0 < SBLK < 11",
+    /// §25.6.7).
+    fn blocks(&self) -> u64 {
+        if (1..=10).contains(&self.sblk) {
+            u64::from(self.sblk)
+        } else {
+            0
+        }
+    }
+
+    /// The data area's size (Table 25-6).
+    fn virtual_size(&self) -> u64 {
+        u64::from(SEE_VIRTUAL[self.blocks() as usize][self.psz as usize & 7])
+    }
+
+    /// A virtual page's size: 4 << `PSZ` (Table 25-11).
+    fn page(&self) -> u64 {
+        4 << (self.psz & 7)
+    }
+
+    /// The SEEPs a sector holds.
+    fn seeps(&self) -> u32 {
+        SEE_SEEP[self.blocks() as usize][self.psz as usize & 7]
+    }
+
+    fn seestat(&self) -> u32 {
+        u32::from(self.asees)
+            | u32::from(self.pending.is_some()) << 1
+            | u32::from(self.lock) << 3
+            | u32::from(self.rlock) << 4
+            | (self.sblk & 0xf) << 8
+            | (self.psz & 7) << 16
+    }
 }
 
 impl State {
@@ -209,6 +391,7 @@ impl State {
             ssb: false,
             secured: false,
             celck: false,
+            see: See::fresh(),
         }
     }
 
@@ -277,6 +460,8 @@ impl Arrays {
 enum Space {
     Main(u64),
     User(u64),
+    /// The SmartEEPROM's raw data, which no command may name.
+    See,
     Elsewhere,
 }
 
@@ -287,9 +472,10 @@ pub struct Nvmctrl {
     seed: u64,
     state: Mutex<State>,
     machine: Mutex<Option<Arc<MachineReset>>>,
-    /// The `flash` and `aux` regions, built by [`Peripheral::attached`]
-    /// once there is a shared half for their write handlers to reach.
-    regions: Mutex<Option<(RegionRef, RegionRef)>>,
+    /// The `flash`, `aux` and `seeprom` regions, built by
+    /// [`Peripheral::attached`] once there is a shared half for their
+    /// handlers to reach.
+    regions: Mutex<Option<[RegionRef; 3]>>,
 }
 
 /// The write side of one array.
@@ -321,6 +507,10 @@ impl MemOps for Program {
         if self.aux && !(USER..USER + PAGE).contains(&offset) {
             return Ok(());
         }
+        if !self.aux && nvm.space(&nvm.state.lock(), offset as u32) == Space::See {
+            // "Any AHB access throws a Hardfault exception" (§25.6.2).
+            return Err(BusError::Protected);
+        }
         let addr = if self.aux { AUX_BASE + offset as u32 } else { offset as u32 };
         let value = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
         shared.input(|p, ctx| p.store(ctx, addr, value));
@@ -343,6 +533,72 @@ fn split(name: &str, store: &Arc<RamStore>, program: Program) -> RegionRef {
             .with_perms(Perms::WRITE),
         ],
     ))
+}
+
+/// The SmartEEPROM window (`SEEPROM`, at `0x44000000` on the part): the
+/// virtual data at zero and the register area at [`SEE_REGS`].
+#[derive(Debug)]
+struct SeeWindow {
+    nvm: alloc::sync::Weak<periph::Shared<Nvmctrl>>,
+}
+
+impl MemOps for SeeWindow {
+    fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+        let Some(shared) = self.nvm.upgrade() else {
+            dst.fill(0);
+            return Ok(());
+        };
+        let nvm = &shared.p;
+        let s = nvm.state.lock();
+        let end = offset + dst.len() as u64;
+        if end <= s.see.virtual_size() {
+            nvm.see_read(&s, offset, dst);
+            Ok(())
+        } else if offset >= SEE_REGS && end <= SEE_REGS + SEE_REGS_BYTES {
+            dst.fill(0);
+            Ok(())
+        } else {
+            // "Trying to read or write outside the boundaries throws an
+            // hardfault exception" (§25.6.8.4).
+            Err(BusError::Unassigned)
+        }
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        let Some(shared) = self.nvm.upgrade() else {
+            return Ok(());
+        };
+        let end = offset + src.len() as u64;
+        {
+            let nvm = &shared.p;
+            let mut s = nvm.state.lock();
+            if offset >= SEE_REGS && end <= SEE_REGS + SEE_REGS_BYTES {
+                return if s.see.lock || s.see.rlock {
+                    Err(BusError::Protected)
+                } else {
+                    Ok(())
+                };
+            }
+            if end > s.see.virtual_size() {
+                return Err(BusError::Unassigned);
+            }
+            if attrs.debug {
+                nvm.see_poke(&mut s, offset, src);
+                return Ok(());
+            }
+            if s.see.lock {
+                // "Writes are discarded and a hardfault exception is
+                // thrown" (§25.6.8.6).
+                return Err(BusError::Protected);
+            }
+        }
+        shared.input(|p, _ctx| {
+            let mut s = p.state.lock();
+            let flags = p.see_store(&mut s, offset, src);
+            s.ints.flag |= flags;
+        });
+        Ok(())
+    }
 }
 
 impl Nvmctrl {
@@ -382,6 +638,7 @@ impl Nvmctrl {
             regions: Mutex::with_rank(LockRank::WIRE, None),
         };
         nvm.startup();
+        nvm.find_active_sector();
         Ok(nvm)
     }
 
@@ -403,20 +660,228 @@ impl Nvmctrl {
         self.state.lock().secured
     }
 
-    /// Load `BOOTPROT` and `RUNLOCK` from the user row, and put the
-    /// security bit into effect: the start-up sequence.
+    /// Load `BOOTPROT`, `RUNLOCK` and the SmartEEPROM's `SBLK` and `PSZ`
+    /// from the user row, and put the security bit into effect: the start-up
+    /// sequence.
     fn startup(&self) {
         let w0 = Arrays::word(&self.arrays.aux, USER);
+        let w1 = Arrays::word(&self.arrays.aux, USER + 4);
         let locks = Arrays::word(&self.arrays.aux, USER + 8);
         let mut s = self.state.lock();
         s.status = s.status & !(0xf << 8) | (w0 >> 26 & 0xf) << 8;
         s.runlock = locks;
         s.secured = s.ssb;
+        s.see.sblk = w1 & 0xf;
+        s.see.psz = w1 >> 4 & 7;
+        self.see_recount(&mut s);
     }
 
-    fn space(&self, addr: u32) -> Space {
+    /// Put the registers back to their reset values and replay the start-up
+    /// sequence, keeping what is non-volatile: the security fuse, the bank
+    /// order and the SmartEEPROM's fuses. The page buffer is lost.
+    fn restart(&self, keep_celck: bool) {
+        {
+            let mut s = self.state.lock();
+            let kept = (s.ssb, s.celck, s.status & AFIRST, s.see.asees, s.see.lock);
+            *s = State::fresh();
+            s.ssb = kept.0;
+            if keep_celck {
+                s.celck = kept.1;
+            }
+            s.status = s.status & !AFIRST | kept.2;
+            s.see.asees = kept.3;
+            s.see.lock = kept.4;
+        }
+        self.startup();
+    }
+
+    /// Where the SmartEEPROM's raw data starts in the main array, and one
+    /// sector's size: `PARAM.NVMP × 512 − 2 × SBLK × 8192` (§25.6.2), the
+    /// last blocks of whichever bank is not at zero — which, the banks being
+    /// the two halves, is the end of the array either way.
+    fn see_layout(&self, see: &See) -> (u64, u64) {
+        let sector = see.blocks() * BLOCK;
+        (self.arrays.flash.len() - 2 * sector, sector)
+    }
+
+    /// Where the active sector starts in the main array.
+    fn see_sector(&self, see: &See) -> u64 {
+        let (base, sector) = self.see_layout(see);
+        base + if see.asees { sector } else { 0 }
+    }
+
+    fn erased(&self, at: u64, len: u64) -> bool {
+        let mut bytes = vec![0u8; len as usize];
+        let _ = self.arrays.flash.read_at(at, &mut bytes);
+        bytes.iter().all(|b| *b == 0xff)
+    }
+
+    /// At power-on, the `ASEES` fuse: the sector holding data. A flash image
+    /// carries the sectors but not the fuse, so the fuse is recovered from
+    /// them — sector 1 when it holds data and sector 0 is erased, which is
+    /// the state a reallocation into sector 1 leaves.
+    fn find_active_sector(&self) {
+        let mut s = self.state.lock();
+        let (base, sector) = self.see_layout(&s.see);
+        if sector != 0 && self.erased(base, sector) && !self.erased(base + sector, sector) {
+            s.see.asees = true;
+            self.see_recount(&mut s);
+        }
+    }
+
+    /// Rebuild which virtual pages hold a SEEP from the active sector: one
+    /// holding anything but erased bytes.
+    fn see_recount(&self, s: &mut State) {
+        let page = s.see.page();
+        let pages = s.see.virtual_size() / page;
+        let at = self.see_sector(&s.see);
+        let mut used = 0;
+        for vp in 0..SEE_MAX_PAGES as u64 {
+            let held = vp < pages && !self.erased(at + vp * page, page);
+            s.see.alloc[vp as usize] = held;
+            used += u32::from(held);
+        }
+        s.see.used = used;
+    }
+
+    /// Read the virtual data at `at`, as the page buffer and the active
+    /// sector hold it between them.
+    fn see_read(&self, s: &State, at: u64, dst: &mut [u8]) {
+        let _ = self.arrays.flash.read_at(self.see_sector(&s.see) + at, dst);
+        if let Some((page, bytes)) = &s.see.pending {
+            for (i, d) in dst.iter_mut().enumerate() {
+                let a = at + i as u64;
+                if a / PAGE == u64::from(*page) {
+                    *d = bytes[(a % PAGE) as usize];
+                }
+            }
+        }
+    }
+
+    /// A debugger's store into the virtual data: straight into the sector
+    /// (and the page buffer, if it holds the page), with no allocation.
+    fn see_poke(&self, s: &mut State, at: u64, src: &[u8]) {
+        let _ = self.arrays.flash.write_at(self.see_sector(&s.see) + at, src);
+        if let Some((page, bytes)) = &mut s.see.pending {
+            for (i, b) in src.iter().enumerate() {
+                let a = at + i as u64;
+                if a / PAGE == u64::from(*page) {
+                    bytes[(a % PAGE) as usize] = *b;
+                }
+            }
+        }
+        self.see_recount(s);
+    }
+
+    /// An AHB store into the virtual data: through the page buffer in
+    /// buffered mode, straight to the sector otherwise. The flags it raises.
+    fn see_store(&self, s: &mut State, at: u64, src: &[u8]) -> u32 {
+        if s.seecfg & 1 == 0 {
+            return self.see_commit(s, at, src) | SEEWRC;
+        }
+        let mut flags = SEEWRC;
+        for (i, b) in src.iter().enumerate() {
+            let a = at + i as u64;
+            let page = (a / PAGE) as u32;
+            if s.see.pending.as_ref().is_none_or(|(p, _)| *p != page) {
+                // A store to another NVM page writes the buffer out first.
+                flags |= self.see_flush(s);
+                let mut bytes = vec![0u8; PAGE as usize];
+                let _ = self
+                    .arrays
+                    .flash
+                    .read_at(self.see_sector(&s.see) + u64::from(page) * PAGE, &mut bytes);
+                s.see.pending = Some((page, bytes));
+            }
+            if let Some((_, bytes)) = &mut s.see.pending {
+                bytes[(a % PAGE) as usize] = *b;
+            }
+        }
+        flags
+    }
+
+    /// `SEEFLUSH`: write out the page buffer, if it holds anything.
+    fn see_flush(&self, s: &mut State) -> u32 {
+        match s.see.pending.take() {
+            Some((page, bytes)) => self.see_commit(s, u64::from(page) * PAGE, &bytes),
+            None => 0,
+        }
+    }
+
+    /// Write `src` into the virtual data at `at` the way the algorithm does
+    /// (§25.6.8.1): a virtual page whose new bytes only clear bits keeps its
+    /// SEEP; any other change takes a fresh one. A sector out of SEEPs
+    /// reallocates, or with `SEECFG.APRDIS` raises `SEESFULL`, and a change
+    /// that finds no SEEP is lost with `SEESOVF`. The flags raised.
+    fn see_commit(&self, s: &mut State, at: u64, src: &[u8]) -> u32 {
+        let manual = s.seecfg & 2 != 0;
+        let page = s.see.page();
+        let mut flags = 0;
+        let mut i = 0usize;
+        while i < src.len() {
+            let a = at + i as u64;
+            let vp = (a / page) as usize;
+            let end = (((a / page + 1) * page - at) as usize).min(src.len());
+            let chunk = &src[i..end];
+            i = end;
+            let place = self.see_sector(&s.see) + a;
+            let mut old = vec![0u8; chunk.len()];
+            let _ = self.arrays.flash.read_at(place, &mut old);
+            if old == chunk {
+                continue;
+            }
+            let in_place = s.see.alloc.get(vp).copied().unwrap_or(false)
+                && old.iter().zip(chunk).all(|(o, n)| n & !o == 0);
+            if !in_place {
+                if s.see.used >= s.see.seeps() {
+                    flags |= SEESOVF;
+                    continue;
+                }
+                s.see.used += 1;
+                if let Some(slot) = s.see.alloc.get_mut(vp) {
+                    *slot = true;
+                }
+            }
+            let _ = self.arrays.flash.write_at(place, chunk);
+            if !in_place && s.see.used >= s.see.seeps() {
+                if manual {
+                    flags |= SEESFULL;
+                } else {
+                    self.see_reallocate(s);
+                }
+            }
+        }
+        flags
+    }
+
+    /// Sector reallocation (§25.6.8.7): the other sector erased, the valid
+    /// data copied into it, and `ASEES` swapped. The sector left behind is
+    /// erased at once here, where the part erases it at the next
+    /// reallocation; nothing can read it either way, and an erased sector is
+    /// what lets [`Nvmctrl::find_active_sector`] find the active one.
+    fn see_reallocate(&self, s: &mut State) {
+        let (base, sector) = self.see_layout(&s.see);
+        if sector == 0 {
+            return;
+        }
+        let from = self.see_sector(&s.see);
+        let to = if s.see.asees { base } else { base + sector };
+        let mut data = vec![0u8; s.see.virtual_size() as usize];
+        let _ = self.arrays.flash.read_at(from, &mut data);
+        Arrays::fill(&self.arrays.flash, to, sector, 0xff);
+        let _ = self.arrays.flash.write_at(to, &data);
+        Arrays::fill(&self.arrays.flash, from, sector, 0xff);
+        s.see.asees = !s.see.asees;
+        s.see.used = s.see.alloc.iter().filter(|a| **a).count() as u32;
+    }
+
+    fn space(&self, s: &State, addr: u32) -> Space {
         let a = u64::from(addr);
         if a < self.arrays.flash.len() {
+            let (base, sector) = self.see_layout(&s.see);
+            if sector != 0 && a >= base {
+                return Space::See;
+            }
             Space::Main(a)
         } else if a >= u64::from(AUX_BASE) + USER && a < u64::from(AUX_BASE) + USER + PAGE {
             Space::User(a - u64::from(AUX_BASE))
@@ -435,12 +900,11 @@ impl Nvmctrl {
     /// An AHB store into an array: the page buffer, then the automatic
     /// write if the mode asks for one.
     fn store(&self, ctx: &mut Ctx<'_>, addr: u32, value: u32) {
-        let wmode = {
+        let (wmode, user) = {
             let mut s = self.state.lock();
             s.load(addr, value);
-            s.ctrla >> 4 & 3
+            (s.ctrla >> 4 & 3, matches!(self.space(&s, addr), Space::User(_)))
         };
-        let user = matches!(self.space(addr), Space::User(_));
         let last = match wmode {
             1 => addr & 7 == 4,
             2 => addr & 15 == 12,
@@ -461,19 +925,19 @@ impl Nvmctrl {
         {
             let mut s = self.state.lock();
             let addr = s.addr;
-            let space = self.space(addr);
+            let space = self.space(&s, addr);
             let mut flags = DONE;
             match cmd {
                 EP => match space {
                     Space::User(_) => Arrays::fill(&self.arrays.aux, USER, PAGE, 0xff),
                     Space::Main(_) => flags |= PROGE,
-                    Space::Elsewhere => flags |= ADDRE,
+                    Space::See | Space::Elsewhere => flags |= ADDRE,
                 },
                 EB => match space {
                     Space::Main(a) if self.locked(&s, a) => flags |= LOCKE | PROGE,
                     Space::Main(a) => Arrays::fill(&self.arrays.flash, a - a % BLOCK, BLOCK, 0xff),
                     Space::User(_) => flags |= PROGE,
-                    Space::Elsewhere => flags |= ADDRE,
+                    Space::See | Space::Elsewhere => flags |= ADDRE,
                 },
                 WP | WQW => {
                     let len = if cmd == WP { PAGE } else { 16 };
@@ -492,7 +956,7 @@ impl Nvmctrl {
                             s.clear_buffer();
                         }
                         Space::User(_) => flags |= PROGE,
-                        Space::Elsewhere => flags |= ADDRE,
+                        Space::See | Space::Elsewhere => flags |= ADDRE,
                     }
                 }
                 SWRST => startup = true,
@@ -516,25 +980,35 @@ impl Nvmctrl {
                 CEULCK => s.celck = false,
                 SBPDIS => s.status |= BPDIS,
                 CBPDIS => s.status &= !BPDIS,
-                // The SmartEEPROM commands: accepted, and nothing to do.
-                0x30..=0x37 => {}
+                ASEES0 => s.see.asees = false,
+                ASEES1 => s.see.asees = true,
+                SEERALOC => {
+                    // "The content of the pagebuffer will be lost" unless
+                    // it was flushed first (§25.6.8.7).
+                    s.see.pending = None;
+                    self.see_reallocate(&mut s);
+                }
+                SEEFLUSH => flags |= self.see_flush(&mut s),
+                LSEE => s.see.lock = true,
+                USEE => s.see.lock = false,
+                LSEER => s.see.rlock = true,
+                USEER => s.see.rlock = false,
                 _ => flags |= PROGE,
             }
             s.ints.flag |= flags;
         }
         if startup {
-            {
-                let mut s = self.state.lock();
-                let kept = (s.ssb, s.celck, s.status & AFIRST);
-                *s = State::fresh();
-                s.ssb = kept.0;
-                s.celck = kept.1;
-                s.status = s.status & !AFIRST | kept.2;
-                s.ints.flag |= DONE;
-            }
-            self.startup();
+            self.restart(true);
+            self.state.lock().ints.flag |= DONE;
         }
         if reset_machine {
+            // The SmartEEPROM's data stays where it is, at the end of the
+            // array: BKSWRST "reallocate[s] SMEE data into the opposite
+            // BANK" (the DFP's description of the command), which is the
+            // bank that ends up on top.
+            let base = self.see_layout(&self.state.lock().see).0;
+            let mut raw = vec![0u8; (self.arrays.flash.len() - base) as usize];
+            let _ = self.arrays.flash.read_at(base, &mut raw);
             let half = self.arrays.flash.len() / 2;
             let mut a = vec![0u8; half as usize];
             let mut b = vec![0u8; half as usize];
@@ -542,6 +1016,7 @@ impl Nvmctrl {
             let _ = self.arrays.flash.read_at(half, &mut b);
             let _ = self.arrays.flash.write_at(0, &b);
             let _ = self.arrays.flash.write_at(half, &a);
+            let _ = self.arrays.flash.write_at(base, &raw);
             {
                 let mut s = self.state.lock();
                 s.status ^= AFIRST;
@@ -564,10 +1039,18 @@ impl Peripheral for Nvmctrl {
             nvm: Arc::downgrade(shared),
             aux,
         };
-        *self.regions.lock() = Some((
+        let see: RegionRef = Arc::new(Region::io(
+            "seeprom",
+            SEE_WINDOW,
+            Arc::new(SeeWindow {
+                nvm: Arc::downgrade(shared),
+            }),
+        ));
+        *self.regions.lock() = Some([
             split("flash", &self.arrays.flash, program(false)),
             split("aux", &self.arrays.aux, program(true)),
-        ));
+            see,
+        ]);
     }
 
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, _mask: u32, _debug: bool) -> u32 {
@@ -588,6 +1071,7 @@ impl Peripheral for Nvmctrl {
             0x20 => s.pbl[1],
             // DBGCTRL (0x28) and SEECFG (0x2a).
             0x28 => s.dbgctrl | s.seecfg << 16,
+            0x2c => s.see.seestat(),
             _ => 0,
         }
     }
@@ -656,10 +1140,11 @@ impl Peripheral for Nvmctrl {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         let regions = self.regions.lock();
-        let (flash, aux) = regions.as_ref()?;
+        let [flash, aux, see] = regions.as_ref()?;
         match name {
             "flash" => Some(Arc::clone(flash)),
             "aux" => Some(Arc::clone(aux)),
+            "seeprom" => Some(Arc::clone(see)),
             _ => None,
         }
     }
@@ -675,15 +1160,8 @@ impl Peripheral for Nvmctrl {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        // The arrays and the security fuse are non-volatile.
-        {
-            let mut s = self.state.lock();
-            let kept = (s.ssb, s.status & AFIRST);
-            *s = State::fresh();
-            s.ssb = kept.0;
-            s.status = s.status & !AFIRST | kept.1;
-        }
-        self.startup();
+        // The arrays and the fuses are non-volatile.
+        self.restart(false);
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -702,6 +1180,16 @@ impl Peripheral for Nvmctrl {
         w.write_bool(s.ssb)?;
         w.write_bool(s.secured)?;
         w.write_bool(s.celck)?;
+        w.write_bool(s.see.asees)?;
+        w.write_bool(s.see.lock)?;
+        w.write_bool(s.see.rlock)?;
+        match &s.see.pending {
+            Some((page, bytes)) => {
+                w.write_u32(*page)?;
+                w.write_bytes(bytes)?;
+            }
+            None => w.write_u32(u32::MAX)?,
+        }
         for store in [&self.arrays.flash, &self.arrays.aux] {
             let mut bytes = vec![0u8; store.len() as usize];
             store.read_at(0, &mut bytes).map_err(|_| Error::Config {
@@ -738,6 +1226,22 @@ impl Peripheral for Nvmctrl {
         s.ssb = r.read_bool()?;
         s.secured = r.read_bool()?;
         s.celck = r.read_bool()?;
+        s.see.asees = r.read_bool()?;
+        s.see.lock = r.read_bool()?;
+        s.see.rlock = r.read_bool()?;
+        s.see.pending = match r.read_u32()? {
+            u32::MAX => None,
+            page => {
+                let bytes = r.read_bytes()?;
+                if bytes.len() as u64 != PAGE || u64::from(page) >= SEE_REGS / PAGE {
+                    return Err(Error::Config {
+                        at: String::from(CLASS_NAME),
+                        message: String::from("the snapshot's SmartEEPROM page buffer is malformed"),
+                    });
+                }
+                Some((page, bytes.to_vec()))
+            }
+        };
         for store in [&self.arrays.flash, &self.arrays.aux] {
             let bytes = r.read_bytes()?;
             if bytes.len() as u64 != store.len() {
@@ -748,6 +1252,12 @@ impl Peripheral for Nvmctrl {
             }
             let _ = store.write_at(0, bytes);
         }
+        // SBLK and PSZ are the user row's, which the arrays just restored,
+        // and the allocation is the active sector's: both derived.
+        let w1 = Arrays::word(&self.arrays.aux, USER + 4);
+        s.see.sblk = w1 & 0xf;
+        s.see.psz = w1 >> 4 & 7;
+        self.see_recount(&mut s);
         *self.state.lock() = s;
         Ok(())
     }
@@ -758,7 +1268,7 @@ pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
     summary: "SAM D5x NVMCTRL: the page buffer, write/erase/lock commands, BOOTPROT, the security bit, \
-              and the flash and auxiliary space as `flash` and `aux`",
+              the flash and auxiliary space as `flash` and `aux`, and the SmartEEPROM as `seeprom`",
     properties: &[
         PropertySpec {
             name: "size",
@@ -813,6 +1323,7 @@ glue!(
         .prop(PropSchema::new("seed", ValueKind::Uint))
         .region("flash")
         .region("aux")
+        .region("seeprom")
         .port("secured", PortDir::Out)
 );
 
@@ -976,5 +1487,175 @@ mod tests {
         periph::round_trip(&a, &b);
         assert_eq!(word(b.peripheral().flash(), 0x10), 0);
         assert_eq!(b.peek_n(0x12, 2) & LOAD, LOAD);
+    }
+
+    /// A 1 MiB part with the SmartEEPROM configured in the user row as
+    /// `SBLK` blocks per sector of `4 << psz`-byte pages, after a reset.
+    fn see_nvm(sblk: u32, psz: u32) -> Block<Nvmctrl> {
+        let n = nvm();
+        let w1 = USER_DEFAULT[1] & !0x7f | psz << 4 | sblk;
+        n.peripheral().aux().write_at(USER + 4, &w1.to_le_bytes()).unwrap();
+        n.reset(ResetKind::Cold);
+        n
+    }
+
+    fn see_write(n: &Block<Nvmctrl>, at: u64, bytes: &[u8]) -> MemResult {
+        periph::io_of(&n.region("seeprom").unwrap()).write(at, bytes, MemAttrs::DEFAULT)
+    }
+
+    fn see_read(n: &Block<Nvmctrl>, at: u64, attrs: MemAttrs) -> MemResult<u32> {
+        let mut b = [0u8; 4];
+        periph::io_of(&n.region("seeprom").unwrap()).read(at, &mut b, attrs)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    /// Sector 0 of an `SBLK` = 1 SmartEEPROM on a 1 MiB part.
+    const SEES0: u64 = 0x10_0000 - 2 * BLOCK;
+
+    #[test]
+    fn the_smarteeprom_reads_back_what_was_written_and_keeps_it() {
+        let n = see_nvm(1, 3);
+        assert_eq!(n.peek(0x2c), 1 << 8 | 3 << 16, "SEESTAT: SBLK and PSZ");
+        assert_eq!(see_read(&n, 0x10, MemAttrs::DEFAULT), Ok(u32::MAX), "erased");
+        see_write(&n, 0x10, &0x1234_5678u32.to_le_bytes()).unwrap();
+        see_write(&n, 0x15, &[0xab]).unwrap();
+        assert_eq!(see_read(&n, 0x10, MemAttrs::DEFAULT), Ok(0x1234_5678));
+        assert_eq!(see_read(&n, 0x14, MemAttrs::DEFAULT), Ok(0xffff_abff));
+        assert_eq!(flags(&n) & SEEWRC, SEEWRC);
+        // Unbuffered: the sector holds it at once, and keeps it through a
+        // reset; a 1 changed back from 0 is no harder than any other write.
+        assert_eq!(word(n.peripheral().flash(), SEES0 + 0x10), 0x1234_5678);
+        see_write(&n, 0x10, &u32::MAX.to_le_bytes()).unwrap();
+        n.reset(ResetKind::Warm);
+        assert_eq!(see_read(&n, 0x10, MemAttrs::DEFAULT), Ok(u32::MAX));
+        assert_eq!(see_read(&n, 0x14, MemAttrs::DEFAULT), Ok(0xffff_abff));
+        // 4 KiB of data (Table 25-6, SBLK 1, PSZ 32): past it is a fault.
+        assert!(see_read(&n, 0xffc, MemAttrs::DEFAULT).is_ok());
+        assert_eq!(see_read(&n, 0x1000, MemAttrs::DEFAULT), Err(BusError::Unassigned));
+        assert_eq!(see_write(&n, 0x1000, &[0]), Err(BusError::Unassigned));
+        // Unconfigured, there is no data at all.
+        let off = nvm();
+        assert_eq!(see_read(&off, 0, MemAttrs::DEFAULT), Err(BusError::Unassigned));
+    }
+
+    #[test]
+    fn buffered_mode_holds_a_page_until_a_flush_or_another_page() {
+        let n = see_nvm(1, 7);
+        n.poke_n(0x2a, 1, 1);
+        see_write(&n, 0x20, &0x55u32.to_le_bytes()).unwrap();
+        assert_eq!(see_read(&n, 0x20, MemAttrs::DEFAULT), Ok(0x55));
+        assert_eq!(word(n.peripheral().flash(), SEES0 + 0x20), u32::MAX, "only buffered");
+        assert_eq!(n.peek(0x2c) & 2, 2, "SEESTAT.LOAD");
+        // A debugger's read sees the data and flushes nothing.
+        assert_eq!(see_read(&n, 0x20, MemAttrs::DEBUG), Ok(0x55));
+        assert_eq!(n.peek(0x2c) & 2, 2);
+        // A store into the next NVM page writes the first one out.
+        see_write(&n, 0x200, &0x66u32.to_le_bytes()).unwrap();
+        assert_eq!(word(n.peripheral().flash(), SEES0 + 0x20), 0x55);
+        assert_eq!(word(n.peripheral().flash(), SEES0 + 0x200), u32::MAX);
+        cmd(&n, SEEFLUSH);
+        assert_eq!(word(n.peripheral().flash(), SEES0 + 0x200), 0x66);
+        assert_eq!(n.peek(0x2c) & 2, 0);
+        // A reset loses what the buffer held.
+        see_write(&n, 0x24, &0x77u32.to_le_bytes()).unwrap();
+        n.reset(ResetKind::Warm);
+        assert_eq!(see_read(&n, 0x24, MemAttrs::DEFAULT), Ok(u32::MAX));
+    }
+
+    #[test]
+    fn the_locks_refuse_writes_and_the_data_lock_is_a_fuse() {
+        let n = see_nvm(1, 3);
+        cmd(&n, LSEE);
+        assert_eq!(n.peek(0x2c) & 8, 8);
+        assert_eq!(see_write(&n, 0, &[1]), Err(BusError::Protected));
+        assert_eq!(see_read(&n, 0, MemAttrs::DEFAULT), Ok(u32::MAX), "discarded");
+        n.reset(ResetKind::Warm);
+        assert_eq!(n.peek(0x2c) & 8, 8, "SEESTAT.LOCK is non-volatile");
+        cmd(&n, USEE);
+        assert!(see_write(&n, 0, &[1]).is_ok());
+        cmd(&n, LSEER);
+        assert_eq!(n.peek(0x2c) & 0x10, 0x10);
+        assert_eq!(see_write(&n, SEE_REGS, &[1]), Err(BusError::Protected));
+        assert!(see_write(&n, 0, &[2]).is_ok(), "RLOCK leaves the data alone");
+        n.reset(ResetKind::Warm);
+        assert_eq!(n.peek(0x2c) & 0x10, 0, "RLOCK is volatile");
+        assert!(see_write(&n, SEE_REGS, &[1]).is_ok());
+        assert_eq!(see_write(&n, SEE_REGS + SEE_REGS_BYTES, &[1]), Err(BusError::Unassigned));
+    }
+
+    #[test]
+    fn a_full_sector_reallocates_or_with_aprdis_overflows() {
+        // SBLK 1, 512-byte pages: eight virtual pages, eleven SEEPs.
+        let n = see_nvm(1, 7);
+        see_write(&n, 0x400, &[0x42]).unwrap();
+        for i in 0..10u8 {
+            // Each write sets bits the last one cleared, so takes a new SEEP.
+            see_write(&n, 0, &[if i % 2 == 0 { 0x0f } else { 0xf0 }]).unwrap();
+        }
+        assert_eq!(n.peek(0x2c) & 1, 1, "the eleventh SEEP moved it to sector 1");
+        assert_eq!(see_read(&n, 0x400, MemAttrs::DEFAULT), Ok(0xffff_ff42));
+        assert_eq!(see_read(&n, 0, MemAttrs::DEFAULT), Ok(0xffff_fff0));
+        assert_eq!(word(n.peripheral().flash(), SEES0 + BLOCK + 0x400), 0xffff_ff42);
+        assert_eq!(word(n.peripheral().flash(), SEES0 + 0x400), u32::MAX, "sector 0 erased");
+        // Clearing bits on a page that has a SEEP is free.
+        let used = n.peripheral().state.lock().see.used;
+        see_write(&n, 0x400, &[0x40]).unwrap();
+        assert_eq!(n.peripheral().state.lock().see.used, used);
+
+        let m = see_nvm(1, 7);
+        m.poke_n(0x2a, 1, 2);
+        for i in 0..11u8 {
+            see_write(&m, 0, &[if i % 2 == 0 { 0x0f } else { 0xf0 }]).unwrap();
+        }
+        assert_eq!(flags(&m) & (SEESFULL | SEESOVF), SEESFULL);
+        assert_eq!(m.peek(0x2c) & 1, 0, "no automatic reallocation");
+        see_write(&m, 0, &[0xf0]).unwrap();
+        assert_eq!(flags(&m) & SEESOVF, SEESOVF);
+        assert_eq!(see_read(&m, 0, MemAttrs::DEFAULT), Ok(0xffff_ff0f), "lost");
+        cmd(&m, SEERALOC);
+        assert_eq!(m.peek(0x2c) & 1, 1);
+        see_write(&m, 0, &[0xf0]).unwrap();
+        assert_eq!(see_read(&m, 0, MemAttrs::DEFAULT), Ok(0xffff_fff0));
+    }
+
+    #[test]
+    fn the_raw_sectors_are_out_of_reach_of_commands_and_stores() {
+        let n = see_nvm(1, 3);
+        n.poke(0x14, SEES0 as u32);
+        cmd(&n, EB);
+        assert_eq!(flags(&n) & (DONE | ADDRE), DONE | ADDRE);
+        let r = n.region("flash").unwrap();
+        let c = r.as_container().unwrap();
+        let program = periph::io_of(&c.children()[1].region);
+        assert_eq!(
+            program.write(SEES0, &[0; 4], MemAttrs::DEFAULT),
+            Err(BusError::Protected)
+        );
+        assert!(program.write(SEES0 - 4, &[0; 4], MemAttrs::DEFAULT).is_ok());
+    }
+
+    #[test]
+    fn the_active_sector_is_found_in_a_flash_image() {
+        let n = see_nvm(1, 3);
+        let flash = n.peripheral().flash();
+        flash.write_at(SEES0 + BLOCK, &0xa5u32.to_le_bytes()).unwrap();
+        n.peripheral().find_active_sector();
+        assert_eq!(n.peek(0x2c) & 1, 1);
+        assert_eq!(see_read(&n, 0, MemAttrs::DEFAULT), Ok(0xa5));
+    }
+
+    #[test]
+    fn a_snapshot_round_trips_the_smarteeprom() {
+        let a = see_nvm(1, 7);
+        a.poke_n(0x2a, 1, 1);
+        see_write(&a, 0x30, &7u32.to_le_bytes()).unwrap();
+        cmd(&a, ASEES1);
+        cmd(&a, LSEER);
+        let b = nvm();
+        periph::round_trip(&a, &b);
+        assert_eq!(b.peek(0x2c), a.peek(0x2c));
+        assert_eq!(b.peek(0x2c) & 0x13, 0x13, "ASEES, LOAD and RLOCK");
+        cmd(&b, ASEES0);
+        assert_eq!(see_read(&b, 0x30, MemAttrs::DEFAULT), Ok(7), "from the page buffer");
     }
 }

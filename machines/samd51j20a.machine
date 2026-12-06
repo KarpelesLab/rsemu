@@ -27,10 +27,9 @@
 # SDHC0 and the PTC touch controller (which works through the ADC) are
 # placeholders (`samd51.absent`): they read zero and ignore writes, so a
 # firmware that only configures them runs on and one that waits on them
-# waits forever. The SmartEEPROM window (0x44000000), the QSPI memory
-# (0x04000000), the CMCC's own RAM (0x03000000) and PUKCC's ROM and RAM are
-# not mapped. docs/platforms/samd51.md says what each modelled block leaves
-# out.
+# waits forever. The QSPI memory (0x04000000), the CMCC's own RAM
+# (0x03000000) and PUKCC's ROM and RAM are not mapped. docs/platforms/samd51.md
+# says what each modelled block leaves out.
 
 machine "samd51j20a" {
   param console = "console"     # SERCOM0 as a USART
@@ -158,6 +157,7 @@ machine "samd51j20a" {
   map mem 0x00000000 size 1M    = nvmctrl.flash
   map mem 0x00800000 size 32K   = nvmctrl.aux     # CB, user row, signature pages
   map mem 0x20000000 size 256K  = ram
+  map mem 0x44000000 size 128K  = nvmctrl.seeprom # SmartEEPROM: data, then registers at +0x10000
   map mem 0x47000000 size 8K    = bkupram
 
   # Bridge A

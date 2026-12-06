@@ -79,7 +79,7 @@ The RTC keeps a 32.768 kHz can of its own; `OSC32KCTRL.RTCCTRL` choosing a
 | PM | `samd51.pm` | `SLEEPCFG`/`SLEEPRDY`; every sleep mode idles in `WFI` |
 | RSTC | `samd51.rstc` | `RCAUSE`; `SYSRESETREQ`, the watchdog and `RESETN` reset the machine |
 | WDT | `samd51.wdt` | normal and window modes, early warning, `CLEAR` key; the user row's start-up values are not loaded |
-| NVMCTRL | `samd51.nvmctrl` | flash, auxiliary space (CB, user row, signature pages, serial number from the seed), page buffer through `PBLDATA`, `WP`/`WQW`/`EB`/`EP`, automatic write modes, region locks, `BOOTPROT`, the security bit, bank swap; commands complete at once |
+| NVMCTRL | `samd51.nvmctrl` | flash, auxiliary space (CB, user row, signature pages, serial number from the seed), page buffer through `PBLDATA`, `WP`/`WQW`/`EB`/`EP`, automatic write modes, region locks, `BOOTPROT`, the security bit, bank swap; the SmartEEPROM (below); commands complete at once |
 | DSU | `samd51.dsu` | `DID` (`0x60060304`), CRC32 over the bus, debug channels, CoreSight ROM table; chip erase and MBIST are not modelled |
 | PAC | `samd51.pac` | protection state per peripheral; not enforced |
 | CMCC, RAMECC | `samd51.cmcc`, `samd51.ramecc` | registers; no cache to keep, no RAM error ever |
@@ -99,6 +99,23 @@ The RTC keeps a 32.768 kHz can of its own; `OSC32KCTRL.RTCCTRL` choosing a
 Every class has a save/load round trip in its unit tests, and every MMIO
 read a debugger makes is free of side effects.
 
+## The SmartEEPROM
+
+`nvmctrl.seeprom` is mapped at `0x44000000`: the virtual EEPROM that the
+user row's `SBLK` and `PSZ` configure (Table 25-6's sizes, 512 bytes to
+64 KiB), with its register area at `+0x10000`. Its data lives in the two
+sectors at the end of the flash, so it persists with the flash image, but
+**in a layout of this model's own**: the data sheet describes the
+algorithm and not the bytes, so the active sector holds the virtual data
+flat. What firmware can observe of the algorithm is kept — a page that
+needs a bit set again takes a new SEEP, a full sector reallocates (or
+raises `SEESFULL` under `APRDIS`, then `SEESOVF`), buffered mode holds a
+page until `SEEFLUSH` or a store to another page, `LSEE`/`USEE` and
+`LSEER`/`USEER` lock, and `SEEWRC` follows every store. The `nvmctrl`
+module documentation has the details and the deviations (a load from the
+raw sectors through the flash is not refused; a debugger's read flushes
+nothing).
+
 ## What is not here
 
 * **The PTC** touch controller, which drives the BitBox's sliders: Microchip
@@ -107,7 +124,7 @@ read a debugger makes is free of side effects.
   started; ADC0 is a placeholder.
 * **PUKCC**, the public-key coprocessor used through its ROM library: its
   ROM, RAM and register block are not mapped.
-* **SDHC0** (the microSD slot), **QSPI**, the SmartEEPROM, the ADCs, the
+* **SDHC0** (the microSD slot), **QSPI**, the ADCs, the
   DAC, AC, FREQM, PDEC, CCL, I2S and PCC are read-as-zero placeholders.
 * Event routing (EVSYS users), every waveform output, capture, the DMAC's
   CRC engine, and PAC enforcement, as the table says.
@@ -130,6 +147,10 @@ written out beside their bytes:
   GET_DESCRIPTOR(device);
 * a snapshot taken mid-blink restoring to the same state hash and running
   on alike.
+
+`tests/samd51_nvm.rs` does the same for the SmartEEPROM: configured in
+the user row, reloaded by `SWRST`, written and read back by word, halfword
+and byte, found in the flash sector, kept by a reset and by a snapshot.
 
 Each runs under the interpreter, and under `engine = "jit"` and
 `"jit-host"` with `RSEMU_V7M_ENGINE` set (`--features
