@@ -404,6 +404,10 @@ pub mod st21nfc;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-pca9420")))]
 pub mod pca9420;
 
+#[cfg(feature = "dev-sgm7220")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-sgm7220")))]
+pub mod sgm7220;
+
 #[cfg(feature = "dev-bq2560x")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bq2560x")))]
 pub mod bq2560x;

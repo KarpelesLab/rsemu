@@ -1792,6 +1792,8 @@ pub fn registry() -> Result<Registry> {
     crate::dev::st21nfc::register(&mut reg)?;
     #[cfg(feature = "dev-pca9420")]
     crate::dev::pca9420::register(&mut reg)?;
+    #[cfg(feature = "dev-sgm7220")]
+    crate::dev::sgm7220::register(&mut reg)?;
     #[cfg(feature = "dev-bq2560x")]
     crate::dev::bq2560x::register(&mut reg)?;
     #[cfg(feature = "dev-gm65")]
@@ -2044,6 +2046,8 @@ pub fn bindings() -> Result<Bindings> {
     crate::dev::st21nfc::bind(&mut b)?;
     #[cfg(feature = "dev-pca9420")]
     crate::dev::pca9420::bind(&mut b)?;
+    #[cfg(feature = "dev-sgm7220")]
+    crate::dev::sgm7220::bind(&mut b)?;
     #[cfg(feature = "dev-bq2560x")]
     crate::dev::bq2560x::bind(&mut b)?;
     #[cfg(feature = "dev-gm65")]
@@ -2321,6 +2325,8 @@ pub fn classes() -> ClassTable {
     table.insert(crate::dev::st21nfc::schema());
     #[cfg(feature = "dev-pca9420")]
     table.insert(crate::dev::pca9420::schema());
+    #[cfg(feature = "dev-sgm7220")]
+    table.insert(crate::dev::sgm7220::schema());
     #[cfg(feature = "dev-bq2560x")]
     table.insert(crate::dev::bq2560x::schema());
     #[cfg(feature = "dev-gm65")]

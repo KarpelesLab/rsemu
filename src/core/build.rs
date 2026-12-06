@@ -130,6 +130,7 @@ features! {
     "dev-stc3115",
     "dev-st21nfc",
     "dev-pca9420",
+    "dev-sgm7220",
     "dev-bq2560x",
     "dev-gm65",
     "dev-sharp-memlcd",
