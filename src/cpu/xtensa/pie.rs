@@ -9,7 +9,9 @@
 //! encodings below are the manual's, checked against the GNU assembler run
 //! as a tool (`xtensa-esp32s3-elf-as`, assembling each row's syntax and
 //! comparing the words) — which caught two of the manual's misprints:
-//! `MV.QR`'s encoding is 24 bits ending `000100` (the manual prints 23), and
+//! `MV.QR`'s encoding is 24 bits, `10 qu[2:1] 1111 qu[0] 000 qs[2:1] 0000
+//! qs[0] 00100` (the manual prints 23; `qs[0]` is bit 5, which a first
+//! reading of the missing bit put at bit 6), and
 //! `ST.QR`'s syntax line repeats `LD.QR`'s. `EE.ST.ACCX.IP`'s offset is
 //! scaled by 8, as its operation says, not by 4 as its stated range does.
 //! The user-register numbers of the state (`ACCX_0` .. `UA_STATE_3`) are
@@ -299,7 +301,7 @@ fn pieces(op: Op) -> &'static [(F, u8, u8, u8)] {
             (F::Qu, 1, 2, 20),
             (F::Qu, 0, 1, 15),
             (F::Qs, 1, 2, 10),
-            (F::Qs, 0, 1, 6),
+            (F::Qs, 0, 1, 5),
         ],
         _ => &[],
     }
@@ -556,6 +558,8 @@ mod tests {
         assert_eq!(isa::decode(0xcd32a4).map(|i| i.op), Some(Op::EeMovi32Q));
         assert_eq!(isa::decode(0xdd6594).map(|i| i.op), Some(Op::StQr));
         assert_eq!(isa::decode(0x9f8404).map(|i| i.op), Some(Op::MvQr));
+        // mv.qr q1, q3: an odd source register.
+        assert_eq!(isa::decode(0x8f8424).map(|i| i.op), Some(Op::MvQr));
     }
 
     #[test]
@@ -570,9 +574,11 @@ mod tests {
         assert_eq!(field(Op::StQr, w, F::Qs), 2);
         assert_eq!(field(Op::StQr, w, F::As), 9);
         assert_eq!(offset(Op::StQr, w), 80);
-        // mv.qr q3, q2.
+        // mv.qr q3, q2, and mv.qr q1, q3: an odd qs sets bit 5.
         assert_eq!(field(Op::MvQr, 0x9f8404, F::Qu), 3);
         assert_eq!(field(Op::MvQr, 0x9f8404, F::Qs), 2);
+        assert_eq!(field(Op::MvQr, 0x8f8424, F::Qu), 1);
+        assert_eq!(field(Op::MvQr, 0x8f8424, F::Qs), 3);
     }
 
     #[test]

@@ -699,7 +699,7 @@ isa! {
     0xffffff 0x250844 3 EeZeroQacc             "ee.zero.qacc"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.217";
     0xcf700f 0xcd2004 3 LdQr                   "ld.qr"                    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.218";
     0xcf700f 0xcd6004 3 StQr                   "st.qr"                    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.219";
-    0xcf73bf 0x8f0004 3 MvQr                   "mv.qr"                    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.220";
+    0xcf73df 0x8f0004 3 MvQr                   "mv.qr"                    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.220";
     0xfc000f 0x080004 3 MulaDdLdinc "mula.dd.*.ldinc" MacDdLd Mac16 "multiply-accumulate two MAC16 registers, load with increment";
     0xfc000f 0x180004 3 MulaDdLddec "mula.dd.*.lddec" MacDdLd Mac16 "multiply-accumulate two MAC16 registers, load with decrement";
     0xfc000f 0x240004 3 MulDd    "mul.dd.*"  MacDd   Mac16      "multiply two MAC16 registers";
