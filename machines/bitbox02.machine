@@ -67,6 +67,22 @@
 # through the PTC touch port `ptc` (`dev::samd51::adc::ptc`), in
 # femtofarads per line. About 2 pF on a line is a firm touch.
 #
+# ---------------------------------------------------------------------------
+# The screen
+# ---------------------------------------------------------------------------
+#
+# A 128x64 OLED on an SH1107 (`solomon.ssd1306`, variant "sh1107"), on
+# SERCOM3's SPI (PA16 SCK, PA17 MOSI): chip select on PA19, D/C on PB17,
+# reset on PB16, all GPIOs the firmware drives (BitBox02 firmware
+# `src/platform/bitbox02_pins.h` and `driver_init.c`, Apache-2.0). PA19 is
+# wired to SERCOM3's `ss` input, which selects the panel on the bus while it
+# is low. The SH1107 puts RAM columns on its commons; this glass is bonded
+# with its top row on COM96 and SEG127 at its left, which is what the
+# firmware's `A1h`, `C0h` and offset 96 (and, for the upside-down
+# orientation, `A0h`, `C8h` and offset 32) assume. The firmware also reads a
+# screen-type byte for the newer SSD1312 glass; erased flash says SH1107.
+# `--screenshot` and `--window` show it.
+#
 # Not here: the USB-C port's host side beyond `usb-bus`, and the BitBox02
 # Plus's Bluetooth chip.
 
@@ -96,4 +112,22 @@ machine "bitbox02" extends "samd51j20a" {
   # overrides.
   wire vcc -> port.in_pa23
   wire port.pa23 -> atecc.sda
+
+  object oled "solomon.ssd1306" {
+    variant   = "sh1107"
+    interface = "spi4"
+    width     = 128
+    height    = 64
+    com-base  = 96
+    seg-flip  = true
+    bus       = "sercom3-spi"
+    cs        = 0
+  }
+  # Chip select and reset idle high, as their pull-ups hold them until the
+  # firmware drives the pins.
+  wire vcc -> port.in_pa19
+  wire vcc -> port.in_pb16
+  wire port.pa19 -> sercom3.ss
+  wire port.pb17 -> oled.dc
+  wire port.pb16 -> oled.res
 }

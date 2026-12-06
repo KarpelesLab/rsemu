@@ -22,7 +22,10 @@
 //!   ADC0 has the PTC selected and Y lines in its PTC window;
 //! * a 2 pF finger on Y26 for a third of a second is a tap the firmware acts
 //!   on: the screen buffer it keeps in SRAM changes, where without the touch
-//!   it would not have.
+//!   it would not have;
+//! * the SH1107 shows what that buffer holds: every pixel of the panel's
+//!   picture is the buffer's, so the frames the firmware sends over SERCOM3
+//!   land on the glass the right way round.
 
 #![cfg(feature = "machine-bitbox02")]
 
@@ -69,6 +72,7 @@ fn image(signed: &[u8]) -> Vec<u8> {
 fn boot(firmware: Vec<u8>) -> (Machine, rsemu::machine::BuildOptions) {
     let entry = catalog::machine("bitbox02").expect("this build ships the board");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    rsemu::host::display::panel::capture::install(&mut options).expect("the panel capture");
     options.realize.media.insert("firmware", firmware);
     let registry = catalog::registry().expect("a registry");
     let machine = rsemu::machine::build(entry.name, entry.source, &registry, &options)
@@ -104,7 +108,7 @@ fn a_released_firmware_reaches_its_main_loop_and_takes_a_tap() {
     let signed = std::fs::read(&path).expect("the firmware named");
     let firmware = image(&signed);
 
-    let (mut idle, _) = boot(firmware.clone());
+    let (mut idle, options_of_idle) = boot(firmware.clone());
     run_ms(&mut idle, 3_000);
     assert_eq!(
         peek(&idle, ADC0 + 0x04, Width::U16),
@@ -132,4 +136,47 @@ fn a_released_firmware_reaches_its_main_loop_and_takes_a_tap() {
     electrodes.set(26, 0);
     run_ms(&mut tapped, 1_000);
     assert_ne!(screen(&tapped), screen(&idle), "the tap moved the UI on");
+
+    // The glass shows the buffer: the firmware's pixel (x, y) is bit x % 8
+    // of byte 16·y + x / 8 (its `sh1107_set_pixel`). Untouched, the panel
+    // is in the firmware's normal orientation and shows it as it is. Y26 is
+    // the slider at the glass's top as it is bonded, so tapping it chose the
+    // upside-down orientation: the firmware sent `A0h`, `C8h` and offset 32,
+    // and the glass shows the same buffer turned half round, as a person
+    // holding the device the other way up reads it.
+    assert_glass_shows(&mut idle, &options_of_idle, false);
+    assert_glass_shows(&mut tapped, &options, true);
+}
+
+fn assert_glass_shows(m: &mut Machine, options: &rsemu::machine::BuildOptions, turned: bool) {
+    let scanout = rsemu::host::display::panel::capture::take(&options.realize.hosts)
+        .expect("the board has a panel");
+    // The panel holds the last frame the firmware sent and SRAM the one it
+    // is drawing, so they agree between a redraw and its send. The screens
+    // here animate; look for that moment in the next half second.
+    let mut mismatched = 0;
+    for _ in 0..250 {
+        let frame = rsemu::dev::lcd::panel::read_frame(&**scanout.panel());
+        let buffer = screen(m);
+        assert_eq!((frame[0].len(), frame.len()), (128, 64));
+        let lit = |x: usize, y: usize| buffer[16 * y + x / 8] >> (x % 8) & 1 != 0;
+        mismatched = 0;
+        for (y, row) in frame.iter().enumerate() {
+            for (x, pixel) in row.iter().enumerate() {
+                let (bx, by) = if turned { (127 - x, 63 - y) } else { (x, y) };
+                if (*pixel != [0, 0, 0]) != lit(bx, by) {
+                    mismatched += 1;
+                }
+            }
+        }
+        if mismatched == 0 {
+            assert!(
+                buffer.iter().any(|b| *b != 0),
+                "and there is a picture to compare"
+            );
+            return;
+        }
+        run_ms(m, 2);
+    }
+    panic!("the glass never showed the buffer (turned {turned}): {mismatched} pixels differ");
 }

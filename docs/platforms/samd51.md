@@ -211,7 +211,14 @@ will not start without, and runs a released firmware to its main loop:
   flash holds, so the firmware's key derivations agree with the chip's;
 * PA23 wired to the part's SDA pin, because the firmware wakes the chip by
   driving SDA low as a GPIO and handing the pin back to SERCOM5;
-* the sliders on ADC0's PTC, touched through the `ptc` port.
+* the sliders on ADC0's PTC, touched through the `ptc` port;
+* the **SH1107** OLED on SERCOM3's SPI — `solomon.ssd1306` with
+  `variant = "sh1107"`: chip select on PA19 (wired to SERCOM3's `ss`), D/C on
+  PB17, reset on PB16 (BitBox02 firmware `src/platform/bitbox02_pins.h`). The
+  SH1107 puts RAM columns on its commons and pages on its segments; the glass
+  is described by `com-base = 96` and `seg-flip`, which is what the
+  firmware's two orientations (`A1h`/`C0h`/offset 96, and `A0h`/`C8h`/offset
+  32) assume. `--screenshot` and `--window` show the picture.
 
 The image is the application at 0x10000 (a released `*.signed.bin` minus its
 588-byte header) with its first 0x400 bytes also at zero, so the core boots
