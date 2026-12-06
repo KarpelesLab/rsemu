@@ -1855,7 +1855,7 @@ impl<'a> Exec<'a> {
     }
 
     // -----------------------------------------------------------------
-    // The ESP32-S3's PIE (pie.rs; TRM v1.8 §1.8)
+    // The ESP32-S3's PIE (pie/mod.rs; TRM v1.8 §1.8)
     // -----------------------------------------------------------------
 
     /// Load `words` little-endian words from `addr`, aligned down to their

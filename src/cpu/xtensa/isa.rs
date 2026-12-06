@@ -114,8 +114,12 @@ pub enum Req {
     /// `SALT`/`SALTU`, the LX7's set-if-less-than.
     Salt,
     /// The ESP32-S3's Processor Instruction Extensions, coprocessor 3
-    /// (`pie.rs`).
+    /// (`pie/mod.rs`).
     Pie,
+    /// The ESP32-S3's dedicated-GPIO instructions (`EE.GET_GPIO_IN` and the
+    /// `GPIO_OUT` writes): PIE's, but touching no coprocessor-3 state, so
+    /// not gated by `CPENABLE[3]` (`pie/mod.rs`).
+    PieGpio,
 }
 
 impl Req {
@@ -151,6 +155,7 @@ impl Req {
             Req::DensityDebug => "density+debug",
             Req::Salt => "salt",
             Req::Pie => "pie",
+            Req::PieGpio => "pie-gpio",
         }
     }
 
@@ -305,7 +310,7 @@ pub enum Fmt {
     MacDdLd,
     /// `mw, as` — `LDINC`, `LDDEC`.
     MacLd,
-    /// An ESP32-S3 PIE row: its fields and operand order are in `pie.rs`.
+    /// An ESP32-S3 PIE row: its fields and operand order are in `pie/mod.rs`.
     Pie,
 }
 
@@ -622,6 +627,10 @@ isa! {
     0xff000f 0xbb0000 3 MovgezS  "movgez.s" FMovA    Fp         "move if an address register is not negative";
     0xff000f 0xcb0000 3 MovfS    "movf.s"   FMovB    Fp         "move if a boolean is false";
     0xff000f 0xdb0000 3 MovtS    "movt.s"   FMovB    Fp         "move if a boolean is true";
+    // ESP32-S3 PIE (pie/mod.rs): its two 24-bit rows in op0 0, the CUST0 and
+    // CUST1 spaces (op1 6 and 7) of the 2010 opcode map.
+    0x0f000f 0x060000 3 EeLdf64Xp                    "ee.ldf.64.xp"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.28";
+    0x0f000f 0x070000 3 EeStf64Xp                    "ee.stf.64.xp"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.68";
 
     // -- L32R, LSAI and LSCI (Tables 7-192, 7-216, 7-220) -------------------
     0x00000f 0x000001 3 L32r     "l32r"     L32r     Core       "load a PC-relative literal";
@@ -648,58 +657,140 @@ isa! {
     // One row per operation *family*: the low two bits of `op1` pick the
     // operand halves (LL, HL, LH, HH), which the interpreter reads from the
     // word and the disassembler spells out in place of the `*`.
-    // ESP32-S3 PIE, coprocessor 3 (pie.rs; TRM v1.8 §1.8). The S3 carries
+    // ESP32-S3 PIE, coprocessor 3 (pie/mod.rs; TRM v1.8 §1.8). The S3 carries
     // MAC16 too, and a PIE word is never a valid MAC16 one; the MAC16 rows
     // below leave fields free that a real MAC16 instruction holds at zero, so
-    // PIE's more specific rows come first.
-    0xcf730f 0xcd3004 3 EeAndq                 "ee.andq"                  Pie      Pie        "ESP32-S3 PIE, TRM 1.8.1";
-    0x8f000f 0x810004 3 EeLd128UsarIp          "ee.ld.128.usar.ip"        Pie      Pie        "ESP32-S3 PIE, TRM 1.8.17";
-    0xcf700f 0x8d0004 3 EeLd128UsarXp          "ee.ld.128.usar.xp"        Pie      Pie        "ESP32-S3 PIE, TRM 1.8.18";
-    0xbf800f 0x0e0004 3 EeLdAccxIp             "ee.ld.accx.ip"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.19";
-    0xbf800f 0x1e0004 3 EeLdQaccHH32Ip         "ee.ld.qacc_h.h.32.ip"     Pie      Pie        "ESP32-S3 PIE, TRM 1.8.20";
-    0xbf800f 0x060004 3 EeLdQaccHL128Ip        "ee.ld.qacc_h.l.128.ip"    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.21";
-    0xbf800f 0x160004 3 EeLdQaccLH32Ip         "ee.ld.qacc_l.h.32.ip"     Pie      Pie        "ESP32-S3 PIE, TRM 1.8.22";
-    0xbf800f 0x000004 3 EeLdQaccLL128Ip        "ee.ld.qacc_l.l.128.ip"    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.23";
-    0xbf800f 0x100004 3 EeLdUaStateIp          "ee.ld.ua_state.ip"        Pie      Pie        "ESP32-S3 PIE, TRM 1.8.24";
-    0xcf730f 0xcd7104 3 EeMovi32A              "ee.movi.32.a"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.42";
-    0xcf730f 0xcd3204 3 EeMovi32Q              "ee.movi.32.q"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.43";
-    0xcf7f2f 0xcd7f04 3 EeNotq                 "ee.notq"                  Pie      Pie        "ESP32-S3 PIE, TRM 1.8.44";
-    0xcf730f 0xcd7004 3 EeOrq                  "ee.orq"                   Pie      Pie        "ESP32-S3 PIE, TRM 1.8.45";
-    0xcf0f0f 0xcc0604 3 EeSlci2q               "ee.slci.2q"               Pie      Pie        "ESP32-S3 PIE, TRM 1.8.47";
-    0xcf000f 0x860004 3 EeSlcxxp2q             "ee.slcxxp.2q"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.48";
-    0xcf0f8f 0xcc0304 3 EeSrcQ                 "ee.src.q"                 Pie      Pie        "ESP32-S3 PIE, TRM 1.8.49";
-    0xcf0f8f 0xcc0704 3 EeSrcQQup              "ee.src.q.qup"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.52";
-    0xcf0f0f 0xcc0a04 3 EeSrci2q               "ee.srci.2q"               Pie      Pie        "ESP32-S3 PIE, TRM 1.8.53";
-    0xcf000f 0xc60004 3 EeSrcxxp2q             "ee.srcxxp.2q"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.57";
-    0xfff00f 0x7e1004 3 EeSrsAccx              "ee.srs.accx"              Pie      Pie        "ESP32-S3 PIE, TRM 1.8.58";
-    0xbf800f 0x020004 3 EeStAccxIp             "ee.st.accx.ip"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.59";
-    0xbf800f 0x120004 3 EeStQaccHH32Ip         "ee.st.qacc_h.h.32.ip"     Pie      Pie        "ESP32-S3 PIE, TRM 1.8.60";
-    0xbf800f 0x0d0004 3 EeStQaccHL128Ip        "ee.st.qacc_h.l.128.ip"    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.61";
-    0xbf800f 0x1d0004 3 EeStQaccLH32Ip         "ee.st.qacc_l.h.32.ip"     Pie      Pie        "ESP32-S3 PIE, TRM 1.8.62";
-    0xbf800f 0x0c0004 3 EeStQaccLL128Ip        "ee.st.qacc_l.l.128.ip"    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.63";
-    0xbf800f 0x1c0004 3 EeStUaStateIp          "ee.st.ua_state.ip"        Pie      Pie        "ESP32-S3 PIE, TRM 1.8.64";
-    0x8f000f 0x830004 3 EeVld128Ip             "ee.vld.128.ip"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.88";
-    0xcf700f 0x8d2004 3 EeVld128Xp             "ee.vld.128.xp"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.89";
-    0x8f000f 0x880004 3 EeVldH64Ip             "ee.vld.h.64.ip"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.90";
-    0xcf700f 0x8d6004 3 EeVldH64Xp             "ee.vld.h.64.xp"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.91";
-    0x8f000f 0x890004 3 EeVldL64Ip             "ee.vld.l.64.ip"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.92";
-    0xcf700f 0x8d3004 3 EeVldL64Xp             "ee.vld.l.64.xp"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.93";
-    0xcf7f0f 0xcd7304 3 EeVldbc16              "ee.vldbc.16"              Pie      Pie        "ESP32-S3 PIE, TRM 1.8.94";
-    0xcf7f0f 0xcd7704 3 EeVldbc32              "ee.vldbc.32"              Pie      Pie        "ESP32-S3 PIE, TRM 1.8.97";
-    0xcf7f0f 0xcd3b04 3 EeVldbc8               "ee.vldbc.8"               Pie      Pie        "ESP32-S3 PIE, TRM 1.8.100";
-    0x8f000f 0x8a0004 3 EeVst128Ip             "ee.vst.128.ip"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.192";
-    0xcf700f 0x8d7004 3 EeVst128Xp             "ee.vst.128.xp"            Pie      Pie        "ESP32-S3 PIE, TRM 1.8.193";
-    0x8f000f 0x8b0004 3 EeVstH64Ip             "ee.vst.h.64.ip"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.194";
-    0xcf700f 0xcd0004 3 EeVstH64Xp             "ee.vst.h.64.xp"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.195";
-    0x8f000f 0x840004 3 EeVstL64Ip             "ee.vst.l.64.ip"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.196";
-    0xcf700f 0xcd4004 3 EeVstL64Xp             "ee.vst.l.64.xp"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.197";
-    0xcf730f 0xcd3104 3 EeXorq                 "ee.xorq"                  Pie      Pie        "ESP32-S3 PIE, TRM 1.8.214";
-    0xffffff 0x250804 3 EeZeroAccx             "ee.zero.accx"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.215";
-    0xcf7fff 0xcd7fa4 3 EeZeroQ                "ee.zero.q"                Pie      Pie        "ESP32-S3 PIE, TRM 1.8.216";
-    0xffffff 0x250844 3 EeZeroQacc             "ee.zero.qacc"             Pie      Pie        "ESP32-S3 PIE, TRM 1.8.217";
-    0xcf700f 0xcd2004 3 LdQr                   "ld.qr"                    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.218";
-    0xcf700f 0xcd6004 3 StQr                   "st.qr"                    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.219";
-    0xcf73df 0x8f0004 3 MvQr                   "mv.qr"                    Pie      Pie        "ESP32-S3 PIE, TRM 1.8.220";
+    // PIE's more specific rows come first, and among them a row whose mask is
+    // a superset of an overlapping one precedes it (generated in that order).
+    0xffffff 0x250804 3 EeZeroAccx                   "ee.zero.accx"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.215";
+    0xffffff 0x250844 3 EeZeroQacc                   "ee.zero.qacc"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.217";
+    0xcf7fff 0xcd7f24 3 EeMovS16Qacc                 "ee.mov.s16.qacc"                  Pie      Pie      "ESP32-S3 PIE, TRM 1.8.38";
+    0xcf7fff 0xcd7f34 3 EeMovS8Qacc                  "ee.mov.s8.qacc"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.39";
+    0xcf7fff 0xcd7f64 3 EeMovU16Qacc                 "ee.mov.u16.qacc"                  Pie      Pie      "ESP32-S3 PIE, TRM 1.8.40";
+    0xcf7fff 0xcd7f74 3 EeMovU8Qacc                  "ee.mov.u8.qacc"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.41";
+    0xcf7fff 0xcd7fa4 3 EeZeroQ                      "ee.zero.q"                        Pie      Pie      "ESP32-S3 PIE, TRM 1.8.216";
+    0xffff0f 0x650804 3 EeGetGpioIn                  "ee.get_gpio_in"                   Pie      PieGpio  "ESP32-S3 PIE, TRM 1.8.16";
+    0xcf7f2f 0xcd7f04 3 EeNotq                       "ee.notq"                          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.44";
+    0xffa0ff 0x1a0084 3 EeVmulasS16Accx              "ee.vmulas.s16.accx"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.134";
+    0xffa0ff 0x1a2084 3 EeVmulasS16Qacc              "ee.vmulas.s16.qacc"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.139";
+    0xffa0ff 0x1a00c4 3 EeVmulasS8Accx               "ee.vmulas.s8.accx"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.146";
+    0xffa0ff 0x1a20c4 3 EeVmulasS8Qacc               "ee.vmulas.s8.qacc"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.151";
+    0xffa0ff 0x0a0084 3 EeVmulasU16Accx              "ee.vmulas.u16.accx"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.158";
+    0xffa0ff 0x0a2084 3 EeVmulasU16Qacc              "ee.vmulas.u16.qacc"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.163";
+    0xffa0ff 0x0a00c4 3 EeVmulasU8Accx               "ee.vmulas.u8.accx"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.170";
+    0xffa0ff 0x0a20c4 3 EeVmulasU8Qacc               "ee.vmulas.u8.qacc"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.175";
+    0xcf7f8f 0xcd3f04 3 EeVsl32                      "ee.vsl.32"                        Pie      Pie      "ESP32-S3 PIE, TRM 1.8.186";
+    0xcf7f8f 0xcd3f84 3 EeVsr32                      "ee.vsr.32"                        Pie      Pie      "ESP32-S3 PIE, TRM 1.8.191";
+    0xcf0fff 0xcc0384 3 EeVunzip16                   "ee.vunzip.16"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.207";
+    0xcf0fff 0xcc0394 3 EeVunzip32                   "ee.vunzip.32"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.208";
+    0xcf0fff 0xcc03a4 3 EeVunzip8                    "ee.vunzip.8"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.209";
+    0xcf0fff 0xcc03b4 3 EeVzip16                     "ee.vzip.16"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.210";
+    0xcf0fff 0xcc03c4 3 EeVzip32                     "ee.vzip.32"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.211";
+    0xcf0fff 0xcc03d4 3 EeVzip8                      "ee.vzip.8"                        Pie      Pie      "ESP32-S3 PIE, TRM 1.8.212";
+    0xcf73df 0x8f0004 3 MvQr                         "mv.qr"                            Pie      Pie      "ESP32-S3 PIE, TRM 1.8.220";
+    0xcf7f0f 0xcd7b04 3 EeBitrev                     "ee.bitrev"                        Pie      Pie      "ESP32-S3 PIE, TRM 1.8.2";
+    0xcf7f0f 0xcd7204 3 EeSrcmbS16Qacc               "ee.srcmb.s16.qacc"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.54";
+    0xcf7f0f 0xcd7a04 3 EeSrcmbS8Qacc                "ee.srcmb.s8.qacc"                 Pie      Pie      "ESP32-S3 PIE, TRM 1.8.55";
+    0xcf7f0f 0xcd7304 3 EeVldbc16                    "ee.vldbc.16"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.94";
+    0xcf7f0f 0xcd7704 3 EeVldbc32                    "ee.vldbc.32"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.97";
+    0xcf7f0f 0xcd3b04 3 EeVldbc8                     "ee.vldbc.8"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.100";
+    0xfff00f 0x764004 3 EeClrBitGpioOut              "ee.clr_bit_gpio_out"              Pie      PieGpio  "ESP32-S3 PIE, TRM 1.8.3";
+    0xcf7b0f 0xcd3304 3 EeFftVstR32Decp              "ee.fft.vst.r32.decp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.15";
+    0xfff00f 0x7e4004 3 EeLdqaS16128Xp               "ee.ldqa.s16.128.xp"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.30";
+    0xfff00f 0x714004 3 EeLdqaS8128Xp                "ee.ldqa.s8.128.xp"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.32";
+    0xfff00f 0x7a4004 3 EeLdqaU16128Xp               "ee.ldqa.u16.128.xp"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.34";
+    0xfff00f 0x704004 3 EeLdqaU8128Xp                "ee.ldqa.u8.128.xp"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.36";
+    0xfff00f 0x754004 3 EeSetBitGpioOut              "ee.set_bit_gpio_out"              Pie      PieGpio  "ESP32-S3 PIE, TRM 1.8.46";
+    0xfff00f 0x7e1004 3 EeSrsAccx                    "ee.srs.accx"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.58";
+    0xfff00f 0x724004 3 EeWrMaskGpioOut              "ee.wr_mask_gpio_out"              Pie      PieGpio  "ESP32-S3 PIE, TRM 1.8.213";
+    0xcf730f 0xcd3004 3 EeAndq                       "ee.andq"                          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.1";
+    0xcf730f 0xcd7104 3 EeMovi32A                    "ee.movi.32.a"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.42";
+    0xcf730f 0xcd3204 3 EeMovi32Q                    "ee.movi.32.q"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.43";
+    0xcf730f 0xcd7004 3 EeOrq                        "ee.orq"                           Pie      Pie      "ESP32-S3 PIE, TRM 1.8.45";
+    0xcf0f8f 0xcc0304 3 EeSrcQ                       "ee.src.q"                         Pie      Pie      "ESP32-S3 PIE, TRM 1.8.49";
+    0xcf0f8f 0xcc0704 3 EeSrcQQup                    "ee.src.q.qup"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.52";
+    0xcf20ff 0x8e0064 3 EeVaddsS16                   "ee.vadds.s16"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.70";
+    0xcf20ff 0x8e0074 3 EeVaddsS32                   "ee.vadds.s32"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.73";
+    0xcf20ff 0x8e0084 3 EeVaddsS8                    "ee.vadds.s8"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.76";
+    0xcf20ff 0x8e0094 3 EeVcmpEqS16                  "ee.vcmp.eq.s16"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.79";
+    0xcf20ff 0x8e00a4 3 EeVcmpEqS32                  "ee.vcmp.eq.s32"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.80";
+    0xcf20ff 0x8e00b4 3 EeVcmpEqS8                   "ee.vcmp.eq.s8"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.81";
+    0xcf20ff 0x8e00c4 3 EeVcmpGtS16                  "ee.vcmp.gt.s16"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.82";
+    0xcf20ff 0x8e00d4 3 EeVcmpGtS32                  "ee.vcmp.gt.s32"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.83";
+    0xcf20ff 0x8e00e4 3 EeVcmpGtS8                   "ee.vcmp.gt.s8"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.84";
+    0xcf20ff 0x8e00f4 3 EeVcmpLtS16                  "ee.vcmp.lt.s16"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.85";
+    0xcf20ff 0x8e2004 3 EeVcmpLtS32                  "ee.vcmp.lt.s32"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.86";
+    0xcf20ff 0x8e2014 3 EeVcmpLtS8                   "ee.vcmp.lt.s8"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.87";
+    0xcf20ff 0x8e2024 3 EeVmaxS16                    "ee.vmax.s16"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.104";
+    0xcf20ff 0x8e2034 3 EeVmaxS32                    "ee.vmax.s32"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.107";
+    0xcf20ff 0x8e2044 3 EeVmaxS8                     "ee.vmax.s8"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.110";
+    0xcf20ff 0x8e2054 3 EeVminS16                    "ee.vmin.s16"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.113";
+    0xcf20ff 0x8e2064 3 EeVminS32                    "ee.vmin.s32"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.116";
+    0xcf20ff 0x8e2074 3 EeVminS8                     "ee.vmin.s8"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.119";
+    0xcf20ff 0x8e2084 3 EeVmulS16                    "ee.vmul.s16"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.122";
+    0xcf20ff 0x8e2094 3 EeVmulS8                     "ee.vmul.s8"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.125";
+    0xcf20ff 0x8e20a4 3 EeVmulU16                    "ee.vmul.u16"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.128";
+    0xcf20ff 0x8e20b4 3 EeVmulU8                     "ee.vmul.u8"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.131";
+    0xcf20ff 0x8e20c4 3 EeVsmulasS16Qacc             "ee.vsmulas.s16.qacc"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.187";
+    0xcf20ff 0x8e20d4 3 EeVsubsS16                   "ee.vsubs.s16"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.198";
+    0xcf20ff 0x8e20e4 3 EeVsubsS32                   "ee.vsubs.s32"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.201";
+    0xcf20ff 0x8e20f4 3 EeVsubsS8                    "ee.vsubs.s8"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.204";
+    0xcf730f 0xcd3104 3 EeXorq                       "ee.xorq"                          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.214";
+    0xcf0f0f 0xcc0604 3 EeSlci2q                     "ee.slci.2q"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.47";
+    0xcf0f0f 0xcc0a04 3 EeSrci2q                     "ee.srci.2q"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.53";
+    0xcf0f0f 0xcc0e04 3 EeSrcq128StIncp              "ee.srcq.128.st.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.56";
+    0xcf0f0f 0xcc0204 3 EeVldhbc16Incp               "ee.vldhbc.16.incp"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.103";
+    0xcf20ef 0x8e0044 3 EeVsmulasS8Qacc              "ee.vsmulas.s8.qacc"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.189";
+    0xcf20cf 0x8e0004 3 EeCmulS16                    "ee.cmul.s16"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.4";
+    0xcf700f 0x8d0004 3 EeLd128UsarXp                "ee.ld.128.usar.xp"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.18";
+    0xcf700f 0x8d2004 3 EeVld128Xp                   "ee.vld.128.xp"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.89";
+    0xcf700f 0x8d6004 3 EeVldH64Xp                   "ee.vld.h.64.xp"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.91";
+    0xcf700f 0x8d3004 3 EeVldL64Xp                   "ee.vld.l.64.xp"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.93";
+    0xcf700f 0x8d4004 3 EeVldbc16Xp                  "ee.vldbc.16.xp"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.96";
+    0xcf700f 0x8d1004 3 EeVldbc32Xp                  "ee.vldbc.32.xp"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.99";
+    0xcf700f 0x8d5004 3 EeVldbc8Xp                   "ee.vldbc.8.xp"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.102";
+    0xcf700f 0xcd1004 3 EeVreluS16                   "ee.vrelu.s16"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.184";
+    0xcf700f 0xcd5004 3 EeVreluS8                    "ee.vrelu.s8"                      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.185";
+    0xcf700f 0x8d7004 3 EeVst128Xp                   "ee.vst.128.xp"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.193";
+    0xcf700f 0xcd0004 3 EeVstH64Xp                   "ee.vst.h.64.xp"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.195";
+    0xcf700f 0xcd4004 3 EeVstL64Xp                   "ee.vst.l.64.xp"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.197";
+    0xcf700f 0xcd2004 3 LdQr                         "ld.qr"                            Pie      Pie      "ESP32-S3 PIE, TRM 1.8.218";
+    0xcf700f 0xcd6004 3 StQr                         "st.qr"                            Pie      Pie      "ESP32-S3 PIE, TRM 1.8.219";
+    0xbf800f 0x0e0004 3 EeLdAccxIp                   "ee.ld.accx.ip"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.19";
+    0xbf800f 0x1e0004 3 EeLdQaccHH32Ip               "ee.ld.qacc_h.h.32.ip"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.20";
+    0xbf800f 0x060004 3 EeLdQaccHL128Ip              "ee.ld.qacc_h.l.128.ip"            Pie      Pie      "ESP32-S3 PIE, TRM 1.8.21";
+    0xbf800f 0x160004 3 EeLdQaccLH32Ip               "ee.ld.qacc_l.h.32.ip"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.22";
+    0xbf800f 0x000004 3 EeLdQaccLL128Ip              "ee.ld.qacc_l.l.128.ip"            Pie      Pie      "ESP32-S3 PIE, TRM 1.8.23";
+    0xbf800f 0x100004 3 EeLdUaStateIp                "ee.ld.ua_state.ip"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.24";
+    0xbf800f 0x010004 3 EeLdqaS16128Ip               "ee.ldqa.s16.128.ip"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.29";
+    0xbf800f 0x110004 3 EeLdqaS8128Ip                "ee.ldqa.s8.128.ip"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.31";
+    0xbf800f 0x050004 3 EeLdqaU16128Ip               "ee.ldqa.u16.128.ip"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.33";
+    0xbf800f 0x150004 3 EeLdqaU8128Ip                "ee.ldqa.u8.128.ip"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.35";
+    0xbf800f 0x020004 3 EeStAccxIp                   "ee.st.accx.ip"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.59";
+    0xbf800f 0x120004 3 EeStQaccHH32Ip               "ee.st.qacc_h.h.32.ip"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.60";
+    0xbf800f 0x0d0004 3 EeStQaccHL128Ip              "ee.st.qacc_h.l.128.ip"            Pie      Pie      "ESP32-S3 PIE, TRM 1.8.61";
+    0xbf800f 0x1d0004 3 EeStQaccLH32Ip               "ee.st.qacc_l.h.32.ip"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.62";
+    0xbf800f 0x0c0004 3 EeStQaccLL128Ip              "ee.st.qacc_l.l.128.ip"            Pie      Pie      "ESP32-S3 PIE, TRM 1.8.63";
+    0xbf800f 0x1c0004 3 EeStUaStateIp                "ee.st.ua_state.ip"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.64";
+    0xcf020f 0xcc0004 3 EeFftR2bfS16                 "ee.fft.r2bf.s16"                  Pie      Pie      "ESP32-S3 PIE, TRM 1.8.13";
+    0xef000f 0x870004 3 EeVmulasS16QaccLdbcIncp      "ee.vmulas.s16.qacc.ldbc.incp"     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.144";
+    0xef000f 0xa70004 3 EeVmulasS8QaccLdbcIncp       "ee.vmulas.s8.qacc.ldbc.incp"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.156";
+    0xef000f 0xc70004 3 EeVmulasU16QaccLdbcIncp      "ee.vmulas.u16.qacc.ldbc.incp"     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.168";
+    0xef000f 0xe70004 3 EeVmulasU8QaccLdbcIncp       "ee.vmulas.u8.qacc.ldbc.incp"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.180";
+    0xcf200f 0x8c0004 3 EeVpreluS16                  "ee.vprelu.s16"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.182";
+    0xcf200f 0x8c2004 3 EeVpreluS8                   "ee.vprelu.s8"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.183";
+    0xcf000f 0x860004 3 EeSlcxxp2q                   "ee.slcxxp.2q"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.48";
+    0xcf000f 0xc60004 3 EeSrcxxp2q                   "ee.srcxxp.2q"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.57";
+    0xcf000f 0x850004 3 EeVldbc16Ip                  "ee.vldbc.16.ip"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.95";
+    0xcf000f 0xc50004 3 EeVldbc8Ip                   "ee.vldbc.8.ip"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.101";
+    0x8f000f 0x810004 3 EeLd128UsarIp                "ee.ld.128.usar.ip"                Pie      Pie      "ESP32-S3 PIE, TRM 1.8.17";
+    0x8f000f 0x830004 3 EeVld128Ip                   "ee.vld.128.ip"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.88";
+    0x8f000f 0x880004 3 EeVldH64Ip                   "ee.vld.h.64.ip"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.90";
+    0x8f000f 0x890004 3 EeVldL64Ip                   "ee.vld.l.64.ip"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.92";
+    0x8f000f 0x820004 3 EeVldbc32Ip                  "ee.vldbc.32.ip"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.98";
+    0x8f000f 0x8a0004 3 EeVst128Ip                   "ee.vst.128.ip"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.192";
+    0x8f000f 0x8b0004 3 EeVstH64Ip                   "ee.vst.h.64.ip"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.194";
+    0x8f000f 0x840004 3 EeVstL64Ip                   "ee.vst.l.64.ip"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.196";
     0xfc000f 0x080004 3 MulaDdLdinc "mula.dd.*.ldinc" MacDdLd Mac16 "multiply-accumulate two MAC16 registers, load with increment";
     0xfc000f 0x180004 3 MulaDdLddec "mula.dd.*.lddec" MacDdLd Mac16 "multiply-accumulate two MAC16 registers, load with decrement";
     0xfc000f 0x240004 3 MulDd    "mul.dd.*"  MacDd   Mac16      "multiply two MAC16 registers";
@@ -774,8 +865,95 @@ isa! {
     0x00ffff 0x00f03d 2 NopN     "nop.n"    None       Density  "no operation, narrow";
     0x00ffff 0x00f06d 2 IllN     "ill.n"    None       Density  "illegal instruction, narrow";
     // ESP32-S3 PIE, 32 bits wide: op0 is 111x, the low bit a register field.
-    0xfc000c0e 0xe000000e 4 EeSrcQLdIp             "ee.src.q.ld.ip"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.50";
-    0xff88300e 0xe800000e 4 EeSrcQLdXp             "ee.src.q.ld.xp"           Pie      Pie        "ESP32-S3 PIE, TRM 1.8.51";
+    0xff082f0e 0xe808040e 4 EeFftR2bfS16StIncp           "ee.fft.r2bf.s16.st.incp"          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.14";
+    0xfe700f0e 0xe0700d0e 4 EeLdxq32                     "ee.ldxq.32"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.37";
+    0xfe070f0e 0xe600000e 4 EeStxq32                     "ee.stxq.32"                       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.69";
+    0xfc700f0e 0xe0200d0e 4 EeVaddsS16LdIncp             "ee.vadds.s16.ld.incp"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.71";
+    0xff080f0e 0xe408000e 4 EeVaddsS16StIncp             "ee.vadds.s16.st.incp"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.72";
+    0xfc700f0e 0xe0300d0e 4 EeVaddsS32LdIncp             "ee.vadds.s32.ld.incp"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.74";
+    0xff080f0e 0xe408010e 4 EeVaddsS32StIncp             "ee.vadds.s32.st.incp"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.75";
+    0xfc700f0e 0xe0100c0e 4 EeVaddsS8LdIncp              "ee.vadds.s8.ld.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.77";
+    0xff080f0e 0xe408020e 4 EeVaddsS8StIncp              "ee.vadds.s8.st.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.78";
+    0xfc700f0e 0xe0100d0e 4 EeVmaxS16LdIncp              "ee.vmax.s16.ld.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.105";
+    0xff080f0e 0xe408030e 4 EeVmaxS16StIncp              "ee.vmax.s16.st.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.106";
+    0xfc700f0e 0xe0100e0e 4 EeVmaxS32LdIncp              "ee.vmax.s32.ld.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.108";
+    0xff080f0e 0xe500000e 4 EeVmaxS32StIncp              "ee.vmax.s32.st.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.109";
+    0xfc700f0e 0xe0100f0e 4 EeVmaxS8LdIncp               "ee.vmax.s8.ld.incp"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.111";
+    0xff080f0e 0xe508000e 4 EeVmaxS8StIncp               "ee.vmax.s8.st.incp"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.112";
+    0xfc700f0e 0xe0200e0e 4 EeVminS16LdIncp              "ee.vmin.s16.ld.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.114";
+    0xff080f0e 0xe500010e 4 EeVminS16StIncp              "ee.vmin.s16.st.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.115";
+    0xfc700f0e 0xe0300e0e 4 EeVminS32LdIncp              "ee.vmin.s32.ld.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.117";
+    0xff080f0e 0xe508010e 4 EeVminS32StIncp              "ee.vmin.s32.st.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.118";
+    0xfc700f0e 0xe0200f0e 4 EeVminS8LdIncp               "ee.vmin.s8.ld.incp"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.120";
+    0xff080f0e 0xe500020e 4 EeVminS8StIncp               "ee.vmin.s8.st.incp"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.121";
+    0xfc700f0e 0xe0300f0e 4 EeVmulS16LdIncp              "ee.vmul.s16.ld.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.123";
+    0xff080f0e 0xe508020e 4 EeVmulS16StIncp              "ee.vmul.s16.st.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.124";
+    0xfc700f0e 0xe0400c0e 4 EeVmulS8LdIncp               "ee.vmul.s8.ld.incp"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.126";
+    0xff080f0e 0xe500030e 4 EeVmulS8StIncp               "ee.vmul.s8.st.incp"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.127";
+    0xfc700f0e 0xe0500c0e 4 EeVmulU16LdIncp              "ee.vmul.u16.ld.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.129";
+    0xff080f0e 0xe508030e 4 EeVmulU16StIncp              "ee.vmul.u16.st.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.130";
+    0xfc700f0e 0xe0600c0e 4 EeVmulU8LdIncp               "ee.vmul.u8.ld.incp"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.132";
+    0xff080f0e 0xe808000e 4 EeVmulU8StIncp               "ee.vmul.u8.st.incp"               Pie      Pie      "ESP32-S3 PIE, TRM 1.8.133";
+    0xfc700f0e 0xe0700c0e 4 EeVsmulasS16QaccLdIncp       "ee.vsmulas.s16.qacc.ld.incp"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.188";
+    0xfc700f0e 0xe0400d0e 4 EeVsubsS16LdIncp             "ee.vsubs.s16.ld.incp"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.199";
+    0xff080f0e 0xe808010e 4 EeVsubsS16StIncp             "ee.vsubs.s16.st.incp"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.200";
+    0xfc700f0e 0xe0500d0e 4 EeVsubsS32LdIncp             "ee.vsubs.s32.ld.incp"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.202";
+    0xff080f0e 0xe808020e 4 EeVsubsS32StIncp             "ee.vsubs.s32.st.incp"             Pie      Pie      "ESP32-S3 PIE, TRM 1.8.203";
+    0xfc700f0e 0xe0600d0e 4 EeVsubsS8LdIncp              "ee.vsubs.s8.ld.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.205";
+    0xff080f0e 0xe808030e 4 EeVsubsS8StIncp              "ee.vsubs.s8.st.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.206";
+    0xff88300e 0xe800000e 4 EeSrcQLdXp                   "ee.src.q.ld.xp"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.51";
+    0xfc77000e 0xf010000e 4 EeVmulasS16AccxLdXp          "ee.vmulas.s16.accx.ld.xp"         Pie      Pie      "ESP32-S3 PIE, TRM 1.8.137";
+    0xfc77000e 0xf011000e 4 EeVmulasS16QaccLdXp          "ee.vmulas.s16.qacc.ld.xp"         Pie      Pie      "ESP32-S3 PIE, TRM 1.8.142";
+    0xfc77000e 0xf012000e 4 EeVmulasS8AccxLdXp           "ee.vmulas.s8.accx.ld.xp"          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.149";
+    0xfc77000e 0xf013000e 4 EeVmulasS8QaccLdXp           "ee.vmulas.s8.qacc.ld.xp"          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.154";
+    0xfc77000e 0xf014000e 4 EeVmulasU16AccxLdXp          "ee.vmulas.u16.accx.ld.xp"         Pie      Pie      "ESP32-S3 PIE, TRM 1.8.161";
+    0xfc77000e 0xf015000e 4 EeVmulasU16QaccLdXp          "ee.vmulas.u16.qacc.ld.xp"         Pie      Pie      "ESP32-S3 PIE, TRM 1.8.166";
+    0xfc77000e 0xf016000e 4 EeVmulasU8AccxLdXp           "ee.vmulas.u8.accx.ld.xp"          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.173";
+    0xfc77000e 0xf017000e 4 EeVmulasU8QaccLdXp           "ee.vmulas.u8.qacc.ld.xp"          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.178";
+    0xfc600f0e 0xe0200c0e 4 EeVsmulasS8QaccLdIncp        "ee.vsmulas.s8.qacc.ld.incp"       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.190";
+    0xfc700c0e 0xe0000c0e 4 EeCmulS16LdIncp              "ee.cmul.s16.ld.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.5";
+    0xff080c0e 0xe400000e 4 EeCmulS16StIncp              "ee.cmul.s16.st.incp"              Pie      Pie      "ESP32-S3 PIE, TRM 1.8.6";
+    0xf077000e 0xf000000e 4 EeVmulasS16AccxLdIp          "ee.vmulas.s16.accx.ld.ip"         Pie      Pie      "ESP32-S3 PIE, TRM 1.8.135";
+    0xf077000e 0xf001000e 4 EeVmulasS16QaccLdIp          "ee.vmulas.s16.qacc.ld.ip"         Pie      Pie      "ESP32-S3 PIE, TRM 1.8.140";
+    0xfc000f0e 0xe000080e 4 EeVmulasS16QaccLdbcIncpQup   "ee.vmulas.s16.qacc.ldbc.incp.qup" Pie      Pie      "ESP32-S3 PIE, TRM 1.8.145";
+    0xf077000e 0xf002000e 4 EeVmulasS8AccxLdIp           "ee.vmulas.s8.accx.ld.ip"          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.147";
+    0xf077000e 0xf003000e 4 EeVmulasS8QaccLdIp           "ee.vmulas.s8.qacc.ld.ip"          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.152";
+    0xfc000f0e 0xe000090e 4 EeVmulasS8QaccLdbcIncpQup    "ee.vmulas.s8.qacc.ldbc.incp.qup"  Pie      Pie      "ESP32-S3 PIE, TRM 1.8.157";
+    0xf077000e 0xf004000e 4 EeVmulasU16AccxLdIp          "ee.vmulas.u16.accx.ld.ip"         Pie      Pie      "ESP32-S3 PIE, TRM 1.8.159";
+    0xf077000e 0xf005000e 4 EeVmulasU16QaccLdIp          "ee.vmulas.u16.qacc.ld.ip"         Pie      Pie      "ESP32-S3 PIE, TRM 1.8.164";
+    0xfc000f0e 0xe0000a0e 4 EeVmulasU16QaccLdbcIncpQup   "ee.vmulas.u16.qacc.ldbc.incp.qup" Pie      Pie      "ESP32-S3 PIE, TRM 1.8.169";
+    0xf077000e 0xf006000e 4 EeVmulasU8AccxLdIp           "ee.vmulas.u8.accx.ld.ip"          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.171";
+    0xf077000e 0xf007000e 4 EeVmulasU8QaccLdIp           "ee.vmulas.u8.qacc.ld.ip"          Pie      Pie      "ESP32-S3 PIE, TRM 1.8.176";
+    0xfc000f0e 0xe0000b0e 4 EeVmulasU8QaccLdbcIncpQup    "ee.vmulas.u8.qacc.ldbc.incp.qup"  Pie      Pie      "ESP32-S3 PIE, TRM 1.8.181";
+    0xfc000e0e 0xe000040e 4 EeLdf64Ip                    "ee.ldf.64.ip"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.27";
+    0xfc000e0e 0xe000060e 4 EeStf64Ip                    "ee.stf.64.ip"                     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.67";
+    0xfc000c0e 0xe000000e 4 EeSrcQLdIp                   "ee.src.q.ld.ip"                   Pie      Pie      "ESP32-S3 PIE, TRM 1.8.50";
+    0xfc00000e 0xd000000e 4 EeFftAmsS16LdIncp            "ee.fft.ams.s16.ld.incp"           Pie      Pie      "ESP32-S3 PIE, TRM 1.8.7";
+    0xfc00000e 0xd400000e 4 EeFftAmsS16LdIncpUaup        "ee.fft.ams.s16.ld.incp.uaup"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.8";
+    0xfc00000e 0xd800000e 4 EeFftAmsS16LdR32Decp         "ee.fft.ams.s16.ld.r32.decp"       Pie      Pie      "ESP32-S3 PIE, TRM 1.8.9";
+    0xfc00000e 0xdc00000e 4 EeFftCmulS16LdXp             "ee.fft.cmul.s16.ld.xp"            Pie      Pie      "ESP32-S3 PIE, TRM 1.8.11";
+    0xfc00000e 0xb000000e 4 EeVmulasS16AccxLdXpQup       "ee.vmulas.s16.accx.ld.xp.qup"     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.138";
+    0xfc00000e 0xb400000e 4 EeVmulasS16QaccLdXpQup       "ee.vmulas.s16.qacc.ld.xp.qup"     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.143";
+    0xfc00000e 0xb800000e 4 EeVmulasS8AccxLdXpQup        "ee.vmulas.s8.accx.ld.xp.qup"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.150";
+    0xfc00000e 0xbc00000e 4 EeVmulasS8QaccLdXpQup        "ee.vmulas.s8.qacc.ld.xp.qup"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.155";
+    0xfc00000e 0xc000000e 4 EeVmulasU16AccxLdXpQup       "ee.vmulas.u16.accx.ld.xp.qup"     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.162";
+    0xfc00000e 0xc400000e 4 EeVmulasU16QaccLdXpQup       "ee.vmulas.u16.qacc.ld.xp.qup"     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.167";
+    0xfc00000e 0xc800000e 4 EeVmulasU8AccxLdXpQup        "ee.vmulas.u8.accx.ld.xp.qup"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.174";
+    0xfc00000e 0xcc00000e 4 EeVmulasU8QaccLdXpQup        "ee.vmulas.u8.qacc.ld.xp.qup"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.179";
+    0xf800000e 0xa000000e 4 EeFftAmsS16StIncp            "ee.fft.ams.s16.st.incp"           Pie      Pie      "ESP32-S3 PIE, TRM 1.8.10";
+    0xf800000e 0xa800000e 4 EeFftCmulS16StXp             "ee.fft.cmul.s16.st.xp"            Pie      Pie      "ESP32-S3 PIE, TRM 1.8.12";
+    0xf800000e 0x8000000e 4 EeLdf128Ip                   "ee.ldf.128.ip"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.25";
+    0xf800000e 0x8800000e 4 EeLdf128Xp                   "ee.ldf.128.xp"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.26";
+    0xf800000e 0x9000000e 4 EeStf128Ip                   "ee.stf.128.ip"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.65";
+    0xf800000e 0x9800000e 4 EeStf128Xp                   "ee.stf.128.xp"                    Pie      Pie      "ESP32-S3 PIE, TRM 1.8.66";
+    0xf000000e 0x0000000e 4 EeVmulasS16AccxLdIpQup       "ee.vmulas.s16.accx.ld.ip.qup"     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.136";
+    0xf000000e 0x1000000e 4 EeVmulasS16QaccLdIpQup       "ee.vmulas.s16.qacc.ld.ip.qup"     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.141";
+    0xf000000e 0x2000000e 4 EeVmulasS8AccxLdIpQup        "ee.vmulas.s8.accx.ld.ip.qup"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.148";
+    0xf000000e 0x3000000e 4 EeVmulasS8QaccLdIpQup        "ee.vmulas.s8.qacc.ld.ip.qup"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.153";
+    0xf000000e 0x4000000e 4 EeVmulasU16AccxLdIpQup       "ee.vmulas.u16.accx.ld.ip.qup"     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.160";
+    0xf000000e 0x5000000e 4 EeVmulasU16QaccLdIpQup       "ee.vmulas.u16.qacc.ld.ip.qup"     Pie      Pie      "ESP32-S3 PIE, TRM 1.8.165";
+    0xf000000e 0x6000000e 4 EeVmulasU8AccxLdIpQup        "ee.vmulas.u8.accx.ld.ip.qup"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.172";
+    0xf000000e 0x7000000e 4 EeVmulasU8QaccLdIpQup        "ee.vmulas.u8.qacc.ld.ip.qup"      Pie      Pie      "ESP32-S3 PIE, TRM 1.8.177";
 }
 
 /// Where each `op0`'s rows start and end in [`TABLE`].

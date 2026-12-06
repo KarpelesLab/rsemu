@@ -277,7 +277,7 @@ pub struct Options {
     /// all Xtensa LX Processors*, 2022): the LX7's, which ESP-IDF's
     /// compiler emits for the S3. The 2010 manual predates them.
     pub salt: bool,
-    /// The ESP32-S3's Processor Instruction Extensions (`pie.rs`; TRM v1.8
+    /// The ESP32-S3's Processor Instruction Extensions (`pie`; TRM v1.8
     /// chapter 1): the vector unit, as coprocessor 3.
     pub pie: bool,
 }
@@ -309,7 +309,7 @@ impl Options {
             Req::Debug => self.debug,
             Req::ExternRegs => self.extern_regs,
             Req::Salt => self.salt,
-            Req::Pie => self.pie,
+            Req::Pie | Req::PieGpio => self.pie,
             Req::DensityWindowed => self.density && self.windowed,
             Req::DensityDebug => self.density && self.debug,
         }
