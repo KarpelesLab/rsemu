@@ -3923,3 +3923,85 @@ fn the_port_skips_protected_pages_and_refuses_a_mass_erase_under_them() {
     Device::reset(&flash, ResetKind::Warm);
     assert_ne!(port.register(ACR) & WB_ACR_EMPTY, 0);
 }
+
+// ---------------------------------------------------------------------------
+// The F2/F4 datasheet times (rsemu#175)
+// ---------------------------------------------------------------------------
+
+/// An F407 on the 8 MHz HSE its boards give it, told that rate.
+fn f4_timed(extra: &[(&str, u64)]) -> Flash {
+    let mut props = Props::new()
+        .with("variant", Value::Str(String::from("f4")))
+        .with("size", Value::Uint(F4_SIZE))
+        .with("clock-hz", Value::Uint(8_000_000));
+    for (name, value) in extra {
+        props = props.with(*name, Value::Uint(*value));
+    }
+    Flash::new(&props).expect("a timed F4")
+}
+
+/// The ticks the running operation has left.
+fn left(flash: &Flash) -> u64 {
+    Device::next_event_tick(flash).expect("an operation") - Device::current_tick(flash)
+}
+
+#[test]
+fn an_f4_given_its_clock_takes_the_datasheet_times_for_its_psize() {
+    // tPROG: 16 µs, 128 ticks of 8 MHz, at every PSIZE.
+    for psize in 0..3u32 {
+        let flash = f4_timed(&[]);
+        unlock(&flash);
+        flash.poke(F4_CR, CR_PG | (psize << 8)).unwrap();
+        let width = 1usize << psize;
+        flash.store(0x4000, &[0u8; 8][..width]).unwrap();
+        assert_eq!(sr(&flash) & F4_ERRORS, 0);
+        assert_eq!(left(&flash), 128, "PSIZE {psize}");
+    }
+    // tERASE16KB, tERASE64KB and tERASE128KB by the sector, at x8 and x32.
+    for (psize, snb, ms) in [
+        (0u32, 1u32, 400u64),
+        (2, 1, 250),
+        (0, 4, 1200),
+        (2, 4, 550),
+        (1, 5, 1300),
+        (2, 5, 1000),
+        (3, 5, 875),
+    ] {
+        let flash = f4_timed(&[]);
+        unlock(&flash);
+        flash
+            .poke(F4_CR, F4_CR_SER | (snb << 3) | (psize << 8) | CR_STRT)
+            .unwrap();
+        assert_eq!(left(&flash), ms * 8_000, "sector {snb} at PSIZE {psize}");
+    }
+    // tME: 8 s at x32.
+    let flash = f4_timed(&[]);
+    unlock(&flash);
+    flash.poke(F4_CR, F4_CR_MER | (2 << 8) | CR_STRT).unwrap();
+    assert_eq!(left(&flash), 64_000_000);
+
+    // A time the board writes still wins.
+    let flash = f4_timed(&[("program-time", 3)]);
+    unlock(&flash);
+    flash.poke(F4_CR, CR_PG | (2 << 8)).unwrap();
+    flash.store(0x4000, &[0u8; 4]).unwrap();
+    assert_eq!(left(&flash), 3);
+
+    // Without `clock-hz`, the short defaults, as before.
+    let flash = f4();
+    unlock(&flash);
+    flash.poke(F4_CR, CR_PG | (2 << 8)).unwrap();
+    flash.store(0x4000, &[0u8; 4]).unwrap();
+    assert_eq!(left(&flash), DEFAULT_PROGRAM_TIME);
+}
+
+#[test]
+fn clock_hz_is_the_f4_s_alone_and_never_zero() {
+    for (variant, hz) in [("l4", 8_000_000u64), ("f4", 0)] {
+        let props = Props::new()
+            .with("variant", Value::Str(String::from(variant)))
+            .with("size", Value::Uint(F4_SIZE))
+            .with("clock-hz", Value::Uint(hz));
+        assert!(Flash::new(&props).is_err(), "{variant} at {hz} Hz");
+    }
+}

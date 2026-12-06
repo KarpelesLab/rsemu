@@ -51,6 +51,9 @@ machine "dfuse-loader" {
   # two elements, which a zero-filled array would hide.
   object eflash "st.flash" {
     clock   = hse
+    # The rate of `clock`, which turns the datasheet's program and erase
+    # times (16 us a word, 250 ms a 16 KiB sector at x32) into its ticks.
+    clock-hz = 8000000
     variant = "f4"
     size    = flash
   }

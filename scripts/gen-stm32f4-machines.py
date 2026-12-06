@@ -163,10 +163,10 @@ EDITS = [
         "  param ccm   = 64K\n",
     ),
     (
-        "    clock   = hse\n"
+        '    clock-hz = 8000000\n'
         '    variant = "f4"\n'
         "    size    = flash\n",
-        "    clock   = hse\n"
+        '    clock-hz = 8000000\n'
         '    variant = "f42x"\n'
         "    size    = flash\n",
     ),

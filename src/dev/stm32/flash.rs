@@ -510,9 +510,24 @@
 //! [`pwr`](super::pwr) and [`rcc`](super::rcc) that is not a host-clock
 //! reading: the device is lazily advanced and holds a deadline in ticks of its
 //! own clock domain. The defaults are deliberately short — nothing here is
-//! measuring how long a real sector erase takes — and a board that wants the
-//! datasheet's figures writes `program-time`, `erase-time` and
-//! `mass-erase-time`.
+//! measuring how long a real sector erase takes — and a board that wants
+//! other figures writes `program-time`, `erase-time` and `mass-erase-time`.
+//!
+//! An **F2/F4** board that gives `clock-hz`, the rate of its `clock`, gets the
+//! datasheet's figures instead, by the `PSIZE` in `CR` — which is how RM0090
+//! Table 7 has software name its voltage range: a program is `tPROG`, 16 µs
+//! at every parallelism, and a sector erase `tERASE16KB`, `tERASE64KB` or
+//! `tERASE128KB` by the sector's size (250 ms, 550 ms and 1 s at x32), a mass
+//! or bank erase `tME` (8 s at x32). The typical column of DS8626, DS9405,
+//! DS11189 and DS6329, which agree; the table is `f4_times` in this file.
+//!
+//! An operation lasts its time from **the access that started it**, and
+//! ends for **the access that finds it over**, in the accessing core's own
+//! time ([`LazyHandle::writer_tick`], [`LazyHandle::reader_tick`]). Catch-up
+//! alone gives the device that time only when the core has a live view of
+//! it; on a crystal two runnables share, the device stood where the round
+//! began, and a `BSY` poll saw a word program end only when the round did
+//! (rsemu#175).
 //!
 //! ## The F2/F4 stall
 //!
@@ -649,6 +664,60 @@ const DEFAULT_PROGRAM_TIME: u64 = 8;
 const DEFAULT_ERASE_TIME: u64 = 64;
 /// Default bank/mass erase time.
 const DEFAULT_MASS_ERASE_TIME: u64 = 512;
+
+/// The F2/F4 program and erase times, in microseconds, by `CR.PSIZE`
+/// (x8, x16, x32, x64): the typical column of the datasheets' "Flash memory
+/// programming" tables — DS8626 (F405/407), DS9405 (F427/429), DS11189
+/// (F469/479), DS6329 (F205/207) all give the same figures. `PSIZE` stands for
+/// the voltage range, as RM0090 Table 7 binds them: x8 is 1.8–2.1 V, x16
+/// 2.1–2.7 V, x32 2.7–3.6 V, and x64 needs `VPP`, whose figures come from the
+/// datasheets' "Flash memory programming with VPP" table.
+mod f4_times {
+    /// `tPROG`, "Word programming time": 16 µs whatever the parallelism,
+    /// and the same for a double word with `VPP`.
+    pub(super) const PROGRAM: [u64; 4] = [16; 4];
+    /// `tERASE16KB`.
+    pub(super) const ERASE_16K: [u64; 4] = [400_000, 300_000, 250_000, 230_000];
+    /// `tERASE64KB`.
+    pub(super) const ERASE_64K: [u64; 4] = [1_200_000, 700_000, 550_000, 490_000];
+    /// `tERASE128KB`.
+    pub(super) const ERASE_128K: [u64; 4] = [2_000_000, 1_300_000, 1_000_000, 875_000];
+    /// `tME`, a mass erase; an F42x's bank erase has the same figures.
+    pub(super) const MASS: [u64; 4] = [16_000_000, 11_000_000, 8_000_000, 6_900_000];
+}
+
+/// The F2/F4 times in ticks of the device's clock, by `PSIZE`: the
+/// datasheet's figures ([`f4_times`]) converted at the `clock-hz` a board
+/// gives, with any of `program-time`, `erase-time` and `mass-erase-time` the
+/// board also gives taking their place. Integer arithmetic only.
+#[derive(Debug, Clone, Copy)]
+struct F4Times {
+    program: [u64; 4],
+    erase_16k: [u64; 4],
+    erase_64k: [u64; 4],
+    erase_128k: [u64; 4],
+    mass: [u64; 4],
+}
+
+impl F4Times {
+    fn new(hz: u64, program: Option<u64>, erase: Option<u64>, mass: Option<u64>) -> F4Times {
+        let ticks = |us: [u64; 4], explicit: Option<u64>| -> [u64; 4] {
+            us.map(|us| {
+                explicit.unwrap_or_else(|| {
+                    let t = u128::from(us) * u128::from(hz) / 1_000_000;
+                    u64::try_from(t).unwrap_or(u64::MAX).max(1)
+                })
+            })
+        };
+        F4Times {
+            program: ticks(f4_times::PROGRAM, program),
+            erase_16k: ticks(f4_times::ERASE_16K, erase),
+            erase_64k: ticks(f4_times::ERASE_64K, erase),
+            erase_128k: ticks(f4_times::ERASE_128K, erase),
+            mass: ticks(f4_times::MASS, mass),
+        }
+    }
+}
 
 // -- the key sequences (RM0090 §3.5.1, RM0351 §3.3.5) ------------------------
 
@@ -1470,6 +1539,11 @@ struct State {
     /// WB: the ticks an operation requested while `PESD` was set still needs
     /// once the suspension lifts; zero when nothing is suspended.
     suspended: u64,
+    /// Where the guest access being handled happens, when that is ahead of
+    /// [`State::tick`] ([`LazyHandle::writer_tick`]); zero otherwise. Set
+    /// for the length of one access's critical section and never saved: an
+    /// operation the access starts begins here ([`Shared::start_at`]).
+    access_at: u64,
 }
 
 impl State {
@@ -1527,6 +1601,7 @@ impl State {
             op_secure: false,
             tick: 0,
             suspended: 0,
+            access_at: 0,
         };
         state.load_option_bytes(variant);
         state
@@ -1715,6 +1790,9 @@ struct Shared {
     program_time: u64,
     erase_time: u64,
     mass_erase_time: u64,
+    /// F2/F4 with `clock-hz`: the datasheet's times, by `PSIZE`, in place of
+    /// the three above.
+    f4_times: Option<F4Times>,
     /// The `OBL_LAUNCH` reset output, connected at wiring time.
     reset_out: Mutex<Option<WireSource>>,
     /// The interrupt output.
@@ -1782,6 +1860,56 @@ impl Shared {
             AccessKind::Guest
         };
         let _ = handle.sync(kind);
+    }
+
+    /// Where a guest write happens, when the writer stands ahead of where
+    /// catch-up could put this device; zero otherwise, which [`State::tick`]
+    /// then outranks. See [`LazyHandle::writer_tick`].
+    ///
+    /// Catch-up puts the device at the accessing core's own cycle only when
+    /// the core has a live view of it. On a crystal two runnables share —
+    /// a DMA stream left armed, a module clocked from the core's crystal —
+    /// there is none, and the device stands where the round
+    /// began. An operation started from there ended, in the core's time, up
+    /// to a round early, and a `BSY` poll saw it end only when the round
+    /// closed: each word program cost a round, ~350 µs, instead of its
+    /// program time (rsemu#175). So the operation starts where the writer
+    /// is, and [`Shared::finish_behind`] ends it where the reader is.
+    fn writer_at(&self, attrs: MemAttrs) -> u64 {
+        if attrs.debug {
+            return 0;
+        }
+        let handle = self.lazy.lock().clone();
+        handle
+            .and_then(|handle| handle.writer_tick(attrs.requester.0))
+            .unwrap_or(0)
+    }
+
+    /// End the running operation if the guest making this access already
+    /// stands past its deadline ([`LazyHandle::reader_tick`]), as it would
+    /// have ended had the device been caught up to the accessor — what a
+    /// live view does, and what a shared crystal cannot. The device's own
+    /// tick does not move. A debug access never ends anything. Called with
+    /// no lock held, after [`Shared::sync`].
+    fn finish_behind(&self, attrs: MemAttrs) {
+        if attrs.debug || self.next_event.load(Ordering::Relaxed) == u64::MAX {
+            return;
+        }
+        let handle = self.lazy.lock().clone();
+        let Some(handle) = handle else { return };
+        let seen = handle.reader_tick(attrs.requester.0);
+        {
+            let mut state = self.state.lock();
+            if state.pending == Pending::None || state.busy_at > seen {
+                return;
+            }
+            let pending = state.pending;
+            state.busy_at = NO_DEADLINE;
+            state.pending = Pending::None;
+            self.complete(&mut state, pending);
+            self.republish(&state);
+        }
+        self.refresh_irq();
     }
 
     /// Republish what the lock-free lazy and read-side surfaces read.
@@ -1948,6 +2076,39 @@ impl Shared {
                 }
             }
         }
+    }
+
+    // -- the F2/F4 times ------------------------------------------------------
+
+    /// `CR.PSIZE`, as an index into [`F4Times`].
+    fn f4_psize(state: &State) -> usize {
+        ((state.word(F4_CR) >> 8) & 0b11) as usize
+    }
+
+    /// How long a program takes at the parallelism `CR` names.
+    fn f4_program_ticks(&self, state: &State) -> u64 {
+        self.f4_times
+            .map_or(self.program_time, |t| t.program[Shared::f4_psize(state)])
+    }
+
+    /// How long erasing a sector of `len` bytes takes: RM0090's sectors are
+    /// 16, 64 or 128 KiB, and the datasheet has a time for each.
+    fn f4_erase_ticks(&self, state: &State, len: u64) -> u64 {
+        let Some(t) = self.f4_times else {
+            return self.erase_time;
+        };
+        let by_psize = match len {
+            0..=0x4000 => t.erase_16k,
+            0x4001..=0x1_0000 => t.erase_64k,
+            _ => t.erase_128k,
+        };
+        by_psize[Shared::f4_psize(state)]
+    }
+
+    /// How long a mass or bank erase takes.
+    fn f4_mass_erase_ticks(&self, state: &State) -> u64 {
+        self.f4_times
+            .map_or(self.mass_erase_time, |t| t.mass[Shared::f4_psize(state)])
     }
 
     // -- layout helpers ------------------------------------------------------
@@ -2313,7 +2474,11 @@ impl Shared {
         // options, so it costs a mass erase rather than an option-page
         // program (RM0351 §3.5.1).
         let time = if self.regression(state) {
-            self.mass_erase_time
+            if self.variant.is_f4() {
+                self.f4_mass_erase_ticks(state)
+            } else {
+                self.mass_erase_time
+            }
         } else {
             self.erase_time
         };
@@ -2650,12 +2815,15 @@ impl Shared {
             return Err(BusError::BadAccess);
         }
         self.sync(attrs);
+        self.finish_behind(attrs);
+        let at = self.writer_at(attrs);
         // A store into the array is an access to the flash memory too: on an
         // F2/F4 it waits out a running operation rather than taking `PGSERR`
         // for it.
         let from = self.stall_for_operation(attrs);
         let result = {
             let mut state = self.state.lock();
+            state.access_at = at;
             let result = match self.variant {
                 Variant::F4 => {
                     let from = from.unwrap_or(state.tick);
@@ -2675,6 +2843,7 @@ impl Shared {
                 // §4.7.4), and its secure area is always empty.
                 Variant::Wb | Variant::C0 => self.program_wb(&mut state, offset, src),
             };
+            state.access_at = 0;
             self.republish(&state);
             result
         };
@@ -2793,6 +2962,7 @@ impl Shared {
         }
         let mut bytes = [0u8; PROGRAM_MAX];
         bytes[..src.len()].copy_from_slice(src);
+        let time = self.f4_program_ticks(state);
         self.start_at(
             state,
             Pending::Program {
@@ -2800,7 +2970,7 @@ impl Shared {
                 bytes,
                 len: src.len() as u8,
             },
-            self.program_time,
+            time,
             from,
         );
     }
@@ -2832,10 +3002,13 @@ impl Shared {
             return otp.write_at(offset, src);
         }
         self.sync(attrs);
+        self.finish_behind(attrs);
+        let at = self.writer_at(attrs);
         // The OTP area is flash memory as well, behind the same interface.
         let from = self.stall_for_operation(attrs);
         {
             let mut state = self.state.lock();
+            state.access_at = at;
             let from = from.unwrap_or(state.tick);
             if self.variant.is_u5() {
                 // RM0456 §7.3.7: "Perform the data write operation at the
@@ -2847,6 +3020,7 @@ impl Shared {
             } else {
                 self.program_otp_f4(&mut state, otp, offset, src, from);
             }
+            state.access_at = 0;
             self.republish(&state);
         }
         self.refresh_irq();
@@ -2881,6 +3055,7 @@ impl Shared {
         }
         let mut bytes = [0u8; LEGACY_PROGRAM_BYTES];
         bytes[..src.len()].copy_from_slice(src);
+        let time = self.f4_program_ticks(state);
         self.start_at(
             state,
             Pending::ProgramOtp {
@@ -2888,7 +3063,7 @@ impl Shared {
                 bytes,
                 len: src.len() as u8,
             },
-            self.program_time,
+            time,
             from,
         );
     }
@@ -3269,7 +3444,14 @@ impl Shared {
             state.busy_at = NO_DEADLINE;
             return;
         }
-        state.busy_at = from.max(state.tick).saturating_add(ticks.max(1));
+        // Where the access that starts it happens, when the writer stands
+        // ahead of the device ([`State::access_at`]): an operation lasts its
+        // time from the instruction that started it, not from wherever the
+        // device was last caught up to (rsemu#175).
+        state.busy_at = from
+            .max(state.tick)
+            .max(state.access_at)
+            .saturating_add(ticks.max(1));
     }
 
     /// WB: a `PES` bit moved. If neither is set any more, a suspended
@@ -3360,8 +3542,10 @@ impl Shared {
 
     /// Write one register. Returns what must happen outside the lock.
     fn write_register(&self, offset: u64, value: u32, attrs: MemAttrs) -> MemResult<After> {
+        let at = self.writer_at(attrs);
         let after = {
             let mut state = self.state.lock();
+            state.access_at = at;
             let result = match self.variant {
                 Variant::F4 => self
                     .write_f4(&mut state, offset, value)
@@ -3371,6 +3555,7 @@ impl Shared {
                 Variant::Wb => self.write_wb(&mut state, offset, value),
                 Variant::C0 => self.write_c0(&mut state, offset, value),
             };
+            state.access_at = 0;
             self.republish(&state);
             result?
         };
@@ -3451,9 +3636,9 @@ impl Shared {
             return;
         }
         let time = if value & (F4_CR_MER | F4_CR_MER1) != 0 {
-            self.mass_erase_time
+            self.f4_mass_erase_ticks(state)
         } else {
-            self.erase_time
+            self.f4_erase_ticks(state, len)
         };
         self.start(state, Pending::Erase { offset, len }, time);
     }
@@ -4362,6 +4547,7 @@ impl MemOps for Registers {
             return Err(BusError::BadAccess);
         }
         self.shared.sync(attrs);
+        self.shared.finish_behind(attrs);
         let value = self.shared.read_register(word, attrs);
         let lane = (offset & 3) as usize;
         dst.copy_from_slice(&value.to_le_bytes()[lane..lane + len]);
@@ -4381,6 +4567,7 @@ impl MemOps for Registers {
             return Err(BusError::BadAccess);
         }
         self.shared.sync(attrs);
+        self.shared.finish_behind(attrs);
         let value = if len == 4 {
             u32::from_le_bytes([src[0], src[1], src[2], src[3]])
         } else {
@@ -4507,6 +4694,7 @@ impl MemOps for OptionArea {
         // bytes. Building the image moves nothing, so a debug read is the
         // same read.
         self.shared.sync(attrs);
+        self.shared.finish_behind(attrs);
         let area = {
             let state = self.shared.state.lock();
             self.shared.option_area(&state, self.bank)
@@ -4632,10 +4820,32 @@ impl Flash {
         let srrvr = r.optional::<u64>("srrvr")?;
         let read_guard = r.or("read-guard", false)?;
         let tzen = r.or("tzen", false)?;
-        let program_time = r.or("program-time", DEFAULT_PROGRAM_TIME)?;
-        let erase_time = r.or("erase-time", DEFAULT_ERASE_TIME)?;
-        let mass_erase_time = r.or("mass-erase-time", DEFAULT_MASS_ERASE_TIME)?;
+        let program_time = r.optional::<u64>("program-time")?;
+        let erase_time = r.optional::<u64>("erase-time")?;
+        let mass_erase_time = r.optional::<u64>("mass-erase-time")?;
+        let clock_hz = r.optional::<u64>("clock-hz")?;
         r.finish()?;
+
+        let f4_times = match clock_hz {
+            Some(0) => {
+                return Err(config(String::from(
+                    "`clock-hz` is a rate and cannot be zero",
+                )));
+            }
+            Some(hz) if variant.is_f4() => {
+                Some(F4Times::new(hz, program_time, erase_time, mass_erase_time))
+            }
+            Some(_) => {
+                return Err(config(String::from(
+                    "`clock-hz` converts the F2/F4 datasheet times into ticks; only `f4` and \
+                     `f42x` have them",
+                )));
+            }
+            None => None,
+        };
+        let program_time = program_time.unwrap_or(DEFAULT_PROGRAM_TIME);
+        let erase_time = erase_time.unwrap_or(DEFAULT_ERASE_TIME);
+        let mass_erase_time = mass_erase_time.unwrap_or(DEFAULT_MASS_ERASE_TIME);
 
         if size == 0 || !size.is_multiple_of(2048) {
             return Err(config(format!(
@@ -4869,6 +5079,7 @@ impl Flash {
             program_time,
             erase_time,
             mass_erase_time,
+            f4_times,
             reset_out: Mutex::with_rank(LockRank::WIRE, None),
             irq_out: Mutex::with_rank(LockRank::WIRE, None),
             irq_s_out: Mutex::with_rank(LockRank::WIRE, None),
@@ -5657,6 +5868,9 @@ impl Device for Flash {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // Where the accessing core stands, for an operation's start and end
+        // on a crystal the core shares ([`Shared::writer_at`]).
+        handle.read_at_readers();
         *self.shared.lazy.lock() = Some(handle);
     }
 
@@ -5773,6 +5987,14 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "ticks a bank or mass erase takes (default 512)",
         },
+        PropertySpec {
+            name: "clock-hz",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "F2/F4: the rate of `clock` in Hz; programs and erases then take the \
+                      datasheet's typical times for the PSIZE in CR (16 us a program, 250 ms a \
+                      16 KiB sector at x32), unless the three times above are given",
+        },
     ],
     construct: |props| Ok(Box::new(Flash::new(props)?)),
 };
@@ -5836,6 +6058,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("program-time", ValueKind::Uint))
         .prop(PropSchema::new("erase-time", ValueKind::Uint))
         .prop(PropSchema::new("mass-erase-time", ValueKind::Uint))
+        .prop(PropSchema::new("clock-hz", ValueKind::Uint))
         .region("")
         .region("regs")
         // The array, as one container whose read half is a store and whose

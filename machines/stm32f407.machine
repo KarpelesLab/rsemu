@@ -448,6 +448,9 @@ machine "stm32f407" {
   # cannot be called `flash` — `param flash` above already claims that name.
   object eflash "st.flash" {
     clock   = hse
+    # The rate of `clock`, which turns the datasheet's program and erase
+    # times (16 us a word, 250 ms a 16 KiB sector at x32) into its ticks.
+    clock-hz = 8000000
     variant = "f4"
     size    = flash
     image   = "firmware"

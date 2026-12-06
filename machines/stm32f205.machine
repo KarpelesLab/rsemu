@@ -162,7 +162,10 @@ machine "stm32f205" {
   # data block" (§2.3.3, Table 2: "0x1FFF 7800 - 0x1FFF 7A0F 528 bytes"),
   # blank as a part leaves the factory and programmed through `CR.PG`.
   object eflash "st.flash" {
-    clock   = hclk
+    clock   = hse
+    # The rate of `clock`, which turns the datasheet's program and erase
+    # times (16 us a word, 250 ms a 16 KiB sector at x32) into its ticks.
+    clock-hz = 8000000
     variant = "f4"
     size    = flash
     image   = "firmware"

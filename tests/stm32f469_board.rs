@@ -466,3 +466,113 @@ fn quadspi_reads_the_nor_flash_indirectly_and_memory_mapped() {
         .is_err()
     );
 }
+
+/// Spin until bit `bit` of the word at `addr` is set, whatever the bits
+/// below it: the bit shifted into N, and `bpl .-4` (A7.7.12 T1, cond PL).
+fn poll_bit(code: &mut Vec<u16>, addr: u32, bit: u16) {
+    mov32(code, 0, addr);
+    code.push(ldr_imm(6, 0, 0));
+    code.push(((31 - bit) << 6) | (6 << 3) | 6);
+    code.push(0xd5fc);
+}
+
+/// The flash interface, `FLASH_R_BASE` in `stm32f469xx.h`.
+const FLASH_IF: u32 = 0x4002_3c00;
+/// `SysTick->CTRL` and `SysTick->LOAD` (DDI 0403 B3.3.2); `VAL` follows.
+/// `DMA2_Stream0_BASE`.
+const DMA2_S0: u32 = 0x4002_6410;
+/// `RCC_BASE`.
+const RCC: u32 = 0x4002_3800;
+const SYST_CSR: u32 = 0xe000_e010;
+const SYST_RVR: u32 = 0xe000_e014;
+
+/// A word program costs the part's program time, not a scheduler round.
+///
+/// Sixty-four 32-bit programs into erased flash, each followed by the `BSY`
+/// poll every driver makes (`ldr; lsls #15; bmi`), then a marker in SRAM.
+/// DS11189 (STM32F469xx) "Flash memory programming": a word program at
+/// `PSIZE` = x32 is 16 µs typical, so the lot is about a millisecond. Before
+/// rsemu#175 the poll only saw the operation end at a round boundary, and
+/// on a crystal the core shares each program cost a whole round.
+#[test]
+fn a_polled_word_program_costs_the_datasheet_program_time() {
+    const WORDS: u16 = 64;
+    const DONE: u32 = 0x0d0e;
+    let mut code: Vec<u16> = Vec::new();
+    // 168 MHz off the PLL, as firmware runs (RM0090 §7.3: `HSEON`, then
+    // `PLLCFGR` M = 8, N = 336, P = 2, Q = 7 from the HSE, `PLLON`, five wait
+    // states, APB1 / 4 and APB2 / 2, and `SW` = PLL).
+    store(&mut code, RCC, 1 << 16);
+    poll_bit(&mut code, RCC, 17);
+    store(&mut code, RCC + 4, 8 | (336 << 6) | (1 << 22) | (7 << 24));
+    store(&mut code, RCC, (1 << 16) | (1 << 24));
+    poll_bit(&mut code, RCC, 25);
+    store(&mut code, FLASH_IF, 5);
+    store(&mut code, RCC + 8, 2 | (0b101 << 10) | (0b100 << 13));
+    poll_bit(&mut code, RCC + 8, 3); // SWS = PLL
+    // A DMA2 stream left armed and waiting for a request that never comes:
+    // the controller is a second runnable on the crystal the core runs from,
+    // which takes the core's live view of the flash interface away (`RCC_AHB1ENR.DMA2EN`, bit 22;
+    // `DMA2_Stream0` `NDTR`, `PAR`, `M0AR`, then `CR.EN`, peripheral to
+    // memory).
+    store(&mut code, RCC_AHB1ENR, 1 << 22);
+    store(&mut code, DMA2_S0 + 0x04, 1);
+    store(&mut code, DMA2_S0 + 0x08, 0x4001_1404); // USART6_DR
+    store(&mut code, DMA2_S0 + 0x0c, OUT + 0x100);
+    store(&mut code, DMA2_S0, 1);
+    // SysTick from the core clock, from its top: the cycles the loop takes.
+    store(&mut code, SYST_RVR, 0x00ff_ffff);
+    store(&mut code, SYST_RVR + 4, 0);
+    store(&mut code, SYST_CSR, 0b101); // ENABLE, CLKSOURCE
+    mov32(&mut code, 0, FLASH_IF);
+    mov32(&mut code, 1, 0x4567_0123);
+    code.push(str_imm(1, 0, 4)); // KEYR
+    mov32(&mut code, 1, 0xcdef_89ab);
+    code.push(str_imm(1, 0, 4));
+    mov32(&mut code, 1, 1 | (0b10 << 8)); // CR: PG, PSIZE x32
+    code.push(str_imm(1, 0, 0x10));
+    mov32(&mut code, 2, 0x080e_0000); // sector 11, erased
+    code.push(0x2300); // movs r3, #0
+    code.push(0x2400 | WORDS); // movs r4, #WORDS
+    // loop:
+    code.push(str_imm(3, 2, 0)); // str r3, [r2]
+    code.push(0x3204); // adds r2, #4
+    code.push(ldr_imm(6, 0, 0x0c)); // ldr r6, [r0, #SR]
+    code.push((15 << 6) | (6 << 3) | 6); // lsls r6, r6, #15
+    code.push(0xd4fc); // bmi back to the ldr
+    code.push(0x3c01); // subs r4, #1
+    code.push(0xd1f8); // bne loop
+    record(&mut code, SYST_RVR + 4, 4); // CVR
+    store(&mut code, OUT, DONE);
+    code.push(0xe7fe); // b .
+
+    let offset = (ENTRY - 0x0800_0000) as usize;
+    let mut image = vec![0u8; offset + code.len() * 2];
+    image[0..4].copy_from_slice(&STACK.to_le_bytes());
+    image[4..8].copy_from_slice(&(ENTRY | 1).to_le_bytes());
+    for (i, half) in code.iter().enumerate() {
+        image[offset + i * 2..offset + i * 2 + 2].copy_from_slice(&half.to_le_bytes());
+    }
+    let (mut m, _panel) = boot(&image, &[]);
+    m.run_for(GlobalTime::from_nanos(50_000_000))
+        .expect("it runs");
+    assert_eq!(
+        peek(&m, OUT, Width::U32),
+        Some(u64::from(DONE)),
+        "the loop ended"
+    );
+    let cvr = peek(&m, OUT + 4, Width::U32).expect("SRAM");
+    let us = (0x00ff_ffff - cvr) / 168;
+    let tprog = 16 * u64::from(WORDS);
+    assert!(
+        us >= tprog && us <= tprog + tprog / 4,
+        "{WORDS} programs of 16 µs took {us} µs"
+    );
+    for i in 0..u32::from(WORDS) {
+        assert_eq!(peek(&m, 0x080e_0000 + 4 * i, Width::U32), Some(0));
+    }
+    assert_eq!(
+        peek(&m, 0x080e_0000 + 4 * u32::from(WORDS), Width::U32),
+        Some(0xffff_ffff)
+    );
+}

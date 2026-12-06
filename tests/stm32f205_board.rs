@@ -638,9 +638,16 @@ fn the_otp_area_programs_through_the_flash_interface() {
 // The flash stall (RM0033 §2.3, RM0090 §3.5)
 // ---------------------------------------------------------------------------
 
-/// The program time the stall tests give `eflash`, in HCLK ticks: long
+/// The program time the stall tests give `eflash`, in core cycles: long
 /// enough that no instruction sequence below could hide it.
 const PROGRAM_TIME: u32 = 4000;
+
+/// Core cycles to `eflash` ticks. `eflash` counts the 8 MHz HSE (the rate
+/// its `clock-hz` names), and the core runs from the 16 MHz HSI out of
+/// reset: two cycles a tick.
+fn hse_ticks(cycles: u32) -> u32 {
+    cycles / 2
+}
 
 /// The board with `eflash` given `extra` properties, running `image`.
 fn boot_with_flash(image: &[u8], extra: &str) -> Machine {
@@ -743,7 +750,7 @@ fn a_word_programmed_and_the_next_stored_at_once_both_land_and_the_core_waits() 
 
     let mut m = boot_with_flash(
         &image_of(&code),
-        &format!("    program-time = {PROGRAM_TIME}"),
+        &format!("    program-time = {}", hse_ticks(PROGRAM_TIME)),
     );
     run_ms(&mut m, 2);
     let before = rd(&m, u64::from(RESULTS));
@@ -788,7 +795,10 @@ fn a_guarded_read_of_a_sector_being_erased_waits_and_sees_it_erased() {
     image.extend_from_slice(&[0u8; 16]);
     let mut m = boot_with_flash(
         &image,
-        &format!("    read-guard = true\n    erase-time = {ERASE_TIME}"),
+        &format!(
+            "    read-guard = true\n    erase-time = {}",
+            hse_ticks(ERASE_TIME)
+        ),
     );
     run_ms(&mut m, 2);
     let before = rd(&m, u64::from(RESULTS));
