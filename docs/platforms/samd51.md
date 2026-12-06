@@ -76,6 +76,31 @@ The RTC keeps a 32.768 kHz can of its own; `OSC32KCTRL.RTCCTRL` choosing a
 1.024 kHz source reaches it on the `rtc1k` wire. The watchdog counts the
 1.024 kHz `CLK_WDT_OSC`, a 32nd of the 32.768 kHz oscillator it is given.
 
+## Events and waveforms
+
+An event is a wire that pulses. Each generator the model has — the RTC's
+periods, compares and overflow, the EIC's lines, each TC's and TCC's
+overflow, retrigger, counter and match events — is an output of its block,
+wired in the machine file to the `samd51.evsys` input named for its
+`CHANNELn.EVGEN` number (in decimal: `gen4` is `RTC_PER0`, `gen73` is
+`TC0_OVF`); each EVSYS user output, `user0`…`user66`
+for `USERm`, is wired to the block that acts on it: `PORT_EV0-3`, each TCC's
+`EV0`/`EV1` and match-channel inputs, each TC's `EVU`. A channel passes its
+generator straight through on the asynchronous path, or detects the edges
+`EDGSEL` asks for and pulses its users, setting `EVD`. Users act at once,
+so `OVR` never rises. `src/dev/samd51/evsys.rs` has the account.
+
+The TCs' and TCCs' waveform outputs `WO[x]` are wired to the PORT's
+peripheral-function inputs — `fne_pa4` is function E on PA04, `TC0/WO[0]` —
+for every pin the I/O multiplexing table gives them, so a pin carries the
+waveform while its `PMUXn` selects that function. A TCC's waveform passes
+through its output matrix, dead-time insertion, swap, pattern generator,
+inversion and non-recoverable state as §49.6.3.8 orders them.
+
+Event outputs and waveform edges are events of the lazy scheduler, at their
+exact tick, but only while the output is wired and switched on: a TC that
+nothing listens to is advanced as lazily as before.
+
 ## What is modelled
 
 | Block | Class | Notes |
@@ -89,13 +114,13 @@ The RTC keeps a 32.768 kHz can of its own; `OSC32KCTRL.RTCCTRL` choosing a
 | DSU | `samd51.dsu` | `DID` (`0x60060304`), CRC32 over the bus, debug channels, CoreSight ROM table; chip erase and MBIST are not modelled |
 | PAC | `samd51.pac` | protection per peripheral, enforced (below); access-error flags and interrupt; `INTFLAGAHB` never sets, the `ERR` event is not routed |
 | CMCC, RAMECC | `samd51.cmcc`, `samd51.ramecc` | registers; no cache to keep, no RAM error ever |
-| PORT | `samd51.port` | groups A and B, a wire per pin, pulls, `WRCONFIG`, the EIC lines a pin on function A feeds |
-| EIC | `samd51.eic` | sixteen lines and the NMI, edge or level, immediate (no filter or debounce latency) |
-| EVSYS | `samd51.evsys` | the multiplexers and software events; no event is routed |
+| PORT | `samd51.port` | groups A and B, a wire per pin, pulls, `WRCONFIG`, the EIC lines a pin on function A feeds, peripheral-function inputs (the TC and TCC waveforms), event actions |
+| EIC | `samd51.eic` | sixteen lines and the NMI, edge or level, immediate (no filter or debounce latency); event outputs |
+| EVSYS | `samd51.evsys` | 32 channels routing generators to users: asynchronous, or edge-detected with `EVD`; software events |
 | SERCOM0–5 | `samd51.sercom` | USART on a character port (timed by `BAUD`), SPI master, I²C master (smart mode), DMA requests |
-| TC0–TC5 | `samd51.tc` | 8/16/32-bit counters, prescaler, compares, overflow, one-shot, buffers; no waveform pins, capture or events |
-| TCC0–TCC4 | `samd51.tcc` | the same as counters, 24 or 16 bits; no PWM features |
-| RTC | `samd51.rtc` | 32/16-bit counters with compares, clock/calendar with alarms, periodic flags, backup registers |
+| TC0–TC5 | `samd51.tc` | 8/16/32-bit counters, prescaler, compares, overflow, one-shot, buffers, the four waveforms on `WO[0..1]`, capture, event inputs and outputs |
+| TCC0–TCC4 | `samd51.tcc` | 24 or 16 bits; single- and dual-slope waveforms, polarity, output matrix, dead time, swap, pattern, `DRVCTRL`, circular buffers, capture, event inputs and outputs, non-recoverable faults |
+| RTC | `samd51.rtc` | 32/16-bit counters with compares, clock/calendar with alarms, periodic flags, backup registers, event outputs |
 | DMAC | `samd51.dmac` | 32 channels, linked descriptors in SRAM, software and peripheral triggers, block/burst/transaction actions; an action completes at once, a software trigger inside its write and a peripheral request one CPU clock after it rises; no CRC engine |
 | USB | `samd51.usb` | device mode at full speed on a USB bus: endpoint descriptors in SRAM, SETUP/IN/OUT, multi-packet, stalls, reset, SOF |
 | ADC0, ADC1 | `samd51.adc` | conversions of millivolt levels (`ain-mv`, the supplies, the bandgap and sensors as properties), 8/10/12 bits, single-ended and differential, averaging and oversampling, offset/gain correction, the window monitor, free-running, DMA requests and DMA sequencing, start/flush event inputs; no host–client pairing |
@@ -163,8 +188,13 @@ reset the PAC protects the DSU, as `STATUSB`'s reset value says.
 * The DAC, AC, FREQM, PDEC, CCL, I2S and PCC are read-as-zero placeholders.
 * SDHC0 has no e.MMC boot operation, SDIO card interrupt or suspend/resume
   command handling; the QSPI's DDR reads take the same (zero) time as SDR.
-* Event routing (EVSYS users), every waveform output, capture, and the DMAC's
-  CRC engine, as the table says.
+* The DMAC's CRC engine, as the table says.
+* Of the event system's generators and users, those of blocks that are
+  placeholders (the DAC, AC, PDEC, CCL, the CM4 trace) are not wired;
+  neither are the DMAC's channel events, the TRNG's `READY`, or the RTC's
+  tamper input. The TCC's recoverable faults, dithering, ramps and
+  host/client mode, the TC's and TCC's DMA requests and capture from pins,
+  and the latency of an event crossing clock domains are not modelled.
 * `CTRLB.DETACH` and `DADD` are the only USB signalling beyond
   transactions: no suspend, resume, remote wakeup or LPM.
 
@@ -201,6 +231,12 @@ QSPI reading a W25Q's JEDEC ID through its window, programming a word,
 polling the status register and reading the window as memory with a
 fast-read frame; SDHC0 bringing a card up and reading a block by ADMA2;
 and an empty socket reading no card.
+
+`tests/samd51_events.rs` runs one more: the RTC's 32 Hz period event
+counted by TC0 through an asynchronous channel; TC1's millisecond overflow,
+edge-detected on a resynchronised channel, toggling PA16 by the PORT's
+event action; TCC2's 25% single-slope PWM read back on PA14; and a snapshot
+restoring the routing.
 
 Each runs under the interpreter, and under `engine = "jit"` and
 `"jit-host"` with `RSEMU_V7M_ENGINE` set (`--features

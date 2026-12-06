@@ -41,6 +41,11 @@
 # refuses a store with a bus fault while the PAC write-protects it, except to
 # the registers its chapter exempts (DS §27.5.2.3). SDHC0 is on the AHB
 # matrix and has no PAC identifier.
+#
+# Events travel as wires: each event generator onto `evsys.genN` (N its
+# CHANNELn.EVGEN number), each EVSYS user onto the block that acts on it, and
+# the TCs' and TCCs' waveform outputs onto the PORT's peripheral-function
+# inputs for the pins that carry them; the wiring is at the end of the file.
 
 machine "samd51j20a" {
   param console = "console"     # SERCOM0 as a USART
@@ -150,11 +155,13 @@ machine "samd51j20a" {
   object tc4 "samd51.tc" { clock = gclk_tc45, pac = pac, perid = 69 }
   object tc5 "samd51.tc" { clock = gclk_tc45, pac = pac, perid = 70 }
 
-  object tcc0 "samd51.tcc" { clock = gclk_tcc01, width = 24, cc = 6, pac = pac, perid = 43 }
-  object tcc1 "samd51.tcc" { clock = gclk_tcc01, width = 24, cc = 4, pac = pac, perid = 44 }
-  object tcc2 "samd51.tcc" { clock = gclk_tcc23, width = 16, cc = 3, pac = pac, perid = 67 }
-  object tcc3 "samd51.tcc" { clock = gclk_tcc23, width = 16, cc = 2, pac = pac, perid = 68 }
-  object tcc4 "samd51.tcc" { clock = gclk_tcc4,  width = 16, cc = 2, pac = pac, perid = 100 }
+  # instance/tccN.h: TCC0 and TCC1 have the output matrix, dead time, swap
+  # and pattern generation; TCC2 the output matrix only.
+  object tcc0 "samd51.tcc" { clock = gclk_tcc01, width = 24, cc = 6, wo = 8, otmx = true, dti = true, pac = pac, perid = 43 }
+  object tcc1 "samd51.tcc" { clock = gclk_tcc01, width = 24, cc = 4, wo = 8, otmx = true, dti = true, pac = pac, perid = 44 }
+  object tcc2 "samd51.tcc" { clock = gclk_tcc23, width = 16, cc = 3, wo = 3, otmx = true, pac = pac, perid = 67 }
+  object tcc3 "samd51.tcc" { clock = gclk_tcc23, width = 16, cc = 2, wo = 2, pac = pac, perid = 68 }
+  object tcc4 "samd51.tcc" { clock = gclk_tcc4,  width = 16, cc = 2, wo = 2, pac = pac, perid = 100 }
 
   # The ADCs convert millivolt levels: every AINn reads 0 V until the object
   # is given `ain-mv` or the host sets it; the supplies are the 3.3 V board's.
@@ -406,4 +413,220 @@ machine "samd51j20a" {
   # Resets: RCAUSE records which, and samd51.rstc resets the machine.
   wire cpu.sysresetreq -> rstc.sysresetreq
   wire wdt.reset       -> rstc.wdt
+
+  # ---------------------------------------------------------------------
+  # Events: each generator onto its EVSYS input, named for its
+  # CHANNELn.EVGEN number (DS §31.7.8), and each EVSYS user onto the
+  # block that acts on it (USERm, Table 31-2).
+  # ---------------------------------------------------------------------
+  wire rtc.ev-per0     -> evsys.gen4
+  wire rtc.ev-per1     -> evsys.gen5
+  wire rtc.ev-per2     -> evsys.gen6
+  wire rtc.ev-per3     -> evsys.gen7
+  wire rtc.ev-per4     -> evsys.gen8
+  wire rtc.ev-per5     -> evsys.gen9
+  wire rtc.ev-per6     -> evsys.gen10
+  wire rtc.ev-per7     -> evsys.gen11
+  wire rtc.ev-cmp0     -> evsys.gen12
+  wire rtc.ev-cmp1     -> evsys.gen13
+  wire rtc.ev-cmp2     -> evsys.gen14
+  wire rtc.ev-cmp3     -> evsys.gen15
+  wire rtc.ev-tamper   -> evsys.gen16
+  wire rtc.ev-ovf      -> evsys.gen17
+  wire eic.ev-extint0  -> evsys.gen18
+  wire eic.ev-extint1  -> evsys.gen19
+  wire eic.ev-extint2  -> evsys.gen20
+  wire eic.ev-extint3  -> evsys.gen21
+  wire eic.ev-extint4  -> evsys.gen22
+  wire eic.ev-extint5  -> evsys.gen23
+  wire eic.ev-extint6  -> evsys.gen24
+  wire eic.ev-extint7  -> evsys.gen25
+  wire eic.ev-extint8  -> evsys.gen26
+  wire eic.ev-extint9  -> evsys.gen27
+  wire eic.ev-extint10 -> evsys.gen28
+  wire eic.ev-extint11 -> evsys.gen29
+  wire eic.ev-extint12 -> evsys.gen30
+  wire eic.ev-extint13 -> evsys.gen31
+  wire eic.ev-extint14 -> evsys.gen32
+  wire eic.ev-extint15 -> evsys.gen33
+  wire tcc0.ev-ovf     -> evsys.gen41
+  wire tcc0.ev-trg     -> evsys.gen42
+  wire tcc0.ev-cnt     -> evsys.gen43
+  wire tcc0.ev-mc0     -> evsys.gen44
+  wire tcc0.ev-mc1     -> evsys.gen45
+  wire tcc0.ev-mc2     -> evsys.gen46
+  wire tcc0.ev-mc3     -> evsys.gen47
+  wire tcc0.ev-mc4     -> evsys.gen48
+  wire tcc0.ev-mc5     -> evsys.gen49
+  wire tcc1.ev-ovf     -> evsys.gen50
+  wire tcc1.ev-trg     -> evsys.gen51
+  wire tcc1.ev-cnt     -> evsys.gen52
+  wire tcc1.ev-mc0     -> evsys.gen53
+  wire tcc1.ev-mc1     -> evsys.gen54
+  wire tcc1.ev-mc2     -> evsys.gen55
+  wire tcc1.ev-mc3     -> evsys.gen56
+  wire tcc2.ev-ovf     -> evsys.gen57
+  wire tcc2.ev-trg     -> evsys.gen58
+  wire tcc2.ev-cnt     -> evsys.gen59
+  wire tcc2.ev-mc0     -> evsys.gen60
+  wire tcc2.ev-mc1     -> evsys.gen61
+  wire tcc2.ev-mc2     -> evsys.gen62
+  wire tcc3.ev-ovf     -> evsys.gen63
+  wire tcc3.ev-trg     -> evsys.gen64
+  wire tcc3.ev-cnt     -> evsys.gen65
+  wire tcc3.ev-mc0     -> evsys.gen66
+  wire tcc3.ev-mc1     -> evsys.gen67
+  wire tcc4.ev-ovf     -> evsys.gen68
+  wire tcc4.ev-trg     -> evsys.gen69
+  wire tcc4.ev-cnt     -> evsys.gen70
+  wire tcc4.ev-mc0     -> evsys.gen71
+  wire tcc4.ev-mc1     -> evsys.gen72
+  wire tc0.ev-ovf      -> evsys.gen73
+  wire tc0.ev-mc0      -> evsys.gen74
+  wire tc0.ev-mc1      -> evsys.gen75
+  wire tc1.ev-ovf      -> evsys.gen76
+  wire tc1.ev-mc0      -> evsys.gen77
+  wire tc1.ev-mc1      -> evsys.gen78
+  wire tc2.ev-ovf      -> evsys.gen79
+  wire tc2.ev-mc0      -> evsys.gen80
+  wire tc2.ev-mc1      -> evsys.gen81
+  wire tc3.ev-ovf      -> evsys.gen82
+  wire tc3.ev-mc0      -> evsys.gen83
+  wire tc3.ev-mc1      -> evsys.gen84
+  wire tc4.ev-ovf      -> evsys.gen85
+  wire tc4.ev-mc0      -> evsys.gen86
+  wire tc4.ev-mc1      -> evsys.gen87
+  wire tc5.ev-ovf      -> evsys.gen88
+  wire tc5.ev-mc0      -> evsys.gen89
+  wire tc5.ev-mc1      -> evsys.gen90
+
+  wire evsys.user1   -> port.ev0
+  wire evsys.user2   -> port.ev1
+  wire evsys.user3   -> port.ev2
+  wire evsys.user4   -> port.ev3
+  wire evsys.user17  -> tcc0.ev0
+  wire evsys.user18  -> tcc0.ev1
+  wire evsys.user19  -> tcc0.mcev0
+  wire evsys.user20  -> tcc0.mcev1
+  wire evsys.user21  -> tcc0.mcev2
+  wire evsys.user22  -> tcc0.mcev3
+  wire evsys.user23  -> tcc0.mcev4
+  wire evsys.user24  -> tcc0.mcev5
+  wire evsys.user25  -> tcc1.ev0
+  wire evsys.user26  -> tcc1.ev1
+  wire evsys.user27  -> tcc1.mcev0
+  wire evsys.user28  -> tcc1.mcev1
+  wire evsys.user29  -> tcc1.mcev2
+  wire evsys.user30  -> tcc1.mcev3
+  wire evsys.user31  -> tcc2.ev0
+  wire evsys.user32  -> tcc2.ev1
+  wire evsys.user33  -> tcc2.mcev0
+  wire evsys.user34  -> tcc2.mcev1
+  wire evsys.user35  -> tcc2.mcev2
+  wire evsys.user36  -> tcc3.ev0
+  wire evsys.user37  -> tcc3.ev1
+  wire evsys.user38  -> tcc3.mcev0
+  wire evsys.user39  -> tcc3.mcev1
+  wire evsys.user40  -> tcc4.ev0
+  wire evsys.user41  -> tcc4.ev1
+  wire evsys.user42  -> tcc4.mcev0
+  wire evsys.user43  -> tcc4.mcev1
+  wire evsys.user44  -> tc0.evu
+  wire evsys.user45  -> tc1.evu
+  wire evsys.user46  -> tc2.evu
+  wire evsys.user47  -> tc3.evu
+  wire evsys.user48  -> tc4.evu
+  wire evsys.user49  -> tc5.evu
+
+  # The waveform outputs onto the pins that carry them, on the function
+  # the I/O multiplexing table gives (pio/samd51j20a.h): E for the TCs,
+  # F and G for the TCCs.
+  wire tc0.wo0   -> port.fne_pa4
+  wire tc0.wo0   -> port.fne_pa8
+  wire tc0.wo0   -> port.fne_pb30
+  wire tc0.wo1   -> port.fne_pa5
+  wire tc0.wo1   -> port.fne_pa9
+  wire tc0.wo1   -> port.fne_pb31
+  wire tc1.wo0   -> port.fne_pa6
+  wire tc1.wo0   -> port.fne_pa10
+  wire tc1.wo1   -> port.fne_pa7
+  wire tc1.wo1   -> port.fne_pa11
+  wire tc2.wo0   -> port.fne_pa0
+  wire tc2.wo0   -> port.fne_pa12
+  wire tc2.wo0   -> port.fne_pa16
+  wire tc2.wo1   -> port.fne_pa1
+  wire tc2.wo1   -> port.fne_pa13
+  wire tc2.wo1   -> port.fne_pa17
+  wire tc3.wo0   -> port.fne_pa14
+  wire tc3.wo0   -> port.fne_pa18
+  wire tc3.wo1   -> port.fne_pa15
+  wire tc3.wo1   -> port.fne_pa19
+  wire tc4.wo0   -> port.fne_pa22
+  wire tc4.wo0   -> port.fne_pb8
+  wire tc4.wo0   -> port.fne_pb12
+  wire tc4.wo1   -> port.fne_pa23
+  wire tc4.wo1   -> port.fne_pb9
+  wire tc4.wo1   -> port.fne_pb13
+  wire tc5.wo0   -> port.fne_pa24
+  wire tc5.wo0   -> port.fne_pb10
+  wire tc5.wo0   -> port.fne_pb14
+  wire tc5.wo1   -> port.fne_pa25
+  wire tc5.wo1   -> port.fne_pb11
+  wire tc5.wo1   -> port.fne_pb15
+  wire tcc0.wo0  -> port.fnf_pa8
+  wire tcc0.wo0  -> port.fng_pa20
+  wire tcc0.wo0  -> port.fng_pb12
+  wire tcc0.wo1  -> port.fnf_pa9
+  wire tcc0.wo1  -> port.fng_pa21
+  wire tcc0.wo1  -> port.fng_pb13
+  wire tcc0.wo2  -> port.fnf_pa10
+  wire tcc0.wo2  -> port.fng_pa22
+  wire tcc0.wo2  -> port.fng_pb14
+  wire tcc0.wo3  -> port.fnf_pa11
+  wire tcc0.wo3  -> port.fng_pa23
+  wire tcc0.wo3  -> port.fng_pb15
+  wire tcc0.wo4  -> port.fng_pa16
+  wire tcc0.wo4  -> port.fnf_pb10
+  wire tcc0.wo4  -> port.fng_pb16
+  wire tcc0.wo5  -> port.fng_pa17
+  wire tcc0.wo5  -> port.fnf_pb11
+  wire tcc0.wo5  -> port.fng_pb17
+  wire tcc0.wo6  -> port.fnf_pa12
+  wire tcc0.wo6  -> port.fng_pa18
+  wire tcc0.wo6  -> port.fng_pb30
+  wire tcc0.wo7  -> port.fnf_pa13
+  wire tcc0.wo7  -> port.fng_pa19
+  wire tcc0.wo7  -> port.fng_pb31
+  wire tcc1.wo0  -> port.fnf_pa16
+  wire tcc1.wo0  -> port.fng_pb10
+  wire tcc1.wo1  -> port.fnf_pa17
+  wire tcc1.wo1  -> port.fng_pb11
+  wire tcc1.wo2  -> port.fng_pa12
+  wire tcc1.wo2  -> port.fng_pa14
+  wire tcc1.wo2  -> port.fnf_pa18
+  wire tcc1.wo3  -> port.fng_pa13
+  wire tcc1.wo3  -> port.fng_pa15
+  wire tcc1.wo3  -> port.fnf_pa19
+  wire tcc1.wo4  -> port.fng_pa8
+  wire tcc1.wo4  -> port.fnf_pa20
+  wire tcc1.wo5  -> port.fng_pa9
+  wire tcc1.wo5  -> port.fnf_pa21
+  wire tcc1.wo6  -> port.fng_pa10
+  wire tcc1.wo6  -> port.fnf_pa22
+  wire tcc1.wo7  -> port.fng_pa11
+  wire tcc1.wo7  -> port.fnf_pa23
+  wire tcc2.wo0  -> port.fnf_pa14
+  wire tcc2.wo0  -> port.fnf_pa30
+  wire tcc2.wo1  -> port.fnf_pa15
+  wire tcc2.wo1  -> port.fnf_pa31
+  wire tcc2.wo2  -> port.fnf_pa24
+  wire tcc2.wo2  -> port.fnf_pb2
+  wire tcc3.wo0  -> port.fnf_pb12
+  wire tcc3.wo0  -> port.fnf_pb16
+  wire tcc3.wo1  -> port.fnf_pb13
+  wire tcc3.wo1  -> port.fnf_pb17
+  wire tcc4.wo0  -> port.fnf_pb14
+  wire tcc4.wo0  -> port.fnf_pb30
+  wire tcc4.wo1  -> port.fnf_pb15
+  wire tcc4.wo1  -> port.fnf_pb31
 }
