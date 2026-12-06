@@ -1458,20 +1458,40 @@ impl Device for Exti {
         // and the latched input levels go with them: a reset that kept a
         // pending bit would interrupt a kernel that had not enabled the line.
         //
-        // The *input* latch is cleared too, which is the one arguable choice
-        // here. It is right because the detector is what reset: whatever is
-        // driving a line is still driving it, and the next edge it makes is
-        // measured from wherever the line is now — but this model cannot ask
-        // the net what level that is, so the honest position is "the detector
-        // has seen nothing", and a line held high across a reset raises
-        // nothing until it moves. A real EXTI behaves the same way: it has no
-        // pending bit for a level, only for an edge.
+        // The *input* latch is not state, though: it is the level each line
+        // is at, and whatever drives a line is still driving it after the
+        // detector resets. So the latch starts at the level the line's net
+        // carries now — what its wired drivers last said (`LinePin`'s
+        // `FanIn`), `st.syscfg`'s mux output on an F4 or an L4, which keeps
+        // its port levels across a reset and does not re-drive a level that
+        // has not moved. Starting it at "low" instead lost the first falling
+        // edge after a reset on a line held high across it — a keypad
+        // column's pull-up — and reported the release as a rising edge
+        // (issue #162; RM0351 §14.3: an interrupt request is generated "when
+        // the selected edge occurs on the interrupt line"). A level is not an
+        // edge, so nothing is pended: there is no pending bit for a level.
         //
-        // A U5's mux *does* know what its ports drive — those levels are its
-        // inputs, not its state, and survive — so its GPIO lines start latched
-        // at whatever the reset mux selects (see `reset_state`).
+        // A U5's mux knows what its ports drive the same way — those levels
+        // are its inputs, not its state, and survive — so its GPIO lines
+        // start latched at whatever the reset mux selects (see
+        // `reset_state`).
+        let levels: Vec<(u32, bool)> = self
+            .pins
+            .lock()
+            .iter()
+            .map(|pin| (pin.line, pin.inputs.resolve(Resolve::Or).is_high()))
+            .collect();
         let ports = self.regs.state.lock().ports;
-        *self.regs.state.lock() = self.regs.reset_state(ports);
+        {
+            let mut state = self.regs.state.lock();
+            *state = self.regs.reset_state(ports);
+            for (line, high) in levels {
+                let (bank, bit) = split(line);
+                if high {
+                    state.input[bank] |= bit;
+                }
+            }
+        }
         self.regs.refresh();
     }
 
@@ -2211,11 +2231,33 @@ mod tests {
         Device::reset(&e, ResetKind::Warm);
         assert_eq!(peek(&e, 0x14), 0);
         assert_eq!(peek(&e, 0x00), 0);
-        // The detector forgot the level too, so the line coming back down is
-        // not an edge it reports.
+        // A line nothing is wired to has no level to keep, so the line
+        // coming back down is not an edge it reports.
         poke(&e, 0x0c, 0xffff);
         e.set_line(5, false);
         assert_eq!(peek(&e, 0x14), 0);
+    }
+
+    /// Issue #162: a line held high across a reset — a pulled-up keypad
+    /// column, through SYSCFG's mux — is still high, so the first press
+    /// after the reset is a falling edge and the release a rising one.
+    #[test]
+    fn a_line_held_high_across_a_reset_reports_its_next_falling_edge() {
+        let e = exti();
+        let ids = WireIdAllocator::new();
+        let id = ids.alloc();
+        let pin = Device::sink(&e, "line2", &[id]).expect("an F4/L4 EXTI takes `line2`");
+        pin.sink.set_level(id, 2, Level::High);
+        Device::reset(&e, ResetKind::Cold);
+        assert_eq!(peek(&e, 0x14), 0, "a level is not an edge");
+        poke(&e, 0x00, 1 << 2); // IMR1
+        poke(&e, 0x08, 1 << 2); // RTSR1
+        poke(&e, 0x0c, 1 << 2); // FTSR1
+        pin.sink.set_level(id, 2, Level::Low);
+        assert_eq!(peek(&e, 0x14), 1 << 2, "the press is a falling edge");
+        poke(&e, 0x14, 1 << 2);
+        pin.sink.set_level(id, 2, Level::High);
+        assert_eq!(peek(&e, 0x14), 1 << 2, "and the release a rising one");
     }
 
     #[test]
