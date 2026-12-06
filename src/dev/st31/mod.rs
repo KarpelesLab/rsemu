@@ -3,8 +3,8 @@
 //! A contact-only (ISO 7816) secure MCU around an Arm SecurCore SC000. The
 //! classes here are its blocks, and `machines/st31h320-chip.machine` puts
 //! them together; `docs/platforms/st31h320.md` has the account of the chip,
-//! what is modelled, and what was measured on silicon (which wins where it
-//! and the hardware notes disagree).
+//! what is modelled, and what was measured on silicon. Where a measurement
+//! and the hardware notes disagree, the measurement wins.
 //!
 //! | Class | Module | Block |
 //! | --- | --- | --- |

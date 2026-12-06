@@ -9,10 +9,10 @@
 # link a reader's USART sits on the other end of.
 #
 # Sources: clean-room hardware notes on the ST31 family (register map, reset
-# values) and what was measured on an ST31H320 with probe programs of our
-# own, which wins where the two disagree; for the blocks the notes call
-# "driver-owned", the user-readable part of the boot ROM, read as a
-# disassembly. docs/platforms/st31h320.md has the account. No emulator
+# values), and what was measured on an ST31H320 with probe programs of our
+# own. Where the notes and the measured chip disagree, the chip wins. For the
+# blocks the notes call "driver-owned": the user-readable part of the boot
+# ROM, read as a disassembly. docs/platforms/st31h320.md has the account. No emulator
 # source of any licence was consulted (ROADMAP.md §1).
 #
 # * **Boot.** The ROM vector table at 0 sends reset into the unreadable part
