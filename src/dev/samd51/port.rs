@@ -39,7 +39,8 @@
 //!
 //! The other direction is the `mux*` outputs: a block that takes a pin as
 //! an *input* — the CCL's `IN[n]`, the PDEC's `QDI[n]`, the PCC's lines,
-//! the I2S's `SDI`, `SCKn` and `FSn` — gets it from `mux<f>_p<g><n>`, which is
+//! the I2S's `SDI`, `SCKn` and `FSn`, a TC's `WO[x]` capturing from its pin
+//! — gets it from `mux<f>_p<g><n>`, which is
 //! the pad's level while that pin has `PMUXEN` with function *f* selected
 //! and low otherwise ([`MUX_INPUTS`] lists them), so a board wires every pin
 //! a signal may come in on and only the selected one speaks.
@@ -88,7 +89,7 @@ const PINCFG_MASK: u8 = 0x47;
 
 /// The output wires: the pins, the EIC's lines, then the peripheral input
 /// functions ([`MUX_INPUTS`]).
-const OUTPUTS: [&str; 130] = [
+const OUTPUTS: [&str; 162] = [
     "pa0", "pa1", "pa2", "pa3", "pa4", "pa5", "pa6", "pa7", "pa8", "pa9", "pa10", "pa11", "pa12",
     "pa13", "pa14", "pa15", "pa16", "pa17", "pa18", "pa19", "pa20", "pa21", "pa22", "pa23",
     "pa24", "pa25", "pa26", "pa27", "pa28", "pa29", "pa30", "pa31", "pb0", "pb1", "pb2", "pb3",
@@ -106,6 +107,7 @@ const OUTPUTS: [&str; 130] = [
     "muxk_pa19", "muxk_pa20", "muxk_pa21", "muxk_pa22", "muxk_pa23", "muxk_pb14",
     "muxk_pb15", "muxk_pa12", "muxk_pa13", "muxg_pa24", "muxg_pb23", "muxg_pa25",
     "muxg_pb22",
+    "muxe_pa0", "muxe_pa1", "muxe_pa4", "muxe_pa5", "muxe_pa6", "muxe_pa7", "muxe_pa8", "muxe_pa9", "muxe_pa10", "muxe_pa11", "muxe_pa12", "muxe_pa13", "muxe_pa14", "muxe_pa15", "muxe_pa16", "muxe_pa17", "muxe_pa18", "muxe_pa19", "muxe_pa22", "muxe_pa23", "muxe_pa24", "muxe_pa25", "muxe_pb8", "muxe_pb9", "muxe_pb10", "muxe_pb11", "muxe_pb12", "muxe_pb13", "muxe_pb14", "muxe_pb15", "muxe_pb30", "muxe_pb31",
 ];
 const EXTINT_LINE: u32 = 64;
 const NMI_LINE: u32 = 80;
@@ -119,8 +121,9 @@ const MUX_LINE: u32 = 81;
 /// the pins on another function hold it low. `(name, function, group,
 /// pin)`, from the DFP's `pio/samd51j20a.h`: the CCL's `IN[11:0]`
 /// (function N), the I2S's `SDI`, `SCKn` and `FSn` (J), the PCC's `CLK`,
-/// `DATA[9:0]`, `DEN1` and `DEN2` (K), and the PDEC's `QDI[2:0]` (G).
-pub const MUX_INPUTS: [(&str, u8, u8, u8); 49] = [
+/// `DATA[9:0]`, `DEN1` and `DEN2` (K), the PDEC's `QDI[2:0]` (G), and the
+/// TCs' `WO[1:0]` (E) as the capture inputs `CTRLA.COPENx` takes.
+pub const MUX_INPUTS: [(&str, u8, u8, u8); 81] = [
     ("muxn_pa4", 13, 0, 4), // CCL_IN0
     ("muxn_pa16", 13, 0, 16), // CCL_IN0
     ("muxn_pb22", 13, 1, 22), // CCL_IN0
@@ -170,6 +173,38 @@ pub const MUX_INPUTS: [(&str, u8, u8, u8); 49] = [
     ("muxg_pb23", 6, 1, 23), // PDEC_QDI0
     ("muxg_pa25", 6, 0, 25), // PDEC_QDI1
     ("muxg_pb22", 6, 1, 22), // PDEC_QDI2
+    ("muxe_pa0", 4, 0, 0), // TC2_WO0
+    ("muxe_pa1", 4, 0, 1), // TC2_WO1
+    ("muxe_pa4", 4, 0, 4), // TC0_WO0
+    ("muxe_pa5", 4, 0, 5), // TC0_WO1
+    ("muxe_pa6", 4, 0, 6), // TC1_WO0
+    ("muxe_pa7", 4, 0, 7), // TC1_WO1
+    ("muxe_pa8", 4, 0, 8), // TC0_WO0
+    ("muxe_pa9", 4, 0, 9), // TC0_WO1
+    ("muxe_pa10", 4, 0, 10), // TC1_WO0
+    ("muxe_pa11", 4, 0, 11), // TC1_WO1
+    ("muxe_pa12", 4, 0, 12), // TC2_WO0
+    ("muxe_pa13", 4, 0, 13), // TC2_WO1
+    ("muxe_pa14", 4, 0, 14), // TC3_WO0
+    ("muxe_pa15", 4, 0, 15), // TC3_WO1
+    ("muxe_pa16", 4, 0, 16), // TC2_WO0
+    ("muxe_pa17", 4, 0, 17), // TC2_WO1
+    ("muxe_pa18", 4, 0, 18), // TC3_WO0
+    ("muxe_pa19", 4, 0, 19), // TC3_WO1
+    ("muxe_pa22", 4, 0, 22), // TC4_WO0
+    ("muxe_pa23", 4, 0, 23), // TC4_WO1
+    ("muxe_pa24", 4, 0, 24), // TC5_WO0
+    ("muxe_pa25", 4, 0, 25), // TC5_WO1
+    ("muxe_pb8", 4, 1, 8), // TC4_WO0
+    ("muxe_pb9", 4, 1, 9), // TC4_WO1
+    ("muxe_pb10", 4, 1, 10), // TC5_WO0
+    ("muxe_pb11", 4, 1, 11), // TC5_WO1
+    ("muxe_pb12", 4, 1, 12), // TC4_WO0
+    ("muxe_pb13", 4, 1, 13), // TC4_WO1
+    ("muxe_pb14", 4, 1, 14), // TC5_WO0
+    ("muxe_pb15", 4, 1, 15), // TC5_WO1
+    ("muxe_pb30", 4, 1, 30), // TC0_WO0
+    ("muxe_pb31", 4, 1, 31), // TC0_WO1
 ];
 
 /// The peripheral functions, A to N.
@@ -250,7 +285,7 @@ struct State {
 
 impl State {
     /// Every output line's level: the pads, then the EXTINT lines and NMI.
-    fn lines(&self, groups: usize) -> ([u32; MAX_GROUPS], u32, bool, u64) {
+    fn lines(&self, groups: usize) -> ([u32; MAX_GROUPS], u32, bool, u128) {
         let mut pads = [0; MAX_GROUPS];
         let mut extint = 0u32;
         let mut nmi = false;
@@ -268,7 +303,8 @@ impl State {
                 }
             }
         }
-        let mut mux = 0u64;
+        // One bit per MUX_INPUTS entry: more than 64 of them.
+        let mut mux = 0u128;
         for (k, &(_, f, g, pin)) in MUX_INPUTS.iter().enumerate() {
             let (g, pin) = (g as usize, pin as usize);
             if g >= groups {
@@ -298,7 +334,7 @@ impl Port {
     }
 
     /// Drive every line whose level `before` does not match now.
-    fn update(&self, ctx: &mut Ctx<'_>, before: ([u32; MAX_GROUPS], u32, bool, u64), force: bool) {
+    fn update(&self, ctx: &mut Ctx<'_>, before: ([u32; MAX_GROUPS], u32, bool, u128), force: bool) {
         let after = self.state.lock().lines(self.groups);
         for g in 0..self.groups {
             let changed = if force { u32::MAX } else { before.0[g] ^ after.0[g] };
@@ -317,7 +353,7 @@ impl Port {
         if force || before.2 != after.2 {
             ctx.drive(NMI_LINE, Level::from_bool(after.2));
         }
-        let changed = if force { u64::MAX } else { before.3 ^ after.3 };
+        let changed = if force { u128::MAX } else { before.3 ^ after.3 };
         for k in 0..MUX_INPUTS.len() {
             if changed >> k & 1 != 0 {
                 ctx.drive(MUX_LINE + k as u32, Level::from_bool(after.3 >> k & 1 != 0));

@@ -728,6 +728,41 @@ machine "samd51j20a" {
   wire tc5.wo1   -> port.fne_pa25
   wire tc5.wo1   -> port.fne_pb11
   wire tc5.wo1   -> port.fne_pb15
+
+  # The same pins back to the TCs as capture inputs (CTRLA.COPENx): each
+  # `muxe_*` carries its pad while that pin is on function E.
+  wire port.muxe_pa4   -> tc0.pin0
+  wire port.muxe_pa8   -> tc0.pin0
+  wire port.muxe_pb30  -> tc0.pin0
+  wire port.muxe_pa5   -> tc0.pin1
+  wire port.muxe_pa9   -> tc0.pin1
+  wire port.muxe_pb31  -> tc0.pin1
+  wire port.muxe_pa6   -> tc1.pin0
+  wire port.muxe_pa10  -> tc1.pin0
+  wire port.muxe_pa7   -> tc1.pin1
+  wire port.muxe_pa11  -> tc1.pin1
+  wire port.muxe_pa0   -> tc2.pin0
+  wire port.muxe_pa12  -> tc2.pin0
+  wire port.muxe_pa16  -> tc2.pin0
+  wire port.muxe_pa1   -> tc2.pin1
+  wire port.muxe_pa13  -> tc2.pin1
+  wire port.muxe_pa17  -> tc2.pin1
+  wire port.muxe_pa14  -> tc3.pin0
+  wire port.muxe_pa18  -> tc3.pin0
+  wire port.muxe_pa15  -> tc3.pin1
+  wire port.muxe_pa19  -> tc3.pin1
+  wire port.muxe_pa22  -> tc4.pin0
+  wire port.muxe_pb8   -> tc4.pin0
+  wire port.muxe_pb12  -> tc4.pin0
+  wire port.muxe_pa23  -> tc4.pin1
+  wire port.muxe_pb9   -> tc4.pin1
+  wire port.muxe_pb13  -> tc4.pin1
+  wire port.muxe_pa24  -> tc5.pin0
+  wire port.muxe_pb10  -> tc5.pin0
+  wire port.muxe_pb14  -> tc5.pin0
+  wire port.muxe_pa25  -> tc5.pin1
+  wire port.muxe_pb11  -> tc5.pin1
+  wire port.muxe_pb15  -> tc5.pin1
   wire tcc0.wo0  -> port.fnf_pa8
   wire tcc0.wo0  -> port.fng_pa20
   wire tcc0.wo0  -> port.fng_pb12

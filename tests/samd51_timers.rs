@@ -3,7 +3,8 @@
 //! One bare-metal program has TC0 overflow every 21.3 ms and a DMAC
 //! channel move one word per overflow request, and TCC0 overflow every
 //! 1000 GCLK cycles with `CTRLA.DMAOS`, one `CMD = DMAOS` letting a single
-//! overflow request through to a second channel.
+//! overflow request through to a second channel. A second has TC2 capture
+//! from its own pin as the pad rises.
 //!
 //! The program is assembled by GNU as for `-mcpu=cortex-m4` from the source
 //! written out beside the bytes, and linked at 0x400; `image` puts the
@@ -97,6 +98,45 @@ const TIMER_DMA: [u8; 176] = [
     0x02, 0x16, 0x20, 0x00, 0x00, 0x38, 0x00, 0x40, 0x00, 0x60, 0x01, 0x41, 0x02, 0x00, 0x80, 0x00,
     0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22, 0x33, 0x33, 0x33, 0x33, 0x44, 0x44, 0x44, 0x44,
     0x55, 0x55, 0x55, 0x55, 0x66, 0x66, 0x66, 0x66, 0x77, 0x77, 0x77, 0x77, 0x88, 0x88, 0x88, 0x88,
+];
+
+/// ```text
+/// @ TC2 channel 0 captures from its pin, WO[0] on PA12 (function E, with
+/// @ CTRLA.COPEN0): the program holds PA12 down with its pull-down, starts
+/// @ TC2, waits, then switches the pull up; the rising pad captures COUNT into
+/// @ CC0. 0x600d at 0x20001200 once the switch is made.
+///         .syntax unified
+///         .thumb
+///         .equ PORT, 0x41008000
+///         .equ TC2,  0x4101a000
+/// reset:
+///         ldr     r0, =PORT
+///         movs    r1, #0x05               @ PMUXEN | PULLEN
+///         strb    r1, [r0, #0x4c]         @ PINCFG12
+///         movs    r1, #0x04               @ PMUXE = E
+///         strb    r1, [r0, #0x36]         @ PMUX6
+///         movw    r1, #0x1000
+///         str     r1, [r0, #0x14]         @ OUTCLR: PA12 pulled down
+///         ldr     r2, =TC2
+///         ldr     r1, =0x00110002         @ COPEN0 | CAPTEN0 | ENABLE
+///         str     r1, [r2, #0x00]
+///         movw    r3, #1000
+/// 1:      subs    r3, r3, #1
+///         bne     1b
+///         movw    r1, #0x1000
+///         str     r1, [r0, #0x18]         @ OUTSET: pulled up, the pad rises
+///         ldr     r4, =0x20001200
+///         movw    r5, #0x600d
+///         str     r5, [r4]
+/// done:   b       done
+///         .ltorg
+/// ```
+const PIN_CAPTURE: [u8; 68] = [
+    0x0c, 0x48, 0x05, 0x21, 0x80, 0xf8, 0x4c, 0x10, 0x04, 0x21, 0x80, 0xf8, 0x36, 0x10, 0x41, 0xf2,
+    0x00, 0x01, 0x41, 0x61, 0x08, 0x4a, 0x09, 0x49, 0x11, 0x60, 0x40, 0xf2, 0xe8, 0x33, 0x01, 0x3b,
+    0xfd, 0xd1, 0x41, 0xf2, 0x00, 0x01, 0x81, 0x61, 0x05, 0x4c, 0x46, 0xf2, 0x0d, 0x05, 0x25, 0x60,
+    0xfe, 0xe7, 0x00, 0x00, 0x00, 0x80, 0x00, 0x41, 0x00, 0xa0, 0x01, 0x41, 0x02, 0x00, 0x11, 0x00,
+    0x00, 0x12, 0x00, 0x20,
 ];
 
 fn image(program: &[u8]) -> Vec<u8> {
@@ -195,4 +235,14 @@ fn a_dmaos_command_lets_one_tcc_overflow_request_through() {
             "word {i}: no second request"
         );
     }
+}
+
+#[test]
+fn a_tc_captures_from_its_pin() {
+    let mut m = boot(image(&PIN_CAPTURE));
+    run_us(&mut m, 5_000);
+    assert_eq!(peek(&m, 0x2000_1200), 0x600d, "the program has run");
+    // TC2's INTFLAG.MC0, and COUNT in CC0 (16-bit mode).
+    assert_eq!(peek(&m, 0x4101_a008) >> 16 & 0x10, 0x10, "MC0: a capture");
+    assert_ne!(peek(&m, 0x4101_a01c) & 0xffff, 0, "COUNT, some way in");
 }

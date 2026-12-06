@@ -80,15 +80,23 @@
 //!
 //! The 32-bit mode (`COUNT32`) counts 32 bits in this instance, but the
 //! odd-numbered partner it borrows on the part is not told it is a client.
-//! Capture from the pins (`COPENx`) and the overflow value `STAMP` captures
-//! are not modelled.
+//! # Capture from the pins (§48.6.2.8)
+//!
+//! With `CTRLA.COPENx` a capture channel takes its trigger from its own pin,
+//! `WO[x]`, instead of the event: the inputs `pin0` and `pin1`, which a
+//! board wires from the PORT's `muxe_*` outputs (the pad's level while the
+//! pin is on function E). A rising edge captures, or a falling one with
+//! `DRVCTRL.INVENx`, in the plain capture and time-stamp event actions only,
+//! as note 1 says; an event no longer captures into such a channel.
+//!
+//! The overflow value `STAMP` captures is not modelled.
 //!
 //! # DMA requests (§48.6.4)
 //!
 //! `dma-ovf`, `dma-mc0` and `dma-mc1` are `TCn_DMAC_ID_OVF` and `_MCx`. The
-//! overflow request is set at each overflow or underflow (a retrigger, which
-//! the data sheet counts as an update condition too, raises none here) and a
-//! match request at each compare match or capture; each is
+//! overflow request is set at each update condition — overflow, underflow,
+//! and a retrigger by command or event — and a match request at each compare
+//! match or capture; each is
 //! "cleared by hardware on DMA acknowledge", so each is a pulse here, which
 //! the DMAC latches until an action on that trigger takes it. A capture
 //! channel's request is cleared when `CCx` is read on the part — the read the
@@ -110,7 +118,7 @@ use crate::dev::samd51::periph::{self, Block, Ctx, Ints, Peripheral, merge, read
 use crate::machine::validate::PortDir;
 
 const CLASS_NAME: &str = "samd51.tc";
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 
 const SWRST: u32 = 1 << 0;
 const ENABLE: u32 = 1 << 1;
@@ -124,6 +132,11 @@ const ONESHOT: u32 = 1 << 2;
 
 const OVF: u32 = 1 << 0;
 const ERR: u32 = 1 << 1;
+/// Not a flag: a retrigger, which is an update condition for the overflow
+/// DMA request (§48.6.4) though it raises no `OVF`.
+const RETRIG: u32 = 1 << 8;
+/// `CTRLA.COPEN0`.
+const COPEN0: u32 = 1 << 20;
 const MC0: u32 = 1 << 4;
 const INT_MASK: u32 = 0x33;
 
@@ -206,6 +219,8 @@ struct State {
     toggle: u32,
     /// The event input's level.
     ev_in: bool,
+    /// The `pin0`/`pin1` levels: `WO[x]`'s pad.
+    pin_in: u32,
     /// Clock ticks since the counter last moved.
     sub: u64,
     tick: u64,
@@ -229,6 +244,7 @@ impl State {
             ccbuf: [0; 2],
             toggle: 0,
             ev_in: false,
+            pin_in: 0,
             sub: 0,
             tick,
         }
@@ -467,17 +483,19 @@ impl State {
         wave ^ (self.drvctrl >> x & 1 != 0)
     }
 
-    fn retrigger(&mut self) {
+    fn retrigger(&mut self) -> u32 {
         if self.status & STOP == 0 {
             self.count = self.bottom();
         }
         self.status &= !STOP;
         self.sub = 0;
+        RETRIG
     }
 
-    fn command(&mut self, cmd: u32) {
+    /// Run command `cmd`; the update condition it raised, if any.
+    fn command(&mut self, cmd: u32) -> u32 {
         match cmd {
-            CMD_RETRIGGER => self.retrigger(),
+            CMD_RETRIGGER => return self.retrigger(),
             CMD_STOP => {
                 self.status |= STOP;
                 self.count = self.bottom();
@@ -486,6 +504,30 @@ impl State {
             CMD_UPDATE => self.update(),
             _ => {}
         }
+        0
+    }
+
+    /// Whether channel `i` captures from its pin (`CAPTENx` and `COPENx`).
+    fn pin_capture(&self, i: usize) -> bool {
+        self.capture(i) && self.ctrla & (COPEN0 << i) != 0
+    }
+
+    /// Pin `WO[i]` went to `level`; the `MCx` it raised. A capture channel
+    /// on its pin captures on the rising edge, or the falling one with
+    /// `DRVCTRL.INVENx`, and only where the event action is the plain
+    /// capture or the time stamp ("Capture on I/Os is only possible in
+    /// 'Event' and 'Time-Stamp' capture action modes", §48.6.2.8).
+    fn pin(&mut self, i: usize, level: bool) -> u32 {
+        let was = self.pin_in >> i & 1 != 0;
+        self.pin_in = self.pin_in & !(1 << i) | u32::from(level) << i;
+        if was == level || !self.pin_capture(i) || self.ctrla & ENABLE == 0 {
+            return 0;
+        }
+        if self.events_on() && !matches!(self.evact(), 0 | EVACT_STAMP) {
+            return 0;
+        }
+        let active = level != (self.drvctrl >> i & 1 != 0);
+        if active { self.capture_into(i, self.count) } else { 0 }
     }
 
     /// Capture `v` into channel `i`, if it captures; the `MCx` event bit if
@@ -494,6 +536,17 @@ impl State {
         if !self.capture(i) {
             return 0;
         }
+        self.capture_value(i, v)
+    }
+
+    /// Capture `v` into channel `i` from an event: not a channel that
+    /// captures from its pin, the two sources being "mutually exclusive"
+    /// (§48.6.2.8, note 3).
+    fn capture_event(&mut self, i: usize, v: u32) -> u32 {
+        if self.pin_capture(i) { 0 } else { self.capture_into(i, v) }
+    }
+
+    fn capture_value(&mut self, i: usize, v: u32) -> u32 {
         let flag = MC0 << i;
         match self.ctrla >> (24 + 3 * i) & 3 {
             1 | 2 => {
@@ -537,17 +590,17 @@ impl State {
         let mut ev = 0;
         match self.evact() {
             EVACT_STAMP if active => {
-                ev |= self.capture_into(0, count) | self.capture_into(1, count);
+                ev |= self.capture_event(0, count) | self.capture_event(1, count);
             }
             EVACT_PPW | EVACT_PWP => {
                 let (period, width) = if self.evact() == EVACT_PPW { (0, 1) } else { (1, 0) };
                 if active {
-                    ev |= self.capture_into(period, count);
+                    ev |= self.capture_event(period, count);
                     self.count = self.bottom();
                     self.status &= !STOP;
                     self.sub = 0;
                 } else {
-                    ev |= self.capture_into(width, count);
+                    ev |= self.capture_event(width, count);
                 }
             }
             EVACT_PW => {
@@ -555,18 +608,19 @@ impl State {
                     self.status &= !STOP;
                     self.sub = 0;
                 } else {
-                    ev |= self.capture_into(0, count);
+                    ev |= self.capture_event(0, count);
                     self.count = self.bottom();
                     self.status |= STOP;
                 }
             }
             act @ (0..=EVACT_START) if active => {
-                ev |= self.capture_into(0, count) | self.capture_into(1, count);
+                ev |= self.capture_event(0, count) | self.capture_event(1, count);
                 match act {
                     EVACT_RETRIGGER => {
                         self.count = self.bottom();
                         self.status &= !STOP;
                         self.sub = 0;
+                        ev |= RETRIG;
                     }
                     EVACT_COUNT => ev |= self.run(1),
                     EVACT_START if self.status & STOP != 0 => {
@@ -588,6 +642,9 @@ pub struct Tc {
     state: Mutex<State>,
     /// Which of [`OUTPUTS`] are wired: derived from the machine, never saved.
     listen: AtomicU32,
+    /// The DMA request lines pulsed, for a test.
+    #[cfg(test)]
+    pulses: Mutex<alloc::vec::Vec<u32>>,
 }
 
 impl Tc {
@@ -599,6 +656,14 @@ impl Tc {
 
     fn listen(&self) -> u32 {
         self.listen.load(Ordering::Relaxed)
+    }
+
+    /// Note a DMA request pulse, for a test.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn pulsed(&self, line: u32) {
+        #[cfg(test)]
+        self.pulses.lock().push(line);
+        let _ = line;
     }
 
     /// Pulse the event outputs `ev` names that are on, and drive the
@@ -616,11 +681,13 @@ impl Tc {
         // each match or capture, cleared by the DMAC's acknowledge — a pulse
         // the DMAC latches until an action takes it.
         let listen = self.listen();
-        if ev & OVF != 0 && listen >> L_DMA_OVF & 1 != 0 {
+        if ev & (OVF | RETRIG) != 0 && listen >> L_DMA_OVF & 1 != 0 {
+            self.pulsed(L_DMA_OVF);
             ctx.pulse(L_DMA_OVF);
         }
         for i in 0..2 {
             if ev & (MC0 << i) != 0 && listen >> (L_DMA_MC0 + i) & 1 != 0 {
+                self.pulsed(L_DMA_MC0 + i);
                 ctx.pulse(L_DMA_MC0 + i);
             }
         }
@@ -714,13 +781,15 @@ impl Peripheral for Tc {
         let mut s = self.state.lock();
         let width = s.width();
         let max = s.max();
+        let mut ev = 0;
         write_regs(offset, value, mask, layout(width), |id, v, m| match id {
             R_CTRLA => {
                 if v & m & SWRST != 0 {
-                    let (tick, dbg, ev_in) = (s.tick, s.dbgctrl, s.ev_in);
+                    let (tick, dbg, ev_in, pin_in) = (s.tick, s.dbgctrl, s.ev_in, s.pin_in);
                     *s = State::fresh(tick);
                     s.dbgctrl = dbg;
                     s.ev_in = ev_in;
+                    s.pin_in = pin_in;
                     return;
                 }
                 let was = s.ctrla & ENABLE != 0;
@@ -742,11 +811,11 @@ impl Peripheral for Tc {
             }
             R_CTRLBCLR => {
                 s.ctrlb &= !(v & 7);
-                s.command(v >> 5 & 7);
+                ev |= s.command(v >> 5 & 7);
             }
             R_CTRLBSET => {
                 s.ctrlb |= v & 7;
-                s.command(v >> 5 & 7);
+                ev |= s.command(v >> 5 & 7);
             }
             R_EVCTRL => s.evctrl = merge(s.evctrl, v, m) & EVCTRL_MASK,
             R_INTENCLR => s.ints.clear_enable(v),
@@ -778,7 +847,7 @@ impl Peripheral for Tc {
             }
             _ => {}
         });
-        self.emit(&s, ctx, 0);
+        self.emit(&s, ctx, ev);
     }
 
     fn irq(&self) -> u32 {
@@ -790,12 +859,20 @@ impl Peripheral for Tc {
     }
 
     fn input(&self, port: &str) -> Option<u32> {
-        (port == "evu").then_some(0)
+        match port {
+            "evu" => Some(0),
+            "pin0" => Some(1),
+            "pin1" => Some(2),
+            _ => None,
+        }
     }
 
-    fn set_input(&self, ctx: &mut Ctx<'_>, _line: u32, level: Level) {
+    fn set_input(&self, ctx: &mut Ctx<'_>, line: u32, level: Level) {
         let mut s = self.state.lock();
-        let ev = s.event(level.is_high());
+        let ev = match line {
+            0 => s.event(level.is_high()),
+            pin => s.pin((pin - 1) as usize, level.is_high()),
+        };
         self.emit(&s, ctx, ev);
     }
 
@@ -813,9 +890,10 @@ impl Peripheral for Tc {
 
     fn reset(&self, _kind: ResetKind) {
         let mut s = self.state.lock();
-        let ev_in = s.ev_in;
+        let (ev_in, pin_in) = (s.ev_in, s.pin_in);
         *s = State::fresh(s.tick);
         s.ev_in = ev_in;
+        s.pin_in = pin_in;
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -832,7 +910,8 @@ impl Peripheral for Tc {
         }
         w.write_bool(s.ev_in)?;
         w.write_u64(s.sub)?;
-        w.write_u64(s.tick)
+        w.write_u64(s.tick)?;
+        w.write_u32(s.pin_in)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -855,6 +934,7 @@ impl Peripheral for Tc {
         s.ev_in = r.read_bool()?;
         s.sub = r.read_u64()?;
         s.tick = r.read_u64()?;
+        s.pin_in = r.read_u32()? & 3;
         *self.state.lock() = s;
         Ok(())
     }
@@ -921,6 +1001,8 @@ fn build(props: &Props) -> Result<Block<Tc>> {
         Ok(Tc {
             state: Mutex::with_rank(LockRank::DEVICE, State::fresh(0)),
             listen: AtomicU32::new(0),
+            #[cfg(test)]
+            pulses: Mutex::with_rank(LockRank::WIRE, alloc::vec::Vec::new()),
         })
     })
 }
@@ -934,6 +1016,7 @@ glue!(
         .port("dma-ovf", PortDir::Out)
         .port_bank(alloc::string::String::from("dma-mc"), PortDir::Out, 2)
         .port("evu", PortDir::In)
+        .port_bank(alloc::string::String::from("pin"), PortDir::In, 2)
 );
 
 #[cfg(test)]
@@ -1102,6 +1185,45 @@ mod tests {
         assert_eq!(t.peek_n(0x0a, 1) & (MC0 | MC0 << 1), MC0 | MC0 << 1);
         edge(false);
         assert_eq!(t.peek_n(0x0a, 1) & ERR, ERR, "MC1 still set: an overrun");
+    }
+
+    #[test]
+    fn a_retrigger_raises_the_overflow_dma_request() {
+        let t = tc();
+        t.peripheral().listen.store(1 << L_DMA_OVF, Ordering::Relaxed);
+        t.poke(0x00, ENABLE);
+        periph::run_for(&t, 10);
+        t.peripheral().pulses.lock().clear();
+        t.poke_n(0x05, 1, 1 << 5); // CMD = RETRIGGER
+        assert_eq!(*t.peripheral().pulses.lock(), [L_DMA_OVF]);
+    }
+
+    /// Drive `pinx` (input `1 + x`) to `level`.
+    fn pin(t: &Block<Tc>, x: u32, level: bool) {
+        t.shared().input(|p, ctx| p.set_input(ctx, 1 + x, Level::from_bool(level)));
+    }
+
+    #[test]
+    fn a_channel_captures_from_its_pin() {
+        let t = tc();
+        // Channel 0 captures from its pin on the rising edge, channel 1 on
+        // the falling one (INVEN1).
+        t.poke_n(0x0d, 1, 2);
+        t.poke(0x00, COPEN0 | COPEN0 << 1 | 3 << 16 | ENABLE);
+        periph::run_for(&t, 25);
+        pin(&t, 0, true);
+        assert_eq!(t.peek_n(0x1c, 2), 25);
+        assert_eq!(t.peek_n(0x0a, 1) & MC0, MC0);
+        pin(&t, 1, true);
+        assert_eq!(t.peek_n(0x0a, 1) & MC0 << 1, 0, "a rising edge, inverted");
+        periph::run_for(&t, 5);
+        pin(&t, 1, false);
+        assert_eq!(t.peek_n(0x1e, 2), 30);
+        // An event no longer captures into a pin channel.
+        t.poke_n(0x0a, 1, 0x33);
+        t.poke_n(0x06, 2, TCEI | EVACT_STAMP);
+        t.shared().input(|p, ctx| p.set_input(ctx, 0, Level::High));
+        assert_eq!(t.peek_n(0x0a, 1) & (MC0 | MC0 << 1), 0);
     }
 
     #[test]
