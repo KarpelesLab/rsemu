@@ -1167,6 +1167,8 @@ impl Atecc {
         let counters = r
             .optional_media("counters")?
             .map(crate::core::props::Media::to_bytes);
+        let config_hex = r.optional_str("config-hex")?.map(String::from);
+        let counter_props: [Option<u64>; 2] = [r.optional("counter0")?, r.optional("counter1")?];
         let serial = r.optional_str("serial")?.map(String::from);
         let drive = r.optional_str("drive")?.map(String::from);
         let lock = r.or_str("lock", "none")?;
@@ -1271,6 +1273,19 @@ impl Atecc {
             sda_low_since: NO_EVENT,
             stream: Stream::new(seed),
         };
+        let config = match (config, config_hex.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(bad(String::from(
+                    "`config` and `config-hex` both give the configuration zone; name one",
+                )));
+            }
+            (None, Some(text)) => Some(parse_hex(text).ok_or_else(|| {
+                bad(alloc::format!(
+                    "`config-hex` is not an even number of hex digits: `{text}`"
+                ))
+            })?),
+            (image, None) => image.map(|b| b.to_vec()),
+        };
         if let Some(image) = config {
             if image.len() > CONFIG_BYTES {
                 return Err(bad(alloc::format!(
@@ -1305,6 +1320,16 @@ impl Atecc {
                      `Counter[1]`, little-endian"
                 ))
             })?;
+        }
+        for (id, value) in counter_props.into_iter().enumerate() {
+            if let Some(value) = value {
+                if value > u64::from(COUNTER_MAX) {
+                    return Err(bad(alloc::format!(
+                        "`counter{id}` is {value}, past the {COUNTER_MAX} a counter stops at"
+                    )));
+                }
+                state.counters[id] = value as u32;
+            }
         }
         let serial = serial
             .as_deref()
@@ -1991,6 +2016,21 @@ fn decode_counters(bytes: &[u8]) -> core::result::Result<[u32; 2], String> {
 }
 
 /// Eighteen hex digits as the nine bytes of a serial number, `SN[0]` first.
+/// Bytes written as pairs of hex digits; whitespace between pairs is
+/// allowed, so a machine file can lay a zone out a row at a time.
+fn parse_hex(text: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if digits.len() % 2 != 0 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    digits
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
+}
+
 fn parse_serial(text: &str) -> Option<[u8; 9]> {
     let digits = text.as_bytes();
     if digits.len() != 18 || !digits.iter().all(u8::is_ascii_hexdigit) {
@@ -4029,8 +4069,21 @@ impl core::fmt::Debug for SdaWake {
 
 impl crate::core::wire::WireSink for SdaWake {
     fn set_level(&self, src: crate::core::wire::WireId, line: u32, level: Level) {
+        let was_low = self.wires.sda().net().is_low();
         self.inner.set_level(src, line, level);
         let low = self.wires.sda().net().is_low();
+        // Only an edge moves the timing: a sweep re-announcing the level the
+        // net already had (a restore does) is not a new pulse.
+        if low == was_low {
+            return;
+        }
+        // The width is the point, so bring the part to the present first, as
+        // a bus access would: the scheduler's published tick is only where
+        // the last round began.
+        let handle = self.shared.lazy.lock().clone();
+        if let Some(handle) = handle {
+            let _ = handle.sync(crate::core::sched::AccessKind::Guest);
+        }
         let woke = {
             let mut state = self.shared.state.lock();
             let now = self.shared.now(&state);
@@ -4510,6 +4563,24 @@ pub static ATECC_CLASS: DeviceClass = DeviceClass {
                       written back when the run ends",
         },
         PropertySpec {
+            name: "config-hex",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the initial configuration zone as hex digits, for a machine file to carry; instead of `config`",
+        },
+        PropertySpec {
+            name: "counter0",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the initial Counter[0], over what `counters` gives",
+        },
+        PropertySpec {
+            name: "counter1",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the initial Counter[1], over what `counters` gives",
+        },
+        PropertySpec {
             name: "slots-locked",
             kind: ValueKind::Uint,
             required: false,
@@ -4828,6 +4899,9 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("serial", ValueKind::Str))
         .prop(PropSchema::new("drive", ValueKind::Str))
         .prop(PropSchema::new("lock", ValueKind::Str))
+        .prop(PropSchema::new("config-hex", ValueKind::Str))
+        .prop(PropSchema::new("counter0", ValueKind::Uint))
+        .prop(PropSchema::new("counter1", ValueKind::Uint))
         .prop(PropSchema::new("slots-locked", ValueKind::Uint).range(0, 0xffff))
         .prop(PropSchema::new("exec-scale", ValueKind::Uint))
         .prop(PropSchema::new("watchdog-ticks", ValueKind::Uint))

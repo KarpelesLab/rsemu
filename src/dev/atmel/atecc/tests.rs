@@ -1148,6 +1148,34 @@ fn slots_locked_comes_up_locked_on_a_data_locked_part_only() {
 }
 
 #[test]
+fn config_hex_and_the_counter_properties_are_the_media_written_out() {
+    let hex: alloc::string::String = config_image()
+        .chunks(8)
+        .map(|row| {
+            row.iter()
+                .map(|b| alloc::format!("{b:02x}"))
+                .collect::<alloc::string::String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    let (a, _) = build(&[
+        ("config-hex", Value::Str(hex)),
+        ("counter0", Value::Uint(1_366_651)),
+        ("counter1", Value::Uint(5)),
+    ]);
+    let (b, _) = build(&[("config", Value::Media(Media::new("config", config_image())))]);
+    let config = a.shared.state.lock().config.clone();
+    assert_eq!(config, b.shared.state.lock().config);
+    assert_eq!(a.shared.state.lock().counters, [1_366_651, 5]);
+    let mut p = Props::new();
+    p.insert("config-hex", Value::Str("0".into()));
+    assert!(Atecc::new(&p).is_err(), "an odd digit");
+    let mut p = Props::new();
+    p.insert("counter0", Value::Uint(u64::from(COUNTER_MAX) + 1));
+    assert!(Atecc::new(&p).is_err());
+}
+
+#[test]
 fn the_device_sleeps_after_the_watchdog_and_needs_a_new_wake() {
     // The default watchdog, this time: §6.3's tWATCHDOG, after which the part
     // puts *itself* to sleep with nobody talking to it. Firmware that does not
