@@ -280,7 +280,10 @@
 //! beat's `DR` access, made from inside the catch-up that raised the request,
 //! lands where the catch-up stands. That is what keeps a DMA-fed wired link
 //! at one scheduler event per frame (#87). A request that passes through
-//! `st.dmamux` is served in the controller's turn, as before.
+//! `st.dmamux` is served on demand as well (#164): the router's input hands
+//! back a handle that, when the request rises, serves the controller units of
+//! every channel forwarding that line at that moment, and those units keep
+//! their turns too, for the inputs that do not say when they rise.
 //!
 //! # A frame nobody hears is no event
 //!
@@ -1871,6 +1874,16 @@ impl Shared {
                 let id = port.id();
                 port.wire().all_sinks(|sink, _| {
                     if let Some(pin) = sink.as_any().and_then(|a| a.downcast_ref::<RequestPin>())
+                        && let Some(handle) = pin.serve_on_demand(id)
+                    {
+                        out.push(handle);
+                    }
+                    // Through a request router: served on demand too, where
+                    // the router passes the line straight through (#164).
+                    #[cfg(feature = "dev-stm32-dmamux")]
+                    if let Some(pin) = sink
+                        .as_any()
+                        .and_then(|a| a.downcast_ref::<crate::dev::stm32::dmamux::InputPin>())
                         && let Some(handle) = pin.serve_on_demand(id)
                     {
                         out.push(handle);

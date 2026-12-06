@@ -567,6 +567,8 @@ enum Serve {
     Requested,
     /// A unit served on demand whose peripheral is requesting.
     OnDemand,
+    /// This one unit, if its peripheral is requesting ([`Prompt`]).
+    Unit(usize),
 }
 
 /// A single beat, planned with the lock held and executed without it.
@@ -1342,6 +1344,22 @@ impl Shared {
         self.serving.store(false, Ordering::Relaxed);
     }
 
+    /// Move `unit`'s beats now, for as long as its peripheral requests them
+    /// ([`Prompt::serve`]).
+    fn serve_unit(&self, unit: usize) {
+        if !self.gate.live() || self.serving.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Some((bus, requester)) = self.bus() {
+            let attrs = MemAttrs::DEFAULT.with_requester(requester);
+            let mut beats = 0;
+            while beats < MAX_BEATS_PER_RUN && self.step_from(&bus, attrs, Serve::Unit(unit)) {
+                beats += 1;
+            }
+        }
+        self.serving.store(false, Ordering::Relaxed);
+    }
+
     /// Whether every enabled unit is served on demand, so that the runnable
     /// has nothing to do in a turn ([`Device::run_idle`]).
     fn all_on_demand(&self, state: &State) -> bool {
@@ -1387,6 +1405,7 @@ impl Shared {
                 {
                     continue;
                 }
+                Serve::Unit(unit) if cand.unit != unit || !cand.needs_request => continue,
                 _ => {}
             }
             if !cand.needs_request || self.requesting(cand.unit, cand.sel) {
@@ -1523,7 +1542,7 @@ impl RequestPin {
         };
         self.shared.on_demand[self.unit][self.slot].store(all, Ordering::Relaxed);
         Some(OnDemand {
-            shared: Arc::downgrade(&self.shared),
+            target: Target::Controller(Arc::downgrade(&self.shared)),
         })
     }
 }
@@ -1535,9 +1554,28 @@ impl RequestPin {
     not(any(feature = "dev-stm32-spi", feature = "dev-stm32-dcmi")),
     allow(dead_code)
 )] // only stm32.spi and st.dcmi claim on-demand service today
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct OnDemand {
-    shared: Weak<Shared>,
+    target: Target,
+}
+
+/// What an [`OnDemand`] serves.
+#[derive(Clone)]
+enum Target {
+    /// A controller's units served on demand.
+    Controller(Weak<Shared>),
+    /// Whatever a router in front of a controller routes the line to.
+    Routed(Arc<dyn Fn() + Send + Sync>),
+}
+
+impl core::fmt::Debug for OnDemand {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let what = match self.target {
+            Target::Controller(_) => "controller",
+            Target::Routed(_) => "routed",
+        };
+        f.debug_struct("OnDemand").field("target", &what).finish()
+    }
 }
 
 #[cfg_attr(
@@ -1548,8 +1586,57 @@ impl OnDemand {
     /// Serve every request standing on a unit served on demand. Call with no
     /// lock held, after the line has been driven.
     pub(crate) fn serve(&self) {
+        match &self.target {
+            Target::Controller(shared) => {
+                if let Some(shared) = shared.upgrade() {
+                    shared.serve_on_demand();
+                }
+            }
+            Target::Routed(serve) => serve(),
+        }
+    }
+
+    /// A handle that calls `serve`: for a router in front of a controller
+    /// (`st.dmamux`), which finds where the line goes when it is served.
+    #[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
+    pub(crate) fn routed(serve: Arc<dyn Fn() + Send + Sync>) -> OnDemand {
+        OnDemand {
+            target: Target::Routed(serve),
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))] // st.dmamux's
+impl RequestPin {
+    /// A handle that moves this pin's unit's beats now, while its request
+    /// stands — without claiming the line as served on demand, so the unit
+    /// keeps its turns as well. For a router in front of the controller
+    /// (`st.dmamux`) whose input a peripheral serves on demand: the request
+    /// reaching this pin may come from any input the router selects, and
+    /// only some of them say when they rise.
+    pub(crate) fn prompt(&self) -> Prompt {
+        Prompt {
+            shared: Arc::downgrade(&self.shared),
+            unit: self.unit,
+        }
+    }
+}
+
+/// [`RequestPin::prompt`]'s handle.
+#[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct Prompt {
+    shared: Weak<Shared>,
+    unit: usize,
+}
+
+#[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
+impl Prompt {
+    /// Move the unit's beats while its peripheral requests them. Call with
+    /// no lock held, after the line has been driven.
+    pub(crate) fn serve(&self) {
         if let Some(shared) = self.shared.upgrade() {
-            shared.serve_on_demand();
+            shared.serve_unit(self.unit);
         }
     }
 }

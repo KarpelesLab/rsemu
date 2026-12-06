@@ -444,6 +444,11 @@ struct Shared {
     /// `RCC_AHB1ENR`'s `DMAMUX1EN` and `RCC_AHB1RSTR`'s `DMAMUX1RST`, as a
     /// board's wires deliver them.
     gate: ClockGate,
+    /// Each channel's way to the controller units its output reaches, found
+    /// on its wire the first time an input served on demand needs it
+    /// ([`InputPin::serve_on_demand`]). Wiring, fixed once realized.
+    #[cfg(feature = "dev-stm32-dma")]
+    prompts: Mutex<Vec<Option<Vec<crate::dev::stm32::dma::Prompt>>>>,
 }
 
 impl fmt::Debug for Shared {
@@ -468,6 +473,8 @@ impl Shared {
             evt: core::array::from_fn(|_| Mutex::with_rank(LockRank::WIRE, None)),
             irq: Mutex::with_rank(LockRank::WIRE, None),
             gate: ClockGate::new(),
+            #[cfg(feature = "dev-stm32-dma")]
+            prompts: Mutex::with_rank(LockRank::WIRE, alloc::vec![None; MAX_CHANNELS]),
         }
     }
 
@@ -922,14 +929,91 @@ enum Bank {
 /// that changed* rather than the resolved level of the net, and two
 /// peripherals sharing one request line is a thing a part does.
 #[derive(Debug)]
-struct InputPin {
+pub(crate) struct InputPin {
     shared: Arc<Shared>,
     bank: Bank,
     line: u32,
     inputs: FanIn,
 }
 
+#[cfg(feature = "dev-stm32-dma")]
+impl InputPin {
+    /// A request input's answer to a peripheral that serves its own request
+    /// on demand (`st.dma`'s *Served on demand*): a handle that, when the
+    /// request rises, moves the beats of every controller unit a channel
+    /// forwarding this line reaches — the channel's routing and its
+    /// synchronization looked at then, so a `DMAREQ_ID` written later is
+    /// followed. The units keep their turns as well, since other inputs a
+    /// channel may select do not say when they rise. RM0432 §14.3.2: an
+    /// unsynchronized channel passes its request straight through, so the
+    /// controller sees it rise at the same instant.
+    pub(crate) fn serve_on_demand(&self, src: WireId) -> Option<crate::dev::stm32::dma::OnDemand> {
+        if self.bank != Bank::Request || !self.inputs.contains(src) {
+            return None;
+        }
+        let shared = Arc::downgrade(&self.shared);
+        let line = self.line as usize;
+        Some(crate::dev::stm32::dma::OnDemand::routed(Arc::new(
+            move || {
+                if let Some(shared) = shared.upgrade() {
+                    shared.serve_line(line);
+                }
+            },
+        )))
+    }
+}
+
+#[cfg(feature = "dev-stm32-dma")]
+impl Shared {
+    /// Serve now every controller unit a channel forwarding request line
+    /// `line` reaches. With nothing of ours held.
+    fn serve_line(&self, line: usize) {
+        let routed: Vec<usize> = {
+            let state = self.state.lock();
+            (0..self.channels)
+                .filter(|&c| state.source_line(c) == line && state.forwarding[c])
+                .collect()
+        };
+        for c in routed {
+            let cached = self.prompts.lock()[c].clone();
+            let prompts = match cached {
+                Some(prompts) => prompts,
+                None => {
+                    // Found with the cache's lock released: the channel's
+                    // output slot is a lock of the same rank.
+                    let found = self.find_prompts(c);
+                    self.prompts.lock()[c] = Some(found.clone());
+                    found
+                }
+            };
+            for prompt in &prompts {
+                prompt.serve();
+            }
+        }
+    }
+
+    /// The controller units channel `c`'s output reaches.
+    fn find_prompts(&self, c: usize) -> Vec<crate::dev::stm32::dma::Prompt> {
+        use crate::dev::stm32::dma::RequestPin;
+        let source = self.ch[c].lock().clone();
+        let mut out = Vec::new();
+        if let Some(source) = source {
+            source.wire().all_sinks(|sink, _| {
+                if let Some(pin) = sink.as_any().and_then(|a| a.downcast_ref::<RequestPin>()) {
+                    out.push(pin.prompt());
+                }
+                true
+            });
+        }
+        out
+    }
+}
+
 impl WireSink for InputPin {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn set_level(&self, src: WireId, _line: u32, level: Level) {
         self.inputs.set(src, level);
         let level = self.inputs.resolve(Resolve::Or);
