@@ -231,6 +231,7 @@ full = [
     "machine-alphard-navi",
     "dev-bcm2835",
     "machine-raspi0",
+    "machine-seedsigner",
     "dev-uart-ns16550",
     "dev-rcar",
     "dev-watchdog-pin",
@@ -1813,6 +1814,13 @@ dev-bcm2835 = ["dev-sd-card", "dev-fdt", "bus-uart", "bus-spi", "bus-i2c"]
 # from, as the SeedSigner OS `pi0` image does; its USB OTG port is the dwc2
 # core with buffer DMA, a mouse optionally plugged in. Adds no dependencies.
 machine-raspi0 = ["cpu-arm-aprofile-vfp", "dev-arm", "dev-bcm2835", "dev-usb-dwc2", "dev-usb-hid"]
+
+# The `seedsigner` board (machines/seedsigner.machine): `raspi0` with the
+# Waveshare 1.3" LCD HAT SeedSigner is built from -- its ST7789 240x240 panel
+# on SPI0 as the host display, and its joystick and three keys on GPIO, which
+# the host's arrow keys, Return and 1-3 press. Extends raspi0.machine rather
+# than copying it. Adds no dependencies.
+machine-seedsigner = ["machine-raspi0", "dev-st77xx", "dev-keypad-matrix"]
 
 # An external watchdog kicked by a pin (src/dev/watchdog.rs, `watchdog.pin`):
 # the supervisor chip or companion MCU that pulls a SoC's reset when the GPIO

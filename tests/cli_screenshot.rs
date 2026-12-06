@@ -261,6 +261,42 @@ fn a_macintosh_gets_its_screenshot() {
     let _ = std::fs::remove_file(&rom);
 }
 
+/// A SeedSigner's screenshot is its HAT's panel, not the VideoCore's
+/// framebuffer: smart panels are a family the binary captures, after the RGB
+/// engines and before the BCM2835's scanout, so a Pi with a display HAT shows
+/// the HAT. `B .` is the kernel; the panel is blank and 240 x 240.
+#[cfg(feature = "machine-seedsigner")]
+#[test]
+fn a_seedsigner_screenshot_is_its_hat_panel() {
+    let kernel = scratch("seedsigner.img");
+    std::fs::write(&kernel, [0xfe, 0xff, 0xff, 0xea]).expect("the scratch directory is writable");
+    let png = scratch("seedsigner.png");
+    let _ = std::fs::remove_file(&png);
+
+    let (ok, stderr) = run(&[
+        "run",
+        "seedsigner",
+        "--media",
+        &format!("kernel={}", kernel.display()),
+        "--screenshot",
+        png.to_str().expect("a UTF-8 scratch path"),
+        "--for",
+        "10ms",
+        "--headless",
+        "-q",
+    ]);
+    assert!(ok, "rsemu run seedsigner --screenshot failed: {stderr}");
+    let bytes = std::fs::read(&png).expect("--screenshot wrote a file");
+    assert_eq!(
+        png_geometry(&bytes),
+        (240, 240),
+        "the Waveshare 1.3-inch glass"
+    );
+
+    let _ = std::fs::remove_file(&png);
+    let _ = std::fs::remove_file(&kernel);
+}
+
 /// A machine with a console and **no** display refuses the flag, before the run
 /// rather than after it.
 ///

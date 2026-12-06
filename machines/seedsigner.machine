@@ -1,0 +1,71 @@
+# seedsigner - a SeedSigner: a Raspberry Pi Zero with a Waveshare 1.3" LCD HAT.
+#
+#   rsemu run seedsigner --drive sd=seedsigner_os.0.8.7.pi0.img --window
+#   rsemu run seedsigner --drive sd=card.img --screenshot shot.png
+#
+# machines/raspi0.machine, with the HAT SeedSigner is built from plugged into
+# its 40-pin header: an ST7789 240x240 IPS panel on SPI0 and a five-way
+# joystick and three keys on GPIO. The camera is the board's own (raspi0's
+# header and docs/platforms/raspi0.md say what of it there is).
+#
+# ---------------------------------------------------------------------------
+# The HAT
+# ---------------------------------------------------------------------------
+#
+# Waveshare's 1.3inch LCD HAT wiki gives the header wiring, by BCM GPIO:
+#
+#   LCD  SCLK GPIO11 (SPI0 SCLK)   DIN  GPIO10 (SPI0 MOSI)   CS  GPIO8 (CE0)
+#        DC   GPIO25               RST  GPIO27               BL  GPIO24
+#   joystick UP GPIO6, DOWN GPIO19, LEFT GPIO5, RIGHT GPIO26, PRESS GPIO13
+#   keys     KEY1 GPIO21, KEY2 GPIO20, KEY3 GPIO16
+#
+# SCLK, DIN and CS are SPI0's own pins, which reach the panel over the named
+# bus `spi0` rather than as wires, as every SPI link on this board does. DC
+# is a plain GPIO output; RST is not wired (see below). BL switches the
+# backlight transistor and is not wired either: a backlight is not part of the
+# picture this model draws.
+#
+# Each button is a switch from its pin to ground, active low, with no
+# resistor on the HAT: SeedSigner turns the Pi's own pull-ups on. Here the
+# net carries the pull (`pull = "up"`), because a BCM2835 input that is wired
+# reads its net rather than its pad's pull (src/dev/bcm2835/gpio.rs), so an
+# idle button reads high whatever GPPUD was told. The switches are a one-row
+# `keypad.matrix` whose row is tied to ground; its layout names them, and a
+# host presses them by those names: the arrow keys, Return for PRESS, 1-3 or
+# F1-F3 for KEY1-KEY3 (src/host/input/keypad.rs).
+
+include "raspi0.machine"
+
+machine "seedsigner" extends "raspi0" {
+  # -- the panel ---------------------------------------------------------------
+  #
+  # An IPS panel (Waveshare: "1.3inch IPS LCD"), so normally black: the
+  # module's init sequence sends INVON and the picture is right side out.
+  object lcd "sitronix.st77xx" {
+    variant = "st7789", interface = "spi4", glass = "normally-black"
+    width = 240, height = 240, col-offset = 0, row-offset = 0
+    bus = "spi0", cs = 0
+  }
+  wire gpio.out25 -> lcd.dc
+  # RST (GPIO27) is left unwired, which the panel reads as held high. GPIO27
+  # powers on pulled down, and a net that starts low never tells a panel that
+  # starts high, so wired here the panel would take its power-on reset only
+  # when a restored snapshot's wire sweep finally delivered the level -- a
+  # snapshot that does not resume. A driver's reset pulse is followed by the
+  # SWRESET and initialisation it sends anyway, so nothing visible is lost.
+
+  # -- the joystick and the keys -------------------------------------------------
+  object buttons "keypad.matrix" {
+    rows = 1, cols = 8
+    layout = "up,down,left,right,press,key1,key2,key3"
+  }
+  wire gnd -> buttons.row0
+  wire buttons.col0 -> gpio.in6  { pull = "up" }   # UP
+  wire buttons.col1 -> gpio.in19 { pull = "up" }   # DOWN
+  wire buttons.col2 -> gpio.in5  { pull = "up" }   # LEFT
+  wire buttons.col3 -> gpio.in26 { pull = "up" }   # RIGHT
+  wire buttons.col4 -> gpio.in13 { pull = "up" }   # PRESS
+  wire buttons.col5 -> gpio.in21 { pull = "up" }   # KEY1
+  wire buttons.col6 -> gpio.in20 { pull = "up" }   # KEY2
+  wire buttons.col7 -> gpio.in16 { pull = "up" }   # KEY3
+}

@@ -1548,6 +1548,18 @@ fn install_capture(
     rsemu::host::display::rcar::capture::install(options)?;
     #[cfg(feature = "dev-bcm2835")]
     rsemu::host::display::bcm2835::capture::install(options)?;
+    #[cfg(any(
+        feature = "dev-ssd1306",
+        feature = "dev-ssd16xx",
+        feature = "dev-ssd1322",
+        feature = "dev-st77xx",
+        feature = "dev-uc81xx",
+        feature = "dev-ili9488",
+        feature = "dev-sharp-memlcd",
+        feature = "dev-stm32-ltdc",
+        feature = "dev-dsi-panel"
+    ))]
+    rsemu::host::display::panel::capture::install(options)?;
     // The pointer. Unconditional for the same reason a display is: the
     // interception constructs the same device from the same properties and
     // keeps an `Arc`, so whether a frontend is listening cannot change what was
@@ -1693,17 +1705,36 @@ fn take_scanout(
     if let Some(s) = rsemu::host::display::rcar::capture::take(hosts, machine) {
         return Some(Box::new(s));
     }
-    // A BCM2835's framebuffer needs the machine for its frame clock's rate:
-    // one tick of the mailbox's domain is one frame.
-    #[cfg(feature = "dev-bcm2835")]
-    if let Some(s) = rsemu::host::display::bcm2835::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    // Last, because it is the generic one: a board with a console's own video
-    // chip *and* an `lcd.scanout` engine is showing the console, and the engine
-    // is whatever else it happens to have.
+    // The generic one: a board with a console's own video chip *and* an
+    // `lcd.scanout` engine is showing the console, and the engine is whatever
+    // else it happens to have.
     #[cfg(feature = "dev-lcdc")]
     if let Some(s) = rsemu::host::display::lcd::capture::take(hosts, machine) {
+        return Some(Box::new(s));
+    }
+    // A smart panel — an ST7789, an SSD1306 — that keeps its own display RAM.
+    // After the RGB engine, so a board whose controller feeds a panel shows
+    // what the engine scans out, as it did before panels were captured here.
+    #[cfg(any(
+        feature = "dev-ssd1306",
+        feature = "dev-ssd16xx",
+        feature = "dev-ssd1322",
+        feature = "dev-st77xx",
+        feature = "dev-uc81xx",
+        feature = "dev-ili9488",
+        feature = "dev-sharp-memlcd",
+        feature = "dev-stm32-ltdc",
+        feature = "dev-dsi-panel"
+    ))]
+    if let Some(s) = rsemu::host::display::panel::capture::take(hosts) {
+        return Some(Box::new(s));
+    }
+    // Last: a BCM2835's framebuffer, which needs the machine for its frame
+    // clock's rate (one tick of the mailbox's domain is one frame). A Pi with
+    // a display HAT is showing the HAT: SeedSigner draws on its ST7789 over
+    // SPI and leaves the VideoCore's framebuffer alone.
+    #[cfg(feature = "dev-bcm2835")]
+    if let Some(s) = rsemu::host::display::bcm2835::capture::take(hosts, machine) {
         return Some(Box::new(s));
     }
     None
@@ -3002,6 +3033,11 @@ fn input_sinks(hosts: &HostObjects) -> Vec<Arc<dyn rsemu::host::input::InputSink
     // The navi's buttons, on function keys.
     #[cfg(feature = "dev-navi")]
     if let Some(keys) = rsemu::host::input::navi::NaviKeySink::open(hosts) {
+        sinks.push(Arc::new(keys));
+    }
+    // A board's own buttons — a keypad matrix, a HAT's joystick — by name.
+    #[cfg(feature = "dev-keypad-matrix")]
+    if let Some(keys) = rsemu::host::input::keypad::KeypadSink::open(hosts) {
         sinks.push(Arc::new(keys));
     }
     sinks

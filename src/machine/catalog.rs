@@ -380,6 +380,18 @@ pub static RASPI0: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/raspi0.machine"),
 };
 
+/// A SeedSigner: the [`RASPI0`] board with the Waveshare 1.3″ LCD HAT on its
+/// header — the ST7789 panel on SPI0 as the display, the joystick and three
+/// keys on GPIO. Its description `include`s raspi0's and `extends` it.
+#[cfg(feature = "machine-seedsigner")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-seedsigner")))]
+pub static SEEDSIGNER: CatalogEntry = CatalogEntry {
+    name: "seedsigner",
+    summary: "SeedSigner: a Raspberry Pi Zero with the Waveshare 1.3\" ST7789 joystick HAT",
+    media: &["kernel"],
+    source: include_str!("../../machines/seedsigner.machine"),
+};
+
 /// An Espressif ESP32-D0WDQ6-V3 wired as the Blockstream Jade v1.1: two
 /// Xtensa LX6 cores, 4 MiB of flash and 4 MiB of PSRAM behind the cache, the
 /// Jade's ST7789. `flash` takes the flash contents; the ESP-IDF app image at
@@ -1374,6 +1386,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&ARM926);
     #[cfg(feature = "machine-raspi0")]
     out.push(&RASPI0);
+    #[cfg(feature = "machine-seedsigner")]
+    out.push(&SEEDSIGNER);
     #[cfg(feature = "machine-esp32")]
     out.push(&ESP32);
     #[cfg(feature = "machine-esp32s3")]
@@ -3377,6 +3391,8 @@ mod tests {
             // `tests/raspi0_board.rs` has the programs that do something.
             #[cfg(feature = "machine-raspi0")]
             ("raspi0", "kernel") => &[0xfe, 0xff, 0xff, 0xea],
+            #[cfg(feature = "machine-seedsigner")]
+            ("seedsigner", "kernel") => &[0xfe, 0xff, 0xff, 0xea],
             // A blank flash: the boot finds no app image and leaves the cores
             // at the stand-in ROM's reset vector, which parks. No ROM image,
             // which is the board this repository can ship. `tests/

@@ -176,10 +176,46 @@ Learnt by running the image, black-box: the clock manager's PLL lock word at
 ARM1176's unified-cache no-ops (`c7, c15, 0`) and CP14 debug ID, which the
 kernel touches before it has a console.
 
+## The SeedSigner HAT: `seedsigner`
+
+[`machines/seedsigner.machine`](../../machines/seedsigner.machine) is this
+board with the Waveshare 1.3″ LCD HAT on its header. It `include`s
+`raspi0.machine` and says `machine "seedsigner" extends "raspi0"`, so it is
+raspi0's body plus the HAT's and never a second copy of the board (the
+resolver's `extends`, and `catalog::ShippedIncludes`, which lets an `include`
+name a description the build ships — wasm and the C ABI included).
+
+Wiring, from Waveshare's wiki for the HAT, by BCM GPIO:
+
+| HAT | Pi | Model |
+| --- | --- | --- |
+| LCD SCLK/DIN/CS | SPI0 SCLK, MOSI, CE0 (GPIO 11, 10, 8) | `sitronix.st77xx`, ST7789, 240x240 IPS (`glass = "normally-black"`), on bus `spi0`, `cs = 0` |
+| LCD DC | GPIO 25 | `gpio.out25 -> lcd.dc` |
+| LCD RST | GPIO 27 | not wired, read as held high: GPIO 27 powers on pulled low, and a net that starts low never tells a panel that starts high, so wired it would reset the panel only on a snapshot restore. The driver's `SWRESET` does the same work |
+| LCD BL | GPIO 24 | not wired: a backlight is not part of the picture |
+| joystick UP/DOWN/LEFT/RIGHT/PRESS | GPIO 6, 19, 5, 26, 13 | a one-row `keypad.matrix`, row tied to `gnd` |
+| KEY1/KEY2/KEY3 | GPIO 21, 20, 16 | the same matrix |
+
+Each button is a switch to ground, active low, with no resistor on the HAT —
+SeedSigner turns the Pi's pull-ups on. A wired BCM2835 input reads its net
+rather than its pad's pull, so the net carries the pull-up (`pull = "up"`):
+an idle button reads high whatever `GPPUD` was told. That is the one
+approximation here.
+
+The host display is the panel: `rsemu run` now captures smart panels, after
+the RGB engines and before the VideoCore framebuffer, so a Pi with a display
+HAT shows the HAT. The host keyboard presses the buttons by layout name
+([`host/input/keypad.rs`](../../src/host/input/keypad.rs)): the arrows,
+Return (PRESS), and `1`–`3` or F1–F3 (KEY1–KEY3).
+[`tests/seedsigner_board.rs`](../../tests/seedsigner_board.rs) draws through
+SPI0 and two GPIOs and reads every button back through `GPLEV0`.
+
+```text
+  rsemu run seedsigner --drive sd=seedsigner_os.0.8.7.pi0.img --window
+```
+
 ## What is left
 
-- The SeedSigner HAT: the ST7789 on SPI0 (`dev-st77xx` exists) and the
-  joystick and keys on GPIO, as a `seedsigner` machine file over this one.
 - The camera: CSI/Unicam and the ISP are reachable only through VCHIQ/MMAL,
   which would be a named high-level boundary; the camera sensors themselves are
   #137's.

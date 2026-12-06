@@ -116,6 +116,7 @@ features! {
     "dev-rcar",
     "dev-bcm2835",
     "machine-raspi0",
+    "machine-seedsigner",
     "dev-watchdog-pin",
     "dev-i2c-regfile",
     "dev-ak77xx",
