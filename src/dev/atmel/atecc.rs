@@ -1168,6 +1168,7 @@ impl Atecc {
             .optional_media("counters")?
             .map(crate::core::props::Media::to_bytes);
         let config_hex = r.optional_str("config-hex")?.map(String::from);
+        let data_hex = r.optional_str("data-hex")?.map(String::from);
         let counter_props: [Option<u64>; 2] = [r.optional("counter0")?, r.optional("counter1")?];
         let serial = r.optional_str("serial")?.map(String::from);
         let drive = r.optional_str("drive")?.map(String::from);
@@ -1295,6 +1296,19 @@ impl Atecc {
             }
             state.config[..image.len()].copy_from_slice(&image);
         }
+        let data = match (data, data_hex.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(bad(String::from(
+                    "`data` and `data-hex` both give the data zone; name one",
+                )));
+            }
+            (None, Some(text)) => Some(parse_hex(text).ok_or_else(|| {
+                bad(alloc::format!(
+                    "`data-hex` is not an even number of hex digits: `{text}`"
+                ))
+            })?),
+            (image, None) => image.map(|b| b.to_vec()),
+        };
         if let Some(image) = otp {
             if image.len() > OTP_BYTES {
                 return Err(bad(alloc::format!(
@@ -4569,6 +4583,12 @@ pub static ATECC_CLASS: DeviceClass = DeviceClass {
             summary: "the initial configuration zone as hex digits, for a machine file to carry; instead of `config`",
         },
         PropertySpec {
+            name: "data-hex",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the initial data zone as hex digits, slot 0 first; instead of `data`",
+        },
+        PropertySpec {
             name: "counter0",
             kind: ValueKind::Uint,
             required: false,
@@ -4900,6 +4920,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("drive", ValueKind::Str))
         .prop(PropSchema::new("lock", ValueKind::Str))
         .prop(PropSchema::new("config-hex", ValueKind::Str))
+        .prop(PropSchema::new("data-hex", ValueKind::Str))
         .prop(PropSchema::new("counter0", ValueKind::Uint))
         .prop(PropSchema::new("counter1", ValueKind::Uint))
         .prop(PropSchema::new("slots-locked", ValueKind::Uint).range(0, 0xffff))

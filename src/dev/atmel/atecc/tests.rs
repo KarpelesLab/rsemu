@@ -1148,7 +1148,7 @@ fn slots_locked_comes_up_locked_on_a_data_locked_part_only() {
 }
 
 #[test]
-fn config_hex_and_the_counter_properties_are_the_media_written_out() {
+fn the_hex_and_counter_properties_are_the_media_written_out() {
     let hex: alloc::string::String = config_image()
         .chunks(8)
         .map(|row| {
@@ -1167,6 +1167,11 @@ fn config_hex_and_the_counter_properties_are_the_media_written_out() {
     let config = a.shared.state.lock().config.clone();
     assert_eq!(config, b.shared.state.lock().config);
     assert_eq!(a.shared.state.lock().counters, [1_366_651, 5]);
+    let (c, _) = build(&[("data-hex", Value::Str("00112233 4455".into()))]);
+    assert_eq!(
+        &c.shared.state.lock().data[..7],
+        &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0xff]
+    );
     let mut p = Props::new();
     p.insert("config-hex", Value::Str("0".into()));
     assert!(Atecc::new(&p).is_err(), "an odd digit");
