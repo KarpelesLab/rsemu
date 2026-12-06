@@ -914,6 +914,18 @@ pub static SAMD51J20A: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/samd51j20a.machine"),
 };
 
+/// The BitBox02: the ATSAMD51J20A board with its secure chip and touch
+/// sliders, for a released BitBox02 firmware.
+#[cfg(feature = "machine-bitbox02")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-bitbox02")))]
+pub static BITBOX02: CatalogEntry = CatalogEntry {
+    name: "bitbox02",
+    summary: "BitBox02: an ATSAMD51J20A with a provisioned ATECC608A on SERCOM5 and the touch \
+              sliders on the PTC",
+    media: &["firmware"],
+    source: include_str!("../../machines/bitbox02.machine"),
+};
+
 /// A minimal Z80 board, when this build has a Z80.
 ///
 /// A synthetic board rather than a product: ROM at the reset vector, RAM above
@@ -1502,6 +1514,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&NRF52840);
     #[cfg(feature = "machine-samd51j20a")]
     out.push(&SAMD51J20A);
+    #[cfg(feature = "machine-bitbox02")]
+    out.push(&BITBOX02);
     #[cfg(feature = "machine-rp2350a")]
     out.push(&RP2350A);
     #[cfg(feature = "machine-rp2350a-riscv")]
@@ -3571,7 +3585,7 @@ mod tests {
             // top of its 256 KiB of SRAM. `tests/samd51_board.rs` has the
             // programs that do something.
             #[cfg(feature = "machine-samd51j20a")]
-            ("samd51j20a", "firmware") => &[
+            ("samd51j20a" | "bitbox02", "firmware") => &[
                 0x00, 0x00, 0x04, 0x20, // SP = 0x20040000
                 0x09, 0x00, 0x00, 0x00, // PC = 0x00000008 | 1
                 0xfe, 0xe7, // b .

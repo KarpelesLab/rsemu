@@ -124,7 +124,7 @@ nothing listens to is advanced as lazily as before.
 | RTC | `samd51.rtc` | 32/16-bit counters with compares, clock/calendar with alarms, periodic flags, backup registers, event outputs |
 | DMAC | `samd51.dmac` | 32 channels, linked descriptors in SRAM, software and peripheral triggers, block/burst/transaction actions; an action completes at once, a software trigger inside its write and a peripheral request one CPU clock after it rises; event inputs on channels 0–7 and outputs on 0–3; a request a peripheral pulses is latched until an action takes it; the CRC engine: CRC-16 and CRC-32 from `CRCDATAIN` or a channel, memory CRC generation and monitoring |
 | USB | `samd51.usb` | device mode at full speed on a USB bus: endpoint descriptors in SRAM, SETUP/IN/OUT, multi-packet, stalls, reset, SOF |
-| ADC0, ADC1 | `samd51.adc` | conversions of millivolt levels (`ain-mv`, the supplies, the bandgap and sensors as properties), 8/10/12 bits, single-ended and differential, averaging and oversampling, offset/gain correction, the window monitor, free-running, DMA requests and DMA sequencing, start/flush event inputs; no host–client pairing |
+| ADC0, ADC1 | `samd51.adc` | conversions of millivolt levels (`ain-mv`, the supplies, the bandgap and sensors as properties), 8/10/12 bits, single-ended and differential, averaging and oversampling, offset/gain correction, the window monitor, free-running, DMA requests and DMA sequencing, start/flush event inputs; on ADC0, the PTC (below); no host–client pairing |
 | DAC | `samd51.dac` | two 12-bit DACs or one differential, on `GCLK_DAC`: the 24-cycle conversion and 12-cycle pipeline, `DATA` writes or start events moving `DATABUF`, underrun, dithering (16 sub-codes), the third-order SINC interpolator (integrated or standalone into `RESULT`), EMPTY/RESRDY DMA requests and events; outputs in millivolts, DAC0 handed to the ADCs' and the AC's internal input; no start-up time or refresh |
 | AC | `samd51.ac` | two comparators of millivolt levels (`AIN0..3`, the VDDANA scalers, the bandgap, DAC0), sampled on `GCLK_AC`: continuous and single-shot, 3/5-sample majority filters, hysteresis, swap, window mode, `INTSEL`/`WINTSEL` interrupts, level event outputs and start events, the `CMPn` pins |
 | FREQM | `samd51.freqm` | generic clock channel 5 counted against channel 6 for `REFNUM` periods, from the exact rates `samd51.clocks` computes; `OVF` past 24 bits |
@@ -170,29 +170,72 @@ registers, …). A debugger's store is never refused. The check is in each
 block's register decode, so no filter sits in front of RAM or flash. Out of
 reset the PAC protects the DSU, as `STATUSB`'s reset value says.
 
+## The PTC
+
+ADC0 serves the peripheral touch controller, which drives the BitBox02's
+sliders. Microchip documents the PTC only inside its QTouch library (DS
+§50.6), so `samd51.adc` carries a **black-box model of what that library
+does to ADC0**, taken from BitBox's released firmware v9.29.0 (Apache-2.0)
+run unmodified on the `bitbox02` board with ADC0's accesses traced. Neither
+the QTouch library nor Microchip's touch sources were read or disassembled.
+
+Each measurement of a sensor node writes the Y lines to measure to ADC0
+offset `0x28` (a bit a line; the BitBox02 scans Y20, Y21 and Y26–Y31), the X
+lines to `0x24` (zero: self-capacitance), a compensation setting to `0x1c`,
+then `INPUTCTRL` with `MUXPOS` = 0x1F ("PTC output"), 10-bit `CTRLB`, 512
+samples in `AVGCTRL`, and starts one conversion; `RESULT` is the node's
+signal. The model samples a level for `MUXPOS` = PTC from what the
+conversion latched: the lines' sensor capacitance plus (self) or minus
+(mutual) a finger, against the compensation capacitor, mid-scale when they
+balance. The numbers are the model's, chosen so the library's own tuning
+behaves as on a part: with a constant zero it walks the compensation down
+nibble by nibble, with this response it keeps its first setting and scans,
+and a 2 pF finger for a third of a second is a tap the firmware acts on.
+`src/dev/samd51/adc.rs` ("The PTC") has the detail.
+
+A finger is a host input: `adc0`'s `ptc` property names a touch port
+(`dev::samd51::adc::ptc`), femtofarads per Y line, which crosses into the
+machine through the record/replay seam and is in the snapshot.
+
+## The BitBox02
+
+`machines/bitbox02.machine` is this board with what a BitBox02's firmware
+will not start without, and runs a released firmware to its main loop:
+
+* an **ATECC608A** on SERCOM5's I²C bus, provisioned as the BitBox02 factory
+  leaves it — the configuration zone the firmware checks it against (its
+  `_configuration`, `src/atecc/atecc.c`, Apache-2.0, © Shift Crypto AG),
+  both zones locked, slots 0–2 locked, `Counter[0]` where its factory setup
+  puts it. Its key slots do not hold the keys the firmware draws on first
+  boot, so a password set or unlock fails as on a mismatched unit;
+* PA23 wired to the part's SDA pin, because the firmware wakes the chip by
+  driving SDA low as a GPIO and handing the pin back to SERCOM5;
+* the sliders on ADC0's PTC, touched through the `ptc` port.
+
+The image is the application at 0x10000 (a released `*.signed.bin` minus its
+588-byte header) with its first 0x400 bytes also at zero, so the core boots
+straight into it; the boot loader, which checks signatures against keys a
+factory writes into its flash, is not run. The OLED (an SH1107) has no model
+here, so the picture is only in the firmware's SRAM buffer.
+
+Bringing the firmware this far found two defects of the SAM D5x model and
+two gaps in the ATECC's, fixed with it: the RTC stopped with `PRESCALER` off, where §21.8.1 has it
+count at /1 (the touch timer's tick); a SERCOM I²C byte clocked in by
+smart mode set `SB` inside the read that asked for it, so ASF4's "read
+`DATA`, then clear `SB`" lost every byte after the first; and the ATECC
+model knew a wake only as an I²C address and could not come up with slots
+locked.
+
 ## What is not here
 
-* **The PTC** touch controller, which drives the BitBox's sliders: Microchip
-  documents it only inside its QTouch library (DS §50.6), so a model has to
-  be a black-box account of what the image's linked library does to ADC0.
-  What running BitBox's released images black-box shows (firmware v9.29.0
-  and boot loader v1.0.1, Apache-2.0, run unmodified; neither the QTouch
-  library nor Microchip's touch sources were read or disassembled): QTouch
-  initialisation resets ADC0 through `CTRLA.SWRST`, polls `SYNCBUSY`, and
-  writes `0xfc300000` to offset `0x20` — inside the span §45.7 calls
-  reserved, which is where the PTC's registers are. Nothing further reaches
-  ADC0 until an acquisition, and the images never start one here: the boot
-  loader only initialises QTouch, and the firmware issues acquisitions from
-  its main loop, which it reaches only after configuring the SmartEEPROM
-  (a user-row write and a reset) and setting up a provisioned secure chip
-  over I²C. So the register protocol of a measurement — which offsets
-  select a line and its compensation, and what result the library accepts
-  as "no touch" — cannot yet be observed, and inventing it would be a model
-  of nothing. `samd51.adc` keeps ADC0's reserved span as storage, so what
-  the library writes reads back, and the PTC input reads 0 V. The next step
-  is the same trace taken once a firmware runs to its main loop.
 * **PUKCC**, the public-key coprocessor used through its ROM library: its
-  ROM, RAM and register block are not mapped.
+  ROM, RAM and register block are not mapped. The data sheet (§43)
+  documents the library's services but not the interface firmware reaches
+  them through — the ROM entry points, the Crypto RAM's address, the status
+  register — and the register block itself is undocumented, so neither a
+  model of the library nor a user-supplied ROM image can run without facts
+  published only under Microchip's own (non-open) licence. That is an open
+  question for the project owner.
 * SDHC0 has no e.MMC boot operation, SDIO card interrupt or suspend/resume
   command handling; the QSPI's DDR reads take the same (zero) time as SDR.
 * Of the event system's generators and users, those of blocks that are

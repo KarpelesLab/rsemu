@@ -1,0 +1,84 @@
+# bitbox02 — a BitBox02 hardware wallet (Shift Crypto), around its ATSAMD51J20A.
+#
+#   rsemu run bitbox02 --media firmware=bitbox02.img
+#
+# machines/samd51j20a.machine, with the parts of the BitBox02 board its
+# firmware will not start without: the secure chip, provisioned the way a
+# BitBox02 leaves the factory, on SERCOM5's I²C bus, and the touch sliders
+# on the PTC. docs/platforms/samd51.md ("The BitBox02") has the account.
+#
+# ---------------------------------------------------------------------------
+# The image
+# ---------------------------------------------------------------------------
+#
+# `firmware` is the MCU's flash from address zero. A released firmware
+# (`firmware-bitbox02-*.signed.bin`, Apache-2.0, from the BitBox02 firmware
+# releases) is the application its boot loader starts at 0x10000, behind a
+# 588-byte signature header. The boot loader is not run: it checks the
+# signatures against keys it keeps in its own flash, which a factory writes.
+# The image instead puts the application, header stripped, at 0x10000 and a
+# copy of its first 0x400 bytes (the vector table) at zero, so the core
+# boots straight into it; the rest of the first 64 KiB is erased (0xFF).
+# tests/bitbox02_board.rs builds exactly that from a signed binary.
+#
+# ---------------------------------------------------------------------------
+# The secure chip
+# ---------------------------------------------------------------------------
+#
+# An ATECC608A at the default address (0x60). Production firmware does not
+# provision it — the factory build does — and only checks that it is (its
+# `_verify_config`): both zones locked, the configuration zone equal to the
+# firmware's own, and slots 0-2 (the I/O protection, authorisation and
+# encryption keys) locked one by one. So the part comes up that way: the
+# configuration zone is the BitBox02 firmware's `_configuration`
+# (`src/atecc/atecc.c`, Apache-2.0, © Shift Crypto AG), Counter[0] at
+# 2097151 − 730500 as its factory setup leaves it, and `slots-locked = 7`.
+#
+# What a factory also does is write the three keys into slots 0-2 and the
+# MCU's halves of them into its flash, from the same random draw. Here the
+# firmware draws its halves on first boot (`memory_setup`) and the chip's
+# slots hold none of them, so the firmware starts, scans the sliders and
+# runs its UI, but an operation that uses those keys — setting or entering
+# a device password — fails as it would on a mismatched unit.
+#
+# The firmware wakes the chip by driving SDA (PA23) low as a GPIO for tWLO
+# and then handing the pin back to SERCOM5, which is why PA23 is wired to
+# the part's SDA pin: the part times the pulse (§6.1 of its data sheet).
+#
+# ---------------------------------------------------------------------------
+# The sliders
+# ---------------------------------------------------------------------------
+#
+# The two capacitive sliders are eight PTC Y lines (Y20, Y21, Y26-Y31),
+# measured by ADC0 (src/dev/samd51/adc.rs, "The PTC"); a host touches them
+# through the PTC touch port `ptc` (`dev::samd51::adc::ptc`), in
+# femtofarads per line. About 2 pF on a line is a firm touch.
+#
+# Not here: the OLED (an SH1107 on an SPI SERCOM, for which this tree has no
+# model), the USB-C port's host side beyond `usb-bus`, and the BitBox02
+# Plus's Bluetooth chip.
+
+include "samd51j20a.machine"
+
+machine "bitbox02" extends "samd51j20a" {
+  object atecc "atmel.atecc" {
+    # The part counts its timers in a 1 MHz domain (atmel.atecc's
+    # convention), a 48th of the board's reference.
+    clock        = ref48 / 48
+    part         = "atecc608a"
+    seed         = seed
+    bus          = "sercom5-i2c"
+    config-hex   = "0123 68ee 0000 6002 8a1d de66 ee01 0100 c000 0000 8080 8080 8080 a020 8042 8320 8362 8320 c242 c242 c242 c242 c242 c242 c242 c242 01ff ffff 0000 0000 ffff ffff 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 ffff 0204 0000 0000 7c00 7c00 fc01 dc01 dc01 f301 d301 d301 dc01 dc01 dc01 dc01 dc01 dc01 dc01 dc01"
+    lock         = "data"
+    slots-locked = 7
+    counter0     = 1366651
+    counter1     = 0
+  }
+
+  # The wake pulse the firmware bit-bangs on SDA. The board's pull-up holds
+  # the pad high whenever neither the GPIO nor anything else drives it low:
+  # an outside driver to the PORT, which an output the firmware drives low
+  # overrides.
+  wire vcc -> port.in_pa23
+  wire port.pa23 -> atecc.sda
+}

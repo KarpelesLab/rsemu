@@ -48,7 +48,7 @@ Early, but it runs things. A machine is a `.machine` file under
 | Apple Macintosh | `mac-plus`, `mac-classic` | boot Apple's ROM and System software |
 | PC | `pc-at`, `pc64`, `q35`, `q35-linux`, `q35-uefi` | FreeDOS on `pc-at`; Linux on `q35-linux`, also SMP |
 | RISC-V and AArch64 | `riscv-virt`, `arm64-virt` (and `-smp`) | boot Linux, single and dual processor |
-| ARM embedded | `stm32f205`, `stm32f407`, `stm32f427`, `stm32f469`, `stm32l476`, `stm32l496`, `stm32l4s5`, `stm32c011`, `stm32h743`, `stm32h753`, `stm32u575`, `stm32u585`, `stm32u585-tz`, `stm32wb55`, `stm32wb35`, `nrf52832`, `nrf52840`, `samd51j20a`, `rp2350a`, `arm926` | run vendor HAL firmware; the WB boards include a model of the BLE coprocessor; `rp2350a` boots Raspberry Pi's own mask ROM into pico-sdk firmware |
+| ARM embedded | `stm32f205`, `stm32f407`, `stm32f427`, `stm32f469`, `stm32l476`, `stm32l496`, `stm32l4s5`, `stm32c011`, `stm32h743`, `stm32h753`, `stm32u575`, `stm32u585`, `stm32u585-tz`, `stm32wb55`, `stm32wb35`, `nrf52832`, `nrf52840`, `samd51j20a`, `bitbox02`, `rp2350a`, `arm926` | run vendor HAL firmware; the WB boards include a model of the BLE coprocessor; `bitbox02` runs a released BitBox02 firmware to its UI and takes taps on its sliders; `rp2350a` boots Raspberry Pi's own mask ROM into pico-sdk firmware |
 | Raspberry Pi | `raspi0` | a Pi Zero (BCM2835, ARM1176JZF-S): the SeedSigner OS card boots Linux to its init process |
 | SeedSigner | `seedsigner` | `raspi0` with the Waveshare 1.3" HAT: its ST7789 as the display, its joystick and keys on the host keyboard |
 | Espressif | `esp32`, `esp32s3` | the Blockstream Jade and Jade Plus parts (two Xtensa cores each): an ESP-IDF app image boots straight off the flash, with no Espressif ROM shipped |
