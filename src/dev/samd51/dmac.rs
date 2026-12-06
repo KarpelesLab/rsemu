@@ -63,11 +63,30 @@
 //! busy forever; here a loop gives up after [`MAX_ACTIONS`] actions and the
 //! channel is served again on the next tick.
 //!
+//! # Events (§22.6.3.5, §22.6.3.6)
+//!
+//! Channels 0–7 are the event users `DMAC_CH0`…`7`, the inputs `ev0`…`ev7`.
+//! With `CHEVCTRL.EVIE`, a rising edge does `EVACT`'s action:
+//!
+//! | `EVACT` | Action |
+//! | --- | --- |
+//! | `TRIG` | with no `TRIGSRC`, a trigger (`PEND`); with a peripheral, the next request served needs it |
+//! | `CTRIG` | the next peripheral request served needs it |
+//! | `CBLOCK` | a block starts only once one has arrived; it is used up when the block completes |
+//! | `SUSPEND`, `RESUME` | as `CHCTRLB.CMD` |
+//! | `SSKIP` | resume a suspended channel, or skip the next block's suspend |
+//! | `INCPRI` | nothing: there is no priority to raise |
+//!
+//! Like a peripheral request, a trigger an event raises is served a tick
+//! later, from the scheduler. Channels 0–3 are the generators `DMAC_CH0`…`3`,
+//! the outputs `ev-ch0`…`ev-ch3`: with `EVOE`, `EVOMODE = DEFAULT` pulses at
+//! the end of each block or beat as the descriptor's `BTCTRL.EVOSEL` says,
+//! and `EVOMODE = TRIGACT` once per trigger action, whose level would last
+//! as long as the action, which takes no time here.
+//!
 //! # Not modelled
 //!
-//! The CRC engine (`CRCCTRL` and its registers are storage), the event
-//! inputs and outputs (`CHEVCTRL`), and the channels' event-triggered
-//! actions.
+//! The CRC engine (`CRCCTRL` and its registers are storage).
 //!
 //! The five interrupt lines are `ch0`…`ch3` — the interrupts of channels 0
 //! to 3 — and `other`, every other channel's (DMAC_0 … DMAC_OTHER, NVIC 31 to
@@ -89,7 +108,24 @@ use crate::dev::samd51::periph::{self, Block, Ctx, Peripheral, merge, read_regs,
 use crate::machine::validate::PortDir;
 
 const CLASS_NAME: &str = "samd51.dmac";
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
+
+/// The input line of event user `DMAC_CHk`: `EV_INPUT + k`.
+const EV_INPUT: u32 = 0x60;
+/// The channels with an event input, and with an event output.
+const EV_IN_CHANNELS: u32 = 8;
+const EV_OUTPUTS: [&str; 4] = ["ev-ch0", "ev-ch1", "ev-ch2", "ev-ch3"];
+
+const EVIE: u32 = 1 << 6;
+const EVOE: u32 = 1 << 7;
+const EVACT_TRIG: u32 = 1;
+const EVACT_CTRIG: u32 = 2;
+const EVACT_CBLOCK: u32 = 3;
+const EVACT_SUSPEND: u32 = 4;
+const EVACT_RESUME: u32 = 5;
+const EVACT_SSKIP: u32 = 6;
+const EVOSEL_BLOCK: u16 = 1;
+const EVOSEL_BEAT: u16 = 3;
 
 /// The channels.
 pub const CHANNELS: usize = 32;
@@ -221,6 +257,13 @@ struct State {
     running: bool,
     /// The tick of `clock` the controller stands at.
     tick: u64,
+    /// The event inputs' levels.
+    ev_in: u32,
+    /// Channels holding an event a `TRIG`, `CTRIG` or `CBLOCK` action waits
+    /// for.
+    ev_latch: u32,
+    /// Channels whose next block suspend an `SSKIP` event skips.
+    sskip: u32,
 }
 
 impl State {
@@ -241,7 +284,16 @@ impl State {
             triggers: [false; MAX_TRIGGER as usize + 1],
             running: false,
             tick: 0,
+            ev_in: 0,
+            ev_latch: 0,
+            sskip: 0,
         }
+    }
+
+    /// Channel `n`'s event action, if its event input is on.
+    fn evact(&self, n: usize) -> Option<u32> {
+        let c = &self.ch[n];
+        (n < EV_IN_CHANNELS as usize && c.evctrl & EVIE != 0).then_some(c.evctrl & 7)
     }
 
     fn intstatus(&self) -> u32 {
@@ -256,11 +308,20 @@ impl State {
         if self.ctrl & DMAENABLE == 0 || !c.enabled() || c.suspended {
             return false;
         }
+        let latched = self.ev_latch >> n & 1 != 0;
+        if self.evact(n) == Some(EVACT_CBLOCK) && !latched {
+            return false;
+        }
         if self.swtrig >> n & 1 != 0 || c.status & PEND != 0 {
             return true;
         }
         let src = c.ctrla >> 8 & 0x7f;
-        src != 0 && self.triggers.get(src as usize).copied().unwrap_or(false)
+        let request = src != 0 && self.triggers.get(src as usize).copied().unwrap_or(false);
+        match self.evact(n) {
+            // A peripheral request is served only with an event to go with it.
+            Some(EVACT_TRIG | EVACT_CTRIG) => request && latched,
+            _ => request,
+        }
     }
 }
 
@@ -354,7 +415,14 @@ impl Dmac {
             s.swtrig &= !(1 << n);
             let c = &mut s.ch[n];
             c.status = c.status & !PEND | BUSY;
-            (c.ctrla >> 20 & 3, (c.ctrla >> 24 & 0xf) + 1)
+            let out = (c.ctrla >> 20 & 3, (c.ctrla >> 24 & 0xf) + 1);
+            if matches!(s.evact(n), Some(EVACT_TRIG | EVACT_CTRIG)) {
+                s.ev_latch &= !(1 << n);
+            }
+            if n < EV_OUTPUTS.len() && s.ch[n].evctrl & (EVOE | 0x30) == (EVOE | 0x10) {
+                ctx.pulse(n as u32);
+            }
+            out
         };
         let mut beats_left = match trigact {
             TRIGACT_BURST => burst,
@@ -419,6 +487,12 @@ impl Dmac {
                         return;
                     }
                     if let Some(d) = c.ongoing.as_mut() {
+                        if n < EV_OUTPUTS.len()
+                            && c.evctrl & (EVOE | 0x30) == EVOE
+                            && d.btctrl >> 1 & 3 == EVOSEL_BEAT
+                        {
+                            ctx.pulse(n as u32);
+                        }
                         d.btcnt -= 1;
                         if d.btcnt == 0 {
                             continue;
@@ -479,10 +553,23 @@ impl Dmac {
             if act & 1 != 0 {
                 c.flag |= TCMPL;
             }
-            if act & 2 != 0 {
-                c.suspended = true;
-                c.flag |= SUSP;
+            if n < EV_OUTPUTS.len()
+                && c.evctrl & (EVOE | 0x30) == EVOE
+                && d.btctrl >> 1 & 3 == EVOSEL_BLOCK
+            {
+                ctx.pulse(n as u32);
             }
+            if act & 2 != 0 {
+                if s.sskip >> n & 1 != 0 {
+                    s.sskip &= !(1 << n);
+                } else {
+                    let c = &mut s.ch[n];
+                    c.suspended = true;
+                    c.flag |= SUSP;
+                }
+            }
+            s.ev_latch &= !(1 << n);
+            let c = &mut s.ch[n];
             c.ongoing = None;
             if d.next == 0 {
                 c.ctrla &= !CH_ENABLE;
@@ -661,12 +748,62 @@ impl Peripheral for Dmac {
         (pending & 0xf) | u32::from(pending & !0xf != 0) << 4
     }
 
+    fn outputs(&self) -> &[&'static str] {
+        &EV_OUTPUTS
+    }
+
     fn input(&self, port: &str) -> Option<u32> {
+        if let Some(k) = crate::machine::validate::port_index(port, "ev", EV_IN_CHANNELS) {
+            return Some(EV_INPUT + k);
+        }
         let n: u32 = port.strip_prefix("trig")?.parse().ok()?;
         ((1..=MAX_TRIGGER).contains(&n) && alloc::format!("trig{n}") == port).then_some(n)
     }
 
     fn set_input(&self, ctx: &mut Ctx<'_>, line: u32, level: Level) {
+        if line >= EV_INPUT {
+            let n = (line - EV_INPUT) as usize;
+            let mut s = self.state.lock();
+            let rose = level.is_high() && s.ev_in >> n & 1 == 0;
+            s.ev_in = s.ev_in & !(1 << n) | u32::from(level.is_high()) << n;
+            if !rose {
+                return;
+            }
+            let src = s.ch[n].ctrla >> 8 & 0x7f;
+            match s.evact(n) {
+                Some(EVACT_TRIG) if src == 0 => {
+                    if s.ch[n].enabled() {
+                        s.ch[n].status |= PEND;
+                    }
+                }
+                Some(EVACT_TRIG | EVACT_CTRIG | EVACT_CBLOCK) => s.ev_latch |= 1 << n,
+                Some(EVACT_SUSPEND) => {
+                    let c = &mut s.ch[n];
+                    if c.enabled() {
+                        c.suspended = true;
+                        c.flag |= SUSP;
+                    }
+                }
+                Some(EVACT_RESUME) => {
+                    let c = &mut s.ch[n];
+                    c.suspended = false;
+                    c.flag &= !SUSP;
+                    c.status &= !FERR;
+                }
+                Some(EVACT_SSKIP) => {
+                    if s.ch[n].suspended {
+                        let c = &mut s.ch[n];
+                        c.suspended = false;
+                        c.flag &= !SUSP;
+                    } else {
+                        s.sskip |= 1 << n;
+                    }
+                }
+                _ => {}
+            }
+            // Served from `advance`, a tick on, as a peripheral request is.
+            return;
+        }
         {
             let mut s = self.state.lock();
             let rose = level.is_high() && !s.triggers[line as usize];
@@ -724,9 +861,16 @@ impl Peripheral for Dmac {
 
     fn reset(&self, _kind: ResetKind) {
         let mut s = self.state.lock();
-        let triggers = s.triggers;
+        let (triggers, ev_in) = (s.triggers, s.ev_in);
         *s = State::fresh();
         s.triggers = triggers;
+        s.ev_in = ev_in;
+    }
+
+    fn announce(&self, ctx: &mut Ctx<'_>) {
+        for line in 0..EV_OUTPUTS.len() as u32 {
+            ctx.drive(line, Level::Low);
+        }
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -752,7 +896,10 @@ impl Peripheral for Dmac {
         }
         let triggers: Vec<u8> = s.triggers.iter().map(|t| u8::from(*t)).collect();
         w.write_bytes(&triggers)?;
-        w.write_u64(s.tick)
+        w.write_u64(s.tick)?;
+        w.write_u32(s.ev_in)?;
+        w.write_u32(s.ev_latch)?;
+        w.write_u32(s.sskip)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -793,6 +940,9 @@ impl Peripheral for Dmac {
             *t = *v != 0;
         }
         s.tick = r.read_u64()?;
+        s.ev_in = r.read_u32()? & 0xff;
+        s.ev_latch = r.read_u32()? & 0xff;
+        s.sskip = r.read_u32()? & 0xff;
         *self.state.lock() = s;
         Ok(())
     }
@@ -819,6 +969,8 @@ glue!(
     build,
     periph::schema(CLASS_NAME, &["ch0", "ch1", "ch2", "ch3", "other"])
         .port_bank(alloc::string::String::from("trig"), PortDir::In, MAX_TRIGGER + 1)
+        .port_bank(alloc::string::String::from("ev"), PortDir::In, EV_IN_CHANNELS)
+        .port_bank(alloc::string::String::from("ev-ch"), PortDir::Out, EV_OUTPUTS.len() as u32)
 );
 
 #[cfg(test)]
@@ -943,6 +1095,49 @@ mod tests {
         d.poke(0x10, 1);
         assert_eq!(d.peek_n(0x4e, 1), SUSP);
         assert_eq!(d.peek_n(0x4f, 1) & FERR, FERR);
+    }
+
+    fn event(d: &Block<Dmac>, k: u32) {
+        d.shared().input(|p, ctx| {
+            p.set_input(ctx, EV_INPUT + k, Level::High);
+            p.set_input(ctx, EV_INPUT + k, Level::Low);
+        });
+    }
+
+    #[test]
+    fn an_event_triggers_a_channel_and_a_block_end_is_an_event() {
+        let (d, space) = dmac();
+        put(&space, 0x2000_1000, &[1, 2, 3, 4]);
+        // A block of four beats, EVOSEL = BLOCK.
+        put(&space, BASE, &desc(VALID | EVOSEL_BLOCK << 1 | 1 << 10 | 1 << 11, 4, 0x2000_1004, 0x2000_2004, 0));
+        d.poke(0x34, BASE);
+        d.poke(0x38, WRB);
+        d.poke_n(0x00, 2, DMAENABLE);
+        d.poke_n(0x46, 1, EVOE | EVIE | EVACT_TRIG);
+        d.poke(0x40, CH_ENABLE);
+        event(&d, 0);
+        assert_eq!(crate::core::device::Device::next_event_tick(&d), Some(1), "served a tick later");
+        let drives = d.shared().run(|p, ctx| {
+            p.advance(ctx, 1);
+            alloc::format!("{ctx:?}")
+        });
+        assert_eq!(get(&space, 0x2000_2000, 4), [1, 2, 3, 4]);
+        assert!(drives.contains("(0, High), (0, Low)"), "ev-ch0 pulsed: {drives}");
+    }
+
+    #[test]
+    fn suspend_and_resume_events() {
+        let (d, _) = dmac();
+        d.poke_n(0x00, 2, DMAENABLE);
+        d.poke_n(0x46, 1, EVIE | EVACT_SUSPEND);
+        d.poke(0x40, CH_ENABLE);
+        event(&d, 0);
+        assert_eq!(d.peek_n(0x4e, 1) & SUSP, SUSP);
+        d.poke(0x40, 0);
+        d.poke_n(0x46, 1, EVIE | EVACT_RESUME);
+        d.poke(0x40, CH_ENABLE);
+        event(&d, 0);
+        assert_eq!(d.peek_n(0x4e, 1) & SUSP, 0);
     }
 
     #[test]

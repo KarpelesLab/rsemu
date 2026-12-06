@@ -449,6 +449,10 @@ machine "samd51j20a" {
   wire eic.ev-extint13 -> evsys.gen31
   wire eic.ev-extint14 -> evsys.gen32
   wire eic.ev-extint15 -> evsys.gen33
+  wire dmac.ev-ch0     -> evsys.gen34
+  wire dmac.ev-ch1     -> evsys.gen35
+  wire dmac.ev-ch2     -> evsys.gen36
+  wire dmac.ev-ch3     -> evsys.gen37
   wire tcc0.ev-ovf     -> evsys.gen41
   wire tcc0.ev-trg     -> evsys.gen42
   wire tcc0.ev-cnt     -> evsys.gen43
@@ -504,6 +508,14 @@ machine "samd51j20a" {
   wire evsys.user2   -> port.ev1
   wire evsys.user3   -> port.ev2
   wire evsys.user4   -> port.ev3
+  wire evsys.user5   -> dmac.ev0
+  wire evsys.user6   -> dmac.ev1
+  wire evsys.user7   -> dmac.ev2
+  wire evsys.user8   -> dmac.ev3
+  wire evsys.user9   -> dmac.ev4
+  wire evsys.user10  -> dmac.ev5
+  wire evsys.user11  -> dmac.ev6
+  wire evsys.user12  -> dmac.ev7
   wire evsys.user17  -> tcc0.ev0
   wire evsys.user18  -> tcc0.ev1
   wire evsys.user19  -> tcc0.mcev0
