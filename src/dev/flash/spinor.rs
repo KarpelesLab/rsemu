@@ -1,4 +1,6 @@
-//! SPI NOR flash: a Winbond **W25Q**-class serial part, on the SPI bus.
+//! SPI NOR flash: a Winbond **W25Q**-class serial part, on the SPI bus — or,
+//! with `family = "n25q"`, a Micron **N25Q**-class one (see *The Micron N25Q*
+//! below).
 //!
 //! This is the same silicon as [`super::cfi`] with a different front door. The
 //! three properties that make a NOR part a *device* rather than memory with
@@ -44,7 +46,7 @@
 //! The dual and quad commands (`3Bh`, `BBh`, `6Bh`, `EBh`) exist on this part
 //! because everything real uses them, and they are decoded here: the opcode is
 //! accepted, the address, mode and dummy phases are consumed, the `QE` bit
-//! gates the quad ones, and the **byte stream is exactly right**. What is not
+//! gates the quad ones on a W25Q, and the **byte stream is exactly right**. What is not
 //! modelled is that their address and data phases take a half or a quarter of
 //! the clocks, so every command here costs single-line time.
 //!
@@ -75,6 +77,50 @@
 //! is no paragraph anywhere letting a following frame omit its opcode. It is
 //! consumed and discarded here, and a model that latched it would be inventing
 //! an `FV` behaviour this part does not have.
+//!
+//! # The Micron N25Q
+//!
+//! `family = "n25q"`, which is also what `manufacturer = 0x20` means when the
+//! machine file names no family. The array, the framing and the shared
+//! instructions are the same; what differs is what firmware written for the
+//! part depends on:
+//!
+//! * **No `QE` bit.** The quad and dual reads (`6Bh`, `EBh`, `3Bh`, `BBh`) and
+//!   programs (`32h`, `12h`, `A2h`, `D2h`) are always accepted, each in the
+//!   protocols the Command Set table gives it: the dual ones not in quad I/O,
+//!   the quad ones not in dual I/O, `03h` and `9Eh`/`9Fh` in extended SPI
+//!   only.
+//! * **Dummy clocks from the volatile configuration register.** VCR bits 7:4
+//!   (`85h`/`81h`), `0000` and `1111` both meaning the default: 8 clocks, or
+//!   10 for `EBh` and for every fast read in quad I/O protocol (Command Set
+//!   table, note 5; the SFDP table's 1-4-4 entry, nine dummy clocks and one
+//!   mode clock, agrees). There is no separate mode byte. The clocks become
+//!   bytes at the **data** phase's width, which is how `stm32.quadspi` and
+//!   `stm32.octospi` clock a dummy phase: `EBh`'s default ten on four lines
+//!   are five bytes, the one quad alternate byte and eight dummy cycles a
+//!   driver programs.
+//! * **XIP.** With VCR bit 3 clear, a fast read whose first dummy clock has
+//!   `0` on DQ0 (the XIP confirmation bit, bit `8 - lines` of the first dummy
+//!   byte) makes every following frame that read with no instruction: the
+//!   address comes first. A `1` there ends it and sets VCR bit 3 again. NVCR
+//!   bits 11:9 start the part in XIP at power-on and reset.
+//! * **The protocol bits.** EVCR bits 7 and 6 (`65h`/`61h`) select quad or
+//!   dual I/O at once; the opcode is still one byte here, so what they change
+//!   is the data width, the default dummy count and which commands are taken.
+//! * **The nonvolatile configuration register** (`B5h`/`B1h`, two bytes, least
+//!   significant first) is what a reset loads the volatile pair from, and
+//!   bit 0 clear locks it for good. It survives [`Device::reset`].
+//! * **One status register.** `01h` takes one byte, bits 7:2: `SRWD`, `BP3`,
+//!   `TB`, `BP2..BP0`; the protected area is 2^(n-1) 64 KiB sectors at the top
+//!   or, with `TB`, the bottom. `70h` reads the flag status register — ready,
+//!   and the program, erase and protection error bits a refused program or
+//!   erase sets — and `50h` clears it rather than enabling a volatile status
+//!   write. VCR bits 1:0 wrap a read inside 16, 32 or 64 bytes.
+//!
+//! Not modelled on an N25Q: the 20-byte `9Fh` answer (three bytes repeat, as
+//! on a W25Q), `AFh`, the lock register (`E8h`/`E5h`), the OTP array (`4Bh` is
+//! ignored), suspend and resume, the 4-4-4 instruction phase (an opcode is one
+//! byte whatever the protocol), "basic XIP" parts, and `RST#`.
 //!
 //! # Time
 //!
@@ -138,8 +184,15 @@
 //!   `-IQ`/`-JQ` part whose `QE` bit is fixed set, `70h` the `-IM`/`-JM` part
 //!   whose `QE` powers up clear and is programmable (§11, Ordering
 //!   Information).
-//! * **JEDEC JEP106** for the manufacturer identifier, `EFh` (bank 1) for
-//!   Winbond.
+//! * **Micron N25Q128A** *128Mb, Multiple I/O Serial Flash Memory*,
+//!   `n25q_128mb_1_8v_65nm.pdf` Rev. M (06/2013) — the 1.8 V sibling of the
+//!   3 V N25Q128A on the STM32F469I-DISCO, with the same command set and
+//!   registers: the Command Set table and its notes, the status, flag status,
+//!   nonvolatile, volatile and enhanced volatile configuration register
+//!   tables, the Protected Area Sizes tables, the read command figures, the
+//!   SFDP parameter table, and the XIP Mode chapter.
+//! * **JEDEC JEP106** for the manufacturer identifiers, `EFh` (bank 1) for
+//!   Winbond and `20h` for Micron.
 //!
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 
@@ -175,7 +228,10 @@ pub const CLASS_NAME: &str = "flash.spinor";
 /// power-on, so a snapshot taken part way through a word restored a part that
 /// had forgotten the bits already clocked in. [`migrations`] carries v1 chunks
 /// forward.
-const STATE_VERSION: u32 = 2;
+///
+/// v3 appended an N25Q's configuration registers, its flag status and the XIP
+/// latch, after the shifter; a v2 chunk gets the factory values.
+const STATE_VERSION: u32 = 3;
 
 /// Winbond's JEDEC manufacturer identifier (JEP106, bank 1 code `EFh`).
 pub const WINBOND: u8 = 0xef;
@@ -271,6 +327,66 @@ const CMD_ENTER_4B: u8 = 0xb7;
 /// Exit 4-byte address mode.
 const CMD_EXIT_4B: u8 = 0xe9;
 
+// -- the Micron N25Q's own instructions (N25Q128A, Command Set table) --------
+
+/// `9Eh`, the N25Q's other READ ID code.
+const CMD_READ_ID_ALT: u8 = 0x9e;
+/// READ FLAG STATUS REGISTER.
+const CMD_READ_FLAG_STATUS: u8 = 0x70;
+/// CLEAR FLAG STATUS REGISTER: the N25Q's meaning of `50h`.
+const CMD_CLEAR_FLAG_STATUS: u8 = 0x50;
+/// READ NONVOLATILE CONFIGURATION REGISTER: two bytes, least significant first.
+const CMD_READ_NVCR: u8 = 0xb5;
+/// WRITE NONVOLATILE CONFIGURATION REGISTER.
+const CMD_WRITE_NVCR: u8 = 0xb1;
+/// READ VOLATILE CONFIGURATION REGISTER.
+const CMD_READ_VCR: u8 = 0x85;
+/// WRITE VOLATILE CONFIGURATION REGISTER.
+const CMD_WRITE_VCR: u8 = 0x81;
+/// READ ENHANCED VOLATILE CONFIGURATION REGISTER.
+const CMD_READ_EVCR: u8 = 0x65;
+/// WRITE ENHANCED VOLATILE CONFIGURATION REGISTER.
+const CMD_WRITE_EVCR: u8 = 0x61;
+/// DUAL INPUT FAST PROGRAM (1-1-2).
+const CMD_DUAL_INPUT_PROGRAM: u8 = 0xa2;
+/// EXTENDED DUAL INPUT FAST PROGRAM (1-2-2).
+const CMD_EXT_DUAL_INPUT_PROGRAM: u8 = 0xd2;
+/// EXTENDED QUAD INPUT FAST PROGRAM (1-4-4).
+const CMD_EXT_QUAD_INPUT_PROGRAM: u8 = 0x12;
+
+/// VCR bits 7:4, the dummy clock count; `0000` and `1111` both mean "the
+/// default" (Volatile Configuration Register table, note 2).
+const VCR_DUMMY_SHIFT: u32 = 4;
+/// VCR bit 3, XIP: `0` enables it.
+const VCR_XIP: u8 = 1 << 3;
+/// VCR bit 2: reserved, "0b = Fixed value".
+const VCR_FIXED_ZERO: u8 = 1 << 2;
+/// VCR bits 1:0, the read wrap: `11` is sequential.
+const VCR_WRAP_MASK: u8 = 0x03;
+/// EVCR bit 7, quad I/O protocol: `0` enables it.
+const EVCR_QUAD: u8 = 1 << 7;
+/// EVCR bit 6, dual I/O protocol: `0` enables it.
+const EVCR_DUAL: u8 = 1 << 6;
+/// EVCR bit 5: reserved, "0b = Fixed value".
+const EVCR_FIXED_ZERO: u8 = 1 << 5;
+/// NVCR bit 0: `0` locks the register for good.
+const NVCR_UNLOCKED: u16 = 1 << 0;
+/// The NVCR a part leaves the factory with: every bit erased (`FFFFh`).
+const NVCR_FACTORY: u16 = 0xffff;
+/// The N25Q status-register bits `01h` may change: `SRWD`, `BP3`, `TB` and
+/// `BP2..BP0` (bits 7:2). Bits 1:0 are `WEL` and `WIP`.
+const N25Q_SR_WRITABLE: u8 = 0xfc;
+/// N25Q status bit 6, `BP3`.
+const N25Q_SR_BP3: u8 = 1 << 6;
+/// Flag status bit 7: the program/erase controller is ready.
+const FSR_READY: u8 = 1 << 7;
+/// Flag status bit 5: an erase failed or hit a protected sector.
+const FSR_ERASE_ERROR: u8 = 1 << 5;
+/// Flag status bit 4: a program failed or hit a protected sector.
+const FSR_PROGRAM_ERROR: u8 = 1 << 4;
+/// Flag status bit 1: a program or erase hit the protected area.
+const FSR_PROTECTION_ERROR: u8 = 1 << 1;
+
 // -- status register bits (W25Q128JV §7.1) ----------------------------------
 
 /// SR-1 bit 0, `BUSY`: an erase or program is in progress. See the module docs
@@ -328,6 +444,39 @@ const SR3_WRITABLE: u8 = SR3_DRV | SR3_WPS;
 /// What an undriven, pulled-up MISO reads as, and what this part presents when
 /// it has nothing to say.
 const IDLE_BYTE: u8 = 0xff;
+
+/// Which vendor's command set and register file the part has.
+///
+/// The two families share the frame shape, the array semantics and most
+/// opcodes, and differ in exactly the places firmware notices: how the quad
+/// commands are enabled, where the dummy count comes from, and what `50h` and
+/// `01h` mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    /// Winbond W25Q: three status registers, quad commands gated on `QE`,
+    /// fixed dummy counts.
+    W25q,
+    /// Micron N25Q: one status register, a flag status register, quad and
+    /// dual commands always accepted, dummy clocks from the volatile
+    /// configuration register, XIP, and the protocol bits of the enhanced
+    /// volatile configuration register.
+    N25q,
+}
+
+impl Family {
+    /// The `family` property's spelling.
+    fn parse(name: &str) -> Option<Family> {
+        match name {
+            "w25q" => Some(Family::W25q),
+            "n25q" => Some(Family::N25q),
+            _ => None,
+        }
+    }
+}
+
+/// Micron's JEDEC manufacturer identifier (JEP106, bank 1 code `20h`): what
+/// picks the N25Q command set when the machine file names no `family`.
+pub const MICRON: u8 = 0x20;
 
 fn config(message: String) -> Error {
     Error::Config {
@@ -491,6 +640,8 @@ enum Staged {
         /// 3 or 4.
         bytes: u8,
     },
+    /// `50h` on an N25Q — clear the flag status register's error bits.
+    ClearFlagStatus,
 }
 
 impl Staged {
@@ -508,6 +659,7 @@ impl Staged {
             Staged::EnableReset => 9,
             Staged::Reset => 10,
             Staged::AddressBytes { .. } => 11,
+            Staged::ClearFlagStatus => 12,
         }
     }
 }
@@ -609,11 +761,32 @@ struct State {
     sr_in_len: u8,
     /// The page-program latch.
     page: PageLatch,
+    // -- the N25Q's registers; inert on a W25Q --------------------------------
+    /// The volatile configuration register (`85h`/`81h`).
+    vcr: u8,
+    /// The enhanced volatile configuration register (`65h`/`61h`).
+    evcr: u8,
+    /// The nonvolatile configuration register (`B5h`/`B1h`). Survives a
+    /// reset; it is what the volatile pair is loaded from.
+    nvcr: u16,
+    /// The flag status register's error bits (`70h`, cleared by `50h`). Bit 7,
+    /// ready, is always reported set: see the module docs on time.
+    fsr: u8,
+    /// The fast-read opcode XIP is running, or 0 when XIP is off: a frame
+    /// then starts at its address, with no instruction.
+    xip: u8,
+    /// The fast-read opcode of the current frame, or 0.
+    read_cmd: u8,
+    /// How many lines the current fast read's dummy and data phases use.
+    lines: u8,
+    /// The next dummy byte is the first, the one carrying the XIP
+    /// confirmation bit.
+    first_dummy: bool,
 }
 
 impl State {
-    fn new(addr_bytes: u8, qe_fixed: bool) -> State {
-        State {
+    fn new(addr_bytes: u8, qe_fixed: bool, nvcr: u16) -> State {
+        let mut state = State {
             phase: Phase::Opcode,
             stream: Stream::None,
             out: IDLE_BYTE,
@@ -642,6 +815,57 @@ impl State {
             sr_in: [0; 3],
             sr_in_len: 0,
             page: PageLatch::new(),
+            vcr: 0,
+            evcr: 0,
+            nvcr,
+            fsr: 0,
+            xip: 0,
+            read_cmd: 0,
+            lines: 1,
+            first_dummy: false,
+        };
+        state.load_configuration();
+        state
+    }
+
+    /// Power-on or reset: the volatile configuration comes from the
+    /// nonvolatile one (the internal configuration register figure). The
+    /// dummy count is NVCR bits 15:12, XIP is on if bits 11:9 name a read,
+    /// the wrap is sequential, and the protocol bits are NVCR bits 3 and 2.
+    fn load_configuration(&mut self) {
+        let nvcr = self.nvcr;
+        let xip = match (nvcr >> 9) & 7 {
+            0b000 => CMD_FAST_READ,
+            0b001 => CMD_FAST_READ_DUAL_OUT,
+            0b010 => CMD_FAST_READ_DUAL_IO,
+            0b011 => CMD_FAST_READ_QUAD_OUT,
+            0b100 => CMD_FAST_READ_QUAD_IO,
+            _ => 0,
+        };
+        self.xip = xip;
+        self.vcr = ((nvcr >> 12) as u8) << VCR_DUMMY_SHIFT
+            | if xip == 0 { VCR_XIP } else { 0 }
+            | VCR_WRAP_MASK;
+        // EVCR bit 7 is NVCR bit 3, bit 6 bit 2, bit 4 (reset/hold) bit 4,
+        // bit 3 (VPP accelerator) powers up disabled, and bits 2:0 are the
+        // drive strength of NVCR bits 8:6.
+        self.evcr = (((nvcr >> 3) & 1) as u8) << 7
+            | (((nvcr >> 2) & 1) as u8) << 6
+            | (((nvcr >> 4) & 1) as u8) << 4
+            | 1 << 3
+            | ((nvcr >> 6) & 7) as u8;
+    }
+
+    /// How many lines the N25Q's current protocol puts every phase on: 4 in
+    /// quad I/O, 2 in dual I/O, 1 in extended SPI. Quad wins if both bits
+    /// are clear (EVCR table, note 2).
+    const fn protocol_lines(&self) -> u8 {
+        if self.evcr & EVCR_QUAD == 0 {
+            4
+        } else if self.evcr & EVCR_DUAL == 0 {
+            2
+        } else {
+            1
         }
     }
 
@@ -662,6 +886,9 @@ impl State {
         self.staged = Staged::None;
         self.sr_in_len = 0;
         self.out = IDLE_BYTE;
+        self.read_cmd = 0;
+        self.lines = 1;
+        self.first_dummy = false;
     }
 }
 
@@ -694,6 +921,8 @@ struct Shared {
     /// `WP#` tied low: the status register cannot be written while `SRP0` is
     /// set, which is how a board makes its protection stick.
     write_protect: bool,
+    /// Whose command set this is.
+    family: Family,
     state: Mutex<State>,
 }
 
@@ -725,6 +954,9 @@ impl Shared {
     /// the top, `SEC` counts it in 4 KiB sectors instead of 64 KiB blocks, and
     /// `CMP` inverts whatever the other four decided.
     fn protection(&self, state: &State) -> Option<(u64, u64)> {
+        if self.family == Family::N25q {
+            return self.n25q_protection(state);
+        }
         let bp = (state.sr1 >> SR1_BP_SHIFT) & SR1_BP_MASK;
         let sec = state.sr1 & SR1_SEC != 0;
         let bottom = state.sr1 & SR1_TB != 0;
@@ -759,6 +991,26 @@ impl Shared {
         }
     }
 
+    /// The N25Q's scheme (Protected Area Sizes tables): `BP3..BP0` protect
+    /// 2^(n-1) 64 KiB sectors — the upper 256th of a 128 Mbit part at `0001`,
+    /// doubling to all of it — at the top, or at the bottom with `TB` set.
+    fn n25q_protection(&self, state: &State) -> Option<(u64, u64)> {
+        let bp = u32::from((state.sr1 >> SR1_BP_SHIFT) & SR1_BP_MASK)
+            | if state.sr1 & N25Q_SR_BP3 != 0 { 8 } else { 0 };
+        if bp == 0 {
+            return None;
+        }
+        let len = BLOCK
+            .checked_shl(bp - 1)
+            .unwrap_or(self.size)
+            .min(self.size);
+        Some(if state.sr1 & SR1_TB != 0 {
+            (0, len)
+        } else {
+            (self.size - len, len)
+        })
+    }
+
     /// Whether `[base, base + span)` may be programmed or erased.
     fn writable(&self, state: &State, base: u64, span: u64) -> bool {
         match self.protection(state) {
@@ -775,6 +1027,16 @@ impl Shared {
             Stream::Status(1) => state.sr1 & !SR1_BUSY,
             Stream::Status(2) => state.sr2,
             Stream::Status(3) => state.sr3,
+            Stream::Status(STATUS_FLAG) => state.fsr | FSR_READY,
+            Stream::Status(STATUS_VCR) => state.vcr,
+            Stream::Status(STATUS_EVCR) => state.evcr,
+            // Sixteen bits, least significant byte first, then zeros
+            // (READ NONVOLATILE CONFIGURATION REGISTER).
+            Stream::Status(STATUS_NVCR) => match state.count {
+                0 => state.nvcr as u8,
+                1 => (state.nvcr >> 8) as u8,
+                _ => 0,
+            },
             Stream::Status(_) => IDLE_BYTE,
             Stream::JedecId => self.jedec[(state.count % 3) as usize],
             Stream::DeviceId => {
@@ -808,11 +1070,17 @@ impl Shared {
                 }
             }
             Phase::Dummy => {
-                // The first dummy byte of a dual/quad I/O read is the `M7-M0`
-                // mode byte. On this generation it is consumed and has no
-                // effect — see the module docs for why latching it would be
-                // inventing an `FV` behaviour this part does not have.
-                let _ = mosi;
+                // On a W25Q the first dummy byte of a dual/quad I/O read is
+                // the `M7-M0` mode byte, consumed with no effect — see the
+                // module docs for why latching it would be inventing an `FV`
+                // behaviour this part does not have. On an N25Q its first
+                // clock carries the XIP confirmation bit.
+                if state.first_dummy {
+                    state.first_dummy = false;
+                    if self.family == Family::N25q {
+                        confirm_xip(state, mosi);
+                    }
+                }
                 if state.dummy > 0 {
                     state.dummy -= 1;
                 }
@@ -840,7 +1108,9 @@ impl Shared {
                 }
                 _ => {
                     state.count = state.count.saturating_add(1);
-                    if matches!(state.stream, Stream::Array | Stream::Sfdp) {
+                    if state.stream == Stream::Array {
+                        state.addr = self.next_read_addr(state);
+                    } else if state.stream == Stream::Sfdp {
                         state.addr = (state.addr + 1) % self.size.max(1);
                     }
                     self.present(state);
@@ -862,6 +1132,9 @@ impl Shared {
         let armed = state.reset_armed;
         state.reset_armed = false;
         let writes_enabled = state.sr1 & SR1_WEL != 0;
+        if self.family == Family::N25q && self.n25q_opcode(state, cmd, writes_enabled) {
+            return;
+        }
         match cmd {
             CMD_WRITE_ENABLE => {
                 state.staged = Staged::WriteEnable;
@@ -1010,6 +1283,118 @@ impl Shared {
         }
     }
 
+    /// The address after `state.addr` in an array read: sequential, or
+    /// wrapping inside an aligned 16, 32 or 64 bytes when an N25Q's VCR bits
+    /// 1:0 say so (Sequence of Bytes During Wrap table).
+    fn next_read_addr(&self, state: &State) -> u64 {
+        let wrap = state.vcr & VCR_WRAP_MASK;
+        if self.family == Family::N25q && wrap != VCR_WRAP_MASK {
+            let span = 16u64 << wrap;
+            (state.addr & !(span - 1)) | ((state.addr + 1) & (span - 1))
+        } else {
+            (state.addr + 1) % self.size.max(1)
+        }
+    }
+
+    /// The instructions where an N25Q differs from a W25Q. Returns whether
+    /// `cmd` was one of them; everything else takes the shared decoder.
+    ///
+    /// Micron N25Q128A, the Command Set table: the quad and dual commands
+    /// need no enable bit, but each is accepted only in the protocols whose
+    /// column says Yes — the dual ones not in quad I/O, the quad ones not in
+    /// dual I/O, and `03h` in extended SPI alone.
+    fn n25q_opcode(&self, state: &mut State, cmd: u8, writes_enabled: bool) -> bool {
+        let protocol = state.protocol_lines();
+        let ignore = |state: &mut State| state.phase = Phase::Ignored;
+        match cmd {
+            CMD_READ => {
+                if protocol == 1 {
+                    start_read(state, 0);
+                } else {
+                    ignore(state);
+                }
+            }
+            CMD_FAST_READ
+            | CMD_FAST_READ_DUAL_OUT
+            | CMD_FAST_READ_DUAL_IO
+            | CMD_FAST_READ_QUAD_OUT
+            | CMD_FAST_READ_QUAD_IO => {
+                if !n25q_start_fast_read(state, cmd) {
+                    ignore(state);
+                }
+            }
+            CMD_PAGE_PROGRAM
+            | CMD_QUAD_PAGE_PROGRAM
+            | CMD_EXT_QUAD_INPUT_PROGRAM
+            | CMD_DUAL_INPUT_PROGRAM
+            | CMD_EXT_DUAL_INPUT_PROGRAM => {
+                let quad = matches!(cmd, CMD_QUAD_PAGE_PROGRAM | CMD_EXT_QUAD_INPUT_PROGRAM);
+                let dual = matches!(cmd, CMD_DUAL_INPUT_PROGRAM | CMD_EXT_DUAL_INPUT_PROGRAM);
+                if !writes_enabled || (quad && protocol == 2) || (dual && protocol == 4) {
+                    ignore(state);
+                } else {
+                    state.stream = Stream::Program;
+                    state.phase = Phase::Address;
+                }
+            }
+            CMD_READ_ID_ALT => {
+                if protocol == 1 {
+                    state.stream = Stream::JedecId;
+                    state.phase = Phase::Data;
+                    state.count = 0;
+                    self.present(state);
+                } else {
+                    ignore(state);
+                }
+            }
+            // READ ID is an extended-SPI command; MULTIPLE I/O READ ID is
+            // not modelled.
+            CMD_JEDEC_ID if protocol != 1 => ignore(state),
+            CMD_READ_FLAG_STATUS | CMD_READ_VCR | CMD_READ_EVCR | CMD_READ_NVCR => {
+                state.stream = Stream::Status(match cmd {
+                    CMD_READ_FLAG_STATUS => STATUS_FLAG,
+                    CMD_READ_VCR => STATUS_VCR,
+                    CMD_READ_EVCR => STATUS_EVCR,
+                    _ => STATUS_NVCR,
+                });
+                state.phase = Phase::Data;
+                state.count = 0;
+                self.present(state);
+            }
+            CMD_CLEAR_FLAG_STATUS => {
+                state.staged = Staged::ClearFlagStatus;
+                ignore(state);
+            }
+            CMD_WRITE_STATUS1 | CMD_WRITE_VCR | CMD_WRITE_EVCR | CMD_WRITE_NVCR => {
+                // Every one of them "must" follow WRITE ENABLE (note 8).
+                if !writes_enabled {
+                    ignore(state);
+                    return true;
+                }
+                state.stream = Stream::StatusIn;
+                state.phase = Phase::Data;
+                state.sr_in_len = 0;
+                state.staged = Staged::WriteStatus {
+                    first: match cmd {
+                        CMD_WRITE_STATUS1 => 1,
+                        CMD_WRITE_VCR => STATUS_VCR,
+                        CMD_WRITE_EVCR => STATUS_EVCR,
+                        _ => STATUS_NVCR,
+                    },
+                };
+            }
+            // Winbond instructions an N25Q does not have: the second and
+            // third status registers, `50h`'s volatile write enable (above,
+            // `50h` clears the flags), the 32 KiB erase, `60h`, the legacy
+            // device ids and `4Bh`, which on an N25Q reads the OTP array.
+            CMD_READ_STATUS2 | CMD_READ_STATUS3 | CMD_WRITE_STATUS2 | CMD_WRITE_STATUS3
+            | CMD_HALF_BLOCK_ERASE | CMD_CHIP_ERASE_ALT | CMD_DEVICE_ID | CMD_DEVICE_ID_DUAL
+            | CMD_DEVICE_ID_QUAD | CMD_UNIQUE_ID => ignore(state),
+            _ => return false,
+        }
+        true
+    }
+
     /// The address phase finished.
     fn addressed(&self, state: &mut State) {
         state.addr %= self.size.max(1);
@@ -1061,6 +1446,11 @@ impl SpiSlave for Shared {
         let mut state = self.state.lock();
         if selected {
             state.begin_frame();
+            // In XIP the frame is the read's address and nothing before it.
+            let xip = state.xip;
+            if xip != 0 && !state.powered_down {
+                n25q_start_fast_read(&mut state, xip);
+            }
             self.present(&mut state);
             return;
         }
@@ -1111,6 +1501,9 @@ impl Shared {
             Staged::WriteEnable | Staged::VolatileWriteEnable => state.sr1 |= SR1_WEL,
             Staged::WriteDisable => state.sr1 &= !SR1_WEL,
             Staged::Program { base } => {
+                if state.page.latched > 0 && !self.writable(state, base, PAGE) {
+                    state.fsr |= FSR_PROGRAM_ERROR | FSR_PROTECTION_ERROR;
+                }
                 if state.page.latched > 0 && self.writable(state, base, PAGE) {
                     for i in 0..PAGE as usize {
                         if !state.page.touched[i] {
@@ -1133,9 +1526,16 @@ impl Shared {
                 if self.writable(state, base, span) {
                     let _ = self.array.fill(base, span.min(self.size - base), 0xff);
                     self.dirty.store(true, Ordering::Relaxed);
+                } else {
+                    state.fsr |= FSR_ERASE_ERROR | FSR_PROTECTION_ERROR;
                 }
                 state.sr1 &= !SR1_WEL;
             }
+            Staged::WriteStatus { first } if self.family == Family::N25q => {
+                self.n25q_write_register(state, first);
+                state.sr1 &= !SR1_WEL;
+            }
+            Staged::ClearFlagStatus => state.fsr = 0,
             Staged::WriteStatus { first } => {
                 // §7.1.1's two locks. `SRP` set with `WP#` low is hardware
                 // protection; `SRL` set is the power-supply lock-down, which
@@ -1173,8 +1573,10 @@ impl Shared {
                 // setting, so it goes back to whatever `ADP` says the part
                 // powers up as — which is exactly what makes `E9h` undone by a
                 // reset and `B7h` not survive one.
-                let (sr1, sr2, sr3) = (state.sr1 & SR1_WRITABLE, state.sr2, state.sr3);
-                *state = State::new(self.addr_bytes, self.qe_fixed);
+                let (sr1, sr2, sr3) = (state.sr1 & self.sr1_writable(), state.sr2, state.sr3);
+                // RESET MEMORY reloads the volatile configuration from the
+                // nonvolatile one and ends XIP, as a power cycle would.
+                *state = State::new(self.addr_bytes, self.qe_fixed, state.nvcr);
                 state.sr1 = sr1;
                 state.sr2 = sr2;
                 state.sr3 |= sr3 & SR3_WRITABLE;
@@ -1187,6 +1589,116 @@ impl Shared {
                 }
             }
         }
+    }
+}
+
+impl Shared {
+    /// The status-register bits a write may change.
+    const fn sr1_writable(&self) -> u8 {
+        match self.family {
+            Family::W25q => SR1_WRITABLE,
+            Family::N25q => N25Q_SR_WRITABLE,
+        }
+    }
+
+    /// An N25Q write-register frame at the rising edge of CS.
+    fn n25q_write_register(&self, state: &mut State, first: u8) {
+        if state.sr_in_len == 0 {
+            return;
+        }
+        let value = state.sr_in[0];
+        match first {
+            // One byte (the Command Set table), bits 7:2, refused while
+            // `SRWD` is set and `W#` is low (Status Register table).
+            1 => {
+                if state.sr1 & SR1_SRP != 0 && self.write_protect {
+                    return;
+                }
+                state.sr1 = (state.sr1 & !N25Q_SR_WRITABLE) | (value & N25Q_SR_WRITABLE);
+            }
+            STATUS_VCR => state.vcr = value & !VCR_FIXED_ZERO,
+            // The protocol bits take effect at once (EVCR table, note 2).
+            STATUS_EVCR => state.evcr = value & !EVCR_FIXED_ZERO,
+            // Two bytes, least significant first, and only while bit 0 has
+            // not locked the register. It acts at the next power-on or reset.
+            STATUS_NVCR if state.sr_in_len >= 2 && state.nvcr & NVCR_UNLOCKED != 0 => {
+                state.nvcr = u16::from_le_bytes([state.sr_in[0], state.sr_in[1]]);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The [`Stream::Status`] and [`Staged::WriteStatus`] numbers past the three
+/// W25Q status registers: an N25Q's flag status and configuration registers.
+const STATUS_FLAG: u8 = 4;
+/// The volatile configuration register.
+const STATUS_VCR: u8 = 5;
+/// The enhanced volatile configuration register.
+const STATUS_EVCR: u8 = 6;
+/// The nonvolatile configuration register.
+const STATUS_NVCR: u8 = 7;
+
+/// Begin an N25Q fast read, `cmd` being its opcode or the one XIP runs.
+/// Returns false if the current protocol does not take it.
+///
+/// The dummy clocks are VCR bits 7:4, or by default 8 — 10 for `EBh`, and for
+/// every fast read in quad I/O protocol (Command Set table, note 5; the SFDP
+/// table's 1-4-4 entry is nine dummy clocks and one mode clock, the same
+/// ten). They become bytes at the width of the data phase, which is the width
+/// a controller clocks a dummy phase at (`stm32.quadspi`, `stm32.octospi`):
+/// `EBh`'s ten clocks on four lines are five bytes.
+fn n25q_start_fast_read(state: &mut State, cmd: u8) -> bool {
+    let protocol = state.protocol_lines();
+    let own = match cmd {
+        CMD_FAST_READ => 1,
+        CMD_FAST_READ_DUAL_OUT | CMD_FAST_READ_DUAL_IO => 2,
+        _ => 4,
+    };
+    // The dual commands are not quad-protocol commands and the quad ones not
+    // dual-protocol ones; `0Bh` is everyone's.
+    if (own == 2 && protocol == 4) || (own == 4 && protocol == 2) {
+        return false;
+    }
+    let lines = own.max(protocol);
+    let setting = state.vcr >> VCR_DUMMY_SHIFT;
+    let clocks: u32 = if setting == 0 || setting == 0x0f {
+        if cmd == CMD_FAST_READ_QUAD_IO || protocol == 4 {
+            10
+        } else {
+            8
+        }
+    } else {
+        u32::from(setting)
+    };
+    state.stream = Stream::Array;
+    state.phase = Phase::Address;
+    state.dummy = (clocks * u32::from(lines)).div_ceil(8) as u8;
+    state.read_cmd = cmd;
+    state.lines = lines;
+    state.first_dummy = true;
+    true
+}
+
+/// The XIP confirmation bit: DQ0 in the first dummy clock (XIP Mode,
+/// Confirmation Bit Settings). In a byte that clock carries the top `lines`
+/// bits, so DQ0 is bit `8 - lines`.
+///
+/// `0` with XIP enabled (VCR bit 3 clear) or already running makes the next
+/// frame this read without its opcode; `1` while it runs ends it, and the
+/// part sets VCR bit 3 again.
+fn confirm_xip(state: &mut State, first: u8) {
+    if state.read_cmd == 0 {
+        return;
+    }
+    let xb = (first >> (8 - u32::from(state.lines.clamp(1, 8)))) & 1;
+    if xb == 0 {
+        if state.xip != 0 || state.vcr & VCR_XIP == 0 {
+            state.xip = state.read_cmd;
+        }
+    } else if state.xip != 0 {
+        state.xip = 0;
+        state.vcr |= VCR_XIP;
     }
 }
 
@@ -1263,6 +1775,16 @@ impl SpiNor {
         let unique_id: u64 = r.or("unique-id", 0)?;
         let addr_bytes = r.or_range("address-bytes", 3u64, 3..=4)?;
         let write_protect = r.or("readonly", false)?;
+        let family = match r.optional_str("family")? {
+            Some(name) => Family::parse(name).ok_or_else(|| {
+                config(format!(
+                    "`family` is `{name}`; a serial NOR here is \"w25q\" (Winbond) or \"n25q\" \
+                     (Micron)"
+                ))
+            })?,
+            None if manufacturer == u64::from(MICRON) => Family::N25q,
+            None => Family::W25q,
+        };
         // The capacity byte is the density's logarithm, so it falls out of
         // `size` — but a board modelling a part whose byte disagrees with its
         // array can say so.
@@ -1331,7 +1853,8 @@ impl SpiNor {
         }
 
         let addr_bytes = addr_bytes as u8;
-        let qe_fixed = kind as u8 == TYPE_W25Q;
+        // An N25Q has no `QE` bit at all: its quad commands are always there.
+        let qe_fixed = family == Family::W25q && kind as u8 == TYPE_W25Q;
         let shared = Arc::new(Shared {
             array,
             size,
@@ -1354,7 +1877,11 @@ impl SpiNor {
             // power-up (§11, Ordering Information).
             qe_fixed,
             write_protect,
-            state: Mutex::with_rank(LockRank::DEVICE, State::new(addr_bytes, qe_fixed)),
+            family,
+            state: Mutex::with_rank(
+                LockRank::DEVICE,
+                State::new(addr_bytes, qe_fixed, NVCR_FACTORY),
+            ),
         });
         let pins = Arc::new(SlavePins::new(Arc::clone(&shared) as Arc<dyn SpiSlave>));
         let part = SpiNor { shared, pins };
@@ -1497,6 +2024,14 @@ impl SpiNor {
             _ => 0,
         }
     }
+
+    /// An N25Q's volatile, enhanced volatile and nonvolatile configuration
+    /// registers, for a test or a debugger. Inert on a W25Q.
+    #[must_use]
+    pub fn configuration(&self) -> (u8, u8, u16) {
+        let state = self.shared.state.lock();
+        (state.vcr, state.evcr, state.nvcr)
+    }
 }
 
 /// How many bytes move between the array and a medium at a time.
@@ -1541,7 +2076,10 @@ impl Device for SpiNor {
         // object on a chip select.
         {
             let mut state = self.shared.state.lock();
-            *state = State::new(self.shared.addr_bytes, self.shared.qe_fixed);
+            // The nonvolatile configuration register is nonvolatile: it is
+            // what the power-on state is loaded from.
+            let nvcr = state.nvcr;
+            *state = State::new(self.shared.addr_bytes, self.shared.qe_fixed, nvcr);
         }
         self.pins.reset();
     }
@@ -1642,9 +2180,18 @@ impl Device for SpiNor {
         // `false` for a mode-0 and a mode-3 part alike.
         w.write_bool(sck != self.idle_sck())?;
         w.write_bool(mosi)?;
-        w.write_bool(loaded)
+        w.write_bool(loaded)?;
         // MISO is not saved: it is a level *this* part drives, and
         // `SlavePins::restore` republishes it from the shifter.
+        // The N25Q registers and the XIP latch (v3).
+        w.write_u8(state.vcr)?;
+        w.write_u8(state.evcr)?;
+        w.write_u16(state.nvcr)?;
+        w.write_u8(state.fsr)?;
+        w.write_u8(state.xip)?;
+        w.write_u8(state.read_cmd)?;
+        w.write_u8(state.lines)?;
+        w.write_bool(state.first_dummy)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -1722,7 +2269,7 @@ impl Device for SpiNor {
                 span: b.min(self.shared.size),
             },
             6 => Staged::WriteStatus {
-                first: (a as u8).clamp(1, 3),
+                first: (a as u8).clamp(1, STATUS_NVCR),
             },
             7 => Staged::PowerDown,
             8 => Staged::ReleasePowerDown,
@@ -1731,6 +2278,7 @@ impl Device for SpiNor {
             11 => Staged::AddressBytes {
                 bytes: if a == 4 { 4 } else { 3 },
             },
+            12 => Staged::ClearFlagStatus,
             other => {
                 return Err(Error::State(format!(
                     "{other} is not an SPI flash staged command"
@@ -1774,6 +2322,14 @@ impl Device for SpiNor {
             r.read_bool()?,
             r.read_bool()?,
         );
+        let vcr = r.read_u8()?;
+        let evcr = r.read_u8()?;
+        let nvcr = r.read_u16()?;
+        let fsr = r.read_u8()?;
+        let xip = r.read_u8()?;
+        let read_cmd = r.read_u8()?;
+        let lines = r.read_u8()?.clamp(1, 8);
+        let first_dummy = r.read_bool()?;
 
         {
             let mut state = self.shared.state.lock();
@@ -1795,6 +2351,14 @@ impl Device for SpiNor {
                 sr_in,
                 sr_in_len,
                 page,
+                vcr,
+                evcr,
+                nvcr,
+                fsr,
+                xip,
+                read_cmd,
+                lines,
+                first_dummy,
             };
         }
         // Outside the state lock, and after it: `SlavePins::restore` takes the
@@ -1851,8 +2415,9 @@ impl Instance for SpiNor {}
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "Winbond W25Q-class SPI NOR flash: JEDEC id, fast/dual/quad reads, page program, \
-              sector and block erase, the three status registers",
+    summary: "Winbond W25Q- or Micron N25Q-class SPI NOR flash: JEDEC id, fast/dual/quad \
+              reads, page program, sector and block erase, the W25Q's three status registers \
+              or the N25Q's configuration registers and XIP",
     properties: &[
         PropertySpec {
             name: "size",
@@ -1926,6 +2491,13 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "hold WP# low, so a status register with SRP0 set cannot be changed",
         },
+        PropertySpec {
+            name: "family",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "\"w25q\" (Winbond) or \"n25q\" (Micron) command set; default n25q when \
+                      `manufacturer` is 0x20, else w25q",
+        },
     ],
     construct: |props| Ok(Box::new(SpiNor::new(props)?)),
 };
@@ -1995,6 +2567,23 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         out.write_bool(false)?;
         out.write_bool(false)?;
         out.write_bool(false)
+    })?;
+    // v2 -> v3: the same shape of step. v2 ended at the shifter; v3 appends
+    // what a part leaves the factory with — the factory NVCR, the volatile
+    // pair loaded from it, no flags, no XIP and no read in flight — which is
+    // what every v2 part, W25Q or N25Q, was running with.
+    migrations.register(CLASS_NAME, 2, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        let factory = State::new(3, false, NVCR_FACTORY);
+        out.write_u8(factory.vcr)?;
+        out.write_u8(factory.evcr)?;
+        out.write_u16(factory.nvcr)?;
+        out.write_u8(0)?;
+        out.write_u8(0)?;
+        out.write_u8(0)?;
+        out.write_u8(1)?;
+        out.write_bool(false)
     })
 }
 
@@ -2014,6 +2603,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("unique-id", ValueKind::Uint))
         .prop(PropSchema::new("address-bytes", ValueKind::Uint).range(3, 4))
         .prop(PropSchema::new("readonly", ValueKind::Bool))
+        .prop(PropSchema::new("family", ValueKind::Str))
         .port(spi_pin::SCK_NAME, PortDir::In)
         .port(spi_pin::MOSI_NAME, PortDir::In)
         .port(spi_pin::CS_NAME, PortDir::In)

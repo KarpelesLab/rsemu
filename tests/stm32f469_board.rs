@@ -467,6 +467,102 @@ fn quadspi_reads_the_nor_flash_indirectly_and_memory_mapped() {
     );
 }
 
+#[test]
+fn quadspi_quad_io_reads_reach_the_n25q128a() {
+    // UM1932's part is a Micron N25Q128A: no QE bit, so Quad I/O Fast Read
+    // (EBh) is always there, and its dummy clocks come from the volatile
+    // configuration register — 10 by default (N25Q128A datasheet, Command
+    // Set table note 5), the one quad alternate byte and eight dummy cycles a
+    // driver programs. Before the part was modelled as an N25Q every one of
+    // these frames was ignored and read all ones.
+    let idle = {
+        let mut image = vec![0u8; 0x102];
+        image[0..4].copy_from_slice(&STACK.to_le_bytes());
+        image[4..8].copy_from_slice(&(ENTRY | 1).to_le_bytes());
+        image[0x100..0x102].copy_from_slice(&0xe7fe_u16.to_le_bytes());
+        image
+    };
+    let flash: Vec<u8> = (0..0x2000u32).map(|i| (i * 13 + 5) as u8).collect();
+    let (m, _panel) = boot_with_qspi(&idle, &[], Some(&flash));
+    let mem = m.space("mem").expect("the memory space");
+    let wr = |addr: u32, width: Width, value: u32| {
+        mem.write(u64::from(addr), width, u64::from(value), MemAttrs::DEFAULT)
+            .expect("a register write");
+    };
+    let rd = |addr: u32, width: Width| {
+        mem.read(u64::from(addr), width, MemAttrs::DEFAULT)
+            .expect("a read")
+    };
+    let word_at = |at: usize| u64::from(u32::from_le_bytes(flash[at..at + 4].try_into().unwrap()));
+    wr(RCC_AHB3ENR, Width::U32, 1 | (1 << 1));
+    wr(QUADSPI + 0x04, Width::U32, 23 << 16); // DCR.FSIZE: 2^24 bytes
+    wr(QUADSPI, Width::U32, 1); // CR.EN
+    wr(QUADSPI + 0x1c, Width::U32, 0xff); // ABR: the XIP confirmation bit 1
+
+    // CCR fields: FMODE 27:26, DMODE 25:24, DCYC 22:18, ABSIZE 17:16, ABMODE
+    // 15:14, ADSIZE 13:12, ADMODE 11:10, IMODE 9:8, INSTRUCTION 7:0.
+    let quad_io = |fmode: u32, dcyc: u32| {
+        (fmode << 26)
+            | (3 << 24)
+            | (dcyc << 18)
+            | (3 << 14)
+            | (2 << 12)
+            | (3 << 10)
+            | (1 << 8)
+            | 0xeb
+    };
+
+    // Indirect: EBh, quad address, one quad alternate byte, 8 dummy cycles.
+    wr(QUADSPI + 0x10, Width::U32, 7); // DLR: eight bytes
+    wr(QUADSPI + 0x14, Width::U32, quad_io(1, 8));
+    wr(QUADSPI + 0x18, Width::U32, 0x0420); // AR starts it
+    assert_eq!(
+        rd(QUADSPI + 0x20, Width::U32),
+        word_at(0x420),
+        "indirect EBh"
+    );
+    assert_eq!(rd(QUADSPI + 0x20, Width::U32), word_at(0x424));
+    wr(QUADSPI + 0x0c, Width::U32, 0x1b); // FCR
+
+    // Memory-mapped, the same frame.
+    wr(QUADSPI + 0x14, Width::U32, quad_io(3, 8));
+    assert_eq!(
+        rd(QSPI_WINDOW + 0x1234, Width::U32),
+        word_at(0x1234),
+        "mapped EBh"
+    );
+    assert_eq!(rd(QSPI_WINDOW + 0x10, Width::U8), u64::from(flash[0x10]));
+
+    // Six dummy clocks through 06h then 81h, and the memory-mapped CCR a
+    // driver uses with them (one alternate byte and four dummy cycles,
+    // 0x0F10EDEB) reads the array too. Abort leaves memory-mapped mode.
+    wr(QUADSPI, Width::U32, 1 | (1 << 1)); // CR.ABORT
+    wr(QUADSPI + 0x14, Width::U32, (1 << 8) | 0x06); // WRITE ENABLE
+    wr(QUADSPI + 0x0c, Width::U32, 0x1b);
+    wr(QUADSPI + 0x10, Width::U32, 0); // one data byte
+    wr(QUADSPI + 0x14, Width::U32, (1 << 24) | (1 << 8) | 0x81);
+    wr(QUADSPI + 0x20, Width::U8, 0x6b); // VCR: six dummy clocks
+    wr(QUADSPI + 0x0c, Width::U32, 0x1b);
+    wr(QUADSPI + 0x10, Width::U32, 0);
+    wr(
+        QUADSPI + 0x14,
+        Width::U32,
+        (1 << 26) | (1 << 24) | (1 << 8) | 0x85,
+    );
+    assert_eq!(
+        rd(QUADSPI + 0x20, Width::U8),
+        0x6b,
+        "85h reads the VCR back"
+    );
+    wr(QUADSPI + 0x0c, Width::U32, 0x1b);
+    wr(QUADSPI + 0x14, Width::U32, 0x0f10_edeb);
+    assert_eq!(
+        rd(QSPI_WINDOW + 0x800, Width::U32),
+        word_at(0x800),
+        "4 dummy cycles"
+    );
+}
+
 /// Spin until bit `bit` of the word at `addr` is set, whatever the bits
 /// below it: the bit shifted into N, and `bpl .-4` (A7.7.12 T1, cond PL).
 fn poll_bit(code: &mut Vec<u16>, addr: u32, bit: u16) {

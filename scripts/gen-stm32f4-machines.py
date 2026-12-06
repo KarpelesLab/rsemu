@@ -727,8 +727,10 @@ FMC_F469 = """\
   # registers at `QSPI_R_BASE` 0xA0001000 and its window at 0x90000000, where
   # a read is a real frame to the flash. UM1932 fits a Micron N25Q128A, 16
   # MiB, on its chip select 0: here a `flash.spinor` answering with the
-  # N25Q128A's JEDEC ID (20h BAh 18h). The array comes from the optional
-  # `qspi` media slot and is erased (all ones) without it.
+  # N25Q128A's JEDEC ID (20h BAh 18h) and its command set (`family`): quad
+  # reads with no QE bit, and dummy clocks from its volatile configuration
+  # register, 10 for Quad I/O Fast Read (EBh) by default. The array comes
+  # from the optional `qspi` media slot and is erased (all ones) without it.
   param qspi-bus = "qspi"
   param qspi     = 16M
 
@@ -740,6 +742,7 @@ FMC_F469 = """\
     manufacturer = 0x20
     type         = 0xba
     capacity     = 0x18
+    family       = "n25q"
     image        = "qspi?"
   }
 

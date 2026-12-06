@@ -746,26 +746,64 @@ fn a_snapshot_taken_mid_word_carries_the_bits_already_clocked_in() {
 // migration
 // ---------------------------------------------------------------------------
 
-/// Rewrite a v2 snapshot as the v1 one an older build would have written.
+/// The v3 suffix: vcr, evcr, nvcr (u16), fsr, xip, read_cmd, lines, and
+/// first_dummy.
+const V3_BYTES: usize = 1 + 1 + 2 + 1 + 1 + 1 + 1 + 1;
+/// The v2 suffix: u32 + u32 + u8 + four bools.
+const SHIFTER_BYTES: usize = 4 + 4 + 1 + 4;
+
+/// Rewrite a v3 snapshot as the `version` one an older build would have
+/// written.
 ///
-/// v1 ended at the page-program latch's coverage map and v2 appends the seven
-/// shifter fields, so the v1 encoding is a byte-for-byte *prefix* of the v2 one
-/// and truncating is not an approximation of an old build's output — it is
-/// that output, as long as the snapshot was taken with the shifter at rest,
-/// which is the only state v1 could describe. The caller arranges that.
-fn as_v1(bytes: &[u8]) -> Vec<u8> {
-    /// u32 + u32 + u8 + four bools.
-    const SHIFTER_BYTES: usize = 4 + 4 + 1 + 4;
+/// v1 ended at the page-program latch's coverage map, v2 appended the seven
+/// shifter fields and v3 the N25Q registers, so each older encoding is a
+/// byte-for-byte *prefix* of the newer one and truncating is not an
+/// approximation of an old build's output — it is that output, as long as the
+/// snapshot was taken with the shifter at rest and the N25Q registers at their
+/// factory values, which is the only state the older versions could describe.
+/// The caller arranges that.
+fn as_version(bytes: &[u8], version: u32) -> Vec<u8> {
     let reader = StateReader::new(bytes).expect("a snapshot");
-    let (class, version, data) = reader.load_raw("nor").expect("the chunk is there");
+    let (class, stored, data) = reader.load_raw("nor").expect("the chunk is there");
     assert_eq!(
-        version, 2,
-        "this helper knows how to undo v2 and nothing else"
+        stored, 3,
+        "this helper knows how to undo v3 and nothing else"
     );
+    let cut = match version {
+        1 => V3_BYTES + SHIFTER_BYTES,
+        2 => V3_BYTES,
+        _ => panic!("v{version} is not an older encoding"),
+    };
     let mut w = StateWriter::new(reader.shape().clone());
-    w.raw_chunk("nor", class, 1, &data[..data.len() - SHIFTER_BYTES])
+    w.raw_chunk("nor", class, version, &data[..data.len() - cut])
         .expect("one chunk");
-    w.to_vec().expect("a v1 snapshot")
+    w.to_vec().expect("an older snapshot")
+}
+
+fn as_v1(bytes: &[u8]) -> Vec<u8> {
+    as_version(bytes, 1)
+}
+
+#[test]
+fn a_v2_chunk_loads_with_the_factory_configuration() {
+    let part = new_part();
+    program(&part, 0x400, b"before");
+    write_enable(&part);
+    let v3 = snapshot(&part);
+    let v2 = as_version(&v3, 2);
+    let other = new_part();
+    let reader = StateReader::new(&v2).expect("a v2 snapshot");
+    let chunk = reader
+        .load(
+            "nor",
+            CLASS.name,
+            CLASS.version,
+            &crate::machine::default_migrations().expect("the shipped table"),
+        )
+        .expect("a v2 chunk upgrades");
+    assert_eq!(chunk.stored_version(), 2);
+    other.load(&mut chunk.reader()).expect("and it loads");
+    assert_eq!(snapshot(&other), v3, "the same state, byte for byte");
 }
 
 #[test]
@@ -997,4 +1035,273 @@ fn a_captured_snapshot_round_trips_beside_a_medium() {
         .unwrap();
     restored.load(&mut chunk.reader()).unwrap();
     assert_eq!(restored.contents(), saved.contents());
+}
+
+// ---------------------------------------------------------------------------
+// the Micron N25Q
+// ---------------------------------------------------------------------------
+
+/// The STM32F469I-DISCO's part: Micron, `BAh`, 128 Mbit — at test size.
+fn n25q() -> SpiNor {
+    part_with(
+        Props::new()
+            .with("size", Value::Size(SIZE))
+            .with("manufacturer", Value::Uint(0x20))
+            .with("type", Value::Uint(0xba)),
+    )
+}
+
+/// A fast read of `len` bytes at `addr` with `dummy` dummy bytes, the first
+/// being `first` (the one carrying the XIP confirmation bit).
+fn fast_read(part: &SpiNor, cmd: u8, addr: u32, first: u8, dummy: usize, len: usize) -> Vec<u8> {
+    let mut req = alloc::vec![cmd, (addr >> 16) as u8, (addr >> 8) as u8, addr as u8];
+    req.push(first);
+    req.extend(core::iter::repeat_n(0xffu8, dummy - 1));
+    req.extend(core::iter::repeat_n(0u8, len));
+    frame(part, &req)[4 + dummy..].to_vec()
+}
+
+/// A write-register frame after `06h`.
+fn write_register(part: &SpiNor, cmd: u8, bytes: &[u8]) {
+    write_enable(part);
+    let mut req = alloc::vec![cmd];
+    req.extend_from_slice(bytes);
+    frame(part, &req);
+}
+
+#[test]
+fn micron_s_manufacturer_id_picks_the_n25q_and_family_overrides_it() {
+    assert_eq!(n25q().shared.family, Family::N25q);
+    let forced = part_with(
+        Props::new()
+            .with("size", Value::Size(SIZE))
+            .with("manufacturer", Value::Uint(0x20))
+            .with("family", Value::Str("w25q".into())),
+    );
+    assert_eq!(forced.shared.family, Family::W25q);
+    let e = SpiNor::new(
+        &Props::new()
+            .with("size", Value::Size(SIZE))
+            .with("family", Value::Str("mx25".into())),
+    )
+    .expect_err("an unknown family");
+    assert!(e.to_string().contains("n25q"), "{e}");
+}
+
+#[test]
+fn an_n25q_takes_quad_io_reads_with_no_quad_enable_bit_and_ten_dummy_clocks() {
+    let part = n25q();
+    program(&part, 0x1230, b"quad io!");
+    assert_eq!(
+        status(&part, CMD_READ_STATUS2),
+        IDLE_BYTE,
+        "no second register"
+    );
+    // `EBh`: ten dummy clocks on four lines are five bytes.
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ_QUAD_IO, 0x1230, 0xff, 5, 8),
+        b"quad io!"
+    );
+    // `6Bh`: eight on four lines, four bytes; `3Bh` and `BBh` eight on two,
+    // two; `0Bh` eight on one, one.
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ_QUAD_OUT, 0x1230, 0xff, 4, 4),
+        b"quad"
+    );
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ_DUAL_OUT, 0x1230, 0xff, 2, 4),
+        b"quad"
+    );
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ_DUAL_IO, 0x1230, 0xff, 2, 4),
+        b"quad"
+    );
+    assert_eq!(fast_read(&part, CMD_FAST_READ, 0x1230, 0xff, 1, 4), b"quad");
+}
+
+#[test]
+fn the_quad_and_dual_programs_need_only_write_enable() {
+    let part = n25q();
+    for (cmd, addr) in [
+        (CMD_QUAD_PAGE_PROGRAM, 0x100u32),
+        (CMD_EXT_QUAD_INPUT_PROGRAM, 0x200),
+        (CMD_DUAL_INPUT_PROGRAM, 0x300),
+        (CMD_EXT_DUAL_INPUT_PROGRAM, 0x400),
+    ] {
+        write_enable(&part);
+        frame(&part, &[cmd, 0, (addr >> 8) as u8, 0, 0x5a]);
+        assert_eq!(read(&part, addr, 1), [0x5a], "{cmd:02x}h");
+    }
+}
+
+#[test]
+fn the_volatile_configuration_register_sets_the_dummy_count() {
+    let part = n25q();
+    program(&part, 0x40, b"vcr");
+    assert_eq!(
+        frame(&part, &[CMD_READ_VCR, 0, 0])[1..],
+        [0xfb, 0xfb],
+        "repeats"
+    );
+    // A write needs WRITE ENABLE.
+    frame(&part, &[CMD_WRITE_VCR, 0x6b]);
+    assert_eq!(part.configuration().0, 0xfb);
+    // Six clocks: `EBh`'s are three bytes, which is the one quad alternate
+    // byte and four dummy cycles a memory-mapped driver programs.
+    write_register(&part, CMD_WRITE_VCR, &[0x6f]);
+    assert_eq!(part.configuration().0, 0x6b, "bit 2 is a fixed zero");
+    assert_eq!(part.status(1) & SR1_WEL, 0, "the latch clears");
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ_QUAD_IO, 0x40, 0xff, 3, 3),
+        b"vcr"
+    );
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ, 0x40, 0xff, 1, 3),
+        b"vcr",
+        "6 clocks, 1 byte"
+    );
+}
+
+#[test]
+fn xip_starts_on_a_zero_confirmation_bit_and_ends_on_a_one() {
+    let part = n25q();
+    program(&part, 0x80, b"xip");
+    // A zero confirmation bit with XIP disabled changes nothing.
+    fast_read(&part, CMD_FAST_READ_QUAD_IO, 0x80, 0x00, 5, 1);
+    assert_eq!(read(&part, 0x80, 3), b"xip", "03h is still an instruction");
+    // VCR bit 3 clear enables it; DQ0 of the first quad dummy clock is bit 4.
+    write_register(&part, CMD_WRITE_VCR, &[0xf3]);
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ_QUAD_IO, 0x80, 0xef, 5, 3),
+        b"xip"
+    );
+    assert_eq!(part.shared.state.lock().xip, CMD_FAST_READ_QUAD_IO);
+    // Now a frame is an address, dummies, data: no opcode.
+    let mut req = alloc::vec![0x00, 0x00, 0x81, 0x00, 0xff, 0xff, 0xff, 0xff, 0, 0];
+    assert_eq!(&frame(&part, &req)[8..], b"ip");
+    // A one there ends it, and VCR bit 3 sets again.
+    req[3] = 0x10;
+    assert_eq!(&frame(&part, &req)[8..], b"ip", "the last XIP read");
+    assert_eq!(part.shared.state.lock().xip, 0);
+    assert_eq!(part.configuration().0 & VCR_XIP, VCR_XIP);
+    assert_eq!(read(&part, 0x80, 3), b"xip");
+}
+
+#[test]
+fn the_enhanced_register_s_quad_protocol_changes_widths_and_defaults() {
+    let part = n25q();
+    program(&part, 0x10, b"proto");
+    assert_eq!(frame(&part, &[CMD_READ_EVCR, 0])[1], 0xdf);
+    write_register(&part, CMD_WRITE_EVCR, &[0x5f]);
+    // `0Bh` is now four lines and ten clocks: five bytes.
+    assert_eq!(fast_read(&part, CMD_FAST_READ, 0x10, 0xff, 5, 5), b"proto");
+    // The dual commands are not quad-protocol commands, nor is `03h`.
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ_DUAL_OUT, 0x10, 0xff, 2, 2),
+        [0xff; 2]
+    );
+    assert_eq!(read(&part, 0x10, 2), [0xff; 2]);
+    // RESET MEMORY returns it to extended SPI.
+    frame(&part, &[CMD_ENABLE_RESET]);
+    frame(&part, &[CMD_RESET]);
+    assert_eq!(read(&part, 0x10, 5), b"proto");
+}
+
+#[test]
+fn the_nonvolatile_register_is_what_a_reset_loads_and_its_lock_holds() {
+    let part = n25q();
+    assert_eq!(
+        frame(&part, &[CMD_READ_NVCR, 0, 0, 0])[1..],
+        [0xff, 0xff, 0]
+    );
+    // Six dummy clocks and XIP on Quad I/O Fast Read from power-on, least
+    // significant byte first.
+    write_register(&part, CMD_WRITE_NVCR, &[0xff, 0x69]);
+    assert_eq!(
+        part.configuration(),
+        (0xfb, 0xdf, 0x69ff),
+        "not until a reset"
+    );
+    Device::reset(&part, ResetKind::Cold);
+    assert_eq!(part.configuration().2, 0x69ff, "nonvolatile");
+    assert_eq!(
+        part.configuration().0,
+        0x63,
+        "six clocks, XIP enabled, sequential"
+    );
+    assert_eq!(part.shared.state.lock().xip, CMD_FAST_READ_QUAD_IO);
+    // Out of XIP (a one in the first of three dummy bytes) to send commands.
+    frame(&part, &[0, 0, 0, 0x10, 0xff, 0xff, 0]);
+    assert_eq!(part.shared.state.lock().xip, 0);
+    // Clearing bit 0 locks it.
+    write_register(&part, CMD_WRITE_NVCR, &[0xfe, 0xff]);
+    write_register(&part, CMD_WRITE_NVCR, &[0xff, 0xff]);
+    assert_eq!(part.configuration().2, 0xfffe);
+}
+
+#[test]
+fn an_n25q_status_write_is_one_byte_and_protects_in_64k_sectors() {
+    let part = n25q();
+    // `BP0` and a second byte the part does not take.
+    write_register(&part, CMD_WRITE_STATUS1, &[0x04, 0x02]);
+    assert_eq!(part.status(1), 0x04);
+    assert_eq!(part.status(2), 0, "no QE to set");
+    // The upper 64 KiB of a 1 MiB part is protected.
+    program(&part, SIZE as u32 - 0x100, b"no");
+    assert_eq!(read(&part, SIZE as u32 - 0x100, 2), [0xff; 2]);
+    assert_eq!(
+        status(&part, CMD_READ_FLAG_STATUS),
+        0x80 | 0x10 | 0x02,
+        "refused"
+    );
+    program(&part, SIZE as u32 - 0x10100, b"ok");
+    assert_eq!(read(&part, SIZE as u32 - 0x10100, 2), *b"ok");
+    // `50h` clears the flags and is not a write enable here.
+    frame(&part, &[CMD_CLEAR_FLAG_STATUS]);
+    assert_eq!(status(&part, CMD_READ_FLAG_STATUS), 0x80);
+    assert_eq!(part.status(1) & SR1_WEL, 0);
+    // `BP3` with `TB`: 128 sectors from the bottom, all of a 1 MiB part.
+    write_register(&part, CMD_WRITE_STATUS1, &[0x60]);
+    erase(&part, CMD_SECTOR_ERASE, 0);
+    assert_eq!(read(&part, SIZE as u32 - 0x10100, 2), *b"ok");
+}
+
+#[test]
+fn read_wrap_keeps_a_read_inside_its_aligned_bytes() {
+    let part = n25q();
+    let data: Vec<u8> = (0..32u8).collect();
+    program(&part, 0, &data);
+    write_register(&part, CMD_WRITE_VCR, &[0xf8]); // 16-byte wrap
+    let got = fast_read(&part, CMD_FAST_READ, 14, 0xff, 1, 4);
+    assert_eq!(got, [14, 15, 0, 1]);
+}
+
+#[test]
+fn an_n25q_mid_xip_round_trips_through_a_snapshot() {
+    let part = n25q();
+    program(&part, 0, b"snap");
+    write_register(&part, CMD_WRITE_VCR, &[0x63]);
+    write_register(&part, CMD_WRITE_EVCR, &[0xd7]);
+    fast_read(&part, CMD_FAST_READ_QUAD_IO, 0, 0x00, 3, 1);
+    let bytes = snapshot(&part);
+    let other = n25q();
+    restore(&other, &bytes);
+    assert_eq!(snapshot(&other), bytes);
+    let req = [0u8, 0, 1, 0xef, 0xff, 0xff, 0, 0];
+    assert_eq!(frame(&other, &req), frame(&part, &req));
+}
+
+#[test]
+fn a_winbond_part_still_gates_quad_on_qe() {
+    let part = programmable_quad_part();
+    program(&part, 0, b"w");
+    assert_eq!(
+        fast_read(&part, CMD_FAST_READ_QUAD_IO, 0, 0xff, 3, 1),
+        [0xff]
+    );
+    assert_eq!(
+        frame(&part, &[CMD_READ_VCR, 0])[1],
+        IDLE_BYTE,
+        "no such register"
+    );
 }

@@ -2278,7 +2278,12 @@ dev-stm32-dcmi = ["dev-stm32", "dev-camera"]
 # bit-banging GPIO -- and it carries the semantics that make flash *flash*: a
 # program can only clear bits, an erase costs a whole granule, and an
 # instruction cut short by the chip select is not executed at all. Written from
-# the Winbond W25Q128JV datasheet. Needs `bus-spi`.
+# the Winbond W25Q128JV datasheet. `family = "n25q"` (the default for
+# manufacturer 0x20) switches to a Micron N25Q-class part instead, from Micron's
+# N25Q128A datasheet: quad and dual commands without a QE bit, dummy clocks
+# from the volatile configuration register (85h/81h, B5h/B1h, 65h/61h), XIP,
+# the protocol bits, the flag status register and the BP3/TB protection.
+# Needs `bus-spi`.
 #
 # `dev-medium` for the reason `dev-flash-cfi` has it: what a guest programs
 # into the part can be backed by a host file (`--drive firmware=flash.bin`)
