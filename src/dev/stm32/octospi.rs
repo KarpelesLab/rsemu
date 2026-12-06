@@ -35,10 +35,22 @@
 //!
 //! | `FMODE` | Mode | How a transaction starts |
 //! | --- | --- | --- |
-//! | `00` | indirect write | writing `AR`, or `DR` when there is no address phase |
+//! | `00` | indirect write | with a data phase, the first `DR` write; without one, as indirect read |
 //! | `01` | indirect read | writing `AR`, or `IR` when there is no address phase |
-//! | `10` | automatic status polling | as indirect read; the answer is matched against `PSMAR`/`PSMKR` |
+//! | `10` | automatic status polling | writing `AR`, or `CCR` or `IR` when there is no address phase; the answer is matched against `PSMAR`/`PSMKR` |
 //! | `11` | **memory-mapped** | a bus access inside the window |
+//!
+//! RM0432 Rev 9 §19.4.8, *Triggering the start of a transfer in
+//! Regular-command protocol*, and §19.4.14 put it as one principle: a
+//! transfer starts when the software gives the last piece of information
+//! the command needs. A write that supplies data starts on the first `DR`
+//! write, never on `AR` or `IR`: ST's HAL programs every command with
+//! `FMODE = 00` and writes `IR` and `AR` before it knows whether the
+//! command is a read, so a write frame opened there would be a phantom that
+//! blocks the read the HAL then starts with `FMODE = 01` and a second `AR`
+//! write (issue #154). For status polling with no address phase §19.4.14
+//! names the `CCR` write; ST's `HAL_OSPI_AutoPolling` re-writes `IR`
+//! instead, which §19.4.8's indirect-read rule covers, so both start it.
 //!
 //! # Where the command comes from
 //!
@@ -277,6 +289,17 @@ const FCR_MASK: u32 = SR_TEF | SR_TCF | SR_SMF | SR_TOF;
 /// the same either way.
 const FIFO_BYTES: u64 = 32;
 
+// -- the registers that can start a transfer -------------------------------
+
+/// `AR`, the address register.
+const REG_AR: u64 = 0x048;
+/// `DR`, the data register.
+const REG_DR: u64 = 0x050;
+/// `CCR`, the communication configuration register.
+const REG_CCR: u64 = 0x100;
+/// `IR`, the instruction register.
+const REG_IR: u64 = 0x110;
+
 // -- CCR (0x100) ------------------------------------------------------------
 
 /// Instruction mode, bits 2:0. Zero skips the phase.
@@ -394,14 +417,6 @@ impl Command {
             }),
             dummy_bits: dummy_lines.bits(u64::from(tcr & TCR_DCYC_MASK)),
             data: dmode,
-        }
-    }
-
-    /// How many address bytes this command carries, zero for none.
-    const fn address_bytes(&self) -> u8 {
-        match self.address {
-            Some((bytes, _)) => bytes,
-            None => 0,
         }
     }
 
@@ -535,6 +550,29 @@ impl State {
             sr |= SR_FTF;
         }
         sr
+    }
+
+    /// Whether a write to `register` starts an indirect or status-polling
+    /// transaction under the current `CR.FMODE` and `CCR` (RM0432 Rev 9
+    /// §19.4.8 and §19.4.14; the module docs have the table).
+    ///
+    /// Read from the raw `ADMODE`/`DMODE` fields: "an address is necessary"
+    /// is `ADMODE ≠ 000`, and "data is provided by the software" is
+    /// `FMODE = 00` with `DMODE ≠ 000`.
+    const fn starts_on(&self, register: u64) -> bool {
+        let address = (self.ccr >> CCR_ADMODE_SHIFT) & MODE_MASK != 0;
+        let data = (self.ccr >> CCR_DMODE_SHIFT) & MODE_MASK != 0;
+        match self.fmode() {
+            FMODE_WRITE if data => register == REG_DR,
+            FMODE_WRITE | FMODE_READ => {
+                (address && register == REG_AR) || (!address && register == REG_IR)
+            }
+            FMODE_POLL => {
+                (address && register == REG_AR)
+                    || (!address && (register == REG_CCR || register == REG_IR))
+            }
+            _ => false,
+        }
     }
 
     /// The read command: `CCR`/`TCR`/`IR`/`ABR`.
@@ -999,11 +1037,15 @@ impl RegisterBlock {
                 state.dlr = value;
                 After::Nothing
             }
-            0x048 => {
+            REG_AR => {
                 state.ar = value;
-                // Writing `AR` is what triggers an indirect transaction that
-                // has an address phase.
-                self.trigger(&mut state, value)
+                // Writing `AR` triggers a transaction that has an address
+                // phase and no data for the software to supply.
+                if state.starts_on(REG_AR) {
+                    self.trigger(&mut state, value)
+                } else {
+                    After::Nothing
+                }
             }
             0x080 => {
                 state.psmkr = value;
@@ -1017,21 +1059,25 @@ impl RegisterBlock {
                 state.pir = value;
                 After::Nothing
             }
-            0x100 => {
+            REG_CCR => {
                 state.ccr = value;
-                // Deliberately not a trigger. A transaction with no address
-                // phase starts when the *instruction* is written, and a
-                // driver programs `CCR` before `IR`; triggering here would
-                // clock a frame carrying whatever `IR` happened to hold.
-                After::Nothing
+                // Not a trigger in indirect mode: a transaction with no
+                // address phase starts when the *instruction* is written, and
+                // a driver programs `CCR` before `IR`. In status polling with
+                // no address phase it is one (RM0432 §19.4.14).
+                if state.starts_on(REG_CCR) {
+                    self.trigger(&mut state, 0)
+                } else {
+                    After::Nothing
+                }
             }
             0x108 => {
                 state.tcr = value;
                 After::Nothing
             }
-            0x110 => {
+            REG_IR => {
                 state.ir = value;
-                if state.read_command().address_bytes() == 0 {
+                if state.starts_on(REG_IR) {
                     self.trigger(&mut state, 0)
                 } else {
                     After::Nothing
@@ -1316,7 +1362,27 @@ impl RegisterBlock {
     }
 
     /// Write to `DR`, pushing bytes into the open transaction.
+    ///
+    /// An indirect write with a data phase starts here: the first `DR` write
+    /// with no transaction open asserts the chip select and clocks the
+    /// header, then this write's bytes (RM0432 §19.4.8).
     fn write_data(&self, src: &[u8]) -> MemResult {
+        let start = {
+            let mut state = self.shared.state.lock();
+            if state.cr & CR_EN != 0 && !state.open && state.starts_on(REG_DR) {
+                // `DLR` holds the length less one.
+                state.remaining = u64::from(state.dlr) + 1;
+                state.open = true;
+                state.writing = true;
+                Some((state.read_command(), state.ar))
+            } else {
+                None
+            }
+        };
+        if let Some((cmd, address)) = start {
+            let cycles = self.shared.open(&cmd, address);
+            self.shared.state.lock().cs_cycles = cycles;
+        }
         let mut close = false;
         let lines = self.shared.state.lock().read_command().data_lines();
         for byte in src {

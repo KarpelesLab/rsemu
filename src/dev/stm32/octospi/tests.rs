@@ -178,8 +178,11 @@ fn an_indirect_write_sends_the_header_then_the_data_register_bytes() {
     h.write(0x100, CCR_SINGLE_24);
     h.write(0x110, 0x02);
     h.write(0x040, 3 - 1); // DLR is the length less one
-    h.write(0x048, 0x00_1234); // AR triggers
-    assert!(h.octospi.busy(), "the chip select is down and waiting");
+    h.write(0x048, 0x00_1234);
+    // With data to supply, `AR` is not the trigger: the first `DR` write is
+    // (RM0432 §19.4.8).
+    assert!(!h.octospi.busy(), "AR starts nothing");
+    assert!(rec.frames().is_empty());
     for byte in [0xaau8, 0xbb, 0xcc] {
         h.regs
             .write(0x050, &[byte], MemAttrs::DEFAULT)
@@ -191,6 +194,62 @@ fn an_indirect_write_sends_the_header_then_the_data_register_bytes() {
     // §`FCR`: write one to clear.
     h.write(0x024, SR_TCF);
     assert_eq!(h.read(0x020) & SR_TCF, 0);
+}
+
+/// Issue #154: ST's HAL programs a read command with `FMODE = 00` — `CCR`,
+/// `TCR`, `IR`, `AR` — and only then selects `FMODE = 01` and writes `AR`
+/// again. The first `AR` write, a command with data in indirect-write mode,
+/// must start nothing (RM0432 §19.4.8), or the read never gets to run.
+#[test]
+fn a_read_programmed_in_write_mode_starts_on_the_second_ar_write() {
+    let rec = Recorder::new(&[0xff, 0xff, 0xff, 0xff, 0x11, 0x22, 0x33, 0x44]);
+    let h = harness(Arc::clone(&rec) as Arc<dyn SpiSlave>);
+    h.enable(FMODE_WRITE);
+    h.write(0x040, 4 - 1);
+    h.write(0x100, CCR_SINGLE_24);
+    h.write(0x108, 0);
+    h.write(0x110, 0x9f);
+    h.write(0x048, 0);
+    assert!(rec.frames().is_empty(), "nothing is clocked");
+    assert_eq!(h.read(0x020) & SR_BUSY, 0, "and BUSY stays clear");
+
+    h.write(0x000, CR_EN | (FMODE_READ << CR_FMODE_SHIFT));
+    h.write(0x048, 0);
+    assert_eq!(h.read(0x020) & SR_BUSY, SR_BUSY, "the read runs");
+    let got: Vec<u8> = (0..4).map(|_| h.byte(0x050)).collect();
+    assert_eq!(got, [0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(
+        rec.frames(),
+        [[0x9f, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]]
+    );
+    assert_eq!(h.read(0x020) & SR_TCF, SR_TCF, "after DLR + 1 bytes");
+    assert!(!h.octospi.busy());
+}
+
+/// The same rule with no address phase: in indirect-write mode with data,
+/// the `IR` write starts nothing either, and the first `DR` write clocks
+/// the instruction and then its own byte.
+#[test]
+fn a_write_with_no_address_starts_on_the_first_data_register_write() {
+    let rec = Recorder::new(&[]);
+    let h = harness(Arc::clone(&rec) as Arc<dyn SpiSlave>);
+    h.enable(FMODE_WRITE);
+    h.write(0x040, 2 - 1);
+    h.write(0x100, CCR_OPCODE_ONLY | (1 << CCR_DMODE_SHIFT));
+    h.write(0x110, 0x01); // write status register
+    assert!(rec.frames().is_empty(), "IR starts nothing");
+    assert!(!h.octospi.busy());
+    h.regs
+        .write(0x050, &[0x5a], MemAttrs::DEFAULT)
+        .expect("a byte into DR");
+    assert!(h.octospi.busy(), "the first DR write opened the frame");
+    assert_eq!(h.read(0x020) & SR_TCF, 0);
+    h.regs
+        .write(0x050, &[0xa5], MemAttrs::DEFAULT)
+        .expect("a byte into DR");
+    assert_eq!(rec.frames(), [[0x01, 0x5a, 0xa5]]);
+    assert_eq!(h.read(0x020) & SR_TCF, SR_TCF, "after DLR + 1 bytes");
+    assert!(!h.octospi.busy());
 }
 
 #[test]
@@ -250,13 +309,17 @@ fn automatic_status_polling_matches_against_the_mask() {
     // A part answering `02h` to a status read: bit 1 set, bit 0 clear.
     let rec = Recorder::new(&[0xff, 0x02, 0x02, 0x02, 0x02]);
     let h = harness(Arc::clone(&rec) as Arc<dyn SpiSlave>);
-    h.enable(FMODE_POLL);
+    // ST's HAL order: the command is programmed with `FMODE = 00`, and
+    // `HAL_OSPI_AutoPolling` then selects polling and re-writes `IR`.
+    h.enable(FMODE_WRITE);
     h.write(0x080, 0x01); // PSMKR: watch bit 0, the flash's BUSY
     h.write(0x088, 0x00); // PSMAR: wait for it clear
-    h.write(0x000, h.read(0x000) | CR_APMS);
     h.write(0x040, 1 - 1);
     h.write(0x100, CCR_OPCODE_ONLY | (1 << CCR_DMODE_SHIFT));
     h.write(0x110, 0x05); // read status register-1
+    assert!(rec.frames().is_empty(), "a write with data waits for DR");
+    h.write(0x000, CR_EN | CR_APMS | (FMODE_POLL << CR_FMODE_SHIFT));
+    h.write(0x110, 0x05);
     assert_eq!(rec.frames(), [[0x05, 0xff]], "opcode then one data byte");
     assert_eq!(h.read(0x020) & SR_SMF, SR_SMF, "0x02 & 0x01 == 0x00");
     assert_eq!(h.read(0x020) & SR_TCF, SR_TCF, "APMS stopped it");
@@ -264,12 +327,17 @@ fn automatic_status_polling_matches_against_the_mask() {
     // The other way: a mask the answer fails.
     let rec = Recorder::new(&[0xff, 0x03]);
     let h = harness(Arc::clone(&rec) as Arc<dyn SpiSlave>);
-    h.enable(FMODE_POLL);
+    h.enable(FMODE_WRITE);
     h.write(0x080, 0x01);
     h.write(0x088, 0x00);
     h.write(0x040, 0);
-    h.write(0x100, CCR_OPCODE_ONLY | (1 << CCR_DMODE_SHIFT));
+    let ccr = CCR_OPCODE_ONLY | (1 << CCR_DMODE_SHIFT);
+    h.write(0x100, ccr);
     h.write(0x110, 0x05);
+    h.write(0x000, CR_EN | (FMODE_POLL << CR_FMODE_SHIFT));
+    // §19.4.14: with no address phase, the `CCR` write starts polling.
+    h.write(0x100, ccr);
+    assert_eq!(rec.frames(), [[0x05, 0xff]], "CCR started it");
     assert_eq!(h.read(0x020) & SR_SMF, 0, "0x03 & 0x01 is not 0x00");
 }
 
