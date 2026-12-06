@@ -36,6 +36,19 @@ exclude = [
     "/src/**/tests/",
     "/src/**/tests_*.rs",
     "/src/**/*tests.rs",
+    # Machine descriptions only the test suites build, and the changelog,
+    # which the repository and the release notes carry.
+    "/machines/tests",
+    "/CHANGELOG.md",
+    # Test-only modules that are not named `tests`: each is declared under
+    # `cfg(test)` (or `cfg(all(test, ...))`), so a dependent never compiles it.
+    "/src/usermode/proof.rs",
+    "/src/cpu/arm/v7m/liftdiff.rs",
+    "/src/cpu/arm/v7m/corpus.rs",
+    "/src/cpu/arm/v7m/differential.rs",
+    "/src/**/conformance.rs",
+    "/src/dev/rp2/regsweep.rs",
+    "/src/cpu/mos6502/wozmon.rs",
 ]
 
 [dependencies]
