@@ -1801,7 +1801,16 @@ impl Shared {
     /// now say. Called with no lock held, after every path that can move a
     /// flag or an enable.
     fn publish_irq(&self) {
-        let (rx, tx) = self.publish_levels();
+        let levels = {
+            let state = self.state.lock();
+            Shared::levels_of(&state)
+        };
+        self.publish_irq_from(levels);
+    }
+
+    /// [`Shared::publish_irq`] from levels already read.
+    fn publish_irq_from(&self, levels: (bool, (bool, bool))) {
+        let (rx, tx) = self.publish_levels_from(levels);
         #[cfg(feature = "dev-stm32-dma")]
         if rx || tx {
             self.serve_on_demand(rx, tx);
@@ -1884,10 +1893,23 @@ impl Shared {
     /// Drive the interrupt and both DMA request outputs from the flags, and
     /// return the request levels, `(rx, tx)`.
     fn publish_levels(&self) -> (bool, bool) {
-        let (irq, (rx, tx)) = {
+        let levels = {
             let state = self.state.lock();
-            (Shared::irq_state(&state), Shared::dma_requests(&state))
+            Shared::levels_of(&state)
         };
+        self.publish_levels_from(levels)
+    }
+
+    /// The interrupt and both DMA request levels the state implies, read
+    /// under the lock its caller holds — for a catch-up that ends with the
+    /// lock in hand and would otherwise take it again to publish
+    /// ([`Shared::publish_levels_from`]).
+    fn levels_of(state: &State) -> (bool, (bool, bool)) {
+        (Shared::irq_state(state), Shared::dma_requests(state))
+    }
+
+    /// [`Shared::publish_levels`] from levels already read.
+    fn publish_levels_from(&self, (irq, (rx, tx)): (bool, (bool, bool))) -> (bool, bool) {
         let level = Level::from_bool(irq);
         self.irq_level.store(level.is_high(), Ordering::Relaxed);
         let wired = self.dma_wired.load(Ordering::Relaxed);
@@ -2128,7 +2150,8 @@ impl Shared {
         }
         loop {
             enum Step {
-                Done,
+                /// Caught up, with the output levels the state left implies.
+                Done((bool, (bool, bool))),
                 /// A wired edge: drive these, in order, then loop. The flag
                 /// says the edge ended the frame, which is when the interrupt
                 /// and the DMA requests can have moved.
@@ -2161,7 +2184,7 @@ impl Shared {
                     } else {
                         state.ticks = state.ticks.max(target);
                         self.publish(&mut state);
-                        Step::Done
+                        Step::Done(Shared::levels_of(&state))
                     }
                 } else {
                     let half = state.half_period();
@@ -2171,7 +2194,7 @@ impl Shared {
                             if end > target {
                                 state.ticks = target;
                                 self.publish(&mut state);
-                                Step::Done
+                                Step::Done(Shared::levels_of(&state))
                             } else {
                                 state.ticks = end;
                                 Step::Word(state.shift)
@@ -2197,7 +2220,7 @@ impl Shared {
                                 if edge_at > target {
                                     state.ticks = target;
                                     self.publish(&mut state);
-                                    break Step::Done;
+                                    break Step::Done(Shared::levels_of(&state));
                                 }
                                 state.ticks = edge_at;
                                 let k = state.edges;
@@ -2225,7 +2248,7 @@ impl Shared {
                             if edge_at > target {
                                 state.ticks = target;
                                 self.publish(&mut state);
-                                Step::Done
+                                Step::Done(Shared::levels_of(&state))
                             } else {
                                 state.ticks = edge_at;
                                 let k = state.edges;
@@ -2260,8 +2283,8 @@ impl Shared {
             };
 
             match step {
-                Step::Done => {
-                    self.publish_irq();
+                Step::Done(levels) => {
+                    self.publish_irq_from(levels);
                     return;
                 }
                 Step::Edges(actions, ended) => {
