@@ -159,8 +159,9 @@ machine "esp32s3" {
   # 0x60080000: the USB OTG, a Synopsys dwc2 core (the `esp32s3` variant:
   # the part's ID and configuration registers), full speed off the 48 MHz
   # USB clock, its device half on the named USB bus `usb` for a host to
-  # open. Jade Plus's firmware runs TinyUSB's device stack on it.
-  object usbotg    "usb.dwc2" { clock = usbclk, bus = "usb", variant = "esp32s3" }
+  # open. Jade Plus's firmware runs TinyUSB's device stack on it, in buffer
+  # DMA mode: the core masters `mem` for its endpoints' data.
+  object usbotg    "usb.dwc2" { clock = usbclk, bus = "usb", variant = "esp32s3", space = mem }
 
   # -- placeholders: storage, not models (see the header) ---------------------
   object iomux     "ram" { size = 4K }    # 0x60009000: IO_MUX pad configuration

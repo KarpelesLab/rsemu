@@ -263,9 +263,8 @@ of Jade's source is read.
   signed for secure boot.
 - The octal PSRAM's own command set beyond its mode registers, HMAC and the
   Digital Signature peripheral, the S3's DMA-mode SHA and AES; the USB OTG
-  core's DMA in host mode and its scatter/gather mode. Device-mode buffer
-  DMA is modelled, but the board does not yet give `usbotg` the `space =`
-  its bus master needs, so a host enumerating it would see AHB errors.
+  core's DMA in host mode and its scatter/gather mode (device-mode buffer
+  DMA, which TinyUSB uses, is modelled).
 - BLE and Wi-Fi: register placeholders; no radio and no host-facing BLE
   controller model.
 - IO_MUX, RTC IO, SENS, the permission controller, the PID controller,
