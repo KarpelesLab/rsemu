@@ -32,7 +32,12 @@
 //! block (0), a burst of `BURSTLEN + 1` beats (2) or the whole transaction,
 //! every linked block (3). A peripheral request is a level: while it is high
 //! and the channel has work, the action is repeated, so a SERCOM's `DRE`
-//! feeds a transmit buffer for as long as there is room and data.
+//! feeds a transmit buffer for as long as there is room and data. Its rising
+//! edge is also latched until an action on that trigger acknowledges it,
+//! which is what a request "cleared by hardware on DMA acknowledge" (a TC's
+//! or TCC's overflow and match, §48.6.4, §49.6.5.1) needs: such a block
+//! pulses its line, and the pulse is served though it is over by the time
+//! the controller gets to it.
 //!
 //! At the end of a block the write-back descriptor's `VALID` is cleared;
 //! `BLOCKACT` sets `TCMPL` (INT, BOTH) and suspends the channel (SUSPEND,
@@ -84,9 +89,50 @@
 //! and `EVOMODE = TRIGACT` once per trigger action, whose level would last
 //! as long as the action, which takes no time here.
 //!
-//! # Not modelled
+//! # The CRC engine (§22.6.3.8–§22.6.3.10)
 //!
-//! The CRC engine (`CRCCTRL` and its registers are storage).
+//! `CRCCTRL.CRCSRC` feeds it from the I/O interface (1: each `CRCDATAIN`
+//! write, `CRCBEATSIZE` bytes of it, low byte first) or from channel *n*
+//! (`0x20 + n`: every beat that channel reads, low byte first). `CRCPOLY`
+//! picks CRC-16 (CCITT, `0x1021`) or CRC-32 (IEEE 802.3, `0x04C11DB7`);
+//! `CRCCHKSUM` is the register the engine runs on, zero at reset, and it is
+//! the initial value too, so firmware writes `0xFFFF` or `0xFFFFFFFF` there
+//! before it enables the engine for the usual presets.
+//!
+//! **The bit order is pinned down by the data sheet's own numbers, not by
+//! its prose.** The text says only that a CRC-32 checksum "is bit reversed
+//! and complemented" when read. The memory CRC monitor table settles what
+//! that means: a block followed by its expected CRC-32, low byte first,
+//! leaves the CRC magic number `0x2144DF1C` in `CRCCHKSUM`. That is the
+//! complement of `0xDEBB20E3`, the residue of the reflected IEEE CRC-32
+//! (each byte taken least significant bit first) — so the CRC-32 engine
+//! here is that one: the register holds the CRC in the shift order of a
+//! most-significant-bit-first circuit fed each byte bit-reversed, and a
+//! read with `CRCBUSY` clear returns it bit-reversed and complemented,
+//! which is exactly the standard CRC-32 output. With `0xFFFFFFFF` written
+//! first, "123456789" reads `0xCBF43926`. The CRC-16 row agrees the other
+//! way: a block followed by its CRC-16 high byte first leaves zero, the
+//! residue of a CRC-CCITT taken most significant bit first and read as it
+//! stands — "123456789" gives `0x29B1` from `0xFFFF`, `0x31C3` from zero.
+//! While `CRCBUSY` is set a CRC-32 reads the raw register, as §22.8.4 says.
+//!
+//! `CRCBUSY` follows §22.8.5: from the I/O interface a `CRCDATAIN` write
+//! sets it and a written one clears it; with a channel as the source it is
+//! that channel's `ENABLE`. `CRCZERO` is set when a computation completes —
+//! the I/O interface's `CRCBUSY` cleared, or the channel's transaction
+//! ended — with the checksum reading zero, and cleared, with `CRCERR`, when
+//! a source is selected. `CRCCTRL` and `CRCCHKSUM` are enable-protected: with
+//! a source selected, only a write that deselects it is taken.
+//!
+//! `CRCMODE` gives the source channel a memory CRC mode, in which its beats
+//! are read and not written. Fetching the channel's first descriptor (from
+//! `BASEADDR`) loads `CRCCHKSUM` with that descriptor's `DSTADDR`, the
+//! `CHKINIT`. `CRCGEN` computes over the list and ends as any transaction
+//! does. `CRCMON` compares the checksum at the end of the list with zero
+//! (CRC-16) or the magic number (CRC-32): on a match it sets `TCMPL` and
+//! goes back to the first descriptor for the next trigger; on a mismatch it
+//! disables the channel with `TERR` and `CHSTATUS.CRCERR` (and
+//! `CRCSTATUS.CRCERR`).
 //!
 //! The five interrupt lines are `ch0`…`ch3` — the interrupts of channels 0
 //! to 3 — and `other`, every other channel's (DMAC_0 … DMAC_OTHER, NVIC 31 to
@@ -108,7 +154,7 @@ use crate::dev::samd51::periph::{self, Block, Ctx, Peripheral, merge, read_regs,
 use crate::machine::validate::PortDir;
 
 const CLASS_NAME: &str = "samd51.dmac";
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 
 /// The input line of event user `DMAC_CHk`: `EV_INPUT + k`.
 const EV_INPUT: u32 = 0x60;
@@ -148,6 +194,17 @@ const SUSP: u32 = 1 << 2;
 const PEND: u32 = 1 << 0;
 const BUSY: u32 = 1 << 1;
 const FERR: u32 = 1 << 2;
+const CH_CRCERR: u32 = 1 << 3;
+
+const CRCBUSY: u32 = 1 << 0;
+const CRCZERO: u32 = 1 << 1;
+const CRCERR: u32 = 1 << 2;
+const CRCSRC_IO: u32 = 1;
+const CRCMODE_GEN: u32 = 3;
+const CRCMODE_MON: u32 = 2;
+/// What `CRCCHKSUM` reads after a CRC-32 over a block and its own CRC
+/// (§22.6.3.10).
+const CRC32_MAGIC: u32 = 0x2144_df1c;
 
 const VALID: u16 = 1 << 0;
 
@@ -252,6 +309,9 @@ struct State {
     ch: [Channel; CHANNELS],
     /// The trigger inputs' levels.
     triggers: [bool; MAX_TRIGGER as usize + 1],
+    /// Trigger inputs that rose since an action on them last acknowledged
+    /// them, bit *n* for `trigN`.
+    tlatch: u128,
     /// A transfer loop is running: a request that arrives now is the loop's
     /// to take. Never saved: a snapshot is taken between accesses.
     running: bool,
@@ -282,12 +342,86 @@ impl State {
             wrbaddr: 0,
             ch: [Channel::default(); CHANNELS],
             triggers: [false; MAX_TRIGGER as usize + 1],
+            tlatch: 0,
             running: false,
             tick: 0,
             ev_in: 0,
             ev_latch: 0,
             sskip: 0,
         }
+    }
+
+    /// The `CRCSRC` field.
+    fn crcsrc(&self) -> u32 {
+        self.crcctrl >> 8 & 0x3f
+    }
+
+    /// The channel the CRC engine takes its data from, if one.
+    fn crc_channel(&self) -> Option<usize> {
+        let src = self.crcsrc();
+        (src >= 0x20).then(|| (src - 0x20) as usize)
+    }
+
+    /// Channel `n`'s memory CRC mode (`CRCGEN` or `CRCMON`), if it is the
+    /// CRC source in one.
+    fn crc_memory_mode(&self, n: usize) -> Option<u32> {
+        let mode = self.crcctrl >> 14 & 3;
+        (self.crc_channel() == Some(n) && matches!(mode, CRCMODE_MON | CRCMODE_GEN)).then_some(mode)
+    }
+
+    fn crc32(&self) -> bool {
+        self.crcctrl >> 2 & 3 == 1
+    }
+
+    /// `CRCSTATUS.CRCBUSY`.
+    fn crc_busy(&self) -> bool {
+        match self.crc_channel() {
+            Some(n) => self.ch[n].enabled(),
+            None => self.crcstatus & CRCBUSY != 0,
+        }
+    }
+
+    /// Run the engine over `bytes`.
+    fn crc_feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.crc32() {
+                let mut r = self.crcchksum ^ u32::from(b.reverse_bits()) << 24;
+                for _ in 0..8 {
+                    r = if r & 0x8000_0000 != 0 { r << 1 ^ 0x04c1_1db7 } else { r << 1 };
+                }
+                self.crcchksum = r;
+            } else {
+                let mut r = (self.crcchksum as u16) ^ u16::from(b) << 8;
+                for _ in 0..8 {
+                    r = if r & 0x8000 != 0 { r << 1 ^ 0x1021 } else { r << 1 };
+                }
+                self.crcchksum = u32::from(r);
+            }
+        }
+    }
+
+    /// What `CRCCHKSUM` reads: a CRC-32 bit-reversed and complemented once
+    /// the engine is not busy, anything else as it stands.
+    fn crc_readout(&self) -> u32 {
+        if self.crc32() {
+            if self.crc_busy() {
+                self.crcchksum
+            } else {
+                !self.crcchksum.reverse_bits()
+            }
+        } else {
+            self.crcchksum & 0xffff
+        }
+    }
+
+    /// A computation completed: `CRCZERO` says whether the checksum is zero.
+    fn crc_complete(&mut self) {
+        let zero = if self.crc32() {
+            !self.crcchksum.reverse_bits() == 0
+        } else {
+            self.crcchksum & 0xffff == 0
+        };
+        self.crcstatus = self.crcstatus & !CRCZERO | if zero { CRCZERO } else { 0 };
     }
 
     /// Channel `n`'s event action, if its event input is on.
@@ -316,7 +450,9 @@ impl State {
             return true;
         }
         let src = c.ctrla >> 8 & 0x7f;
-        let request = src != 0 && self.triggers.get(src as usize).copied().unwrap_or(false);
+        let request = src != 0
+            && (self.triggers.get(src as usize).copied().unwrap_or(false)
+                || self.tlatch >> src & 1 != 0);
         match self.evact(n) {
             // A peripheral request is served only with an event to go with it.
             Some(EVACT_TRIG | EVACT_CTRIG) => request && latched,
@@ -416,6 +552,9 @@ impl Dmac {
             let c = &mut s.ch[n];
             c.status = c.status & !PEND | BUSY;
             let out = (c.ctrla >> 20 & 3, (c.ctrla >> 24 & 0xf) + 1);
+            // The acknowledge: a latched request is taken.
+            let src = c.ctrla >> 8 & 0x7f;
+            s.tlatch &= !(1u128 << src);
             if matches!(s.evact(n), Some(EVACT_TRIG | EVACT_CTRIG)) {
                 s.ev_latch &= !(1 << n);
             }
@@ -469,8 +608,12 @@ impl Dmac {
                 Some(Step::Beat { src, dst, size }) => {
                     let mut buf = [0u8; 4];
                     let buf = &mut buf[..size as usize];
-                    let ok = ctx.bus_read(src, buf) && ctx.bus_write(dst, buf);
+                    let memory_crc = self.state.lock().crc_memory_mode(n).is_some();
+                    let ok = ctx.bus_read(src, buf) && (memory_crc || ctx.bus_write(dst, buf));
                     let mut s = self.state.lock();
+                    if ok && s.crc_channel() == Some(n) {
+                        s.crc_feed(buf);
+                    }
                     let c = &mut s.ch[n];
                     if !ok {
                         // §22.6.2.9: the channel is disabled, the count is
@@ -534,6 +677,9 @@ impl Dmac {
                 return false;
             }
             c.ongoing = Some(d);
+            if s.crc_memory_mode(n).is_some() && at == s.baseaddr.wrapping_add(16 * n as u32) {
+                s.crcchksum = d.dst;
+            }
             wrb
         };
         ctx.bus_write(wrb, &d.to_bytes());
@@ -550,7 +696,10 @@ impl Dmac {
             let Some(mut d) = c.ongoing else { return false };
             d.btctrl &= !VALID;
             let act = d.blockact();
-            if act & 1 != 0 {
+            // A monitored list's end says TCMPL or TERR by its compare.
+            let monitor_end = d.next == 0 && s.crc_memory_mode(n) == Some(CRCMODE_MON);
+            let c = &mut s.ch[n];
+            if act & 1 != 0 && !monitor_end {
                 c.flag |= TCMPL;
             }
             if n < EV_OUTPUTS.len()
@@ -569,10 +718,30 @@ impl Dmac {
                 }
             }
             s.ev_latch &= !(1 << n);
+            let crc_end = d.next == 0 && s.crc_channel() == Some(n);
+            let monitor = s.crc_memory_mode(n) == Some(CRCMODE_MON);
             let c = &mut s.ch[n];
             c.ongoing = None;
             if d.next == 0 {
                 c.ctrla &= !CH_ENABLE;
+            }
+            if crc_end {
+                s.crc_complete();
+            }
+            if crc_end && monitor {
+                // §22.6.3.10: compare at the end of the list.
+                let expect = if s.crc32() { CRC32_MAGIC } else { 0 };
+                let matched = s.crc_readout() == expect;
+                let c = &mut s.ch[n];
+                if matched {
+                    // Back to the first descriptor, for the next trigger.
+                    c.ctrla |= CH_ENABLE;
+                    c.flag |= TCMPL;
+                } else {
+                    c.flag |= TERR;
+                    c.status |= CH_CRCERR;
+                    s.crcstatus |= CRCERR;
+                }
             }
             (wrb, d)
         };
@@ -638,6 +807,7 @@ impl Dmac {
             4 => c.inten &= !v,
             5 => c.inten |= v & 7,
             6 => c.flag &= !v,
+            7 => c.status &= !(v & CH_CRCERR),
             _ => {}
         }
     }
@@ -666,8 +836,8 @@ impl Peripheral for Dmac {
                 0 => s.ctrl,
                 1 => s.crcctrl,
                 2 => s.crcdatain,
-                3 => s.crcchksum,
-                4 => s.crcstatus,
+                3 => s.crc_readout(),
+                4 => s.crcstatus & !CRCBUSY | u32::from(s.crc_busy()),
                 5 => s.dbgctrl,
                 6 => s.swtrig,
                 7 => s.prictrl0,
@@ -678,7 +848,13 @@ impl Peripheral for Dmac {
                         .find(|&n| s.ch[n].flag != 0)
                         .unwrap_or(s.intpend_id as usize);
                     let c = &s.ch[n];
-                    n as u32 | c.flag << 8 | (c.status & (FERR | BUSY | PEND)) << 12
+                    let st = c.status;
+                    n as u32
+                        | c.flag << 8
+                        | u32::from(st & CH_CRCERR != 0) << 12
+                        | u32::from(st & FERR != 0) << 13
+                        | u32::from(st & BUSY != 0) << 14
+                        | u32::from(st & PEND != 0) << 15
                 }
                 9 => s.intstatus(),
                 10 => (0..CHANNELS)
@@ -713,10 +889,37 @@ impl Peripheral for Dmac {
                             s.ctrl = merge(s.ctrl, v, m) & 0x0f02;
                         }
                     }
-                    1 => s.crcctrl = merge(s.crcctrl, v, m) & 0x3f0f,
-                    2 => s.crcdatain = merge(s.crcdatain, v, m),
-                    3 => s.crcchksum = merge(s.crcchksum, v, m),
-                    4 => s.crcstatus &= !(v & 3),
+                    1 => {
+                        let new = merge(s.crcctrl, v, m) & 0xff0f;
+                        // Enable-protected: with a source selected, only
+                        // deselecting it is taken.
+                        if s.crcsrc() == 0 || new >> 8 & 0x3f == 0 {
+                            if s.crcsrc() == 0 && new >> 8 & 0x3f != 0 {
+                                s.crcstatus &= !(CRCZERO | CRCERR | CRCBUSY);
+                            }
+                            s.crcctrl = new;
+                        }
+                    }
+                    2 => {
+                        s.crcdatain = merge(s.crcdatain, v, m);
+                        if s.crcsrc() == CRCSRC_IO {
+                            let n = 1usize << (s.crcctrl & 3).min(2);
+                            let bytes = s.crcdatain.to_le_bytes();
+                            s.crc_feed(&bytes[..n]);
+                            s.crcstatus |= CRCBUSY;
+                        }
+                    }
+                    3 => {
+                        if s.crcsrc() == 0 {
+                            s.crcchksum = merge(s.crcchksum, v, m);
+                        }
+                    }
+                    4 => {
+                        if s.crcsrc() == CRCSRC_IO && v & CRCBUSY != 0 && s.crcstatus & CRCBUSY != 0 {
+                            s.crcstatus &= !CRCBUSY;
+                            s.crc_complete();
+                        }
+                    }
                     5 => s.dbgctrl = v & 1,
                     6 => s.swtrig |= v & m,
                     7 => s.prictrl0 = merge(s.prictrl0, v, m),
@@ -729,6 +932,9 @@ impl Peripheral for Dmac {
                         }
                         let n = s.intpend_id as usize;
                         s.ch[n].flag &= !(v >> 8 & 7);
+                        if v >> 12 & 1 != 0 {
+                            s.ch[n].status &= !CH_CRCERR;
+                        }
                     }
                     13 => s.baseaddr = merge(s.baseaddr, v, m) & !0xf,
                     14 => s.wrbaddr = merge(s.wrbaddr, v, m) & !0xf,
@@ -808,6 +1014,9 @@ impl Peripheral for Dmac {
             let mut s = self.state.lock();
             let rose = level.is_high() && !s.triggers[line as usize];
             s.triggers[line as usize] = level.is_high();
+            if rose {
+                s.tlatch |= 1u128 << line;
+            }
             if rose && s.running {
                 // Taken by the loop that is running: mark the channels it
                 // triggers pending, so the loop sees them.
@@ -899,16 +1108,18 @@ impl Peripheral for Dmac {
         w.write_u64(s.tick)?;
         w.write_u32(s.ev_in)?;
         w.write_u32(s.ev_latch)?;
-        w.write_u32(s.sskip)
+        w.write_u32(s.sskip)?;
+        w.write_u64(s.tlatch as u64)?;
+        w.write_u64((s.tlatch >> 64) as u64)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         let mut s = State::fresh();
         s.ctrl = r.read_u32()? & 0x0f02;
-        s.crcctrl = r.read_u32()? & 0x3f0f;
+        s.crcctrl = r.read_u32()? & 0xff0f;
         s.crcdatain = r.read_u32()?;
         s.crcchksum = r.read_u32()?;
-        s.crcstatus = r.read_u32()? & 3;
+        s.crcstatus = r.read_u32()? & 7;
         s.dbgctrl = r.read_u32()? & 1;
         s.swtrig = r.read_u32()?;
         s.prictrl0 = r.read_u32()?;
@@ -943,6 +1154,9 @@ impl Peripheral for Dmac {
         s.ev_in = r.read_u32()? & 0xff;
         s.ev_latch = r.read_u32()? & 0xff;
         s.sskip = r.read_u32()? & 0xff;
+        let lo = u128::from(r.read_u64()?);
+        let hi = u128::from(r.read_u64()?);
+        s.tlatch = (lo | hi << 64) & ((1u128 << (MAX_TRIGGER + 1)) - 1);
         *self.state.lock() = s;
         Ok(())
     }
@@ -1138,6 +1352,123 @@ mod tests {
         d.poke(0x40, CH_ENABLE);
         event(&d, 0);
         assert_eq!(d.peek_n(0x4e, 1) & SUSP, 0);
+    }
+
+    /// Feed `data` through `CRCDATAIN` a byte at a time, clearing
+    /// `CRCBUSY` after each, and read the checksum.
+    fn crc_io(d: &Block<Dmac>, poly: u32, init: u32, data: &[u8]) -> u32 {
+        d.poke_n(0x02, 2, 0);
+        d.poke(0x08, init);
+        d.poke_n(0x02, 2, CRCSRC_IO << 8 | poly << 2);
+        for &b in data {
+            d.poke_n(0x04, 1, u32::from(b));
+            assert_eq!(d.peek_n(0x0c, 1) & CRCBUSY, CRCBUSY);
+            d.poke_n(0x0c, 1, CRCBUSY);
+        }
+        d.peek(0x08)
+    }
+
+    #[test]
+    fn the_io_interface_gives_the_standard_check_values() {
+        let (d, _) = dmac();
+        // The "123456789" check values: CRC-32 (IEEE), and CRC-CCITT from
+        // 0xFFFF and from zero.
+        assert_eq!(crc_io(&d, 1, 0xffff_ffff, b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc_io(&d, 0, 0xffff, b"123456789"), 0x29b1);
+        assert_eq!(crc_io(&d, 0, 0, b"123456789"), 0x31c3);
+    }
+
+    #[test]
+    fn a_crc32_reads_raw_while_busy_and_crczero_follows_completion() {
+        let (d, _) = dmac();
+        d.poke(0x08, 0xffff_ffff);
+        // CRC-32, words, from the I/O interface: "1234" in one write.
+        d.poke_n(0x02, 2, CRCSRC_IO << 8 | 1 << 2 | 2);
+        d.poke(0x04, u32::from_le_bytes(*b"1234"));
+        let raw = d.peek(0x08);
+        d.poke_n(0x0c, 1, CRCBUSY);
+        assert_eq!(d.peek(0x08), !raw.reverse_bits(), "reversed and complemented once done");
+        assert_eq!(d.peek(0x08), 0x9be3_e0a3, "CRC-32 of \"1234\"");
+        assert_eq!(d.peek_n(0x0c, 1) & CRCZERO, 0);
+        // Enable-protected: the checksum cannot be written with a source on.
+        d.poke(0x08, 0);
+        assert_eq!(d.peek(0x08), 0x9be3_e0a3);
+        // A CRC-16 over data followed by its own CRC, high byte first, is
+        // zero.
+        let mut msg = b"123456789".to_vec();
+        msg.extend_from_slice(&[0x29, 0xb1]);
+        assert_eq!(crc_io(&d, 0, 0xffff, &msg), 0);
+        assert_eq!(d.peek_n(0x0c, 1) & CRCZERO, CRCZERO);
+    }
+
+    #[test]
+    fn a_channel_feeds_the_crc_as_it_copies() {
+        let (d, space) = dmac();
+        put(&space, 0x2000_1000, b"123456789");
+        // Byte beats, both incrementing.
+        let btctrl = VALID | 1 << 10 | 1 << 11;
+        put(&space, BASE, &desc(btctrl, 9, 0x2000_1009, 0x2000_2009, 0));
+        d.poke(0x34, BASE);
+        d.poke(0x38, WRB);
+        d.poke(0x08, 0xffff_ffff);
+        d.poke_n(0x02, 2, 0x20 << 8 | 1 << 2); // channel 0, CRC-32
+        d.poke_n(0x00, 2, DMAENABLE);
+        d.poke(0x40, CH_ENABLE);
+        assert_eq!(d.peek_n(0x0c, 1) & CRCBUSY, CRCBUSY, "busy while the channel is on");
+        d.poke(0x10, 1);
+        assert_eq!(get(&space, 0x2000_2000, 9), b"123456789", "the data still moves");
+        assert_eq!(d.peek_n(0x0c, 1) & CRCBUSY, 0);
+        assert_eq!(d.peek(0x08), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn crcgen_reads_without_writing_from_chkinit() {
+        let (d, space) = dmac();
+        put(&space, 0x2000_1000, b"123456789");
+        put(&space, 0x2000_2000, &[0xaa; 9]);
+        let btctrl = VALID | 1 << 3 | 1 << 10;
+        // DSTADDR is CHKINIT.
+        put(&space, BASE, &desc(btctrl, 9, 0x2000_1009, 0xffff, 0));
+        d.poke(0x34, BASE);
+        d.poke(0x38, WRB);
+        d.poke_n(0x02, 2, CRCMODE_GEN << 14 | 0x20 << 8); // CRC-16
+        d.poke_n(0x00, 2, DMAENABLE);
+        d.poke(0x40, CH_ENABLE);
+        d.poke(0x10, 1);
+        assert_eq!(d.peek(0x08), 0x29b1);
+        assert_eq!(d.peek_n(0x4e, 1), TCMPL);
+        // CHKINIT (0xffff) is unmapped: a write there would have ended the
+        // block with TERR rather than TCMPL.
+    }
+
+    #[test]
+    fn crcmon_passes_a_good_block_and_flags_a_corrupt_one() {
+        let (d, space) = dmac();
+        // "123456789" and its CRC-32, low byte first: the magic number.
+        let mut data = b"123456789".to_vec();
+        data.extend_from_slice(&0xcbf4_3926u32.to_le_bytes());
+        put(&space, 0x2000_1000, &data);
+        let btctrl = VALID | 1 << 3 | 1 << 10;
+        put(&space, BASE, &desc(btctrl, 13, 0x2000_100d, 0xffff_ffff, 0));
+        d.poke(0x34, BASE);
+        d.poke(0x38, WRB);
+        d.poke_n(0x02, 2, CRCMODE_MON << 14 | 0x20 << 8 | 1 << 2);
+        d.poke_n(0x00, 2, DMAENABLE);
+        d.poke(0x40, CH_ENABLE);
+        d.poke(0x10, 1);
+        assert_eq!(d.peek_n(0x4e, 1), TCMPL, "a match");
+        assert_eq!(d.peek(0x40) & CH_ENABLE, CH_ENABLE, "and the channel stays on");
+        d.poke_n(0x4e, 1, TCMPL);
+        // Corrupt one byte: the next pass, from CHKINIT again, fails.
+        put(&space, 0x2000_1004, b"X");
+        d.poke(0x10, 1);
+        assert_eq!(d.peek_n(0x4e, 1), TERR);
+        assert_eq!(d.peek_n(0x4f, 1) & CH_CRCERR, CH_CRCERR);
+        assert_eq!(d.peek_n(0x0c, 1) & CRCERR, CRCERR);
+        assert_eq!(d.peek(0x40) & CH_ENABLE, 0);
+        assert_eq!(d.peek(0x20) >> 12 & 1, 1, "INTPEND.CRCERR");
+        d.poke_n(0x4f, 1, CH_CRCERR);
+        assert_eq!(d.peek_n(0x4f, 1) & CH_CRCERR, 0);
     }
 
     #[test]
