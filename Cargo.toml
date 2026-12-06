@@ -3834,6 +3834,8 @@ machine-stm32h747 = [
     "dev-gt911",
     # The OneKey Pro's eMMC, on SDMMC1.
     "dev-emmc",
+    # Stand-ins for its four THD89 secure elements, on I2C4.
+    "dev-thd89",
 ]
 
 # The STM32H757 board (machines/stm32h757.machine): the H747 board's part

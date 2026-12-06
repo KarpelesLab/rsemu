@@ -49,6 +49,11 @@
 #   partitions and a 4 MiB RPMB without its authentication. OneKey's
 #   bootloader mounts a FAT volume from it (`tests/stm32h747_board.rs`
 #   builds one).
+# * **Stand-ins for four THD89 secure elements** (`tmc.thd89`) on I2C4 at
+#   0x10-0x13, which I2C4 reaches as a transactional bus here: no host
+#   interface for the chip is public, so these answer only what OneKey's
+#   Pro bootloader was seen to ask -- the framing and `GET DATA` -- with
+#   `se-state` (default 0x00, on which that bootloader asks nothing more).
 # * **The dual-core controllers as the M7 sees them.** `st.rcc` with
 #   `cores = 2`: `RCC_GCR` (`BOOT_C1`/`BOOT_C2`, `WWxRSC`), the M4's gate bank
 #   `RCC_C2_*` at +0x190 — a peripheral either core allocates is clocked —
@@ -382,7 +387,7 @@ machine "stm32h757" {
   object i2c1 "st.i2c-v2" { clock = pclk1, link = "wired" }
   object i2c2 "st.i2c-v2" { clock = pclk1, link = "wired" }
   object i2c3 "st.i2c-v2" { clock = pclk1, link = "wired" }
-  object i2c4 "st.i2c-v2" { clock = pclk4, link = "wired" }
+  object i2c4 "st.i2c-v2" { clock = pclk4, link = "transactional", bus = "i2c4" }
 
   # SPI1-SPI6 (RM0433 §50), the H7's FIFO-and-TSIZE block. SPI1-3 have
   # 16-byte FIFOs and frames to 32 bits, SPI4-6 8-byte FIFOs and frames to 16
@@ -500,6 +505,16 @@ machine "stm32h757" {
     drive       = "emmc"
     sector-mode = true
   }
+
+  # Stand-ins for the OneKey Pro's four THD89 secure elements, on I2C4 at
+  # 0x10-0x13, where its bootloader addresses them (`tmc.thd89`: black box,
+  # its framing and GET DATA only). `se-state` is the byte GET DATA answers;
+  # 0x00 takes the bootloader on to its USB interface.
+  param se-state = 0x00
+  object se1 "tmc.thd89" { bus = "i2c4", address = 0x10, state = se-state }
+  object se2 "tmc.thd89" { bus = "i2c4", address = 0x11, state = se-state }
+  object se3 "tmc.thd89" { bus = "i2c4", address = 0x12, state = se-state }
+  object se4 "tmc.thd89" { bus = "i2c4", address = 0x13, state = se-state }
 
   param touch-address = 0x5d
   object touch "goodix.gt911" {

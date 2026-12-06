@@ -16,10 +16,10 @@
 //!   bootloader image (the `.signed.bin`, linked at 0x08020000), that image
 //!   runs without a fault through its display restart — the DSI Host and the
 //!   LTDC the boot stub started, stopped and started again — its GT911
-//!   set-up, its eMMC's identification and bus switch, and the mount of a
-//!   FAT volume on it, to its secure element on SPI2, which has no model; its
-//!   fatal-error screen then takes a tap through the GT911 and restarts the
-//!   device. The image is not in the repository and is run as a black box.
+//!   set-up, its eMMC's identification and bus switch, the mount of a FAT
+//!   volume on it and its four secure elements' state, to its USB
+//!   interface. The image is not in the repository and is run as a black
+//!   box.
 //!
 //! Every address and bit is `stm32h747xx.h`'s (cmsis-device-h7, Apache-2.0),
 //! checked against RM0399 Rev 5; the H757's are `stm32h757xx.h`'s. The
@@ -585,7 +585,7 @@ fn mbr_fat16_image(bytes: usize) -> Vec<u8> {
 }
 
 #[test]
-fn the_onekey_pro_bootloader_mounts_its_emmc_and_restarts_on_a_tap() {
+fn the_onekey_pro_bootloader_reaches_its_usb_interface() {
     let Ok(path) = std::env::var("RSEMU_ONEKEY_PRO_BOOTLOADER") else {
         eprintln!("RSEMU_ONEKEY_PRO_BOOTLOADER is not set; skipped");
         return;
@@ -670,11 +670,12 @@ fn the_onekey_pro_bootloader_mounts_its_emmc_and_restarts_on_a_tap() {
     assert_eq!(ext[183], 6, "BUS_WIDTH: 8 bits, DDR");
     assert_eq!(ext[185], 1, "HS_TIMING: high speed");
 
-    // With the FAT volume, `emmc_fs_mount` succeeds and the bootloader goes
-    // on to its secure element on SPI2 — which has no model — and stops at
-    // its fatal-error screen, which polls the touch controller. (Over a
-    // blank user area it stops at the mount instead, and SPI2 stays off.)
-    for _ in 0..200 {
+    // With the FAT volume, `emmc_fs_mount` succeeds (over a blank user area
+    // the bootloader stops there). Then its four secure elements on I2C4,
+    // each asked for its state by GET DATA and answering 0x00, and it goes
+    // on to its USB interface: OTG1 forced into device mode and held
+    // soft-disconnected, with no fault, no lock-up and no fatal-error screen.
+    for _ in 0..400 {
         m.run_for(GlobalTime::from_nanos(5_000_000))
             .expect("it runs");
         assert!(!cpu.is_locked_up(), "locked up at {:#010x}", cpu.pc());
@@ -682,29 +683,24 @@ fn the_onekey_pro_bootloader_mounts_its_emmc_and_restarts_on_a_tap() {
     assert_eq!(
         peek(&m, 0x4000_3800).map(|c| c & 1),
         Some(1),
-        "SPI2_CR1.SPE: the secure element's bus is up"
+        "SPI2_CR1.SPE: past the mount"
+    );
+    let gusbcfg = peek(&m, 0x4004_000c).expect("OTG1 GUSBCFG");
+    assert_ne!(gusbcfg & (1 << 30), 0, "OTG1 GUSBCFG.FDMOD: a USB device");
+    assert_eq!(
+        peek(&m, 0x4004_0804).map(|d| d & 0x2),
+        Some(0x2),
+        "OTG1 DCTL.SDIS"
     );
     assert_eq!(cpu.bus_faults().0, 0, "no bus fault");
     assert_eq!(
         peek(&m, 0x5802_44d0).map(|r| r & (1 << 24)),
         Some(0),
-        "no software reset yet"
+        "no software reset: no fatal error"
     );
-
-    // A tap reaches the bootloader through the GT911 — it reads the report
-    // and clears the buffer status — and on that screen a tap restarts the
-    // device: RCC_RSR.SFT1RSTF.
-    touch.press(240, 400);
-    m.run_for(GlobalTime::from_nanos(100_000_000))
-        .expect("it runs");
-    assert_eq!(touch.register(0x814e) & 0x80, 0, "the host read the report");
-    touch.release();
-    m.run_for(GlobalTime::from_nanos(300_000_000))
-        .expect("it runs");
-    assert_ne!(
-        peek(&m, 0x5802_44d0).map(|r| r & (1 << 24)),
-        Some(0),
-        "SFT1RSTF: the tap restarted it"
+    assert!(
+        (0x0802_0400..0x0806_0000).contains(&cpu.pc()),
+        "in the bootloader: {:#010x}",
+        cpu.pc()
     );
-    assert!(!cpu.is_locked_up());
 }
