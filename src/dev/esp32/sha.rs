@@ -254,7 +254,7 @@ const SHA512_IV: [u64; 8] = [
 ];
 
 /// SHA-1's compression, FIPS 180-4 §6.1.2.
-fn sha1_compress(h: &mut [u32; 5], block: &[u8]) {
+pub(super) fn sha1_compress(h: &mut [u32; 5], block: &[u8]) {
     let mut w = [0u32; 80];
     for (t, c) in block.as_chunks::<4>().0.iter().take(16).enumerate() {
         w[t] = u32::from_be_bytes(*c);
@@ -300,7 +300,7 @@ const K256: [u32; 64] = [
 ];
 
 /// SHA-256's compression, FIPS 180-4 §6.2.2.
-fn sha256_compress(h: &mut [u32; 8], block: &[u8]) {
+pub(super) fn sha256_compress(h: &mut [u32; 8], block: &[u8]) {
     let mut w = [0u32; 64];
     for (t, c) in block.as_chunks::<4>().0.iter().take(16).enumerate() {
         w[t] = u32::from_be_bytes(*c);
@@ -418,7 +418,7 @@ const K512: [u64; 80] = [
 ];
 
 /// SHA-512's compression, FIPS 180-4 §6.4.2.
-fn sha512_compress(h: &mut [u64; 8], block: &[u8]) {
+pub(super) fn sha512_compress(h: &mut [u64; 8], block: &[u8]) {
     let mut w = [0u64; 80];
     for (t, c) in block.as_chunks::<8>().0.iter().take(16).enumerate() {
         w[t] = u64::from_be_bytes(*c);
@@ -663,7 +663,9 @@ impl Block for Regs {
             Chip::Esp32 => {
                 if offset < ESP32_SHA1_START {
                     s.words[i] = merge(s.words[i], value, mask);
-                } else if go {
+                } else if go && offset < ESP32_SHA1_START + 0x10 * ESP32_ALGS.len() as u32 {
+                    // Four control groups; past them (BUSY and the rest) a
+                    // write does nothing.
                     s.esp32_control(offset);
                 }
             }
@@ -1066,6 +1068,15 @@ mod tests {
         sha.regs.write(S3_DMA_START, 1, !0);
         assert!(!irq.high());
         assert_eq!(sha.peek(S3_H), 0);
+    }
+
+    #[test]
+    fn esp32_writes_past_the_control_groups_do_nothing() {
+        let sha = Sha::for_chip(Chip::Esp32);
+        for off in (0xc0..0x100).step_by(4) {
+            sha.regs.write(off, 1, !0);
+        }
+        assert_eq!(sha.peek(0xc0), 0);
     }
 
     #[test]

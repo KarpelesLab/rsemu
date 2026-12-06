@@ -20,13 +20,20 @@
 //!
 //! * **command** (`USR_COMMAND`): `USR_COMMAND_BITLEN + 1` bits of
 //!   `USR_COMMAND_VALUE`, low byte first — the order in which the value's
-//!   bytes leave the controller;
+//!   bytes leave the controller — in whole bytes: a command phase shorter
+//!   than a byte is a delay ESP-IDF's PSRAM driver inserts at 80 MHz ("this
+//!   two bits is used to delay 2 clock cycle", `esp_psram_impl_quad.c`),
+//!   which a model with no clock skew does without;
 //! * **address** (`USR_ADDR`): `USR_ADDR_BITLEN + 1` bits of `SPI_ADDR`,
 //!   most significant first. On the ESP32 the register holds the address
 //!   MSB-aligned (the low bits of a short address are unused); on the S3 it
 //!   is the value itself;
 //! * **dummy** (`USR_DUMMY`): `USR_DUMMY_CYCLELEN + 1` cycles, clocked as
-//!   zero bytes, rounded up to whole bytes;
+//!   zero bytes, rounded *down* to whole bytes: the cycles past a whole byte
+//!   are the input-delay compensation ESP-IDF adds at speed (`extra_dummy`,
+//!   from `hal/spi_flash_hal.c`'s `get_dummy_n`), which on silicon absorbs
+//!   the pads' delay and in a model without that delay would shift every
+//!   byte read by a bit;
 //! * **write data** (`USR_MOSI`): the MOSI bit length, from `W0` upward (or
 //!   `W8` with `USR_MOSI_HIGHPART`), byte 0 of `W0` first — or, on the
 //!   ESP32 with an out-link started, from SPI DMA;
@@ -539,7 +546,7 @@ impl Shared {
         if user & (1 << 31) != 0 {
             let bits = ((user2 >> 28) & 0xf) + 1;
             let value = user2 & 0xffff;
-            for i in 0..bits.div_ceil(8) {
+            for i in 0..bits / 8 {
                 tx.push((value >> (8 * i)) as u8);
             }
         }
@@ -562,7 +569,7 @@ impl Shared {
         }
         if user & (1 << 29) != 0 {
             let cycles = (user1 & m.dummy_mask) + 1;
-            tx.extend(core::iter::repeat_n(0u8, cycles.div_ceil(8) as usize));
+            tx.extend(core::iter::repeat_n(0u8, (cycles / 8) as usize));
         }
         let duplex = user & 1 != 0;
         let mosi_bits = if user & (1 << 27) != 0 {

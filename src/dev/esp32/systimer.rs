@@ -11,7 +11,9 @@
 //! * Three comparators. `TARGETn_CONF.TIMER_UNIT_SEL` picks the unit;
 //!   `COMPn_LOAD` makes the configuration effective — in target mode the
 //!   alarm value is `TARGETn_HI/LO`, in period mode (`PERIOD_MODE`) it is
-//!   the count at the load plus `PERIOD`, and every period after. With
+//!   the count at the load plus `PERIOD`, and every period after; a loaded
+//!   comparator switched to period mode counts its period from the switch,
+//!   the order ESP-IDF programs them in. With
 //!   `TARGETn_WORK_EN` a comparator whose unit reaches (or has passed) its
 //!   alarm value sets its `INT_RAW` bit; a period comparator re-arms one
 //!   period on. `REAL_TARGETn_LO/HI` read the effective value.
@@ -319,6 +321,20 @@ impl Block for Regs {
                 o @ COMP_LOAD..=0x58 => {
                     if v & 1 != 0 {
                         s.load_comp(((o - COMP_LOAD) / 4) as usize, now);
+                    }
+                }
+                o @ TARGET_CONF..=0x3c => {
+                    // ESP-IDF loads a comparator and only then switches it
+                    // to period mode (`systimer_hal_set_alarm_period`, then
+                    // `systimer_hal_select_alarm_mode`): a loaded
+                    // comparator turned periodic counts its period from
+                    // there.
+                    let c = ((o - TARGET_CONF) / 4) as usize;
+                    let was = s.reg(o);
+                    let n = merge(was, value, mask);
+                    s.set(o, n);
+                    if was & PERIOD_MODE == 0 && n & PERIOD_MODE != 0 && s.comps[c].loaded {
+                        s.load_comp(c, now);
                     }
                 }
                 INT_ENA => s.ints.ena = merge(s.ints.ena, value, mask) & 7,

@@ -25,6 +25,9 @@
 //!   cache content to write back — `esp32.cache` reads the arrays directly.
 //!   The cache's enable and mode bits are stored; the cache model maps
 //!   through its MMU whether or not they are set, and in normal mode only.
+//!   `DPORT_PRO_DCACHE_DBUG0` and `DPORT_APP_DCACHE_DBUG0` (`0x3f0`, `0x418`)
+//!   read `CACHE_STATE` (bits 18:7) as 1, idle, which ESP-IDF waits for
+//!   before it disables a cache: this cache is never busy.
 //! * Everything else — clock and reset enables, the MPU and PID tables,
 //!   memory power-down — is **stored** with the reset values
 //!   `soc/dport_reg.h` gives, and changes nothing.
@@ -67,6 +70,10 @@ const PRO_CACHE_CTRL: u32 = 0x040;
 const APP_CACHE_CTRL: u32 = 0x058;
 const CACHE_FLUSH_ENA: u32 = 1 << 4;
 const CACHE_FLUSH_DONE: u32 = 1 << 5;
+const PRO_DCACHE_DBUG0: u32 = 0x3f0;
+const APP_DCACHE_DBUG0: u32 = 0x418;
+/// `CACHE_STATE` = 1, idle.
+const CACHE_IDLE: u32 = 1 << 7;
 /// `DPORT_CPU_INTR_FROM_CPU_0_REG`.
 pub const FROM_CPU_0: u32 = 0x0dc;
 /// The interrupt source `FROM_CPU_0` raises (TRM Table 8.3-1).
@@ -179,6 +186,9 @@ impl Block for Regs {
                 } else {
                     v & !CACHE_FLUSH_DONE
                 }
+            }
+            PRO_DCACHE_DBUG0 | APP_DCACHE_DBUG0 => {
+                (self.words.lock()[(offset / 4) as usize] & !(0xfff << 7)) | CACHE_IDLE
             }
             o => self.words.lock()[(o / 4) as usize],
         }

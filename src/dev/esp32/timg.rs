@@ -40,7 +40,13 @@
 //! `RTCCALICFG.RTC_CALI_START` counts `RTC_CALI_MAX` cycles of the slow clock
 //! in crystal cycles, as ESP-IDF's clock calibration expects: the result is
 //! ready at once in `RTCCALICFG1.RTC_CALI_VALUE`, computed from the board's
-//! `xtal-hz` and `slow-hz` — exact arithmetic, not a measurement.
+//! `xtal-hz` and the clock `RTC_CALI_CLK_SEL` (bits 14:13) picks — 0 the RTC
+//! slow clock (`slow-hz`), 1 the fast RC oscillator over 256 (8.5 MHz on the
+//! ESP32, 17.5 MHz on the S3: ESP-IDF's `SOC_CLK_RC_FAST_FREQ_APPROX`, which
+//! its crystal estimate divides by), 2 the 32.768 kHz crystal — exact
+//! arithmetic, not a measurement. With `RTC_CALI_START_CYCLING` (bit 12; set
+//! out of reset on the S3) the calibration runs continuously, so `RDY`
+//! reads set.
 //!
 //! # Time
 //!
@@ -98,6 +104,7 @@ const ALARM_EN: u32 = 1 << 10;
 const LEVEL_INT_EN: u32 = 1 << 11;
 const CALI_START: u32 = 1 << 31;
 const CALI_RDY: u32 = 1 << 15;
+const CALI_START_CYCLING: u32 = 1 << 12;
 
 /// `INT_RAW` bits.
 const INT_T0: u32 = 1 << 0;
@@ -447,6 +454,11 @@ impl Block for Regs {
             o if o == clr => 0,
             UPDATE | LOAD | WDTFEED => 0,
             o if o == TIMER_STRIDE + UPDATE || o == TIMER_STRIDE + LOAD => 0,
+            // A cycling calibration (`RTC_CALI_START_CYCLING`, bit 12) has
+            // always just finished a round.
+            RTCCALICFG if s.reg(RTCCALICFG) & CALI_START_CYCLING != 0 => {
+                s.reg(RTCCALICFG) | CALI_RDY
+            }
             o => s.reg(o),
         }
     }
@@ -516,7 +528,19 @@ impl Block for Regs {
                     let mut stored = v & !CALI_RDY;
                     if v & CALI_START != 0 {
                         let cycles = u64::from((v >> 16) & 0x7fff);
-                        let xtal = cycles * sh.xtal_hz / sh.slow_hz.max(1);
+                        // The calibrated clock as a ratio num/den hertz.
+                        let (num, den) = match (v >> 13) & 3 {
+                            1 => (
+                                match sh.chip {
+                                    Chip::Esp32 => 8_500_000,
+                                    Chip::Esp32S3 => 17_500_000,
+                                },
+                                256,
+                            ),
+                            2 => (32_768, 1),
+                            _ => (sh.slow_hz.max(1), 1),
+                        };
+                        let xtal = cycles * sh.xtal_hz * den / num;
                         s.set(RTCCALICFG1, ((xtal as u32) & 0x01ff_ffff) << 7);
                         stored |= CALI_RDY;
                     }
@@ -906,6 +930,13 @@ mod tests {
         assert_eq!(
             u64::from(t.peek(RTCCALICFG1) >> 7),
             1024 * 40_000_000 / 150_000
+        );
+        // The fast RC oscillator over 256, which ESP-IDF's crystal estimate
+        // counts: 40 MHz / (8.5 MHz / 256).
+        w(&t, RTCCALICFG, CALI_START | (100 << 16) | (1 << 13));
+        assert_eq!(
+            u64::from(t.peek(RTCCALICFG1) >> 7),
+            100 * 40_000_000 * 256 / 8_500_000
         );
     }
 
