@@ -389,6 +389,10 @@ pub mod gt911;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-cst3xx")))]
 pub mod cst3xx;
 
+#[cfg(feature = "dev-thd89")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-thd89")))]
+pub mod thd89;
+
 #[cfg(feature = "dev-dsi-panel")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-dsi-panel")))]
 pub mod dsipanel;

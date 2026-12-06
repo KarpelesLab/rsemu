@@ -242,6 +242,7 @@ full = [
     "dev-ft6x06",
     "dev-gt911",
     "dev-cst3xx",
+    "dev-thd89",
     "dev-dsi-panel",
     "dev-camera",
     "camera-png",
@@ -1911,6 +1912,17 @@ dev-gt911 = ["bus-i2c"]
 # consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies
 # beyond the I2C bus.
 dev-cst3xx = ["bus-i2c"]
+
+# A black-box stand-in for a TMC THD89 secure element (src/dev/thd89.rs),
+# `tmc.thd89`, as OneKey's Pro bootloader talks to it over I2C: no host
+# interface or applet protocol for the chip is public, so this is the
+# framing that bootloader's traffic shows (a length, an APDU, an XOR check,
+# each way) and its GET DATA, answered with a configurable state byte; every
+# other command is "instruction not supported". The ECDH session, keys and
+# MACed exchanges that come later are not modelled. Run, never read: the
+# firmware is GPL. `no_std + alloc`, no `unsafe`, no dependencies beyond the
+# I2C bus.
+dev-thd89 = ["bus-i2c"]
 
 # MIPI DSI panel controllers (src/dev/dsipanel.rs): the Orise OTM8009A
 # (`orise.otm8009a`) and the Novatek NT35510 (`novatek.nt35510`), the 480x800
