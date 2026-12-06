@@ -950,6 +950,25 @@ pub enum Variant {
     /// resets with `SDIS` set, as the later STM32 cores' does, where the
     /// F2/F4's resets to zero.
     Bcm2835,
+    /// The ESP32-S3's USB OTG (at `0x6008_0000`, S3 TRM v1.8 chapter 32,
+    /// "USB On-The-Go"): the same Synopsys core synthesised full-speed with
+    /// an internal PHY, which ESP-IDF's TinyUSB device stack drives. It
+    /// differs from [`Variant::F4`] in what the part reports:
+    ///
+    /// * `GSNPSID` is `0x4f54_400a`, core release 4.00a, and `GHWCFG1` to
+    ///   `GHWCFG4` are [`ESP32S3_GHWCFG`] — each assembled from the field
+    ///   defaults ESP-IDF's register description for the part gives
+    ///   (`soc/esp32s3/register/soc/usb_reg.h`, Apache-2.0). TinyUSB checks
+    ///   the ID before it touches the core.
+    /// * The counts default to the part's: 8 host channels, 7 device
+    ///   endpoints (`EP0` and six more), 256 words of FIFO RAM.
+    ///
+    /// The core's internal DMA (`GHWCFG2.OTGARCH` 2) is not modelled:
+    /// `GAHBCFG.DMAEN` does not store, and the FIFO windows carry the data,
+    /// as in TinyUSB's slave mode. The pads and the V<sub>BUS</sub> sense are
+    /// the S3's `USB_WRAP` block, outside this core: B-session is valid, as
+    /// on [`Variant::F4`].
+    Esp32s3,
 }
 
 /// `GSNPSID` on [`Variant::Bcm2835`]: the "OT" signature and core release
@@ -974,6 +993,24 @@ pub const BCM2835_GSNPSID: u32 = 0x4f54_280a;
 ///   `AHBFREQ`.
 pub const BCM2835_GHWCFG: [u32; 4] = [0x0000_0000, 0x228d_dd50, 0x0ff0_00e8, 0x1ff0_0020];
 
+/// `GSNPSID` on [`Variant::Esp32s3`]: the "OT" signature and core release
+/// 4.00a (`USB_SYNOPSYSID`'s default, 1330921482).
+pub const ESP32S3_GSNPSID: u32 = 0x4f54_400a;
+
+/// `GHWCFG1` to `GHWCFG4` on [`Variant::Esp32s3`], from ESP-IDF's field
+/// defaults:
+///
+/// * `GHWCFG1` 0: every device endpoint bidirectional.
+/// * `GHWCFG2` `0x224d_d930`: `OTGMODE` 0, `OTGARCH` 2, `SINGPNT`,
+///   `FSPHYTYPE` 1, `NUMDEVEPS` 6, `NUMHSTCHNL` 7, periodic support,
+///   dynamic FIFO sizing, request-queue depths 1 and 2, token-queue depth 8.
+/// * `GHWCFG3` `0x0100_04b5`: `DFIFODEPTH` 256 words, `OPTFEATURE`, `OTGEN`,
+///   packet-size width 3 and transfer-size width 5.
+/// * `GHWCFG4` `0xd3f0_a030`: descriptor DMA, five IN endpoints (`INEPS` 4),
+///   dedicated FIFOs, every session filter, a 2-wide PHY data width,
+///   enhanced LPM, `AHBFREQ` and partial power-down.
+pub const ESP32S3_GHWCFG: [u32; 4] = [0x0000_0000, 0x224d_d930, 0x0100_04b5, 0xd3f0_a030];
+
 impl Variant {
     /// The variant a machine description names, or `None`.
     #[must_use]
@@ -984,6 +1021,7 @@ impl Variant {
             "h7" => Some(Variant::H7),
             "u5" => Some(Variant::U5),
             "bcm2835" => Some(Variant::Bcm2835),
+            "esp32s3" => Some(Variant::Esp32s3),
             _ => None,
         }
     }
@@ -1591,7 +1629,7 @@ impl Dwc2 {
     /// power-down" (RM0351 §47.15.15).
     fn phy_powered(&self, state: &State) -> bool {
         match self.variant {
-            Variant::F4 | Variant::Bcm2835 => true,
+            Variant::F4 | Variant::Bcm2835 | Variant::Esp32s3 => true,
             Variant::L4 | Variant::H7 | Variant::U5 => state.gccfg & CCFG_L4_PWRDWN != 0,
         }
     }
@@ -1605,7 +1643,7 @@ impl Dwc2 {
     /// for the quotations and for what is assumed about the cable.
     fn b_session_valid(&self, state: &State) -> bool {
         match self.variant {
-            Variant::F4 | Variant::Bcm2835 => true,
+            Variant::F4 | Variant::Bcm2835 | Variant::Esp32s3 => true,
             Variant::L4 | Variant::H7 | Variant::U5 => {
                 if state.gotgctl & OTGCTL_BVALOEN != 0 {
                     state.gotgctl & OTGCTL_BVALOVAL != 0
@@ -2465,6 +2503,10 @@ impl Dwc2 {
             GHWCFG1..=GHWCFG4 if self.variant == Variant::Bcm2835 => {
                 BCM2835_GHWCFG[((offset - GHWCFG1) / 4) as usize]
             }
+            GSNPSID if self.variant == Variant::Esp32s3 => ESP32S3_GSNPSID,
+            GHWCFG1..=GHWCFG4 if self.variant == Variant::Esp32s3 => {
+                ESP32S3_GHWCFG[((offset - GHWCFG1) / 4) as usize]
+            }
             HPTXFSIZ => state.hptxfsiz,
             HCFG => {
                 let mut value = state.hcfg & HCFG_FSLSPCS_MASK;
@@ -2654,7 +2696,7 @@ impl Dwc2 {
             GRXFSIZ => state.grxfsiz = value & FIFO_DEPTH_MASK,
             GNPTXFSIZ => state.gnptxfsiz = value,
             GCCFG => match self.variant {
-                Variant::F4 | Variant::Bcm2835 => state.gccfg = value,
+                Variant::F4 | Variant::Bcm2835 | Variant::Esp32s3 => state.gccfg = value,
                 Variant::L4 | Variant::H7 | Variant::U5 => {
                     state.gccfg = value & CCFG_L4_WRITABLE;
                     // `PWRDWN` and `VBDEN` both decide whether the device half
@@ -2720,7 +2762,7 @@ impl Dwc2 {
     /// `GOTGCTL`'s writable bits on this variant.
     fn otgctl_writable(&self) -> u32 {
         match self.variant {
-            Variant::F4 | Variant::Bcm2835 => OTGCTL_WRITABLE,
+            Variant::F4 | Variant::Bcm2835 | Variant::Esp32s3 => OTGCTL_WRITABLE,
             Variant::L4 | Variant::H7 | Variant::U5 => OTGCTL_WRITABLE_L4,
         }
     }
@@ -2728,7 +2770,7 @@ impl Dwc2 {
     /// `GAHBCFG`'s writable bits on this variant.
     fn ahbcfg_writable(&self) -> u32 {
         match self.variant {
-            Variant::F4 | Variant::L4 | Variant::U5 => AHBCFG_WRITABLE,
+            Variant::F4 | Variant::L4 | Variant::U5 | Variant::Esp32s3 => AHBCFG_WRITABLE,
             Variant::H7 | Variant::Bcm2835 => AHBCFG_WRITABLE | AHBCFG_DMAEN,
         }
     }
@@ -2736,7 +2778,7 @@ impl Dwc2 {
     /// `GUSBCFG`'s writable bits on this variant.
     fn usbcfg_writable(&self) -> u32 {
         match self.variant {
-            Variant::F4 | Variant::L4 | Variant::U5 => USBCFG_WRITABLE,
+            Variant::F4 | Variant::L4 | Variant::U5 | Variant::Esp32s3 => USBCFG_WRITABLE,
             Variant::H7 | Variant::Bcm2835 => USBCFG_WRITABLE_H7,
         }
     }
@@ -2747,7 +2789,7 @@ impl Dwc2 {
     /// condition.
     fn after_session_write(&self) -> After {
         match self.variant {
-            Variant::F4 | Variant::Bcm2835 => After::Nothing,
+            Variant::F4 | Variant::Bcm2835 | Variant::Esp32s3 => After::Nothing,
             Variant::L4 | Variant::H7 | Variant::U5 => After::Gadget,
         }
     }
@@ -3101,7 +3143,7 @@ impl Dwc2Controller {
                 at: String::from(CLASS_NAME),
                 message: alloc::format!(
                     "`variant` is whose instance of the core this is, so it is `f4`, `l4`, \
-                     `h7`, `u5` or `bcm2835`, not `{name}`"
+                     `h7`, `u5`, `bcm2835` or `esp32s3`, not `{name}`"
                 ),
             });
         };
@@ -3116,6 +3158,9 @@ impl Dwc2Controller {
             // The BCM2835's: 8 channels, 8 endpoints, 4080 words
             // ([`BCM2835_GHWCFG`]). `GUID` is the board's to say.
             Variant::Bcm2835 => (8, 8, 4080, 0),
+            // The S3's: 8 channels, 7 endpoints, 256 words
+            // ([`ESP32S3_GHWCFG`]).
+            Variant::Esp32s3 => (8, 7, 256, 0),
         };
         let channels = r.or_range("channels", channels, 1..=MAX_CHANNELS as u64)?;
         let endpoints = r.or_range("endpoints", endpoints, 1..=MAX_ENDPOINTS as u64)?;
@@ -3462,8 +3507,8 @@ static DWC2_PROPERTIES: &[PropertySpec] = &[
         kind: ValueKind::Str,
         required: false,
         summary: "whose instance of the core: `f4` (default, RM0090), `l4` (RM0351), `h7` \
-                  (RM0433 §57, the OTG_HS core), `u5` (RM0456 §72) or `bcm2835` (the \
-                  Raspberry Pi's, with buffer DMA)",
+                  (RM0433 §57, the OTG_HS core), `u5` (RM0456 §72), `bcm2835` (the \
+                  Raspberry Pi's, with buffer DMA) or `esp32s3` (the ESP32-S3's USB OTG)",
     },
 ];
 
@@ -3525,7 +3570,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("speed", ValueKind::Str).values(&["full", "high"]))
         .prop(PropSchema::new("cid", ValueKind::Uint).range(0, u64::from(u32::MAX)))
         .prop(
-            PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "h7", "u5", "bcm2835"]),
+            PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "h7", "u5", "bcm2835", "esp32s3"]),
         )
         .port(pin::IRQ, PortDir::Out)
         .port(gate::ENABLE_PIN, PortDir::In)
