@@ -1107,3 +1107,426 @@ fn a_snapshot_with_a_wakeup_prescaler_past_its_division_is_refused() {
     let e = try_load(&rebuilt(&payload)).expect_err("a phase outside the division");
     assert!(format!("{e}").contains("wakeup prescaler"), "{e}");
 }
+
+// ---------------------------------------------------------------------------
+// `variant = "u5"` (RM0456 §63)
+// ---------------------------------------------------------------------------
+
+mod u5_block {
+    use super::*;
+    use crate::dev::stm32::rtc::u5::{
+        ALRABINR, ALRMAR, ALRMASSR, ALRMSSR_SSCLR, CALR, CR, CR_ALRAFCLR, CR_SSRUIE, DR, ICSR,
+        MISR, PRER, PRIVCFGR, SCR, SECCFGR, SHIFTR, SMISR, SR, SSR, TR, TSSSR, WPR, WUTR,
+    };
+
+    /// `SECCFGR.SEC` / `PRIVCFGR.PRIV`.
+    const GLOBAL: u32 = 1 << 15;
+
+    fn u5(tzen: bool) -> Rtc {
+        Rtc::build(Calendar::default(), Variant::U5, tzen)
+    }
+
+    fn rd(rtc: &Rtc, offset: u64, attrs: MemAttrs) -> u32 {
+        let mut buf = [0u8; 4];
+        rtc.regs.read(offset, &mut buf, attrs).expect("a word read");
+        u32::from_le_bytes(buf)
+    }
+
+    fn wr(rtc: &Rtc, offset: u64, value: u32, attrs: MemAttrs) {
+        rtc.regs
+            .write(offset, &value.to_le_bytes(), attrs)
+            .expect("a word write");
+    }
+
+    fn secure() -> MemAttrs {
+        MemAttrs::DEFAULT.with_secure(true).with_privileged(true)
+    }
+
+    fn non_secure() -> MemAttrs {
+        MemAttrs::DEFAULT.with_secure(false).with_privileged(true)
+    }
+
+    fn unprivileged() -> MemAttrs {
+        MemAttrs::DEFAULT.with_secure(true).with_privileged(false)
+    }
+
+    /// An ordinary access; with TZEN clear the block takes it as Secure.
+    const S: MemAttrs = MemAttrs::DEFAULT;
+
+    /// `SSR` as a driver reads it: then `DR`, which releases the shadow
+    /// registers the `SSR` read locked (§63.3.12).
+    fn ss(rtc: &Rtc) -> u32 {
+        let value = rd(rtc, SSR, S);
+        rd(rtc, DR, S);
+        value
+    }
+
+    fn unlock_u5(rtc: &Rtc, attrs: MemAttrs) {
+        wr(rtc, WPR, WPR_KEY1, attrs);
+        wr(rtc, WPR, WPR_KEY2, attrs);
+    }
+
+    /// Unlock, enter initialisation mode, program `BIN`/`BCDU` as `mode`,
+    /// set the calendar, leave.
+    fn init_u5(rtc: &Rtc, tr: u32, dr: u32, mode: u32, attrs: MemAttrs) {
+        unlock_u5(rtc, attrs);
+        wr(rtc, ICSR, ISR_INIT, attrs);
+        tick(rtc, SYNC_CYCLES);
+        assert_ne!(rd(rtc, ICSR, attrs) & ISR_INITF, 0, "INITF two cycles on");
+        wr(rtc, ICSR, ISR_INIT | mode, attrs);
+        wr(rtc, TR, tr, attrs);
+        wr(rtc, DR, dr, attrs);
+        wr(rtc, ICSR, mode, attrs);
+        assert_eq!(rd(rtc, ICSR, attrs) & (ISR_INIT | ISR_INITF), 0);
+        assert_eq!(rd(rtc, ICSR, attrs) & 0x1f00, mode);
+    }
+
+    #[test]
+    fn the_registers_are_at_the_u5_offsets() {
+        let rtc = u5(false);
+        assert_eq!(rd(&rtc, PRER, S), PRER_RESET, "PRER at 0x10");
+        assert_eq!(rd(&rtc, WUTR, S), WUTR_RESET, "WUTR at 0x14");
+        assert_eq!(rd(&rtc, DR, S), 0x2101, "DR at 0x04");
+        assert_eq!(rd(&rtc, ICSR, S) & 0x7f, 0x24, "WUTWF and RSF in ICSR");
+        assert_eq!(rd(&rtc, SR, S), 0);
+        // No backup registers: those are TAMP's.
+        assert_eq!(rd(&rtc, 0x90, S), 0);
+        assert_eq!(rtc.region.len(), REGISTER_BYTES_U5);
+
+        init_u5(&rtc, tr_of(23, 59, 58), dr_of(24, 2, 28, 3), 0, S);
+        tick(&rtc, 2 * SECOND);
+        assert_eq!(rd(&rtc, TR, S), tr_of(0, 0, 0));
+        assert_eq!(rd(&rtc, DR, S), dr_of(24, 2, 29, 4), "through the leap day");
+        assert_ne!(
+            rd(&rtc, ICSR, S) & ISR_INITS,
+            0,
+            "INITS once the year is set"
+        );
+        assert_eq!(ss(&rtc), 0xff, "SSR at 0x08, at PREDIV_S");
+    }
+
+    #[test]
+    fn the_key_protects_initialisation_and_calibration_only() {
+        let rtc = u5(false);
+        // Locked: no INIT, no CALR, but the alarm and the wakeup timer take
+        // their writes; on a U5 the key does not cover them (§63.3.11).
+        wr(&rtc, ICSR, ISR_INIT, S);
+        tick(&rtc, 4);
+        assert_eq!(rd(&rtc, ICSR, S) & ISR_INITF, 0);
+        wr(&rtc, CALR, 0x8001, S);
+        assert_eq!(rd(&rtc, CALR, S), 0);
+        wr(&rtc, ALRMAR, 0x8080_8030, S);
+        assert_eq!(rd(&rtc, ALRMAR, S), 0x8080_8030);
+        wr(&rtc, WUTR, 0x0002_0010, S);
+        assert_eq!(rd(&rtc, WUTR, S), 0x0002_0010, "WUTOCLR and WUT");
+        wr(&rtc, CR, CR_ALRAE | CR_FMT, S);
+        assert_eq!(rd(&rtc, CR, S), CR_ALRAE, "FMT is behind the key");
+
+        unlock_u5(&rtc, S);
+        wr(&rtc, CALR, 0xffff_ffff, S);
+        assert_eq!(rd(&rtc, CALR, S), 0xf1ff);
+    }
+
+    #[test]
+    fn alarm_a_raises_sr_misr_and_irq_and_scr_clears_it() {
+        let rtc = u5(false);
+        let irq = watch(&rtc, IRQ_PIN);
+        let irq_s = watch(&rtc, IRQ_S_PIN);
+        init_u5(&rtc, tr_of(12, 0, 0), dr_of(24, 1, 1, 1), 0, S);
+        wr(
+            &rtc,
+            ALRMAR,
+            (1 << 31) | (1 << 23) | (1 << 15) | to_bcd(5),
+            S,
+        );
+        wr(&rtc, CR, CR_ALRAE | CR_ALRAIE, S);
+        tick(&rtc, 4 * SECOND);
+        assert_eq!(rd(&rtc, SR, S), 0);
+        tick(&rtc, SECOND);
+        assert_eq!(rd(&rtc, SR, S), 1, "ALRAF in SR bit 0");
+        assert_eq!(
+            rd(&rtc, MISR, S),
+            1,
+            "and in MISR: the function is Non-secure"
+        );
+        assert_eq!(rd(&rtc, SMISR, S), 0);
+        assert!(irq.is_high() && !irq_s.is_high());
+        wr(&rtc, SCR, 1, S);
+        assert_eq!(rd(&rtc, SR, S), 0);
+        assert!(!irq.is_high());
+    }
+
+    #[test]
+    fn alrafclr_clears_the_flag_one_ck_apre_later() {
+        let rtc = u5(false);
+        init_u5(&rtc, tr_of(12, 0, 0), dr_of(24, 1, 1, 1), 0, S);
+        wr(
+            &rtc,
+            ALRMAR,
+            (1 << 31) | (1 << 23) | (1 << 15) | to_bcd(1),
+            S,
+        );
+        wr(&rtc, CR, CR_ALRAE | CR_ALRAFCLR, S);
+        tick(&rtc, SECOND);
+        assert_eq!(rd(&rtc, SR, S), 1);
+        tick(&rtc, 128);
+        assert_eq!(rd(&rtc, SR, S), 0, "gone after PREDIV_A + 1 RTCCLK cycles");
+    }
+
+    #[test]
+    fn wutoclr_clears_wutf_on_the_way_down() {
+        let rtc = u5(false);
+        // RTCCLK/2, WUT = 10, WUTOCLR = 4: WUTF at the zero, gone at 4.
+        wr(&rtc, WUTR, (4 << 16) | 10, S);
+        wr(&rtc, CR, CR_WUTE | 0b011, S);
+        tick(&rtc, 2 * 11);
+        assert_eq!(rd(&rtc, SR, S) & 0b100, 0b100, "WUTF at the zero");
+        tick(&rtc, 2 * 5);
+        assert_ne!(rd(&rtc, SR, S) & 0b100, 0, "still set at 5");
+        tick(&rtc, 2);
+        assert_eq!(rd(&rtc, SR, S) & 0b100, 0, "cleared at WUTOCLR");
+    }
+
+    #[test]
+    fn binary_mode_counts_ss_down_from_all_ones_and_underflows() {
+        let rtc = u5(false);
+        let irq = watch(&rtc, IRQ_PIN);
+        // BIN = 01.
+        init_u5(&rtc, 0, dr_of(24, 1, 1, 1), 1 << 8, S);
+        // The shadow registers are refilled two cycles after INIT drops.
+        tick(&rtc, SYNC_CYCLES);
+        assert_ne!(rd(&rtc, ICSR, S) & ISR_RSF, 0);
+        assert_eq!(ss(&rtc), u32::MAX, "SS restarts at all ones");
+        tick(&rtc, 128 * 3);
+        assert_eq!(ss(&rtc), u32::MAX - 3, "one step per ck_apre");
+        assert_eq!(rtc.calendar().second, 0, "and the calendar stands");
+
+        // `SHIFTR` adds to the counter: take it to four short of the wrap.
+        unlock_u5(&rtc, S);
+        wr(&rtc, CR, CR_SSRUIE, S);
+        wr(&rtc, SHIFTR, 7, S);
+        assert_eq!(ss(&rtc), 3);
+        tick(&rtc, 128 * 5);
+        assert_eq!(rd(&rtc, SR, S) & (1 << 6), 1 << 6, "SSRUF on the wrap");
+        assert!(irq.is_high(), "SSRUIE");
+        assert_eq!(ss(&rtc), u32::MAX - 1);
+    }
+
+    #[test]
+    fn mixed_mode_steps_the_calendar_on_bcdu() {
+        let rtc = u5(false);
+        // BIN = 10, BCDU = 0: a second every 256 ck_apre, when SS[7:0] = 0.
+        init_u5(&rtc, tr_of(1, 0, 0), dr_of(24, 1, 1, 1), 2 << 8, S);
+        tick(&rtc, 128 * 254);
+        assert_eq!(rtc.calendar().second, 0);
+        tick(&rtc, 128);
+        assert_eq!(rtc.calendar().second, 1, "SS reached ...ff00");
+        assert_eq!(ss(&rtc), u32::MAX - 255);
+        tick(&rtc, 128 * 256 * 10);
+        assert_eq!(rtc.calendar().second, 11);
+    }
+
+    #[test]
+    fn a_binary_alarm_compares_alrabinr_and_ssclr_reloads() {
+        let rtc = u5(false);
+        init_u5(&rtc, 0, dr_of(24, 1, 1, 1), 1 << 8, S);
+        wr(&rtc, ALRABINR, u32::MAX - 10, S);
+        // All 32 bits compared, SSCLR.
+        wr(&rtc, ALRMASSR, ALRMSSR_SSCLR | (32 << 24) | 0x7ff5, S);
+        assert_eq!(rd(&rtc, ALRMASSR, S), ALRMSSR_SSCLR | (32 << 24) | 0x7ff5);
+        assert_eq!(rd(&rtc, ALRABINR, S), u32::MAX - 10, "the mirror");
+        wr(&rtc, CR, CR_ALRAE, S);
+        tick(&rtc, 128 * 10);
+        assert_eq!(rd(&rtc, SR, S) & 1, 1, "at ALRABINR");
+        tick(&rtc, 128);
+        assert_eq!(ss(&rtc), u32::MAX, "reloaded, not counted down");
+        assert_eq!(rd(&rtc, SR, S) & (1 << 6), 0, "and that is no underflow");
+    }
+
+    #[test]
+    fn sub1h_at_midnight_does_nothing_and_wins_over_add1h() {
+        let rtc = u5(false);
+        init_u5(&rtc, tr_of(0, 30, 0), dr_of(24, 1, 2, 2), 0, S);
+        unlock_u5(&rtc, S);
+        wr(&rtc, CR, CR_SUB1H, S);
+        assert_eq!((rtc.calendar().hour, rtc.calendar().day), (0, 2));
+        wr(&rtc, CR, CR_ADD1H, S);
+        assert_eq!(rtc.calendar().hour, 1);
+        wr(&rtc, CR, CR_ADD1H | CR_SUB1H, S);
+        assert_eq!(rtc.calendar().hour, 0);
+        assert_eq!(rd(&rtc, CR, S) & (CR_ADD1H | CR_SUB1H), 0);
+    }
+
+    #[test]
+    fn a_secure_alarm_is_hidden_from_the_non_secure_world_and_raises_irq_s() {
+        let rtc = u5(true);
+        let irq = watch(&rtc, IRQ_PIN);
+        let irq_s = watch(&rtc, IRQ_S_PIN);
+        // SECCFGR takes Secure writes only.
+        wr(&rtc, SECCFGR, 1, non_secure());
+        assert_eq!(rd(&rtc, SECCFGR, non_secure()), 0);
+        wr(&rtc, SECCFGR, 1, secure());
+        assert_eq!(rd(&rtc, SECCFGR, non_secure()), 1, "anyone reads it");
+
+        wr(&rtc, ALRMAR, 0x8080_8000, non_secure());
+        assert_eq!(
+            rd(&rtc, ALRMAR, secure()),
+            0,
+            "a Non-secure write is dropped"
+        );
+        wr(&rtc, ALRMAR, 0x8080_8000, secure());
+        assert_eq!(rd(&rtc, ALRMAR, non_secure()), 0, "and its read is zero");
+        assert_eq!(rd(&rtc, ALRMAR, secure()), 0x8080_8000);
+
+        // ALRAE is ALRA's bit of CR: the Non-secure write leaves it.
+        wr(&rtc, CR, CR_ALRAE | CR_ALRAIE | CR_WUTIE, non_secure());
+        assert_eq!(rd(&rtc, CR, secure()), CR_WUTIE);
+        wr(&rtc, CR, CR_ALRAE | CR_ALRAIE, secure());
+        assert_eq!(rd(&rtc, CR, non_secure()), 0, "and does not see it");
+        tick(&rtc, SECOND);
+        assert_eq!(rd(&rtc, SR, secure()), 1);
+        assert_eq!(rd(&rtc, SR, non_secure()), 0);
+        assert_eq!(rd(&rtc, SMISR, secure()), 1);
+        assert_eq!(rd(&rtc, MISR, secure()), 0);
+        assert!(irq_s.is_high() && !irq.is_high());
+        wr(&rtc, SCR, 1, non_secure());
+        assert!(irq_s.is_high(), "a Non-secure clear is refused");
+        wr(&rtc, SCR, 1, secure());
+        assert!(!irq_s.is_high());
+    }
+
+    #[test]
+    fn priv_makes_the_block_privileged() {
+        let rtc = u5(false);
+        wr(&rtc, PRIVCFGR, GLOBAL, unprivileged());
+        assert_eq!(
+            rd(&rtc, PRIVCFGR, S),
+            0,
+            "PRIVCFGR takes privileged writes only"
+        );
+        wr(
+            &rtc,
+            PRIVCFGR,
+            GLOBAL,
+            MemAttrs::DEFAULT.with_privileged(true),
+        );
+        wr(&rtc, WUTR, 5, unprivileged());
+        assert_eq!(rd(&rtc, WUTR, secure()), WUTR_RESET);
+        assert_eq!(rd(&rtc, WUTR, unprivileged()), 0, "nor read");
+        assert_eq!(
+            rd(&rtc, PRER, unprivileged()),
+            PRER_RESET,
+            "PRER anyone reads"
+        );
+        wr(&rtc, WUTR, 5, secure());
+        assert_eq!(rd(&rtc, WUTR, secure()), 5);
+    }
+
+    #[test]
+    fn the_apb_gate_and_dbp_hold_the_registers() {
+        let rtc = u5(false);
+        drive(&rtc, DBP_PIN, Level::Low);
+        wr(&rtc, ALRMAR, 0x1234, S);
+        assert_eq!(rd(&rtc, ALRMAR, S), 0, "DBP low drops the write");
+        drive(&rtc, DBP_PIN, Level::High);
+        wr(&rtc, ALRMAR, 0x1234, S);
+        assert_eq!(rd(&rtc, ALRMAR, S), 0x1234);
+        drive(&rtc, "enable", Level::Low);
+        assert_eq!(rd(&rtc, ALRMAR, S), 0, "no APB clock reads zero");
+        tick(&rtc, SECOND);
+        drive(&rtc, "enable", Level::High);
+        assert_eq!(rd(&rtc, ALRMAR, S), 0x1234);
+        assert_eq!(rtc.calendar().second, 1, "and the calendar ran on RTCCLK");
+    }
+
+    #[test]
+    fn a_system_reset_clears_init_and_rsf_and_nothing_else() {
+        let rtc = u5(false);
+        init_u5(&rtc, tr_of(8, 0, 0), dr_of(24, 5, 5, 7), 0, S);
+        wr(&rtc, ALRMAR, 0x55, S);
+        unlock_u5(&rtc, S);
+        wr(&rtc, ICSR, ISR_INIT, S);
+        tick(&rtc, SYNC_CYCLES);
+        Device::reset(&rtc, ResetKind::Warm);
+        assert_eq!(rd(&rtc, ICSR, S) & (ISR_INIT | ISR_INITF | ISR_RSF), 0);
+        tick(&rtc, SYNC_CYCLES);
+        assert_ne!(rd(&rtc, ICSR, S) & ISR_RSF, 0, "RSF back after the copy");
+        assert_eq!(rd(&rtc, ALRMAR, S), 0x55);
+        assert_eq!(rtc.calendar().hour, 8);
+    }
+
+    #[test]
+    fn the_timestamp_takes_the_32_bit_counter_in_binary_mode() {
+        let rtc = u5(false);
+        init_u5(&rtc, 0, dr_of(24, 1, 1, 1), 1 << 8, S);
+        wr(&rtc, CR, CR_TSE, S);
+        tick(&rtc, 128 * 2);
+        drive(&rtc, TS_PIN, Level::High);
+        assert_eq!(rd(&rtc, TSSSR, S), u32::MAX - 2);
+        assert_eq!(rd(&rtc, SR, S) & (1 << 3), 1 << 3, "TSF");
+        wr(&rtc, SCR, 1 << 3, S);
+        assert_eq!(rd(&rtc, TSSSR, S), 0, "cleared with TSF");
+    }
+
+    #[test]
+    fn a_u5_snapshot_round_trips_to_identical_state() {
+        let saved = u5(true);
+        init_u5(
+            &saved,
+            tr_of(10, 0, 0),
+            dr_of(24, 3, 3, 7),
+            (2 << 8) | (1 << 10),
+            secure(),
+        );
+        wr(&saved, SECCFGR, 0b100, secure());
+        wr(&saved, ALRABINR, 0x1234_5678, secure());
+        wr(&saved, ALRMASSR, 7 << 24, secure());
+        wr(&saved, WUTR, (2 << 16) | 3, secure());
+        wr(
+            &saved,
+            CR,
+            CR_ALRAE | CR_ALRAFCLR | CR_WUTE | 0b100,
+            secure(),
+        );
+        tick(&saved, 3 * SECOND + 777);
+
+        let bytes = save(&saved);
+        let restored = u5(true);
+        load(&restored, &bytes);
+        let dump_u5 = |rtc: &Rtc| -> Vec<u32> {
+            (0..0x78 / 4)
+                .map(|i| rd(rtc, i * 4, MemAttrs::DEBUG))
+                .collect()
+        };
+        assert_eq!(dump_u5(&saved), dump_u5(&restored), "every register");
+        assert_eq!(
+            Device::next_event_tick(&saved),
+            Device::next_event_tick(&restored)
+        );
+        assert_eq!(save(&restored), bytes, "an identical state hash");
+        tick(&saved, 5 * SECOND);
+        tick(&restored, 5 * SECOND);
+        assert_eq!(dump_u5(&saved), dump_u5(&restored));
+        assert_eq!(save(&restored), save(&saved));
+    }
+
+    #[test]
+    fn the_variant_and_tzen_are_properties() {
+        let props = Props::new()
+            .with("variant", Value::from("u5"))
+            .with("tzen", Value::Bool(true));
+        assert_eq!(Rtc::new(&props).expect("a U5 RTC").variant(), Variant::U5);
+        assert!(
+            Rtc::new(&Props::new().with("tzen", Value::Bool(true))).is_err(),
+            "an L4 has no TZEN"
+        );
+        assert!(Rtc::new(&Props::new().with("variant", Value::from("f4"))).is_err());
+        let ids = WireIdAllocator::new();
+        let id = ids.alloc();
+        let source = WireSource::new(Wire::builder().source(id).build_shared(), id);
+        assert!(
+            Device::connect(&fresh(), IRQ_PIN, source).is_err(),
+            "an L4 drives no `irq`"
+        );
+    }
+}

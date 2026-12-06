@@ -167,11 +167,82 @@
 //! Each of those changes long-term accuracy or reacts to a pin no board here
 //! has; none of them is in the path of a driver bring-up.
 //!
+//! # The STM32U5's block: `variant = "u5"`
+//!
+//! RM0456 §63 keeps the calendar, the divider chain, both alarms, the wakeup
+//! timer and the timestamp, and moves almost every register. The offsets are
+//! Table 642's and the CMSIS `RTC_TypeDef` of `stm32u585xx.h`:
+//!
+//! | Offset | Register | |
+//! | --- | --- | --- |
+//! | `0x00`/`0x04` | `TR`/`DR` | as above |
+//! | `0x08` | `SSR` | sixteen bits in BCD mode, the whole 32-bit counter in binary and mixed mode |
+//! | `0x0c` | `ICSR` | `WUTWF`, `SHPF`, `INITS`, `RSF`, `INITF`, `INIT`, `BIN`, `BCDU`, `RECALPF` |
+//! | `0x10`/`0x14` | `PRER`/`WUTR` | `WUTR` has `WUTOCLR` in its top half |
+//! | `0x18` | `CR` | the L4's bits plus `SSRUIE` 7, `ITSE`, `TAMPTS`, `ALRAFCLR`/`ALRBFCLR` |
+//! | `0x1c`/`0x20` | `PRIVCFGR`/`SECCFGR` | the privilege and security of each function |
+//! | `0x24`…`0x38` | `WPR`, `CALR`, `SHIFTR`, `TSTR`, `TSDR`, `TSSSR` | |
+//! | `0x40`…`0x4c` | `ALRMAR`, `ALRMASSR`, `ALRMBR`, `ALRMBSSR` | `MASKSS` is six bits, `SSCLR` is bit 31 |
+//! | `0x50` | `SR` | `ALRAF`, `ALRBF`, `WUTF`, `TSF`, `TSOVF`, `ITSF`, `SSRUF` |
+//! | `0x54`/`0x58` | `MISR`/`SMISR` | the enabled flags of the Non-secure / Secure functions |
+//! | `0x5c` | `SCR` | write one to clear a flag |
+//! | `0x70`/`0x74` | `ALRABINR`/`ALRBBINR` | the alarms' 32-bit sub-second value |
+//!
+//! There are no backup registers and no tamper configuration: those are
+//! TAMP's ([`st.tamp`](super::tamp)). What else changes:
+//!
+//! * **The key covers less.** `WPR` unlocks only the initialisation
+//!   registers (`TR`, `DR`, `PRER`, `ICSR`'s `INIT`/`BIN`/`BCDU`, `CR.FMT`)
+//!   and the calibration ones (`CALR`, `SHIFTR`, `CR`'s `ADD1H`/`SUB1H`/
+//!   `REFCKON`); the alarms, the wakeup timer and the rest of `CR` take their
+//!   writes without it (§63.3.11).
+//! * **Binary and mixed mode** (§63.3.6, §63.6.4). With `BIN = 01` `SS` is a
+//!   32-bit down-counter on `ck_apre` that wraps from zero to all ones and
+//!   sets `SSRUF`, and the calendar stands; with `BIN = 1x` the calendar
+//!   steps each time `SS[BCDU+7:0]` reaches zero. `WUCKSEL = 1xx` then
+//!   clocks the wakeup timer from that `BCDU` step. Leaving initialisation
+//!   mode restarts `SS` at all ones. An alarm compares `ALRxBINR` under
+//!   `MASKSS` (only it, in binary mode), and `SSCLR` reloads `SS` with all
+//!   ones on the `ck_apre` edge after the match.
+//! * **Self-clearing flags.** `ALRxFCLR` clears the alarm flag one `ck_apre`
+//!   period after it rises; a non-zero `WUTOCLR` clears `WUTF` when the
+//!   reloaded counter comes down to it. `SUB1H` wins over `ADD1H` and does
+//!   nothing at hour 0. Clearing `TSF` clears `TSTR`/`TSDR`/`TSSSR`.
+//! * **TrustZone and privilege** (§63.3.4, §63.3.5), `tzen` being the option
+//!   bit; with it clear every access is taken as Secure, as `st.tamp` does,
+//!   and the privilege half applies either way. `SEC`/`PRIV` protect the
+//!   whole block, and `INIT`, `CAL`, `TS`, `WUT`, `ALRA` (with the underflow)
+//!   and `ALRB` each have a bit of their own in both registers. A protected
+//!   function's registers, `CR` bits and flags are written only by an access
+//!   with the security and privilege it needs; the alarms', the wakeup
+//!   timer's and the timestamp's are hidden from reads too, while `TR`, `DR`,
+//!   `SSR`, `PRER`, `CALR`, `SECCFGR` and `PRIVCFGR` read for anyone. A
+//!   refused access reads zero and is dropped; the TZIC notification is not
+//!   raised, as for every TrustZone-aware block here.
+//! * **Two interrupt lines.** `irq` is `RTC_IRQn`, any bit of `MISR`; `irq-s`
+//!   is `RTC_S_IRQn`, any bit of `SMISR`. A function's flags are in `SMISR`
+//!   when it is Secure and in `MISR` otherwise.
+//! * **A system reset** clears `INIT`, `INITF` and `RSF` and nothing else
+//!   (§63.6.4); the shadow registers come back two RTCCLK cycles on.
+//!
+//! Both variants take `dbp` (`PWR_DBPR.DBP`: low drops every write, undrawn
+//! is writable) and the [`gate`] pins `enable`/`reset` for the APB clock
+//! (`RCC_APB3ENR.RTCAPBEN` on a U5, no reset bit beside it): gated, the
+//! registers read zero and drop writes while the calendar, on RTCCLK, runs
+//! on.
+//!
+//! Not modelled on a U5: `ITSE` and `TAMPTS` (the internal and tamper
+//! timestamps, which would come from TAMP), so `ITSF` is only ever cleared;
+//! `LPCAL` and the smooth calibration, stored as on the L4; the
+//! `TAMPALRM`/`CALIB` outputs; reference-clock detection.
+//!
 //! # Sources
 //!
 //! ST **RM0351** rev 9 §37 "Real-time clock (RTC)" for the register map and
-//! the initialisation, shadow-register and write-protection sequences, and ST
-//! **RM0090** rev 21 §26 for the F4's version of the same block. The calendar
+//! the initialisation, shadow-register and write-protection sequences, ST
+//! **RM0090** rev 21 §26 for the F4's version of the same block, and ST
+//! **RM0456** Rev 7 §63 with ST's CMSIS `stm32u585xx.h` (Apache-2.0) for the
+//! U5's. The calendar
 //! arithmetic — leap years, day-of-week — is the proleptic Gregorian calendar
 //! and is computed here rather than tabulated. No emulator source of any
 //! licence was consulted (`ROADMAP.md` §1).
@@ -189,14 +260,18 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
+use crate::dev::stm32::gate::{self, ClockGate, Gated};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 /// The class name a machine description writes.
 const CLASS_NAME: &str = "st.rtc";
+
+mod u5;
+pub use u5::REGISTER_BYTES_U5;
 
 /// The snapshot chunk version. Bump it with the encoding, never on its own.
 const STATE_VERSION: u32 = 1;
@@ -220,6 +295,59 @@ pub const ALARM_PIN: &str = "alarm";
 pub const WAKEUP_PIN: &str = "wakeup";
 /// The name of the timestamp/tamper interrupt output.
 pub const STAMP_PIN: &str = "stamp";
+/// The name of `variant = "u5"`'s Non-secure interrupt output (`RTC_IRQn`).
+pub const IRQ_PIN: &str = "irq";
+/// The name of `variant = "u5"`'s Secure interrupt output (`RTC_S_IRQn`).
+pub const IRQ_S_PIN: &str = "irq-s";
+/// The name of the backup-domain write-protection input (`PWR_DBPR.DBP`).
+pub const DBP_PIN: &str = "dbp";
+
+/// Whose RTC the block is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Variant {
+    /// The F2/F4/F7/L4/WB/H7 block of RM0351 §37 and RM0090 §26: `ISR`,
+    /// `TAMPCR` and the thirty-two backup registers. The default.
+    #[default]
+    L4,
+    /// The STM32U5's (RM0456 §63): `ICSR`/`SR`/`MISR`/`SMISR`/`SCR`, the
+    /// binary and mixed modes, TrustZone and privilege, and no backup
+    /// registers (they are TAMP's). See the module documentation.
+    U5,
+}
+
+impl Variant {
+    /// Every spelling a machine file may write.
+    pub const NAMES: &'static [&'static str] = &["l4", "u5"];
+
+    /// The spelling a machine file writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Variant::L4 => "l4",
+            Variant::U5 => "u5",
+        }
+    }
+
+    /// The variant a machine file names, or `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Variant> {
+        match name {
+            "l4" => Some(Variant::L4),
+            "u5" => Some(Variant::U5),
+            _ => None,
+        }
+    }
+
+    /// How many bytes of registers the variant decodes.
+    #[must_use]
+    pub const fn register_bytes(self) -> u64 {
+        match self {
+            Variant::L4 => REGISTER_BYTES,
+            Variant::U5 => REGISTER_BYTES_U5,
+        }
+    }
+}
 
 // --- offsets ---------------------------------------------------------------
 
@@ -334,6 +462,12 @@ const ISR_TSOVF: u32 = 1 << 12;
 const ISR_TAMP1F: u32 = 1 << 13;
 /// `ISR.RECALPF`: a `CALR` write has not taken effect yet.
 const ISR_RECALPF: u32 = 1 << 16;
+/// `ISR.ITSF`, the internal timestamp flag (bit 17 of an L4+'s `ISR`; `SR`
+/// bit 5 on a U5). Nothing here raises it; software can only clear it.
+const ISR_ITSF: u32 = 1 << 17;
+/// `variant = "u5"`'s `SR.SSRUF`, the binary counter's underflow, kept at a
+/// bit `ISR` leaves reserved so that every flag lives in one word.
+const ISR_SSRUF: u32 = 1 << 18;
 
 /// The flags software clears by writing zero, and the only part of `ISR` the
 /// key register does not protect (RM0351 §37.3.6 names `ISR[13:8]`; `TAMP2F`
@@ -768,6 +902,39 @@ struct State {
     ts_level: bool,
     /// Where the device has advanced to, in its own clock domain.
     tick: u64,
+    /// Which block this is. Configuration, fixed at construction and never
+    /// saved.
+    variant: Variant,
+    /// `variant = "u5"`: `ICSR.BIN` and `ICSR.BCDU`, at their `ICSR` bits.
+    icsr_mode: u32,
+    /// `variant = "u5"`: `SECCFGR`.
+    seccfgr: u32,
+    /// `variant = "u5"`: `PRIVCFGR`.
+    privcfgr: u32,
+    /// `variant = "u5"`: `ALRABINR`, whose `SS[14:0]` `ALRMASSR` mirrors.
+    /// `alrmassr` keeps only `SSCLR` and `MASKSS` on a U5.
+    alrabin: u32,
+    /// `variant = "u5"`: `ALRBBINR`.
+    alrbbin: u32,
+    /// `variant = "u5"`: an `SSCLR` alarm matched, so the next `ck_apre`
+    /// edge reloads `SS` with all ones rather than counting it down.
+    ssclr_reload: bool,
+    /// `variant = "u5"`: the tick `ALRAFCLR` clears `ALRAF` at.
+    alra_clr_due: Option<u64>,
+    /// `variant = "u5"`: the tick `ALRBFCLR` clears `ALRBF` at.
+    alrb_clr_due: Option<u64>,
+}
+
+/// What the divider chain produced over one step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Chain {
+    /// One-second increments of the calendar.
+    seconds: u64,
+    /// Edges of the clock `WUCKSEL = 1xx` gives the wakeup timer: `ck_spre`
+    /// in BCD mode, the `BCDU` increment in binary and mixed mode.
+    spre: u64,
+    /// Whether the binary counter underflowed.
+    underflow: bool,
 }
 
 /// What one step of the counter produced that the outside world can see.
@@ -786,11 +953,15 @@ struct Outputs {
     wakeup: bool,
     /// The timestamp/tamper line.
     stamp: bool,
+    /// `variant = "u5"`: `RTC_IRQn`, any bit of `MISR`.
+    irq: bool,
+    /// `variant = "u5"`: `RTC_S_IRQn`, any bit of `SMISR`.
+    irq_s: bool,
 }
 
 impl State {
     /// A fresh backup domain, with `epoch` in the calendar.
-    fn new(epoch: Calendar) -> State {
+    fn new(epoch: Calendar, variant: Variant) -> State {
         State {
             live: epoch,
             shadow: epoch,
@@ -826,7 +997,53 @@ impl State {
             recalp_due: None,
             ts_level: false,
             tick: 0,
+            variant,
+            icsr_mode: 0,
+            seccfgr: 0,
+            privcfgr: 0,
+            alrabin: 0,
+            alrbbin: 0,
+            ssclr_reload: false,
+            alra_clr_due: None,
+            alrb_clr_due: None,
         }
+    }
+
+    /// Whether this is the U5's block.
+    fn u5(&self) -> bool {
+        self.variant == Variant::U5
+    }
+
+    /// `ICSR.BIN`: 0 is BCD, 1 binary, 2 and 3 mixed. Always 0 on an L4.
+    fn bin(&self) -> u32 {
+        (self.icsr_mode >> 8) & 0b11
+    }
+
+    /// Whether `SS` is the 32-bit free-running counter (`BIN != 00`).
+    fn binary(&self) -> bool {
+        self.bin() != 0
+    }
+
+    /// The modulus of the mixed-mode second: the calendar steps each time
+    /// `SS[BCDU+7:0]` reaches zero (RM0456 §63.6.4).
+    fn bcdu_period(&self) -> u64 {
+        1 << (8 + ((self.icsr_mode >> 10) & 0b111))
+    }
+
+    /// What `SS` restarts at when initialisation mode ends: `PREDIV_S` in BCD
+    /// mode, all ones in binary and mixed mode (RM0456 §63.3.11).
+    fn ss_restart(&self) -> u32 {
+        if self.binary() {
+            u32::MAX
+        } else {
+            self.prediv_s()
+        }
+    }
+
+    /// `SSR` as the guest reads it from `ss`: sixteen bits in BCD mode, all
+    /// thirty-two in binary and mixed mode.
+    fn ssr_of(&self, ss: u32) -> u32 {
+        if self.binary() { ss } else { ss & 0xffff }
     }
 
     /// `PREDIV_A`, the asynchronous prescaler's reload.
@@ -921,14 +1138,17 @@ impl State {
     /// Arithmetic rather than a loop: the chain is two modular counters, and
     /// counting to 32768 one cycle at a time to find that out would be a busy
     /// loop on every catch-up.
-    fn advance_chain(&mut self, n: u64) -> u64 {
+    fn advance_chain(&mut self, n: u64) -> Chain {
         let apre_period = self.apre_period();
         let total = u64::from(self.apre) + n;
         let edges = total / apre_period;
         // Below `apre_period`, itself at most 128.
         self.apre = (total % apre_period) as u32;
         if edges == 0 {
-            return 0;
+            return Chain::default();
+        }
+        if self.binary() {
+            return self.advance_binary(edges);
         }
         let s_period = u64::from(self.prediv_s()) + 1;
         // The counter runs *down* from `PREDIV_S`, so its position in the
@@ -937,7 +1157,40 @@ impl State {
         let seconds = position / s_period;
         // Below `s_period`, which is at most 0x8000.
         self.ss = self.prediv_s() - (position % s_period) as u32;
-        seconds
+        Chain {
+            seconds,
+            spre: seconds,
+            underflow: false,
+        }
+    }
+
+    /// `edges` steps of `ck_apre` in binary or mixed mode: `SS` is a 32-bit
+    /// down-counter that wraps from zero to all ones (RM0456 §63.3.6), and
+    /// the `BCDU` increment is every time its low `BCDU + 8` bits reach zero.
+    fn advance_binary(&mut self, mut edges: u64) -> Chain {
+        let mut chain = Chain::default();
+        if self.ssclr_reload {
+            // "automatically reloaded with 0xFFFF FFFF one ck_apre cycle
+            // after reaching RTC_ALRABINR.SS[31:0]" — that edge reloads
+            // instead of counting, and is no underflow.
+            self.ssclr_reload = false;
+            self.ss = u32::MAX;
+            edges -= 1;
+        }
+        let s = i128::from(self.ss);
+        let e = i128::from(edges);
+        let m = i128::from(self.bcdu_period());
+        // The values visited are s-1 down to s-e; count the multiples of m.
+        let ticks = (s - 1).div_euclid(m) - (s - 1 - e).div_euclid(m);
+        // Non-negative by construction, and bounded by `edges`.
+        chain.spre = ticks as u64;
+        if self.bin() >= 2 {
+            chain.seconds = chain.spre;
+        }
+        chain.underflow = e > s;
+        // In 0..2^32 by the Euclidean remainder.
+        self.ss = (s - e).rem_euclid(1 << 32) as u32;
+        chain
     }
 
     /// Take `edges` steps of the wakeup down-counter, returning whether it
@@ -978,23 +1231,51 @@ impl State {
         let mut events = Events::default();
         let before = (self.live, self.ss);
         if self.counting(enabled) {
-            let seconds = self.advance_chain(n);
-            for _ in 0..seconds {
+            let wut_before = self.wut;
+            let chain = self.advance_chain(n);
+            for _ in 0..chain.seconds {
                 self.live.tick_second();
                 events.second = true;
             }
-            if seconds > 0 && self.wut_period().is_none() && self.cr & CR_WUTE != 0 {
+            // In binary and mixed mode the `BCDU` increment is also an event:
+            // it may be what a wakeup on `WUCKSEL = 1xx` waits for.
+            events.second |= chain.spre > 0;
+            if chain.underflow
+                && self.alrmassr & u5::ALRMSSR_SSCLR == 0
+                && self.alrmbssr & u5::ALRMSSR_SSCLR == 0
+            {
+                // "SSRUF is not set when SSCLR = 1."
+                self.isr |= ISR_SSRUF;
+            }
+            let mut fired = false;
+            if chain.spre > 0 && self.wut_period().is_none() && self.cr & CR_WUTE != 0 {
                 // `WUCKSEL = 10x`/`11x` clocks the wakeup counter from
                 // `ck_spre`, so its steps are the calendar's seconds.
-                if self.step_wakeup(seconds) {
-                    self.isr |= ISR_WUTF;
-                }
+                fired |= self.step_wakeup(chain.spre);
             }
-            if self.advance_wakeup(n) {
+            fired |= self.advance_wakeup(n);
+            if fired {
                 self.isr |= ISR_WUTF;
+            } else if self.u5()
+                && self.wut != wut_before
+                && self.wutr >> 16 != 0
+                && self.wut == self.wutr >> 16
+            {
+                // `WUTOCLR`: "WUTF is cleared by hardware when the auto-reload
+                // down-counter reaches WUTOCLR" (RM0456 §63.6.6). The value is
+                // an event of its own, so a step lands on it rather than past.
+                self.isr &= !ISR_WUTF;
             }
         }
         self.tick = end;
+        if self.alra_clr_due.is_some_and(|at| at <= end) {
+            self.alra_clr_due = None;
+            self.isr &= !ISR_ALRAF;
+        }
+        if self.alrb_clr_due.is_some_and(|at| at <= end) {
+            self.alrb_clr_due = None;
+            self.isr &= !ISR_ALRBF;
+        }
         if self.initf_due.is_some_and(|at| at <= end) {
             self.initf_due = None;
             // Only if `INIT` is still asked for: a driver that set and cleared
@@ -1049,7 +1330,17 @@ impl State {
             // asynchronous prescaler, plus the steps still owed to the
             // synchronous one.
             let apre_left = self.apre_period() - u64::from(self.apre);
-            at(apre_left + u64::from(self.ss) * self.apre_period());
+            if self.binary() {
+                // The next `BCDU` increment and the next underflow, `k` steps
+                // of `ck_apre` away being `apre_left + (k - 1)` periods.
+                let steps = |k: u64| apre_left + (k - 1) * self.apre_period();
+                let m = self.bcdu_period();
+                let r = u64::from(self.ss) % m;
+                at(steps(if r == 0 { m } else { r }));
+                at(steps(u64::from(self.ss) + 1));
+            } else {
+                at(apre_left + u64::from(self.ss) * self.apre_period());
+            }
             // A sub-second alarm compares against `SSR`, which moves at the
             // asynchronous prescaler's rate rather than the calendar's. Only
             // an armed one is worth waking for, or every board with an RTC
@@ -1062,6 +1353,10 @@ impl State {
             {
                 let left = period - u64::from(self.wut_prescale);
                 at(left + u64::from(self.wut) * period);
+                let clear = self.wutr >> 16;
+                if self.u5() && clear != 0 && self.wut > clear {
+                    at(left + u64::from(self.wut - clear - 1) * period);
+                }
             }
         }
         for deadline in [
@@ -1069,6 +1364,8 @@ impl State {
             self.shadow_due,
             self.shift_due,
             self.recalp_due,
+            self.alra_clr_due,
+            self.alrb_clr_due,
         ]
         .into_iter()
         .flatten()
@@ -1080,15 +1377,22 @@ impl State {
 
     /// Whether either alarm is enabled with a sub-second comparison.
     fn subsecond_armed(&self) -> bool {
-        (self.cr & CR_ALRAE != 0 && (self.alrmassr >> 24) & 0xf != 0)
-            || (self.cr & CR_ALRBE != 0 && (self.alrmbssr >> 24) & 0xf != 0)
+        // `MASKSS` is four bits on an L4 and six on a U5.
+        let field = if self.u5() { 0x3f } else { 0xf };
+        (self.cr & CR_ALRAE != 0 && (self.alrmassr >> 24) & field != 0)
+            || (self.cr & CR_ALRBE != 0 && (self.alrmbssr >> 24) & field != 0)
     }
 
     /// Whether an alarm register matches the live calendar.
     ///
     /// `MSK1`…`MSK4` each excuse one field from the comparison, and `WDSEL`
     /// swaps the date field for the day of the week (RM0351 §37.6.8).
-    fn alarm_matches(&self, alrm: u32, alrmss: u32) -> bool {
+    fn alarm_matches(&self, alrm: u32, alrmss: u32, binss: u32) -> bool {
+        if self.bin() == 1 {
+            // Binary mode: "the time and date calendar BCD registers are not
+            // functional", so only the sub-second field is compared.
+            return self.subsecond_matches(alrmss, binss);
+        }
         let now = self.live.to_tr(self.cr & CR_FMT != 0);
         // Seconds, minutes and hours, each against `MSK1`, `MSK2` and `MSK3`.
         for (mask, shift, width) in [(7u32, 0u32, 0x7fu32), (15, 8, 0x7f), (23, 16, 0x7f)] {
@@ -1108,6 +1412,26 @@ impl State {
                 return false;
             }
         }
+        self.subsecond_matches(alrmss, binss)
+    }
+
+    /// The sub-second half of an alarm comparison. `binss` is the U5's
+    /// `ALRxBINR`, unused on an L4.
+    fn subsecond_matches(&self, alrmss: u32, binss: u32) -> bool {
+        if self.u5() {
+            // `MASKSS[5:0]`: "only SS[MASKSS-1:0] are compared", 32 to 63 all
+            // of them; the value is `ALRxBINR` (RM0456 §63.6.17, §63.6.24).
+            let mask = (alrmss >> 24) & 0x3f;
+            if mask == 0 {
+                return true;
+            }
+            let keep = if mask >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << mask) - 1
+            };
+            return (binss ^ self.ss) & keep == 0;
+        }
         let mask = (alrmss >> 24) & 0xf;
         if mask != 0 {
             // "MASKSS: only SS[MASKSS-1:0] are compared."
@@ -1125,17 +1449,42 @@ impl State {
     /// is true for a whole second, and a flag re-set on every evaluation would
     /// be one software could never clear.
     fn check_alarms(&mut self) {
-        let a = self.cr & CR_ALRAE != 0 && self.alarm_matches(self.alrmar, self.alrmassr);
+        let a =
+            self.cr & CR_ALRAE != 0 && self.alarm_matches(self.alrmar, self.alrmassr, self.alrabin);
         if a && !self.alra_matched {
             self.isr |= ISR_ALRAF;
+            if self.u5() {
+                self.alarm_side_effects(self.alrmassr, u5::CR_ALRAFCLR, true);
+            }
         }
         self.alra_matched = a;
 
-        let b = self.cr & CR_ALRBE != 0 && self.alarm_matches(self.alrmbr, self.alrmbssr);
+        let b =
+            self.cr & CR_ALRBE != 0 && self.alarm_matches(self.alrmbr, self.alrmbssr, self.alrbbin);
         if b && !self.alrb_matched {
             self.isr |= ISR_ALRBF;
+            if self.u5() {
+                self.alarm_side_effects(self.alrmbssr, u5::CR_ALRBFCLR, false);
+            }
         }
         self.alrb_matched = b;
+    }
+
+    /// What a U5 alarm does beyond its flag: `ALRxFCLR` clears the flag
+    /// "after 1 ck_apre cycle" (RM0456 §63.6.7), and `SSCLR` in binary mode
+    /// reloads `SS` at the next `ck_apre` edge (§63.6.17).
+    fn alarm_side_effects(&mut self, alrmss: u32, fclr: u32, a: bool) {
+        if self.cr & fclr != 0 {
+            let due = Some(self.tick + self.apre_period());
+            if a {
+                self.alra_clr_due = due;
+            } else {
+                self.alrb_clr_due = due;
+            }
+        }
+        if self.bin() == 1 && alrmss & u5::ALRMSSR_SSCLR != 0 {
+            self.ssclr_reload = true;
+        }
     }
 
     /// `ISR` as the guest reads it: the stored bits plus the ones computed
@@ -1178,6 +1527,8 @@ impl State {
             // through a snapshot should still see the line move.
             stamp: (self.isr & ISR_TSF != 0 && self.cr & CR_TSIE != 0)
                 || (self.isr & ISR_TAMP1F != 0 && self.tampcr & (1 << 2) != 0),
+            irq: self.u5() && self.misr() != 0,
+            irq_s: self.u5() && self.smisr() != 0,
         }
     }
 }
@@ -1191,6 +1542,17 @@ struct Registers {
     state: Mutex<State>,
     /// What a backup-domain reset puts back in the calendar.
     epoch: Calendar,
+    /// Which block this is.
+    variant: Variant,
+    /// `variant = "u5"`: the TZEN option bit. With it clear every access is
+    /// taken as Secure, as `st.tamp` does.
+    tzen: bool,
+    /// The APB clock (`RCC_APB3ENR.RTCAPBEN` on a U5): gated, the registers
+    /// read zero and drop writes, and the calendar, on RTCCLK, goes on.
+    gate: ClockGate,
+    /// Whether a board drew the `dbp` wire, and the level it holds.
+    dbp_wired: AtomicBool,
+    dbp: AtomicBool,
     /// `BDCR.RTCEN`, as it arrives on the `rtcen` input.
     rtcen: AtomicU32,
     /// Whether anything drives `rtcen` at all. A board that does not model the
@@ -1203,6 +1565,10 @@ struct Registers {
     wakeup_out: Mutex<Option<WireSource>>,
     /// The timestamp/tamper interrupt output.
     stamp_out: Mutex<Option<WireSource>>,
+    /// `variant = "u5"`: `RTC_IRQn`.
+    irq_out: Mutex<Option<WireSource>>,
+    /// `variant = "u5"`: `RTC_S_IRQn`.
+    irq_s_out: Mutex<Option<WireSource>>,
     /// The catch-up handle the read and write paths sync through (§4.2).
     lazy: LazyLink,
     /// [`State::tick`], republished for the lock-free scheduler surface: the
@@ -1218,6 +1584,8 @@ impl fmt::Debug for Registers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Registers");
         s.field("epoch", &self.epoch)
+            .field("variant", &self.variant)
+            .field("tzen", &self.tzen)
             .field("rtcen", &self.enabled());
         match self.state.try_lock() {
             Some(state) => s.field("state", &*state),
@@ -1227,7 +1595,22 @@ impl fmt::Debug for Registers {
     }
 }
 
+impl Gated for Registers {
+    fn clock_gate(&self) -> &ClockGate {
+        &self.gate
+    }
+
+    // `RTCAPBEN` has no reset bit beside it: the backup domain is reset by
+    // `BDRST` alone, so `gate_reset` keeps the default, which does nothing.
+}
+
 impl Registers {
+    /// Whether `PWR_DBPR.DBP` lets the backup domain be written. An undrawn
+    /// `dbp` leaves it writable, the accommodation `st.rcc` makes.
+    fn writable(&self) -> bool {
+        !self.dbp_wired.load(Ordering::Relaxed) || self.dbp.load(Ordering::Relaxed)
+    }
+
     /// Whether RCC is letting the counter run.
     fn enabled(&self) -> bool {
         self.rtcen_wired.load(Ordering::Relaxed) == 0 || self.rtcen.load(Ordering::Relaxed) != 0
@@ -1253,6 +1636,8 @@ impl Registers {
             (&self.alarm_out, out.alarm),
             (&self.wakeup_out, out.wakeup),
             (&self.stamp_out, out.stamp),
+            (&self.irq_out, out.irq),
+            (&self.irq_s_out, out.irq_s),
         ] {
             let source = cell.lock().clone();
             if let Some(source) = source {
@@ -1349,7 +1734,7 @@ impl Registers {
         let out = {
             let mut state = self.state.lock();
             let tick = state.tick;
-            *state = State::new(self.epoch);
+            *state = State::new(self.epoch, self.variant);
             // The cursor in the clock domain survives, for the reason
             // `st.iwdg`'s reset gives: it is not architectural state but this
             // device's position in a domain that did not rewind.
@@ -1380,7 +1765,7 @@ impl Registers {
                 } else {
                     state.tstr = state.live.to_tr(state.cr & CR_FMT != 0);
                     state.tsdr = state.live.to_dr();
-                    state.tsssr = state.ss & 0xffff;
+                    state.tsssr = state.ssr_of(state.ss);
                     state.isr |= ISR_TSF;
                 }
             }
@@ -1487,33 +1872,8 @@ impl Registers {
                     state.isr &= !ISR_TSOVF;
                 }
                 if !state.locked {
-                    if value & ISR_RSF == 0 && state.isr & ISR_RSF != 0 {
-                        state.isr &= !ISR_RSF;
-                        state.arm_shadow();
-                    }
-                    let want = value & ISR_INIT != 0;
-                    let had = state.isr & ISR_INIT != 0;
-                    if want && !had {
-                        state.isr |= ISR_INIT;
-                        state.isr &= !ISR_RSF;
-                        state.shadow_due = None;
-                        state.initf_due = Some(state.tick + SYNC_CYCLES);
-                    } else if !want && had {
-                        state.isr &= !(ISR_INIT | ISR_INITF);
-                        state.initf_due = None;
-                        // "the counter restarts counting" — from the top of
-                        // the divider chain, which is what makes a calendar
-                        // set to 23:59:59 roll over exactly 32768 cycles later
-                        // on a reset-value prescaler.
-                        state.apre = 0;
-                        state.ss = state.prediv_s();
-                        // An alarm can legitimately match the very second the
-                        // calendar was just set to, so forget the comparison
-                        // made against the calendar it replaced.
-                        state.alra_matched = false;
-                        state.alrb_matched = false;
-                        state.arm_shadow();
-                    }
+                    state.write_rsf(value);
+                    state.request_init(value & ISR_INIT != 0);
                 }
                 let out = state.outputs();
                 self.publish(&state);
@@ -1543,49 +1903,8 @@ impl Registers {
                 state.live.set_dr(value);
                 state.refresh_shadow_in_init();
             }
-            CR => {
-                let previous = state.cr;
-                let mut next = value & CR_MASK;
-                // "WUCKSEL can be changed only when RTC_CR WUTE bit = 0"
-                // (RM0351 §37.6.3).
-                if previous & CR_WUTE != 0 {
-                    next = (next & !CR_WUCKSEL) | (previous & CR_WUCKSEL);
-                }
-                if previous & CR_ALRAE != 0 && next & CR_ALRAE == 0 {
-                    state.alra_matched = false;
-                }
-                if previous & CR_ALRBE != 0 && next & CR_ALRBE == 0 {
-                    state.alrb_matched = false;
-                }
-                state.cr = next;
-                if next & CR_WUTE != 0 && previous & CR_WUTE == 0 {
-                    state.wut = state.wut_reload();
-                    state.wut_prescale = 0;
-                }
-                if next & CR_BYPSHAD != 0 {
-                    // "RSF is cleared by hardware ... when in bypass shadow
-                    // register mode."
-                    state.isr &= !ISR_RSF;
-                    state.shadow_due = None;
-                } else if previous & CR_BYPSHAD != 0 {
-                    state.arm_shadow();
-                }
-                // `ADD1H`/`SUB1H` are actions and never read back. Both at
-                // once cancel, which is what two opposite corrections do.
-                let add = value & CR_ADD1H != 0;
-                let sub = value & CR_SUB1H != 0;
-                if add != sub {
-                    state.live.add_hours(if add { 1 } else { -1 });
-                    if state.may_refresh() {
-                        state.refresh_shadow();
-                    }
-                }
-            }
-            PRER if state.initf() => {
-                state.prer = value & 0x007f_7fff;
-                state.ss = state.prediv_s();
-                state.apre = 0;
-            }
+            CR => state.write_cr(value & CR_MASK, value & (CR_ADD1H | CR_SUB1H)),
+            PRER if state.initf() => state.write_prer(value),
             // "WUTR ... can be written only when WUTWF is set", which is to
             // say while the wakeup timer is disabled.
             WUTR if state.cr & CR_WUTE == 0 => {
@@ -1604,39 +1923,152 @@ impl Registers {
             }
             ALRMASSR if state.cr & CR_ALRAE == 0 => state.alrmassr = value & 0x0f00_7fff,
             ALRMBSSR if state.cr & CR_ALRBE == 0 => state.alrmbssr = value & 0x0f00_7fff,
-            SHIFTR => {
-                // "This register can be written only when SHPF is 0, REFCKON
-                // is 0 and the RTC is not in initialization mode."
-                if state.shift_due.is_none() && state.cr & CR_REFCKON == 0 && !state.initf() {
-                    // `SUBFS` *delays* the clock by that many fractions of a
-                    // second, and the counter runs down, so a delay is an
-                    // addition.
-                    let period = state.prediv_s() + 1;
-                    state.ss = (state.ss + (value & 0x7fff) % period) % period;
-                    if value & (1 << 31) != 0 {
-                        // `ADD1S`.
-                        state.live.tick_second();
-                    }
-                    state.shift_due = Some(state.tick + SYNC_CYCLES);
-                    if state.may_refresh() {
-                        state.refresh_shadow();
-                    }
-                }
-            }
-            CALR => {
-                state.calr = value & 0x0000_8dff;
-                // `RECALPF` stands until the calibration cycle in flight ends.
-                // The real cycle is up to thirty-two seconds; what firmware
-                // needs is that the flag take *some* time, so this model uses
-                // the synchronisation delay and leaves the rate uncorrected.
-                // See the module documentation.
-                state.recalp_due = Some(state.tick + SYNC_CYCLES);
-            }
+            SHIFTR => state.write_shiftr(value),
+            CALR => state.write_calr(value & 0x0000_8dff),
             _ => {}
         }
         state.check_alarms();
         self.publish(&state);
         state.outputs()
+    }
+}
+
+impl State {
+    /// Software clearing `RSF`: the next shadow copy is owed two cycles on.
+    fn write_rsf(&mut self, value: u32) {
+        if value & ISR_RSF == 0 && self.isr & ISR_RSF != 0 {
+            self.isr &= !ISR_RSF;
+            self.arm_shadow();
+        }
+    }
+
+    /// Software setting or clearing `INIT`.
+    fn request_init(&mut self, want: bool) {
+        let had = self.isr & ISR_INIT != 0;
+        if want && !had {
+            self.isr |= ISR_INIT;
+            self.isr &= !ISR_RSF;
+            self.shadow_due = None;
+            self.initf_due = Some(self.tick + SYNC_CYCLES);
+        } else if !want && had {
+            self.isr &= !(ISR_INIT | ISR_INITF);
+            self.initf_due = None;
+            // "the counter restarts counting" — from the top of the divider
+            // chain, which is what makes a calendar set to 23:59:59 roll over
+            // exactly 32768 cycles later on a reset-value prescaler.
+            self.apre = 0;
+            self.ss = self.ss_restart();
+            // An alarm can legitimately match the very second the calendar
+            // was just set to, so forget the comparison made against the
+            // calendar it replaced.
+            self.alra_matched = false;
+            self.alrb_matched = false;
+            self.arm_shadow();
+        }
+    }
+
+    /// A `CR` write: `next` is the new value of the bits `CR` keeps (each
+    /// variant's caller has already masked what may change) and `hour` the
+    /// `ADD1H`/`SUB1H` actions written with it.
+    fn write_cr(&mut self, value: u32, hour: u32) {
+        let previous = self.cr;
+        let mut next = value;
+        // "WUCKSEL can be changed only when RTC_CR WUTE bit = 0"
+        // (RM0351 §37.6.3, RM0456 §63.6.7).
+        if previous & CR_WUTE != 0 {
+            next = (next & !CR_WUCKSEL) | (previous & CR_WUCKSEL);
+        }
+        if previous & CR_ALRAE != 0 && next & CR_ALRAE == 0 {
+            self.alra_matched = false;
+        }
+        if previous & CR_ALRBE != 0 && next & CR_ALRBE == 0 {
+            self.alrb_matched = false;
+        }
+        self.cr = next;
+        if next & CR_WUTE != 0 && previous & CR_WUTE == 0 {
+            self.wut = self.wut_reload();
+            self.wut_prescale = 0;
+        }
+        if next & CR_BYPSHAD != 0 {
+            // "RSF is cleared by hardware ... when in bypass shadow register
+            // mode."
+            self.isr &= !ISR_RSF;
+            self.shadow_due = None;
+        } else if previous & CR_BYPSHAD != 0 {
+            self.arm_shadow();
+        }
+        // `ADD1H`/`SUB1H` are actions and never read back.
+        let add = hour & CR_ADD1H != 0;
+        let sub = hour & CR_SUB1H != 0;
+        let delta = if self.u5() {
+            // "ADD1H is ignored when SUB1H is set", and SUB1H "has no
+            // effect when current hour is 0" (RM0456 §63.6.7).
+            match (add, sub) {
+                (_, true) if self.live.hour != 0 => -1,
+                (true, false) => 1,
+                _ => 0,
+            }
+        } else {
+            // Both at once cancel, which is what two opposite corrections do.
+            i32::from(add) - i32::from(sub)
+        };
+        if delta != 0 {
+            self.live.add_hours(delta);
+            if self.may_refresh() {
+                self.refresh_shadow();
+            }
+        }
+    }
+
+    /// A `PRER` write, in initialisation mode.
+    fn write_prer(&mut self, value: u32) {
+        self.prer = value & 0x007f_7fff;
+        if !self.binary() {
+            self.ss = self.prediv_s();
+        }
+        self.apre = 0;
+    }
+
+    /// A `SHIFTR` write.
+    fn write_shiftr(&mut self, value: u32) {
+        // "This register can be written only when SHPF is 0, REFCKON is 0 and
+        // the RTC is not in initialization mode."
+        if self.shift_due.is_some() || self.cr & CR_REFCKON != 0 || self.initf() {
+            return;
+        }
+        let subfs = value & 0x7fff;
+        let add1s = value & (1 << 31) != 0;
+        if self.binary() {
+            // The 32-bit counter takes `SUBFS` as it is; `ADD1S` "has no
+            // effect in binary mode" and steps the calendar in mixed mode
+            // (RM0456 §63.3.14).
+            self.ss = self.ss.wrapping_add(subfs);
+            if add1s && self.bin() >= 2 {
+                self.live.tick_second();
+            }
+        } else {
+            // `SUBFS` *delays* the clock by that many fractions of a second,
+            // and the counter runs down, so a delay is an addition.
+            let period = self.prediv_s() + 1;
+            self.ss = (self.ss + subfs % period) % period;
+            if add1s {
+                self.live.tick_second();
+            }
+        }
+        self.shift_due = Some(self.tick + SYNC_CYCLES);
+        if self.may_refresh() {
+            self.refresh_shadow();
+        }
+    }
+
+    /// A `CALR` write, `value` already masked to the variant's bits.
+    fn write_calr(&mut self, value: u32) {
+        self.calr = value;
+        // `RECALPF` stands until the calibration cycle in flight ends. The
+        // real cycle is up to thirty-two seconds; what firmware needs is that
+        // the flag take *some* time, so this model uses the synchronisation
+        // delay and leaves the rate uncorrected. See the module documentation.
+        self.recalp_due = Some(self.tick + SYNC_CYCLES);
     }
 }
 
@@ -1654,8 +2086,17 @@ impl MemOps for Registers {
         let [a, b, c, d] = dst else {
             return Err(BusError::BadAccess);
         };
+        if !self.gate.live() {
+            // No APB clock: the registers read zero (`gate`).
+            (*a, *b, *c, *d) = (0, 0, 0, 0);
+            return Ok(());
+        }
         self.sync(attrs);
-        let bytes = self.read_register(offset & !3, attrs.debug).to_le_bytes();
+        let value = match self.variant {
+            Variant::L4 => self.read_register(offset & !3, attrs.debug),
+            Variant::U5 => self.read_u5(offset & !3, self.who(attrs)),
+        };
+        let bytes = value.to_le_bytes();
         (*a, *b, *c, *d) = (bytes[0], bytes[1], bytes[2], bytes[3]);
         if !attrs.debug {
             self.settle();
@@ -1673,9 +2114,17 @@ impl MemOps for Registers {
             // Neither has a harmless version (`ROADMAP.md` §15, invariant 5).
             return Err(BusError::BadAccess);
         }
+        if !self.gate.live() || !self.writable() {
+            // No APB clock, or `DBP` holding the backup domain shut: the
+            // write is dropped and the bus sees an ordinary store.
+            return Ok(());
+        }
         self.sync(attrs);
         let value = u32::from_le_bytes([*a, *b, *c, *d]);
-        let out = self.write_register(offset & !3, value);
+        let out = match self.variant {
+            Variant::L4 => self.write_register(offset & !3, value),
+            Variant::U5 => self.write_u5(offset & !3, value, self.who(attrs)),
+        };
         // Outside the critical section, as `drive` requires.
         self.drive(out);
         self.settle();
@@ -1715,29 +2164,55 @@ impl Rtc {
             Some(text) => parse_epoch(text)?,
             None => Calendar::default(),
         };
+        let variant_name = String::from(r.or_str("variant", "l4")?);
+        let tzen = r.or("tzen", false)?;
         r.touch("clock");
         r.finish()?;
-        Ok(Rtc::with_epoch(epoch))
+        let variant = Variant::from_name(&variant_name).ok_or_else(|| {
+            Error::Property(format!(
+                "`variant` is `{variant_name}`; it must be one of {:?}",
+                Variant::NAMES
+            ))
+        })?;
+        if tzen && variant != Variant::U5 {
+            return Err(Error::Property(String::from(
+                "`tzen` is the U5's TrustZone option bit; only `variant = \"u5\"` has it",
+            )));
+        }
+        Ok(Rtc::build(epoch, variant, tzen))
     }
 
-    /// Build one directly — the route a test takes.
+    /// Build one directly — the route a test takes. The L4 block.
     #[must_use]
     pub fn with_epoch(epoch: Calendar) -> Rtc {
+        Rtc::build(epoch, Variant::L4, false)
+    }
+
+    /// Build one of `variant`, with `tzen` the U5's TrustZone option bit.
+    #[must_use]
+    pub fn build(epoch: Calendar, variant: Variant, tzen: bool) -> Rtc {
         let regs = Arc::new(Registers {
-            state: Mutex::with_rank(LockRank::DEVICE, State::new(epoch)),
+            state: Mutex::with_rank(LockRank::DEVICE, State::new(epoch, variant)),
             epoch,
+            variant,
+            tzen,
+            gate: ClockGate::new(),
+            dbp_wired: AtomicBool::new(false),
+            dbp: AtomicBool::new(false),
             rtcen: AtomicU32::new(0),
             rtcen_wired: AtomicU32::new(0),
             alarm_out: Mutex::with_rank(LockRank::WIRE, None),
             wakeup_out: Mutex::with_rank(LockRank::WIRE, None),
             stamp_out: Mutex::with_rank(LockRank::WIRE, None),
+            irq_out: Mutex::with_rank(LockRank::WIRE, None),
+            irq_s_out: Mutex::with_rank(LockRank::WIRE, None),
             lazy: LazyLink::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
         });
         let region = Arc::new(Region::io(
             "rtc",
-            REGISTER_BYTES,
+            variant.register_bytes(),
             Arc::clone(&regs) as Arc<dyn MemOps>,
         ));
         Rtc {
@@ -1753,13 +2228,19 @@ impl Rtc {
         self.regs.epoch
     }
 
+    /// Which block this is.
+    #[must_use]
+    pub fn variant(&self) -> Variant {
+        self.regs.variant
+    }
+
     /// The live calendar, whatever the shadow registers say.
     #[must_use]
     pub fn calendar(&self) -> Calendar {
         self.regs.state.lock().live
     }
 
-    /// One backup register.
+    /// One backup register. A U5's block has none and its words stay zero.
     ///
     /// # Panics
     ///
@@ -1818,7 +2299,11 @@ impl Device for Rtc {
             // changes nothing either: the backup domain is the part of the
             // chip those modes keep powered (RM0434 §5.4.10, §5.4.11), which
             // is how an RTC alarm can be what ends them.
-            ResetKind::Warm | ResetKind::Bus | ResetKind::Wake => {}
+            ResetKind::Warm | ResetKind::Bus | ResetKind::Wake => {
+                if self.regs.variant == Variant::U5 {
+                    self.regs.system_reset_u5();
+                }
+            }
         }
     }
 
@@ -1876,19 +2361,38 @@ impl Device for Rtc {
         // and without this the two would disagree and the next catch-up would
         // advance the calendar by however long the machine had been running.
         w.write_u64(state.tick)?;
+        let write_due = |w: &mut ChunkWriter<'_>, deadline: Option<u64>| -> Result<()> {
+            match deadline {
+                None => w.write_bool(false),
+                Some(at) => {
+                    w.write_bool(true)?;
+                    w.write_u64(at)
+                }
+            }
+        };
         for deadline in [
             state.initf_due,
             state.shadow_due,
             state.shift_due,
             state.recalp_due,
         ] {
-            match deadline {
-                None => w.write_bool(false)?,
-                Some(at) => {
-                    w.write_bool(true)?;
-                    w.write_u64(at)?;
-                }
+            write_due(w, deadline)?;
+        }
+        // The U5's registers follow, and only on a U5: the L4's chunk stays
+        // the encoding it always was, so no migration is owed.
+        if state.u5() {
+            for word in [
+                state.icsr_mode,
+                state.seccfgr,
+                state.privcfgr,
+                state.alrabin,
+                state.alrbbin,
+            ] {
+                w.write_u32(word)?;
             }
+            w.write_bool(state.ssclr_reload)?;
+            write_due(w, state.alra_clr_due)?;
+            write_due(w, state.alrb_clr_due)?;
         }
         Ok(())
         // `rtcen` is absent on purpose: it is RCC's `BDCR.RTCEN`, RCC's
@@ -1897,7 +2401,7 @@ impl Device for Rtc {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
-        let mut state = State::new(self.regs.epoch);
+        let mut state = State::new(self.regs.epoch, self.regs.variant);
         for cal in [&mut state.live, &mut state.shadow] {
             *cal = Calendar {
                 second: r.read_u8()?,
@@ -1951,6 +2455,27 @@ impl Device for Rtc {
         ] {
             *deadline = r.read_bool()?.then(|| r.read_u64()).transpose()?;
         }
+        if state.u5() {
+            for word in [
+                &mut state.icsr_mode,
+                &mut state.seccfgr,
+                &mut state.privcfgr,
+                &mut state.alrabin,
+                &mut state.alrbbin,
+            ] {
+                *word = r.read_u32()?;
+            }
+            state.ssclr_reload = r.read_bool()?;
+            for deadline in [&mut state.alra_clr_due, &mut state.alrb_clr_due] {
+                *deadline = r.read_bool()?.then(|| r.read_u64()).transpose()?;
+            }
+            if state.icsr_mode & !u5::ICSR_MODE != 0 {
+                return Err(Error::State(format!(
+                    "snapshot has an RTC ICSR mode of {:#x}, outside BIN and BCDU",
+                    state.icsr_mode
+                )));
+            }
+        }
 
         // A calendar out of range would never carry, and a prescaler position
         // past its own reload would count the first second short. Neither is a
@@ -1973,8 +2498,9 @@ impl Device for Rtc {
                 )));
             }
         }
-        if state.ss > state.prediv_s()
-            || state.shadow_ss > state.prediv_s()
+        // In binary and mixed mode `SS` is a free-running 32-bit counter and
+        // any value is one it reaches.
+        if (!state.binary() && (state.ss > state.prediv_s() || state.shadow_ss > state.prediv_s()))
             || u64::from(state.apre) >= state.apre_period()
         {
             return Err(Error::State(format!(
@@ -2018,15 +2544,19 @@ impl Device for Rtc {
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
+        let u5 = self.regs.variant == Variant::U5;
         let cell = match port {
             ALARM_PIN => &self.regs.alarm_out,
             WAKEUP_PIN => &self.regs.wakeup_out,
             STAMP_PIN => &self.regs.stamp_out,
+            IRQ_PIN if u5 => &self.regs.irq_out,
+            IRQ_S_PIN if u5 => &self.regs.irq_s_out,
             _ => {
                 return Err(Error::Config {
                     at: String::from(port),
                     message: format!(
-                        "an RTC drives `{ALARM_PIN}`, `{WAKEUP_PIN}` and `{STAMP_PIN}`"
+                        "an RTC drives `{ALARM_PIN}`, `{WAKEUP_PIN}` and `{STAMP_PIN}`, and a \
+                         `variant = \"u5\"` one `{IRQ_PIN}` and `{IRQ_S_PIN}` too"
                     ),
                 });
             }
@@ -2041,6 +2571,9 @@ impl Device for Rtc {
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        if let Some(pin) = gate::sink(&self.regs, port, sources) {
+            return Some(pin);
+        }
         let kind = match port {
             RTCEN_PIN => {
                 self.regs.rtcen_wired.store(1, Ordering::Relaxed);
@@ -2048,6 +2581,10 @@ impl Device for Rtc {
             }
             BDRST_PIN => InputKind::Bdrst,
             TS_PIN => InputKind::Timestamp,
+            DBP_PIN => {
+                self.regs.dbp_wired.store(true, Ordering::Relaxed);
+                InputKind::Dbp
+            }
             _ => return None,
         };
         let pin = Arc::new(InputPin {
@@ -2090,13 +2627,28 @@ pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
     summary: "STM32 real-time clock: the BCD calendar, both alarms, the wakeup timer and \
-              thirty-two backup registers",
-    properties: &[PropertySpec {
-        name: "epoch",
-        kind: ValueKind::Str,
-        required: false,
-        summary: "the calendar a backup-domain reset installs, `YYYY-MM-DDTHH:MM:SS`, 2000-2099",
-    }],
+              thirty-two backup registers; the U5's block with its binary mode and TrustZone",
+    properties: &[
+        PropertySpec {
+            name: "epoch",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the calendar a backup-domain reset installs, `YYYY-MM-DDTHH:MM:SS`, \
+                      2000-2099",
+        },
+        PropertySpec {
+            name: "variant",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "`l4` (default: the F2/F4/F7/L4/WB/H7 block) or `u5` (RM0456 §63)",
+        },
+        PropertySpec {
+            name: "tzen",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "`variant = \"u5\"`: the TZEN option bit (default false)",
+        },
+    ],
     construct: |props| Ok(Box::new(Rtc::new(props)?)),
 };
 
@@ -2121,16 +2673,22 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `st.rtc`.
 #[must_use]
 pub fn schema() -> ClassSchema {
-    ClassSchema::new(CLASS_NAME)
+    let schema = ClassSchema::new(CLASS_NAME)
         .prop(PropSchema::new("epoch", ValueKind::Str))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(Variant::NAMES))
+        .prop(PropSchema::new("tzen", ValueKind::Bool))
         .region("")
         .region("regs")
         .port(ALARM_PIN, PortDir::Out)
         .port(WAKEUP_PIN, PortDir::Out)
         .port(STAMP_PIN, PortDir::Out)
+        .port(IRQ_PIN, PortDir::Out)
+        .port(IRQ_S_PIN, PortDir::Out)
         .port(RTCEN_PIN, PortDir::In)
         .port(BDRST_PIN, PortDir::In)
         .port(TS_PIN, PortDir::In)
+        .port(DBP_PIN, PortDir::In);
+    gate::ports(schema)
 }
 
 // ---------------------------------------------------------------------------
@@ -2146,6 +2704,8 @@ enum InputKind {
     Bdrst,
     /// The timestamp input.
     Timestamp,
+    /// `PWR_DBPR.DBP`.
+    Dbp,
 }
 
 /// One of the RTC's inputs, as something a wire can drive.
@@ -2179,6 +2739,7 @@ impl WireSink for InputPin {
                 }
             }
             InputKind::Timestamp => self.regs.set_ts(high),
+            InputKind::Dbp => self.regs.dbp.store(high, Ordering::Relaxed),
         }
     }
 }

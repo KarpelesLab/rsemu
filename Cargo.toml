@@ -3049,8 +3049,13 @@ dev-stm32-flash-h7 = []
 # and on `ck_spre`; a timestamp input; and backup registers that survive a
 # system reset and go only to `BDCR.BDRST`. Consumes RCC's `rtcen` and `bdrst`
 # outputs -- their first consumer. `CALR` smooth calibration and tamper
-# detection are storage, not behaviour. Written from ST RM0351 §37 and ST
-# RM0090 §26; no emulator source was consulted (ROADMAP.md §1). `no_std +
+# detection are storage, not behaviour. `variant = "u5"` is the STM32U5's
+# block (RM0456 §63): ICSR/SR/MISR/SMISR/SCR at their own offsets, the binary
+# and mixed modes with the 32-bit SS counter, ALRxFCLR, WUTOCLR, the
+# per-function TrustZone and privilege of SECCFGR/PRIVCFGR, and `irq`/`irq-s`
+# for RTC_IRQn/RTC_S_IRQn; its backup registers are TAMP's. Both take `dbp`
+# and the APB clock gate. Written from ST RM0351 §37, ST RM0090 §26 and ST
+# RM0456 §63; no emulator source was consulted (ROADMAP.md §1). `no_std +
 # alloc`, no `unsafe`, no dependencies.
 dev-stm32-rtc = []
 
