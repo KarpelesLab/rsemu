@@ -1,5 +1,6 @@
 # bitbox02 — a BitBox02 hardware wallet (Shift Crypto), around its ATSAMD51J20A.
 #
+#   scripts/bitbox02-image.py firmware-bitbox02-btconly.v9.29.0.signed.bin bitbox02.img
 #   rsemu run bitbox02 --media firmware=bitbox02.img
 #
 # machines/samd51j20a.machine, with the parts of the BitBox02 board its
@@ -18,8 +19,19 @@
 # signatures against keys it keeps in its own flash, which a factory writes.
 # The image instead puts the application, header stripped, at 0x10000 and a
 # copy of its first 0x400 bytes (the vector table) at zero, so the core
-# boots straight into it; the rest of the first 64 KiB is erased (0xFF).
-# tests/bitbox02_board.rs builds exactly that from a signed binary.
+# boots straight into it, and carries the flash a factory leaves behind
+# (the layout is BitBox's own `src/flags.h` and `src/memory/`, Apache-2.0):
+#
+#   0x0e000  the shared chunk: the MCU's halves of the three secure chip
+#            keys (here all zero), everything else erased;
+#   0xe8000  chunk 0: `factory_setup_done` (0x55) and the other halves —
+#            the keys themselves, as the halves are zero;
+#   0xea000  chunk 1: the salt root and the noise static key a first
+#            boot would have drawn (0x60..0x7f and 0x80..0x9f), everything
+#            else erased.
+#
+# Everything else is erased (0xFF). scripts/bitbox02-image.py builds it from
+# a released `*.signed.bin`; tests/bitbox02_board.rs does the same.
 #
 # ---------------------------------------------------------------------------
 # The secure chip
@@ -34,12 +46,13 @@
 # (`src/atecc/atecc.c`, Apache-2.0, © Shift Crypto AG), Counter[0] at
 # 2097151 − 730500 as its factory setup leaves it, and `slots-locked = 7`.
 #
-# What a factory also does is write the three keys into slots 0-2 and the
-# MCU's halves of them into its flash, from the same random draw. Here the
-# firmware draws its halves on first boot (`memory_setup`) and the chip's
-# slots hold none of them, so the firmware starts, scans the sliders and
-# runs its UI, but an operation that uses those keys — setting or entering
-# a device password — fails as it would on a mismatched unit.
+# A factory also draws the three keys and writes them both into slots 0-2
+# and, split in two, into the MCU's flash. This unit's keys are fixed and
+# public — 0x00..0x1f (I/O protection), 0x20..0x3f (authorisation),
+# 0x40..0x5f (encryption) — held in the chip's slots below and in the
+# image's chunk 0, so the firmware's own key derivations agree with the
+# chip's, and setting or entering a device password works. They protect
+# nothing: an emulated BitBox02 is not a wallet.
 #
 # The firmware wakes the chip by driving SDA (PA23) low as a GPIO for tWLO
 # and then handing the pin back to SERCOM5, which is why PA23 is wired to
@@ -54,8 +67,7 @@
 # through the PTC touch port `ptc` (`dev::samd51::adc::ptc`), in
 # femtofarads per line. About 2 pF on a line is a firm touch.
 #
-# Not here: the OLED (an SH1107 on an SPI SERCOM, for which this tree has no
-# model), the USB-C port's host side beyond `usb-bus`, and the BitBox02
+# Not here: the USB-C port's host side beyond `usb-bus`, and the BitBox02
 # Plus's Bluetooth chip.
 
 include "samd51j20a.machine"
@@ -69,6 +81,9 @@ machine "bitbox02" extends "samd51j20a" {
     seed         = seed
     bus          = "sercom5-i2c"
     config-hex   = "0123 68ee 0000 6002 8a1d de66 ee01 0100 c000 0000 8080 8080 8080 a020 8042 8320 8362 8320 c242 c242 c242 c242 c242 c242 c242 c242 01ff ffff 0000 0000 ffff ffff 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 ffff 0204 0000 0000 7c00 7c00 fc01 dc01 dc01 f301 d301 d301 dc01 dc01 dc01 dc01 dc01 dc01 dc01 dc01"
+    # Slots 0-2: the I/O protection, authorisation and encryption keys a
+    # factory writes, the same ones the image's flash holds (see "The image").
+    data-hex     = "00010203 04050607 08090a0b 0c0d0e0f 10111213 14151617 18191a1b 1c1d1e1f ffffffff 20212223 24252627 28292a2b 2c2d2e2f 30313233 34353637 38393a3b 3c3d3e3f ffffffff 40414243 44454647 48494a4b 4c4d4e4f 50515253 54555657 58595a5b 5c5d5e5f"
     lock         = "data"
     slots-locked = 7
     counter0     = 1366651

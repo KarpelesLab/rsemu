@@ -13,6 +13,9 @@
 //!
 //! What is checked, black-box:
 //!
+//! * the unit is factory-installed: the firmware keeps the key halves in the
+//!   image's flash rather than drawing its own, so they agree with the
+//!   secure chip's slots;
 //! * the firmware gets past its secure chip check — which needs the ATECC
 //!   provisioned, woken through its SDA pin and read at I²C speed — and its
 //!   SmartEEPROM set-up, to its main loop, where QTouch scans the sliders:
@@ -34,11 +37,32 @@ const ADC0: u64 = 0x4300_1c00;
 /// v9.29.0's pointer to the SH1107 screen buffer (128 × 64, a bit a pixel).
 const SCREEN_PTR: u64 = 0x2000_6020;
 
+/// The flash a factory leaves behind, as machines/bitbox02.machine and
+/// scripts/bitbox02-image.py lay it out: offsets from BitBox's own
+/// `src/flags.h` and `src/memory/` (Apache-2.0).
+const SHARED: usize = 0xe000;
+const CHUNK_0: usize = 0xe8000;
+const CHUNK_1: usize = 0xea000;
+
+/// The image the board boots: see machines/bitbox02.machine, "The image".
 fn image(signed: &[u8]) -> Vec<u8> {
     let app = &signed[588..];
-    let mut image = vec![0xffu8; 0x10000 + app.len()];
+    let mut image = vec![0xffu8; (0x10000 + app.len()).max(CHUNK_1 + 0x2000)];
     image[..0x400].copy_from_slice(&app[..0x400]);
-    image[0x10000..].copy_from_slice(app);
+    image[0x10000..0x10000 + app.len()].copy_from_slice(app);
+    // The MCU's key halves: zero.
+    image[SHARED + 4..SHARED + 100].fill(0);
+    // Factory-installed, and the other halves: the keys the secure chip
+    // holds, 0x00..0x5f.
+    image[CHUNK_0] = 0x55;
+    for (i, b) in image[CHUNK_0 + 4..CHUNK_0 + 100].iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    // The noise static key and the salt root a first boot would draw.
+    for i in 0..32 {
+        image[CHUNK_1 + 4 + i] = 0x80 + i as u8;
+        image[CHUNK_1 + 196 + i] = 0x60 + i as u8;
+    }
     image
 }
 
@@ -88,6 +112,17 @@ fn a_released_firmware_reaches_its_main_loop_and_takes_a_tap() {
         "ADC0 converts the PTC's output"
     );
     assert_ne!(peek(&idle, ADC0 + 0x28, Width::U32), 0, "on some Y line");
+    // The factory's keys are the ones the firmware uses: it found the unit
+    // installed and drew none of its own.
+    for at in (CHUNK_0 + 4..CHUNK_0 + 100).step_by(4) {
+        let i = (at - CHUNK_0 - 4) as u32;
+        let expect = u32::from_le_bytes([i as u8, i as u8 + 1, i as u8 + 2, i as u8 + 3]);
+        assert_eq!(
+            peek(&idle, at as u64, Width::U32),
+            u64::from(expect),
+            "chunk 0 at {at:#x}"
+        );
+    }
 
     let (mut tapped, options) = boot(firmware);
     run_ms(&mut tapped, 1_700);

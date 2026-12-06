@@ -206,8 +206,9 @@ will not start without, and runs a released firmware to its main loop:
   leaves it — the configuration zone the firmware checks it against (its
   `_configuration`, `src/atecc/atecc.c`, Apache-2.0, © Shift Crypto AG),
   both zones locked, slots 0–2 locked, `Counter[0]` where its factory setup
-  puts it. Its key slots do not hold the keys the firmware draws on first
-  boot, so a password set or unlock fails as on a mismatched unit;
+  puts it. Slots 0–2 hold this unit's I/O protection, authorisation and
+  encryption keys, fixed and public (0x00..0x5f), the same ones the image's
+  flash holds, so the firmware's key derivations agree with the chip's;
 * PA23 wired to the part's SDA pin, because the firmware wakes the chip by
   driving SDA low as a GPIO and handing the pin back to SERCOM5;
 * the sliders on ADC0's PTC, touched through the `ptc` port.
@@ -215,8 +216,14 @@ will not start without, and runs a released firmware to its main loop:
 The image is the application at 0x10000 (a released `*.signed.bin` minus its
 588-byte header) with its first 0x400 bytes also at zero, so the core boots
 straight into it; the boot loader, which checks signatures against keys a
-factory writes into its flash, is not run. The OLED (an SH1107) has no model
-here, so the picture is only in the firmware's SRAM buffer.
+factory writes into its flash, is not run. It also carries the flash a
+factory leaves behind — the shared chunk with the MCU's key halves at
+0xe000, chunk 0 marked factory-installed with the other halves at 0xe8000,
+and chunk 1's salt root and noise static key at 0xea000 (BitBox's own
+`src/flags.h` and `src/memory/`, Apache-2.0) — so the firmware finds the
+unit installed and keeps those keys rather than drawing new ones that no
+secure chip would hold. `scripts/bitbox02-image.py` builds it from a
+released `*.signed.bin`.
 
 Bringing the firmware this far found two defects of the SAM D5x model and
 two gaps in the ATECC's, fixed with it: the RTC stopped with `PRESCALER` off, where §21.8.1 has it
