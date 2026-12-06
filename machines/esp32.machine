@@ -297,4 +297,25 @@ machine "esp32" {
   # schematic, camera connector pin 7), where esp32-camera's driver takes a
   # GPIO interrupt at each frame start; I2S0 sees it as its DVP input.
   wire i2s0.vsync -> gpio.in22
+
+  # -- the wheel and the front button ----------------------------------------
+  #
+  # A jog wheel (the schematic's S1, a Panasonic EVQWKA001: two step contacts
+  # and a push switch, common to ground) and the front button, each pulling
+  # its pin low while closed against a 10K pull-up. Which GPIO each reaches is
+  # what the firmware configures its buttons on, the schematic's text being
+  # ambiguous: the wheel's steps on GPIO 37 (back) and 39 (forward), its push
+  # on GPIO 38, the front button on GPIO 33. A one-row `keypad.matrix` whose
+  # row is tied to ground, pressed from the host by name
+  # (src/host/input/keypad.rs): Left and Right step the wheel, Return pushes
+  # it, F1 (or 1) is the front button. S3, the power key, is the AXP192's.
+  object buttons "keypad.matrix" {
+    rows = 1, cols = 4
+    layout = "left,right,press,key1"
+  }
+  wire gnd -> buttons.row0
+  wire buttons.col0 -> gpio.in37 { pull = "up" }   # wheel: back
+  wire buttons.col1 -> gpio.in39 { pull = "up" }   # wheel: forward
+  wire buttons.col2 -> gpio.in38 { pull = "up" }   # wheel push
+  wire buttons.col3 -> gpio.in33 { pull = "up" }   # front button
 }

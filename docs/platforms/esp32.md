@@ -218,6 +218,22 @@ ROM call unanswered and no restart:
   I2C parts at 0x47 and 0x66, TinyUSB on the USB OTG core, and its ST7789 on
   GP-SPI3.
 
+**Jade is operated from the host keyboard.** Each board's buttons are a
+`keypad.matrix` (a switch per button, its row tied to ground, each column a
+pulled-up GPIO), pressed by name through the keypad's host object — the
+record/replay seam's channel, so a recording replays the presses:
+
+| Host key | Jade v1.1 (`esp32`) | Jade Plus (`esp32s3`) |
+| --- | --- | --- |
+| Left / Right | the wheel, a step back / forward (GPIO 37 / 39) | the side buttons, back / forward (GPIO 38 / 39) |
+| Return | the wheel's push (GPIO 38) | the front button: select (GPIO 40) |
+| F1 or `1` | the front button: select (GPIO 33) | — |
+
+The pins are the ones the firmware configures its buttons on (the
+schematics name the switches; their text layer is ambiguous about the
+pins). The v1.1's first touch only wakes its UI. `tests/esp_idf.rs` steps
+each board from its main screen through the menu and into "Set Up Jade".
+
 Each needs its partition table where Jade keeps it: 0x9000 on the Jade
 v1.1, 0x8000 on the Jade Plus; `build-esp-idf-images.sh` lays the images
 out that way. The pins come from the boards' published schematics; nothing
@@ -225,9 +241,8 @@ of Jade's source is read.
 
 ## What is left
 
-- Jade beyond its first screen: no input reaches it yet. The buttons and
-  the v1.1's wheel are GPIOs nobody drives, no USB host enumerates the S3's
-  OTG port (Jade's companion app talks over it), and BLE is not here.
+- No USB host enumerates the S3's OTG port yet (Jade's companion app talks
+  over it), and BLE is not here: Jade is operated from its buttons only.
 - The Jade Plus's power-management MCU (an STM32G030 at I2C address 0x66,
   running Blockstream's firmware) is a register-file stand-in: its protocol
   is documented nowhere this project may read, so battery and charge

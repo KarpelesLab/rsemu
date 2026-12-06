@@ -313,4 +313,22 @@ machine "esp32s3" {
 
   # -- the board -------------------------------------------------------------
   wire gpio.out48 -> tft.dc
+
+  # -- the buttons ----------------------------------------------------------
+  #
+  # Three buttons, each pulling its pin low while held: two on the side,
+  # which step Jade's menus back and forward, and the front one, which
+  # selects. The board's published schematic names their nets (USER_BUT_T,
+  # USER_BUT_D, USER_BUT_A); which GPIO each lands on -- 38, 39 and 40 -- is
+  # what the firmware configures as pulled-up inputs and answers to. A
+  # one-row `keypad.matrix` with its row tied to ground, pressed from the
+  # host by name: Left and Right the side buttons, Return the front one.
+  object buttons "keypad.matrix" {
+    rows = 1, cols = 3
+    layout = "left,right,press"
+  }
+  wire gnd -> buttons.row0
+  wire buttons.col0 -> gpio.in38 { pull = "up" }   # back
+  wire buttons.col1 -> gpio.in39 { pull = "up" }   # forward
+  wire buttons.col2 -> gpio.in40 { pull = "up" }   # front: select
 }

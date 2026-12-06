@@ -42,6 +42,7 @@ struct Board {
     machine: Machine,
     console: Arc<CharPort>,
     panel: PanelScanout,
+    hosts: Arc<rsemu::core::hosts::HostObjects>,
     size: (u32, u32),
 }
 
@@ -57,6 +58,7 @@ fn boot(machine: &str, flash: &[u8], size: (u32, u32)) -> Board {
     Board {
         console: ports::open(&options.realize.hosts, "console").expect("UART0 opened it"),
         panel: capture::take(&options.realize.hosts).expect("the board has a panel"),
+        hosts: options.realize.hosts.clone(),
         machine: m,
         size,
     }
@@ -94,6 +96,28 @@ impl Board {
         }
         let path = PathBuf::from(dir).join(format!("{name}.ppm"));
         std::fs::write(&path, ppm).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    }
+
+    /// The panel's picture as bytes, for telling two screens apart.
+    fn picture(&self) -> Vec<u8> {
+        let mut s = Surface::new(PixelFormat::RGB888, self.size.0, self.size.1);
+        self.panel.capture(&mut s);
+        (0..self.size.1)
+            .filter_map(|y| s.row(y).map(|r| r[..(self.size.0 * 3) as usize].to_vec()))
+            .flatten()
+            .collect()
+    }
+
+    /// Press the button the board's keypad names `name` for 150 ms, as a
+    /// finger does, then let the firmware draw for 700 ms.
+    fn press(&mut self, name: &str) {
+        let keys = rsemu::dev::keypad::keys::get(&self.hosts, "keypad")
+            .expect("a keypad port")
+            .expect("the board's buttons opened it");
+        assert!(keys.press(name, true), "the board has a `{name}` button");
+        self.run_until(150, |_, _| false);
+        keys.press(name, false);
+        self.run_until(700, |_, _| false);
     }
 
     /// How many of the panel's pixels differ from its commonest colour: what
@@ -209,5 +233,60 @@ fn jade_plus_firmware_reaches_its_ui_on_the_esp32s3() {
         "jade-esp32s3.bin",
         (170, 320),
         15_000,
+    );
+}
+
+/// Jade booted to its main screen, then operated through the board's
+/// buttons — host keys pressed by name through the keypad's host object,
+/// the record/replay seam's channel — into the "Set Up Jade" menu. The main
+/// screen holds still while nobody touches it, and the presses take it
+/// somewhere else.
+fn jade_menu(machine: &str, image: &str, app: &str, size: (u32, u32), keys: &[&str]) {
+    let (Some(mut flash), Some(fw)) = (
+        file("RSEMU_ESP_IDF_IMAGES", image),
+        file("RSEMU_JADE_FIRMWARE", app),
+    ) else {
+        eprintln!("RSEMU_ESP_IDF_IMAGES or RSEMU_JADE_FIRMWARE is not set; skipping {machine}");
+        return;
+    };
+    flash[0x1_0000..0x1_0000 + fw.len()].copy_from_slice(&fw);
+    let mut b = boot(machine, &flash, size);
+    let pixels = (size.0 * size.1) as usize;
+    b.run_until(15_000, |_, b| b.lit() > pixels * 3 / 10);
+    b.run_until(1000, |_, _| false);
+    let main = b.picture();
+    b.run_until(1000, |_, _| false);
+    assert_eq!(b.picture(), main, "the main screen holds still untouched");
+    b.dump(&format!("menu-{machine}-0"));
+    for (i, k) in keys.iter().enumerate() {
+        b.press(k);
+        b.dump(&format!("menu-{machine}-{}", i + 1));
+    }
+    assert_ne!(b.picture(), main, "the buttons took Jade into a menu");
+}
+
+#[test]
+fn jade_buttons_open_the_setup_menu_on_the_esp32() {
+    // The first touch only wakes the UI; then the wheel steps forward to
+    // "Scan SeedQR" and back to "Set Up Jade", and the front button opens it.
+    jade_menu(
+        "esp32",
+        "flash-esp32.bin",
+        "jade-esp32.bin",
+        (135, 240),
+        &["right", "right", "left", "key1"],
+    );
+}
+
+#[test]
+fn jade_plus_buttons_open_the_setup_menu_on_the_esp32s3() {
+    // A side button steps to "Options" and the other back to "Set Up Jade";
+    // the front button opens it.
+    jade_menu(
+        "esp32s3",
+        "flash-esp32s3.bin",
+        "jade-esp32s3.bin",
+        (170, 320),
+        &["right", "left", "press"],
     );
 }
