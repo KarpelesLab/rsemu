@@ -49,7 +49,9 @@
 //! * 7-bit and 10-bit master addressing, including the repeated START with
 //!   `1111 0XX1` that turns a 10-bit write into a 10-bit read.
 //! * `ACK`, so a master receiver ends a sequential read the way the datasheet
-//!   of every part on the bus expects; `AF` when nothing answers; `ARLO` when
+//!   of every part on the bus expects, and `POS`, which moves the acknowledge
+//!   `ACK` controls onto the *next* byte for the two-byte reception (RM0090
+//!   Rev 19 §27.3.3); `AF` when nothing answers; `ARLO` when
 //!   another master wins the line; `BUSY` and `MSL`.
 //! * `CCR`, `DUTY` and `F/S` as the actual SCL timing, so a transfer costs the
 //!   virtual time the guest's clock configuration asks for.
@@ -150,8 +152,10 @@ const CLASS_NAME: &str = "st.i2c";
 /// The snapshot chunk version. Bump with the encoding, never on its own.
 ///
 /// Version 4 added the transactional bus's open transaction
-/// ([`I2cBus::restore_transaction`]).
-const STATE_VERSION: u32 = 4;
+/// ([`I2cBus::restore_transaction`]); version 5 appends the acknowledge `POS`
+/// latched for the next received byte ([`State::pos_ack`], and [`migrations`]
+/// for the step).
+const STATE_VERSION: u32 = 5;
 
 /// How many bytes of address space the register block occupies.
 ///
@@ -177,6 +181,14 @@ const CR1_START: u32 = 1 << 8;
 const CR1_STOP: u32 = 1 << 9;
 /// `CR1` bit 10: return an acknowledge after a received byte.
 const CR1_ACK: u32 = 1 << 10;
+/// `CR1` bit 11: `POS`, the acknowledge `ACK` controls is the *next* byte's.
+///
+/// RM0090 Rev 19 §27.6.1: "0: ACK bit controls the (N)ACK of the current byte
+/// being received in the shift register. 1: ACK bit controls the (N)ACK of the
+/// next byte which will be received in the shift register." It exists for the
+/// two-byte master reception of §27.3.3, and "is cleared by hardware when
+/// PE=0".
+const CR1_POS: u32 = 1 << 11;
 /// `CR1` bit 15: software reset.
 const CR1_SWRST: u32 = 1 << 15;
 /// Everything `CR1` defines. Bits 2 and 14 are reserved and read back zero.
@@ -520,6 +532,20 @@ struct State {
     /// Whether the master refused the last byte it read, which ends the
     /// sequential read (UM10204 §3.1.6) — no further byte may be clocked.
     rx_done: bool,
+    /// The acknowledge the next received byte gets while `CR1.POS` is set:
+    /// `CR1.ACK` as it stood when the previous nine-bit slot (the address, or
+    /// the byte before) finished.
+    ///
+    /// RM0090 Rev 19 §27.3.3, "Case of two bytes to be received": set `POS`
+    /// and `ACK`, wait for `ADDR`, clear `ADDR`, **clear `ACK`**, wait for
+    /// `BTF`, program `STOP`, read `DR` twice. The first byte is acknowledged
+    /// although `ACK` is already clear while it is clocked in, and the second
+    /// is NACKed — so under `POS` an `ACK` change lands on the byte *after* the
+    /// one in the shift register. RM0008's spelling of the same procedure
+    /// clears `ACK` and sets `POS` while `ADDR` still stretches SCL, before the
+    /// first byte starts, and the first byte is still acknowledged: the value
+    /// is taken at the end of the slot before, not at the start of this one.
+    pos_ack: bool,
     /// Set by a **non-debug** read of `SR1`: the first half of every clearing
     /// sequence in §25.6.6.
     sr1_read: bool,
@@ -565,6 +591,7 @@ impl Default for State {
             dir: Direction::Write,
             ten: None,
             rx_done: false,
+            pos_ack: false,
             sr1_read: false,
             slave_active: false,
             gencall: false,
@@ -1073,12 +1100,17 @@ impl Shared {
                     // cleared by a read in the DR register, stretching SCL low".
                     None
                 } else {
-                    let ack = if state.cr1 & CR1_ACK != 0 {
-                        Ack::Ack
+                    // `POS` = 1 hands this byte the acknowledge latched when
+                    // the slot before it finished ([`State::pos_ack`]);
+                    // `POS` = 0 the one `ACK` says now, and a later change
+                    // retargets it while it is still being clocked in
+                    // (`RegisterPort::write_register`).
+                    let ack = if state.cr1 & CR1_POS != 0 {
+                        state.pos_ack
                     } else {
-                        Ack::Nack
+                        state.cr1 & CR1_ACK != 0
                     };
-                    Some(Op::Read(ack))
+                    Some(Op::Read(if ack { Ack::Ack } else { Ack::Nack }))
                 }
             }
             // Waiting for software, or an operation is already in flight.
@@ -1212,7 +1244,12 @@ impl Shared {
     ///
     /// Returns nothing: every outward action it implies is done by the callers,
     /// which run [`Shared::pump`] and [`Shared::update_interrupts`] afterwards.
-    fn apply(&self, event: MasterEvent) {
+    ///
+    /// `read_ack` is the acknowledge the read in flight was clocked with, when
+    /// it is one: the transactional path has already let go of the operation
+    /// by the time its byte arrives, and `ACK` itself may no longer say what
+    /// went on the ninth clock (`POS`).
+    fn apply(&self, event: MasterEvent, read_ack: Option<Ack>) {
         let mut state = self.state.lock();
         match event {
             MasterEvent::Idle | MasterEvent::Working => {}
@@ -1246,7 +1283,12 @@ impl Shared {
             }
             MasterEvent::Read(byte) => {
                 state.op = None;
-                self.on_read(&mut state, byte);
+                let ack = read_ack.unwrap_or(if state.cr1 & CR1_ACK != 0 {
+                    Ack::Ack
+                } else {
+                    Ack::Nack
+                });
+                self.on_read(&mut state, byte, ack);
             }
             MasterEvent::Stopped => {
                 state.op = None;
@@ -1338,12 +1380,14 @@ impl Shared {
         // §25.6.7: `TRA` "is set depending on the R/W bit of the address byte,
         // at the end of total address phase".
         state.tra = state.dir == Direction::Write;
+        // The first data byte's acknowledge under `POS` ([`State::pos_ack`]).
+        state.pos_ack = state.cr1 & CR1_ACK != 0;
         state.set(SR1_ADDR);
         state.stage = Stage::AddrWait;
     }
 
-    /// A byte came in.
-    fn on_read(&self, state: &mut State, byte: u8) {
+    /// A byte came in, acknowledged or not as `ack` says.
+    fn on_read(&self, state: &mut State, byte: u8, ack: Ack) {
         if state.any(SR1_RXNE) {
             // §25.6.6: `BTF` is set "in reception when a new byte is received
             // (including ACK pulse) and DR has not been read yet (RxNE=1)".
@@ -1357,10 +1401,14 @@ impl Shared {
             state.dr = byte;
         }
         state.set(SR1_RXNE);
-        if state.cr1 & CR1_ACK == 0 {
-            // We refused it, so the slave has stopped transmitting.
+        if !ack.is_ack() {
+            // We refused it, so the slave has stopped transmitting. The
+            // acknowledge that went out, not `ACK` as it reads now: under
+            // `POS` the two differ for exactly the byte that matters.
             state.rx_done = true;
         }
+        // The next byte's acknowledge under `POS` ([`State::pos_ack`]).
+        state.pos_ack = state.cr1 & CR1_ACK != 0;
     }
 
     /// Simulate forward to `target` domain ticks.
@@ -1395,22 +1443,25 @@ impl Shared {
                 if state.op.is_none() {
                     state.ticks = state.ticks.max(target);
                     self.publish(&state);
-                    false
+                    None
                 } else if state.next_edge > target {
                     state.ticks = target.max(state.ticks);
                     self.publish(&state);
-                    false
+                    None
                 } else {
                     state.ticks = state.next_edge;
-                    true
+                    Some(match state.op {
+                        Some(Op::Read(ack)) => Some(ack),
+                        _ => None,
+                    })
                 }
             };
-            if !step {
+            let Some(read_ack) = step else {
                 self.refresh_stretch();
                 return;
-            }
+            };
             let event = self.half_step();
-            self.apply(event);
+            self.apply(event, read_ack);
             {
                 let mut state = self.state.lock();
                 state.next_edge = state.ticks.saturating_add(state.half_len());
@@ -1829,6 +1880,10 @@ impl RegisterPort {
                 let had_ack = state.cr1 & CR1_ACK != 0;
                 let arm = state.sr1_read;
                 state.cr1 = value & CR1_MASK;
+                if !state.enabled() {
+                    // §27.6.1: `POS` is "cleared by hardware when PE=0".
+                    state.cr1 &= !CR1_POS;
+                }
                 if arm && state.any(SR1_STOPF) {
                     // §25.6.6: `STOPF` is "cleared by software reading the SR1
                     // register followed by a write in the CR1 register".
@@ -1849,10 +1904,16 @@ impl RegisterPort {
                     state.dualf = false;
                 }
                 let now_ack = state.cr1 & CR1_ACK != 0;
-                if had_ack != now_ack && matches!(state.op, Some(Op::Read(_))) {
+                if had_ack != now_ack
+                    && state.cr1 & CR1_POS == 0
+                    && matches!(state.op, Some(Op::Read(_)))
+                {
                     // The acknowledge belongs to the byte in the shift register
                     // (§25.6.1's `POS` = 0), so software clearing `ACK` after
                     // the second-last `RxNE` really does NACK the last byte.
+                    // With `POS` = 1 it belongs to the next one, which is
+                    // [`State::pos_ack`]'s business, and the byte in flight
+                    // keeps what it was started with.
                     let ack = if now_ack { Ack::Ack } else { Ack::Nack };
                     state.op = Some(Op::Read(ack));
                     return After::ReadAck(ack);
@@ -2101,7 +2162,9 @@ impl Device for Stm32I2c {
         // The fabric's routing, which is nobody else's to save: without it a
         // restored machine's next byte goes to no device at all. Asked for
         // with no lock of ours held — the fabric ranks above the state.
-        Transaction::save(self.shared.bus_transaction(), w)
+        Transaction::save(self.shared.bus_transaction(), w)?;
+        // Version 5, appended so the upgrade step is an append too.
+        w.write_bool(state.pos_ack)
         // The interrupt outputs are not saved: they are a pure function of the
         // flags, and `load` re-derives and re-announces them.
     }
@@ -2150,9 +2213,15 @@ impl Device for Stm32I2c {
             halves_left: r.read_u32()?,
             next_edge: r.read_u64()?,
             high_half: r.read_bool()?,
+            pos_ack: false,
         };
         let wires = ControllerWiresState::read(r)?;
         let open = Transaction::load(r)?;
+        // Version 5's append.
+        let state = State {
+            pos_ack: r.read_bool()?,
+            ..state
+        };
         {
             let mut slot = self.shared.state.lock();
             *slot = state;
@@ -2290,6 +2359,30 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// [`Error::Config`] if the class is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Stm32I2c::new(props)?)))
+}
+
+/// The upgrade steps for this class's snapshot chunk.
+///
+/// # v4 -> v5: `POS`
+///
+/// v5 appends `State::pos_ack`. A v4 build ignored `POS` and acknowledged
+/// every byte as `ACK` said at the time, so the step appends `CR1.ACK` from
+/// the chunk's own register file: the next byte gets what a v4 build would
+/// have given it.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered for this class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 4, |r, out| {
+        let ticks = r.read_u64()?;
+        let cr1 = r.read_u32()?;
+        let rest = r.take(r.remaining())?;
+        out.write_u64(ticks)?;
+        out.write_u32(cr1)?;
+        out.extend_from_slice(rest);
+        out.write_bool(cr1 & CR1_ACK != 0)
+    })
 }
 
 /// What the validator should know about `st.i2c`.

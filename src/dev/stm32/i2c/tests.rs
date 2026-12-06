@@ -1502,3 +1502,171 @@ fn an_unwired_controller_snapshotted_mid_transfer_loads_back_byte_identical() {
         assert!(stopped, "cut {cut}: never reached the STOP");
     }
 }
+
+// ---------------------------------------------------------------------------
+// `POS`: the two-byte master reception (RM0090 Rev 19 §27.3.3)
+// ---------------------------------------------------------------------------
+
+/// Which of the two published orderings of the two-byte reception to drive.
+#[derive(Debug, Clone, Copy)]
+enum TwoByte {
+    /// RM0090 Rev 19 §27.3.3: set `POS` and `ACK`, wait for `ADDR`, clear
+    /// `ADDR`, then clear `ACK` — while the first byte is being clocked in.
+    AckClearedAfterAddr,
+    /// RM0008's ordering: `ADDR` set, clear `ACK` and set `POS` while SCL is
+    /// still stretched, then clear `ADDR`.
+    AckClearedDuringAddr,
+}
+
+impl Board {
+    /// A random read of two bytes, finished the `POS` way: wait for `BTF`
+    /// (byte 1 in `DR`, byte 2 in the shift register), `STOP`, read `DR`
+    /// twice. Returns `SR1` as the wait for `BTF` found it, and the bytes.
+    fn read_two_with_pos(&mut self, address: u8, word: u8, how: TwoByte) -> (u32, [u8; 2]) {
+        poke(&self.region, CR1, CR1_PE | CR1_ACK | CR1_START);
+        self.wait(SR1_SB);
+        peek(&self.region, SR1);
+        poke(&self.region, DR, u32::from(address << 1));
+        self.wait(SR1_ADDR);
+        peek(&self.region, SR1);
+        peek(&self.region, SR2);
+        self.wait(SR1_TXE);
+        poke(&self.region, DR, u32::from(word));
+        self.wait(SR1_BTF);
+
+        let setup = match how {
+            TwoByte::AckClearedAfterAddr => CR1_PE | CR1_ACK | CR1_POS,
+            TwoByte::AckClearedDuringAddr => CR1_PE | CR1_ACK,
+        };
+        poke(&self.region, CR1, setup | CR1_START);
+        self.wait(SR1_SB);
+        peek(&self.region, SR1);
+        poke(&self.region, DR, u32::from((address << 1) | 1));
+        self.wait(SR1_ADDR);
+        match how {
+            TwoByte::AckClearedAfterAddr => {
+                peek(&self.region, SR1);
+                peek(&self.region, SR2);
+                poke(&self.region, CR1, CR1_PE | CR1_POS);
+            }
+            TwoByte::AckClearedDuringAddr => {
+                poke(&self.region, CR1, CR1_PE | CR1_POS);
+                peek(&self.region, SR1);
+                peek(&self.region, SR2);
+            }
+        }
+        let sr1 = self.wait(SR1_RXNE | SR1_BTF);
+        poke(&self.region, CR1, CR1_PE | CR1_POS | CR1_STOP);
+        let first = peek(&self.region, DR) as u8;
+        let second = peek(&self.region, DR) as u8;
+        for _ in 0..200 {
+            if peek_with(&self.region, SR2, MemAttrs::DEBUG) & SR2_MSL == 0 {
+                break;
+            }
+            self.step(1);
+        }
+        (sr1, [first, second])
+    }
+}
+
+#[test]
+fn a_two_byte_read_with_pos_acknowledges_the_first_byte_and_sets_btf_on_the_second() {
+    // rsemu#182: on the transactional link the cleared `ACK` landed on the
+    // byte in flight, so the read ended after one byte, `BTF` never set, and
+    // `DR` read back byte 1 twice.
+    for link in [Link::Transactional, Link::Wired] {
+        for how in [TwoByte::AckClearedAfterAddr, TwoByte::AckClearedDuringAddr] {
+            let mut board = Board::new(link);
+            board.init();
+            board.write_page(0x50, 0x20, &[0x01, 0x15, 0x99, 0x98]);
+            board.step(DEFAULT_EEPROM_WRITE);
+            let (sr1, bytes) = board.read_two_with_pos(0x50, 0x20, how);
+            assert_eq!(
+                sr1 & (SR1_RXNE | SR1_BTF),
+                SR1_RXNE | SR1_BTF,
+                "{link}, {how:?}"
+            );
+            assert_eq!(bytes, [0x01, 0x15], "{link}, {how:?}");
+            assert_eq!(
+                peek_with(&board.region, SR1, MemAttrs::DEBUG) & (SR1_RXNE | SR1_BTF),
+                0,
+                "{link}, {how:?}: both bytes served"
+            );
+            assert_eq!(
+                peek_with(&board.region, SR2, MemAttrs::DEBUG) & SR2_MSL,
+                0,
+                "{link}, {how:?}: the STOP went out"
+            );
+            // And the controller carries on: the next transfer works.
+            board.write_page(0x50, 0x30, &[7]);
+            board.step(DEFAULT_EEPROM_WRITE);
+            assert_eq!(board.eeprom.byte(0x30), Some(7), "{link}, {how:?}");
+        }
+    }
+}
+
+#[test]
+fn the_other_receive_lengths_still_end_where_they_should_with_pos_clear() {
+    // N = 1 (ACK cleared in the ADDR event) and N > 2 (ACK cleared before
+    // the last byte) through the same board, so the `POS` path did not
+    // move the `POS` = 0 one.
+    for link in [Link::Transactional, Link::Wired] {
+        let mut board = Board::new(link);
+        board.init();
+        let page = [9_u8, 8, 7, 6, 5];
+        board.write_page(0x50, 0x40, &page);
+        board.step(DEFAULT_EEPROM_WRITE);
+        for count in 1..=page.len() {
+            assert_eq!(
+                board.read_from(0x50, 0x40, count),
+                page[..count].to_vec(),
+                "{link}, {count} bytes"
+            );
+        }
+    }
+}
+
+#[test]
+fn pos_is_cleared_with_pe() {
+    // RM0090 Rev 19 §27.6.1: `POS` is "cleared by hardware when PE=0".
+    let mut board = Board::new(Link::Transactional);
+    board.init();
+    poke(&board.region, CR1, CR1_PE | CR1_POS);
+    assert_eq!(peek(&board.region, CR1) & CR1_POS, CR1_POS);
+    poke(&board.region, CR1, CR1_POS);
+    assert_eq!(peek(&board.region, CR1) & CR1_POS, 0);
+}
+
+#[test]
+fn a_version_4_chunk_upgrades_with_the_next_acknowledge_taken_from_ack() {
+    let mut board = Board::new(Link::Transactional);
+    board.init();
+    poke(&board.region, CR1, CR1_PE | CR1_ACK);
+    let class = board.ctrl.class();
+    // A v4 chunk is a v5 one without its trailing `pos_ack`.
+    let v5 = chunk_bytes(&board.ctrl);
+    let reader = StateReader::new(&v5).unwrap();
+    let chunk = reader
+        .load("d", class.name, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    let mut body = chunk.reader();
+    let all = body.take(body.remaining()).unwrap();
+    let v4_body = &all[..all.len() - 1];
+    let mut shape = MachineShape::new();
+    shape.add_device("d", class.name).unwrap();
+    let mut w = StateWriter::new(shape);
+    w.raw_chunk("d", class.name, 4, v4_body).unwrap();
+    let v4 = w.to_vec().unwrap();
+
+    let mut steps = Migrations::new();
+    migrations(&mut steps).unwrap();
+    let reader = StateReader::new(&v4).unwrap();
+    let chunk = reader.load("d", class.name, STATE_VERSION, &steps).unwrap();
+    assert!(chunk.migrated());
+    let other = Board::new(Link::Transactional);
+    other.ctrl.load(&mut chunk.reader()).unwrap();
+    // The v5 board had not been addressed, so its own latch was still clear;
+    // the step takes `CR1.ACK`, which is what a v4 build would have used.
+    assert!(!board.ctrl.shared.state.lock().pos_ack);
+    assert!(other.ctrl.shared.state.lock().pos_ack);
+}

@@ -113,6 +113,8 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::dev::stm32::sdio::migrations(&mut migrations)?;
     #[cfg(feature = "dev-stm32-sdmmc")]
     crate::dev::stm32::sdmmc::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-stm32-i2c")]
+    crate::dev::stm32::i2c::migrations(&mut migrations)?;
     #[cfg(feature = "dev-atecc")]
     crate::dev::atmel::atecc::migrations(&mut migrations)?;
     #[cfg(feature = "dev-st77xx")]
