@@ -46,6 +46,7 @@ fn write(m: &Machine, addr: u64, value: u64, attrs: MemAttrs) {
 }
 
 /// A Secure, privileged, ordinary access: what a Secure boot image makes.
+#[cfg(feature = "machine-stm32u585-tz")]
 const SECURE: MemAttrs = MemAttrs::DEFAULT.with_secure(true).with_privileged(true);
 /// A Non-secure, privileged one.
 const NON_SECURE: MemAttrs = MemAttrs::DEFAULT.with_privileged(true);

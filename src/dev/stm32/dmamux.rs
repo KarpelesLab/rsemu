@@ -448,6 +448,7 @@ struct Shared {
     /// on its wire the first time an input served on demand needs it
     /// ([`InputPin::serve_on_demand`]). Wiring, fixed once realized.
     #[cfg(feature = "dev-stm32-dma")]
+    #[cfg_attr(not(feature = "dev-stm32-spi"), allow(dead_code))]
     prompts: Mutex<Vec<Option<Vec<crate::dev::stm32::dma::Prompt>>>>,
 }
 
@@ -947,6 +948,7 @@ impl InputPin {
     /// channel may select do not say when they rise. RM0432 §14.3.2: an
     /// unsynchronized channel passes its request straight through, so the
     /// controller sees it rise at the same instant.
+    #[cfg_attr(not(feature = "dev-stm32-spi"), allow(dead_code))]
     pub(crate) fn serve_on_demand(&self, src: WireId) -> Option<crate::dev::stm32::dma::OnDemand> {
         if self.bank != Bank::Request || !self.inputs.contains(src) {
             return None;
@@ -967,6 +969,7 @@ impl InputPin {
 impl Shared {
     /// Serve now every controller unit a channel forwarding request line
     /// `line` reaches. With nothing of ours held.
+    #[cfg_attr(not(feature = "dev-stm32-spi"), allow(dead_code))]
     fn serve_line(&self, line: usize) {
         let routed: Vec<usize> = {
             let state = self.state.lock();
@@ -993,6 +996,7 @@ impl Shared {
     }
 
     /// The controller units channel `c`'s output reaches.
+    #[cfg_attr(not(feature = "dev-stm32-spi"), allow(dead_code))]
     fn find_prompts(&self, c: usize) -> Vec<crate::dev::stm32::dma::Prompt> {
         use crate::dev::stm32::dma::RequestPin;
         let source = self.ch[c].lock().clone();

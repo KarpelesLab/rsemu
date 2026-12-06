@@ -568,6 +568,10 @@ enum Serve {
     /// A unit served on demand whose peripheral is requesting.
     OnDemand,
     /// This one unit, if its peripheral is requesting ([`Prompt`]).
+    #[cfg_attr(
+        not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+        allow(dead_code)
+    )]
     Unit(usize),
 }
 
@@ -1357,6 +1361,10 @@ impl Shared {
 
     /// Move `unit`'s beats now, for as long as its peripheral requests them
     /// ([`Prompt::serve`]).
+    #[cfg_attr(
+        not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+        allow(dead_code)
+    )]
     fn serve_unit(&self, unit: usize) {
         if !self.gate.live() || self.serving.swap(true, Ordering::Relaxed) {
             return;
@@ -1576,6 +1584,10 @@ enum Target {
     /// A controller's units served on demand.
     Controller(Weak<Shared>),
     /// Whatever a router in front of a controller routes the line to.
+    #[cfg_attr(
+        not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+        allow(dead_code)
+    )]
     Routed(Arc<dyn Fn() + Send + Sync>),
 }
 
@@ -1609,7 +1621,10 @@ impl OnDemand {
 
     /// A handle that calls `serve`: for a router in front of a controller
     /// (`st.dmamux`), which finds where the line goes when it is served.
-    #[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+        allow(dead_code)
+    )]
     pub(crate) fn routed(serve: Arc<dyn Fn() + Send + Sync>) -> OnDemand {
         OnDemand {
             target: Target::Routed(serve),
@@ -1617,7 +1632,10 @@ impl OnDemand {
     }
 }
 
-#[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))] // st.dmamux's
+#[cfg_attr(
+    not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+    allow(dead_code)
+)] // st.dmamux's
 impl RequestPin {
     /// A handle that moves this pin's unit's beats now, while its request
     /// stands — without claiming the line as served on demand, so the unit
@@ -1634,14 +1652,20 @@ impl RequestPin {
 }
 
 /// [`RequestPin::prompt`]'s handle.
-#[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone)]
 pub(crate) struct Prompt {
     shared: Weak<Shared>,
     unit: usize,
 }
 
-#[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+    allow(dead_code)
+)]
 impl Prompt {
     /// Move the unit's beats while its peripheral requests them. Call with
     /// no lock held, after the line has been driven.
