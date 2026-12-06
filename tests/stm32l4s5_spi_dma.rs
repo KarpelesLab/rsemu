@@ -12,6 +12,8 @@
 //! `CMAR`, `ISR`), §14 (DMAMUX `CxCR`), §52 (SPI). The request number is the
 //! board's (`machines/stm32l4s5.machine`: `spi1.dma-tx -> dmamux.req11`).
 
+#![cfg(feature = "machine-stm32l4s5")]
+
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::space::MemAttrs;
 use rsemu::core::value::Width;
