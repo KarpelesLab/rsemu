@@ -92,6 +92,7 @@ The RTC keeps a 32.768 kHz can of its own; `OSC32KCTRL.RTCCTRL` choosing a
 | RTC | `samd51.rtc` | 32/16-bit counters with compares, clock/calendar with alarms, periodic flags, backup registers |
 | DMAC | `samd51.dmac` | 32 channels, linked descriptors in SRAM, software and peripheral triggers, block/burst/transaction actions; an action completes at once, a software trigger inside its write and a peripheral request one CPU clock after it rises; no CRC engine |
 | USB | `samd51.usb` | device mode at full speed on a USB bus: endpoint descriptors in SRAM, SETUP/IN/OUT, multi-packet, stalls, reset, SOF |
+| ADC0, ADC1 | `samd51.adc` | conversions of millivolt levels (`ain-mv`, the supplies, the bandgap and sensors as properties), 8/10/12 bits, single-ended and differential, averaging and oversampling, offset/gain correction, the window monitor, free-running, DMA requests and DMA sequencing, start/flush event inputs; no host–client pairing |
 | AES | `samd51.aes` | AES-128/192/256 in ECB, CBC, OFB, CFB (8 to 128-bit segments), CTR (16-bit counter), CCM (CTR or CBC-MAC with `LOD`) and GCM (hash key, GHASH, `GFMUL`, `EOM` and `CIPLEN`), `XORKEY`, the two DMA requests |
 | TRNG | `samd51.trng` | a word every 84 APB cycles from the board's seed; entropy meter |
 | ICM | `samd51.icm` | SHA-1/224/256 over descriptor regions, one pass, digest written or compared |
@@ -131,13 +132,28 @@ reset the PAC protects the DSU, as `STATUSB`'s reset value says.
 ## What is not here
 
 * **The PTC** touch controller, which drives the BitBox's sliders: Microchip
-  documents it only inside its QTouch library, so a model has to be a
-  black-box account of what the image's linked library does to ADC0. Not
-  started; ADC0 is a placeholder.
+  documents it only inside its QTouch library (DS §50.6), so a model has to
+  be a black-box account of what the image's linked library does to ADC0.
+  What running BitBox's released images black-box shows (firmware v9.29.0
+  and boot loader v1.0.1, Apache-2.0, run unmodified; neither the QTouch
+  library nor Microchip's touch sources were read or disassembled): QTouch
+  initialisation resets ADC0 through `CTRLA.SWRST`, polls `SYNCBUSY`, and
+  writes `0xfc300000` to offset `0x20` — inside the span §45.7 calls
+  reserved, which is where the PTC's registers are. Nothing further reaches
+  ADC0 until an acquisition, and the images never start one here: the boot
+  loader only initialises QTouch, and the firmware issues acquisitions from
+  its main loop, which it reaches only after configuring the SmartEEPROM
+  (a user-row write and a reset) and setting up a provisioned secure chip
+  over I²C. So the register protocol of a measurement — which offsets
+  select a line and its compensation, and what result the library accepts
+  as "no touch" — cannot yet be observed, and inventing it would be a model
+  of nothing. `samd51.adc` keeps ADC0's reserved span as storage, so what
+  the library writes reads back, and the PTC input reads 0 V. The next step
+  is the same trace taken once a firmware runs to its main loop.
 * **PUKCC**, the public-key coprocessor used through its ROM library: its
   ROM, RAM and register block are not mapped.
-* **SDHC0** (the microSD slot), **QSPI**, the ADCs, the
-  DAC, AC, FREQM, PDEC, CCL, I2S and PCC are read-as-zero placeholders.
+* **SDHC0** (the microSD slot), **QSPI**, the DAC, AC, FREQM, PDEC, CCL,
+  I2S and PCC are read-as-zero placeholders.
 * Event routing (EVSYS users), every waveform output, capture, and the DMAC's
   CRC engine, as the table says.
 * `CTRLB.DETACH` and `DADD` are the only USB signalling beyond
@@ -165,6 +181,11 @@ the user row, reloaded by `SWRST`, written and read back by word, halfword
 and byte, found in the flash sector, kept by a reset and by a snapshot —
 and for the PAC: SERCOM2 protected, a store to its `BAUD` refused with a
 HardFault and the PAC's flag, a store to its `INTFLAG` let through.
+
+`tests/samd51_adc.rs` does the same for the ADCs: ADC0 on its enabled
+generic clock converting the scaled I/O supply and the bandgap against
+VDDANA, one conversion per RESRDY interrupt while the core sleeps; and ADC0
+free-running into a DMAC channel through its RESRDY request.
 
 Each runs under the interpreter, and under `engine = "jit"` and
 `"jit-host"` with `RSEMU_V7M_ENGINE` set (`--features

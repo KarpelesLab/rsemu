@@ -10,6 +10,7 @@
 //! | --- | --- | --- |
 //! | [`periph`] | — | byte-lane register decode, interrupt lines, bus mastering, lazy advance, snapshot framing |
 //! | [`absent`] | `samd51.absent` | a block not modelled: reads zero, ignores writes |
+//! | [`adc`] | `samd51.adc` | ADC0/ADC1: 12-bit conversions of millivolt levels, averaging, offset/gain correction, the window monitor, DMA sequencing, start/flush events |
 //! | [`aes`] | `samd51.aes` | the AES engine: AES-128/192/256 in ECB, CBC, OFB, CFB, CTR, CCM and GCM, with DMA requests |
 //! | [`clocks`] | `samd51.clocks` | OSCCTRL, OSC32KCTRL, GCLK and MCLK: oscillators, DFLL48M, DPLLs, generators, channels, `CLK_CPU`, and the clock domains they re-rate |
 //! | [`cmcc`] | `samd51.cmcc` | the cache controller's registers |
@@ -130,6 +131,7 @@ macro_rules! classes {
 
 classes! {
     absent,
+    adc,
     aes,
     clocks,
     cmcc,

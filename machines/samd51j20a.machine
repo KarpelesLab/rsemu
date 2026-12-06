@@ -23,9 +23,9 @@
 # What is not here
 # ---------------------------------------------------------------------------
 #
-# FREQM, HMATRIX, PDEC, AC, PUKCC, QSPI, CCL, the ADCs, the DAC, I2S, PCC,
-# SDHC0 and the PTC touch controller (which works through the ADC) are
-# placeholders (`samd51.absent`): they read zero and ignore writes, so a
+# FREQM, HMATRIX, PDEC, AC, PUKCC, QSPI, CCL, the DAC, I2S, PCC, SDHC0 and
+# the PTC touch controller (which works through ADC0, and reads 0 V there)
+# are placeholders (`samd51.absent`): they read zero and ignore writes, so a
 # firmware that only configures them runs on and one that waits on them
 # waits forever. The QSPI memory (0x04000000), the CMCC's own RAM
 # (0x03000000) and PUKCC's ROM and RAM are not mapped. docs/platforms/samd51.md
@@ -71,6 +71,8 @@ machine "samd51j20a" {
   object gclk_s4    "clock" { clock = ref48 }   # pch 34, SERCOM4_CORE
   object gclk_s5    "clock" { clock = ref48 }   # pch 35, SERCOM5_CORE
   object gclk_tcc4  "clock" { clock = ref48 }   # pch 38, TCC4
+  object gclk_adc0  "clock" { clock = ref48 }   # pch 40, ADC0
+  object gclk_adc1  "clock" { clock = ref48 }   # pch 41, ADC1
 
   space mem { width = 32 }
 
@@ -101,6 +103,7 @@ machine "samd51j20a" {
       pch29 = "gclk_tcc23", pch30 = "gclk_tc45",
       pch34 = "gclk_s4",   pch35 = "gclk_s5",
       pch38 = "gclk_tcc4",
+      pch40 = "gclk_adc0", pch41 = "gclk_adc1",
     }
   }
   object nvmctrl "samd51.nvmctrl" { size = 1M, image = "firmware", seed = seed, pac = pac, perid = 34 }
@@ -142,6 +145,11 @@ machine "samd51j20a" {
   object tcc3 "samd51.tcc" { clock = gclk_tcc23, width = 16, cc = 2, pac = pac, perid = 68 }
   object tcc4 "samd51.tcc" { clock = gclk_tcc4,  width = 16, cc = 2, pac = pac, perid = 100 }
 
+  # The ADCs convert millivolt levels: every AINn reads 0 V until the object
+  # is given `ain-mv` or the host sets it; the supplies are the 3.3 V board's.
+  object adc0 "samd51.adc" { clock = gclk_adc0, pac = pac, perid = 103 }
+  object adc1 "samd51.adc" { clock = gclk_adc1, client = true, pac = pac, perid = 104 }
+
   # What is on the die and not in the model; see the header.
   object sdhc0   "samd51.absent" { size = 0xc00 }
   object freqm   "samd51.absent" { }
@@ -151,8 +159,6 @@ machine "samd51j20a" {
   object pukcc   "samd51.absent" { }
   object qspi    "samd51.absent" { }
   object ccl     "samd51.absent" { }
-  object adc0    "samd51.absent" { }
-  object adc1    "samd51.absent" { }
   object dac     "samd51.absent" { }
   object i2s     "samd51.absent" { }
   object pcc     "samd51.absent" { }
@@ -324,6 +330,10 @@ machine "samd51j20a" {
   wire tc3.irq           -> cpu.irq110
   wire tc4.irq           -> cpu.irq111
   wire tc5.irq           -> cpu.irq112
+  wire adc0.other        -> cpu.irq118
+  wire adc0.resrdy       -> cpu.irq119
+  wire adc1.other        -> cpu.irq120
+  wire adc1.resrdy       -> cpu.irq121
   wire aes.irq           -> cpu.irq130
   wire trng.irq          -> cpu.irq131
   wire icm.irq           -> cpu.irq132
@@ -366,6 +376,13 @@ machine "samd51j20a" {
   # The AES engine's input and output requests (AES_DMAC_ID_WR/RD).
   wire aes.dma-wr -> dmac.trig81
   wire aes.dma-rd -> dmac.trig82
+
+  # The ADCs' result-ready and sequencing requests (`ADCn_DMAC_ID_RESRDY`,
+  # `ADCn_DMAC_ID_SEQ`).
+  wire adc0.dma-resrdy -> dmac.trig68
+  wire adc0.dma-seq    -> dmac.trig69
+  wire adc1.dma-resrdy -> dmac.trig70
+  wire adc1.dma-seq    -> dmac.trig71
 
   # The RTC follows OSC32KCTRL's choice of a 1.024 kHz source; the DSU's
   # STATUSB.PROT follows the NVMCTRL's security bit.
