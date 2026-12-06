@@ -240,6 +240,7 @@ full = [
     "dev-ak77xx",
     "dev-bu21023",
     "dev-ft6x06",
+    "dev-gt911",
     "dev-dsi-panel",
     "dev-camera",
     "camera-png",
@@ -1880,6 +1881,20 @@ dev-bu21023 = ["bus-i2c"]
 # FT6x06 datasheet and its CTPM application note. `no_std + alloc`, no `unsafe`,
 # no dependencies beyond the I2C bus.
 dev-ft6x06 = ["bus-i2c"]
+
+# The Goodix GT911 five-point capacitive touch controller (src/dev/gt911.rs),
+# `goodix.gt911`, on I2C at 0x5D: 16-bit register addresses, the product ID
+# "911" and firmware version, the configuration block (0x8047-0x8100) that only
+# takes effect once its checksum holds and Config_Fresh is written, the
+# coordinate buffer at 0x814E with up to five points, scans on its
+# Refresh_Rate period that wait for the host to clear the buffer status, and
+# INT in its four mechanisms (rising/falling edge, low/high level). Fingers
+# come from a named host touch port through the record/replay seam
+# (`gt911-touch:<name>`). The OneKey Pro's touch controller. Written from
+# Goodix's GT911 Programming Guide and datasheet Rev.09; no driver or emulator
+# source was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no
+# dependencies beyond the I2C bus.
+dev-gt911 = ["bus-i2c"]
 
 # MIPI DSI panel controllers (src/dev/dsipanel.rs): the Orise OTM8009A
 # (`orise.otm8009a`) and the Novatek NT35510 (`novatek.nt35510`), the 480x800

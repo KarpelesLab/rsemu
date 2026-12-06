@@ -7,7 +7,9 @@
 //! * the navi's resistive `rohm.bu21023` ([`TouchSink`]), which scales pixels
 //!   to its own range;
 //! * a capacitive `focaltech.ft6x06` ([`PanelSink`]), whose named touch port
-//!   takes display pixels and applies the panel's mounting transform itself.
+//!   takes display pixels and applies the panel's mounting transform itself;
+//! * a capacitive `goodix.gt911` ([`Gt911Sink`]), the same way through its own
+//!   kind of touch port.
 //!
 //! Either way the pointer event was recorded on the frontend's own channel
 //! before it got here, so this is downstream of the seam and a replay comes
@@ -139,6 +141,70 @@ impl InputSink for PanelSink {
         let x = u16::try_from(x).unwrap_or(u16::MAX);
         let y = u16::try_from(y).unwrap_or(u16::MAX);
         self.panel.set(0, buttons & 1 != 0, x, y);
+    }
+}
+
+/// Delivers pointer events to a GT911's touch port, as finger 0, exactly as
+/// [`PanelSink`] does an FT6x06's.
+#[cfg(feature = "dev-gt911")]
+#[derive(Debug)]
+pub struct Gt911Sink {
+    panel: alloc::sync::Arc<crate::dev::gt911::Panel>,
+}
+
+#[cfg(feature = "dev-gt911")]
+impl Gt911Sink {
+    /// Drive `panel`.
+    #[must_use]
+    pub fn new(panel: alloc::sync::Arc<crate::dev::gt911::Panel>) -> Gt911Sink {
+        Gt911Sink { panel }
+    }
+
+    /// Drive the first GT911 touch port this build opened, if it has one.
+    #[must_use]
+    pub fn open(hosts: &crate::core::hosts::HostObjects) -> Option<Gt911Sink> {
+        use crate::dev::gt911::touch;
+        let name = touch::names(hosts).into_iter().next()?;
+        let panel = touch::get(hosts, &name).ok().flatten()?;
+        Some(Gt911Sink::new(panel))
+    }
+}
+
+#[cfg(feature = "dev-gt911")]
+impl InputSink for Gt911Sink {
+    fn deliver(&self, event: InputEvent) {
+        let InputEvent::Pointer { x, y, buttons } = event else {
+            return;
+        };
+        let x = u16::try_from(x).unwrap_or(u16::MAX);
+        let y = u16::try_from(y).unwrap_or(u16::MAX);
+        self.panel.set(0, buttons & 1 != 0, x, y);
+    }
+}
+
+#[cfg(all(test, feature = "dev-gt911"))]
+mod gt911_tests {
+    use super::*;
+    use crate::core::hosts::HostObjects;
+    use crate::dev::gt911::touch;
+
+    #[test]
+    fn the_left_button_is_the_gt911s_finger() {
+        let hosts = HostObjects::new();
+        let panel = touch::open(&hosts, "touch").unwrap();
+        let sink = Gt911Sink::open(&hosts).expect("a GT911 port is open");
+        sink.deliver(InputEvent::Pointer {
+            x: 3,
+            y: 4,
+            buttons: 1,
+        });
+        assert_eq!(panel.contact(0), Some((3, 4)));
+        sink.deliver(InputEvent::Pointer {
+            x: 3,
+            y: 4,
+            buttons: 0,
+        });
+        assert_eq!(panel.contact(0), None);
     }
 }
 

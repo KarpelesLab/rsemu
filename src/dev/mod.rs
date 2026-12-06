@@ -380,6 +380,10 @@ pub mod bu21023;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ft6x06")))]
 pub mod ft6x06;
 
+#[cfg(feature = "dev-gt911")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-gt911")))]
+pub mod gt911;
+
 #[cfg(feature = "dev-dsi-panel")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-dsi-panel")))]
 pub mod dsipanel;
