@@ -18,8 +18,10 @@
 //! or a 32nd of it while the `osc1k` input is high — `samd51.clocks`' `rtc1k`
 //! output, which follows `OSC32KCTRL.RTCCTRL` choosing a 1.024 kHz source.
 //! The counter advances on `CLK_RTC_OSC / 2^(PRESCALER − 1)` (§21.6.2.1;
-//! `PRESCALER` 0 stops it), and periodic flag *n* rises every `2^(n+3)`
-//! cycles of `CLK_RTC_OSC` whenever the prescaler runs (§21.6.8.1).
+//! `PRESCALER` 0, `OFF`, counts every cycle as `DIV1` does — §21.8.1's
+//! table gives both as `GCLK_RTC/1`), and periodic flag *n* rises every
+//! `2^(n+3)` cycles of `CLK_RTC_OSC` whenever the prescaler is not off
+//! (§21.6.8.1).
 //!
 //! * **Mode 0**: 32 bits, `OVF` at the wrap; `CMPn` is set on the count after
 //!   the counter equals `COMPn`, and with `MATCHCLR` that count clears it,
@@ -255,7 +257,7 @@ impl State {
     }
 
     fn running(&self) -> bool {
-        self.ctrla & ENABLE != 0 && self.ctrla >> 8 & 0xf != 0
+        self.ctrla & ENABLE != 0
     }
 
     /// `CLK_RTC_OSC` cycles per count.
@@ -269,7 +271,15 @@ impl State {
 
     /// The flags `PERn` can raise in this mode.
     fn per_mask(&self) -> u32 {
-        if self.mode() == MODE1 { 0xfc } else { 0xff }
+        // "Periodic events and interrupts are not available when the
+        // prescaler is off" (§21.8.1, `PRESCALER`).
+        if self.ctrla >> 8 & 0xf == 0 {
+            0
+        } else if self.mode() == MODE1 {
+            0xfc
+        } else {
+            0xff
+        }
     }
 
     /// Counts from here until the counter does something an enabled, clear
@@ -817,6 +827,20 @@ mod tests {
         assert_eq!(r.irq(), 1);
         assert_eq!(r.peek_n(0x0c, 2), CMP0 | OVF | 0x01, "and PER0, at eight cycles");
         assert_eq!(r.peek(0x18), 0);
+    }
+
+    #[test]
+    fn prescaler_off_counts_every_cycle_with_no_periodic_flags() {
+        let r = rtc();
+        // PRESCALER 0 (OFF) is GCLK_RTC/1 as DIV1 is (§21.8.1); only the
+        // periodic flags go.
+        r.poke(0x20, 31);
+        r.poke_n(0x0a, 2, CMP0 | 0xff);
+        r.poke_n(0x00, 2, MATCHCLR | ENABLE);
+        periph::run_for(&r, 32);
+        let flags = r.peek_n(0x0c, 2);
+        assert_eq!(flags & (CMP0 | OVF), CMP0 | OVF, "the match came at 32 cycles");
+        assert_eq!(flags & 0xff, 0, "and no PERn");
     }
 
     #[test]
