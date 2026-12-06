@@ -579,6 +579,44 @@ fn rddst_and_rddim_report_the_controllers_inversion_whatever_the_glass() {
 }
 
 #[test]
+fn a_turned_mount_turns_the_view_and_nothing_else() {
+    // A 4x2 glass with the dot at its top-left corner (glass 0,0).
+    let at = |mount: &str| {
+        let dev = build(&[
+            ("width", Value::from(4u64)),
+            ("height", Value::from(2u64)),
+            ("mount", Value::from(mount)),
+        ]);
+        wake(&dev);
+        send(&dev, COLMOD, &[COLMOD_16BIT]);
+        window(&dev, (0, 0), (0, 0));
+        cmd(&dev, RAMWR);
+        let red = rgb565(0x1f, 0, 0);
+        arg(&dev, red[0]);
+        arg(&dev, red[1]);
+        let (w, h) = dev.shared.geometry();
+        let lit: Vec<(u32, u32)> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .filter(|(x, y)| pixel(&dev, *x, *y) != [0, 0, 0])
+            .collect();
+        ((w, h), lit, dev.memory_pixel(0, 0))
+    };
+    let (geometry, lit, memory) = at("normal");
+    assert_eq!((geometry, lit), ((4, 2), alloc::vec![(0, 0)]));
+    // A quarter turn clockwise puts the glass's top edge on the right.
+    let (g, lit, m) = at("clockwise");
+    assert_eq!((g, lit, m), ((2, 4), alloc::vec![(1, 0)], memory));
+    let (g, lit, _) = at("upside-down");
+    assert_eq!((g, lit), ((4, 2), alloc::vec![(3, 1)]));
+    // Anticlockwise: the top edge on the left, so its left end at the bottom.
+    let (g, lit, _) = at("anticlockwise");
+    assert_eq!((g, lit), ((2, 4), alloc::vec![(0, 3)]));
+    let mut p = Props::new();
+    p.insert("mount", Value::from("sideways"));
+    assert!(St77xx::new(&p).is_err());
+}
+
+#[test]
 fn an_unknown_glass_is_refused() {
     let mut p = Props::new();
     p.insert("glass", Value::from("transflective"));

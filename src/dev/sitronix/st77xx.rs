@@ -679,6 +679,64 @@ impl Glass {
     pub const NAMES: &'static [&'static str] = &["normally-white", "normally-black"];
 }
 
+/// How the glass is fitted to the board, as the person looking at it sees it.
+///
+/// Frame memory and `MADCTL` describe the picture in the glass's own
+/// coordinates: its first scanned row is the glass's top. A module fitted
+/// turned a quarter turn — the Waveshare 1.3″ HAT's, whose driver sends
+/// `MADCTL` `MV|MX` to stand its picture up — shows that picture turned. A
+/// board property, like [`Glass`]: the controller does not know, and nothing
+/// it reports changes. Only the host's view turns; the geometry of a turned
+/// mount swaps width and height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Mount {
+    /// The glass as the datasheet draws it.
+    #[default]
+    Normal,
+    /// Turned a quarter turn clockwise: the glass's top edge on the right.
+    Clockwise,
+    /// Turned half a turn.
+    UpsideDown,
+    /// Turned a quarter turn anticlockwise: the glass's top edge on the left.
+    Anticlockwise,
+}
+
+impl Mount {
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Mount> {
+        match name {
+            "normal" => Some(Mount::Normal),
+            "clockwise" => Some(Mount::Clockwise),
+            "upside-down" => Some(Mount::UpsideDown),
+            "anticlockwise" => Some(Mount::Anticlockwise),
+            _ => None,
+        }
+    }
+
+    /// Every spelling, for the validator.
+    pub const NAMES: &'static [&'static str] =
+        &["normal", "clockwise", "upside-down", "anticlockwise"];
+
+    /// Whether the viewer's width is the glass's height.
+    const fn turned(self) -> bool {
+        matches!(self, Mount::Clockwise | Mount::Anticlockwise)
+    }
+
+    /// The glass pixel the viewer sees at `(vx, vy)`, on glass `w` x `h`.
+    const fn glass_at(self, vx: u32, vy: u32, w: u32, h: u32) -> (u32, u32) {
+        match self {
+            Mount::Normal => (vx, vy),
+            // Glass `(gx, gy)` lands at viewer `(h-1-gy, gx)`; read it back.
+            Mount::Clockwise => (vy, h - 1 - vx),
+            Mount::UpsideDown => (w - 1 - vx, h - 1 - vy),
+            // Glass `(gx, gy)` lands at viewer `(gy, w-1-gx)`.
+            Mount::Anticlockwise => (w - 1 - vy, vx),
+        }
+    }
+}
+
 /// The name of the region the 8080 interfaces publish.
 pub const I8080_REGION: &str = "i8080";
 
@@ -818,6 +876,11 @@ struct Shared {
     /// The glass's polarity: whether the driven value is complemented once
     /// more on its way to the host. A construction property, so not saved.
     glass: Glass,
+    /// How the glass is fitted. A construction property, so not saved.
+    mount: Mount,
+    /// The glass, read whole for a turned mount, and the generation it was
+    /// read at. Derived: never saved, rebuilt when the generation moves.
+    turned: Mutex<(u64, Vec<[u8; 3]>)>,
     /// Frame memory, in pixels.
     mem_width: u32,
     mem_height: u32,
@@ -989,6 +1052,7 @@ impl St77xx {
         let variant_name = r.or("variant", String::from("st7789"))?;
         let interface_name = r.or("interface", String::from("spi4"))?;
         let glass_name = r.or("glass", String::from(Glass::NormallyWhite.name()))?;
+        let mount_name = r.or("mount", String::from("normal"))?;
         let bad = |message: String| Error::Config {
             at: String::from(CLASS_NAME),
             message,
@@ -1009,6 +1073,12 @@ impl St77xx {
             bad(alloc::format!(
                 "`glass` is `{glass_name}`; a panel is one of {:?}",
                 Glass::NAMES
+            ))
+        })?;
+        let mount = Mount::from_name(&mount_name).ok_or_else(|| {
+            bad(alloc::format!(
+                "`mount` is `{mount_name}`; a glass is fitted one of {:?}",
+                Mount::NAMES
             ))
         })?;
         let (mem_width, mem_height) = variant.memory();
@@ -1118,6 +1188,8 @@ impl St77xx {
             variant,
             interface,
             glass,
+            mount,
+            turned: Mutex::with_rank(LockRank::LEAF, (u64::MAX, Vec::new())),
             mem_width,
             mem_height,
             width: width as u32,
@@ -1918,7 +1990,11 @@ const fn widen6(v: u8) -> u8 {
 
 impl Panel for Shared {
     fn geometry(&self) -> (u32, u32) {
-        (self.width, self.height)
+        if self.mount.turned() {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
     }
 
     fn generation(&self) -> u64 {
@@ -1926,6 +2002,40 @@ impl Panel for Shared {
     }
 
     fn read_row(&self, y: u32, dst: &mut [[u8; 3]]) {
+        if self.mount == Mount::Normal {
+            self.read_glass_row(y, dst);
+            return;
+        }
+        let (vw, vh) = self.geometry();
+        if y >= vh {
+            return;
+        }
+        let generation = self.generation();
+        let (w, h) = (self.width, self.height);
+        let stale = {
+            let turned = self.turned.lock();
+            turned.0 != generation || turned.1.len() != (w * h) as usize
+        };
+        if stale {
+            // Read with the cache's leaf lock released: a glass row takes the
+            // device lock, which ranks above it.
+            let mut frame = alloc::vec![[0u8; 3]; (w * h) as usize];
+            for (gy, row) in frame.chunks_mut(w as usize).enumerate() {
+                self.read_glass_row(gy as u32, row);
+            }
+            *self.turned.lock() = (generation, frame);
+        }
+        let turned = self.turned.lock();
+        for (vx, out) in dst.iter_mut().take(vw as usize).enumerate() {
+            let (gx, gy) = self.mount.glass_at(vx as u32, y, w, h);
+            *out = turned.1[(gy * w + gx) as usize];
+        }
+    }
+}
+
+impl Shared {
+    /// Row `y` of the glass in its own coordinates.
+    fn read_glass_row(&self, y: u32, dst: &mut [[u8; 3]]) {
         if y >= self.height {
             return;
         }
@@ -2797,6 +2907,13 @@ pub static ST77XX_CLASS: DeviceClass = DeviceClass {
                       INVON either way",
         },
         PropertySpec {
+            name: "mount",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "how the glass is fitted, as the viewer sees it: normal (default), \
+                      clockwise, upside-down or anticlockwise. Turns the host's view only",
+        },
+        PropertySpec {
             name: "width",
             kind: ValueKind::Uint,
             required: false,
@@ -2905,6 +3022,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("variant", ValueKind::Str).values(Variant::NAMES))
         .prop(PropSchema::new("interface", ValueKind::Str).values(Interface::NAMES))
         .prop(PropSchema::new("glass", ValueKind::Str).values(Glass::NAMES))
+        .prop(PropSchema::new("mount", ValueKind::Str).values(Mount::NAMES))
         .prop(PropSchema::new("width", ValueKind::Uint).range(1, 320))
         .prop(PropSchema::new("height", ValueKind::Uint).range(1, 320))
         .prop(PropSchema::new("col-offset", ValueKind::Uint).range(0, 319))
