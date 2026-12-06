@@ -9,13 +9,16 @@ configurations.
 
 ## Why the boards exist
 
-The [Blockstream Jade](https://github.com/Blockstream/Jade) (MIT) is a Bitcoin
+The [Blockstream Jade](https://github.com/Blockstream/Jade) is a Bitcoin
 signing device: an ESP32-D0WDQ6-V3 with 4 MiB of flash and PSRAM, a 1.14″
 135×240 ST7789, a camera for QR codes, buttons and a wheel (Jade v1.1). The
 Jade Plus is the same firmware on an ESP32-S3-PICO-1-N8R8 — 8 MiB of flash and
 8 MiB of octal PSRAM in the package — with a 1.9″ 320×170 ST7789 and its camera
 on LCD_CAM. Their published firmware is an ESP-IDF app image with no
-second-stage bootloader (issues #144 and #145). The boards' pins and sizes come
+second-stage bootloader (issues #144 and #145). Jade's repository is
+GPL-3.0 as a collection ("individual source components can be used under
+their specific licenses"); this project runs its published binaries as a
+black box and reads none of its source. The boards' pins and sizes come
 from Jade's own `configs/sdkconfig_dev_jade_v1_1.defaults`,
 `configs/sdkconfig_dev_jade_v2.defaults` and `main/Kconfig.projbuild`.
 
@@ -44,8 +47,8 @@ ESP32 TRM v5.9 §3.3.1, S3 TRM v1.8 §4.3.1); the core raises
 
 | | ESP32 | ESP32-S3 |
 | --- | --- | --- |
-| internal ROM (stand-in) | `0x4000_0000` 384 KiB; data ROM `0x3ff9_0000` 64 KiB | `0x4000_0000` 384 KiB; ROM 1 again at `0x3ff0_0000` |
-| boot trampoline (rsemu's) | `0x4006_0000` 256 B | `0x4006_0000` 256 B |
+| internal ROM (stand-in) | `0x4000_0000` 448 KiB less the trampoline; data ROM `0x3ff9_0000` 64 KiB | `0x4000_0000` 384 KiB; ROM 1 again at `0x3ff0_0000` |
+| boot trampoline (rsemu's) | `0x4006_ff00` 256 B | `0x4006_0000` 256 B |
 | instruction RAM | SRAM 0, `0x4007_0000` 192 KiB | SRAM 0 `0x4037_0000` 32 KiB, SRAM 1 `0x4037_8000` 416 KiB |
 | data RAM | SRAM 2 `0x3ffa_e000` 200 KiB, SRAM 1 `0x3ffe_0000` 128 KiB | SRAM 1 `0x3fc8_8000` 416 KiB (the same memory), SRAM 2 `0x3fcf_0000` 64 KiB |
 | RTC FAST / SLOW | `0x3ff8_0000` and `0x400c_0000` / `0x5000_0000` | `0x600f_e000` / `0x5000_0000` |
@@ -60,32 +63,84 @@ mapped.
 ## How it boots
 
 rsemu ships no part of Espressif's mask ROM, and nothing is derived from it.
-[`esp32.boot`](../../src/dev/esp32/boot.rs) does what the ROM and the
-second-stage bootloader leave behind for an app, from the image format and
-the TRMs: at bind and at every reset it reads the ESP-IDF app image
-(`esp_app_format.h`) at flash offset `app-offset` (0x10000 by default),
-**maps** each flash-resident segment's 64 KiB pages through the cache MMU (on
-both cores' tables on the ESP32), **copies** every other segment into RAM,
-checks the checksum and the chip id, and starts the PRO core at a trampoline
-of rsemu's own that sets the stack and `PS` a ROM leaves and jumps to the
-entry.
+[`esp32.boot`](../../src/dev/esp32/boot.rs) does what the ROM does at reset,
+from the image format and the TRMs, and a **behavioural model of the ROM**
+([`src/dev/esp32/rom`](../../src/dev/esp32/rom)) answers the calls ESP-IDF's
+code makes into it.
 
-The APP core's trampoline jumps to the address ESP-IDF gives
-`ets_set_appcpu_boot_addr`. That is the **one ROM function modelled**, in the
-stand-in ROM at the address Espressif's published ROM linker script gives it
-(`0x4000689c` on the ESP32, `0x40000720` on the S3), by its documented ABI: a
-windowed call with the entry in `a2`, kept in `DPORT_APPCPU_CTRL_D` (ESP32) or
-`SYSTEM_CORE_1_CONTROL_1` (S3). The rest of the stand-in ROM is the ISA
-manual's window-exception handlers (§4.7.1.6), `j .` at every other vector,
-and zeros (`ILL`) — so a call into any other ROM function stops at an illegal
-instruction at that function's address.
+Whenever the PRO core starts — power-on, a machine reset, and a reset of the
+PRO core alone, which is how `esp_restart()` restarts — the boot looks at the
+flash (`boot-mode`, default `auto`):
 
-`--media rom=...` (and `rom-data=` for the ESP32's data ROM) loads a ROM
-image instead: the user's own dump, raw. It is never committed and nothing in
-this repository fetches it (the issue's `esp-rom-elfs` source has no licence
-this project has confirmed). With one, the APP core is left at the ROM's own
-reset vector. ROM functions that rely on the ROM's own boot having
-initialised its data may not work, since the direct boot skips it.
+* **the second-stage bootloader** at the ROM's offset (0x1000 on the ESP32,
+  0x0 on the S3), if there is a well-formed image there: every segment is
+  copied to its load address, as the ROM loads one, and ESP-IDF's
+  bootloader does the rest — partition table, OTA data, the app's segments,
+  the cache MMU;
+* otherwise **the app directly**, from `app-offset` (0x10000): its
+  flash-resident segments' 64 KiB pages are **mapped** through the cache MMU
+  (on both cores' tables on the ESP32) and every other segment is
+  **copied**, which is what the two stages leave behind for an app — the
+  path Jade's published images, which carry no bootloader, take on their own.
+
+The PRO core starts at a trampoline of rsemu's own that sets the stack and
+`PS` a ROM leaves and *calls* the entry with `CALLX4`, so the entry's window
+has a caller for the overflow handlers to spill. The APP core's trampoline
+calls the address ESP-IDF gives `ets_set_appcpu_boot_addr`, kept in
+`DPORT_APPCPU_CTRL_D` (ESP32) or `SYSTEM_CORE_1_CONTROL_1` (S3).
+
+## The ROM model
+
+The stand-in ROM is zeros — `ILL` at every address — apart from the ISA
+manual's window handlers at `VECBASE`, `j .` at the other vectors, a page of
+rsemu's own helper code past every published symbol, and the tables ESP-IDF
+reads in place (the ESP32's newlib `_ctype_`, the S3's `ets_rom_layout_p`).
+The model is installed on both cores as their native handler
+(`cpu::xtensa::native`, `ExportId::NATIVE_CODE`): an `ILL` at a ROM
+function's address runs the function natively, reading the arguments of the
+windowed call that got there and returning to its caller. The addresses come
+from Espressif's ROM linker scripts (`components/esp_rom/<chip>/ld/*.ld`,
+ESP-IDF, Apache-2.0) as symbol tables generated by
+`scripts/gen-esp32-romsyms.py`; what each function does comes from ESP-IDF's
+ROM headers and API documentation, the TRMs, the C standard, the GCC
+internals manual, newlib's documented behaviour, and RFCs 1321, 1950 and 1951
+and FIPS 180-4.
+
+Modelled, about 300 entry points across the two ROMs:
+
+| Group | Functions |
+| --- | --- |
+| console | `ets_printf` (C's `printf` without floating point), `ets_install_putc1/2`, `ets_install_uart_printf`, `ets_write_char_uart`, `uart_tx_one_char`, `uart_rx_one_char`, `uart_tx_switch`, `uart_div_modify`, flush and wait-idle |
+| timing, CPU | `ets_delay_us` (a `CCOUNT` spin in the guest), `ets_get/update_cpu_frequency`, the crystal and APB rates, `rtc_get_reset_reason`, `software_reset(_cpu)`, `intr_matrix_set`, `ets_isr_mask/unmask`, `ets_intr_lock/unlock`, `_xtos_set_intlevel`, `xthal_*` |
+| GPIO, eFuse, analog | `gpio_matrix_in/out`, `gpio_output_set`, `gpio_input_get`, the pad helpers, `ets_efuse_get_spiconfig`/`_wp_pad`, `rom_i2c_writeReg/readReg(_Mask)` (a register file), the S3's `wdt_hal_*` |
+| caches, MMU | the ESP32's `Cache_Read_Enable/Disable`, `Cache_Flush`, `mmu_init`, `cache_flash_mmu_set`, `cache_sram_mmu_set`; the S3's `Cache_*` family, `Cache_Ibus/Dbus_MMU_Set`, `Cache_Set_IDROM_MMU_Size`, and XIP from PSRAM (`Cache_Count_Flash_Pages`, `Cache_Flash_To_SPIRAM_Copy`) |
+| flash, PSRAM | `esp_rom_spiflash_*` (read off the array; program and erase as SPI NOR frames), `SPI_write_enable`, the S3's `esp_rom_opiflash_*` with the octal PSRAM's mode registers |
+| hashes | `crc32/16/8_le/be`, `esp_crc8`, MD5, `ets_sha_*` (SHA-1/2) |
+| C library | the memory, string, character-class and conversion functions, `qsort`, `div`, `rand`, `itoa`, `strtol` |
+| libgcc | 64-bit integer arithmetic and bit counts, and the `double` and `float` soft-float routines on `crate::float`'s integer IEEE 754 |
+| newlib stdio (ESP32) | `__sfp`, `__sinit`, `__swrite/sread/sseek/sclose`, `__sflush_r`, `_fflush_r`, `fflush`, `_fclose_r`, `__swbuf_r`, `strdup`, `getenv`, the non-reentrant `open/read/write/close`, the locks — calling ESP-IDF's syscall table |
+| inflate | `tinfl_decompress` (DEFLATE and zlib, streaming) |
+
+A function that calls back into guest code (a guest `putc`, a `qsort`
+comparator, a lock or `_write_r` in ESP-IDF's syscall table) runs as a small
+state machine in the helper code, which calls out with `CALLX8`; its state
+is in the model's snapshot chunk. A call to a ROM address the model does not
+cover prints a line on the console UART naming the address and the symbol
+there (or the nearest below it) — `rsemu: the ROM function `X` (0x...) is
+not modelled` — records it (`Boot::rom_diagnostics`), and takes the illegal
+instruction exception, so the guest's own panic handler shows the call site.
+
+### A ROM image instead
+
+`--media rom=` (and `rom-data=` for the ESP32's data ROM) loads the user's
+own ROM dump, raw, from `0x4000_0000` — up to 448 KiB on the ESP32, whose
+last page the trampoline overlays, and 384 KiB on the S3 — and leaves the
+model out: Espressif's own ROM code runs. It is never committed and nothing
+in this repository fetches it (the issue's `esp-rom-elfs` source has no
+licence this project has confirmed). The boot is the same, so the ROM's own
+reset path does not run: ROM functions that depend on data its boot
+initialises may not work, and the APP core is left at the ROM's reset
+vector. This path is untested here, for want of a dump this project may use.
 
 ## What is modelled
 
@@ -121,29 +176,51 @@ and check that it prints a banner on UART0 out of a flash-mapped string, reads
 the eFuse MAC, calls flash-mapped code, drives GPIO 2, takes three timer
 alarms (TIMG0 on the ESP32, the system timer on the S3) through the interrupt
 matrix to CPU interrupt 9 while sleeping in `WAITI`, paints the whole ST7789
-glass by DMA (the ESP32's SPI DMA, the S3's GDMA), and starts the APP core through the stand-in
-`ets_set_appcpu_boot_addr` and DPORT/SYSTEM; the S3 also maps a PSRAM page and
-reads it back. The panel's picture hashes to `0x834e46faeaf94cf5` (ESP32) and
-`0xf50d0c50827b77de` (S3), and each board snapshots mid-run and resumes to the
-same state hash.
+glass by DMA (the ESP32's SPI DMA, the S3's GDMA), and starts the APP CPU
+through `ets_set_appcpu_boot_addr` and DPORT/SYSTEM; the S3 also maps a PSRAM
+page and reads it back. The panel's picture hashes to `0x5c4935769c7a3435`
+(ESP32) and `0xf50d0c50827b77de` (S3), and each board snapshots mid-run and
+resumes to the same state hash.
+
+`tests/esp_idf.rs` boots **real ESP-IDF images**: ESP-IDF v5.4.1's
+`hello_world`, built for each part with its second-stage bootloader by
+`scripts/build-esp-idf-images.sh` (Docker and Espressif's `espressif/idf`
+image; nothing it builds is committed), runs from the ROM through the
+bootloader, the partition table and the app's startup to `Hello world!` and
+its restart countdown on both boards, and restarts through the ROM's boot
+again. Given Jade's published firmware (`RSEMU_JADE_FIRMWARE`, the
+decompressed app images; run as a black box, never committed) on the same
+flash, the Jade v1.1 build boots on the `esp32` board, brings up its
+AXP192, PSRAM and display and draws its first frames; the Jade Plus build
+boots on the `esp32s3` board through octal PSRAM and execute-in-place from
+PSRAM. Each needs its partition table where Jade keeps it: 0x9000 on the
+Jade v1.1, 0x8000 on the Jade Plus.
 
 ## What is left
 
-- **Jade's own firmware** needs its ROM calls: ESP-IDF links many ROM
-  functions (`esp_rom_printf`, the cache and SPI flash helpers, `ets_delay_us`,
-  the CRC and MD5 routines). With no ROM image they stop at `ILL`; with the
-  user's own ROM image they run, as far as they do not depend on the ROM's
-  boot-time state.
+- **Jade's UI.** The Jade v1.1 build draws two frames and then stops on a
+  FreeRTOS stack-overflow check in its `idle_timeout` task; the Jade Plus
+  build waits, idle, before it touches its display — on its USB OTG
+  controller (TinyUSB) or on an I2C part at address 0x66, neither of which is
+  modelled. Finding which needs more black-box work, and no source of Jade's
+  is read here.
+- ROM functions outside what ESP-IDF's bootloader, `hello_world` and Jade's
+  startup call: each reports itself by name when reached. The newlib stdio
+  model drops a read stream's unread input on a flush rather than seeking
+  back, and sets an unbuffered stream up on its one-byte `_nbuf` rather than
+  allocating a buffer.
 - Transparent flash decryption and external memory encryption; secure boot
-  verification. The eFuses carry the keys as data only.
-- The octal PSRAM's own command set, EXTMEM's cache control registers (storage), HMAC and the
+  verification. The eFuses carry the keys as data only; the ROM's
+  `write_encrypted` family writes plaintext.
+- The octal PSRAM's own command set beyond its mode registers, HMAC and the
   Digital Signature peripheral, the S3's DMA-mode SHA and AES.
 - USB OTG on the S3 (a dwc2-class core): a placeholder. Jade Plus's TinyUSB
   CDC console needs it; the USB Serial/JTAG console works.
 - BLE and Wi-Fi: register placeholders; no radio and no host-facing BLE
   controller model.
-- IO_MUX, RTC IO, SENS, the permission controller, the PID controller:
-  storage only. GPIO matrix routing of peripheral signals to pins.
+- IO_MUX, RTC IO, SENS, the permission controller, the PID controller,
+  ASSIST_DEBUG, the SAR ADC: storage only. GPIO matrix routing of peripheral
+  signals to pins.
 - The ESP32's GPIO interrupt has one source for both cores here (on silicon
   each core sees its own `GPIO_INTERRUPT_PRO/APP`), and the ESP32's
   edge-type timer sources are not driven.
