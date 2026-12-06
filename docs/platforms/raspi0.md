@@ -82,10 +82,20 @@ firmware does — `config.txt`, then the kernel (`kernel=`, at
 `kernel_address`, `0x8000` by default), the device tree (`device_tree=` or
 the board's `bcm2708-rpi-zero.dtb`), `cmdline.txt` and an `initramfs` — edits
 the tree the way the firmware's public documentation says it does
-(`dtparam=` through `__overrides__`, `/memory`, `/chosen/bootargs`,
+(`dtparam=` through `__overrides__`, each `dtoverlay=` merged from the
+card's `overlays/` with its own parameters, `/memory`, `/chosen/bootargs`,
 `/system`), and leaves a stub at the reset vector that enters the kernel with
 `r0 = 0`, `r1 = 0xc42`, `r2` = the tree. Without a tree it builds ATAGs.
-`dtoverlay=` is reported and not applied. `--media kernel=...` replaces the
+An overlay is merged as the firmware documentation's *Device Trees,
+overlays, and parameters* describes: its phandles moved above the base's
+(`__local_fixups__`), its references to the base's labels filled in
+(`__fixups__` against `/__symbols__`), each fragment's `__overlay__` merged
+into its `target` or `target-path`, its labels added to `__symbols__`.
+Parameters on the `dtoverlay=` line and on the `dtparam=` lines after it —
+until an empty `dtoverlay=` — go through the overlay's `__overrides__`,
+fragment switches (`+N`, `-N`, `=N`, `!N`) included. A missing `.dtbo`, or
+one that does not apply, is a note in the boot report and the boot goes on,
+as the firmware's does. `--media kernel=...` replaces the
 card's kernel, which is how a bare-metal program runs.
 
 ```text
@@ -181,5 +191,4 @@ kernel touches before it has a console.
   and device-mode DMA are not modelled.
 - The SDHOST's DMA path is modelled (`dreq` on DMA request 13) and unit
   tested, but not yet exercised by a guest: the SeedSigner kernel uses PIO.
-- `dtoverlay=`.
 - HDMI, composite, audio, VCHIQ.

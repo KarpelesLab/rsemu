@@ -391,3 +391,50 @@ fn kernel_log(m: &Machine) -> String {
     }
     out
 }
+
+/// The card's own overlays merge into the card's own tree: the camera's
+/// (`ov5647`, which targets the base's I2C, clock and GPIO labels and adds
+/// nodes with labels of its own) and one that rewrites SPI0's chip selects.
+/// Behind `RSEMU_RASPI0_IMAGE`, like the boot above; nothing is committed.
+#[test]
+fn seedsigner_os_overlays_apply_to_its_tree() {
+    use rsemu::dev::bcm2835::fat::Volume;
+    use rsemu::dev::fdt::FdtTree;
+    let Some(image) = seedsigner_image() else {
+        eprintln!("skipped: set RSEMU_RASPI0_IMAGE to a SeedSigner OS pi0 image");
+        return;
+    };
+    let read = |at: u64, buf: &mut [u8]| -> bool {
+        let Some(end) = (at as usize).checked_add(buf.len()) else {
+            return false;
+        };
+        match image.get(at as usize..end) {
+            Some(src) => {
+                buf.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    };
+    let volume = Volume::open(&read).expect("the boot partition");
+    let mut tree = FdtTree::parse(&volume.read_file("bcm2708-rpi-zero.dtb").expect("the tree"))
+        .expect("it parses");
+    let before = tree.max_phandle();
+    for name in ["ov5647", "spi0-1cs"] {
+        let blob = volume
+            .read_file(&format!("overlays/{name}.dtbo"))
+            .unwrap_or_else(|| panic!("overlays/{name}.dtbo"));
+        let overlay = FdtTree::parse(&blob).expect("the overlay parses");
+        if let Err(e) = tree.apply_overlay(&overlay) {
+            panic!("{name}: {e}");
+        }
+    }
+    assert!(
+        tree.max_phandle() > before,
+        "the overlays' phandles were added"
+    );
+    let symbols = tree.node("/__symbols__").expect("symbols");
+    let cam = symbols.prop_str("cam_node").expect("ov5647's label");
+    assert!(tree.node(cam).is_some(), "{cam} is in the merged tree");
+    FdtTree::parse(&tree.to_dtb().expect("it encodes")).expect("and decodes");
+}

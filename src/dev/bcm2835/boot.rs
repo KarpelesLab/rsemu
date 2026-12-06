@@ -12,6 +12,10 @@
 //!    `kernel_address` (default `0x8000`);
 //! 3. load the device tree (`device_tree=`, default the board's own DTB),
 //!    apply the `dtparam=` settings through the tree's `__overrides__` node,
+//!    merge each `dtoverlay=` from the card's `overlays/` directory
+//!    ([`FdtTree::apply_overlay`]) with its own parameters — those on its line
+//!    and the `dtparam=` lines after it, until an empty `dtoverlay=`, applied
+//!    through the overlay's `__overrides__`, fragment switches included —
 //!    and fill in what the firmware fills in: `/memory` with the ARM's share
 //!    of SDRAM, `/chosen/bootargs` with the tree's own arguments followed by
 //!    `cmdline.txt`, `/chosen/linux,initrd-*` for an `initramfs`, and
@@ -48,9 +52,7 @@
 //!
 //! # What is not done
 //!
-//! `dtoverlay=` is recorded in [`BootReport::notes`] and not applied: an
-//! overlay is a fragment with fix-ups against the base tree's symbols, a
-//! second program in its own right. `config.txt`'s conditional sections are
+//! `config.txt`'s conditional sections are
 //! honoured for `[all]`, `[none]`, `[pi0]`, `[pi0w]` and `[pi1]`; any other
 //! filter (EDID, HDMI port, serial number, GPIO) is taken as not matching.
 //! `gpu_mem` is reported but the split is the machine's `gpu-mem` property,
@@ -137,6 +139,8 @@ pub struct BootReport {
     pub arm_memory: u64,
     /// Whether anything came off the SD card.
     pub from_card: bool,
+    /// The `dtoverlay=`s merged into the tree, in order.
+    pub overlays: Vec<String>,
     /// What was read and not acted on, one line each.
     pub notes: Vec<String>,
 }
@@ -154,7 +158,24 @@ struct BootConfig {
     initramfs: Option<(String, Option<u64>)>,
     gpu_mem: Option<u64>,
     dtparams: Vec<(String, String)>,
+    /// The `dtoverlay=` lines, in order, each with its parameters.
+    overlays: Vec<Overlay>,
     notes: Vec<String>,
+}
+
+/// One `dtoverlay=name,param=value,...` and the `dtparam=` lines after it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Overlay {
+    name: String,
+    params: Vec<(String, String)>,
+}
+
+/// Split `a=1,b,c=x` into parameters; a bare name means `on`.
+fn push_params(out: &mut Vec<(String, String)>, list: &str) {
+    for p in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, v) = p.split_once('=').unwrap_or((p, "on"));
+        out.push((name.trim().to_string(), v.trim().to_string()));
+    }
 }
 
 /// A number the way `config.txt` writes one: decimal or `0x` hex.
@@ -182,6 +203,7 @@ impl BootConfig {
             }
         };
         let mut active = true;
+        let mut overlay_open = false;
         for raw in text.lines() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -215,16 +237,26 @@ impl BootConfig {
                 }
                 "gpu_mem" | "gpu_mem_512" => cfg.gpu_mem = parse_number(value),
                 "dtparam" => {
-                    for p in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-                        let (name, v) = p.split_once('=').unwrap_or((p, "on"));
-                        cfg.dtparams
-                            .push((name.trim().to_string(), v.trim().to_string()));
-                    }
+                    // After a `dtoverlay=` line, parameters are that
+                    // overlay's, until an empty `dtoverlay=` returns to the
+                    // base tree.
+                    let params = match cfg.overlays.last_mut() {
+                        Some(o) if overlay_open => &mut o.params,
+                        _ => &mut cfg.dtparams,
+                    };
+                    push_params(params, value);
                 }
-                "dtoverlay" if value.is_empty() => {}
-                "dtoverlay" => cfg
-                    .notes
-                    .push(format!("dtoverlay={value}: overlays are not applied")),
+                "dtoverlay" if value.is_empty() => overlay_open = false,
+                "dtoverlay" => {
+                    let (name, params) = value.split_once(',').unwrap_or((value, ""));
+                    let mut overlay = Overlay {
+                        name: name.trim().to_string(),
+                        params: Vec::new(),
+                    };
+                    push_params(&mut overlay.params, params);
+                    cfg.overlays.push(overlay);
+                    overlay_open = true;
+                }
                 _ => cfg.notes.push(format!("{line}: not acted on")),
             }
         }
@@ -246,8 +278,10 @@ fn truthy(value: &str) -> bool {
 /// An override property is a list of targets, each a `phandle` cell followed
 /// by a NUL-terminated string naming the property it sets: `status` (a
 /// boolean parameter turns into `"okay"` or `"disabled"`), `name?` (the
-/// property exists or not), `name:N` (a 32-bit cell at byte offset `N`), or
-/// a plain name (set to the value as a string).
+/// property exists or not), `name:N` (a 32-bit cell at byte offset `N`), a
+/// plain name (set to the value as a string), or a literal assignment made
+/// when the value is true — `name=text`, or `name:N=` followed by the cell
+/// to store. A target whose phandle is 0 switches an overlay's fragments.
 fn apply_dtparam(tree: &mut FdtTree, name: &str, value: &str) -> Option<String> {
     let Some(targets) = tree
         .node("/__overrides__")
@@ -271,6 +305,66 @@ fn apply_dtparam(tree: &mut FdtTree, name: &str, value: &str) -> Option<String> 
             .map_or(targets.len(), |e| at + e);
         let target = String::from_utf8_lossy(&targets[at..end]).into_owned();
         at = end + 1;
+        // A literal assignment, `prop=text` or `prop:N=` followed by the
+        // cell to store (a phandle, as `<&label>` compiles), made when the
+        // parameter is set true. The cell is consumed whatever happens, so
+        // the next target is read from the right place.
+        let literal = match target.split_once('=') {
+            Some((prop, text)) if phandle != 0 && !prop.is_empty() => {
+                let cell = if text.is_empty() && at + 4 <= targets.len() {
+                    let c = u32::from_be_bytes([
+                        targets[at],
+                        targets[at + 1],
+                        targets[at + 2],
+                        targets[at + 3],
+                    ]);
+                    at += 4;
+                    Some(c)
+                } else {
+                    None
+                };
+                Some((prop.to_string(), text.to_string(), cell))
+            }
+            _ => None,
+        };
+        if let Some((prop, text, cell)) = literal {
+            if !truthy(value) {
+                continue;
+            }
+            let Some(node) = tree
+                .path_of_phandle(phandle)
+                .and_then(|path| tree.node_mut(&path))
+            else {
+                return Some(format!("dtparam={name}: no node has phandle {phandle:#x}"));
+            };
+            let (prop, offset) = match prop.split_once(':') {
+                Some((p, o)) => (p, o.parse::<usize>().ok()),
+                None => (prop.as_str(), None),
+            };
+            let number = cell.or_else(|| parse_number(&text).and_then(|n| u32::try_from(n).ok()));
+            match (offset, number) {
+                (Some(offset), Some(number)) => {
+                    let mut bytes = node.prop(prop).map(<[u8]>::to_vec).unwrap_or_default();
+                    if bytes.len() < offset + 4 {
+                        bytes.resize(offset + 4, 0);
+                    }
+                    bytes[offset..offset + 4].copy_from_slice(&number.to_be_bytes());
+                    node.set(prop, &bytes);
+                }
+                (None, Some(number)) if cell.is_some() => node.set_cells(prop, &[number]),
+                _ => node.set_str(prop, &text),
+            }
+            continue;
+        }
+        if phandle == 0 {
+            // An overlay's fragment switches: `+N`/`-N` enable or disable
+            // fragment N whatever the value, `=N` enables it when the value
+            // is true and disables it otherwise, `!N` the reverse.
+            if let Some(note) = toggle_fragments(tree, name, &target, truthy(value)) {
+                return Some(note);
+            }
+            continue;
+        }
         let Some(path) = tree.path_of_phandle(phandle) else {
             return Some(format!("dtparam={name}: no node has phandle {phandle:#x}"));
         };
@@ -307,6 +401,79 @@ fn apply_dtparam(tree: &mut FdtTree, name: &str, value: &str) -> Option<String> 
     None
 }
 
+/// Apply an override's fragment switches (`"+0-1=2!3"`) to an overlay.
+///
+/// A disabled fragment's `__overlay__` node is renamed `__dormant__`, which
+/// [`FdtTree::apply_overlay`] skips; enabling renames it back.
+fn toggle_fragments(tree: &mut FdtTree, param: &str, ops: &str, on: bool) -> Option<String> {
+    let bytes = ops.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let op = bytes[i];
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let Ok(n) = ops[start..i].parse::<u32>() else {
+            return Some(format!("dtparam={param}: target `{ops}` is not understood"));
+        };
+        let enable = match op {
+            b'+' => true,
+            b'-' => false,
+            b'=' => on,
+            b'!' => !on,
+            _ => return Some(format!("dtparam={param}: target `{ops}` is not understood")),
+        };
+        let Some(fragment) = tree
+            .root
+            .children
+            .iter_mut()
+            .find(|c| c.name == format!("fragment@{n}") || c.name == format!("fragment-{n}"))
+        else {
+            return Some(format!("dtparam={param}: the overlay has no fragment {n}"));
+        };
+        let (from, to) = if enable {
+            ("__dormant__", "__overlay__")
+        } else {
+            ("__overlay__", "__dormant__")
+        };
+        if let Some(body) = fragment.child_mut(from) {
+            body.name = to.to_string();
+        }
+    }
+    None
+}
+
+/// Read, configure and merge one `dtoverlay=` into `tree`, returning what
+/// went wrong, if anything, as a note.
+fn apply_overlay(tree: &mut FdtTree, overlay: &Overlay, blob: Option<&[u8]>) -> Option<String> {
+    let name = &overlay.name;
+    let Some(blob) = blob else {
+        return Some(format!(
+            "dtoverlay={name}: no overlays/{name}.dtbo on the card"
+        ));
+    };
+    let ov = match FdtTree::parse(blob) {
+        Ok(ov) => ov,
+        Err(e) => return Some(format!("dtoverlay={name}: the overlay does not parse: {e}")),
+    };
+    let mut notes = Vec::new();
+    // Parameters go in once the overlay is resolved, so a phandle literal
+    // an override assigns is the final one.
+    let applied = tree.apply_overlay_with(&ov, |ov| {
+        for (param, value) in &overlay.params {
+            if let Some(note) = apply_dtparam(ov, param, value) {
+                notes.push(note);
+            }
+        }
+    });
+    if let Err(e) = applied {
+        notes.push(format!("dtoverlay={name}: not applied: {e}"));
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
 /// The device's settings, from the machine file.
 #[derive(Debug, Clone)]
 struct Settings {
@@ -338,6 +505,8 @@ struct Inputs {
     dtb: Option<Vec<u8>>,
     cmdline: String,
     initramfs: Option<Vec<u8>>,
+    /// Each `dtoverlay=`'s `.dtbo`, in the config's order, if the card has it.
+    overlays: Vec<Option<Vec<u8>>>,
     from_card: bool,
 }
 
@@ -495,12 +664,22 @@ impl Boot {
             })
             .unwrap_or_default();
         let initramfs = config.initramfs.as_ref().and_then(|(name, _)| file(name));
+        // The current name, then the one older firmware used.
+        let overlays = config
+            .overlays
+            .iter()
+            .map(|o| {
+                file(&format!("overlays/{}.dtbo", o.name))
+                    .or_else(|| file(&format!("overlays/{}-overlay.dtb", o.name)))
+            })
+            .collect();
         Inputs {
             config,
             kernel,
             dtb,
             cmdline,
             initramfs,
+            overlays,
             from_card,
         }
     }
@@ -582,6 +761,12 @@ impl Boot {
                 for (name, value) in &cfg.dtparams {
                     if let Some(note) = apply_dtparam(&mut tree, name, value) {
                         report.notes.push(note);
+                    }
+                }
+                for (overlay, blob) in cfg.overlays.iter().zip(&inputs.overlays) {
+                    match apply_overlay(&mut tree, overlay, blob.as_deref()) {
+                        Some(note) => report.notes.push(note),
+                        None => report.overlays.push(overlay.name.clone()),
                     }
                 }
                 let chosen = tree.node_or_insert("/chosen");
@@ -957,7 +1142,8 @@ mod tests {
     #[test]
     fn config_txt_sections_and_options() {
         let text = "# comment\nkernel=zImage\ngpu_mem=64\n[pi4]\nkernel=other\n[pi0]\n\
-                    dtparam=spi=on,i2c_baudrate=400000\ndtoverlay=foo\n[all]\nstart_x=1\n\
+                    dtparam=spi=on,i2c_baudrate=400000\ndtoverlay=foo,a=1\ndtparam=b\n\
+                    dtoverlay=\ndtparam=c=2\n[all]\nstart_x=1\n\
                     initramfs rootfs.cpio followkernel\ndevice_tree_address=0x2000000\n";
         let cfg = BootConfig::parse(text, 0x0090_0093);
         assert_eq!(cfg.kernel.as_deref(), Some("zImage"), "[pi4] did not apply");
@@ -966,16 +1152,115 @@ mod tests {
             cfg.dtparams,
             [
                 ("spi".to_string(), "on".to_string()),
-                ("i2c_baudrate".to_string(), "400000".to_string())
-            ]
+                ("i2c_baudrate".to_string(), "400000".to_string()),
+                ("c".to_string(), "2".to_string())
+            ],
+            "an empty dtoverlay= returns dtparam to the base tree"
+        );
+        assert_eq!(
+            cfg.overlays,
+            [Overlay {
+                name: "foo".to_string(),
+                params: alloc::vec![
+                    ("a".to_string(), "1".to_string()),
+                    ("b".to_string(), "on".to_string())
+                ],
+            }]
         );
         assert_eq!(cfg.initramfs, Some(("rootfs.cpio".to_string(), None)));
         assert_eq!(cfg.device_tree_address, Some(0x0200_0000));
-        assert!(cfg.notes.iter().any(|n| n.contains("dtoverlay=foo")));
         assert!(cfg.notes.iter().any(|n| n.contains("start_x=1")));
         // On a board that is not a Zero, the [pi0] section is skipped.
         let b = BootConfig::parse(text, 0x00a0_2082);
         assert!(b.dtparams.is_empty());
+    }
+
+    /// An overlay in the shape `dtc -@` compiles: it enables `&spi0`, and a
+    /// parameter `fast` that sets its `clock` cell, and a fragment it
+    /// switches with `extra`.
+    fn spi_overlay() -> Vec<u8> {
+        let mut w = FdtWriter::new();
+        w.begin_node("");
+        w.begin_node("fragment@0");
+        w.prop_u32("target", 0xffff_ffff);
+        w.begin_node("__overlay__");
+        w.prop_str("status", "okay");
+        w.begin_node("panel@0");
+        w.prop_u32("clock", 1);
+        w.prop_u32("phandle", 1);
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.begin_node("fragment@1");
+        w.prop_str("target-path", "/");
+        w.begin_node("__overlay__");
+        w.begin_node("extra");
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.begin_node("__fixups__");
+        w.prop_str("spi0", "/fragment@0:target:0");
+        w.end_node().unwrap();
+        w.begin_node("__overrides__");
+        w.prop_bytes("fast", b"\0\0\0\x01clock:0\0");
+        w.prop_bytes("extra", b"\0\0\0\0=1\0");
+        w.end_node().unwrap();
+        // `fast`'s phandle is the overlay's own, so it moves with it.
+        w.begin_node("__local_fixups__");
+        w.begin_node("__overrides__");
+        w.prop_cells("fast", &[0]);
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn a_dtoverlay_is_read_off_the_card_configured_and_merged() {
+        let mut tree = FdtTree::parse(&pi_tree()).unwrap();
+        tree.node_or_insert("/__symbols__")
+            .set_str("spi0", "/soc/spi@7e204000");
+        let tree = tree.to_dtb().unwrap();
+        let overlay = spi_overlay();
+        let card = card_with(&[
+            (
+                "config.txt",
+                b"kernel=zImage\ndtoverlay=panel,fast=48000000\ndtparam=extra=off\ndtoverlay=missing\n",
+            ),
+            ("zImage", &[0xfe, 0xff, 0xff, 0xea]),
+            ("bcm2708-rpi-zero.dtb", &tree),
+            ("overlays/panel.dtbo", &overlay),
+        ]);
+        let boot = device(
+            Props::new()
+                .with("slot", "boot-overlay-card")
+                .with("ram-size", 128u64 << 20)
+                .with("gpu-mem", 16u64 << 20),
+        );
+        boot.slot.insert(card).unwrap();
+        let space = space();
+        let report = boot.boot_into(&space, RequesterId::ANONYMOUS).unwrap();
+        assert_eq!(report.overlays, ["panel"]);
+        assert!(
+            report.notes.iter().any(|n| n.contains("dtoverlay=missing")),
+            "{:?}",
+            report.notes
+        );
+        let (at, len) = report.dtb.unwrap();
+        let patched = FdtTree::parse(&bytes(&space, at, len as usize)).unwrap();
+        let spi = patched.node("/soc/spi@7e204000").unwrap();
+        assert_eq!(spi.prop_str("status"), Some("okay"));
+        let panel = patched.node("/soc/spi@7e204000/panel@0").unwrap();
+        assert_eq!(panel.prop_u32("clock"), Some(48_000_000), "the parameter");
+        assert_eq!(
+            panel.prop_u32("phandle"),
+            Some(0x1f),
+            "above the base's 0x1e"
+        );
+        assert!(
+            patched.node("/extra").is_none(),
+            "`=1` with `extra=off` (a dtparam after the dtoverlay)"
+        );
     }
 
     #[test]
