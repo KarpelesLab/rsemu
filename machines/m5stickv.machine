@@ -1,5 +1,6 @@
 # m5stickv — M5Stack's StickV (SKU K027): a Kendryte K210 with its 1.14"
-# ST7789 IPS panel, an AXP192 power-management IC and two buttons.
+# ST7789 IPS panel, an AXP192 power-management IC, an OV7740 camera and two
+# buttons.
 #
 #   rsemu run m5stickv --media flash=krux-flash.bin --window
 #   rsemu run m5stickv --media flash=flash.bin --screenshot shot.png
@@ -13,7 +14,9 @@
 # Sources: M5Stack's StickV schematic (`k210_CAMv2.pdf`, linked from
 # docs.m5stack.com/en/core/m5stickv) for every pad and part below, and the
 # product page for the panel (1.14", 135 x 240, ST7789), the PMU (AXP192)
-# and the camera (OV7740). Hardware facts only; no driver source.
+# and the camera (OV7740). Hardware facts; the one exception is the
+# OV7740's product ID, read from the sensor table of the MaixPy that runs on
+# the board (OpenMV's `sensor.h`, MIT).
 #
 # ---------------------------------------------------------------------------
 # The wiring (schematic, sheet "K210_IO")
@@ -22,6 +25,8 @@
 #   LCD   SDA IO18   SCL IO19   RS (D/CX) IO20   RST IO21   CS IO22
 #   PMU   INTL_SCL IO28   INTL_SDA IO29 (the AXP192's SCK/SDA, and the MPU6886's)
 #   keys  USER1_KEY IO37   USER2_KEY IO36, each a switch to ground
+#   cam   SIO_D IO40   SIO_C IO41   RESET IO42   VSYNC IO43   PWDN IO44
+#         HREF IO45   XCLK IO46   PCLK IO47   D0-D7 the K210's own DVP pins
 #
 # SDA, SCL and CS are SPI0's own signals, which reach the panel over the
 # named bus `spi0`; D/CX and RST are GPIOHS pins the firmware routes to IO20
@@ -29,9 +34,9 @@
 # on the I2C controller firmware routes to IO28/IO29 (I2C0), at the AXP192's
 # fixed address 0x34; the I2C controllers reach their buses by name.
 #
-# Not modelled: the OV7740 camera (Krux starts without one and says "Camera
-# not found"; the DVP's colour bars stand in for its frames), the MPU6886 IMU, the MAX98357 speaker amplifier and the microphone, the RGBW
-# LED, the TF-card slot, and the AXP192's own power key (PEK) as a host key.
+# Not modelled: the MPU6886 IMU, the MAX98357 speaker amplifier and the
+# microphone, the RGBW LED, the TF-card slot, and the AXP192's own power key
+# (PEK) as a host key.
 
 include "k210-soc.machine"
 
@@ -58,6 +63,22 @@ machine "m5stickv" extends "k210-soc" {
   object pmu "xpowers.axp192" {
     bus = "i2c0", clock = clk_pmu, acin-mv = 5000, acin-ma = 100
   }
+
+  # -- the camera ----------------------------------------------------------------
+  #
+  # The OV7740 on the DVP: its data on the K210's DVP pins, its syncs and
+  # clocks on IO43 and IO45-IO47, its SCCB on DVP-SIO_D/C (IO40/IO41),
+  # which MaixPy drives from I2C2, so the part answers there at its address
+  # (0x21, 0x42/0x43 as an 8-bit ID). RESETB and PWDN come from the DVP's
+  # `cmos_cfg` pins (the schematic's DVP-RESET and DVP-PWDN). Its product ID
+  # reads 0x7742: what the parts on StickVs answer, because MaixPy, which
+  # runs on them, accepts no other (`OV7740_ID`); the model's default,
+  # 0x7740, is an earlier revision's. The frames go to the DVP through the
+  # typed port `dvp0` (k210-soc's `camera`); the picture in front of the lens
+  # is the host's camera scene, `camera`.
+  object camera "camera.sensor" { model = "ov7740", bus = "i2c2", chip-id = 0x7742 }
+  wire dvp.reset -> camera.resetb
+  wire dvp.pwdn -> camera.pwdn
 
   # -- the buttons ---------------------------------------------------------------
   #

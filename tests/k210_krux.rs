@@ -26,7 +26,9 @@
 //!   its menus driven by the A and B buttons — the disclaimer, the "Use it at
 //!   your own risk" menu with B moving the selection, and A on "I
 //!   understand" reaching the home menu with the PMU's battery in its status
-//!   bar.
+//!   bar — then Load Mnemonic, QR Code: the scanner showing the camera's
+//!   scene, and a QR code shown to the camera decoded into the mnemonic it
+//!   holds.
 //!
 //! Each runs about ten seconds of the board's time; `--release` makes that a
 //! few seconds of the host's.
@@ -191,7 +193,7 @@ fn pixel(picture: &dyn rsemu::host::display::Scanout, x: u32, y: u32) -> [u8; 3]
 
 #[cfg(feature = "machine-m5stickv")]
 #[test]
-fn krux_reaches_its_home_menu_on_an_m5stickv_with_its_buttons() {
+fn krux_reaches_its_home_menu_on_an_m5stickv_and_scans_a_qr_code() {
     use rsemu::host::display::panel::capture;
 
     let Ok(dir) = std::env::var("RSEMU_K210_KRUX_KFPKG") else {
@@ -210,6 +212,13 @@ fn krux_reaches_its_home_menu_on_an_m5stickv_with_its_buttons() {
     let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
         .unwrap_or_else(|e| panic!("m5stickv does not realize: {e}"));
     let picture = capture::take(&options.realize.hosts).expect("the board has a panel");
+    // What is in front of the lens: a red card, until the QR code.
+    let scene = rsemu::dev::camera::scene::open(&options.realize.hosts, "camera")
+        .expect("the camera's scene");
+    let card = [200u8, 40, 40].repeat(320 * 240);
+    scene.show(Some(
+        rsemu::dev::camera::Image::rgb888(320, 240, card).expect("a picture"),
+    ));
     let console = ports::open(&options.realize.hosts, "console").expect("UARTHS opened it");
     let keys = rsemu::dev::keypad::keys::get(&options.realize.hosts, "keypad")
         .expect("a keypad port")
@@ -264,4 +273,91 @@ fn krux_reaches_its_home_menu_on_an_m5stickv_with_its_buttons() {
     assert_eq!(pixel(&picture, 2, 50), WHITE, "Load Mnemonic, selected");
     assert_eq!(pixel(&picture, 2, 5), [0x41; 3], "the status bar");
     assert_eq!(pixel(&picture, 125, 8), [4, 0xff, 4], "the battery icon");
+
+    // A on Load Mnemonic, A on QR Code: the scanner, with the camera's
+    // picture filling the glass under its "Press PAGE to toggle mode" bar.
+    tap(&mut m, "A");
+    tap(&mut m, "A");
+    let [r, g, b] = pixel(&picture, 67, 110);
+    assert!(
+        r > 150 && g < 80 && b < 80,
+        "the red card on the scanner's preview: {r} {g} {b}"
+    );
+    // The QR code in front of the lens: Krux decodes it as a twelve-word
+    // mnemonic and shows it, with its fingerprint, between Esc (red) and Go
+    // (a green box).
+    scene.show(Some(qr_image()));
+    run(&mut m, 3000);
+    assert_eq!(pixel(&picture, 124, 225), [4, 0xff, 4], "Go");
+    assert_eq!(pixel(&picture, 22, 219), [251, 0, 0], "Esc");
+}
+
+/// The twelve words `abandon` × 11 and `about` (the BIP39 test vector whose
+/// fingerprint is 73c5da0a), as a version 5-L QR code — `qrencode -l L -m 0`'s
+/// modules, one string per row, `1` dark.
+#[cfg(feature = "machine-m5stickv")]
+const QR: [&str; 37] = [
+    "1111111010000011101000010111101111111",
+    "1000001010011000100110001110001000001",
+    "1011101011001000010111000011101011101",
+    "1011101011101100101100010111101011101",
+    "1011101001101111111001010111001011101",
+    "1000001011100110010101100010001000001",
+    "1111111010101010101010101010101111111",
+    "0000000000110001011001110000000000000",
+    "1100111000101000010111101001000101111",
+    "1111010111000111111000010111100011100",
+    "0100101010000001101001010001010010000",
+    "0001010000001010010101110010000000110",
+    "1000101001110001011111101001011100111",
+    "0101000001001111101001011011100011100",
+    "1100001101111101010010010111101101000",
+    "0110010010010001110001001001011001111",
+    "1010101000001000010111111000011100110",
+    "1111000010100011101001010111100010000",
+    "1010101000000111110000011011100001100",
+    "1011010011101010111001101000010000100",
+    "1100111101010000010111011001011100101",
+    "0110000011101101101010010011100110000",
+    "0011111011111011000001110111001010100",
+    "0011100000010011110111111011101110111",
+    "0001011001001000010011101000011100101",
+    "1110100110000101101000010011100010000",
+    "0010101000100011110011110111101111000",
+    "0011110111101001111111001000111110100",
+    "1111001011110110010011111010111110101",
+    "0000000011101011011000010110100010000",
+    "1111111001111111101000111000101010100",
+    "1000001011010100010011110000100010100",
+    "1011101010001101010111101000111110110",
+    "1011101000100111101000010111001101111",
+    "1011101001100001011001110001111101000",
+    "1000001011001010010111000011010000110",
+    "1111111011110111010011101001001010111",
+];
+
+/// [`QR`] five pixels to a module, in the middle of a white 320 × 240 card.
+#[cfg(feature = "machine-m5stickv")]
+fn qr_image() -> rsemu::dev::camera::Image {
+    let (w, h) = (320u32, 240u32);
+    let mut rgb = vec![0xffu8; (w * h * 3) as usize];
+    let n = QR.len() as u32;
+    let m = 5;
+    let (x0, y0) = ((w - n * m) / 2, (h - n * m) / 2);
+    for (j, row) in QR.iter().enumerate() {
+        for (i, c) in row.bytes().enumerate() {
+            if c != b'1' {
+                continue;
+            }
+            for dy in 0..m {
+                for dx in 0..m {
+                    let x = x0 + i as u32 * m + dx;
+                    let y = y0 + j as u32 * m + dy;
+                    let at = ((y * w + x) * 3) as usize;
+                    rgb[at..at + 3].copy_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+    }
+    rsemu::dev::camera::Image::rgb888(w, h, rgb).expect("a picture")
 }

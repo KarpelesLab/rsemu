@@ -84,6 +84,18 @@
 //! the configured size, encoded in the configured format, so it goes
 //! through exactly the decoding a sensor's bytes would.
 //!
+//! The `camera` property plugs in a `camera.sensor` (`src/dev/camera`)
+//! instead: it names the typed DVP port the sensor drives (`port`), and at
+//! each capture the sensor's frame — its active lines, a sample a byte —
+//! is what the block decodes. An empty port is the test pattern again. With
+//! a `camera` the block streams whenever XCLK runs (`cmos_cfg` bit 8): the
+//! sensor's own `resetb` and `pwdn` pins, wired from this block's `reset`
+//! and `pwdn` outputs (`cmos_cfg` bits 16 and 24, the levels the register
+//! holds), decide whether it answers SCCB and drives frames, so a driver
+//! that probes for the pins' polarity — MaixPy does — finds the sensor's.
+//! Without one, the test pattern streams only with `RESET` set and `PWDN`
+//! clear, as for a sensor whose reset is active low.
+//!
 //! # SCCB
 //!
 //! The SCCB master drives the I²C bus named by `sccb` (default `"sccb"`,
@@ -198,6 +210,10 @@ const NO_EVENT: u64 = u64::MAX;
 
 /// The interrupt output.
 const IRQ_PIN: &str = "irq";
+/// The sensor's reset pin, `cmos_cfg` bit 16: the level the register holds.
+const RESET_PIN: &str = "reset";
+/// The sensor's power-down pin, `cmos_cfg` bit 24.
+const PWDN_PIN: &str = "pwdn";
 
 const DEFAULT_FRAME_PERIOD: u64 = 1_000_000;
 
@@ -237,6 +253,41 @@ pub trait FrameSource: Send + Sync + fmt::Debug {
     /// puts it on the data bus: two bytes per pixel, row-major, in `format`.
     /// Fewer bytes than that leave the rest of the frame black.
     fn frame(&self, width: u32, height: u32, format: PixelFormat, out: &mut Vec<u8>);
+}
+
+/// A `camera.sensor` (`src/dev/camera`) on the typed DVP port its `port`
+/// names, as a [`FrameSource`]: the `camera` property. Each active line's
+/// samples are the bytes on the data bus (the top eight bits of a 10-bit
+/// bus), cut or padded to the row the DVP was told to expect, and a frame
+/// with fewer lines leaves the rest black. A JPEG stream, or a sensor
+/// driving nothing (powered down, in reset or standby), gives no bytes; a
+/// port nothing is plugged into gives the test pattern, as no `camera` does.
+#[cfg(feature = "dev-camera")]
+#[derive(Debug)]
+struct CameraPort(Arc<crate::dev::camera::dvp::DvpPort>);
+
+#[cfg(feature = "dev-camera")]
+impl FrameSource for CameraPort {
+    fn frame(&self, width: u32, height: u32, format: PixelFormat, out: &mut Vec<u8>) {
+        // An empty socket is the board without a camera: the test pattern.
+        let Some(sensor) = self.0.sensor() else {
+            test_pattern(width, height, format, out);
+            return;
+        };
+        let Some(frame) = sensor.frame() else {
+            return;
+        };
+        if frame.jpeg {
+            return;
+        }
+        let shift = u32::from(frame.bus_bits.saturating_sub(8));
+        let row = 2 * width as usize;
+        for line in frame.lines.iter().take(height as usize) {
+            let start = out.len();
+            out.extend(line.iter().take(row).map(|s| (s >> shift) as u8));
+            out.resize(start + row, 0);
+        }
+    }
 }
 
 /// Where a sensor plugs into a DVP: a named rendezvous both find through
@@ -471,7 +522,15 @@ impl State {
         tick: 0,
     };
 
-    fn streaming(&self) -> bool {
+    /// Whether frames come. A board with a `camera` streams whenever XCLK
+    /// runs: whether the sensor drives anything is the sensor's own state,
+    /// which its `pwdn` and `resetb` pins (wired from `pwdn` and `reset`)
+    /// decide. Without one, the test pattern stands in for a sensor whose
+    /// reset is active low and power-down active high.
+    fn streaming(&self, camera: bool) -> bool {
+        if camera {
+            return self.cmos & CMOS_CLK_ENABLE != 0;
+        }
         self.cmos & (CMOS_CLK_ENABLE | CMOS_RESET | CMOS_POWER_DOWN) == CMOS_CLK_ENABLE | CMOS_RESET
     }
 
@@ -558,6 +617,10 @@ struct Registers {
     period: u64,
     state: Mutex<State>,
     irq: Mutex<Option<WireSource>>,
+    /// The sensor's `reset` and `pwdn` pins, `cmos_cfg` bits 16 and 24.
+    pins: Mutex<[Option<WireSource>; 2]>,
+    /// Whether a `camera` is configured: what decides [`State::streaming`].
+    camera: bool,
     binding: Mutex<Binding>,
     sccb: Arc<I2cBus>,
     sensor: Arc<SensorPort>,
@@ -595,12 +658,21 @@ impl Registers {
         }
     }
 
-    /// Drive `irq`. Called with no lock held.
+    /// Drive `irq`, `reset` and `pwdn`. Called with no lock held.
     fn refresh(&self) {
-        let level = self.state.lock().irq();
+        let (level, cmos) = {
+            let s = self.state.lock();
+            (s.irq(), s.cmos)
+        };
         let line = self.irq.lock().clone();
         if let Some(line) = line {
             line.set(Level::from_bool(level));
+        }
+        let pins = self.pins.lock().clone();
+        for (pin, bit) in pins.into_iter().zip([CMOS_RESET, CMOS_POWER_DOWN]) {
+            if let Some(pin) = pin {
+                pin.set(Level::from_bool(cmos & bit != 0));
+            }
         }
     }
 
@@ -741,9 +813,9 @@ impl Registers {
                 G_ADDR => s.g_addr = value,
                 B_ADDR => s.b_addr = value,
                 CMOS_CFG => {
-                    let was = s.streaming();
+                    let was = s.streaming(self.camera);
                     s.cmos = value & CMOS_MASK;
-                    match (was, s.streaming()) {
+                    match (was, s.streaming(self.camera)) {
                         (false, true) => s.next_start = now.saturating_add(self.period),
                         (true, false) => {
                             s.next_start = NO_EVENT;
@@ -872,18 +944,31 @@ impl Dvp {
         let mut r = props.reader();
         let sccb = r.or_str("sccb", "sccb")?;
         let sensor = r.or_str("sensor", "dvp")?;
+        let camera = r.optional_str("camera")?;
         let period = r.or_range("frame-period", DEFAULT_FRAME_PERIOD, 8..=(1u64 << 48))?;
         r.finish()?;
         let sccb = buses::attach(props, sccb)?;
         let sensor = sensors::attach(props, sensor)?;
-        Ok(Dvp::with(period, sccb, sensor))
+        if let Some(camera) = camera {
+            #[cfg(feature = "dev-camera")]
+            sensor.plug(Arc::new(CameraPort(crate::dev::camera::dvp::attach(
+                props, camera,
+            )?)));
+            #[cfg(not(feature = "dev-camera"))]
+            return Err(Error::Property(format!(
+                "`camera = \"{camera}\"` needs the `dev-camera` feature, which this build lacks"
+            )));
+        }
+        Ok(Dvp::with(period, sccb, sensor, camera.is_some()))
     }
 
-    fn with(period: u64, sccb: Arc<I2cBus>, sensor: Arc<SensorPort>) -> Dvp {
+    fn with(period: u64, sccb: Arc<I2cBus>, sensor: Arc<SensorPort>, camera: bool) -> Dvp {
         let regs = Arc::new(Registers {
             period,
             state: Mutex::with_rank(LockRank::DEVICE, State::POWER_ON),
             irq: Mutex::with_rank(LockRank::WIRE, None),
+            pins: Mutex::with_rank(LockRank::WIRE, [None, None]),
+            camera,
             binding: Mutex::with_rank(
                 LockRank::DEVICE,
                 Binding {
@@ -957,7 +1042,7 @@ impl Device for Dvp {
         s.next_start = r.read_u64()?;
         s.finish_at = r.read_u64()?;
         s.tick = r.read_u64()?;
-        if (s.next_start == NO_EVENT) == s.streaming()
+        if (s.next_start == NO_EVENT) == s.streaming(self.regs.camera)
             || (s.finish_at != NO_EVENT && s.next_start == NO_EVENT)
         {
             return Err(Error::State(format!(
@@ -980,19 +1065,25 @@ impl Device for Dvp {
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
-        if port != IRQ_PIN {
-            return Err(Error::Config {
-                at: port.to_string(),
-                message: format!("the K210 DVP drives only `{IRQ_PIN}`"),
-            });
+        match port {
+            IRQ_PIN => *self.regs.irq.lock() = Some(source),
+            RESET_PIN => self.regs.pins.lock()[0] = Some(source),
+            PWDN_PIN => self.regs.pins.lock()[1] = Some(source),
+            _ => {
+                return Err(Error::Config {
+                    at: port.to_string(),
+                    message: format!(
+                        "the K210 DVP drives `{IRQ_PIN}`, `{RESET_PIN}` and `{PWDN_PIN}`"
+                    ),
+                });
+            }
         }
-        *self.regs.irq.lock() = Some(source);
         self.regs.refresh();
         Ok(())
     }
 
     fn announce(&self, port: &str) {
-        if port == IRQ_PIN {
+        if matches!(port, IRQ_PIN | RESET_PIN | PWDN_PIN) {
             self.regs.refresh();
         }
     }
@@ -1058,6 +1149,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "the sensor port a camera model plugs into (default `dvp`)",
         },
         PropertySpec {
+            name: "camera",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "a `camera.sensor`'s DVP port to take frames from (feature `dev-camera`)",
+        },
+        PropertySpec {
             name: "frame-period",
             kind: ValueKind::Uint,
             required: false,
@@ -1093,8 +1190,11 @@ pub fn schemas() -> Vec<ClassSchema> {
             .region("")
             .region("regs")
             .port(IRQ_PIN, PortDir::Out)
+            .port(RESET_PIN, PortDir::Out)
+            .port(PWDN_PIN, PortDir::Out)
             .prop(PropSchema::new("sccb", ValueKind::Str))
             .prop(PropSchema::new("sensor", ValueKind::Str))
+            .prop(PropSchema::new("camera", ValueKind::Str))
             .prop(PropSchema::new("frame-period", ValueKind::Uint).range(8, 1 << 48)),
     ]
 }
@@ -1194,7 +1294,7 @@ mod tests {
         let sensor = Arc::new(Regs::default());
         bus.attach(Arc::clone(&sensor) as Arc<dyn I2cSlave>)
             .unwrap();
-        let dvp = Dvp::with(PERIOD, bus, Arc::new(SensorPort::new()));
+        let dvp = Dvp::with(PERIOD, bus, Arc::new(SensorPort::new()), false);
         let space = Arc::new(AddressSpace::new("mem", 64));
         space
             .topology()
@@ -1265,6 +1365,42 @@ mod tests {
             .read_bytes(u64::from(addr), &mut out, MemAttrs::DEBUG)
             .unwrap();
         out
+    }
+
+    #[cfg(feature = "dev-camera")]
+    #[test]
+    fn a_camera_sensors_lines_are_the_bytes_on_the_bus() {
+        use crate::dev::camera::dvp::{CameraSensor, DvpFrame, DvpPort, DvpTiming};
+
+        #[derive(Debug)]
+        struct Card(Option<Arc<DvpFrame>>);
+        impl CameraSensor for Card {
+            fn frame(&self) -> Option<Arc<DvpFrame>> {
+                self.0.clone()
+            }
+        }
+
+        let port = Arc::new(DvpPort::new());
+        let camera = CameraPort(Arc::clone(&port));
+        let mut out = Vec::new();
+        // Nothing plugged in: the test pattern, as with no camera at all.
+        camera.frame(8, 1, PixelFormat::Rgb565, &mut out);
+        let mut pattern = Vec::new();
+        test_pattern(8, 1, PixelFormat::Rgb565, &mut pattern);
+        assert_eq!(out, pattern);
+        // A 10-bit sensor: the top eight bits of each sample, a short line
+        // padded to the row, and lines past the frame's left out.
+        let lines = vec![vec![0x3fc, 0x004, 0x2aa], vec![0x100; 6]];
+        let frame = DvpFrame::new(DvpTiming::new(0, 0), 10, lines, false);
+        port.plug(Arc::new(Card(Some(Arc::new(frame)))));
+        out.clear();
+        camera.frame(2, 1, PixelFormat::Rgb565, &mut out);
+        assert_eq!(out, [0xff, 0x01, 0xaa, 0x00]);
+        // A sensor driving nothing gives nothing: the frame stays black.
+        port.plug(Arc::new(Card(None)));
+        out.clear();
+        camera.frame(2, 2, PixelFormat::Rgb565, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

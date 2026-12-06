@@ -192,7 +192,10 @@ machine "k210-soc" {
   object otp    "k210.otp" { serial = 0x4b32313000000000 + seed }
   # A frame every 1/30 s of APB1 out of reset; a sensor on the `dvp` port
   # supplies the pixels, colour bars otherwise.
-  object dvp    "k210.dvp" { clock = clk_apb1, space = mem, sccb = "sccb", frame-period = 6500000 }
+  # A board's `camera.sensor` on the typed port `dvp0` supplies the frames.
+  object dvp    "k210.dvp" {
+    clock = clk_apb1, space = mem, sccb = "sccb", frame-period = 6500000, camera = "dvp0"
+  }
 
   # ---------------------------------------------------------------------
   # The map (SDK platform.h)

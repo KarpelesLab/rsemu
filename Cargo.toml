@@ -3984,6 +3984,8 @@ machine-k210 = [
     "dev-flash-spinor",
     # The panel on SPI0.
     "dev-st77xx",
+    # A board's camera sensor, whose frames the DVP takes.
+    "dev-camera",
 ]
 
 # M5Stack's StickV (machines/m5stickv.machine): the K210 of `machine-k210`
