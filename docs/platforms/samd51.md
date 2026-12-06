@@ -80,7 +80,7 @@ The RTC keeps a 32.768 kHz can of its own; `OSC32KCTRL.RTCCTRL` choosing a
 
 An event is a wire that pulses. Each generator the model has — the RTC's
 periods, compares and overflow, the EIC's lines, each TC's and TCC's
-overflow, retrigger, counter and match events, the DMAC's channels 0–3 — is an output of its block,
+overflow, retrigger, counter and match events, the DMAC's channels 0–3, the PAC's access error — is an output of its block,
 wired in the machine file to the `samd51.evsys` input named for its
 `CHANNELn.EVGEN` number (in decimal: `gen4` is `RTC_PER0`, `gen73` is
 `TC0_OVF`); each EVSYS user output, `user0`…`user66`

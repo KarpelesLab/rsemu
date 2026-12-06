@@ -47,9 +47,11 @@
 //! unassigned access is the address space's fault and never reaches a
 //! device; the synchronised-write and illegal-register errors never occur,
 //! because no write is ever waiting for synchronisation here and an
-//! unimplemented register reads zero; and the `ERR` event (`EVCTRL.ERREO`)
-//! is stored but goes nowhere — no event generator is routed through EVSYS
-//! from the PAC.
+//! unimplemented register reads zero.
+//!
+//! The output `ev-accerr` is the event generator `PAC_ACCERR`: with
+//! `EVCTRL.ERREO` set, each access error that raises a flag — a refused store, or an illegal
+//! `WRCTRL` write — pulses it (§27.5.2.7).
 //!
 //! Sources: the DS section above; offsets, key values, reset values and the
 //! `ID_*` peripheral identifiers from the SAMD51 DFP's `component/pac.h`
@@ -148,11 +150,15 @@ impl Pac {
         s.status.get((perid / 32) as usize).is_some_and(|w| w >> (perid % 32) & 1 != 0)
     }
 
-    /// Peripheral `perid` refused an access: raise its flag in `INTFLAGn`.
-    pub fn report(&self, perid: u32) {
+    /// Peripheral `perid` refused an access: raise its flag in `INTFLAGn`,
+    /// and the `ACCERR` event if `ERREO` is set.
+    pub fn report(&self, ctx: &mut Ctx<'_>, perid: u32) {
         let mut s = self.state.lock();
         if let Some(w) = s.flags.get_mut((perid / 32) as usize) {
             *w |= 1 << (perid % 32);
+        }
+        if s.evctrl & 1 != 0 {
+            ctx.pulse(0);
         }
     }
 }
@@ -178,7 +184,7 @@ impl Peripheral for Pac {
         }
     }
 
-    fn write(&self, _ctx: &mut Ctx<'_>, offset: u32, value: u32, mask: u32) {
+    fn write(&self, ctx: &mut Ctx<'_>, offset: u32, value: u32, mask: u32) {
         let mut s = self.state.lock();
         match offset {
             // "Only word-wise writes to the WRCTRL register will effectively
@@ -186,6 +192,9 @@ impl Peripheral for Pac {
             0x00 => {
                 if mask != u32::MAX || !s.wrctrl(value) {
                     s.flags[0] |= PAC_FLAG;
+                    if s.evctrl & 1 != 0 {
+                        ctx.pulse(0);
+                    }
                 }
             }
             0x04 if mask & 0xff != 0 => s.evctrl = value & 1,
@@ -215,6 +224,14 @@ impl Peripheral for Pac {
 
     fn steady(&self, _offset: u32) -> bool {
         true
+    }
+
+    fn outputs(&self) -> &[&'static str] {
+        &["ev-accerr"]
+    }
+
+    fn announce(&self, ctx: &mut Ctx<'_>) {
+        ctx.drive(0, crate::core::wire::Level::Low);
     }
 
     fn export(&self, which: ExportId) -> Option<Export> {
@@ -271,7 +288,11 @@ fn build(props: &Props) -> Result<Block<Pac>> {
     })
 }
 
-glue!(build, periph::schema(CLASS_NAME, &[periph::IRQ_PIN]));
+glue!(
+    build,
+    periph::schema(CLASS_NAME, &[periph::IRQ_PIN])
+        .port("ev-accerr", crate::machine::validate::PortDir::Out)
+);
 
 #[cfg(test)]
 mod tests {
@@ -280,6 +301,22 @@ mod tests {
 
     /// SERCOM2 is peripheral 9 on bridge B: PERID 41.
     const SERCOM2: u32 = 41;
+
+    #[test]
+    fn an_access_error_is_an_event_with_erreo() {
+        let p = build(&Props::new()).unwrap();
+        let quiet = p.shared().run(|p, ctx| {
+            p.report(ctx, 41);
+            alloc::format!("{ctx:?}")
+        });
+        assert!(!quiet.contains("High"), "ERREO off: {quiet}");
+        p.poke(0x04, 1);
+        let loud = p.shared().run(|p, ctx| {
+            p.report(ctx, 41);
+            alloc::format!("{ctx:?}")
+        });
+        assert!(loud.contains("(0, High), (0, Low)"), "ev-accerr pulsed: {loud}");
+    }
 
     #[test]
     fn set_clear_and_lock_follow_wrctrl() {
@@ -324,7 +361,7 @@ mod tests {
     #[test]
     fn a_report_raises_the_flag_and_the_interrupt() {
         let p = build(&Props::new()).unwrap();
-        p.peripheral().report(SERCOM2);
+        p.shared().run(|p, ctx| p.report(ctx, SERCOM2));
         assert_eq!(p.peek(0x18), 1 << 9);
         assert_eq!(p.irq(), 0, "ERR not enabled");
         p.poke_n(0x09, 1, 1);
@@ -367,7 +404,7 @@ mod tests {
     fn a_snapshot_round_trips() {
         let a = build(&Props::new()).unwrap();
         a.poke(0x00, KEY_SETLCK << 16 | 70);
-        a.peripheral().report(70);
+        a.shared().run(|p, ctx| p.report(ctx, 70));
         let b = build(&Props::new()).unwrap();
         periph::round_trip(&a, &b);
         assert!(b.peripheral().protected(70));

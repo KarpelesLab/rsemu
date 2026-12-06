@@ -671,7 +671,7 @@ impl<P: Peripheral> Shared<P> {
                 Some(w) => self.p.window_pac_exempt(w, word),
             };
             if mask & !exempt != 0 {
-                gate.run(|p, _| p.report(perid));
+                gate.run(|p, ctx| p.report(ctx, perid));
                 return true;
             }
             done += (mask.count_ones() / 8) as usize;

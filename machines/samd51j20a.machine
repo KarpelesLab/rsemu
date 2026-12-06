@@ -453,6 +453,7 @@ machine "samd51j20a" {
   wire dmac.ev-ch1     -> evsys.gen35
   wire dmac.ev-ch2     -> evsys.gen36
   wire dmac.ev-ch3     -> evsys.gen37
+  wire pac.ev-accerr   -> evsys.gen38
   wire tcc0.ev-ovf     -> evsys.gen41
   wire tcc0.ev-trg     -> evsys.gen42
   wire tcc0.ev-cnt     -> evsys.gen43
