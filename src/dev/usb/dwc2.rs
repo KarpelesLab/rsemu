@@ -2974,6 +2974,13 @@ impl Dwc2 {
 
     /// Restore what [`save`](Dwc2::save) wrote.
     ///
+    /// The fabric's port state is not in the chunk. In host mode the root
+    /// port's enable comes back from `HPRT.PENA`. In device mode the gadget is
+    /// re-plugged to match `GUSBCFG.FDMOD` and `DCTL.SDIS`, but **its port's
+    /// enable is the far host's to restore**, and this leaves it as it finds
+    /// it: untouched if the gadget stayed plugged in, disabled if it had to be
+    /// plugged in again ([`UsbBus::enabled`]).
+    ///
     /// # Errors
     ///
     /// [`Error::State`] for a truncated or malformed chunk.
@@ -3077,16 +3084,27 @@ impl Dwc2 {
             *state = restored;
             self.publish(&state);
         }
-        // The fabric's enable bit is derived state and is never serialized
-        // (`ROADMAP.md` §4.5): it comes back from `HPRT`.
-        let enabled = {
-            let state = self.state.lock();
-            state.hprt & HPRT_PENA != 0 && Dwc2::host_mode(&state)
-        };
-        self.bus.set_enabled(ROOT_PORT, enabled);
-        // So is whether the gadget is plugged in: it comes back from
-        // `GUSBCFG.FDMOD` and `DCTL.SDIS`, never from the chunk.
+        // Whether the gadget is plugged in is derived state and is never
+        // serialized (`ROADMAP.md` §4.5): it comes back from `GUSBCFG.FDMOD`
+        // and `DCTL.SDIS`, never from the chunk. Settled first, so a gadget
+        // the snapshot no longer has is off the port before the host half
+        // decides what that port's enable is.
         self.settle_gadget();
+        // So is the fabric's enable bit, and in host mode it comes back from
+        // `HPRT`. In device mode, the root port is the gadget's own — where
+        // `gadget_port` names it — and its enable belongs to the host on the
+        // far side of the cable, which keeps it outside this chunk and
+        // restores it itself (`UsbBus::enabled`). Clearing it here would undo
+        // what that host had done before an in-place load, and a save/load
+        // round trip would no longer be one.
+        let (host, enabled) = {
+            let state = self.state.lock();
+            let host = Dwc2::host_mode(&state);
+            (host, state.hprt & HPRT_PENA != 0 && host)
+        };
+        if host || self.gadget_port != ROOT_PORT {
+            self.bus.set_enabled(ROOT_PORT, enabled);
+        }
         self.refresh_irq();
         Ok(())
     }

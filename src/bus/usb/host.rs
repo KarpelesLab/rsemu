@@ -41,6 +41,26 @@
 //! That is also what bounds it: a caller's loop is a caller's loop, and the
 //! data stage can never exceed the `wLength` the setup packet named.
 //!
+//! # Snapshots
+//!
+//! A transfer in flight is **host-side state**: it lives with whatever drives
+//! the bus, not in the machine, so `Machine::save` does not see it. A caller
+//! that snapshots the machine mid-enumeration writes the transfer down beside
+//! it with [`ControlTransfer::save`] and rebuilds it with
+//! [`ControlTransfer::load`], which resumes at the transaction it had reached.
+//! Restarting from `SETUP` instead would diverge from a straight run, because
+//! the device has already seen the earlier stages.
+//!
+//! ```text
+//!   let machine_bytes = machine.save()?;
+//!   let mut host_bytes = Vec::new();
+//!   xfer.save(&mut host_bytes)?;
+//!   // ... later, on a fresh machine ...
+//!   machine.load(&machine_bytes)?;
+//!   bus.set_enabled(port, was_enabled);     // the far host's bit: see UsbBus
+//!   let mut xfer = ControlTransfer::load(&mut SliceSource::new(&host_bytes))?;
+//! ```
+//!
 //! # Sources
 //!
 //! USB 2.0 §8.5.3 (control transfers and their three stages), §8.5.3.4 (a host
@@ -48,9 +68,19 @@
 //! packet ends a transfer) and §9.3 for the setup packet. No emulator source
 //! was consulted (`ROADMAP.md` §1).
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{Completion, DeviceAddress, Direction, SetupPacket, Status, UsbBus};
+use crate::core::error::{Error, Result};
+use crate::core::state::{Sink, Source};
+
+/// The version [`ControlTransfer::save`] writes as its first byte.
+///
+/// A transfer is not a device and has no chunk header to carry a version, so
+/// it carries its own: [`ControlTransfer::load`] refuses any other value rather
+/// than misreading a layout it does not know.
+pub const TRANSFER_STATE_VERSION: u8 = 1;
 
 /// What one call to [`ControlTransfer::step`] achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,8 +107,12 @@ impl Progress {
 }
 
 /// Which of the three stages a [`ControlTransfer`] is in (USB 2.0 §8.5.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
+///
+/// The status stage is split by direction, and `Finished` covers success and
+/// failure alike ([`ControlTransfer::failure`] tells them apart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Stage {
     /// The eight bytes have not gone out yet.
     Setup,
     /// Collecting the device's answer.
@@ -93,12 +127,72 @@ enum Stage {
     Finished,
 }
 
+impl Stage {
+    /// The byte a snapshot carries for this stage. Fixed forever: a new stage
+    /// takes a new number, never an old one.
+    const fn code(self) -> u8 {
+        match self {
+            Stage::Setup => 0,
+            Stage::DataIn => 1,
+            Stage::DataOut => 2,
+            Stage::StatusIn => 3,
+            Stage::StatusOut => 4,
+            Stage::Finished => 5,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Stage> {
+        Ok(match code {
+            0 => Stage::Setup,
+            1 => Stage::DataIn,
+            2 => Stage::DataOut,
+            3 => Stage::StatusIn,
+            4 => Stage::StatusOut,
+            5 => Stage::Finished,
+            other => {
+                return Err(Error::State(alloc::format!(
+                    "usb: a control transfer in stage {other}, which does not exist"
+                )));
+            }
+        })
+    }
+}
+
+/// The byte a snapshot carries for a handshake.
+const fn status_code(status: Status) -> u8 {
+    match status {
+        Status::Ack => 0,
+        Status::Nak => 1,
+        Status::Stall => 2,
+        Status::NoDevice => 3,
+        Status::Babble => 4,
+        Status::Error => 5,
+    }
+}
+
+fn status_from_code(code: u8) -> Result<Status> {
+    Ok(match code {
+        0 => Status::Ack,
+        1 => Status::Nak,
+        2 => Status::Stall,
+        3 => Status::NoDevice,
+        4 => Status::Babble,
+        5 => Status::Error,
+        other => {
+            return Err(Error::State(alloc::format!(
+                "usb: a control transfer that failed with handshake {other}, which does not exist"
+            )));
+        }
+    })
+}
+
 /// One control transfer, driven a transaction at a time.
 ///
 /// Holds no clock, no bus and no device: it is a state machine over the
 /// [`UsbBus`] handed to each [`step`](ControlTransfer::step), so the caller
-/// keeps the timing and the retries.
-#[derive(Debug, Clone)]
+/// keeps the timing and the retries — and, for the same reason, the snapshot:
+/// see [`save`](ControlTransfer::save).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlTransfer {
     setup: SetupPacket,
     endpoint: u8,
@@ -178,6 +272,126 @@ impl ControlTransfer {
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.stage == Stage::Finished
+    }
+
+    /// The stage the next [`step`](ControlTransfer::step) will run.
+    #[must_use]
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    /// The control endpoint the transfer runs on (zero unless
+    /// [`on_endpoint`](ControlTransfer::on_endpoint) said otherwise).
+    #[must_use]
+    pub fn endpoint(&self) -> u8 {
+        self.endpoint
+    }
+
+    /// How many bytes of an outgoing data stage the device has accepted. Always
+    /// zero for a device-to-host transfer, whose progress is
+    /// [`data`](ControlTransfer::data)'s length instead.
+    #[must_use]
+    pub fn sent(&self) -> u64 {
+        self.sent as u64
+    }
+
+    /// Write the transfer down, mid-flight or not, in the `core::state`
+    /// encoding.
+    ///
+    /// The same rules as a device chunk: everything [`load`](ControlTransfer::load)
+    /// needs to resume at the very transaction this one had reached, nothing
+    /// derived, and a leading [`TRANSFER_STATE_VERSION`] byte because a
+    /// transfer has no chunk header of its own. It is the caller's to store
+    /// next to the machine's snapshot, since the transfer is not the machine's.
+    ///
+    /// ```
+    /// # use rsemu::bus::usb::{ControlTransfer, host};
+    /// # use rsemu::core::state::SliceSource;
+    /// let xfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    /// let mut bytes = Vec::new();
+    /// xfer.save(&mut bytes)?;
+    /// let back = ControlTransfer::load(&mut SliceSource::new(&bytes))?;
+    /// assert_eq!(back, xfer);
+    /// # Ok::<(), rsemu::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Whatever the sink refuses.
+    pub fn save<S: Sink + ?Sized>(&self, w: &mut S) -> Result<()> {
+        w.write_u8(TRANSFER_STATE_VERSION)?;
+        w.write_all(&self.setup.encode())?;
+        w.write_u8(self.endpoint)?;
+        w.write_u8(self.stage.code())?;
+        w.write_bytes(&self.data)?;
+        w.write_u64(self.sent as u64)?;
+        match self.failure {
+            Some(status) => {
+                w.write_bool(true)?;
+                w.write_u8(status_code(status))
+            }
+            None => w.write_bool(false),
+        }
+    }
+
+    /// Rebuild a transfer [`save`](ControlTransfer::save) wrote.
+    ///
+    /// Stepping the result issues exactly the transaction the saved one would
+    /// have issued next.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] for a truncated input, an unknown version, stage or
+    /// handshake, an endpoint above fifteen, a `sent` count past the end of the
+    /// data, or a failure recorded on a transfer that has not finished — each a
+    /// transfer [`step`](ControlTransfer::step) could never have produced.
+    pub fn load<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<ControlTransfer> {
+        let version = r.read_u8()?;
+        if version != TRANSFER_STATE_VERSION {
+            return Err(Error::State(alloc::format!(
+                "usb: control transfer state version {version}, expected {TRANSFER_STATE_VERSION}"
+            )));
+        }
+        let mut setup = [0u8; 8];
+        setup.copy_from_slice(r.take(8)?);
+        let setup = SetupPacket::decode(&setup);
+        let endpoint = r.read_u8()?;
+        let stage = Stage::from_code(r.read_u8()?)?;
+        let data = r.read_bytes()?.to_vec();
+        let sent = r.read_u64()?;
+        let failure = if r.read_bool()? {
+            Some(status_from_code(r.read_u8()?)?)
+        } else {
+            None
+        };
+
+        if endpoint > 0x0f {
+            return Err(Error::State(alloc::format!(
+                "usb: a control transfer on endpoint {endpoint}, past the fifteen a token can name"
+            )));
+        }
+        let sent = usize::try_from(sent)
+            .ok()
+            .filter(|&sent| sent <= data.len())
+            .ok_or_else(|| {
+                Error::State(alloc::format!(
+                    "usb: a control transfer that sent {sent} bytes of {}",
+                    data.len()
+                ))
+            })?;
+        if failure.is_some() && stage != Stage::Finished {
+            return Err(Error::State(String::from(
+                "usb: a control transfer that failed and is still running",
+            )));
+        }
+        Ok(ControlTransfer {
+            setup,
+            endpoint,
+            stage,
+            data,
+            sent,
+            failure,
+        })
     }
 
     /// The handshake that ended it badly, or `None` while it is running or if

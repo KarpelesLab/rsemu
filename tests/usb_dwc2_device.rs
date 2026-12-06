@@ -51,6 +51,7 @@
 use rsemu::bus::usb::{ControlTransfer, DeviceAddress, Progress, UsbBus, buses, host};
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::space::MemAttrs;
+use rsemu::core::state::SliceSource;
 use rsemu::core::value::Width;
 use rsemu::machine::{Machine, catalog};
 
@@ -522,4 +523,117 @@ fn a_snapshot_taken_mid_enumeration_restores_to_the_same_machine() {
         &DESCRIPTOR,
         "the transfer finished on the other side of a snapshot"
     );
+}
+
+/// Everything the far host keeps, written down beside the machine: the
+/// transfer in flight and the port enable it owns (`UsbBus::enabled`).
+struct FarHost {
+    enabled: bool,
+    transfer: Vec<u8>,
+}
+
+impl FarHost {
+    fn save(bus: &UsbBus, xfer: &ControlTransfer) -> FarHost {
+        let mut transfer = Vec::new();
+        xfer.save(&mut transfer).expect("a Vec takes anything");
+        FarHost {
+            enabled: bus.enabled(0),
+            transfer,
+        }
+    }
+
+    fn load(&self, bus: &UsbBus) -> ControlTransfer {
+        bus.set_enabled(0, self.enabled);
+        ControlTransfer::load(&mut SliceSource::new(&self.transfer)).expect("it loads")
+    }
+}
+
+/// Drive `xfer` with a fixed cadence, recording every outcome, so two runs
+/// are comparable step for step.
+fn drive_recorded(
+    machine: &mut Machine,
+    bus: &UsbBus,
+    xfer: &mut ControlTransfer,
+    log: &mut Vec<Progress>,
+) {
+    for _ in 0..400 {
+        tick(machine);
+        let progress = xfer.step(bus, DeviceAddress::DEFAULT, 64);
+        log.push(progress);
+        if progress.is_finished() {
+            return;
+        }
+    }
+    panic!("the transfer never finished: {xfer:?}");
+}
+
+/// Run until the guest has read the request and staged its reply, with the
+/// host's `IN` not yet issued: the transfer is in its data stage and the reply
+/// sits in a FIFO inside the controller.
+fn to_mid_transfer(machine: &mut Machine, bus: &UsbBus) -> ControlTransfer {
+    plug_in(machine, bus);
+    let mut xfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    assert_eq!(xfer.step(bus, DeviceAddress::DEFAULT, 64), Progress::Moved);
+    for _ in 0..200 {
+        tick(machine);
+        if peek(machine, DONE2) == MAGIC2 {
+            break;
+        }
+    }
+    assert_eq!(peek(machine, DONE2), MAGIC2);
+    assert_eq!(xfer.stage(), host::Stage::DataIn);
+    xfer
+}
+
+#[test]
+fn a_far_host_snapshot_mid_enumeration_continues_exactly_as_a_straight_run() {
+    // The straight run.
+    let (mut machine, bus) = boot("dwc2-gadget-far-host-a");
+    let mut xfer = to_mid_transfer(&mut machine, &bus);
+    let mut straight_log = Vec::new();
+    drive_recorded(&mut machine, &bus, &mut xfer, &mut straight_log);
+    let straight_hash = machine.state_hash().expect("a hash");
+    let straight = xfer;
+
+    // The same run, saved at the same point — the machine *and* the far host —
+    // and continued in a freshly built machine on a fresh bus.
+    let (mut machine, bus) = boot("dwc2-gadget-far-host-b");
+    let xfer = to_mid_transfer(&mut machine, &bus);
+    let saved = machine.save().expect("it saves");
+    let saved_hash = machine.state_hash().expect("a hash");
+    let far = FarHost::save(&bus, &xfer);
+    drop((machine, bus, xfer));
+
+    let (mut restored, restored_bus) = boot("dwc2-gadget-far-host-c");
+    restored.load(&saved).expect("it loads");
+    assert_eq!(restored.state_hash().expect("a hash"), saved_hash);
+    let mut xfer = far.load(&restored_bus);
+    assert!(restored_bus.enabled(0), "the far host put its enable back");
+    assert_eq!(
+        xfer.stage(),
+        host::Stage::DataIn,
+        "and resumed mid-transfer"
+    );
+
+    let mut restored_log = Vec::new();
+    drive_recorded(&mut restored, &restored_bus, &mut xfer, &mut restored_log);
+    assert_eq!(restored_log, straight_log, "step for step");
+    assert_eq!(xfer, straight, "the same transfer at the end");
+    assert_eq!(xfer.data(), &DESCRIPTOR);
+    assert_eq!(
+        restored.state_hash().expect("a hash"),
+        straight_hash,
+        "and the same machine"
+    );
+
+    // And in place: rewinding the machine that took the snapshot keeps the
+    // gadget on the bus and its enable where the far host left it.
+    restored.load(&saved).expect("it loads in place");
+    assert!(restored_bus.enabled(0), "an in-place load kept the enable");
+    let mut again = far.load(&restored_bus);
+    let mut again_log = Vec::new();
+    drive_recorded(&mut restored, &restored_bus, &mut again, &mut again_log);
+    assert_eq!(again_log, straight_log);
+    assert_eq!(again, straight);
+    assert_eq!(restored.state_hash().expect("a hash"), straight_hash);
 }

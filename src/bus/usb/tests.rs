@@ -819,3 +819,195 @@ fn an_address_nothing_answers_is_no_device_rather_than_a_wait() {
     assert!(transfer.is_finished());
     assert!(transfer.data().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// A transfer in flight, written down and read back
+// ---------------------------------------------------------------------------
+
+/// A device that takes a vendor `OUT` request's data stage and keeps it, so a
+/// host-to-device transfer has a data stage to be snapshotted in.
+#[derive(Debug)]
+struct Taker {
+    descriptors: Descriptors,
+    got: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Function for Taker {
+    fn descriptors(&self) -> &Descriptors {
+        &self.descriptors
+    }
+    fn speed(&self) -> Speed {
+        Speed::Full
+    }
+    fn control_out(&self, _setup: SetupPacket, data: &[u8]) -> bool {
+        self.got.lock().push(data.to_vec());
+        true
+    }
+}
+
+fn taker_bus() -> (Arc<UsbBus>, Arc<Taker>) {
+    let device = DeviceDescriptor {
+        max_packet0: 8,
+        ..DeviceDescriptor::default()
+    };
+    let taker = Arc::new(Taker {
+        descriptors: Descriptors::new().with_device(&device),
+        got: Mutex::with_rank(LockRank::DEVICE, Vec::new()),
+    });
+    let bus = Arc::new(UsbBus::new(1));
+    bus.attach(
+        0,
+        Arc::new(Peripheral::new(Arc::clone(&taker) as Arc<dyn Function>)) as Arc<dyn UsbDevice>,
+    )
+    .expect("an empty port");
+    bus.set_enabled(0, true);
+    (bus, taker)
+}
+
+fn round_trip(transfer: &ControlTransfer) -> ControlTransfer {
+    use crate::core::state::Source as _;
+    let mut bytes = Vec::new();
+    transfer.save(&mut bytes).expect("a Vec takes anything");
+    let mut source = crate::core::state::SliceSource::new(&bytes);
+    let back = ControlTransfer::load(&mut source).expect("it loads");
+    assert_eq!(source.remaining(), 0, "load read exactly what save wrote");
+    back
+}
+
+/// Step `transfer` to the end, replacing it with its own snapshot before
+/// every transaction, and report every stage it passed through.
+fn run_through_snapshots(
+    bus: &UsbBus,
+    mps: u16,
+    transfer: &mut ControlTransfer,
+) -> (Progress, Vec<host::Stage>) {
+    let mut stages = Vec::new();
+    for _ in 0..32 {
+        let back = round_trip(transfer);
+        assert_eq!(&back, transfer, "a transfer did not round trip");
+        *transfer = back;
+        stages.push(transfer.stage());
+        let progress = transfer.step(bus, DeviceAddress::DEFAULT, mps);
+        if progress.is_finished() {
+            stages.push(transfer.stage());
+            assert_eq!(&round_trip(transfer), transfer, "a finished one too");
+            return (progress, stages);
+        }
+    }
+    panic!("a transfer with no NAKs in it did not finish");
+}
+
+#[test]
+fn a_device_to_host_transfer_resumes_from_a_snapshot_at_every_stage() {
+    let straight = {
+        let bus = enumerable();
+        let mut transfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+        assert_eq!(
+            run(&bus, DeviceAddress::DEFAULT, 8, &mut transfer),
+            Progress::Done
+        );
+        transfer
+    };
+
+    let bus = enumerable();
+    let mut transfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    let (progress, stages) = run_through_snapshots(&bus, 8, &mut transfer);
+    assert_eq!(progress, Progress::Done);
+    assert_eq!(transfer, straight, "the same transfer as a straight run");
+    assert_eq!(
+        stages,
+        alloc::vec![
+            host::Stage::Setup,
+            host::Stage::DataIn,
+            host::Stage::DataIn,
+            host::Stage::DataIn,
+            host::Stage::StatusOut,
+            host::Stage::Finished,
+        ],
+        "eighteen bytes in eight-byte packets, then the status stage"
+    );
+}
+
+#[test]
+fn a_host_to_device_transfer_resumes_from_a_snapshot_at_every_stage() {
+    let payload: Vec<u8> = (0..20).collect();
+    let setup = SetupPacket {
+        request_type: 0x40,
+        request: 0x01,
+        value: 0,
+        index: 0,
+        length: payload.len() as u16,
+    };
+    let (bus, taker) = taker_bus();
+    let mut transfer = ControlTransfer::host_to_device(setup, &payload);
+    let (progress, stages) = run_through_snapshots(&bus, 8, &mut transfer);
+    assert_eq!(progress, Progress::Done);
+    assert_eq!(transfer.sent(), 20);
+    assert_eq!(
+        stages,
+        alloc::vec![
+            host::Stage::Setup,
+            host::Stage::DataOut,
+            host::Stage::DataOut,
+            host::Stage::DataOut,
+            host::Stage::StatusIn,
+            host::Stage::Finished,
+        ]
+    );
+    assert_eq!(
+        *taker.got.lock(),
+        alloc::vec![payload],
+        "the device saw every byte once, across three snapshots"
+    );
+}
+
+#[test]
+fn a_failed_transfer_round_trips_with_its_handshake() {
+    let mut transfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    assert_eq!(
+        transfer.step(&UsbBus::new(1), DeviceAddress::DEFAULT, 8),
+        Progress::Failed(Status::NoDevice)
+    );
+    let back = round_trip(&transfer);
+    assert_eq!(back, transfer);
+    assert_eq!(back.failure(), Some(Status::NoDevice));
+    assert_eq!(back.stage(), host::Stage::Finished);
+
+    let other = ControlTransfer::host_to_device(host::set_configuration(1), &[]).on_endpoint(3);
+    assert_eq!(round_trip(&other).endpoint(), 3, "the endpoint survives");
+}
+
+#[test]
+fn a_transfer_snapshot_step_could_never_have_produced_is_refused() {
+    let transfer = ControlTransfer::host_to_device(host::set_configuration(1), &[1, 2, 3]);
+    let mut good = Vec::new();
+    transfer.save(&mut good).expect("it saves");
+    let load =
+        |bytes: &[u8]| ControlTransfer::load(&mut crate::core::state::SliceSource::new(bytes));
+    assert!(load(&good).is_ok());
+
+    // Layout: version, setup[8], endpoint, stage, data (u64 + 3), sent (u64),
+    // has-failure, [failure].
+    let endpoint = 9;
+    let stage = 10;
+    let sent = 11 + 8 + 3;
+    let failed = sent + 8;
+
+    let mut bad = good.clone();
+    bad[0] = 2;
+    assert!(load(&bad).is_err(), "an unknown version");
+    let mut bad = good.clone();
+    bad[endpoint] = 16;
+    assert!(load(&bad).is_err(), "endpoint sixteen");
+    let mut bad = good.clone();
+    bad[stage] = 6;
+    assert!(load(&bad).is_err(), "a stage that does not exist");
+    let mut bad = good.clone();
+    bad[sent] = 4;
+    assert!(load(&bad).is_err(), "more sent than there was");
+    let mut bad = good.clone();
+    bad[failed] = 1;
+    bad.push(2);
+    assert!(load(&bad).is_err(), "a failure on a running transfer");
+    assert!(load(&good[..good.len() - 1]).is_err(), "truncated");
+}

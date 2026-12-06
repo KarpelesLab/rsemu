@@ -831,6 +831,31 @@ fn a_snapshot_taken_mid_control_transfer_restores_the_staged_reply() {
 }
 
 #[test]
+fn loading_in_place_leaves_the_gadget_ports_enable_to_the_far_host() {
+    let g = gadget();
+    g.bring_up();
+    g.plug_in();
+    assert!(g.bus.enabled(ROOT_PORT));
+    let saved = snapshot(&g);
+
+    // Rewinding the machine is not unplugging the cable: the gadget stays on
+    // the bus, and the enable the far host set is the far host's, not the
+    // chunk's. A load that cleared it would make a round trip not one.
+    restore(&g, &saved);
+    assert!(g.bus.connected(ROOT_PORT));
+    assert!(
+        g.bus.enabled(ROOT_PORT),
+        "a device-mode load disabled the port the far host had enabled"
+    );
+    assert_eq!(snapshot(&g), saved);
+
+    // Nor does it invent one: a port the far host has disabled stays so.
+    g.bus.set_enabled(ROOT_PORT, false);
+    restore(&g, &saved);
+    assert!(!g.bus.enabled(ROOT_PORT));
+}
+
+#[test]
 fn a_truncated_device_mode_snapshot_is_refused_rather_than_believed() {
     let g = gadget();
     g.bring_up();

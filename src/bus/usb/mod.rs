@@ -1183,13 +1183,32 @@ impl UsbBus {
     }
 
     /// Whether the controller has enabled `port`.
+    ///
+    /// # Not part of a machine snapshot
+    ///
+    /// The bus is a host object ([`buses`]), so its per-port state is outside
+    /// `Machine::save`. Who restores the enable bit after a load depends on who
+    /// owns it:
+    ///
+    /// * A **host controller in the machine** owns its root ports, and puts the
+    ///   bit back from its own registers in its `load` (a dwc2 from
+    ///   `HPRT.PENA`, an EHCI from `PORTSC`).
+    /// * A **gadget's** port — a device-mode controller in the machine, plugged
+    ///   into this bus — is enabled by whatever host is on the far side of the
+    ///   cable, which is not in the machine. That host must remember the bit
+    ///   and set it again after `Machine::load`; the gadget's `load` leaves it
+    ///   alone. On a fresh bus the gadget's re-attach leaves the port disabled
+    ///   ([`attach`](UsbBus::attach)), exactly as a cable plugged in does, so a
+    ///   far host that forgets ends up with a device it has to reset again.
     #[must_use]
     pub fn enabled(&self, port: u8) -> bool {
         let index = usize::from(port);
         self.ports.lock().get(index).is_some_and(|p| p.enabled)
     }
 
-    /// Enable or disable `port`. The controller's call, not the fabric's.
+    /// Enable or disable `port`. The controller's call, not the fabric's —
+    /// and, for a gadget's port, the far host's (see
+    /// [`enabled`](UsbBus::enabled) for who restores it after a snapshot).
     pub fn set_enabled(&self, port: u8, enabled: bool) {
         let index = usize::from(port);
         if let Some(slot) = self.ports.lock().get_mut(index) {
