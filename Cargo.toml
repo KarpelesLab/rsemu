@@ -306,6 +306,7 @@ full = [
     "dev-stm32-hash",
     "dev-stm32-cryp",
     "dev-stm32-saes",
+    "dev-stm32-pka",
     "dev-stm32-flash",
     "dev-stm32-rtc",
     "dev-stm32-tamp",
@@ -2948,6 +2949,24 @@ dev-stm32-cryp = ["dep:purecrypto"]
 # emulator, HAL or TF-M source was consulted (ROADMAP.md S1). `no_std +
 # alloc`, no `unsafe`. Pulls `purecrypto` -- permitted -- for AES and SHA-256.
 dev-stm32-saes = ["dep:purecrypto"]
+
+# The STM32U5 public key accelerator (src/dev/stm32/pka.rs): one class,
+# `st.pka`, CR/SR/CLRFR and the 5336-byte PKA RAM at +0x400, with every
+# operation of RM0456 S53.4 computed on its operand layout -- Montgomery
+# parameter and multiplication, modular exponentiation (normal, fast and
+# protected, which clears the RAM but for its outputs), RSA CRT, modular
+# inversion/reduction/addition/subtraction, arithmetic addition/subtraction/
+# multiplication/comparison, and over any short Weierstrass prime curve up to
+# 640 bits: point check, scalar multiplication, ECDSA sign (with the extended
+# kG output) and verification, complete addition, the double base ladder and
+# projective to affine. INITOK, PROCENDF, OPERRF and ADDRERRF with their
+# interrupt enables on one `irq`; an operation completes inside the write that
+# starts it, so BUSY is never seen. Written from ST RM0456 Rev 7 S53 and the
+# CMSIS stm32u585xx.h RAM offsets (Apache-2.0), tested against RFC 6979's
+# P-256 vectors. No emulator, HAL or driver source was consulted (ROADMAP.md
+# S1). `no_std + alloc`, no `unsafe`. Pulls `purecrypto` -- permitted -- with
+# its `alloc` feature, for the `bignum` multi-precision arithmetic.
+dev-stm32-pka = ["dep:purecrypto", "purecrypto/alloc"]
 
 # The STM32 embedded flash interface (src/dev/stm32/flash.rs): the controller
 # at 0x4002_3C00 on an F4 and 0x4002_2000 on an L4, and **the array behind

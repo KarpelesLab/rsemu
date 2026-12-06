@@ -189,6 +189,7 @@ features! {
     "dev-stm32-hash",
     "dev-stm32-cryp",
     "dev-stm32-saes",
+    "dev-stm32-pka",
     "dev-stm32-flash",
     "dev-stm32-sysboot",
     "dev-stm32-flash-h7",

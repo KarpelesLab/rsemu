@@ -207,6 +207,10 @@ pub mod cryp;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-saes")))]
 pub mod saes;
 
+#[cfg(feature = "dev-stm32-pka")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-pka")))]
+pub mod pka;
+
 #[cfg(feature = "dev-stm32-flash")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-flash")))]
 pub mod flash;
@@ -370,6 +374,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     cryp::register(registry)?;
     #[cfg(feature = "dev-stm32-saes")]
     saes::register(registry)?;
+    #[cfg(feature = "dev-stm32-pka")]
+    pka::register(registry)?;
     #[cfg(feature = "dev-stm32-flash")]
     flash::register(registry)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
@@ -473,6 +479,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     cryp::bind(bindings)?;
     #[cfg(feature = "dev-stm32-saes")]
     saes::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-pka")]
+    pka::bind(bindings)?;
     #[cfg(feature = "dev-stm32-flash")]
     flash::bind(bindings)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
@@ -575,6 +583,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(cryp::schema());
     #[cfg(feature = "dev-stm32-saes")]
     out.push(saes::schema());
+    #[cfg(feature = "dev-stm32-pka")]
+    out.push(pka::schema());
     #[cfg(feature = "dev-stm32-flash")]
     out.push(flash::schema());
     #[cfg(feature = "dev-stm32-flash-h7")]
