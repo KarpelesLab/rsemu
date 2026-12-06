@@ -4,8 +4,9 @@
 //! The mask ROM at `0x8800_0000` (128 KiB, SDK `platform.h`) is Canaan's and
 //! is not reproduced; what it does for a board that boots from flash is. It
 //! reads the image the flashing tool wrote at offset 0 of the NOR on SPI3,
-//! checks it, copies it to SRAM at `0x8000_0000` and jumps there — core 0 at
-//! once, core 1 when core 0 sends it an inter-processor interrupt.
+//! checks it, copies it to SRAM at `0x8000_0000` and jumps there — both
+//! cores. It also exports a `printf`, which second-stage loaders call by
+//! address.
 //!
 //! # The image (kflash.py, MIT, Copyright 2019 Kendryte)
 //!
@@ -37,13 +38,44 @@
 //!
 //! The ROM region holds a few instructions of rsemu's own (below,
 //! [`rom_words`]) and one status word the device answers with: whether
-//! the last reset's load succeeded. Both harts reset to `0x8800_0000`. Hart
-//! 0 jumps to `0x8000_0000`. Hart 1 enables its machine software interrupt
-//! in `mie`, waits in `wfi` until `mip.MSIP` is set, clears it at the CLINT
-//! and jumps to the same place: the Kendryte SDK's `core_enable` sends that
-//! IPI before releasing core 1 (`lib/bsp/entry_user.c`), which is how this
-//! reading of the ROM's hand-off was made `[?]`. On a failed load both
-//! harts sleep in `wfi` for good.
+//! the last reset's load succeeded. Both harts reset to `0x8800_0000`. On a
+//! good load hart 0 sets UARTHS up for the ROM's console — transmitter and
+//! receiver on, `div` 3384, 115 200 baud from the 390 MHz the CPU runs at —
+//! and then **both** harts set a stack pointer and jump to `0x8000_0000`,
+//! together and with no IPI. On a failed load both sleep in `wfi` for good.
+//!
+//! *Both harts, no IPI* is what Krux's first-stage loader needs, and it is
+//! hardware-confirmed: Kboot (`selfcustody/Kboot`, Apache-2.0,
+//! `src/bootloader_lo/main.c`, "We come here twice: running on core #0 and
+//! running on core #1") runs on every Krux device, and its core 0 waits for
+//! core 1 to set a flag before it does anything. An SDK application is
+//! indifferent to it: its core 1 spins in `thread_entry` until core 0's
+//! `core_enable`, IPI or not (`lib/bsp/entry_user.c`).
+//!
+//! The stack pointers, `0x8060_0000` for hart 0 and `0x805f_8000` for hart 1
+//! (the top of the 6 MiB SRAM, 32 KiB each) are `[?]`: no source gives the
+//! ROM's own. Kboot's stages never set one and call functions from their
+//! first instruction, so the ROM must leave one that is clear of both
+//! stages — `0x8000_0000` and `0x805e_0000`, 32 KiB each — and of the 3 MiB
+//! application Kboot copies to `0x8000_0000`. The UARTHS setup is the
+//! same kind of inference: the ROM's own `printf` prints on it before any
+//! loader has configured it.
+//!
+//! # The exported functions
+//!
+//! Kboot calls `printf` at `0x8800_1418` and `printk` at `0x8800_16b0`
+//! (`rom_printf`, `rom_printk` in its sources: fixed ROM addresses, the
+//! only ones it uses). Both are the same here: C's `printf` on UARTHS
+//! (`src/dev/k210/printf.rs` has the format). The entry point ([`printf_words`])
+//! is guest code that spills `a0`…`a7` under the caller's stack arguments,
+//! so the variadic arguments are one array, and hands the device a frame on
+//! its stack with one 64-bit store to [`SVC_OFFSET`]: the device formats the
+//! call into the frame 256 bytes at a time and the entry point writes them
+//! to UARTHS, polling `txdata.FULL` as any driver does, so the console sees
+//! them at line rate. The device keeps nothing between two calls, and two
+//! harts can print at once. Any other ROM address holds zeros: an illegal
+//! instruction, so a call to a function this model has not got traps where
+//! it is made.
 //!
 //! # State
 //!
@@ -52,13 +84,16 @@
 //!
 //! Sources: the Kendryte K210 datasheet (boot modes, memory map); the
 //! Kendryte standalone SDK (Apache-2.0, Copyright 2018 Canaan Inc.),
-//! `lib/bsp/include/platform.h`, `lib/bsp/crt.S`, `lib/bsp/entry_user.c`;
-//! `kflash.py` (MIT) for the image format. No emulator source was consulted.
+//! `lib/bsp/include/platform.h`, `lib/bsp/crt.S`, `lib/bsp/entry_user.c`,
+//! `lib/drivers/uarths.c`; `kflash.py` (MIT) for the image format; Kboot
+//! (Apache-2.0, Copyright 2019-2020 LoBo) for the hand-off and the exported
+//! addresses. No ROM image, ROM disassembly or emulator source was
+//! consulted.
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -71,10 +106,11 @@ use crate::core::space::{
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
+use crate::core::value::Width;
 use crate::machine::realize::{BindCtx, Instance};
 use crate::machine::validate::ClassSchema;
 
-use super::digest;
+use super::{digest, printf};
 
 /// The class name a machine description writes.
 pub const CLASS_NAME: &str = "k210.boot";
@@ -89,8 +125,25 @@ pub const LOAD_ADDR: u64 = 0x8000_0000;
 pub const LOAD_LIMIT: u64 = 6 * 1024 * 1024;
 /// Where in the ROM the status word is.
 const STATUS_OFFSET: u64 = 0x100;
-/// The CLINT's `msip` block (`CLINT_BASE_ADDR`), which hart 1 clears.
-const CLINT_BASE: u32 = 0x0200_0000;
+/// The service register `printf`'s entry point stores its frame to.
+pub const SVC_OFFSET: u64 = 0x1400;
+/// `printf`'s address in the ROM (Kboot's `rom_printf`).
+pub const PRINTF_OFFSET: u64 = 0x1418;
+/// `printk`'s (Kboot's `rom_printk`).
+pub const PRINTK_OFFSET: u64 = 0x16b0;
+/// How much of the ROM is not zeros.
+const CODE_BYTES: usize = 0x1800;
+/// The bytes one service call formats into the frame.
+const CHUNK: usize = 256;
+/// `printf`'s stack frame: the offset in and the chunk length out, the
+/// chunk, and `a0`…`a7` at its top, under the caller's stack arguments.
+const FRAME: i32 = 16 + CHUNK as i32 + 64;
+/// Where in the frame the spilled `a0` is.
+const SPILL: i32 = FRAME - 64;
+/// UARTHS (`UARTHS_BASE_ADDR`), the ROM's console.
+const UARTHS_BASE: u32 = 0x3800_0000;
+/// `div` for 115 200 baud at 390 MHz (SDK `uarths_init`: `freq / baud - 1`).
+const UARTHS_DIV: i32 = 3384;
 /// The flash's read-data command (JEDEC `03h`), which every NOR answers.
 const READ: u32 = 0x03;
 /// The image header: AES flag and length.
@@ -98,14 +151,26 @@ const HEADER: usize = 5;
 
 // -- the ROM program ---------------------------------------------------------
 
+const RA: u32 = 1;
+const SP: u32 = 2;
 const T0: u32 = 5;
 const T1: u32 = 6;
 const T2: u32 = 7;
 const T3: u32 = 28;
 const A0: u32 = 10;
+const A1: u32 = 11;
 
 const fn i_type(opcode: u32, funct3: u32, rd: u32, rs1: u32, imm: i32) -> u32 {
     ((imm as u32 & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+}
+const fn s_type(funct3: u32, rs1: u32, rs2: u32, imm: i32) -> u32 {
+    let imm = imm as u32;
+    (((imm >> 5) & 0x7f) << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (funct3 << 12)
+        | ((imm & 0x1f) << 7)
+        | 0x23
 }
 const fn b_type(funct3: u32, rs1: u32, rs2: u32, imm: i32) -> u32 {
     let imm = imm as u32;
@@ -118,11 +183,23 @@ const fn b_type(funct3: u32, rs1: u32, rs2: u32, imm: i32) -> u32 {
         | (((imm >> 11) & 1) << 7)
         | 0x63
 }
+const fn jal(rd: u32, imm: i32) -> u32 {
+    let imm = imm as u32;
+    (((imm >> 20) & 1) << 31)
+        | (((imm >> 1) & 0x3ff) << 21)
+        | (((imm >> 11) & 1) << 20)
+        | (((imm >> 12) & 0xff) << 12)
+        | (rd << 7)
+        | 0x6f
+}
+const fn lui(rd: u32, upper: u32) -> u32 {
+    (upper & 0xffff_f000) | (rd << 7) | 0x37
+}
+const fn r_type(funct7: u32, rd: u32, rs1: u32, rs2: u32) -> u32 {
+    (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
+}
 const fn csrrs(rd: u32, csr: u32, rs1: u32) -> u32 {
     i_type(0x73, 2, rd, rs1, csr as i32)
-}
-const fn csrrw(rd: u32, csr: u32, rs1: u32) -> u32 {
-    i_type(0x73, 1, rd, rs1, csr as i32)
 }
 const fn addi(rd: u32, rs1: u32, imm: i32) -> u32 {
     i_type(0x13, 0, rd, rs1, imm)
@@ -130,46 +207,88 @@ const fn addi(rd: u32, rs1: u32, imm: i32) -> u32 {
 const fn slli(rd: u32, rs1: u32, shamt: i32) -> u32 {
     i_type(0x13, 1, rd, rs1, shamt)
 }
-const fn andi(rd: u32, rs1: u32, imm: i32) -> u32 {
-    i_type(0x13, 7, rd, rs1, imm)
+const fn sd(rs2: u32, rs1: u32, imm: i32) -> u32 {
+    s_type(3, rs1, rs2, imm)
+}
+const fn sw(rs2: u32, rs1: u32, imm: i32) -> u32 {
+    s_type(2, rs1, rs2, imm)
+}
+const fn ld(rd: u32, rs1: u32, imm: i32) -> u32 {
+    i_type(0x03, 3, rd, rs1, imm)
 }
 
 const MHARTID: u32 = 0xf14;
-const MIE: u32 = 0x304;
-const MIP: u32 = 0x344;
 const WFI: u32 = 0x1050_0073;
 
-/// The ROM's code, from offset 0. Each line is one instruction, with its
+/// The reset program, from offset 0. Each line is one instruction, with its
 /// offset.
 #[must_use]
-pub const fn rom_words() -> [u32; 24] {
+pub const fn rom_words() -> [u32; 21] {
     [
         csrrs(A0, MHARTID, 0),                              // 00 a0 = mhartid
         0x17 | (T0 << 7),                                   // 04 auipc t0, 0
         // 08 lwu t1, STATUS(t0): t0 is the auipc's own address, 4 into the ROM.
         i_type(0x03, 6, T1, T0, STATUS_OFFSET as i32 - 4),
-        b_type(0, T1, 0, 0x58 - 0x0c),                      // 0c beqz t1, park
-        b_type(1, A0, 0, 0x20 - 0x10),                      // 10 bnez a0, secondary
-        addi(T2, 0, 1),                                     // 14 t2 = 1
-        slli(T2, T2, 31),                                   // 18 t2 = 0x8000_0000
-        i_type(0x67, 0, 0, T2, 0),                          // 1c jr t2
-        addi(T1, 0, 8),                                     // 20 secondary: t1 = MSIE
-        csrrs(0, MIE, T1),                                  // 24 mie |= MSIE
-        WFI,                                                // 28 loop: wfi
-        csrrs(T1, MIP, 0),                                  // 2c t1 = mip
-        andi(T1, T1, 8),                                    // 30 t1 &= MSIP
-        b_type(0, T1, 0, 0x28 - 0x34),                      // 34 beqz t1, loop
-        csrrw(0, MIE, 0),                                   // 38 mie = 0
-        0x37 | (T2 << 7) | CLINT_BASE,                      // 3c lui t2, CLINT
-        slli(T3, A0, 2),                                    // 40 t3 = hartid * 4
-        0x33 | (T2 << 7) | (T2 << 15) | (T3 << 20),         // 44 add t2, t2, t3
-        0x23 | (2 << 12) | (T2 << 15),                      // 48 sw zero, 0(t2)
-        addi(T2, 0, 1),                                     // 4c t2 = 1
-        slli(T2, T2, 31),                                   // 50 t2 = 0x8000_0000
-        i_type(0x67, 0, 0, T2, 0),                          // 54 jr t2
-        WFI,                                                // 58 park: wfi
-        // 5c j park: imm -4, so imm[20], imm[10:1] = 0x3fe, imm[11] and imm[19:12] all set.
-        0x6f | (1 << 31) | (0x3fe << 21) | (1 << 20) | (0xff << 12),
+        b_type(0, T1, 0, 0x4c - 0x0c),                      // 0c beqz t1, park
+        b_type(1, A0, 0, 0x30 - 0x10),                      // 10 bnez a0, stack
+        lui(T2, UARTHS_BASE),                               // 14 t2 = UARTHS
+        addi(T1, 0, 1),                                     // 18 t1 = 1
+        sw(T1, T2, 0x08),                                   // 1c txctrl = TXEN
+        sw(T1, T2, 0x0c),                                   // 20 rxctrl = RXEN
+        lui(T1, 0x1000),                                    // 24 t1 = 4096
+        addi(T1, T1, UARTHS_DIV - 0x1000),                  // 28 t1 = 3384
+        sw(T1, T2, 0x18),                                   // 2c div = t1
+        lui(SP, 0x4030_0000),                               // 30 stack: sp = 0x4030_0000
+        slli(SP, SP, 1),                                    // 34 sp = 0x8060_0000
+        slli(T3, A0, 15),                                   // 38 t3 = hartid * 32 KiB
+        r_type(0x20, SP, SP, T3),                           // 3c sp -= t3
+        addi(T2, 0, 1),                                     // 40 t2 = 1
+        slli(T2, T2, 31),                                   // 44 t2 = 0x8000_0000
+        i_type(0x67, 0, 0, T2, 0),                          // 48 jr t2
+        WFI,                                                // 4c park: wfi
+        jal(0, -4),                                         // 50 j park
+    ]
+}
+
+/// `printf`, from [`PRINTF_OFFSET`]: spill the arguments, then ask the
+/// device for the output a chunk at a time and put each byte to UARTHS.
+#[must_use]
+pub const fn printf_words() -> [u32; 32] {
+    // From the `auipc` at 24 to the service register.
+    let svc = SVC_OFFSET as i32 - (PRINTF_OFFSET as i32 + 0x24);
+    [
+        addi(SP, SP, -FRAME),                               // 00 the frame
+        sd(A0, SP, SPILL),                                  // 04 a0..a7 under the
+        sd(A0 + 1, SP, SPILL + 8),                          // 08   caller's stack
+        sd(A0 + 2, SP, SPILL + 16),                         // 0c   arguments: one
+        sd(A0 + 3, SP, SPILL + 24),                         // 10   array of them
+        sd(A0 + 4, SP, SPILL + 32),                         // 14
+        sd(A0 + 5, SP, SPILL + 40),                         // 18
+        sd(A0 + 6, SP, SPILL + 48),                         // 1c
+        sd(A0 + 7, SP, SPILL + 56),                         // 20
+        0x17 | (T0 << 7),                                   // 24 auipc t0, 0
+        addi(T0, T0, svc),                                  // 28 t0 = the service
+        lui(T2, UARTHS_BASE),                               // 2c t2 = UARTHS
+        sd(0, SP, 0),                                       // 30 offset = 0
+        sd(SP, T0, 0),                                      // 34 chunk: the service
+        ld(T1, SP, 8),                                      // 38 t1 = its length
+        b_type(0, T1, 0, 0x74 - 0x3c),                      // 3c beqz t1, done
+        addi(T3, SP, 16),                                   // 40 t3 = the chunk
+        r_type(0, T1, T1, T3),                              // 44 t1 = its end
+        i_type(0x03, 2, A1, T2, 0),                         // 48 put: lw a1, txdata
+        b_type(4, A1, 0, -4),                               // 4c bltz a1, put (FULL)
+        i_type(0x03, 4, A1, T3, 0),                         // 50 lbu a1, 0(t3)
+        sw(A1, T2, 0),                                      // 54 txdata = a1
+        addi(T3, T3, 1),                                    // 58 t3 += 1
+        b_type(1, T3, T1, 0x48 - 0x5c),                     // 5c bne t3, t1, put
+        ld(A1, SP, 0),                                      // 60 offset
+        ld(T1, SP, 8),                                      // 64   += length
+        r_type(0, A1, A1, T1),                              // 68
+        sd(A1, SP, 0),                                      // 6c
+        jal(0, 0x34 - 0x70),                                // 70 j chunk
+        ld(A0, SP, 0),                                      // 74 done: a0 = the count
+        addi(SP, SP, FRAME),                                // 78 the frame back
+        i_type(0x67, 0, 0, RA, 0),                          // 7c ret
     ]
 }
 
@@ -188,6 +307,63 @@ struct Status {
 struct Rom {
     code: Vec<u8>,
     status: Mutex<Status>,
+    /// The space `printf` reads its arguments from and writes its output
+    /// into, weakly: the space holds this region, and the machine owns both.
+    space: Mutex<Option<Weak<AddressSpace>>>,
+}
+
+impl Rom {
+    /// One call of the `printf` service: format the call whose frame is at
+    /// `frame` and put the chunk of output from the frame's offset into it.
+    fn printf(&self, frame: u64, attrs: MemAttrs) -> MemResult {
+        let space = self.space.lock().as_ref().and_then(Weak::upgrade);
+        let Some(space) = space else {
+            return Err(BusError::BadAccess);
+        };
+        // Guest memory is read as a debugger reads it: the arguments and
+        // the strings are RAM, and a pointer that is not must not have the
+        // read act on a device.
+        let peek = MemAttrs::DEBUG;
+        let at = |n: i32| frame.wrapping_add(n as u64);
+        let offset = space.read(at(0), Width::U64, peek)?;
+        let fmt_ptr = space.read(at(SPILL), Width::U64, peek)?;
+        let mut string = |p: u64| read_cstr(&space, p);
+        let out = if fmt_ptr == 0 {
+            Vec::new()
+        } else {
+            let fmt = read_cstr(&space, fmt_ptr);
+            let mut slot = at(SPILL + 8);
+            let mut next = || {
+                let v = space.read(slot, Width::U64, peek).unwrap_or(0);
+                slot = slot.wrapping_add(8);
+                v
+            };
+            printf::format(&fmt, &mut next, &mut string)
+        };
+        let from = usize::try_from(offset).unwrap_or(usize::MAX).min(out.len());
+        let chunk = &out[from..(from + CHUNK).min(out.len())];
+        let write = MemAttrs::DEFAULT
+            .with_requester(attrs.requester)
+            .with_privileged(true);
+        space.write_bytes(at(16), chunk, write)?;
+        space.write(at(8), Width::U64, chunk.len() as u64, write)
+    }
+}
+
+/// The NUL-terminated string at `p`, at most [`printf::MAX_STRING`] bytes.
+fn read_cstr(space: &AddressSpace, p: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < printf::MAX_STRING {
+        let Ok(b) = space.read(p.wrapping_add(out.len() as u64), Width::U8, MemAttrs::DEBUG)
+        else {
+            break;
+        };
+        if b == 0 {
+            break;
+        }
+        out.push(b as u8);
+    }
+    out
 }
 
 impl MemOps for Rom {
@@ -211,8 +387,16 @@ impl MemOps for Rom {
         Ok(())
     }
 
-    fn write(&self, _offset: u64, _src: &[u8], _attrs: MemAttrs) -> MemResult {
-        // A mask ROM: the write goes nowhere, and says so.
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        // The service register takes the frame of a `printf` call. A
+        // debugger's store there would print; refused, like every other
+        // write to a mask ROM.
+        if offset == SVC_OFFSET
+            && !attrs.debug
+            && let Ok(bytes) = <[u8; 8]>::try_from(src)
+        {
+            return self.printf(u64::from_le_bytes(bytes), attrs);
+        }
         Err(BusError::BadAccess)
     }
 
@@ -266,13 +450,23 @@ impl Boot {
             )));
         }
         let bus = buses::attach(props, &bus_name)?;
-        let mut code = vec![0u8; 0x100];
-        for (n, word) in rom_words().iter().enumerate() {
-            code[4 * n..4 * n + 4].copy_from_slice(&word.to_le_bytes());
-        }
+        let mut code = vec![0u8; CODE_BYTES];
+        let mut place = |at: u64, words: &[u32]| {
+            for (n, word) in words.iter().enumerate() {
+                let at = at as usize + 4 * n;
+                code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        place(0, &rom_words());
+        place(PRINTF_OFFSET, &printf_words());
+        place(
+            PRINTK_OFFSET,
+            &[jal(0, PRINTF_OFFSET as i32 - PRINTK_OFFSET as i32)],
+        );
         let rom = Arc::new(Rom {
             code,
             status: Mutex::with_rank(LockRank::DEVICE, Status::default()),
+            space: Mutex::with_rank(LockRank::LEAF, None),
         });
         let region = Arc::new(Region::io(
             "rom",
@@ -417,6 +611,7 @@ impl Instance for Boot {
             at: ctx.path().to_string(),
             message: String::from("the boot ROM needs the space it loads into (`space = mem`)"),
         })?;
+        *self.rom.space.lock() = Some(Arc::downgrade(space));
         let mut binding = self.binding.lock();
         binding.space = Some(Arc::clone(space));
         binding.requester = ctx.requester();
@@ -429,7 +624,7 @@ pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
     summary: "Kendryte K210 boot ROM, behaviourally: loads the kflash-format image from SPI \
-              flash into SRAM at reset, starts hart 0 and releases hart 1 on an IPI",
+              flash into SRAM at reset, starts both harts there, and exports printf",
     properties: &[
         PropertySpec {
             name: "bus",
@@ -613,36 +808,72 @@ mod tests {
         use crate::cpu::riscv::disasm;
         use crate::cpu::riscv::isa::Xlen;
 
-        let words = rom_words();
-        let at = |n: usize| disasm::format_word(words[n], 0x8800_0000 + 4 * n as u64, Xlen::Rv64);
-        let listing: Vec<String> = (0..words.len()).map(at).collect();
+        let listing = |base: u64, words: &[u32]| -> Vec<String> {
+            (0..words.len())
+                .map(|n| disasm::format_word(words[n], base + 4 * n as u64, Xlen::Rv64))
+                .collect()
+        };
         let want = [
             "csrrs a0, mhartid, zero",
             "auipc t0, 0x0",
             "lwu t1, 0xfc(t0)",
-            "beq t1, zero, 0x88000058",
-            "bne a0, zero, 0x88000020",
-            "addi t2, zero, 1",
-            "slli t2, t2, 31",
-            "jalr zero, 0(t2)",
-            "addi t1, zero, 8",
-            "csrrs zero, mie, t1",
-            "wfi",
-            "csrrs t1, mip, zero",
-            "andi t1, t1, 8",
-            "beq t1, zero, 0x88000028",
-            "csrrw zero, mie, zero",
-            "lui t2, 0x2000000",
-            "slli t3, a0, 2",
-            "add t2, t2, t3",
-            "sw zero, 0(t2)",
+            "beq t1, zero, 0x8800004c",
+            "bne a0, zero, 0x88000030",
+            "lui t2, 0x38000000",
+            "addi t1, zero, 1",
+            "sw t1, 8(t2)",
+            "sw t1, 0xc(t2)",
+            "lui t1, 0x1000",
+            "addi t1, t1, -0x2c8",
+            "sw t1, 0x18(t2)",
+            "lui sp, 0x40300000",
+            "slli sp, sp, 1",
+            "slli t3, a0, 15",
+            "sub sp, sp, t3",
             "addi t2, zero, 1",
             "slli t2, t2, 31",
             "jalr zero, 0(t2)",
             "wfi",
-            "jal zero, 0x88000058",
+            "jal zero, 0x8800004c",
         ];
-        assert_eq!(listing, want);
+        assert_eq!(listing(0x8800_0000, &rom_words()), want);
+        let want = [
+            "addi sp, sp, -0x150",
+            "sd a0, 0x110(sp)",
+            "sd a1, 0x118(sp)",
+            "sd a2, 0x120(sp)",
+            "sd a3, 0x128(sp)",
+            "sd a4, 0x130(sp)",
+            "sd a5, 0x138(sp)",
+            "sd a6, 0x140(sp)",
+            "sd a7, 0x148(sp)",
+            "auipc t0, 0x0",
+            "addi t0, t0, -0x3c",
+            "lui t2, 0x38000000",
+            "sd zero, 0(sp)",
+            "sd sp, 0(t0)",
+            "ld t1, 8(sp)",
+            "beq t1, zero, 0x8800148c",
+            "addi t3, sp, 0x10",
+            "add t1, t1, t3",
+            "lw a1, 0(t2)",
+            "blt a1, zero, 0x88001460",
+            "lbu a1, 0(t3)",
+            "sw a1, 0(t2)",
+            "addi t3, t3, 1",
+            "bne t3, t1, 0x88001460",
+            "ld a1, 0(sp)",
+            "ld t1, 8(sp)",
+            "add a1, a1, t1",
+            "sd a1, 0(sp)",
+            "jal zero, 0x8800144c",
+            "ld a0, 0(sp)",
+            "addi sp, sp, 0x150",
+            "jalr zero, 0(ra)",
+        ];
+        assert_eq!(listing(0x8800_1418, &printf_words()), want);
+        let printk = [jal(0, PRINTF_OFFSET as i32 - PRINTK_OFFSET as i32)];
+        assert_eq!(listing(0x8800_16b0, &printk), ["jal zero, 0x88001418"]);
     }
 
     #[test]

@@ -105,6 +105,10 @@
 //! `wdt1-reset` do the same on a rising edge with `wdt0_reset_sts` /
 //! `wdt1_reset_sts`, for a watchdog whose reset is wired here.
 //!
+//! `peri`'s four XIP enables (`spi0_xip_en`…`spi3_xip_en`, bits 12–15) are
+//! the outputs `xip-spi0`…`xip-spi3`, high while the bit is set, for an SPI
+//! master's `xip` input (`k210.spi`'s module docs).
+//!
 //! `peri_reset` is presented on the outputs `rst-<block>`, one per bit, high
 //! while the bit is set — `rst-rom`, `rst-dma`, `rst-ai`, `rst-dvp`,
 //! `rst-fft`, `rst-gpio`, `rst-spi0`…`rst-spi3`, `rst-i2s0`…`rst-i2s2`,
@@ -173,6 +177,7 @@ const CLK_EN_CENT: usize = 10;
 const CLK_EN_PERI: usize = 11;
 const SOFT_RESET: usize = 12;
 const PERI_RESET: usize = 13;
+const PERI: usize = 22;
 const CLK_TH0: usize = 14;
 const RESET_STATUS: usize = 24;
 const DMA_SEL0: usize = 25;
@@ -327,6 +332,15 @@ const PERI_RESETS: [(u32, &str); 28] = [
     (25, "rst-wdt1"),
     (26, "rst-sha"),
     (29, "rst-rtc"),
+];
+
+/// `peri`'s XIP enables, as the `xip-spiN` outputs (SDK `sysctl.h`,
+/// `sysctl_peri_t`).
+const XIP_ENABLES: [(u32, &str); 4] = [
+    (12, "xip-spi0"),
+    (13, "xip-spi1"),
+    (14, "xip-spi2"),
+    (15, "xip-spi3"),
 ];
 
 /// The DMA requests (`sysctl_dma_select_t`) and channels.
@@ -550,7 +564,9 @@ struct Registers {
     control: Mutex<Option<Arc<ClockControl>>>,
     reset_out: Mutex<Option<WireSource>>,
     dma_out: Mutex<[Option<WireSource>; DMA_CHANNELS]>,
-    rst_out: Mutex<Vec<(u32, WireSource)>>,
+    /// The `rst-<block>` and `xip-spiN` outputs: the register word and the
+    /// bit each follows.
+    rst_out: Mutex<Vec<(usize, u32, WireSource)>>,
     machine: Mutex<Option<Arc<MachineReset>>>,
     /// The sinks handed out; a net holds its sinks weakly.
     sinks: Mutex<Vec<Arc<InPin>>>,
@@ -572,9 +588,9 @@ impl Registers {
     fn refresh(&self) {
         let state = *self.state.lock();
         self.drive_dma(&state);
-        let rst: Vec<(u32, WireSource)> = self.rst_out.lock().clone();
-        for (bit, line) in rst {
-            line.set(Level::from_bool(state.regs[PERI_RESET] & (1 << bit) != 0));
+        let rst: Vec<(usize, u32, WireSource)> = self.rst_out.lock().clone();
+        for (word, bit, line) in rst {
+            line.set(Level::from_bool(state.regs[word] & (1 << bit) != 0));
         }
         self.drive_domains(&state.regs);
     }
@@ -882,12 +898,15 @@ impl Device for Sysctl {
         } else if let Some(ch) = Sysctl::numbered(port, "dma-ch", DMA_CHANNELS) {
             self.regs.dma_out.lock()[ch] = Some(source);
         } else if let Some(&(bit, _)) = PERI_RESETS.iter().find(|(_, name)| *name == port) {
-            self.regs.rst_out.lock().push((bit, source));
+            self.regs.rst_out.lock().push((PERI_RESET, bit, source));
+        } else if let Some(&(bit, _)) = XIP_ENABLES.iter().find(|(_, name)| *name == port) {
+            self.regs.rst_out.lock().push((PERI, bit, source));
         } else {
             return Err(Error::Config {
                 at: String::from(port),
                 message: format!(
-                    "a `{CLASS_NAME}` drives `reset`, `dma-ch0`…`dma-ch5` and `rst-<block>`; \
+                    "a `{CLASS_NAME}` drives `reset`, `dma-ch0`…`dma-ch5`, `xip-spi0`…`xip-spi3` \
+                     and `rst-<block>`; \
                      not `{port}`"
                 ),
             });
@@ -1023,7 +1042,7 @@ pub fn schemas() -> Vec<ClassSchema> {
     for (prop, _) in OUTPUTS {
         schema = schema.prop(PropSchema::new(prop, ValueKind::Str));
     }
-    for (_, port) in PERI_RESETS {
+    for &(_, port) in PERI_RESETS.iter().chain(&XIP_ENABLES) {
         schema = schema.port(port, PortDir::Out);
     }
     for port in WDT_PINS {
@@ -1202,6 +1221,20 @@ mod tests {
         // A selector above 32 selects nothing.
         field(&dev, DMA_SEL1, 0, 6, 40);
         assert!(!ch5.high());
+    }
+
+    #[test]
+    fn the_xip_enables_drive_their_outputs() {
+        let dev = Sysctl::default();
+        let (_w, xip3) = probe(&dev, "xip-spi3");
+        let (_w0, xip0) = probe(&dev, "xip-spi0");
+        assert!(!xip3.high());
+        // `sysctl->peri.spi3_xip_en = 1`, as Kboot writes it.
+        field(&dev, PERI, 15, 1, 1);
+        assert!(xip3.high());
+        assert!(!xip0.high());
+        field(&dev, PERI, 15, 1, 0);
+        assert!(!xip3.high());
     }
 
     #[test]

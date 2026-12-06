@@ -3835,7 +3835,8 @@ machine-rp2350a-riscv = [
 # both GPIO blocks; UARTHS and the three DW 8250-class UARTs; the DW_apb_ssi
 # SPI masters with their LCD and flash paths; the DW_axi_dmac; the
 # DW_apb_timers, watchdogs and RTC; SHA256, AES and OTP; the DVP camera
-# interface; and the behavioural boot ROM that loads an image from SPI flash.
+# interface; and the behavioural boot ROM that loads an image from SPI flash
+# and exports the `printf` second-stage loaders call.
 # Sources: the K210 datasheet and the Kendryte standalone SDK's Apache-2.0
 # register headers. `no_std + alloc`, no `unsafe`, no dependencies. Needs
 # `bus-spi` and `bus-i2c` because the SPI and I2C controllers are masters on

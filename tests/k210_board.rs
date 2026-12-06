@@ -1,5 +1,5 @@
 //! The `k210` board end to end: the boot ROM loading an image onto both
-//! harts, the IPI that releases hart 1, UARTHS output, the FPIOA routing a
+//! harts at once, its `printf`, UARTHS output, the FPIOA routing a
 //! GPIOHS pin to the panel's D/CX, the SPI0 path into the ST7789, a DVP frame
 //! landing in SRAM, privileged-specification 1.9.1 CSRs from firmware, and
 //! a board snapshot that resumes into the same state.
@@ -25,12 +25,19 @@ use rsemu::machine::{Machine, catalog};
 // ---------------------------------------------------------------------------
 
 const ZERO: u32 = 0;
+const RA: u32 = 1;
+const SP: u32 = 2;
 const T0: u32 = 5;
 const T1: u32 = 6;
 const T2: u32 = 7;
 const A0: u32 = 10;
 const A1: u32 = 11;
 const A2: u32 = 12;
+const A3: u32 = 13;
+const A4: u32 = 14;
+const A5: u32 = 15;
+const A6: u32 = 16;
+const A7: u32 = 17;
 
 enum Item {
     Word(u32),
@@ -237,12 +244,20 @@ fn poke(m: &Machine, at: u64, value: u64) {
         .expect("mapped");
 }
 
-/// The two-hart program: hart 0 enables UARTHS, prints `A`, leaves its
-/// 1.9.1 CSR readings in the mailbox and sends hart 1 its IPI; hart 1,
-/// released by the ROM, prints `B` and leaves its `mhartid`.
+/// The two-hart program, Kboot's hand-off: both harts arrive from the ROM
+/// together, with no IPI. Hart 1 leaves its `mhartid` and sets a flag; hart
+/// 0 waits for the flag (as Kboot's core 0 does), then enables UARTHS,
+/// prints `A`, leaves its 1.9.1 CSR readings in the mailbox and sets a
+/// second flag, on which hart 1 prints `B`.
 fn two_hart_program() -> Vec<u8> {
     let mut a = Asm::default();
     a.csrr(A0, MHARTID).bne(A0, ZERO, "hart1");
+    a.li(A1, MAILBOX);
+    a.label("wait0")
+        .lw(T1, A1, 40)
+        .bne(T1, ZERO, "go0")
+        .j("wait0");
+    a.label("go0");
     // txctrl.txen; the divisor the SDK sets for 115200 at 390 MHz.
     a.store(UARTHS + 0x08, 1).store(UARTHS + 0x18, 3384);
     a.store(UARTHS, u64::from(b'A'));
@@ -262,18 +277,23 @@ fn two_hart_program() -> Vec<u8> {
         .csrr(A2, MSTATUS)
         .sd(A2, A1, 24);
     a.li(A2, 0).csrw(MSTATUS, A2);
-    // The IPI: msip[1] = 1.
-    a.store(CLINT + 4, 1);
+    a.li(A2, 1).sw(A2, A1, 44);
     a.label("idle").wfi().j("idle");
     a.label("hart1");
-    a.store(UARTHS, u64::from(b'B'));
     a.li(A1, MAILBOX).sd(A0, A1, 32);
+    a.li(A2, 1).sw(A2, A1, 40);
+    a.label("wait1")
+        .lw(T1, A1, 44)
+        .bne(T1, ZERO, "go1")
+        .j("wait1");
+    a.label("go1");
+    a.store(UARTHS, u64::from(b'B'));
     a.label("idle1").wfi().j("idle1");
     a.bytes()
 }
 
 #[test]
-fn both_harts_boot_hart_one_on_an_ipi_and_uarths_prints() {
+fn both_harts_start_together_and_uarths_prints() {
     let (mut m, options) = board("firmware", two_hart_program());
     let console = ports::open(&options.realize.hosts, "console").expect("UARTHS opened it");
     let mut out = String::new();
@@ -284,14 +304,80 @@ fn both_harts_boot_hart_one_on_an_ipi_and_uarths_prints() {
             break;
         }
     }
-    assert_eq!(out, "AB", "hart 0 prints, then hart 1 once released");
+    assert_eq!(out, "AB", "hart 0 prints, then hart 1 once flagged");
     assert_eq!(
         peek(&m, MAILBOX + 32, Width::U64),
         1,
         "hart 1 ran the image"
     );
-    // The IPI was cleared by the ROM on hart 1's way out.
+    // Nobody sent an IPI.
     assert_eq!(peek(&m, CLINT + 4, Width::U32), 0);
+}
+
+/// Kboot's stage 0 and 1 print through the ROM's `printf` at its fixed
+/// address, and `printk` beside it: a call with more arguments than `a1`…`a7`
+/// hold, so the last ones are on the stack, then a `printk`, then the
+/// `NULL` format Kboot's stage 0 starts with. Each return value goes to the
+/// mailbox.
+fn rom_printf_program() -> Vec<u8> {
+    const FMT: u64 = 0x8020_0000;
+    const FMT2: u64 = 0x8020_0100;
+    const STR: u64 = 0x8020_0200;
+    let fmt = b"* Loading app from flash at 0x%08X (%u B) %s %c%d %x %lx %lx|%d\n\0";
+    let fmt2 = b"* Starting at 0x%08X ...\n\0";
+    let mut a = Asm::default();
+    a.csrr(A0, MHARTID).bne(A0, ZERO, "park");
+    for (base, bytes) in [(FMT, &fmt[..]), (FMT2, &fmt2[..]), (STR, &b"kboot\0"[..])] {
+        for (n, chunk) in bytes.chunks(4).enumerate() {
+            let mut w = [0u8; 4];
+            w[..chunk.len()].copy_from_slice(chunk);
+            a.store(base + 4 * n as u64, u64::from(u32::from_le_bytes(w)));
+        }
+    }
+    // Two stack arguments: the caller's 16 bytes at its sp.
+    a.word(i_type(0x13, 0, SP, SP, -16));
+    a.li(T1, 0xdead_beef).sd(T1, SP, 0);
+    a.li(T1, (-5i64) as u64).sd(T1, SP, 8);
+    a.li(A0, FMT).li(A1, 0x10000).li(A2, 1_234_567).li(A3, STR);
+    a.li(A4, u64::from(b'!'))
+        .li(A5, (-42i64) as u64)
+        .li(A6, 0xabc);
+    a.li(A7, 0x1234_5678);
+    a.li(T0, 0x8800_1418).word(i_type(0x67, 0, RA, T0, 0)); // jalr ra, t0
+    a.word(i_type(0x13, 0, SP, SP, 16));
+    a.li(A1, MAILBOX).sd(A0, A1, 0);
+    a.li(A0, FMT2).li(A1, 0x8000_0000);
+    a.li(T0, 0x8800_16b0).word(i_type(0x67, 0, RA, T0, 0));
+    a.li(A1, MAILBOX).sd(A0, A1, 8);
+    a.li(A0, 0);
+    a.li(T0, 0x8800_1418).word(i_type(0x67, 0, RA, T0, 0));
+    a.li(A1, MAILBOX).sd(A0, A1, 16);
+    a.li(T1, 1).sd(T1, A1, 24);
+    a.label("idle").wfi().j("idle");
+    a.label("park").wfi().j("park");
+    a.bytes()
+}
+
+#[test]
+fn the_rom_printf_prints_on_uarths_for_kboot() {
+    let (mut m, options) = board("firmware", rom_printf_program());
+    let console = ports::open(&options.realize.hosts, "console").expect("UARTHS opened it");
+    let mut out = String::new();
+    for _ in 0..200 {
+        run(&mut m, 1000);
+        out.push_str(&String::from_utf8_lossy(&console.drain()));
+        if peek(&m, MAILBOX + 24, Width::U64) == 1 {
+            break;
+        }
+    }
+    out.push_str(&String::from_utf8_lossy(&console.drain()));
+    let first = "* Loading app from flash at 0x00010000 (1234567 B) kboot !-42 abc \
+                 12345678 deadbeef|-5\n";
+    let second = "* Starting at 0x80000000 ...\n";
+    assert_eq!(out, format!("{first}{second}"));
+    assert_eq!(peek(&m, MAILBOX, Width::U64), first.len() as u64);
+    assert_eq!(peek(&m, MAILBOX + 8, Width::U64), second.len() as u64);
+    assert_eq!(peek(&m, MAILBOX + 16, Width::U64), 0, "printf(NULL)");
 }
 
 #[test]
@@ -360,8 +446,12 @@ fn a_board_snapshot_resumes_into_the_same_state() {
     assert_eq!(hash, TWO_HART_HASH, "{hash:#018x}");
 }
 
-/// The state hash after the two-hart program runs 2.03 ms.
-const TWO_HART_HASH: u64 = 0x79df_f694_3997_4624;
+/// The state hash after the two-hart program runs 2.03 ms. Moved for issue
+/// #166 by three intended changes: the program itself (hart 1 now arrives
+/// with hart 0 and they meet on mailbox flags), the boot ROM (UARTHS set up,
+/// stacks, both harts released), and the board's new `xip-spi3` net and
+/// 16 MiB SPI3 window.
+const TWO_HART_HASH: u64 = 0x3d93_0609_e596_238d;
 
 #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
 #[test]
@@ -369,6 +459,8 @@ fn the_translated_engine_and_the_interpreter_hash_alike() {
     // `part = "k210"` runs on the translated engine too. Sleep skipping and
     // coupling are the interpreter's alone, so both engines run without
     // them here, and then they are the same machine at every checkpoint.
+    // Uncoupled, each hart spins out a whole quantum on the other's flag, so
+    // the handshake takes a few milliseconds.
     let hashes = |engine: &str| {
         let (mut m, options) = board_with(
             &[
@@ -382,7 +474,7 @@ fn the_translated_engine_and_the_interpreter_hash_alike() {
         let console = ports::open(&options.realize.hosts, "console").unwrap();
         let mut out = Vec::new();
         for _ in 0..20 {
-            run(&mut m, 100);
+            run(&mut m, 1000);
             out.push(m.state_hash().unwrap());
         }
         (out, String::from_utf8_lossy(&console.drain()).into_owned())
@@ -617,4 +709,220 @@ fn sha256(message: &[u8]) -> [u8; 32] {
         o.copy_from_slice(&x.to_be_bytes());
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// SPI3 and the DMAC: a quad EEPROM read of the boot flash into SRAM
+// ---------------------------------------------------------------------------
+
+const SYSCTL: u64 = 0x5044_0000;
+const DMAC: u64 = 0x5000_0000;
+const SPI3: u64 = 0x5400_0000;
+
+/// The flash's bytes, a pattern no two nearby bytes of which agree.
+fn flash_pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i.wrapping_mul(7) ^ (i >> 8) ^ 0x5a) as u8)
+        .collect()
+}
+
+/// What the SDK's `spi_receive_data_normal_dma` (Apache-2.0) does for
+/// MaixPy's flash driver reading `frames` bytes at `addr` in quad I/O
+/// (`EBh`): SPI3 in EEPROM mode, quad, 8-bit frames, `NDF` frames to
+/// receive, both DMA enables, `dmardlr` 0; DMAC channel 1 draining `dr` into
+/// SRAM one 32-bit item a request (`MSIZE` 1), channel 0 feeding the
+/// instruction and the address from SRAM; the sysctl routing SSI3's RX
+/// request to channel 1 and its TX request to channel 0. Then it waits for
+/// channel 1's enable to clear, and leaves `risr` and the channel's
+/// `intstatus` in the mailbox.
+fn eeprom_dma_program(addr: u32, frames: u32, dst: u64) -> Vec<u8> {
+    const CMD: u64 = 0x8030_0000;
+    let mut a = Asm::default();
+    a.csrr(A0, MHARTID).bne(A0, ZERO, "park");
+    // The command words channel 0 sends: the instruction, then the 24-bit
+    // address and the mode byte as one 32-bit address phase.
+    a.store(CMD, 0xeb).store(CMD + 4, u64::from(addr) << 8);
+    // sysctl dma_sel0: channel 0 <- SSI3_TX (7), channel 1 <- SSI3_RX (6).
+    a.store(SYSCTL + 0x64, 7 | (6 << 6));
+    // SPI3, disabled while it is programmed.
+    a.store(SPI3 + 0x08, 0);
+    a.store(SPI3 + 0x14, 0x10); // baudr
+    // ctrlr0: DFS 8 bits, TMOD 3 (EEPROM read) at 10, SPI_FRF quad at 22.
+    a.store(SPI3, 7 | (3 << 10) | (2 << 22));
+    // spi_ctrlr0: TRANS_TYPE 1, ADDR_L 8 (32 bits), INST_L 2 (8 bits),
+    // WAIT_CYCLES 4.
+    a.store(SPI3 + 0xf4, 1 | (8 << 2) | (2 << 8) | (4 << 11));
+    a.store(SPI3 + 0x04, u64::from(frames - 1)); // ctrlr1
+    a.store(SPI3 + 0x4c, 3); // dmacr
+    a.store(SPI3 + 0x54, 0); // dmardlr
+    a.store(SPI3 + 0x08, 1);
+    // DMAC_EN | INT_EN.
+    a.store(DMAC + 0x10, 3);
+    // Channel 1: dr -> SRAM, 32-bit items, source fixed, MSIZE 1, a
+    // peripheral-to-memory block (TT_FC 2) with the source on hardware
+    // handshake interface 1 and the destination on software.
+    let ch1 = DMAC + 0x200;
+    a.store(ch1, SPI3 + 0x60).store(ch1 + 4, 0);
+    a.store(ch1 + 0x08, dst & 0xffff_ffff).store(ch1 + 0x0c, 0);
+    a.store(ch1 + 0x10, u64::from(frames - 1));
+    a.store(ch1 + 0x18, (1 << 4) | (2 << 8) | (2 << 11));
+    a.store(ch1 + 0x20, 0);
+    a.store(ch1 + 0x24, 2 | (1 << 4) | (1 << 7) | (1 << 12));
+    a.store(ch1 + 0x80, 0xffff_ffff); // intstatus_en
+    a.store(DMAC + 0x18, (1 << 1) | (1 << 9));
+    // Channel 0: SRAM -> dr, two 32-bit items in a burst of 4 (MSIZE code
+    // 1), destination fixed, memory-to-peripheral (TT_FC 1), destination on
+    // hardware handshake interface 0.
+    let ch0 = DMAC + 0x100;
+    a.store(ch0, CMD & 0xffff_ffff).store(ch0 + 4, 0);
+    a.store(ch0 + 0x08, SPI3 + 0x60).store(ch0 + 0x0c, 0);
+    a.store(ch0 + 0x10, 1);
+    a.store(
+        ch0 + 0x18,
+        (1 << 6) | (2 << 8) | (2 << 11) | (1 << 14) | (1 << 18),
+    );
+    a.store(ch0 + 0x20, 0);
+    a.store(ch0 + 0x24, 1 | (1 << 3));
+    a.store(DMAC + 0x18, 1 | (1 << 8));
+    // ser: the transfer starts.
+    a.store(SPI3 + 0x10, 1);
+    // dmac_wait_done: poll chen for channel 1.
+    a.li(T0, DMAC + 0x18);
+    a.label("wait")
+        .lw(T1, T0, 0)
+        .andi(T1, T1, 2)
+        .bne(T1, ZERO, "wait");
+    a.li(A1, MAILBOX);
+    a.li(T0, SPI3 + 0x34).lw(T1, T0, 0).sd(T1, A1, 0);
+    a.li(T0, ch1 + 0x88).lw(T1, T0, 0).sd(T1, A1, 8);
+    a.li(T1, 1).sd(T1, A1, 16);
+    a.label("idle").wfi().j("idle");
+    a.label("park").wfi().j("park");
+    a.bytes()
+}
+
+#[test]
+fn a_quad_eeprom_read_under_dma_keeps_pace_with_spi3() {
+    // The read MaixPy's SPIFFS format makes on its first boot (issue #166):
+    // 4096 frames in one block, which overflowed the RX FIFO after its first
+    // 32 entries.
+    const AT: u32 = 0x1_0000;
+    const FRAMES: u32 = 4096;
+    const DST: u64 = 0x8020_0000;
+    let flash = flash_pattern(0x2_0000);
+    let entry = catalog::machine("k210").unwrap();
+    let mut options = catalog::build_options().unwrap();
+    options
+        .realize
+        .media
+        .insert("firmware", eeprom_dma_program(AT, FRAMES, DST));
+    options.realize.media.insert("flash", flash.clone());
+    let registry = catalog::registry().unwrap();
+    let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options).unwrap();
+    for _ in 0..100 {
+        run(&mut m, 1000);
+        if peek(&m, MAILBOX + 16, Width::U64) == 1 {
+            break;
+        }
+    }
+    assert_eq!(
+        peek(&m, MAILBOX + 16, Width::U64),
+        1,
+        "channel 1 never finished: status {:#x}, risr {:#x}",
+        peek(&m, DMAC + 0x230, Width::U64),
+        peek(&m, SPI3 + 0x34, Width::U32)
+    );
+    assert_eq!(
+        peek(&m, MAILBOX, Width::U64) & 8,
+        0,
+        "RXO: the RX FIFO overflowed"
+    );
+    assert_ne!(peek(&m, MAILBOX + 8, Width::U64) & 2, 0, "DMA_TFR_DONE");
+    for i in 0..u64::from(FRAMES) {
+        let got = peek(&m, DST + 4 * i, Width::U32);
+        assert_eq!(got, u64::from(flash[AT as usize + i as usize]), "item {i}");
+    }
+}
+
+/// Kboot's first stage (`selfcustody/Kboot`, Apache-2.0,
+/// `src/bootloader_lo/main.c`): SPI3 set up for XIP with quad I/O reads
+/// (`EBh`, a mode byte, four wait cycles), `peri.spi3_xip_en` set, and the
+/// flash then read as memory through SPI3's window — a byte, a halfword, a
+/// word and a doubleword, each left in the mailbox.
+fn xip_program() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.csrr(A0, MHARTID).bne(A0, ZERO, "park");
+    a.store(SPI3 + 0x08, 0); // ssienr
+    a.store(SPI3 + 0x14, 9); // baudr
+    a.store(SPI3, 7 | (2 << 22)); // ctrlr0: 8-bit frames, quad
+    let xip_ctrl = (1 << 29)
+        | (2 << 26)
+        | (1 << 23)
+        | (1 << 22)
+        | (4 << 13)
+        | (1 << 12)
+        | (2 << 9)
+        | (6 << 4)
+        | (1 << 2)
+        | 2;
+    a.store(SPI3 + 0x108, xip_ctrl);
+    a.store(SPI3 + 0x100, 0xeb); // xip_incr_inst
+    a.store(SPI3 + 0xfc, 0); // xip_mode_bits
+    a.store(SPI3 + 0x10c, 1); // xip_ser
+    a.store(SPI3 + 0x08, 1);
+    a.store(SYSCTL + 0x58, 1 << 15); // peri.spi3_xip_en
+    a.li(A1, MAILBOX);
+    a.li(T0, SPI3 + 0x1005);
+    a.word(i_type(0x03, 4, T1, T0, 0)).sd(T1, A1, 0); // lbu
+    a.li(T0, SPI3 + 0x2002);
+    a.word(i_type(0x03, 5, T1, T0, 0)).sd(T1, A1, 8); // lhu
+    a.li(T0, SPI3 + 0x10);
+    a.word(i_type(0x03, 6, T1, T0, 0)).sd(T1, A1, 16); // lwu: below 0x1000 too
+    a.li(T0, SPI3 + 0xf_fff8);
+    a.word(i_type(0x03, 3, T1, T0, 0)).sd(T1, A1, 24); // ld
+    // XIP off: the window's foot is the registers again (`ctrlr0`).
+    a.store(SYSCTL + 0x58, 0);
+    a.li(T0, SPI3);
+    a.word(i_type(0x03, 6, T1, T0, 0)).sd(T1, A1, 32);
+    a.li(T1, 1).sd(T1, A1, 40);
+    a.label("idle").wfi().j("idle");
+    a.label("park").wfi().j("park");
+    a.bytes()
+}
+
+#[test]
+fn spi3_reads_the_flash_as_memory_through_xip() {
+    let flash = flash_pattern(0x10_0000);
+    let entry = catalog::machine("k210").unwrap();
+    let mut options = catalog::build_options().unwrap();
+    options.realize.media.insert("firmware", xip_program());
+    options.realize.media.insert("flash", flash.clone());
+    let registry = catalog::registry().unwrap();
+    let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options).unwrap();
+    run(&mut m, 1000);
+    assert_eq!(
+        peek(&m, MAILBOX + 40, Width::U64),
+        1,
+        "the program finished"
+    );
+    // One frame of the access's size, first byte most significant: the
+    // order Kboot's configuration-sector word reads expect.
+    let be = |at: usize, n: usize| {
+        flash[at..at + n]
+            .iter()
+            .fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+    };
+    assert_eq!(peek(&m, MAILBOX, Width::U64), be(0x1005, 1));
+    assert_eq!(peek(&m, MAILBOX + 8, Width::U64), be(0x2002, 2));
+    assert_eq!(peek(&m, MAILBOX + 16, Width::U64), be(0x10, 4));
+    // A doubleword is two words, the lower address in the low half.
+    assert_eq!(
+        peek(&m, MAILBOX + 24, Width::U64),
+        be(0xf_fff8, 4) | (be(0xf_fffc, 4) << 32)
+    );
+    assert_eq!(
+        peek(&m, MAILBOX + 32, Width::U64),
+        7 | (2 << 22),
+        "ctrlr0, with XIP off"
+    );
 }

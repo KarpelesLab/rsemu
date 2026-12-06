@@ -28,8 +28,9 @@
 # `k210.boot` is the mask ROM, behaviourally (src/dev/k210/boot.rs): at every
 # reset it reads the image kflash.py writes at flash address 0 — AES flag,
 # length, the application, a SHA-256 over them — checks it and copies the
-# application to 0x80000000, where hart 0 jumps and where hart 1 follows when
-# hart 0 sends it an IPI through the CLINT (the Kendryte SDK's `core_enable`).
+# application to 0x80000000, where both harts jump together, with no IPI (Krux's
+# Kboot loader relies on that). It also answers Kboot's calls to its `printf`
+# and `printk`, on UARTHS.
 # The `firmware` slot is an *application* (`maixpy.bin`, a K210 SDK build's
 # `.bin`), loaded as though the ROM had read it from flash; the `flash` slot
 # is the whole 16 MiB part, read through SPI3 as the ROM reads it. Give one.
@@ -234,7 +235,9 @@ machine "k210" {
   map mem 0x50460000 size 0x10000    = rtc
   map mem 0x52000000 size 0x1000    = spi0
   map mem 0x53000000 size 0x1000    = spi1
-  map mem 0x54000000 size 0x1000    = spi3
+  # The whole 16 MiB: the registers at its foot, and the NOR read through
+  # all of it while sysctl's `peri.spi3_xip_en` is set (XIP).
+  map mem 0x54000000 size 16M       = spi3.window
   map mem 0x80000000 size 6M         = sram
   map mem 0x80600000 size 2M         = aisram
   map mem 0x88000000 size 128K       = rom
@@ -333,6 +336,7 @@ machine "k210" {
   wire uart3.tx-req -> sysctl.dma-req19
   wire aes.req      -> sysctl.dma-req20
   wire sha256.rx-req -> sysctl.dma-req21
+  wire sysctl.xip-spi3 -> spi3.xip
   wire sysctl.dma-ch0 -> dmac.req0
   wire sysctl.dma-ch1 -> dmac.req1
   wire sysctl.dma-ch2 -> dmac.req2

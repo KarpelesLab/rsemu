@@ -53,7 +53,7 @@
 //! | `0x60`…`0xec` | `dr[0..36]` | | every one of the 36 is the FIFO |
 //! | `0xf0` | `rx_sample_delay` | `0` | storage; written only while disabled |
 //! | `0xf4` | `spi_ctrlr0` | `0` | enhanced formats: `TRANS_TYPE`, `ADDR_L`, `INST_L`, `WAIT_CYCLES` |
-//! | `0xfc`…`0x114` | the XIP registers | `0` | storage; `xrxoicr` reads zero |
+//! | `0xfc`…`0x114` | the XIP registers | `0` | `xip_mode_bits`, `xip_incr_inst`, `xip_ctrl`, `xip_ser` drive an XIP read (below); the rest storage; `xrxoicr` reads zero |
 //! | `0x118` | `endian` | `0` | storage `[?]` |
 //!
 //! Both FIFOs are 32 entries of 32 bits: the SDK's send loops compute room as
@@ -115,6 +115,18 @@
 //! lazily advanced device, so firmware polling `sr` sees the transfer take
 //! the time it takes, and a FIFO only fills because frames are slow.
 //!
+//! A transfer a register write starts is timed **from where the writer
+//! stands** (`LazyHandle::writer_tick`), and the block asks for read views
+//! (`LazyHandle::read_at_readers`), so its frame ends are events the
+//! writer's round stops at even on a board whose harts share a crystal.
+//! That is what lets a DMA channel keep up: each frame end closes a round,
+//! and the [`k210.dmac`](super::dmac) answers the `rx-req` that frame raised
+//! at that close, before the next frame lands. Without it the processor that
+//! wrote `ser` ran out its whole round, and the round's close then walked the
+//! block through every frame it held in one go — the DMAC saw none of them
+//! until the RX FIFO had overflowed (issue #166, MaixPy's 4096-frame quad
+//! flash read).
+//!
 //! That choice is also what keeps a `D/CX` line in order. On the Maix boards
 //! the panel's `D/CX` is a GPIOHS pin, which firmware moves between FIFO
 //! pushes. A byte reaches the panel at the start of its frame, and a frame
@@ -144,12 +156,37 @@
 //! sysctl's DMA selector or straight to a [`k210.dmac`](super::dmac)
 //! `reqN`.
 //!
+//! # XIP
+//!
+//! Region `window` is the block's whole 16 MiB: its registers at the foot,
+//! and while the `xip` input is high — the sysctl's `peri.spiN_xip_en`, wired
+//! `sysctl.xip-spi3 -> spi3.xip` — every read anywhere in it is an **XIP
+//! read** of the serial memory at that offset (the K210's SPI3 window is
+//! `0x5400_0000`…`0x54FF_FFFF`; Kboot reads its second stage at
+//! `SPI3_BASE_ADDR + 0x1005`). Each read is one transfer, as `xip_ctrl`
+//! (DWC_ssi databook) describes it: the slave `xip_ser` names selected, the
+//! instruction `xip_incr_inst` (`INST_L` bits, when `INST_EN`), the address
+//! (`ADDR_L` × 4 bits), the mode bits `xip_mode_bits` (`XIP_MBL` bits, when
+//! `MD_BITS_EN`), `WAIT_CYCLES` dummy clocks, then the bytes asked for, on
+//! the lines `FRF` and `TRANS_TYPE` give, then the select released. The
+//! data frame is the access's size (`DFS_HC` clear), at most 32 bits, and
+//! like any frame it leaves the wire most significant bit first, so a
+//! halfword or word read sees the flash's bytes in big-endian order — what
+//! Kboot's `flash2uint32` ("8-bit Flash pointer is used, so the byte order
+//! must be swapped") and its configuration sector's word reads both assume;
+//! a doubleword is two words, the lower address first. Writes
+//! still reach the registers. A read while the register interface has a
+//! transfer under way is refused, and so is a debugger's read: it would be a
+//! transfer the flash takes part in.
+//!
 //! # Not modelled
 //!
 //! * Slave mode, Microwire and TI SSP frame formats (`FRF` ≠ 0): every
 //!   transfer is a Motorola-format master transfer. `SCPH`/`SCPOL` are
 //!   stored; the link is transactional, so they change nothing.
-//! * The XIP read path: those registers are storage.
+//! * XIP timing, prefetch, continuous transfers (`CONT_XFER_EN`), WRAP
+//!   bursts and the XIP time-out: each read is a transfer of its own and
+//!   takes no time.
 //! * `endian` is storage. The SDK passes it through `spi_init` and nothing
 //!   public says what it does to the FIFO `[?]`.
 //! * Several `ser` bits: only the lowest is asserted, since a bus has one
@@ -182,8 +219,9 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
-use crate::core::wire::{Level, WireSource};
+use crate::core::device::SinkPin;
+use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::machine::realize::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
@@ -197,9 +235,14 @@ pub const IRQ_PIN: &str = "irq";
 pub const TX_REQ_PIN: &str = "tx-req";
 /// The receive DMA request.
 pub const RX_REQ_PIN: &str = "rx-req";
+/// The XIP enable input: the sysctl's `peri.spiN_xip_en`.
+pub const XIP_PIN: &str = "xip";
 
 /// The register window a machine maps.
 pub const REGION_BYTES: u64 = 0x1000;
+/// The whole address window, region `window`: the registers at its foot
+/// and, while XIP is enabled, the serial memory read through all of it.
+pub const WINDOW_BYTES: u64 = 0x100_0000;
 /// Both FIFOs' depth, in entries (SDK `spi.c`: `32 - txflr`).
 pub const FIFO_DEPTH: usize = 32;
 
@@ -240,7 +283,16 @@ const XRXOICR: u64 = 0x110;
 const XIP_CNT_TIME_OUT: u64 = 0x114;
 const ENDIAN: u64 = 0x118;
 
-/// The XIP registers kept as storage, in this order.
+/// Where each XIP register sits in `State::xip`.
+const XIP_MODE_AT: usize = 0;
+const XIP_INCR_AT: usize = 1;
+const XIP_CTRL_AT: usize = 3;
+const XIP_SER_AT: usize = 4;
+/// `xip_ctrl.INST_EN` and `MD_BITS_EN` (DWC_ssi databook).
+const XIP_INST_EN: u32 = 1 << 22;
+const XIP_MD_BITS_EN: u32 = 1 << 12;
+
+/// The XIP registers, in this order.
 const XIP_REGS: [u64; 6] = [
     XIP_MODE_BITS,
     XIP_INCR_INST,
@@ -558,8 +610,10 @@ impl State {
         Step::End(self.held.take().map(ChipSelect))
     }
 
-    /// Plan what happens next. Lock held, nothing called outward.
-    fn step(&mut self, layout: &Layout) -> Step {
+    /// Plan what happens next, a frame that starts doing so at `at` (this
+    /// block's tick, or where the processor whose write started it stands).
+    /// Lock held, nothing called outward.
+    fn step(&mut self, layout: &Layout, at: u64) -> Step {
         if self.frame.is_some() {
             return Step::Idle;
         }
@@ -657,8 +711,8 @@ impl State {
         self.seq = self.seq.wrapping_add(1);
         let clocks = pieces.clocks().max(1);
         self.frame = Some(Frame {
-            done_at: self
-                .tick
+            done_at: at
+                .max(self.tick)
                 .saturating_add(clocks.saturating_mul(self.sckdv())),
             receive,
             rx: None,
@@ -821,6 +875,9 @@ struct Shared {
     tick: AtomicU64,
     next_event: AtomicU64,
     lazy: LazyLink,
+    /// The `xip` input's level. Not state: a load is followed by every net
+    /// announcing itself again.
+    xip: AtomicBool,
 }
 
 impl fmt::Debug for Shared {
@@ -877,7 +934,90 @@ impl Shared {
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NEVER),
             lazy: LazyLink::new(),
+            xip: AtomicBool::new(false),
         }
+    }
+
+    /// One AHB read through the XIP window: a whole transfer of its own on
+    /// the bus, as `xip_ctrl` describes it, for the `dst.len()` bytes at
+    /// serial-memory address `offset`. **No lock held** across the bus.
+    fn xip_read(&self, offset: u64, dst: &mut [u8]) -> MemResult {
+        let (ctrl, inst, mode, ser) = {
+            let state = self.state.lock();
+            if state.xfer.is_some() || state.frame.is_some() || state.held.is_some() {
+                // The bus is in the middle of a transfer of the register
+                // interface's; nothing says the block interleaves the two.
+                return Err(BusError::BadAccess);
+            }
+            (
+                state.xip[XIP_CTRL_AT],
+                state.xip[XIP_INCR_AT],
+                state.xip[XIP_MODE_AT],
+                state.xip[XIP_SER_AT],
+            )
+        };
+        if ser & 0xf == 0 || self.bus.selected().is_some() {
+            return Err(BusError::BadAccess);
+        }
+        let data = Lines(1 << (ctrl & 3));
+        let trans_type = (ctrl >> 2) & 3;
+        let inst_lines = if trans_type == 2 { data } else { Lines::SINGLE };
+        let addr_lines = if trans_type >= 1 { data } else { Lines::SINGLE };
+        let addr_bits = ((ctrl >> 4) & 0xf) * 4;
+        let inst_bits = [0, 4, 8, 16][((ctrl >> 9) & 3) as usize];
+        let wait = (ctrl >> 13) & 0x1f;
+        let mode_bits = [2, 4, 8, 16][((ctrl >> 26) & 3) as usize];
+        let mut phases: Vec<Piece> = Vec::with_capacity(4 + dst.len());
+        if ctrl & XIP_INST_EN != 0 && inst_bits != 0 {
+            phases.push(Piece {
+                bits: inst_bits,
+                value: inst & mask(inst_bits),
+                lines: inst_lines,
+            });
+        }
+        if addr_bits != 0 {
+            phases.push(Piece {
+                bits: addr_bits.min(32),
+                value: (offset as u32) & mask(addr_bits),
+                lines: addr_lines,
+            });
+        }
+        if ctrl & XIP_MD_BITS_EN != 0 {
+            phases.push(Piece {
+                bits: mode_bits,
+                value: mode & mask(mode_bits),
+                lines: addr_lines,
+            });
+        }
+        if wait != 0 {
+            phases.push(Piece {
+                bits: addr_lines.bits(u64::from(wait)) as u32,
+                value: 0,
+                lines: addr_lines,
+            });
+        }
+        let cs = ChipSelect((ser & 0xf).trailing_zeros() as u8);
+        self.bus.select(Some(cs));
+        for piece in phases {
+            clock(&self.bus, piece);
+        }
+        // The data frame is the access's own size, at most 32 bits, and a
+        // frame's first bit on the wire is its most significant: a word
+        // read gives the four bytes at the address most significant first.
+        for frame in dst.chunks_mut(4) {
+            for byte in frame.iter_mut().rev() {
+                *byte = clock(
+                    &self.bus,
+                    Piece {
+                        bits: 8,
+                        value: 0xff,
+                        lines: data,
+                    },
+                ) as u8;
+            }
+        }
+        self.bus.select(None);
+        Ok(())
     }
 
     fn next_event_tick(&self) -> Option<u64> {
@@ -922,11 +1062,17 @@ impl Shared {
         }
     }
 
-    /// Start whatever can start at the tick the state stands at. **No lock
-    /// held**: the exchange with the slave is an outward call.
-    fn pump(&self) {
+    /// Start whatever can start at the tick the state stands at — or, for a
+    /// register write, where its writer stands (`writer`), if that is
+    /// further. **No lock held**: the exchange with the slave is an outward
+    /// call.
+    fn pump(&self, writer: Option<u64>) {
         loop {
-            let step = self.state.lock().step(&self.layout);
+            let step = {
+                let mut state = self.state.lock();
+                let at = writer.unwrap_or(state.tick);
+                state.step(&self.layout, at)
+            };
             match step {
                 Step::Idle => break,
                 Step::End(cs) => self.release(cs),
@@ -984,7 +1130,7 @@ impl Shared {
             if !due {
                 break;
             }
-            self.pump();
+            self.pump(None);
         }
         self.republish(&self.state.lock());
         self.refresh_outputs();
@@ -1046,9 +1192,17 @@ impl MemOps for Regs {
         }
         let shared = &self.0;
         shared.lazy.sync(shared.tick.load(Ordering::Relaxed));
+        // A transfer this write starts is timed from where the writer
+        // stands, which on a board whose harts share a crystal may be ahead
+        // of where this block was caught up to: that is what lets the frame's
+        // end stop the writer's round (`LazyHandle::writer_tick`).
+        let writer = shared
+            .lazy
+            .handle()
+            .and_then(|handle| handle.writer_tick(attrs.requester.0));
         let release = shared.state.lock().write(offset, u32::from_le_bytes(bytes));
         shared.release(release);
-        shared.pump();
+        shared.pump(writer);
         shared.refresh_outputs();
         shared.lazy.settle(shared.next_event_tick());
         Ok(())
@@ -1059,12 +1213,66 @@ impl MemOps for Regs {
     }
 }
 
+/// The whole window: the registers at its foot, and every byte of it the
+/// serial memory while XIP is enabled.
+#[derive(Debug)]
+struct Window(Regs);
+
+impl MemOps for Window {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        let shared = &(self.0).0;
+        if shared.xip.load(Ordering::Relaxed) {
+            if attrs.debug {
+                // A read here is a transfer the flash takes part in; a
+                // debugger's is refused rather than let it change the flash.
+                return Err(BusError::BadAccess);
+            }
+            return shared.xip_read(offset, dst);
+        }
+        if offset >= REGION_BYTES {
+            return Err(BusError::Unassigned);
+        }
+        self.0.read(offset, dst, attrs)
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        // The XIP path reads only; writes reach the registers either way.
+        if offset >= REGION_BYTES {
+            return Err(BusError::Unassigned);
+        }
+        self.0.write(offset, src, attrs)
+    }
+
+    fn constraints(&self) -> AccessConstraints {
+        AccessConstraints::IO
+    }
+}
+
+/// The `xip` input.
+#[derive(Debug)]
+struct XipPin {
+    shared: Arc<Shared>,
+    drivers: FanIn,
+}
+
+impl WireSink for XipPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.drivers.set(src, level);
+        let high = self.drivers.resolve(Resolve::Or).is_high();
+        self.shared.xip.store(high, Ordering::Relaxed);
+    }
+}
+
 /// One K210 SPI master.
 #[derive(Debug)]
 pub struct Spi {
     shared: Arc<Shared>,
     region: RegionRef,
+    window: RegionRef,
     index: u32,
+    /// The input pins handed out, kept alive here: a net holds its sinks
+    /// weakly.
+    pins: Mutex<Vec<Arc<XipPin>>>,
 }
 
 impl Spi {
@@ -1108,10 +1316,17 @@ impl Spi {
             REGION_BYTES,
             Arc::new(Regs(Arc::clone(&shared))),
         ));
+        let window = Arc::new(Region::io(
+            "spi-window",
+            WINDOW_BYTES,
+            Arc::new(Window(Regs(Arc::clone(&shared)))),
+        ));
         Spi {
             shared,
             region,
+            window,
             index,
+            pins: Mutex::with_rank(LockRank::LEAF, Vec::new()),
         }
     }
 
@@ -1271,7 +1486,23 @@ impl Device for Spi {
     }
 
     fn region(&self, name: &str) -> Option<RegionRef> {
-        matches!(name, "" | "regs").then(|| Arc::clone(&self.region))
+        match name {
+            "" | "regs" => Some(Arc::clone(&self.region)),
+            "window" => Some(Arc::clone(&self.window)),
+            _ => None,
+        }
+    }
+
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
+        if port != XIP_PIN {
+            return None;
+        }
+        let pin = Arc::new(XipPin {
+            shared: Arc::clone(&self.shared),
+            drivers: FanIn::new(sources),
+        });
+        self.pins.lock().push(Arc::clone(&pin));
+        Some(SinkPin { sink: pin, line: 0 })
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
@@ -1319,6 +1550,9 @@ impl Device for Spi {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // So that a write can be placed where its writer stands, and a frame
+        // it starts ends that writer's round on its last clock.
+        handle.read_at_readers();
         self.shared.lazy.attach(handle);
     }
 }
@@ -1380,9 +1614,11 @@ pub fn schemas() -> Vec<ClassSchema> {
             .prop(PropSchema::new("bus", ValueKind::Str))
             .region("")
             .region("regs")
+            .region("window")
             .port(IRQ_PIN, PortDir::Out)
             .port(TX_REQ_PIN, PortDir::Out)
-            .port(RX_REQ_PIN, PortDir::Out),
+            .port(RX_REQ_PIN, PortDir::Out)
+            .port(XIP_PIN, PortDir::In),
     ]
 }
 
@@ -1540,6 +1776,64 @@ pub(crate) mod tests {
 
     fn sr(dev: &Spi) -> u32 {
         rd(dev, SR)
+    }
+
+    #[test]
+    fn an_xip_read_is_one_transfer_as_xip_ctrl_describes_it() {
+        let (dev, rec) = rig(3, 8);
+        let window = Window(Regs(Arc::clone(&dev.shared)));
+        // Kboot's setting: quad, instruction on one line and the address on
+        // four (TRANS_TYPE 1), an 8-bit instruction, a 24-bit address, an
+        // 8-bit mode field and four wait cycles.
+        let ctrl = (2 << 26) | (1 << 22) | (4 << 13) | (1 << 12) | (2 << 9) | (6 << 4) | (1 << 2) | 2;
+        wr(&dev, XIP_CTRL, ctrl);
+        wr(&dev, XIP_INCR_INST, 0xeb);
+        wr(&dev, XIP_MODE_BITS, 0xa5);
+        wr(&dev, XIP_SER, 1);
+        let mut word = [0u8; 4];
+        // XIP off: the foot of the window is the registers, the rest nothing.
+        window.read(XIP_CTRL, &mut word, MemAttrs::DEFAULT).unwrap();
+        assert_eq!(u32::from_le_bytes(word), ctrl);
+        assert_eq!(
+            window.read(0x1005, &mut word, MemAttrs::DEFAULT),
+            Err(BusError::Unassigned)
+        );
+        assert!(rec.take().is_empty());
+        dev.shared.xip.store(true, Ordering::Relaxed);
+        assert_eq!(
+            window.read(0x12_3456, &mut word, MemAttrs::DEBUG),
+            Err(BusError::BadAccess),
+            "a debugger's read would clock the flash"
+        );
+        assert!(rec.take().is_empty());
+        window.read(0x12_3456, &mut word, MemAttrs::DEFAULT).unwrap();
+        // The counter slave answered 0x40, 0x41, ... and the data were the
+        // last four of its answers, one 32-bit frame.
+        let q = Lines::QUAD.0;
+        assert_eq!(
+            rec.take(),
+            [
+                Event::Select(true),
+                Event::Word(0xeb, 1, false),
+                Event::Word(0x12, q, false),
+                Event::Word(0x34, q, false),
+                Event::Word(0x56, q, false),
+                Event::Word(0xa5, q, false),
+                Event::Word(0, q, false),
+                Event::Word(0, q, false),
+                Event::Word(0xff, q, false),
+                Event::Word(0xff, q, false),
+                Event::Word(0xff, q, false),
+                Event::Word(0xff, q, false),
+                Event::Select(false),
+            ]
+        );
+        assert_eq!(u32::from_le_bytes(word), 0x4748_494a, "first byte most significant");
+        // Writes still reach the registers.
+        window
+            .write(BAUDR, &4u32.to_le_bytes(), MemAttrs::DEFAULT)
+            .unwrap();
+        assert_eq!(peek(&dev, BAUDR), 4);
     }
 
     #[test]

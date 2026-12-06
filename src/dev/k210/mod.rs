@@ -83,6 +83,7 @@ macro_rules! classes {
 }
 
 pub(crate) mod digest;
+pub(crate) mod printf;
 
 classes! {
     sysctl,
