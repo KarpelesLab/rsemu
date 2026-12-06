@@ -216,6 +216,8 @@ machine "stm32u585-tz" {
   # SAES (RM0456 §50): its RHUK, and so its DHUK, from `seed`; its boot
   # hardware key from TAMP_BKP0R..BKP7R over the dedicated bus.
   object saes "st.saes" { seed = seed, tamp = tamp }
+  # PKA (RM0456 §53): RSA/DH and prime-field ECC on its 5 KiB RAM.
+  object pka "st.pka" { }
   # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same
   # bus as the core.
   object gpdma1 "st.gpdma" { clock = hclk, space = mem, tzen = true }
@@ -237,10 +239,10 @@ machine "stm32u585-tz" {
     variant = "u5-gtzc1", tzen = true
     crc = crc, dcache1 = dcache1, dma2d = dma2d, fmc = fmc, hash = hash
     i2c1 = i2c1, i2c2 = i2c2, i2c4 = i2c4, icache = icache, iwdg = iwdg
-    otg = otgfs, rng = rng, saes = saes, spi1 = spi1, spi2 = spi2
-    tim1 = tim1, tim15 = tim15, tim16 = tim16, tim17 = tim17, tim2 = tim2
-    tim3 = tim3, tim4 = tim4, tim5 = tim5, tim6 = tim6, tim7 = tim7
-    tim8 = tim8, uart4 = uart4, uart5 = uart5, usart1 = usart1
+    otg = otgfs, pka = pka, rng = rng, saes = saes, spi1 = spi1
+    spi2 = spi2, tim1 = tim1, tim15 = tim15, tim16 = tim16, tim17 = tim17
+    tim2 = tim2, tim3 = tim3, tim4 = tim4, tim5 = tim5, tim6 = tim6
+    tim7 = tim7, tim8 = tim8, uart4 = uart4, uart5 = uart5, usart1 = usart1
     usart2 = usart2, usart3 = usart3, wwdg = wwdg, sram1 = sram1
     sram2 = sram2, sram3 = sram3
   }
@@ -354,6 +356,8 @@ machine "stm32u585-tz" {
   map mem ahb2-base + 0xa0400 + 0x10000000  size 0x330  = gtzc1.hash
   map mem ahb2-base + 0xa0c00               size 0x400  = gtzc1.saes
   map mem ahb2-base + 0xa0c00 + 0x10000000  size 0x400  = gtzc1.saes
+  map mem ahb2-base + 0xa2000               size 0x2000 = gtzc1.pka
+  map mem ahb2-base + 0xa2000 + 0x10000000  size 0x2000 = gtzc1.pka
   map mem ahb2-base + 0x20000               size 256K   = gtzc1.otg
   map mem ahb2-base + 0x20000 + 0x10000000  size 256K   = gtzc1.otg
   map mem ahb2-base + 0xb0400               size 0x120  = gtzc1.fmc
@@ -439,6 +443,7 @@ machine "stm32u585-tz" {
   wire i2c3.er       -> cpu.irq89   # I2C3_ER
   wire rng.irq       -> cpu.irq94   # RNG
   wire hash.irq      -> cpu.irq96   # HASH
+  wire pka.irq       -> cpu.irq97   # PKA
   wire spi3.irq      -> cpu.irq99   # SPI3
   wire i2c4.er       -> cpu.irq100  # I2C4_ER
   wire i2c4.ev       -> cpu.irq101  # I2C4_EV
@@ -578,6 +583,8 @@ machine "stm32u585-tz" {
   wire rcc.ahb2rst17 -> hash.reset
   wire rcc.ahb2en20 -> saes.enable
   wire rcc.ahb2rst20 -> saes.reset
+  wire rcc.ahb2en19 -> pka.enable
+  wire rcc.ahb2rst19 -> pka.reset
   wire rcc.ahb2en14 -> otgfs.enable
   wire rcc.ahb2rst14 -> otgfs.reset
   wire rcc.ahb2en18 -> rng.enable

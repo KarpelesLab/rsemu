@@ -6,10 +6,10 @@
 # 1 MiB banks, 768 KiB of SRAM in four blocks plus 2 KiB of backup SRAM, in
 # the UFBGA169 package used on ST's B-U585I-IOT02A Discovery kit.
 # It is the U575 plus the HASH processor (SHA-1/SHA-224/SHA-256/MD5,
-# HMAC) at AHB2 + 0xa0400 and the secure AES coprocessor (SAES) at
-# AHB2 + 0xa0c00, its boot hardware key in TAMP's backup registers. The
-# AES, PKA and OTFDEC units the U585 also has are not modelled; their
-# addresses are unmapped.
+# HMAC) at AHB2 + 0xa0400, the secure AES coprocessor (SAES) at AHB2 +
+# 0xa0c00, its boot hardware key in TAMP's backup registers, and the
+# public key accelerator (PKA) at AHB2 + 0xa2000. The AES and OTFDEC
+# units the U585 also has are not modelled; their addresses are unmapped.
 #
 # Generated, with its sibling, by scripts/gen-stm32u5-machines.py: the two
 # parts differ only in their crypto blocks, so both files come from one
@@ -204,6 +204,8 @@ machine "stm32u585" {
   # SAES (RM0456 §50): its RHUK, and so its DHUK, from `seed`; its boot
   # hardware key from TAMP_BKP0R..BKP7R over the dedicated bus.
   object saes "st.saes" { seed = seed, tamp = tamp }
+  # PKA (RM0456 §53): RSA/DH and prime-field ECC on its 5 KiB RAM.
+  object pka "st.pka" { }
   # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same
   # bus as the core.
   object gpdma1 "st.gpdma" { clock = hclk, space = mem, tzen = false }
@@ -268,6 +270,7 @@ machine "stm32u585" {
   map mem ahb2-base + 0x2000   size 0x34  = gpioi
   map mem ahb2-base + 0xa0400  size 0x330 = hash
   map mem ahb2-base + 0xa0c00  size 0x400 = saes
+  map mem ahb2-base + 0xa2000  size 0x2000 = pka
   map mem ahb2-base + 0x20000  size 256K  = otgfs
   map mem ahb2-base + 0xb0400  size 0x120 = fmc
   map mem 0x60000000           size 256M  = fmc.bank1   # NE1-NE4
@@ -339,6 +342,7 @@ machine "stm32u585" {
   wire i2c3.er       -> cpu.irq89   # I2C3_ER
   wire rng.irq       -> cpu.irq94   # RNG
   wire hash.irq      -> cpu.irq96   # HASH
+  wire pka.irq       -> cpu.irq97   # PKA
   wire spi3.irq      -> cpu.irq99   # SPI3
   wire i2c4.er       -> cpu.irq100  # I2C4_ER
   wire i2c4.ev       -> cpu.irq101  # I2C4_EV
@@ -476,6 +480,8 @@ machine "stm32u585" {
   wire rcc.ahb2rst17 -> hash.reset
   wire rcc.ahb2en20 -> saes.enable
   wire rcc.ahb2rst20 -> saes.reset
+  wire rcc.ahb2en19 -> pka.enable
+  wire rcc.ahb2rst19 -> pka.reset
   wire rcc.ahb2en14 -> otgfs.enable
   wire rcc.ahb2rst14 -> otgfs.reset
   wire rcc.ahb2en18 -> rng.enable

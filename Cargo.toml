@@ -3390,10 +3390,11 @@ machine-stm32u575 = [
 
 # The STM32U585 board (machines/stm32u585.machine): the U575 with its crypto
 # blocks bonded out, as on ST's B-U585I-IOT02A Discovery kit. Of those, the
-# HASH processor and the secure AES coprocessor (SAES, its boot hardware key
-# in TAMP) are modelled; AES, PKA and OTFDEC are not. Pulls `purecrypto` --
-# permitted -- through `dev-stm32-saes`.
-machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash", "dev-stm32-saes"]
+# HASH processor, the secure AES coprocessor (SAES, its boot hardware key in
+# TAMP) and the public key accelerator (PKA) are modelled; AES and OTFDEC are
+# not. Pulls `purecrypto` -- permitted -- through `dev-stm32-saes` and
+# `dev-stm32-pka`.
+machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash", "dev-stm32-saes", "dev-stm32-pka"]
 
 # The STM32U585 with TrustZone enabled (machines/stm32u585-tz.machine, from
 # the same generator): the TZEN option bit set, so the Cortex-M33 has the

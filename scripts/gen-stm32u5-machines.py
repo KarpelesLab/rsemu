@@ -44,7 +44,7 @@ GTZC1_GATED = {
     "tim2", "tim3", "tim4", "tim5", "tim6", "tim7", "wwdg", "iwdg",
     "spi2", "usart2", "usart3", "uart4", "uart5", "i2c1", "i2c2", "i2c4",
     "tim1", "spi1", "tim8", "usart1", "tim15", "tim16", "tim17", "crc",
-    "icache", "dcache1", "otgfs", "hash", "rng", "saes", "fmc", "dma2d",
+    "icache", "dcache1", "otgfs", "hash", "rng", "saes", "pka", "fmc", "dma2d",
 }
 GTZC2_GATED = {"spi3", "lpuart1", "i2c3"}
 
@@ -61,13 +61,13 @@ def header(name, p):
     other = "stm32u585" if name == "stm32u575" else "stm32u575"
     crypto = (
         "It is the U575 plus the HASH processor (SHA-1/SHA-224/SHA-256/MD5,\n"
-        "# HMAC) at AHB2 + 0xa0400 and the secure AES coprocessor (SAES) at\n"
-        "# AHB2 + 0xa0c00, its boot hardware key in TAMP's backup registers. The\n"
-        "# AES, PKA and OTFDEC units the U585 also has are not modelled; their\n"
-        "# addresses are unmapped."
+        "# HMAC) at AHB2 + 0xa0400, the secure AES coprocessor (SAES) at AHB2 +\n"
+        "# 0xa0c00, its boot hardware key in TAMP's backup registers, and the\n"
+        "# public key accelerator (PKA) at AHB2 + 0xa2000. The AES and OTFDEC\n"
+        "# units the U585 also has are not modelled; their addresses are unmapped."
         if p["hash"]
         else "The U585 is the same die with the crypto blocks bonded out: see\n"
-        f"# machines/{other}.machine, which adds the HASH unit and SAES."
+        f"# machines/{other}.machine, which adds the HASH unit, SAES and PKA."
     )
     return f"""# {name} — an {p['title']}.
 #
@@ -355,6 +355,8 @@ def body(name, p):
         w("  # SAES (RM0456 §50): its RHUK, and so its DHUK, from `seed`; its boot")
         w("  # hardware key from TAMP_BKP0R..BKP7R over the dedicated bus.")
         w("  object saes \"st.saes\" { seed = seed, tamp = tamp }")
+        w("  # PKA (RM0456 §53): RSA/DH and prime-field ECC on its 5 KiB RAM.")
+        w("  object pka \"st.pka\" { }")
     w("  # GPDMA1: sixteen channels, a beat per HCLK cycle, mastering the same")
     w("  # bus as the core.")
     w(f"  object gpdma1 \"st.gpdma\" {{ clock = hclk, space = mem, tzen = {'true' if tz else 'false'} }}")
@@ -374,7 +376,7 @@ def body(name, p):
         w("")
         w("  # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each")
         w("  # link names the object behind the gate region of the same name.")
-        g1 = sorted(GTZC1_GATED - (set() if p["hash"] else {"hash"}))
+        g1 = sorted(GTZC1_GATED - (set() if p["hash"] else {"hash", "saes", "pka"}))
         w("  object gtzc1 \"st.gtzc\" {")
         w("    variant = \"u5-gtzc1\", tzen = true")
         line = "   "
@@ -454,6 +456,7 @@ def body(name, p):
     if p["hash"]:
         maps.append(("ahb2-base + 0xa0400", "0x330", "hash"))
         maps.append(("ahb2-base + 0xa0c00", "0x400", "saes"))
+        maps.append(("ahb2-base + 0xa2000", "0x2000", "pka"))
     maps.append(("ahb2-base + 0x20000", "256K", "otgfs"))
     maps.append(("ahb2-base + 0xb0400", "0x120", "fmc"))
     maps += [
@@ -546,6 +549,7 @@ def body(name, p):
     if p["hash"]:
         irqs.append(("hash.irq", 96, "HASH"))
         irqs.append(("saes.irq", 28, "SAES"))
+        irqs.append(("pka.irq", 97, "PKA"))
     if tz:
         irqs.append(("eflash.irq-s", 7, "FLASH_S"))
         irqs.append(("gtzcirq.out", 8, "GTZC"))
@@ -619,6 +623,7 @@ def body(name, p):
     if p["hash"]:
         gates.append(("ahb2", 17, "hash"))
         gates.append(("ahb2", 20, "saes"))
+        gates.append(("ahb2", 19, "pka"))
     gates.append(("ahb2", 14, "otgfs"))
     gates.append(("ahb2", 18, "rng"))
     gates += [("apb1", i, f"tim{i + 2}") for i in range(6)]

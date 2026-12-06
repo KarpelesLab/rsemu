@@ -152,6 +152,7 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
 | RNG | `st.rng`, `variant = "u5"` | the `CONDRST` handshake; numbers from the board's `seed` |
 | HASH (U585 only) | `st.hash`, `variant = "u5"` | SHA-1/224/256, MD5, HMAC; `ALGO` at bits 18:17, which is *not* the `v2` layout; its DMA request on GPDMA1 request 89 |
 | SAES (U585 only) | `st.saes` | at `0x420C0C00`, `SAES_IRQn` = 28, `RCC_AHB2ENR1.SAESEN` (bit 20): AES-128/256 ECB and CBC with Mode 2's key preparation, the `DATATYPE` swaps, `RDERR`/`WRERR`, `IPRST`; keys from the registers (in order, or `KEIF`), the DHUK, the BHK in TAMP's `BKP0R`–`BKP7R`, their XOR or the test key, with `KEYPROT` and the hardware keys' security-context check; wrapped and shared keys unwrapped into the key registers; erased by a confirmed tamper. The RHUK comes from the board's `seed` and the DHUK is this model's derivation of it (ST publishes neither). GPDMA1 requests 103/104; behind GTZC1 (`SECCFGR3` bit 15) on `stm32u585-tz` |
+| PKA (U585 only) | `st.pka` | at `0x420C2000`, `PKA_IRQn` = 97, `RCC_AHB2ENR1.PKAEN` (bit 19): every operation of RM0456 §53.4 on its operand layout in the 5336-byte PKA RAM — Montgomery parameter and multiplication, modular exponentiation (normal, fast, protected), RSA CRT, the modular and arithmetic operations, and over any short Weierstrass prime curve up to 640 bits point check, scalar multiplication, ECDSA sign and verify, complete addition, the double base ladder and projective to affine. `OPERRF`/`ADDRERRF`/`PROCENDF` and their interrupts; an operation completes inside the write that starts it, so `BUSY` is never seen. The protected operations clear the RAM but for their outputs; the internal tamper to TAMP is not raised. Behind GTZC1 (`SECCFGR3` bit 14) on `stm32u585-tz` |
 | TAMP | `st.tamp` | at `0x46007C00`, `TAMP_IRQn` = 4, clocked by `RCC_APB3ENR.RTCAPBEN`, write-protected by `PWR_DBPR.DBP`, reset by `RCC_BDCR.BDRST` and nothing else: thirty-two backup registers that survive a system reset, with the TrustZone zones (`BKPRWSEC`/`BKPWSEC`), `TAMPSEC`/`TAMPPRIV`, `CNT1SEC`/`CNT1PRIV` on `stm32u585-tz`; eight tamper inputs (`TAMP_IN1` wired from PC13) in edge or level detection, confirmed (erase) or potential (block) mode, `TAMPxMSK`, `BKERASE`, `BKBLOCK`; the monotonic counter and its overflow as `ITAMP8`; `BHKLOCK` and the boot hardware key's bus to SAES. Active tamper mode and the other internal tampers' sources are storage |
 | DBGMCU | `st.dbgmcu`, `variant = "u5"` | at `0xE0044000`, `DEV_ID = 0x482`; the watchdog freeze bits are wired |
 | Device signature | `st.devinfo` | `FLASH_SIZE`, the UID (seeded) and the package word at `0x0BFA0500` |
@@ -207,6 +208,12 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
   (`tests/fixtures/stm32u5/saes.S`). The unit tests carry FIPS 197 C.3,
   SP 800-38A CBC, the DHUK's contexts, a wrap/unwrap round trip and the BHK
   from TAMP.
+- `tests/stm32u5_pka.rs` — always runs, on the two U585 boards: firmware
+  checks P-256's generator is on the curve, doubles it with the scalar
+  multiplication and computes 65^17 mod 3233, polling `PROCENDF`
+  (`tests/fixtures/stm32u5/pka.S`). The unit tests carry RFC 6979's P-256
+  signature both ways, RSA by plain, protected and CRT exponentiation, and
+  the ECC point operations against the generator's multiples.
 - `tests/stm32u5_hal.rs` — **ST's own HAL**, built by
   `scripts/fetch-testdata.sh stm32u5-hal` from pinned commits with
   `arm-none-eabi-gcc` and our app in `tests/fixtures/stm32u5-hal/`. It runs
@@ -240,7 +247,7 @@ again while its own handler ran.
   and `st.rtc` is the F4/L4 one; unmapped rather than wrong. TAMP is placed.
 - **SYSCFG**, the ADCs, DACs, comparators, op-amps, OCTOSPI,
   SDMMC, FDCAN, UCPD, SAI, MDF/ADF, DCMI, CORDIC, FMAC,
-  LPTIMs, TSC, RAMCFG, and on the U585 AES/PKA/OTFDEC. Several have
+  LPTIMs, TSC, RAMCFG, and on the U585 AES/OTFDEC. Several have
   models in the tree for other families (`stm32.octospi`, `stm32.sdmmc`);
   placing them needs their U5 deltas checked first.
   An access to any of these addresses is a BusFault.

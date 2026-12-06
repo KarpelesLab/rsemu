@@ -6,7 +6,7 @@
 # 1 MiB banks, 768 KiB of SRAM in four blocks plus 2 KiB of backup SRAM, in
 # the LQFP144 package used on ST's NUCLEO-U575ZI-Q.
 # The U585 is the same die with the crypto blocks bonded out: see
-# machines/stm32u585.machine, which adds the HASH unit and SAES.
+# machines/stm32u585.machine, which adds the HASH unit, SAES and PKA.
 #
 # Generated, with its sibling, by scripts/gen-stm32u5-machines.py: the two
 # parts differ only in their crypto blocks, so both files come from one
