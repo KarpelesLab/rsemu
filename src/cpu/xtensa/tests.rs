@@ -1490,10 +1490,11 @@ fn the_s3_has_coprocessor_3_and_not_the_esp32s_double_precision_registers() {
     r.program(|a| a.rur(2, 234));
     r.steps(1);
     assert_eq!(r.cpu.sr(EXCCAUSE), Some(cause::ILLEGAL));
-    // The ESP32 has them.
+    // The ESP32 has them, and they are not coprocessor 0's: they work with
+    // CPENABLE clear, which is how ESP-IDF's context switch saves them.
     let r = Rig::esp32();
     r.normal_ps();
-    r.cpu.set_sr(CPENABLE, 1);
+    r.cpu.set_sr(CPENABLE, 0);
     r.program(|a| {
         a.movi(2, 77);
         a.wur(2, 234);

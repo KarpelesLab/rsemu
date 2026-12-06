@@ -1819,7 +1819,12 @@ impl<'a> Exec<'a> {
                 if n >= 234 && !o.dfp_regs {
                     return Err(Trap::cause(cause::ILLEGAL));
                 }
-                if self.st.cpenable & 1 == 0 {
+                // FCR and FSR are coprocessor 0's; F64R_LO/HI and F64S are
+                // not: the ESP32's TIE description lists them with the
+                // non-coprocessor state (`XCHAL_NCP_SA_LIST` in its
+                // `tie.h`), which ESP-IDF saves and restores on every
+                // context switch with CPENABLE clear.
+                if n < 234 && self.st.cpenable & 1 == 0 {
                     return Err(Trap::cause(cause::COPROCESSOR0_DISABLED));
                 }
                 Ok(match n {
@@ -1841,7 +1846,8 @@ impl<'a> Exec<'a> {
                 if n >= 234 && !o.dfp_regs {
                     return Err(Trap::cause(cause::ILLEGAL));
                 }
-                if self.st.cpenable & 1 == 0 {
+                // As in `read_ur`: only FCR and FSR are coprocessor 0's.
+                if n < 234 && self.st.cpenable & 1 == 0 {
                     return Err(Trap::cause(cause::COPROCESSOR0_DISABLED));
                 }
                 match n {
