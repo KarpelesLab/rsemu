@@ -1665,9 +1665,10 @@ fn a_v3_snapshot_upgrades_to_v4_and_keeps_its_variants_rule() {
         shape.add_device("dwc2", CLASS_NAME).unwrap();
         let mut w = StateWriter::new(shape);
         // A version 3 build wrote everything but the four-byte status flag
-        // and, after it, version 5's direct-access RAM: its length word and
-        // the fixture's words.
-        let ram = 8 + 4 * g.controller.core().params().fifo_words as usize;
+        // and, after it, version 5's direct-access RAM — its length word and
+        // the fixture's words — and version 6's empty sequence of device-DMA
+        // addresses.
+        let ram = 8 + 4 * g.controller.core().params().fifo_words as usize + 8;
         w.raw_chunk("dwc2", CLASS_NAME, 3, &body[..body.len() - 4 - ram])
             .unwrap();
         let v3 = w.to_vec().unwrap();
@@ -2173,4 +2174,558 @@ fn a_u5_snapshot_round_trips_its_glpmcfg() {
     restore(&restored, &bytes);
     assert_eq!(snapshot(&restored), bytes, "the state hash");
     assert_eq!(restored.read(GLPMCFG), 0x1000_0001);
+}
+
+// ---------------------------------------------------------------------------
+// Buffer DMA in device mode (`variant = "esp32s3"` and `"h7"`)
+// ---------------------------------------------------------------------------
+
+use crate::core::space::{AddressSpace, RamStore, Region, RequesterId};
+
+/// Where the DMA fixtures' RAM starts, and how big it is.
+const DMA_RAM: u64 = 0x3fc8_0000;
+const DMA_RAM_SIZE: u64 = 0x1_0000;
+/// Where the firmware keeps its setup packet, its `IN` reply and its `OUT`
+/// buffer — three word-aligned buffers in that RAM.
+const SETUP_BUF: u32 = DMA_RAM as u32 + 0x100;
+const IN_BUF: u32 = DMA_RAM as u32 + 0x200;
+const OUT_BUF: u32 = DMA_RAM as u32 + 0x400;
+/// `GAHBCFG` as ESP-IDF's TinyUSB writes it, `DMAEN | HBSTLEN = 3`, with the
+/// global interrupt enable.
+const AHBCFG_TINYUSB: u32 = 0x26 | AHBCFG_GINTMSK;
+
+/// A device-mode core of some variant and the RAM its bus master reaches —
+/// kept alive here, because the core holds its space weakly.
+struct DmaGadget {
+    g: Fixture,
+    space: Arc<AddressSpace>,
+}
+
+/// An ESP32-S3's core, with RAM for its bus master when `with_space`.
+fn s3_dma(with_space: bool) -> DmaGadget {
+    dma_gadget(Variant::Esp32s3, with_space)
+}
+
+fn dma_gadget(variant: Variant, with_space: bool) -> DmaGadget {
+    let bus = Arc::new(UsbBus::new(1));
+    let controller = Dwc2Controller::with_variant(
+        Arc::clone(&bus),
+        Params {
+            channels: 8,
+            endpoints: 7,
+            fifo_words: 256,
+            phy_ticks: 1,
+            max_speed: Speed::Full,
+            cid: 0,
+        },
+        ROOT_PORT,
+        variant,
+    );
+    let space = AddressSpace::new("sram", 32);
+    space
+        .topology()
+        .map(
+            Region::ram("ram", Arc::new(RamStore::new(DMA_RAM_SIZE))),
+            DMA_RAM,
+        )
+        .expect("the map fits");
+    let space = Arc::new(space);
+    if with_space {
+        controller.core().dma.attach(&space, RequesterId(3));
+    }
+    let region = controller.region("").expect("the register block");
+    let ops = match region.kind() {
+        RegionKind::Io(ops) => Arc::clone(ops),
+        other => panic!("expected an io region, got {other:?}"),
+    };
+    DmaGadget {
+        g: Fixture {
+            controller,
+            bus,
+            ops,
+        },
+        space,
+    }
+}
+
+/// Where endpoint `endpoint`'s `DIEPDMAn` is.
+fn diepdma(endpoint: u64) -> u64 {
+    diep(endpoint) + 0x14
+}
+/// Where its `DOEPDMAn` is.
+fn doepdma(endpoint: u64) -> u64 {
+    doep(endpoint) + 0x14
+}
+
+impl DmaGadget {
+    fn poke(&self, addr: u32, bytes: &[u8]) {
+        self.space
+            .write_bytes(u64::from(addr), bytes, MemAttrs::DEBUG)
+            .expect("RAM");
+    }
+
+    fn peek(&self, addr: u32, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        self.space
+            .read_bytes(u64::from(addr), &mut out, MemAttrs::DEBUG)
+            .expect("RAM");
+        out
+    }
+
+    /// The slave-mode bring-up, then `GAHBCFG` as TinyUSB writes it, the
+    /// host's port reset, and every endpoint interrupt unmasked.
+    fn bring_up(&self) {
+        self.g.bring_up();
+        self.g.write(GAHBCFG, AHBCFG_TINYUSB);
+        self.g.plug_in();
+        self.g.write(DIEPMSK, 0xff);
+        self.g.write(DOEPMSK, 0xff);
+        self.g.write(DAINTMSK, 0xffff_ffff);
+    }
+
+    /// Arm endpoint zero's `OUT` side for setup packets into [`SETUP_BUF`],
+    /// as a buffer-DMA driver does at every `ENUMDNE` and after every `STUP`:
+    /// `STUPCNT = 3`, one packet of up to three setups, the address, enable.
+    fn arm_setup(&self) {
+        self.g.write(doep(0) + 0x10, (3 << 29) | (1 << 19) | 24);
+        self.g.write(doepdma(0), SETUP_BUF);
+        self.g.write(doep(0), EPCTL_EPENA | EPCTL_CNAK);
+    }
+
+    /// Arm endpoint zero's `IN` side to send `bytes` out of [`IN_BUF`].
+    fn arm_ep0_in(&self, bytes: &[u8]) {
+        self.poke(IN_BUF, bytes);
+        self.g.write(diep(0) + 0x10, (1 << 19) | bytes.len() as u32);
+        self.g.write(diepdma(0), IN_BUF);
+        self.g.write(diep(0), EPCTL_EPENA | EPCTL_CNAK);
+    }
+}
+
+/// The eight bytes of [`host::get_descriptor`]`(1, 0, 18)` on the wire.
+const GET_DEVICE_DESCRIPTOR: [u8; 8] = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00];
+
+#[test]
+fn an_s3_stores_dmaen_and_its_endpoint_dma_registers() {
+    let d = s3_dma(true);
+    d.g.write(GAHBCFG, 0x26);
+    assert_eq!(
+        d.g.read(GAHBCFG),
+        0x26,
+        "DMAEN and HBSTLEN, as TinyUSB wrote them"
+    );
+    d.g.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
+    d.g.write(diepdma(6), 0xdead_beef);
+    d.g.write(doepdma(3), 0x3fc8_1233);
+    assert_eq!(d.g.read(diepdma(6)), 0xdead_beef, "all 32 bits are rw");
+    assert_eq!(d.g.read(doepdma(3)), 0x3fc8_1233);
+    // An F4's OTG_FS has neither register, and still drops DMAEN.
+    let f4 = gadget();
+    f4.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
+    f4.write(diepdma(1), 0x1234);
+    f4.write(doepdma(1), 0x1234);
+    assert_eq!(f4.read(diepdma(1)), 0);
+    assert_eq!(f4.read(doepdma(1)), 0);
+    f4.write(GAHBCFG, AHBCFG_DMAEN);
+    assert_eq!(f4.read(GAHBCFG), 0);
+}
+
+#[test]
+fn a_setup_packet_lands_in_memory_at_doepdma0_and_raises_stup() {
+    let d = s3_dma(true);
+    d.bring_up();
+    d.arm_setup();
+
+    let mut xfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    assert_eq!(
+        d.peek(SETUP_BUF, 8),
+        GET_DEVICE_DESCRIPTOR,
+        "the eight bytes the host sent, written by the bus master"
+    );
+    assert_eq!(d.g.read(doepdma(0)), SETUP_BUF + 8, "DOEPDMA0 advanced");
+    assert_ne!(d.g.read(doep(0) + 0x08) & DOEPINT_STUP, 0, "DOEPINT0.STUP");
+    assert_eq!(
+        d.g.read(doep(0)) & EPCTL_EPENA,
+        0,
+        "the core clears the control OUT endpoint's enable (RM0433 §57.15.6)"
+    );
+    // The receive FIFO was the bus master's: the application sees nothing.
+    assert_eq!(d.g.read(GINTSTS) & GINT_RXFLVL, 0, "RXFLVL stays clear");
+    assert_eq!(d.g.read(GRXSTSR), 0);
+    assert_eq!(d.g.read(GRXSTSP), 0);
+    assert_ne!(d.g.read(GINTSTS) & GINT_OEPINT, 0, "OEPINT");
+    assert_ne!(d.g.read(DAINT) & (1 << 16), 0, "DAINT's OUT endpoint 0");
+}
+
+#[test]
+fn a_setup_waits_in_the_fifo_until_endpoint_zero_is_enabled() {
+    let d = s3_dma(true);
+    d.bring_up();
+    // `STUPCNT` and the address programmed, but `EPENA` not yet set.
+    d.g.write(doep(0) + 0x10, (3 << 29) | (1 << 19) | 24);
+    d.g.write(doepdma(0), SETUP_BUF);
+
+    let setup = SetupPacket {
+        request_type: 0x40,
+        request: 0x77,
+        value: 0,
+        index: 0,
+        length: 4,
+    };
+    let mut xfer = ControlTransfer::host_to_device(setup, &[1, 2, 3, 4]);
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved,
+        "the SETUP is acknowledged whatever the endpoint says (§9.2.7)"
+    );
+    assert_eq!(d.peek(SETUP_BUF, 8), vec![0; 8], "but not yet in memory");
+    assert_eq!(d.g.read(doep(0) + 0x08) & DOEPINT_STUP, 0);
+    assert_eq!(d.g.read(GINTSTS) & GINT_RXFLVL, 0);
+
+    // The data stage cannot overtake it: endpoint zero is not armed.
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Nak
+    );
+
+    // The firmware enables endpoint zero, and the bus master moves it.
+    d.g.write(doep(0), EPCTL_EPENA | EPCTL_CNAK);
+    assert_eq!(d.peek(SETUP_BUF, 8), setup.encode().to_vec());
+    assert_ne!(d.g.read(doep(0) + 0x08) & DOEPINT_STUP, 0);
+    assert_eq!(d.g.read(doep(0)) & EPCTL_EPENA, 0);
+
+    // Then the data stage, into the OUT buffer, once the firmware arms it.
+    d.g.write(doep(0) + 0x10, (1 << 19) | 4);
+    d.g.write(doepdma(0), OUT_BUF);
+    d.g.write(doep(0), EPCTL_EPENA | EPCTL_CNAK);
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    assert_eq!(d.peek(OUT_BUF, 4), vec![1, 2, 3, 4]);
+    assert_ne!(d.g.read(doep(0) + 0x08) & DOEPINT_XFRC, 0);
+    // And the zero-length status IN.
+    d.arm_ep0_in(&[]);
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Done
+    );
+}
+
+#[test]
+fn an_out_packet_waits_behind_a_setup_the_bus_master_has_not_stored() {
+    let d = s3_dma(true);
+    d.bring_up();
+    // Endpoint 1 is armed for OUT data; endpoint zero is not armed at all.
+    d.g.write(doep(1) + 0x10, (1 << 19) | 64);
+    d.g.write(doepdma(1), OUT_BUF);
+    d.g.write(
+        doep(1),
+        64 | EPCTL_USBAEP | (2 << EPCTL_EPTYP_SHIFT) | EPCTL_EPENA | EPCTL_CNAK,
+    );
+    d.g.write(doepdma(0), SETUP_BUF);
+    let mut xfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    assert_eq!(
+        d.g.bus.write(DeviceAddress::DEFAULT, 1, &[9; 8]).status,
+        Status::Nak,
+        "the receive FIFO is still holding the SETUP"
+    );
+    d.g.write(doep(0), EPCTL_EPENA | EPCTL_CNAK);
+    assert_eq!(d.peek(SETUP_BUF, 8), GET_DEVICE_DESCRIPTOR);
+    assert_eq!(
+        d.g.bus.write(DeviceAddress::DEFAULT, 1, &[9; 8]),
+        Completion::ack(8)
+    );
+    assert_eq!(d.peek(OUT_BUF, 8), vec![9; 8]);
+}
+
+#[test]
+fn an_in_transfer_reads_its_data_from_diepdma() {
+    let d = s3_dma(true);
+    d.bring_up();
+    d.arm_setup();
+
+    let mut xfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    // Before the firmware has armed the reply, the IN NAKs, as in slave mode.
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Nak
+    );
+
+    d.arm_ep0_in(&DESCRIPTOR);
+    // A debugger's peek sees the packet and moves nothing.
+    let mut peeked = [0u8; 64];
+    let gadget = Arc::clone(d.g.controller.core().gadget());
+    assert_eq!(gadget.peek_in(0, &mut peeked), Completion::ack(18));
+    assert_eq!(&peeked[..18], &DESCRIPTOR);
+    assert_eq!(d.g.read(diepdma(0)), IN_BUF, "a peek advances nothing");
+    assert_eq!(d.g.read(diep(0) + 0x08) & DIEPINT_XFRC, 0);
+
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    assert_eq!(d.g.read(diepdma(0)), IN_BUF + 18, "DIEPDMA0 advanced");
+    assert_ne!(d.g.read(diep(0) + 0x08) & DIEPINT_XFRC, 0, "XFRC");
+    assert_eq!(d.g.read(diep(0)) & EPCTL_EPENA, 0);
+    assert_eq!(d.g.read(diep(0) + 0x10), 0, "XFRSIZ and PKTCNT ran out");
+
+    // The status stage, a zero-length OUT into memory.
+    d.g.write(doep(0) + 0x10, (1 << 19) | 64);
+    d.g.write(doepdma(0), OUT_BUF);
+    d.g.write(doep(0), EPCTL_EPENA | EPCTL_CNAK);
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Done
+    );
+    assert_eq!(xfer.data(), &DESCRIPTOR, "the bytes the host got are RAM's");
+    assert_ne!(d.g.read(doep(0) + 0x08) & DOEPINT_XFRC, 0);
+}
+
+#[test]
+fn a_multi_packet_in_transfer_walks_diepdma_a_packet_at_a_time() {
+    let d = s3_dma(true);
+    d.bring_up();
+    let data: Vec<u8> = (0..100u8).collect();
+    d.poke(IN_BUF, &data);
+    // A bulk IN endpoint 1, 64-byte packets, 100 bytes in two packets.
+    d.g.write(diep(1) + 0x10, (2 << 19) | 100);
+    d.g.write(diepdma(1), IN_BUF);
+    d.g.write(
+        diep(1),
+        64 | EPCTL_USBAEP | (2 << EPCTL_EPTYP_SHIFT) | EPCTL_EPENA | EPCTL_CNAK,
+    );
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        d.g.bus.read(DeviceAddress::DEFAULT, 1, &mut buf),
+        Completion::ack(64)
+    );
+    assert_eq!(&buf[..], &data[..64]);
+    assert_eq!(d.g.read(diepdma(1)), IN_BUF + 64);
+    assert_eq!(d.g.read(diep(1) + 0x08) & DIEPINT_XFRC, 0, "not yet");
+    assert_eq!(
+        d.g.bus.read(DeviceAddress::DEFAULT, 1, &mut buf),
+        Completion::ack(36)
+    );
+    assert_eq!(&buf[..36], &data[64..]);
+    assert_eq!(d.g.read(diepdma(1)), IN_BUF + 100);
+    assert_ne!(d.g.read(diep(1) + 0x08) & DIEPINT_XFRC, 0);
+    assert_eq!(
+        d.g.bus.read(DeviceAddress::DEFAULT, 1, &mut buf).status,
+        Status::Nak,
+        "and the endpoint is done"
+    );
+}
+
+#[test]
+fn an_out_transfer_is_written_to_doepdma() {
+    let d = s3_dma(true);
+    d.bring_up();
+    // A bulk OUT endpoint 2, 64-byte packets, room for 128 bytes.
+    d.g.write(doep(2) + 0x10, (2 << 19) | 128);
+    d.g.write(doepdma(2), OUT_BUF);
+    d.g.write(
+        doep(2),
+        64 | EPCTL_USBAEP | (2 << EPCTL_EPTYP_SHIFT) | EPCTL_EPENA | EPCTL_CNAK,
+    );
+    let first: Vec<u8> = (0..64u8).collect();
+    let second: Vec<u8> = (100..120u8).collect();
+    assert_eq!(
+        d.g.bus.write(DeviceAddress::DEFAULT, 2, &first),
+        Completion::ack(64)
+    );
+    assert_eq!(d.g.read(doepdma(2)), OUT_BUF + 64);
+    assert_eq!(d.g.read(doep(2) + 0x08) & DOEPINT_XFRC, 0, "not yet");
+    assert_eq!(d.g.read(GINTSTS) & GINT_RXFLVL, 0, "nothing for the CPU");
+    assert_eq!(
+        d.g.bus.write(DeviceAddress::DEFAULT, 2, &second),
+        Completion::ack(20)
+    );
+    assert_eq!(d.peek(OUT_BUF, 64), first);
+    assert_eq!(d.peek(OUT_BUF + 64, 20), second);
+    assert_eq!(
+        d.peek(OUT_BUF + 84, 4),
+        vec![0; 4],
+        "nothing past the packet"
+    );
+    assert_eq!(d.g.read(doepdma(2)), OUT_BUF + 84);
+    assert_ne!(
+        d.g.read(doep(2) + 0x08) & DOEPINT_XFRC,
+        0,
+        "a short packet ends the transfer"
+    );
+    assert_eq!(d.g.read(doep(2)) & EPCTL_EPENA, 0);
+    let tsiz = d.g.read(doep(2) + 0x10);
+    assert_eq!(tsiz & 0x7_ffff, 128 - 84, "XFRSIZ says how much arrived");
+    assert_eq!(d.g.read(GINTSTS) & GINT_RXFLVL, 0);
+    assert_ne!(d.g.read(DAINT) & (1 << 18), 0, "DAINT's OUT endpoint 2");
+}
+
+#[test]
+fn with_dmaen_clear_an_s3_is_still_slave_mode() {
+    let d = s3_dma(true);
+    d.g.bring_up();
+    d.g.plug_in();
+    assert_eq!(d.g.read(GAHBCFG) & AHBCFG_DMAEN, 0);
+    // The DMA registers store, and are not used.
+    d.g.write(doepdma(0), SETUP_BUF);
+    d.g.write(diepdma(0), IN_BUF);
+    d.poke(IN_BUF, &[0xee; 18]);
+    d.g.arm_ep0_out();
+
+    let mut xfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    let (kind, _, bytes) = d.g.pop().expect("the setup packet, in the FIFO");
+    assert_eq!(kind, PKTSTS_SETUP_DATA);
+    assert_eq!(bytes, GET_DEVICE_DESCRIPTOR);
+    assert_eq!(d.peek(SETUP_BUF, 8), vec![0; 8], "memory untouched");
+    assert_eq!(d.g.read(doepdma(0)), SETUP_BUF, "and DOEPDMA0 with it");
+    while d.g.pop().is_some() {}
+
+    d.g.arm_ep0_in(&DESCRIPTOR);
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    d.g.arm_ep0_out();
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Done
+    );
+    assert_eq!(xfer.data(), &DESCRIPTOR, "from the FIFO, not from IN_BUF");
+    assert_eq!(d.g.read(diepdma(0)), IN_BUF);
+}
+
+#[test]
+fn a_bus_master_with_nowhere_to_go_raises_ahberr() {
+    let d = s3_dma(false);
+    d.bring_up();
+    d.arm_setup();
+    let mut xfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    assert_ne!(
+        d.g.read(doep(0) + 0x08) & DOEPINT_AHBERR,
+        0,
+        "the SETUP could not be stored"
+    );
+    d.g.write(diep(0) + 0x10, (1 << 19) | 18);
+    d.g.write(diepdma(0), IN_BUF);
+    d.g.write(diep(0), EPCTL_EPENA | EPCTL_CNAK);
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Nak
+    );
+    assert_ne!(d.g.read(diep(0) + 0x08) & DIEPINT_AHBERR, 0);
+    assert_eq!(d.g.read(diep(0)) & EPCTL_EPENA, 0, "and the endpoint stops");
+    // Write-1-to-clear, like every other endpoint interrupt.
+    d.g.write(diep(0) + 0x08, DIEPINT_AHBERR);
+    assert_eq!(d.g.read(diep(0) + 0x08) & DIEPINT_AHBERR, 0);
+}
+
+#[test]
+fn a_device_dma_snapshot_round_trips_with_a_setup_still_waiting() {
+    let d = s3_dma(true);
+    d.bring_up();
+    d.g.write(doep(0) + 0x10, (3 << 29) | (1 << 19) | 24);
+    d.g.write(doepdma(0), SETUP_BUF);
+    d.g.write(diepdma(1), IN_BUF + 0x40);
+    d.g.write(doepdma(5), OUT_BUF + 0x80);
+    let mut xfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+
+    let saved = snapshot(&d.g);
+    let fresh = s3_dma(true);
+    restore(&fresh.g, &saved);
+    assert_eq!(snapshot(&fresh.g), saved, "the state hash");
+    assert_eq!(fresh.g.read(GAHBCFG), AHBCFG_TINYUSB);
+    assert_eq!(fresh.g.read(doepdma(0)), SETUP_BUF);
+    assert_eq!(fresh.g.read(diepdma(1)), IN_BUF + 0x40);
+    assert_eq!(fresh.g.read(doepdma(5)), OUT_BUF + 0x80);
+
+    // The waiting SETUP came across too, and goes where it was going.
+    fresh.g.write(doep(0), EPCTL_EPENA | EPCTL_CNAK);
+    assert_eq!(fresh.peek(SETUP_BUF, 8), GET_DEVICE_DESCRIPTOR);
+    assert_ne!(fresh.g.read(doep(0) + 0x08) & DOEPINT_STUP, 0);
+
+    // A core with no device DMA refuses a chunk that has addresses in it.
+    let f4 = gadget();
+    let reader = StateReader::new(&saved).expect("it decodes");
+    let chunk = reader
+        .load("dwc2", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .expect("the chunk is there");
+    assert!(f4.controller.load(&mut chunk.reader()).is_err());
+}
+
+#[test]
+fn an_h7_device_moves_its_data_by_dma_too() {
+    let d = dma_gadget(Variant::H7, true);
+    // The H7's way onto the bus (RM0433 §57.15.3), then buffer DMA mode.
+    d.g.write(GCCFG, CCFG_L4_PWRDWN);
+    d.g.write(GOTGCTL, OTGCTL_BVALOEN | OTGCTL_BVALOVAL);
+    d.bring_up();
+    assert_eq!(d.g.read(GAHBCFG), AHBCFG_TINYUSB);
+    d.arm_setup();
+    let mut xfer = ControlTransfer::device_to_host(host::get_descriptor(1, 0, 18));
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    assert_eq!(d.peek(SETUP_BUF, 8), GET_DEVICE_DESCRIPTOR);
+    d.arm_ep0_in(&DESCRIPTOR);
+    assert_eq!(
+        xfer.step(&d.g.bus, DeviceAddress::DEFAULT, 64),
+        Progress::Moved
+    );
+    assert_eq!(d.g.read(diepdma(0)), IN_BUF + 18);
+}
+
+#[test]
+fn a_v5_snapshot_upgrades_to_v6_with_every_device_dma_address_zero() {
+    let d = s3_dma(true);
+    d.g.write(GAHBCFG, AHBCFG_TINYUSB);
+    let v6 = snapshot(&d.g);
+    let reader = StateReader::new(&v6).unwrap();
+    let (_, _, body) = reader.load_raw("dwc2").unwrap();
+    // Version 5 ended before the sequence: its length word and 32 addresses.
+    let dma = 8 + 4 * 2 * MAX_ENDPOINTS;
+    let mut shape = MachineShape::new();
+    shape.add_device("dwc2", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    w.raw_chunk("dwc2", CLASS_NAME, 5, &body[..body.len() - dma])
+        .unwrap();
+    let v5 = w.to_vec().unwrap();
+
+    let mut steps = Migrations::new();
+    super::super::migrations(&mut steps).unwrap();
+    let reader = StateReader::new(&v5).unwrap();
+    let chunk = reader
+        .load("dwc2", CLASS_NAME, STATE_VERSION, &steps)
+        .unwrap();
+    assert!(chunk.migrated());
+    let fresh = s3_dma(true);
+    fresh.g.write(GUSBCFG, USBCFG_RESET_VALUE | USBCFG_FDMOD);
+    fresh.g.write(doepdma(0), 0x1234);
+    fresh.g.controller.load(&mut chunk.reader()).unwrap();
+    assert_eq!(fresh.g.read(GAHBCFG), AHBCFG_TINYUSB);
+    assert_eq!(snapshot(&fresh.g), v6, "every address zero, as it was");
 }

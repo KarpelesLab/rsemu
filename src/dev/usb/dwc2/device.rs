@@ -69,6 +69,71 @@
 //! `GUSBCFG.FDMOD` puts it in device mode; `SDIS` is set only by firmware.
 //! Firmware written for that silicon need not touch `SDIS` at all.
 //!
+//! # Buffer DMA: the H7's and the ESP32-S3's device half
+//!
+//! [`Variant::H7`] and [`Variant::Esp32s3`] synthesise the core with its
+//! internal DMA, and with `GAHBCFG.DMAEN` set their device half stops using the
+//! FIFO windows. Every endpoint gets a fourth register, `DIEPDMAn` at `0x914 +
+//! 0x20 * n` and `DOEPDMAn` at `0xB14 + 0x20 * n`, holding where in memory its
+//! data comes from or goes to, and the core masters the bus — the `space =` a
+//! board gives it ([`super::dma`]'s port, shared with the BCM2835's host
+//! channels) — to move it:
+//!
+//! ```text
+//!   host (elsewhere)          this core, DMAEN set                guest memory
+//!   ────────────────          ────────────────────                ────────────
+//!   SETUP  ─────────────────► RX FIFO ── DOEPCTL0.EPENA? ──────► DOEPDMA0 += 8
+//!                             DOEPINT0.STUP, EPENA cleared
+//!   IN     ─────────────────► DIEPCTLn.EPENA?  the packet ◄───── DIEPDMAn += len
+//!          ◄──── the reply    DIEPINTn.XFRC once PKTCNT is zero
+//!   OUT    ─────────────────► DOEPCTLn.EPENA?  RX FIFO ────────► DOEPDMAn += len
+//!                             DOEPINTn.XFRC once PKTCNT is zero or a packet is short
+//! ```
+//!
+//! * **`IN` data comes from `DIEPDMAn`**, a packet at a time, and the register
+//!   advances by what was sent. RM0433 §57.14.58: "This field holds the start
+//!   address in the external memory from which the data for the endpoint must
+//!   be fetched. This register is incremented on every AHB transaction." The
+//!   transmit FIFO is the bus master's here, so it always reads empty.
+//! * **`OUT` and `SETUP` data go to `DOEPDMAn`**, which advances the same way.
+//!   The S3 TRM §32.3.5.2: "When the endpoint or channel is enabled, the
+//!   internal DMA will pop the data payload from RX FIFO into the buffer".
+//!   The receive FIFO still exists — a packet still lands there first — but
+//!   it is the bus master's: `GRXSTSP` announces nothing to the application
+//!   and `GINTSTS.RXFLVL` stays clear. `DOEPINTn.XFRC` and `STUP` rise as the
+//!   bus master retires the "transfer completed" and "setup stage done"
+//!   entries, where in slave mode the application's `GRXSTSP` pop raises them.
+//! * **A `SETUP` waits for its endpoint.** RM0433 §57.15.6 (*SETUP
+//!   transactions*): "In DMA mode, the OUT endpoint must also be enabled, to
+//!   transfer the received SETUP packet data from the internal receive FIFO to
+//!   the external memory", and "If the application does not enable EP0 before
+//!   the host sends the SETUP packet, the controller acknowledges (ACKs) the
+//!   SETUP packet and stores it in the FIFO. However, it does not write to the
+//!   memory until EP0 is enabled". So a `SETUP` is acknowledged as in slave
+//!   mode, and written out when `DOEPCTLn.EPENA` is next set; then, per the
+//!   same section, "The core clears the endpoint enable bit for control OUT
+//!   endpoints". While anything is waiting in the receive FIFO an `OUT` data
+//!   packet is `NAK`ed rather than queued behind it — a full FIFO's answer, and
+//!   what makes the data stage of a control write wait for the firmware to
+//!   have seen its `SETUP`.
+//! * **A failed bus-master access raises `AHBERR`** (bit 2 of `DIEPINTn` and
+//!   `DOEPINTn`, RM0433 §57.14.56 and §57.14.62: "generated only in internal
+//!   DMA mode when there is an AHB error during an AHB read/write"). An `IN`
+//!   whose data cannot be fetched is `NAK`ed and its endpoint disabled; an
+//!   `OUT` packet that cannot be stored is lost. A board with no `space =`
+//!   gets exactly this.
+//!
+//! What stays as in slave mode: the registers, the transfer-size and
+//! packet-count bookkeeping, the interrupt tree, the address latching, and
+//! every `NAK`/`STALL` rule. `DMAEN` clear is slave mode, unchanged. The
+//! addresses advance by the bytes moved, and an `OUT` packet writes exactly
+//! its bytes — the host channels' rule ([`super::dma`]); what a 32-bit AHB
+//! master does with the tail of a short packet's last word is not something
+//! the manuals say, and a buffer sized for whole packets never sees it.
+//! **Back-to-back `SETUP` rewinding** (`B2BSTUP`, "the controller rewinds the
+//! DMA address for the endpoint … and overwrites the first SETUP packet") is
+//! not modelled: a fourth `SETUP` lands after the third.
+//!
 //! # What is deliberately not here
 //!
 //! * **Dedicated `SETUP` back-to-back handling.** `DOEPTSIZ0.STUPCNT` stores,
@@ -93,6 +158,13 @@
 //!
 //! # Sources
 //!
+//! Buffer DMA is from ST's **RM0433** Rev 9 §57 (the STM32H7's OTG_HS:
+//! §57.14.58 and §57.14.64 for `DIEPDMAx`/`DOEPDMAx`, §57.15.4 *DMA mode*,
+//! §57.15.6's SETUP-transaction sequence), the **ESP32-S3 Technical Reference
+//! Manual** v1.8 §32.3.5 (*DMA Modes and Slave Mode*), and ESP-IDF's
+//! `soc/esp32s3/register/soc/usb_reg.h` (Apache-2.0) for the S3's register
+//! offsets and bit positions.
+//!
 //! ST's **RM0090** §34.15.3 (the device-mode register map: `DCFG`, `DCTL`,
 //! `DSTS`, `DIEPMSK`/`DOEPMSK`, `DAINT`, `DIEPCTLn`/`DOEPCTLn`,
 //! `DIEPINTn`/`DOEPINTn`, `DIEPTSIZn`/`DOEPTSIZn`, `DTXFSTSn`, `DIEPTXFn`) and
@@ -116,8 +188,8 @@ use crate::core::state::{Sink, Source};
 use alloc::sync::Weak;
 
 use super::{
-    DPID_DATA0, Dwc2, PKTSTS_IN_COMPLETE, PKTSTS_IN_DATA, RXSTS_BCNT_SHIFT, RXSTS_DPID_SHIFT,
-    RXSTS_PKTSTS_SHIFT, RxPacket, State, Variant, words_of,
+    DPID_DATA0, Dwc2, GAHBCFG, PKTSTS_IN_COMPLETE, PKTSTS_IN_DATA, RXSTS_BCNT_SHIFT,
+    RXSTS_DPID_SHIFT, RXSTS_PKTSTS_SHIFT, RxPacket, State, Variant, words_of,
 };
 
 // ---------------------------------------------------------------------------
@@ -272,6 +344,9 @@ const EPCTL_WRITABLE: u32 = EPCTL_MPSIZ_MASK
 pub(super) const DIEPINT_XFRC: u32 = 1 << 0;
 /// The endpoint was disabled by software.
 const DIEPINT_EPDISD: u32 = 1 << 1;
+/// The bus master's access failed. Buffer DMA only (RM0433 §57.14.56; bit 2
+/// of ESP-IDF's `USB_DIEPINT0_REG`, `USB_D_AHBERR0`).
+pub(super) const DIEPINT_AHBERR: u32 = 1 << 2;
 /// A timeout on a control `IN`. Never raised: this fabric has no lost packets.
 const DIEPINT_TOC: u32 = 1 << 3;
 /// An `IN` token arrived when the transmit FIFO was empty.
@@ -282,8 +357,13 @@ const DIEPINT_INEPNE: u32 = 1 << 6;
 /// reaches `DAINT` through `DIEPEMPMSK` rather than `DIEPMSK`.
 const DIEPINT_TXFE: u32 = 1 << 7;
 /// Every bit `DIEPINTn` defines.
-const DIEPINT_MASK: u32 =
-    DIEPINT_XFRC | DIEPINT_EPDISD | DIEPINT_TOC | DIEPINT_ITTXFE | DIEPINT_INEPNE | DIEPINT_TXFE;
+const DIEPINT_MASK: u32 = DIEPINT_XFRC
+    | DIEPINT_EPDISD
+    | DIEPINT_AHBERR
+    | DIEPINT_TOC
+    | DIEPINT_ITTXFE
+    | DIEPINT_INEPNE
+    | DIEPINT_TXFE;
 /// The subset software clears by writing one. `TXFE` is not in it: it is
 /// derived from whether the FIFO is empty, and a write cannot make it not be.
 const DIEPINT_W1C: u32 = DIEPINT_MASK & !DIEPINT_TXFE;
@@ -294,6 +374,9 @@ const DIEPINT_W1C: u32 = DIEPINT_MASK & !DIEPINT_TXFE;
 pub(super) const DOEPINT_XFRC: u32 = 1 << 0;
 /// The endpoint was disabled by software.
 const DOEPINT_EPDISD: u32 = 1 << 1;
+/// The bus master's access failed. Buffer DMA only (RM0433 §57.14.62; bit 2
+/// of ESP-IDF's `USB_DOEPINT0_REG`, `USB_AHBERR0`).
+pub(super) const DOEPINT_AHBERR: u32 = 1 << 2;
 /// A `SETUP` transaction completed. **The interrupt enumeration turns on.**
 pub(super) const DOEPINT_STUP: u32 = 1 << 3;
 /// An `OUT` token arrived while the endpoint was disabled.
@@ -302,8 +385,12 @@ const DOEPINT_OTEPDIS: u32 = 1 << 4;
 /// docs.
 const DOEPINT_B2BSTUP: u32 = 1 << 6;
 /// Every bit `DOEPINTn` defines, all of them write-1-to-clear.
-const DOEPINT_MASK: u32 =
-    DOEPINT_XFRC | DOEPINT_EPDISD | DOEPINT_STUP | DOEPINT_OTEPDIS | DOEPINT_B2BSTUP;
+const DOEPINT_MASK: u32 = DOEPINT_XFRC
+    | DOEPINT_EPDISD
+    | DOEPINT_AHBERR
+    | DOEPINT_STUP
+    | DOEPINT_OTEPDIS
+    | DOEPINT_B2BSTUP;
 
 // -- DIEPTSIZn / DOEPTSIZn --------------------------------------------------
 
@@ -368,6 +455,9 @@ pub(super) struct InEndpoint {
     ctl: u32,
     int: u32,
     tsiz: u32,
+    /// `DIEPDMAn`: where buffer DMA fetches this endpoint's next byte from.
+    /// Advanced as the data moves.
+    dma: u32,
     /// Staged, not yet transmitted. A queue for the same reason a host
     /// channel's is: the guest fills it a word at a time and the bus drains it
     /// a packet at a time.
@@ -382,6 +472,9 @@ pub(super) struct OutEndpoint {
     ctl: u32,
     int: u32,
     tsiz: u32,
+    /// `DOEPDMAn`: where buffer DMA stores this endpoint's next byte.
+    /// Advanced as the data moves.
+    dma: u32,
 }
 
 /// Everything the device half of the core holds.
@@ -616,6 +709,8 @@ pub(super) fn read(core: &Dwc2, state: &State, offset: u64) -> u32 {
             0x00 => in_ctl(index, ep.ctl),
             0x08 => in_int(ep),
             0x10 => ep.tsiz,
+            // `DIEPDMAn`, on a core with device buffer DMA.
+            0x14 if core.variant().has_device_dma() => ep.dma,
             // `DTXFSTSn`: how many words of this endpoint's transmit FIFO are
             // free. The guest polls it before pushing a packet.
             0x18 => tx_free(core, state, index),
@@ -633,6 +728,8 @@ pub(super) fn read(core: &Dwc2, state: &State, offset: u64) -> u32 {
             0x00 => out_ctl(index, ep.ctl, dev.din[0].ctl),
             0x08 => ep.int & DOEPINT_MASK,
             0x10 => ep.tsiz,
+            // `DOEPDMAn`, likewise.
+            0x14 if core.variant().has_device_dma() => ep.dma,
             _ => 0,
         };
     }
@@ -668,7 +765,7 @@ pub(super) fn write(core: &Dwc2, state: &mut State, offset: u64, value: u32) -> 
         let index = ((offset - DIEP_BASE) / EP_STRIDE) as usize;
         if index < endpoints {
             let register = (offset - DIEP_BASE) % EP_STRIDE;
-            write_in_endpoint(state, index, register, value);
+            write_in_endpoint(core, state, index, register, value);
         }
         return false;
     }
@@ -677,7 +774,7 @@ pub(super) fn write(core: &Dwc2, state: &mut State, offset: u64, value: u32) -> 
         let index = ((offset - DOEP_BASE) / EP_STRIDE) as usize;
         if index < endpoints {
             let register = (offset - DOEP_BASE) % EP_STRIDE;
-            write_out_endpoint(state, index, register, value);
+            write_out_endpoint(core, state, index, register, value);
         }
         return false;
     }
@@ -781,7 +878,7 @@ fn in_int(ep: &InEndpoint) -> u32 {
     value
 }
 
-fn write_in_endpoint(state: &mut State, index: usize, register: u64, value: u32) {
+fn write_in_endpoint(core: &Dwc2, state: &mut State, index: usize, register: u64, value: u32) {
     let ep = &mut state.dev.din[index];
     match register {
         0x00 => {
@@ -809,11 +906,14 @@ fn write_in_endpoint(state: &mut State, index: usize, register: u64, value: u32)
         }
         0x08 => ep.int &= !(value & DIEPINT_W1C),
         0x10 => ep.tsiz = value,
+        // All 32 bits: "DMAADDR[31:0]", every one `rw` (RM0433 §57.14.58),
+        // and `USB_D_DMAADDR0`'s "bitpos: [32:0]" in ESP-IDF's `usb_reg.h`.
+        0x14 if core.variant().has_device_dma() => ep.dma = value,
         _ => {}
     }
 }
 
-fn write_out_endpoint(state: &mut State, index: usize, register: u64, value: u32) {
+fn write_out_endpoint(core: &Dwc2, state: &mut State, index: usize, register: u64, value: u32) {
     let ep = &mut state.dev.dout[index];
     match register {
         0x00 => {
@@ -835,6 +935,8 @@ fn write_out_endpoint(state: &mut State, index: usize, register: u64, value: u32
         }
         0x08 => ep.int &= !(value & DOEPINT_MASK),
         0x10 => ep.tsiz = value,
+        // All 32 bits, as `DIEPDMAn` (RM0433 §57.14.64).
+        0x14 if core.variant().has_device_dma() => ep.dma = value,
         _ => {}
     }
 }
@@ -1183,6 +1285,7 @@ impl UsbDevice for Dwc2Gadget {
             let mut state = core.state.lock();
             accept_setup(&core, &mut state, endpoint, packet)
         };
+        drain(&core);
         core.refresh_irq();
         status
     }
@@ -1194,10 +1297,7 @@ impl UsbDevice for Dwc2Gadget {
         if !core.clock_gate().live() {
             return Completion::absent();
         }
-        let completion = {
-            let mut state = core.state.lock();
-            answer_in(&core, &mut state, endpoint, dst, true)
-        };
+        let completion = answer_in_any(&core, endpoint, dst, true);
         core.refresh_irq();
         completion
     }
@@ -1213,6 +1313,7 @@ impl UsbDevice for Dwc2Gadget {
             let mut state = core.state.lock();
             accept_out(&core, &mut state, endpoint, src)
         };
+        drain(&core);
         core.refresh_irq();
         completion
     }
@@ -1226,8 +1327,7 @@ impl UsbDevice for Dwc2Gadget {
         if !core.clock_gate().live() {
             return Completion::absent();
         }
-        let mut state = core.state.lock();
-        answer_in(&core, &mut state, endpoint, dst, false)
+        answer_in_any(&core, endpoint, dst, false)
     }
 }
 
@@ -1304,78 +1404,89 @@ fn accept_setup(core: &Dwc2, state: &mut State, endpoint: u8, packet: SetupPacke
     Status::Ack
 }
 
-/// An `IN` transaction arrived: the host wants bytes.
-///
-/// `commit` is false for the debug path, which must answer identically and
-/// change nothing.
-fn answer_in(
-    core: &Dwc2,
-    state: &mut State,
-    endpoint: u8,
-    dst: &mut [u8],
-    commit: bool,
-) -> Completion {
+/// An `IN` endpoint ready to send one packet: what [`check_in`] found.
+struct InReady {
+    index: usize,
+    /// The packet's length: the endpoint's packet size, or what is left.
+    want: usize,
+    /// `XFRSIZ` before this packet.
+    remaining: u32,
+    /// `PKTCNT` before this packet.
+    packets: u32,
+}
+
+/// Whether endpoint `endpoint` will send a packet for an `IN` token, and how
+/// long; `Err` is the handshake it answers with instead. Changes nothing.
+fn check_in(core: &Dwc2, state: &State, endpoint: u8) -> core::result::Result<InReady, Completion> {
     if !soft_connected(core, state) {
-        return Completion::absent();
+        return Err(Completion::absent());
     }
     let index = usize::from(endpoint & 0x0f);
     if index >= usize::from(core.params().endpoints) {
-        return Completion::stall();
+        return Err(Completion::stall());
     }
     let global_nak = state.dev.dctl & DCTL_GINSTS != 0;
-    let (ctl, tsiz, staged) = {
+    let (ctl, tsiz) = {
         let ep = &state.dev.din[index];
-        (ep.ctl, ep.tsiz, ep.tx.len())
+        (ep.ctl, ep.tsiz)
     };
     if ctl & EPCTL_STALL != 0 {
-        return Completion::stall();
+        return Err(Completion::stall());
     }
     if global_nak || ctl & EPCTL_NAKSTS != 0 || ctl & EPCTL_EPENA == 0 {
-        return Completion::nak();
+        return Err(Completion::nak());
     }
     let packets = pktcnt(index, tsiz);
     if packets == 0 {
-        return Completion::nak();
+        return Err(Completion::nak());
     }
-
     let mps = packet_size(index, ctl);
     let remaining = xfrsiz(index, tsiz);
-    let want = mps.min(remaining) as usize;
-    if staged < want {
-        // The guest has not finished pushing this packet. RM0090 has a name for
-        // a token that arrives in that state, and this is it.
-        if commit {
-            state.dev.din[index].int |= DIEPINT_ITTXFE;
-        }
-        return Completion::nak();
-    }
-    if want > dst.len() {
-        // The host reserved less than this endpoint wants to send. On the wire
-        // that is a device sending more than the host will take (USB 2.0
-        // §8.7.4), and the fabric has the handshake for it.
-        return Completion {
-            status: Status::Babble,
-            len: 0,
-        };
-    }
+    Ok(InReady {
+        index,
+        want: mps.min(remaining) as usize,
+        remaining,
+        packets,
+    })
+}
 
-    let data: Vec<u8> = state.dev.din[index].tx.iter().copied().take(want).collect();
-    dst[..want].copy_from_slice(&data);
-    if !commit {
-        return Completion::ack(want as u64);
+/// The answer to a host that reserved less than the endpoint wants to send.
+/// On the wire that is a device sending more than the host will take (USB
+/// 2.0 §8.7.4), and the fabric has the handshake for it.
+fn babble() -> Completion {
+    Completion {
+        status: Status::Babble,
+        len: 0,
     }
+}
 
+/// Retire the packet [`check_in`] found: the counts, `EPENA` and `XFRC` at
+/// the end of the transfer, and the address latch on endpoint zero. `DMA`
+/// says where the bytes came from — the endpoint's FIFO, whose words go with
+/// them, or `DIEPDMAn`, which advances.
+fn commit_in(state: &mut State, ready: &InReady, dma: bool) {
+    let InReady {
+        index,
+        want,
+        remaining,
+        packets,
+    } = *ready;
     let ep = &mut state.dev.din[index];
-    // A packet leaves the FIFO in whole words. The FIFO is written in "32-bit
-    // words" through its push register (RM0351 §47.4.3) and a driver pushes
-    // each packet rounded up — ST's `USB_WritePacket` writes `(len + 3) / 4`
-    // of them — so the bytes that pad a packet's last word go with it. Left
-    // behind, they would be the first bytes of the next packet: an 18-byte
-    // device descriptor would put two stray bytes in front of whatever the
-    // endpoint sends next, and `TXFE` would never report the FIFO empty.
-    let taken = (words_of(want) as usize * 4).min(ep.tx.len());
-    for _ in 0..taken {
-        ep.tx.pop_front();
+    if dma {
+        ep.dma = ep.dma.wrapping_add(want as u32);
+    } else {
+        // A packet leaves the FIFO in whole words. The FIFO is written in
+        // "32-bit words" through its push register (RM0351 §47.4.3) and a
+        // driver pushes each packet rounded up — ST's `USB_WritePacket`
+        // writes `(len + 3) / 4` of them — so the bytes that pad a packet's
+        // last word go with it. Left behind, they would be the first bytes of
+        // the next packet: an 18-byte device descriptor would put two stray
+        // bytes in front of whatever the endpoint sends next, and `TXFE`
+        // would never report the FIFO empty.
+        let taken = (words_of(want) as usize * 4).min(ep.tx.len());
+        for _ in 0..taken {
+            ep.tx.pop_front();
+        }
     }
     let left = remaining.saturating_sub(want as u32);
     let packets = packets.saturating_sub(1);
@@ -1390,6 +1501,87 @@ fn answer_in(
             state.dev.latch_address();
             state.dev.status_due = false;
         }
+    }
+}
+
+/// An `IN` transaction arrived, in whichever mode the core is in.
+///
+/// `commit` is false for the debug path, which must answer identically and
+/// change nothing.
+fn answer_in_any(core: &Dwc2, endpoint: u8, dst: &mut [u8], commit: bool) -> Completion {
+    let (ready, addr) = {
+        let mut state = core.state.lock();
+        if !core.device_dma(&state) {
+            return answer_in(core, &mut state, endpoint, dst, commit);
+        }
+        let ready = match check_in(core, &state, endpoint) {
+            Ok(ready) => ready,
+            Err(completion) => return completion,
+        };
+        if ready.want > dst.len() {
+            return babble();
+        }
+        let addr = state.dev.din[ready.index].dma;
+        (ready, addr)
+    };
+    // The fetch is made with no register lock held, as every bus-master
+    // access of this core is ([`super::dma`]'s lock order). A debug peek
+    // reads as a debugger does.
+    if !core.dma.read_as(addr, &mut dst[..ready.want], !commit) {
+        if commit {
+            let mut state = core.state.lock();
+            let ep = &mut state.dev.din[ready.index];
+            ep.int |= DIEPINT_AHBERR;
+            ep.ctl &= !EPCTL_EPENA;
+        }
+        return Completion::nak();
+    }
+    if commit {
+        let mut state = core.state.lock();
+        commit_in(&mut state, &ready, true);
+    }
+    Completion::ack(ready.want as u64)
+}
+
+/// An `IN` transaction arrived in slave mode: the host wants bytes, and they
+/// come out of the endpoint's transmit FIFO.
+///
+/// `commit` is false for the debug path, which must answer identically and
+/// change nothing.
+fn answer_in(
+    core: &Dwc2,
+    state: &mut State,
+    endpoint: u8,
+    dst: &mut [u8],
+    commit: bool,
+) -> Completion {
+    let ready = match check_in(core, state, endpoint) {
+        Ok(ready) => ready,
+        Err(completion) => return completion,
+    };
+    let want = ready.want;
+    let staged = state.dev.din[ready.index].tx.len();
+    if staged < want {
+        // The guest has not finished pushing this packet. RM0090 has a name for
+        // a token that arrives in that state, and this is it.
+        if commit {
+            state.dev.din[ready.index].int |= DIEPINT_ITTXFE;
+        }
+        return Completion::nak();
+    }
+    if want > dst.len() {
+        return babble();
+    }
+
+    let data: Vec<u8> = state.dev.din[ready.index]
+        .tx
+        .iter()
+        .copied()
+        .take(want)
+        .collect();
+    dst[..want].copy_from_slice(&data);
+    if commit {
+        commit_in(state, &ready, false);
     }
     Completion::ack(want as u64)
 }
@@ -1451,6 +1643,13 @@ fn accept_out(core: &Dwc2, state: &mut State, endpoint: u8, src: &[u8]) -> Compl
     if packets == 0 {
         return Completion::nak();
     }
+    if core.device_dma(state) && !state.rx.queue.is_empty() {
+        // The bus master has not emptied the receive FIFO — a `SETUP` is
+        // waiting there for its endpoint to be enabled — and this packet
+        // would land behind it. A device that cannot take a packet yet NAKs
+        // it; see the module docs.
+        return Completion::nak();
+    }
 
     let depth = core.rx_depth(state);
     let need = 1 + words_of(src.len()) + 1;
@@ -1495,4 +1694,130 @@ fn accept_out(core: &Dwc2, state: &mut State, endpoint: u8, src: &[u8]) -> Compl
         });
     }
     Completion::ack(taken as u64)
+}
+
+// ---------------------------------------------------------------------------
+// Buffer DMA: the bus master emptying the receive FIFO
+// ---------------------------------------------------------------------------
+
+/// Whether a register write at `offset` can let a waiting `SETUP` out of the
+/// receive FIFO: a `DOEPCTLn` (which may set `EPENA`), or `GAHBCFG` (which may
+/// set `DMAEN`). Anything else cannot, and costs no second look.
+pub(super) fn may_release_dma(offset: u64) -> bool {
+    offset == GAHBCFG
+        || ((DOEP_BASE..super::DEVICE_END).contains(&offset)
+            && (offset - DOEP_BASE).is_multiple_of(EP_STRIDE))
+}
+
+/// What the bus master does with the receive FIFO in device buffer-DMA mode:
+/// write every packet at the head of it to its endpoint's `DOEPDMAn`, and
+/// raise what the entries behind the data announce — `STUP` for a setup stage
+/// done, `XFRC` for a transfer completed — exactly where an application's
+/// `GRXSTSP` pop raises them in slave mode ([`status_popped`]).
+///
+/// Stops at a `SETUP` whose endpoint is not enabled (RM0433 §57.15.6: "it
+/// does not write to the memory until EP0 is enabled"), and does nothing at
+/// all in slave mode. The memory is written with no register lock held; each
+/// pass takes one entry off the queue, so the loop ends with it.
+pub(super) fn drain(core: &Dwc2) {
+    loop {
+        let (index, addr, data) = {
+            let mut state = core.state.lock();
+            if !core.device_dma(&state) {
+                return;
+            }
+            let Some(head) = state.rx.queue.front() else {
+                return;
+            };
+            let status = head.status;
+            let index = (status & 0xf) as usize;
+            let kind = (status >> RXSTS_PKTSTS_SHIFT) & 0xf;
+            let enabled = state.dev.dout[index].ctl & EPCTL_EPENA != 0;
+            if kind == PKTSTS_SETUP_DATA && !enabled {
+                return;
+            }
+            let Some(packet) = state.rx.queue.pop_front() else {
+                return;
+            };
+            match kind {
+                PKTSTS_SETUP_DATA | PKTSTS_OUT_DATA => {
+                    let ep = &mut state.dev.dout[index];
+                    let addr = ep.dma;
+                    ep.dma = ep.dma.wrapping_add(packet.data.len() as u32);
+                    (index, addr, packet.data)
+                }
+                PKTSTS_SETUP_COMPLETE => {
+                    status_popped(&mut state, status);
+                    // "6. The core clears the endpoint enable bit for control
+                    // OUT endpoints" (RM0433 §57.15.6, the setup stage's
+                    // internal data flow).
+                    state.dev.dout[index].ctl &= !EPCTL_EPENA;
+                    continue;
+                }
+                _ => {
+                    status_popped(&mut state, status);
+                    continue;
+                }
+            }
+        };
+        if !core.dma.write(addr, &data) {
+            let mut state = core.state.lock();
+            state.dev.dout[index].int |= DOEPINT_AHBERR;
+        }
+    }
+}
+
+/// Serialize every endpoint's `DIEPDMAn` and `DOEPDMAn` when the variant has
+/// them (`present`), and an empty sequence when it does not.
+///
+/// # Errors
+///
+/// Whatever the sink refuses.
+pub(super) fn save_dma<S: Sink + ?Sized>(
+    dev: &DeviceState,
+    present: bool,
+    w: &mut S,
+) -> Result<()> {
+    if !present {
+        return w.write_seq_len(0);
+    }
+    w.write_seq_len(2 * MAX_ENDPOINTS as u64)?;
+    for ep in &dev.din {
+        w.write_u32(ep.dma)?;
+    }
+    for ep in &dev.dout {
+        w.write_u32(ep.dma)?;
+    }
+    Ok(())
+}
+
+/// Restore what [`save_dma`] wrote. An empty sequence — a variant without
+/// device DMA, or a version 5 chunk upgraded — leaves every address zero.
+///
+/// # Errors
+///
+/// [`Error::State`] for a truncated chunk, or for addresses on a variant
+/// that has none.
+pub(super) fn load_dma<'a, S: Source<'a> + ?Sized>(
+    dev: &mut DeviceState,
+    present: bool,
+    r: &mut S,
+) -> Result<()> {
+    let count = r.read_seq_len(4)?;
+    if count == 0 {
+        return Ok(());
+    }
+    if !present || count != 2 * MAX_ENDPOINTS as u64 {
+        return Err(Error::State(alloc::format!(
+            "usb.dwc2: a snapshot with {count} device DMA addresses, not {}",
+            if present { 2 * MAX_ENDPOINTS } else { 0 }
+        )));
+    }
+    for ep in &mut dev.din {
+        ep.dma = r.read_u32()?;
+    }
+    for ep in &mut dev.dout {
+        ep.dma = r.read_u32()?;
+    }
+    Ok(())
 }

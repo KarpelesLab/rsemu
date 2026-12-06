@@ -176,7 +176,7 @@ vector. This path is untested here, for want of a dump this project may use.
 | camera | `esp32.i2s` (camera mode) | `esp32s3.lcd-cam` + `esp32s3.gdma` | frames from `camera.sensor` into RAM by DMA |
 | SHA, AES, RSA | `esp32.sha/aes/rsa` | same | CPU-driven modes |
 | USB Serial/JTAG | — | `esp32s3.usb-serial-jtag` | the serial endpoint on a character port |
-| USB OTG | — | `usb.dwc2` (`variant = "esp32s3"`) | the part's ID and configuration registers; slave mode, its device half on the bus `usb` |
+| USB OTG | — | `usb.dwc2` (`variant = "esp32s3"`) | the part's ID and configuration registers; slave mode, and buffer DMA in device mode (`DIEPDMAn`/`DOEPDMAn`, which ESP-IDF's TinyUSB uses), its device half on the bus `usb` |
 | EXTMEM | — | `esp32s3.extmem` | caches enabled out of reset as the ROM leaves them; every operation done at once |
 | board I2C | `xpowers.axp192` (USB on `ACIN`) | `sgmicro.sgm7220`; `i2c.regfile` at 0x66 | the Jade Plus's power MCU is a stand-in (below) |
 | SYSCON, RNG | `esp32.syscon`, `esp32.rng` | same | the ECO bit; a seeded stream |
@@ -263,7 +263,9 @@ of Jade's source is read.
   signed for secure boot.
 - The octal PSRAM's own command set beyond its mode registers, HMAC and the
   Digital Signature peripheral, the S3's DMA-mode SHA and AES; the USB OTG
-  core's internal DMA.
+  core's DMA in host mode and its scatter/gather mode. Device-mode buffer
+  DMA is modelled, but the board does not yet give `usbotg` the `space =`
+  its bus master needs, so a host enumerating it would see AHB errors.
 - BLE and Wi-Fi: register placeholders; no radio and no host-facing BLE
   controller model.
 - IO_MUX, RTC IO, SENS, the permission controller, the PID controller,

@@ -1139,14 +1139,16 @@ fn the_direct_access_window_is_ram_the_size_of_the_fifo() {
 }
 
 /// A version 4 chunk — everything before the direct-access RAM — upgrades to
-/// one whose RAM reads zero, and goes on to save as a version 5 chunk.
+/// one whose RAM reads zero, and goes on to save as the current version.
 #[test]
 fn a_v4_snapshot_upgrades_to_v5_with_the_direct_access_ram_zeroed() {
     let f = fixture();
     let v5 = snapshot(&f);
     let reader = StateReader::new(&v5).unwrap();
     let (_, _, body) = reader.load_raw("dwc2").unwrap();
-    let ram = 8 + 4 * f.controller.core().params().fifo_words as usize;
+    // The RAM's length word and words, then version 6's empty sequence of
+    // device-DMA addresses (an F4 has none).
+    let ram = 8 + 4 * f.controller.core().params().fifo_words as usize + 8;
     let mut shape = MachineShape::new();
     shape.add_device("dwc2", CLASS_NAME).unwrap();
     let mut w = StateWriter::new(shape);

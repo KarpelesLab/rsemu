@@ -48,8 +48,10 @@
 //!
 //! Descriptor DMA (`HCFG.DESCDMA` with a frame list), split transactions
 //! through a hub's transaction translator (`HCSPLTn` still stores and reads
-//! back), and the device half's DMA: in device mode the windows carry the
-//! data whatever `DMAEN` says.
+//! back), and the BCM2835 device half's DMA: in device mode that core's
+//! windows carry the data whatever `DMAEN` says. (The device-half buffer DMA
+//! the H7 and the ESP32-S3 variants have is in [`super::device`], and masters
+//! the bus through the same port.)
 //!
 //! # Lock order
 //!
@@ -122,16 +124,23 @@ impl DmaPort {
 
     /// Read `dst.len()` bytes at `addr`. `false` for a fault, or for a board
     /// that gave the core no space to master.
-    fn read(&self, addr: u32, dst: &mut [u8]) -> bool {
+    pub(super) fn read(&self, addr: u32, dst: &mut [u8]) -> bool {
+        self.read_as(addr, dst, false)
+    }
+
+    /// [`DmaPort::read`], as a debugger's access when `debug` is set — what
+    /// a side-effect-free peek at an `IN` endpoint reads its packet with.
+    pub(super) fn read_as(&self, addr: u32, dst: &mut [u8], debug: bool) -> bool {
         if dst.is_empty() {
             return true;
         }
+        let attrs = if debug { MemAttrs::DEBUG } else { self.attrs() };
         self.space()
-            .is_some_and(|space| space.read_bytes(u64::from(addr), dst, self.attrs()).is_ok())
+            .is_some_and(|space| space.read_bytes(u64::from(addr), dst, attrs).is_ok())
     }
 
     /// Write `src` at `addr`. `false` as for [`DmaPort::read`].
-    fn write(&self, addr: u32, src: &[u8]) -> bool {
+    pub(super) fn write(&self, addr: u32, src: &[u8]) -> bool {
         if src.is_empty() {
             return true;
         }

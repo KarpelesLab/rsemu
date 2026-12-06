@@ -16,11 +16,12 @@
 //!   read out of `GRXSTSP`.
 //!
 //! There is no schedule in memory, no descriptor, and — in the STM32
-//! configurations — **no DMA at all**. The core never reads guest memory, so
-//! unlike [`crate::dev::usb::ehci`] it needs no `space =` in a machine file:
-//! the bytes reach it because the *CPU* wrote them into a FIFO window. (The
-//! BCM2835's core has a bus master for the same packets, and [`dma`] is where
-//! it is; it still walks no schedule.)
+//! full-speed configurations — **no DMA at all**. The core never reads guest
+//! memory, so unlike [`crate::dev::usb::ehci`] it needs no `space =` in a
+//! machine file: the bytes reach it because the *CPU* wrote them into a FIFO
+//! window. (The BCM2835's core has a bus master for the same packets, and
+//! [`dma`] is where it is; the H7's and the ESP32-S3's device halves have one
+//! too, in [`device`]. None of them walks a schedule.)
 //!
 //! ```text
 //!   guest                     this controller                 fabric
@@ -152,13 +153,14 @@
 //!
 //! # What is not modelled, said plainly
 //!
-//! * **DMA, except on the BCM2835.** On the STM32 variants `GAHBCFG.DMAEN`
-//!   reads zero (or, on the H7, stores and is not acted on), which is what
-//!   makes a driver take the slave-mode path this file implements. The
-//!   [`Variant::Bcm2835`] core has the internal *buffer* DMA and the host
-//!   channels use it: see [`dma`]. Descriptor DMA (`HCFG.DESCDMA`) is not
-//!   modelled on any variant, and the device half moves its packets through
-//!   the FIFO windows whatever `DMAEN` says.
+//! * **Most of the DMA.** On the F4, L4 and U5 `GAHBCFG.DMAEN` reads zero,
+//!   which is what makes a driver take the slave-mode path this file
+//!   implements. The internal *buffer* DMA is modelled where a board needs
+//!   it: the [`Variant::Bcm2835`]'s host channels ([`dma`]), and the device
+//!   halves of [`Variant::H7`] and [`Variant::Esp32s3`] ([`device`]). The
+//!   other half of each of those three stays slave-mode whatever `DMAEN`
+//!   says, and descriptor (scatter/gather) DMA is not modelled on any
+//!   variant.
 //! * **Split transactions.** `HCSPLTn` stores and reads back and does nothing:
 //!   splits reach a low-speed device *through a hub*, and there is no hub device
 //!   in this tree ([`crate::bus::usb`] says so). A low-speed device plugged
@@ -275,7 +277,10 @@ const CLASS_NAME: &str = "usb.dwc2";
 /// one with no words in it, which loads as RAM reading zero. A
 /// [`Variant::Bcm2835`] chunk ends with every channel's `HCDMAn` ([`dma`]);
 /// no other variant has them, and a variant that is new needs no version.
-pub const STATE_VERSION: u32 = 5;
+/// Version 6 appended the device half's `DIEPDMAn`/`DOEPDMAn` — thirty-two
+/// words on a variant with device DMA, none on the others; a version 5 chunk
+/// upgrades to one with none, which loads as zero.
+pub const STATE_VERSION: u32 = 6;
 
 pub use device::{Dwc2Gadget, MAX_ENDPOINTS};
 
@@ -458,8 +463,10 @@ const GDFIFOCFG_RESET_H7: u32 = 0x03b8_0400;
 const AHBCFG_GINTMSK: u32 = 1 << 0;
 /// What software may set. `DMAEN` is not in it — this core has no DMA.
 const AHBCFG_WRITABLE: u32 = AHBCFG_GINTMSK | (0xf << 1) | (1 << 7) | (1 << 8);
-/// `DMAEN`, bit 5, which [`Variant::H7`] stores (RM0433 §57.14.3) and which
-/// no transfer here reads: the internal DMA is not modelled.
+/// `DMAEN`, bit 5: "1: The core operates in DMA mode" (RM0433 §57.14.3).
+/// Stored by [`Variant::H7`], [`Variant::Bcm2835`] and [`Variant::Esp32s3`];
+/// acted on by the host channels of the BCM2835 ([`dma`]) and by the device
+/// halves of the H7 and the S3 ([`device`]).
 const AHBCFG_DMAEN: u32 = 1 << 5;
 
 // -- GUSBCFG ----------------------------------------------------------------
@@ -878,10 +885,15 @@ pub enum Variant {
     ///   the HS core selects its embedded full-speed PHY by setting it.
     ///   `PHYLPC` and the ULPI controls (25:17) store; reserved bit 4 reads
     ///   one.
-    /// * **`GAHBCFG.DMAEN` stores** (§57.14.3), with `HBSTLEN`. The internal
-    ///   DMA is **not modelled**: a driver that sets `DMAEN` still moves its
-    ///   packets through the FIFO windows here, and one that relies on the
-    ///   core mastering the bus will see nothing arrive.
+    /// * **`GAHBCFG.DMAEN` stores** (§57.14.3), with `HBSTLEN`, and the
+    ///   **device half acts on it**: with it set an endpoint's data moves
+    ///   through `DIEPDMAx`/`DOEPDMAx` (§57.14.58, §57.14.64) and the bus
+    ///   master — §57.15.4, "The AHB master uses the programmed DMA address
+    ///   (OTG_HCDMAx register in host mode and OTG_DIEPDMAx/OTG_DOEPDMAx
+    ///   register in peripheral mode) to access the data buffers" — as
+    ///   [`device`] describes. That needs a `space =`. The host channels'
+    ///   DMA is not modelled on this variant: a host-mode driver that sets
+    ///   `DMAEN` still moves its packets through the FIFO windows here.
     /// * **`GOTGCTL.CURMOD`** (bit 21) reads one in host mode (§57.14.1).
     /// * **`GLPMCFG`** (`0x54`, §57.14.17) stores its control bits and
     ///   **`GDFIFOCFG`** (`0x5C`, §57.14.18) resets to `0x03B8_0400` and
@@ -963,11 +975,22 @@ pub enum Variant {
     /// * The counts default to the part's: 8 host channels, 7 device
     ///   endpoints (`EP0` and six more), 256 words of FIFO RAM.
     ///
-    /// The core's internal DMA (`GHWCFG2.OTGARCH` 2) is not modelled:
-    /// `GAHBCFG.DMAEN` does not store, and the FIFO windows carry the data,
-    /// as in TinyUSB's slave mode. The pads and the V<sub>BUS</sub> sense are
-    /// the S3's `USB_WRAP` block, outside this core: B-session is valid, as
-    /// on [`Variant::F4`].
+    /// * **`GAHBCFG.DMAEN` stores and the device half acts on it** — the
+    ///   core's internal DMA (`GHWCFG2.OTGARCH` 2) in *buffer DMA* mode, S3
+    ///   TRM §32.3.5.2: "Buffer mode is similar to Slave mode but utilizes
+    ///   the internal DMA to push and pop data payloads to the FIFOs". The
+    ///   endpoints' data moves through `DIEPDMAn` (`0x914 + 0x20 * n`) and
+    ///   `DOEPDMAn` (`0xB14 + 0x20 * n`) — ESP-IDF's `usb_reg.h` gives both
+    ///   as 32-bit read-write — and the bus master, as [`device`]
+    ///   describes; ESP-IDF's TinyUSB device stack runs this way, writing
+    ///   `GAHBCFG = 0x26`. That needs a `space =` naming what the core
+    ///   masters. The host channels' DMA is not modelled on this variant
+    ///   (ESP-IDF's host stack uses the scatter/gather mode, which no variant
+    ///   models), so in host mode the FIFO windows carry the data whatever
+    ///   `DMAEN` says.
+    ///
+    /// The pads and the V<sub>BUS</sub> sense are the S3's `USB_WRAP` block,
+    /// outside this core: B-session is valid, as on [`Variant::F4`].
     Esp32s3,
 }
 
@@ -1037,6 +1060,14 @@ impl Variant {
     /// [`Variant::U5`].
     const fn has_curmod_and_lpm(self) -> bool {
         matches!(self, Variant::H7 | Variant::U5)
+    }
+
+    /// Whether the device half has `DIEPDMAn`/`DOEPDMAn` and moves its data
+    /// through them when `GAHBCFG.DMAEN` is set: [`Variant::H7`] and
+    /// [`Variant::Esp32s3`]. The BCM2835's core has them too, on silicon;
+    /// this model gives that variant host-channel DMA only.
+    const fn has_device_dma(self) -> bool {
+        matches!(self, Variant::H7 | Variant::Esp32s3)
     }
 }
 
@@ -1963,6 +1994,17 @@ impl Dwc2 {
         self.variant == Variant::Bcm2835 && state.gahbcfg & AHBCFG_DMAEN != 0
     }
 
+    /// Whether the device half moves its data by buffer DMA ([`device`]):
+    /// the variant has `DIEPDMAn`/`DOEPDMAn`, `GAHBCFG.DMAEN` is set, and the
+    /// core is in device mode. With this true the receive FIFO is the bus
+    /// master's, not the application's: `GRXSTSP` announces nothing and
+    /// `RXFLVL` stays clear.
+    fn device_dma(&self, state: &State) -> bool {
+        self.variant.has_device_dma()
+            && state.gahbcfg & AHBCFG_DMAEN != 0
+            && !Dwc2::host_mode(state)
+    }
+
     /// Execute as many transactions as this frame has room for.
     fn service(&self) {
         let (enabled, speed, dma) = {
@@ -2305,7 +2347,7 @@ impl Dwc2 {
         if state.gotgint != 0 {
             value |= GINT_OTGINT;
         }
-        if state.rx.level() {
+        if state.rx.level() && !self.device_dma(state) {
             value |= GINT_RXFLVL;
         }
         if !Dwc2::host_mode(state) {
@@ -2465,6 +2507,9 @@ impl Dwc2 {
             GRSTCTL => RSTCTL_AHBIDL,
             GINTSTS => self.gintsts(&state),
             GINTMSK => state.gintmsk,
+            // In device buffer-DMA mode the bus master pops the receive FIFO
+            // and the application never sees a status word.
+            GRXSTSR | GRXSTSP if self.device_dma(&state) => 0,
             GRXSTSR => state.rx.peek_status(),
             GRXSTSP => {
                 if debug {
@@ -2770,8 +2815,8 @@ impl Dwc2 {
     /// `GAHBCFG`'s writable bits on this variant.
     fn ahbcfg_writable(&self) -> u32 {
         match self.variant {
-            Variant::F4 | Variant::L4 | Variant::U5 | Variant::Esp32s3 => AHBCFG_WRITABLE,
-            Variant::H7 | Variant::Bcm2835 => AHBCFG_WRITABLE | AHBCFG_DMAEN,
+            Variant::F4 | Variant::L4 | Variant::U5 => AHBCFG_WRITABLE,
+            Variant::H7 | Variant::Bcm2835 | Variant::Esp32s3 => AHBCFG_WRITABLE | AHBCFG_DMAEN,
         }
     }
 
@@ -2969,6 +3014,9 @@ impl Dwc2 {
                 w.write_u32(channel.hcdma)?;
             }
         }
+        // Version 6: the device half's `DIEPDMAn` and `DOEPDMAn` on the
+        // variants that have them, an empty sequence on the rest.
+        device::save_dma(&state.dev, self.variant.has_device_dma(), w)?;
         Ok(())
     }
 
@@ -3078,6 +3126,7 @@ impl Dwc2 {
                 channel.hcdma = r.read_u32()? & !0x3;
             }
         }
+        device::load_dma(&mut restored.dev, self.variant.has_device_dma(), r)?;
 
         {
             let mut state = self.state.lock();
@@ -3327,6 +3376,11 @@ impl MemOps for Dwc2Port {
         self.core.sync_for(attrs);
         let after = self.core.write(offset, value);
         self.core.act(after);
+        if device::may_release_dma(offset) {
+            // An `OUT` endpoint enabled, or `DMAEN` set: a `SETUP` waiting
+            // in the receive FIFO for somewhere to go may now have it.
+            device::drain(&self.core);
+        }
         self.core.refresh_irq();
         Ok(())
     }
@@ -3448,8 +3502,10 @@ impl Device for Dwc2Controller {
 /// the EHCI beside it. An EHCI *must* be given `space =` — it reads its own
 /// work out of guest memory. A dwc2 in slave mode never issues a memory access
 /// at all: every byte it moves was put there by the CPU, one word at a time,
-/// through a FIFO window. Only [`Variant::Bcm2835`] has the bus master, and
-/// only it is given a space.
+/// through a FIFO window. Only a core with a modelled bus master needs one —
+/// [`Variant::Bcm2835`] for its host channels, [`Variant::H7`] and
+/// [`Variant::Esp32s3`] for their device halves — and without one, an access
+/// the bus master makes fails as an AHB error.
 impl Instance for Dwc2Controller {
     fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
         if let Some(space) = ctx.space() {
@@ -3463,9 +3519,10 @@ impl Instance for Dwc2Controller {
 pub static DWC2_CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "a Synopsys DesignWare USB 2.0 OTG controller (dwc2), as STM32's OTG blocks and \
-              the BCM2835 instantiate it: host channels and a shared FIFO, buffer DMA on the \
-              BCM2835's, and no schedule in guest memory",
+    summary: "a Synopsys DesignWare USB 2.0 OTG controller (dwc2), as STM32's OTG blocks, the \
+              BCM2835 and the ESP32-S3 instantiate it: host channels and a shared FIFO, buffer \
+              DMA on the BCM2835's host side and the H7's and S3's device side, and no schedule \
+              in guest memory",
     properties: DWC2_PROPERTIES,
     construct: |props| Ok(Box::new(Dwc2Controller::new(props)?)),
 };
@@ -3525,8 +3582,9 @@ static DWC2_PROPERTIES: &[PropertySpec] = &[
         kind: ValueKind::Str,
         required: false,
         summary: "whose instance of the core: `f4` (default, RM0090), `l4` (RM0351), `h7` \
-                  (RM0433 §57, the OTG_HS core), `u5` (RM0456 §72), `bcm2835` (the \
-                  Raspberry Pi's, with buffer DMA) or `esp32s3` (the ESP32-S3's USB OTG)",
+                  (RM0433 §57, the OTG_HS core, device-mode buffer DMA), `u5` (RM0456 §72), \
+                  `bcm2835` (the Raspberry Pi's, host-mode buffer DMA) or `esp32s3` (the \
+                  ESP32-S3's USB OTG, device-mode buffer DMA)",
     },
 ];
 
@@ -3556,6 +3614,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// `STATUS_DUE_FROM_V3`, which the loader resolves by the core's variant:
 /// what a version 3 build did is exactly what that variant then does.
 /// Version 4 to 5 appends an empty direct-access RAM, which loads as zero.
+/// Version 5 to 6 appends no device-DMA addresses, which load as zero.
 ///
 /// # Errors
 ///
@@ -3568,6 +3627,12 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
     })?;
     // Version 5's direct-access RAM: none, so it reads zero.
     migrations.register(CLASS_NAME, 4, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_seq_len(0)
+    })?;
+    // Version 6's device-DMA addresses: none, so they read zero.
+    migrations.register(CLASS_NAME, 5, |r, out| {
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
         out.write_seq_len(0)
