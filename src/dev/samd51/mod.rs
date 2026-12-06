@@ -24,6 +24,7 @@
 //! | [`freqm`] | `samd51.freqm` | the frequency meter: generic clock channel 5 counted against channel 6, exactly |
 //! | [`icm`] | `samd51.icm` | the integrity check monitor: SHA-1/224/256 over memory regions by descriptor |
 //! | [`nvmctrl`] | `samd51.nvmctrl` | the NVMCTRL with the flash and auxiliary space: page buffer, write/erase/lock commands, BOOTPROT, the security bit, the user row and serial number, the SmartEEPROM |
+//! | [`i2s`] | `samd51.i2s` | the I2S: a transmit and a receive serializer, a slot at a time, to and from a host link |
 //! | [`pac`] | `samd51.pac` | the peripheral access controller: write protection, which each block enforces on its stores, and the access-error flags |
 //! | [`pcc`] | `samd51.pcc` | the parallel capture controller: data from pins or a host link packed into `RHR`, with a DMA request |
 //! | [`pdec`] | `samd51.pdec` | the position decoder: quadrature, Hall and counter modes on pins or events |
@@ -152,6 +153,7 @@ classes! {
     eic,
     evsys,
     freqm,
+    i2s,
     icm,
     nvmctrl,
     pac,
