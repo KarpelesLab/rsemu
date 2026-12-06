@@ -124,6 +124,7 @@ features! {
     "dev-bu21023",
     "dev-ft6x06",
     "dev-gt911",
+    "dev-cst3xx",
     "dev-dsi-panel",
     "dev-camera",
     "camera-png",

@@ -2,14 +2,15 @@
 //!
 //! A frontend's absolute pointer maps straight onto a touch panel, so pressing
 //! the button is touching the screen there, dragging is a move, and letting go
-//! lifts the finger. Two controllers take it:
+//! lifts the finger. These controllers take it:
 //!
 //! * the navi's resistive `rohm.bu21023` ([`TouchSink`]), which scales pixels
 //!   to its own range;
 //! * a capacitive `focaltech.ft6x06` ([`PanelSink`]), whose named touch port
 //!   takes display pixels and applies the panel's mounting transform itself;
 //! * a capacitive `goodix.gt911` ([`Gt911Sink`]), the same way through its own
-//!   kind of touch port.
+//!   kind of touch port;
+//! * a capacitive `hynitron.cst3xx` ([`Cst3xxSink`]), likewise.
 //!
 //! Either way the pointer event was recorded on the frontend's own channel
 //! before it got here, so this is downstream of the seam and a replay comes
@@ -179,6 +180,70 @@ impl InputSink for Gt911Sink {
         let x = u16::try_from(x).unwrap_or(u16::MAX);
         let y = u16::try_from(y).unwrap_or(u16::MAX);
         self.panel.set(0, buttons & 1 != 0, x, y);
+    }
+}
+
+/// Delivers pointer events to a CST3xx's touch port, as finger 0, exactly as
+/// [`PanelSink`] does an FT6x06's.
+#[cfg(feature = "dev-cst3xx")]
+#[derive(Debug)]
+pub struct Cst3xxSink {
+    panel: alloc::sync::Arc<crate::dev::cst3xx::Panel>,
+}
+
+#[cfg(feature = "dev-cst3xx")]
+impl Cst3xxSink {
+    /// Drive `panel`.
+    #[must_use]
+    pub fn new(panel: alloc::sync::Arc<crate::dev::cst3xx::Panel>) -> Cst3xxSink {
+        Cst3xxSink { panel }
+    }
+
+    /// Drive the first CST3xx touch port this build opened, if it has one.
+    #[must_use]
+    pub fn open(hosts: &crate::core::hosts::HostObjects) -> Option<Cst3xxSink> {
+        use crate::dev::cst3xx::touch;
+        let name = touch::names(hosts).into_iter().next()?;
+        let panel = touch::get(hosts, &name).ok().flatten()?;
+        Some(Cst3xxSink::new(panel))
+    }
+}
+
+#[cfg(feature = "dev-cst3xx")]
+impl InputSink for Cst3xxSink {
+    fn deliver(&self, event: InputEvent) {
+        let InputEvent::Pointer { x, y, buttons } = event else {
+            return;
+        };
+        let x = u16::try_from(x).unwrap_or(u16::MAX);
+        let y = u16::try_from(y).unwrap_or(u16::MAX);
+        self.panel.set(0, buttons & 1 != 0, x, y);
+    }
+}
+
+#[cfg(all(test, feature = "dev-cst3xx"))]
+mod cst3xx_tests {
+    use super::*;
+    use crate::core::hosts::HostObjects;
+    use crate::dev::cst3xx::touch;
+
+    #[test]
+    fn the_left_button_is_the_cst3xxs_finger() {
+        let hosts = HostObjects::new();
+        let panel = touch::open(&hosts, "touch").unwrap();
+        let sink = Cst3xxSink::open(&hosts).expect("a CST3xx port is open");
+        sink.deliver(InputEvent::Pointer {
+            x: 3,
+            y: 4,
+            buttons: 1,
+        });
+        assert_eq!(panel.contact(0), Some((3, 4)));
+        sink.deliver(InputEvent::Pointer {
+            x: 3,
+            y: 4,
+            buttons: 0,
+        });
+        assert_eq!(panel.contact(0), None);
     }
 }
 

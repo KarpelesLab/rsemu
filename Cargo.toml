@@ -241,6 +241,7 @@ full = [
     "dev-bu21023",
     "dev-ft6x06",
     "dev-gt911",
+    "dev-cst3xx",
     "dev-dsi-panel",
     "dev-camera",
     "camera-png",
@@ -1897,6 +1898,19 @@ dev-ft6x06 = ["bus-i2c"]
 # source was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no
 # dependencies beyond the I2C bus.
 dev-gt911 = ["bus-i2c"]
+
+# The Hynitron CST3xx-class (CST328) five-point capacitive touch controller
+# (src/dev/cst3xx.rs), `hynitron.cst3xx`, on I2C at 0x1A: 16-bit register
+# addresses, the normal-mode touch report at 0xD000 (finger ID/status, 12-bit
+# X/Y, pressure, the finger count at 0xD005 and the fixed 0xAB at 0xD006),
+# the debug-info version registers (0xD1F4-0xD20F), the 0xD1xx mode commands
+# (debug info, normal, reset, deep sleep), and an edge on IRQ per report.
+# Fingers come from a named host touch port through the record/replay seam
+# (`cst3xx-touch:<name>`). The OneKey Touch's touch controller. Written from
+# Hynitron's CST328 DataSheet V2.2; no driver, firmware or emulator source was
+# consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies
+# beyond the I2C bus.
+dev-cst3xx = ["bus-i2c"]
 
 # MIPI DSI panel controllers (src/dev/dsipanel.rs): the Orise OTM8009A
 # (`orise.otm8009a`) and the Novatek NT35510 (`novatek.nt35510`), the 480x800
