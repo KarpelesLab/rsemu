@@ -83,7 +83,10 @@ use crate::core::record::{Channel, FnSink, InputSink};
 use crate::core::sync::{LockRank, Mutex};
 use crate::core::wire::Drive;
 
-use super::{Series, Shared, State, eh_bit, gpo_bit, it_bit, mb_bit, rf_bit, sys, sys_kc};
+use super::{
+    Owed, REQ_BIT_FC, REQ_SOF_FC, RESP_BIT_FC, RESP_DELIM_FC, Series, Shared, State, T1_NOM_FC,
+    T2_MIN_FC, eh_bit, gpo_bit, it_bit, mb_bit, rf_bit, sys, sys_kc,
+};
 
 /// The reader door a tag answers when its machine file does not say.
 pub const DEFAULT_READER: &str = "reader";
@@ -592,13 +595,83 @@ fn execute(tag: &Arc<Shared>, bytes: &[u8]) -> Option<(usize, Option<Vec<u8>>)> 
 
     let (reply, drive) = {
         let mut state = tag.state.lock();
-        let reply = run(tag, &mut state, op, args);
-        tag.publish(&state);
-        (reply, tag.gpo_level(&state))
+        let now = tag.now(&state);
+        if op == code::FIELD {
+            // The carrier is not a frame and waits for nobody: its change,
+            // and FIELD_CHANGE's pulse with it (Figure 20), land at delivery.
+            let reply = run(tag, &mut state, op, args);
+            tag.publish(&state);
+            (reply, tag.gpo_level(&state))
+        } else {
+            // Where this command stands on the air: its request ends now if
+            // the air is free, and otherwise a reader sends it once it is —
+            // no sooner than t2 after the last response's EOF, taking its own
+            // frame to arrive (module docs, "A command takes time on the
+            // air").
+            let start = if now >= state.rf_clear {
+                now
+            } else {
+                state
+                    .rf_clear
+                    .saturating_add(tag.fc_ticks(request_fc(op, args)))
+            };
+            state.rf_cmd = Some(super::RfCmd {
+                start,
+                ..super::RfCmd::default()
+            });
+            let reply = run(tag, &mut state, op, args);
+            let cmd = state.rf_cmd.take().unwrap_or_default();
+            if let Some(reply) = &reply {
+                schedule_response(tag, &mut state, &cmd, reply.len());
+            }
+            tag.publish(&state);
+            (reply, tag.gpo_level(&state))
+        }
     };
     // Outward with the lock released, as the re-entrancy contract asks.
     tag.refresh_gpo(drive);
     Some((used, reply))
+}
+
+/// A request's length on the air, in carrier cycles: SOF, the flags, the
+/// command code, ST's manufacturer code for a custom command (`A0h` and up),
+/// the parameters, the CRC16 and EOF, at the 1-out-of-4 rate (ISO/IEC
+/// 15693-2).
+fn request_fc(op: u8, args: &[u8]) -> u64 {
+    let custom = u64::from(op >= 0xa0);
+    let bytes = 2 + custom + args.len() as u64 + 2;
+    REQ_SOF_FC + bytes * 8 * REQ_BIT_FC + REQ_BIT_FC
+}
+
+/// Put an action on the timeline, keeping it in time order.
+fn owe(state: &mut State, at: u64, action: Owed) {
+    let index = state.owed.partition_point(|&(when, _)| when <= at);
+    state.owed.insert(index, (at, action));
+}
+
+/// The command `cmd` answered with `len` bytes: place its response on the
+/// timeline, and with it the `RF_ACTIVITY` window and what its EOF owes
+/// `GPO` (DS13519 §5.4.1, Figures 17–23).
+fn schedule_response(tag: &Shared, state: &mut State, cmd: &super::RfCmd, len: usize) {
+    let mut sof = cmd.start.saturating_add(tag.fc_ticks(T1_NOM_FC));
+    if cmd.wrote && state.busy {
+        // Figure 18, case 2: a write command is answered once the write has
+        // completed.
+        sof = sof.max(state.busy_until);
+    }
+    // The flags and data the reply carries, and the CRC16.
+    let bits = (len as u64 + 2) * 8;
+    let eof = sof.saturating_add(tag.fc_ticks(2 * RESP_DELIM_FC + bits * RESP_BIT_FC));
+    if state.gpo_dyn & gpo_bit::RF_ACTIVITY_EN != 0 {
+        state.activity.push((cmd.start, eof));
+    }
+    if let Some(level) = cmd.user {
+        owe(state, eof, Owed::User(level));
+    }
+    if cmd.pulse {
+        owe(state, eof, Owed::Pulse);
+    }
+    state.rf_clear = eof.saturating_add(tag.fc_ticks(T2_MIN_FC));
 }
 
 /// One command, with the tag's state locked.
@@ -627,8 +700,9 @@ fn run(tag: &Arc<Shared>, state: &mut State, op: u8, args: &[u8]) -> Option<Vec<
         }
         return err(error::NO_INFORMATION);
     }
-    // Every executed command is an RF access (Table 32). The pin is not driven
-    // from it — see `Shared::gpo_level` for why — so the enable mask is zero.
+    // Every executed command is an RF access (Table 32). On the pin it is a
+    // level, not a pulse — the window `schedule_response` opens once the
+    // response's length is known — so the enable mask here is zero.
     tag.raise(state, it_bit::RF_ACTIVITY, 0);
 
     match op {
@@ -765,11 +839,16 @@ fn locked_ccfile(state: &State, block: u64) -> bool {
     (block == 0 && lock & 0b01 != 0) || (block == 1 && lock & 0b10 != 0)
 }
 
-/// Begin the internal write cycle for `pages` EEPROM pages.
+/// Begin the internal write cycle for `pages` EEPROM pages, from the
+/// request's EOF on the RF timeline.
 fn start_write(tag: &Arc<Shared>, state: &mut State, pages: u64) {
     let now = tag.now(state);
-    state.busy_until = now.saturating_add(tag.write_ticks.saturating_mul(pages.max(1)));
+    let from = state.rf_cmd.map_or(now, |cmd| cmd.start.max(now));
+    state.busy_until = from.saturating_add(tag.write_ticks.saturating_mul(pages.max(1)));
     state.busy = true;
+    if let Some(cmd) = state.rf_cmd.as_mut() {
+        cmd.wrote = true;
+    }
 }
 
 /// The system configuration register an RF pointer names, if any.
@@ -832,9 +911,14 @@ fn manage_gpo(tag: &Arc<Shared>, state: &mut State, value: u8) -> Option<Vec<u8>
         return err(error::NOT_PROGRAMMED);
     }
     // Bit 0 clear is "set" and bit 0 set is "reset" — the polarity of a pin
-    // that is asserted low on the open-drain parts.
-    state.rf_user = value & 1 == 0;
-    if state.rf_user {
+    // that is asserted low on the open-drain parts. The status bit moves now;
+    // the pin "after EOF of the device response" (§5.4.1, Figure 17).
+    let set = value & 1 == 0;
+    match state.rf_cmd.as_mut() {
+        Some(cmd) => cmd.user = Some(set),
+        None => state.rf_user = set,
+    }
+    if set {
         state.it_sts |= it_bit::RF_USER;
     } else {
         state.it_sts &= !it_bit::RF_USER;

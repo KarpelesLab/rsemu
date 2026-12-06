@@ -141,6 +141,8 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::dev::sgx::migrations(&mut migrations)?;
     #[cfg(feature = "dev-amiga-akiko")]
     crate::dev::amiga::akiko::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-st25dv")]
+    crate::dev::st25dv::migrations(&mut migrations)?;
     Ok(migrations)
 }
 
@@ -182,6 +184,8 @@ mod tests {
         "cpu.z80",
         #[cfg(feature = "dev-snes-scpu")]
         crate::dev::snes::scpu::CLASS_NAME,
+        #[cfg(feature = "dev-st25dv")]
+        "st.st25dv",
     ];
 
     #[test]

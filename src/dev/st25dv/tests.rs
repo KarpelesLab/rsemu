@@ -115,6 +115,22 @@ fn field_on(part: &St25dv) {
     part.reader.clear();
 }
 
+/// Where the RF timeline next owes `GPO` something: the EOF of the response
+/// the last command produced.
+fn next_owed(part: &St25dv) -> u64 {
+    let state = part.shared.state.lock();
+    state.owed.first().expect("an action owed to an EOF").0
+}
+
+/// Run the tag past everything the RF timeline holds.
+fn settle_rf(part: &St25dv) {
+    let end = {
+        let state = part.shared.state.lock();
+        state.rf_clear.max(state.busy_until)
+    };
+    part.advance_to(end.max(part.ticks()) + 1);
+}
+
 /// The one response a command produced, asserting there is exactly one.
 fn one_reply(part: &St25dv) -> Vec<u8> {
     let mut replies = part.reader.drain();
@@ -514,6 +530,159 @@ fn the_it_time_register_moves_the_pulse_the_way_the_equation_says() {
     }
 }
 
+/// The issue's session on a KC part (#176): `RF_ACTIVITY_EN | RF_WRITE_EN |
+/// GPO_EN` in `GPO1`, and a reader that reads 64 blocks and leaves.
+#[test]
+fn rf_activity_holds_gpo_from_the_request_to_the_response_eof() {
+    let (part, bus) = kc(&[]);
+    // DS13519 Table 31: GPO_EN b0, RF_ACTIVITY_EN b2, RF_WRITE_EN b7.
+    write_sys(&part, &bus, sys_kc::GPO1, 0x01 | 0x04 | 0x80);
+    let t0 = part.ticks();
+    rf_post(
+        &part,
+        &[
+            rf::Command::Field(true),
+            rf::Command::Inventory,
+            rf::Command::ReadBlocks {
+                block: 0,
+                count: 64,
+            },
+            rf::Command::Field(false),
+        ],
+    );
+    assert_eq!(part.reader.drain().len(), 2, "both commands answered");
+    // Figure 18: the level goes down at the request's EOF.
+    assert_eq!(part.gpo(), Drive::Low, "RF_ACTIVITY asserted");
+    // Inventory: t1 (4352/fc, 321 µs) and a reply of flags, DSFID, UID and
+    // CRC — 12 bytes — between a 151 µs SOF and EOF: 2 × 2048 + 96 × 512 =
+    // 53 248 carrier cycles, 3927 µs on the default scale.
+    let inventory_eof = t0 + 321 + 3_927;
+    part.advance_to(inventory_eof - 1);
+    assert_eq!(part.gpo(), Drive::Low, "still answering the inventory");
+    // Released at its EOF; the read's request ends after t2 and its own
+    // frame (SOF, eight bytes of flags, code, block, count and CRC, EOF).
+    part.advance_to(inventory_eof);
+    assert_eq!(part.gpo(), Drive::HiZ, "between the two exchanges");
+    let read_start = {
+        let state = part.shared.state.lock();
+        state.activity.first().expect("the read's window").0
+    };
+    assert!(read_start > inventory_eof, "the read waits for the air");
+    part.advance_to(read_start);
+    assert_eq!(part.gpo(), Drive::Low, "the read on the air");
+    // A 64-block read answers 257 bytes and the CRC: 78.5 ms of response,
+    // which is the edge a firmware waiting on GPO sees.
+    part.advance_to(read_start + 78_000);
+    assert_eq!(part.gpo(), Drive::Low, "still answering the read");
+    settle_rf(&part);
+    assert_eq!(part.gpo(), Drive::HiZ, "released after the read's EOF");
+    assert_ne!(
+        part.register(false, dyn_reg::IT_STS) & it_bit::RF_ACTIVITY,
+        0,
+        "and the status bit was set"
+    );
+}
+
+#[test]
+fn rf_write_pulses_after_the_response_that_follows_the_write() {
+    let (part, bus) = st25dv();
+    present_password(&bus, &[0; 8]);
+    write_ok(
+        &bus,
+        SYSTEM_ADDRESS,
+        sys::GPO,
+        &[gpo_bit::RF_WRITE_EN | gpo_bit::GPO_EN],
+    );
+    part.advance_to(part.ticks() + DEFAULT_WRITE_TICKS);
+    field_on(&part);
+    settle_rf(&part);
+    let t0 = part.ticks();
+    rf_post(
+        &part,
+        &[rf::Command::WriteBlocks {
+            block: 2,
+            data: &[1, 2, 3, 4],
+        }],
+    );
+    assert_eq!(one_reply(&part), vec![0x00]);
+    // Figure 23: the reply comes once the write has completed, and the
+    // IT_TIME pulse after its EOF — one tW plus a three-byte reply.
+    let eof = next_owed(&part);
+    let reply = 2 * 2_048 + 3 * 8 * 512;
+    assert_eq!(
+        eof,
+        t0 + DEFAULT_WRITE_TICKS + reply * 301 * 100 / 408_156 + 1
+    );
+    part.advance_to(eof - 1);
+    assert_eq!(part.gpo(), Drive::HiZ, "no RF_ACTIVITY_EN, no level");
+    part.advance_to(eof);
+    assert_eq!(part.gpo(), Drive::Low, "RF_WRITE's pulse");
+    part.advance_to(eof + 188);
+    assert_eq!(part.gpo(), Drive::HiZ, "IT_TIME = 3 is 188 µs");
+}
+
+#[test]
+fn the_rf_timeline_survives_a_snapshot_and_a_v3_chunk_loads_without_one() {
+    let (part, bus) = kc(&[]);
+    write_sys(&part, &bus, sys_kc::GPO1, 0x01 | 0x04);
+    rf_post(
+        &part,
+        &[
+            rf::Command::Field(true),
+            rf::Command::ReadBlocks { block: 0, count: 8 },
+        ],
+    );
+    part.reader.clear();
+    let save = |tag: &St25dv| {
+        let mut shape = MachineShape::new();
+        shape.add_device("tag", ST25DV_CLASS.name).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("tag", ST25DV_CLASS.name, 4).unwrap();
+            tag.save(&mut chunk).unwrap();
+        }
+        w.to_vec().unwrap()
+    };
+    let bytes = save(&part);
+    let (other, _) = kc(&[]);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("tag", ST25DV_CLASS.name, 4, &Migrations::new())
+        .unwrap();
+    other.load(&mut chunk.reader()).unwrap();
+    assert_eq!(other.gpo(), Drive::Low, "mid-window, restored");
+    assert_eq!(save(&other), bytes, "the timeline round-trips");
+    settle_rf(&other);
+    assert_eq!(other.gpo(), Drive::HiZ);
+
+    // A v3 chunk is this one without the timeline: the migration appends an
+    // empty one.
+    let mut table = Migrations::new();
+    migrations(&mut table).unwrap();
+    let (fresh, _) = kc(&[]);
+    let v4 = save(&fresh);
+    let (_, _, body) = StateReader::new(&v4).unwrap().load_raw("tag").unwrap();
+    // A v3 body: the v4 one less its tail — rf_clear (8) and two empty
+    // counts (4 + 4).
+    let v3_body = &body[..body.len() - 16];
+    let mut shape = MachineShape::new();
+    shape.add_device("tag", ST25DV_CLASS.name).unwrap();
+    let mut w = StateWriter::new(shape);
+    w.raw_chunk("tag", ST25DV_CLASS.name, 3, v3_body).unwrap();
+    let v3 = w.to_vec().unwrap();
+    let (upgraded, _) = kc(&[]);
+    let reader = StateReader::new(&v3).unwrap();
+    let chunk = reader
+        .load("tag", ST25DV_CLASS.name, 4, &table)
+        .expect("v3 carries forward");
+    upgraded.load(&mut chunk.reader()).unwrap();
+    assert_eq!(
+        save(&upgraded),
+        v4,
+        "a v3 tag is a v4 tag with nothing on the air"
+    );
+}
+
 #[test]
 fn a_cmos_part_idles_low_and_drives_the_pulse_high() {
     let (part, _) = tag(&[("gpo", Value::Str("cmos".into()))]);
@@ -576,6 +745,12 @@ fn manage_gpo_forces_the_level_and_outranks_a_pulse() {
     // part pulls the pin to ground.
     rf_post(&part, &[rf::Command::ManageGpo { value: 0x00 }]);
     assert_eq!(one_reply(&part), vec![0x00]);
+    // §5.4.1, Figure 17: "GPO level is changed after EOF of the device
+    // response", t1 and the reply's frame after the request.
+    let eof = next_owed(&part);
+    part.advance_to(eof - 1);
+    assert_eq!(part.gpo(), Drive::HiZ, "not before the response's EOF");
+    part.advance_to(eof);
     assert_eq!(part.gpo(), Drive::Low);
     // §5.2.1: "RF_USER is prevalent over all other GPO events", and it is a
     // level, so no amount of time releases it.
@@ -584,6 +759,7 @@ fn manage_gpo_forces_the_level_and_outranks_a_pulse() {
 
     rf_post(&part, &[rf::Command::ManageGpo { value: 0x01 }]);
     assert_eq!(one_reply(&part), vec![0x00]);
+    settle_rf(&part);
     assert_eq!(part.gpo(), Drive::HiZ, "bit 0 set releases it");
 
     // With RF_INTERRUPT disabled, a pulse request is refused (Table 196).
@@ -709,6 +885,9 @@ fn an_rf_message_sets_rf_put_msg_pulses_gpo_and_is_read_by_i2c() {
         "§5.1.2's figure 11 calls this 85h"
     );
     assert_eq!(read_one(&bus, USER_ADDRESS, dyn_reg::MB_LEN), 2);
+    // Figure 21: the pulse follows the response's EOF.
+    assert_eq!(part.gpo(), Drive::HiZ, "not while the reply is on the air");
+    part.advance_to(next_owed(&part));
     assert_eq!(part.gpo(), Drive::Low, "GPO pulsed for the message");
     // Table 32: the RF_PUT_MSG *status* bit is 20h, one above the 10h enable.
     assert_eq!(
@@ -1055,7 +1234,9 @@ fn lock_cfg_lets_the_i2c_host_shut_rf_out_of_the_configuration() {
         ],
     );
     assert_eq!(part.reader.drain(), vec![vec![0x00], vec![0x00]]);
-    part.advance_to(part.ticks() + DEFAULT_WRITE_TICKS);
+    // The second command went on the air after the first one's response, so
+    // its write cycle ends later than tW after delivery.
+    settle_rf(&part);
     assert_eq!(read_one(&bus, SYSTEM_ADDRESS, sys::IT_TIME), 0b101);
 
     // The I²C host locks the configuration…

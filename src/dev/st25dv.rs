@@ -94,14 +94,46 @@
 //! * **RF field *strength*.** The reader door says the field is present or
 //!   absent. Anything finer — the modulation index, the distance at which
 //!   harvesting starts working — is analogue for the same reason.
-//! * **The RF physical layer**: SOF/EOF, the two data rates, Manchester
-//!   subcarriers, anticollision slots, CRC16. A door delivers a *command*, not
-//!   a waveform, so `RF_ACTIVITY` (a level that lasts from request EOF to
-//!   response EOF) has nowhere to live — the status bit is set, the pin is not
-//!   driven from it, and `Shared::gpo_level` says so in the source.
+//! * **The RF physical layer** itself: Manchester subcarriers, anticollision
+//!   slots, CRC16, the low data rate. A door delivers a *command*, not a
+//!   waveform. What a waveform *takes* is modelled, because `GPO` shows it:
+//!   see "A command takes time on the air" below.
 //! * `Lock Block`, `Write AFI`/`DSFID` and the extended (32-bit address)
 //!   command set. The tag answers `02h`, "command not recognized", which is
 //!   what a real part does for a command it does not implement.
+//!
+//! # A command takes time on the air
+//!
+//! A door command arrives at one virtual instant, but on the part its `GPO`
+//! events sit on a timeline (DS13519 §5.4.1, Figures 17–23; DS10925 §5.2.1):
+//!
+//! * `RF_ACTIVITY` is a **level** "from RF command EOF to the device response
+//!   EOF" (Figure 18). The request's EOF is the instant of delivery; the
+//!   response starts t1 = 4352/fc later (Table 103, nominal) — or, for a
+//!   command that programs the EEPROM, when the programming ends (Figure 18,
+//!   case 2) — and lasts its SOF, its bytes and its EOF.
+//! * `RF_USER` changes the level, and `RF_INTERRUPT`, `RF_PUT_MSG`,
+//!   `RF_GET_MSG` and `RF_WRITE` each start an `IT_TIME` pulse, **after the
+//!   response's EOF** (Figures 17, 19, 21, 22, 23). A command answered with an
+//!   error raises none of them, as before.
+//! * `FIELD_CHANGE` pulses when the field changes (Figure 20).
+//!
+//! The response frame is costed at the high data rate with one subcarrier
+//! (ISO/IEC 15693-2): SOF and EOF 2048/fc each and 512/fc a bit, the bytes
+//! being the flags, the data and the CRC16. Several commands in one payload —
+//! a host that batches a session — follow one another as a reader sends them:
+//! a request that finds the air busy ends t2 = 4192/fc (Table 103, minimum)
+//! after the previous response's EOF plus its own length at the 1-out-of-4
+//! rate (SOF 1024/fc, EOF and each bit 512/fc; the flags, the command code,
+//! ST's manufacturer code for a custom command, the parameters and the
+//! CRC16). A field change is the carrier rather than a frame, and lands at
+//! delivery. What each command *does* — the registers, the mailbox, the
+//! `IT_STS_Dyn` bits — still happens at delivery; only the pin follows the
+//! timeline.
+//!
+//! Durations in carrier cycles become ticks on the scale `it-ticks` already
+//! sets, 301 ticks being 301 µs (Eq. (1)), so a board that rescales one
+//! rescales both.
 //!
 //! # The KC series: `series = "kc"`
 //!
@@ -191,8 +223,11 @@ const CLASS_NAME: &str = "st.st25dv";
 /// Two since the KC series: the chunk carries whether the running write cycle
 /// is an I²C write's, and the phase codes gained the two RF switch commands.
 /// Three: it also carries an `RFSwitchOff` owed to the end of an RF write.
-/// Pre-1.0 and no migration.
-const STATE_VERSION: u32 = 3;
+/// Four: the RF timeline — when the air is next free, the `RF_ACTIVITY`
+/// windows and the `GPO` actions owed to a response's EOF — appended after
+/// the bit engine's state; [`migrations`] carries a v3 chunk forward with an
+/// empty timeline.
+const STATE_VERSION: u32 = 4;
 
 /// The seven-bit address of the user half: `1010 0 1 1` (§6.3, Table 88, with
 /// `E2 = 0`). A machine file sees it as `0xA6`/`0xA7` on the wire.
@@ -251,6 +286,35 @@ const IT_SCALE: u64 = 30_100;
 
 /// The per-step subtrahend of Eq. (1), on [`IT_SCALE`]'s scale.
 const IT_STEP: u64 = 3_765;
+
+/// Carrier cycles (fc = 13.56 MHz) in an `IT_TIME = 0` pulse, times 100:
+/// 301 µs × 13.56 cycles/µs = 4081.56. With `it-ticks` ticks being 301 µs,
+/// `cycles × it_ticks × 100 / FC_PER_IT_X100` is a duration in ticks, in
+/// integers.
+const FC_PER_IT_X100: u64 = 408_156;
+
+/// t1 nominal, the response delay, in carrier cycles (DS13519 Table 103).
+const T1_NOM_FC: u64 = 4_352;
+
+/// t2 minimum, the earliest a reader sends its next request after a
+/// response's EOF, in carrier cycles (Table 103).
+const T2_MIN_FC: u64 = 4_192;
+
+/// A response's SOF, and its EOF, at the high data rate with one subcarrier
+/// (ISO/IEC 15693-2): 151.04 µs each.
+const RESP_DELIM_FC: u64 = 2_048;
+
+/// One response bit at 26.48 kbit/s: 37.76 µs.
+const RESP_BIT_FC: u64 = 512;
+
+/// A request's SOF in 1-out-of-4 coding: 75.52 µs.
+const REQ_SOF_FC: u64 = 1_024;
+
+/// A request's EOF, and one request bit, in 1-out-of-4 coding: 37.76 µs.
+const REQ_BIT_FC: u64 = 512;
+
+/// The most entries a snapshot's RF timeline may carry; more is corrupt.
+const TIMELINE_CAP: u32 = 4_096;
 
 // ---------------------------------------------------------------------------
 // Register addresses and bits
@@ -770,6 +834,18 @@ struct State {
     /// programming completes (DS13519 §5.3.1).
     rf_off_owed: bool,
 
+    // -- the RF timeline (see "A command takes time on the air") -----------
+    /// The tick the air is free for the next request: the last response's
+    /// EOF plus t2.
+    rf_clear: u64,
+    /// `RF_ACTIVITY` windows, `[from, until)`: request EOF to response EOF.
+    activity: Vec<(u64, u64)>,
+    /// What `GPO` owes a response's EOF, in time order.
+    owed: Vec<(u64, Owed)>,
+    /// The RF command being executed, while it is. Never outlives the lock
+    /// that set it, so it is not saved.
+    rf_cmd: Option<RfCmd>,
+
     // -- the I²C transaction ----------------------------------------------
     /// Where in a transaction the part is.
     phase: Phase,
@@ -807,6 +883,50 @@ struct State {
     ///
     /// Not saved either, and for the same reason: it is another device's pin.
     lpd: bool,
+}
+
+/// A `GPO` action owed to an instant on the RF timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owed {
+    /// An `IT_TIME` pulse begins.
+    Pulse,
+    /// Manage GPO's `RF_USER` level becomes this.
+    User(bool),
+}
+
+impl Owed {
+    /// A stable code, for the snapshot.
+    const fn code(self) -> u8 {
+        match self {
+            Owed::Pulse => 0,
+            Owed::User(false) => 1,
+            Owed::User(true) => 2,
+        }
+    }
+
+    /// The inverse; `None` for a code no build writes.
+    const fn from_code(code: u8) -> Option<Owed> {
+        match code {
+            0 => Some(Owed::Pulse),
+            1 => Some(Owed::User(false)),
+            2 => Some(Owed::User(true)),
+            _ => None,
+        }
+    }
+}
+
+/// What the RF command being executed has asked of `GPO`, which waits for
+/// its response's EOF.
+#[derive(Debug, Clone, Copy, Default)]
+struct RfCmd {
+    /// The request's EOF: where this command stands on the timeline.
+    start: u64,
+    /// An enabled event wants an `IT_TIME` pulse.
+    pulse: bool,
+    /// Manage GPO set or reset `RF_USER`.
+    user: Option<bool>,
+    /// The command started an EEPROM write, so the response waits for it.
+    wrote: bool,
 }
 
 /// Everything both halves of the part reach.
@@ -881,6 +1001,15 @@ impl Shared {
         if state.pulsing {
             soonest(state.pulse_until);
         }
+        for &(from, until) in &state.activity {
+            if from > state.ticks {
+                soonest(from);
+            }
+            soonest(until);
+        }
+        if let Some(&(at, _)) = state.owed.first() {
+            soonest(at);
+        }
         self.next_event.store(next, Ordering::Relaxed);
     }
 
@@ -937,6 +1066,16 @@ impl Shared {
         self.it_ticks.saturating_mul(scaled) / IT_SCALE
     }
 
+    /// `cycles` of the 13.56 MHz carrier in ticks, rounded up and never zero,
+    /// on the scale `it-ticks` sets ("A command takes time on the air").
+    fn fc_ticks(&self, cycles: u64) -> u64 {
+        cycles
+            .saturating_mul(self.it_ticks)
+            .saturating_mul(100)
+            .div_ceil(FC_PER_IT_X100)
+            .max(1)
+    }
+
     /// The mailbox watchdog, in ticks (Table 17), or `None` for infinite.
     fn wdg_duration(&self, state: &State) -> Option<u64> {
         let wdg = u32::from(self.series.mb_wdg(&state.sys));
@@ -947,12 +1086,9 @@ impl Shared {
         Some(self.wdg_ticks.saturating_mul(1u64 << (wdg - 1)))
     }
 
-    /// What the `GPO` pin is doing.
-    ///
-    /// `RF_ACTIVITY` is absent on purpose: Table 26 makes it a *level* that
-    /// lasts from a request's EOF to its response's EOF, and a door delivers a
-    /// command at one virtual instant, so the level would have zero width. The
-    /// status bit is still set — firmware polling `IT_STS_Dyn` sees the access.
+    /// What the `GPO` pin is doing: every enabled event ORed onto the one pin
+    /// (§5.4.1, "multi interruption mode") — a pulse, or an `RF_ACTIVITY`
+    /// window the tick stands in — unless `RF_USER` holds it.
     fn gpo_level(&self, state: &State) -> Drive {
         if state.gpo_dyn & gpo_bit::GPO_EN == 0 {
             // Table 33: either enable at zero leaves the pin idle. Bit 7 of
@@ -966,6 +1102,13 @@ impl Shared {
             return self.gpo_style.asserted();
         }
         if state.pulsing {
+            return self.gpo_style.asserted();
+        }
+        if state
+            .activity
+            .iter()
+            .any(|&(from, until)| from <= state.ticks && state.ticks < until)
+        {
             return self.gpo_style.asserted();
         }
         self.gpo_style.idle()
@@ -1196,6 +1339,19 @@ impl Shared {
                     self.rf_switch(&mut state, true, end);
                 }
             }
+            // The RF timeline: what a response's EOF owes the pin, in order,
+            // and the RF_ACTIVITY windows that have closed.
+            while let Some(&(at, owed)) = state.owed.first() {
+                if at > target {
+                    break;
+                }
+                state.owed.remove(0);
+                match owed {
+                    Owed::Pulse => self.pulse_from(&mut state, at),
+                    Owed::User(level) => state.rf_user = level,
+                }
+            }
+            state.activity.retain(|&(_, until)| until > target);
             if state.pulsing && target >= state.pulse_until {
                 state.pulsing = false;
             }
@@ -1250,6 +1406,12 @@ impl Shared {
         // GPO output is disabled" — so the status bits land unconditionally.
         state.it_sts |= status;
         if enables == 0 || state.gpo_dyn & enables == 0 {
+            return;
+        }
+        if let Some(cmd) = state.rf_cmd.as_mut() {
+            // An RF command's pulse waits for its response's EOF, which is
+            // not known until the command is done (`rf::execute`).
+            cmd.pulse = true;
             return;
         }
         let now = self.now(state);
@@ -2203,6 +2365,10 @@ impl State {
             rf_user: false,
             i2c_wip: false,
             rf_off_owed: false,
+            rf_clear: 0,
+            activity: Vec::new(),
+            owed: Vec::new(),
+            rf_cmd: None,
             phase: Phase::Idle,
             e2: false,
             addr: 0,
@@ -2261,6 +2427,9 @@ impl Device for St25dv {
             state.rf_user = false;
             state.i2c_wip = false;
             state.rf_off_owed = false;
+            state.rf_clear = 0;
+            state.activity.clear();
+            state.owed.clear();
             state.phase = Phase::Idle;
             state.addr = 0;
             state.written = 0;
@@ -2316,7 +2485,22 @@ impl Device for St25dv {
         // bookkeeping — `staged`, `pwd_buf` and the rest — because the bit
         // engine below carries where in the transfer the part is, and a
         // snapshot taken mid-command resumes there.
-        self.wires.snapshot().write(w)
+        self.wires.snapshot().write(w)?;
+        // v4: the RF timeline, after the bit engine so that a v3 chunk is a
+        // prefix of this one ([`migrations`]).
+        let state = self.shared.state.lock();
+        w.write_u64(state.rf_clear)?;
+        w.write_u32(u32::try_from(state.activity.len()).unwrap_or(u32::MAX))?;
+        for &(from, until) in &state.activity {
+            w.write_u64(from)?;
+            w.write_u64(until)?;
+        }
+        w.write_u32(u32::try_from(state.owed.len()).unwrap_or(u32::MAX))?;
+        for &(at, owed) in &state.owed {
+            w.write_u64(at)?;
+            w.write_u8(owed.code())?;
+        }
+        Ok(())
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -2355,6 +2539,34 @@ impl Device for St25dv {
         let e2 = r.read_bool()?;
         let addr = r.read_u16()?;
         let bits = SlaveWiresState::read(r)?;
+        let rf_clear = r.read_u64()?;
+        let windows = r.read_u32()?;
+        if windows > TIMELINE_CAP {
+            return Err(Error::State(alloc::format!(
+                "{CLASS_NAME}: {windows} RF_ACTIVITY windows is not a timeline"
+            )));
+        }
+        let mut activity = Vec::with_capacity(windows as usize);
+        for _ in 0..windows {
+            let from = r.read_u64()?;
+            let until = r.read_u64()?;
+            activity.push((from, until));
+        }
+        let count = r.read_u32()?;
+        if count > TIMELINE_CAP {
+            return Err(Error::State(alloc::format!(
+                "{CLASS_NAME}: {count} owed GPO actions is not a timeline"
+            )));
+        }
+        let mut owed = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let at = r.read_u64()?;
+            let code = r.read_u8()?;
+            let action = Owed::from_code(code).ok_or_else(|| {
+                Error::State(alloc::format!("{CLASS_NAME}: owed GPO action {code}"))
+            })?;
+            owed.push((at, action));
+        }
 
         let drive = {
             let mut state = self.shared.state.lock();
@@ -2395,6 +2607,10 @@ impl Device for St25dv {
             state.rf_user = rf_user;
             state.i2c_wip = i2c_wip;
             state.rf_off_owed = rf_off_owed;
+            state.rf_clear = rf_clear;
+            state.activity = activity;
+            state.owed = owed;
+            state.rf_cmd = None;
             state.phase = phase;
             state.e2 = e2;
             state.addr = addr;
@@ -2476,10 +2692,11 @@ impl Device for St25dv {
 
     // -- lazily advanced (`ROADMAP.md` §4.2) ---------------------------------
 
-    /// Yes, and for three reasons: the internal write cycle of §6.4.3, the
-    /// `IT_TIME` pulse of Eq. (1), and the mailbox watchdog of Table 17. The
-    /// first is sampled — a master polls for its end — and the other two are
-    /// scheduled, which is what [`Device::next_event_tick`] is for.
+    /// Yes, and for four reasons: the internal write cycle of §6.4.3, the
+    /// `IT_TIME` pulse of Eq. (1), the mailbox watchdog of Table 17, and the
+    /// RF timeline — `RF_ACTIVITY` windows and what a response's EOF owes
+    /// `GPO`. The first is sampled — a master polls for its end — and the
+    /// others are scheduled, which is what [`Device::next_event_tick`] is for.
     fn is_lazy(&self) -> bool {
         true
     }
@@ -2631,6 +2848,25 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// [`Error::Config`] if the class is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS_NAME, |props| Ok(Arc::new(St25dv::new(props)?)))
+}
+
+/// Register the snapshot steps that carry an older `st.st25dv` chunk forward.
+///
+/// v3 -> v4 appends the RF timeline after the bit engine's state: the air
+/// free now, no `RF_ACTIVITY` window, nothing owed to a response's EOF —
+/// which is what a v3 build's tag, whose events had no width, was doing.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered for this class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 3, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_u64(0)?;
+        out.write_u32(0)?;
+        out.write_u32(0)
+    })
 }
 
 /// What the validator should know about `st.st25dv`.

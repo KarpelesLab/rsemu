@@ -276,7 +276,10 @@ fn a_reader_writing_blocks_changes_where_the_run_ends_up() {
         "the RF write cycle is still running"
     );
     bus.stop();
-    for _ in 0..5 {
+    // tW is 5 ms at 1 MHz, and it starts at the write request's EOF — which
+    // came after the inventory's ~4 ms answer had left the air, not at the
+    // slice the host posted it in.
+    for _ in 0..10 {
         machine.run_for(SLICE).expect("tW is 5 ms at 1 MHz");
     }
     assert_eq!(i2c_read(&bus, 0x0010, 4), vec![0xde, 0xad, 0xbe, 0xef]);
