@@ -32,6 +32,10 @@
 //! `UIHVAL` is taken in the same byte order the digest is written in: the
 //! words as they sit in memory, a big-endian hash word each.
 //!
+//! A pass that ends on a descriptor with `EOM` ends the monitoring, and the
+//! ICM reads disabled again (`SR.ENABLE` clear), so a driver can load the
+//! next `UIHVAL` and enable it for the next block of a long message.
+//!
 //! The pass runs at once, inside the write that enables the ICM, and once:
 //! the part's automatic monitoring — going round a wrapped list for ever,
 //! comparing against the digests it wrote — is not modelled, and neither are
@@ -348,6 +352,15 @@ impl Icm {
             }
             match self.region(ctx, rid) {
                 Some(rcfg) if rcfg & (EOM | WRAP) == 0 => {}
+                // "The current descriptor terminates the Main List" and the
+                // monitoring with it (§26.8.11.2, `EOM`): the ICM is idle
+                // again, so firmware may load a new `UIHVAL` and enable it
+                // for the next pass — the way a driver feeds a long message
+                // through block by block.
+                Some(rcfg) if rcfg & EOM != 0 => {
+                    self.state.lock().enabled = false;
+                    break;
+                }
                 _ => break,
             }
         }
