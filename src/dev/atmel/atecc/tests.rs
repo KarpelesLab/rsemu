@@ -1097,6 +1097,57 @@ fn an_encrypted_write_is_xored_with_the_session_key_and_carries_a_mac() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn sda_held_low_past_twlo_wakes_an_i2c_part() {
+    // §6.1: the wake is SDA low for tWLO, whoever holds it there. A BitBox02
+    // drives the pin as a GPIO for the pulse and then hands it back to its
+    // I²C controller; the part sees only the pin.
+    let (dev, bus) = build(&[("watchdog-ticks", Value::Uint(0))]);
+    let src = WireId::new(7);
+    let pin = dev.sink(line::SDA_NAME, &[src]).expect("an SDA pin");
+    pin.sink.set_level(src, pin.line, Level::High);
+    pin.sink.set_level(src, pin.line, Level::Low);
+    dev.advance_to(29);
+    pin.sink.set_level(src, pin.line, Level::High);
+    assert!(
+        !dev.awake(),
+        "29 µs is shorter than the 30 µs this model takes"
+    );
+    pin.sink.set_level(src, pin.line, Level::Low);
+    dev.advance_to(29 + 60);
+    pin.sink.set_level(src, pin.line, Level::High);
+    assert!(dev.awake(), "60 µs is a wake");
+    assert_eq!(read_packet(&bus), WAKE_TOKEN.to_vec());
+}
+
+#[test]
+fn slots_locked_comes_up_locked_on_a_data_locked_part_only() {
+    let slot_locked = |dev: &Atecc| {
+        let s = dev.shared.state.lock();
+        u16::from_le_bytes([s.config[SLOTLOCKED_OFFSET], s.config[SLOTLOCKED_OFFSET + 1]])
+    };
+    let props = |lock: &str| {
+        [
+            ("config", Value::Media(Media::new("config", config_image()))),
+            ("data", Value::Media(Media::new("data", data_image()))),
+            ("lock", Value::Str(lock.into())),
+            ("slots-locked", Value::Uint(0b111)),
+        ]
+    };
+    let (dev, _) = build(&props("data"));
+    assert_eq!(
+        slot_locked(&dev),
+        0xfff8,
+        "slots 0-2 locked: their bits clear"
+    );
+    let (dev, _) = build(&props("config"));
+    assert_eq!(
+        slot_locked(&dev),
+        0xffff,
+        "no slot locks before the data zone does"
+    );
+}
+
+#[test]
 fn the_device_sleeps_after_the_watchdog_and_needs_a_new_wake() {
     // The default watchdog, this time: §6.3's tWATCHDOG, after which the part
     // puts *itself* to sleep with nobody talking to it. Firmware that does not
@@ -2359,18 +2410,23 @@ fn a_v2_snapshot_upgrades_through_every_version_to_the_current_one() {
     assert!(!dev.shared.state.lock().gpio_up);
     let gpio = encoded_len(|w| GpioTail::default().write(w).unwrap());
     let tail = encoded_len(|w| Tail::default().write(w).unwrap());
-    // v2 wrote everything but both tails; v3 everything but the GPIO one.
-    assert_eq!(upgraded(&older(&now, gpio + tail, 2)), now);
-    assert_eq!(upgraded(&older(&now, gpio, 3)), now);
+    // v6's SDA tick, after everything else: a part not mid-pulse.
+    let sda = encoded_len(|w| w.write_u64(u64::MAX).unwrap());
+    // v2 wrote everything but the tails; v3 everything but the GPIO one and
+    // v6's; v5 everything but v6's.
+    assert_eq!(upgraded(&older(&now, gpio + tail + sda, 2)), now);
+    assert_eq!(upgraded(&older(&now, gpio + sda, 3)), now);
+    assert_eq!(upgraded(&older(&now, sda, 5)), now);
 }
 
 /// `v_now` as a v4 build wrote it: everything before v5's GPIO tail, then
 /// v4's authorised slot (`0xFF` for none) and GPIO level.
 fn as_v4(v_now: &[u8], auth: u8, level: u8) -> Vec<u8> {
     let gpio = encoded_len(|w| GpioTail::default().write(w).unwrap());
+    let sda = encoded_len(|w| w.write_u64(u64::MAX).unwrap());
     let reader = StateReader::new(v_now).unwrap();
     let (_, _, body) = reader.load_raw("atecc").unwrap();
-    let mut old = body[..body.len() - gpio].to_vec();
+    let mut old = body[..body.len() - gpio - sda].to_vec();
     old.extend_from_slice(&[auth, level]);
     let mut shape = MachineShape::new();
     shape.add_device("atecc", CLASS_NAME).unwrap();

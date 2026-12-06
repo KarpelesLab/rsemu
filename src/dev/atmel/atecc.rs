@@ -30,6 +30,9 @@
 //! * **The I²C transport** (§7.1): the seven-bit address the `I2C_Address`
 //!   config byte selects, and the *word address* byte that opens every write —
 //!   `0x00` Reset, `0x01` Sleep, `0x02` Idle, `0x03` Command.
+//!   The wake (§6.1) is either the address `0x00` at a low bit rate, as a
+//!   controller makes it, or the `sda` pin itself held low past tWLO, as a
+//!   board that bit-bangs the pulse on a GPIO makes it (`SdaWake`).
 //! * **The SWI transport** (DS40002249B §8), on [`crate::bus::swi`]: the
 //!   eight-token flags — `0x77` command, `0x88` transmit, `0xBB` idle, `0xCC`
 //!   sleep — the `0x7F`/`0x7D` bit tokens that carry a group least-significant
@@ -344,7 +347,7 @@ const CLASS_NAME: &str = "atmel.atecc";
 /// context, the session binding and the message-digest buffer; 4 the
 /// authorised slot and a GPIO level; 5 replaces that with the GPIO pin and
 /// the authorisation registers ([`migrations`]).
-const STATE_VERSION: u32 = 5;
+const STATE_VERSION: u32 = 6;
 
 /// The port the SWI GPIO — `SCL` on a single-wire part — drives (see "The
 /// SWI GPIO" in the module docs).
@@ -929,6 +932,9 @@ fn response(body: &[u8]) -> Vec<u8> {
 pub struct Atecc {
     shared: Arc<Shared>,
     wires: Arc<SlaveWires>,
+    /// The SDA sinks handed out: a net holds its sinks weakly, so the device
+    /// keeps them.
+    sda_sinks: Mutex<Vec<Arc<SdaWake>>>,
     /// The bus to hook onto at realize time, if the machine named one.
     bus: Option<Arc<I2cBus>>,
     /// The single wire to hook onto at realize time, likewise.
@@ -1068,6 +1074,9 @@ struct State {
     /// The tick tTIMEOUT-SWI puts the part to sleep on, or [`NO_EVENT`]
     /// (§8.3.1).
     swi_timeout_at: u64,
+    /// The tick the I²C part's SDA pin went low on, while it is low, or
+    /// [`NO_EVENT`]: how long it stays there decides a wake (§6.1).
+    sda_low_since: u64,
     /// The deterministic byte source everything "random" comes from.
     stream: Stream,
 }
@@ -1161,6 +1170,7 @@ impl Atecc {
         let serial = r.optional_str("serial")?.map(String::from);
         let drive = r.optional_str("drive")?.map(String::from);
         let lock = r.or_str("lock", "none")?;
+        let slots_locked: u64 = r.or("slots-locked", 0u64)?;
         let exec_scale: u64 = r.or("exec-scale", 1u64)?;
         let watchdog_ticks: u64 = r.or("watchdog-ticks", DEFAULT_WATCHDOG_TICKS)?;
         let swi_timeout_ticks: u64 = r.or("swi-timeout-ticks", DEFAULT_SWI_TIMEOUT_TICKS)?;
@@ -1258,6 +1268,7 @@ impl Atecc {
             swi_out: false,
             swi_out_bit: 0,
             swi_timeout_at: NO_EVENT,
+            sda_low_since: NO_EVENT,
             stream: Stream::new(seed),
         };
         if let Some(image) = config {
@@ -1314,8 +1325,13 @@ impl Atecc {
         // interface selection and the address.
         state.config[LOCKVALUE_OFFSET] = if lock_data { LOCKED } else { UNLOCKED };
         state.config[LOCKCONFIG_OFFSET] = if lock_config { LOCKED } else { UNLOCKED };
-        state.config[SLOTLOCKED_OFFSET] = 0xff;
-        state.config[SLOTLOCKED_OFFSET + 1] = 0xff;
+        // `SlotLocked` is the `Lock` command's to clear, slot by slot, and
+        // only once the data zone is locked (§2.2.5): every slot is unlocked
+        // unless `slots-locked` names some on a part that comes up
+        // data-locked — provisioned, as a part leaves a factory.
+        let slots = if lock_data { !slots_locked } else { 0xffff };
+        state.config[SLOTLOCKED_OFFSET] = slots as u8;
+        state.config[SLOTLOCKED_OFFSET + 1] = (slots >> 8) as u8;
 
         // A file the *host* installed under the drive's name — `--drive
         // se=se.bin` — and, unless it is blank, the part itself, which wins
@@ -1385,6 +1401,7 @@ impl Atecc {
         Ok(Atecc {
             shared,
             wires,
+            sda_sinks: Mutex::with_rank(LockRank::WIRE, Vec::new()),
             bus,
             swi,
         })
@@ -3988,6 +4005,60 @@ impl Shared {
     }
 }
 
+/// The SDA pin of an I²C part, watched for the wake (§6.1): "the SDA pin
+/// held low for a period greater than tWLO". The bit-level I²C front end
+/// gets every level as before; this adds the pulse width.
+///
+/// The width is measured in the part's own clock, which by the convention
+/// [`DEFAULT_WATCHDOG_TICKS`] states is a 1 MHz domain, so a tick is a
+/// microsecond and `wake-low-ns` is compared in those. A part that is
+/// already awake ignores it, as one ignores a wake token. Firmware that
+/// bit-bangs the pulse on a GPIO and then hands the pin back to its I²C
+/// controller (a BitBox02's `i2c_ecc_wake`) is the case this exists for.
+struct SdaWake {
+    inner: Arc<dyn crate::core::wire::WireSink>,
+    wires: Arc<SlaveWires>,
+    shared: Arc<Shared>,
+}
+
+impl core::fmt::Debug for SdaWake {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SdaWake").finish_non_exhaustive()
+    }
+}
+
+impl crate::core::wire::WireSink for SdaWake {
+    fn set_level(&self, src: crate::core::wire::WireId, line: u32, level: Level) {
+        self.inner.set_level(src, line, level);
+        let low = self.wires.sda().net().is_low();
+        let woke = {
+            let mut state = self.shared.state.lock();
+            let now = self.shared.now(&state);
+            self.shared.expire_watchdog(&mut state, now);
+            if low {
+                if state.sda_low_since == NO_EVENT {
+                    state.sda_low_since = now;
+                }
+                false
+            } else if state.sda_low_since != NO_EVENT {
+                let held = now.saturating_sub(state.sda_low_since);
+                state.sda_low_since = NO_EVENT;
+                let wake = state.power != Power::Awake
+                    && held.saturating_mul(1000) >= self.shared.wake_low_ns;
+                if wake {
+                    self.shared.wake(&mut state, now);
+                }
+                wake
+            } else {
+                false
+            }
+        };
+        if woke {
+            self.shared.refresh_gpio();
+        }
+    }
+}
+
 impl SwiSlave for Shared {
     fn token(&self, token: Token, low_ns: u64) {
         let mut state = self.state.lock();
@@ -4182,12 +4253,14 @@ impl Device for Atecc {
         state.stream.save(w)?;
         let tail = Tail::of(&state);
         let gpio = GpioTail::of(&state);
+        let sda_low_since = state.sda_low_since;
         drop(state);
         self.wires.snapshot().write(w)?;
-        // Version 3's tail, after everything version 2 wrote, and version 5's
-        // after that (`migrations`).
+        // Version 3's tail, after everything version 2 wrote, version 5's
+        // after that, and version 6's last (`migrations`).
         tail.write(w)?;
-        gpio.write(w)
+        gpio.write(w)?;
+        w.write_u64(sda_low_since)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -4271,10 +4344,12 @@ impl Device for Atecc {
         self.wires.restore(bits);
         let tail = Tail::read(r)?;
         let gpio = GpioTail::read(r)?;
+        let sda_low_since = r.read_u64()?;
         {
             let mut state = self.shared.state.lock();
             tail.apply(&mut state);
             gpio.apply(&mut state);
+            state.sda_low_since = sda_low_since;
         }
         self.shared.refresh_gpio();
         Ok(())
@@ -4294,10 +4369,19 @@ impl Device for Atecc {
                 sink: self.wires.sink(line::SCL, sources),
                 line: line::SCL,
             }),
-            line::SDA_NAME => Some(crate::core::device::SinkPin {
-                sink: self.wires.sink(line::SDA, sources),
-                line: line::SDA,
-            }),
+            line::SDA_NAME => {
+                let wake = Arc::new(SdaWake {
+                    inner: self.wires.sink(line::SDA, sources),
+                    wires: Arc::clone(&self.wires),
+                    shared: Arc::clone(&self.shared),
+                });
+                self.sda_sinks.lock().push(Arc::clone(&wake));
+                let sink: Arc<dyn crate::core::wire::WireSink> = wake;
+                Some(crate::core::device::SinkPin {
+                    sink,
+                    line: line::SDA,
+                })
+            }
             _ => None,
         }
     }
@@ -4424,6 +4508,12 @@ pub static ATECC_CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the name a host medium holding the whole part (1408 bytes) is looked for under; \
                       written back when the run ends",
+        },
+        PropertySpec {
+            name: "slots-locked",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "with lock = data, the slots that come up individually locked: bit n for slot n (SlotLocked, §2.2.5)",
         },
         PropertySpec {
             name: "lock",
@@ -4653,6 +4743,13 @@ impl GpioTail {
 ///
 /// [`Error::State`] if a step is already registered for this class.
 pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    // Version 6 appended the SDA pin's low-since tick; a version 5 part was
+    // never mid-pulse, because nothing watched the pin.
+    migrations.register(CLASS_NAME, 5, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_u64(NO_EVENT)
+    })?;
     migrations.register(CLASS_NAME, 2, |r, out| {
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
@@ -4731,6 +4828,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("serial", ValueKind::Str))
         .prop(PropSchema::new("drive", ValueKind::Str))
         .prop(PropSchema::new("lock", ValueKind::Str))
+        .prop(PropSchema::new("slots-locked", ValueKind::Uint).range(0, 0xffff))
         .prop(PropSchema::new("exec-scale", ValueKind::Uint))
         .prop(PropSchema::new("watchdog-ticks", ValueKind::Uint))
         .prop(PropSchema::new("swi-timeout-ticks", ValueKind::Uint))
