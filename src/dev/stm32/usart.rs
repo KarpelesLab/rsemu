@@ -855,13 +855,13 @@ impl Registers {
             || (sr & ISR_RXFT != 0 && state.cr3 & CR3_RXFTIE != 0)
     }
 
-    /// Whether an access of `len` bytes at `offset` is one this layout takes:
-    /// a word, or on the bridged layouts a naturally aligned byte or
-    /// half-word (see [`MemOps::constraints`]).
+    /// Whether an access of `len` bytes at `offset` is one the bridge takes:
+    /// a word, or a naturally aligned byte or half-word (see
+    /// [`MemOps::constraints`]).
     fn lane_access(&self, offset: u64, len: usize) -> bool {
         match len {
             4 => true,
-            1 | 2 => self.variant != Variant::F4 && offset.is_multiple_of(len as u64),
+            1 | 2 => offset.is_multiple_of(len as u64),
             _ => false,
         }
     }
@@ -2187,18 +2187,16 @@ impl MemOps for Registers {
     }
 
     fn constraints(&self) -> AccessConstraints {
-        if self.variant == Variant::F4 {
-            // "The peripheral registers have to be accessed by words (32
-            // bits)" — RM0090 §30.6, and that is the model for the F4 layout:
-            // its bridge's narrow-access rule was not checked against RM0090.
-            return AccessConstraints::word(Width::U32, Endian::Little);
-        }
-        // RM0434 §36.8 says words too, but the register is behind the AHB/APB
+        // RM0434 §36.8 says words, but the register is behind the AHB/APB
         // bridge, which "changes any AHB byte or half-word transfer into a
         // 32-bit APB transfer" (§13.4.6) rather than faulting it — and a DMA
         // channel with `PSIZE` = byte, which is how every HAL UART DMA is
         // set up, depends on it. So narrow accesses are taken, naturally
-        // aligned, and widened in `read`/`write`.
+        // aligned, and widened in `read`/`write`. The F1/F2/F4 layout sits
+        // behind the same kind of bridge: RM0090 §2.1 (and RM0033 §2.1 for
+        // the F2) has a 16- or 8-bit APB access "transformed into a 32-bit
+        // access" with the data duplicated, and §30.6 itself allows
+        // half-words.
         AccessConstraints::word(Width::U32, Endian::Little).with_widths(Width::U8, Width::U32)
     }
 }
@@ -3482,17 +3480,52 @@ mod tests {
             .read(map.sr + 2, &mut half, MemAttrs::DEFAULT)
             .expect("aligned half-word");
         assert_eq!(u32::from(u16::from_le_bytes(half)), isr >> 16);
-        // Misaligned is still refused, and the F4 layout keeps words only.
+        // Misaligned is still refused.
         assert!(
             usart
                 .regs
                 .read(map.sr + 1, &mut half, MemAttrs::DEFAULT)
                 .is_err()
         );
-        let (f4, _port, f4map) = wired(Variant::F4);
+    }
+
+    #[test]
+    fn the_f4_layout_takes_a_byte_wide_dma_read_of_dr() {
+        // RM0090 §2.1: an 8- or 16-bit APB access becomes a 32-bit one, so a
+        // DMA stream with PSIZE = byte reading DR (the HAL's UART receive)
+        // takes the character rather than faulting with TEIF.
+        let (usart, port, map) = wired(Variant::F4);
+        enable(&usart, map);
+        port.feed(b"z");
+        tick(&usart);
+        let mut byte = [0u8; 1];
+        usart
+            .regs
+            .read(map.rdr, &mut byte, MemAttrs::DEFAULT)
+            .expect("the F4 bridge takes a byte");
+        assert_eq!(byte, *b"z");
+        assert_eq!(peek_debug(&usart, map.sr) & SR_RXNE, 0, "consumed");
+        // A byte write of DR sends one character.
+        usart
+            .regs
+            .write(map.tdr, b"y", MemAttrs::DEFAULT)
+            .expect("the F4 bridge takes a byte");
+        for _ in 0..4 {
+            tick(&usart);
+        }
+        assert_eq!(port.drain(), b"y");
+        // RM0090 §30.6's own half-word access, on SR's low half.
+        let sr = peek_debug(&usart, map.sr);
+        let mut half = [0u8; 2];
+        usart
+            .regs
+            .read(map.sr, &mut half, MemAttrs::DEFAULT)
+            .expect("aligned half-word");
+        assert_eq!(u32::from(u16::from_le_bytes(half)), sr & 0xffff);
         assert!(
-            f4.regs
-                .read(f4map.rdr, &mut byte, MemAttrs::DEFAULT)
+            usart
+                .regs
+                .read(map.sr + 1, &mut half, MemAttrs::DEFAULT)
                 .is_err()
         );
     }
@@ -3618,16 +3651,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_full_word_is_a_legal_access() {
+    fn a_misaligned_or_odd_width_access_is_refused() {
         let (usart, _port, map) = wired(Variant::F4);
-        let mut byte = [0u8; 1];
+        let mut three = [0u8; 3];
         assert_eq!(
-            usart.regs.read(map.sr, &mut byte, MemAttrs::DEFAULT),
+            usart.regs.read(map.sr, &mut three, MemAttrs::DEFAULT),
+            Err(BusError::BadAccess)
+        );
+        let mut half = [0u8; 2];
+        assert_eq!(
+            usart.regs.read(map.sr + 1, &mut half, MemAttrs::DEFAULT),
             Err(BusError::BadAccess)
         );
         assert_eq!(
             usart.regs.constraints(),
-            AccessConstraints::word(Width::U32, Endian::Little)
+            AccessConstraints::word(Width::U32, Endian::Little).with_widths(Width::U8, Width::U32)
         );
     }
 
