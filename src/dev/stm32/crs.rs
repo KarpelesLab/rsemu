@@ -81,9 +81,16 @@
 //! - **RM0432 Rev 9** (STM32L4+), §7: the same registers, with one variant
 //!   (§7.3, Table 39). STM32L4R/L4S have the 6-bit `TRIM` modelled here;
 //!   STM32L4P5/L4Q5 have a 7-bit `TRIM` (bits 14:8) whose reset value is 64,
-//!   so `CR` resets to `0x0000_4000`. This class is the 6-bit block; an
-//!   L4P5/L4Q5 board would need a variant of it. RM0432 also names the
+//!   so `CR` resets to `0x0000_4000`. The default `variant = "l4"` is the
+//!   6-bit block; `variant = "u5"` is the 7-bit one. RM0432 also names the
 //!   shared vector 82, `HASH_CRS`.
+//! - **RM0456 Rev 7** (STM32U5), chapter "Clock recovery system (CRS)": the
+//!   same registers with the 7-bit `TRIM` resetting to 64 (`variant =
+//!   "u5"`; `CRS_CR_TRIM_Msk` is `0x7F << 8` in `stm32u585xx.h`). §2.3 puts
+//!   the block at `0x4000_6000` (Secure alias `0x5000_6000`), the RCC bits
+//!   are bit 24 of `RCC_APB1ENR1`/`RCC_APB1RSTR1`, GTZC1 gates it at
+//!   `SECCFGR1`/`PRIVCFGR1` bit 15 (`GTZC_CFGR1_CRS_Pos`), and its vector
+//!   is `CRS_IRQn`, 74, of its own.
 //!
 //! # Known differences from the reference manuals
 //!
@@ -115,9 +122,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
-use crate::core::props::Props;
+use crate::core::props::{Props, ValueKind};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
@@ -125,7 +132,7 @@ use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
 use crate::machine::Instance;
-use crate::machine::validate::{ClassSchema, PortDir};
+use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 /// The class name a machine description writes.
 const CLASS_NAME: &str = "st.crs";
@@ -152,13 +159,49 @@ pub const CR_CEN: u32 = 1 << 5;
 pub const CR_AUTOTRIMEN: u32 = 1 << 6;
 /// `CR.SWSYNC`, bit 7: write one for a software sync event.
 pub const CR_SWSYNC: u32 = 1 << 7;
-/// `CR.TRIM`, bits 13:8.
-const CR_TRIM: u32 = 0x3f << 8;
+/// `CR`'s reset value on the `u5` variant: `TRIM = 64`, the middle of its
+/// 7-bit range (RM0456, `CRS_CR`).
+pub const CR_RESET_U5: u32 = 0x0000_4000;
 /// The four interrupt enables in `CR`, and the four flags in `ISR` they
 /// enable: `SYNCOK`, `SYNCWARN`, `ERR`, `ESYNC`.
 const EVENTS: u32 = 0x0f;
-/// Every `CR` bit that is stored. `SWSYNC` is not: it is a strobe.
-const CR_STORED: u32 = EVENTS | CR_CEN | CR_AUTOTRIMEN | CR_TRIM;
+
+/// Which `TRIM` field the block has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Variant {
+    /// A 6-bit `TRIM` (bits 13:8) resetting to 32: the WB, the L4 and the
+    /// L4R/L4S.
+    #[default]
+    L4,
+    /// A 7-bit `TRIM` (bits 14:8) resetting to 64: the STM32U5 (RM0456,
+    /// `CRS_CR`; `CRS_CR_TRIM_Msk` is `0x7F << 8` in `stm32u585xx.h`), and
+    /// the L4P5/L4Q5 block RM0432 §7.3 describes.
+    U5,
+}
+
+impl Variant {
+    /// `CR.TRIM`'s mask.
+    const fn trim(self) -> u32 {
+        match self {
+            Variant::L4 => 0x3f << 8,
+            Variant::U5 => 0x7f << 8,
+        }
+    }
+
+    /// Every `CR` bit that is stored. `SWSYNC` is not: it is a strobe.
+    const fn cr_stored(self) -> u32 {
+        EVENTS | CR_CEN | CR_AUTOTRIMEN | self.trim()
+    }
+
+    /// `CR`'s reset value.
+    const fn cr_reset(self) -> u32 {
+        match self {
+            Variant::L4 => CR_RESET,
+            Variant::U5 => CR_RESET_U5,
+        }
+    }
+}
 
 /// Every bit `CFGR` implements: `RELOAD`, `FELIM`, `SYNCDIV`, `SYNCSRC`,
 /// `SYNCPOL`. Bits 27 and 30 are reserved.
@@ -179,17 +222,16 @@ struct State {
     isr: u32,
 }
 
-impl Default for State {
-    fn default() -> State {
+impl State {
+    /// The register file out of reset.
+    const fn reset(variant: Variant) -> State {
         State {
-            cr: CR_RESET,
+            cr: variant.cr_reset(),
             cfgr: CFGR_RESET,
             isr: 0,
         }
     }
-}
 
-impl State {
     /// Whether an enabled flag is standing, which is the interrupt.
     const fn irq(&self) -> bool {
         self.isr & self.cr & EVENTS != 0
@@ -215,11 +257,11 @@ impl State {
     }
 
     /// Write the bits of `value` that `mask` covers to the word at `offset`.
-    fn write(&mut self, offset: u64, value: u32, mask: u32) {
+    fn write(&mut self, variant: Variant, offset: u64, value: u32, mask: u32) {
         let value = value & mask;
         match offset {
             0x00 => {
-                let stored = mask & CR_STORED;
+                let stored = mask & variant.cr_stored();
                 self.cr = (self.cr & !stored) | (value & stored);
                 if value & CR_SWSYNC != 0 {
                     self.sync();
@@ -246,6 +288,8 @@ impl State {
 /// The register block, as something an address space can dispatch to.
 struct Registers {
     state: Mutex<State>,
+    /// The `TRIM` width, fixed at construction.
+    variant: Variant,
     /// The interrupt output, taken at `connect`.
     irq: Mutex<Option<WireSource>>,
     /// The block's `RCC` enable and reset bits, as a board's wires deliver
@@ -286,7 +330,7 @@ impl Gated for Registers {
     fn gate_reset(&self) {
         // The peripheral reset: every register to its reset value, which is
         // what firmware pulses before it configures the block.
-        *self.state.lock() = State::default();
+        *self.state.lock() = State::reset(self.variant);
         self.refresh_irq();
     }
 }
@@ -329,7 +373,9 @@ impl MemOps for Registers {
             value |= u32::from(*byte) << shift;
             mask |= 0xff << shift;
         }
-        self.state.lock().write(offset & !3, value, mask);
+        self.state
+            .lock()
+            .write(self.variant, offset & !3, value, mask);
         // Outside the critical section, as the re-entrancy contract requires.
         self.refresh_irq();
         Ok(())
@@ -357,19 +403,31 @@ impl Crs {
     ///
     /// # Errors
     ///
-    /// [`Error::Property`] if a property this class does not know was given.
+    /// [`Error::Property`] if a property this class does not know was given,
+    /// or `variant` is neither `l4` nor `u5`.
     pub fn new(props: &Props) -> Result<Crs> {
         let mut r = props.reader();
         r.touch("clock");
+        let variant = match r.or_enum("variant", "l4", &["l4", "u5"])? {
+            "u5" => Variant::U5,
+            _ => Variant::L4,
+        };
         r.finish()?;
-        Ok(Crs::build())
+        Ok(Crs::build_variant(variant))
     }
 
-    /// Build one directly — the route a test takes.
+    /// Build one directly — the route a test takes — with the 6-bit `TRIM`.
     #[must_use]
     pub fn build() -> Crs {
+        Crs::build_variant(Variant::L4)
+    }
+
+    /// Build one of `variant` directly.
+    #[must_use]
+    pub fn build_variant(variant: Variant) -> Crs {
         let regs = Arc::new(Registers {
-            state: Mutex::with_rank(LockRank::DEVICE, State::default()),
+            state: Mutex::with_rank(LockRank::DEVICE, State::reset(variant)),
+            variant,
             irq: Mutex::with_rank(LockRank::WIRE, None),
             gate: ClockGate::new(),
         });
@@ -381,10 +439,17 @@ impl Crs {
         Crs { regs, region }
     }
 
-    /// `CR.TRIM`, the oscillator trim firmware last wrote (32 out of reset).
+    /// `CR.TRIM`, the oscillator trim firmware last wrote (32 out of reset,
+    /// 64 on the `u5` variant).
     #[must_use]
     pub fn trim(&self) -> u32 {
-        (self.regs.state.lock().cr & CR_TRIM) >> 8
+        (self.regs.state.lock().cr & self.regs.variant.trim()) >> 8
+    }
+
+    /// Which `TRIM` field the block has.
+    #[must_use]
+    pub fn variant(&self) -> Variant {
+        self.regs.variant
     }
 
     /// Whether `CR.CEN` is set: the block is enabled and `CFGR` is locked.
@@ -413,7 +478,7 @@ impl Device for Crs {
 
     fn reset(&self, _kind: ResetKind) {
         // Both kinds: APB register state with no battery behind it.
-        *self.regs.state.lock() = State::default();
+        *self.regs.state.lock() = State::reset(self.regs.variant);
         self.regs.refresh_irq();
     }
 
@@ -430,7 +495,7 @@ impl Device for Crs {
             cfgr: r.read_u32()?,
             isr: r.read_u32()?,
         };
-        if state.cr & !CR_STORED != 0 {
+        if state.cr & !self.regs.variant.cr_stored() != 0 {
             return Err(Error::State(format!(
                 "snapshot has CRS CR at {:#010x}, with bits the register does not store",
                 state.cr
@@ -489,7 +554,13 @@ pub static CLASS: DeviceClass = DeviceClass {
     version: STATE_VERSION,
     summary: "STM32 clock recovery system: the HSI48 trim registers, a software sync, and its \
               interrupt",
-    properties: &[],
+    properties: &[PropertySpec {
+        name: "variant",
+        kind: ValueKind::Str,
+        required: false,
+        summary: "`l4` (default; 6-bit TRIM, CR resets to 0x2000) or `u5` (7-bit TRIM, CR resets \
+                  to 0x4000)",
+    }],
     construct: |props| Ok(Box::new(Crs::new(props)?)),
 };
 
@@ -515,6 +586,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     let schema = ClassSchema::new(CLASS_NAME)
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["l4", "u5"]))
         .region("")
         .region("regs")
         .port(IRQ_PIN, PortDir::Out);
@@ -801,7 +873,7 @@ mod tests {
         pin.sink.set_level(id, 0, Level::High);
         assert_eq!(read(&d, CR), 0, "deaf while held in reset");
         pin.sink.set_level(id, 0, Level::Low);
-        assert_eq!(*d.regs.state.lock(), State::default());
+        assert_eq!(*d.regs.state.lock(), State::reset(Variant::L4));
         assert!(!probe.high());
         // And CFGR is writable again: the reset cleared CEN.
         write(&d, CFGR, 0x2022_bb7e);
@@ -809,7 +881,7 @@ mod tests {
 
         write(&d, CR, CR_CEN | SYNCOKIE | CR_SWSYNC | 0x1500);
         Device::reset(&d, ResetKind::Cold);
-        assert_eq!(*d.regs.state.lock(), State::default());
+        assert_eq!(*d.regs.state.lock(), State::reset(Variant::L4));
         assert!(!probe.high());
     }
 
@@ -885,17 +957,50 @@ mod tests {
             [CR_RESET, CFGR_RESET, 1 << 2],
         ] {
             assert!(restore(&d, &chunk_of(words)).is_err());
-            assert_eq!(*d.regs.state.lock(), State::default(), "and nothing moved");
+            assert_eq!(
+                *d.regs.state.lock(),
+                State::reset(Variant::L4),
+                "and nothing moved"
+            );
         }
         assert!(restore(&d, &chunk_of([CR_RESET, CFGR_RESET, ISR_SYNCOKF])).is_ok());
     }
 
     #[test]
-    fn the_class_takes_a_clock_and_nothing_else() {
+    fn the_class_takes_a_clock_and_a_variant() {
         assert!(Crs::new(&Props::new()).is_ok());
         assert!(Crs::new(&Props::new().with("clock", 48_000_000u64)).is_ok());
         assert!(Crs::new(&Props::new().with("trim", 32u64)).is_err());
+        assert!(Crs::new(&Props::new().with("variant", "h7")).is_err());
+        assert_eq!(
+            Crs::new(&Props::new().with("variant", "u5"))
+                .expect("u5")
+                .variant(),
+            Variant::U5
+        );
         assert_eq!(CLASS.name, "st.crs");
-        assert!(CLASS.properties.is_empty());
+        assert_eq!(CLASS.properties.len(), 1);
+    }
+
+    #[test]
+    fn the_u5_variant_has_a_seven_bit_trim_resetting_to_64() {
+        // RM0456 `CRS_CR`: TRIM is bits 14:8, reset 64 (`CRS_CR_TRIM_Msk`,
+        // 0x7F << 8, in stm32u585xx.h).
+        let d = Crs::build_variant(Variant::U5);
+        assert_eq!(read(&d, CR), 0x0000_4000);
+        assert_eq!(d.trim(), 64);
+        write(&d, CR, !CR_SWSYNC);
+        assert_eq!(read(&d, CR), 0x0000_7f6f);
+        assert_eq!(d.trim(), 0x7f);
+        Device::reset(&d, ResetKind::Cold);
+        assert_eq!(read(&d, CR), CR_RESET_U5);
+        // A snapshot with bit 14 set is one the u5 block can hold.
+        write(&d, CR, 0x0000_4a00);
+        let bytes = snapshot(&d);
+        let restored = Crs::build_variant(Variant::U5);
+        restore(&restored, &bytes).expect("a u5 CR round-trips");
+        assert_eq!(read(&restored, CR), 0x0000_4a00);
+        // The 6-bit block refuses it.
+        assert!(restore(&Crs::build(), &bytes).is_err());
     }
 }

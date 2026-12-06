@@ -198,6 +198,10 @@ machine "stm32u585-tz" {
   # The RNG runs on HSI48. Its numbers come from `seed`, not from the host:
   # docs/platforms/stm32f407.md has why.
   object rng  "st.rng"  { clock = hse * 3, seed = seed, variant = "u5" }
+  # The clock recovery system (RM0456, its CRS chapter): HSI48's trim
+  # against the USB start of frame, the block firmware that clocks USB
+  # from HSI48 configures. The U5's TRIM is 7 bits, resetting to 64.
+  object crs  "st.crs"  { variant = "u5" }
 
   # I2C1-I2C4 (RM0456 §65): the v2 block with the U5's AUTOCR and its
   # control-event DMA request. Each drives a named transactional bus,
@@ -260,14 +264,14 @@ machine "stm32u585-tz" {
   # link names the object behind the gate region of the same name.
   object gtzc1 "st.gtzc" {
     variant = "u5-gtzc1", tzen = true
-    crc = crc, dcache1 = dcache1, dma2d = dma2d, fmc = fmc, hash = hash
-    i2c1 = i2c1, i2c2 = i2c2, i2c4 = i2c4, icache = icache, iwdg = iwdg
-    otg = otgfs, pka = pka, rng = rng, saes = saes, sdmmc1 = sdmmc1
-    spi1 = spi1, spi2 = spi2, tim1 = tim1, tim15 = tim15, tim16 = tim16
-    tim17 = tim17, tim2 = tim2, tim3 = tim3, tim4 = tim4, tim5 = tim5
-    tim6 = tim6, tim7 = tim7, tim8 = tim8, uart4 = uart4, uart5 = uart5
-    usart1 = usart1, usart2 = usart2, usart3 = usart3, wwdg = wwdg
-    sram1 = sram1, sram2 = sram2, sram3 = sram3
+    crc = crc, crs = crs, dcache1 = dcache1, dma2d = dma2d, fmc = fmc
+    hash = hash, i2c1 = i2c1, i2c2 = i2c2, i2c4 = i2c4, icache = icache
+    iwdg = iwdg, otg = otgfs, pka = pka, rng = rng, saes = saes
+    sdmmc1 = sdmmc1, spi1 = spi1, spi2 = spi2, tim1 = tim1, tim15 = tim15
+    tim16 = tim16, tim17 = tim17, tim2 = tim2, tim3 = tim3, tim4 = tim4
+    tim5 = tim5, tim6 = tim6, tim7 = tim7, tim8 = tim8, uart4 = uart4
+    uart5 = uart5, usart1 = usart1, usart2 = usart2, usart3 = usart3
+    wwdg = wwdg, sram1 = sram1, sram2 = sram2, sram3 = sram3
   }
   object gtzc2 "st.gtzc" {
     variant = "u5-gtzc2", tzen = true
@@ -325,6 +329,8 @@ machine "stm32u585-tz" {
   map mem apb1-base + 0x5400 + 0x10000000   size 0x30   = gtzc1.i2c1
   map mem apb1-base + 0x5800                size 0x30   = gtzc1.i2c2
   map mem apb1-base + 0x5800 + 0x10000000   size 0x30   = gtzc1.i2c2
+  map mem apb1-base + 0x6000                size 0x10   = gtzc1.crs
+  map mem apb1-base + 0x6000 + 0x10000000   size 0x10   = gtzc1.crs
   map mem apb1-base + 0x8400                size 0x30   = gtzc1.i2c4
   map mem apb1-base + 0x8400 + 0x10000000   size 0x30   = gtzc1.i2c4
   map mem apb2-base + 0x2c00                size 0x3e4  = gtzc1.tim1
@@ -459,6 +465,7 @@ machine "stm32u585-tz" {
   wire tim16.irq     -> cpu.irq70   # TIM16
   wire tim17.irq     -> cpu.irq71   # TIM17
   wire otgfs.irq     -> cpu.irq73   # OTG_FS
+  wire crs.irq       -> cpu.irq74   # CRS
   wire fmc.irq       -> cpu.irq75   # FMC
   wire sdmmc1.irq    -> cpu.irq78   # SDMMC1
   wire gpdma1.irq8   -> cpu.irq80   # GPDMA1_Channel8
@@ -647,6 +654,8 @@ machine "stm32u585-tz" {
   wire rcc.apb1rst21 -> i2c1.reset
   wire rcc.apb1en22 -> i2c2.enable
   wire rcc.apb1rst22 -> i2c2.reset
+  wire rcc.apb1en24 -> crs.enable
+  wire rcc.apb1rst24 -> crs.reset
   wire rcc.apb1enb1  -> i2c4.enable
   wire rcc.apb1rstb1  -> i2c4.reset
   wire rcc.apb2en11 -> tim1.enable

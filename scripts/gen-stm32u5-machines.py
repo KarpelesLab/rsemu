@@ -45,7 +45,7 @@ GTZC1_GATED = {
     "spi2", "usart2", "usart3", "uart4", "uart5", "i2c1", "i2c2", "i2c4",
     "tim1", "spi1", "tim8", "usart1", "tim15", "tim16", "tim17", "crc",
     "icache", "dcache1", "otgfs", "hash", "rng", "saes", "pka", "fmc", "dma2d",
-    "sdmmc1",
+    "sdmmc1", "crs",
 }
 GTZC2_GATED = {"spi3", "lpuart1", "i2c3"}
 
@@ -340,6 +340,10 @@ def body(name, p):
     w("  # The RNG runs on HSI48. Its numbers come from `seed`, not from the host:")
     w("  # docs/platforms/stm32f407.md has why.")
     w("  object rng  \"st.rng\"  { clock = hse * 3, seed = seed, variant = \"u5\" }")
+    w("  # The clock recovery system (RM0456, its CRS chapter): HSI48's trim")
+    w("  # against the USB start of frame, the block firmware that clocks USB")
+    w("  # from HSI48 configures. The U5's TRIM is 7 bits, resetting to 64.")
+    w("  object crs  \"st.crs\"  { variant = \"u5\" }")
     w("")
     w("  # I2C1-I2C4 (RM0456 §65): the v2 block with the U5's AUTOCR and its")
     w("  # control-event DMA request. Each drives a named transactional bus,")
@@ -460,6 +464,7 @@ def body(name, p):
         ("apb1-base + 0x5000", "0x34", "uart5"),
         ("apb1-base + 0x5400", "0x30", "i2c1"),
         ("apb1-base + 0x5800", "0x30", "i2c2"),
+        ("apb1-base + 0x6000", "0x10", "crs"),
         ("apb1-base + 0x8400", "0x30", "i2c4"),
         ("apb2-base + 0x2c00", "0x3e4", "tim1"),
         ("apb2-base + 0x3000", "0x50", "spi1"),
@@ -557,6 +562,7 @@ def body(name, p):
         ("i2c4.er", 100, "I2C4_ER"),
         ("i2c4.ev", 101, "I2C4_EV"),
         ("otgfs.irq", 73, "OTG_FS"),
+        ("crs.irq", 74, "CRS"),
         ("spi1.irq", 59, "SPI1"),
         ("spi2.irq", 60, "SPI2"),
         ("spi3.irq", 99, "SPI3"),
@@ -666,6 +672,7 @@ def body(name, p):
         ("apb1", 20, "uart5"),
         ("apb1", 21, "i2c1"),
         ("apb1", 22, "i2c2"),
+        ("apb1", 24, "crs"),
         ("apb1b", 1, "i2c4"),
         ("apb2", 11, "tim1"),
         ("apb2", 12, "spi1"),
