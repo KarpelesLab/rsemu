@@ -279,7 +279,7 @@ impl<'e, 'a> NativeCall<'e, 'a> {
         let mut at = 0usize;
         while at < buf.len() {
             let a = addr.wrapping_add(at as u32);
-            if a % 4 == 0 && buf.len() - at >= 4 {
+            if a.is_multiple_of(4) && buf.len() - at >= 4 {
                 let Ok(v) = space.read(u64::from(a), Width::U32, attrs) else {
                     return false;
                 };
@@ -307,14 +307,20 @@ impl<'e, 'a> NativeCall<'e, 'a> {
         let mut at = 0usize;
         while at < buf.len() {
             let a = addr.wrapping_add(at as u32);
-            if a % 4 == 0 && buf.len() - at >= 4 {
+            if a.is_multiple_of(4) && buf.len() - at >= 4 {
                 let v = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
-                if space.write(u64::from(a), Width::U32, u64::from(v), attrs).is_err() {
+                if space
+                    .write(u64::from(a), Width::U32, u64::from(v), attrs)
+                    .is_err()
+                {
                     return false;
                 }
                 at += 4;
             } else {
-                if space.write(u64::from(a), Width::U8, u64::from(buf[at]), attrs).is_err() {
+                if space
+                    .write(u64::from(a), Width::U8, u64::from(buf[at]), attrs)
+                    .is_err()
+                {
                     return false;
                 }
                 at += 1;

@@ -1948,12 +1948,20 @@ impl<'a> Exec<'a> {
             }
             Op::EeVst128Ip | Op::EeVst128Xp => {
                 self.store_wide(base, 4, self.st.pie.q[q(F::Qv)])?;
-                let by = if op == Op::EeVst128Xp { self.st.a(a(F::Ad)) } else { off };
+                let by = if op == Op::EeVst128Xp {
+                    self.st.a(a(F::Ad))
+                } else {
+                    off
+                };
                 bump(self, by);
             }
             Op::EeVstL64Ip | Op::EeVstL64Xp | Op::EeVstH64Ip | Op::EeVstH64Xp => {
                 let v = self.st.pie.q[q(F::Qv)];
-                let v = if matches!(op, Op::EeVstH64Ip | Op::EeVstH64Xp) { v >> 64 } else { v };
+                let v = if matches!(op, Op::EeVstH64Ip | Op::EeVstH64Xp) {
+                    v >> 64
+                } else {
+                    v
+                };
                 self.store_wide(base, 2, v)?;
                 let by = if matches!(op, Op::EeVstL64Xp | Op::EeVstH64Xp) {
                     self.st.a(a(F::Ad))
@@ -1992,7 +2000,11 @@ impl<'a> Exec<'a> {
                 let v = self.load_wide(base, 4)?;
                 self.st.pie.q[q(F::Qs0)] = shifted;
                 self.st.pie.q[q(F::Qu)] = v;
-                let by = if op == Op::EeSrcQLdXp { self.st.a(a(F::Ad)) } else { off };
+                let by = if op == Op::EeSrcQLdXp {
+                    self.st.a(a(F::Ad))
+                } else {
+                    off
+                };
                 bump(self, by);
             }
             Op::EeSlci2q | Op::EeSrci2q | Op::EeSlcxxp2q | Op::EeSrcxxp2q => {
@@ -2066,7 +2078,11 @@ impl<'a> Exec<'a> {
                 } else {
                     self.st.pie.qacc_l
                 };
-                let v = r.iter().take(4).enumerate().fold(0u128, |acc, (i, w)| acc | (u128::from(*w) << (32 * i)));
+                let v = r
+                    .iter()
+                    .take(4)
+                    .enumerate()
+                    .fold(0u128, |acc, (i, w)| acc | (u128::from(*w) << (32 * i)));
                 self.store_wide(base, 4, v)?;
                 bump(self, off);
             }

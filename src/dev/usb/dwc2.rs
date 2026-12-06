@@ -3570,7 +3570,8 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("speed", ValueKind::Str).values(&["full", "high"]))
         .prop(PropSchema::new("cid", ValueKind::Uint).range(0, u64::from(u32::MAX)))
         .prop(
-            PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "h7", "u5", "bcm2835", "esp32s3"]),
+            PropSchema::new("variant", ValueKind::Str)
+                .values(&["f4", "l4", "h7", "u5", "bcm2835", "esp32s3"]),
         )
         .port(pin::IRQ, PortDir::Out)
         .port(gate::ENABLE_PIN, PortDir::In)

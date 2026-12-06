@@ -162,11 +162,16 @@ fn jade(machine: &str, image: &str, app: &str, size: (u32, u32), ms: u64) {
     flash[0x1_0000..0x1_0000 + fw.len()].copy_from_slice(&fw);
     let mut b = boot(machine, &flash, size);
     let pixels = (size.0 * size.1) as usize;
-    let text = b.run_until(ms, |t, b| t.contains("rsemu: ") || b.lit() > pixels * 3 / 10);
+    let text = b.run_until(ms, |t, b| {
+        t.contains("rsemu: ") || b.lit() > pixels * 3 / 10
+    });
     // A little longer, for the frame being drawn to land.
     b.run_until(500, |_, _| false);
     b.dump(&format!("jade-{machine}"));
-    println!("the panel: {} of {pixels} pixels off its commonest colour", b.lit());
+    println!(
+        "the panel: {} of {pixels} pixels off its commonest colour",
+        b.lit()
+    );
     println!("{text}");
     assert!(
         text.contains("Loaded app from partition"),

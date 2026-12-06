@@ -122,8 +122,8 @@ pub mod disasm;
 mod exec;
 mod fpu;
 pub mod isa;
-mod pie;
 pub mod native;
+mod pie;
 
 #[doc(hidden)]
 pub mod asm;

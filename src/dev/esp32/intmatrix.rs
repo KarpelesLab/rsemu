@@ -228,9 +228,7 @@ impl IntMatrix {
     pub fn status(&self, w: usize) -> u32 {
         let r = self.state.lock();
         let shared = r.levels.get(w).copied().unwrap_or(0);
-        shared
-            | r.only[0].get(w).copied().unwrap_or(0)
-            | r.only[1].get(w).copied().unwrap_or(0)
+        shared | r.only[0].get(w).copied().unwrap_or(0) | r.only[1].get(w).copied().unwrap_or(0)
     }
 
     /// Every map register back to 16; the source levels are their drivers'.
@@ -619,7 +617,10 @@ mod tests {
         mx.set_map(0, 22, 3, !0);
         mx.set_map(1, 22, 4, !0);
         mx.set_level(Some(1), 22, true);
-        assert!(app.high() && !pro.high(), "the APP half reaches the APP CPU only");
+        assert!(
+            app.high() && !pro.high(),
+            "the APP half reaches the APP CPU only"
+        );
         assert_eq!(mx.status(0) & (1 << 22), 1 << 22, "status shows either");
         mx.set_level(Some(1), 22, false);
         mx.set_level(Some(0), 22, true);
