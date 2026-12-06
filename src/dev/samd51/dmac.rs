@@ -41,15 +41,27 @@
 //! the channel with `FERR` and `SUSP`; a bus error on a beat disables it with
 //! `TERR`. `CHCTRLB.CMD` suspends (1) and resumes (2).
 //!
-//! Every action completes inside the call that starts it: there is no
-//! bandwidth, arbitration or priority to model when nothing else contends
-//! for time, so `PRICTRL0`, `CHPRILVL`, `THRESHOLD` and the quality-of-
-//! service fields are storage and `ACTIVE` reads idle. A request that arrives
-//! from the transfer itself — a peripheral the DMAC writes raising its request
-//! again — is taken by the loop that is already running rather than by a
-//! nested one. A peripheral request that never falls, on a descriptor list
-//! that loops forever, would keep the part's DMAC busy forever; here the loop
-//! gives up after [`MAX_ACTIONS`] actions and leaves the channel pending.
+//! An action completes inside one call: there is no bandwidth, arbitration
+//! or priority to model when nothing else contends for time, so `PRICTRL0`,
+//! `CHPRILVL`, `THRESHOLD` and the quality-of-service fields are storage and
+//! `ACTIVE` reads idle. A software trigger, or a register write that enables
+//! a channel whose request is already up, is served inside that write. A
+//! **peripheral request is served one tick of the controller's `clock`
+//! after it rises**, as a lazy event, and the channel is served again and
+//! again while it stays high — never inside the wire delivery that brought
+//! the request. That is not timing for its own sake: a net that is already
+//! delivering records a nested change and hands it on only once the outer
+//! delivery returns (`core::wire`, "Re-entrancy and cycles"), so a loop run
+//! inside the delivery of `trig81` would see the AES's write request still
+//! high after the very beat that dropped it, and feed the engine a block it
+//! had no room for. From the scheduler, every level is where it stands.
+//!
+//! A request that arrives from the transfer itself — a peripheral the DMAC
+//! writes raising another request — is taken by the loop that is already
+//! running rather than by a nested one. A peripheral request that never
+//! falls, on a descriptor list that loops forever, would keep the part's DMAC
+//! busy forever; here a loop gives up after [`MAX_ACTIONS`] actions and the
+//! channel is served again on the next tick.
 //!
 //! # Not modelled
 //!
@@ -77,7 +89,7 @@ use crate::dev::samd51::periph::{self, Block, Ctx, Peripheral, merge, read_regs,
 use crate::machine::validate::PortDir;
 
 const CLASS_NAME: &str = "samd51.dmac";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// The channels.
 pub const CHANNELS: usize = 32;
@@ -207,6 +219,8 @@ struct State {
     /// A transfer loop is running: a request that arrives now is the loop's
     /// to take. Never saved: a snapshot is taken between accesses.
     running: bool,
+    /// The tick of `clock` the controller stands at.
+    tick: u64,
 }
 
 impl State {
@@ -226,6 +240,7 @@ impl State {
             ch: [Channel::default(); CHANNELS],
             triggers: [false; MAX_TRIGGER as usize + 1],
             running: false,
+            tick: 0,
         }
     }
 
@@ -659,9 +674,33 @@ impl Peripheral for Dmac {
                 }
             }
         }
-        if level.is_high() {
-            self.serve(ctx);
+        // Served from `advance`, a tick on, once this delivery is over;
+        // see the module docs.
+        let _ = ctx;
+    }
+
+    const LAZY: bool = true;
+
+    fn tick(&self) -> u64 {
+        self.state.lock().tick
+    }
+
+    fn next_event(&self) -> Option<u64> {
+        let s = self.state.lock();
+        (0..CHANNELS)
+            .any(|n| s.wants(n))
+            .then_some(s.tick + 1)
+    }
+
+    fn advance(&self, ctx: &mut Ctx<'_>, to: u64) {
+        {
+            let mut s = self.state.lock();
+            if to <= s.tick {
+                return;
+            }
+            s.tick = to;
         }
+        self.serve(ctx);
     }
 
     fn bind(&self, ctx: &crate::machine::realize::BindCtx<'_>) -> Result<()> {
@@ -705,7 +744,8 @@ impl Peripheral for Dmac {
             }
         }
         let triggers: Vec<u8> = s.triggers.iter().map(|t| u8::from(*t)).collect();
-        w.write_bytes(&triggers)
+        w.write_bytes(&triggers)?;
+        w.write_u64(s.tick)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -745,6 +785,7 @@ impl Peripheral for Dmac {
         for (t, v) in s.triggers.iter_mut().zip(triggers) {
             *t = *v != 0;
         }
+        s.tick = r.read_u64()?;
         *self.state.lock() = s;
         Ok(())
     }
@@ -878,7 +919,9 @@ mod tests {
         // Trigger 5 (SERCOM0 TX), one beat a burst.
         d.poke(0x40, CH_ENABLE | 5 << 8 | TRIGACT_BURST << 20);
         d.shared().run(|p, ctx| p.set_input(ctx, 5, Level::High));
-        assert_eq!(get(&space, 0x2000_3000, 1), [7], "all three while it stayed high");
+        assert_eq!(get(&space, 0x2000_3000, 1), [0], "nothing inside the delivery");
+        periph::run_for(&d, 1);
+        assert_eq!(get(&space, 0x2000_3000, 1), [7], "a tick later, all three while it stayed high");
         assert_eq!(d.peek(0x40) & CH_ENABLE, 0);
     }
 

@@ -112,7 +112,7 @@ machine "samd51j20a" {
   object cmcc    "samd51.cmcc"    { }
   object ramecc  "samd51.ramecc"  { }
   object evsys   "samd51.evsys"   { }
-  object dmac    "samd51.dmac"    { space = mem }
+  object dmac    "samd51.dmac"    { space = mem, clock = cpuclk }
   object usb     "samd51.usb"     { space = mem, bus = usb-bus }
   object aes     "samd51.aes"     { }
   object icm     "samd51.icm"     { space = mem }
