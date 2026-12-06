@@ -1,10 +1,13 @@
-//! The `samd51j20a` board's SmartEEPROM, end to end, with no corpus.
+//! The `samd51j20a` board's SmartEEPROM and PAC, end to end, with no corpus.
 //!
 //! * A program configures the SmartEEPROM in the user row (`SBLK` = 1,
 //!   `PSZ` = 3), reloads it with `SWRST`, and writes and reads back a word,
 //!   a halfword and a byte through the window at `0x44000000`. The data is
 //!   in the flash sector at the end of the array, survives a reset, and
 //!   comes back with a snapshot.
+//! * A program protects SERCOM2 through the PAC: a later store to its
+//!   `BAUD` is refused with a HardFault and the PAC's flag, while its
+//!   `INTFLAG`, which the PAC never protects, still takes a store.
 //!
 //! The programs are assembled by GNU as for `-mcpu=cortex-m4` from the
 //! source written out beside the bytes, and linked at 0x400, as in
@@ -111,6 +114,52 @@ const SEE: [u8; 172] = [
     0x00, 0x40, 0x80, 0x00, 0x00, 0x10, 0x00, 0x20, 0x0d, 0xf0, 0xfe, 0xca,
 ];
 
+/// ```text
+/// @ PAC. Write SERCOM2's BAUD, then protect SERCOM2 (WRCTRL: KEY = SET,
+/// @ PERID = 41) and write BAUD again: the PAC refuses the store and the core
+/// @ takes a HardFault, whose handler records it at 0x20001008 and stops. In
+/// @ between, a write to INTFLAG — which the PAC never protects — goes through
+/// @ and leaves 0x600d at 0x20001004. 0x20001000 holds STATUSB after the
+/// @ protection.
+///         .syntax unified
+///         .thumb
+///         .equ PAC,     0x40000000
+///         .equ SERCOM2, 0x41012000
+/// reset:
+///         ldr     r0, =SERCOM2
+///         ldr     r7, =0x20001000
+///         movw    r1, #0x1234
+///         strh    r1, [r0, #0x0c]         @ BAUD, unprotected
+///         ldr     r2, =PAC
+///         ldr     r1, =(2 << 16) | 41     @ KEY = SET, PERID = SERCOM2
+///         str     r1, [r2, #0x00]         @ WRCTRL
+///         ldr     r1, [r2, #0x38]         @ STATUSB
+///         str     r1, [r7, #0]
+///         movs    r1, #0xff
+///         strb    r1, [r0, #0x18]         @ INTFLAG: not protected
+///         movw    r1, #0x600d
+///         str     r1, [r7, #4]
+///         movw    r1, #0x5678
+///         strh    r1, [r0, #0x0c]         @ BAUD, protected: refused
+///         movw    r1, #0xbad
+///         str     r1, [r7, #12]           @ never reached
+/// done:   b       done
+/// isr_hardfault:
+///         ldr     r7, =0x20001000
+///         movw    r1, #0xfa17
+///         str     r1, [r7, #8]
+/// 1:      b       1b
+///         .ltorg
+/// ```
+const PAC: [u8; 68] = [
+    0x0d, 0x48, 0x0e, 0x4f, 0x41, 0xf2, 0x34, 0x21, 0x81, 0x81, 0x4f, 0xf0, 0x80, 0x42, 0x0c, 0x49,
+    0x11, 0x60, 0x91, 0x6b, 0x39, 0x60, 0xff, 0x21, 0x01, 0x76, 0x46, 0xf2, 0x0d, 0x01, 0x79, 0x60,
+    0x45, 0xf2, 0x78, 0x61, 0x81, 0x81, 0x40, 0xf6, 0xad, 0x31, 0xf9, 0x60, 0xfe, 0xe7, 0x03, 0x4f,
+    0x4f, 0xf6, 0x17, 0x21, 0xb9, 0x60, 0xfe, 0xe7, 0x00, 0x20, 0x01, 0x41, 0x00, 0x10, 0x00, 0x20,
+    0x29, 0x00, 0x02, 0x00,
+];
+const PAC_HARDFAULT: u32 = 0x42e;
+
 /// A flash image: the stack, the reset vector at `ENTRY`, the HardFault
 /// vector at `hardfault` if given, then `program` at `ENTRY`.
 fn image(program: &[u8], hardfault: Option<u32>) -> Vec<u8> {
@@ -192,4 +241,32 @@ fn the_smarteeprom_is_configured_written_and_read_back() {
     m.reset(ResetKind::Warm);
     assert_eq!(peek(&m, 0x4400_0040), 0xcafe_f00d);
     assert_eq!(peek(&m, 0x4100_402c), 1 << 8 | 3 << 16);
+}
+
+#[test]
+fn the_pac_refuses_a_store_to_a_protected_sercom() {
+    let mut m = boot(image(&PAC, Some(PAC_HARDFAULT)));
+    run_us(&mut m, 2_000);
+    assert_eq!(
+        peek(&m, 0x2000_1000) >> 9 & 1,
+        1,
+        "STATUSB.SERCOM2 after SET"
+    );
+    assert_eq!(
+        peek(&m, 0x2000_1004),
+        0x600d,
+        "the INTFLAG store went through"
+    );
+    assert_eq!(peek(&m, 0x2000_1008), 0xfa17, "the BAUD store faulted");
+    assert_eq!(
+        peek(&m, 0x2000_100c),
+        0,
+        "and execution did not go on past it"
+    );
+    assert_eq!(
+        peek(&m, 0x4101_200c) & 0xffff,
+        0x1234,
+        "BAUD kept the first value"
+    );
+    assert_eq!(peek(&m, 0x4000_0018) >> 9 & 1, 1, "PAC INTFLAGB.SERCOM2");
 }

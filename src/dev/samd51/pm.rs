@@ -97,6 +97,11 @@ impl Peripheral for Pm {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTFLAG (§18.5.7).
+        periph::exempt_ranges(offset, &[(0x06, 0x07)])
+    }
+
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, _mask: u32, _debug: bool) -> u32 {
         let s = self.state.lock();
         (0..4)

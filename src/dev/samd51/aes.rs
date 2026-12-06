@@ -545,6 +545,11 @@ impl Peripheral for Aes {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTFLAG (§42.5.8).
+        periph::exempt_ranges(offset, &[(0x07, 0x08)])
+    }
+
     fn read(&self, ctx: &mut Ctx<'_>, offset: u32, mask: u32, debug: bool) -> u32 {
         let v = self.read_locked(offset, mask, debug);
         if !debug {

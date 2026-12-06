@@ -81,7 +81,7 @@ The RTC keeps a 32.768 kHz can of its own; `OSC32KCTRL.RTCCTRL` choosing a
 | WDT | `samd51.wdt` | normal and window modes, early warning, `CLEAR` key; the user row's start-up values are not loaded |
 | NVMCTRL | `samd51.nvmctrl` | flash, auxiliary space (CB, user row, signature pages, serial number from the seed), page buffer through `PBLDATA`, `WP`/`WQW`/`EB`/`EP`, automatic write modes, region locks, `BOOTPROT`, the security bit, bank swap; the SmartEEPROM (below); commands complete at once |
 | DSU | `samd51.dsu` | `DID` (`0x60060304`), CRC32 over the bus, debug channels, CoreSight ROM table; chip erase and MBIST are not modelled |
-| PAC | `samd51.pac` | protection state per peripheral; not enforced |
+| PAC | `samd51.pac` | protection per peripheral, enforced (below); access-error flags and interrupt; `INTFLAGAHB` never sets, the `ERR` event is not routed |
 | CMCC, RAMECC | `samd51.cmcc`, `samd51.ramecc` | registers; no cache to keep, no RAM error ever |
 | PORT | `samd51.port` | groups A and B, a wire per pin, pulls, `WRCONFIG`, the EIC lines a pin on function A feeds |
 | EIC | `samd51.eic` | sixteen lines and the NMI, edge or level, immediate (no filter or debounce latency) |
@@ -116,6 +116,18 @@ module documentation has the details and the deviations (a load from the
 raw sectors through the flash is not refused; a debugger's read flushes
 nothing).
 
+## PAC enforcement
+
+Every modelled block names the PAC and its peripheral identifier in the
+machine file (`pac = pac, perid = 41` for SERCOM2). While the PAC
+write-protects it, a CPU or DMA store is discarded, sets the block's bit in
+`INTFLAGn` and returns a bus error, which the core takes as a fault
+(DS §27.5.2.3) — except a store to a register the block's chapter exempts
+(an `INTFLAG`, a SERCOM's `DATA` and `STATUS`, a TC's counter and compare
+registers, …). A debugger's store is never refused. The check is in each
+block's register decode, so no filter sits in front of RAM or flash. Out of
+reset the PAC protects the DSU, as `STATUSB`'s reset value says.
+
 ## What is not here
 
 * **The PTC** touch controller, which drives the BitBox's sliders: Microchip
@@ -126,8 +138,8 @@ nothing).
   ROM, RAM and register block are not mapped.
 * **SDHC0** (the microSD slot), **QSPI**, the ADCs, the
   DAC, AC, FREQM, PDEC, CCL, I2S and PCC are read-as-zero placeholders.
-* Event routing (EVSYS users), every waveform output, capture, the DMAC's
-  CRC engine, and PAC enforcement, as the table says.
+* Event routing (EVSYS users), every waveform output, capture, and the DMAC's
+  CRC engine, as the table says.
 * `CTRLB.DETACH` and `DADD` are the only USB signalling beyond
   transactions: no suspend, resume, remote wakeup or LPM.
 
@@ -148,9 +160,11 @@ written out beside their bytes:
 * a snapshot taken mid-blink restoring to the same state hash and running
   on alike.
 
-`tests/samd51_nvm.rs` does the same for the SmartEEPROM: configured in
+`tests/samd51_nvm.rs` does the same for the SmartEEPROM — configured in
 the user row, reloaded by `SWRST`, written and read back by word, halfword
-and byte, found in the flash sector, kept by a reset and by a snapshot.
+and byte, found in the flash sector, kept by a reset and by a snapshot —
+and for the PAC: SERCOM2 protected, a store to its `BAUD` refused with a
+HardFault and the PAC's flag, a store to its `INTFLAG` let through.
 
 Each runs under the interpreter, and under `engine = "jit"` and
 `"jit-host"` with `RSEMU_V7M_ENGINE` set (`--features

@@ -473,6 +473,11 @@ impl Peripheral for Sercom {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTFLAG, STATUS, ADDR and DATA (§33.5.8, §34.5.8-§36.5.8).
+        periph::exempt_ranges(offset, &[(0x18, 0x1c), (0x24, 0x2c)])
+    }
+
     fn read(&self, ctx: &mut Ctx<'_>, offset: u32, mask: u32, debug: bool) -> u32 {
         let mut ops = Vec::new();
         let value = {
@@ -837,7 +842,7 @@ pub static CLASS: DeviceClass = DeviceClass {
     construct: |props| periph::boxed(build(props)),
 };
 
-fn build(props: &Props) -> Result<Block<Sercom>> {
+pub(super) fn build(props: &Props) -> Result<Block<Sercom>> {
     periph::build(props, |r, props| {
         let port = match r.optional_str("port")? {
             Some(name) => Some(ports::attach(props, name)? as Arc<dyn CharDevice>),

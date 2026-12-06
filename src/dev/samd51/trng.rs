@@ -128,6 +128,11 @@ impl Peripheral for Trng {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTFLAG (§44.5.8).
+        periph::exempt_ranges(offset, &[(0x0a, 0x0b)])
+    }
+
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, _mask: u32, debug: bool) -> u32 {
         let mut s = self.state.lock();
         match offset {

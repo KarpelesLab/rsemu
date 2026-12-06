@@ -177,6 +177,11 @@ impl Peripheral for Dsu {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // DCC0 and DCC1 (§12.5.7).
+        periph::exempt_ranges(offset, &[(0x10, 0x18)])
+    }
+
     fn size(&self) -> u64 {
         0x2000
     }

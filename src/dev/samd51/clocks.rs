@@ -746,6 +746,23 @@ impl Peripheral for Clocks {
         &CLASS
     }
 
+    fn window_perid(&self, window: usize) -> Option<u32> {
+        // OSCCTRL, OSC32KCTRL, GCLK and MCLK: the DFP's ID_* numbers.
+        [4, 5, 7, 2].get(window).copied()
+    }
+
+    fn window_pac_exempt(&self, window: usize, offset: u32) -> u32 {
+        // Each INTFLAG: OSCCTRL's (§28.5.8), OSC32KCTRL's (§29.5.7) and
+        // MCLK's (§15.5.8); GCLK has none (§14.5.8).
+        let flag = match window {
+            0 => (0x0c, 0x10),
+            1 => (0x08, 0x0c),
+            3 => (0x03, 0x04),
+            _ => return 0,
+        };
+        periph::exempt_ranges(offset, &[flag])
+    }
+
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, _mask: u32, _debug: bool) -> u32 {
         self.read_window(WIN_GCLK, offset)
     }

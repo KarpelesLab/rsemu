@@ -183,6 +183,11 @@ impl Peripheral for Eic {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // NMIFLAG and INTFLAG (§23.5.8).
+        periph::exempt_ranges(offset, &[(0x02, 0x04), (0x14, 0x18)])
+    }
+
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, mask: u32, _debug: bool) -> u32 {
         let s = self.state.lock();
         read_regs(offset, mask, layout, |id| match id {

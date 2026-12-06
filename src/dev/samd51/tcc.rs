@@ -299,6 +299,12 @@ impl Peripheral for Tcc {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTFLAG, STATUS, PATT, WAVE, PER, CCx, PATTBUF, PERBUF and
+        // CCBUFx; COUNT stays protected (§49.5.8).
+        periph::exempt_ranges(offset, &[(0x2c, 0x34), (0x38, 0x5c), (0x64, 0x68), (0x6c, 0x88)])
+    }
+
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, mask: u32, _debug: bool) -> u32 {
         let s = self.state.lock();
         let ccs = self.ccs as u32;

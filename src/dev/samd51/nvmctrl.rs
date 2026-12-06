@@ -1034,6 +1034,11 @@ impl Peripheral for Nvmctrl {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTFLAG (§25.5.6).
+        periph::exempt_ranges(offset, &[(0x10, 0x12)])
+    }
+
     fn attached(&self, shared: &Arc<periph::Shared<Self>>) {
         let program = |aux| Program {
             nvm: Arc::downgrade(shared),

@@ -88,6 +88,11 @@ impl Peripheral for Supc {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTFLAG (§19.5.8).
+        periph::exempt_ranges(offset, &[(0x08, 0x0c)])
+    }
+
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, _mask: u32, _debug: bool) -> u32 {
         let s = self.state.lock();
         match offset {

@@ -514,6 +514,13 @@ impl Peripheral for Usb {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTFLAG and each endpoint's EPINTFLAG (§38.5.8).
+        periph::exempt_where(offset, |b| {
+            (0x1c..0x1e).contains(&b) || (0x100..0x200).contains(&b) && (b - 0x100) % 0x20 == 7
+        })
+    }
+
     fn attached(&self, shared: &Arc<Shared<Self>>) {
         *self.gadget.lock() = Some(Arc::new(Gadget {
             usb: Arc::downgrade(shared),

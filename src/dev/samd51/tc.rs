@@ -382,6 +382,12 @@ impl Peripheral for Tc {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTFLAG, STATUS, COUNT, PER, CCx, PERBUF and CCBUFx in every
+        // counter width (§48.5.8).
+        periph::exempt_ranges(offset, &[(0x0a, 0x0c), (0x14, 0x38)])
+    }
+
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, mask: u32, _debug: bool) -> u32 {
         let s = self.state.lock();
         read_regs(offset, mask, layout(s.width()), |id| match id {

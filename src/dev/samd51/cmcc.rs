@@ -62,6 +62,11 @@ impl Peripheral for Cmcc {
         &CLASS
     }
 
+    fn pac_exempt(&self, _offset: u32) -> u32 {
+        // "Register Access Protection: Not applicable" (§11.5.8).
+        u32::MAX
+    }
+
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, _mask: u32, _debug: bool) -> u32 {
         let s = self.state.lock();
         match offset {

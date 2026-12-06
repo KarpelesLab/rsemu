@@ -561,6 +561,13 @@ impl Peripheral for Dmac {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTPEND and each channel's CHINTFLAG (§22.5.8).
+        periph::exempt_where(offset, |b| {
+            (0x20..0x22).contains(&b) || (0x40..0x240).contains(&b) && (b - 0x40) % 0x10 == 0x0e
+        })
+    }
+
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, mask: u32, _debug: bool) -> u32 {
         let s = self.state.lock();
         read_regs(offset, mask, layout, |id| {

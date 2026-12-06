@@ -470,6 +470,11 @@ impl Peripheral for Rtc {
         &CLASS
     }
 
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        // INTFLAG (§21.5.8).
+        periph::exempt_ranges(offset, &[(0x0c, 0x0e)])
+    }
+
     fn read(&self, _ctx: &mut Ctx<'_>, offset: u32, mask: u32, _debug: bool) -> u32 {
         let s = self.state.lock();
         read_regs(offset, mask, layout(s.mode()), |id| match id {

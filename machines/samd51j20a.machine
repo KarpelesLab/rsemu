@@ -30,6 +30,11 @@
 # waits forever. The QSPI memory (0x04000000), the CMCC's own RAM
 # (0x03000000) and PUKCC's ROM and RAM are not mapped. docs/platforms/samd51.md
 # says what each modelled block leaves out.
+#
+# Every modelled block names the PAC and its PAC peripheral identifier
+# (`pac = pac, perid = N`, the DFP's ID_* numbers), and refuses a store with a
+# bus fault while the PAC write-protects it, except to the registers its
+# chapter exempts (DS §27.5.2.3).
 
 machine "samd51j20a" {
   param console = "console"     # SERCOM0 as a USART
@@ -85,6 +90,7 @@ machine "samd51j20a" {
 
   object clocks "samd51.clocks" {
     reference = 48000000
+    pac       = pac         # OSCCTRL, OSC32KCTRL, GCLK and MCLK name their own PERIDs
     outputs = {
       cpu   = "cpuclk",
       pch4  = "gclk_eic",
@@ -97,44 +103,44 @@ machine "samd51j20a" {
       pch38 = "gclk_tcc4",
     }
   }
-  object nvmctrl "samd51.nvmctrl" { size = 1M, image = "firmware", seed = seed }
-  object pm      "samd51.pm"      { }
-  object rstc    "samd51.rstc"    { }
-  object supc    "samd51.supc"    { }
-  object wdt     "samd51.wdt"     { clock = ulp32k }
-  object port    "samd51.port"    { }
-  object trng    "samd51.trng"    { clock = cpuclk, seed = seed }
-  object rtc     "samd51.rtc"     { clock = xosc32k }
-  object eic     "samd51.eic"     { }
-  object dsu     "samd51.dsu"     { space = mem }
-  object pac     "samd51.pac"     { }
-  object cmcc    "samd51.cmcc"    { }
-  object ramecc  "samd51.ramecc"  { }
-  object evsys   "samd51.evsys"   { }
-  object dmac    "samd51.dmac"    { space = mem, clock = cpuclk }
-  object usb     "samd51.usb"     { space = mem, bus = usb-bus }
-  object aes     "samd51.aes"     { }
-  object icm     "samd51.icm"     { space = mem }
+  object nvmctrl "samd51.nvmctrl" { size = 1M, image = "firmware", seed = seed, pac = pac, perid = 34 }
+  object pm      "samd51.pm"      { pac = pac, perid = 1 }
+  object rstc    "samd51.rstc"    { pac = pac, perid = 3 }
+  object supc    "samd51.supc"    { pac = pac, perid = 6 }
+  object wdt     "samd51.wdt"     { clock = ulp32k, pac = pac, perid = 8 }
+  object port    "samd51.port"    { pac = pac, perid = 36 }
+  object trng    "samd51.trng"    { clock = cpuclk, seed = seed, pac = pac, perid = 74 }
+  object rtc     "samd51.rtc"     { clock = xosc32k, pac = pac, perid = 9 }
+  object eic     "samd51.eic"     { pac = pac, perid = 10 }
+  object dsu     "samd51.dsu"     { space = mem, pac = pac, perid = 33 }
+  object pac     "samd51.pac"     { pac = pac, perid = 0 }
+  object cmcc    "samd51.cmcc"    { pac = pac, perid = 35 }
+  object ramecc  "samd51.ramecc"  { pac = pac, perid = 48 }
+  object evsys   "samd51.evsys"   { pac = pac, perid = 39 }
+  object dmac    "samd51.dmac"    { space = mem, clock = cpuclk, pac = pac, perid = 37 }
+  object usb     "samd51.usb"     { space = mem, bus = usb-bus, pac = pac, perid = 32 }
+  object aes     "samd51.aes"     { pac = pac, perid = 73 }
+  object icm     "samd51.icm"     { space = mem, pac = pac, perid = 75 }
 
-  object sercom0 "samd51.sercom" { clock = gclk_s0, port = console, spi = "sercom0-spi", i2c = "sercom0-i2c" }
-  object sercom1 "samd51.sercom" { clock = gclk_s1, port = "sercom1", spi = "sercom1-spi", i2c = "sercom1-i2c" }
-  object sercom2 "samd51.sercom" { clock = gclk_s2, port = "sercom2", spi = "sercom2-spi", i2c = "sercom2-i2c" }
-  object sercom3 "samd51.sercom" { clock = gclk_s3, port = "sercom3", spi = "sercom3-spi", i2c = "sercom3-i2c" }
-  object sercom4 "samd51.sercom" { clock = gclk_s4, port = "sercom4", spi = "sercom4-spi", i2c = "sercom4-i2c" }
-  object sercom5 "samd51.sercom" { clock = gclk_s5, port = "sercom5", spi = "sercom5-spi", i2c = "sercom5-i2c" }
+  object sercom0 "samd51.sercom" { clock = gclk_s0, port = console, spi = "sercom0-spi", i2c = "sercom0-i2c", pac = pac, perid = 12 }
+  object sercom1 "samd51.sercom" { clock = gclk_s1, port = "sercom1", spi = "sercom1-spi", i2c = "sercom1-i2c", pac = pac, perid = 13 }
+  object sercom2 "samd51.sercom" { clock = gclk_s2, port = "sercom2", spi = "sercom2-spi", i2c = "sercom2-i2c", pac = pac, perid = 41 }
+  object sercom3 "samd51.sercom" { clock = gclk_s3, port = "sercom3", spi = "sercom3-spi", i2c = "sercom3-i2c", pac = pac, perid = 42 }
+  object sercom4 "samd51.sercom" { clock = gclk_s4, port = "sercom4", spi = "sercom4-spi", i2c = "sercom4-i2c", pac = pac, perid = 96 }
+  object sercom5 "samd51.sercom" { clock = gclk_s5, port = "sercom5", spi = "sercom5-spi", i2c = "sercom5-i2c", pac = pac, perid = 97 }
 
-  object tc0 "samd51.tc" { clock = gclk_tc01 }
-  object tc1 "samd51.tc" { clock = gclk_tc01 }
-  object tc2 "samd51.tc" { clock = gclk_tc23 }
-  object tc3 "samd51.tc" { clock = gclk_tc23 }
-  object tc4 "samd51.tc" { clock = gclk_tc45 }
-  object tc5 "samd51.tc" { clock = gclk_tc45 }
+  object tc0 "samd51.tc" { clock = gclk_tc01, pac = pac, perid = 14 }
+  object tc1 "samd51.tc" { clock = gclk_tc01, pac = pac, perid = 15 }
+  object tc2 "samd51.tc" { clock = gclk_tc23, pac = pac, perid = 45 }
+  object tc3 "samd51.tc" { clock = gclk_tc23, pac = pac, perid = 46 }
+  object tc4 "samd51.tc" { clock = gclk_tc45, pac = pac, perid = 69 }
+  object tc5 "samd51.tc" { clock = gclk_tc45, pac = pac, perid = 70 }
 
-  object tcc0 "samd51.tcc" { clock = gclk_tcc01, width = 24, cc = 6 }
-  object tcc1 "samd51.tcc" { clock = gclk_tcc01, width = 24, cc = 4 }
-  object tcc2 "samd51.tcc" { clock = gclk_tcc23, width = 16, cc = 3 }
-  object tcc3 "samd51.tcc" { clock = gclk_tcc23, width = 16, cc = 2 }
-  object tcc4 "samd51.tcc" { clock = gclk_tcc4,  width = 16, cc = 2 }
+  object tcc0 "samd51.tcc" { clock = gclk_tcc01, width = 24, cc = 6, pac = pac, perid = 43 }
+  object tcc1 "samd51.tcc" { clock = gclk_tcc01, width = 24, cc = 4, pac = pac, perid = 44 }
+  object tcc2 "samd51.tcc" { clock = gclk_tcc23, width = 16, cc = 3, pac = pac, perid = 67 }
+  object tcc3 "samd51.tcc" { clock = gclk_tcc23, width = 16, cc = 2, pac = pac, perid = 68 }
+  object tcc4 "samd51.tcc" { clock = gclk_tcc4,  width = 16, cc = 2, pac = pac, perid = 100 }
 
   # What is on the die and not in the model; see the header.
   object sdhc0   "samd51.absent" { size = 0xc00 }

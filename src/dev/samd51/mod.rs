@@ -19,7 +19,7 @@
 //! | [`evsys`] | `samd51.evsys` | the event system: multiplexers and software events (no event routed) |
 //! | [`icm`] | `samd51.icm` | the integrity check monitor: SHA-1/224/256 over memory regions by descriptor |
 //! | [`nvmctrl`] | `samd51.nvmctrl` | the NVMCTRL with the flash and auxiliary space: page buffer, write/erase/lock commands, BOOTPROT, the security bit, the user row and serial number, the SmartEEPROM |
-//! | [`pac`] | `samd51.pac` | the peripheral access controller: write-protection state (not enforced) |
+//! | [`pac`] | `samd51.pac` | the peripheral access controller: write protection, which each block enforces on its stores, and the access-error flags |
 //! | [`pm`] | `samd51.pm` | the power manager: sleep configuration, `SLEEPRDY` |
 //! | [`port`] | `samd51.port` | the I/O pin controller: direction, output, input, pulls, multiplexing, a wire per pin, the EIC lines |
 //! | [`ramecc`] | `samd51.ramecc` | the RAM ECC monitor, which never sees an error |

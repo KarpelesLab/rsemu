@@ -35,12 +35,24 @@
 //! poll of it ends on its first read. That is the one deviation every class
 //! shares, and it is said here rather than in each.
 //!
+//! # Write protection
+//!
+//! A block given `pac = <the samd51.pac>` and `perid = <its PAC peripheral
+//! identifier>` asks the PAC before every CPU or DMA store whether it is
+//! write-protected; if it is, and the store touches a byte its chapter's
+//! "Register Access Protection" list does not exempt
+//! ([`Peripheral::pac_exempt`]), the store is discarded, the PAC's flag for
+//! the block set, and the access answered with a bus error (DS60001507N
+//! §27.5.2.3). A debugger's store is never refused (§27.4.8). A block with
+//! windows that are peripherals of their own names their identifiers itself
+//! ([`Peripheral::window_perid`]). `dev::samd51::pac` has the account.
+//!
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -48,8 +60,8 @@ use core::fmt;
 
 use crate::core::clock::ClockControl;
 use crate::core::device::{Device, DeviceClass, Export, ExportId, RealizeCtx, ResetKind, SinkPin};
-use crate::core::error::{Error, Result};
-use crate::core::props::Props;
+use crate::core::error::{BusError, Error, Result};
+use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{
     AddressSpace, MemAttrs, MemOps, MemResult, Region, RegionRef, RequesterId,
@@ -57,8 +69,9 @@ use crate::core::space::{
 use crate::core::state::{ChunkReader, ChunkWriter};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::wire::{FanIn, Level, WireId, WireSink, WireSource};
+use crate::dev::samd51::pac::{PAC_PORT, Pac};
 use crate::machine::realize::{BindCtx, Instance};
-use crate::machine::validate::{ClassSchema, PortDir};
+use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 /// How many bytes one peripheral decodes unless it says otherwise: the APB
 /// bridges give each peripheral a 1 KiB slot (DS60001507N §9.2, "Product
@@ -90,6 +103,24 @@ pub const fn lanes(at: usize, len: usize) -> u32 {
         (1u32 << bits) - 1
     };
     m << (at * 8)
+}
+
+/// The lanes of the word at `offset` whose byte offsets `exempt` accepts:
+/// what a [`Peripheral::pac_exempt`] is usually written with.
+#[must_use]
+pub fn exempt_where(offset: u32, exempt: impl Fn(u32) -> bool) -> u32 {
+    (0..4u32)
+        .filter(|l| exempt(offset + l))
+        .fold(0, |m, l| m | 0xff << (8 * l))
+}
+
+/// The lanes of the word at `offset` that fall in one of the half-open byte
+/// ranges `ranges`.
+#[must_use]
+pub fn exempt_ranges(offset: u32, ranges: &[(u32, u32)]) -> u32 {
+    exempt_where(offset, |b| {
+        ranges.iter().any(|(lo, hi)| (*lo..*hi).contains(&b))
+    })
 }
 
 /// Where a register sits: the identifier its block gives it, its byte offset
@@ -413,6 +444,29 @@ pub trait Peripheral: Send + Sync + fmt::Debug + Sized + 'static {
         let _ = (ctx, window, offset, value, mask);
     }
 
+    /// The byte lanes of the register word at `offset` that the PAC does
+    /// **not** write-protect: each chapter's "Register Access Protection"
+    /// list (an `INTFLAG`, a data register, …). The default, none, protects
+    /// the whole block.
+    fn pac_exempt(&self, offset: u32) -> u32 {
+        let _ = offset;
+        0
+    }
+
+    /// The PAC peripheral identifier of window `window`, for a block whose
+    /// windows are peripherals of their own (`samd51.clocks`); `None` for a
+    /// window the PAC does not guard.
+    fn window_perid(&self, window: usize) -> Option<u32> {
+        let _ = window;
+        None
+    }
+
+    /// [`Peripheral::pac_exempt`] for window `window`.
+    fn window_pac_exempt(&self, window: usize, offset: u32) -> u32 {
+        let _ = (window, offset);
+        0
+    }
+
     /// A region other than the register block and the windows.
     fn region(&self, name: &str) -> Option<RegionRef> {
         let _ = name;
@@ -461,6 +515,17 @@ struct Hub {
     /// scheduler asks for them while it holds a lock of its own.
     tick: AtomicU64,
     next: AtomicU64,
+    /// The PAC guarding the block's writes, as the `pac` and `perid`
+    /// properties name it.
+    pac: Mutex<PacLink>,
+}
+
+/// The `pac` and `perid` properties, and the PAC they resolve to at bind.
+#[derive(Debug, Default)]
+struct PacLink {
+    path: Option<String>,
+    perid: Option<u32>,
+    gate: Option<Weak<Shared<Pac>>>,
 }
 
 /// "No event" in [`Hub::next`].
@@ -559,6 +624,45 @@ impl<P: Peripheral> Shared<P> {
         self.run(|p, ctx| p.read(ctx, offset, mask, debug))
     }
 
+    /// Whether the PAC refuses a store of `len` bytes at `offset` of the
+    /// register block (`window` `None`) or of a window: the peripheral is
+    /// write-protected and the store touches a byte its chapter does not
+    /// exempt. A refusal is reported to the PAC, which raises the
+    /// peripheral's flag (DS60001507N §27.5.2.3).
+    fn pac_refuses(&self, window: Option<usize>, offset: u64, len: usize) -> bool {
+        let (gate, perid) = {
+            let link = self.hub.pac.lock();
+            let Some(gate) = link.gate.as_ref().and_then(Weak::upgrade) else {
+                return false;
+            };
+            let perid = match window {
+                None => link.perid,
+                Some(w) => self.p.window_perid(w),
+            };
+            let Some(perid) = perid else {
+                return false;
+            };
+            (gate, perid)
+        };
+        if !gate.p.protected(perid) {
+            return false;
+        }
+        let mut done = 0;
+        while done < len {
+            let (word, _, mask) = decode(offset + done as u64, len - done);
+            let exempt = match window {
+                None => self.p.pac_exempt(word),
+                Some(w) => self.p.window_pac_exempt(w, word),
+            };
+            if mask & !exempt != 0 {
+                gate.run(|p, _| p.report(perid));
+                return true;
+            }
+            done += (mask.count_ones() / 8) as usize;
+        }
+        false
+    }
+
     fn write_word(&self, offset: u32, value: u32, mask: u32) {
         self.run(|p, ctx| p.write(ctx, offset, value, mask));
     }
@@ -653,6 +757,11 @@ impl<P: Peripheral> MemOps for Regs<P> {
     }
 
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        // "PAC write protection does not apply to accesses through an
+        // external debugger" (§27.4.8).
+        if !attrs.debug && self.0.pac_refuses(None, offset, src.len()) {
+            return Err(BusError::Protected);
+        }
         self.sync(attrs);
         let mut done = 0;
         while done < src.len() {
@@ -701,7 +810,10 @@ impl<P: Peripheral> MemOps for Window<P> {
         Ok(())
     }
 
-    fn write(&self, offset: u64, src: &[u8], _attrs: MemAttrs) -> MemResult {
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        if !attrs.debug && self.shared.pac_refuses(Some(self.index), offset, src.len()) {
+            return Err(BusError::Protected);
+        }
         let mut done = 0;
         while done < src.len() {
             let (word, at, mask) = decode(offset + done as u64, src.len() - done);
@@ -771,6 +883,7 @@ impl<P: Peripheral> Block<P> {
                 lazy: LazyLink::new(),
                 tick: AtomicU64::new(0),
                 next: AtomicU64::new(NO_EVENT),
+                pac: Mutex::with_rank(LockRank::WIRE, PacLink::default()),
             },
             p,
         });
@@ -871,6 +984,17 @@ impl<P: Peripheral> Block<P> {
             MemAttrs::DEBUG,
         );
         u32::from_le_bytes(b)
+    }
+
+    /// Put the block behind `pac` as peripheral `perid`, as the `pac` and
+    /// `perid` properties do at bind, for a test.
+    #[cfg(test)]
+    pub(crate) fn attach_pac(&self, pac: &Arc<Shared<Pac>>, perid: Option<u32>) {
+        *self.shared.hub.pac.lock() = PacLink {
+            path: None,
+            perid,
+            gate: Some(Arc::downgrade(pac)),
+        };
     }
 
     /// The interrupt lines, as [`Peripheral::irq`] has them.
@@ -991,6 +1115,11 @@ impl<P: Peripheral> Instance for Block<P> {
         if let Some(space) = ctx.space() {
             self.attach_bus(space, ctx.requester());
         }
+        let path = self.shared.hub.pac.lock().path.clone();
+        if let Some(path) = path {
+            let gate = ctx.export_as::<Shared<Pac>>(&path, PAC_PORT)?;
+            self.shared.hub.pac.lock().gate = Some(Arc::downgrade(&gate));
+        }
         self.shared.p.bind(ctx)
     }
 }
@@ -999,7 +1128,11 @@ impl<P: Peripheral> Instance for Block<P> {
 /// interrupt lines `lines`.
 #[must_use]
 pub fn schema(class: &str, lines: &[&str]) -> ClassSchema {
-    let mut s = ClassSchema::new(class).region("").region("regs");
+    let mut s = ClassSchema::new(class)
+        .region("")
+        .region("regs")
+        .prop(PropSchema::new("pac", ValueKind::Link))
+        .prop(PropSchema::new("perid", ValueKind::Uint));
     for line in lines {
         s = s.port(*line, PortDir::Out);
     }
@@ -1018,8 +1151,27 @@ pub fn build<P: Peripheral>(
 ) -> Result<Block<P>> {
     let mut r = props.reader();
     let p = make(&mut r, props)?;
+    let path = r.optional_link("pac")?.map(|l| l.as_str().to_string());
+    let perid = r.optional::<u64>("perid")?;
     r.finish()?;
-    Ok(Block::new(p))
+    let perid = perid
+        .map(|id| {
+            u32::try_from(id)
+                .ok()
+                .filter(|id| *id < 128)
+                .ok_or_else(|| Error::Config {
+                    at: String::from("perid"),
+                    message: format!("{id} is not a PAC peripheral identifier (0 to 127)"),
+                })
+        })
+        .transpose()?;
+    let block = Block::new(p);
+    *block.shared.hub.pac.lock() = PacLink {
+        path,
+        perid,
+        gate: None,
+    };
+    Ok(block)
 }
 
 /// Box a block, for [`DeviceClass::construct`].
