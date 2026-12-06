@@ -649,6 +649,8 @@ impl Engine {
             owed: 0,
             linked: 0,
             linked_insns: 0,
+            resume: 0,
+            fast_loaded: 0,
         };
         // Links only under a chain, which is what counts them.
         if links.is_some() {

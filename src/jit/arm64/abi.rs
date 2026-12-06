@@ -270,6 +270,13 @@ pub struct Ctx {
     pub linked: u64,
     /// See [`Ctx::linked`].
     pub linked_insns: u64,
+    /// The x86 backend's deferred-load resume point (`jit::x86::rt::Ctx::resume`).
+    /// This backend does not keep TLB-served loads in generated code yet, so
+    /// it stays zero; the field is here so the two contexts keep one layout.
+    pub resume: u64,
+    /// The x86 backend's served-load mask (`jit::x86::rt::Ctx::fast_loaded`);
+    /// always zero here, for the reason [`Ctx::resume`] gives.
+    pub fast_loaded: u64,
 }
 
 /// [`Ctx::link_room`] before the host has been asked.
@@ -1103,6 +1110,14 @@ mod tests {
             x86::LINKED_INSNS
         );
         assert_eq!(
+            core::mem::offset_of!(Ctx, resume),
+            core::mem::offset_of!(crate::jit::x86::rt::Ctx, resume)
+        );
+        assert_eq!(
+            core::mem::offset_of!(Ctx, fast_loaded),
+            core::mem::offset_of!(crate::jit::x86::rt::Ctx, fast_loaded)
+        );
+        assert_eq!(
             core::mem::size_of::<Ctx>(),
             core::mem::size_of::<crate::jit::x86::rt::Ctx>(),
             "one context, two declarations"
@@ -1263,6 +1278,8 @@ mod tests {
                 owed: 0,
                 linked: 0,
                 linked_insns: 0,
+                resume: 0,
+                fast_loaded: 0,
             };
             let mut stopped = None;
             for (i, &(lo, hi)) in ranges.iter().enumerate() {
