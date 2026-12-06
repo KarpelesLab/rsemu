@@ -54,6 +54,8 @@ machine "stm32u585" {
   param console = "console"     # USART1 — the ST-LINK virtual COM port
   param flash   = 2M
   param seed    = 1
+  # SDMMC1's card slot. Empty unless a host opens it.
+  param sd-slot = "sd0"
 
   # The memory map, RM0456 §2.3 and the CMSIS header's *_BASE_NS.
   param flash-base   = 0x08000000
@@ -72,6 +74,8 @@ machine "stm32u585" {
   # clock-control.md, "It does not reparent"). MSIS's 4 MHz is hse / 4.
   osc hse = 16000000 Hz
   osc lsi = 32000 Hz
+  # The 32.768 kHz LSE crystal both boards fit, the RTC's own can.
+  osc lse = 32768 Hz
   # One tick of a USART's domain is one character time: 115200 baud, 10
   # bits a character. The baud rate the firmware programs is not modelled.
   osc uartclk = 11520 Hz
@@ -85,6 +89,11 @@ machine "stm32u585" {
   object pclk3   "clock" { clock = hclk }
   object timclk1 "clock" { clock = pclk1 }
   object timclk2 "clock" { clock = pclk2 }
+  # RTCCLK, what RCC_BDCR.RTCSEL picks: LSE, LSI (or LSI / 128) or
+  # HSE / 32 (RM0456 §11.4.14). RCC re-rates it and holds `rtcen` low until
+  # RTCEN is set and that source runs, which out of a backup-domain
+  # reset is never.
+  object rtcclk  "clock" { clock = lse }
 
   space mem { width = 32 }
 
@@ -112,9 +121,11 @@ machine "stm32u585" {
     clock   = hse
     variant = "u5"
     hse     = 16000000
+    lsi     = 32000, lse = 32768
     sysclk  = "sysclk", hclk = "hclk"
     pclk1   = "pclk1", pclk2 = "pclk2", pclk3 = "pclk3"
     timclk1 = "timclk1", timclk2 = "timclk2"
+    rtcclk  = "rtcclk"
   }
   object pwr "st.pwr" { clock = hse, variant = "u5" }
   object icache "st.icache" { clock = hclk, variant = "icache" }
@@ -200,6 +211,9 @@ machine "stm32u585" {
   # RTC no longer carries, in the backup domain. TAMP_IN1 is PC13
   # (§63.3.3); the other tamper pins are the board's to wire.
   object tamp "st.tamp" { tzen = false }
+  # The RTC (RM0456 §63): the U5's register layout, its binary and mixed
+  # modes and its TrustZone, in the backup domain beside TAMP.
+  object rtc  "st.rtc"  { clock = rtcclk, variant = "u5", tzen = false }
   object hash "st.hash" { variant = "u5" }
   # SAES (RM0456 §50): its RHUK, and so its DHUK, from `seed`; its boot
   # hardware key from TAMP_BKP0R..BKP7R over the dedicated bus.
@@ -217,6 +231,10 @@ machine "stm32u585" {
   # soldered to them here; a board fragment maps a panel or an SRAM there.
   space fmcbus { width = 28, unassigned = read-as-zeros }
   object fmc "st.fmc" { variant = "u5", bus = "fmcbus" }
+  # SDMMC1 (RM0456 §31): the H7's host controller with the U5's linked-list
+  # internal DMA, mastering the same bus as the core; its card is whatever
+  # a host puts in `sd-slot`.
+  object sdmmc1 "stm32.sdmmc" { space = mem, variant = "u5", slot = sd-slot }
 
   # ---------------------------------------------------------------------
   # The map
@@ -274,10 +292,12 @@ machine "stm32u585" {
   map mem ahb2-base + 0x20000  size 256K  = otgfs
   map mem ahb2-base + 0xb0400  size 0x120 = fmc
   map mem 0x60000000           size 256M  = fmc.bank1   # NE1-NE4
+  map mem ahb2-base + 0xa8000  size 0x400 = sdmmc1
   map mem ahb2-base + 0xa0800  size 0x14  = rng
   map mem apb3-base + 0x2000   size 0x50  = spi3
   map mem apb3-base + 0x2400   size 0x34  = lpuart1
   map mem apb3-base + 0x2800   size 0x30  = i2c3
+  map mem apb3-base + 0x7800   size 0x400 = rtc
   map mem apb3-base + 0x7c00   size 0x400 = tamp
   map mem ahb3-base + 0x0800   size 0x98  = pwr
   map mem ahb3-base + 0x0c00   size 0x118 = rcc
@@ -288,6 +308,8 @@ machine "stm32u585" {
   # Interrupts: `IRQn_Type` in stm32u585xx.h, interrupt n -> cpu.irq{n}
   # ---------------------------------------------------------------------
   wire wwdg.ewi      -> cpu.irq0    # WWDG
+  wire rtc.irq       -> cpu.irq2    # RTC
+  wire rtc.irq-s     -> cpu.irq3    # RTC_S
   wire tamp.irq      -> cpu.irq4    # TAMP
   wire eflash.irq    -> cpu.irq6    # FLASH
   wire rcc.irq       -> cpu.irq9    # RCC
@@ -330,6 +352,7 @@ machine "stm32u585" {
   wire tim17.irq     -> cpu.irq71   # TIM17
   wire otgfs.irq     -> cpu.irq73   # OTG_FS
   wire fmc.irq       -> cpu.irq75   # FMC
+  wire sdmmc1.irq    -> cpu.irq78   # SDMMC1
   wire gpdma1.irq8   -> cpu.irq80   # GPDMA1_Channel8
   wire gpdma1.irq9   -> cpu.irq81   # GPDMA1_Channel9
   wire gpdma1.irq10  -> cpu.irq82   # GPDMA1_Channel10
@@ -486,6 +509,8 @@ machine "stm32u585" {
   wire rcc.ahb2rst14 -> otgfs.reset
   wire rcc.ahb2en18 -> rng.enable
   wire rcc.ahb2rst18 -> rng.reset
+  wire rcc.ahb2en27 -> sdmmc1.enable
+  wire rcc.ahb2rst27 -> sdmmc1.reset
   wire rcc.apb1en0  -> tim2.enable
   wire rcc.apb1rst0  -> tim2.reset
   wire rcc.apb1en1  -> tim3.enable
@@ -534,6 +559,7 @@ machine "stm32u585" {
   wire rcc.apb3rst6  -> lpuart1.reset
   wire rcc.apb3en7  -> i2c3.enable
   wire rcc.apb3rst7  -> i2c3.reset
+  wire rcc.apb3en21 -> rtc.enable
   wire rcc.apb3en21 -> tamp.enable
   wire rcc.ahb2enb0  -> fmc.enable
   wire rcc.ahb2rstb0  -> fmc.reset
@@ -541,10 +567,15 @@ machine "stm32u585" {
   # Backup-domain write protection: PWR_DBPR.DBP unlocks RCC_BDCR.
   wire pwr.dbp -> rcc.dbp
   wire pwr.dbp -> tamp.dbp
-  # RCC_BDCR.BDRST resets the backup domain, TAMP's registers with it.
+  wire pwr.dbp -> rtc.dbp
+  # RCC_BDCR.BDRST resets the backup domain, the RTC and TAMP with it;
+  # RTCEN (with its source running) is what lets the calendar count.
   wire rcc.bdrst -> tamp.bdrst
-  # PC13 is TAMP_IN1 whatever the port does with it (§63.3.3).
+  wire rcc.bdrst -> rtc.bdrst
+  wire rcc.rtcen -> rtc.rtcen
+  # PC13 is TAMP_IN1 and RTC_TS whatever the port does with it (§63.3.3).
   wire gpioc.p13 -> tamp.in1
+  wire gpioc.p13 -> rtc.ts
 
   # Resets. Each watchdog latches its own cause in RCC_CSR; they meet at a
   # wire.or rather than sharing a net, so firmware can still tell which one

@@ -50,6 +50,9 @@
 #   pages each set may program and erase.
 # * **TAMP** has its TrustZone half (`tzen = true` on `st.tamp`, RM0456
 #   §64.4.5): TAMPSEC, CNT1SEC and the backup registers' Secure zones.
+# * **The RTC** has its TrustZone half (`tzen = true` on `st.rtc`, RM0456
+#   §63.3.4): SECCFGR's SEC and per-function bits, and RTC_S_IRQn (3) for
+#   the Secure functions' flags.
 # * **Not modelled**: the other TrustZone-aware peripherals' own Secure
 #   registers (GPIO, RCC, PWR, EXTI) — they answer both worlds as on the
 #   TZEN = 0 part — and the watermark controllers' hold on the external
@@ -59,6 +62,8 @@ machine "stm32u585-tz" {
   param console = "console"     # USART1 — the ST-LINK virtual COM port
   param flash   = 2M
   param seed    = 1
+  # SDMMC1's card slot. Empty unless a host opens it.
+  param sd-slot = "sd0"
 
   # The memory map, RM0456 §2.3 and the CMSIS header's *_BASE_NS.
   param flash-base   = 0x08000000
@@ -79,6 +84,8 @@ machine "stm32u585-tz" {
   # clock-control.md, "It does not reparent"). MSIS's 4 MHz is hse / 4.
   osc hse = 16000000 Hz
   osc lsi = 32000 Hz
+  # The 32.768 kHz LSE crystal both boards fit, the RTC's own can.
+  osc lse = 32768 Hz
   # One tick of a USART's domain is one character time: 115200 baud, 10
   # bits a character. The baud rate the firmware programs is not modelled.
   osc uartclk = 11520 Hz
@@ -92,6 +99,11 @@ machine "stm32u585-tz" {
   object pclk3   "clock" { clock = hclk }
   object timclk1 "clock" { clock = pclk1 }
   object timclk2 "clock" { clock = pclk2 }
+  # RTCCLK, what RCC_BDCR.RTCSEL picks: LSE, LSI (or LSI / 128) or
+  # HSE / 32 (RM0456 §11.4.14). RCC re-rates it and holds `rtcen` low until
+  # RTCEN is set and that source runs, which out of a backup-domain
+  # reset is never.
+  object rtcclk  "clock" { clock = lse }
 
   space mem { width = 32 }
 
@@ -124,9 +136,11 @@ machine "stm32u585-tz" {
     clock   = hse
     variant = "u5"
     hse     = 16000000
+    lsi     = 32000, lse = 32768
     sysclk  = "sysclk", hclk = "hclk"
     pclk1   = "pclk1", pclk2 = "pclk2", pclk3 = "pclk3"
     timclk1 = "timclk1", timclk2 = "timclk2"
+    rtcclk  = "rtcclk"
   }
   object pwr "st.pwr" { clock = hse, variant = "u5" }
   object icache "st.icache" { clock = hclk, variant = "icache" }
@@ -212,6 +226,9 @@ machine "stm32u585-tz" {
   # RTC no longer carries, in the backup domain. TAMP_IN1 is PC13
   # (§63.3.3); the other tamper pins are the board's to wire.
   object tamp "st.tamp" { tzen = true }
+  # The RTC (RM0456 §63): the U5's register layout, its binary and mixed
+  # modes and its TrustZone, in the backup domain beside TAMP.
+  object rtc  "st.rtc"  { clock = rtcclk, variant = "u5", tzen = true }
   object hash "st.hash" { variant = "u5" }
   # SAES (RM0456 §50): its RHUK, and so its DHUK, from `seed`; its boot
   # hardware key from TAMP_BKP0R..BKP7R over the dedicated bus.
@@ -232,6 +249,12 @@ machine "stm32u585-tz" {
   # soldered to them here; a board fragment maps a panel or an SRAM there.
   space fmcbus { width = 28, unassigned = read-as-zeros }
   object fmc "st.fmc" { variant = "u5", bus = "fmcbus" }
+  # SDMMC1 (RM0456 §31): the H7's host controller with the U5's linked-list
+  # internal DMA, mastering the same bus as the core; its card is whatever
+  # a host puts in `sd-slot`.
+  # Not TrustZone-aware: GTZC1's TZSC says whether its IDMA's accesses
+  # are Secure and privileged (SECCFGR3/PRIVCFGR3 bit 17).
+  object sdmmc1 "stm32.sdmmc" { space = mem, variant = "u5", slot = sd-slot }
 
   # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each
   # link names the object behind the gate region of the same name.
@@ -239,12 +262,12 @@ machine "stm32u585-tz" {
     variant = "u5-gtzc1", tzen = true
     crc = crc, dcache1 = dcache1, dma2d = dma2d, fmc = fmc, hash = hash
     i2c1 = i2c1, i2c2 = i2c2, i2c4 = i2c4, icache = icache, iwdg = iwdg
-    otg = otgfs, pka = pka, rng = rng, saes = saes, spi1 = spi1
-    spi2 = spi2, tim1 = tim1, tim15 = tim15, tim16 = tim16, tim17 = tim17
-    tim2 = tim2, tim3 = tim3, tim4 = tim4, tim5 = tim5, tim6 = tim6
-    tim7 = tim7, tim8 = tim8, uart4 = uart4, uart5 = uart5, usart1 = usart1
-    usart2 = usart2, usart3 = usart3, wwdg = wwdg, sram1 = sram1
-    sram2 = sram2, sram3 = sram3
+    otg = otgfs, pka = pka, rng = rng, saes = saes, sdmmc1 = sdmmc1
+    spi1 = spi1, spi2 = spi2, tim1 = tim1, tim15 = tim15, tim16 = tim16
+    tim17 = tim17, tim2 = tim2, tim3 = tim3, tim4 = tim4, tim5 = tim5
+    tim6 = tim6, tim7 = tim7, tim8 = tim8, uart4 = uart4, uart5 = uart5
+    usart1 = usart1, usart2 = usart2, usart3 = usart3, wwdg = wwdg
+    sram1 = sram1, sram2 = sram2, sram3 = sram3
   }
   object gtzc2 "st.gtzc" {
     variant = "u5-gtzc2", tzen = true
@@ -363,6 +386,8 @@ machine "stm32u585-tz" {
   map mem ahb2-base + 0xb0400               size 0x120  = gtzc1.fmc
   map mem ahb2-base + 0xb0400 + 0x10000000  size 0x120  = gtzc1.fmc
   map mem 0x60000000                        size 256M   = fmc.bank1
+  map mem ahb2-base + 0xa8000               size 0x400  = gtzc1.sdmmc1
+  map mem ahb2-base + 0xa8000 + 0x10000000  size 0x400  = gtzc1.sdmmc1
   map mem ahb2-base + 0xa0800               size 0x14   = gtzc1.rng
   map mem ahb2-base + 0xa0800 + 0x10000000  size 0x14   = gtzc1.rng
   map mem apb3-base + 0x2000                size 0x50   = gtzc2.spi3
@@ -371,6 +396,8 @@ machine "stm32u585-tz" {
   map mem apb3-base + 0x2400 + 0x10000000   size 0x34   = gtzc2.lpuart1
   map mem apb3-base + 0x2800                size 0x30   = gtzc2.i2c3
   map mem apb3-base + 0x2800 + 0x10000000   size 0x30   = gtzc2.i2c3
+  map mem apb3-base + 0x7800                size 0x400  = rtc
+  map mem apb3-base + 0x7800 + 0x10000000   size 0x400  = rtc
   map mem apb3-base + 0x7c00                size 0x400  = tamp
   map mem apb3-base + 0x7c00 + 0x10000000   size 0x400  = tamp
   map mem ahb3-base + 0x0800                size 0x98   = pwr
@@ -387,6 +414,8 @@ machine "stm32u585-tz" {
   # Interrupts: `IRQn_Type` in stm32u585xx.h, interrupt n -> cpu.irq{n}
   # ---------------------------------------------------------------------
   wire wwdg.ewi      -> cpu.irq0    # WWDG
+  wire rtc.irq       -> cpu.irq2    # RTC
+  wire rtc.irq-s     -> cpu.irq3    # RTC_S
   wire tamp.irq      -> cpu.irq4    # TAMP
   wire eflash.irq    -> cpu.irq6    # FLASH
   wire eflash.irq-s  -> cpu.irq7    # FLASH_S
@@ -431,6 +460,7 @@ machine "stm32u585-tz" {
   wire tim17.irq     -> cpu.irq71   # TIM17
   wire otgfs.irq     -> cpu.irq73   # OTG_FS
   wire fmc.irq       -> cpu.irq75   # FMC
+  wire sdmmc1.irq    -> cpu.irq78   # SDMMC1
   wire gpdma1.irq8   -> cpu.irq80   # GPDMA1_Channel8
   wire gpdma1.irq9   -> cpu.irq81   # GPDMA1_Channel9
   wire gpdma1.irq10  -> cpu.irq82   # GPDMA1_Channel10
@@ -589,6 +619,8 @@ machine "stm32u585-tz" {
   wire rcc.ahb2rst14 -> otgfs.reset
   wire rcc.ahb2en18 -> rng.enable
   wire rcc.ahb2rst18 -> rng.reset
+  wire rcc.ahb2en27 -> sdmmc1.enable
+  wire rcc.ahb2rst27 -> sdmmc1.reset
   wire rcc.apb1en0  -> tim2.enable
   wire rcc.apb1rst0  -> tim2.reset
   wire rcc.apb1en1  -> tim3.enable
@@ -637,6 +669,7 @@ machine "stm32u585-tz" {
   wire rcc.apb3rst6  -> lpuart1.reset
   wire rcc.apb3en7  -> i2c3.enable
   wire rcc.apb3rst7  -> i2c3.reset
+  wire rcc.apb3en21 -> rtc.enable
   wire rcc.apb3en21 -> tamp.enable
   wire rcc.ahb2enb0  -> fmc.enable
   wire rcc.ahb2rstb0  -> fmc.reset
@@ -644,10 +677,15 @@ machine "stm32u585-tz" {
   # Backup-domain write protection: PWR_DBPR.DBP unlocks RCC_BDCR.
   wire pwr.dbp -> rcc.dbp
   wire pwr.dbp -> tamp.dbp
-  # RCC_BDCR.BDRST resets the backup domain, TAMP's registers with it.
+  wire pwr.dbp -> rtc.dbp
+  # RCC_BDCR.BDRST resets the backup domain, the RTC and TAMP with it;
+  # RTCEN (with its source running) is what lets the calendar count.
   wire rcc.bdrst -> tamp.bdrst
-  # PC13 is TAMP_IN1 whatever the port does with it (§63.3.3).
+  wire rcc.bdrst -> rtc.bdrst
+  wire rcc.rtcen -> rtc.rtcen
+  # PC13 is TAMP_IN1 and RTC_TS whatever the port does with it (§63.3.3).
   wire gpioc.p13 -> tamp.in1
+  wire gpioc.p13 -> rtc.ts
 
   # Resets. Each watchdog latches its own cause in RCC_CSR; they meet at a
   # wire.or rather than sharing a net, so firmware can still tell which one

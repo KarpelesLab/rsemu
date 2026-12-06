@@ -154,6 +154,8 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
 | SAES (U585 only) | `st.saes` | at `0x420C0C00`, `SAES_IRQn` = 28, `RCC_AHB2ENR1.SAESEN` (bit 20): AES-128/256 ECB and CBC with Mode 2's key preparation, the `DATATYPE` swaps, `RDERR`/`WRERR`, `IPRST`; keys from the registers (in order, or `KEIF`), the DHUK, the BHK in TAMP's `BKP0R`–`BKP7R`, their XOR or the test key, with `KEYPROT` and the hardware keys' security-context check; wrapped and shared keys unwrapped into the key registers; erased by a confirmed tamper. The RHUK comes from the board's `seed` and the DHUK is this model's derivation of it (ST publishes neither). GPDMA1 requests 103/104; behind GTZC1 (`SECCFGR3` bit 15) on `stm32u585-tz` |
 | PKA (U585 only) | `st.pka` | at `0x420C2000`, `PKA_IRQn` = 97, `RCC_AHB2ENR1.PKAEN` (bit 19): every operation of RM0456 §53.4 on its operand layout in the 5336-byte PKA RAM — Montgomery parameter and multiplication, modular exponentiation (normal, fast, protected), RSA CRT, the modular and arithmetic operations, and over any short Weierstrass prime curve up to 640 bits point check, scalar multiplication, ECDSA sign and verify, complete addition, the double base ladder and projective to affine. `OPERRF`/`ADDRERRF`/`PROCENDF` and their interrupts; an operation completes inside the write that starts it, so `BUSY` is never seen. The protected operations clear the RAM but for their outputs; the internal tamper to TAMP is not raised. Behind GTZC1 (`SECCFGR3` bit 14) on `stm32u585-tz` |
 | TAMP | `st.tamp` | at `0x46007C00`, `TAMP_IRQn` = 4, clocked by `RCC_APB3ENR.RTCAPBEN`, write-protected by `PWR_DBPR.DBP`, reset by `RCC_BDCR.BDRST` and nothing else: thirty-two backup registers that survive a system reset, with the TrustZone zones (`BKPRWSEC`/`BKPWSEC`), `TAMPSEC`/`TAMPPRIV`, `CNT1SEC`/`CNT1PRIV` on `stm32u585-tz`; eight tamper inputs (`TAMP_IN1` wired from PC13) in edge or level detection, confirmed (erase) or potential (block) mode, `TAMPxMSK`, `BKERASE`, `BKBLOCK`; the monotonic counter and its overflow as `ITAMP8`; `BHKLOCK` and the boot hardware key's bus to SAES. Active tamper mode and the other internal tampers' sources are storage |
+| SDMMC1 | `stm32.sdmmc`, `variant = "u5"` | at `0x420C8000`, `SDMMC1_IRQn` = 78, `RCC_AHB2ENR1.SDMMC1EN` (bit 27): the H7's host controller (commands, responses, the sixteen-word FIFO, the data path) with the U5's internal DMA in single-buffer or linked-list mode (`IDMABASER`, `IDMALAR`, `IDMABAR`, `ULA`/`ULS`/`ABR`, `IDMABTC`/`IDMATE`), mastering the core's bus; the card is the `sd.card` a host puts in slot `sd0`. On `stm32u585-tz` it is behind GTZC1 (`SECCFGR3` bit 17) and its IDMA's accesses take the security and privilege the TZSC gives it. No GPDMA request (Table 137 has none); the delay block (DLYB) and a transfer's real duration are not modelled |
+| RTC | `st.rtc`, `variant = "u5"` | at `0x46007800`, `RTC_IRQn` = 2 (`irq`, the Non-secure functions' flags) and `RTC_S_IRQn` = 3 (`irq-s`, the Secure ones'), clocked by `RCC_APB3ENR.RTCAPBEN`, write-protected by `PWR_DBPR.DBP`, reset by `RCC_BDCR.BDRST`, counting on RTCCLK, which `RCC_BDCR.RTCSEL` takes from the 32.768 kHz LSE (now on the boards), the LSI or HSE / 32 and `RTCEN` gates: the U5 register layout of RM0456 §63 (`ICSR`, `SR`/`MISR`/`SMISR`/`SCR`, `ALRxBINR`), the BCD calendar, both alarms with six-bit `MASKSS`, `ALRxFCLR` and `SSCLR`, the wakeup timer with `WUTOCLR`, the binary and mixed modes on the 32-bit `SS` counter with `SSRUF`, the timestamp on PC13 (`RTC_TS`), `SUB1H`/`ADD1H`, the key covering only the initialisation and calibration registers, and `SECCFGR`/`PRIVCFGR` per function (TrustZone on `stm32u585-tz`). The internal and tamper timestamps, smooth calibration and the `TAMPALRM`/`CALIB` outputs are not modelled |
 | DBGMCU | `st.dbgmcu`, `variant = "u5"` | at `0xE0044000`, `DEV_ID = 0x482`; the watchdog freeze bits are wired |
 | Device signature | `st.devinfo` | `FLASH_SIZE`, the UID (seeded) and the package word at `0x0BFA0500` |
 | GTZC1, GTZC2 (`stm32u585-tz` only) | `st.gtzc`, `variant = "u5-gtzc1"`/`"u5-gtzc2"` | TZSC, TZIC and MPCBB1–4, and the gates in front of every securable peripheral and SRAM; above |
@@ -236,19 +238,16 @@ again while its own handler ran.
 
 - **TrustZone** on `stm32u575`/`stm32u585`, above; on `stm32u585-tz`, the
   Secure register banks of the TrustZone-aware peripherals other than the
-  flash interface and TAMP, and the MPCWM watermarks.
+  flash interface, TAMP and the RTC, and the MPCWM watermarks.
 - **The SPIs' and I2Cs' trigger inputs** (`AUTOCR.TRIGEN`) and the SPI
   `RDY` pin: stored, never driven.
 - **LPDMA1**, GPDMA1's triggers, and the request lines of the blocks the
   board does not model (the ADCs, DACs, SAIs, OCTOSPIs, MDF/ADF, LPTIMs,
   CORDIC, FMAC, UCPD, DCMI).
-- **The RTC.** The U5 RTC is the newer layout (`ICSR`, `SR`/`MISR`/`SCR`,
-  `PRIVCFGR`/`SECCFGR`, the tamper and backup registers split out into TAMP)
-  and `st.rtc` is the F4/L4 one; unmapped rather than wrong. TAMP is placed.
 - **SYSCFG**, the ADCs, DACs, comparators, op-amps, OCTOSPI,
-  SDMMC, FDCAN, UCPD, SAI, MDF/ADF, DCMI, CORDIC, FMAC,
+  SDMMC2, FDCAN, UCPD, SAI, MDF/ADF, DCMI, CORDIC, FMAC,
   LPTIMs, TSC, RAMCFG, and on the U585 AES/OTFDEC. Several have
-  models in the tree for other families (`stm32.octospi`, `stm32.sdmmc`);
+  models in the tree for other families (`stm32.octospi`);
   placing them needs their U5 deltas checked first.
   An access to any of these addresses is a BusFault.
 - **Timer interconnect.** `ITRx` routing differs from the F4's and is not

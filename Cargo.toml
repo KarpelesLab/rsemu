@@ -3394,6 +3394,11 @@ machine-stm32u575 = [
     "dev-stm32-spi-h7",
     # TAMP at 0x46007C00: the backup registers and tamper detection.
     "dev-stm32-tamp",
+    # The RTC at 0x46007800, `st.rtc` with `variant = "u5"`.
+    "dev-stm32-rtc",
+    # SDMMC1 at 0x420C8000, `stm32.sdmmc` with `variant = "u5"`, and the SD
+    # card model a host puts in its slot.
+    "dev-stm32-sdmmc",
 ]
 
 # The STM32U585 board (machines/stm32u585.machine): the U575 with its crypto

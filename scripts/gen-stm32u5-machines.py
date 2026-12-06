@@ -45,6 +45,7 @@ GTZC1_GATED = {
     "spi2", "usart2", "usart3", "uart4", "uart5", "i2c1", "i2c2", "i2c4",
     "tim1", "spi1", "tim8", "usart1", "tim15", "tim16", "tim17", "crc",
     "icache", "dcache1", "otgfs", "hash", "rng", "saes", "pka", "fmc", "dma2d",
+    "sdmmc1",
 }
 GTZC2_GATED = {"spi3", "lpuart1", "i2c3"}
 
@@ -172,6 +173,9 @@ def header_tz(name, p):
 #   pages each set may program and erase.
 # * **TAMP** has its TrustZone half (`tzen = true` on `st.tamp`, RM0456
 #   §64.4.5): TAMPSEC, CNT1SEC and the backup registers' Secure zones.
+# * **The RTC** has its TrustZone half (`tzen = true` on `st.rtc`, RM0456
+#   §63.3.4): SECCFGR's SEC and per-function bits, and RTC_S_IRQn (3) for
+#   the Secure functions' flags.
 # * **Not modelled**: the other TrustZone-aware peripherals' own Secure
 #   registers (GPIO, RCC, PWR, EXTI) — they answer both worlds as on the
 #   TZEN = 0 part — and the watermark controllers' hold on the external
@@ -187,6 +191,8 @@ def body(name, p):
     w('  param console = "console"     # USART1 — the ST-LINK virtual COM port')
     w("  param flash   = 2M")
     w("  param seed    = 1")
+    w("  # SDMMC1's card slot. Empty unless a host opens it.")
+    w("  param sd-slot = \"sd0\"")
     w("")
     w("  # The memory map, RM0456 §2.3 and the CMSIS header's *_BASE_NS.")
     w("  param flash-base   = 0x08000000")
@@ -208,6 +214,8 @@ def body(name, p):
     w("  # clock-control.md, \"It does not reparent\"). MSIS's 4 MHz is hse / 4.")
     w("  osc hse = 16000000 Hz")
     w("  osc lsi = 32000 Hz")
+    w("  # The 32.768 kHz LSE crystal both boards fit, the RTC's own can.")
+    w("  osc lse = 32768 Hz")
     w("  # One tick of a USART's domain is one character time: 115200 baud, 10")
     w("  # bits a character. The baud rate the firmware programs is not modelled.")
     w("  osc uartclk = 11520 Hz")
@@ -221,6 +229,11 @@ def body(name, p):
     w("  object pclk3   \"clock\" { clock = hclk }")
     w("  object timclk1 \"clock\" { clock = pclk1 }")
     w("  object timclk2 \"clock\" { clock = pclk2 }")
+    w("  # RTCCLK, what RCC_BDCR.RTCSEL picks: LSE, LSI (or LSI / 128) or")
+    w("  # HSE / 32 (RM0456 §11.4.14). RCC re-rates it and holds `rtcen` low until")
+    w("  # RTCEN is set and that source runs, which out of a backup-domain")
+    w("  # reset is never.")
+    w("  object rtcclk  \"clock\" { clock = lse }")
     w("")
     w("  space mem { width = 32 }")
     w("")
@@ -257,9 +270,11 @@ def body(name, p):
     w("    clock   = hse")
     w("    variant = \"u5\"")
     w("    hse     = 16000000")
+    w("    lsi     = 32000, lse = 32768")
     w("    sysclk  = \"sysclk\", hclk = \"hclk\"")
     w("    pclk1   = \"pclk1\", pclk2 = \"pclk2\", pclk3 = \"pclk3\"")
     w("    timclk1 = \"timclk1\", timclk2 = \"timclk2\"")
+    w("    rtcclk  = \"rtcclk\"")
     w("  }")
     w("  object pwr \"st.pwr\" { clock = hse, variant = \"u5\" }")
     w("  object icache \"st.icache\" { clock = hclk, variant = \"icache\" }")
@@ -350,6 +365,9 @@ def body(name, p):
     w("  # RTC no longer carries, in the backup domain. TAMP_IN1 is PC13")
     w("  # (§63.3.3); the other tamper pins are the board's to wire.")
     w(f"  object tamp \"st.tamp\" {{ tzen = {'true' if tz else 'false'} }}")
+    w("  # The RTC (RM0456 §63): the U5's register layout, its binary and mixed")
+    w("  # modes and its TrustZone, in the backup domain beside TAMP.")
+    w(f"  object rtc  \"st.rtc\"  {{ clock = rtcclk, variant = \"u5\", tzen = {'true' if tz else 'false'} }}")
     if p["hash"]:
         w("  object hash \"st.hash\" { variant = \"u5\" }")
         w("  # SAES (RM0456 §50): its RHUK, and so its DHUK, from `seed`; its boot")
@@ -372,6 +390,13 @@ def body(name, p):
     w("  # soldered to them here; a board fragment maps a panel or an SRAM there.")
     w("  space fmcbus { width = 28, unassigned = read-as-zeros }")
     w("  object fmc \"st.fmc\" { variant = \"u5\", bus = \"fmcbus\" }")
+    w("  # SDMMC1 (RM0456 §31): the H7's host controller with the U5's linked-list")
+    w("  # internal DMA, mastering the same bus as the core; its card is whatever")
+    w("  # a host puts in `sd-slot`.")
+    if tz:
+        w("  # Not TrustZone-aware: GTZC1's TZSC says whether its IDMA's accesses")
+        w("  # are Secure and privileged (SECCFGR3/PRIVCFGR3 bit 17).")
+    w("  object sdmmc1 \"stm32.sdmmc\" { space = mem, variant = \"u5\", slot = sd-slot }")
     if tz:
         w("")
         w("  # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each")
@@ -459,11 +484,13 @@ def body(name, p):
         maps.append(("ahb2-base + 0xa2000", "0x2000", "pka"))
     maps.append(("ahb2-base + 0x20000", "256K", "otgfs"))
     maps.append(("ahb2-base + 0xb0400", "0x120", "fmc"))
+    maps.append(("ahb2-base + 0xa8000", "0x400", "sdmmc1"))
     maps += [
         ("ahb2-base + 0xa0800", "0x14", "rng"),
         ("apb3-base + 0x2000", "0x50", "spi3"),
         ("apb3-base + 0x2400", "0x34", "lpuart1"),
         ("apb3-base + 0x2800", "0x30", "i2c3"),
+        ("apb3-base + 0x7800", "0x400", "rtc"),
         ("apb3-base + 0x7c00", "0x400", "tamp"),
         ("ahb3-base + 0x0800", "0x98", "pwr"),
         ("ahb3-base + 0x0c00", "0x118", "rcc"),
@@ -500,6 +527,8 @@ def body(name, p):
     irqs = [
         ("wwdg.ewi", 0, "WWDG"),
         ("eflash.irq", 6, "FLASH"),
+        ("rtc.irq", 2, "RTC"),
+        ("rtc.irq-s", 3, "RTC_S"),
         ("tamp.irq", 4, "TAMP"),
         ("rcc.irq", 9, "RCC"),
         ("iwdg.irq", 27, "IWDG (early wakeup)"),
@@ -538,6 +567,7 @@ def body(name, p):
         ("uart5.irq", 65, "UART5"),
         ("lpuart1.irq", 66, "LPUART1"),
         ("fmc.irq", 75, "FMC"),
+        ("sdmmc1.irq", 78, "SDMMC1"),
         ("tim15.irq", 69, "TIM15"),
         ("tim16.irq", 70, "TIM16"),
         ("tim17.irq", 71, "TIM17"),
@@ -626,6 +656,7 @@ def body(name, p):
         gates.append(("ahb2", 19, "pka"))
     gates.append(("ahb2", 14, "otgfs"))
     gates.append(("ahb2", 18, "rng"))
+    gates.append(("ahb2", 27, "sdmmc1"))
     gates += [("apb1", i, f"tim{i + 2}") for i in range(6)]
     gates += [
         ("apb1", 14, "spi2"),
@@ -647,6 +678,7 @@ def body(name, p):
         ("apb3", 6, "lpuart1"),
         ("apb3", 7, "i2c3"),
         # RTCAPBEN clocks the RTC's and TAMP's APB; it has no reset bit.
+        ("apb3", 21, "rtc"),
         ("apb3", 21, "tamp"),
         ("ahb2b", 0, "fmc"),
     ]
@@ -655,16 +687,21 @@ def body(name, p):
         en, rst = (f"{bus[:-1]}enb", f"{bus[:-1]}rstb") if bus.endswith("b") else (f"{bus}en", f"{bus}rst")
         w(f"  wire rcc.{en}{bit:<2} -> {dev}.enable")
         # PWR has no reset bit in AHB3RSTR.
-        if dev not in ("pwr", "tamp"):
+        if dev not in ("pwr", "rtc", "tamp"):
             w(f"  wire rcc.{rst}{bit:<2} -> {dev}.reset")
     w("")
     w("  # Backup-domain write protection: PWR_DBPR.DBP unlocks RCC_BDCR.")
     w("  wire pwr.dbp -> rcc.dbp")
     w("  wire pwr.dbp -> tamp.dbp")
-    w("  # RCC_BDCR.BDRST resets the backup domain, TAMP's registers with it.")
+    w("  wire pwr.dbp -> rtc.dbp")
+    w("  # RCC_BDCR.BDRST resets the backup domain, the RTC and TAMP with it;")
+    w("  # RTCEN (with its source running) is what lets the calendar count.")
     w("  wire rcc.bdrst -> tamp.bdrst")
-    w("  # PC13 is TAMP_IN1 whatever the port does with it (§63.3.3).")
+    w("  wire rcc.bdrst -> rtc.bdrst")
+    w("  wire rcc.rtcen -> rtc.rtcen")
+    w("  # PC13 is TAMP_IN1 and RTC_TS whatever the port does with it (§63.3.3).")
     w("  wire gpioc.p13 -> tamp.in1")
+    w("  wire gpioc.p13 -> rtc.ts")
     w("")
     w("  # Resets. Each watchdog latches its own cause in RCC_CSR; they meet at a")
     w("  # wire.or rather than sharing a net, so firmware can still tell which one")
