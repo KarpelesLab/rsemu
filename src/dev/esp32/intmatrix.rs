@@ -14,6 +14,14 @@
 //! source's level, three words on the ESP32 (69 sources), four on the S3
 //! (99 sources).
 //!
+//! A source can also be one core's alone: port `pro-src<n>` or `app-src<n>`
+//! instead of `src<n>`. The ESP32's GPIO block raises two interrupts behind
+//! one source number — `GPIO_INTERRUPT_PRO` reaches the PRO CPU's map
+//! register for source 22 and `GPIO_INTERRUPT_APP` the APP CPU's (TRM v5.9
+//! Table 8.3-1, and the GPIO pin's `INT_ENA`, Register 6.31) — so a pin
+//! enabled for one core interrupts that core only. The status words show
+//! the OR of what either core sees.
+//!
 //! Whether a CPU input is level or edge sensitive is the core's business
 //! (its interrupt table, ESP32 TRM Table 8.3-2): the matrix only ORs levels,
 //! and the processor latches the rising edge of an edge-type input.
@@ -76,6 +84,9 @@ pub struct IntMatrix {
 struct Routing {
     /// Source levels, one bit each.
     levels: [u32; 4],
+    /// Levels of sources that reach one core only (`pro-src<n>`,
+    /// `app-src<n>`).
+    only: [[u32; 4]; 2],
     /// Each core's map registers.
     map: [Vec<u8>; 2],
 }
@@ -102,6 +113,7 @@ impl IntMatrix {
                 LockRank::DEVICE,
                 Routing {
                     levels: [0; 4],
+                    only: [[0; 4]; 2],
                     map: [
                         alloc::vec![MAP_RESET; sources],
                         alloc::vec![MAP_RESET; sources],
@@ -126,10 +138,11 @@ impl IntMatrix {
     fn compute(r: &Routing, sources: usize) -> [u32; 2] {
         let mut out = [0u32; 2];
         for n in 0..sources {
-            if r.levels[n / 32] & (1 << (n % 32)) == 0 {
-                continue;
-            }
+            let bit = 1 << (n % 32);
             for (core, word) in out.iter_mut().enumerate() {
+                if (r.levels[n / 32] | r.only[core][n / 32]) & bit == 0 {
+                    continue;
+                }
                 let to = u32::from(r.map[core][n] & 31);
                 *word |= 1 << to;
             }
@@ -155,16 +168,27 @@ impl IntMatrix {
 
     /// Set source `n`'s level.
     pub fn set_source(&self, n: usize, high: bool) {
+        self.set_level(None, n, high);
+    }
+
+    /// Set source `n`'s level as one core sees it alone (`core` 0, the PRO
+    /// CPU or core 0, or 1), or as both do.
+    pub fn set_level(&self, core: Option<usize>, n: usize, high: bool) {
         if n >= self.sources {
             return;
         }
         {
             let mut r = self.state.lock();
             let bit = 1u32 << (n % 32);
+            let word = match core {
+                Some(c) if c < 2 => &mut r.only[c][n / 32],
+                Some(_) => return,
+                None => &mut r.levels[n / 32],
+            };
             if high {
-                r.levels[n / 32] |= bit;
+                *word |= bit;
             } else {
-                r.levels[n / 32] &= !bit;
+                *word &= !bit;
             }
         }
         self.refresh();
@@ -173,7 +197,7 @@ impl IntMatrix {
     /// Whether source `n` is high.
     #[must_use]
     pub fn source(&self, n: usize) -> bool {
-        n < self.sources && self.state.lock().levels[n / 32] & (1 << (n % 32)) != 0
+        n < self.sources && self.status(n / 32) & (1 << (n % 32)) != 0
     }
 
     /// Core `core`'s map register for source `n`.
@@ -202,7 +226,11 @@ impl IntMatrix {
     /// Status word `w`: sources `32w..32w+31`'s levels.
     #[must_use]
     pub fn status(&self, w: usize) -> u32 {
-        self.state.lock().levels.get(w).copied().unwrap_or(0)
+        let r = self.state.lock();
+        let shared = r.levels.get(w).copied().unwrap_or(0);
+        shared
+            | r.only[0].get(w).copied().unwrap_or(0)
+            | r.only[1].get(w).copied().unwrap_or(0)
     }
 
     /// Every map register back to 16; the source levels are their drivers'.
@@ -216,11 +244,19 @@ impl IntMatrix {
         self.refresh();
     }
 
-    /// The sink for port `src<n>`.
+    /// The sink for port `src<n>`, or `pro-src<n>`/`app-src<n>` for a
+    /// source only that core sees.
     pub fn sink(self: &Arc<Self>, port: &str, sources: &[WireId]) -> Option<SinkPin> {
-        let n = port_index(port, "src", self.sources)?;
+        let (core, n) = if let Some(n) = port_index(port, "src", self.sources) {
+            (None, n)
+        } else if let Some(n) = port_index(port, "pro-src", self.sources) {
+            (Some(0), n)
+        } else {
+            (Some(1), port_index(port, "app-src", self.sources)?)
+        };
         let pin = Arc::new(SourcePin {
             matrix: Arc::downgrade(self),
+            core,
             n,
             inputs: FanIn::new(sources),
         });
@@ -300,7 +336,10 @@ impl IntMatrix {
     ) -> crate::machine::validate::ClassSchema {
         use crate::machine::validate::PortDir;
         for n in 0..sources {
-            schema = schema.port(format!("src{n}"), PortDir::In);
+            schema = schema
+                .port(format!("src{n}"), PortDir::In)
+                .port(format!("pro-src{n}"), PortDir::In)
+                .port(format!("app-src{n}"), PortDir::In);
         }
         for n in 0..32 {
             schema = schema
@@ -314,6 +353,8 @@ impl IntMatrix {
 /// One source input.
 struct SourcePin {
     matrix: alloc::sync::Weak<IntMatrix>,
+    /// The one core this source reaches, or both.
+    core: Option<usize>,
     n: usize,
     inputs: FanIn,
 }
@@ -329,7 +370,7 @@ impl WireSink for SourcePin {
         self.inputs.set(src, level);
         let high = self.inputs.resolve(Resolve::Or).is_high();
         if let Some(m) = self.matrix.upgrade() {
-            m.set_source(self.n, high);
+            m.set_level(self.core, self.n, high);
         }
     }
 }
@@ -564,6 +605,27 @@ mod tests {
         // Mapping to an internal number disconnects.
         mx.set_map(1, 50, 29, !0);
         assert!(!app.high());
+    }
+
+    #[test]
+    fn a_source_one_core_owns_reaches_only_that_core() {
+        let m = S3IntMatrix::with_defaults();
+        let (pro, app) = (Probe::new(), Probe::new());
+        m.connect("pro-int3", probe_wire(&pro)).unwrap();
+        m.connect("app-int4", probe_wire(&app)).unwrap();
+        let mx = m.matrix();
+        // As the ESP32's GPIO interrupt: one source number, both cores
+        // mapping it, each core's half driven on its own.
+        mx.set_map(0, 22, 3, !0);
+        mx.set_map(1, 22, 4, !0);
+        mx.set_level(Some(1), 22, true);
+        assert!(app.high() && !pro.high(), "the APP half reaches the APP CPU only");
+        assert_eq!(mx.status(0) & (1 << 22), 1 << 22, "status shows either");
+        mx.set_level(Some(1), 22, false);
+        mx.set_level(Some(0), 22, true);
+        assert!(pro.high() && !app.high());
+        mx.set_level(Some(0), 22, false);
+        assert!(!pro.high() && !app.high());
     }
 
     #[test]
