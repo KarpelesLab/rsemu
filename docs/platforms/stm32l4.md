@@ -60,7 +60,7 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 | SRAM1, 96 KiB | `0x20000000` | `ram` | — | — |
 | SRAM2, 32 KiB | `0x10000000` | `ram` | — | — |
 | System memory, 28 KiB | `0x1FFF0000` | `rom`, `fill = 0xff`, optional slot `sysmem` | — | — |
-| OTP area, 1 KiB | `0x1FFF7000` | `rom`, `fill = 0xff` | — | — |
+| OTP area, 1 KiB | `0x1FFF7000` | `st.flash` (`otp`): programmed once per double word under `PG`, never erased | — | — |
 | Device signature | `0x1FFF7500` | `st.devinfo` | — | — |
 | Option bytes, bank 1 and 2, `0x28` each | `0x1FFF7800`, `0x1FFFF800` (L4+: also `0x1FF00000`, `0x1FF01000`, RM0432's Table 14; its Figures 2/3 keep the L4's addresses and silicon answers there, issue #158) | `st.flash` (`options`, `options2`) | — | — |
 | RCC | `0x40021000` | `st.rcc`, `variant = "l4"`, `system-reset = true` | 5 | — |

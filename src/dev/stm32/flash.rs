@@ -245,6 +245,20 @@
 //! by" an `RDP` regression's mass erase (§3.7.3). Its contents are in the
 //! snapshot.
 //!
+//! # The L4/L4+ OTP area
+//!
+//! RM0351 §3.3.1 Table 8 (RM0432 §3.3.1 Table 6 on the L4+): "OTP area",
+//! `0x1FFF 7000`–`0x1FFF 73FF`, 1 Kbyte, erased out of the factory. §3.3.7,
+//! "Main memory and OTP area programming", programs it as the main memory
+//! is: `PG`, then a double word as two word stores, with the same
+//! `PGSERR`, `SIZERR`, `PGAERR` — a double word begun in the array and
+//! finished in the OTP, or the other way round, included — and `PROGERR`
+//! for a double word that is not all ones, which nothing is written over.
+//! Since no page, bank or mass erase reaches the area, that rule is what
+//! makes each double word programmable once. `WRP` and `PCROP` are areas of
+//! the main memory and do not apply. The same region `otp`, split as the
+//! array is, with its contents at the end of the snapshot.
+//!
 //! # The U5 OTP area
 //!
 //! RM0456 §7.3.1: "512 bytes OTP (one-time programmable) bytes for user data
@@ -594,7 +608,12 @@ const CLASS_NAME: &str = "st.flash";
 /// v2 puts four bytes in front of the v1 chunk: the U5's Secure key sequence
 /// and its wrong-key latch, and which world owns the write buffer and the
 /// running operation. [`migrations`] prepends their reset values.
-const STATE_VERSION: u32 = 2;
+///
+/// v3 gives the L4 and L4+ an OTP area, whose contents end the chunk as the
+/// F2/F4's and the U5's do. A v2 L4 chunk has none — its OTP was a `rom` the
+/// guest could not change — which the loader reads as the area erased, as
+/// the part leaves the factory; [`migrations`] has the step.
+const STATE_VERSION: u32 = 3;
 
 /// The reset output: `OBL_LAUNCH` generates a system reset (RM0351 §3.7.5).
 pub const RESET_PIN: &str = "reset";
@@ -640,11 +659,16 @@ const F4_OTP_LOCKS: u64 = 512;
 /// data (32 quad-words)" at `0x0BFA_0000` (RM0456 §7.3.1, Table 52).
 const U5_OTP_BYTES: u64 = 512;
 
-/// U5: the bit that marks a write-buffer or program offset as the OTP
-/// area's rather than the array's. Far above any array the part can have,
-/// so the one write buffer tells the two apart, and a quad-word half in each
-/// is the `PGAERR` it is on the part.
-const U5_OTP_TAG: u64 = 1 << 48;
+/// L4/L4+: the OTP area, "1 Kbyte (128 double word)" at `0x1FFF 7000`
+/// (RM0351 §3.3.1 Table 8, RM0432 §3.3.1 Table 6).
+const L4_OTP_BYTES: u64 = 1024;
+
+/// U5 and L4: the bit that marks a write-buffer, latch or program offset as
+/// the OTP area's rather than the array's. Far above any array the part can
+/// have, so the one write buffer (U5) or double-word latch (L4) tells the
+/// two apart, and a quad-word or double word half in each is the `PGAERR` it
+/// is on the part.
+const OTP_TAG: u64 = 1 << 48;
 /// One OTP data block.
 const F4_OTP_BLOCK: u64 = 32;
 /// The F2/F4 option-byte area of one bank: two 64-bit rows, at
@@ -1779,10 +1803,10 @@ struct Shared {
     /// The array. Reads and fetches come straight off this store; writes
     /// arrive through [`Program`] and land here only if the rules allow it.
     array: Arc<RamStore>,
-    /// F2/F4: the OTP area, which this interface programs as it does the
-    /// array (RM0090 §3.8). Read straight off the store, written through
-    /// [`OtpProgram`]. `None` on every other variant, whose OTP the board maps
-    /// as a `rom`.
+    /// The OTP area, which this interface programs as it does the array
+    /// (RM0090 §3.8, RM0351 §3.3.7, RM0456 §7.3.7). Read straight off the
+    /// store, written through [`OtpProgram`]. `None` on the WB and the C0,
+    /// whose OTP is not modelled here.
     otp: Option<Arc<RamStore>>,
     size: u64,
     /// L4 page size, in bytes.
@@ -2050,7 +2074,7 @@ impl Shared {
                 let len = usize::from(len).min(PROGRAM_MAX);
                 // A U5 quad-word bound for the OTP area carries its tag.
                 let (cells, offset) = match &self.otp {
-                    Some(otp) if offset & U5_OTP_TAG != 0 => (otp, offset & !U5_OTP_TAG),
+                    Some(otp) if offset & OTP_TAG != 0 => (otp, offset & !OTP_TAG),
                     _ => (&self.array, offset),
                 };
                 let mut old = [0u8; PROGRAM_MAX];
@@ -3016,7 +3040,11 @@ impl Shared {
                 // same quad-word write buffer, under the same `PG`. The OTP
                 // is the Non-secure set's whoever stores into it: Table 71's
                 // `WRPERR` for a Secure write is not modelled.
-                self.program_u5(&mut state, U5_OTP_TAG | offset, src, U5_NS);
+                self.program_u5(&mut state, OTP_TAG | offset, src, U5_NS);
+            } else if self.variant.is_l4() {
+                // RM0351 §3.3.7: "Main memory and OTP area programming" —
+                // the same double word, delivered as two words under `PG`.
+                self.program_l4(&mut state, OTP_TAG | offset, src);
             } else {
                 self.program_otp_f4(&mut state, otp, offset, src, from);
             }
@@ -3181,7 +3209,10 @@ impl Shared {
             self.fail(state, L4_SR_SIZERR);
             return;
         }
-        if self.protected(state, offset, 8) || self.debug_locked(state) {
+        // `WRP` and `PCROP` are areas of the main memory; the OTP area has no
+        // write protection but its once-only programming (RM0351 §3.5).
+        let otp = offset & OTP_TAG != 0;
+        if (!otp && self.protected(state, offset, 8)) || self.debug_locked(state) {
             state.latch = None;
             self.fail(state, SR_WRPERR);
             return;
@@ -3208,10 +3239,19 @@ impl Shared {
                     return;
                 }
                 let mut old = [0u8; 8];
-                let _ = self.array.read_at(first, &mut old);
+                match &self.otp {
+                    Some(cells) if otp => {
+                        let _ = cells.read_at(first & !OTP_TAG, &mut old);
+                    }
+                    _ => {
+                        let _ = self.array.read_at(first, &mut old);
+                    }
+                }
                 if old != [0xff; 8] {
                     // "PROGERR … set if the word to write is not previously
-                    // erased" — and nothing is programmed.
+                    // erased" — and nothing is programmed. In the OTP area,
+                    // which nothing erases, that makes a double word
+                    // programmable exactly once (RM0351 §3.3.7).
                     self.fail(state, SR_PROGERR);
                     return;
                 }
@@ -3279,7 +3319,7 @@ impl Shared {
                 self.fail_set(state, set, SR_PGSERR);
                 return false;
             }
-            let otp = base & U5_OTP_TAG != 0;
+            let otp = base & OTP_TAG != 0;
             if (!otp && self.protected(state, base, unit)) || self.debug_locked(state) {
                 self.fail_set(state, set, SR_WRPERR);
                 return false;
@@ -3318,14 +3358,14 @@ impl Shared {
         // all 1 before programming, except if the data to write is all 0" —
         // and a burst fails as a whole.
         let mut old = [0u8; PROGRAM_MAX];
-        let refused = if base & U5_OTP_TAG != 0 {
+        let refused = if base & OTP_TAG != 0 {
             // RM0456 Table 71: an OTP write "if not virgin: WI, nonsecure
             // PROGERR flag set" — "The OTP data cannot be erased and can be
             // written only once", all-zero data included.
             let read = self
                 .otp
                 .as_ref()
-                .map(|o| o.read_at(base & !U5_OTP_TAG, &mut old[..len]));
+                .map(|o| o.read_at(base & !OTP_TAG, &mut old[..len]));
             !matches!(read, Some(Ok(()))) || old[..len].iter().any(|&b| b != 0xff)
         } else {
             let _ = self.array.read_at(base, &mut old[..len]);
@@ -4733,7 +4773,7 @@ impl MemOps for OptionArea {
     }
 }
 
-/// The F2/F4 OTP area's **write** side; its read side is the store. The
+/// The OTP area's **write** side; its read side is the store. The
 /// array's split, one block over.
 #[derive(Debug)]
 struct OtpProgram {
@@ -4773,7 +4813,7 @@ pub struct Flash {
     /// The option-byte areas of bank 1 and bank 2, where the variant
     /// publishes them (see [`Shared::option_area`]).
     options: [Option<RegionRef>; 2],
-    /// The F2/F4 OTP area.
+    /// The OTP area, where the variant has one this device programs.
     otp: Option<RegionRef>,
 }
 
@@ -5048,12 +5088,14 @@ impl Flash {
             size
         };
 
-        // The F2/F4 OTP area, erased: every cell of a part from the factory
+        // The OTP area, erased: every cell of a part from the factory
         // reads `0xFF`, the lock bytes included.
         let otp_bytes = if variant.is_f4() {
             F4_OTP_BYTES
         } else if variant.is_u5() {
             U5_OTP_BYTES
+        } else if variant.is_l4() {
+            L4_OTP_BYTES
         } else {
             0
         };
@@ -5282,9 +5324,9 @@ impl Flash {
         })
     }
 
-    /// The OTP area, for a test or a debugger: 528 bytes on an F2/F4, 512 on
-    /// a U5, `None` on a variant whose OTP is not this device's. Never has a
-    /// side effect.
+    /// The OTP area, for a test or a debugger: 528 bytes on an F2/F4, 1 KiB
+    /// on an L4 or L4+, 512 on a U5, `None` on a variant whose OTP is not
+    /// this device's. Never has a side effect.
     #[must_use]
     pub fn otp_contents(&self) -> Option<Vec<u8>> {
         let otp = self.shared.otp.as_ref()?;
@@ -6024,6 +6066,15 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         out.write_bool(false)?;
         out.write_bool(false)?;
         out.write_bool(false)?;
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        Ok(())
+    })?;
+    // v2 -> v3: the body is unchanged. A v2 chunk ends before the OTP tail
+    // an L4 or L4+ now has, and the loader reads a chunk that ends there as
+    // the area erased — for a v2 L4 the truth, since its OTP was a `rom` of
+    // `0xFF` that the guest could not change.
+    migrations.register(CLASS_NAME, 2, |r, out| {
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
         Ok(())

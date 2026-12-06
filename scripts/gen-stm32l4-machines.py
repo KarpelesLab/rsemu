@@ -758,13 +758,12 @@ def body(name, p):
     w("")
     if l4p:
         w("  # The 1 KiB OTP area of the information block (RM0432 Table 6, bank 1:")
-        w("  # 0x1FFF 7000 - 0x1FFF 73FF), as a part straight from the factory has")
-        w("  # it: blank, 0xFF. Read-only here: programming it is not modelled.")
     else:
         w("  # The 1 KiB OTP area of the information block (RM0351 Table 8:")
-        w("  # 0x1FFF 7000 - 0x1FFF 73FF), as a part straight from the factory has")
-        w("  # it: blank, 0xFF. Read-only here: programming it is not modelled.")
-    w("  object otp \"rom\" { size = 1K, fill = 0xff }")
+    w("  # 0x1FFF 7000 - 0x1FFF 73FF) is `eflash.otp`: blank (0xFF) as a part")
+    w("  # leaves the factory, programmed a double word at a time through")
+    w("  # `FLASH_CR.PG` as the main memory is, each double word once, and erased")
+    w("  # by nothing (RM0351 §3.3.7).")
     w("")
     manual = "RM0432 Table 6" if l4p else "RM0351 Table 8"
     w(f"  # The system memory, bank 1 ({manual}: \"0x1FFF 0000 - 0x1FFF 6FFF")
@@ -848,7 +847,7 @@ def body(name, p):
     if l4p:
         w(f"  map mem sram1-base + {p['sram1']} size {p['sram2']} = sram2   # RM0432 §2.4: SRAM2's alias")
         w(f"  map mem sram3-base  size {p['sram3']}  = sram3")
-    w(f"  map mem 0x1fff7000  size 1K    = otp       # {'RM0432 Table 6' if l4p else 'RM0351 Table 8'}: the OTP area")
+    w(f"  map mem 0x1fff7000  size 1K    = eflash.otp # {'RM0432 Table 6' if l4p else 'RM0351 Table 8'}: the OTP area")
     w("  map mem 0x1fff7500  size 0xe4  = devinfo   # PACKAGE_BASE")
     w(f"  map mem 0x1fff0000  size 28K   = sysmem    # {manual}: the system memory")
     # The option bytes, each word followed by its complement, mirroring what

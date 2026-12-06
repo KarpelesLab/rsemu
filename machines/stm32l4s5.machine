@@ -278,9 +278,10 @@ machine "stm32l4s5" {
   object spi3 "stm32.spi" { clock = pclk1, variant = "f7", link = "wired" }
 
   # The 1 KiB OTP area of the information block (RM0432 Table 6, bank 1:
-  # 0x1FFF 7000 - 0x1FFF 73FF), as a part straight from the factory has
-  # it: blank, 0xFF. Read-only here: programming it is not modelled.
-  object otp "rom" { size = 1K, fill = 0xff }
+  # 0x1FFF 7000 - 0x1FFF 73FF) is `eflash.otp`: blank (0xFF) as a part
+  # leaves the factory, programmed a double word at a time through
+  # `FLASH_CR.PG` as the main memory is, each double word once, and erased
+  # by nothing (RM0351 §3.3.7).
 
   # The system memory, bank 1 (RM0432 Table 6: "0x1FFF 0000 - 0x1FFF 6FFF
   # 28 K"), where ST's ROM boot loader lives on the part. rsemu does not
@@ -329,7 +330,7 @@ machine "stm32l4s5" {
   map mem sram2-base  size 64K   = sram2
   map mem sram1-base + 192K size 64K = sram2   # RM0432 §2.4: SRAM2's alias
   map mem sram3-base  size 384K  = sram3
-  map mem 0x1fff7000  size 1K    = otp       # RM0432 Table 6: the OTP area
+  map mem 0x1fff7000  size 1K    = eflash.otp # RM0432 Table 6: the OTP area
   map mem 0x1fff7500  size 0xe4  = devinfo   # PACKAGE_BASE
   map mem 0x1fff0000  size 28K   = sysmem    # RM0432 Table 6: the system memory
   map mem 0x1ff00000  size 0x28  = eflash.options    # RM0432 Table 14: option bytes, bank 1

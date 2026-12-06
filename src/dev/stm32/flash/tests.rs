@@ -3028,7 +3028,14 @@ fn info_block(flash: &Flash) -> AddressSpace {
         topology.map(area, bank2).unwrap();
     }
     if let Some(otp) = Device::region(flash, "otp") {
-        topology.map(otp, 0x1fff_7800).unwrap();
+        // RM0090 Table 19 and RM0351 Table 8: the F4's OTP sits where the
+        // L4's option bytes do.
+        let at = if flash.variant().is_f4() {
+            0x1fff_7800
+        } else {
+            0x1fff_7000
+        };
+        topology.map(otp, at).unwrap();
     }
     drop(topology);
     space
@@ -3541,12 +3548,51 @@ fn a_v1_snapshot_loads_through_the_upgrade_step() {
 }
 
 #[test]
-fn only_the_f4_and_l4_families_publish_option_areas_and_the_f4_and_u5_an_otp() {
+fn a_v2_l4_snapshot_loads_through_the_upgrade_step_with_its_otp_erased() {
+    // A v2 L4 chunk is the v3 body without the OTP tail (a u64 length and
+    // the 1 KiB area): its OTP was a `rom` then, and is erased now.
+    let flash = l4();
+    unlock(&flash);
+    let v3 = save(&flash);
+    let reader = StateReader::new(&v3).unwrap();
+    let chunk = reader
+        .load("flash", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    let mut r = chunk.reader();
+    let body = r.take(r.remaining()).unwrap();
+    let cut = body.len() - 8 - L4_OTP_BYTES as usize;
+    assert_eq!(&body[cut..cut + 8], &L4_OTP_BYTES.to_le_bytes());
+    let mut shape = MachineShape::new();
+    shape.add_device("flash", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("flash", CLASS_NAME, 2).unwrap();
+        chunk.write_all(&body[..cut]).unwrap();
+    }
+    let v2 = w.to_vec().unwrap();
+
+    let mut steps = Migrations::new();
+    migrations(&mut steps).unwrap();
+    let restored = l4();
+    // Something to overwrite, so that "erased" is the load's doing.
+    restored.shared.otp.as_ref().unwrap().fill(0, 8, 0).unwrap();
+    let reader = StateReader::new(&v2).unwrap();
+    let chunk = reader
+        .load("flash", CLASS_NAME, STATE_VERSION, &steps)
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    assert_eq!(save(&restored), v3);
+    assert!(restored.otp_contents().unwrap().iter().all(|&b| b == 0xff));
+}
+
+#[test]
+fn only_the_f4_and_l4_families_publish_option_areas_and_all_but_wb_and_c0_an_otp() {
     let l4 = l4();
     assert!(Device::region(&l4, "options2").is_some());
-    assert!(
-        Device::region(&l4, "otp").is_none(),
-        "the L4's OTP is a rom"
+    assert_eq!(
+        Device::region(&l4, "otp").map(|r| r.len()),
+        Some(1024),
+        "RM0351 Table 8: 1 Kbyte"
     );
     let u5 = build(Variant::U5, 2 * 1024 * 1024, None);
     assert!(Device::region(&u5, "options").is_none());
@@ -3555,6 +3601,93 @@ fn only_the_f4_and_l4_families_publish_option_areas_and_the_f4_and_u5_an_otp() {
         Some(512),
         "RM0456 §7.3.1: 512 bytes, 32 quad-words"
     );
+}
+
+/// Issue #170: an L4's OTP area at `0x1FFF_7000` starts erased, programs a
+/// double word at a time under `CR.PG` as the main memory does (RM0351
+/// §3.3.7, "Main memory and OTP area programming"), refuses a double word
+/// that is not all ones with `PROGERR`, and no erase reaches it.
+#[test]
+fn an_l4_otp_double_word_programs_once_and_survives_every_erase() {
+    for variant in [Variant::L4, Variant::L4Plus] {
+        let flash = build(variant, L4_SIZE, Some(L4_OPTR_FACTORY));
+        let otp = Device::region(&flash, "otp").unwrap();
+        let space = AddressSpace::new("mem", 32).with_unassigned(UnassignedPolicy::FAULT);
+        space.topology().map(otp, 0x1fff_7000).unwrap();
+        assert_eq!(read32(&space, 0x1fff_7000), 0xffff_ffff, "erased");
+        let store = |addr: u64, value: u32| {
+            space
+                .write(addr, Width::U32, u64::from(value), MemAttrs::DEFAULT)
+                .unwrap();
+        };
+        // Without PG: a sequence error, nothing written.
+        store(0x1fff_7008, 0);
+        assert_eq!(sr(&flash) & SR_PGSERR, SR_PGSERR);
+        clear_sr(&flash);
+        unlock(&flash);
+        flash.poke(L4_CR, CR_PG).unwrap();
+        // The Coldcard boot loader's high-water slot: one double word.
+        store(0x1fff_7008, 0x6312_0000);
+        store(0x1fff_700c, 0x0000_0042);
+        assert_eq!(sr(&flash) & SR_BSY, SR_BSY);
+        settle(&flash);
+        assert_eq!(sr(&flash) & L4_ERRORS, 0);
+        assert_eq!(read32(&space, 0x1fff_7008), 0x6312_0000);
+        assert_eq!(read32(&space, 0x1fff_700c), 0x0000_0042);
+        assert_eq!(word(&flash, 0x8), 0xffff_ffff, "the array is untouched");
+
+        // Once only, even to zeroes.
+        store(0x1fff_7008, 0);
+        store(0x1fff_700c, 0);
+        assert_eq!(sr(&flash) & SR_PROGERR, SR_PROGERR);
+        assert_eq!(read32(&space, 0x1fff_7008), 0x6312_0000);
+        clear_sr(&flash);
+        // A byte is SIZERR, a misaligned first word PGAERR, and a double
+        // word half in the array and half in the OTP PGAERR too.
+        space
+            .write(0x1fff_7010, Width::U8, 0, MemAttrs::DEFAULT)
+            .unwrap();
+        assert_eq!(sr(&flash) & L4_SR_SIZERR, L4_SR_SIZERR);
+        clear_sr(&flash);
+        store(0x1fff_7014, 0);
+        assert_eq!(sr(&flash) & SR_PGAERR, SR_PGAERR);
+        clear_sr(&flash);
+        flash.store(0x10, &0u32.to_le_bytes()).unwrap();
+        store(0x1fff_7014, 0);
+        assert_eq!(sr(&flash) & SR_PGAERR, SR_PGAERR);
+        clear_sr(&flash);
+        assert_eq!(read32(&space, 0x1fff_7010), 0xffff_ffff);
+        assert_eq!(word(&flash, 0x10), 0xffff_ffff);
+
+        // Write protection is the main memory's: a WRP area over page 0
+        // does not keep the OTP from being programmed.
+        opt_unlock(&flash);
+        flash.poke(L4_WRP1AR, 0x0000_0000).unwrap(); // page 0 to page 0
+        store(0x1fff_7018, 0x1234_5678);
+        store(0x1fff_701c, 0x9abc_def0);
+        settle(&flash);
+        assert_eq!(sr(&flash) & L4_ERRORS, 0);
+        assert_eq!(read32(&space, 0x1fff_7018), 0x1234_5678);
+        flash.poke(L4_WRP1AR, 0x0000_00ff).unwrap(); // disabled again
+
+        // Neither a page erase nor a mass erase touches it.
+        flash.poke(L4_CR, L4_CR_PER | CR_STRT).unwrap();
+        settle(&flash);
+        flash
+            .poke(L4_CR, L4_CR_MER1 | L4_CR_MER2 | CR_STRT)
+            .unwrap();
+        settle(&flash);
+        assert_eq!(sr(&flash) & L4_ERRORS, 0);
+        assert_eq!(read32(&space, 0x1fff_7008), 0x6312_0000);
+        assert_eq!(read32(&space, 0x1fff_7018), 0x1234_5678);
+
+        // And it is in the snapshot.
+        let bytes = save(&flash);
+        let restored = build(variant, L4_SIZE, Some(L4_OPTR_FACTORY));
+        restore(&restored, &bytes);
+        assert_eq!(save(&restored), bytes, "identical state");
+        assert_eq!(restored.otp_contents(), flash.otp_contents());
+    }
 }
 
 /// Issue #117: a U5's OTP area at `0x0BFA_0000` starts erased, programs a
