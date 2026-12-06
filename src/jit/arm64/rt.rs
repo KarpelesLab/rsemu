@@ -325,6 +325,14 @@ impl Engine {
         self.links = links;
     }
 
+    /// What the x86-64 backend's `Engine::set_defer_loads` sets. This
+    /// backend makes every inlined load's bookkeeping where it always did,
+    /// which is right for any host; one that would let it defer them loses
+    /// only the saving.
+    pub fn set_defer_loads(&mut self, defer: bool) {
+        let _ = defer;
+    }
+
     /// Fill the temporary frame with `value`, for a differential that needs to
     /// know what a run does *not* depend on.
     #[cfg(test)]

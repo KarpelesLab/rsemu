@@ -72,7 +72,7 @@ use crate::jit::dispatch::{Chain, Frontend, Step, StoreLog};
 use crate::jit::{BlockId, CodeRef, FastMem};
 
 use super::buf::{CodeBuf, DEFAULT_CAPACITY};
-use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_linked};
+use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_deferring};
 
 /// Why a compiled block stopped, as generated code reports it in `rax`.
 ///
@@ -360,6 +360,16 @@ pub struct Ctx {
     pub linked: u64,
     /// See [`Ctx::linked`].
     pub linked_insns: u64,
+    /// Where the flush that closes the current region starts, when a
+    /// deferred load's slow path has already replayed the region up to its
+    /// own charge ([`Vtable::flush_to`]); zero when nothing has.
+    pub resume: u64,
+    /// Which loads of the guest instruction under way generated code served
+    /// itself, a bit each by its place among the instruction's loads —
+    /// written by a deferred load (`compile`'s "Loads that do not leave"),
+    /// and handed to the host when the run ends at a fault
+    /// ([`FastMem::fast_loads`]).
+    pub fast_loaded: u64,
 }
 
 /// [`Ctx::link_room`] before the host has been asked.
@@ -428,6 +438,10 @@ pub mod off {
     pub const LINKED: i32 = 312;
     /// [`Ctx::linked_insns`](super::Ctx::linked_insns).
     pub const LINKED_INSNS: i32 = 320;
+    /// [`Ctx::resume`](super::Ctx::resume).
+    pub const RESUME: i32 = 328;
+    /// [`Ctx::fast_loaded`](super::Ctx::fast_loaded).
+    pub const FAST_LOADED: i32 = 336;
 }
 
 /// The direct-link thunk: what a block calls at its exit instead of returning.
@@ -510,6 +524,11 @@ pub struct Vtable {
     /// naming the summary of a conditional back edge's exit flush, or zero
     /// where a round is the one flush summarised at event zero.
     pub hand_over: unsafe extern "sysv64" fn(*mut c_void, u64),
+    /// Replay a region from its start — or from [`Ctx::resume`], where a
+    /// replay of it has already been made — up to a deferred load's own
+    /// charge at the third argument, and mark the region's flush to start
+    /// past that charge. Answers as [`Vtable::flush`] does.
+    pub flush_to: unsafe extern "sysv64" fn(*mut c_void, u64, u64) -> u64,
 }
 
 /// Byte offsets into [`Vtable`], as generated code bakes them in.
@@ -532,6 +551,8 @@ pub mod vt {
     pub const LINK: i32 = 56;
     /// [`Vtable::hand_over`](super::Vtable::hand_over).
     pub const HAND_OVER: i32 = 64;
+    /// [`Vtable::flush_to`](super::Vtable::flush_to).
+    pub const FLUSH_TO: i32 = 72;
 }
 
 /// Reconstitute the context a thunk was handed.
@@ -649,6 +670,12 @@ unsafe extern "sysv64" fn flush_thunk<H: IrHost + FastMem>(
     // `ctx` and `host_of`. The range is clamped rather than trusted.
     unsafe {
         let c = ctx(raw);
+        // A deferred load's slow path replayed this region as far as its
+        // own charge: the rest, event by event, from past it.
+        if c.resume > lo {
+            let from = core::mem::take(&mut c.resume);
+            return replay::<H>(raw, from, hi);
+        }
         let block = &*c.block;
         let all = core::slice::from_raw_parts(c.events, c.event_count as usize);
         // The whole range in one step, where `plan` could summarise it and
@@ -732,6 +759,26 @@ unsafe extern "sysv64" fn flush_thunk<H: IrHost + FastMem>(
             return 0;
         }
         replay::<H>(raw, lo, hi)
+    }
+}
+
+/// [`Vtable::flush_to`]: replay a region up to a deferred load's charge at
+/// `k`, from its start `lo` or from where a replay of it already reached
+/// ([`Ctx::resume`]), and leave the region's flush to start past `k`. The
+/// charge itself is not replayed: the host's own load, which the slow path
+/// makes next, charges it.
+unsafe extern "sysv64" fn flush_to_thunk<H: IrHost + FastMem>(
+    raw: *mut c_void,
+    lo: u64,
+    k: u64,
+) -> u64 {
+    // SAFETY: as `flush_thunk`: `raw` is the live context the run entered
+    // generated code with, and `replay` asks only that.
+    unsafe {
+        let c = ctx(raw);
+        let from = if c.resume > lo { c.resume } else { lo };
+        c.resume = k + 1;
+        replay::<H>(raw, from, k)
     }
 }
 
@@ -1188,6 +1235,9 @@ where
         // A new entry, so the budget and the host are asked afresh, by the
         // block's first round, if it has a link at all.
         c.link_room = LINK_UNASKED;
+        // A region a deferred load's replay ran into, which the run left at
+        // a stop or a fault: nothing of it carries into this block.
+        c.resume = 0;
         // Four of `Engine::run`'s fields are deliberately not reset.
         // `out_pc`, `fault_at` and `fault_error` are written by the path that
         // reads them and by no other — a terminator and the fault sequence —
@@ -1212,6 +1262,7 @@ impl Vtable {
             helper: helper_thunk::<H>,
             link: no_link_thunk,
             hand_over: hand_over_thunk::<H>,
+            flush_to: flush_to_thunk::<H>,
         }
     }
 }
@@ -1268,8 +1319,11 @@ pub struct Engine {
     /// [`Compiled::stores_slots`] among them. Cleared with the buffer.
     stored: u32,
     /// Whether blocks compiled from now on may go back to their own entry
-    /// without a call ([`compile_linked`]).
+    /// without a call (`compile::compile_linked`).
     links: bool,
+    /// Whether blocks compiled from now on defer an inlined load's
+    /// bookkeeping (`compile::compile_deferring`).
+    defer_loads: bool,
     ticks: u64,
     boundaries: u64,
     mark: Option<u32>,
@@ -1298,6 +1352,7 @@ impl Engine {
             exits: Exits::default(),
             stored: 0,
             links: false,
+            defer_loads: false,
             ticks: 0,
             boundaries: 0,
             mark: None,
@@ -1359,6 +1414,14 @@ impl Engine {
     /// says no is only the exit it always was.
     pub fn set_links(&mut self, links: bool) {
         self.links = links;
+    }
+
+    /// Whether blocks compiled from now on defer an inlined load's
+    /// bookkeeping to the region's flush, for a host that answers
+    /// [`FastMem::defers_loads`] (`compile`'s "Loads that do not leave").
+    /// Blocks already compiled keep what they were compiled under.
+    pub fn set_defer_loads(&mut self, defer: bool) {
+        self.defer_loads = defer;
     }
 
     /// Fill the temporary frame with `value`, for a differential that needs to
@@ -1462,7 +1525,14 @@ impl Engine {
     ///
     /// [`Refusal`], naming the op or the shape that stopped it.
     pub fn compile(&mut self, block: &Block) -> core::result::Result<CodeRef, Refusal> {
-        let compiled = match compile_linked(block, self.regs, self.slots, self.exits, self.links) {
+        let compiled = match compile_deferring(
+            block,
+            self.regs,
+            self.slots,
+            self.exits,
+            self.links,
+            self.defer_loads,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.stats.refused += 1;
@@ -1747,6 +1817,8 @@ impl Engine {
             owed: 0,
             linked: 0,
             linked_insns: 0,
+            resume: 0,
+            fast_loaded: 0,
         };
         // Links only under a chain, which is what counts them.
         if links.is_some() {
@@ -1843,6 +1915,11 @@ impl Engine {
                 .take()
                 .unwrap_or(Error::Unimplemented("a helper failed and said nothing"))),
             _ => {
+                // Which of the faulting instruction's loads generated code
+                // served, for a host that defers them.
+                if self.defer_loads {
+                    host.fast_loads(ctx.fast_loaded);
+                }
                 let error = error_of(ctx.fault_error);
                 if error == BusError::Retry && ctx.committed != 0 {
                     // The guest instruction has already changed something the

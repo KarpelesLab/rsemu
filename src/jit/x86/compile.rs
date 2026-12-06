@@ -161,6 +161,32 @@
 //! The exit flag is the one question a round cannot answer without a call,
 //! so a chain with one has no links ([`Chain::link_budget`](crate::jit::dispatch::Chain::link_budget)).
 //!
+//! ### Loads that do not leave
+//!
+//! An access is a region boundary because its slow path calls the host, and
+//! so a load the inlined probe serves used to pay a flush ahead of it and a
+//! call after it ([`vt::FAST_TICK`]) for one tick. For a host that answers
+//! [`FastMem::defers_loads`](crate::jit::FastMem::defers_loads) — one for
+//! which a hit's tick, its position published and its stop asked are nothing
+//! but that tick, which the host keeps true near its own deadlines — such a
+//! load is no boundary ([`compile_deferring`]): its tick is a
+//! [`Event::Charge`] of one in its place in the region's events, which the
+//! region's flush replays with the rest, and a hit makes no call at all.
+//! Nothing a load does on a hit can be observed but its value, so a flush
+//! that later stops at a boundary ahead of it abandons it as it abandons any
+//! temporary.
+//!
+//! A miss takes the host's path, and the region's events have to be where
+//! they would have been: the slow path replays the region up to the access's
+//! charge ([`Vtable::flush_to`](super::rt::Vtable::flush_to)), leaves if that
+//! replay stops, makes the access through the host — which charges its own
+//! tick — and marks the region's flush to start past the charge
+//! ([`Ctx::resume`](super::rt::Ctx::resume)). A multiple load that faults
+//! part-way needs to know which of its words generated code served, which a
+//! hit records in [`Ctx::fast_loaded`](super::rt::Ctx::fast_loaded) by its
+//! place in the instruction, and the run hands to the host
+//! ([`FastMem::fast_loads`](crate::jit::FastMem::fast_loads)).
+//!
 //! ### The flush answers, and generated code has to listen
 //!
 //! One thing has been added back, and it is per *region* rather than per guest
@@ -730,7 +756,26 @@ pub fn compile_linked(
     exits: Exits,
     links: bool,
 ) -> Result<Compiled, Refusal> {
-    let mut compiler = Compiler::new(block, regs, slots)?;
+    compile_deferring(block, regs, slots, exits, links, false)
+}
+
+/// [`compile_linked`] for a host that answers
+/// [`FastMem::defers_loads`](crate::jit::FastMem::defers_loads) or not: with
+/// `defer`, a load the inlined probe serves leaves generated code not at all
+/// — see the module docs' "Loads that do not leave".
+///
+/// # Errors
+///
+/// As [`compile`].
+pub fn compile_deferring(
+    block: &Block,
+    regs: Regs,
+    slots: Slots,
+    exits: Exits,
+    links: bool,
+    defer: bool,
+) -> Result<Compiled, Refusal> {
+    let mut compiler = Compiler::new(block, regs, slots, defer)?;
     compiler.exit_policy = exits;
     compiler.links = links;
     compiler.run()
@@ -822,6 +867,14 @@ struct Plan {
     /// emitted there — the common case, because a region with nothing in it
     /// has nothing to replay.
     at: Vec<Option<(u32, u32)>>,
+    /// For a load made with its bookkeeping deferred
+    /// ([`Compiler::defer_loads`]): the range of the flush that will replay
+    /// the region it is in, and where in that range its own one-tick charge
+    /// is — `(lo, k)`. Its slow path replays `lo .. k` itself
+    /// ([`Vtable::flush_to`](super::rt::Vtable::flush_to)), makes the
+    /// access through the host, and leaves the region's flush to start at
+    /// `k + 1`.
+    access: Vec<Option<(u32, u32)>>,
 }
 
 impl Plan {
@@ -877,7 +930,7 @@ impl Plan {
 /// points at no record. Refused here rather than replayed as a charge of zero
 /// or a boundary that never happens: the interpreter reports such a block as
 /// an error, and the two engines have to agree about that too.
-fn plan(block: &Block, in_place: &[bool]) -> Result<Plan, Refusal> {
+fn plan(block: &Block, in_place: &[bool], deferred: &[bool]) -> Result<Plan, Refusal> {
     let insts = block.insts();
     let n = insts.len();
     let mut target = vec![false; n];
@@ -890,9 +943,18 @@ fn plan(block: &Block, in_place: &[bool]) -> Result<Plan, Refusal> {
     }
     let mut events: Vec<Event> = Vec::new();
     let mut at = vec![None; n];
+    let mut access = vec![None; n];
     let mut region = 0u32;
     for (i, inst) in insts.iter().enumerate() {
         let op = inst.op;
+        if deferred[i] {
+            // Not a region boundary: the access's tick is an event of its
+            // own, in its place, which the hit path leaves to the region's
+            // flush and the slow path replays up to and skips.
+            access[i] = Some(events.len() as u32);
+            events.push(Event::Charge(1));
+            continue;
+        }
         // A slot read made in place is not a call and lets the host observe
         // nothing, so it is an ordinary instruction inside its region.
         if target[i]
@@ -963,7 +1025,7 @@ fn plan(block: &Block, in_place: &[bool]) -> Result<Plan, Refusal> {
     // One event per instruction at most, and `Compiler::new` has already
     // refused a block whose instruction count does not fit in an `i32`, so
     // every index a flush carries is a `u32` that fits.
-    summarise(&events, at)
+    summarise(&events, at, access)
 }
 
 /// Put a one-event summary ahead of every flush range that can take one, and
@@ -982,9 +1044,15 @@ fn plan(block: &Block, in_place: &[bool]) -> Result<Plan, Refusal> {
 ///
 /// [`Refusal`] when the lengthened table no longer indexes in a `u32`, which
 /// takes a block of over a billion instructions.
-fn summarise(events: &[Event], mut at: Vec<Option<(u32, u32)>>) -> Result<Plan, Refusal> {
+fn summarise(
+    events: &[Event],
+    mut at: Vec<Option<(u32, u32)>>,
+    mut access: Vec<Option<u32>>,
+) -> Result<Plan, Refusal> {
     let too_long = |_| Refusal::Shape("the block is too long");
     let mut out: Vec<Event> = Vec::with_capacity(events.len() + events.len() / 2);
+    // Where each region's range went: `(old lo, old hi, new lo, shift)`.
+    let mut moved: Vec<(usize, usize, u32, usize)> = Vec::new();
     // Ranges are handed out in instruction order and never overlap — each
     // starts where the one before it ended, or later — so one pass moves all
     // of them.
@@ -997,12 +1065,29 @@ fn summarise(events: &[Event], mut at: Vec<Option<(u32, u32)>>) -> Result<Plan, 
         if let Some(head) = summary(&events[lo..hi]) {
             out.push(head);
         }
+        moved.push((lo, hi, start, out.len() - lo));
         out.extend_from_slice(&events[lo..hi]);
         copied = hi;
         *slot = Some((start, u32::try_from(out.len()).map_err(too_long)?));
     }
     out.extend_from_slice(&events[copied..]);
-    Ok(Plan { events: out, at })
+    // A deferred access's charge, found in the range that replays it. One
+    // that no flush replays cannot be: a region with an event in it is
+    // flushed at its end. Refused rather than trusted if it ever were.
+    let mut placed = vec![None; access.len()];
+    for (slot, old) in placed.iter_mut().zip(access.iter_mut()) {
+        let Some(k) = old.take() else { continue };
+        let k = k as usize;
+        let Some(&(_, _, lo, shift)) = moved.iter().find(|(a, b, ..)| *a <= k && k < *b) else {
+            return Err(Refusal::Shape("a deferred access outside every flush"));
+        };
+        *slot = Some((lo, u32::try_from(k + shift).map_err(too_long)?));
+    }
+    Ok(Plan {
+        events: out,
+        at,
+        access: placed,
+    })
 }
 
 /// What replaying the whole of `range` charges, as the event that says so —
@@ -1244,6 +1329,8 @@ struct Compiler<'a> {
     /// A conditional back edge's branch, bound to its fall-through pad once
     /// the block's instructions are emitted.
     fall: Option<Fixup>,
+    /// Each load's place among its guest instruction's loads, from zero.
+    load_index: Vec<u8>,
 }
 
 /// A direct self-link ([`Compiler::self_link`]): the `goto_tb` back to the
@@ -1288,7 +1375,12 @@ const FRAME: i32 = 0x28;
 const PARKED: i32 = 8;
 
 impl<'a> Compiler<'a> {
-    fn new(block: &'a Block, regs: Regs, slots: Slots) -> Result<Compiler<'a>, Refusal> {
+    fn new(
+        block: &'a Block,
+        regs: Regs,
+        slots: Slots,
+        defer: bool,
+    ) -> Result<Compiler<'a>, Refusal> {
         // A temporary's frame slot is reached with a 32-bit displacement.
         if block
             .temp_count()
@@ -1335,7 +1427,23 @@ impl<'a> Compiler<'a> {
             }
         }
         let in_place = reads_in_place(block, slots);
-        let plan = plan(block, &in_place)?;
+        // Which loads defer their bookkeeping, and each load's place among
+        // its guest instruction's loads.
+        let mut deferred = vec![false; block.insts().len()];
+        let mut load_index = vec![0u8; block.insts().len()];
+        let mut nth = 0u8;
+        for (i, inst) in block.insts().iter().enumerate() {
+            match inst.op {
+                Opcode::INSN_START => nth = 0,
+                Opcode::LD => {
+                    load_index[i] = nth;
+                    nth = nth.saturating_add(1);
+                    deferred[i] = defer && inst.mem.as_ref().is_some_and(Self::inlinable);
+                }
+                _ => {}
+            }
+        }
+        let plan = plan(block, &in_place, &deferred)?;
         let consts = constants(block);
         let alloc = match regs {
             Regs::Frame => Allocation::none(block),
@@ -1387,6 +1495,7 @@ impl<'a> Compiler<'a> {
             links: false,
             link: None,
             fall: None,
+            load_index,
         })
     }
 
@@ -2987,6 +3096,10 @@ impl<'a> Compiler<'a> {
         let descriptor = self.next_descriptor()?;
         let bytes = mem.size.bytes();
 
+        if let Some((lo, k)) = self.plan.access[at] {
+            return self.load_deferred(at, inst, &mem, descriptor, lo, k);
+        }
+
         // A volatile load is a bus cycle whose occurrence the guest can
         // observe even when its value is discarded, so it commits — and it
         // commits *before* the access, because whether the fault that access
@@ -2994,7 +3107,6 @@ impl<'a> Compiler<'a> {
         if mem.volatile {
             self.asm.mov_mi(Reg::Rbx, off::COMMITTED, 1);
         }
-
         let mut slow: Vec<Fixup> = Vec::new();
         let mut joined: Option<Fixup> = None;
         if Self::inlinable(&mem) {
@@ -3034,6 +3146,76 @@ impl<'a> Compiler<'a> {
         if let Some(f) = joined {
             self.asm.bind(f);
         }
+        if mem.sign == Sign::Signed {
+            self.sext(Reg::Rax, mem.size.bits());
+        }
+        self.write(inst, Reg::Rax)
+    }
+
+    /// A load whose bookkeeping is deferred ([`Plan::access`]): a hit is the
+    /// probe, the bytes and a note of which of the instruction's loads it
+    /// served, with no call; anything else replays its region up to the
+    /// access's own charge, makes the access through the host as every load
+    /// does, and leaves the region's flush to start past that charge.
+    fn load_deferred(
+        &mut self,
+        at: usize,
+        inst: &Inst,
+        mem: &MemOp,
+        descriptor: u64,
+        lo: u32,
+        k: u32,
+    ) -> Result<(), Refusal> {
+        let addr = self.src(at, 0)?;
+        let bytes = mem.size.bytes();
+        let nth = self.load_index[at];
+        self.load_temp(Reg::Rax, addr);
+        let slow = self.probe(off::TLB_BASE, off::TLB_MASK, off::TAG_BITS, bytes);
+        self.asm.load_zx(Reg::Rax, Reg::Rdx, 0, bytes);
+        // Which of the instruction's loads generated code served, for a
+        // multiple load that faults part-way ([`Ctx::fast_loaded`]): its
+        // first load says so afresh.
+        if nth == 0 {
+            self.asm.mov_mi(Reg::Rbx, off::FAST_LOADED, 1);
+        } else if nth < 31 {
+            self.asm
+                .alu_mi(Alu::Or, Reg::Rbx, off::FAST_LOADED, 1i32 << nth);
+        }
+        self.bump(off::FAST_HITS);
+        let joined = self.asm.jmp();
+
+        for f in slow {
+            self.asm.bind(f);
+        }
+        // The address, parked across the replay: the allocator was told of
+        // the load's call, not of one ahead of reading its operand.
+        self.asm.mov_mr(Reg::Rsp, PARKED, Reg::Rax);
+        self.ctx_to_rdi();
+        self.asm.mov_ri32(Reg::Rsi, lo);
+        self.asm.mov_ri32(Reg::Rdx, k);
+        self.call(vt::FLUSH_TO);
+        // Spent at a boundary ahead of the access: leave there, the access
+        // not made.
+        self.asm.test_rr(Reg::Rax, Reg::Rax);
+        let f = self.asm.jcc(Cc::Ne);
+        self.spent.push(f);
+        if mem.volatile {
+            self.asm.mov_mi(Reg::Rbx, off::COMMITTED, 1);
+        }
+        if nth == 0 {
+            self.asm.mov_mi(Reg::Rbx, off::FAST_LOADED, 0);
+        }
+        self.ctx_to_rdi();
+        self.asm.mov_ri(Reg::Rsi, descriptor);
+        self.asm.mov_rm(Reg::Rdx, Reg::Rsp, PARKED);
+        self.asm.mov_rr(Reg::Rcx, Reg::Rsp);
+        self.call(vt::LOAD);
+        self.asm.test_rr(Reg::Rax, Reg::Rax);
+        let ok = self.asm.jcc(Cc::E);
+        self.fault(at)?;
+        self.asm.bind(ok);
+        self.asm.mov_rm(Reg::Rax, Reg::Rsp, 0);
+        self.asm.bind(joined);
         if mem.sign == Sign::Signed {
             self.sext(Reg::Rax, mem.size.bits());
         }

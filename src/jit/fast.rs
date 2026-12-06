@@ -307,6 +307,35 @@ pub trait FastMem {
         false
     }
 
+    /// Whether a load generated code serves from the TLB may leave its
+    /// bookkeeping to the next flush of the region it is in, rather than
+    /// make a flush ahead of it and a [`FastMem::note_fast_load`] after it.
+    ///
+    /// Saying yes is three promises about a hit, which this host then never
+    /// hears of but as a one-tick [`IrHost::charge`] in its place among the
+    /// region's charges: that the tick is all [`FastMem::note_fast_load`]
+    /// would have done (no position it publishes catches anything up, which
+    /// the host keeps true by emptying the table near its deadlines with a
+    /// margin of a whole block, and nothing it asks moves on a plain-memory
+    /// access); that its statistics need no count of hits; and that a
+    /// multiple load faulting part-way is fixed up from
+    /// [`FastMem::fast_loads`] rather than from per-load notes. Default no:
+    /// the host hears of every hit.
+    ///
+    /// [`IrHost::charge`]: crate::ir::IrHost::charge
+    fn defers_loads(&self) -> bool {
+        false
+    }
+
+    /// For a host that [`defers_loads`](FastMem::defers_loads), at a run
+    /// that ends at a fault: which loads of the faulting guest instruction
+    /// generated code served, a bit each by the load's place among the
+    /// instruction's loads in the block (zero for the first). Default:
+    /// ignored.
+    fn fast_loads(&mut self, mask: u64) {
+        let _ = mask;
+    }
+
     /// How many ticks a block may charge going back to its own entry,
     /// round after round, without a call into this host: each round's
     /// [`IrHost::headroom`] question answered ahead of time, so that the run

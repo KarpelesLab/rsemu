@@ -1332,6 +1332,7 @@ impl Dispatcher {
                             None => crate::jit::host::Exits::Published,
                         });
                         engine.set_links(host.links());
+                        engine.set_defer_loads(host.defers_loads());
                         match engine.compile(block) {
                             Ok(code) => Some(code),
                             // A refusal is not an error — the block is
