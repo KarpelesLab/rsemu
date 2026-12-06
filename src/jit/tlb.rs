@@ -648,6 +648,32 @@ impl Tlb {
         self.sets[set_of(kind)][index] = Entry { tag, ..entry };
     }
 
+    /// [`Tlb::fill`] that writes the page's slot only where the page
+    /// resolves to something generated code can serve, and answers whether
+    /// it did.
+    ///
+    /// For a caller that remembers the uncacheable pages it has met on its
+    /// own: the table is direct-mapped by page number, so a device page whose
+    /// number shares the low bits of a RAM page's — a flash bank at
+    /// `0x0800_0000` and SRAM at `0x2000_0000` — would otherwise evict the
+    /// RAM page's entry every time it is refused, and the two would take
+    /// turns being filled for as long as code reads both.
+    pub fn fill_cacheable(&mut self, kind: AccessKind, addr: u64, phys: u64, ctx: Context) -> bool {
+        let index = self.index(addr);
+        let tag = self.tag(addr, ctx);
+        let entry = self.resolve(kind, addr, phys);
+        self.stats.fills += 1;
+        if entry.store == Entry::SLOW {
+            self.stats.refused += 1;
+            return false;
+        }
+        if matches!(kind, AccessKind::Store) {
+            self.phys[index] = phys & !PAGE_MASK;
+        }
+        self.sets[set_of(kind)][index] = Entry { tag, ..entry };
+        true
+    }
+
     /// The resolution for `phys`, or an uncacheable marker.
     fn resolve(&mut self, kind: AccessKind, addr: u64, phys: u64) -> Entry {
         let slow = Entry::empty();
