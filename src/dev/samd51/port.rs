@@ -37,6 +37,13 @@
 //! pin table is the DFP's `pio/samd51j20a.h`. The serial blocks are not
 //! routed this way: a SERCOM talks to its bus directly.
 //!
+//! The other direction is the `mux*` outputs: a block that takes a pin as
+//! an *input* — the CCL's `IN[n]`, the PDEC's `QDI[n]`, the PCC's lines,
+//! the I2S's `SDI`, `SCKn` and `FSn` — gets it from `mux<f>_p<g><n>`, which is
+//! the pad's level while that pin has `PMUXEN` with function *f* selected
+//! and low otherwise ([`MUX_INPUTS`] lists them), so a board wires every pin
+//! a signal may come in on and only the selected one speaks.
+//!
 //! The one peripheral function that *is* routed is the EIC's, because
 //! firmware decides at run time which pin raises which external interrupt:
 //! the outputs `extint0`…`extint15` and `nmi` carry, for every pin whose
@@ -79,8 +86,9 @@ const INEN: u8 = 1 << 1;
 const PULLEN: u8 = 1 << 2;
 const PINCFG_MASK: u8 = 0x47;
 
-/// The output wires: the pins, then the EIC's lines.
-const OUTPUTS: [&str; 81] = [
+/// The output wires: the pins, the EIC's lines, then the peripheral input
+/// functions ([`MUX_INPUTS`]).
+const OUTPUTS: [&str; 130] = [
     "pa0", "pa1", "pa2", "pa3", "pa4", "pa5", "pa6", "pa7", "pa8", "pa9", "pa10", "pa11", "pa12",
     "pa13", "pa14", "pa15", "pa16", "pa17", "pa18", "pa19", "pa20", "pa21", "pa22", "pa23",
     "pa24", "pa25", "pa26", "pa27", "pa28", "pa29", "pa30", "pa31", "pb0", "pb1", "pb2", "pb3",
@@ -89,9 +97,80 @@ const OUTPUTS: [&str; 81] = [
     "pb27", "pb28", "pb29", "pb30", "pb31", "extint0", "extint1", "extint2", "extint3",
     "extint4", "extint5", "extint6", "extint7", "extint8", "extint9", "extint10", "extint11",
     "extint12", "extint13", "extint14", "extint15", "nmi",
+    "muxn_pa4", "muxn_pa16", "muxn_pb22", "muxn_pa5", "muxn_pa17", "muxn_pb0",
+    "muxn_pb15", "muxn_pb10", "muxn_pb16", "muxn_pa6", "muxn_pa18", "muxn_pb1",
+    "muxn_pa8", "muxn_pa30", "muxn_pa9", "muxn_pa10", "muxn_pa22", "muxn_pb6",
+    "muxn_pa23", "muxn_pb7", "muxn_pa24", "muxn_pb8", "muxn_pb14", "muxj_pa9",
+    "muxj_pa20", "muxj_pa23", "muxj_pb11", "muxj_pa10", "muxj_pb16", "muxj_pb12",
+    "muxj_pa22", "muxj_pb10", "muxk_pa14", "muxk_pa16", "muxk_pa17", "muxk_pa18",
+    "muxk_pa19", "muxk_pa20", "muxk_pa21", "muxk_pa22", "muxk_pa23", "muxk_pb14",
+    "muxk_pb15", "muxk_pa12", "muxk_pa13", "muxg_pa24", "muxg_pb23", "muxg_pa25",
+    "muxg_pb22",
 ];
 const EXTINT_LINE: u32 = 64;
 const NMI_LINE: u32 = 80;
+/// The first [`MUX_INPUTS`] line.
+const MUX_LINE: u32 = 81;
+
+/// The peripheral *inputs* that reach their block through the multiplexer:
+/// the output `mux<f>_p<g><n>` is pin *n* of group *g*'s pad level while
+/// its `PMUXEN` is set with function *f* selected, and low otherwise — so a
+/// board wires every pin a signal can come in on to the block's input and
+/// the pins on another function hold it low. `(name, function, group,
+/// pin)`, from the DFP's `pio/samd51j20a.h`: the CCL's `IN[11:0]`
+/// (function N), the I2S's `SDI`, `SCKn` and `FSn` (J), the PCC's `CLK`,
+/// `DATA[9:0]`, `DEN1` and `DEN2` (K), and the PDEC's `QDI[2:0]` (G).
+pub const MUX_INPUTS: [(&str, u8, u8, u8); 49] = [
+    ("muxn_pa4", 13, 0, 4), // CCL_IN0
+    ("muxn_pa16", 13, 0, 16), // CCL_IN0
+    ("muxn_pb22", 13, 1, 22), // CCL_IN0
+    ("muxn_pa5", 13, 0, 5), // CCL_IN1
+    ("muxn_pa17", 13, 0, 17), // CCL_IN1
+    ("muxn_pb0", 13, 1, 0), // CCL_IN1
+    ("muxn_pb15", 13, 1, 15), // CCL_IN10
+    ("muxn_pb10", 13, 1, 10), // CCL_IN11
+    ("muxn_pb16", 13, 1, 16), // CCL_IN11
+    ("muxn_pa6", 13, 0, 6), // CCL_IN2
+    ("muxn_pa18", 13, 0, 18), // CCL_IN2
+    ("muxn_pb1", 13, 1, 1), // CCL_IN2
+    ("muxn_pa8", 13, 0, 8), // CCL_IN3
+    ("muxn_pa30", 13, 0, 30), // CCL_IN3
+    ("muxn_pa9", 13, 0, 9), // CCL_IN4
+    ("muxn_pa10", 13, 0, 10), // CCL_IN5
+    ("muxn_pa22", 13, 0, 22), // CCL_IN6
+    ("muxn_pb6", 13, 1, 6), // CCL_IN6
+    ("muxn_pa23", 13, 0, 23), // CCL_IN7
+    ("muxn_pb7", 13, 1, 7), // CCL_IN7
+    ("muxn_pa24", 13, 0, 24), // CCL_IN8
+    ("muxn_pb8", 13, 1, 8), // CCL_IN8
+    ("muxn_pb14", 13, 1, 14), // CCL_IN9
+    ("muxj_pa9", 9, 0, 9), // I2S_FS0
+    ("muxj_pa20", 9, 0, 20), // I2S_FS0
+    ("muxj_pa23", 9, 0, 23), // I2S_FS1
+    ("muxj_pb11", 9, 1, 11), // I2S_FS1
+    ("muxj_pa10", 9, 0, 10), // I2S_SCK0
+    ("muxj_pb16", 9, 1, 16), // I2S_SCK0
+    ("muxj_pb12", 9, 1, 12), // I2S_SCK1
+    ("muxj_pa22", 9, 0, 22), // I2S_SDI
+    ("muxj_pb10", 9, 1, 10), // I2S_SDI
+    ("muxk_pa14", 10, 0, 14), // PCC_CLK
+    ("muxk_pa16", 10, 0, 16), // PCC_DATA0
+    ("muxk_pa17", 10, 0, 17), // PCC_DATA1
+    ("muxk_pa18", 10, 0, 18), // PCC_DATA2
+    ("muxk_pa19", 10, 0, 19), // PCC_DATA3
+    ("muxk_pa20", 10, 0, 20), // PCC_DATA4
+    ("muxk_pa21", 10, 0, 21), // PCC_DATA5
+    ("muxk_pa22", 10, 0, 22), // PCC_DATA6
+    ("muxk_pa23", 10, 0, 23), // PCC_DATA7
+    ("muxk_pb14", 10, 1, 14), // PCC_DATA8
+    ("muxk_pb15", 10, 1, 15), // PCC_DATA9
+    ("muxk_pa12", 10, 0, 12), // PCC_DEN1
+    ("muxk_pa13", 10, 0, 13), // PCC_DEN2
+    ("muxg_pa24", 6, 0, 24), // PDEC_QDI0
+    ("muxg_pb23", 6, 1, 23), // PDEC_QDI0
+    ("muxg_pa25", 6, 0, 25), // PDEC_QDI1
+    ("muxg_pb22", 6, 1, 22), // PDEC_QDI2
+];
 
 /// The peripheral functions, A to N.
 const FUNCTIONS: usize = 14;
@@ -171,7 +250,7 @@ struct State {
 
 impl State {
     /// Every output line's level: the pads, then the EXTINT lines and NMI.
-    fn lines(&self, groups: usize) -> ([u32; MAX_GROUPS], u32, bool) {
+    fn lines(&self, groups: usize) -> ([u32; MAX_GROUPS], u32, bool, u64) {
         let mut pads = [0; MAX_GROUPS];
         let mut extint = 0u32;
         let mut nmi = false;
@@ -189,7 +268,18 @@ impl State {
                 }
             }
         }
-        (pads, extint, nmi)
+        let mut mux = 0u64;
+        for (k, &(_, f, g, pin)) in MUX_INPUTS.iter().enumerate() {
+            let (g, pin) = (g as usize, pin as usize);
+            if g >= groups {
+                continue;
+            }
+            let group = &self.groups[g];
+            if group.pincfg[pin] & PMUXEN != 0 && group.pmux(pin) == f && pads[g] >> pin & 1 != 0 {
+                mux |= 1 << k;
+            }
+        }
+        (pads, extint, nmi, mux)
     }
 }
 
@@ -208,7 +298,7 @@ impl Port {
     }
 
     /// Drive every line whose level `before` does not match now.
-    fn update(&self, ctx: &mut Ctx<'_>, before: ([u32; MAX_GROUPS], u32, bool), force: bool) {
+    fn update(&self, ctx: &mut Ctx<'_>, before: ([u32; MAX_GROUPS], u32, bool, u64), force: bool) {
         let after = self.state.lock().lines(self.groups);
         for g in 0..self.groups {
             let changed = if force { u32::MAX } else { before.0[g] ^ after.0[g] };
@@ -226,6 +316,12 @@ impl Port {
         }
         if force || before.2 != after.2 {
             ctx.drive(NMI_LINE, Level::from_bool(after.2));
+        }
+        let changed = if force { u64::MAX } else { before.3 ^ after.3 };
+        for k in 0..MUX_INPUTS.len() {
+            if changed >> k & 1 != 0 {
+                ctx.drive(MUX_LINE + k as u32, Level::from_bool(after.3 >> k & 1 != 0));
+            }
         }
     }
 
@@ -519,6 +615,9 @@ fn schema() -> crate::machine::validate::ClassSchema {
         .port_bank(alloc::string::String::from("in_pa"), PortDir::In, 32)
         .port_bank(alloc::string::String::from("in_pb"), PortDir::In, 32)
         .port_bank(alloc::string::String::from("ev"), PortDir::In, 4);
+    for (name, ..) in MUX_INPUTS {
+        s = s.port(name, PortDir::Out);
+    }
     for f in 0..FUNCTIONS as u8 {
         for g in ['a', 'b'] {
             s = s.port_bank(alloc::format!("fn{}_p{g}", char::from(b'a' + f)), PortDir::In, 32);
@@ -582,7 +681,7 @@ mod tests {
         // PA20 as EXTINT4, input, driven high from outside.
         p.poke_n(0x54, 1, u32::from(PMUXEN | INEN));
         p.shared().run(|port, ctx| port.set_input(ctx, 20, Level::High));
-        let (_, extint, nmi) = p.peripheral().state.lock().lines(2);
+        let (_, extint, nmi, _) = p.peripheral().state.lock().lines(2);
         assert_eq!(extint, 1 << 4);
         assert!(!nmi);
         // PA08 is the NMI.
