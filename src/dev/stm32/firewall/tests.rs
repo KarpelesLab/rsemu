@@ -21,6 +21,9 @@ use crate::core::wire::{Wire, WireIdAllocator};
 const FLASH: u64 = 0x0800_0000;
 /// Where the rig puts its SRAM.
 const SRAM: u64 = 0x2000_0000;
+/// Where an L4's SRAM2 lives: a memory the firewall does not snoop
+/// (RM0351 §4.3.1, Figure 7).
+const SRAM2: u64 = 0x1000_0000;
 /// Where the rig puts the firewall's own registers.
 const FW: u64 = 0x4001_1c00;
 /// `FW_CSSA`, which is the block's first register.
@@ -89,6 +92,11 @@ impl Rig {
                 SRAM,
             )
             .expect("sram");
+            topo.map(
+                Arc::new(Region::ram("sram2", Arc::new(RamStore::new(0x1000)))) as RegionRef,
+                SRAM2,
+            )
+            .expect("sram2");
             topo.map(Device::region(fw.as_ref(), "regs").expect("regs"), FW)
                 .expect("the registers");
         }
@@ -1141,6 +1149,8 @@ fn the_filter_does_not_keep_the_map_it_fences_alive() {
 /// Addresses a random walk picks from: every segment's edges, the gate
 /// words and the halfwords inside them, and ordinary memory on both sides.
 const PROBES: &[u64] = &[
+    SRAM2,
+    SRAM2 + 0x40,
     CODE - 4,
     CODE - 2,
     CODE,
@@ -1664,4 +1674,91 @@ fn a_kept_span_goes_stale_when_the_firewall_or_the_memory_moves() {
     data.write(&rig.cpu, SRAM + 8, Width::U32, 9, MemAttrs::DEFAULT)
         .unwrap();
     assert!(!slot.holds(), "the store broke the reservation");
+}
+
+// ---------------------------------------------------------------------------
+// #165: the firewall snoops the flash and SRAM1, and nothing else
+// ---------------------------------------------------------------------------
+
+#[test]
+fn protected_code_may_run_a_routine_from_sram2_and_come_back() {
+    // RM0351 §4.3.1 and Figure 7: the firewall is in front of the flash and
+    // SRAM1 only. A fetch from SRAM2 is not one it sees, so it is not the
+    // protected code leaving, whatever FPA says.
+    let rig = Rig::new();
+    rig.poke(NVDS, 0x1234_5678);
+    rig.arm();
+    rig.enter();
+    assert!(rig.fetch(SRAM2).is_ok(), "the SRAM2 routine");
+    assert!(rig.fetch(SRAM2 + 4).is_ok());
+    assert!(rig.read(SRAM2 + 0x40).is_ok());
+    assert_eq!(rig.resets(), 0, "no pre-arm, and no reset either");
+    assert!(rig.fw.is_open(), "the firewall never saw it leave");
+    // Back into the protected code, not through the gate, and still open.
+    assert!(rig.fetch(INSIDE_CODE).is_ok());
+    assert_eq!(rig.read(NVDS).ok(), Some(0x1234_5678));
+    // With FPA set, SRAM2 leaves it set: the exit is a snooped fetch.
+    rig.poke(FW + 0x20, CR_FPA);
+    assert!(rig.fetch(SRAM2).is_ok());
+    assert!(rig.fw.is_open());
+    assert_eq!(rig.read(FW + 0x20).ok(), Some(u64::from(CR_FPA)));
+    assert!(
+        rig.fetch(OUTSIDE).is_ok(),
+        "the pre-armed exit, in the flash"
+    );
+    assert!(!rig.fw.is_open());
+    assert_eq!(rig.resets(), 0);
+    // A fetch from SRAM1 outside the segments is snooped, and leaves.
+    rig.enter();
+    assert_eq!(rig.fetch(SRAM + 0x100), Err(BusError::Protected));
+    assert_eq!(rig.resets(), 1);
+}
+
+#[test]
+fn an_sram2_fetch_is_no_intermediate_fetch_in_the_call_gate() {
+    // §4.3.6's "intermediate instruction fetch" is one the firewall sees.
+    let rig = Rig::new();
+    rig.arm();
+    assert!(rig.fetch(GATE).is_ok());
+    assert!(rig.fetch(SRAM2).is_ok());
+    assert!(rig.fetch(GATE_3RD).is_ok());
+    assert!(rig.fw.is_open());
+    assert_eq!(rig.resets(), 0);
+}
+
+#[test]
+fn the_fast_and_cached_paths_see_through_to_sram2_in_every_state() {
+    let rig = Rig::new();
+    let fast = &rig.fw.shared.fast;
+    let span = |addr, need| rig.cpu.direct_span(addr, 4, need).is_some();
+    rig.arm();
+    // Closed, half way through a gate, open: SRAM2 is clear for fetches and
+    // data, and the fast path answers it, because the firewall cannot see it.
+    for step in 0..3 {
+        match step {
+            1 => assert!(rig.fetch(GATE).is_ok()),
+            2 => assert!(rig.fetch(GATE_3RD).is_ok() && rig.fw.is_open()),
+            _ => {}
+        }
+        for kind in [Kind::Fetch, Kind::Data, Kind::Master] {
+            assert!(fast.allows(SRAM2, 4, kind), "step {step}, {kind:?}");
+        }
+        assert!(span(SRAM2, Perms::EXEC), "step {step}");
+        assert!(span(SRAM2, Perms::READ), "step {step}");
+        assert!(rig.fw.shared.passes(Master::Cpu, SRAM2, 4, true));
+        assert!(rig.dma.direct_span(SRAM2, 4, Perms::READ).is_some());
+    }
+    // Open, a fetch from SRAM1 outside the protected code is still the exit.
+    assert!(!span(SRAM + 0x100, Perms::EXEC));
+    assert!(!fast.allows(SRAM + 0x100, 4, Kind::Fetch));
+    // A cached fetch from SRAM2 reaches the memory and leaves the firewall
+    // open, as the filter itself does.
+    let mut pages = ReadCache::new();
+    let fetch = MemAttrs {
+        purpose: AccessPurpose::FETCH,
+        ..MemAttrs::DEFAULT
+    };
+    assert!(pages.read(&rig.cpu, SRAM2, Width::U16, fetch).is_ok());
+    assert!(rig.fw.is_open());
+    assert_eq!(rig.resets(), 0);
 }

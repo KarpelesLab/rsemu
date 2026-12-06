@@ -693,6 +693,10 @@ machine "stm32l496" {
     flash-base = flash-base
     sram-base  = sram1-base
     vds-bits   = 18
+    # What it snoops (RM0351 §4.3.1): the flash, its boot alias at
+    # zero, and SRAM1 -- not SRAM2, nor SRAM2's alias after SRAM1.
+    flash-size = flash
+    sram-size  = 256K
   }
   map cpubus 0 size 4G = firewall.bus
   map dmabus 0 size 4G = firewall.dma

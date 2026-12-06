@@ -94,6 +94,8 @@ machine "stm32l4-firewall" {
     space      = mem
     flash-base = 0x08000000
     sram-base  = 0x20000000
+    flash-size = flash
+    sram-size  = sram
   }
 
   # For `CSR` and for `APB2ENR`: the firewall's reset cause has to land
