@@ -417,7 +417,11 @@ fn the_cached_path_agrees_on_a_core_with_compressed_instructions() {
 /// that compilation actually happened.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 #[test]
 fn the_generated_corpus_agrees_when_it_is_compiled_to_host_code() {

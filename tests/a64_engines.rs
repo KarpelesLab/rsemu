@@ -209,7 +209,7 @@ fn the_host_code_generator_actually_compiles_where_the_build_has_one() {
         ),
         all(
             feature = "jit-arm64",
-            target_os = "linux",
+            any(target_os = "linux", target_os = "macos"),
             target_arch = "aarch64"
         )
     )) {

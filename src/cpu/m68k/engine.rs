@@ -200,7 +200,11 @@ const BLOCKS: usize = 8192;
 /// fills is reset, which costs a recompile and no wrong answer.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 const CODE_BUFFER: u64 = 32 << 20;
 
@@ -453,7 +457,11 @@ impl Runtime {
         let disp = Dispatcher::with_cache(BlockCache::with_capacity(BLOCKS));
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         let disp = match (engine == Engine::JitHost)
             .then(|| crate::jit::host::Engine::with_capacity(CODE_BUFFER))

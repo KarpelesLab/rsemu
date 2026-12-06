@@ -146,23 +146,39 @@ use crate::jit::tlb::{Epoch, PAGE_MASK, PAGE_SIZE};
 
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 use core::marker::PhantomData;
 
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 use crate::core::error::Error;
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 use crate::jit::cache::CodeRef;
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 use crate::jit::host::{Engine, Linkage};
 
@@ -524,7 +540,11 @@ struct Ran {
 /// enters it the ordinary way.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 #[derive(Debug)]
 pub struct Chain<'a, F: ?Sized, H: ?Sized> {
@@ -559,7 +579,11 @@ pub struct Chain<'a, F: ?Sized, H: ?Sized> {
 /// What [`Chain::step`] answers.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -578,7 +602,11 @@ pub enum Step {
 
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 impl<F, H> Chain<'_, F, H>
 where
@@ -830,7 +858,11 @@ pub struct Dispatcher {
     /// which is what `no_std`, wasm and any host without a backend do.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     backend: Option<Engine>,
     /// The WebAssembly code generator, when one has been given.
@@ -862,7 +894,11 @@ impl Dispatcher {
             interp: Interp::new(),
             #[cfg(any(
                 all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-                all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+                all(
+                    feature = "jit-arm64",
+                    any(target_os = "linux", target_os = "macos"),
+                    target_arch = "aarch64"
+                )
             ))]
             backend: None,
             #[cfg(feature = "jit-wasm")]
@@ -881,7 +917,11 @@ impl Dispatcher {
     /// semantic one.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[cfg_attr(docsrs, doc(cfg(any(feature = "jit-x86", feature = "jit-arm64"))))]
     #[must_use]
@@ -895,7 +935,11 @@ impl Dispatcher {
     /// The host code generator, if this dispatcher has one.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[cfg_attr(docsrs, doc(cfg(any(feature = "jit-x86", feature = "jit-arm64"))))]
     #[inline]
@@ -923,7 +967,11 @@ impl Dispatcher {
     pub fn with_wasm(mut self, engine: crate::jit::wasm::Engine) -> Dispatcher {
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         {
             self.backend = None;
@@ -1229,7 +1277,11 @@ impl Dispatcher {
     {
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         {
             // Destructured, because compiling reads the block out of the cache
@@ -1405,7 +1457,11 @@ impl Dispatcher {
         }
         #[cfg(not(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         )))]
         // No native backend on this target, so nothing chains and nothing
         // links: these three describe a chain and there is none to describe.
@@ -1669,13 +1725,21 @@ mod tests {
     /// no host backend lowers.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     struct Refused;
 
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     impl<H: ?Sized> Frontend<H> for Refused {
         fn epoch(&mut self) -> Epoch {
@@ -1726,7 +1790,11 @@ mod tests {
     /// and "this op is interpreted after a failed compile".
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_refused_block_is_not_offered_to_the_backend_again() {
@@ -1757,7 +1825,11 @@ mod tests {
 
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_compiled_block_charges_exactly_what_an_interpreted_one_charges() {
@@ -2004,7 +2076,11 @@ mod tests {
     /// The same, compiled.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_compiled_run_never_leaves_at_an_exit_boundary_either() {
@@ -2083,7 +2159,11 @@ mod tests {
     /// ran it. Compared rather than asserted — both runs, same programs.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_compiled_block_leaves_at_exactly_the_boundary_the_interpreter_leaves_at() {
@@ -2126,7 +2206,11 @@ mod tests {
     /// and the backend's have to agree with the interpreter's *together*.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_compiled_chain_leaves_where_an_interpreted_chain_leaves() {
@@ -2185,7 +2269,11 @@ mod tests {
     /// it" is the kind of claim that stops being true quietly.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_raised_exit_flag_stops_a_compiled_run_within_one_block_too() {
@@ -2221,7 +2309,11 @@ mod tests {
     // dispatcher and no backend.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     fn writer(pc: u64, next: u64, store_at: u64) -> Block {
         let mut b = BlockBuilder::new(pc, 0);
@@ -2265,7 +2357,11 @@ mod tests {
     // dispatcher and no backend.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     struct Writer {
         translated: usize,
@@ -2278,7 +2374,11 @@ mod tests {
     // dispatcher and no backend.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     impl<H: ?Sized> Frontend<H> for Writer {
         fn epoch(&mut self) -> Epoch {
@@ -2314,7 +2414,11 @@ mod tests {
     /// [`DispatchStats::linked`] is a separate counter.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_compiled_chain_past_its_first_block_never_returns_to_this_loop() {
@@ -2347,7 +2451,11 @@ mod tests {
     /// standing where the unlinked dispatcher would have left it.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_raised_exit_flag_stops_a_linked_chain_at_the_next_boundary() {
@@ -2418,7 +2526,11 @@ mod tests {
     /// and the reason a link cannot outrun an invalidation.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_block_that_writes_into_its_successors_page_is_not_linked_to_it() {
@@ -2461,7 +2573,11 @@ mod tests {
     /// what a predecessor wrongly kept would eventually produce.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_block_that_writes_into_its_own_page_is_never_a_links_predecessor() {
@@ -2628,7 +2744,11 @@ mod tests {
     /// for tick, with the buffer resetting throughout.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     #[test]
     fn a_code_buffer_reset_under_a_running_chain_is_never_jumped_into() {

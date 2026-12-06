@@ -178,8 +178,8 @@ pub mod wasm;
 /// them can be present, because each is gated on a `target_arch` no other
 /// target satisfies. So a caller that wants *a* backend rather than a
 /// particular one writes `jit::host::Engine`, and gets the x86-64 one on an
-/// x86-64 Linux host with `jit-x86`, the aarch64 one on an aarch64 Linux host
-/// with `jit-arm64`, and a compile error anywhere else — which is what the
+/// x86-64 Linux host with `jit-x86`, the aarch64 one on an aarch64 Linux or
+/// macOS host with `jit-arm64`, and a compile error anywhere else — which is what the
 /// `cfg` around the use site is for.
 ///
 /// The two modules offer the same names deliberately: `Engine`, `EngineStats`,
@@ -194,7 +194,8 @@ pub mod wasm;
 /// [`Dispatcher`] holds `Option<host::Engine>`, and every `cpu::*::engine`
 /// that attaches a backend builds one through this name. The `cfg` around
 /// each of those sites is the same two-armed predicate — *"an x86-64 Linux
-/// host with `jit-x86`, or an aarch64 Linux host with `jit-arm64`"* — which is
+/// host with `jit-x86`, or an aarch64 Linux or macOS host with `jit-arm64`"* —
+/// which is
 /// exactly the condition under which this alias resolves, and it is written
 /// out at every site rather than hidden behind a build script so that a reader
 /// of any one of them can see what it says.
@@ -213,7 +214,11 @@ pub mod wasm;
 #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
 pub use x86 as host;
 
-#[cfg(all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "jit-arm64",
+    any(target_os = "linux", target_os = "macos"),
+    target_arch = "aarch64"
+))]
 #[cfg_attr(docsrs, doc(cfg(feature = "jit-arm64")))]
 #[doc = "Whichever host code generator this build actually has, under one name."]
 pub use arm64 as host;
@@ -221,7 +226,11 @@ pub use arm64 as host;
 pub use cache::{BlockCache, BlockId, CacheStats, CodeRef, DEFAULT_CAPACITY, EXITS};
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 pub use dispatch::{Chain, Step};
 pub use dispatch::{

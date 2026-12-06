@@ -66,22 +66,24 @@
 //!
 //! # Where this is not available
 //!
-//! `mmap`, `mprotect` and `SVC` mean nothing off Linux, and wasm has no
-//! writable-then-executable memory at all (`ROADMAP.md` §11.4). So `buf` and
-//! `rt` are `cfg`-gated to aarch64 Linux and turning the feature on
+//! wasm has no writable-then-executable memory at all (`ROADMAP.md` §11.4),
+//! and `buf` and `rt` need a host that can run A64 code. So they are
+//! `cfg`-gated to aarch64 **Linux and macOS**, and turning the feature on
 //! elsewhere costs a compile of the encoder and nothing else.
 //!
-//! **macOS is deliberately not attempted.** Apple silicon needs `MAP_JIT` at
-//! `mmap` time, an entitlement on the binary, and
-//! `pthread_jit_write_protect_np` to flip a *thread's* write protection rather
-//! than a page's — a different model from W^X-by-`mprotect`, reached through a
-//! libc function this crate's dependency policy does not allow it to link, and
-//! with a per-thread state machine that the `CodeBuf` design here does not
-//! express. It is a separate piece of work with its own design review, not a
-//! `cfg` on this one. Until then an Apple-silicon build gets what it has
-//! always had, the IR interpreter — and for a core whose engine property
-//! resolves the request (`cpu::arm::v7m::Engine::effective`), the guest's
-//! own interpreter, which is faster.
+//! The two hosts share everything but `buf`. On Linux it is the
+//! `mmap`/`mprotect` window by raw syscall, with the cache maintenance spelled
+//! out by hand. On macOS (`buf_macos.rs`, mounted under the same name so `rt`
+//! cannot tell) Apple silicon only executes signed pages or `MAP_JIT` ones,
+//! W^X is a per-*thread* toggle (`pthread_jit_write_protect_np`) rather than
+//! a per-page protection, and the cache maintenance is
+//! `sys_icache_invalidate` — all three reached through libSystem, because
+//! Darwin's syscall numbers are not a stable ABI and two of the three are not
+//! syscalls at all. CLAUDE.md's `unsafe` section records that exception; it
+//! is inside this same subsystem, not an eighth. A hardened-runtime binary
+//! additionally needs the `com.apple.security.cs.allow-jit` entitlement, and
+//! without it `CodeBuf::new` answers `None` and the engine falls back to the
+//! interpreter as on any other host without a backend.
 //!
 //! # What has been measured, and where
 //!
@@ -117,7 +119,12 @@ pub mod emit;
 #[cfg_attr(docsrs, doc(cfg(target_arch = "aarch64")))]
 pub mod buf;
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg_attr(docsrs, doc(cfg(target_arch = "aarch64")))]
+#[path = "buf_macos.rs"]
+pub mod buf;
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
 #[cfg_attr(docsrs, doc(cfg(target_arch = "aarch64")))]
 pub mod rt;
 
@@ -130,7 +137,7 @@ pub use compile::{
     compile_with, compiles,
 };
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
 pub use buf::{CodeBuf, DEFAULT_CAPACITY};
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
 pub use rt::{Engine, EngineStats, Linkage};

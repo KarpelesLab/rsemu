@@ -410,7 +410,7 @@ fn the_engine_property_is_read_rather_than_accepted_and_ignored() {
         ),
         all(
             feature = "jit-arm64",
-            target_os = "linux",
+            any(target_os = "linux", target_os = "macos"),
             target_arch = "aarch64"
         )
     )) {

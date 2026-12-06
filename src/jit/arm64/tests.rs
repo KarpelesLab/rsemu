@@ -782,5 +782,5 @@ fn a_memory_op_carries_exactly_one_descriptor() {
     assert_eq!(compiled.mem_count(), 2, "one load and one store");
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
 mod executed;

@@ -1001,7 +1001,11 @@ pub fn compare_cached(case: &Case, blocks: usize) -> Result<Verdict, Divergence>
 /// As [`compare_cached`], plus a code buffer the kernel would not give.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "jit-x86", feature = "jit-arm64"))))]
 #[allow(clippy::missing_panics_doc)]
@@ -1021,7 +1025,11 @@ fn dispatcher(compiled: bool) -> Dispatcher {
     let disp = Dispatcher::with_cache(BlockCache::with_capacity(256));
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     if compiled {
         return disp.with_backend(
@@ -1242,7 +1250,11 @@ pub fn measure_cached(case: &Case, blocks: usize) -> Result<CachedRun, Divergenc
 /// As [`compare_compiled`].
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "jit-x86", feature = "jit-arm64"))))]
 #[allow(clippy::missing_panics_doc)]
@@ -1280,7 +1292,11 @@ fn measure(case: &Case, blocks: usize, compiled: bool) -> Result<CachedRun, Dive
 /// How many loads a dispatcher's backend served inline.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 fn fast_loads(disp: &Dispatcher) -> u64 {
     disp.backend().map_or(0, |e| e.stats().fast_loads)
@@ -1290,7 +1306,11 @@ fn fast_loads(disp: &Dispatcher) -> u64 {
     feature = "jit",
     not(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))
 ))]
 fn fast_loads(_disp: &Dispatcher) -> u64 {
@@ -2124,7 +2144,11 @@ mod tests {
     /// quietly stopped taking any block would pass every column here forever.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     mod compiled {
         use super::*;

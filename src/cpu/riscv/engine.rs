@@ -403,7 +403,11 @@ const UNLIFTED_SLOTS: usize = 65536;
 /// compiled engine.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 const CODE_BUFFER: u64 = 256 << 20;
 
@@ -510,7 +514,11 @@ impl Jit {
         let disp = Dispatcher::with_cache(BlockCache::with_capacity(BLOCKS));
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         let disp = match (engine == super::Engine::JitHost)
             .then(|| crate::jit::host::Engine::with_capacity(CODE_BUFFER))
@@ -581,7 +589,11 @@ impl Jit {
     fn fast(&self) -> (u64, u64) {
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         {
             self.disp
@@ -591,7 +603,11 @@ impl Jit {
         }
         #[cfg(not(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         )))]
         {
             (0, 0)
@@ -609,14 +625,22 @@ impl Jit {
     pub(super) fn wants_shadow(&self) -> bool {
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         {
             self.disp.backend().is_some()
         }
         #[cfg(not(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         )))]
         {
             false
@@ -2637,7 +2661,7 @@ mod tests {
         ),
         all(
             feature = "jit-arm64",
-            target_os = "linux",
+            any(target_os = "linux", target_os = "macos"),
             target_arch = "aarch64"
         )
     ));
@@ -3194,7 +3218,11 @@ mod tests {
         fn fast_loads(&self) -> u64 {
             #[cfg(any(
                 all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-                all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+                all(
+                    feature = "jit-arm64",
+                    any(target_os = "linux", target_os = "macos"),
+                    target_arch = "aarch64"
+                )
             ))]
             {
                 self.jit
@@ -3204,7 +3232,11 @@ mod tests {
             }
             #[cfg(not(any(
                 all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-                all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+                all(
+                    feature = "jit-arm64",
+                    any(target_os = "linux", target_os = "macos"),
+                    target_arch = "aarch64"
+                )
             )))]
             {
                 0
@@ -3219,7 +3251,11 @@ mod tests {
         fn fast_stores(&self) -> u64 {
             #[cfg(any(
                 all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-                all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+                all(
+                    feature = "jit-arm64",
+                    any(target_os = "linux", target_os = "macos"),
+                    target_arch = "aarch64"
+                )
             ))]
             {
                 self.jit
@@ -3229,7 +3265,11 @@ mod tests {
             }
             #[cfg(not(any(
                 all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-                all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+                all(
+                    feature = "jit-arm64",
+                    any(target_os = "linux", target_os = "macos"),
+                    target_arch = "aarch64"
+                )
             )))]
             {
                 0
@@ -3602,7 +3642,11 @@ mod tests {
         );
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(b.fast_loads() > 0, "the shadow was never warm");
         // Put different bytes behind the very page the shadow has cached.
@@ -3730,7 +3774,11 @@ mod tests {
         assert!(blocks > 0);
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(
             compiled > 0,
@@ -3738,7 +3786,11 @@ mod tests {
         );
         #[cfg(not(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         )))]
         assert_eq!(compiled, 0, "no backend on this host, so nothing compiles");
     }
@@ -3943,7 +3995,11 @@ mod tests {
         assert!(jit.state.csrs.minstret > 0, "the compiled hart ran nothing");
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(
             jit.fast_loads() > 0,
@@ -3967,7 +4023,11 @@ mod tests {
         let stats = jit.shadow_stats();
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         {
             assert!(stats.fills > 0, "nothing was ever cached");
@@ -4041,7 +4101,11 @@ mod tests {
         );
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(
             jit.fast_loads() > 0,
@@ -4082,7 +4146,11 @@ mod tests {
         assert!(jit.state.csrs.minstret > 0, "the compiled hart ran nothing");
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(
             jit.fast_stores() > 0,
@@ -4154,7 +4222,11 @@ mod tests {
         assert!(jit.state.csrs.minstret > 0, "the compiled hart ran nothing");
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(
             jit.fast_stores() > 0,
@@ -4692,7 +4764,11 @@ mod tests {
 
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(
             jit.fast_stores() > before,
@@ -4717,7 +4793,11 @@ mod tests {
         assert!(jit.state.csrs.minstret > 0, "the compiled hart ran nothing");
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(
             jit.fast_stores() > 0,
@@ -4767,7 +4847,11 @@ mod tests {
         }
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(jit.fast_stores() > 0, "the byte store was never inlined");
         for i in 1..8u64 {
@@ -4808,7 +4892,11 @@ mod tests {
         let jit = paged_engines_agree(paged_store, 8);
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(
             jit.fast_stores() > 0,
@@ -4832,7 +4920,11 @@ mod tests {
         }
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(jit.fast_stores() > 0, "no store was ever inlined");
         assert_ne!(
@@ -4895,7 +4987,11 @@ mod tests {
         let jit = paged_engines_agree(paged_load, 8);
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(
             jit.fast_loads() > 0,
@@ -5002,7 +5098,11 @@ mod tests {
         let stats = jit.shadow_stats();
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         {
             assert!(stats.fills > 0, "the shadow was never asked about the page");
@@ -5032,7 +5132,11 @@ mod tests {
         let stats = jit.shadow_stats();
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         {
             assert!(stats.refused > 0, "no page was ever refused");
@@ -5084,12 +5188,20 @@ mod tests {
         }
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(host.has_shadow(), "`jit-host` did not ask for one");
         #[cfg(not(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         )))]
         assert!(
             !host.has_shadow(),

@@ -943,7 +943,11 @@ fn run_translated(
 /// Attach the host code generator, where this build has one.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 fn with_backend(disp: Dispatcher) -> Dispatcher {
     match rsemu::jit::host::Engine::new() {
@@ -954,7 +958,11 @@ fn with_backend(disp: Dispatcher) -> Dispatcher {
 
 #[cfg(not(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 )))]
 fn with_backend(disp: Dispatcher) -> Dispatcher {
     disp

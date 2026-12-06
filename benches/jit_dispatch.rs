@@ -640,7 +640,11 @@ fn run_translated(
 /// column simply repeats the `+superblock` one where there is no backend.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 fn with_backend(disp: Dispatcher, allocate: bool) -> Dispatcher {
     let mut engine = rsemu::jit::host::Engine::new().expect("a W^X code buffer");
@@ -654,7 +658,11 @@ fn with_backend(disp: Dispatcher, allocate: bool) -> Dispatcher {
 
 #[cfg(not(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 )))]
 fn with_backend(disp: Dispatcher, _allocate: bool) -> Dispatcher {
     disp

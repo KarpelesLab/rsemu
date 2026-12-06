@@ -1390,8 +1390,8 @@ jit-x86 = ["jit", "std"]
 # and a partial backend is a correct one.
 #
 # No new `unsafe` subsystem: this is the same JIT code buffer CLAUDE.md already
-# sanctions, implemented for a second host, confined to `src/jit/arm64/buf.rs`,
-# `rt.rs` and `abi.rs`. Adds no dependencies. Needs `jit`, and implies `std` to
+# sanctions, implemented for a second host, confined to `src/jit/arm64/buf.rs`
+# (`buf_macos.rs` on macOS), `rt.rs` and `abi.rs`. Adds no dependencies. Needs `jit`, and implies `std` to
 # match `jit-x86`.
 #
 # Unlike `jit-x86`, the module is gated on the **feature alone** and only its
@@ -1399,9 +1399,10 @@ jit-x86 = ["jit", "std"]
 # and a code generator are integer arithmetic, so turning this on for an
 # x86-64 build compiles and *tests* both of them — which is most of what stands
 # between this backend and a silent regression, since its functional tests can
-# only run on an aarch64 runner. macOS is deliberately not attempted; Apple
-# silicon's `MAP_JIT` plus `pthread_jit_write_protect_np` is a different model
-# and its own piece of work.
+# only run on an aarch64 runner. It executes on aarch64 Linux and on macOS
+# (Apple silicon), where the code buffer is a `MAP_JIT` mapping toggled by
+# `pthread_jit_write_protect_np` through libSystem — no crate, see CLAUDE.md's
+# `unsafe` section.
 jit-arm64 = ["jit", "std"]
 
 # The WebAssembly code generator (src/jit/wasm): ROADMAP.md §11.4, "The JIT

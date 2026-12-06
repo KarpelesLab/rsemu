@@ -711,11 +711,19 @@ fn a_paged_store_into_a_running_blocks_own_page_is_honoured() {
 /// widening multiplies, the rotates through carry, `bswap`, `clz` and `ctz`.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 #[test]
 fn the_same_corpus_agrees_when_it_is_compiled_to_host_code() {
@@ -826,7 +834,11 @@ fn a_store_through_the_other_mapping_of_the_code_page_is_honoured() {
 /// the narrower case.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 #[test]
 fn the_long_mode_corpus_agrees_when_it_is_compiled_to_host_code() {
@@ -1233,7 +1245,11 @@ fn a_computed_near_transfer_is_judged_the_same_through_the_runtime() {
         );
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         {
             let verdict = rsemu::cpu::x86::differential::compare_compiled(&case, 8)
