@@ -148,6 +148,7 @@ fn the_board_realizes_with_the_l4plus_memory_map() {
     assert_eq!(rd(&m, 0x5006_1C04), 0x0301_0111, "OCTOSPIM_P1CR");
     assert_eq!(rd(&m, 0x5006_1C08), 0x0705_0333, "OCTOSPIM_P2CR");
     assert!(try_rd(&m, 0x5006_0400).is_some(), "HASH_CR");
+    assert!(try_rd(&m, 0x5006_0000).is_some(), "AES_CR");
     assert!(try_rd(&m, 0x5006_2400).is_some(), "SDMMC1_POWER");
     assert!(try_rd(&m, 0x4002_0800).is_some(), "DMAMUX1_C0CR");
     assert!(try_rd(&m, 0x4000_7080).is_some(), "PWR_CR5");
@@ -163,9 +164,7 @@ fn the_board_realizes_with_the_l4plus_memory_map() {
     assert!(try_rd(&m, 0x5004_0000).is_some(), "ADC1_ISR");
     assert!(try_rd(&m, 0x5004_0308).is_some(), "ADC1_CCR");
     assert!(try_rd(&m, 0x5004_0100).is_none(), "ADC2_ISR");
-    for (addr, what) in [(0x5006_0000u64, "AES"), (0x4002_B000, "DMA2D")] {
-        assert!(try_rd(&m, addr).is_none(), "{what} at {addr:#x}");
-    }
+    assert!(try_rd(&m, 0x4002_B000).is_none(), "DMA2D");
 }
 
 /// Jumps from the vector table in bank 1 to bank 2 (0x08100000 — RM0432

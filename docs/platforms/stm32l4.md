@@ -316,6 +316,7 @@ one table rather than a second script. Checked against ST's `stm32l4s5xx.h`
 | DMA | `CSELR` | no `CSELR`; DMAMUX1 (`st.dmamux`, 14 channels) in front of DMA1/DMA2, requests per Table 54 | RM0432 §12 |
 | SDMMC1 | the old SDIO block on APB2 | the SDMMC with its own DMA (`stm32.sdmmc`) on AHB2 at `0x50062400`, mastering through the firewall's DMA window | RM0432 §54 |
 | HASH | — | `st.hash`, `variant = "v2"`, vector 82, DMAMUX request 93 | RM0432 §35 |
+| AES | — | `st.aes` at `0x50060000`, vector 79 (`AES_IRQn`), DMAMUX requests 91 (`AES_IN`) and 92 (`AES_OUT`); `AHB2ENR` bit 16. ECB/CBC/CTR/GCM/GMAC/CCM with 128/256-bit keys; a block costs no virtual time | RM0432 §36 |
 | ADC | ADC1–3 | ADC1 alone (`st.adc`, `adcs = 1`), vector 18 (`ADC1_IRQn`); ADC2's file is a hole | `stm32l4s5xx.h` |
 | CRS | vector 82 | vector 82 too, shared with the HASH (`HASH_CRS_IRQn`) | `stm32l4s5xx.h` |
 | OCTOSPI | — (QUADSPI, no class) | OCTOSPI1 and OCTOSPI2 (`stm32.octospi`) behind the I/O manager (`st.octospim`) | RM0432 §19, §20 |
@@ -347,8 +348,10 @@ on.
 
 ### Not here, on this part
 
-AES, DCMI, DMA2D, GFXMMU, the DAC, the comparators and op-amps, LPTIM1/2,
-SAI1/2, DFSDM1, TSC and CAN1 have no class and are unmapped. There
+DCMI, DMA2D, GFXMMU, the DAC, the comparators and op-amps, LPTIM1/2,
+SAI1/2, DFSDM1, TSC and CAN1 have no class and are unmapped. The AES
+block's suspend registers (`SUSPxR`) are storage: a message suspended and
+resumed works only because the model keeps its own context. There
 is no PKA on this die (`stm32l4s5xx.h` defines none). `SYSCFG_MEMRMP.FB_MODE`
 — which bank is at `0x08000000` — is not modelled, and neither is the
 system-memory bootloader. The `st.gpio` `l4` variant still decodes the L47x's

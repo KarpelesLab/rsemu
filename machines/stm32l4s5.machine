@@ -21,9 +21,9 @@
 # EXTI lines (Table 78) and their mask reset values (§16.5.1, §16.5.7), the
 # DMAMUX request map (Table 54), the GPIO reset values (§8.4), the RCC
 # (§6.4), the PWR's CR5 (§5.4.26), the firewall (§4), the OCTOSPI I/O
-# manager (§20), the SDMMC (§54), the HASH (§35), the DBGMCU (§57.6.1:
-# "0x470 for STM32L4Rxxx and STM32L4Sxxx devices", REV_ID "0x101F: Revision
-# V") and the package code (§58.3). ST **DS12024** Rev 4 (the
+# manager (§20), the SDMMC (§54), the HASH (§35), the AES (§36), the
+# DBGMCU (§57.6.1: "0x470 for STM32L4Rxxx and STM32L4Sxxx devices", REV_ID
+# "0x101F: Revision V") and the package code (§58.3). ST **DS12024** Rev 4 (the
 # STM32L4S5xx/S7xx/S9xx datasheet) for the memory sizes (§3.5: "192 Kbytes
 # mapped at address 0x2000 0000 (SRAM1)", "64 Kbytes located at address
 # 0x1000 0000 … also mapped at address 0x2003 0000", "384 Kbytes mapped at
@@ -40,8 +40,8 @@
 # ---------------------------------------------------------------------------
 #
 # DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LPTIM1/2, SAI1/2, DFSDM1, TSC,
-# DCMI, DMA2D, GFXMMU and AES: none has a class in the tree, and an access to
-# any of their addresses is a BusFault. PKA is not on this die
+# DCMI, DMA2D and GFXMMU: none has a class in the tree, and an access to any
+# of their addresses is a BusFault. PKA is not on this die
 # (`stm32l4s5xx.h` has no PKA_BASE). The HSI48 answers `CRRCR.HSI48RDY`
 # (`st.rcc`, `variant = "l4plus"`) and drives nothing; the CRS is placed
 # with no sync source, so its trim is storage. The USB OTG FS is
@@ -50,8 +50,9 @@
 # fill, not ST's boot loader (see `sysmem` below), and
 # `SYSCFG_MEMRMP.FB_MODE` (the bank swap) is
 # not modelled. I2C1–4 and SPI1–3 are placed with nothing on their buses,
-# SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs', the SPIs' and the
-# HASH's DMA requests reach DMA1/DMA2 through the DMAMUX; the timers' do not,
+# SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs', the SPIs', the
+# HASH's and the AES's DMA requests reach DMA1/DMA2 through the DMAMUX; the
+# timers' do not,
 # and the OCTOSPI model's `DMAEN` is inert.
 # OCTOSPI2 has no pins on the LQFP100 (DS12024 Table 2: "OctoSPI 1" on the
 # S5VI): it is on the die and placed, and its port is a bus nothing is on.
@@ -250,6 +251,10 @@ machine "stm32l4s5" {
   # The HASH processor: SHA-1, SHA-224, SHA-256, MD5 and HMAC (RM0432 §35,
   # the block `variant = "v2"` models).
   object hash "st.hash" { variant = "v2" }
+  # The AES hardware accelerator: ECB, CBC, CTR, GCM, GMAC and CCM with
+  # 128- or 256-bit keys (RM0432 §36). A Coldcard Mk4's boot loader
+  # stores its seed through it.
+  object aes  "st.aes" { }
   object rtc  "st.rtc"  { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # ADC1 alone, and its common registers at +0x300 (`ADC1_BASE`,
@@ -389,6 +394,7 @@ machine "stm32l4s5" {
   map mem ahb2-base + 0x2000 size 0x30  = gpioi
   map mem ahb2-base + 0x08040000 size 0x400 = adc  # ADC1_BASE, 0x50040000
   map mem ahb2-base + 0x08060800 size 0x0c = rng   # RNG_BASE, 0x50060800
+  map mem ahb2-base + 0x08060000 size 0x400 = aes      # AES_BASE, 0x50060000
   map mem ahb2-base + 0x08060400 size 0x330 = hash     # HASH_BASE, 0x50060400
   map mem ahb2-base + 0x08062400 size 0x400 = sdmmc1   # SDMMC1_BASE, 0x50062400
   map mem dbgmcu-base        size 0x14  = dbgmcu
@@ -479,6 +485,7 @@ machine "stm32l4s5" {
   wire i2c3.ev       -> cpu.irq72  # I2C3_EV
   wire i2c3.er       -> cpu.irq73  # I2C3_ER
   wire rng.irq       -> cpu.irq80  # RNG
+  wire aes.irq       -> cpu.irq79  # AES
   wire hash.irq      -> cpu.irq82  # HASH_CRS
   wire crs.irq       -> cpu.irq82  # HASH_CRS
   wire i2c4.er       -> cpu.irq83  # I2C4_ER
@@ -536,6 +543,8 @@ machine "stm32l4s5" {
   wire uart5.dma-tx   -> dmamux.req33
   wire lpuart1.dma-rx -> dmamux.req34
   wire lpuart1.dma-tx -> dmamux.req35
+  wire aes.dma-in     -> dmamux.req91
+  wire aes.dma-out    -> dmamux.req92
   wire hash.dma       -> dmamux.req93
 
   # ---------------------------------------------------------------------
@@ -570,6 +579,8 @@ machine "stm32l4s5" {
   wire rcc.ahb2rst7 -> gpioh.reset
   wire rcc.ahb2en8 -> gpioi.enable
   wire rcc.ahb2rst8 -> gpioi.reset
+  wire rcc.ahb2en16 -> aes.enable
+  wire rcc.ahb2rst16 -> aes.reset
   wire rcc.ahb2en17 -> hash.enable
   wire rcc.ahb2rst17 -> hash.reset
   wire rcc.ahb2en13 -> adc.enable

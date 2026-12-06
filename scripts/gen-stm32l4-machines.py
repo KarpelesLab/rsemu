@@ -143,9 +143,9 @@ def sources(name, p):
 # EXTI lines (Table 78) and their mask reset values (§16.5.1, §16.5.7), the
 # DMAMUX request map (Table 54), the GPIO reset values (§8.4), the RCC
 # (§6.4), the PWR's CR5 (§5.4.26), the firewall (§4), the OCTOSPI I/O
-# manager (§20), the SDMMC (§54), the HASH (§35), the DBGMCU (§57.6.1:
-# "0x470 for STM32L4Rxxx and STM32L4Sxxx devices", REV_ID "0x101F: Revision
-# V") and the package code (§58.3). ST **DS12024** Rev 4 (the
+# manager (§20), the SDMMC (§54), the HASH (§35), the AES (§36), the
+# DBGMCU (§57.6.1: "0x470 for STM32L4Rxxx and STM32L4Sxxx devices", REV_ID
+# "0x101F: Revision V") and the package code (§58.3). ST **DS12024** Rev 4 (the
 # STM32L4S5xx/S7xx/S9xx datasheet) for the memory sizes (§3.5: "192 Kbytes
 # mapped at address 0x2000 0000 (SRAM1)", "64 Kbytes located at address
 # 0x1000 0000 … also mapped at address 0x2003 0000", "384 Kbytes mapped at
@@ -206,8 +206,8 @@ def sources(name, p):
 def not_here(name, p):
     if p["line"] == "l4p":
         return """# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LPTIM1/2, SAI1/2, DFSDM1, TSC,
-# DCMI, DMA2D, GFXMMU and AES: none has a class in the tree, and an access to
-# any of their addresses is a BusFault. PKA is not on this die
+# DCMI, DMA2D and GFXMMU: none has a class in the tree, and an access to any
+# of their addresses is a BusFault. PKA is not on this die
 # (`stm32l4s5xx.h` has no PKA_BASE). The HSI48 answers `CRRCR.HSI48RDY`
 # (`st.rcc`, `variant = "l4plus"`) and drives nothing; the CRS is placed
 # with no sync source, so its trim is storage. The USB OTG FS is
@@ -216,8 +216,9 @@ def not_here(name, p):
 # fill, not ST's boot loader (see `sysmem` below), and
 # `SYSCFG_MEMRMP.FB_MODE` (the bank swap) is
 # not modelled. I2C1–4 and SPI1–3 are placed with nothing on their buses,
-# SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs', the SPIs' and the
-# HASH's DMA requests reach DMA1/DMA2 through the DMAMUX; the timers' do not,
+# SDMMC1 with an empty card slot. The U(S)ARTs', the I2Cs', the SPIs', the
+# HASH's and the AES's DMA requests reach DMA1/DMA2 through the DMAMUX; the
+# timers' do not,
 # and the OCTOSPI model's `DMAEN` is inert.
 # OCTOSPI2 has no pins on the LQFP100 (DS12024 Table 2: "OctoSPI 1" on the
 # S5VI): it is on the die and placed, and its port is a bus nothing is on.
@@ -711,6 +712,10 @@ def body(name, p):
         w("  # The HASH processor: SHA-1, SHA-224, SHA-256, MD5 and HMAC (RM0432 §35,")
         w("  # the block `variant = \"v2\"` models).")
         w("  object hash \"st.hash\" { variant = \"v2\" }")
+        w("  # The AES hardware accelerator: ECB, CBC, CTR, GCM, GMAC and CCM with")
+        w("  # 128- or 256-bit keys (RM0432 §36). A Coldcard Mk4's boot loader")
+        w("  # stores its seed through it.")
+        w("  object aes  \"st.aes\" { }")
     else:
         w("  # `RNG_CR` is RNGEN and IE alone: no CED. The RNG has its own clock; its")
         w("  # numbers come from `seed`, not the host.")
@@ -936,6 +941,7 @@ def body(name, p):
     w("  map mem ahb2-base + 0x08040000 size 0x400 = adc  # ADC1_BASE, 0x50040000")
     w("  map mem ahb2-base + 0x08060800 size 0x0c = rng   # RNG_BASE, 0x50060800")
     if l4p:
+        w("  map mem ahb2-base + 0x08060000 size 0x400 = aes      # AES_BASE, 0x50060000")
         w("  map mem ahb2-base + 0x08060400 size 0x330 = hash     # HASH_BASE, 0x50060400")
         w("  map mem ahb2-base + 0x08062400 size 0x400 = sdmmc1   # SDMMC1_BASE, 0x50062400")
     w("  map mem dbgmcu-base        size 0x14  = dbgmcu")
@@ -1018,6 +1024,7 @@ def body(name, p):
         # `I2C4_ER_IRQn = 83`, `I2C4_EV_IRQn = 84` in stm32l4s5xx.h, as RM0432
         # Table 76 has them.
         irqs += [
+            ("aes.irq", 79, "AES"),
             ("hash.irq", 82, "HASH_CRS"),
             ("crs.irq", 82, "HASH_CRS"),
             ("i2c4.er", 83, "I2C4_ER"),
@@ -1071,6 +1078,7 @@ def body(name, p):
             ("uart4.dma-rx", 30), ("uart4.dma-tx", 31),
             ("uart5.dma-rx", 32), ("uart5.dma-tx", 33),
             ("lpuart1.dma-rx", 34), ("lpuart1.dma-tx", 35),
+            ("aes.dma-in", 91), ("aes.dma-out", 92),
             ("hash.dma", 93),
         ]
         mwidth = max(len(a) for a, _ in mux)
@@ -1143,6 +1151,7 @@ def body(name, p):
             gates.append(("ahb2", i, f"gpio{c}", True))
     if l4p:
         gates += [
+            ("ahb2", 16, "aes", True),
             ("ahb2", 17, "hash", True),
         ]
     gates += [

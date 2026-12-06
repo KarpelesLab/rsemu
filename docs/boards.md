@@ -593,7 +593,8 @@ chip with `RCC_CSR.FWRSTF` set.
 **STM32L4S5VI** (the Coldcard Mk4 and Q's part), the STM32L4+ of RM0432, at
 up to 120 MHz with 2 MiB of dual-bank flash and 640 KiB of SRAM in one run.
 It keeps the L496's firewall and adds DMAMUX1, the SDMMC with its own DMA,
-HASH, and two OCTOSPIs behind their I/O manager: a board puts its PSRAM on
+HASH, AES (`st.aes`: ECB, CBC, CTR, GCM, GMAC and CCM), and two OCTOSPIs
+behind their I/O manager: a board puts its PSRAM on
 the SPI bus `ospi-p1`, port 1, and firmware reaches it memory-mapped.
 `rsemu run stm32l4s5 --media firmware=app.bin`.
 
