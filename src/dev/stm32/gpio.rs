@@ -121,6 +121,15 @@
 //! column is read. A pin on an ordinary per-sink net, or on no net
 //! at all, keeps the older rule; every board predating tri-state is unaffected.
 //!
+//! With one addition, which is the pad's own resistor: a pin that nothing
+//! outside the port can drive — no `in{n}` wired to it, no
+//! [`Gpio::set_external`] — and that the port is not driving either (an
+//! input, or an open-drain stage that let go of a one) reads its `PUPDR`
+//! pull in `IDR`: one with a pull-up, zero with a pull-down. RM0090 §8.3.1
+//! lists "input pull-up" and "input pull-down" as modes in their own right,
+//! and Figure 26 puts the resistor between the pad and the Schmitt trigger.
+//! A board need not put a pin on a net for its resistor to work.
+//!
 //! On such a net a board wires `p{n}` alone and the port both drives and senses
 //! through it, which is what one pin of real silicon is. `in{n}` stays for the
 //! older arrangement, where the two directions are two nets.
@@ -488,6 +497,12 @@ struct Pads {
     /// `p{n}` sees every edge `IDR` does. Derived from the wiring, never
     /// state.
     follow: AtomicU32,
+    /// One bit per pin with an `in{n}` wired from anything at all: a pin
+    /// something outside the port can drive. A pin with neither this nor
+    /// `held` is driven by nobody but the port, so where the port lets go
+    /// of it `IDR` reads its `PUPDR` resistor. Derived from the wiring,
+    /// never state.
+    wired: AtomicU32,
 }
 
 impl Pads {
@@ -538,7 +553,9 @@ impl Registers {
     /// A pin whose net is [`NetMode::PerSink`], or that is not wired at all,
     /// keeps the older rule — `ODR`, the alternate function, or the `in{n}` pad
     /// — because such a net has no resolved level to report and every board in
-    /// the tree predating tri-state depends on it.
+    /// the tree predating tri-state depends on it. Where no `in{n}` is wired
+    /// and no embedder holds the pin, though, nothing outside drives it, and a
+    /// pin the port is not driving reads its pull resistor instead.
     ///
     /// Analogue mode reads zero either way: §8.3.12 disconnects the Schmitt
     /// trigger, and "read access to the input data register gets the value 0".
@@ -560,7 +577,24 @@ impl Registers {
         let analog = mode_mask(state.moder, MODE_ANALOG);
         // Input: the pin is whatever the outside world has it at.
         let input = !(output | function | analog) & PIN_MASK;
-        let mut levels = (state.odr & output) | (alternate & function) | (external & input);
+        // A pin nothing outside the port can drive — no `in{n}` wired, no
+        // embedder's hand on it — is held only by the pad's own resistor
+        // wherever the port is not driving it (RM0090 §8.3.1's "input
+        // pull-up"/"input pull-down" modes, §8.3.10 and Figure 26; RM0033
+        // and RM0351 §8.3 say the same). So it reads its pull: one with a
+        // pull-up, zero with a pull-down, and zero, as always, with none.
+        let nobody = !(self.pads.held.load(Ordering::Acquire)
+            | self.pads.wired.load(Ordering::Acquire))
+            & PIN_MASK;
+        let pull_up = mode_mask(state.pupdr, PUPD_UP) & nobody;
+        let pull_down = mode_mask(state.pupdr, PUPD_DOWN) & nobody;
+        let external = external | (pull_up & input);
+        // An open-drain stage asked for a one lets go, and on such a pin the
+        // resistor is all that is left. With no resistor the older rule
+        // stands (it reads the one it was asked for).
+        let released = state.otyper & ((state.odr & output) | (alternate & function));
+        let mut levels = ((state.odr & output) | (alternate & function)) & !(released & pull_down);
+        levels |= external & input;
         let mut resolved = self.resolved.load(Ordering::Relaxed) & !analog;
         if resolved != 0 {
             // Rank WIRE nests under rank DEVICE, which the caller holds;
@@ -1010,6 +1044,7 @@ impl Gpio {
             .pads
             .follow
             .store(wired & !looped, Ordering::Release);
+        self.regs.pads.wired.store(wired, Ordering::Release);
     }
 
     /// Drive pin `n`'s alternate function.
@@ -2054,6 +2089,70 @@ mod tests {
         // No resistor at all: nothing holds the pin, and the net says so.
         set_pull(&gpio, 4, 0);
         assert_eq!(peek(&gpio, 0x10) & (1 << 4), 0);
+    }
+
+    #[test]
+    fn an_unwired_pin_reads_its_pull_resistor() {
+        // #159. RM0090 §8.3.1 ("input pull-up", "input pull-down") and
+        // §8.3.10/Figure 26: with nothing outside on the pin, the pad's own
+        // resistor decides what IDR reads. Every register file has the same
+        // pad.
+        for variant in ["f4", "l4", "u5", "wb"] {
+            let gpio = Gpio::new(&Props::new().with("variant", variant)).expect("a port");
+            let idr = |n: u32| (peek(&gpio, 0x10) >> n) & 1;
+            // Inputs (MODER 00), nothing wired to any pin.
+            poke(&gpio, 0x00, 0);
+            set_pull(&gpio, 2, PUPD_UP);
+            set_pull(&gpio, 3, PUPD_DOWN);
+            assert_eq!(idr(2), 1, "{variant}: input pull-up reads one");
+            assert_eq!(idr(3), 0, "{variant}: input pull-down reads zero");
+            assert_eq!(idr(5), 0, "{variant}: no pull reads zero, as before");
+            assert_eq!(peek_debug(&gpio, 0x10) & (1 << 2), 1 << 2, "{variant}");
+
+            // An open-drain output that let go of a one: the resistor again.
+            as_output(&gpio, 3);
+            as_open_drain(&gpio, 3);
+            poke(&gpio, 0x18, 1 << 3);
+            assert_eq!(idr(3), 0, "{variant}: released, pulled down");
+            set_pull(&gpio, 3, PUPD_UP);
+            assert_eq!(idr(3), 1, "{variant}: released, pulled up");
+            set_pull(&gpio, 3, 0);
+            assert_eq!(idr(3), 1, "{variant}: released, no pull: as before");
+            set_pull(&gpio, 3, PUPD_DOWN);
+            poke(&gpio, 0x18, 1 << (3 + 16));
+            assert_eq!(idr(3), 0, "{variant}: the N-MOS holds it low");
+            // A push-pull one overrules the resistor.
+            poke(&gpio, 0x04, 0);
+            poke(&gpio, 0x18, 1 << 3);
+            assert_eq!(idr(3), 1, "{variant}: push-pull");
+
+            // Analogue still reads zero, pull or not.
+            poke(
+                &gpio,
+                0x00,
+                (MODE_OUTPUT << (3 * 2)) | (MODE_ANALOG << (2 * 2)),
+            );
+            assert_eq!(idr(2), 0, "{variant}: analogue");
+            poke(&gpio, 0x00, 0);
+
+            // An embedder's hand on the pin overrules the resistor.
+            gpio.set_external(2, false);
+            assert_eq!(idr(2), 0, "{variant}: held low");
+            gpio.set_external(2, true);
+            assert_eq!(idr(2), 1, "{variant}: held high");
+
+            // A pin with `in{n}` wired reads that wire, exactly as before,
+            // pull-up or not.
+            set_pull(&gpio, 6, PUPD_UP);
+            assert_eq!(idr(6), 1);
+            let src = WireId::new(1);
+            let pin = Device::sink(&gpio, "in6", &[src]).expect("in6");
+            assert_eq!(idr(6), 0, "{variant}: in6 is low and is the driver");
+            pin.sink.set_level(src, 6, Level::High);
+            assert_eq!(idr(6), 1);
+            pin.sink.set_level(src, 6, Level::Low);
+            assert_eq!(idr(6), 0);
+        }
     }
 
     #[test]
