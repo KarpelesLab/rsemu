@@ -3526,6 +3526,9 @@ machine-stm32u575 = [
     # SDMMC1 at 0x420C8000, `stm32.sdmmc` with `variant = "u5"`, and the SD
     # card model a host puts in its slot.
     "dev-stm32-sdmmc",
+    # The clock recovery system at 0x40006000, `st.crs` with `variant = "u5"`,
+    # trimming the HSI48 that USB runs from.
+    "dev-stm32-crs",
 ]
 
 # The STM32U585 board (machines/stm32u585.machine): the U575 with its crypto
