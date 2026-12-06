@@ -171,6 +171,8 @@ def body(name, p):
     w("    space         = mem")
     w("    part          = \"cortex-m4f\"")
     w("    priority-bits = 4")
+    w("    # CLKSOURCE = 0 counts HCLK1 / 8 (RM0434 §6.2).")
+    w("    systick-ref-div = 8")
     w("  }")
     w("")
     w("  # CPU2 and its wireless stack, as a bus master on the same map: it reads")

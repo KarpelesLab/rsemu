@@ -99,6 +99,8 @@ machine "stm32u575" {
     space         = mem
     part          = "cortex-m33f"   # FPv5-SP-D16 and DSP, the U5's configuration
     priority-bits = 4               # __NVIC_PRIO_BITS
+    systick-ref-div = 8             # CLKSOURCE = 0: HCLK / 8
+    syst-calib    = 0x3e8           # RM0456 §22.2
     vtor          = flash-base      # NSBOOTADD0's factory value
   }
 

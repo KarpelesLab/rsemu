@@ -503,3 +503,66 @@ fn the_figure_2_option_bytes_and_a_word_read_of_flashsize_answer_a_load() {
     assert_eq!(at(8), rd(&m, 0x1FF0_1000), "bank 2's first word");
     assert_eq!(at(12) & 0xffff, 0x0800, "FLASH_SIZE: 2048 KiB");
 }
+
+/// Issue #163: `SYST_CSR.CLKSOURCE = 0` counts the external reference the
+/// RCC feeds SysTick, HCLK / 8 (RM0432 §6.2), and `SYST_CALIB` reads
+/// "0x4000 3A97" (§15.2). Out of reset the core runs on the 4 MHz MSI, so
+/// a reload of 499 on the reference and one of 3999 on the processor clock
+/// are both a millisecond.
+///
+/// ```text
+/// 08000040: 490a       ldr   r1, =0xE000E010      @ SYST_CSR
+/// 08000042: 68c8       ldr   r0, [r1, #12]        @ SYST_CALIB
+/// 08000044: f04f 5700  mov.w r7, #0x20000000
+/// 08000048: 6078       str   r0, [r7, #4]
+/// 0800004a: 68b8       ldr   r0, [r7, #8]         @ the reload the test left
+/// 0800004c: 6048       str   r0, [r1, #4]         @ SYST_RVR
+/// 0800004e: 2000       movs  r0, #0
+/// 08000050: 6088       str   r0, [r1, #8]         @ SYST_CVR
+/// 08000052: 68f8       ldr   r0, [r7, #12]        @ and the CSR
+/// 08000054: 6008       str   r0, [r1]
+/// 08000056: bf30   1:  wfi
+/// 08000058: e7fd       b     1b
+/// 08000060: f04f 5200  mov.w r2, #0x20000000      @ SysTick: count one
+/// 08000064: 6813       ldr   r3, [r2]
+/// 08000066: 3301       adds  r3, #1
+/// 08000068: 6013       str   r3, [r2]
+/// 0800006a: 4770       bx    lr
+/// ```
+const SYSTICK: [u8; 112] = [
+    0x00, 0x00, 0x03, 0x20, 0x41, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+    0x61, 0x00, 0x00, 0x08, 0x0a, 0x49, 0xc8, 0x68, 0x4f, 0xf0, 0x00, 0x57, //
+    0x78, 0x60, 0xb8, 0x68, 0x48, 0x60, 0x00, 0x20, 0x88, 0x60, 0xf8, 0x68, //
+    0x08, 0x60, 0x30, 0xbf, 0xfd, 0xe7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+    0x4f, 0xf0, 0x00, 0x52, 0x13, 0x68, 0x01, 0x33, 0x13, 0x60, 0x70, 0x47, //
+    0x10, 0xe0, 0x00, 0xe0, //
+];
+
+/// SysTick interrupts in ten milliseconds with `SYST_RVR = rvr` and
+/// `SYST_CSR = csr`, and what `SYST_CALIB` read.
+fn systick_rate(rvr: u64, csr: u64) -> (u64, u64) {
+    let mut m = boot(&SYSTICK);
+    wr(&m, 0x2000_0008, rvr);
+    wr(&m, 0x2000_000C, csr);
+    run_ms(&mut m, 10);
+    (rd(&m, 0x2000_0000), rd(&m, 0x2000_0004))
+}
+
+#[test]
+fn systick_counts_hclk_over_8_with_clksource_clear() {
+    let (reference, calib) = systick_rate(499, 0b011);
+    assert_eq!(calib, 0x4000_3A97, "SYST_CALIB");
+    assert!(
+        (9..=10).contains(&reference),
+        "CLKSOURCE = 0, a reload of 499: {reference} interrupts in 10 ms"
+    );
+    let (core, _) = systick_rate(3999, 0b111);
+    assert!(
+        (9..=10).contains(&core),
+        "CLKSOURCE = 1, a reload of 3999: {core} interrupts in 10 ms"
+    );
+}

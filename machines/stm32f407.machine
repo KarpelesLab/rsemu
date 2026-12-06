@@ -424,11 +424,17 @@ machine "stm32f407" {
   # is UNDEFINED rather than slow. `part = "cortex-m4"` models the same silicon
   # with the option left out — `CPACR` reads zero and a `VMOV` is a NOCP
   # UsageFault — and is what this board said before the unit landed.
+  #
+  # SysTick's external reference, what `SYST_CSR.CLKSOURCE = 0` counts, is
+  # HCLK / 8 from the RCC (RM0090 §6.2), and `SYST_CALIB` is "fixed to
+  # 18750" (§12.1.2).
   object cpu "cpu.arm.v7m" {
     clock         = hclk
     space         = mem
     part          = "cortex-m4f"
     priority-bits = 4
+    systick-ref-div = 8
+    syst-calib    = 18750
     engine        = engine
   }
 

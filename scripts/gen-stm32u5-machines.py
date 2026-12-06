@@ -242,6 +242,11 @@ def body(name, p):
     w("    space         = mem")
     w("    part          = \"cortex-m33f\"   # FPv5-SP-D16 and DSP, the U5's configuration")
     w("    priority-bits = 4               # __NVIC_PRIO_BITS")
+    # RM0456 §6.2: the RCC feeds SysTick's external clock HCLK / 8 (or the
+    # LSE or LSI, which `RCC_CCIPR1.SYSTICKSEL` picks and is not modelled);
+    # §22.2: STCALIB is 0x3E8.
+    w("    systick-ref-div = 8             # CLKSOURCE = 0: HCLK / 8")
+    w("    syst-calib    = 0x3e8           # RM0456 §22.2")
     if tz:
         w("    security      = \"trustzone\"     # TZEN = 1")
         w("    idau          = \"stm32u5\"       # RM0456 Table 3")

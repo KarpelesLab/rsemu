@@ -529,11 +529,16 @@ def body(name, p):
         w("  # is DMAMUX1_OVR_IRQn, 94.")
     else:
         w("  # is FPU_IRQn, 81.")
+    # SysTick's external reference is HCLK / 8 from the RCC (RM0351 §6.2,
+    # RM0432 §6.2), and SYST_CALIB is "0x4000270F" (RM0351 §13.2: 1 ms at
+    # 10 MHz) or "0x4000 3A97" (RM0432 §15.2: 1 ms at 15 MHz).
     w("  object cpu \"cpu.arm.v7m\" {")
     w("    clock         = hclk")
     w(f"    space         = {'cpubus' if fw else 'mem'}")
     w("    part          = \"cortex-m4f\"")
     w("    priority-bits = 4")
+    w("    systick-ref-div = 8              # CLKSOURCE = 0 counts HCLK / 8")
+    w(f"    syst-calib    = {'0x40003a97' if l4p else '0x4000270f'}")
     w("    engine        = engine")
     w("  }")
     w("")

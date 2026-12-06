@@ -139,6 +139,8 @@ machine "stm32f205" {
     priority-bits = 4
     cpuid         = 0x412fc230
     syst-calib    = 15000
+    # What CLKSOURCE = 0 counts: HCLK / 8 from the RCC (RM0033 §5.2).
+    systick-ref-div = 8
     engine        = engine
   }
 

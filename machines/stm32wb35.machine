@@ -100,6 +100,8 @@ machine "stm32wb35" {
     space         = mem
     part          = "cortex-m4f"
     priority-bits = 4
+    # CLKSOURCE = 0 counts HCLK1 / 8 (RM0434 §6.2).
+    systick-ref-div = 8
   }
 
   # CPU2 and its wireless stack, as a bus master on the same map: it reads

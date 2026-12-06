@@ -110,6 +110,8 @@ machine "stm32l476" {
     space         = mem
     part          = "cortex-m4f"
     priority-bits = 4
+    systick-ref-div = 8              # CLKSOURCE = 0 counts HCLK / 8
+    syst-calib    = 0x4000270f
     engine        = engine
   }
 

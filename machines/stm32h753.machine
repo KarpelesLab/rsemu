@@ -155,6 +155,10 @@ machine "stm32h753" {
   # 64 KiB ITCM and 128 KiB DTCM (§2.3.2).
   object cpu "cpu.arm.v7m" {
     clock         = cpuclk
+    # SysTick's external reference is the CPU clock / 8 and SYST_CALIB is
+    # "fixed to 0x3E8" (RM0433 Figure 50, §19.1.1).
+    systick-ref-div = 8
+    syst-calib    = 0x3e8
     space         = mem
     part          = "cortex-m7f"
     priority-bits = 4
