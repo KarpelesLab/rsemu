@@ -801,3 +801,140 @@ fn a_snapshot_of_an_i2c_panel_resumes_mid_transaction() {
     assert_eq!(other.gddram(0, 0), Some(0x81));
     assert_eq!(other.registers().contrast, RESET_CONTRAST);
 }
+
+// ---------------------------------------------------------------------------
+// The SH1107
+// ---------------------------------------------------------------------------
+
+/// A 128-wide, 64-high SH1107 module bonded as the BitBox02's is: the glass's
+/// top row on COM96, SEG127 under its left column.
+fn sh1107() -> Ssd1306 {
+    build(&[
+        ("variant", Value::from("sh1107")),
+        ("width", Value::from(128u64)),
+        ("height", Value::from(64u64)),
+        ("com-base", Value::from(96u64)),
+        ("seg-flip", Value::from(true)),
+    ])
+}
+
+/// What the BitBox02's firmware sends (its `sh1107_configure`, Apache-2.0):
+/// vertical addressing, segment remap, normal scan, 64 lines, offset 96.
+const SH1107_INIT: &[u8] = &[
+    0xae, 0x81, 0xff, 0x21, 0xa1, 0xc0, 0xa6, 0xa8, 0x3f, 0xd3, 0x60, 0xd5, 0xf0, 0xd9, 0x22, 0xdb,
+    0x35, 0xad, 0x8a, 0xa4, 0xaf,
+];
+
+/// A picture with no symmetry to hide a flip: pixel (x, y) lit when
+/// `(x * 3 + y * 5) % 7 == 0`.
+fn sh1107_pixel(x: u32, y: u32) -> bool {
+    (x * 3 + y * 5).is_multiple_of(7)
+}
+
+/// Send it as the BitBox02 does: one column (glass row) at a time, sixteen
+/// bytes of page down it, `x = 8 · byte + bit`.
+fn sh1107_frame(dev: &Ssd1306) {
+    for y in 0..64u32 {
+        cmd(dev, (y & 0x0f) as u8);
+        cmd(dev, 0x10 | (y >> 4) as u8);
+        for byte in 0..16u32 {
+            let mut b = 0u8;
+            for bit in 0..8u32 {
+                if sh1107_pixel(8 * byte + bit, y) {
+                    b |= 1 << bit;
+                }
+            }
+            data(dev, b);
+        }
+    }
+}
+
+#[test]
+fn an_sh1107_puts_its_columns_on_the_commons_and_its_pages_on_the_segments() {
+    let dev = sh1107();
+    for byte in SH1107_INIT {
+        cmd(&dev, *byte);
+    }
+    sh1107_frame(&dev);
+    for y in 0..64 {
+        for x in 0..128 {
+            assert_eq!(lit(&dev, x, y), sh1107_pixel(x, y), "({x}, {y})");
+        }
+    }
+    // Vertical addressing wrapped the page and kept the column (SH1107 §3):
+    // the last column written is 63, page back to 0.
+    assert_eq!((dev.registers().column, dev.registers().page), (63, 0));
+    assert_eq!(dev.unlisted_commands(), 0);
+}
+
+#[test]
+fn the_bitbox02_mirror_turns_the_sh1107_picture_half_round() {
+    let dev = sh1107();
+    for byte in SH1107_INIT {
+        cmd(&dev, *byte);
+    }
+    sh1107_frame(&dev);
+    // Its `sh1107_mirror(true)`: segment remap off, scan reversed, offset 32.
+    for byte in [0xa0, 0xc8, 0xd3, 0x20] {
+        cmd(&dev, byte);
+    }
+    for y in 0..64 {
+        for x in 0..128 {
+            assert_eq!(lit(&dev, x, y), sh1107_pixel(127 - x, 63 - y), "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn the_sh1107_start_line_is_dch_and_its_page_mode_has_sixteen_pages() {
+    let dev = sh1107();
+    // 40h is not an SH1107 command; DCh with a parameter is the start line.
+    cmd(&dev, 0x40);
+    assert_eq!(dev.unlisted_commands(), 1);
+    cmd(&dev, 0xdc);
+    cmd(&dev, 0x05);
+    assert_eq!(dev.registers().start_line, 5);
+    // Page addressing (the reset mode): page 15 exists, and the column wraps
+    // within it.
+    cmd(&dev, 0xbf);
+    cmd(&dev, 0x0f);
+    cmd(&dev, 0x17);
+    data(&dev, 0xa5);
+    assert_eq!(dev.gddram(15, 127), Some(0xa5));
+    assert_eq!((dev.registers().column, dev.registers().page), (0, 15));
+    // The reset values are the SH1107's own.
+    let regs = sh1107().registers();
+    assert_eq!(
+        (regs.contrast, regs.multiplex, regs.vcomh),
+        (0x80, 0x7f, 0x35)
+    );
+}
+
+#[test]
+fn an_sh1107_snapshot_round_trips() {
+    let dev = sh1107();
+    for byte in SH1107_INIT {
+        cmd(&dev, *byte);
+    }
+    sh1107_frame(&dev);
+    cmd(&dev, 0xdc);
+    let other = sh1107();
+    restore(&other, &saved(&dev));
+    assert_eq!(other.contents(), dev.contents());
+    assert_eq!(frame_hash(&other), frame_hash(&dev));
+    cmd(&dev, 0x07);
+    cmd(&other, 0x07);
+    assert_eq!(other.registers().start_line, 7);
+    assert_eq!(saved(&other), saved(&dev));
+}
+
+#[test]
+fn sh1107_only_properties_are_refused_elsewhere() {
+    let mut p = Props::new();
+    p.insert("com-base", Value::from(96u64));
+    assert!(Ssd1306::new(&p).is_err());
+    let mut p = Props::new();
+    p.insert("variant", Value::from("sh1107"));
+    p.insert("height", Value::from(129u64));
+    assert!(Ssd1306::new(&p).is_err());
+}

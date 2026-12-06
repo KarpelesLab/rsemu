@@ -1,5 +1,6 @@
-//! The Solomon Systech SSD1306 / SSD1309 and the Sino Wealth SH1106: the
-//! monochrome OLED controller on more hobby boards than anything else.
+//! The Solomon Systech SSD1306 / SSD1309 and the Sino Wealth SH1106 and
+//! SH1107: the monochrome OLED controller on more hobby boards than anything
+//! else.
 //!
 //! 128×64 or 128×32 dots of white-on-black OLED, driven over 4-wire SPI, 3-wire
 //! SPI or I²C, with the picture held in the **controller's own GDDRAM** — which
@@ -19,7 +20,45 @@
 //!   splitting it into its own file would duplicate nine hundred lines to
 //!   express a column offset.
 //!
+//! * Sino Wealth **SH1107** datasheet V2.1, cited as "SH1107 §n" by the
+//!   numbered command of its Command Descriptions. It is the SH1106's command
+//!   set on a **128 × 128** RAM with the axes turned — see "The SH1107" below.
+//!
 //! No emulator was consulted (`ROADMAP.md` §1).
+//!
+//! # The SH1107
+//!
+//! The SH1107's display RAM is 128 × 128 bits: sixteen pages (`B0h`-`BFh`)
+//! of 128 columns (`00h`-`0Fh` and `10h`-`17h`), a data byte one column of
+//! one page, `D0` first, as on the others. What is different is which way
+//! round they meet the glass. Its segment remap "changes the relationship
+//! between RAM page address and segment driver", and "the direction of both
+//! page and byte are reversed" with it (SH1107 §5, §3), so the page and its
+//! bits run along the **segments**; its start line "specifies the column
+//! address to determine the initial display line or COM0" (SH1107 §17), so a
+//! **column is a common line**. A 128-wide, 64-high module therefore takes
+//! 64 columns of 16 bytes each, and the reads here follow that:
+//!
+//! ```text
+//!   row counter k (0..mux) ──DCh──► RAM column (start + k)
+//!   k ──C0h/C8h (127 - k)──► s ──D3h (+ offset)──► COM pad
+//!   page·8 + bit ──A0h/A1h (127 - r)──► SEG pad
+//! ```
+//!
+//! The offset maps the start line onto a COM pad ("if COM16 is the display
+//! start line, the value should be 10H", SH1107 §9) and the reversed scan
+//! runs the 128 pads backwards (Table 8). Which pads the glass is bonded to is
+//! a board fact: `com-base` is the COM pad under the glass's top row (the
+//! rows following up the pads, modulo 128), and `seg-flip` puts SEG127 under
+//! its left column. The other differences from the SH1106 are commands:
+//! `20h`/`21h` choose page or vertical addressing with no parameter
+//! (SH1107 §3), vertical addressing wraps the page **without** moving the
+//! column, the start line is the two-byte `DCh` (SH1107 §17; `40h`-`7Fh` are
+//! not commands), `A8h` and `D3h` take seven bits, `C0h`-`CFh` read bit 3
+//! only, and `E0h`/`EEh` (read-modify-write) are accepted and, with no read
+//! path on a write-only bus, do nothing. The reset values are the SH1107's
+//! own: contrast `80h`, multiplex 128, clock `50h`, VCOM `35h` (SH1107
+//! command table).
 //!
 //! # GDDRAM, and the one thing everyone gets wrong
 //!
@@ -220,6 +259,10 @@ pub enum Variant {
     /// scroll, and a `30h`-`33h` pump-voltage command the Solomon parts do not
     /// have.
     Sh1106,
+    /// Sino Wealth SH1107: 128 × 128 bits of RAM in sixteen pages, page and
+    /// vertical addressing, and its columns on the common lines — the module
+    /// docs' "The SH1107".
+    Sh1107,
 }
 
 impl Variant {
@@ -230,6 +273,7 @@ impl Variant {
             "ssd1306" => Some(Variant::Ssd1306),
             "ssd1309" => Some(Variant::Ssd1309),
             "sh1106" => Some(Variant::Sh1106),
+            "sh1107" => Some(Variant::Sh1107),
             _ => None,
         }
     }
@@ -241,11 +285,12 @@ impl Variant {
             Variant::Ssd1306 => "ssd1306",
             Variant::Ssd1309 => "ssd1309",
             Variant::Sh1106 => "sh1106",
+            Variant::Sh1107 => "sh1107",
         }
     }
 
     /// Every spelling, for the validator.
-    pub const NAMES: &'static [&'static str] = &["ssd1306", "ssd1309", "sh1106"];
+    pub const NAMES: &'static [&'static str] = &["ssd1306", "ssd1309", "sh1106", "sh1107"];
 
     /// How many columns of GDDRAM the part holds.
     #[must_use]
@@ -276,7 +321,41 @@ impl Variant {
     /// stop.
     #[must_use]
     pub const fn has_addressing_modes(self) -> bool {
-        !matches!(self, Variant::Sh1106)
+        !matches!(self, Variant::Sh1106 | Variant::Sh1107)
+    }
+
+    /// How many eight-bit pages of RAM the part holds: sixteen on an SH1107
+    /// (`B0h`-`BFh`), eight on the rest.
+    #[must_use]
+    pub const fn ram_pages(self) -> u32 {
+        match self {
+            Variant::Sh1107 => 16,
+            _ => 8,
+        }
+    }
+
+    /// The register file as the part's reset leaves it, for a panel
+    /// `height` rows high.
+    #[must_use]
+    pub const fn reset_registers(self, height: u32) -> Registers {
+        let mut regs = Registers::new();
+        regs.column_range = (0, (self.ram_columns() - 1) as u8);
+        match self {
+            Variant::Sh1107 => {
+                // The SH1107 command table's POR column.
+                regs.page_range = (0, 15);
+                regs.contrast = 0x80;
+                regs.multiplex = 0x7f;
+                regs.clock = 0x50;
+                regs.vcomh = 0x35;
+                regs.dc_dc = 0x81;
+            }
+            _ => {
+                regs.page_range = (0, (height / PAGE_ROWS) as u8 - 1);
+                regs.multiplex = (height - 1) as u8;
+            }
+        }
+        regs
     }
 }
 
@@ -581,6 +660,10 @@ struct Shared {
     column_offset: u32,
     /// Which way round the glass is glued on.
     mount: Mount,
+    /// SH1107: the COM pad under the glass's top row.
+    com_base: u32,
+    /// SH1107: SEG127, not SEG0, under the glass's left column.
+    seg_flip: bool,
     /// The seven-bit I²C address, whatever the interface is.
     address: u8,
 }
@@ -677,7 +760,7 @@ impl Ssd1306 {
     ///
     /// Properties:
     ///
-    /// * `variant` — `ssd1306` (the default), `ssd1309` or `sh1106`.
+    /// * `variant` — `ssd1306` (the default), `ssd1309`, `sh1106` or `sh1107`.
     /// * `width`, `height` — the visible glass. 128 × 64 by default; the other
     ///   common module is 128 × 32, which also wants `multiplex` set by its
     ///   firmware.
@@ -687,6 +770,9 @@ impl Ssd1306 {
     /// * `bus`, `cs` — the named SPI bus and chip select, for `spi4`/`spi3`.
     /// * `address` — the seven-bit I²C address, for `i2c`. `0x3c` by default,
     ///   which is `SA0` low (§8.1.5).
+    /// * `com-base`, `seg-flip` — an SH1107's glass: the COM pad under its
+    ///   top row, and whether SEG127 is under its left column (module docs,
+    ///   "The SH1107").
     ///
     /// # Errors
     ///
@@ -705,6 +791,8 @@ impl Ssd1306 {
         let bus_name = r.optional_str("bus")?.map(String::from);
         let cs: u64 = r.or("cs", 0)?;
         let address: u64 = r.or("address", u64::from(I2C_ADDRESS_SA0_LOW))?;
+        let com_base: u64 = r.or("com-base", 0u64)?;
+        let seg_flip: bool = r.or("seg-flip", false)?;
         r.finish()?;
 
         let bad = |message: String| Error::Config {
@@ -736,13 +824,30 @@ impl Ssd1306 {
                 "a panel is {width}x{height}; both dimensions must be at least 1"
             )));
         }
-        if height > u64::from(RAM_ROWS) {
+        let sh1107 = variant == Variant::Sh1107;
+        if (com_base != 0 || seg_flip) && !sh1107 {
+            return Err(bad(String::from(
+                "`com-base` and `seg-flip` describe an SH1107's glass; the other parts put \
+                 their pages on the commons, which `mount` covers",
+            )));
+        }
+        if com_base > 127 {
+            return Err(bad(alloc::format!(
+                "`com-base` is {com_base}; an SH1107 has COM0-COM127"
+            )));
+        }
+        if sh1107 && (width > 128 || height > 128) {
+            return Err(bad(alloc::format!(
+                "a {width}x{height} panel; an SH1107 drives 128 segments and 128 commons"
+            )));
+        }
+        if !sh1107 && height > u64::from(RAM_ROWS) {
             return Err(bad(alloc::format!(
                 "`height` is {height}; the row counter walks {RAM_ROWS} rows (§10.1.14), so no \
                  member of this family drives more"
             )));
         }
-        if !height.is_multiple_of(u64::from(PAGE_ROWS)) {
+        if !sh1107 && !height.is_multiple_of(u64::from(PAGE_ROWS)) {
             return Err(bad(alloc::format!(
                 "`height` is {height}; GDDRAM is eight-row pages (§8.7), so a panel is a whole \
                  number of them"
@@ -768,15 +873,11 @@ impl Ssd1306 {
             )));
         }
 
-        let pages = (height / u64::from(PAGE_ROWS)) as usize;
         // GDDRAM is the part's, not the panel's: an SH1106 holds 132 columns
         // whatever glass is bonded to it, and a driver that addresses column
         // 130 must find RAM there rather than a fault.
-        let ram = alloc::vec![0u8; ram_columns as usize * 8];
-        let mut regs = Registers::new();
-        regs.column_range = (0, (ram_columns as u8).saturating_sub(1));
-        regs.page_range = (0, (pages as u8).saturating_sub(1));
-        regs.multiplex = (height as u8).saturating_sub(1);
+        let ram = alloc::vec![0u8; ram_columns as usize * variant.ram_pages() as usize];
+        let regs = variant.reset_registers(height as u32);
 
         let shared = Arc::new(Shared {
             state: Mutex::with_rank(
@@ -801,6 +902,8 @@ impl Ssd1306 {
             ram_columns: ram_columns as u32,
             column_offset: column_offset as u32,
             mount,
+            com_base: com_base as u32,
+            seg_flip,
             address: address as u8,
         });
 
@@ -989,6 +1092,16 @@ impl Shared {
                     regs.column += 1;
                 }
             }
+            AddrMode::Vertical if self.variant == Variant::Sh1107 => {
+                // SH1107 §3: "If the page address reaches the page end
+                // address, the page address is reset to page start address
+                // and column address is not changed."
+                regs.page = if regs.page >= regs.page_range.1 {
+                    regs.page_range.0
+                } else {
+                    regs.page + 1
+                };
+            }
             AddrMode::Vertical => {
                 if regs.page >= regs.page_range.1 {
                     regs.page = regs.page_range.0;
@@ -1037,6 +1150,14 @@ impl Shared {
     /// leaves a parameter to be read as a command, and the picture after it is
     /// garbage rather than merely wrong.
     fn parameters(&self, cmd: u8) -> u8 {
+        if self.variant == Variant::Sh1107 {
+            // The SH1107's double-byte commands (its command table): contrast,
+            // multiplex, DC-DC, offset, clock, pre-charge, VCOM, start line.
+            return match cmd {
+                0x81 | 0xa8 | 0xad | 0xd3 | 0xd5 | 0xd9 | 0xdb | 0xdc => 1,
+                _ => 0,
+            };
+        }
         let solomon = self.variant.has_addressing_modes();
         match cmd {
             0x81 | 0x8d | 0xa8 | 0xd3 | 0xd5 | 0xd9 | 0xda | 0xdb => 1,
@@ -1065,6 +1186,14 @@ impl Shared {
         // it clear, so a host that draws only on change is not woken by a
         // driver setting its column address a thousand times.
         let mut visible = true;
+        if self.variant == Variant::Sh1107
+            && let Some(changed) = Shared::apply_sh1107(state, cmd, arg)
+        {
+            if changed {
+                state.generation = state.generation.wrapping_add(1);
+            }
+            return;
+        }
         match cmd {
             // §10.1.1/§10.1.2: the column address, four bits at a time. Page
             // addressing only, and the SH1106's only way to set a column.
@@ -1117,7 +1246,7 @@ impl Shared {
             }
             // SH1106 `30h`-`33h`: pump output voltage. Recorded in the DC-DC
             // slot; inert.
-            0x30..=0x33 if !self.variant.has_addressing_modes() => {
+            0x30..=0x33 if self.variant == Variant::Sh1106 => {
                 state.regs.dc_dc = cmd;
                 visible = false;
             }
@@ -1203,6 +1332,71 @@ impl Shared {
         }
     }
 
+    /// The commands the SH1107 spells differently from the SH1106, or has
+    /// and the others do not. `Some(changed)` when `cmd` was one of them,
+    /// `changed` whether the picture could have moved; `None` for the rest,
+    /// which the shared table handles.
+    fn apply_sh1107(state: &mut State, cmd: u8, arg: u8) -> Option<bool> {
+        let regs = &mut state.regs;
+        Some(match cmd {
+            // SH1107 §2: three high bits of a 128-column address.
+            0x10..=0x17 => {
+                regs.column = (regs.column & 0x0f) | ((cmd & 0x07) << 4);
+                false
+            }
+            // SH1107 §3: page (20h) or vertical (21h) addressing, no
+            // parameter.
+            0x20 => {
+                regs.mode = AddrMode::Page;
+                false
+            }
+            0x21 => {
+                regs.mode = AddrMode::Vertical;
+                false
+            }
+            // SH1107 §6: 1 to 128 lines.
+            0xa8 => {
+                regs.multiplex = arg & 0x7f;
+                true
+            }
+            // SH1107 §10: DC-DC. Recorded; inert.
+            0xad => {
+                regs.dc_dc = arg;
+                false
+            }
+            // SH1107 §12: sixteen pages.
+            0xb0..=0xbf => {
+                regs.page = cmd & 0x0f;
+                false
+            }
+            // SH1107 §13: bit 3 is the direction, the low three don't care.
+            0xc0..=0xcf => {
+                regs.com_remap = cmd & 0x08 != 0;
+                true
+            }
+            // SH1107 §9: seven bits of COM.
+            0xd3 => {
+                regs.offset = arg & 0x7f;
+                true
+            }
+            // SH1107 §17: the start line, a column.
+            0xdc => {
+                regs.start_line = arg & 0x7f;
+                true
+            }
+            // SH1107 §18/§19: read-modify-write and its end. Only reads
+            // would differ, and nothing reads over this bus.
+            0xe0 | 0xee => false,
+            // Not on the SH1107's command table: the SSD1306's start lines,
+            // charge pump, COM pins and the SH1106's pump voltages.
+            0x30..=0x33 | 0x40..=0x7f | 0x8d | 0xda => {
+                state.unlisted = state.unlisted.saturating_add(1);
+                false
+            }
+            _ => return None,
+        })
+    }
+
     /// What §8.5's `RES̅` pulse does: every register back to its default.
     ///
     /// **GDDRAM survives.** The datasheet's power-on flow (§8.5, and the
@@ -1210,11 +1404,7 @@ impl Shared {
     /// screen itself precisely because reset does not, and a model that
     /// blanked it would hide the flicker a real module shows.
     fn hardware_reset(&self, state: &mut State) {
-        let mut regs = Registers::new();
-        regs.column_range = (0, (self.ram_columns - 1) as u8);
-        regs.page_range = (0, (self.height / PAGE_ROWS) as u8 - 1);
-        regs.multiplex = (self.height - 1) as u8;
-        state.regs = regs;
+        state.regs = self.variant.reset_registers(self.height);
         state.pending = None;
         state.args_len = 0;
         state.i2c = I2cPhase::Idle;
@@ -1267,6 +1457,11 @@ impl Panel for Shared {
             return;
         }
 
+        if self.variant == Variant::Sh1107 {
+            self.sh1107_row(&state, y, &mut dst[..width], lit, dark);
+            return;
+        }
+
         // The row counter: `C0h`/`C8h` choose which end it starts at, `40h`
         // where in RAM it starts, `D3h` how far down the picture sits. Both
         // rotations are modulo 64 and in opposite directions — see the module
@@ -1296,6 +1491,38 @@ impl Panel for Shared {
             };
             let byte = state.ram.get(base + column as usize).copied().unwrap_or(0);
             let on = (byte >> bit) & 1 != 0;
+            *out = if on != regs.inverse { lit } else { dark };
+        }
+    }
+}
+
+impl Shared {
+    /// One glass row of an SH1107 (module docs, "The SH1107"): `y` already
+    /// turned for the mount, `dst` the visible width.
+    fn sh1107_row(&self, state: &State, y: u32, dst: &mut [[u8; 3]], lit: [u8; 3], dark: [u8; 3]) {
+        let regs = &state.regs;
+        let rotated = self.mount == Mount::Rotated;
+        // Which COM pad this glass row is on, then which step of the row
+        // counter drives that pad: the offset undone, then the scan.
+        let pad = (self.com_base + y) % 128;
+        let s = (pad + 128 - u32::from(regs.offset)) % 128;
+        let k = if regs.com_remap { 127 - s } else { s };
+        if k > u32::from(regs.multiplex) {
+            dst.fill(dark);
+            return;
+        }
+        let column = (u32::from(regs.start_line) + k) % 128;
+        for (x, out) in dst.iter_mut().enumerate() {
+            let x = if rotated {
+                self.width - 1 - x as u32
+            } else {
+                x as u32
+            };
+            let seg = if self.seg_flip { 127 - x } else { x };
+            let bit_row = if regs.segment_remap { 127 - seg } else { seg };
+            let at = (bit_row / PAGE_ROWS) as usize * self.ram_columns as usize + column as usize;
+            let byte = state.ram.get(at).copied().unwrap_or(0);
+            let on = (byte >> (bit_row % PAGE_ROWS)) & 1 != 0;
             *out = if on != regs.inverse { lit } else { dark };
         }
     }
@@ -1759,6 +1986,18 @@ pub static SSD1306_CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the seven-bit I2C address: 0x3c with SA0 low, 0x3d with it high (§8.1.5)",
         },
+        PropertySpec {
+            name: "com-base",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "SH1107 only: the COM pad under the glass's top row, the rows following up the pads",
+        },
+        PropertySpec {
+            name: "seg-flip",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "SH1107 only: SEG127, not SEG0, under the glass's left column",
+        },
     ],
     construct: |props| Ok(Box::new(Ssd1306::new(props)?)),
 };
@@ -1804,7 +2043,9 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("interface", ValueKind::Str).values(Interface::NAMES))
         .prop(PropSchema::new("mount", ValueKind::Str).values(Mount::NAMES))
         .prop(PropSchema::new("width", ValueKind::Uint).range(1, 132))
-        .prop(PropSchema::new("height", ValueKind::Uint).range(8, u64::from(RAM_ROWS)))
+        .prop(PropSchema::new("height", ValueKind::Uint).range(1, 128))
+        .prop(PropSchema::new("com-base", ValueKind::Uint).range(0, 127))
+        .prop(PropSchema::new("seg-flip", ValueKind::Bool))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
         .prop(PropSchema::new("address", ValueKind::Uint).range(0, 0x7f))

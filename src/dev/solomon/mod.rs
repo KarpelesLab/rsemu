@@ -2,7 +2,7 @@
 //!
 //! | Module | Feature | Covers |
 //! | --- | --- | --- |
-//! | [`ssd1306`] | `dev-ssd1306` | the SSD1306/SSD1309 monochrome OLED, and the Sino Wealth SH1106 that every driver treats as one |
+//! | [`ssd1306`] | `dev-ssd1306` | the SSD1306/SSD1309 monochrome OLED, and the Sino Wealth SH1106 that every driver treats as one and the 128 × 128 SH1107 |
 //! | [`ssd1322`] | `dev-ssd1322` | the SSD1322 sixteen-level greyscale OLED, on the 8080 bus (mapped or GPIO pins) or SPI |
 //! | [`ssd16xx`] | `dev-ssd16xx` | an SSD16xx-class black-and-white e-paper controller: an update latches the glass, and a `BUSY` pin says for how long |
 //!
