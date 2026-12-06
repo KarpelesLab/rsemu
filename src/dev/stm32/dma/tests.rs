@@ -256,6 +256,28 @@ fn a_peripheral_request_moves_one_unit_per_request() {
 }
 
 #[test]
+fn an_edge_latched_while_the_stream_was_off_buys_no_beat() {
+    // A disabled stream serves no request, so a pulse that came and went
+    // before `EN` is not a beat of the transfer `EN` starts (#169: an H7
+    // SPI's Tx request, pulsed by the HAL's close, wrote the next transfer's
+    // first byte to a TXDR that flushed it).
+    let rig = Rig::stream();
+    let periph = RAM_BASE + 0x20;
+    let mem = RAM_BASE + 0x100;
+    rig.put(periph, Width::U8, 0x3c);
+    rig.dma.set_request(0, Level::High);
+    rig.dma.set_request(0, Level::Low);
+    arm_p2m(&rig, periph, mem, 2, 0);
+    assert_eq!(rig.dma.pump(16), 0, "the stale edge is spent");
+    assert_eq!(rig.dma.remaining(0), 2);
+    // A line still held high when the stream is enabled is a request now.
+    rig.poke(s_cr(0), 0);
+    rig.dma.set_request(0, Level::High);
+    arm_p2m(&rig, periph, mem, 2, 0);
+    assert_eq!(rig.dma.pump(1), 1, "a held line is heard");
+}
+
+#[test]
 fn a_held_request_line_gives_continuous_service() {
     let rig = Rig::stream();
     let periph = RAM_BASE + 0x20;

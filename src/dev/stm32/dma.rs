@@ -1103,6 +1103,17 @@ impl Shared {
         u.cur_mar = if cfg.dbm && cfg.ct { u.m1ar } else { u.m0ar };
         u.half_done = false;
         u.running = u.cur_ndtr != 0;
+        // An edge latched while the unit was off buys nothing now: a disabled
+        // stream or channel does not serve requests (RM0090 §10.3.5 / RM0433
+        // §15.3.5, RM0351 §11.4.3), so a request that rose and fell before
+        // `EN` was asked for nothing this transfer will move. A line still
+        // *held* high is still heard — that is a peripheral asking now. A
+        // stale edge here once wrote `SPI_TXDR` on an H7 before `SPE` was
+        // set, where the byte is flushed, and the transfer lost a frame
+        // (#169).
+        for latch in &self.pending[unit] {
+            latch.store(false, Ordering::SeqCst);
+        }
     }
 
     // -- the engine ----------------------------------------------------------

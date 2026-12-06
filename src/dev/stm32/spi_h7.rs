@@ -109,7 +109,10 @@
 //!
 //! `dma-rx` is high while `RXDMAEN` and `RXP` — or, once `EOT` stands, while
 //! anything is left in the Rx FIFO, which §50.4.14 says the request covers.
-//! `dma-tx` is high while `TXDMAEN`, `SPE` and `TXP`, until `TXTF`. On an H7
+//! `dma-tx` is high while `TXDMAEN`, `SPE` and `TXP`, until `TXTF` — and not
+//! again once `TSIZE` (+ `TSER`) frames have been taken, even after `TXTFC`:
+//! the HAL's close clears `TXTF` with `SPE` and `TXDMAEN` still set, and a
+//! request then would ask for a frame the transfer has no room for (#169). On an H7
 //! these go to `st.dmamux` request inputs: RM0433 Table 124 has SPI1 on 37/38,
 //! SPI2 on 39/40, SPI3 on 61/62, SPI4 on 83/84 and SPI5 on 85/86 (SPI6 is on
 //! DMAMUX2 and the BDMA).
@@ -674,6 +677,7 @@ impl State {
         let tx = self.cfg1 & CFG1_TXDMAEN != 0
             && self.enabled()
             && self.flags & SR_TXTF == 0
+            && (self.total == 0 || self.accepted < self.total)
             && self.txp();
         (rx, tx)
     }

@@ -390,6 +390,29 @@ fn dma_requests_follow_the_packet_flags() {
 }
 
 #[test]
+fn clearing_txtf_does_not_ask_for_a_frame_the_transfer_has_no_room_for() {
+    // The HAL's close clears EOT and TXTF while SPE and TXDMAEN still stand.
+    // Every frame of TSIZE has been taken, so the Tx request stays down: one
+    // raised here was latched by the controller and spent before the next
+    // transfer's SPE, on a TXDR that flushes it (#169).
+    let (h, _echo) = with_echo(8);
+    h.write(CFG1, CFG1_RESET | CFG1_RXDMAEN | CFG1_TXDMAEN);
+    h.master(2);
+    h.write_bytes(TXDR, &[1]);
+    h.write_bytes(TXDR, &[2]);
+    h.write(CR1, CR1_SPE | CR1_CSTART);
+    h.run(64);
+    assert_ne!(h.sr() & SR_EOT, 0);
+    h.read_n(RXDR, 2);
+    h.write(IFCR, SR_EOT | SR_TXTF);
+    assert_eq!(h.spi.dma_requesting(), (false, false));
+    // A new session after re-enabling asks again.
+    h.write(CR1, 0);
+    h.write(CR1, CR1_SPE);
+    assert_eq!(h.spi.dma_requesting(), (false, true));
+}
+
+#[test]
 fn the_interrupt_follows_ier() {
     let (h, _echo) = with_echo(8);
     h.master(1);
