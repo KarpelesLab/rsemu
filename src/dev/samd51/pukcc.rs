@@ -71,10 +71,10 @@
 //! | --- | --- |
 //! | SelfTest | version `0x04070100`, check numbers `0x6E70DDD2`/`0x25C8D64F`, step 3; clears the Crypto RAM |
 //! | ClearFlags, Swap, Fill, FastCopy, CondCopy, Comp | as §43.3.4 |
-//! | Smult, Fmult, Square | `[Z] ± (product + CarryOperand)` with every carry option, `CarryOut` and `Zero`; with a reduction option the result is reduced exactly modulo N into X (Fmult, Square) or R (Smult) |
+//! | Smult, Fmult, Square | `[Z] ± (product + CarryOperand)` with every carry option, `CarryOut` and `Zero`; with a reduction option the result is reduced exactly modulo N into X |
 //! | Div, GCD | quotient and remainder; GCD into Z with the inverse of X modulo Y into A when it exists |
 //! | RedMod | setup writes the model's own `Cns` (below); reduction and normalisation are exact |
-//! | ExpMod | `X^Exp mod N` into X; the window and blinding options change nothing a caller sees |
+//! | ExpMod | `X^Exp mod N` into X; the exponent follows its zero spill word and is unmasked with `u1Blinding` (§43.3.5.2.4) |
 //! | ZpEccAddFast, ZpEccAddSubFast, ZpEccDblFast, ZpEccMulFast | over y² = x³ + ax + b mod p, for any p and a |
 //! | ZpEcConvProjToAffine, ZpEcConvAffineToProjective, ZpEcRandomiseCoordinate, ZpEcPointIsOnCurve | randomising multiplies by the given λ: (λ²X, λ³Y, λZ) |
 //! | ZpEcDsaGenerateFast, ZpEcDsaVerifyFast, ZpEcDsaQuickVerify | FIPS 186 ECDSA with the caller's hash and k |
@@ -880,6 +880,8 @@ impl Call<'_, '_> {
         Ok(Some((nb, nlen, n)))
     }
 
+    /// Smult: with a reduction the result goes to X and R is left holding
+    /// the unreduced value (§43.3.4.7.4, notes 2 and 3).
     fn smult(&mut self) -> core::result::Result<u16, Fail> {
         let (x, rlen_raw, z, r) = (self.u16_at(6), self.u16_at(8), self.u16_at(10), self.u16_at(12));
         let xlen = Self::length(self.u16_at(14), 4)?;
@@ -887,9 +889,9 @@ impl Call<'_, '_> {
         let mul = N::from_u64(u64::from(self.u32_at(16)));
         let product = self.get(x, xlen)?.mul(&mul);
         let value = self.accumulate(&product, Some(z), rlen)?;
-        match self.reduction(0, 4)? {
-            Some((_, nlen, n)) => self.put(r, nlen + 4, &value.rem(&n))?,
-            None => self.put(r, rlen, &value)?,
+        self.put(r, rlen, &value)?;
+        if let Some((_, nlen, n)) = self.reduction(0, 4)? {
+            self.put(x, nlen + 4, &value.rem(&n))?;
         }
         Ok(OK)
     }
@@ -991,6 +993,24 @@ impl Call<'_, '_> {
         Ok(OK)
     }
 
+    /// The exponent area at `at`, `len` bytes, unmasked with `u1Blinding`:
+    /// an 8-bit mask over every byte, the spill word included (§43.3.5.2.4,
+    /// note 5). The area starts with that spill word, the exponent itself
+    /// following it (note 2).
+    fn exponent(&mut self, at: u32, len: usize) -> core::result::Result<Vec<u8>, Fail> {
+        if !at.is_multiple_of(4) {
+            return Err(BAD_ALIGNMENT);
+        }
+        let mut e = vec![0u8; len];
+        if !self.read_at(at, &mut e) {
+            return Err(NOT_IN_CRAM);
+        }
+        let mut mask = [0u8; 1];
+        self.read_at(self.block + 16 + 16, &mut mask);
+        e.iter_mut().for_each(|b| *b ^= mask[0]);
+        Ok(e)
+    }
+
     fn expmod(&mut self) -> core::result::Result<u16, Fail> {
         let (x, nb) = (self.u16_at(0), self.u16_at(2));
         let exp_at = self.u32_at(8);
@@ -1003,11 +1023,8 @@ impl Call<'_, '_> {
         if n.is_zero() {
             return Err(MALFORMED_MODULUS);
         }
-        let mut e = vec![0u8; elen];
-        if !self.read_at(exp_at, &mut e) {
-            return Err(NOT_IN_CRAM);
-        }
-        let v = self.get(x, nlen + 4)?.powmod(&N::from_le(&e), &n);
+        let e = self.exponent(exp_at, elen + 4)?;
+        let v = self.get(x, nlen + 4)?.powmod(&N::from_le(&e[4..]), &n);
         self.put(x, nlen + 4, &v)?;
         Ok(OK)
     }

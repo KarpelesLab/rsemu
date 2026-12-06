@@ -336,15 +336,25 @@ fn redmod_and_expmod() {
     let modulus = "01ffffffffffffffffffffff";
     cram_poke(&p, n, &le(modulus, 16));
     cram_poke(&p, x, &le("03", 16 + 12));
-    cram_poke(&p, e, &le("01fffffffffffffffffffffe", 16));
-    let expmod = [
-        fields(&[nu1(x), nu1(n), nu1(cns), 0]),
-        e.to_le_bytes().to_vec(),
-        fields(&[12, 12, 0, 0]),
-    ]
-    .concat();
-    assert_eq!(call(&p, "ExpMod", 0x04, 0, &expmod), 0);
+    // The exponent behind its zero spill word (§43.3.5.2.4, note 2).
+    let exponent = [alloc::vec![0; 4], le("01fffffffffffffffffffffe", 12)].concat();
+    cram_poke(&p, e, &exponent);
+    let expmod = |blinding: u16| {
+        [
+            fields(&[nu1(x), nu1(n), nu1(cns), 0]),
+            e.to_le_bytes().to_vec(),
+            fields(&[12, 12, blinding, 0]),
+        ]
+        .concat()
+    };
+    assert_eq!(call(&p, "ExpMod", 0x06, 0, &expmod(0)), 0);
     assert_eq!(cram_peek(&p, x, 16), le("01", 16));
+    // 3^5 = 243, with the exponent masked by 0x5a, spill word and all.
+    cram_poke(&p, x, &le("03", 16 + 12));
+    let masked: Vec<u8> = [alloc::vec![0; 4], le("05", 12)].concat().iter().map(|b| b ^ 0x5a).collect();
+    cram_poke(&p, e, &masked);
+    assert_eq!(call(&p, "ExpMod", 0x06, 0, &expmod(0x5a)), 0);
+    assert_eq!(cram_peek(&p, x, 16), le("f3", 16));
     // RedMod: reduce 2^100 into R, and the setup writes something.
     cram_poke(&p, x, &le("10000000000000000000000000", 32));
     let redmod = fields(&[nu1(n), nu1(cns), 12, nu1(r), 0, 0, nu1(x)]);
@@ -354,6 +364,12 @@ fn redmod_and_expmod() {
     assert_eq!(call(&p, "RedMod", 0x0100, 0, &redmod), 0);
     assert_ne!(cram_peek(&p, cns, 24), [0; 24]);
     assert_eq!(call(&p, "RedMod", 0x0000, 0, &redmod), 0xc003);
+    // Smult with a reduction leaves its result in X: 4·2^88 mod (2^89 − 1)
+    // = 2.
+    cram_poke(&p, x, &le("010000000000000000000000", 16));
+    let smult = [fields(&[nu1(n), nu1(cns), 12, nu1(x), 32, nu1(r), nu1(r), 12]), 4u32.to_le_bytes().to_vec()].concat();
+    assert_eq!(call(&p, "Smult", 1 | (0x09 << 2) | 0x0200, 0, &smult), 0);
+    assert_eq!(cram_peek(&p, x, 16), le("02", 16));
 }
 
 #[test]
