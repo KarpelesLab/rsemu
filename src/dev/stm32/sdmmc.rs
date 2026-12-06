@@ -1241,7 +1241,16 @@ impl Shared {
             return;
         }
         let Some(card) = card else {
-            regs.sta |= STA_CTIMEOUT;
+            // An empty socket answers nothing — but a command that expects no
+            // answer still goes out on CMD and the CPSM reports it sent
+            // ("CMDSENT: Command sent (no response required)"): it waits for
+            // no card, so it cannot time out on one. A driver's CMD0 to an
+            // empty slot completes; the CMD8 after it is what times out.
+            regs.sta |= if Shape::of(waitresp) == Shape::None {
+                STA_CMDSENT
+            } else {
+                STA_CTIMEOUT
+            };
             return;
         };
 

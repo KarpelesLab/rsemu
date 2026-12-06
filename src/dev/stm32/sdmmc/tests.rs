@@ -263,6 +263,18 @@ fn a_command_into_an_empty_socket_times_out() {
 }
 
 #[test]
+fn a_command_wanting_no_response_is_sent_into_an_empty_socket() {
+    // CMD0 waits for nothing, so it completes whether or not a card is
+    // there: CMDSENT, not a timeout. A driver probing an empty slot learns
+    // so from the CMD8 that follows.
+    let rig = rig_with(None);
+    power_on(&rig.dev);
+    let sta = command(&rig.dev, 0, 0, WAITRESP_NONE);
+    assert_ne!(sta & STA_CMDSENT, 0);
+    assert_eq!(sta & STA_CTIMEOUT, 0);
+}
+
+#[test]
 fn cutting_the_power_resets_the_card() {
     // What this register is for: a driver that cannot get a card to answer
     // power-cycles it and starts the identification sequence again.
