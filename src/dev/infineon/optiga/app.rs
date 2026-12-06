@@ -1796,6 +1796,18 @@ impl App {
             return Err(err::INVALID_LENGTH);
         }
         let id = u16::from_be_bytes([data[0], data[1]]);
+        if decrypt && mode::is_hmac(mode) {
+            // DecryptSym note 4: "In case of verification failure, at any
+            // execution state of the command, the auto(X) state for the
+            // respective data object gets cleared." The host library's
+            // `optiga_crypt_clear_auto_state` relies on exactly that: it
+            // sends a verification that cannot succeed and ignores the answer.
+            let r = self.verify_hmac(id, mode, &data[2..], ctx);
+            if r.is_err() {
+                self.auto.retain(|a| *a != id);
+            }
+            return r;
+        }
         let t = tlvs(&data[2..])?;
         let Some(&(tag, msg)) = t.first() else {
             return Err(err::INVALID_LENGTH);
@@ -1807,9 +1819,6 @@ impl App {
         // Notes 2: the protection the presentation layer must have applied.
         if ctx.presence && ((!decrypt && !ctx.cmd) || (decrypt && !ctx.resp)) {
             return Err(err::ACCESS);
-        }
-        if decrypt && mode::is_hmac(mode) {
-            return self.verify_hmac(id, mode, y, msg, find(&t, 0x43), ctx);
         }
         if decrypt && !matches!(mode, mode::ECB | mode::CBC) {
             // Note 33: of the MAC modes only HMAC decrypts (verifies).
@@ -1913,45 +1922,59 @@ impl App {
         Ok(out)
     }
 
-    /// `DecryptSym` in an HMAC mode: authorization (note 40). The data is a
-    /// session OID holding (optional data ‖ random) from `GetRandom`, then
-    /// whatever else the MAC covers; the key is an AUTOREF object. A match
-    /// achieves `Auto(X)`; anything else clears it. With no verification value
-    /// at all it is the host library's "clear auto state".
-    fn verify_hmac(
-        &mut self,
-        id: u16,
-        mode: u8,
-        y: u8,
-        msg: &[u8],
-        expected: Option<&[u8]>,
-        ctx: Ctx,
-    ) -> R<Vec<u8>> {
+    /// `DecryptSym` in an HMAC mode: authorization (notes 4 and 40). The
+    /// data is a session OID, then the input data the MAC covers:
+    /// "(optional data ‖ random) stored in the respective session ‖ arbitrary
+    /// data". The MAC is over that input data alone, the stored auth code
+    /// included once: `optiga_crypt_hmac_verify` in Infineon's MIT host
+    /// library (`include/optiga_crypt.h`) documents `input_data` as that
+    /// concatenation, the host's MAC is over it, and SRM Figure 47 has
+    /// "Calculate Auth code/MAC (UserSecret, Input data)". The key is an AUTOREF object. A match
+    /// achieves `Auto(X)`; the caller clears it on any error. With no
+    /// verification value at all it is the host library's "clear auto
+    /// state", which only clears.
+    fn verify_hmac(&mut self, id: u16, mode: u8, data: &[u8], ctx: Ctx) -> R<Vec<u8>> {
+        let t = tlvs(data)?;
+        let Some(&(y, msg)) = t.first() else {
+            return Err(err::INVALID_LENGTH);
+        };
+        if y > 0x03 {
+            return Err(err::INVALID_DATA);
+        }
+        // Notes 2: the response must be protected if the connection is.
+        if ctx.presence && !ctx.resp {
+            return Err(err::ACCESS);
+        }
+        // Note 40: only start and final is applicable.
         if y != 1 {
             return Err(err::SEQUENCE);
         }
+        // Note 36: the data is never empty; it holds the session OID at least.
         if msg.len() < 2 {
             return Err(err::INVALID_LENGTH);
         }
         let s = session_index(u16::from_be_bytes([msg[0], msg[1]])).ok_or(err::INVALID_OID)?;
-        let Some(expected) = expected else {
+        let Some(expected) = find(&t, 0x43) else {
             self.auto.retain(|a| *a != id);
             return Ok(Vec::new());
         };
-        // "The random expires once used or by any verification failure."
-        let challenge = match core::mem::take(&mut self.sessions[s]) {
-            Sess::Random(r) => r,
-            _ => {
-                self.auto.retain(|a| *a != id);
-                return Err(err::AUTHORIZATION);
-            }
+        // Note 40: "The random expires once used or by any verification
+        // failure."
+        // A session holding something else (a key pair, a shared secret)
+        // is not a challenge, and refusing must not destroy it.
+        if !matches!(self.sessions[s], Sess::Random(_)) {
+            return Err(err::AUTHORIZATION);
+        }
+        let Sess::Random(challenge) = core::mem::take(&mut self.sessions[s]) else {
+            unreachable!("checked just above");
         };
+        let input = &msg[2..];
+        if !input.starts_with(&challenge) {
+            return Err(err::AUTHORIZATION);
+        }
         let (key, _) = self.secret(id, dtype::AUTOREF, ctx)?;
-        let mut m = challenge;
-        m.extend_from_slice(&msg[2..]);
-        let mac = hmac(mode, &key, &m)?;
+        let mac = hmac(mode, &key, input)?;
         if mac != expected {
-            self.auto.retain(|a| *a != id);
             return Err(err::AUTHORIZATION);
         }
         if !self.auto.contains(&id) {

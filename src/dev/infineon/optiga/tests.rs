@@ -1045,66 +1045,235 @@ fn calc_hash_runs_sequences_and_hashes_data_objects() {
     assert_eq!(out, tlv(0x01, Sha256::digest(b"abc").as_ref()));
 }
 
-#[test]
-fn hmac_authorization_achieves_an_auto_state() {
-    // F1D5 is an AUTOREF secret; F1D6 is readable only under Auto(F1D5).
-    let secret = "00112233445566778899aabbccddeeff";
-    let (_dev, bus) = build(
+/// A part with an AUTOREF secret in F1D5 and F1D6 readable and writable only
+/// under Auto(F1D5).
+fn auto_part() -> (Optiga, Arc<I2cBus>) {
+    build(
         Props::new()
-            .with("objects", map(&[("f1d5", secret), ("f1d6", "5ec2e7")]))
+            .with(
+                "objects",
+                map(&[
+                    ("f1d5", "00112233445566778899aabbccddeeff"),
+                    ("f1d6", "5ec2e7"),
+                ]),
+            )
             .with(
                 "metadata",
-                map(&[("f1d5", "2006d30100e80131"), ("f1d6", "2005d10323f1d5")]),
+                map(&[
+                    ("f1d5", "2006d30100e80131"),
+                    ("f1d6", "200ad10323f1d5d00323f1d5"),
+                ]),
             ),
-    );
+    )
+}
+
+fn auto_key() -> Vec<u8> {
+    (0..16).map(|i| (i as u8) * 0x11).collect()
+}
+
+/// `GetRandom` of `n` bytes into session E100 with `optional` prepended
+/// (`optiga_crypt_generate_auth_code`); returns the auth code the session
+/// now holds, optional data ‖ random.
+fn auth_code(h: &mut Host<'_>, optional: &[u8], n: u16) -> Vec<u8> {
+    let mut g = n.to_be_bytes().to_vec();
+    g.extend_from_slice(&[0xe1, 0x00]);
+    g.extend_from_slice(&tlv(0x41, optional));
+    let (sta, random) = h.apdu(0x8c, 0x00, &g);
+    assert_eq!(sta, 0);
+    let mut code = optional.to_vec();
+    code.extend_from_slice(&random);
+    code
+}
+
+/// `DecryptSym` HMAC-SHA256 verify against F1D5, as `optiga_cmd.c` builds
+/// it: tag 0x01 = session OID ‖ input data, tag 0x43 = the host's MAC.
+fn hmac_verify(input: &[u8], mac: &[u8]) -> Vec<u8> {
+    let mut d = vec![0xf1, 0xd5];
+    let mut body = vec![0xe1, 0x00];
+    body.extend_from_slice(input);
+    d.extend_from_slice(&tlv(0x01, &body));
+    d.extend_from_slice(&tlv(0x43, mac));
+    d
+}
+
+#[test]
+fn hmac_authorization_achieves_an_auto_state() {
+    let (_dev, bus) = auto_part();
     let mut h = Host::new(&bus);
     h.open_application();
     assert_eq!(h.apdu(0x81, 0x00, &[0xf1, 0xd6]).0, 0xff, "not yet");
+    assert_eq!(last_error(&mut h), err::ACCESS);
 
-    // GetRandom into session E100 with prepended data (the challenge).
-    let mut g = vec![0x00, 0x20, 0xe1, 0x00];
-    g.extend_from_slice(&tlv(0x41, b"pre"));
-    let (sta, random) = h.apdu(0x8c, 0x00, &g);
-    assert_eq!(sta, 0);
-    let key: Vec<u8> = (0..16).map(|i| (i as u8) * 0x11).collect();
-    let mut msg = b"pre".to_vec();
-    msg.extend_from_slice(&random);
-    msg.extend_from_slice(b"user");
-    let mac = Hmac::<Sha256>::mac(&key, &msg);
-
-    // DecryptSym, HMAC-SHA256, start&final: session OID ‖ arbitrary data,
-    // and the verification value.
-    let mut dsym = vec![0xf1, 0xd5];
-    let mut body = vec![0xe1, 0x00];
-    body.extend_from_slice(b"user");
-    dsym.extend_from_slice(&tlv(0x01, &body));
-    let mut wrong = dsym.clone();
-    dsym.extend_from_slice(&tlv(0x43, mac.as_ref()));
-    // A wrong MAC first: refused, and the challenge is spent.
-    wrong.extend_from_slice(&tlv(0x43, &[0u8; 32]));
-    assert_eq!(h.apdu(0x95, 0x20, &wrong).0, 0xff);
-    assert_eq!(last_error(&mut h), err::AUTHORIZATION);
-    assert_eq!(h.apdu(0x95, 0x20, &dsym).0, 0xff, "the random expired");
-
-    // A fresh challenge and the right MAC.
-    let (_, random) = h.apdu(0x8c, 0x00, &g);
-    let mut msg = b"pre".to_vec();
-    msg.extend_from_slice(&random);
-    msg.extend_from_slice(b"user");
-    let mac = Hmac::<Sha256>::mac(&key, &msg);
-    let mut dsym = vec![0xf1, 0xd5];
-    dsym.extend_from_slice(&tlv(0x01, &body));
-    dsym.extend_from_slice(&tlv(0x43, mac.as_ref()));
-    assert_eq!(h.apdu(0x95, 0x20, &dsym).0, 0x00);
+    // Input data = optional data ‖ random ‖ arbitrary data, MACed as is.
+    let mut input = auth_code(&mut h, b"pre", 0x20);
+    input.extend_from_slice(b"user");
+    let mac = Hmac::<Sha256>::mac(&auto_key(), &input);
+    assert_eq!(
+        h.apdu(0x95, 0x20, &hmac_verify(&input, mac.as_ref())).0,
+        0x00
+    );
     let (sta, out) = h.apdu(0x81, 0x00, &[0xf1, 0xd6]);
     assert_eq!(sta, 0);
     assert_eq!(out, [0x5e, 0xc2, 0xe7]);
+    // The random is spent: the same verification again is refused, and the
+    // failure takes the Auto state away (DecryptSym note 4).
+    assert_eq!(
+        h.apdu(0x95, 0x20, &hmac_verify(&input, mac.as_ref())).0,
+        0xff
+    );
+    assert_eq!(last_error(&mut h), err::AUTHORIZATION);
+    assert_eq!(h.apdu(0x81, 0x00, &[0xf1, 0xd6]).0, 0xff);
+}
 
-    // Clearing the auto state (no verification value) takes it away again.
+#[test]
+fn hmac_authorization_as_a_production_host_sends_it() {
+    // Issue #155's wire trace: a 16-byte random, no optional data, no
+    // arbitrary data; the MAC is HMAC-SHA256(secret, R), not over R ‖ R.
+    let (_dev, bus) = auto_part();
+    let mut h = Host::new(&bus);
+    h.open_application();
+    let r = auth_code(&mut h, &[], 0x10);
+    let mac = Hmac::<Sha256>::mac(&auto_key(), &r);
+    let d = hmac_verify(&r, mac.as_ref());
+    assert_eq!(d.len(), 0x3a, "the trace's InLen");
+    assert_eq!(h.apdu(0x95, 0x20, &d).0, 0x00);
+    assert_eq!(h.apdu(0x81, 0x00, &[0xf1, 0xd6]).1, [0x5e, 0xc2, 0xe7]);
+}
+
+#[test]
+fn hmac_authorization_refuses_a_wrong_mac_or_a_missing_challenge() {
+    let (_dev, bus) = auto_part();
+    let mut h = Host::new(&bus);
+    h.open_application();
+    let key = auto_key();
+
+    // A wrong MAC: refused, and the challenge is spent.
+    let input = auth_code(&mut h, b"pre", 0x20);
+    let mac = Hmac::<Sha256>::mac(&key, &input);
+    assert_eq!(h.apdu(0x95, 0x20, &hmac_verify(&input, &[0u8; 32])).0, 0xff);
+    assert_eq!(last_error(&mut h), err::AUTHORIZATION);
+    assert_eq!(
+        h.apdu(0x95, 0x20, &hmac_verify(&input, mac.as_ref())).0,
+        0xff,
+        "the random expired"
+    );
+    assert_eq!(last_error(&mut h), err::AUTHORIZATION);
+
+    // The right key over input that does not begin with the auth code (the
+    // auth code MACed in front of it, as the old model read it) is refused.
+    let code = auth_code(&mut h, b"pre", 0x20);
+    let input = b"user".to_vec();
+    let mut both = code.clone();
+    both.extend_from_slice(&input);
+    let mac = Hmac::<Sha256>::mac(&key, &both);
+    assert_eq!(
+        h.apdu(0x95, 0x20, &hmac_verify(&input, mac.as_ref())).0,
+        0xff
+    );
+    assert_eq!(last_error(&mut h), err::AUTHORIZATION);
+
+    // A MAC under another key over the right input.
+    let input = auth_code(&mut h, &[], 0x10);
+    let mac = Hmac::<Sha256>::mac(&[0u8; 16], &input);
+    assert_eq!(
+        h.apdu(0x95, 0x20, &hmac_verify(&input, mac.as_ref())).0,
+        0xff
+    );
+    assert_eq!(last_error(&mut h), err::AUTHORIZATION);
+    assert_eq!(
+        h.apdu(0x81, 0x00, &[0xf1, 0xd6]).0,
+        0xff,
+        "never authorized"
+    );
+
+    // A session holding a key pair is no challenge, and the refusal leaves
+    // the key where it was.
+    let mut keygen = tlv(0x01, &[0xe1, 0x00]);
+    keygen.extend_from_slice(&tlv(0x02, &[0x10]));
+    assert_eq!(h.apdu(0xb8, 0x03, &keygen).0, 0);
+    assert_eq!(h.apdu(0x95, 0x20, &hmac_verify(b"", &[0u8; 32])).0, 0xff);
+    assert_eq!(last_error(&mut h), err::AUTHORIZATION);
+    let mut s = tlv(0x01, &[0x5a; 32]);
+    s.extend_from_slice(&tlv(0x03, &[0xe1, 0x00]));
+    assert_eq!(h.apdu(0xb1, 0x11, &s).0, 0, "the session key survived");
+}
+
+#[test]
+fn the_auto_state_gates_its_access_conditions_and_clears() {
+    let (_dev, bus) = auto_part();
+    let mut h = Host::new(&bus);
+    h.open_application();
+    let write = [0xf1, 0xd6, 0x00, 0x00, 0xab];
+    assert_eq!(h.apdu(0x82, 0x00, &write).0, 0xff, "CHA = Auto(F1D5)");
+    assert_eq!(last_error(&mut h), err::ACCESS);
+
+    let authorize = |h: &mut Host<'_>| {
+        let input = auth_code(h, &[], 0x10);
+        let mac = Hmac::<Sha256>::mac(&auto_key(), &input);
+        assert_eq!(
+            h.apdu(0x95, 0x20, &hmac_verify(&input, mac.as_ref())).0,
+            0x00
+        );
+    };
+    authorize(&mut h);
+    assert_eq!(h.apdu(0x82, 0x00, &write).0, 0x00);
+    assert_eq!(h.apdu(0x81, 0x00, &[0xf1, 0xd6]).1, [0xab, 0xc2, 0xe7]);
+
+    // `optiga_crypt_clear_auto_state`: the session OID and no verification
+    // value.
     let mut clear = vec![0xf1, 0xd5];
     clear.extend_from_slice(&tlv(0x01, &[0xe1, 0x00]));
     assert_eq!(h.apdu(0x95, 0x20, &clear).0, 0x00);
     assert_eq!(h.apdu(0x81, 0x00, &[0xf1, 0xd6]).0, 0xff);
+    assert_eq!(h.apdu(0x82, 0x00, &write).0, 0xff);
+
+    // Issue #155's second trace, empty tags and no session: an empty input
+    // is malformed (note 36), and any failure clears the Auto state (note 4).
+    authorize(&mut h);
+    let mut empty = vec![0xf1, 0xd5];
+    empty.extend_from_slice(&tlv(0x01, &[]));
+    empty.extend_from_slice(&tlv(0x43, &[]));
+    assert_eq!(h.apdu(0x95, 0x20, &empty).0, 0xff);
+    assert_eq!(last_error(&mut h), err::INVALID_LENGTH);
+    assert_eq!(h.apdu(0x81, 0x00, &[0xf1, 0xd6]).0, 0xff);
+
+    // A failure against another reference leaves this one's state alone.
+    authorize(&mut h);
+    let mut other = vec![0xf1, 0xd7];
+    other.extend_from_slice(&tlv(0x01, &[0xe1, 0x00]));
+    other.extend_from_slice(&tlv(0x43, &[0u8; 32]));
+    assert_eq!(h.apdu(0x95, 0x20, &other).0, 0xff);
+    assert_eq!(h.apdu(0x81, 0x00, &[0xf1, 0xd6]).0, 0x00);
+}
+
+#[test]
+fn an_auto_state_round_trips_through_a_snapshot() {
+    let (dev, bus) = auto_part();
+    let mut h = Host::new(&bus);
+    h.open_application();
+    let input = auth_code(&mut h, &[], 0x10);
+    let mac = Hmac::<Sha256>::mac(&auto_key(), &input);
+    assert_eq!(
+        h.apdu(0x95, 0x20, &hmac_verify(&input, mac.as_ref())).0,
+        0x00
+    );
+    // And a challenge still pending alongside it.
+    let pending = auth_code(&mut h, b"x", 0x10);
+
+    let bytes = save(&dev);
+    let (other, bus2) = auto_part();
+    restore(&other, &bytes);
+    assert_eq!(save(&other), bytes, "an identical chunk");
+
+    let mut h2 = Host::new(&bus2);
+    h2.tx_seq = h.tx_seq;
+    h2.rx_seq = h.rx_seq;
+    assert_eq!(h2.apdu(0x81, 0x00, &[0xf1, 0xd6]).1, [0x5e, 0xc2, 0xe7]);
+    let mac = Hmac::<Sha256>::mac(&auto_key(), &pending);
+    assert_eq!(
+        h2.apdu(0x95, 0x20, &hmac_verify(&pending, mac.as_ref())).0,
+        0x00
+    );
 }
 
 #[test]
