@@ -1557,6 +1557,28 @@ pub static CLASS: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(FlashH7::new(props)?)),
 };
 
+/// The upgrade steps for `st.flash-h7` snapshots.
+///
+/// v1 -> v2: `BOOT4_CUR` and `BOOT4_PRG` follow `BOOT_PRG`. A v1 chunk came
+/// from a single-core part, where nothing reads them, so they take the
+/// factory value a fresh part holds.
+///
+/// # Errors
+///
+/// If a step for this class is already registered.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 1, |r, out| {
+        let array = r.read_bytes()?;
+        out.write_bytes(array)?;
+        // ACR, OPTCR, OPTSR_CUR/PRG, BOOT_CUR/PRG.
+        out.extend_from_slice(r.take(6 * 4)?);
+        out.write_u32(BOOT4_FACTORY)?;
+        out.write_u32(BOOT4_FACTORY)?;
+        out.extend_from_slice(r.take(r.remaining())?);
+        Ok(())
+    })
+}
+
 /// Add [`CLASS`] to a registry.
 ///
 /// # Errors
@@ -1911,5 +1933,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(f.peek(OPTSR_CUR) & OPTSR_BCM4, 0);
+    }
+
+    /// `dev`'s snapshot chunk body, as this build writes it.
+    fn mig_body(dev: &dyn Device) -> Vec<u8> {
+        let mut shape = MachineShape::new();
+        shape.add_device("d", dev.class().name).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("d", dev.class().name, dev.class().version).unwrap();
+            dev.save(&mut chunk).unwrap();
+        }
+        let bytes = w.to_vec().unwrap();
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load(
+                "d",
+                dev.class().name,
+                dev.class().version,
+                &Migrations::new(),
+            )
+            .unwrap();
+        let mut r = chunk.reader();
+        r.take(r.remaining()).unwrap().to_vec()
+    }
+
+    /// `body` as a chunk of `version`, loaded into `into` through the shipped
+    /// migration table — the route `Machine::load` takes.
+    fn mig_load(into: &dyn Device, version: u32, body: &[u8]) {
+        let mut shape = MachineShape::new();
+        shape.add_device("d", into.class().name).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("d", into.class().name, version).unwrap();
+            chunk.write_all(body).unwrap();
+        }
+        let bytes = w.to_vec().unwrap();
+        let table = crate::machine::default_migrations().unwrap();
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("d", into.class().name, into.class().version, &table)
+            .unwrap();
+        into.load(&mut chunk.reader()).unwrap();
+    }
+
+    #[test]
+    fn a_v1_snapshot_of_a_single_core_part_loads() {
+        let saved = flash();
+        unlock(&saved, 0);
+        saved.poke(CR, CR_PG | (0b11 << 4));
+        program_word(&saved, 0x40, 0x1234_5678);
+        tick(&saved, 8);
+        let v2 = mig_body(&saved);
+        // v1: the same, without BOOT4_CUR/PRG after the six option words.
+        let at = 8 + saved.contents().len() + 6 * 4;
+        let mut v1 = v2[..at].to_vec();
+        v1.extend_from_slice(&v2[at + 8..]);
+        let restored = flash();
+        mig_load(&restored, 1, &v1);
+        let held = saved.shared.state.lock().clone();
+        assert_eq!(held, *restored.shared.state.lock());
+        assert_eq!(restored.contents(), saved.contents());
+        assert_eq!(mig_body(&restored), v2, "and it saves as v2");
     }
 }

@@ -4441,6 +4441,29 @@ pub static CLASS: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(Rcc::new(props)?)),
 };
 
+/// The upgrade steps for `st.rcc` snapshots.
+///
+/// v3 -> v4: the register file grew from ninety-eight words to a hundred and
+/// twenty for the dual-core H7's `RCC_C2_` bank. A v3 chunk had no such
+/// bank, so the new words are zero — their reset value on every layout —
+/// and everything else is carried byte for byte.
+///
+/// # Errors
+///
+/// If a step for this class is already registered.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 3, |r, out| {
+        const V3_WORDS: usize = 0x62;
+        out.extend_from_slice(r.take(V3_WORDS * 4)?);
+        for _ in V3_WORDS..WORDS {
+            out.write_u32(0)?;
+        }
+        let rest = r.take(r.remaining())?;
+        out.extend_from_slice(rest);
+        Ok(())
+    })
+}
+
 /// Add [`CLASS`] to a registry.
 ///
 /// # Errors

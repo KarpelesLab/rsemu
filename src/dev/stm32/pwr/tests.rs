@@ -1583,3 +1583,63 @@ fn smps_is_the_h7s_alone() {
         .with("smps", Value::from(true));
     assert!(Pwr::new(&props).is_ok());
 }
+
+/// `dev`'s snapshot chunk body, as this build writes it.
+fn mig_body(dev: &dyn Device) -> Vec<u8> {
+    let mut shape = MachineShape::new();
+    shape.add_device("d", dev.class().name).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("d", dev.class().name, dev.class().version).unwrap();
+        dev.save(&mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load(
+            "d",
+            dev.class().name,
+            dev.class().version,
+            &Migrations::new(),
+        )
+        .unwrap();
+    let mut r = chunk.reader();
+    r.take(r.remaining()).unwrap().to_vec()
+}
+
+/// `body` as a chunk of `version`, loaded into `into` through the shipped
+/// migration table — the route `Machine::load` takes.
+fn mig_load(into: &dyn Device, version: u32, body: &[u8]) {
+    let mut shape = MachineShape::new();
+    shape.add_device("d", into.class().name).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("d", into.class().name, version).unwrap();
+        chunk.write_all(body).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let table = crate::machine::default_migrations().unwrap();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("d", into.class().name, into.class().version, &table)
+        .unwrap();
+    into.load(&mut chunk.reader()).unwrap();
+}
+
+#[test]
+fn a_v3_snapshot_of_a_single_core_board_loads() {
+    for variant in [Variant::F4, Variant::H7, Variant::WB] {
+        let saved = pwr(variant);
+        if variant == Variant::H7 {
+            poke(&saved, H7_CR3, 0x2);
+        }
+        let v4 = mig_body(&saved);
+        // v3 had no lock byte at the end.
+        let v3 = &v4[..v4.len() - 1];
+        let restored = pwr(variant);
+        mig_load(&restored, 3, v3);
+        let held = *saved.regs.state.lock();
+        assert_eq!(held, *restored.regs.state.lock());
+        assert_eq!(mig_body(&restored), v4, "and it saves as v4");
+    }
+}

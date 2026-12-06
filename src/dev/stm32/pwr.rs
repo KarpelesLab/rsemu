@@ -2152,6 +2152,21 @@ pub static CLASS: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(Pwr::new(props)?)),
 };
 
+/// The upgrade steps for `st.pwr` snapshots.
+///
+/// v3 -> v4: the SMPS H7's supply-configuration lock was appended. No v3
+/// chunk came from a part with one, so it is `false`.
+///
+/// # Errors
+///
+/// If a step for this class is already registered.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 3, |r, out| {
+        out.extend_from_slice(r.take(r.remaining())?);
+        out.write_bool(false)
+    })
+}
+
 /// Add [`CLASS`] to a registry.
 ///
 /// # Errors

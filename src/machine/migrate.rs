@@ -145,6 +145,12 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::dev::amiga::akiko::migrations(&mut migrations)?;
     #[cfg(feature = "dev-st25dv")]
     crate::dev::st25dv::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-stm32-rcc")]
+    crate::dev::stm32::rcc::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-stm32-pwr")]
+    crate::dev::stm32::pwr::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-stm32-flash-h7")]
+    crate::dev::stm32::flash_h7::migrations(&mut migrations)?;
     Ok(migrations)
 }
 
@@ -188,6 +194,12 @@ mod tests {
         crate::dev::snes::scpu::CLASS_NAME,
         #[cfg(feature = "dev-st25dv")]
         "st.st25dv",
+        #[cfg(feature = "dev-stm32-rcc")]
+        "st.rcc",
+        #[cfg(feature = "dev-stm32-pwr")]
+        "st.pwr",
+        #[cfg(feature = "dev-stm32-flash-h7")]
+        "st.flash-h7",
     ];
 
     #[test]
