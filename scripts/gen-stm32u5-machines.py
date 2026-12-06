@@ -405,7 +405,10 @@ def body(name, p):
     if tz:
         w("  # Not TrustZone-aware: GTZC1's TZSC says whether its IDMA's accesses")
         w("  # are Secure and privileged (SECCFGR3/PRIVCFGR3 bit 17).")
-    w("  object sdmmc1 \"stm32.sdmmc\" { space = mem, variant = \"u5\", slot = sd-slot }")
+    w("  # `clock` is its 48 MHz kernel clock (ICLK, RCC_CCIPR2.SDMMCSEL = 0, RM0456")
+    w("  # §11.8): a polled card-to-host transfer crosses DAT at `SDMMC_CK`, that")
+    w("  # clock / (2 x CLKDIV).")
+    w("  object sdmmc1 \"stm32.sdmmc\" { clock = hse * 3, space = mem, variant = \"u5\", slot = sd-slot }")
     if tz:
         w("")
         w("  # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each")

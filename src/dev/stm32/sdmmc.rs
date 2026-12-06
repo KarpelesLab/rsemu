@@ -82,7 +82,37 @@
 //!
 //! # Time
 //!
-//! **Deliberately zero**, and this is the decision most worth arguing.
+//! **A polled card-to-host transfer is paced by `SDMMC_CK`** when the board
+//! gives the block a `clock` (its kernel clock, `SDMMC_KER_CK`); everything
+//! else below is zero time, as it always was.
+//!
+//! RM0433 §55.5.3 (RM0432 §54.5.3, RM0456 §31.5.3) has the DPSM move data
+//! off DAT into the FIFO at the card clock, and `DCNTR` (§55.10.10) count
+//! down as it does, `DATAEND` setting when it reaches zero; `DBCKEND` sets
+//! once a block's CRC has been checked (§55.10.11). So on a clocked block a
+//! card-to-host transfer started without `IDMAEN` lands each word in the FIFO
+//! `32 / width` bit periods after the one before it (half that with
+//! `CLKCR.DDR`), a start bit ahead of each block's first; a bit period is
+//! `2 × CLKDIV` ticks of the kernel clock, or one with `CLKDIV = 0`
+//! (§55.10.2). `DCNTR` follows the words as they land. The last block's CRC16 and end
+//! bit cross seventeen bit periods after its last word, and `DATAEND` then
+//! sets once the FIFO is empty: RM0432 Table 400 (the same table is in
+//! RM0433 and RM0456) has it "set at the end of the complete data transfer
+//! when the CRC is OK and all data has been read (DATACOUNT = 0 and FIFO is
+//! empty)", and `DBCKEND` on a receive only ahead of a read wait, which is
+//! not modelled. ST's L4+ HAL reads the SCR (`ACMD51`) and the SD status
+//! (`ACMD13`) with a loop that stops at `DATAEND`/`DBCKEND` and reads the
+//! FIFO while it is not empty; it sees the words first, as on the part. A
+//! read of an empty receive FIFO while a word is still crossing DAT is handed
+//! that word (`Shared::read_fifo` has why). A full FIFO holds the card's clock
+//! (what `CLKCR.HWFC_EN` does), so `RXOVERR` stays unreachable.
+//!
+//! The paced path is [lazily advanced](crate::core::sched): an access catches
+//! the block up first, and an event is published for the next word or CRC only
+//! while an interrupt is enabled in `MASKR`. Not modelled: the card's access
+//! time ahead of its first block (`NAC`), `PWRSAV`, `NEGEDGE`.
+//!
+//! The rest is **deliberately zero**, and the argument for it follows.
 //!
 //! * A command completes inside the bus cycle that writes `CMDR`: the response
 //!   registers are already loaded and `STA.CMDREND` already set by the time the
@@ -92,7 +122,8 @@
 //! * A **DMA** transfer completes inside the write that starts it. All of
 //!   `DLEN` bytes are in guest memory, `DCNTR` is zero and `DATAEND` is set
 //!   before the guest's store instruction retires.
-//! * A **FIFO** transfer is paced by the guest instead, which is the honest
+//! * A **FIFO** transfer on a block with no `clock`, and every host-to-card
+//!   FIFO transfer, is paced by the guest instead, which is the honest
 //!   thing to do and not a compromise. The card streams into the sixteen-word
 //!   FIFO as the guest drains it, so the FIFO's occupancy — and therefore
 //!   `RXFIFOHF`, `RXFIFOF`, `RXFIFOE` and `TXFIFOE` — is always the real depth
@@ -107,15 +138,20 @@
 //! decoded and stored but never expires: `DTIMEOUT` is raised when the *card*
 //! has nothing to say, which is the case that actually matters.
 //!
-//! Giving this device a clock domain is a small change — `CLKCR.CLKDIV` is
-//! already decoded and the divider is already there — and would buy a
-//! transfer's real duration. Nothing yet asks for it. What is *not* deferred is
+//! The internal DMA stays zero time on a clocked block too: nothing but the
+//! flags observes when its words cross, and those latch inside the write that
+//! starts it. What is *not* deferred is
 //! the seam: the card is asked [`SdCard::is_busy`] rather than assumed idle, so
 //! `STA.BUSYD0` comes from the card and starts telling the truth the moment the
 //! card does.
 //!
 //! # Where this knowingly differs from the manual
 //!
+//! * **`DBCKEND` and `DATAEND` on the zero-time paths.** A receive that is
+//!   not paced (no `clock`, or `IDMAEN`) latches `DBCKEND` at each block and
+//!   `DATAEND` as the card's last word enters the FIFO, as this model always
+//!   did; Table 400 has `DBCKEND` only ahead of a read wait and `DATAEND`
+//!   once the FIFO is empty. The paced path follows the table.
 //! * **A command is sent while `DTEN` is set.** RM0433 §55.10.4 (RM0432
 //!   §54.10.4) says that "when DTEN = 1, no command is transfered nor boot
 //!   procedure is started. CPSMEN is cleared to 0", and §55.10.9 that `DTEN`
@@ -180,11 +216,12 @@ use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKi
 use crate::core::device::{Export, ExportId};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
+use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{
     AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region, RegionRef, RequesterId,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::sd::card::{Data, Reply, SdCard};
@@ -198,7 +235,17 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 pub const CLASS_NAME: &str = "stm32.sdmmc";
 
 /// The snapshot chunk version. Bump with the encoding, never on its own.
-const STATE_VERSION: u32 = 1;
+///
+/// v2 appends the block's tick and where a paced transfer is on DAT
+/// ([`migrations`] has the step from v1).
+const STATE_VERSION: u32 = 2;
+
+/// No deadline: nothing is crossing DAT on a paced transfer.
+const NO_DEADLINE: u64 = u64::MAX;
+
+/// Bit periods a block's tail takes on DAT once its data is across: the
+/// CRC16 and the end bit.
+const CRC_END_BITS: u64 = 17;
 
 /// How many bytes of address space the register block occupies.
 ///
@@ -316,6 +363,11 @@ const POWER_MASK: u32 = 0x1f;
 
 /// `CLKCR` bits 9:0, the clock divider.
 const CLKCR_CLKDIV: u32 = 0x3ff;
+/// `CLKCR` bits 15:14, `WIDBUS`.
+const CLKCR_WIDBUS_SHIFT: u32 = 14;
+const CLKCR_WIDBUS_MASK: u32 = 0x3;
+/// `CLKCR` bit 18, `DDR`: data on both clock edges.
+const CLKCR_DDR: u32 = 1 << 18;
 /// Everything `CLKCR` defines: `CLKDIV` 9:0, `PWRSAV` 12, `WIDBUS` 15:14,
 /// `NEGEDGE`, `HWFC_EN`, `DDR`, `BUSSPEED` and `SELCLKRX` 21:20 (RM0433
 /// §55.10.2, RM0456 §31.10.2).
@@ -542,6 +594,45 @@ const DLEN_MASK: u32 = 0x01ff_ffff;
 // State
 // ---------------------------------------------------------------------------
 
+/// Where a paced card-to-host transfer is on the DAT lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Nothing on DAT yet, or the transfer is not paced.
+    Waiting,
+    /// `word` is crossing the bus and lands in the FIFO at tick `at`.
+    Word { at: u64, word: u32 },
+    /// A block's CRC and end bit are crossing, and are across at `at`.
+    Crc { at: u64 },
+    /// Every word is across and checked; the DPSM waits in `Wait_R` for the
+    /// FIFO to be empty, and `DATAEND` sets when it is.
+    Drain,
+}
+
+impl Phase {
+    /// The tick the phase ends at, if it is one that ends with time.
+    const fn deadline(self) -> Option<u64> {
+        match self {
+            Phase::Waiting | Phase::Drain => None,
+            Phase::Word { at, .. } | Phase::Crc { at } => Some(at),
+        }
+    }
+
+    /// The same phase, `ticks` later: the clock was gated meanwhile.
+    const fn later(self, ticks: u64) -> Phase {
+        match self {
+            Phase::Waiting => Phase::Waiting,
+            Phase::Drain => Phase::Drain,
+            Phase::Word { at, word } => Phase::Word {
+                at: at.saturating_add(ticks),
+                word,
+            },
+            Phase::Crc { at } => Phase::Crc {
+                at: at.saturating_add(ticks),
+            },
+        }
+    }
+}
+
 /// The data state machine, while it is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Dpsm {
@@ -562,6 +653,11 @@ struct Dpsm {
     /// So a card with nothing to give is "not yet", while a card that stops
     /// mid-transfer is a data timeout, and this is what tells them apart.
     started: bool,
+    /// Whether the data crosses DAT at `SDMMC_CK` (the module's *Time*): a
+    /// card-to-host transfer started without `IDMAEN` on a clocked block.
+    paced: bool,
+    /// Where a paced transfer is on DAT. [`Phase::Waiting`] when not paced.
+    phase: Phase,
 }
 
 /// Everything the register block holds.
@@ -591,6 +687,9 @@ struct Regs {
     fifo: VecDeque<u32>,
     /// The transfer in flight, if any.
     dpsm: Option<Dpsm>,
+    /// Where the block has advanced to in its clock domain (the kernel
+    /// clock). Always zero on a block with no `clock`.
+    tick: u64,
 }
 
 impl Regs {
@@ -615,7 +714,43 @@ impl Regs {
             mask: 0,
             fifo: VecDeque::with_capacity(FIFO_WORDS),
             dpsm: None,
+            tick: 0,
         }
+    }
+
+    /// The reset state, at `tick`: the cursor in the clock domain is not
+    /// architectural state.
+    fn reset_at(tick: u64) -> Regs {
+        let mut regs = Regs::reset();
+        regs.tick = tick;
+        regs
+    }
+
+    /// Ticks of the kernel clock per `SDMMC_CK` period: `2 × CLKDIV`, or one
+    /// with `CLKDIV = 0` (RM0433 §55.10.2, RM0456 §31.10.2).
+    fn bit_ticks(&self) -> u64 {
+        match u64::from(self.clkcr & CLKCR_CLKDIV) {
+            0 => 1,
+            div => 2 * div,
+        }
+    }
+
+    /// Ticks one 32-bit word takes on the DAT lines `WIDBUS` selects.
+    fn word_ticks(&self) -> u64 {
+        let lines = match (self.clkcr >> CLKCR_WIDBUS_SHIFT) & CLKCR_WIDBUS_MASK {
+            0b01 => 4,
+            0b10 => 8,
+            _ => 1,
+        };
+        let edges = if self.clkcr & CLKCR_DDR != 0 { 2 } else { 1 };
+        (self.bit_ticks() * (32 / lines) / edges).max(1)
+    }
+
+    /// When a paced transfer next changes on its own, strictly after `tick`.
+    fn next_change(&self) -> Option<u64> {
+        let dpsm = self.dpsm.filter(|d| d.paced)?;
+        let at = dpsm.phase.deadline()?;
+        (at > self.tick).then_some(at)
     }
 
     fn powered(&self) -> bool {
@@ -710,6 +845,19 @@ struct Shared {
     /// internal DMA's accesses (`src/dev/stm32/master.rs`). Derived, never
     /// saved.
     master: Arc<MasterAttrs>,
+    /// Whether the board gave the block a `clock`, and so whether a polled
+    /// card-to-host transfer is paced by `SDMMC_CK`. Construction, not state.
+    clocked: bool,
+    /// The catch-up handle the access paths sync through.
+    lazy: LazyLink,
+    /// [`Regs::tick`], republished on every change (no lock: the scheduler
+    /// asks [`Device::current_tick`] holding a leaf lock).
+    tick: AtomicU64,
+    /// [`Regs::next_change`], or [`NO_DEADLINE`]. Same no-lock rule.
+    next_change: AtomicU64,
+    /// [`Shared::next_change`] while an interrupt is enabled in `MASKR`, and
+    /// [`NO_DEADLINE`] otherwise. Same no-lock rule.
+    next_event: AtomicU64,
 }
 
 impl fmt::Debug for Shared {
@@ -730,6 +878,10 @@ impl Sdmmc {
         let mut r = props.reader();
         let slot_name = r.or_str("slot", crate::dev::sd::DEFAULT_SLOT)?.to_string();
         let variant_name = r.or_str("variant", "h7")?.to_string();
+        // The clock domain is the machine builder's; what this block needs to
+        // know is only whether it has one (the module's *Time*).
+        let clocked = props.contains("clock");
+        r.touch("clock");
         r.finish()?;
         let variant = Variant::from_name(&variant_name).ok_or_else(|| {
             Error::Property(alloc::format!(
@@ -741,7 +893,9 @@ impl Sdmmc {
         // may not have been constructed yet, and whichever end runs first
         // creates the rendezvous (`core::hosts`).
         let slot = slots::attach(props, &slot_name)?;
-        Ok(Sdmmc::with_variant(slot, slot_name, variant))
+        Ok(Sdmmc::with_variant_clocked(
+            slot, slot_name, variant, clocked,
+        ))
     }
 
     /// Build a controller around a socket that already exists: the H7's.
@@ -753,6 +907,20 @@ impl Sdmmc {
     /// Build a controller of `variant` around a socket that already exists.
     #[must_use]
     pub fn with_variant(slot: Arc<Slot>, slot_name: String, variant: Variant) -> Sdmmc {
+        Sdmmc::with_variant_clocked(slot, slot_name, variant, false)
+    }
+
+    /// Build a controller of `variant` around a socket that already exists;
+    /// `clocked` paces a polled card-to-host transfer by `SDMMC_CK`, in ticks
+    /// of the domain the scheduler (or a test, through
+    /// [`Device::advance_to`]) advances it in.
+    #[must_use]
+    pub fn with_variant_clocked(
+        slot: Arc<Slot>,
+        slot_name: String,
+        variant: Variant,
+        clocked: bool,
+    ) -> Sdmmc {
         let shared = Arc::new(Shared {
             regs: Mutex::with_rank(REGISTER_RANK, Regs::reset()),
             slot,
@@ -763,6 +931,11 @@ impl Sdmmc {
             gate: ClockGate::new(),
             variant,
             master: Arc::new(MasterAttrs::new()),
+            clocked,
+            lazy: LazyLink::new(),
+            tick: AtomicU64::new(0),
+            next_change: AtomicU64::new(NO_DEADLINE),
+            next_event: AtomicU64::new(NO_DEADLINE),
         });
         let port = Arc::new(Port {
             shared: Arc::clone(&shared),
@@ -812,10 +985,10 @@ impl Sdmmc {
 
     /// `CLKCR.CLKDIV`: the divider from the kernel clock to `SDMMC_CK`.
     ///
-    /// Decoded and stored but not otherwise used, because this device has no
-    /// clock domain — see the module note on time. It is the number a timed
-    /// version would count a transfer in, and it is read back so a driver that
-    /// programs it and checks sees what it wrote.
+    /// On a block with a `clock` it sets how fast a polled card-to-host
+    /// transfer crosses DAT (the module note on time); otherwise it is only
+    /// stored. It is read back so a driver that programs it and checks sees
+    /// what it wrote.
     #[must_use]
     pub fn clock_divider(&self) -> u32 {
         self.shared.regs.lock().clkcr & CLKCR_CLKDIV
@@ -837,9 +1010,19 @@ impl Gated for Shared {
         // the lines `Device::reset` draws, for the same reasons.
         {
             let mut regs = self.regs.lock();
-            *regs = Regs::reset();
+            *regs = Regs::reset_at(regs.tick);
         }
         self.refresh_irq();
+    }
+
+    fn gate_enable(&self, high: bool) {
+        if self.gate.clocked() == high || !self.clocked {
+            self.gate.set_enable(high);
+            return;
+        }
+        // The ticks before the edge are counted by the level they had.
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        self.gate.set_enable(high);
     }
 }
 
@@ -861,8 +1044,10 @@ impl Shared {
         let asserted = if self.gate.live() {
             let busy = self.card_busy();
             let regs = self.regs.lock();
+            self.publish(&regs);
             regs.status(busy) & regs.mask & MASK_MASK != 0
         } else {
+            self.publish(&self.regs.lock());
             // `STA & MASK` is combinational from a register image the block
             // cannot present without a clock, so a gated controller raises no
             // interrupt. The latched `STA` behind it is untouched, so the level
@@ -871,6 +1056,168 @@ impl Shared {
         };
         if let Some(irq) = self.irq.lock().as_ref() {
             irq.set(Level::from(asserted));
+        }
+    }
+
+    // -- time ----------------------------------------------------------------
+
+    /// Republish what the lock-free lazy surface reads. Called with the
+    /// register lock held, after anything that moves the tick or the phase.
+    fn publish(&self, regs: &Regs) {
+        self.tick.store(regs.tick, Ordering::Relaxed);
+        let change = regs.next_change().unwrap_or(NO_DEADLINE);
+        self.next_change.store(change, Ordering::Relaxed);
+        // An event only if an interrupt has to see the change at its
+        // instant: a read catches the block up before it is answered anyway.
+        let event = if regs.mask & MASK_MASK != 0 {
+            change
+        } else {
+            NO_DEADLINE
+        };
+        self.next_event.store(event, Ordering::Relaxed);
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        match self.next_event.load(Ordering::Relaxed) {
+            NO_DEADLINE => None,
+            at => Some(at),
+        }
+    }
+
+    fn next_change_tick(&self) -> Option<u64> {
+        match self.next_change.load(Ordering::Relaxed) {
+            NO_DEADLINE => None,
+            at => Some(at),
+        }
+    }
+
+    /// Catch the block up before an access is dispatched to it. A debug
+    /// access advances nothing (`ROADMAP.md` §15, invariant 5).
+    fn sync(&self, attrs: MemAttrs) {
+        if !self.clocked || attrs.debug {
+            return;
+        }
+        let at = self.lazy.accessor_tick(attrs.requester.0);
+        self.lazy.sync(self.tick.load(Ordering::Relaxed));
+        if let Some(at) = at {
+            self.advance_to(at);
+        }
+    }
+
+    /// The other half of [`Shared::sync`], at the end of the access.
+    fn settle(&self) {
+        if self.clocked {
+            self.lazy.settle(self.next_event_tick());
+        }
+    }
+
+    /// Advance to `target` of the block's clock domain.
+    fn advance_to(&self, target: u64) {
+        // The socket ranks above the register lock: read it first.
+        let card = self.card();
+        {
+            let mut regs = self.regs.lock();
+            if target <= regs.tick {
+                return;
+            }
+            let elapsed = target - regs.tick;
+            regs.tick = target;
+            if self.gate.live() {
+                Self::run_paced(&mut regs, card.as_deref(), target);
+            } else if let Some(dpsm) = regs.dpsm.as_mut() {
+                // No kernel clock, no `SDMMC_CK`: what was crossing DAT is
+                // exactly as far from landing as it was.
+                dpsm.phase = dpsm.phase.later(elapsed);
+            }
+            self.publish(&regs);
+        }
+        self.refresh_irq();
+    }
+
+    /// Land every word and close every block a paced transfer has reached by
+    /// `now`, each at its own instant.
+    fn run_paced(regs: &mut Regs, card: Option<&SdCard>, now: u64) {
+        loop {
+            let Some(dpsm) = regs.dpsm.filter(|d| d.paced) else {
+                return;
+            };
+            match dpsm.phase {
+                Phase::Word { at, word } if at <= now => {
+                    if regs.fifo.len() >= FIFO_WORDS {
+                        // The card's clock is held until there is room.
+                        return;
+                    }
+                    regs.fifo.push_back(word);
+                    Self::land(regs, card, at);
+                }
+                Phase::Crc { at } if at <= now => Self::close_block(regs, card, at),
+                Phase::Drain if regs.fifo.is_empty() => {
+                    regs.sta |= STA_DATAEND;
+                    Self::finish(regs);
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// A word landed in the FIFO at `at`: charge it to `DCNTR`, and put the
+    /// next thing on DAT.
+    fn land(regs: &mut Regs, card: Option<&SdCard>, at: u64) {
+        let bit = regs.bit_ticks();
+        let word = regs.word_ticks();
+        let Some(dpsm) = regs.dpsm.as_mut() else {
+            return;
+        };
+        let run = dpsm.left.min(4);
+        dpsm.started = true;
+        dpsm.left -= run;
+        dpsm.block_left -= run.min(dpsm.block_left);
+        if dpsm.block_left == 0 {
+            dpsm.block_left = dpsm.block.min(dpsm.left);
+            dpsm.phase = Phase::Crc {
+                at: at + CRC_END_BITS * bit,
+            };
+        } else {
+            Self::stage(regs, card, at + word);
+        }
+    }
+
+    /// A block's CRC and end bit are across at `at`.
+    ///
+    /// RM0432 Table 400 (RM0433 and RM0456 have the same table): on a receive
+    /// `DATAEND` is "set at the end of the complete data transfer when the
+    /// CRC is OK and all data has been read (DATACOUNT = 0 and FIFO is
+    /// empty)", and `DBCKEND` only when a read wait (`RWSTART`) follows the
+    /// block — which this model does not do — so neither latches here. After
+    /// the last block the DPSM waits for the FIFO to empty ([`Phase::Drain`]).
+    fn close_block(regs: &mut Regs, card: Option<&SdCard>, at: u64) {
+        if let Some(dpsm) = regs.dpsm.as_mut()
+            && dpsm.left == 0
+        {
+            dpsm.phase = Phase::Drain;
+            return;
+        }
+        // The next block, behind its start bit.
+        let next = at + regs.bit_ticks() + regs.word_ticks();
+        Self::stage(regs, card, next);
+    }
+
+    /// Take the next word off the card, to land at `at`.
+    fn stage(regs: &mut Regs, card: Option<&SdCard>, at: u64) {
+        let Some(dpsm) = regs.dpsm.as_mut() else {
+            return;
+        };
+        dpsm.phase = Phase::Waiting;
+        let run = dpsm.left.min(4) as usize;
+        let mut word = [0u8; 4];
+        match card {
+            Some(card) if card.read_data(&mut word[..run]) == Data::Moved => {
+                dpsm.phase = Phase::Word {
+                    at,
+                    word: u32::from_le_bytes(word),
+                };
+            }
+            _ => Self::stalled(regs),
         }
     }
 
@@ -974,6 +1321,8 @@ impl Shared {
             block,
             block_left: block.min(len),
             started: false,
+            paced: self.clocked && to_host && regs.idmactrl & IDMA_EN == 0,
+            phase: Phase::Waiting,
         });
         self.pump(regs, card);
     }
@@ -987,7 +1336,26 @@ impl Shared {
     /// second) work without either being special-cased.
     fn pump(&self, regs: &mut Regs, card: &SdCard) {
         let Some(dpsm) = regs.dpsm else { return };
-        if regs.idmactrl & IDMA_EN != 0 {
+        if dpsm.paced {
+            let now = regs.tick;
+            match dpsm.phase {
+                // The card starts sending, a start bit and a word, once it
+                // has something to send.
+                Phase::Waiting => {
+                    let at = now + regs.bit_ticks() + regs.word_ticks();
+                    Self::stage(regs, Some(card), at);
+                }
+                // A word held back by a full FIFO lands the moment there is
+                // room, which is now.
+                Phase::Word { at, word } if at < now && regs.fifo.len() < FIFO_WORDS => {
+                    if let Some(d) = regs.dpsm.as_mut() {
+                        d.phase = Phase::Word { at: now, word };
+                    }
+                }
+                _ => {}
+            }
+            Self::run_paced(regs, Some(card), now);
+        } else if regs.idmactrl & IDMA_EN != 0 {
             self.run_idma(regs, card);
         } else if dpsm.to_host {
             self.fill_fifo(regs, card);
@@ -1326,6 +1694,24 @@ impl Shared {
         }
         let card = self.card();
         let mut regs = self.regs.lock();
+        if regs.fifo.is_empty() {
+            // A read of an empty receive FIFO while a paced word is still
+            // crossing DAT is handed that word. RM0432 does not say what
+            // such a read returns; but ST's L4+ and H7 HAL read the SCR's
+            // two words on one `RXFIFOE` edge, and the transfer then ends
+            // with `DATAEND`, which on a receive needs the FIFO empty
+            // (Table 400) — so on the part the second read gets the second
+            // word, as here.
+            let now = regs.tick;
+            if let Some(dpsm) = regs.dpsm.as_mut()
+                && dpsm.paced
+                && let Phase::Word { at, word } = dpsm.phase
+                && at > now
+            {
+                dpsm.phase = Phase::Word { at: now, word };
+                Self::run_paced(&mut regs, card.as_deref(), now);
+            }
+        }
         let word = regs.fifo.pop_front().unwrap_or(0);
         if let Some(card) = card.as_deref() {
             // Draining made room, so the card streams the next words in. This
@@ -1458,6 +1844,25 @@ impl fmt::Debug for Port {
 
 impl MemOps for Port {
     fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        let res = self.read_access(offset, dst, attrs);
+        self.shared.settle();
+        res
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        let res = self.write_access(offset, src, attrs);
+        self.shared.settle();
+        res
+    }
+
+    fn constraints(&self) -> AccessConstraints {
+        AccessConstraints::word(Width::U32, Endian::Little)
+    }
+}
+
+impl Port {
+    /// [`MemOps::read`], less the note that ends it.
+    fn read_access(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
         if dst.len() != 4 || !offset.is_multiple_of(4) {
             return Err(BusError::BadAccess);
         }
@@ -1476,6 +1881,7 @@ impl MemOps for Port {
             }
             return Ok(());
         }
+        self.shared.sync(attrs);
         let value = self.shared.read_register(offset, attrs.debug);
         dst.copy_from_slice(&value.to_le_bytes());
         if !attrs.debug {
@@ -1484,7 +1890,8 @@ impl MemOps for Port {
         Ok(())
     }
 
-    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+    /// [`MemOps::write`], less the note that ends it.
+    fn write_access(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
         if src.len() != 4 || !offset.is_multiple_of(4) {
             return Err(BusError::BadAccess);
         }
@@ -1500,14 +1907,11 @@ impl MemOps for Port {
             self.shared.refresh_irq();
             return Ok(());
         }
+        self.shared.sync(attrs);
         self.shared
             .write_register(offset, u32::from_le_bytes([src[0], src[1], src[2], src[3]]));
         self.shared.refresh_irq();
         Ok(())
-    }
-
-    fn constraints(&self) -> AccessConstraints {
-        AccessConstraints::word(Width::U32, Endian::Little)
     }
 }
 
@@ -1529,7 +1933,7 @@ impl Device for Sdmmc {
     fn reset(&self, _kind: ResetKind) {
         {
             let mut regs = self.shared.regs.lock();
-            *regs = Regs::reset();
+            *regs = Regs::reset_at(regs.tick);
         }
         // The card is its own device and resets itself; this controller must
         // not reach across and do it a second time, because a board reset is
@@ -1580,7 +1984,23 @@ impl Device for Sdmmc {
             w.write_u32(regs.idmalar)?;
             w.write_u32(regs.idmabar)?;
         }
-        Ok(())
+        // v2: the cursor in the clock domain, which the scheduler restores the
+        // domain to, and where a paced transfer is on DAT — the word on its
+        // way has already left the card and nothing else holds it.
+        w.write_u64(regs.tick)?;
+        let (paced, phase) = regs
+            .dpsm
+            .map_or((false, Phase::Waiting), |d| (d.paced, d.phase));
+        let (kind, at, word) = match phase {
+            Phase::Waiting => (0u8, 0u64, 0u32),
+            Phase::Word { at, word } => (1, at, word),
+            Phase::Crc { at } => (2, at, 0),
+            Phase::Drain => (3, 0, 0),
+        };
+        w.write_bool(paced)?;
+        w.write_u8(kind)?;
+        w.write_u64(at)?;
+        w.write_u32(word)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -1630,6 +2050,8 @@ impl Device for Sdmmc {
                 block,
                 block_left,
                 started,
+                paced: false,
+                phase: Phase::Waiting,
             })
         } else {
             None
@@ -1637,6 +2059,40 @@ impl Device for Sdmmc {
         if self.shared.variant == Variant::U5 {
             regs.idmalar = r.read_u32()? & IDMALAR_MASK;
             regs.idmabar = r.read_u32()? & !0x3;
+        }
+        regs.tick = r.read_u64()?;
+        let paced = r.read_bool()?;
+        let kind = r.read_u8()?;
+        let at = r.read_u64()?;
+        let word = r.read_u32()?;
+        let phase = match kind {
+            0 => Phase::Waiting,
+            1 => Phase::Word { at, word },
+            2 => Phase::Crc { at },
+            3 => Phase::Drain,
+            other => {
+                return Err(Error::State(alloc::format!(
+                    "a snapshot SDMMC data phase of {other} is not one this controller has"
+                )));
+            }
+        };
+        match regs.dpsm.as_mut() {
+            Some(d) if paced && (!self.shared.clocked || !d.to_host) => {
+                return Err(Error::State(String::from(
+                    "a snapshot paced transfer is not one this controller can hold: it has no \
+                     clock, or the transfer is host-to-card",
+                )));
+            }
+            Some(d) => {
+                d.paced = paced;
+                d.phase = if paced { phase } else { Phase::Waiting };
+            }
+            None if paced || kind != 0 => {
+                return Err(Error::State(String::from(
+                    "a snapshot has a paced data phase and no transfer",
+                )));
+            }
+            None => {}
         }
         *self.shared.regs.lock() = regs;
         self.shared.refresh_irq();
@@ -1676,6 +2132,34 @@ impl Device for Sdmmc {
 
     fn announce(&self, _port: &str) {
         self.shared.refresh_irq();
+    }
+
+    fn is_lazy(&self) -> bool {
+        // A paced word lands some number of `SDMMC_CK` periods after the one
+        // before it, and the guest's poll of `STAR` is what has to see it.
+        self.shared.clocked
+    }
+
+    fn current_tick(&self) -> u64 {
+        self.shared.tick.load(Ordering::Relaxed)
+    }
+
+    fn advance_to(&self, tick: u64) {
+        self.shared.advance_to(tick);
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        self.shared.next_event_tick()
+    }
+
+    fn next_read_change_tick(&self) -> Option<u64> {
+        self.shared.next_change_tick()
+    }
+
+    fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access can be placed where its maker stands.
+        handle.read_at_readers();
+        self.shared.lazy.attach(handle);
     }
 }
 
@@ -1735,6 +2219,30 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// [`Error::Config`] if the class is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Sdmmc::new(props)?)))
+}
+
+/// The upgrade steps for this class's snapshot chunk.
+///
+/// # v1 -> v2: time
+///
+/// v2 appends the block's tick and where a paced transfer is on DAT, after
+/// everything else (the U5's linked-list registers included). A v1 build had
+/// no clock and paced nothing, so the step appends tick zero and an unpaced,
+/// waiting phase: a transfer in flight finishes zero-time, as it would have.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered for this class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 1, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_u64(0)?;
+        out.write_bool(false)?;
+        out.write_u8(0)?;
+        out.write_u64(0)?;
+        out.write_u32(0)
+    })
 }
 
 /// What the validator should know about `stm32.sdmmc`.

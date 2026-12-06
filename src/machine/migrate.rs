@@ -111,6 +111,8 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::dev::usb::dwc2::migrations(&mut migrations)?;
     #[cfg(feature = "dev-stm32-sdio")]
     crate::dev::stm32::sdio::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-stm32-sdmmc")]
+    crate::dev::stm32::sdmmc::migrations(&mut migrations)?;
     #[cfg(feature = "dev-atecc")]
     crate::dev::atmel::atecc::migrations(&mut migrations)?;
     #[cfg(feature = "dev-st77xx")]

@@ -295,7 +295,10 @@ machine "stm32l4s5" {
 
   # SDMMC1: the block with its own DMA (IDMA), at 0x50062400 on AHB2
   # (RM0432 §54). It masters the bus through the firewall's DMA window.
-  object sdmmc1 "stm32.sdmmc" { slot = sd-slot, space = dmabus }
+  # `clock` is its 48 MHz kernel clock (RCC_CCIPR2.SDMMCSEL = 0, RM0432): a polled
+  # card-to-host transfer crosses DAT at `SDMMC_CK`, that clock /
+  # (2 x CLKDIV).
+  object sdmmc1 "stm32.sdmmc" { clock = hse * 6, slot = sd-slot, space = dmabus }
 
   # DMA1/DMA2, seven channels each, with no `CSELR`: their requests come
   # through DMAMUX1, whose channels 0–6 drive DMA1's 1–7 and 7–13 drive

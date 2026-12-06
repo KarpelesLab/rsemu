@@ -345,8 +345,12 @@ machine "stm32h753" {
   object otg1 "usb.dwc2" { clock = hse * 6, bus = usb1-bus, variant = "h7", speed = "full" }
   object otg2 "usb.dwc2" { clock = hse * 6, bus = usb2-bus, variant = "h7", speed = "full" }
 
-  # SDMMC1, the H7's own host controller with its internal DMA.
-  object sdmmc1 "stm32.sdmmc" { slot = sd-slot }
+  # SDMMC1, the H7's own host controller with its internal DMA. `clock` is
+  # its kernel clock: RCC_D1CCIPR.SDMMCSEL's reset choice is pll1_q_ck, whose
+  # frequency is the firmware's PLL setting and is not derived here, so it is
+  # fixed at 200 MHz. A polled card-to-host transfer crosses DAT at `SDMMC_CK`,
+  # that clock / (2 x CLKDIV) (RM0433 §55.10.2).
+  object sdmmc1 "stm32.sdmmc" { clock = hse * 25, slot = sd-slot }
 
   # DMA1 and DMA2, the stream controller (RM0433 §16). One beat per AHB
   # cycle.

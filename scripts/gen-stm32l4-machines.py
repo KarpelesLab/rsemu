@@ -780,7 +780,10 @@ def body(name, p):
     if l4p:
         w("  # SDMMC1: the block with its own DMA (IDMA), at 0x50062400 on AHB2")
         w("  # (RM0432 §54). It masters the bus through the firewall's DMA window.")
-        w(f"  object sdmmc1 \"stm32.sdmmc\" {{ slot = sd-slot, space = {dspace} }}")
+        w("  # `clock` is its 48 MHz kernel clock (RCC_CCIPR2.SDMMCSEL = 0, RM0432): a polled")
+        w("  # card-to-host transfer crosses DAT at `SDMMC_CK`, that clock /")
+        w("  # (2 x CLKDIV).")
+        w(f"  object sdmmc1 \"stm32.sdmmc\" {{ clock = hse * 6, slot = sd-slot, space = {dspace} }}")
     else:
         w("  # SDMMC1: the older SDIO block under its L4 name. `clock` is its 48 MHz")
         w("  # kernel clock (RM0351 §45.3): a polled card-to-host transfer crosses")

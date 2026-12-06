@@ -240,7 +240,10 @@ machine "stm32u585" {
   # SDMMC1 (RM0456 §31): the H7's host controller with the U5's linked-list
   # internal DMA, mastering the same bus as the core; its card is whatever
   # a host puts in `sd-slot`.
-  object sdmmc1 "stm32.sdmmc" { space = mem, variant = "u5", slot = sd-slot }
+  # `clock` is its 48 MHz kernel clock (ICLK, RCC_CCIPR2.SDMMCSEL = 0, RM0456
+  # §11.8): a polled card-to-host transfer crosses DAT at `SDMMC_CK`, that
+  # clock / (2 x CLKDIV).
+  object sdmmc1 "stm32.sdmmc" { clock = hse * 3, space = mem, variant = "u5", slot = sd-slot }
 
   # ---------------------------------------------------------------------
   # The map
