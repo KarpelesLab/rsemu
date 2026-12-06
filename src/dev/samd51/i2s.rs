@@ -50,6 +50,17 @@
 //! uses index 0; with one per data channel the even slots use 0 and the odd
 //! ones 1. The interrupt is NVIC 128.
 //!
+//! # Determinism
+//!
+//! The words a host queues for the receiver are input the guest sees, so
+//! [`LINK`] is a door on the record/replay seam: a recorder registers
+//! [`channel`] for the link's name, and a recorded payload — little-endian
+//! 32-bit words, [`record`] encodes them — is queued through [`sink`]. The
+//! receive queue is part of this block's snapshot, so a snapshot taken with
+//! words waiting restores with them waiting. The transmit queue is not: it
+//! is output the host drains, as an audio ring is, and nothing the guest
+//! sees depends on it.
+//!
 //! # Not modelled
 //!
 //! The pins: `MCKn`, `SCKn`, `FSn`, `SDO` and `SDI` are not driven or
@@ -72,6 +83,7 @@ use crate::core::device::{DeviceClass, ResetKind};
 use crate::core::error::Result;
 use crate::core::hosts::{HostKind, HostObjects};
 use crate::core::props::{Props, ValueKind};
+use crate::core::record::{Channel, FnSink, InputSink};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU32, LockRank, Mutex, Ordering};
 use crate::core::wire::Level;
@@ -79,11 +91,44 @@ use crate::dev::samd51::periph::{self, Block, Ctx, Ints, Peripheral, merge, read
 use crate::machine::validate::{PortDir, PropSchema};
 
 const CLASS_NAME: &str = "samd51.i2s";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// The host-object kind an [`I2sLink`] is filed under. A door: what a host
-/// queues for reception is input the guest sees.
-pub const LINK: HostKind = HostKind::new("samd51.i2s");
+/// queues for reception is input the guest sees, and a recorded payload is
+/// delivered through [`sink`].
+pub const LINK: HostKind = HostKind::door("samd51.i2s", make_sink);
+
+/// Words for the receiver, encoded for [`channel`]: each little-endian.
+#[must_use]
+pub fn record(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn decode(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w))
+}
+
+/// The record/replay channel the link called `name` is fed through:
+/// `samd51.i2s:<name>`.
+#[must_use]
+pub fn channel(name: &str) -> Channel {
+    Channel::new(LINK, name)
+}
+
+/// The [`InputSink`] that queues a recorded payload's words for the
+/// receiver on `link`; a trailing partial word is dropped. No rewind hook:
+/// the queue is part of the snapshot a rewind restores.
+#[must_use]
+pub fn sink(link: &Arc<I2sLink>) -> Arc<dyn InputSink> {
+    let link = Arc::clone(link);
+    Arc::new(FnSink::new("samd51.i2s", move |payload: &[u8]| {
+        link.rx.lock().extend(decode(payload));
+    }))
+}
+
+fn make_sink(object: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn InputSink>> {
+    Some(sink(&Arc::clone(object).downcast::<I2sLink>().ok()?))
+}
 
 /// How many transmitted slots a link keeps before dropping the oldest.
 pub const TX_QUEUE_LIMIT: usize = 1 << 16;
@@ -162,6 +207,14 @@ impl I2sLink {
 
     fn next_rx(&self) -> u32 {
         self.rx.lock().pop_front().unwrap_or(0)
+    }
+
+    fn rx_encoded(&self) -> Vec<u8> {
+        self.rx.lock().iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn rx_restore(&self, bytes: &[u8]) {
+        *self.rx.lock() = decode(bytes).collect();
     }
 }
 
@@ -607,7 +660,9 @@ impl Peripheral for I2s {
                 w.write_u32(v)?;
             }
         }
-        w.write_u64(s.tick)
+        w.write_u64(s.tick)?;
+        // The words the receiver has still to take: guest-visible input.
+        w.write_bytes(&self.link.as_ref().map(|l| l.rx_encoded()).unwrap_or_default())
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -629,6 +684,10 @@ impl Peripheral for I2s {
             }
         }
         s.tick = r.read_u64()?;
+        let queued = r.read_bytes()?;
+        if let Some(link) = &self.link {
+            link.rx_restore(queued);
+        }
         let f = s.ints.flag;
         self.driven.store((f & 3) | (f >> 8 & 3) << 2, Ordering::Relaxed);
         *self.state.lock() = s;
@@ -747,6 +806,34 @@ mod tests {
         b.poke(0x30, 0xbeef);
         periph::run_for(&b, 16);
         assert_eq!(b.peek(0x34), 0xbeef);
+    }
+
+    #[test]
+    fn a_snapshot_with_words_queued_restores_them() {
+        let (a, link_a) = i2s();
+        stereo16(&a);
+        a.poke(0x24, 4 << 8);
+        link_a.push_rx(&[0x1111, 0x2222, 0x3333]);
+        a.poke_n(0x00, 1, RXEN | CKEN0 | ENABLE);
+        periph::run_for(&a, 16);
+        let (b, link_b) = i2s();
+        periph::round_trip(&a, &b);
+        assert_eq!(link_b.rx_pending(), 2, "the queue came with the snapshot");
+        for blk in [&a, &b] {
+            assert_eq!(blk.peek(0x34), 0x1111);
+            periph::run_for(blk, 16);
+            assert_eq!(blk.peek(0x34), 0x2222);
+        }
+    }
+
+    #[test]
+    fn a_recorded_payload_queues_words() {
+        let (_b, link) = i2s();
+        let mut payload = record(&[0xdead_beef, 7]);
+        payload.push(1); // a partial word, dropped
+        sink(&link).deliver(&payload);
+        assert_eq!(link.rx_pending(), 2);
+        assert_eq!(link.next_rx(), 0xdead_beef);
     }
 
     #[test]

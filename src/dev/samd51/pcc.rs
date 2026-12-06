@@ -38,6 +38,20 @@
 //! (§52.5.8); the PAC does not guard this block's registers, which carry no
 //! "PAC Write-Protection" property.
 //!
+//! # Determinism
+//!
+//! What a host queues on the link is input the guest sees, so it is held to
+//! the same two rules every such input is (`ROADMAP.md` §4.5):
+//!
+//! * **It crosses the record/replay seam.** [`LINK`] is a door: a recorder
+//!   registers [`channel`] for the link's name, and a recorded payload —
+//!   [`RECORD_BYTES`] per datum, [`record`] encodes one — is queued through
+//!   [`sink`] at the instant it was recorded. A sealed host table wires the
+//!   sink by itself.
+//! * **What is queued is machine state.** The queue is part of this
+//!   block's snapshot, so a snapshot taken with data waiting restores with
+//!   the same data waiting, and the run that follows is the same run.
+//!
 //! The resynchronisation latency of a few CPU clocks is not modelled.
 //!
 //! Sources: the DS chapter above; offsets from the SAMD51 DFP's
@@ -54,6 +68,7 @@ use crate::core::device::{DeviceClass, ResetKind};
 use crate::core::error::Result;
 use crate::core::hosts::{HostKind, HostObjects};
 use crate::core::props::{Props, ValueKind};
+use crate::core::record::{Channel, FnSink, InputSink};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU32, LockRank, Mutex, Ordering};
 use crate::core::wire::Level;
@@ -61,11 +76,51 @@ use crate::dev::samd51::periph::{self, Block, Ctx, Peripheral, merge};
 use crate::machine::validate::{PortDir, PropSchema};
 
 const CLASS_NAME: &str = "samd51.pcc";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// The host-object kind a [`PccLink`] is filed under. A door: what a host
-/// pushes is input the guest sees.
-pub const LINK: HostKind = HostKind::new("samd51.pcc");
+/// pushes is input the guest sees, and a recorded payload is delivered
+/// through [`sink`].
+pub const LINK: HostKind = HostKind::door("samd51.pcc", make_sink);
+
+/// How many bytes one recorded datum is: `DATA` as a little-endian `u16`,
+/// then `DEN1` in bit 0 and `DEN2` in bit 1. A longer payload is several,
+/// queued in order; a trailing partial one is discarded.
+pub const RECORD_BYTES: usize = 3;
+
+/// One datum, encoded for [`channel`].
+#[must_use]
+pub fn record(sample: PccSample) -> [u8; RECORD_BYTES] {
+    let [d0, d1] = sample.data.to_le_bytes();
+    [d0, d1, u8::from(sample.den1) | u8::from(sample.den2) << 1]
+}
+
+fn decode(bytes: &[u8]) -> impl Iterator<Item = PccSample> + '_ {
+    bytes.as_chunks::<RECORD_BYTES>().0.iter().map(|[d0, d1, en]| {
+        PccSample::with_enables(u16::from_le_bytes([*d0, *d1]), en & 1 != 0, en & 2 != 0)
+    })
+}
+
+/// The record/replay channel the link called `name` is fed through:
+/// `samd51.pcc:<name>`.
+#[must_use]
+pub fn channel(name: &str) -> Channel {
+    Channel::new(LINK, name)
+}
+
+/// The [`InputSink`] that queues a recorded payload on `link`. No rewind
+/// hook: the queue is part of the snapshot a rewind restores.
+#[must_use]
+pub fn sink(link: &Arc<PccLink>) -> Arc<dyn InputSink> {
+    let link = Arc::clone(link);
+    Arc::new(FnSink::new("samd51.pcc", move |payload: &[u8]| {
+        link.queue.lock().extend(decode(payload));
+    }))
+}
+
+fn make_sink(object: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn InputSink>> {
+    Some(sink(&Arc::clone(object).downcast::<PccLink>().ok()?))
+}
 
 const PCEN: u32 = 1 << 0;
 const SCALE: u32 = 1 << 8;
@@ -148,6 +203,16 @@ impl PccLink {
 
     fn pop(&self) -> Option<PccSample> {
         self.queue.lock().pop_front()
+    }
+
+    /// The queue, encoded as [`record`] does, for a snapshot.
+    fn encoded(&self) -> alloc::vec::Vec<u8> {
+        self.queue.lock().iter().flat_map(|s| record(*s)).collect()
+    }
+
+    /// Replace the queue with an encoded one, from a snapshot.
+    fn restore(&self, bytes: &[u8]) {
+        *self.queue.lock() = decode(bytes).collect();
     }
 }
 
@@ -449,7 +514,9 @@ impl Peripheral for Pcc {
         for v in [s.mr, s.imr, s.isr, s.rhr, s.wpmr, s.wpsr, s.pins, s.acc, s.packed, s.index] {
             w.write_u32(v)?;
         }
-        w.write_u64(s.tick)
+        w.write_u64(s.tick)?;
+        // The data the link still holds: guest-visible input to come.
+        w.write_bytes(&self.link.as_ref().map(|l| l.encoded()).unwrap_or_default())
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -465,6 +532,10 @@ impl Peripheral for Pcc {
         s.packed = r.read_u32()?.min(3);
         s.index = r.read_u32()?;
         s.tick = r.read_u64()?;
+        let queued = r.read_bytes()?;
+        if let Some(link) = &self.link {
+            link.restore(queued);
+        }
         self.driven.store(s.isr & DRDY, Ordering::Relaxed);
         *self.state.lock() = s;
         Ok(())
@@ -585,6 +656,36 @@ mod tests {
         assert_eq!(b.peek(0xe4), 0, "WPVS clears on read");
         b.poke(0xe0, 0x1234 << 8);
         assert_eq!(b.peek(0xe0), WPEN, "the wrong key changes nothing");
+    }
+
+    #[test]
+    fn a_snapshot_with_data_queued_restores_the_queue() {
+        let (a, link_a) = pcc();
+        a.poke(0x00, 1 << 4 | PCEN);
+        for d in [0x11, 0x22, 0x33] {
+            link_a.push(PccSample::new(d));
+        }
+        let (b, link_b) = pcc();
+        periph::round_trip(&a, &b);
+        assert_eq!(link_b.pending(), 3, "the queue came with the snapshot");
+        periph::run_for(&a, 3);
+        periph::run_for(&b, 3);
+        assert_eq!(a.peek(0x14), b.peek(0x14));
+        assert_eq!(b.peek(0x14), 0x2211);
+    }
+
+    #[test]
+    fn a_recorded_payload_queues_data() {
+        let (b, link) = pcc();
+        let mut payload = alloc::vec::Vec::new();
+        payload.extend_from_slice(&record(PccSample::new(0x5a)));
+        payload.extend_from_slice(&record(PccSample::with_enables(0x3c, false, true)));
+        payload.push(0xff); // a partial record, dropped
+        sink(&link).deliver(&payload);
+        assert_eq!(link.pending(), 2);
+        b.poke(0x00, ALWYS | 1 << 4 | PCEN);
+        periph::run_for(&b, 2);
+        assert_eq!(b.peek(0x14), 0x3c5a);
     }
 
     #[test]
