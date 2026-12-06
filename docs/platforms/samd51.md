@@ -13,7 +13,10 @@ rsemu run samd51j20a --media firmware=app.bin
 
 The `firmware` slot is the flash image from address zero: the vector table
 first, as a SAM D51 application or boot loader is linked. SERCOM0, as a
-USART, is the console; the USB device is on the USB bus `usb`.
+USART, is the console; the USB device is on the USB bus `usb`. SDHC0 drives
+the card socket `sdhc0`, which `--drive sd=card.img` fills; the QSPI drives
+the SPI bus `qspi`, on which nothing sits until an embedder attaches a serial
+flash (a `flash.spinor` at chip select 0).
 
 ## Sources
 
@@ -34,6 +37,9 @@ USART, is the console; the USB device is on the USB bus `usb`.
   through `purecrypto`, GHASH written out in `aes.rs`, all tested against
   their vectors); FIPS 180-4 for the SHA compression the ICM
   runs (written out in `icm.rs`, tested against the DS's own example).
+* The SD Association's **SD Host Controller Simplified Specification**
+  3.00, which DS §40.6.1 defers to for SDHC0: the response layout, SDMA's
+  boundaries and the ADMA2 descriptor format (§1.13).
 
 No emulator source of any licence was consulted, and no vendor driver
 (ASF4, Harmony) or BitBox02 firmware source was read (`ROADMAP.md` §1).
@@ -96,6 +102,8 @@ The RTC keeps a 32.768 kHz can of its own; `OSC32KCTRL.RTCCTRL` choosing a
 | AES | `samd51.aes` | AES-128/192/256 in ECB, CBC, OFB, CFB (8 to 128-bit segments), CTR (16-bit counter), CCM (CTR or CBC-MAC with `LOD`) and GCM (hash key, GHASH, `GFMUL`, `EOM` and `CIPLEN`), `XORKEY`, the two DMA requests |
 | TRNG | `samd51.trng` | a word every 84 APB cycles from the board's seed; entropy meter |
 | ICM | `samd51.icm` | SHA-1/224/256 over descriptor regions, one pass, digest written or compared |
+| QSPI | `samd51.qspi` | SPI mode with real word timing (`CSMODE`, `WDRBT`, `LOOPEN`, delays); serial memory mode with the 16 MiB window: instruction frames, `READ`/`READMEMORY`/`WRITE`/`WRITEMEMORY`, continuous read, `SMEMREG`; DMA requests. Option and dummy phases round up to whole bytes; scrambling uses a keystream of the model's own (the DS gives no algorithm) |
+| SDHC0 | `samd51.sdhc` | SD Host Controller 3.00 registers driving a `sd.card`: PIO, SDMA with boundaries, 32-bit ADMA2, Auto CMD12/CMD23, stop at block gap, card detect; commands and transfers take no time |
 
 Every class has a save/load round trip in its unit tests, and every MMIO
 read a debugger makes is free of side effects.
@@ -152,8 +160,9 @@ reset the PAC protects the DSU, as `STATUSB`'s reset value says.
   is the same trace taken once a firmware runs to its main loop.
 * **PUKCC**, the public-key coprocessor used through its ROM library: its
   ROM, RAM and register block are not mapped.
-* **SDHC0** (the microSD slot), **QSPI**, the DAC, AC, FREQM, PDEC, CCL,
-  I2S and PCC are read-as-zero placeholders.
+* The DAC, AC, FREQM, PDEC, CCL, I2S and PCC are read-as-zero placeholders.
+* SDHC0 has no e.MMC boot operation, SDIO card interrupt or suspend/resume
+  command handling; the QSPI's DDR reads take the same (zero) time as SDR.
 * Event routing (EVSYS users), every waveform output, capture, and the DMAC's
   CRC engine, as the table says.
 * `CTRLB.DETACH` and `DADD` are the only USB signalling beyond
@@ -186,6 +195,12 @@ HardFault and the PAC's flag, a store to its `INTFLAG` let through.
 generic clock converting the scaled I/O supply and the bandgap against
 VDDANA, one conversion per RESRDY interrupt while the core sleeps; and ADC0
 free-running into a DMAC channel through its RESRDY request.
+
+`tests/samd51_storage.rs` does the same for the storage controllers: the
+QSPI reading a W25Q's JEDEC ID through its window, programming a word,
+polling the status register and reading the window as memory with a
+fast-read frame; SDHC0 bringing a card up and reading a block by ADMA2;
+and an empty socket reading no card.
 
 Each runs under the interpreter, and under `engine = "jit"` and
 `"jit-host"` with `RSEMU_V7M_ENGINE` set (`--features

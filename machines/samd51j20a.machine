@@ -23,23 +23,30 @@
 # What is not here
 # ---------------------------------------------------------------------------
 #
-# FREQM, HMATRIX, PDEC, AC, PUKCC, QSPI, CCL, the DAC, I2S, PCC, SDHC0 and
-# the PTC touch controller (which works through ADC0, and reads 0 V there)
-# are placeholders (`samd51.absent`): they read zero and ignore writes, so a
-# firmware that only configures them runs on and one that waits on them
-# waits forever. The QSPI memory (0x04000000), the CMCC's own RAM
-# (0x03000000) and PUKCC's ROM and RAM are not mapped. docs/platforms/samd51.md
-# says what each modelled block leaves out.
+# FREQM, HMATRIX, PDEC, AC, PUKCC, CCL, the DAC, I2S, PCC and the PTC touch
+# controller (which works through ADC0, and reads 0 V there) are placeholders
+# (`samd51.absent`): they read zero and ignore writes, so a firmware that
+# only configures them runs on and one that waits on them waits forever. The
+# CMCC's own RAM (0x03000000) and PUKCC's ROM and RAM are not mapped.
+# docs/platforms/samd51.md says what each modelled block leaves out.
 #
-# Every modelled block names the PAC and its PAC peripheral identifier
-# (`pac = pac, perid = N`, the DFP's ID_* numbers), and refuses a store with a
-# bus fault while the PAC write-protects it, except to the registers its
-# chapter exempts (DS §27.5.2.3).
+# The QSPI drives the SPI bus `qspi-bus` names, its memory window at
+# 0x04000000. Nothing is on that bus here: an embedder, or a board built on
+# this one, attaches the serial flash (a `flash.spinor` at chip select 0).
+# SDHC0 drives the card socket `sdhc0`, into which `--drive sd=card.img` puts
+# a card; without one the socket is empty.
+#
+# Every modelled block on a peripheral bridge names the PAC and its PAC
+# peripheral identifier (`pac = pac, perid = N`, the DFP's ID_* numbers), and
+# refuses a store with a bus fault while the PAC write-protects it, except to
+# the registers its chapter exempts (DS §27.5.2.3). SDHC0 is on the AHB
+# matrix and has no PAC identifier.
 
 machine "samd51j20a" {
   param console = "console"     # SERCOM0 as a USART
   param seed    = 1
   param usb-bus = "usb"         # the USB device port's far end
+  param qspi-bus = "qspi"       # the QSPI's SPI bus, where a serial flash goes
   # Which execution engine the core runs on: `interp`, `jit` or `jit-host`
   # (`cpu.arm.v7m`'s `engine`, which needs `cpu-arm-v7m-lift` and `jit`).
   # All three reach the same state hash; the interpreter is the oracle.
@@ -124,6 +131,10 @@ machine "samd51j20a" {
   object usb     "samd51.usb"     { space = mem, bus = usb-bus, pac = pac, perid = 32 }
   object aes     "samd51.aes"     { pac = pac, perid = 73 }
   object icm     "samd51.icm"     { space = mem, pac = pac, perid = 75 }
+  # CLK_QSPI_AHB is on the AHB, so SPI-mode words are timed in CPU clocks.
+  object qspi    "samd51.qspi"    { clock = cpuclk, spi = qspi-bus, seed = seed, pac = pac, perid = 77 }
+  object sdhc0   "samd51.sdhc"    { space = mem, slot = "sdhc0" }
+  object sdcard  "sd.card"        { drive = "sd", slot = "sdhc0" }
 
   object sercom0 "samd51.sercom" { clock = gclk_s0, port = console, spi = "sercom0-spi", i2c = "sercom0-i2c", pac = pac, perid = 12 }
   object sercom1 "samd51.sercom" { clock = gclk_s1, port = "sercom1", spi = "sercom1-spi", i2c = "sercom1-i2c", pac = pac, perid = 13 }
@@ -151,13 +162,11 @@ machine "samd51j20a" {
   object adc1 "samd51.adc" { clock = gclk_adc1, client = true, pac = pac, perid = 104 }
 
   # What is on the die and not in the model; see the header.
-  object sdhc0   "samd51.absent" { size = 0xc00 }
   object freqm   "samd51.absent" { }
   object hmatrix "samd51.absent" { }
   object pdec    "samd51.absent" { }
   object ac      "samd51.absent" { }
   object pukcc   "samd51.absent" { }
-  object qspi    "samd51.absent" { }
   object ccl     "samd51.absent" { }
   object dac     "samd51.absent" { }
   object i2s     "samd51.absent" { }
@@ -168,6 +177,7 @@ machine "samd51j20a" {
   # ---------------------------------------------------------------------
   map mem 0x00000000 size 1M    = nvmctrl.flash
   map mem 0x00800000 size 32K   = nvmctrl.aux     # CB, user row, signature pages
+  map mem 0x04000000 size 16M   = qspi.mem        # the QSPI's serial memory
   map mem 0x20000000 size 256K  = ram
   map mem 0x44000000 size 128K  = nvmctrl.seeprom # SmartEEPROM: data, then registers at +0x10000
   map mem 0x47000000 size 8K    = bkupram
@@ -337,6 +347,8 @@ machine "samd51j20a" {
   wire aes.irq           -> cpu.irq130
   wire trng.irq          -> cpu.irq131
   wire icm.irq           -> cpu.irq132
+  wire qspi.irq          -> cpu.irq134
+  wire sdhc0.irq         -> cpu.irq135
 
   # The EIC's lines come from whichever pin the PORT has on function A, and
   # its NMI from PA08 (pio/samd51j20a.h).
@@ -372,6 +384,8 @@ machine "samd51j20a" {
   wire sercom4.dma-tx -> dmac.trig13
   wire sercom5.dma-rx -> dmac.trig14
   wire sercom5.dma-tx -> dmac.trig15
+  wire qspi.dma-rx    -> dmac.trig83    # QSPI_DMAC_ID_RX
+  wire qspi.dma-tx    -> dmac.trig84    # QSPI_DMAC_ID_TX
 
   # The AES engine's input and output requests (AES_DMAC_ID_WR/RD).
   wire aes.dma-wr -> dmac.trig81

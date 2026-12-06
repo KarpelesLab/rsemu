@@ -3478,9 +3478,10 @@ machine-nrf52840 = ["machine-nrf52832"]
 # names): a Microchip ATSAMD51J20A -- the BitBox02's part -- a Cortex-M4F at up
 # to 120 MHz with 1 MiB of flash, 256 KiB of SRAM and 8 KiB of backup RAM,
 # booting from flash on the DFLL48M, with SERCOM0 on the terminal and the USB
-# device on a USB bus the embedder reaches. The clock system re-rates the core
+# device on a USB bus the embedder reaches, SDHC0 on an SD card socket and the
+# QSPI on an SPI bus for a serial flash. The clock system re-rates the core
 # and the generic clocks as the firmware programs them. Blocks without a class
-# (the ADCs, the DAC, PUKCC, QSPI, the PTC, ...) are read-as-zero
+# (the ADCs, the DAC, PUKCC, the PTC, ...) are read-as-zero
 # placeholders. docs/platforms/samd51.md has the account. Adds no dependencies
 # beyond `dev-samd51`'s.
 machine-samd51j20a = ["cpu-arm-v7m", "cpu-arm-v7m-fp", "dev-samd51"]
@@ -3733,10 +3734,11 @@ dev-nrf52 = ["bus-spi", "bus-i2c", "dep:purecrypto"]
 # written once, and the blocks an ATSAMD51 firmware such as the BitBox02's
 # talks to. Written from Microchip's SAM D5x/E5x Family Data Sheet
 # (DS60001507), with register offsets from the Apache-2.0 SAMD51 device family
-# pack. Needs `bus-spi`, `bus-i2c` and `bus-usb` for the SERCOMs and the USB
-# device, and `purecrypto` (permitted) for the AES and ICM hashes. `no_std +
+# pack. Needs `bus-spi`, `bus-i2c` and `bus-usb` for the SERCOMs, the QSPI and
+# the USB device, `dev-sd-card` for the card the SDHC drives, and `purecrypto`
+# (permitted) for the AES and ICM hashes. `no_std +
 # alloc`, no `unsafe`.
-dev-samd51 = ["bus-spi", "bus-i2c", "bus-usb", "dep:purecrypto"]
+dev-samd51 = ["bus-spi", "bus-i2c", "bus-usb", "dev-sd-card", "dep:purecrypto"]
 
 # The RP2350A board (machines/rp2350a.machine plus the classes it names): a
 # Raspberry Pi RP2350A as a Pico 2 carries it -- two Cortex-M33 cores with

@@ -23,9 +23,11 @@
 //! | [`pac`] | `samd51.pac` | the peripheral access controller: write protection, which each block enforces on its stores, and the access-error flags |
 //! | [`pm`] | `samd51.pm` | the power manager: sleep configuration, `SLEEPRDY` |
 //! | [`port`] | `samd51.port` | the I/O pin controller: direction, output, input, pulls, multiplexing, a wire per pin, the EIC lines |
+//! | [`qspi`] | `samd51.qspi` | the quad SPI interface: an SPI host, or a serial-memory controller with the memory window at `0x04000000`, on an SPI bus |
 //! | [`ramecc`] | `samd51.ramecc` | the RAM ECC monitor, which never sees an error |
 //! | [`rstc`] | `samd51.rstc` | the reset controller: `RCAUSE`, and the inputs that reset the machine |
 //! | [`rtc`] | `samd51.rtc` | the RTC: 32- and 16-bit counters with compares, a clock/calendar with alarms, backup registers |
+//! | [`sdhc`] | `samd51.sdhc` | the SD/MMC host controller: SD Host Controller 3.00 registers, PIO, SDMA and ADMA2, driving a `sd.card` |
 //! | [`sercom`] | `samd51.sercom` | SERCOM0–5: a USART on a character port, an SPI master or an I²C master, with DMA requests |
 //! | [`supc`] | `samd51.supc` | the supply controller: BOD33, regulator and references, always ready |
 //! | [`tc`] | `samd51.tc` | TC0–TC7: 8/16/32-bit counters on a generic clock, prescaler, compare match, overflow, one-shot, double buffering |
@@ -144,9 +146,11 @@ classes! {
     pac,
     pm,
     port,
+    qspi,
     ramecc,
     rstc,
     rtc,
+    sdhc,
     sercom,
     supc,
     tc,
