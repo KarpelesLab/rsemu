@@ -12,10 +12,12 @@
 //! | Module | Class | Covers |
 //! | --- | --- | --- |
 //! | [`aes`] | `esp32.aes` | the AES accelerator: one AES-128/192/256 block per start, the ESP32's key and text byte orders; the S3's Typical mode |
+//! | [`anactl`] | `esp32.ana-ctl` | the analog-control registers at `0x6000e000`: `ANA_CONFIG` and the S3's analog I2C master, stored, the BBPLL reading calibrated |
 //! | [`boot`] | `esp32.boot` | the mask ROM's part done in the open: a stand-in ROM, and a direct boot of an app image off the flash |
 //! | [`cache`] | `esp32.cache`, `esp32s3.cache` | the flash and PSRAM caches' MMUs: virtual pages onto the SPI flash and PSRAM arrays |
 //! | [`dport`] | `esp32.dport` | the ESP32's DPORT: the APP CPU's reset, clock gate, stall and boot address, the cross-core interrupts, the interrupt matrix, cache control |
 //! | [`efuse`] | `esp32.efuse` | the eFuse controller: the blocks as data (MAC, chip revision, keys), read and program commands |
+//! | [`extmem`] | `esp32s3.extmem` | the ESP32-S3's cache control registers: stored, every operation done at once, both caches idle |
 //! | [`gdma`] | `esp32s3.gdma` | the ESP32-S3's general DMA: five RX and five TX channels walking linked-list descriptors, and the [`gdma::GdmaLink`] seam its peripherals push to and pull from |
 //! | [`gpio`] | `esp32.gpio` | GPIO: pins as wires both ways, the output and enable latches, pin interrupts, the matrix's select registers |
 //! | [`i2c`] | `esp32.i2c` | an I2C controller in master mode: the command list, the 32-byte TX/RX FIFOs, the interrupts, on a [`crate::bus::i2c`] bus (both parts) |
@@ -62,12 +64,14 @@ use crate::core::wire::{Level, WireSource};
 use crate::machine::validate::ClassSchema;
 
 pub mod aes;
+pub mod anactl;
 pub mod boot;
 pub mod cache;
 mod camrx;
 mod dmadesc;
 pub mod dport;
 pub mod efuse;
+pub mod extmem;
 pub mod gdma;
 pub mod gpio;
 pub mod i2c;
@@ -76,6 +80,8 @@ pub mod intmatrix;
 pub mod lcdcam;
 pub mod ledc;
 pub mod rng;
+#[cfg(feature = "cpu-xtensa")]
+pub(crate) mod rom;
 pub mod rsa;
 pub mod rtc;
 pub mod sha;
@@ -434,10 +440,12 @@ pub(crate) fn port_index(port: &str, prefix: &str, limit: usize) -> Option<usize
 /// If something already claimed one of the names.
 pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     aes::register(registry)?;
+    anactl::register(registry)?;
     boot::register(registry)?;
     cache::register(registry)?;
     dport::register(registry)?;
     efuse::register(registry)?;
+    extmem::register(registry)?;
     gdma::register(registry)?;
     gpio::register(registry)?;
     i2c::register(registry)?;
@@ -466,10 +474,12 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// If one of the names is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     aes::bind(bindings)?;
+    anactl::bind(bindings)?;
     boot::bind(bindings)?;
     cache::bind(bindings)?;
     dport::bind(bindings)?;
     efuse::bind(bindings)?;
+    extmem::bind(bindings)?;
     gdma::bind(bindings)?;
     gpio::bind(bindings)?;
     i2c::bind(bindings)?;
@@ -496,9 +506,11 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schemas() -> Vec<ClassSchema> {
     let mut all = alloc::vec![
         aes::schema(),
+        anactl::schema(),
         boot::schema(),
         dport::schema(),
         efuse::schema(),
+        extmem::schema(),
         gdma::schema(),
         gpio::schema(),
         i2c::schema(),

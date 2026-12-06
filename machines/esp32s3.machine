@@ -6,19 +6,20 @@
 #
 # Two Xtensa LX7 cores at 240 MHz, 512 KiB of internal SRAM, and in the
 # package 8 MiB of flash and 8 MiB of octal PSRAM, both behind the cache MMU;
-# the Jade Plus's 320x170 ST7789 on SPI2 with its D/C on GPIO 48 (Jade's
-# configs/sdkconfig_dev_jade_v2.defaults and main/Kconfig.projbuild, MIT, for
-# the board's pins and sizes), and its camera on LCD_CAM.
+# the Jade Plus's 320x170 ST7789 on SPI2 with its D/C on GPIO 48, and its
+# camera on LCD_CAM.
 #
 # ---------------------------------------------------------------------------
 # How it boots
 # ---------------------------------------------------------------------------
 #
-# As `esp32` does: `boot` (esp32.boot) maps and loads the ESP-IDF app image at
-# flash offset `app-offset` and starts core 0 at its entry. Core 1 is held in
-# reset until core 0 releases it through SYSTEM, and starts at the address
-# the stand-in ROM's ets_set_appcpu_boot_addr kept in
-# SYSTEM_CORE_1_CONTROL_1. No part of Espressif's ROM is shipped.
+# As `esp32` does: `boot` (esp32.boot) loads the second-stage bootloader at
+# flash offset 0x0 if there is one, else the ESP-IDF app image at
+# `app-offset` directly, whenever core 0 starts, and the behavioural model of
+# the ROM answers the calls into it. Core 1 is held in reset until core 0
+# releases it through SYSTEM, and starts at the address
+# ets_set_appcpu_boot_addr kept in SYSTEM_CORE_1_CONTROL_1. No part of
+# Espressif's ROM is shipped; `--media rom=` supplies the user's own dump.
 #
 # ---------------------------------------------------------------------------
 # What is modelled, and what is a placeholder
@@ -48,6 +49,7 @@ machine "esp32s3" {
   param flash-size = 8M
   param psram-size = 8M
   param app-offset = 0x10000
+  param boot-mode = "auto"
   param seed = 1
   param flash-encryption = false
   param secure-boot = false
@@ -145,7 +147,6 @@ machine "esp32s3" {
   object iomux     "ram" { size = 4K }    # 0x60009000: IO_MUX pad configuration
   object rtcio     "ram" { size = 1K }    # 0x60008400: RTC IO
   object sens      "ram" { size = 1K }    # 0x60008800: SENS
-  object extmem    "ram" { size = 4K }    # 0x600c4000: EXTMEM cache control
   object sensitive "ram" { size = 4K }    # 0x600c1000: the permission controller
   object hmac      "ram" { size = 4K }    # 0x6003e000: HMAC (not here)
   object ds        "ram" { size = 4K }    # 0x6003d000: Digital Signature (not here)
@@ -153,10 +154,17 @@ machine "esp32s3" {
   object usbotg    "ram" { size = 256K }  # 0x60080000: USB OTG, dwc2-class (not here)
   object bt        "ram" { size = 4K }    # 0x60011000: Bluetooth (not here)
   object wifi      "ram" { size = 8K }    # 0x60033000: Wi-Fi MAC (not here)
+  object fe        "ram" { size = 8K }    # 0x60005000: radio front end, FE2 and FE (not here)
+  object nrx       "ram" { size = 1K }    # 0x6001cc00: radio NRX (not here)
+  object bb        "ram" { size = 4K }    # 0x6001d000: baseband (not here)
+  object extmem    "esp32s3.extmem" { }   # 0x600c4000: EXTMEM cache control
+  object anactl    "esp32.ana-ctl" { }    # 0x6000e000: the analog I2C master (stored)
+  object assist    "ram" { size = 4K }    # 0x600ce000: ASSIST_DEBUG (PC logging, stack monitor)
+  object saradc    "ram" { size = 4K }    # 0x60040000: APB_SARADC (the RNG's entropy source)
 
   # -- the boot stand-in, last ----------------------------------------------------
   object boot "esp32.boot" {
-    chip = "esp32s3", space = mem, bus = "flash", app-offset = app-offset
+    chip = "esp32s3", space = mem, bus = "flash", app-offset = app-offset, boot = boot-mode
     processors = [cpu0, cpu1], rom = "rom?"
   }
 
@@ -175,15 +183,19 @@ machine "esp32s3" {
   map mem 0x60002000 size 0x400     = spi1
   map mem 0x60003000 size 0x400     = spi0
   map mem 0x60004000 size 0x800     = gpio
+  map mem 0x60005000 size 8K        = fe
   map mem 0x60007000 size 0x200     = efuse
   map mem 0x60008000 size 0x400     = rtc
   map mem 0x60008400 size 1K        = rtcio
   map mem 0x60008800 size 1K        = sens
   map mem 0x60009000 size 4K        = iomux
+  map mem 0x6000e000 size 0x100     = anactl
   map mem 0x60010000 size 0x100     = uart1
   map mem 0x60011000 size 4K        = bt
   map mem 0x60013000 size 4K        = i2c0
   map mem 0x60019000 size 4K        = ledc
+  map mem 0x6001cc00 size 1K        = nrx
+  map mem 0x6001d000 size 4K        = bb
   map mem 0x6001f000 size 0x100     = timg0
   map mem 0x60020000 size 0x100     = timg1
   map mem 0x60023000 size 0x100     = systimer
@@ -202,6 +214,7 @@ machine "esp32s3" {
   map mem 0x6003d000 size 4K        = ds
   map mem 0x6003e000 size 4K        = hmac
   map mem 0x6003f000 size 4K        = gdma
+  map mem 0x60040000 size 4K        = saradc
   map mem 0x60041000 size 4K        = lcdcam
   map mem 0x60080000 size 256K      = usbotg
   map mem 0x600c0000 size 4K        = system
@@ -209,6 +222,7 @@ machine "esp32s3" {
   map mem 0x600c2000 size 4K        = intmatrix
   map mem 0x600c4000 size 4K        = extmem
   map mem 0x600c5000 size 0x800     = cache.mmu
+  map mem 0x600ce000 size 4K        = assist
   map mem 0x600fe000 size 8K        = rtcfast
 
   # -- the cores' controls ---------------------------------------------------------

@@ -4888,14 +4888,16 @@ dev-esp32 = ["bus-spi", "bus-uart", "bus-i2c", "dev-flash-spinor", "dev-psram-qs
 # The `esp32` board (machines/esp32.machine): an ESP32-D0WDQ6-V3, two Xtensa
 # LX6 cores at 240 MHz, 520 KiB of SRAM, 4 MiB of flash and 4 MiB of PSRAM
 # behind the cache, wired as the Blockstream Jade v1.1 wires its ST7789
-# display. Boots an ESP-IDF app image directly off the flash. Adds no
-# dependencies.
-machine-esp32 = ["cpu-xtensa", "dev-esp32", "dev-st77xx"]
+# display and its AXP192 power management IC. Boots an ESP-IDF flash through
+# its second-stage bootloader, or an app image directly, on a behavioural
+# model of the mask ROM. Adds no dependencies.
+machine-esp32 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-axp192"]
 
 # The `esp32s3` board (machines/esp32s3.machine): an ESP32-S3-PICO-1-N8R8, two
 # Xtensa LX7 cores at 240 MHz, 512 KiB of SRAM, 8 MiB of flash and 8 MiB of
 # PSRAM in the package behind the cache MMU, wired as the Jade Plus wires its
-# ST7789 display. Boots an ESP-IDF app image directly off the flash. Adds no
+# ST7789 display. Boots an ESP-IDF flash through its second-stage bootloader,
+# or an app image directly, on a behavioural model of the mask ROM. Adds no
 # dependencies.
 machine-esp32s3 = ["cpu-xtensa", "dev-esp32", "dev-st77xx"]
 

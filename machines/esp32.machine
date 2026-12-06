@@ -6,27 +6,33 @@
 #
 # Two Xtensa LX6 cores at 240 MHz (PRO and APP), 520 KiB of internal SRAM,
 # 4 MiB of SPI flash and 4 MiB of PSRAM behind the cache, and the Jade's
-# 135x240 ST7789 on SPI2 with its D/C on GPIO 13 (Jade's configs/
-# sdkconfig_dev_jade_v1_1.defaults and main/Kconfig.projbuild, MIT, read for
-# the board's pins and sizes).
+# 135x240 ST7789 on SPI2 with its D/C on GPIO 13, and its AXP192 power
+# management IC on I2C0 at 0x34, which Jade's firmware programs at start-up
+# and waits for (found by running the firmware: Jade is GPL-3.0 as a
+# collection, and its source is not read here).
 #
 # ---------------------------------------------------------------------------
 # How it boots
 # ---------------------------------------------------------------------------
 #
-# rsemu ships no part of Espressif's mask ROM. `boot` (esp32.boot) does
-# instead what the ROM and the second-stage bootloader leave behind for an
-# app: it reads the ESP-IDF app image at flash offset `app-offset` (0x10000,
-# the first app slot of the usual partition table), maps its flash segments
-# through the cache MMU on both cores' tables, copies the rest into RAM and
-# starts the PRO CPU at the entry with a ROM-like stack. Jade's published
-# firmware is exactly such an app image, with no bootloader.
+# rsemu ships no part of Espressif's mask ROM. `boot` (esp32.boot) does what
+# the ROM does at reset, and a behavioural model of the ROM answers the calls
+# ESP-IDF code makes into it (src/dev/esp32/rom; addresses from Espressif's
+# published ROM linker scripts). Whenever the PRO CPU starts - power-on, and
+# a reset of the CPU alone, which is how esp_restart() restarts - the boot
+# loads the second-stage bootloader at flash offset 0x1000 if there is one,
+# as the ROM does, and ESP-IDF's bootloader takes it from there; with none
+# (`boot-mode = "app"` forces this), it boots the app image at `app-offset`
+# (0x10000, the first app slot) directly: its flash segments mapped through
+# the cache MMU on both cores' tables, the rest copied into RAM. Jade's
+# published firmware is such an app image, with no bootloader.
 #
 # The APP CPU is held in reset until the PRO CPU releases it through DPORT,
-# and then starts at the address ets_set_appcpu_boot_addr was given - the one
-# ROM function the stand-in ROM has, at its published address. Any other ROM
-# function is an illegal instruction unless `--media rom=` supplies a ROM
-# image (raw, the user's own dump; never committed, never fetched).
+# and then starts at the address ets_set_appcpu_boot_addr was given. A ROM
+# function the model does not have says so on the console, by name.
+# `--media rom=` (and `rom-data=`) supplies a ROM image instead - raw, the
+# user's own dump, never committed, never fetched - and Espressif's own code
+# runs in place of the model.
 #
 # ---------------------------------------------------------------------------
 # What is modelled, and what is a placeholder
@@ -50,6 +56,7 @@ machine "esp32" {
   param flash-size = 4M
   param psram-size = 4M
   param app-offset = 0x10000
+  param boot-mode = "auto"
   param seed = 1
   param flash-encryption = false
   param secure-boot = false
@@ -94,7 +101,9 @@ machine "esp32" {
 
   # -- flash, PSRAM and the cache ----------------------------------------------
   object flash "flash.spinor" { size = flash-size, bus = "flash", cs = 0, image = "flash" }
-  object psram "psram.qspi"   { size = psram-size, bus = "flash", cs = 1 }
+  # The PSRAM's first EID byte carries its density in bits 7:5 (1 is 32
+  # Mbit, the Jade's 4 MiB part), which is how ESP-IDF sizes it.
+  object psram "psram.qspi"   { size = psram-size, bus = "flash", cs = 1, eid = 0x200000000000 }
   object cache "esp32.cache"  { bus = "flash", processors = [cpu0, cpu1] }
 
   # -- system blocks -----------------------------------------------------------
@@ -139,6 +148,7 @@ machine "esp32" {
     bus = "spi2", cs = 0
   }
   object camsensor "camera.sensor" { model = camera, bus = "i2c1", port = "dvp0" }
+  object pmu "xpowers.axp192" { bus = "i2c0", clock = slowclk }
 
   # -- placeholders: storage, not models (see the header) ---------------------
   object iomux "ram" { size = 4K }      # 0x3ff49000: IO_MUX pad configuration
@@ -148,10 +158,11 @@ machine "esp32" {
   object bt    "ram" { size = 4K }      # 0x3ff51000: Bluetooth (not here)
   object bb    "ram" { size = 4K }      # 0x3ff5d000: baseband (not here)
   object wifi  "ram" { size = 8K }      # 0x3ff73000: Wi-Fi MAC (not here)
+  object anactl "esp32.ana-ctl" { }    # 0x6000e000: ANA_CONFIG (stored)
 
   # -- the boot stand-in, last: it writes into the RAM above at every reset ---
   object boot "esp32.boot" {
-    chip = "esp32", space = mem, bus = "flash", app-offset = app-offset
+    chip = "esp32", space = mem, bus = "flash", app-offset = app-offset, boot = boot-mode
     processors = [cpu0, cpu1], rom = "rom?", rom-data = "rom-data?"
   }
 
@@ -193,18 +204,21 @@ machine "esp32" {
   map mem 0x3ff90000 size 64K       = boot.rom-data
   map mem 0x3ffae000 size 200K      = sram2
   map mem 0x3ffe0000 size 128K      = sram1
-  map mem 0x40000000 size 384K      = boot.rom
-  map mem 0x40060000 size 0x100     = boot.trampoline
+  map mem 0x40000000 size 0x6ff00   = boot.rom
+  map mem 0x4006ff00 size 0x100     = boot.trampoline
   map mem 0x40070000 size 192K      = sram0
   map mem 0x400c0000 size 8K        = rtcfast
   map mem 0x400c2000 size 0xb3e000  = cache.irom
   map mem 0x50000000 size 8K        = rtcslow
-  # The AHB views of the UART and I2C FIFOs.
+  # The AHB views of the UART and I2C FIFOs, and of the RNG (ESP-IDF reads
+  # `WDEV_RNG_REG` there).
   map mem 0x60000000 size 0x100     = uart0
+  map mem 0x6000e000 size 0x100     = anactl
   map mem 0x60010000 size 0x100     = uart1
   map mem 0x6001301c size 4         = i2c0.fifo
   map mem 0x6002701c size 4         = i2c1.fifo
   map mem 0x6002e000 size 0x100     = uart2
+  map mem 0x60035144 size 4         = rng
 
   # -- the cores' controls ---------------------------------------------------------
   wire dport.app-reset -> cpu1.reset

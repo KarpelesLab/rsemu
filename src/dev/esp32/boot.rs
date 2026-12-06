@@ -1,95 +1,112 @@
-//! What the mask ROM and the second-stage bootloader do for an app, done in
-//! the open: a stand-in for the ROM, and a direct boot of an ESP-IDF app
-//! image off the flash.
+//! What the mask ROM does at reset, done in the open: a stand-in for the
+//! ROM, and the boot it performs — the second-stage bootloader off the flash
+//! as the ROM loads it, or an ESP-IDF app image directly.
 //!
 //! # Why not the ROM
 //!
 //! rsemu does not ship Espressif's ROM, and nothing here is derived from it.
 //! On silicon the ROM reads the strapping pins and the eFuses, loads the
-//! second-stage bootloader from flash offset `0x1000`, and that loader reads
-//! the partition table, maps the app's flash-resident segments through the
-//! cache MMU, copies the rest into internal RAM and jumps to the entry
-//! point. Jade's published images carry no second-stage bootloader at all —
-//! they are app images (`esp_image_header_t`), flashed into an app slot — so
-//! the board does what those two stages are *documented* to leave behind,
-//! from the image format and the TRM, and starts the PRO CPU at the app's
-//! entry.
+//! second-stage bootloader from flash offset `0x1000` (ESP32) or `0x0`
+//! (S3), and that loader reads the partition table, maps the app's
+//! flash-resident segments through the cache MMU, copies the rest into
+//! internal RAM and jumps to the entry point. Both programs then call into
+//! the ROM for hundreds of services; `super::rom` answers those calls.
 //!
-//! # The direct boot
+//! # What is booted
 //!
-//! At bind and at every reset, the app image at flash offset `app-offset`
-//! (ESP-IDF's `esp_app_format.h`, read as data): a 24-byte header — magic
-//! `0xE9`, segment count, SPI mode and size, the entry point, the chip id
-//! (0 for the ESP32, 9 for the S3) and the revision range — then up to 16
-//! segments, each a load address, a length and the bytes. For each segment:
+//! At bind and at every reset (`boot`, default `auto`):
 //!
-//! * one whose load address is in a flash window — the ESP32's DROM
-//!   (`0x3f40_0000`) and IROM (`0x400c_2000`..`0x40c0_0000`), the S3's DBUS
-//!   (`0x3c00_0000`) and IBUS (`0x4200_0000`) — is **mapped**: every 64 KiB
-//!   page it covers gets an MMU entry pointing at the flash page its bytes
-//!   are in, on both CPUs' tables, written through the address space as a
-//!   bootloader writes them (ESP32 TRM v5.9 §4.3.2.2; the S3's table at
-//!   `0x600c_5000`). The image keeps each such segment congruent with its
-//!   address modulo 64 KiB, which is what makes that possible.
-//! * every other segment — internal RAM, RTC memory — is **copied** to its
-//!   load address through the address space.
+//! * **The second-stage bootloader**, when the flash holds a well-formed
+//!   image (`esp_app_format.h`, read as data) at the ROM's offset and
+//!   `boot` is not `app`: every segment is copied to its load address, as
+//!   the ROM's loader does, and the PRO CPU starts at its entry. ESP-IDF's
+//!   bootloader then does the rest itself — partition table, OTA data, the
+//!   app's segments, the MMU.
+//! * **The app directly** otherwise (`boot = "app"`, or a flash with no
+//!   bootloader): the image at `app-offset` (0x10000 by default), with
+//!   every flash-resident segment **mapped** — each 64 KiB page it covers
+//!   gets an MMU entry pointing at the flash page its bytes are in, on both
+//!   CPUs' tables, written through the address space as a bootloader writes
+//!   them (ESP32 TRM v5.9 §4.3.2.2; the S3's table at `0x600c_5000`) — and
+//!   every other segment **copied**. The flash windows are the ESP32's DROM
+//!   (`0x3f40_0000`) and IROM (`0x400c_2000`..`0x40c0_0000`) and the S3's
+//!   DBUS (`0x3c00_0000`) and IBUS (`0x4200_0000`); the image keeps each such
+//!   segment congruent with its address modulo 64 KiB, which is what makes
+//!   that possible.
 //!
-//! The checksum byte (the XOR of every segment byte with `0xEF`, at the end
-//! of the 16-byte-padded segments) is checked and a mismatch reported, not
-//! refused; so is a chip id that does not match the board.
+//! An image is a 24-byte header — magic `0xE9`, segment count, SPI mode and
+//! size, the entry point, the chip id (0 for the ESP32, 9 for the S3) and
+//! the revision range — then up to 16 segments, each a load address, a
+//! length and the bytes. The checksum byte (the XOR of every segment byte
+//! with `0xEF`, at the end of the 16-byte-padded segments) is checked and a
+//! mismatch reported, not refused; so is a chip id that does not match the
+//! board.
+//!
+//! Before either, the ROM model (`super::rom`) is put back in the state
+//! the ROM's own boot leaves and initialises the RAM the ROM keeps for
+//! itself: the ESP32's `g_ticks_per_us_pro`/`_app`, the SPI flash driver's
+//! parameters.
 //!
 //! Then the PRO CPU's reset address (the core's
 //! [`ExportId::RESET_ADDRESS`]) is pointed at a **trampoline** — rsemu's own
-//! eight instructions in a 256-byte page the machine maps in reserved
-//! address space (`0x4006_0000`, region `trampoline`) — that loads the
-//! stack pointer and `PS` a ROM leaves behind and jumps to the entry. The
-//! stack is the top of the internal RAM the ROM keeps for itself during boot
-//! (`stack-pro`; ESP-IDF's memory layout reserves it until startup has
-//! moved off it), and `PS` is user vector mode with the window overflow
-//! exceptions enabled, at interrupt level 0.
+//! few instructions in a 256-byte page the machine maps in reserved address
+//! space (region `trampoline`: `0x4006_0000` on the S3, past its ROM;
+//! `0x4006_ff00`, the last page of the ESP32's 448 KiB instruction ROM,
+//! past every function Espressif's linker script places there) — that
+//! loads the stack pointer and `PS` a ROM leaves behind and *calls* the
+//! entry with `CALLX4`, so the entry's frame has a caller for the window
+//! overflow handlers to spill. The stack is the top of the internal RAM the
+//! ROM keeps for itself during boot (`stack-pro`; ESP-IDF's memory layout
+//! reserves it until startup has moved off it), and `PS` is user vector
+//! mode with the window overflow exceptions enabled, at interrupt level 0.
 //!
 //! # The APP CPU
 //!
 //! ESP-IDF starts the APP CPU by calling the ROM's `ets_set_appcpu_boot_addr`
 //! and then releasing the core's reset through DPORT (ESP32) or SYSTEM (S3).
 //! The APP CPU's reset address points at the trampoline's second half,
-//! which loads `stack-app` and jumps to the address held in a register:
+//! which loads `stack-app` and calls the address held in a register:
 //! `DPORT_APPCPU_CTRL_D` (`APPCPU_BOOT_ADDR`) on the ESP32,
-//! `SYSTEM_CORE_1_CONTROL_1` (a message register) on the S3. The stand-in
-//! ROM's `ets_set_appcpu_boot_addr`, at the address the ROM's published
-//! linker script gives it (`esp32.rom.ld`: `0x4000689c`; `esp32s3.rom.ld`:
-//! `0x40000720` — symbol addresses, read as data), writes its argument
-//! there. That is the one ROM function modelled, by its documented ABI: a
-//! windowed call taking the entry point in `a2`.
+//! `SYSTEM_CORE_1_CONTROL_1` (a message register) on the S3 — where
+//! `ets_set_appcpu_boot_addr` puts its argument.
 //!
 //! # The stand-in ROM
 //!
-//! Region `rom` answers at `0x4000_0000` (the ESP32's 384 KiB internal ROM 0;
-//! the S3's 256 KiB ROM 0 and 128 KiB ROM 1), region `rom-data` at the data
-//! bus's view (the ESP32's separate 64 KiB ROM 1 at `0x3ff9_0000`; the S3's
-//! ROM 1 again, at `0x3ff0_0000`). Unless a ROM image is supplied, they hold:
+//! Region `rom` answers at `0x4000_0000` (the ESP32's instruction ROM up to
+//! the trampoline; the S3's 256 KiB ROM 0 and 128 KiB ROM 1), region
+//! `rom-data` at the data bus's view (the ESP32's separate 64 KiB ROM 1 at
+//! `0x3ff9_0000`; the S3's ROM 1 again, at `0x3ff0_0000`). Unless a ROM
+//! image is supplied, they hold:
 //!
 //! * the window overflow and underflow handlers of *Xtensa ISA Reference
 //!   Manual* §4.7.1.6 at `VECBASE`'s offsets — architecture-defined code
 //!   every windowed program needs before its own vectors are installed;
 //! * `j .` at every other vector and at the reset vector `0x4000_0400`, so
 //!   a stray exception parks where a debugger can see it;
-//! * `ets_set_appcpu_boot_addr`, above;
-//! * zeros everywhere else, which decode as `ILL`: a call into any other ROM
-//!   function raises `IllegalInstructionCause` at the function's address.
+//! * the ROM model's helper code (`super::rom`), past every published
+//!   symbol;
+//! * data ESP-IDF reads in place: the ESP32's newlib `_ctype_` table (C's
+//!   character classes) and its `__ctype_ptr__`, and the S3's
+//!   `ets_rom_layout_p` and the layout table it points to;
+//! * zeros everywhere else, which decode as `ILL`: a call to a ROM function
+//!   traps there, and the ROM model answers it — or, for a function it does
+//!   not model, says so on the console and lets the exception be taken.
 //!
-//! `rom = "rom"` (a media slot) loads a ROM image instead, for firmware that
-//! calls into the ROM: the user's own dump, a raw binary of the instruction
-//! ROM (and `rom-data` for the ESP32's data ROM). It is never committed and
-//! nothing fetches it. With a ROM image the APP CPU is left at the ROM's own
-//! reset vector, since the ROM keeps its boot address itself; the PRO CPU
-//! still starts at the app. ROM functions that depend on the ROM's own boot
-//! having run — its data and BSS initialised by the PRO CPU's reset path,
-//! which this boot skips — may not work.
+//! # A ROM image
 //!
-//! The device holds no state of its own (everything it writes is guest
-//! memory or a core's reset address, rebuilt at every boot), so it has no
-//! snapshot chunk.
+//! `rom = "rom"` (a media slot, `--media rom=`) loads a ROM image instead —
+//! the user's own dump, a raw binary of the instruction ROM from
+//! `0x4000_0000` (and `rom-data` for the ESP32's data ROM) — and the ROM
+//! model is not installed: Espressif's own code runs. It is never committed
+//! and nothing fetches it. The ESP32's image may run to the full 448 KiB;
+//! its last page is the trampoline's. The boot is the same, so the ROM's own
+//! reset path does not run: ROM functions that depend on data its boot
+//! initialises may not work, and the APP CPU is left at the ROM's reset
+//! vector, since the ROM keeps its boot address itself.
+//!
+//! The chunk this device saves is the ROM model's state; everything the boot
+//! writes is guest memory, which the snapshot holds, or a core's reset
+//! address, which a build rebuilds.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -106,6 +123,7 @@ use crate::core::props::{Media, Props, ValueKind};
 use crate::core::space::{
     AddressSpace, MemAttrs, RamStore, Region, RegionRef, RequesterId, RomStore, RomWrite,
 };
+use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::Width;
 use crate::machine::{BindCtx, Instance};
@@ -113,9 +131,13 @@ use crate::machine::{BindCtx, Instance};
 /// The class name.
 pub const CLASS_NAME: &str = "esp32.boot";
 
-/// Where the trampoline page sits: reserved instruction-bus space on both
-/// parts (ESP32 TRM Table 3.3-2; S3 TRM Table 4.3-1).
+/// Where the S3's trampoline page sits: reserved instruction-bus space
+/// past its ROM (S3 TRM Table 4.3-1).
 pub const TRAMPOLINE: u32 = 0x4006_0000;
+/// Where the ESP32's sits: the last 256 bytes of the instruction ROM's
+/// 448 KiB, past every function Espressif's ROM linker script places there
+/// (the last is at `0x400655ec`).
+pub const ESP32_TRAMPOLINE: u32 = 0x4006_ff00;
 /// The trampoline page's size.
 pub const TRAMPOLINE_LEN: u64 = 0x100;
 /// The app header's magic byte.
@@ -139,11 +161,17 @@ struct Part {
     stack_app: u32,
     /// The MMU table's base, and whether entries are per-CPU (ESP32).
     mmu: u32,
+    /// The trampoline page.
+    trampoline: u32,
+    /// Where the ROM looks for the second-stage bootloader.
+    bootloader: u64,
 }
 
 const ESP32: Part = Part {
     chip_id: 0,
-    rom_len: 384 << 10,
+    // The instruction ROM runs to 0x4007_0000 (the published symbols reach
+    // 0x400655ec); the last page is the trampoline's.
+    rom_len: (448 << 10) - TRAMPOLINE_LEN,
     rom_data_len: 64 << 10,
     set_boot_addr: 0x4000_689c,
     boot_addr_reg: 0x3ff0_0038,
@@ -152,6 +180,8 @@ const ESP32: Part = Part {
     stack_pro: 0x3ffe_3f00,
     stack_app: 0x3ffe_7f00,
     mmu: 0x3ff1_0000,
+    trampoline: ESP32_TRAMPOLINE,
+    bootloader: 0x1000,
 };
 
 const ESP32S3: Part = Part {
@@ -160,10 +190,14 @@ const ESP32S3: Part = Part {
     rom_data_len: 128 << 10,
     set_boot_addr: 0x4000_0720,
     boot_addr_reg: 0x600c_0004,
-    // The top of the S3's internal SRAM 1, below the region its ROM uses.
-    stack_pro: 0x3fce_b700,
-    stack_app: 0x3fce_9700,
+    // The ROM's own startup stacks, as ESP-IDF's S3 `bootloader.ld`
+    // documents the ROM's memory use: the PRO CPU's below `0x3fceb710`, the
+    // APP CPU's below `0x3fced710`.
+    stack_pro: 0x3fce_b710,
+    stack_app: 0x3fce_d710,
     mmu: 0x600c_5000,
+    trampoline: TRAMPOLINE,
+    bootloader: 0,
 };
 
 const fn part(chip: Chip) -> Part {
@@ -214,14 +248,14 @@ const fn s32i(t: u32, s: u32, off: u32) -> u32 {
     ((off >> 2) << 16) | (6 << 12) | (s << 8) | (t << 4) | 0x02
 }
 
+/// `callx4 as`: CALLX with `m` 3, `n` 1.
+const fn callx4(s: u32) -> u32 {
+    (s << 8) | 0xd0
+}
+
 /// `wsr.ps at`.
 const fn wsr_ps(t: u32) -> u32 {
     (1 << 20) | (3 << 16) | (230 << 8) | (t << 4)
-}
-
-/// `jx as`.
-const fn jx(s: u32) -> u32 {
-    (s << 8) | 0xa0
 }
 
 /// `entry as, frame`.
@@ -323,10 +357,20 @@ fn window_handlers(rom: &mut [u8]) {
     put3(rom, 0x140, &under12);
 }
 
-/// The stand-in ROM's bytes.
-fn stand_in(p: Part) -> Vec<u8> {
+/// The stand-in ROM's bytes, with the behavioural model's helper code
+/// (`helpers`: its address and bytes) when there is one.
+fn stand_in(p: Part, helpers: Option<(u32, &[u8])>) -> Vec<u8> {
     let mut rom = alloc::vec![0u8; p.rom_len as usize];
     window_handlers(&mut rom);
+    if let Some((at, code)) = helpers {
+        let off = (at - 0x4000_0000) as usize;
+        if let Some(dst) = rom.get_mut(off..off + code.len()) {
+            dst.copy_from_slice(code);
+        }
+    }
+    if p.chip_id == ESP32S3.chip_id {
+        rom_layout(&mut rom);
+    }
     // Every other vector, and the reset vector, parks.
     for off in [
         0x180, 0x1c0, 0x200, 0x240, 0x280, 0x2c0, 0x300, 0x340, 0x3c0, 0x400,
@@ -351,8 +395,96 @@ fn stand_in(p: Part) -> Vec<u8> {
     rom
 }
 
-/// The trampoline page for `entry`.
-fn trampoline(p: Part, entry_pc: u32) -> Vec<u8> {
+/// newlib's character classes (`ctype.h`: upper 0x01, lower 0x02, digit
+/// 0x04, space 0x08, punctuation 0x10, control 0x20, hex digit 0x40, blank
+/// 0x80) for 0..=255, as C's classification functions (C11 §7.4.1) define
+/// them in the "C" locale.
+fn ctype_class(c: u8) -> u8 {
+    let mut v = 0;
+    if c.is_ascii_uppercase() {
+        v |= 0x01;
+    }
+    if c.is_ascii_lowercase() {
+        v |= 0x02;
+    }
+    if c.is_ascii_digit() {
+        v |= 0x04;
+    }
+    if c == b' ' || (9..=13).contains(&c) {
+        v |= 0x08;
+    }
+    if c.is_ascii_punctuation() {
+        v |= 0x10;
+    }
+    if c.is_ascii_control() {
+        v |= 0x20;
+    }
+    if c.is_ascii_hexdigit() && !c.is_ascii_digit() {
+        v |= 0x40;
+    }
+    if c == b' ' {
+        v |= 0x80;
+    }
+    v
+}
+
+/// Where the ESP32's ROM keeps newlib's `_ctype_` (`esp32.rom.ld`), a data
+/// symbol ESP-IDF's code indexes directly: one byte for `EOF`, then 256.
+const ESP32_CTYPE: u32 = 0x3ff9_6354;
+/// And `__ctype_ptr__` (`esp32.rom.newlib-data.ld`).
+const ESP32_CTYPE_PTR: u32 = 0x3ff9_6350;
+
+/// The stand-in data ROM: zeros, and the tables ESP-IDF reads in place.
+fn stand_in_data(p: Part) -> Vec<u8> {
+    let mut data = alloc::vec![0u8; p.rom_data_len as usize];
+    if p.chip_id == ESP32.chip_id {
+        let at = (ESP32_CTYPE - 0x3ff9_0000) as usize + 1;
+        for c in 0..=255u8 {
+            data[at + usize::from(c)] = ctype_class(c);
+        }
+        // `__ctype_ptr__`, which newlib's classification macros index
+        // through, points at the table.
+        let ptr = (ESP32_CTYPE_PTR - 0x3ff9_0000) as usize;
+        data[ptr..ptr + 4].copy_from_slice(&ESP32_CTYPE.to_le_bytes());
+    }
+    data
+}
+
+/// The S3's `ets_rom_layout_p` (`esp32s3.rom.ld`: `0x3ff1fffc`, in ROM 1,
+/// which the instruction ROM holds at `0x5_0000`-`0x5_ffff` of its bytes)
+/// and the `ets_rom_layout_t` it points to (`esp32s3/rom/rom_layout.h`),
+/// which ESP-IDF's heap reads to find where the ROM's reserved RAM starts.
+/// The addresses are the ROM's memory use as ESP-IDF's S3 `bootloader.ld`
+/// documents it; the Bluetooth, Wi-Fi and USB ranges, which only those
+/// stacks read, are left empty.
+fn rom_layout(rom: &mut [u8]) {
+    const TABLE: u32 = 0x3ff1_ff00;
+    const POINTER: u32 = 0x3ff1_fffc;
+    let at = |a: u32| (a - 0x3ff0_0000 + 0x4_0000) as usize;
+    let fields: [u32; 6] = [
+        0x3fcd_7e00, // dram0_stack_shared_mem_start
+        0x3fce_ee34, // dram0_rtos_reserved_start
+        0x3fce_9710, // stack_sentry
+        0x3fce_b710, // stack
+        0x3fce_b710, // stack_sentry_app
+        0x3fce_d710, // stack_app
+    ];
+    for (i, v) in fields.iter().enumerate() {
+        let o = at(TABLE) + 4 * i;
+        if let Some(d) = rom.get_mut(o..o + 4) {
+            d.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let o = at(POINTER);
+    if let Some(d) = rom.get_mut(o..o + 4) {
+        d.copy_from_slice(&TABLE.to_le_bytes());
+    }
+}
+
+/// The trampoline page for `entry`; with `trap`, the PRO CPU's half begins
+/// with the ROM model's boot trap (`ILL`, which the model answers by loading
+/// the flash's image and stepping on).
+fn trampoline(p: Part, entry_pc: u32, trap: bool) -> Vec<u8> {
     let mut page = alloc::vec![0u8; TRAMPOLINE_LEN as usize];
     let lit = |page: &mut Vec<u8>, off: usize, v: u32| {
         page[off..off + 4].copy_from_slice(&v.to_le_bytes())
@@ -362,9 +494,15 @@ fn trampoline(p: Part, entry_pc: u32) -> Vec<u8> {
     lit(&mut page, 0x08, p.stack_app);
     lit(&mut page, 0x0c, p.boot_addr_reg);
     lit(&mut page, 0x10, PS_AT_ENTRY);
-    let t = TRAMPOLINE;
-    // The PRO CPU, at +0x20.
-    let pro = 0x20u32;
+    let t = p.trampoline;
+    // Each half loads the stack and `PS` and *calls* the entry with
+    // `CALLX4`, as a ROM's own frame would: the entry's frame then has a
+    // caller in the register file, and when the window-overflow handlers
+    // (ISA §4.7.1.6) spill that caller they store its `a1` where the
+    // entry's own spill will look for it. A jump would leave the root frame
+    // with no caller and the first deep enough spill reading garbage.
+    // The PRO CPU, at +0x20 (after the trap, with one).
+    let pro = 0x20u32 + if trap { 3 } else { 0 };
     put3(
         &mut page,
         pro as usize,
@@ -374,7 +512,8 @@ fn trampoline(p: Part, entry_pc: u32) -> Vec<u8> {
             wsr_ps(2),
             RSYNC,
             l32r(3, t + pro + 12, t + 0x04),
-            jx(3),
+            callx4(3),
+            J_SELF,
         ],
     );
     // The APP CPU, at +0x40.
@@ -389,16 +528,17 @@ fn trampoline(p: Part, entry_pc: u32) -> Vec<u8> {
             RSYNC,
             l32r(3, t + app + 12, t + 0x0c),
             l32i(3, 3, 0),
-            jx(3),
+            callx4(3),
+            J_SELF,
         ],
     );
     page
 }
 
-/// Where the PRO CPU enters the trampoline.
-pub const PRO_ENTRY: u32 = TRAMPOLINE + 0x20;
+/// Where the PRO CPU enters the trampoline, from the page's start.
+pub const PRO_ENTRY: u32 = 0x20;
 /// Where the APP CPU enters it.
-pub const APP_ENTRY: u32 = TRAMPOLINE + 0x40;
+pub const APP_ENTRY: u32 = 0x40;
 
 // ---------------------------------------------------------------------------
 // The image
@@ -509,6 +649,37 @@ pub struct Report {
     pub mapped: usize,
     /// Anything worth saying.
     pub notes: Vec<String>,
+    /// The flash offset the image was read from.
+    pub offset: u64,
+    /// Whether that image was a second-stage bootloader, loaded as the ROM
+    /// loads one, rather than an app booted directly.
+    pub bootloader: bool,
+}
+
+/// What the boot loads ([`Boot`]'s `boot` property).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BootMode {
+    /// The second-stage bootloader at the ROM's offset if one is there,
+    /// else the app at `app-offset`.
+    Auto,
+    /// The app at `app-offset`, directly, as Jade's published images want.
+    App,
+    /// The second-stage bootloader, or nothing.
+    Bootloader,
+}
+
+impl BootMode {
+    /// Every spelling a machine file may use.
+    pub const NAMES: &'static [&'static str] = &["auto", "app", "bootloader"];
+
+    fn from_name(name: &str) -> BootMode {
+        match name {
+            "app" => BootMode::App,
+            "bootloader" => BootMode::Bootloader,
+            _ => BootMode::Auto,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -520,27 +691,38 @@ struct Binding {
     error: Option<String>,
 }
 
-/// The boot stand-in.
-pub struct Boot {
+/// What the boot needs when it runs: at reset, and — with the ROM model —
+/// whenever the PRO CPU starts, as the ROM's own boot runs on every CPU
+/// reset.
+struct Inner {
     chip: Chip,
     part: Part,
     bus: Arc<SpiBus>,
     app_offset: u64,
+    mode: BootMode,
     rom_image: bool,
+    /// The behavioural model of the ROM, without a ROM image.
+    #[cfg(feature = "cpu-xtensa")]
+    model: Option<Arc<super::rom::Rom>>,
+    trampoline: Arc<RamStore>,
+    binding: Mutex<Binding>,
+}
+
+/// The boot stand-in.
+pub struct Boot {
+    inner: Arc<Inner>,
     rom: RegionRef,
     rom_data: RegionRef,
-    trampoline: Arc<RamStore>,
     trampoline_region: RegionRef,
     space_name: Option<String>,
     processors: Vec<String>,
-    binding: Mutex<Binding>,
 }
 
 impl fmt::Debug for Boot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Boot")
-            .field("chip", &self.chip)
-            .field("app_offset", &self.app_offset)
+            .field("chip", &self.inner.chip)
+            .field("app_offset", &self.inner.app_offset)
             .finish_non_exhaustive()
     }
 }
@@ -562,6 +744,7 @@ impl Boot {
         let chip = Chip::from_reader(&mut r)?;
         let bus_name = r.or_str("bus", "flash")?.to_string();
         let app_offset = r.or_addr("app-offset", 0x1_0000)?;
+        let mode = BootMode::from_name(r.or_enum("boot", "auto", BootMode::NAMES)?);
         let rom = media_bytes(r.optional_media("rom")?);
         let rom_data = media_bytes(r.optional_media("rom-data")?);
         let space_name = r.optional_str("space")?.map(ToString::to_string);
@@ -575,14 +758,22 @@ impl Boot {
         r.finish()?;
         let p = part(chip);
         let image = |bytes: Option<Arc<[u8]>>, len: u64, name: &str| -> Result<Option<Vec<u8>>> {
+            // The ESP32's dump may run to the instruction ROM's full 448
+            // KiB; its last page is the trampoline's.
+            let room = if chip == Chip::Esp32 && name == "rom" {
+                len + TRAMPOLINE_LEN
+            } else {
+                len
+            };
             match bytes {
-                Some(b) if b.len() as u64 > len => Err(Error::Property(format!(
+                Some(b) if b.len() as u64 > room => Err(Error::Property(format!(
                     "{CLASS_NAME}: the {name} image is {} bytes; the ROM is {len}",
                     b.len()
                 ))),
                 Some(b) => {
                     let mut v = b.to_vec();
                     v.resize(len as usize, 0);
+                    v.truncate(len as usize);
                     Ok(Some(v))
                 }
                 None => Ok(None),
@@ -590,14 +781,29 @@ impl Boot {
         };
         let rom_bytes = image(rom, p.rom_len, "rom")?;
         let rom_image = rom_bytes.is_some();
-        let rom_bytes = rom_bytes.unwrap_or_else(|| stand_in(p));
+        let bus = buses::attach(props, &bus_name)?;
+        #[cfg(feature = "cpu-xtensa")]
+        let model = (!rom_image).then(|| {
+            Arc::new(super::rom::Rom::new(
+                chip,
+                p.rom_len as u32,
+                Arc::clone(&bus),
+            ))
+        });
+        #[cfg(feature = "cpu-xtensa")]
+        let helpers = model.as_ref().map(|m| m.helper_code());
+        #[cfg(not(feature = "cpu-xtensa"))]
+        let helpers = None;
+        let rom_bytes = rom_bytes.unwrap_or_else(|| stand_in(p, helpers));
         let rom_store = Arc::new(RomStore::new(rom_bytes));
         let rom_region: RegionRef =
             Arc::new(Region::rom("rom", Arc::clone(&rom_store), RomWrite::Ignore));
         let rom_data_region: RegionRef = match chip {
             Chip::Esp32 => {
-                let data = image(rom_data, p.rom_data_len, "rom-data")?
-                    .unwrap_or_else(|| alloc::vec![0; p.rom_data_len as usize]);
+                let data = match image(rom_data, p.rom_data_len, "rom-data")? {
+                    Some(d) => d,
+                    None => stand_in_data(p),
+                };
                 Arc::new(Region::rom(
                     "rom-data",
                     Arc::new(RomStore::new(data)),
@@ -622,33 +828,121 @@ impl Boot {
         let trampoline = Arc::new(RamStore::new(TRAMPOLINE_LEN));
         let trampoline_region: RegionRef =
             Arc::new(Region::ram("trampoline", Arc::clone(&trampoline)));
-        let bus = buses::attach(props, &bus_name)?;
-        Ok(Boot {
+        let inner = Arc::new(Inner {
             chip,
             part: p,
             bus,
             app_offset,
+            mode,
             rom_image,
+            #[cfg(feature = "cpu-xtensa")]
+            model,
+            trampoline,
+            binding: Mutex::with_rank(LockRank::DEVICE, Binding::default()),
+        });
+        // The ROM model boots whenever the PRO CPU starts: the trampoline's
+        // first instruction is its trap.
+        #[cfg(feature = "cpu-xtensa")]
+        if let Some(m) = &inner.model {
+            let weak = Arc::downgrade(&inner);
+            m.set_reboot(
+                p.trampoline + PRO_ENTRY,
+                Arc::new(move |space: &AddressSpace, attrs: MemAttrs| {
+                    weak.upgrade().is_some_and(|i| i.boot_now(space, attrs))
+                }),
+            );
+        }
+        Ok(Boot {
+            inner,
             rom: rom_region,
             rom_data: rom_data_region,
-            trampoline,
             trampoline_region,
             space_name,
             processors,
-            binding: Mutex::with_rank(LockRank::DEVICE, Binding::default()),
         })
     }
 
     /// What the last boot did, if it found an image.
     #[must_use]
     pub fn last_report(&self) -> Option<Report> {
-        self.binding.lock().report.clone()
+        self.inner.binding.lock().report.clone()
     }
 
     /// Why the last boot found nothing to boot, if it did not.
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
-        self.binding.lock().error.clone()
+        self.inner.binding.lock().error.clone()
+    }
+
+    /// Every call into the stand-in ROM the behavioural model could not
+    /// answer, as the line it printed on the console.
+    #[must_use]
+    pub fn rom_diagnostics(&self) -> Vec<String> {
+        #[cfg(feature = "cpu-xtensa")]
+        if let Some(m) = &self.inner.model {
+            return m.diagnostics();
+        }
+        Vec::new()
+    }
+
+    /// How many ROM functions the behavioural model answers (zero with a ROM
+    /// image, or without the Xtensa core compiled in).
+    #[must_use]
+    pub fn rom_functions_modelled(&self) -> usize {
+        #[cfg(feature = "cpu-xtensa")]
+        if let Some(m) = &self.inner.model {
+            return m.modelled();
+        }
+        0
+    }
+
+    fn run(&self) {
+        self.inner.run();
+    }
+}
+
+impl Inner {
+    /// Whether the ROM model does the boot, at the PRO CPU's start.
+    fn modelled(&self) -> bool {
+        #[cfg(feature = "cpu-xtensa")]
+        return self.model.is_some();
+        #[cfg(not(feature = "cpu-xtensa"))]
+        false
+    }
+
+    /// The boot the ROM model's trap runs when the PRO CPU starts: load, and
+    /// say whether there was something to start.
+    #[cfg_attr(not(feature = "cpu-xtensa"), allow(dead_code))]
+    fn boot_now(&self, space: &AddressSpace, attrs: MemAttrs) -> bool {
+        let result = self.boot_into(space, attrs.requester);
+        let ok = result.is_ok();
+        let mut b = self.binding.lock();
+        match result {
+            Ok(report) => {
+                b.report = Some(report);
+                b.error = None;
+            }
+            Err(e) => {
+                b.report = None;
+                b.error = Some(e);
+            }
+        }
+        ok
+    }
+
+    /// Read the image at `offset`, if there is a well-formed one.
+    fn image_at(
+        &self,
+        flash: &RamStore,
+        offset: u64,
+    ) -> core::result::Result<(Vec<u8>, Image), String> {
+        let len = flash.len().saturating_sub(offset).min(16 << 20) as usize;
+        let mut bytes = alloc::vec![0u8; len];
+        flash
+            .read_at(offset, &mut bytes)
+            .map_err(|e| format!("cannot read the flash: {e}"))?;
+        let image = Image::parse(&bytes)?;
+        Ok((bytes, image))
     }
 
     /// Boot: map and copy the app, set the cores' reset addresses.
@@ -660,17 +954,41 @@ impl Boot {
         let Some(space) = space else {
             return;
         };
+        if self.modelled() {
+            // The boot happens when the PRO CPU starts, at the trampoline's
+            // trap; until then the page holds the code and no entry.
+            let _ = self.trampoline.write_at(0, &trampoline(self.part, 0, true));
+            if let Some(cell) = &cells[0] {
+                cell.store(
+                    u64::from(self.part.trampoline + PRO_ENTRY),
+                    Ordering::Relaxed,
+                );
+            }
+            if let Some(cell) = &cells[1] {
+                cell.store(
+                    u64::from(self.part.trampoline + APP_ENTRY),
+                    Ordering::Relaxed,
+                );
+            }
+            return;
+        }
         let result = self.boot_into(&space, requester);
         let mut b = self.binding.lock();
         match result {
             Ok(report) => {
                 if let Some(cell) = &cells[0] {
-                    cell.store(u64::from(PRO_ENTRY), Ordering::Relaxed);
+                    cell.store(
+                        u64::from(self.part.trampoline + PRO_ENTRY),
+                        Ordering::Relaxed,
+                    );
                 }
                 if let Some(cell) = &cells[1]
                     && !self.rom_image
                 {
-                    cell.store(u64::from(APP_ENTRY), Ordering::Relaxed);
+                    cell.store(
+                        u64::from(self.part.trampoline + APP_ENTRY),
+                        Ordering::Relaxed,
+                    );
                 }
                 b.report = Some(report);
                 b.error = None;
@@ -693,14 +1011,37 @@ impl Boot {
             .and_then(|s| s.memory())
             .map(|m| m.store)
             .ok_or_else(|| String::from("no flash on the bus at chip select 0"))?;
-        let len = flash.len().saturating_sub(self.app_offset).min(16 << 20) as usize;
-        let mut bytes = alloc::vec![0u8; len];
-        flash
-            .read_at(self.app_offset, &mut bytes)
-            .map_err(|e| format!("cannot read the flash: {e}"))?;
-        let image = Image::parse(&bytes)?;
+        let attrs = MemAttrs::DEFAULT
+            .with_requester(requester)
+            .with_privileged(true);
+        #[cfg(feature = "cpu-xtensa")]
+        if let Some(m) = &self.model {
+            m.boot_init(space, attrs);
+        }
+        // What the ROM does: the second-stage bootloader at its offset, if
+        // there is one and the board was not told to boot the app directly.
+        let loader = match self.mode {
+            BootMode::App => None,
+            _ => self.image_at(&flash, self.part.bootloader).ok(),
+        };
+        let (offset, (bytes, image), bootloader) = match (loader, self.mode) {
+            (Some(found), _) => (self.part.bootloader, found, true),
+            (None, BootMode::Bootloader) => {
+                return Err(format!(
+                    "no second-stage bootloader at flash offset {:#x}",
+                    self.part.bootloader
+                ));
+            }
+            (None, _) => (
+                self.app_offset,
+                self.image_at(&flash, self.app_offset)?,
+                false,
+            ),
+        };
         let mut report = Report {
             entry: image.entry,
+            offset,
+            bootloader,
             ..Report::default()
         };
         if !image.checksum_ok {
@@ -716,12 +1057,9 @@ impl Boot {
                 self.chip.name()
             ));
         }
-        let attrs = MemAttrs::DEFAULT
-            .with_requester(requester)
-            .with_privileged(true);
         for &(load, off, len) in &image.segments {
             if flash_mapped(self.chip, load) {
-                let flash_off = self.app_offset + off as u64;
+                let flash_off = offset + off as u64;
                 let lag = u64::from(load & 0xffff);
                 if flash_off % 0x1_0000 != lag {
                     report.notes.push(format!(
@@ -756,7 +1094,7 @@ impl Boot {
             }
         }
         self.trampoline
-            .write_at(0, &trampoline(self.part, image.entry))
+            .write_at(0, &trampoline(self.part, image.entry, self.modelled()))
             .map_err(|e| format!("cannot write the trampoline: {e}"))?;
         Ok(report)
     }
@@ -791,6 +1129,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "the address space the boot writes into",
+        },
+        PropertySpec {
+            name: "boot",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "what to load: `auto` (default; the second-stage bootloader if the flash has one, else the app), `app` or `bootloader`",
         },
         PropertySpec {
             name: "processors",
@@ -836,9 +1180,45 @@ impl Device for Boot {
         }
     }
 
-    // No `save`/`load`: everything this writes is guest memory, which the
-    // snapshot holds, or a core's reset address, which a build rebuilds.
+    // Everything the boot writes is guest memory, which the snapshot holds,
+    // or a core's reset address, which a build rebuilds. What the ROM model
+    // keeps outside guest memory is the chunk.
+    fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        w.write_u32(STATE_VERSION)?;
+        #[cfg(feature = "cpu-xtensa")]
+        if let Some(m) = &self.inner.model {
+            w.write_u8(1)?;
+            return m.save(w);
+        }
+        w.write_u8(0)
+    }
+
+    fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        let v = r.read_u32()?;
+        if v != STATE_VERSION {
+            return Err(Error::State(format!("{CLASS_NAME}: state version {v}")));
+        }
+        let has = r.read_u8()?;
+        #[cfg(feature = "cpu-xtensa")]
+        if let Some(m) = &self.inner.model {
+            if has != 1 {
+                return Err(Error::State(format!(
+                    "{CLASS_NAME}: the snapshot has no ROM model state"
+                )));
+            }
+            return m.load(r);
+        }
+        if has != 0 {
+            return Err(Error::State(format!(
+                "{CLASS_NAME}: the snapshot has ROM model state this build cannot take"
+            )));
+        }
+        Ok(())
+    }
 }
+
+/// The boot's snapshot chunk version.
+const STATE_VERSION: u32 = 1;
 
 impl Instance for Boot {
     fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
@@ -855,9 +1235,20 @@ impl Instance for Boot {
         let mut cells = [None, None];
         for (i, path) in self.processors.iter().enumerate().take(2) {
             cells[i] = Some(ctx.export_cell(path, ExportId::RESET_ADDRESS)?);
+            // The ROM model answers the cores' calls into the stand-in ROM.
+            #[cfg(feature = "cpu-xtensa")]
+            if let Some(m) = &self.inner.model {
+                let slot = ctx.export_as::<crate::cpu::xtensa::native::NativeSlot>(
+                    path,
+                    ExportId::NATIVE_CODE,
+                )?;
+                slot.install(Some(
+                    Arc::clone(m) as Arc<dyn crate::cpu::xtensa::native::Native>
+                ));
+            }
         }
         {
-            let mut b = self.binding.lock();
+            let mut b = self.inner.binding.lock();
             b.space = Some(Arc::clone(space));
             b.requester = ctx.requester();
             b.cells = cells;
@@ -893,6 +1284,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("chip", ValueKind::Str).values(Chip::NAMES))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("app-offset", ValueKind::Addr))
+        .prop(PropSchema::new("boot", ValueKind::Str).values(BootMode::NAMES))
         .prop(PropSchema::new("space", ValueKind::Str))
         .prop(PropSchema::new("processors", ValueKind::List))
         .prop(PropSchema::new("rom", ValueKind::Media))
@@ -959,7 +1351,7 @@ mod tests {
 
     #[test]
     fn the_stand_in_has_its_vectors_and_the_one_rom_function() {
-        let rom = stand_in(ESP32);
+        let rom = stand_in(ESP32, None);
         let word = |at: usize| u32::from_le_bytes([rom[at], rom[at + 1], rom[at + 2], 0]);
         assert_eq!(word(0x400), J_SELF, "the reset vector parks");
         assert_eq!(word(0x000), s32e(0, 5, -16));
@@ -980,12 +1372,13 @@ mod tests {
     #[test]
     fn the_encodings_match_the_manual() {
         // From the xtensa core's own assembler (`cpu::xtensa::asm`), spelt
-        // out: `jx a3`, `entry a1, 32`, `wsr.ps a2`, `l32i a3, a3, 0`.
-        assert_eq!(jx(3), 0x0003a0);
+        // out: `entry a1, 32`, `wsr.ps a2`, `l32i a3, a3, 0`, `s32i a2, a3,
+        // 0`, `callx4 a3`.
         assert_eq!(entry(1, 32), 0x004136);
         assert_eq!(wsr_ps(2), 0x13e620);
         assert_eq!(l32i(3, 3, 0), 0x002332);
         assert_eq!(s32i(2, 3, 0), 0x006322);
+        assert_eq!(callx4(3), 0x0003d0);
     }
 
     #[test]
