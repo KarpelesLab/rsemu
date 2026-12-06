@@ -505,6 +505,87 @@ fn invon_inverts_output_without_changing_memory_and_ramrd_proves_it() {
     assert_eq!(pixel(&dev, 0, 0), seen(0x3e, 0, 0));
 }
 
+/// A part with one red pixel at the origin, awake, on the given glass.
+fn red_dot(glass: Option<&str>) -> St77xx {
+    let dev = match glass {
+        Some(g) => build(&[("glass", Value::from(g))]),
+        None => tft(),
+    };
+    wake(&dev);
+    send(&dev, COLMOD, &[COLMOD_16BIT]);
+    window(&dev, (0, 0), (0, 0));
+    cmd(&dev, RAMWR);
+    let red = rgb565(0x1f, 0, 0);
+    arg(&dev, red[0]);
+    arg(&dev, red[1]);
+    dev
+}
+
+/// `RDDST`'s third byte and `RDDIM`'s one, after their dummies.
+fn inversion_reports(dev: &St77xx) -> (u8, u8) {
+    cmd(dev, RDDST);
+    assert_eq!(dev.read_byte(), 0x00, "the dummy byte of §9.1");
+    let _ = dev.read_byte();
+    let _ = dev.read_byte();
+    let st = dev.read_byte();
+    cmd(dev, RDDIM);
+    assert_eq!(dev.read_byte(), 0x00, "the dummy byte of §9.1");
+    (st, dev.read_byte())
+}
+
+#[test]
+fn normally_black_glass_shows_true_colours_under_invon_and_the_complement_under_invoff() {
+    // Issue #151: an IPS module sends INVON so its normally-black glass shows
+    // the picture; INVOFF then shows the complement (§8.2.16/§8.2.17).
+    let dev = red_dot(Some("normally-black"));
+    assert_eq!(pixel(&dev, 0, 0), seen(1, 0x3f, 0x3f), "INVOFF");
+    cmd(&dev, INVON);
+    assert_eq!(pixel(&dev, 0, 0), seen(0x3e, 0, 0), "INVON");
+    cmd(&dev, INVOFF);
+    assert_eq!(pixel(&dev, 0, 0), seen(1, 0x3f, 0x3f), "INVOFF again");
+
+    // Normally white, written or by default, is what the model always did.
+    for white in [red_dot(Some("normally-white")), red_dot(None)] {
+        assert_eq!(pixel(&white, 0, 0), seen(0x3e, 0, 0), "INVOFF");
+        cmd(&white, INVON);
+        assert_eq!(pixel(&white, 0, 0), seen(1, 0x3f, 0x3f), "INVON");
+    }
+
+    // The glass changes nothing but the picture: frame memory is the same,
+    // and a normally-black INVON frame is a normally-white INVOFF one.
+    let black = red_dot(Some("normally-black"));
+    let white = red_dot(None);
+    cmd(&black, INVON);
+    assert_eq!(black.memory_pixel(0, 0), white.memory_pixel(0, 0));
+    assert_eq!(frame_hash(&black), frame_hash(&white));
+}
+
+#[test]
+fn rddst_and_rddim_report_the_controllers_inversion_whatever_the_glass() {
+    for glass in [None, Some("normally-white"), Some("normally-black")] {
+        let dev = red_dot(glass);
+        let (st, im) = inversion_reports(&dev);
+        assert_eq!(st & (1 << 5), 0, "RDDST, INVOFF, {glass:?}");
+        // ST7789VW §9.1.8: the reset gamma curve is GC0.
+        assert_eq!(im, 0x00, "RDDIM, INVOFF, {glass:?}");
+        cmd(&dev, INVON);
+        let (st, im) = inversion_reports(&dev);
+        assert_eq!(st & (1 << 5), 1 << 5, "RDDST, INVON, {glass:?}");
+        assert_eq!(im, 1 << 5, "RDDIM, INVON, {glass:?}");
+        send(&dev, GAMSET, &[0x08]);
+        let (_, im) = inversion_reports(&dev);
+        assert_eq!(im, (1 << 5) | 3, "RDDIM, INVON and GC3, {glass:?}");
+    }
+}
+
+#[test]
+fn an_unknown_glass_is_refused() {
+    let mut p = Props::new();
+    p.insert("glass", Value::from("transflective"));
+    let err = St77xx::new(&p).expect_err("not a polarity");
+    assert!(err.to_string().contains("glass"), "{err}");
+}
+
 #[test]
 fn sleep_in_and_display_off_are_black_and_the_frame_hash_says_so() {
     let dev = build(&[("height", Value::from(16u64))]);

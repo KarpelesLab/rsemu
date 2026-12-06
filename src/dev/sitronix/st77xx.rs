@@ -176,8 +176,8 @@
 //! | `3` | one per pixel | `xxxxRRRR GGGGBBBB` |
 //! | `6`, and the rest | three per **two** pixels at `RAMCTRL.MDT = 00` (the reset; the other three below) | `R1 G1`, `B1 R2`, `G2 B2`, each channel in the top six bits of its byte |
 //!
-//! Reads go the same way. `RDDID`, `RDDST` and `GSCAN` drive one byte per
-//! `RDX` strobe on `D[7:0]`, after the dummy read. `RAMRD`/`RDMEMC` drive the
+//! Reads go the same way. `RDDID`, `RDDST`, `RDDIM` and `GSCAN` drive one byte
+//! per `RDX` strobe on `D[7:0]`, after the dummy read. `RAMRD`/`RDMEMC` drive the
 //! dummy read and then, on the eight-bit bus, one 18-bit channel per strobe;
 //! on the sixteen-bit bus two channels per strobe, high byte first — the same
 //! three-strobes-per-two-pixels shape as an 18-bit write, because §8.2.24
@@ -187,10 +187,28 @@
 //! with `D/CX` low reads the undriven bus, all ones, and consumes nothing; the
 //! datasheet only defines reads with `D/CX` high.
 //!
+//! # The glass
+//!
+//! ST7789VW §8.2.16/§8.2.17 make `INVOFF`/`INVON` the *controller's*
+//! complement of the value it drives. What the module shows also depends on
+//! the liquid crystal behind it: a twisted-nematic panel is normally white and
+//! shows the driven value as it is, while an IPS panel is normally black and
+//! shows its complement — which is why an IPS module's init sequence sends
+//! `INVON`, and why on one every picture would otherwise come out
+//! complemented (issue #151). So `glass = "normally-black"` complements the
+//! output once more: `INVON` shows frame memory's true colours and `INVOFF` the
+//! complement. `glass = "normally-white"` is the default and is what this model
+//! always did. The controller does not know which glass it drives, so `RDDST`
+//! and `RDDIM` report its own `INVON` state either way, and `RAMRD` still reads
+//! frame memory. Sleep, display-off and partial mode's undriven lines stay
+//! black on both: the model's picture of "not driven", not a statement about
+//! the glass.
+//!
 //! # What is modelled, and what is recorded
 //!
 //! *Modelled* — visible in a picture: the window and its wrap, `MADCTL`,
-//! `COLMOD`, `INVON`/`INVOFF`, `DISPON`/`DISPOFF`, `SLPIN`/`SLPOUT`,
+//! `COLMOD`, `INVON`/`INVOFF` (through the glass's polarity, below),
+//! `DISPON`/`DISPOFF`, `SLPIN`/`SLPOUT`,
 //! `PTLON`/`PTLAR` partial mode, `VSCRDEF`/`VSCSAD` vertical scroll,
 //! `IDMON` idle mode's eight-colour reduction, `RAMCTRL`'s `ENDIAN`, `EPF` and
 //! `MDT` on the ST7789, and `SWRESET`.
@@ -355,6 +373,8 @@ pub const SWRESET: u8 = 0x01;
 pub const RDDID: u8 = 0x04;
 /// Read display status (§8.2.4).
 pub const RDDST: u8 = 0x09;
+/// Read display image mode (ST7789VW §9.1.8).
+pub const RDDIM: u8 = 0x0d;
 /// Sleep in (§8.2.12).
 pub const SLPIN: u8 = 0x10;
 /// Sleep out (§8.2.13).
@@ -612,6 +632,53 @@ impl Interface {
     }
 }
 
+/// Which way the liquid crystal under the controller goes when it is not
+/// driven: the glass's polarity, a property of the *module* rather than of the
+/// controller.
+///
+/// ST7789VW §8.2.16/§8.2.17 define `INVOFF`/`INVON` as the controller's own
+/// complement of the value it drives, and say nothing about what the glass
+/// does with that value. A twisted-nematic panel is normally white: drive
+/// little and it passes light, which is what the frame-memory value means.
+/// An IPS panel is normally black, the other way round, so the module's init
+/// sequence sends `INVON` and the complement of a complement is the picture
+/// frame memory holds. This model drives a normally-white panel unless told
+/// otherwise; [`Glass::NormallyBlack`] complements the output once more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Glass {
+    /// Twisted nematic, normally white: `INVOFF` shows frame memory as it is.
+    #[default]
+    NormallyWhite,
+    /// IPS, normally black: `INVON` shows frame memory as it is, `INVOFF` its
+    /// complement.
+    NormallyBlack,
+}
+
+impl Glass {
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Glass> {
+        match name {
+            "normally-white" => Some(Glass::NormallyWhite),
+            "normally-black" => Some(Glass::NormallyBlack),
+            _ => None,
+        }
+    }
+
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Glass::NormallyWhite => "normally-white",
+            Glass::NormallyBlack => "normally-black",
+        }
+    }
+
+    /// Every spelling, for the validator.
+    pub const NAMES: &'static [&'static str] = &["normally-white", "normally-black"];
+}
+
 /// The name of the region the 8080 interfaces publish.
 pub const I8080_REGION: &str = "i8080";
 
@@ -748,6 +815,9 @@ struct Shared {
     state: Mutex<State>,
     variant: Variant,
     interface: Interface,
+    /// The glass's polarity: whether the driven value is complemented once
+    /// more on its way to the host. A construction property, so not saved.
+    glass: Glass,
     /// Frame memory, in pixels.
     mem_width: u32,
     mem_height: u32,
@@ -893,6 +963,9 @@ impl St77xx {
     ///   an 80×160 one is `26, 1`.
     /// * `id` — the three bytes `RDDID` answers, as one number. The variant's
     ///   own by default.
+    /// * `glass` — `normally-white` (the default, a TN panel) or
+    ///   `normally-black` (IPS): see [`Glass`]. `RDDST` and `RDDIM` report
+    ///   the controller's own `INVON` either way.
     /// * `bus`, `cs` — the named SPI bus and chip select. SPI interfaces only.
     /// * `dcx-bit` — on the two 8080 interfaces: which bit of the byte offset
     ///   within the `i8080` region's mapping is `D/CX`. Without it there is no
@@ -906,7 +979,7 @@ impl St77xx {
     /// # Errors
     ///
     /// [`Error::Property`] for an unknown property; [`Error::Config`] for an
-    /// unknown variant or interface, a zero dimension, glass that does not fit
+    /// unknown variant, interface or glass, a zero dimension, glass that does not fit
     /// in frame memory at the given offset, an `id` above 24 bits, a chip
     /// select out of range, a `dcx-bit` above [`MAX_DCX_BIT`] or given to an
     /// SPI interface, `te = true` on an ST7735, or a `clock-hz` of zero
@@ -915,6 +988,7 @@ impl St77xx {
         let mut r = props.reader();
         let variant_name = r.or("variant", String::from("st7789"))?;
         let interface_name = r.or("interface", String::from("spi4"))?;
+        let glass_name = r.or("glass", String::from(Glass::NormallyWhite.name()))?;
         let bad = |message: String| Error::Config {
             at: String::from(CLASS_NAME),
             message,
@@ -929,6 +1003,12 @@ impl St77xx {
             bad(alloc::format!(
                 "`interface` is `{interface_name}`; §9.1 has {:?}",
                 Interface::NAMES
+            ))
+        })?;
+        let glass = Glass::from_name(&glass_name).ok_or_else(|| {
+            bad(alloc::format!(
+                "`glass` is `{glass_name}`; a panel is one of {:?}",
+                Glass::NAMES
             ))
         })?;
         let (mem_width, mem_height) = variant.memory();
@@ -1037,6 +1117,7 @@ impl St77xx {
             ),
             variant,
             interface,
+            glass,
             mem_width,
             mem_height,
             width: width as u32,
@@ -1296,6 +1377,26 @@ impl Shared {
                 // ([`Shared::parameter`]), so the same mask serves it.
                 state.out.push(0x00);
                 state.out.push(state.regs.colmod & 0x77);
+                visible = false;
+            }
+            RDDIM => {
+                // ST7789VW §9.1.8: a dummy, then `D5` the inversion state and
+                // `D2`-`D0` the gamma curve `GAMSET` chose (`01h`, `02h`,
+                // `04h`, `08h` are curves 0-3). The controller's own `INVON`,
+                // whatever the glass does with it. The scrolling and
+                // all-pixels bits name modes this model does not have, and
+                // read as zero.
+                state.out.push(0x00);
+                let mut mode = match state.regs.gamma_curve {
+                    0x02 => 1,
+                    0x04 => 2,
+                    0x08 => 3,
+                    _ => 0,
+                };
+                if state.regs.inverted {
+                    mode |= 1 << 5;
+                }
+                state.out.push(mode);
                 visible = false;
             }
             RDDST => {
@@ -1866,8 +1967,9 @@ impl Panel for Shared {
                     *c = if *c >= 0x20 { 0x3f } else { 0 };
                 }
             }
-            // §8.2.17: inversion is a complement of the driven value.
-            if regs.inverted {
+            // §8.2.17: inversion is a complement of the driven value, and a
+            // normally-black glass complements it once more (see [`Glass`]).
+            if regs.inverted != (self.glass == Glass::NormallyBlack) {
                 for c in &mut pixel {
                     *c = 0x3f - *c;
                 }
@@ -2687,6 +2789,14 @@ pub static ST77XX_CLASS: DeviceClass = DeviceClass {
                       parallel bus: i8080-8 or i8080-16",
         },
         PropertySpec {
+            name: "glass",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "normally-white (default, TN) or normally-black (IPS: INVON shows true \
+                      colours, INVOFF the complement). RDDST/RDDIM report the controller's own \
+                      INVON either way",
+        },
+        PropertySpec {
             name: "width",
             kind: ValueKind::Uint,
             required: false,
@@ -2794,6 +2904,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
     ClassSchema::new(CLASS_NAME)
         .prop(PropSchema::new("variant", ValueKind::Str).values(Variant::NAMES))
         .prop(PropSchema::new("interface", ValueKind::Str).values(Interface::NAMES))
+        .prop(PropSchema::new("glass", ValueKind::Str).values(Glass::NAMES))
         .prop(PropSchema::new("width", ValueKind::Uint).range(1, 320))
         .prop(PropSchema::new("height", ValueKind::Uint).range(1, 320))
         .prop(PropSchema::new("col-offset", ValueKind::Uint).range(0, 319))
