@@ -44,7 +44,7 @@ use crate::core::registry::Registry;
 use crate::machine::builtin;
 use crate::machine::realize::Bindings;
 use crate::machine::validate::ClassTable;
-use crate::machine::{BuildOptions, Machine};
+use crate::machine::{BuildOptions, Includes, Machine};
 
 /// One machine description this build ships.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,13 +71,17 @@ pub struct CatalogEntry {
 /// stem of a catalog entry plus `.machine`, with an optional `machines/` in
 /// front for a description written beside the tree. It is what lets a board
 /// `extends` another one compiled into the same binary — wasm and the C ABI
-/// included, which have no filesystem — and it is the loader
-/// [`build`](crate::machine::build) uses. The chip [`templates`] are reachable
+/// included, which have no filesystem. The chip [`templates`] are reachable
 /// the same way: `include "stm32c011-chip.machine"` finds the STM32C011 as a
 /// `template`, behind `machine-stm32c011`, for a board in any crate that
 /// carries the chip beside another one. Nothing else is reachable through
 /// it: a path that names no shipped description is an error saying which
 /// ones there are.
+///
+/// The same table as [`includes`], which is what [`build_options`] puts in
+/// [`BuildOptions::includes`] for [`build`](crate::machine::build) to read;
+/// this loader is for a caller driving [`resolve`](crate::machine::resolve)
+/// or [`build_with_includes`](crate::machine::build_with_includes) itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ShippedIncludes;
 
@@ -85,45 +89,27 @@ impl crate::machine::IncludeLoader for ShippedIncludes {
     fn load(
         &mut self,
         path: &str,
-        _from: &str,
+        from: &str,
     ) -> core::result::Result<crate::machine::sources::Included, String> {
-        let file = path.strip_prefix("machines/").unwrap_or(path);
-        let found = file.strip_suffix(".machine").and_then(|stem| {
-            machines()
-                .into_iter()
-                .map(|m| (m.name, m.source))
-                .chain(templates())
-                .find(|(name, _)| *name == stem)
-        });
-        match found {
-            Some((name, source)) => Ok(crate::machine::sources::Included {
-                name: alloc::format!("{name}.machine"),
-                text: String::from(source),
-            }),
-            None => {
-                let mut names = String::new();
-                let shipped = machines()
-                    .into_iter()
-                    .map(|m| m.name)
-                    .chain(templates().into_iter().map(|(name, _)| name));
-                for (i, name) in shipped.enumerate() {
-                    if i != 0 {
-                        names.push_str(", ");
-                    }
-                    names.push('`');
-                    names.push_str(name);
-                    names.push_str(".machine`");
-                }
-                if names.is_empty() {
-                    names.push_str("none");
-                }
-                Err(alloc::format!(
-                    "cannot include `{path}`: it is not a description this build ships, and \
-                     those are {names}"
-                ))
-            }
-        }
+        includes().load(path, from)
     }
+}
+
+/// Every description this build ships, as an `include` table: the
+/// [`machines`] first, then the chip [`templates`].
+///
+/// [`build_options`] carries it as [`BuildOptions::includes`]; see
+/// [`ShippedIncludes`] for what an `include` can name through it.
+#[must_use]
+pub fn includes() -> Includes {
+    let mut table = Includes::new();
+    for m in machines() {
+        table.insert(m.name, m.source);
+    }
+    for (name, source) in templates() {
+        table.insert(name, source);
+    }
+    table
 }
 
 /// The NTSC NES, when this build has a 6502 and a cartridge to put in it.
@@ -2676,18 +2662,24 @@ pub fn classes() -> ClassTable {
     table
 }
 
-/// [`BuildOptions`] wired to this build's classes and bindings.
+/// [`BuildOptions`] wired to this build's classes, bindings, shipped
+/// descriptions ([`includes`]) and snapshot migrations
+/// ([`default_migrations`](crate::machine::default_migrations)).
 ///
 /// The caller adds media and parameter overrides; everything else about "what
 /// this binary knows" is already here.
 ///
 /// # Errors
 ///
-/// As [`registry`].
+/// As [`registry`], or as
+/// [`default_migrations`](crate::machine::default_migrations) if two classes
+/// claim one migration step.
 pub fn build_options() -> Result<BuildOptions> {
     Ok(BuildOptions::new()
         .with_classes(classes())
-        .with_bindings(bindings()?))
+        .with_bindings(bindings()?)
+        .with_includes(includes())
+        .with_migrations(crate::machine::default_migrations()?))
 }
 
 /// Build a shipped machine by catalog name.

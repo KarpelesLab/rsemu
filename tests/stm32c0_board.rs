@@ -795,7 +795,8 @@ fn the_chip_template_ships_with_the_catalog() {
 
 /// A board no catalog knows: the C011 as an instance, its NRST on an
 /// open-drain pin of a GPIO port the test drives through `ctl`. Built with
-/// [`rsemu::machine::build`], whose only loader is `ShippedIncludes`.
+/// [`rsemu::machine::build`], whose only loader is the catalog's shipped
+/// descriptions (`BuildOptions::includes`, from `catalog::build_options`).
 const NRST_BOARD: &str = r#"
 include "stm32c011-chip.machine"
 

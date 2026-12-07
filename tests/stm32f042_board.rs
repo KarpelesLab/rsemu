@@ -496,7 +496,8 @@ fn an_f042_wakes_an_st31_over_its_smartcard_line() {
         .insert("mcu-flash", image(&a, &[], &[]));
     options.realize.media.insert("st31-flash", flash);
     let registry = catalog::registry().expect("a registry");
-    // `build` resolves `include` through the catalog's ShippedIncludes.
+    // `build` resolves `include` through the catalog's shipped descriptions
+    // (`BuildOptions::includes`, filled by `build_options`).
     let mut m = rsemu::machine::build("f042-st31.machine", PAIR, &registry, &options)
         .unwrap_or_else(|e| panic!("the pair does not realize: {e}"));
     assert!(m.device("mcu.cpu").is_some() && m.device("se.sec").is_some());

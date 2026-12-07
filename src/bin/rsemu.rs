@@ -741,7 +741,12 @@ fn run(args: &[String]) -> ExitCode {
     // rather than discovered inside `realize`. A description that does not
     // resolve fails here with the report the build would have given: the same
     // text, the same `file:line:col`, the same caret.
-    let (named, optional) = match rsemu::machine::resolve_file(&name, &source, &options.resolve) {
+    let (named, optional) = match rsemu::machine::resolve_file_with(
+        &name,
+        &source,
+        &mut &options.includes,
+        &options.resolve,
+    ) {
         Ok(resolved) => (
             rsemu::machine::media_slots(&resolved, &registry),
             rsemu::machine::optional_media_slots(&resolved, &registry),

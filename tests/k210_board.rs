@@ -1013,7 +1013,8 @@ fn board_with_harts(
     });
     let mut options = rsemu::machine::BuildOptions::new()
         .with_classes(catalog::classes())
-        .with_bindings(bindings);
+        .with_bindings(bindings)
+        .with_includes(catalog::includes());
     options.realize.media.insert("firmware", image);
     options.realize.media.insert("flash", Vec::new());
     options.resolve.params.push((
