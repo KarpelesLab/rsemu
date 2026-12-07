@@ -3,7 +3,7 @@
 //! [`LcdScanout`] holds an `Arc<Scanout>` — the generic RGB engine of
 //! [`crate::dev::lcd::scanout`] — and presents it as a [`Scanout`] a host can
 //! capture. There is no colour conversion to do here, unlike
-//! [`nes`](super::nes): the engine already reads the guest's framebuffer as
+//! [`nes`](crate::dev::ppu::display): the engine already reads the guest's framebuffer as
 //! RGB888, and [`PixelFormat::RGB888`] is a format the seam already has, so a
 //! [`Surface`] is filled straight from it.
 //!
@@ -38,8 +38,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 
-use super::{PixelFormat, Scanout as HostScanout, Surface, SurfaceInfo};
 use crate::dev::lcd::scanout::Scanout;
+use crate::host::display::{PixelFormat, Scanout as HostScanout, Surface, SurfaceInfo};
 
 /// A [`HostScanout`] over a generic RGB scanout engine.
 #[derive(Debug, Clone)]
@@ -174,4 +174,22 @@ pub mod capture {
     pub fn class_name() -> String {
         String::from(SCANOUT_CLASS.name)
     }
+}
+
+/// This adapter's [`DisplayHook`](crate::host::display::DisplayHook): how a
+/// frontend finds the scanout engine's picture without naming the family.
+pub const HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "lcd.scanout",
+    crate::host::display::DisplayHook::ENGINE,
+    capture::install,
+    take_hook,
+);
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::display::Scanout>> {
+    capture::take(hosts, machine)
+        .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::display::Scanout>)
 }

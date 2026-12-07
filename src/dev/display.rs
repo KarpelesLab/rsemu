@@ -74,6 +74,20 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         crate::dev::ilitek::ili9488::migrations(c.migrations_mut())?;
         #[cfg(feature = "dev-ssd1306")]
         crate::dev::solomon::ssd1306::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-lcdc")]
+        c.add_display_hook(crate::dev::lcd::display::HOOK);
+        #[cfg(any(
+            feature = "dev-ssd1306",
+            feature = "dev-ssd16xx",
+            feature = "dev-ssd1322",
+            feature = "dev-st77xx",
+            feature = "dev-uc81xx",
+            feature = "dev-ili9488",
+            feature = "dev-sharp-memlcd",
+            feature = "dev-stm32-ltdc",
+            feature = "dev-dsi-panel"
+        ))]
+        c.add_display_hook(crate::dev::lcd::panel_display::HOOK);
         machines::register(c)?;
         Ok(())
     })

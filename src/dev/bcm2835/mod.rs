@@ -53,6 +53,9 @@ pub mod aux;
 pub mod boot;
 pub mod bsc;
 pub mod cm;
+/// The host side of the scanout seam: this family's VideoCore framebuffer as a
+/// [`Scanout`](crate::host::display::Scanout), and its display hook.
+pub mod display;
 pub mod dma;
 pub mod emmc;
 pub mod fat;
@@ -97,6 +100,7 @@ pub mod machines;
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-bcm2835", |c| {
         c.add_classes(register_classes, bind, schemas())?;
+        c.add_display_hook(display::HOOK);
         machines::register(c)?;
         Ok(())
     })

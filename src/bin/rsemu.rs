@@ -21,7 +21,7 @@ use rsemu::core::record::Recorder;
 use rsemu::core::sched::ThreadingMode;
 use rsemu::host::chardev::{CharDevice, CharPort, ports};
 use rsemu::host::terminal::Terminal;
-use rsemu::machine::{Machine, catalog};
+use rsemu::machine::{Catalog, Machine, catalog};
 
 const USAGE: &str = "\
 rsemu — a multiplatform emulator built bottom-up on a generic framework
@@ -376,9 +376,28 @@ fn surplus(usage: &str, rest: &[String]) -> Option<ExitCode> {
     Some(ExitCode::from(2))
 }
 
+/// This build's catalog, composed once per process.
+///
+/// `catalog::compose` assembles every family's classes, boards and hooks
+/// afresh on each call, and a run asks it for the registry, the build options,
+/// the board, the firmware and three hook tables; one composition answers all
+/// of them. A composition that fails is not cached — it is a bug in the build,
+/// and every caller reports it.
+fn shipped() -> rsemu::Result<&'static Catalog> {
+    static CATALOG: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+    if let Some(catalog) = CATALOG.get() {
+        return Ok(catalog);
+    }
+    let composed = catalog::compose()?;
+    Ok(CATALOG.get_or_init(|| composed))
+}
+
 /// `rsemu machines` — the shipped catalog, filtered to what this build has.
 fn machines() -> ExitCode {
-    let machines = catalog::machines();
+    let machines = match shipped() {
+        Ok(c) => c.machines(),
+        Err(e) => return fail(&e),
+    };
     if machines.is_empty() {
         // A machine is a feature set, so an empty catalog is a correct answer
         // about this build rather than a failure.
@@ -403,8 +422,8 @@ fn machines() -> ExitCode {
 
 /// `rsemu devices` — every class the registry can construct.
 fn devices() -> ExitCode {
-    let registry = match catalog::registry() {
-        Ok(r) => r,
+    let registry = match shipped() {
+        Ok(c) => c.registry(),
         Err(e) => return fail(&e),
     };
     if registry.is_empty() {
@@ -423,8 +442,8 @@ fn describe(class: Option<&str>) -> ExitCode {
         eprintln!("rsemu: describe needs a class name; `rsemu devices` lists them");
         return ExitCode::from(2);
     };
-    let registry = match catalog::registry() {
-        Ok(r) => r,
+    let registry = match shipped() {
+        Ok(c) => c.registry(),
         Err(e) => return fail(&e),
     };
     let Some(class) = registry.get(name) else {
@@ -719,20 +738,23 @@ fn run(args: &[String]) -> ExitCode {
     if !images
         .iter()
         .any(|(slot, _)| slot == catalog::GENERATED_BIOS_SLOT)
-        && let Some(image) = catalog::generated_bios(&parsed.machine, &name, &source)
+        && let Some(firmware) = shipped()
+            .ok()
+            .and_then(|c| c.generated_firmware(&parsed.machine))
     {
+        let image = (firmware.generate)(&name, &source);
         images.push((String::from(catalog::GENERATED_BIOS_SLOT), image));
     }
 
-    let mut options = match catalog::build_options() {
-        Ok(o) => o,
+    let mut options = match shipped() {
+        Ok(c) => c.build_options(),
         Err(e) => return fail(&e),
     };
     for (key, value) in &parsed.params {
         options = options.with_param(key.clone(), value.clone());
     }
-    let registry = match catalog::registry() {
-        Ok(r) => r,
+    let registry = match shipped() {
+        Ok(c) => c.registry(),
         Err(e) => return fail(&e),
     };
 
@@ -748,8 +770,8 @@ fn run(args: &[String]) -> ExitCode {
         &options.resolve,
     ) {
         Ok(resolved) => (
-            rsemu::machine::media_slots(&resolved, &registry),
-            rsemu::machine::optional_media_slots(&resolved, &registry),
+            rsemu::machine::media_slots(&resolved, registry),
+            rsemu::machine::optional_media_slots(&resolved, registry),
         ),
         Err(e) => return fail(&e),
     };
@@ -889,7 +911,7 @@ fn run(args: &[String]) -> ExitCode {
         options.realize.recorder = Some(Arc::clone(recorder));
     }
 
-    let mut machine = match rsemu::machine::build(&name, &source, &registry, &options) {
+    let mut machine = match rsemu::machine::build(&name, &source, registry, &options) {
         Ok(m) => m,
         // Front-end failures already carry `file:line:col` and a caret; realize
         // failures name the instance. Either way `{e}` is the whole report.
@@ -1432,13 +1454,6 @@ fn report_spin(machine: &Machine) {
     }
 }
 
-/// Wrap the machine's bindings so a display or audio device hands the host a
-/// handle.
-///
-/// One arm per device family that publishes a scanout or a sample stream,
-/// exactly like the registration lists in `machine::catalog`: a family that is
-/// not named here is not in the build, and that is visible by reading the code.
-#[allow(unused_variables, unused_mut)]
 /// One `--drive <slot>=<file>[,ro][,new=<size>][,snapshot=<policy>]`.
 ///
 /// The file-backed counterpart of `--hd0`, and deliberately a separate flag
@@ -1525,46 +1540,16 @@ fn install_drives(options: &rsemu::machine::BuildOptions, args: &RunArgs) -> rse
 /// Wrap the machine's bindings so a display or audio device hands the host a
 /// handle.
 ///
-/// One arm per device family that publishes a scanout or a sample stream,
-/// exactly like the registration lists in `machine::catalog`: a family that is
-/// not named here is not in the build, and that is visible by reading the code.
+/// The displays are the catalog's display hooks, one per adapter, each
+/// registered by the family that carries it (`docs/split/design.md` §2.3): a
+/// family that registers none has no picture, and that is visible by reading
+/// its `register`.
 #[allow(unused_variables, unused_mut)]
 fn install_capture(
     options: &mut rsemu::machine::BuildOptions,
     args: &RunArgs,
 ) -> rsemu::Result<()> {
-    #[cfg(feature = "dev-nes")]
-    rsemu::host::display::nes::capture::install(options)?;
-    #[cfg(feature = "dev-pc")]
-    rsemu::host::display::pc::capture::install(options)?;
-    #[cfg(feature = "dev-gb")]
-    rsemu::host::display::gb::capture::install(options)?;
-    #[cfg(feature = "dev-sms")]
-    rsemu::host::display::sms::capture::install(options)?;
-    #[cfg(feature = "dev-snes")]
-    rsemu::host::display::snes::capture::install(options)?;
-    #[cfg(feature = "dev-lcdc")]
-    rsemu::host::display::lcd::capture::install(options)?;
-    #[cfg(feature = "dev-amiga")]
-    rsemu::host::display::amiga::capture::install(options)?;
-    #[cfg(feature = "dev-mac")]
-    rsemu::host::display::mac::capture::install(options)?;
-    #[cfg(feature = "dev-rcar")]
-    rsemu::host::display::rcar::capture::install(options)?;
-    #[cfg(feature = "dev-bcm2835")]
-    rsemu::host::display::bcm2835::capture::install(options)?;
-    #[cfg(any(
-        feature = "dev-ssd1306",
-        feature = "dev-ssd16xx",
-        feature = "dev-ssd1322",
-        feature = "dev-st77xx",
-        feature = "dev-uc81xx",
-        feature = "dev-ili9488",
-        feature = "dev-sharp-memlcd",
-        feature = "dev-stm32-ltdc",
-        feature = "dev-dsi-panel"
-    ))]
-    rsemu::host::display::panel::capture::install(options)?;
+    rsemu::host::display::install_hooks(shipped()?.hooks().display(), options)?;
     // The pointer. Unconditional for the same reason a display is: the
     // interception constructs the same device from the same properties and
     // keeps an `Arc`, so whether a frontend is listening cannot change what was
@@ -1647,102 +1632,36 @@ fn ring_for(args: &RunArgs) -> u64 {
 /// constructors left their handles — one table per build, so this can only
 /// return this machine's screen.
 ///
-/// `machine` is here for the one adapter that cannot answer without it. A
-/// generic `lcd.scanout` engine does not know its own frame rate: the rate is a
+/// `machine` is here for the adapters that cannot answer without it. A generic
+/// `lcd.scanout` engine does not know its own frame rate: the rate is a
 /// property of the clock forest rather than of the device, and a device cannot
-/// reach the forest from `&self`. So the realized machine is handed in and
-/// `lcd::capture::take` resolves the domain's exact rational frequency out of it
-/// (`host::display::lcd`). Every other adapter ignores it, which is why it is
-/// `unused_variables` on a build with none of them.
+/// reach the forest from `&self`. So the realized machine is handed in and the
+/// adapter resolves the domain's exact rational frequency out of it
+/// (`dev::lcd::display`); Denise, the Macintosh's video circuit, an R-Car's
+/// Display Unit, a VGA after a mode set and a BCM2835's framebuffer do the
+/// same.
 ///
 /// Called once per run, before the loops, because [`Captured::take`] empties
 /// the table: two callers each fetching their own would leave the second one
 /// believing the machine has no display. So `run` takes it and hands out a
 /// borrow — or, to the VNC session, the box itself.
 ///
-/// A build with no display adapter in it compiles to `None`, which is the right
-/// answer rather than an absent function: `--screenshot` on such a build has to
-/// say something, and the something is decided by `check_outputs`.
-#[allow(unused_variables)]
+/// A build with no display adapter in it has no hooks and answers `None`:
+/// `--screenshot` on such a build has to say something, and the something is
+/// decided by `check_outputs`.
 fn take_scanout(
     hosts: &HostObjects,
     machine: &Machine,
 ) -> Option<Box<dyn rsemu::host::display::Scanout>> {
-    // `take_clocked` rather than `take`: a VGA's frame period is its own
-    // clock domain's, and the guest changes it with every mode set.
-    #[cfg(feature = "dev-pc")]
-    if let Some(s) = rsemu::host::display::pc::capture::take_clocked(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    #[cfg(feature = "dev-nes")]
-    if let Some(s) = rsemu::host::display::nes::capture::take(hosts) {
-        return Some(Box::new(s));
-    }
-    #[cfg(feature = "dev-gb")]
-    if let Some(s) = rsemu::host::display::gb::capture::take(hosts) {
-        return Some(Box::new(s));
-    }
-    #[cfg(feature = "dev-sms")]
-    if let Some(s) = rsemu::host::display::sms::capture::take_vdp(hosts) {
-        return Some(Box::new(s));
-    }
-    #[cfg(feature = "dev-snes")]
-    if let Some(s) = rsemu::host::display::snes::capture::take(hosts) {
-        return Some(Box::new(s));
-    }
-    // Denise needs the machine for the same reason `lcd` does: its frame
-    // period is a field's colour clocks at its 7M domain's rate, which is the
-    // clock forest's to say.
-    #[cfg(feature = "dev-amiga")]
-    if let Some(s) = rsemu::host::display::amiga::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    // The Macintosh's video circuit needs the machine for the same reason: its
-    // frame period is 370 scan lines of its dot clock, and the clock forest is
-    // what knows what that is in nanoseconds.
-    #[cfg(feature = "dev-mac")]
-    if let Some(s) = rsemu::host::display::mac::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    // An R-Car's Display Unit needs the machine for its dot clock's rate: the
-    // frame is `(HCR + 1) x (VCR + 1)` dots of it.
-    #[cfg(feature = "dev-rcar")]
-    if let Some(s) = rsemu::host::display::rcar::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    // The generic one: a board with a console's own video chip *and* an
-    // `lcd.scanout` engine is showing the console, and the engine is whatever
-    // else it happens to have.
-    #[cfg(feature = "dev-lcdc")]
-    if let Some(s) = rsemu::host::display::lcd::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    // A smart panel — an ST7789, an SSD1306 — that keeps its own display RAM.
-    // After the RGB engine, so a board whose controller feeds a panel shows
-    // what the engine scans out, as it did before panels were captured here.
-    #[cfg(any(
-        feature = "dev-ssd1306",
-        feature = "dev-ssd16xx",
-        feature = "dev-ssd1322",
-        feature = "dev-st77xx",
-        feature = "dev-uc81xx",
-        feature = "dev-ili9488",
-        feature = "dev-sharp-memlcd",
-        feature = "dev-stm32-ltdc",
-        feature = "dev-dsi-panel"
-    ))]
-    if let Some(s) = rsemu::host::display::panel::capture::take(hosts) {
-        return Some(Box::new(s));
-    }
-    // Last: a BCM2835's framebuffer, which needs the machine for its frame
-    // clock's rate (one tick of the mailbox's domain is one frame). A Pi with
-    // a display HAT is showing the HAT: SeedSigner draws on its ST7789 over
-    // SPI and leaves the VideoCore's framebuffer alone.
-    #[cfg(feature = "dev-bcm2835")]
-    if let Some(s) = rsemu::host::display::bcm2835::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    None
+    // The hooks are in precedence order (`DisplayHook::rank`): a console's
+    // or a computer's own video chip, then a generic `lcd.scanout` engine,
+    // then a smart panel that keeps its own display RAM — after the engine,
+    // so a board whose controller feeds a panel shows what the engine scans
+    // out — and last a BCM2835's framebuffer, because a Pi with a display HAT
+    // is showing the HAT: SeedSigner draws on its ST7789 over SPI and leaves
+    // the VideoCore's framebuffer alone.
+    let hooks = shipped().ok()?.hooks().display();
+    rsemu::host::display::take_scanout(hooks, hosts, machine)
 }
 
 /// Write `--screenshot`'s PNG, reporting whether the run should still count as
@@ -3229,7 +3148,7 @@ fn load_description(what: &str) -> Result<(String, String), String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {what}: {e}"))?;
         return Ok((what.to_string(), text));
     }
-    if let Some(entry) = catalog::machine(what) {
+    if let Some(entry) = shipped().ok().and_then(|c| c.machine(what)) {
         return Ok((entry.name.to_string(), entry.source.to_string()));
     }
     // A name that looks like a path deserves the filesystem's complaint rather

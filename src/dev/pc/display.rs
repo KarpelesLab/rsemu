@@ -25,8 +25,8 @@
 //!
 //! A VGA's geometry is not a property of the board: the guest sets a mode and
 //! the picture becomes 640 x 480, or 720 x 400, or whatever the registers now
-//! say. So a host must not cache [`SurfaceInfo`](super::SurfaceInfo) — every
-//! [`Scanout::capture`](super::Scanout::capture) reshapes the surface it is
+//! say. So a host must not cache [`SurfaceInfo`](crate::host::display::SurfaceInfo) — every
+//! [`Scanout::capture`](crate::host::display::Scanout::capture) reshapes the surface it is
 //! given, and `rsemu run --screenshot`, the APNG recorder and the browser all
 //! read the size back off the surface afterwards.
 //!
@@ -34,7 +34,7 @@
 //! [`capture::take`] takes the realized machine: a frame is
 //! `ticks_per_frame` ticks of the adapter's own clock domain, and the device
 //! cannot reach the clock forest from `&self` (the seam
-//! [`amiga`](super::amiga) and [`lcd`](super::lcd) already have). With the
+//! [`amiga`](crate::dev::amiga::display) and [`lcd`](crate::dev::lcd::display) already have). With the
 //! domain's exact rational frequency the period is exact arithmetic from the
 //! CRT controller's registers, and a mode set moves it the instant the guest
 //! writes the last register: 70 Hz in the 720 x 400 text mode, 60 Hz in a
@@ -42,7 +42,7 @@
 //! determinism).
 //!
 //! **This is a seam, and it is marked as one** — the same seam
-//! [`nes`](super::nes) uses, with the same note attached: it exists because
+//! [`nes`](crate::dev::ppu::display) uses, with the same note attached: it exists because
 //! `Device` has no scanout hook yet. When it grows one (the obvious shape is a
 //! defaulted `fn scanout(&self) -> Option<Arc<dyn Scanout>>` beside
 //! `Device::region`), both copies delete. The table is the *build's* rather
@@ -116,6 +116,24 @@ pub mod capture {
             .map(|f| (f.num(), f.den()));
         Some(scanout.with_rate(rate))
     }
+}
+
+/// This adapter's [`DisplayHook`](crate::host::display::DisplayHook): how a
+/// frontend finds the video adapter's picture without naming the family.
+pub const HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "pc.video",
+    crate::host::display::DisplayHook::VIDEO,
+    capture::install,
+    take_hook,
+);
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::display::Scanout>> {
+    capture::take_clocked(hosts, machine)
+        .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::display::Scanout>)
 }
 
 #[cfg(test)]

@@ -16,15 +16,15 @@
 //!
 //! # Getting hold of the chip
 //!
-//! The same seam [`sms`](super::sms) documents: [`capture::install`] replaces
+//! The same seam [`sms`](crate::dev::sms::display) documents: [`capture::install`] replaces
 //! the `snes.ppu` constructor with one that keeps a clone, and
 //! [`capture::take`] hands it back as a scanout after the build.
 
 use alloc::sync::Arc;
 
-use super::{PixelFormat, Scanout, Surface, SurfaceInfo};
 use crate::dev::snes::ppu::timing::MASTER_PER_LINE;
 use crate::dev::snes::ppu::{SnesPpu, fb_index};
+use crate::host::display::{PixelFormat, Scanout, Surface, SurfaceInfo};
 
 /// One RGB555 value as host RGB.
 #[must_use]
@@ -113,7 +113,7 @@ pub fn frame_hash(ppu: &SnesPpu) -> u64 {
 }
 
 /// The interception that gets a host a concrete handle out of a described
-/// machine. A seam, not a design — see [`sms::capture`](super::sms::capture).
+/// machine. A seam, not a design — see [`sms::capture`](crate::dev::sms::display::capture).
 pub mod capture {
     use super::{Arc, SnesPpu, SnesScanout};
     use crate::core::error::Result;
@@ -153,6 +153,24 @@ pub mod capture {
             .take()
             .map(SnesScanout::new)
     }
+}
+
+/// This adapter's [`DisplayHook`](crate::host::display::DisplayHook): how a
+/// frontend finds the PPU's picture without naming the family.
+pub const HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "snes.ppu",
+    crate::host::display::DisplayHook::VIDEO,
+    capture::install,
+    take_hook,
+);
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    _machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::display::Scanout>> {
+    capture::take(hosts)
+        .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::display::Scanout>)
 }
 
 #[cfg(test)]

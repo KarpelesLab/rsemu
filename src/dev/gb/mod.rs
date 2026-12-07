@@ -59,6 +59,9 @@
 
 pub mod apu;
 pub mod cart;
+/// The host side of the scanout seam: this family's LCD controller as a
+/// [`Scanout`](crate::host::display::Scanout), and its display hook.
+pub mod display;
 pub mod joypad;
 pub mod ppu;
 pub mod serial;
@@ -104,6 +107,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-gb", |c| {
         c.add_classes(register_classes, bind, schemas())?;
         c.add_pad_hook(joypad::pads::HOOK);
+        c.add_display_hook(display::HOOK);
         machines::register(c)?;
         Ok(())
     })

@@ -79,6 +79,9 @@ pub mod cdrom;
 pub mod cia_decode;
 pub mod custom;
 pub mod denise;
+/// The host side of the scanout seam: this family's Denise as a
+/// [`Scanout`](crate::host::display::Scanout), and its display hook.
+pub mod display;
 pub mod dma;
 pub mod gary;
 #[cfg(feature = "dev-amiga-gayle")]
@@ -122,6 +125,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         akiko::migrations(c.migrations_mut())?;
         #[cfg(feature = "dev-mos8520")]
         crate::dev::mos::register(c)?;
+        c.add_display_hook(display::HOOK);
         machines::register(c)?;
         Ok(())
     })

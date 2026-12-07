@@ -42,7 +42,7 @@
 //! ```
 //!
 //! **This is a seam, and it is marked as one**, exactly like
-//! [`nes::capture`](super::nes::capture). It exists because `Device` has no
+//! [`nes::capture`](crate::dev::ppu::display::capture). It exists because `Device` has no
 //! scanout hook and no input hook yet; when it grows them, every line of
 //! [`capture`] deletes and nothing else here changes. The tables belong to the
 //! build, so two consoles built in one process do not swap chips.
@@ -54,8 +54,8 @@
 
 use alloc::sync::Arc;
 
-use super::{PixelFormat, Scanout, Surface, SurfaceInfo};
 use crate::dev::sms::vdp::{SCREEN_HEIGHT, SCREEN_WIDTH, SmsVdp, TvRegion};
+use crate::host::display::{PixelFormat, Scanout, Surface, SurfaceInfo};
 
 /// One six-bit `--BBGGRR` value as host RGB.
 ///
@@ -251,4 +251,22 @@ pub mod capture {
     pub fn take_console(hosts: &HostObjects) -> Option<Arc<SdscConsole>> {
         taken::<SdscConsole>(hosts)
     }
+}
+
+/// This adapter's [`DisplayHook`](crate::host::display::DisplayHook): how a
+/// frontend finds the VDP's picture without naming the family.
+pub const HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "sms.vdp",
+    crate::host::display::DisplayHook::VIDEO,
+    capture::install,
+    take_hook,
+);
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    _machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::display::Scanout>> {
+    capture::take_vdp(hosts)
+        .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::display::Scanout>)
 }

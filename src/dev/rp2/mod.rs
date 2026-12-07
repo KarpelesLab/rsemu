@@ -201,6 +201,13 @@ pub mod machines;
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-rp2", |c| {
         c.add_classes(register_classes, bind, schemas())?;
+        #[cfg(any(
+            feature = "dev-ssd1306",
+            feature = "dev-ssd16xx",
+            feature = "dev-st77xx",
+            feature = "dev-uc81xx"
+        ))]
+        c.add_display_hook(dvi::DISPLAY_HOOK);
         machines::register(c)?;
         Ok(())
     })

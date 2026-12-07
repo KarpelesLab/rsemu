@@ -1683,6 +1683,20 @@ pub static LTDC_PANEL: PanelClass = PanelClass {
     },
 };
 
+/// The LTDC's [`DisplayHook`](crate::host::display::DisplayHook): its
+/// panel, captured into the one panel table the display family's hook reads.
+pub const DISPLAY_HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "panel.stm32-ltdc",
+    crate::host::display::DisplayHook::PANEL,
+    install_panel,
+    crate::dev::lcd::panel_display::capture::take_hook,
+);
+
+/// [`DISPLAY_HOOK`]'s `install`.
+fn install_panel(options: &mut crate::machine::BuildOptions) -> Result<()> {
+    crate::dev::lcd::panel_display::capture::install_classes(options, &[LTDC_PANEL])
+}
+
 /// Add [`CLASS`] to a registry.
 ///
 /// # Errors

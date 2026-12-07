@@ -38,8 +38,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::{PixelFormat, Scanout, Surface, SurfaceInfo};
 use crate::dev::mac::video::{ROW_BYTES, Screen};
+use crate::host::display::{PixelFormat, Scanout, Surface, SurfaceInfo};
 
 /// White, as the phosphor is with no ink on it.
 const WHITE: [u8; 3] = [0xff, 0xff, 0xff];
@@ -168,4 +168,22 @@ pub mod capture {
             .map(|f| (f.num(), f.den()));
         Some(MacScanout::new(screen, rate))
     }
+}
+
+/// This adapter's [`DisplayHook`](crate::host::display::DisplayHook): how a
+/// frontend finds the video circuit's picture without naming the family.
+pub const HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "mac.video",
+    crate::host::display::DisplayHook::VIDEO,
+    capture::install,
+    take_hook,
+);
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::display::Scanout>> {
+    capture::take(hosts, machine)
+        .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::display::Scanout>)
 }

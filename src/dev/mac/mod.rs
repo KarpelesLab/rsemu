@@ -35,6 +35,9 @@
 
 pub mod adb;
 pub mod disk;
+/// The host side of the scanout seam: this family's video circuit as a
+/// [`Scanout`](crate::host::display::Scanout), and its display hook.
+pub mod display;
 pub mod gcr;
 pub mod glue;
 pub mod iwm;
@@ -63,6 +66,7 @@ pub mod machines;
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-mac", |c| {
         c.add_classes(register_classes, bind, schemas())?;
+        c.add_display_hook(display::HOOK);
         machines::register(c)?;
         Ok(())
     })

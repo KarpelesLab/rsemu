@@ -641,6 +641,23 @@ pub static DVI_PANEL: crate::dev::lcd::panel::PanelClass = crate::dev::lcd::pane
     },
 };
 
+/// The DVI sink's [`DisplayHook`](crate::host::display::DisplayHook): the
+/// monitor's picture, captured into the one panel table the display
+/// family's hook reads.
+#[cfg(any(feature = "dev-ssd1306", feature = "dev-ssd16xx", feature = "dev-st77xx", feature = "dev-uc81xx"))]
+pub const DISPLAY_HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "panel.rp2-dvi",
+    crate::host::display::DisplayHook::PANEL,
+    install_panel,
+    crate::dev::lcd::panel_display::capture::take_hook,
+);
+
+/// [`DISPLAY_HOOK`]'s `install`.
+#[cfg(any(feature = "dev-ssd1306", feature = "dev-ssd16xx", feature = "dev-st77xx", feature = "dev-uc81xx"))]
+fn install_panel(options: &mut crate::machine::BuildOptions) -> Result<()> {
+    crate::dev::lcd::panel_display::capture::install_classes(options, &[DVI_PANEL])
+}
+
 /// Add [`CLASS`] to a registry.
 ///
 /// # Errors

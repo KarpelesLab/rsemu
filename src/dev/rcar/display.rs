@@ -8,7 +8,7 @@
 //!
 //! # Getting hold of the unit
 //!
-//! The same seam as [`lcd`](super::lcd) and [`mac`](super::mac), for the same
+//! The same seam as [`lcd`](crate::dev::lcd::display) and [`mac`](crate::dev::mac::display), for the same
 //! reason: a built machine hands back `Arc<dyn Device>` with no way back to
 //! `Arc<Du>`, so [`capture::install`] keeps a handle at construction, and
 //! [`capture::take`] reads the dot clock's exact rational frequency out of the
@@ -17,8 +17,8 @@
 
 use alloc::sync::Arc;
 
-use super::{PixelFormat, Scanout, Surface, SurfaceInfo};
 use crate::dev::rcar::du::Du;
+use crate::host::display::{PixelFormat, Scanout, Surface, SurfaceInfo};
 
 /// A [`Scanout`] over an R-Car DU.
 #[derive(Debug, Clone)]
@@ -132,6 +132,24 @@ pub mod capture {
             .map(|f| (f.num(), f.den()));
         Some(RcarScanout::new(du, rate))
     }
+}
+
+/// This adapter's [`DisplayHook`](crate::host::display::DisplayHook): how a
+/// frontend finds the Display Unit's picture without naming the family.
+pub const HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "rcar.du",
+    crate::host::display::DisplayHook::VIDEO,
+    capture::install,
+    take_hook,
+);
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::display::Scanout>> {
+    capture::take(hosts, machine)
+        .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::display::Scanout>)
 }
 
 #[cfg(test)]

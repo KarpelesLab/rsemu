@@ -12,7 +12,7 @@
 //! Shade `0` is the lightest and `3` the darkest (Pan Docs, "LCD Monochrome
 //! Palettes"), and the four levels are evenly spaced, so `255`, `170`, `85`,
 //! `0` — `(3 - shade) * 85`, exactly the arithmetic
-//! [`sms_rgb`](super::sms::sms_rgb) does for the VDP's resistor ladder — is the
+//! [`sms_rgb`](crate::dev::sms::display::sms_rgb) does for the VDP's resistor ladder — is the
 //! plain rendering of what the controller emits.
 //!
 //! An original DMG's reflective STN panel is famously *green*, a Pocket's is
@@ -21,7 +21,7 @@
 //! chip. Picking one of them here would be inventing hardware for every host at
 //! once, so this adapter emits the greyscale and a front end that wants a tint
 //! applies one — the same division of labour that keeps
-//! [`palette`](super::palette) honest about there being no correct NES palette.
+//! [`palette`](crate::dev::ppu::palette) honest about there being no correct NES palette.
 //!
 //! # Getting hold of the controller
 //!
@@ -41,8 +41,8 @@
 //! ```
 //!
 //! **This is a seam, and it is marked as one**, exactly like
-//! [`nes::capture`](super::nes::capture) and
-//! [`sms::capture`](super::sms::capture). It exists because `Device` has no
+//! [`nes::capture`](crate::dev::ppu::display::capture) and
+//! [`sms::capture`](crate::dev::sms::display::capture). It exists because `Device` has no
 //! scanout hook yet; when it grows one, every line of [`capture`] deletes and
 //! nothing else here changes. The table belongs to the build rather than to the
 //! process, so two consoles built in one process do not swap screens.
@@ -53,8 +53,8 @@
 
 use alloc::sync::Arc;
 
-use super::{PixelFormat, Scanout, Surface, SurfaceInfo};
 use crate::dev::gb::ppu::{DOTS_PER_FRAME, GbPpu, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::host::display::{PixelFormat, Scanout, Surface, SurfaceInfo};
 
 /// One two-bit shade as host RGB: `0` white, `3` black, evenly spaced.
 ///
@@ -193,3 +193,24 @@ pub mod capture {
         seen.take().map(GbScanout::new)
     }
 }
+
+/// This adapter's [`DisplayHook`](crate::host::display::DisplayHook): how a
+/// frontend finds the LCD controller's picture without naming the family.
+pub const HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "gb.ppu",
+    crate::host::display::DisplayHook::VIDEO,
+    capture::install,
+    take_hook,
+);
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    _machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::display::Scanout>> {
+    capture::take(hosts)
+        .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::display::Scanout>)
+}
+
+#[cfg(test)]
+mod tests;

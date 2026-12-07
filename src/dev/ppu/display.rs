@@ -3,7 +3,7 @@
 //! [`NesScanout`] holds an `Arc<NesPpu>` and does the one thing the PPU
 //! deliberately refuses to do — turn [`Pixel`](crate::dev::ppu::Pixel), a
 //! palette index plus emphasis bits, into RGB. The colour table and the reason
-//! it looks the way it does are in [`palette`](super::palette).
+//! it looks the way it does are in [`palette`](crate::dev::ppu::palette).
 //!
 //! # Getting hold of the PPU
 //!
@@ -33,9 +33,9 @@
 
 use alloc::sync::Arc;
 
-use super::palette::nes_rgb;
-use super::{PixelFormat, Scanout, Surface, SurfaceInfo};
+use crate::dev::ppu::palette::nes_rgb;
 use crate::dev::ppu::{NesPpu, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::host::display::{PixelFormat, Scanout, Surface, SurfaceInfo};
 
 /// A [`Scanout`] over a NES PPU.
 #[derive(Debug, Clone)]
@@ -164,3 +164,24 @@ pub mod capture {
         seen.take().map(NesScanout::new)
     }
 }
+
+/// This adapter's [`DisplayHook`](crate::host::display::DisplayHook): how a
+/// frontend finds the PPU's picture without naming the family.
+pub const HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "nes.ppu",
+    crate::host::display::DisplayHook::VIDEO,
+    capture::install,
+    take_hook,
+);
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    _machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::display::Scanout>> {
+    capture::take(hosts)
+        .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::display::Scanout>)
+}
+
+#[cfg(test)]
+mod tests;

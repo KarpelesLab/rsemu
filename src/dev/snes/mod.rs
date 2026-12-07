@@ -26,6 +26,10 @@ pub mod input;
 pub mod ppu;
 pub mod scpu;
 
+/// The host side of the scanout seam: this family's PPU as a
+/// [`Scanout`](crate::host::display::Scanout), and its display hook.
+pub mod display;
+
 use alloc::vec::Vec;
 
 use crate::core::error::Result;
@@ -45,6 +49,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         c.add_classes(register_classes, bind, schemas())?;
         scpu::migrations(c.migrations_mut())?;
         c.add_pad_hook(input::pads::HOOK);
+        c.add_display_hook(display::HOOK);
         machines::register(c)?;
         Ok(())
     })

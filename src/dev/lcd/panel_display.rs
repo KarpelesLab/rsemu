@@ -3,12 +3,12 @@
 //! [`PanelScanout`] holds an `Arc<dyn Panel>` — a smart panel that keeps its own
 //! display RAM, an SSD1306 or an ST7789 — and presents it as a [`Scanout`] a
 //! host can capture. [`crate::dev::lcd::panel`] argues why that is a different
-//! kind of device from [`lcd`](super::lcd)'s RGB engine; this module is the
+//! kind of device from [`lcd`](crate::dev::lcd::display)'s RGB engine; this module is the
 //! consequence.
 //!
 //! # One adapter for the whole family
 //!
-//! [`nes`](super::nes), [`sms`](super::sms), [`gb`](super::gb) and [`pc`](super::pc)
+//! [`nes`](crate::dev::ppu::display), [`sms`](crate::dev::sms::display), [`gb`](crate::dev::gb::display) and [`pc`](crate::dev::pc::display)
 //! each need their own adapter because each converts a *different* encoding: a
 //! palette index, a colour-table entry, a DAC index. A smart panel does not —
 //! its datasheet defines the map from display RAM to glass completely, so the
@@ -30,7 +30,7 @@
 //!
 //! # Getting hold of the panel
 //!
-//! Exactly as for [`lcd::capture`](super::lcd::capture), and for the same
+//! Exactly as for [`lcd::capture`](crate::dev::lcd::display::capture), and for the same
 //! reason: a machine built from a description hands back `Arc<dyn Device>` and
 //! there is no route from that to a concrete type, because `Device` has no
 //! `Any` in its supertrait chain on purpose. So the host takes its handle at
@@ -59,8 +59,8 @@
 use alloc::sync::Arc;
 use alloc::vec;
 
-use super::{PixelFormat, Scanout, Surface, SurfaceInfo};
 use crate::dev::lcd::panel::Panel;
+use crate::host::display::{PixelFormat, Scanout, Surface, SurfaceInfo};
 
 /// A [`Scanout`] over a display controller that owns its own framebuffer.
 #[derive(Debug, Clone)]
@@ -118,13 +118,14 @@ impl Scanout for PanelScanout {
 /// The interception that gets a host an `Arc<dyn Panel>` out of a described
 /// machine. See the module docs: a seam, not a design.
 pub mod capture {
+    use alloc::boxed::Box;
     use alloc::sync::Arc;
 
     use super::{Panel, PanelScanout};
     use crate::core::error::Result;
     use crate::core::hosts::{Captured, HostKind, HostObjects};
     use crate::dev::lcd::panel::PanelClass;
-    use crate::machine::BuildOptions;
+    use crate::machine::{BuildOptions, Machine};
 
     /// The name every panel class captures under.
     ///
@@ -133,24 +134,38 @@ pub mod capture {
     /// business.
     pub const CAPTURE_NAME: &str = "display.panel";
 
-    /// Replace every compiled-in panel class's constructor in `options` with
-    /// one that keeps a handle, leaving every other class alone.
+    /// Replace the constructor of each of the display family's own panel
+    /// classes ([`classes`]) in `options` with one that keeps a handle,
+    /// leaving every other class alone.
     ///
     /// Safe to call on a build that has no panel in it: it installs the
-    /// interceptions and [`take`] answers `None`.
+    /// interceptions and [`take`] answers `None`. A family with a panel class
+    /// of its own (an STM32's LTDC, an RP2350's DVI sink) installs it with
+    /// [`install_classes`] under its own hook; every one of them captures into
+    /// the same table.
     ///
     /// # Errors
     ///
     /// [`crate::Error::Config`] if something else has already claimed this
     /// build's capture table under [`CAPTURE_NAME`].
     pub fn install(options: &mut BuildOptions) -> Result<()> {
+        install_classes(options, &classes())
+    }
+
+    /// Replace the constructor of each of `classes` in `options` with one
+    /// that keeps a handle in this build's one panel table.
+    ///
+    /// # Errors
+    ///
+    /// As [`install`].
+    pub fn install_classes(options: &mut BuildOptions, classes: &[PanelClass]) -> Result<()> {
         let seen: Arc<Captured<dyn Panel>> =
             options
                 .realize
                 .hosts
                 .open(HostKind::CAPTURE, CAPTURE_NAME, Captured::new)?;
-        for class in classes() {
-            install_one(options, &seen, class);
+        for class in classes {
+            install_one(options, &seen, *class);
         }
         Ok(())
     }
@@ -169,10 +184,22 @@ pub mod capture {
         Some(PanelScanout::new(seen.take()?))
     }
 
-    /// Every device class in this build that owns a framebuffer.
+    /// [`take`], boxed: the `take` of every panel family's
+    /// [`DisplayHook`](crate::host::display::DisplayHook). They share one
+    /// table, so whichever hook is asked first answers for all of them.
+    #[must_use]
+    pub fn take_hook(
+        hosts: &HostObjects,
+        _machine: &Machine,
+    ) -> Option<Box<dyn crate::host::display::Scanout>> {
+        take(hosts).map(|s| Box::new(s) as Box<dyn crate::host::display::Scanout>)
+    }
+
+    /// The display family's own device classes that own a framebuffer.
     ///
-    /// **The union site for the family.** A new smart panel adds one line here
-    /// and needs no new host module.
+    /// **The union site for the family.** A new smart panel here adds one
+    /// line and needs no new host module; a panel class in another family
+    /// goes in that family's hook instead.
     #[must_use]
     pub fn classes() -> alloc::vec::Vec<PanelClass> {
         alloc::vec![
@@ -190,10 +217,6 @@ pub mod capture {
             crate::dev::ilitek::ili9488::ILI9488_PANEL,
             #[cfg(feature = "dev-sharp-memlcd")]
             crate::dev::sharp_memlcd::MEMLCD_PANEL,
-            #[cfg(feature = "dev-rp2350")]
-            crate::dev::rp2::dvi::DVI_PANEL,
-            #[cfg(feature = "dev-stm32-ltdc")]
-            crate::dev::stm32::ltdc::LTDC_PANEL,
             #[cfg(feature = "dev-dsi-panel")]
             crate::dev::dsipanel::OTM8009A_PANEL,
             #[cfg(feature = "dev-dsi-panel")]
@@ -211,3 +234,12 @@ pub mod capture {
         });
     }
 }
+
+/// The display family's panel hook: its own panel classes, at
+/// [`PANEL`](crate::host::display::DisplayHook::PANEL) precedence.
+pub const HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "panel",
+    crate::host::display::DisplayHook::PANEL,
+    capture::install,
+    capture::take_hook,
+);

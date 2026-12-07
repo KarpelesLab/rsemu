@@ -14,8 +14,8 @@
 
 use alloc::sync::Arc;
 
-use super::{PixelFormat, Scanout, Surface, SurfaceInfo};
 use crate::dev::bcm2835::mbox::Mbox;
+use crate::host::display::{PixelFormat, Scanout, Surface, SurfaceInfo};
 
 /// A [`Scanout`] over a BCM2835's VideoCore framebuffer.
 #[derive(Debug, Clone)]
@@ -129,6 +129,24 @@ pub mod capture {
             .map(|f| (f.num(), f.den()));
         Some(Bcm2835Scanout::new(mbox, rate))
     }
+}
+
+/// This adapter's [`DisplayHook`](crate::host::display::DisplayHook): how a
+/// frontend finds the VideoCore framebuffer without naming the family.
+pub const HOOK: crate::host::display::DisplayHook = crate::host::display::DisplayHook::new(
+    "bcm2835.mbox",
+    crate::host::display::DisplayHook::FRAMEBUFFER,
+    capture::install,
+    take_hook,
+);
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::display::Scanout>> {
+    capture::take(hosts, machine)
+        .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::display::Scanout>)
 }
 
 #[cfg(test)]

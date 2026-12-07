@@ -65,6 +65,10 @@ F = {
     # §2.3 trace: the per-CPU collectors are `cpu/<x>/trace.rs` (A10); the
     # list of every one, and `install` over it, are the umbrella's.
     'host/trace/compat.rs': 'umbrella', 'host/trace/compat/': 'umbrella',
+    # §2.3 display/audio: the adapters live with their families; their old
+    # `host::display::<name>` / `host::audio::<name>` paths are the umbrella's
+    # re-exports.
+    'host/display/compat.rs': 'umbrella', 'host/audio/compat.rs': 'umbrella',
     # §1.2 row 5: a bus bridge, so STM32 boards need not pull dev-platform.
     'dev/apb_bridge.rs': 'bus', 'dev/apb_bridge/': 'bus',
 }

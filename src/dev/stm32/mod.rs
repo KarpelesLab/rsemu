@@ -400,6 +400,8 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         pwr::migrations(c.migrations_mut())?;
         #[cfg(feature = "dev-stm32-flash-h7")]
         flash_h7::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-stm32-ltdc")]
+        c.add_display_hook(ltdc::DISPLAY_HOOK);
         machines::register(c)?;
         Ok(())
     })

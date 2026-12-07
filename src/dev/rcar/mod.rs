@@ -36,6 +36,9 @@ use crate::core::error::Result;
 use crate::machine::validate::ClassSchema;
 
 pub mod can;
+/// The host side of the scanout seam: this family's Display Unit as a
+/// [`Scanout`](crate::host::display::Scanout), and its display hook.
+pub mod display;
 pub mod du;
 pub mod gpio;
 pub mod hpbdmac;
@@ -85,6 +88,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         crate::dev::sgx::register(c)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::register(c)?;
+        c.add_display_hook(display::HOOK);
         machines::register(c)?;
         Ok(())
     })

@@ -38,6 +38,33 @@
 )]
 pub mod panel;
 
+#[cfg(any(
+    feature = "dev-ssd1306",
+    feature = "dev-ssd16xx",
+    feature = "dev-ssd1322",
+    feature = "dev-st77xx",
+    feature = "dev-uc81xx",
+    feature = "dev-ili9488",
+    feature = "dev-sharp-memlcd",
+    feature = "dev-stm32-ltdc",
+    feature = "dev-dsi-panel"
+))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(
+        feature = "dev-ssd1306",
+        feature = "dev-ssd16xx",
+        feature = "dev-ssd1322",
+        feature = "dev-st77xx",
+        feature = "dev-uc81xx",
+        feature = "dev-ili9488",
+        feature = "dev-sharp-memlcd",
+        feature = "dev-stm32-ltdc",
+        feature = "dev-dsi-panel"
+    )))
+)]
+pub mod panel_display;
+
 #[cfg(feature = "dev-lcdc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-lcdc")))]
 pub mod demo;
@@ -45,6 +72,10 @@ pub mod demo;
 #[cfg(feature = "dev-lcdc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-lcdc")))]
 pub mod scanout;
+
+#[cfg(feature = "dev-lcdc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-lcdc")))]
+pub mod display;
 
 use crate::core::error::Result;
 

@@ -297,13 +297,6 @@ impl State {
     /// RGB888 to avoid a padding byte — but this buffer's format is part of the
     /// ABI ([`rsemu_frame_ptr`]: four bytes a pixel, which is what `ImageData`
     /// holds), so it is fixed here and every adapter converts on capture.
-    #[cfg(any(
-        feature = "dev-nes",
-        feature = "dev-lcdc",
-        feature = "dev-gb",
-        feature = "dev-pc",
-        feature = "dev-sms"
-    ))]
     fn attach_scanout(&mut self, scanout: alloc::boxed::Box<dyn crate::host::display::Scanout>) {
         let info = scanout.info();
         self.frame = crate::host::display::Surface::new(
@@ -321,6 +314,33 @@ impl State {
 /// every thread in the process — one Web Worker per hart on a threaded wasm
 /// build, and the test harness's threads in the unit tests below (`core::sync`).
 static STATE: Global<State> = Global::with_rank(LockRank::MACHINE, State::new());
+
+/// This build's catalog, composed on first use and kept for the life of the
+/// module.
+///
+/// Every catalog question the page asks — how many machines, what is machine
+/// `i` called, which slots and built-in images it has, and then the build
+/// itself with its display and audio hooks — is answered from one
+/// composition. `catalog::compose` assembles every family afresh on each
+/// call, and the picker asks per index.
+///
+/// Its own slot rather than a field of [`State`], because several of those
+/// questions are asked without the state lock, and at [`LockRank::LEAF`]: it
+/// is held only to read or fill the slot. The composition itself runs with no
+/// lock held, and a composition that fails is not kept (it is a bug in the
+/// build, and every caller reports it).
+static CATALOG: Global<Option<alloc::sync::Arc<crate::machine::Catalog>>> =
+    Global::with_rank(LockRank::LEAF, None);
+
+/// The module's catalog; see [`CATALOG`].
+fn shipped() -> crate::core::Result<alloc::sync::Arc<crate::machine::Catalog>> {
+    if let Some(catalog) = CATALOG.lock().as_ref() {
+        return Ok(alloc::sync::Arc::clone(catalog));
+    }
+    let composed = alloc::sync::Arc::new(crate::machine::catalog::compose()?);
+    let mut slot = CATALOG.lock();
+    Ok(alloc::sync::Arc::clone(slot.get_or_insert(composed)))
+}
 
 /// Run `f` against the module state.
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -385,7 +405,7 @@ pub extern "C" fn rsemu_error() -> usize {
 /// module built with `--features wasm` alone.
 #[unsafe(no_mangle)]
 pub extern "C" fn rsemu_machine_count() -> u32 {
-    crate::machine::catalog::machines().len() as u32
+    shipped().map_or(0, |c| c.machines().len() as u32)
 }
 
 /// Copy machine `index`'s name into the output buffer, returning its length.
@@ -561,9 +581,7 @@ pub extern "C" fn rsemu_machine_builtin_slot(index: u32, builtin: u32) -> usize 
 
 /// One catalog entry by index.
 fn catalog_entry(index: u32) -> Option<&'static crate::machine::catalog::CatalogEntry> {
-    crate::machine::catalog::machines()
-        .get(index as usize)
-        .copied()
+    shipped().ok()?.machines().get(index as usize).copied()
 }
 
 /// One image this build can boot a machine on with nothing uploaded.
@@ -636,7 +654,10 @@ impl Builtin {
             Builtin::Static(image) => alloc::borrow::Cow::Borrowed(image.bytes),
             #[cfg(all(feature = "fw-pcbios", feature = "machine-pc-at"))]
             Builtin::PcBios => alloc::borrow::Cow::Owned(
-                crate::machine::catalog::generated_bios(entry.name, entry.name, entry.source)
+                shipped()
+                    .ok()
+                    .and_then(|c| c.generated_firmware(entry.name))
+                    .map(|firmware| (firmware.generate)(entry.name, entry.source))
                     .unwrap_or_default(),
             ),
         }
@@ -652,7 +673,11 @@ impl Builtin {
 // `machine::catalog::machines` is only `mut` in a build that has a machine.
 #[allow(unused_mut)]
 fn builtins(entry: &'static crate::machine::catalog::CatalogEntry) -> Vec<Builtin> {
-    let mut out: Vec<Builtin> = crate::machine::catalog::builtins(entry.name)
+    let Ok(catalog) = shipped() else {
+        return Vec::new();
+    };
+    let mut out: Vec<Builtin> = catalog
+        .builtins(entry.name)
         .iter()
         .map(Builtin::Static)
         .collect();
@@ -662,7 +687,7 @@ fn builtins(entry: &'static crate::machine::catalog::CatalogEntry) -> Vec<Builti
     // Which boards those are is `catalog::has_generated_bios`'s to say: this
     // list said `pc-at` alone after the CLI had learned about `pc-at-smp`.
     #[cfg(all(feature = "fw-pcbios", feature = "machine-pc-at"))]
-    if crate::machine::catalog::has_generated_bios(entry.name) {
+    if catalog.generated_firmware(entry.name).is_some() {
         out.push(Builtin::PcBios);
     }
     out
@@ -825,14 +850,12 @@ fn boot_with(index: u32, media: Media) -> u32 {
             }
         }
 
-        let registry = match crate::machine::catalog::registry() {
-            Ok(r) => r,
+        let catalog = match shipped() {
+            Ok(c) => c,
             Err(e) => return fail(state, e),
         };
-        let mut options = match crate::machine::catalog::build_options() {
-            Ok(o) => o,
-            Err(e) => return fail(state, e),
-        };
+        let registry = catalog.registry();
+        let mut options = catalog.build_options();
         if let Some((slot, bytes)) = &binding {
             options.realize.media.insert(*slot, bytes.as_ref());
         }
@@ -855,28 +878,11 @@ fn boot_with(index: u32, media: Media) -> u32 {
             }
         }
 
-        // One arm per display family this build has, exactly like the
-        // registration lists in `machine::catalog`: a family that is not named
-        // here has no picture in a browser, and that is visible by reading the
-        // code rather than by booting the machine and seeing black.
-        #[cfg(feature = "dev-nes")]
-        if let Err(e) = crate::host::display::nes::capture::install(&mut options) {
-            return fail(state, e);
-        }
-        #[cfg(feature = "dev-pc")]
-        if let Err(e) = crate::host::display::pc::capture::install(&mut options) {
-            return fail(state, e);
-        }
-        #[cfg(feature = "dev-lcdc")]
-        if let Err(e) = crate::host::display::lcd::capture::install(&mut options) {
-            return fail(state, e);
-        }
-        #[cfg(feature = "dev-gb")]
-        if let Err(e) = crate::host::display::gb::capture::install(&mut options) {
-            return fail(state, e);
-        }
-        #[cfg(feature = "dev-sms")]
-        if let Err(e) = crate::host::display::sms::capture::install(&mut options) {
+        // Every display adapter this build has, through the catalog's hooks:
+        // the families that carry one register it (`docs/split/design.md`
+        // §2.3), and the CLI asks the same table in the same order.
+        if let Err(e) = crate::host::display::install_hooks(catalog.hooks().display(), &mut options)
+        {
             return fail(state, e);
         }
 
@@ -910,47 +916,24 @@ fn boot_with(index: u32, media: Media) -> u32 {
             return fail(state, e);
         }
 
-        let machine = match crate::machine::build(entry.name, entry.source, &registry, &options) {
+        let machine = match crate::machine::build(entry.name, entry.source, registry, &options) {
             Ok(m) => m,
             Err(e) => return fail(state, e),
         };
 
         let hosts = alloc::sync::Arc::clone(&options.realize.hosts);
 
-        #[cfg(feature = "dev-nes")]
-        if let Some(scanout) = crate::host::display::nes::capture::take(&hosts) {
-            state.attach_scanout(alloc::boxed::Box::new(scanout));
-        }
-        // The PC's adapter reshapes itself when the guest sets a mode, so the
-        // surface this attaches is only the geometry the card powers up in —
+        // The first hook that answers, in precedence order. The PC's adapter
+        // reshapes itself when the guest sets a mode, so the surface this
+        // attaches is only the geometry the card powers up in —
         // `rsemu_frame_width` answers whatever the last capture produced, and
-        // the page resizes its canvas from that.
-        #[cfg(feature = "dev-pc")]
-        if state.scanout.is_none()
-            && let Some(scanout) = crate::host::display::pc::capture::take_clocked(&hosts, &machine)
+        // the page resizes its canvas from that. The adapters that read their
+        // frame period out of the realized machine's clock forest (an
+        // `lcd.scanout` engine's, Denise's) are why the machine is handed in.
+        if let Some(scanout) =
+            crate::host::display::take_scanout(catalog.hooks().display(), &hosts, &machine)
         {
-            state.attach_scanout(alloc::boxed::Box::new(scanout));
-        }
-        // The panel boards' engine, taken after the build because its frame
-        // period is read out of the realized machine's clock forest rather than
-        // written into a machine file twice.
-        #[cfg(feature = "dev-lcdc")]
-        if state.scanout.is_none()
-            && let Some(scanout) = crate::host::display::lcd::capture::take(&hosts, &machine)
-        {
-            state.attach_scanout(alloc::boxed::Box::new(scanout));
-        }
-        #[cfg(feature = "dev-gb")]
-        if state.scanout.is_none()
-            && let Some(scanout) = crate::host::display::gb::capture::take(&hosts)
-        {
-            state.attach_scanout(alloc::boxed::Box::new(scanout));
-        }
-        #[cfg(feature = "dev-sms")]
-        if state.scanout.is_none()
-            && let Some(scanout) = crate::host::display::sms::capture::take_vdp(&hosts)
-        {
-            state.attach_scanout(alloc::boxed::Box::new(scanout));
+            state.attach_scanout(scanout);
         }
 
         // Sound goes out as interleaved `f32` in [-1, 1], which is what
@@ -2616,7 +2599,10 @@ mod tests {
     #[test]
     fn both_ats_offer_the_built_in_bios() {
         for name in ["pc-at", "pc-at-smp"] {
-            let entry = crate::machine::catalog::machine(name).expect("in this build");
+            let entry = shipped()
+                .ok()
+                .and_then(|c| c.machine(name))
+                .expect("in this build");
             let offered = builtins(entry);
             let bios = offered
                 .iter()
