@@ -1,7 +1,7 @@
 # Splitting `rsemu` into per-family crates: design
 
-Status: Phase A under way — A1–A3 and A6–A7 have landed; §10 and §11 record
-what executing them changed in this design.
+Status: Phase A under way — A1–A7 have landed; §10, §11 and §12 record what
+executing them changed in this design.
 Inputs: `deps.txt` (the original scan), plus three scans made for this design,
 all in the same scratchpad: `deps2.py` / `deps2.txt` classify every
 `crate::X::Y` reference as **code / test / doc**; `where.txt` lists the files
@@ -1000,3 +1000,128 @@ The three code references A2 existed to remove (`machine/mod.rs` naming
 * Boundary delta: 176 → 163 code references, 53 → 48 crate pairs; every
   `core → dev-*` edge is gone (what is left from core is the `Arch` statics,
   A9).
+
+---
+
+## 12. Corrections from executing A4–A5 (2026-12-08)
+
+### 12.1 A4: the family entry point
+
+* Every family is `register(c: &mut Catalog) -> Result<()>`, under a family
+  key named like its crate (`cpu-arm`, `dev-stm32`, `bus`). Where the family
+  root already had a registry-level `register(&mut Registry)` (the twelve
+  CPU roots, `dev::{usb, nes, snes, gb, sms, amiga, mac, pc, stm32, rp2,
+  k210, nrf52, samd51, esp32, bcm2835, rcar}`), that one is renamed
+  `register_classes`; the per-component `register`/`bind`/`schema(s)` below
+  them are untouched. So §6's `rsemu_dev_stm32::register(&mut catalog)` is
+  the shape Phase B extracts.
+* `Catalog::add_classes(register, bind, schemas)` takes one component's trio,
+  so a family's `register` is one line per component. `Registry` is `Clone`.
+* The arms did not move "verbatim" into one function per family: a family
+  whose members are gated independently and that has no module compiled for
+  every member has no root to put them in. Those get a small, always-compiled
+  registration module — `dev::{platform, storage, display, periph, secure,
+  apple}` and `bus::family` — which Phase B makes the crate's root (or its
+  `register`). `scripts/split-cratemap.py` maps them.
+* A member gated on its own feature *under* a rooted family — `dev::mos`
+  (`dev-mos8520`) under the Amiga, `dev::sgx` and `dev::navi` under the
+  R-Car — is a family of its own (`dev-mos`, `dev-sgx`, `dev-navi`). The
+  parent registers it when both are on; the composition registers it on its
+  own otherwise. Folding it into the parent would drop its classes from a
+  build that has the member's feature without the parent's.
+* `dev::stm32::register` registers the STM32 classes under the feature list
+  the catalog used, which is narrower than the one the module is compiled
+  under (a `dev-stm32-dsi`-only build compiles the module and registered no
+  class, and still does not).
+* Every migration step is registered by its family; `default_migrations()`
+  is the composed catalog's table, and `migrate.rs` keeps the docs and the
+  test that lists the classes with steps.
+* `catalog::compose()` is `families()` (one `#[cfg]` arm per family, under
+  the feature its module compiles for) and nothing else. `registry()`,
+  `bindings()`, `classes()`, `build_options()`, `machines()`, `machine()`,
+  `templates()`, `builtins()`, `includes()`, `has_generated_bios()`,
+  `generated_bios()` and `default_migrations()` are views of it, composed
+  afresh per call. `classes()`, `machines()` and `templates()` were
+  infallible and stay so: they panic if the families do not compose, which
+  `compose()` and `registry()` report as an error first.
+* Before/after check of A4: the four tables (registry, bindings, class
+  schemas, migration steps per class) dumped sorted under `--all-features`
+  and thirteen subsets (`std` alone, `dev-stm32-dsi`, `dev-mos8520`,
+  `dev-sgx`, `dev-navi`, `dev-q35`, `dev-usb-hid`, `dev-wdc`,
+  `machine-spi-flash`, `machine-stm32f407`, `machine-k210`,
+  `machine-alphard-navi`, `machine-amiga-a500`) are identical to the
+  pre-A4 tree's.
+
+### 12.2 A5: boards
+
+* Each family's boards are in `<family>/machines.rs` — the `CatalogEntry`
+  statics (still `include_str!("../../../machines/…")`), chip templates,
+  built-in images — and a `register` the family's calls, which adds each
+  board under its `machine-*` feature together with **the families its
+  description names**. That list was measured, not guessed: every shipped
+  board was built through the full catalog and each device's class mapped to
+  the family that registers it. `catalog::<STATIC>` are re-exports.
+* The PC family registers the generated BIOS for `pc-at` and `pc-at-smp`
+  (under `fw-pcbios` + `machine-pc-at`, as before, whether or not the SMP
+  board is in the build).
+* `catalog/tests.rs`'s `each_family_alone_builds_its_boards` replaces A3's
+  comparison test: every family composed alone into an empty `Catalog`
+  builds each of its boards, with the full composition's state hash at
+  power-on and after running, and every shipped board belongs to some
+  family.
+
+Placements that differ from §1.2, each forced by a feature or the DAG:
+
+| board | §1.2 | now | why |
+|---|---|---|---|
+| `m68k-mini`, `z80-mini` | mac, sms | `cpu-m68k`, `cpu-z80` | `machine-m68k-mini = ["cpu-m68k"]`: the Mac/SMS module is not compiled in a build that has the board |
+| `mips-mini` | (none named) | `cpu-mips` | the core is all it needs |
+| `ahci-mini`, `nvme-mini` | storage | `dev-pc` | their host bridge and PIC are `pc.pmc`/`pc.pic`; storage may not depend on pc |
+| `spi-flash` | storage | `dev-stm32` | the flash sits behind `stm32.spi`/`stm32.octospi`; storage may not depend on stm32 |
+| `usb-mini`, `xhci-mini`, `hub-mini` | pc | `dev-usb` | RISC-V boards around a USB controller; their features name no PC device |
+
+`a64-mini` stays in `dev-platform` as §1.2 says (it is always compiled).
+
+### 12.3 Board edges the target graph lacked
+
+A family's boards need families §1.2's column omits. They are optional,
+board-only edges (a family crate would carry them behind its `machine-*`
+features), none closes a cycle, and `scripts/crate-boundaries.py`'s `DEPS`
+now has them:
+
+* `dev-platform → cpu-z80` (`ne2k-mini`), `→ dev-storage` (`riscv-virt`'s
+  CFI flash). This breaks §1.2's "the shared device crates don't depend on
+  each other" for boards only.
+* `dev-usb → cpu-riscv, dev-platform` (the USB test boards).
+* `dev-stm32 → cpu-riscv` (`spi-flash`).
+* `dev-esp32 → dev-display, dev-storage, dev-usb`.
+* `dev-bcm2835 → dev-usb, dev-display` (`raspi0`'s dwc2, `seedsigner`'s
+  panel).
+* `dev-rcar → cpu-arm, dev-periph, dev-platform` (`alphard-navi`).
+* `dev-pc → dev-platform` (the q35 boards' and `pc64`'s 16550 and Linux
+  boot stub).
+
+### 12.4 What A4–A5 changed that can be observed
+
+* `catalog::machines()` is in composition order (`families()` order, a
+  family's boards in their former relative order), so the listing of
+  `rsemu machines`, the browser's picker and the C ABI's machine index are
+  in a different order. The validator's "this build has …" list of an
+  unknown-class diagnostic is in composition order too. Nothing else
+  changed: registry, bindings and migrations are `BTreeMap`s.
+* Every free function in `catalog` composes the whole catalog per call.
+  That is a cost for a caller in a loop — the wasm shim's
+  `rsemu_machine_name(i)` composes once per index. A8's hook loops are the
+  point at which bin and wasm should hold one `Catalog` instead.
+
+### 12.5 The boundary report after A5
+
+`python3 -I scripts/crate-boundaries.py --summary`: **163 code and 83 test
+references over 47 crate pairs**, on top of A6–A7 (§11: 163 code references
+over 48 pairs). A4–A5 changed no reference count; the one pair fewer is the
+pcbios test that named `catalog::PC_AT`, which now reaches the board through
+the re-export, in `dev-pc` — §10.2's cycle-closing test edge, now 8
+references, instead of a separate `fw-pcbios → umbrella` pair. Family modules
+gained no forbidden edge: the cross-family registrations are all in the target
+graph (with §12.3's additions), and `catalog.rs`/`migrate.rs` (the umbrella)
+only name families.

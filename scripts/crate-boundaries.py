@@ -49,7 +49,7 @@ crate_of = _map['crate_of']
 # The target graph (§1.2's "normal deps" column, optional deps included, after
 # the inversions of §2). An edge not listed here is a code edge to remove.
 # Step A5 added the optional board edges §1.2 missed: a family's `register`
-# registers the families its boards' descriptions name (design §10.5).
+# registers the families its boards' descriptions name (design §12.3).
 # ---------------------------------------------------------------------------
 
 CPUS = ['cpu-' + c for c in ('mos6502', 'w65c816', 'z80', 'sm83', 'spc700', 'mips',
