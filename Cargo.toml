@@ -331,9 +331,11 @@ full = [
     "dev-stm32-aes",
     "dev-stm32-pka",
     "dev-stm32-flash",
+    "dev-stm32-flash-f0",
     "dev-stm32-rtc",
     "dev-stm32-tamp",
     "dev-stm32-rcc",
+    "dev-stm32-rcc-f0",
     "dev-stm32-pwr",
     "dev-stm32-icache",
     "dev-stm32-rng",
@@ -3187,6 +3189,17 @@ dev-stm32-sysboot = ["dev-stm32-flash", "bus-i2c"]
 # `boot-cm4` property for a part whose M4 is held. No emulator source was
 # consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-flash-h7 = []
+
+# The STM32F0 embedded flash interface (src/dev/stm32/flash_f0.rs, class
+# `st.flash-f0`): RM0091 §3's controller, a class of its own because it is the
+# older F1-style interface rather than a variant of `st.flash` -- the KEYR
+# unlock, half-word programming into erased cells (PGERR otherwise, and for a
+# byte or word store), page erase through the address register `AR` on 1 KiB
+# pages, mass erase, and option bytes read-only from `FLASH_OBR`/`FLASH_WRPR`.
+# The array is a store on its read side, as `st.flash`'s is. Written from ST
+# RM0091 Rev 10 §3; no emulator source was consulted (ROADMAP.md §1).
+# `no_std + alloc`, no `unsafe`, no dependencies.
+dev-stm32-flash-f0 = []
 # The STM32 real-time clock (src/dev/stm32/rtc.rs): one class, `st.rtc`, and
 # the only peripheral on the die that keeps its state across a system reset --
 # which is why firmware parks a reset reason in one of the thirty-two `BKPxR`
@@ -3251,6 +3264,17 @@ dev-stm32-tamp = []
 # the M4's RCC_C2_ gate bank, its reset flags). `no_std + alloc`, no
 # `unsafe`, no dependencies.
 dev-stm32-rcc = []
+
+# The STM32F0 reset and clock controller (src/dev/stm32/rcc_f0.rs, class
+# `st.rcc-f0`): RM0091 §6's register file, which is none of `st.rcc`'s layouts
+# -- CR/CFGR/CFGR2/CFGR3/CR2 with HSI, HSE, HSI14, HSI48 and the PLL (HSI/2 or
+# a PREDIV'd source times PLLMUL), SW/SWS, HPRE and PPRE re-rating the board's
+# `sysclk`/`hclk`/`pclk`/`timclk` clock nodes, every AHBENR/APB1ENR/APB2ENR and
+# reset-register bit as an output pin for a block's clock gate, and the CSR
+# reset flags. Oscillators are ready the moment they are on. Written from ST
+# RM0091 Rev 10 §6; no emulator source was consulted (ROADMAP.md §1).
+# `no_std + alloc`, no `unsafe`, no dependencies.
+dev-stm32-rcc-f0 = []
 
 # The STM32 power controller (src/dev/stm32/pwr.rs): DBP, which is what opens
 # the RCC's backup domain and reaches it as a wire rather than a handle because

@@ -35,6 +35,7 @@
 //! | [`firewall`] | `st.firewall` | the L0/L4 Firewall: three fenced segments, one call gate, and a reset for anything else |
 //! | [`flash`] | `st.flash` | the embedded flash interface: wait states, the unlock keys, and a programmable array |
 //! | [`sysboot`] | `st.sysboot` | the system-memory bootloader on I2C (AN4221) as a behavioural model: the boot decision, system memory, Get/Read/Go/Write/Erase |
+//! | [`flash_f0`] | `st.flash-f0` | the STM32F0's flash interface (RM0091 §3): the F1-style half-word programming, `AR` page erase and mass erase on 1 KiB pages |
 //! | [`flash_h7`] | `st.flash-h7` | the STM32H7's flash interface: two banks of 128 KiB sectors, a 256-bit write buffer per bank, and the ECC a flash word programmed twice loses |
 //! | [`fmc`] | `st.fmc` | the flexible memory controller: the NOR/PSRAM bank registers and the bank-1 window, forwarded to an external parallel bus that is an address space of its own |
 //! | [`crc`] | `st.crc` | the CRC calculation unit, fixed on an F4 and programmable from the F0/F3/F7/L4 on |
@@ -47,6 +48,7 @@
 //! | [`wwdg`] | `st.wwdg` | the window watchdog, which also resets the board when a kick comes *early* |
 //! | [`dbgmcu`] | `st.dbgmcu` | the debug unit: `IDCODE` and the freeze bits that stop a peripheral while a debugger has the core halted |
 //! | [`rcc`] | `st.rcc` | the reset and clock controller: ready bits, the PLL and prescaler tree, the peripheral gates, the backup domain |
+//! | [`rcc_f0`] | `st.rcc-f0` | the STM32F0's reset and clock controller (RM0091 §6): its own register file, HSI48, the PLL and prescalers re-rating the board's clock nodes, the gate banks |
 //! | [`icache`] | `st.icache` | the U5 ICACHE and DCACHE control blocks: invalidation and clean commands with their busy and end flags, no actual caching |
 //! | [`pwr`] | `st.pwr` | the power controller: `DBP`, voltage scaling and the F42x over-drive |
 //! | [`rng`] | `st.rng` | the random number generator: `CR`/`SR`/`DR`, both error paths, and a stream the machine seeds |
@@ -224,6 +226,10 @@ pub mod flash;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-flash-h7")))]
 pub mod flash_h7;
 
+#[cfg(feature = "dev-stm32-flash-f0")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-flash-f0")))]
+pub mod flash_f0;
+
 #[cfg(feature = "dev-stm32-sysboot")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-sysboot")))]
 pub mod sysboot;
@@ -239,6 +245,10 @@ pub mod dbgmcu;
 #[cfg(feature = "dev-stm32-rcc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-rcc")))]
 pub mod rcc;
+
+#[cfg(feature = "dev-stm32-rcc-f0")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-rcc-f0")))]
+pub mod rcc_f0;
 #[cfg(feature = "dev-stm32-wdg")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-wdg")))]
 pub mod wwdg;
@@ -387,6 +397,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     flash::register(registry)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
     flash_h7::register(registry)?;
+    #[cfg(feature = "dev-stm32-flash-f0")]
+    flash_f0::register(registry)?;
     #[cfg(feature = "dev-stm32-sysboot")]
     sysboot::register(registry)?;
     #[cfg(feature = "dev-stm32-wdg")]
@@ -397,6 +409,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     dbgmcu::register(registry)?;
     #[cfg(feature = "dev-stm32-rcc")]
     rcc::register(registry)?;
+    #[cfg(feature = "dev-stm32-rcc-f0")]
+    rcc_f0::register(registry)?;
     #[cfg(feature = "dev-stm32-pwr")]
     pwr::register(registry)?;
     #[cfg(feature = "dev-stm32-icache")]
@@ -494,6 +508,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     flash::bind(bindings)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
     flash_h7::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-flash-f0")]
+    flash_f0::bind(bindings)?;
     #[cfg(feature = "dev-stm32-sysboot")]
     sysboot::bind(bindings)?;
     #[cfg(feature = "dev-stm32-wdg")]
@@ -504,6 +520,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     dbgmcu::bind(bindings)?;
     #[cfg(feature = "dev-stm32-rcc")]
     rcc::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-rcc-f0")]
+    rcc_f0::bind(bindings)?;
     #[cfg(feature = "dev-stm32-pwr")]
     pwr::bind(bindings)?;
     #[cfg(feature = "dev-stm32-icache")]
@@ -600,6 +618,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(flash::schema());
     #[cfg(feature = "dev-stm32-flash-h7")]
     out.push(flash_h7::schema());
+    #[cfg(feature = "dev-stm32-flash-f0")]
+    out.push(flash_f0::schema());
     #[cfg(feature = "dev-stm32-sysboot")]
     out.push(sysboot::schema());
     #[cfg(feature = "dev-stm32-wdg")]
@@ -608,6 +628,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(dbgmcu::schema());
     #[cfg(feature = "dev-stm32-rcc")]
     out.push(rcc::schema());
+    #[cfg(feature = "dev-stm32-rcc-f0")]
+    out.push(rcc_f0::schema());
     #[cfg(feature = "dev-stm32-pwr")]
     out.push(pwr::schema());
     #[cfg(feature = "dev-stm32-icache")]
