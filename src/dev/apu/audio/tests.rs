@@ -5,6 +5,8 @@
 use crate::host::audio::{
     AudioBuffer, AudioSource, AudioStream, Pole, PoleKind, SampleFormat, Sink, StreamInfo, wav,
 };
+#[allow(unused_imports)]
+use alloc::boxed::Box;
 
 /// The NES family composed alone, in the shape of the umbrella's
 /// `machine::catalog` free functions the test was written against: a

@@ -13,6 +13,7 @@
 //! harness.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use crate::core::device::{Deferred, Device, RealizeCtx};
 use crate::core::space::{MemAttrs, RequesterId};

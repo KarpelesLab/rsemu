@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)]
+use alloc::boxed::Box;
 
 /// The SM83 and the Game Boy family composed alone (the board below names
 /// the core and the sound chip, and no `machine-*` brings the core), in the
