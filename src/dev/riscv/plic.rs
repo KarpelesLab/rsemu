@@ -636,7 +636,7 @@ impl Device for Plic {
     fn realize(&self, ctx: &mut RealizeCtx<'_>) -> Result<()> {
         // What this region is, for the board's device-tree generator.
         super::dt::publish(
-            ctx.hosts(),
+            ctx.machine_objects(),
             &self.region,
             Arc::downgrade(&self.regs) as Weak<dyn DtSource>,
         )

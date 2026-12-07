@@ -422,10 +422,11 @@ pub fn table(hosts: &HostObjects) -> Result<Arc<Publications>> {
 ///
 /// As [`table`].
 pub fn table_for(props: &crate::core::props::Props) -> Result<Arc<Publications>> {
-    props.host(KIND, TABLE_NAME, Publications::new)
+    props.machine_host(KIND, TABLE_NAME, Publications::new)
 }
 
-/// Publish `source` as the description of `region`, in `hosts`'s table.
+/// Publish `source` as the description of `region`, in the table filed in
+/// `hosts` — a device passes [`RealizeCtx::machine_objects`](crate::core::RealizeCtx::machine_objects).
 ///
 /// The one line a device adds to its `Device::realize`.
 ///

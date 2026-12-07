@@ -26,11 +26,12 @@
 
 use std::collections::BTreeMap;
 
+use rsemu::core::Registry;
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::space::MemAttrs;
 use rsemu::core::value::Width;
 use rsemu::machine::sources::MemoryLoader;
-use rsemu::machine::{Machine, catalog};
+use rsemu::machine::{BuildOptions, Machine, catalog};
 
 const RCC: u32 = 0x4002_1000;
 const RCC_IOPENR: u32 = 0x34;
@@ -847,22 +848,28 @@ fn ctl_write(m: &Machine, offset: u64, value: u64) {
         .unwrap_or_else(|e| panic!("write {offset:#x}: {e:?}"));
 }
 
-/// The board, built on a host-object table of its own: the machine-reset
-/// request lives there, and two boards sharing one would take each other's.
-fn nrst_board() -> Machine {
+/// The options the board is built from. One value builds every board a test
+/// wants: each built machine has its own reset request, so a held pad on one
+/// is not a reset of another.
+fn nrst_options() -> BuildOptions {
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
     options
         .realize
         .media
         .insert("gpu-firmware", nrst_firmware());
-    let registry = catalog::registry().expect("a registry");
-    rsemu::machine::build("nrst-board.machine", NRST_BOARD, &registry, &options)
+    options
+}
+
+fn nrst_board(options: &BuildOptions, registry: &Registry) -> Machine {
+    rsemu::machine::build("nrst-board.machine", NRST_BOARD, registry, options)
         .unwrap_or_else(|e| panic!("the board does not realize: {e}"))
 }
 
 #[test]
 fn nrst_held_low_holds_the_chip_and_its_release_boots_it_from_reset() {
-    let mut m = nrst_board();
+    let options = nrst_options();
+    let registry = catalog::registry().expect("a registry");
+    let mut m = nrst_board(&options, &registry);
 
     // Up from power-on, NRST pulled high.
     run_us(&mut m, 1_000);
@@ -915,7 +922,7 @@ fn nrst_held_low_holds_the_chip_and_its_release_boots_it_from_reset() {
 
     // A snapshot taken while the pad is held restores into a fresh board as
     // held, not as a new falling edge: the two machines stay in step.
-    let mut twin = nrst_board();
+    let mut twin = nrst_board(&options, &registry);
     twin.load(&m.save().expect("save")).expect("load");
     assert_eq!(twin.state_hash().unwrap(), m.state_hash().unwrap());
     run_us(&mut m, 300);
@@ -937,4 +944,126 @@ fn nrst_held_low_holds_the_chip_and_its_release_boots_it_from_reset() {
     );
     assert_ne!(peek(&m, "gpu.mem", COUNTER, Width::U32), 0, "and runs");
     assert_eq!(opened(&m), (1, 0xffff_ffff));
+}
+
+// ---------------------------------------------------------------------------
+// Two boards from one set of options reset independently
+// ---------------------------------------------------------------------------
+
+/// `SCB_AIRCR` (DDI 0419E B3.2.6) and what `NVIC_SystemReset()` writes to it:
+/// `VECTKEY` with `SYSRESETREQ`.
+const AIRCR: u32 = 0xe000_ed0c;
+const SYSRESETREQ: u32 = 0x05fa_0004;
+/// A word the test pokes into one board's SRAM: that board resets itself on
+/// every boot, the other never does. SRAM survives the reset, so it stays
+/// armed.
+const TRIGGER: u32 = SRAM + 0x408;
+const ARMED: u32 = 0x05e7_0b07;
+
+/// Counts the boot in [`BOOTS`]; then, if [`TRIGGER`] is armed, asks for a
+/// system reset, and otherwise counts in [`COUNTER`] for ever.
+fn reset_if_armed_firmware() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.label("reset");
+    a.li(4, BOOTS).ldr(1, 4, 0).adds(1, 1).str(1, 4, 0);
+    a.li(0, TRIGGER)
+        .ldr(1, 0, 0)
+        .li(2, ARMED)
+        .cmp(1, 2)
+        .bcc(NE, "count");
+    a.li(0, AIRCR).li(1, SYSRESETREQ).str(1, 0, 0);
+    a.label("wait").b("wait");
+    a.label("count");
+    a.li(4, COUNTER).movs(1, 0).str(1, 4, 0);
+    a.label("loop");
+    a.ldr(1, 4, 0).adds(1, 1).str(1, 4, 0);
+    a.b("loop");
+    image(&a, &[], &[])
+}
+
+/// Two `stm32c011`s built from **one** options value are two machines: a
+/// `SYSRESETREQ` on one (`system-reset = true`, so the RCC files it on the
+/// machine's reset request) resets that one and nothing else.
+///
+/// The machine-reset request used to live in the options' host-object table,
+/// so both boards held the same one, and whichever reached a quantum boundary
+/// first carried out the other's reset. The boards run on two threads at once
+/// here, which is where that showed: the quiet board rebooted under the
+/// requesting one's resets. It is then compared with a third board built on
+/// options of its own, run the same span, which nothing could have reached.
+#[test]
+fn a_system_reset_on_one_board_leaves_a_board_built_from_the_same_options_alone() {
+    let entry = catalog::machine("stm32c011").expect("this build ships the board");
+    let registry = catalog::registry().expect("a registry");
+    let options = {
+        let mut options = catalog::build_options().expect("the catalog agrees with itself");
+        options
+            .realize
+            .media
+            .insert("firmware", reset_if_armed_firmware());
+        options
+    };
+    let build = |options: &BuildOptions| {
+        rsemu::machine::build(entry.name, entry.source, &registry, options)
+            .unwrap_or_else(|e| panic!("stm32c011 does not realize: {e}"))
+    };
+    let mut resetting = build(&options);
+    let mut quiet = build(&options);
+    let mut alone = boot(reset_if_armed_firmware());
+    assert!(
+        !std::sync::Arc::ptr_eq(
+            resetting.reset_request().expect("a reset request"),
+            quiet.reset_request().expect("a reset request"),
+        ),
+        "each machine has a reset request of its own"
+    );
+    resetting
+        .space("mem")
+        .expect("the memory space")
+        .write(
+            u64::from(TRIGGER),
+            Width::U32,
+            u64::from(ARMED),
+            MemAttrs::DEFAULT,
+        )
+        .expect("SRAM");
+
+    std::thread::scope(|s| {
+        s.spawn(|| run_us(&mut resetting, 2_000));
+        s.spawn(|| run_us(&mut quiet, 2_000));
+    });
+    run_us(&mut alone, 2_000);
+
+    let boots = peek(&resetting, "mem", BOOTS, Width::U32);
+    assert!(boots >= 3, "the armed board reset itself: {boots} boot(s)");
+    // The core restarts on the pulse itself (`sysreset.out -> cpu.reset`); the
+    // whole-board reset follows at the next quantum boundary, once however
+    // many pulses that quantum saw.
+    assert!(resetting.requested_resets() >= 1, "and the board with it");
+    assert_eq!(
+        peek(&resetting, "mem", COUNTER, Width::U32),
+        0,
+        "and never counted"
+    );
+
+    assert_eq!(quiet.requested_resets(), 0, "the other board was not reset");
+    assert_eq!(peek(&quiet, "mem", BOOTS, Width::U32), 1, "and booted once");
+    assert_ne!(peek(&quiet, "mem", COUNTER, Width::U32), 0, "it runs");
+    assert_eq!(
+        quiet.state_hash().expect("hash"),
+        alone.state_hash().expect("hash"),
+        "and is exactly the board nothing shared its options with"
+    );
+
+    // A request the host files outside any run reaches its own machine, even
+    // when the other runs first.
+    let request = std::sync::Arc::clone(quiet.reset_request().expect("a reset request"));
+    request.request();
+    run_us(&mut resetting, 2_000);
+    assert_eq!(quiet.requested_resets(), 0);
+    // Two rounds: the reset is carried out at a round's closing boundary, and
+    // the core comes up through its vectors in the one after.
+    run_us(&mut quiet, 3_000);
+    assert_eq!(quiet.requested_resets(), 1, "the request was its own");
+    assert_eq!(peek(&quiet, "mem", BOOTS, Width::U32), 2, "and it rebooted");
 }

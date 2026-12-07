@@ -947,7 +947,7 @@ impl Device for Pl011 {
 
     fn realize(&self, ctx: &mut RealizeCtx<'_>) -> Result<()> {
         super::dt::publish(
-            ctx.hosts(),
+            ctx.machine_objects(),
             &self.region,
             Arc::downgrade(&self.regs) as alloc::sync::Weak<dyn DtSource>,
         )

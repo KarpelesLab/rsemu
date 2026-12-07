@@ -765,7 +765,7 @@ impl Device for Clint {
         // for the board's device-tree generator (`super::dt`). Announcing
         // yourself into a table a sibling reads is a realize-time action.
         super::dt::publish(
-            ctx.hosts(),
+            ctx.machine_objects(),
             &self.region,
             Arc::downgrade(&self.regs) as Weak<dyn DtSource>,
         )

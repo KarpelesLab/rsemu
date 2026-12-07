@@ -39,9 +39,10 @@
 //! `CLAUDE.md`'s two-phase rule puts those in realize — which is the mirror of
 //! [`core::hosts`](crate::core::hosts)'s other half, where *acquiring* a port
 //! is allocation and stays in `new`. The table itself is one of those host
-//! objects, so it belongs to the build: [`table`] opens it from
-//! [`RealizeCtx::hosts`](crate::core::RealizeCtx::hosts), and [`BootRom`] holds
-//! the same handle as a field so the generator can read it back at reset.
+//! objects, and it belongs to the one machine: [`table`] opens it from
+//! [`RealizeCtx::machine_objects`](crate::core::RealizeCtx::machine_objects),
+//! and [`BootRom`] holds the same handle as a field so the generator can read
+//! it back at reset.
 //!
 //! [`BootRom`]: super::boot::BootRom
 //!
@@ -317,10 +318,11 @@ pub fn table(hosts: &HostObjects) -> Result<Arc<Publications>> {
 ///
 /// As [`table`].
 pub fn table_for(props: &crate::core::props::Props) -> Result<Arc<Publications>> {
-    props.host(KIND, TABLE_NAME, Publications::new)
+    props.machine_host(KIND, TABLE_NAME, Publications::new)
 }
 
-/// Publish `source` as the description of `region`, in `hosts`'s table.
+/// Publish `source` as the description of `region`, in the table filed in
+/// `hosts` — a device passes [`RealizeCtx::machine_objects`](crate::core::RealizeCtx::machine_objects).
 ///
 /// The one line a device adds to its `Device::realize`.
 ///

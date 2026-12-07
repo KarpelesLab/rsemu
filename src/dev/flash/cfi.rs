@@ -1859,7 +1859,7 @@ impl Device for Cfi {
         // block goes away entirely.
         #[cfg(feature = "dev-riscv")]
         crate::dev::riscv::dt::publish(
-            ctx.hosts(),
+            ctx.machine_objects(),
             &self.region,
             alloc::sync::Arc::downgrade(&self.array)
                 as alloc::sync::Weak<dyn crate::dev::riscv::dt::DtSource>,

@@ -1373,8 +1373,8 @@ impl Device for Gic {
         // node with two entries, which is what the binding wants and what
         // stops either address being written down twice.
         let source = Arc::downgrade(&self.regs) as Weak<dyn DtSource>;
-        super::dt::publish(ctx.hosts(), &self.dist, Weak::clone(&source))?;
-        super::dt::publish(ctx.hosts(), &self.cpuif, source)
+        super::dt::publish(ctx.machine_objects(), &self.dist, Weak::clone(&source))?;
+        super::dt::publish(ctx.machine_objects(), &self.cpuif, source)
     }
 
     fn reset(&self, _kind: ResetKind) {

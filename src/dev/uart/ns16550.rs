@@ -1034,7 +1034,7 @@ impl Device for Uart16550 {
         // a RISC-V board's, not this chip's — see the impl above.
         #[cfg(feature = "dev-riscv")]
         crate::dev::riscv::dt::publish(
-            ctx.hosts(),
+            ctx.machine_objects(),
             &self.region,
             Arc::downgrade(&self.regs) as alloc::sync::Weak<dyn crate::dev::riscv::dt::DtSource>,
         )?;

@@ -304,9 +304,12 @@ impl OutPin {
 /// CPU, 0x0c a software CPU reset, 0x0d/0x10 the RTC watchdog).
 ///
 /// The devices that reset something write the code here before they act,
-/// and `esp32.rtc-cntl` reads it: a rendezvous of the build, because the
-/// watchdogs live in the timer groups and the register in RTC_CNTL. It is
-/// guest-visible state, saved in RTC_CNTL's snapshot chunk.
+/// and `esp32.rtc-cntl` reads it: a rendezvous of the machine
+/// ([`Props::machine_host`]), because the watchdogs live in the timer groups
+/// and the register in RTC_CNTL. It is guest-visible state, saved in
+/// RTC_CNTL's snapshot chunk, so it is the machine's own and not the build
+/// options' — two ESP32s built from one set would otherwise report each
+/// other's reset causes.
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct ResetCause {
@@ -328,13 +331,13 @@ impl ResetCause {
     /// The kind the rendezvous is filed under.
     pub const KIND: HostKind = HostKind::rendezvous("esp32-reset-cause");
 
-    /// The build's one record.
+    /// The machine's one record.
     ///
     /// # Errors
     ///
     /// If another kind of host object holds the name.
     pub fn attach(props: &Props) -> Result<Arc<ResetCause>> {
-        props.host(Self::KIND, "reset-cause", ResetCause::default)
+        props.machine_host(Self::KIND, "reset-cause", ResetCause::default)
     }
 
     /// Core `core`'s last reset reason.

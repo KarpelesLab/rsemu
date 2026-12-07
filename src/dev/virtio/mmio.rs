@@ -756,13 +756,13 @@ impl Device for VirtioMmio {
         // the other costs a weak pointer nobody follows.
         #[cfg(feature = "dev-riscv")]
         crate::dev::riscv::dt::publish(
-            ctx.hosts(),
+            ctx.machine_objects(),
             &self.region,
             Arc::downgrade(&self.regs) as alloc::sync::Weak<dyn crate::dev::riscv::dt::DtSource>,
         )?;
         #[cfg(feature = "dev-arm")]
         crate::dev::arm::dt::publish(
-            ctx.hosts(),
+            ctx.machine_objects(),
             &self.region,
             Arc::downgrade(&self.regs) as alloc::sync::Weak<dyn crate::dev::arm::dt::DtSource>,
         )?;
