@@ -36,7 +36,12 @@
 # 0x04000000. Nothing is on that bus here: an embedder, or a board built on
 # this one, attaches the serial flash (a `flash.spinor` at chip select 0).
 # SDHC0 drives the card socket `sdhc0`, into which `--drive sd=card.img` puts
-# a card; without one the socket is empty.
+# a card; without one the socket holds a blank card of `sd-size` bytes, or is
+# empty when that is 0 (the default). A host swaps the card through the
+# socket's removable-media door (`rsemu monitor`'s `insert sdcard card.img`,
+# `dev::medium::MediaPort`); the card that goes in is as large as its image,
+# whatever `sd-size` says. A board built on this one sets its own default by
+# re-declaring the param (`param sd-size = 32M`), and `-p sd-size=…` beats both.
 #
 # The I2S's far end is the host link `i2s-link` names (`samd51::i2s::I2sLink`),
 # the PCC's sensor side the one `pcc-link` names, clocked in at the 1 MHz of
@@ -61,6 +66,7 @@ machine "samd51j20a" {
   param qspi-bus = "qspi"       # the QSPI's SPI bus, where a serial flash goes
   param i2s-link = "i2s"        # the I2S's far end, a host link
   param pcc-link = "pcc"        # the PCC's sensor side, a host link
+  param sd-size  = 0            # a blank card in SDHC0's socket; 0 is none
   # Which execution engine the core runs on: `interp`, `jit` or `jit-host`
   # (`cpu.arm.v7m`'s `engine`, which needs `cpu-arm-v7m-lift` and `jit`).
   # All three reach the same state hash; the interpreter is the oracle.
@@ -160,7 +166,7 @@ machine "samd51j20a" {
   # CLK_QSPI_AHB is on the AHB, so SPI-mode words are timed in CPU clocks.
   object qspi    "samd51.qspi"    { clock = cpuclk, spi = qspi-bus, seed = seed, pac = pac, perid = 77 }
   object sdhc0   "samd51.sdhc"    { space = mem, slot = "sdhc0" }
-  object sdcard  "sd.card"        { drive = "sd", slot = "sdhc0" }
+  object sdcard  "sd.card"        { drive = "sd", slot = "sdhc0", size = sd-size }
 
   object sercom0 "samd51.sercom" { clock = gclk_s0, port = console, spi = "sercom0-spi", i2c = "sercom0-i2c", pac = pac, perid = 12 }
   object sercom1 "samd51.sercom" { clock = gclk_s1, port = "sercom1", spi = "sercom1-spi", i2c = "sercom1-i2c", pac = pac, perid = 13 }

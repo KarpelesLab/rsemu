@@ -361,3 +361,53 @@ fn an_empty_socket_reads_no_card() {
     assert_eq!(word(&m, 0x4500_0024) & 1 << 16, 0, "PSR.CARDINS clear");
     assert_eq!(word(&m, 0x4500_00fc) >> 16, 0x1802, "HCVR");
 }
+
+/// The door of the board's card socket.
+fn socket_door(m: &Machine) -> rsemu::dev::medium::MediaPort {
+    rsemu::dev::medium::attached_at(m, "sdcard").expect("the board's card socket")
+}
+
+#[test]
+fn sdhc0_reads_a_32_mib_card_a_host_pushes_into_the_empty_socket() {
+    // The socket starts empty (`sd-size` is 0). A socket has no size of its
+    // own, so a 32 MiB image goes in through the door as a 32 MiB card, and
+    // the program brings it up and reads block 0 by ADMA2.
+    let options = options(&SDHC);
+    let mut m = build(&options);
+    let door = socket_door(&m);
+    assert!(door.bay("card").expect("one bay").medium.is_none(), "empty");
+    let mut image = vec![0u8; 32 << 20];
+    let block: Vec<u8> = (0..512u32).map(|i| (i * 7 + 3) as u8).collect();
+    image[..512].copy_from_slice(&block);
+    door.insert("card", rsemu::dev::medium::from_bytes(&image), false)
+        .expect("a card of any size goes in");
+    let held = door.bay("card").unwrap().medium.expect("a card is in");
+    assert_eq!(held.capacity, 32 << 20);
+
+    m.run_for(GlobalTime::from_nanos(2_000_000))
+        .expect("it runs");
+    assert_eq!(word(&m, 0x2000_1004), 0x600d, "the program finished");
+    assert_eq!(word(&m, 0x2000_1000), 0, "no error");
+    assert_eq!(bytes(&m, 0x2000_2000, 512), block, "block 0, by DMA");
+}
+
+#[test]
+fn sd_size_puts_a_blank_card_in_the_socket() {
+    let mut options = options(&SDHC);
+    options
+        .resolve
+        .params
+        .push((String::from("sd-size"), String::from("32M")));
+    let mut m = build(&options);
+    let held = socket_door(&m)
+        .bay("card")
+        .unwrap()
+        .medium
+        .expect("a card is in");
+    assert_eq!(held.capacity, 32 << 20);
+    m.run_for(GlobalTime::from_nanos(2_000_000))
+        .expect("it runs");
+    assert_eq!(word(&m, 0x2000_1004), 0x600d, "the program finished");
+    assert_eq!(word(&m, 0x2000_1000), 0, "no error");
+    assert_eq!(bytes(&m, 0x2000_2000, 512), vec![0u8; 512], "a blank card");
+}

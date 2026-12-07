@@ -180,3 +180,63 @@ fn assert_glass_shows(m: &mut Machine, options: &rsemu::machine::BuildOptions, t
     }
     panic!("the glass never showed the buffer (turned {turned}): {mismatched} pixels differ");
 }
+
+/// PA01 as the PORT samples it: the microSD socket's card-detect switch.
+fn card_detect(m: &Machine) -> bool {
+    const PORT: u64 = 0x4100_8000;
+    let mem = m.space("mem").expect("the memory space");
+    // PINCFG1.INEN, so IN samples the pad (DS §32.6.1).
+    mem.write(PORT + 0x41, Width::U8, 0x02, MemAttrs::DEFAULT)
+        .expect("PINCFG1");
+    mem.read(PORT + 0x20, Width::U32, MemAttrs::DEFAULT)
+        .expect("IN")
+        & 1 << 1
+        != 0
+}
+
+#[test]
+fn the_microsd_socket_takes_a_card_through_its_door_and_pa01_says_so() {
+    // No firmware: a core parked in a loop is all the socket needs.
+    let mut flash = vec![0u8; 0x402];
+    flash[..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
+    flash[4..8].copy_from_slice(&0x401u32.to_le_bytes());
+    flash[0x400..].copy_from_slice(&[0xfe, 0xe7]);
+    let (mut m, _options) = boot(flash);
+    run_ms(&mut m, 1);
+    let door = rsemu::dev::medium::attached_at(&m, "sdcard").expect("the socket");
+    assert!(door.bay("card").unwrap().medium.is_none(), "it ships empty");
+    assert!(card_detect(&m), "PA01 high: no card");
+
+    door.insert(
+        "card",
+        rsemu::dev::medium::from_bytes(&vec![0u8; 32 << 20]),
+        false,
+    )
+    .expect("a 32 MiB card goes in");
+    assert_eq!(door.bay("card").unwrap().medium.unwrap().capacity, 32 << 20);
+    assert!(!card_detect(&m), "PA01 low: a card is in");
+
+    door.eject("card").expect("it comes out");
+    assert!(card_detect(&m), "PA01 high again");
+}
+
+#[test]
+fn sd_size_gives_the_board_a_blank_card() {
+    let entry = catalog::machine("bitbox02").expect("this build ships the board");
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options
+        .resolve
+        .params
+        .push((String::from("sd-size"), String::from("32M")));
+    let mut flash = vec![0u8; 0x402];
+    flash[..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
+    flash[4..8].copy_from_slice(&0x401u32.to_le_bytes());
+    flash[0x400..].copy_from_slice(&[0xfe, 0xe7]);
+    options.realize.media.insert("firmware", flash);
+    let registry = catalog::registry().expect("a registry");
+    let m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
+        .unwrap_or_else(|e| panic!("bitbox02 does not realize: {e}"));
+    let door = rsemu::dev::medium::attached_at(&m, "sdcard").expect("the socket");
+    assert_eq!(door.bay("card").unwrap().medium.unwrap().capacity, 32 << 20);
+    assert!(!card_detect(&m), "PA01 low: a card is in");
+}

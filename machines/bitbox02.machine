@@ -134,4 +134,11 @@ machine "bitbox02" extends "samd51j20a" {
   wire port.pa19 -> sercom3.ss
   wire port.pb17 -> oled.dc
   wire port.pb16 -> oled.res
+
+  # The microSD socket on SDHC0 (the base's `sdcard`). Its card-detect
+  # switch is on PA01, low while a card is in, which the firmware reads
+  # before it mounts the card for its backups. A unit ships with the socket
+  # empty here: `--drive sd=card.img`, `-p sd-size=32M` for a blank card,
+  # or the socket's door (`insert sdcard card.img`) puts one in.
+  wire sdcard.cd -> port.in_pa1
 }

@@ -264,7 +264,11 @@ fn a_bare_metal_usb_host_enumerates_a_mouse_by_buffer_dma() {
 }
 
 /// The whole machine's state hash after 20 ms of the bare-metal program.
-const END_STATE_HASH: u64 = 0xef4c_e616_2324_4747;
+///
+/// The card here is a buffer (`medium::from_bytes`), whose snapshot policy is
+/// to capture, so `sd.card` (chunk version 4) carries its megabyte and its
+/// geometry rather than an empty reference.
+const END_STATE_HASH: u64 = 0x2b43_de85_95e0_3e0f;
 
 /// The core's sixteen registers and the CPSR, read out of its snapshot chunk
 /// (`cpu.arm` writes them first), for a progress line on a long boot.

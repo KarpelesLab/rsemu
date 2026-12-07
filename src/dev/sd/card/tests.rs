@@ -738,7 +738,7 @@ fn restore(dev: &CardDevice, bytes: &[u8]) {
 fn a_snapshot_carries_a_read_that_is_half_way_through_a_block() {
     let saved = device(8 * 1024 * 1024);
     saved.card().write_media(0, &[0x11; 1024]).expect("inside");
-    bring_up(saved.card());
+    bring_up(&saved.card());
     short(saved.card().command(cmd::READ_MULTIPLE_BLOCK, 0));
     let mut out = [0u8; 300];
     assert_eq!(saved.card().read_data(&mut out), Data::Moved);
@@ -759,7 +759,7 @@ fn a_snapshot_carries_a_read_that_is_half_way_through_a_block() {
 #[test]
 fn a_snapshot_carries_a_write_block_that_has_not_been_programmed_yet() {
     let saved = device(8 * 1024 * 1024);
-    bring_up(saved.card());
+    bring_up(&saved.card());
     short(saved.card().command(cmd::WRITE_BLOCK, 4));
     assert_eq!(saved.card().write_data(&[0x33; 200]), Data::Moved);
 
@@ -775,22 +775,59 @@ fn a_snapshot_carries_a_write_block_that_has_not_been_programmed_yet() {
 }
 
 #[test]
-fn a_snapshot_from_a_differently_sized_card_is_refused() {
+fn a_snapshot_of_a_differently_sized_card_brings_that_card_back() {
+    // A host can push a card of any size into a socket, so a snapshot
+    // carries the card's geometry, and one whose array it holds whole is
+    // rebuilt from it rather than refused.
     let big = device(16 * 1024 * 1024);
+    big.card()
+        .write_media(15 * 1024 * 1024, &[0x42; 512])
+        .expect("inside");
     let bytes = snapshot(&big);
     let small = device(8 * 1024 * 1024);
+    restore(&small, &bytes);
+    assert_eq!(small.card().identity().capacity, 16 * 1024 * 1024);
+    assert_eq!(small.card().identity().csd, big.card().identity().csd);
+    let mut peek = [0u8; 512];
+    small
+        .card()
+        .read_media(15 * 1024 * 1024, &mut peek)
+        .expect("inside the restored card");
+    assert_eq!(peek, [0x42; 512]);
+    assert_eq!(snapshot(&small), bytes, "identical state");
+}
+
+#[test]
+fn a_snapshot_referring_to_an_image_this_socket_lacks_is_refused() {
+    // A card on a host image file is referred to, not carried, so a socket
+    // that does not hold that image has nothing to rebuild it from.
+    let (saved, _hosts) = socketed(8 * 1024 * 1024);
+    saved
+        .media()
+        .insert("card", Counted::new(2 * HIGH_CAPACITY_UNIT), false)
+        .expect("it goes in");
+    let bytes = snapshot(&saved);
+    let (fresh, _into) = socketed(8 * 1024 * 1024);
     let reader = StateReader::new(&bytes).expect("a snapshot");
     let chunk = reader
         .load("card", CLASS.name, CLASS.version, &Migrations::new())
         .expect("the chunk is there");
-    assert!(small.load(&mut chunk.reader()).is_err());
+    let e = fresh
+        .load(&mut chunk.reader())
+        .expect_err("the image is not here");
+    assert!(e.to_string().contains("put that image in"), "{e}");
+    assert_eq!(
+        fresh.card().identity().capacity,
+        8 * 1024 * 1024,
+        "and the socket is as it was"
+    );
 }
 
 #[test]
 fn a_reset_cycles_the_protocol_and_keeps_the_contents() {
     let dev = device(8 * 1024 * 1024);
     dev.card().write_media(0, &[0x99; 512]).expect("inside");
-    bring_up(dev.card());
+    bring_up(&dev.card());
     dev.reset(ResetKind::Cold);
     assert_eq!(dev.card().phase(), Phase::Idle);
     assert_eq!(dev.card().rca(), 0);
@@ -885,7 +922,7 @@ fn a_swap_puts_the_card_back_in_the_idle_state() {
     // published is gone, and nothing addressed to the old one answers until
     // CMD0 and ACMD41 have run again.
     let (dev, _hosts) = socketed(8 * 1024 * 1024);
-    bring_up(dev.card());
+    bring_up(&dev.card());
     let rca = dev.card().rca();
     assert_ne!(rca, 0, "the host published an address");
     assert_ne!(dev.card().phase(), Phase::Idle);
@@ -900,26 +937,87 @@ fn a_swap_puts_the_card_back_in_the_idle_state() {
     );
     assert_eq!(dev.card().rca(), 0, "and its old address is gone");
 
-    // The contents are the new card's, all the way to the end: whatever the
-    // last one had past the image is zero rather than showing through.
+    // The card is the new one, and it is as large as its image rather than
+    // as the one it replaced.
     let mut got = [0u8; 512];
     dev.card().read_media(0, &mut got).expect("inside");
     assert_eq!(got, [0x5a; 512]);
-    let mut tail = [0u8; 512];
-    dev.card()
-        .read_media(8 * 1024 * 1024 - 512, &mut tail)
-        .expect("inside");
-    assert_eq!(tail, [0u8; 512], "and the rest is a fresh card");
+    assert_eq!(dev.card().identity().capacity, 8192);
+    assert!(!dev.card().identity().high_capacity);
 }
 
 #[test]
-fn an_image_bigger_than_the_card_is_refused_by_name() {
-    let (dev, _hosts) = socketed(8 * 1024 * 1024);
-    let e = dev
-        .media()
-        .insert("card", medium::from_bytes(&[0u8; 9 * 1024 * 1024]), false)
-        .expect_err("it does not fit");
-    assert!(alloc::format!("{e}").contains("8388608"), "{e}");
+fn an_image_bigger_than_the_card_it_replaces_is_a_bigger_card() {
+    // A socket has no size: the card is as large as its image.
+    let (dev, hosts) = socketed(8 * 1024 * 1024);
+    let mut image = alloc::vec![0u8; 9 * 1024 * 1024];
+    image[9 * 1024 * 1024 - 512..].fill(0x77);
+    dev.media()
+        .insert("card", medium::from_bytes(&image), false)
+        .expect("any size goes in");
+    assert!(occupied(&hosts));
+    let card = dev.card();
+    assert_eq!(card.identity().capacity, 9 * 1024 * 1024);
+    assert!(!card.identity().high_capacity, "standard capacity by size");
+    assert_eq!(
+        dev.media().bays()[0].medium.as_ref().unwrap().capacity,
+        9 * 1024 * 1024
+    );
+    bring_up(&card);
+    let last = (9 * 1024 * 1024 - 512) as u32;
+    assert_eq!(read_block(&card, last), [0x77; 512], "its last block");
+}
+
+#[test]
+fn an_empty_image_is_not_a_card() {
+    let (dev, hosts) = socketed(8 * 1024 * 1024);
+    dev.media()
+        .insert("card", medium::from_bytes(&[]), false)
+        .expect_err("no block to read");
+    assert!(occupied(&hosts), "and the card that was in stays in");
+    assert_eq!(dev.card().identity().capacity, 8 * 1024 * 1024);
+}
+
+#[test]
+fn a_door_card_is_standard_capacity_up_to_a_gibibyte_and_high_past_it() {
+    const MIB: u64 = 1024 * 1024;
+    assert_eq!(door_geometry(2048).unwrap(), (2048, false));
+    // Rounded up to the unit C_SIZE_MULT implies.
+    assert_eq!(door_geometry(1000).unwrap(), (2048, false));
+    assert_eq!(door_geometry(32 * MIB).unwrap(), (32 * MIB, false));
+    assert_eq!(door_geometry(1024 * MIB).unwrap(), (1024 * MIB, false));
+    assert_eq!(
+        door_geometry(1024 * MIB + 1).unwrap(),
+        (1024 * MIB + HIGH_CAPACITY_UNIT, true)
+    );
+    assert_eq!(
+        door_geometry(32 * 1024 * MIB).unwrap(),
+        (32 * 1024 * MIB, true)
+    );
+    // Every one of them a CSD can describe exactly.
+    for raw in [1, 511, 4097 * 512, 16385 * 512, 300 * MIB + 7, 1024 * MIB] {
+        let (capacity, hc) = door_geometry(raw).unwrap();
+        assert!(capacity >= raw);
+        Identity::new(capacity, hc, false, text()).expect("a CSD describes it");
+    }
+    assert!(door_geometry(0).is_err());
+}
+
+#[test]
+fn a_door_card_keeps_the_socket_cid_and_password() {
+    let hosts = alloc::sync::Arc::new(crate::core::hosts::HostObjects::new());
+    let props = Props::new()
+        .with("size", Value::Size(8 * 1024 * 1024))
+        .with("serial", Value::Uint(0x55))
+        .with("password", Value::Str(String::from("pw")))
+        .with_hosts(alloc::sync::Arc::clone(&hosts));
+    let dev = CardDevice::new(&props).expect("a card");
+    let cid = dev.card().identity().cid;
+    dev.media()
+        .insert("card", medium::from_bytes(&[0u8; 4096]), false)
+        .expect("it goes in");
+    assert_eq!(dev.card().identity().cid, cid, "the same make of card");
+    assert!(dev.card().is_locked(), "locked with the socket's password");
 }
 
 #[test]
@@ -965,10 +1063,11 @@ fn a_snapshot_round_trips_with_a_card_in_the_socket_and_without_one() {
 // ---------------------------------------------------------------------------
 
 /// A medium shorter than the high-capacity card that holds it: 512 KiB plus
-/// three blocks, so the CSD rounds the card up to 1 MiB.
-fn drive_card() -> (SdCard, Arc<RamStore>) {
-    let store = Arc::new(RamStore::new(HIGH_CAPACITY_UNIT + 3 * BLOCK));
-    store.write_at(HIGH_CAPACITY_UNIT, b"tail").unwrap();
+/// three blocks, so the CSD rounds the card up to 1 MiB. Referenced by a
+/// snapshot, as a host image file is.
+fn drive_card() -> (SdCard, Arc<Counted>) {
+    let store = Counted::new(HIGH_CAPACITY_UNIT + 3 * BLOCK);
+    store.store.write_at(HIGH_CAPACITY_UNIT, b"tail").unwrap();
     let id = Identity::new(2 * HIGH_CAPACITY_UNIT, true, false, text()).unwrap();
     let card = SdCard::with_medium(id, BusMode::Sd, 1, Arc::clone(&store) as Arc<dyn Medium>)
         .expect("the medium fits");
@@ -995,7 +1094,7 @@ fn a_drive_card_writes_through_to_its_medium() {
     let block = [0x5au8; BLOCK as usize];
     let _ = card.write_data(&block);
     let mut back = [0u8; 4];
-    store.read_at(BLOCK, &mut back).unwrap();
+    store.store.read_at(BLOCK, &mut back).unwrap();
     assert_eq!(back, [0x5a; 4]);
 }
 
@@ -1032,7 +1131,8 @@ fn a_drive_card_snapshot_refers_to_its_medium_rather_than_copying_it() {
 }
 
 /// A medium that counts how often it was asked to make its writes durable,
-/// which is the only thing a `RamStore` cannot show.
+/// which is the only thing a `RamStore` cannot show, and that a snapshot
+/// refers to rather than captures, as it does a host image file.
 #[derive(Debug)]
 struct Counted {
     store: RamStore,
@@ -1070,6 +1170,10 @@ impl Medium for Counted {
             .fetch_add(1, crate::core::sync::Ordering::Relaxed);
         Ok(())
     }
+
+    fn snapshot(&self) -> medium::Snapshot {
+        medium::Snapshot::Reference
+    }
 }
 
 #[test]
@@ -1088,7 +1192,7 @@ fn the_end_of_a_run_flushes_the_medium_behind_a_drive_card() {
         .with("slot", Value::Str(String::from("sd0")))
         .with_hosts(alloc::sync::Arc::clone(&hosts));
     let device = CardDevice::new(&props).expect("a card on the supplied medium");
-    bring_up(device.card());
+    bring_up(&device.card());
     short(device.card().command(cmd::WRITE_BLOCK, 1));
     let _ = device.card().write_data(&[0x5au8; BLOCK as usize]);
     assert_eq!(medium.flushes(), 0, "nothing has asked yet");
@@ -1120,10 +1224,11 @@ fn a_drive_card_snapshot_flushes_the_medium_it_refers_to() {
 }
 
 #[test]
-fn changing_a_drive_backed_card_is_refused_rather_than_overwriting_its_file() {
-    // The socket's door copies an image into the card's array. For a card
-    // whose array is the user's own file, that copy would replace the file's
-    // contents with another image's.
+fn a_card_the_run_supplied_is_flushed_and_swapped_rather_than_overwritten() {
+    // The door swaps cards; it never copies an image into the card that is
+    // there. So the user's file behind a `drive` card keeps its bytes, gets
+    // the guest's writes made durable on the way out, and stops being
+    // written to: the new card is the new image.
     let medium = Counted::new(HIGH_CAPACITY_UNIT);
     medium.store.write_at(0, b"mine").unwrap();
     let hosts = alloc::sync::Arc::new(crate::core::hosts::HostObjects::new());
@@ -1134,15 +1239,75 @@ fn changing_a_drive_backed_card_is_refused_rather_than_overwriting_its_file() {
         .with_hosts(alloc::sync::Arc::clone(&hosts));
     let device = CardDevice::new(&props).expect("a card on the supplied medium");
 
-    let other = alloc::vec![0xeeu8; HIGH_CAPACITY_UNIT as usize];
-    let err = device
+    let other = Counted::new(2 * HIGH_CAPACITY_UNIT);
+    other.store.write_at(0, b"next").unwrap();
+    device
         .media()
-        .insert("card", medium::from_bytes(&other), false)
-        .expect_err("the file behind the card must not be overwritten");
-    assert!(err.to_string().contains("host image"), "{err}");
+        .insert("card", Arc::clone(&other) as Arc<dyn Medium>, false)
+        .expect("a supplied card swaps like any other");
+    assert_eq!(medium.flushes(), 1, "the card coming out was flushed");
     let mut back = [0u8; 4];
     medium.store.read_at(0, &mut back).unwrap();
     assert_eq!(&back, b"mine", "the user's image is untouched");
+
+    let card = device.card();
+    assert_eq!(card.identity().capacity, 2 * HIGH_CAPACITY_UNIT);
+    bring_up(&card);
+    assert_eq!(&read_block(&card, 0)[..4], b"next");
+    short(card.command(cmd::WRITE_BLOCK, 0));
+    let _ = card.write_data(&[0x5au8; BLOCK as usize]);
+    other.store.read_at(0, &mut back).unwrap();
+    assert_eq!(
+        back, [0x5a; 4],
+        "the guest writes to the image it was given"
+    );
+    medium.store.read_at(0, &mut back).unwrap();
+    assert_eq!(&back, b"mine", "and not to the one that came out");
+
+    device.media().eject("card").expect("it comes out");
+    assert_eq!(
+        other.flushes(),
+        1,
+        "and that one is flushed on its way out too"
+    );
+}
+
+/// A medium whose flush fails.
+#[derive(Debug)]
+struct Stuck(RamStore);
+
+impl Medium for Stuck {
+    fn capacity(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> crate::core::space::MemResult {
+        self.0.read_at(offset, dst)
+    }
+
+    fn write_at(&self, offset: u64, src: &[u8]) -> crate::core::space::MemResult {
+        self.0.write_at(offset, src)
+    }
+
+    fn flush(&self) -> crate::core::space::MemResult {
+        Err(crate::core::error::BusError::Unassigned)
+    }
+}
+
+#[test]
+fn a_card_whose_writes_cannot_be_made_durable_stays_in() {
+    let (dev, hosts) = socketed(8 * 1024 * 1024);
+    dev.media()
+        .insert("card", Arc::new(Stuck(RamStore::new(4096))), false)
+        .expect("it goes in");
+    assert!(dev.media().eject("card").is_err(), "the flush failed");
+    assert!(occupied(&hosts), "so the card is still in");
+    assert!(
+        dev.media()
+            .insert("card", medium::from_bytes(&[0u8; 4096]), false)
+            .is_err()
+    );
+    assert_eq!(dev.card().identity().capacity, 4096);
 }
 
 #[test]

@@ -113,7 +113,7 @@ use crate::machine::validate::{ClassSchema, PropSchema};
 pub const CLASS_NAME: &str = "sd.card";
 
 /// The snapshot chunk version. Bump with the encoding, never on its own.
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 
 /// The block a card reads and writes in, in bytes.
 ///
@@ -573,6 +573,33 @@ impl Identity {
         read_only: bool,
         text: IdentityText<'_>,
     ) -> Result<Identity> {
+        let make = Identity {
+            capacity: 0,
+            high_capacity,
+            read_only,
+            cid: cid(text),
+            csd: [0; 16],
+            scr: scr(),
+        };
+        make.resized(capacity, high_capacity, read_only)
+    }
+
+    /// How many 512-byte blocks the card holds.
+    #[must_use]
+    pub fn blocks(&self) -> u64 {
+        self.capacity / BLOCK
+    }
+
+    /// This card's CID and SCR on a card of another geometry: the CSD is
+    /// rebuilt for `capacity` in the addressing mode `high_capacity` names.
+    ///
+    /// What a socket's door makes when a host pushes in an image of another
+    /// size: the same make of card, the capacity the image has.
+    ///
+    /// # Errors
+    ///
+    /// As [`Identity::new`].
+    pub fn resized(&self, capacity: u64, high_capacity: bool, read_only: bool) -> Result<Identity> {
         if capacity == 0 || !capacity.is_multiple_of(BLOCK) {
             return Err(config(format!(
                 "a card holds a whole number of {BLOCK}-byte blocks, and {capacity} is not one"
@@ -587,17 +614,50 @@ impl Identity {
             capacity,
             high_capacity,
             read_only,
-            cid: cid(text),
+            cid: self.cid,
             csd,
-            scr: scr(),
+            scr: self.scr,
         })
     }
+}
 
-    /// How many 512-byte blocks the card holds.
-    #[must_use]
-    pub fn blocks(&self) -> u64 {
-        self.capacity / BLOCK
+/// The card an image of `raw` bytes is, when a host pushes one into a
+/// socket: its capacity and whether it is high capacity.
+///
+/// By size, as cards are sold: standard capacity while a version 1.0 CSD can
+/// describe the image — with `READ_BL_LEN` fixed at nine here that is up to
+/// 1 GiB, `C_SIZE` rounded up to the multiple `C_SIZE_MULT` implies
+/// (Physical Layer Simplified Specification §5.3.2) — and high capacity
+/// past it, rounded up to `C_SIZE`'s 512 KiB unit (§5.3.3). The rounding
+/// reads as erased, as a `--drive` card's does.
+///
+/// # Errors
+///
+/// [`Error::Config`] for an empty image, or one past what a version 2.0 CSD
+/// can describe.
+fn door_geometry(raw: u64) -> Result<(u64, bool)> {
+    if raw == 0 {
+        return Err(config(String::from(
+            "an empty image is not a card: it has no block to read",
+        )));
     }
+    let blocks = raw.div_ceil(BLOCK);
+    let mut mult = 0u32;
+    while mult < 8 && blocks > 4096u64 << (mult + 2) {
+        mult += 1;
+    }
+    if mult < 8 {
+        let unit = 1u64 << (mult + 2);
+        return Ok((blocks.div_ceil(unit) * unit * BLOCK, false));
+    }
+    let capacity = raw.div_ceil(HIGH_CAPACITY_UNIT) * HIGH_CAPACITY_UNIT;
+    if capacity / HIGH_CAPACITY_UNIT - 1 > 0x3f_ffff {
+        return Err(config(format!(
+            "an image of {raw} byte(s) is past what a version 2.0 CSD's 22-bit C_SIZE can \
+             describe"
+        )));
+    }
+    Ok((capacity, true))
 }
 
 /// Where a card's bytes live.
@@ -605,9 +665,10 @@ impl Identity {
 /// A flat [`RamStore`] is the `no_std` case and is what every board had before
 /// cards got large: the whole capacity in host memory, and in every snapshot.
 /// A [`Medium`] a *run* supplied (`--drive sd0=card.img`, the same door
-/// `ata.disk` has) is the other: a 32 GB map card is 32 GB of the host's disk,
-/// not of its memory, and a snapshot refers to it rather than copying it
-/// (`dev::medium::Snapshot`).
+/// `ata.disk` has), or a host pushed in through the socket's removable-media
+/// door, is the other: a 32 GB map card is 32 GB of the host's disk, not of
+/// its memory, and a snapshot does what the medium's policy says -- refers
+/// to an image file rather than copying it (`dev::medium::Snapshot`).
 #[derive(Clone)]
 enum Backing {
     Ram(Arc<RamStore>),
@@ -683,8 +744,29 @@ impl Backing {
         }
     }
 
-    fn is_drive(&self) -> bool {
-        matches!(self, Backing::Drive(_))
+    /// Whether a snapshot carries these bytes rather than referring to
+    /// them: always for RAM, and for a drive whatever its medium's
+    /// [`medium::Snapshot`] policy says. `Refuse` reads as captured here;
+    /// `SdCard::save` is where it refuses.
+    fn captures(&self) -> bool {
+        match self {
+            Backing::Ram(_) => true,
+            Backing::Drive(m) => m.snapshot() != medium::Snapshot::Reference,
+        }
+    }
+
+    /// Put a snapshot's captured array back: the whole of it into RAM, or
+    /// the part a drive's medium has room for. The rest of a drive-backed
+    /// card is the rounding up to the CSD's unit, which reads as zero and
+    /// which the snapshot therefore holds as zero.
+    fn restore(&self, bytes: &[u8]) -> crate::core::space::MemResult {
+        match self {
+            Backing::Ram(ram) => ram.write_at(0, bytes),
+            Backing::Drive(m) => {
+                let n = m.capacity().min(bytes.len() as u64) as usize;
+                m.write_at(0, &bytes[..n])
+            }
+        }
     }
 }
 
@@ -2206,18 +2288,29 @@ impl SdCard {
         // The array, exactly as `dev-flash-cfi` saves its own: a card's
         // contents are guest-visible state, and a snapshot that restored to
         // different bytes would be a snapshot of a different machine.
-        // A drive-backed card writes an empty array: its bytes are a host
-        // file the snapshot refers to rather than copies, and copying 32 GB
-        // into a snapshot would not be a snapshot anyone could take. No RAM
-        // card is ever empty, so the two cannot be confused on load.
-        if self.media.is_drive() {
+        // A drive-backed card does what its medium's snapshot policy says
+        // (`dev::medium::Snapshot`). A host image file is referenced: the
+        // chunk's array is empty, its bytes stay in the file, and copying
+        // 32 GB into a snapshot would not be a snapshot anyone could take. A
+        // medium that captures (a buffer a host pushed in through the door)
+        // writes the whole card, as a RAM card does. No captured card is
+        // ever empty, so the two cannot be confused on load.
+        if let Backing::Drive(m) = &self.media
+            && m.snapshot() == medium::Snapshot::Refuse
+        {
+            return Err(Error::State(format!(
+                "this card's medium ({}) refuses to be snapshotted",
+                m.describe()
+            )));
+        }
+        if self.media.captures() {
+            w.write_bytes(&self.contents())?;
+        } else {
             // Flush *first*, as `ata.disk` does for a referenced medium: the
             // reference is only worth anything if the file holds what the
             // guest had written by the moment the snapshot was taken.
             self.flush_media()?;
             w.write_bytes(&[])?;
-        } else {
-            w.write_bytes(&self.contents())?;
         }
         let state = self.state.lock();
         w.write_u8(state.phase as u8)?;
@@ -2258,7 +2351,7 @@ impl SdCard {
 
     pub(crate) fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         let bytes: &[u8] = r.read_bytes()?;
-        let by_reference = bytes.is_empty() && self.media.is_drive();
+        let by_reference = bytes.is_empty() && !self.media.captures();
         if !by_reference && bytes.len() as u64 != self.id.capacity {
             return Err(Error::State(format!(
                 "the snapshot holds a card of {} byte(s), this one holds {}",
@@ -2268,7 +2361,7 @@ impl SdCard {
         }
         if !by_reference {
             self.media
-                .write_at(0, bytes)
+                .restore(bytes)
                 .map_err(|_| Error::State(String::from("the card refused the snapshot")))?;
         }
         let phase = Phase::from_code(r.read_u8()?)?;
@@ -2586,7 +2679,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "size",
             kind: ValueKind::Size,
             required: false,
-            summary: "how many bytes the card holds, as in `size = 64M`; required unless `drive` supplies the card",
+            summary: "how many bytes the card holds, as in `size = 64M`; required unless `drive` supplies the card. With `drive`, a blank card of this size when the run supplies none, and `0` (or no `size`) an empty socket",
         },
         PropertySpec {
             name: "image",
@@ -2700,18 +2793,49 @@ pub struct CardDevice {
 /// *socket* is what a controller looks in. Ejecting takes the card out of the
 /// socket and leaves the card itself alone, which is why a snapshot of an
 /// empty socket still has a card's registers to write.
+///
+/// The card is *replaced* by a swap rather than refilled: a socket has no
+/// size, a card does, and the one a host pushes in is as large as its image
+/// (`door_geometry`). Its array is the image itself, by reference, as a
+/// `--drive` card's is, so a guest's writes land in what the host inserted
+/// and an image larger than host memory costs none of it.
 #[derive(Debug)]
 struct Socket {
-    card: Arc<SdCard>,
+    /// The card that is in the socket, or was last. Taken alone, cloned
+    /// out and released: nothing is ever called with it held.
+    card: Mutex<Arc<SdCard>>,
     holder: Arc<super::slots::Slot>,
     name: String,
     /// The socket's card-detect switch, if the board wired it: low while a
     /// card is in, high while the socket is empty -- the common active-low
     /// switch, which is what a board pulls up and a GPIO reads.
     cd: Mutex<Option<WireSource>>,
+    /// The `password` the description gives, which a card a host pushes in
+    /// arrives locked with as the configured one did.
+    password: Vec<u8>,
+    /// The description's `readonly`: a card a host pushes in is write
+    /// protected if this or its image says so.
+    readonly: bool,
 }
 
 impl Socket {
+    /// The card in the socket, or the one last in it.
+    fn card(&self) -> Arc<SdCard> {
+        Arc::clone(&self.card.lock())
+    }
+
+    /// Make `card` the socket's card, in the socket or out of it.
+    fn replace(&self, card: &Arc<SdCard>, present: bool) -> Result<()> {
+        *self.card.lock() = Arc::clone(card);
+        let _ = self.holder.eject();
+        if present {
+            self.holder
+                .insert(Arc::clone(card))
+                .map_err(|_| config(String::from("the socket was filled while a card went in")))?;
+        }
+        Ok(())
+    }
+
     /// Drive the card-detect switch from the socket. Called with nothing
     /// else held.
     fn drive_cd(&self) {
@@ -2741,8 +2865,9 @@ impl CardDevice {
             .to_string();
         // A `drive` the run left empty, with no `size` to fall back on, is an
         // empty socket: the board has the slot and nobody put a card in it.
-        // A small blank card stands behind the socket so the removable-media
-        // door still has something to load an image into later.
+        // A small blank card stands behind the socket so a snapshot of it
+        // has a card's registers to write; the removable-media door replaces
+        // it with a card of whatever size the host pushes in.
         let drive = props
             .get("drive")
             .and_then(crate::core::props::Value::as_str);
@@ -2752,7 +2877,21 @@ impl CardDevice {
             }
             _ => false,
         };
-        let empty = drive.is_some() && !supplied && props.get("size").is_none();
+        // `size = 0` says the same as no `size`, so a board can put the
+        // card's size in a `param` whose default is "no card".
+        let empty = drive.is_some()
+            && !supplied
+            && props.get("size").is_none_or(|v| v.as_size() == Some(0));
+        let password = props
+            .get("password")
+            .and_then(crate::core::props::Value::as_str)
+            .unwrap_or("")
+            .as_bytes()
+            .to_vec();
+        let readonly = props
+            .get("readonly")
+            .and_then(crate::core::props::Value::as_bool)
+            .unwrap_or(false);
         let card = if empty {
             let id = Identity::new(
                 HIGH_CAPACITY_UNIT,
@@ -2773,35 +2912,33 @@ impl CardDevice {
             Arc::new(SdCard::new(props)?)
         };
         let holder = super::slots::attach(props, &slot)?;
-        if empty {
-            return Ok(CardDevice {
-                socket: Arc::new(Socket {
-                    card,
-                    holder,
-                    name: slot,
-                    cd: Mutex::with_rank(LockRank::LEAF, None),
-                }),
-            });
+        if !empty {
+            holder.insert(Arc::clone(&card)).map_err(|_| {
+                config(format!(
+                    "two cards were put in the slot called `{slot}`; give one of them another \
+                     `slot`"
+                ))
+            })?;
         }
-        holder.insert(Arc::clone(&card)).map_err(|_| {
-            config(format!(
-                "two cards were put in the slot called `{slot}`; give one of them another `slot`"
-            ))
-        })?;
         Ok(CardDevice {
             socket: Arc::new(Socket {
-                card,
+                card: Mutex::with_rank(LockRank::LEAF, card),
                 holder,
                 name: slot,
                 cd: Mutex::with_rank(LockRank::LEAF, None),
+                password,
+                readonly,
             }),
         })
     }
 
-    /// The card behind this object.
+    /// The card behind this object: the one in the socket, or the one last
+    /// in it. A host that swaps the card through [`CardDevice::media`]
+    /// replaces it, so this is a handle on the card of the moment rather
+    /// than on the socket.
     #[must_use]
-    pub fn card(&self) -> &Arc<SdCard> {
-        &self.socket.card
+    pub fn card(&self) -> Arc<SdCard> {
+        self.socket.card()
     }
 
     /// The slot it was put in.
@@ -2825,7 +2962,8 @@ const BAY: &str = "card";
 
 impl medium::Removable for Socket {
     fn bays(&self) -> Vec<medium::MediaBay> {
-        let id = self.card.identity();
+        let card = self.card();
+        let id = card.identity();
         vec![medium::MediaBay {
             name: String::from(BAY),
             summary: format!("the card socket called `{}`", self.name),
@@ -2858,50 +2996,29 @@ impl medium::Removable for Socket {
                  the socket, and this model has no pin for it",
             )));
         }
-        if self.card.media.is_drive() {
-            // This door *copies* the new image into the card's array, which
-            // is right for a card held in host memory and destructive for
-            // one whose array is a host file the run supplied: the copy would
-            // land in that file, replacing the image the user started with
-            // by the bytes of the one they meant to switch to, and every
-            // later guest write would go there too rather than to the new
-            // image. Refusing is the answer that loses nothing.
-            return Err(config(String::from(
-                "the card in this socket is a host image the run supplied (`drive`); changing \
-                 it here would overwrite that file with the new image's bytes instead of \
-                 switching to it. Stop the run and start it with the other image",
-            )));
-        }
-        let capacity = self.card.identity().capacity;
-        let bytes = medium::slurp(name, &image)?;
-        if bytes.len() as u64 > capacity {
-            return Err(config(format!(
-                "the image is {} byte(s) and this socket's card holds {capacity}",
-                bytes.len()
-            )));
-        }
-        // A fresh card is fresh all the way to the end of it, so whatever the
-        // last one had past the new image is zeroed rather than left showing
-        // through.
-        self.card.load_image(0, &bytes)?;
-        let tail = capacity - bytes.len() as u64;
-        if tail != 0 {
-            self.card
-                .write_media(bytes.len() as u64, &alloc::vec![0u8; tail as usize])?;
-        }
+        // A socket has no size; a card does, and the one coming in is as
+        // large as its image. It is built before anything is touched, so an
+        // image no card can be leaves the socket as it was.
+        let old = self.card();
+        let (capacity, high_capacity) = door_geometry(image.capacity())?;
+        let read_only = self.readonly || image.is_read_only();
+        let id = old.identity().resized(capacity, high_capacity, read_only)?;
+        let card = Arc::new(SdCard::with_medium(id, old.mode, old.first_rca, image)?);
+        card.set_password(&self.password);
+        // The card coming out keeps what the guest wrote to it. One on a
+        // host image the run supplied (`drive`), or one a host pushed in
+        // earlier, is that image, and on a qcow2 the metadata that finds the
+        // guest's writes is flushed with them or not at all: a swap that
+        // could not make them durable is refused, which loses nothing.
+        old.flush_media()?;
         // The signal. A card has **no disk-change line of its own** — the
         // socket may have a card-detect switch, and that is a board wire this
         // class does not own — so what a guest sees is what a real hot swap
         // does to it: the card comes up in the idle phase, the RCA it
         // published is gone, and every command addressed to the old one is
         // answered by nothing until the host runs CMD0 and ACMD41 again.
-        self.card.power_cycle();
-        let _ = self.holder.eject();
-        self.holder.insert(Arc::clone(&self.card)).map_err(|_| {
-            config(String::from(
-                "the socket was filled while this card went in",
-            ))
-        })?;
+        old.power_cycle();
+        self.replace(&card, true)?;
         self.drive_cd();
         Ok(())
     }
@@ -2910,12 +3027,16 @@ impl medium::Removable for Socket {
         if name != BAY {
             return Err(no_such_bay(name));
         }
+        // What the guest wrote is made durable before the card leaves, as
+        // on a swap; a medium that refuses keeps the card in.
+        let card = self.card();
+        card.flush_media()?;
         let _ = self.holder.eject();
         // An empty socket is a controller that finds nothing and a firmware
         // that concludes there is no card, which is what an empty socket
         // does. Cycling the card on its way out is what makes putting it back
         // a power-on rather than a resumption.
-        self.card.power_cycle();
+        card.power_cycle();
         self.drive_cd();
         Ok(())
     }
@@ -2945,7 +3066,7 @@ impl Device for CardDevice {
         // Both kinds. A board reset cycles the card's power, which resets the
         // protocol state and leaves the contents alone — the same distinction
         // NOR flash draws, and for the same reason.
-        self.socket.card.power_cycle();
+        self.socket.card().power_cycle();
     }
 
     fn flush(&self) -> Result<()> {
@@ -2953,7 +3074,7 @@ impl Device for CardDevice {
         // a `--drive` is a host image exactly as an `ata.disk` on one is, and
         // on a qcow2 the metadata that finds a guest's writes is flushed with
         // them or not at all (`Device::flush`).
-        self.socket.card.flush_media()
+        self.socket.card().flush_media()
     }
 
     fn export(&self, which: ExportId) -> Option<Export> {
@@ -2980,23 +3101,60 @@ impl Device for CardDevice {
         // host can take it out, and it is written first so a reader knows
         // what the rest of the chunk describes. Version 2 is this bool.
         w.write_bool(self.socket.holder.is_occupied())?;
-        self.socket.card.save(w)
+        // Then which card it is (version 4): a host can push in a card of
+        // any size, so the geometry is state too, and whether its array is
+        // in the chunk or referred to says whether a fresh machine can
+        // rebuild it from the chunk alone.
+        let card = self.socket.card();
+        let id = card.identity();
+        w.write_u64(id.capacity)?;
+        w.write_bool(id.high_capacity)?;
+        w.write_bool(id.read_only)?;
+        w.write_bool(card.media.captures())?;
+        card.save(w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         let present = r.read_bool()?;
-        self.socket.card.load(r)?;
-        let _ = self.socket.holder.eject();
-        if present {
-            self.socket
-                .holder
-                .insert(Arc::clone(&self.socket.card))
-                .map_err(|_| {
-                    config(String::from(
-                        "the socket was filled while a snapshot loaded",
-                    ))
-                })?;
-        }
+        let capacity = r.read_u64()?;
+        let high_capacity = r.read_bool()?;
+        let read_only = r.read_bool()?;
+        let captured = r.read_bool()?;
+        let current = self.socket.card();
+        let same = {
+            let id = current.identity();
+            id.capacity == capacity
+                && id.high_capacity == high_capacity
+                && id.read_only == read_only
+                && current.media.captures() == captured
+        };
+        let card = if same {
+            current.load(r)?;
+            current
+        } else if captured {
+            // A card the snapshot carries whole, and not the one here --
+            // one a host pushed in after this machine was built. It is
+            // rebuilt in memory from the chunk, the same make of card,
+            // rather than written over whatever this socket holds.
+            let id = current
+                .identity()
+                .resized(capacity, high_capacity, read_only)
+                .map_err(|e| Error::State(format!("the snapshot's card: {e}")))?;
+            let card = Arc::new(SdCard::with_identity(id, current.mode, current.first_rca)?);
+            card.load(r)?;
+            card
+        } else {
+            return Err(Error::State(format!(
+                "the snapshot's card is a host image of {capacity} byte(s) it refers to rather \
+                 than holds; put that image in this socket first (a `drive`, or the socket's \
+                 door) and load the snapshot again"
+            )));
+        };
+        self.socket.replace(&card, present).map_err(|_| {
+            config(String::from(
+                "the socket was filled while a snapshot loaded",
+            ))
+        })?;
         self.socket.drive_cd();
         Ok(())
     }
