@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.29](https://github.com/KarpelesLab/rsemu/compare/v0.0.28...v0.0.29) - 2026-12-07
+
+### Added
+
+- *(dev-st31)* an entropy meter on the TRNG
+- *(machine)* the STM32F042, as a catalog board and a chip template
+- *(dev-stm32)* the STM32F0 RCC and flash interface
+- *(sched)* run a coupled board's processors on threads of their own
+- *(dev-st31)* the ST31H320 secure microcontroller
+
+### Fixed
+
+- *(cpu-arm-a64,cpu-x86)* make locked read-modify-writes atomic against a sibling's plain store
+- *(cpu-riscv)* make an AMO atomic against a sibling's plain store
+- *(dev-st31)* list dev-st31 and machine-st31h320 in core::build::FEATURES
+
+### Other
+
+- *(machine)* a Ledger Nano S from the catalog templates, on the vendor images
+- *(parallel)* gate what needs ram-wide, and cover a byte lock in every build
+- record how a coupled board runs in parallel threading, and what it measured
+- *(dev-esp32)* let the Xtensa cores reach flash, PSRAM and RAM without the bus's guard
+- *(litmus)* run a machine arm again when its processors never collided
+- *(sync)* let pool workers, joiners and the bus lock look again before sleeping
+- *(dev-st31)* say what wins when the notes and the measured chip disagree
+
 ## [0.0.28](https://github.com/KarpelesLab/rsemu/compare/v0.0.27...v0.0.28) - 2026-12-06
 
 ### Added
