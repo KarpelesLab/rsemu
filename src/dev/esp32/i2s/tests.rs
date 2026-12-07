@@ -195,7 +195,7 @@ fn a_board_captures_a_sensor_frame_into_ram() {
     crate::dev::camera::sensor::bind(&mut options.bindings).unwrap();
     let mut registry = crate::core::Registry::new();
     crate::machine::builtin::register(&mut registry).unwrap();
-    crate::dev::esp32::register(&mut registry).unwrap();
+    crate::dev::esp32::register_classes(&mut registry).unwrap();
     crate::dev::camera::sensor::register(&mut registry).unwrap();
     let hosts = Arc::clone(&options.realize.hosts);
 

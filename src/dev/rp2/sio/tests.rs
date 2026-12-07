@@ -734,7 +734,7 @@ fn the_class_validates_its_properties() {
     assert!(Sio::new(&one).is_err(), "an RP2350 has two cores");
     assert!(Sio::new(&Props::new().with("cpus", 2u64)).is_err());
     let mut registry = crate::core::Registry::new();
-    crate::dev::rp2::register(&mut registry).unwrap();
+    crate::dev::rp2::register_classes(&mut registry).unwrap();
     let dev = registry.create("rp.sio", &Props::new()).unwrap();
     assert_eq!(dev.class().name, "rp.sio");
     assert!(dev.region("regs").is_some());

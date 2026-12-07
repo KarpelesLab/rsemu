@@ -27,7 +27,7 @@ fn a_wired_input_pin_receives_its_level() {
     crate::dev::samd51::bind(&mut options.bindings).expect("bindings");
     crate::machine::builtin::bind(&mut options.bindings).expect("builtins");
     let mut registry = crate::core::Registry::new();
-    crate::dev::samd51::register(&mut registry).expect("classes");
+    crate::dev::samd51::register_classes(&mut registry).expect("classes");
     crate::machine::builtin::register(&mut registry).expect("builtins");
     let text = concat!(
         "machine \"m\" {\n",

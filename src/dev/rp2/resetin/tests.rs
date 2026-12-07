@@ -136,7 +136,7 @@ fn a_restored_level_is_taken_silently_and_its_redelivery_is_no_edge() {
 fn every_class_with_the_pin_restores_whether_it_is_held() {
     use crate::core::props::Props;
     let mut registry = crate::core::Registry::new();
-    crate::dev::rp2::register(&mut registry).unwrap();
+    crate::dev::rp2::register_classes(&mut registry).unwrap();
     let classes: [(&str, Props); 22] = [
         ("rp.adc", Props::new()),
         ("rp.dma", Props::new()),

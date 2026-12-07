@@ -1970,6 +1970,16 @@ fn families() -> Vec<(&'static str, Register)> {
         feature = "machine-spi-flash"
     ))]
     out.push(("dev-stm32", crate::dev::stm32::register));
+    #[cfg(feature = "dev-rp2350")]
+    out.push(("dev-rp2", crate::dev::rp2::register));
+    #[cfg(feature = "dev-k210")]
+    out.push(("dev-k210", crate::dev::k210::register));
+    #[cfg(feature = "dev-nrf52")]
+    out.push(("dev-nrf52", crate::dev::nrf52::register));
+    #[cfg(feature = "dev-samd51")]
+    out.push(("dev-samd51", crate::dev::samd51::register));
+    #[cfg(feature = "dev-esp32")]
+    out.push(("dev-esp32", crate::dev::esp32::register));
     out.push(("rsemu-unmoved", unmoved));
     out
 }
@@ -1985,39 +1995,19 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::rcar::register(reg)?;
         #[cfg(feature = "dev-bcm2835")]
         crate::dev::bcm2835::register(reg)?;
-        #[cfg(feature = "dev-esp32")]
-        crate::dev::esp32::register(reg)?;
         #[cfg(feature = "dev-sgx")]
         crate::dev::sgx::register(reg)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::register(reg)?;
-        #[cfg(feature = "dev-rp2350")]
-        crate::dev::rp2::register(reg)?;
-        #[cfg(feature = "dev-k210")]
-        crate::dev::k210::register(reg)?;
-        #[cfg(feature = "dev-nrf52")]
-        crate::dev::nrf52::register(reg)?;
-        #[cfg(feature = "dev-samd51")]
-        crate::dev::samd51::register(reg)?;
         let b = c.bindings_mut();
         #[cfg(feature = "dev-rcar")]
         crate::dev::rcar::bind(b)?;
         #[cfg(feature = "dev-bcm2835")]
         crate::dev::bcm2835::bind(b)?;
-        #[cfg(feature = "dev-esp32")]
-        crate::dev::esp32::bind(b)?;
         #[cfg(feature = "dev-sgx")]
         crate::dev::sgx::bind(b)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::bind(b)?;
-        #[cfg(feature = "dev-rp2350")]
-        crate::dev::rp2::bind(b)?;
-        #[cfg(feature = "dev-k210")]
-        crate::dev::k210::bind(b)?;
-        #[cfg(feature = "dev-nrf52")]
-        crate::dev::nrf52::bind(b)?;
-        #[cfg(feature = "dev-samd51")]
-        crate::dev::samd51::bind(b)?;
         let table = c.classes_mut();
         #[cfg(feature = "dev-rcar")]
         for schema in crate::dev::rcar::schemas() {
@@ -2027,30 +2017,10 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         for schema in crate::dev::bcm2835::schemas() {
             table.insert(schema);
         }
-        #[cfg(feature = "dev-esp32")]
-        for schema in crate::dev::esp32::schemas() {
-            table.insert(schema);
-        }
         #[cfg(feature = "dev-sgx")]
         table.insert(crate::dev::sgx::schema());
         #[cfg(feature = "dev-navi")]
         for schema in crate::dev::navi::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-rp2350")]
-        for schema in crate::dev::rp2::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-k210")]
-        for schema in crate::dev::k210::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-nrf52")]
-        for schema in crate::dev::nrf52::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-samd51")]
-        for schema in crate::dev::samd51::schemas() {
             table.insert(schema);
         }
         let migrations = c.migrations_mut();
@@ -2060,8 +2030,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::navi::psc::migrations(migrations)?;
         #[cfg(feature = "dev-sgx")]
         crate::dev::sgx::migrations(migrations)?;
-        #[cfg(feature = "dev-samd51")]
-        crate::dev::samd51::sercom::migrations(migrations)?;
         Ok(())
     })
 }

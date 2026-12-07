@@ -57,7 +57,7 @@ macro_rules! classes {
         /// # Errors
         ///
         /// If something already claimed one of the names.
-        pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+        pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
             $($module::register(registry)?;)*
             Ok(())
         }
@@ -129,4 +129,19 @@ pub(crate) fn round_trip(
         .unwrap();
     restored.load(&mut chunk.reader()).unwrap();
     restored.after_load();
+}
+
+/// Register the K210 family with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-k210`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-k210", |c| {
+        c.add_classes(register_classes, bind, schemas())?;
+        Ok(())
+    })
 }

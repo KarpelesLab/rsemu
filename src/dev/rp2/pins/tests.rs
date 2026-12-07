@@ -889,7 +889,7 @@ fn a_snapshot_restores_over_jumpered_pins_without_making_edges() {
 #[test]
 fn both_classes_construct_through_the_registry() {
     let mut registry = crate::core::Registry::new();
-    crate::dev::rp2::register(&mut registry).unwrap();
+    crate::dev::rp2::register_classes(&mut registry).unwrap();
     for (class, region) in [("rp.io-bank0", "io_bank0"), ("rp.io-qspi", "io_qspi")] {
         let dev = registry
             .create(class, &crate::core::props::Props::new())
