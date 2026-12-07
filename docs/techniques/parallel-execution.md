@@ -2,7 +2,8 @@
 
 Consumed by: `core/sched` (the dispatched round), `machine/` (which mode a
 board asks for), `tests/parallel_threading.rs`,
-`tests/parallel_smp_boards.rs`, `tests/memory_model_litmus.rs` (whose `machine`
+`tests/parallel_smp_boards.rs`, `tests/parallel_multicore_boards.rs`,
+`tests/memory_model_litmus.rs` (whose `machine`
 module is the litmus half of the same argument), phase 8. Companion to
 [`memory-models.md`](memory-models.md), which is about the *ordering* rules a
 parallel run has to preserve; this file is about what a parallel run is allowed
@@ -342,10 +343,118 @@ ever: the tree stands at the slowest runnable, so such a runnable holds its
 crystal back, exactly as a lone runnable that stops holds back its own. Every
 core here consumes its whole budget when halted or switched off.
 
+## Boards whose processors hand work to each other
+
+`k210` and `m5stickv` (two RV64 harts), `esp32` and `esp32s3` (two Xtensa
+cores) and `rp2350a` and `rp2350a-riscv` (two Cortex-M33s or two Hazard3s)
+couple their processors in `deterministic` (`interleave`,
+`TickCursor::couple`): a signal from one reaches the other on its own cycle,
+and two awake cores take turns a few hundred cycles long. Realize used to
+refuse those boards under `parallel`, because nothing there could do the same
+and the boards ran slowly without it. They run under `parallel` now, each
+processor a job of its own, and three things had to change for that to be
+worth doing rather than merely allowed.
+
+**A device's new event ends a parallel round too.** The dispatched round
+used to deliver an event a processor's access started — a timer enabled, a
+DMA transfer begun — at the end of a round planned before the event existed.
+A processor that started a transfer and polled for its end therefore polled
+to the end of the quantum, every transfer: `m5stickv`'s MaixPy formatting its
+SPIFFS took most of a minute of guest time to get through what the
+deterministic round finishes in a tenth of a second, and never reached
+Krux. The parallel round now builds every processor a stop view, as the
+deterministic one does, and closes at the first stop; the processors already
+in flight run on to the planned end and stand ahead of the close, which the
+position each runnable has of its own (above) already allows. What made that
+safe with several processors executing at once is the touch mark: the
+machine-wide mark is a load and a store, and two processors clearing it in
+turn lose each other's bits, so the dispatched modes keep one mark per
+runnable and a device sets its bit in all of them (`TouchBoard`).
+
+**A processor asleep paces itself against the one awake.** What coupling
+bought the deterministic round is that a sleeper is never ahead of the
+processor that is about to wake it. In a dispatched round a sleeper used to
+step over the rest of its budget in no host time at all, so a wake-up a
+moment later found it a round ahead, and whatever the waker spun on next — a
+reply, a lock handed back — was a round of spinning. Measured on `esp32` with
+Blockstream Jade's firmware, the board spends six times the host time
+uncoupled that it spends coupled. So a processor that asks
+(`TickCursor::pace_against_peers` — the RISC-V harts that run as stretches,
+the Xtensa cores and `cpu.arm.v7m`) sleeps no further than the slowest peer
+on its crystal that is awake, as that peer says it has got
+(`TickCursor::progress`, every few dozen instructions), and waits for it in
+host time; a sleeping peer or one that has returned holds nobody back, so two
+sleepers never wait on each other. Waiting is only safe when every peer has a
+host thread, so the round hands out peers only then. A core in an idle loop
+rather than asleep skips no further than the peer has got either, and steps
+the rest. None of it exists in the deterministic round.
+
+A peer that returns short of the round's planned end has stopped at a device's
+event, and the round closes there, so the others follow it as the turns after
+a stop do in the deterministic round: a sleeper stops sleeping at the
+stopper's position and ends its call there (`Peers::gone_bound`), and a core
+that is awake ends its call the next time it says where it has got to.
+Without that a core spinning on a lock the stopper held spun to the end of a
+quantum for every hand-off. And a sleeper wakes on any change to its inputs
+since its core last sampled them, not since it started waiting: a signal that
+landed in between was otherwise slept through, a round late.
+
+**The host threads go to the processors.** On a board whose processors pace
+themselves, the round dispatches those processors and runs every other
+runnable — a UART's pump, a DMA engine's few ticks — on the thread that
+drives it, before its own processor: a dispatch costs more than such a
+runnable's whole turn. A board none of whose processors asks dispatches every
+runnable, as before.
+
+And one thing that was not the scheduler's at all. Every instruction an
+Espressif core runs from flash comes through the cache MMU (`esp32.cache`),
+which took three locks a byte, and every access through a device region takes
+the address space's topology guard. In `parallel` both cores took the same
+locks on every fetch and bounced their lines between them: the board ran
+*slower* on two threads than on one. The cache is now a filter onto spaces of
+its own that alias the array page by page where the PRO and APP CPUs' tables
+agree (`core::space::passage`), so a core reads flash and PSRAM through its
+own `AccessCache` without the guard — and so does the deterministic round,
+which is four times faster for it on Jade's boot.
+
+So does the bus lock (`core::space::BusLock`), which every atomic
+read-modify-write of a RISC-V hart takes: a master that finds it held looks
+again for a while before it waits in the host's kernel. Two harts on a pico-sdk
+spinlock in guest RAM handed it over through a futex on every `AMOSWAP`.
+
+The pool helps too. Its workers sleep on a condition variable when they have
+nothing to do, and a rendezvous per round paid a wake-up through the host's
+scheduler and another for the join; they now look again for some tens of
+microseconds first (`core::sync`'s `SPIN`), which is a round on these boards.
+
 ## Measured
 
 Everything below is an x86-64 Linux host, `--release`, and is a measurement
 rather than a promise.
+
+**The boards that couple their cores**, host seconds for a run of guest time,
+median of three, on a 192-thread x86-64 host (`rsemu run … -q --headless`,
+`--threading parallel` with the CLI's default pool). "Before" is the tree
+before the changes described above, where these boards refused `parallel`:
+
+| board, firmware, guest time | before, `deterministic` | `deterministic` | `parallel` |
+| --- | --- | --- | --- |
+| `m5stickv`, Krux 26.11 (Kboot → MaixPy → Krux), 6 s | 81.0 s | 82.4 s | 40.0 s |
+| `esp32`, Blockstream Jade v1.1, 15 s | 30.8 s | 7.1 s | 7.1 s |
+| `esp32s3`, Jade Plus, 15 s | 20.7 s | 4.8 s | 4.9 s |
+| `rp2350a`, pico-sdk `multicore` fixture to `done` | 0.23 s | 0.24 s | 0.25 s |
+| `rp2350a-riscv`, the same | 0.36 s | 0.33 s | 0.38 s |
+
+Every deterministic state hash in the table is the one the "before" column
+ends on. The Krux row is the mode's win: its second hart spends the boot in
+an idle loop, which `deterministic` couples at 300-cycle turns for the whole
+run, and `parallel` runs beside the first. The Espressif rows are a draw —
+their rounds are ended every 65 µs of guest time by the boards' own devices,
+and a rendezvous that often costs what the second core saves; what made them
+fast is the cache's direct path, in both modes. The RP2350 fixture is too
+short to time; what it shows is that every hand-off completes, at 0.6–2 µs
+a FIFO round trip against 0.2 µs coupled. Krux reaches its disclaimer and
+Jade its "Set Up Jade" screen in `parallel` as in `deterministic`.
 
 **A real SMP kernel boots on both processors under `parallel`.** Debian's
 `arm64` installer kernel on `machines/arm64-virt-smp.machine`, `--threading
@@ -497,6 +606,14 @@ Named, so that nothing here reads as finished.
   now catches it through a whole board — four times in 1.6 million rounds, with
   the torn values recorded. This is the largest known gap and it is reachable
   only in this mode.
+* **A locked read-modify-write is atomic against a sibling's *plain* store
+  only on RISC-V.** The bus lock excludes other locked instructions, not
+  plain stores, so a store landing between the read and the write of one is
+  lost — a spinlock released by a plain store while the other processor is
+  inside an atomic on it stays taken. RISC-V's AMOs now make their write one
+  host compare-exchange on plain RAM (`SpaceView::update_ram`, with the
+  `ram-wide` feature); a64's LSE atomics and x86's `LOCK` instructions still
+  read and write under the lock alone, and want the same.
 * **`LDAR`/`STLR` on a64 still issue an ordinary load and store.**
   `core::space::BusLock` carries the argument for the shape of the fix.
 * **No litmus run on a weak host has been *seen*.** The rows now exist and both
