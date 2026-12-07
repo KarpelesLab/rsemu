@@ -422,6 +422,29 @@ read-modify-write of a RISC-V hart takes: a master that finds it held looks
 again for a while before it waits in the host's kernel. Two harts on a pico-sdk
 spinlock in guest RAM handed it over through a futex on every `AMOSWAP`.
 
+**A locked read-modify-write is atomic against a sibling's plain store.**
+The bus lock excludes the other locked instructions on a space, not a plain
+store, and a kernel's spinlock is taken with an atomic and released with a
+plain store — so a release landing between a waiting processor's read and
+its write was overwritten with the lock taken again, and both processors
+spun for ever. Every locked read-modify-write in the tree now makes its
+store a host compare-exchange against what it read, where the word is plain
+RAM (`SpaceView::update_ram` and `SpaceView::compare_exchange_ram`):
+RISC-V's AMOs and a64's LSE atomics as an update that goes round again if
+the word moved; a64's store-exclusive as a compare against what its
+load-exclusive read, failing the pair if it moved; x86's `LOCK` instructions
+and `XCHG` by checking the write of the location the instruction last read
+(`LockWatch`) and executing the instruction again from its first byte if it
+moved. None of them is lifted by a translating engine, so the interpreter is
+the only path. A byte is one host atomic in every build; the wider forms
+need `ram-wide`, and without it are what they were. On one host thread the
+word cannot move, the first attempt is the only one, and every state hash
+is unchanged. `tests/a64_lse_atomicity.rs`, `tests/x86_bus_lock.rs` and
+`tests/parallel_multicore_boards.rs` run such a lock on two threads, and
+under `parallel` Debian's arm64 installer kernel brings both processors of
+`arm64-virt-smp` up to a BusyBox shell, as its amd64 one does on
+`q35-linux-smp`.
+
 The pool helps too. Its workers sleep on a condition variable when they have
 nothing to do, and a rendezvous per round paid a wake-up through the host's
 scheduler and another for the join; they now look again for some tens of
@@ -606,14 +629,12 @@ Named, so that nothing here reads as finished.
   now catches it through a whole board — four times in 1.6 million rounds, with
   the torn values recorded. This is the largest known gap and it is reachable
   only in this mode.
-* **A locked read-modify-write is atomic against a sibling's *plain* store
-  only on RISC-V.** The bus lock excludes other locked instructions, not
-  plain stores, so a store landing between the read and the write of one is
-  lost — a spinlock released by a plain store while the other processor is
-  inside an atomic on it stays taken. RISC-V's AMOs now make their write one
-  host compare-exchange on plain RAM (`SpaceView::update_ram`, with the
-  `ram-wide` feature); a64's LSE atomics and x86's `LOCK` instructions still
-  read and write under the lock alone, and want the same.
+* **The a64 exclusive *pair* is not atomic against a plain store.** A
+  `STXP` writes its two halves under the bus lock and the monitor, and a
+  sibling's plain store landing between its check and its writes is lost:
+  the host has no sixteen-byte compare-exchange to make it one. The
+  single-register forms, the LSE atomics, RISC-V's AMOs and x86's `LOCK`
+  instructions are atomic against a plain store (below).
 * **`LDAR`/`STLR` on a64 still issue an ordinary load and store.**
   `core::space::BusLock` carries the argument for the shape of the fix.
 * **No litmus run on a weak host has been *seen*.** The rows now exist and both

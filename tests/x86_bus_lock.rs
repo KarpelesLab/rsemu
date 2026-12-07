@@ -181,3 +181,93 @@ fn an_unlocked_read_modify_write_does_not_take_the_bus() {
         "no `LOCK` prefix, no bus lock, no cost"
     );
 }
+
+/// Where the spinlock and the word it guards live.
+const LOCK: u16 = 0x2100;
+const GUARDED: u64 = 0x2200;
+
+/// A spinlock taken with a locked instruction and released with a plain
+/// `MOV`, around an unlocked increment: what an x86 kernel's lock is. A
+/// release that landed between a waiter's locked read and its write used to
+/// be overwritten with the lock taken again, and both cores spun for ever.
+///
+/// ```text
+///   0000  b9 nn nn        mov cx, ITERATIONS
+///   0003  <acquire, spinning back to 0003>
+///         ff 06 00 22     inc word [0x2200]
+///         c6 06 00 21 00  mov byte [0x2100], 0
+///         e2 xx           loop 0003
+///         f4              hlt
+/// ```
+fn spinlock_program(acquire: &[u8]) -> Vec<u8> {
+    let mut code = vec![0xb9, (ITERATIONS & 0xff) as u8, (ITERATIONS >> 8) as u8];
+    code.extend_from_slice(acquire);
+    code.extend_from_slice(&[0xff, 0x06, 0x00, 0x22]);
+    code.extend_from_slice(&[0xc6, 0x06, (LOCK & 0xff) as u8, (LOCK >> 8) as u8, 0x00]);
+    let after = code.len() as i32 + 2;
+    code.extend_from_slice(&[0xe2, (3 - after) as u8, 0xf4]);
+    code
+}
+
+/// Both cores until both halt, bounded by the wall clock rather than a step
+/// count: how long a waiter spins is the host's business.
+fn spin_concurrently(code: &[u8]) -> u64 {
+    let space = space(code);
+    let cores: Vec<Arc<X86>> = (0..2)
+        .map(|_| {
+            let cpu = Arc::new(X86::new(Config::default().with_variant(Variant::I80486)));
+            cpu.attach_space(Arc::clone(&space));
+            cpu
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    std::thread::scope(|s| {
+        for cpu in &cores {
+            let cpu = Arc::clone(cpu);
+            s.spawn(move || {
+                loop {
+                    for _ in 0..1024 {
+                        if cpu.step() == 0 {
+                            return;
+                        }
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "a core never halted: a release was lost and the lock stayed taken"
+                    );
+                }
+            });
+        }
+    });
+    space
+        .read(GUARDED, Width::U16, MemAttrs::DEFAULT)
+        .expect("the counter reads back")
+}
+
+/// `XCHG [m], AL`, locked implicitly, spun on until it reads zero.
+#[test]
+fn an_xchg_spinlock_released_by_a_plain_store_loses_no_release() {
+    // acq: mov al, 1 ; xchg [0x2100], al ; test al, al ; jnz acq
+    let total = spin_concurrently(&spinlock_program(&[
+        0xb0, 0x01, 0x86, 0x06, 0x00, 0x21, 0x84, 0xc0, 0x75, 0xf6,
+    ]));
+    assert_eq!(
+        total,
+        u64::from(ITERATIONS) * 2,
+        "two cores were inside the lock at once"
+    );
+}
+
+/// `LOCK CMPXCHG [m], BL` of zero for one.
+#[test]
+fn a_cmpxchg_spinlock_released_by_a_plain_store_loses_no_release() {
+    // acq: mov bl, 1 ; xor al, al ; lock cmpxchg [0x2100], bl ; jnz acq
+    let total = spin_concurrently(&spinlock_program(&[
+        0xb3, 0x01, 0x30, 0xc0, 0xf0, 0x0f, 0xb0, 0x1e, 0x00, 0x21, 0x75, 0xf4,
+    ]));
+    assert_eq!(
+        total,
+        u64::from(ITERATIONS) * 2,
+        "two cores were inside the lock at once"
+    );
+}

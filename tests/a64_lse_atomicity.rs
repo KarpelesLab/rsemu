@@ -411,3 +411,115 @@ fn concurrent_cores_never_lose_an_exclusive_update() {
         "two store-exclusives on one granule both succeeded"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A spinlock released by a plain store
+// ---------------------------------------------------------------------------
+//
+// Everything above contends atomics against atomics. What a lock in a real
+// kernel does is different: it is *taken* with an atomic and *released* with
+// a plain store-release (Linux's arm64 `queued_spin_unlock` is an `STLRB`,
+// its ticket unlock an `STLRH`), so a release can land between a waiting
+// core's read and its write. Before `Exec::store_exchange` the waiter's write
+// then put the lock back taken over the release, nobody ever freed it, and
+// both cores spun for ever. A lost release shows as a core that never
+// finishes, and a broken exclusion as a counter short of `2 * SPIN_N`.
+
+/// The lock word, and the counter it protects, in different granules.
+const LOCK: u64 = 0x9000;
+const GUARDED: u64 = 0x9100;
+/// Critical sections a core.
+const SPIN_N: u64 = 20_000;
+
+/// `STLR WZR, [X0]`: the release.
+const STLR_WZR: u32 = 0x889f_fc1f;
+
+/// The loop around an acquire: the counter incremented under the lock, the
+/// release, and the count.
+///
+/// ```text
+///   movz x0, LOCK ; movz x3, GUARDED ; movz x1, #1 ; movz x2, SPIN_N
+/// top:
+///   <acquire, spinning back to its own first instruction>
+///   ldr x4, [x3] ; add x4, x4, #1 ; str x4, [x3]
+///   stlr wzr, [x0]
+///   subs x2, x2, #1 ; b.ne top ; b .
+/// ```
+fn spinlock_program(acquire: &[u32]) -> Vec<u32> {
+    let mut c = vec![
+        movz(0, LOCK as u32),
+        movz(3, GUARDED as u32),
+        movz(1, 1),
+        movz(2, SPIN_N as u32),
+    ];
+    c.extend_from_slice(acquire);
+    c.extend_from_slice(&PLAIN_BODY);
+    c.push(STLR_WZR);
+    c.push(SUBS);
+    let back = -(acquire.len() as i32 + PLAIN_BODY.len() as i32 + 2);
+    c.push(b_ne(back));
+    c.push(PARK);
+    c
+}
+
+/// Both cores on two host threads until both park, with a wall-clock bound
+/// rather than a step count: how long a waiter spins is the host's business.
+fn spin_concurrently(words: &[u32]) -> u64 {
+    let space = space(words);
+    let cores = [core(&space, FIRST_AT), core(&space, SECOND_AT)];
+    let parks = [park(words, FIRST_AT), park(words, SECOND_AT)];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    std::thread::scope(|s| {
+        for (cpu, at) in cores.iter().zip(parks) {
+            let cpu = Arc::clone(cpu);
+            s.spawn(move || {
+                while cpu.pc() != at {
+                    for _ in 0..1024 {
+                        cpu.step();
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "a core never finished: a release was lost and the lock stayed taken"
+                    );
+                }
+            });
+        }
+    });
+    space
+        .read(GUARDED, Width::U64, MemAttrs::DEFAULT)
+        .expect("the counter reads back")
+}
+
+/// `SWPA`: the acquire as one LSE atomic, spun on until it reads zero.
+#[test]
+fn a_swp_spinlock_released_by_a_plain_store_loses_no_release() {
+    // acq: swpa w1, w5, [x0] ; cbnz w5, acq
+    let total = spin_concurrently(&spinlock_program(&[0xb8a1_8005, cbnz_w(5, -1)]));
+    assert_eq!(total, 2 * SPIN_N, "two cores were inside the lock at once");
+}
+
+/// `CASA`: the acquire as a compare-and-swap of zero for one.
+#[test]
+fn a_cas_spinlock_released_by_a_plain_store_loses_no_release() {
+    // acq: movz w5, #0 ; casa w5, w1, [x0] ; cbnz w5, acq
+    let total = spin_concurrently(&spinlock_program(&[
+        0x5280_0005,
+        0x88e5_7c01,
+        cbnz_w(5, -2),
+    ]));
+    assert_eq!(total, 2 * SPIN_N, "two cores were inside the lock at once");
+}
+
+/// The exclusive pair: a release landing after the monitor was consulted
+/// fails the store-exclusive rather than being overwritten.
+#[test]
+fn an_exclusive_spinlock_released_by_a_plain_store_loses_no_release() {
+    // acq: ldaxr w5, [x0] ; cbnz w5, acq ; stxr w6, w1, [x0] ; cbnz w6, acq
+    let total = spin_concurrently(&spinlock_program(&[
+        0x885f_fc05,
+        cbnz_w(5, -1),
+        0x8806_7c01,
+        cbnz_w(6, -3),
+    ]));
+    assert_eq!(total, 2 * SPIN_N, "two cores were inside the lock at once");
+}

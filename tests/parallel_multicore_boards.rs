@@ -33,7 +33,8 @@
         feature = "machine-esp32s3",
         feature = "machine-rp2350a",
         feature = "machine-rp2350a-riscv",
-        all(feature = "machine-pc-at-smp", feature = "fw-pcbios")
+        all(feature = "machine-pc-at-smp", feature = "fw-pcbios"),
+        feature = "cpu-arm-a64"
     )
 ))]
 
@@ -361,4 +362,85 @@ fn pc_at_smp_runs_its_two_processors_on_two_threads() {
     m.run_for(GlobalTime::from_nanos(20_000_000))
         .expect("it runs");
     assert!(two_at_once(&m), "the two processors were in flight at once");
+}
+
+// ---------------------------------------------------------------------------
+// Two A64 cores: a spinlock released by a plain store, and LSE increments
+// ---------------------------------------------------------------------------
+
+/// `machines/tests/smp-parallel-a64.machine` — two Neoverse N1 cores on one
+/// crystal, `threading parallel` in the file, the shape of `arm64-virt-smp`
+/// — running the lock a kernel takes: acquired with `SWPA`, released with a
+/// plain `STLR`, around an unlocked increment, beside an `STADD` on a word
+/// of its own. Before a locked read-modify-write's store became a
+/// compare-exchange against what it read (`Exec::store_exchange`), a release
+/// landing inside a waiter's `SWPA` was overwritten with the lock taken and
+/// both cores spun for ever.
+#[cfg(feature = "cpu-arm-a64")]
+#[test]
+fn two_a64_cores_share_a_spinlock_and_lose_no_increment() {
+    use rsemu::core::space::MemAttrs;
+    use rsemu::core::value::Width;
+
+    const BOARD: &str = include_str!("../machines/tests/smp-parallel-a64.machine");
+    const RAM: u64 = 0x0010_0000;
+    const N: u64 = 20_000;
+    // `movz xd, #0x10, lsl #16`: the RAM's base.
+    let base = |rd: u32| 0xd2a0_0200 | rd;
+    let program: Vec<u32> = vec![
+        base(0),                                          // x0: the lock
+        base(3),                                          // x3: the guarded counter,
+        0x9104_0063,                                      //   add x3, x3, #0x100
+        base(7),                                          // x7: the LSE counter,
+        0x9108_00e7,                                      //   add x7, x7, #0x200
+        base(8),                                          // x8: cores finished,
+        0x910c_0108,                                      //   add x8, x8, #0x300
+        0xd280_0021,                                      // movz x1, #1
+        0xd280_0000 | ((N as u32) << 5) | 2,              // movz x2, #N
+        0xb8a1_8005,                                      // top: swpa w1, w5, [x0]
+        0x3500_0005 | (0x7_ffff << 5),                    // cbnz w5, top
+        0xf940_0064,                                      // ldr x4, [x3]
+        0x9100_0484,                                      // add x4, x4, #1
+        0xf900_0064,                                      // str x4, [x3]
+        0x889f_fc1f,                                      // stlr wzr, [x0]
+        0xf821_00ff,                                      // stadd x1, [x7]
+        0xf100_0442,                                      // subs x2, x2, #1
+        0x5400_0001 | (((-8i32) as u32 & 0x7_ffff) << 5), // b.ne top
+        0xf821_011f,                                      // stadd x1, [x8]
+        0x1400_0000,                                      // b .
+    ];
+    let image: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options.realize.scheduler.workers = 2;
+    options.realize.media.insert("code", image);
+    let registry = catalog::registry().expect("a registry");
+    let mut m = rsemu::machine::build("smp-parallel-a64.machine", BOARD, &registry, &options)
+        .unwrap_or_else(|e| panic!("the fixture does not realize: {e}"));
+    assert_eq!(m.threading_mode(), ThreadingMode::Parallel);
+    let word = |m: &Machine, at: u64| {
+        m.space("mem")
+            .expect("the fixture's one space")
+            .read(RAM + at, Width::U64, MemAttrs::DEBUG)
+            .expect("a mapped word")
+    };
+    let mut done = false;
+    for _ in 0..200_000 {
+        m.run_quantum().expect("the machine advances");
+        if word(&m, 0x300) == 2 {
+            done = true;
+            break;
+        }
+    }
+    m.run_quantum().expect("a round");
+    assert!(
+        done,
+        "both cores finished: a lost release leaves the lock taken and both spinning"
+    );
+    assert_eq!(
+        word(&m, 0x100),
+        2 * N,
+        "two cores were inside the lock at once"
+    );
+    assert_eq!(word(&m, 0x200), 2 * N, "an LSE increment was lost");
+    assert!(two_at_once(&m), "the two cores were in flight at once");
 }
