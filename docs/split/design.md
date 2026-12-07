@@ -977,8 +977,8 @@ The three code references A2 existed to remove (`machine/mod.rs` naming
   idempotence key, since `fn` pointers do not compare reliably),
   `take_pad(hooks, hosts)` and `PadPortSink`, the device-free version of
   `PadSink`. `Catalog::add_pad_hook` / `Hooks::pads()` hold the table;
-  `catalog::compose()` registers `host::input::PAD_HOOKS` until A4 moves the
-  registration into each console family's `register`.
+  each console family's `register` (A4) adds its own hook; `PAD_HOOKS` is
+  the umbrella's list of the same hooks, for `Pads::take`.
 * Each console implements `PadPort` on its pad port and carries the
   translation (`dev/{nes/input, gb/joypad, sms/io, snes/input}.rs`), and its
   `pads` module gained `find(hosts)`, `port(hosts)` and `HOOK`.
