@@ -2632,10 +2632,11 @@ cpu-arm-v7m = []
 # preservation** with `FPCCR.LSPEN`/`LSPACT` and `FPCAR`, which is what
 # firmware's interrupt latency actually depends on. The arithmetic is the
 # crate's software IEEE-754 (`float`), not host `f32`, so a guest FPU is
-# bit-reproducible across hosts (ROADMAP.md §9.1). Single precision only:
-# `MVFR0.D_Precision` reads zero and a `VADD.F64` is UNDEFINED, which is what
-# an FPv4-SP-D16 or FPv5-SP-D16 part does. Selected per instance by
-# `part = "cortex-m4f"` / `"cortex-m7f"`, so one build still runs an M3.
+# bit-reproducible across hosts (ROADMAP.md §9.1). Single precision on
+# `part = "cortex-m4f"` (FPv4-SP-D16) and `"cortex-m7f"` (FPv5-SP-D16), where
+# a `VADD.F64` is UNDEFINED as on those parts; double precision too on
+# `"cortex-m7fd"` (FPv5-DP-D16, the STM32H7's unit). Selected per instance,
+# so one build still runs an M3.
 # `no_std + alloc`, no `unsafe`, no dependencies.
 cpu-arm-v7m-fp = ["cpu-arm-v7m", "float"]
 
@@ -3859,8 +3860,8 @@ machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall", "dev-stm32-crs"]
 # Adds no dependencies.
 machine-stm32h743 = [
     "cpu-arm-v7m",
-    # FPv5-SP-D16: `part = "cortex-m7f"`. The H743's double-precision half is
-    # not modelled, so firmware is built `-mfpu=fpv5-sp-d16`.
+    # FPv5-DP-D16: `part = "cortex-m7fd"`, the double-precision FPU the
+    # H7 datasheets name, so firmware built `-mfpu=fpv5-d16` runs.
     "cpu-arm-v7m-fp",
     "dev-stm32",
     "dev-stm32-rcc",

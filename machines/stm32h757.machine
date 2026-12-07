@@ -125,8 +125,8 @@
 # an access to any of their addresses is a BusFault; the SPIs are masters
 # only; QUADSPI has no dual-flash or DDR mode; the ADCs no dual mode; the OTG
 # cores no internal DMA or ULPI PHY; the kernel-clock selections are not
-# modelled; the system memory is not present; the M7's FPU is
-# single-precision (`-mfpu=fpv5-sp-d16`).
+# modelled; the system memory is not present. The M7 has the
+# double-precision FPU, FPv5-DP-D16 (`part = "cortex-m7fd"`).
 #
 # The D2 SRAMs answer whether or not `RCC_AHB2ENR.SRAMxEN` is set: memory is
 # not behind a clock gate in this model.
@@ -240,7 +240,8 @@ machine "stm32h757" {
     systick-ref-div = 8
     syst-calib    = 0x3e8
     space         = mem
-    part          = "cortex-m7f"
+    # FPv5-DP-D16, the datasheets' "Cortex-M7 with double-precision FPU".
+    part          = "cortex-m7fd"
     priority-bits = 4
     vtor          = flash-base
     cache         = cache

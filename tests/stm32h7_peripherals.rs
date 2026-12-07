@@ -17,7 +17,9 @@
 //!   sequence (§25.4);
 //! * both OTG cores read `CID` = 0x2300 and complete a core soft reset
 //!   (§57.14.5, §57.14.16);
-//! * a snapshot taken with the EXTI state round-trips to an identical hash.
+//! * a snapshot taken with the EXTI state round-trips to an identical hash;
+//! * the M7 executes double-precision arithmetic — `vadd.f64`, `vsqrt.f64` —
+//!   rather than taking a UsageFault, as the H7's FPv5-DP-D16 unit does.
 //!
 //! Every address and bit is `stm32h743xx.h`'s (cmsis-device-h7,
 //! Apache-2.0).
@@ -366,5 +368,76 @@ fn both_otg_cores_identify_and_soft_reset() {
             assert_eq!(grstctl & 1, 0, "{board} {otg:#x}: CSRST cleared");
             assert_ne!(grstctl & (1 << 31), 0, "{board} {otg:#x}: AHBIDL");
         }
+    }
+}
+
+/// `fpd.s`, `arm-none-eabi-as -mcpu=cortex-m7 -mfpu=fpv5-d16` linked at
+/// 0x08000000: the double-precision FPU the H7 data sheets name (DS12110 /
+/// DS12117 §3.3), used the way firmware built `-mfpu=fpv5-d16` uses it.
+///
+/// ```text
+///         .word   0x20020000
+///         .word   reset + 1
+///         .word   fault + 1       @ NMI, HardFault, MemManage, BusFault,
+///         ...                     @ UsageFault
+/// reset:  ldr     r0, =0xe000ed88 @ CPACR: CP10 and CP11 full access
+///         ldr     r1, [r0]
+///         orr     r1, r1, #(0xf << 20)
+///         str     r1, [r0]
+///         dsb
+///         isb
+///         adr     r0, vals
+///         vldr    d8, [r0]
+///         vldr    d7, [r0, #8]
+///         vadd.f64 d8, d8, d7     @ ee38 8b07
+///         vsqrt.f64 d9, d8
+///         ldr     r0, =0x24000000
+///         vstr    d8, [r0]
+///         vstr    d9, [r0, #8]
+///         vmrs    r1, fpscr
+///         str     r1, [r0, #16]
+///         movs    r1, #1          @ done
+///         str     r1, [r0, #20]
+///         b       .
+/// fault:  ldr     r0, =0x24000000
+///         ldr     r1, =0xe000ed28 @ CFSR, where "done" would be
+///         ldr     r1, [r1]
+///         str     r1, [r0, #20]
+///         b       .
+///         .align  3
+/// vals:   .double 1.5, 2.5
+/// ```
+const FPD: [u8; 128] = [
+    0x00, 0x00, 0x02, 0x20, 0x21, 0x00, 0x00, 0x08, 0x5d, 0x00, 0x00, 0x08, 0x5d, 0x00, 0x00, 0x08,
+    0x5d, 0x00, 0x00, 0x08, 0x5d, 0x00, 0x00, 0x08, 0x5d, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00,
+    0x15, 0x48, 0x01, 0x68, 0x41, 0xf4, 0x70, 0x01, 0x01, 0x60, 0xbf, 0xf3, 0x4f, 0x8f, 0xbf, 0xf3,
+    0x6f, 0x8f, 0x0d, 0xa0, 0x90, 0xed, 0x00, 0x8b, 0x90, 0xed, 0x02, 0x7b, 0x38, 0xee, 0x07, 0x8b,
+    0xb1, 0xee, 0xc8, 0x9b, 0x4f, 0xf0, 0x10, 0x50, 0x80, 0xed, 0x00, 0x8b, 0x80, 0xed, 0x02, 0x9b,
+    0xf1, 0xee, 0x10, 0x1a, 0x01, 0x61, 0x01, 0x21, 0x41, 0x61, 0xfe, 0xe7, 0x4f, 0xf0, 0x10, 0x50,
+    0x06, 0x49, 0x09, 0x68, 0x41, 0x61, 0xfe, 0xe7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40, 0x88, 0xed, 0x00, 0xe0, 0x28, 0xed, 0x00, 0xe0,
+];
+
+#[test]
+fn the_m7_runs_double_precision_without_a_usage_fault() {
+    for board in boards() {
+        let mut m = boot_media(board, "", &[("firmware", FPD.to_vec())]);
+        // The program is a few dozen cycles, but on this board the core's
+        // first instruction is about a millisecond of virtual time in.
+        run_us(&mut m, 2000);
+        let axi = 0x2400_0000;
+        assert_eq!(
+            rd(&m, axi + 20),
+            1,
+            "{board}: finished, not faulted (a fault leaves CFSR here)"
+        );
+        // 1.5 + 2.5 = 4.0, and its square root 2.0, both exact.
+        assert_eq!((rd(&m, axi), rd(&m, axi + 4)), (0, 0x4010_0000), "{board}");
+        assert_eq!(
+            (rd(&m, axi + 8), rd(&m, axi + 12)),
+            (0, 0x4000_0000),
+            "{board}"
+        );
+        assert_eq!(rd(&m, axi + 16), 0, "{board}: FPSCR, nothing raised");
     }
 }
