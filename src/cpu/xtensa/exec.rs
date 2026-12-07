@@ -34,7 +34,7 @@
 //! for any part of this core.
 
 use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
-use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs};
+use crate::core::space::{AccessCache, AccessPurpose, AddressSpace, MemAttrs};
 use crate::core::value::Width;
 
 use super::fpu;
@@ -382,6 +382,10 @@ pub(super) enum Flow {
 pub(super) struct Exec<'a> {
     pub(super) st: &'a mut State,
     space: &'a AddressSpace,
+    /// This core's guard-free path to the space's plain memory: every fetch,
+    /// load and store goes through it, and is the access the space would
+    /// have made ([`AccessCache`]).
+    cache: &'a mut AccessCache,
     cfg: &'a Config,
     lines: &'a Lines,
     exits: ExitMask,
@@ -406,6 +410,7 @@ impl<'a> Exec<'a> {
     pub(super) fn new(
         st: &'a mut State,
         space: &'a AddressSpace,
+        cache: &'a mut AccessCache,
         cfg: &'a Config,
         lines: &'a Lines,
         exits: ExitMask,
@@ -416,6 +421,7 @@ impl<'a> Exec<'a> {
         Exec {
             st,
             space,
+            cache,
             cfg,
             lines,
             exits,
@@ -487,15 +493,22 @@ impl<'a> Exec<'a> {
     /// would have done, because nothing else inside the processor moves
     /// while it sleeps. Returns the cycles spent.
     pub(super) fn sleep(&mut self, ticks: u64) -> u64 {
+        let skip = self.sleep_room(ticks);
+        self.begin();
+        self.charge_n(skip);
+        self.finish()
+    }
+
+    /// How many of `ticks` cycles [`Exec::sleep`] would spend: up to the
+    /// next `CCOMPARE` match, and at least one.
+    pub(super) fn sleep_room(&self, ticks: u64) -> u64 {
         let mut skip = ticks.max(1);
         for i in 0..usize::from(self.cfg.options.ccompare) {
             let d = self.st.ccompare[i].wrapping_sub(self.st.ccount);
             let d = if d == 0 { 1u64 << 32 } else { u64::from(d) };
             skip = skip.min(d);
         }
-        self.begin();
-        self.charge_n(skip);
-        self.finish()
+        skip
     }
 
     /// Execute one instruction, or take one interrupt.
@@ -846,7 +859,10 @@ impl<'a> Exec<'a> {
         let addr = self.align(vaddr, bytes)?;
         self.charge();
         let width = Width::from_bytes(u64::from(bytes)).unwrap_or(Width::U32);
-        match self.space.read(u64::from(addr), width, self.attrs) {
+        match self
+            .cache
+            .load(self.space, u64::from(addr), width, self.attrs)
+        {
             Ok(v) => Ok(v as u32),
             Err(_) => {
                 self.st.faults = self.st.faults.wrapping_add(1);
@@ -868,10 +884,13 @@ impl<'a> Exec<'a> {
         let addr = self.align(vaddr, bytes)?;
         self.charge();
         let width = Width::from_bytes(u64::from(bytes)).unwrap_or(Width::U32);
-        match self
-            .space
-            .write(u64::from(addr), width, u64::from(value), self.attrs)
-        {
+        match self.cache.write(
+            self.space,
+            u64::from(addr),
+            width,
+            u64::from(value),
+            self.attrs,
+        ) {
             Ok(()) => Ok(()),
             Err(_) => {
                 self.st.faults = self.st.faults.wrapping_add(1);
@@ -886,19 +905,47 @@ impl<'a> Exec<'a> {
     /// at all — a 24-bit instruction may straddle two words and two regions —
     /// and charged once, because an instruction fetch is one transaction on
     /// the instruction bus however the bytes fall.
+    ///
+    /// Out of plain memory the whole instruction comes from one lookup
+    /// ([`AccessCache::fetch_span`]) when it lies inside one region, which
+    /// is the same bytes the byte-at-a-time reads below would have found.
     fn fetch(&mut self, pc: u32) -> Result<u32, Trap> {
         if self.cfg.options.region_protection && !Self::rights(self.st.itlb[(pc >> 29) as usize]).2
         {
             return Err(Trap::at(cause::INSTR_FETCH_PROHIBITED, pc));
         }
         self.charge();
+        let o = &self.cfg.options;
+        let (density, pie) = (o.density, o.pie);
+        if let Some(span) = self.cache.fetch_span(self.space, u64::from(pc))
+            && let Some(b0) = span.read_u8(0)
+        {
+            let len = u32::from(isa::length_with(b0, density, pie));
+            // Every byte of the instruction, and no byte past it: a span
+            // that ends inside the instruction goes the long way below.
+            let mut word = u32::from(b0);
+            let mut whole = true;
+            for i in 1..len {
+                match span.read_u8(u64::from(i)) {
+                    Some(b) => word |= u32::from(b) << (8 * i),
+                    None => {
+                        whole = false;
+                        break;
+                    }
+                }
+            }
+            if whole {
+                self.len = len;
+                return Ok(word);
+            }
+        }
         let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
-        let byte = |space: &AddressSpace, at: u32| {
-            space
-                .read(u64::from(at), Width::U8, attrs)
+        let byte = |cache: &mut AccessCache, space: &AddressSpace, at: u32| {
+            cache
+                .fetch(space, u64::from(at), Width::U8, attrs)
                 .map(|v| v as u32)
         };
-        let Ok(b0) = byte(self.space, pc) else {
+        let Ok(b0) = byte(self.cache, self.space, pc) else {
             self.st.faults = self.st.faults.wrapping_add(1);
             return Err(Trap::at(cause::INSTR_FETCH_ERROR, pc));
         };
@@ -908,7 +955,7 @@ impl<'a> Exec<'a> {
         let mut word = b0;
         for i in 1..len {
             let at = pc.wrapping_add(i);
-            match byte(self.space, at) {
+            match byte(self.cache, self.space, at) {
                 Ok(b) => word |= b << (8 * i),
                 Err(_) => {
                     self.st.faults = self.st.faults.wrapping_add(1);

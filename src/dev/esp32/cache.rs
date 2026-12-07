@@ -50,6 +50,27 @@
 //! a flush is trivially complete and a write-back cache never holds a stale
 //! line. What the firmware sees is the mapping, which is what this is.
 //! Transparent flash decryption (flash encryption) is not modelled.
+//!
+//! # The processors' direct path
+//!
+//! Nearly every instruction either board runs comes through here, so a
+//! window that is a device on the bus costs a call into it per fetch — and
+//! the bus's topology guard per fetch, which under `parallel` threading both
+//! cores take on every instruction and bounce between them. So each window
+//! is also a **filter** (`core::space::passage`): it publishes, page by
+//! page, where it would read exactly the array and nothing else, and the
+//! processors' caches read the array there themselves. Behind each window is
+//! a small space of its own holding, at each such page's window offset, an
+//! alias of the page of the array the MMU puts there. A page is published
+//! only where the PRO and APP CPUs' entries agree — everybody else reads
+//! through the PRO CPU's — and the whole of it lies inside the array; flash
+//! pages for loads and fetches, PSRAM pages for stores too. Anything else is
+//! the window's, as before.
+//!
+//! The contract is the passage's: what is published is withdrawn before the
+//! entry that falsifies it is stored, and published again once the space
+//! behind matches the table. Nothing of it is in a snapshot; a load works it
+//! out again from the table.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -63,10 +84,11 @@ use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKi
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{
-    AccessConstraints, MemAttrs, MemOps, MemResult, RamStore, Region, RegionRef, RequesterId,
+    AccessConstraints, AddressSpace, Clear, Mapping, MappingId, MemAttrs, MemOps, MemResult, Perms,
+    RamStore, Region, RegionRef, RequesterId, Transparency,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{LockRank, Mutex};
+use crate::core::sync::{AtomicBool, AtomicU32, AtomicU64, Mutex, Ordering};
 use crate::machine::{BindCtx, Instance};
 
 /// The ESP32 class's name.
@@ -105,14 +127,78 @@ enum Win {
     Psram,
 }
 
+/// What every fetch through the cache reads, kept so that two cores fetching
+/// at once share nothing they write.
+///
+/// Every instruction a core runs from flash comes through here, so this is
+/// the board's hottest path, and it used to take three locks a byte — the
+/// table's, the arrays' and the cores'. Under `parallel` threading the two
+/// cores took the same three locks for every fetch, and the line each lock
+/// lives on bounced between them on every one. So the table is a row of
+/// atomics (a fetch only loads it), the cores' requesters are atomics, and
+/// each accessor finds the arrays through a lock of its own.
 struct Shared {
     chip: Chip,
     bus: Arc<SpiBus>,
-    mmu: Mutex<Vec<u32>>,
-    arrays: Mutex<[Option<Arc<RamStore>>; 2]>,
-    cores: Mutex<[Option<RequesterId>; 2]>,
+    /// The MMU entries. Each one is a register on its own, written by one
+    /// store, so relaxed loads and stores are exactly what the table is.
+    mmu: Vec<AtomicU32>,
+    /// The arrays at chip selects 0 and 1, once found: one copy for the PRO
+    /// CPU, one for the APP CPU and one for everybody else ([`Shared::core`]),
+    /// so that no lock here is taken by two cores.
+    arrays: [Lane; 3],
+    /// The PRO and APP CPUs' requesters, [`NO_CORE`] for none.
+    cores: [AtomicU64; 2],
     processors: Vec<String>,
+    /// Per window, in the order [`Cache::with_bus`] makes them, what it
+    /// publishes to the processors' caches (the module documentation's
+    /// "direct path").
+    fast: Vec<Fast>,
+    /// The arrays at chip selects 0 and 1 as regions to alias pages of,
+    /// once found.
+    containers: Mutex<[Option<RegionRef>; 2]>,
 }
+
+/// One window's direct path ([`Shared::fast`]).
+struct Fast {
+    win: Win,
+    base: u64,
+    len: u64,
+    /// What the window publishes as passing straight to `down`.
+    through: Arc<Transparency>,
+    /// At each published page's window offset, an alias of the array.
+    down: Arc<AddressSpace>,
+    /// The aliases mapped in `down` now.
+    ids: Mutex<Vec<MappingId>>,
+    /// A rebuild is under way: another one asked for meanwhile is left to it
+    /// ([`Shared::refresh`]).
+    busy: AtomicBool,
+    /// The table changed since the rebuild under way read it.
+    dirty: AtomicBool,
+    /// The last rebuild left a page out for want of its array, or could not
+    /// have the space behind: the next access through the window tries again.
+    wanting: AtomicBool,
+}
+
+/// A stretch of a window that reads one stretch of one array.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    /// Window offset.
+    offset: u64,
+    cs: u8,
+    /// Array offset.
+    phys: u64,
+    len: u64,
+}
+
+/// A core slot with no requester in it.
+const NO_CORE: u64 = u64::MAX;
+
+/// One accessor's copy of the arrays ([`Shared::arrays`]), alone on its
+/// cache lines: three locks side by side would share one line, and two
+/// cores taking "their own" lock would bounce it between them all the same.
+#[repr(align(128))]
+struct Lane(Mutex<[Option<Arc<RamStore>>; 2]>);
 
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -130,18 +216,45 @@ impl Shared {
         }
     }
 
-    fn invalid_table(chip: Chip) -> Vec<u32> {
-        let v = match chip {
+    fn invalid_entry(chip: Chip) -> u32 {
+        match chip {
             Chip::Esp32 => ESP32_INVALID,
             Chip::Esp32S3 => S3_INVALID,
-        };
-        alloc::vec![v; Self::entries(chip)]
+        }
     }
 
-    /// The array at chip select `cs`, found the first time it is wanted.
-    fn array(&self, cs: u8) -> Option<Arc<RamStore>> {
-        if let Some(store) = self.arrays.lock()[cs as usize].clone() {
-            return Some(store);
+    fn invalid_table(chip: Chip) -> Vec<AtomicU32> {
+        let v = Self::invalid_entry(chip);
+        (0..Self::entries(chip))
+            .map(|_| AtomicU32::new(v))
+            .collect()
+    }
+
+    /// Every entry back to invalid.
+    fn invalidate(&self) {
+        let v = Self::invalid_entry(self.chip);
+        for e in &self.mmu {
+            e.store(v, Ordering::Relaxed);
+        }
+    }
+
+    /// MMU entry `n`.
+    fn entry(&self, n: usize) -> Option<u32> {
+        self.mmu.get(n).map(|e| e.load(Ordering::Relaxed))
+    }
+
+    /// `f` of the array at chip select `cs`, found the first time `who`
+    /// wants it ([`Shared::arrays`]), or `None` with no array there.
+    ///
+    /// Lent rather than cloned: an `Arc` clone is a write to the count the
+    /// other core's clone writes too.
+    fn with_array<T>(&self, who: usize, cs: u8, f: impl FnOnce(&RamStore) -> T) -> Option<T> {
+        let mine = &self.arrays[who].0;
+        {
+            let arrays = mine.lock();
+            if let Some(store) = arrays[cs as usize].as_deref() {
+                return Some(f(store));
+            }
         }
         // The fabric's lock ranks above this one: ask with nothing held.
         let store = self
@@ -149,19 +262,233 @@ impl Shared {
             .slave(ChipSelect(cs))
             .and_then(|s| s.memory())
             .map(|m| m.store)?;
-        self.arrays.lock()[cs as usize] = Some(Arc::clone(&store));
-        Some(store)
+        let out = f(&store);
+        mine.lock()[cs as usize] = Some(store);
+        Some(out)
     }
 
-    /// Which core an access belongs to: 1 for the APP CPU, else 0.
+    /// Who an access belongs to: 0 for the PRO CPU, 1 for the APP CPU, 2
+    /// for anything else. Only the APP CPU's mappings differ, so the
+    /// mapping a caller translates through is `min(who, 1)` with 2 going to
+    /// 0 — what [`Shared::mappings`] says.
     fn core(&self, attrs: MemAttrs) -> usize {
-        let cores = self.cores.lock();
-        usize::from(cores[1] == Some(attrs.requester) && cores[0] != Some(attrs.requester))
+        let id = u64::from(attrs.requester.0);
+        let pro = self.cores[0].load(Ordering::Relaxed);
+        let app = self.cores[1].load(Ordering::Relaxed);
+        if id == pro {
+            0
+        } else if id == app {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// The set of mappings accessor `who` translates through: 1 for the APP
+    /// CPU, 0 for everybody else.
+    fn mappings(who: usize) -> usize {
+        usize::from(who == 1)
+    }
+
+    /// Set the PRO and APP CPUs' requesters.
+    fn set_cores(&self, ids: [Option<RequesterId>; 2]) {
+        for (slot, id) in self.cores.iter().zip(ids) {
+            slot.store(id.map_or(NO_CORE, |r| u64::from(r.0)), Ordering::Relaxed);
+        }
+    }
+
+    /// The window index of every window entry `idx` of the table maps.
+    fn windows_of(&self, idx: usize) -> &'static [usize] {
+        match self.chip {
+            // One table serves both buses.
+            Chip::Esp32S3 => &[0, 1],
+            Chip::Esp32 => {
+                let psram = |first: usize| (first..first + 128).contains(&idx);
+                if psram(1152) || psram(3200) {
+                    &[2]
+                } else {
+                    match idx % 2048 {
+                        0..64 => &[0],
+                        64..256 => &[1],
+                        _ => &[],
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stop publishing anything through window `w`: before an entry it
+    /// published from changes.
+    fn withdraw(&self, w: usize) {
+        if let Some(fast) = self.fast.get(w) {
+            fast.through.publish(Vec::new());
+        }
+    }
+
+    /// Bring window `w`'s direct path into line with the table. With no
+    /// lock of this device held, and nothing of the space the window is in
+    /// taken: the space behind is the window's own, and it is taken only if
+    /// it is free.
+    fn refresh(&self, w: usize) {
+        let Some(fast) = self.fast.get(w) else {
+            return;
+        };
+        fast.dirty.store(true, Ordering::Release);
+        if fast.busy.swap(true, Ordering::Acquire) {
+            // The rebuild under way sees `dirty` and goes round again.
+            return;
+        }
+        loop {
+            fast.dirty.store(false, Ordering::Release);
+            self.rebuild(fast);
+            fast.busy.store(false, Ordering::Release);
+            if !fast.dirty.load(Ordering::Acquire) || fast.busy.swap(true, Ordering::Acquire) {
+                break;
+            }
+        }
+    }
+
+    /// Every window's [`Shared::refresh`].
+    fn refresh_all(&self) {
+        for w in 0..self.fast.len() {
+            self.withdraw(w);
+            self.refresh(w);
+        }
+    }
+
+    /// The array at chip select `cs` as a region to alias, found the first
+    /// time it is wanted. A container, so that an alias of it is a fixed
+    /// window rather than one that could slide without a retopology.
+    fn container(&self, cs: u8) -> Option<RegionRef> {
+        if let Some(found) = self.containers.lock()[cs as usize].clone() {
+            return Some(found);
+        }
+        // The fabric's lock ranks above this one: ask with nothing held.
+        let store = self
+            .bus
+            .slave(ChipSelect(cs))
+            .and_then(|s| s.memory())
+            .map(|m| m.store)?;
+        let found: RegionRef = Arc::new(Region::container(
+            "esp32-cache.array",
+            store.len(),
+            alloc::vec![Mapping::new(
+                Arc::new(Region::ram("esp32-cache.store", store)),
+                0,
+            )],
+        ));
+        self.containers.lock()[cs as usize] = Some(Arc::clone(&found));
+        Some(found)
+    }
+
+    /// Where window `fast` reads one array straight through, by the table
+    /// as it stands: every page the PRO and APP CPUs map alike, onto an
+    /// array that holds the whole page, joined where they are contiguous.
+    fn runs(&self, fast: &Fast) -> Vec<Run> {
+        let mut out: Vec<Run> = Vec::new();
+        let mut o = 0;
+        while o < fast.len {
+            let vaddr = fast.base + o;
+            let seg = self.page_left(fast.win, vaddr).min(fast.len - o);
+            let pro = self.translate(fast.win, vaddr, 0);
+            let alike = match self.chip {
+                Chip::Esp32 => pro == self.translate(fast.win, vaddr, 1),
+                Chip::Esp32S3 => true,
+            };
+            if let (Some((cs, phys)), true) = (pro, alike)
+                && self
+                    .with_array(2, cs, |store| phys.saturating_add(seg) <= store.len())
+                    .unwrap_or(false)
+            {
+                match out.last_mut() {
+                    Some(run)
+                        if run.cs == cs
+                            && run.offset + run.len == o
+                            && run.phys + run.len == phys =>
+                    {
+                        run.len += seg;
+                    }
+                    _ => out.push(Run {
+                        offset: o,
+                        cs,
+                        phys,
+                        len: seg,
+                    }),
+                }
+            }
+            o += seg;
+        }
+        out
+    }
+
+    /// Map in `fast`'s space what [`Shared::runs`] finds, and publish it.
+    fn rebuild(&self, fast: &Fast) {
+        let runs = self.runs(fast);
+        let mut wanting = false;
+        let mut targets: [Option<RegionRef>; 2] = [None, None];
+        for cs in 0..2u8 {
+            if runs.iter().any(|r| r.cs == cs) {
+                targets[cs as usize] = self.container(cs);
+                wanting |= targets[cs as usize].is_none();
+            }
+        }
+        let old = core::mem::take(&mut *fast.ids.lock());
+        let Some(mut topo) = fast.down.try_topology() else {
+            // Somebody is reading the space behind: publish nothing, which
+            // is always right, and try again at the next access.
+            *fast.ids.lock() = old;
+            fast.wanting.store(true, Ordering::Relaxed);
+            return;
+        };
+        for id in old {
+            // The only error is "not a mapping of this space", and every id
+            // came from this space.
+            let _ = topo.unmap(id);
+        }
+        let mut ids = Vec::with_capacity(runs.len());
+        let mut clear = Vec::with_capacity(runs.len());
+        for run in runs {
+            let Some(target) = targets[run.cs as usize].as_ref() else {
+                continue;
+            };
+            let Ok(span) = Region::alias("esp32-cache.page", Arc::clone(target), run.phys, run.len)
+            else {
+                continue;
+            };
+            // A page of PSRAM takes a store as the window would; a page of
+            // flash faults one, which only the window can do.
+            let perms = if run.cs == 0 {
+                Perms::READ.union(Perms::EXEC)
+            } else {
+                Perms::RWX
+            };
+            let Ok(id) = topo.map_with(Mapping::new(Arc::new(span), run.offset).with_perms(perms))
+            else {
+                continue;
+            };
+            ids.push(id);
+            clear.push(Clear::new(run.offset, run.len, perms));
+        }
+        drop(topo);
+        *fast.ids.lock() = ids;
+        fast.wanting.store(wanting, Ordering::Relaxed);
+        if !fast.dirty.load(Ordering::Acquire) {
+            fast.through.publish(clear);
+        }
+    }
+
+    /// How many bytes from `vaddr` lie on its page, in `win`.
+    fn page_left(&self, win: Win, vaddr: u64) -> u64 {
+        let size: u64 = match (self.chip, win) {
+            (Chip::Esp32, Win::Psram) => 0x8000,
+            _ => 0x1_0000,
+        };
+        size - (vaddr & (size - 1))
     }
 
     /// Translate one byte's virtual address: `(chip select, physical)`.
     fn translate(&self, win: Win, vaddr: u64, core: usize) -> Option<(u8, u64)> {
-        let mmu = self.mmu.lock();
+        let mmu = &self.mmu;
         match (self.chip, win) {
             (Chip::Esp32, Win::Flash(_)) => {
                 let (first, base) = if vaddr >= 0x4080_0000 {
@@ -174,20 +501,20 @@ impl Shared {
                     (0, ESP32_DROM)
                 };
                 let idx = core * 2048 + first + ((vaddr - base) >> 16) as usize;
-                let e = *mmu.get(idx)?;
+                let e = mmu.get(idx)?.load(Ordering::Relaxed);
                 (e & ESP32_INVALID == 0)
                     .then(|| (0, (u64::from(e & 0xff) << 16) | (vaddr & 0xffff)))
             }
             (Chip::Esp32, Win::Psram) => {
                 let first = if core == 1 { 3200 } else { 1152 };
                 let idx = first + ((vaddr - ESP32_PSRAM) >> 15) as usize;
-                let e = *mmu.get(idx)?;
+                let e = mmu.get(idx)?.load(Ordering::Relaxed);
                 (e & ESP32_INVALID == 0)
                     .then(|| (1, (u64::from(e & 0xff) << 15) | (vaddr & 0x7fff)))
             }
             (Chip::Esp32S3, _) => {
                 let idx = ((vaddr & 0x1ff_ffff) >> 16) as usize;
-                let e = *mmu.get(idx)?;
+                let e = mmu.get(idx)?.load(Ordering::Relaxed);
                 if e & S3_INVALID != 0 {
                     return None;
                 }
@@ -206,26 +533,48 @@ impl Shared {
         write: Option<&[u8]>,
         attrs: MemAttrs,
     ) -> MemResult {
-        let core = self.core(attrs);
+        let who = self.core(attrs);
+        let core = Self::mappings(who);
+        // The whole access at once when it stays on one page and inside the
+        // array, which is every fetch and every aligned load: one
+        // translation, one array, one copy. Anything else goes byte by byte,
+        // as every access used to, so that an access straddling two pages,
+        // or running off the end of an array part-way, does exactly what it
+        // always did.
+        let first = base + offset;
+        if buf.len() as u64 <= self.page_left(win, first)
+            && let Some((cs, phys)) = self.translate(win, first, core)
+            && let Some(Some(done)) = self.with_array(who, cs, |store| {
+                (phys.saturating_add(buf.len() as u64) <= store.len()).then(|| match write {
+                    Some(_) if cs == 0 => Err(BusError::BadAccess),
+                    Some(src) => store.write_at(phys, src),
+                    None => store.read_at(phys, buf),
+                })
+            })
+        {
+            return done;
+        }
         for i in 0..buf.len() {
             let vaddr = base + offset + i as u64;
             let (cs, phys) = self
                 .translate(win, vaddr, core)
                 .ok_or(BusError::Unassigned)?;
-            let store = self.array(cs).ok_or(BusError::Unassigned)?;
-            if phys >= store.len() {
-                return Err(BusError::Unassigned);
-            }
-            match write {
-                Some(src) => {
-                    if cs == 0 {
-                        // Flash through the cache is read-only.
-                        return Err(BusError::BadAccess);
-                    }
-                    store.write_at(phys, &src[i..=i])?;
+            self.with_array(who, cs, |store| {
+                if phys >= store.len() {
+                    return Err(BusError::Unassigned);
                 }
-                None => store.read_at(phys, &mut buf[i..=i])?,
-            }
+                match write {
+                    Some(src) => {
+                        if cs == 0 {
+                            // Flash through the cache is read-only.
+                            return Err(BusError::BadAccess);
+                        }
+                        store.write_at(phys, &src[i..=i])
+                    }
+                    None => store.read_at(phys, &mut buf[i..=i]),
+                }
+            })
+            .ok_or(BusError::Unassigned)??;
         }
         Ok(())
     }
@@ -236,6 +585,18 @@ struct View {
     shared: Arc<Shared>,
     win: Win,
     base: u64,
+    /// Which of [`Shared::fast`] is this window's.
+    fast: usize,
+}
+
+impl View {
+    /// A rebuild that wanted something it could not have is tried again.
+    #[inline]
+    fn retry(&self) {
+        if self.shared.fast[self.fast].wanting.load(Ordering::Relaxed) {
+            self.shared.refresh(self.fast);
+        }
+    }
 }
 
 impl fmt::Debug for View {
@@ -246,11 +607,13 @@ impl fmt::Debug for View {
 
 impl MemOps for View {
     fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        self.retry();
         self.shared
             .access(self.win, self.base, offset, dst, None, attrs)
     }
 
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        self.retry();
         let mut scratch = alloc::vec![0u8; src.len()];
         self.shared
             .access(self.win, self.base, offset, &mut scratch, Some(src), attrs)
@@ -258,6 +621,13 @@ impl MemOps for View {
 
     fn constraints(&self) -> AccessConstraints {
         AccessConstraints::ANY
+    }
+
+    /// The window forwards, at the same offset, to the space behind it
+    /// wherever it publishes a page clear — the module documentation's
+    /// "direct path".
+    fn transparency(&self) -> Option<Arc<Transparency>> {
+        Some(Arc::clone(&self.shared.fast[self.fast].through))
     }
 
     fn steady_read(&self, _offset: u64, _len: u64) -> bool {
@@ -285,11 +655,9 @@ impl MemOps for Table {
         if dst.len() != 4 || !offset.is_multiple_of(4) {
             return Err(BusError::BadAccess);
         }
-        let v = *self
+        let v = self
             .0
-            .mmu
-            .lock()
-            .get((offset / 4) as usize)
+            .entry((offset / 4) as usize)
             .ok_or(BusError::Unassigned)?;
         dst.copy_from_slice(&v.to_le_bytes());
         Ok(())
@@ -304,16 +672,31 @@ impl MemOps for Table {
             Chip::Esp32 => 0x1ff,
             Chip::Esp32S3 => 0xffff,
         };
-        let mut mmu = self.0.mmu.lock();
-        let slot = mmu
-            .get_mut((offset / 4) as usize)
-            .ok_or(BusError::Unassigned)?;
-        *slot = v & mask;
-        Ok(())
+        let idx = (offset / 4) as usize;
+        self.0.set(idx, v & mask)
     }
 
     fn constraints(&self) -> AccessConstraints {
         AccessConstraints::IO
+    }
+}
+
+impl Shared {
+    /// Store MMU entry `idx`, keeping the windows' direct paths true to it.
+    fn set(&self, idx: usize, value: u32) -> MemResult {
+        let slot = self.mmu.get(idx).ok_or(BusError::Unassigned)?;
+        if slot.load(Ordering::Relaxed) == value {
+            return Ok(());
+        }
+        let windows = self.windows_of(idx);
+        for &w in windows {
+            self.withdraw(w);
+        }
+        slot.store(value, Ordering::Relaxed);
+        for &w in windows {
+            self.refresh(w);
+        }
+        Ok(())
     }
 }
 
@@ -336,45 +719,67 @@ impl Cache {
     /// `processors` (machine-file paths, PRO first).
     #[must_use]
     pub fn with_bus(chip: Chip, bus: Arc<SpiBus>, processors: Vec<String>) -> Cache {
-        let shared = Arc::new(Shared {
-            chip,
-            bus,
-            mmu: Mutex::with_rank(LockRank::DEVICE, Shared::invalid_table(chip)),
-            arrays: Mutex::new([None, None]),
-            cores: Mutex::new([None, None]),
-            processors,
-        });
-        let view =
-            |win: Win, base: u64, len: u64, name: &'static str| -> (&'static str, RegionRef) {
-                (
-                    name,
-                    Arc::new(Region::io(
-                        name,
-                        len,
-                        Arc::new(View {
-                            shared: Arc::clone(&shared),
-                            win,
-                            base,
-                        }) as Arc<dyn MemOps>,
-                    )),
-                )
-            };
-        let mut regions = match chip {
+        // The windows, in the order `Shared::windows_of` numbers them.
+        let windows: Vec<(Win, u64, u64, &'static str)> = match chip {
             Chip::Esp32 => alloc::vec![
-                view(Win::Flash(ESP32_DROM), ESP32_DROM, 0x40_0000, "drom"),
-                view(
+                (Win::Flash(ESP32_DROM), ESP32_DROM, 0x40_0000, "drom"),
+                (
                     Win::Flash(ESP32_IROM),
                     ESP32_IROM,
                     ESP32_IROM_END - ESP32_IROM,
                     "irom"
                 ),
-                view(Win::Psram, ESP32_PSRAM, 0x40_0000, "psram"),
+                (Win::Psram, ESP32_PSRAM, 0x40_0000, "psram"),
             ],
             Chip::Esp32S3 => alloc::vec![
-                view(Win::Flash(S3_IBUS), S3_IBUS, 0x200_0000, "ibus"),
-                view(Win::Flash(S3_DBUS), S3_DBUS, 0x200_0000, "dbus"),
+                (Win::Flash(S3_IBUS), S3_IBUS, 0x200_0000, "ibus"),
+                (Win::Flash(S3_DBUS), S3_DBUS, 0x200_0000, "dbus"),
             ],
         };
+        let fast = windows
+            .iter()
+            .map(|&(win, base, len, name)| {
+                let down = Arc::new(AddressSpace::new(alloc::format!("esp32-cache.{name}"), 32));
+                let through = Arc::new(Transparency::new());
+                through.attach(&down);
+                Fast {
+                    win,
+                    base,
+                    len,
+                    through,
+                    down,
+                    ids: Mutex::new(Vec::new()),
+                    busy: AtomicBool::new(false),
+                    dirty: AtomicBool::new(false),
+                    wanting: AtomicBool::new(false),
+                }
+            })
+            .collect();
+        let shared = Arc::new(Shared {
+            chip,
+            bus,
+            mmu: Shared::invalid_table(chip),
+            arrays: core::array::from_fn(|_| Lane(Mutex::new([None, None]))),
+            cores: [AtomicU64::new(NO_CORE), AtomicU64::new(NO_CORE)],
+            processors,
+            fast,
+            containers: Mutex::new([None, None]),
+        });
+        let mut regions: Vec<(&'static str, RegionRef)> = windows
+            .iter()
+            .enumerate()
+            .map(|(fast, &(win, base, len, name))| {
+                let view = View {
+                    shared: Arc::clone(&shared),
+                    win,
+                    base,
+                    fast,
+                };
+                let region: RegionRef =
+                    Arc::new(Region::io(name, len, Arc::new(view) as Arc<dyn MemOps>));
+                (name, region)
+            })
+            .collect();
         let table_len = 4 * Shared::entries(chip) as u64;
         regions.push((
             "mmu",
@@ -429,19 +834,17 @@ impl Cache {
     /// MMU entry `n`.
     #[must_use]
     pub fn entry(&self, n: usize) -> Option<u32> {
-        self.shared.mmu.lock().get(n).copied()
+        self.shared.entry(n)
     }
 
     /// Set MMU entry `n`, as a bootloader does.
     pub fn set_entry(&self, n: usize, value: u32) {
-        if let Some(slot) = self.shared.mmu.lock().get_mut(n) {
-            *slot = value;
-        }
+        let _ = self.shared.set(n, value);
     }
 
     /// Tell the cache which requesters are the PRO and APP CPUs.
     pub fn set_cores(&self, pro: Option<RequesterId>, app: Option<RequesterId>) {
-        *self.shared.cores.lock() = [pro, app];
+        self.shared.set_cores([pro, app]);
     }
 }
 
@@ -492,7 +895,11 @@ impl Device for Cache {
 
     fn reset(&self, kind: ResetKind) {
         if kind.is_power_on() {
-            *self.shared.mmu.lock() = Shared::invalid_table(self.shared.chip);
+            for w in 0..self.shared.fast.len() {
+                self.shared.withdraw(w);
+            }
+            self.shared.invalidate();
+            self.shared.refresh_all();
         }
     }
 
@@ -504,18 +911,26 @@ impl Device for Cache {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
-        for v in self.shared.mmu.lock().iter() {
-            w.write_u32(*v)?;
+        for v in &self.shared.mmu {
+            w.write_u32(v.load(Ordering::Relaxed))?;
         }
         Ok(())
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
-        let mut table = Shared::invalid_table(self.shared.chip);
-        for v in &mut table {
-            *v = r.read_u32()?;
+        // Read whole before any of it is applied, so a short chunk leaves
+        // the table as it was.
+        let mut table = Vec::with_capacity(self.shared.mmu.len());
+        for _ in 0..self.shared.mmu.len() {
+            table.push(r.read_u32()?);
         }
-        *self.shared.mmu.lock() = table;
+        for w in 0..self.shared.fast.len() {
+            self.shared.withdraw(w);
+        }
+        for (slot, v) in self.shared.mmu.iter().zip(table) {
+            slot.store(v, Ordering::Relaxed);
+        }
+        self.shared.refresh_all();
         Ok(())
     }
 }
@@ -526,7 +941,7 @@ impl Instance for Cache {
         for (i, path) in self.shared.processors.iter().enumerate() {
             ids[i] = Some(ctx.peer(path)?.requester());
         }
-        *self.shared.cores.lock() = ids;
+        self.shared.set_cores(ids);
         Ok(())
     }
 }

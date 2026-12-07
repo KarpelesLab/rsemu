@@ -150,7 +150,7 @@ use crate::core::exec::{Exit, ExitMask, ExitingCore, Run};
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
 use crate::core::sched::{Budget, Consumed};
-use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
+use crate::core::space::{AccessCache, AddressSpace, MemAttrs, RequesterId};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Ordering};
 use crate::core::value::Width;
@@ -886,7 +886,17 @@ impl Lines {
 struct Session {
     state: State,
     space: Option<Arc<AddressSpace>>,
+    /// The core's path to the space's plain memory ([`AccessCache`]).
+    /// Derived state, emptied whenever the space is replaced.
+    cache: AccessCache,
+    /// The scheduler's cursor, once attached: what a sleep in a dispatched
+    /// round is paced through ([`crate::core::sched::Peers`]).
+    cursor: Option<crate::core::sched::TickCursor>,
 }
+
+/// How often, in instructions, a core with peers says where it has got to
+/// ([`crate::core::sched::TickCursor::progress`]).
+const PROGRESS_EVERY: u32 = 64;
 
 /// One Xtensa processor.
 ///
@@ -936,6 +946,8 @@ impl Cpu {
                 Session {
                     state: State::new(&cfg),
                     space: None,
+                    cache: AccessCache::new(),
+                    cursor: None,
                 },
             ),
             exits: AtomicU32::new(ExitMask::NONE.bits()),
@@ -975,7 +987,9 @@ impl Cpu {
 
     /// Give the processor the address space it executes from.
     pub fn attach_space(&self, space: Arc<AddressSpace>) {
-        self.session.lock().space = Some(space);
+        let mut session = self.session.lock();
+        session.space = Some(space);
+        session.cache.clear();
     }
 
     /// The address space this processor executes from, if one is attached.
@@ -1017,6 +1031,10 @@ impl Cpu {
 
     /// Keep the scheduler's cursor and, if this core is coupled, couple it.
     pub fn attach_cursor(&self, cursor: &crate::core::sched::TickCursor) {
+        self.session.lock().cursor = Some(cursor.clone());
+        // A sleep in a dispatched round keeps no further ahead than the other
+        // core awake (`Cpu::advance`, `core::sched::Peers`).
+        cursor.pace_against_peers();
         let slice = self.interleave.load(Ordering::Relaxed);
         if slice != 0 {
             // Weak, because the cursor is kept by the inputs it lets go of.
@@ -1208,7 +1226,12 @@ impl Cpu {
     fn with_exec<T>(&self, f: impl FnOnce(&mut Exec<'_>) -> T) -> T {
         let cfg = self.effective_config();
         let mut session = self.session.lock();
-        let Session { state, space } = &mut *session;
+        let Session {
+            state,
+            space,
+            cache,
+            ..
+        } = &mut *session;
         let scratch;
         let space = match space.as_deref() {
             Some(s) => s,
@@ -1217,7 +1240,7 @@ impl Cpu {
                 &scratch
             }
         };
-        let mut ex = Exec::new(state, space, &cfg, &self.lines, ExitMask::NONE);
+        let mut ex = Exec::new(state, space, cache, &cfg, &self.lines, ExitMask::NONE);
         f(&mut ex)
     }
 
@@ -1228,13 +1251,19 @@ impl Cpu {
 
     /// Execute one instruction, reporting an [`Exit`] if it produced one.
     pub fn step_to_exit(&self) -> (u64, Option<Exit>) {
-        let (n, exit) = self.advance(1, true);
+        let (n, exit) = self.advance(1, true, None);
         (n, exit)
     }
 
     /// Execute until about `allowance` cycles are spent, an exit is
     /// produced, or (with `single`) one step is done.
-    fn advance(&self, allowance: u64, single: bool) -> (u64, Option<Exit>) {
+    ///
+    /// `pace` is a scheduler budget's: where in its domain the core stands
+    /// as the allowance begins, for a core with peers in a dispatched round
+    /// ([`crate::core::sched::Peers`]). With peers a sleep keeps no further
+    /// ahead than the slowest one awake, and waits for it, rather than
+    /// stepping over the rest of the allowance at once.
+    fn advance(&self, allowance: u64, single: bool, pace: Option<u64>) -> (u64, Option<Exit>) {
         let cfg = self.effective_config();
         let exits = self.exit_mask();
         let native = self.native.get();
@@ -1249,16 +1278,45 @@ impl Cpu {
             // Parked: time passes, nothing inside the processor moves.
             return (if single { 0 } else { allowance }, None);
         }
-        let Session { state, space } = &mut *session;
+        let Session {
+            state,
+            space,
+            cache,
+            cursor,
+        } = &mut *session;
         let Some(space) = space.as_deref() else {
             return (0, None);
         };
+        // Peers only inside a scheduler budget of a dispatched round.
+        let paced = pace.and_then(|base| {
+            let cursor = cursor.as_ref()?;
+            Some((cursor.peers()?, cursor, base))
+        });
         let mut ex =
-            Exec::new(state, space, &cfg, &self.lines, exits).with_native(native.as_deref());
+            Exec::new(state, space, cache, &cfg, &self.lines, exits).with_native(native.as_deref());
         let mut used = 0u64;
+        let mut steps = 0u32;
         loop {
             if !single && ex.idle() {
-                used += ex.sleep(allowance.saturating_sub(used));
+                let room = allowance.saturating_sub(used);
+                match &paced {
+                    Some((peers, cursor, base)) if !cursor.exit_requested() => {
+                        let from = base.wrapping_add(used);
+                        let want = ex.sleep_room(room);
+                        let (to, ends) =
+                            peers.sleep(cursor, from, from.saturating_add(want), || !ex.idle());
+                        let n = to.saturating_sub(from);
+                        if n > 0 {
+                            used += ex.sleep(n);
+                        }
+                        if ends {
+                            // The round closes where a peer stopped, and
+                            // this core with it.
+                            break;
+                        }
+                    }
+                    _ => used += ex.sleep(room),
+                }
                 if used >= allowance {
                     break;
                 }
@@ -1271,13 +1329,30 @@ impl Cpu {
             if single || used >= allowance {
                 break;
             }
+            if let Some((_, cursor, base)) = &paced {
+                steps = steps.wrapping_add(1);
+                if steps.is_multiple_of(PROGRESS_EVERY) {
+                    cursor.progress(base.wrapping_add(used));
+                    // A peer returned short of where this allowance ends: it
+                    // stopped at an event and the round closes there, so
+                    // this core stops too (`core::sched::Peers::gone_bound`).
+                    let end = base.wrapping_add(allowance);
+                    if paced
+                        .as_ref()
+                        .and_then(|(peers, _, _)| peers.gone_bound())
+                        .is_some_and(|gone| gone < end)
+                    {
+                        break;
+                    }
+                }
+            }
         }
         (used, None)
     }
 
     /// Execute until at least `budget` cycles have been charged.
     pub fn run(&self, budget: u64) -> u64 {
-        self.advance(budget, false).0
+        self.advance(budget, false, None).0
     }
 
     /// Run a scheduler budget, reporting exactly what was consumed — never
@@ -1290,7 +1365,15 @@ impl Cpu {
             return ticks;
         }
         let allowance = ticks - owed;
-        let (used, _) = self.advance(allowance, false);
+        // Where the allowance begins in the core's domain: where the call
+        // began, plus the debt the budget has just paid.
+        let base = self
+            .session
+            .lock()
+            .cursor
+            .as_ref()
+            .map(|c| c.anchor().wrapping_add(owed));
+        let (used, _) = self.advance(allowance, false, base);
         if used >= allowance {
             self.session.lock().state.debt = used - allowance;
             ticks
@@ -1308,7 +1391,13 @@ impl Cpu {
             return Run::completed(Consumed::new(ticks));
         }
         let allowance = ticks - owed;
-        let (used, exit) = self.advance(allowance, false);
+        let base = self
+            .session
+            .lock()
+            .cursor
+            .as_ref()
+            .map(|c| c.anchor().wrapping_add(owed));
+        let (used, exit) = self.advance(allowance, false, base);
         if let Some(exit) = exit {
             let total = owed + used;
             self.session.lock().state.debt = total.saturating_sub(ticks);
