@@ -1,7 +1,7 @@
 # Splitting `rsemu` into per-family crates: design
 
-Status: Phase A under way — A1–A7 and A9–A11 have landed; §10 to §13 record
-what executing them changed in this design.
+Status: Phase A under way — A1–A11 have landed; §10 to §14 record what
+executing them changed in this design.
 Inputs: `deps.txt` (the original scan), plus three scans made for this design,
 all in the same scratchpad: `deps2.py` / `deps2.txt` classify every
 `crate::X::Y` reference as **code / test / doc**; `where.txt` lists the files
@@ -1229,3 +1229,114 @@ tests now pass `host::gdb::arch::all()` (umbrella) to `MachineTarget::new`;
 they already built their board through the full catalog, so A12 rewrites
 them either way. What remains is A8's `host → dev-*` adapters and A12's test
 edges.
+
+---
+
+## 14. Corrections from executing A8 (2026-12-08)
+
+### 14.1 Where the adapters landed
+
+§2.3 named `dev/<family>/scanout.rs`; `scanout` was taken (`dev::lcd::scanout`
+is the RGB engine), so every adapter is named for its seam:
+
+| old | now |
+|---|---|
+| `host/display/nes.rs`, `palette.rs` | `dev/ppu/display.rs`, `dev/ppu/palette.rs` |
+| `host/display/{gb,sms,snes,amiga,mac,pc,rcar,bcm2835}.rs` | `dev/<family>/display.rs` |
+| `host/display/lcd.rs` | `dev/lcd/display.rs` |
+| `host/display/panel.rs` | `dev/lcd/panel_display.rs` |
+| `host/audio/nes.rs` | `dev/apu/audio.rs` |
+| `host/audio/{gb,sms,snes,amiga,mac}.rs` | `dev/<family>/audio.rs` |
+| `host/input/{amiga,mac,navi}.rs` | `dev/<family>/input.rs` |
+| `host/input/touch.rs` | `dev/periph/touch.rs` |
+| `host/input/keypad.rs` | `dev/periph/keys.rs` |
+| `host/input/tsc.rs` | `dev/stm32/tsc/keys.rs` |
+
+`names_for` (host key → button names), which the STM32 TSC sink shares with
+the keypad, went with the keypad into dev-periph: stm32 may depend on periph,
+and host may not be depended on by a device family. The shared test files
+were split: the NES and Game Boy halves of `host/display/tests.rs` and the
+NES half of `host/audio/tests.rs` moved with their adapters; the seam tests
+stayed.
+
+The old paths are re-exports in `host/{display,audio,input}/compat.rs`, which
+the crate map assigns to the umbrella (the §11.2 pattern), so
+`host::display::nes::capture::install` and the rest still work. One path
+narrowed: `host::display::palette` was compiled in every build and now
+exists only with `dev-nes`, the feature of the module it lives in.
+
+### 14.2 The hook types, as built
+
+All three are `#[non_exhaustive]` with a `name` that is the idempotence key,
+like `PadHook`; `Catalog::add_{display,audio,input}_hook` and
+`Hooks::{display,audio,input}()` hold them.
+
+* `DisplayHook { name, rank, install, take }`. §2.3's sketch had no `rank`,
+  but a board can carry two display devices and the binary had an explicit
+  precedence (a video chip, then an `lcd.scanout` engine, then a smart
+  panel, then a BCM2835's framebuffer — a Pi with a display HAT shows the
+  HAT). That precedence is the rank (`VIDEO`, `ENGINE`, `PANEL`,
+  `FRAMEBUFFER`), and the table is kept sorted by it, ties in registration
+  order. `host::display::{install_hooks, take_scanout}` are the loops.
+* Panels: one hook per panel *family*, as §2.3 said, sharing the one capture
+  table: the display family's (its own controllers), `stm32::ltdc`'s and
+  `rp2::dvi`'s, through `panel_display::capture::install_classes`. The
+  compatibility `host::display::panel::capture::{install, classes}` still
+  cover every panel class in the build.
+* `AudioHook { name, install, take }`, where `install` takes an
+  `AudioRequest { listening, span }`. The sketch had no request, but what an
+  interception does depended on the frontend: the binary sized the NES ring
+  for the whole run and switched the other chips' recording on only under
+  `--record-audio`; the browser sized it to `DEFAULT_SAMPLE_BUFFER` and
+  always recorded. That knowledge is now the chip's own hook, and the
+  frontends only say what they are doing (`idle()`, `for_run(span)`,
+  `listening()`). No rank: no machine has two sound chips a host would mix.
+* `InputHook { name, rank, install, open }` for the sinks that are not the
+  seam's own (the `keyboard` port's `KeyboardSink` and the pads, which have
+  `PadHook`). `install` is a no-op unless built `.with_install(f)` — only the
+  USB mouse, the BU21023 and the navi's buttons intercept a constructor. The
+  rank (`HID`, `PERIPHERAL`, `TOUCH`, `BUTTONS`) keeps the order the binary
+  opened its sinks in. `host::input::{install_hooks, open_sinks}` are the
+  loops.
+
+### 14.3 The frontends
+
+* The binary's `install_capture`, `take_scanout`, `take_audio` and
+  `input_sinks` iterate the hooks of one `Catalog`, composed once per
+  process (`shipped()`, a `OnceLock`) — which also answers §12.4's
+  per-call rebuild for the binary's registry, build options, board lookup
+  and generated firmware. The pads go through `take_pad` and a
+  `PadPortSink`. gdb (`host::gdb::arch::all()`) and trace
+  (`host::trace::install`) still use the umbrella's lists from A9/A10, not
+  the catalog's tables; switching trace would reorder its header notes
+  (§13.2).
+* vnc and window take a `Box<dyn Scanout>` and sinks from the binary and
+  needed no change: they never named an adapter.
+* The wasm shim keeps its catalog in a `Global` slot of its own (composed on
+  first use, not under the state lock) and loops over the display and audio
+  hooks. Observable: a browser build now shows every display family the
+  build has (it knew the NES, PC, `lcd.scanout`, Game Boy and Master System)
+  and plays every sound chip (it knew the NES, Game Boy, Master System and
+  Amiga). Input is unchanged there (it drives pads and the keyboard only).
+* The `catalog::` free functions still compose per call; their remaining
+  callers are tests and the compatibility surface. Caching them would need a
+  `no_std` once-cell in core, for a cost only a caller in a loop pays.
+
+### 14.4 The catalog's order (§12.4)
+
+`catalog::ORDER` is the pre-split declaration order of the boards, and
+`compose()` arranges its boards by it with `Catalog::order_machines`
+(listed names first, the rest in composition order). `rsemu machines`, the
+browser's picker and the C ABI's indices are back in the old order. A new
+board appends its name; one that does not is listed after the rest,
+deterministically. A test checks the listing follows `ORDER`, and that every
+name in it is a board of the full build.
+
+### 14.5 The boundary report after A8
+
+`python3 -I scripts/crate-boundaries.py --summary`: **0 code and 88 test
+references over 22 crate pairs** (from 163 code over 47 pairs before A8 and
+A9–A11; A8 alone removed the 115 `host → dev-*` references). No code edge
+leaves the target DAG; every remaining reference is a test edge for A12 —
+the moved adapters' tests that build through the full catalog now count as
+`dev-{gb,nes,pc,…} → umbrella` instead of `host → umbrella`.
