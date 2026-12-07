@@ -1,6 +1,6 @@
 # Splitting `rsemu` into per-family crates: design
 
-Status: Phase A under way — A1–A11 have landed; §10 to §14 record what
+Status: Phase A under way — A1–A13 have landed; §10 to §15 record what
 executing them changed in this design.
 Inputs: `deps.txt` (the original scan), plus three scans made for this design,
 all in the same scratchpad: `deps2.py` / `deps2.txt` classify every
@@ -1340,3 +1340,98 @@ A9–A11; A8 alone removed the 115 `host → dev-*` references). No code edge
 leaves the target DAG; every remaining reference is a test edge for A12 —
 the moved adapters' tests that build through the full catalog now count as
 `dev-{gb,nes,pc,…} → umbrella` instead of `host → umbrella`.
+
+---
+
+## 15. Corrections from executing A12–A13 (2026-12-08)
+
+### 15.1 The test edges (A12)
+
+`scripts/crate-boundaries.py` reports **0 test references** (from 88). The
+`#[test]` count over `src/`, `tests/` and `benches/` is 14108 before and
+after; `cargo test --all-features --lib` runs 12445, all passing.
+
+Moved to the family that owns the device:
+
+| tests | from | to | how |
+|---|---|---|---|
+| the RP2350's RCP and DCP on two M33 cores (8) | `cpu/arm/v7m/v8mtests.rs` | `dev/rp2/coproc_tests.rs` | with a copy of the part of the v8-M harness they use (a RAM, a vector table, `with_sys` pokes: all `pub` API) |
+| the firewall-fenced lift/interpreter lockstep cases (5) | `cpu/arm/v7m/liftdiff/tests.rs` | `dev/stm32/firewall/liftdiff.rs` | the harness no longer names the firewall: a `Case` takes any `liftdiff::Fence` (a bus filter put in the core's path, observed through `Fenced`), and the STM32 side implements it for `st.firewall` |
+| the real-`pc.lapic` half of the local-controller tests (12) | `cpu/x86/tests/local_apic.rs` | `dev/pc/apic/cpu_tests.rs` | on the core's protected-mode harness, now `cpu::x86::testkit` (§15.2) |
+| GM65 behind an STM32 USART (1), `st.i2c-v2` behind `i2c.bridge` (1), the QSPI PSRAM behind an OCTOSPI (9) | `dev/{gm65,i2c_bridge,psram}/tests.rs` | `dev/stm32/{usart/gm65_tests,i2c_v2/bridge_tests,octospi/psram_tests}.rs` | with local copies of the small rig and of the part's opcodes (datasheet facts), rather than exporting periph's or storage's test helpers |
+| two NES-PPU refusals, two watchdog-requested resets | `machine/tests.rs` | `dev/ppu/tests.rs`, `dev/watchdog/tests.rs` | §2.5 missed them: they named no device by path, only by class name through the full catalog |
+
+§2.5 said the firewall half goes to `rsemu-dev-stm32/tests`, the
+integration-test directory. It cannot: it is the lockstep harness's cases,
+and the harness is the core's unit-test code. The same holds for the x86
+harness. Both are now `#[doc(hidden)] pub` under `test-support` (§15.2), so
+Phase B gives the family a dev-dependency on the CPU crate with that
+feature. The RP2 cases needed only a dozen lines of harness, so those were
+copied instead.
+
+Rewritten in place to compose only what they need: the platform's
+`dev/{riscv,arm}` board tests (a local `mod catalog` in the shape of the old
+free functions, over `dev::platform::register`), the Apple 1 and Ben Eater
+boards, the Game Boy and SMS conformance runners, the RP2 QMI boards (RP2
+plus storage) and register sweep, the STM32 DMA board, the 65C816 board, and
+the host frontends' tests: monitor (Apple and PC composed once, and the gdb
+maps taken from that catalog instead of `host::gdb::arch::all()`), trace,
+vnc (an empty `Catalog` has the RAM it needs), and the PC, NES and Game Boy
+display and audio adapters' tests, which A8 had meanwhile moved to their
+families (`dev/pc/display`, `dev/{ppu,gb}/display`, `dev/{apu,gb}/audio`;
+§14.5 counted them as `dev-* → umbrella`). The Game Boy audio board names the
+SM83 and no `machine-*` feature brings it, so that test composes the core's
+family as well. The thirteen `default_migrations()` callers use their
+component's own `migrations` table, which is what each tested.
+
+* The pcbios tests read `machines/pc-at{,-smp}.machine` with `include_str!`
+  rather than through `dev::pc` (§10.2's second option), so they no longer
+  need `dev-pc`. After the split the two files are test fixtures of
+  `rsemu-fw-pcbios`; the tests there are what notice them drifting from the
+  board.
+* `X86::intc_notice()` is a new `#[doc(hidden)]` accessor: one moved test
+  counted the notice's references through a private field.
+* A few moved tests are gated more loosely than before, never more tightly:
+  the PPU refusals drop `dev-nes` (their module has it), the pcbios tests
+  drop `dev-pc` and `machine-pc-at-smp`.
+* `tests/` was not touched. Its files that belong to one family (§1.3) still
+  compose the full catalog; that is allowed (they are the umbrella's until
+  Phase B moves them) and rewriting them is part of each extraction.
+
+### 15.2 Cross-crate internals (A13)
+
+`crate-boundaries.py --visibility` lists every reference from one crate to
+an item of another that is declared narrower than `pub`, code or test (a
+dev-dependency sees only `pub` too). It reads declarations: the modules on
+the path and the item it ends in; a field or a method is still the
+compiler's to find at extraction. It reports **0**. What it found, and what
+was done:
+
+* A new feature, **`test-support`**, documented in `Cargo.toml` and listed
+  in `core::build::FEATURES` (not in `full`). Under it, and under `cfg(test)`
+  as before: `core::trace::{counting_exceptions, CountingExceptions}`
+  (`#[doc(hidden)] pub`, as §4 planned); `cpu::x86::testkit`, the
+  protected-mode harness (`Pc`, `pc386`, `at`, `rights`, `descriptor`,
+  `gate`), moved out of the core's `tests.rs`; and
+  `cpu::arm::v7m::liftdiff`, the lockstep harness, its items `pub` (its
+  `Rng` stays `pub(crate)`). A family's `[dev-dependencies]` entry turns it
+  on after the split.
+* `dev::dw_apb_i2c` is `#[doc(hidden)] pub mod`, and **every** item in it
+  is `pub`, not just §4's `Config` and `Engine`: both chips call `Engine`'s
+  methods and fill `Config`'s fields, `rp.i2c` implements the `Lines`
+  trait, and its tests name the register offsets.
+* `host::trace::HOOKS` (the host-object key `install_hooks` files under) is
+  `#[doc(hidden)] pub`: `host/trace/compat.rs` is the umbrella's, and its
+  test reads the key.
+* A trap for the rest of Phase B: a module that becomes `pub` gets its docs
+  checked by `cargo doc -D warnings`, and an outer `///` comment on its `mod`
+  declaration made the intra-doc links in its inner `//!` docs fail to
+  resolve. The declaration's comment is a plain `//` now.
+
+### 15.3 The boundary report after A13
+
+`python3 -I scripts/crate-boundaries.py --summary`: **0 code and 0 test
+references over 0 crate pairs** (from 0 code and 88 test after A8, §14.5),
+and `--visibility` finds no reference to an item narrower than `pub`. The
+`#[test]` count is 14108 before and after (A8 added four). A14 can flip the
+check to `--strict`, and run `--visibility --strict` beside it.
