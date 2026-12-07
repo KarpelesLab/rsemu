@@ -1689,6 +1689,77 @@ fn a_wired_target_stretches_scl_until_its_guest_clears_addr() {
 }
 
 #[test]
+fn a_wired_slave_transmitter_loads_txdr_after_addr_and_the_master_reads_it() {
+    // Issue #193. B's firmware is polled and serves §39.4.9's slave
+    // transmitter in order: `ADDR` first (cleared through `ADDRCF`), then
+    // `TXDR` each time `TXIS` asks. Nothing is preloaded, so `TXDR` is empty
+    // when the address is acknowledged and the clock is stretched; the byte
+    // must be taken when B lets go of SCL, not on the edge that began the
+    // stretch, or every byte reads `0xFF` and `OVR` is set.
+    const REPLY: [u8; 6] = *b"1.3.3\0";
+    let mut two = TwoBlocks::new();
+
+    // The command: one byte written, then a STOP.
+    poke(
+        &two.ra,
+        CR2,
+        sadd(TARGET_ADDRESS) | nb(1) | CR2_AUTOEND | CR2_START,
+    );
+    let mut seen = [0u32; 2];
+    assert_eq!(two.run_until_a_stops(&mut seen, &[0x76]), alloc::vec![0x76]);
+    poke(&two.ra, ICR, ISR_STOPF);
+    poke(&two.rb, ICR, ISR_STOPF);
+
+    // The reply: A reads it back.
+    let n = u8::try_from(REPLY.len()).unwrap();
+    poke(
+        &two.ra,
+        CR2,
+        sadd(TARGET_ADDRESS) | CR2_RD_WRN | nb(n) | CR2_AUTOEND | CR2_START,
+    );
+    let mut served = 0;
+    let mut got = Vec::new();
+    let mut done = false;
+    let mut stretched = false;
+    for _ in 0..40_000 {
+        // B's firmware looks at its block every 23 ticks, slower than the bus,
+        // so the `ADDR` and `TXIS` stretches are real ones.
+        let isr_b = peek_with(&two.rb, ISR, MemAttrs::DEBUG);
+        stretched |= two.b.wires().scl().driving() == Level::Low;
+        if two.now.is_multiple_of(23) && isr_b & ISR_ADDR != 0 {
+            assert_ne!(isr_b & ISR_DIR, 0, "the master reads");
+            poke(&two.rb, ICR, ISR_ADDR);
+            continue;
+        }
+        if two.now.is_multiple_of(23) && isr_b & ISR_TXIS != 0 && served < REPLY.len() {
+            poke(&two.rb, TXDR, u32::from(REPLY[served]));
+            served += 1;
+            continue;
+        }
+        let isr_a = peek_with(&two.ra, ISR, MemAttrs::DEBUG);
+        if isr_a & ISR_RXNE != 0 {
+            got.push(peek(&two.ra, RXDR) as u8);
+            continue;
+        }
+        if isr_a & ISR_STOPF != 0 {
+            done = true;
+            break;
+        }
+        two.step();
+    }
+    assert!(done, "the read never finished");
+    assert!(stretched, "the target did hold the clock for its firmware");
+    assert_eq!(got, REPLY.to_vec(), "the bytes the target loaded, not 0xFF");
+    let isr_b = peek_with(&two.rb, ISR, MemAttrs::DEBUG);
+    assert_eq!(
+        isr_b & ISR_OVR,
+        0,
+        "no underrun: every byte was loaded in time"
+    );
+    assert_ne!(isr_b & ISR_NACKF, 0, "the master NACKed the last byte");
+}
+
+#[test]
 fn two_controllers_starting_together_arbitrate_and_the_loser_raises_arlo() {
     // §3.1.8 and §39.4.10 at the register level, and the reason the wired link
     // exists at all: A addresses 0x42, B addresses 0x50. `0x42 << 1` is
@@ -1876,6 +1947,79 @@ fn a_v2_block_addresses_a_v1_block_over_one_pair_of_wires() {
         0,
         "and the v1 block saw the STOP"
     );
+}
+
+#[cfg(feature = "dev-stm32-i2c")]
+#[test]
+fn a_v2_block_reads_a_v1_slave_transmitter_that_fills_dr_after_addr() {
+    // Issue #193 on the other ST slave: v1's slave transmitter also stretches
+    // after `ADDR` and while `TxE` waits for `DR` (RM0090 §25.3.2, EV1 and
+    // EV3), so the byte must be taken when it lets go of SCL, not before.
+    use crate::dev::stm32::i2c::Stm32I2c;
+
+    const V1_CR1_RUN: u32 = (1 << 0) | (1 << 10);
+    const V1_OAR1: u64 = 0x08;
+    const V1_DR: u64 = 0x10;
+    const V1_SR1: u64 = 0x14;
+    const V1_SR2: u64 = 0x18;
+    const V1_CCR: u64 = 0x1c;
+    const V1_SR1_ADDR: u32 = 1 << 1;
+    const V1_SR1_TXE: u32 = 1 << 7;
+    const V1_SR1_OVR: u32 = 1 << 11;
+    const REPLY: [u8; 4] = [0x89, 0xab, 0xcd, 0xef];
+
+    let v2 = Stm32I2cV2::with_bus(Link::Wired, None).expect("a wired v2 block");
+    let v1 = Stm32I2c::with_bus(Link::Wired, None).expect("a wired v1 block");
+    wire_nets(&[Arc::clone(v2.wires()), Arc::clone(v1.wires())]);
+    let r2 = regs(&v2);
+    let r1 = v1.region("").expect("the v1 block maps its registers");
+    poke(&r2, TIMINGR, TIMINGR_USED);
+    poke(&r2, CR1, CR1_PE);
+    poke(&r1, V1_CCR, 4);
+    poke(&r1, V1_OAR1, u32::from(TARGET_ADDRESS) << 1);
+    poke(&r1, CR1, V1_CR1_RUN);
+
+    let n = u8::try_from(REPLY.len()).unwrap();
+    poke(
+        &r2,
+        CR2,
+        sadd(TARGET_ADDRESS) | CR2_RD_WRN | nb(n) | CR2_AUTOEND | CR2_START,
+    );
+    let mut now = 0u64;
+    let mut served = 0usize;
+    let mut got = Vec::new();
+    let mut done = false;
+    for _ in 0..40_000 {
+        // The v1 firmware, polled every 23 ticks.
+        if now.is_multiple_of(23) {
+            let sr1 = peek_with(&r1, V1_SR1, MemAttrs::DEBUG);
+            if sr1 & V1_SR1_ADDR != 0 {
+                peek(&r1, V1_SR1);
+                peek(&r1, V1_SR2);
+                continue;
+            }
+            if sr1 & V1_SR1_TXE != 0 && served < REPLY.len() {
+                poke(&r1, V1_DR, u32::from(REPLY[served]));
+                served += 1;
+                continue;
+            }
+        }
+        let isr = peek_with(&r2, ISR, MemAttrs::DEBUG);
+        if isr & ISR_RXNE != 0 {
+            got.push(peek(&r2, RXDR) as u8);
+            continue;
+        }
+        if isr & ISR_STOPF != 0 {
+            done = true;
+            break;
+        }
+        now += 1;
+        v2.advance_to(now);
+        v1.advance_to(now);
+    }
+    assert!(done, "the read never finished");
+    assert_eq!(got, REPLY.to_vec(), "the bytes the v1 firmware loaded");
+    assert_eq!(peek_with(&r1, V1_SR1, MemAttrs::DEBUG) & V1_SR1_OVR, 0);
 }
 
 #[test]

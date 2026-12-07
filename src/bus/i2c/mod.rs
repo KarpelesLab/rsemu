@@ -972,6 +972,14 @@ impl I2cBus {
     /// a bridge that forwards a wired master ([`BRIDGE_RANK`]). Like
     /// [`I2cSlave::read`] it advances nothing; [`read_ack`](I2cBus::read_ack)
     /// does. With nothing addressed it is `0xff`, the pull-up.
+    ///
+    /// **Ask [`stretching`](I2cBus::stretching) first, and wait it out.** A
+    /// target that stretches at the start of a byte it transmits does so
+    /// because it does not have the byte yet (§3.1.9), so a read taken during
+    /// the stretch is a read of an empty register. The transactional
+    /// controllers do this by stalling each half period on the answer; a
+    /// bridge from a wired master gets it from the wire engine, which loads
+    /// its shift register only once the stretch is released.
     pub fn read_byte(&self) -> u8 {
         // Two transmitters is a short, not a wiring style; the general call is
         // write-only, so this can only be a machine bug and `conflicts` has

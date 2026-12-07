@@ -43,7 +43,7 @@
 //! | --- | --- |
 //! | START, address | [`I2cBus::start`] — its answer is the ACK on the ninth clock |
 //! | a byte written | [`I2cBus::write`] |
-//! | a byte read | [`I2cBus::read_byte`] on the falling edge that starts it, [`I2cBus::read_ack`] on the ninth clock |
+//! | a byte read | [`I2cBus::read_byte`] on the falling edge that starts it — or, if the bus is stretching there, when the stretch ends — and [`I2cBus::read_ack`] on the ninth clock |
 //! | STOP | [`I2cBus::stop`] |
 //!
 //! An address nobody acknowledges ends the bus's transaction at once: the
@@ -61,6 +61,11 @@
 //! stops, then lets go. A stretch is therefore seen up to one poll late,
 //! which is the resolution the board picks with the bridge's clock; between
 //! stretches the bridge has no events at all.
+//!
+//! A stretch at the start of a byte the host reads is the slave saying it
+//! does not have that byte yet (an `st.i2c-v2` slave transmitter holds SCL
+//! until software has cleared `ADDR` and filled `TXDR`), so the byte is
+//! fetched from the bus when the stretch ends, not when it begins.
 //!
 //! # Where it is not the part
 //!

@@ -1079,6 +1079,127 @@ fn a_target_half_stretches_as_a_level_on_scl_not_as_a_flag() {
     );
 }
 
+/// Tick `master` until its operation finishes.
+fn finish(master: &MasterWires) -> MasterEvent {
+    for _ in 0..256 {
+        match master.tick() {
+            MasterEvent::Working | MasterEvent::Stretched => {}
+            other => return other,
+        }
+    }
+    panic!("the operation never finished");
+}
+
+#[test]
+fn a_transmitter_that_stretches_is_asked_for_its_byte_when_it_lets_go() {
+    // Issue #193. §3.1.9: a target stretches *because* it is not ready — a
+    // slave transmitter holds SCL low until it has the byte, and the first bit
+    // goes on SDA when it lets go. Asking for the byte on the falling edge that
+    // began the stretch reads a register nobody has filled yet.
+    let slave = Recorder::new(Address::Seven(0x65), &[]);
+    let harness = Harness::new(1, &[Arc::clone(&slave) as Arc<dyn I2cSlave>]);
+    let relaxed = crate::core::sync::Ordering::Relaxed;
+    assert_eq!(harness.run(MasterOp::Start).0, MasterEvent::Started);
+
+    // ST's `ADDR`: the device stretches once it has taken a read address.
+    slave.stretch.store(true, relaxed);
+    let byte = Address::Seven(0x65).first_byte(Direction::Read);
+    assert_eq!(
+        harness.run(MasterOp::Write(byte)).0,
+        MasterEvent::Wrote(Ack::Ack)
+    );
+    assert_eq!(harness.slaves[0].scl().driving(), Level::Low);
+    assert_eq!(
+        slave.take_log(),
+        vec![Call::Address(Address::Seven(0x65), Direction::Read)],
+        "nothing is read while the target is still stretching"
+    );
+
+    // The master starts its read and stalls on the held clock.
+    assert!(harness.master().submit(MasterOp::Read(Ack::Ack)));
+    for _ in 0..8 {
+        harness.master().tick();
+    }
+    assert!(slave.take_log().is_empty(), "still nothing read");
+
+    // Software loads the byte and lets go.
+    slave.replies.lock().extend_from_slice(&[0x31, 0x2e]);
+    slave.stretch.store(false, relaxed);
+    harness.slaves[0].refresh_stretch();
+    assert_eq!(
+        finish(harness.master()),
+        MasterEvent::Read(0x31),
+        "the byte loaded during the stretch"
+    );
+
+    // Between bytes the same again: the ninth clock asks for the next byte, the
+    // device stretches for it, and it is taken when the device lets go.
+    slave.stretch.store(true, relaxed);
+    assert!(harness.master().submit(MasterOp::Read(Ack::Nack)));
+    for _ in 0..8 {
+        harness.master().tick();
+    }
+    slave.stretch.store(false, relaxed);
+    harness.slaves[0].refresh_stretch();
+    assert_eq!(finish(harness.master()), MasterEvent::Read(0x2e));
+    assert_eq!(harness.run(MasterOp::Stop).0, MasterEvent::Stopped);
+
+    // One `read` per byte, each after its stretch: never an `0xff` first.
+    let log = slave.take_log();
+    assert_eq!(
+        log.iter().filter(|c| matches!(c, Call::Read(_))).count(),
+        2,
+        "{log:?}"
+    );
+    assert!(!log.contains(&Call::Read(0xff)), "{log:?}");
+}
+
+#[test]
+fn a_target_half_that_stretches_is_asked_for_its_byte_when_it_lets_go() {
+    // The same order through a controller's own target face (`ControllerWires`),
+    // which runs the identical slot machine on a shared pin pair.
+    let face = Recorder::new(Address::Seven(0x65), &[]);
+    let bus = TwoWay::new(&[None, Some(Arc::clone(&face))]);
+    let relaxed = crate::core::sync::Ordering::Relaxed;
+    assert_eq!(bus.run(0, MasterOp::Start), MasterEvent::Started);
+    face.stretch.store(true, relaxed);
+    assert_eq!(
+        bus.run(
+            0,
+            MasterOp::Write(Address::Seven(0x65).first_byte(Direction::Read))
+        ),
+        MasterEvent::Wrote(Ack::Ack)
+    );
+    assert!(bus.parts[0].submit(MasterOp::Read(Ack::Nack)));
+    for _ in 0..8 {
+        bus.parts[0].tick();
+    }
+    face.replies.lock().push(0x76);
+    face.stretch.store(false, relaxed);
+    bus.parts[1].refresh_stretch();
+    let mut event = None;
+    for _ in 0..64 {
+        match bus.parts[0].tick() {
+            MasterEvent::Working | MasterEvent::Stretched => {}
+            other => {
+                event = Some(other);
+                break;
+            }
+        }
+    }
+    assert_eq!(event, Some(MasterEvent::Read(0x76)));
+    assert_eq!(bus.run(0, MasterOp::Stop), MasterEvent::Stopped);
+    assert_eq!(
+        face.take_log(),
+        vec![
+            Call::Address(Address::Seven(0x65), Direction::Read),
+            Call::Read(0x76),
+            Call::ReadAck(Ack::Nack),
+            Call::Stop,
+        ]
+    );
+}
+
 #[test]
 fn the_loser_of_an_arbitration_answers_the_winner_that_addressed_it() {
     // §3.1.8 plus §39.4.10, which only a shared pin pair can express: B tries

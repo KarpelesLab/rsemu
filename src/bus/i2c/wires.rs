@@ -840,12 +840,17 @@ impl SlaveWires {
     /// A slave that stretches releases SCL on **its own** timeline, so its
     /// device calls this from `advance_to` once the internal work is done
     /// (§3.1.9). A part with no SCL driver never needs it.
+    ///
+    /// Releasing a stretch held at the start of a byte the slave transmits is
+    /// also where that byte is read from the device and its first bit put on
+    /// SDA: a target stretches there because it does not have the byte yet.
     pub fn refresh_stretch(&self) {
-        if let Some((line, level)) = self
-            .lines
-            .drive(half::ONE, Emit::Scl(stretch_level(&*self.slave)))
-        {
-            self.heard(line, level);
+        let holding = !self.lines.wants(half::ONE).0;
+        // Decided under the bit lock, driven outside it.
+        for emit in self.core.release(&*self.slave, holding) {
+            if let Some((line, level)) = self.lines.drive(half::ONE, emit) {
+                self.heard(line, level);
+            }
         }
     }
 
@@ -869,15 +874,6 @@ impl SlaveWires {
         self.lines.sda.restore(state.sda_out);
         self.lines
             .set_wants(half::ONE, (state.scl_out.0, state.sda_out.0));
-    }
-}
-
-/// The level a target's SCL driver should be at (§3.1.9).
-fn stretch_level(slave: &dyn I2cSlave) -> Level {
-    if slave.stretching() {
-        Level::Low
-    } else {
-        Level::High
     }
 }
 
@@ -1125,16 +1121,64 @@ impl SlaveCore {
             bits.was_addressed = true;
         }
 
-        // A transmitter has to present the first bit on this same falling edge.
-        if bits.phase == Phase::Tx {
+        // Byte-level clock stretching: hold SCL down if the device says it
+        // needs time before the next byte (§3.1.9). The stretch is asked for
+        // **before** a transmitter is asked for its byte, because a target
+        // stretches precisely when it does not have that byte yet: ST's slave
+        // transmitter holds SCL "until ADDRCF is set", then while `TXIS` waits
+        // for `TXDR` (RM0490/RM0432, I²C slave transmitter). Taking the byte
+        // first would read an empty register — the underrun a `NOSTRETCH`
+        // part reports — and the stretch that follows would be too late to
+        // help. So the byte is loaded, and its first bit driven, when the
+        // stretch is released ([`SlaveCore::release`]).
+        if slave.stretching() {
+            out.push(Emit::Scl(Level::Low));
+        } else if bits.phase == Phase::Tx {
+            // A transmitter has to present the first bit on this same falling
+            // edge.
             bits.shift = slave.read();
             out.push(Emit::Sda(tx_bit(bits.shift, 0)));
         }
-        // Byte-level clock stretching: hold SCL down if the device says it
-        // needs time before the next byte (§3.1.9).
+        out
+    }
+
+    /// What the target half should drive SCL to now that its device has been
+    /// asked again whether it is stretching, given whether it is `holding` the
+    /// line at the moment.
+    ///
+    /// Letting go of a stretch that [`end_slot`](SlaveCore::end_slot) began
+    /// at the start of a byte we transmit is where that byte is taken: the
+    /// first bit must be on SDA before SCL rises (§3.1.3, "the data line can
+    /// only change when the clock signal on the SCL line is LOW"), so the SDA
+    /// emit comes first and the release second. The state that says a load is
+    /// owed is the slot position itself — transmitting, no bit clocked yet,
+    /// and our clock held — so a snapshot taken during the stretch needs no
+    /// field of its own. Re-reading after a stretch that began *after* a byte
+    /// was loaded is harmless: [`I2cSlave::read`] advances nothing.
+    fn release(&self, slave: &dyn I2cSlave, holding: bool) -> Vec<Emit> {
+        let mut bits = self.bits.lock();
         if slave.stretching() {
-            out.push(Emit::Scl(Level::Low));
+            // A target stretches by *keeping* SCL low once the controller has
+            // pulled it there — §3.1.9, "hold the SCL line LOW after reception
+            // and acknowledgment of a byte" — never by pulling it down in the
+            // middle of a high period. Doing that would cut the controller's
+            // clock pulse in two, and the release would hand this engine a
+            // rising edge the controller never made: one bit too many, and
+            // every byte after it shifted. A stretch that becomes due while
+            // SCL is high starts at the next falling edge instead, which
+            // [`end_slot`](SlaveCore::end_slot) asks for.
+            return if bits.scl.is_low() {
+                alloc::vec![Emit::Scl(Level::Low)]
+            } else {
+                Vec::new()
+            };
         }
+        let mut out = Vec::with_capacity(2);
+        if holding && bits.phase == Phase::Tx && bits.count == 0 {
+            bits.shift = slave.read();
+            out.push(Emit::Sda(tx_bit(bits.shift, 0)));
+        }
+        out.push(Emit::Scl(Level::High));
         out
     }
 
@@ -2133,11 +2177,17 @@ impl ControllerWires {
     ///
     /// Does nothing when no face is attached, so a controller that never
     /// answers an address pays one atomic load for it.
+    ///
+    /// As [`SlaveWires::refresh_stretch`], releasing a stretch held at the
+    /// start of a byte the face transmits is where that byte is taken.
     pub fn refresh_stretch(&self) {
         let Some(face) = self.face() else {
             return;
         };
-        self.drive(half::TARGET, Emit::Scl(stretch_level(&*face)));
+        let holding = !self.lines.wants(half::TARGET).0;
+        for emit in self.target.release(&*face, holding) {
+            self.drive(half::TARGET, emit);
+        }
     }
 
     /// Advance the controller half one SCL half period.
