@@ -202,6 +202,7 @@ fn fixture_with(phy_speed: Speed, device_speed: Speed) -> Fixture {
             phy_ticks: 1,
             max_speed: phy_speed,
             cid: 0x1234,
+            ulpi: false,
         },
     );
 
@@ -1202,6 +1203,7 @@ fn dma_fixture() -> DmaFixture {
             phy_ticks: 1,
             max_speed: Speed::High,
             cid: 0,
+            ulpi: false,
         },
         ROOT_PORT,
         Variant::Bcm2835,

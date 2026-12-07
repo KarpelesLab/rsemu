@@ -509,8 +509,9 @@ const USBCFG_RESET_VALUE_BCM2835: u32 = 0x0000_1400;
 /// value, so it reads one and keeps it.
 const USBCFG_H7_FIXED: u32 = 1 << 4;
 /// What software may set on [`Variant::H7`]: the F4's set plus `PHYLPC` (15)
-/// and the ULPI controls at 25:17 (`ULPIFSLS` … `ULPIIPD`), stored — no ULPI
-/// PHY is modelled (§57.14.4).
+/// and the ULPI controls at 25:17 (`ULPIFSLS` … `ULPIIPD`), stored and not
+/// acted on: the ULPI PHY behind them is only present or absent
+/// ([`Params::ulpi`]), with V<sub>BUS</sub> on the cable (§57.14.4).
 const USBCFG_WRITABLE_H7: u32 = USBCFG_WRITABLE | (1 << 15) | (0x1ff << 17);
 /// `SRPCAP`, bit 8.
 const USBCFG_SRPCAP: u32 = 1 << 8;
@@ -768,6 +769,17 @@ pub struct Params {
     pub max_speed: Speed,
     /// What the vendor's user-ID register reads. ST calls it `CID`.
     pub cid: u32,
+    /// Whether an external ULPI PHY is fitted to this core's ULPI port, with
+    /// a cable carrying V<sub>BUS</sub> on its far side.
+    ///
+    /// Acted on by [`Variant::H7`] only, where `GUSBCFG.PHYSEL` is the
+    /// guest's: with it clear the core talks to the ULPI PHY, and this says
+    /// whether anything is there. On an H743/H747 only OTG1 (`0x4004_0000`)
+    /// brings a ULPI port out to pins (RM0433 §57; OTG2 is wired to its
+    /// embedded full-speed PHY alone), so only OTG1 may set it. Every
+    /// other variant either has a single PHY or does not sense V<sub>BUS</sub>
+    /// at all, and ignores it.
+    pub ulpi: bool,
 }
 
 impl Default for Params {
@@ -779,6 +791,7 @@ impl Default for Params {
             phy_ticks: 1,
             max_speed: Speed::Full,
             cid: 0,
+            ulpi: false,
         }
     }
 }
@@ -888,6 +901,24 @@ pub enum Variant {
     ///   the HS core selects its embedded full-speed PHY by setting it.
     ///   `PHYLPC` and the ULPI controls (25:17) store; reserved bit 4 reads
     ///   one.
+    /// * **`PHYSEL` clear selects the external ULPI PHY, and then `GCCFG`
+    ///   does not gate the device.** §57.14.4: "Bit 6 PHYSEL: … 0: USB 2.0
+    ///   high-speed ULPI PHY; 1: USB 1.1 full-speed serial transceiver", and
+    ///   §57.14.15: "Bit 16 PWRDWN: Power down control of FS PHY". With the
+    ///   ULPI PHY in the path, `PWRDWN` powers a transceiver that is not, and
+    ///   V<sub>BUS</sub> is sensed by the ULPI PHY (whose controls are
+    ///   `GUSBCFG.ULPIEVBUSD`/`ULPIEVBUSI`), not by `GCCFG.VBDEN`'s
+    ///   comparators. So with `PHYSEL` clear the device half is powered and
+    ///   sees a B-session exactly when the board fits a ULPI PHY
+    ///   ([`Params::ulpi`], the `ulpi` property) — with the cable and its
+    ///   V<sub>BUS</sub> assumed, as for the comparators above — and is
+    ///   detached on a core with nothing on its ULPI port. The
+    ///   `GOTGCTL.BVALOEN` override still wins: it overrides "Bvalid received
+    ///   from the PHY", whichever PHY that is. The ULPI PHY's speed is
+    ///   capped by `speed` like the embedded one's, so on a full-speed
+    ///   fabric `DSTS.ENUMSPD` reads full speed (`11`), and the ULPI
+    ///   interface clock (`RCC_AHB1ENR.USB1OTGHSULPIEN`) is not modelled:
+    ///   only the bus clock gates the core.
     /// * **`GAHBCFG.DMAEN` stores** (§57.14.3), with `HBSTLEN`, and the
     ///   **device half acts on it**: with it set an endpoint's data moves
     ///   through `DIEPDMAx`/`DOEPDMAx` (§57.14.58, §57.14.64) and the bus
@@ -1660,12 +1691,21 @@ impl Dwc2 {
     ///
     /// Always, on [`Variant::F4`], where `GCCFG` is storage. On
     /// [`Variant::L4`] it is `GCCFG.PWRDWN`: "When reset, the PHY is kept in
-    /// power-down" (RM0351 §47.15.15).
+    /// power-down" (RM0351 §47.15.15). On [`Variant::H7`] with the ULPI PHY
+    /// selected it is whether one is fitted, `PWRDWN` being the embedded FS
+    /// PHY's (RM0433 §57.14.15).
     fn phy_powered(&self, state: &State) -> bool {
         match self.variant {
             Variant::F4 | Variant::Bcm2835 | Variant::Esp32s3 => true,
+            Variant::H7 if self.ulpi_selected(state) => self.params.ulpi,
             Variant::L4 | Variant::H7 | Variant::U5 => state.gccfg & CCFG_L4_PWRDWN != 0,
         }
+    }
+
+    /// Whether `GUSBCFG.PHYSEL` routes an [`Variant::H7`] core to its ULPI
+    /// port rather than to the embedded full-speed PHY (RM0433 §57.14.4).
+    fn ulpi_selected(&self, state: &State) -> bool {
+        self.variant == Variant::H7 && state.gusbcfg & USBCFG_PHYSEL == 0
     }
 
     /// Whether the core sees a valid B-session, which is what lets the device
@@ -1674,13 +1714,19 @@ impl Dwc2 {
     /// Always, on [`Variant::F4`]: that model has no V<sub>BUS</sub> and never
     /// had. On [`Variant::L4`] it is the override when `BVALOEN` is set, and
     /// otherwise whether the comparators are enabled at all — see the variant
-    /// for the quotations and for what is assumed about the cable.
+    /// for the quotations and for what is assumed about the cable. On
+    /// [`Variant::H7`] with `PHYSEL` clear the comparators are out of the
+    /// path and the fitted ULPI PHY, if any, sees the cable's V<sub>BUS</sub>.
     fn b_session_valid(&self, state: &State) -> bool {
         match self.variant {
             Variant::F4 | Variant::Bcm2835 | Variant::Esp32s3 => true,
             Variant::L4 | Variant::H7 | Variant::U5 => {
                 if state.gotgctl & OTGCTL_BVALOEN != 0 {
                     state.gotgctl & OTGCTL_BVALOVAL != 0
+                } else if self.ulpi_selected(state) {
+                    // The ULPI PHY senses V<sub>BUS</sub>, and the cable is
+                    // assumed — if there is a PHY to sense it.
+                    self.params.ulpi
                 } else {
                     state.gccfg & CCFG_L4_VBDEN != 0
                         || state.gusbcfg & (USBCFG_SRPCAP | USBCFG_HNPCAP) != 0
@@ -2724,7 +2770,8 @@ impl Dwc2 {
                     state.gintsts |= GINT_CIDSCHG;
                     after = After::Port;
                 } else {
-                    // `SRPCAP`/`HNPCAP` switch an L4's comparators on.
+                    // `SRPCAP`/`HNPCAP` switch an L4's comparators on, and
+                    // `PHYSEL` picks an H7's PHY.
                     after = self.after_session_write();
                 }
             }
@@ -3230,6 +3277,9 @@ impl Dwc2Controller {
     ///   and `0x0000_3000`.
     /// * `variant` — whose instance of the core: `"f4"` (default), `"l4"`,
     ///   `"h7"` or `"u5"`. See [`Variant`].
+    /// * `ulpi` — whether a ULPI PHY is fitted to the core's ULPI port, with
+    ///   V<sub>BUS</sub> on the cable. Defaults to false. Acted on by `h7`
+    ///   only; see [`Params::ulpi`].
     ///
     /// # Errors
     ///
@@ -3280,6 +3330,7 @@ impl Dwc2Controller {
             )?
             .to_string();
         let cid = r.or_range("cid", cid, 0..=u64::from(u32::MAX))?;
+        let ulpi = r.or("ulpi", false)?;
         r.finish()?;
 
         let max_speed = match speed.as_str() {
@@ -3309,6 +3360,7 @@ impl Dwc2Controller {
                 phy_ticks: phyclock,
                 max_speed,
                 cid: cid as u32,
+                ulpi,
             },
             port as u8,
             variant,
@@ -3613,6 +3665,13 @@ static DWC2_PROPERTIES: &[PropertySpec] = &[
         summary: "what the vendor's user-ID register reads (default 0)",
     },
     PropertySpec {
+        name: "ulpi",
+        kind: ValueKind::Bool,
+        required: false,
+        summary: "a ULPI PHY is fitted to the core's ULPI port, VBUS on its cable \
+                  (default false; acted on by `h7` with `GUSBCFG.PHYSEL` clear)",
+    },
+    PropertySpec {
         name: "variant",
         kind: ValueKind::Str,
         required: false,
@@ -3696,6 +3755,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("phyclock", ValueKind::Uint).range(1, u64::from(u32::MAX)))
         .prop(PropSchema::new("speed", ValueKind::Str).values(&["full", "high"]))
         .prop(PropSchema::new("cid", ValueKind::Uint).range(0, u64::from(u32::MAX)))
+        .prop(PropSchema::new("ulpi", ValueKind::Bool))
         .prop(
             PropSchema::new("variant", ValueKind::Str)
                 .values(&["f4", "l4", "h7", "u5", "bcm2835", "esp32s3"]),

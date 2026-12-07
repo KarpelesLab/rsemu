@@ -16,7 +16,8 @@
 //!   sixteen bits, after the HAL's regulator, calibration and enable
 //!   sequence (§25.4);
 //! * both OTG cores read `CID` = 0x2300 and complete a core soft reset
-//!   (§57.14.5, §57.14.16);
+//!   (§57.14.5, §57.14.16), and OTG1 comes onto its bus in device mode with
+//!   the ULPI PHY selected (§57.14.4) while OTG2, with no ULPI port, does not;
 //! * a snapshot taken with the EXTI state round-trips to an identical hash;
 //! * the M7 executes double-precision arithmetic — `vadd.f64`, `vsqrt.f64` —
 //!   rather than taking a UsageFault, as the H7's FPv5-DP-D16 unit does.
@@ -368,6 +369,46 @@ fn both_otg_cores_identify_and_soft_reset() {
             assert_eq!(grstctl & 1, 0, "{board} {otg:#x}: CSRST cleared");
             assert_ne!(grstctl & (1 << 31), 0, "{board} {otg:#x}: AHBIDL");
         }
+    }
+}
+
+/// The register state a device-mode driver on OTG1's external ULPI PHY
+/// leaves (issue #199): `GUSBCFG.PHYSEL` clear and nothing in `GCCFG` — the
+/// embedded FS PHY's `PWRDWN` and V<sub>BUS</sub> comparators are not in the
+/// path (RM0433 §57.14.4, §57.14.15). OTG1 attaches on the board's ULPI PHY;
+/// OTG2, which has no ULPI port, does not.
+#[test]
+fn otg1_attaches_on_its_ulpi_phy_and_otg2_has_none() {
+    use rsemu::bus::usb::{Speed, buses};
+    for board in boards() {
+        let mut options = catalog::build_options().expect("the catalog agrees with itself");
+        options.realize.media.insert("firmware", IDLE.to_vec());
+        let usb1 = buses::open(&options.realize.hosts, "usb1", 1).expect("OTG1's bus");
+        let usb2 = buses::open(&options.realize.hosts, "usb2", 1).expect("OTG2's bus");
+        let registry = catalog::registry().expect("a registry");
+        let mut m = rsemu::machine::build(board, &source(board, ""), &registry, &options)
+            .unwrap_or_else(|e| panic!("{board} does not realize: {e}"));
+        run_us(&mut m, 10);
+        // USB1OTGHSEN | USB1OTGHSULPIEN, and OTG2's clock for the contrast.
+        wr(&m, RCC_AHB1ENR, 0x0600_0000 | (1 << 27));
+        for otg in [OTG1, OTG2] {
+            wr(&m, otg + 0x0c, 0x4000_1410); // GUSBCFG: FDMOD, TRDT 5
+            wr(&m, otg + 0x08, 1); // GAHBCFG: GINTMSK
+            wr(&m, otg + 0x18, 0x803c_3818); // GINTMSK
+            wr(&m, otg + 0x38, 0); // GCCFG
+            wr(&m, otg + 0x800, 0); // DCFG
+            wr(&m, otg + 0x804, 0); // DCTL
+        }
+        run_us(&mut m, 1);
+        assert!(usb1.connected(0), "{board}: OTG1 is on the bus");
+        assert!(!usb2.connected(0), "{board}: OTG2 has no ULPI PHY");
+        // A host resets the port: the core sees it and enumerates at full
+        // speed, the fabric's.
+        usb1.reset_port(0);
+        let gintsts = rd(&m, OTG1 + 0x14);
+        assert_ne!(gintsts & (1 << 12), 0, "{board}: USBRST");
+        assert_ne!(gintsts & (1 << 13), 0, "{board}: ENUMDNE");
+        assert_eq!(usb1.speed(0), Some(Speed::Full), "{board}");
     }
 }
 

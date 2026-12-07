@@ -114,8 +114,8 @@
 # HRTIM, LPTIMs, the comparators and the RAMECC monitors have no class, and
 # an access to any of their addresses is a BusFault; the SPIs are masters
 # only; QUADSPI has no dual-flash or DDR mode; the ADCs no dual mode; the OTG
-# cores no internal DMA or ULPI PHY; the kernel-clock selections are not
-# modelled; the system memory is not present. The M7 has the
+# cores no internal DMA, and OTG1's ULPI PHY runs at full speed only; the
+# kernel-clock selections are not modelled; the system memory is not present. The M7 has the
 # double-precision FPU, FPv5-DP-D16 (`part = "cortex-m7fd"`).
 #
 # The D2 SRAMs answer whether or not `RCC_AHB2ENR.SRAMxEN` is set: memory is
@@ -163,6 +163,12 @@ machine "stm32h747" {
   # a host, or a test, opens the same name to be the other end of the cable.
   param usb1-bus = "usb1"
   param usb2-bus = "usb2"
+  # Whether a ULPI PHY is fitted to OTG1's ULPI port, with VBUS on its cable.
+  # Only OTG1 has the port (RM0433 §57); OTG2 has the embedded full-speed PHY
+  # alone. It matters only to firmware that clears `GUSBCFG.PHYSEL`: a board
+  # with nothing on the port says false, and such firmware then stays off
+  # the bus.
+  param usb1-ulpi = true
 
   # The memory map: `stm32h743xx.h`'s `D1_ITCMRAM_BASE`, `D1_DTCMRAM_BASE`,
   # `D1_AXISRAM_BASE`, `D2_AHBSRAM_BASE`, `D3_SRAM_BASE`, `D3_BKPSRAM_BASE`,
@@ -411,11 +417,12 @@ machine "stm32h747" {
   # USB OTG (RM0433 §57): OTG1 at `USB1_OTG_HS_PERIPH_BASE` and OTG2 at
   # `USB2_OTG_FS_PERIPH_BASE` are both the OTG_HS core, nine endpoints and
   # sixteen host channels each (`usb.dwc2`'s `h7` variant, `CID` 0x2300).
-  # No ULPI PHY is modelled, so OTG1 runs on its embedded full-speed PHY, as
-  # it does on a board that fits none; neither core's internal DMA
-  # (`GAHBCFG.DMAEN`) is modelled. The 48 MHz clock is fixed: the RCC's
+  # OTG1 runs on its embedded full-speed PHY when firmware sets
+  # `GUSBCFG.PHYSEL`, and on the ULPI PHY `usb1-ulpi` fits when it clears it
+  # — at full speed either way, the fabric's speed; neither core's internal
+  # DMA (`GAHBCFG.DMAEN`) is wired here. The 48 MHz clock is fixed: the RCC's
   # `D2CCIP2R.USBSEL` is not modelled.
-  object otg1 "usb.dwc2" { clock = hse-osc * 48000000 / hse, bus = usb1-bus, variant = "h7", speed = "full" }
+  object otg1 "usb.dwc2" { clock = hse-osc * 48000000 / hse, bus = usb1-bus, variant = "h7", speed = "full", ulpi = usb1-ulpi }
   object otg2 "usb.dwc2" { clock = hse-osc * 48000000 / hse, bus = usb2-bus, variant = "h7", speed = "full" }
 
   # SDMMC1, the H7's own host controller with its internal DMA. `clock` is

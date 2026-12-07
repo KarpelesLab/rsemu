@@ -71,6 +71,7 @@ fn gadget_with(max_speed: Speed) -> Fixture {
             phy_ticks: 1,
             max_speed,
             cid: 0x1234,
+            ulpi: false,
         },
     );
     let region = controller.region("").expect("the register block");
@@ -1012,6 +1013,7 @@ fn loopback() -> (Fixture, Fixture) {
         phy_ticks: 1,
         max_speed: Speed::Full,
         cid: 0x1234,
+        ulpi: false,
     };
     let build = |bus: &Arc<UsbBus>| {
         let controller = Dwc2Controller::with_bus(Arc::clone(bus), params);
@@ -1197,6 +1199,7 @@ fn l4() -> Fixture {
             phy_ticks: 1,
             max_speed: Speed::Full,
             cid: 0x2000,
+            ulpi: false,
         },
         ROOT_PORT,
         Variant::L4,
@@ -2041,6 +2044,128 @@ fn an_h7_device_comes_onto_the_bus_like_an_l4() {
     assert_ne!(g.read(GOTGCTL) & OTGCTL_BSVLD, 0);
 }
 
+/// An H7's OTG1 as a board that fits a ULPI PHY builds it.
+fn h7_ulpi(ulpi: bool) -> Fixture {
+    let controller = Dwc2Controller::new(
+        &Props::new()
+            .with("bus", "usb")
+            .with("variant", "h7")
+            .with("ulpi", ulpi),
+    )
+    .expect("an h7 core");
+    let bus = Arc::clone(controller.core().bus());
+    let region = controller.region("").expect("the register block");
+    let ops = match region.kind() {
+        RegionKind::Io(ops) => Arc::clone(ops),
+        other => panic!("expected an io region, got {other:?}"),
+    };
+    Fixture {
+        controller,
+        bus,
+        ops,
+    }
+}
+
+impl Fixture {
+    /// What a device-mode driver on the ULPI PHY leaves behind (issue #199):
+    /// `GUSBCFG` with `FDMOD`, `TRDT` 5 and `PHYSEL` clear, and nothing in
+    /// `GCCFG` — no `PWRDWN`, no `VBDEN` — nor any B-session override.
+    fn bring_up_ulpi(&self) {
+        self.write(GRSTCTL, RSTCTL_CSRST);
+        self.write(GUSBCFG, 0x4000_1410);
+        self.write(GAHBCFG, AHBCFG_GINTMSK);
+        self.write(GINTMSK, 0x803c_3818);
+        self.write(GCCFG, 0);
+        self.write(DCFG, DSPD_HIGH);
+        self.write(DCTL, 0);
+    }
+}
+
+#[test]
+fn an_h7_on_its_ulpi_phy_attaches_without_the_fs_phys_pwrdwn_or_comparators() {
+    let g = h7_ulpi(true);
+    g.bring_up_ulpi();
+    assert_eq!(g.read(GUSBCFG) & USBCFG_PHYSEL, 0, "the ULPI PHY selected");
+    assert!(
+        g.bus.connected(ROOT_PORT),
+        "RM0433 §57.14.15: PWRDWN powers the FS PHY, which is not in the path"
+    );
+    assert_ne!(g.read(GOTGCTL) & OTGCTL_BSVLD, 0, "the ULPI PHY sees VBUS");
+    assert_ne!(
+        g.read(GINTSTS) & super::super::GINT_SRQINT,
+        0,
+        "the session became valid"
+    );
+    // The host resets and enumerates it at the fabric's speed.
+    g.bus.reset_port(ROOT_PORT);
+    let status = g.read(GINTSTS);
+    assert_ne!(status & GINT_USBRST, 0, "GINTSTS.USBRST");
+    assert_ne!(status & GINT_ENUMDNE, 0, "GINTSTS.ENUMDNE");
+    assert_eq!(g.bus.speed(ROOT_PORT), Some(Speed::Full));
+    assert_eq!(
+        (g.read(DSTS) >> DSTS_ENUMSPD_SHIFT) & 0x3,
+        DSPD_FULL_FS_PHY,
+        "full speed: `speed` caps the ULPI PHY as it does the embedded one"
+    );
+    // The B-session override still has the last word over the PHY's Bvalid.
+    g.write(GOTGCTL, OTGCTL_BVALOEN);
+    assert!(!g.bus.connected(ROOT_PORT), "BVALOEN with BVALOVAL clear");
+    g.write(GOTGCTL, 0);
+    assert!(g.bus.connected(ROOT_PORT));
+    // Selecting the embedded PHY puts PWRDWN and the comparators back in
+    // charge: with GCCFG clear it is off the bus.
+    g.write(GUSBCFG, 0x4000_1410 | USBCFG_PHYSEL);
+    assert!(!g.bus.connected(ROOT_PORT), "PHYSEL set, PWRDWN clear");
+    g.write(GCCFG, CCFG_L4_PWRDWN);
+    assert!(!g.bus.connected(ROOT_PORT), "PWRDWN, but no B-session");
+    g.write(GCCFG, CCFG_L4_PWRDWN | CCFG_L4_VBDEN);
+    assert!(g.bus.connected(ROOT_PORT), "PWRDWN and VBDEN");
+}
+
+#[test]
+fn an_h7_with_nothing_on_its_ulpi_port_stays_off_the_bus() {
+    // OTG2 on an H743, or OTG1 on a board that fits no ULPI PHY.
+    let g = h7();
+    g.bring_up_ulpi();
+    assert!(!g.bus.connected(ROOT_PORT), "no PHY on the port");
+    assert_eq!(g.read(GOTGCTL) & OTGCTL_BSVLD, 0, "nothing senses VBUS");
+    // Not even with the FS PHY powered and its comparators on: they are not
+    // in the path.
+    g.write(GCCFG, CCFG_L4_PWRDWN | CCFG_L4_VBDEN);
+    assert!(!g.bus.connected(ROOT_PORT));
+    // The embedded PHY works as before.
+    g.write(GUSBCFG, 0x4000_1410 | USBCFG_PHYSEL);
+    assert!(g.bus.connected(ROOT_PORT));
+}
+
+#[test]
+fn ulpi_is_only_the_h7s_business() {
+    // An L4 with `ulpi` set still has only its FS PHY, `PHYSEL` reading one.
+    let controller = Dwc2Controller::new(
+        &Props::new()
+            .with("bus", "usb")
+            .with("variant", "l4")
+            .with("ulpi", true),
+    )
+    .expect("an l4 core");
+    assert!(controller.core().params().ulpi);
+    let bus = Arc::clone(controller.core().bus());
+    let region = controller.region("").expect("the register block");
+    let ops = match region.kind() {
+        RegionKind::Io(ops) => Arc::clone(ops),
+        other => panic!("expected an io region, got {other:?}"),
+    };
+    let g = Fixture {
+        controller,
+        bus,
+        ops,
+    };
+    g.write(GUSBCFG, USBCFG_FDMOD);
+    g.write(DCTL, 0);
+    assert_ne!(g.read(GUSBCFG) & USBCFG_PHYSEL, 0);
+    assert!(!g.bus.connected(ROOT_PORT), "PWRDWN still gates an L4");
+}
+
 #[test]
 fn an_h7_snapshot_round_trips_its_own_registers() {
     let g = h7();
@@ -2217,6 +2342,7 @@ fn dma_gadget(variant: Variant, with_space: bool) -> DmaGadget {
             phy_ticks: 1,
             max_speed: Speed::Full,
             cid: 0,
+            ulpi: false,
         },
         ROOT_PORT,
         variant,
