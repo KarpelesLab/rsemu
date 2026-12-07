@@ -1913,6 +1913,12 @@ fn families() -> Vec<(&'static str, Register)> {
     #[cfg(feature = "dev-sms")]
     out.push(("dev-sms", crate::dev::sms::register));
     out.push(("dev-apple", crate::dev::apple::register));
+    #[cfg(feature = "dev-amiga")]
+    out.push(("dev-amiga", crate::dev::amiga::register));
+    #[cfg(feature = "dev-mos8520")]
+    out.push(("dev-mos", crate::dev::mos::register));
+    #[cfg(feature = "dev-mac")]
+    out.push(("dev-mac", crate::dev::mac::register));
     out.push(("rsemu-unmoved", unmoved));
     out
 }
@@ -1924,10 +1930,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
     c.family("rsemu-unmoved", |c| {
         let reg = c.registry_mut();
 
-        #[cfg(feature = "dev-amiga")]
-        crate::dev::amiga::register(reg)?;
-        #[cfg(feature = "dev-mac")]
-        crate::dev::mac::register(reg)?;
         #[cfg(feature = "dev-rcar")]
         crate::dev::rcar::register(reg)?;
         #[cfg(feature = "dev-bcm2835")]
@@ -1938,8 +1940,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::sgx::register(reg)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::register(reg)?;
-        #[cfg(feature = "dev-mos8520")]
-        crate::dev::mos::register(reg)?;
         #[cfg(feature = "dev-pc")]
         crate::dev::pc::register(reg)?;
         #[cfg(feature = "dev-q35")]
@@ -1990,10 +1990,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         #[cfg(feature = "dev-samd51")]
         crate::dev::samd51::register(reg)?;
         let b = c.bindings_mut();
-        #[cfg(feature = "dev-amiga")]
-        crate::dev::amiga::bind(b)?;
-        #[cfg(feature = "dev-mac")]
-        crate::dev::mac::bind(b)?;
         #[cfg(feature = "dev-rcar")]
         crate::dev::rcar::bind(b)?;
         #[cfg(feature = "dev-bcm2835")]
@@ -2004,8 +2000,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::sgx::bind(b)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::bind(b)?;
-        #[cfg(feature = "dev-mos8520")]
-        crate::dev::mos::bind(b)?;
         #[cfg(feature = "dev-pc")]
         crate::dev::pc::bind(b)?;
         #[cfg(feature = "dev-q35")]
@@ -2056,14 +2050,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         #[cfg(feature = "dev-samd51")]
         crate::dev::samd51::bind(b)?;
         let table = c.classes_mut();
-        #[cfg(feature = "dev-amiga")]
-        for schema in crate::dev::amiga::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-mac")]
-        for schema in crate::dev::mac::schemas() {
-            table.insert(schema);
-        }
         #[cfg(feature = "dev-rcar")]
         for schema in crate::dev::rcar::schemas() {
             table.insert(schema);
@@ -2080,10 +2066,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         table.insert(crate::dev::sgx::schema());
         #[cfg(feature = "dev-navi")]
         for schema in crate::dev::navi::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-mos8520")]
-        for schema in crate::dev::mos::schemas() {
             table.insert(schema);
         }
         #[cfg(any(
@@ -2170,8 +2152,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::navi::psc::migrations(migrations)?;
         #[cfg(feature = "dev-sgx")]
         crate::dev::sgx::migrations(migrations)?;
-        #[cfg(feature = "dev-amiga")]
-        crate::dev::amiga::akiko::migrations(migrations)?;
         #[cfg(feature = "dev-stm32-rcc")]
         crate::dev::stm32::rcc::migrations(migrations)?;
         #[cfg(feature = "dev-stm32-pwr")]

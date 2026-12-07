@@ -106,12 +106,30 @@ pub mod adf;
 
 use crate::core::error::Result;
 
+/// Register the Amiga family (its board and custom chips, and its CIAs) with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-amiga`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-amiga", |c| {
+        c.add_classes(register_classes, bind, schemas())?;
+        akiko::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-mos8520")]
+        crate::dev::mos::register(c)?;
+        Ok(())
+    })
+}
+
 /// Add every class in this module to a registry.
 ///
 /// # Errors
 ///
 /// If something already claimed one of the names.
-pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     akiko::register(registry)?;
     cd32pad::register(registry)?;
     cdrom::register(registry)?;

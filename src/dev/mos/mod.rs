@@ -22,12 +22,27 @@ pub mod cia;
 
 pub use cia::Cia;
 
+/// Register the MOS 8520 CIA with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-mos`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-mos", |c| {
+        c.add_classes(register_classes, bind, schemas())?;
+        Ok(())
+    })
+}
+
 /// Add every class in this module to a registry.
 ///
 /// # Errors
 ///
 /// [`Error::Config`](crate::core::Error::Config) if a name is already claimed.
-pub fn register(registry: &mut crate::core::Registry) -> crate::core::Result<()> {
+pub fn register_classes(registry: &mut crate::core::Registry) -> crate::core::Result<()> {
     cia::register(registry)
 }
 

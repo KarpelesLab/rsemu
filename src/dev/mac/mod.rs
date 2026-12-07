@@ -50,13 +50,28 @@ pub mod video;
 
 use crate::core::error::Result;
 
+/// Register the Macintosh family with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-mac`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-mac", |c| {
+        c.add_classes(register_classes, bind, schemas())?;
+        Ok(())
+    })
+}
+
 /// Add every class in this module to a registry.
 ///
 /// # Errors
 ///
 /// [`Error::Config`](crate::core::Error::Config) if something already claimed
 /// one of the names.
-pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     adb::register(registry)?;
     glue::register(registry)?;
     iwm::register(registry)?;
