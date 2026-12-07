@@ -45,14 +45,24 @@
 //!   bootloader live; a debugger's read is not.
 //! * **The protocol**, on the named I2C bus at AN2606's address. A frame is
 //!   parsed as its bytes arrive and acted on when it is complete; each answer
-//!   waits in a queue for the host's next read, which is how AN4221's "Send
-//!   Command frame", "Wait for ACK", "Receive Data frame" sequence sees it
-//!   whatever the host's transaction boundaries are.
+//!   waits in a queue for the host's next read. AN4221 §2's Note makes every
+//!   frame — "Wait for ACK/NACK frame", "Receive Data frame" — an I2C
+//!   communication of its own, so a read transaction reads **one** frame:
+//!   a host that reads past its end gets `0xFF` for the extra bytes, and the
+//!   next frame (Get's closing ACK, say) waits for its next transaction. A
+//!   host that reads Get's data frame into a buffer one byte too long still
+//!   finds the ACK where AN4221 Figure 2 puts it.
 //!
 //! # Commands
 //!
-//! The C011's bootloader speaks I2C protocol V1.1 (AN2606 Table 3), so Get
-//! reports `0x11` and AN4221 §2.1's seventeen commands. Of those:
+//! The C011's bootloader speaks I2C protocol V1.1 (AN2606 Rev 71 Table 3,
+//! "I2C1(V1.1)", bootloader V5.1 per Table 12), so Get reports N = 17
+//! (0x11), version `0x11` and the seventeen commands AN4221 Rev 16 §2.1
+//! lists for V1.1, in its order. V1.2 (the C071, AN2606 Table 3) adds `0xA1`,
+//! No-Stretch Get Memory Checksum (AN4221 Table 3); the Special and Extended
+//! Special commands (`0x50`/`0x51`) appear in no V1.x list. None of those is
+//! the C011's, so they are NACKed as unknown (AN4221 Table 2, note 1). Of the
+//! seventeen:
 //!
 //! | Code | Command | Here |
 //! | --- | --- | --- |
@@ -106,6 +116,8 @@
 //!
 //! # Known deviations
 //!
+//! * What the ROM drives for a read past the end of a frame is not in
+//!   AN4221; the model returns `0xFF` and consumes nothing.
 //! * The protection commands (Write Protect/Unprotect, Readout
 //!   Protect/Unprotect and their No-Stretch forms) answer NACK, and a Write
 //!   Memory into the option bytes is NACKed: neither is needed to install an
@@ -161,7 +173,15 @@ use crate::machine::validate::{ClassSchema, PortDir, PropSchema, port_index};
 pub const CLASS_NAME: &str = "st.sysboot";
 
 /// The snapshot chunk version. Bump it with the encoding, never on its own.
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
+
+/// The read window's encodings in a snapshot: the timed answer, a frame
+/// with so many bytes left, and a v2 snapshot's "derive it".
+const WINDOW_ANSWER: u8 = 0;
+const WINDOW_FRAME: u8 = 1;
+const WINDOW_LEGACY: u8 = 2;
+/// The frame count a v2 snapshot migrates with: one frame, whatever is queued.
+const LEGACY_FRAMES: u32 = u32::MAX;
 
 /// "ACK = 0x79" (AN4221 §2).
 pub const ACK: u8 = 0x79;
@@ -411,6 +431,14 @@ struct State {
     /// Bytes queued for the host's reads, and how far it has read.
     tx: Vec<u8>,
     tx_pos: usize,
+    /// Where each queued frame ends in `tx`, ascending; the last is
+    /// `tx.len()`. AN4221 §2's Note makes every frame its own I2C
+    /// communication, so a read transaction reads one frame and no further.
+    tx_ends: Vec<usize>,
+    /// What the read transaction in progress may still take: `Some(n)`, the
+    /// `n` bytes left of the queued frame it began on; `None`, the timed
+    /// answer, because it began with nothing queued.
+    window: Option<usize>,
     answer: Option<Answer>,
     go: Go,
     /// Whether the device is addressed, and for a read.
@@ -440,6 +468,8 @@ impl State {
             rx: Vec::new(),
             tx: Vec::new(),
             tx_pos: 0,
+            tx_ends: Vec::new(),
+            window: Some(0),
             answer: None,
             go: Go::Idle,
             addressed: false,
@@ -453,16 +483,48 @@ impl State {
         *self = State::fresh(self.tick, self.active);
     }
 
+    /// Queue frames for the host's reads, each read on its own.
+    fn queue(&mut self, frames: Vec<Vec<u8>>) {
+        for frame in frames.into_iter().filter(|f| !f.is_empty()) {
+            self.tx.extend_from_slice(&frame);
+            self.tx_ends.push(self.tx.len());
+        }
+    }
+
+    /// Forget whatever is queued.
+    fn drop_queue(&mut self) {
+        self.tx.clear();
+        self.tx_ends.clear();
+        self.tx_pos = 0;
+    }
+
+    /// A read transaction begins: it may take the rest of the frame at the
+    /// head of the queue, or the timed answer if nothing is queued.
+    fn open_window(&mut self) {
+        self.window = self
+            .tx_ends
+            .iter()
+            .find(|&&end| end > self.tx_pos)
+            .map(|&end| end - self.tx_pos);
+    }
+
     /// The byte a read would return at `now`, and whether reading it
     /// consumes it.
     fn next_byte(&self, now: u64) -> (u8, bool) {
-        if let Some(&b) = self.tx.get(self.tx_pos) {
-            return (b, true);
-        }
-        match self.answer {
-            Some(a) if now >= a.at => (a.byte, true),
-            Some(_) => (BUSY, false),
-            None => (0xff, false),
+        match self.window {
+            // A read past the frame's end in the same transaction: AN4221
+            // does not say what the ROM puts on the bus, and the next frame
+            // is the next transaction's. The released line reads as ones.
+            Some(0) => (0xff, false),
+            Some(_) => match self.tx.get(self.tx_pos) {
+                Some(&b) => (b, true),
+                None => (0xff, false),
+            },
+            None => match self.answer {
+                Some(a) if now >= a.at => (a.byte, true),
+                Some(_) => (BUSY, false),
+                None => (0xff, false),
+            },
         }
     }
 }
@@ -491,7 +553,8 @@ enum Work {
 
 /// What [`Shared::decide`] settles under the lock.
 struct Decision {
-    reply: Vec<u8>,
+    /// Frames, each read in a transaction of its own.
+    reply: Vec<Vec<u8>>,
     next: Stage,
     work: Work,
 }
@@ -499,7 +562,7 @@ struct Decision {
 impl Decision {
     fn nack() -> Decision {
         Decision {
-            reply: alloc::vec![NACK],
+            reply: alloc::vec![alloc::vec![NACK]],
             next: Stage::Command,
             work: Work::None,
         }
@@ -507,7 +570,7 @@ impl Decision {
 
     fn ack(next: Stage) -> Decision {
         Decision {
-            reply: alloc::vec![ACK],
+            reply: alloc::vec![alloc::vec![ACK]],
             next,
             work: Work::None,
         }
@@ -516,7 +579,7 @@ impl Decision {
 
 /// The finished work: bytes to queue, a timed answer, and a Go to arm.
 struct Outcome {
-    reply: Vec<u8>,
+    reply: Vec<Vec<u8>>,
     answer: Option<(u8, u64, bool)>,
     go: Option<(u32, u32)>,
 }
@@ -648,24 +711,35 @@ impl Shared {
                 state.cmd = cmd;
                 match cmd {
                     0x00 => {
-                        let mut reply = alloc::vec![ACK, COMMANDS.len() as u8, PROTOCOL_VERSION];
-                        reply.extend_from_slice(&COMMANDS);
-                        reply.push(ACK);
+                        // AN4221 §2.1, Figures 2 and 3: an ACK frame, the
+                        // data frame (N, the version, the codes), an ACK frame.
+                        let mut data = alloc::vec![COMMANDS.len() as u8, PROTOCOL_VERSION];
+                        data.extend_from_slice(&COMMANDS);
                         Decision {
-                            reply,
+                            reply: alloc::vec![alloc::vec![ACK], data, alloc::vec![ACK]],
                             next: Stage::Command,
                             work: Work::None,
                         }
                     }
                     0x01 => Decision {
-                        reply: alloc::vec![ACK, PROTOCOL_VERSION, ACK],
+                        // AN4221 §2.2, Figures 4 and 5.
+                        reply: alloc::vec![
+                            alloc::vec![ACK],
+                            alloc::vec![PROTOCOL_VERSION],
+                            alloc::vec![ACK],
+                        ],
                         next: Stage::Command,
                         work: Work::None,
                     },
                     0x02 => {
                         let [hi, lo] = self.pid.to_be_bytes();
                         Decision {
-                            reply: alloc::vec![ACK, 0x01, hi, lo, ACK],
+                            // AN4221 §2.3, Figures 6 and 7.
+                            reply: alloc::vec![
+                                alloc::vec![ACK],
+                                alloc::vec![0x01, hi, lo],
+                                alloc::vec![ACK],
+                            ],
                             next: Stage::Command,
                             work: Work::None,
                         }
@@ -779,7 +853,7 @@ impl Shared {
     /// reaches the flash interface and the address space.
     fn perform(&self, work: Work) -> Outcome {
         let nack = || Outcome {
-            reply: alloc::vec![NACK],
+            reply: alloc::vec![alloc::vec![NACK]],
             answer: None,
             go: None,
         };
@@ -799,10 +873,9 @@ impl Shared {
                 if !ok {
                     return nack();
                 }
-                let mut reply = alloc::vec![ACK];
-                reply.extend_from_slice(&data);
+                // The ACK frame, then the data frame (AN4221 §2.4).
                 Outcome {
-                    reply,
+                    reply: alloc::vec![alloc::vec![ACK], data],
                     answer: None,
                     go: None,
                 }
@@ -819,7 +892,7 @@ impl Shared {
                 let sp = u32::from_le_bytes([words[0], words[1], words[2], words[3]]);
                 let pc = u32::from_le_bytes([words[4], words[5], words[6], words[7]]);
                 Outcome {
-                    reply: alloc::vec![ACK],
+                    reply: alloc::vec![alloc::vec![ACK]],
                     answer: None,
                     go: Some((sp, pc)),
                 }
@@ -850,7 +923,7 @@ impl Shared {
                     let ok =
                         space.is_some_and(|s| s.write_bytes(at, &data, MemAttrs::DEBUG).is_ok());
                     Outcome {
-                        reply: alloc::vec![if ok { ACK } else { NACK }],
+                        reply: alloc::vec![alloc::vec![if ok { ACK } else { NACK }]],
                         answer: None,
                         go: None,
                     }
@@ -892,7 +965,7 @@ impl Shared {
             let frame = core::mem::take(&mut state.rx);
             let decision = self.decide(&mut state, &frame, protected);
             state.stage = decision.next;
-            state.tx.extend_from_slice(&decision.reply);
+            state.queue(decision.reply);
             decision.work
         };
         if matches!(work, Work::None) {
@@ -901,7 +974,7 @@ impl Shared {
         let outcome = self.perform(work);
         let mut state = self.state.lock();
         let now = self.now(&state);
-        state.tx.extend_from_slice(&outcome.reply);
+        state.queue(outcome.reply);
         if let Some((byte, time, stretch)) = outcome.answer {
             state.answer = Some(Answer {
                 byte,
@@ -964,8 +1037,7 @@ impl Shared {
                     state.active = false;
                     state.stage = Stage::Command;
                     state.rx.clear();
-                    state.tx.clear();
-                    state.tx_pos = 0;
+                    state.drop_queue();
                     state.answer = None;
                     true
                 }
@@ -1017,8 +1089,7 @@ impl I2cSlave for Shared {
             }
             // The host has moved on: whatever it did not read is dropped,
             // and a Go whose ACK it never collected does not happen.
-            state.tx.clear();
-            state.tx_pos = 0;
+            state.drop_queue();
             state.answer = None;
             if matches!(state.go, Go::Armed { .. }) {
                 state.go = Go::Idle;
@@ -1026,6 +1097,9 @@ impl I2cSlave for Shared {
         }
         state.addressed = true;
         state.reading = dir == Direction::Read;
+        if state.reading {
+            state.open_window();
+        }
         Ack::Ack
     }
 
@@ -1065,11 +1139,11 @@ impl I2cSlave for Shared {
             if !core::mem::take(&mut state.presented) {
                 return;
             }
-            if state.tx_pos < state.tx.len() {
+            if let Some(left) = state.window {
+                state.window = Some(left - 1);
                 state.tx_pos += 1;
                 if state.tx_pos == state.tx.len() {
-                    state.tx.clear();
-                    state.tx_pos = 0;
+                    state.drop_queue();
                     if let Go::Armed { sp, pc } = state.go {
                         // The ACK is out: the ROM jumps.
                         state.go = Go::Due {
@@ -1106,7 +1180,7 @@ impl I2cSlave for Shared {
 
     fn stretching(&self) -> bool {
         let state = self.state.lock();
-        if !state.addressed || !state.reading || state.tx_pos < state.tx.len() {
+        if !state.addressed || !state.reading || state.window.is_some() {
             return false;
         }
         match state.answer {
@@ -1406,7 +1480,17 @@ impl Device for Sysboot {
         w.write_bool(pc_due)?;
         w.write_bool(s.addressed)?;
         w.write_bool(s.reading)?;
-        w.write_bool(s.presented)
+        w.write_bool(s.presented)?;
+        w.write_u32(s.tx_ends.len() as u32)?;
+        for &end in &s.tx_ends {
+            w.write_u32(end as u32)?;
+        }
+        let (tag, left) = match s.window {
+            None => (WINDOW_ANSWER, 0),
+            Some(n) => (WINDOW_FRAME, n as u32),
+        };
+        w.write_u8(tag)?;
+        w.write_u32(left)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -1449,6 +1533,40 @@ impl Device for Sysboot {
         let addressed = r.read_bool()?;
         let reading = r.read_bool()?;
         let presented = r.read_bool()?;
+        let count = r.read_u32()?;
+        let tx_ends = if count == LEGACY_FRAMES {
+            // A v2 snapshot: what was queued is read as one frame, as a v2
+            // device read it.
+            if tx.is_empty() {
+                Vec::new()
+            } else {
+                alloc::vec![tx.len()]
+            }
+        } else {
+            if count as usize > tx.len() {
+                return Err(bad("more frames than bytes"));
+            }
+            let mut ends = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                ends.push(r.read_u32()? as usize);
+            }
+            let ascending = ends.windows(2).all(|w| w[0] < w[1]);
+            if !ascending
+                || ends.first().is_some_and(|&e| e == 0)
+                || ends.last().copied().unwrap_or(0) != tx.len()
+            {
+                return Err(bad("frame ends out of order"));
+            }
+            ends
+        };
+        let tag = r.read_u8()?;
+        let left = r.read_u32()? as usize;
+        let window = match tag {
+            WINDOW_ANSWER => None,
+            WINDOW_FRAME if tx_pos + left <= tx.len() => Some(left),
+            WINDOW_LEGACY => (tx_pos < tx.len()).then(|| tx.len() - tx_pos),
+            _ => return Err(bad("a read window out of range")),
+        };
         let state = State {
             tick,
             active,
@@ -1458,6 +1576,8 @@ impl Device for Sysboot {
             rx,
             tx,
             tx_pos,
+            tx_ends,
+            window,
             answer: has_answer.then_some(answer),
             go,
             addressed,
@@ -1650,6 +1770,9 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// * v1 → v2 appends `presented` as false: no read is waiting for its
 ///   acknowledge. A v1 device decided again at the acknowledge, which is
 ///   what a v2 device does for a read it has not presented.
+/// * v2 → v3 appends the frame boundaries and the read window, marked as
+///   unknown: what a v2 device had queued is one frame, and a read in
+///   progress may take the rest of it, which is what a v2 device read.
 ///
 /// # Errors
 ///
@@ -1659,6 +1782,13 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
         out.write_bool(false)
+    })?;
+    migrations.register(CLASS_NAME, 2, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_u32(LEGACY_FRAMES)?;
+        out.write_u8(WINDOW_LEGACY)?;
+        out.write_u32(0)
     })
 }
 

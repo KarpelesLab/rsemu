@@ -96,7 +96,11 @@ protocol, AN2606 §5 for the C011's) — a device, not guest code.
   typical times on a 1 MHz clock of their own (85 µs a double word, 22 ms a
   page, 22.1 ms the mass erase): a No-Stretch command answers `BUSY` (0x76)
   until then, a regular one stretches SCL. The flash is programmed through
-  `st.flash`'s own store and rules.
+  `st.flash`'s own store and rules. Get answers V1.1's seventeen codes
+  (N = 0x11, AN4221 §2.1; V1.1 per AN2606 Table 3) — not V1.2's `0xA1`,
+  which the C071 has and the C011 does not. Every ACK and data frame is
+  its own read transaction (AN4221 §2, Note): a host that reads past a
+  frame's end gets `0xFF`, and the next frame waits for its next read.
 * **Exit.** Go checks the address, ACKs, and once the host has read the
   ACK resets the core with the application's stack pointer and reset vector
   in system memory's first two words for that one reset. The core starts the
@@ -216,6 +220,8 @@ the main chip's pin to `gpu.rcc.nrst` with a pull-up, as above.
 * The bootloader's protection commands (Write Protect/Unprotect, Readout
   Protect/Unprotect) answer NACK, as does a Write Memory into the option
   bytes; under `RDP` level 1 only Get, Get Version and Get ID are taken.
+  What the ROM drives for a read past a frame's end is not documented; the
+  model returns `0xFF`.
   USART1, AN2606's 2-second I2C timeout and its system reset are not
   modelled, and the bootloader never reconfigures RCC, I2C1 or the GPIOs —
   it answers the bus itself — so an application finds them at their reset

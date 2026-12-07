@@ -137,6 +137,12 @@ impl Rig {
         out
     }
 
+    /// Receive frames of these lengths, each in a transaction of its own
+    /// (AN4221 §2, Note), and their bytes one after another.
+    fn frames(&self, lens: &[usize]) -> Vec<u8> {
+        lens.iter().flat_map(|&n| self.receive(n)).collect()
+    }
+
     /// One Wait-for-ACK frame.
     fn reply(&self) -> u8 {
         self.receive(1)[0]
@@ -335,13 +341,67 @@ fn get_returns_the_v1_1_command_list() {
     assert_eq!(rig.reply(), ACK);
 }
 
+/// AN2606 Rev 71 Table 3 gives the C011 I2C protocol V1.1, and AN4221 Rev 16
+/// §2.1 gives V1.1's Get answer byte by byte: ACK; N = 17; version 0x11;
+/// seventeen codes; ACK. The host here reads it the way the issue's host does
+/// (rsemu#192): `00 FF`, the ACK, then the data frame into a 20-byte buffer
+/// — N + 2 for a V1.2 list — and then one byte that must be the final ACK.
+#[test]
+fn get_answers_the_c011_list_in_frames_and_an_overlong_read_leaves_the_ack() {
+    const C011: [u8; 17] = [
+        0x00, 0x01, 0x02, 0x11, 0x21, 0x31, 0x44, 0x63, 0x73, 0x82, 0x92, 0x32, 0x45, 0x64, 0x74,
+        0x83, 0x93,
+    ];
+    let rig = Rig::blank();
+    assert!(rig.send(&[0x00, 0xff]).is_ack());
+    assert_eq!(rig.reply(), ACK);
+    let data = rig.receive(20);
+    assert_eq!(data[0], 0x11, "N: the version and 17 codes, less one");
+    assert_eq!(usize::from(data[0]) + 2, 19, "the data frame's length");
+    assert_eq!(data[1], 0x11, "I2C protocol V1.1");
+    assert_eq!(&data[2..19], &C011);
+    assert_eq!(data[19], 0xff, "past the data frame: nothing of the next");
+    assert_eq!(rig.reply(), ACK, "the closing ACK is a frame of its own");
+    // And the exact read AN4221 Figure 2 describes gets the same bytes.
+    rig.command(0x00);
+    let all = rig.frames(&[1, 19, 1]);
+    assert_eq!(all[0], ACK);
+    assert_eq!(&all[1..20], &data[..19]);
+    assert_eq!(all[20], ACK);
+    // Nothing is left queued.
+    assert_eq!(rig.reply(), 0xff);
+}
+
+#[test]
+fn a_frame_read_in_pieces_carries_on_in_the_next_transaction() {
+    // Splitting one frame across transactions is the host's business: the
+    // rest of it is still there, and the frame after it waits its turn.
+    let rig = Rig::blank();
+    rig.command(0x02);
+    assert_eq!(rig.reply(), ACK);
+    assert_eq!(rig.receive(2), [0x01, 0x04]);
+    assert_eq!(rig.receive(2), [0x43, 0xff]);
+    assert_eq!(rig.reply(), ACK);
+}
+
+#[test]
+fn the_v1_2_and_special_commands_are_not_the_c011s() {
+    // AN4221 §2.1 lists 0xA1 only from V1.2 and 0x50/0x51 in no V1.x list;
+    // a command the bootloader does not have is NACKed (Table 2, note 1).
+    let rig = Rig::blank();
+    for cmd in [0xa1, 0x50, 0x51] {
+        rig.command(cmd);
+        assert_eq!(rig.reply(), NACK, "{cmd:#x}");
+    }
+}
+
 #[test]
 fn get_version_and_get_id() {
     let rig = Rig::blank();
     rig.command(0x01);
-    assert_eq!(rig.receive(3), [ACK, 0x11, ACK]);
+    assert_eq!(rig.frames(&[1, 1, 1]), [ACK, 0x11, ACK]);
     rig.command(0x02);
-    assert_eq!(rig.receive(5), [ACK, 0x01, 0x04, 0x43, ACK]);
+    assert_eq!(rig.frames(&[1, 3, 1]), [ACK, 0x01, 0x04, 0x43, ACK]);
 }
 
 #[test]
@@ -355,7 +415,7 @@ fn a_bad_complement_an_unknown_command_and_the_protection_commands_are_nacked() 
     }
     // And the bootloader is back at the top: Get still works.
     rig.command(0x01);
-    assert_eq!(rig.receive(3), [ACK, 0x11, ACK]);
+    assert_eq!(rig.frames(&[1, 1, 1]), [ACK, 0x11, ACK]);
 }
 
 // ---------------------------------------------------------------------------
@@ -531,7 +591,7 @@ fn a_busy_bootloader_does_not_take_a_new_command() {
     rig.run(DEFAULT_MASS_ERASE_US);
     assert_eq!(rig.reply(), ACK);
     rig.command(0x01);
-    assert_eq!(rig.receive(3), [ACK, 0x11, ACK]);
+    assert_eq!(rig.frames(&[1, 1, 1]), [ACK, 0x11, ACK]);
 }
 
 // ---------------------------------------------------------------------------
@@ -544,7 +604,7 @@ fn under_rdp_only_the_get_commands_are_accepted() {
     let rig = Rig::with(flash(Some(0x3fef_fe00 & !u64::from(OPTR_NBOOT0))), &[]);
     assert!(rig.boot.active());
     rig.command(0x02);
-    assert_eq!(rig.receive(5), [ACK, 0x01, 0x04, 0x43, ACK]);
+    assert_eq!(rig.frames(&[1, 3, 1]), [ACK, 0x01, 0x04, 0x43, ACK]);
     for cmd in [0x11, 0x21, 0x31, 0x32, 0x44, 0x45] {
         rig.command(cmd);
         assert_eq!(rig.reply(), NACK, "{cmd:#x}");
@@ -610,8 +670,15 @@ fn a_debug_peek_consumes_nothing() {
     assert_eq!(rig.bus.peek(), ACK);
     assert_eq!(rig.bus.peek(), ACK);
     assert_eq!(rig.bus.read(Ack::Ack), ACK);
-    assert_eq!(rig.bus.peek(), 0x11);
+    // The ACK frame is over; the version is the next transaction's.
+    assert_eq!(rig.bus.peek(), 0xff);
     rig.bus.stop();
+    assert!(rig.bus.start(Rig::addr(), Direction::Read).is_ack());
+    assert_eq!(rig.bus.peek(), 0x11);
+    assert_eq!(rig.bus.peek(), 0x11);
+    assert_eq!(rig.bus.read(Ack::Nack), 0x11);
+    rig.bus.stop();
+    assert_eq!(rig.reply(), ACK);
 }
 
 // ---------------------------------------------------------------------------
@@ -645,35 +712,104 @@ fn restore(dev: &Sysboot, bytes: &[u8]) {
     Device::load(dev, &mut chunk.reader()).unwrap();
 }
 
+/// The chunk body of a snapshot.
+fn body(bytes: &[u8]) -> Vec<u8> {
+    let reader = StateReader::new(bytes).unwrap();
+    let chunk = reader
+        .load("sysboot", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    let mut r = chunk.reader();
+    r.take(r.remaining()).unwrap().to_vec()
+}
+
+/// A snapshot whose one chunk is `body` at `version`.
+fn wrap(version: u32, body: &[u8]) -> Vec<u8> {
+    let mut shape = MachineShape::new();
+    shape.add_device("sysboot", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("sysboot", CLASS_NAME, version).unwrap();
+        chunk.write_all(body).unwrap();
+    }
+    w.to_vec().unwrap()
+}
+
+/// Load an old snapshot through the registered migrations.
+fn migrate_into(dev: &Sysboot, old: &[u8]) {
+    let mut migrations = Migrations::new();
+    super::migrations(&mut migrations).unwrap();
+    let reader = StateReader::new(old).unwrap();
+    let chunk = reader
+        .load("sysboot", CLASS_NAME, STATE_VERSION, &migrations)
+        .unwrap();
+    Device::load(dev, &mut chunk.reader()).unwrap();
+}
+
+/// What a v2 device would have saved: the v3 body without the frame ends
+/// and the read window.
+fn v2_body(dev: &Sysboot) -> Vec<u8> {
+    let frames = dev.shared.state.lock().tx_ends.len();
+    let v3 = body(&snapshot(dev));
+    v3[..v3.len() - (4 + 4 * frames + 1 + 4)].to_vec()
+}
+
 #[test]
 fn a_version_1_snapshot_migrates_with_nothing_presented() {
     let rig = Rig::blank();
     rig.command(0x02);
     // v1 is v2 without its last byte, `presented`.
-    let now = snapshot(&rig.boot);
-    let reader = StateReader::new(&now).unwrap();
-    let chunk = reader
-        .load("sysboot", CLASS_NAME, STATE_VERSION, &Migrations::new())
-        .unwrap();
-    let mut r = chunk.reader();
-    let body = r.take(r.remaining()).unwrap().to_vec();
-    let mut shape = MachineShape::new();
-    shape.add_device("sysboot", CLASS_NAME).unwrap();
-    let mut w = StateWriter::new(shape);
-    {
-        let mut chunk = w.chunk("sysboot", CLASS_NAME, 1).unwrap();
-        chunk.write_all(&body[..body.len() - 1]).unwrap();
-    }
-    let old = w.to_vec().unwrap();
-    let mut migrations = Migrations::new();
-    super::migrations(&mut migrations).unwrap();
-    let reader = StateReader::new(&old).unwrap();
-    let chunk = reader
-        .load("sysboot", CLASS_NAME, STATE_VERSION, &migrations)
-        .unwrap();
+    let v2 = v2_body(&rig.boot);
     let back = Rig::blank();
-    Device::load(&back.boot, &mut chunk.reader()).unwrap();
-    assert_eq!(snapshot(&back.boot), now);
+    migrate_into(&back.boot, &wrap(1, &v2[..v2.len() - 1]));
+    assert!(!back.boot.shared.state.lock().presented);
+    // What was queued is one frame, as a v2 device read it.
+    assert_eq!(back.receive(5), [ACK, 0x01, 0x04, 0x43, ACK]);
+}
+
+#[test]
+fn a_version_2_snapshot_mid_read_carries_on_as_it_was_reading() {
+    let rig = Rig::blank();
+    rig.command(0x01);
+    assert!(rig.bus.start(Rig::addr(), Direction::Read).is_ack());
+    let v2 = v2_body(&rig.boot);
+    let back = Rig::blank();
+    migrate_into(&back.boot, &wrap(2, &v2));
+    back.bus
+        .restore_transaction(rig.bus.transaction().expect("a transaction is open"));
+    let got: Vec<u8> = (0..3)
+        .map(|i| back.bus.read(if i == 2 { Ack::Nack } else { Ack::Ack }))
+        .collect();
+    back.bus.stop();
+    assert_eq!(got, [ACK, 0x11, ACK]);
+    assert_eq!(back.reply(), 0xff);
+}
+
+#[test]
+fn a_snapshot_mid_frame_round_trips_its_read_window() {
+    let saved = Rig::blank();
+    saved.command(0x00);
+    assert_eq!(saved.reply(), ACK);
+    assert!(saved.bus.start(Rig::addr(), Direction::Read).is_ack());
+    for _ in 0..5 {
+        saved.bus.read(Ack::Ack);
+    }
+    let bytes = snapshot(&saved.boot);
+    let restored = Rig::blank();
+    restore(&restored.boot, &bytes);
+    assert_eq!(
+        hash(&snapshot(&restored.boot)),
+        hash(&bytes),
+        "the state hash"
+    );
+    restored
+        .bus
+        .restore_transaction(saved.bus.transaction().expect("a transaction is open"));
+    // Fourteen bytes of the data frame are left, then nothing of the ACK.
+    let rest: Vec<u8> = (0..15).map(|_| restored.bus.read(Ack::Ack)).collect();
+    restored.bus.stop();
+    assert_eq!(&rest[..14], &COMMANDS[3..]);
+    assert_eq!(rest[14], 0xff);
+    assert_eq!(restored.reply(), ACK);
 }
 
 #[test]
