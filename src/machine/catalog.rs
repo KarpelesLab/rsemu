@@ -44,26 +44,9 @@ use crate::core::registry::Registry;
 use crate::machine::builtin;
 use crate::machine::realize::Bindings;
 use crate::machine::validate::ClassTable;
-use crate::machine::{BuildOptions, Includes, Machine};
+use crate::machine::{BuildOptions, Catalog, Includes, Machine};
 
-/// One machine description this build ships.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CatalogEntry {
-    /// The name `rsemu run <name>` takes, and the file's stem under
-    /// `machines/`.
-    pub name: &'static str,
-    /// One line for `rsemu machines`.
-    pub summary: &'static str,
-    /// The media slots the machine's description names, by slot name.
-    ///
-    /// `rsemu run … --media <slot>=<file>` binds any of them, and the common
-    /// ones have a flag of their own (`--cart`, `--bios`, `--hd0`). Not every
-    /// one is required: a host may bind an empty image to a drive bay or an
-    /// option-ROM socket, and the CLI does so when the slot is left unnamed.
-    pub media: &'static [&'static str],
-    /// The description text itself.
-    pub source: &'static str,
-}
+pub use crate::machine::compose::{BuiltinImage, CatalogEntry};
 
 /// The include loader over the descriptions this build ships.
 ///
@@ -1690,27 +1673,6 @@ pub fn machine(name: &str) -> Option<&'static CatalogEntry> {
     machines().into_iter().find(|m| m.name == stem)
 }
 
-/// An image this build carries for one of a machine's media slots.
-///
-/// A machine that has one demonstrates itself with **nothing downloaded and no
-/// licence question** (`ROADMAP.md` §1): rsemu's own monitors, and the 1976 Woz
-/// Monitor, which is public domain (`dev::wdc::wozmon` records the
-/// determination). It is what `rsemu run beneater-6502` binds when no `--rom`
-/// is given and what `--monitor wozmon` selects instead, and — because the wasm
-/// ABI has no command line — it is the only way a browser visitor can run one
-/// of these at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BuiltinImage {
-    /// How a host names it: `rsmon`, `wozmon`, the CLI's `--monitor <name>`.
-    pub name: &'static str,
-    /// One line about what it is, for a picker or a listing.
-    pub summary: &'static str,
-    /// Which of the machine's media slots it belongs in.
-    pub slot: &'static str,
-    /// The bytes themselves, compiled in.
-    pub bytes: &'static [u8],
-}
-
 /// The images this build carries for `machine`, the first being its default.
 ///
 /// Empty for a machine that ships none, which is most of them: a PC's BIOS and
@@ -1780,16 +1742,20 @@ pub fn generated_bios(machine: &str, file: &str, text: &str) -> Option<Vec<u8>> 
     }
     #[cfg(feature = "fw-pcbios")]
     {
-        Some(
-            crate::fw::pcbios::image_for_machine(file, text)
-                .unwrap_or_else(|_| crate::fw::pcbios::image()),
-        )
+        Some(pcbios_image(file, text))
     }
     #[cfg(not(feature = "fw-pcbios"))]
     {
         let _ = (file, text);
         None
     }
+}
+
+/// rsemu's own BIOS, assembled for the description `file`/`text`, or the
+/// shipped board's when the firmware cannot read that description.
+#[cfg(feature = "fw-pcbios")]
+fn pcbios_image(file: &str, text: &str) -> Vec<u8> {
+    crate::fw::pcbios::image_for_machine(file, text).unwrap_or_else(|_| crate::fw::pcbios::image())
 }
 
 /// The Apple 1's socket: rsemu's own monitor, and nothing of unclear
@@ -2680,6 +2646,49 @@ pub fn build_options() -> Result<BuildOptions> {
         .with_bindings(bindings()?)
         .with_includes(includes())
         .with_migrations(crate::machine::default_migrations()?))
+}
+
+/// This build's whole catalog as a [`Catalog`] value: the [`registry`],
+/// [`bindings`], [`classes`], [`default_migrations`](crate::machine::default_migrations),
+/// [`machines`], [`templates`], [`builtins`] and [`generated_bios`], under the
+/// family key `rsemu`.
+///
+/// [`Catalog::build`] on it builds exactly what [`build_catalog_with_hosts`]
+/// does. Today it is filled from this module's tables in one piece; as the
+/// families learn to register themselves (`docs/split/design.md` §5, A4) it
+/// becomes the composition of their `register` functions, with the same
+/// result.
+///
+/// # Errors
+///
+/// As [`build_options`].
+pub fn compose() -> Result<Catalog> {
+    let mut catalog = Catalog::new();
+    catalog.family("rsemu", |c| {
+        *c.registry_mut() = registry()?;
+        *c.bindings_mut() = bindings()?;
+        *c.classes_mut() = classes();
+        *c.migrations_mut() = crate::machine::default_migrations()?;
+        for entry in machines() {
+            c.add_machine(entry)?;
+            let images = builtins(entry.name);
+            if !images.is_empty() {
+                c.add_builtins(entry.name, images);
+            }
+            #[cfg(feature = "fw-pcbios")]
+            if has_generated_bios(entry.name) {
+                c.add_generated_firmware(
+                    entry.name,
+                    crate::machine::GeneratedFirmware::new(GENERATED_BIOS_SLOT, pcbios_image),
+                );
+            }
+        }
+        for (name, source) in templates() {
+            c.add_template(name, source)?;
+        }
+        Ok(())
+    })?;
+    Ok(catalog)
 }
 
 /// Build a shipped machine by catalog name.

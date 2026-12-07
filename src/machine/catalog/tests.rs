@@ -282,6 +282,87 @@ fn every_shipped_machine_resumes_from_its_own_snapshot() {
     }
 }
 
+/// The [`Catalog`] value and the free functions are one catalog: every
+/// shipped board, built through each, comes out with the same state hash —
+/// at power-on and after running. This is what lets the families take the
+/// registration over one at a time (`docs/split/design.md` §5, A4) with a
+/// test that says whether anything moved.
+#[test]
+fn a_composed_catalog_builds_every_board_the_free_functions_do() {
+    use crate::core::clock::GlobalTime;
+    const SPAN: GlobalTime = GlobalTime::from_nanos(200_000);
+    let composed = compose().expect("the catalog composes");
+    assert_eq!(composed.machines(), machines().as_slice());
+    assert_eq!(composed.templates(), templates().as_slice());
+    assert!(composed.has_family("rsemu"));
+    let registry = registry().expect("a registry");
+    for entry in machines() {
+        assert_eq!(composed.builtins(entry.name), builtins(entry.name));
+        assert_eq!(
+            composed.generated_firmware(entry.name).is_some(),
+            has_generated_bios(entry.name),
+            "{}",
+            entry.name
+        );
+        let params = small_memory(entry.source);
+        let fill = |mut options: BuildOptions| {
+            for slot in entry.media {
+                options
+                    .realize
+                    .media
+                    .insert(*slot, fixture(entry.name, slot));
+            }
+            options.resolve.params.extend(params.iter().cloned());
+            options
+        };
+        let old = fill(build_options().expect("this build's classes"));
+        let new = fill(composed.build_options());
+        let mut a = crate::machine::build(entry.name, entry.source, &registry, &old)
+            .unwrap_or_else(|e| panic!("{}: {e}", entry.name));
+        let mut b = crate::machine::build(entry.name, entry.source, composed.registry(), &new)
+            .unwrap_or_else(|e| panic!("{}: {e}", entry.name));
+        let hash = |m: &Machine| m.state_hash().expect("a deterministic board hashes");
+        assert_eq!(hash(&a), hash(&b), "{}: at power-on", entry.name);
+        a.run_for(SPAN).expect("it runs");
+        b.run_for(SPAN).expect("it runs");
+        assert_eq!(hash(&a), hash(&b), "{}: after running", entry.name);
+    }
+}
+
+/// [`Catalog::build`] is [`build_catalog_with_hosts`], packaged — for a board
+/// that `include`s its chip, too — and the machine it builds carries the
+/// build's migrations, so its snapshot loads into the other one.
+#[cfg(all(feature = "machine-apple1", feature = "machine-k210"))]
+#[test]
+fn catalog_build_is_build_catalog() {
+    use crate::core::clock::GlobalTime;
+    let composed = compose().expect("the catalog composes");
+    for name in ["apple1", "k210"] {
+        let entry = machine(name).expect("shipped");
+        let media: Vec<(&str, &[u8])> = entry
+            .media
+            .iter()
+            .map(|slot| (*slot, fixture(entry.name, slot)))
+            .collect();
+        let (mut a, _) = build_catalog_with_hosts(name, &media).expect("it builds");
+        let (mut b, _) = composed.build(name, &media).expect("it builds");
+        a.run_for(GlobalTime::from_nanos(500_000)).expect("it runs");
+        b.run_for(GlobalTime::from_nanos(500_000)).expect("it runs");
+        assert_eq!(a.state_hash().unwrap(), b.state_hash().unwrap(), "{name}");
+        assert_eq!(
+            b.migrations().steps_for("flash.spinor"),
+            a.migrations().steps_for("flash.spinor")
+        );
+        let saved = b.save().expect("it snapshots");
+        a.load(&saved).expect("and the other takes it");
+    }
+    let e = composed
+        .build("megadrive", &[])
+        .expect_err("no megadrive")
+        .to_string();
+    assert!(e.contains("megadrive") && e.contains("`apple1`"), "{e}");
+}
+
 #[test]
 fn an_unknown_machine_lists_what_there_is() {
     let e = build_catalog("megadrive", &[])
