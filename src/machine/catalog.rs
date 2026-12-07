@@ -1919,6 +1919,8 @@ fn families() -> Vec<(&'static str, Register)> {
     out.push(("dev-mos", crate::dev::mos::register));
     #[cfg(feature = "dev-mac")]
     out.push(("dev-mac", crate::dev::mac::register));
+    #[cfg(feature = "dev-pc")]
+    out.push(("dev-pc", crate::dev::pc::register));
     out.push(("rsemu-unmoved", unmoved));
     out
 }
@@ -1940,10 +1942,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::sgx::register(reg)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::register(reg)?;
-        #[cfg(feature = "dev-pc")]
-        crate::dev::pc::register(reg)?;
-        #[cfg(feature = "dev-q35")]
-        crate::dev::q35::register(reg)?;
         #[cfg(any(
             feature = "dev-stm32",
             feature = "dev-stm32-dma",
@@ -2000,10 +1998,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::sgx::bind(b)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::bind(b)?;
-        #[cfg(feature = "dev-pc")]
-        crate::dev::pc::bind(b)?;
-        #[cfg(feature = "dev-q35")]
-        crate::dev::q35::bind(b)?;
         #[cfg(any(
             feature = "dev-stm32",
             feature = "dev-stm32-dma",
@@ -2121,14 +2115,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         }
         #[cfg(feature = "dev-samd51")]
         for schema in crate::dev::samd51::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-pc")]
-        for schema in crate::dev::pc::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-q35")]
-        for schema in crate::dev::q35::schemas() {
             table.insert(schema);
         }
         let migrations = c.migrations_mut();

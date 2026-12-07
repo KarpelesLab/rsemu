@@ -149,12 +149,33 @@ impl PortPassthrough {
     }
 }
 
+/// Register the PC family: the PC/AT chips and the q35 chipset with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-pc`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-pc", |c| {
+        c.add_classes(register_classes, bind, schemas())?;
+        #[cfg(feature = "dev-q35")]
+        c.add_classes(
+            crate::dev::q35::register,
+            crate::dev::q35::bind,
+            crate::dev::q35::schemas(),
+        )?;
+        Ok(())
+    })
+}
+
 /// Add every class in this module to a registry.
 ///
 /// # Errors
 ///
 /// [`Error::Config`](crate::core::Error::Config) if a name is already claimed.
-pub fn register(reg: &mut Registry) -> Result<()> {
+pub fn register_classes(reg: &mut Registry) -> Result<()> {
     dma::register(reg)?;
     kbc::register(reg)?;
     pic::register(reg)?;
