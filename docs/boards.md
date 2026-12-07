@@ -545,7 +545,8 @@ IPS panel, the AXP192 PMU on I2C0 and the A and B buttons (host keys `a` and
 and MaixPy to Krux's home menu.
 `rsemu run m5stickv --media flash=krux-flash.bin --window`.
 `stm32h743` is the first Cortex-M7: an **STM32H743ZI**, the NUCLEO-H743ZI2's
-part, with the M7's 16 KiB instruction and data caches, its 64 KiB ITCM at
+part, with the M7's double-precision FPU (FPv5-DP-D16, so firmware built
+`-mfpu=fpv5-d16` runs), its 16 KiB instruction and data caches, its 64 KiB ITCM at
 zero and 128 KiB DTCM, 2 MiB of flash in two banks of 128 KiB sectors
 (`st.flash-h7`, with its 256-bit write buffer), 512 KiB of AXI SRAM and the D2
 and D3 SRAMs, and USART3 on the terminal. RCC models the three domains and

@@ -1,4 +1,4 @@
-# Known gaps: cpu-arm-v7m-fp, the FPv4-SP / FPv5-SP floating-point extension
+# Known gaps: cpu-arm-v7m-fp, the FPv4-SP / FPv5-SP / FPv5-DP floating-point extension
 # (src/cpu/arm/v7m/fp.rs, fpisa.rs, and the exception-model hooks in exec.rs).
 #
 # Unlike the other files beside this one, this ledger is not keyed by the name
@@ -34,18 +34,18 @@
 #   * the a64 differential: no divergence.
 #   * the built corpus: 17 of 17 programs pass, four of them floating point.
 # ---------------------------------------------------------------------------
-
-double-precision            # FPv5-D16's F64 arithmetic. `MVFR0.D_Precision`
-                            # reads zero, so the part advertises itself as
-                            # FPv4-SP-D16 / FPv5-SP-D16 -- both of which are
-                            # real configurations -- and every coprocessor 11
-                            # arithmetic encoding is UNDEFINED, which is what a
-                            # single-precision part does. (The doubleword loads,
-                            # stores and core-pair moves are not arithmetic and
-                            # are implemented.) Firmware built
-                            # `-mfpu=fpv5-d16` traps on its first `VADD.F64`
-                            # rather than computing something wrong.
-                            # DDI 0403E A2.5.2, A7.7.
+# 2026-12-07: double precision.
+#
+#   * `double-precision` leaves the list: FPv5-DP-D16, the Cortex-M7 unit an
+#     STM32H7 has, is `part = "cortex-m7fd"` (#187). Every `.F64`
+#     data-processing form runs on the same precision-generic rules as `.F32`,
+#     `MVFR0.D_Precision` reads two, and the single-precision parts still
+#     take UNDEFINED on a double-precision encoding as they do on silicon.
+#     Measured by fptests.rs's double-precision section — the encodings
+#     against `llvm-mc`, results and flags in all four rounding modes and
+#     under FZ and DN — and a differential against the A64 core at double
+#     precision.
+# ---------------------------------------------------------------------------
 
 fpscr.ahp                   # The alternative half-precision format: binary16
                             # with no infinities and no NaNs, reachable only
