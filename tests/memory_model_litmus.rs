@@ -1520,6 +1520,28 @@ mod machine {
     /// the backstop. A healthy run on the author's host takes fifty to
     /// ninety.
     pub(crate) fn run(name: &str, source: &str, image: Vec<u8>, rounds: u32) -> Litmus {
+        // A run whose processors never collided — the plain counter lost
+        // nothing — is a run whose every count is vacuous ([`common`]), and
+        // whether the host overlapped two threads in one short run is the
+        // host scheduler's business: a loaded CI runner can start the second
+        // job of each round after the first has spun out most of it. So such
+        // a run is made again, up to [`super::ATTEMPTS`] times, and the first
+        // one that collided is the one reported. Nothing is weakened: every
+        // check is still made, on one whole run, and a runner that never
+        // collides in any attempt still fails the collision gate.
+        let mut out = run_once(name, source, image.clone(), rounds);
+        for _ in 1..super::ATTEMPTS {
+            if out.plain_lost > 0 || !out.finished {
+                break;
+            }
+            out = run_once(name, source, image.clone(), rounds);
+        }
+        out
+    }
+
+    /// One run of [`run`]: build the board, run it until both processors
+    /// park, and read the record out of guest RAM.
+    fn run_once(name: &str, source: &str, image: Vec<u8>, rounds: u32) -> Litmus {
         let mut m = board(name, source, image);
         assert_eq!(
             m.threading_mode(),
