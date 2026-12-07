@@ -1399,6 +1399,8 @@ impl Usbfs {
     ///   host's cue to retry.
     /// * `STAT_RX = DISABLED`: "all reception requests addressed to this
     ///   endpoint are ignored" (Table 258).
+    /// * The buffer's allocated size does not refuse a `SETUP`: its eight
+    ///   bytes are written whatever `COUNTn_RX` says (see the body).
     /// * On success "the values of DTOG_TX and DTOG_RX bits of the addressed
     ///   endpoint registers are set to 1 and 0 respectively [...] and both
     ///   STAT_TX and STAT_RX are set to '10 (NAK)". `DTOG_RX`'s own
@@ -1431,10 +1433,18 @@ impl Usbfs {
         }
         // A control endpoint is single-buffered ("Endpoint 0 is always used
         // for control transfer in single-buffer mode", §40.4.1): slot 1 is RX.
+        // The eight bytes always land at ADDRn_RX, whatever COUNTn_RX
+        // allocates: a SETUP is never refused (USB 2.0 §8.5.3: a device
+        // "must accept" it and cannot STALL or NAK it), and firmware in the
+        // field leaves COUNT0_RX at zero between control transfers and
+        // enumerates on silicon. RM0434 §40.5.2 states its overrun rule for
+        // "OUT/SETUP" alike; for a SETUP that reading would STALL the next
+        // request of such a device, so this departs from it. The CRC is
+        // still cut at the allocated size.
         let bytes = packet.encode();
         if !state.receive(n, 1, &bytes) {
-            // The overrun rule is stated for "OUT/SETUP" alike (§40.5.2).
-            return Status::Stall;
+            let (addr, _) = state.slot(n, 1);
+            state.pma_write(addr, &bytes);
         }
         state.set_rx_count(n, 1, bytes.len());
         state.complete_rx(n, true);

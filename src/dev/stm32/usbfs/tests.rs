@@ -647,6 +647,20 @@ fn a_setup_on_a_stalled_or_naked_control_endpoint_is_still_taken() {
 }
 
 #[test]
+fn a_setup_is_taken_whatever_the_buffer_allocates() {
+    // COUNT0_RX zeroed between control transfers: no room allocated.
+    let f = fixture();
+    f.enumerate_ready();
+    f.pma_write(0x06, &0u16.to_le_bytes());
+    f.wr(OFF_ISTR, 0);
+    let setup = host::set_address(DeviceAddress(1));
+    assert_eq!(f.bus.setup(DeviceAddress::DEFAULT, 0, setup), Status::Ack);
+    assert_eq!(f.pma_read(0x40, 8), setup.encode(), "the eight setup bytes");
+    assert_eq!(rd16(&f, 0x06) & COUNT_MASK, 8, "the byte count");
+    assert_eq!(f.ep(0) & (EP_CTR_RX | EP_SETUP), EP_CTR_RX | EP_SETUP);
+}
+
+#[test]
 fn a_setup_while_ctr_rx_is_pending_is_dropped_without_a_handshake() {
     let f = fixture();
     f.enumerate_ready();
