@@ -205,9 +205,9 @@ def sources(name, p):
 
 def not_here(name, p):
     if p["line"] == "l4p":
-        return """# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LPTIM1/2, SAI1/2, DFSDM1, TSC,
-# DCMI, DMA2D and GFXMMU: none has a class in the tree, and an access to any
-# of their addresses is a BusFault. PKA is not on this die
+        return """# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LPTIM1/2, SAI1/2, DFSDM1, DCMI,
+# DMA2D and GFXMMU: none has a class in the tree, and an access to any of
+# their addresses is a BusFault. PKA is not on this die
 # (`stm32l4s5xx.h` has no PKA_BASE). The HSI48 answers `CRRCR.HSI48RDY`
 # (`st.rcc`, `variant = "l4plus"`) and drives nothing; the CRS is placed
 # with no sync source, so its trim is storage. The USB OTG FS is
@@ -226,8 +226,8 @@ def not_here(name, p):
 """
     if p["line"] == "l47":
         return """# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1, LCD, LPTIM1/2, SWPMI1,
-# SAI1/2, DFSDM1, TSC and QUADSPI: none has a class in the tree, and
-# an access to any of their addresses is a BusFault. The USB OTG FS is
+# SAI1/2, DFSDM1 and QUADSPI: none has a class in the tree, and an
+# access to any of their addresses is a BusFault. The USB OTG FS is
 # placed (`usb.dwc2`, `variant = "l4"`, at the end of this file), with its
 # 48 MHz clock a fixed domain: `RCC_CCIPR.CLK48SEL` is not modelled. The
 # firewall has a class (`st.firewall`) and is not placed: it sits in the
@@ -240,7 +240,7 @@ def not_here(name, p):
 # not survive text extraction legibly).
 """
     return """# DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1/2, LCD, LPTIM1/2, SWPMI1, SAI1/2,
-# DFSDM1, TSC, QUADSPI, DCMI and DMA2D: none has a class in the tree, and an
+# DFSDM1, QUADSPI, DCMI and DMA2D: none has a class in the tree, and an
 # access to any of their addresses is a BusFault. The HSI48 answers
 # `CRRCR.HSI48RDY` (`st.rcc`, `variant = "l49"`) and drives nothing; the CRS
 # is placed with no sync source, so its trim is storage. The USB OTG FS is
@@ -352,6 +352,37 @@ def otg_fs(p):
         "  # here: the VDDUSB isolation is not modelled.",
         "  wire rcc.ahb2en12 -> otgfs.enable",
         "  wire rcc.ahb2rst12 -> otgfs.reset",
+    ]
+
+
+def tsc(p):
+    """The touch sensing controller: object, region, vector and RCC gate.
+
+    Every part here has one, at one address, on one vector and one gate bit:
+    RM0351 Tables 1 and 2 and RM0432 Table 1 put it at 0x4002 4000 (1 KB),
+    RM0351 Table 61 and RM0432 Table 76 at position 77 ("TSC global
+    interrupt", 0x0000 0174), and both RCC chapters at bit 16 of
+    AHB1ENR/AHB1RSTR.
+    """
+    manual = "RM0432 Rev 9 §31" if p["line"] == "l4p" else "RM0351 Rev 11 §26"
+    return [
+        "",
+        "  # ---------------------------------------------------------------------",
+        f"  # TSC, the touch sensing controller ({manual}; src/dev/stm32/tsc.rs)",
+        "  # ---------------------------------------------------------------------",
+        "  # Eight analog I/O groups, timed on HCLK. What its electrodes read is the",
+        "  # host object `tsc` (`dev::stm32::tsc::touch`): untouched, every channel",
+        "  # counts a flat 1000; a full finger takes 200 off. `keys` names keys over",
+        "  # the electrodes for the host keyboard. The AF9 pins are not modelled:",
+        "  # the electrodes are the host object, not the GPIO pads.",
+        "  object tsc \"st.tsc\" { clock = hclk, port = \"tsc\", keys = tsc-keys }",
+        "  # `TSC_BASE`, 0x40024000: \"0x4002 4000 - 0x4002 43FF 1 KB TSC\".",
+        "  map mem ahb1-base + 0x4000 size 0x54 = tsc",
+        "  # `TSC_IRQn`, position 77: \"TSC global interrupt\".",
+        "  wire tsc.irq -> cpu.irq77",
+        "  # `RCC_AHB1ENR_TSCEN_Pos` and `RCC_AHB1RSTR_TSCRST_Pos`, both 16.",
+        "  wire rcc.ahb1en16 -> tsc.enable",
+        "  wire rcc.ahb1rst16 -> tsc.reset",
     ]
 
 
@@ -475,6 +506,10 @@ def body(name, p):
     w("  # (`cpu.arm.v7m`'s `engine`, which needs `cpu-arm-v7m-lift` and `jit`).")
     w("  # All three reach the same state hash; the interpreter is the oracle.")
     w('  param engine  = "interp"')
+    w("  # The keys a board lays over the touch sensing controller's electrodes,")
+    w("  # `name=Gx_IOy+Gx_IOy, ...` (`st.tsc`'s `keys`; see \"TSC\" below).")
+    w("  # Empty: the electrodes are there, touched by channel, with no names.")
+    w('  param tsc-keys = ""')
     if l4p:
         w("  # The SPI buses the OCTOSPI I/O manager's two ports are. A board's")
         w("  # serial memory goes on one of them (see \"OCTOSPI1, OCTOSPI2\" below).")
@@ -1221,6 +1256,7 @@ def body(name, p):
     w("  wire dbgmcu.iwdg -> iwdg.freeze")
     w("  wire dbgmcu.wwdg -> wwdg.freeze")
     out.extend(otg_fs(p))
+    out.extend(tsc(p))
     if fw:
         out.extend(firewall(p))
     if l4p:

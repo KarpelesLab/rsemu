@@ -101,7 +101,7 @@ Every peripheral `stm32l476xx.h` defines, and what stands at its address.
 | SWPMI1 | `0x40008800` | no class | 76 | APB1ENR2 2 |
 | SAI1, SAI2 | `0x40015400`, `0x40015800` | no class | 74, 75 | APB2ENR 21, 22 |
 | DFSDM1 | `0x40016000` | no class | 42, 61–63 | APB2ENR 24 |
-| TSC | `0x40024000` | no class | 77 | AHB1ENR 16 |
+| TSC | `0x40024000` | `st.tsc`: the charge-transfer acquisition on HCLK, counting host electrodes (port `tsc`, keys from `tsc-keys`); the AF9 pins are not modelled | 77 | AHB1ENR 16 |
 | QUADSPI | `0xA0001000` (memory at `0x90000000`) | no class | 71 | AHB3ENR 8 |
 | FMC, NAND bank 3 memory | `0x80000000` | not mapped (`st.fmc` stores the NAND registers only) | 48 | AHB3ENR 0 |
 
@@ -349,7 +349,7 @@ on.
 ### Not here, on this part
 
 DCMI, DMA2D, GFXMMU, the DAC, the comparators and op-amps, LPTIM1/2,
-SAI1/2, DFSDM1, TSC and CAN1 have no class and are unmapped. The AES
+SAI1/2, DFSDM1 and CAN1 have no class and are unmapped. The AES
 block's suspend registers (`SUSPxR`) are storage: a message suspended and
 resumed works only because the model keeps its own context. There
 is no PKA on this die (`stm32l4s5xx.h` defines none). `SYSCFG_MEMRMP.FB_MODE`

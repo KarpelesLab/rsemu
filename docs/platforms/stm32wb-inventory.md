@@ -107,7 +107,7 @@ RCC registers are offsets in `RCC_TypeDef`: `AHB1ENR` `0x48`, `AHB2ENR`
 | DMA2 | `0x4002_0400` | `0xAC` | `st.dma` `variant = "channel"` | 55–61 `DMA2_Channel1`–`7` | `AHB1ENR.DMA2EN` 1 / 1 |
 | DMAMUX1 | `0x4002_0800` | `0x148` | `st.dmamux` `channels = 14`, `requests = 64`; `ch0`–`ch6` → `dma1.req1`–`req7`, `ch7`–`ch13` → `dma2.req1`–`req7` | 62 `DMAMUX1_OVR_IRQn` | `AHB1ENR.DMAMUX1EN` 2 / 2 |
 | CRC | `0x4002_3000` | `0x18` | `st.crc` `variant = "u5"` (v2 with a 32-bit `IDR`, RM0434 §17.4.2) | — | `AHB1ENR.CRCEN` 12 / 12 |
-| TSC (WB55 only) | `0x4002_4000` | 1K | **no class** | 39 `TSC_IRQn` | `AHB1ENR.TSCEN` 16 / 16 |
+| TSC (WB55 only) | `0x4002_4000` | `0x54` | `st.tsc` `groups = 7` (electrodes on the host port `tsc`) | 39 `TSC_IRQn` | `AHB1ENR.TSCEN` 16 / 16 |
 | GPIOA | `0x4800_0000` | `0x2C` | `st.gpio` `variant = "wb"`, `moder-reset = 0xABFFFFFF`, `ospeedr-reset = 0x0C000000`, `pupdr-reset = 0x64000000` | — (EXTI) | `AHB2ENR.GPIOAEN` 0 / 0 |
 | GPIOB | `0x4800_0400` | `0x2C` | `st.gpio` `variant = "wb"`, `moder-reset = 0xFFFFFEBF`, `ospeedr-reset = 0x000000C0`, `pupdr-reset = 0x00000100` | — | `AHB2ENR.GPIOBEN` 1 / 1 |
 | GPIOC | `0x4800_0800` | `0x2C` | `st.gpio` `variant = "wb"`, `moder-reset = 0xFFFFFFFF` | — | `AHB2ENR.GPIOCEN` 2 / 2 |
@@ -282,7 +282,7 @@ TIM17_CH1/UP; 37/38 AES1_IN/OUT; 39/40 AES2_IN/OUT. Trigger and sync inputs:
 
 ## Peripherals with no class in the tree
 
-ADC1, AES1, AES2, PKA, QUADSPI, SAI1, LPTIM1, LPTIM2, COMP, TSC, LCD,
+ADC1, AES1, AES2, PKA, QUADSPI, SAI1, LPTIM1, LPTIM2, COMP, LCD,
 the radio blocks. A board that leaves them unmapped takes a bus fault on the
 first access; `UnassignedPolicy` or stub RAM is the board's choice. HAL's
 `SystemClock_Config` for a WB touches none of them; ST's BLE examples enable

@@ -215,6 +215,7 @@ features! {
     "dev-stm32-hsem",
     "dev-stm32-crs",
     "dev-stm32-adc",
+    "dev-stm32-tsc",
     "dev-stm32-wb-cpu2",
     "machine-stm32f407",
     "machine-stm32f427",

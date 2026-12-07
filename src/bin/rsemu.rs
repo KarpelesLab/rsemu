@@ -3048,6 +3048,11 @@ fn input_sinks(hosts: &HostObjects) -> Vec<Arc<dyn rsemu::host::input::InputSink
     if let Some(keys) = rsemu::host::input::keypad::KeypadSink::open(hosts) {
         sinks.push(Arc::new(keys));
     }
+    // The keys a board laid over an STM32 TSC's electrodes, by the same names.
+    #[cfg(feature = "dev-stm32-tsc")]
+    if let Some(keys) = rsemu::host::input::tsc::TscKeySink::open(hosts) {
+        sinks.push(Arc::new(keys));
+    }
     sinks
 }
 

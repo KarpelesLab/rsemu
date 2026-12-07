@@ -24,11 +24,19 @@
 //! membrane keypad labelled `0`–`9`, `*`, `#`, `A`–`D` is typed on directly,
 //! and a joystick HAT whose layout says `up,down,left,right,press,key1,key2,key3`
 //! is played with the arrows, Return and `1`–`3`.
+//!
+//! The same names reach the keys a board lays over an STM32 touch sensing
+//! controller's electrodes (`host::input::tsc`), which is why [`names_for`]
+//! is here whichever of the two a build has.
 
+#[cfg(feature = "dev-keypad-matrix")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::{InputEvent, InputSink, Keysym};
+use super::Keysym;
+#[cfg(feature = "dev-keypad-matrix")]
+use super::{InputEvent, InputSink};
+#[cfg(feature = "dev-keypad-matrix")]
 use crate::dev::keypad::Keys;
 
 /// The button names a host key stands for, most specific first.
@@ -68,11 +76,13 @@ pub fn names_for(keysym: Keysym) -> Vec<alloc::string::String> {
 }
 
 /// An [`InputSink`] that presses a `keypad.matrix`'s keys by name.
+#[cfg(feature = "dev-keypad-matrix")]
 #[derive(Debug)]
 pub struct KeypadSink {
     keys: Arc<Keys>,
 }
 
+#[cfg(feature = "dev-keypad-matrix")]
 impl KeypadSink {
     /// Press the keys of `keys`.
     #[must_use]
@@ -90,6 +100,7 @@ impl KeypadSink {
     }
 }
 
+#[cfg(feature = "dev-keypad-matrix")]
 impl InputSink for KeypadSink {
     fn deliver(&self, event: InputEvent) {
         let InputEvent::Key { keysym, down } = event else {
@@ -103,5 +114,5 @@ impl InputSink for KeypadSink {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dev-keypad-matrix"))]
 mod tests;

@@ -54,6 +54,7 @@
 //! | [`rng`] | `st.rng` | the random number generator: `CR`/`SR`/`DR`, both error paths, and a stream the machine seeds |
 //! | [`adc`] | `st.adc` | the STM32L4 ADC block or, by `variant = "h7"`, the H7's sixteen-bit one: ADC1–3 and their common registers, converting the levels a board puts on each channel |
 //! | [`hsem`] | `st.hsem` | the STM32WB hardware semaphore: thirty-two locks CPU1 and CPU2 share, clear-by-key, and a free interrupt per core |
+//! | [`tsc`] | `st.tsc` | the L4/L4+/WB touch sensing controller: the charge-transfer acquisition, its group counters, `EOAF`/`MCEF` and the interrupt, counting host electrodes a board can lay keys over |
 //! | [`crs`] | `st.crs` | the clock recovery system: the HSI48 trim and sync configuration registers, a software sync that is always in step, and its interrupt |
 //! | [`wb_cpu2`] | `st.wb-cpu2` | the STM32WB's CPU2 as its firmware behaves: the SRAM2 mailbox, the system channel, and a BLE stack that answers every HCI/ACI command with no radio behind it |
 //! | [`ipcc`] | `st.ipcc` | the STM32WB inter-processor mailbox doorbells: six channels each way between CPU1 and CPU2, and their four interrupts |
@@ -289,6 +290,10 @@ pub mod crs;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-adc")))]
 pub mod adc;
 
+#[cfg(feature = "dev-stm32-tsc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-tsc")))]
+pub mod tsc;
+
 #[cfg(feature = "dev-stm32-wb-cpu2")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-wb-cpu2")))]
 pub mod wb_cpu2;
@@ -429,6 +434,8 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
     crs::register(registry)?;
     #[cfg(feature = "dev-stm32-adc")]
     adc::register(registry)?;
+    #[cfg(feature = "dev-stm32-tsc")]
+    tsc::register(registry)?;
     #[cfg(feature = "dev-stm32-wb-cpu2")]
     wb_cpu2::register(registry)?;
     Ok(())
@@ -540,6 +547,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     crs::bind(bindings)?;
     #[cfg(feature = "dev-stm32-adc")]
     adc::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-tsc")]
+    tsc::bind(bindings)?;
     #[cfg(feature = "dev-stm32-wb-cpu2")]
     wb_cpu2::bind(bindings)?;
     Ok(())
@@ -648,6 +657,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(crs::schema());
     #[cfg(feature = "dev-stm32-adc")]
     out.push(adc::schema());
+    #[cfg(feature = "dev-stm32-tsc")]
+    out.push(tsc::schema());
     #[cfg(feature = "dev-stm32-wb-cpu2")]
     out.push(wb_cpu2::schema());
     out

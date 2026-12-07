@@ -41,7 +41,7 @@
 # ---------------------------------------------------------------------------
 #
 # DAC1, OPAMP1/2, COMP1/2, VREFBUF, CAN1/2, LCD, LPTIM1/2, SWPMI1, SAI1/2,
-# DFSDM1, TSC, QUADSPI, DCMI and DMA2D: none has a class in the tree, and an
+# DFSDM1, QUADSPI, DCMI and DMA2D: none has a class in the tree, and an
 # access to any of their addresses is a BusFault. The HSI48 answers
 # `CRRCR.HSI48RDY` (`st.rcc`, `variant = "l49"`) and drives nothing; the CRS
 # is placed with no sync source, so its trim is storage. The USB OTG FS is
@@ -69,6 +69,10 @@ machine "stm32l496" {
   # (`cpu.arm.v7m`'s `engine`, which needs `cpu-arm-v7m-lift` and `jit`).
   # All three reach the same state hash; the interpreter is the oracle.
   param engine  = "interp"
+  # The keys a board lays over the touch sensing controller's electrodes,
+  # `name=Gx_IOy+Gx_IOy, ...` (`st.tsc`'s `keys`; see "TSC" below).
+  # Empty: the electrodes are there, touched by channel, with no names.
+  param tsc-keys = ""
 
   # The memory map: `FLASH_BASE`, `SRAM1_BASE`, `SRAM2_BASE` and the
   # `xxxPERIPH_BASE` definitions of stm32l496xx.h.
@@ -673,6 +677,23 @@ machine "stm32l496" {
   # here: the VDDUSB isolation is not modelled.
   wire rcc.ahb2en12 -> otgfs.enable
   wire rcc.ahb2rst12 -> otgfs.reset
+
+  # ---------------------------------------------------------------------
+  # TSC, the touch sensing controller (RM0351 Rev 11 §26; src/dev/stm32/tsc.rs)
+  # ---------------------------------------------------------------------
+  # Eight analog I/O groups, timed on HCLK. What its electrodes read is the
+  # host object `tsc` (`dev::stm32::tsc::touch`): untouched, every channel
+  # counts a flat 1000; a full finger takes 200 off. `keys` names keys over
+  # the electrodes for the host keyboard. The AF9 pins are not modelled:
+  # the electrodes are the host object, not the GPIO pads.
+  object tsc "st.tsc" { clock = hclk, port = "tsc", keys = tsc-keys }
+  # `TSC_BASE`, 0x40024000: "0x4002 4000 - 0x4002 43FF 1 KB TSC".
+  map mem ahb1-base + 0x4000 size 0x54 = tsc
+  # `TSC_IRQn`, position 77: "TSC global interrupt".
+  wire tsc.irq -> cpu.irq77
+  # `RCC_AHB1ENR_TSCEN_Pos` and `RCC_AHB1RSTR_TSCRST_Pos`, both 16.
+  wire rcc.ahb1en16 -> tsc.enable
+  wire rcc.ahb1rst16 -> tsc.reset
 
   # ---------------------------------------------------------------------
   # The firewall (RM0351 Rev 11 §4; src/dev/stm32/firewall.rs)

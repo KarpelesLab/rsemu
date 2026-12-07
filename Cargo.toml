@@ -343,6 +343,7 @@ full = [
     "dev-stm32-hsem",
     "dev-stm32-crs",
     "dev-stm32-adc",
+    "dev-stm32-tsc",
     "dev-stm32-wb-cpu2",
     "machine-stm32f407",
     "machine-stm32f427",
@@ -3411,6 +3412,24 @@ dev-stm32-crs = []
 # consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-adc = []
 
+# `st.tsc`, the touch sensing controller of the STM32L4, L4+ and WB (RM0351
+# S26, RM0432 S31, RM0434 S23): the charge-transfer acquisition engine. START
+# runs every enabled analog I/O group in parallel, each counting the charge
+# transfers its sampling capacitor takes to cross V_IH -- timed from the pulse
+# generator (HCLK / 2^PGPSC, CTPH and CTPL, the spread spectrum's mean) as
+# lazily advanced HCLK ticks -- then loads TSC_IOGxCR, sets GxS and EOAF (and
+# MCEF when a group reaches the MCV limit) and raises its interrupt. What the
+# counts read comes from a host object, the electrodes: a level per channel
+# I/O Gx_IOy, touched through the record/replay seam and carried in the
+# snapshot, with an untouched channel at a flat `baseline` and a finger
+# `touch-delta` lower. A board's `keys` property lays named keys over the
+# electrodes (a key on a row and a column electrode), which the frontend's
+# keyboard presses by name. The pins (IODEF, AF9) are not modelled. Written
+# from ST RM0351 Rev 11 S26; ST's STMTouch library was not read and no
+# emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
+# `unsafe`, no dependencies.
+dev-stm32-tsc = []
+
 # The STM32WB's second core, CPU2, as the firmware on it behaves
 # (src/dev/stm32/wb_cpu2.rs): one class, `st.wb-cpu2`. The real CPU2 runs ST's
 # encrypted wireless stack, which nothing outside ST can run, so this is a bus
@@ -3656,6 +3675,9 @@ machine-stm32wb55 = [
     "dev-stm32-i2c-v2",
     "dev-stm32-spi",
     "dev-stm32-usbfs",
+    # The touch sensing controller (seven groups on this part), on host
+    # electrodes.
+    "dev-stm32-tsc",
 ]
 
 # The STM32WB35 board (machines/stm32wb35.machine): an STM32WB35CE -- the WB55
@@ -3741,6 +3763,9 @@ machine-stm32l476 = [
     "dev-stm32-fmc",
     # ADC1-3, every conversion immediate and every channel a fixed level.
     "dev-stm32-adc",
+    # The touch sensing controller, on host electrodes (`tsc-keys` lays a
+    # keypad over them).
+    "dev-stm32-tsc",
 ]
 
 # The STM32C011 board (machines/stm32c011.machine, and the same chip as a

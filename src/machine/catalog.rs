@@ -2066,6 +2066,7 @@ pub fn registry() -> Result<Registry> {
         feature = "dev-stm32-hsem",
         feature = "dev-stm32-crs",
         feature = "dev-stm32-adc",
+        feature = "dev-stm32-tsc",
         feature = "dev-stm32-wb-cpu2",
         feature = "machine-spi-flash"
     ))]
@@ -2330,6 +2331,7 @@ pub fn bindings() -> Result<Bindings> {
         feature = "dev-stm32-hsem",
         feature = "dev-stm32-crs",
         feature = "dev-stm32-adc",
+        feature = "dev-stm32-tsc",
         feature = "dev-stm32-wb-cpu2",
         feature = "machine-spi-flash"
     ))]
@@ -2627,6 +2629,7 @@ pub fn classes() -> ClassTable {
         feature = "dev-stm32-hsem",
         feature = "dev-stm32-crs",
         feature = "dev-stm32-adc",
+        feature = "dev-stm32-tsc",
         feature = "dev-stm32-wb-cpu2",
         feature = "machine-spi-flash"
     ))]
