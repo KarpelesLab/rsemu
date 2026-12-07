@@ -116,6 +116,7 @@ pub const DOT_DIVIDER: u64 = 2;
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-sms", |c| {
         c.add_classes(register_classes, bind, schemas())?;
+        c.add_pad_hook(io::pads::HOOK);
         Ok(())
     })
 }

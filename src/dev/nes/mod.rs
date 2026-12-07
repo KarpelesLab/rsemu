@@ -63,6 +63,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         )?;
         crate::dev::apu::migrations(c.migrations_mut())?;
         crate::dev::ppu::migrations(c.migrations_mut())?;
+        c.add_pad_hook(input::pads::HOOK);
         Ok(())
     })
 }

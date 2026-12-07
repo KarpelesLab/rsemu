@@ -42,6 +42,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-snes", |c| {
         c.add_classes(register_classes, bind, schemas())?;
         scpu::migrations(c.migrations_mut())?;
+        c.add_pad_hook(input::pads::HOOK);
         Ok(())
     })
 }

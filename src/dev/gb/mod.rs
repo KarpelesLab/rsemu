@@ -101,6 +101,7 @@ pub const MASTER_HZ: u64 = 4_194_304;
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-gb", |c| {
         c.add_classes(register_classes, bind, schemas())?;
+        c.add_pad_hook(joypad::pads::HOOK);
         Ok(())
     })
 }

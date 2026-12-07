@@ -15,8 +15,12 @@ use {
 #[test]
 fn the_catalog_carries_every_consoles_pad_hook() {
     let catalog = crate::machine::catalog::compose().expect("the full catalog");
-    let names: alloc::vec::Vec<&str> = catalog.hooks().pads().iter().map(|h| h.name).collect();
-    let want: alloc::vec::Vec<&str> = PAD_HOOKS.iter().map(|h| h.name).collect();
+    // Each console family registers its own, in whatever order the
+    // composition runs them.
+    let mut names: alloc::vec::Vec<&str> = catalog.hooks().pads().iter().map(|h| h.name).collect();
+    let mut want: alloc::vec::Vec<&str> = PAD_HOOKS.iter().map(|h| h.name).collect();
+    names.sort_unstable();
+    want.sort_unstable();
     assert_eq!(names, want);
     // A build with no machine opened has no pads to find.
     assert!(take_pad(PAD_HOOKS, &crate::core::HostObjects::new()).is_none());
