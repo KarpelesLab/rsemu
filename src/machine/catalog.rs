@@ -769,6 +769,19 @@ pub static M5STICKV: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/m5stickv.machine"),
 };
 
+/// Sipeed's Maix Amigo: [`K210_SOC`] with its 3.5" 320x480 ILI9486 panel on
+/// SPI0's octal 8-bit bus, the FT6x36 touch panel and the AXP173 PMU on I2C,
+/// the OV7740 camera and three buttons — Krux's Amigo. Its description
+/// `include`s k210-soc's and `extends` it.
+#[cfg(feature = "machine-maix-amigo")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-maix-amigo")))]
+pub static MAIX_AMIGO: CatalogEntry = CatalogEntry {
+    name: "maix-amigo",
+    summary: "Sipeed Maix Amigo: a K210 with a 320x480 ILI9486 panel, FT6x36 touch, an AXP173 PMU, an OV7740 camera and three buttons (Krux's Amigo)",
+    media: &["firmware", "flash"],
+    source: include_str!("../../machines/maix-amigo.machine"),
+};
+
 /// An STM32U585AII6Q microcontroller: the U575 plus the HASH processor, as on
 /// the B-U585I-IOT02A Discovery kit.
 #[cfg(feature = "machine-stm32u585")]
@@ -1669,6 +1682,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&K210);
     #[cfg(feature = "machine-m5stickv")]
     out.push(&M5STICKV);
+    #[cfg(feature = "machine-maix-amigo")]
+    out.push(&MAIX_AMIGO);
     #[cfg(feature = "machine-usb-mini")]
     out.push(&USB_MINI);
     #[cfg(feature = "machine-xhci-mini")]

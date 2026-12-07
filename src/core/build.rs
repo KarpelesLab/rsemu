@@ -247,6 +247,7 @@ features! {
     "dev-k210",
     "machine-k210",
     "machine-m5stickv",
+    "machine-maix-amigo",
     "cpu-z80",
     "machine-z80-mini",
     "machine-usb-mini",

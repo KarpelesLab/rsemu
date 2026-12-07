@@ -536,7 +536,7 @@ behaviourally that loads a kflash image from a 16 MiB SPI NOR (read through
 SPI3's XIP window too), starts both harts and answers Kboot's `printf`, a
 SYSCTL that re-rates the clock tree as firmware programs the PLLs, the FPIOA
 pin mux, and a Maix Dock's ST7789 on SPI0 with D/CX on a GPIOHS pin. The chip
-alone is `k210-soc`, which `k210` and `m5stickv` extend.
+alone is `k210-soc`, which `k210`, `m5stickv` and `maix-amigo` extend.
 `docs/platforms/k210.md` has the account.
 `rsemu run k210 --media firmware=maixpy.bin`.
 `m5stickv` is **M5Stack's StickV**: the K210 with its 1.14" 135x240 ST7789
@@ -544,6 +544,12 @@ IPS panel, the AXP192 PMU on I2C0 and the A and B buttons (host keys `a` and
 `b`), from M5Stack's schematic. A Krux release's flash boots through Kboot
 and MaixPy to Krux's home menu.
 `rsemu run m5stickv --media flash=krux-flash.bin --window`.
+`maix-amigo` is **Sipeed's Maix Amigo**: the K210 with its 3.5" 320x480
+ILI9486 panel on SPI0 in octal frame format (the controller's 8-bit MCU bus,
+D/CX on a GPIOHS pin), the FT6x36 touch panel and the AXP173 PMU on I2C0, the
+OV7740 camera and three buttons (host keys `a`, `b` and `c`), wired from the
+firmware that runs on it (MaixPy's Amigo configs, Krux's `maixpy_amigo`).
+`rsemu run maix-amigo --media flash=krux-flash.bin --window`.
 `stm32h743` is the first Cortex-M7: an **STM32H743ZI**, the NUCLEO-H743ZI2's
 part, with the M7's double-precision FPU (FPv5-DP-D16, so firmware built
 `-mfpu=fpv5-d16` runs), its 16 KiB instruction and data caches, its 64 KiB ITCM at

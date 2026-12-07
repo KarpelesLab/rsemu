@@ -377,6 +377,7 @@ full = [
     "dev-k210",
     "machine-k210",
     "machine-m5stickv",
+    "machine-maix-amigo",
     "dev-snes-cart",
     "dev-snes-scpu",
     "machine-snes",
@@ -1304,7 +1305,14 @@ dev-uc81xx = ["bus-spi"]
 # CSX stays low. That is the one thing its pins do that a word-level SPI slave
 # cannot say, so the part has its own bit-level pins, and a word arriving
 # through an SPI bus is clocked through the same shift register. Gamma, power
-# and timing commands are accepted and dropped; the ID reads are not answered.
+# and timing commands are accepted and their parameters stored; the ID reads
+# are not answered.
+#
+# Also the ILI9486 (`variant = "ili9486"`, data sheet V0.01), with INVON/INVOFF
+# and a `glass` polarity, and two more interfaces: `spi4` (bytes and a D/CX
+# pin) and `i8080-8`, the 8-bit 8080 MCU bus reached a byte a frame through an
+# SPI bus with D/CX on a GPIO -- the Kendryte K210's SPI0 in octal frame
+# format, as on the Sipeed Maix Amigo.
 # Needs `bus-spi`. `no_std + alloc`, no dependencies.
 dev-ili9488 = ["bus-spi"]
 
@@ -4101,6 +4109,24 @@ machine-k210 = [
 # and B buttons on GPIO -- the board Krux's `maixpy_m5stickv` build runs on.
 # Adds no dependencies.
 machine-m5stickv = ["machine-k210", "dev-axp192", "dev-keypad-matrix"]
+
+# Sipeed's Maix Amigo (machines/maix-amigo.machine): the K210 of
+# `machine-k210` (its chip-only base, machines/k210-soc.machine) with its 3.5"
+# 320x480 ILI9486 panel on SPI0 in octal frame format (the 8-bit MCU bus, D/CX
+# on a GPIOHS pin), its FT6x36 touch panel and AXP173 PMU on I2C0, its OV7740
+# camera and its three buttons -- the board Krux's `maixpy_amigo` build runs
+# on. Adds no dependencies.
+machine-maix-amigo = [
+    "machine-k210",
+    # The ILI9486 panel.
+    "dev-ili9488",
+    # The AXP173 (`variant = "axp173"`).
+    "dev-axp192",
+    # The FT6x36 touch panel.
+    "dev-ft6x06",
+    # The three buttons.
+    "dev-keypad-matrix",
+]
 
 # The Zilog Z80 core (src/cpu/z80): a cycle-accurate interpreter covering the
 # base, CB, ED, DD/FD and DDCB/FDCB pages, the undocumented IX/IY halves, SLL

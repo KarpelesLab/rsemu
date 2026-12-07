@@ -1098,6 +1098,8 @@ fn fixture(machine: &str, slot: &str) -> &'static [u8] {
         ("k210" | "k210-soc", "firmware" | "flash") => &[],
         #[cfg(feature = "machine-m5stickv")]
         ("m5stickv", "firmware" | "flash") => &[],
+        #[cfg(feature = "machine-maix-amigo")]
+        ("maix-amigo", "firmware" | "flash") => &[],
         // `jal x0, 0` — the RV32 jump-to-itself, which is the whole
         // four-byte program needed to prove the board realizes and the hart
         // fetches. `tests/usb_msd.rs` supplies the one that enumerates a

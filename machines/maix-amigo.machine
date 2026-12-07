@@ -1,0 +1,131 @@
+# maix-amigo — Sipeed's Maix Amigo: a Kendryte K210 with a 3.5" 320 x 480
+# ILI9486 panel on the 8-bit MCU bus, an FT6x36 capacitive touch panel, an
+# AXP173 power-management IC, a camera and three buttons.
+#
+#   rsemu run maix-amigo --media flash=krux-flash.bin --window
+#   rsemu run maix-amigo --media flash=flash.bin --screenshot shot.png
+#
+# machines/k210-soc.machine — the chip, its 26 MHz crystal and its 16 MiB
+# boot flash on SPI3 — with what Sipeed puts around it. The `firmware` slot
+# (an application, loaded as the ROM would) and the `flash` slot (the whole
+# part) are the base's; Krux's `maixpy_amigo` release is a flash: Kboot at 0,
+# MaixPy at 0x80000.
+#
+# Sources. The firmware that runs on the board, read for the facts it states
+# about the board, under permissive licences: Sipeed's MaixPy-v1
+# (Apache-2.0; `components/drivers/lcd` — `lcd_mcu.c`, `st7789.c`, `lcd.h` —
+# and `py_lcd.c`, MIT, OpenMV), its Amigo board configs
+# (`components/boards/config/amigo.config.json`,
+# `projects/maixpy_amigo_ips/builtin_py/_boot.py`), and Krux (MIT; its
+# `maixpy_amigo` `board.py` and `pmu.py`, and `src/krux/display.py`,
+# `touchscreens/ft6x36.py`, `camera.py`, `krux_settings.py`). The panel's
+# behaviour is the ILITEK ILI9486 data sheet's (src/dev/ilitek/ili9488.rs).
+# Sipeed's Amigo schematic was not to hand: a fact below marked `[?]` is the
+# firmware's word for the wiring, not a drawing's.
+#
+# ---------------------------------------------------------------------------
+# The wiring
+# ---------------------------------------------------------------------------
+#
+#   LCD    CS IO36 (SPI0_SS3)   RST IO37   D/CX IO38   WR (SPI0_SCLK) IO39
+#          DB[7:0] SPI0's eight data lines, in octal frame format
+#   I2C    SCL IO24   SDA IO27: the AXP173 (0x34) and the FT6x36 (0x38)
+#   touch  INT IO33 (through a switch inside the case; Krux's IRQ needs it up)
+#   keys   A (enter) IO16   B (next) IO20   C (back) IO23, to ground
+#
+# The LCD pads are MaixPy's `lcd.init` defaults (rst 37, dcx 38, ss 36,
+# clk 39), routed as `FUNC_GPIOHS30` (RST), `FUNC_GPIOHS31` (D/CX),
+# `FUNC_SPI0_SS3` and `FUNC_SPI0_SCLK`; with `oct = true` MaixPy drives SPI0
+# in octal frame format, each 8-bit frame one write strobe of the panel's
+# 8080 bus (`interface = "i8080-8"`), and moves D/CX on its GPIOHS pin between
+# the command byte and its parameters. The panel reaches SPI0 over the named
+# bus `spi0` at chip select 3, as m5stickv's does; D/CX and RST are wires
+# from the pads the FPIOA routes them to. The I2C pins and the button pads
+# are Krux's `board.py` (`I2C_SCL 24`, `I2C_SDA 27`, `BUTTON_A 16`,
+# `BUTTON_B 20`, `BUTTON_C 23`, `TOUCH_IRQ 33`); Krux drives that bus from
+# I2C0 at 400 kHz, and the I2C controllers reach their buses by name.
+#
+# Not modelled: the SD card on SPI1, the ESP8285 Wi-Fi module, the speaker,
+# the microphones, the RGB and white LEDs, the second USB-serial port, the
+# front camera, and the AXP173's power key as a host key.
+
+include "k210-soc.machine"
+
+machine "maix-amigo" extends "k210-soc" {
+  # -- the panel ---------------------------------------------------------------
+  #
+  # MaixPy's Amigo config names the controller `lcd_type: 1`, its
+  # `LCD_TYPE_ILI9486`, 320 x 480 of glass driven landscape (`dir: 40`, which
+  # is MADCTL 28h: `MV` and `BGR`). Three facts about the module, from the
+  # firmware that runs on real ones, are properties here:
+  #
+  # * `filter = "bgr"`: every configuration MaixPy and Krux ship for the
+  #   board sets MADCTL's `BGR` (`dir` 28h; Krux's `bgr_colors`, on by
+  #   default), so the module's colour filter runs blue first and the two
+  #   cancel.
+  # * `glass = "normally-black"`: Krux sends `INVON` by default on the Amigo
+  #   (`inverted_colors`, on), and MaixPy's `maixpy_amigo_ips` build does
+  #   (`invert: 1`) — an IPS module. MaixPy's earlier `amigo` config has
+  #   `invert: 0`, a TN one; Krux keeps the setting because both shipped
+  #   `[?]`. `-p lcd-glass=normally-white` is the other.
+  # * `mirror = true`: Krux draws the Amigo in portrait with `lcd.mirror(True)`
+  #   — MADCTL `MX` (48h with `BGR`) — and its text is upright on the glass,
+  #   so the module shows frame memory's columns right to left. (MaixPy's
+  #   unmirrored landscape `dir` therefore shows a mirrored picture here.)
+  param lcd-glass = "normally-black"
+
+  object lcd "ilitek.ili9488" {
+    variant = "ili9486", interface = "i8080-8"
+    filter = "bgr", glass = lcd-glass, mirror = true
+    bus = "spi0", cs = 3
+  }
+  wire fpioa.io38 -> lcd.dc
+  wire fpioa.io37 -> lcd.res
+
+  # -- power ---------------------------------------------------------------------
+  #
+  # An AXP173 at its fixed address 0x34 on I2C0. Krux's `pmu.py` takes USB as
+  # ACIN (`usb_connected` reads `00h` bit 6) and reprograms the rails at
+  # start-up; its clock domain ticks a millisecond, from the crystal.
+  object clk_pmu "clock" { clock = xtal / 26000 }
+  object pmu "xpowers.axp192" {
+    variant = "axp173"
+    bus = "i2c0", clock = clk_pmu, acin-mv = 5000, acin-ma = 100
+  }
+
+  # -- the touch panel -----------------------------------------------------------
+  #
+  # A FocalTech FT6x36 at 0x38 on the same bus (Krux's `ft6x36.py`), over the
+  # 320 x 480 glass. Its `INT` reaches IO33, open drain, pulled up as Krux
+  # configures the pad. Krux's `flipped_x` setting (on by default) mirrors
+  # its layout so that it lines up with the touch panel's X, which says the
+  # panel reports X from the other edge from the picture's: `mirror-x` `[?]`.
+  object clk_touch "clock" { clock = xtal / 26 }
+  object touch "focaltech.ft6x06" {
+    bus = "i2c0", clock = clk_touch, width = 320, height = 480, mirror-x = true
+  }
+  wire touch.int -> fpioa.io33 { pull = "up" }
+
+  # -- the camera ----------------------------------------------------------------
+  #
+  # The rear camera an Amigo scans QR codes with: an OV7740, whose product ID
+  # reads 0x7742 — Krux's `camera.py` lists "M5StickV, Amigo" against that ID.
+  # Its SCCB, syncs and reset are wired as on the m5stickv (the K210's DVP
+  # pins, SCCB from I2C2 at 0x21) `[?]`. The frames reach the DVP through
+  # k210-soc's typed port; the picture in front of the lens is the host's
+  # camera scene, `camera`.
+  object camera "camera.sensor" { model = "ov7740", bus = "i2c2", chip-id = 0x7742 }
+  wire dvp.reset -> camera.resetb
+  wire dvp.pwdn -> camera.pwdn
+
+  # -- the buttons ---------------------------------------------------------------
+  #
+  # A (enter, IO16), B (next, IO20) and C (back, IO23) close to ground; the
+  # net carries the pull-up the firmware turns on at the pad. A host presses
+  # them as `a`, `b` and `c` (src/host/input/keypad.rs).
+  object buttons "keypad.matrix" { rows = 1, cols = 3, layout = "A,B,C" }
+  wire gnd -> buttons.row0
+  wire buttons.col0 -> fpioa.io16 { pull = "up" }   # A
+  wire buttons.col1 -> fpioa.io20 { pull = "up" }   # B
+  wire buttons.col2 -> fpioa.io23 { pull = "up" }   # C
+}
