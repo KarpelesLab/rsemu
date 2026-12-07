@@ -303,11 +303,6 @@ fn each_family_alone_builds_its_boards() {
     for (key, register) in families() {
         let mut alone = Catalog::new();
         register(&mut alone).unwrap_or_else(|e| panic!("{key}: {e}"));
-        if key == "rsemu-boards" {
-            // The boards no family has taken over yet: they need the rest.
-            seen.extend(alone.machines().iter().map(|m| m.name));
-            continue;
-        }
         assert!(alone.has_family(key), "{key} registers under its own key");
         for entry in alone.machines() {
             if !seen.insert(entry.name) {

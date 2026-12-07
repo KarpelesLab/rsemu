@@ -67,6 +67,8 @@ pub use shintc::ShIntc;
 pub use sysc::Sysc;
 pub use tmu::Tmu;
 
+pub mod machines;
+
 /// Register the R-Car family: its peripherals, the SGX and the navigation board with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-rcar`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -83,6 +85,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         crate::dev::sgx::register(c)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::register(c)?;
+        machines::register(c)?;
         Ok(())
     })
 }

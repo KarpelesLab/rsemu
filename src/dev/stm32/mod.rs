@@ -328,6 +328,8 @@ use alloc::vec::Vec;
 use crate::core::error::Result;
 use crate::machine::validate::ClassSchema;
 
+pub mod machines;
+
 /// Register the STM32 family with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-stm32`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -398,6 +400,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         pwr::migrations(c.migrations_mut())?;
         #[cfg(feature = "dev-stm32-flash-h7")]
         flash_h7::migrations(c.migrations_mut())?;
+        machines::register(c)?;
         Ok(())
     })
 }

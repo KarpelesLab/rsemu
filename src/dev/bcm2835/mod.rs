@@ -84,6 +84,8 @@ pub use sdhost::SdHost;
 pub use spi::Spi;
 pub use systimer::SysTimer;
 
+pub mod machines;
+
 /// Register the BCM2835 family with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-bcm2835`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -95,6 +97,7 @@ pub use systimer::SysTimer;
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-bcm2835", |c| {
         c.add_classes(register_classes, bind, schemas())?;
+        machines::register(c)?;
         Ok(())
     })
 }

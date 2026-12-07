@@ -131,6 +131,8 @@ pub(crate) fn round_trip(
     restored.after_load();
 }
 
+pub mod machines;
+
 /// Register the K210 family with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-k210`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -142,6 +144,7 @@ pub(crate) fn round_trip(
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-k210", |c| {
         c.add_classes(register_classes, bind, schemas())?;
+        machines::register(c)?;
         Ok(())
     })
 }

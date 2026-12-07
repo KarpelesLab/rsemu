@@ -177,6 +177,8 @@ classes! {
     wdt,
 }
 
+pub mod machines;
+
 /// Register the SAMD51 family with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-samd51`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -190,6 +192,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         c.add_classes(register_classes, bind, schemas())?;
         sercom::migrations(c.migrations_mut())?;
         usb::migrations(c.migrations_mut())?;
+        machines::register(c)?;
         Ok(())
     })
 }
