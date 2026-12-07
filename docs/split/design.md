@@ -1,0 +1,854 @@
+# Splitting `rsemu` into per-family crates: design
+
+Status: design only. Nothing in the repository has been edited.
+Inputs: `deps.txt` (the original scan), plus three scans made for this design,
+all in the same scratchpad: `deps2.py` / `deps2.txt` classify every
+`crate::X::Y` reference as **code / test / doc**; `where.txt` lists the files
+behind every code edge; `cratemap.py` + `crossedges.txt` fold units into the
+proposed crates and list the crate-to-crate edges; `vis.py` / `vis.txt` look for
+`pub(crate)` items that cross a boundary; `feat.py` finds which crates name which
+features in `cfg`s. Line counts include tests.
+
+Owner goals, all treated as hard requirements:
+
+* G1. Per-family crates, each in its own repo under github.com/rsemu, released
+  independently by release-plz. No workspace. Dependencies between them are
+  crates.io version requirements.
+* G2 (revised by a later owner decision; see §8). `rsemu` (this repo) is the
+  **CLI/frontend**: the binary, the composition of every family, wasm, and the
+  frontend glue. Library users depend on the family crates directly. Keeping
+  today's paths through re-exports is optional. §8 gives the cost and the
+  recommendation. Feature names stay (the CLI build is selected by them).
+* G3. The crates form a DAG, and each crate is under 10 MiB. (Today's crate is
+  9.27 MB: `rsemu-0.0.28.crate` in `~/.cargo/registry`. That margin is the urgent
+  reason to split.)
+* G4. **Pick only what you need.** A downstream can depend on `rsemu-core` plus
+  one family and run that family's boards, without the umbrella and without any
+  family it doesn't use. Consequences, each handled below:
+  1. the builder/resolver/realizer has no device dependencies;
+  2. no crate holds every board: each family carries its own `.machine` files
+     and registration, and the catalog is *composed*;
+  3. host frontends don't depend on device or CPU families;
+  4. snapshot migrations are registered per family.
+
+---
+
+## 0. The key finding: the cycle is three files plus the adapters
+
+Almost all of the strongly connected component comes from doc links and
+test-only code. Excluding comments (`deps2.txt`):
+
+| edge | code refs | what it actually is |
+|---|---|---|
+| `core → machine/host/jit/usermode/dev/bus/wasm/build_info` | **0** | every reference is an intra-doc link (`src/core/sched.rs`, `src/core/record.rs`, `src/core/state.rs`, `src/core/space.rs` …) |
+| `machine → every device and CPU` | ~600 | `src/machine/catalog.rs` (`registry()`/`bindings()`/`classes()`/`machines()`/`templates()`/`builtins()`/`generated_bios()`), `src/machine/migrate.rs` (`default_migrations`), and 2 lines in `src/machine/mod.rs` (`catalog::ShippedIncludes`) |
+| `machine → host` | 1 | `src/machine/realize.rs:1102` installs `host::clock::MonotonicClock` in accel mode |
+| `bus/* → dev/*` | **0** | all docs. The only real code edges out of `bus/` are `bus/spi/controller.rs → machine` (which is fine) and `bus/uart/mod.rs:64 → host::chardev::CharDevice` (seam, moves to core) |
+| `jit/*, ir, float → anything above` | **0** | docs only. `jit/tlb → cpu/riscv` and `jit/wasm → wasm` are doc links |
+| `cpu/* → dev/*` | 0 in shipped code | test-only: `cpu/arm/v7m/liftdiff.rs` (stm32 firewall, `cfg(all(test, …))`), `cpu/arm/v7m/v8mtests.rs` (rp2 dcp/rcp), `cpu/x86/tests/local_apic.rs` (pc apic) |
+| `usermode → cpu` | 0 in shipped code | `src/usermode/proof.rs` is `#[cfg(all(test, …))]` (`src/usermode/mod.rs:183`) |
+| `host/{display,audio,input} → dev/*` | ~130 | per-device adapters: `host/display/{nes,gb,sms,snes,amiga,mac,pc,rcar,bcm2835,lcd,panel}.rs`, `host/audio/{nes,gb,sms,snes,amiga,mac}.rs`, `host/input.rs` (`Pads` enum with `Nes(Arc<dev::nes::input::Pad>)` …, `MouseSink` over `dev::usb::hid::HidMouse`), `host/input/{touch,tsc,amiga,mac,navi,keypad}.rs` |
+| `host/{gdb,trace} → cpu/*` | ~45 | `host/gdb/arch.rs` (per-CPU `Arch` statics naming `cpu::X::CLASS`), `host/trace.rs` (`install`, per-CPU `Captured` collectors) |
+| `dev → dev` sideways | a few | `dev/{uart,flash,virtio} → dev/riscv::dt` and `dev/virtio → dev/arm::dt` (the `DtSource` trait), `dev/q35 → dev/pc`, `dev/rp2 → dev/arm::pl011` |
+| `ffi → dev/apple1, dev/wdc` | 2 | `src/ffi/abi.rs:984-986`, built-in ROM bytes |
+| `accel → host::signal` | 1 | `src/accel/preempt.rs:85` |
+
+There are no `#[macro_export]` macros and no `#[macro_use]`. Every
+`macro_rules!` is used only in the file that defines it, so no macro crosses a
+boundary. There are no cross-module inherent `impl`s on core types (checked by
+script), and the only foreign-trait impls outside core are
+`impl From<Local> for core::Error` (`dev/cart/ines.rs:207`,
+`accel/mod.rs:367`), which the orphan rule allows. Nothing hashes
+`type_name`/`module_path!`, so **state hashes don't depend on crate names**.
+
+---
+
+## 1. Target crates
+
+### 1.1 Path-preserving crate roots (checked with rustc)
+
+Each extracted crate's `lib.rs` is the old `mod.rs` of its directory. A few
+hidden imports at the crate root keep every `crate::core::…`,
+`crate::machine::…` and `crate::dev::<sibling>::…` path resolving unchanged.
+That makes extraction mechanical:
+
+```rust
+// rsemu-dev-stm32/src/lib.rs  (old src/dev/stm32/mod.rs + this preamble)
+#![cfg_attr(not(feature = "std"), no_std)]
+extern crate alloc;
+#[doc(hidden)] use rsemu_core as core;          // crate::core::space::… still resolves
+#[doc(hidden)] use rsemu_core::{machine, host};  // crate::machine::Bindings, crate::host::chardev
+#[doc(hidden)] use rsemu_bus as bus;             // crate::bus::i2c::…
+#[doc(hidden)] pub(crate) mod dev {              // crate::dev::stm32::rcc / crate::dev::sd::…
+    pub(crate) use crate as stm32;
+    #[cfg(feature = "dev-sd-card")] pub(crate) use rsemu_dev_storage::sd;
+    #[cfg(feature = "dev-camera")]  pub(crate) use rsemu_dev_periph::camera;
+}
+```
+
+I built a scratch two-crate prototype of this
+(`scratchpad/shim/{a,b}`). It compiles, including `use crate as stm32` inside a
+module, `$crate::` paths in a macro from the dependency, and `core::num` in a
+submodule still meaning libcore. The shims are transitional. A later sed per
+crate can rewrite paths to the direct form, at leisure.
+
+`rsemu-core`'s root is **flat**: `rsemu_core::{space, clock, sched, wire,
+device, …, machine, host, dt}`, with `#[doc(hidden)] use crate as core;` at its
+root so its own `crate::core::…` paths keep working. The umbrella re-exports
+`rsemu::core::{space, clock, …}` explicitly, not by glob, so that
+`rsemu::core::machine` doesn't appear.
+
+### 1.2 Crate list, topological order
+
+Sizes are in lines including tests. Compressed sizes measured with
+`tar | gzip -9`: `dev/stm32` 1.02 MB without tests (1.48 MB with), `cpu/arm`
+0.85 MB, `cpu/x86` 0.50 MB, `dev/rp2` 0.46 MB. Every crate is far under 10 MiB.
+
+| # | crate | contents (current paths) | ~lines | normal deps (optional ones in *italics*) |
+|---|---|---|---|---|
+| 1 | `rsemu-float` | `src/float` | 8.8k | — |
+| 2 | `rsemu-core` | `src/core`; `src/machine` **minus** the board/class lists in `catalog.rs` and `migrate.rs`'s table (both become the composable `Catalog`, §2.1); seams: `host/chardev.rs`, `host/clock.rs` (std), `host/signal.rs` (std, x86-64 Linux), the seam half of `host/display/mod.rs`, `host/audio/{mod,filter,resample,wav}.rs`, `host/input.rs` (minus `Pads`/`PadSink`/`MouseSink`); `dev/medium.rs`; `dev/fdt.rs` plus the `DtSource`/`NodeSpec`/`publish` halves of `dev/riscv/dt.rs` and `dev/arm/dt.rs` (as `dt`); the gdb `Arch`/`RegDesc`/… descriptor *types* from `host/gdb/arch.rs` | ~92k | — |
+| 3 | `rsemu-ir` | `src/ir` | 7.5k | core |
+| 4 | `rsemu-jit` | `src/jit` (all backends, `buf_macos.rs` included) | 32k | core, ir |
+| 5 | `rsemu-bus` | `src/bus/*`, plus `dev/apb_bridge.rs` (a bus bridge; keeps STM32 boards off `dev-platform`) | 21k | core |
+| 6 | `rsemu-host` | std frontends: `host/{gdb (stub/packet/target), monitor, vnc, window, trace (generic part), listen, terminal, media}`, `host/display/png.rs` | ~20k | core; *minifb* (`window`), *oxideav-png* (`display-png`), *fstool* (`media-*`). **No family deps.** |
+| 7–18 | `rsemu-cpu-{mos6502,w65c816,z80,sm83,spc700,mips,sh4a,xtensa,m68k,riscv,x86,arm}` | `src/cpu/<x>`, plus that CPU's gdb `Arch` static and trace collector moved out of `host/` | 2.9k–123k | core; *float*, *ir*, *jit* where used today (arm, x86, m68k, riscv, xtensa, sh4a) |
+| 19 | `rsemu-usermode` | `src/usermode` | 9.9k | core (dev-deps: cpu-riscv, cpu-arm for `proof.rs`) |
+| 20 | `rsemu-accel` | `src/accel` | 9.2k | core, cpu-x86, float |
+| 21 | `rsemu-fw-pcbios` | `src/fw` | 10.6k | core (dev-dep: dev-pc) |
+| 22 | `rsemu-dev-platform` | `dev/{riscv, arm, virtio, uart, dw_apb_i2c, watchdog, linuxboot, linux_printk, net}`; boards `riscv-virt*`, `arm64-virt*`, `arm926`, `a64-mini`, `ne2k-mini` | 31k | core, bus; *pktkit*; *cpu-riscv*, *cpu-arm* (boards only) |
+| 23 | `rsemu-dev-storage` | `dev/{ata, ahci, nvme, scsi, wd33c93, ncr5380, ncr53c710, disc, sd, flash, psram, blk, dfuse}`; boards `ahci-mini`, `nvme-mini`, `spi-flash` | 46k | core, bus; *fstool* (`dev-blk`) |
+| 24 | `rsemu-dev-display` | `dev/{lcd, sitronix, solomon, ilitek, ultrachip, sharp_memlcd, dsipanel}` + the panel `capture` adapter now in `host/display/{lcd,panel}.rs`; boards `spi-panel`, `oled-spi`, `tft-spi` | 26k | core, bus; *cpu-riscv* (boards) |
+| 25 | `rsemu-dev-periph` | small board peripherals: `dev/{adp5587, ak77xx, axp192, bq2560x, bu21023, cst3xx, ft6x06, gt911, pca9420, rx8581, sgm7220, stc3115, thd89, camera, keypad, gm65, i2c_regfile, i2c_bridge}` + touch adapters (`host/input/touch.rs`) | 21k | core, bus; *oxideav-png* (`camera-png`) |
+| 26 | `rsemu-dev-usb` | `dev/usb` + `MouseSink` | 30k | core, bus |
+| 27 | `rsemu-dev-secure` | secure elements and NFC: `dev/{atmel, infineon, tropic, ds28c36, st31, st25dv, st25r3916, st21nfc}`; boards `st31h320*` | 43k | core, bus; *purecrypto*; *cpu-arm* (`dev-st31`) |
+| 28 | `rsemu-dev-stm32` | `dev/stm32` + `host/input/tsc.rs` + all `stm32*.machine` + `scripts/gen-stm32*-machines.py` | 148k | core, bus; *storage* (sd), *periph* (camera, keypad), *display* (lcd/ltdc), *purecrypto*; boards add *cpu-arm*, *usb*, *secure* |
+| 29 | `rsemu-dev-rp2` | `dev/rp2` + DVI scanout; boards `rp2350a*` | 66k | core, bus, cpu-arm, dev-platform (pl011, dw_apb_i2c), display; boards add *cpu-riscv*, *storage*, *secure*, *usb* |
+| 30 | `rsemu-dev-esp32` | `dev/esp32`; boards `esp32`, `esp32s3` | 31k | core, bus, cpu-xtensa, float, periph (camera); *purecrypto* |
+| 31 | `rsemu-dev-k210` | `dev/k210`; boards `k210-soc`, `k210`, `m5stickv`, `maix-amigo` | 19k | core, bus, dev-platform (uart, dw_apb_i2c), periph (camera); boards add *cpu-riscv*, *dev-platform/dev-riscv*, *storage*, *display* |
+| 32 | `rsemu-dev-samd51` | `dev/samd51`; boards `samd51j20a`, `bitbox02` | 33k | core, bus, storage (sd); boards add *cpu-arm*, *secure*, *display*; *purecrypto* |
+| 33 | `rsemu-dev-nrf52` | `dev/nrf52`; boards `nrf52832/40` | 9.6k | core, bus; *purecrypto*; boards *cpu-arm* |
+| 34 | `rsemu-dev-bcm2835` | `dev/bcm2835` + its display adapter; boards `raspi0`, `seedsigner` | 19k | core, bus, storage, periph, platform |
+| 35 | `rsemu-dev-rcar` | `dev/{rcar, sgx, navi}` + display adapter + `host/input/navi.rs`; board `alphard-navi` | 27k | core, bus, storage; *cpu-sh4a* |
+| 36 | `rsemu-dev-pc` | `dev/{pc, q35}` + `host/display/pc.rs`; boards `pc-*`, `q35*`, `pc64`, `xhci*-mini`, `usb-mini`, `hub-mini` | 41k | core, bus, storage; *fw-pcbios*, *cpu-x86*, *usb* |
+| 37 | `rsemu-dev-amiga` | `dev/{amiga, mos}` + display/audio/input adapters; `amiga-*` boards | 38k | core, storage; *cpu-m68k* |
+| 38 | `rsemu-dev-mac` | `dev/mac` + adapters; `mac-*`, `m68k-mini` | 20k | core; *cpu-m68k*, *storage* (scsi) |
+| 39 | `rsemu-dev-nes` | `dev/{nes, ppu, apu, cart}` + display (with `palette.rs`) and audio adapters + NES pad translation; `nes-*` | 16k | core; *cpu-mos6502* |
+| 40 | `rsemu-dev-snes` | `dev/snes` + adapters; `snes-*` | 11k | core, cpu-w65c816, cpu-spc700 |
+| 41 | `rsemu-dev-gb` | `dev/gb` + adapters; `gameboy` | 8.9k | core; *cpu-sm83* |
+| 42 | `rsemu-dev-sms` | `dev/sms` + adapters; `sms-*`, `z80-mini` | 5.9k | core; *cpu-z80* |
+| 43 | `rsemu-dev-apple` | `dev/{apple1, wdc}` + built-in ROM images; `apple1`, `beneater-6502` | 5.4k | core; *cpu-mos6502* |
+| 44 | `rsemu-ffi` | `src/ffi`, `include/rsemu.h` (see §2.6) | 3.2k | core |
+| 45 | `rsemu` (CLI/frontend, see §8) | `src/lib.rs` (re-exports), `src/core/build.rs` (`FEATURES`, `build_info`), the composed `machine::catalog`, `machine::default_migrations`, the compatibility `host::input::Pads`, `src/wasm.rs`, `src/bin`, cross-family `tests/`, `web/`, CLI tests | 10k + glue | everything above, optional per feature |
+
+`mips-mini`, `a64-mini`, `m68k-mini` and `z80-mini` go with the family named
+above. A board needing only a CPU plus builtins could equally live in its CPU
+crate, so this is the owner's call (§6).
+
+DAG check, with the edges from `crossedges.txt` after the inversions in §2:
+
+* `core ← {float}`; nothing in core points up.
+* `ir → core`, `jit → ir, core`, `bus → core`, `host → core`.
+* `cpu-* → core, float?, ir?, jit?`
+* `accel → cpu-x86`, `usermode → core`
+* Shared device crates (`platform`, `storage`, `display`, `periph`, `usb`,
+  `secure`) → `core, bus`. Optional CPU edges for boards; `secure → cpu-arm`.
+  None of them depend on each other. The one they used to have,
+  `storage → platform` through `flash/cfi.rs`'s `dev::riscv::dt`, is removed by
+  moving `dt` into core.
+* Family crates → shared device crates and CPUs. No family crate depends on
+  another family crate.
+* `rsemu` → all.
+
+Topological extraction order: float, core, ir, jit, bus, host, the twelve
+cpu-* (small first, arm last), usermode, accel, fw-pcbios, platform, storage,
+display, periph, usb, secure, then the 16 families in any order, then ffi, then
+the umbrella.
+
+### 1.3 Where everything else goes
+
+| thing | home |
+|---|---|
+| Device class registration | Each family root gets `pub fn register(c: &mut Catalog) -> Result<()>`. It calls the existing per-component `register`/`bind`/`schema`/`migrations` under that crate's own features (the arms now in `catalog.rs:1852-2700` and `migrate.rs:99-165` move there verbatim), plus its boards, templates, builtins and frontend hooks. No inventory or ctor: this is the same explicit `#[cfg]` arm list `catalog.rs`'s module docs already insist on, distributed. |
+| `.machine` files | The family's repo, in `machines/` and `include_str!`ed by its `machines.rs`. `machines/tests/*` go with the tests that use them. |
+| The composed catalog (`rsemu::machine::catalog::{registry, bindings, classes, machines, build_options, build_catalog, …}`) | The umbrella: `fn compose() -> Result<Catalog>` calls every enabled family's `register`, and the old free functions become one-liners over it. The statics (`catalog::NES_NTSC`, `STM32F407`, …) are re-exported from the families. |
+| `default_migrations()` | Umbrella: `compose()?.migrations()`. Families register their own. |
+| `core::build::FEATURES`, `build_info`, `VERSION` | Umbrella (`rsemu::core::build`, via a `pub mod core { …; pub mod build; }` wrapper). Its manifest-order test keeps reading the umbrella's `Cargo.toml`, whose feature names don't change. |
+| `ram-wide`, `trace`, `wasm-threads`, `atomics` | Features of `rsemu-core` (they select implementations inside it). The umbrella forwards them. |
+| `window` / minifb | `rsemu-host` feature; umbrella `window = ["std", "dep:rsemu-host", "rsemu-host/window"]`. |
+| `display-png` / oxideav-png | `rsemu-host` (png writer). `camera-png` → `rsemu-dev-periph`. |
+| `src/wasm.rs` (the browser shim) | Umbrella: it is a frontend over the composed catalog. Its hard-coded `host::display::{nes,pc,lcd,gb,sms}::capture` calls (`wasm.rs:863-951`) become a loop over `Catalog` hooks. |
+| `src/bin/rsemu.rs` | Umbrella (same hook loops replace `rsemu.rs:1532-1550`). |
+| `src/ffi` | `rsemu-ffi` (§2.6); the umbrella's `ffi` feature instantiates it over the full catalog. |
+| `tests/` (319 files; 284 use `catalog::`) | Per family, by the board they boot: `stm32*` → stm32, `rp2350*` (45) → rp2, `amiga_*` → amiga, `pc_*`/`q35_*` → pc, etc. They become that repo's `tests/` and use `Catalog::new()` + `rsemu_dev_x::register`. `cli_*`, `frame_hash`, `host_kinds`, `crosshost_snapshot`, `integration_smoke` and anything that needs two families stay in the umbrella. |
+| `benches/` (19) | `space_access`, `ram_cells` → core; `*_dispatch` → their cpu crate (`jit_dispatch`, `wasm_jit_embedder` → jit); `l4_*` → stm32; `rp2350_realtime` → rp2; `x86_linux_boot` → pc; `riscv_linux_boot`, `a64_linux_boot` → platform; `m68k_mac_boot` → mac; `frame_time`, `board_realtime` → umbrella. |
+| `fuzz/` (34 targets) | Per crate. `machine_parser`, `state_*`, `record_log`, `journal_log` → core (journal → usermode); `float_ops` → float; `ir_verify` → ir; `jit_cache` → jit; `a64_lift`/`x86_lift`/`riscv_lift` → cpu; `usb_*`/`xhci_pci` → usb; `ahci`/`nvme`/`ncr5380`/`flash_cfi`/`blk_image`/`dfuse_image` → storage; `virtio_mmio`/`ne2000` → platform; `q35`/`pc_apic` → pc; `mac_swim` → mac; `amiga_adf_track` → host (media) or amiga; `vnc_proto` → host; `machine_mmio`/`machine_snapshot` → umbrella. Each repo has its own `fuzz/` (its own package, out of the published crate). |
+| `docs/` | `design.md`, `execution.md`, `docs/system` → core; `docs/cpu/<x>.md` → cpu; `docs/devices/*`, `docs/platforms/*`, `docs/buses/*` → their family; `README.md`, `boards.md`, `status.md`, `building.md`, `bench-host.md`, `upstream/` → umbrella (an index linking the per-repo docs). |
+| `scripts/` | `gen-stm32*-machines.py` → stm32; `gen-esp32-romsyms.py`, `build-esp-idf-images.sh` → esp32; `bitbox02-image.py` → samd51; `riscv-arch-test` → cpu-riscv; `gen-raspi0-tests.sh` → bcm2835; `st31-nescheck.py` → secure; `rp2350-state-hash.sh` → rp2; `gen-tztests.sh` → whichever owns its target. `deps-policy.sh`, `check.sh`, `feature-matrix.py`, `fetch-testdata.sh` become **org-shared** (a `rsemu/.github` repo of reusable workflows and scripts), parametrized per crate. `bench-vs-qemu.sh`, `wasi-*` → umbrella. |
+| `CHANGELOG.md` | Stays in the umbrella with its history. Each new repo starts a fresh release-plz `CHANGELOG.md` whose header links to the umbrella's for anything before the split. |
+| `CLAUDE.md`, `ROADMAP.md`, `CONTRIBUTING.md` | Canonical copy in the umbrella. Each repo gets a short `CLAUDE.md` that points to it and adds crate-specific rules. Note on the dependency-policy wording in §3.4. |
+| `include/rsemu.h` | `rsemu-ffi`. |
+| `web/` | Umbrella. |
+
+---
+
+## 2. Back-edges and their inversions
+
+### 2.1 `machine → every device`: the composable `Catalog` (G4.2, G4.4)
+
+New type in `rsemu-core` (`rsemu_core::machine::Catalog`, re-exported as
+`rsemu::machine::Catalog`):
+
+```rust
+#[derive(Debug, Default)]
+pub struct Catalog {
+    registry: Registry, bindings: Bindings, classes: ClassTable,
+    migrations: Migrations,
+    machines: Vec<&'static CatalogEntry>,          // boards
+    templates: Vec<(&'static str, &'static str)>,  // chip templates, for `include`
+    builtins: BTreeMap<&'static str, &'static [BuiltinImage]>,
+    firmware: BTreeMap<&'static str, FirmwareGen>, // pc-at's generated BIOS
+    families: BTreeSet<&'static str>,              // idempotence
+    hooks: Hooks,                                  // §2.3: display/audio/input/gdb/trace
+}
+impl Catalog {
+    pub fn new() -> Catalog;  // builtins: ram, rom, clock, gnd/vcc, wire.or
+    /// Run `f` once per family key; a second call is a no-op. This is what lets
+    /// stm32's boards call `rsemu_dev_usb::register` while the umbrella also does.
+    pub fn family(&mut self, key: &'static str,
+                  f: impl FnOnce(&mut Catalog) -> Result<()>) -> Result<()>;
+    pub fn registry(&self) -> &Registry; /* …bindings, classes, migrations,
+        machines, machine(name), templates, builtins(name), … */
+    pub fn build_options(&self) -> BuildOptions;  // classes+bindings+includes+migrations
+    pub fn build(&self, name: &str, media: &[(&str, &[u8])])
+        -> Result<(Machine, Arc<HostObjects>)>;
+    pub fn includes(&self) -> impl IncludeLoader + '_;  // replaces ShippedIncludes
+}
+```
+
+The pattern in each family:
+
+```rust
+pub fn register(c: &mut Catalog) -> Result<()> {
+    c.family("dev-stm32", |c| {
+        #[cfg(feature = "dev-stm32")]     rcc::register_all(c)?; // register+bind+schema
+        #[cfg(feature = "dev-stm32-rcc")] c.migrations_mut().extend(rcc::migrations)?;
+        …
+        #[cfg(feature = "machine-stm32f407")] {
+            rsemu_cpu_arm::register(c)?;   // the families its board file names
+            rsemu_dev_usb::register(c)?;
+            rsemu_dev_secure::register(c)?;
+            rsemu_dev_periph::register(c)?;
+            c.machine(&machines::STM32F407);
+        }
+        Ok(())
+    })
+}
+```
+
+Changes to existing code:
+
+* `src/machine/mod.rs:150,262`: `resolve_file` and `build` stop naming
+  `catalog::ShippedIncludes`. `BuildOptions` gains `includes:
+  MemoryLoader`-like data (templates and board texts) and `migrations:
+  Migrations`. `build` reads `options.includes`. The umbrella's
+  `rsemu::machine::build` (an explicit item shadowing the glob re-export) passes
+  the full catalog's includes, so existing callers behave as today. Stated as
+  plain fact: `rsemu_core::machine::build` with a default `BuildOptions` can't
+  `include` shipped chip templates. The umbrella path keeps doing so.
+* `src/machine/machine.rs:1135`: `Machine::load` uses the migrations captured at
+  build time (`BuildOptions::migrations`) instead of calling
+  `default_migrations()`. A machine built from a `Catalog` gets every registered
+  family's steps. The umbrella's `default_migrations()` stays.
+* `src/machine/realize.rs:1102` (`MonotonicClock` in accel mode): `host/clock.rs`
+  moves into `rsemu-core`'s `host` module (std-only, 81 lines, no deps), so this
+  line stays as is. It lives in the `host/` directory of the core repo, not
+  under `core/`, which keeps CLAUDE.md's "nothing under core/ names the host
+  clock" literally true.
+
+### 2.2 Device-tree sources (`dev/{uart,flash,virtio} → dev/riscv::dt`, `dev/virtio → dev/arm::dt`)
+
+Real code: `dev/uart/ns16550.rs:987-1040`, `dev/flash/cfi.rs:1692-1866`,
+`dev/virtio/mmio.rs:724-767`. Move `DtSource`, `NodeSpec` and `publish` from
+`dev/riscv/dt.rs` and `dev/arm/dt.rs` into `rsemu-core::dt`, together with the
+FDT writer from `dev/fdt.rs` (914 lines, depends on core only). The riscv/arm
+tree builders keep their board-specific parts and import the seam. Two traits of
+the same shape could merge into one. That's optional, and if done it is a
+separate `refactor(dev-fdt)` commit. The `#[cfg(feature = "dev-riscv")]` gates
+around those impls go away (they only existed because the trait lived in the
+riscv module). Storage and platform no longer need each other.
+
+### 2.3 Host frontends → devices and CPUs (G4.3)
+
+Rule: **the device crate carries its adapter, behind the feature it already has,
+and registers a hook in the `Catalog`. Frontends iterate hooks.**
+
+* **Display.** Each `host/display/<x>.rs` already has the shape
+  `capture::install(&mut BuildOptions)` + `capture::take(&HostObjects[, &Machine])
+  -> Option<impl Scanout>`. They move to `dev/<family>/scanout.rs` (for example
+  `host/display/nes.rs` → `dev/ppu/scanout.rs`, `palette.rs` → `dev/ppu/`).
+  Core gets:
+  ```rust
+  pub struct DisplayHook { pub name: &'static str,
+      pub install: fn(&mut BuildOptions) -> Result<()>,
+      pub take: fn(&HostObjects, &Machine) -> Option<Box<dyn Scanout>> }
+  ```
+  `src/bin/rsemu.rs:1532-1550`, `src/wasm.rs:863-951`, vnc and window loop over
+  `catalog.display_hooks()`. `host/display/panel.rs` (`PanelScanout` over
+  `dev::lcd::panel::Panel`) moves to `rsemu-dev-display`. Its list of panel
+  classes (`panel.rs:180-200`) becomes one hook per panel family. The umbrella
+  re-exports every adapter at its old path (`rsemu::host::display::nes`).
+* **Audio.** Same, with `AudioHook` (`host/audio/{nes,gb,sms,snes,amiga,mac}.rs`
+  → their families). The seam (`AudioSource`, `StreamInfo`, `Pole`, filters,
+  resampler, wav) stays in core.
+* **Input.** The `Pads` enum (`host/input.rs:851-1028`) has device types in
+  `#[cfg]`'d variants. It becomes a core trait
+  `PadPort: Send + Sync { fn set(&self, port: usize, mask: u16); }` plus
+  `PadHook { take: fn(&HostObjects) -> Option<Arc<dyn PadPort>> }`. Each console
+  crate holds its translation (the `match` arms move verbatim). `MouseSink` →
+  `rsemu-dev-usb`; `touch.rs` → periph (`bu21023`/`ft6x06`/`gt911`/`cst3xx`);
+  `tsc.rs` → stm32; `amiga.rs`/`mac.rs`/`navi.rs` → their families. For
+  compatibility the umbrella keeps an `rsemu::host::input::Pads` and
+  `PadSink::open(hosts, port)` with today's signatures, implemented over all
+  enabled hooks.
+* **gdb.** `host/gdb/arch.rs`'s types (`Arch`, `RegDesc`, `RegType`, `Feature`,
+  `Computed`, `Access`, `RetireCounter`) go to `rsemu-core::debug` (no deps:
+  they are register-layout descriptors). Each `pub static MOS6502/ARM/RISCV/…:
+  Arch` (`arch.rs:588-2210`) moves into its CPU crate as `cpu::<x>::gdb`, behind
+  the CPU feature, and is registered with `c.gdb_arch(&ARCH)`. `arch::for_class`
+  / `for_cpu` / `all()` take the catalog's slice. The umbrella re-exports
+  `rsemu::host::gdb::arch::{MOS6502, …}`.
+* **trace.** `host/trace.rs:112-480` (`install`, the per-CPU `Captured` swaps and
+  collectors for x86, a64, m68k, riscv) becomes one `TraceHook { install,
+  collect }` per CPU crate, under its `trace` feature. The generic aggregation
+  stays in `rsemu-host`.
+* **monitor**: uses `dev::medium`, which is now core. **media** (adf/kickstart):
+  no device code edges. It stays in host, or optionally moves to amiga.
+* **ffi → dev/apple1, dev/wdc** (`ffi/abi.rs:984-986`): replaced by
+  `catalog.builtins(machine)`, the same table `catalog::builtins` already
+  exposes.
+
+After this, `rsemu-host` depends on `rsemu-core` (+ minifb, oxideav-png,
+fstool) and nothing else.
+
+### 2.4 `accel → host::signal`
+
+`host/signal.rs` (558 lines; the seventh unsafe subsystem) moves into
+`rsemu-core`'s `host` module, std + x86-64 Linux only, beside chardev and clock.
+Both `accel/preempt.rs:85` and the binary (`rsemu.rs:579,1357,2037`) reach it
+there. The unsafe *scope* is unchanged, so this isn't an eighth subsystem. The
+alternative, putting it in `rsemu-accel`, would make the binary depend on accel
+just for Ctrl-C.
+
+### 2.5 Test-only edges
+
+Classified from `crossedges.txt` (`code 0 test >0`). A test-only edge is fine
+as a dev-dependency **unless it closes a cycle**. If it does, the dev-dependent
+crate compiles against a *second* copy of itself (the published one, via the
+dependency), and the test's types no longer match. Those tests must move.
+
+| edge | action |
+|---|---|
+| `cpu-arm → dev-stm32` (`v7m/liftdiff.rs` fence) | move the firewall half to `rsemu-dev-stm32/tests` (dev-dep cpu-arm, which is fine: stm32 → cpu-arm has no reverse edge) |
+| `cpu-arm → dev-rp2` (`v7m/v8mtests.rs:1916-1923`) | move to rp2 (rp2 depends on cpu-arm, so this is a cycle) |
+| `cpu-x86 → dev-pc` (`cpu/x86/tests/local_apic.rs:265`) | move to pc (cycle) |
+| `dev-storage → dev-stm32`, `dev-periph → dev-stm32` (`psram/tests.rs:621`, `gm65/tests.rs:213`, `i2c_bridge/tests.rs:253`) | move to stm32 (cycle) |
+| `dev-platform → dev-storage`, `dev-rp2 → storage`, `dev-k210 → storage`, `dev-stm32 → secure`, `fw-pcbios → dev-pc`, `dev-apple → cpu-mos6502`, `dev-display/k210 → cpu-riscv`, `dev-rcar → cpu-sh4a`, `usermode → cpu-*`, `accel → platform` | keep as dev-dependencies (no cycle) |
+| tests calling `crate::machine::catalog::{registry,bindings,build_options}` (`dev/riscv/tests.rs` ×18, `dev/arm/tests.rs`, `dev/stm32/dma/tests.rs`, `dev/rp2/qmi.rs`, `dev/apple1/tests.rs`, `dev/wdc/tests.rs`, `cpu/w65c816/tests.rs`, `machine/tests.rs:715-784`, the `host/*` adapter tests) | rewrite to `let mut c = Catalog::new(); <family>::register(&mut c)?;` (with dev-deps on the other families they name), or move to the umbrella when they mean "the whole build" |
+| tests calling `crate::machine::default_migrations()` (13 sites: `cpu/arm/aprofile/tests_v7.rs:1132`, `cp15v7/tests.rs:1016`, `cpu/x86/tests.rs:1247`, `dev/flash/spinor/tests.rs` ×4, `dev/stm32/{pwr,rcc,flash_h7}/tests.rs`, `dev/amiga/akiko`, `dev/navi/psc`, `dev/rcar/scif`) | use the family's own `migrations` table (what they actually test) |
+| `machine/migrate/tests.rs` (iterates every class with a migration) | umbrella |
+
+---
+
+## 3. Features
+
+### 3.1 Mechanism
+
+* **Same names everywhere.** A family crate declares its features under
+  today's names (`dev-stm32-i2c`, `machine-stm32f407`, `cpu-arm-v7m-fp`). Every
+  `#[cfg(feature = "…")]` in moved code stays byte-identical.
+* **Mirror features** for foreign names a crate's code or board lists mention:
+  `dev-sd-card = ["dep:rsemu-dev-storage", "rsemu-dev-storage/dev-sd-card"]`
+  inside `rsemu-dev-stm32`. `feat.py` counts after the inversions: ≤ ~11 per
+  family (stm32: `dev-at24c, dev-atecc, dev-flash-spinor, dev-sd-card,
+  dev-camera, dev-lcdc, dev-usb-dwc2, cpu-arm-v7m(-fp), …`). Without the
+  declaration, the `cfg` is an `unexpected_cfgs` error under CI's `-D warnings`,
+  so the compiler finds every missing mirror.
+* **Umbrella**: one line per feature, same name, forwarding to the owning crate:
+  ```toml
+  dev-stm32        = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32"]
+  dev-stm32-i2c    = ["dev-stm32", "rsemu-dev-stm32/dev-stm32-i2c"]
+  machine-stm32f407 = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/machine-stm32f407"]
+  cpu-arm-v7m      = ["dep:rsemu-cpu-arm", "rsemu-cpu-arm/cpu-arm-v7m"]
+  ```
+  All 326 features stay. The owning crate's feature does the transitive
+  enabling that the umbrella's lists do today, for example stm32's
+  `machine-stm32f407 = ["cpu-arm-v7m", "cpu-arm-v7m-fp", "dev-stm32-rcc", …,
+  "dev-usb-dwc2", "dev-at24c", "dev-st25dv", "dev-keypad-matrix", …]`, with each
+  foreign name being a mirror. A downstream gets the identical closure without
+  the umbrella.
+
+### 3.2 Cross-crate features
+
+| feature | expression | works? |
+|---|---|---|
+| `std` | umbrella: `std = ["rsemu-core/std", "rsemu-host?/std", "rsemu-dev-stm32?/std", … ]`. Each crate: `std = ["rsemu-core/std", "rsemu-cpu-arm?/std", …]` | Yes (`?/` enables std only on deps that are already on). Every crate keeps `extern crate alloc` unconditional and `#![cfg_attr(not(feature="std"), no_std)]`. |
+| `ram-wide` | umbrella `ram-wide = ["rsemu-core/ram-wide"]` | Yes. Unification makes it global, which is the intent (it selects the RAM store). |
+| `trace` | `trace = ["rsemu-core/trace", "rsemu-cpu-x86?/trace", "rsemu-cpu-arm?/trace", …]` | Yes. |
+| `wasm-threads`, `atomics` | forward to core | Yes. |
+| `window` | `window = ["std", "dep:rsemu-host", "rsemu-host/window"]` | Yes. |
+| `machine-X` pulling `dev-Y` of another family | inside the owning family via a mirror (above) | Yes. |
+| `jit`, `jit-x86/arm64/wasm` | `jit = ["dep:rsemu-jit", "rsemu-cpu-arm?/jit", "rsemu-cpu-x86?/jit", …]` (each CPU crate's `jit` enables its optional `rsemu-jit`) | Yes. |
+| `full` | unchanged list of names | Yes. |
+| `default = ["std","cli","full"]` | umbrella only. Every sub-crate's default is `["std"]` or empty; recommend `default = []` + explicit `std`, so `default-features = false` isn't needed downstream. Owner's call. |
+
+One trap: feature unification across a downstream's graph means
+`rsemu_cpu_arm::register` registers every CPU class *any* crate in the build
+enabled. That is today's behaviour, just extended to "any crate".
+
+### 3.3 Dependency policy
+
+Library baseline `--no-default-features --features std` now shows `rsemu`,
+`rsemu-core` and (with `std` only) nothing else. The CI check (`deps-policy.sh`)
+becomes: "every package in `cargo tree` is either an `rsemu*` crate published
+from github.com/rsemu or on the permitted list". CLAUDE.md's "shows only
+`rsemu`" sentence needs a one-line amendment by the owner.
+
+### 3.4 Profiles
+
+`[profile.*]` in a library crate is ignored by dependents, so the umbrella keeps
+`lto = "thin"` and `codegen-units = 1` for the binary. A downstream library user
+sets its own. `[profile.dev.package."*"] debug = false` now also strips the
+rsemu-* crates when debugging the umbrella. Add
+`[profile.dev.package."rsemu-*"]` overrides, or document `--profile dev-debug`.
+
+---
+
+## 4. Visibility
+
+* `pub(crate)` definitions in `src/`: 592. Used through a `crate::` path from
+  another proposed crate (`vis.txt`): **4**.
+  * `core::trace::counting_exceptions` + `CountingExceptions`: a test fixture
+    used by 11 CPU crates' tests and `dev/snes`. Make it `pub` +
+    `#[doc(hidden)]` behind a `rsemu-core` feature `test-support`, enabled
+    through each crate's `[dev-dependencies] rsemu-core = { …, features =
+    ["test-support"] }`.
+  * `dev::dw_apb_i2c::{Config, Engine}` (k210 `i2c.rs`, rp2 `i2c.rs`):
+    `pub` + `#[doc(hidden)]`.
+  * `dev::dw_apb_i2c` the module itself (declared `pub(crate)` in
+    `dev/mod.rs`): `pub`.
+* `pub(crate)` *methods* called by method syntax can't be resolved by grep (the
+  name heuristic in `vis.txt` is noise). The other `pub(crate)` names in
+  core/machine/bus/ir/jit/float number only **20**: `CountingExceptions
+  LazyAdapter MachineParts Mode RunAdapter TEST_SERIAL assemble cell_ref counter
+  counting_exceptions identity_stub mode new realize_located reorder retain
+  single uninstall watch with_mode`. Of those, only `counting_exceptions` is
+  named outside them. So expect fewer than ~20 fixes total. **The compiler is
+  the authoritative list:** step A11's boundary check plus the Phase B
+  extraction surfaces them as E0603/E0624. Policy: make them `pub` +
+  `#[doc(hidden)]`, per the memory rule on internals.
+* `unreachable_pub` (warn today) may start firing on the shims. They are
+  `pub(crate)`/private imports, so it shouldn't.
+* Macros: none cross (no `#[macro_export]`, no `#[macro_use]`). The
+  `features!` macro in `core/build.rs` stays with the umbrella.
+* `#[cfg(test)]` helpers shared across future boundaries: `counting_exceptions`
+  (above); the `catalog::*` / `default_migrations` test usages (§2.5);
+  `TEST_SERIAL` (core-internal). No other shared test modules were found.
+* **Doc links.** 1,160 cross-crate intra-doc references. Those pointing *down*
+  keep resolving through the shims, because rustdoc follows `use` re-exports.
+  Roughly 200–400 point *up* or sideways: for example core → `Machine::run_for`
+  (fine, same crate now), core → `host::trace`, `core/space.rs:483-488` →
+  `jit::Tlb`, `bus/usb` → `dev::usb`, `dev/*` → `host::display::*`. Each
+  extraction runs `cargo doc -D rustdoc::broken_intra_doc_links`, and the
+  failures are rewritten as plain code spans or absolute docs.rs URLs. Script
+  it: one pass per crate.
+
+---
+
+## 5. Execution plan
+
+### Phase A — make the monolith's module graph the target DAG (normal commits on master)
+
+Order matters. Every step keeps all tests, all feature combinations and all
+state hashes unchanged.
+
+| step | commit (conventional prefix) | size |
+|---|---|---|
+| A1 | `ci: add a crate-boundary check in report mode`: `scripts/crate-boundaries.py` (the `deps2.py` logic + `cratemap.py`) prints every non-doc `crate::` edge that isn't in the target DAG, including test edges that would close a cycle | 200 lines |
+| A2 | `refactor(machine): BuildOptions carries includes and migrations`. `build`/`resolve_file` stop naming `ShippedIncludes`; `Machine::load` uses the build's migrations | ~300 |
+| A3 | `feat(machine): a composable Catalog`: the type + `family()` idempotence + hook tables (empty) | ~600 |
+| A4 | `refactor(machine): each family registers itself`, one commit per family or per handful: move the `#[cfg]` arms of `catalog.rs::{registry,bindings,classes}` and `migrate.rs::default_migrations` into `dev/<x>/mod.rs::register(&mut Catalog)`; `catalog.rs` becomes the composition | ~3k moved, 15–20 commits |
+| A5 | `refactor(machine): boards live with their families`: `CatalogEntry` statics, `templates()`, `builtins()`, `generated_bios()` → families (`include_str!("../../../machines/…")` until Phase B moves the files) | ~1.5k moved |
+| A6 | `refactor(dev-fdt): the device-tree source seam moves under core` (§2.2) | ~1.5k moved |
+| A7 | `refactor(host): chardev, clock, signal and the display/audio/input seams have no frontend deps` (split `host/input.rs`; `Pads` → `PadPort`) | ~1.5k |
+| A8 | `refactor(host): display adapters live with their devices` (+ `DisplayHook`, bin/wasm/vnc/window loop over hooks); then audio; then input (touch, tsc, mouse, amiga/mac/navi) | ~5k moved, 3 commits |
+| A9 | `refactor(host-gdb): register maps live with their CPUs` | ~2.2k moved |
+| A10 | `refactor(trace): per-CPU capture lives with the CPU` | ~500 |
+| A11 | `refactor(ffi): built-in images come from the catalog` | small |
+| A12 | `test: move cycle-closing tests to the crate that owns the device` (§2.5), and rewrite tests that use the full catalog to compose only the families they need | ~40 files |
+| A13 | `refactor: expose cross-crate internals as doc(hidden)` (`counting_exceptions` behind `test-support`, `dw_apb_i2c`) | small |
+| A14 | `ci: enforce the crate-boundary check` (flip A1 to failing) | 1 line |
+
+The umbrella-visible API stays as is throughout. New paths are additive, and old
+paths stay as `pub use`. Where a signature changes (for example `BuildOptions`
+gaining fields, `host::gdb::arch::for_class` taking the catalog's slice), the
+commit body states it as a plain fact, without a breaking-change marker.
+
+### Phase B — extraction, topological order
+
+**B0. Infrastructure** (once):
+* `rsemu/.github`: reusable workflows `crate-ci.yml`, covering fmt, clippy with
+  `-D warnings` on all-features and no-default-features, tests, the
+  `--no-default-features` no_std gate, wasm32-wasip1(-threads) and
+  wasm32-unknown-unknown builds, `cargo check` for mac/win/aarch64 targets, the
+  deps policy, and docs with `-D broken_intra_doc_links`. Plus `release-plz.yml`
+  and the shared scripts. Each repo's `ci.yml` is ~10 lines calling it.
+* Org secret `CARGO_REGISTRY_TOKEN` for bootstrap. Afterwards switch each crate
+  to crates.io trusted publishing, which requires the crate to exist first.
+* `rsemu/rsemu-dev` (not published): `crates.toml` (the topological list),
+  `clone-all.sh`, and `gen-patch.sh`, which writes a **gitignored
+  `.cargo/config.toml` in the parent directory** with `[patch.crates-io]
+  rsemu-core = { path = "rsemu-core" } …`. Cargo searches parent directories for
+  config, and `[patch]` in config is stable, so one file patches every sibling
+  checkout and nothing is committed into the crate repos.
+
+**B1..B44, per crate:**
+1. `git clone --no-local rsemu tmp && cd tmp && git filter-repo --path
+   src/dev/stm32/ --path machines/stm32 --path tests/stm32 --path
+   docs/devices/stm32- --path scripts/gen-stm32 --path-rename
+   src/dev/stm32/:src/ --path-rename src/dev/stm32/mod.rs:src/lib.rs …`.
+   Include the *old* paths of files that Phase A moved (for example
+   `src/host/display/nes.rs` for nes) with a `--path-rename` onto the new
+   location, so `git log --follow` covers the whole history.
+2. Add `Cargo.toml` (name, `version = "0.1.0"` per §6 Q1, same features,
+   mirrors, deps as `version` requirements), the root shim (§1.1), `README`,
+   `LICENSE` (MIT; carry Fogleman's notice into `rsemu-dev-nes`), `CLAUDE.md`
+   pointer, `release-plz.toml`, `ci.yml`, `fuzz/`, the test-only `exclude` list.
+3. Build and test locally against siblings via the parent `[patch]`.
+4. Publish (bootstrap, below). Create the GitHub repo and push.
+5. In `rsemu`: delete the moved paths and add `rsemu-dev-stm32 = { version =
+   "0.1", optional = true }`, the feature lines, and
+   `pub mod dev { #[cfg(feature="dev-stm32")] pub use rsemu_dev_stm32 as stm32;
+   … }`. In-tree code that still says `crate::dev::stm32::X` resolves through
+   that re-export, so master stays green with a partially split tree. One commit
+   per crate: `refactor: rsemu-dev-stm32 is its own crate` (scope by owner
+   preference).
+
+**Bootstrapping publication** (a dependent can't be built in CI or published
+until its dependencies are on crates.io):
+* The owner (or a local script holding a token) publishes the **initial**
+  versions by hand, leaf-first, in the `crates.toml` order. `cargo publish`
+  waits for the index, so a straight loop works. release-plz isn't used for the
+  first release.
+* crates.io rate-limits *new* crate names. Historically that was a small burst,
+  then roughly one new crate every ten minutes; confirm the current numbers.
+  44 new crates means hours, so either spread it out or ask the crates.io team
+  for a temporary limit increase.
+* Only then enable release-plz in each repo. From then on, a core change is: PR
+  in `rsemu-core` → release-plz PR → owner merges → published → dependents' bump
+  PRs (Dependabot/renovate, or a `rsemu-dev` "train" script) → their release-plz
+  PRs → … merged **leaf-first**. Under 0.0.x, every core release is a cascade
+  (§6 Q1).
+
+**Keeping ~12k tests running:**
+* Unit tests (`mod tests` / `tests.rs`) move with their files.
+* Integration tests move to the repo that owns the board (§1.3). Before
+  deleting anything from `rsemu`, CI in the new repo must run the moved tests
+  green. Compare test counts per crate (`cargo test -- --list | wc -l`) against
+  the pre-split count for those paths, as a checklist in each extraction
+  commit.
+* Conformance corpora: `fetch-testdata.sh` becomes per repo, keeping the
+  env-var gate. Point all repos at one shared `RSEMU_TESTDATA` root so they
+  aren't downloaded 40 times. `CARGO_MANIFEST_DIR/testdata` fallbacks
+  (`cpu/sm83/conformance.rs:90`, `dev/gb/conformance.rs:87`, …) keep working
+  per repo.
+* A nightly job in `rsemu-dev` builds and tests every repo at HEAD with the
+  patch file. This is the only place the "whole tree at once" signal survives,
+  and it catches a core change that breaks a family before the core release
+  ships.
+* Hash-asserting tests (frame hashes, `state_hash`) move unchanged. The split
+  doesn't touch class names, chunk encodings or registration-sensitive state,
+  so the same hashes must come out. Any drift is a split bug.
+
+---
+
+## 6. The two downstream examples (G4)
+
+### "Just the stm32f407"
+
+```toml
+[dependencies]
+rsemu-core      = { version = "0.1", features = ["std"] }
+rsemu-dev-stm32 = { version = "0.1", features = ["std", "machine-stm32f407"] }
+```
+
+`machine-stm32f407` in `rsemu-dev-stm32` pulls in, through mirrors:
+`rsemu-cpu-arm` (`cpu-arm-v7m`, `-fp`), `rsemu-bus` (i2c/spi/uart, apb-bridge),
+`rsemu-dev-storage` (`dev-sd-card`), `rsemu-dev-periph` (`dev-camera`,
+`dev-keypad-matrix`), `rsemu-dev-usb` (`dev-usb-dwc2`) and `rsemu-dev-secure`
+(`dev-at24c`, `dev-atecc`, `dev-st25dv`), plus `rsemu-float` via the FP core.
+Not pulled in: the umbrella, host, jit, ir, any other family, and minifb.
+
+```rust
+use rsemu_core::machine::Catalog;
+use rsemu_core::clock::GlobalTime;
+use rsemu_core::host::chardev::ports;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut catalog = Catalog::new();
+    rsemu_dev_stm32::register(&mut catalog)?;   // classes, migrations, the board
+    let firmware = std::fs::read("blinky.bin")?;
+    let (mut m, hosts) = catalog.build("stm32f407", &[("firmware", &firmware)])?;
+    let console = ports::open(&hosts, "console")?;  // USART2's far end
+    m.run_for(GlobalTime::from_nanos(20_000_000))?;
+    // read console, poke memory, m.save()/m.state_hash() …
+    Ok(())
+}
+```
+
+(Today's spelling of the same build is `tests/stm32f407_board.rs:257-270`:
+`catalog::machine` + `build_options` + `registry` + `machine::build`.
+`Catalog::build` is that, packaged.)
+
+### "Just the K210"
+
+```toml
+[dependencies]
+rsemu-core     = { version = "0.1", features = ["std"] }
+rsemu-dev-k210 = { version = "0.1", features = ["std", "machine-k210"] }
+# or "machine-maix-amigo" / "machine-m5stickv"
+```
+
+Pulled in: `rsemu-cpu-riscv` (`cpu-riscv`), `rsemu-dev-platform` (`dev-riscv`
+CLINT/PLIC, ns16550, dw_apb_i2c), `rsemu-dev-storage` (`dev-flash-spinor`),
+`rsemu-dev-display` (`dev-st77xx`; `dev-ili9488` for the Amigo),
+`rsemu-dev-periph` (`dev-camera`; axp192/ft6x06/keypad for the Amigo),
+`rsemu-bus`. `k210-soc.machine` (the chip template) ships in the same crate, so
+`include "k210-soc.machine"` resolves through `Catalog::includes()`.
+
+```rust
+let mut catalog = Catalog::new();
+rsemu_dev_k210::register(&mut catalog)?;
+let (mut m, hosts) = catalog.build("k210", &[("firmware", &fw), ("flash", &flash)])?;
+m.run_for(GlobalTime::from_nanos(50_000_000))?;
+// For the panel, with no rsemu-host needed:
+//   catalog.display_hooks() → take(&hosts, &m) → Box<dyn Scanout> → capture(&mut Surface)
+```
+
+A downstream wanting a window or gdb adds `rsemu-host` (features `window` /
+`gdb`) and hands it `&catalog`. Its hooks come from the families, so host
+doesn't need to know about K210.
+
+---
+
+## 7. Risks and open questions for the owner
+
+1. **0.0.x versioning × independent repos (the biggest risk).** Under Cargo,
+   `^0.0.29` means exactly 0.0.29. If every crate stays 0.0.x, *every* release
+   of `rsemu-core` forces a requirement bump and re-release in all ~43
+   dependents. Until they all bump, a build mixing families resolves two
+   `rsemu-core`s and fails with type mismatches (`Registry` ≠ `Registry`).
+   Options:
+   (a) start all split crates at **0.1.0**, so compatible core releases
+   (0.1.x) don't cascade and only breaking ones (0.2) do;
+   (b) stay 0.0.x and run lockstep "trains" driven by a script in `rsemu-dev`.
+   I recommend (a). It contradicts `release-plz.toml`'s stated 0.0.x policy, so
+   it's the owner's decision. Either way, breaking core changes cascade through
+   the whole org. Budget a bot for the bump PRs.
+2. **Cross-cutting commits become multi-repo.** Today a typical commit touches
+   core and a device together (for example `d227a521 fix(sched)` touching wire
+   + devices). After the split, that's core PR → release → family PR. The
+   `rsemu-dev` patch file makes local work seamless, but landing it needs a
+   release in between. Expect slower iteration on core APIs. This is the cost
+   of the no-workspace decision, noted, not re-argued.
+3. **Crate names.** Checked on crates.io (UA "rsemu-split-check"):
+   `rsemu-core`, `rsemu-cpu-arm`, `rsemu-dev-stm32`, `rsemu-host`, `rsemu-jit`
+   and `rsemu-float` don't exist, so they're free. `rsemu` is ours. The rest
+   weren't checked, to keep requests sparse; check them in the bootstrap script
+   before publishing anything. crates.io has no reservation, so publish the
+   bootstrap set quickly once started. Decide the grouping names: `dev-periph`
+   vs `dev-i2c`, `dev-secure`, `dev-platform`, `dev-apple`; and whether CPU-only
+   "mini" boards live in the CPU crate.
+4. **New-crate publish rate limit** (above): plan the bootstrap as a scheduled,
+   multi-hour job, or ask crates.io for an increase.
+5. **Orphan rule**: no current violations found (only `impl From<Local> for
+   core::Error`, which is allowed). New risk: a family can't add inherent
+   methods to core types or impl foreign traits for core types. Hooks must be
+   free functions or traits defined in core. The compiler enforces this.
+6. **Cross-crate inlining / performance.** Hot paths across the boundary (space
+   access, wire, scheduler events called from devices and CPUs) now inline only
+   if `#[inline]` or under LTO. CLAUDE.md already mandates `#[inline]` on
+   hot-path accessors. Audit that before Phase B and gate on the existing
+   benches (`space_access`, `ram_cells`, `*_dispatch`, `frame_time`,
+   `rp2350_realtime`) before and after, umbrella binary with thin LTO. A
+   downstream without LTO may see slower debug and default builds.
+7. **Compile time.** Better overall: 44 crates compile in parallel and cache
+   independently. `cargo test --all-features` no longer writes one 193 MB rlib
+   (`Cargo.toml:5702-5716`). Feature unification still recompiles a family when
+   a sibling turns on a mirror feature.
+8. **Determinism/state hashes.** Expected unchanged (class names, chunk
+   formats, BTreeMap-ordered migrations). Registration *order* changes. Verify
+   nothing order-dependent leaks into `MachineShape` or the state hash. Phase A
+   finds out while everything is still one crate, because the hash tests run on
+   every commit.
+9. **Snapshot migrations** (`src/machine/migrate.rs`). With per-family tables,
+   a snapshot taken by the umbrella and loaded by a downstream that composed
+   fewer families loads only if its classes are registered. That's correct,
+   because the class couldn't be constructed anyway. The "no class registers a
+   step twice" invariant becomes per-Catalog: `Catalog::family` makes
+   double-registration of a family a no-op, and a genuine clash between two
+   families is still an error.
+10. **`rsemu-ffi` shape.** The C ABI needs *some* catalog. Proposal: `rsemu-ffi`
+    implements the ABI as Rust functions over a `fn() -> Result<Catalog>`
+    provider, plus an `export!(provider)` macro that emits the `#[no_mangle]
+    extern "C"` symbols in the final `cdylib` crate. The umbrella invokes it
+    with the full composition, and a downstream can export a C ABI over just its
+    families. The unsafe scope stays `ffi`. Caveat: `src/ffi/header.rs` parses
+    `abi.rs`'s text to generate `rsemu.h`, so the macro body must stay
+    parseable. If that's awkward, keep `ffi` in the umbrella. That's simpler but
+    contradicts "ffi as its own crate".
+11. **`wasm.rs`** stays in the umbrella. The same provider/macro pattern could
+    make an `rsemu-wasm` later.
+12. **Dev-dependency duplicates.** Any remaining dev-dep that closes a cycle
+    compiles but fails confusingly (two copies of a crate). A14's boundary check
+    must treat test edges as edges for the cycle check.
+13. **History.** `filter-repo` per crate keeps only the listed paths. Commits
+    that touched many families appear in each repo with the same message, which
+    is fine. The `rsemu` repo keeps the full history (76 MB `.git`). Files moved
+    in Phase A need their old path listed too, or history stops at the move.
+14. **Docs.rs / doc links**: ~200–400 upward links become plain text. The
+    umbrella's docs (with `all-features`) remain the one place the whole system
+    is cross-linked.
+15. **Ledger of known failures, conformance gates, CI cross-target checks**: each
+    must be reproduced per repo through the shared workflow, or coverage
+    silently drops. The nightly all-repos job in `rsemu-dev` is the backstop.
+
+---
+
+## 8. Owner decision: `rsemu` is the CLI/frontend, not a library umbrella
+
+### 8.1 Frontends: a separate `rsemu-host` crate (recommended)
+
+After §2.3, the frontends (gdb stub, vnc, window, monitor, trace aggregation,
+png capture, listen/terminal, media loaders) depend only on `rsemu-core` and
+take a `&Catalog`. So keeping them as a separate crate costs one repo and
+nothing structural.
+
+Library users plausibly want them without the CLI:
+
+* **gdb**: an embedder running its own STM32/K210 harness wants to attach gdb
+  to it. This is the strongest case, and the gdbstub is generic over the
+  catalog's `Arch` hooks.
+* **trace**: a CI harness counting instructions/exceptions per run.
+* **png capture**: a regression harness hashing or saving frames (the frame-hash
+  tests do exactly this).
+* **vnc / window**: a bring-up tool showing the panel of the one board it
+  builds. Less common, but it's how a downstream gets a display without writing
+  one.
+* **monitor**: mostly CLI-only, but harmless to ship in the same crate behind
+  its feature.
+
+**Recommendation:** `rsemu-host`, with features `gdb`, `vnc`, `window`
+(minifb), `monitor`, `trace`, `display-png`, `media-adf`, `media-kickstart`.
+Every feature is off by default, so a downstream pays only for what it names.
+`rsemu` depends on it with all of them on. The seams (chardev, clock, signal,
+the display/audio/input traits and hook types, gdb `Arch` descriptor types)
+are in `rsemu-core` regardless, because devices implement them.
+
+If the owner prefers fewer repos, folding the frontends into `rsemu` costs only
+the ability to reuse them. Nothing in the DAG depends on them. That's a
+one-way door in practice, since once downstreams can't get gdb without the CLI
+they copy it.
+
+### 8.2 What `rsemu` contains
+
+`src/bin/rsemu.rs`; `src/wasm.rs` + `web/`; `compose() -> Catalog` (every
+enabled family's `register`); `core/build.rs` (`FEATURES`, `build_info`,
+`VERSION`); the `ffi` feature instantiating `rsemu-ffi` over `compose`;
+cross-family and CLI integration tests (`cli_*`, `frame_hash`, `host_kinds`,
+`crosshost_snapshot`, `integration_smoke`); the umbrella benches (`frame_time`,
+`board_realtime`); the user-facing docs index. All 326 feature names stay,
+forwarding as in §3.1, because they are how a CLI build is trimmed
+(`cargo install rsemu --no-default-features --features machine-nes,…`) and
+`FEATURES`/`build_info` report them.
+
+### 8.3 Keeping today's library paths: what it costs
+
+What it is: `rsemu::{core, machine, cpu::*, dev::*, bus::*, host::*, jit, ir,
+float, accel, usermode, fw}` re-exported from the family crates, plus the
+compatibility items (`machine::catalog::{registry, bindings, classes,
+build_options, build_catalog, NES_NTSC, …}`, `machine::default_migrations`,
+`machine::build` shadowing the core one, `host::input::{Pads, PadSink}`,
+`host::display::<x>` adapter re-exports).
+
+Costs:
+
+1. **Code**: about 300–500 lines of `cfg`-gated `pub use` plus the shims above.
+   Cheap to write. It is also *needed anyway during Phase B*: it is what keeps
+   the not-yet-extracted in-tree code compiling (`crate::dev::stm32::X`
+   resolving to `rsemu_dev_stm32`) while the tree is half split. So the real
+   question is whether to keep it *after* Phase B, not whether to build it.
+2. **Semver surface (the real cost):** `rsemu`'s public API becomes the union of
+   every crate's. Any breaking change in any family is a breaking change of
+   `rsemu`. cargo-semver-checks in its release-plz run will flag it, and its
+   changelog will carry every family's API churn. With 44 crates releasing
+   independently, `rsemu`'s version stops meaning anything about the CLI.
+3. **Docs duplication**: docs.rs for `rsemu` shows every family again under
+   different paths, and links from family docs point to the family crates, not
+   the re-exports. Two names per item.
+4. **Feature-gated public paths**: today's `rsemu::dev::stm32` exists only
+   under `dev-stm32`. That doesn't change, but it keeps the 326 features part of
+   the *library* contract rather than just CLI build switches.
+5. **It invites the wrong dependency.** Library users who `cargo add rsemu`
+   get the CLI's default feature set (`std, cli, full` → everything + minifb)
+   unless they know to turn defaults off. That's the opposite of G4.
+
+**Recommendation:** keep the re-export tree as Phase B scaffolding. After the
+last extraction, mark it `#[doc(hidden)]` and stop treating it as API: no
+semver promise, and remove it in a later release once `bin`/`wasm`/tests no
+longer use the old paths (a sed per file). Publish one release whose README and
+crate docs say "library users: depend on `rsemu-core` + the family crates; see
+the table". The `rsemu` crate's documented public API shrinks to
+`build_info`/`VERSION`, `compose()` and the `ffi` exports. State this as a plain
+fact in the commit body, without a breaking marker. Under 0.0.x the release
+tooling decides what it means.
+
+If the owner wants a transition period instead, keep the re-exports public for
+one or two releases with a crate-level doc note pointing at the family crates.
+Rust can't `#[deprecated]` a `pub use` usefully, so the note is the only signal.
+
+### 8.4 Effect on the rest of this design
+
+* §1.2 row 45 and §1.3: "umbrella" means the CLI/frontend crate described in
+  §8.2. `rsemu-host` (row 6) is a real library crate, not an internal split.
+* §2.3: unchanged. The hook design is what makes `rsemu-host` usable by a
+  downstream with its own `Catalog`. The compatibility `Pads`/`PadSink` in
+  `rsemu` becomes optional (it's only needed while bin/wasm use it; both can
+  call the hooks directly).
+* §2.6 / §7 Q10: the C ABI stays a separate `rsemu-ffi` for the same reason as
+  host: a downstream can export a C ABI over just its families. `rsemu`'s `ffi`
+  feature instantiates it for the full composition.
+* §5 Phase B step 5: unchanged (the re-export is the scaffolding). Add a final
+  step **B45**: `refactor: the CLI names family crates directly`, which drops
+  or hides the compatibility re-exports per §8.3.
+* §6: the downstream examples already don't touch `rsemu`. For gdb on the
+  stm32 example, add
+  `rsemu-host = { version = "0.1", features = ["gdb"] }` and call
+  `rsemu_host::gdb::serve(&catalog, &mut machine, "127.0.0.1:1234")` (the shape
+  of today's `host::gdb` entry point, taking the catalog for its `Arch` table).
+
+---
+
+## 9. Owner decisions (2026-12-07)
+
+* Per-family crates as in §1.2, each in its **own repository** under
+  github.com/rsemu, **independently versioned**, **no cargo workspace**.
+* `rsemu` (this repository) is the CLI/frontend; library users depend on the
+  family crates directly. Frontends go in a separate **`rsemu-host`** (§8.1).
+* Downstream must be able to depend on only the families it needs (§6).
+* The split crates start at **0.1.0** (§7 Q1): 0.1.x patch releases stay
+  compatible, so a core fix does not cascade.
+* Bootstrap publication goes through **release-plz, leaf-first**: each new
+  repo's first release PR is merged by the owner in the topological order of
+  §1.2, and release-plz publishes with the organization's token (this replaces
+  the by-hand bootstrap in §5 B).
