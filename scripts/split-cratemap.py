@@ -1,3 +1,11 @@
+# Which future crate each part of `src/` goes to (docs/split/design.md §1.2).
+#
+# Read by `scripts/crate-boundaries.py` (exec'd, so it stays plain data plus
+# two helpers). `M` maps a *unit* — the first path component under `src/`, or
+# the first two for `cpu/`, `dev/`, `bus/`, `boards/`, `accel/`, `host/`,
+# `jit/`, `fw/` — to its crate. `F` refines that per file where the design
+# moves one file of a unit somewhere else; it is consulted first. A key in `F`
+# ending in `/` is a directory prefix, anything else names one file.
 M = {}
 def g(crate, *units):
     for u in units: M[u]=crate
@@ -20,3 +28,52 @@ g('dev-platform','dev/fdt','dev/riscv','dev/arm','dev/virtio','dev/uart','dev/dw
 g('host','host/audio','host/display','host/input','host/gdb','host/monitor','host/vnc','host/window','host/trace','host/listen','host/terminal','host/signal','host/media')
 g('accel','accel/mod','accel/board','accel/cpu','accel/kvm','accel/preempt','accel/state','accel/sys','accel/tests')
 g('usermode','usermode'); g('umbrella','wasm','ffi','bin','build_info')
+
+# Per-file refinements, from the design's §1.2 row text and §2:
+F = {
+    # §1.2 row 45: the crate root, the module glue and the build facts are the
+    # umbrella's. The `mod.rs` files of `dev/`, `cpu/`, `bus/`, `host/` only
+    # declare modules; after the split they are the umbrella's re-export tree.
+    'lib.rs': 'umbrella', 'dev/mod.rs': 'umbrella', 'cpu/mod.rs': 'umbrella',
+    'bus/mod.rs': 'umbrella', 'host/mod.rs': 'umbrella', 'core/build.rs': 'umbrella',
+    # §1.3: the composed catalog and the full migration table are the
+    # umbrella's; `rsemu-core` keeps the `Catalog` *type* (§2.1), which lives
+    # in `machine/compose.rs`. So core naming `catalog::…` or
+    # `default_migrations` is an edge pointing up, and a device's test that
+    # builds through the full catalog closes a cycle (§2.5).
+    'machine/catalog.rs': 'umbrella', 'machine/catalog/': 'umbrella',
+    'machine/migrate.rs': 'umbrella', 'machine/migrate/': 'umbrella',
+    # §1.2 row 44.
+    'ffi/': 'ffi', 'ffi.rs': 'ffi',
+    # §2.4: the signal disposition is a core seam, beside chardev and clock.
+    'host/signal.rs': 'core', 'host/signal/': 'core',
+    # §1.2 row 2: the seam halves of display, audio and input.
+    'host/display/mod.rs': 'core',
+    'host/audio/mod.rs': 'core', 'host/audio/filter.rs': 'core',
+    'host/audio/resample.rs': 'core', 'host/audio/wav.rs': 'core',
+    'host/input.rs': 'core',
+    # §2.3 gdb: the descriptor types go to core; the per-CPU statics in the
+    # same file are what step A9 moves out, so they report as core -> cpu-*.
+    'host/gdb/arch.rs': 'core',
+    # §2.2: the FDT writer joins the device-tree seam in core.
+    'dev/fdt.rs': 'core', 'dev/fdt/': 'core',
+    # §1.2 row 5: a bus bridge, so STM32 boards need not pull dev-platform.
+    'dev/apb_bridge.rs': 'bus', 'dev/apb_bridge/': 'bus',
+}
+
+def crate_of(rel):
+    """The crate a file under `src/` (path relative to `src/`) belongs to."""
+    best = None
+    for key, crate in F.items():
+        if (key.endswith('/') and rel.startswith(key)) or rel == key:
+            if best is None or len(key) > len(best[0]):
+                best = (key, crate)
+    if best:
+        return best[1]
+    parts = rel.split('/')
+    two = {'cpu', 'dev', 'bus', 'boards', 'accel', 'host', 'jit', 'fw'}
+    if parts[0] in two and len(parts) > 1:
+        unit = parts[0] + '/' + parts[1].removesuffix('.rs')
+    else:
+        unit = parts[0].removesuffix('.rs')
+    return M.get(unit, '?' + unit)

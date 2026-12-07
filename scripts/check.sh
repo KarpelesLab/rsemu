@@ -40,7 +40,7 @@
 #
 # Stages:
 #   fast     fmt, generated machines, both clippy configurations, rustdoc,
-#            the dependency policy
+#            the dependency policy, the crate-boundary report
 #   test     --all-features, the default build, --no-default-features
 #   wasm     all three wasm targets, plus the browser cdylib
 #   combos   the derived no_std feature-*combination* builds (see below)
@@ -196,6 +196,9 @@ stage_fast() {
   run "generated machines" python3 scripts/gen-stm32l4-machines.py --check machines
   run "generated F427 machine" python3 scripts/gen-stm32f4-machines.py --check machines
   run "generated U5 machines" python3 scripts/gen-stm32u5-machines.py --check machines
+  # Report mode (docs/split/design.md, step A1): prints the per-crate-pair
+  # counts of references the planned crate split forbids, and passes.
+  run "crate boundaries (report)" python3 -I scripts/crate-boundaries.py --summary
   run "clippy --all-features" \
     cargo clippy --all-targets --all-features -- -D warnings
   # The second configuration, and the one that matters for ROADMAP §0: clippy

@@ -36,6 +36,11 @@ jobs:
       - run: python3 scripts/gen-stm32l4-machines.py --check machines
       - run: python3 scripts/gen-stm32f4-machines.py --check machines
       - run: python3 scripts/gen-stm32u5-machines.py --check machines
+      # docs/split/design.md, step A1: every `crate::` reference that would
+      # cross the planned per-family crates against their dependency graph.
+      # Report mode while Phase A is under way -- it prints and never fails;
+      # step A14 adds `--strict`.
+      - run: python3 -I scripts/crate-boundaries.py
 
   clippy:
     name: clippy
