@@ -34,7 +34,10 @@
 # and `printk`, on UARTHS.
 # The `firmware` slot is an *application* (`maixpy.bin`, a K210 SDK build's
 # `.bin`), loaded as though the ROM had read it from flash; the `flash` slot
-# is the whole 16 MiB part, read through SPI3 as the ROM reads it. Give one.
+# is the whole 16 MiB part, read through SPI3 as the ROM reads it. Give one;
+# both are optional (`?`), so the other may go unbound: an unbound `firmware`
+# is no application and the ROM reads the flash, an unbound `flash` is an
+# erased part.
 #
 # Clocks
 # ------
@@ -122,13 +125,13 @@ machine "k210-soc" {
   object sram  "ram" { size = 6M }
   object aisram "ram" { size = 2M }
   object flash "flash.spinor" {
-    size = flash-size, bus = "spi3", cs = 0, image = "flash"
+    size = flash-size, bus = "spi3", cs = 0, image = "flash?"
     unique-id = 0x4b32_3130_0000_0000 + seed
   }
   # Declared after the memories it writes and the flash it reads, so its
   # reset runs once both have come back up (src/dev/riscv/loader.rs explains
   # the ordering rule).
-  object rom "k210.boot" { space = mem, bus = "spi3", cs = 0, image = "firmware" }
+  object rom "k210.boot" { space = mem, bus = "spi3", cs = 0, image = "firmware?" }
   # The bottom page answers a read. Nothing public says what is there (the
   # harts' debug module, on a core of this generation `[?]`), but firmware
   # reads it: Krux's MaixPy, on every M5StickV it boots, writes one byte to

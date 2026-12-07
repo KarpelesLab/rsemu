@@ -413,13 +413,7 @@ fn the_1_9_1_csrs_from_firmware() {
 
 #[test]
 fn a_kflash_image_in_the_flash_boots_the_same_way() {
-    let app = two_hart_program();
-    let mut image = vec![0u8];
-    image.extend_from_slice(&(app.len() as u32).to_le_bytes());
-    image.extend_from_slice(&app);
-    let digest = sha256(&image);
-    image.extend_from_slice(&digest);
-    let (mut m, options) = board("flash", image);
+    let (mut m, options) = board("flash", kflash(&two_hart_program()));
     let console = ports::open(&options.realize.hosts, "console").unwrap();
     run(&mut m, 3000);
     assert_eq!(String::from_utf8_lossy(&console.drain()), "AB");
@@ -432,6 +426,62 @@ fn a_blank_flash_parks_both_harts_in_the_rom() {
     run(&mut m, 1000);
     assert!(console.drain().is_empty());
     assert_eq!(peek(&m, MAILBOX + 32, Width::U64), 0);
+}
+
+/// `machine` built with only the slots in `media` bound — none bound empty
+/// on its behalf, as a library caller binds them (issue #191).
+fn bound_alone(machine: &str, media: &[(&str, Vec<u8>)]) -> String {
+    let entry = catalog::machine(machine).expect("this build ships the board");
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    for (slot, image) in media {
+        options.realize.media.insert(*slot, image.clone());
+    }
+    let registry = catalog::registry().expect("a registry");
+    let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
+        .unwrap_or_else(|e| panic!("{machine} does not realize: {e}"));
+    let console = ports::open(&options.realize.hosts, "console").unwrap();
+    run(&mut m, 3000);
+    String::from_utf8_lossy(&console.drain()).into_owned()
+}
+
+/// `app` as kflash.py writes it at flash address 0.
+fn kflash(app: &[u8]) -> Vec<u8> {
+    let mut image = vec![0u8];
+    image.extend_from_slice(&(app.len() as u32).to_le_bytes());
+    image.extend_from_slice(app);
+    let digest = sha256(&image);
+    image.extend_from_slice(&digest);
+    image
+}
+
+#[test]
+fn the_flash_slot_alone_boots_with_firmware_unbound() {
+    // The documented `--media flash=...` boot: `firmware` is optional, so
+    // leaving it unbound is the empty application and the ROM reads flash.
+    let flash = kflash(&two_hart_program());
+    for machine in ["k210-soc", "k210"] {
+        assert_eq!(bound_alone(machine, &[("flash", flash.clone())]), "AB");
+    }
+}
+
+#[cfg(feature = "machine-m5stickv")]
+#[test]
+fn the_m5stickv_boots_from_the_flash_slot_alone() {
+    let flash = kflash(&two_hart_program());
+    assert_eq!(bound_alone("m5stickv", &[("flash", flash)]), "AB");
+}
+
+#[test]
+fn the_firmware_slot_alone_boots_with_flash_unbound() {
+    assert_eq!(
+        bound_alone("k210", &[("firmware", two_hart_program())]),
+        "AB"
+    );
+}
+
+#[test]
+fn nothing_bound_parks_the_harts_rather_than_failing_the_build() {
+    assert_eq!(bound_alone("k210", &[]), "");
 }
 
 #[test]
