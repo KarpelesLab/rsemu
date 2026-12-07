@@ -1512,5 +1512,7 @@ pub fn schema() -> ClassSchema {
     gate::ports(schema)
 }
 
+pub mod keys;
+
 #[cfg(test)]
 mod tests;

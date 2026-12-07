@@ -181,3 +181,20 @@ pub mod capture {
             .take()
     }
 }
+
+/// The [`InputHook`](crate::host::input::InputHook) for a USB HID mouse: how a
+/// frontend finds this sink without naming the family.
+pub const HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "usb.hid-mouse",
+    crate::host::input::InputHook::HID,
+    open_hook,
+)
+.with_install(capture::install);
+
+/// [`HOOK`]'s `open`.
+fn open_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    MouseSink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
+}

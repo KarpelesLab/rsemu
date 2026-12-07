@@ -1550,16 +1550,12 @@ fn install_capture(
     args: &RunArgs,
 ) -> rsemu::Result<()> {
     rsemu::host::display::install_hooks(shipped()?.hooks().display(), options)?;
-    // The pointer. Unconditional for the same reason a display is: the
-    // interception constructs the same device from the same properties and
-    // keeps an `Arc`, so whether a frontend is listening cannot change what was
-    // built.
-    #[cfg(feature = "dev-usb-hid")]
-    rsemu::host::input::mouse::capture::install(options)?;
-    #[cfg(feature = "dev-bu21023")]
-    rsemu::host::input::touch::capture::install(options)?;
-    #[cfg(feature = "dev-navi")]
-    rsemu::host::input::navi::capture::install(options)?;
+    // The input devices whose sink needs a handle on the device itself (a
+    // USB mouse, a resistive touch screen, the navi's buttons). Unconditional
+    // for the same reason a display is: the interception constructs the same
+    // device from the same properties and keeps an `Arc`, so whether a
+    // frontend is listening cannot change what was built.
+    rsemu::host::input::install_hooks(shipped()?.hooks().input(), options)?;
     // The sound chips, through the catalog's audio hooks, told whether
     // anybody is listening. A chip whose ring the host sizes (the NES's) is
     // sized for the whole run when recording — headroom, since a recording is
@@ -2828,80 +2824,29 @@ fn input_sinks(hosts: &HostObjects) -> Vec<Arc<dyn rsemu::host::input::InputSink
         sinks.push(Arc::new(rsemu::host::input::KeyboardSink::new(port)));
     }
     // The controllers, if it has those instead. Whichever console's they are:
-    // all three families file their port under the same `pad` host kind, so the
-    // loop this replaced — list the kind, ask for a NES-typed pad — got a Game
-    // Boy's and a Master System's *names* and then failed the downcast in
-    // silence, which is a screen with no buttons. `host::input::Pads` asks each
-    // family for its own type.
-    #[cfg(any(
-        feature = "dev-nes",
-        feature = "dev-gb",
-        feature = "dev-sms",
-        feature = "dev-snes"
-    ))]
-    if let Some(pad) = rsemu::host::input::PadSink::open(hosts, 0) {
-        sinks.push(Arc::new(pad));
-    }
-    // The pointer, if it has one of those. Nothing in `machines/` does yet — a
-    // USB controller and a display are not on the same board in this tree — so
-    // this is the half of the path that lives in `host/`, wired where it will
-    // be needed. `tests/vnc_pointer.rs` drives it with a mouse built by hand.
-    #[cfg(feature = "dev-usb-hid")]
-    if let Some(mouse) = rsemu::host::input::MouseSink::open(hosts) {
-        sinks.push(Arc::new(mouse));
-    }
-    // An Amiga's keyboard and mouse. Their devices open named host objects of
-    // their own, and these sinks deliver into them downstream of the session's
-    // channel, so what a person does is recorded once, as keysyms and pointer
-    // positions, and replays through the same translation.
-    #[cfg(feature = "dev-amiga")]
-    if let Some(keyboard) = rsemu::host::input::amiga::AmigaKeyboardSink::open(hosts) {
-        sinks.push(Arc::new(keyboard));
-    }
-    #[cfg(feature = "dev-amiga")]
-    if let Some(mouse) = rsemu::host::input::amiga::AmigaMouseSink::open(hosts) {
-        sinks.push(Arc::new(mouse));
-    }
-    // And a Macintosh's mouse, the same way. There is no keyboard half: nothing
-    // in this tree turns a keysym into one of the Guide's transition codes yet
-    // (`docs/platforms/mac-plus.md`'s ledger).
-    #[cfg(feature = "dev-mac")]
-    if let Some(mouse) = rsemu::host::input::mac::MacMouseSink::open(hosts) {
-        sinks.push(Arc::new(mouse));
-    }
-    // A touch screen: the pointer's left button is the finger.
-    #[cfg(feature = "dev-bu21023")]
-    if let Some(touch) = rsemu::host::input::touch::TouchSink::open(hosts) {
-        sinks.push(Arc::new(touch));
-    }
-    // A capacitive touch panel's port, the same way: finger 0 follows the
-    // pointer while its left button is held.
-    #[cfg(feature = "dev-ft6x06")]
-    if let Some(touch) = rsemu::host::input::touch::PanelSink::open(hosts) {
-        sinks.push(Arc::new(touch));
-    }
-    #[cfg(feature = "dev-gt911")]
-    if let Some(touch) = rsemu::host::input::touch::Gt911Sink::open(hosts) {
-        sinks.push(Arc::new(touch));
-    }
-    #[cfg(feature = "dev-cst3xx")]
-    if let Some(touch) = rsemu::host::input::touch::Cst3xxSink::open(hosts) {
-        sinks.push(Arc::new(touch));
-    }
-    // The navi's buttons, on function keys.
-    #[cfg(feature = "dev-navi")]
-    if let Some(keys) = rsemu::host::input::navi::NaviKeySink::open(hosts) {
-        sinks.push(Arc::new(keys));
-    }
-    // A board's own buttons — a keypad matrix, a HAT's joystick — by name.
-    #[cfg(feature = "dev-keypad-matrix")]
-    if let Some(keys) = rsemu::host::input::keypad::KeypadSink::open(hosts) {
-        sinks.push(Arc::new(keys));
-    }
-    // The keys a board laid over an STM32 TSC's electrodes, by the same names.
-    #[cfg(feature = "dev-stm32-tsc")]
-    if let Some(keys) = rsemu::host::input::tsc::TscKeySink::open(hosts) {
-        sinks.push(Arc::new(keys));
+    // all of them file their port under the same `pad` host kind, so each
+    // family's pad hook asks for its own type — the loop this replaced, list
+    // the kind and ask for a NES-typed pad, got a Game Boy's and a Master
+    // System's *names* and then failed the downcast in silence, which is a
+    // screen with no buttons.
+    if let Ok(catalog) = shipped() {
+        if let Some(pad) = rsemu::host::input::take_pad(catalog.hooks().pads(), hosts) {
+            sinks.push(Arc::new(rsemu::host::input::PadPortSink::new(pad, 0)));
+        }
+        // Everything else this board opened, through the families' input
+        // hooks in their order: a USB mouse; an Amiga's keyboard and mouse
+        // and a Macintosh's mouse, whose devices open named host objects of
+        // their own and whose sinks deliver into them downstream of the
+        // session's channel, so what a person does is recorded once, as
+        // keysyms and pointer positions, and replays through the same
+        // translation; a touch screen or panel, whose finger is the
+        // pointer's left button; and a board's own buttons — the navi's on
+        // function keys, a keypad matrix or the keys over an STM32 TSC's
+        // electrodes, by name.
+        sinks.extend(rsemu::host::input::open_sinks(
+            catalog.hooks().input(),
+            hosts,
+        ));
     }
     sinks
 }

@@ -402,6 +402,8 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         flash_h7::migrations(c.migrations_mut())?;
         #[cfg(feature = "dev-stm32-ltdc")]
         c.add_display_hook(ltdc::DISPLAY_HOOK);
+        #[cfg(feature = "dev-stm32-tsc")]
+        c.add_input_hook(tsc::keys::HOOK);
         machines::register(c)?;
         Ok(())
     })

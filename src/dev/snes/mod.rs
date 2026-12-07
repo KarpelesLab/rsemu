@@ -21,8 +21,6 @@ pub mod dsp;
 
 pub mod apu;
 
-/// The host side of the audio seam: this family's S-DSP as an
-/// [`AudioSource`](crate::host::audio::AudioSource), and its audio hook.
 pub mod audio;
 
 pub mod input;
@@ -30,8 +28,6 @@ pub mod input;
 pub mod ppu;
 pub mod scpu;
 
-/// The host side of the scanout seam: this family's PPU as a
-/// [`Scanout`](crate::host::display::Scanout), and its display hook.
 pub mod display;
 
 use alloc::vec::Vec;

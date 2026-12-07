@@ -33,11 +33,11 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::Keysym;
-#[cfg(feature = "dev-keypad-matrix")]
-use super::{InputEvent, InputSink};
 #[cfg(feature = "dev-keypad-matrix")]
 use crate::dev::keypad::Keys;
+use crate::host::input::Keysym;
+#[cfg(feature = "dev-keypad-matrix")]
+use crate::host::input::{InputEvent, InputSink};
 
 /// The button names a host key stands for, most specific first.
 #[must_use]
@@ -112,6 +112,24 @@ impl InputSink for KeypadSink {
             }
         }
     }
+}
+
+/// The [`InputHook`](crate::host::input::InputHook) for a keypad matrix: how a
+/// frontend finds this sink without naming the family.
+#[cfg(feature = "dev-keypad-matrix")]
+pub const HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "keypad.matrix",
+    crate::host::input::InputHook::BUTTONS,
+    open_hook,
+);
+
+/// [`HOOK`]'s `open`.
+#[cfg(feature = "dev-keypad-matrix")]
+fn open_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    KeypadSink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
 }
 
 #[cfg(all(test, feature = "dev-keypad-matrix"))]

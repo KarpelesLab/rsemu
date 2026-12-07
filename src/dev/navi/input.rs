@@ -18,8 +18,8 @@
 
 use alloc::sync::Arc;
 
-use super::{InputEvent, InputSink, Keysym};
 use crate::dev::navi::tab::{self, Tab};
+use crate::host::input::{InputEvent, InputSink, Keysym};
 
 /// Host keys and the controls they press.
 const MAP: &[(Keysym, &str)] = &[
@@ -109,6 +109,23 @@ pub mod capture {
             .flatten()?
             .take()
     }
+}
+
+/// The [`InputHook`](crate::host::input::InputHook) for the navi's buttons: how a
+/// frontend finds this sink without naming the family.
+pub const HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "navi.keys",
+    crate::host::input::InputHook::BUTTONS,
+    open_hook,
+)
+.with_install(capture::install);
+
+/// [`HOOK`]'s `open`.
+fn open_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    NaviKeySink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
 }
 
 #[cfg(test)]

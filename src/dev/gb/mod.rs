@@ -58,12 +58,8 @@
 //! consulted (`ROADMAP.md` §1).
 
 pub mod apu;
-/// The host side of the audio seam: this family's APU as an
-/// [`AudioSource`](crate::host::audio::AudioSource), and its audio hook.
 pub mod audio;
 pub mod cart;
-/// The host side of the scanout seam: this family's LCD controller as a
-/// [`Scanout`](crate::host::display::Scanout), and its display hook.
 pub mod display;
 pub mod joypad;
 pub mod ppu;

@@ -34,15 +34,12 @@
 //! measurement the two boards differ by.
 
 pub mod adb;
-/// The host side of the audio seam: this family's sound circuit as an
-/// [`AudioSource`](crate::host::audio::AudioSource), and its audio hook.
 pub mod audio;
 pub mod disk;
-/// The host side of the scanout seam: this family's video circuit as a
-/// [`Scanout`](crate::host::display::Scanout), and its display hook.
 pub mod display;
 pub mod gcr;
 pub mod glue;
+pub mod input;
 pub mod iwm;
 pub mod keyboard;
 pub mod mfm;
@@ -71,6 +68,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         c.add_classes(register_classes, bind, schemas())?;
         c.add_display_hook(display::HOOK);
         c.add_audio_hook(audio::HOOK);
+        c.add_input_hook(input::MOUSE_HOOK);
         machines::register(c)?;
         Ok(())
     })

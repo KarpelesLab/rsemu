@@ -7,6 +7,17 @@
 //! compiled for every member, so its `register` lives here, always compiled,
 //! with one `#[cfg]` arm per component.
 
+#[cfg(any(
+    feature = "dev-bu21023",
+    feature = "dev-ft6x06",
+    feature = "dev-gt911",
+    feature = "dev-cst3xx"
+))]
+pub mod touch;
+
+#[cfg(any(feature = "dev-keypad-matrix", feature = "dev-stm32-tsc"))]
+pub mod keys;
+
 /// Register the `dev-periph` components this build has with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-periph`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -128,6 +139,16 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
             crate::dev::keypad::bind,
             [crate::dev::keypad::schema()],
         )?;
+        #[cfg(feature = "dev-bu21023")]
+        c.add_input_hook(touch::TOUCH_HOOK);
+        #[cfg(feature = "dev-ft6x06")]
+        c.add_input_hook(touch::PANEL_HOOK);
+        #[cfg(feature = "dev-gt911")]
+        c.add_input_hook(touch::GT911_HOOK);
+        #[cfg(feature = "dev-cst3xx")]
+        c.add_input_hook(touch::CST3XX_HOOK);
+        #[cfg(feature = "dev-keypad-matrix")]
+        c.add_input_hook(keys::HOOK);
         Ok(())
     })
 }

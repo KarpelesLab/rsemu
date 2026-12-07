@@ -9,7 +9,7 @@
 //! the event was recorded when the frontend posted it, so posting again on the
 //! device's channel would record it twice. `input::amiga` set the shape.
 //!
-//! [`MouseSink`]: super::MouseSink
+//! [`MouseSink`]: crate::host::input::MouseSink
 //!
 //! There is no keyboard half here, on either seam. `mac.keyboard` takes the
 //! *Guide*'s own transition codes and `mac.adb` takes ADB key codes, and
@@ -23,9 +23,9 @@
 use alloc::sync::Arc;
 
 #[cfg(feature = "dev-mac")]
-use super::{InputEvent, InputSink};
-#[cfg(feature = "dev-mac")]
 use crate::core::sync::Mutex;
+#[cfg(feature = "dev-mac")]
+use crate::host::input::{InputEvent, InputSink};
 
 /// Framebuffer pixels per mouse count.
 ///
@@ -63,7 +63,7 @@ pub const PIXELS_PER_COUNT: i64 = 1;
 
 /// An [`InputSink`] that moves a `mac.mouse`.
 ///
-/// Converts as [`MouseSink`](super::MouseSink) does — keeps the last position
+/// Converts as [`MouseSink`](crate::host::input::MouseSink) does — keeps the last position
 /// and sends the difference, the first event only establishing where the
 /// pointer is — and carries the part of a delta smaller than one count so slow
 /// movement is not lost.
@@ -248,6 +248,24 @@ impl InputSink for MacAdbSink {
         #[allow(clippy::cast_possible_truncation)]
         self.adb.mouse(dx as i8, dy as i8, buttons != 0);
     }
+}
+
+/// The [`InputHook`](crate::host::input::InputHook) for a Macintosh's mouse: how a
+/// frontend finds this sink without naming the family.
+#[cfg(feature = "dev-mac")]
+pub const MOUSE_HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "mac.mouse",
+    crate::host::input::InputHook::PERIPHERAL,
+    open_mouse_hook,
+);
+
+/// [`MOUSE_HOOK`]'s `open`.
+#[cfg(feature = "dev-mac")]
+fn open_mouse_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    MacMouseSink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
 }
 
 #[cfg(all(test, feature = "dev-mac"))]

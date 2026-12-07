@@ -19,9 +19,9 @@
 #[cfg(feature = "dev-bu21023")]
 use alloc::sync::Arc;
 
-use super::{InputEvent, InputSink};
 #[cfg(feature = "dev-bu21023")]
 use crate::dev::bu21023::Bu21023;
+use crate::host::input::{InputEvent, InputSink};
 
 /// Delivers pointer events to a touch controller.
 #[cfg(feature = "dev-bu21023")]
@@ -219,6 +219,79 @@ impl InputSink for Cst3xxSink {
         let y = u16::try_from(y).unwrap_or(u16::MAX);
         self.panel.set(0, buttons & 1 != 0, x, y);
     }
+}
+
+/// The [`InputHook`](crate::host::input::InputHook) for a BU21023 resistive touch screen: how a
+/// frontend finds this sink without naming the family.
+#[cfg(feature = "dev-bu21023")]
+pub const TOUCH_HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "touch.bu21023",
+    crate::host::input::InputHook::TOUCH,
+    open_touch_hook,
+)
+.with_install(capture::install);
+
+/// [`TOUCH_HOOK`]'s `open`.
+#[cfg(feature = "dev-bu21023")]
+fn open_touch_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    TouchSink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
+}
+
+/// The [`InputHook`](crate::host::input::InputHook) for an FT6x06 capacitive touch panel: how a
+/// frontend finds this sink without naming the family.
+#[cfg(feature = "dev-ft6x06")]
+pub const PANEL_HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "touch.ft6x06",
+    crate::host::input::InputHook::TOUCH,
+    open_panel_hook,
+);
+
+/// [`PANEL_HOOK`]'s `open`.
+#[cfg(feature = "dev-ft6x06")]
+fn open_panel_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    PanelSink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
+}
+
+/// The [`InputHook`](crate::host::input::InputHook) for a GT911 capacitive touch panel: how a
+/// frontend finds this sink without naming the family.
+#[cfg(feature = "dev-gt911")]
+pub const GT911_HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "touch.gt911",
+    crate::host::input::InputHook::TOUCH,
+    open_gt911_hook,
+);
+
+/// [`GT911_HOOK`]'s `open`.
+#[cfg(feature = "dev-gt911")]
+fn open_gt911_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    Gt911Sink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
+}
+
+/// The [`InputHook`](crate::host::input::InputHook) for a CST3xx capacitive touch panel: how a
+/// frontend finds this sink without naming the family.
+#[cfg(feature = "dev-cst3xx")]
+pub const CST3XX_HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "touch.cst3xx",
+    crate::host::input::InputHook::TOUCH,
+    open_cst3xx_hook,
+);
+
+/// [`CST3XX_HOOK`]'s `open`.
+#[cfg(feature = "dev-cst3xx")]
+fn open_cst3xx_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    Cst3xxSink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
 }
 
 #[cfg(all(test, feature = "dev-cst3xx"))]

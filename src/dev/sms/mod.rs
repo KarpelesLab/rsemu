@@ -60,11 +60,7 @@
 //! any licence was consulted** — not MAME, not higan, not Emulicious, not
 //! anything derived from them (`ROADMAP.md` §1).
 
-/// The host side of the audio seam: this family's PSG as an
-/// [`AudioSource`](crate::host::audio::AudioSource), and its audio hook.
 pub mod audio;
-/// The host side of the scanout seam: this family's VDP as a
-/// [`Scanout`](crate::host::display::Scanout), and its display hook.
 pub mod display;
 pub mod io;
 pub mod mapper;

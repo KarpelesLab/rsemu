@@ -3,7 +3,7 @@
 //!
 //! [`TscKeySink`] holds the keys of an `st.tsc`'s `keys` layout by **name**,
 //! with the same host-key-to-name table a `keypad.matrix` is typed on
-//! ([`keypad::names_for`](super::keypad::names_for)): `1`–`9`, `0`, `*`, `#`
+//! ([`keypad::names_for`](crate::dev::periph::keys::names_for)): `1`–`9`, `0`, `*`, `#`
 //! and any other printable key as itself, the arrows as `up`/`down`/`left`/
 //! `right`, Return as `press`/`enter`/`ok`. Holding a key puts a full finger
 //! on every electrode it names, so the next acquisition counts them low.
@@ -15,9 +15,9 @@
 
 use alloc::sync::Arc;
 
-use super::keypad::names_for;
-use super::{InputEvent, InputSink};
+use crate::dev::periph::keys::names_for;
 use crate::dev::stm32::tsc::{Electrodes, touch};
+use crate::host::input::{InputEvent, InputSink};
 
 /// An [`InputSink`] that holds an `st.tsc`'s keys by name.
 #[derive(Debug)]
@@ -54,6 +54,22 @@ impl InputSink for TscKeySink {
             }
         }
     }
+}
+
+/// The [`InputHook`](crate::host::input::InputHook) for the keys laid over an STM32 TSC's electrodes: how a
+/// frontend finds this sink without naming the family.
+pub const HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "stm32.tsc",
+    crate::host::input::InputHook::BUTTONS,
+    open_hook,
+);
+
+/// [`HOOK`]'s `open`.
+fn open_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    TscKeySink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
 }
 
 #[cfg(test)]

@@ -35,6 +35,49 @@ pub mod mouse {
     pub use crate::dev::usb::hid::pointer::capture;
 }
 
+// The other input adapters, which live with their families and register an
+// `InputHook` each, at their old `host::input::<name>` paths.
+
+#[cfg(feature = "dev-amiga")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]
+pub use crate::dev::amiga::input as amiga;
+
+#[cfg(feature = "dev-mac")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-mac")))]
+pub use crate::dev::mac::input as mac;
+
+#[cfg(feature = "dev-navi")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-navi")))]
+pub use crate::dev::navi::input as navi;
+
+#[cfg(any(
+    feature = "dev-bu21023",
+    feature = "dev-ft6x06",
+    feature = "dev-gt911",
+    feature = "dev-cst3xx"
+))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(
+        feature = "dev-bu21023",
+        feature = "dev-ft6x06",
+        feature = "dev-gt911",
+        feature = "dev-cst3xx"
+    )))
+)]
+pub use crate::dev::periph::touch;
+
+#[cfg(any(feature = "dev-keypad-matrix", feature = "dev-stm32-tsc"))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(feature = "dev-keypad-matrix", feature = "dev-stm32-tsc")))
+)]
+pub use crate::dev::periph::keys as keypad;
+
+#[cfg(feature = "dev-stm32-tsc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-tsc")))]
+pub use crate::dev::stm32::tsc::keys as tsc;
+
 /// Every console pad this build has, as hooks, in the order [`Pads::take`]
 /// asks them.
 pub const PAD_HOOKS: &[PadHook] = &[

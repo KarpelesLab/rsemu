@@ -18,6 +18,7 @@ use crate::core::error::Result;
 use crate::machine::validate::ClassSchema;
 
 pub mod dcdcad;
+pub mod input;
 pub mod kwi;
 pub mod kwiboot;
 pub mod psc;
@@ -42,6 +43,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-navi", |c| {
         c.add_classes(register_classes, bind, schemas())?;
         psc::migrations(c.migrations_mut())?;
+        c.add_input_hook(input::HOOK);
         Ok(())
     })
 }

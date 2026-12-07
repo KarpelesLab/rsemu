@@ -98,8 +98,6 @@ pub mod pmc;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-pc-pci")))]
 pub mod vgapci;
 
-/// The host side of the scanout seam: this family's video adapter as a
-/// [`Scanout`](crate::host::display::Scanout), and its display hook.
 pub mod display;
 pub mod video;
 

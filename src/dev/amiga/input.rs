@@ -8,8 +8,8 @@
 //! was recorded when the frontend posted it, so posting again on the device's
 //! channel would record it twice.
 //!
-//! [`KeyboardSink`]: super::KeyboardSink
-//! [`MouseSink`]: super::MouseSink
+//! [`KeyboardSink`]: crate::host::input::KeyboardSink
+//! [`MouseSink`]: crate::host::input::MouseSink
 //!
 //! # The keymap
 //!
@@ -21,7 +21,7 @@
 //! which prints every key's legend beside its code, and chapter 8's list of
 //! codes `$40`-`$67`. A shifted character — `!`, `A`, `{` — is the key with
 //! that legend and a shift, synthesised when the client has not said it is
-//! holding one, exactly as [`KeyMap`](super::KeyMap) does for an AT keyboard.
+//! holding one, exactly as [`KeyMap`](crate::host::input::KeyMap) does for an AT keyboard.
 //!
 //! Host keys the Amiga has no key for, and what happens to them:
 //!
@@ -41,11 +41,11 @@
 #[cfg(feature = "dev-amiga")]
 use alloc::sync::Arc;
 
-use super::Keysym;
-#[cfg(feature = "dev-amiga")]
-use super::{InputEvent, InputSink};
 #[cfg(feature = "dev-amiga")]
 use crate::core::sync::Mutex;
+use crate::host::input::Keysym;
+#[cfg(feature = "dev-amiga")]
+use crate::host::input::{InputEvent, InputSink};
 
 /// An Amiga key: its raw code, and whether the legend asked for is the shifted
 /// one.
@@ -78,7 +78,7 @@ pub const LEFT_SHIFT: u8 = 0x60;
 
 /// Where a keysym is on a USA Amiga keyboard, or `None` for a key it lacks.
 ///
-/// A `match`, like [`set2`](super::set2), so each line can be checked against
+/// A `match`, like [`set2`](crate::host::input::set2), so each line can be checked against
 /// the matrix table.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -321,7 +321,7 @@ pub const PIXELS_PER_COUNT: i64 = 1;
 
 /// An [`InputSink`] that moves an `amiga.mouse`.
 ///
-/// Converts as [`MouseSink`](super::MouseSink) does — keeps the last position
+/// Converts as [`MouseSink`](crate::host::input::MouseSink) does — keeps the last position
 /// and sends the difference, the first event only establishing where the
 /// pointer is — and carries the part of a delta smaller than one count so slow
 /// movement is not lost.
@@ -386,6 +386,42 @@ impl InputSink for AmigaMouseSink {
             buttons,
         );
     }
+}
+
+/// The [`InputHook`](crate::host::input::InputHook) for an Amiga's keyboard: how a
+/// frontend finds this sink without naming the family.
+#[cfg(feature = "dev-amiga")]
+pub const KEYBOARD_HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "amiga.keyboard",
+    crate::host::input::InputHook::PERIPHERAL,
+    open_keyboard_hook,
+);
+
+/// [`KEYBOARD_HOOK`]'s `open`.
+#[cfg(feature = "dev-amiga")]
+fn open_keyboard_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    AmigaKeyboardSink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
+}
+
+/// The [`InputHook`](crate::host::input::InputHook) for an Amiga's mouse: how a
+/// frontend finds this sink without naming the family.
+#[cfg(feature = "dev-amiga")]
+pub const MOUSE_HOOK: crate::host::input::InputHook = crate::host::input::InputHook::new(
+    "amiga.mouse",
+    crate::host::input::InputHook::PERIPHERAL,
+    open_mouse_hook,
+);
+
+/// [`MOUSE_HOOK`]'s `open`.
+#[cfg(feature = "dev-amiga")]
+fn open_mouse_hook(
+    hosts: &crate::core::hosts::HostObjects,
+) -> Option<alloc::sync::Arc<dyn crate::host::input::InputSink>> {
+    AmigaMouseSink::open(hosts)
+        .map(|s| alloc::sync::Arc::new(s) as alloc::sync::Arc<dyn crate::host::input::InputSink>)
 }
 
 #[cfg(test)]

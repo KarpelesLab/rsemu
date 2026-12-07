@@ -36,8 +36,6 @@ use crate::core::error::Result;
 use crate::machine::validate::ClassSchema;
 
 pub mod can;
-/// The host side of the scanout seam: this family's Display Unit as a
-/// [`Scanout`](crate::host::display::Scanout), and its display hook.
 pub mod display;
 pub mod du;
 pub mod gpio;

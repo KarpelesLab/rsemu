@@ -137,10 +137,7 @@
 //! and the eight-byte copy when rendering starts with `OAMADDR >= 8`) live in
 //! the engine where the timing that triggers them is.
 
-/// The host side of the scanout seam: this family's PPU as a
-/// [`Scanout`](crate::host::display::Scanout), and its display hook.
 pub mod display;
-/// The 2C02's colours: the table [`display`] converts a palette index through.
 pub mod palette;
 
 mod engine;

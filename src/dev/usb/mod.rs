@@ -97,6 +97,8 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         c.add_classes(register_classes, bind, schemas())?;
         #[cfg(feature = "dev-usb-dwc2")]
         dwc2::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-usb-hid")]
+        c.add_input_hook(hid::pointer::HOOK);
         machines::register(c)?;
         Ok(())
     })

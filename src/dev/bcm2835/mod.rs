@@ -53,8 +53,6 @@ pub mod aux;
 pub mod boot;
 pub mod bsc;
 pub mod cm;
-/// The host side of the scanout seam: this family's VideoCore framebuffer as a
-/// [`Scanout`](crate::host::display::Scanout), and its display hook.
 pub mod display;
 pub mod dma;
 pub mod emmc;
