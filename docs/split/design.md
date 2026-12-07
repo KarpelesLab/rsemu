@@ -1,7 +1,7 @@
 # Splitting `rsemu` into per-family crates: design
 
-Status: Phase A under way — A1–A3 have landed; §10 records what executing
-them changed in this design.
+Status: Phase A under way — A1–A3 and A6–A7 have landed; §10 and §11 record
+what executing them changed in this design.
 Inputs: `deps.txt` (the original scan), plus three scans made for this design,
 all in the same scratchpad: `deps2.py` / `deps2.txt` classify every
 `crate::X::Y` reference as **code / test / doc**; `where.txt` lists the files
@@ -942,3 +942,61 @@ The three code references A2 existed to remove (`machine/mod.rs` naming
   test asserts that every shipped board built through it has the free
   functions' state hash, at power-on and after running. A4 replaces its body
   with the families' `register` calls, and that test keeps checking it.
+
+---
+
+## 11. Corrections from executing A6–A7 (2026-12-08)
+
+### 11.1 The device-tree seam (A6)
+
+* In-tree home: `src/core/dt.rs` with `core::dt::{fdt, riscv, arm}`. `core`'s
+  root becomes `rsemu-core`'s flat root (§1.1), so this is `rsemu_core::dt`.
+  Because `core` is never feature-gated, the FDT writer and both seams now
+  compile in every build; `dev-fdt` gates only the `dev::fdt` alias.
+* The two seams **stay two**. `NodeKind` differs per architecture
+  (`Clint`/`Plic`/`Syscon` against `Gic`/`Pl011`), `DtSource`'s second method
+  differs (`dt_plic_source` against `dt_interrupt` returning an `IntSpec`), and
+  each generator reads its own table (`riscv.dt`, `arm.dt`). Merging is still
+  possible later but is not a move.
+* §2.2's "the `#[cfg(feature = "dev-riscv")]` gates around those impls go
+  away" is **wrong**: the gates decide whether a device publishes into a
+  generator's table at all. Without them every PC build with a 16550 would
+  open a `riscv.dt` host object. They stay, so `rsemu-dev-storage` (cfi) and
+  `rsemu-dev-platform` (ns16550, virtio) need `dev-riscv`/`dev-arm` as
+  feature names (a no-dependency feature is enough: the seam is in core).
+* The moved enums (`NodeKind`) were not made `#[non_exhaustive]`: the
+  generators `match` them exhaustively, and after Phase B they are in another
+  crate. Decide that when the generators move.
+* Boundary delta: 181 → 176 code references; `dev-storage → dev-platform`
+  is gone.
+
+### 11.2 The input/display/audio seams (A7)
+
+* `host::input` gained `PadPort` (`set(port, mask)`), `PadHook { name, take }`
+  (`#[non_exhaustive]`, built with `PadHook::new`; the `name` is the
+  idempotence key, since `fn` pointers do not compare reliably),
+  `take_pad(hooks, hosts)` and `PadPortSink`, the device-free version of
+  `PadSink`. `Catalog::add_pad_hook` / `Hooks::pads()` hold the table;
+  `catalog::compose()` registers `host::input::PAD_HOOKS` until A4 moves the
+  registration into each console family's `register`.
+* Each console implements `PadPort` on its pad port and carries the
+  translation (`dev/{nes/input, gb/joypad, sms/io, snes/input}.rs`), and its
+  `pads` module gained `find(hosts)`, `port(hosts)` and `HOOK`.
+* `Pads`, `PadSink`, `PAD_HOOKS` and the `MouseSink`/`mouse::capture` aliases
+  are in `src/host/input/compat.rs`, mapped to the **umbrella**, and
+  `host::input` re-exports them with `pub use crate::host::input::compat::*`
+  (a core file's `pub use` of an umbrella item is exempt, §10.1). That is how
+  the old paths survive without core naming a device.
+* `MouseSink` and the mouse capture moved to `dev::usb::hid::pointer`.
+* Two `pub(crate)` items in the seams were used by code that leaves core:
+  `host::audio::gcd` (by every audio adapter; it was also gated on six device
+  features) and `PixelFormat::channel_offsets` (by `host::vnc`). Both are now
+  plain `pub`, and `gcd` is ungated. §4's list missed them because they are
+  reached through `super::` and method syntax.
+* `host/{chardev,clock,signal}.rs` and the audio seam files needed nothing:
+  they had no device references. `accel → host::signal` is already an
+  `accel → core` edge under the map. `host/display/mod.rs` and
+  `host/audio/mod.rs` still *declare* the adapter modules; A8 moves those.
+* Boundary delta: 176 → 163 code references, 53 → 48 crate pairs; every
+  `core → dev-*` edge is gone (what is left from core is the `Arch` statics,
+  A9).
