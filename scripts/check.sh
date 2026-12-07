@@ -196,9 +196,11 @@ stage_fast() {
   run "generated machines" python3 scripts/gen-stm32l4-machines.py --check machines
   run "generated F427 machine" python3 scripts/gen-stm32f4-machines.py --check machines
   run "generated U5 machines" python3 scripts/gen-stm32u5-machines.py --check machines
-  # Report mode (docs/split/design.md, step A1): prints the per-crate-pair
-  # counts of references the planned crate split forbids, and passes.
-  run "crate boundaries (report)" python3 -I scripts/crate-boundaries.py --summary
+  # Enforced since docs/split/design.md step A14: no reference may cross the
+  # planned per-family crates against their dependency graph, nor reach an
+  # item narrower than `pub` in another planned crate.
+  run "crate boundaries" python3 -I scripts/crate-boundaries.py --strict
+  run "crate visibility" python3 -I scripts/crate-boundaries.py --visibility --strict
   run "clippy --all-features" \
     cargo clippy --all-targets --all-features -- -D warnings
   # The second configuration, and the one that matters for ROADMAP §0: clippy
