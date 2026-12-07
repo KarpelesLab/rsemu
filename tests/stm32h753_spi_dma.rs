@@ -160,3 +160,84 @@ fn a_full_duplex_dma_transfer_clocks_every_frame_and_ends_in_eot() {
         transfer(&mut m, round);
     }
 }
+
+/// Whether DMA2 would sit out a round (`Device::run_idle`).
+fn dma2_idle(m: &Machine) -> bool {
+    m.device("dma2")
+        .expect("the board has DMA2")
+        .device()
+        .run_idle()
+}
+
+/// SPI4 slowed to `MBR` = /256, so a frame is 8 x 256 = 2048 ticks of its
+/// 64 MHz kernel clock, 32 us (RM0433 §50.11.3, `CFG1.MBR`): sixteen frames
+/// through DMAMUX1 with both streams served on demand (#203), paced by the
+/// SPI and nothing else. Sampled a frame apart, `CTSIZE` and the receive
+/// stream's `NDTR` count down one frame per sample, together, and the
+/// transmit stream runs ahead of them by no more than SPI4's eight-byte FIFO
+/// and the frame in flight. Neither stream makes DMA2 take a turn.
+///
+/// Counted frame to frame rather than from `CSTART`: a write from the test,
+/// made between runs, reaches the SPI where its domain was last caught up
+/// rather than at the machine's present, so the first frames are already
+/// behind the first sample.
+#[test]
+fn a_dma_transfer_through_the_dmamux_keeps_the_spi_clock_pace() {
+    const FRAMES: u64 = 16;
+    const FRAME_NS: u64 = 32_000;
+    const MBR_256: u64 = 7 << 28;
+    let mut m = boot();
+    wr(&m, RCC_AHB1ENR, rd(&m, RCC_AHB1ENR) | 1 << 1); // DMA2EN
+    wr(&m, RCC_APB2ENR, rd(&m, RCC_APB2ENR) | 1 << 13); // SPI4EN
+    wr(&m, SPI_CFG2, 1 << 26 | 1 << 22);
+    let s3 = stream(3);
+    let s4 = stream(4);
+    for i in 0..FRAMES / 4 {
+        wr(&m, TX + 4 * i, 0x0403_0201 * (i + 1));
+    }
+    wr(&m, DMAMUX1 + 4 * 11, 83);
+    wr(&m, s3 + 4, FRAMES);
+    wr(&m, s3 + 8, SPI_RXDR);
+    wr(&m, s3 + 12, RX);
+    wr(&m, s3, 1 << 10 | 1 << 4 | 1 << 2 | 1 << 1 | 1);
+    wr(&m, SPI_CFG1, MBR_256 | 7 | CFG1_RXDMAEN);
+    wr(&m, DMAMUX1 + 4 * 12, 84);
+    wr(&m, s4 + 4, FRAMES);
+    wr(&m, s4 + 8, SPI_TXDR);
+    wr(&m, s4 + 12, TX);
+    wr(&m, s4, 1 << 10 | 1 << 6 | 1 << 2 | 1 << 1 | 1);
+    wr(&m, SPI_CR2, FRAMES);
+    wr(&m, SPI_CFG1, MBR_256 | 7 | CFG1_RXDMAEN | CFG1_TXDMAEN);
+    run_us(&mut m, 100);
+    assert!(dma2_idle(&m), "two streams waiting cost DMA2 no turn");
+    assert_eq!(rd(&m, s4 + 4), FRAMES, "nothing to send before SPE");
+    wr(&m, SPI_CR1, CR1_SSI | CR1_SPE);
+    wr(&m, SPI_CR1, CR1_SSI | CR1_SPE | CR1_CSTART);
+    run_us(&mut m, 16);
+    let first = rd(&m, SPI_SR) >> 16;
+    assert!(
+        (8..FRAMES).contains(&first),
+        "the transfer started, and most of it is still to come: CTSIZE {first}"
+    );
+    for step in 0..=first {
+        if step > 0 {
+            m.run_for(GlobalTime::from_nanos(FRAME_NS))
+                .expect("it runs");
+        }
+        let ctsize = rd(&m, SPI_SR) >> 16;
+        let rx = rd(&m, s3 + 4);
+        let tx = rd(&m, s4 + 4);
+        assert_eq!(ctsize, first - step, "a frame later each time: CTSIZE");
+        assert_eq!(rx, ctsize, "step {step}: the RX stream keeps up");
+        assert!(
+            tx <= rx && rx - tx <= 9,
+            "step {step}: the TX stream at {tx}, RX at {rx}"
+        );
+        assert!(dma2_idle(&m), "step {step}: DMA2 takes no turn");
+    }
+    run_us(&mut m, 32);
+    let sr = rd(&m, SPI_SR);
+    assert_ne!(sr & SR_EOT, 0, "EOT, SR {sr:#x}");
+    assert_eq!(rd(&m, s3 + 4), 0, "the RX stream took sixteen");
+    assert_eq!(rd(&m, s4 + 4), 0, "the TX stream gave sixteen");
+}

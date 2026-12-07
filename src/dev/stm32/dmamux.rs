@@ -156,6 +156,25 @@
 //! is set. One pin rather than one per channel, because the part has one
 //! vector: the G4's Table 100 calls it `DMAMUX_OVR`.
 //!
+//! # Served on demand, through the router
+//!
+//! A peripheral that announces each rise of its request (`st.dma`'s *Served
+//! on demand*) claims its `req` pin here as it would a controller's, and
+//! the multiplexer, in turn, claims every controller pin its channels drive
+//! on behalf of whatever each channel routes there. A channel counts as
+//! served on demand while `SE` is clear and `DMAREQ_ID` selects nothing, a
+//! line nothing drives, or a line every driver of which has claimed it; then
+//! the unit behind it takes no controller turn, and a rise is served at the
+//! instant the peripheral announces it. A request generator's line or a
+//! synchronized channel moves inside a wire's delivery, where nothing may
+//! be served, so the unit behind such a channel keeps its turn — as does
+//! one behind a peripheral that never claims. A `CxCR` write that opens the
+//! path to a request already standing serves it at once.
+//!
+//! On an H7, whose every stream is fed through DMAMUX1, this is what keeps
+//! a stream enabled and waiting from making the controller a second
+//! runnable on the core's crystal (#203).
+//!
 //! # The re-entrancy contract
 //!
 //! The same shape as [`crate::dev::stm32::dma`], for the same reason: driving
@@ -213,6 +232,8 @@ use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
+#[cfg(feature = "dev-stm32-dma")]
+use crate::core::sync::{AtomicBool, Ordering};
 use crate::core::sync::{LockRank, Mutex};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
@@ -448,11 +469,15 @@ struct Shared {
     /// on its wire the first time an input served on demand needs it
     /// ([`InputPin::serve_on_demand`]). Wiring, fixed once realized.
     #[cfg(feature = "dev-stm32-dma")]
-    #[cfg_attr(
-        not(any(feature = "dev-stm32-spi", feature = "dev-stm32")),
-        allow(dead_code)
-    )]
     prompts: Mutex<Vec<Option<Vec<crate::dev::stm32::dma::Prompt>>>>,
+    /// Per request line: its `req` pin has a driver. Wiring, set when the
+    /// machine takes the pin, in no snapshot.
+    #[cfg(feature = "dev-stm32-dma")]
+    line_driven: [AtomicBool; REQUEST_LINES],
+    /// Per request line: every driver of its pin announces each rise
+    /// ([`InputPin::serve_on_demand`]). Wiring, in no snapshot.
+    #[cfg(feature = "dev-stm32-dma")]
+    line_on_demand: [AtomicBool; REQUEST_LINES],
 }
 
 impl fmt::Debug for Shared {
@@ -479,6 +504,10 @@ impl Shared {
             gate: ClockGate::new(),
             #[cfg(feature = "dev-stm32-dma")]
             prompts: Mutex::with_rank(LockRank::WIRE, alloc::vec![None; MAX_CHANNELS]),
+            #[cfg(feature = "dev-stm32-dma")]
+            line_driven: core::array::from_fn(|_| AtomicBool::new(false)),
+            #[cfg(feature = "dev-stm32-dma")]
+            line_on_demand: core::array::from_fn(|_| AtomicBool::new(false)),
         }
     }
 
@@ -902,6 +931,10 @@ impl MemOps for Registers {
             .shared
             .write_register(offset & !3, u32::from_le_bytes([*a, *b, *c, *d]));
         self.shared.apply(update);
+        #[cfg(feature = "dev-stm32-dma")]
+        if offset & !3 < OFF_CSR {
+            self.shared.serve_rerouted(((offset & !3) / 4) as usize);
+        }
         Ok(())
     }
 
@@ -938,6 +971,30 @@ pub(crate) struct InputPin {
     bank: Bank,
     line: u32,
     inputs: FanIn,
+    /// Every driver the realizer named.
+    #[cfg(feature = "dev-stm32-dma")]
+    #[cfg_attr(
+        not(any(
+            feature = "dev-stm32-spi",
+            feature = "dev-stm32-spi-h7",
+            feature = "dev-stm32-dcmi",
+            feature = "dev-stm32"
+        )),
+        allow(dead_code)
+    )]
+    sources: Vec<WireId>,
+    /// The drivers that announce each rise ([`InputPin::serve_on_demand`]).
+    #[cfg(feature = "dev-stm32-dma")]
+    #[cfg_attr(
+        not(any(
+            feature = "dev-stm32-spi",
+            feature = "dev-stm32-spi-h7",
+            feature = "dev-stm32-dcmi",
+            feature = "dev-stm32"
+        )),
+        allow(dead_code)
+    )]
+    claimed: Mutex<Vec<WireId>>,
 }
 
 #[cfg(feature = "dev-stm32-dma")]
@@ -947,20 +1004,38 @@ impl InputPin {
     /// request rises, moves the beats of every controller unit a channel
     /// forwarding this line reaches — the channel's routing and its
     /// synchronization looked at then, so a `DMAREQ_ID` written later is
-    /// followed. The units keep their turns as well, since other inputs a
-    /// channel may select do not say when they rise. RM0432 §14.3.2: an
-    /// unsynchronized channel passes its request straight through, so the
-    /// controller sees it rise at the same instant.
+    /// followed. Once every driver of the line has asked, a unit fed by a
+    /// channel that passes the line straight through takes no turn of the
+    /// controller's ([`Shared::channel_on_demand`]); a unit fed another way
+    /// keeps its turns. RM0432 §14.3.2: an unsynchronized channel passes its
+    /// request straight through, so the controller sees it rise at the same
+    /// instant.
     #[cfg_attr(
-        not(any(feature = "dev-stm32-spi", feature = "dev-stm32")),
+        not(any(
+            feature = "dev-stm32-spi",
+            feature = "dev-stm32-spi-h7",
+            feature = "dev-stm32-dcmi",
+            feature = "dev-stm32"
+        )),
         allow(dead_code)
     )]
     pub(crate) fn serve_on_demand(&self, src: WireId) -> Option<crate::dev::stm32::dma::OnDemand> {
         if self.bank != Bank::Request || !self.inputs.contains(src) {
             return None;
         }
-        let shared = Arc::downgrade(&self.shared);
         let line = self.line as usize;
+        // Once every driver has asked, every rise of the line is announced,
+        // and a channel passing it straight through needs no turn of the
+        // controller behind it ([`Shared::channel_on_demand`]).
+        let all = {
+            let mut claimed = self.claimed.lock();
+            if !claimed.contains(&src) {
+                claimed.push(src);
+            }
+            self.sources.iter().all(|s| claimed.contains(s))
+        };
+        self.shared.line_on_demand[line].store(all, Ordering::Relaxed);
+        let shared = Arc::downgrade(&self.shared);
         Some(crate::dev::stm32::dma::OnDemand::routed(Arc::new(
             move || {
                 if let Some(shared) = shared.upgrade() {
@@ -976,7 +1051,12 @@ impl Shared {
     /// Serve now every controller unit a channel forwarding request line
     /// `line` reaches. With nothing of ours held.
     #[cfg_attr(
-        not(any(feature = "dev-stm32-spi", feature = "dev-stm32")),
+        not(any(
+            feature = "dev-stm32-spi",
+            feature = "dev-stm32-spi-h7",
+            feature = "dev-stm32-dcmi",
+            feature = "dev-stm32"
+        )),
         allow(dead_code)
     )]
     fn serve_line(&self, line: usize) {
@@ -987,28 +1067,99 @@ impl Shared {
                 .collect()
         };
         for c in routed {
-            let cached = self.prompts.lock()[c].clone();
-            let prompts = match cached {
-                Some(prompts) => prompts,
-                None => {
-                    // Found with the cache's lock released: the channel's
-                    // output slot is a lock of the same rank.
-                    let found = self.find_prompts(c);
-                    self.prompts.lock()[c] = Some(found.clone());
-                    found
-                }
-            };
-            for prompt in &prompts {
-                prompt.serve();
+            self.serve_channel(c);
+        }
+    }
+
+    /// Serve now every controller unit channel `c`'s output reaches. With
+    /// nothing of ours held.
+    fn serve_channel(&self, c: usize) {
+        let cached = self.prompts.lock()[c].clone();
+        let prompts = match cached {
+            Some(prompts) => prompts,
+            None => {
+                // Found with the cache's lock released: the channel's
+                // output slot is a lock of the same rank.
+                let found = self.find_prompts(c);
+                self.prompts.lock()[c] = Some(found.clone());
+                found
             }
+        };
+        for prompt in &prompts {
+            prompt.serve();
+        }
+    }
+
+    /// Whether every rise channel `c`'s output can make now is announced by
+    /// the peripheral that makes it, so that the controller unit behind the
+    /// channel is served on demand and needs no turn
+    /// ([`crate::dev::stm32::dma::RequestPin::route_on_demand`]).
+    ///
+    /// * `DMAREQ_ID = 0`: nothing selected, the output never rises.
+    /// * A request generator's line (1 to 4): its pulses come from a trigger
+    ///   input, inside a wire's delivery, where nothing may be served
+    ///   (`st.dma`'s *Served on demand*). Not on demand.
+    /// * `SE = 1`: a sync input lets the request through, inside a wire's
+    ///   delivery again. Not on demand.
+    /// * A peripheral's line with no driver never rises; one whose every
+    ///   driver announces its rises ([`InputPin::serve_on_demand`]) is
+    ///   served at the rise. Any other driver is a peripheral that raises
+    ///   its line and says nothing, and its unit keeps its turn.
+    ///
+    /// A function of `CxCR` and the wiring, so only a register write here
+    /// changes it.
+    fn channel_on_demand(&self, c: usize) -> bool {
+        let ccr = self.state.lock().ccr[c];
+        if ccr & CCR_SE != 0 {
+            return false;
+        }
+        let line = (ccr & CCR_DMAREQ_ID) as usize;
+        if line == 0 {
+            return true;
+        }
+        if line < FIRST_EXTERNAL_LINE as usize || line >= REQUEST_LINES {
+            return false;
+        }
+        !self.line_driven[line].load(Ordering::Relaxed)
+            || self.line_on_demand[line].load(Ordering::Relaxed)
+    }
+
+    /// Claim, on behalf of whatever channel `c` routes there, every
+    /// controller pin its output drives ([`Shared::channel_on_demand`]).
+    /// From the realize sweep, once the whole graph is built.
+    fn claim_channel(self: &Arc<Self>, c: usize) {
+        use crate::dev::stm32::dma::RequestPin;
+        let source = self.ch[c].lock().clone();
+        let Some(source) = source else {
+            return;
+        };
+        let id = source.id();
+        let weak = Arc::downgrade(self);
+        source.wire().all_sinks(|sink, _| {
+            if let Some(pin) = sink.as_any().and_then(|a| a.downcast_ref::<RequestPin>()) {
+                let weak = weak.clone();
+                pin.route_on_demand(
+                    id,
+                    Arc::new(move || weak.upgrade().is_some_and(|s| s.channel_on_demand(c))),
+                );
+            }
+            true
+        });
+    }
+
+    /// A `CxCR` write has re-routed channel `c`: if it now passes through a
+    /// line served on demand that is already up, serve it, since the unit
+    /// behind it may no longer be taking turns. A request standing when the
+    /// path to it opens is arbitrated at once, as for one standing when the
+    /// stream is enabled (RM0351 §42.4.9 note 4: "the DMA arbitration
+    /// process starts just after the TXDMAEN bit is set").
+    fn serve_rerouted(&self, c: usize) {
+        if c < self.channels && self.state.lock().forwarding[c] && self.channel_on_demand(c) {
+            self.serve_channel(c);
         }
     }
 
     /// The controller units channel `c`'s output reaches.
-    #[cfg_attr(
-        not(any(feature = "dev-stm32-spi", feature = "dev-stm32")),
-        allow(dead_code)
-    )]
     fn find_prompts(&self, c: usize) -> Vec<crate::dev::stm32::dma::Prompt> {
         use crate::dev::stm32::dma::RequestPin;
         let source = self.ch[c].lock().clone();
@@ -1311,7 +1462,13 @@ impl Device for Dmamux {
         // about a level that survived it.
         if port == pin::IRQ {
             self.shared.refresh_irq();
-        } else if port_index(port, pin::CHANNEL, self.shared.channels as u32).is_some() {
+        } else if let Some(c) = port_index(port, pin::CHANNEL, self.shared.channels as u32) {
+            // The realize sweep runs once the whole graph is built, which is
+            // when the controller pins on the channel's wire can be found.
+            #[cfg(feature = "dev-stm32-dma")]
+            self.shared.claim_channel(c as usize);
+            #[cfg(not(feature = "dev-stm32-dma"))]
+            let _ = c;
             self.shared.refresh();
         }
     }
@@ -1323,11 +1480,19 @@ impl Device for Dmamux {
             return Some(pin);
         }
         let (bank, line) = self.input_index(port)?;
+        #[cfg(feature = "dev-stm32-dma")]
+        if bank == Bank::Request && !sources.is_empty() {
+            self.shared.line_driven[line as usize].store(true, Ordering::Relaxed);
+        }
         let pin = Arc::new(InputPin {
             shared: Arc::clone(&self.shared),
             bank,
             line,
             inputs: FanIn::new(sources),
+            #[cfg(feature = "dev-stm32-dma")]
+            sources: sources.to_vec(),
+            #[cfg(feature = "dev-stm32-dma")]
+            claimed: Mutex::with_rank(LockRank::LEAF, Vec::new()),
         });
         self.pins.lock().push(Arc::clone(&pin));
         Some(SinkPin { sink: pin, line })

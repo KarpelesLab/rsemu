@@ -117,6 +117,15 @@
 //! SPI2 on 39/40, SPI3 on 61/62, SPI4 on 83/84 and SPI5 on 85/86 (SPI6 is on
 //! DMAMUX2 and the BDMA).
 //!
+//! Both lines are **served on demand** where an `st.dma` (or the `st.dmamux`
+//! in front of one) is on the other end, as `stm32.spi`'s are: at the end of
+//! the catch-up or register access that raised a request, the controller is
+//! asked to serve it there and then, and the beat's access to `TXDR`/`RXDR`
+//! lands at the tick the peripheral stands on. A stream waiting on this
+//! peripheral then takes no controller turn, which on an H7 would otherwise
+//! put a second runnable on the core's crystal for as long as it waited
+//! (#203).
+//!
 //! # The STM32U5's SPI: `variant = "u5"`
 //!
 //! The U575/U585's SPI (ST **RM0456** Rev 7, chapter **68**) is the same IP
@@ -198,6 +207,8 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSink, WireSource};
+#[cfg(feature = "dev-stm32-dma")]
+use crate::dev::stm32::dma::OnDemand;
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
 use crate::machine::realize::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
@@ -771,6 +782,11 @@ struct Shared {
     gate: ClockGate,
     /// Whether [`Shared::advance_to`] is running.
     advancing: AtomicBool,
+    /// The handles of the DMA controllers that serve `dma-rx` and `dma-tx`
+    /// on demand, `(rx, tx)` ([`Shared::claim_on_demand`]). Wiring, never
+    /// saved.
+    #[cfg(feature = "dev-stm32-dma")]
+    demand: Mutex<(Vec<OnDemand>, Vec<OnDemand>)>,
 }
 
 impl fmt::Debug for Shared {
@@ -894,6 +910,8 @@ impl Stm32SpiH7 {
             lazy: Mutex::with_rank(LockRank::WIRE, None),
             gate: ClockGate::new(),
             advancing: AtomicBool::new(false),
+            #[cfg(feature = "dev-stm32-dma")]
+            demand: Mutex::with_rank(LockRank::LEAF, (Vec::new(), Vec::new())),
         });
         let port = Arc::new(RegisterBlock {
             shared: Arc::clone(&shared),
@@ -1069,8 +1087,9 @@ impl Shared {
         }
     }
 
-    /// Drive `irq`, `dma-rx` and `dma-tx` where they moved, or all three.
-    fn publish_lines(&self, force: bool) {
+    /// Drive `irq`, `dma-rx` and `dma-tx` where they moved, or all three,
+    /// and return the two request levels, `(rx, tx)`.
+    fn publish_lines(&self, force: bool) -> (bool, bool) {
         let (irq, (rx, tx)) = {
             let state = self.state.lock();
             (state.irq(), state.dma())
@@ -1091,6 +1110,80 @@ impl Shared {
                 pin.set(Level::from_bool(level));
             }
         }
+        (rx, tx)
+    }
+
+    /// Ask the controllers that serve this peripheral's requests on demand to
+    /// serve the ones that are up (`st.dma`, `RequestPin::serve_on_demand`;
+    /// through `st.dmamux`, `InputPin::serve_on_demand`).
+    ///
+    /// From [`Shared::advance_to`], once the levels are driven and while
+    /// `advancing` still stands: a request is served at the instant the
+    /// catch-up or the register access that raised it stands on, and the
+    /// beat's own access to `TXDR`/`RXDR` lands there too ([`Shared::sync`]
+    /// does not move the peripheral from inside its own catch-up). Nothing
+    /// of ours is held.
+    #[cfg(feature = "dev-stm32-dma")]
+    fn serve_on_demand(&self, rx: bool, tx: bool) {
+        let handles: Vec<OnDemand> = {
+            let demand = self.demand.lock();
+            let (rx_demand, tx_demand) = &*demand;
+            let mut out = Vec::new();
+            if rx {
+                out.extend(rx_demand.iter().cloned());
+            }
+            if tx {
+                out.extend(tx_demand.iter().cloned());
+            }
+            out
+        };
+        for handle in &handles {
+            handle.serve();
+        }
+    }
+
+    /// Ask every DMA request pin on `dma-rx` and `dma-tx` — a controller's,
+    /// or a request router's in front of one — to serve this peripheral on
+    /// demand, and keep the handles that come back. From the realize sweep,
+    /// once the whole graph is built.
+    ///
+    /// What this peripheral promises by asking holds by construction: the
+    /// lines are driven from [`Shared::publish_lines`] with no lock of ours
+    /// held, the handles are called after it ([`Shared::advance_to`]), and an
+    /// access to a data register made from inside that call lands where the
+    /// peripheral stands.
+    #[cfg(feature = "dev-stm32-dma")]
+    fn claim_on_demand(&self) {
+        use crate::dev::stm32::dma::RequestPin;
+        let claim = |port: &Option<WireSource>| {
+            let mut out = Vec::new();
+            if let Some(port) = port {
+                let id = port.id();
+                port.wire().all_sinks(|sink, _| {
+                    if let Some(pin) = sink.as_any().and_then(|a| a.downcast_ref::<RequestPin>())
+                        && let Some(handle) = pin.serve_on_demand(id)
+                    {
+                        out.push(handle);
+                    }
+                    #[cfg(feature = "dev-stm32-dmamux")]
+                    if let Some(pin) = sink
+                        .as_any()
+                        .and_then(|a| a.downcast_ref::<crate::dev::stm32::dmamux::InputPin>())
+                        && let Some(handle) = pin.serve_on_demand(id)
+                    {
+                        out.push(handle);
+                    }
+                    true
+                });
+            }
+            out
+        };
+        let (rx, tx) = {
+            let pins = self.pins.lock();
+            (pins.dma_rx.clone(), pins.dma_tx.clone())
+        };
+        let found = (claim(&rx), claim(&tx));
+        *self.demand.lock() = found;
     }
 
     /// Re-drive every output from the state.
@@ -1199,10 +1292,19 @@ impl Shared {
     fn advance_to(&self, target: u64) {
         let was = self.advancing.swap(true, Ordering::Relaxed);
         self.advance_inner(target);
+        // Driven, and served, before `advancing` drops: a beat a request
+        // buys here is an access from inside this catch-up, at the tick it
+        // stands on ([`Shared::serve_on_demand`]).
+        let (rx, tx) = self.publish_lines(false);
+        #[cfg(feature = "dev-stm32-dma")]
+        if rx || tx {
+            self.serve_on_demand(rx, tx);
+        }
+        #[cfg(not(feature = "dev-stm32-dma"))]
+        let _ = (rx, tx);
         if !was {
             self.advancing.store(false, Ordering::Relaxed);
         }
-        self.publish_lines(false);
     }
 
     fn advance_inner(&self, target: u64) {
@@ -1913,7 +2015,15 @@ impl Device for Stm32SpiH7 {
         Ok(())
     }
 
-    fn announce(&self, _port: &str) {
+    fn announce(&self, port: &str) {
+        // The realize sweep runs once the whole graph is built, which is when
+        // the controllers behind the request lines can be found.
+        #[cfg(feature = "dev-stm32-dma")]
+        if port == pin::DMA_RX || port == pin::DMA_TX {
+            self.shared.claim_on_demand();
+        }
+        #[cfg(not(feature = "dev-stm32-dma"))]
+        let _ = port;
         self.shared.announce_all();
     }
 

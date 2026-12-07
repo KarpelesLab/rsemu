@@ -126,10 +126,22 @@
 //! nothing to do in a turn and says so ([`Device::run_idle`]), so it does not
 //! crowd the processor's crystal. Every other unit — memory-to-memory, a
 //! peripheral that does not claim its line — keeps its turn exactly as
-//! before. `stm32.spi` (#87), `st.dcmi` and `st.usart` (#189) claim theirs:
-//! a USART's `RXNE` is taken within a few bus cycles on the part (RM0090
-//! §10.3.5-10.3.6), and served in a turn once a round a burst from a link
-//! overran it.
+//! before. `stm32.spi` (#87), `stm32.spi-h7`, `st.dcmi` and `st.usart` (#189)
+//! claim theirs: a USART's `RXNE` is taken within a few bus cycles on the
+//! part (RM0090 §10.3.5-10.3.6), and served in a turn once a round a burst
+//! from a link overran it.
+//!
+//! A pin fed by a request router (`st.dmamux`, on the L4+/WB/H7) is claimed by
+//! the router, on behalf of whatever it routes there
+//! (`RequestPin::route_on_demand`): the unit behind a router channel is
+//! served on demand while the channel passes straight through a line whose
+//! every driver has claimed it — or selects nothing, or a line nothing
+//! drives — and keeps its turn while the channel selects anything else (a
+//! request generator, a synchronized line, a peripheral that does not
+//! claim). Before this an H7, whose every request comes through DMAMUX1, took
+//! a controller turn every round as soon as one stream was enabled, waiting
+//! or not, and the processor beside it lost its live view of the crystal they
+//! share (#203).
 //!
 //! The beats take no time of the controller's own here, where a turn charges a
 //! tick each; the part takes a few bus cycles. What the processor can observe
@@ -572,15 +584,16 @@ enum Serve {
     /// A unit served on demand whose peripheral is requesting.
     OnDemand,
     /// This one unit, if its peripheral is requesting ([`Prompt`]).
-    #[cfg_attr(
-        not(all(
-            feature = "dev-stm32-dmamux",
-            any(feature = "dev-stm32-spi", feature = "dev-stm32")
-        )),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
     Unit(usize),
 }
+
+/// A request router's answer, for one of this controller's pins, to "is every
+/// rise of the line you route here now announced?" ([`RequestPin::route_on_demand`]).
+///
+/// Called with nothing of the controller's held: the router takes its own
+/// register lock to answer.
+pub(crate) type Routed = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// A single beat, planned with the lock held and executed without it.
 #[derive(Debug, Clone, Copy)]
@@ -642,6 +655,11 @@ struct Shared {
     /// Per unit and per selector slot: every driver of the pin is served on
     /// demand ([`RequestPin::serve_on_demand`]). Wiring, in no snapshot.
     on_demand: [[AtomicBool; SLOTS]; MAX_UNITS],
+    /// Per unit and per selector slot, at `unit * SLOTS + slot`: the router
+    /// in front of the pin, if one claimed it ([`RequestPin::route_on_demand`]),
+    /// asked whether the line it routes there now is served on demand.
+    /// Wiring, in no snapshot.
+    routers: Mutex<Vec<Option<Routed>>>,
     /// Per unit: a [`DmaPeripheral`] was attached, whose `dma_ready` is part
     /// of the request and is asked rather than told.
     has_peer: [AtomicBool; MAX_UNITS],
@@ -677,6 +695,7 @@ impl Shared {
             prompt: AtomicBool::new(false),
             driven: core::array::from_fn(|_| core::array::from_fn(|_| AtomicBool::new(false))),
             on_demand: core::array::from_fn(|_| core::array::from_fn(|_| AtomicBool::new(false))),
+            routers: Mutex::with_rank(LockRank::LEAF, alloc::vec![None; MAX_UNITS * SLOTS]),
             has_peer: core::array::from_fn(|_| AtomicBool::new(false)),
             serving: AtomicBool::new(false),
         }
@@ -1301,8 +1320,12 @@ impl Shared {
     /// Whether `unit`, listening on selector `sel`, is served on demand: a
     /// peripheral-driven unit every one of whose wired request pins is driven
     /// only by peripherals that ask for service at the instant they raise it
-    /// ([`RequestPin::serve_on_demand`]), and with no [`DmaPeripheral`] whose
-    /// readiness would have to be polled. Wiring and configuration only.
+    /// ([`RequestPin::serve_on_demand`]), or by a router that passes such a
+    /// line through right now ([`RequestPin::route_on_demand`]), and with no
+    /// [`DmaPeripheral`] whose readiness would have to be polled. Wiring and
+    /// configuration — this controller's, and the router's in front of it.
+    ///
+    /// Called with nothing of ours held: a router answers under its own lock.
     fn unit_on_demand(&self, unit: usize, sel: u8, mem2mem: bool) -> bool {
         if mem2mem || self.has_peer[unit].load(Ordering::Relaxed) {
             return false;
@@ -1316,6 +1339,11 @@ impl Shared {
                 continue;
             }
             if !self.on_demand[unit][slot].load(Ordering::Relaxed) {
+                return false;
+            }
+            // Cloned out, so the router's own lock is not taken under ours.
+            let router = self.routers.lock()[unit * SLOTS + slot].clone();
+            if router.is_some_and(|routed| !routed()) {
                 return false;
             }
             wired = true;
@@ -1367,14 +1395,14 @@ impl Shared {
     }
 
     /// Move `unit`'s beats now, for as long as its peripheral requests them
-    /// ([`Prompt::serve`]).
-    #[cfg_attr(
-        not(all(
-            feature = "dev-stm32-dmamux",
-            any(feature = "dev-stm32-spi", feature = "dev-stm32")
-        )),
-        allow(dead_code)
-    )]
+    /// ([`Prompt::serve`]) — and every unit served on demand whose request
+    /// stands, as [`Shared::serve_on_demand`] does.
+    ///
+    /// The second half is not a courtesy. A beat's own access may raise
+    /// another unit's request, whose prompt is refused while this loop runs;
+    /// a unit served on demand takes no turn to catch it later, so this loop
+    /// is the only thing left to.
+    #[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
     fn serve_unit(&self, unit: usize) {
         if !self.gate.live() || self.serving.swap(true, Ordering::Relaxed) {
             return;
@@ -1382,7 +1410,10 @@ impl Shared {
         if let Some((bus, requester)) = self.bus() {
             let attrs = MemAttrs::DEFAULT.with_requester(requester);
             let mut beats = 0;
-            while beats < MAX_BEATS_PER_RUN && self.step_from(&bus, attrs, Serve::Unit(unit)) {
+            while beats < MAX_BEATS_PER_RUN
+                && (self.step_from(&bus, attrs, Serve::Unit(unit))
+                    || self.step_from(&bus, attrs, Serve::OnDemand))
+            {
                 beats += 1;
             }
         }
@@ -1391,12 +1422,22 @@ impl Shared {
 
     /// Whether every enabled unit is served on demand, so that the runnable
     /// has nothing to do in a turn ([`Device::run_idle`]).
-    fn all_on_demand(&self, state: &State) -> bool {
-        (0..self.units).all(|unit| {
-            state.unit[unit].cr & CR_EN == 0
-                || self
-                    .config(state, unit)
-                    .is_none_or(|cfg| self.unit_on_demand(unit, cfg.sel, cfg.mem2mem))
+    ///
+    /// The configurations are read under the lock and judged after it is
+    /// released: a unit fed through a router asks the router, which answers
+    /// under a lock of its own ([`Shared::unit_on_demand`]).
+    fn all_on_demand(&self) -> bool {
+        let mut enabled = [None; MAX_UNITS];
+        {
+            let state = self.state.lock();
+            for (unit, slot) in enabled.iter_mut().enumerate().take(self.units) {
+                if state.unit[unit].cr & CR_EN != 0 {
+                    *slot = self.config(&state, unit).map(|cfg| (cfg.sel, cfg.mem2mem));
+                }
+            }
+        }
+        enabled.iter().enumerate().all(|(unit, cfg)| {
+            cfg.is_none_or(|(sel, mem2mem)| self.unit_on_demand(unit, sel, mem2mem))
         })
     }
 
@@ -1530,11 +1571,12 @@ impl Shared {
 #[cfg_attr(
     not(any(
         feature = "dev-stm32-spi",
+        feature = "dev-stm32-spi-h7",
         feature = "dev-stm32-dcmi",
         feature = "dev-stm32"
     )),
     allow(dead_code)
-)] // stm32.spi, st.dcmi and st.usart claim on-demand service
+)] // stm32.spi, stm32.spi-h7, st.dcmi and st.usart claim on-demand service
 #[derive(Debug)]
 pub(crate) struct RequestPin {
     shared: Arc<Shared>,
@@ -1550,11 +1592,12 @@ pub(crate) struct RequestPin {
 #[cfg_attr(
     not(any(
         feature = "dev-stm32-spi",
+        feature = "dev-stm32-spi-h7",
         feature = "dev-stm32-dcmi",
         feature = "dev-stm32"
     )),
     allow(dead_code)
-)] // stm32.spi, st.dcmi and st.usart claim on-demand service
+)] // stm32.spi, stm32.spi-h7, st.dcmi and st.usart claim on-demand service
 impl RequestPin {
     /// The driver `src` asks for its request to be served **at the instant
     /// it says so** ([`OnDemand::serve`]), rather than in the controller's
@@ -1570,6 +1613,18 @@ impl RequestPin {
         if !self.sources.contains(&src) {
             return None;
         }
+        self.claim(src);
+        Some(OnDemand {
+            target: Target::Controller(Arc::downgrade(&self.shared)),
+        })
+    }
+}
+
+#[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
+impl RequestPin {
+    /// Record that driver `src` has claimed the pin, and whether every driver
+    /// now has.
+    fn claim(&self, src: WireId) {
         let all = {
             let mut claimed = self.claimed.lock();
             if !claimed.contains(&src) {
@@ -1578,9 +1633,29 @@ impl RequestPin {
             self.sources.iter().all(|s| claimed.contains(s))
         };
         self.shared.on_demand[self.unit][self.slot].store(all, Ordering::Relaxed);
-        Some(OnDemand {
-            target: Target::Controller(Arc::downgrade(&self.shared)),
-        })
+    }
+
+    /// The driver `src` is a **router** (`st.dmamux`) and claims the pin on
+    /// behalf of whatever it routes to it: the unit is served on demand
+    /// while `routed` answers true — while the line the router passes
+    /// through is one whose every rise is announced, and whose service the
+    /// router therefore asks for ([`RequestPin::prompt`]) — and takes its
+    /// turns as before while it answers false.
+    ///
+    /// What the router promises by claiming: when its answer turns true for a
+    /// line already up, it serves the unit itself, since the controller may
+    /// have stopped taking turns. And its answer changes only with a write to
+    /// its registers — what a unit's `CSELR` nibble is on a part without one
+    /// — so the controller's sample of it once a round ([`Device::run_idle`])
+    /// is as good as the sample of its own registers. One router per pin:
+    /// a second one replaces the first.
+    pub(crate) fn route_on_demand(&self, src: WireId, routed: Routed) -> bool {
+        if !self.sources.contains(&src) {
+            return false;
+        }
+        self.shared.routers.lock()[self.unit * SLOTS + self.slot] = Some(routed);
+        self.claim(src);
+        true
     }
 }
 
@@ -1590,11 +1665,12 @@ impl RequestPin {
 #[cfg_attr(
     not(any(
         feature = "dev-stm32-spi",
+        feature = "dev-stm32-spi-h7",
         feature = "dev-stm32-dcmi",
         feature = "dev-stm32"
     )),
     allow(dead_code)
-)] // stm32.spi, st.dcmi and st.usart claim on-demand service
+)] // stm32.spi, stm32.spi-h7, st.dcmi and st.usart claim on-demand service
 #[derive(Clone)]
 pub(crate) struct OnDemand {
     target: Target,
@@ -1609,7 +1685,12 @@ enum Target {
     #[cfg_attr(
         not(all(
             feature = "dev-stm32-dmamux",
-            any(feature = "dev-stm32-spi", feature = "dev-stm32")
+            any(
+                feature = "dev-stm32-spi",
+                feature = "dev-stm32-spi-h7",
+                feature = "dev-stm32-dcmi",
+                feature = "dev-stm32"
+            )
         )),
         allow(dead_code)
     )]
@@ -1629,11 +1710,12 @@ impl core::fmt::Debug for OnDemand {
 #[cfg_attr(
     not(any(
         feature = "dev-stm32-spi",
+        feature = "dev-stm32-spi-h7",
         feature = "dev-stm32-dcmi",
         feature = "dev-stm32"
     )),
     allow(dead_code)
-)] // stm32.spi, st.dcmi and st.usart claim on-demand service
+)] // stm32.spi, stm32.spi-h7, st.dcmi and st.usart claim on-demand service
 impl OnDemand {
     /// Serve every request standing on a unit served on demand. Call with no
     /// lock held, after the line has been driven.
@@ -1653,7 +1735,12 @@ impl OnDemand {
     #[cfg_attr(
         not(all(
             feature = "dev-stm32-dmamux",
-            any(feature = "dev-stm32-spi", feature = "dev-stm32")
+            any(
+                feature = "dev-stm32-spi",
+                feature = "dev-stm32-spi-h7",
+                feature = "dev-stm32-dcmi",
+                feature = "dev-stm32"
+            )
         )),
         allow(dead_code)
     )]
@@ -1664,20 +1751,14 @@ impl OnDemand {
     }
 }
 
-#[cfg_attr(
-    not(all(
-        feature = "dev-stm32-dmamux",
-        any(feature = "dev-stm32-spi", feature = "dev-stm32")
-    )),
-    allow(dead_code)
-)] // st.dmamux's
+#[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))] // st.dmamux's
 impl RequestPin {
     /// A handle that moves this pin's unit's beats now, while its request
-    /// stands — without claiming the line as served on demand, so the unit
-    /// keeps its turns as well. For a router in front of the controller
-    /// (`st.dmamux`) whose input a peripheral serves on demand: the request
-    /// reaching this pin may come from any input the router selects, and
-    /// only some of them say when they rise.
+    /// stands. For a router in front of the controller (`st.dmamux`) whose
+    /// input a peripheral serves on demand. Whether the unit also keeps its
+    /// turns is a separate matter, [`RequestPin::route_on_demand`]'s: the
+    /// request reaching this pin may come from any input the router selects,
+    /// and only some of them say when they rise.
     pub(crate) fn prompt(&self) -> Prompt {
         Prompt {
             shared: Arc::downgrade(&self.shared),
@@ -1687,26 +1768,14 @@ impl RequestPin {
 }
 
 /// [`RequestPin::prompt`]'s handle.
-#[cfg_attr(
-    not(all(
-        feature = "dev-stm32-dmamux",
-        any(feature = "dev-stm32-spi", feature = "dev-stm32")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct Prompt {
     shared: Weak<Shared>,
     unit: usize,
 }
 
-#[cfg_attr(
-    not(all(
-        feature = "dev-stm32-dmamux",
-        any(feature = "dev-stm32-spi", feature = "dev-stm32")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(feature = "dev-stm32-dmamux"), allow(dead_code))]
 impl Prompt {
     /// Move the unit's beats while its peripheral requests them. Call with
     /// no lock held, after the line has been driven.
@@ -2164,10 +2233,13 @@ impl Device for Dma {
         // A unit served on demand needs no turn either: its beats happen when
         // its peripheral raises the request ([`Shared::serve_on_demand`]).
         // Whether a unit is one changes with `EN`, `CSELR`/`CHSEL` and
-        // `MEM2MEM`/`DIR` — writes here, again — and with the wiring, which is
-        // fixed once the machine is realized.
-        let state = self.shared.state.lock();
-        self.shared.all_on_demand(&state)
+        // `MEM2MEM`/`DIR` — writes here, again — with the wiring, which is
+        // fixed once the machine is realized, and for a unit behind a request
+        // router with the router's `CxCR`, which is the same selector moved
+        // into another block (`RequestPin::route_on_demand`). A write there
+        // that takes a unit off on-demand service mid-round finds the
+        // controller at work from the next round on, as one here would.
+        self.shared.all_on_demand()
     }
 
     fn run(&self, budget: Budget) -> Consumed {

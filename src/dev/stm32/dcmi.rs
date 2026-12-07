@@ -1280,7 +1280,8 @@ impl Dcmi {
         self.shared.advance_to(tick);
     }
 
-    /// Ask every `st.dma` request pin on `dma` to serve it on demand.
+    /// Ask every `st.dma` request pin on `dma`, or `st.dmamux` input in front
+    /// of one, to serve it on demand.
     #[cfg(feature = "dev-stm32-dma")]
     fn claim_on_demand(&self) {
         use crate::dev::stm32::dma::RequestPin;
@@ -1290,6 +1291,17 @@ impl Dcmi {
             let id = port.id();
             port.wire().all_sinks(|sink, _| {
                 if let Some(pin) = sink.as_any().and_then(|a| a.downcast_ref::<RequestPin>())
+                    && let Some(handle) = pin.serve_on_demand(id)
+                {
+                    out.push(handle);
+                }
+                // Through a request router (an H7's DMAMUX1, line 75): served
+                // on demand too, where the router passes the line straight
+                // through.
+                #[cfg(feature = "dev-stm32-dmamux")]
+                if let Some(pin) = sink
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<crate::dev::stm32::dmamux::InputPin>())
                     && let Some(handle) = pin.serve_on_demand(id)
                 {
                     out.push(handle);
