@@ -431,8 +431,10 @@ const GUARDED: u64 = 0x9100;
 /// Critical sections a core.
 const SPIN_N: u64 = 20_000;
 
-/// `STLR WZR, [X0]`: the release.
+/// `STLR WZR, [X0]`: the release of a word.
 const STLR_WZR: u32 = 0x889f_fc1f;
+/// `STLRB WZR, [X0]`: the release of a byte, Linux's `queued_spin_unlock`.
+const STLRB_WZR: u32 = 0x089f_fc1f;
 
 /// The loop around an acquire: the counter incremented under the lock, the
 /// release, and the count.
@@ -446,6 +448,11 @@ const STLR_WZR: u32 = 0x889f_fc1f;
 ///   subs x2, x2, #1 ; b.ne top ; b .
 /// ```
 fn spinlock_program(acquire: &[u32]) -> Vec<u32> {
+    spinlock_program_releasing(acquire, STLR_WZR)
+}
+
+/// [`spinlock_program`] with `release` in place of the word's `STLR`.
+fn spinlock_program_releasing(acquire: &[u32], release: u32) -> Vec<u32> {
     let mut c = vec![
         movz(0, LOCK as u32),
         movz(3, GUARDED as u32),
@@ -454,7 +461,7 @@ fn spinlock_program(acquire: &[u32]) -> Vec<u32> {
     ];
     c.extend_from_slice(acquire);
     c.extend_from_slice(&PLAIN_BODY);
-    c.push(STLR_WZR);
+    c.push(release);
     c.push(SUBS);
     let back = -(acquire.len() as i32 + PLAIN_BODY.len() as i32 + 2);
     c.push(b_ne(back));
@@ -490,7 +497,27 @@ fn spin_concurrently(words: &[u32]) -> u64 {
         .expect("the counter reads back")
 }
 
-/// `SWPA`: the acquire as one LSE atomic, spun on until it reads zero.
+/// `SWPAB` on a byte, released by `STLRB`: the acquire as one LSE atomic,
+/// spun on until it reads zero. A byte is one host atomic in every build,
+/// so this holds everywhere.
+#[test]
+fn a_byte_swp_spinlock_released_by_a_plain_store_loses_no_release() {
+    // acq: swpab w1, w5, [x0] ; cbnz w5, acq
+    let program = spinlock_program_releasing(&[0x38a1_8005, cbnz_w(5, -1)], STLRB_WZR);
+    let total = spin_concurrently(&program);
+    assert_eq!(total, 2 * SPIN_N, "two cores were inside the lock at once");
+}
+
+/// `SWPA` on a word, released by `STLR`.
+///
+/// Only with `ram-wide`. Without it guest RAM is a row of byte cells with
+/// no wider host atomic over them (`RamStore`, and the no-`unsafe` library
+/// baseline is exactly that build), so a four-byte read-modify-write cannot
+/// be made one host operation and stays the read and write under the bus
+/// lock it always was: a plain store can still land between them. That is
+/// the same reason a naturally aligned word load can tear there
+/// (`docs/techniques/parallel-execution.md`, "What does not work yet").
+#[cfg(feature = "ram-wide")]
 #[test]
 fn a_swp_spinlock_released_by_a_plain_store_loses_no_release() {
     // acq: swpa w1, w5, [x0] ; cbnz w5, acq

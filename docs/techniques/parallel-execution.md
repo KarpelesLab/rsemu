@@ -634,7 +634,12 @@ Named, so that nothing here reads as finished.
   sibling's plain store landing between its check and its writes is lost:
   the host has no sixteen-byte compare-exchange to make it one. The
   single-register forms, the LSE atomics, RISC-V's AMOs and x86's `LOCK`
-  instructions are atomic against a plain store (below).
+  instructions are atomic against a plain store (below) — on a byte in every
+  build, and on anything wider only with `ram-wide`. Without it (the library's
+  no-`unsafe` baseline, and the wasm builds) guest RAM is byte cells with no
+  wider host atomic over them, so a halfword, word or doubleword lock
+  released by a plain store can still lose the release, as a word load can
+  still tear.
 * **`LDAR`/`STLR` on a64 still issue an ordinary load and store.**
   `core::space::BusLock` carries the argument for the shape of the fix.
 * **No litmus run on a weak host has been *seen*.** The rows now exist and both

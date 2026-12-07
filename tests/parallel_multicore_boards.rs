@@ -43,13 +43,39 @@
 #[path = "esp32/program.rs"]
 mod program;
 
+#[cfg(any(
+    feature = "machine-k210",
+    feature = "machine-esp32",
+    feature = "machine-esp32s3",
+    feature = "machine-rp2350a",
+    feature = "machine-rp2350a-riscv",
+    all(feature = "machine-pc-at-smp", feature = "fw-pcbios")
+))]
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::sched::ThreadingMode;
-use rsemu::machine::{BuildOptions, Machine, catalog};
+#[cfg(any(
+    feature = "machine-k210",
+    feature = "machine-esp32",
+    feature = "machine-esp32s3",
+    feature = "machine-rp2350a",
+    feature = "machine-rp2350a-riscv",
+    all(feature = "machine-pc-at-smp", feature = "fw-pcbios")
+))]
+use rsemu::machine::BuildOptions;
+use rsemu::machine::{Machine, catalog};
 
 /// Build the catalog's `name` in `parallel` threading with `workers` host
 /// threads, after `setup` has bound its media. The options come back for
-/// the host objects the board opened.
+/// the host objects the board opened. Every catalog board's test uses it;
+/// the fixture's (`cpu-arm-a64` alone) builds its board itself.
+#[cfg(any(
+    feature = "machine-k210",
+    feature = "machine-esp32",
+    feature = "machine-esp32s3",
+    feature = "machine-rp2350a",
+    feature = "machine-rp2350a-riscv",
+    all(feature = "machine-pc-at-smp", feature = "fw-pcbios")
+))]
 fn parallel(
     name: &str,
     workers: usize,
@@ -370,11 +396,13 @@ fn pc_at_smp_runs_its_two_processors_on_two_threads() {
 
 /// `machines/tests/smp-parallel-a64.machine` — two Neoverse N1 cores on one
 /// crystal, `threading parallel` in the file, the shape of `arm64-virt-smp`
-/// — running the lock a kernel takes: acquired with `SWPA`, released with a
-/// plain `STLR`, around an unlocked increment, beside an `STADD` on a word
-/// of its own. Before a locked read-modify-write's store became a
+/// — running the lock a kernel takes: a byte acquired with `SWPAB`,
+/// released by a plain `STLRB` (Linux's `queued_spin_unlock`), around an
+/// unlocked increment, beside an `STADD` on a word of its own. A byte, so
+/// that it holds in every build: a wider lock needs `ram-wide`
+/// (`tests/a64_lse_atomicity.rs` says why). Before a locked read-modify-write's store became a
 /// compare-exchange against what it read (`Exec::store_exchange`), a release
-/// landing inside a waiter's `SWPA` was overwritten with the lock taken and
+/// landing inside a waiter's `SWPAB` was overwritten with the lock taken and
 /// both cores spun for ever.
 #[cfg(feature = "cpu-arm-a64")]
 #[test]
@@ -397,12 +425,12 @@ fn two_a64_cores_share_a_spinlock_and_lose_no_increment() {
         0x910c_0108,                                      //   add x8, x8, #0x300
         0xd280_0021,                                      // movz x1, #1
         0xd280_0000 | ((N as u32) << 5) | 2,              // movz x2, #N
-        0xb8a1_8005,                                      // top: swpa w1, w5, [x0]
+        0x38a1_8005,                                      // top: swpab w1, w5, [x0]
         0x3500_0005 | (0x7_ffff << 5),                    // cbnz w5, top
         0xf940_0064,                                      // ldr x4, [x3]
         0x9100_0484,                                      // add x4, x4, #1
         0xf900_0064,                                      // str x4, [x3]
-        0x889f_fc1f,                                      // stlr wzr, [x0]
+        0x089f_fc1f,                                      // stlrb wzr, [x0]
         0xf821_00ff,                                      // stadd x1, [x7]
         0xf100_0442,                                      // subs x2, x2, #1
         0x5400_0001 | (((-8i32) as u32 & 0x7_ffff) << 5), // b.ne top
