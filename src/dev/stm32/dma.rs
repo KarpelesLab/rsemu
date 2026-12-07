@@ -125,7 +125,11 @@
 //! for its readiness. A controller whose enabled units are all of that kind has
 //! nothing to do in a turn and says so ([`Device::run_idle`]), so it does not
 //! crowd the processor's crystal. Every other unit — memory-to-memory, a
-//! USART's line — keeps its turn exactly as before.
+//! peripheral that does not claim its line — keeps its turn exactly as
+//! before. `stm32.spi` (#87), `st.dcmi` and `st.usart` (#189) claim theirs:
+//! a USART's `RXNE` is taken within a few bus cycles on the part (RM0090
+//! §10.3.5-10.3.6), and served in a turn once a round a burst from a link
+//! overran it.
 //!
 //! The beats take no time of the controller's own here, where a turn charges a
 //! tick each; the part takes a few bus cycles. What the processor can observe
@@ -569,7 +573,10 @@ enum Serve {
     OnDemand,
     /// This one unit, if its peripheral is requesting ([`Prompt`]).
     #[cfg_attr(
-        not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+        not(all(
+            feature = "dev-stm32-dmamux",
+            any(feature = "dev-stm32-spi", feature = "dev-stm32")
+        )),
         allow(dead_code)
     )]
     Unit(usize),
@@ -1362,7 +1369,10 @@ impl Shared {
     /// Move `unit`'s beats now, for as long as its peripheral requests them
     /// ([`Prompt::serve`]).
     #[cfg_attr(
-        not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+        not(all(
+            feature = "dev-stm32-dmamux",
+            any(feature = "dev-stm32-spi", feature = "dev-stm32")
+        )),
         allow(dead_code)
     )]
     fn serve_unit(&self, unit: usize) {
@@ -1518,9 +1528,13 @@ impl Shared {
 /// in [`Shared`] holds, and a load is followed by the machine re-announcing
 /// every net.
 #[cfg_attr(
-    not(any(feature = "dev-stm32-spi", feature = "dev-stm32-dcmi")),
+    not(any(
+        feature = "dev-stm32-spi",
+        feature = "dev-stm32-dcmi",
+        feature = "dev-stm32"
+    )),
     allow(dead_code)
-)] // only stm32.spi and st.dcmi claim on-demand service today
+)] // stm32.spi, st.dcmi and st.usart claim on-demand service
 #[derive(Debug)]
 pub(crate) struct RequestPin {
     shared: Arc<Shared>,
@@ -1534,9 +1548,13 @@ pub(crate) struct RequestPin {
 }
 
 #[cfg_attr(
-    not(any(feature = "dev-stm32-spi", feature = "dev-stm32-dcmi")),
+    not(any(
+        feature = "dev-stm32-spi",
+        feature = "dev-stm32-dcmi",
+        feature = "dev-stm32"
+    )),
     allow(dead_code)
-)] // only stm32.spi and st.dcmi claim on-demand service today
+)] // stm32.spi, st.dcmi and st.usart claim on-demand service
 impl RequestPin {
     /// The driver `src` asks for its request to be served **at the instant
     /// it says so** ([`OnDemand::serve`]), rather than in the controller's
@@ -1570,9 +1588,13 @@ impl RequestPin {
 /// controller on the other end of a request line it was granted
 /// ([`RequestPin::serve_on_demand`]).
 #[cfg_attr(
-    not(any(feature = "dev-stm32-spi", feature = "dev-stm32-dcmi")),
+    not(any(
+        feature = "dev-stm32-spi",
+        feature = "dev-stm32-dcmi",
+        feature = "dev-stm32"
+    )),
     allow(dead_code)
-)] // only stm32.spi and st.dcmi claim on-demand service today
+)] // stm32.spi, st.dcmi and st.usart claim on-demand service
 #[derive(Clone)]
 pub(crate) struct OnDemand {
     target: Target,
@@ -1585,7 +1607,10 @@ enum Target {
     Controller(Weak<Shared>),
     /// Whatever a router in front of a controller routes the line to.
     #[cfg_attr(
-        not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+        not(all(
+            feature = "dev-stm32-dmamux",
+            any(feature = "dev-stm32-spi", feature = "dev-stm32")
+        )),
         allow(dead_code)
     )]
     Routed(Arc<dyn Fn() + Send + Sync>),
@@ -1602,9 +1627,13 @@ impl core::fmt::Debug for OnDemand {
 }
 
 #[cfg_attr(
-    not(any(feature = "dev-stm32-spi", feature = "dev-stm32-dcmi")),
+    not(any(
+        feature = "dev-stm32-spi",
+        feature = "dev-stm32-dcmi",
+        feature = "dev-stm32"
+    )),
     allow(dead_code)
-)] // only stm32.spi and st.dcmi claim on-demand service today
+)] // stm32.spi, st.dcmi and st.usart claim on-demand service
 impl OnDemand {
     /// Serve every request standing on a unit served on demand. Call with no
     /// lock held, after the line has been driven.
@@ -1622,7 +1651,10 @@ impl OnDemand {
     /// A handle that calls `serve`: for a router in front of a controller
     /// (`st.dmamux`), which finds where the line goes when it is served.
     #[cfg_attr(
-        not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+        not(all(
+            feature = "dev-stm32-dmamux",
+            any(feature = "dev-stm32-spi", feature = "dev-stm32")
+        )),
         allow(dead_code)
     )]
     pub(crate) fn routed(serve: Arc<dyn Fn() + Send + Sync>) -> OnDemand {
@@ -1633,7 +1665,10 @@ impl OnDemand {
 }
 
 #[cfg_attr(
-    not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+    not(all(
+        feature = "dev-stm32-dmamux",
+        any(feature = "dev-stm32-spi", feature = "dev-stm32")
+    )),
     allow(dead_code)
 )] // st.dmamux's
 impl RequestPin {
@@ -1653,7 +1688,10 @@ impl RequestPin {
 
 /// [`RequestPin::prompt`]'s handle.
 #[cfg_attr(
-    not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+    not(all(
+        feature = "dev-stm32-dmamux",
+        any(feature = "dev-stm32-spi", feature = "dev-stm32")
+    )),
     allow(dead_code)
 )]
 #[derive(Debug, Clone)]
@@ -1663,7 +1701,10 @@ pub(crate) struct Prompt {
 }
 
 #[cfg_attr(
-    not(all(feature = "dev-stm32-dmamux", feature = "dev-stm32-spi")),
+    not(all(
+        feature = "dev-stm32-dmamux",
+        any(feature = "dev-stm32-spi", feature = "dev-stm32")
+    )),
     allow(dead_code)
 )]
 impl Prompt {

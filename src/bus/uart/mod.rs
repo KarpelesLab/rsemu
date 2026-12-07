@@ -31,6 +31,15 @@
 //! scheduler round or two behind the byte, which is later than a master that
 //! times its slave's answer will wait for.
 //!
+//! # Arrival
+//!
+//! A device whose receiver is lazily advanced does not look at the link
+//! until something catches it up, so bytes the far end writes in the middle
+//! of a long round would all be found at its close, together. An end can
+//! therefore be told when bytes arrive for it ([`LinkEnd::on_arrival`]):
+//! the hook runs inside the writer's call, after the link's own lock is
+//! released, and should do no more than note that an event may be due.
+//!
 //! # Snapshots
 //!
 //! Bytes one end has written and the other has not read are machine state —
@@ -88,11 +97,17 @@ pub trait Responder: Send + Sync + fmt::Debug {
     fn clock(&self, byte: u8) -> u8;
 }
 
+/// What an end is told when bytes arrive for it ([`LinkEnd::on_arrival`]).
+pub type ArrivalHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Two queues: what end `a` has sent and `b` has not read, and the reverse.
 pub struct UartLink {
     a_to_b: Mutex<VecDeque<u8>>,
     b_to_a: Mutex<VecDeque<u8>>,
     responder: Mutex<Option<Arc<dyn Responder>>>,
+    /// Per end, `[a, b]`: told when bytes arrive for it. Wiring, in no
+    /// snapshot.
+    arrival: [Mutex<Option<ArrivalHook>>; 2],
 }
 
 impl fmt::Debug for UartLink {
@@ -118,6 +133,10 @@ impl UartLink {
             a_to_b: Mutex::with_rank(LockRank::LEAF, VecDeque::new()),
             b_to_a: Mutex::with_rank(LockRank::LEAF, VecDeque::new()),
             responder: Mutex::with_rank(LockRank::LEAF, None),
+            arrival: [
+                Mutex::with_rank(LockRank::LEAF, None),
+                Mutex::with_rank(LockRank::LEAF, None),
+            ],
         }
     }
 
@@ -168,6 +187,15 @@ impl UartLink {
         Ok(())
     }
 
+    /// Tell `side` that bytes have arrived for it, with no lock of the
+    /// link's held.
+    fn arrived(&self, side: Side) {
+        let hook = self.arrival[side as usize].lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     fn queues(&self, side: Side) -> (&Mutex<VecDeque<u8>>, &Mutex<VecDeque<u8>>) {
         match side {
             // (inbound, outbound)
@@ -190,6 +218,13 @@ impl fmt::Debug for LinkEnd {
 }
 
 impl LinkEnd {
+    /// Call `hook` whenever the other end writes bytes for this one — from
+    /// inside that write, with no lock of the link's held. Replaces any hook
+    /// set before. See the module documentation, *Arrival*.
+    pub fn on_arrival(&self, hook: ArrivalHook) {
+        *self.link.arrival[self.side as usize].lock() = Some(hook);
+    }
+
     /// Write the bytes on their way to this end into its device's chunk.
     ///
     /// # Errors
@@ -275,10 +310,19 @@ impl CharDevice for LinkEnd {
                 return sent;
             }
         }
-        let (_, outbound) = self.link.queues(self.side);
-        let mut q = outbound.lock();
-        let n = src.len().min(LINK_CAPACITY - q.len());
-        q.extend(&src[..n]);
+        let n = {
+            let (_, outbound) = self.link.queues(self.side);
+            let mut q = outbound.lock();
+            let n = src.len().min(LINK_CAPACITY - q.len());
+            q.extend(&src[..n]);
+            n
+        };
+        if n > 0 {
+            self.link.arrived(match self.side {
+                Side::A => Side::B,
+                Side::B => Side::A,
+            });
+        }
         n
     }
 

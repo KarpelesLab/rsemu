@@ -101,3 +101,27 @@ fn a_full_direction_pushes_back() {
     assert_eq!(a.write(&big), LINK_CAPACITY);
     assert!(!a.writable());
 }
+
+#[test]
+fn an_end_is_told_when_bytes_arrive_for_it_and_only_then() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let link = Arc::new(UartLink::new());
+    let (a, b) = (link.end(Side::A), link.end(Side::B));
+    let told = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&told);
+    a.on_arrival(Arc::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    }));
+    assert_eq!(a.write(b"out"), 3);
+    assert_eq!(told.load(Ordering::Relaxed), 0, "its own write is not news");
+    assert_eq!(b.write(b"in"), 2);
+    assert_eq!(told.load(Ordering::Relaxed), 1, "one write, one call");
+    assert_eq!(b.write(&[]), 0);
+    assert_eq!(
+        told.load(Ordering::Relaxed),
+        1,
+        "nothing written, nothing told"
+    );
+    let mut got = [0u8; 2];
+    assert_eq!(a.read(&mut got), 2, "and the bytes are there to take");
+}

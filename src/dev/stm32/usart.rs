@@ -118,10 +118,21 @@
 //! ([`st.dma`](super::dma)'s contract), and the controller's ordinary bus
 //! access to the data register is what clears the flag, exactly as a CPU read
 //! would — so circular-buffer reception, the pattern every Cube UART driver
-//! uses, fills its ring with no firmware access to the USART at all, because
-//! the receiver is polled on the scheduler's quantum. Which DMA channel or
-//! DMAMUX input a request reaches is the part's request table, and that is
-//! the board file's to say.
+//! uses, fills its ring with no firmware access to the USART at all. Which DMA
+//! channel or DMAMUX input a request reaches is the part's request table, and
+//! that is the board file's to say.
+//!
+//! **Both requests are served on demand** (`st.dma`'s *Served on demand*).
+//! On the part a stream takes `DR` within a few AHB cycles of `RXNE` (RM0090
+//! §10.3.5-10.3.6), far inside a character time; a controller that answered
+//! in its own turn, once a scheduler round, let every character after the
+//! first in a round find `RDR` still full (#189). So at the realize sweep
+//! the USART claims the `st.dma` request pins (or `st.dmamux` inputs) its
+//! two lines reach, and whenever it has driven one high, with no lock of its
+//! own held, it asks the controller to move the beats that buys there and
+//! then. The beat's access to the data register is answered where the USART
+//! stands — inside the catch-up or the register access that raised the
+//! request — rather than catching it up to wherever the controller is.
 //!
 //! Two *inputs* arrive from the reset and clock controller — `enable`, which
 //! is `RCC_APB1ENR.USART2EN`, and `reset`, which is `RCC_APB1RSTR.USART2RST`.
@@ -232,6 +243,19 @@
 //! as host input. The bytes the other end has sent and this USART has not
 //! taken are on the board's wire, and travel in this device's snapshot.
 //!
+//! **On a link the characters keep their character time**, under `"tick"`
+//! as under `"brr"`. The far end hands its bytes over all at once — a model
+//! answering a request writes its whole frame into the link — and the line
+//! is what spaces them out on the board. So a USART on a link with
+//! `timing = "tick"` is lazily advanced like a `"brr"` one, with a frame one
+//! tick of its clock domain long: each character lands, and `RXNE` and the
+//! receive request rise, at its own tick, which bounds the scheduler's round
+//! as any device event does. A runnable `"tick"` USART lands one character
+//! per round however many ticks the round holds, so a 12-byte answer at
+//! 115 200 Bd took four milliseconds rather than one (#189). On a character
+//! port the runnable model stays: what a host has typed has no arrival
+//! instant of its own to keep.
+//!
 //! # Sources
 //!
 //! ST **RM0090** rev 21 §30 ("Universal synchronous asynchronous receiver
@@ -264,7 +288,7 @@ use crate::core::sched::{AccessKind, LazyHandle};
 use crate::core::sched::{Budget, Consumed};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU8, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU8, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
@@ -809,6 +833,27 @@ struct Registers {
     /// `link = "<name>"`: [`Registers::port`] is this end of a link to
     /// another device, whose bytes in flight are machine state.
     link: Option<Arc<crate::bus::uart::LinkEnd>>,
+    /// `timing = "tick"` on a `link`: lazily advanced as under `"brr"`
+    /// ([`Registers::timed`] is set too), but a frame is one tick of the
+    /// clock domain and `BRR` is not read (see the module documentation).
+    per_tick: bool,
+    /// The controllers that serve the two DMA requests on demand, found at
+    /// the realize sweep ([`Registers::claim_on_demand`]). Wiring, never
+    /// saved.
+    #[cfg(feature = "dev-stm32-dma")]
+    demand: Mutex<Demand>,
+    /// This device is asking a controller to serve its request
+    /// ([`Registers::serve_on_demand`]): an access to it now is that
+    /// controller's beat, and is answered where the device stands.
+    serving: AtomicBool,
+}
+
+/// [`Registers::demand`]: the on-demand handles on `dma-rx` and `dma-tx`.
+#[cfg(feature = "dev-stm32-dma")]
+#[derive(Debug, Default)]
+struct Demand {
+    rx: alloc::vec::Vec<crate::dev::stm32::dma::OnDemand>,
+    tx: alloc::vec::Vec<crate::dev::stm32::dma::OnDemand>,
 }
 
 impl fmt::Debug for Registers {
@@ -987,6 +1032,9 @@ impl Registers {
     /// plus the Smartcard guard time when `with_guard` (the transmitter's
     /// `TC` waits for it, RM0434 §36.5.16). See the module documentation.
     fn frame_ticks(&self, state: &State, with_guard: bool) -> u64 {
+        if self.per_tick {
+            return 1;
+        }
         let mut half_bits = 2 * (1 + self.data_bits(state)) + Registers::stop_half_bits(state);
         if with_guard && state.cr3 & CR3_SCEN != 0 && !self.lpuart {
             half_bits += 2 * u64::from((state.gtpr >> 8) & 0xff);
@@ -1009,6 +1057,9 @@ impl Registers {
     /// each, then half the first stop bit — two quarters, or one when the
     /// stop bit is only half a bit long.
     fn sample_ticks(&self, state: &State) -> u64 {
+        if self.per_tick {
+            return 1;
+        }
         let quarter_bits =
             4 * (1 + self.data_bits(state)) + Registers::stop_half_bits(state).min(2);
         (quarter_bits * self.bit_quarters(state) / 16).max(1)
@@ -1025,6 +1076,11 @@ impl Registers {
     /// has no such sentence in what this model was written from, so there
     /// only a zero divider counts as stopped.
     fn baud_runs(&self, state: &State) -> bool {
+        if self.per_tick {
+            // The clock domain is the character rate, as on a character
+            // port under `"tick"`, which takes bytes whatever `BRR` says.
+            return true;
+        }
         if self.lpuart {
             state.brr >= 0x300
         } else if self.variant == Variant::F4 {
@@ -1054,7 +1110,7 @@ impl Registers {
     /// bit durations … after the last stop bit" (RM0351 Rev 11 §40.5.10).
     /// Only under `timing = "brr"`, which is the only model with a bit time.
     fn arm_rto(&self, state: &mut State, end: u64) {
-        state.line.rto_at = if self.timed && self.rto_enabled(state) {
+        state.line.rto_at = if self.timed && !self.per_tick && self.rto_enabled(state) {
             let bits = u64::from(state.rtor & RTOR_RTO_MASK);
             end.saturating_add(bits * self.bit_quarters(state) / 4)
         } else {
@@ -1206,6 +1262,29 @@ impl Registers {
         state.line.tx = Some((byte, end));
     }
 
+    /// The far end of this device's `link` has written bytes for it.
+    ///
+    /// A lazily advanced receiver takes them at its next catch-up, and
+    /// nothing would have ended a round there: with no event published, the
+    /// whole of a long round passes and its close finds every frame of the
+    /// answer ended already, landing them together. So an event is published
+    /// at the next tick — no later than the first of those frames can end —
+    /// and the scheduler is told it moved. The catch-up there starts the
+    /// frame and publishes its real end. Runs inside the far end's write:
+    /// atomics and the handle's own lock, nothing of this device's state.
+    fn input_arrived(&self) {
+        if !self.timed {
+            // Runnable: every turn looks at the port.
+            return;
+        }
+        let soon = self.ticks.load(Ordering::Relaxed).saturating_add(1);
+        self.next_event.fetch_min(soon, Ordering::Relaxed);
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            handle.event_moved();
+        }
+    }
+
     /// Republish what the scheduler reads without a lock.
     fn publish(&self, state: &State) {
         self.ticks.store(state.line.ticks, Ordering::Relaxed);
@@ -1217,6 +1296,16 @@ impl Registers {
     /// advances nothing (`ROADMAP.md` §15, invariant 5).
     fn sync(&self, attrs: MemAttrs) {
         if !self.timed {
+            return;
+        }
+        if !attrs.debug && self.serving.load(Ordering::Relaxed) {
+            // The beat of a controller this device asked to serve its
+            // request ([`Registers::serve_on_demand`]), inside the catch-up
+            // or the register access that raised it: it happens at the
+            // instant the device stands on, which is the instant the request
+            // rose. Carried to where the controller stands instead, the
+            // device would move under the loop that is advancing it, and
+            // could land characters early for the processor beside it.
             return;
         }
         let handle = self.lazy.lock().clone();
@@ -1395,9 +1484,10 @@ impl Registers {
     ///
     /// A byte whose frame ends while `RDR` is still full **waits** rather
     /// than overrunning: on the part the DMA or the core has emptied `RDR`
-    /// within a frame, and here a DMA answers its request when the scheduler
-    /// next runs it, which can be later than that — an overrun would be this
-    /// model's latency, not the firmware's. It lands the moment `RDR` is read
+    /// within a frame, and here a controller that does not serve the request
+    /// on demand answers it when the scheduler next runs it, which can be
+    /// later than that — an overrun would be this model's latency, not the
+    /// firmware's. It lands the moment `RDR` is read
     /// ([`Registers::read_data`]), at the tick of the read.
     fn land_waiting(&self, state: &mut State) -> bool {
         let now = state.line.ticks;
@@ -1609,13 +1699,103 @@ impl Registers {
                 source.set(level);
             }
         }
-        let mut driven = self.driven.lock();
-        driven.driving -= 1;
-        if alone && driven.generation == generation {
-            driven.levels = Some(levels);
-            self.driven_word
-                .store(Driven::word(levels), Ordering::Relaxed);
+        {
+            let mut driven = self.driven.lock();
+            driven.driving -= 1;
+            if alone && driven.generation == generation {
+                driven.levels = Some(levels);
+                self.driven_word
+                    .store(Driven::word(levels), Ordering::Relaxed);
+            }
         }
+        // A request that has just been driven is served now. Not on a
+        // forced drive: that re-states what the nets hold — a pin just
+        // connected, the realize sweep, a snapshot just loaded — and moves
+        // nothing, so a load does not change the state it loaded.
+        if !force {
+            self.serve_on_demand(levels);
+        }
+    }
+
+    /// Ask the controllers that serve this device's DMA requests on demand
+    /// to serve the ones `levels` has up (`st.dma`'s *Served on demand*).
+    /// With no lock held.
+    ///
+    /// Here, after the line was driven, and not in the wire: a request is
+    /// served the instant it is raised — at the character's landing or the
+    /// register access that raised it — so the beat is a function of this
+    /// device's own timeline, not of where the scheduler cut its rounds.
+    fn serve_on_demand(&self, levels: [Level; 3]) {
+        #[cfg(feature = "dev-stm32-dma")]
+        {
+            let (rx, tx) = (levels[1].is_high(), levels[2].is_high());
+            if !rx && !tx {
+                return;
+            }
+            let handles: alloc::vec::Vec<_> = {
+                let demand = self.demand.lock();
+                let rx = demand.rx.iter().filter(|_| rx);
+                let tx = demand.tx.iter().filter(|_| tx);
+                rx.chain(tx).cloned().collect()
+            };
+            if handles.is_empty() {
+                return;
+            }
+            // Nested when a beat's own access raises the other request (a
+            // transmit beat whose write leaves `TXE` set): the outer call
+            // owns the flag.
+            let outer = self.serving.swap(true, Ordering::Relaxed);
+            for controller in &handles {
+                controller.serve();
+            }
+            if !outer {
+                self.serving.store(false, Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(feature = "dev-stm32-dma"))]
+        let _ = levels;
+    }
+
+    /// Ask every DMA request pin `dma-rx` and `dma-tx` reach — an `st.dma`
+    /// request input, or an `st.dmamux` one in front of it — to serve this
+    /// device on demand, and keep the handles that come back. From the
+    /// realize sweep, once the whole graph is built.
+    ///
+    /// What the device promises by asking holds by construction: the lines
+    /// are driven from [`Registers::drive`] with no lock held, the handles
+    /// are called after them, and the beat's access is answered where the
+    /// device stands ([`Registers::sync`]).
+    #[cfg(feature = "dev-stm32-dma")]
+    fn claim_on_demand(&self) {
+        use crate::dev::stm32::dma::RequestPin;
+        let claim = |port: Option<WireSource>| {
+            let mut out = alloc::vec::Vec::new();
+            if let Some(port) = port {
+                let id = port.id();
+                port.wire().all_sinks(|sink, _| {
+                    if let Some(pin) = sink.as_any().and_then(|a| a.downcast_ref::<RequestPin>())
+                        && let Some(handle) = pin.serve_on_demand(id)
+                    {
+                        out.push(handle);
+                    }
+                    // Through a request router: served on demand too, where
+                    // the router passes the line straight through (#164).
+                    #[cfg(feature = "dev-stm32-dmamux")]
+                    if let Some(pin) = sink
+                        .as_any()
+                        .and_then(|a| a.downcast_ref::<crate::dev::stm32::dmamux::InputPin>())
+                        && let Some(handle) = pin.serve_on_demand(id)
+                    {
+                        out.push(handle);
+                    }
+                    true
+                });
+            }
+            out
+        };
+        let rx = claim(self.dma_rx.lock().clone());
+        let tx = claim(self.dma_tx.lock().clone());
+        *self.demand.lock() = Demand { rx, tx };
     }
 
     /// Whether the receiver would take a byte from the host: it is enabled
@@ -1934,7 +2114,9 @@ impl Registers {
         // A frame the receiver can no longer finish as it began — it stopped
         // listening, or its bit time moved — has not arrived.
         let listening = self.listening(&state);
-        if !listening || state.brr != brr {
+        // Under `"tick"` on a link `BRR` is not the bit time, so a write to
+        // it moves no frame.
+        if !listening || (state.brr != brr && !self.per_tick) {
             state.line.hold_back();
             if self.swi.is_some() && matches!(state.line.rx, Some((_, NO_EVENT, _))) {
                 // The part drove that frame and has moved on: it is not
@@ -2304,14 +2486,29 @@ impl Usart {
         };
         let usart = if timed && !usart.is_timed() {
             usart.timed()
+        } else if !timed && usart.regs.link.is_some() {
+            // A link keeps its characters' times (see the module
+            // documentation, *A link to another device*).
+            usart.paced_per_tick()
         } else {
             usart
         };
-        Ok(if smartcard_echo {
+        let usart = if smartcard_echo {
             usart.with_smartcard_echo()
         } else {
             usart
-        })
+        };
+        if let Some(end) = &usart.regs.link {
+            // Told when the far end writes, so the frame it starts is an
+            // event the scheduler hears of now ([`Registers::input_arrived`]).
+            let regs = Arc::downgrade(&usart.regs);
+            end.on_arrival(Arc::new(move || {
+                if let Some(regs) = regs.upgrade() {
+                    regs.input_arrived();
+                }
+            }));
+        }
+        Ok(usart)
     }
 
     /// Build an LPUART against a character device the caller already has: the
@@ -2392,6 +2589,10 @@ impl Usart {
             swi: None,
             kernel_hz: 0,
             link: None,
+            per_tick: false,
+            #[cfg(feature = "dev-stm32-dma")]
+            demand: Mutex::with_rank(LockRank::LEAF, Demand::default()),
+            serving: AtomicBool::new(false),
         });
         let region = Arc::new(Region::io(
             "usart",
@@ -2473,7 +2674,27 @@ impl Usart {
     /// Whether characters take their `BRR` frame time (`timing = "brr"`).
     #[must_use]
     pub fn is_timed(&self) -> bool {
-        self.regs.timed
+        self.regs.timed && !self.regs.per_tick
+    }
+
+    /// The same USART lazily advanced with a frame one tick of its clock
+    /// domain long: what `timing = "tick"` is on a `link` (see the module
+    /// documentation). Only before the device is registered with a machine.
+    fn paced_per_tick(self) -> Usart {
+        let Usart { regs, region } = self;
+        drop(region);
+        let Ok(mut regs) = Arc::try_unwrap(regs) else {
+            unreachable!("the register block is shared only once realized");
+        };
+        regs.timed = true;
+        regs.per_tick = true;
+        let regs = Arc::new(regs);
+        let region = Arc::new(Region::io(
+            "usart",
+            regs.variant.register_bytes(),
+            Arc::clone(&regs) as Arc<dyn MemOps>,
+        ));
+        Usart { regs, region }
     }
 
     /// Which register layout this instance has.
@@ -2681,6 +2902,12 @@ impl Device for Usart {
     }
 
     fn announce(&self, port: &str) {
+        // The realize sweep runs once the whole graph is built, which is when
+        // the controllers behind the request lines can be found.
+        #[cfg(feature = "dev-stm32-dma")]
+        if matches!(port, DMA_RX_PIN | DMA_TX_PIN) {
+            self.regs.claim_on_demand();
+        }
         if matches!(port, IRQ_PIN | DMA_RX_PIN | DMA_TX_PIN) {
             // Whole: the realize sweep runs after a snapshot has put the
             // nets' levels back, which is exactly when what this device last
