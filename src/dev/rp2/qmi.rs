@@ -1835,6 +1835,15 @@ mod tests {
     use crate::core::props::{Media, Value};
     use crate::dev::flash::spinor::SpiNor;
 
+    /// The RP2 family and the flash on its QSPI bus, composed alone: the
+    /// classes the board files below name.
+    fn family() -> crate::machine::Catalog {
+        let mut c = crate::machine::Catalog::new();
+        crate::dev::rp2::register(&mut c).expect("the RP2 family composes");
+        crate::dev::storage::register(&mut c).expect("the storage family composes");
+        c
+    }
+
     const FLASH: u64 = 4 * 1024 * 1024;
     const M1: u64 = 0x20;
 
@@ -2450,13 +2459,13 @@ machine "rp2350-flash" {
 
         let image: Vec<u8> = (0..0x2000u32).map(pattern).collect();
         let options = crate::machine::BuildOptions::new()
-            .with_bindings(crate::machine::catalog::bindings().expect("bindings"))
-            .with_classes(crate::machine::catalog::classes())
+            .with_bindings(family().bindings().clone())
+            .with_classes(family().classes().clone())
             .with_media("firmware", image);
         let machine = match crate::machine::build(
             "rp2350-flash.machine",
             BOARD,
-            &crate::machine::catalog::registry().expect("registry"),
+            family().registry(),
             &options,
         ) {
             Ok(m) => m,
@@ -2543,8 +2552,8 @@ machine "rp2350-xip-mapped" {
         fn new(size: &str, threading: &str) -> Mapped {
             let image: Vec<u8> = (0..0x1_0000u32).map(pattern).collect();
             let options = crate::machine::BuildOptions::new()
-                .with_bindings(crate::machine::catalog::bindings().expect("bindings"))
-                .with_classes(crate::machine::catalog::classes())
+                .with_bindings(family().bindings().clone())
+                .with_classes(family().classes().clone())
                 .with_media("firmware", image);
             let source = MAPPING_BOARD
                 .replace("@SIZE@", size)
@@ -2552,7 +2561,7 @@ machine "rp2350-xip-mapped" {
             let machine = match crate::machine::build(
                 "rp2350-xip-mapped.machine",
                 &source,
-                &crate::machine::catalog::registry().expect("registry"),
+                family().registry(),
                 &options,
             ) {
                 Ok(m) => m,

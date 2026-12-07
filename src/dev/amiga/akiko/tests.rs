@@ -525,12 +525,11 @@ fn a_v1_chunk_loads_into_this_build_with_the_bus_idle() {
     let restored = akiko();
     let reader = StateReader::new(&v1).unwrap();
     let chunk = reader
-        .load(
-            "akiko",
-            CLASS_NAME,
-            STATE_VERSION,
-            &crate::machine::default_migrations().unwrap(),
-        )
+        .load("akiko", CLASS_NAME, STATE_VERSION, &{
+            let mut m = crate::core::state::Migrations::new();
+            crate::dev::amiga::akiko::migrations(&mut m).expect("the component's migrations");
+            m
+        })
         .unwrap();
     assert!(chunk.migrated(), "the chain ran");
     Device::load(&restored, &mut chunk.reader()).unwrap();

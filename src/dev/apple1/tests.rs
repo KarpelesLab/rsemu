@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use crate::core::clock::GlobalTime;
 use crate::host::chardev::{CharPort, ports};
-use crate::machine::{Machine, build, catalog};
+use crate::machine::{Catalog, Machine, build};
 
 use super::monitor::RSMON;
 
@@ -26,17 +26,19 @@ use super::monitor::RSMON;
 /// exists so a test does not have to spend sixty virtual seconds watching a
 /// memory dump crawl past.
 fn boot(port_name: &str, paced: bool) -> (Machine, Arc<CharPort>) {
-    let mut options = catalog::build_options().expect("this build has the classes");
+    let mut catalog = Catalog::new();
+    crate::dev::apple::register(&mut catalog).expect("the Apple family composes");
+    let mut options = catalog.build_options();
     options.realize.media.insert("rom", &RSMON[..]);
     let options = options
         .with_param("console", port_name)
         .with_param("pace", if paced { "true" } else { "false" });
 
-    let registry = catalog::registry().expect("this build has the classes");
+    let registry = catalog.registry();
     let machine = match build(
         "apple1.machine",
-        catalog::APPLE1.source,
-        &registry,
+        crate::dev::apple::machines::APPLE1.source,
+        registry,
         &options,
     ) {
         Ok(m) => m,
@@ -257,16 +259,18 @@ fn the_woz_monitor_boots_and_answers_a_memory_dump() {
     };
     let image = std::fs::read(&path).expect("RSEMU_APPLE1_ROM is readable");
 
-    let mut options = catalog::build_options().expect("classes");
+    let mut catalog = Catalog::new();
+    crate::dev::apple::register(&mut catalog).expect("the Apple family composes");
+    let mut options = catalog.build_options();
     options.realize.media.insert("rom", image.as_slice());
     let options = options
         .with_param("console", "apple1.test.wozmon")
         .with_param("pace", "false");
-    let registry = catalog::registry().expect("classes");
+    let registry = catalog.registry();
     let mut machine = match build(
         "apple1.machine",
-        catalog::APPLE1.source,
-        &registry,
+        crate::dev::apple::machines::APPLE1.source,
+        registry,
         &options,
     ) {
         Ok(m) => m,

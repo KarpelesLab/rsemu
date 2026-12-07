@@ -1,17 +1,43 @@
 use super::capture;
 use crate::host::display::{Scanout, Surface};
 
+/// The PC family composed alone, in the shape of the umbrella's
+/// `machine::catalog` free functions these tests were written against: the
+/// adapter's tests name the family they need (`docs/split/design.md` §2.5).
+mod catalog {
+    use crate::core::{Registry, Result};
+    use crate::machine::{Bindings, Catalog, ClassTable};
+
+    fn family() -> Catalog {
+        let mut c = Catalog::new();
+        crate::dev::pc::register(&mut c).expect("the PC family composes");
+        c
+    }
+
+    pub(super) fn classes() -> ClassTable {
+        family().classes().clone()
+    }
+
+    pub(super) fn bindings() -> Result<Bindings> {
+        Ok(family().bindings().clone())
+    }
+
+    pub(super) fn registry() -> Result<Registry> {
+        Ok(family().registry().clone())
+    }
+}
+
 #[test]
 fn an_intercepted_binding_hands_the_host_a_picture() {
     let mut options = crate::machine::BuildOptions::new()
-        .with_classes(crate::machine::catalog::classes())
-        .with_bindings(crate::machine::catalog::bindings().expect("this build's bindings"));
+        .with_classes(catalog::classes())
+        .with_bindings(catalog::bindings().expect("this build's bindings"));
     assert!(
         capture::take(&options.realize.hosts).is_none(),
         "nothing has been built"
     );
     capture::install(&mut options).expect("the capture table is this build's");
-    let registry = crate::machine::catalog::registry().expect("this build's registry");
+    let registry = catalog::registry().expect("this build's registry");
     let machine = crate::machine::build(
         "one-adapter.machine",
         r#"
@@ -47,10 +73,10 @@ fn the_host_follows_a_mode_change_in_shape_and_in_period() {
     use crate::core::value::Width;
 
     let mut options = crate::machine::BuildOptions::new()
-        .with_classes(crate::machine::catalog::classes())
-        .with_bindings(crate::machine::catalog::bindings().expect("this build's bindings"));
+        .with_classes(catalog::classes())
+        .with_bindings(catalog::bindings().expect("this build's bindings"));
     capture::install(&mut options).expect("the capture table is this build's");
-    let registry = crate::machine::catalog::registry().expect("this build's registry");
+    let registry = catalog::registry().expect("this build's registry");
     let machine = crate::machine::build(
         "vga-adapter.machine",
         r#"

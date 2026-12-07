@@ -48,6 +48,19 @@ fn offset_of(address: u32) -> usize {
     (address - BASE) as usize
 }
 
+/// The shipped `machines/pc-at.machine`, read as a file: the board this
+/// firmware's tables describe.
+///
+/// Not through `dev::pc::PC_AT`: the PC family depends on this firmware for
+/// `pc-at`'s generated BIOS, so these tests naming it would close a cycle once
+/// the families are crates (`docs/split/design.md` §10.2). After the split the
+/// file is a test fixture of this crate, and the tests here are what notice
+/// it drifting from the board.
+pub(super) const PC_AT: &str = include_str!("../../../machines/pc-at.machine");
+
+/// The shipped `machines/pc-at-smp.machine`, for the same reason.
+pub(super) const PC_AT_SMP: &str = include_str!("../../../machines/pc-at-smp.machine");
+
 /// `machines/pc-at.machine` with a second processor, exactly as
 /// `tests/kvm_pc_at_smp.rs` patches it.
 ///
@@ -55,7 +68,6 @@ fn offset_of(address: u32) -> usize {
 /// this is where that is checked; the anchors are asserted so that a silent
 /// `str::replace` matching nothing cannot leave a one-processor board being
 /// tested as if it had two.
-#[cfg(feature = "dev-pc")]
 pub(super) fn add_second_processor(text: &str) -> String {
     let mut text = String::from(text);
 
@@ -441,13 +453,12 @@ fn a_search_of_the_segment_finds_the_smbios_entry_point() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[cfg(feature = "dev-pc")]
 fn a_two_processor_board_publishes_two_processors() {
     // The claim the whole file exists to support: the same firmware source,
     // built for a board with a second processor in it, publishes tables that
     // say so — in both the MP table and the MADT, and with the second
     // processor's own APIC ID rather than an assumed one.
-    let text = add_second_processor(crate::dev::pc::PC_AT);
+    let text = add_second_processor(PC_AT);
     let platform = Platform::from_machine("pc-at-smp.machine", &text).expect("it resolves");
     let rom = super::image_for(&platform);
 
@@ -465,12 +476,11 @@ fn a_two_processor_board_publishes_two_processors() {
 }
 
 #[test]
-#[cfg(feature = "dev-pc")]
 fn the_shipped_board_is_what_the_default_image_describes() {
     // `image()` takes no arguments and has to describe some board; this is the
     // assertion that the board it describes is the one in `machines/`.
     assert_eq!(
         image(),
-        super::image_for_machine("pc-at.machine", crate::dev::pc::PC_AT).expect("it resolves")
+        super::image_for_machine("pc-at.machine", PC_AT).expect("it resolves")
     );
 }

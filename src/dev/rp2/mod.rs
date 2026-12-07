@@ -80,6 +80,10 @@ pub mod xipcache;
 #[cfg(all(test, feature = "std", feature = "machine-rp2350a"))]
 mod regsweep;
 
+// The RCP and DCP driven by two Armv8-M cores (`docs/split/design.md` §2.5).
+#[cfg(all(test, feature = "cpu-arm-v8m"))]
+mod coproc_tests;
+
 use alloc::vec::Vec;
 
 use crate::core::error::Result;

@@ -77,7 +77,7 @@ use alloc::vec::Vec;
 use std::path::PathBuf;
 
 use crate::core::state::{ChunkReader, MachineShape, Migrations, Source, StateReader, StateWriter};
-use crate::machine::{Machine, catalog};
+use crate::machine::{Catalog, Machine};
 
 /// The master gate.
 const GATE: &str = "RSEMU_CONFORMANCE";
@@ -279,7 +279,9 @@ fn zexall_on_the_shipped_machine() {
             return;
         }
     };
-    let mut machine = match catalog::build_catalog("sms-ntsc", &[("cart", &rom)]) {
+    let mut catalog = Catalog::new();
+    super::register(&mut catalog).expect("the SMS family composes");
+    let mut machine = match catalog.build("sms-ntsc", &[("cart", &rom)]).map(|(m, _)| m) {
         Ok(m) => m,
         Err(e) => panic!("`machine-sms` is on but sms-ntsc will not realize: {e}"),
     };

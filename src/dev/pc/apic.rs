@@ -2406,3 +2406,8 @@ pub fn schema() -> ClassSchema {
 
 #[cfg(test)]
 mod tests;
+
+// A real APIC in front of an x86 core, on the core's test harness
+// (`docs/split/design.md` §2.5).
+#[cfg(all(test, feature = "cpu-x86"))]
+mod cpu_tests;

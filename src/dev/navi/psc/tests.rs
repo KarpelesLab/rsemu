@@ -213,12 +213,11 @@ fn a_v2_chunk_loads_with_an_idle_line() {
     let (back, fresh) = linked();
     let reader = StateReader::new(&v2).unwrap();
     let chunk = reader
-        .load(
-            "psc",
-            CLASS.name,
-            CLASS.version,
-            &crate::machine::default_migrations().unwrap(),
-        )
+        .load("psc", CLASS.name, CLASS.version, &{
+            let mut m = crate::core::state::Migrations::new();
+            crate::dev::navi::psc::migrations(&mut m).expect("the component's migrations");
+            m
+        })
         .unwrap();
     assert!(chunk.migrated(), "the chain ran");
     back.load(&mut chunk.reader()).unwrap();

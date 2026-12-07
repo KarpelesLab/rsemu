@@ -183,6 +183,10 @@ use crate::machine::realize::Instance;
 #[cfg(all(test, feature = "dev-at24c"))]
 mod tests;
 
+// This block as a slave behind an `i2c.bridge` (`docs/split/design.md` §2.5).
+#[cfg(all(test, feature = "dev-i2c-bridge"))]
+mod bridge_tests;
+
 /// The class name a machine description writes.
 const CLASS_NAME: &str = "st.i2c-v2";
 

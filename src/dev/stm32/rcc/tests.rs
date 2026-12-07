@@ -3166,7 +3166,11 @@ fn mig_load(into: &dyn Device, version: u32, body: &[u8]) {
         chunk.write_all(body).unwrap();
     }
     let bytes = w.to_vec().unwrap();
-    let table = crate::machine::default_migrations().unwrap();
+    let table = {
+        let mut m = crate::core::state::Migrations::new();
+        crate::dev::stm32::rcc::migrations(&mut m).expect("the component's migrations");
+        m
+    };
     let reader = StateReader::new(&bytes).unwrap();
     let chunk = reader
         .load("d", into.class().name, into.class().version, &table)

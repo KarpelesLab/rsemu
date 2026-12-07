@@ -19,10 +19,37 @@ use crate::core::space::MemAttrs;
 use crate::core::value::Width;
 use crate::cpu::arm::a64::sysreg::enc;
 use crate::host::chardev::{CharPort, ports};
-use crate::machine::{Machine, catalog};
+use crate::machine::Machine;
 
 use super::loader::{HEADER_LEN, IMAGE_MAGIC};
 use super::power::{Request, Signal, signals};
+
+/// The platform family composed alone, in the shape of the umbrella's
+/// `machine::catalog` free functions these tests were written against: a
+/// device family's tests name only the families they need
+/// (`docs/split/design.md` §2.5).
+mod catalog {
+    use crate::core::{Registry, Result};
+    use crate::machine::{BuildOptions, Catalog, CatalogEntry};
+
+    fn family() -> Catalog {
+        let mut c = Catalog::new();
+        crate::dev::platform::register(&mut c).expect("the platform family composes");
+        c
+    }
+
+    pub(super) fn machine(name: &str) -> Option<&'static CatalogEntry> {
+        family().machine(name)
+    }
+
+    pub(super) fn build_options() -> Result<BuildOptions> {
+        Ok(family().build_options())
+    }
+
+    pub(super) fn registry() -> Result<Registry> {
+        Ok(family().registry().clone())
+    }
+}
 
 /// Where the board's DRAM starts, with the file's default `ram-base`.
 const DRAM: u64 = 0x4000_0000;

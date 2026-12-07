@@ -1,24 +1,21 @@
 use super::*;
 
 /// A two-processor AT, built the way `tests/kvm_pc_at_smp.rs` builds one.
-#[cfg(feature = "dev-pc")]
 fn two_processor_at() -> String {
-    let text = String::from(crate::dev::pc::PC_AT);
+    let text = String::from(super::super::tests::PC_AT);
     super::super::tests::add_second_processor(&text)
 }
 
 #[test]
-#[cfg(feature = "dev-pc")]
 fn the_default_is_the_board_it_claims_to_be() {
     // `Platform::at` is the one hard-coded description in this module, and
     // this is what stops it from drifting away from the file it describes.
-    let derived = Platform::from_machine("pc-at.machine", crate::dev::pc::PC_AT)
+    let derived = Platform::from_machine("pc-at.machine", super::super::tests::PC_AT)
         .expect("the shipped board resolves");
     assert_eq!(derived, Platform::at());
 }
 
 #[test]
-#[cfg(feature = "dev-pc")]
 fn a_second_processor_in_the_description_is_a_second_processor_in_the_tables() {
     let text = two_processor_at();
     let derived = Platform::from_machine("pc-at-smp.machine", &text).expect("it resolves");
@@ -40,9 +37,8 @@ fn a_second_processor_in_the_description_is_a_second_processor_in_the_tables() {
 /// precisely what this survey has to keep finding, or the tables would send
 /// an operating system somewhere the board decodes nothing.
 #[test]
-#[cfg(feature = "machine-pc-at-smp")]
 fn the_architectural_page_is_found_through_a_window_too() {
-    let text = crate::machine::catalog::PC_AT_SMP.source;
+    let text = super::super::tests::PC_AT_SMP;
     let derived =
         Platform::from_machine("pc-at-smp.machine", text).expect("the shipped board resolves");
     assert_eq!(derived.processor_count(), 2);
@@ -54,9 +50,8 @@ fn the_architectural_page_is_found_through_a_window_too() {
 }
 
 #[test]
-#[cfg(feature = "dev-pc")]
 fn the_timer_offset_is_read_off_the_wires() {
-    let derived = Platform::from_machine("pc-at.machine", crate::dev::pc::PC_AT)
+    let derived = Platform::from_machine("pc-at.machine", super::super::tests::PC_AT)
         .expect("the shipped board resolves");
     // `pit0.out0 -> pic1.ir0` and `pit0.out0 -> ioapic.irq2` in one file:
     // the AT's timer is ISA IRQ0 and global system interrupt 2, and neither
@@ -80,12 +75,15 @@ fn the_timer_offset_is_read_off_the_wires() {
 /// and IRQ 2 in a release one. An 8259A has eight inputs; anything else
 /// is not an ISA interrupt and is not published.
 #[test]
-#[cfg(feature = "dev-pc")]
 fn a_pin_that_is_not_one_of_an_8259as_eight_inputs_is_not_an_isa_interrupt() {
     const RTC: &str = "wire cmos.irq    -> pic2.ir0 ";
-    assert!(crate::dev::pc::PC_AT.contains(RTC), "the RTC's wire moved");
+    assert!(
+        super::super::tests::PC_AT.contains(RTC),
+        "the RTC's wire moved"
+    );
     for pin in ["ir250", "ir8"] {
-        let text = crate::dev::pc::PC_AT.replace(RTC, &format!("wire cmos.irq -> pic2.{pin} "));
+        let text =
+            super::super::tests::PC_AT.replace(RTC, &format!("wire cmos.irq -> pic2.{pin} "));
         // Whether the description resolves at all is the resolver's
         // business; what must not happen is a panic or an invented IRQ.
         if let Ok(derived) = Platform::from_machine("pc-at.machine", &text) {

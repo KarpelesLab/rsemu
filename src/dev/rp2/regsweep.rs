@@ -38,7 +38,7 @@ use std::vec::Vec;
 
 use crate::core::space::MemAttrs;
 use crate::core::value::Width;
-use crate::machine::{Machine, catalog};
+use crate::machine::{Catalog, Machine};
 
 /// What firmware's own accesses look like to the bus filter.
 const FIRMWARE: MemAttrs = MemAttrs::DEFAULT.with_secure(true).with_privileged(true);
@@ -255,11 +255,19 @@ fn parse(text: &str, prefix: &str) -> Vec<Reg> {
     regs
 }
 
+/// The RP2 family composed alone, which registers what its boards name.
+fn family() -> Catalog {
+    let mut c = Catalog::new();
+    super::register(&mut c).expect("the RP2 family composes");
+    c
+}
+
 /// A board with every block out of reset.
 fn fresh() -> Machine {
-    let machine =
-        catalog::build_catalog("rp2350a", &[("bootrom", &[0u8; 0x8000]), ("firmware", &[])])
-            .expect("the catalog board");
+    let machine = family()
+        .build("rp2350a", &[("bootrom", &[0u8; 0x8000]), ("firmware", &[])])
+        .map(|(machine, _)| machine)
+        .expect("the catalog board");
     let space = machine.space("mem").expect("its bus");
     // RESETS.RESET, through the CLR alias.
     space

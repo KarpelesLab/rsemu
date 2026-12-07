@@ -811,6 +811,13 @@ fn a_run_consumes_its_budget_when_there_is_nothing_to_move() {
 // the board file's half
 // ---------------------------------------------------------------------------
 
+/// The STM32 family composed alone: the classes the board below names.
+fn family() -> crate::machine::Catalog {
+    let mut c = crate::machine::Catalog::new();
+    crate::dev::stm32::register(&mut c).expect("the STM32 family composes");
+    c
+}
+
 /// The wiring a board writes, built and run for real.
 ///
 /// Two things are being checked that a hand-wired rig cannot: that `bind`
@@ -839,17 +846,13 @@ machine "dma-mini" {
 #[test]
 fn a_board_gets_a_bus_master_paced_by_its_own_clock_domain() {
     let options = crate::machine::BuildOptions::new()
-        .with_bindings(crate::machine::catalog::bindings().expect("bindings"))
-        .with_classes(crate::machine::catalog::classes());
-    let mut machine = match crate::machine::build(
-        "dma-mini.machine",
-        BOARD,
-        &crate::machine::catalog::registry().expect("registry"),
-        &options,
-    ) {
-        Ok(m) => m,
-        Err(e) => panic!("{e}"),
-    };
+        .with_bindings(family().bindings().clone())
+        .with_classes(family().classes().clone());
+    let mut machine =
+        match crate::machine::build("dma-mini.machine", BOARD, family().registry(), &options) {
+            Ok(m) => m,
+            Err(e) => panic!("{e}"),
+        };
 
     let space = Arc::clone(machine.space("mem").expect("mem"));
     let regs = 0x4002_6400u64;
@@ -918,15 +921,10 @@ fn a_board_gets_a_bus_master_paced_by_its_own_clock_domain() {
 fn a_board_that_forgets_the_space_is_told_so() {
     let without = BOARD.replace("    space   = mem\n", "");
     let options = crate::machine::BuildOptions::new()
-        .with_bindings(crate::machine::catalog::bindings().expect("bindings"))
-        .with_classes(crate::machine::catalog::classes());
-    let err = crate::machine::build(
-        "dma-mini.machine",
-        &without,
-        &crate::machine::catalog::registry().expect("registry"),
-        &options,
-    )
-    .expect_err("a DMA controller with no space masters nothing");
+        .with_bindings(family().bindings().clone())
+        .with_classes(family().classes().clone());
+    let err = crate::machine::build("dma-mini.machine", &without, family().registry(), &options)
+        .expect_err("a DMA controller with no space masters nothing");
     assert!(
         err.to_string().contains("masters the bus"),
         "the message names the fix: {err}"

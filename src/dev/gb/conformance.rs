@@ -49,7 +49,7 @@ use alloc::vec::Vec;
 use std::path::{Path, PathBuf};
 
 use crate::core::state::{MachineShape, Migrations, Source, StateReader, StateWriter};
-use crate::machine::{Machine, catalog};
+use crate::machine::{Catalog, Machine};
 
 /// The master gate.
 const GATE: &str = "RSEMU_CONFORMANCE";
@@ -221,7 +221,12 @@ fn frames(machine: &Machine) -> Option<u64> {
 
 /// Build the shipped Game Boy around `rom` and run it.
 fn machine_for(rom: &[u8]) -> Result<Machine, String> {
-    catalog::build_catalog("gameboy", &[("cart", rom)]).map_err(|e| e.to_string())
+    let mut catalog = Catalog::new();
+    super::register(&mut catalog).map_err(|e| e.to_string())?;
+    catalog
+        .build("gameboy", &[("cart", rom)])
+        .map(|(machine, _)| machine)
+        .map_err(|e| e.to_string())
 }
 
 /// Roughly how many frames' worth of emulated time one batch of

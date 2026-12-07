@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use crate::core::clock::GlobalTime;
 use crate::host::chardev::{CharPort, ports};
-use crate::machine::{Machine, build, catalog};
+use crate::machine::{Catalog, Machine, build};
 
 use super::monitor::RSMON_IMAGE;
 use super::wozmon::WOZMON_IMAGE;
@@ -27,17 +27,19 @@ use super::wozmon::WOZMON_IMAGE;
 /// that exists so a test does not have to spend virtual seconds watching a
 /// memory dump arrive one character at a time.
 fn boot(port_name: &str, paced: bool, image: &[u8]) -> (Machine, Arc<CharPort>) {
-    let mut options = catalog::build_options().expect("this build has the classes");
+    let mut catalog = Catalog::new();
+    crate::dev::apple::register(&mut catalog).expect("the Apple family composes");
+    let mut options = catalog.build_options();
     options.realize.media.insert("rom", image);
     let options = options
         .with_param("console", port_name)
         .with_param("pace", if paced { "true" } else { "false" });
 
-    let registry = catalog::registry().expect("this build has the classes");
+    let registry = catalog.registry();
     let machine = match build(
         "beneater-6502.machine",
-        catalog::BENEATER_6502.source,
-        &registry,
+        crate::dev::apple::machines::BENEATER_6502.source,
+        registry,
         &options,
     ) {
         Ok(m) => m,

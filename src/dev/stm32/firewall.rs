@@ -1900,3 +1900,8 @@ pub fn schema() -> ClassSchema {
 
 #[cfg(test)]
 mod tests;
+
+// The Armv7-M lifter in lockstep with its interpreter behind this firewall
+// (the harness is the core's; `docs/split/design.md` §2.5).
+#[cfg(all(test, feature = "std", feature = "cpu-arm-v7m-lift", feature = "jit"))]
+mod liftdiff;

@@ -829,12 +829,11 @@ fn a_v2_chunk_loads_with_the_factory_configuration() {
     let other = new_part();
     let reader = StateReader::new(&v2).expect("a v2 snapshot");
     let chunk = reader
-        .load(
-            "nor",
-            CLASS.name,
-            CLASS.version,
-            &crate::machine::default_migrations().expect("the shipped table"),
-        )
+        .load("nor", CLASS.name, CLASS.version, &{
+            let mut m = crate::core::state::Migrations::new();
+            crate::dev::flash::spinor::migrations(&mut m).expect("the component's migrations");
+            m
+        })
         .expect("a v2 chunk upgrades");
     assert_eq!(chunk.stored_version(), 2);
     other.load(&mut chunk.reader()).expect("and it loads");
@@ -869,12 +868,11 @@ fn a_v2_chunk_caught_in_a_dummy_phase_counts_its_bytes_as_clocks() {
     let other = new_part();
     let reader = StateReader::new(&v2).expect("still well framed");
     let chunk = reader
-        .load(
-            "nor",
-            CLASS.name,
-            CLASS.version,
-            &crate::machine::default_migrations().expect("the shipped table"),
-        )
+        .load("nor", CLASS.name, CLASS.version, &{
+            let mut m = crate::core::state::Migrations::new();
+            crate::dev::flash::spinor::migrations(&mut m).expect("the component's migrations");
+            m
+        })
         .expect("a v2 chunk upgrades");
     other.load(&mut chunk.reader()).expect("and it loads");
     let slave = other.slave();
@@ -903,12 +901,11 @@ fn a_v1_chunk_loads_into_this_build_and_the_part_runs_on() {
     let other = new_part();
     let reader = StateReader::new(&v1).expect("a v1 snapshot");
     let chunk = reader
-        .load(
-            "nor",
-            CLASS.name,
-            CLASS.version,
-            &crate::machine::default_migrations().expect("the shipped table"),
-        )
+        .load("nor", CLASS.name, CLASS.version, &{
+            let mut m = crate::core::state::Migrations::new();
+            crate::dev::flash::spinor::migrations(&mut m).expect("the component's migrations");
+            m
+        })
         .expect("a v1 chunk upgrades");
     assert!(chunk.migrated(), "the chain ran");
     assert_eq!(chunk.stored_version(), 1);
@@ -954,7 +951,11 @@ fn the_migration_survives_a_chunk_that_is_not_a_v1_chunk() {
     // A migration is a parser on untrusted input like everything else that
     // reads a snapshot: the step must not panic on bytes that are nothing like
     // a v1 chunk, and the v2 `load` behind it must reject them.
-    let table = crate::machine::default_migrations().expect("the shipped table");
+    let table = {
+        let mut m = crate::core::state::Migrations::new();
+        crate::dev::flash::spinor::migrations(&mut m).expect("the component's migrations");
+        m
+    };
     for hostile in [
         alloc::vec![],
         alloc::vec![0u8; 1],

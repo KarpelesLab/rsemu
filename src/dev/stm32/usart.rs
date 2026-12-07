@@ -3140,3 +3140,7 @@ pub fn schema() -> ClassSchema {
 
 #[cfg(test)]
 mod tests;
+
+// A GM65 scanner on this block's link (`docs/split/design.md` §2.5).
+#[cfg(all(test, feature = "dev-gm65"))]
+mod gm65_tests;

@@ -370,12 +370,11 @@ fn a_v2_chunk_loads_into_this_build_and_the_port_runs_on() {
     let (restored, other) = wired(Variant::Scif);
     let reader = StateReader::new(&v2).unwrap();
     let chunk = reader
-        .load(
-            "scif",
-            CLASS.name,
-            CLASS.version,
-            &crate::machine::default_migrations().unwrap(),
-        )
+        .load("scif", CLASS.name, CLASS.version, &{
+            let mut m = crate::core::state::Migrations::new();
+            crate::dev::rcar::scif::migrations(&mut m).expect("the component's migrations");
+            m
+        })
         .unwrap();
     assert!(chunk.migrated(), "the chain ran");
     restored.load(&mut chunk.reader()).unwrap();
@@ -459,12 +458,11 @@ fn a_v3_chunk_loads_with_an_idle_line() {
     let (restored, fresh) = linked();
     let reader = StateReader::new(&v3).unwrap();
     let chunk = reader
-        .load(
-            "scif",
-            CLASS.name,
-            CLASS.version,
-            &crate::machine::default_migrations().unwrap(),
-        )
+        .load("scif", CLASS.name, CLASS.version, &{
+            let mut m = crate::core::state::Migrations::new();
+            crate::dev::rcar::scif::migrations(&mut m).expect("the component's migrations");
+            m
+        })
         .unwrap();
     assert!(chunk.migrated(), "the chain ran");
     restored.load(&mut chunk.reader()).unwrap();

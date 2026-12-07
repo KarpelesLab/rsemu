@@ -1803,3 +1803,7 @@ pub fn schema() -> ClassSchema {
 
 #[cfg(test)]
 mod tests;
+
+// A QSPI PSRAM behind this controller (`docs/split/design.md` §2.5).
+#[cfg(all(test, feature = "dev-psram-qspi"))]
+mod psram_tests;

@@ -595,18 +595,17 @@ machine "w65c816-test" {
 "#;
 
 fn board(src: &str) -> crate::core::Result<crate::machine::Machine> {
-    use crate::machine::{BuildOptions, catalog};
     // INC $10; BRA -4, entered from the reset vector.
     let mut image = alloc::vec![0u8; 0x8000];
     image[..4].copy_from_slice(&[0xe6, 0x10, 0x80, 0xfc]);
     image[0x7ffc] = 0x00;
     image[0x7ffd] = 0x80;
-    let mut options = BuildOptions::new()
-        .with_classes(catalog::classes())
-        .with_bindings(catalog::bindings()?);
+    // The core's own family over the builtins (`rom`, `ram`).
+    let mut catalog = crate::machine::Catalog::new();
+    super::register(&mut catalog)?;
+    let mut options = catalog.build_options();
     options.realize.media.insert("firmware", image.as_slice());
-    let registry = catalog::registry()?;
-    crate::machine::build("w65c816-test.machine", src, &registry, &options)
+    crate::machine::build("w65c816-test.machine", src, catalog.registry(), &options)
 }
 
 #[test]
