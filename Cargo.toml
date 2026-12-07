@@ -355,6 +355,7 @@ full = [
     "machine-stm32l476",
     "machine-stm32c011",
     "machine-st31h320",
+    "machine-stm32f042",
     "machine-stm32f205",
     "machine-stm32l496",
     "dev-stm32-flash-h7",
@@ -3765,6 +3766,33 @@ machine-stm32c011 = [
 # board that carries it beside another chip. Boots with no vendor image: the
 # ROM and system area have stand-ins. Adds what `dev-st31` adds.
 machine-st31h320 = ["dev-st31"]
+
+# The STM32F042 board (machines/stm32f042.machine), and the same chip as a
+# `template` (machines/stm32f042-chip.machine): an STM32F042K6 -- a Cortex-M0
+# at up to 48 MHz, 32 KiB of flash, 6 KiB of SRAM, a crystal-less USB FS device
+# with the CRS -- the Ledger Nano S's MCU. The F0's own RCC and flash
+# interface, PWR, SYSCFG, EXTI, GPIO A/B/C/F, USART1 (on a uart link, for a
+# Smartcard line to a secure element) and USART2 (the console), SPI1,
+# TIM2/3/14/16/17, the IWDG, CRC, DMA1 and USB. Written from RM0091 and ST's
+# Apache-2.0 CMSIS header; docs/platforms/stm32f0.md has the account. Adds no
+# dependencies.
+machine-stm32f042 = [
+    "cpu-arm-v7m",
+    "cpu-arm-v6m",
+    "dev-stm32",
+    "dev-stm32-rcc-f0",
+    "dev-stm32-flash-f0",
+    "dev-stm32-pwr",
+    "dev-stm32-exti",
+    "dev-stm32-tim",
+    "dev-stm32-wdg",
+    "dev-stm32-dbgmcu",
+    "dev-stm32-crc",
+    "dev-stm32-dma",
+    "dev-stm32-spi",
+    "dev-stm32-usbfs",
+    "dev-stm32-crs",
+]
 
 # The STM32F205 board (machines/stm32f205.machine): an STM32F205RE -- the F4's
 # predecessor, a Cortex-M3 at up to 120 MHz with no FPU and no DSP extension,

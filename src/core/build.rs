@@ -231,6 +231,7 @@ features! {
     "machine-stm32l476",
     "machine-stm32c011",
     "machine-st31h320",
+    "machine-stm32f042",
     "machine-stm32f205",
     "machine-stm32l496",
     "machine-stm32h743",

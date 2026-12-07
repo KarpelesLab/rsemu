@@ -1,0 +1,260 @@
+# stm32f042-chip — an STMicroelectronics STM32F042K6 (UFQFPN32/LQFP32).
+#
+#   include "stm32f042-chip.machine"  then  instance mcu = stm32f042(...)
+#
+# A Cortex-M0 at up to 48 MHz with 32 KiB of flash and 6 KiB of SRAM, a
+# crystal-less USB full-speed device (HSI48 trimmed by the CRS from the USB
+# SOF), two USARTs with Smartcard mode, SPI1, and the F0 timer set: the
+# "MCU" of a Ledger Nano S, beside an ST31H320 (st31h320-chip.machine) on
+# USART1 in Smartcard mode. machines/stm32f042.machine is the chip as a
+# board of its own.
+#
+# Sources: ST **RM0091** Rev 10 (STM32F0x1/x2/x8 reference manual) for the
+# memory map, every register file and the reset values; ST CMSIS
+# `stm32f042x6.h` (Apache-2.0) for the base addresses and the vector table
+# (`IRQn_Type`), which is where each `cpu.irqN` below comes from; the ARMv6-M
+# ARM (DDI 0419E) for the core. No emulator source of any licence was
+# consulted (ROADMAP.md §1). docs/platforms/stm32f0.md has the account.
+#
+# Most blocks are rsemu's `st.*` classes in the variant whose register file is
+# the F0's: GPIO "wb" (BRR at 0x28), USART "f7", SPI "f7", SYSCFG "f4" (the
+# F0's CFGR1 keeps MEM_MODE in bits 1:0 and EXTICR1-4 at 0x08, as MEMRMP
+# does), PWR "f2", EXTI "f4", timers on the "f4" map (OR at 0x50), CRC
+# "v2", IWDG with the window, DMA "channel", USB FS (`st.usbfs`, whose
+# RM0091 §30 face it was written against), CRS "l4". The RCC and the flash
+# interface are the F0's own (`st.rcc-f0`, `st.flash-f0`).
+#
+# * **Boot.** The core fetches its vectors at zero through SYSCFG's alias,
+#   which follows CFGR1.MEM_MODE: 00 and 10 main flash, 01 system memory,
+#   11 SRAM. It resets to main flash. The system memory (ST's ROM
+#   bootloader) is not modelled, and neither are BOOT0, nBOOT1 and the
+#   F04x's BOOT_SEL/empty-check boot decision.
+# * **Clocks.** Out of reset SYSCLK is HSI, 8 MHz; `st.rcc-f0` re-rates the
+#   tree as the firmware moves SW, HPRE and PPRE. The reference is HSI48.
+#   USART1 times its frames from BRR on PCLK, which is what a Smartcard
+#   line needs; USART2, the console, takes one tick a character.
+# * **`system-reset`.** With it a reset cause (SYSRESETREQ, the IWDG)
+#   resets the whole machine, as it resets the whole chip. A board that
+#   carries this chip beside another leaves it false, or one chip's watchdog
+#   would reset the other: the cause then resets this core, and its
+#   peripherals keep their state.
+# * **No TRNG.** The F042 has no random number generator.
+# * **Not placed:** ADC, DAC, comparators, TSC, CEC, CAN, RTC, WWDG, TIM1,
+#   I2C1, the ST bootloader in system memory, the option-byte area. Their
+#   addresses are unmapped and an access to one faults.
+#
+# This file is a fragment: a `template` and no `machine`. Arguments:
+#
+#   firmware (default "firmware"): the media slot the flash image comes from
+#   console (default "console"): USART2's character port
+#   usart1-link (default "iso7816"): the uart link USART1 is on, end "a"
+#   usb-bus (default "usb"): the named USB bus the USB device plugs into
+#   spi1-bus (default "spi1"): the named SPI bus SPI1 drives
+#   spi1-link (default "transactional"): SPI1 on spi1-bus (transactional) or on its sck/mosi/nss pins (wired)
+#   seed (default 1): what the 96-bit UID is drawn from
+#   system-reset (default false): a reset cause resets the whole machine (true) or the core alone
+
+template stm32f042(firmware = "firmware", console = "console", usart1-link = "iso7816", usb-bus = "usb", spi1-bus = "spi1", spi1-link = "transactional", seed = 1, system-reset = false) {
+  osc hsi48 = 48000000 Hz
+  osc lsi   = 40000 Hz
+  # One tick of USART2's domain is one character time: 115200 baud, 10
+  # bits a character. The baud rate the firmware programs is not modelled.
+  osc uartclk = 11520 Hz
+
+  object sysclk "clock" { clock = hsi48 / 6 }
+  object hclk   "clock" { clock = sysclk }
+  object pclk   "clock" { clock = hclk }
+  object timclk "clock" { clock = pclk }
+
+  space mem { width = 32 }
+
+  # Cortex-M0 r0p0: no VTOR (the vector table moves by remapping SRAM to 0),
+  # no MPU, 2 priority bits (`__NVIC_PRIO_BITS`).
+  object cpu "cpu.arm.v7m" {
+    clock           = hclk
+    space           = mem
+    part            = "cortex-m0"
+    priority-bits   = 2
+    systick-ref-div = 8
+  }
+
+  object flash "st.flash-f0" { clock = hclk, size = 32K, image = firmware }
+  object sram  "ram"         { size = 6K }
+
+  object rcc "st.rcc-f0" {
+    clock  = hsi48
+    sysclk = sysclk, hclk = hclk, pclk = pclk, timclk = timclk
+    system-reset = system-reset
+  }
+  # PWR_CR/PWR_CSR with no VOS (RM0091 §5.4): the F2's register file.
+  object pwr "st.pwr" { clock = hsi48, variant = "f2" }
+
+  # MEM_MODE 01, system memory, is 0: nothing is mapped there (see above).
+  object syscfg "st.syscfg" {
+    variant      = "f4"
+    ports        = 6
+    space        = mem
+    boot-size    = 32K
+    boot-sources = [ 0x08000000, 0, 0x08000000, 0x20000000 ]
+  }
+  # EXTI: lines 0-15 from the pins through SYSCFG, the rest internal.
+  # IMR resets to 0x0F94_0000 on an F04x (the internal lines' masks open).
+  object exti "st.exti" { lines = 32, imr-reset = 0x0f940000 }
+
+  # The factory signature (RM0091 §33): the 96-bit UID at 0x1FFFF7AC and
+  # FLASH_SIZE at 0x1FFFF7CC, in a block from 0x1FFFF780.
+  object devinfo "st.devinfo" {
+    size = 0x50, flash-kb = 32, seed = seed
+    uid-offset = 0x2c, flash-size-offset = 0x4c
+  }
+  # DBGMCU_IDCODE: DEV_ID 0x445 for an STM32F04x (RM0091 §32.9.1).
+  object dbgmcu "st.dbgmcu" { variant = "f4", dev-id = 0x445, rev-id = 0x1000 }
+
+  # GPIO reset values RM0091 §8.4: port A's SWD pins PA13/PA14 in
+  # alternate function with their pulls; every other pin an input.
+  object gpioa "st.gpio" { variant = "wb", moder-reset = 0x28000000, ospeedr-reset = 0x0c000000, pupdr-reset = 0x24000000 }
+  object gpiob "st.gpio" { variant = "wb", moder-reset = 0x00000000 }
+  object gpioc "st.gpio" { variant = "wb", moder-reset = 0x00000000 }
+  object gpiof "st.gpio" { variant = "wb", moder-reset = 0x00000000 }
+
+  # USART1 on a uart link: the Smartcard line to a secure element, timed
+  # from BRR on PCLK. USART2 is the console.
+  object usart1 "st.usart" {
+    clock = pclk, variant = "f7", timing = "brr"
+    link = usart1-link, side = "a", smartcard-echo = true
+  }
+  object usart2 "st.usart" { clock = uartclk, variant = "f7", port = console }
+
+  object spi1 "stm32.spi" { clock = pclk, variant = "f7", link = spi1-link, bus = spi1-bus }
+
+  object tim2  "st.tim" { clock = timclk, variant = "general", channels = 4, width = 32 }
+  object tim3  "st.tim" { clock = timclk, variant = "general", channels = 4 }
+  object tim14 "st.tim" { clock = timclk, variant = "general", channels = 1 }
+  object tim16 "st.tim" { clock = timclk, variant = "advanced", channels = 1 }
+  object tim17 "st.tim" { clock = timclk, variant = "advanced", channels = 1 }
+
+  object iwdg "st.iwdg" { clock = lsi, window = true }
+  object crc  "st.crc"  { variant = "v2" }
+  object dma1 "st.dma"  { clock = hclk, space = mem, variant = "channel" }
+  object usb  "st.usbfs" { clock = hsi48, bus = usb-bus }
+  object crs  "st.crs"  { variant = "l4" }
+
+  # -------------------------------------------------------------------
+  # The map (stm32f042x6.h)
+  # -------------------------------------------------------------------
+  map mem 0x00000000 size 32K    = syscfg.boot
+  map mem 0x08000000 size 32K    = flash.array
+  map mem 0x1ffff780 size 0x50   = devinfo
+  map mem 0x20000000 size 6K     = sram
+
+  map mem 0x40000000 size 0x54   = tim2
+  map mem 0x40000400 size 0x54   = tim3
+  map mem 0x40002000 size 0x54   = tim14
+  map mem 0x40003000 size 0x14   = iwdg
+  map mem 0x40004400 size 0x2c   = usart2
+  map mem 0x40005c00 size 0x60   = usb.regs
+  map mem 0x40006000 size 0x400  = usb.pma
+  map mem 0x40006c00 size 0x10   = crs
+  map mem 0x40007000 size 0x08   = pwr
+  map mem 0x40010000 size 0x24   = syscfg
+  map mem 0x40010400 size 0x18   = exti
+  map mem 0x40013000 size 0x24   = spi1
+  map mem 0x40013800 size 0x2c   = usart1
+  map mem 0x40014400 size 0x54   = tim16
+  map mem 0x40014800 size 0x54   = tim17
+  map mem 0x40015800 size 0x10   = dbgmcu
+  map mem 0x40020000 size 0x90   = dma1
+  map mem 0x40021000 size 0x38   = rcc
+  map mem 0x40022000 size 0x24   = flash.regs
+  map mem 0x40023000 size 0x18   = crc
+  map mem 0x48000000 size 0x2c   = gpioa
+  map mem 0x48000400 size 0x2c   = gpiob
+  map mem 0x48000800 size 0x2c   = gpioc
+  map mem 0x48001400 size 0x2c   = gpiof
+
+  # -------------------------------------------------------------------
+  # Interrupts: `IRQn_Type` in stm32f042x6.h
+  # -------------------------------------------------------------------
+  wire crs.irq      -> cpu.irq4    # RCC_CRS
+  wire exti.irq0    -> cpu.irq5    # EXTI0_1
+  wire exti.irq1    -> cpu.irq5
+  wire exti.irq2    -> cpu.irq6    # EXTI2_3
+  wire exti.irq3    -> cpu.irq6
+  for n in 4..16 {
+    wire exti.irq${n} -> cpu.irq7  # EXTI4_15
+  }
+  wire dma1.irq1    -> cpu.irq9    # DMA1_Channel1
+  wire dma1.irq2    -> cpu.irq10   # DMA1_Channel2_3
+  wire dma1.irq3    -> cpu.irq10
+  wire dma1.irq4    -> cpu.irq11   # DMA1_Channel4_5
+  wire dma1.irq5    -> cpu.irq11
+  wire tim2.irq     -> cpu.irq15   # TIM2
+  wire tim3.irq     -> cpu.irq16   # TIM3
+  wire tim14.irq    -> cpu.irq19   # TIM14
+  wire tim16.irq    -> cpu.irq21   # TIM16
+  wire tim16.irq-up -> cpu.irq21
+  wire tim16.irq-cc -> cpu.irq21
+  wire tim17.irq    -> cpu.irq22   # TIM17
+  wire tim17.irq-up -> cpu.irq22
+  wire tim17.irq-cc -> cpu.irq22
+  wire spi1.irq     -> cpu.irq25   # SPI1
+  wire usart1.irq   -> cpu.irq27   # USART1
+  wire usart2.irq   -> cpu.irq28   # USART2
+  wire usb.irq      -> cpu.irq31   # USB
+
+  # Every pin into SYSCFG's EXTI mux.
+  for n in 0..16 { wire gpioa.p${n} -> syscfg.pa${n} }
+  for n in 0..16 { wire gpiob.p${n} -> syscfg.pb${n} }
+  for n in 0..16 { wire gpioc.p${n} -> syscfg.pc${n} }
+  for n in 0..16 { wire gpiof.p${n} -> syscfg.pf${n} }
+  for n in 0..16 { wire syscfg.exti${n} -> exti.line${n} }
+
+  # -------------------------------------------------------------------
+  # Clock enables and resets: RCC_AHBENR / APB1ENR / APB2ENR bit positions
+  # -------------------------------------------------------------------
+  wire rcc.ahben0   -> dma1.enable
+  wire rcc.ahben6   -> crc.enable
+  wire rcc.ahben17  -> gpioa.enable
+  wire rcc.ahbrst17 -> gpioa.reset
+  wire rcc.ahben18  -> gpiob.enable
+  wire rcc.ahbrst18 -> gpiob.reset
+  wire rcc.ahben19  -> gpioc.enable
+  wire rcc.ahbrst19 -> gpioc.reset
+  wire rcc.ahben22  -> gpiof.enable
+  wire rcc.ahbrst22 -> gpiof.reset
+  wire rcc.apb1en0  -> tim2.enable
+  wire rcc.apb1rst0 -> tim2.reset
+  wire rcc.apb1en1  -> tim3.enable
+  wire rcc.apb1rst1 -> tim3.reset
+  wire rcc.apb1en8  -> tim14.enable
+  wire rcc.apb1rst8 -> tim14.reset
+  wire rcc.apb1en17 -> usart2.enable
+  wire rcc.apb1rst17 -> usart2.reset
+  wire rcc.apb1en23 -> usb.enable
+  wire rcc.apb1rst23 -> usb.reset
+  wire rcc.apb1en27 -> crs.enable
+  wire rcc.apb1rst27 -> crs.reset
+  wire rcc.apb1en28 -> pwr.enable
+  wire rcc.apb1rst28 -> pwr.reset
+  wire rcc.apb2en0  -> syscfg.enable
+  wire rcc.apb2rst0 -> syscfg.reset
+  wire rcc.apb2en12 -> spi1.enable
+  wire rcc.apb2rst12 -> spi1.reset
+  wire rcc.apb2en14 -> usart1.enable
+  wire rcc.apb2rst14 -> usart1.reset
+  wire rcc.apb2en17 -> tim16.enable
+  wire rcc.apb2rst17 -> tim16.reset
+  wire rcc.apb2en18 -> tim17.enable
+  wire rcc.apb2rst18 -> tim17.reset
+
+  # Resets. Each source latches its cause in RCC_CSR; they also meet at a
+  # wire.or into the core, which is the whole reset on a board that leaves
+  # `system-reset` false (see the header).
+  object sysreset "wire.or" { inputs = 2 }
+  wire cpu.sysresetreq -> rcc.sftrst
+  wire cpu.sysresetreq -> sysreset.in0
+  wire iwdg.reset      -> rcc.iwdgrst
+  wire iwdg.reset      -> sysreset.in1
+  wire sysreset.out    -> cpu.reset
+  wire dbgmcu.iwdg     -> iwdg.freeze
+}

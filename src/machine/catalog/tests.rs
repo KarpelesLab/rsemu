@@ -991,6 +991,15 @@ fn fixture(machine: &str, slot: &str) -> &'static [u8] {
             0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
             0xfe, 0xe7, // b .
         ],
+        // An F042 boots through the alias at zero as well, with its stack
+        // at the top of its 6 KiB of SRAM. `tests/stm32f042_board.rs` has
+        // the programs that do something.
+        #[cfg(feature = "machine-stm32f042")]
+        ("stm32f042", "firmware") => &[
+            0x00, 0x18, 0x00, 0x20, // SP = 0x20001800
+            0x09, 0x00, 0x00, 0x08, // PC = 0x08000008 | 1
+            0xfe, 0xe7, // b .
+        ],
         // An L496 the same way, its stack at the top of SRAM1's 256 KiB.
         // `tests/stm32l496_board.rs` has the programs that do something.
         #[cfg(feature = "machine-stm32l496")]

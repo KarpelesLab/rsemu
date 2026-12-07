@@ -1,0 +1,20 @@
+# stm32f042 — an STMicroelectronics STM32F042K6 on its own.
+#
+#   rsemu run stm32f042 --media firmware=app.bin
+#
+# A Cortex-M0 at up to 48 MHz with 32 KiB of flash and 6 KiB of SRAM, a
+# crystal-less USB full-speed device, two USARTs and SPI1: the chip in
+# machines/stm32f042-chip.machine as a board of its own. USART2 is the
+# console; USART1 is end `a` of the uart link `iso7816`, the Smartcard line
+# a host or a secure element (st31h320-chip.machine) takes the other end of.
+# With the chip alone, a reset cause resets the whole board.
+
+include "stm32f042-chip.machine"
+
+machine "stm32f042" {
+  param firmware = "firmware"   # the media slot the flash image comes from
+  param console = "console"     # USART2's character port
+  param seed = 1                # what the 96-bit UID is drawn from
+
+  instance mcu = stm32f042(firmware = firmware, console = console, seed = seed, system-reset = true)
+}

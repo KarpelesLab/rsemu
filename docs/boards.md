@@ -508,6 +508,16 @@ to it through an `i2c.bridge` and both drive one ST7789 over shared SPI
 lines.
 `docs/platforms/stm32c0.md` has the account. `rsemu run stm32c011 --media firmware=app.bin`.
 
+`stm32f042` is an **STM32F042K6**, a Cortex-M0 at up to 48 MHz with 32 KiB
+of flash, 6 KiB of SRAM and a crystal-less USB full-speed device: the
+Ledger Nano S's MCU. Its RCC and flash interface are the F0's own classes
+(`st.rcc-f0`, `st.flash-f0`); the rest are `st.*` classes in the variant
+whose register file is the F0's. USART2 is the console and USART1 is end
+`a` of the uart link `iso7816`, the Smartcard line an ST31H320 takes the
+other end of. The chip also ships as a `template`
+(`machines/stm32f042-chip.machine`) for a board that pairs the two.
+`docs/platforms/stm32f0.md` has the account. `rsemu run stm32f042 --media firmware=app.bin`.
+
 `st31h320` is a secure microcontroller rather than a general-purpose one: an
 **ST31H320**, an Arm SecurCore SC000 at about 27.5 MHz with 320 KiB of flash,
 10 KiB of RAM, AES, DES and a big-number coprocessor, whose only data line

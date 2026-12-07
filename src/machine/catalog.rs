@@ -850,6 +850,19 @@ pub static ST31H320: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/st31h320.machine"),
 };
 
+/// An STM32F042K6: a Cortex-M0 with 32 KiB of flash and 6 KiB of SRAM, a
+/// crystal-less USB FS device, USART2 as the console and USART1 on the uart
+/// link `iso7816`. The chip ships as the `stm32f042-chip` template too, for a
+/// board that pairs it with a secure element.
+#[cfg(feature = "machine-stm32f042")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32f042")))]
+pub static STM32F042: CatalogEntry = CatalogEntry {
+    name: "stm32f042",
+    summary: "STM32F042K6: Cortex-M0 at 48 MHz, 32 KiB flash, 6 KiB SRAM, USB FS, USART2 console",
+    media: &["firmware"],
+    source: include_str!("../../machines/stm32f042.machine"),
+};
+
 /// An STM32F205RE: the F4's predecessor, a Cortex-M3 with no FPU that boots on
 /// the 16 MHz HSI through the alias at zero, with USART2 as the console, USB
 /// OTG FS as a device and SPI1 free for an OLED. The `firmware` slot takes the
@@ -1457,6 +1470,11 @@ pub fn templates() -> Vec<(&'static str, &'static str)> {
         "st31h320-chip",
         include_str!("../../machines/st31h320-chip.machine"),
     ));
+    #[cfg(feature = "machine-stm32f042")]
+    out.push((
+        "stm32f042-chip",
+        include_str!("../../machines/stm32f042-chip.machine"),
+    ));
     out
 }
 
@@ -1585,6 +1603,8 @@ pub fn machines() -> Vec<&'static CatalogEntry> {
     out.push(&STM32C011);
     #[cfg(feature = "machine-st31h320")]
     out.push(&ST31H320);
+    #[cfg(feature = "machine-stm32f042")]
+    out.push(&STM32F042);
     #[cfg(feature = "machine-stm32f205")]
     out.push(&STM32F205);
     #[cfg(feature = "machine-stm32l496")]
