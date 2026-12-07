@@ -81,6 +81,10 @@
 # firmware's `A1h`, `C0h` and offset 96 (and, for the upside-down
 # orientation, `A0h`, `C8h` and offset 32) assume. The firmware also reads a
 # screen-type byte for the newer SSD1312 glass; erased flash says SH1107.
+# `solomon.ssd1306` has an `ssd1312` variant for that glass, but it is not a
+# `param` here: a param sets a property's value and cannot drop one, and
+# `com-base`/`seg-flip` describe only an SH1107 — so a Nova is its own
+# `object oled` (and its own flash screen-type byte), not a switch on this one.
 # `--screenshot` and `--window` show it.
 #
 # Not here: the USB-C port's host side beyond `usb-bus`, and the BitBox02

@@ -1180,8 +1180,8 @@ dev-usb-xhci-pci = ["dev-usb-xhci", "bus-pci"]
 # so a firmware that dims the panel produces a dimmer picture. Needs `bus-spi`.
 dev-st7272a = ["bus-spi"]
 
-# The Solomon Systech SSD1306/SSD1309 and the Sino Wealth SH1106 and SH1107
-# (src/dev/solomon): the 128x64 monochrome OLED on more hobby boards than any
+# The Solomon Systech SSD1306/SSD1309/SSD1312 and the Sino Wealth SH1106 and
+# SH1107 (src/dev/solomon): the 128x64 monochrome OLED on more hobby boards than any
 # other display. Unlike `dev-st7272a` this part **owns its own framebuffer** --
 # the picture is in the controller's GDDRAM and the guest sends it a byte at a
 # time over a serial bus, so nothing dirties a guest page and the pixels are
@@ -1195,7 +1195,9 @@ dev-st7272a = ["bus-spi"]
 # remap, COM scan direction, multiplex ratio, display start line and offset --
 # and the SH1106's 132-column RAM with the two-column visible offset, which is
 # the single most misimplemented thing about this family -- and the SH1107's
-# 128x128 RAM, whose columns drive the commons and pages the segments.
+# 128x128 RAM, whose columns drive the commons and pages the segments; the
+# SSD1309's seven-byte scroll setups, content scroll and command lock; and the
+# SSD1312's COM-page and SEG-page addressing modes.
 #
 # **Both transports**, which is why it needs both bus features: 4-wire SPI with
 # D/C as an ordinary wire, 3-wire SPI where D/C is the first of nine bits, and

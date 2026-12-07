@@ -23,6 +23,13 @@
 //!   splitting it into its own file would duplicate nine hundred lines to
 //!   express a column offset.
 //!
+//! * Solomon Systech **SSD1312** Advance Information, Rev 1.0 (January 2019),
+//!   cited as "SSD1312 §n" from its Appendix III command descriptions, and
+//!   "SSD1312 Table 1-1" for its command table — see "The SSD1312" below.
+//!   Its init and frame sequence as the BitBox02 Nova sends it is from the
+//!   issue that asked for it (#202), which quotes BitBox02 firmware
+//!   `src/ui/oled/ssd1312.c` (Apache-2.0); no code was taken from it.
+//!
 //! * Sino Wealth **SH1107** datasheet V2.1, cited as "SH1107 §n" by the
 //!   numbered command of its Command Descriptions. It is the SH1106's command
 //!   set on a **128 × 128** RAM with the axes turned — see "The SH1107" below.
@@ -85,6 +92,32 @@
 //! * The reset clock is `70h` and the reset VCOMH level `34h` (Table 9-5); the
 //!   scroll interval table differs too (`100b` = 2 frames … `111b` = 1), which
 //!   matters only to a model that animates, and this one does not.
+//!
+//! # The SSD1312
+//!
+//! The same 128 × 64 GDDRAM in eight pages and the same display path —
+//! `40h` start line, `D3h` offset, `A0h`/`A1h`, `C0h`/`C8h` (SSD1312 §6.7,
+//! Tables 2-1/2-2) — so a stream of page-mode frames draws exactly what it
+//! would on an SSD1306. Its command table (Table 1-1) differs in:
+//!
+//! * **`20h`** takes `A[3]` and `A[1:0]`: `02h` page mode (reset), `01h`
+//!   *COM-page H-mode*, which is the SSD1306's vertical mode (page first,
+//!   then the "row" — a RAM column), and `09h` *SEG-page H-mode*, which has
+//!   no SSD1306 counterpart: a byte is eight segments of one common line,
+//!   the pointer walks 64 commons then steps to the next of sixteen
+//!   SEG-pages (§2.1.3, Figures 2-4/2-6). `00h`, the SSD1306's horizontal
+//!   mode, is "invalid" and ignored.
+//! * **`21h`/`22h`** are a "line" range of seven bits and a page range of
+//!   four, read as rows 0-127 / pages 0-7 in COM-page mode and as commons
+//!   0-63 / SEG-pages 0-15 in SEG-page mode; their resets (127/7 or 63/15)
+//!   are per mode, so one register pair holds 127/15 and each mode clamps.
+//! * **`10h`-`17h`** carry three column bits; `18h`-`1Fh` are not listed.
+//! * **`ADh`** selects internal or external IREF and **`FDh`** locks the
+//!   interface, one byte each; **`8Dh`** is still the charge pump.
+//! * **No scroll commands**: `26h`-`2Fh` and `A3h` are unlisted.
+//! * `D9h` counts in pairs of DCLK and `DAh` configures *SEG* pins rather
+//!   than COM pins (§2.1.18, §2.1.19); both are recorded and inert, like
+//!   the SSD1306's. The resets differ (`8Dh` `12h`, `DAh` `10h`).
 //!
 //! # GDDRAM, and the one thing everyone gets wrong
 //!
@@ -307,6 +340,11 @@ pub enum Variant {
     /// vertical addressing, and its columns on the common lines — the module
     /// docs' "The SH1107".
     Sh1107,
+    /// Solomon Systech SSD1312: the SSD1306's 128 × 64 GDDRAM and page mode,
+    /// with its own addressing modes (`20h` `01h`/`09h`), no scroll commands,
+    /// an IREF select (`ADh`) and a command lock (`FDh`) — the module docs'
+    /// "The SSD1312".
+    Ssd1312,
 }
 
 impl Variant {
@@ -318,6 +356,7 @@ impl Variant {
             "ssd1309" => Some(Variant::Ssd1309),
             "sh1106" => Some(Variant::Sh1106),
             "sh1107" => Some(Variant::Sh1107),
+            "ssd1312" => Some(Variant::Ssd1312),
             _ => None,
         }
     }
@@ -330,11 +369,13 @@ impl Variant {
             Variant::Ssd1309 => "ssd1309",
             Variant::Sh1106 => "sh1106",
             Variant::Sh1107 => "sh1107",
+            Variant::Ssd1312 => "ssd1312",
         }
     }
 
     /// Every spelling, for the validator.
-    pub const NAMES: &'static [&'static str] = &["ssd1306", "ssd1309", "sh1106", "sh1107"];
+    pub const NAMES: &'static [&'static str] =
+        &["ssd1306", "ssd1309", "sh1106", "sh1107", "ssd1312"];
 
     /// How many columns of GDDRAM the part holds.
     #[must_use]
@@ -359,13 +400,30 @@ impl Variant {
         }
     }
 
-    /// Whether the part has `20h`/`21h`/`22h` and the scroll commands.
+    /// Whether the part has the Solomon `20h`/`21h`/`22h`, each with
+    /// parameters.
     ///
     /// The SH1106's command table has none of them: it is page addressed, full
-    /// stop.
+    /// stop. The SH1107 spells `20h`/`21h` as single bytes.
     #[must_use]
     pub const fn has_addressing_modes(self) -> bool {
         !matches!(self, Variant::Sh1106 | Variant::Sh1107)
+    }
+
+    /// Whether the part has the scroll commands, `26h`-`2Fh` and `A3h`.
+    ///
+    /// The SSD1306 and SSD1309 only: the SSD1312's command table (its
+    /// Appendix III, Table 1-1) lists none of them.
+    #[must_use]
+    pub const fn has_scroll(self) -> bool {
+        matches!(self, Variant::Ssd1306 | Variant::Ssd1309)
+    }
+
+    /// Whether the part has `FDh`, the command lock (SSD1309 §10.22, SSD1312
+    /// Table 1-1).
+    #[must_use]
+    pub const fn has_command_lock(self) -> bool {
+        matches!(self, Variant::Ssd1309 | Variant::Ssd1312)
     }
 
     /// How many eight-bit pages of RAM the part holds: sixteen on an SH1107
@@ -400,6 +458,16 @@ impl Variant {
                 regs.clock = SSD1309_RESET_CLOCK;
                 regs.vcomh = SSD1309_RESET_VCOMH;
             }
+            Variant::Ssd1312 => {
+                // SSD1312 Table 1-1's resets. `22h`'s page end is 7 in
+                // COM-page mode and 15 in SEG-page mode; one register holds
+                // 15 and each mode clamps it to its own RAM (module docs).
+                regs.page_range = (0, 15);
+                regs.multiplex = (height - 1) as u8;
+                regs.charge_pump = 0x12;
+                regs.com_pins = 0x10;
+                regs.dc_dc = 0x40;
+            }
             _ => {
                 regs.page_range = (0, (height / PAGE_ROWS) as u8 - 1);
                 regs.multiplex = (height - 1) as u8;
@@ -415,6 +483,7 @@ impl Variant {
 
 /// How the address pointer advances after a data byte (§10.1.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum AddrMode {
     /// `20h 00`: column first, then page.
     Horizontal,
@@ -424,9 +493,26 @@ pub enum AddrMode {
     /// (RESET)").
     #[default]
     Page,
+    /// SSD1312 `20h 09h`, SEG-page H-mode: a data byte is eight *segments* of
+    /// one common line, and the pointer runs along the commons (SSD1312
+    /// §2.1.3, Figure 2-4) — the module docs' "The SSD1312".
+    SegPage,
 }
 
 impl AddrMode {
+    /// The SSD1312's `20h` encoding (SSD1312 Table 1-1, `A[3]` and
+    /// `A[1:0]`): `01h` COM-page H-mode, which is the SSD1306's vertical
+    /// mode under another name; `02h` page mode; `09h` SEG-page H-mode.
+    /// Anything else is "invalid" and `None`.
+    const fn from_ssd1312_bits(bits: u8) -> Option<AddrMode> {
+        match bits & 0x0b {
+            0x01 => Some(AddrMode::Vertical),
+            0x02 => Some(AddrMode::Page),
+            0x09 => Some(AddrMode::SegPage),
+            _ => None,
+        }
+    }
+
     /// The two-bit encoding `20h` takes.
     const fn from_bits(bits: u8) -> AddrMode {
         match bits & 0b11 {
@@ -444,6 +530,7 @@ impl AddrMode {
             AddrMode::Horizontal => 0,
             AddrMode::Vertical => 1,
             AddrMode::Page => 2,
+            AddrMode::SegPage => 3,
         }
     }
 
@@ -453,6 +540,7 @@ impl AddrMode {
         match code {
             0 => AddrMode::Horizontal,
             1 => AddrMode::Vertical,
+            3 => AddrMode::SegPage,
             _ => AddrMode::Page,
         }
     }
@@ -624,7 +712,8 @@ pub struct Registers {
     pub com_pins: u8,
     /// `DBh`: VCOMH deselect level. Recorded; inert.
     pub vcomh: u8,
-    /// `ADh` on the SH1106: DC-DC control. Recorded; inert.
+    /// `ADh`: the SH1106's and SH1107's DC-DC control, or the SSD1312's IREF
+    /// select. Recorded; inert.
     pub dc_dc: u8,
     /// `2Fh`/`2Eh`: whether scrolling is armed. Recorded; nothing moves — see
     /// the module docs.
@@ -822,7 +911,8 @@ impl Ssd1306 {
     ///
     /// Properties:
     ///
-    /// * `variant` — `ssd1306` (the default), `ssd1309`, `sh1106` or `sh1107`.
+    /// * `variant` — `ssd1306` (the default), `ssd1309`, `sh1106`, `sh1107` or
+    ///   `ssd1312`.
     /// * `width`, `height` — the visible glass. 128 × 64 by default; the other
     ///   common module is 128 × 32, which also wants `multiplex` set by its
     ///   firmware.
@@ -1129,6 +1219,10 @@ impl Shared {
 
     /// A data byte: into GDDRAM at the pointer, then advance it (§8.7, §10.1.3).
     fn write_ram(&self, state: &mut State, byte: u8) {
+        if state.regs.mode == AddrMode::SegPage {
+            self.write_seg_page(state, byte);
+            return;
+        }
         let columns = self.ram_columns;
         let at = state.regs.page as usize * columns as usize + state.regs.column as usize;
         if let Some(slot) = state.ram.get_mut(at) {
@@ -1162,6 +1256,8 @@ impl Shared {
                     regs.column += 1;
                 }
             }
+            // Reached only on an SSD1312, and dispatched above.
+            AddrMode::SegPage => {}
             AddrMode::Vertical if self.variant == Variant::Sh1107 => {
                 // SH1107 §3: "If the page address reaches the page end
                 // address, the page address is reset to page start address
@@ -1173,7 +1269,10 @@ impl Shared {
                 };
             }
             AddrMode::Vertical => {
-                if regs.page >= regs.page_range.1 {
+                // The SSD1312 keeps one page end for both of its modes and
+                // this one has eight pages (`reset_registers`).
+                let last_page = regs.page_range.1.min(self.variant.ram_pages() as u8 - 1);
+                if regs.page >= last_page {
                     regs.page = regs.page_range.0;
                     regs.column = if regs.column >= regs.column_range.1 {
                         regs.column_range.0
@@ -1184,6 +1283,44 @@ impl Shared {
                     regs.page += 1;
                 }
             }
+        }
+    }
+
+    /// A data byte in the SSD1312's SEG-page H-mode (SSD1312 §2.1.3, Figure
+    /// 2-4): `regs.page` is a SEG-page of eight segments (0..=15), and
+    /// `regs.column` a common line (0..=63). The byte's `D0` is the first of
+    /// the eight segments, so it is the transpose of a page-mode byte: bit
+    /// `i` lands in RAM column `8·page + i`, at the row `column` names.
+    ///
+    /// The pointer runs along the commons to the `21h` end, then on to the
+    /// next SEG-page, wrapping both at the `22h` end (Figure 2-6). The ends
+    /// are clamped to this mode's 63 and 15, which is what lets one pair of
+    /// registers hold both modes' reset values.
+    fn write_seg_page(&self, state: &mut State, byte: u8) {
+        let columns = self.ram_columns as usize;
+        let regs = state.regs;
+        let row = usize::from(regs.column.min(63));
+        let base = (row / PAGE_ROWS as usize) * columns + usize::from(regs.page.min(15)) * 8;
+        let bit = row % PAGE_ROWS as usize;
+        for i in 0..8 {
+            if let Some(slot) = state.ram.get_mut(base + i) {
+                *slot = (*slot & !(1 << bit)) | (((byte >> i) & 1) << bit);
+            }
+        }
+        state.generation = state.generation.wrapping_add(1);
+
+        let regs = &mut state.regs;
+        let last_column = regs.column_range.1.min(63);
+        let last_page = regs.page_range.1.min(15);
+        if regs.column >= last_column {
+            regs.column = regs.column_range.0.min(63);
+            regs.page = if regs.page >= last_page {
+                regs.page_range.0.min(15)
+            } else {
+                regs.page + 1
+            };
+        } else {
+            regs.column += 1;
         }
     }
 
@@ -1259,19 +1396,23 @@ impl Shared {
                 _ => {}
             }
         }
+        let scroll = self.variant.has_scroll();
         match cmd {
             0x81 | 0x8d | 0xa8 | 0xd3 | 0xd5 | 0xd9 | 0xda | 0xdb => 1,
-            // SH1106 `ADh`, DC-DC control mode set: one parameter. The Solomon
-            // parts have no `ADh` and treat it as unlisted.
-            0xad if !solomon => 1,
+            // SH1106 `ADh`, DC-DC control mode set, and SSD1312 `ADh`, IREF
+            // select (SSD1312 §2.1.12): one parameter. The SSD1306 and SSD1309
+            // have no `ADh` and treat it as unlisted.
+            0xad if matches!(self.variant, Variant::Sh1106 | Variant::Ssd1312) => 1,
+            // SSD1312 Table 1-1: the command lock, as on the SSD1309.
+            0xfd if self.variant == Variant::Ssd1312 => 1,
             0x20 if solomon => 1,
             0x21 | 0x22 if solomon => 2,
-            0xa3 if solomon => 2,
+            0xa3 if scroll => 2,
             // §10.2.1/§10.2.2: `26h`/`27h` take A..F, six bytes, three of them
             // dummies. Getting this wrong is the classic desynchronisation.
-            0x26 | 0x27 if solomon => 6,
+            0x26 | 0x27 if scroll => 6,
             // §10.2.4: `29h`/`2Ah` take A..E, five bytes.
-            0x29 | 0x2a if solomon => 5,
+            0x29 | 0x2a if scroll => 5,
             _ => 0,
         }
     }
@@ -1301,10 +1442,39 @@ impl Shared {
                 state.regs.column = (state.regs.column & 0xf0) | (cmd & 0x0f);
                 visible = false;
             }
+            // SSD1312 Table 1-1: `10h`-`17h`, three high bits of a 128-column
+            // address. The rest of the row is not on its table.
+            0x18..=0x1f if self.variant == Variant::Ssd1312 => {
+                state.unlisted = state.unlisted.saturating_add(1);
+                visible = false;
+            }
             0x10..=0x1f => {
                 state.regs.column = (state.regs.column & 0x0f) | ((cmd & 0x0f) << 4);
                 if state.regs.column > last_column {
                     state.regs.column = last_column;
+                }
+                visible = false;
+            }
+            // SSD1312 §2.1.3: page, COM-page H or SEG-page H; any other
+            // setting is "invalid", and leaves the mode it found.
+            0x20 if self.variant == Variant::Ssd1312 => {
+                if let Some(mode) = AddrMode::from_ssd1312_bits(arg) {
+                    state.regs.mode = mode;
+                }
+                visible = false;
+            }
+            // SSD1312 §2.1.4/§2.1.5: seven bits of line and four of page,
+            // whichever mode they end up serving (see `write_seg_page`).
+            0x21 | 0x22 if self.variant == Variant::Ssd1312 => {
+                let mask = if cmd == 0x21 { 0x7f } else { 0x0f };
+                let lo = args.first().copied().unwrap_or(0) & mask;
+                let hi = args.get(1).copied().unwrap_or(mask) & mask;
+                if cmd == 0x21 {
+                    state.regs.column_range = (lo, hi);
+                    state.regs.column = lo;
+                } else {
+                    state.regs.page_range = (lo, hi);
+                    state.regs.page = lo;
                 }
                 visible = false;
             }
@@ -1331,7 +1501,7 @@ impl Shared {
             }
             // §10.2.1-§10.2.4 (SSD1309 §10.23/§10.24): scroll setup.
             // Recorded, inert — module docs.
-            0x26 | 0x27 | 0x29 | 0x2a if self.variant.has_addressing_modes() => {
+            0x26 | 0x27 | 0x29 | 0x2a if self.variant.has_scroll() => {
                 for (slot, byte) in state.regs.scroll.iter_mut().zip(args) {
                     *slot = *byte;
                 }
@@ -1341,11 +1511,11 @@ impl Shared {
             0x2c | 0x2d if self.variant == Variant::Ssd1309 => {
                 Shared::content_scroll(state, cmd == 0x2d, args);
             }
-            0x2e if self.variant.has_addressing_modes() => {
+            0x2e if self.variant.has_scroll() => {
                 state.regs.scrolling = false;
                 visible = false;
             }
-            0x2f if self.variant.has_addressing_modes() => {
+            0x2f if self.variant.has_scroll() => {
                 state.regs.scrolling = true;
                 visible = false;
             }
@@ -1369,7 +1539,7 @@ impl Shared {
             0xa6 => state.regs.inverse = false,
             0xa7 => state.regs.inverse = true,
             // §10.2.5: vertical scroll area. Recorded; inert.
-            0xa3 if self.variant.has_addressing_modes() => {
+            0xa3 if self.variant.has_scroll() => {
                 state.regs.scroll_area = (
                     args.first().copied().unwrap_or(0),
                     args.get(1).copied().unwrap_or(64),
@@ -1394,8 +1564,9 @@ impl Shared {
                 state.regs.charge_pump = arg;
                 visible = false;
             }
-            // SH1106 `ADh`: DC-DC control. Recorded; inert.
-            0xad if !self.variant.has_addressing_modes() => {
+            // SH1106 `ADh`: DC-DC control; SSD1312 `ADh`: IREF select.
+            // Recorded; inert.
+            0xad if matches!(self.variant, Variant::Sh1106 | Variant::Ssd1312) => {
                 state.regs.dc_dc = arg;
                 visible = false;
             }
@@ -1435,8 +1606,8 @@ impl Shared {
                 state.regs.gpio = arg & 0x03;
                 visible = false;
             }
-            // SSD1309 §10.22: command lock, `A[2]`.
-            0xfd if self.variant == Variant::Ssd1309 => {
+            // SSD1309 §10.22 and SSD1312 Table 1-1: command lock, `A[2]`.
+            0xfd if self.variant.has_command_lock() => {
                 state.regs.locked = arg & 0x04 != 0;
                 visible = false;
             }
@@ -2090,14 +2261,15 @@ impl Instance for Ssd1306 {}
 pub static SSD1306_CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "Solomon Systech SSD1306/SSD1309 and Sino Wealth SH1106 monochrome OLED: page-\
-              addressed GDDRAM, SPI and I2C transports",
+    summary: "Solomon Systech SSD1306/SSD1309/SSD1312 and Sino Wealth SH1106/SH1107 \
+              monochrome OLED: page-addressed GDDRAM, SPI and I2C transports",
     properties: &[
         PropertySpec {
             name: "variant",
             kind: ValueKind::Str,
             required: false,
-            summary: "ssd1306 (default), ssd1309, or sh1106 — 132 columns and a two-column offset",
+            summary: "ssd1306 (default), ssd1309, sh1106 (132 columns, a two-column offset), \
+                      sh1107 or ssd1312",
         },
         PropertySpec {
             name: "interface",

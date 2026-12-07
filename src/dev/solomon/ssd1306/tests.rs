@@ -1149,3 +1149,232 @@ fn a_v1_chunk_migrates_to_the_seven_byte_layout() {
     assert_eq!(other.registers(), dev.registers());
     assert_eq!(other.contents(), dev.contents());
 }
+
+// ---------------------------------------------------------------------------
+// The SSD1312
+// ---------------------------------------------------------------------------
+
+/// A 128×64 SSD1312 on 4-wire SPI, as the BitBox02 Nova wires it.
+fn ssd1312() -> Ssd1306 {
+    build(&[
+        ("variant", Value::from("ssd1312")),
+        ("interface", Value::from("spi4")),
+    ])
+}
+
+/// The BitBox02 Nova's initialisation, as issue #202 quotes it from the
+/// firmware's `ssd1312.c`, up to the frame.
+const SSD1312_INIT: &[u8] = &[
+    0x00, 0x10, 0xae, // column 0, display off
+    0x81, 0xff, // contrast
+    0x20, 0x02, // page addressing (SSD1312 §2.1.3)
+    0xa0, // segment remap off
+    0xc8, // COM scan remapped
+    0xa6, // normal
+    0xa8, 0x3f, // 64 MUX
+    0xd5, 0xf0, // clock
+    0xd9, 0x22, // pre-charge
+    0xdb, 0x35, // VCOMH
+    0xad, 0x40, // IREF select (SSD1312 §2.1.12)
+    0xa4, // follow RAM
+];
+
+/// Send `bytes` over the SPI face with `D/C̅` at `dc`, a byte per exchange.
+fn spi_send(dev: &Ssd1306, dc: Level, bytes: &[u8]) {
+    let slave = dev.spi_slave();
+    dev.set_dc(dc);
+    for byte in bytes {
+        exchange(&*slave, u32::from(*byte));
+    }
+}
+
+/// One frame the Nova's way: per page, `B0h+p`, `00h`, `10h`, 128 bytes.
+fn ssd1312_frame(dev: &Ssd1306, frame: &[u8]) {
+    for page in 0..8u8 {
+        spi_send(dev, Level::Low, &[0xb0 + page, 0x00, 0x10]);
+        let at = usize::from(page) * 128;
+        spi_send(dev, Level::High, &frame[at..at + 128]);
+    }
+}
+
+/// A frame no symmetry hides: each byte different by page and column.
+fn ssd1312_pattern() -> alloc::vec::Vec<u8> {
+    (0..1024usize)
+        .map(|i| ((i % 128) as u8).wrapping_mul(7) ^ ((i / 128) as u8).wrapping_mul(0x31))
+        .collect()
+}
+
+#[test]
+fn the_nova_init_and_a_page_frame_over_spi_land_in_the_framebuffer() {
+    let dev = ssd1312();
+    spi_send(&dev, Level::Low, SSD1312_INIT);
+    let frame = ssd1312_pattern();
+    ssd1312_frame(&dev, &frame);
+    spi_send(&dev, Level::Low, &[0xaf]);
+
+    assert_eq!(
+        dev.unlisted_commands(),
+        0,
+        "every byte of the init is listed"
+    );
+    let regs = dev.registers();
+    assert_eq!(regs.mode, AddrMode::Page);
+    assert_eq!(regs.dc_dc, 0x40);
+    assert_eq!(regs.contrast, 0xff);
+    assert!(regs.display_on);
+    assert_eq!(dev.contents(), frame, "GDDRAM is the frame, page by page");
+
+    // `A0h`: RAM column x on SEG x. `C8h`: the scan runs COM63 to COM0, so
+    // RAM row r is on the glass's row 63 - r (SSD1312 Table 2-2, (a)).
+    for y in 0..64u32 {
+        for x in 0..128u32 {
+            let r = 63 - y;
+            let byte = frame[(r as usize / 8) * 128 + x as usize];
+            assert_eq!(lit(&dev, x, y), (byte >> (r % 8)) & 1 != 0, "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn the_ssd1312_mirrors_a1_c0_against_a0_c8_half_round() {
+    // The Nova's two orientations: `A0h`+`C8h` and `A1h`+`C0h` are the
+    // same picture turned 180°.
+    let frame = ssd1312_pattern();
+    let draw = |remap: &[u8]| {
+        let dev = ssd1312();
+        spi_send(&dev, Level::Low, SSD1312_INIT);
+        spi_send(&dev, Level::Low, remap);
+        ssd1312_frame(&dev, &frame);
+        spi_send(&dev, Level::Low, &[0xaf]);
+        dev
+    };
+    let a = draw(&[0xa0, 0xc8]);
+    let b = draw(&[0xa1, 0xc0]);
+    assert_ne!(frame_hash(&a), frame_hash(&b));
+    for y in 0..64u32 {
+        for x in 0..128u32 {
+            assert_eq!(lit(&a, x, y), lit(&b, 127 - x, 63 - y), "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn the_ssd1312_com_page_mode_is_the_vertical_walk() {
+    // SSD1312 §2.1.5's example: pages 1..5, rows 2..97, COM-page H-mode.
+    let dev = ssd1312();
+    for byte in [0x20, 0x01, 0x21, 2, 97, 0x22, 1, 5] {
+        cmd(&dev, byte);
+    }
+    assert_eq!(dev.registers().mode, AddrMode::Vertical);
+    for i in 0..6u8 {
+        data(&dev, 0x10 + i);
+    }
+    // Five pages down row 2, then row 3 from page 1.
+    for page in 1..=5u32 {
+        assert_eq!(dev.gddram(page, 2), Some(0x10 + page as u8 - 1));
+    }
+    assert_eq!(dev.gddram(1, 3), Some(0x15));
+    // The reset page end is 15 for SEG-page mode's sake; this mode stops at
+    // page 7 all the same.
+    let dev = ssd1312();
+    for byte in [0x20, 0x01, 0x21, 0, 127] {
+        cmd(&dev, byte);
+    }
+    for i in 0..9u8 {
+        data(&dev, i + 1);
+    }
+    assert_eq!(dev.gddram(7, 0), Some(8));
+    assert_eq!(dev.gddram(0, 1), Some(9));
+}
+
+#[test]
+fn the_ssd1312_seg_page_mode_writes_eight_segments_of_one_common() {
+    let dev = ssd1312();
+    // SEG-page H-mode, commons 4..5, SEG-pages 2..3 (SSD1312 Figure 2-6).
+    for byte in [0x20, 0x09, 0x21, 4, 5, 0x22, 2, 3] {
+        cmd(&dev, byte);
+    }
+    assert_eq!(dev.registers().mode, AddrMode::SegPage);
+    // COM4, SEG16..23: D0 is SEG16.
+    data(&dev, 0b0000_0101);
+    // RAM row 4 is page 0 bit 4; segments 16 and 18 are RAM columns 16, 18.
+    assert_eq!(dev.gddram(0, 16), Some(1 << 4));
+    assert_eq!(dev.gddram(0, 17), Some(0));
+    assert_eq!(dev.gddram(0, 18), Some(1 << 4));
+    // Next is COM5, then the end of the line range steps to SEG-page 3 at
+    // COM4, and the end of both wraps to the start.
+    data(&dev, 0x01);
+    assert_eq!(dev.gddram(0, 16), Some((1 << 4) | (1 << 5)));
+    data(&dev, 0x80);
+    assert_eq!(dev.gddram(0, 31), Some(1 << 4));
+    data(&dev, 0x00);
+    assert_eq!(dev.registers().column, 4);
+    assert_eq!(dev.registers().page, 2);
+    // Writing a zero clears just its bit.
+    data(&dev, 0x00);
+    assert_eq!(dev.gddram(0, 16), Some(1 << 5));
+    assert_eq!(dev.gddram(0, 18), Some(0));
+    // And it is the same picture the display path reads.
+    cmd(&dev, 0xaf);
+    assert!(lit(&dev, 16, 5));
+    assert!(!lit(&dev, 16, 4));
+}
+
+#[test]
+fn the_ssd1312_command_table_differs_where_its_data_sheet_says() {
+    let dev = ssd1312();
+    // `20h 00h`, the SSD1306's horizontal mode, is invalid here and changes
+    // nothing.
+    cmd(&dev, 0x20);
+    cmd(&dev, 0x00);
+    assert_eq!(dev.registers().mode, AddrMode::Page);
+    assert_eq!(dev.unlisted_commands(), 0);
+    // No scroll commands: `26h` is one unlisted byte and what follows it is
+    // a command of its own.
+    cmd(&dev, 0x26);
+    cmd(&dev, 0x45);
+    assert_eq!(dev.unlisted_commands(), 1);
+    assert_eq!(dev.registers().start_line, 5);
+    cmd(&dev, 0x2f);
+    assert!(!dev.registers().scrolling);
+    assert_eq!(dev.unlisted_commands(), 2);
+    // Three column bits: `17h` is the top of the range, `18h` is unlisted.
+    cmd(&dev, 0x17);
+    cmd(&dev, 0x0f);
+    assert_eq!(dev.registers().column, 0x7f);
+    cmd(&dev, 0x18);
+    assert_eq!(dev.unlisted_commands(), 3);
+    assert_eq!(dev.registers().column, 0x7f);
+    // `8Dh` is still the pump, `ADh` the IREF select, `FDh` the lock.
+    for byte in [0x8d, 0x92, 0xad, 0x50] {
+        cmd(&dev, byte);
+    }
+    assert_eq!(dev.registers().charge_pump, 0x92);
+    assert_eq!(dev.registers().dc_dc, 0x50);
+    cmd(&dev, 0xfd);
+    cmd(&dev, 0x16);
+    cmd(&dev, 0xaf);
+    assert!(!dev.registers().display_on, "locked");
+    cmd(&dev, 0xfd);
+    cmd(&dev, 0x12);
+    cmd(&dev, 0xaf);
+    assert!(dev.registers().display_on);
+    assert_eq!(dev.unlisted_commands(), 3);
+}
+
+#[test]
+fn an_ssd1312_snapshot_round_trips_its_seg_page_mode() {
+    let dev = ssd1312();
+    for byte in [0x20, 0x09, 0x21, 0, 63] {
+        cmd(&dev, byte);
+    }
+    data(&dev, 0xa5);
+    let other = ssd1312();
+    restore(&other, &saved(&dev));
+    assert_eq!(other.registers(), dev.registers());
+    assert_eq!(other.registers().mode, AddrMode::SegPage);
+    data(&dev, 0x3c);
+    data(&other, 0x3c);
+    assert_eq!(other.contents(), dev.contents());
+    assert_eq!(saved(&other), saved(&dev));
+}
