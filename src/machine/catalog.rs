@@ -100,210 +100,75 @@ pub use crate::cpu::mips::machines::MIPS_MINI;
 #[cfg(feature = "machine-z80-mini")]
 #[cfg_attr(docsrs, doc(cfg(feature = "machine-z80-mini")))]
 pub use crate::cpu::z80::machines::Z80_MINI;
-
-/// The NTSC NES, when this build has a 6502 and a cartridge to put in it.
-#[cfg(feature = "machine-nes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-nes")))]
-pub static NES_NTSC: CatalogEntry = CatalogEntry {
-    name: "nes-ntsc",
-    summary: "Nintendo Entertainment System / Famicom, NTSC (RP2C02 at 60 Hz)",
-    media: &["cart"],
-    source: include_str!("../../machines/nes-ntsc.machine"),
-};
-
-/// The NTSC Super Nintendo / Super Famicom: a 5A22, the S-PPU, the audio
-/// unit and a cartridge. The `cart` slot takes the ROM image.
-#[cfg(feature = "machine-snes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-snes")))]
-pub static SNES_NTSC: CatalogEntry = CatalogEntry {
-    name: "snes-ntsc",
-    summary: "Super Nintendo / Super Famicom, NTSC (65C816 5A22, S-PPU at 60 Hz, SPC700 + S-DSP)",
-    media: &["cart"],
-    source: include_str!("../../machines/snes-ntsc.machine"),
-};
-
-/// The PAL Super Nintendo: the same board on the PAL master crystal.
-#[cfg(feature = "machine-snes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-snes")))]
-pub static SNES_PAL: CatalogEntry = CatalogEntry {
-    name: "snes-pal",
-    summary: "Super Nintendo, PAL (the same board on a 21.281 MHz master, S-PPU at 50 Hz)",
-    media: &["cart"],
-    source: include_str!("../../machines/snes-pal.machine"),
-};
-
-/// The PAL NES: the same board with a different crystal and different
-/// dividers.
-///
-/// Its own file rather than a parameter of the NTSC one. The region changes the
-/// oscillator, both clock dividers and the PPU's frame geometry at once, and
-/// §4.2 makes the oscillator topology part of the machine's identity — a
-/// snapshot records it, and two machines that differ in it are not the same
-/// machine wearing a flag.
-#[cfg(feature = "machine-nes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-nes")))]
-pub static NES_PAL: CatalogEntry = CatalogEntry {
-    name: "nes-pal",
-    summary: "Nintendo Entertainment System, PAL (RP2C07 at 50 Hz, 312 scanlines)",
-    media: &["cart"],
-    source: include_str!("../../machines/nes-pal.machine"),
-};
-
-/// The Apple 1, when this build has a 6502 and the board's chips.
-///
-/// The `rom` slot has a default nothing else does: `rsemu run apple1` with no
-/// `--rom` binds [`RSMON`](crate::dev::apple1::RSMON), rsemu's own monitor, so
-/// the machine demonstrates itself without a ROM of unclear provenance.
 #[cfg(feature = "machine-apple1")]
 #[cfg_attr(docsrs, doc(cfg(feature = "machine-apple1")))]
-pub static APPLE1: CatalogEntry = CatalogEntry {
-    name: "apple1",
-    summary: "Apple 1 (1976): 6502, 4K RAM, MC6821 keyboard and display",
-    media: &["rom"],
-    source: include_str!("../../machines/apple1.machine"),
-};
-
-/// Ben Eater's 6502 breadboard computer, when this build has a 6502 and the
-/// board's chips.
-///
-/// The `rom` slot has a default: `rsemu run beneater-6502` with no `--rom`
-/// binds [`RSMON_IMAGE`](crate::dev::wdc::RSMON_IMAGE), rsemu's own monitor,
-/// and `--monitor wozmon` binds the 1976 Woz Monitor instead.
+pub use crate::dev::apple::machines::APPLE1;
 #[cfg(feature = "machine-beneater")]
 #[cfg_attr(docsrs, doc(cfg(feature = "machine-beneater")))]
-pub static BENEATER_6502: CatalogEntry = CatalogEntry {
-    name: "beneater-6502",
-    summary: "Ben Eater's 6502 breadboard computer: 1 MHz, 16K RAM, 65C51 serial, 65C22",
-    media: &["rom"],
-    source: include_str!("../../machines/beneater-6502.machine"),
-};
-
-/// The RISC-V `virt` board, when this build has a hart and the board's chips.
-///
-/// The first machine rsemu boots real system software on. The `firmware` slot
-/// takes whatever should be at `0x80000000`: a bare-metal image, or OpenSBI,
-/// or OpenSBI with a kernel payload attached. The device tree the guest is
-/// handed is generated from the realized machine rather than shipped
-/// (`docs/platforms/riscv-virt.md`).
-#[cfg(feature = "machine-riscv-virt")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-riscv-virt")))]
-pub static RISCV_VIRT: CatalogEntry = CatalogEntry {
-    name: "riscv-virt",
-    summary: "RISC-V `virt`: RV64GC hart, CLINT, PLIC, 16550, virtio-MMIO, NOR flash, DTB",
-    // Only `firmware` is needed to come up. The rest are listed because they
-    // are what a particular guest wants — the NOR banks for a UEFI build, the
-    // ramdisk for a kernel that has to find a root filesystem, the disk image
-    // for one that reads a real one — and unbound means the empty version of
-    // each: blank flash, no initrd, a disk of zeroes. `rsemu run` binds them
-    // empty so nobody has to say so.
-    media: &["firmware", "flash0", "flash1", "initrd", "disk"],
-    source: include_str!("../../machines/riscv-virt.machine"),
-};
-
-/// The same board with a second hart.
-///
-/// A separate entry rather than a parameter on [`RISCV_VIRT`] because the
-/// description language declares objects and cannot be told how many to make.
-/// The differences are a second `cpu.riscv`, `harts = 2` on the CLINT and the
-/// PLIC — both of which were per-hart from the first commit, because RISC-V
-/// gives every hart its own registers rather than banking one address — and
-/// four more wires. Secondaries come up through SBI HSM, not off a spin table
-/// (`docs/platforms/riscv-virt.md`).
-#[cfg(feature = "machine-riscv-virt")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-riscv-virt")))]
-pub static RISCV_VIRT_SMP: CatalogEntry = CatalogEntry {
-    name: "riscv-virt-smp",
-    summary: "RISC-V `virt` with two RV64GC harts, brought up through SBI HSM",
-    media: &["firmware", "flash0", "flash1", "initrd", "disk"],
-    source: include_str!("../../machines/riscv-virt-smp.machine"),
-};
-
-/// The Game Boy, when this build has an SM83 and the console's chips.
-///
-/// Phase 4's genericity proof (`ROADMAP.md` §13): a machine that is not
-/// NES-shaped, realized by the same core.
-#[cfg(feature = "machine-gameboy")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-gameboy")))]
-pub static GAMEBOY: CatalogEntry = CatalogEntry {
-    name: "gameboy",
-    summary: "Nintendo Game Boy (DMG, 1989): SM83 at 4.194304 MHz, 160x144 LCD",
-    media: &["cart"],
-    source: include_str!("../../machines/gameboy.machine"),
-};
-
-/// The NTSC Master System, when this build has a Z80 and the console's chips.
-///
-/// The other half of phase 4's genericity proof (`ROADMAP.md` §13): a Z80 with
-/// a **separate I/O address space**, a VDP and control pads that live in it
-/// rather than in memory, and one address that is the sound chip on a write and
-/// the VDP's counters on a read.
-#[cfg(feature = "machine-sms")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-sms")))]
-pub static SMS_NTSC: CatalogEntry = CatalogEntry {
-    name: "sms-ntsc",
-    summary: "Sega Master System (NTSC): Z80 at 3.58 MHz, 315-5124 VDP, SN76489, 262 lines",
-    media: &["cart"],
-    source: include_str!("../../machines/sms-ntsc.machine"),
-};
-
-/// The PAL Master System.
-///
-/// A second file rather than a parameter, for the same reason `nes-pal` is: the
-/// region changes the oscillator *and* the frame — 313 lines against 262 — and
-/// `ROADMAP.md` §4.2 makes that part of the machine's identity.
-#[cfg(feature = "machine-sms")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-sms")))]
-pub static SMS_PAL: CatalogEntry = CatalogEntry {
-    name: "sms-pal",
-    summary: "Sega Master System (PAL): Z80 at 3.55 MHz, 315-5246 VDP, SN76489, 313 lines",
-    media: &["cart"],
-    source: include_str!("../../machines/sms-pal.machine"),
-};
-
-/// The `spi-panel` board, when this build has a hart, the SPI bus and the
-/// display devices.
-///
-/// A synthetic board rather than a product: the smallest machine that exercises
-/// a whole display path, and the place the SPI bus and the ST7272A are actually
-/// run. The `firmware` slot takes whatever should be at `0x00000000`, where the
-/// hart resets to.
-#[cfg(feature = "machine-spi-panel")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-spi-panel")))]
-pub static SPI_PANEL: CatalogEntry = CatalogEntry {
-    name: "spi-panel",
-    summary: "a minimal SoC-shaped board: RV32, SPI, a Sitronix ST7272A panel and a scanout engine",
-    media: &["firmware"],
-    source: include_str!("../../machines/spi-panel.machine"),
-};
-
-/// The `oled-spi` board, when this build has the SPI bus and an SSD1306.
-///
-/// A synthetic board rather than a product: the smallest machine around the
-/// first display device in the tree that owns its own framebuffer. It has no
-/// processor, for the reason `nvme-mini` has none — a test drives the
-/// controller's registers through the address space directly, which is how a
-/// driver reaches them anyway.
+pub use crate::dev::apple::machines::BENEATER_6502;
 #[cfg(feature = "machine-oled-spi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "machine-oled-spi")))]
-pub static OLED_SPI: CatalogEntry = CatalogEntry {
-    name: "oled-spi",
-    summary: "the smallest SSD1306 board: an SPI controller and a 128x64 OLED that owns its picture",
-    media: &[],
-    source: include_str!("../../machines/oled-spi.machine"),
-};
-
-/// The `tft-spi` board, when this build has the SPI bus and an ST77xx.
-///
-/// `oled-spi`'s colour twin, and the same shape: no processor, one controller,
-/// one panel that owns its own frame memory.
+pub use crate::dev::display::machines::OLED_SPI;
+#[cfg(feature = "machine-spi-panel")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-spi-panel")))]
+pub use crate::dev::display::machines::SPI_PANEL;
 #[cfg(feature = "machine-tft-spi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "machine-tft-spi")))]
-pub static TFT_SPI: CatalogEntry = CatalogEntry {
-    name: "tft-spi",
-    summary: "the smallest ST7789 board: an SPI controller and a 240x240 TFT that owns its picture",
-    media: &[],
-    source: include_str!("../../machines/tft-spi.machine"),
-};
+pub use crate::dev::display::machines::TFT_SPI;
+#[cfg(feature = "machine-gameboy")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-gameboy")))]
+pub use crate::dev::gb::machines::GAMEBOY;
+#[cfg(feature = "machine-nes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-nes")))]
+pub use crate::dev::nes::machines::NES_NTSC;
+#[cfg(feature = "machine-nes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-nes")))]
+pub use crate::dev::nes::machines::NES_PAL;
+#[cfg(feature = "machine-a64-mini")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-a64-mini")))]
+pub use crate::dev::platform::machines::A64_MINI;
+#[cfg(feature = "machine-arm64-virt")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-arm64-virt")))]
+pub use crate::dev::platform::machines::ARM64_VIRT;
+#[cfg(feature = "machine-arm64-virt")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-arm64-virt")))]
+pub use crate::dev::platform::machines::ARM64_VIRT_SMP;
+#[cfg(feature = "machine-arm926")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-arm926")))]
+pub use crate::dev::platform::machines::ARM926;
+#[cfg(feature = "machine-ne2k-mini")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-ne2k-mini")))]
+pub use crate::dev::platform::machines::NE2K_MINI;
+#[cfg(feature = "machine-riscv-virt")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-riscv-virt")))]
+pub use crate::dev::platform::machines::RISCV_VIRT;
+#[cfg(feature = "machine-riscv-virt")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-riscv-virt")))]
+pub use crate::dev::platform::machines::RISCV_VIRT_SMP;
+#[cfg(feature = "machine-st31h320")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-st31h320")))]
+pub use crate::dev::secure::machines::ST31H320;
+#[cfg(feature = "machine-sms")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-sms")))]
+pub use crate::dev::sms::machines::SMS_NTSC;
+#[cfg(feature = "machine-sms")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-sms")))]
+pub use crate::dev::sms::machines::SMS_PAL;
+#[cfg(feature = "machine-snes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-snes")))]
+pub use crate::dev::snes::machines::SNES_NTSC;
+#[cfg(feature = "machine-snes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-snes")))]
+pub use crate::dev::snes::machines::SNES_PAL;
+#[cfg(feature = "machine-hub-mini")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-hub-mini")))]
+pub use crate::dev::usb::machines::HUB_MINI;
+#[cfg(feature = "machine-usb-mini")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-usb-mini")))]
+pub use crate::dev::usb::machines::USB_MINI;
+#[cfg(feature = "machine-xhci-mini")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-xhci-mini")))]
+pub use crate::dev::usb::machines::XHCI_MINI;
 
 /// The `spi-flash` board, when this build has a hart, the SPI bus and the
 /// serial-flash devices.
@@ -319,24 +184,6 @@ pub static SPI_FLASH: CatalogEntry = CatalogEntry {
     summary: "a serial-flash board: RV32, an STM32 SPI master, an OCTOSPI window and a W25Q part",
     media: &["firmware"],
     source: include_str!("../../machines/spi-flash.machine"),
-};
-
-/// A bare ARM926EJ-S SoC skeleton, when this build has an A-profile core.
-///
-/// A synthetic board rather than a product: a boot ROM at the reset vector,
-/// DRAM, and one peripheral aperture, with every address a parameter because an
-/// ARM9 SoC's memory map belongs to the SoC and not to the architecture. It is
-/// the starting point a downstream part copies and edits — the immediate one
-/// being a Conexant DigiColor CX92755-class SoC, whose peripherals sit at
-/// `0xf0000000`. The `firmware` slot takes whatever should be at `0x00000000`,
-/// where the core resets to.
-#[cfg(feature = "machine-arm926")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-arm926")))]
-pub static ARM926: CatalogEntry = CatalogEntry {
-    name: "arm926",
-    summary: "a bare ARM926EJ-S SoC skeleton: ARMv5TE core, boot ROM, DRAM, one peripheral window",
-    media: &["firmware"],
-    source: include_str!("../../machines/arm926.machine"),
 };
 
 /// The Aisin navigation computer in a Toyota Alphard: a Renesas R-Car Gen1
@@ -831,20 +678,6 @@ pub static STM32C011: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/stm32c011.machine"),
 };
 
-/// An ST31H320 secure microcontroller on its own: IO0 on the uart link
-/// `iso7816`, which a host opens. Only `st31-flash`, the user flash, is
-/// required; the boot ROM (`st31-rom`) and the system area (`st31-sys`) have
-/// stand-ins.
-#[cfg(feature = "machine-st31h320")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-st31h320")))]
-pub static ST31H320: CatalogEntry = CatalogEntry {
-    name: "st31h320",
-    summary: "ST31H320: SC000 secure MCU at 27.5 MHz, 320 KiB flash, 10 KiB RAM, ISO 7816 IO0, \
-              AES, DES, NESCRYPT",
-    media: &["st31-flash", "st31-rom", "st31-sys"],
-    source: include_str!("../../machines/st31h320.machine"),
-};
-
 /// An STM32F042K6: a Cortex-M0 with 32 KiB of flash and 6 KiB of SRAM, a
 /// crystal-less USB FS device, USART2 as the console and USART1 on the uart
 /// link `iso7816`. The chip ships as the `stm32f042-chip` template too, for a
@@ -1001,22 +834,6 @@ pub static BITBOX02: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/bitbox02.machine"),
 };
 
-/// A minimal Z80 board with an NE2000 on its port bus, when this build has
-/// both.
-///
-/// A synthetic board rather than a product: it exists so that `net.ne2000` has
-/// somewhere a real driver can run, executing `IN` and `OUT` through the
-/// machine's own port space and taking the card's interrupt on `/INT`. The
-/// `firmware` slot takes whatever should be at `0x0000`.
-#[cfg(feature = "machine-ne2k-mini")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-ne2k-mini")))]
-pub static NE2K_MINI: CatalogEntry = CatalogEntry {
-    name: "ne2k-mini",
-    summary: "a minimal Z80 board with an NE2000 Ethernet card on its port bus",
-    media: &["firmware"],
-    source: include_str!("../../machines/ne2k-mini.machine"),
-};
-
 /// A minimal PCI board with a Serial ATA host bus adapter on it, when this
 /// build has one.
 ///
@@ -1054,53 +871,6 @@ pub static NVME_MINI: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/nvme-mini.machine"),
 };
 
-/// The smallest board a real USB storage driver can run on, when this build has
-/// an EHCI and a USB disk.
-///
-/// A synthetic board rather than a product: a RISC-V hart, RAM, a PLIC, an EHCI
-/// host controller and a `usb.storage` device in its one root port. It exists so
-/// that `usb.storage` has somewhere a driver can reach it the way a driver does
-/// — reset the port, enumerate over the default pipe, then push a Command Block
-/// Wrapper out of a bulk endpoint and pull a sector and a Command Status Wrapper
-/// back in, with the controller's completion interrupt travelling a real wire
-/// into a real interrupt controller.
-///
-/// **It has a processor and `nvme-mini` does not**, and the difference is the
-/// device: an NVMe command completes inside the doorbell write that submitted
-/// it, while an EHCI's schedule runs on its own clock a microframe at a time, so
-/// the claim worth making about one needs a program executing. The `firmware`
-/// slot takes that program; the `usb0` slot takes the disk's contents.
-#[cfg(feature = "machine-usb-mini")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-usb-mini")))]
-pub static USB_MINI: CatalogEntry = CatalogEntry {
-    name: "usb-mini",
-    summary: "a minimal board with an EHCI and a USB mass storage device: a RISC-V hart, RAM, \
-              a PLIC",
-    media: &["firmware", "usb0"],
-    source: include_str!("../../machines/usb-mini.machine"),
-};
-
-/// The same board with an **xHCI** on it, when this build has one.
-///
-/// Deliberately `usb-mini` with the controller swapped: the same hart, the same
-/// PLIC, the same `usb.storage` device and the same medium behind it, so that a
-/// guest reading a sector over rings and contexts is checked against the same
-/// `Medium::read_at` as a guest reading it over queue heads. What it adds is
-/// everything only a modern controller makes a driver do — a Device Context
-/// Base Address Array, a command ring, an event ring with a segment table, an
-/// Enable Slot and an Address Device — and the three-write acknowledgement
-/// xHCI 1.2 §4.17 fixes the order of. The `firmware` slot takes the program;
-/// the `usb0` slot takes the disk's contents.
-#[cfg(feature = "machine-xhci-mini")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-xhci-mini")))]
-pub static XHCI_MINI: CatalogEntry = CatalogEntry {
-    name: "xhci-mini",
-    summary: "a minimal board with an xHCI and a USB mass storage device: a RISC-V hart, RAM, \
-              a PLIC",
-    media: &["firmware", "usb0"],
-    source: include_str!("../../machines/xhci-mini.machine"),
-};
-
 /// The smallest board with a **screen and a mouse at once**, when this build
 /// has an xHCI PCI function and a HID mouse.
 ///
@@ -1122,27 +892,6 @@ pub static XHCI_PCI_MINI: CatalogEntry = CatalogEntry {
     summary: "a minimal PCI board with an xHCI function, a VGA and a USB mouse: RAM, a host bridge, an 8259A",
     media: &[],
     source: include_str!("../../machines/xhci-pci-mini.machine"),
-};
-
-/// The same board again with a **hub** between the controller and the disk,
-/// when this build has one.
-///
-/// `usb-mini` with one object inserted: the same hart, the same PLIC, the same
-/// EHCI and the same `usb.storage` behind the same medium — but the disk is on
-/// port 2 of a hub rather than on a root port, so the sector the guest reads
-/// travels through a tier that a flat list of root ports could not have
-/// expressed. The disk deliberately sits where the hub's one-based port numbers
-/// and the fabric's zero-based indices disagree, so a conversion bug fails
-/// rather than cancelling out. The `firmware` slot takes the program; the `usb0`
-/// slot takes the disk's contents.
-#[cfg(feature = "machine-hub-mini")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-hub-mini")))]
-pub static HUB_MINI: CatalogEntry = CatalogEntry {
-    name: "hub-mini",
-    summary: "a minimal board with an EHCI, a USB hub and a mass storage device behind it: a \
-              RISC-V hart, RAM, a PLIC",
-    media: &["firmware", "usb0"],
-    source: include_str!("../../machines/hub-mini.machine"),
 };
 
 /// A Macintosh Plus, when this build has the board classes.
@@ -1350,60 +1099,6 @@ pub static AMIGA_A500PLUS: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/amiga-a500plus.machine"),
 };
 
-/// A minimal AArch64 board, when this build has an A64 core.
-///
-/// A synthetic board rather than a product: a flat 64-bit **physical** space,
-/// a boot ROM where `RVBAR_EL1` points, DRAM at `0x4000_0000` and one
-/// peripheral aperture. AArch64 fixes no reset vector — it is
-/// IMPLEMENTATION DEFINED — so `reset` is a parameter of the board rather than
-/// a constant, and so is the part: `part = "cortex-a53"` has `FEAT_CRC32` and
-/// floating point and no `FEAT_LSE`, `part = "neoverse-n1"` has all three, and
-/// `part = "armv8.0"` has none of them.
-#[cfg(feature = "machine-a64-mini")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-a64-mini")))]
-pub static A64_MINI: CatalogEntry = CatalogEntry {
-    name: "a64-mini",
-    summary: "a minimal AArch64 board: 1 GHz, a flat 64-bit physical space, a boot ROM, DRAM",
-    media: &["firmware"],
-    source: include_str!("../../machines/a64-mini.machine"),
-};
-
-/// The AArch64 `virt` board, when this build has a core and the board's chips.
-///
-/// The board an `arm64` Linux kernel is pointed at. The `kernel` slot takes a
-/// flat `Image` — not a `vmlinuz` and not a bzImage — and the `initrd` slot a
-/// cpio archive; the device tree the guest is handed in `x0` is generated from
-/// the realized machine rather than shipped (`docs/platforms/arm64-virt.md`).
-#[cfg(feature = "machine-arm64-virt")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-arm64-virt")))]
-pub static ARM64_VIRT: CatalogEntry = CatalogEntry {
-    name: "arm64-virt",
-    summary: "AArch64 `virt`: a Cortex-A53-class core, GICv2, PL011, PSCI, DTB",
-    // Only `kernel` is needed to come up. `initrd` is a ramdisk for a kernel
-    // that has to find a root filesystem in memory, and `disk` is the virtio
-    // block device's platter for one that finds it on a disk instead; unbound
-    // means no ramdisk and a blank disk of the machine file's `storage` size.
-    media: &["kernel", "initrd", "disk"],
-    source: include_str!("../../machines/arm64-virt.machine"),
-};
-
-/// The same board with a second processor.
-///
-/// A separate entry rather than a parameter on [`ARM64_VIRT`] because the
-/// description language declares objects and cannot be told how many to make.
-/// The differences are a second `cpu.arm.a64`, a GIC that knows which
-/// processor each CPU interface belongs to, a generic timer wired per core,
-/// and a boot ROM whose reset vector parks everything but the boot processor
-/// on a spin table (`docs/platforms/arm64-virt.md`).
-#[cfg(feature = "machine-arm64-virt")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-arm64-virt")))]
-pub static ARM64_VIRT_SMP: CatalogEntry = CatalogEntry {
-    name: "arm64-virt-smp",
-    summary: "AArch64 `virt` with two Cortex-A53-class cores, brought up off a spin table",
-    media: &["kernel", "initrd", "disk"],
-    source: include_str!("../../machines/arm64-virt-smp.machine"),
-};
-
 /// The chip templates this build ships, as `(stem, text)`: descriptions that
 /// hold only a `template`, for a board to `include` and instantiate.
 ///
@@ -1515,42 +1210,6 @@ pub fn generated_bios(machine: &str, file: &str, text: &str) -> Option<Vec<u8>> 
 fn pcbios_image(file: &str, text: &str) -> Vec<u8> {
     crate::fw::pcbios::image_for_machine(file, text).unwrap_or_else(|_| crate::fw::pcbios::image())
 }
-
-/// The Apple 1's socket: rsemu's own monitor, and nothing of unclear
-/// provenance.
-#[cfg(feature = "machine-apple1")]
-static APPLE1_IMAGES: [BuiltinImage; 1] = [BuiltinImage {
-    name: "rsmon",
-    summary: "RSMON, rsemu's own 256-byte monitor: examine, deposit, run",
-    slot: "rom",
-    bytes: crate::dev::apple1::RSMON.as_slice(),
-}];
-
-/// Ben Eater's EEPROM socket, and the one machine that offers a choice.
-#[cfg(feature = "machine-beneater")]
-static BENEATER_IMAGES: [BuiltinImage; 2] = [
-    BuiltinImage {
-        name: "rsmon",
-        summary: "RSMON/serial, rsemu's own monitor over the 65C51 at 19200 baud",
-        slot: "rom",
-        bytes: crate::dev::wdc::RSMON_IMAGE.as_slice(),
-    },
-    BuiltinImage {
-        name: "wozmon",
-        summary: "the Woz Monitor of 1976, re-plumbed onto the ACIA (public domain)",
-        slot: "rom",
-        bytes: crate::dev::wdc::WOZMON_IMAGE.as_slice(),
-    },
-];
-
-/// The `spi-panel` board's own demonstration program.
-#[cfg(feature = "machine-spi-panel")]
-static SPI_PANEL_IMAGES: [BuiltinImage; 1] = [BuiltinImage {
-    name: "panel-demo",
-    summary: "the board's own RV32 program: configure the panel, paint a gradient, scan it out",
-    slot: "firmware",
-    bytes: crate::dev::lcd::demo::PANEL_DEMO,
-}];
 
 /// Every device class this build can construct: [`compose`]'s registry.
 ///
@@ -1754,18 +1413,8 @@ fn families() -> Vec<(&'static str, Register)> {
 #[allow(unused_variables)]
 fn unmoved_boards(c: &mut Catalog) -> Result<()> {
     c.family("rsemu-boards", |c| {
-        #[cfg(feature = "machine-apple1")]
-        c.add_machine(&APPLE1)?;
-        #[cfg(feature = "machine-a64-mini")]
-        c.add_machine(&A64_MINI)?;
-        #[cfg(feature = "machine-arm64-virt")]
-        c.add_machine(&ARM64_VIRT)?;
-        #[cfg(feature = "machine-arm64-virt")]
-        c.add_machine(&ARM64_VIRT_SMP)?;
         #[cfg(feature = "machine-alphard-navi")]
         c.add_machine(&ALPHARD_NAVI)?;
-        #[cfg(feature = "machine-arm926")]
-        c.add_machine(&ARM926)?;
         #[cfg(feature = "machine-raspi0")]
         c.add_machine(&RASPI0)?;
         #[cfg(feature = "machine-seedsigner")]
@@ -1774,10 +1423,6 @@ fn unmoved_boards(c: &mut Catalog) -> Result<()> {
         c.add_machine(&ESP32)?;
         #[cfg(feature = "machine-esp32s3")]
         c.add_machine(&ESP32S3)?;
-        #[cfg(feature = "machine-beneater")]
-        c.add_machine(&BENEATER_6502)?;
-        #[cfg(feature = "machine-gameboy")]
-        c.add_machine(&GAMEBOY)?;
         #[cfg(feature = "machine-mac-plus")]
         c.add_machine(&MAC_PLUS)?;
         #[cfg(feature = "machine-mac-classic")]
@@ -1798,8 +1443,6 @@ fn unmoved_boards(c: &mut Catalog) -> Result<()> {
         c.add_machine(&AMIGA_A500PLUS)?;
         #[cfg(feature = "machine-amiga-cd32")]
         c.add_machine(&AMIGA_CD32)?;
-        #[cfg(feature = "machine-ne2k-mini")]
-        c.add_machine(&NE2K_MINI)?;
         #[cfg(feature = "machine-ahci-mini")]
         c.add_machine(&AHCI_MINI)?;
         #[cfg(feature = "machine-nvme-mini")]
@@ -1820,24 +1463,6 @@ fn unmoved_boards(c: &mut Catalog) -> Result<()> {
         c.add_machine(&Q35_UEFI)?;
         #[cfg(feature = "machine-pc64")]
         c.add_machine(&PC64)?;
-        #[cfg(feature = "machine-nes")]
-        c.add_machine(&NES_NTSC)?;
-        #[cfg(feature = "machine-nes")]
-        c.add_machine(&NES_PAL)?;
-        #[cfg(feature = "machine-riscv-virt")]
-        c.add_machine(&RISCV_VIRT)?;
-        #[cfg(feature = "machine-riscv-virt")]
-        c.add_machine(&RISCV_VIRT_SMP)?;
-        #[cfg(feature = "machine-sms")]
-        c.add_machine(&SMS_NTSC)?;
-        #[cfg(feature = "machine-sms")]
-        c.add_machine(&SMS_PAL)?;
-        #[cfg(feature = "machine-oled-spi")]
-        c.add_machine(&OLED_SPI)?;
-        #[cfg(feature = "machine-tft-spi")]
-        c.add_machine(&TFT_SPI)?;
-        #[cfg(feature = "machine-spi-panel")]
-        c.add_machine(&SPI_PANEL)?;
         #[cfg(feature = "machine-spi-flash")]
         c.add_machine(&SPI_FLASH)?;
         #[cfg(feature = "machine-stm32f407")]
@@ -1852,10 +1477,6 @@ fn unmoved_boards(c: &mut Catalog) -> Result<()> {
         c.add_machine(&STM32U585)?;
         #[cfg(feature = "machine-stm32u585-tz")]
         c.add_machine(&STM32U585_TZ)?;
-        #[cfg(feature = "machine-snes")]
-        c.add_machine(&SNES_NTSC)?;
-        #[cfg(feature = "machine-snes")]
-        c.add_machine(&SNES_PAL)?;
         #[cfg(feature = "machine-stm32wb55")]
         c.add_machine(&STM32WB55)?;
         #[cfg(feature = "machine-stm32wb35")]
@@ -1864,8 +1485,6 @@ fn unmoved_boards(c: &mut Catalog) -> Result<()> {
         c.add_machine(&STM32L476)?;
         #[cfg(feature = "machine-stm32c011")]
         c.add_machine(&STM32C011)?;
-        #[cfg(feature = "machine-st31h320")]
-        c.add_machine(&ST31H320)?;
         #[cfg(feature = "machine-stm32f042")]
         c.add_machine(&STM32F042)?;
         #[cfg(feature = "machine-stm32f205")]
@@ -1902,25 +1521,8 @@ fn unmoved_boards(c: &mut Catalog) -> Result<()> {
         c.add_machine(&M5STICKV)?;
         #[cfg(feature = "machine-maix-amigo")]
         c.add_machine(&MAIX_AMIGO)?;
-        #[cfg(feature = "machine-usb-mini")]
-        c.add_machine(&USB_MINI)?;
-        #[cfg(feature = "machine-xhci-mini")]
-        c.add_machine(&XHCI_MINI)?;
         #[cfg(feature = "machine-xhci-pci-mini")]
         c.add_machine(&XHCI_PCI_MINI)?;
-        #[cfg(feature = "machine-hub-mini")]
-        c.add_machine(&HUB_MINI)?;
-        #[cfg(feature = "machine-apple1")]
-        c.add_builtins("apple1", &APPLE1_IMAGES);
-        #[cfg(feature = "machine-beneater")]
-        c.add_builtins("beneater-6502", &BENEATER_IMAGES);
-        #[cfg(feature = "machine-spi-panel")]
-        c.add_builtins("spi-panel", &SPI_PANEL_IMAGES);
-        #[cfg(feature = "machine-st31h320")]
-        c.add_template(
-            "st31h320-chip",
-            include_str!("../../machines/st31h320-chip.machine"),
-        )?;
         #[cfg(feature = "machine-stm32f042")]
         c.add_template(
             "stm32f042-chip",

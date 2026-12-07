@@ -82,6 +82,8 @@ pub mod msd;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-usb-xhci")))]
 pub mod xhci;
 
+pub mod machines;
+
 /// Register every USB class this build has with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-usb`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -95,6 +97,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         c.add_classes(register_classes, bind, schemas())?;
         #[cfg(feature = "dev-usb-dwc2")]
         dwc2::migrations(c.migrations_mut())?;
+        machines::register(c)?;
         Ok(())
     })
 }

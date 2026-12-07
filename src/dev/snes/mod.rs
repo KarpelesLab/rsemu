@@ -30,6 +30,8 @@ use alloc::vec::Vec;
 
 use crate::core::error::Result;
 
+pub mod machines;
+
 /// Register the Super NES family with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-snes`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -43,6 +45,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         c.add_classes(register_classes, bind, schemas())?;
         scpu::migrations(c.migrations_mut())?;
         c.add_pad_hook(input::pads::HOOK);
+        machines::register(c)?;
         Ok(())
     })
 }

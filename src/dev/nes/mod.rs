@@ -34,6 +34,8 @@ pub use input::{DEFAULT_PAD_PORT, NesPorts, PORTS_CLASS, Pad, buttons, pads};
 
 use crate::core::error::Result;
 
+pub mod machines;
+
 /// Register the NES family (the console's I/O, the PPU, the APU and the
 /// cartridges) with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-nes`: its
@@ -64,6 +66,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         crate::dev::apu::migrations(c.migrations_mut())?;
         crate::dev::ppu::migrations(c.migrations_mut())?;
         c.add_pad_hook(input::pads::HOOK);
+        machines::register(c)?;
         Ok(())
     })
 }

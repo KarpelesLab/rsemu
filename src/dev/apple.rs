@@ -6,6 +6,8 @@
 //! feature, so its `register` lives here, always compiled, with one `#[cfg]`
 //! arm per component.
 
+pub mod machines;
+
 /// Register the `dev-apple` components this build has with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-apple`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -31,6 +33,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
             crate::dev::wdc::bind,
             crate::dev::wdc::schemas(),
         )?;
+        machines::register(c)?;
         Ok(())
     })
 }
