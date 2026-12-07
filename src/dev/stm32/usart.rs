@@ -269,7 +269,7 @@
 //! the interface-level analysis of the Coldcard SE1 driver on rsemu #27.
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 //!
-//! [`machines/stm32f407.machine`]: https://github.com/KarpelesLab/rsemu/blob/master/machines/stm32f407.machine
+//! [`machines/stm32f407.machine`]: https://github.com/rsemu/rsemu/blob/master/machines/stm32f407.machine
 
 use alloc::boxed::Box;
 use alloc::format;

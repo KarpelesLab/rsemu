@@ -11,7 +11,7 @@
 //! evidence and its caveats, because `ROADMAP.md` §1 requires provenance to be
 //! auditable by someone who was not in the room.
 //!
-//! [`docs/platforms/apple1.md`]: https://github.com/KarpelesLab/rsemu/blob/master/docs/platforms/apple1.md
+//! [`docs/platforms/apple1.md`]: https://github.com/rsemu/rsemu/blob/master/docs/platforms/apple1.md
 //!
 //! **The bytes here were transcribed from that listing, not from anyone's
 //! port.** Ben Eater's well-known ACIA adaptation exists and is CC-BY —

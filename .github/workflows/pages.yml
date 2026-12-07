@@ -1,6 +1,6 @@
 name: Pages
 
-# Publishes the browser demo to https://karpeleslab.github.io/rsemu/ on every
+# Publishes the browser demo to https://rsemu.github.io/rsemu/ on every
 # push to master. The repository's Pages source is already set to "workflow",
 # so this is the only thing that deploys it.
 #
@@ -39,7 +39,7 @@ jobs:
     name: build the demo
     runs-on: ubuntu-latest
     # Deploying needs the Pages environment, which a fork does not have.
-    if: github.repository == 'KarpelesLab/rsemu'
+    if: github.repository == 'rsemu/rsemu'
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

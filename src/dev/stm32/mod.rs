@@ -86,7 +86,7 @@
 //!
 //! `no_std + alloc`, no `unsafe`, no dependencies.
 //!
-//! [`machines/stm32f407.machine`]: https://github.com/KarpelesLab/rsemu/blob/master/machines/stm32f407.machine
+//! [`machines/stm32f407.machine`]: https://github.com/rsemu/rsemu/blob/master/machines/stm32f407.machine
 
 pub mod gate;
 pub mod master;

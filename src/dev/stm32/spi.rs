@@ -343,8 +343,8 @@
 //!
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 //!
-//! [`machines/spi-flash.machine`]: https://github.com/KarpelesLab/rsemu/blob/master/machines/spi-flash.machine
-//! [`machines/spi-panel.machine`]: https://github.com/KarpelesLab/rsemu/blob/master/machines/spi-panel.machine
+//! [`machines/spi-flash.machine`]: https://github.com/rsemu/rsemu/blob/master/machines/spi-flash.machine
+//! [`machines/spi-panel.machine`]: https://github.com/rsemu/rsemu/blob/master/machines/spi-panel.machine
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};

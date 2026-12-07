@@ -937,7 +937,7 @@ Every read it makes sets `MemAttrs::debug`, so fifteen commands' worth of
 inspection leave that hash where they found it — the other half of the same
 test. [`docs/system/monitor.md`](system/monitor.md).
 
-There is also a **browser build** at <https://karpeleslab.github.io/rsemu/>.
+There is also a **browser build** at <https://rsemu.github.io/rsemu/>.
 
 That page is not a screenshot. Seven machines are in it — nine catalog entries,
 because the NES and the Master System each ship an NTSC and a PAL file — and
