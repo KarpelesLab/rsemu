@@ -3,6 +3,39 @@
 
 use crate::host::display::{PixelFormat, Scanout, Surface};
 
+/// The NES family composed alone, in the shape of the umbrella's
+/// `machine::catalog` free functions these tests were written against: a
+/// family's tests name only the families they need (`docs/split/design.md`
+/// §2.5).
+#[cfg(all(
+    feature = "machine-nes",
+    feature = "dev-nes",
+    feature = "display-png",
+    feature = "std"
+))]
+mod catalog {
+    use crate::core::{Registry, Result};
+    use crate::machine::{BuildOptions, Catalog, CatalogEntry};
+
+    fn family() -> Catalog {
+        let mut c = Catalog::new();
+        crate::dev::nes::register(&mut c).expect("the NES family composes");
+        c
+    }
+
+    pub(super) fn machine(name: &str) -> Option<&'static CatalogEntry> {
+        family().machine(name)
+    }
+
+    pub(super) fn build_options() -> Result<BuildOptions> {
+        Ok(family().build_options())
+    }
+
+    pub(super) fn registry() -> Result<Registry> {
+        Ok(family().registry().clone())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The NES adapter
 // ---------------------------------------------------------------------------
@@ -119,7 +152,6 @@ fn a_nes_boots_renders_and_captures_a_png() {
     use crate::dev::ppu::display as nes;
     use crate::dev::ppu::palette::nes_rgb;
     use crate::host::display::png;
-    use crate::machine::catalog;
 
     /// 16 KiB of PRG, 8 KiB of CHR, and `JMP $C000` at the reset vector.
     static MINIMAL_NROM: &[u8] = &{
@@ -238,7 +270,6 @@ fn a_real_cartridge_draws_a_picture() {
 
     use crate::dev::ppu::display as nes;
     use crate::host::display::png;
-    use crate::machine::catalog;
 
     let Ok(rom) = std::env::var("RSEMU_NES_TEST_ROM") else {
         println!("SKIP: set RSEMU_NES_TEST_ROM to an iNES image to run this");

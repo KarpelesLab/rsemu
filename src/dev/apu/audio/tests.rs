@@ -6,6 +6,34 @@ use crate::host::audio::{
     AudioBuffer, AudioSource, AudioStream, Pole, PoleKind, SampleFormat, Sink, StreamInfo, wav,
 };
 
+/// The NES family composed alone, in the shape of the umbrella's
+/// `machine::catalog` free functions the test was written against: a
+/// family's tests name only the families they need (`docs/split/design.md`
+/// §2.5).
+#[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
+mod catalog {
+    use crate::core::{Registry, Result};
+    use crate::machine::{BuildOptions, Catalog, CatalogEntry};
+
+    fn family() -> Catalog {
+        let mut c = Catalog::new();
+        crate::dev::nes::register(&mut c).expect("the NES family composes");
+        c
+    }
+
+    pub(super) fn machines() -> alloc::vec::Vec<&'static CatalogEntry> {
+        family().machines().to_vec()
+    }
+
+    pub(super) fn build_options() -> Result<BuildOptions> {
+        Ok(family().build_options())
+    }
+
+    pub(super) fn registry() -> Result<Registry> {
+        Ok(family().registry().clone())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // a real APU
 // ---------------------------------------------------------------------------
@@ -127,7 +155,6 @@ fn listening_does_not_change_the_machine() {
     use crate::core::clock::GlobalTime;
     use crate::core::hosts::HostObjects;
     use crate::dev::apu::audio::capture;
-    use crate::machine::catalog;
 
     /// `JMP $C000` forever, with a handful of APU writes first so the chip is
     /// actually making a noise while the comparison runs.

@@ -1,5 +1,34 @@
 use super::*;
 
+/// The SM83 and the Game Boy family composed alone (the board below names
+/// the core and the sound chip, and no `machine-*` brings the core), in the
+/// shape of the umbrella's `machine::catalog` free functions the test was
+/// written against (`docs/split/design.md` §2.5).
+#[cfg(all(feature = "cpu-sm83", feature = "dev-gb"))]
+mod catalog {
+    use crate::core::{Registry, Result};
+    use crate::machine::{Bindings, Catalog, ClassTable};
+
+    fn family() -> Catalog {
+        let mut c = Catalog::new();
+        crate::cpu::sm83::register(&mut c).expect("the SM83 family composes");
+        crate::dev::gb::register(&mut c).expect("the Game Boy family composes");
+        c
+    }
+
+    pub(super) fn classes() -> ClassTable {
+        family().classes().clone()
+    }
+
+    pub(super) fn bindings() -> Result<Bindings> {
+        Ok(family().bindings().clone())
+    }
+
+    pub(super) fn registry() -> Result<Registry> {
+        Ok(family().registry().clone())
+    }
+}
+
 #[test]
 fn a_dmgs_rate_is_exactly_32768_hertz() {
     // 4 194 304 / 128. The one console in the tree whose sample rate is an
@@ -45,7 +74,7 @@ fn draining_a_silent_chip_appends_nothing() {
 fn recording_a_game_boy_does_not_change_it() {
     use crate::core::clock::GlobalTime;
     use crate::dev::gb::audio::capture;
-    use crate::machine::{BuildOptions, catalog};
+    use crate::machine::BuildOptions;
 
     /// An SM83, a ROM, work RAM and the sound chip. No timer, so the frame
     /// sequencer never steps and the envelope holds — which is fine and in fact

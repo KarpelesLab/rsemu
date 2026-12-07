@@ -3,6 +3,34 @@
 
 use crate::host::display::{PixelFormat, Scanout, Surface};
 
+/// The Game Boy family composed alone, in the shape of the umbrella's
+/// `machine::catalog` free functions these tests were written against: a
+/// family's tests name only the families they need (`docs/split/design.md`
+/// §2.5).
+#[cfg(all(feature = "machine-gameboy", feature = "std"))]
+mod catalog {
+    use crate::core::{Registry, Result};
+    use crate::machine::{BuildOptions, Catalog, CatalogEntry};
+
+    fn family() -> Catalog {
+        let mut c = Catalog::new();
+        crate::dev::gb::register(&mut c).expect("the Game Boy family composes");
+        c
+    }
+
+    pub(super) fn machine(name: &str) -> Option<&'static CatalogEntry> {
+        family().machine(name)
+    }
+
+    pub(super) fn build_options() -> Result<BuildOptions> {
+        Ok(family().build_options())
+    }
+
+    pub(super) fn registry() -> Result<Registry> {
+        Ok(family().registry().clone())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The Game Boy adapter
 // ---------------------------------------------------------------------------
@@ -133,7 +161,6 @@ fn a_game_boy_boots_from_its_description_and_draws() {
 
     use crate::core::clock::GlobalTime;
     use crate::dev::gb::display as gb;
-    use crate::machine::catalog;
 
     /// `LD HL,$8000` … fill 256 bytes of tile data, fill the map, set BGP,
     /// LCDC on, then scroll `SCY` forever. Hand-assembled from Pan Docs'
