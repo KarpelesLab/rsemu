@@ -938,3 +938,214 @@ fn sh1107_only_properties_are_refused_elsewhere() {
     p.insert("height", Value::from(129u64));
     assert!(Ssd1306::new(&p).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// The SSD1309
+// ---------------------------------------------------------------------------
+
+/// A 128×64 SSD1309 on 4-wire SPI.
+fn ssd1309() -> Ssd1306 {
+    build(&[("variant", Value::from("ssd1309"))])
+}
+
+#[test]
+fn an_ssd1309_takes_seven_bytes_for_29h_and_keeps_its_start_line() {
+    // Issue #200: the Coldcard Mk5 bootloader's list. SSD1309 §10.24 takes
+    // A..G; read with the SSD1306's five, `00h` and `7Fh` would run as
+    // commands and `7Fh` is start line 63.
+    let dev = ssd1309();
+    for byte in [0x2e, 0x29, 0x01, 0x07, 0x05, 0x07, 0x01, 0x00, 0x7f] {
+        cmd(&dev, byte);
+    }
+    for byte in [0xa3, 0x00, 0x00, 0x2f] {
+        cmd(&dev, byte);
+    }
+    let regs = dev.registers();
+    assert_eq!(regs.start_line, 0);
+    assert_eq!(regs.scroll, [0x01, 0x07, 0x05, 0x07, 0x01, 0x00, 0x7f]);
+    assert_eq!(regs.scroll_area, (0, 0));
+    assert!(regs.scrolling);
+    assert_eq!(dev.unlisted_commands(), 0);
+}
+
+#[test]
+fn an_ssd1309_takes_seven_bytes_for_26h() {
+    // SSD1309 §10.23: A dummy, B start page, C interval, D end page, E dummy,
+    // F start column, G end column.
+    let dev = ssd1309();
+    for byte in [0x26, 0x00, 0x02, 0x07, 0x05, 0x00, 0x08, 0x78] {
+        cmd(&dev, byte);
+    }
+    let regs = dev.registers();
+    assert_eq!(regs.scroll, [0x00, 0x02, 0x07, 0x05, 0x00, 0x08, 0x78]);
+    assert_eq!(regs.start_line, 0);
+    assert_eq!(
+        regs.column, 0,
+        "no byte of the seven ran as a column address"
+    );
+    assert_eq!(dev.unlisted_commands(), 0);
+    // And the stream is still in sync.
+    dot(&dev, 3, 17, 5);
+    assert_eq!(dev.gddram(3, 17), Some(1 << 5));
+}
+
+#[test]
+fn the_ssd1306_still_counts_six_and_five() {
+    // The same seven-byte `29h` on an SSD1306 is five parameters and two
+    // commands: the SSD1306 Rev 1.1 table, which this model keeps.
+    let dev = oled();
+    for byte in [0x29, 0x01, 0x07, 0x05, 0x07, 0x01, 0x00, 0x7f] {
+        cmd(&dev, byte);
+    }
+    assert_eq!(dev.registers().start_line, 63);
+}
+
+#[test]
+fn an_ssd1309_has_no_charge_pump_and_takes_8dh_with_its_byte() {
+    let dev = ssd1309();
+    cmd(&dev, 0x8d);
+    cmd(&dev, 0x14);
+    assert_eq!(dev.unlisted_commands(), 1);
+    let regs = dev.registers();
+    assert_eq!(regs.column, 0, "`14h` was not run as a column address");
+    assert_eq!(regs.charge_pump, Registers::new().charge_pump);
+    assert_eq!(regs.clock, 0x70, "SSD1309 Table 9-5's reset clock");
+    assert_eq!(regs.vcomh, 0x34, "SSD1309 Table 9-5's reset VCOMH");
+}
+
+#[test]
+fn an_ssd1309_gpio_is_recorded() {
+    let dev = ssd1309();
+    assert_eq!(dev.registers().gpio, 0x02);
+    cmd(&dev, 0xdc);
+    cmd(&dev, 0x03);
+    assert_eq!(dev.registers().gpio, 0x03);
+    assert_eq!(dev.unlisted_commands(), 0);
+}
+
+#[test]
+fn an_ssd1309_command_lock_ignores_everything_but_fdh() {
+    let dev = ssd1309();
+    cmd(&dev, 0xfd);
+    cmd(&dev, 0x16); // SSD1309 §10.22: lock
+    assert!(dev.registers().locked);
+    // Neither commands nor memory reach the part.
+    cmd(&dev, 0xaf);
+    cmd(&dev, 0x81);
+    cmd(&dev, 0x10);
+    data(&dev, 0xff);
+    assert!(!dev.registers().display_on);
+    assert_eq!(dev.registers().contrast, RESET_CONTRAST);
+    assert_eq!(dev.gddram(0, 0), Some(0));
+    // `FDh 12h` unlocks, and the part answers again.
+    cmd(&dev, 0xfd);
+    cmd(&dev, 0x12);
+    assert!(!dev.registers().locked);
+    cmd(&dev, 0xaf);
+    data(&dev, 0x81);
+    assert!(dev.registers().display_on);
+    assert_eq!(dev.gddram(0, 0), Some(0x81));
+    // The SSD1306 has no `FDh`: on it the pair is an unlisted byte and a
+    // column address.
+    let plain = oled();
+    cmd(&plain, 0xfd);
+    cmd(&plain, 0x16);
+    assert!(!plain.registers().locked);
+    assert_eq!(plain.unlisted_commands(), 1);
+}
+
+#[test]
+fn an_ssd1309_content_scroll_moves_the_ram_window_one_column() {
+    let dev = ssd1309();
+    // Page 2, columns 8, 9 and 120; page 6 column 9 outside the window.
+    for (page, column) in [(2u8, 8u8), (2, 9), (2, 120), (6, 9)] {
+        cmd(&dev, 0xb0 | page);
+        cmd(&dev, column & 0x0f);
+        cmd(&dev, 0x10 | (column >> 4));
+        data(&dev, column);
+    }
+    // SSD1309 Table 10-4: `2Dh`, left, pages 2..5, columns 8..120.
+    for byte in [0x2d, 0x00, 0x02, 0x01, 0x05, 0x00, 0x08, 0x78] {
+        cmd(&dev, byte);
+    }
+    assert_eq!(dev.gddram(2, 8), Some(9));
+    assert_eq!(dev.gddram(2, 119), Some(120));
+    assert_eq!(
+        dev.gddram(2, 120),
+        Some(8),
+        "the column that left comes back"
+    );
+    assert_eq!(dev.gddram(6, 9), Some(9), "outside the window, untouched");
+    // `2Ch` puts it back.
+    for byte in [0x2c, 0x00, 0x02, 0x01, 0x05, 0x00, 0x08, 0x78] {
+        cmd(&dev, byte);
+    }
+    assert_eq!(dev.gddram(2, 8), Some(8));
+    assert_eq!(dev.gddram(2, 9), Some(9));
+    assert_eq!(dev.gddram(2, 120), Some(120));
+    assert_eq!(dev.unlisted_commands(), 0);
+}
+
+#[test]
+fn an_ssd1309_snapshot_round_trips_mid_scroll_setup() {
+    let dev = ssd1309();
+    for byte in INIT {
+        cmd(&dev, *byte);
+    }
+    for i in 0..1024 {
+        data(&dev, checkerboard_byte(i));
+    }
+    for byte in [0xdc, 0x01, 0x29, 0x01, 0x07, 0x05, 0x07, 0x01, 0x00] {
+        cmd(&dev, byte);
+    }
+    let other = ssd1309();
+    restore(&other, &saved(&dev));
+    assert_eq!(other.registers(), dev.registers());
+    // The seventh byte lands as `G` on both.
+    cmd(&dev, 0x7f);
+    cmd(&other, 0x7f);
+    assert_eq!(other.registers().scroll[6], 0x7f);
+    assert_eq!(other.registers().start_line, 0);
+    assert_eq!(saved(&other), saved(&dev));
+}
+
+#[test]
+fn a_v1_chunk_migrates_to_the_seven_byte_layout() {
+    let dev = oled();
+    for byte in INIT {
+        cmd(&dev, *byte);
+    }
+    data(&dev, 0x5a);
+    cmd(&dev, 0x26);
+    cmd(&dev, 0x00); // one parameter of six in flight
+    let bytes = saved(&dev);
+    let reader = StateReader::new(&bytes).unwrap();
+    let (_, version, v2) = reader.load_raw("oled").unwrap();
+    assert_eq!(version, 2);
+
+    // A v1 chunk is this one without the seventh scroll byte, the GPIO and
+    // lock registers, and the seventh argument byte — all at the values the
+    // migration fills in, so the round trip must be exact.
+    let ram_len = 8 + dev.contents().len();
+    let scroll7 = ram_len + 8 + 23 + 6;
+    let new_regs = scroll7 + 1 + 2;
+    let arg7 = new_regs + 2 + 3 + 6;
+    let mut v1 = v2.to_vec();
+    v1.remove(arg7);
+    v1.drain(new_regs..new_regs + 2);
+    v1.remove(scroll7);
+
+    let mut table = Migrations::new();
+    migrations(&mut table).unwrap();
+    let up = table
+        .upgrade(CLASS_NAME, 1, 2, alloc::borrow::Cow::Borrowed(&v1))
+        .unwrap();
+    assert_eq!(&*up, v2);
+
+    let other = oled();
+    other
+        .load(&mut crate::core::state::ChunkReader::new(&up))
+        .unwrap();
+    assert_eq!(other.registers(), dev.registers());
+    assert_eq!(other.contents(), dev.contents());
+}

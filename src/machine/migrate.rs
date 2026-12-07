@@ -149,6 +149,8 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::dev::amiga::akiko::migrations(&mut migrations)?;
     #[cfg(feature = "dev-st25dv")]
     crate::dev::st25dv::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-ssd1306")]
+    crate::dev::solomon::ssd1306::migrations(&mut migrations)?;
     #[cfg(feature = "dev-stm32-rcc")]
     crate::dev::stm32::rcc::migrations(&mut migrations)?;
     #[cfg(feature = "dev-stm32-pwr")]

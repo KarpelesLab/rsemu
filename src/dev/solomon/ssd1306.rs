@@ -12,8 +12,11 @@
 //! # Sources
 //!
 //! * Solomon Systech **SSD1306** Advance Information, Rev 1.1 (April 2008),
-//!   cited as §. The SSD1309 is the same command set at 128×64 with a different
-//!   charge pump, and is a [`Variant`] of this model rather than a file.
+//!   cited as §.
+//! * Solomon Systech **SSD1309** Advance Information, Rev 1.1 (July 2011),
+//!   cited as "SSD1309 §n" / "SSD1309 Table n". The SSD1306's command set with
+//!   a handful of differences, and so a [`Variant`] of this model rather than a
+//!   file — see "The SSD1309" below.
 //! * Sino Wealth **SH1106** datasheet Rev 0.1, for the differences [`Variant`]
 //!   names. It is a *different vendor's* part and not a Solomon one; it lives
 //!   here because a driver treats it as an SSD1306 with two quirks, and
@@ -59,6 +62,29 @@
 //! path on a write-only bus, do nothing. The reset values are the SH1107's
 //! own: contrast `80h`, multiplex 128, clock `50h`, VCOM `35h` (SH1107
 //! command table).
+//!
+//! # The SSD1309
+//!
+//! Its Rev 1.1 command table (Table 9-1 to 9-5) is the SSD1306's, except:
+//!
+//! * **`26h`/`27h` and `29h`/`2Ah` take seven bytes**, A..G (SSD1309 §10.23,
+//!   §10.24): the SSD1306's six and five, plus a start (`F`) and end (`G`)
+//!   column. `29h`'s `A` is no longer a dummy but "horizontal scroll by one
+//!   column or not". A stream counted the SSD1306's way runs `F` and `G` as
+//!   commands, and `G`'s usual `7Fh` lands as start line 63.
+//! * **`2Ch`/`2Dh`**, content scroll: seven bytes in the same layout, and it
+//!   moves the RAM window one column right or left, once, on the spot
+//!   (SSD1309 §10.28). This one is modelled, because it changes GDDRAM.
+//! * **`DCh`** sets a GPIO pin's mode and **`FDh`** locks the interface; both
+//!   take one byte. While locked (`FDh` with `A[2]` set) the part ignores every
+//!   data byte and every command but `FDh` (SSD1309 §10.22).
+//! * **No `8Dh`**: VCC is external and there is no charge pump. The table
+//!   lists no such command, so it is counted as unlisted — but taken *with*
+//!   its parameter byte, because firmware ported from an SSD1306 sends
+//!   `8Dh 14h` and the alternative reading runs `14h` as a column address.
+//! * The reset clock is `70h` and the reset VCOMH level `34h` (Table 9-5); the
+//!   scroll interval table differs too (`100b` = 2 frames … `111b` = 1), which
+//!   matters only to a model that animates, and this one does not.
 //!
 //! # GDDRAM, and the one thing everyone gets wrong
 //!
@@ -155,8 +181,9 @@
 //!
 //! **The scroll commands `26h`-`2Fh` and `A3h` are parsed and recorded but do
 //! not animate.** Their parameter counts are honoured exactly — six for
-//! `26h`/`27h`, five for `29h`/`2Ah`, two for `A3h` — so a stream that uses them
-//! stays in sync, which is the failure that would actually corrupt a picture.
+//! `26h`/`27h` and five for `29h`/`2Ah` on an SSD1306, seven for both on an
+//! SSD1309, two for `A3h` — so a stream that uses them stays in sync, which is
+//! the failure that would actually corrupt a picture.
 //! What is missing is the motion: §10.2.3 scrolls by one column every `n`
 //! *frames*, and this device has no frames (see [`crate::dev::lcd::panel`]), so
 //! there is no honest tick to move it on. Anything that scrolls would be a made
@@ -199,7 +226,11 @@ mod tests;
 const CLASS_NAME: &str = "solomon.ssd1306";
 
 /// The snapshot chunk version. Bump with the encoding, never on its own.
-const STATE_VERSION: u32 = 1;
+///
+/// v2 grew the scroll parameters and the pending-command buffer from six bytes
+/// to seven (the SSD1309's `26h`/`29h`/`2Ch` take A..G), and added `DCh`'s GPIO
+/// and `FDh`'s command lock; [`migrations`] carries a v1 chunk forward.
+const STATE_VERSION: u32 = 2;
 
 /// Rows in one GDDRAM page (§8.7).
 pub const PAGE_ROWS: u32 = 8;
@@ -228,6 +259,18 @@ const RESET_PRECHARGE: u8 = 0x22;
 const RESET_COM_PINS: u8 = 0x12;
 /// The reset VCOMH deselect level, `20h` (§10.1.23).
 const RESET_VCOMH: u8 = 0x20;
+/// The SSD1309's reset clock: divide ratio 1, oscillator `0111b` (SSD1309
+/// Rev 1.1 Table 9-5, the value its revision history says was corrected from
+/// `1000b`).
+const SSD1309_RESET_CLOCK: u8 = 0x70;
+/// The SSD1309's reset VCOMH deselect level, `34h` (SSD1309 Table 9-5).
+const SSD1309_RESET_VCOMH: u8 = 0x34;
+/// The SSD1309's reset GPIO setting: the pin driven low (SSD1309 Table 9-4).
+const SSD1309_RESET_GPIO: u8 = 0x02;
+
+/// The most parameter bytes any command of the family takes: the SSD1309's
+/// `26h`/`27h`, `29h`/`2Ah` and `2Ch`/`2Dh`, A..G.
+const MAX_ARGS: usize = 7;
 
 /// The I²C control byte's `Co` bit (§8.1.5.1).
 const CONTROL_CO: u8 = 1 << 7;
@@ -251,9 +294,10 @@ pub enum Variant {
     /// modes, the scroll commands.
     #[default]
     Ssd1306,
-    /// Solomon Systech SSD1309. Command-compatible with the SSD1306; the
-    /// differences are the charge pump and the panel it is bonded to, neither
-    /// of which a model can show.
+    /// Solomon Systech SSD1309. The SSD1306's command set with its scroll
+    /// setups grown to seven bytes, a one-shot content scroll (`2Ch`/`2Dh`), a
+    /// GPIO (`DCh`), a command lock (`FDh`), and no charge pump (`8Dh`) — the
+    /// module docs' "The SSD1309".
     Ssd1309,
     /// Sino Wealth SH1106: **132 columns** of GDDRAM, page addressing only, no
     /// scroll, and a `30h`-`33h` pump-voltage command the Solomon parts do not
@@ -349,6 +393,12 @@ impl Variant {
                 regs.clock = 0x50;
                 regs.vcomh = 0x35;
                 regs.dc_dc = 0x81;
+            }
+            Variant::Ssd1309 => {
+                regs.page_range = (0, (height / PAGE_ROWS) as u8 - 1);
+                regs.multiplex = (height - 1) as u8;
+                regs.clock = SSD1309_RESET_CLOCK;
+                regs.vcomh = SSD1309_RESET_VCOMH;
             }
             _ => {
                 regs.page_range = (0, (height / PAGE_ROWS) as u8 - 1);
@@ -579,11 +629,18 @@ pub struct Registers {
     /// `2Fh`/`2Eh`: whether scrolling is armed. Recorded; nothing moves — see
     /// the module docs.
     pub scrolling: bool,
-    /// The last `26h`/`27h`/`29h`/`2Ah` parameter list, and `A3h`'s two.
-    /// Recorded; inert.
-    pub scroll: [u8; 6],
+    /// The last `26h`/`27h`/`29h`/`2Ah` parameter list, A first: six or five
+    /// bytes on an SSD1306, seven (A..G) on an SSD1309, and the bytes a
+    /// shorter list does not reach left as they were. Recorded; inert.
+    pub scroll: [u8; MAX_ARGS],
     /// `A3h`: the fixed and scrolling row counts. Recorded; inert.
     pub scroll_area: (u8, u8),
+    /// `DCh` on the SSD1309: the GPIO pin's mode, `A[1:0]`. Recorded; inert,
+    /// as no board here wires the pin.
+    pub gpio: u8,
+    /// `FDh` on the SSD1309: `true` while the interface is locked, when every
+    /// command but `FDh` and every data byte is ignored (SSD1309 §10.22).
+    pub locked: bool,
 }
 
 impl Default for Registers {
@@ -619,8 +676,13 @@ impl Registers {
             vcomh: RESET_VCOMH,
             dc_dc: 0x8b,
             scrolling: false,
-            scroll: [0; 6],
+            scroll: [0; MAX_ARGS],
             scroll_area: (0, 64),
+            // SSD1309 Table 9-4's reset, on every part: only the SSD1309
+            // has the register, and one value keeps a migrated chunk equal
+            // to a fresh one.
+            gpio: SSD1309_RESET_GPIO,
+            locked: false,
         }
     }
 }
@@ -679,8 +741,8 @@ struct State {
     regs: Registers,
     /// The command waiting for parameters, and how many it still wants.
     pending: Option<(u8, u8)>,
-    /// Parameters gathered so far. At most six (`26h`).
-    args: [u8; 6],
+    /// Parameters gathered so far. At most seven (the SSD1309's `26h`).
+    args: [u8; MAX_ARGS],
     /// How many of `args` are filled.
     args_len: u8,
     /// The `D/C̅` pin, for 4-wire SPI. High is data.
@@ -887,7 +949,7 @@ impl Ssd1306 {
                     generation: 0,
                     regs,
                     pending: None,
-                    args: [0; 6],
+                    args: [0; MAX_ARGS],
                     args_len: 0,
                     dc: Level::Low,
                     res: Level::High,
@@ -1050,6 +1112,14 @@ impl Shared {
     /// One byte from any transport.
     fn feed(&self, data: bool, byte: u8) {
         let mut state = self.state.lock();
+        if state.regs.locked {
+            // SSD1309 §10.22: a locked interface takes no memory access and
+            // no command but the one that unlocks it.
+            if !data {
+                self.locked_command(&mut state, byte);
+            }
+            return;
+        }
         if data {
             self.write_ram(&mut state, byte);
         } else {
@@ -1117,6 +1187,15 @@ impl Shared {
         }
     }
 
+    /// A command byte while `FDh` holds the interface locked: only `FDh` and
+    /// its parameter are heard (SSD1309 §10.22, "the OLED driver IC ignore all
+    /// the commands (except FDh 12h A[2]=0b) during the Lock state").
+    fn locked_command(&self, state: &mut State, byte: u8) {
+        if byte == 0xfd || matches!(state.pending, Some((0xfd, _))) {
+            self.command(state, byte);
+        }
+    }
+
     /// A command byte, or one of the parameters a previous one is waiting for.
     fn command(&self, state: &mut State, byte: u8) {
         if let Some((cmd, wanted)) = state.pending {
@@ -1159,6 +1238,27 @@ impl Shared {
             };
         }
         let solomon = self.variant.has_addressing_modes();
+        if self.variant == Variant::Ssd1309 {
+            match cmd {
+                // SSD1309 Table 9-2, §10.23/§10.24/§10.28: the scroll setups
+                // and the content scroll take A..G, seven bytes each — one
+                // more than the SSD1306's `26h` and two more than its `29h`.
+                // Counting six or five here leaves `F`/`G` to be run as
+                // commands, and the usual `G = 7Fh` lands as start line 63.
+                0x26 | 0x27 | 0x29 | 0x2a | 0x2c | 0x2d => return 7,
+                // SSD1309 Table 9-4/§10.20, Table 9-1/§10.22: GPIO and the
+                // command lock, both double-byte.
+                0xdc | 0xfd => return 1,
+                // `8Dh` is not on the SSD1309's command table: VCC is external
+                // and there is no pump. Firmware carried over from an SSD1306
+                // still sends `8Dh 14h`, and what the silicon does with a
+                // pattern it does not list is unspecified ("unexpected
+                // results can occur", Table 9-6's note). Taking the pair as
+                // one unlisted command keeps the `14h` from landing as a
+                // column address, which is the reading that disturbs nothing.
+                _ => {}
+            }
+        }
         match cmd {
             0x81 | 0x8d | 0xa8 | 0xd3 | 0xd5 | 0xd9 | 0xda | 0xdb => 1,
             // SH1106 `ADh`, DC-DC control mode set: one parameter. The Solomon
@@ -1229,12 +1329,17 @@ impl Shared {
                 state.regs.page = lo;
                 visible = false;
             }
-            // §10.2.1-§10.2.4: scroll setup. Recorded, inert — module docs.
+            // §10.2.1-§10.2.4 (SSD1309 §10.23/§10.24): scroll setup.
+            // Recorded, inert — module docs.
             0x26 | 0x27 | 0x29 | 0x2a if self.variant.has_addressing_modes() => {
                 for (slot, byte) in state.regs.scroll.iter_mut().zip(args) {
                     *slot = *byte;
                 }
                 visible = false;
+            }
+            // SSD1309 §10.28: content scroll, one column, once.
+            0x2c | 0x2d if self.variant == Variant::Ssd1309 => {
+                Shared::content_scroll(state, cmd == 0x2d, args);
             }
             0x2e if self.variant.has_addressing_modes() => {
                 state.regs.scrolling = false;
@@ -1279,6 +1384,11 @@ impl Shared {
                     state.regs.multiplex = arg & 0x3f;
                 }
             }
+            // The SSD1309 has no pump; see `parameters`.
+            0x8d if self.variant == Variant::Ssd1309 => {
+                state.unlisted = state.unlisted.saturating_add(1);
+                visible = false;
+            }
             // §10.1.9: charge pump. Recorded; inert.
             0x8d => {
                 state.regs.charge_pump = arg;
@@ -1320,6 +1430,16 @@ impl Shared {
                 state.regs.vcomh = arg;
                 visible = false;
             }
+            // SSD1309 §10.20: GPIO. Recorded; inert.
+            0xdc if self.variant == Variant::Ssd1309 => {
+                state.regs.gpio = arg & 0x03;
+                visible = false;
+            }
+            // SSD1309 §10.22: command lock, `A[2]`.
+            0xfd if self.variant == Variant::Ssd1309 => {
+                state.regs.locked = arg & 0x04 != 0;
+                visible = false;
+            }
             // §10.1.24: NOP.
             0xe3 => visible = false,
             _ => {
@@ -1330,6 +1450,37 @@ impl Shared {
         if visible {
             state.generation = state.generation.wrapping_add(1);
         }
+    }
+
+    /// SSD1309 `2Ch`/`2Dh` (§10.28, Table 9-2): move the RAM inside the window
+    /// — pages `B..=D`, columns `F..=G` — one column right (`2Ch`) or left
+    /// (`2Dh`), once.
+    ///
+    /// The column that leaves one end comes back in at the other, as the
+    /// continuous scroll's Figures 10-7/10-8 draw it; Table 10-4's flow
+    /// rewrites that column straight after ("Write RAM on the beginning
+    /// column"), so a driver following it cannot tell the rotation from a
+    /// fill. The window is in RAM columns, so it moves before `A0h`/`A1h` maps
+    /// the picture to the glass. A backwards or one-column window (§10.28's
+    /// notes require `D >= B` and `G > F`) moves nothing.
+    fn content_scroll(state: &mut State, left: bool, args: &[u8]) {
+        let at = |i: usize| args.get(i).copied().unwrap_or(0);
+        let (first_page, last_page) = (at(1) & 0x07, at(3) & 0x07);
+        let (first, last) = (usize::from(at(5) & 0x7f), usize::from(at(6) & 0x7f));
+        if last_page < first_page || last <= first {
+            return;
+        }
+        for page in first_page..=last_page {
+            let base = usize::from(page) * 128;
+            if let Some(row) = state.ram.get_mut(base + first..=base + last) {
+                if left {
+                    row.rotate_left(1);
+                } else {
+                    row.rotate_right(1);
+                }
+            }
+        }
+        state.generation = state.generation.wrapping_add(1);
     }
 
     /// The commands the SH1107 spells differently from the SH1106, or has
@@ -1757,6 +1908,8 @@ impl Device for Ssd1306 {
         }
         w.write_u8(r.scroll_area.0)?;
         w.write_u8(r.scroll_area.1)?;
+        w.write_u8(r.gpio)?;
+        w.write_bool(r.locked)?;
         // The half-finished command, so a snapshot taken between `81h` and its
         // parameter resumes rather than reading the contrast as a command.
         w.write_bool(state.pending.is_some())?;
@@ -1815,12 +1968,14 @@ impl Device for Ssd1306 {
             *slot = r.read_u8()?;
         }
         regs.scroll_area = (r.read_u8()?, r.read_u8()?);
+        regs.gpio = r.read_u8()?;
+        regs.locked = r.read_bool()?;
         // Both fields are always written, so both are always read: a
         // conditional decode would desynchronise the rest of the chunk.
         let has_pending = r.read_bool()?;
         let cmd = r.read_u8()?;
         let wanted = r.read_u8()?;
-        let mut args = [0u8; 6];
+        let mut args = [0u8; MAX_ARGS];
         for slot in &mut args {
             *slot = r.read_u8()?;
         }
@@ -2032,6 +2187,44 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// [`Error::Config`] if the class is already bound.
 pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Ssd1306::new(props)?)))
+}
+
+/// Register the snapshot steps that carry an older `solomon.ssd1306` chunk
+/// forward.
+///
+/// v1 -> v2 widens the scroll parameters and the pending-command buffer from
+/// six bytes to seven, the seventh zero (a v1 build never stored one), and
+/// puts `DCh`'s GPIO at its SSD1309 reset (`10b`, pin low) and the `FDh`
+/// lock open after the vertical scroll area. A v1 SSD1309 that was
+/// mid-way through a scroll setup resumes waiting for the six or five bytes
+/// it was counting, which is what it would have done.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered for this class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 1, |r, out| {
+        let ram = r.read_bytes()?;
+        out.write_bytes(ram)?;
+        out.write_u64(r.read_u64()?)?;
+        // `mode` to `scrolling`: twenty-three one-byte fields, unchanged.
+        out.extend_from_slice(r.take(23)?);
+        out.extend_from_slice(r.take(6)?);
+        out.write_u8(0)?;
+        // `scroll_area`, then the two new registers.
+        out.extend_from_slice(r.take(2)?);
+        out.write_u8(SSD1309_RESET_GPIO)?;
+        out.write_bool(false)?;
+        // `pending`, its command and count, then the arguments.
+        out.extend_from_slice(r.take(3)?);
+        out.extend_from_slice(r.take(6)?);
+        out.write_u8(0)?;
+        // `args_len` onward — I2C phase, the unlisted count, both front
+        // ends — is unchanged.
+        let rest = r.take(r.remaining())?;
+        out.extend_from_slice(rest);
+        Ok(())
+    })
 }
 
 /// What the validator should know about `solomon.ssd1306`.

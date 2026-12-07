@@ -36,6 +36,8 @@ const CLASSES: &[&str] = &[
     crate::dev::snes::scpu::CLASS_NAME,
     #[cfg(feature = "dev-st25dv")]
     "st.st25dv",
+    #[cfg(feature = "dev-ssd1306")]
+    "solomon.ssd1306",
     #[cfg(feature = "dev-stm32-rcc")]
     "st.rcc",
     #[cfg(feature = "dev-stm32-pwr")]
