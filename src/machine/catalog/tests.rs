@@ -282,51 +282,75 @@ fn every_shipped_machine_resumes_from_its_own_snapshot() {
     }
 }
 
-/// The [`Catalog`] value and the free functions are one catalog: every
-/// shipped board, built through each, comes out with the same state hash —
-/// at power-on and after running. This is what lets the families take the
-/// registration over one at a time (`docs/split/design.md` §5, A4) with a
-/// test that says whether anything moved.
+/// Every family, composed **alone** into an empty [`Catalog`], builds each of
+/// its boards: the families a board's description names come with it, which
+/// is what lets a downstream depend on one family and run its boards
+/// (`docs/split/design.md` §6). And the board comes out of that small catalog
+/// with the full composition's state hash — at power-on and after running —
+/// so registering a subset changes nothing about the machine.
+///
+/// A board a family pulls in through another family's registration is tested
+/// once, in the first family (in [`compose`] order) whose catalog has it.
 #[test]
-fn a_composed_catalog_builds_every_board_the_free_functions_do() {
+fn each_family_alone_builds_its_boards() {
     use crate::core::clock::GlobalTime;
+    use alloc::collections::BTreeSet;
     const SPAN: GlobalTime = GlobalTime::from_nanos(200_000);
-    let composed = compose().expect("the catalog composes");
-    assert_eq!(composed.machines(), machines().as_slice());
-    assert_eq!(composed.templates(), templates().as_slice());
-    assert!(composed.has_family("rsemu"));
-    let registry = registry().expect("a registry");
-    for entry in machines() {
-        assert_eq!(composed.builtins(entry.name), builtins(entry.name));
-        assert_eq!(
-            composed.generated_firmware(entry.name).is_some(),
-            has_generated_bios(entry.name),
-            "{}",
-            entry.name
-        );
-        let params = small_memory(entry.source);
-        let fill = |mut options: BuildOptions| {
-            for slot in entry.media {
-                options
-                    .realize
-                    .media
-                    .insert(*slot, fixture(entry.name, slot));
+    let full = compose().expect("the catalog composes");
+    assert_eq!(full.machines(), machines().as_slice());
+    assert_eq!(full.templates(), templates().as_slice());
+    let mut seen = BTreeSet::new();
+    for (key, register) in families() {
+        let mut alone = Catalog::new();
+        register(&mut alone).unwrap_or_else(|e| panic!("{key}: {e}"));
+        if key == "rsemu-boards" {
+            // The boards no family has taken over yet: they need the rest.
+            seen.extend(alone.machines().iter().map(|m| m.name));
+            continue;
+        }
+        assert!(alone.has_family(key), "{key} registers under its own key");
+        for entry in alone.machines() {
+            if !seen.insert(entry.name) {
+                continue;
             }
-            options.resolve.params.extend(params.iter().cloned());
-            options
-        };
-        let old = fill(build_options().expect("this build's classes"));
-        let new = fill(composed.build_options());
-        let mut a = crate::machine::build(entry.name, entry.source, &registry, &old)
-            .unwrap_or_else(|e| panic!("{}: {e}", entry.name));
-        let mut b = crate::machine::build(entry.name, entry.source, composed.registry(), &new)
-            .unwrap_or_else(|e| panic!("{}: {e}", entry.name));
-        let hash = |m: &Machine| m.state_hash().expect("a deterministic board hashes");
-        assert_eq!(hash(&a), hash(&b), "{}: at power-on", entry.name);
-        a.run_for(SPAN).expect("it runs");
-        b.run_for(SPAN).expect("it runs");
-        assert_eq!(hash(&a), hash(&b), "{}: after running", entry.name);
+            assert_eq!(full.builtins(entry.name), alone.builtins(entry.name));
+            assert_eq!(
+                full.generated_firmware(entry.name).is_some(),
+                alone.generated_firmware(entry.name).is_some(),
+                "{}",
+                entry.name
+            );
+            let params = small_memory(entry.source);
+            let fill = |mut options: BuildOptions| {
+                for slot in entry.media {
+                    options
+                        .realize
+                        .media
+                        .insert(*slot, fixture(entry.name, slot));
+                }
+                options.resolve.params.extend(params.iter().cloned());
+                options
+            };
+            let build = |c: &Catalog| {
+                crate::machine::build(
+                    entry.name,
+                    entry.source,
+                    c.registry(),
+                    &fill(c.build_options()),
+                )
+                .unwrap_or_else(|e| panic!("{key}: {}: {e}", entry.name))
+            };
+            let mut a = build(&full);
+            let mut b = build(&alone);
+            let hash = |m: &Machine| m.state_hash().expect("a deterministic board hashes");
+            assert_eq!(hash(&a), hash(&b), "{key}: {}: at power-on", entry.name);
+            a.run_for(SPAN).expect("it runs");
+            b.run_for(SPAN).expect("it runs");
+            assert_eq!(hash(&a), hash(&b), "{key}: {}: after running", entry.name);
+        }
     }
+    let every: BTreeSet<&str> = full.machines().iter().map(|m| m.name).collect();
+    assert_eq!(seen, every, "every board belongs to some family");
 }
 
 /// [`Catalog::build`] is [`build_catalog_with_hosts`], packaged — for a board

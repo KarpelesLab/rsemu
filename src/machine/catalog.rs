@@ -87,15 +87,10 @@ impl crate::machine::IncludeLoader for ShippedIncludes {
 /// [`ShippedIncludes`] for what an `include` can name through it.
 #[must_use]
 pub fn includes() -> Includes {
-    let mut table = Includes::new();
-    for m in machines() {
-        table.insert(m.name, m.source);
-    }
-    for (name, source) in templates() {
-        table.insert(name, source);
-    }
-    table
+    compose().map(|c| c.includes()).unwrap_or_default()
 }
+
+// The boards, re-exported from the families that ship them.
 
 /// The NTSC NES, when this build has a 6502 and a cartridge to put in it.
 #[cfg(feature = "machine-nes")]
@@ -1455,23 +1450,10 @@ pub static ARM64_VIRT_SMP: CatalogEntry = CatalogEntry {
 #[allow(unused_mut, clippy::vec_init_then_push)]
 #[must_use]
 pub fn templates() -> Vec<(&'static str, &'static str)> {
-    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
-    #[cfg(feature = "machine-st31h320")]
-    out.push((
-        "st31h320-chip",
-        include_str!("../../machines/st31h320-chip.machine"),
-    ));
-    #[cfg(feature = "machine-stm32f042")]
-    out.push((
-        "stm32f042-chip",
-        include_str!("../../machines/stm32f042-chip.machine"),
-    ));
-    #[cfg(feature = "machine-stm32c011")]
-    out.push((
-        "stm32c011-chip",
-        include_str!("../../machines/stm32c011-chip.machine"),
-    ));
-    out
+    compose()
+        .expect("this build's families compose")
+        .templates()
+        .to_vec()
 }
 
 /// The text of one chip template this build ships, by name.
@@ -1502,177 +1484,16 @@ pub fn template(name: &str) -> Option<&'static str> {
 #[allow(unused_mut, clippy::vec_init_then_push)]
 #[must_use]
 pub fn machines() -> Vec<&'static CatalogEntry> {
-    let mut out: Vec<&'static CatalogEntry> = Vec::new();
-    #[cfg(feature = "machine-apple1")]
-    out.push(&APPLE1);
-    #[cfg(feature = "machine-a64-mini")]
-    out.push(&A64_MINI);
-    #[cfg(feature = "machine-arm64-virt")]
-    out.push(&ARM64_VIRT);
-    #[cfg(feature = "machine-arm64-virt")]
-    out.push(&ARM64_VIRT_SMP);
-    #[cfg(feature = "machine-alphard-navi")]
-    out.push(&ALPHARD_NAVI);
-    #[cfg(feature = "machine-arm926")]
-    out.push(&ARM926);
-    #[cfg(feature = "machine-raspi0")]
-    out.push(&RASPI0);
-    #[cfg(feature = "machine-seedsigner")]
-    out.push(&SEEDSIGNER);
-    #[cfg(feature = "machine-esp32")]
-    out.push(&ESP32);
-    #[cfg(feature = "machine-esp32s3")]
-    out.push(&ESP32S3);
-    #[cfg(feature = "machine-beneater")]
-    out.push(&BENEATER_6502);
-    #[cfg(feature = "machine-gameboy")]
-    out.push(&GAMEBOY);
-    #[cfg(feature = "machine-m68k-mini")]
-    out.push(&M68K_MINI);
-    #[cfg(feature = "machine-mac-plus")]
-    out.push(&MAC_PLUS);
-    #[cfg(feature = "machine-mac-classic")]
-    out.push(&MAC_CLASSIC);
-    #[cfg(feature = "machine-amiga-a500")]
-    out.push(&AMIGA_A500);
-    #[cfg(feature = "machine-amiga-a600")]
-    out.push(&AMIGA_A600);
-    #[cfg(feature = "machine-amiga-a1200")]
-    out.push(&AMIGA_A1200);
-    #[cfg(feature = "machine-amiga-a3000")]
-    out.push(&AMIGA_A3000);
-    #[cfg(feature = "machine-amiga-a4000")]
-    out.push(&AMIGA_A4000);
-    #[cfg(feature = "machine-amiga-a4000t")]
-    out.push(&AMIGA_A4000T);
-    #[cfg(feature = "machine-amiga-a500plus")]
-    out.push(&AMIGA_A500PLUS);
-    #[cfg(feature = "machine-amiga-cd32")]
-    out.push(&AMIGA_CD32);
-    #[cfg(feature = "machine-mips-mini")]
-    out.push(&MIPS_MINI);
-    #[cfg(feature = "machine-ne2k-mini")]
-    out.push(&NE2K_MINI);
-    #[cfg(feature = "machine-ahci-mini")]
-    out.push(&AHCI_MINI);
-    #[cfg(feature = "machine-nvme-mini")]
-    out.push(&NVME_MINI);
-    #[cfg(feature = "machine-pc-at")]
-    out.push(&PC_AT);
-    #[cfg(feature = "machine-pc-at-smp")]
-    out.push(&PC_AT_SMP);
-    #[cfg(feature = "machine-pc-apic")]
-    out.push(&PC_APIC);
-    #[cfg(feature = "machine-q35")]
-    out.push(&Q35);
-    #[cfg(feature = "machine-q35-linux")]
-    out.push(&Q35_LINUX);
-    #[cfg(feature = "machine-q35-linux-smp")]
-    out.push(&Q35_LINUX_SMP);
-    #[cfg(feature = "machine-q35-uefi")]
-    out.push(&Q35_UEFI);
-    #[cfg(feature = "machine-pc64")]
-    out.push(&PC64);
-    #[cfg(feature = "machine-nes")]
-    out.push(&NES_NTSC);
-    #[cfg(feature = "machine-nes")]
-    out.push(&NES_PAL);
-    #[cfg(feature = "machine-riscv-virt")]
-    out.push(&RISCV_VIRT);
-    #[cfg(feature = "machine-riscv-virt")]
-    out.push(&RISCV_VIRT_SMP);
-    #[cfg(feature = "machine-sms")]
-    out.push(&SMS_NTSC);
-    #[cfg(feature = "machine-sms")]
-    out.push(&SMS_PAL);
-    #[cfg(feature = "machine-oled-spi")]
-    out.push(&OLED_SPI);
-    #[cfg(feature = "machine-tft-spi")]
-    out.push(&TFT_SPI);
-    #[cfg(feature = "machine-spi-panel")]
-    out.push(&SPI_PANEL);
-    #[cfg(feature = "machine-spi-flash")]
-    out.push(&SPI_FLASH);
-    #[cfg(feature = "machine-stm32f407")]
-    out.push(&STM32F407);
-    #[cfg(feature = "machine-stm32f427")]
-    out.push(&STM32F427);
-    #[cfg(feature = "machine-stm32f469")]
-    out.push(&STM32F469);
-    #[cfg(feature = "machine-stm32u575")]
-    out.push(&STM32U575);
-    #[cfg(feature = "machine-stm32u585")]
-    out.push(&STM32U585);
-    #[cfg(feature = "machine-stm32u585-tz")]
-    out.push(&STM32U585_TZ);
-    #[cfg(feature = "machine-snes")]
-    out.push(&SNES_NTSC);
-    #[cfg(feature = "machine-snes")]
-    out.push(&SNES_PAL);
-    #[cfg(feature = "machine-stm32wb55")]
-    out.push(&STM32WB55);
-    #[cfg(feature = "machine-stm32wb35")]
-    out.push(&STM32WB35);
-    #[cfg(feature = "machine-stm32l476")]
-    out.push(&STM32L476);
-    #[cfg(feature = "machine-stm32c011")]
-    out.push(&STM32C011);
-    #[cfg(feature = "machine-st31h320")]
-    out.push(&ST31H320);
-    #[cfg(feature = "machine-stm32f042")]
-    out.push(&STM32F042);
-    #[cfg(feature = "machine-stm32f205")]
-    out.push(&STM32F205);
-    #[cfg(feature = "machine-stm32l496")]
-    out.push(&STM32L496);
-    #[cfg(feature = "machine-stm32h743")]
-    out.push(&STM32H743);
-    #[cfg(feature = "machine-stm32h753")]
-    out.push(&STM32H753);
-    #[cfg(feature = "machine-stm32h747")]
-    out.push(&STM32H747);
-    #[cfg(feature = "machine-stm32h757")]
-    out.push(&STM32H757);
-    #[cfg(feature = "machine-stm32l4s5")]
-    out.push(&STM32L4S5);
-    #[cfg(feature = "machine-nrf52832")]
-    out.push(&NRF52832);
-    #[cfg(feature = "machine-nrf52840")]
-    out.push(&NRF52840);
-    #[cfg(feature = "machine-samd51j20a")]
-    out.push(&SAMD51J20A);
-    #[cfg(feature = "machine-bitbox02")]
-    out.push(&BITBOX02);
-    #[cfg(feature = "machine-rp2350a")]
-    out.push(&RP2350A);
-    #[cfg(feature = "machine-rp2350a-riscv")]
-    out.push(&RP2350A_RISCV);
-    #[cfg(feature = "machine-k210")]
-    out.push(&K210_SOC);
-    #[cfg(feature = "machine-k210")]
-    out.push(&K210);
-    #[cfg(feature = "machine-m5stickv")]
-    out.push(&M5STICKV);
-    #[cfg(feature = "machine-maix-amigo")]
-    out.push(&MAIX_AMIGO);
-    #[cfg(feature = "machine-usb-mini")]
-    out.push(&USB_MINI);
-    #[cfg(feature = "machine-xhci-mini")]
-    out.push(&XHCI_MINI);
-    #[cfg(feature = "machine-xhci-pci-mini")]
-    out.push(&XHCI_PCI_MINI);
-    #[cfg(feature = "machine-hub-mini")]
-    out.push(&HUB_MINI);
-    #[cfg(feature = "machine-z80-mini")]
-    out.push(&Z80_MINI);
-    out
+    compose()
+        .expect("this build's families compose")
+        .machines()
+        .to_vec()
 }
 
 /// One shipped machine by name, with or without its `.machine` suffix.
 #[must_use]
 pub fn machine(name: &str) -> Option<&'static CatalogEntry> {
-    let stem = name.strip_suffix(".machine").unwrap_or(name);
-    machines().into_iter().find(|m| m.name == stem)
+    compose().ok()?.machine(name)
 }
 
 /// The images this build carries for `machine`, the first being its default.
@@ -1685,16 +1506,7 @@ pub fn machine(name: &str) -> Option<&'static CatalogEntry> {
 /// machine gets when its slot is left unbound.
 #[must_use]
 pub fn builtins(machine: &str) -> &'static [BuiltinImage] {
-    let stem = machine.strip_suffix(".machine").unwrap_or(machine);
-    match stem {
-        #[cfg(feature = "machine-apple1")]
-        "apple1" => &APPLE1_IMAGES,
-        #[cfg(feature = "machine-beneater")]
-        "beneater-6502" => &BENEATER_IMAGES,
-        #[cfg(feature = "machine-spi-panel")]
-        "spi-panel" => &SPI_PANEL_IMAGES,
-        _ => &[],
-    }
+    compose().map_or(&[], |c| c.builtins(machine))
 }
 
 /// The media slot rsemu's own legacy PC BIOS goes in, on the boards that take
@@ -1716,16 +1528,7 @@ pub const GENERATED_BIOS_SLOT: &str = "bios";
 /// the `fw-pcbios` feature answers `false` for everything.
 #[must_use]
 pub fn has_generated_bios(machine: &str) -> bool {
-    let file = machine.rsplit('/').next().unwrap_or(machine);
-    let stem = file.strip_suffix(".machine").unwrap_or(file);
-    match stem {
-        // `pc-at-smp` is `pc-at` with a second processor, which is the board
-        // this firmware's generated MP and ACPI tables exist to describe
-        // (`tests/pc_at_smp.rs` boots it on exactly this image).
-        #[cfg(all(feature = "fw-pcbios", feature = "machine-pc-at"))]
-        "pc-at" | "pc-at-smp" => true,
-        _ => false,
-    }
+    compose().is_ok_and(|c| c.generated_firmware(machine).is_some())
 }
 
 /// The firmware for `machine`'s `bios` slot, when the user left it unbound.
@@ -1739,18 +1542,8 @@ pub fn has_generated_bios(machine: &str) -> bool {
 /// generator is never the reason a machine will not start.
 #[must_use]
 pub fn generated_bios(machine: &str, file: &str, text: &str) -> Option<Vec<u8>> {
-    if !has_generated_bios(machine) {
-        return None;
-    }
-    #[cfg(feature = "fw-pcbios")]
-    {
-        Some(pcbios_image(file, text))
-    }
-    #[cfg(not(feature = "fw-pcbios"))]
-    {
-        let _ = (file, text);
-        None
-    }
+    let firmware = compose().ok()?.generated_firmware(machine)?;
+    Some((firmware.generate)(file, text))
 }
 
 /// rsemu's own BIOS, assembled for the description `file`/`text`, or the
@@ -1988,7 +1781,210 @@ fn families() -> Vec<(&'static str, Register)> {
     out.push(("dev-sgx", crate::dev::sgx::register));
     #[cfg(feature = "dev-navi")]
     out.push(("dev-navi", crate::dev::navi::register));
+    out.push(("rsemu-boards", unmoved_boards));
     out
+}
+
+/// The boards, chip templates, built-in images and generated firmware no
+/// family has taken over yet (`docs/split/design.md` §5, A5): emptied one
+/// family at a time, then deleted.
+#[allow(unused_variables)]
+fn unmoved_boards(c: &mut Catalog) -> Result<()> {
+    c.family("rsemu-boards", |c| {
+        #[cfg(feature = "machine-apple1")]
+        c.add_machine(&APPLE1)?;
+        #[cfg(feature = "machine-a64-mini")]
+        c.add_machine(&A64_MINI)?;
+        #[cfg(feature = "machine-arm64-virt")]
+        c.add_machine(&ARM64_VIRT)?;
+        #[cfg(feature = "machine-arm64-virt")]
+        c.add_machine(&ARM64_VIRT_SMP)?;
+        #[cfg(feature = "machine-alphard-navi")]
+        c.add_machine(&ALPHARD_NAVI)?;
+        #[cfg(feature = "machine-arm926")]
+        c.add_machine(&ARM926)?;
+        #[cfg(feature = "machine-raspi0")]
+        c.add_machine(&RASPI0)?;
+        #[cfg(feature = "machine-seedsigner")]
+        c.add_machine(&SEEDSIGNER)?;
+        #[cfg(feature = "machine-esp32")]
+        c.add_machine(&ESP32)?;
+        #[cfg(feature = "machine-esp32s3")]
+        c.add_machine(&ESP32S3)?;
+        #[cfg(feature = "machine-beneater")]
+        c.add_machine(&BENEATER_6502)?;
+        #[cfg(feature = "machine-gameboy")]
+        c.add_machine(&GAMEBOY)?;
+        #[cfg(feature = "machine-m68k-mini")]
+        c.add_machine(&M68K_MINI)?;
+        #[cfg(feature = "machine-mac-plus")]
+        c.add_machine(&MAC_PLUS)?;
+        #[cfg(feature = "machine-mac-classic")]
+        c.add_machine(&MAC_CLASSIC)?;
+        #[cfg(feature = "machine-amiga-a500")]
+        c.add_machine(&AMIGA_A500)?;
+        #[cfg(feature = "machine-amiga-a600")]
+        c.add_machine(&AMIGA_A600)?;
+        #[cfg(feature = "machine-amiga-a1200")]
+        c.add_machine(&AMIGA_A1200)?;
+        #[cfg(feature = "machine-amiga-a3000")]
+        c.add_machine(&AMIGA_A3000)?;
+        #[cfg(feature = "machine-amiga-a4000")]
+        c.add_machine(&AMIGA_A4000)?;
+        #[cfg(feature = "machine-amiga-a4000t")]
+        c.add_machine(&AMIGA_A4000T)?;
+        #[cfg(feature = "machine-amiga-a500plus")]
+        c.add_machine(&AMIGA_A500PLUS)?;
+        #[cfg(feature = "machine-amiga-cd32")]
+        c.add_machine(&AMIGA_CD32)?;
+        #[cfg(feature = "machine-mips-mini")]
+        c.add_machine(&MIPS_MINI)?;
+        #[cfg(feature = "machine-ne2k-mini")]
+        c.add_machine(&NE2K_MINI)?;
+        #[cfg(feature = "machine-ahci-mini")]
+        c.add_machine(&AHCI_MINI)?;
+        #[cfg(feature = "machine-nvme-mini")]
+        c.add_machine(&NVME_MINI)?;
+        #[cfg(feature = "machine-pc-at")]
+        c.add_machine(&PC_AT)?;
+        #[cfg(feature = "machine-pc-at-smp")]
+        c.add_machine(&PC_AT_SMP)?;
+        #[cfg(feature = "machine-pc-apic")]
+        c.add_machine(&PC_APIC)?;
+        #[cfg(feature = "machine-q35")]
+        c.add_machine(&Q35)?;
+        #[cfg(feature = "machine-q35-linux")]
+        c.add_machine(&Q35_LINUX)?;
+        #[cfg(feature = "machine-q35-linux-smp")]
+        c.add_machine(&Q35_LINUX_SMP)?;
+        #[cfg(feature = "machine-q35-uefi")]
+        c.add_machine(&Q35_UEFI)?;
+        #[cfg(feature = "machine-pc64")]
+        c.add_machine(&PC64)?;
+        #[cfg(feature = "machine-nes")]
+        c.add_machine(&NES_NTSC)?;
+        #[cfg(feature = "machine-nes")]
+        c.add_machine(&NES_PAL)?;
+        #[cfg(feature = "machine-riscv-virt")]
+        c.add_machine(&RISCV_VIRT)?;
+        #[cfg(feature = "machine-riscv-virt")]
+        c.add_machine(&RISCV_VIRT_SMP)?;
+        #[cfg(feature = "machine-sms")]
+        c.add_machine(&SMS_NTSC)?;
+        #[cfg(feature = "machine-sms")]
+        c.add_machine(&SMS_PAL)?;
+        #[cfg(feature = "machine-oled-spi")]
+        c.add_machine(&OLED_SPI)?;
+        #[cfg(feature = "machine-tft-spi")]
+        c.add_machine(&TFT_SPI)?;
+        #[cfg(feature = "machine-spi-panel")]
+        c.add_machine(&SPI_PANEL)?;
+        #[cfg(feature = "machine-spi-flash")]
+        c.add_machine(&SPI_FLASH)?;
+        #[cfg(feature = "machine-stm32f407")]
+        c.add_machine(&STM32F407)?;
+        #[cfg(feature = "machine-stm32f427")]
+        c.add_machine(&STM32F427)?;
+        #[cfg(feature = "machine-stm32f469")]
+        c.add_machine(&STM32F469)?;
+        #[cfg(feature = "machine-stm32u575")]
+        c.add_machine(&STM32U575)?;
+        #[cfg(feature = "machine-stm32u585")]
+        c.add_machine(&STM32U585)?;
+        #[cfg(feature = "machine-stm32u585-tz")]
+        c.add_machine(&STM32U585_TZ)?;
+        #[cfg(feature = "machine-snes")]
+        c.add_machine(&SNES_NTSC)?;
+        #[cfg(feature = "machine-snes")]
+        c.add_machine(&SNES_PAL)?;
+        #[cfg(feature = "machine-stm32wb55")]
+        c.add_machine(&STM32WB55)?;
+        #[cfg(feature = "machine-stm32wb35")]
+        c.add_machine(&STM32WB35)?;
+        #[cfg(feature = "machine-stm32l476")]
+        c.add_machine(&STM32L476)?;
+        #[cfg(feature = "machine-stm32c011")]
+        c.add_machine(&STM32C011)?;
+        #[cfg(feature = "machine-st31h320")]
+        c.add_machine(&ST31H320)?;
+        #[cfg(feature = "machine-stm32f042")]
+        c.add_machine(&STM32F042)?;
+        #[cfg(feature = "machine-stm32f205")]
+        c.add_machine(&STM32F205)?;
+        #[cfg(feature = "machine-stm32l496")]
+        c.add_machine(&STM32L496)?;
+        #[cfg(feature = "machine-stm32h743")]
+        c.add_machine(&STM32H743)?;
+        #[cfg(feature = "machine-stm32h753")]
+        c.add_machine(&STM32H753)?;
+        #[cfg(feature = "machine-stm32h747")]
+        c.add_machine(&STM32H747)?;
+        #[cfg(feature = "machine-stm32h757")]
+        c.add_machine(&STM32H757)?;
+        #[cfg(feature = "machine-stm32l4s5")]
+        c.add_machine(&STM32L4S5)?;
+        #[cfg(feature = "machine-nrf52832")]
+        c.add_machine(&NRF52832)?;
+        #[cfg(feature = "machine-nrf52840")]
+        c.add_machine(&NRF52840)?;
+        #[cfg(feature = "machine-samd51j20a")]
+        c.add_machine(&SAMD51J20A)?;
+        #[cfg(feature = "machine-bitbox02")]
+        c.add_machine(&BITBOX02)?;
+        #[cfg(feature = "machine-rp2350a")]
+        c.add_machine(&RP2350A)?;
+        #[cfg(feature = "machine-rp2350a-riscv")]
+        c.add_machine(&RP2350A_RISCV)?;
+        #[cfg(feature = "machine-k210")]
+        c.add_machine(&K210_SOC)?;
+        #[cfg(feature = "machine-k210")]
+        c.add_machine(&K210)?;
+        #[cfg(feature = "machine-m5stickv")]
+        c.add_machine(&M5STICKV)?;
+        #[cfg(feature = "machine-maix-amigo")]
+        c.add_machine(&MAIX_AMIGO)?;
+        #[cfg(feature = "machine-usb-mini")]
+        c.add_machine(&USB_MINI)?;
+        #[cfg(feature = "machine-xhci-mini")]
+        c.add_machine(&XHCI_MINI)?;
+        #[cfg(feature = "machine-xhci-pci-mini")]
+        c.add_machine(&XHCI_PCI_MINI)?;
+        #[cfg(feature = "machine-hub-mini")]
+        c.add_machine(&HUB_MINI)?;
+        #[cfg(feature = "machine-z80-mini")]
+        c.add_machine(&Z80_MINI)?;
+        #[cfg(feature = "machine-apple1")]
+        c.add_builtins("apple1", &APPLE1_IMAGES);
+        #[cfg(feature = "machine-beneater")]
+        c.add_builtins("beneater-6502", &BENEATER_IMAGES);
+        #[cfg(feature = "machine-spi-panel")]
+        c.add_builtins("spi-panel", &SPI_PANEL_IMAGES);
+        #[cfg(feature = "machine-st31h320")]
+        c.add_template(
+            "st31h320-chip",
+            include_str!("../../machines/st31h320-chip.machine"),
+        )?;
+        #[cfg(feature = "machine-stm32f042")]
+        c.add_template(
+            "stm32f042-chip",
+            include_str!("../../machines/stm32f042-chip.machine"),
+        )?;
+        #[cfg(feature = "machine-stm32c011")]
+        c.add_template(
+            "stm32c011-chip",
+            include_str!("../../machines/stm32c011-chip.machine"),
+        )?;
+        // pc-at generated firmware
+        #[cfg(all(feature = "fw-pcbios", feature = "machine-pc-at"))]
+        for board in ["pc-at", "pc-at-smp"] {
+            c.add_generated_firmware(
+                board,
+                crate::machine::GeneratedFirmware::new(GENERATED_BIOS_SLOT, pcbios_image),
+            );
+        }
+        // end pc-at generated firmware
+        Ok(())
+    })
 }
 
 /// [`BuildOptions`] wired to this build's classes, bindings, shipped
@@ -2007,14 +2003,14 @@ pub fn build_options() -> Result<BuildOptions> {
 
 /// This build's whole catalog as a [`Catalog`] value: every enabled
 /// family's `register`, in `families()` order — their classes, bindings,
-/// schemas and snapshot migrations — plus the [`machines`], [`templates`],
-/// [`builtins`] and [`generated_bios`] this module still lists, under the
-/// family key `rsemu` (`docs/split/design.md` §5, A5 moves those to the
-/// families too).
+/// schemas, snapshot migrations, boards, chip templates, built-in images and
+/// generated firmware.
 ///
-/// [`registry`], [`bindings`], [`classes`] and
-/// [`default_migrations`](crate::machine::default_migrations) are this
-/// value's tables, and [`Catalog::build`] on it builds exactly what
+/// Every other function here is a view of it: [`registry`], [`bindings`],
+/// [`classes`], [`machines`], [`templates`], [`builtins`],
+/// [`generated_bios`] and
+/// [`default_migrations`](crate::machine::default_migrations) are its
+/// tables, composed afresh on each call, and [`Catalog::build`] on it builds exactly what
 /// [`build_catalog_with_hosts`] does.
 ///
 /// # Errors
@@ -2028,26 +2024,6 @@ pub fn compose() -> Result<Catalog> {
     for (_, register) in families() {
         register(&mut catalog)?;
     }
-    catalog.family("rsemu", |c| {
-        for entry in machines() {
-            c.add_machine(entry)?;
-            let images = builtins(entry.name);
-            if !images.is_empty() {
-                c.add_builtins(entry.name, images);
-            }
-            #[cfg(feature = "fw-pcbios")]
-            if has_generated_bios(entry.name) {
-                c.add_generated_firmware(
-                    entry.name,
-                    crate::machine::GeneratedFirmware::new(GENERATED_BIOS_SLOT, pcbios_image),
-                );
-            }
-        }
-        for (name, source) in templates() {
-            c.add_template(name, source)?;
-        }
-        Ok(())
-    })?;
     Ok(catalog)
 }
 
