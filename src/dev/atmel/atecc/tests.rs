@@ -244,14 +244,16 @@ fn a_command_this_model_does_not_implement_says_so_rather_than_guessing() {
     let (dev, bus) = provisioned();
     wake(&bus);
     let _ = read_packet(&bus);
-    // `KDF` and `SecureBoot` are the two the module docs admit to. A parse
-    // error is the honest answer; an invented message layout would not be.
-    for op in [OP_KDF, OP_SECUREBOOT] {
-        assert_eq!(
-            status(&dev, &bus, &command(op, 0x00, 0x0000, &[0u8; 32])),
-            STATUS_PARSE
-        );
-    }
+    // `SecureBoot` is the one the module docs admit to. A parse error is the
+    // honest answer; an invented message layout would not be.
+    assert_eq!(
+        status(
+            &dev,
+            &bus,
+            &command(OP_SECUREBOOT, 0x00, 0x0000, &[0u8; 32])
+        ),
+        STATUS_PARSE
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2447,12 +2449,19 @@ fn a_v2_snapshot_upgrades_through_every_version_to_the_current_one() {
     let sda = encoded_len(|w| w.write_u64(u64::MAX).unwrap());
     // v7's pin engine, last: a line at its pull-up, nothing in flight.
     let pin = encoded_len(|w| PinTail::default().write(w).unwrap());
+    // v8's upper TempKey and Alternate Key Buffer, after that: both empty.
+    let kdf = encoded_len(|w| KdfTail::default().write(w).unwrap());
     // v2 wrote everything but the tails; v3 everything but the GPIO one and
-    // v6's and v7's; v5 everything but v6's and v7's; v6 all but v7's.
-    assert_eq!(upgraded(&older(&now, gpio + tail + sda + pin, 2)), now);
-    assert_eq!(upgraded(&older(&now, gpio + sda + pin, 3)), now);
-    assert_eq!(upgraded(&older(&now, sda + pin, 5)), now);
-    assert_eq!(upgraded(&older(&now, pin, 6)), now);
+    // v6's to v8's; v5 everything but v6's to v8's; v6 all but v7's and
+    // v8's; v7 all but v8's.
+    assert_eq!(
+        upgraded(&older(&now, gpio + tail + sda + pin + kdf, 2)),
+        now
+    );
+    assert_eq!(upgraded(&older(&now, gpio + sda + pin + kdf, 3)), now);
+    assert_eq!(upgraded(&older(&now, sda + pin + kdf, 5)), now);
+    assert_eq!(upgraded(&older(&now, pin + kdf, 6)), now);
+    assert_eq!(upgraded(&older(&now, kdf, 7)), now);
 }
 
 /// `v_now` as a v4 build wrote it: everything before v5's GPIO tail, then
@@ -2461,9 +2470,10 @@ fn as_v4(v_now: &[u8], auth: u8, level: u8) -> Vec<u8> {
     let gpio = encoded_len(|w| GpioTail::default().write(w).unwrap());
     let sda = encoded_len(|w| w.write_u64(u64::MAX).unwrap());
     let pin = encoded_len(|w| PinTail::default().write(w).unwrap());
+    let kdf = encoded_len(|w| KdfTail::default().write(w).unwrap());
     let reader = StateReader::new(v_now).unwrap();
     let (_, _, body) = reader.load_raw("atecc").unwrap();
-    let mut old = body[..body.len() - gpio - sda - pin].to_vec();
+    let mut old = body[..body.len() - gpio - sda - pin - kdf].to_vec();
     old.extend_from_slice(&[auth, level]);
     let mut shape = MachineShape::new();
     shape.add_device("atecc", CLASS_NAME).unwrap();
@@ -2856,10 +2866,11 @@ fn a_v3_snapshot_of_a_single_wire_part_reads_its_pin_at_the_next_wake() {
     let (dev, _, _, _, _) = gpio_part(0x07);
     let now = save(&dev);
     let gpio = encoded_len(|w| GpioTail::default().write(w).unwrap());
-    // v3 stopped short of the GPIO tail and of v6's and v7's after it.
+    // v3 stopped short of the GPIO tail and of v6's to v8's after it.
     let sda = encoded_len(|w| w.write_u64(u64::MAX).unwrap());
     let pin = encoded_len(|w| PinTail::default().write(w).unwrap());
-    let v3 = older(&now, gpio + sda + pin, 3);
+    let kdf = encoded_len(|w| KdfTail::default().write(w).unwrap());
+    let v3 = older(&now, gpio + sda + pin + kdf, 3);
     let mut steps = Migrations::new();
     migrations(&mut steps).unwrap();
     let (other, bus, source, _, _) = gpio_part(0x07);
@@ -4134,4 +4145,544 @@ fn an_i2c_parts_sda_is_not_a_single_wire() {
     assert!(b.dev.awake(), "the SDA wake (§6.1)");
     b.byte(Flag::TRANSMIT.0);
     assert!(b.listen(32 * 39 + 200).is_empty(), "no single wire here");
+}
+
+// ---------------------------------------------------------------------------
+// KDF and the I/O protection key (DS40002138A §5.3.4)
+// ---------------------------------------------------------------------------
+
+/// `KDF` mode bits: source slot, target the output buffer encrypted, HKDF —
+/// what the BitBox02's password stretch sends.
+const KDF_SLOT_ENC_HKDF: u8 = 0x02 | 0x14 | 0x40;
+
+/// A `KDF` command: `details` little-endian, then the message.
+fn kdf(mode: u8, key_id: u16, details: u32, msg: &[u8]) -> Vec<u8> {
+    let mut data = details.to_le_bytes().to_vec();
+    data.extend_from_slice(msg);
+    command(OP_KDF, mode, key_id, &data)
+}
+
+/// HMAC-SHA-256, the HKDF step the part computes.
+fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(HmacSha256::mac(key, msg).as_ref());
+    out
+}
+
+/// The host's side of §5.3.4.4: XOR each 32-byte block with SHA-256 of the
+/// I/O protection key and the nonce's next sixteen bytes. `answer` is the
+/// encrypted result followed by the 32-byte nonce.
+fn io_decrypt(io_key: &[u8; 32], answer: &[u8]) -> Vec<u8> {
+    assert!(answer.len() > 32, "an encrypted answer carries its nonce");
+    let (data, nonce) = answer.split_at(answer.len() - 32);
+    let mut out = data.to_vec();
+    for (i, block) in out.chunks_mut(32).enumerate() {
+        let mut msg = io_key.to_vec();
+        msg.extend_from_slice(&nonce[i * 16..i * 16 + 16]);
+        let pad = Sha256::digest(&msg);
+        for (b, k) in block.iter_mut().zip(pad.as_ref()) {
+            *b ^= k;
+        }
+    }
+    out
+}
+
+/// A part with `config_image`'s slots plus `extra`, `ChipOptions` set to
+/// `options`, and `data` in the data zone; both zones locked.
+fn kdf_part(options: u16, extra: &[(usize, u16, u16)], data: Vec<u8>) -> (Atecc, Arc<I2cBus>) {
+    let mut config = config_image();
+    for &(slot, slot_config, key_config) in extra {
+        config[SLOTCONFIG_OFFSET + slot * 2..SLOTCONFIG_OFFSET + slot * 2 + 2]
+            .copy_from_slice(&slot_config.to_le_bytes());
+        config[KEYCONFIG_OFFSET + slot * 2..KEYCONFIG_OFFSET + slot * 2 + 2]
+            .copy_from_slice(&key_config.to_le_bytes());
+    }
+    config[CHIPOPTIONS_OFFSET..CHIPOPTIONS_OFFSET + 2].copy_from_slice(&options.to_le_bytes());
+    let (dev, bus) = build(&[
+        ("config", Value::Media(Media::new("config", config))),
+        ("data", Value::Media(Media::new("data", data))),
+        ("lock", Value::Str("data".into())),
+        ("watchdog-ticks", Value::Uint(0)),
+    ]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    (dev, bus)
+}
+
+/// `ChipOptions` with the I/O protection key in slot 0 and enabled, and the
+/// `KDF` AES mode enabled.
+const IO_IN_SLOT_0: u16 = 0x0006;
+
+#[test]
+fn hkdf_into_the_clear_output_is_hmac_under_the_slot_key() {
+    // §5.3.4.3: "a single iteration of HMACSHA256 using the key and
+    // message". Mode 0x52: source slot, target output in the clear.
+    let (dev, bus) = kdf_part(0, &[], data_image());
+    let msg = b"the message is the input parameter";
+    let len = msg.len() as u32;
+    let out = call(&dev, &bus, &kdf(0x52, 0x0000, 0x02 | (len << 24), msg));
+    assert_eq!(out, hmac(&KEY0, msg));
+
+    // A zero length is "32 bytes of 0x00" (Table 5-106).
+    let out = call(&dev, &bus, &kdf(0x52, 0x0000, 0x02, &[]));
+    assert_eq!(out, hmac(&KEY0, &[0u8; 32]));
+    // `ZeroKey`: the key is thirty-two zeros, whatever the slot holds.
+    let out = call(&dev, &bus, &kdf(0x52, 0x0000, 0x06 | (3 << 24), b"abc"));
+    assert_eq!(out, hmac(&[0u8; 32], b"abc"));
+}
+
+#[test]
+fn an_encrypted_output_is_the_result_xored_with_a_digest_of_the_io_key_and_the_nonce() {
+    let (dev, bus) = kdf_part(IO_IN_SLOT_0, &[(4, 0x0000, 7 << 2)], {
+        let mut data = data_image();
+        let at = slot_offset(4) as usize;
+        data[at..at + 32].copy_from_slice(&[0x44; 32]);
+        data
+    });
+    let msg = [0x5au8; 32];
+    let out = call(
+        &dev,
+        &bus,
+        &kdf(KDF_SLOT_ENC_HKDF, 0x0004, 0x02 | (32 << 24), &msg),
+    );
+    // Table 5-107: the 32-byte result, then the 32-byte `OutNonce`.
+    assert_eq!(out.len(), 64);
+    assert_ne!(
+        &out[..32],
+        &hmac(&[0x44; 32], &msg),
+        "it is not in the clear"
+    );
+    assert_eq!(io_decrypt(&KEY0, &out), hmac(&[0x44; 32], &msg));
+    // The nonce is the part's own and fresh each time.
+    let again = call(
+        &dev,
+        &bus,
+        &kdf(KDF_SLOT_ENC_HKDF, 0x0004, 0x02 | (32 << 24), &msg),
+    );
+    assert_ne!(again[32..], out[32..]);
+    assert_eq!(io_decrypt(&KEY0, &again), hmac(&[0x44; 32], &msg));
+
+    // `KDFPROT` = 01 encrypts a clear-text mode too.
+    let (dev, bus) = kdf_part(IO_IN_SLOT_0 | 0x0400, &[], data_image());
+    let out = call(&dev, &bus, &kdf(0x52, 0x0000, 0x02 | (2 << 24), b"hi"));
+    assert_eq!(out.len(), 64);
+    assert_eq!(io_decrypt(&KEY0, &out), hmac(&KEY0, b"hi"));
+    // And `10`, which no public sheet describes, refuses the output.
+    let (dev, bus) = kdf_part(IO_IN_SLOT_0 | 0x0800, &[], data_image());
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x52, 0x0000, 0x02 | (2 << 24), b"hi")),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn an_encrypted_output_needs_the_io_protection_key_enabled() {
+    // `ChipOptions` bit 1 clear: there is no key to encrypt with.
+    let (dev, bus) = kdf_part(0, &[], data_image());
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x56, 0x0000, 0x02 | (1 << 24), b"x")),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn prf_is_tls_1_2_s_p_sha256_with_the_message_as_label_and_seed() {
+    // The TLS 1.2 PRF (SHA-256) vector circulated on the IETF TLS list:
+    // a 16-byte secret, "test label", a 16-byte seed. KeyLen 0 is one
+    // 16-byte block; TargetLen 1 asks for 64 bytes.
+    let secret = [
+        0x9b, 0xbe, 0x43, 0x6b, 0xa9, 0x40, 0xf0, 0x17, 0xb1, 0x76, 0x52, 0x84, 0x9a, 0x71, 0xdb,
+        0x35,
+    ];
+    let seed = [
+        0xa0, 0xba, 0x9f, 0x93, 0x6c, 0xda, 0x31, 0x18, 0x27, 0xa6, 0xf7, 0x96, 0xff, 0xd5, 0x19,
+        0x8c,
+    ];
+    let expect = [
+        0xe3, 0xf2, 0x29, 0xba, 0x72, 0x7b, 0xe1, 0x7b, 0x8d, 0x12, 0x26, 0x20, 0x55, 0x7c, 0xd4,
+        0x53, 0xc2, 0xaa, 0xb2, 0x1d, 0x07, 0xc3, 0xd4, 0x95, 0x32, 0x9b, 0x52, 0xd4, 0xe6, 0x1e,
+        0xdb, 0x5a, 0x6b, 0x30, 0x17, 0x91, 0xe9, 0x0d, 0x35, 0xc9, 0xc9, 0xa4, 0x6b, 0x4e, 0x14,
+        0xba, 0xf9, 0xaf, 0x0f, 0xa0, 0x22, 0xf7, 0x07, 0x7d, 0xef, 0x17, 0xab, 0xfd, 0x37, 0x97,
+        0xc0, 0x56, 0x4b, 0xab,
+    ];
+    let mut data = data_image();
+    data[0..16].copy_from_slice(&secret);
+    let (dev, bus) = kdf_part(0, &[], data);
+    let mut msg = b"test label".to_vec();
+    msg.extend_from_slice(&seed);
+    let len = msg.len() as u32;
+    // Mode 0x12: PRF, source slot, output in the clear.
+    let out = call(&dev, &bus, &kdf(0x12, 0x0000, 0x0100 | (len << 24), &msg));
+    assert_eq!(out, expect.to_vec());
+    // TargetLen 0: the first thirty-two.
+    let out = call(&dev, &bus, &kdf(0x12, 0x0000, len << 24, &msg));
+    assert_eq!(out, expect[..32].to_vec());
+}
+
+#[test]
+fn prf_aead_puts_the_first_half_in_the_target_and_the_second_out_in_the_clear() {
+    let (dev, bus) = kdf_part(0, &[], data_image());
+    // Mode 0x0e: PRF, source slot, target the Alternate Key Buffer; Aead 01
+    // with TargetLen 1, KeyLen 32.
+    let msg = b"key expansion";
+    let len = msg.len() as u32;
+    let details = 0x0200 | 0x0100 | 0x01 | (len << 24);
+    let out = call(&dev, &bus, &kdf(0x0e, 0x0000, details, msg));
+    let whole = tls12_prf(&KEY0, msg, 64);
+    assert_eq!(out, whole[32..].to_vec());
+    assert_eq!(
+        dev.shared.state.lock().alt_key.map(|k| k.to_vec()),
+        Some(whole[..32].to_vec())
+    );
+    // Aead with the output as its target, or without TargetLen, is a parse
+    // error (Table 5-100).
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x12, 0x0000, details, msg)),
+        STATUS_PARSE
+    );
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x0e, 0x0000, details & !0x0100, msg)),
+        STATUS_PARSE
+    );
+}
+
+#[test]
+fn aes_mode_is_one_ecb_block_padded_to_thirty_two_and_needs_its_chip_option() {
+    // FIPS-197 Appendix C.1.
+    let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let plain: [u8; 16] = core::array::from_fn(|i| (i as u8) * 0x11);
+    let cipher = [
+        0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5,
+        0x5a,
+    ];
+    let mut data = data_image();
+    data[16..32].copy_from_slice(&key);
+    let (dev, bus) = kdf_part(IO_IN_SLOT_0, &[], data.clone());
+    // Mode 0x32: AES, source slot, output in the clear; KeyLoc 1 is bytes
+    // 16..32 of the slot.
+    let out = call(&dev, &bus, &kdf(0x32, 0x0000, 0x01, &plain));
+    let mut expect = cipher.to_vec();
+    expect.resize(32, 0);
+    assert_eq!(out, expect);
+    // KeyLoc 2 is past a 36-byte slot's key.
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x32, 0x0000, 0x02, &plain)),
+        STATUS_EXEC
+    );
+    // `ChipOptions` bit 2 clear: no AES mode.
+    let (dev, bus) = kdf_part(0x0002, &[], data);
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x32, 0x0000, 0x01, &plain)),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn the_internal_targets_chain_tempkey_the_upper_half_and_the_alternate_buffer() {
+    let (dev, bus) = kdf_part(0, &[], data_image());
+    // The upper half needs a valid lower one first (§5.3.4).
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x46, 0x0000, 0x02 | (1 << 24), b"a")),
+        STATUS_EXEC
+    );
+    // Slot 0 into TempKey (0x42), then into its upper half (0x46), then
+    // into the Alternate Key Buffer (0x4e).
+    for (mode, m) in [(0x42, b"a"), (0x46, b"b"), (0x4e, b"c")] {
+        assert_eq!(
+            status(&dev, &bus, &kdf(mode, 0x0000, 0x02 | (1 << 24), m)),
+            STATUS_OK
+        );
+    }
+    let lo = hmac(&KEY0, b"a");
+    let hi = hmac(&KEY0, b"b");
+    let alt = hmac(&KEY0, b"c");
+    assert_eq!(dev.temp_key_for_test(), Some(lo));
+    // Each as a source, out in the clear: TempKey (0x50), its upper half
+    // (0x51), the buffer (0x53).
+    for (mode, key) in [(0x50, lo), (0x51, hi), (0x53, alt)] {
+        let out = call(&dev, &bus, &kdf(mode, 0x0000, 0x02 | (1 << 24), b"z"));
+        assert_eq!(out, hmac(&key, b"z"), "mode {mode:#04x}");
+    }
+    // TempKey as message, from the buffer: the first `DataLen` bytes of the
+    // 64-byte register.
+    let out = call(&dev, &bus, &kdf(0x53, 0x0000, 0x01 | (40 << 24), &[]));
+    let mut both = lo.to_vec();
+    both.extend_from_slice(&hi);
+    assert_eq!(out, hmac(&alt, &both[..40]));
+    // TempKey as source, target and message is forbidden.
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x40, 0x0000, 0x01 | (32 << 24), &[])),
+        STATUS_PARSE
+    );
+    // Sleep clears both new registers.
+    write_word(&bus, WORD_SLEEP, &[]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x53, 0x0000, 0x02 | (1 << 24), b"z")),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn a_slot_takes_a_kdf_result_only_when_its_pubinfo_says_so() {
+    // Slot 10: always writable, KeyConfig.PubInfo set; slot 9 the
+    // fixture's, PubInfo clear.
+    let (dev, bus) = kdf_part(0, &[(10, 0x0000, 0x0002 | (7 << 2))], data_image());
+    // Mode 0x4a: HKDF from slot 0 into a slot, output slot in KeyId's high
+    // byte.
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x4a, 0x0a00, 0x02 | (1 << 24), b"k")),
+        STATUS_OK
+    );
+    assert_eq!(&dev.slot(10).unwrap()[..32], &hmac(&KEY0, b"k"));
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x4a, 0x0900, 0x02 | (1 << 24), b"k")),
+        STATUS_EXEC
+    );
+    // Never a private key, as source or target.
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x4a, 0x0100, 0x02 | (1 << 24), b"k")),
+        STATUS_EXEC
+    );
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x52, 0x0001, 0x02 | (1 << 24), b"k")),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn malformed_kdf_commands_are_parse_errors() {
+    let (dev, bus) = kdf_part(IO_IN_SLOT_0, &[], data_image());
+    let cases: &[(u8, u32, &[u8])] = &[
+        // Mode bit 7, target 110, algorithm 11.
+        (0xd2, 0x02 | (1 << 24), b"m"),
+        (0x5a, 0x02 | (1 << 24), b"m"),
+        (0x72, 0x02 | (1 << 24), b"m"),
+        // HKDF: a reserved bit, the special-IV message, a length that is
+        // not the message's.
+        (0x52, 0x02 | 0x08 | (1 << 24), b"m"),
+        (0x52, 0x03 | (1 << 24), b"m"),
+        (0x52, 0x02 | (2 << 24), b"m"),
+        // HKDF from a slot or TempKey takes no input bytes.
+        (0x52, 0x01 | (1 << 24), b"m"),
+        // PRF: a reserved bit, Aead 10.
+        (0x12, 0x04 | (1 << 24), b"m"),
+        (0x12, 0x0400 | (1 << 24), b"m"),
+        // AES: anything but sixteen bytes, a reserved bit.
+        (0x32, 0x00, b"short"),
+        (0x32, 0x10, &[0u8; 16]),
+    ];
+    for &(mode, details, msg) in cases {
+        assert_eq!(
+            status(&dev, &bus, &kdf(mode, 0x0000, details, msg)),
+            STATUS_PARSE,
+            "mode {mode:#04x} details {details:#010x}"
+        );
+    }
+    // Shorter than its Details.
+    assert_eq!(
+        status(&dev, &bus, &command(OP_KDF, 0x52, 0x0000, &[0x02, 0x00])),
+        STATUS_PARSE
+    );
+    // And the 508A has no KDF at all.
+    let (dev, bus) = build(&[
+        ("part", Value::Str("atecc508a".into())),
+        ("watchdog-ticks", Value::Uint(0)),
+    ]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    assert_eq!(
+        status(&dev, &bus, &kdf(0x52, 0x0000, 0x02 | (1 << 24), b"m")),
+        STATUS_PARSE
+    );
+}
+
+#[test]
+fn a_part_holding_kdf_registers_round_trips_to_an_identical_chunk() {
+    let (dev, bus) = kdf_part(0, &[], data_image());
+    for (mode, m) in [(0x42, b"a"), (0x46, b"b"), (0x4e, b"c")] {
+        assert_eq!(
+            status(&dev, &bus, &kdf(mode, 0x0000, 0x02 | (1 << 24), m)),
+            STATUS_OK
+        );
+    }
+    let bytes = save(&dev);
+    let (other, bus2) = kdf_part(0, &[], data_image());
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load(
+            "atecc",
+            ATECC_CLASS.name,
+            ATECC_CLASS.version,
+            &Migrations::new(),
+        )
+        .unwrap();
+    other.load(&mut chunk.reader()).unwrap();
+    assert_eq!(save(&other), bytes);
+    // And the restored registers are the ones in use.
+    let out = call(&other, &bus2, &kdf(0x53, 0x0000, 0x02 | (1 << 24), b"z"));
+    assert_eq!(out, hmac(&hmac(&KEY0, b"c"), b"z"));
+}
+
+// -- the BitBox02's password stretch, against its own provisioning ---------
+
+/// The `bitbox02` machine's part: its configuration and data zones as the
+/// machine file carries them, both zones and slots 0–2 locked, `Counter[0]`
+/// where its factory leaves it.
+fn bitbox02_part() -> (Atecc, Arc<I2cBus>) {
+    let machine = include_str!("../../../../machines/bitbox02.machine");
+    let prop = |name: &str| -> String {
+        let line = machine
+            .lines()
+            .find(|l| l.trim_start().starts_with(name))
+            .unwrap_or_else(|| panic!("bitbox02.machine sets {name}"));
+        let start = line.find('"').unwrap() + 1;
+        let end = line.rfind('"').unwrap();
+        line[start..end].into()
+    };
+    let (dev, bus) = build(&[
+        ("part", Value::Str("atecc608a".into())),
+        ("config-hex", Value::Str(prop("config-hex"))),
+        ("data-hex", Value::Str(prop("data-hex"))),
+        ("lock", Value::Str("data".into())),
+        ("slots-locked", Value::Uint(7)),
+        ("counter0", Value::Uint(1_366_651)),
+        ("watchdog-ticks", Value::Uint(0)),
+    ]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    (dev, bus)
+}
+
+/// The unit's keys, as `machines/bitbox02.machine` provisions them.
+fn bitbox02_key(base: u8) -> [u8; 32] {
+    core::array::from_fn(|i| base + i as u8)
+}
+
+/// What a random `Nonce` with a zero `NumIn` leaves in `TempKey`, as the
+/// host works it out (§9.2's 55-byte message).
+fn bb_nonce(dev: &Atecc, bus: &I2cBus, num_in: &[u8; 20]) -> [u8; 32] {
+    let rand_out = call(dev, bus, &command(OP_NONCE, 0x00, 0x0000, num_in));
+    let mut msg = rand_out;
+    msg.extend_from_slice(num_in);
+    msg.extend_from_slice(&[OP_NONCE, 0x00, 0x00]);
+    let mut temp = [0u8; 32];
+    temp.copy_from_slice(Sha256::digest(&msg).as_ref());
+    temp
+}
+
+/// BitBox's `_authorize_key`: a random nonce, then `CheckMac` mode 01 on
+/// the authorisation key (slot 1) with zero `OtherData`.
+fn bb_authorize(dev: &Atecc, bus: &I2cBus) -> u8 {
+    let temp = bb_nonce(dev, bus, &[0; 20]);
+    let sn = dev.serial();
+    let mut msg = bitbox02_key(0x20).to_vec();
+    msg.extend_from_slice(&temp);
+    msg.extend_from_slice(&[0; 4 + 8 + 3]);
+    msg.push(sn[8]);
+    msg.extend_from_slice(&[0; 4]);
+    msg.extend_from_slice(&sn[0..2]);
+    msg.extend_from_slice(&[0; 2]);
+    let mut data = vec![0u8; 32];
+    data.extend_from_slice(Sha256::digest(&msg).as_ref());
+    data.extend_from_slice(&[0; 13]);
+    status(dev, bus, &command(OP_CHECKMAC, 0x01, 0x0001, &data))
+}
+
+/// BitBox's `_atecc_kdf`: authorise, HKDF from `slot` into the encrypted
+/// output, decrypt with the I/O protection key.
+fn bb_kdf(dev: &Atecc, bus: &I2cBus, slot: u16, msg: &[u8; 32]) -> [u8; 32] {
+    assert_eq!(bb_authorize(dev, bus), STATUS_OK);
+    let out = call(
+        dev,
+        bus,
+        &kdf(KDF_SLOT_ENC_HKDF, slot, 0x02 | (32 << 24), msg),
+    );
+    assert_eq!(out.len(), 64, "slot {slot}: {out:02x?}");
+    let plain = io_decrypt(&bitbox02_key(0x00), &out);
+    let mut r = [0u8; 32];
+    r.copy_from_slice(&plain);
+    r
+}
+
+#[test]
+fn the_bitbox02_password_stretch_runs_against_its_own_provisioning() {
+    let (dev, bus) = bitbox02_part();
+    let sn = dev.serial();
+
+    // `_rollkey`: authorise, a random nonce, `DeriveKey` roll on slot 3. The
+    // host works the new key out to check what follows (§9.4's message).
+    let old_rollkey = dev.slot(3).unwrap()[..32].to_vec();
+    assert_eq!(bb_authorize(&dev, &bus), STATUS_OK);
+    let temp = bb_nonce(&dev, &bus, &[0; 20]);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_DERIVEKEY, 0x00, 0x0003, &[])),
+        STATUS_OK
+    );
+    // Slot 3 as the factory left it, past what `data-hex` covers.
+    let mut msg = old_rollkey;
+    msg.extend_from_slice(&[OP_DERIVEKEY, 0x00, 0x03, 0x00, sn[8], sn[0], sn[1]]);
+    msg.extend_from_slice(&[0; 25]);
+    msg.extend_from_slice(&temp);
+    let mut rollkey = [0u8; 32];
+    rollkey.copy_from_slice(Sha256::digest(&msg).as_ref());
+
+    // `_update_kdf_key`: authorise, then an encrypted write of a new key to
+    // slot 4 under the encryption key (slot 2): `Nonce`, `GenDig`, `Write`.
+    let kdf_key = [0x7eu8; 32];
+    assert_eq!(bb_authorize(&dev, &bus), STATUS_OK);
+    let temp = bb_nonce(&dev, &bus, &[0x33; 20]);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_GENDIG, 0x02, 0x0002, &[])),
+        STATUS_OK
+    );
+    let mut msg = bitbox02_key(0x40).to_vec();
+    msg.extend_from_slice(&[OP_GENDIG, 0x02, 0x02, 0x00, sn[8], sn[0], sn[1]]);
+    msg.extend_from_slice(&[0; 25]);
+    msg.extend_from_slice(&temp);
+    let session = Sha256::digest(&msg);
+    let mut data: Vec<u8> = kdf_key
+        .iter()
+        .zip(session.as_ref())
+        .map(|(p, k)| p ^ k)
+        .collect();
+    let mut mac = session.as_ref().to_vec();
+    mac.extend_from_slice(&[OP_WRITE, 0x82, 0x20, 0x00, sn[8], sn[0], sn[1]]);
+    mac.extend_from_slice(&[0; 25]);
+    mac.extend_from_slice(&kdf_key);
+    data.extend_from_slice(Sha256::digest(&mac).as_ref());
+    assert_eq!(
+        status(&dev, &bus, &command(OP_WRITE, 0x82, 0x0020, &data)),
+        STATUS_OK
+    );
+
+    // `atecc_stretch_password`: one KDF on the roll key, which counts, then
+    // two on the KDF slot, which do not.
+    let before = counter0(&dev, &bus);
+    let input = [0xa1u8; 32];
+    let first = bb_kdf(&dev, &bus, 3, &input);
+    assert_eq!(first, hmac(&rollkey, &input));
+    assert_eq!(counter0(&dev, &bus), before + 1, "slot 3 is LimitedUse");
+    let second = bb_kdf(&dev, &bus, 4, &first);
+    let third = bb_kdf(&dev, &bus, 4, &second);
+    assert_eq!(second, hmac(&kdf_key, &first));
+    assert_eq!(third, hmac(&kdf_key, &second));
+    assert_eq!(counter0(&dev, &bus), before + 1, "slot 4 is not");
+
+    // Without the `CheckMac`, after a sleep: `ReqAuth` refuses both slots.
+    write_word(&bus, WORD_SLEEP, &[]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    for slot in [3, 4] {
+        assert_eq!(
+            status(
+                &dev,
+                &bus,
+                &kdf(KDF_SLOT_ENC_HKDF, slot, 0x02 | (32 << 24), &input)
+            ),
+            STATUS_EXEC
+        );
+    }
+    assert_eq!(counter0(&dev, &bus), before + 1, "a refusal spends nothing");
 }

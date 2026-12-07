@@ -241,6 +241,16 @@ smart mode set `SB` inside the read that asked for it, so ASF4's "read
 model knew a wake only as an I²C address and could not come up with slots
 locked.
 
+Setting a device password or restoring a seed goes further into the chip:
+the firmware's password stretch (`securechip_stretch_password`) runs the
+608's `KDF` — HKDF from the roll-key slot, which counts `Counter[0]`, and
+twice from the KDF slot, each answer encrypted under the I/O protection key
+in slot 0 — between `CheckMac` authorisations, a `DeriveKey` roll and an
+encrypted write of a fresh KDF key. `atmel.atecc` models `KDF` from the
+public ATECC608A-TFLXTLS data sheet (DS40002138A §5.3.4), and its tests run
+that sequence against this machine file's provisioning
+(`the_bitbox02_password_stretch_runs_against_its_own_provisioning`).
+
 ## PUKCC
 
 The public-key coprocessor is used only through the PUKCL, a library in its

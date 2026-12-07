@@ -19,6 +19,17 @@
 //! token byte values and the bit order down. Neither carries a confidentiality
 //! marking.
 //!
+//! The 608's `KDF` and its I/O protection key are from the public
+//! **ATECC608A-TFLXTLS** data sheet (DS40002138A) §5.3.4, which tabulates the
+//! command in full — every mode, the `Details` encodings and the output
+//! encryption procedure — and `ChipOptions` in §2.2; the
+//! **ATECC608A-TNGLoRaWAN** sheet (DS40002154B) §2.2 says which slots a `KDF`
+//! may write. RFC 5246 §5 (TLS 1.2's PRF) and RFC 2104 are the functions.
+//! Where those disagree with what production firmware sends, the firmware
+//! wins, and `op_kdf` says where: BitBox02's (Apache-2.0, © Shift Crypto AG,
+//! `src/atecc/atecc.c`) was read for what it asks of the part and what it
+//! expects back, as a protocol fact.
+//!
 //! **No emulator and no vendor library was consulted** (`ROADMAP.md` §1). In
 //! particular **CryptoAuthLib was not opened, and must not be**: it is *not*
 //! permissively licensed — Microchip ships it under their own licence
@@ -63,7 +74,10 @@
 //! * **The commands** (§9.2): `Read`, `Write` (clear and encrypted), `Lock`,
 //!   `UpdateExtra`, `Info`, `Counter`, `Random`, `Nonce`, `GenDig`, `MAC`,
 //!   `CheckMac`, `HMAC`, `SHA`, `GenKey`, `PrivWrite`, `Sign`, `Verify`,
-//!   `ECDH`, `SelfTest`, `Pause`, and the 608's `AES`.
+//!   `ECDH`, `SelfTest`, `Pause`, and the 608's `AES` and `KDF` — PRF,
+//!   AES and HKDF, from and to `TempKey` (both halves), the Alternate Key
+//!   Buffer, a slot or the output buffer, which the **I/O protection key**
+//!   can encrypt (DS40002138A §5.3.4.4).
 //!
 //! Where the public data sheets stop short, the model follows what a stock
 //! Coldcard bootloader needs of the part, from the interface-level analysis on
@@ -173,12 +187,17 @@
 //! * **Two corners of the SWI GPIO** (below): a falling edge on the pin
 //!   clearing the intrusion latch, and the pin as an input while something
 //!   else drives it in the same instant the part lets go of it.
-//! * `KDF`, `SecureBoot` and the 608's `KDF`-adjacent modes. They answer a
-//!   parse error, and the module says so rather than inventing a message
-//!   layout.
-//! * The `VolatileKey`, `SecureBootPersistent` and `IO protection key` (608)
-//!   features, and the 508A's `LastKeyUse` limit on slot 15 (DS20005927A
-//!   §3.2.6): a `LimitedUse` slot 15 counts `Counter[0]` like the others.
+//! * `SecureBoot`. It answers a parse error, and the module says so rather
+//!   than inventing a message layout.
+//! * Three corners of `KDF` no public sheet describes: the HKDF special-IV
+//!   message (`MsgLoc` `11`, with `KdfIvLoc` and `KdfIvStr`) answers a
+//!   parse error, and `KDFPROT` values `10` and `11` refuse an output
+//!   rather than guess. The I/O protection key encrypts `KDF`'s output
+//!   only: `ECDH`'s encrypted modes, `Verify`'s validating MAC and the
+//!   `Nonce` and `Read`/`Write` uses of the key stay as they were.
+//! * The `VolatileKey` and `SecureBootPersistent` (608) features, and the
+//!   508A's `LastKeyUse` limit on slot 15 (DS20005927A §3.2.6): a
+//!   `LimitedUse` slot 15 counts `Counter[0]` like the others.
 //! * `GenKey`'s restrictions once the data zone is locked (DS20005927A §9.7:
 //!   `SlotConfig` bit 13 for a new key, `KeyConfig.PubInfo` for a public key,
 //!   `ReqAuth` for both). `GenKey` here checks only `KeyConfig.Private` and
@@ -315,6 +334,7 @@
 //! | `Nonce`, random modes | 1 | 32 — the `RandOut` it returns | — |
 //! | `GenKey`, create | 1 | — | 32 a candidate drawn (FIPS 186-4 B.4.2 may draw more than one) |
 //! | `Sign` | 1 | — | 32, the ECDSA `k` |
+//! | `KDF`, encrypted output | 1 | 32 — the `OutNonce` it returns | — |
 //!
 //! `Random` and `Nonce` before the configuration zone is locked answer the
 //! fixed `FFFF0000` pattern, which is not randomness, and count nothing.
@@ -323,7 +343,7 @@
 //! the part rather than the model: the silicon draws `k` from its generator,
 //! and this model derives it by RFC 6979 without moving the stream, but the
 //! question the meter answers is what the firmware made the chip consume.
-//! `AES` and `ECDH` as modelled here take no random input.
+//! `AES`, `ECDH` and a `KDF` in the clear take no random input.
 //!
 //! # Time
 //!
@@ -389,8 +409,9 @@ const CLASS_NAME: &str = "atmel.atecc";
 /// context, the session binding and the message-digest buffer; 4 the
 /// authorised slot and a GPIO level; 5 replaces that with the GPIO pin and
 /// the authorisation registers; 6 the I²C SDA pin's low-since tick; 7 the
-/// single-wire pin engine ([`migrations`]).
-const STATE_VERSION: u32 = 7;
+/// single-wire pin engine; 8 the 608's upper `TempKey` and Alternate Key
+/// Buffer, for `KDF` ([`migrations`]).
+const STATE_VERSION: u32 = 8;
 
 /// The port the SWI GPIO — `SCL` on a single-wire part — drives (see "The
 /// SWI GPIO" in the module docs).
@@ -490,7 +511,7 @@ pub const OP_PRIVWRITE: u8 = 0x46;
 pub const OP_SHA: u8 = 0x47;
 /// `AES` (608).
 pub const OP_AES: u8 = 0x51;
-/// `KDF` (608) — not modelled.
+/// `KDF` (608): PRF, AES or HKDF.
 pub const OP_KDF: u8 = 0x56;
 /// `SelfTest` (608).
 pub const OP_SELFTEST: u8 = 0x77;
@@ -551,6 +572,12 @@ pub const I2C_ENABLE_OFFSET: usize = 14;
 /// `I2C_Address` on an I²C part, the GPIO control byte on a single-wire one
 /// (DS20005927A Table 2-5, §7).
 pub const I2C_ADDRESS_OFFSET: usize = 16;
+
+/// `ChipOptions` (608), two bytes little-endian (DS40002138A §2.2,
+/// configuration bytes 90–91): bit 1 enables the I/O protection key, bit 2
+/// the `KDF` AES mode, bits 11:10 are `KDFPROT`, bits 15:12 the I/O
+/// protection key's slot.
+const CHIPOPTIONS_OFFSET: usize = 90;
 
 /// What a lock byte reads as while the zone is unlocked (§2.2).
 pub const UNLOCKED: u8 = 0x55;
@@ -639,6 +666,11 @@ const EXEC_US: &[(u8, u64)] = &[
     (OP_PRIVWRITE, 48_000),
     (OP_SHA, 9_000),
     (OP_AES, 27_000),
+    // No public sheet gives `KDF` a figure. An HKDF is a few SHA-256
+    // compressions and an encrypted output one more, so the `SHA` figure:
+    // shorter than the part takes is safe for a driver that polls, and one
+    // that waits its own table out waits longer than this anyway.
+    (OP_KDF, 9_000),
     (OP_SELFTEST, 625_000),
 ];
 
@@ -1087,6 +1119,14 @@ struct State {
     /// `TempKey` (`SHA` target `01`; `Nonce` target `01`, and `Sign`'s source
     /// with mode bit 5).
     msg_digest: Option<[u8; 32]>,
+    /// The upper half of the 608's 64-byte `TempKey`, `None` while it is not
+    /// valid. Only `KDF` writes it here (DS40002138A §3.1: "The KDF and Nonce
+    /// commands are capable of writing both 32 byte halves of this register;
+    /// all other commands can modify only the first (lower) 32 bytes").
+    temp_key_hi: Option<[u8; 32]>,
+    /// The 608's Alternate Key Buffer (DS40002138A §3.3), `None` while it
+    /// holds nothing: a `KDF` source and target beside `TempKey`.
+    alt_key: Option<[u8; 32]>,
     /// The two monotonic counters (§2.2, `Counter[0,1]`).
     counters: [u32; 2],
 
@@ -1334,6 +1374,8 @@ impl Atecc {
             sha_hmac_key: None,
             gendig_slot: None,
             msg_digest: None,
+            temp_key_hi: None,
+            alt_key: None,
             counters: [0; 2],
             gpio_up: false,
             gpio_config: 0,
@@ -1828,6 +1870,14 @@ impl State {
         u16::from(self.config[at]) | (u16::from(self.config[at + 1]) << 8)
     }
 
+    /// `ChipOptions` (608, [`CHIPOPTIONS_OFFSET`]).
+    fn chip_options(&self) -> u16 {
+        u16::from_le_bytes([
+            self.config[CHIPOPTIONS_OFFSET],
+            self.config[CHIPOPTIONS_OFFSET + 1],
+        ])
+    }
+
     /// `SlotConfig.IsSecret`, bit 7: the slot may never be read in the clear.
     fn is_secret(&self, slot: usize) -> bool {
         self.slot_config(slot) & 0x0080 != 0
@@ -1901,6 +1951,10 @@ impl State {
         self.temp_key_gendig = false;
         self.gendig_slot = None;
         self.msg_digest = None;
+        // DS40002138A §3.1 and §3.3: both are "cleared to zero during
+        // power-up, sleep, brown-out, watchdog expiration".
+        self.temp_key_hi = None;
+        self.alt_key = None;
         self.sha_msg.clear();
         self.sha_active = false;
         self.sha_hmac_key = None;
@@ -2590,12 +2644,13 @@ impl Shared {
             OP_VERIFY => self.op_verify(state, param1, param2, data),
             OP_ECDH => self.op_ecdh(state, param1, param2, data),
             OP_AES => self.op_aes(state, param1, param2, data),
+            OP_KDF => self.op_kdf(state, param1, param2, data),
             OP_SELFTEST => self.op_selftest(state, param1),
             OP_PAUSE => self.op_pause(state, param1),
-            // A command this model does not implement. `KDF` and
-            // `SecureBoot` land here, and a parse error is the honest answer:
-            // inventing their message layouts would be worse than the gap the
-            // module docs admit to.
+            // A command this model does not implement. `SecureBoot` lands
+            // here, and a parse error is the honest answer: inventing its
+            // message layout would be worse than the gap the module docs
+            // admit to.
             _ => Err(STATUS_PARSE),
         }
     }
@@ -3825,6 +3880,399 @@ impl Shared {
         Ok(block.to_vec())
     }
 
+    /// `KDF` (608): PRF, AES or HKDF over a source key, into `TempKey`, the
+    /// Alternate Key Buffer, a slot or the output buffer — optionally
+    /// encrypted under the I/O protection key.
+    ///
+    /// DS40002138A (the ATECC608A-TFLXTLS data sheet, public) §5.3.4, Tables
+    /// 5-99 to 5-107 and §5.3.4.4, quoted at each step below. The command is
+    /// `mode` (bit 7 zero; bits 6:5 the algorithm, `00` PRF, `01` AES, `10`
+    /// HKDF; bits 4:2 the target, `000` `TempKey`, `001` its upper half,
+    /// `010` a slot, `011` the Alternate Key Buffer, `100` the output buffer,
+    /// `101` the output buffer encrypted; bits 1:0 the source, in the order
+    /// of the first four targets), `KeyId` (low byte the input slot, high
+    /// byte the output slot) and a data field of four `Details` bytes,
+    /// little-endian like every multi-byte parameter, then the message.
+    ///
+    /// One reading is the firmware's rather than the sheet's: the message
+    /// length is `Details` bits 31:24, as for PRF, where Table 5-106 says
+    /// 31:25 for HKDF. BitBox02 firmware (Apache-2.0, `src/atecc/atecc.c`,
+    /// `_atecc_kdf`) sends `len << 24`, "not << 25 as described in the data
+    /// sheet", on parts in production, and takes the answer to be
+    /// HMAC-SHA-256 of all `len` bytes under the slot key.
+    fn op_kdf(
+        &self,
+        state: &mut State,
+        mode: u8,
+        param2: u16,
+        data: &[u8],
+    ) -> core::result::Result<Vec<u8>, u8> {
+        if !self.part.has_aes() {
+            // The 508A has no `KDF`.
+            return Err(STATUS_PARSE);
+        }
+        if mode & 0x80 != 0 || data.len() < 4 {
+            return Err(STATUS_PARSE);
+        }
+        let details = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        let input = &data[4..];
+        let source = mode & 0x03;
+        let target = match (mode >> 2) & 0x07 {
+            0b000 => KdfTarget::TempKey,
+            0b001 => KdfTarget::TempKeyHi,
+            0b010 => KdfTarget::Slot(usize::from((param2 >> 8) & 0x0f)),
+            0b011 => KdfTarget::AltKey,
+            0b100 => KdfTarget::Output { encrypt: false },
+            0b101 => KdfTarget::Output { encrypt: true },
+            _ => return Err(STATUS_PARSE),
+        };
+        let in_slot = usize::from(param2 & 0x0f);
+        let data_len = (details >> 24) as usize;
+        let alg = match (mode >> 5) & 0x03 {
+            // Table 5-100: bits 23:11 and 7:2 zero, `Aead` `1x` "forbidden,
+            // will return a parse error", and `Aead` `01` only with
+            // `TargetLen` 1, its first half "to the target which must not be
+            // output".
+            0b00 => {
+                let aead = (details >> 9) & 0x03;
+                let two = details & 0x0100 != 0;
+                if details & 0x00ff_f8fc != 0
+                    || aead > 1
+                    || (aead == 1 && (!two || matches!(target, KdfTarget::Output { .. })))
+                    || data_len > 127
+                    || input.len() != data_len
+                {
+                    return Err(STATUS_PARSE);
+                }
+                KdfAlg::Prf {
+                    key_len: ((details & 0x03) as usize + 1) * 16,
+                    out_len: if two { 64 } else { 32 },
+                    aead: aead == 1,
+                }
+            }
+            // Table 5-103: bits 31:2 zero; sixteen bytes in.
+            0b01 => {
+                if details & !0x03 != 0 || input.len() != 16 {
+                    return Err(STATUS_PARSE);
+                }
+                KdfAlg::Aes {
+                    key_loc: (details & 0x03) as usize,
+                }
+            }
+            // Table 5-106, with the length in bits 31:24 (above): bits 23:12
+            // and 7:3 zero; `MsgLoc` `11` is the special-IV message, whose
+            // layout (`KdfIvLoc`, `KdfIvStr`) no public sheet gives, so it is
+            // refused rather than invented.
+            0b10 => {
+                if details & 0x00ff_f0f8 != 0 || data_len > 127 {
+                    return Err(STATUS_PARSE);
+                }
+                let msg = match details & 0x03 {
+                    0b00 => HkdfMsg::Slot(((details >> 8) & 0x0f) as usize),
+                    0b01 => HkdfMsg::TempKey,
+                    0b10 => HkdfMsg::Input,
+                    _ => return Err(STATUS_PARSE),
+                };
+                let want = if msg == HkdfMsg::Input { data_len } else { 0 };
+                if input.len() != want {
+                    return Err(STATUS_PARSE);
+                }
+                // The caution under Table 5-105: TempKey as source, target
+                // and message at once "is forbidden".
+                if msg == HkdfMsg::TempKey && source == 0b00 && target == KdfTarget::TempKey {
+                    return Err(STATUS_PARSE);
+                }
+                KdfAlg::Hkdf {
+                    msg,
+                    zero_key: details & 0x04 != 0,
+                }
+            }
+            _ => return Err(STATUS_PARSE),
+        };
+        let out_len = match alg {
+            KdfAlg::Prf { out_len, .. } => out_len,
+            KdfAlg::Aes { .. } | KdfAlg::Hkdf { .. } => 32,
+        };
+        // What goes to the target: all of it, or AEAD's first half.
+        let target_len = match alg {
+            KdfAlg::Prf { aead: true, .. } => 32,
+            _ => out_len,
+        };
+
+        // -- the configuration, then the target, then the source ----------
+        let options = state.chip_options();
+        if matches!(alg, KdfAlg::Aes { .. }) && options & 0x0004 == 0 {
+            // `ChipOptions` bit 2: "The KDF AES mode is enabled".
+            return Err(STATUS_EXEC);
+        }
+        let encrypt = match target {
+            KdfTarget::Output { encrypt } => {
+                // `KDFPROT`, bits 11:10. `00` lets the mode choose ("Output
+                // of the KDF function in the clear is allowed but encryption
+                // is possible"); `01` encrypts a clear-text mode too, as
+                // `ECDHPROT` = 1 does for `ECDH` (the note under Table 5-43),
+                // which §5.3.4.4 says `KDF`'s encryption follows. What `10`
+                // and `11` do is not public, and this model refuses an
+                // output under them rather than guess which way they lean.
+                let prot = (options >> 10) & 0x03;
+                if prot > 1 {
+                    return Err(STATUS_EXEC);
+                }
+                let encrypt = encrypt || prot == 1;
+                // Bit 1: the I/O protection key is enabled at all.
+                if encrypt && options & 0x0002 == 0 {
+                    return Err(STATUS_EXEC);
+                }
+                encrypt
+            }
+            _ => false,
+        };
+        Shared::kdf_check_target(state, target, target_len)?;
+        let material = Shared::kdf_source(state, source, in_slot)?;
+        let message: Vec<u8> = match alg {
+            KdfAlg::Hkdf {
+                msg: HkdfMsg::Slot(slot),
+                ..
+            } => {
+                // A slot read for its contents, inside the part: it needs
+                // what reading it as a key would (`ReqAuth`), and a private
+                // key never leaves its own commands.
+                if state.is_private(slot) || data_len as u64 > SLOT_SIZES[slot] {
+                    return Err(STATUS_EXEC);
+                }
+                Shared::check_auth(state, slot)?;
+                let base = slot_offset(slot) as usize;
+                state.data[base..base + data_len].to_vec()
+            }
+            KdfAlg::Hkdf {
+                msg: HkdfMsg::TempKey,
+                ..
+            } => {
+                if !state.temp_key_valid {
+                    return Err(STATUS_EXEC);
+                }
+                let mut whole = state.temp_key.to_vec();
+                if let Some(hi) = state.temp_key_hi {
+                    whole.extend_from_slice(&hi);
+                }
+                if data_len > whole.len() {
+                    return Err(STATUS_EXEC);
+                }
+                whole.truncate(data_len);
+                whole
+            }
+            _ => input.to_vec(),
+        };
+        let key: Vec<u8> = match alg {
+            KdfAlg::Prf { key_len, .. } => material.get(..key_len).ok_or(STATUS_EXEC)?.to_vec(),
+            KdfAlg::Aes { key_loc } => material
+                .get(key_loc * 16..key_loc * 16 + 16)
+                .ok_or(STATUS_EXEC)?
+                .to_vec(),
+            // HKDF is HMAC-SHA-256, keyed here with thirty-two bytes: the
+            // lower half of a 64-byte `TempKey` (the sheet does not say a
+            // 64-byte source keys an HKDF, and TLS 1.3 never asks it to).
+            KdfAlg::Hkdf { zero_key: true, .. } => alloc::vec![0u8; 32],
+            KdfAlg::Hkdf { .. } => material.get(..32).ok_or(STATUS_EXEC)?.to_vec(),
+        };
+        // The key policy of a slot source (`Shared::use_key`), last of the
+        // checks because a `LimitedUse` key counts here: "First KDF on
+        // rollkey increments the monotonic counter" is what the BitBox02's
+        // password stretch relies on (`atecc_stretch_password`).
+        if source == 0b10 {
+            self.use_key(state, in_slot, false)?;
+        }
+
+        // -- the function -------------------------------------------------
+        let result: Vec<u8> = match alg {
+            // TLS 1.2's PRF (RFC 5246 §5): P_SHA256 with the message as
+            // `label ‖ seed`.
+            KdfAlg::Prf { out_len, .. } => tls12_prf(&key, &message, out_len),
+            // §5.3.4.2: "AES-ECB on a single block of input data. The upper
+            // 16 bytes of the output are padded to 0 so the result is always
+            // 32 bytes."
+            KdfAlg::Aes { .. } => {
+                let mut k = [0u8; 16];
+                k.copy_from_slice(&key);
+                let mut block = [0u8; 16];
+                block.copy_from_slice(input);
+                Aes128::new(&k).encrypt_block(&mut block);
+                let mut out = block.to_vec();
+                out.resize(32, 0);
+                out
+            }
+            // §5.3.4.3: "a single iteration of HMACSHA256 using the key and
+            // message"; Table 5-106: a zero length is "32 bytes of 0x00".
+            KdfAlg::Hkdf { .. } => {
+                let message = if data_len == 0 {
+                    alloc::vec![0u8; 32]
+                } else {
+                    message
+                };
+                HmacSha256::mac(&key, &message).as_ref().to_vec()
+            }
+        };
+
+        // -- the target ---------------------------------------------------
+        if let KdfTarget::Output { .. } = target {
+            let mut out = result;
+            if encrypt {
+                let nonce = self.io_encrypt(state, &mut out);
+                out.extend_from_slice(&nonce);
+            }
+            return Ok(out);
+        }
+        Shared::kdf_store(state, target, source, &result[..target_len]);
+        if target_len < result.len() {
+            // AEAD's second half: "go to the output buffer, never
+            // encrypted" (Table 5-100).
+            return Ok(result[target_len..].to_vec());
+        }
+        Ok(alloc::vec![STATUS_OK])
+    }
+
+    /// Whether `KDF` may write `len` bytes to `target`, checked before
+    /// anything is spent.
+    fn kdf_check_target(
+        state: &State,
+        target: KdfTarget,
+        len: usize,
+    ) -> core::result::Result<(), u8> {
+        match target {
+            KdfTarget::TempKey | KdfTarget::Output { .. } => Ok(()),
+            // §5.3.4: "A 32 byte KDF result can be written to the upper
+            // 32-byte area of TempKey only if the lower 32-byte area is
+            // already valid."
+            KdfTarget::TempKeyHi => {
+                if len != 32 {
+                    Err(STATUS_PARSE)
+                } else if !state.temp_key_valid {
+                    Err(STATUS_EXEC)
+                } else {
+                    Ok(())
+                }
+            }
+            // The buffer is thirty-two bytes (§3.3).
+            KdfTarget::AltKey => {
+                if len == 32 {
+                    Ok(())
+                } else {
+                    Err(STATUS_PARSE)
+                }
+            }
+            // A slot takes a `KDF` result when its `KeyConfig.PubInfo` (bit
+            // 1) says so: the ATECC608A-TNGLoRaWAN sheet (DS40002154B §2.2)
+            // has "PubInfo set to allow KDF to write this slot" on each slot
+            // a `KDF` writes, and "Writes by KDF command are not permitted"
+            // on its parent key. As for `DeriveKey`, never a private key, a
+            // slot locked on its own, or anything before the configuration
+            // is fixed; and, as for every key restriction here, `PubInfo`
+            // binds only once the data zone is locked.
+            KdfTarget::Slot(slot) => {
+                if len as u64 > SLOT_SIZES[slot] {
+                    return Err(STATUS_PARSE);
+                }
+                if !state.config_locked()
+                    || state.is_private(slot)
+                    || state.slot_locked(slot)
+                    || (state.data_locked() && state.key_config(slot) & 0x0002 == 0)
+                {
+                    return Err(STATUS_EXEC);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The source key material of a `KDF`: `TempKey` (both halves when the
+    /// upper is valid), its upper half, a slot's bytes or the Alternate Key
+    /// Buffer.
+    fn kdf_source(state: &State, source: u8, slot: usize) -> core::result::Result<Vec<u8>, u8> {
+        match source {
+            0b00 => {
+                if !state.temp_key_valid {
+                    return Err(STATUS_EXEC);
+                }
+                let mut out = state.temp_key.to_vec();
+                if let Some(hi) = state.temp_key_hi {
+                    out.extend_from_slice(&hi);
+                }
+                Ok(out)
+            }
+            0b01 => state
+                .temp_key_hi
+                .filter(|_| state.temp_key_valid)
+                .map(|hi| hi.to_vec())
+                .ok_or(STATUS_EXEC),
+            0b10 => {
+                // An ECC private key is no symmetric key.
+                if state.is_private(slot) {
+                    return Err(STATUS_EXEC);
+                }
+                let base = slot_offset(slot) as usize;
+                Ok(state.data[base..base + SLOT_SIZES[slot] as usize].to_vec())
+            }
+            _ => state.alt_key.map(|k| k.to_vec()).ok_or(STATUS_EXEC),
+        }
+    }
+
+    /// Put a `KDF` result where its mode says.
+    fn kdf_store(state: &mut State, target: KdfTarget, source: u8, result: &[u8]) {
+        let mut lo = [0u8; 32];
+        lo.copy_from_slice(&result[..32]);
+        match target {
+            KdfTarget::TempKey => {
+                // Random only when it came from a random `TempKey`: anything
+                // else was derived from a key and the host's message, which
+                // is what `SourceFlag` = input says (DS40002138A Table 3-1).
+                let random = source == 0b00 && state.temp_key_valid && !state.temp_key_from_input;
+                state.temp_key = lo;
+                if result.len() == 64 {
+                    let mut hi = [0u8; 32];
+                    hi.copy_from_slice(&result[32..64]);
+                    state.temp_key_hi = Some(hi);
+                }
+                state.temp_key_valid = true;
+                state.temp_key_from_input = !random;
+                state.temp_key_gendig = false;
+                state.gendig_slot = None;
+            }
+            KdfTarget::TempKeyHi => state.temp_key_hi = Some(lo),
+            KdfTarget::AltKey => state.alt_key = Some(lo),
+            KdfTarget::Slot(slot) => {
+                let base = slot_offset(slot) as usize;
+                state.data[base..base + result.len()].copy_from_slice(result);
+            }
+            KdfTarget::Output { .. } => {}
+        }
+    }
+
+    /// Encrypt `out` in place under the I/O protection key, and answer the
+    /// nonce that goes out after it.
+    ///
+    /// DS40002138A §5.3.4.4, steps 1–5: SHA-256 of the key slot's first
+    /// thirty-two bytes (the slot `ChipOptions` bits 15:12 name) and the
+    /// first sixteen bytes of a fresh 32-byte random nonce, XORed into the
+    /// first thirty-two bytes of the result; the second sixteen bytes of the
+    /// nonce key the next thirty-two; "All 32 bytes of the nonce are output
+    /// even if only the first 16 have been used."
+    fn io_encrypt(&self, state: &mut State, out: &mut [u8]) -> [u8; 32] {
+        let nonce = self.random32(state);
+        let slot = usize::from(state.chip_options() >> 12);
+        let base = slot_offset(slot) as usize;
+        let mut msg = Vec::with_capacity(48);
+        msg.extend_from_slice(&state.data[base..base + 32]);
+        msg.extend_from_slice(&[0u8; 16]);
+        for (i, block) in out.chunks_mut(32).enumerate() {
+            msg[32..48].copy_from_slice(&nonce[i * 16..i * 16 + 16]);
+            let pad = Sha256::digest(&msg);
+            for (byte, key) in block.iter_mut().zip(pad.as_ref()) {
+                *byte ^= key;
+            }
+        }
+        nonce
+    }
+
     /// `SelfTest` (§9.2, 608): every test passes, because every engine here is
     /// software that either works or does not compile.
     fn op_selftest(&self, _state: &State, mode: u8) -> core::result::Result<Vec<u8>, u8> {
@@ -3860,6 +4308,60 @@ const SHA_MAX: usize = 64 * 1024;
 /// board's seed rather than from an entropy source, which is what makes a
 /// generated key reproducible. Returns the key and how many bytes it drew,
 /// rejected candidates included, for the entropy meter.
+/// Where a `KDF` result goes (DS40002138A Tables 5-99, 5-102, 5-105, mode
+/// bits 4:2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KdfTarget {
+    TempKey,
+    TempKeyHi,
+    Slot(usize),
+    AltKey,
+    Output { encrypt: bool },
+}
+
+/// Where an HKDF message comes from (Table 5-106, `MsgLoc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HkdfMsg {
+    Slot(usize),
+    TempKey,
+    Input,
+}
+
+/// A `KDF` algorithm with its decoded `Details`.
+#[derive(Debug, Clone, Copy)]
+enum KdfAlg {
+    Prf {
+        key_len: usize,
+        out_len: usize,
+        aead: bool,
+    },
+    Aes {
+        key_loc: usize,
+    },
+    Hkdf {
+        msg: HkdfMsg,
+        zero_key: bool,
+    },
+}
+
+/// TLS 1.2's PRF with SHA-256 (RFC 5246 §5), `len` bytes of
+/// `P_SHA256(secret, seed)`: the label is already at the head of `seed`,
+/// which is how the part takes it ("Label | Seed in TLS lingo", Table
+/// 5-100).
+fn tls12_prf(secret: &[u8], seed: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 32);
+    // A(1) = HMAC(secret, seed); A(i) = HMAC(secret, A(i-1)).
+    let mut a = HmacSha256::mac(secret, seed).as_ref().to_vec();
+    while out.len() < len {
+        let mut msg = a.clone();
+        msg.extend_from_slice(seed);
+        out.extend_from_slice(HmacSha256::mac(secret, &msg).as_ref());
+        a = HmacSha256::mac(secret, &a).as_ref().to_vec();
+    }
+    out.truncate(len);
+    out
+}
+
 fn generate_private_key(stream: &mut Stream) -> ([u8; 32], u64) {
     let mut drawn = 0u64;
     loop {
@@ -4825,14 +5327,16 @@ impl Device for Atecc {
         let gpio = GpioTail::of(&state);
         let sda_low_since = state.sda_low_since;
         let pin = PinTail::of(&state);
+        let kdf = KdfTail::of(&state);
         drop(state);
         self.wires.snapshot().write(w)?;
         // Version 3's tail, after everything version 2 wrote, version 5's
-        // after that, then version 6's and version 7's (`migrations`).
+        // after that, then version 6's, 7's and 8's (`migrations`).
         tail.write(w)?;
         gpio.write(w)?;
         w.write_u64(sda_low_since)?;
-        pin.write(w)
+        pin.write(w)?;
+        kdf.write(w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -4918,12 +5422,14 @@ impl Device for Atecc {
         let gpio = GpioTail::read(r)?;
         let sda_low_since = r.read_u64()?;
         let pin = PinTail::read(r)?;
+        let kdf = KdfTail::read(r)?;
         {
             let mut state = self.shared.state.lock();
             tail.apply(&mut state);
             gpio.apply(&mut state);
             state.sda_low_since = sda_low_since;
             pin.apply(&mut state);
+            kdf.apply(&mut state);
             state.swi_turned = false;
             self.shared.publish(&state);
         }
@@ -5048,7 +5554,8 @@ pub static ATECC_CLASS: DeviceClass = DeviceClass {
     version: STATE_VERSION,
     summary: "Microchip ATECC508A/608A/608B/608C CryptoAuthentication secure element on I2C \
               and SWI: zones and locks, the wake/sleep watchdog, CRC-16 packets, SHA/HMAC/MAC, \
-              key policy, P-256 keygen, sign, verify and ECDH, the SWI GPIO",
+              key policy, P-256 keygen, sign, verify and ECDH, the 608's AES and KDF \
+              with the I/O protection key, the SWI GPIO",
     properties: &[
         PropertySpec {
             name: "part",
@@ -5258,6 +5765,53 @@ impl Tail {
     }
 }
 
+/// What snapshot version 8 appends after everything else: the two 608
+/// registers `KDF` reads and writes beside `TempKey`.
+#[derive(Debug, Default)]
+struct KdfTail {
+    temp_key_hi: Option<[u8; 32]>,
+    alt_key: Option<[u8; 32]>,
+}
+
+impl KdfTail {
+    fn of(state: &State) -> KdfTail {
+        KdfTail {
+            temp_key_hi: state.temp_key_hi,
+            alt_key: state.alt_key,
+        }
+    }
+
+    fn write<S: Sink + ?Sized>(&self, w: &mut S) -> Result<()> {
+        for key in [&self.temp_key_hi, &self.alt_key] {
+            w.write_bool(key.is_some())?;
+            w.write_bytes(&key.unwrap_or([0; 32]))?;
+        }
+        Ok(())
+    }
+
+    fn read<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<KdfTail> {
+        let mut keys = [None, None];
+        for key in &mut keys {
+            let on = r.read_bool()?;
+            let bytes = r.read_bytes()?;
+            if on && bytes.len() == 32 {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(bytes);
+                *key = Some(k);
+            }
+        }
+        Ok(KdfTail {
+            temp_key_hi: keys[0],
+            alt_key: keys[1],
+        })
+    }
+
+    fn apply(self, state: &mut State) {
+        state.temp_key_hi = self.temp_key_hi;
+        state.alt_key = self.alt_key;
+    }
+}
+
 /// What snapshot version 5 appends after version 3's tail: the SWI GPIO and
 /// the authorisation registers.
 #[derive(Debug, Default)]
@@ -5372,10 +5926,22 @@ impl GpioTail {
 /// A v6 build had no pin engine, so the step appends a line at its pull-up
 /// with nothing in flight either way.
 ///
+/// # v7 -> v8: the upper `TempKey` and the Alternate Key Buffer
+///
+/// v8 appends the two 608 registers `KDF` writes (`KdfTail`). A v7 build
+/// had no `KDF`, so neither held anything.
+///
 /// # Errors
 ///
 /// [`Error::State`] if a step is already registered for this class.
 pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    // Version 8 appended the upper `TempKey` and the Alternate Key Buffer;
+    // a version 7 part had no `KDF` to fill them.
+    migrations.register(CLASS_NAME, 7, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        KdfTail::default().write(out)
+    })?;
     // Version 7 appended the single-wire pin engine; a version 6 part had
     // none, so its line is at the pull-up with nothing in flight.
     migrations.register(CLASS_NAME, 6, |r, out| {
