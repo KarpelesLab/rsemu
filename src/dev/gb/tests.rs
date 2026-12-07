@@ -1405,7 +1405,7 @@ fn a_sound_unit_round_trips() {
 #[test]
 fn every_class_registers_binds_and_has_a_schema() {
     let mut registry = crate::core::Registry::new();
-    super::register(&mut registry).expect("no collisions");
+    super::register_classes(&mut registry).expect("no collisions");
     let mut bindings = crate::machine::Bindings::new();
     super::bind(&mut bindings).expect("no collisions");
     let schemas = super::schemas();

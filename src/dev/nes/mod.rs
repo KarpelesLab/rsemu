@@ -34,6 +34,39 @@ pub use input::{DEFAULT_PAD_PORT, NesPorts, PORTS_CLASS, Pad, buttons, pads};
 
 use crate::core::error::Result;
 
+/// Register the NES family (the console's I/O, the PPU, the APU and the
+/// cartridges) with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-nes`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-nes", |c| {
+        c.add_classes(
+            crate::dev::cart::nrom::register,
+            crate::dev::cart::nrom::bind,
+            [crate::dev::cart::nrom::schema()],
+        )?;
+        c.add_classes(register_classes, bind, schemas())?;
+        c.add_classes(
+            crate::dev::ppu::register,
+            crate::dev::ppu::bind,
+            [crate::dev::ppu::schema()],
+        )?;
+        c.add_classes(
+            crate::dev::apu::register,
+            crate::dev::apu::bind,
+            [crate::dev::apu::schema()],
+        )?;
+        crate::dev::apu::migrations(c.migrations_mut())?;
+        crate::dev::ppu::migrations(c.migrations_mut())?;
+        Ok(())
+    })
+}
+
 /// Add every class in this module to a registry.
 ///
 /// Registration is explicit per feature rather than link-time magic
@@ -43,7 +76,7 @@ use crate::core::error::Result;
 /// # Errors
 ///
 /// [`crate::Error::Config`] if a class name is already taken.
-pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     input::register(registry)?;
     dma::register(registry)
 }

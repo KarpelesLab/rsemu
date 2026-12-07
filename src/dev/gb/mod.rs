@@ -90,13 +90,28 @@ use crate::core::error::Result;
 /// documentation.
 pub const MASTER_HZ: u64 = 4_194_304;
 
+/// Register the Game Boy family with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-gb`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-gb", |c| {
+        c.add_classes(register_classes, bind, schemas())?;
+        Ok(())
+    })
+}
+
 /// Register every Game Boy device class this build has.
 ///
 /// # Errors
 ///
 /// [`crate::Error::Config`] if a name is already taken, which means two features
 /// collided.
-pub fn register(reg: &mut crate::core::Registry) -> Result<()> {
+pub fn register_classes(reg: &mut crate::core::Registry) -> Result<()> {
     cart::register(reg)?;
     ppu::register(reg)?;
     timer::register(reg)?;

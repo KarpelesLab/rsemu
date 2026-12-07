@@ -72,6 +72,7 @@
 // The registration of the families that span several modules here, none of
 // them compiled for every member (`docs/split/design.md` §1.2). Always
 // compiled; each component is an arm under its own feature.
+pub mod apple;
 pub mod display;
 pub mod periph;
 pub mod platform;

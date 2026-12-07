@@ -30,13 +30,29 @@ use alloc::vec::Vec;
 
 use crate::core::error::Result;
 
+/// Register the Super NES family with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-snes`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-snes", |c| {
+        c.add_classes(register_classes, bind, schemas())?;
+        scpu::migrations(c.migrations_mut())?;
+        Ok(())
+    })
+}
+
 /// Add every SNES class this build has to a registry.
 ///
 /// # Errors
 ///
 /// If something already claimed one of the names.
 // The DSP has no class of its own; a DSP-only build has nothing to add.
-pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     cart::register(registry)?;
     wram::register(registry)?;
     ppu::register(registry)?;

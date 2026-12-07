@@ -1904,6 +1904,15 @@ fn families() -> Vec<(&'static str, Register)> {
         feature = "dev-usb-xhci"
     ))]
     out.push(("dev-usb", crate::dev::usb::register));
+    #[cfg(feature = "dev-nes")]
+    out.push(("dev-nes", crate::dev::nes::register));
+    #[cfg(feature = "dev-snes")]
+    out.push(("dev-snes", crate::dev::snes::register));
+    #[cfg(feature = "dev-gb")]
+    out.push(("dev-gb", crate::dev::gb::register));
+    #[cfg(feature = "dev-sms")]
+    out.push(("dev-sms", crate::dev::sms::register));
+    out.push(("dev-apple", crate::dev::apple::register));
     out.push(("rsemu-unmoved", unmoved));
     out
 }
@@ -1915,22 +1924,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
     c.family("rsemu-unmoved", |c| {
         let reg = c.registry_mut();
 
-        #[cfg(feature = "dev-gb")]
-        crate::dev::gb::register(reg)?;
-        #[cfg(feature = "dev-snes")]
-        crate::dev::snes::register(reg)?;
-        #[cfg(feature = "dev-sms")]
-        crate::dev::sms::register(reg)?;
-        #[cfg(feature = "dev-nes")]
-        crate::dev::cart::nrom::register(reg)?;
-        #[cfg(feature = "dev-nes")]
-        crate::dev::nes::register(reg)?;
-        #[cfg(feature = "dev-nes")]
-        crate::dev::ppu::register(reg)?;
-        #[cfg(feature = "dev-nes")]
-        crate::dev::apu::register(reg)?;
-        #[cfg(feature = "dev-apple1")]
-        crate::dev::apple1::register(reg)?;
         #[cfg(feature = "dev-amiga")]
         crate::dev::amiga::register(reg)?;
         #[cfg(feature = "dev-mac")]
@@ -1945,8 +1938,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::sgx::register(reg)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::register(reg)?;
-        #[cfg(feature = "dev-wdc")]
-        crate::dev::wdc::register(reg)?;
         #[cfg(feature = "dev-mos8520")]
         crate::dev::mos::register(reg)?;
         #[cfg(feature = "dev-pc")]
@@ -1999,22 +1990,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         #[cfg(feature = "dev-samd51")]
         crate::dev::samd51::register(reg)?;
         let b = c.bindings_mut();
-        #[cfg(feature = "dev-gb")]
-        crate::dev::gb::bind(b)?;
-        #[cfg(feature = "dev-snes")]
-        crate::dev::snes::bind(b)?;
-        #[cfg(feature = "dev-sms")]
-        crate::dev::sms::bind(b)?;
-        #[cfg(feature = "dev-nes")]
-        crate::dev::cart::nrom::bind(b)?;
-        #[cfg(feature = "dev-nes")]
-        crate::dev::nes::bind(b)?;
-        #[cfg(feature = "dev-nes")]
-        crate::dev::ppu::bind(b)?;
-        #[cfg(feature = "dev-nes")]
-        crate::dev::apu::bind(b)?;
-        #[cfg(feature = "dev-apple1")]
-        crate::dev::apple1::bind(b)?;
         #[cfg(feature = "dev-amiga")]
         crate::dev::amiga::bind(b)?;
         #[cfg(feature = "dev-mac")]
@@ -2029,8 +2004,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::sgx::bind(b)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::bind(b)?;
-        #[cfg(feature = "dev-wdc")]
-        crate::dev::wdc::bind(b)?;
         #[cfg(feature = "dev-mos8520")]
         crate::dev::mos::bind(b)?;
         #[cfg(feature = "dev-pc")]
@@ -2083,38 +2056,12 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         #[cfg(feature = "dev-samd51")]
         crate::dev::samd51::bind(b)?;
         let table = c.classes_mut();
-        #[cfg(feature = "dev-gb")]
-        for schema in crate::dev::gb::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-snes")]
-        for schema in crate::dev::snes::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-sms")]
-        for schema in crate::dev::sms::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-nes")]
-        table.insert(crate::dev::cart::nrom::schema());
-        #[cfg(feature = "dev-nes")]
-        for schema in crate::dev::nes::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-nes")]
-        table.insert(crate::dev::ppu::schema());
-        #[cfg(feature = "dev-nes")]
-        table.insert(crate::dev::apu::schema());
         #[cfg(feature = "dev-amiga")]
         for schema in crate::dev::amiga::schemas() {
             table.insert(schema);
         }
         #[cfg(feature = "dev-mac")]
         for schema in crate::dev::mac::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-apple1")]
-        for schema in crate::dev::apple1::schemas() {
             table.insert(schema);
         }
         #[cfg(feature = "dev-rcar")]
@@ -2133,10 +2080,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         table.insert(crate::dev::sgx::schema());
         #[cfg(feature = "dev-navi")]
         for schema in crate::dev::navi::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-wdc")]
-        for schema in crate::dev::wdc::schemas() {
             table.insert(schema);
         }
         #[cfg(feature = "dev-mos8520")]
@@ -2221,16 +2164,10 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::stm32::i2c::migrations(migrations)?;
         #[cfg(feature = "dev-stm32-sysboot")]
         crate::dev::stm32::sysboot::migrations(migrations)?;
-        #[cfg(feature = "dev-nes")]
-        crate::dev::apu::migrations(migrations)?;
-        #[cfg(feature = "dev-nes")]
-        crate::dev::ppu::migrations(migrations)?;
         #[cfg(feature = "dev-rcar")]
         crate::dev::rcar::scif::migrations(migrations)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::psc::migrations(migrations)?;
-        #[cfg(feature = "dev-snes")]
-        crate::dev::snes::scpu::migrations(migrations)?;
         #[cfg(feature = "dev-sgx")]
         crate::dev::sgx::migrations(migrations)?;
         #[cfg(feature = "dev-amiga")]

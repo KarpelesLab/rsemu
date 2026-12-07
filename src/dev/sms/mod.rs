@@ -105,13 +105,28 @@ pub const CPU_DIVIDER: u64 = 3;
 /// What it is divided by to clock the VDP's pixel counter.
 pub const DOT_DIVIDER: u64 = 2;
 
+/// Register the Master System family with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-sms`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-sms", |c| {
+        c.add_classes(register_classes, bind, schemas())?;
+        Ok(())
+    })
+}
+
 /// Register every Master System device class this build has.
 ///
 /// # Errors
 ///
 /// [`crate::Error::Config`] if a name is already taken, which means two features
 /// collided.
-pub fn register(reg: &mut crate::core::Registry) -> Result<()> {
+pub fn register_classes(reg: &mut crate::core::Registry) -> Result<()> {
     vdp::register(reg)?;
     psg::register(reg)?;
     mapper::register(reg)?;
