@@ -5133,15 +5133,19 @@ impl crate::core::wire::WireSink for SwiPin {
         // The edge's time is the point, so bring the part to the present
         // first, as a bus access would ([`SdaWake`] does the same).
         let handle = self.shared.lazy.lock().clone();
-        if let Some(handle) = handle {
+        let at = handle.map(|handle| {
             let _ = handle.sync(crate::core::sched::AccessKind::Guest);
-        }
+            // Where the edge was driven: the writer's position, which on a
+            // crystal it shares with another runnable is past where `sync`
+            // may take the part (`LazyHandle::input_tick`, rsemu #201).
+            handle.input_tick()
+        });
         {
             let mut state = self.shared.state.lock();
             if !news(&state) {
                 return;
             }
-            let now = self.shared.now(&state);
+            let now = at.map_or(state.ticks, |at| at.max(state.ticks));
             self.shared.pin_edge(&mut state, low, now);
             self.shared.publish(&state);
         }
@@ -5554,6 +5558,12 @@ impl Device for Atecc {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        if self.shared.interface == Interface::Swi {
+            // The pin engine stamps each edge where its writer stood
+            // (`SwiPin`), which on a crystal the writer shares with another
+            // runnable only the writer's read view can say.
+            handle.read_at_readers();
+        }
         *self.shared.lazy.lock() = Some(handle);
     }
 }

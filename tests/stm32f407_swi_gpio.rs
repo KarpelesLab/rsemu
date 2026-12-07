@@ -28,6 +28,10 @@ use rsemu::machine::{Machine, catalog};
 
 /// `GPIOD`'s base (RM0090 Table 1).
 const GPIOD: u32 = 0x4002_0c00;
+/// `RCC_AHB1ENR` (RM0090 §7.3.10).
+const RCC_AHB1ENR: u32 = 0x4002_3830;
+/// DMA1's base (RM0090 Table 1).
+const DMA1: u32 = 0x4002_6000;
 /// SysTick's register block (DDI 0403 B3.3).
 const SYST: u32 = 0xe000_e010;
 /// Where the firmware records the pin's changes.
@@ -256,8 +260,33 @@ mod atecc_flag {
 ///   if elapsed < r4 goto loop
 ///   *MARKER = 0xA5; *(MARKER + 4) = r7; b .
 /// ```
-fn firmware() -> (Vec<u8>, u64) {
+///
+/// With `dma`, it first enables DMA1 stream 0 on channel 0 (`SPI3_RX`,
+/// RM0090 Table 42), whose request no peripheral on this board drives: the
+/// controller then takes a turn every round on the core's crystal, which is
+/// the crystal the part runs from too (rsemu #201).
+fn firmware(dma: bool) -> (Vec<u8>, u64) {
     let mut a = Asm { code: Vec::new() };
+    if dma {
+        // `RCC_AHB1ENR.DMA1EN` (21), keeping what is already set.
+        a.li(5, RCC_AHB1ENR);
+        a.push(ldr_imm(6, 5, 0));
+        a.li(4, 1 << 21);
+        a.push(orrs(6, 4));
+        a.push(str_imm(6, 5, 0));
+        // `S0PAR` = SPI3's `DR`, `S0M0AR` = SRAM, `S0NDTR` = 16, then
+        // `S0CR` = `MINC | EN`, peripheral to memory (RM0090 §10.5).
+        for (offset, value) in [
+            (0x18, 0x4000_3c0c),
+            (0x1c, 0x2001_0000),
+            (0x14, 16),
+            (0x10, (1 << 10) | 1),
+        ] {
+            a.li(5, DMA1 + offset);
+            a.li(6, value);
+            a.push(str_imm(6, 5, 0));
+        }
+    }
     a.li(0, GPIOD);
     a.li(1, SYST);
     // PUPDR (0x0C): pin 13 pull-up.
@@ -395,7 +424,20 @@ fn decode(falls: &[u64]) -> Vec<u8> {
 
 #[test]
 fn firmware_bit_banging_pd13_reads_the_configuration_zone_of_a_single_wire_part() {
-    let (image, flag_end) = firmware();
+    reads_the_configuration_zone(false);
+}
+
+/// rsemu #201: the same, with a DMA stream waiting beside the core. The
+/// controller's turn makes the crystal a shared one, where the part is not
+/// caught up past a round's start; each edge must still reach it where the
+/// core drove it.
+#[test]
+fn a_dma_stream_waiting_beside_the_core_does_not_move_its_edges() {
+    reads_the_configuration_zone(true);
+}
+
+fn reads_the_configuration_zone(dma: bool) {
+    let (image, flag_end) = firmware(dma);
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
     options.realize.media.insert("firmware", image);
     let registry = catalog::registry().expect("a registry");
