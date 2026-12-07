@@ -48,6 +48,8 @@ crate_of = _map['crate_of']
 # ---------------------------------------------------------------------------
 # The target graph (§1.2's "normal deps" column, optional deps included, after
 # the inversions of §2). An edge not listed here is a code edge to remove.
+# Step A5 added the optional board edges §1.2 missed: a family's `register`
+# registers the families its boards' descriptions name (design §10.5).
 # ---------------------------------------------------------------------------
 
 CPUS = ['cpu-' + c for c in ('mos6502', 'w65c816', 'z80', 'sm83', 'spc700', 'mips',
@@ -65,24 +67,27 @@ DEPS = {
     'usermode': ['core'],
     'accel': ['core', 'cpu-x86', 'float'],
     'fw-pcbios': ['core'],
-    'dev-platform': ['core', 'bus', 'cpu-riscv', 'cpu-arm'],
+    'dev-platform': ['core', 'bus', 'cpu-riscv', 'cpu-arm', 'cpu-z80', 'dev-storage'],
     'dev-storage': ['core', 'bus'],
     'dev-display': ['core', 'bus', 'cpu-riscv'],
     'dev-periph': ['core', 'bus'],
-    'dev-usb': ['core', 'bus'],
+    'dev-usb': ['core', 'bus', 'cpu-riscv', 'dev-platform'],
     'dev-secure': ['core', 'bus', 'cpu-arm'],
     'dev-stm32': ['core', 'bus', 'dev-storage', 'dev-periph', 'dev-display', 'cpu-arm',
-                  'dev-usb', 'dev-secure'],
+                  'dev-usb', 'dev-secure', 'cpu-riscv'],
     'dev-rp2': ['core', 'bus', 'cpu-arm', 'dev-platform', 'dev-display', 'cpu-riscv',
                 'dev-storage', 'dev-secure', 'dev-usb'],
-    'dev-esp32': ['core', 'bus', 'cpu-xtensa', 'float', 'dev-periph'],
+    'dev-esp32': ['core', 'bus', 'cpu-xtensa', 'float', 'dev-periph', 'dev-display',
+                  'dev-storage', 'dev-usb'],
     'dev-k210': ['core', 'bus', 'dev-platform', 'dev-periph', 'cpu-riscv', 'dev-storage',
                  'dev-display'],
     'dev-samd51': ['core', 'bus', 'dev-storage', 'cpu-arm', 'dev-secure', 'dev-display'],
     'dev-nrf52': ['core', 'bus', 'cpu-arm'],
-    'dev-bcm2835': ['core', 'bus', 'dev-storage', 'dev-periph', 'dev-platform', 'cpu-arm'],
-    'dev-rcar': ['core', 'bus', 'dev-storage', 'cpu-sh4a'],
-    'dev-pc': ['core', 'bus', 'dev-storage', 'fw-pcbios', 'cpu-x86', 'dev-usb'],
+    'dev-bcm2835': ['core', 'bus', 'dev-storage', 'dev-periph', 'dev-platform', 'cpu-arm',
+                    'dev-usb', 'dev-display'],
+    'dev-rcar': ['core', 'bus', 'dev-storage', 'cpu-sh4a', 'cpu-arm', 'dev-periph',
+                 'dev-platform'],
+    'dev-pc': ['core', 'bus', 'dev-storage', 'fw-pcbios', 'cpu-x86', 'dev-usb', 'dev-platform'],
     'dev-amiga': ['core', 'bus', 'dev-storage', 'cpu-m68k'],
     'dev-mac': ['core', 'bus', 'dev-storage', 'cpu-m68k'],
     'dev-nes': ['core', 'cpu-mos6502'],

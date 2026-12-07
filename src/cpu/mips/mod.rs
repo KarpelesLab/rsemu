@@ -892,6 +892,8 @@ pub static CLASS: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(Cpu::from_props(props)?)),
 };
 
+pub mod machines;
+
 /// Register the MIPS core with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `cpu-mips`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -902,7 +904,8 @@ pub static CLASS: DeviceClass = DeviceClass {
 /// If another family already claimed one of the classes or migration steps.
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("cpu-mips", |c| {
-        c.add_classes(register_classes, bind, [schema()])
+        c.add_classes(register_classes, bind, [schema()])?;
+        machines::register(c)
     })
 }
 

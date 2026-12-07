@@ -91,6 +91,15 @@ pub fn includes() -> Includes {
 }
 
 // The boards, re-exported from the families that ship them.
+#[cfg(feature = "machine-m68k-mini")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-m68k-mini")))]
+pub use crate::cpu::m68k::machines::M68K_MINI;
+#[cfg(feature = "machine-mips-mini")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-mips-mini")))]
+pub use crate::cpu::mips::machines::MIPS_MINI;
+#[cfg(feature = "machine-z80-mini")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-z80-mini")))]
+pub use crate::cpu::z80::machines::Z80_MINI;
 
 /// The NTSC NES, when this build has a 6502 and a cartridge to put in it.
 #[cfg(feature = "machine-nes")]
@@ -992,21 +1001,6 @@ pub static BITBOX02: CatalogEntry = CatalogEntry {
     source: include_str!("../../machines/bitbox02.machine"),
 };
 
-/// A minimal Z80 board, when this build has a Z80.
-///
-/// A synthetic board rather than a product: ROM at the reset vector, RAM above
-/// it, and a second address space for the 64 KiB of ports `IN` and `OUT` reach.
-/// It is where the Z80's separate I/O space is actually exercised through a
-/// machine file. The `firmware` slot takes whatever should be at `0x0000`.
-#[cfg(feature = "machine-z80-mini")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-z80-mini")))]
-pub static Z80_MINI: CatalogEntry = CatalogEntry {
-    name: "z80-mini",
-    summary: "a minimal Z80 board: ROM, RAM, and the separate 64 KiB port space IN and OUT reach",
-    media: &["firmware"],
-    source: include_str!("../../machines/z80-mini.machine"),
-};
-
 /// A minimal Z80 board with an NE2000 on its port bus, when this build has
 /// both.
 ///
@@ -1149,21 +1143,6 @@ pub static HUB_MINI: CatalogEntry = CatalogEntry {
               RISC-V hart, RAM, a PLIC",
     media: &["firmware", "usb0"],
     source: include_str!("../../machines/hub-mini.machine"),
-};
-
-/// A minimal MC68000 board, when this build has a 68000.
-///
-/// A synthetic board rather than a product: a big-endian 24-bit space, ROM at
-/// zero holding the exception vector table, and RAM above it. The `firmware`
-/// slot takes whatever should be at `0x000000` — whose first two longwords are
-/// the reset stack pointer and the reset program counter.
-#[cfg(feature = "machine-m68k-mini")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-m68k-mini")))]
-pub static M68K_MINI: CatalogEntry = CatalogEntry {
-    name: "m68k-mini",
-    summary: "a minimal MC68000 board: 8 MHz, a big-endian 24-bit space, ROM at the vectors, RAM",
-    media: &["firmware"],
-    source: include_str!("../../machines/m68k-mini.machine"),
 };
 
 /// A Macintosh Plus, when this build has the board classes.
@@ -1369,22 +1348,6 @@ pub static AMIGA_A500PLUS: CatalogEntry = CatalogEntry {
               1 MiB of chip RAM",
     media: &["kickstart", "df0"],
     source: include_str!("../../machines/amiga-a500plus.machine"),
-};
-
-/// A minimal R3000A board, when this build has a MIPS core.
-///
-/// A synthetic board rather than a product: a 32-bit **physical** space, a
-/// boot ROM at `0x1FC0_0000` where the `kseg1` reset vector points, and RAM at
-/// physical zero — which the processor's own segment map makes visible at
-/// `0x0000_0000`, `0x8000_0000` and `0xA000_0000` alike. The `firmware` slot
-/// takes whatever should answer at `0xBFC0_0000`.
-#[cfg(feature = "machine-mips-mini")]
-#[cfg_attr(docsrs, doc(cfg(feature = "machine-mips-mini")))]
-pub static MIPS_MINI: CatalogEntry = CatalogEntry {
-    name: "mips-mini",
-    summary: "a minimal MIPS R3000A board: 25 MHz, a physical 32-bit space, a kseg1 boot ROM, RAM",
-    media: &["firmware"],
-    source: include_str!("../../machines/mips-mini.machine"),
 };
 
 /// A minimal AArch64 board, when this build has an A64 core.
@@ -1815,8 +1778,6 @@ fn unmoved_boards(c: &mut Catalog) -> Result<()> {
         c.add_machine(&BENEATER_6502)?;
         #[cfg(feature = "machine-gameboy")]
         c.add_machine(&GAMEBOY)?;
-        #[cfg(feature = "machine-m68k-mini")]
-        c.add_machine(&M68K_MINI)?;
         #[cfg(feature = "machine-mac-plus")]
         c.add_machine(&MAC_PLUS)?;
         #[cfg(feature = "machine-mac-classic")]
@@ -1837,8 +1798,6 @@ fn unmoved_boards(c: &mut Catalog) -> Result<()> {
         c.add_machine(&AMIGA_A500PLUS)?;
         #[cfg(feature = "machine-amiga-cd32")]
         c.add_machine(&AMIGA_CD32)?;
-        #[cfg(feature = "machine-mips-mini")]
-        c.add_machine(&MIPS_MINI)?;
         #[cfg(feature = "machine-ne2k-mini")]
         c.add_machine(&NE2K_MINI)?;
         #[cfg(feature = "machine-ahci-mini")]
@@ -1951,8 +1910,6 @@ fn unmoved_boards(c: &mut Catalog) -> Result<()> {
         c.add_machine(&XHCI_PCI_MINI)?;
         #[cfg(feature = "machine-hub-mini")]
         c.add_machine(&HUB_MINI)?;
-        #[cfg(feature = "machine-z80-mini")]
-        c.add_machine(&Z80_MINI)?;
         #[cfg(feature = "machine-apple1")]
         c.add_builtins("apple1", &APPLE1_IMAGES);
         #[cfg(feature = "machine-beneater")]

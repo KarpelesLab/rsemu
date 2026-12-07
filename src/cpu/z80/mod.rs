@@ -1331,6 +1331,8 @@ pub static CLASS: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(Z80::from_props(props)?)),
 };
 
+pub mod machines;
+
 /// Register the Z80 core with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `cpu-z80`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -1342,7 +1344,8 @@ pub static CLASS: DeviceClass = DeviceClass {
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("cpu-z80", |c| {
         c.add_classes(register_classes, bind, [schema()])?;
-        migrations(c.migrations_mut())
+        migrations(c.migrations_mut())?;
+        machines::register(c)
     })
 }
 

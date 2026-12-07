@@ -2359,6 +2359,8 @@ or 68030, and `68040` — the on-chip one, and the default — on a 68040",
     construct: |props| Ok(Box::new(M68k::from_props(props)?)),
 };
 
+pub mod machines;
+
 /// Register the 68000-family core with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `cpu-m68k`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -2369,7 +2371,8 @@ or 68030, and `68040` — the on-chip one, and the default — on a 68040",
 /// If another family already claimed one of the classes or migration steps.
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("cpu-m68k", |c| {
-        c.add_classes(register_classes, bind, [schema()])
+        c.add_classes(register_classes, bind, [schema()])?;
+        machines::register(c)
     })
 }
 
