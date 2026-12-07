@@ -370,12 +370,7 @@ pub fn template(name: &str) -> Option<&'static str> {
         .map(|(_, text)| text)
 }
 
-/// Every machine this build can realize, in catalog order.
-// One `#[cfg]`-gated push per shipped machine, which is what the lint is
-// complaining about: a `vec![]` literal cannot carry an attribute on one of its
-// elements, so the push form is the only one that expresses "this entry exists
-// only in some builds".
-#[allow(unused_mut, clippy::vec_init_then_push)]
+/// Every machine this build can realize, in catalog order ([`ORDER`]).
 #[must_use]
 pub fn machines() -> Vec<&'static CatalogEntry> {
     compose()
@@ -672,8 +667,101 @@ pub fn compose() -> Result<Catalog> {
     for (_, register) in families() {
         register(&mut catalog)?;
     }
+    catalog.order_machines(ORDER);
     Ok(catalog)
 }
+
+/// The order [`compose`] lists the boards in: `rsemu machines`, the browser's
+/// picker and the C ABI's machine index.
+///
+/// The families register their boards family by family, which is not an
+/// order anybody chose; this is the one the catalog had when it was a single
+/// list, kept so that the listing and the indices into it do not move. A new
+/// board appends its name here. One that does not is listed after these, in
+/// composition order — still deterministic, only not chosen.
+pub const ORDER: &[&str] = &[
+    "apple1",
+    "a64-mini",
+    "arm64-virt",
+    "arm64-virt-smp",
+    "alphard-navi",
+    "arm926",
+    "raspi0",
+    "seedsigner",
+    "esp32",
+    "esp32s3",
+    "beneater-6502",
+    "gameboy",
+    "m68k-mini",
+    "mac-plus",
+    "mac-classic",
+    "amiga-a500",
+    "amiga-a600",
+    "amiga-a1200",
+    "amiga-a3000",
+    "amiga-a4000",
+    "amiga-a4000t",
+    "amiga-a500plus",
+    "amiga-cd32",
+    "mips-mini",
+    "ne2k-mini",
+    "ahci-mini",
+    "nvme-mini",
+    "pc-at",
+    "pc-at-smp",
+    "pc-apic",
+    "q35",
+    "q35-linux",
+    "q35-linux-smp",
+    "q35-uefi",
+    "pc64",
+    "nes-ntsc",
+    "nes-pal",
+    "riscv-virt",
+    "riscv-virt-smp",
+    "sms-ntsc",
+    "sms-pal",
+    "oled-spi",
+    "tft-spi",
+    "spi-panel",
+    "spi-flash",
+    "stm32f407",
+    "stm32f427",
+    "stm32f469",
+    "stm32u575",
+    "stm32u585",
+    "stm32u585-tz",
+    "snes-ntsc",
+    "snes-pal",
+    "stm32wb55",
+    "stm32wb35",
+    "stm32l476",
+    "stm32c011",
+    "st31h320",
+    "stm32f042",
+    "stm32f205",
+    "stm32l496",
+    "stm32h743",
+    "stm32h753",
+    "stm32h747",
+    "stm32h757",
+    "stm32l4s5",
+    "nrf52832",
+    "nrf52840",
+    "samd51j20a",
+    "bitbox02",
+    "rp2350a",
+    "rp2350a-riscv",
+    "k210-soc",
+    "k210",
+    "m5stickv",
+    "maix-amigo",
+    "usb-mini",
+    "xhci-mini",
+    "xhci-pci-mini",
+    "hub-mini",
+    "z80-mini",
+];
 
 /// Build a shipped machine by catalog name.
 ///

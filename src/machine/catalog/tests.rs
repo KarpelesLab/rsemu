@@ -382,6 +382,35 @@ fn catalog_build_is_build_catalog() {
     assert!(e.contains("megadrive") && e.contains("`apple1`"), "{e}");
 }
 
+/// The listing is in [`ORDER`] — the order the single catalog list had — and
+/// not in whatever order the families happen to be composed in, so `rsemu
+/// machines`, the browser's picker and the C ABI's indices stay put.
+#[test]
+fn the_boards_are_listed_in_catalog_order() {
+    let listed: Vec<&str> = machines().iter().map(|m| m.name).collect();
+    let placed: Vec<usize> = listed
+        .iter()
+        .map(|n| ORDER.iter().position(|o| o == n).unwrap_or(ORDER.len()))
+        .collect();
+    assert!(
+        placed.windows(2).all(|w| w[0] <= w[1]),
+        "out of catalog order: {listed:?}"
+    );
+}
+
+/// Every name in [`ORDER`] is a board of the full build: a renamed or removed
+/// board takes its line with it.
+#[cfg(feature = "full")]
+#[test]
+fn every_ordered_name_is_a_board() {
+    for name in ORDER {
+        assert!(
+            machine(name).is_some(),
+            "`{name}` is in ORDER and not a board"
+        );
+    }
+}
+
 #[test]
 fn an_unknown_machine_lists_what_there_is() {
     let e = build_catalog("megadrive", &[])
