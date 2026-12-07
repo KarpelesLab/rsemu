@@ -30,12 +30,28 @@ pub use psc::Psc;
 pub use scac::Scac;
 pub use tab::Tab;
 
+/// Register the navigation unit's board parts with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-navi`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-navi", |c| {
+        c.add_classes(register_classes, bind, schemas())?;
+        psc::migrations(c.migrations_mut())?;
+        Ok(())
+    })
+}
+
 /// Add every class here to a registry.
 ///
 /// # Errors
 ///
 /// If something already claimed one of the names.
-pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     psc::register(registry)?;
     kwiboot::register(registry)?;
     scac::register(registry)?;

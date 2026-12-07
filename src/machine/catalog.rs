@@ -1980,58 +1980,15 @@ fn families() -> Vec<(&'static str, Register)> {
     out.push(("dev-samd51", crate::dev::samd51::register));
     #[cfg(feature = "dev-esp32")]
     out.push(("dev-esp32", crate::dev::esp32::register));
-    out.push(("rsemu-unmoved", unmoved));
+    #[cfg(feature = "dev-bcm2835")]
+    out.push(("dev-bcm2835", crate::dev::bcm2835::register));
+    #[cfg(feature = "dev-rcar")]
+    out.push(("dev-rcar", crate::dev::rcar::register));
+    #[cfg(feature = "dev-sgx")]
+    out.push(("dev-sgx", crate::dev::sgx::register));
+    #[cfg(feature = "dev-navi")]
+    out.push(("dev-navi", crate::dev::navi::register));
     out
-}
-
-/// The registrations no family has taken over yet (`docs/split/design.md`
-/// §5, A4): emptied one family at a time, then deleted.
-#[allow(unused_variables)]
-fn unmoved(c: &mut Catalog) -> Result<()> {
-    c.family("rsemu-unmoved", |c| {
-        let reg = c.registry_mut();
-
-        #[cfg(feature = "dev-rcar")]
-        crate::dev::rcar::register(reg)?;
-        #[cfg(feature = "dev-bcm2835")]
-        crate::dev::bcm2835::register(reg)?;
-        #[cfg(feature = "dev-sgx")]
-        crate::dev::sgx::register(reg)?;
-        #[cfg(feature = "dev-navi")]
-        crate::dev::navi::register(reg)?;
-        let b = c.bindings_mut();
-        #[cfg(feature = "dev-rcar")]
-        crate::dev::rcar::bind(b)?;
-        #[cfg(feature = "dev-bcm2835")]
-        crate::dev::bcm2835::bind(b)?;
-        #[cfg(feature = "dev-sgx")]
-        crate::dev::sgx::bind(b)?;
-        #[cfg(feature = "dev-navi")]
-        crate::dev::navi::bind(b)?;
-        let table = c.classes_mut();
-        #[cfg(feature = "dev-rcar")]
-        for schema in crate::dev::rcar::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-bcm2835")]
-        for schema in crate::dev::bcm2835::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-sgx")]
-        table.insert(crate::dev::sgx::schema());
-        #[cfg(feature = "dev-navi")]
-        for schema in crate::dev::navi::schemas() {
-            table.insert(schema);
-        }
-        let migrations = c.migrations_mut();
-        #[cfg(feature = "dev-rcar")]
-        crate::dev::rcar::scif::migrations(migrations)?;
-        #[cfg(feature = "dev-navi")]
-        crate::dev::navi::psc::migrations(migrations)?;
-        #[cfg(feature = "dev-sgx")]
-        crate::dev::sgx::migrations(migrations)?;
-        Ok(())
-    })
 }
 
 /// [`BuildOptions`] wired to this build's classes, bindings, shipped
