@@ -1289,6 +1289,61 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// [`Exec::write_once`] for an AMO: everything it does, with the store
+    /// made as **one host atomic read-modify-write** of `apply` where the
+    /// word is plain RAM (`SpaceView::update_ram`), returning the value the
+    /// word held; elsewhere `value` is stored as `write_once` stores it, and
+    /// `None` comes back.
+    ///
+    /// The bus lock the AMO holds excludes the other harts' AMOs and not
+    /// their plain stores. Read, then written, an `AMOSWAP` on a spinlock
+    /// that a sibling released with `sw zero` in between wrote the lock taken
+    /// again over the release, and nobody ever freed it: under `parallel`
+    /// threading, `rp2350a-riscv`'s pico-sdk queue stopped there.
+    fn write_amo(
+        &mut self,
+        vaddr: u64,
+        width: Width,
+        value: u64,
+        apply: impl FnMut(u64) -> u64,
+    ) -> Result<Option<u64>, Trap> {
+        let phys = self.translate(vaddr, Access::Store, width.bytes())?;
+        let space = self.space;
+        if let Some(t) = self.idle.as_deref_mut()
+            && t.watching_stores()
+        {
+            let kind = space.store_kind(phys, width);
+            t.store(phys, width.bytes() as u8, kind, space);
+        }
+        if !self.paid {
+            self.charge();
+        }
+        self.publish_position();
+        let atomic = space
+            .try_view()
+            .and_then(|view| view.update_ram(phys, width, apply));
+        let wrote = match atomic {
+            Some(done) => done.map(Some),
+            None => space
+                .write(phys, width, value, self.data_attrs)
+                .map(|()| None),
+        };
+        self.settle();
+        match wrote {
+            Ok(old) => {
+                self.note_write(phys);
+                Ok(old)
+            }
+            Err(_) => {
+                self.st.faults = self.st.faults.wrapping_add(1);
+                Err(Trap {
+                    cause: cause::STORE_ACCESS,
+                    tval: vaddr,
+                })
+            }
+        }
+    }
+
     /// One write that does not cross a page boundary.
     fn write_once(&mut self, vaddr: u64, width: Width, value: u64) -> Result<(), Trap> {
         let phys = self.translate(vaddr, Access::Store, width.bytes())?;
@@ -3013,42 +3068,44 @@ impl<'a> Exec<'a> {
                 tval: addr,
             })?;
         let bits = (bytes * 8) as u32;
-        let s_old = sign_extend(old, bytes * 8) as i64;
-        let s_arg = sign_extend(operand, bytes * 8) as i64;
-        let u_old = old & mask_bits(bits);
-        let u_arg = operand & mask_bits(bits);
-        let new = match op {
-            Op::AmoswapW | Op::AmoswapD => operand,
-            Op::AmoaddW | Op::AmoaddD => old.wrapping_add(operand),
-            Op::AmoxorW | Op::AmoxorD => old ^ operand,
-            Op::AmoandW | Op::AmoandD => old & operand,
-            Op::AmoorW | Op::AmoorD => old | operand,
-            Op::AmominW | Op::AmominD => {
-                if s_old < s_arg {
-                    old
-                } else {
-                    operand
+        let apply = move |old: u64| -> u64 {
+            let s_old = sign_extend(old, bytes * 8) as i64;
+            let s_arg = sign_extend(operand, bytes * 8) as i64;
+            let u_old = old & mask_bits(bits);
+            let u_arg = operand & mask_bits(bits);
+            match op {
+                Op::AmoswapW | Op::AmoswapD => operand,
+                Op::AmoaddW | Op::AmoaddD => old.wrapping_add(operand),
+                Op::AmoxorW | Op::AmoxorD => old ^ operand,
+                Op::AmoandW | Op::AmoandD => old & operand,
+                Op::AmoorW | Op::AmoorD => old | operand,
+                Op::AmominW | Op::AmominD => {
+                    if s_old < s_arg {
+                        old
+                    } else {
+                        operand
+                    }
                 }
-            }
-            Op::AmomaxW | Op::AmomaxD => {
-                if s_old > s_arg {
-                    old
-                } else {
-                    operand
+                Op::AmomaxW | Op::AmomaxD => {
+                    if s_old > s_arg {
+                        old
+                    } else {
+                        operand
+                    }
                 }
-            }
-            Op::AmominuW | Op::AmominuD => {
-                if u_old < u_arg {
-                    old
-                } else {
-                    operand
+                Op::AmominuW | Op::AmominuD => {
+                    if u_old < u_arg {
+                        old
+                    } else {
+                        operand
+                    }
                 }
-            }
-            _ => {
-                if u_old > u_arg {
-                    old
-                } else {
-                    operand
+                _ => {
+                    if u_old > u_arg {
+                        old
+                    } else {
+                        operand
+                    }
                 }
             }
         };
@@ -3059,7 +3116,13 @@ impl<'a> Exec<'a> {
         {
             self.st.reservation = None;
         }
-        self.write_once(addr, width, new)?;
+        // The write is the read-modify-write itself where the word is plain
+        // RAM (`Exec::write_amo`): `old` above is what the bookkeeping read
+        // saw, and the word's value when the write lands is what the AMO
+        // returns.
+        let old = self
+            .write_amo(addr, width, apply(old), apply)?
+            .unwrap_or(old);
         self.set_x(rd, sign_extend(old, bytes * 8));
         Ok(())
     }
