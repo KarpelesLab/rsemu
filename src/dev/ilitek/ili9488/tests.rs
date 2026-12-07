@@ -1015,3 +1015,387 @@ fn a_chunk_this_model_did_not_write_is_refused() {
     assert!(dev.load(&mut chunk.reader()).is_err());
     assert_eq!(state(&dev), before, "and nothing was changed");
 }
+
+// -----------------------------------------------------------------------
+// The ILI9486, and the interfaces with a D/CX pin
+// -----------------------------------------------------------------------
+
+/// An ILI9486 on the 8-bit 8080 bus, `CSX` low, with `extra` properties.
+fn amigo(extra: &[(&str, Value)]) -> (Ili9488, SinkPin) {
+    let mut props = alloc::vec![
+        ("variant", Value::from("ili9486")),
+        ("interface", Value::from("i8080-8")),
+    ];
+    props.extend_from_slice(extra);
+    let dev = build(&props);
+    let dc = Device::sink(&dev, pin::DC, &[]).expect("a D/CX interface has the pin");
+    dev.shared.select(true);
+    (dev, dc)
+}
+
+/// A command and its parameters on a `D/CX` interface: the pin low for the
+/// command byte, high for the rest, as firmware moves a GPIO.
+fn send8(dev: &Ili9488, dc: &SinkPin, cmd: u8, args: &[u8]) {
+    drive(dc, Level::Low);
+    assert_eq!(
+        dev.shared.transfer(u32::from(cmd)),
+        0xff,
+        "nothing is driven back"
+    );
+    drive(dc, Level::High);
+    for a in args {
+        dev.shared.transfer(u32::from(*a));
+    }
+}
+
+fn window8(dev: &Ili9488, dc: &SinkPin, cols: (u16, u16), pages: (u16, u16)) {
+    let four = |w: (u16, u16)| [(w.0 >> 8) as u8, w.0 as u8, (w.1 >> 8) as u8, w.1 as u8];
+    send8(dev, dc, CASET, &four(cols));
+    send8(dev, dc, PASET, &four(pages));
+}
+
+/// MaixPy's ILI9486 initialisation (`lcd_init_sequence_for_ili9486` in the
+/// Sipeed MaixPy-v1 `lcd_mcu.c`, Apache-2.0, Copyright 2018 Canaan Inc.), and
+/// the common tail its MCU-LCD driver sends after it: the bytes a Maix
+/// Amigo's panel sees at boot.
+fn maixpy_init(dev: &Ili9488, dc: &SinkPin, invert: bool) {
+    send8(dev, dc, SWRESET, &[]);
+    send8(dev, dc, 0xf1, &[0x36, 0x04, 0x00, 0x3c, 0x0f, 0x8f]);
+    send8(
+        dev,
+        dc,
+        0xf2,
+        &[0x18, 0xa3, 0x12, 0x02, 0xb2, 0x12, 0xff, 0x10, 0x00],
+    );
+    send8(dev, dc, 0xf8, &[0x21, 0x04]);
+    send8(dev, dc, 0xf9, &[0x00, 0x08]);
+    send8(dev, dc, MADCTL, &[0x28]);
+    send8(dev, dc, 0xb4, &[0x00]);
+    send8(dev, dc, 0xc1, &[0x41]);
+    send8(dev, dc, 0xc5, &[0x00, 0x18]);
+    send8(
+        dev,
+        dc,
+        0xe0,
+        &[
+            0x0f, 0x1f, 0x1c, 0x0c, 0x0f, 0x08, 0x48, 0x98, 0x37, 0x0a, 0x13, 0x04, 0x11, 0x0d,
+            0x00,
+        ],
+    );
+    send8(
+        dev,
+        dc,
+        0xe1,
+        &[
+            0x0f, 0x32, 0x2e, 0x0b, 0x0d, 0x05, 0x47, 0x75, 0x37, 0x06, 0x10, 0x03, 0x24, 0x20,
+            0x00,
+        ],
+    );
+    send8(dev, dc, COLMOD, &[0x55]);
+    send8(dev, dc, SLPOUT, &[]);
+    send8(dev, dc, COLMOD, &[0x55]);
+    send8(dev, dc, MADCTL, &[0x28]);
+    if invert {
+        send8(dev, dc, INVON, &[]);
+    }
+    send8(dev, dc, 0x13, &[]);
+    send8(dev, dc, DISPON, &[]);
+}
+
+#[test]
+fn the_ili9486_resets_to_18_bits_and_keeps_madctl_across_swreset() {
+    let (dev, dc) = amigo(&[]);
+    assert_eq!(dev.variant(), Variant::Ili9486);
+    assert_eq!(dev.interface(), Interface::I8080x8);
+    // ILI9486 §8.2.32: `06h`, 18 bits.
+    assert_eq!(dev.registers().colmod, COLMOD_ILI9486_RESET);
+    send8(&dev, &dc, SLPOUT, &[]);
+    send8(&dev, &dc, DISPON, &[]);
+    window8(&dev, &dc, (0, 0), (0, 0));
+    send8(&dev, &dc, RAMWR, &[0xfc, 0x80, 0x04]);
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0x20, 0x01]));
+
+    send8(&dev, &dc, MADCTL, &[MADCTL_MV | MADCTL_BGR]);
+    send8(&dev, &dc, INVON, &[]);
+    send8(&dev, &dc, 0xf8, &[0x21, 0x04]);
+    send8(&dev, &dc, SWRESET, &[]);
+    let regs = dev.registers();
+    // §8.2.28: "SW Reset: No change"; the rest back to its reset value.
+    assert_eq!(regs.madctl, MADCTL_MV | MADCTL_BGR);
+    assert!(!regs.inverted && regs.sleeping && !regs.display_on);
+    assert_eq!(regs.colmod, COLMOD_ILI9486_RESET);
+    assert_eq!(dev.stored(0xf8), None, "a reset forgets the tuning");
+
+    // `RESX` clears it (§8.2.28's HW reset: `00h`).
+    let res = Device::sink(&dev, pin::RES, &[]).unwrap();
+    drive(&res, Level::Low);
+    drive(&res, Level::High);
+    assert_eq!(dev.registers().madctl, 0);
+    // Frame memory survives both.
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3f, 0x20, 0x01]));
+}
+
+#[test]
+fn maixpys_init_sequence_stores_the_tuning_and_lands_a_landscape_window() {
+    let (dev, dc) = amigo(&[("filter", Value::from("bgr"))]);
+    maixpy_init(&dev, &dc, true);
+    let regs = dev.registers();
+    assert_eq!(regs.madctl, 0x28);
+    assert_eq!(regs.colmod, 0x55);
+    assert!(!regs.sleeping && regs.display_on && regs.inverted);
+    // The manufacturer commands: stored, whole.
+    assert_eq!(
+        dev.stored(0xf1).as_deref(),
+        Some(&[0x36, 0x04, 0x00, 0x3c, 0x0f, 0x8f][..])
+    );
+    assert_eq!(dev.stored(0xf2).map(|v| v.len()), Some(9));
+    assert_eq!(dev.stored(0xf8).as_deref(), Some(&[0x21, 0x04][..]));
+    assert_eq!(dev.stored(0xf9).as_deref(), Some(&[0x00, 0x08][..]));
+    assert_eq!(dev.stored(0xb4).as_deref(), Some(&[0x00][..]));
+    assert_eq!(dev.stored(0xc1).as_deref(), Some(&[0x41][..]));
+    assert_eq!(dev.stored(0xc5).as_deref(), Some(&[0x00, 0x18][..]));
+    assert_eq!(dev.stored(0xe0).map(|v| v[7]), Some(0x98));
+    assert_eq!(dev.stored(0xe1).map(|v| v.len()), Some(15));
+    // Nothing for the commands it acts on, or ones that take none.
+    assert_eq!(dev.stored(MADCTL), None);
+    assert_eq!(dev.stored(0x13), None);
+
+    // MaixPy's landscape window (`dir = 40`: `MV`, and `BGR` for the
+    // module's filter): 480 columns by 320 pages.
+    window8(&dev, &dc, (0, 479), (0, 319));
+    // Red at the top left of the landscape picture, then blue: RGB 5-6-5,
+    // most significant byte first.
+    send8(&dev, &dc, RAMWR, &[0xf8, 0x00, 0x00, 0x1f]);
+    // `MV` puts window column x on frame-memory page x.
+    assert_eq!(dev.memory_pixel(0, 0), Some([0x3e, 0, 0]));
+    assert_eq!(dev.memory_pixel(0, 1), Some([0, 0, 0x3e]));
+    // `BGR` against a BGR filter cancels; `INVON` against a normally-white
+    // glass shows the complement.
+    assert_eq!(seen(&dev, 0, 0), [widen6(0x3e ^ 0x3f), 0xff, 0xff]);
+}
+
+#[test]
+fn a_ramwr_window_wraps_and_ramwrc_continues_on_the_8080_bus() {
+    let (dev, dc) = amigo(&[]);
+    send8(&dev, &dc, COLMOD, &[COLMOD_16BIT]);
+    window8(&dev, &dc, (10, 11), (20, 21));
+    let px = |n: u8| [n << 3, 0];
+    let mut bytes = Vec::new();
+    for n in 1..=3u8 {
+        bytes.extend_from_slice(&px(n));
+    }
+    send8(&dev, &dc, RAMWR, &bytes);
+    // Column first, then the next page.
+    assert_eq!(dev.memory_pixel(10, 20), Some([2, 0, 0]));
+    assert_eq!(dev.memory_pixel(11, 20), Some([4, 0, 0]));
+    assert_eq!(dev.memory_pixel(10, 21), Some([6, 0, 0]));
+    // `RAMWRC` picks up at the pointer, then wraps to the window's top left
+    // (§8.2.33's counter table).
+    send8(&dev, &dc, RAMWRC, &[px(4)[0], px(4)[1], px(5)[0], px(5)[1]]);
+    assert_eq!(dev.memory_pixel(11, 21), Some([8, 0, 0]));
+    assert_eq!(dev.memory_pixel(10, 20), Some([10, 0, 0]));
+    // A write while `CSX` is high never arrives.
+    dev.shared.select(false);
+    drive(&dc, Level::Low);
+    assert_eq!(dev.shared.transfer(u32::from(RAMWR)), 0xff);
+    drive(&dc, Level::High);
+    dev.shared.transfer(0xff);
+    dev.shared.transfer(0xff);
+    assert_eq!(dev.memory_pixel(10, 20), Some([10, 0, 0]));
+}
+
+#[test]
+fn madctl_turns_the_window_on_the_ili9486() {
+    let (dev, dc) = amigo(&[]);
+    let one = |madctl: u8, at: (u16, u16)| {
+        send8(&dev, &dc, MADCTL, &[madctl]);
+        window8(&dev, &dc, (at.0, at.0), (at.1, at.1));
+        send8(&dev, &dc, RAMWR, &[0xfc, 0xfc, 0xfc]);
+    };
+    one(0, (1, 2));
+    assert_eq!(dev.memory_pixel(1, 2), Some([0x3f; 3]));
+    one(MADCTL_MX, (1, 3));
+    assert_eq!(dev.memory_pixel(WIDTH - 2, 3), Some([0x3f; 3]));
+    one(MADCTL_MY, (1, 4));
+    assert_eq!(dev.memory_pixel(1, HEIGHT - 5), Some([0x3f; 3]));
+    // `MV`: a landscape column 470 is a physical page.
+    one(MADCTL_MV, (470, 5));
+    assert_eq!(dev.memory_pixel(5, 470), Some([0x3f; 3]));
+    one(MADCTL_MV | MADCTL_MX | MADCTL_MY, (470, 6));
+    assert_eq!(dev.memory_pixel(WIDTH - 7, HEIGHT - 471), Some([0x3f; 3]));
+}
+
+#[test]
+fn invon_complements_the_picture_and_a_normally_black_glass_takes_it_back() {
+    let paint = |dev: &Ili9488, dc: &SinkPin| {
+        send8(dev, dc, SLPOUT, &[]);
+        send8(dev, dc, DISPON, &[]);
+        window8(dev, dc, (0, 0), (0, 0));
+        send8(dev, dc, RAMWR, &[0x40, 0x80, 0xc0]);
+    };
+    let (tn, dc) = amigo(&[]);
+    paint(&tn, &dc);
+    let plain = [widen6(0x10), widen6(0x20), widen6(0x30)];
+    let inverse = [widen6(0x2f), widen6(0x1f), widen6(0x0f)];
+    assert_eq!(seen(&tn, 0, 0), plain);
+    let before = tn.shared.generation();
+    send8(&tn, &dc, INVON, &[]);
+    assert_eq!(seen(&tn, 0, 0), inverse);
+    assert!(tn.shared.generation() > before, "the picture changed");
+    let before = tn.shared.generation();
+    send8(&tn, &dc, INVON, &[]);
+    assert_eq!(tn.shared.generation(), before, "no effect when already on");
+    send8(&tn, &dc, INVOFF, &[]);
+    assert_eq!(seen(&tn, 0, 0), plain);
+    // Frame memory is never touched.
+    assert_eq!(tn.memory_pixel(0, 0), Some([0x10, 0x20, 0x30]));
+
+    let (ips, dc) = amigo(&[("glass", Value::from("normally-black"))]);
+    paint(&ips, &dc);
+    assert_eq!(seen(&ips, 0, 0), inverse);
+    send8(&ips, &dc, INVON, &[]);
+    assert_eq!(seen(&ips, 0, 0), plain);
+
+    // The ILI9488 keeps dropping both.
+    let dev = tft();
+    wake(&dev);
+    window(&dev, (0, 0), (0, 0));
+    send(&dev, RAMWR, &[0x40, 0x80, 0xc0]);
+    send(&dev, INVON, &[]);
+    assert!(!dev.registers().inverted);
+    assert_eq!(seen(&dev, 0, 0), plain);
+}
+
+#[test]
+fn a_mirrored_module_shows_the_columns_right_to_left() {
+    let (dev, dc) = amigo(&[("mirror", Value::from(true))]);
+    send8(&dev, &dc, SLPOUT, &[]);
+    send8(&dev, &dc, DISPON, &[]);
+    // `MX` is what a driver sends to stand the picture up: column 0 lands on
+    // the glass's last, which the viewer sees on the left.
+    send8(&dev, &dc, MADCTL, &[MADCTL_MX]);
+    window8(&dev, &dc, (0, 0), (7, 7));
+    send8(&dev, &dc, RAMWR, &[0xfc, 0, 0]);
+    assert_eq!(dev.memory_pixel(WIDTH - 1, 7), Some([0x3f, 0, 0]));
+    assert_eq!(seen(&dev, 0, 7), [0xff, 0, 0]);
+}
+
+#[test]
+fn the_4_line_interface_clocks_bytes_whose_dcx_is_the_pin() {
+    let dev = build(&[
+        ("variant", Value::from("ili9486")),
+        ("interface", Value::from("spi4")),
+    ]);
+    let p = pins(&dev);
+    let dc = Device::sink(&dev, pin::DC, &[]).unwrap();
+    drive(&p.cs, Level::Low);
+    let byte = |b: u8| {
+        for bit in (0..8).rev() {
+            drive(&p.sck, Level::Low);
+            drive(&p.mosi, Level::from_bool((b >> bit) & 1 != 0));
+            drive(&p.sck, Level::High);
+        }
+    };
+    drive(&dc, Level::Low);
+    byte(COLMOD);
+    drive(&dc, Level::High);
+    byte(0x55);
+    assert_eq!(dev.registers().colmod, 0x55);
+    drive(&dc, Level::Low);
+    byte(SLPOUT);
+    assert!(!dev.registers().sleeping);
+}
+
+#[test]
+fn reads_on_a_dcx_interface_are_dropped_and_the_part_keeps_listening() {
+    let (dev, dc) = amigo(&[]);
+    send8(&dev, &dc, RDDPM, &[]);
+    assert_eq!(dev.shared.peek(), 0xff);
+    // Still listening: the next command lands.
+    send8(&dev, &dc, SLPOUT, &[]);
+    assert!(!dev.registers().sleeping);
+
+    // On the 3-line interface the ILI9486's reads have nothing to say, like
+    // the ILI9488's ID reads: the part stops listening until `CSX` rises.
+    let dev = build(&[("variant", Value::from("ili9486"))]);
+    dev.shared.select(true);
+    send(&dev, RDDPM, &[]);
+    assert_eq!(word(&dev, 0x100 | 0xff), RELEASED);
+    send(&dev, SLPOUT, &[]);
+    assert!(dev.registers().sleeping, "not listening");
+    dev.shared.select(false);
+    dev.shared.select(true);
+    send(&dev, SLPOUT, &[]);
+    assert!(!dev.registers().sleeping);
+}
+
+#[test]
+fn the_dcx_pin_and_the_serial_pins_follow_the_interface() {
+    let serial = build(&[]);
+    assert!(Device::sink(&serial, pin::DC, &[]).is_none());
+    let parallel = build(&[("interface", Value::from("i8080-8"))]);
+    assert!(Device::sink(&parallel, pin::DC, &[]).is_some());
+    assert!(Device::sink(&parallel, spi_pin::SCK_NAME, &[]).is_none());
+    assert!(Device::sink(&parallel, spi_pin::CS_NAME, &[]).is_some());
+
+    let bad = |props: &[(&str, Value)]| -> String {
+        let mut p = Props::new();
+        for (name, value) in props {
+            p.insert(*name, value.clone());
+        }
+        Ili9488::new(&p)
+            .expect_err("this description is not a part")
+            .to_string()
+    };
+    assert!(bad(&[("variant", Value::from("ili9341"))]).contains("variant"));
+    assert!(bad(&[("interface", Value::from("i8080-16"))]).contains("interface"));
+    assert!(bad(&[("glass", Value::from("transflective"))]).contains("glass"));
+    // A normally-black ILI9488 would show every picture complemented.
+    assert!(bad(&[("glass", Value::from("normally-black"))]).contains("INVON"));
+}
+
+#[test]
+fn an_ili9486_snapshot_round_trips_inversion_and_the_stored_parameters() {
+    let (dev, dc) = amigo(&[("glass", Value::from("normally-black"))]);
+    maixpy_init(&dev, &dc, true);
+    window8(&dev, &dc, (0, 479), (0, 319));
+    send8(&dev, &dc, RAMWR, &[0x12, 0x34, 0x56]);
+
+    let bytes = saved(&dev);
+    let (other, _dc) = amigo(&[("glass", Value::from("normally-black"))]);
+    restore(&other, &bytes);
+    assert_eq!(state(&other), state(&dev));
+    assert_eq!(frame_hash(&other), frame_hash(&dev));
+    assert_eq!(saved(&other), bytes);
+    assert!(other.registers().inverted);
+    assert_eq!(other.stored(0xf8), dev.stored(0xf8));
+}
+
+#[test]
+fn a_version_1_chunk_migrates_with_inversion_off_and_nothing_stored() {
+    let dev = tft();
+    wake(&dev);
+    window(&dev, (3, 3), (4, 4));
+    send(&dev, RAMWR, &[0x40, 0x80, 0xc0]);
+    // The version-1 body is the version-2 one less its five-byte tail:
+    // `INVON` and a zero count.
+    let v2 = saved(&dev);
+    let reader = StateReader::new(&v2).unwrap();
+    let (_, _, body) = reader.load_raw("tft").unwrap();
+    let v1_body = &body[..body.len() - 5];
+    let mut shape = MachineShape::new();
+    shape.add_device("tft", ILI9488_CLASS.name).unwrap();
+    let mut w = StateWriter::new(shape);
+    w.raw_chunk("tft", ILI9488_CLASS.name, 1, v1_body).unwrap();
+    let v1 = w.to_vec().unwrap();
+
+    let mut steps = Migrations::new();
+    migrations(&mut steps).unwrap();
+    let reader = StateReader::new(&v1).unwrap();
+    let chunk = reader
+        .load("tft", ILI9488_CLASS.name, ILI9488_CLASS.version, &steps)
+        .unwrap();
+    let other = build(&[]);
+    other.load(&mut chunk.reader()).unwrap();
+    assert_eq!(state(&other), state(&dev));
+}

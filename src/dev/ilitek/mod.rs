@@ -2,7 +2,7 @@
 //!
 //! | Module | Feature | Covers |
 //! | --- | --- | --- |
-//! | [`ili9488`] | `dev-ili9488` | the ILI9488: a 320×480 TFT controller with its own frame memory, on its 3-line serial interface |
+//! | [`ili9488`] | `dev-ili9488` | the ILI9488 and ILI9486: 320×480 TFT controllers with their own frame memory, on the 3-line or 4-line serial interface or the 8-bit 8080 bus |
 //!
 //! A **smart panel**: the picture lives in the controller's frame memory, not
 //! in guest memory, which is what [`crate::dev::lcd::panel`] is for.

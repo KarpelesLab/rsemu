@@ -121,6 +121,8 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::dev::atmel::atecc::migrations(&mut migrations)?;
     #[cfg(feature = "dev-st77xx")]
     crate::dev::sitronix::st77xx::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-ili9488")]
+    crate::dev::ilitek::ili9488::migrations(&mut migrations)?;
     #[cfg(feature = "dev-nes-apu")]
     crate::dev::apu::migrations(&mut migrations)?;
     #[cfg(feature = "dev-nes-ppu")]

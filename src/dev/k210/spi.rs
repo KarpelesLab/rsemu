@@ -2070,6 +2070,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn maixpys_octal_shapes_reach_a_byte_wide_panel_as_n_bytes() {
+        // MaixPy-v1's `st7789.c` octal path (Apache-2.0, Canaan Inc.): a
+        // command is an 8-bit instruction phase; data bytes are an 8-bit
+        // address phase and then 8-bit frames; pixels are a 16-bit address
+        // phase and 16-bit frames, and 32-bit ones likewise. Whatever the
+        // phase, N bytes written reach an 8-bit slave as N bytes, on eight
+        // lines, most significant first.
+        let (dev, rec) = rig(0, 8);
+        let send = |frame: u32, spi_ctrlr0: u32, words: &[u32]| {
+            init(&dev, 3, frame, TMOD_TX, 2);
+            wr(&dev, SPI_CTRLR0, spi_ctrlr0);
+            wr(&dev, SSIENR, 1);
+            wr(&dev, SER, 1);
+            for w in words {
+                wr(&dev, DR0, *w);
+            }
+            tick(&dev, 1000);
+        };
+        // `INST_L` 8 (2 at bit 8), `TRANS_TYPE` 2.
+        send(8, (2 << 8) | 2, &[0x2c]);
+        // `ADDR_L` 8 bits (2 at bit 2).
+        send(8, (2 << 2) | 2, &[0x00, 0x01, 0x3f]);
+        // `ADDR_L` 16 bits (4), 16-bit frames.
+        send(16, (4 << 2) | 2, &[0xf800, 0x07e0, 0x001f]);
+        // `ADDR_L` 32 bits (8), 32-bit frames: two pixels a word.
+        send(32, (8 << 2) | 2, &[0x1234_5678, 0x9abc_def0]);
+        let words: Vec<(u32, u8)> = rec
+            .take()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Word(w, lines, _) => Some((w, lines)),
+                Event::Select(_) => None,
+            })
+            .collect();
+        let bytes: Vec<u32> = words.iter().map(|w| w.0).collect();
+        assert_eq!(
+            bytes,
+            [
+                0x2c, 0x00, 0x01, 0x3f, 0xf8, 0x00, 0x07, 0xe0, 0x00, 0x1f, 0x12, 0x34, 0x56,
+                0x78, 0x9a, 0xbc, 0xde, 0xf0
+            ]
+        );
+        assert!(words.iter().all(|w| w.1 == 8), "every byte on eight lines");
+    }
+
+    #[test]
     fn interrupts_follow_the_fifos_and_clear_on_read() {
         let (dev, _rec) = rig(0, 8);
         let (_w, irq) = watch(&dev, IRQ_PIN);

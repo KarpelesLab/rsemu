@@ -158,14 +158,16 @@
 //! | `36h` | `MADCTL` | modelled: `MY`, `MX`, `MV`, `BGR`; the other bits are storage (§5.2.30) |
 //! | `3Ah` | `COLMOD` | modelled: 18 bits in three bytes, 16 in two, 3 bits two pixels a byte (§5.2.34, §4.7.1) |
 //! | `04h`, `DAh`-`DCh` | ID reads | **not answered** — see below |
-//! | everything else | | accepted, parameters dropped |
+//! | `20h` / `21h` | `INVOFF` / `INVON` | modelled on the ILI9486 only (below) |
+//! | everything else | | accepted, parameters stored, otherwise dropped |
 //!
 //! *Everything else* is gamma (`E0h`/`E1h`, fifteen parameters each), power and
 //! VCOM control, frame rate, inversion, the display function and interface
 //! mode settings, and the adjust controls up to `FFh`. They shape the analogue
 //! picture, not frame memory; with no count to keep, dropping their parameters
-//! is safe. Scrolling (`33h`/`37h`), partial mode, idle mode and inversion
-//! (`20h`/`21h`) would change the picture and are **not modelled**: the model
+//! is safe. Scrolling (`33h`/`37h`), partial mode, idle mode and, on the
+//! ILI9488, inversion (`20h`/`21h`) would change the picture and are **not
+//! modelled**: the model
 //! was written without them, and they are dropped like the tuning commands.
 //! The data sheet does describe them (§5.2.14-§5.2.19, §5.2.26, §5.2.27,
 //! §5.2.31-§5.2.33); adding them would change the picture a driver that sends
@@ -224,8 +226,77 @@
 //! There is no refresh, no clock domain and no scheduler event, for the reason
 //! [`crate::dev::lcd::panel`] gives; the frame-rate command is among those
 //! dropped, and the tearing-effect output is not modelled.
+//!
+//! The parameters of the commands this model drops are **kept**, the last
+//! sixteen bytes a command was sent at most, for a test or a debugger to read
+//! back ([`Ili9488::stored`]): the manufacturer commands an initialisation
+//! sends (`F1h`, `F2h`, `F8h`, `F9h` on an ILI9486), its gamma tables, its
+//! power and VCOM settings. Nothing the part does depends on them, and
+//! `SWRESET` or `RESX` forgets them.
+//!
+//! # The ILI9486 (`variant = "ili9486"`)
+//!
+//! ILITEK **ILI9486** data sheet V0.01 (document ILI9486_SPEC_V001), cited as
+//! §§ with its own numbers: the sibling part, 320 × 480 and 18 bits a pixel
+//! of frame memory like the ILI9488 (§7.6), with the same DCS command set
+//! where this model acts on it — `CASET`/`PASET` (§8.2.20, §8.2.21), `RAMWR`
+//! and `RAMWRC` with the same counter table (§8.2.22, §8.2.33), `MADCTL`'s
+//! `MY`/`MX`/`MV`/`BGR` (§8.2.28), `SLPIN`/`SLPOUT` and `DISPOFF`/`DISPON`
+//! (§8.2.12, §8.2.13, §8.2.18, §8.2.19). Where the variant differs:
+//!
+//! * **`INVON`/`INVOFF` are modelled** (§8.2.16, §8.2.17): "every bit is
+//!   inverted from the frame memory to the display", frame memory untouched,
+//!   off at every reset. What the glass then shows is the module's business,
+//!   the [`Glass`] property, as on [`crate::dev::sitronix::st77xx`]: an IPS
+//!   module is normally black, and its initialisation sends `INVON` to show
+//!   frame memory as it is. (The ILI9488 keeps dropping both commands, for
+//!   the reason given above.)
+//! * **`COLMOD` resets to `06h`** (§8.2.32): `DBI` `110`, 18 bits. `101` is
+//!   16 bits, 5-6-5 in two bytes on the 8-bit bus (§7.7.3.1); the data sheet's
+//!   figure draws the 16-to-18-bit mapping without saying what fills the
+//!   sixth bit of red and blue, so the ILI9488's zero is kept. Every other
+//!   `DBI` is reserved; the 3-bit format is the ILI9488's and is not taken
+//!   here — a reserved value decodes as 18 bits.
+//! * **`SWRESET` leaves `MADCTL` alone** (§8.2.28, "SW Reset: No change");
+//!   `RESX` clears it.
+//! * **No reads.** The command list has them (§8.1) but this model's sources
+//!   for their answers are the ILI9488's, so on this variant a read is the
+//!   ID reads' kind: the part stops listening until `CSX` rises on the 3-line
+//!   interface, and on a `D/CX` interface (below) it is dropped.
+//!
+//! # The interfaces (`interface`)
+//!
+//! The IM pins pick one (ILI9486 §7.1.1); this model takes three:
+//!
+//! * `spi3` — the default: the 3-line serial interface above, nine bits a
+//!   word with `D/CX` first.
+//! * `spi4` — the 4-line serial interface: eight bits a word, and `D/CX` on a
+//!   pin of its own, `dc`, low for a command.
+//! * `i8080-8` — the **8-bit 8080 MCU interface** (ILI9486 §7.1.2, §7.7.3):
+//!   `DB[7:0]` latched on `WRX`'s rising edge, `D/CX` on its pin. This model
+//!   reaches it through a named SPI bus, a byte a frame — what the Kendryte
+//!   K210's SPI0 does in octal frame format, its eight data lines the bus and
+//!   its clock the write strobe (the Sipeed Maix boards'
+//!   [`k210.spi`](crate::dev::k210::spi)). There are no `DB` pins to wire and
+//!   no `RDX`: the bus is written, never read.
+//!
+//! On `spi4` and `i8080-8` a word's `D/CX` is the level the `dc` pin holds
+//! when the word arrives, so a board whose `D/CX` is a GPIO moves it between
+//! the command byte and its parameters, as firmware does. No read is answered
+//! on either: the K210's link carries no data back, and the part's 4-line
+//! read timing is not in this model's sources.
+//!
+//! # How the module is fitted (`mirror`)
+//!
+//! A module may show frame memory's columns right to left: a property of the
+//! module — which end of the glass its source driver starts from — that the
+//! controller does not report. `mirror = true` says so and turns only the
+//! host's view; the Sipeed Maix Amigo's glass is one (`machines/maix-amigo.machine`
+//! has the evidence). Unlike the colour [`Filter`], `MADCTL` has nothing to
+//! cancel it against: a driver that wants an upright picture sets `MX`.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -248,7 +319,12 @@ use crate::machine::realize::Instance;
 const CLASS_NAME: &str = "ilitek.ili9488";
 
 /// The snapshot chunk version. Bump with the encoding, never on its own.
-const STATE_VERSION: u32 = 1;
+///
+/// 2 appended `INVON` and the stored parameters ([`migrations`]).
+const STATE_VERSION: u32 = 2;
+
+/// How many parameter bytes of a dropped command are kept.
+const STORED_MAX: usize = 16;
 
 /// Frame memory and the glass, in pixels across.
 pub const WIDTH: u32 = 320;
@@ -284,6 +360,10 @@ pub const RDDSM: u8 = 0x0e;
 pub const SLPIN: u8 = 0x10;
 /// Sleep out.
 pub const SLPOUT: u8 = 0x11;
+/// Display inversion off. Modelled on the ILI9486 only (ILI9486 §8.2.16).
+pub const INVOFF: u8 = 0x20;
+/// Display inversion on. Modelled on the ILI9486 only (ILI9486 §8.2.17).
+pub const INVON: u8 = 0x21;
 /// Display off.
 pub const DISPOFF: u8 = 0x28;
 /// Display on.
@@ -324,8 +404,11 @@ pub const MADCTL_BGR: u8 = 1 << 3;
 pub const COLMOD_18BIT: u8 = 0x66;
 /// `COLMOD` 16-bit, 5-6-5 in two bytes.
 pub const COLMOD_16BIT: u8 = 0x55;
-/// `COLMOD` 3-bit, 1-1-1: two pixels a byte (§4.7.1.1).
+/// `COLMOD` 3-bit, 1-1-1: two pixels a byte (§4.7.1.1). ILI9488 only.
 pub const COLMOD_3BIT: u8 = 0x11;
+/// The ILI9486's `COLMOD` at every reset: `DBI` `110`, 18 bits (ILI9486
+/// §8.2.32).
+pub const COLMOD_ILI9486_RESET: u8 = 0x06;
 
 /// The power-mode answer's bit 4: out of sleep.
 pub const RDDPM_SLEEP_OUT: u8 = 1 << 4;
@@ -340,9 +423,141 @@ pub const RDDPM_DISPLAY_ON: u8 = 1 << 2;
 pub mod pin {
     /// The reset input, `RESX`. Active low.
     pub const RES: &str = "res";
+    /// The data/command select, `D/CX`: low is a command. Only on the `spi4`
+    /// and `i8080-8` interfaces.
+    pub const DC: &str = "dc";
 
+    /// Wire line for [`DC`], numbered past the SPI pins' own.
+    pub const DC_LINE: u32 = 16;
     /// Wire line for [`RES`], numbered past the SPI pins' own.
     pub const RES_LINE: u32 = 17;
+}
+
+/// Which part this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Variant {
+    /// The ILI9488 (data sheet v1.00).
+    #[default]
+    Ili9488,
+    /// The ILI9486 (data sheet V0.01): see the module docs for what differs.
+    Ili9486,
+}
+
+impl Variant {
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Variant> {
+        match name {
+            "ili9488" => Some(Variant::Ili9488),
+            "ili9486" => Some(Variant::Ili9486),
+            _ => None,
+        }
+    }
+
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Variant::Ili9488 => "ili9488",
+            Variant::Ili9486 => "ili9486",
+        }
+    }
+
+    /// Every spelling, for the validator.
+    pub const NAMES: &'static [&'static str] = &["ili9488", "ili9486"];
+}
+
+/// Which interface the board strapped with the IM pins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Interface {
+    /// 3-line serial: nine-bit words whose first bit is `D/CX`.
+    #[default]
+    Spi3,
+    /// 4-line serial: eight-bit words and a `D/CX` pin.
+    Spi4,
+    /// The 8-bit 8080 MCU bus, a byte a frame of an SPI bus, and a `D/CX`
+    /// pin.
+    I8080x8,
+}
+
+impl Interface {
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Interface> {
+        match name {
+            "spi3" => Some(Interface::Spi3),
+            "spi4" => Some(Interface::Spi4),
+            "i8080-8" => Some(Interface::I8080x8),
+            _ => None,
+        }
+    }
+
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Interface::Spi3 => "spi3",
+            Interface::Spi4 => "spi4",
+            Interface::I8080x8 => "i8080-8",
+        }
+    }
+
+    /// Every spelling, for the validator.
+    pub const NAMES: &'static [&'static str] = &["spi3", "spi4", "i8080-8"];
+
+    /// Whether `D/CX` is a pin rather than a bit of the word.
+    #[must_use]
+    pub const fn has_dc(self) -> bool {
+        !matches!(self, Interface::Spi3)
+    }
+
+    /// Bits in a word on this interface.
+    const fn word_bits(self) -> u8 {
+        if self.has_dc() { 8 } else { WORD_BITS }
+    }
+}
+
+/// Which way the liquid crystal goes when it is not driven: a property of the
+/// module, not of the controller.
+///
+/// A twisted-nematic module is normally white and shows the driven value as
+/// it is; an IPS module is normally black, and its initialisation sends
+/// `INVON` so that the complement of a complement is frame memory. Only the
+/// ILI9486 models `INVON`, so only it takes `normally-black`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Glass {
+    /// Twisted nematic: `INVOFF` shows frame memory as it is.
+    #[default]
+    NormallyWhite,
+    /// IPS: `INVON` shows frame memory as it is, `INVOFF` its complement.
+    NormallyBlack,
+}
+
+impl Glass {
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Glass> {
+        match name {
+            "normally-white" => Some(Glass::NormallyWhite),
+            "normally-black" => Some(Glass::NormallyBlack),
+            _ => None,
+        }
+    }
+
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Glass::NormallyWhite => "normally-white",
+            Glass::NormallyBlack => "normally-black",
+        }
+    }
+
+    /// Every spelling, for the validator.
+    pub const NAMES: &'static [&'static str] = &["normally-white", "normally-black"];
 }
 
 /// Which way the glass's colour filter runs against the controller's source
@@ -400,6 +615,8 @@ pub struct Registers {
     pub sleeping: bool,
     /// `29h`/`28h`.
     pub display_on: bool,
+    /// `21h`/`20h`. Acted on by the ILI9486 only.
+    pub inverted: bool,
 }
 
 impl Default for Registers {
@@ -409,9 +626,9 @@ impl Default for Registers {
 }
 
 impl Registers {
-    /// Every register at its reset value (§5.2's reset defaults): asleep, the
-    /// display off, the window over the whole of frame memory, 18 bits a
-    /// pixel.
+    /// Every register at its ILI9488 reset value (§5.2's reset defaults):
+    /// asleep, the display off, the window over the whole of frame memory, 18
+    /// bits a pixel.
     #[must_use]
     pub const fn new() -> Registers {
         Registers {
@@ -421,7 +638,19 @@ impl Registers {
             colmod: COLMOD_18BIT,
             sleeping: true,
             display_on: false,
+            inverted: false,
         }
+    }
+
+    /// Every register at `variant`'s reset value. The ILI9486's `COLMOD` is
+    /// `06h` (ILI9486 §8.2.32); the rest is the ILI9488's.
+    #[must_use]
+    pub const fn for_variant(variant: Variant) -> Registers {
+        let mut regs = Registers::new();
+        if matches!(variant, Variant::Ili9486) {
+            regs.colmod = COLMOD_ILI9486_RESET;
+        }
+        regs
     }
 }
 
@@ -443,6 +672,10 @@ struct Shared {
     state: Mutex<State>,
     /// The module's colour filter order.
     filter: Filter,
+    /// The module's polarity.
+    glass: Glass,
+    /// The module shows frame memory's columns right to left.
+    mirror: bool,
     /// The `miso` output — the part's half of `SDA` — connected at realize
     /// time.
     miso: Mutex<Option<WireSource>>,
@@ -572,12 +805,23 @@ struct State {
     rx_bits: u8,
     /// The `RESX` pin. Low resets.
     res: Level,
+    /// The `D/CX` pin, on the interfaces that have one. High is a parameter.
+    dc: Level,
+    /// The parameters of the commands this model drops, by command: the
+    /// first [`STORED_MAX`] bytes of the last time each was sent.
+    stored: BTreeMap<u8, Vec<u8>>,
+    /// Which part, and which interface: construction properties, so neither
+    /// is saved.
+    variant: Variant,
+    interface: Interface,
 }
 
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Shared");
         s.field("filter", &self.filter);
+        s.field("glass", &self.glass);
+        s.field("mirror", &self.mirror);
         match self.state.try_lock() {
             // Frame memory is the bulk of the state and never what the reader
             // of a failing test wants first.
@@ -592,18 +836,29 @@ impl Ili9488 {
     ///
     /// Properties:
     ///
+    /// * `variant` — `ili9488` (the default) or `ili9486`.
+    /// * `interface` — `spi3` (the default), `spi4` or `i8080-8`; the last two
+    ///   have a `dc` pin.
     /// * `filter` — `rgb` (the default) or `bgr`: the order of the module's
     ///   colour filter against the controller's source outputs.
+    /// * `glass` — `normally-white` (the default) or `normally-black`, the
+    ///   latter on an ILI9486 only.
+    /// * `mirror` — the module shows frame memory's columns right to left.
     /// * `bus`, `cs` — the named SPI bus and chip select, for a board whose
     ///   controller carries whole words rather than driving the pins.
     ///
     /// # Errors
     ///
     /// [`Error::Property`] for an unknown property; [`Error::Config`] for an
-    /// unknown filter order or a chip select out of range.
+    /// unknown variant, interface, filter order or glass, a normally-black
+    /// ILI9488, or a chip select out of range.
     pub fn new(props: &Props) -> Result<Ili9488> {
         let mut r = props.reader();
+        let variant_name = r.or("variant", String::from(Variant::Ili9488.name()))?;
+        let interface_name = r.or("interface", String::from(Interface::Spi3.name()))?;
         let filter_name = r.or("filter", String::from("rgb"))?;
+        let glass_name = r.or("glass", String::from(Glass::NormallyWhite.name()))?;
+        let mirror = r.or("mirror", false)?;
         let bus_name = r.optional_str("bus")?.map(String::from);
         let cs: u64 = r.or("cs", 0)?;
         r.finish()?;
@@ -612,12 +867,36 @@ impl Ili9488 {
             at: String::from(CLASS_NAME),
             message,
         };
+        let variant = Variant::from_name(&variant_name).ok_or_else(|| {
+            bad(alloc::format!(
+                "`variant` is `{variant_name}`; this class is one of {:?}",
+                Variant::NAMES
+            ))
+        })?;
+        let interface = Interface::from_name(&interface_name).ok_or_else(|| {
+            bad(alloc::format!(
+                "`interface` is `{interface_name}`; the part is strapped for one of {:?}",
+                Interface::NAMES
+            ))
+        })?;
         let filter = Filter::from_name(&filter_name).ok_or_else(|| {
             bad(alloc::format!(
                 "`filter` is `{filter_name}`; a module's colour filter is one of {:?}",
                 Filter::NAMES
             ))
         })?;
+        let glass = Glass::from_name(&glass_name).ok_or_else(|| {
+            bad(alloc::format!(
+                "`glass` is `{glass_name}`; a module's glass is one of {:?}",
+                Glass::NAMES
+            ))
+        })?;
+        if glass == Glass::NormallyBlack && variant == Variant::Ili9488 {
+            return Err(bad(String::from(
+                "`glass = \"normally-black\"` needs `INVON`, which this model acts on for the \
+                 ILI9486 only; an ILI9488 here would show every picture complemented",
+            )));
+        }
         if cs >= MAX_CHIP_SELECTS as u64 {
             return Err(bad(alloc::format!(
                 "`cs` is {cs}; an SPI bus routes {MAX_CHIP_SELECTS} chip selects"
@@ -632,7 +911,7 @@ impl Ili9488 {
                     // all zero is one draw of that, and the deterministic one.
                     ram: alloc::vec![0u8; (WIDTH as usize) * (HEIGHT as usize) * 3],
                     generation: 0,
-                    regs: Registers::new(),
+                    regs: Registers::for_variant(variant),
                     cmd: 0,
                     param: 0,
                     args: [0; 4],
@@ -652,9 +931,17 @@ impl Ili9488 {
                     // power-on circuit, and a machine file that did not name
                     // the pin must not hold the part in reset.
                     res: Level::High,
+                    // An unwired `D/CX` reads as a parameter, as a pulled-up
+                    // line would; a board always wires it.
+                    dc: Level::High,
+                    stored: BTreeMap::new(),
+                    variant,
+                    interface,
                 },
             ),
             filter,
+            glass,
+            mirror,
             miso: Mutex::with_rank(LockRank::WIRE, None),
         });
 
@@ -680,10 +967,36 @@ impl Ili9488 {
         self.shared.filter
     }
 
+    /// Which part this is.
+    #[must_use]
+    pub fn variant(&self) -> Variant {
+        self.shared.state.lock().variant
+    }
+
+    /// Which interface it is strapped for.
+    #[must_use]
+    pub fn interface(&self) -> Interface {
+        self.shared.state.lock().interface
+    }
+
+    /// The module's polarity.
+    #[must_use]
+    pub fn glass(&self) -> Glass {
+        self.shared.glass
+    }
+
     /// The modelled registers, as they stand.
     #[must_use]
     pub fn registers(&self) -> Registers {
         self.shared.state.lock().regs
+    }
+
+    /// The parameters last sent with `cmd`, a command this model drops, up to
+    /// the first sixteen; `None` if it has not been sent with any since the
+    /// last reset.
+    #[must_use]
+    pub fn stored(&self, cmd: u8) -> Option<Vec<u8>> {
+        self.shared.state.lock().stored.get(&cmd).cloned()
     }
 
     /// The command the last `D/CX`-low word named, and how many parameters have
@@ -801,17 +1114,28 @@ impl State {
         }
         self.rx = (self.rx << 1) | u16::from(bit);
         self.rx_bits += 1;
-        if self.rx_bits < WORD_BITS {
+        if self.rx_bits < self.interface.word_bits() {
             return;
         }
         let word = self.rx;
         self.rx = 0;
         self.rx_bits = 0;
         let byte = (word & 0xff) as u8;
-        if word & 0x100 == 0 {
-            self.command(byte);
+        let param = if self.interface.has_dc() {
+            self.dc.is_high()
         } else {
+            word & 0x100 != 0
+        };
+        self.word(param, byte);
+    }
+
+    /// One whole word: a parameter or pixel byte when `param`, a command
+    /// otherwise.
+    fn word(&mut self, param: bool, byte: u8) {
+        if param {
             self.parameter(byte);
+        } else {
+            self.command(byte);
         }
     }
 
@@ -859,6 +1183,13 @@ impl State {
         self.pixel_len = 0;
         match cmd {
             SWRESET => self.reset_registers(),
+            INVOFF | INVON if self.variant == Variant::Ili9486 => {
+                let inverted = cmd == INVON;
+                if self.regs.inverted != inverted {
+                    self.regs.inverted = inverted;
+                    self.touch();
+                }
+            }
             SLPIN => self.set_power(true, self.regs.display_on),
             SLPOUT => self.set_power(false, self.regs.display_on),
             DISPOFF => self.set_power(self.regs.sleeping, false),
@@ -894,6 +1225,23 @@ impl State {
             // parameters and does its work there, or is dropped.
             _ => {}
         }
+        if self.answer.active {
+            if self.interface.has_dc() {
+                // No read on a `D/CX` interface (module docs): nothing turns
+                // around, and the part keeps listening.
+                self.answer = Answer::default();
+            } else if self.variant == Variant::Ili9486 {
+                // The ILI9486's answers are not in this model's sources: a
+                // read with nothing to say, as the ID reads are.
+                self.answer = Answer::silent();
+            }
+        }
+    }
+
+    /// Whether this model acts on `cmd`'s parameters rather than storing
+    /// them.
+    fn acts_on(&self, cmd: u8) -> bool {
+        matches!(cmd, RAMWR | RAMWRC | CASET | PASET | MADCTL | COLMOD)
     }
 
     /// The `RDDST` word (§5.2.5), from the registers this model keeps.
@@ -949,8 +1297,18 @@ impl State {
                 self.regs.madctl = byte;
             }
             COLMOD if index == 0 => self.regs.colmod = byte,
-            // The tuning commands: accepted and dropped. There is no count to
-            // get wrong, so a fifteen-parameter gamma table costs one line.
+            // The tuning commands: accepted, stored and otherwise dropped.
+            // There is no count to get wrong, so a fifteen-parameter gamma
+            // table costs one line.
+            cmd if !self.acts_on(cmd) => {
+                let stored = self.stored.entry(cmd).or_default();
+                if index == 0 {
+                    stored.clear();
+                }
+                if stored.len() < STORED_MAX {
+                    stored.push(byte);
+                }
+            }
             _ => {}
         }
     }
@@ -967,9 +1325,15 @@ impl State {
     /// The registers back to their reset values; frame memory is left alone
     /// (§5.2.2), which is why an initialisation paints the screen itself.
     fn reset_registers(&mut self) {
-        self.regs = Registers::new();
+        let madctl = self.regs.madctl;
+        self.regs = Registers::for_variant(self.variant);
+        if self.variant == Variant::Ili9486 {
+            // "SW Reset: No change" (ILI9486 §8.2.28).
+            self.regs.madctl = madctl;
+        }
         self.pointer = (0, 0);
         self.pixel_len = 0;
+        self.stored.clear();
         self.touch();
     }
 
@@ -977,6 +1341,8 @@ impl State {
     /// nothing in flight.
     fn hardware_reset(&mut self) {
         self.reset_registers();
+        // `RESX` clears what `SWRESET` keeps (ILI9486 §8.2.28: `00h`).
+        self.regs.madctl = 0;
         self.cmd = 0;
         self.param = 0;
         self.rx = 0;
@@ -987,7 +1353,9 @@ impl State {
 
     /// One byte of a pixel stream (§5.2.34).
     fn pixel_byte(&mut self, byte: u8) {
-        if self.regs.colmod & 0x07 == COLMOD_3BIT & 0x07 {
+        // `DBI` `001` is reserved on the ILI9486 (§8.2.32) and decodes as 18
+        // bits there, as every reserved value does.
+        if self.regs.colmod & 0x07 == COLMOD_3BIT & 0x07 && self.variant == Variant::Ili9488 {
             // `- - R G B R G B`: two pixels a byte, the first in bits 5..3
             // (§4.7.1.1, Figure 102). Each one-bit channel lands as all six
             // bits or none — the eight colours — which is this model's
@@ -1042,6 +1410,7 @@ impl Shared {
                 spi_pin::MOSI => state.mosi = level,
                 // `CSX` is active low.
                 spi_pin::CS => state.select(level.is_low()),
+                pin::DC_LINE => state.dc = level,
                 pin::RES_LINE => {
                     let was = state.res;
                     state.res = level;
@@ -1106,12 +1475,30 @@ impl Panel for Shared {
         // `MADCTL`'s `BGR` swaps the source outputs; a BGR filter swaps them
         // back.
         let swap = (state.regs.madctl & MADCTL_BGR != 0) != (self.filter == Filter::Bgr);
+        // `INVON` complements what is driven; a normally-black glass
+        // complements it once more (see [`Glass`]).
+        let complement = if (state.regs.inverted && state.variant == Variant::Ili9486)
+            != (self.glass == Glass::NormallyBlack)
+        {
+            0x3f
+        } else {
+            0
+        };
         let row = (y as usize) * (WIDTH as usize) * 3;
         for (x, out) in dst[..width].iter_mut().enumerate() {
-            let at = row + x * 3;
+            let gx = if self.mirror {
+                WIDTH as usize - 1 - x
+            } else {
+                x
+            };
+            let at = row + gx * 3;
             let (r, g, b) = (state.ram[at], state.ram[at + 1], state.ram[at + 2]);
             let (r, b) = if swap { (b, r) } else { (r, b) };
-            *out = [widen6(r), widen6(g), widen6(b)];
+            *out = [
+                widen6(r ^ complement),
+                widen6(g ^ complement),
+                widen6(b ^ complement),
+            ];
         }
     }
 }
@@ -1125,8 +1512,14 @@ impl SpiSlave for Shared {
         // Nine bits, MSB first (§4.2.1). Mode 3 is what a driver for the part
         // sets its controller to; the part itself takes a bit on the rising
         // edge and changes `SDA` on the falling one, whichever level the clock
-        // idles at.
-        Format::new(Mode::Mode3, WORD_BITS, BitOrder::MsbFirst)
+        // idles at. A `D/CX` interface takes a byte; the 8080 bus latches on
+        // `WRX`'s rising edge (ILI9486 §7.1.2), which mode 0's clock is.
+        let interface = self.state.lock().interface;
+        if interface.has_dc() {
+            Format::new(Mode::Mode0, 8, BitOrder::MsbFirst)
+        } else {
+            Format::new(Mode::Mode3, WORD_BITS, BitOrder::MsbFirst)
+        }
     }
 
     fn select(&self, selected: bool) {
@@ -1141,10 +1534,22 @@ impl SpiSlave for Shared {
     /// is listening. So a read answer comes back as a continuous run of bits
     /// across nine-bit words: one answer byte is the top eight bits of the
     /// word after the command, and the bit below it is the released line.
+    ///
+    /// On a `D/CX` interface the word is one byte and its `D/CX` is the pin's
+    /// level now; nothing is driven back, and the word returned is the
+    /// released line.
     fn transfer(&self, mosi: u32) -> u32 {
         let mut state = self.state.lock();
+        if state.interface.has_dc() {
+            // A byte, and nothing driven back. Words while `CSX` is high never
+            // arrive.
+            if state.selected {
+                let param = state.dc.is_high();
+                state.word(param, (mosi & 0xff) as u8);
+            }
+            return 0xff;
+        }
         if !state.selected {
-            // Words while `CSX` is high never arrive.
             return RELEASED;
         }
         let mut miso = 0u32;
@@ -1158,6 +1563,9 @@ impl SpiSlave for Shared {
 
     fn peek(&self) -> u32 {
         let state = self.state.lock();
+        if state.interface.has_dc() {
+            return 0xff;
+        }
         if !state.selected || !state.answer.active {
             return RELEASED;
         }
@@ -1263,22 +1671,31 @@ impl Device for Ili9488 {
         w.write_bool(state.sck.as_bool())?;
         w.write_bool(state.mosi.as_bool())?;
         w.write_u16(state.rx)?;
-        w.write_u8(state.rx_bits)
-        // `res` is not saved: it is a level *another* device drives, and that
-        // device restores its own state and drives it again (`ROADMAP.md`
-        // §4.5).
+        w.write_u8(state.rx_bits)?;
+        // Version 2.
+        w.write_bool(r.inverted)?;
+        w.write_u32(state.stored.len() as u32)?;
+        for (cmd, bytes) in &state.stored {
+            w.write_u8(*cmd)?;
+            w.write_bytes(bytes)?;
+        }
+        Ok(())
+        // `res` and `dc` are not saved: each is a level *another* device
+        // drives, and that device restores its own state and drives it again
+        // (`ROADMAP.md` §4.5).
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         let ram = r.read_bytes()?.to_vec();
         let generation = r.read_u64()?;
-        let regs = Registers {
+        let mut regs = Registers {
             column: (r.read_u16()?, r.read_u16()?),
             page: (r.read_u16()?, r.read_u16()?),
             madctl: r.read_u8()?,
             colmod: r.read_u8()?,
             sleeping: r.read_bool()?,
             display_on: r.read_bool()?,
+            inverted: false,
         };
         let cmd = r.read_u8()?;
         let param = r.read_u16()?;
@@ -1304,6 +1721,16 @@ impl Device for Ili9488 {
         let mosi = Level::from_bool(r.read_bool()?);
         let rx = r.read_u16()?;
         let rx_bits = r.read_u8()?;
+        regs.inverted = r.read_bool()?;
+        let count = r.read_u32()?;
+        let mut stored = BTreeMap::new();
+        let mut oversized = false;
+        for _ in 0..count {
+            let cmd = r.read_u8()?;
+            let bytes = r.read_bytes()?;
+            oversized |= bytes.len() > STORED_MAX;
+            stored.insert(cmd, bytes.to_vec());
+        }
 
         let sda = {
             let mut state = self.shared.state.lock();
@@ -1312,7 +1739,9 @@ impl Device for Ili9488 {
             if ram.len() != state.ram.len()
                 || pixel_len > 2
                 || answer.len > 33
-                || rx_bits >= WORD_BITS
+                || rx_bits >= state.interface.word_bits()
+                || oversized
+                || stored.len() != count as usize
             {
                 return Err(Error::State(String::from(
                     "ilitek.ili9488: the chunk is not one this model wrote",
@@ -1334,6 +1763,7 @@ impl Device for Ili9488 {
             state.mosi = mosi;
             state.rx = rx;
             state.rx_bits = rx_bits;
+            state.stored = stored;
             state.sda
         };
         self.shared.publish(sda);
@@ -1341,11 +1771,16 @@ impl Device for Ili9488 {
     }
 
     fn sink(&self, port: &str, _sources: &[WireId]) -> Option<SinkPin> {
+        let interface = self.shared.state.lock().interface;
+        // The 8080 bus has no serial pins, and its `DB` lines are not
+        // modelled as wires (module docs): it is reached through a bus.
+        let serial = interface != Interface::I8080x8;
         let line = match port {
-            spi_pin::SCK_NAME => spi_pin::SCK,
-            spi_pin::MOSI_NAME => spi_pin::MOSI,
+            spi_pin::SCK_NAME if serial => spi_pin::SCK,
+            spi_pin::MOSI_NAME if serial => spi_pin::MOSI,
             spi_pin::CS_NAME => spi_pin::CS,
             pin::RES => pin::RES_LINE,
+            pin::DC if interface.has_dc() => pin::DC_LINE,
             _ => return None,
         };
         let pin = Arc::new(PinSink {
@@ -1392,15 +1827,41 @@ impl Instance for Ili9488 {}
 pub static ILI9488_CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "ILITEK ILI9488 320x480 TFT controller: its own frame memory, CASET/PASET windowed \
-              writes, MADCTL, RAMRD, on the 3-line 9-bit serial interface",
+    summary: "ILITEK ILI9488/ILI9486 320x480 TFT controller: its own frame memory, CASET/PASET \
+              windowed writes, MADCTL, RAMRD, on the 3-line 9-bit serial interface, the 4-line \
+              one or the 8-bit 8080 bus with a D/CX pin",
     properties: &[
+        PropertySpec {
+            name: "variant",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "ili9488 (default) or ili9486",
+        },
+        PropertySpec {
+            name: "interface",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "spi3 (default, nine-bit words), spi4 (bytes and a dc pin) or i8080-8 (the \
+                      8-bit MCU bus, a byte an SPI frame, and a dc pin)",
+        },
         PropertySpec {
             name: "filter",
             kind: ValueKind::Str,
             required: false,
             summary: "rgb (default) or bgr: the module's colour filter order against the \
                       controller's source outputs",
+        },
+        PropertySpec {
+            name: "glass",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "normally-white (default, TN) or normally-black (IPS; ili9486 only)",
+        },
+        PropertySpec {
+            name: "mirror",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "the module shows frame memory's columns right to left",
         },
         PropertySpec {
             name: "bus",
@@ -1455,7 +1916,11 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 pub fn schema() -> crate::machine::validate::ClassSchema {
     use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
     ClassSchema::new(CLASS_NAME)
+        .prop(PropSchema::new("variant", ValueKind::Str).values(Variant::NAMES))
+        .prop(PropSchema::new("interface", ValueKind::Str).values(Interface::NAMES))
         .prop(PropSchema::new("filter", ValueKind::Str).values(Filter::NAMES))
+        .prop(PropSchema::new("glass", ValueKind::Str).values(Glass::NAMES))
+        .prop(PropSchema::new("mirror", ValueKind::Bool))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
         .port(spi_pin::SCK_NAME, PortDir::In)
@@ -1463,6 +1928,24 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .port(spi_pin::CS_NAME, PortDir::In)
         .port(spi_pin::MISO_NAME, PortDir::Out)
         .port(pin::RES, PortDir::In)
+        .port(pin::DC, PortDir::In)
+}
+
+/// The upgrade steps for `ilitek.ili9488` chunks.
+///
+/// Version 2 appended `INVON` (off) and the stored parameters of the dropped
+/// commands (none): what a version-1 part, which kept neither, had.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 1, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_bool(false)?;
+        out.write_u32(0)
+    })
 }
 
 #[cfg(test)]
