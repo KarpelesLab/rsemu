@@ -60,6 +60,9 @@
 //! any licence was consulted** — not MAME, not higan, not Emulicious, not
 //! anything derived from them (`ROADMAP.md` §1).
 
+/// The host side of the audio seam: this family's PSG as an
+/// [`AudioSource`](crate::host::audio::AudioSource), and its audio hook.
+pub mod audio;
 /// The host side of the scanout seam: this family's VDP as a
 /// [`Scanout`](crate::host::display::Scanout), and its display hook.
 pub mod display;
@@ -123,6 +126,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         c.add_classes(register_classes, bind, schemas())?;
         c.add_pad_hook(io::pads::HOOK);
         c.add_display_hook(display::HOOK);
+        c.add_audio_hook(audio::HOOK);
         machines::register(c)?;
         Ok(())
     })

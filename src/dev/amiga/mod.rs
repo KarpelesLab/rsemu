@@ -74,6 +74,9 @@
 
 pub mod agnus;
 pub mod akiko;
+/// The host side of the audio seam: this family's Paula as an
+/// [`AudioSource`](crate::host::audio::AudioSource), and its audio hook.
+pub mod audio;
 pub mod cd32pad;
 pub mod cdrom;
 pub mod cia_decode;
@@ -126,6 +129,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         #[cfg(feature = "dev-mos8520")]
         crate::dev::mos::register(c)?;
         c.add_display_hook(display::HOOK);
+        c.add_audio_hook(audio::HOOK);
         machines::register(c)?;
         Ok(())
     })

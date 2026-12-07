@@ -76,6 +76,9 @@
 //! assert!(apu.read(0x15, 0) & 0x40 != 0, "the frame IRQ should have fired");
 //! ```
 
+/// The host side of the audio seam: this family's APU as an
+/// [`AudioSource`](crate::host::audio::AudioSource), and its audio hook.
+pub mod audio;
 pub mod dmc;
 pub mod frame;
 pub mod mixer;

@@ -67,6 +67,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         crate::dev::ppu::migrations(c.migrations_mut())?;
         c.add_pad_hook(input::pads::HOOK);
         c.add_display_hook(crate::dev::ppu::display::HOOK);
+        c.add_audio_hook(crate::dev::apu::audio::HOOK);
         machines::register(c)?;
         Ok(())
     })

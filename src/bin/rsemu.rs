@@ -1560,70 +1560,22 @@ fn install_capture(
     rsemu::host::input::touch::capture::install(options)?;
     #[cfg(feature = "dev-navi")]
     rsemu::host::input::navi::capture::install(options)?;
-    #[cfg(feature = "dev-nes")]
-    rsemu::host::audio::nes::capture::install(options, ring_for(args))?;
-    // The other three sound chips, and unlike the NES's these are installed
-    // only when somebody asked for sound. The reason is the same one that makes
-    // `ring_for` return zero: the interception's one effect on the machine is to
-    // switch the chip's `record` flag on, which every one of those machine files
-    // leaves off, so installing it on a run that is not recording would fill a
-    // ring nobody reads. Nothing guest-visible either way — `host::audio::tests`
-    // hashes a recorded Game Boy against an unrecorded one, and
-    // `dev::amiga::paula`'s tests hash a recorded Paula against an unrecorded
-    // one.
-    #[cfg(feature = "dev-gb")]
-    if args.record_audio.is_some() {
-        rsemu::host::audio::gb::capture::install(options)?;
-    }
-    #[cfg(feature = "dev-sms")]
-    if args.record_audio.is_some() {
-        rsemu::host::audio::sms::capture::install(options)?;
-    }
-    #[cfg(feature = "dev-snes")]
-    if args.record_audio.is_some() {
-        rsemu::host::audio::snes::capture::install(options)?;
-    }
-    #[cfg(feature = "dev-amiga")]
-    if args.record_audio.is_some() {
-        rsemu::host::audio::amiga::capture::install(options)?;
-    }
-    // And the Macintosh's, for one reason more than the others: `mac.sound`
-    // names a scheduler event per sample while it is recording, so installing
-    // this on a run nobody is listening to would cost 22 254 rounds a second
-    // for a ring nobody drains.
-    #[cfg(feature = "dev-mac")]
-    if args.record_audio.is_some() {
-        rsemu::host::audio::mac::capture::install(options)?;
-    }
+    // The sound chips, through the catalog's audio hooks, told whether
+    // anybody is listening. A chip whose ring the host sizes (the NES's) is
+    // sized for the whole run when recording — headroom, since a recording is
+    // drained every `DRAIN_SLICE`, so the NES can never be the one that
+    // overflows — and left as the description wrote it otherwise. A chip that
+    // can only switch its `record` flag on does so only when recording: a
+    // ring nobody drains is work for nothing (a Macintosh's `mac.sound` names
+    // a scheduler event per sample while it records). Nothing guest-visible
+    // either way — `dev::gb::audio`'s tests hash a recorded Game Boy against
+    // an unrecorded one, and `dev::amiga::paula`'s a recorded Paula.
+    let request = match args.record_audio {
+        Some(_) => rsemu::host::audio::AudioRequest::for_run(args.span),
+        None => rsemu::host::audio::AudioRequest::idle(),
+    };
+    rsemu::host::audio::install_hooks(shipped()?.hooks().audio(), options, &request)?;
     Ok(())
-}
-
-/// How deep the NES APU's output ring has to be for this run.
-///
-/// Headroom, now, rather than the whole answer. A headless recording used to be
-/// one `run_for(span)` with nothing between it and the file, so the ring had to
-/// hold the entire run and a recording was capped at what the device would
-/// allocate (`dev::apu::MAX_SAMPLE_BUFFER`, about 18 seconds). It is drained
-/// every [`DRAIN_SLICE`] now — the two console chips have a fixed ring of a
-/// fraction of a second and left no other option — so the size below is far
-/// more than a slice needs and simply means the NES can never be the one that
-/// overflows.
-///
-/// Zero when nothing is being recorded, which leaves whatever the machine
-/// description asked for untouched.
-///
-/// Only the audio interception calls it, so a build with no sound chip in it
-/// has no use for the function — and the compiler is right to say so rather
-/// than being told to be quiet, exactly as with `take_scanout`.
-#[cfg(feature = "dev-nes")]
-fn ring_for(args: &RunArgs) -> u64 {
-    if args.record_audio.is_none() {
-        return 0;
-    }
-    // One sample per APU cycle at a little under 1 MHz, so a nanosecond of
-    // virtual time is under a thousandth of a sample. Dividing by 1000 is
-    // therefore an over-estimate by about 12%, which is the direction to err.
-    args.span.as_nanos() / 1_000
 }
 
 /// The display of the machine just built, if it has one this build can see.
@@ -1732,39 +1684,12 @@ fn write_screenshot(args: &RunArgs, scanout: Option<&dyn rsemu::host::display::S
 /// 44 744.32 Hz on an NTSC console and 44 336.19 on a PAL one — and neither is
 /// an integer, nor is a PAL Amiga's 110 840.46875, which is exactly what
 /// `StreamInfo`'s rational is for.
-#[allow(unused_variables)]
 fn take_audio(
     hosts: &HostObjects,
     machine: &Machine,
 ) -> Option<Box<dyn rsemu::host::audio::AudioSource>> {
-    #[cfg(feature = "dev-nes")]
-    if let Some(s) = rsemu::host::audio::nes::capture::take(hosts) {
-        return Some(Box::new(s));
-    }
-    #[cfg(feature = "dev-gb")]
-    if let Some(s) = rsemu::host::audio::gb::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    #[cfg(feature = "dev-sms")]
-    if let Some(s) = rsemu::host::audio::sms::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    #[cfg(feature = "dev-snes")]
-    if let Some(s) = rsemu::host::audio::snes::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    #[cfg(feature = "dev-amiga")]
-    if let Some(s) = rsemu::host::audio::amiga::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    // The Macintosh's sound circuit needs the machine for the same reason: one
-    // sample a scan line is `clk / 704`, and the clock forest is what knows
-    // what that is in hertz.
-    #[cfg(feature = "dev-mac")]
-    if let Some(s) = rsemu::host::audio::mac::capture::take(hosts, machine) {
-        return Some(Box::new(s));
-    }
-    None
+    let hooks = shipped().ok()?.hooks().audio();
+    rsemu::host::audio::take_source(hooks, hosts, machine)
 }
 
 /// How far a headless recording lets the machine run between drains.

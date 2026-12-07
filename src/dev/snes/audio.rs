@@ -14,8 +14,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::{AudioSource, SampleFormat, StreamInfo, gcd};
 use crate::dev::snes::apu::{SAMPLE_DIVISOR, SnesApu};
+use crate::host::audio::{AudioSource, SampleFormat, StreamInfo, gcd};
 
 /// 32 000 / 1 Hz: the nominal 24.576 MHz crystal over 24 × 32.
 pub const NOMINAL_SAMPLE_RATE: (u64, u64) = (32_000, 1);
@@ -123,6 +123,36 @@ pub mod capture {
             None => SnesAudio::new(apu),
         })
     }
+}
+
+/// This adapter's [`AudioHook`](crate::host::audio::AudioHook): how a
+/// frontend finds the S-DSP's sound without naming the family.
+pub const HOOK: crate::host::audio::AudioHook =
+    crate::host::audio::AudioHook::new("snes.apu", install_hook, take_hook);
+
+/// [`HOOK`]'s `install`: only when somebody is listening. The interception's
+/// one effect on the machine is to switch the chip's `record` flag on, which
+/// the shipped machine files leave off, and a ring nobody drains is work for
+/// nothing. Nothing guest-visible either way.
+fn install_hook(
+    options: &mut crate::machine::BuildOptions,
+    request: &crate::host::audio::AudioRequest,
+) -> crate::core::error::Result<()> {
+    if request.listening {
+        capture::install(options)
+    } else {
+        Ok(())
+    }
+}
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::audio::AudioSource>> {
+    capture::take(hosts, machine).map(|s| {
+        alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::audio::AudioSource>
+    })
 }
 
 #[cfg(test)]

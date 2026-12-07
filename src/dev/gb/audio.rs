@@ -26,7 +26,7 @@
 //! corner here would be inventing a measurement. When the chip grows one, it is
 //! one line in [`GbAudio::info`].
 //!
-//! [`Pole`]: super::Pole
+//! [`Pole`]: crate::host::audio::Pole
 //!
 //! # What the device does not offer
 //!
@@ -46,7 +46,7 @@
 //!
 //! # Getting hold of the APU
 //!
-//! Exactly as [`audio::nes::capture`](super::nes::capture) gets hold of an
+//! Exactly as [`audio::nes::capture`](crate::dev::apu::audio::capture) gets hold of an
 //! RP2A03, and for the same reason: `machine::build` hands back `Arc<dyn Device>`
 //! and `Device` keeps `Any` out of its supertrait chain on purpose. So the host
 //! takes its handle at the one moment the concrete type exists — construction —
@@ -56,8 +56,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::{AudioSource, SampleFormat, StreamInfo, gcd};
 use crate::dev::gb::apu::{GbApu, SAMPLE_DIVISOR, SAMPLE_RATE};
+use crate::host::audio::{AudioSource, SampleFormat, StreamInfo, gcd};
 
 /// An [`AudioSource`] over a Game Boy's sound chip.
 #[derive(Debug)]
@@ -202,6 +202,36 @@ pub mod capture {
         let freq = machine.clocks().domain_frequency(domain).ok()?;
         Some((freq.num(), freq.den().saturating_mul(SAMPLE_DIVISOR)))
     }
+}
+
+/// This adapter's [`AudioHook`](crate::host::audio::AudioHook): how a
+/// frontend finds the APU's sound without naming the family.
+pub const HOOK: crate::host::audio::AudioHook =
+    crate::host::audio::AudioHook::new("gb.apu", install_hook, take_hook);
+
+/// [`HOOK`]'s `install`: only when somebody is listening. The interception's
+/// one effect on the machine is to switch the chip's `record` flag on, which
+/// the shipped machine files leave off, and a ring nobody drains is work for
+/// nothing. Nothing guest-visible either way.
+fn install_hook(
+    options: &mut crate::machine::BuildOptions,
+    request: &crate::host::audio::AudioRequest,
+) -> crate::core::error::Result<()> {
+    if request.listening {
+        capture::install(options)
+    } else {
+        Ok(())
+    }
+}
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::audio::AudioSource>> {
+    capture::take(hosts, machine).map(|s| {
+        alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::audio::AudioSource>
+    })
 }
 
 #[cfg(test)]

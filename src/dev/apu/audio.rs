@@ -58,9 +58,9 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::{AudioSource, Pole, SampleFormat, StreamInfo, gcd};
 use crate::core::sync::{LockRank, Mutex};
 use crate::dev::apu::Apu;
+use crate::host::audio::{AudioSource, Pole, SampleFormat, StreamInfo, gcd};
 
 /// The console's analogue output network, as NESdev's "APU Mixer" describes it.
 ///
@@ -215,3 +215,42 @@ pub mod capture {
         seen.take().map(NesAudio::new)
     }
 }
+
+/// This adapter's [`AudioHook`](crate::host::audio::AudioHook): how a
+/// frontend finds the APU's sound without naming the family.
+pub const HOOK: crate::host::audio::AudioHook =
+    crate::host::audio::AudioHook::new("nes.apu", install_hook, take_hook);
+
+/// [`HOOK`]'s `install`, with the ring sized for what the host asked.
+///
+/// Installed whether or not anybody listens, as it always was: with nobody
+/// listening the capacity is `0`, which leaves the description's own ring
+/// alone. A bounded run sizes the ring for all of it — one sample per APU
+/// cycle at a little under 1 MHz, so a nanosecond of virtual time is under a
+/// thousandth of a sample and dividing by 1000 over-estimates by about 12%,
+/// the direction to err — and an open-ended listener that drains every frame
+/// gets [`DEFAULT_SAMPLE_BUFFER`](crate::dev::apu::DEFAULT_SAMPLE_BUFFER).
+fn install_hook(
+    options: &mut crate::machine::BuildOptions,
+    request: &crate::host::audio::AudioRequest,
+) -> crate::core::error::Result<()> {
+    let capacity = match (request.listening, request.span) {
+        (false, _) => 0,
+        (true, Some(span)) => span.as_nanos() / 1_000,
+        (true, None) => crate::dev::apu::DEFAULT_SAMPLE_BUFFER,
+    };
+    capture::install(options, capacity)
+}
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    _machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::audio::AudioSource>> {
+    capture::take(hosts).map(|s| {
+        alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::audio::AudioSource>
+    })
+}
+
+#[cfg(test)]
+mod tests;

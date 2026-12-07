@@ -58,6 +58,9 @@
 //! consulted (`ROADMAP.md` §1).
 
 pub mod apu;
+/// The host side of the audio seam: this family's APU as an
+/// [`AudioSource`](crate::host::audio::AudioSource), and its audio hook.
+pub mod audio;
 pub mod cart;
 /// The host side of the scanout seam: this family's LCD controller as a
 /// [`Scanout`](crate::host::display::Scanout), and its display hook.
@@ -108,6 +111,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         c.add_classes(register_classes, bind, schemas())?;
         c.add_pad_hook(joypad::pads::HOOK);
         c.add_display_hook(display::HOOK);
+        c.add_audio_hook(audio::HOOK);
         machines::register(c)?;
         Ok(())
     })

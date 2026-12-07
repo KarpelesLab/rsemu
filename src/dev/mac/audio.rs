@@ -34,12 +34,12 @@
 //!
 //! [`StreamInfo::output_stage`] is empty. The reconstruction filter between the
 //! modulator and the speaker is on the board and the *Guide to the Macintosh
-//! Family Hardware* gives no corner frequency for it; [`gb`](super::gb) set the
+//! Family Hardware* gives no corner frequency for it; [`gb`](crate::dev::gb::audio) set the
 //! precedent that a corner nobody measured would be an invented measurement.
 //!
 //! # Getting hold of the circuit
 //!
-//! Exactly as [`audio::amiga::capture`](super::amiga::capture) gets hold of a
+//! Exactly as [`audio::amiga::capture`](crate::dev::amiga::audio::capture) gets hold of a
 //! Paula, and for the same reason: `machine::build` hands back
 //! `Arc<dyn Device>` and `Device` keeps `Any` out of its supertrait chain on
 //! purpose, so the host takes its handle at the one moment the concrete type
@@ -48,8 +48,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::{AudioSource, SampleFormat, StreamInfo, gcd};
 use crate::dev::mac::sound::Speaker;
+use crate::host::audio::{AudioSource, SampleFormat, StreamInfo, gcd};
 
 /// A Macintosh Plus's dot clock, in hertz: the board's one crystal.
 pub const DOT_CLOCK: u64 = 15_667_200;
@@ -188,6 +188,36 @@ pub mod capture {
         let freq = machine.clocks().domain_frequency(domain).ok()?;
         Some((freq.num(), freq.den()))
     }
+}
+
+/// This adapter's [`AudioHook`](crate::host::audio::AudioHook): how a
+/// frontend finds the sound circuit's output without naming the family.
+pub const HOOK: crate::host::audio::AudioHook =
+    crate::host::audio::AudioHook::new("mac.sound", install_hook, take_hook);
+
+/// [`HOOK`]'s `install`: only when somebody is listening. The interception's
+/// one effect on the machine is to switch the chip's `record` flag on, which
+/// the shipped machine files leave off, and a ring nobody drains is work for
+/// nothing. Nothing guest-visible either way.
+fn install_hook(
+    options: &mut crate::machine::BuildOptions,
+    request: &crate::host::audio::AudioRequest,
+) -> crate::core::error::Result<()> {
+    if request.listening {
+        capture::install(options)
+    } else {
+        Ok(())
+    }
+}
+
+/// [`HOOK`]'s `take`: the adapter, boxed.
+fn take_hook(
+    hosts: &crate::core::hosts::HostObjects,
+    machine: &crate::machine::Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::audio::AudioSource>> {
+    capture::take(hosts, machine).map(|s| {
+        alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn crate::host::audio::AudioSource>
+    })
 }
 
 #[cfg(test)]
