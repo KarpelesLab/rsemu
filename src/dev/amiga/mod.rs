@@ -106,6 +106,8 @@ pub mod adf;
 
 use crate::core::error::Result;
 
+pub mod machines;
+
 /// Register the Amiga family (its board and custom chips, and its CIAs) with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-amiga`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -120,6 +122,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         akiko::migrations(c.migrations_mut())?;
         #[cfg(feature = "dev-mos8520")]
         crate::dev::mos::register(c)?;
+        machines::register(c)?;
         Ok(())
     })
 }

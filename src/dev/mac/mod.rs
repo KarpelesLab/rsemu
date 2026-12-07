@@ -50,6 +50,8 @@ pub mod video;
 
 use crate::core::error::Result;
 
+pub mod machines;
+
 /// Register the Macintosh family with a
 /// [`Catalog`](crate::machine::Catalog), under the family key `dev-mac`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
@@ -61,6 +63,7 @@ use crate::core::error::Result;
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-mac", |c| {
         c.add_classes(register_classes, bind, schemas())?;
+        machines::register(c)?;
         Ok(())
     })
 }
