@@ -160,7 +160,9 @@ machine "samd51j20a" {
   object ramecc  "samd51.ramecc"  { pac = pac, perid = 48 }
   object evsys   "samd51.evsys"   { pac = pac, perid = 39 }
   object dmac    "samd51.dmac"    { space = mem, clock = cpuclk, pac = pac, perid = 37 }
-  object usb     "samd51.usb"     { space = mem, bus = usb-bus, pac = pac, perid = 32 }
+  # The wire's time, not GCLK_USB's: a full-speed bit is four ticks of the
+  # fixed 48 MHz reference, whatever the firmware does to channel 10.
+  object usb     "samd51.usb"     { space = mem, bus = usb-bus, clock = ref48, pac = pac, perid = 32 }
   object aes     "samd51.aes"     { pac = pac, perid = 73 }
   object icm     "samd51.icm"     { space = mem, pac = pac, perid = 75 }
   # CLK_QSPI_AHB is on the AHB, so SPI-mode words are timed in CPU clocks.

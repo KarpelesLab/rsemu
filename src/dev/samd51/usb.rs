@@ -46,6 +46,35 @@
 //!   `EORST` is set. **Start of frame** (§38.6.2.5): `FNUM` takes the frame
 //!   number and `SOF` is set.
 //!
+//! # When a token finds the bank
+//!
+//! A transaction on the fabric is one call that returns its handshake, so
+//! the call stands for the transaction's *end*: the host has its `ACK` or
+//! `NAK` then. On the wire the device decided at the token, which went out
+//! the token, the data packet and the handshake earlier — at full speed,
+//! with the shortest inter-packet gaps of USB 2.0 §7.1.18 and no bit
+//! stuffing, `93 + 8n` bit times for `n` data bytes, about 50 µs for 64
+//! ([`transaction_ticks`]). So a bank answers a transaction only if it was
+//! ready that long before: bank 0 (OUT) if `BK0RDY` was last cleared at
+//! least that long ago, bank 1 (IN) if `BK1RDY` was last set at least that
+//! long ago. A transaction that ends sooner after the bank was handed over
+//! NAKs, setting `TRFAIL0`/`1`, as its token found the bank still the
+//! CPU's, and the host offers it again later.
+//!
+//! Without that, a packet landed the instant its bank was armed, and an
+//! interrupt-driven stack that arms the bank *and then* records that it did
+//! — ASF4's endpoint transfer call followed by a flag write in its caller,
+//! as the BitBox02 firmware's HID read and write do — took the completion
+//! interrupt in between, and its record overwrote the completion's: a
+//! packet ACKed and never seen (issue #207). On the part the window is a
+//! few instructions and a packet tens of microseconds, so the completion
+//! cannot fall there.
+//!
+//! The time base is `clock`, which a board gives as a 48 MHz reference:
+//! four ticks to a full-speed bit. The block has no event of its own; its
+//! tick is only the present, brought up to date by every register access
+//! and every transaction.
+//!
 //! The four interrupt lines are the NVIC table's: `other` (IRQ 80, every
 //! source but the three below), `sof` (81), `trcpt0` and `trcpt1` (82, 83:
 //! any endpoint's transmit-complete for bank 0 and bank 1).
@@ -54,8 +83,11 @@
 //!
 //! Host mode, suspend and resume, remote wakeup and LPM: no host here
 //! suspends the bus. The data toggle is kept but not checked against the
-//! host's PID, and isochronous and dual-bank (ping-pong) endpoints behave
-//! as single-bank bulk ones. `PADCAL` and `QOSCTRL` are storage.
+//! host's PID — a retried packet follows a lost handshake, and a fabric
+//! that returns the handshake from the call never loses one — and
+//! isochronous and dual-bank (ping-pong) endpoints behave as single-bank
+//! bulk ones. `PADCAL` and `QOSCTRL` are storage. A NAK sets `TRFAIL0`/`1`
+//! but not the bank's `STATUS_BK.ERRORFLOW`.
 //!
 //! Sources: the DS section above; offsets, reset values and the descriptor
 //! layout from the SAMD51 DFP's `component/usb.h` (Apache-2.0, © Microchip
@@ -74,7 +106,7 @@ use crate::dev::samd51::periph::{self, Block, Ctx, Peripheral, Shared, merge, re
 use crate::machine::validate::PropSchema;
 
 const CLASS_NAME: &str = "samd51.usb";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// The endpoints.
 pub const ENDPOINTS: usize = 8;
@@ -109,15 +141,52 @@ const EPINT_MASK: u32 = 0x7f;
 
 const EPTYPE_CONTROL: u32 = 1;
 
+/// Ticks of `clock`, a 48 MHz reference, to a full-speed bit (12 Mb/s).
+const TICKS_PER_BIT: u64 = 4;
+
+/// How long before its end a full-speed transaction carrying `bytes` data
+/// bytes had its token on the wire, in ticks of `clock`: a token (32 bits
+/// and a three-bit-time EOP), a gap, the data packet (32 bits besides the
+/// data, and an EOP), a gap and a handshake (16 bits and an EOP), with the
+/// shortest gap USB 2.0 §7.1.18 allows (two bit times) and no bit stuffing.
+#[must_use]
+pub const fn transaction_ticks(bytes: u64) -> u64 {
+    (35 + 2 + 35 + 8 * bytes + 2 + 19) * TICKS_PER_BIT
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Endpoint {
     cfg: u32,
     status: u32,
     flag: u32,
     inten: u32,
+    /// The tick `BK0RDY` was last cleared: bank 0 handed to the controller.
+    out_ready: u64,
+    /// The tick `BK1RDY` was last set: bank 1 handed to the controller.
+    in_ready: u64,
 }
 
 impl Endpoint {
+    fn fresh(tick: u64) -> Endpoint {
+        Endpoint {
+            out_ready: tick,
+            in_ready: tick,
+            ..Endpoint::default()
+        }
+    }
+
+    /// Whether a transaction of `bytes` ending at `now` found bank 0 ready
+    /// at its token.
+    fn out_ready_for(&self, now: u64, bytes: u64) -> bool {
+        self.status & BK0RDY == 0 && now.saturating_sub(self.out_ready) >= transaction_ticks(bytes)
+    }
+
+    /// Whether a transaction of `bytes` ending at `now` found bank 1 ready
+    /// at its token.
+    fn in_ready_for(&self, now: u64, bytes: u64) -> bool {
+        self.status & BK1RDY != 0 && now.saturating_sub(self.in_ready) >= transaction_ticks(bytes)
+    }
+
     fn pending(&self) -> u32 {
         self.flag & self.inten
     }
@@ -135,10 +204,12 @@ struct State {
     descadd: u32,
     padcal: u32,
     ep: [Endpoint; ENDPOINTS],
+    /// Where the block stands on `clock`.
+    tick: u64,
 }
 
 impl State {
-    fn fresh() -> State {
+    fn fresh(tick: u64) -> State {
         State {
             ctrla: 0,
             qosctrl: 0x0f,
@@ -149,7 +220,8 @@ impl State {
             flag: 0,
             descadd: 0,
             padcal: 0,
-            ep: [Endpoint::default(); ENDPOINTS],
+            ep: [Endpoint::fresh(tick); ENDPOINTS],
+            tick,
         }
     }
 
@@ -368,7 +440,10 @@ impl Usb {
                 ep.flag |= STALL0;
                 return Completion::stall();
             }
-            if ep.status & BK0RDY != 0 {
+            let now = s.tick;
+            let ep = &mut s.ep[n];
+            // The data packet on the wire is what the host sent.
+            if !ep.out_ready_for(now, src.len() as u64) {
                 ep.flag |= TRFAIL0;
                 return Completion::nak();
             }
@@ -426,6 +501,17 @@ impl Usb {
         let sent = pck.multi().min(total);
         let remaining = total - sent;
         let len = remaining.min(size).min(dst.len() as u32);
+        {
+            // BK1RDY was set above; whether it was set early enough for the
+            // token of a transaction carrying `len` bytes to find it.
+            let mut s = self.state.lock();
+            let now = s.tick;
+            let ep = &mut s.ep[n];
+            if !ep.in_ready_for(now, u64::from(len)) {
+                ep.flag |= TRFAIL1;
+                return Completion::nak();
+            }
+        }
         if !ctx.bus_read(addr.wrapping_add(sent), &mut dst[..len as usize]) {
             dst[..len as usize].fill(0);
         }
@@ -485,7 +571,15 @@ impl Usb {
     }
 
     fn write_ep(s: &mut State, n: usize, reg: u32, v: u32) {
+        let now = s.tick;
         let ep = &mut s.ep[n];
+        // A bank handed to the controller: from now a token finds it ready.
+        if reg == 1 && v & BK0RDY != 0 && ep.status & BK0RDY != 0 {
+            ep.out_ready = now;
+        }
+        if reg == 2 && v & BK1RDY != 0 && ep.status & BK1RDY == 0 {
+            ep.in_ready = now;
+        }
         match reg {
             0 => {
                 ep.cfg = v & 0x77;
@@ -510,6 +604,8 @@ impl Usb {
 const IRQS: [&str; 4] = ["other", "sof", "trcpt0", "trcpt1"];
 
 impl Peripheral for Usb {
+    const LAZY: bool = true;
+
     fn class(&self) -> &'static DeviceClass {
         &CLASS
     }
@@ -563,7 +659,7 @@ impl Peripheral for Usb {
                 match id {
                     0 => {
                         if v & SWRST != 0 {
-                            *s = State::fresh();
+                            *s = State::fresh(s.tick);
                         } else {
                             s.ctrla = v & 0x86;
                         }
@@ -598,8 +694,21 @@ impl Peripheral for Usb {
     }
 
     fn reset(&self, _kind: ResetKind) {
-        *self.state.lock() = State::fresh();
+        {
+            let mut s = self.state.lock();
+            *s = State::fresh(s.tick);
+        }
         self.follow_bus();
+    }
+
+    fn tick(&self) -> u64 {
+        self.state.lock().tick
+    }
+
+    fn advance(&self, _ctx: &mut Ctx<'_>, to: u64) {
+        // No event: the tick is only the present.
+        let mut s = self.state.lock();
+        s.tick = s.tick.max(to);
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -614,11 +723,16 @@ impl Peripheral for Usb {
                 w.write_u32(v)?;
             }
         }
+        w.write_u64(s.tick)?;
+        for ep in &s.ep {
+            w.write_u64(ep.out_ready)?;
+            w.write_u64(ep.in_ready)?;
+        }
         Ok(())
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
-        let mut s = State::fresh();
+        let mut s = State::fresh(0);
         s.ctrla = r.read_u32()? & 0x86;
         s.qosctrl = r.read_u32()? & 0x0f;
         s.ctrlb = r.read_u32()? & 0x0f1f;
@@ -633,6 +747,11 @@ impl Peripheral for Usb {
             ep.status = r.read_u32()? & 0xf7;
             ep.flag = r.read_u32()? & EPINT_MASK;
             ep.inten = r.read_u32()? & EPINT_MASK;
+        }
+        s.tick = r.read_u64()?;
+        for ep in &mut s.ep {
+            ep.out_ready = r.read_u64()?;
+            ep.in_ready = r.read_u64()?;
         }
         *self.state.lock() = s;
         self.follow_bus();
@@ -670,10 +789,36 @@ fn build(props: &Props) -> Result<Block<Usb>> {
         Ok(Usb {
             bus,
             port,
-            state: Mutex::with_rank(LockRank::DEVICE, State::fresh()),
+            state: Mutex::with_rank(LockRank::DEVICE, State::fresh(0)),
             gadget: Mutex::with_rank(LockRank::WIRE, None),
             attached: AtomicBool::new(false),
         })
+    })
+}
+
+/// Snapshot upgrades for `samd51.usb`, which the SAMD51 family's
+/// `register` collects.
+///
+/// # v1 -> v2: the block's tick and when each bank was handed over
+///
+/// v2 appends the tick on `clock` (`u64`) and, per endpoint, the tick
+/// `BK0RDY` was last cleared and the tick `BK1RDY` was last set (two
+/// `u64`s each). A v1 block had no clock: the step appends zeros, so a
+/// restored bank has been ready since the start of time and the block's
+/// tick catches up to the present at the first access.
+///
+/// # Errors
+///
+/// [`crate::core::error::Error::State`] if a step is already registered for
+/// this class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 1, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        for _ in 0..1 + 2 * ENDPOINTS {
+            out.write_u64(0)?;
+        }
+        Ok(())
     })
 }
 

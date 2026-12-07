@@ -189,6 +189,7 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("dev-samd51", |c| {
         c.add_classes(register_classes, bind, schemas())?;
         sercom::migrations(c.migrations_mut())?;
+        usb::migrations(c.migrations_mut())?;
         Ok(())
     })
 }
