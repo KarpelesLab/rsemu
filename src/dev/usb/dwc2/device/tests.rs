@@ -1667,8 +1667,8 @@ fn a_v3_snapshot_upgrades_to_v4_and_keeps_its_variants_rule() {
         // A version 3 build wrote everything but the four-byte status flag
         // and, after it, version 5's direct-access RAM — its length word and
         // the fixture's words — and version 6's empty sequence of device-DMA
-        // addresses.
-        let ram = 8 + 4 * g.controller.core().params().fifo_words as usize + 8;
+        // addresses, and version 7's empty sequence of pending effects.
+        let ram = 8 + 4 * g.controller.core().params().fifo_words as usize + 8 + 8;
         w.raw_chunk("dwc2", CLASS_NAME, 3, &body[..body.len() - 4 - ram])
             .unwrap();
         let v3 = w.to_vec().unwrap();
@@ -2706,8 +2706,9 @@ fn a_v5_snapshot_upgrades_to_v6_with_every_device_dma_address_zero() {
     let v6 = snapshot(&d.g);
     let reader = StateReader::new(&v6).unwrap();
     let (_, _, body) = reader.load_raw("dwc2").unwrap();
-    // Version 5 ended before the sequence: its length word and 32 addresses.
-    let dma = 8 + 4 * 2 * MAX_ENDPOINTS;
+    // Version 5 ended before the sequence: its length word and 32 addresses,
+    // and before version 7's empty sequence of pending effects.
+    let dma = 8 + 4 * 2 * MAX_ENDPOINTS + 8;
     let mut shape = MachineShape::new();
     shape.add_device("dwc2", CLASS_NAME).unwrap();
     let mut w = StateWriter::new(shape);
@@ -2728,4 +2729,318 @@ fn a_v5_snapshot_upgrades_to_v6_with_every_device_dma_address_zero() {
     fresh.g.controller.load(&mut chunk.reader()).unwrap();
     assert_eq!(fresh.g.read(GAHBCFG), AHBCFG_TINYUSB);
     assert_eq!(snapshot(&fresh.g), v6, "every address zero, as it was");
+}
+
+// ---------------------------------------------------------------------------
+// Things that take effect later: the NAKs and the endpoint disables
+// ---------------------------------------------------------------------------
+
+/// [`NAK_SETTLE_PHY_CLOCKS`] in the fixture's ticks (one per PHY clock).
+const SETTLE: u64 = NAK_SETTLE_PHY_CLOCKS;
+
+/// `DOEPCTL1` as the Coldcard Mk4 arms it in rsemu #190: `EPENA`, `USBAEP`,
+/// bulk, 64 bytes.
+const DOEPCTL1_ARMED: u32 = 0x8008_8040;
+
+impl Fixture {
+    /// Let `ticks` of the core's own time pass, as the scheduler would.
+    fn wait(&self, ticks: u64) {
+        let core = self.controller.core();
+        core.advance_to(core.ticks() + ticks);
+    }
+
+    /// A read-modify-write that sets `bits`, the way firmware does
+    /// `REG |= bits`.
+    fn set(&self, offset: u64, bits: u32) {
+        self.write(offset, self.read(offset) | bits);
+    }
+
+    /// `REG &= !bits`, likewise.
+    fn clear(&self, offset: u64, bits: u32) {
+        self.write(offset, self.read(offset) & !bits);
+    }
+
+    /// The Coldcard's state at the moment it closes `OUT` endpoint 1: the
+    /// endpoint armed, `EPDISD` unmasked in `DOEPMSK` (`0x0b`: `XFRC`,
+    /// `EPDISD`, `STUP`), endpoint 1 open both ways in `DAINTMSK`, and
+    /// `OEPINT` reaching the pin.
+    fn coldcard_out_ep1_armed(&self) {
+        self.bring_up();
+        self.plug_in();
+        self.write(GINTMSK, GINT_OEPINT | GINT_IEPINT);
+        self.write(DOEPMSK, 0x0b);
+        self.write(DAINTMSK, 0x000b_000b);
+        self.write(doep(1) + 0x10, (1 << 19) | 64);
+        self.write(doep(1), DOEPCTL1_ARMED);
+        assert_eq!(self.read(doep(1)), DOEPCTL1_ARMED);
+    }
+}
+
+#[test]
+fn an_out_endpoint_disable_without_global_out_nak_raises_nothing_and_masking_ends_it() {
+    // rsemu #190, the Coldcard Mk4's deactivate-endpoint sequence: `SNAK`,
+    // then `EPDIS`, with `DCTL.SGONAK` never set; then the endpoint masked in
+    // `DAINTMSK`; then `USBAEP`, `EPTYP` and `MPSIZ` cleared. RM0432,
+    // *Disabling an OUT endpoint*: the disable completes under global OUT
+    // NAK, and `EPDISD` is what says so. Neither was ever asked for, so
+    // nothing may be pending when the handler returns.
+    let g = gadget();
+    g.coldcard_out_ep1_armed();
+    assert_eq!(g.read(DCTL) & DCTL_GONSTS, 0);
+
+    // 1. `DOEPCTL1 |= SNAK`, then `DOEPCTL1 |= EPDIS`.
+    g.set(doep(1), EPCTL_SNAK);
+    g.set(doep(1), EPCTL_EPDIS);
+    assert_eq!(
+        g.read(doep(1) + 0x08) & DOEPINT_EPDISD,
+        0,
+        "EPDISD does not come out of the store"
+    );
+    assert_eq!(g.read(GINTSTS) & GINT_OEPINT, 0);
+    assert_eq!(g.controller.core().irq_level(), Level::Low);
+    assert_eq!(
+        g.read(doep(1)) & (EPCTL_EPENA | EPCTL_EPDIS | EPCTL_NAKSTS),
+        EPCTL_EPENA | EPCTL_EPDIS | EPCTL_NAKSTS,
+        "the disable is pending: EPDIS and EPENA read back set"
+    );
+    assert_eq!(
+        g.controller.core().next_event_tick(),
+        None,
+        "and nothing is scheduled: it waits for GONAKEFF"
+    );
+
+    // However long the firmware takes about the next step.
+    g.wait(100 * SETTLE);
+    assert_eq!(g.read(doep(1) + 0x08) & DOEPINT_EPDISD, 0);
+    assert_eq!(g.read(GINTSTS) & GINT_OEPINT, 0);
+
+    // 2. The endpoint's bits out of `DAINTMSK`.
+    g.write(DAINTMSK, 0x000b_000b & !(1 << 17));
+    // 3. `DOEPCTL1 &= ~(USBAEP | EPTYP | MPSIZ)`, a read-modify-write that
+    //    writes back the `EPENA` and `EPDIS` it read.
+    g.clear(
+        doep(1),
+        EPCTL_USBAEP | (0x3 << EPCTL_EPTYP_SHIFT) | EPCTL_MPSIZ_MASK,
+    );
+    assert_eq!(
+        g.read(doep(1)) & (EPCTL_EPENA | EPCTL_EPDIS | EPCTL_USBAEP),
+        0,
+        "a deactivated endpoint has nothing left to disable"
+    );
+    assert_eq!(g.read(doep(1) + 0x08) & DOEPINT_EPDISD, 0);
+    assert_eq!(g.read(GINTSTS) & GINT_OEPINT, 0, "no OEPINT pending");
+    assert_eq!(g.controller.core().irq_level(), Level::Low);
+
+    // And a global OUT NAK set later, for some other reason, does not bring
+    // the dropped disable back.
+    g.set(DCTL, DCTL_SGONAK);
+    g.wait(4 * SETTLE);
+    assert_ne!(g.read(GINTSTS) & GINT_GONAKEFF, 0);
+    assert_eq!(g.read(doep(1) + 0x08) & DOEPINT_EPDISD, 0);
+}
+
+#[test]
+fn the_reference_manual_out_endpoint_disable_completes_under_global_out_nak() {
+    // *Disabling an OUT endpoint* (RM0090, RM0432, RM0433 alike):
+    // 1. SGONAK, 2. wait for GONAKEFF, 3. EPDIS and SNAK, 4. wait for
+    // EPDISD, then CGONAK to let the other endpoints take data again.
+    let g = gadget();
+    g.coldcard_out_ep1_armed();
+
+    g.set(DCTL, DCTL_SGONAK);
+    assert_eq!(g.read(GINTSTS) & GINT_GONAKEFF, 0, "not inside the store");
+    assert_eq!(g.read(DCTL) & DCTL_GONSTS, 0);
+    let now = g.controller.core().ticks();
+    assert_eq!(
+        g.controller.core().next_event_tick(),
+        Some(now + SETTLE),
+        "the scheduler is told when it lands"
+    );
+    g.wait(SETTLE - 1);
+    assert_eq!(g.read(GINTSTS) & GINT_GONAKEFF, 0);
+    g.wait(1);
+    assert_ne!(g.read(GINTSTS) & GINT_GONAKEFF, 0, "GONAKEFF");
+    assert_ne!(g.read(DCTL) & DCTL_GONSTS, 0, "and DCTL.GONSTS with it");
+    // With it in effect every OUT is NAKed.
+    assert_eq!(
+        g.bus.write(DeviceAddress::DEFAULT, 1, &[1, 2, 3]).status,
+        Status::Nak
+    );
+
+    g.set(doep(1), EPCTL_EPDIS | EPCTL_SNAK);
+    assert_eq!(g.read(doep(1) + 0x08) & DOEPINT_EPDISD, 0);
+    assert_eq!(
+        g.read(doep(1)) & (EPCTL_EPENA | EPCTL_EPDIS),
+        EPCTL_EPENA | EPCTL_EPDIS
+    );
+    g.wait(SETTLE);
+    assert_ne!(g.read(doep(1) + 0x08) & DOEPINT_EPDISD, 0, "EPDISD");
+    assert_eq!(
+        g.read(doep(1)) & (EPCTL_EPENA | EPCTL_EPDIS),
+        0,
+        "the core cleared EPDIS and EPENA before raising it"
+    );
+    assert_ne!(g.read(GINTSTS) & GINT_OEPINT, 0, "unmasked, so OEPINT");
+    assert_eq!(g.controller.core().irq_level(), Level::High);
+
+    g.write(doep(1) + 0x08, DOEPINT_EPDISD);
+    g.set(DCTL, DCTL_CGONAK);
+    assert_eq!(g.read(GINTSTS) & GINT_GONAKEFF, 0, "CGONAK is at once");
+    assert_eq!(g.read(DCTL) & DCTL_GONSTS, 0);
+    assert_eq!(g.controller.core().irq_level(), Level::Low);
+}
+
+#[test]
+fn an_out_endpoint_disable_set_before_gonakeff_completes_after_it() {
+    // EPDIS written while SGONAK is still on its way: the disable waits for
+    // GONAKEFF and completes the settling interval after it, never with it.
+    let g = gadget();
+    g.coldcard_out_ep1_armed();
+    g.set(DCTL, DCTL_SGONAK);
+    g.set(doep(1), EPCTL_EPDIS | EPCTL_SNAK);
+    g.wait(SETTLE);
+    assert_ne!(g.read(GINTSTS) & GINT_GONAKEFF, 0);
+    assert_eq!(g.read(doep(1) + 0x08) & DOEPINT_EPDISD, 0);
+    g.wait(SETTLE);
+    assert_ne!(g.read(doep(1) + 0x08) & DOEPINT_EPDISD, 0);
+
+    // `DOEPCTL0.EPDIS` is read-only, and EPDIS on an endpoint that is not
+    // enabled is not a request at all.
+    g.set(doep(0), EPCTL_EPDIS);
+    g.set(doep(2), EPCTL_EPDIS);
+    g.wait(4 * SETTLE);
+    assert_eq!(g.read(doep(0)) & EPCTL_EPDIS, 0);
+    assert_eq!(g.read(doep(2)) & EPCTL_EPDIS, 0);
+    assert_eq!(g.read(doep(0) + 0x08) & DOEPINT_EPDISD, 0);
+    assert_eq!(g.read(doep(2) + 0x08) & DOEPINT_EPDISD, 0);
+}
+
+#[test]
+fn global_in_nak_takes_effect_later_and_clears_at_once() {
+    let g = gadget();
+    g.bring_up();
+    g.plug_in();
+    g.set(DCTL, DCTL_SGINAK);
+    assert_eq!(g.read(GINTSTS) & GINT_GINAKEFF, 0);
+    g.wait(SETTLE);
+    assert_ne!(g.read(GINTSTS) & GINT_GINAKEFF, 0, "GINAKEFF");
+    assert_ne!(g.read(DCTL) & DCTL_GINSTS, 0);
+    g.set(DCTL, DCTL_CGINAK);
+    assert_eq!(g.read(GINTSTS) & GINT_GINAKEFF, 0);
+
+    // A clear also takes a set still on its way with it.
+    g.set(DCTL, DCTL_SGINAK);
+    g.set(DCTL, DCTL_CGINAK);
+    g.wait(4 * SETTLE);
+    assert_eq!(g.read(GINTSTS) & GINT_GINAKEFF, 0);
+    assert_eq!(g.controller.core().next_event_tick(), None);
+}
+
+#[test]
+fn the_reference_manual_in_endpoint_disable_goes_snak_inepne_epdis_epdisd() {
+    // *Disabling an IN endpoint*: 1. SNAK, 2. wait for INEPNE, 3. EPDIS and
+    // SNAK, 4. wait for EPDISD; then flush the endpoint's transmit FIFO.
+    let g = gadget();
+    g.bring_up();
+    g.plug_in();
+    g.write(GINTMSK, GINT_IEPINT);
+    g.write(DIEPMSK, DIEPINT_EPDISD | DIEPINT_INEPNE);
+    g.write(DAINTMSK, 1 << 1);
+    g.write(diep(1) + 0x10, (1 << 19) | 64);
+    g.write(
+        diep(1),
+        EPCTL_EPENA | EPCTL_USBAEP | (2 << EPCTL_EPTYP_SHIFT) | 64,
+    );
+
+    g.set(diep(1), EPCTL_SNAK);
+    assert_ne!(g.read(diep(1)) & EPCTL_NAKSTS, 0, "NAKSTS at once");
+    assert_eq!(g.read(diep(1) + 0x08) & DIEPINT_INEPNE, 0, "INEPNE later");
+    g.wait(SETTLE);
+    assert_ne!(g.read(diep(1) + 0x08) & DIEPINT_INEPNE, 0, "INEPNE");
+    assert_eq!(g.controller.core().irq_level(), Level::High);
+    g.write(diep(1) + 0x08, DIEPINT_INEPNE);
+
+    g.set(diep(1), EPCTL_EPDIS | EPCTL_SNAK);
+    assert_eq!(
+        g.read(diep(1) + 0x08) & DIEPINT_EPDISD,
+        0,
+        "not in the store"
+    );
+    assert_ne!(g.read(diep(1)) & EPCTL_EPDIS, 0);
+    g.wait(SETTLE);
+    assert_ne!(g.read(diep(1) + 0x08) & DIEPINT_EPDISD, 0, "EPDISD");
+    assert_eq!(g.read(diep(1)) & (EPCTL_EPENA | EPCTL_EPDIS), 0);
+    g.write(diep(1) + 0x08, DIEPINT_EPDISD | DIEPINT_INEPNE);
+
+    // CNAK clears INEPNE, and cancels one still on its way.
+    g.set(diep(1), EPCTL_SNAK);
+    g.set(diep(1), EPCTL_CNAK);
+    g.wait(4 * SETTLE);
+    assert_eq!(g.read(diep(1) + 0x08) & DIEPINT_INEPNE, 0);
+    assert_eq!(g.read(diep(1)) & EPCTL_NAKSTS, 0);
+}
+
+#[test]
+fn a_usb_reset_or_soft_disconnect_drops_a_pending_disable_silently() {
+    for how in ["usb reset", "soft disconnect"] {
+        let g = gadget();
+        g.coldcard_out_ep1_armed();
+        g.set(doep(1), EPCTL_SNAK);
+        g.set(doep(1), EPCTL_EPDIS);
+        // And an IN disable on its way.
+        g.write(diep(1), EPCTL_EPENA | EPCTL_USBAEP | 64);
+        g.set(diep(1), EPCTL_EPDIS | EPCTL_SNAK);
+        match how {
+            "usb reset" => g.bus.reset_port(ROOT_PORT),
+            _ => g.set(DCTL, DCTL_SDIS),
+        }
+        assert_eq!(g.read(doep(1)) & (EPCTL_EPENA | EPCTL_EPDIS), 0, "{how}");
+        assert_eq!(g.read(diep(1)) & (EPCTL_EPENA | EPCTL_EPDIS), 0, "{how}");
+        g.set(DCTL, DCTL_SGONAK);
+        g.wait(4 * SETTLE);
+        assert_eq!(g.read(doep(1) + 0x08) & DOEPINT_EPDISD, 0, "{how}");
+        assert_eq!(g.read(diep(1) + 0x08) & DIEPINT_EPDISD, 0, "{how}");
+    }
+}
+
+#[test]
+fn a_snapshot_with_a_pending_disable_round_trips_and_completes_after_load() {
+    let g = gadget();
+    g.coldcard_out_ep1_armed();
+    // OUT endpoint 1's disable waiting for global OUT NAK, which is itself
+    // on its way, and an IN endpoint's INEPNE on its way too.
+    g.set(doep(1), EPCTL_EPDIS | EPCTL_SNAK);
+    g.set(DCTL, DCTL_SGONAK);
+    g.write(diep(2), EPCTL_EPENA | EPCTL_USBAEP | 64);
+    g.set(diep(2), EPCTL_SNAK);
+    let saved = snapshot(&g);
+
+    let restored = gadget();
+    restore(&restored, &saved);
+    assert_eq!(snapshot(&restored), saved, "an identical state");
+    assert_eq!(
+        restored.controller.core().next_event_tick(),
+        g.controller.core().next_event_tick(),
+        "the same event, at the same tick"
+    );
+
+    for f in [&g, &restored] {
+        f.wait(SETTLE);
+        assert_ne!(f.read(GINTSTS) & GINT_GONAKEFF, 0);
+        assert_ne!(f.read(diep(2) + 0x08) & DIEPINT_INEPNE, 0);
+        assert_eq!(f.read(doep(1) + 0x08) & DOEPINT_EPDISD, 0);
+        f.wait(SETTLE);
+        assert_ne!(f.read(doep(1) + 0x08) & DOEPINT_EPDISD, 0);
+    }
+    assert_eq!(snapshot(&restored), snapshot(&g));
+
+    // Nothing pending saves as the empty sequence version 6 upgrades to.
+    let idle = gadget();
+    idle.coldcard_out_ep1_armed();
+    let before = snapshot(&idle);
+    idle.set(DCTL, DCTL_SGONAK);
+    assert_ne!(snapshot(&idle).len(), before.len());
+    idle.wait(SETTLE);
+    idle.set(DCTL, DCTL_CGONAK);
+    assert_eq!(snapshot(&idle).len(), before.len());
 }

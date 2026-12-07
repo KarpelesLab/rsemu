@@ -134,18 +134,63 @@
 //! DMA address for the endpoint … and overwrites the first SETUP packet") is
 //! not modelled: a fourth `SETUP` lands after the third.
 //!
+//! # Things that take effect later
+//!
+//! Four requests are answered by the core *after* the store that makes them,
+//! never inside it, and a firmware written for silicon depends on that:
+//!
+//! * **`DCTL.SGINAK` / `SGONAK`.** `GINTSTS.GINAKEFF` / `GONAKEFF` (and
+//!   `DCTL.GINSTS` / `GONSTS`, which read the same state) rise once the NAK
+//!   "has taken effect in the core" — eight PHY clocks
+//!   later here. `CGINAK` / `CGONAK` clear them, and a set still on its way,
+//!   at once.
+//! * **`DIEPCTLn.SNAK`** sets `NAKSTS` at once and raises `DIEPINTn.INEPNE`
+//!   ("IN endpoint NAK effective") the same interval later; `CNAK` clears
+//!   both, and cancels one on its way.
+//! * **`DIEPCTLn.EPDIS`** — *Disabling an IN endpoint* in the device
+//!   programming model RM0090, RM0432 and RM0433 share: `SNAK`, wait for
+//!   `INEPNE`, then `EPDIS` and `SNAK`, then wait for `EPDISD`. The core
+//!   clears `EPDIS` and `EPENA` and sets `DIEPINTn.EPDISD` the interval after
+//!   the `EPDIS` store, or after a pending `INEPNE`, whichever is later.
+//! * **`DOEPCTLn.EPDIS`** — *Disabling an OUT endpoint*: `SGONAK`, wait for
+//!   `GONAKEFF`, then `EPDIS` and `SNAK`, then wait for `EPDISD`, which
+//!   "indicates that the OUT endpoint is completely disabled". The disable
+//!   completes only **under global OUT NAK**: the interval after the store if
+//!   `GONAKEFF` is already set, the interval after it rises otherwise — and
+//!   never, while it does not. Until then `EPDIS` and `EPENA` read back set.
+//!   "The core clears this bit before setting the Endpoint disabled
+//!   interrupt" (`DOEPCTLx.EPDIS`), which is the order here.
+//!
+//! `EPDIS` written while `EPENA` is clear is dropped: "The application must
+//! set this bit only if Endpoint enable is already set for this endpoint",
+//! and there is nothing to disable. A disable still pending is **dropped
+//! without an `EPDISD`** when something else takes the endpoint off the bus
+//! first: a store that clears `USBAEP` (*Deactivating an endpoint*, after
+//! which "the core ignores tokens addressed to that endpoint"), a USB reset,
+//! or `DCTL.SDIS`. The manuals do not say what silicon does there, and an
+//! endpoint that answers nothing has nothing left to disable; what they do
+//! make plain is that the interrupt does not come out of the store — a
+//! firmware that sets `SNAK` and `EPDIS` and then masks the endpoint (rsemu
+//! #190) masks it before anything is raised.
+//!
+//! Every delay is a scheduled event of this lazily advanced device
+//! ([`super::Dwc2::next_event_tick`]), counted in PHY clocks of
+//! [`super::Params::phy_ticks`] domain ticks, so a guest that polls for the
+//! bit sees it rise at a deterministic tick and a guest that sleeps is woken
+//! by the interrupt.
+//!
 //! # What is deliberately not here
 //!
 //! * **Dedicated `SETUP` back-to-back handling.** `DOEPTSIZ0.STUPCNT` stores,
 //!   reads back and is decremented, and `DOEPINT.B2BSTUP` is defined and never
 //!   raised: this model delivers one setup packet per transaction and there is
 //!   nothing that can arrive behind it.
-//! * **Global `IN`/`OUT` NAK.** `DCTL.SGINAK`/`CGINAK`/`SGONAK`/`CGONAK` set and
-//!   clear `DCTL.GINSTS`/`GONSTS` and `GINTSTS.GINAKEFF`/`GONAKEFF`, and the
-//!   global NAK state **is** honoured: with it set, every endpoint NAKs. What
-//!   is not modelled is the `PKTSTS = 0001b` "global OUT NAK" entry the core
-//!   pushes into the receive FIFO, because nothing here can be mid-packet when
-//!   the bit is set.
+//! * **The global `OUT` NAK's receive-FIFO entry.** `SGONAK` takes effect
+//!   after eight PHY clocks (see *Things that take effect later*
+//!   below), and the global NAK state **is** honoured: with it set, every
+//!   endpoint NAKs. What is not modelled is the `PKTSTS = 0001b` "global OUT
+//!   NAK" entry the core pushes into the receive FIFO, because nothing here
+//!   can be mid-packet when the bit is set.
 //! * **Remote wakeup and suspend.** `DCTL.RWUSIG` stores and reads back;
 //!   `DSTS.SUSPSTS` reads zero. There is no idle bus in this fabric to be
 //!   suspended from — a modelled host that stops issuing transactions is
@@ -444,6 +489,17 @@ const RXSTS_FRMNUM_SHIFT: u32 = 21;
 /// each way.
 pub const MAX_ENDPOINTS: usize = 16;
 
+/// How many PHY clocks a NAK request takes to become effective in the core,
+/// and an endpoint disable to complete once it may: `GINAKEFF`, `GONAKEFF`,
+/// `DIEPINTn.INEPNE`, `EPDISD` (see *Things that take effect later*).
+///
+/// The manuals give no figure, only that each is reported by an interrupt
+/// the application waits for rather than by the store. A few PHY clocks is
+/// what sampling a request into the PHY's clock domain costs: long enough
+/// that the store never answers itself, short enough that a driver polling
+/// for the bit sees it within a handful of reads.
+pub(super) const NAK_SETTLE_PHY_CLOCKS: u64 = 8;
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -458,6 +514,11 @@ pub(super) struct InEndpoint {
     /// `DIEPDMAn`: where buffer DMA fetches this endpoint's next byte from.
     /// Advanced as the data moves.
     dma: u32,
+    /// The tick `INEPNE` rises at, for an `SNAK` still taking effect.
+    nak_at: Option<u64>,
+    /// The tick a pending `EPDIS` completes at. `EPDIS` reads back set in
+    /// `ctl` until then.
+    dis_at: Option<u64>,
     /// Staged, not yet transmitted. A queue for the same reason a host
     /// channel's is: the guest fills it a word at a time and the bus drains it
     /// a packet at a time.
@@ -475,6 +536,10 @@ pub(super) struct OutEndpoint {
     /// `DOEPDMAn`: where buffer DMA stores this endpoint's next byte.
     /// Advanced as the data moves.
     dma: u32,
+    /// The tick a pending `EPDIS` completes at, once global `OUT` NAK is
+    /// effective. `None` with `EPDIS` set in `ctl` is a disable still waiting
+    /// for `GONAKEFF`.
+    dis_at: Option<u64>,
 }
 
 /// Everything the device half of the core holds.
@@ -506,6 +571,10 @@ pub(super) struct DeviceState {
     /// construction property.
     pub(super) din: [InEndpoint; MAX_ENDPOINTS],
     dout: [OutEndpoint; MAX_ENDPOINTS],
+    /// The tick `DCTL.SGINAK` takes effect at, while it is on its way.
+    ginak_at: Option<u64>,
+    /// The tick `DCTL.SGONAK` takes effect at, likewise.
+    gonak_at: Option<u64>,
 }
 
 impl DeviceState {
@@ -526,6 +595,8 @@ impl DeviceState {
             status_due: false,
             din: core::array::from_fn(|_| InEndpoint::default()),
             dout: core::array::from_fn(|_| OutEndpoint::default()),
+            ginak_at: None,
+            gonak_at: None,
         }
     }
 
@@ -566,16 +637,23 @@ impl DeviceState {
     fn bus_reset(&mut self) {
         self.dcfg &= !(DCFG_DAD_MASK << DCFG_DAD_SHIFT);
         self.dctl &= !(DCTL_GINSTS | DCTL_GONSTS);
+        self.ginak_at = None;
+        self.gonak_at = None;
+        // A disable still pending goes with the endpoint it was for, and
+        // raises nothing (see *Things that take effect later*).
         for ep in &mut self.din {
-            ep.ctl &= !(EPCTL_EPENA | EPCTL_STALL | EPCTL_NAKSTS);
+            ep.ctl &= !(EPCTL_EPENA | EPCTL_EPDIS | EPCTL_STALL | EPCTL_NAKSTS);
             ep.int = 0;
             ep.tsiz = 0;
             ep.tx.clear();
+            ep.nak_at = None;
+            ep.dis_at = None;
         }
         for ep in &mut self.dout {
-            ep.ctl &= !(EPCTL_EPENA | EPCTL_STALL | EPCTL_NAKSTS);
+            ep.ctl &= !(EPCTL_EPENA | EPCTL_EPDIS | EPCTL_STALL | EPCTL_NAKSTS);
             ep.int = 0;
             ep.tsiz = 0;
+            ep.dis_at = None;
         }
         self.fnsof = 0;
         self.address = 0;
@@ -612,6 +690,80 @@ impl DeviceState {
     /// with the device at its new address before the host's next request.
     fn latch_address(&mut self) {
         self.address = ((self.dcfg >> DCFG_DAD_SHIFT) & DCFG_DAD_MASK) as u8;
+    }
+
+    /// Drop every endpoint disable still pending, raising nothing: the
+    /// endpoints went off the bus before the core got to them.
+    fn drop_pending_disables(&mut self) {
+        for ep in &mut self.din {
+            if ep.ctl & EPCTL_EPDIS != 0 {
+                ep.ctl &= !(EPCTL_EPENA | EPCTL_EPDIS);
+                ep.dis_at = None;
+            }
+        }
+        for ep in &mut self.dout {
+            if ep.ctl & EPCTL_EPDIS != 0 {
+                ep.ctl &= !(EPCTL_EPENA | EPCTL_EPDIS);
+                ep.dis_at = None;
+            }
+        }
+    }
+
+    /// The earliest tick something set in motion by a store takes effect at,
+    /// if anything is.
+    pub(super) fn next_due(&self) -> Option<u64> {
+        let mut due = [self.ginak_at, self.gonak_at].into_iter().flatten().min();
+        for ep in &self.din {
+            for at in [ep.nak_at, ep.dis_at].into_iter().flatten() {
+                due = Some(due.map_or(at, |d| d.min(at)));
+            }
+        }
+        for at in self.dout.iter().filter_map(|ep| ep.dis_at) {
+            due = Some(due.map_or(at, |d| d.min(at)));
+        }
+        due
+    }
+
+    /// Let everything due by `now` take effect. `settle` is how many ticks
+    /// [`NAK_SETTLE_PHY_CLOCKS`] is.
+    ///
+    /// The global `OUT` NAK first: an `OUT` disable that was waiting for it
+    /// completes `settle` after it, not at the same tick.
+    pub(super) fn fire(&mut self, now: u64, settle: u64) {
+        if self.ginak_at.is_some_and(|at| at <= now) {
+            self.ginak_at = None;
+            self.dctl |= DCTL_GINSTS;
+        }
+        if self.gonak_at.is_some_and(|at| at <= now) {
+            self.gonak_at = None;
+            self.dctl |= DCTL_GONSTS;
+            let when = now.saturating_add(settle);
+            for ep in &mut self.dout {
+                if ep.ctl & EPCTL_EPDIS != 0 && ep.dis_at.is_none() {
+                    ep.dis_at = Some(when);
+                }
+            }
+        }
+        for ep in &mut self.din {
+            if ep.nak_at.is_some_and(|at| at <= now) {
+                ep.nak_at = None;
+                ep.int |= DIEPINT_INEPNE;
+            }
+            if ep.dis_at.is_some_and(|at| at <= now) {
+                // "The core clears this bit before setting the Endpoint
+                // disabled interrupt."
+                ep.dis_at = None;
+                ep.ctl &= !(EPCTL_EPENA | EPCTL_EPDIS);
+                ep.int |= DIEPINT_EPDISD;
+            }
+        }
+        for ep in &mut self.dout {
+            if ep.dis_at.is_some_and(|at| at <= now) {
+                ep.dis_at = None;
+                ep.ctl &= !(EPCTL_EPENA | EPCTL_EPDIS);
+                ep.int |= DOEPINT_EPDISD;
+            }
+        }
     }
 }
 
@@ -779,6 +931,7 @@ pub(super) fn write(core: &Dwc2, state: &mut State, offset: u64, value: u32) -> 
         return false;
     }
 
+    let due = state.ticks.saturating_add(settle_ticks(core));
     let dev = &mut state.dev;
     match offset {
         DCFG => {
@@ -790,18 +943,26 @@ pub(super) fn write(core: &Dwc2, state: &mut State, offset: u64, value: u32) -> 
         DCTL => {
             let was = dev.dctl;
             dev.dctl = (dev.dctl & (DCTL_GINSTS | DCTL_GONSTS)) | (value & DCTL_WRITABLE);
-            // The four self-clearing NAK controls, acted on and not stored.
-            if value & DCTL_SGINAK != 0 {
-                dev.dctl |= DCTL_GINSTS;
+            // The four self-clearing NAK controls, acted on and not stored. A
+            // set takes effect later ([`DeviceState::fire`]); a clear at once,
+            // taking a set still on its way with it.
+            if value & DCTL_SGINAK != 0 && dev.dctl & DCTL_GINSTS == 0 && dev.ginak_at.is_none() {
+                dev.ginak_at = Some(due);
             }
             if value & DCTL_CGINAK != 0 {
                 dev.dctl &= !DCTL_GINSTS;
+                dev.ginak_at = None;
             }
-            if value & DCTL_SGONAK != 0 {
-                dev.dctl |= DCTL_GONSTS;
+            if value & DCTL_SGONAK != 0 && dev.dctl & DCTL_GONSTS == 0 && dev.gonak_at.is_none() {
+                dev.gonak_at = Some(due);
             }
             if value & DCTL_CGONAK != 0 {
                 dev.dctl &= !DCTL_GONSTS;
+                dev.gonak_at = None;
+            }
+            if was & DCTL_SDIS == 0 && dev.dctl & DCTL_SDIS != 0 {
+                // Off the bus: no endpoint has anything left to disable.
+                dev.drop_pending_disables();
             }
             return (was ^ dev.dctl) & DCTL_SDIS != 0;
         }
@@ -878,17 +1039,37 @@ fn in_int(ep: &InEndpoint) -> u32 {
     value
 }
 
+/// How many domain ticks [`NAK_SETTLE_PHY_CLOCKS`] is on this core.
+pub(super) fn settle_ticks(core: &Dwc2) -> u64 {
+    NAK_SETTLE_PHY_CLOCKS.saturating_mul(core.params().phy_ticks)
+}
+
+/// Whether a store to endpoint `index`'s control register has just
+/// deactivated it with a disable still pending: `USBAEP` clear, on an
+/// endpoint other than zero (whose `USBAEP` is read-only and set).
+fn deactivated_mid_disable(index: usize, ctl: u32) -> bool {
+    index != 0 && ctl & EPCTL_EPDIS != 0 && ctl & EPCTL_USBAEP == 0
+}
+
 fn write_in_endpoint(core: &Dwc2, state: &mut State, index: usize, register: u64, value: u32) {
+    let due = state.ticks.saturating_add(settle_ticks(core));
     let ep = &mut state.dev.din[index];
     match register {
         0x00 => {
-            let stored = ep.ctl & (EPCTL_EPENA | EPCTL_NAKSTS);
+            let stored = ep.ctl & (EPCTL_EPENA | EPCTL_EPDIS | EPCTL_NAKSTS);
             ep.ctl = stored | (value & EPCTL_WRITABLE);
             if value & EPCTL_CNAK != 0 {
+                // "INEPNE … can be cleared when the application clears the IN
+                // endpoint NAK by writing to CNAK".
                 ep.ctl &= !EPCTL_NAKSTS;
+                ep.nak_at = None;
+                ep.int &= !DIEPINT_INEPNE;
             }
             if value & EPCTL_SNAK != 0 {
                 ep.ctl |= EPCTL_NAKSTS;
+                if ep.nak_at.is_none() {
+                    ep.nak_at = Some(due);
+                }
             }
             // `SD0PID` and `SODDFRM` are accepted and not stored: they select
             // a data toggle and a frame parity, and this fabric carries neither
@@ -896,12 +1077,16 @@ fn write_in_endpoint(core: &Dwc2, state: &mut State, index: usize, register: u64
             if value & EPCTL_EPENA != 0 {
                 ep.ctl |= EPCTL_EPENA;
             }
-            if value & EPCTL_EPDIS != 0 {
-                // Answered immediately: there is no transaction in flight to
-                // wait for, because a transaction here is executed to
-                // completion inside the call that delivers it.
-                ep.ctl &= !EPCTL_EPENA;
-                ep.int |= DIEPINT_EPDISD;
+            if value & EPCTL_EPDIS != 0 && ep.ctl & (EPCTL_EPENA | EPCTL_EPDIS) == EPCTL_EPENA {
+                // Not inside the store: the core clears `EPDIS`/`EPENA` and
+                // raises `EPDISD` once the endpoint's NAK has taken effect
+                // ([`DeviceState::fire`]).
+                ep.ctl |= EPCTL_EPDIS;
+                ep.dis_at = Some(ep.nak_at.map_or(due, |at| at.max(due)));
+            }
+            if deactivated_mid_disable(index, ep.ctl) {
+                ep.ctl &= !(EPCTL_EPENA | EPCTL_EPDIS);
+                ep.dis_at = None;
             }
         }
         0x08 => ep.int &= !(value & DIEPINT_W1C),
@@ -914,10 +1099,12 @@ fn write_in_endpoint(core: &Dwc2, state: &mut State, index: usize, register: u64
 }
 
 fn write_out_endpoint(core: &Dwc2, state: &mut State, index: usize, register: u64, value: u32) {
+    let due = state.ticks.saturating_add(settle_ticks(core));
+    let global_nak = state.dev.dctl & DCTL_GONSTS != 0;
     let ep = &mut state.dev.dout[index];
     match register {
         0x00 => {
-            let stored = ep.ctl & (EPCTL_EPENA | EPCTL_NAKSTS);
+            let stored = ep.ctl & (EPCTL_EPENA | EPCTL_EPDIS | EPCTL_NAKSTS);
             ep.ctl = stored | (value & EPCTL_WRITABLE);
             if value & EPCTL_CNAK != 0 {
                 ep.ctl &= !EPCTL_NAKSTS;
@@ -928,9 +1115,21 @@ fn write_out_endpoint(core: &Dwc2, state: &mut State, index: usize, register: u6
             if value & EPCTL_EPENA != 0 {
                 ep.ctl |= EPCTL_EPENA;
             }
-            if value & EPCTL_EPDIS != 0 && index != 0 {
-                ep.ctl &= !EPCTL_EPENA;
-                ep.int |= DOEPINT_EPDISD;
+            // `EPDIS` is read-only on `DOEPCTL0`.
+            if value & EPCTL_EPDIS != 0
+                && index != 0
+                && ep.ctl & (EPCTL_EPENA | EPCTL_EPDIS) == EPCTL_EPENA
+            {
+                // Not inside the store, and not at all until global `OUT` NAK
+                // is in effect: *Disabling an OUT endpoint* sets `SGONAK` and
+                // waits for `GONAKEFF` first. A firmware that never does keeps
+                // the disable pending ([`DeviceState::fire`]).
+                ep.ctl |= EPCTL_EPDIS;
+                ep.dis_at = global_nak.then_some(due);
+            }
+            if deactivated_mid_disable(index, ep.ctl) {
+                ep.ctl &= !(EPCTL_EPENA | EPCTL_EPDIS);
+                ep.dis_at = None;
             }
         }
         0x08 => ep.int &= !(value & DOEPINT_MASK),
@@ -1126,6 +1325,8 @@ pub(super) fn load<'a, S: Source<'a> + ?Sized>(r: &mut S, variant: Variant) -> R
         dieptxf: [0; MAX_ENDPOINTS],
         din: core::array::from_fn(|_| InEndpoint::default()),
         dout: core::array::from_fn(|_| OutEndpoint::default()),
+        ginak_at: None,
+        gonak_at: None,
     };
 
     let count = r.read_seq_len(4)?;
@@ -1818,6 +2019,72 @@ pub(super) fn load_dma<'a, S: Source<'a> + ?Sized>(
     }
     for ep in &mut dev.dout {
         ep.dma = r.read_u32()?;
+    }
+    Ok(())
+}
+
+/// How many due ticks [`save_pending`] writes when anything is pending: the
+/// two global NAKs, each `IN` endpoint's `INEPNE` and disable, each `OUT`
+/// endpoint's disable.
+const PENDING_TICKS: u64 = 2 + 3 * MAX_ENDPOINTS as u64;
+
+/// How a due tick that is not set is spelled in [`save_pending`]'s sequence.
+const NOT_PENDING: u64 = u64::MAX;
+
+/// Serialize the device half's delayed effects (version 7): an empty
+/// sequence when nothing is on its way — what a version 6 chunk upgrades
+/// to — and every due tick otherwise. A disable waiting for global `OUT` NAK
+/// has no tick; its `EPDIS` is in `DOEPCTLn`, saved with the registers.
+///
+/// # Errors
+///
+/// Whatever the sink refuses.
+pub(super) fn save_pending<S: Sink + ?Sized>(dev: &DeviceState, w: &mut S) -> Result<()> {
+    let ticks: Vec<Option<u64>> = [dev.ginak_at, dev.gonak_at]
+        .into_iter()
+        .chain(dev.din.iter().flat_map(|ep| [ep.nak_at, ep.dis_at]))
+        .chain(dev.dout.iter().map(|ep| ep.dis_at))
+        .collect();
+    if ticks.iter().all(Option::is_none) {
+        return w.write_seq_len(0);
+    }
+    w.write_seq_len(PENDING_TICKS)?;
+    for at in ticks {
+        w.write_u64(at.unwrap_or(NOT_PENDING))?;
+    }
+    Ok(())
+}
+
+/// Restore what [`save_pending`] wrote.
+///
+/// # Errors
+///
+/// [`Error::State`] for a truncated chunk or a sequence of the wrong length.
+pub(super) fn load_pending<'a, S: Source<'a> + ?Sized>(
+    dev: &mut DeviceState,
+    r: &mut S,
+) -> Result<()> {
+    let count = r.read_seq_len(8)?;
+    if count == 0 {
+        return Ok(());
+    }
+    if count != PENDING_TICKS {
+        return Err(Error::State(alloc::format!(
+            "usb.dwc2: a snapshot with {count} pending device effects, not {PENDING_TICKS}"
+        )));
+    }
+    let mut next = || -> Result<Option<u64>> {
+        let at = r.read_u64()?;
+        Ok((at != NOT_PENDING).then_some(at))
+    };
+    dev.ginak_at = next()?;
+    dev.gonak_at = next()?;
+    for ep in &mut dev.din {
+        ep.nak_at = next()?;
+        ep.dis_at = next()?;
+    }
+    for ep in &mut dev.dout {
+        ep.dis_at = next()?;
     }
     Ok(())
 }

@@ -279,8 +279,11 @@ const CLASS_NAME: &str = "usb.dwc2";
 /// no other variant has them, and a variant that is new needs no version.
 /// Version 6 appended the device half's `DIEPDMAn`/`DOEPDMAn` — thirty-two
 /// words on a variant with device DMA, none on the others; a version 5 chunk
-/// upgrades to one with none, which loads as zero.
-pub const STATE_VERSION: u32 = 6;
+/// upgrades to one with none, which loads as zero. Version 7 appended the
+/// device half's delayed effects — a NAK taking effect, an endpoint disable
+/// completing — as their due ticks, or an empty sequence when none is on its
+/// way, which is what a version 6 chunk upgrades to.
+pub const STATE_VERSION: u32 = 7;
 
 pub use device::{Dwc2Gadget, MAX_ENDPOINTS};
 
@@ -1780,15 +1783,35 @@ impl Dwc2 {
             .max(1)
     }
 
-    /// Publish what the scheduler may ask for without taking a lock.
-    fn publish(&self, state: &State) {
-        self.ticks.store(state.ticks, Ordering::Relaxed);
-        let next = if self.ticking(state) {
+    /// The tick the next frame boundary falls on, or [`NO_EVENT`].
+    fn next_frame(&self, state: &State) -> u64 {
+        if self.ticking(state) {
             let ft = self.frame_ticks(state);
             (state.ticks / ft + 1).saturating_mul(ft)
         } else {
             NO_EVENT
-        };
+        }
+    }
+
+    /// The tick the device half's next delayed effect lands on — a NAK taking
+    /// effect, an endpoint disable completing ([`device`], *Things that take
+    /// effect later*) — or [`NO_EVENT`]. The block needs its clock for
+    /// those, and its PHY clock: `PCGCCTL.STPPCLK` holds them as it holds the
+    /// frames. One already overdue lands at once.
+    fn next_device_event(&self, state: &State) -> u64 {
+        if !self.gate.live() || state.pcgcctl & 1 != 0 {
+            return NO_EVENT;
+        }
+        state
+            .dev
+            .next_due()
+            .map_or(NO_EVENT, |at| at.max(state.ticks))
+    }
+
+    /// Publish what the scheduler may ask for without taking a lock.
+    fn publish(&self, state: &State) {
+        self.ticks.store(state.ticks, Ordering::Relaxed);
+        let next = self.next_frame(state).min(self.next_device_event(state));
         self.next_event.store(next, Ordering::Relaxed);
     }
 
@@ -1846,24 +1869,33 @@ impl Dwc2 {
     /// under the register lock, releases it, then reaches the fabric.
     pub fn advance_to(&self, target: u64) {
         loop {
-            {
+            let (device, frame) = {
                 let mut state = self.state.lock();
-                if !self.ticking(&state) {
-                    state.ticks = state.ticks.max(target);
-                    self.publish(&state);
-                    return;
-                }
-                let ft = self.frame_ticks(&state);
-                let next = (state.ticks / ft + 1).saturating_mul(ft);
+                let frame = self.next_frame(&state);
+                let device = self.next_device_event(&state);
+                let next = frame.min(device);
                 if next > target {
                     state.ticks = state.ticks.max(target);
                     self.publish(&state);
                     return;
                 }
-                state.ticks = next;
+                state.ticks = state.ticks.max(next);
+                // The device half's effects first: a frame on the same tick
+                // follows them, and is still that tick's frame because it was
+                // decided before the tick moved.
+                let device = device == next;
+                if device {
+                    let now = state.ticks;
+                    state.dev.fire(now, device::settle_ticks(self));
+                }
                 self.publish(&state);
+                (device, frame == next)
+            };
+            if frame {
+                self.frame();
+            } else if device {
+                self.refresh_irq();
             }
-            self.frame();
         }
     }
 
@@ -3017,6 +3049,8 @@ impl Dwc2 {
         // Version 6: the device half's `DIEPDMAn` and `DOEPDMAn` on the
         // variants that have them, an empty sequence on the rest.
         device::save_dma(&state.dev, self.variant.has_device_dma(), w)?;
+        // Version 7: the device half's delayed effects still on their way.
+        device::save_pending(&state.dev, w)?;
         Ok(())
     }
 
@@ -3127,6 +3161,7 @@ impl Dwc2 {
             }
         }
         device::load_dma(&mut restored.dev, self.variant.has_device_dma(), r)?;
+        device::load_pending(&mut restored.dev, r)?;
 
         {
             let mut state = self.state.lock();
@@ -3615,6 +3650,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// what a version 3 build did is exactly what that variant then does.
 /// Version 4 to 5 appends an empty direct-access RAM, which loads as zero.
 /// Version 5 to 6 appends no device-DMA addresses, which load as zero.
+/// Version 6 to 7 appends no pending device effects (a NAK taking effect, an
+/// endpoint disable completing), which version 6 never had.
 ///
 /// # Errors
 ///
@@ -3633,6 +3670,13 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
     })?;
     // Version 6's device-DMA addresses: none, so they read zero.
     migrations.register(CLASS_NAME, 5, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_seq_len(0)
+    })?;
+    // Version 7's delayed device effects: none. A version 6 build answered
+    // every one of them inside the store, so none was ever on its way.
+    migrations.register(CLASS_NAME, 6, |r, out| {
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
         out.write_seq_len(0)

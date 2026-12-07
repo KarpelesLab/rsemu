@@ -1147,8 +1147,9 @@ fn a_v4_snapshot_upgrades_to_v5_with_the_direct_access_ram_zeroed() {
     let reader = StateReader::new(&v5).unwrap();
     let (_, _, body) = reader.load_raw("dwc2").unwrap();
     // The RAM's length word and words, then version 6's empty sequence of
-    // device-DMA addresses (an F4 has none).
-    let ram = 8 + 4 * f.controller.core().params().fifo_words as usize + 8;
+    // device-DMA addresses (an F4 has none) and version 7's empty sequence of
+    // pending device effects.
+    let ram = 8 + 4 * f.controller.core().params().fifo_words as usize + 8 + 8;
     let mut shape = MachineShape::new();
     shape.add_device("dwc2", CLASS_NAME).unwrap();
     let mut w = StateWriter::new(shape);
