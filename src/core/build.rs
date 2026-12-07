@@ -48,6 +48,7 @@ features! {
     "window",
     "monitor",
     "trace",
+    "test-support",
     "display-png",
     "demo",
     "dev-nes",

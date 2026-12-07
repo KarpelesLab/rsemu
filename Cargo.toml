@@ -558,6 +558,18 @@ monitor = ["std", "gdb"]
 # for the same reason the CLI parses its own arguments.
 trace = []
 
+# The test fixtures one family's tests borrow from another's
+# (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
+# CPU core's exception-count tests hold, the x86 core's protected-mode harness
+# (`cpu::x86::testkit`), on which the PC family runs a real local APIC, and
+# the Armv7-M lift-against-interpreter lockstep harness
+# (`cpu::arm::v7m::liftdiff`), behind which the STM32 family puts its
+# firewall. Each is `#[doc(hidden)]` and is not API. In this one crate the
+# tests reach them under `cfg(test)` anyway; once the families are crates,
+# a family enables this on its dependency's `[dev-dependencies]` entry. No
+# dependency, no `std`, nothing in a shipped build.
+test-support = []
+
 # Headless capture in `host::display::png`: a scanout surface as a PNG, and a
 # sequence of them as an APNG. Adds `oxideav-png` (and, through it, `compcol`)
 # — the only dependency any feature of this crate pulls. Needs `std`.

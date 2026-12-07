@@ -19,7 +19,7 @@ use crate::core::space::{MemAttrs, RequesterId};
 use crate::core::sync::{AtomicU64, Ordering};
 use crate::core::wire::{LocalController, Notice, Startup};
 use crate::cpu::x86::prot::sys_type;
-use crate::cpu::x86::tests::{Pc, at, gate, pc386};
+use crate::cpu::x86::testkit::{Pc, at, gate, pc386};
 use crate::cpu::x86::{Config, Regs, Variant, X86, flags};
 
 /// `inc eax ; inc ebx ; jmp` back to the first: a loop that only counts.

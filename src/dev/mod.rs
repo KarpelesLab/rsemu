@@ -329,9 +329,14 @@ pub mod rp2;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-k210")))]
 pub mod k210;
 
-/// The Synopsys `DW_apb_i2c` controller both of those chips carry.
+// The Synopsys `DW_apb_i2c` controller both of those chips carry.
+//
+// Not API: `pub` because the RP2 and K210 families build their I²C classes
+// on it, and those are separate crates once the families are split
+// (`docs/split/design.md` §4). Its home is the platform family.
 #[cfg(any(feature = "dev-rp2350", feature = "dev-k210"))]
-pub(crate) mod dw_apb_i2c;
+#[doc(hidden)]
+pub mod dw_apb_i2c;
 
 #[cfg(feature = "dev-nrf52")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nrf52")))]

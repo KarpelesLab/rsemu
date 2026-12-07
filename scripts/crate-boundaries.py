@@ -22,11 +22,18 @@ Each reference is classified:
 * **code** — everything else. Reported when the edge is not in the DAG.
 
 Usage:
-    python3 -I scripts/crate-boundaries.py [--strict] [--list | --summary]
+    python3 -I scripts/crate-boundaries.py [--strict] [--list | --summary | --visibility]
 
 Report mode (the default) always exits 0: Phase A has not finished. Step A14
 turns on `--strict`, which exits 1 when anything is reported. `--summary`
 prints only the per-pair counts; `--list` only the individual references.
+
+`--visibility` (step A13, §4) lists instead every reference from one crate
+to an item of another that is declared narrower than `pub` — `pub(crate)`,
+`pub(super)` or private — whether the reference is code or test: a
+dev-dependency sees only `pub` items too. It reads declarations, so it sees
+the modules on a path and the item a path ends in; a method or a field
+reached through one is the compiler's to find at extraction.
 
 Python 3 standard library only, and no imports from the tree: the mapping is
 read as data.
@@ -546,11 +553,78 @@ GLUE = {'lib.rs', 'dev/mod.rs', 'cpu/mod.rs', 'bus/mod.rs', 'host/mod.rs'}
 
 
 # ---------------------------------------------------------------------------
+# Visibility (step A13): an item another crate names must be `pub`
+# ---------------------------------------------------------------------------
+
+DEF = re.compile(
+    r'(?<![A-Za-z0-9_])(pub\s*(?:\(\s*(?:crate|super|self|in\s[^)]*)\s*\))?\s+)?'
+    r'(?:(?:const|unsafe|async|extern\s*(?:"[^"]*")?)\s+)*'
+    r'(fn|struct|enum|union|trait|type|const|static|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b')
+
+_CODE = {}
+
+
+def _code_of(rel):
+    if rel not in _CODE:
+        with open(os.path.join(SRC, rel), encoding='utf-8', errors='replace') as f:
+            _CODE[rel] = sanitize(f.read())[0]
+    return _CODE[rel]
+
+
+def _visibility(rel, name):
+    """How `name` is declared in `src/<rel>`: 'pub', 'restricted' (`pub(…)` or
+    private), or None when the file has no definition of it (a re-export, a
+    method, a variant: left to the compiler)."""
+    seen = set()
+    code = _code_of(rel)
+    # A plain `pub use` of the name makes it public under that name whatever
+    # the module behind it is (`ir::verify`, the function, out of the
+    # private `mod verify`).
+    for m in re.finditer(r'(?<![A-Za-z0-9_])pub\s+use\b([^;]*);', code):
+        if re.search(r'(?<![A-Za-z0-9_])' + re.escape(name) + r'(?![A-Za-z0-9_])', m.group(1)):
+            return 'pub'
+    for m in DEF.finditer(code):
+        if m.group(3) != name:
+            continue
+        vis = m.group(1)
+        seen.add('pub' if vis is not None and '(' not in vis else 'restricted')
+    if not seen:
+        return None
+    return 'pub' if 'pub' in seen else 'restricted'
+
+
+def restricted_items(segs):
+    """The segments of `crate::segs…` that are declared narrower than `pub`:
+    each module on the way down (declared in its parent's file) and the item
+    the path ends in (declared in the module's file)."""
+    out = []
+    files = []
+    for k in range(1, len(segs) + 1):
+        stem = os.path.join(SRC, *segs[:k])
+        if os.path.isfile(stem + '.rs'):
+            files.append('/'.join(segs[:k]) + '.rs')
+        elif os.path.isfile(os.path.join(stem, 'mod.rs')):
+            files.append('/'.join(segs[:k]) + '/mod.rs')
+        else:
+            break
+    parents = ['lib.rs'] + files
+    for k, f in enumerate(files):
+        if _visibility(parents[k], segs[k]) == 'restricted':
+            out.append('::'.join(segs[:k + 1]))
+    if files and len(files) < len(segs):
+        name = segs[len(files)]
+        if _visibility(files[-1], name) == 'restricted':
+            out.append('::'.join(segs[:len(files) + 1]))
+    return out
+
+
+# ---------------------------------------------------------------------------
 
 def main(argv):
     strict = '--strict' in argv
-    want_list = '--summary' not in argv
-    want_summary = '--list' not in argv
+    want_vis = '--visibility' in argv
+    want_list = '--summary' not in argv and not want_vis
+    want_summary = '--list' not in argv and not want_vis
     _check_dag()
 
     files = []
@@ -589,6 +663,7 @@ def main(argv):
     counts = collections.defaultdict(collections.Counter)
     reported = []
     unknown = collections.Counter()
+    narrow = []
     for p in files:
         rel = os.path.relpath(p, SRC).replace(os.sep, '/')
         src_crate = crate_of(rel)
@@ -614,6 +689,9 @@ def main(argv):
             counts[(src_crate, dst)][kind] += 1
             if kind == 'doc':
                 continue
+            if want_vis and not dst.startswith('?'):
+                for item in restricted_items(segs):
+                    narrow.append((src_crate, dst, kind, f'src/{rel}:{line}', 'crate::' + item))
             allowed = dst in DEPS.get(src_crate, [])
             if kind == 'code' and not allowed:
                 why = 'not in the target graph'
@@ -625,6 +703,12 @@ def main(argv):
             reported.append((src_crate, dst, kind, f'src/{rel}:{line}',
                              'crate::' + '::'.join(segs), why))
 
+    if want_vis:
+        for src_crate, dst, kind, at, item in sorted(set(narrow)):
+            print(f'{src_crate} -> {dst}  [{kind}]  {at}  {item}  (narrower than pub)')
+        print(f'  total: {len(set(narrow))} references to items narrower than `pub` '
+              'from another crate')
+        return 1 if strict and narrow else 0
     if want_list:
         for src_crate, dst, kind, at, path, why in sorted(reported):
             print(f'{src_crate} -> {dst}  [{kind}]  {at}  {path}  ({why})')
