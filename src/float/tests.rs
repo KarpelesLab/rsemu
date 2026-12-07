@@ -530,6 +530,30 @@ fn flush_to_zero_is_a_mode_not_a_property_of_the_format() {
         (0, Flags::UNDERFLOW),
         "a narrowing that lands below the single format"
     );
+    // So deep below it that nothing survives even on the subnormal grid —
+    // `1e-300` to a single, the smallest normal squared — is flushed the
+    // same way, not reported as the rounded-away zero it would be without
+    // `FZ`.
+    assert_eq!(
+        convert::<B64, B32>(d(1e-300), fz),
+        (0, Flags::UNDERFLOW),
+        "a narrowing far below the single format"
+    );
+    assert_eq!(
+        mul::<B64>(MIN_NORM64, MIN_NORM64, fz),
+        (0, Flags::UNDERFLOW),
+        "a product far below the subnormal range"
+    );
+    assert_eq!(
+        convert::<B64, B32>(d(1e-300), Env::ARM),
+        (0, Flags::INEXACT | Flags::UNDERFLOW),
+        "without FZ it is an ordinary underflow to zero"
+    );
+    assert_eq!(
+        convert::<B64, B32>(d(1e-300), Env::X86_SSE.ftz(true)),
+        (0, Flags::INEXACT | Flags::UNDERFLOW),
+        "and x86's flush reports inexact beside it"
+    );
     // ARM's single FZ bit does both halves and *does* report the flushed
     // input, as FPSR.IDC.
     let (v, f) = add::<B64>(MIN_SUB64, d(1.0), Env::ARM.flush(true));

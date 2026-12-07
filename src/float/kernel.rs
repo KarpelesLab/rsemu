@@ -418,11 +418,18 @@ pub(super) fn round_exact(
     }
     if keep == 0 {
         // Everything rounded away; `sig` was non-zero, so this is inexact by
-        // construction and tiny under either detection.
-        return (
-            Outcome::Num(sign, Rounded::Zero),
-            Flags::INEXACT | Flags::UNDERFLOW,
-        );
+        // construction and tiny under either detection. Tiny means a
+        // flushing environment flushes it, and reports it the way it reports
+        // every flushed result: ARM's `FPRound` returns the zero with `UFC`
+        // alone before it reaches the rounding that would raise `IXC`, and a
+        // value too small for even the subnormal grid is no exception to
+        // that (see `Env::flush_inexact`).
+        let flags = if env.flush_outputs && !env.flush_inexact {
+            Flags::UNDERFLOW
+        } else {
+            Flags::INEXACT | Flags::UNDERFLOW
+        };
+        return (Outcome::Num(sign, Rounded::Zero), flags);
     }
 
     let lead_final = ulp + (127 - keep.leading_zeros()) as i32;
