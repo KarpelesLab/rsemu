@@ -93,4 +93,12 @@ fn the_vendor_images_boot_to_the_first_screen() {
     let background = &px[..bpp];
     let lit = px.chunks(bpp).filter(|p| *p != background).count();
     assert!(lit > 50, "the panel shows something ({lit} pixels lit)");
+
+    // BOLOS seeds itself from the SE's TRNG on the way up.
+    let trng = m
+        .entropy_meter("se.sec")
+        .expect("the ST31's TRNG meter")
+        .read();
+    eprintln!("se.sec TRNG: {trng:?}");
+    assert!(trng.draws > 0, "the firmware drew on the TRNG: {trng:?}");
 }

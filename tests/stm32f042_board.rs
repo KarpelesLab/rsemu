@@ -276,6 +276,7 @@ fn the_board_realizes_with_rm0091_s_map_and_reset_values() {
     for (name, addr, value) in want {
         assert_eq!(rd(&m, addr), value, "{name}");
     }
+    assert!(m.entropy_meters().is_empty(), "an F042 has no TRNG");
     assert_eq!(rd(&m, 0x4001_5800) & 0xfff, 0x445, "DBGMCU_IDCODE.DEV_ID");
     assert_eq!(
         peek(&m, "mcu.mem", 0x1fff_f7cc, Width::U16),
@@ -513,4 +514,10 @@ fn an_f042_wakes_an_st31_over_its_smartcard_line() {
     );
     assert_eq!(se(&m, 0x2000_1008) & 4, 4, "STBY_STAT.IART_WAKEUP");
     assert_eq!(se(&m, 0x2000_100c), 0x5a, "the byte the F042 sent");
+
+    // One random source on the board, and it is the ST31's: the F042 has no
+    // TRNG.
+    let meters: Vec<&str> = m.entropy_meters().into_iter().map(|(p, _)| p).collect();
+    assert_eq!(meters, ["se.sec"]);
+    assert!(m.entropy_meter("se.sec").is_some());
 }

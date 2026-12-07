@@ -70,6 +70,13 @@
 //! `TRNG_VAL` read, and a buffer fill takes 2048 cycles, the documented
 //! figures (135 and 2060 measured). `TRNG_ERR` never sets.
 //!
+//! The block publishes an [`EntropyMeter`] as [`ExportId::ENTROPY_METER`], so
+//! `Machine::entropy_meter("se.sec")` (or whatever the instance path is) finds
+//! it: a `TRNG_VAL` read is one draw of one byte, and a completed buffer fill
+//! one draw of sixteen, counted when the fill lands in `TRNG_BUF0..3`. Debug
+//! reads draw nothing. `TRNG_SRC`, the raw noise register, is not counted: it
+//! does not draw on the conditioned stream.
+//!
 //! # Time
 //!
 //! The block is lazily advanced on the CPU clock (`clock`), one tick per CPU
@@ -81,7 +88,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
+};
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{BusError, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
@@ -196,6 +206,8 @@ struct Effects {
     step: bool,
     /// Re-drive `irq`.
     irq: bool,
+    /// A buffer fill landed: sixteen bytes for the entropy meter.
+    filled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -338,6 +350,7 @@ impl State {
             }
             self.stat |= stat::BUF_READY;
             self.fill_at = None;
+            fx.filled = true;
         }
         if let Some(t) = self.safe_at
             && t <= target
@@ -375,6 +388,8 @@ struct Regs {
     next_event: AtomicU64,
     /// Whether anything drives `rst-pin`; an undriven pin reads high.
     rst_wired: core::sync::atomic::AtomicBool,
+    /// What the TRNG has handed out; observation only, in no snapshot.
+    meter: Arc<EntropyMeter>,
 }
 
 impl fmt::Debug for Regs {
@@ -411,6 +426,9 @@ impl Regs {
 
     /// Carry out `fx`, with no lock held.
     fn apply(&self, fx: Effects) {
+        if fx.filled {
+            self.meter.deliver(16);
+        }
         if fx.warm {
             {
                 let mut st = self.state.lock();
@@ -553,6 +571,7 @@ impl Regs {
                 let v = u32::from(st.stream.next_u32() as u8);
                 st.busy_until = st.tick + TRNG_BUSY_CYCLES;
                 self.publish(&st);
+                self.meter.deliver(1);
                 v
             }
             0x08 => st.trng_src(seed),
@@ -781,6 +800,7 @@ impl Sec {
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
             rst_wired: core::sync::atomic::AtomicBool::new(false),
+            meter: Arc::new(EntropyMeter::new()),
         });
         let region = Arc::new(Region::io(
             "sec",
@@ -817,6 +837,12 @@ impl Sec {
     #[must_use]
     pub fn held(&self) -> bool {
         self.regs.state.lock().held
+    }
+
+    /// What the TRNG has handed out (see "The TRNG" above).
+    #[must_use]
+    pub fn entropy_meter(&self) -> &Arc<EntropyMeter> {
+        &self.regs.meter
     }
 
     /// Raise a security event from outside the register file.
@@ -953,6 +979,10 @@ impl Device for Sec {
             "trap" => Some(Arc::clone(&self.trap)),
             _ => None,
         }
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.regs.meter.answer(which)
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
@@ -1178,6 +1208,29 @@ mod tests {
         assert_eq!(peek(&s, 0x18) & stat::BUF_READY, 0);
         s.regs.advance_to(2048);
         assert_eq!(peek(&s, 0x18) & stat::BUF_READY, stat::BUF_READY);
+    }
+
+    #[test]
+    fn the_entropy_meter_counts_trng_val_reads_and_buffer_fills() {
+        let s = Sec::build(1);
+        let meter = Arc::clone(s.entropy_meter());
+        let exported = Device::export(&s, ExportId::ENTROPY_METER).expect("an export");
+        assert!(Arc::ptr_eq(
+            &EntropyMeter::from_export(&exported).expect("a meter"),
+            &meter
+        ));
+        // A debug read draws nothing, and neither does TRNG_SRC.
+        let mut b = [0u8; 4];
+        s.regs.read(0x04, &mut b, MemAttrs::DEBUG).unwrap();
+        let _ = peek(&s, 0x08);
+        assert_eq!((meter.draws(), meter.delivered()), (0, 0));
+        let _ = peek(&s, 0x04);
+        let _ = peek(&s, 0x04);
+        assert_eq!((meter.draws(), meter.delivered()), (2, 2));
+        poke(&s, 0x10, ctrl::RESET | ctrl::TRNG_BUF_START);
+        assert_eq!(meter.delivered(), 2, "not until the fill lands");
+        s.regs.advance_to(TRNG_FILL_CYCLES);
+        assert_eq!((meter.draws(), meter.delivered()), (3, 18));
     }
 
     #[test]
